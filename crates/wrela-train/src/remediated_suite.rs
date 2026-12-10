@@ -1171,6 +1171,8 @@ fn run_exp_r3_3(engine: &WrelaEngine) -> Result<Vec<R3Exp3Row>, String> {
                 QuantMode::Fp32 => 32.0,
                 QuantMode::Ternary => 1.60 + (32.0 / 128.0), // 5-trit/byte + per-row f32 scale
                 QuantMode::WF4 => 0.6875 + (32.0 / 128.0),   // 11-bit/16 + per-row f32 scale
+                QuantMode::E8S => 1.0 + (32.0 / 128.0),      // 8-bit/8 + per-row f32 scale
+                QuantMode::E8P => 2.0 + (32.0 / 128.0),      // 16-bit/8 + per-row f32 scale
             };
             dense_ser_mb = (dense_params as f64 * bpe_real / 8.0) / (1024.0 * 1024.0);
 

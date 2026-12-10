@@ -869,3 +869,1861 @@ fn section_i_auditor_hardening_and_builtin_arity_validation() {
     assert!(compile_source("export fn f(x: i32) -> i32 { i32x4_extract(i32x4_splat(x), 99) }", "b3.Wrela", &opts).is_err());
     assert!(compile_source("export fn f(x: i32) -> i32 { i8x16_extract_u(i8x16_splat(x), 16) }", "b4.Wrela", &opts).is_err());
 }
+
+#[test]
+fn phase1_hermetic_audit_effects_oracle_barrier_and_new_simd_ops() {
+    use wasm_encoder::{ConstExpr, GlobalSection, GlobalType, MemorySection, MemoryType};
+
+    // 1. Auditor rejects mutable globals (`global.set` / mutable GlobalSection)
+    let mut m_mutg = Module::new();
+    let mut gs = GlobalSection::new();
+    gs.global(
+        GlobalType { val_type: ValType::I32, mutable: true, shared: false },
+        &ConstExpr::i32_const(0),
+    );
+    m_mutg.section(&gs);
+    let rep_mg = audit_wasm(&m_mutg.finish()).expect("valid wasm");
+    assert!(!rep_mg.is_compliant());
+    assert!(rep_mg.forbidden_hermetic >= 1);
+
+    // 2. Auditor rejects `memory.grow`
+    let mut m_grow = Module::new();
+    let mut ts = TypeSection::new();
+    ts.ty().function(vec![], vec![ValType::I32]);
+    let mut fs = FunctionSection::new();
+    fs.function(0);
+    let mut ms = MemorySection::new();
+    ms.memory(MemoryType { minimum: 1, maximum: None, memory64: false, shared: false, page_size_log2: None });
+    let mut cs = CodeSection::new();
+    let mut f = Function::new(vec![]);
+    f.instruction(&Instruction::I32Const(1));
+    f.instruction(&Instruction::MemoryGrow(0));
+    f.instruction(&Instruction::End);
+    cs.function(&f);
+    m_grow.section(&ts);
+    m_grow.section(&fs);
+    m_grow.section(&ms);
+    m_grow.section(&cs);
+    let rep_grow = audit_wasm(&m_grow.finish()).expect("valid wasm");
+    assert!(!rep_grow.is_compliant());
+    assert_eq!(rep_grow.forbidden_hermetic, 1);
+
+    // 3. Transitive effect enforcement: @observe calling a helper that mutates `state` must fail!
+    let opts = CompileOptions::default();
+    let bad_obs_transitive = "
+        state buffer s[4]: i32;
+        output buffer o[4]: i32;
+        fn sneaky() { s[0] = 99; }
+        @observe
+        export fn observe() {
+            sneaky();
+            o[0] = s[0];
+        }
+    ";
+    let e_obs = compile_source(bad_obs_transitive, "obs_bad.Wrela", &opts)
+        .expect_err("@observe transitively mutating state must fail");
+    assert!(e_obs.contains("EFFECT VIOLATION"), "got: {e_obs}");
+
+    // 4. Oracle barrier: @observe reading `eval buffer` (even transitively) must fail!
+    let bad_oracle = "
+        state buffer s[4]: i32;
+        output buffer o[4]: i32;
+        eval buffer ev[4]: i32;
+        fn leak() -> i32 { ev[0] }
+        @observe
+        export fn observe() { o[0] = leak(); }
+    ";
+    let e_or = compile_source(bad_oracle, "oracle_bad.Wrela", &opts)
+        .expect_err("@observe reading eval buffer must fail");
+    assert!(e_or.contains("ORACLE BARRIER VIOLATION"), "got: {e_or}");
+
+    // 5. @step writing `output` must fail; @eval writing `state` must fail; @pure reading state must fail
+    let bad_step = "
+        state buffer s[4]: i32;
+        output buffer o[4]: i32;
+        @step export fn step() { o[0] = s[0]; }
+    ";
+    assert!(compile_source(bad_step, "step_bad.Wrela", &opts).unwrap_err().contains("EFFECT VIOLATION"));
+
+    let bad_eval = "
+        state buffer s[4]: i32;
+        eval buffer ev[4]: i32;
+        @eval export fn eval_it() { s[0] = 1; ev[0] = 2; }
+    ";
+    assert!(compile_source(bad_eval, "eval_bad.Wrela", &opts).unwrap_err().contains("EFFECT VIOLATION"));
+
+    let bad_pure = "
+        state buffer s[4]: i32;
+        @pure export fn p() -> i32 { s[0] }
+    ";
+    assert!(compile_source(bad_pure, "pure_bad.Wrela", &opts).unwrap_err().contains("EFFECT VIOLATION"));
+
+    // 6. Valid separated @step / @observe / @eval + new SIMD128 & scalar ops compile & audit cleanly
+    let good_sim = "
+        state buffer pos[4]: i32;
+        input buffer cmd[4]: i32;
+        output buffer obs[4]: i32;
+        eval buffer metrics[4]: i32;
+        @pure
+        fn mix(x: i32, y: i32) -> i32 {
+            let r: i32 = rotl(x, 5) ^ rotr(y, 3);
+            clamp(sat_add(qmul(r, 32768, 16), sat_sub(x, y)), -65536, 65536)
+        }
+        @step
+        export fn step() {
+            pos[0] = mix(pos[0], cmd[0]);
+        }
+        @observe
+        export fn observe() {
+            let a: v128 = i16x8_splat(100);
+            let b: v128 = i16x8_splat(200);
+            let d: v128 = i32x4_dot_i16x8_s(a, b);
+            let sh: v128 = i8x16_shuffle(d, a, 0,1,2,3, 4,5,6,7, 8,9,10,11, 12,13,14,15);
+            obs[0] = pos[0] + i32x4_extract(sh, 0);
+        }
+        @eval
+        export fn eval_step() {
+            metrics[0] = pos[0] - obs[0];
+        }
+    ";
+    let out = compile_source(good_sim, "good_sim.Wrela", &opts)
+        .expect("valid segmented sim with new SIMD ops must compile");
+    let rep = out.audit.expect("audit report");
+    assert!(rep.is_compliant());
+    assert!(out.layout.eval.len > 0);
+    assert!(rep.op_counts.get("i32x4.dot_i16x8_s").copied().unwrap_or(0) >= 1);
+    assert!(rep.op_counts.get("i8x16.shuffle").copied().unwrap_or(0) >= 1);
+    assert!(rep.op_counts.get("i32.rotl").copied().unwrap_or(0) >= 1);
+}
+
+#[test]
+fn phase2_and_4_ir_verifier_wcet_interval_bce_soa_and_par_for_simd() {
+    use wrelac::ir::{compute_wcet, Interpreter};
+    use wrelac::lower_to_ir;
+    use wrelac::parser::parse_source;
+
+    // 1. SoA + par_for auto-vectorization (10 elements = 2x4 SIMD128 + 2 scalar tail) + fix16 qmul
+    let soa_src = "
+        state soa balls[10] {
+            x: fix16,
+            vx: fix16,
+            drag: fix16,
+        }
+        @step
+        export fn init_balls() {
+            for i in 0..10 {
+                balls.x[i] = i * 65536;
+                balls.vx[i] = (i + 1) * 32768;
+                balls.drag[i] = 62259; // ~0.95 in Q16
+            }
+        }
+        @step
+        export fn step_balls() {
+            par_for i in 0..10 {
+                let v: fix16 = balls.vx[i] * balls.drag[i];
+                balls.vx[i] = v;
+                balls.x[i] = balls.x[i] + (v >> 5);
+            }
+        }
+        @observe
+        export fn sum_x() -> i32 {
+            let mut acc: i32 = 0;
+            for i in 0..10 {
+                acc = acc + balls.x[i];
+            }
+            acc
+        }
+    ";
+    let opts2 = CompileOptions::default();
+    let out2 = compile_source(soa_src, "soa_simd.Wrela", &opts2).expect("SoA + par_for compiles");
+    let rep = out2.audit.as_ref().expect("audit");
+    assert!(rep.is_compliant());
+    assert_eq!(out2.opt_stats.par_for_vectorized, 1, "expected par_for to auto-vectorize");
+    assert!(rep.op_counts.get("v128.load").copied().unwrap_or(0) >= 2, "expected v128.load in {:?}", rep.op_counts);
+    assert!(rep.op_counts.get("v128.store").copied().unwrap_or(0) >= 2, "expected v128.store in {:?}", rep.op_counts);
+    assert!(
+        rep.op_counts.get("i64x2.extmul_low_i32x4_s").copied().unwrap_or(0) >= 1,
+        "expected 4-wide vectorized fix16 qmul in {:?}",
+        rep.op_counts
+    );
+    let soa_meta = out2.layout.soa("balls").expect("SoA layout metadata present");
+    assert_eq!(soa_meta.len, 10);
+    assert_eq!(soa_meta.padded_len, 12);
+    assert_eq!(soa_meta.fields.len(), 3);
+
+    // 2. Three-way Tier-0 IR Interpreter parity: -O0 (scalar) == -O2 (4-wide SIMD128 + scalar tail)
+    let prog = parse_source(soa_src, "soa_simd.Wrela").unwrap();
+    let (ir0, _) = lower_to_ir(&prog, &CompileOptions { opt_level: OptLevel::O0, ..Default::default() }).unwrap();
+    let (ir2, _) = lower_to_ir(&prog, &opts2).unwrap();
+    let mut i0 = Interpreter::new(&ir0);
+    let mut i2 = Interpreter::new(&ir2);
+    i0.call(&ir0, "init_balls", &[]).unwrap();
+    i2.call(&ir2, "init_balls", &[]).unwrap();
+    for _ in 0..5 {
+        i0.call(&ir0, "step_balls", &[]).unwrap();
+        i2.call(&ir2, "step_balls", &[]).unwrap();
+    }
+    let s0 = i0.call(&ir0, "sum_x", &[]).unwrap().as_i32();
+    let s2 = i2.call(&ir2, "sum_x", &[]).unwrap().as_i32();
+    assert_eq!(s0, s2, "Tier-0 IR interpreter -O0 scalar vs -O2 SIMD128 mismatch");
+    assert_ne!(s0, 0);
+
+    // 3. Static WCET: bounded `for`/`par_for` has exact finite bound; unbounded `while` returns None
+    let step_fid = ir2.fn_by_name("step_balls").unwrap();
+    let wcet = compute_wcet(&ir2, step_fid).expect("total for/par_for fn must have finite WCET");
+    assert!(wcet > 0 && wcet < 10_000, "unexpected WCET {wcet}");
+
+    let while_prog = parse_source("export fn loop_u(n: i32) -> i32 { let mut i: i32 = 0; while i < n { i += 1; } i }", "w.Wrela").unwrap();
+    let (ir_w, _) = lower_to_ir(&while_prog, &opts2).unwrap();
+    assert!(compute_wcet(&ir_w, ir_w.fn_by_name("loop_u").unwrap()).is_none());
+
+    // 4. Static Interval Bounds-Check Elimination under `--checked`
+    let bce_src = "
+        state buffer arr[8]: i32;
+        export fn fill_safe() -> i32 {
+            for i in 0..8 {
+                arr[i] = i * 3;
+            }
+            arr[7]
+        }
+    ";
+    let checked_opts = CompileOptions {
+        bounds_checked: true,
+        opt_level: OptLevel::O2,
+        ..Default::default()
+    };
+    let bce_out = compile_source(bce_src, "bce.Wrela", &checked_opts).expect("bce compiles");
+    let bce_rep = bce_out.audit.expect("audit");
+    assert!(bce_rep.is_compliant());
+    assert!(
+        bce_out.opt_stats.bounds_checks_eliminated >= 1,
+        "expected interval analysis to eliminate for-loop bounds check"
+    );
+    assert_eq!(
+        bce_rep.op_counts.get("unreachable").copied().unwrap_or(0),
+        0,
+        "expected 0 runtime bounds traps after static interval BCE: {:?}",
+        bce_rep.op_counts
+    );
+
+    // 5. Fixed-point dimensional safety: mixing `fix16` and `bam16` must be rejected at compile time
+    let bad_mix = "
+        export fn bad(a: fix16, b: bam16) -> i32 { a + b }
+    ";
+    let err_mix = compile_source(bad_mix, "mix.Wrela", &opts2).expect_err("fix16 + bam16 must fail");
+    assert!(err_mix.contains("FIXED-POINT TYPE MISMATCH"), "got: {err_mix}");
+}
+
+#[test]
+fn phase4_forward_mode_integer_diff_ad_matches_finite_differences() {
+    use wrelac::ir::{Interpreter, RtVal};
+    use wrelac::lower_to_ir;
+    use wrelac::parser::parse_source;
+
+    // 16-tick ballistic Q16 horizontal rollout with wind + quadratic-style velocity damping
+    let diff_src = "
+        @diff
+        export fn rollout_x(vx0: fix16, wind: fix16, drag: fix16) -> fix16 {
+            let mut x: fix16 = 0;
+            let mut vx: fix16 = vx0;
+            for t in 0..16 {
+                let d: fix16 = vx * drag;
+                vx = d + (wind >> 5);
+                x = x + (vx >> 5);
+            }
+            x
+        }
+    ";
+    let opts = CompileOptions::default();
+    let out = compile_source(diff_src, "diff_sim.Wrela", &opts).expect("@diff compiles");
+    let rep = out.audit.expect("audit");
+    assert!(rep.is_compliant());
+    assert!(rep.exports.contains(&"diff_rollout_x".to_string()));
+
+    let prog = parse_source(diff_src, "diff_sim.Wrela").unwrap();
+    let (ir, _) = lower_to_ir(&prog, &opts).unwrap();
+    let mut interp = Interpreter::new(&ir);
+
+    let vx0 = 5 * 65536;    // 5.0 m/s
+    let wind = 2 * 65536;   // 2.0 m/s^2
+    let drag = 62259;       // ~0.95
+
+    // Exact tangent wrt vx0 (seed dvx0 = 65536 = 1.0 in Q16)
+    let dx_dvx = interp
+        .call(
+            &ir,
+            "diff_rollout_x",
+            &[
+                RtVal::I32(vx0),
+                RtVal::I32(65536),
+                RtVal::I32(wind),
+                RtVal::I32(0),
+                RtVal::I32(drag),
+                RtVal::I32(0),
+            ],
+        )
+        .unwrap()
+        .as_i32();
+    // Central finite difference with eps = 2048 (1/32 m/s): (f(v+eps) - f(v-eps)) * 16
+    let eps = 2048;
+    let f_hi = interp.call(&ir, "rollout_x", &[RtVal::I32(vx0 + eps), RtVal::I32(wind), RtVal::I32(drag)]).unwrap().as_i32();
+    let f_lo = interp.call(&ir, "rollout_x", &[RtVal::I32(vx0 - eps), RtVal::I32(wind), RtVal::I32(drag)]).unwrap().as_i32();
+    let fd_vx = (f_hi - f_lo) * (65536 / (2 * eps));
+    assert!(
+        (dx_dvx - fd_vx).abs() < 512,
+        "AD ∂x/∂vx0={dx_dvx} vs FD={fd_vx} (diff={})",
+        (dx_dvx - fd_vx).abs()
+    );
+
+    // Exact tangent wrt wind (seed dwind = 65536)
+    let dx_dwind = interp
+        .call(
+            &ir,
+            "diff_rollout_x",
+            &[
+                RtVal::I32(vx0),
+                RtVal::I32(0),
+                RtVal::I32(wind),
+                RtVal::I32(65536),
+                RtVal::I32(drag),
+                RtVal::I32(0),
+            ],
+        )
+        .unwrap()
+        .as_i32();
+    let fw_hi = interp.call(&ir, "rollout_x", &[RtVal::I32(vx0), RtVal::I32(wind + eps), RtVal::I32(drag)]).unwrap().as_i32();
+    let fw_lo = interp.call(&ir, "rollout_x", &[RtVal::I32(vx0), RtVal::I32(wind - eps), RtVal::I32(drag)]).unwrap().as_i32();
+    let fd_wind = (fw_hi - fw_lo) * (65536 / (2 * eps));
+    assert!(
+        (dx_dwind - fd_wind).abs() < 512,
+        "AD ∂x/∂wind={dx_dwind} vs FD={fd_wind} (diff={})",
+        (dx_dwind - fd_wind).abs()
+    );
+}
+
+#[test]
+fn phase5_wrela_micro_dual_tier_synthesis_and_masked_decoding() {
+    use wrelac::ir::{Interpreter, RtVal};
+    use wrelac::micro::*;
+    use wrelac::compile_ir_module;
+
+    // 1. Multi-force Wrela-Micro program: gravity + wind + Magnus + quadratic drag + thermal updraft
+    let prog = MicroProg::new(vec![
+        // ay += -642253 (std gravity)
+        MicroOp::PushConst(-642253),
+        MicroOp::AddAy,
+        // ax += +235930 (wind) + q16_mul(vz, 39322) (Magnus)
+        MicroOp::PushConst(235930),
+        MicroOp::PushVz,
+        MicroOp::PushConst(39322),
+        MicroOp::Q16Mul,
+        MicroOp::Add,
+        MicroOp::AddAx,
+        // az -= q16_mul(q16_mul(vz, abs(vz)), 9175) (quadratic drag)
+        MicroOp::PushVz,
+        MicroOp::PushVz,
+        MicroOp::Abs,
+        MicroOp::Q16Mul,
+        MicroOp::PushConst(9175),
+        MicroOp::Q16Mul,
+        MicroOp::Neg,
+        MicroOp::AddAz,
+        // if z > 157286: ay += 249037 (thermal updraft via StepGt + Select)
+        MicroOp::PushZ,
+        MicroOp::PushConst(157286),
+        MicroOp::StepGt,
+        MicroOp::PushConst(249037),
+        MicroOp::PushConst(0),
+        MicroOp::Select,
+        MicroOp::AddAy,
+    ]);
+    prog.validate().expect("valid Wrela-Micro program");
+
+    let st0 = MicroState {
+        x: 0,
+        y: 98304,
+        z: 180000,
+        vx: 65536,
+        vy: 131072,
+        vz: 327680,
+        mass: 65536,
+        temp: 20000,
+        charge: 0,
+    };
+    let d_tier0 = eval_tier0(&prog, &st0).unwrap();
+
+    // Tier-1 direct IR lowering + verification + Tier-0 IR interpreter + audited WASM compile
+    let ir_mod = lower_micro_to_ir(&prog).expect("lower micro to IR");
+    let compiled = compile_ir_module(ir_mod.clone(), &CompileOptions::default()).expect("compile micro IR to WASM");
+    let rep = compiled.audit.expect("audit");
+    assert!(rep.is_compliant());
+
+    let mut interp = Interpreter::new(&ir_mod);
+    let in_base = ir_mod.layout.buffer("micro_in").unwrap().base as usize;
+    let out_base = ir_mod.layout.buffer("micro_out").unwrap().base as usize;
+    for (i, v) in st0.to_array().iter().enumerate() {
+        interp.mem[in_base + i * 4..in_base + i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    interp.call(&ir_mod, "eval_micro", &[]).unwrap();
+    let mut got = [0i32; 5];
+    for i in 0..5 {
+        got[i] = i32::from_le_bytes(interp.mem[out_base + i * 4..out_base + i * 4 + 4].try_into().unwrap());
+    }
+    assert_eq!(got, d_tier0.to_array(), "Wrela-Micro Tier-0 vs Tier-1 IR mismatch");
+
+    // 56-tick rollout parity between Tier-0 and Tier-1 IR
+    let mut st_t0 = st0;
+    rollout_tier0(&prog, &mut st_t0, 56, 11796).unwrap();
+    let st_base = ir_mod.layout.buffer("micro_state").unwrap().base as usize;
+    for (i, v) in st0.to_array().iter().enumerate() {
+        interp.mem[st_base + i * 4..st_base + i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    interp.call(&ir_mod, "rollout_micro", &[RtVal::I32(56), RtVal::I32(11796)]).unwrap();
+    let mut st_t1 = [0i32; 9];
+    for i in 0..9 {
+        st_t1[i] = i32::from_le_bytes(interp.mem[st_base + i * 4..st_base + i * 4 + 4].try_into().unwrap());
+    }
+    assert_eq!(st_t1, st_t0.to_array(), "Wrela-Micro 56-tick rollout Tier-0 vs Tier-1 mismatch");
+
+    // 2. Masked autoregressive decoding: 200 random masked programs must ALL pass validate() & eval_tier0()!
+    let vocab = [
+        MicroOp::PushX, MicroOp::PushY, MicroOp::PushZ, MicroOp::PushVx, MicroOp::PushVy, MicroOp::PushVz,
+        MicroOp::PushConst(-642253), MicroOp::PushConst(65536), MicroOp::Neg, MicroOp::Abs, MicroOp::Shr5,
+        MicroOp::Add, MicroOp::Sub, MicroOp::Q16Mul, MicroOp::Min, MicroOp::Max, MicroOp::StepGt,
+        MicroOp::Select, MicroOp::Clamp, MicroOp::AddAx, MicroOp::AddAy, MicroOp::AddAz,
+    ];
+    let mut rng = 0x9E37_79B9u32;
+    for _ in 0..200 {
+        let len = 10usize;
+        let mut ops = Vec::with_capacity(len);
+        let mut depth = 0usize;
+        for step in 0..len {
+            let rem = len - step;
+            let valid: Vec<MicroOp> = vocab
+                .iter()
+                .copied()
+                .filter(|&op| {
+                    if !is_valid_next_op(op, depth, rem) {
+                        return false;
+                    }
+                    // Ensure final token lands at depth == 0
+                    if rem == 1 {
+                        (depth as isize + op.stack_delta()) == 0
+                    } else {
+                        true
+                    }
+                })
+                .collect();
+            if valid.is_empty() {
+                break;
+            }
+            rng ^= rng << 13;
+            rng ^= rng >> 17;
+            rng ^= rng << 5;
+            let chosen = valid[(rng as usize) % valid.len()];
+            depth = (depth as isize + chosen.stack_delta()) as usize;
+            ops.push(chosen);
+        }
+        if depth == 0 {
+            let mp = MicroProg::new(ops);
+            mp.validate().expect("masked decoding must produce 100% valid Wrela-Micro");
+            eval_tier0(&mp, &st0).expect("masked program must evaluate cleanly");
+        }
+    }
+}
+
+#[test]
+fn circuit_plan_phase1_dimensional_micro_and_param_fitting() {
+    use wrelac::compile_ir_module;
+    use wrelac::ir::{Interpreter, RtVal};
+    use wrelac::micro::*;
+
+    // 1. Physically valid gravity + drag + Hooke spring passes validate_dimensional
+    let valid_law = MicroProg::new(vec![
+        MicroOp::PushParam(0), // ACCEL (gravity)
+        MicroOp::AddAy,
+        MicroOp::PushVy,       // VEL
+        MicroOp::PushParam(2), // INV_T (drag)
+        MicroOp::Q16Mul,       // VEL * INV_T = ACCEL
+        MicroOp::AddAy,
+        MicroOp::PushY,        // LEN
+        MicroOp::PushParam(4), // INV_T2 (spring)
+        MicroOp::Q16Mul,       // LEN * INV_T2 = ACCEL
+        MicroOp::AddAy,
+    ]);
+    valid_law
+        .validate_dimensional(&DEFAULT_PARAM_DIMS)
+        .expect("physically consistent gravity+drag+spring must pass dimensional validation");
+
+    // 2. Dimensionally invalid programs MUST be rejected
+    let bad_len_plus_vel = MicroProg::new(vec![MicroOp::PushX, MicroOp::PushVx, MicroOp::Add, MicroOp::AddAx]);
+    assert!(bad_len_plus_vel.validate_dimensional(&DEFAULT_PARAM_DIMS).is_err());
+
+    let bad_len_into_accel = MicroProg::new(vec![MicroOp::PushY, MicroOp::AddAy]);
+    assert!(bad_len_into_accel.validate_dimensional(&DEFAULT_PARAM_DIMS).is_err());
+
+    let bad_non_scalar_cond = MicroProg::new(vec![
+        MicroOp::PushX,        // LEN (not SCALAR!)
+        MicroOp::PushParam(0), // ACCEL
+        MicroOp::PushParam(1), // ACCEL
+        MicroOp::Select,
+        MicroOp::AddAy,
+    ]);
+    assert!(bad_non_scalar_cond.validate_dimensional(&DEFAULT_PARAM_DIMS).is_err());
+
+    // Polymorphic zero comparison `y > 0` -> SCALAR is valid
+    let valid_zero_cmp = MicroProg::new(vec![
+        MicroOp::PushY,
+        MicroOp::PushConst(0),
+        MicroOp::StepGt,
+        MicroOp::SetGate,
+    ]);
+    valid_zero_cmp
+        .validate_dimensional(&DEFAULT_PARAM_DIMS)
+        .expect("y > 0 -> gate must pass dimensional validation");
+
+    // 3. Canonical redundancy masks: double Neg, self-Sub, and non-canonical commutative order blocked
+    let mut st = MicroDecodeState::new(DEFAULT_PARAM_DIMS, true);
+    st.push_op(MicroOp::PushX).unwrap();
+    st.push_op(MicroOp::Neg).unwrap();
+    assert!(!st.is_valid_next_op(MicroOp::Neg, 4), "Neg after Neg must be masked");
+    assert!(!st.is_valid_next_op(MicroOp::Abs, 4), "Abs after Neg must be masked");
+
+    let mut st_sub = MicroDecodeState::new(DEFAULT_PARAM_DIMS, true);
+    st_sub.push_op(MicroOp::PushX).unwrap();
+    st_sub.push_op(MicroOp::PushX).unwrap();
+    assert!(!st_sub.is_valid_next_op(MicroOp::Sub, 4), "x - x must be masked");
+    assert!(!st_sub.is_valid_next_op(MicroOp::Min, 4), "min(x, x) must be masked");
+
+    // 4. Valid-branching reduction measurement: unmasked vs. dimensional+canonical
+    let vocab = default_micro_vocab();
+    let mut unmasked_sum = 0usize;
+    let mut dim_sum = 0usize;
+    let mut canon_sum = 0usize;
+    let mut samples_measured = 0usize;
+    let mut rng: u64 = 0x1234_5678_9ABC_DEF0;
+    for _ in 0..40 {
+        let mut dec = MicroDecodeState::new(DEFAULT_PARAM_DIMS, true);
+        let len = 8usize;
+        for step in 0..len {
+            let rem = len - step;
+            let n_unmasked = vocab
+                .iter()
+                .filter(|&&op| is_valid_next_op(op, dec.depth(), rem))
+                .count();
+            let mut dec_nocanon = dec.clone();
+            dec_nocanon.canonical_pruning = false;
+            let n_dim = dec_nocanon
+                .valid_op_mask(&vocab, rem)
+                .into_iter()
+                .filter(|&b| b)
+                .count();
+            let mask_canon = dec.valid_op_mask(&vocab, rem);
+            let valid_canon: Vec<MicroOp> = vocab
+                .iter()
+                .zip(&mask_canon)
+                .filter_map(|(&op, &ok)| ok.then_some(op))
+                .collect();
+            unmasked_sum += n_unmasked;
+            dim_sum += n_dim;
+            canon_sum += valid_canon.len();
+            samples_measured += 1;
+            if valid_canon.is_empty() {
+                break;
+            }
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            let chosen = valid_canon[(rng as usize) % valid_canon.len()];
+            dec.push_op(chosen).unwrap();
+        }
+    }
+    assert!(samples_measured > 100);
+    assert!(
+        dim_sum < unmasked_sum && canon_sum <= dim_sum,
+        "expected strict branching reduction: unmasked={unmasked_sum}, dim={dim_sum}, canon={canon_sum}"
+    );
+    // Dimensional + canonical pruning must cut valid branching meaningfully (>= 20% reduction
+    // even against the strictly deadlock-free stack-only baseline).
+    assert!(
+        canon_sum * 100 <= unmasked_sum * 80,
+        "expected >=20% branching reduction: unmasked={unmasked_sum}, canon={canon_sum}"
+    );
+
+    // 5. 4-probe behavioral fingerprinting deduplicates algebraically equivalent programs
+    let p_abc_1 = MicroProg::new(vec![
+        MicroOp::PushParam(0),
+        MicroOp::PushParam(1),
+        MicroOp::Add,
+        MicroOp::PushVy,
+        MicroOp::PushParam(2),
+        MicroOp::Q16Mul,
+        MicroOp::Add,
+        MicroOp::AddAy,
+    ]);
+    let p_abc_2 = MicroProg::new(vec![
+        MicroOp::PushVy,
+        MicroOp::PushParam(2),
+        MicroOp::Q16Mul,
+        MicroOp::PushParam(1),
+        MicroOp::PushParam(0),
+        MicroOp::Add,
+        MicroOp::Add,
+        MicroOp::AddAy,
+    ]);
+    let p_diff = MicroProg::new(vec![
+        MicroOp::PushParam(0),
+        MicroOp::PushParam(1),
+        MicroOp::Sub,
+        MicroOp::AddAy,
+    ]);
+    let fp1 = fingerprint_tier0(&p_abc_1, &FINGERPRINT_PARAMS).unwrap();
+    let fp2 = fingerprint_tier0(&p_abc_2, &FINGERPRINT_PARAMS).unwrap();
+    let fp3 = fingerprint_tier0(&p_diff, &FINGERPRINT_PARAMS).unwrap();
+    assert_eq!(fp1, fp2, "equivalent programs must share identical 4-probe fingerprint");
+    assert_ne!(fp1, fp3, "distinct programs must have distinct 4-probe fingerprints");
+
+    // 6. Dual-number parameter fitting recovers ground-truth gravity, drag & spring constants!
+    let true_params: [i32; MICRO_NUM_PARAMS] = [
+        -642253, // -9.80 Q16 (gravity)
+        0,
+        -26214,  // -0.40 Q16 (drag)
+        0,
+        -98304,  // -1.50 Q16 (spring)
+        0,
+        0,
+        0,
+    ];
+    let samples: Vec<(MicroState, MicroDeltas)> = FINGERPRINT_PROBES
+        .iter()
+        .map(|&s| (s, eval_tier0_with_params(&valid_law, &s, &true_params).unwrap()))
+        .collect();
+    let (fitted, init_mse, final_mse) =
+        fit_params_dual(&valid_law, &samples, [0; MICRO_NUM_PARAMS], 500, 0.4).unwrap();
+    assert!(
+        final_mse < init_mse * 1e-4 && final_mse < 1e-4,
+        "expected strong parameter convergence: init_mse={init_mse}, final_mse={final_mse}"
+    );
+    assert!((fitted[0] - true_params[0]).abs() < 256, "gravity mismatch: {} vs {}", fitted[0], true_params[0]);
+    assert!((fitted[2] - true_params[2]).abs() < 256, "drag mismatch: {} vs {}", fitted[2], true_params[2]);
+    assert!((fitted[4] - true_params[4]).abs() < 256, "spring mismatch: {} vs {}", fitted[4], true_params[4]);
+
+    // 7. Tier-0 vs Tier-1 parity with baked `Param(u8)` values
+    let st0 = FINGERPRINT_PROBES[0];
+    let d_t0 = eval_tier0_with_params(&valid_law, &st0, &true_params).unwrap();
+    let ir_mod = lower_micro_to_ir_with_params(&valid_law, &true_params).unwrap();
+    let compiled = compile_ir_module(ir_mod.clone(), &CompileOptions::default()).unwrap();
+    assert!(compiled.audit.unwrap().is_compliant());
+    let mut interp = Interpreter::new(&ir_mod);
+    let in_base = ir_mod.layout.buffer("micro_in").unwrap().base as usize;
+    let out_base = ir_mod.layout.buffer("micro_out").unwrap().base as usize;
+    for (i, v) in st0.to_array().iter().enumerate() {
+        interp.mem[in_base + i * 4..in_base + i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    interp.call(&ir_mod, "eval_micro", &[]).unwrap();
+    let mut got = [0i32; 5];
+    for i in 0..5 {
+        got[i] = i32::from_le_bytes(interp.mem[out_base + i * 4..out_base + i * 4 + 4].try_into().unwrap());
+    }
+    assert_eq!(got, d_t0.to_array(), "Param(u8) Tier-0 vs Tier-1 IR mismatch");
+
+    // Verify 20-tick rollout with params matches Tier-0 bit-for-bit
+    let mut st_t0 = st0;
+    rollout_tier0_with_params(&valid_law, &mut st_t0, &true_params, 20, 0).unwrap();
+    let st_base = ir_mod.layout.buffer("micro_state").unwrap().base as usize;
+    for (i, v) in st0.to_array().iter().enumerate() {
+        interp.mem[st_base + i * 4..st_base + i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    interp.call(&ir_mod, "rollout_micro", &[RtVal::I32(20), RtVal::I32(0)]).unwrap();
+    let mut got_st = [0i32; 9];
+    for i in 0..9 {
+        got_st[i] = i32::from_le_bytes(interp.mem[st_base + i * 4..st_base + i * 4 + 4].try_into().unwrap());
+    }
+    assert_eq!(got_st, st_t0.to_array(), "Param(u8) rollout Tier-0 vs Tier-1 mismatch");
+}
+
+#[test]
+fn circuit_plan_phase3_tnum_capabilities_tropical_lut4_and_i16x8() {
+    use wrelac::ir::{analyze_tnum_intervals, Interpreter, Interval, RtVal, Tnum};
+
+    // 1. Exhaustive / fuzzed soundness check of Linux eBPF Tnum transfer equations (1,000 random pairs)
+    let mut rng: u64 = 0xDEAD_BEEF_CAFE_BABEu64;
+    let mut next_u32 = || -> u32 {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng as u32
+    };
+    let contains = |t: Tnum, x: u32| -> bool {
+        assert_eq!(t.value & t.mask, 0, "tnum invariant (value & mask) == 0 violated!");
+        ((x as u64) & !t.mask) == t.value
+    };
+    for _ in 0..1000 {
+        let a = next_u32();
+        let b = next_u32();
+        let ma = (next_u32() & 0x0F0F_0F0F) as u64;
+        let mb = (next_u32() & 0x00FF_00FF) as u64;
+        let ta = Tnum { value: (a as u64) & !ma, mask: ma };
+        let tb = Tnum { value: (b as u64) & !mb, mask: mb };
+        assert!(contains(ta, a) && contains(tb, b));
+        assert!(contains(ta.add(tb), a.wrapping_add(b)), "tnum_add unsound!");
+        assert!(contains(ta.sub(tb), a.wrapping_sub(b)), "tnum_sub unsound!");
+        assert!(contains(ta.and(tb), a & b), "tnum_and unsound!");
+        assert!(contains(ta.or(tb), a | b), "tnum_or unsound!");
+        assert!(contains(ta.xor(tb), a ^ b), "tnum_xor unsound!");
+        let sh = next_u32() & 31;
+        assert!(contains(ta.shl(sh), a.wrapping_shl(sh)), "tnum_shl unsound!");
+        assert!(contains(ta.shr_u(sh), a.wrapping_shr(sh)), "tnum_shr_u unsound!");
+        assert!(contains(ta.shr_s(sh), ((a as i32).wrapping_shr(sh)) as u32), "tnum_shr_s unsound!");
+        let tj = ta.join(tb);
+        assert!(contains(tj, a) && contains(tj, b), "tnum_join unsound!");
+    }
+
+    // 2. Orthogonal capability checker accepts valid @comb / @linear / @tropical / @lut4 and rejects violations
+    let opts = CompileOptions::default();
+    let valid_caps = "
+        @comb @linear
+        export fn lin_mix(a: i32, b: i32) -> i32 {
+            (a * 3) + (b << 2) - a
+        }
+        @comb @tropical
+        export fn trop_dist(x: i32, y: i32) -> i32 {
+            let cx: i32 = clamp(x, -1000, 1000);
+            let cy: i32 = clamp(y, -1000, 1000);
+            min(cx + 50, cy + 50)
+        }
+        @comb @lut4
+        export fn lut_fn(x: i32) -> i32 {
+            let k: i32 = x & 15;
+            clamp(((k * k) - (k * 3)) >> 1, -120, 120)
+        }
+    ";
+    let comp_caps = compile_source(valid_caps, "valid_caps.Wrela", &opts).expect("valid capabilities must compile");
+    let rep = comp_caps.audit.as_ref().expect("audit");
+    assert!(rep.is_compliant());
+    assert!(
+        comp_caps.opt_stats.tropical_rewrites >= 1,
+        "expected overflow-guarded tropical distributivity rewrite, stats={:?}",
+        comp_caps.opt_stats
+    );
+    assert!(
+        comp_caps.opt_stats.lut4_lowered >= 1,
+        "expected @lut4 swizzle lowering, stats={:?}",
+        comp_caps.opt_stats
+    );
+    assert!(
+        rep.op_counts.get("i8x16.swizzle").copied().unwrap_or(0) >= 1,
+        "expected i8x16.swizzle in audited WASM op_counts: {:?}",
+        rep.op_counts
+    );
+
+    // Rejections with exact actionable diagnostics:
+    let bad_linear = "
+        @linear export fn bad_l(a: i32, b: i32) -> i32 { min(a, b) }
+    ";
+    assert!(compile_source(bad_linear, "bad_l.Wrela", &opts).unwrap_err().contains("CAPABILITY VIOLATION in @linear"));
+
+    let bad_tropical = "
+        @tropical export fn bad_t(a: i32, b: i32) -> i32 { a * b }
+    ";
+    assert!(compile_source(bad_tropical, "bad_t.Wrela", &opts).unwrap_err().contains("CAPABILITY VIOLATION in @tropical"));
+
+    let bad_comb = "
+        state buffer s[4]: i32;
+        @comb export fn bad_c(x: i32) -> i32 { if x > 0 { 1 } else { 2 } }
+    ";
+    assert!(compile_source(bad_comb, "bad_c.Wrela", &opts).unwrap_err().contains("CAPABILITY VIOLATION in @comb"));
+
+    // 3. `i16x8` SIMD narrowing on bounded `par_for` loops (both `u16` and clamped `i32`!)
+    let narrow_src = "
+        state buffer src[20]: i32;
+        state buffer dst[20]: i32;
+        export fn run_narrow() {
+            par_for i in 0..20 {
+                let v: i32 = clamp(src[i], -1000, 1000);
+                dst[i] = min(v + 50, 500);
+            }
+        }
+    ";
+    let opts_o0 = CompileOptions { opt_level: OptLevel::O0, ..Default::default() };
+    let comp_o0 = compile_source(narrow_src, "narrow.Wrela", &opts_o0).unwrap();
+    let comp_o2 = compile_source(narrow_src, "narrow.Wrela", &opts).unwrap();
+    assert!(comp_o2.audit.as_ref().unwrap().is_compliant());
+    assert!(
+        comp_o2.opt_stats.par_for_narrowed_i16x8 >= 1,
+        "expected i16x8 SIMD narrowing on clamped par_for, stats={:?}",
+        comp_o2.opt_stats
+    );
+    assert!(
+        comp_o2.audit.as_ref().unwrap().op_counts.get("i16x8.add").copied().unwrap_or(0) >= 1
+            || comp_o2.audit.as_ref().unwrap().op_counts.get("i16x8.min_s").copied().unwrap_or(0) >= 1,
+        "expected i16x8 SIMD instructions in narrowed WASM: {:?}",
+        comp_o2.audit.as_ref().unwrap().op_counts
+    );
+
+    // Verify 0-LSB IR Interpreter parity on lut_fn, trop_dist, and run_narrow (including extreme i32::MIN/MAX!)
+    let ir_mod = wrelac::compile_source_to_ir(valid_caps, "valid_caps.Wrela", &opts).unwrap();
+    let mut interp = Interpreter::new(&ir_mod);
+    for x in 0..32i32 {
+        let got = interp.call(&ir_mod, "lut_fn", &[RtVal::I32(x)]).unwrap().as_i32();
+        let k = x & 15;
+        let exp = (((k * k) - (k * 3)) >> 1).clamp(-120, 120);
+        assert_eq!(got, exp, "@lut4 swizzle mismatch on x={x}");
+    }
+    for (x, y) in [(-5000, 200), (10000, -10000), (0, 50), (999, 998)] {
+        let got = interp.call(&ir_mod, "trop_dist", &[RtVal::I32(x), RtVal::I32(y)]).unwrap().as_i32();
+        let exp = (x.clamp(-1000, 1000) + 50).min(y.clamp(-1000, 1000) + 50);
+        assert_eq!(got, exp, "tropical distributivity mismatch on ({x}, {y})");
+    }
+
+    // Verify i16x8 narrowed par_for matches scalar on extreme inputs (i32::MIN, i32::MAX, boundary values)
+    let ir_n_o0 = wrelac::compile_source_to_ir(narrow_src, "narrow.Wrela", &opts_o0).unwrap();
+    let ir_n_o2 = wrelac::compile_source_to_ir(narrow_src, "narrow.Wrela", &opts).unwrap();
+    let mut i0 = Interpreter::new(&ir_n_o0);
+    let mut i2 = Interpreter::new(&ir_n_o2);
+    let sb = ir_n_o0.layout.buffer("src").unwrap().base as usize;
+    let db = ir_n_o0.layout.buffer("dst").unwrap().base as usize;
+    let test_vals: [i32; 20] = [
+        i32::MIN, i32::MAX, -32769, -32768, -1001, -1000, -500, -1, 0, 1,
+        449, 450, 451, 500, 999, 1000, 1001, 32767, 32768, 123456,
+    ];
+    for (idx, &v) in test_vals.iter().enumerate() {
+        i0.mem[sb + idx * 4..sb + idx * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        i2.mem[sb + idx * 4..sb + idx * 4 + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    i0.call(&ir_n_o0, "run_narrow", &[]).unwrap();
+    i2.call(&ir_n_o2, "run_narrow", &[]).unwrap();
+    assert_eq!(
+        &i0.mem[db..db + 80],
+        &i2.mem[db..db + 80],
+        "i16x8 narrowed par_for diverged from scalar -O0 on extreme inputs!"
+    );
+
+    // Silence unused imports if needed and double-check analyze_tnum_intervals directly
+    let abs = analyze_tnum_intervals(&ir_mod.funcs[0]);
+    assert!(abs.values().all(|a| a.iv.lo <= a.iv.hi && (a.tnum.value & a.tnum.mask) == 0));
+    let _ = (comp_o0.wasm_bytes.len(), Interval::TOP_I32);
+}
+
+#[test]
+fn circuit_plan_phase4_coi_slicing_buffer_fusion_and_temporal_fusion() {
+    use wrelac::ir::{compute_wcet, Interpreter, RtVal};
+    use wrelac::ir_opt::OptFlags;
+    use wrelac::slice::count_block_ops;
+    use wrelac::{compile_source_to_ir, compile_source_with_flags};
+
+    let opts = CompileOptions::default();
+    let opts_o0 = CompileOptions { opt_level: OptLevel::O0, ..Default::default() };
+
+    // 1. Cone-of-Influence (COI) Output Slicing (`@slice(goal_out)`)
+    let coi_src = "
+        state buffer ball_y[1]: i32;
+        state buffer ball_vy[1]: i32;
+        state buffer unrelated_grid[32]: i32;
+        output buffer goal_out[1]: i32;
+        output buffer pixels[32]: i32;
+
+        @slice(goal_out)
+        export fn sim_step() {
+            // Relevant physics subsystem (cross-tick feedback: ball_vy <-> ball_y -> goal_out)
+            ball_vy[0] = ball_vy[0] - 10;
+            ball_y[0] = ball_y[0] + ball_vy[0];
+            if ball_y[0] < 0 {
+                ball_y[0] = 0;
+                ball_vy[0] = -(ball_vy[0] >> 1);
+            }
+            goal_out[0] = if ball_y[0] < 50 { 1 } else { 0 };
+
+            // Completely unrelated heavy rendering/grid subsystem
+            for i in 0..32 {
+                unrelated_grid[i] = (unrelated_grid[i] * 3 + i) ^ 17;
+                pixels[i] = unrelated_grid[i] + 99;
+            }
+        }
+    ";
+    let comp_coi = compile_source(coi_src, "coi.Wrela", &opts).expect("compile COI");
+    assert!(comp_coi.audit.as_ref().unwrap().is_compliant());
+    assert!(
+        comp_coi.opt_stats.coi_ops_removed >= 10,
+        "expected COI to slice away unrelated_grid/pixels loops, got {:?}",
+        comp_coi.opt_stats
+    );
+
+    let ir_coi = compile_source_to_ir(coi_src, "coi.Wrela", &opts).unwrap();
+    let fi_full = ir_coi.fn_by_name("sim_step").unwrap();
+    let fi_slice = ir_coi.fn_by_name("slice_sim_step").unwrap();
+    let ops_full = count_block_ops(&ir_coi.funcs[fi_full.0 as usize].body);
+    let ops_slice = count_block_ops(&ir_coi.funcs[fi_slice.0 as usize].body);
+    assert!(ops_slice < ops_full, "sliced fn must be strictly smaller: {ops_slice} vs {ops_full}");
+    let wcet_full = compute_wcet(&ir_coi, fi_full).unwrap();
+    let wcet_slice = compute_wcet(&ir_coi, fi_slice).unwrap();
+    assert!(wcet_slice * 4 < wcet_full, "expected >4x WCET reduction: slice={wcet_slice} vs full={wcet_full}");
+
+    // Verify 0-LSB parity on `goal_out` across 20 consecutive ticks!
+    let mut i_full = Interpreter::new(&ir_coi);
+    let mut i_slice = Interpreter::new(&ir_coi);
+    let by_base = ir_coi.layout.buffer("ball_y").unwrap().base as usize;
+    let bvy_base = ir_coi.layout.buffer("ball_vy").unwrap().base as usize;
+    let go_base = ir_coi.layout.buffer("goal_out").unwrap().base as usize;
+    for interp in [&mut i_full, &mut i_slice] {
+        interp.mem[by_base..by_base + 4].copy_from_slice(&200i32.to_le_bytes());
+        interp.mem[bvy_base..bvy_base + 4].copy_from_slice(&25i32.to_le_bytes());
+    }
+    for tick in 0..20 {
+        i_full.call(&ir_coi, "sim_step", &[]).unwrap();
+        i_slice.call(&ir_coi, "slice_sim_step", &[]).unwrap();
+        let g_full = i32::from_le_bytes(i_full.mem[go_base..go_base + 4].try_into().unwrap());
+        let g_slice = i32::from_le_bytes(i_slice.mem[go_base..go_base + 4].try_into().unwrap());
+        assert_eq!(g_full, g_slice, "COI slice goal_out diverged at tick {tick}");
+    }
+
+    // Per-pass isolation flag `--no-coi` disables slicing cleanly
+    let comp_nocoi = compile_source_with_flags(
+        coi_src,
+        "coi.Wrela",
+        &opts,
+        OptFlags { enable_coi: false, ..Default::default() },
+    )
+    .unwrap();
+    assert_eq!(comp_nocoi.opt_stats.coi_ops_removed, 0);
+
+    // 2. Zero-Alias Cross-Subsystem `scratch` Buffer Fusion
+    let fuse_buf_src = "
+        input buffer src[16]: i32;
+        scratch buffer tmp[16]: i32;
+        output buffer dst[16]: i32;
+
+        export fn pipeline() {
+            for i in 0..16 {
+                tmp[i] = (src[i] * 3) + 7;
+            }
+            for i in 0..16 {
+                dst[i] = tmp[i] ^ 11;
+            }
+        }
+    ";
+    let comp_fb = compile_source(fuse_buf_src, "fuse_buf.Wrela", &opts).unwrap();
+    assert!(comp_fb.audit.as_ref().unwrap().is_compliant());
+    assert_eq!(comp_fb.opt_stats.bufs_fused, 1, "expected scratch buffer fusion");
+
+    let ir_fb0 = compile_source_to_ir(fuse_buf_src, "fuse_buf.Wrela", &opts_o0).unwrap();
+    let ir_fb2 = compile_source_to_ir(fuse_buf_src, "fuse_buf.Wrela", &opts).unwrap();
+    let mut ifb0 = Interpreter::new(&ir_fb0);
+    let mut ifb2 = Interpreter::new(&ir_fb2);
+    let sb = ir_fb0.layout.buffer("src").unwrap().base as usize;
+    let db = ir_fb0.layout.buffer("dst").unwrap().base as usize;
+    for k in 0..16 {
+        let v = (k as i32) * 19 - 50;
+        ifb0.mem[sb + k * 4..sb + k * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        ifb2.mem[sb + k * 4..sb + k * 4 + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    ifb0.call(&ir_fb0, "pipeline", &[]).unwrap();
+    ifb2.call(&ir_fb2, "pipeline", &[]).unwrap();
+    assert_eq!(&ifb0.mem[db..db + 64], &ifb2.mem[db..db + 64], "fused scratch buffer output diverged!");
+
+    // Negative soundness check: `state` buffer MUST NOT be eliminated by scratch fusion!
+    let no_fuse_state = "
+        input buffer src[16]: i32;
+        state buffer persist[16]: i32;
+        output buffer dst[16]: i32;
+        export fn pipeline() {
+            for i in 0..16 { persist[i] = src[i] + 1; }
+            for i in 0..16 { dst[i] = persist[i] * 2; }
+        }
+    ";
+    let comp_nfs = compile_source(no_fuse_state, "no_fuse_state.Wrela", &opts).unwrap();
+    assert_eq!(comp_nfs.opt_stats.bufs_fused, 0, "state buffer must never be fused away!");
+
+    // 3. Multi-Tick Temporal Fusion (`@fuse_ticks(4)`) + dynamic-alias safety
+    let fuse_tick_src = "
+        state buffer pos[4]: i32;
+        state buffer vel[4]: i32;
+
+        @fuse_ticks(4)
+        export fn substep(idx: i32) {
+            vel[0] = vel[0] - 8;
+            pos[0] = pos[0] + vel[0];
+            pos[idx & 3] = pos[idx & 3] + 1;
+        }
+    ";
+    let comp_ft = compile_source(fuse_tick_src, "fuse_tick.Wrela", &opts).unwrap();
+    assert!(comp_ft.audit.as_ref().unwrap().is_compliant());
+    assert_eq!(comp_ft.opt_stats.ticks_fused, 1);
+
+    let ir_ft = compile_source_to_ir(fuse_tick_src, "fuse_tick.Wrela", &opts).unwrap();
+    let mut i_seq = Interpreter::new(&ir_ft);
+    let mut i_fus = Interpreter::new(&ir_ft);
+    let pb = ir_ft.layout.buffer("pos").unwrap().base as usize;
+    let vb = ir_ft.layout.buffer("vel").unwrap().base as usize;
+    for interp in [&mut i_seq, &mut i_fus] {
+        interp.mem[pb..pb + 4].copy_from_slice(&1000i32.to_le_bytes());
+        interp.mem[vb..vb + 4].copy_from_slice(&40i32.to_le_bytes());
+    }
+    // Test both idx=0 (aliases pos[0]!) and idx=2 (disjoint!)
+    for idx in [0i32, 2] {
+        for _ in 0..4 {
+            i_seq.call(&ir_ft, "substep", &[RtVal::I32(idx)]).unwrap();
+        }
+        i_fus.call(&ir_ft, "fused_substep", &[RtVal::I32(idx)]).unwrap();
+        let h_seq = i_seq.call(&ir_ft, "state_hash", &[]).unwrap().as_i32();
+        let h_fus = i_fus.call(&ir_ft, "state_hash", &[]).unwrap().as_i32();
+        assert_eq!(h_seq, h_fus, "fused_substep state_hash diverged for idx={idx}!");
+    }
+}
+
+#[test]
+fn circuit_plan_phase5_comptime_reflection_and_staged_evaluation() {
+    use wrelac::compile_source_to_ir;
+    use wrelac::ir::{Interpreter, RtVal};
+
+    let opts = CompileOptions::default();
+
+    let src = "
+        struct Body {
+            x: i32,
+            y: i32,
+            vy: i32,
+        }
+
+        state soa Particles[8] {
+            px: i32,
+            py: i32,
+            vx: i32,
+        }
+
+        @comptime
+        fn fib(n: i32) -> i32 {
+            let mut a: i32 = 0;
+            let mut b: i32 = 1;
+            for i in 0..n {
+                let t: i32 = a + b;
+                a = b;
+                b = t;
+            }
+            a
+        }
+
+        @comptime
+        fn relu_quad(k: i32) -> i32 {
+            clamp(((k * k) >> 1) - 10, -120, 120)
+        }
+
+        const BODY_BYTES: i32 = @size_of(Body);
+        const VY_OFF: i32 = @offset_of(Body, vy);
+        const FIB_10: i32 = fib(10);
+
+        export fn get_meta() -> i32 {
+            BODY_BYTES * 1000 + VY_OFF * 100 + @field_count(Body) * 10 + @len(Particles)
+        }
+
+        export fn get_fib10() -> i32 {
+            FIB_10 + comptime { fib(6) + 1 }
+        }
+
+        export fn baked_lut(x: i32) -> i32 {
+            @bake_lut4(relu_quad, x & 15)
+        }
+
+        export fn sum_body_fields(a: i32, b: i32, c: i32) -> i32 {
+            let bd: Body = Body { x: a, y: b, vy: c };
+            let mut acc: i32 = 0;
+            comptime_for f in @fields(Body) {
+                acc = acc + bd.f * (@field_index(f) + 1);
+            }
+            acc
+        }
+
+        export fn hash_particles() -> i32 {
+            let mut h: i32 = 7;
+            for i in 0..8 {
+                comptime_for f in @fields(Particles) {
+                    h = (h * 31) ^ Particles.f[i];
+                }
+            }
+            h
+        }
+
+        @reversible
+        export fn rev_step(a: i32) {
+            Particles.px[0] += a;
+        }
+
+        comptime_assert(@size_of(Body) == 12, \"Body must be 12 bytes\");
+        comptime_assert(@field_count(Particles) == 3, \"Particles must have 3 SoA fields\");
+        comptime_assert(@state_bytes() >= 96, \"Particles state bytes >= 96\");
+        comptime_assert(@wcet(baked_lut) > 0 && @wcet(baked_lut) <= 32, \"baked_lut must have tiny WCET\");
+        comptime_assert(@op_count(get_fib10) <= 4, \"comptime fib must fold to constant\");
+        comptime_assert(@is_reversible(rev_step) == 1, \"rev_step must be reversible\");
+        comptime_assert(@max_erased_bits(rev_step) == 0, \"rev_step must erase 0 bits\");
+    ";
+
+    let comp = compile_source(src, "comptime.Wrela", &opts).expect("comptime reflection must compile");
+    let rep = comp.audit.as_ref().expect("audit");
+    assert!(rep.is_compliant());
+    assert!(
+        rep.op_counts.get("i8x16.swizzle").copied().unwrap_or(0) >= 1,
+        "expected @bake_lut4 to emit i8x16.swizzle: {:?}",
+        rep.op_counts
+    );
+
+    let ir = compile_source_to_ir(src, "comptime.Wrela", &opts).unwrap();
+    let mut interp = Interpreter::new(&ir);
+    assert_eq!(interp.call(&ir, "get_meta", &[]).unwrap().as_i32(), 12 * 1000 + 8 * 100 + 3 * 10 + 8);
+    assert_eq!(interp.call(&ir, "get_fib10", &[]).unwrap().as_i32(), 55 + 8 + 1);
+    assert_eq!(
+        interp.call(&ir, "sum_body_fields", &[RtVal::I32(10), RtVal::I32(20), RtVal::I32(30)]).unwrap().as_i32(),
+        10 * 1 + 20 * 2 + 30 * 3
+    );
+    for x in 0..16i32 {
+        let got = interp.call(&ir, "baked_lut", &[RtVal::I32(x)]).unwrap().as_i32();
+        let exp = (((x * x) >> 1) - 10).clamp(-120, 120);
+        assert_eq!(got, exp, "@bake_lut4 mismatch on x={x}");
+    }
+
+    // Negative test: failing `comptime_assert` must reject compilation cleanly!
+    let bad_assert = "
+        export fn f(x: i32) -> i32 { x + 1 }
+        comptime_assert(@wcet(f) == 999999, \"intentional WCET failure\");
+    ";
+    let err = compile_source(bad_assert, "bad_assert.Wrela", &opts).unwrap_err();
+    assert!(
+        err.contains("COMPTIME ASSERT FAILED") && err.contains("intentional WCET failure"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn circuit_plan_phase6_total_reversibility_bounds_and_adjoint() {
+    use wrelac::compile_source_to_ir;
+    use wrelac::ir::{Interpreter, RtVal};
+
+    let opts = CompileOptions::default();
+
+    // 1. Zero-garbage Feistel symplectic `@reversible_step` (0 bytes in H over 200 ticks!)
+    let symp_src = "
+        state buffer q[1]: i32;
+        state buffer p[1]: i32;
+
+        @reversible_step
+        export fn symp_step() {
+            // Pure leapfrog kick/drift Feistel shears (gravity + spring force)
+            p[0] = p[0] + ((-100) - (q[0] >> 4));
+            q[0] = q[0] + (p[0] >> 3);
+        }
+
+        comptime_assert(@max_erased_bits(symp_step) == 0, \"symp_step must erase 0 bits\");
+    ";
+    let comp_s = compile_source(symp_src, "symp.Wrela", &opts).expect("compile symp");
+    assert!(comp_s.audit.as_ref().unwrap().is_compliant());
+    let ir_s = compile_source_to_ir(symp_src, "symp.Wrela", &opts).unwrap();
+    let mut isym = Interpreter::new(&ir_s);
+    let qb = ir_s.layout.buffer("q").unwrap().base as usize;
+    let pb = ir_s.layout.buffer("p").unwrap().base as usize;
+    isym.mem[qb..qb + 4].copy_from_slice(&50000i32.to_le_bytes());
+    isym.mem[pb..pb + 4].copy_from_slice(&12345i32.to_le_bytes());
+    let h0 = isym.call(&ir_s, "state_hash", &[]).unwrap().as_i32();
+    for _ in 0..200 {
+        isym.call(&ir_s, "symp_step_rev", &[]).unwrap();
+    }
+    assert_eq!(
+        isym.call(&ir_s, "rev_hist_bytes", &[]).unwrap().as_i32(),
+        0,
+        "zero-garbage symplectic step must use 0 bytes of history H!"
+    );
+    let h200 = isym.call(&ir_s, "state_hash", &[]).unwrap().as_i32();
+    assert_ne!(h0, h200);
+    for _ in 0..200 {
+        isym.call(&ir_s, "inv_symp_step", &[]).unwrap();
+    }
+    assert_eq!(
+        isym.call(&ir_s, "state_hash", &[]).unwrap().as_i32(),
+        h0,
+        "200-tick zero-garbage inverse failed to restore exact initial state!"
+    );
+
+    // 2. General dissipative 3D physics `@reversible_step` (drag + clamps + inelastic floor bounce + door latch!)
+    let diss_src = "
+        state buffer pos[2]: i32; // x, y
+        state buffer vel[2]: i32; // vx, vy
+        state buffer door[1]: i32;
+
+        @reversible_step
+        export fn phys_step(push_x: i32) {
+            // Drag (erases low bits) + gravity
+            vel[0] = vel[0] - (vel[0] >> 4) + push_x;
+            vel[1] = vel[1] - 64;
+            pos[0] = clamp(pos[0] + vel[0], -100000, 100000);
+            pos[1] = pos[1] + vel[1];
+            // Inelastic floor bounce (non-bijective!)
+            if pos[1] < 0 {
+                pos[1] = 0;
+                if vel[1] < 0 {
+                    vel[1] = -(vel[1] >> 1);
+                }
+            }
+            // One-way latch
+            if pos[0] > 5000 {
+                door[0] = 1;
+            }
+        }
+    ";
+    let comp_d = compile_source(diss_src, "diss.Wrela", &opts).expect("compile diss");
+    assert!(comp_d.audit.as_ref().unwrap().is_compliant());
+    let ir_d = compile_source_to_ir(diss_src, "diss.Wrela", &opts).unwrap();
+    let mut id_rev = Interpreter::new(&ir_d);
+    let mut id_fast = Interpreter::new(&ir_d);
+    let pos_b = ir_d.layout.buffer("pos").unwrap().base as usize;
+    let vel_b = ir_d.layout.buffer("vel").unwrap().base as usize;
+    for interp in [&mut id_rev, &mut id_fast] {
+        interp.mem[pos_b..pos_b + 4].copy_from_slice(&0i32.to_le_bytes());
+        interp.mem[pos_b + 4..pos_b + 8].copy_from_slice(&4000i32.to_le_bytes());
+        interp.mem[vel_b..vel_b + 4].copy_from_slice(&300i32.to_le_bytes());
+        interp.mem[vel_b + 4..vel_b + 8].copy_from_slice(&120i32.to_le_bytes());
+    }
+    let mut hashes = Vec::with_capacity(201);
+    hashes.push(id_rev.call(&ir_d, "state_hash", &[]).unwrap().as_i32());
+    for t in 0..200 {
+        let push = if t % 7 == 0 { 50 } else { 0 };
+        id_rev.call(&ir_d, "phys_step_rev", &[RtVal::I32(push)]).unwrap();
+        id_fast.call(&ir_d, "phys_step", &[RtVal::I32(push)]).unwrap();
+        let hr = id_rev.call(&ir_d, "state_hash", &[]).unwrap().as_i32();
+        let hf = id_fast.call(&ir_d, "state_hash", &[]).unwrap().as_i32();
+        assert_eq!(hr, hf, "fast phys_step vs phys_step_rev diverged at tick {t}");
+        hashes.push(hr);
+    }
+    let hist_used = id_rev.call(&ir_d, "rev_hist_bytes", &[]).unwrap().as_i32();
+    assert!(hist_used > 0 && hist_used < 16384 * 4, "unexpected history bytes: {hist_used}");
+
+    // Rewind 200 ticks one-by-one verifying exact state_hash at EVERY SINGLE TICK!
+    for t in (0..200).rev() {
+        id_rev.call(&ir_d, "inv_phys_step", &[]).unwrap();
+        let h_now = id_rev.call(&ir_d, "state_hash", &[]).unwrap().as_i32();
+        assert_eq!(h_now, hashes[t], "inv_phys_step diverged while rewinding to tick {t}");
+    }
+    assert_eq!(id_rev.call(&ir_d, "rev_hist_bytes", &[]).unwrap().as_i32(), 0);
+
+    // 3. Single-step `@bounds_fn` interval kernel + Reverse-mode Q32 `@adjoint` vs `@diff`
+    let ad_src = "
+        @bounds_fn
+        export fn ccd_sdf(x: i32, y: i32) -> i32 {
+            let ax: i32 = abs(x - 100);
+            let ay: i32 = abs(y + 50);
+            max(ax, ay) - 200
+        }
+
+        @diff
+        @adjoint
+        export fn energy(a: i32, b: i32, c: i32) -> i32 {
+            let ab: i32 = qmul(a, b, 16);
+            let s: i32 = ab + qmul(b, c, 16);
+            clamp(s - (c >> 1), -2000000, 2000000)
+        }
+    ";
+    let comp_ad = compile_source(ad_src, "ad.Wrela", &opts).expect("compile bounds_fn + adjoint");
+    assert!(comp_ad.audit.as_ref().unwrap().is_compliant());
+    let ir_ad = compile_source_to_ir(ad_src, "ad.Wrela", &opts).unwrap();
+    let mut iad = Interpreter::new(&ir_ad);
+
+    // Check `@bounds_fn`: conservative [lo, hi] must enclose every concrete (x, y) in box
+    let packed = iad
+        .call(&ir_ad, "bounds_ccd_sdf", &[RtVal::I32(50), RtVal::I32(180), RtVal::I32(-90), RtVal::I32(30)])
+        .unwrap()
+        .as_i64();
+    let b_lo = (packed as u32) as i32;
+    let b_hi = ((packed >> 32) as u32) as i32;
+    assert!(b_lo <= b_hi);
+    for x in (50..=180).step_by(13) {
+        for y in (-90..=30).step_by(12) {
+            let v = iad.call(&ir_ad, "ccd_sdf", &[RtVal::I32(x), RtVal::I32(y)]).unwrap().as_i32();
+            assert!(
+                v >= b_lo && v <= b_hi,
+                "bounds_ccd_sdf [{b_lo}, {b_hi}] failed to enclose ccd_sdf({x}, {y}) = {v}"
+            );
+        }
+    }
+
+    // Check `@adjoint` (reverse-mode i64 Q32) matches forward `@diff` on all 3 params!
+    let (a, b, c) = (98304i32, -49152i32, 131072i32); // 1.5, -0.75, 2.0 in Q16
+    for pidx in 0..3i32 {
+        let g_rev = iad
+            .call(&ir_ad, "adjoint_energy", &[RtVal::I32(a), RtVal::I32(b), RtVal::I32(c), RtVal::I32(pidx)])
+            .unwrap()
+            .as_i32();
+        let (da, db, dc) = (
+            if pidx == 0 { 65536 } else { 0 },
+            if pidx == 1 { 65536 } else { 0 },
+            if pidx == 2 { 65536 } else { 0 },
+        );
+        let g_fwd = iad
+            .call(
+                &ir_ad,
+                "diff_energy",
+                &[RtVal::I32(a), RtVal::I32(da), RtVal::I32(b), RtVal::I32(db), RtVal::I32(c), RtVal::I32(dc)],
+            )
+            .unwrap()
+            .as_i32();
+        assert!(
+            (g_rev - g_fwd).abs() <= 2,
+            "adjoint_energy vs diff_energy mismatch on param {pidx}: rev={g_rev}, fwd={g_fwd}"
+        );
+    }
+}
+
+#[test]
+fn circuit_plan_hardening_fuel_lut4_self_alias_and_all_rev_widths() {
+    use wrelac::compile_source_to_ir;
+    use wrelac::ir::Interpreter;
+
+    let opts = CompileOptions::default();
+
+    // 1. Real comptime fuel metering: infinite loop in `@comptime fn` MUST terminate with fuel error!
+    let inf_comptime = "
+        @comptime fn hang(x: i32) -> i32 {
+            let mut acc: i32 = x;
+            while 1 == 1 {
+                acc = acc + 1;
+            }
+            acc
+        }
+        export fn f() -> i32 { hang(1) }
+    ";
+    let err = compile_source(inf_comptime, "inf.Wrela", &opts).unwrap_err();
+    assert!(
+        err.contains("fuel exhausted"),
+        "infinite @comptime fn must fail with fuel exhausted, got: {err}"
+    );
+
+    // 2. Fail-closed `@lut4`: unbounded output MUST be rejected (no TOP_I32 loophole!)
+    let bad_lut4 = "
+        @lut4
+        export fn bad_lut(x: i32) -> i32 {
+            x * 1000
+        }
+    ";
+    let err2 = compile_source(bad_lut4, "bad_lut.Wrela", &opts).unwrap_err();
+    assert!(
+        err2.contains("CAPABILITY VIOLATION in @lut4"),
+        "unbounded @lut4 output must be rejected fail-closed, got: {err2}"
+    );
+
+    // 3. Self-aliasing `s[0] = s[0] + s[0]` MUST report 32 erased bits (NOT 0!) and rewind via H
+    let alias_src = "
+        state buffer s[2]: i32;
+        @reversible_step
+        export fn double_s() {
+            s[0] = s[0] + s[0];
+        }
+        comptime_assert(@max_erased_bits(double_s) == 32, \"self-aliasing s[0]=s[0]+s[0] must erase 32 bits\");
+    ";
+    let comp_a = compile_source(alias_src, "alias.Wrela", &opts).expect("compile alias");
+    assert!(comp_a.audit.as_ref().unwrap().is_compliant());
+    let ir_a = compile_source_to_ir(alias_src, "alias.Wrela", &opts).unwrap();
+    let mut ia = Interpreter::new(&ir_a);
+    let sb = ir_a.layout.buffer("s").unwrap().base as usize;
+    // Pick a value whose MSB is set (`0x4000_0001`), so `s[0] + s[0]` truly erases bit 31!
+    let orig_s0: i32 = 0x4000_0001;
+    ia.mem[sb..sb + 4].copy_from_slice(&orig_s0.to_le_bytes());
+    ia.call(&ir_a, "double_s_rev", &[]).unwrap();
+    assert!(ia.call(&ir_a, "rev_hist_bytes", &[]).unwrap().as_i32() > 0);
+    ia.call(&ir_a, "inv_double_s", &[]).unwrap();
+    assert_eq!(i32::from_le_bytes(ia.mem[sb..sb + 4].try_into().unwrap()), orig_s0);
+    assert_eq!(ia.call(&ir_a, "rev_hist_bytes", &[]).unwrap().as_i32(), 0);
+
+    // 4. All 5 MemKind widths (`u8`, `u16`, `i32`, `i64`, `v128`, including unaligned u8/u16 indices)
+    //    under `@reversible_step` MUST rewind bit-for-bit, AND underflow / H-overflow MUST trap!
+    let mixed_src = "
+        state buffer b8[8]: u8;
+        state buffer b16[8]: u16;
+        state buffer b32[4]: i32;
+        state buffer b64[2]: i64;
+        state buffer bv[2]: v128;
+
+        @reversible_step
+        export fn mixed_step() {
+            b8[1] = (b8[1] * 3 + 7) & 255;
+            b8[3] = (b8[3] ^ 91) & 255;
+            b16[1] = (b16[1] * 5 + 1234) & 65535;
+            b16[3] = (b16[3] >> 1) + 77;
+            b32[0] = (b32[0] * 13) >> 2;
+            b64[1] = (b64[1] * 7) ^ 1234567890123;
+            bv[0] = i32x4_add(bv[0], i32x4_splat(17));
+        }
+    ";
+    let comp_m = compile_source(mixed_src, "mixed.Wrela", &opts).expect("compile mixed widths");
+    assert!(comp_m.audit.as_ref().unwrap().is_compliant());
+    let ir_m = compile_source_to_ir(mixed_src, "mixed.Wrela", &opts).unwrap();
+    let mut im = Interpreter::new(&ir_m);
+
+    // Seed non-zero bit patterns across all 5 buffers (including neighbor bytes to verify zero corruption!)
+    let p8 = ir_m.layout.buffer("b8").unwrap().base as usize;
+    let p16 = ir_m.layout.buffer("b16").unwrap().base as usize;
+    let p32 = ir_m.layout.buffer("b32").unwrap().base as usize;
+    let p64 = ir_m.layout.buffer("b64").unwrap().base as usize;
+    let pv = ir_m.layout.buffer("bv").unwrap().base as usize;
+    for i in 0..8 {
+        im.mem[p8 + i] = 0xA0 + i as u8;
+    }
+    for i in 0..8 {
+        let v: u16 = 0xBEE0 + i as u16;
+        im.mem[p16 + i * 2..p16 + i * 2 + 2].copy_from_slice(&v.to_le_bytes());
+    }
+    im.mem[p32..p32 + 4].copy_from_slice(&0x1234_5678i32.to_le_bytes());
+    im.mem[p64 + 8..p64 + 16].copy_from_slice(&0x0102_0304_0506_0708i64.to_le_bytes());
+    let orig_v: i128 = 0x11223344_55667788_99AABBCC_DDEEFF00u128 as i128;
+    im.mem[pv..pv + 16].copy_from_slice(&orig_v.to_le_bytes());
+
+    let snap_state_before: Vec<u8> = im.mem[..ir_m.layout.state.base as usize + ir_m.layout.state.len as usize].to_vec();
+    let h_before = im.call(&ir_m, "state_hash", &[]).unwrap().as_i32();
+
+    // Underflow check: calling `inv_mixed_step` on empty history MUST trap!
+    let underflow_err = im.call(&ir_m, "inv_mixed_step", &[]).unwrap_err();
+    assert!(
+        underflow_err.contains("trap"),
+        "inv_mixed_step on empty H must trap, got: {underflow_err}"
+    );
+
+    // Run 40 forward steps, verify state mutated, then 40 reverse steps, verify exact byte-for-byte state restore!
+    for _ in 0..40 {
+        im.call(&ir_m, "mixed_step_rev", &[]).unwrap();
+    }
+    let h_after = im.call(&ir_m, "state_hash", &[]).unwrap().as_i32();
+    assert_ne!(h_before, h_after);
+    let hist_bytes = im.call(&ir_m, "rev_hist_bytes", &[]).unwrap().as_i32();
+    assert!(hist_bytes > 0);
+
+    for _ in 0..40 {
+        im.call(&ir_m, "inv_mixed_step", &[]).unwrap();
+    }
+    assert_eq!(im.call(&ir_m, "rev_hist_bytes", &[]).unwrap().as_i32(), 0);
+    assert_eq!(im.call(&ir_m, "state_hash", &[]).unwrap().as_i32(), h_before);
+    let snap_state_after = &im.mem[..ir_m.layout.state.base as usize + ir_m.layout.state.len as usize];
+    assert_eq!(
+        snap_state_after,
+        snap_state_before.as_slice(),
+        "all 5 MemKind widths (u8, u16, i32, i64, v128) and neighbor bytes must restore bit-exact!"
+    );
+
+    // Overflow check: stepping past 64 KiB `H` capacity (~650 steps of ~104 B/step) MUST trap cleanly!
+    let mut trapped = false;
+    for _ in 0..1000 {
+        if let Err(e) = im.call(&ir_m, "mixed_step_rev", &[]) {
+            assert!(e.contains("trap"), "H overflow must trap cleanly, got: {e}");
+            trapped = true;
+            break;
+        }
+    }
+    assert!(trapped, "overflowing 64 KiB history buffer H must trap!");
+}
+
+#[test]
+fn adversarial_reaudit_compiler_soundness_regressions() {
+    use wrelac::compile_source_to_ir;
+    use wrelac::ir::{Interpreter, RtVal};
+    use wrelac::micro::{
+        default_micro_vocab, eval_tier0_dual_param, eval_tier0_with_params, fit_params_dual,
+        is_valid_next_op, MicroDeltas, MicroOp, MicroProg, MicroState, MICRO_NUM_PARAMS,
+    };
+
+    let o2 = CompileOptions {
+        opt_level: OptLevel::O2,
+        ..CompileOptions::default()
+    };
+
+    // 1. Capability bypass negative tests: @comb calling non-@comb, @linear abs/clz, @lut4 early return
+    let bad_comb_call = "
+        state buffer s[4]: i32;
+        fn mutator(x: i32) -> i32 { s[0] = x; x }
+        @comb
+        export fn sneaky(x: i32) -> i32 { mutator(x) }
+    ";
+    assert!(
+        compile_source(bad_comb_call, "bad_comb.Wrela", &o2).is_err(),
+        "@comb must reject call to non-@comb function"
+    );
+
+    let bad_linear_abs = "
+        @linear
+        export fn lin_abs(x: i32) -> i32 { abs(x) }
+    ";
+    assert!(
+        compile_source(bad_linear_abs, "bad_lin.Wrela", &o2).is_err(),
+        "@linear must reject nonlinear unary op abs()"
+    );
+
+    let bad_lut4_early_ret = "
+        @lut4
+        export fn lut_early(x: i32) -> i32 {
+            return (x & 15) * 1000;
+        }
+    ";
+    assert!(
+        compile_source(bad_lut4_early_ret, "bad_lut.Wrela", &o2).is_err(),
+        "@lut4 must reject out-of-range early return"
+    );
+
+    // 2. Pure-module inline IR queries at -O2 must NOT return 0 (regression: stub auto-inline)
+    let pure_query_src = "
+        export fn kernel(x: i32) -> i32 { (x * 7) + (x >> 2) }
+        export fn q_ops() -> i32 { @op_count(kernel) }
+        export fn q_wcet() -> i32 { @wcet(kernel) }
+        comptime_assert(@wcet(kernel) > 0 && @op_count(kernel) > 0);
+    ";
+    let ir_pq = compile_source_to_ir(pure_query_src, "pure_q.Wrela", &o2).expect("compile pure_q");
+    let mut ipq = Interpreter::new(&ir_pq);
+    let q_ops = ipq.call(&ir_pq, "q_ops", &[]).unwrap().as_i32();
+    let q_wcet = ipq.call(&ir_pq, "q_wcet", &[]).unwrap().as_i32();
+    assert!(q_ops > 0, "pure-module -O2 @op_count must be > 0, got {q_ops}");
+    assert!(q_wcet > 0, "pure-module -O2 @wcet must be > 0, got {q_wcet}");
+
+    // 3. comptime_assert(@wcet(unbounded) <= 1000) MUST FAIL (regression: -1 <= 1000)
+    let inf_wcet_src = "
+        export fn loopy(n: i32) -> i32 {
+            let mut x: i32 = n;
+            while x > 0 { x = x - 1; }
+            x
+        }
+        comptime_assert(@wcet(loopy) <= 1000);
+    ";
+    assert!(
+        compile_source(inf_wcet_src, "inf_wcet.Wrela", &o2).is_err(),
+        "comptime_assert(@wcet(unbounded) <= 1000) must fail!"
+    );
+
+    // 4. @size_of struct tail alignment padding & @comptime fn alongside unrelated state buffers
+    let comptime_mixed_src = "
+        struct Mixed { a: i32, b: u8 }
+        state buffer unrelated_state[8]: i32;
+        @comptime fn sq(n: i32) -> i32 { n * n }
+        export fn touch_state(v: i32) { unrelated_state[0] = v; }
+        export fn mixed_sz() -> i32 { @size_of(Mixed) }
+        export fn sq5() -> i32 { sq(5) }
+        comptime_assert(@size_of(Mixed) == 8);
+    ";
+    let ir_cm = compile_source_to_ir(comptime_mixed_src, "cm.Wrela", &o2).expect("compile cm");
+    let mut icm = Interpreter::new(&ir_cm);
+    assert_eq!(icm.call(&ir_cm, "mixed_sz", &[]).unwrap().as_i32(), 8);
+    assert_eq!(icm.call(&ir_cm, "sq5", &[]).unwrap().as_i32(), 25);
+
+    // 5. load_program_in_memory preserves `soa` declarations
+    let mut vfs = HashMap::new();
+    vfs.insert(
+        "particles.Wrela".to_string(),
+        "state soa Body[4] { x: i32, v: i32 }".to_string(),
+    );
+    let main_vfs = r#"
+        use "particles.Wrela";
+        export fn step() -> i32 {
+            Body.x[0] = Body.x[0] + Body.v[0] + 1;
+            Body.x[0]
+        }
+    "#;
+    let vfs_out = wrelac::compile_in_memory("main.Wrela", main_vfs, &vfs, &o2)
+        .expect("in-memory VFS must preserve imported `soa` declarations");
+    assert!(vfs_out.audit.as_ref().unwrap().is_compliant());
+
+    // 6. slice.rs: dead-result If with live side effect, cross-buffer WAR fusion rejection, @fuse_ticks early return
+    let dead_if_src = "
+        state buffer out_a[4]: i32;
+        state buffer out_b[4]: i32;
+        @slice(out_a)
+        export fn tick(c: i32) {
+            let dead_v: i32 = if c != 0 {
+                out_a[0] = 11;
+                99
+            } else {
+                out_a[0] = 22;
+                88
+            };
+            out_b[0] = dead_v;
+        }
+    ";
+    let ir_di = compile_source_to_ir(dead_if_src, "dead_if.Wrela", &o2).expect("compile dead_if");
+    let mut idi = Interpreter::new(&ir_di);
+    idi.call(&ir_di, "slice_tick", &[RtVal::I32(1)]).unwrap();
+    let a_base = ir_di.layout.buffer("out_a").unwrap().base as usize;
+    assert_eq!(i32::from_le_bytes(idi.mem[a_base..a_base + 4].try_into().unwrap()), 11);
+
+    let war_fuse_src = "
+        state buffer a[8]: i32;
+        scratch buffer tmp[8]: i32;
+        export fn rev_shift() {
+            for i in 0..8 { tmp[i] = a[7 - i]; }
+            for i in 0..8 { a[i] = tmp[i] + 1; }
+        }
+    ";
+    let ir_w0 = compile_source_to_ir(war_fuse_src, "war.Wrela", &CompileOptions { opt_level: OptLevel::O0, ..CompileOptions::default() }).unwrap();
+    let ir_w2 = compile_source_to_ir(war_fuse_src, "war.Wrela", &o2).unwrap();
+    let mut iw0 = Interpreter::new(&ir_w0);
+    let mut iw2 = Interpreter::new(&ir_w2);
+    let ab = ir_w0.layout.buffer("a").unwrap().base as usize;
+    for i in 0..8i32 {
+        iw0.mem[ab + i as usize * 4..ab + i as usize * 4 + 4].copy_from_slice(&(i * 10).to_le_bytes());
+        iw2.mem[ab + i as usize * 4..ab + i as usize * 4 + 4].copy_from_slice(&(i * 10).to_le_bytes());
+    }
+    iw0.call(&ir_w0, "rev_shift", &[]).unwrap();
+    iw2.call(&ir_w2, "rev_shift", &[]).unwrap();
+    assert_eq!(
+        iw0.mem[ab..ab + 32],
+        iw2.mem[ab..ab + 32],
+        "cross-buffer WAR scratch loop must NOT be unsoundly fused!"
+    );
+
+    let bad_fuse_ret = "
+        state buffer s[4]: i32;
+        @fuse_ticks(4)
+        export fn early_t(x: i32) {
+            if x == 0 { return; }
+            s[0] = s[0] + x;
+        }
+    ";
+    assert!(
+        compile_source(bad_fuse_ret, "bad_fuse.Wrela", &o2).is_err(),
+        "@fuse_ticks must fail closed on early return"
+    );
+
+    // 7. reversible.rs: stale-load swap, forwarded Feistel, mutated local slot, early return, state-mutating helper
+    let rev_adv_src = "
+        state buffer p[4]: i32;
+        state buffer q[4]: i32;
+        state buffer r[4]: i32;
+
+        @reversible_step
+        export fn stale_swap() {
+            let p0: i32 = p[0];
+            let q0: i32 = q[0];
+            p[0] = p0 + q0;
+            q[0] = q0 + p0;
+        }
+
+        @reversible_step
+        export fn fwd_symp() {
+            let np: i32 = p[0] + r[0];
+            p[0] = np;
+            q[0] = q[0] + np;
+        }
+
+        @reversible_step
+        export fn local_xor() {
+            let mut tmp: i32 = p[0];
+            p[0] = p[0] ^ tmp;
+        }
+
+        @reversible_step
+        export fn early_exit_step(flag: i32) {
+            p[0] = p[0] * 3 + 7;
+            if flag != 0 {
+                return;
+            }
+            q[0] = q[0] * 5 + 11;
+        }
+
+        fn mutate_helper() {
+            p[0] = p[0] * 7 + 13;
+        }
+
+        @reversible_step
+        export fn call_helper_step() {
+            mutate_helper();
+            q[0] = q[0] + 1;
+        }
+
+        export fn bits_stale() -> i32 { @max_erased_bits(stale_swap) }
+        export fn bits_fwd() -> i32 { @max_erased_bits(fwd_symp) }
+        export fn bits_local() -> i32 { @max_erased_bits(local_xor) }
+    ";
+    let ir_ra = compile_source_to_ir(rev_adv_src, "rev_adv.Wrela", &o2).expect("compile rev_adv");
+    let mut ira = Interpreter::new(&ir_ra);
+    assert!(ira.call(&ir_ra, "bits_stale", &[]).unwrap().as_i32() > 0, "stale_swap MUST report >0 erased bits");
+    assert_eq!(ira.call(&ir_ra, "bits_fwd", &[]).unwrap().as_i32(), 0, "forwarded Feistel must report 0 erased bits");
+    assert!(ira.call(&ir_ra, "bits_local", &[]).unwrap().as_i32() >= 32, "local_xor MUST report >=32 erased bits");
+
+    let pb = ir_ra.layout.buffer("p").unwrap().base as usize;
+    let qb = ir_ra.layout.buffer("q").unwrap().base as usize;
+    let rb = ir_ra.layout.buffer("r").unwrap().base as usize;
+    ira.mem[pb..pb + 4].copy_from_slice(&123i32.to_le_bytes());
+    ira.mem[qb..qb + 4].copy_from_slice(&456i32.to_le_bytes());
+    ira.mem[rb..rb + 4].copy_from_slice(&789i32.to_le_bytes());
+    let h0 = ira.call(&ir_ra, "state_hash", &[]).unwrap().as_i32();
+
+    // Test every single step forward + inverse back to exact `h0`!
+    for &(fwd, inv, arg) in &[
+        ("stale_swap_rev", "inv_stale_swap", None),
+        ("fwd_symp_rev", "inv_fwd_symp", None),
+        ("local_xor_rev", "inv_local_xor", None),
+        ("early_exit_step_rev", "inv_early_exit_step", Some(1)),
+        ("early_exit_step_rev", "inv_early_exit_step", Some(0)),
+        ("call_helper_step_rev", "inv_call_helper_step", None),
+    ] {
+        let args = arg.map_or(vec![], |a| vec![RtVal::I32(a)]);
+        ira.call(&ir_ra, fwd, &args).unwrap();
+        ira.call(&ir_ra, inv, &[]).unwrap();
+        assert_eq!(
+            ira.call(&ir_ra, "state_hash", &[]).unwrap().as_i32(),
+            h0,
+            "reversible pair ({fwd}, {inv}) failed exact state restoration!"
+        );
+    }
+
+    // 8. diff.rs: @bounds_fn Clamp & overflow soundness, @adjoint nested-If, Clamp(lo>hi), SatAdd, While
+    let ad_adv_src = "
+        @bounds_fn
+        export fn clamp_dyn(x: i32, lo: i32, hi: i32) -> i32 {
+            clamp(x, lo, hi)
+        }
+
+        @bounds_fn
+        export fn ovf_arith(x: i32, y: i32) -> i32 {
+            let a: i32 = x + y;
+            let b: i32 = -x;
+            abs(a) + b
+        }
+
+        @diff
+        @adjoint
+        export fn nested_cond(x: i32, y: i32) -> i32 {
+            let c: i32 = x > 0;
+            let mut acc: i32 = 0;
+            if c != 0 {
+                if c != 0 {
+                    acc = qmul(x, y, 16) + x;
+                } else {
+                    acc = y;
+                }
+            } else {
+                acc = qmul(y, y, 16);
+            }
+            acc
+        }
+
+        @diff
+        @adjoint
+        export fn clamp_inv_bounds(x: i32, lo: i32, hi: i32) -> i32 {
+            clamp(x, lo, hi)
+        }
+
+        @adjoint
+        export fn sat_add_grad(x: i32, y: i32) -> i32 {
+            sat_add(x, y)
+        }
+    ";
+    let ir_ad = compile_source_to_ir(ad_adv_src, "ad_adv.Wrela", &o2).expect("compile ad_adv");
+    let mut iad = Interpreter::new(&ir_ad);
+
+    // @bounds_fn Clamp([50,50], [0,0], [10,20]) must be [10, 20]
+    let p_cl = iad
+        .call(
+            &ir_ad,
+            "bounds_clamp_dyn",
+            &[RtVal::I32(50), RtVal::I32(50), RtVal::I32(0), RtVal::I32(0), RtVal::I32(10), RtVal::I32(20)],
+        )
+        .unwrap()
+        .as_i64();
+    assert_eq!((p_cl as u32) as i32, 10);
+    assert_eq!(((p_cl >> 32) as u32) as i32, 20);
+
+    // @bounds_fn overflow on i32::MIN and i32::MAX must widen cleanly to [i32::MIN, i32::MAX] (never invert!)
+    let p_ov = iad
+        .call(
+            &ir_ad,
+            "bounds_ovf_arith",
+            &[RtVal::I32(i32::MIN), RtVal::I32(i32::MAX), RtVal::I32(i32::MIN), RtVal::I32(i32::MAX)],
+        )
+        .unwrap()
+        .as_i64();
+    let ov_lo = (p_ov as u32) as i32;
+    let ov_hi = ((p_ov >> 32) as u32) as i32;
+    assert!(ov_lo <= ov_hi, "overflowed @bounds_fn inverted interval: [{ov_lo}, {ov_hi}]");
+    assert_eq!((ov_lo, ov_hi), (i32::MIN, i32::MAX));
+
+    // @adjoint nested_cond matches @diff on both c=1 and c=0
+    for &(x, y) in &[(65536i32, 131072i32), (-65536i32, 131072i32)] {
+        for pidx in 0..2i32 {
+            let gr = iad.call(&ir_ad, "adjoint_nested_cond", &[RtVal::I32(x), RtVal::I32(y), RtVal::I32(pidx)]).unwrap().as_i32();
+            let (dx, dy) = if pidx == 0 { (65536, 0) } else { (0, 65536) };
+            let gf = iad.call(&ir_ad, "diff_nested_cond", &[RtVal::I32(x), RtVal::I32(dx), RtVal::I32(y), RtVal::I32(dy)]).unwrap().as_i32();
+            assert_eq!(gr, gf, "nested_cond @adjoint vs @diff mismatch for ({x},{y}) p={pidx}");
+        }
+    }
+
+    // @adjoint & @diff Clamp with lo > hi (lo=100, hi=50 -> result is always hi=50 => d/dx=0, d/dlo=0, d/dhi=65536)
+    assert_eq!(iad.call(&ir_ad, "adjoint_clamp_inv_bounds", &[RtVal::I32(0), RtVal::I32(100), RtVal::I32(50), RtVal::I32(0)]).unwrap().as_i32(), 0);
+    assert_eq!(iad.call(&ir_ad, "adjoint_clamp_inv_bounds", &[RtVal::I32(0), RtVal::I32(100), RtVal::I32(50), RtVal::I32(1)]).unwrap().as_i32(), 0);
+    assert_eq!(iad.call(&ir_ad, "adjoint_clamp_inv_bounds", &[RtVal::I32(0), RtVal::I32(100), RtVal::I32(50), RtVal::I32(2)]).unwrap().as_i32(), 65536);
+    assert_eq!(iad.call(&ir_ad, "diff_clamp_inv_bounds", &[RtVal::I32(0), RtVal::I32(0), RtVal::I32(100), RtVal::I32(0), RtVal::I32(50), RtVal::I32(65536)]).unwrap().as_i32(), 65536);
+
+    // @adjoint SatAdd: 0 derivative when saturated, 65536 when unsaturated!
+    assert_eq!(iad.call(&ir_ad, "adjoint_sat_add_grad", &[RtVal::I32(i32::MAX), RtVal::I32(10), RtVal::I32(0)]).unwrap().as_i32(), 0);
+    assert_eq!(iad.call(&ir_ad, "adjoint_sat_add_grad", &[RtVal::I32(100), RtVal::I32(200), RtVal::I32(0)]).unwrap().as_i32(), 65536);
+
+    // @adjoint on `while` must return clean Err (never panic!)
+    let bad_adj_while = "
+        @adjoint
+        export fn w_adj(n: i32) -> i32 {
+            let mut s: i32 = n;
+            while s > 0 { s = s - 1; }
+            s
+        }
+    ";
+    assert!(compile_source(bad_adj_while, "bad_adj_w.Wrela", &o2).is_err());
+
+    // 9. micro.rs: zero-deadlock is_valid_next_op, PushParam(8) reject, Clamp(lo>hi), stack overflow/leak, fit gate
+    assert!(!is_valid_next_op(MicroOp::PushParam(8), 0, 4));
+    let vocab = default_micro_vocab();
+    let mut rng: u64 = 0xDEAD_BEEF_CAFE_BABEu64;
+    for len in 2..=12usize {
+        for _ in 0..40 {
+            let mut depth = 0usize;
+            for step in 0..len {
+                let rem = len - step;
+                let valid: Vec<MicroOp> = vocab
+                    .iter()
+                    .copied()
+                    .filter(|&op| is_valid_next_op(op, depth, rem))
+                    .collect();
+                assert!(!valid.is_empty(), "is_valid_next_op deadlocked at len={len} step={step} depth={depth} rem={rem}");
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                let op = valid[(rng as usize) % valid.len()];
+                depth = (depth as isize + op.stack_delta()) as usize;
+            }
+            assert_eq!(depth, 0, "is_valid_next_op ended with non-zero depth={depth}");
+        }
+    }
+
+    // Clamp with lo > hi in eval_tier0_dual_param must match eval_tier0_with_params
+    let clamp_prog = MicroProg::new(vec![
+        MicroOp::PushConst(0),
+        MicroOp::PushParam(0),
+        MicroOp::PushParam(1),
+        MicroOp::Clamp,
+        MicroOp::SetGate,
+    ]);
+    let mut cparams = [0i32; MICRO_NUM_PARAMS];
+    cparams[0] = 100; // lo
+    cparams[1] = 50;  // hi < lo
+    let t0 = eval_tier0_with_params(&clamp_prog, &MicroState::default(), &cparams).unwrap();
+    let (tv, td_lo) = eval_tier0_dual_param(&clamp_prog, &MicroState::default(), &cparams, 0).unwrap();
+    let (_, td_hi) = eval_tier0_dual_param(&clamp_prog, &MicroState::default(), &cparams, 1).unwrap();
+    assert_eq!(t0.gate, 50);
+    assert_eq!(tv.gate, 50);
+    assert_eq!(td_lo.gate, 0);
+    assert_eq!(td_hi.gate, 65536);
+
+    // Unconsumed stack & overflow errors in eval_tier0
+    let leak_prog = MicroProg::new(vec![MicroOp::PushX]);
+    assert!(eval_tier0_with_params(&leak_prog, &MicroState::default(), &cparams).is_err());
+    let ovf_prog = MicroProg::new(vec![MicroOp::PushX; 65]);
+    assert!(eval_tier0_with_params(&ovf_prog, &MicroState::default(), &cparams).is_err());
+
+    // fit_params_dual optimizes `gate` (index 4) too!
+    let gate_prog = MicroProg::new(vec![MicroOp::PushParam(6), MicroOp::SetGate]);
+    let samples = vec![(
+        MicroState::default(),
+        MicroDeltas { gate: 65536 * 3, ..MicroDeltas::default() },
+    )];
+    let (fitted, init_mse, final_mse) =
+        fit_params_dual(&gate_prog, &samples, [0; MICRO_NUM_PARAMS], 80, 0.25).unwrap();
+    assert!(final_mse < init_mse * 0.01, "fit_params_dual must optimize gate: init={init_mse}, final={final_mse}");
+    assert!((fitted[6] - 65536 * 3).abs() < 4096);
+}

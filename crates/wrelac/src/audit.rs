@@ -2,10 +2,11 @@
 //!
 //! Decodes raw WebAssembly binaries (type, import, global, export, start, element,
 //! code, and data sections; core, `0xFC`, and `0xFD` SIMD128 opcodes) fail-closed and
-//! verifies the strict deterministic integer-only contract:
+//! verifies the strict deterministic integer-only hermetic contract:
 //!   - 0 IEEE-754 floating-point instructions, types (`f32`/`f64`), or constant initializers
 //!   - 0 hardware division/remainder instructions
 //!   - 0 non-deterministic relaxed-SIMD instructions (FP or integer)
+//!   - 0 hermeticity violations (`memory.grow`, mutable globals/`global.set`, `call_indirect`)
 //!   - 0 external imports
 
 use std::collections::BTreeMap;
@@ -21,6 +22,7 @@ pub struct AuditReport {
     pub forbidden_fp: usize,
     pub forbidden_div: usize,
     pub forbidden_nondet: usize,
+    pub forbidden_hermetic: usize,
     pub forbidden_ops: BTreeMap<String, usize>,
     pub op_counts: BTreeMap<String, usize>,
 }
@@ -30,6 +32,7 @@ impl AuditReport {
         self.forbidden_fp == 0
             && self.forbidden_div == 0
             && self.forbidden_nondet == 0
+            && self.forbidden_hermetic == 0
             && self.imports.is_empty()
     }
 }
@@ -200,14 +203,25 @@ fn simd_name(sub: u32) -> String {
         82 => "v128.bitselect".into(),
         83 => "v128.any_true".into(),
         123 => "i8x16.avgr_u".into(),
+        124 => "i16x8.extadd_pairwise_i8x16_s".into(),
+        126 => "i32x4.extadd_pairwise_i16x8_s".into(),
         130 => "i16x8.q15mulr_sat_s".into(),
         142 => "i16x8.add".into(),
         143 => "i16x8.add_sat_s".into(),
         145 => "i16x8.sub".into(),
         146 => "i16x8.sub_sat_s".into(),
+        156 => "i16x8.extmul_low_i8x16_s".into(),
+        157 => "i16x8.extmul_high_i8x16_s".into(),
+        158 => "i16x8.extmul_low_i8x16_u".into(),
+        159 => "i16x8.extmul_high_i8x16_u".into(),
         174 => "i32x4.add".into(),
         177 => "i32x4.sub".into(),
         181 => "i32x4.mul".into(),
+        186 => "i32x4.dot_i16x8_s".into(),
+        188 => "i32x4.extmul_low_i16x8_s".into(),
+        189 => "i32x4.extmul_high_i16x8_s".into(),
+        190 => "i32x4.extmul_low_i16x8_u".into(),
+        191 => "i32x4.extmul_high_i16x8_u".into(),
         206 => "i64x2.add".into(),
         220 => "i64x2.extmul_low_i32x4_s".into(),
         221 => "i64x2.extmul_high_i32x4_s".into(),
@@ -239,7 +253,7 @@ fn core_op_info(op: u8) -> (&'static str, &'static str, &'static str) {
         0x0E => ("br_table", "br_table", "ctrl"),
         0x0F => ("return", "none", "ctrl"),
         0x10 => ("call", "u32", "ctrl"),
-        0x11 => ("call_indirect", "u32_u32", "ctrl"),
+        0x11 => ("call_indirect", "u32_u32", "FORBIDDEN_HERMETIC"),
         0x1A => ("drop", "none", "param"),
         0x1B => ("select", "none", "int"),
         0x1C => ("select_t", "vec_valtype", "int"),
@@ -247,7 +261,7 @@ fn core_op_info(op: u8) -> (&'static str, &'static str, &'static str) {
         0x21 => ("local.set", "u32", "var"),
         0x22 => ("local.tee", "u32", "var"),
         0x23 => ("global.get", "u32", "var"),
-        0x24 => ("global.set", "u32", "var"),
+        0x24 => ("global.set", "u32", "FORBIDDEN_HERMETIC"),
         0x25 => ("table.get", "u32", "var"),
         0x26 => ("table.set", "u32", "var"),
         0x28 => ("i32.load", "memarg", "mem"),
@@ -274,7 +288,7 @@ fn core_op_info(op: u8) -> (&'static str, &'static str, &'static str) {
         0x3D => ("i64.store16", "memarg", "mem"),
         0x3E => ("i64.store32", "memarg", "mem"),
         0x3F => ("memory.size", "u32", "mem"),
-        0x40 => ("memory.grow", "u32", "mem"),
+        0x40 => ("memory.grow", "u32", "FORBIDDEN_HERMETIC"),
         0x41 => ("i32.const", "s32", "const"),
         0x42 => ("i64.const", "s64", "const"),
         0x43 => ("f32.const", "f32", "FORBIDDEN_FP"),
@@ -365,6 +379,7 @@ fn scan_expr_stream(
     forbidden_fp: &mut usize,
     forbidden_div: &mut usize,
     forbidden_nondet: &mut usize,
+    forbidden_hermetic: &mut usize,
 ) -> Result<(), String> {
     let mut depth: usize = 0;
     while r.p < limit_pos {
@@ -444,6 +459,9 @@ fn scan_expr_stream(
             } else if cat == "FORBIDDEN_DIV" {
                 *forbidden_div += 1;
                 *forbidden_ops.entry(nm.to_string()).or_insert(0) += 1;
+            } else if cat == "FORBIDDEN_HERMETIC" {
+                *forbidden_hermetic += 1;
+                *forbidden_ops.entry(nm.to_string()).or_insert(0) += 1;
             }
             match op {
                 0x02 | 0x03 | 0x04 => depth += 1,
@@ -522,6 +540,7 @@ pub fn audit_wasm(data: &[u8]) -> Result<AuditReport, String> {
     let mut forbidden_fp = 0usize;
     let mut forbidden_div = 0usize;
     let mut forbidden_nondet = 0usize;
+    let mut forbidden_hermetic = 0usize;
     let mut n_funcs = 0usize;
 
     while r.p < data.len() {
@@ -593,12 +612,17 @@ pub fn audit_wasm(data: &[u8]) -> Result<AuditReport, String> {
                 }
             }
             6 => {
-                // Global section: inspect valtype AND constant init expression (reject f32.const/f64.const!)
+                // Global section: inspect valtype, reject mutable globals (state must live in `state` segment!),
+                // and scan constant init expression (reject f32.const/f64.const!).
                 let cnt = r.u32()?;
                 for _ in 0..cnt {
                     let vt = r.u8()?;
                     check_valtype(vt, "global", &mut forbidden_fp, &mut forbidden_ops)?;
-                    let _mutability = r.u8()?;
+                    let mutability = r.u8()?;
+                    if mutability != 0 {
+                        forbidden_hermetic += 1;
+                        *forbidden_ops.entry("mutable_global".into()).or_insert(0) += 1;
+                    }
                     scan_expr_stream(
                         &mut r,
                         sec_end,
@@ -608,6 +632,7 @@ pub fn audit_wasm(data: &[u8]) -> Result<AuditReport, String> {
                         &mut forbidden_fp,
                         &mut forbidden_div,
                         &mut forbidden_nondet,
+                        &mut forbidden_hermetic,
                     )?;
                 }
             }
@@ -634,7 +659,7 @@ pub fn audit_wasm(data: &[u8]) -> Result<AuditReport, String> {
                         0 => {
                             scan_expr_stream(
                                 &mut r, sec_end, true, &mut op_counts, &mut forbidden_ops,
-                                &mut forbidden_fp, &mut forbidden_div, &mut forbidden_nondet,
+                                &mut forbidden_fp, &mut forbidden_div, &mut forbidden_nondet, &mut forbidden_hermetic,
                             )?;
                             let n = r.u32()?;
                             for _ in 0..n { r.u32()?; }
@@ -648,7 +673,7 @@ pub fn audit_wasm(data: &[u8]) -> Result<AuditReport, String> {
                             let _tbl = r.u32()?;
                             scan_expr_stream(
                                 &mut r, sec_end, true, &mut op_counts, &mut forbidden_ops,
-                                &mut forbidden_fp, &mut forbidden_div, &mut forbidden_nondet,
+                                &mut forbidden_fp, &mut forbidden_div, &mut forbidden_nondet, &mut forbidden_hermetic,
                             )?;
                             let _ek = r.u8()?;
                             let n = r.u32()?;
@@ -657,13 +682,13 @@ pub fn audit_wasm(data: &[u8]) -> Result<AuditReport, String> {
                         4 => {
                             scan_expr_stream(
                                 &mut r, sec_end, true, &mut op_counts, &mut forbidden_ops,
-                                &mut forbidden_fp, &mut forbidden_div, &mut forbidden_nondet,
+                                &mut forbidden_fp, &mut forbidden_div, &mut forbidden_nondet, &mut forbidden_hermetic,
                             )?;
                             let n = r.u32()?;
                             for _ in 0..n {
                                 scan_expr_stream(
                                     &mut r, sec_end, true, &mut op_counts, &mut forbidden_ops,
-                                    &mut forbidden_fp, &mut forbidden_div, &mut forbidden_nondet,
+                                    &mut forbidden_fp, &mut forbidden_div, &mut forbidden_nondet, &mut forbidden_hermetic,
                                 )?;
                             }
                         }
@@ -673,7 +698,7 @@ pub fn audit_wasm(data: &[u8]) -> Result<AuditReport, String> {
                             for _ in 0..n {
                                 scan_expr_stream(
                                     &mut r, sec_end, true, &mut op_counts, &mut forbidden_ops,
-                                    &mut forbidden_fp, &mut forbidden_div, &mut forbidden_nondet,
+                                    &mut forbidden_fp, &mut forbidden_div, &mut forbidden_nondet, &mut forbidden_hermetic,
                                 )?;
                             }
                         }
@@ -681,14 +706,14 @@ pub fn audit_wasm(data: &[u8]) -> Result<AuditReport, String> {
                             let _tbl = r.u32()?;
                             scan_expr_stream(
                                 &mut r, sec_end, true, &mut op_counts, &mut forbidden_ops,
-                                &mut forbidden_fp, &mut forbidden_div, &mut forbidden_nondet,
+                                &mut forbidden_fp, &mut forbidden_div, &mut forbidden_nondet, &mut forbidden_hermetic,
                             )?;
                             let _rt = r.u8()?;
                             let n = r.u32()?;
                             for _ in 0..n {
                                 scan_expr_stream(
                                     &mut r, sec_end, true, &mut op_counts, &mut forbidden_ops,
-                                    &mut forbidden_fp, &mut forbidden_div, &mut forbidden_nondet,
+                                    &mut forbidden_fp, &mut forbidden_div, &mut forbidden_nondet, &mut forbidden_hermetic,
                                 )?;
                             }
                         }
@@ -724,6 +749,7 @@ pub fn audit_wasm(data: &[u8]) -> Result<AuditReport, String> {
                         &mut forbidden_fp,
                         &mut forbidden_div,
                         &mut forbidden_nondet,
+                        &mut forbidden_hermetic,
                     )?;
                     r.p = body_end;
                 }
@@ -737,7 +763,7 @@ pub fn audit_wasm(data: &[u8]) -> Result<AuditReport, String> {
                         0 => {
                             scan_expr_stream(
                                 &mut r, sec_end, true, &mut op_counts, &mut forbidden_ops,
-                                &mut forbidden_fp, &mut forbidden_div, &mut forbidden_nondet,
+                                &mut forbidden_fp, &mut forbidden_div, &mut forbidden_nondet, &mut forbidden_hermetic,
                             )?;
                             let len = r.u32()? as usize;
                             r.skip(len)?;
@@ -750,7 +776,7 @@ pub fn audit_wasm(data: &[u8]) -> Result<AuditReport, String> {
                             let _mem = r.u32()?;
                             scan_expr_stream(
                                 &mut r, sec_end, true, &mut op_counts, &mut forbidden_ops,
-                                &mut forbidden_fp, &mut forbidden_div, &mut forbidden_nondet,
+                                &mut forbidden_fp, &mut forbidden_div, &mut forbidden_nondet, &mut forbidden_hermetic,
                             )?;
                             let len = r.u32()? as usize;
                             r.skip(len)?;
@@ -777,6 +803,7 @@ pub fn audit_wasm(data: &[u8]) -> Result<AuditReport, String> {
         forbidden_fp,
         forbidden_div,
         forbidden_nondet,
+        forbidden_hermetic,
         forbidden_ops,
         op_counts,
     })

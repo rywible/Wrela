@@ -164,7 +164,7 @@ fn run_task_3b1(engine: &WrelaEngine) -> Result<Vec<Task3B1Row>, String> {
         let (base_lr, wd) = match qmode {
             QuantMode::Fp32 => (1.2e-3f32, 1.5e-2f32),
             QuantMode::Ternary => (1.8e-3f32, 1e-2f32),
-            QuantMode::WF4 => (2.0e-3f32, 1e-2f32),
+            QuantMode::WF4 | QuantMode::E8S | QuantMode::E8P => (2.0e-3f32, 1e-2f32),
         };
         let mut rng = Rng::new(31_500 + (mi as u64) * 37);
         let mut bx = vec![0.0f32; batch_size * U1_SEQ_LEN * U1_TOK_DIM];

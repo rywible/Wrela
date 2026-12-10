@@ -5,11 +5,12 @@ use std::time::Instant;
 
 use wrela_runtime::{verify_file_o0_vs_o2, VerifyConfig};
 use wrelac::egraph::Profile;
-use wrelac::{compile_file, CompileOptions, OptLevel};
+use wrelac::ir_opt::OptFlags;
+use wrelac::{compile_file_with_flags, CompileOptions, OptLevel};
 
 fn usage() -> ! {
     eprintln!(
-        "Usage:\n  wrelac <input.Wrela> -o <output.wasm> [--profile cpu|nomul|tiny] [--O0|--O2] [--checked] [--dump-layout] [--emit-layout-json <path>] [--audit]\n  wrelac verify <input.Wrela> [--profile cpu|nomul|tiny] [--seeds <N>] [--checked]"
+        "Usage:\n  wrelac <input.Wrela> -o <output.wasm> [--profile cpu|nomul|tiny] [--O0|--O2] [--checked] [--dump-layout] [--emit-layout-json <path>] [--audit] [--no-coi] [--no-fuse-buf] [--no-fuse-ticks] [--no-lut4] [--no-narrow-i16] [--no-tropical-egg]\n  wrelac verify <input.Wrela> [--profile cpu|nomul|tiny] [--seeds <N>] [--checked] [--no-coi] [--no-fuse-buf] [--no-fuse-ticks] [--no-lut4] [--no-narrow-i16] [--no-tropical-egg]"
     );
     process::exit(2);
 }
@@ -38,6 +39,12 @@ fn run_verify(args: &[String]) {
                     .unwrap_or_else(|| usage());
             }
             "--checked" => cfg.bounds_checked = true,
+            "--no-coi" => cfg.opt_flags.enable_coi = false,
+            "--no-fuse-buf" => cfg.opt_flags.enable_fuse_buf = false,
+            "--no-fuse-ticks" => cfg.opt_flags.enable_fuse_ticks = false,
+            "--no-lut4" => cfg.opt_flags.enable_lut4 = false,
+            "--no-narrow-i16" => cfg.opt_flags.enable_narrow_i16 = false,
+            "--no-tropical-egg" => cfg.opt_flags.enable_tropical_egg = false,
             s if s.starts_with('-') => usage(),
             p => input = Some(PathBuf::from(p)),
         }
@@ -84,6 +91,7 @@ fn main() {
     let mut profile = Profile::Cpu;
     let mut opt_level = OptLevel::O2;
     let mut bounds_checked = false;
+    let mut opt_flags = OptFlags::default();
 
     let mut i = 1;
     while i < args.len() {
@@ -110,6 +118,12 @@ fn main() {
             "--checked" => bounds_checked = true,
             "--dump-layout" => dump_layout = true,
             "--audit" => show_audit = true,
+            "--no-coi" => opt_flags.enable_coi = false,
+            "--no-fuse-buf" => opt_flags.enable_fuse_buf = false,
+            "--no-fuse-ticks" => opt_flags.enable_fuse_ticks = false,
+            "--no-lut4" => opt_flags.enable_lut4 = false,
+            "--no-narrow-i16" => opt_flags.enable_narrow_i16 = false,
+            "--no-tropical-egg" => opt_flags.enable_tropical_egg = false,
             s if s.starts_with('-') => usage(),
             p => input = Some(PathBuf::from(p)),
         }
@@ -127,7 +141,7 @@ fn main() {
         run_audit: true,
     };
 
-    let out = compile_file(&in_path, &opts).unwrap_or_else(|e| {
+    let out = compile_file_with_flags(&in_path, &opts, opt_flags).unwrap_or_else(|e| {
         eprintln!("[wrelac ERROR] {e}");
         process::exit(1);
     });
@@ -138,7 +152,7 @@ fn main() {
             out.layout.total_mem_bytes, out.layout.memory_pages
         );
         println!(
-            "  segments: state=[0x{:X}+{}] input=[0x{:X}+{}] table=[0x{:X}+{}] output=[0x{:X}+{}] scratch=[0x{:X}+{}]",
+            "  segments: state=[0x{:X}+{}] input=[0x{:X}+{}] table=[0x{:X}+{}] output=[0x{:X}+{}] eval=[0x{:X}+{}] scratch=[0x{:X}+{}]",
             out.layout.state.base,
             out.layout.state.len,
             out.layout.input.base,
@@ -147,6 +161,8 @@ fn main() {
             out.layout.table.len,
             out.layout.output.base,
             out.layout.output.len,
+            out.layout.eval.base,
+            out.layout.eval.len,
             out.layout.scratch.base,
             out.layout.scratch.len
         );

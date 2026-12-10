@@ -297,6 +297,9 @@ pub fn quantize_dequant_into(
     mode: QuantMode,
     out_dequant: &mut [f32],
 ) {
+    if rows == 0 || cols == 0 {
+        return;
+    }
     debug_assert_eq!(w.len(), rows * cols);
     debug_assert_eq!(out_dequant.len(), rows * cols);
     match mode {
@@ -414,6 +417,10 @@ pub fn quantize_dequant_into(
 
                 r0 += r_cnt;
             }
+        }
+        QuantMode::E8S | QuantMode::E8P => {
+            let (_, deq) = crate::quant::quantize_matrix(w, rows, cols, mode);
+            out_dequant.copy_from_slice(&deq);
         }
     }
 }

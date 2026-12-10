@@ -10,8 +10,10 @@ use std::path::Path;
 use wasmtime::{Config, Engine, ExternType, Instance, Memory, Module, Store, Val, ValType};
 use wrelac::desugar::MemoryLayout;
 use wrelac::egraph::Profile;
+use wrelac::ir_opt::OptFlags;
 use wrelac::{
-    compile_file, compile_in_memory, compile_source, CompileOptions, CompileOutput, OptLevel,
+    compile_file, compile_file_with_flags, compile_in_memory, compile_source_with_flags,
+    CompileOptions, CompileOutput, OptLevel,
 };
 
 /// Shared Wasmtime engine configured for deterministic SIMD128 + fuel metering.
@@ -291,6 +293,15 @@ impl Cartridge {
         Ok(())
     }
 
+    pub fn call_void_i32(&mut self, name: &str, args: &[i32]) -> Result<(), String> {
+        let vals: Vec<Val> = args.iter().map(|&v| Val::I32(v)).collect();
+        let res = self.call_raw(name, &vals)?;
+        if !res.is_empty() {
+            return Err(format!("expected void return from '{name}', got {} values", res.len()));
+        }
+        Ok(())
+    }
+
     /// Zero-boxing tight-loop benchmark helper for `(i32) -> i32` WASM exports.
     pub fn bench_i32_1(&mut self, name: &str, arg0: i32, iters: usize) -> Result<(i32, u128), String> {
         let func = self
@@ -388,6 +399,7 @@ pub struct VerifyConfig {
     pub seeds: usize,
     pub fuel_per_call: u64,
     pub bounds_checked: bool,
+    pub opt_flags: OptFlags,
 }
 
 impl Default for VerifyConfig {
@@ -397,6 +409,7 @@ impl Default for VerifyConfig {
             seeds: 24,
             fuel_per_call: 50_000_000,
             bounds_checked: false,
+            opt_flags: OptFlags::default(),
         }
     }
 }
@@ -811,8 +824,8 @@ pub fn verify_file_o0_vs_o2(path: &Path, cfg: &VerifyConfig) -> Result<VerifyRep
         bounds_checked: cfg.bounds_checked,
         run_audit: true,
     };
-    let out_o0 = compile_file(path, &opts_o0)?;
-    let out_o2 = compile_file(path, &opts_o2)?;
+    let out_o0 = compile_file_with_flags(path, &opts_o0, cfg.opt_flags)?;
+    let out_o2 = compile_file_with_flags(path, &opts_o2, cfg.opt_flags)?;
     verify_compiled_pair(&path.display().to_string(), &out_o0, &out_o2, cfg)
 }
 
@@ -834,7 +847,7 @@ pub fn verify_source_o0_vs_o2(
         bounds_checked: cfg.bounds_checked,
         run_audit: true,
     };
-    let out_o0 = compile_source(src, name, &opts_o0)?;
-    let out_o2 = compile_source(src, name, &opts_o2)?;
+    let out_o0 = compile_source_with_flags(src, name, &opts_o0, cfg.opt_flags)?;
+    let out_o2 = compile_source_with_flags(src, name, &opts_o2, cfg.opt_flags)?;
     verify_compiled_pair(name, &out_o0, &out_o2, cfg)
 }

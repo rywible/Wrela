@@ -288,7 +288,7 @@ fn train_zero_label_grpo_phys(
         let lr = match model.cfg.quant_mode {
             QuantMode::Fp32 => 0.0085 * decay,
             QuantMode::Ternary => 0.0080 * decay,
-            QuantMode::WF4 => 0.0070 * decay,
+            QuantMode::WF4 | QuantMode::E8S | QuantMode::E8P => 0.0070 * decay,
         };
 
         let weights = model.effective_weights();
@@ -716,7 +716,7 @@ fn train_zero_label_grpo_logic(
         let lr = match model.cfg.quant_mode {
             QuantMode::Fp32 => 0.0085 * decay,
             QuantMode::Ternary => 0.0080 * decay,
-            QuantMode::WF4 => 0.0072 * decay,
+            QuantMode::WF4 | QuantMode::E8S | QuantMode::E8P => 0.0072 * decay,
         };
 
         // 2-stage unsupervised curriculum: first 140 iters focus on 1-op formulas (len 3..4)
@@ -1673,6 +1673,7 @@ pub fn run_milestone12_suite(engine: &WrelaEngine, seeds: usize) -> Milestone12R
                     QuantMode::Fp32 => fp32_curve_s0 = curve,
                     QuantMode::Ternary => tern_curve_s0 = curve,
                     QuantMode::WF4 => wf4_curve_s0 = curve,
+                    QuantMode::E8S | QuantMode::E8P => {}
                 }
             }
             // Live uncached compile+audit verification on seed 0!

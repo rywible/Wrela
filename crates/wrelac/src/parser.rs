@@ -28,6 +28,9 @@ enum Tok {
     If,
     Else,
     While,
+    For,
+    ParFor,
+    In,
     Break,
     Return,
     At,
@@ -42,6 +45,7 @@ enum Tok {
     ColonColon,
     Semi,
     Dot,
+    DotDot,
     Arrow,
     FatArrow,
     Eq,
@@ -112,21 +116,37 @@ fn lex(src: &str, file: &str) -> Result<Vec<SpannedTok>, String> {
         if c == '"' {
             i += 1;
             col += 1;
-            let start = i;
+            let mut s = String::new();
             while i < b.len() && b[i] != b'"' {
+                if b[i] == b'\\' && i + 1 < b.len() {
+                    i += 1;
+                    col += 1;
+                    let esc = match b[i] {
+                        b'"' => '"',
+                        b'\\' => '\\',
+                        b'n' => '\n',
+                        b't' => '\t',
+                        other => other as char,
+                    };
+                    s.push(esc);
+                    i += 1;
+                    col += 1;
+                    continue;
+                }
                 if b[i] == b'\n' {
                     line += 1;
                     col = 1;
                 } else {
                     col += 1;
                 }
+                s.push(b[i] as char);
                 i += 1;
             }
             if i >= b.len() {
                 return Err(format!("{file}:{tok_line}:{tok_col}: unterminated string literal"));
             }
             out.push(SpannedTok {
-                tok: Tok::Str(src[start..i].to_string()),
+                tok: Tok::Str(s),
                 line: tok_line,
                 col: tok_col,
             });
@@ -158,7 +178,7 @@ fn lex(src: &str, file: &str) -> Result<Vec<SpannedTok>, String> {
                 i += 1;
                 col += 1;
             }
-            if i < b.len() && b[i] == b'.' {
+            if i < b.len() && b[i] == b'.' && b.get(i + 1).copied() != Some(b'.') {
                 return Err(format!(
                     "{file}:{tok_line}:{tok_col}: integer-only rule violation: floating-point literal near '{}' is forbidden in Wrela; use fixed-point integers",
                     &src[start..=(i.min(b.len() - 1))]
@@ -200,6 +220,9 @@ fn lex(src: &str, file: &str) -> Result<Vec<SpannedTok>, String> {
                 "if" => Tok::If,
                 "else" => Tok::Else,
                 "while" => Tok::While,
+                "for" => Tok::For,
+                "par_for" => Tok::ParFor,
+                "in" => Tok::In,
                 "break" => Tok::Break,
                 "return" => Tok::Return,
                 _ => Tok::Ident(s.to_string()),
@@ -225,6 +248,7 @@ fn lex(src: &str, file: &str) -> Result<Vec<SpannedTok>, String> {
             ':' if next == ':' => (Tok::ColonColon, 2),
             ':' => (Tok::Colon, 1),
             ';' => (Tok::Semi, 1),
+            '.' if next == '.' => (Tok::DotDot, 2),
             '.' => (Tok::Dot, 1),
             '*' if next == '=' => (Tok::StarEq, 2),
             '*' => (Tok::Star, 1),
@@ -355,6 +379,9 @@ impl Parser {
         match name.as_str() {
             "i32" | "u32" | "q16" | "q14" | "q8" => Ok(Type::I32),
             "fix16" => Ok(Type::Fix16),
+            "q15" => Ok(Type::Q15),
+            "q12" => Ok(Type::Q12),
+            "bam16" => Ok(Type::Bam16),
             "u8" => Ok(Type::U8),
             "u16" => Ok(Type::U16),
             "i64" | "u64" => Ok(Type::I64),
@@ -375,34 +402,79 @@ impl Parser {
             let item_span = self.cur_span();
             let mut pending_align: Option<u32> = None;
             let mut pending_kind = FnKind::Normal;
+            let mut pending_diff = false;
+            let mut pending_caps = CircuitCaps::default();
             while *self.peek() == Tok::At {
                 self.bump();
                 let attr_loc = self.loc();
-                let attr = self.expect_ident()?;
+                let attr = match self.peek().clone() {
+                    Tok::Linear => {
+                        self.bump();
+                        "linear".to_string()
+                    }
+                    _ => self.expect_ident()?,
+                };
                 match attr.as_str() {
                     "align" => {
                         self.expect(Tok::LParen)?;
                         let tok = self.bump_spanned();
                         match tok.tok {
-                            Tok::Int(n) if n > 0 => pending_align = Some(n as u32),
+                            Tok::Int(n) if n > 0 && n <= 65536 && (n & (n - 1)) == 0 => {
+                                pending_align = Some(n as u32);
+                            }
                             other => {
                                 return Err(self.err_at(
                                     tok.line,
                                     tok.col,
-                                    format!("expected positive int in @align, got {:?}", other),
+                                    format!("@align requires power-of-two in 1..=65536, got {:?}", other),
                                 ));
                             }
                         }
                         self.expect(Tok::RParen)?;
                     }
-                    "reversible" => {
-                        pending_kind = FnKind::Reversible;
+                    "reversible" => pending_kind = FnKind::Reversible,
+                    "consume" => pending_kind = FnKind::Consume,
+                    "init" => pending_kind = FnKind::Init,
+                    "pure" => pending_kind = FnKind::Pure,
+                    "step" => pending_kind = FnKind::Step,
+                    "observe" => pending_kind = FnKind::Observe,
+                    "eval" => pending_kind = FnKind::Eval,
+                    "diff" => pending_diff = true,
+                    "comb" => pending_caps.comb = true,
+                    "linear" => pending_caps.linear = true,
+                    "tropical" => pending_caps.tropical = true,
+                    "lut4" => pending_caps.lut4 = true,
+                    "reversible_step" => pending_caps.reversible_step = true,
+                    "bounds_fn" => pending_caps.bounds_fn = true,
+                    "adjoint" => pending_caps.adjoint = true,
+                    "comptime" => pending_caps.comptime_fn = true,
+                    "fuse_ticks" => {
+                        self.expect(Tok::LParen)?;
+                        let tok = self.bump_spanned();
+                        match tok.tok {
+                            Tok::Int(k) if (2..=8).contains(&k) => pending_caps.fuse_ticks = Some(k as u32),
+                            other => {
+                                return Err(self.err_at(
+                                    tok.line,
+                                    tok.col,
+                                    format!("@fuse_ticks(K) requires constant K in 2..=8, got {:?}", other),
+                                ));
+                            }
+                        }
+                        self.expect(Tok::RParen)?;
                     }
-                    "consume" => {
-                        pending_kind = FnKind::Consume;
-                    }
-                    "init" => {
-                        pending_kind = FnKind::Init;
+                    "slice" => {
+                        self.expect(Tok::LParen)?;
+                        while *self.peek() != Tok::RParen {
+                            pending_caps.slice_outputs.push(self.expect_ident()?);
+                            if *self.peek() == Tok::Comma {
+                                self.bump();
+                            }
+                        }
+                        self.expect(Tok::RParen)?;
+                        if pending_caps.slice_outputs.is_empty() {
+                            return Err(format!("{attr_loc}: @slice(...) requires at least one output buffer name"));
+                        }
                     }
                     other => {
                         return Err(format!("{attr_loc}: unknown attribute '@{other}'"));
@@ -432,7 +504,7 @@ impl Parser {
                     self.bump();
                     let tok = self.bump_spanned();
                     match tok.tok {
-                        Tok::Int(pages) if pages > 0 => {
+                        Tok::Int(pages) if pages > 0 && pages <= 65536 => {
                             self.expect(Tok::Semi)?;
                             prog.memory_pages = Some(pages as u32);
                         }
@@ -440,7 +512,7 @@ impl Parser {
                             return Err(self.err_at(
                                 tok.line,
                                 tok.col,
-                                format!("expected positive page count after memory, got {:?}", other),
+                                format!("expected page count in 1..=65536 after memory, got {:?}", other),
                             ));
                         }
                     }
@@ -456,10 +528,11 @@ impl Parser {
                     prog.consts.push(ConstDef { name, ty, expr, span: item_span });
                 }
                 Tok::Ident(seg_kw)
-                    if *self.peek2() == Tok::Buffer
+                    if (*self.peek2() == Tok::Buffer
+                        || matches!(self.peek2(), Tok::Ident(k) if k == "soa"))
                         && matches!(
                             seg_kw.as_str(),
-                            "state" | "input" | "table" | "output" | "scratch"
+                            "state" | "input" | "table" | "output" | "eval" | "scratch"
                         ) =>
                 {
                     let seg = match seg_kw.as_str() {
@@ -467,26 +540,102 @@ impl Parser {
                         "input" => BufferSegment::Input,
                         "table" => BufferSegment::Table,
                         "output" => BufferSegment::Output,
+                        "eval" => BufferSegment::Eval,
                         "scratch" => BufferSegment::Scratch,
                         _ => unreachable!(),
                     };
                     self.bump(); // segment keyword
-                    self.bump(); // buffer
+                    let is_soa = matches!(self.peek(), Tok::Ident(k) if k == "soa");
+                    self.bump(); // buffer or soa
                     let name = self.expect_ident()?;
-                    let mut dims = Vec::new();
-                    while *self.peek() == Tok::LBracket {
-                        self.bump();
-                        dims.push(self.parse_expr()?);
+                    if is_soa {
+                        self.expect(Tok::LBracket)?;
+                        let len = self.parse_expr()?;
                         self.expect(Tok::RBracket)?;
+                        self.expect(Tok::LBrace)?;
+                        let mut fields = Vec::new();
+                        while *self.peek() != Tok::RBrace {
+                            let fname = self.expect_ident()?;
+                            self.expect(Tok::Colon)?;
+                            let fty = self.parse_type()?;
+                            fields.push((fname, fty));
+                            if *self.peek() == Tok::Comma {
+                                self.bump();
+                            }
+                        }
+                        self.expect(Tok::RBrace)?;
+                        prog.soas.push(SoaDef {
+                            segment: seg,
+                            name,
+                            len,
+                            fields,
+                            align: pending_align,
+                            span: item_span,
+                        });
+                    } else {
+                        let mut dims = Vec::new();
+                        while *self.peek() == Tok::LBracket {
+                            self.bump();
+                            dims.push(self.parse_expr()?);
+                            self.expect(Tok::RBracket)?;
+                        }
+                        self.expect(Tok::Colon)?;
+                        let elem_ty = self.parse_type()?;
+                        self.expect(Tok::Semi)?;
+                        prog.buffers.push(BufferDef {
+                            segment: seg,
+                            name,
+                            dims,
+                            elem_ty,
+                            align: pending_align,
+                            span: item_span,
+                        });
                     }
-                    self.expect(Tok::Colon)?;
-                    let elem_ty = self.parse_type()?;
+                }
+                Tok::Ident(kw) if kw == "comptime_assert" => {
+                    self.bump();
+                    self.expect(Tok::LParen)?;
+                    let cond = self.parse_expr()?;
+                    let msg = if *self.peek() == Tok::Comma {
+                        self.bump();
+                        match self.bump_spanned().tok {
+                            Tok::Str(s) => s,
+                            other => return Err(format!("{}: expected string message in comptime_assert, got {:?}", item_span.format_prefix(), other)),
+                        }
+                    } else {
+                        "comptime_assert condition evaluated to 0".to_string()
+                    };
+                    self.expect(Tok::RParen)?;
                     self.expect(Tok::Semi)?;
-                    prog.buffers.push(BufferDef {
-                        segment: seg,
+                    prog.comptime_asserts.push(ComptimeAssert {
+                        cond,
+                        msg,
+                        span: item_span,
+                    });
+                }
+                Tok::Ident(kw) if kw == "soa" => {
+                    self.bump();
+                    let name = self.expect_ident()?;
+                    self.expect(Tok::LBracket)?;
+                    let len = self.parse_expr()?;
+                    self.expect(Tok::RBracket)?;
+                    self.expect(Tok::LBrace)?;
+                    let mut fields = Vec::new();
+                    while *self.peek() != Tok::RBrace {
+                        let fname = self.expect_ident()?;
+                        self.expect(Tok::Colon)?;
+                        let fty = self.parse_type()?;
+                        fields.push((fname, fty));
+                        if *self.peek() == Tok::Comma {
+                            self.bump();
+                        }
+                    }
+                    self.expect(Tok::RBrace)?;
+                    prog.soas.push(SoaDef {
+                        segment: BufferSegment::Scratch,
                         name,
-                        dims,
-                        elem_ty,
+                        len,
+                        fields,
                         align: pending_align,
                         span: item_span,
                     });
@@ -618,7 +767,9 @@ impl Parser {
                     prog.fns.push(FnDef {
                         exported,
                         inline_hint,
+                        diff_hint: pending_diff,
                         kind: pending_kind,
+                        caps: pending_caps,
                         name,
                         params,
                         ret,
@@ -660,7 +811,7 @@ impl Parser {
                     self.expect(Tok::Semi)?;
                     stmts.push(Stmt::Let { name, ty, expr });
                 }
-                Tok::At => {
+                Tok::At if matches!(self.peek2(), Tok::Ident(k) if k == "unroll") => {
                     self.bump();
                     let attr_loc = self.loc();
                     let attr = self.expect_ident()?;
@@ -679,14 +830,33 @@ impl Parser {
                                 }
                             };
                             self.expect(Tok::RParen)?;
-                            self.expect(Tok::While)?;
-                            let cond = self.parse_expr()?;
-                            let body = self.parse_block()?;
-                            stmts.push(Stmt::While {
-                                cond,
-                                body,
-                                unroll: Some(factor),
-                            });
+                            if matches!(self.peek(), Tok::For | Tok::ParFor) {
+                                let parallel = *self.peek() == Tok::ParFor;
+                                self.bump();
+                                let var = self.expect_ident()?;
+                                self.expect(Tok::In)?;
+                                let start = self.parse_expr()?;
+                                self.expect(Tok::DotDot)?;
+                                let end = self.parse_expr()?;
+                                let body = self.parse_block()?;
+                                stmts.push(Stmt::For {
+                                    var,
+                                    start,
+                                    end,
+                                    body,
+                                    parallel,
+                                    unroll: Some(factor),
+                                });
+                            } else {
+                                self.expect(Tok::While)?;
+                                let cond = self.parse_expr()?;
+                                let body = self.parse_block()?;
+                                stmts.push(Stmt::While {
+                                    cond,
+                                    body,
+                                    unroll: Some(factor),
+                                });
+                            }
                         }
                         other => {
                             return Err(format!(
@@ -702,6 +872,24 @@ impl Parser {
                     stmts.push(Stmt::While {
                         cond,
                         body,
+                        unroll: None,
+                    });
+                }
+                Tok::For | Tok::ParFor => {
+                    let parallel = *self.peek() == Tok::ParFor;
+                    self.bump();
+                    let var = self.expect_ident()?;
+                    self.expect(Tok::In)?;
+                    let start = self.parse_expr()?;
+                    self.expect(Tok::DotDot)?;
+                    let end = self.parse_expr()?;
+                    let body = self.parse_block()?;
+                    stmts.push(Stmt::For {
+                        var,
+                        start,
+                        end,
+                        body,
+                        parallel,
                         unroll: None,
                     });
                 }
@@ -743,6 +931,21 @@ impl Parser {
                             else_blk,
                         });
                     }
+                }
+                Tok::Ident(kw) if kw == "comptime_for" => {
+                    self.bump();
+                    let var = self.expect_ident()?;
+                    self.expect(Tok::In)?;
+                    self.expect(Tok::At)?;
+                    let fields_kw = self.expect_ident()?;
+                    if fields_kw != "fields" {
+                        return Err(format!("{}: expected '@fields(TypeName)' in comptime_for, got '@{fields_kw}'", self.loc()));
+                    }
+                    self.expect(Tok::LParen)?;
+                    let target = self.expect_ident()?;
+                    self.expect(Tok::RParen)?;
+                    let body = self.parse_block()?;
+                    stmts.push(Stmt::ComptimeFor { var, target, body });
                 }
                 Tok::Match => {
                     let m = self.parse_match_expr()?;
@@ -1090,6 +1293,25 @@ impl Parser {
                 self.expect(Tok::RParen)?;
                 Ok(e)
             }
+            Tok::At => {
+                let name = self.expect_ident()?;
+                self.expect(Tok::LParen)?;
+                let mut args = Vec::new();
+                while *self.peek() != Tok::RParen {
+                    args.push(self.parse_expr()?);
+                    if *self.peek() == Tok::Comma {
+                        self.bump();
+                    }
+                }
+                self.expect(Tok::RParen)?;
+                Ok(Expr::Call(format!("@{name}"), args))
+            }
+            Tok::Ident(name) if name == "comptime" && *self.peek() == Tok::LBrace => {
+                self.bump();
+                let e = self.parse_expr()?;
+                self.expect(Tok::RBrace)?;
+                Ok(Expr::Call("@comptime".into(), vec![e]))
+            }
             Tok::Ident(name) => {
                 if *self.peek() == Tok::ColonColon {
                     self.bump();
@@ -1183,9 +1405,11 @@ fn load_rec(
     }
     combined.consts.extend(prog.consts);
     combined.buffers.extend(prog.buffers);
+    combined.soas.extend(prog.soas);
     combined.structs.extend(prog.structs);
     combined.enums.extend(prog.enums);
     combined.fns.extend(prog.fns);
+    combined.comptime_asserts.extend(prog.comptime_asserts);
     Ok(())
 }
 
@@ -1254,9 +1478,11 @@ pub fn load_program_in_memory(
         }
         combined.consts.extend(prog.consts);
         combined.buffers.extend(prog.buffers);
+        combined.soas.extend(prog.soas);
         combined.structs.extend(prog.structs);
         combined.enums.extend(prog.enums);
         combined.fns.extend(prog.fns);
+        combined.comptime_asserts.extend(prog.comptime_asserts);
         Ok(())
     }
 

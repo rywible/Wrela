@@ -7,7 +7,27 @@
 use std::collections::{HashMap, HashSet};
 use egg::*;
 
-use crate::lower::IrExpr;
+/// Pure 32-bit two's-complement expression DAG for `egg` equality saturation.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum IrExpr {
+    Var(usize),
+    Const(i32),
+    Add(Box<IrExpr>, Box<IrExpr>),
+    Sub(Box<IrExpr>, Box<IrExpr>),
+    Mul(Box<IrExpr>, Box<IrExpr>),
+    BitAnd(Box<IrExpr>, Box<IrExpr>),
+    BitOr(Box<IrExpr>, Box<IrExpr>),
+    BitXor(Box<IrExpr>, Box<IrExpr>),
+    Shl(Box<IrExpr>, u32),
+    ShrS(Box<IrExpr>, u32),
+    ShrU(Box<IrExpr>, u32),
+    MinS(Box<IrExpr>, Box<IrExpr>),
+    MaxS(Box<IrExpr>, Box<IrExpr>),
+    Abs(Box<IrExpr>),
+    Clamp(Box<IrExpr>, Box<IrExpr>, Box<IrExpr>),
+    Select(Box<IrExpr>, Box<IrExpr>, Box<IrExpr>),
+    Q16Mul(Box<IrExpr>, Box<IrExpr>),
+}
 
 define_language! {
     pub enum WrelaLang {
@@ -20,6 +40,12 @@ define_language! {
         "<<" = Shl([Id; 2]),
         ">>" = ShrS([Id; 2]),
         ">>>" = ShrU([Id; 2]),
+        "min" = MinS([Id; 2]),
+        "max" = MaxS([Id; 2]),
+        "abs" = Abs([Id; 1]),
+        "clamp" = Clamp([Id; 3]),
+        "sel" = Select([Id; 3]),
+        "q16mul" = Q16Mul([Id; 2]),
         Num(i32),
         Var(Symbol),
     }
@@ -37,17 +63,21 @@ impl Profile {
         match self {
             Profile::Cpu => match node {
                 WrelaLang::Num(_) | WrelaLang::Var(_) => 0,
-                WrelaLang::Mul(_) => 3,
+                WrelaLang::Mul(_) | WrelaLang::Q16Mul(_) => 3,
+                WrelaLang::Clamp(_) => 4,
+                WrelaLang::MinS(_) | WrelaLang::MaxS(_) | WrelaLang::Abs(_) | WrelaLang::Select(_) => 2,
                 _ => 1,
             },
             Profile::NoMul => match node {
                 WrelaLang::Num(_) | WrelaLang::Var(_) => 0,
-                WrelaLang::Mul(_) => 100,
+                WrelaLang::Mul(_) | WrelaLang::Q16Mul(_) => 100,
+                WrelaLang::Clamp(_) => 4,
+                WrelaLang::MinS(_) | WrelaLang::MaxS(_) | WrelaLang::Abs(_) | WrelaLang::Select(_) => 2,
                 _ => 1,
             },
             Profile::Tiny => match node {
                 WrelaLang::Var(_) => 0,
-                WrelaLang::Num(c) => if *c >= -64 && *c <= 63 { 2 } else { 4 },
+                WrelaLang::Num(c) => if *c == 0 { 1 } else if *c >= -64 && *c <= 63 { 2 } else { 4 },
                 WrelaLang::Shl(_) | WrelaLang::ShrS(_) | WrelaLang::ShrU(_) => 3,
                 _ => 1,
             },
@@ -106,6 +136,37 @@ pub fn ir_to_rec(e: &IrExpr) -> RecExpr<WrelaLang> {
                 let c = rec.add(WrelaLang::Num((*k & 31) as i32));
                 rec.add(WrelaLang::ShrU([x, c]))
             }
+            IrExpr::MinS(a, b) => {
+                let x = build(a, rec);
+                let y = build(b, rec);
+                rec.add(WrelaLang::MinS([x, y]))
+            }
+            IrExpr::MaxS(a, b) => {
+                let x = build(a, rec);
+                let y = build(b, rec);
+                rec.add(WrelaLang::MaxS([x, y]))
+            }
+            IrExpr::Abs(a) => {
+                let x = build(a, rec);
+                rec.add(WrelaLang::Abs([x]))
+            }
+            IrExpr::Clamp(x, lo, hi) => {
+                let vx = build(x, rec);
+                let vlo = build(lo, rec);
+                let vhi = build(hi, rec);
+                rec.add(WrelaLang::Clamp([vx, vlo, vhi]))
+            }
+            IrExpr::Select(c, t, f) => {
+                let vc = build(c, rec);
+                let vt = build(t, rec);
+                let vf = build(f, rec);
+                rec.add(WrelaLang::Select([vc, vt, vf]))
+            }
+            IrExpr::Q16Mul(a, b) => {
+                let x = build(a, rec);
+                let y = build(b, rec);
+                rec.add(WrelaLang::Q16Mul([x, y]))
+            }
         }
     }
     build(e, &mut rec);
@@ -161,6 +222,29 @@ pub fn rec_to_ir(rec: &RecExpr<WrelaLang>) -> Result<IrExpr, String> {
                 WrelaLang::Num(c) => Ok(IrExpr::ShrU(Box::new(conv(nodes, *a)?), (c as u32) & 31)),
                 _ => Err("non-constant shrU amount".into()),
             },
+            WrelaLang::MinS([a, b]) => Ok(IrExpr::MinS(
+                Box::new(conv(nodes, *a)?),
+                Box::new(conv(nodes, *b)?),
+            )),
+            WrelaLang::MaxS([a, b]) => Ok(IrExpr::MaxS(
+                Box::new(conv(nodes, *a)?),
+                Box::new(conv(nodes, *b)?),
+            )),
+            WrelaLang::Abs([a]) => Ok(IrExpr::Abs(Box::new(conv(nodes, *a)?))),
+            WrelaLang::Clamp([x, lo, hi]) => Ok(IrExpr::Clamp(
+                Box::new(conv(nodes, *x)?),
+                Box::new(conv(nodes, *lo)?),
+                Box::new(conv(nodes, *hi)?),
+            )),
+            WrelaLang::Select([c, t, f]) => Ok(IrExpr::Select(
+                Box::new(conv(nodes, *c)?),
+                Box::new(conv(nodes, *t)?),
+                Box::new(conv(nodes, *f)?),
+            )),
+            WrelaLang::Q16Mul([a, b]) => Ok(IrExpr::Q16Mul(
+                Box::new(conv(nodes, *a)?),
+                Box::new(conv(nodes, *b)?),
+            )),
         }
     }
     let nodes = rec.as_ref();
@@ -193,12 +277,12 @@ fn find_const(egraph: &EGraph<WrelaLang, ()>, id: Id) -> Option<i32> {
     })
 }
 
-fn apply_pat(
-    pat: PatternAst<WrelaLang>,
-    egraph: &mut EGraph<WrelaLang, ()>,
+fn apply_pat<L: Language>(
+    pat: PatternAst<L>,
+    egraph: &mut EGraph<L, ()>,
     eclass: Id,
     subst: &Subst,
-    searcher_ast: Option<&PatternAst<WrelaLang>>,
+    searcher_ast: Option<&PatternAst<L>>,
     rule_name: Symbol,
 ) -> Vec<Id> {
     if let Some(src_ast) = searcher_ast {
@@ -372,6 +456,9 @@ impl Applier<WrelaLang, ()> for ConstFoldApplier {
             "<<" => a.wrapping_shl((b as u32) & 31),
             ">>" => a.wrapping_shr((b as u32) & 31),
             ">>>" => ((a as u32).wrapping_shr((b as u32) & 31)) as i32,
+            "min" => a.min(b),
+            "max" => a.max(b),
+            "q16mul" => (((a as i64).wrapping_mul(b as i64)) >> 16) as i32,
             _ => return vec![],
         };
         let mut pat = PatternAst::default();
@@ -429,6 +516,24 @@ pub fn rewrite_rules() -> Vec<Rewrite<WrelaLang, ()>> {
         rewrite!("orNeg1"; "(| ?a -1)" => "-1"),
         rewrite!("lerpHalve"; "(+ (* ?a (- 256 ?w)) (* ?b ?w))" => "(+ (<< ?a 8) (* (- ?b ?a) ?w))"),
         rewrite!("diffSqFactor"; "(- (* ?a ?a) (* ?b ?b))" => "(* (+ ?a ?b) (- ?a ?b))"),
+        // Sound two's-complement tropical & fixed-point lattice identities
+        rewrite!("minComm"; "(min ?a ?b)" => "(min ?b ?a)"),
+        rewrite!("maxComm"; "(max ?a ?b)" => "(max ?b ?a)"),
+        rewrite!("minAssocR"; "(min (min ?a ?b) ?c)" => "(min ?a (min ?b ?c))"),
+        rewrite!("maxAssocR"; "(max (max ?a ?b) ?c)" => "(max ?a (max ?b ?c))"),
+        rewrite!("minIdem"; "(min ?a ?a)" => "?a"),
+        rewrite!("maxIdem"; "(max ?a ?a)" => "?a"),
+        rewrite!("minAbsorb"; "(min ?a (max ?a ?b))" => "?a"),
+        rewrite!("maxAbsorb"; "(max ?a (min ?a ?b))" => "?a"),
+        rewrite!("absIdem"; "(abs (abs ?a))" => "(abs ?a)"),
+        rewrite!("absNeg"; "(abs (- 0 ?a))" => "(abs ?a)"),
+        rewrite!("clampToMinMax"; "(clamp ?x ?lo ?hi)" => "(min (max ?x ?lo) ?hi)"),
+        rewrite!("selSame"; "(sel ?c ?a ?a)" => "?a"),
+        rewrite!("selZero"; "(sel 0 ?t ?f)" => "?f"),
+        rewrite!("selOne"; "(sel 1 ?t ?f)" => "?t"),
+        rewrite!("q16mulComm"; "(q16mul ?a ?b)" => "(q16mul ?b ?a)"),
+        rewrite!("q16mulZero"; "(q16mul ?a 0)" => "0"),
+        rewrite!("q16mulOne"; "(q16mul ?a 65536)" => "?a"),
     ];
 
     rules.push(
@@ -469,7 +574,7 @@ pub fn rewrite_rules() -> Vec<Rewrite<WrelaLang, ()>> {
             .unwrap(),
         );
     }
-    for (idx, op) in ["+", "-", "*", "&", "|", "^", "<<", ">>", ">>>"]
+    for (idx, op) in ["+", "-", "*", "&", "|", "^", "<<", ">>", ">>>", "min", "max", "q16mul"]
         .iter()
         .enumerate()
     {
@@ -490,15 +595,19 @@ pub fn rewrite_rules() -> Vec<Rewrite<WrelaLang, ()>> {
     rules
 }
 
-/// DAG-aware shared-eclass extractor (counts each shared subexpression once).
-fn extract_dag_best(
-    egraph: &EGraph<WrelaLang, ()>,
+/// Generic DAG-aware shared-eclass extractor (counts each shared subexpression once).
+pub fn extract_dag_best_generic<L, F>(
+    egraph: &EGraph<L, ()>,
     root: Id,
-    profile: Profile,
-) -> RecExpr<WrelaLang> {
+    cost_fn: F,
+) -> RecExpr<L>
+where
+    L: Language + Clone,
+    F: Fn(&L) -> usize,
+{
     let mut best_cost: HashMap<Id, usize> = HashMap::new();
-    let mut best_node: HashMap<Id, WrelaLang> = HashMap::new();
-    let mut best_dag: HashMap<Id, HashMap<Id, WrelaLang>> = HashMap::new();
+    let mut best_node: HashMap<Id, L> = HashMap::new();
+    let mut best_dag: HashMap<Id, HashMap<Id, L>> = HashMap::new();
 
     for c in egraph.classes() {
         best_cost.insert(c.id, usize::MAX / 4);
@@ -510,7 +619,7 @@ fn extract_dag_best(
             let cid = c.id;
             for node in &c.nodes {
                 let mut children_ok = true;
-                let mut merged: HashMap<Id, WrelaLang> = HashMap::new();
+                let mut merged: HashMap<Id, L> = HashMap::new();
                 for &ch in node.children() {
                     let rc = egraph.find(ch);
                     if rc == cid {
@@ -533,9 +642,9 @@ fn extract_dag_best(
                 if !children_ok {
                     continue;
                 }
-                let mut total = profile.op_cost(node);
+                let mut total = cost_fn(node);
                 for v in merged.values() {
-                    total = total.saturating_add(profile.op_cost(v));
+                    total = total.saturating_add(cost_fn(v));
                 }
                 if total < best_cost[&cid] {
                     merged.insert(cid, node.clone());
@@ -553,25 +662,55 @@ fn extract_dag_best(
 
     let mut rec = RecExpr::default();
     let mut memo: HashMap<Id, Id> = HashMap::new();
-    fn emit(
+    let root_rc = egraph.find(root);
+    // Prefer the provably acyclic `best_dag[&root_rc]` snapshot over the mutable `best_node` map
+    // (which can form cycles across iterations), and guard with `active` for 100% cycle safety!
+    let dag_map: &HashMap<Id, L> = best_dag.get(&root_rc).unwrap_or(&best_node);
+    let mut active: std::collections::HashSet<Id> = std::collections::HashSet::new();
+    fn emit<L: Language + Clone>(
         cid: Id,
-        egraph: &EGraph<WrelaLang, ()>,
-        best_node: &HashMap<Id, WrelaLang>,
-        rec: &mut RecExpr<WrelaLang>,
+        egraph: &EGraph<L, ()>,
+        dag_map: &HashMap<Id, L>,
+        fallback: &HashMap<Id, L>,
+        rec: &mut RecExpr<L>,
         memo: &mut HashMap<Id, Id>,
+        active: &mut std::collections::HashSet<Id>,
     ) -> Id {
         let rc = egraph.find(cid);
         if let Some(&id) = memo.get(&rc) {
             return id;
         }
-        let node = best_node[&rc].clone();
-        let new_node = node.map_children(|ch| emit(ch, egraph, best_node, rec, memo));
+        let node = if active.insert(rc) {
+            dag_map
+                .get(&rc)
+                .or_else(|| fallback.get(&rc))
+                .cloned()
+                .unwrap_or_else(|| egraph[rc].nodes[0].clone())
+        } else {
+            // Cycle break: pick a leaf node in the e-class
+            egraph[rc]
+                .nodes
+                .iter()
+                .find(|n| n.children().is_empty())
+                .cloned()
+                .unwrap_or_else(|| egraph[rc].nodes[0].clone())
+        };
+        let new_node = node.map_children(|ch| emit(ch, egraph, dag_map, fallback, rec, memo, active));
+        active.remove(&rc);
         let id = rec.add(new_node);
         memo.insert(rc, id);
         id
     }
-    emit(root, egraph, &best_node, &mut rec, &mut memo);
+    emit(root, egraph, dag_map, &best_node, &mut rec, &mut memo, &mut active);
     rec
+}
+
+fn extract_dag_best(
+    egraph: &EGraph<WrelaLang, ()>,
+    root: Id,
+    profile: Profile,
+) -> RecExpr<WrelaLang> {
+    extract_dag_best_generic(egraph, root, |n| profile.op_cost(n))
 }
 
 #[derive(Debug, Clone)]
@@ -631,10 +770,30 @@ pub fn expr_dag_stats(e: &IrExpr) -> (usize, usize, usize) {
                 *ops += 1;
                 *cost += 1;
             }
-            IrExpr::Shl(a, _) | IrExpr::ShrS(a, _) | IrExpr::ShrU(a, _) => {
+            IrExpr::Shl(a, _) | IrExpr::ShrS(a, _) | IrExpr::ShrU(a, _) | IrExpr::Abs(a) => {
                 walk(a, seen, ops, muls, cost);
                 *ops += 1;
                 *cost += 1;
+            }
+            IrExpr::MinS(a, b) | IrExpr::MaxS(a, b) => {
+                walk(a, seen, ops, muls, cost);
+                walk(b, seen, ops, muls, cost);
+                *ops += 1;
+                *cost += 2;
+            }
+            IrExpr::Q16Mul(a, b) => {
+                walk(a, seen, ops, muls, cost);
+                walk(b, seen, ops, muls, cost);
+                *ops += 1;
+                *muls += 1;
+                *cost += 3;
+            }
+            IrExpr::Clamp(x, lo, hi) | IrExpr::Select(x, lo, hi) => {
+                walk(x, seen, ops, muls, cost);
+                walk(lo, seen, ops, muls, cost);
+                walk(hi, seen, ops, muls, cost);
+                *ops += 1;
+                *cost += 3;
             }
         }
     }
@@ -719,6 +878,37 @@ pub fn expr_dag_profile_cost(e: &IrExpr, profile: Profile) -> usize {
             IrExpr::ShrU(a, _) => {
                 walk(a, profile, seen, cost);
                 *cost += profile.op_cost(&WrelaLang::ShrU(dummy));
+            }
+            IrExpr::MinS(a, b) => {
+                walk(a, profile, seen, cost);
+                walk(b, profile, seen, cost);
+                *cost += profile.op_cost(&WrelaLang::MinS(dummy));
+            }
+            IrExpr::MaxS(a, b) => {
+                walk(a, profile, seen, cost);
+                walk(b, profile, seen, cost);
+                *cost += profile.op_cost(&WrelaLang::MaxS(dummy));
+            }
+            IrExpr::Abs(a) => {
+                walk(a, profile, seen, cost);
+                *cost += profile.op_cost(&WrelaLang::Abs([Id::from(0)]));
+            }
+            IrExpr::Clamp(x, lo, hi) => {
+                walk(x, profile, seen, cost);
+                walk(lo, profile, seen, cost);
+                walk(hi, profile, seen, cost);
+                *cost += profile.op_cost(&WrelaLang::Clamp([Id::from(0), Id::from(0), Id::from(0)]));
+            }
+            IrExpr::Select(c, t, f) => {
+                walk(c, profile, seen, cost);
+                walk(t, profile, seen, cost);
+                walk(f, profile, seen, cost);
+                *cost += profile.op_cost(&WrelaLang::Select([Id::from(0), Id::from(0), Id::from(0)]));
+            }
+            IrExpr::Q16Mul(a, b) => {
+                walk(a, profile, seen, cost);
+                walk(b, profile, seen, cost);
+                *cost += profile.op_cost(&WrelaLang::Q16Mul(dummy));
             }
         }
     }
@@ -933,22 +1123,6 @@ fn find_v128_num(egraph: &EGraph<V128Lang, ()>, id: Id) -> Option<i32> {
     })
 }
 
-fn apply_v128_pat(
-    pat: PatternAst<V128Lang>,
-    egraph: &mut EGraph<V128Lang, ()>,
-    eclass: Id,
-    subst: &Subst,
-    searcher_ast: Option<&PatternAst<V128Lang>>,
-    rule_name: Symbol,
-) -> Vec<Id> {
-    if let Some(src_ast) = searcher_ast {
-        let (id, did) = egraph.union_instantiations(src_ast, &pat, subst, rule_name);
-        if did { vec![id] } else { vec![] }
-    } else {
-        Pattern::from(pat).apply_one(egraph, eclass, subst, None, rule_name)
-    }
-}
-
 struct V128MulPow2Applier {
     var_a: Var,
     var_c: Var,
@@ -981,7 +1155,7 @@ impl Applier<V128Lang, ()> for V128MulPow2Applier {
         let va = pat.add(ENodeOrVar::Var(self.var_a));
         let vk = pat.add(ENodeOrVar::ENode(V128Lang::Num(k)));
         pat.add(ENodeOrVar::ENode(V128Lang::Shl32([va, vk])));
-        apply_v128_pat(pat, egraph, eclass, subst, searcher_ast, rule_name)
+        apply_pat(pat, egraph, eclass, subst, searcher_ast, rule_name)
     }
 }
 
@@ -1034,7 +1208,7 @@ impl Applier<V128Lang, ()> for V128CsdApplier {
             };
         }
         let _ = acc;
-        apply_v128_pat(pat, egraph, eclass, subst, searcher_ast, rule_name)
+        apply_pat(pat, egraph, eclass, subst, searcher_ast, rule_name)
     }
 }
 
@@ -1073,7 +1247,7 @@ impl Applier<V128Lang, ()> for V128ShiftFuseApplier {
             _ => return vec![],
         };
         pat.add(ENodeOrVar::ENode(node));
-        apply_v128_pat(pat, egraph, eclass, subst, searcher_ast, rule_name)
+        apply_pat(pat, egraph, eclass, subst, searcher_ast, rule_name)
     }
 }
 
@@ -1183,82 +1357,7 @@ fn extract_v128_dag_best(
     root: Id,
     profile: Profile,
 ) -> RecExpr<V128Lang> {
-    let mut best_cost: HashMap<Id, usize> = HashMap::new();
-    let mut best_node: HashMap<Id, V128Lang> = HashMap::new();
-    let mut best_dag: HashMap<Id, HashMap<Id, V128Lang>> = HashMap::new();
-
-    for c in egraph.classes() {
-        best_cost.insert(c.id, usize::MAX / 4);
-    }
-
-    for _iter in 0..64 {
-        let mut changed = false;
-        for c in egraph.classes() {
-            let cid = c.id;
-            for node in &c.nodes {
-                let mut children_ok = true;
-                let mut merged: HashMap<Id, V128Lang> = HashMap::new();
-                for &ch in node.children() {
-                    let rc = egraph.find(ch);
-                    if rc == cid {
-                        children_ok = false;
-                        break;
-                    }
-                    if let Some(d) = best_dag.get(&rc) {
-                        if d.contains_key(&cid) {
-                            children_ok = false;
-                            break;
-                        }
-                        for (k, v) in d {
-                            merged.insert(*k, v.clone());
-                        }
-                    } else {
-                        children_ok = false;
-                        break;
-                    }
-                }
-                if !children_ok {
-                    continue;
-                }
-                let mut total = v128_op_cost(profile, node);
-                for v in merged.values() {
-                    total = total.saturating_add(v128_op_cost(profile, v));
-                }
-                if total < best_cost[&cid] {
-                    merged.insert(cid, node.clone());
-                    best_cost.insert(cid, total);
-                    best_node.insert(cid, node.clone());
-                    best_dag.insert(cid, merged);
-                    changed = true;
-                }
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-
-    let mut rec = RecExpr::default();
-    let mut memo: HashMap<Id, Id> = HashMap::new();
-    fn emit(
-        cid: Id,
-        egraph: &EGraph<V128Lang, ()>,
-        best_node: &HashMap<Id, V128Lang>,
-        rec: &mut RecExpr<V128Lang>,
-        memo: &mut HashMap<Id, Id>,
-    ) -> Id {
-        let rc = egraph.find(cid);
-        if let Some(&id) = memo.get(&rc) {
-            return id;
-        }
-        let node = best_node[&rc].clone();
-        let new_node = node.map_children(|ch| emit(ch, egraph, best_node, rec, memo));
-        let id = rec.add(new_node);
-        memo.insert(rc, id);
-        id
-    }
-    emit(root, egraph, &best_node, &mut rec, &mut memo);
-    rec
+    extract_dag_best_generic(egraph, root, |n| v128_op_cost(profile, n))
 }
 
 /// Shared DAG statistics `(ops, muls, profile_cost)` on `V128Expr`.

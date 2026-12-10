@@ -367,6 +367,13 @@ struct NetGrads {
 
 impl UnifiedWrelaNet {
     pub fn new(cfg: UnifiedNetConfig, seed: u64) -> Self {
+        assert!(
+            cfg.seq_len > 0 && cfg.d_model > 0 && cfg.n_heads > 0 && cfg.d_model % cfg.n_heads == 0,
+            "invalid UnifiedNetConfig: seq_len={}, d_model={}, n_heads={}",
+            cfg.seq_len,
+            cfg.d_model,
+            cfg.n_heads
+        );
         let mut rng = Rng::new(seed);
         let d = cfg.d_model;
         let f = cfg.d_ff;
@@ -439,6 +446,12 @@ impl UnifiedWrelaNet {
             }
             QuantMode::WF4 => {
                 (quantized_params as f64) * (11.0 / 16.0 / 8.0) + (scale_rows as f64) * 4.0
+            }
+            QuantMode::E8S => {
+                (quantized_params as f64) * (1.0 / 8.0) + (scale_rows as f64) * 4.0
+            }
+            QuantMode::E8P => {
+                (quantized_params as f64) * (2.0 / 8.0) + (scale_rows as f64) * 4.0
             }
         };
         let total_bytes = backbone_bytes + (aux_fp32_params as f64) * 4.0;
@@ -1010,8 +1023,11 @@ impl UnifiedWrelaNet {
                 + sq(&bg.d_wdown);
         }
         let gnorm = norm2.sqrt() as f32;
+        if !gnorm.is_finite() {
+            return;
+        }
         let max_norm = 1.0f32;
-        let gscale = if gnorm > max_norm && gnorm.is_finite() {
+        let gscale = if gnorm > max_norm {
             max_norm / gnorm
         } else {
             1.0
@@ -1122,9 +1138,14 @@ impl UnifiedWrelaNet {
                 ent -= probs[k] * log_p[k];
             }
             let act = actions[bi];
+            assert!(
+                act < out_d,
+                "train_step_policy_gradient: action {act} out of bounds for out_dim {out_d}"
+            );
             let adv = advantages[bi];
             let logit_reg = 2e-3f32;
-            total_loss += (-adv * log_p[act] - ent_coef * ent) as f64;
+            let l2_logits: f32 = logits.iter().map(|&v| v * v).sum();
+            total_loss += (-adv * log_p[act] - ent_coef * ent + 0.5 * logit_reg * l2_logits) as f64;
             for k in 0..out_d {
                 let ind = if k == act { 1.0 } else { 0.0 };
                 let g_pg = adv * (probs[k] - ind);

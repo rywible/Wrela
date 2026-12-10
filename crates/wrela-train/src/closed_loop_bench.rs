@@ -1665,7 +1665,7 @@ fn train_monolithic_dagger(
     let lr = match qmode {
         QuantMode::Fp32 => 0.005,
         QuantMode::Ternary => 0.005,
-        QuantMode::WF4 => 0.0055,
+        QuantMode::WF4 | QuantMode::E8S | QuantMode::E8P => 0.0055,
     };
     let (ax0, ay0) = buf.flatten_mono();
     train_supervised(&mut motor, &ax0, &ay0, 50, 32, lr, seed + 8811);
@@ -1732,7 +1732,7 @@ fn train_modular_skill_bank_dagger(
     let lr = match qmode {
         QuantMode::Fp32 => 0.0055,
         QuantMode::Ternary => 0.006,
-        QuantMode::WF4 => 0.0065,
+        QuantMode::WF4 | QuantMode::E8S | QuantMode::E8P => 0.0065,
     };
 
     // Iteration 0: Seed each specialized 16-dim skill on its dedicated clean regime
