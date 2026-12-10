@@ -823,7 +823,7 @@ fn run_task10b(engine: &WrelaEngine, seeds: usize) -> Vec<Task10BRow> {
             let (lr0, lr1) = match qmode {
                 QuantMode::Fp32 => (0.0035, 0.0008),
                 QuantMode::Ternary => (0.0060, 0.0012),
-                QuantMode::WF4 => (0.0045, 0.0010),
+                QuantMode::WF4 | QuantMode::E8S | QuantMode::E8P => (0.0045, 0.0010),
             };
             train_patch_conv(&mut model, &tr_x, &tr_y, 80, 16, lr0, lr1, &mut tr_rng);
 

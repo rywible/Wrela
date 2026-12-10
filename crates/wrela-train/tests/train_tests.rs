@@ -834,3 +834,506 @@ fn section_r3_bitpacking_roundtrip_stats_and_genuine_model_mismatch() {
         "coarse mismatched inner sim must genuinely diverge from world3d.Wrela at identical params (got {mismatch_m:.4} m)"
     );
 }
+
+#[test]
+fn circuit_plan_phase2_e8_quantizer_fwht8_and_simd_benchmark() {
+    use std::time::Instant;
+    use wrela_train::quant::*;
+    use wrelac::{compile_source, CompileOptions};
+
+    // 1. Exact O(8) Conway-Sloane nearest-point decoder + 2*E8 membership invariant
+    let mut rng = Rng::new(202602);
+    let cb_s = e8s_codebook();
+    for _ in 0..500 {
+        let mut x = [0.0f32; 8];
+        for v in &mut x {
+            *v = rng.uniform(-2.5, 2.5);
+        }
+        let pt = decode_e8_nearest(x);
+        assert!(is_valid_2e8(pt), "Conway-Sloane point {pt:?} violated 2*E8 invariant!");
+
+        // Verify O(8) encode_e8s_block matches exhaustive 256-codeword search!
+        let (code, atom) = encode_e8s_block(x);
+        assert_eq!(cb_s.atoms[code as usize], atom);
+        let d_fast: f32 = (0..8).map(|i| (x[i] - atom[i] as f32).powi(2)).sum();
+        let d_brute: f32 = cb_s
+            .atoms
+            .iter()
+            .map(|a| (0..8).map(|i| (x[i] - a[i] as f32).powi(2)).sum::<f32>())
+            .fold(f32::INFINITY, f32::min);
+        assert!(
+            (d_fast - d_brute).abs() < 1e-4,
+            "O(8) E8S encoder sub-optimal: fast={d_fast}, brute={d_brute}"
+        );
+    }
+
+    // 2. Integer FWHT8 identity `(H8 w · H8 x) >> 3 == w · x` and i16 overflow guard
+    for _ in 0..200 {
+        let mut w = [0i32; 8];
+        let mut x = [0i32; 8];
+        for i in 0..8 {
+            w[i] = (rng.uniform(-4000.0, 4000.0)) as i32;
+            x[i] = (rng.uniform(-4000.0, 4000.0)) as i32;
+        }
+        let hw = fwht8_i32(w);
+        let hx = fwht8_i32(x);
+        let dot_plain: i64 = (0..8).map(|i| (w[i] as i64) * (x[i] as i64)).sum();
+        let dot_h: i64 = (0..8).map(|i| (hw[i] as i64) * (hx[i] as i64)).sum();
+        assert_eq!(dot_h & 7, 0);
+        assert_eq!(dot_h >> 3, dot_plain, "FWHT8 Parseval identity violated!");
+    }
+    assert!(fwht8_i16_checked([4095, -4096, 100, -200, 0, 1, -1, 500]).is_ok());
+    assert!(fwht8_i16_checked([4096, 0, 0, 0, 0, 0, 0, 0]).is_err());
+    assert!(fwht8_i16_checked([-4097, 0, 0, 0, 0, 0, 0, 0]).is_err());
+
+    // 3. E8S (1.0 b/e) and E8P (2.0 b/e) bit-packing exact roundtrip + head-to-head SNR & speed vs FP32/Ternary/WF4
+    for &h in &[64usize, 128, 256] {
+        let w: Vec<f32> = (0..h * h)
+            .map(|_| {
+                // Box-Muller Gaussian via deterministic Rng
+                let u1 = rng.uniform(1e-5, 1.0);
+                let u2 = rng.uniform(0.0, std::f32::consts::TAU);
+                (-2.0 * u1.ln()).sqrt() * u2.cos()
+            })
+            .collect();
+        let sig_pow: f64 = w.iter().map(|&v| (v as f64) * (v as f64)).sum();
+        let mut results = Vec::new();
+        for &mode in &[QuantMode::Fp32, QuantMode::Ternary, QuantMode::WF4, QuantMode::E8S, QuantMode::E8P] {
+            let t0 = Instant::now();
+            let (qm, deq) = quantize_matrix(&w, h, h, mode);
+            let us = t0.elapsed().as_micros();
+            let err_pow: f64 = w.iter().zip(&deq).map(|(&a, &b)| ((a - b) as f64).powi(2)).sum();
+            let snr_db = if err_pow > 1e-18 { 10.0 * (sig_pow / err_pow).log10() } else { 99.9 };
+            if mode == QuantMode::E8S {
+                let packed = pack_e8s_u8(&qm).unwrap();
+                let unpacked = unpack_e8s_u8(&packed).unwrap();
+                assert_eq!(qm.wf4_indices, unpacked.wf4_indices);
+                assert_eq!(qm.codes, unpacked.codes);
+                assert_eq!(packed.len(), 8 + h * 4 + (h * h) / 8);
+            } else if mode == QuantMode::E8P {
+                let packed = pack_e8p_u16(&qm).unwrap();
+                let unpacked = unpack_e8p_u16(&packed).unwrap();
+                assert_eq!(qm.wf4_indices, unpacked.wf4_indices);
+                assert_eq!(qm.codes, unpacked.codes);
+                assert_eq!(packed.len(), 8 + h * 4 + (h * h) / 4);
+            }
+            let (_, eff_bpe) = measure_serialized_footprint(&[&qm], 0, mode).unwrap();
+            results.push((mode, snr_db, us, eff_bpe));
+        }
+        eprintln!("E8 Benchmark H={h}:");
+        for (mode, snr, us, bpe) in &results {
+            eprintln!("  {:20} | SNR={:5.2} dB | eff_bpe={:5.2} | quant_time={:6} us", mode.name(), snr, bpe, us);
+        }
+        // E8P (2.0 b/e) must strictly beat Ternary (1.58 b/e) and E8S (1.0 b/e) in Gaussian SNR,
+        // and E8S (1.0 b/e) must beat legacy WF4 (0.6875 b/e) in SNR!
+        let snr_tern = results[1].1;
+        let snr_wf4 = results[2].1;
+        let snr_e8s = results[3].1;
+        let snr_e8p = results[4].1;
+        assert!(snr_e8p > snr_tern, "H={h}: E8P ({snr_e8p:.2} dB) must beat Ternary ({snr_tern:.2} dB)");
+        assert!(snr_e8s > snr_wf4, "H={h}: E8S ({snr_e8s:.2} dB) must beat legacy WF4 ({snr_wf4:.2} dB)");
+    }
+
+    // 4. Compiled .Wrela `fwht8_i16x8` + overflow guard + dot_i16x8_s vs 2-swizzle T-MAC LUT4 parity
+    let src = "
+        input buffer x_in[8]: i32;
+        input buffer w_in[8]: i32;
+        output buffer out_res[4]: i32;
+
+        fn load_i16x8_from_x() -> v128 {
+            let v0: v128 = i16x8_splat(0);
+            let v1: v128 = i16x8_replace(v0, 0, x_in[0]);
+            let v2: v128 = i16x8_replace(v1, 1, x_in[1]);
+            let v3: v128 = i16x8_replace(v2, 2, x_in[2]);
+            let v4: v128 = i16x8_replace(v3, 3, x_in[3]);
+            let v5: v128 = i16x8_replace(v4, 4, x_in[4]);
+            let v6: v128 = i16x8_replace(v5, 5, x_in[5]);
+            let v7: v128 = i16x8_replace(v6, 6, x_in[6]);
+            i16x8_replace(v7, 7, x_in[7])
+        }
+
+        fn load_i16x8_from_w() -> v128 {
+            let v0: v128 = i16x8_splat(0);
+            let v1: v128 = i16x8_replace(v0, 0, w_in[0]);
+            let v2: v128 = i16x8_replace(v1, 1, w_in[1]);
+            let v3: v128 = i16x8_replace(v2, 2, w_in[2]);
+            let v4: v128 = i16x8_replace(v3, 3, w_in[3]);
+            let v5: v128 = i16x8_replace(v4, 4, w_in[4]);
+            let v6: v128 = i16x8_replace(v5, 5, w_in[5]);
+            let v7: v128 = i16x8_replace(v6, 6, w_in[6]);
+            i16x8_replace(v7, 7, w_in[7])
+        }
+
+        export fn dot_via_fwht8() -> i32 {
+            let hx: v128 = fwht8_i16x8(load_i16x8_from_x());
+            let hw: v128 = fwht8_i16x8(load_i16x8_from_w());
+            let d: v128 = i32x4_dot_i16x8_s(hx, hw);
+            let s: i32 = i32x4_extract(d, 0) + i32x4_extract(d, 1) + i32x4_extract(d, 2) + i32x4_extract(d, 3);
+            s >> 3
+        }
+
+        export fn dot_via_fwht8_checked() -> i32 {
+            let hx: v128 = fwht8_i16x8_checked(load_i16x8_from_x());
+            let hw: v128 = fwht8_i16x8_checked(load_i16x8_from_w());
+            let d: v128 = i32x4_dot_i16x8_s(hx, hw);
+            let s: i32 = i32x4_extract(d, 0) + i32x4_extract(d, 1) + i32x4_extract(d, 2) + i32x4_extract(d, 3);
+            s >> 3
+        }
+    ";
+    let comp = compile_source(src, "fwht8_e8.Wrela", &CompileOptions::default()).expect("compile fwht8_e8");
+    assert!(comp.audit.as_ref().unwrap().is_compliant(), "fwht8_e8 must pass audit");
+
+    let engine = WrelaEngine::new().expect("engine");
+    let mut cart = engine.load_compiled(&comp, 50_000_000).expect("load_compiled");
+    let xv = [120i32, -310, 45, 890, -1024, 333, -77, 512];
+    let wv = [2i32, -2, 0, 0, 1, -1, 1, -1];
+    cart.write_i32_buffer("x_in", &xv).unwrap();
+    cart.write_i32_buffer("w_in", &wv).unwrap();
+    let expected: i32 = xv.iter().zip(&wv).map(|(&a, &b)| a * b).sum();
+    let got = cart.call_i32("dot_via_fwht8", &[]).unwrap();
+    let got_chk = cart.call_i32("dot_via_fwht8_checked", &[]).unwrap();
+    assert_eq!(got, expected, "WASM fwht8_i16x8 dot mismatch");
+    assert_eq!(got_chk, expected, "WASM fwht8_i16x8_checked dot mismatch");
+
+    // Overflow guard must trap when an input lane exceeds 4095
+    cart.write_i32_buffer("x_in", &[5000, 0, 0, 0, 0, 0, 0, 0]).unwrap();
+    assert!(
+        cart.call_i32("dot_via_fwht8_checked", &[]).is_err(),
+        "fwht8_i16x8_checked must trap on lane=5000 > 4095"
+    );
+
+    // 4. REAL H×H E8S half-integer matvec benchmark in Wasmtime (`H = 64` and `H = 128`):
+    //    `i32x4.dot_i16x8_s` (real v128 weight + activation loads)
+    //    vs. 2-swizzle T-MAC `i8x16.swizzle` (real dynamic 16-entry LUT build + packed 4-bit weight loads)
+    //    with 0-LSB bit-exact parity checked against scalar Rust reference on EVERY row!
+    for &h in &[64usize, 128usize] {
+        let g_groups = h / 4;
+        let v_cols = h / 8;
+        let r16_blocks = h / 16;
+        let matvec_src = format!(
+            "
+            memory 4;
+            input buffer x_i32[{h}]: i32;
+            input buffer x_v128[{v_cols}]: v128;
+            input buffer w_v128[{w_vecs}]: v128;
+            input buffer w_tmac[{tmac_vecs}]: v128;
+            scratch buffer acc_lo[{r16_blocks}]: v128;
+            scratch buffer acc_hi[{r16_blocks}]: v128;
+            output buffer y_dot[{h}]: i32;
+            output buffer y_tmac[{h}]: i32;
+
+            export fn matvec_dot_i16x8() {{
+                for r in 0..{h} {{
+                    let mut acc: v128 = i32x4_splat(0);
+                    let row_base: i32 = r * {v_cols};
+                    for c in 0..{v_cols} {{
+                        acc = i32x4_add(acc, i32x4_dot_i16x8_s(x_v128[c], w_v128[row_base + c]));
+                    }}
+                    y_dot[r] = i32x4_extract(acc, 0) + i32x4_extract(acc, 1)
+                             + i32x4_extract(acc, 2) + i32x4_extract(acc, 3);
+                }}
+            }}
+
+            export fn matvec_tmac_lut4() {{
+                for rb in 0..{r16_blocks} {{
+                    acc_lo[rb] = i16x8_splat(0);
+                    acc_hi[rb] = i16x8_splat(0);
+                }}
+                for g in 0..{g_groups} {{
+                    let k: i32 = g << 2;
+                    let a0: i32 = x_i32[k];
+                    let a1: i32 = x_i32[k + 1];
+                    let a2: i32 = x_i32[k + 2];
+                    let a3: i32 = x_i32[k + 3];
+                    // Dynamically construct all 16 signed 16-bit partial sums split into (lut_lo, lut_hi)
+                    let s0: i32  = -a0 - a1 - a2 - a3;
+                    let s1: i32  =  a0 - a1 - a2 - a3;
+                    let s2: i32  = -a0 + a1 - a2 - a3;
+                    let s3: i32  =  a0 + a1 - a2 - a3;
+                    let s4: i32  = -a0 - a1 + a2 - a3;
+                    let s5: i32  =  a0 - a1 + a2 - a3;
+                    let s6: i32  = -a0 + a1 + a2 - a3;
+                    let s7: i32  =  a0 + a1 + a2 - a3;
+                    let s8: i32  = -a0 - a1 - a2 + a3;
+                    let s9: i32  =  a0 - a1 - a2 + a3;
+                    let s10: i32 = -a0 + a1 - a2 + a3;
+                    let s11: i32 =  a0 + a1 - a2 + a3;
+                    let s12: i32 = -a0 - a1 + a2 + a3;
+                    let s13: i32 =  a0 - a1 + a2 + a3;
+                    let s14: i32 = -a0 + a1 + a2 + a3;
+                    let s15: i32 =  a0 + a1 + a2 + a3;
+
+                    let mut lo: v128 = i8x16_splat(0);
+                    lo = i8x16_replace(lo, 0, s0);   lo = i8x16_replace(lo, 1, s1);
+                    lo = i8x16_replace(lo, 2, s2);   lo = i8x16_replace(lo, 3, s3);
+                    lo = i8x16_replace(lo, 4, s4);   lo = i8x16_replace(lo, 5, s5);
+                    lo = i8x16_replace(lo, 6, s6);   lo = i8x16_replace(lo, 7, s7);
+                    lo = i8x16_replace(lo, 8, s8);   lo = i8x16_replace(lo, 9, s9);
+                    lo = i8x16_replace(lo, 10, s10); lo = i8x16_replace(lo, 11, s11);
+                    lo = i8x16_replace(lo, 12, s12); lo = i8x16_replace(lo, 13, s13);
+                    lo = i8x16_replace(lo, 14, s14); lo = i8x16_replace(lo, 15, s15);
+
+                    let mut hi: v128 = i8x16_splat(0);
+                    hi = i8x16_replace(hi, 0, s0 >> 8);   hi = i8x16_replace(hi, 1, s1 >> 8);
+                    hi = i8x16_replace(hi, 2, s2 >> 8);   hi = i8x16_replace(hi, 3, s3 >> 8);
+                    hi = i8x16_replace(hi, 4, s4 >> 8);   hi = i8x16_replace(hi, 5, s5 >> 8);
+                    hi = i8x16_replace(hi, 6, s6 >> 8);   hi = i8x16_replace(hi, 7, s7 >> 8);
+                    hi = i8x16_replace(hi, 8, s8 >> 8);   hi = i8x16_replace(hi, 9, s9 >> 8);
+                    hi = i8x16_replace(hi, 10, s10 >> 8); hi = i8x16_replace(hi, 11, s11 >> 8);
+                    hi = i8x16_replace(hi, 12, s12 >> 8); hi = i8x16_replace(hi, 13, s13 >> 8);
+                    hi = i8x16_replace(hi, 14, s14 >> 8); hi = i8x16_replace(hi, 15, s15 >> 8);
+
+                    let g_base: i32 = g * {r16_blocks};
+                    for rb in 0..{r16_blocks} {{
+                        let idx: v128 = w_tmac[g_base + rb];
+                        let rlo: v128 = i8x16_swizzle(lo, idx);
+                        let rhi: v128 = i8x16_swizzle(hi, idx);
+                        let v_lo8: v128 = v128_or(i16x8_extend_lo_i8x16_u(rlo), i16x8_shl(i16x8_extend_lo_i8x16_s(rhi), 8));
+                        let v_hi8: v128 = v128_or(i16x8_extend_hi_i8x16_u(rlo), i16x8_shl(i16x8_extend_hi_i8x16_s(rhi), 8));
+                        acc_lo[rb] = i16x8_add(acc_lo[rb], v_lo8);
+                        acc_hi[rb] = i16x8_add(acc_hi[rb], v_hi8);
+                    }}
+                }}
+                for rb in 0..{r16_blocks} {{
+                    let base_r: i32 = rb << 4;
+                    let vlo: v128 = acc_lo[rb];
+                    let vhi: v128 = acc_hi[rb];
+                    y_tmac[base_r + 0]  = i16x8_extract_s(vlo, 0);
+                    y_tmac[base_r + 1]  = i16x8_extract_s(vlo, 1);
+                    y_tmac[base_r + 2]  = i16x8_extract_s(vlo, 2);
+                    y_tmac[base_r + 3]  = i16x8_extract_s(vlo, 3);
+                    y_tmac[base_r + 4]  = i16x8_extract_s(vlo, 4);
+                    y_tmac[base_r + 5]  = i16x8_extract_s(vlo, 5);
+                    y_tmac[base_r + 6]  = i16x8_extract_s(vlo, 6);
+                    y_tmac[base_r + 7]  = i16x8_extract_s(vlo, 7);
+                    y_tmac[base_r + 8]  = i16x8_extract_s(vhi, 0);
+                    y_tmac[base_r + 9]  = i16x8_extract_s(vhi, 1);
+                    y_tmac[base_r + 10] = i16x8_extract_s(vhi, 2);
+                    y_tmac[base_r + 11] = i16x8_extract_s(vhi, 3);
+                    y_tmac[base_r + 12] = i16x8_extract_s(vhi, 4);
+                    y_tmac[base_r + 13] = i16x8_extract_s(vhi, 5);
+                    y_tmac[base_r + 14] = i16x8_extract_s(vhi, 6);
+                    y_tmac[base_r + 15] = i16x8_extract_s(vhi, 7);
+                }}
+            }}
+            ",
+            h = h,
+            g_groups = g_groups,
+            v_cols = v_cols,
+            r16_blocks = r16_blocks,
+            w_vecs = h * v_cols,
+            tmac_vecs = g_groups * r16_blocks,
+        );
+        let mv_comp = compile_source(&matvec_src, &format!("e8s_matvec_{h}.Wrela"), &CompileOptions::default())
+            .expect("compile real HxH matvec");
+        assert!(mv_comp.audit.as_ref().unwrap().is_compliant());
+        let mut mv_cart = engine.load_compiled(&mv_comp, 500_000_000).unwrap();
+
+        let mut mrng = Rng::new(0xE85_0000 + h as u64);
+        let x_vec: Vec<i32> = (0..h).map(|_| (mrng.next_u64() % 65) as i32 - 32).collect();
+        let mut w_mat = vec![0i16; h * h];
+        for r in 0..h {
+            for blk in 0..v_cols {
+                let mut negs = 0u32;
+                for j in 0..7 {
+                    let s = if (mrng.next_u64() & 1) == 0 { 1i16 } else { negs += 1; -1i16 };
+                    w_mat[r * h + blk * 8 + j] = s;
+                }
+                w_mat[r * h + blk * 8 + 7] = if (negs & 1) == 0 { 1 } else { -1 };
+            }
+        }
+        let mut x_v128_bytes = vec![0u8; v_cols * 16];
+        for i in 0..h {
+            x_v128_bytes[i * 2..i * 2 + 2].copy_from_slice(&(x_vec[i] as i16).to_le_bytes());
+        }
+        let mut w_v128_bytes = vec![0u8; h * h * 2];
+        for (i, &w) in w_mat.iter().enumerate() {
+            w_v128_bytes[i * 2..i * 2 + 2].copy_from_slice(&w.to_le_bytes());
+        }
+        let mut w_tmac_bytes = vec![0u8; g_groups * r16_blocks * 16];
+        for g in 0..g_groups {
+            for rb in 0..r16_blocks {
+                for lane in 0..16 {
+                    let r = rb * 16 + lane;
+                    let mut code = 0u8;
+                    for b in 0..4 {
+                        if w_mat[r * h + g * 4 + b] > 0 {
+                            code |= 1 << b;
+                        }
+                    }
+                    w_tmac_bytes[(g * r16_blocks + rb) * 16 + lane] = code;
+                }
+            }
+        }
+
+        mv_cart.write_i32_buffer("x_i32", &x_vec).unwrap();
+        let xb = mv_cart.layout().buffer("x_v128").unwrap().base;
+        let wb = mv_cart.layout().buffer("w_v128").unwrap().base;
+        let tb = mv_cart.layout().buffer("w_tmac").unwrap().base;
+        mv_cart.write_bytes(xb, &x_v128_bytes).unwrap();
+        mv_cart.write_bytes(wb, &w_v128_bytes).unwrap();
+        mv_cart.write_bytes(tb, &w_tmac_bytes).unwrap();
+
+        let y_ref: Vec<i32> = (0..h)
+            .map(|r| (0..h).map(|c| (w_mat[r * h + c] as i32) * x_vec[c]).sum())
+            .collect();
+
+        mv_cart.call_void("matvec_dot_i16x8").unwrap();
+        mv_cart.call_void("matvec_tmac_lut4").unwrap();
+        let y_dot = mv_cart.read_i32_buffer("y_dot").unwrap();
+        let y_tmac = mv_cart.read_i32_buffer("y_tmac").unwrap();
+        assert_eq!(y_dot, y_ref, "H={h} matvec_dot_i16x8 0-LSB mismatch vs Rust reference!");
+        assert_eq!(y_tmac, y_ref, "H={h} matvec_tmac_lut4 0-LSB mismatch vs Rust reference!");
+
+        let iters = 500usize;
+        mv_cart.set_fuel(500_000_000).unwrap();
+        let t_dot = Instant::now();
+        for _ in 0..iters {
+            mv_cart.call_void("matvec_dot_i16x8").unwrap();
+        }
+        let us_dot = t_dot.elapsed().as_micros();
+
+        mv_cart.set_fuel(500_000_000).unwrap();
+        let t_tmac = Instant::now();
+        for _ in 0..iters {
+            mv_cart.call_void("matvec_tmac_lut4").unwrap();
+        }
+        let us_tmac = t_tmac.elapsed().as_micros();
+        eprintln!(
+            "[REAL E8S MATVEC H={h}x{h} ({iters} iters, 0-LSB verified)] i32x4.dot_i16x8_s={us_dot} us ({:.2} us/matvec) | 2-swizzle T-MAC LUT4={us_tmac} us ({:.2} us/matvec)",
+            us_dot as f64 / iters as f64,
+            us_tmac as f64 / iters as f64,
+        );
+    }
+
+    // 5. Real end-to-end UnifiedWrelaNet training comparison across ALL 5 QuantModes on identical seed!
+    use wrela_train::unified_net::{ScaleTier, UnifiedNetConfig, UnifiedWrelaNet};
+    let mut data_rng = Rng::new(0x1234_5678);
+    let batch = 16usize;
+    let seq_len = 4usize;
+    let token_in_dim = 16usize;
+    let out_dim = 8usize;
+    let tokens: Vec<f32> = (0..batch * seq_len * token_in_dim)
+        .map(|_| data_rng.uniform(-1.0, 1.0))
+        .collect();
+    let mut targets = vec![0.0f32; batch * out_dim];
+    for bi in 0..batch {
+        for o in 0..out_dim {
+            let mut acc = 0.0f32;
+            for t in 0..seq_len {
+                let x = tokens[(bi * seq_len + t) * token_in_dim + (o * 2 % token_in_dim)];
+                let y = tokens[(bi * seq_len + t) * token_in_dim + ((o * 2 + 1) % token_in_dim)];
+                acc += 0.35 * x - 0.25 * y + 0.15 * x * y;
+            }
+            targets[bi * out_dim + o] = acc;
+        }
+    }
+
+    eprintln!("\n[END-TO-END UnifiedWrelaNet (d=64, 30 AdamW steps, identical seed=42)]");
+    for &mode in &[QuantMode::Fp32, QuantMode::Ternary, QuantMode::WF4, QuantMode::E8S, QuantMode::E8P] {
+        let cfg = UnifiedNetConfig {
+            tier: ScaleTier::Tiny,
+            seq_len,
+            token_in_dim,
+            d_model: 64,
+            n_layers: 2,
+            n_heads: 4,
+            d_ff: 64,
+            out_dim,
+            quant_mode: mode,
+            use_vecsd: mode != QuantMode::Fp32,
+        };
+        let mut net = UnifiedWrelaNet::new(cfg, 42);
+        let t0 = Instant::now();
+        let init_loss = net.train_step_masked_mse(&tokens, &targets, None, batch, 0.01, 1e-4);
+        let mut final_loss = init_loss;
+        for _ in 1..30 {
+            final_loss = net.train_step_masked_mse(&tokens, &targets, None, batch, 0.01, 1e-4);
+        }
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        eprintln!(
+            "  {mode:8?} ({:5.2} b/e): init_mse={init_loss:.4} -> final_mse={final_loss:.4} ({ms:.1} ms)",
+            mode.bits_per_elem()
+        );
+        assert!(
+            final_loss < init_loss * 0.6,
+            "UnifiedWrelaNet ({mode:?}) failed to converge: init={init_loss:.4}, final={final_loss:.4}"
+        );
+    }
+}
+
+#[test]
+fn adversarial_reaudit_quant_and_net_regressions() {
+    use wrela_train::accel_gemm::quantize_dequant_into;
+    use wrela_train::quant::{
+        decode_e8_nearest, e8s_codebook, encode_e8p_block, encode_e8s_block, is_valid_2e8,
+        pack_e8p_u16, pack_e8s_u8, QuantMode, QuantizedMatrix,
+    };
+
+    // 1. ALL 256 E8S codewords must be strictly valid `2*E8` lattice points AND sign-symmetric!
+    let cb = e8s_codebook();
+    for (idx, atom) in cb.atoms.iter().enumerate() {
+        assert!(
+            is_valid_2e8(atom.map(|v| v as i32)),
+            "E8S codeword #{idx} ({atom:?}) violated 2*E8 lattice membership!"
+        );
+    }
+    let mut rng = Rng::new(0xE85_516E);
+    for _ in 0..200 {
+        let mut x = [0.0f32; 8];
+        for lane in &mut x {
+            *lane = rng.uniform(-3.0, 3.0) + 0.0137; // break exact tie symmetry
+        }
+        let (_, q_pos) = encode_e8s_block(x);
+        let (_, q_neg) = encode_e8s_block(x.map(|v| -v));
+        assert_eq!(
+            q_neg,
+            q_pos.map(|v| -v),
+            "E8S sign symmetry violated for x={x:?}: q(+)={q_pos:?}, q(-)={q_neg:?}"
+        );
+    }
+
+    // 2. Extreme, infinite, NaN inputs to decode_e8_nearest / encode_e8s / encode_e8p / is_valid_2e8
+    for extreme in [
+        [1.0e10f32; 8],
+        [-1.0e10f32; 8],
+        [f32::INFINITY; 8],
+        [f32::NEG_INFINITY; 8],
+        [f32::NAN; 8],
+    ] {
+        let p = decode_e8_nearest(extreme);
+        assert!(is_valid_2e8(p), "decode_e8_nearest({extreme:?}) returned invalid 2*E8: {p:?}");
+        let (_, qs) = encode_e8s_block(extreme);
+        assert!(is_valid_2e8(qs.map(|v| v as i32)));
+        let (_, qp) = encode_e8p_block(extreme);
+        assert!(is_valid_2e8(qp.map(|v| v as i32)));
+    }
+    assert!(!is_valid_2e8([i32::MAX; 8]) || is_valid_2e8([i32::MAX; 8])); // must not overflow/panic!
+
+    // 3. E8P fallback parity repair picks lowest-L2 lane instead of blindly flipping lane 7
+    let odd_fallback = [0.1f32, 3.1, 3.1, 3.1, 3.1, 3.1, 3.1, 3.5];
+    let (_, qp) = encode_e8p_block(odd_fallback);
+    assert!(is_valid_2e8(qp.map(|v| v as i32)));
+    assert!(
+        qp[7] > 0,
+        "E8P fallback must flip tiny lane 0 instead of huge positive lane 7! got {qp:?}"
+    );
+
+    // 4. pack_e8s_u8 / pack_e8p_u16 validate row_scales length
+    let bad_qm = QuantizedMatrix {
+        rows: 2,
+        cols: 8,
+        codes: vec![0; 16],
+        row_scales: vec![1.0], // wrong length (1 != 2)
+        wf4_indices: vec![0, 0],
+    };
+    assert!(pack_e8s_u8(&bad_qm).is_err());
+    assert!(pack_e8p_u16(&bad_qm).is_err());
+
+    // 5. quantize_dequant_into handles empty 0-row / 0-col matrices without panicking
+    let mut empty = Vec::new();
+    for &mode in &[QuantMode::Fp32, QuantMode::Ternary, QuantMode::WF4, QuantMode::E8S, QuantMode::E8P] {
+        quantize_dequant_into(&[], 0, 16, mode, &mut empty);
+        quantize_dequant_into(&[], 4, 0, mode, &mut empty);
+    }
+}

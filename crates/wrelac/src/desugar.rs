@@ -10,58 +10,13 @@
 
 use std::collections::{HashMap, HashSet};
 
-use serde::{Deserialize, Serialize};
-
 use crate::ast::*;
-
-#[derive(Debug, Clone)]
-pub struct StructLayout {
-    pub ownership: Ownership,
-    pub size: u32,
-    pub align: u32,
-    pub fields: Vec<(String, Type, u32)>, // (name, ty, byte_offset)
-}
-
-#[allow(dead_code)]
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct BufferLayout {
-    pub segment: BufferSegment,
-    pub name: String,
-    pub base: u32,
-    pub dims: Vec<u32>,
-    pub strides: Vec<u32>,
-    pub elem_ty: Type,
-    pub elem_size: u32,
-    pub total_bytes: u32,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SegmentRange {
-    pub base: u32,
-    pub len: u32,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct MemoryLayout {
-    pub total_mem_bytes: u32,
-    pub memory_pages: u32,
-    pub state: SegmentRange,
-    pub input: SegmentRange,
-    pub table: SegmentRange,
-    pub output: SegmentRange,
-    pub scratch: SegmentRange,
-    pub buffers: Vec<BufferLayout>,
-}
-
-impl MemoryLayout {
-    pub fn to_json(&self) -> String {
-        serde_json::to_string_pretty(self).expect("MemoryLayout serialization cannot fail")
-    }
-
-    pub fn buffer(&self, name: &str) -> Option<&BufferLayout> {
-        self.buffers.iter().find(|b| b.name == name)
-    }
-}
+pub use crate::layout::{
+    align_up, eval_const, expand_soas, magic_signed_i32, magic_unsigned_u32, mod_inv_u32,
+    mod_inv_u64, scalar_size_align, BufferLayout, MemoryLayout, SegmentRange, SoaFieldLayout,
+    SoaLayout, StructLayout,
+};
+use crate::reversible::{synthesize_inverse_fn, validate_reversible_fn};
 
 #[derive(Debug, Clone)]
 pub struct DesugarResult {
@@ -69,138 +24,16 @@ pub struct DesugarResult {
     pub layout: MemoryLayout,
 }
 
-/// Exact 2-adic modular inverse modulo 2^32 for any odd `c`.
-pub fn mod_inv_u32(c: u32) -> u32 {
-    debug_assert!(c & 1 == 1);
-    let mut x = c;
-    for _ in 0..5 {
-        x = x.wrapping_mul(2u32.wrapping_sub(c.wrapping_mul(x)));
-    }
-    x
-}
-
-/// Exact 2-adic modular inverse modulo 2^64 for any odd `c`.
-pub fn mod_inv_u64(c: u64) -> u64 {
-    debug_assert!(c & 1 == 1);
-    let mut x = c;
-    for _ in 0..6 {
-        x = x.wrapping_mul(2u64.wrapping_sub(c.wrapping_mul(x)));
-    }
-    x
-}
-
-/// Granlund & Montgomery (1994) / Warren (*Hacker's Delight* Fig. 10-1) magic multiplier
-/// and post-shift for signed 32-bit division by `d` (`|d| >= 3`, not a power of 2).
-pub fn magic_signed_i32(d: i32) -> (i32, u32) {
-    let ad = (d as i64).unsigned_abs() as u128;
-    let t: u128 = (1u128 << 31) + if d < 0 { 1 } else { 0 };
-    let anc: u128 = t - 1 - (t % ad);
-    for p in 32u32..=64u32 {
-        let two_p = 1u128 << p;
-        let m = (two_p + ad - 1) / ad;
-        let e = m * ad - two_p;
-        if e * anc < two_p {
-            let s = p - 32;
-            let mag = if d > 0 {
-                m as u32 as i32
-            } else {
-                (m as u32 as i32).wrapping_neg()
-            };
-            return (mag, s);
-        }
-    }
-    unreachable!("signed magic multiplier always exists for 32-bit divisor {d}")
-}
-
-/// Granlund & Montgomery (1994) / Warren (*Hacker's Delight* Fig. 10-2) magic multiplier,
-/// add-indicator flag, and shift for unsigned 32-bit division by `d >= 2`.
-pub fn magic_unsigned_u32(d: u32) -> (u32, bool, u32) {
-    let d128 = d as u128;
-    let two32 = 1u128 << 32;
-    let nc = (two32 - 1) - (two32 % d128);
-    for p in 32u32..=64u32 {
-        let two_p = 1u128 << p;
-        let m = (two_p + d128 - 1) / d128;
-        let e = m * d128 - two_p;
-        if e * nc < two_p {
-            let s = p - 32;
-            if m < two32 {
-                return (m as u32, false, s);
-            } else {
-                return ((m - two32) as u32, true, s);
-            }
-        }
-    }
-    unreachable!("unsigned magic multiplier always exists for 32-bit divisor {d}")
-}
-
-fn align_up(v: u32, align: u32) -> u32 {
-    let a = align.max(1);
-    (v + a - 1) & !(a - 1)
-}
-
-fn scalar_size_align(ty: &Type) -> Option<(u32, u32)> {
-    match ty {
-        Type::U8 => Some((1, 1)),
-        Type::U16 => Some((2, 2)),
-        Type::I32 | Type::Fix16 => Some((4, 4)),
-        Type::I64 => Some((8, 8)),
-        Type::V128 => Some((16, 16)),
-        Type::Void
-        | Type::Struct(_)
-        | Type::Ref(_)
-        | Type::RefMut(_)
-        | Type::Slice(_)
-        | Type::SliceMut(_) => None,
-    }
-}
-
-fn eval_const(e: &Expr, consts: &HashMap<String, (Type, i64)>) -> Result<i64, String> {
-    match e {
-        Expr::Int(v) => Ok(*v),
-        Expr::Var(nm) => consts
-            .get(nm)
-            .map(|(_, v)| *v)
-            .ok_or_else(|| format!("non-constant identifier '{nm}' in constant expression")),
-        Expr::Neg(x) => Ok(eval_const(x, consts)?.wrapping_neg()),
-        Expr::Bin(op, a, b) => {
-            let va = eval_const(a, consts)?;
-            let vb = eval_const(b, consts)?;
-            Ok(match op {
-                BinOp::Add => va.wrapping_add(vb),
-                BinOp::Sub => va.wrapping_sub(vb),
-                BinOp::Mul => va.wrapping_mul(vb),
-                BinOp::And => va & vb,
-                BinOp::Or => va | vb,
-                BinOp::Xor => va ^ vb,
-                BinOp::Shl => {
-                    if !(0..64).contains(&vb) {
-                        return Err(format!("const shift left amount {vb} out of range 0..63"));
-                    }
-                    va.wrapping_shl(vb as u32)
-                }
-                BinOp::ShrS => {
-                    if !(0..64).contains(&vb) {
-                        return Err(format!("const shift right amount {vb} out of range 0..63"));
-                    }
-                    va.wrapping_shr(vb as u32)
-                }
-                BinOp::ShrU => {
-                    if !(0..64).contains(&vb) {
-                        return Err(format!("const unsigned shift right amount {vb} out of range 0..63"));
-                    }
-                    ((va as u64).wrapping_shr(vb as u32)) as i64
-                }
-                _ => return Err(format!("unsupported op {:?} in const expression", op)),
-            })
-        }
-        _ => Err("unsupported expression in const context".into()),
-    }
-}
-
 fn core_ty(t: &Type) -> Type {
     match t {
-        Type::U8 | Type::U16 | Type::Fix16 | Type::Slice(_) | Type::SliceMut(_) => Type::I32,
+        Type::U8
+        | Type::U16
+        | Type::Fix16
+        | Type::Q15
+        | Type::Q12
+        | Type::Bam16
+        | Type::Slice(_)
+        | Type::SliceMut(_) => Type::I32,
         other => other.clone(),
     }
 }
@@ -220,7 +53,7 @@ fn load_call_for(ty: &Type, addr: Expr) -> Result<Expr, String> {
     let fname = match ty {
         Type::U8 => "load8u",
         Type::U16 => "load16u",
-        Type::I32 | Type::Fix16 => "load32",
+        Type::I32 | Type::Fix16 | Type::Q15 | Type::Q12 | Type::Bam16 => "load32",
         Type::I64 => "load64",
         Type::V128 => "v128_load",
         Type::Void
@@ -239,7 +72,7 @@ fn store_stmt_for(ty: &Type, addr: Expr, val: Expr) -> Result<Stmt, String> {
     let fname = match ty {
         Type::U8 => "store8",
         Type::U16 => "store16",
-        Type::I32 | Type::Fix16 => "store32",
+        Type::I32 | Type::Fix16 | Type::Q15 | Type::Q12 | Type::Bam16 => "store32",
         Type::I64 => "store64",
         Type::V128 => "v128_store",
         Type::Void
@@ -381,6 +214,10 @@ impl DesugarCtx {
             )),
             BufferSegment::Table if self.cur_fn_kind != FnKind::Init => Err(format!(
                 "SEGMENT WRITE VIOLATION: cannot write to read-only 'table buffer {}' outside an '@init' function",
+                bl.name
+            )),
+            BufferSegment::Eval if self.cur_fn_kind != FnKind::Eval => Err(format!(
+                "SEGMENT WRITE VIOLATION: cannot write to host-only 'eval buffer {}' outside an '@eval' function",
                 bl.name
             )),
             _ => Ok(()),
@@ -1209,6 +1046,9 @@ impl DesugarCtx {
                 | "i32x4_extract" | "i32x4_bitmask" | "i8x16_bitmask" | "v128_any_true"
                 | "i8x16_extract_s" | "i8x16_extract_u" | "i16x8_extract_s" | "i16x8_extract_u" => Some(Type::I32),
                 "fix16" => Some(Type::Fix16),
+                "q15" => Some(Type::Q15),
+                "q12" => Some(Type::Q12),
+                "bam16" => Some(Type::Bam16),
                 "lut16" => Some(Type::V128),
                 n if n.starts_with("i8x16_")
                     || n.starts_with("i16x8_")
@@ -1230,8 +1070,8 @@ impl DesugarCtx {
                     let tb = self.expr_surface_ty(b, env);
                     if ta == Some(Type::I64) || tb == Some(Type::I64) {
                         Some(Type::I64)
-                    } else if ta == Some(Type::Fix16) && tb == Some(Type::Fix16) {
-                        Some(Type::Fix16)
+                    } else if ta.is_some() && ta == tb {
+                        ta
                     } else {
                         ta.or(tb)
                     }
@@ -1799,15 +1639,22 @@ impl DesugarCtx {
                     }
                 }
 
-                // Auto-widening `fix16` multiplication: `a * b` -> `i32((i64(a) * i64(b)) >> 16)`
-                if *op == BinOp::Mul && ta == Some(Type::Fix16) && tb == Some(Type::Fix16) {
-                    let prod = Expr::Bin(
-                        BinOp::Mul,
-                        Box::new(Expr::Call("i64".into(), vec![da])),
-                        Box::new(Expr::Call("i64".into(), vec![db])),
-                    );
-                    let shifted = Expr::Bin(BinOp::ShrS, Box::new(prod), Box::new(Expr::Int(16)));
-                    return Ok(Expr::Call("i32".into(), vec![shifted]));
+                // Compile-time dimensional sanity: forbid silently mixing incompatible fixed-point/angle types!
+                if let (Some(t1), Some(t2)) = (&ta, &tb) {
+                    let is_tagged = |t: &Type| matches!(t, Type::Fix16 | Type::Q15 | Type::Q12 | Type::Bam16);
+                    if is_tagged(t1) && is_tagged(t2) && t1 != t2 {
+                        return Err(format!(
+                            "FIXED-POINT TYPE MISMATCH: cannot combine {:?} and {:?} directly without explicit conversion",
+                            t1, t2
+                        ));
+                    }
+                }
+
+                // Auto-widening fixed-point multiplication (`fix16`/`q15`/`q12`): lowers to `qmul(a, b, frac)`
+                if *op == BinOp::Mul && ta.is_some() && ta == tb {
+                    if let Some(frac) = ta.as_ref().and_then(Type::fixed_frac_bits) {
+                        return Ok(Expr::Call("qmul".into(), vec![da, db, Expr::Int(frac as i64)]));
+                    }
                 }
 
                 Ok(Expr::Bin(*op, Box::new(da), Box::new(db)))
@@ -2463,6 +2310,37 @@ impl DesugarCtx {
                 }
                 Ok(())
             }
+            Stmt::For { var, start, end, body, parallel, unroll } => {
+                let d_start = self.desugar_expr(start, env, lin, out)?;
+                let d_end = self.desugar_expr(end, env, lin, out)?;
+                let mut inner_env = env.clone();
+                inner_env.insert(var.clone(), Type::I32);
+                let mut lin_loop = lin.clone();
+                let db = self.desugar_block(body, &inner_env, &mut lin_loop)?;
+                for (v, (sn, own, a0)) in &lin.resources {
+                    if *own == Ownership::Linear && *a0 {
+                        if let Some((_, _, a1)) = lin_loop.resources.get(v) {
+                            if !*a1 {
+                                return Err(format!(
+                                    "LINEAR LOOP VIOLATION: outer linear value '{v}' ({sn}) cannot be consumed inside `for` loop"
+                                ));
+                            }
+                        }
+                    }
+                }
+                out.push(Stmt::For {
+                    var: var.clone(),
+                    start: d_start,
+                    end: d_end,
+                    body: db,
+                    parallel: *parallel,
+                    unroll: *unroll,
+                });
+                Ok(())
+            }
+            Stmt::ComptimeFor { .. } => {
+                Err("comptime_for was not expanded before desugaring".into())
+            }
             Stmt::Break => {
                 out.push(Stmt::Break);
                 Ok(())
@@ -2570,6 +2448,26 @@ fn rename_stmt(st: &Stmt, r: &mut HashMap<String, String>, tag: &str) -> Stmt {
             cond: rename_expr(cond, r, tag),
             body: rename_block(body, r, tag),
             unroll: *unroll,
+        },
+        Stmt::For { var, start, end, body, parallel, unroll } => {
+            let ns = rename_expr(start, r, tag);
+            let ne = rename_expr(end, r, tag);
+            let mut r2 = r.clone();
+            let nv = format!("{tag}_{var}");
+            r2.insert(var.clone(), nv.clone());
+            Stmt::For {
+                var: nv,
+                start: ns,
+                end: ne,
+                body: rename_block(body, &r2, tag),
+                parallel: *parallel,
+                unroll: *unroll,
+            }
+        }
+        Stmt::ComptimeFor { var, target, body } => Stmt::ComptimeFor {
+            var: var.clone(),
+            target: target.clone(),
+            body: rename_block(body, r, tag),
         },
         Stmt::Break => Stmt::Break,
         Stmt::Return(opt) => Stmt::Return(opt.as_ref().map(|e| rename_expr(e, r, tag))),
@@ -2717,6 +2615,27 @@ fn expand_enums_stmt(
             }
             let b = expand_enums_block(body, enums, counter)?;
             out.push(Stmt::While { cond: c, body: b, unroll: *unroll });
+        }
+        Stmt::For { var, start, end, body, parallel, unroll } => {
+            let s = expand_enums_expr(start, enums, counter, out)?;
+            let e = expand_enums_expr(end, enums, counter, out)?;
+            let b = expand_enums_block(body, enums, counter)?;
+            out.push(Stmt::For {
+                var: var.clone(),
+                start: s,
+                end: e,
+                body: b,
+                parallel: *parallel,
+                unroll: *unroll,
+            });
+        }
+        Stmt::ComptimeFor { var, target, body } => {
+            let b = expand_enums_block(body, enums, counter)?;
+            out.push(Stmt::ComptimeFor {
+                var: var.clone(),
+                target: target.clone(),
+                body: b,
+            });
         }
         Stmt::Break => out.push(Stmt::Break),
         Stmt::Return(opt) => {
@@ -2975,7 +2894,8 @@ fn expand_enums_expr(
 
 /// Desugars a surface `.Wrela` Program into scalar core IR.
 pub fn desugar_to_core(prog: &Program, bounds_checked: bool) -> Result<DesugarResult, String> {
-    let expanded = expand_enums(prog)?;
+    let (soa_expanded, soa_records) = expand_soas(prog)?;
+    let expanded = expand_enums(&soa_expanded)?;
     let prog = &expanded;
     let mut consts: HashMap<String, (Type, i64)> = HashMap::new();
     for c in &prog.consts {
@@ -3015,16 +2935,17 @@ pub fn desugar_to_core(prog: &Program, bounds_checked: bool) -> Result<DesugarRe
     }
 
     // Pack linear memory contiguously by lifecycle segment:
-    //   State -> Input -> Table -> Output -> Scratch
+    //   State -> Input -> Table -> Output -> Eval -> Scratch
     let mut cursor = 4096u32;
     let mut buf_map: HashMap<String, BufferLayout> = HashMap::new();
     let mut buf_list: Vec<BufferLayout> = Vec::new();
-    let mut seg_ranges = [SegmentRange::default(); 5];
+    let mut seg_ranges = [SegmentRange::default(); 6];
     let seg_order = [
         BufferSegment::State,
         BufferSegment::Input,
         BufferSegment::Table,
         BufferSegment::Output,
+        BufferSegment::Eval,
         BufferSegment::Scratch,
     ];
 
@@ -3110,6 +3031,29 @@ pub fn desugar_to_core(prog: &Program, bounds_checked: bool) -> Result<DesugarRe
         Some(prog.memory_pages.unwrap_or(0).max(needed))
     };
 
+    let mut soa_layouts = Vec::new();
+    for (sd, len, padded_len) in &soa_records {
+        let mut fields = Vec::new();
+        for (fname, fty) in &sd.fields {
+            let bname = format!("{}__{fname}", sd.name);
+            let bl = &buf_map[&bname];
+            fields.push(SoaFieldLayout {
+                field: fname.clone(),
+                buffer_name: bname,
+                base: bl.base,
+                elem_ty: fty.clone(),
+                elem_size: bl.elem_size,
+            });
+        }
+        soa_layouts.push(SoaLayout {
+            segment: sd.segment,
+            name: sd.name.clone(),
+            len: *len,
+            padded_len: *padded_len,
+            fields,
+        });
+    }
+
     let layout = MemoryLayout {
         total_mem_bytes: cursor,
         memory_pages: auto_pages.unwrap_or(0),
@@ -3117,8 +3061,10 @@ pub fn desugar_to_core(prog: &Program, bounds_checked: bool) -> Result<DesugarRe
         input: seg_ranges[1],
         table: seg_ranges[2],
         output: seg_ranges[3],
-        scratch: seg_ranges[4],
+        eval: seg_ranges[4],
+        scratch: seg_ranges[5],
         buffers: buf_list,
+        soas: soa_layouts,
     };
 
     // Validate all `@reversible` functions and synthesize their exact syntactic inverses `inv_<name>`.
@@ -3238,7 +3184,9 @@ pub fn desugar_to_core(prog: &Program, bounds_checked: bool) -> Result<DesugarRe
         core_fns.push(FnDef {
             exported: f.exported,
             inline_hint: f.inline_hint,
+            diff_hint: f.diff_hint,
             kind: f.kind,
+            caps: f.caps.clone(),
             name: f.name.clone(),
             params: flat_params,
             ret: core_ty(&f.ret),
@@ -3254,7 +3202,9 @@ pub fn desugar_to_core(prog: &Program, bounds_checked: bool) -> Result<DesugarRe
             core_fns.push(FnDef {
                 exported: true,
                 inline_hint: false,
+                diff_hint: false,
                 kind: FnKind::Normal,
+                caps: CircuitCaps::default(),
                 name: "state_ptr".into(),
                 params: vec![],
                 ret: Type::I32,
@@ -3269,7 +3219,9 @@ pub fn desugar_to_core(prog: &Program, bounds_checked: bool) -> Result<DesugarRe
             core_fns.push(FnDef {
                 exported: true,
                 inline_hint: false,
+                diff_hint: false,
                 kind: FnKind::Normal,
+                caps: CircuitCaps::default(),
                 name: "state_len".into(),
                 params: vec![],
                 ret: Type::I32,
@@ -3291,9 +3243,11 @@ pub fn desugar_to_core(prog: &Program, bounds_checked: bool) -> Result<DesugarRe
             memory_pages: auto_pages,
             consts: Vec::new(),
             buffers: Vec::new(),
+            soas: Vec::new(),
             structs: prog.structs.clone(),
             enums: Vec::new(),
             fns: core_fns,
+            comptime_asserts: Vec::new(),
         },
         layout,
     })
@@ -3397,7 +3351,9 @@ fn synthesize_state_hash_fn(base: u32, len: u32) -> FnDef {
     FnDef {
         exported: true,
         inline_hint: false,
+        diff_hint: false,
         kind: FnKind::Normal,
+        caps: CircuitCaps::default(),
         name: "state_hash".into(),
         params: vec![],
         ret: Type::I32,
@@ -3406,346 +3362,5 @@ fn synthesize_state_hash_fn(base: u32, len: u32) -> FnDef {
             tail: Some(Box::new(Expr::Var("h".into()))),
         },
         span: Span::default(),
-    }
-}
-
-fn expr_eq_syntactic(a: &Expr, b: &Expr) -> bool {
-    match (a, b) {
-        (Expr::Int(x), Expr::Int(y)) => x == y,
-        (Expr::Var(x), Expr::Var(y)) => x == y,
-        (Expr::Index(b1, i1), Expr::Index(b2, i2)) => expr_eq_syntactic(b1, b2) && expr_eq_syntactic(i1, i2),
-        (Expr::Field(b1, f1), Expr::Field(b2, f2)) => f1 == f2 && expr_eq_syntactic(b1, b2),
-        _ => false,
-    }
-}
-
-fn extract_place_info<'a>(e: &'a Expr) -> Option<(String, Vec<&'a Expr>, Option<&'a str>)> {
-    match e {
-        Expr::Var(nm) => Some((nm.clone(), vec![], None)),
-        Expr::Field(base, fname) => {
-            let (root, indices, _) = extract_place_info(base)?;
-            Some((root, indices, Some(fname.as_str())))
-        }
-        Expr::Index(base, idx) => {
-            let (root, mut indices, field) = extract_place_info(base)?;
-            indices.push(idx.as_ref());
-            Some((root, indices, field))
-        }
-        _ => None,
-    }
-}
-
-/// Conservative sound aliasing test between two memory/scalar places in `@reversible` functions.
-/// Returns `true` if `p1` and `p2` could refer to overlapping storage at runtime.
-fn places_may_alias(p1: &Expr, p2: &Expr, consts: &HashMap<String, (Type, i64)>) -> bool {
-    if expr_eq_syntactic(p1, p2) {
-        return true;
-    }
-    let (Some((r1, idx1, f1)), Some((r2, idx2, f2))) =
-        (extract_place_info(p1), extract_place_info(p2))
-    else {
-        return false;
-    };
-    if r1 != r2 {
-        return false;
-    }
-    // Distinct fields of the same struct element cannot alias even at equal indices.
-    if let (Some(fa), Some(fb)) = (f1, f2) {
-        if fa != fb {
-            return false;
-        }
-    }
-    // Distinct compile-time constant index in any shared dimension proves disjointness.
-    for (i1, i2) in idx1.iter().zip(idx2.iter()) {
-        if let (Ok(c1), Ok(c2)) = (eval_const(i1, consts), eval_const(i2, consts)) {
-            if c1 != c2 {
-                return false;
-            }
-        }
-    }
-    true
-}
-
-fn expr_may_alias_place(
-    haystack: &Expr,
-    target: &Expr,
-    consts: &HashMap<String, (Type, i64)>,
-) -> bool {
-    if let Some((_, indices, _)) = extract_place_info(haystack) {
-        if places_may_alias(haystack, target, consts) {
-            return true;
-        }
-        // Only recurse into index sub-expressions (e.g. `s[s[0]]`), NOT the bare root buffer name.
-        return indices
-            .iter()
-            .any(|idx| expr_may_alias_place(idx, target, consts));
-    }
-    match haystack {
-        Expr::Neg(x) | Expr::Ref(x) | Expr::RefMut(x) | Expr::Field(x, _) => {
-            expr_may_alias_place(x, target, consts)
-        }
-        Expr::Bin(_, a, b) | Expr::Index(a, b) => {
-            expr_may_alias_place(a, target, consts) || expr_may_alias_place(b, target, consts)
-        }
-        Expr::Call(_, args) => args.iter().any(|a| expr_may_alias_place(a, target, consts)),
-        Expr::StructLit(_, fs) => fs.iter().any(|(_, v)| expr_may_alias_place(v, target, consts)),
-        Expr::IfExpr { cond, then_blk, else_blk } => {
-            expr_may_alias_place(cond, target, consts)
-                || then_blk
-                    .tail
-                    .as_ref()
-                    .map_or(false, |t| expr_may_alias_place(t, target, consts))
-                || else_blk
-                    .tail
-                    .as_ref()
-                    .map_or(false, |t| expr_may_alias_place(t, target, consts))
-        }
-        Expr::Int(_) | Expr::Var(_) | Expr::EnumLit(_, _, _) | Expr::Match { .. } => false,
-    }
-}
-
-fn target_indices_may_alias_target(
-    target: &Expr,
-    consts: &HashMap<String, (Type, i64)>,
-) -> bool {
-    if let Some((_, indices, _)) = extract_place_info(target) {
-        for idx in indices {
-            if expr_may_alias_place(idx, target, consts) {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-fn infer_rev_place_ty(
-    target: &Expr,
-    f: &FnDef,
-    buffers: &HashMap<String, BufferLayout>,
-    structs: &HashMap<String, StructLayout>,
-) -> Type {
-    match target {
-        Expr::Var(nm) => {
-            for (pn, pt) in &f.params {
-                if pn == nm {
-                    return match pt {
-                        Type::Ref(inner) | Type::RefMut(inner) => (**inner).clone(),
-                        other => other.clone(),
-                    };
-                }
-            }
-            Type::I32
-        }
-        Expr::Field(base, fname) => {
-            let bt = infer_rev_place_ty(base, f, buffers, structs);
-            if let Type::Struct(sn) = bt {
-                if let Some(sl) = structs.get(&sn) {
-                    if let Some((_, ft, _)) = sl.fields.iter().find(|(n, _, _)| n == fname) {
-                        return ft.clone();
-                    }
-                }
-            }
-            Type::I32
-        }
-        Expr::Index(base, _) => {
-            let mut cur = base.as_ref();
-            while let Expr::Index(b, _) = cur {
-                cur = b.as_ref();
-            }
-            if let Expr::Var(nm) = cur {
-                if let Some(bl) = buffers.get(nm) {
-                    return bl.elem_ty.clone();
-                }
-                for (pn, pt) in &f.params {
-                    if pn == nm {
-                        if let Type::Slice(et) | Type::SliceMut(et) = pt {
-                            return (**et).clone();
-                        }
-                    }
-                }
-            }
-            Type::I32
-        }
-        _ => Type::I32,
-    }
-}
-
-/// Detect a bijective self-xorshift `target ^= (target >>> k)` or `target ^= (target << k)`.
-fn match_self_xorshift(
-    target: &Expr,
-    rhs: &Expr,
-    consts: &HashMap<String, (Type, i64)>,
-) -> Option<(BinOp, i64)> {
-    if let Expr::Bin(op @ (BinOp::ShrU | BinOp::Shl), lhs, shift_e) = rhs {
-        if expr_eq_syntactic(lhs, target) {
-            if let Ok(k) = eval_const(shift_e, consts) {
-                return Some((*op, k));
-            }
-        }
-    }
-    None
-}
-
-fn validate_reversible_fn(
-    f: &FnDef,
-    rev_fns: &HashSet<String>,
-    consts: &HashMap<String, (Type, i64)>,
-    buffers: &HashMap<String, BufferLayout>,
-    structs: &HashMap<String, StructLayout>,
-) -> Result<(), String> {
-    if f.body.tail.is_some() {
-        return Err(format!(
-            "REVERSIBILITY VIOLATION in @reversible fn '{}': must be void (no tail return expression)",
-            f.name
-        ));
-    }
-    for st in &f.body.stmts {
-        match st {
-            Stmt::RevOp { op: RevOpKind::MulEq, target, rhs } => {
-                let ty = infer_rev_place_ty(target, f, buffers, structs);
-                if !matches!(ty, Type::I32 | Type::I64 | Type::V128) {
-                    return Err(format!(
-                        "REVERSIBILITY VIOLATION in @reversible fn '{}': '*=' is only supported on i32, i64, or v128 places (got {:?})",
-                        f.name, ty
-                    ));
-                }
-                let c = eval_const(rhs, consts).map_err(|_| {
-                    format!(
-                        "REVERSIBILITY VIOLATION in @reversible fn '{}': '*=' requires an odd compile-time constant",
-                        f.name
-                    )
-                })?;
-                if (c & 1) == 0 {
-                    return Err(format!(
-                        "REVERSIBILITY VIOLATION in @reversible fn '{}': '*=' multiplier {c} is even (only odd constants are bijective mod 2^w)",
-                        f.name
-                    ));
-                }
-            }
-            Stmt::RevOp { op: RevOpKind::XorEq, target, rhs } => {
-                if target_indices_may_alias_target(target, consts) {
-                    return Err(format!(
-                        "REVERSIBILITY VIOLATION in @reversible fn '{}': target index expression may alias target place (not bijective!)",
-                        f.name
-                    ));
-                }
-                if let Some((_, k)) = match_self_xorshift(target, rhs, consts) {
-                    let ty = infer_rev_place_ty(target, f, buffers, structs);
-                    let width = match ty {
-                        Type::I32 => 32,
-                        Type::I64 => 64,
-                        _ => {
-                            return Err(format!(
-                                "REVERSIBILITY VIOLATION in @reversible fn '{}': self-xorshift requires i32 or i64 target (got {:?})",
-                                f.name, ty
-                            ));
-                        }
-                    };
-                    if k <= 0 || k >= width {
-                        return Err(format!(
-                            "REVERSIBILITY VIOLATION in @reversible fn '{}': self-xorshift amount {k} must be in 1..{}",
-                            f.name,
-                            width - 1
-                        ));
-                    }
-                } else if expr_may_alias_place(rhs, target, consts) {
-                    return Err(format!(
-                        "REVERSIBILITY VIOLATION in @reversible fn '{}': RHS of '^=' may alias target place (only bijective self-xorshift `x ^= x >>> k` or `x ^= x << k`, or provably disjoint indices, are allowed!)",
-                        f.name
-                    ));
-                }
-            }
-            Stmt::RevOp { target, rhs, .. } => {
-                if target_indices_may_alias_target(target, consts)
-                    || expr_may_alias_place(rhs, target, consts)
-                {
-                    return Err(format!(
-                        "REVERSIBILITY VIOLATION in @reversible fn '{}': RHS or index expression may alias target place of reversible update (not bijective!)",
-                        f.name
-                    ));
-                }
-            }
-            Stmt::Swap { .. } => {}
-            Stmt::ExprStmt(Expr::Call(nm, _)) if rev_fns.contains(nm) => {}
-            _ => {
-                return Err(format!(
-                    "REVERSIBILITY VIOLATION in @reversible fn '{}': only `^=`, `+=`, `-=`, `*=` (odd const), `swap(...)`, and `@reversible` calls are allowed!",
-                    f.name
-                ));
-            }
-        }
-    }
-    Ok(())
-}
-
-fn synthesize_inverse_fn(
-    f: &FnDef,
-    rev_fns: &HashSet<String>,
-    consts: &HashMap<String, (Type, i64)>,
-    buffers: &HashMap<String, BufferLayout>,
-    structs: &HashMap<String, StructLayout>,
-) -> FnDef {
-    let mut rev_stmts = Vec::with_capacity(f.body.stmts.len());
-    for st in f.body.stmts.iter().rev() {
-        match st {
-            Stmt::RevOp { op: RevOpKind::MulEq, target, rhs } => {
-                let c = eval_const(rhs, consts).expect("validated odd const");
-                let ty = infer_rev_place_ty(target, f, buffers, structs);
-                let inv_val: i64 = match ty {
-                    Type::I64 => mod_inv_u64(c as u64) as i64,
-                    _ => mod_inv_u32(c as u32) as i32 as i64,
-                };
-                rev_stmts.push(Stmt::RevOp {
-                    op: RevOpKind::MulEq,
-                    target: target.clone(),
-                    rhs: Expr::Int(inv_val),
-                });
-            }
-            Stmt::RevOp { op: RevOpKind::XorEq, target, rhs }
-                if match_self_xorshift(target, rhs, consts).is_some() =>
-            {
-                // Invert `x ^= x >>> k` or `x ^= x << k` via doubling chain: k, 2k, 4k, ... < width
-                let (shift_op, k) = match_self_xorshift(target, rhs, consts).expect("validated xorshift");
-                let ty = infer_rev_place_ty(target, f, buffers, structs);
-                let width = if ty == Type::I64 { 64 } else { 32 };
-                let mut step = k;
-                while step < width {
-                    rev_stmts.push(Stmt::RevOp {
-                        op: RevOpKind::XorEq,
-                        target: target.clone(),
-                        rhs: Expr::Bin(shift_op, Box::new(target.clone()), Box::new(Expr::Int(step))),
-                    });
-                    step *= 2;
-                }
-            }
-            Stmt::RevOp { op, target, rhs } => {
-                let inv_op = match op {
-                    RevOpKind::XorEq => RevOpKind::XorEq,
-                    RevOpKind::AddEq => RevOpKind::SubEq,
-                    RevOpKind::SubEq => RevOpKind::AddEq,
-                    RevOpKind::MulEq => unreachable!(),
-                };
-                rev_stmts.push(Stmt::RevOp {
-                    op: inv_op,
-                    target: target.clone(),
-                    rhs: rhs.clone(),
-                });
-            }
-            Stmt::Swap { a, b } => rev_stmts.push(Stmt::Swap { a: a.clone(), b: b.clone() }),
-            Stmt::ExprStmt(Expr::Call(nm, args)) if rev_fns.contains(nm) => {
-                rev_stmts.push(Stmt::ExprStmt(Expr::Call(format!("inv_{nm}"), args.clone())));
-            }
-            other => rev_stmts.push(other.clone()),
-        }
-    }
-    FnDef {
-        exported: f.exported,
-        inline_hint: f.inline_hint,
-        kind: FnKind::Reversible,
-        name: format!("inv_{}", f.name),
-        params: f.params.clone(),
-        ret: f.ret.clone(),
-        body: Block { stmts: rev_stmts, tail: None },
-        span: f.span.clone(),
     }
 }

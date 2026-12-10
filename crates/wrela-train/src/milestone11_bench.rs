@@ -741,7 +741,7 @@ fn run_task11a(engine: &WrelaEngine, seeds: usize) -> (Vec<Task11ARow>, Task11AW
             let (lr0, lr1) = match qmode {
                 QuantMode::Fp32 => (0.008, 0.0015),
                 QuantMode::Ternary => (0.010, 0.002),
-                QuantMode::WF4 => (0.010, 0.002),
+                QuantMode::WF4 | QuantMode::E8S | QuantMode::E8P => (0.010, 0.002),
             };
             train_recurrent(&mut model, &tr_x, &tr_y, 85, 16, lr0, lr1, &mut tr_rng);
 
