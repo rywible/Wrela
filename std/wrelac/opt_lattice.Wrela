@@ -124,8 +124,8 @@ fn ol_infer_expr_ty(nd: i32) -> i32 {
         let br: i32 = if ty_mod(tr) == 1 || ty_mod(tr) == 2 { ty_base(tr) } else { tr };
         if op == BIN_SHL || op == BIN_SHRS || op == BIN_SHRU { return bl; }
         if bl == TY_I64 || br == TY_I64 { return TY_I64; }
-        if ty_is_fixed(bl) != 0 { return bl; }
-        if ty_is_fixed(br) != 0 { return br; }
+        if ty_is_tagged(bl) != 0 { return bl; }
+        if ty_is_tagged(br) != 0 { return br; }
         return TY_I32;
     }
     if k == ND_CALL {
@@ -136,24 +136,73 @@ fn ol_infer_expr_ty(nd: i32) -> i32 {
             if rt == -2 && nd_d[nd] >= 1 { return ol_infer_expr_ty(list_buf[nd_c[nd]]); }
             if rt == -3 && nd_d[nd] >= 2 {
                 let t0: i32 = ol_infer_expr_ty(list_buf[nd_c[nd]]);
+                if ty_mod(t0) != 0 { return t0; }
                 let t1: i32 = ol_infer_expr_ty(list_buf[nd_c[nd] + 1]);
-                return if t0 == TY_I64 || t1 == TY_I64 { TY_I64 } else { t0 };
+                if ty_mod(t1) != 0 { return t1; }
+                if t0 == TY_I64 || t1 == TY_I64 { return TY_I64; }
+                if ty_is_tagged(t0) != 0 { return t0; }
+                if ty_is_tagged(t1) != 0 { return t1; }
+                return t0;
             }
             if rt == -4 && nd_d[nd] >= 3 {
                 let t1: i32 = ol_infer_expr_ty(list_buf[nd_c[nd] + 1]);
+                if ty_mod(t1) != 0 { return t1; }
                 let t2: i32 = ol_infer_expr_ty(list_buf[nd_c[nd] + 2]);
-                return if t1 == TY_I64 || t2 == TY_I64 { TY_I64 } else { t1 };
+                if ty_mod(t2) != 0 { return t2; }
+                if t1 == TY_I64 || t2 == TY_I64 { return TY_I64; }
+                if ty_is_tagged(t1) != 0 { return t1; }
+                if ty_is_tagged(t2) != 0 { return t2; }
+                return t1;
+            }
+            if rt == -5 && nd_d[nd] >= 3 {
+                let t0: i32 = ol_infer_expr_ty(list_buf[nd_c[nd]]);
+                if ty_mod(t0) != 0 { return t0; }
+                let t1: i32 = ol_infer_expr_ty(list_buf[nd_c[nd] + 1]);
+                if ty_mod(t1) != 0 { return t1; }
+                let t2: i32 = ol_infer_expr_ty(list_buf[nd_c[nd] + 2]);
+                if ty_mod(t2) != 0 { return t2; }
+                if ty_is_tagged(t0) != 0 { return t0; }
+                if ty_is_tagged(t1) != 0 { return t1; }
+                if ty_is_tagged(t2) != 0 { return t2; }
+                return TY_I32;
             }
         }
         let cfi: i32 = find_fn(nd_a[nd]);
         if cfi >= 0 { return fn_ret_ty[cfi]; }
     }
     if k == ND_INDEX {
+        let mut cur: i32 = nd;
+        let mut depth: i32 = 0;
+        while nd_kind[cur] == ND_INDEX {
+            cur = nd_a[cur];
+            depth = depth + 1;
+        }
         let bi: i32 = opt_place_root_buf(nd);
-        if bi >= 0 { return buf_elem_ty[bi]; }
+        if bi >= 0 {
+            // Partial indexing into a multi-dim buffer yields a slice (`&[T]`), NOT a scalar!
+            if depth < buf_dlen[bi] { return TY_MOD_SLICE | buf_elem_ty[bi]; }
+            return buf_elem_ty[bi];
+        }
     }
     if k == ND_BLOCK {
-        if nd_a[nd] >= 0 { return ol_infer_expr_ty(nd_a[nd]); }
+        if nd_a[nd] >= 0 {
+            let saved_n: i32 = ol_cnt[0];
+            let st: i32 = nd_c[nd];
+            let n: i32 = nd_d[nd];
+            let mut i: i32 = 0;
+            while i < n {
+                let s: i32 = list_buf[st + i];
+                if nd_kind[s] == ND_LET {
+                    let mut lty: i32 = nd_b[s];
+                    if lty < 0 { lty = ol_infer_expr_ty(nd_c[s]); }
+                    ol_push(nd_a[s], lty);
+                }
+                i = i + 1;
+            }
+            let rt: i32 = ol_infer_expr_ty(nd_a[nd]);
+            ol_cnt[0] = saved_n;
+            return rt;
+        }
         return TY_VOID;
     }
     if k == ND_IF_EXPR {
@@ -162,6 +211,8 @@ fn ol_infer_expr_ty(nd: i32) -> i32 {
         let eb: i32 = ol_infer_expr_ty(nd_c[nd]);
         if ty_mod(eb) != 0 { return eb; }
         if tb == TY_I64 || eb == TY_I64 { return TY_I64; }
+        if ty_is_tagged(tb) != 0 { return tb; }
+        if ty_is_tagged(eb) != 0 { return eb; }
         return tb;
     }
     TY_MOD_REFMUT | TY_I64 // fail-closed conservative ref/i64 sentinel!
@@ -1159,16 +1210,17 @@ fn lat_eval_expr(nd: i32) -> i32 {
                 return nd;
             }
             if bk == BIK_SELECT && n == 3 {
-                // Exact codegen evaluation order: arg1, arg2, then arg0!
-                list_buf[st + 1] = lat_eval_expr(list_buf[st + 1]);
-                let tl: i64 = lat_res[0]; let th: i64 = lat_res[1]; let tk0: i32 = i32(lat_res[2]); let tk1: i32 = i32(lat_res[3]); let tok: i32 = i32(lat_res[5]);
-                list_buf[st + 2] = lat_eval_expr(list_buf[st + 2]);
-                let fl: i64 = lat_res[0]; let fh: i64 = lat_res[1]; let fk0: i32 = i32(lat_res[2]); let fk1: i32 = i32(lat_res[3]); let fok: i32 = i32(lat_res[5]);
+                // Exact codegen evaluation order: arg0 (cond) FIRST, then arg1, then arg2!
                 list_buf[st] = lat_eval_expr(list_buf[st]);
                 let cl_lo: i64 = lat_res[0]; let cl_hi: i64 = lat_res[1]; let ck1: i32 = i32(lat_res[3]);
                 let cok: i32 = i32(lat_res[5]);
+                list_buf[st + 1] = lat_eval_expr(list_buf[st + 1]);
+                let tl: i64 = lat_res[0]; let th: i64 = lat_res[1]; let tk0: i32 = i32(lat_res[2]); let tk1: i32 = i32(lat_res[3]); let tok: i32 = i32(lat_res[5]);
+                let t_i64: i64 = lat_res[6];
+                list_buf[st + 2] = lat_eval_expr(list_buf[st + 2]);
+                let fl: i64 = lat_res[0]; let fh: i64 = lat_res[1]; let fk0: i32 = i32(lat_res[2]); let fk1: i32 = i32(lat_res[3]); let fok: i32 = i32(lat_res[5]);
                 // Only fold select when BOTH branches are proven plain 32-bit (never narrow i64/fix16!)
-                if lat_res[6] == i64(0) && cok != 0 && tok != 0 && fok != 0 {
+                if t_i64 == i64(0) && lat_res[6] == i64(0) && cok != 0 && tok != 0 && fok != 0 {
                     if (cl_lo > i64(0) || cl_hi < i64(0) || ck1 != 0) && opt_expr_is_pure(list_buf[st]) != 0 && opt_expr_is_pure(list_buf[st + 2]) != 0 {
                         opt_stats[3] = opt_stats[3] + 1; opt_uid[1] = 1;
                         lat_reduce(tl, th, tk0, tk1);
@@ -2002,7 +2054,7 @@ fn opt_is_lut4_fn(sym: i32) -> i32 {
     let fi: i32 = find_fn(sym);
     if fi >= 0 && (fn_flags[fi] & 16384) != 0 && fn_plen[fi] == 1 && fn_body[fi] >= 0 {
         let pt: i32 = pm_ty[fn_pstart[fi]];
-        if ty_is_fixed(pt) == 0 && ty_is_fixed(fn_ret_ty[fi]) == 0 { return fi; }
+        if ty_is_tagged(pt) == 0 && ty_is_tagged(fn_ret_ty[fi]) == 0 { return fi; }
     }
     -1
 }
@@ -2013,8 +2065,8 @@ fn opt_make_composed_lut4_node(f1_sym: i32, f2_sym: i32, arg_nd: i32, ln: i32, c
     if fi1 < 0 || fi2 < 0 { return -1; }
     let ps2: i32 = fn_pstart[fi2];
     let ps1: i32 = fn_pstart[fi1];
-    if ty_is_fixed(pm_ty[ps1]) != 0 || ty_is_fixed(fn_ret_ty[fi1]) != 0 { return -1; }
-    if ty_is_fixed(pm_ty[ps2]) != 0 || ty_is_fixed(fn_ret_ty[fi2]) != 0 { return -1; }
+    if ty_is_tagged(pm_ty[ps1]) != 0 || ty_is_tagged(fn_ret_ty[fi1]) != 0 { return -1; }
+    if ty_is_tagged(pm_ty[ps2]) != 0 || ty_is_tagged(fn_ret_ty[fi2]) != 0 { return -1; }
 
     // First verify ALL 16 outputs of f1(0..15) fit in i8 or u8 (matches Dev bake_lut4_table error behavior!)
     let mut f1_i8: i32 = 1;
@@ -3490,7 +3542,7 @@ fn tp_scan_node(nd: i32, is_write: i32) {
                     let ety: i32 = buf_elem_ty[bi];
                     let idx: i32 = i32(nd_i64[nd_b[nd]]);
                     if idx >= 0 && idx < bdim_val[buf_dstart[bi]]
-                        && (ety == TY_I32 || ety == TY_I64 || ety == TY_FIX16 || ety == TY_Q15 || ety == TY_Q12)
+                        && (ety == TY_I32 || ety == TY_I64 || ety == TY_FIX16 || ety == TY_Q15 || ety == TY_Q12 || ety == TY_BAM16)
                     {
                         let _slot: i32 = tp_find_or_add(bi, idx, is_write);
                         return;

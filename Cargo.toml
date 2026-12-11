@@ -4,13 +4,29 @@ members = [
     "crates/wrelac",
     "crates/wrela-runtime",
     "crates/wrela-cli",
-    "crates/wrela-train",
 ]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
+
+# Dev-loop speed (Phase 1 of the DST devloop remediation): the host Rust crates
+# that compile/run Wasm (Stage 0 compiler, hypervisor, CLI) are optimized even
+# in the dev profile, so plain `cargo run -p wrela-cli -- dst ...` / `cargo test`
+# are not paying debug-codegen costs. Dependencies (wasmtime/cranelift) stay at
+# dev opt-level; use `--release` for the full-speed DST gate.
+[profile.dev.package.wrelac]
+opt-level = 3
+
+[profile.dev.package.wrela-runtime]
+opt-level = 3
+
+[profile.dev.package.wrela-cli]
+opt-level = 3
+
+[profile.dev.package.egg]
+opt-level = 3
 
 [workspace.dependencies]
 egg = "0.9"

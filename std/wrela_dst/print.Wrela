@@ -1,0 +1,964 @@
+// std/wrela_dst/print.Wrela — Deterministic Pretty-Printer (CoreProgram -> .Wrela in `src_out`)
+// AND Randomized Metamorphic-Law & Prod Optimizer Kernel Generator (INV-6..9, INV-12).
+// Pure .Wrela: 0 FP, 0 DIV/REM, 0 imports.
+
+use "fault.Wrela";
+
+// ============================================================================
+// Low-Level Source Byte Emitters (0 DIV/REM Decimal Formatting!)
+// ============================================================================
+fn pb(ch: i32) {
+    let p: i32 = pr_st[0];
+    if p < 262140 {
+        src_out[p] = ch & 255;
+        pr_st[0] = p + 1;
+    }
+}
+
+fn p2(a: i32, b: i32) { pb(a); pb(b); }
+fn p3(a: i32, b: i32, c: i32) { pb(a); pb(b); pb(c); }
+fn p4(a: i32, b: i32, c: i32, d: i32) { pb(a); pb(b); pb(c); pb(d); }
+fn p5(a: i32, b: i32, c: i32, d: i32, e: i32) { p4(a, b, c, d); pb(e); }
+fn p6(a: i32, b: i32, c: i32, d: i32, e: i32, f: i32) { p4(a, b, c, d); p2(e, f); }
+fn p7(a: i32, b: i32, c: i32, d: i32, e: i32, f: i32, g: i32) { p4(a, b, c, d); p3(e, f, g); }
+fn p8(a: i32, b: i32, c: i32, d: i32, e: i32, f: i32, g: i32, h: i32) { p4(a, b, c, d); p4(e, f, g, h); }
+fn pnl() { pb(10); }
+fn psp() { pb(32); }
+
+fn p_indent() {
+    let mut i: i32 = 0;
+    let n: i32 = pr_st[1];
+    while i < n { p2(32, 32); i = i + 1; }
+}
+
+// Division-free signed i32 decimal printer (handles i32::MIN = -2147483648 safely!)
+fn p_i32(v: i32) {
+    if v == 0 { pb(48); return; }
+    if v == -2147483648 {
+        // Print `(-2147483647 + -1)` (valid in @tropical too, zero literal overflow!)
+        p4(40, 45, 50, 49); p4(52, 55, 52, 56); p4(51, 54, 52, 55);
+        p6(32, 43, 32, 45, 49, 41);
+        return;
+    }
+    let mut x: i32 = v;
+    if x < 0 { pb(45); x = 0 - x; }
+    let mut started: i32 = 0;
+    let mut p10: i32 = 1000000000;
+    let mut k: i32 = 0;
+    while k < 10 {
+        let mut d: i32 = 0;
+        while x >= p10 { x = x - p10; d = d + 1; }
+        if d != 0 || started != 0 || k == 9 {
+            pb(48 + d);
+            started = 1;
+        }
+        // Divide p10 by 10 using precomputed table (0 DIV!)
+        if k == 0 { p10 = 100000000; }
+        else if k == 1 { p10 = 10000000; }
+        else if k == 2 { p10 = 1000000; }
+        else if k == 3 { p10 = 100000; }
+        else if k == 4 { p10 = 10000; }
+        else if k == 5 { p10 = 1000; }
+        else if k == 6 { p10 = 100; }
+        else if k == 7 { p10 = 10; }
+        else { p10 = 1; }
+        k = k + 1;
+    }
+}
+
+fn p_var(id: i32) { pb(118); p_i32(id); } // v<id>
+fn p_buf(id: i32) { pb(98); p_i32(id); }  // b<id>
+fn p_fn_name(id: i32) {
+    if id == cp_cnt[6] {
+        p5(101, 110, 116, 114, 121); // entry
+    } else {
+        pb(102); p_i32(id); // f<id>
+    }
+}
+
+fn p_type(t: i32) {
+    let md: i32 = ty_mod(t);
+    let b: i32 = ty_base(t);
+    if md == 1 { pb(38); }
+    else if md == 2 { p5(38, 109, 117, 116, 32); } // &mut 
+    else if md == 3 { p2(38, 91); }                  // &[
+    else if md == 4 { p6(38, 109, 117, 116, 32, 91); } // &mut [
+
+    if b == TY_I32 { p3(105, 51, 50); }
+    else if b == TY_I64 { p3(105, 54, 52); }
+    else if b == TY_U8 { p2(117, 56); }
+    else if b == TY_U16 { p3(117, 49, 54); }
+    else if b == TY_FIX16 { p5(102, 105, 120, 49, 54); }
+    else if b == TY_Q15 { p3(113, 49, 53); }
+    else if b == TY_Q12 { p3(113, 49, 50); }
+    else if b == TY_BAM16 { p5(98, 97, 109, 49, 54); }
+    else if b >= TY_STRUCT_BASE && b < TY_ENUM_BASE { pb(83); p_i32(b - TY_STRUCT_BASE); }
+    else if b >= TY_ENUM_BASE { pb(69); p_i32(b - TY_ENUM_BASE); }
+    else { p3(105, 51, 50); }
+
+    if md == 3 || md == 4 { pb(93); }
+}
+
+fn p_seg(seg: i32) {
+    if seg == 0 { p5(115, 116, 97, 116, 101); }             // state
+    else if seg == 1 { p5(105, 110, 112, 117, 116); }       // input
+    else if seg == 2 { p5(116, 97, 98, 108, 101); }         // table
+    else if seg == 3 { p6(111, 117, 116, 112, 117, 116); }  // output
+    else if seg == 4 { p4(101, 118, 97, 108); }             // eval
+    else { p7(115, 99, 114, 97, 116, 99, 104); }            // scratch
+}
+
+// ============================================================================
+// CoreProgram Expression & Statement Pretty-Printer
+// ============================================================================
+fn p_expr(nd: i32) {
+    let o: i32 = nd * 5;
+    let k: i32 = cp_nd[o];
+    let t: i32 = cp_nd[o + 1];
+    let a: i32 = cp_nd[o + 2];
+    let b: i32 = cp_nd[o + 3];
+    let c: i32 = cp_nd[o + 4];
+
+    if k == NK_INT {
+        let tb: i32 = ty_base(t);
+        if tb == TY_I64 {
+            // Reconstruct exact 64-bit constant cleanly via ((i64(hi) << i64(32)) | u64(lo))
+            if b == 0 && a >= 0 {
+                p4(105, 54, 52, 40); p_i32(a); pb(41);
+            } else if b == -1 && a < 0 {
+                p4(105, 54, 52, 40); p_i32(a); pb(41);
+            } else {
+                p6(40, 40, 105, 54, 52, 40); p_i32(b);
+                p8(41, 32, 60, 60, 32, 105, 54, 52); p4(40, 51, 50, 41);
+                p6(41, 32, 124, 32, 117, 54); p2(52, 40); p_i32(a); p2(41, 41);
+            }
+        } else if tb == TY_FIX16 {
+            p6(102, 105, 120, 49, 54, 40); p_i32(a); pb(41);
+        } else if tb == TY_Q15 {
+            p4(113, 49, 53, 40); p_i32(a); pb(41);
+        } else if tb == TY_Q12 {
+            p4(113, 49, 50, 40); p_i32(a); pb(41);
+        } else if tb == TY_BAM16 {
+            p6(98, 97, 109, 49, 54, 40); p_i32(a); pb(41);
+        } else {
+            p_i32(a);
+        }
+        return;
+    }
+    if k == NK_LOCAL || k == NK_DEREF {
+        p_var(a);
+        return;
+    }
+    if k == NK_BINOP {
+        // Builtin-style binary ops: min, max, sat_add, sat_sub, qmul(_,_,16), lt_u, le_u, gt_u, ge_u
+        if a == OP_MIN { p4(109, 105, 110, 40); p_expr(b); p2(44, 32); p_expr(c); pb(41); return; }
+        if a == OP_MAX { p4(109, 97, 120, 40); p_expr(b); p2(44, 32); p_expr(c); pb(41); return; }
+        if a == OP_SAT_ADD { p8(115, 97, 116, 95, 97, 100, 100, 40); p_expr(b); p2(44, 32); p_expr(c); pb(41); return; }
+        if a == OP_SAT_SUB { p8(115, 97, 116, 95, 115, 117, 98, 40); p_expr(b); p2(44, 32); p_expr(c); pb(41); return; }
+        if a == OP_Q16_MUL { p5(113, 109, 117, 108, 40); p_expr(b); p2(44, 32); p_expr(c); p5(44, 32, 49, 54, 41); return; }
+        if a == OP_LT_U { p5(108, 116, 95, 117, 40); p_expr(b); p2(44, 32); p_expr(c); pb(41); return; }
+        if a == OP_LE_U { p5(108, 101, 95, 117, 40); p_expr(b); p2(44, 32); p_expr(c); pb(41); return; }
+        if a == OP_GT_U { p5(103, 116, 95, 117, 40); p_expr(b); p2(44, 32); p_expr(c); pb(41); return; }
+        if a == OP_GE_U { p5(103, 101, 95, 117, 40); p_expr(b); p2(44, 32); p_expr(c); pb(41); return; }
+
+        pb(40); p_expr(b); psp();
+        if a == OP_ADD { pb(43); }
+        else if a == OP_SUB { pb(45); }
+        else if a == OP_MUL { pb(42); }
+        else if a == OP_AND { pb(38); }
+        else if a == OP_OR { pb(124); }
+        else if a == OP_XOR { pb(94); }
+        else if a == OP_SHL { p2(60, 60); }
+        else if a == OP_SHRS { p2(62, 62); }
+        else if a == OP_SHRU { p3(62, 62, 62); }
+        else if a == OP_EQ { p2(61, 61); }
+        else if a == OP_NE { p2(33, 61); }
+        else if a == OP_LT { pb(60); }
+        else if a == OP_LE { p2(60, 61); }
+        else if a == OP_GT { pb(62); }
+        else if a == OP_GE { p2(62, 61); }
+        else if a == OP_LOGAND { p2(38, 38); }
+        else if a == OP_LOGOR { p2(124, 124); }
+        psp(); p_expr(c); pb(41);
+        return;
+    }
+    if k == NK_UNOP {
+        let is64_u: i32 = if ty_base(cp_nd[b * 5 + 1]) == TY_I64 { 1 } else { 0 };
+        if a == UOP_NEG { p2(40, 45); p_expr(b); pb(41); }
+        else if a == UOP_BITNOT {
+            pb(40); p_expr(b);
+            if is64_u != 0 { p8(32, 94, 32, 105, 54, 52, 40, 45); p3(49, 41, 41); }
+            else { p6(32, 94, 32, 45, 49, 41); }
+        }
+        else if a == UOP_LOGNOT {
+            pb(40); p_expr(b);
+            if is64_u != 0 { p8(32, 61, 61, 32, 105, 54, 52, 40); p3(48, 41, 41); }
+            else { p6(32, 61, 61, 32, 48, 41); }
+        }
+        else if a == UOP_ABS { p4(97, 98, 115, 40); p_expr(b); pb(41); }
+        else if a == UOP_CLZ { p4(99, 108, 122, 40); p_expr(b); pb(41); }
+        else if a == UOP_CTZ { p4(99, 116, 122, 40); p_expr(b); pb(41); }
+        else if a == UOP_POPCNT { p7(112, 111, 112, 99, 110, 116, 40); p_expr(b); pb(41); }
+        else if a == UOP_CAST_I32 { p4(105, 51, 50, 40); p_expr(b); pb(41); }
+        else if a == UOP_CAST_I64 { p4(105, 54, 52, 40); p_expr(b); pb(41); }
+        else if a == UOP_CAST_U8 { pb(40); p_expr(b); p6(32, 38, 32, 50, 53, 53); pb(41); }
+        else if a == UOP_CAST_U16 { pb(40); p_expr(b); p8(32, 38, 32, 54, 53, 53, 51, 53); pb(41); }
+        return;
+    }
+    if k == NK_IF_EXPR {
+        p4(40, 105, 102, 32); p_expr(a); p3(32, 123, 32);
+        p_expr(b); p8(32, 125, 32, 101, 108, 115, 101, 32);
+        p2(123, 32); p_expr(c); p3(32, 125, 41);
+        return;
+    }
+    if k == NK_BUF_LOAD {
+        let ndim: i32 = cp_bf[a * 8 + 2];
+        p_buf(a);
+        if ndim == 1 {
+            pb(91); p_expr(b); pb(93);
+        } else if ndim == 2 {
+            pb(91); p_expr(b); p2(93, 91); p_expr(c); pb(93);
+        } else {
+            pb(91); p_expr(cp_lst[c]); p2(93, 91); p_expr(cp_lst[c + 1]); p2(93, 91); p_expr(cp_lst[c + 2]); pb(93);
+        }
+        return;
+    }
+    if k == NK_CALL {
+        p_fn_name(a); pb(40);
+        let mut i: i32 = 0;
+        while i < c {
+            if i > 0 { p2(44, 32); }
+            p_expr(cp_lst[b + i]);
+            i = i + 1;
+        }
+        pb(41);
+        return;
+    }
+    if k == NK_STRUCT_LIT {
+        pb(83); p_i32(a); p3(32, 123, 32);
+        let mut i: i32 = 0;
+        while i < c {
+            if i > 0 { p2(44, 32); }
+            pb(102); p_i32(i); p2(58, 32); p_expr(cp_lst[b + i]);
+            i = i + 1;
+        }
+        p2(32, 125);
+        return;
+    }
+    if k == NK_FIELD_GET {
+        p_var(a); p2(46, 102); p_i32(b);
+        return;
+    }
+    if k == NK_ENUM_LIT {
+        pb(69); p_i32(a); p3(58, 58, 86); p_i32(b);
+        if c >= 0 { pb(40); p_expr(c); pb(41); }
+        return;
+    }
+    if k == NK_REF {
+        if b != 0 { p5(38, 109, 117, 116, 32); } else { pb(38); }
+        p_var(a);
+        return;
+    }
+    if k == NK_SLICE_LOAD {
+        p_var(a); pb(91); p_expr(b); pb(93);
+        return;
+    }
+    if k == NK_BUF_SLICE {
+        if ty_mod(t) == 4 { p5(38, 109, 117, 116, 32); } else { pb(38); }
+        p_buf(a);
+        return;
+    }
+    if k == NK_CONSUME {
+        // Scoped O(1) struct-id lookup recorded when printing `NK_LET` in the current function!
+        let lt: i32 = if a >= 0 && a < 32 { sc_ty[a] } else { TY_STRUCT_BASE };
+        let si: i32 = if lt >= TY_STRUCT_BASE && lt < TY_ENUM_BASE { lt - TY_STRUCT_BASE } else { 0 };
+        p8(95, 95, 99, 111, 110, 115, 117, 109); p4(101, 95, 83, 0);
+        pr_st[0] = pr_st[0] - 1;
+        p_i32(si); pb(40); p_var(a); pb(41);
+        return;
+    }
+    if k == NK_BLOCK_EXPR {
+        // Print `(if 1 { stmts; c } else { typed_zero })` — zero duplication of `c` on nesting!
+        p8(40, 105, 102, 32, 49, 32, 123, 10); // (if 1 {\n
+        let mut i: i32 = 0;
+        while i < b {
+            p_stmt(cp_lst[a + i]);
+            i = i + 1;
+        }
+        p_expr(c);
+        p8(32, 125, 32, 101, 108, 115, 101, 32); //  } else 
+        p2(123, 32);
+        let bt: i32 = ty_base(t);
+        if bt == TY_I64 { p6(105, 54, 52, 40, 48, 41); }
+        else if bt == TY_FIX16 { p8(102, 105, 120, 49, 54, 40, 48, 41); }
+        else if bt == TY_Q15 { p6(113, 49, 53, 40, 48, 41); }
+        else if bt == TY_Q12 { p6(113, 49, 50, 40, 48, 41); }
+        else if bt == TY_BAM16 { p8(98, 97, 109, 49, 54, 40, 48, 41); }
+        else { pb(48); }
+        p3(32, 125, 41);
+        return;
+    }
+}
+
+fn p_stmt(nd: i32) {
+    let o: i32 = nd * 5;
+    let k: i32 = cp_nd[o];
+    let t: i32 = cp_nd[o + 1];
+    let a: i32 = cp_nd[o + 2];
+    let b: i32 = cp_nd[o + 3];
+    let c: i32 = cp_nd[o + 4];
+
+    if k == NK_BLOCK {
+        let mut i: i32 = 0;
+        while i < b {
+            p_stmt(cp_lst[a + i]);
+            i = i + 1;
+        }
+        if c >= 0 {
+            p_indent(); p_expr(c); pnl();
+        }
+        return;
+    }
+    if k == NK_LET {
+        if a >= 0 && a < 32 { sc_ty[a] = t; }
+        p_indent(); p4(108, 101, 116, 32);
+        if c != 0 { p4(109, 117, 116, 32); }
+        p_var(a); p2(58, 32); p_type(t); p3(32, 61, 32); p_expr(b); p2(59, 10);
+        return;
+    }
+    if k == NK_ASSIGN {
+        p_indent(); p_var(a); psp();
+        if c == 0 { pb(61); }
+        else if c == 1 { p2(43, 61); }
+        else if c == 2 { p2(45, 61); }
+        else { p2(94, 61); }
+        psp(); p_expr(b); p2(59, 10);
+        return;
+    }
+    if k == NK_FIELD_SET {
+        p_indent(); p_var(a); p2(46, 102); p_i32(b); p3(32, 61, 32); p_expr(c); p2(59, 10);
+        return;
+    }
+    if k == NK_BUF_STORE {
+        let ndim: i32 = cp_bf[a * 8 + 2];
+        p_indent(); p_buf(a);
+        if ndim == 1 {
+            pb(91); p_expr(b); pb(93);
+        } else if ndim == 2 {
+            pb(91); p_expr(cp_lst[b]); p2(93, 91); p_expr(cp_lst[b + 1]); pb(93);
+        } else {
+            pb(91); p_expr(cp_lst[b]); p2(93, 91); p_expr(cp_lst[b + 1]); p2(93, 91); p_expr(cp_lst[b + 2]); pb(93);
+        }
+        p3(32, 61, 32); p_expr(c); p2(59, 10);
+        return;
+    }
+    if k == NK_DEREF_SET {
+        p_indent(); p_var(a); p3(32, 61, 32); p_expr(b); p2(59, 10);
+        return;
+    }
+    if k == NK_SLICE_STORE {
+        p_indent(); p_var(a); pb(91); p_expr(b); p4(93, 32, 61, 32); p_expr(c); p2(59, 10);
+        return;
+    }
+    if k == NK_IF {
+        p_indent(); p3(105, 102, 32); p_expr(a); p3(32, 123, 10);
+        pr_st[1] = pr_st[1] + 1;
+        p_stmt(b);
+        pr_st[1] = pr_st[1] - 1;
+        p_indent(); pb(125);
+        if c >= 0 {
+            p7(32, 101, 108, 115, 101, 32, 123); pnl();
+            pr_st[1] = pr_st[1] + 1;
+            p_stmt(c);
+            pr_st[1] = pr_st[1] - 1;
+            p_indent(); pb(125);
+        }
+        pnl();
+        return;
+    }
+    if k == NK_WHILE {
+        p_indent(); p6(119, 104, 105, 108, 101, 32); p_expr(a); p3(32, 123, 10);
+        pr_st[1] = pr_st[1] + 1;
+        p_stmt(b);
+        pr_st[1] = pr_st[1] - 1;
+        p_indent(); p2(125, 10);
+        return;
+    }
+    if k == NK_FOR {
+        p_indent();
+        if cp_lst[b + 2] != 0 { p8(112, 97, 114, 95, 102, 111, 114, 32); } // par_for 
+        else { p4(102, 111, 114, 32); } // for 
+        p_var(a); p4(32, 105, 110, 32);
+        p_expr(cp_lst[b]); p2(46, 46); p_expr(cp_lst[b + 1]); p3(32, 123, 10);
+        pr_st[1] = pr_st[1] + 1;
+        p_stmt(c);
+        pr_st[1] = pr_st[1] - 1;
+        p_indent(); p2(125, 10);
+        return;
+    }
+    if k == NK_MATCH {
+        let ei: i32 = ty_base(cp_nd[a * 5 + 1]) - TY_ENUM_BASE;
+        p_indent(); p6(109, 97, 116, 99, 104, 32); p_expr(a); p3(32, 123, 10);
+        pr_st[1] = pr_st[1] + 1;
+        let mut i: i32 = 0;
+        while i < c {
+            let vidx: i32 = cp_lst[b + i * 3];
+            let blid: i32 = cp_lst[b + i * 3 + 1];
+            let abody: i32 = cp_lst[b + i * 3 + 2];
+            p_indent();
+            if vidx < 0 {
+                pb(95);
+            } else {
+                pb(69); p_i32(ei); p3(58, 58, 86); p_i32(vidx);
+                if blid >= 0 { pb(40); p_var(blid); pb(41); }
+                else if cp_en[ei * 6 + 2 + vidx] != TY_VOID { p3(40, 95, 41); }
+            }
+            p5(32, 61, 62, 32, 123); pnl();
+            pr_st[1] = pr_st[1] + 1;
+            p_stmt(abody);
+            pr_st[1] = pr_st[1] - 1;
+            p_indent(); p3(125, 44, 10);
+            i = i + 1;
+        }
+        pr_st[1] = pr_st[1] - 1;
+        p_indent(); p2(125, 10);
+        return;
+    }
+    if k == NK_BREAK {
+        p_indent(); p6(98, 114, 101, 97, 107, 59); pnl();
+        return;
+    }
+    if k == NK_RETURN {
+        p_indent(); p6(114, 101, 116, 117, 114, 110);
+        if a >= 0 { psp(); p_expr(a); }
+        p2(59, 10);
+        return;
+    }
+    if k == NK_EXPR_STMT {
+        p_indent(); p_expr(a); p2(59, 10);
+        return;
+    }
+}
+
+fn print_core_program() -> i32 {
+    pr_st[0] = 0;
+    pr_st[1] = 0;
+
+    // `memory 16;\n`
+    p7(109, 101, 109, 111, 114, 121, 32); p_i32(16); p2(59, 10);
+
+    // Structs (+ @consume helper for non-Copy structs)
+    let ns: i32 = cp_cnt[0];
+    let mut i: i32 = 0;
+    while i < ns {
+        let own: i32 = cp_st[i * 6];
+        let nfl: i32 = cp_st[i * 6 + 1];
+        if own == 1 { p7(97, 102, 102, 105, 110, 101, 32); }
+        else if own == 2 { p7(108, 105, 110, 101, 97, 114, 32); }
+        p7(115, 116, 114, 117, 99, 116, 32); pb(83); p_i32(i); p3(32, 123, 32);
+        let mut f: i32 = 0;
+        while f < nfl {
+            pb(102); p_i32(f); p2(58, 32); p_type(cp_st[i * 6 + 2 + f]); p2(44, 32);
+            f = f + 1;
+        }
+        p2(125, 10);
+        if own != 0 {
+            // `@consume inline fn __consume_S<i>(h: S<i>) -> i32 { h.f0 }\n`
+            p8(64, 99, 111, 110, 115, 117, 109, 101); p8(32, 105, 110, 108, 105, 110, 101, 32);
+            p3(102, 110, 32); p8(95, 95, 99, 111, 110, 115, 117, 109); p3(101, 95, 83);
+            p_i32(i); p5(40, 104, 58, 32, 83); p_i32(i);
+            p8(41, 32, 45, 62, 32, 105, 51, 50); p8(32, 123, 32, 104, 46, 102, 48, 32);
+            p2(125, 10);
+        }
+        i = i + 1;
+    }
+
+    // Enums
+    let ne: i32 = cp_cnt[1];
+    i = 0;
+    while i < ne {
+        let nv: i32 = cp_en[i * 6];
+        p5(101, 110, 117, 109, 32); pb(69); p_i32(i); p3(32, 123, 32);
+        let mut v: i32 = 0;
+        while v < nv {
+            pb(86); p_i32(v);
+            let pty: i32 = cp_en[i * 6 + 2 + v];
+            if pty != TY_VOID { pb(40); p_type(pty); pb(41); }
+            p2(44, 32);
+            v = v + 1;
+        }
+        p2(125, 10);
+        i = i + 1;
+    }
+
+    // Buffers
+    let nb: i32 = cp_cnt[2];
+    i = 0;
+    while i < nb {
+        p_seg(cp_bf[i * 8]); p8(32, 98, 117, 102, 102, 101, 114, 32);
+        p_buf(i);
+        let ndim: i32 = cp_bf[i * 8 + 2];
+        pb(91); p_i32(cp_bf[i * 8 + 3]); pb(93);
+        if ndim >= 2 { pb(91); p_i32(cp_bf[i * 8 + 4]); pb(93); }
+        if ndim == 3 { pb(91); p_i32(cp_bf[i * 8 + 5]); pb(93); }
+        p2(58, 32); p_type(cp_bf[i * 8 + 1]); p2(59, 10);
+        i = i + 1;
+    }
+
+    // Functions
+    let nf: i32 = cp_cnt[3];
+    i = 0;
+    while i < nf {
+        let fl: i32 = cp_fn[i * 12];
+        let rty: i32 = cp_fn[i * 12 + 1];
+        let np: i32 = cp_fn[i * 12 + 2];
+        let body: i32 = cp_fn[i * 12 + 4];
+        if (fl & 8) != 0 { p6(64, 112, 117, 114, 101, 10); }
+        if (fl & 16) != 0 { p6(64, 105, 110, 105, 116, 10); }
+        if (fl & 32) != 0 { p8(64, 114, 101, 118, 101, 114, 115, 105); p4(98, 108, 101, 10); }
+        if (fl & 2048) != 0 { p6(64, 99, 111, 109, 98, 10); }
+        if (fl & 4096) != 0 { p8(64, 108, 105, 110, 101, 97, 114, 10); }
+        if (fl & 8192) != 0 { p8(64, 116, 114, 111, 112, 105, 99, 97); p2(108, 10); }
+        if (fl & 16384) != 0 { p6(64, 108, 117, 116, 52, 10); }
+        if (fl & 32768) != 0 { p6(64, 115, 116, 101, 112, 10); }
+        if (fl & 65536) != 0 { p8(64, 111, 98, 115, 101, 114, 118, 101); pnl(); }
+        if (fl & 131072) != 0 { p6(64, 101, 118, 97, 108, 10); }
+        if (fl & 1) != 0 { p7(101, 120, 112, 111, 114, 116, 32); }
+        if (fl & 2) != 0 { p7(105, 110, 108, 105, 110, 101, 32); }
+        p3(102, 110, 32); p_fn_name(i); pb(40);
+        let mut p: i32 = 0;
+        while p < np {
+            if p > 0 { p2(44, 32); }
+            p_var(p); p2(58, 32); p_type(cp_fn[i * 12 + 5 + p]);
+            p = p + 1;
+        }
+        pb(41);
+        if rty != TY_VOID { p4(32, 45, 62, 32); p_type(rty); }
+        p3(32, 123, 10);
+        pr_st[1] = 1;
+        p_stmt(body);
+        pr_st[1] = 0;
+        p2(125, 10);
+        i = i + 1;
+    }
+
+    // Fault 13: Raw UTF-8 / truncation corruption for lexer & parser fail-closed testing
+    // Always guarantees an unparseable token/truncation (can NEVER accidentally leave a valid module!)
+    if cp_cnt[12] != 0 {
+        let cur_len: i32 = pr_st[0];
+        let sub: i32 = choose_u32(3);
+        if sub == 0 && cur_len > 20 {
+            // Truncate mid-program and append dangling unclosed `export fn {` so it can never be valid!
+            pr_st[0] = 12 + choose_u32(cur_len - 18);
+            p8(10, 101, 120, 112, 111, 114, 116, 32); p5(102, 110, 32, 123, 10);
+        } else if sub == 1 && cur_len > 10 {
+            // Inject invalid UTF-8 / lexer junk bytes
+            let pos: i32 = choose_u32(cur_len);
+            src_out[pos] = 255;
+            if pos + 1 < cur_len { src_out[pos + 1] = 254; }
+            if pos + 2 < cur_len { src_out[pos + 2] = 64; } // stray `@`
+        } else {
+            // Unclosed brace + malformed token
+            p6(123, 123, 32, 64, 64, 32);
+        }
+    }
+
+    dst_meta[0] = pr_st[0];
+    pr_st[0]
+}
+
+// ============================================================================
+// Randomized Metamorphic-Law & Prod Optimizer Kernel Generator (INV-6..9, INV-12)
+// ============================================================================
+// Helper to emit short ASCII chunks cleanly
+fn ps_mem8() { p8(109, 101, 109, 111, 114, 121, 32, 56); p2(59, 10); }
+fn ps_export_fn() { p8(101, 120, 112, 111, 114, 116, 32, 102); p2(110, 32); }
+fn ps_state_buf() { p8(115, 116, 97, 116, 101, 32, 98, 117); p5(102, 102, 101, 114, 32); }
+fn ps_scratch_buf() { p8(115, 99, 114, 97, 116, 99, 104, 32); p7(98, 117, 102, 102, 101, 114, 32); }
+fn ps_out_buf() { p8(111, 117, 116, 112, 117, 116, 32, 98); p6(117, 102, 102, 101, 114, 32); }
+fn ps_i32_semi() { p6(58, 32, 105, 51, 50, 59); pnl(); }
+fn ps_u8_semi() { p5(58, 32, 117, 56, 59); pnl(); }
+fn ps_ret_i32() { p8(41, 32, 45, 62, 32, 105, 51, 50); p3(32, 123, 10); }
+fn ps_for_i(n: i32) {
+    p8(32, 32, 102, 111, 114, 32, 105, 32);
+    p7(105, 110, 32, 48, 46, 46, 0);
+    pr_st[0] = pr_st[0] - 1;
+    p_i32(n); p3(32, 123, 10);
+}
+
+// Emits a randomized transform/optimizer kernel into `src_out` with standardized `export fn entry(a: i32, b: i32) -> i32`
+// that returns 0 (or exact deterministic checksum) and self-checks metamorphic laws where applicable!
+// kind:
+//   0: INV-6 @reversible + @reversible_step roundtrip + rev_cancels (opt_stats[13])
+//   1: INV-7 @adjoint Q16/Q32 inner-product identity <Jv,u> == <v,J^T u> + @diff finite-diff law
+//   2: INV-8 @bounds_fn interval soundness (@bounds_min <= f(x) <= @bounds_max)
+//   3: INV-9a @fuse_ticks(8) + tick_state_promos (opt_stats2[2]) == 8 scalar ticks
+//   4: INV-9b @slice(out_a) == full output bytes
+//   5: INV-9c @morton (opt_stats[8]) + @comb (opt_stats[12]) + par_for + inline toggle invariance (alt=0/1)
+//   6: Prod SIMD i32x4 (opt_stats[5]) + narrow i16x8 (opt_stats2[3]) + poly-fuse (opt_stats[4]) + BCE (opt_stats2[6])
+//   7: Prod @lut4 (opt_stats[7]) + egraph (opt_stats[1]) + tnum (opt_stats[3]) + licm (opt_stats[6]) + while-licm (opt_stats2[5]) + inline (opt_stats[2])
+//   8: Prod @bitslice(4) (opt_stats[9]) + @incremental (opt_stats[10]) + Four-Russians (opt_stats2[4])
+//   9: Prod reg-fwd (opt_stats2[0]) + dead-scratch (opt_stats2[1]) + spectral/wavelet (opt_stats2[7]) + dead-locals (opt_stats2[8]) + peephole (opt_stats[11])
+fn gen_law_kernel(kind: i32, toggle_alt: i32) -> i32 {
+    pr_st[0] = 0;
+    pr_st[1] = 0;
+    cov_hit(160 + (kind & 31));
+    let mut k1: i32 = 0;
+    let mut k2: i32 = 0;
+    let mut c0: i32 = 0;
+    let mut c1: i32 = 0;
+    if toggle_alt == 0 {
+        k1 = 1 + choose_u32(61);
+        k2 = 1 + choose_u32(61);
+        c0 = choose_u32(31) - 15;
+        c1 = 3 + choose_u32(17);
+        drv_st[64] = k1; drv_st[65] = k2; drv_st[66] = c0; drv_st[67] = c1;
+        case_args[0] = choose_corner_i32();
+        case_args[1] = choose_corner_i32();
+    } else {
+        k1 = drv_st[64]; k2 = drv_st[65]; c0 = drv_st[66]; c1 = drv_st[67];
+    }
+
+    ps_mem8();
+
+    // ---- KIND 0: INV-6 @reversible (separately exported + rev_cancels) + @reversible_step (multi-step + forward parity!) ----
+    if kind == 0 {
+        ps_state_buf(); p5(115, 116, 91, 52, 93); ps_i32_semi();
+        // @reversible export fn feistel(k: i32) { st[0] ^= (st[1] + k); st[1] += (st[0] ^ k1); swap(st[0], st[1]); }
+        p8(64, 114, 101, 118, 101, 114, 115, 105); p4(98, 108, 101, 10);
+        ps_export_fn(); p8(102, 101, 105, 115, 116, 101, 108, 40); p8(107, 58, 32, 105, 51, 50, 41, 32); p2(123, 10);
+        p8(32, 32, 115, 116, 91, 48, 93, 32); p8(94, 61, 32, 40, 115, 116, 91, 49); p8(93, 32, 43, 32, 107, 41, 59, 10);
+        p8(32, 32, 115, 116, 91, 49, 93, 32); p8(43, 61, 32, 40, 115, 116, 91, 48); p4(93, 32, 94, 32); p_i32(k1); p3(41, 59, 10);
+        p8(32, 32, 115, 119, 97, 112, 40, 115); p8(116, 91, 48, 93, 44, 32, 115, 116); p6(91, 49, 93, 41, 59, 10);
+        p2(125, 10);
+        // @reversible_step export fn rstep(d: i32) -> i32 { st[2] = st[2] + d + k2; st[3] = st[3] ^ (d * c1); st[2] }
+        p8(64, 114, 101, 118, 101, 114, 115, 105); p8(98, 108, 101, 95, 115, 116, 101, 112); pnl();
+        ps_export_fn(); p8(114, 115, 116, 101, 112, 40, 100, 58); p4(32, 105, 51, 50); ps_ret_i32();
+        p8(32, 32, 115, 116, 91, 50, 93, 32); p8(61, 32, 115, 116, 91, 50, 93, 32); p5(43, 32, 100, 32, 43); psp(); p_i32(k2); p2(59, 10);
+        p8(32, 32, 115, 116, 91, 51, 93, 32); p8(61, 32, 115, 116, 91, 51, 93, 32); p7(94, 32, 40, 100, 32, 42, 32); p_i32(c1); p3(41, 59, 10);
+        p8(32, 32, 115, 116, 91, 50, 93, 10); p2(125, 10);
+        // export fn init_st(a: i32, b: i32) { st[0] = a; st[1] = b; st[2] = a ^ b; st[3] = a + b; }
+        ps_export_fn(); p8(105, 110, 105, 116, 95, 115, 116, 40); p8(97, 58, 32, 105, 51, 50, 44, 32); p8(98, 58, 32, 105, 51, 50, 41, 32); p2(123, 10);
+        p8(32, 32, 115, 116, 91, 48, 93, 32); p5(61, 32, 97, 59, 10);
+        p8(32, 32, 115, 116, 91, 49, 93, 32); p5(61, 32, 98, 59, 10);
+        p8(32, 32, 115, 116, 91, 50, 93, 32); p8(61, 32, 97, 32, 94, 32, 98, 59); pnl();
+        p8(32, 32, 115, 116, 91, 51, 93, 32); p8(61, 32, 97, 32, 43, 32, 98, 59); pnl();
+        p2(125, 10);
+        // export fn read_r2() -> i32 { st[2] ^ (st[3] * 17) } (verifies rstep_rev forward state == rstep!)
+        ps_export_fn(); p8(114, 101, 97, 100, 95, 114, 50, 40); ps_ret_i32();
+        p8(32, 32, 115, 116, 91, 50, 93, 32); p8(94, 32, 40, 115, 116, 91, 51, 93); p7(32, 42, 32, 49, 55, 41, 10); p2(125, 10);
+        // export fn check_f(a: i32, b: i32) -> i32 { (st[0] ^ a) | (st[1] ^ b) }
+        ps_export_fn(); p8(99, 104, 101, 99, 107, 95, 102, 40); p8(97, 58, 32, 105, 51, 50, 44, 32); p5(98, 58, 32, 105, 51); pb(50); ps_ret_i32();
+        p8(32, 32, 40, 115, 116, 91, 48, 93); p8(32, 94, 32, 97, 41, 32, 124, 32);
+        p8(40, 115, 116, 91, 49, 93, 32, 94); p4(32, 98, 41, 10); p2(125, 10);
+        // export fn entry(a: i32, b: i32) -> i32: tests rev_cancels AND seeds state
+        ps_export_fn(); p8(101, 110, 116, 114, 121, 40, 97, 58); p8(32, 105, 51, 50, 44, 32, 98, 58); p4(32, 105, 51, 50); ps_ret_i32();
+        p8(32, 32, 105, 110, 105, 116, 95, 115); p8(116, 40, 97, 44, 32, 98, 41, 59); pnl();
+        p8(32, 32, 102, 101, 105, 115, 116, 101); p4(108, 40, 97, 41); p2(59, 10);
+        p8(32, 32, 105, 110, 118, 95, 102, 101); p8(105, 115, 116, 101, 108, 40, 97, 41); p2(59, 10);
+        p8(32, 32, 99, 104, 101, 99, 107, 95); p8(102, 40, 97, 44, 32, 98, 41, 10);
+        p2(125, 10);
+        // export fn check_st(a: i32, b: i32) -> i32: verifies st[2..3] restored after 3x rstep_rev + 3x inv_rstep!
+        ps_export_fn(); p8(99, 104, 101, 99, 107, 95, 115, 116); p8(40, 97, 58, 32, 105, 51, 50, 44); p8(32, 98, 58, 32, 105, 51, 50, 41);
+        p8(32, 45, 62, 32, 105, 51, 50, 32); p2(123, 10);
+        p8(32, 32, 40, 115, 116, 91, 50, 93); p8(32, 94, 32, 40, 97, 32, 94, 32); p8(98, 41, 41, 32, 124, 32, 40, 115);
+        p8(116, 91, 51, 93, 32, 94, 32, 40); p8(97, 32, 43, 32, 98, 41, 41, 10);
+        p2(125, 10);
+    }
+    // ---- KIND 1: INV-7 @adjoint + @diff signed fractional Q16 kernel with subtraction & let chain ----
+    else if kind == 1 {
+        // Signed fractional Q16 weights (e.g., -3.75, -1.25, +2.50, +4.25 — tests negatives, subtraction, & fractional rounding!)
+        let mut w0: i32 = (choose_u32(9) - 4) * 65536 + choose_u32(4) * 16384;
+        if w0 == 0 { w0 = -49152; } // -0.75
+        let mut w1: i32 = (choose_u32(9) - 4) * 65536 + choose_u32(4) * 16384;
+        if w1 == 0 { w1 = 81920; } // +1.25
+        // @diff @adjoint export fn lin_k(x: i32, y: i32) -> i32 { let t: i32 = qmul(x, w0, 16) - qmul(y, w1, 16); t + qmul(x, 32768, 16) }
+        p6(64, 100, 105, 102, 102, 10);
+        p8(64, 97, 100, 106, 111, 105, 110, 116); pnl();
+        ps_export_fn(); p8(108, 105, 110, 95, 107, 40, 120, 58); p8(32, 105, 51, 50, 44, 32, 121, 58); p4(32, 105, 51, 50); ps_ret_i32();
+        p8(32, 32, 108, 101, 116, 32, 116, 58); p8(32, 105, 51, 50, 32, 61, 32, 113); p7(109, 117, 108, 40, 120, 44, 32);
+        p_i32(w0); p8(44, 32, 49, 54, 41, 32, 45, 32);
+        p7(113, 109, 117, 108, 40, 121, 44); psp(); p_i32(w1); p6(44, 32, 49, 54, 41, 59); pnl();
+        p8(32, 32, 116, 32, 43, 32, 113, 109); p8(117, 108, 40, 120, 44, 32, 51, 50); p8(55, 54, 56, 44, 32, 49, 54, 41); pnl();
+        p2(125, 10);
+        // export fn entry(a: i32, b: i32) -> i32 { lin_k(((a & 255) - 128) << 16, ((b & 255) - 128) << 16) }
+        ps_export_fn(); p8(101, 110, 116, 114, 121, 40, 97, 58); p8(32, 105, 51, 50, 44, 32, 98, 58); p4(32, 105, 51, 50); ps_ret_i32();
+        p8(32, 32, 108, 105, 110, 95, 107, 40); p8(40, 40, 97, 32, 38, 32, 50, 53); p8(53, 41, 32, 45, 32, 49, 50, 56);
+        p8(41, 32, 60, 60, 32, 49, 54, 44); p8(32, 40, 40, 98, 32, 38, 32, 50); p8(53, 53, 41, 32, 45, 32, 49, 50);
+        p8(56, 41, 32, 60, 60, 32, 49, 54); p2(41, 10);
+        p2(125, 10);
+    }
+    // ---- KIND 2: INV-8 @bounds_fn soundness + non-trivial tightness on randomized box ----
+    else if kind == 2 {
+        // Save randomized asymmetric box [xlo, xhi] x [ylo, yhi] in case_args[2..6] for driver.Wrela!
+        let xlo: i32 = -600 + choose_u32(400);
+        let xhi: i32 = xlo + 100 + choose_u32(800);
+        let ylo: i32 = -600 + choose_u32(400);
+        let yhi: i32 = ylo + 100 + choose_u32(800);
+        case_args[2] = xlo; case_args[3] = xhi; case_args[4] = ylo; case_args[5] = yhi;
+        // @bounds_fn export fn bk(x: i32, y: i32) -> i32 { clamp(sat_add(x, y) + c0, -4000, 4000) + abs(x >> 2) - min(y >> 1, 200) }
+        p8(64, 98, 111, 117, 110, 100, 115, 95); p3(102, 110, 10);
+        ps_export_fn(); p8(98, 107, 40, 120, 58, 32, 105, 51); p8(50, 44, 32, 121, 58, 32, 105, 51); pb(50); ps_ret_i32();
+        p8(32, 32, 99, 108, 97, 109, 112, 40); p8(115, 97, 116, 95, 97, 100, 100, 40); p7(120, 44, 32, 121, 41, 32, 43); psp();
+        p_i32(c0); p8(44, 32, 45, 52, 48, 48, 48, 44); p8(32, 52, 48, 48, 48, 41, 32, 43);
+        p8(32, 97, 98, 115, 40, 120, 32, 62); p8(62, 32, 50, 41, 32, 45, 32, 109);
+        p8(105, 110, 40, 121, 32, 62, 62, 32); p7(49, 44, 32, 50, 48, 48, 41); pnl();
+        p2(125, 10);
+        // export fn entry(a: i32, b: i32) -> i32 { bk(clamp(a, xlo, xhi), clamp(b, ylo, yhi)) }
+        ps_export_fn(); p8(101, 110, 116, 114, 121, 40, 97, 58); p8(32, 105, 51, 50, 44, 32, 98, 58); p4(32, 105, 51, 50); ps_ret_i32();
+        p8(32, 32, 98, 107, 40, 99, 108, 97); p6(109, 112, 40, 97, 44, 32); p_i32(xlo); p2(44, 32); p_i32(xhi); p3(41, 44, 32);
+        p8(99, 108, 97, 109, 112, 40, 98, 44); psp(); p_i32(ylo); p2(44, 32); p_i32(yhi); p3(41, 41, 10);
+        p2(125, 10);
+    }
+    // ---- KIND 3: INV-9a @fuse_ticks(8) + tick_state_promos (opt_stats2[2]) ----
+    else if kind == 3 {
+        ps_state_buf(); p5(115, 116, 91, 52, 93); ps_i32_semi();
+        // @fuse_ticks(8) export fn nl_step()
+        p8(64, 102, 117, 115, 101, 95, 116, 105); p7(99, 107, 115, 40, 56, 41, 10);
+        ps_export_fn(); p8(110, 108, 95, 115, 116, 101, 112, 40); p4(41, 32, 123, 10);
+        p8(32, 32, 108, 101, 116, 32, 120, 58); p8(32, 105, 51, 50, 32, 61, 32, 115); p6(116, 91, 48, 93, 59, 10);
+        p8(32, 32, 108, 101, 116, 32, 121, 58); p8(32, 105, 51, 50, 32, 61, 32, 115); p6(116, 91, 49, 93, 59, 10);
+        p8(32, 32, 108, 101, 116, 32, 110, 120); p8(58, 32, 105, 51, 50, 32, 61, 32);
+        p8(99, 108, 97, 109, 112, 40, 120, 32); p8(43, 32, 40, 121, 32, 62, 62, 32); p5(49, 41, 32, 43, 32);
+        p_i32(k1); p8(44, 32, 45, 53, 48, 48, 48, 44); p8(32, 53, 48, 48, 48, 41, 59, 10);
+        p8(32, 32, 108, 101, 116, 32, 110, 121); p8(58, 32, 105, 51, 50, 32, 61, 32);
+        p8(105, 102, 32, 110, 120, 32, 62, 32); p8(48, 32, 123, 32, 109, 105, 110, 40);
+        p8(121, 32, 45, 32, 51, 44, 32, 50); p8(48, 48, 48, 41, 32, 125, 32, 101);
+        p8(108, 115, 101, 32, 123, 32, 109, 97); p8(120, 40, 121, 32, 43, 32, 53, 44);
+        p8(32, 45, 50, 48, 48, 48, 41, 32); p3(125, 59, 10);
+        p8(32, 32, 115, 116, 91, 48, 93, 32); p6(61, 32, 110, 120, 59, 10);
+        p8(32, 32, 115, 116, 91, 49, 93, 32); p6(61, 32, 110, 121, 59, 10);
+        p2(125, 10);
+        // export fn init_nl(a: i32, b: i32) { st[0] = a; st[1] = b; }
+        ps_export_fn(); p8(105, 110, 105, 116, 95, 110, 108, 40); p8(97, 58, 32, 105, 51, 50, 44, 32); p8(98, 58, 32, 105, 51, 50, 41, 32); p2(123, 10);
+        p8(32, 32, 115, 116, 91, 48, 93, 32); p5(61, 32, 97, 59, 10);
+        p8(32, 32, 115, 116, 91, 49, 93, 32); p5(61, 32, 98, 59, 10); p2(125, 10);
+        // export fn read_st() -> i32 { st[0] ^ (st[1] * 16777619) }
+        ps_export_fn(); p8(114, 101, 97, 100, 95, 115, 116, 40); ps_ret_i32();
+        p8(32, 32, 115, 116, 91, 48, 93, 32); p8(94, 32, 40, 115, 116, 91, 49, 93); p8(32, 42, 32, 49, 54, 55, 55, 55); p5(54, 49, 57, 41, 10);
+        p2(125, 10);
+        // export fn entry(a: i32, b: i32) -> i32: runs 8 scalar nl_step() and returns read_st()
+        ps_export_fn(); p8(101, 110, 116, 114, 121, 40, 97, 58); p8(32, 105, 51, 50, 44, 32, 98, 58); p4(32, 105, 51, 50); ps_ret_i32();
+        p8(32, 32, 105, 110, 105, 116, 95, 110); p8(108, 40, 97, 44, 32, 98, 41, 59); pnl();
+        ps_for_i(8); p8(32, 32, 32, 32, 110, 108, 95, 115); p8(116, 101, 112, 40, 41, 59, 10, 32); p3(32, 125, 10);
+        p8(32, 32, 114, 101, 97, 100, 95, 115); p4(116, 40, 41, 10); p2(125, 10);
+    }
+    // ---- KIND 4: INV-9b @slice(out_a) COI exactness (multi-stmt COI + explicit reset_out() kills no-op vacuity!) ----
+    else if kind == 4 {
+        ps_out_buf(); p8(111, 117, 116, 95, 97, 91, 52, 93); ps_i32_semi();
+        ps_out_buf(); p8(111, 117, 116, 95, 98, 91, 52, 93); ps_i32_semi();
+        // @slice(out_a) export fn split_k(v: i32) {
+        //   let t: i32 = (v * c1) ^ k1;
+        //   let u: i32 = if (v & 1) != 0 { t + (v >> 1) } else { t - k2 };
+        //   out_a[0] = u + k1;
+        //   out_b[0] = t * k2 - v;
+        // }
+        p8(64, 115, 108, 105, 99, 101, 40, 111); p6(117, 116, 95, 97, 41, 10);
+        ps_export_fn(); p8(115, 112, 108, 105, 116, 95, 107, 40); p8(118, 58, 32, 105, 51, 50, 41, 32); p2(123, 10);
+        p8(32, 32, 108, 101, 116, 32, 116, 58); p8(32, 105, 51, 50, 32, 61, 32, 40); p4(118, 32, 42, 32); p_i32(c1); p4(41, 32, 94, 32); p_i32(k1); p2(59, 10);
+        p8(32, 32, 108, 101, 116, 32, 117, 58); p8(32, 105, 51, 50, 32, 61, 32, 105); p8(102, 32, 40, 118, 32, 38, 32, 49);
+        p8(41, 32, 33, 61, 32, 48, 32, 123); p8(32, 116, 32, 43, 32, 40, 118, 32); p8(62, 62, 32, 49, 41, 32, 125, 32);
+        p8(101, 108, 115, 101, 32, 123, 32, 116); p3(32, 45, 32); p_i32(k2); p4(32, 125, 59, 10);
+        p8(32, 32, 111, 117, 116, 95, 97, 91); p8(48, 93, 32, 61, 32, 117, 32, 43); psp(); p_i32(k1); p2(59, 10);
+        p8(32, 32, 111, 117, 116, 95, 98, 91); p8(48, 93, 32, 61, 32, 116, 32, 42); psp(); p_i32(k2); p6(32, 45, 32, 118, 59, 10);
+        p2(125, 10);
+        // export fn reset_out() { out_a[0] = -1234567; out_b[0] = -7654321; }
+        ps_export_fn(); p8(114, 101, 115, 101, 116, 95, 111, 117); p5(116, 40, 41, 32, 123); pnl();
+        p8(32, 32, 111, 117, 116, 95, 97, 91); p8(48, 93, 32, 61, 32, 45, 49, 50); p8(51, 52, 53, 54, 55, 59, 10, 32);
+        p8(32, 111, 117, 116, 95, 98, 91, 48); p8(93, 32, 61, 32, 45, 55, 54, 53); p7(52, 51, 50, 49, 59, 10, 125); pnl();
+        // export fn read_out_a() -> i32 { out_a[0] }
+        ps_export_fn(); p8(114, 101, 97, 100, 95, 111, 117, 116); p3(95, 97, 40); ps_ret_i32();
+        p8(32, 32, 111, 117, 116, 95, 97, 91); p3(48, 93, 10); p2(125, 10);
+        // export fn entry(a: i32, b: i32) -> i32 { split_k(a); out_a[0] }
+        ps_export_fn(); p8(101, 110, 116, 114, 121, 40, 97, 58); p8(32, 105, 51, 50, 44, 32, 98, 58); p4(32, 105, 51, 50); ps_ret_i32();
+        p8(32, 32, 115, 112, 108, 105, 116, 95); p5(107, 40, 97, 41, 59); pnl();
+        p8(32, 32, 111, 117, 116, 95, 97, 91); p3(48, 93, 10); p2(125, 10);
+    }
+    // ---- KIND 5: INV-9c Toggle invariance (@morton, @comb, @unroll, par_for, inline) with randomized constants ----
+    else if kind == 5 {
+        if toggle_alt == 0 { p8(64, 109, 111, 114, 116, 111, 110, 10); }
+        ps_state_buf(); p8(103, 91, 52, 93, 91, 52, 93, 91); p2(52, 93); ps_i32_semi();
+        if toggle_alt == 0 { p6(64, 99, 111, 109, 98, 10); p7(105, 110, 108, 105, 110, 101, 32); }
+        p8(102, 110, 32, 99, 104, 101, 108, 112); p8(40, 120, 58, 32, 105, 51, 50, 44); p8(32, 121, 58, 32, 105, 51, 50, 41);
+        p8(32, 45, 62, 32, 105, 51, 50, 32); p2(123, 10);
+        p8(32, 32, 105, 102, 32, 120, 32, 62); p8(32, 121, 32, 123, 32, 120, 32, 43); p5(32, 121, 32, 43, 32); p_i32(k1); p3(32, 125, 32);
+        p8(101, 108, 115, 101, 32, 123, 32, 120); p5(32, 94, 32, 121, 32); p2(94, 32); p_i32(c1); p3(32, 125, 10);
+        p2(125, 10);
+        ps_export_fn(); p8(101, 110, 116, 114, 121, 40, 97, 58); p8(32, 105, 51, 50, 44, 32, 98, 58); p4(32, 105, 51, 50); ps_ret_i32();
+        if toggle_alt == 0 { p8(32, 32, 112, 97, 114, 95, 102, 111); p8(114, 32, 122, 32, 105, 110, 32, 48); p5(46, 46, 52, 32, 123); pnl(); }
+        else { p8(32, 32, 102, 111, 114, 32, 122, 32); p8(105, 110, 32, 48, 46, 46, 52, 32); p2(123, 10); }
+        p8(32, 32, 32, 32, 102, 111, 114, 32); p8(121, 32, 105, 110, 32, 48, 46, 46); p4(52, 32, 123, 10);
+        if toggle_alt == 0 { p6(32, 32, 32, 32, 32, 32); p8(64, 117, 110, 114, 111, 108, 108, 40); p3(52, 41, 10); }
+        p8(32, 32, 32, 32, 32, 32, 102, 111); p8(114, 32, 120, 32, 105, 110, 32, 48); p5(46, 46, 52, 32, 123); pnl();
+        p8(32, 32, 32, 32, 32, 32, 32, 32); p8(103, 91, 122, 93, 91, 121, 93, 91); p8(120, 93, 32, 61, 32, 99, 104, 101);
+        p8(108, 112, 40, 97, 32, 43, 32, 122); p8(32, 42, 32, 49, 54, 32, 43, 32); p8(121, 32, 42, 32, 52, 32, 43, 32);
+        p6(120, 44, 32, 98, 41, 59); pnl();
+        p8(32, 32, 32, 32, 32, 32, 125, 10); p6(32, 32, 32, 32, 125, 10); p4(32, 32, 125, 10);
+        // Hash ALL 64 cells with asymmetric (z, y, x) weights so ANY @morton axis swap or off-diagonal bug fails!
+        p8(32, 32, 108, 101, 116, 32, 109, 117); p8(116, 32, 104, 58, 32, 105, 51, 50); p5(32, 61, 32, 48, 59); pnl();
+        p8(32, 32, 102, 111, 114, 32, 122, 32); p8(105, 110, 32, 48, 46, 46, 52, 32); p2(123, 10);
+        p8(32, 32, 32, 32, 102, 111, 114, 32); p8(121, 32, 105, 110, 32, 48, 46, 46); p4(52, 32, 123, 10);
+        p8(32, 32, 32, 32, 32, 32, 102, 111); p8(114, 32, 120, 32, 105, 110, 32, 48); p5(46, 46, 52, 32, 123); pnl();
+        p8(32, 32, 32, 32, 32, 32, 32, 32); p8(104, 32, 61, 32, 40, 104, 32, 42); p8(32, 51, 49, 41, 32, 94, 32, 40);
+        p8(103, 91, 122, 93, 91, 121, 93, 91); p8(120, 93, 32, 43, 32, 122, 32, 42); p8(32, 49, 55, 32, 43, 32, 121, 32);
+        p8(42, 32, 53, 32, 43, 32, 120, 41); p2(59, 10);
+        p8(32, 32, 32, 32, 32, 32, 125, 10); p6(32, 32, 32, 32, 125, 10); p4(32, 32, 125, 10);
+        p4(32, 32, 104, 10); p2(125, 10);
+    }
+    // ---- KIND 6: SIMD i32x4 (opt_stats[5]) + Narrow i16x8 (opt_stats2[3]) + Poly-Fuse (opt_stats[4]) + BCE (opt_stats2[6]) ----
+    else if kind == 6 {
+        ps_state_buf(); p8(97, 91, 54, 52, 93, 58, 32, 105); p4(51, 50, 59, 10);
+        ps_state_buf(); p8(98, 91, 54, 52, 93, 58, 32, 105); p4(51, 50, 59, 10);
+        ps_state_buf(); p8(99, 91, 54, 52, 93, 58, 32, 105); p4(51, 50, 59, 10);
+        ps_state_buf(); p8(100, 91, 54, 52, 93, 58, 32, 105); p4(51, 50, 59, 10);
+        ps_export_fn(); p8(101, 110, 116, 114, 121, 40, 120, 58); p8(32, 105, 51, 50, 44, 32, 121, 58); p4(32, 105, 51, 50); ps_ret_i32();
+        // Loop 1 & 2: Auto-SIMD i32x4 + Polyhedral fusion + BCE elision!
+        ps_for_i(64);
+        p8(32, 32, 32, 32, 97, 91, 105, 93); p8(32, 61, 32, 105, 32, 42, 32, 55); p6(32, 43, 32, 120, 59, 10);
+        p8(32, 32, 32, 32, 98, 91, 105, 93); p8(32, 61, 32, 105, 32, 42, 32, 51); p6(32, 43, 32, 121, 59, 10);
+        p4(32, 32, 125, 10);
+        ps_for_i(64);
+        p8(32, 32, 32, 32, 99, 91, 105, 93); p8(32, 61, 32, 97, 91, 105, 93, 32); p8(43, 32, 98, 91, 105, 93, 59, 10);
+        p4(32, 32, 125, 10);
+        // Loop 3: Narrow i16x8 SIMD (values provably in [-1000, 1000]!)
+        ps_for_i(64);
+        p8(32, 32, 32, 32, 108, 101, 116, 32); p8(112, 58, 32, 105, 51, 50, 32, 61); p8(32, 97, 91, 105, 93, 32, 38, 32); p5(50, 53, 53, 59, 10);
+        p8(32, 32, 32, 32, 108, 101, 116, 32); p8(113, 58, 32, 105, 51, 50, 32, 61); p8(32, 99, 108, 97, 109, 112, 40, 98); p8(91, 105, 93, 44, 32, 45, 52, 48); p8(48, 44, 32, 52, 48, 48, 41, 59); pnl();
+        p8(32, 32, 32, 32, 100, 91, 105, 93); p8(32, 61, 32, 99, 108, 97, 109, 112); p8(40, 97, 98, 115, 40, 112, 32, 45);
+        p8(32, 113, 41, 32, 43, 32, 40, 112); p8(32, 43, 32, 113, 41, 44, 32, 45); p8(49, 48, 48, 48, 44, 32, 49, 48); p5(48, 48, 41, 59, 10);
+        p4(32, 32, 125, 10);
+        p8(32, 32, 108, 101, 116, 32, 109, 117); p8(116, 32, 115, 58, 32, 105, 51, 50); p5(32, 61, 32, 48, 59); pnl();
+        ps_for_i(64);
+        p8(32, 32, 32, 32, 115, 32, 61, 32); p8(115, 32, 43, 32, 99, 91, 105, 93); p8(32, 43, 32, 100, 91, 105, 93, 59); pnl();
+        p4(32, 32, 125, 10); p4(32, 32, 115, 10); p2(125, 10);
+    }
+    // ---- KIND 7: @lut4 (opt_stats[7]) + egraph (1) + inline (2) + tnum (3) + licm (6) + while-licm (opt_stats2[5]) ----
+    else if kind == 7 {
+        ps_state_buf(); p8(119, 97, 91, 51, 54, 93, 58, 32); p5(105, 51, 50, 59, 10);
+        ps_scratch_buf(); p8(99, 102, 91, 52, 93, 58, 32, 105); p4(51, 50, 59, 10);
+        // @lut4 fn l1(x: i32) -> i32 { ((x * 3 + 5) ^ (x >> 1)) & 15 }
+        // @lut4 fn l2(x: i32) -> i32 { ((x + 7) ^ 11) & 15 }
+        p6(64, 108, 117, 116, 52, 10);
+        p8(102, 110, 32, 108, 49, 40, 120, 58); p8(32, 105, 51, 50, 41, 32, 45, 62); p6(32, 105, 51, 50, 32, 123);
+        p8(32, 40, 40, 120, 32, 42, 32, 51); p8(32, 43, 32, 53, 41, 32, 94, 32); p8(40, 120, 32, 62, 62, 32, 49, 41); p8(41, 32, 38, 32, 49, 53, 32, 125); pnl();
+        p6(64, 108, 117, 116, 52, 10);
+        p8(102, 110, 32, 108, 50, 40, 120, 58); p8(32, 105, 51, 50, 41, 32, 45, 62); p6(32, 105, 51, 50, 32, 123);
+        p8(32, 40, 40, 120, 32, 43, 32, 55); p8(41, 32, 94, 32, 49, 49, 41, 32); p6(38, 32, 49, 53, 32, 125); pnl();
+        // inline fn inl(a: i32) -> i32 { a * 255 + (a & 0) + ((a & 7) < 16) } (triggers inline + egraph + tnum!)
+        p8(105, 110, 108, 105, 110, 101, 32, 102); p8(110, 32, 105, 110, 108, 40, 97, 58); p8(32, 105, 51, 50, 41, 32, 45, 62); p6(32, 105, 51, 50, 32, 123);
+        p8(32, 97, 32, 42, 32, 50, 53, 53); p8(32, 43, 32, 40, 97, 32, 38, 32); p8(48, 41, 32, 43, 32, 40, 40, 97);
+        p8(32, 38, 32, 55, 41, 32, 60, 32); p6(49, 54, 41, 32, 125, 10);
+        ps_export_fn(); p8(101, 110, 116, 114, 121, 40, 97, 58); p8(32, 105, 51, 50, 44, 32, 98, 58); p4(32, 105, 51, 50); ps_ret_i32();
+        p8(32, 32, 99, 102, 91, 48, 93, 32); p5(61, 32, 97, 59, 10);
+        p8(32, 32, 99, 102, 91, 49, 93, 32); p5(61, 32, 98, 59, 10);
+        p8(32, 32, 108, 101, 116, 32, 109, 117); p8(116, 32, 115, 58, 32, 105, 51, 50); p8(32, 61, 32, 105, 110, 108, 40, 97); p8(41, 32, 43, 32, 108, 50, 40, 108); p8(49, 40, 97, 32, 38, 32, 49, 53); p4(41, 41, 59, 10);
+        p8(32, 32, 115, 32, 61, 32, 115, 32); p8(43, 32, 64, 98, 97, 107, 101, 95); p8(108, 117, 116, 52, 40, 108, 50, 44); p8(32, 64, 98, 97, 107, 101, 95, 108); p8(117, 116, 52, 40, 108, 49, 44, 32); p8(97, 32, 38, 32, 49, 53, 41, 41); p2(59, 10);
+        // for-LICM
+        ps_for_i(16);
+        p8(32, 32, 32, 32, 119, 97, 91, 105); p8(93, 32, 61, 32, 40, 97, 32, 42); p8(32, 55, 32, 43, 32, 98, 41, 32); p6(43, 32, 105, 59, 10, 32);
+        p3(32, 125, 10);
+        // while-LICM (disjoint scratch cfg vs state wa!)
+        p8(32, 32, 108, 101, 116, 32, 109, 117); p8(116, 32, 107, 58, 32, 105, 51, 50); p5(32, 61, 32, 48, 59); pnl();
+        p8(32, 32, 119, 104, 105, 108, 101, 32); p8(107, 32, 60, 32, 49, 54, 32, 123); pnl();
+        p8(32, 32, 32, 32, 115, 32, 61, 32); p8(115, 32, 43, 32, 119, 97, 91, 107); p8(93, 32, 43, 32, 99, 102, 91, 48); p8(93, 32, 43, 32, 99, 102, 91, 49); p3(93, 59, 10);
+        p8(32, 32, 32, 32, 107, 32, 61, 32); p6(107, 32, 43, 32, 49, 59); pnl();
+        p4(32, 32, 125, 10); p4(32, 32, 115, 10); p2(125, 10);
+    }
+    // ---- KIND 8: @bitslice(4) (opt_stats[9]) + @incremental (opt_stats[10]) + Four-Russians (opt_stats2[4]) ----
+    else if kind == 8 {
+        ps_state_buf(); p8(98, 97, 91, 49, 51, 50, 93, 58); p4(32, 117, 56, 59); pnl();
+        ps_state_buf(); p8(98, 98, 91, 49, 51, 50, 93, 58); p4(32, 117, 56, 59); pnl();
+        ps_state_buf(); p8(98, 99, 91, 49, 51, 50, 93, 58); p4(32, 117, 56, 59); pnl();
+        ps_state_buf(); p8(98, 111, 91, 49, 51, 50, 93, 58); p4(32, 117, 56, 59); pnl();
+        ps_state_buf(); p8(105, 115, 91, 54, 52, 93, 58, 32); p5(105, 51, 50, 59, 10);
+        ps_state_buf(); p8(105, 100, 91, 54, 52, 93, 58, 32); p5(105, 51, 50, 59, 10);
+        // @bitslice(4) export fn bsk()
+        p8(64, 98, 105, 116, 115, 108, 105, 99); p5(101, 40, 52, 41, 10);
+        ps_export_fn(); p8(98, 115, 107, 40, 41, 32, 123, 10);
+        ps_for_i(132);
+        p8(32, 32, 32, 32, 98, 111, 91, 105); p8(93, 32, 61, 32, 40, 115, 101, 108); p8(101, 99, 116, 40, 98, 99, 91, 105);
+        p8(93, 44, 32, 98, 97, 91, 105, 93); p8(32, 43, 32, 98, 98, 91, 105, 93); p8(44, 32, 98, 97, 91, 105, 93, 32);
+        p8(45, 32, 98, 98, 91, 105, 93, 41); p8(32, 94, 32, 40, 98, 97, 91, 105); p8(93, 32, 62, 62, 62, 32, 49, 41); p8(41, 32, 38, 32, 49, 53, 59, 10);
+        p4(32, 32, 125, 10); p2(125, 10);
+        // @incremental export fn inck()
+        p8(64, 105, 110, 99, 114, 101, 109, 101); p5(110, 116, 97, 108, 10);
+        ps_export_fn(); p8(105, 110, 99, 107, 40, 41, 32, 123); pnl();
+        p8(32, 32, 102, 111, 114, 32, 105, 32); p8(105, 110, 32, 49, 46, 46, 54, 51); p3(32, 123, 10);
+        p8(32, 32, 32, 32, 105, 100, 91, 105); p8(93, 32, 61, 32, 40, 105, 115, 91); p8(105, 32, 45, 32, 49, 93, 32, 43);
+        p8(32, 105, 115, 91, 105, 93, 32, 43); p8(32, 105, 115, 91, 105, 32, 43, 32); p8(49, 93, 41, 32, 62, 62, 32, 50); p2(59, 10);
+        p4(32, 32, 125, 10); p2(125, 10);
+        // export fn init_geom(a: i32, b: i32) { seeds ba..bc, is }
+        ps_export_fn(); p8(105, 110, 105, 116, 95, 103, 101, 111); p8(109, 40, 97, 58, 32, 105, 51, 50); p8(44, 32, 98, 58, 32, 105, 51, 50); p4(41, 32, 123, 10);
+        ps_for_i(132);
+        p8(32, 32, 32, 32, 98, 97, 91, 105); p8(93, 32, 61, 32, 40, 105, 32, 42); p8(32, 55, 32, 43, 32, 97, 41, 32); p5(38, 32, 49, 53, 59); pnl();
+        p8(32, 32, 32, 32, 98, 98, 91, 105); p8(93, 32, 61, 32, 40, 105, 32, 42); p8(32, 51, 32, 43, 32, 98, 41, 32); p5(38, 32, 49, 53, 59); pnl();
+        p8(32, 32, 32, 32, 98, 99, 91, 105); p8(93, 32, 61, 32, 40, 105, 32, 43); p6(32, 97, 41, 32, 38, 32); p3(51, 59, 10);
+        p8(32, 32, 32, 32, 98, 111, 91, 105); p6(93, 32, 61, 32, 48, 59); pnl();
+        p4(32, 32, 125, 10);
+        ps_for_i(64);
+        p8(32, 32, 32, 32, 105, 115, 91, 105); p6(93, 32, 61, 32, 48, 59); pnl();
+        p8(32, 32, 32, 32, 105, 100, 91, 105); p6(93, 32, 61, 32, 48, 59); pnl();
+        p4(32, 32, 125, 10); p2(125, 10);
+        // export fn poke_g(idx: i32, val: i32) { is[idx] = val; id[idx] = val; }
+        ps_export_fn(); p8(112, 111, 107, 101, 95, 103, 40, 105); p8(100, 120, 58, 32, 105, 51, 50, 44); p8(32, 118, 97, 108, 58, 32, 105, 51); p4(50, 41, 32, 123); pnl();
+        p8(32, 32, 105, 115, 91, 105, 100, 120); p8(93, 32, 61, 32, 118, 97, 108, 59); pnl();
+        p8(32, 32, 105, 100, 91, 105, 100, 120); p8(93, 32, 61, 32, 118, 97, 108, 59); pnl(); p2(125, 10);
+        // export fn hash_g() -> i32 { hashes bo[0..132] + id[0..64] }
+        ps_export_fn(); p7(104, 97, 115, 104, 95, 103, 40); ps_ret_i32();
+        p8(32, 32, 108, 101, 116, 32, 109, 117); p8(116, 32, 104, 58, 32, 105, 51, 50); p5(32, 61, 32, 48, 59); pnl();
+        ps_for_i(132);
+        p8(32, 32, 32, 32, 104, 32, 61, 32); p8(40, 104, 32, 42, 32, 51, 49, 41); p8(32, 94, 32, 98, 111, 91, 105, 93); p2(59, 10);
+        p4(32, 32, 125, 10);
+        ps_for_i(64);
+        p8(32, 32, 32, 32, 104, 32, 61, 32); p8(40, 104, 32, 42, 32, 51, 49, 41); p8(32, 94, 32, 105, 100, 91, 105, 93); p2(59, 10);
+        p4(32, 32, 125, 10); p4(32, 32, 104, 10); p2(125, 10);
+        // export fn entry(a: i32, b: i32) -> i32 (runs Four-Russians + dense bsk + dense inck!)
+        ps_export_fn(); p8(101, 110, 116, 114, 121, 40, 97, 58); p8(32, 105, 51, 50, 44, 32, 98, 58); p4(32, 105, 51, 50); ps_ret_i32();
+        p8(32, 32, 105, 110, 105, 116, 95, 103); p8(101, 111, 109, 40, 97, 44, 32, 98); p3(41, 59, 10);
+        p8(32, 32, 98, 115, 107, 40, 41, 59); pnl();
+        p8(32, 32, 112, 111, 107, 101, 95, 103); p8(40, 40, 98, 32, 38, 32, 54, 51); p8(41, 44, 32, 97, 41, 59, 10, 32);
+        p7(32, 105, 110, 99, 107, 40, 41); p2(59, 10);
+        // Four-Russians 4-bit dot loop over ba[0..64]
+        p8(32, 32, 108, 101, 116, 32, 109, 117); p8(116, 32, 115, 58, 32, 105, 51, 50); p5(32, 61, 32, 48, 59); pnl();
+        ps_for_i(64);
+        p8(32, 32, 32, 32, 115, 32, 61, 32); p8(115, 32, 43, 32, 40, 40, 40, 98); p8(97, 91, 105, 93, 32, 38, 32, 49); p8(41, 32, 42, 32, 49, 49, 41, 32);
+        p8(43, 32, 40, 40, 40, 98, 97, 91); p8(105, 93, 32, 62, 62, 62, 32, 49); p8(41, 32, 38, 32, 49, 41, 32, 42); p6(32, 45, 55, 41, 32, 43);
+        p8(32, 40, 40, 40, 98, 97, 91, 105); p8(93, 32, 62, 62, 62, 32, 50, 41); p8(32, 38, 32, 49, 41, 32, 42, 32); p5(49, 57, 41, 32, 43);
+        p8(32, 40, 40, 40, 98, 97, 91, 105); p8(93, 32, 62, 62, 62, 32, 51, 41); p8(32, 38, 32, 49, 41, 32, 42, 32); p7(45, 49, 51, 41, 41, 59, 10);
+        p4(32, 32, 125, 10);
+        p8(32, 32, 115, 32, 94, 32, 104, 97); p8(115, 104, 95, 103, 40, 41, 10, 125); pnl();
+    }
+    // ---- KIND 9: Reg-fwd (opt_stats2[0]) + Dead-scratch (1) + Wavelet/NTT/FWHT8 (7) + Dead-locals (8) + Peephole (opt_stats[11]) ----
+    else {
+        ps_scratch_buf(); p8(116, 109, 91, 54, 52, 93, 58, 32); p5(105, 51, 50, 59, 10);
+        ps_out_buf(); p8(111, 117, 91, 54, 52, 93, 58, 32); p5(105, 51, 50, 59, 10);
+        ps_export_fn(); p8(101, 110, 116, 114, 121, 40, 97, 58); p8(32, 105, 51, 50, 44, 32, 98, 58); p4(32, 105, 51, 50); ps_ret_i32();
+        // Unused dead local + ephemeral scratch loop (triggers reg-fwd, dead-scratch, dead-locals, peepholes!)
+        p8(32, 32, 108, 101, 116, 32, 100, 108); p8(58, 32, 105, 51, 50, 32, 61, 32); p5(49, 50, 51, 59, 10);
+        ps_for_i(64);
+        p8(32, 32, 32, 32, 116, 109, 91, 105); p8(93, 32, 61, 32, 40, 105, 32, 42); p8(32, 53, 32, 43, 32, 97, 41, 32); p5(94, 32, 98, 59, 10);
+        p4(32, 32, 125, 10);
+        ps_for_i(64);
+        p8(32, 32, 32, 32, 111, 117, 91, 105); p8(93, 32, 61, 32, 116, 109, 91, 105); p7(93, 32, 43, 32, 49, 59, 10);
+        p4(32, 32, 125, 10);
+        // Spectral/Wavelet lifting + FWHT8 involution over 8 DISTINCT non-splat lanes from `ou[0..4]`!
+        p8(32, 32, 108, 101, 116, 32, 101, 118); p8(58, 32, 118, 49, 50, 56, 32, 61);
+        p8(32, 105, 51, 50, 120, 52, 95, 109); p8(97, 107, 101, 40, 111, 117, 91, 48);
+        p8(93, 44, 32, 111, 117, 91, 49, 93); p8(44, 32, 111, 117, 91, 50, 93, 44);
+        p8(32, 111, 117, 91, 51, 93, 41, 59); pnl();
+        p8(32, 32, 108, 101, 116, 32, 119, 58); p8(32, 118, 49, 50, 56, 32, 61, 32);
+        p8(102, 119, 104, 116, 56, 95, 105, 49); p8(54, 120, 56, 40, 102, 119, 104, 116); p8(56, 95, 105, 49, 54, 120, 56, 40); p6(101, 118, 41, 41, 59, 10);
+        p8(32, 32, 108, 101, 116, 32, 112, 58); p8(32, 118, 49, 50, 56, 32, 61, 32);
+        p8(108, 105, 102, 116, 53, 51, 95, 112); p8(114, 101, 100, 105, 99, 116, 95, 105); p8(49, 54, 120, 56, 40, 101, 118, 44); p8(32, 119, 44, 32, 101, 118, 41, 59); pnl();
+        // Hash ALL 64 elements of `ou[0..64]` so dead-scratch-elim / reg-fwd bugs in ou[4..63] are caught!
+        p8(32, 32, 108, 101, 116, 32, 109, 117); p8(116, 32, 104, 58, 32, 105, 51, 50); p5(32, 61, 32, 48, 59); pnl();
+        ps_for_i(64);
+        p8(32, 32, 32, 32, 104, 32, 61, 32); p8(40, 104, 32, 42, 32, 51, 49, 41); p8(32, 94, 32, 111, 117, 91, 105, 93); p2(59, 10);
+        p4(32, 32, 125, 10);
+        p8(32, 32, 104, 32, 43, 32, 105, 49); p8(54, 120, 56, 95, 101, 120, 116, 114); p8(97, 99, 116, 95, 115, 40, 119, 44); p5(32, 51, 41, 32, 43);
+        p8(32, 105, 49, 54, 120, 56, 95, 101); p8(120, 116, 114, 97, 99, 116, 95, 115); p8(40, 112, 44, 32, 53, 41, 10, 125); pnl();
+    }
+
+    dst_meta[0] = pr_st[0];
+    pr_st[0]
+}

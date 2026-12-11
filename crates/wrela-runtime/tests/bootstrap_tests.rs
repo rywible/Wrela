@@ -1317,7 +1317,7 @@ export fn test_comptime_lut_unroll(x: i32) -> i32 {
         acc = acc + @bake_lut4(nl_lut, (x + i) & 15);
     }
     let ct_bonus: i32 = comptime { fib(7) + fib(8) };
-    let ang: bam16 = x & 65535;
+    let ang: bam16 = bam16(x & 65535);
     let v: i32x4 = i32x4_splat(ang);
     acc + ct_bonus + i32x4_extract(v, 0)
 }
@@ -1780,8 +1780,9 @@ export fn get_flag(a: i32, b: i32) -> i32 {
         ("@pure mutating &mut param", "@pure\nfn f(p: &mut i32) { p = 1; }\nexport fn main() -> i32 { 0 }", -114),
         ("comptime_for writing input soa", "input soa S[4] { x: i32, y: i32 }\nexport fn f() { comptime_for fld in @fields(S) { S.fld[0] = 1; } }", -113),
         ("@comptime fn reading state", "state buffer s[4]: i32;\n@comptime\nfn g() -> i32 { s[0] }\nexport fn f() -> i32 { 0 }", -114),
-        ("call @comptime fn with runtime arg", "@comptime\nfn dbl(x: i32) -> i32 { x + x }\nexport fn f(n: i32) -> i32 { dbl(n) }", -118),
-        ("call @comptime fn with shadowed const", "const K: i32 = 5;\n@comptime\nfn dbl(x: i32) -> i32 { x + x }\nexport fn f(K: i32) -> i32 { dbl(K) }", -118),
+        // NOTE: runtime/shadowed-arg calls to `@comptime fn` are legal since the
+        // INV-15 fix (Stage 2 emits comptime fn bodies; constant-arg calls fold).
+        // Positive compile checks live after the negative gauntlet loop below.
         // Effect contracts (-114)
         ("@pure reading buffer", "state buffer s[4]: i32;\n@pure\nexport fn f() -> i32 { s[0] }", -114),
         ("@pure writing buffer", "state buffer s[4]: i32;\n@pure\nexport fn f() { s[0] = 1; }", -114),
@@ -1871,6 +1872,23 @@ export fn get_flag(a: i32, b: i32) -> i32 {
                 );
             }
         }
+    }
+    // Positive counterpart (INV-15): `@comptime fn` runtime calls compile.
+    for (label, src) in [
+        (
+            "call @comptime fn with runtime arg",
+            "@comptime\nfn dbl(x: i32) -> i32 { x + x }\nexport fn f(n: i32) -> i32 { dbl(n) }",
+        ),
+        (
+            "call @comptime fn with shadowed const",
+            "const K: i32 = 5;\n@comptime\nfn dbl(x: i32) -> i32 { x + x }\nexport fn f(K: i32) -> i32 { dbl(K) }",
+        ),
+    ] {
+        let res = try_run_stage2(&s2_wasm, src);
+        assert!(
+            res.is_ok(),
+            "ADVERSARIAL FAILURE: s2.wasm MUST accept '{label}' (INV-15), got {res:?}"
+        );
     }
     eprintln!(
         "  [ADVERSARIAL NEGATIVE GAUNTLET PASS] s2.wasm cleanly rejected all {}/{} adversarial illegal programs with EXACT pass error codes!",

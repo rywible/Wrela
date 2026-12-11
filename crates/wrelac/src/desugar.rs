@@ -88,27 +88,115 @@ fn store_stmt_for(ty: &Type, addr: Expr, val: Expr) -> Result<Stmt, String> {
 }
 
 /// Tracks live linear/affine values and read-only borrows inside a lexical scope.
+/// Uses per-variable stacks so inner-scope shadowing NEVER erases outer Linear/Affine tracking!
 #[derive(Debug, Clone, Default)]
 struct LinState {
-    /// var_name -> (struct_name, ownership, is_alive)
-    resources: HashMap<String, (String, Ownership, bool)>,
+    /// var_name -> stack of (struct_name, ownership, is_alive, decl_scope)
+    resources: HashMap<String, Vec<(String, Ownership, bool, u32)>>,
     /// Variables currently bound via read-only `&T` borrows (mutation forbidden)
     readonly_vars: HashSet<String>,
+    /// Variables currently bound via `&T`/`&mut T` to a non-Copy struct (consuming/moving forbidden!)
+    borrowed_noncopy: HashSet<String>,
+    /// Variables currently bound via `&mut Linear` (overwriting without @consume forbidden; `&mut Affine` overwrite allowed!)
+    borrowed_linear: HashSet<String>,
+    /// Current lexical block nesting depth (0 = function params)
+    scope_depth: u32,
+    /// Scope depth of innermost enclosing loop (`0` = not inside a loop)
+    loop_depth: u32,
 }
 
 impl LinState {
-    fn register(&mut self, var: &str, sn: &str, ownership: Ownership) {
+    fn top(&self, var: &str) -> Option<&(String, Ownership, bool, u32)> {
+        self.resources.get(var).and_then(|s| s.last())
+    }
+
+    fn top_mut(&mut self, var: &str) -> Option<&mut (String, Ownership, bool, u32)> {
+        self.resources.get_mut(var).and_then(|s| s.last_mut())
+    }
+
+    fn is_live_linear(&self, var: &str) -> bool {
+        matches!(self.top(var), Some((_, Ownership::Linear, true, _)))
+    }
+
+    fn check_shadow_linear(&self, var: &str) -> Result<(), String> {
+        if let Some((sn, Ownership::Linear, true, _)) = self.top(var) {
+            return Err(format!(
+                "LINEAR DROP VIOLATION: shadowing live linear value '{var}' ({sn}) leaks it without @consume"
+            ));
+        }
+        Ok(())
+    }
+
+    fn register(&mut self, var: &str, sn: &str, ownership: Ownership) -> Result<(), String> {
+        self.check_shadow_linear(var)?;
         if ownership != Ownership::Copy {
             self.resources
-                .insert(var.to_string(), (sn.to_string(), ownership, true));
+                .entry(var.to_string())
+                .or_default()
+                .push((sn.to_string(), ownership, true, self.scope_depth));
+        } else {
+            self.shadow_copy(var);
+        }
+        Ok(())
+    }
+
+    fn shadow_copy(&mut self, var: &str) {
+        if self.resources.contains_key(var) {
+            self.resources
+                .entry(var.to_string())
+                .or_default()
+                .push((String::new(), Ownership::Copy, true, self.scope_depth));
         }
     }
 
+    fn reassign_resource(&mut self, var: &str, sn: &str, ownership: Ownership) -> Result<(), String> {
+        if self.borrowed_linear.contains(var) {
+            return Err(format!(
+                "LINEAR OVERWRITE VIOLATION: cannot overwrite borrowed linear value '{var}' ({sn})"
+            ));
+        }
+        if let Some((_, own, alive, dsc)) = self.top(var) {
+            if *own == Ownership::Linear && *alive {
+                return Err(format!(
+                    "LINEAR OVERWRITE VIOLATION: cannot overwrite live linear value '{var}' ({sn}) without @consume"
+                ));
+            }
+            if *own != Ownership::Copy && self.loop_depth > 0 && *dsc < self.loop_depth {
+                return Err(format!(
+                    "LINEAR LOOP VIOLATION: outer non-Copy value '{var}' ({sn}) cannot be reassigned inside a loop"
+                ));
+            }
+        }
+        if ownership != Ownership::Copy {
+            if let Some(top) = self.top_mut(var) {
+                top.2 = true;
+            } else {
+                self.resources
+                    .entry(var.to_string())
+                    .or_default()
+                    .push((sn.to_string(), ownership, true, self.scope_depth));
+            }
+        }
+        Ok(())
+    }
+
     fn consume(&mut self, var: &str) -> Result<(), String> {
-        if let Some((sn, ownership, alive)) = self.resources.get_mut(var) {
+        if self.borrowed_noncopy.contains(var) {
+            return Err(format!(
+                "BORROW MOVE VIOLATION: cannot move/consume borrowed non-Copy value '{var}'"
+            ));
+        }
+        let loop_d = self.loop_depth;
+        if let Some((sn, ownership, alive, dsc)) = self.top_mut(var) {
             if !*alive {
                 return Err(format!(
                     "USE-AFTER-MOVE VIOLATION: {:?} value '{var}' ({sn}) was already moved or consumed",
+                    ownership
+                ));
+            }
+            if loop_d > 0 && *dsc < loop_d {
+                return Err(format!(
+                    "LINEAR LOOP VIOLATION: outer {:?} value '{var}' ({sn}) cannot be consumed inside a loop",
                     ownership
                 ));
             }
@@ -118,7 +206,7 @@ impl LinState {
     }
 
     fn check_alive(&self, var: &str) -> Result<(), String> {
-        if let Some((sn, ownership, alive)) = self.resources.get(var) {
+        if let Some((sn, ownership, alive, _)) = self.top(var) {
             if !*alive {
                 return Err(format!(
                     "USE-AFTER-MOVE VIOLATION: {:?} value '{var}' ({sn}) was already consumed",
@@ -131,10 +219,81 @@ impl LinState {
 
     fn check_no_leaked_linear(&self, owned_vars: &[String], ctx: &str) -> Result<(), String> {
         for v in owned_vars {
-            if let Some((sn, Ownership::Linear, true)) = self.resources.get(v) {
+            if let Some((sn, Ownership::Linear, true, _)) = self.top(v) {
                 return Err(format!(
                     "LINEAR DROP VIOLATION in '{ctx}': linear value '{v}' ({sn}) dropped without @consume or move"
                 ));
+            }
+        }
+        Ok(())
+    }
+
+    fn check_no_leaked_linear_since(&self, min_scope: u32, ctx: &str) -> Result<(), String> {
+        for (v, stack) in &self.resources {
+            for (sn, own, alive, dsc) in stack {
+                if *own == Ownership::Linear && *alive && *dsc >= min_scope {
+                    return Err(format!(
+                        "LINEAR DROP VIOLATION in '{ctx}': linear value '{v}' ({sn}) dropped without @consume or move"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn pop_scope(&mut self, scope: u32) {
+        self.resources.retain(|_, stack| {
+            while let Some(top) = stack.last() {
+                if top.3 >= scope {
+                    stack.pop();
+                } else {
+                    break;
+                }
+            }
+            !stack.is_empty()
+        });
+    }
+
+    fn merge_branch_pair(&mut self, other: &LinState, ctx: &str) -> Result<(), String> {
+        for (v, stack_t) in self.resources.iter_mut() {
+            if let (Some((sn, own, at, _)), Some((_, _, ae, _))) = (stack_t.last_mut(), other.top(v)) {
+                if *own == Ownership::Linear && *at != *ae {
+                    return Err(format!(
+                        "LINEAR BRANCH MISMATCH: linear value '{v}' ({sn}) consumed/reinitialized in only one branch of `{ctx}`"
+                    ));
+                }
+                if *own == Ownership::Affine && !*ae {
+                    *at = false;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn merge_one_branch(&mut self, branch: &LinState, ctx: &str) -> Result<(), String> {
+        for (v, stack_0) in self.resources.iter_mut() {
+            if let (Some((sn, own, a0, _)), Some((_, _, a1, _))) = (stack_0.last_mut(), branch.top(v)) {
+                if *own == Ownership::Linear && *a0 != *a1 {
+                    return Err(format!(
+                        "LINEAR BRANCH MISMATCH: linear value '{v}' ({sn}) state changed inside `{ctx}`"
+                    ));
+                }
+                if *own == Ownership::Affine && *a0 && !*a1 {
+                    *a0 = false;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn check_loop_outer(&self, after: &LinState, ctx: &str) -> Result<(), String> {
+        for (v, stack_0) in &self.resources {
+            if let (Some((sn, own, a0, _)), Some((_, _, a1, _))) = (stack_0.last(), after.top(v)) {
+                if matches!(own, Ownership::Linear | Ownership::Affine) && *a0 != *a1 {
+                    return Err(format!(
+                        "LINEAR LOOP VIOLATION: outer non-Copy value '{v}' ({sn}) cannot change ownership state inside `{ctx}` loop"
+                    ));
+                }
             }
         }
         Ok(())
@@ -1040,38 +1199,90 @@ impl DesugarCtx {
                 }
                 None
             }
-            Expr::Call(nm, _) => match nm.as_str() {
-                "i64" | "u64" | "load64" | "i64x2_extract" => Some(Type::I64),
-                "i32" | "load32" | "load16u" | "load8u" | "addr_of" | "lt_u" | "le_u" | "gt_u" | "ge_u"
-                | "div_const" | "mod_const" | "div_u_const" | "mod_u_const"
-                | "div_exact_const" | "is_div_const"
-                | "i32x4_extract" | "i32x4_bitmask" | "i8x16_bitmask" | "v128_any_true"
-                | "i8x16_extract_s" | "i8x16_extract_u" | "i16x8_extract_s" | "i16x8_extract_u" => Some(Type::I32),
-                "fix16" => Some(Type::Fix16),
-                "q15" => Some(Type::Q15),
-                "q12" => Some(Type::Q12),
-                "bam16" => Some(Type::Bam16),
-                "lut16" => Some(Type::V128),
-                n if n.starts_with("i8x16_")
-                    || n.starts_with("i16x8_")
-                    || n.starts_with("i32x4_")
-                    || n.starts_with("u32x4_")
-                    || n.starts_with("i64x2_")
-                    || n.starts_with("v128_") =>
-                {
-                    Some(Type::V128)
+            Expr::Call(nm, args) => {
+                let is_tagged = |t: &Type| matches!(t, Type::Fix16 | Type::Q15 | Type::Q12 | Type::Bam16);
+                match nm.as_str() {
+                    "i64" | "u64" | "load64" | "i64x2_extract" => Some(Type::I64),
+                    "i32" | "as_i32" | "sat_add" | "sat_sub" | "qmul"
+                    | "load32" | "load16u" | "load8u" | "addr_of" | "lt_u" | "le_u" | "gt_u" | "ge_u"
+                    | "div_const" | "mod_const" | "div_u_const" | "mod_u_const"
+                    | "div_exact_const" | "is_div_const"
+                    | "i32x4_extract" | "i32x4_bitmask" | "i8x16_bitmask" | "v128_any_true"
+                    | "i8x16_extract_s" | "i8x16_extract_u" | "i16x8_extract_s" | "i16x8_extract_u" => Some(Type::I32),
+                    "fix16" => Some(Type::Fix16),
+                    "q15" => Some(Type::Q15),
+                    "q12" => Some(Type::Q12),
+                    "bam16" => Some(Type::Bam16),
+                    "abs" | "clz" | "ctz" | "popcnt" | "rotl" | "rotr" => {
+                        args.first().and_then(|a| self.expr_surface_ty(a, env))
+                    }
+                    "min" | "max" => {
+                        let t0 = args.first().and_then(|a| self.expr_surface_ty(a, env));
+                        let t1 = args.get(1).and_then(|a| self.expr_surface_ty(a, env));
+                        if t0 == Some(Type::I64) || t1 == Some(Type::I64) {
+                            Some(Type::I64)
+                        } else if t0.as_ref().is_some_and(is_tagged) {
+                            t0
+                        } else if t1.as_ref().is_some_and(is_tagged) {
+                            t1
+                        } else {
+                            t0.or(t1)
+                        }
+                    }
+                    "select" => {
+                        let t1 = args.get(1).and_then(|a| self.expr_surface_ty(a, env));
+                        let t2 = args.get(2).and_then(|a| self.expr_surface_ty(a, env));
+                        if t1 == Some(Type::I64) || t2 == Some(Type::I64) {
+                            Some(Type::I64)
+                        } else if t1.as_ref().is_some_and(is_tagged) {
+                            t1
+                        } else if t2.as_ref().is_some_and(is_tagged) {
+                            t2
+                        } else {
+                            t1.or(t2)
+                        }
+                    }
+                    "clamp" => {
+                        let t0 = args.first().and_then(|a| self.expr_surface_ty(a, env));
+                        let t1 = args.get(1).and_then(|a| self.expr_surface_ty(a, env));
+                        let t2 = args.get(2).and_then(|a| self.expr_surface_ty(a, env));
+                        if t0.as_ref().is_some_and(is_tagged) {
+                            t0
+                        } else if t1.as_ref().is_some_and(is_tagged) {
+                            t1
+                        } else if t2.as_ref().is_some_and(is_tagged) {
+                            t2
+                        } else {
+                            Some(Type::I32)
+                        }
+                    }
+                    "lut16" => Some(Type::V128),
+                    n if n.starts_with("i8x16_")
+                        || n.starts_with("i16x8_")
+                        || n.starts_with("i32x4_")
+                        || n.starts_with("u32x4_")
+                        || n.starts_with("i64x2_")
+                        || n.starts_with("v128_") =>
+                    {
+                        Some(Type::V128)
+                    }
+                    _ => self.fn_ret_tys.get(nm).cloned(),
                 }
-                _ => self.fn_ret_tys.get(nm).cloned(),
-            },
+            }
             Expr::Bin(op, a, b) => match op {
                 BinOp::Eq | BinOp::Ne | BinOp::LtS | BinOp::LeS | BinOp::GtS | BinOp::GeS
                 | BinOp::LogAnd | BinOp::LogOr => Some(Type::I32),
                 BinOp::Shl | BinOp::ShrS | BinOp::ShrU => self.expr_surface_ty(a, env),
                 _ => {
+                    let is_tagged = |t: &Type| matches!(t, Type::Fix16 | Type::Q15 | Type::Q12 | Type::Bam16);
                     let ta = self.expr_surface_ty(a, env);
                     let tb = self.expr_surface_ty(b, env);
                     if ta == Some(Type::I64) || tb == Some(Type::I64) {
                         Some(Type::I64)
+                    } else if ta.as_ref().is_some_and(is_tagged) {
+                        ta
+                    } else if tb.as_ref().is_some_and(is_tagged) {
+                        tb
                     } else if ta.is_some() && ta == tb {
                         ta
                     } else {
@@ -1079,18 +1290,37 @@ impl DesugarCtx {
                     }
                 }
             },
-            Expr::IfExpr { then_blk, else_blk, .. } => then_blk
-                .tail
-                .as_ref()
-                .and_then(|t| self.expr_surface_ty(t, env))
-                .or_else(|| {
-                    else_blk
-                        .tail
-                        .as_ref()
-                        .and_then(|t| self.expr_surface_ty(t, env))
-                }),
+            Expr::IfExpr { then_blk, else_blk, .. } => {
+                let is_tagged = |t: &Type| matches!(t, Type::Fix16 | Type::Q15 | Type::Q12 | Type::Bam16);
+                let tt = self.block_surface_ty(then_blk, env);
+                let te = self.block_surface_ty(else_blk, env);
+                if tt == Some(Type::I64) || te == Some(Type::I64) {
+                    Some(Type::I64)
+                } else if tt.as_ref().is_some_and(is_tagged) {
+                    tt
+                } else if te.as_ref().is_some_and(is_tagged) {
+                    te
+                } else {
+                    tt.or(te)
+                }
+            }
             Expr::EnumLit(_, _, _) | Expr::Match { .. } => None,
         }
+    }
+
+    fn block_surface_ty(&self, blk: &Block, env: &HashMap<String, Type>) -> Option<Type> {
+        let mut inner = env.clone();
+        for st in &blk.stmts {
+            if let Stmt::Let { name, ty, expr } = st {
+                let eff = ty.clone().or_else(|| self.expr_surface_ty(expr, &inner));
+                if let Some(t) = eff {
+                    inner.insert(name.clone(), t);
+                } else {
+                    inner.remove(name);
+                }
+            }
+        }
+        blk.tail.as_ref().and_then(|t| self.expr_surface_ty(t, &inner))
     }
 
     /// Evaluates a struct-typed expression into field_name -> scalar core Expr (moving linear vars!)
@@ -1203,9 +1433,12 @@ impl DesugarCtx {
                     res.push((fname.clone(), fty.clone(), Expr::Var(tname)));
                 }
 
-                // Desugar `then` branch
+                // Desugar `then` branch (with proper lexical scope depth so inner shadowing pops cleanly!)
                 let mut env_t = env.clone();
                 let mut lin_t = lin.clone();
+                let saved_scope = lin.scope_depth;
+                lin_t.scope_depth = saved_scope + 1;
+                let my_scope = lin_t.scope_depth;
                 let mut owned_t = Vec::new();
                 let mut stmts_t = Vec::new();
                 for st in &then_blk.stmts {
@@ -1223,10 +1456,14 @@ impl DesugarCtx {
                     });
                 }
                 lin_t.check_no_leaked_linear(&owned_t, &self.cur_fn_name)?;
+                lin_t.check_no_leaked_linear_since(my_scope, &self.cur_fn_name)?;
+                lin_t.pop_scope(my_scope);
+                lin_t.scope_depth = saved_scope;
 
-                // Desugar `else` branch
+                // Desugar `else` branch (with proper lexical scope depth!)
                 let mut env_e = env.clone();
                 let mut lin_e = lin.clone();
+                lin_e.scope_depth = saved_scope + 1;
                 let mut owned_e = Vec::new();
                 let mut stmts_e = Vec::new();
                 for st in &else_blk.stmts {
@@ -1244,19 +1481,12 @@ impl DesugarCtx {
                     });
                 }
                 lin_e.check_no_leaked_linear(&owned_e, &self.cur_fn_name)?;
+                lin_e.check_no_leaked_linear_since(my_scope, &self.cur_fn_name)?;
+                lin_e.pop_scope(my_scope);
+                lin_e.scope_depth = saved_scope;
 
-                // Branches must agree on consumption of outer linear values
-                for (v, (sn, own, at)) in &lin_t.resources {
-                    if *own == Ownership::Linear {
-                        if let Some((_, _, ae)) = lin_e.resources.get(v) {
-                            if at != ae {
-                                return Err(format!(
-                                    "LINEAR BRANCH MISMATCH: linear value '{v}' ({sn}) consumed in only one branch of `if`"
-                                ));
-                            }
-                        }
-                    }
-                }
+                // Branches must agree on consumption of outer linear values; affine consumed in either branch becomes consumed
+                lin_t.merge_branch_pair(&lin_e, "if")?;
                 *lin = lin_t;
 
                 out_stmts.push(Stmt::If {
@@ -1379,6 +1609,12 @@ impl DesugarCtx {
                             .get(sn)
                             .ok_or_else(|| format!("unknown struct '{sn}'"))?
                             .clone();
+                        if sl.ownership != Ownership::Copy {
+                            sub_lin.borrowed_noncopy.insert(target_var.clone());
+                            if sl.ownership == Ownership::Linear {
+                                sub_lin.borrowed_linear.insert(target_var.clone());
+                            }
+                        }
                         for (fnm, fty, _) in &sl.fields {
                             sub_env.insert(format!("{target_var}__{fnm}"), fty.clone());
                         }
@@ -1401,6 +1637,12 @@ impl DesugarCtx {
                             .get(sn)
                             .ok_or_else(|| format!("unknown struct '{sn}'"))?
                             .clone();
+                        if sl.ownership != Ownership::Copy {
+                            sub_lin.borrowed_noncopy.insert(target_var.clone());
+                            if sl.ownership == Ownership::Linear {
+                                sub_lin.borrowed_linear.insert(target_var.clone());
+                            }
+                        }
                         for (fnm, fty, _) in &sl.fields {
                             sub_env.insert(format!("{target_var}__{fnm}"), fty.clone());
                         }
@@ -1450,7 +1692,7 @@ impl DesugarCtx {
                     // Unless this is a `@consume` fn (which destructures linear params), track linearity.
                     if fdef.kind != FnKind::Consume {
                         let own = self.struct_ownership(sn);
-                        sub_lin.register(&mapped, sn, own);
+                        sub_lin.register(&mapped, sn, own)?;
                         if own == Ownership::Linear {
                             owned_param_vars.push(mapped.clone());
                         }
@@ -1480,6 +1722,10 @@ impl DesugarCtx {
         }
 
         check_slice_aliasing(&fdef.name, &slice_mut_keys, &slice_imm_keys)?;
+        // Reject borrowing a local by `&v`/`&mut v` AND moving it in another argument of the same call!
+        for v in mut_borrows.iter().chain(imm_borrows.iter()) {
+            caller_lin.check_alive(v)?;
+        }
 
         Ok((tag, sub_env, sub_lin, rename, owned_param_vars))
     }
@@ -1572,27 +1818,7 @@ impl DesugarCtx {
                     let mut lin_b = lin.clone();
                     let mut b_stmts = Vec::new();
                     let db = self.desugar_expr(b, env, &mut lin_b, &mut b_stmts)?;
-                    for (v, (sn, own, a0)) in &lin.resources {
-                        if *own == Ownership::Linear && *a0 {
-                            if let Some((_, _, a1)) = lin_b.resources.get(v) {
-                                if !*a1 {
-                                    return Err(format!(
-                                        "LINEAR BRANCH MISMATCH: linear value '{v}' ({sn}) consumed on RHS of short-circuit `{:?}`",
-                                        op
-                                    ));
-                                }
-                            }
-                        }
-                    }
-                    for (v, (_, own, a0)) in lin.resources.iter_mut() {
-                        if *own == Ownership::Affine && *a0 {
-                            if let Some((_, _, a1)) = lin_b.resources.get(v) {
-                                if !*a1 {
-                                    *a0 = false;
-                                }
-                            }
-                        }
-                    }
+                    lin.merge_one_branch(&lin_b, &format!("{op:?}"))?;
                     if b_stmts.is_empty() {
                         return Ok(Expr::Bin(*op, Box::new(da), Box::new(db)));
                     }
@@ -1628,9 +1854,20 @@ impl DesugarCtx {
                 let da = self.desugar_expr(a, env, lin, out_stmts)?;
                 let db = self.desugar_expr(b, env, lin, out_stmts)?;
 
-                // Compile-time shift-width safety check!
+                // Compile-time shift-width safety check (covers both `k` and `-(k)`, and forbids `i32 << i64`!)
                 if matches!(op, BinOp::Shl | BinOp::ShrS | BinOp::ShrU) {
-                    if let Expr::Int(k) = db {
+                    if ta != Some(Type::I64) && tb == Some(Type::I64) {
+                        return Err("TYPE ERROR: cannot shift 32-bit value by i64 shift count".into());
+                    }
+                    let const_k = match &db {
+                        Expr::Int(k) => Some(*k),
+                        Expr::Neg(inner) => match inner.as_ref() {
+                            Expr::Int(k) => Some(-*k),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    if let Some(k) = const_k {
                         let is64 = ta == Some(Type::I64);
                         let limit = if is64 { 64 } else { 32 };
                         if k < 0 || k >= limit {
@@ -1757,11 +1994,53 @@ impl DesugarCtx {
                     }
                     return Err("addr_of argument must be a declared buffer, slice, or element".into());
                 }
-                if nm == "fix16" || nm == "as_i32" {
+                if nm == "fix16" || nm == "q15" || nm == "q12" || nm == "bam16" || nm == "as_i32" {
                     if args.len() != 1 {
                         return Err(format!("{nm} expects 1 argument"));
                     }
+                    let arg_ty = self.expr_surface_ty(&args[0], env);
+                    if arg_ty == Some(Type::I64) || arg_ty == Some(Type::V128) {
+                        return Err(format!(
+                            "TYPE ERROR: {nm}(...) requires a 32-bit integer argument (got {:?}; use i32(...) first)",
+                            arg_ty.unwrap()
+                        ));
+                    }
                     return self.desugar_expr(&args[0], env, lin, out_stmts);
+                }
+                if (nm == "rotl" || nm == "rotr") && args.len() == 2 {
+                    let ta = self.expr_surface_ty(&args[0], env);
+                    let tb = self.expr_surface_ty(&args[1], env);
+                    if ta != Some(Type::I64) && tb == Some(Type::I64) {
+                        return Err(format!("TYPE ERROR: cannot rotate 32-bit value by i64 count in {nm}(...)"));
+                    }
+                }
+                if nm == "min" || nm == "max" || nm == "select" || nm == "clamp" {
+                    let is_tagged = |t: &Type| matches!(t, Type::Fix16 | Type::Q15 | Type::Q12 | Type::Bam16);
+                    let check_idxs: &[usize] = match nm.as_str() {
+                        "min" | "max" => &[0, 1],
+                        "select" => &[1, 2],
+                        "clamp" => &[0, 1, 2],
+                        _ => &[],
+                    };
+                    let mut seen_tag: Option<Type> = None;
+                    for &idx in check_idxs {
+                        if let Some(arg_e) = args.get(idx) {
+                            if let Some(t) = self.expr_surface_ty(arg_e, env) {
+                                if is_tagged(&t) {
+                                    if let Some(prev) = &seen_tag {
+                                        if *prev != t {
+                                            return Err(format!(
+                                                "FIXED-POINT TYPE MISMATCH in {nm}(...): cannot mix {:?} and {:?}",
+                                                prev, t
+                                            ));
+                                        }
+                                    } else {
+                                        seen_tag = Some(t);
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
                 if matches!(
                     nm.as_str(),
@@ -1849,23 +2128,23 @@ impl DesugarCtx {
             }
             Expr::IfExpr { cond, then_blk, else_blk } => {
                 let dc = self.desugar_expr(cond, env, lin, out_stmts)?;
+                let is_tagged = |t: &Type| matches!(t, Type::Fix16 | Type::Q15 | Type::Q12 | Type::Bam16);
+                let tt = self.block_surface_ty(then_blk, env);
+                let te = self.block_surface_ty(else_blk, env);
+                if let (Some(t1), Some(t2)) = (&tt, &te) {
+                    if is_tagged(t1) && is_tagged(t2) && t1 != t2 {
+                        return Err(format!(
+                            "FIXED-POINT TYPE MISMATCH in `if`: cannot mix {:?} and {:?}",
+                            t1, t2
+                        ));
+                    }
+                }
                 let mut lin_t = lin.clone();
                 let mut lin_e = lin.clone();
                 let dt = self.desugar_block(then_blk, env, &mut lin_t)?;
                 let de = self.desugar_block(else_blk, env, &mut lin_e)?;
                 // Merge branches: linear values must agree; affine values consumed in either branch become consumed.
-                for (v, (sn, own, at)) in lin_t.resources.iter_mut() {
-                    if let Some((_, _, ae)) = lin_e.resources.get(v) {
-                        if *own == Ownership::Linear && *at != *ae {
-                            return Err(format!(
-                                "LINEAR BRANCH MISMATCH: linear value '{v}' ({sn}) consumed in only one branch of `if` expression"
-                            ));
-                        }
-                        if *own == Ownership::Affine && !*ae {
-                            *at = false;
-                        }
-                    }
-                }
+                lin_t.merge_branch_pair(&lin_e, "if")?;
                 *lin = lin_t;
                 Ok(Expr::IfExpr {
                     cond: Box::new(dc),
@@ -1897,7 +2176,7 @@ impl DesugarCtx {
                     let fields = self.desugar_struct_expr(expr, &sn, env, lin, out)?;
                     env.insert(name.clone(), Type::Struct(sn.clone()));
                     let own = self.struct_ownership(&sn);
-                    lin.register(name, &sn, own);
+                    lin.register(name, &sn, own)?;
                     if own == Ownership::Linear {
                         owned_locals.push(name.clone());
                     }
@@ -1913,9 +2192,13 @@ impl DesugarCtx {
                     return Ok(());
                 }
                 let de = self.desugar_expr(expr, env, lin, out)?;
+                lin.check_shadow_linear(name)?;
+                lin.shadow_copy(name);
                 let core_t = ty.as_ref().map(core_ty);
                 if let Some(t) = eff_ty {
                     env.insert(name.clone(), t);
+                } else {
+                    env.remove(name);
                 }
                 out.push(Stmt::Let {
                     name: name.clone(),
@@ -1929,13 +2212,13 @@ impl DesugarCtx {
                     return Err(format!("IMMUTABLE BORROW VIOLATION: cannot mutate read-only '&{name}'"));
                 }
                 if let Some(Type::Struct(sn)) = env.get(name).cloned() {
-                    if let Some((_, Ownership::Linear, true)) = lin.resources.get(name) {
+                    if lin.is_live_linear(name) {
                         return Err(format!(
                             "LINEAR OVERWRITE VIOLATION: cannot overwrite live linear value '{name}' ({sn}) without @consume"
                         ));
                     }
                     let fields = self.desugar_struct_expr(expr, &sn, env, lin, out)?;
-                    lin.register(name, &sn, self.struct_ownership(&sn));
+                    lin.reassign_resource(name, &sn, self.struct_ownership(&sn))?;
                     let mut tmps = Vec::with_capacity(fields.len());
                     for (fnm, fty, fexpr) in fields {
                         let t = self.fresh("stmp");
@@ -1972,6 +2255,7 @@ impl DesugarCtx {
                                 ));
                             }
                             let de = self.desugar_expr(expr, env, lin, out)?;
+                            lin.check_alive(vname)?;
                             out.push(Stmt::Assign {
                                 name: format!("{vname}__{fname}"),
                                 expr: de,
@@ -2069,6 +2353,13 @@ impl DesugarCtx {
             Stmt::RevOp { op, target, rhs } => {
                 let t_ty = self.expr_surface_ty(target, env).unwrap_or(Type::I32);
                 let r_ty = self.expr_surface_ty(rhs, env).unwrap_or(Type::I32);
+                let is_tagged = |t: &Type| matches!(t, Type::Fix16 | Type::Q15 | Type::Q12 | Type::Bam16);
+                if is_tagged(&t_ty) && is_tagged(&r_ty) && t_ty != r_ty {
+                    return Err(format!(
+                        "FIXED-POINT TYPE MISMATCH: cannot combine {:?} and {:?} in compound assignment",
+                        t_ty, r_ty
+                    ));
+                }
                 let combine = |cur: Expr, r: Expr| -> Expr {
                     if t_ty == Type::V128 {
                         let r_vec = if *op == RevOpKind::MulEq && r_ty != Type::V128 {
@@ -2083,6 +2374,12 @@ impl DesugarCtx {
                             RevOpKind::MulEq => "i32x4_mul",
                         };
                         Expr::Call(fnm.into(), vec![cur, r_vec])
+                    } else if *op == RevOpKind::MulEq && t_ty == r_ty {
+                        if let Some(frac) = t_ty.fixed_frac_bits() {
+                            Expr::Call("qmul".into(), vec![cur, r, Expr::Int(frac as i64)])
+                        } else {
+                            Expr::Bin(BinOp::Mul, Box::new(cur), Box::new(r))
+                        }
                     } else {
                         let bop = match op {
                             RevOpKind::XorEq => BinOp::Xor,
@@ -2097,10 +2394,26 @@ impl DesugarCtx {
                     if lin.readonly_vars.contains(vname) {
                         return Err(format!("IMMUTABLE BORROW VIOLATION: cannot mutate read-only '&{vname}'"));
                     }
+                    let pre_len = out.len();
                     let dr = self.desugar_expr(rhs, env, lin, out)?;
+                    let lhs_expr = if out.len() > pre_len {
+                        let snap = self.fresh("lhs");
+                        let lty = env.get(vname).cloned().map(|t| core_ty(&t));
+                        out.insert(
+                            pre_len,
+                            Stmt::Let {
+                                name: snap.clone(),
+                                ty: lty,
+                                expr: Expr::Var(vname.clone()),
+                            },
+                        );
+                        Expr::Var(snap)
+                    } else {
+                        Expr::Var(vname.clone())
+                    };
                     out.push(Stmt::Assign {
                         name: vname.clone(),
-                        expr: combine(Expr::Var(vname.clone()), dr),
+                        expr: combine(lhs_expr, dr),
                     });
                     return Ok(());
                 }
@@ -2112,10 +2425,27 @@ impl DesugarCtx {
                                 return Err(format!("IMMUTABLE BORROW VIOLATION: cannot mutate '&{vname}.{fname}'"));
                             }
                             let flat = format!("{vname}__{fname}");
+                            let pre_len = out.len();
                             let dr = self.desugar_expr(rhs, env, lin, out)?;
+                            lin.check_alive(vname)?;
+                            let lhs_expr = if out.len() > pre_len {
+                                let snap = self.fresh("flhs");
+                                let lty = env.get(&flat).cloned().map(|t| core_ty(&t));
+                                out.insert(
+                                    pre_len,
+                                    Stmt::Let {
+                                        name: snap.clone(),
+                                        ty: lty,
+                                        expr: Expr::Var(flat.clone()),
+                                    },
+                                );
+                                Expr::Var(snap)
+                            } else {
+                                Expr::Var(flat.clone())
+                            };
                             out.push(Stmt::Assign {
-                                name: flat.clone(),
-                                expr: combine(Expr::Var(flat), dr),
+                                name: flat,
+                                expr: combine(lhs_expr, dr),
                             });
                             return Ok(());
                         }
@@ -2135,9 +2465,16 @@ impl DesugarCtx {
                         expr: addr,
                     });
                     env.insert(atmp.clone(), Type::I32);
-                    let cur_val = load_call_for(&ety, Expr::Var(atmp.clone()))?;
+                    let ctmp = self.fresh("rcur");
+                    let cur_load = load_call_for(&ety, Expr::Var(atmp.clone()))?;
+                    out.push(Stmt::Let {
+                        name: ctmp.clone(),
+                        ty: Some(core_ty(&ety)),
+                        expr: cur_load,
+                    });
+                    env.insert(ctmp.clone(), ety.clone());
                     let dr = self.desugar_expr(rhs, env, lin, out)?;
-                    let new_val = combine(cur_val, dr);
+                    let new_val = combine(Expr::Var(ctmp), dr);
                     out.push(store_stmt_for(&ety, Expr::Var(atmp), new_val)?);
                     return Ok(());
                 }
@@ -2167,9 +2504,16 @@ impl DesugarCtx {
                         expr: addr,
                     });
                     env.insert(atmp.clone(), Type::I32);
-                    let cur_val = load_call_for(&ety, Expr::Var(atmp.clone()))?;
+                    let ctmp = self.fresh("rcur");
+                    let cur_load = load_call_for(&ety, Expr::Var(atmp.clone()))?;
+                    out.push(Stmt::Let {
+                        name: ctmp.clone(),
+                        ty: Some(core_ty(&ety)),
+                        expr: cur_load,
+                    });
+                    env.insert(ctmp.clone(), ety.clone());
                     let dr = self.desugar_expr(rhs, env, lin, out)?;
-                    let new_val = combine(cur_val, dr);
+                    let new_val = combine(Expr::Var(ctmp), dr);
                     out.push(store_stmt_for(&ety, Expr::Var(atmp), new_val)?);
                     return Ok(());
                 }
@@ -2253,33 +2597,13 @@ impl DesugarCtx {
                     Some(eb) => {
                         let mut lin_e = lin.clone();
                         let b = self.desugar_block(eb, env, &mut lin_e)?;
-                        // Merge: branches must agree on whether each linear value was consumed
-                        for (v, (sn, own, at)) in &lin_t.resources {
-                            if *own == Ownership::Linear {
-                                if let Some((_, _, ae)) = lin_e.resources.get(v) {
-                                    if at != ae {
-                                        return Err(format!(
-                                            "LINEAR BRANCH MISMATCH: linear value '{v}' ({sn}) consumed in only one branch of `if`"
-                                        ));
-                                    }
-                                }
-                            }
-                        }
+                        // Merge: Linear must agree on both branches; Affine is conservatively consumed if consumed in either!
+                        lin_t.merge_branch_pair(&lin_e, "if")?;
                         *lin = lin_t;
                         Some(b)
                     }
                     None => {
-                        for (v, (sn, own, a0)) in &lin.resources {
-                            if *own == Ownership::Linear && *a0 {
-                                if let Some((_, _, a1)) = lin_t.resources.get(v) {
-                                    if !*a1 {
-                                        return Err(format!(
-                                            "LINEAR BRANCH MISMATCH: linear value '{v}' ({sn}) consumed inside `if` without `else`"
-                                        ));
-                                    }
-                                }
-                            }
-                        }
+                        lin.merge_one_branch(&lin_t, "if")?;
                         None
                     }
                 };
@@ -2292,20 +2616,11 @@ impl DesugarCtx {
             }
             Stmt::While { cond, body, unroll } => {
                 let mut cond_pre = Vec::new();
-                let dc = self.desugar_expr(cond, env, lin, &mut cond_pre)?;
                 let mut lin_loop = lin.clone();
+                lin_loop.loop_depth = lin.scope_depth + 1;
+                let dc = self.desugar_expr(cond, env, &mut lin_loop, &mut cond_pre)?;
                 let mut db = self.desugar_block(body, env, &mut lin_loop)?;
-                for (v, (sn, own, a0)) in &lin.resources {
-                    if *own == Ownership::Linear && *a0 {
-                        if let Some((_, _, a1)) = lin_loop.resources.get(v) {
-                            if !*a1 {
-                                return Err(format!(
-                                    "LINEAR LOOP VIOLATION: outer linear value '{v}' ({sn}) cannot be consumed inside `while` loop"
-                                ));
-                            }
-                        }
-                    }
-                }
+                lin.check_loop_outer(&lin_loop, "while")?;
                 if cond_pre.is_empty() {
                     out.push(Stmt::While { cond: dc, body: db, unroll: *unroll });
                 } else {
@@ -2336,18 +2651,13 @@ impl DesugarCtx {
                 let mut inner_env = env.clone();
                 inner_env.insert(var.clone(), Type::I32);
                 let mut lin_loop = lin.clone();
+                let loop_sc = lin.scope_depth + 1;
+                lin_loop.scope_depth = loop_sc;
+                lin_loop.loop_depth = loop_sc;
+                lin_loop.shadow_copy(var);
                 let db = self.desugar_block(body, &inner_env, &mut lin_loop)?;
-                for (v, (sn, own, a0)) in &lin.resources {
-                    if *own == Ownership::Linear && *a0 {
-                        if let Some((_, _, a1)) = lin_loop.resources.get(v) {
-                            if !*a1 {
-                                return Err(format!(
-                                    "LINEAR LOOP VIOLATION: outer linear value '{v}' ({sn}) cannot be consumed inside `for` loop"
-                                ));
-                            }
-                        }
-                    }
-                }
+                lin_loop.pop_scope(loop_sc);
+                lin.check_loop_outer(&lin_loop, "for")?;
                 out.push(Stmt::For {
                     var: var.clone(),
                     start: d_start,
@@ -2362,6 +2672,7 @@ impl DesugarCtx {
                 Err("comptime_for was not expanded before desugaring".into())
             }
             Stmt::Break => {
+                lin.check_no_leaked_linear_since(lin.loop_depth, &self.cur_fn_name)?;
                 out.push(Stmt::Break);
                 Ok(())
             }
@@ -2370,7 +2681,7 @@ impl DesugarCtx {
                     Some(e) => Some(self.desugar_expr(e, env, lin, out)?),
                     None => None,
                 };
-                lin.check_no_leaked_linear(owned_locals, &self.cur_fn_name)?;
+                lin.check_no_leaked_linear_since(0, &self.cur_fn_name)?;
                 out.push(Stmt::Return(dr));
                 Ok(())
             }
@@ -2408,6 +2719,9 @@ impl DesugarCtx {
         let mut env = outer_env.clone();
         let mut owned_locals: Vec<String> = Vec::new();
         let mut stmts = Vec::new();
+        let saved_scope = lin.scope_depth;
+        lin.scope_depth = saved_scope + 1;
+        let my_scope = lin.scope_depth;
         for st in &blk.stmts {
             self.desugar_stmt(st, &mut env, lin, &mut owned_locals, &mut stmts)?;
         }
@@ -2416,6 +2730,9 @@ impl DesugarCtx {
             None => None,
         };
         lin.check_no_leaked_linear(&owned_locals, &self.cur_fn_name)?;
+        lin.check_no_leaked_linear_since(my_scope, &self.cur_fn_name)?;
+        lin.pop_scope(my_scope);
+        lin.scope_depth = saved_scope;
         Ok(Block { stmts, tail })
     }
 }
@@ -3170,7 +3487,7 @@ pub fn desugar_to_core(prog: &Program, bounds_checked: bool) -> Result<DesugarRe
                     })?;
                     env.insert(pname.clone(), pty.clone());
                     if f.kind != FnKind::Consume {
-                        lin.register(pname, sn, sl.ownership);
+                        lin.register(pname, sn, sl.ownership)?;
                         if sl.ownership == Ownership::Linear {
                             owned_params.push(pname.clone());
                         }

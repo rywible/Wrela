@@ -8,6 +8,7 @@
 //   7. Linear & affine ownership checking (use-after-move, silent drop, branch agreement, loops)
 
 use "builtins.Wrela";
+use "typerules.Wrela";
 
 // Per-function transitive effect & grade summaries
 scratch buffer fn_seg_r[1024]: i32;      // bits 0..5=seg, bit 6=raw load*, bit 7=ref/slice param read
@@ -40,45 +41,7 @@ fn ty_ownership(t: i32) -> i32 {
     0
 }
 
-fn ty_is_fixed(t: i32) -> i32 {
-    ty_mod(t) == 0 && (t == TY_FIX16 || t == TY_Q15 || t == TY_Q12)
-}
-
-fn ty_is_int32_like(t: i32) -> i32 {
-    ty_mod(t) == 0 && (t == TY_I32 || t == TY_U8 || t == TY_U16 || t == TY_FIX16 || t == TY_Q15 || t == TY_Q12)
-}
-
-fn ty_is_scalar_int(t: i32) -> i32 {
-    ty_is_int32_like(t) != 0 || t == TY_I64
-}
-
-fn types_compat(got: i32, want: i32, is_lit_int: i32) -> i32 {
-    if got == want { return 1; }
-    if want == TY_VOID { return got == TY_VOID; }
-    if is_lit_int != 0 && got != TY_I64 && (ty_is_int32_like(want) != 0 || want == TY_I64) { return 1; }
-    let gm: i32 = ty_mod(got);
-    let wm: i32 = ty_mod(want);
-    if gm != wm {
-        // Allow &mut T -> &T and &mut [T] -> &[T] coercion (immutable borrow from mut)
-        if gm == 2 && wm == 1 && ty_base(got) == ty_base(want) { return 1; }
-        if gm == 4 && wm == 3 && ty_base(got) == ty_base(want) { return 1; }
-        return 0;
-    }
-    if gm != 0 {
-        // Exact element type match for refs & slices
-        return ty_base(got) == ty_base(want);
-    }
-    // Both value types: reject mismatched fixed-point tags!
-    if ty_is_fixed(got) != 0 && ty_is_fixed(want) != 0 {
-        return got == want;
-    }
-    // Allow u8/u16 <-> i32 widening/narrowing (Wrela represents u8/u16 as i32 in registers)
-    if (got == TY_I32 || got == TY_U8 || got == TY_U16) && (want == TY_I32 || want == TY_U8 || want == TY_U16) {
-        return 1;
-    }
-    // Reject implicit i64 <-> i32, v128 <-> scalar, StructA <-> StructB, fix16 <-> i32!
-    0
-}
+// Canonical type predicates, branch join and compatibility live in typerules.Wrela.
 
 fn sv_push(sym: i32, ty: i32) {
     let k: i32 = sv_meta[0];
@@ -1006,7 +969,7 @@ fn sema_check_writable_place_ex(tgt: i32, is_partial: i32) -> i32 {
         if li < 0 { set_err(-116, ln, cl); return TY_I32; }
         let lt: i32 = sv_ty[li];
         let md: i32 = ty_mod(lt);
-        if md == 1 || md == 3 { set_err(-117, ln, cl); return TY_I32; } // immutable borrow/slice!
+        if md == 1 || md == 3 || md == 4 { set_err(-117, ln, cl); return TY_I32; } // immutable borrow/slice or rebinding &mut [T]!
         if md == 2 {
             // Overwriting a live linear value through `&mut Lin` silently drops it!
             if is_partial == 0 && ty_ownership(ty_base(lt)) == 1 {
@@ -1088,6 +1051,77 @@ fn sema_check_writable_place_ex(tgt: i32, is_partial: i32) -> i32 {
     }
     set_err(-116, ln, cl);
     TY_I32
+}
+
+fn sema_place_root_var(nd: i32) -> i32 {
+    let mut cur: i32 = nd;
+    while cur >= 0 && (nd_kind[cur] == ND_FIELD || nd_kind[cur] == ND_REF) {
+        cur = nd_a[cur];
+    }
+    if cur >= 0 && nd_kind[cur] == ND_VAR { return sv_find(nd_a[cur]); }
+    -1
+}
+
+fn sema_expr_borrows_noncopy(nd: i32, depth: i32) -> i32 {
+    if nd < 0 || depth > 32 { return 0; }
+    let k: i32 = nd_kind[nd];
+    if k == ND_REF {
+        let rli: i32 = sema_place_root_var(nd_a[nd]);
+        if rli >= 0 && sv_own[rli] != 0 { return 1; }
+        return 0;
+    }
+    if k == ND_IF_EXPR {
+        if sema_expr_borrows_noncopy(nd_b[nd], depth + 1) != 0 { return 1; }
+        return sema_expr_borrows_noncopy(nd_c[nd], depth + 1);
+    }
+    if k == ND_BLOCK {
+        if nd_a[nd] >= 0 { return sema_expr_borrows_noncopy(nd_a[nd], depth + 1); }
+        return 0;
+    }
+    if k == ND_MATCH {
+        let ast: i32 = nd_c[nd];
+        let na: i32 = nd_d[nd];
+        let mut ai: i32 = 0;
+        while ai < na {
+            let arm: i32 = list_buf[ast + ai];
+            if sema_expr_borrows_noncopy(nd_d[arm] & BODY_MASK, depth + 1) != 0 { return 1; }
+            ai = ai + 1;
+        }
+        return 0;
+    }
+    0
+}
+
+fn sema_check_borrowed_refs_alive(nd: i32, ln: i32, cl: i32, depth: i32) {
+    if nd < 0 || depth > 32 || has_err() != 0 { return; }
+    let k: i32 = nd_kind[nd];
+    if k == ND_REF {
+        let rli: i32 = sema_place_root_var(nd_a[nd]);
+        if rli >= 0 && sv_own[rli] != 0 && sv_moved[rli] != 0 {
+            set_err(-119, ln, cl);
+        }
+        return;
+    }
+    if k == ND_IF_EXPR {
+        sema_check_borrowed_refs_alive(nd_b[nd], ln, cl, depth + 1);
+        sema_check_borrowed_refs_alive(nd_c[nd], ln, cl, depth + 1);
+        return;
+    }
+    if k == ND_BLOCK {
+        if nd_a[nd] >= 0 { sema_check_borrowed_refs_alive(nd_a[nd], ln, cl, depth + 1); }
+        return;
+    }
+    if k == ND_MATCH {
+        let ast: i32 = nd_c[nd];
+        let na: i32 = nd_d[nd];
+        let mut ai: i32 = 0;
+        while ai < na && has_err() == 0 {
+            let arm: i32 = list_buf[ast + ai];
+            sema_check_borrowed_refs_alive(nd_d[arm] & BODY_MASK, ln, cl, depth + 1);
+            ai = ai + 1;
+        }
+        return;
+    }
 }
 
 fn sema_check_writable_place(tgt: i32) -> i32 {
@@ -1416,8 +1450,8 @@ fn sema_check_expr(nd: i32, exp_ty: i32, borrow_only: i32) -> i32 {
             set_err(-118, ln, cl);
             return TY_I32;
         }
-        // Reject mismatched fixed-point tags (e.g. `fix16 + q15`)!
-        if ty_is_fixed(tl) != 0 && ty_is_fixed(tr) != 0 && tl != tr {
+        // Reject mismatched fixed-point/angle tags (e.g. `fix16 + q15`, `fix16 + bam16`)!
+        if ty_is_tagged(tl) != 0 && ty_is_tagged(tr) != 0 && tl != tr {
             set_err(-120, ln, cl);
             return TY_I32;
         }
@@ -1450,8 +1484,8 @@ fn sema_check_expr(nd: i32, exp_ty: i32, borrow_only: i32) -> i32 {
         }
         if op >= BIN_EQ { return TY_I32; }
         if l_is64 != 0 || r_is64 != 0 { return TY_I64; }
-        if ty_is_fixed(tl) != 0 { return tl; }
-        if ty_is_fixed(tr) != 0 { return tr; }
+        if ty_is_tagged(tl) != 0 { return tl; }
+        if ty_is_tagged(tr) != 0 { return tr; }
         return TY_I32;
     }
     if k == ND_INDEX {
@@ -1627,11 +1661,21 @@ fn sema_check_expr(nd: i32, exp_ty: i32, borrow_only: i32) -> i32 {
                 }
             } else if bk == BIK_MIN || bk == BIK_MAX {
                 if ty_is_scalar_int(t0) == 0 || ty_is_scalar_int(t1) == 0 { set_err(-118, ln, cl); return TY_I32; }
+                if ty_is_tagged(t0) != 0 && ty_is_tagged(t1) != 0 && t0 != t1 { set_err(-120, ln, cl); return TY_I32; }
             } else if bk == BIK_SELECT {
                 if ty_is_int32_like(t0) == 0 || ty_is_scalar_int(t1) == 0 || ty_is_scalar_int(t2) == 0 {
                     set_err(-118, ln, cl); return TY_I32;
                 }
-            } else if bk == BIK_CLAMP || bk == BIK_QMUL {
+                if ty_is_tagged(t1) != 0 && ty_is_tagged(t2) != 0 && t1 != t2 { set_err(-120, ln, cl); return TY_I32; }
+            } else if bk == BIK_CLAMP {
+                if ty_is_int32_like(t0) == 0 || ty_is_int32_like(t1) == 0 || ty_is_int32_like(t2) == 0 {
+                    set_err(-118, ln, cl); return TY_I32;
+                }
+                if (ty_is_tagged(t0) != 0 && ty_is_tagged(t1) != 0 && t0 != t1)
+                    || (ty_is_tagged(t0) != 0 && ty_is_tagged(t2) != 0 && t0 != t2)
+                    || (ty_is_tagged(t1) != 0 && ty_is_tagged(t2) != 0 && t1 != t2)
+                { set_err(-120, ln, cl); return TY_I32; }
+            } else if bk == BIK_QMUL {
                 if ty_is_int32_like(t0) == 0 || ty_is_int32_like(t1) == 0 || ty_is_int32_like(t2) == 0 {
                     set_err(-118, ln, cl); return TY_I32;
                 }
@@ -1695,8 +1739,24 @@ fn sema_check_expr(nd: i32, exp_ty: i32, borrow_only: i32) -> i32 {
             let r: i32 = bi_ret[bi];
             if r >= 0 { return r; }
             if r == -2 { return t0; }
-            if r == -3 { return if t0 == TY_I64 || t1 == TY_I64 { TY_I64 } else { t0 }; }
-            if r == -4 { return if t1 == TY_I64 || t2 == TY_I64 { TY_I64 } else { t1 }; }
+            if r == -3 {
+                if t0 == TY_I64 || t1 == TY_I64 { return TY_I64; }
+                if ty_is_tagged(t0) != 0 { return t0; }
+                if ty_is_tagged(t1) != 0 { return t1; }
+                return t0;
+            }
+            if r == -4 {
+                if t1 == TY_I64 || t2 == TY_I64 { return TY_I64; }
+                if ty_is_tagged(t1) != 0 { return t1; }
+                if ty_is_tagged(t2) != 0 { return t2; }
+                return t1;
+            }
+            if r == -5 {
+                if ty_is_tagged(t0) != 0 { return t0; }
+                if ty_is_tagged(t1) != 0 { return t1; }
+                if ty_is_tagged(t2) != 0 { return t2; }
+                return TY_I32;
+            }
             return TY_I32;
         }
         let cfi: i32 = find_fn(nd_a[nd]);
@@ -1706,18 +1766,14 @@ fn sema_check_expr(nd: i32, exp_ty: i32, borrow_only: i32) -> i32 {
         let ast: i32 = nd_c[nd];
         let alen: i32 = nd_d[nd];
         if alen != pl { set_err(-83, ln, cl); return TY_I32; }
-        // Calls to `@comptime fn` from runtime functions MUST pass compile-time constant args (never runtime/shadowed locals)!
-        let caller_is_ct: i32 = (fn_flags[sv_meta[2]] & 128) != 0;
-        let callee_is_ct: i32 = (fn_flags[cfi] & 128) != 0;
+        // Calls to `@comptime fn` from runtime functions are allowed with any
+        // arguments (INV-15): codegen folds constant-arg calls at compile time
+        // and emits a real runtime call otherwise, matching Stage 0 semantics.
         // Check argument types + `&mut` aliasing exclusivity across all argument pairs!
         let mut i: i32 = 0;
         while i < pl && has_err() == 0 {
             let pty: i32 = pm_ty[ps + i];
             let arg: i32 = list_buf[ast + i];
-            if callee_is_ct != 0 && caller_is_ct == 0 && sema_expr_is_comptime_const(arg) == 0 {
-                set_err(-118, nd_line[arg], nd_col[arg]);
-                return TY_I32;
-            }
             let at: i32 = sema_check_expr(arg, pty, 0);
             if has_err() != 0 { return TY_I32; }
             if types_compat(at, pty, nd_kind[arg] == ND_INT) == 0 {
@@ -1743,6 +1799,16 @@ fn sema_check_expr(nd: i32, exp_ty: i32, borrow_only: i32) -> i32 {
                     }
                     j = j + 1;
                 }
+            }
+            i = i + 1;
+        }
+        // Reject borrowing a Linear/Affine local by `&x`/`&mut x` (direct or inside if/match/block!) AND moving it in another argument of the same call!
+        i = 0;
+        while i < pl && has_err() == 0 {
+            let pmd2: i32 = ty_mod(pm_ty[ps + i]);
+            if pmd2 == 1 || pmd2 == 2 {
+                sema_check_borrowed_refs_alive(list_buf[ast + i], ln, cl, 0);
+                if has_err() != 0 { return TY_I32; }
             }
             i = i + 1;
         }
@@ -1812,9 +1878,7 @@ fn sema_check_expr(nd: i32, exp_ty: i32, borrow_only: i32) -> i32 {
         }
         if t_div != 0 && e_div == 0 { return e_ty; }
         if e_div != 0 && t_div == 0 { return t_ty; }
-        if t_ty == TY_I64 || e_ty == TY_I64 { return TY_I64; }
-        if t_ty != TY_VOID { return t_ty; }
-        return e_ty;
+        return ty_join_branch(t_ty, e_ty);
     }
     if k == ND_MATCH {
         let st: i32 = sema_check_expr(nd_a[nd], -1, 0);
@@ -1888,8 +1952,8 @@ fn sema_check_expr(nd: i32, exp_ty: i32, borrow_only: i32) -> i32 {
                 } else if arm_ty != res_ty && types_compat(arm_ty, res_ty, a_lit) == 0 && types_compat(res_ty, arm_ty, 0) == 0 {
                     set_err(-118, nd_line[arm], nd_col[arm]);
                     return TY_I32;
-                } else if arm_ty == TY_I64 {
-                    res_ty = TY_I64;
+                } else {
+                    res_ty = ty_join_branch(res_ty, arm_ty);
                 }
             }
             if sp < 16 && arm_div == 0 {
@@ -1956,6 +2020,13 @@ fn sema_check_stmt(st: i32) {
             set_err(-118, ln, cl);
             return;
         }
+        // Forbid binding a local reference (`&T`/`&mut T`) to any non-Copy value OR any field of a non-Copy value!
+        if (ty_mod(ty) == 1 || ty_mod(ty) == 2)
+            && (ty_ownership(ty_base(ty)) != 0 || sema_expr_borrows_noncopy(init_e, 0) != 0)
+        {
+            set_err(-119, ln, cl);
+            return;
+        }
         sv_push(sym, ty);
         return;
     }
@@ -1968,13 +2039,25 @@ fn sema_check_stmt(st: i32) {
             set_err(-118, ln, cl);
             return;
         }
-        // If assigning a fresh linear value into a previously-moved linear var, forbid doing so on an outer var inside a loop or short-circuit RHS!
-        if nd_kind[nd_a[st]] == ND_VAR {
-            let li: i32 = sv_find(nd_a[nd_a[st]]);
+        // Unwrap any `&mut` (`ND_REF`) wrapper around the LHS place!
+        let mut lhs_u: i32 = nd_a[st];
+        while lhs_u >= 0 && nd_kind[lhs_u] == ND_REF { lhs_u = nd_a[lhs_u]; }
+        // Re-check target after RHS:
+        //   1. Whole-var write (`x = rhs` or `(&mut x) = rhs`): reject RHS resurrecting Linear `x` before overwrite!
+        //   2. Field write (`x.f = rhs` or `(&mut x.f) = rhs`): reject RHS consuming Linear/Affine `x`!
+        if lhs_u >= 0 && nd_kind[lhs_u] == ND_VAR {
+            let li: i32 = sv_find(nd_a[lhs_u]);
             if li >= 0 && sv_own[li] != 0 && ty_mod(sv_ty[li]) == 0 {
+                if sv_own[li] == 1 && sv_moved[li] == 0 { set_err(-111, ln, cl); return; }
                 if sv_meta[3] > 0 && sv_scope[li] < sv_meta[3] { set_err(-119, ln, cl); return; }
                 if sv_meta[4] > 0 && sv_scope[li] < sv_meta[4] { set_err(-119, ln, cl); return; }
                 sv_moved[li] = 0;
+            }
+        } else if lhs_u >= 0 && nd_kind[lhs_u] == ND_FIELD {
+            let fli: i32 = sema_place_root_var(lhs_u);
+            if fli >= 0 && sv_own[fli] != 0 && sv_moved[fli] != 0 {
+                set_err(-119, ln, cl);
+                return;
             }
         }
         return;
@@ -1989,6 +2072,11 @@ fn sema_check_stmt(st: i32) {
         let allow_v128_splat: i32 = pt == TY_V128 && rop == 3 && ty_is_int32_like(rt) != 0;
         if allow_v128_splat == 0 && types_compat(rt, pt, nd_kind[nd_c[st]] == ND_INT) == 0 {
             set_err(-118, ln, cl);
+            return;
+        }
+        let rli: i32 = sema_place_root_var(nd_b[st]);
+        if rli >= 0 && sv_own[rli] != 0 && sv_moved[rli] != 0 {
+            set_err(-119, ln, cl);
             return;
         }
         return;
@@ -2007,18 +2095,16 @@ fn sema_check_stmt(st: i32) {
         return;
     }
     if k == ND_SWAP {
-        // Reject swapping any already-moved affine/linear local (reads both places!)
-        if nd_kind[nd_a[st]] == ND_VAR {
-            let lia: i32 = sv_find(nd_a[nd_a[st]]);
-            if lia >= 0 && sv_own[lia] != 0 && sv_moved[lia] != 0 { set_err(-119, ln, cl); return; }
-        }
-        if nd_kind[nd_b[st]] == ND_VAR {
-            let lib: i32 = sv_find(nd_a[nd_b[st]]);
-            if lib >= 0 && sv_own[lib] != 0 && sv_moved[lib] != 0 { set_err(-119, ln, cl); return; }
-        }
+        // Reject swapping any already-moved affine/linear local (including through `ND_FIELD` or `&mut` `ND_REF`!)
+        let lia: i32 = sema_place_root_var(nd_a[st]);
+        if lia >= 0 && sv_own[lia] != 0 && sv_moved[lia] != 0 { set_err(-119, ln, cl); return; }
+        let lib: i32 = sema_place_root_var(nd_b[st]);
+        if lib >= 0 && sv_own[lib] != 0 && sv_moved[lib] != 0 { set_err(-119, ln, cl); return; }
         let ta: i32 = sema_check_writable_place(nd_a[st]);
         let tb: i32 = sema_check_writable_place(nd_b[st]);
         if has_err() != 0 { return; }
+        // Re-check `nd_a[st]` after evaluating `nd_b[st]` (prevents `swap(t.v, arr[take(t)])` and `swap(&mut t.v, arr[take(t)])`!)
+        if lia >= 0 && sv_own[lia] != 0 && sv_moved[lia] != 0 { set_err(-119, ln, cl); return; }
         if ta != tb { set_err(-118, ln, cl); return; }
         return;
     }
@@ -2277,6 +2363,11 @@ fn sema_check_program() {
             }
             let rty: i32 = fn_ret_ty[fi];
             let body: i32 = fn_body[fi];
+            // Forbid returning references or slices (prevents dangling stack pointers and broken slice ABI!)
+            if ty_mod(rty) != 0 {
+                set_err(-115, nd_line[body], nd_col[body]);
+                return;
+            }
             let bt: i32 = sema_check_block(body, rty);
             if has_err() != 0 { return; }
             if rty != TY_VOID {

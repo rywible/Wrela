@@ -149,7 +149,11 @@ impl<'a> LowerFnCtx<'a> {
             Expr::Bin(op, a, b) => match op {
                 BinOp::Eq | BinOp::Ne | BinOp::LtS | BinOp::LeS | BinOp::GtS | BinOp::GeS
                 | BinOp::LogAnd | BinOp::LogOr => Ok(Ty::I32),
-                BinOp::Shl | BinOp::ShrS | BinOp::ShrU => self.infer_ty_overlay(a, hint, ov),
+                BinOp::Shl | BinOp::ShrS | BinOp::ShrU => {
+                    let ta = self.infer_ty_overlay(a, hint, ov)?;
+                    let _tb = self.infer_ty_overlay(b, Some(ta), ov)?;
+                    Ok(ta)
+                }
                 _ => {
                     let ta = self.infer_ty_overlay(a, hint, ov)?;
                     let tb = self.infer_ty_overlay(b, Some(ta), ov)?;
@@ -318,6 +322,29 @@ impl<'a> LowerFnCtx<'a> {
         Ok(())
     }
 
+    fn coerce_i32_to_want(&mut self, d: ValId, want: Ty, ops: &mut Vec<IrOp>) -> ValId {
+        if want == Ty::I64 && self.f.vals[d.0 as usize] == Ty::I32 {
+            let w = self.f.fresh_val(Ty::I64);
+            ops.push(IrOp::Unary(w, UnOp::I64ExtendI32S, d));
+            w
+        } else {
+            d
+        }
+    }
+
+    /// Lowers `expr` to `target` without prematurely widening a 32-bit subexpression into 64-bit arithmetic!
+    fn lower_as_ty(&mut self, expr: &Expr, target: Ty, ops: &mut Vec<IrOp>) -> Result<ValId, String> {
+        if target == Ty::I64 && !matches!(expr, Expr::Int(_)) {
+            let inf = self.infer_ty(expr, None)?;
+            if inf == Ty::I32 {
+                let raw = self.lower_expr(expr, Ty::I32, ops)?.unwrap();
+                return Ok(self.coerce_i32_to_want(raw, Ty::I64, ops));
+            }
+        }
+        let v = self.lower_expr(expr, target, ops)?.unwrap();
+        Ok(self.coerce_i32_to_want(v, target, ops))
+    }
+
     fn lower_expr(&mut self, e: &Expr, want: Ty, ops: &mut Vec<IrOp>) -> Result<Option<ValId>, String> {
         match e {
             Expr::Int(v) => {
@@ -367,7 +394,7 @@ impl<'a> LowerFnCtx<'a> {
                     then_blk: IrBlock { ops: t_ops, result: Some(tb_ne) },
                     else_blk: IrBlock { ops: vec![IrOp::ConstI32(ez, 0)], result: Some(ez) },
                 });
-                Ok(Some(d))
+                Ok(Some(self.coerce_i32_to_want(d, want, ops)))
             }
             Expr::Bin(BinOp::LogOr, a, b) => {
                 let va = self.lower_expr(a, Ty::I32, ops)?.unwrap();
@@ -385,7 +412,7 @@ impl<'a> LowerFnCtx<'a> {
                     then_blk: IrBlock { ops: vec![IrOp::ConstI32(t1, 1)], result: Some(t1) },
                     else_blk: IrBlock { ops: e_ops, result: Some(eb_ne) },
                 });
-                Ok(Some(d))
+                Ok(Some(self.coerce_i32_to_want(d, want, ops)))
             }
             Expr::Bin(op, a, b) => {
                 let is_cmp = matches!(
@@ -400,7 +427,27 @@ impl<'a> LowerFnCtx<'a> {
                     want
                 };
                 let va = self.lower_expr(a, op_ty, ops)?.unwrap();
-                let vb = self.lower_expr(b, op_ty, ops)?.unwrap();
+                let is_shift = matches!(op, BinOp::Shl | BinOp::ShrS | BinOp::ShrU);
+                let vb = if is_shift && op_ty == Ty::I64 {
+                    let tb = self.infer_ty(b, None)?;
+                    if tb != Ty::I64 && !matches!(b.as_ref(), Expr::Int(_)) {
+                        let raw_b = self.lower_expr(b, Ty::I32, ops)?.unwrap();
+                        let ext = self.f.fresh_val(Ty::I64);
+                        ops.push(IrOp::Unary(ext, UnOp::I64ExtendI32S, raw_b));
+                        ext
+                    } else {
+                        let raw_b = self.lower_expr(b, Ty::I64, ops)?.unwrap();
+                        if self.f.vals[raw_b.0 as usize] == Ty::I32 {
+                            let ext = self.f.fresh_val(Ty::I64);
+                            ops.push(IrOp::Unary(ext, UnOp::I64ExtendI32S, raw_b));
+                            ext
+                        } else {
+                            raw_b
+                        }
+                    }
+                } else {
+                    self.lower_expr(b, op_ty, ops)?.unwrap()
+                };
                 let ibop = match op {
                     BinOp::Add => IrBinOp::Add,
                     BinOp::Sub => IrBinOp::Sub,
@@ -422,7 +469,7 @@ impl<'a> LowerFnCtx<'a> {
                 let res_ty = if is_cmp { Ty::I32 } else { op_ty };
                 let d = self.f.fresh_val(res_ty);
                 ops.push(IrOp::Binary(d, ibop, va, vb));
-                Ok(Some(d))
+                Ok(Some(if is_cmp { self.coerce_i32_to_want(d, want, ops) } else { d }))
             }
             Expr::IfExpr { cond, then_blk, else_blk } => {
                 let cv = self.lower_expr(cond, Ty::I32, ops)?.unwrap();
@@ -470,13 +517,37 @@ impl<'a> LowerFnCtx<'a> {
                 return Ok(Some(d));
             }
             "i32" => {
-                let v = self.lower_expr(&args[0], Ty::I64, ops)?.unwrap();
-                let d = self.f.fresh_val(Ty::I32);
-                ops.push(IrOp::Unary(d, UnOp::I32WrapI64, v));
-                return Ok(Some(d));
+                let aty = self.infer_ty(&args[0], Some(Ty::I32))?;
+                let d_i32 = match aty {
+                    Ty::I32 => self
+                        .lower_expr(&args[0], Ty::I32, ops)?
+                        .ok_or_else(|| "i32(...) argument cannot be void".to_string())?,
+                    Ty::I64 => {
+                        let v = self
+                            .lower_expr(&args[0], Ty::I64, ops)?
+                            .ok_or_else(|| "i32(...) argument cannot be void".to_string())?;
+                        let d = self.f.fresh_val(Ty::I32);
+                        ops.push(IrOp::Unary(d, UnOp::I32WrapI64, v));
+                        d
+                    }
+                    other => {
+                        return Err(format!("i32(...) expects scalar i32 or i64 argument, got {other:?}"));
+                    }
+                };
+                if want == Ty::I64 {
+                    let ext = self.f.fresh_val(Ty::I64);
+                    ops.push(IrOp::Unary(ext, UnOp::I64ExtendI32S, d_i32));
+                    return Ok(Some(ext));
+                }
+                return Ok(Some(d_i32));
             }
             "clz" | "ctz" | "popcnt" | "abs" => {
-                let ty = if want == Ty::I64 { Ty::I64 } else { self.infer_ty(&args[0], Some(want))? };
+                let inf0 = self.infer_ty(&args[0], None)?;
+                let ty = if inf0 == Ty::I64 || (matches!(args[0], Expr::Int(_)) && want == Ty::I64) {
+                    Ty::I64
+                } else {
+                    Ty::I32
+                };
                 let v = self.lower_expr(&args[0], ty, ops)?.unwrap();
                 let d = self.f.fresh_val(ty);
                 let u = match nm {
@@ -487,22 +558,27 @@ impl<'a> LowerFnCtx<'a> {
                     _ => unreachable!(),
                 };
                 ops.push(IrOp::Unary(d, u, v));
-                return Ok(Some(d));
+                return Ok(Some(self.coerce_i32_to_want(d, want, ops)));
             }
             "rotl" | "rotr" => {
-                let ty = if want == Ty::I64 { Ty::I64 } else { self.infer_ty(&args[0], Some(want))? };
+                let inf0 = self.infer_ty(&args[0], None)?;
+                let ty = if inf0 == Ty::I64 || (matches!(args[0], Expr::Int(_)) && want == Ty::I64) {
+                    Ty::I64
+                } else {
+                    Ty::I32
+                };
                 let a = self.lower_expr(&args[0], ty, ops)?.unwrap();
-                let b = self.lower_expr(&args[1], ty, ops)?.unwrap();
+                let b = self.lower_as_ty(&args[1], ty, ops)?;
                 let d = self.f.fresh_val(ty);
                 ops.push(IrOp::Binary(d, if nm == "rotl" { IrBinOp::Rotl } else { IrBinOp::Rotr }, a, b));
-                return Ok(Some(d));
+                return Ok(Some(self.coerce_i32_to_want(d, want, ops)));
             }
             "min" | "max" => {
-                let ta = self.infer_ty(&args[0], Some(want))?;
-                let tb = self.infer_ty(&args[1], Some(ta))?;
+                let ta = self.infer_ty(&args[0], None)?;
+                let tb = self.infer_ty(&args[1], None)?;
                 let ty = if ta == Ty::I64 || tb == Ty::I64 || want == Ty::I64 { Ty::I64 } else { Ty::I32 };
-                let a = self.lower_expr(&args[0], ty, ops)?.unwrap();
-                let b = self.lower_expr(&args[1], ty, ops)?.unwrap();
+                let a = self.lower_as_ty(&args[0], ty, ops)?;
+                let b = self.lower_as_ty(&args[1], ty, ops)?;
                 let d = self.f.fresh_val(ty);
                 ops.push(IrOp::Binary(d, if nm == "min" { IrBinOp::MinS } else { IrBinOp::MaxS }, a, b));
                 return Ok(Some(d));
@@ -512,7 +588,7 @@ impl<'a> LowerFnCtx<'a> {
                 let b = self.lower_expr(&args[1], Ty::I32, ops)?.unwrap();
                 let d = self.f.fresh_val(Ty::I32);
                 ops.push(IrOp::Binary(d, if nm == "sat_add" { IrBinOp::SatAdd } else { IrBinOp::SatSub }, a, b));
-                return Ok(Some(d));
+                return Ok(Some(self.coerce_i32_to_want(d, want, ops)));
             }
             "clamp" => {
                 let x = self.lower_expr(&args[0], Ty::I32, ops)?.unwrap();
@@ -520,7 +596,7 @@ impl<'a> LowerFnCtx<'a> {
                 let hi = self.lower_expr(&args[2], Ty::I32, ops)?.unwrap();
                 let d = self.f.fresh_val(Ty::I32);
                 ops.push(IrOp::Clamp { dst: d, x, lo, hi });
-                return Ok(Some(d));
+                return Ok(Some(self.coerce_i32_to_want(d, want, ops)));
             }
             "qmul" => {
                 let Expr::Int(sh) = args[2] else { return Err("qmul shift must be constant".into()); };
@@ -531,15 +607,15 @@ impl<'a> LowerFnCtx<'a> {
                 let b = self.lower_expr(&args[1], Ty::I32, ops)?.ok_or("qmul arg 1 is void")?;
                 let d = self.f.fresh_val(Ty::I32);
                 ops.push(IrOp::QMul { dst: d, a, b, frac_bits: sh as u8 });
-                return Ok(Some(d));
+                return Ok(Some(self.coerce_i32_to_want(d, want, ops)));
             }
             "select" => {
-                let ta = self.infer_ty(&args[1], Some(want))?;
-                let tb = self.infer_ty(&args[2], Some(ta))?;
+                let ta = self.infer_ty(&args[1], None)?;
+                let tb = self.infer_ty(&args[2], None)?;
                 let ty = if ta == Ty::I64 || tb == Ty::I64 || want == Ty::I64 { Ty::I64 } else { Ty::I32 };
                 let c = self.lower_expr(&args[0], Ty::I32, ops)?.unwrap();
-                let t = self.lower_expr(&args[1], ty, ops)?.unwrap();
-                let f = self.lower_expr(&args[2], ty, ops)?.unwrap();
+                let t = self.lower_as_ty(&args[1], ty, ops)?;
+                let f = self.lower_as_ty(&args[2], ty, ops)?;
                 let d = self.f.fresh_val(ty);
                 ops.push(IrOp::Select { dst: d, cond: c, t_val: t, f_val: f });
                 return Ok(Some(d));
@@ -561,10 +637,10 @@ impl<'a> LowerFnCtx<'a> {
             }
             "lt_u" | "le_u" | "gt_u" | "ge_u" => {
                 let ta = self.infer_ty(&args[0], None)?;
-                let tb = self.infer_ty(&args[1], Some(ta))?;
+                let tb = self.infer_ty(&args[1], None)?;
                 let ty = if ta == Ty::I64 || tb == Ty::I64 { Ty::I64 } else { Ty::I32 };
-                let a = self.lower_expr(&args[0], ty, ops)?.unwrap();
-                let b = self.lower_expr(&args[1], ty, ops)?.unwrap();
+                let a = self.lower_as_ty(&args[0], ty, ops)?;
+                let b = self.lower_as_ty(&args[1], ty, ops)?;
                 let d = self.f.fresh_val(Ty::I32);
                 let bop = match nm {
                     "lt_u" => IrBinOp::LtU,
@@ -574,7 +650,7 @@ impl<'a> LowerFnCtx<'a> {
                     _ => unreachable!(),
                 };
                 ops.push(IrOp::Binary(d, bop, a, b));
-                return Ok(Some(d));
+                return Ok(Some(self.coerce_i32_to_want(d, want, ops)));
             }
             "load8u" | "load16u" | "load32" | "load64" | "v128_load" | "v128_load32_splat" | "v128_load64_splat" => {
                 let kind = match nm {
@@ -591,7 +667,7 @@ impl<'a> LowerFnCtx<'a> {
                 let addr = self.lower_expr(&args[0], Ty::I32, ops)?.unwrap();
                 let d = self.f.fresh_val(kind.val_ty());
                 ops.push(IrOp::Load { dst: d, buf, kind, addr, offset: 0 });
-                return Ok(Some(d));
+                return Ok(Some(self.coerce_i32_to_want(d, want, ops)));
             }
             "store8" | "store16" | "store32" | "store64" | "v128_store" => {
                 let kind = match nm {
@@ -604,7 +680,7 @@ impl<'a> LowerFnCtx<'a> {
                 };
                 let buf = self.resolve_buf_id(&args[0]);
                 let addr = self.lower_expr(&args[0], Ty::I32, ops)?.unwrap();
-                let val = self.lower_expr(&args[1], kind.val_ty(), ops)?.unwrap();
+                let val = self.lower_as_ty(&args[1], kind.val_ty(), ops)?;
                 ops.push(IrOp::Store { buf, kind, addr, offset: 0, val });
                 return Ok(None);
             }
@@ -650,10 +726,10 @@ impl<'a> LowerFnCtx<'a> {
                 return Ok(Some(cur));
             }
             "i64x2_make" => {
-                let a0 = self.lower_expr(&args[0], Ty::I64, ops)?.unwrap();
+                let a0 = self.lower_as_ty(&args[0], Ty::I64, ops)?;
                 let v0 = self.f.fresh_val(Ty::V128);
                 ops.push(IrOp::Unary(v0, UnOp::I64x2Splat, a0));
-                let a1 = self.lower_expr(&args[1], Ty::I64, ops)?.unwrap();
+                let a1 = self.lower_as_ty(&args[1], Ty::I64, ops)?;
                 let d = self.f.fresh_val(Ty::V128);
                 ops.push(IrOp::SimdLane { dst: d, op: LaneOp::I64x2Replace, vec: v0, lane: 1, val: Some(a1) });
                 return Ok(Some(d));
@@ -683,10 +759,10 @@ impl<'a> LowerFnCtx<'a> {
             "i64x2_splat" => Some((UnOp::I64x2Splat, Ty::I64, Ty::V128)),
             _ => None,
         } {
-            let v = self.lower_expr(&args[0], arg_ty, ops)?.unwrap();
+            let v = self.lower_as_ty(&args[0], arg_ty, ops)?;
             let d = self.f.fresh_val(ret_ty);
             ops.push(IrOp::Unary(d, uop, v));
-            return Ok(Some(d));
+            return Ok(Some(self.coerce_i32_to_want(d, want, ops)));
         }
 
         // Lane extract/replace SIMD builtins
@@ -713,7 +789,7 @@ impl<'a> LowerFnCtx<'a> {
             };
             let d = self.f.fresh_val(ret_ty);
             ops.push(IrOp::SimdLane { dst: d, op: lop, vec, lane: lane as u8, val });
-            return Ok(Some(d));
+            return Ok(Some(self.coerce_i32_to_want(d, want, ops)));
         }
 
         // Binary SIMD builtins
@@ -792,6 +868,6 @@ impl<'a> LowerFnCtx<'a> {
         }
         let dst = if ret_ty == Ty::Void { None } else { Some(self.f.fresh_val(ret_ty)) };
         ops.push(IrOp::Call { dst, callee, args: arg_vals });
-        Ok(dst)
+        Ok(dst.map(|d| self.coerce_i32_to_want(d, want, ops)))
     }
 }

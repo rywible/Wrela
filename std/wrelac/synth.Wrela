@@ -1062,7 +1062,7 @@ fn register_synthesized_funcs() {
             let dety: i32 = buf_elem_ty[dbi];
             if hi_c > bdim_val[buf_dstart[dbi]]
                 || (dety != TY_U8 && dety != TY_U16 && dety != TY_I32 && dety != TY_I64
-                    && dety != TY_FIX16 && dety != TY_Q15 && dety != TY_Q12)
+                    && dety != TY_FIX16 && dety != TY_Q15 && dety != TY_Q12 && dety != TY_BAM16)
             { set_err(-98, 0, 0); return; }
             let rad: i32 = inc_val_st[1];
             let nw: i32 = (hi_c + 127) >>> 7;

@@ -1,0 +1,82 @@
+// std/wrelac/typerules.Wrela — Canonical typing rules for the .Wrela compiler.
+//
+// This file is the single source of truth for type compatibility and branch
+// joins in the compiler encoding (base type in low 16 bits, modifier in
+// bits 16..18; see arenas.Wrela). sema.Wrela includes it via `use`.
+//
+// The spec oracle (std/wrela_spec/main.Wrela) mirrors these rules in its own
+// encoding (base in low 8 bits, modifier in bits 8..11) in `ty_compat_lit`
+// and `ty_join_branch`. Keep the two in sync: the DST 5-way differential
+// slice compares spec_check_rules against Stage 0/2 acceptance on every
+// generated program, so any drift shows up as a slice failure.
+//
+// Rules:
+//   1. Identical types are compatible.
+//   2. A void target accepts only void.
+//   3. An integer literal may widen to any scalar integer type (i32-like or
+//      i64); a non-literal i64 never narrows to i32 implicitly.
+//   4. &mut T coerces to &T and &mut [T] to &[T] (same base); no other
+//      modifier mismatch is compatible.
+//   5. Distinct fixed-point/angle tags (fix16/q15/q12/bam16) never mix.
+//   6. i32/u8/u16 mix freely (all are i32 in registers).
+//   Branch join: modifier join never escalates & to &mut; i64 dominates;
+//   a tagged type dominates an untagged one; void yields to the other arm.
+
+fn ty_is_fixed(t: i32) -> i32 {
+    ty_mod(t) == 0 && (t == TY_FIX16 || t == TY_Q15 || t == TY_Q12)
+}
+
+fn ty_is_tagged(t: i32) -> i32 {
+    ty_mod(t) == 0 && (t == TY_FIX16 || t == TY_Q15 || t == TY_Q12 || t == TY_BAM16)
+}
+
+fn ty_is_int32_like(t: i32) -> i32 {
+    ty_mod(t) == 0 && (t == TY_I32 || t == TY_U8 || t == TY_U16 || t == TY_FIX16 || t == TY_Q15 || t == TY_Q12 || t == TY_BAM16)
+}
+
+fn ty_join_branch(a: i32, b: i32) -> i32 {
+    let am: i32 = ty_mod(a);
+    let bm: i32 = ty_mod(b);
+    if am != bm {
+        // Joining &mut T with &T yields immutable &T (NEVER escalate & to &mut!)
+        if (am == 2 && bm == 1) || (am == 1 && bm == 2) { return TY_MOD_REF | ty_base(a); }
+        if (am == 4 && bm == 3) || (am == 3 && bm == 4) { return TY_MOD_SLICE | ty_base(a); }
+    }
+    if a == TY_I64 || b == TY_I64 { return TY_I64; }
+    if ty_is_tagged(a) != 0 { return a; }
+    if ty_is_tagged(b) != 0 { return b; }
+    if a != TY_VOID { return a; }
+    b
+}
+
+fn ty_is_scalar_int(t: i32) -> i32 {
+    ty_is_int32_like(t) != 0 || t == TY_I64
+}
+
+fn types_compat(got: i32, want: i32, is_lit_int: i32) -> i32 {
+    if got == want { return 1; }
+    if want == TY_VOID { return got == TY_VOID; }
+    if is_lit_int != 0 && got != TY_I64 && (ty_is_int32_like(want) != 0 || want == TY_I64) { return 1; }
+    let gm: i32 = ty_mod(got);
+    let wm: i32 = ty_mod(want);
+    if gm != wm {
+        // Allow &mut T -> &T and &mut [T] -> &[T] coercion (immutable borrow from mut)
+        if gm == 2 && wm == 1 && ty_base(got) == ty_base(want) { return 1; }
+        if gm == 4 && wm == 3 && ty_base(got) == ty_base(want) { return 1; }
+        return 0;
+    }
+    if gm != 0 {
+        // Exact element type match for refs & slices
+        return ty_base(got) == ty_base(want);
+    }
+    // Both value types: reject mismatched fixed-point/angle tags!
+    if ty_is_tagged(got) != 0 && ty_is_tagged(want) != 0 {
+        return got == want;
+    }
+    // Allow u8/u16 <-> i32 widening/narrowing (Wrela represents u8/u16 as i32 in registers)
+    if (got == TY_I32 || got == TY_U8 || got == TY_U16) && (want == TY_I32 || want == TY_U8 || want == TY_U16) {
+        return 1;
+    }
+    // Reject implicit i64 <-> i32, v128 <-> scalar, StructA <-> StructB, fix16 <-> i32!
+    0
+}

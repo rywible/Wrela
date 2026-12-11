@@ -356,6 +356,7 @@ const TY_V128: i32 = 5;
 const TY_FIX16: i32 = 6;
 const TY_Q15: i32 = 7;
 const TY_Q12: i32 = 8;
+const TY_BAM16: i32 = 9;
 const TY_STRUCT_BASE: i32 = 1000;
 const TY_ENUM_BASE: i32 = 2000;
 const TY_NAMED_BASE: i32 = 4000;

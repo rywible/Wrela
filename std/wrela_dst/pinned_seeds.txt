@@ -1,0 +1,9 @@
+# Permanent list of pinned u64 DST seeds (hex or decimal, one per line)
+# Every bug ever found by DST gets its exact failing seed appended here permanently.
+# Also covers distinct regression workloads (Core, OOB, Law, Adversarial, Warmup):
+0x5EED000000000001
+0x5EED00000000002A
+0xDEADBEEF00000007
+0x5EED0000000F42A2
+0x5EEDCAFE0000000E
+0x5EEDCAFE0000001C

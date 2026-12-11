@@ -583,8 +583,8 @@ fn infer_expr_ty(nd: i32) -> i32 {
         if op == BIN_SHL || op == BIN_SHRS || op == BIN_SHRU { return ta; }
         let tb: i32 = deref_ty(infer_expr_ty(nd_c[nd]));
         if ta == TY_I64 || tb == TY_I64 { return TY_I64; }
-        if ty_is_fixed(ta) != 0 { return ta; }
-        if ty_is_fixed(tb) != 0 { return tb; }
+        if ty_is_tagged(ta) != 0 { return ta; }
+        if ty_is_tagged(tb) != 0 { return tb; }
         return ta;
     }
     if k == ND_STRUCT_LIT {
@@ -698,13 +698,26 @@ fn infer_expr_ty(nd: i32) -> i32 {
                 let t0: i32 = deref_ty(infer_expr_ty(list_buf[ast]));
                 let t1: i32 = deref_ty(infer_expr_ty(list_buf[ast + 1]));
                 if t0 == TY_I64 || t1 == TY_I64 { return TY_I64; }
+                if ty_is_tagged(t0) != 0 { return t0; }
+                if ty_is_tagged(t1) != 0 { return t1; }
                 return t0;
             }
             if r == -4 {
                 let t1: i32 = deref_ty(infer_expr_ty(list_buf[ast + 1]));
                 let t2: i32 = deref_ty(infer_expr_ty(list_buf[ast + 2]));
                 if t1 == TY_I64 || t2 == TY_I64 { return TY_I64; }
+                if ty_is_tagged(t1) != 0 { return t1; }
+                if ty_is_tagged(t2) != 0 { return t2; }
                 return t1;
+            }
+            if r == -5 {
+                let t0: i32 = deref_ty(infer_expr_ty(list_buf[ast]));
+                let t1: i32 = deref_ty(infer_expr_ty(list_buf[ast + 1]));
+                let t2: i32 = deref_ty(infer_expr_ty(list_buf[ast + 2]));
+                if ty_is_tagged(t0) != 0 { return t0; }
+                if ty_is_tagged(t1) != 0 { return t1; }
+                if ty_is_tagged(t2) != 0 { return t2; }
+                return TY_I32;
             }
             return TY_I32;
         }
@@ -718,6 +731,8 @@ fn infer_expr_ty(nd: i32) -> i32 {
         let tt: i32 = if tb >= 0 && nd_a[tb] >= 0 { infer_expr_ty(tb) } else { TY_VOID };
         let et: i32 = if eb >= 0 && nd_a[eb] >= 0 { infer_expr_ty(eb) } else { TY_VOID };
         if tt == TY_I64 || et == TY_I64 { return TY_I64; }
+        if ty_is_tagged(tt) != 0 { return tt; }
+        if ty_is_tagged(et) != 0 { return et; }
         if tt != TY_VOID { return tt; }
         return et;
     }
@@ -755,7 +770,8 @@ fn infer_expr_ty(nd: i32) -> i32 {
                 let at: i32 = infer_expr_ty(blk);
                 cg_state[7] = saved_lc;
                 if at == TY_I64 { return TY_I64; }
-                if res == TY_VOID { res = at; }
+                if ty_is_tagged(at) != 0 { res = at; }
+                else if res == TY_VOID { res = at; }
             }
             i = i + 1;
         }
@@ -1621,10 +1637,14 @@ fn emit_builtin_call(bi: i32, nd: i32) {
         return;
     }
     if bk == BIK_V128_SELECT {
-        // Wrela API: `v128_select(mask, t_val, f_val)` -> WASM `v128.bitselect(t_val, f_val, mask)`!
+        // Wrela API: `v128_select(mask, t_val, f_val)` -> evaluate left-to-right (mask, t_val, f_val)
+        // before emitting WASM `v128.bitselect(t_val, f_val, mask)`!
+        let ml: i32 = alloc_extra_local(123); // v128
+        emit_expr(list_buf[ast], TY_V128);
+        eb_lset(ml);
         emit_expr(list_buf[ast + 1], TY_V128);
         emit_expr(list_buf[ast + 2], TY_V128);
-        emit_expr(list_buf[ast], TY_V128);
+        eb_lget(ml);
         eb_simd(82); // v128.bitselect
         return;
     }
@@ -1716,11 +1736,16 @@ fn emit_builtin_call(bi: i32, nd: i32) {
         return;
     }
     if bk == BIK_SELECT {
+        let a0: i32 = list_buf[ast];
         let a1: i32 = list_buf[ast + 1];
         let a2: i32 = list_buf[ast + 2];
         let t1: i32 = deref_ty(infer_expr_ty(a1));
         let t2: i32 = deref_ty(infer_expr_ty(a2));
         let is64: i32 = if t1 == TY_I64 || t2 == TY_I64 { 1 } else { 0 };
+        // Evaluate arguments strictly left-to-right: `cond`, then `t`, then `f` (matching Stage 0 and spec_oracle!)
+        let lcond: i32 = alloc_extra_local(127);
+        emit_expr(a0, TY_I32);
+        eb_lset(lcond);
         if is64 != 0 {
             if t1 != TY_I64 && nd_kind[a1] != ND_INT { emit_expr(a1, TY_I32); emit_b(172); } else { emit_expr(a1, TY_I64); }
             if t2 != TY_I64 && nd_kind[a2] != ND_INT { emit_expr(a2, TY_I32); emit_b(172); } else { emit_expr(a2, TY_I64); }
@@ -1728,7 +1753,7 @@ fn emit_builtin_call(bi: i32, nd: i32) {
             emit_expr(a1, t1);
             emit_expr(a2, t1);
         }
-        emit_expr(list_buf[ast], TY_I32);
+        eb_lget(lcond);
         emit_b(27); // select
         return;
     }
@@ -2310,11 +2335,21 @@ fn emit_expr(nd: i32, exp_ty: i32) {
         }
         let mut fi: i32 = find_fn(nd_a[nd]);
         if fi < 0 { set_err(-80, nd_line[nd], nd_col[nd]); return; }
-        // Fold `@comptime fn` calls at compile time via comptime AST interpreter!
+        // Fold `@comptime fn` calls with all-constant args at compile time via the
+        // comptime AST interpreter! Dynamic-arg calls fall through to a real call
+        // (comptime fns now have wasm bodies; INV-15, matching Stage 0).
         if (fn_flags[fi] & 128) != 0 {
-            let cv: i64 = run_comptime_expr(nd);
-            if exp_ty == TY_I64 { eb_const64(cv); } else { eb_const32(i32(cv)); }
-            return;
+            let mut all_const: i32 = 1;
+            let mut ai: i32 = 0;
+            while ai < nd_d[nd] {
+                if sema_expr_is_comptime_const(list_buf[nd_c[nd] + ai]) == 0 { all_const = 0; }
+                ai = ai + 1;
+            }
+            if all_const != 0 {
+                let cv: i64 = run_comptime_expr(nd);
+                if exp_ty == TY_I64 { eb_const64(cv); } else { eb_const32(i32(cv)); }
+                return;
+            }
         }
         // Inside `@reversible_step` forward logger (`cg_state[12] != 0`), redirect state/indirect-mutating helpers to `<callee>__revh`!
         let mut is_rev_helper_call: i32 = 0;
@@ -2549,8 +2584,22 @@ fn emit_stmt(st: i32) {
             let li: i32 = find_local(nd_a[tgt]);
             if li >= 0 && loc_foff[li] < 0 && ty_mod(loc_ty[li]) == 0 {
                 let lt: i32 = loc_ty[li];
+                let rty: i32 = deref_ty(infer_expr_ty(rhs));
+                if rop == 3 && ty_is_fixed(lt) != 0 && rty == lt {
+                    let sh: i32 = if lt == TY_FIX16 { 16 } else if lt == TY_Q15 { 15 } else { 12 };
+                    eb_lget(loc_idx[li]);
+                    emit_b(172); // i64.extend_i32_s
+                    emit_expr(rhs, lt);
+                    emit_b(172); // i64.extend_i32_s
+                    emit_b(126); // i64.mul
+                    eb_const64(i64(sh));
+                    emit_b(135); // i64.shr_s
+                    emit_b(167); // i32.wrap_i64
+                    eb_lset(loc_idx[li]);
+                    return;
+                }
                 eb_lget(loc_idx[li]);
-                if rop == 3 && ty_base(lt) == TY_V128 && deref_ty(infer_expr_ty(rhs)) != TY_V128 {
+                if rop == 3 && ty_base(lt) == TY_V128 && rty != TY_V128 {
                     emit_expr(rhs, TY_I32);
                     eb_simd(17); // i32x4.splat
                 } else {
@@ -2573,9 +2622,24 @@ fn emit_stmt(st: i32) {
         if cg_state[12] != 0 && place_is_state_mem(tgt) != 0 {
             emit_rev_log_state_store(al, pty);
         }
+        let rty2: i32 = deref_ty(infer_expr_ty(rhs));
+        if rop == 3 && ty_is_fixed(pty) != 0 && rty2 == pty {
+            let sh2: i32 = if pty == TY_FIX16 { 16 } else if pty == TY_Q15 { 15 } else { 12 };
+            eb_lget(al);
+            emit_mem_load(pty, moff);
+            emit_b(172); // i64.extend_i32_s
+            emit_expr(rhs, pty);
+            emit_b(172); // i64.extend_i32_s
+            emit_b(126); // i64.mul
+            eb_const64(i64(sh2));
+            emit_b(135); // i64.shr_s
+            emit_b(167); // i32.wrap_i64
+            emit_mem_store(pty, moff);
+            return;
+        }
         eb_lget(al);
         emit_mem_load(pty, moff);
-        if rop == 3 && ty_base(pty) == TY_V128 && deref_ty(infer_expr_ty(rhs)) != TY_V128 {
+        if rop == 3 && ty_base(pty) == TY_V128 && rty2 != TY_V128 {
             emit_expr(rhs, TY_I32);
             eb_simd(17); // i32x4.splat
         } else {
@@ -2961,9 +3025,9 @@ fn assign_func_sigs() {
     let nf: i32 = gstate[24];
     let mut fi: i32 = 0;
     while fi < nf {
-        if (fn_flags[fi] & 128) != 0 {
-            fn_wasm_idx[fi] = -1;
-        } else {
+        // `@comptime fn`s are emitted as ordinary runtime functions too (INV-15):
+        // constant-arg calls still fold at the call site, dynamic-arg calls emit a real call.
+        if 1 != 0 {
             let mk: i32 = gstate[9];
             let ps: i32 = fn_pstart[fi];
             let pl: i32 = fn_plen[fi];

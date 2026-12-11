@@ -349,13 +349,29 @@ fn lex(src: &str, file: &str) -> Result<Vec<SpannedTok>, String> {
     Ok(out)
 }
 
+/// Maximum expression/type nesting. The compiler can run on untrusted source,
+/// so deep nesting must return an error instead of overflowing the stack.
+const MAX_PARSE_DEPTH: usize = 64;
+
 struct Parser {
     toks: Vec<SpannedTok>,
     pos: usize,
     file: String,
+    depth: usize,
 }
 
 impl Parser {
+    fn enter(&mut self) -> Result<(), String> {
+        if self.depth >= MAX_PARSE_DEPTH {
+            return Err(format!(
+                "{}: nesting depth exceeds {MAX_PARSE_DEPTH}",
+                self.file
+            ));
+        }
+        self.depth += 1;
+        Ok(())
+    }
+
     fn cur_span(&self) -> Span {
         let st = &self.toks[self.pos];
         Span::new(self.file.clone(), st.line, st.col)
@@ -403,6 +419,13 @@ impl Parser {
     }
 
     fn parse_type(&mut self) -> Result<Type, String> {
+        self.enter()?;
+        let r = self.parse_type_inner();
+        self.depth -= 1;
+        r
+    }
+
+    fn parse_type_inner(&mut self) -> Result<Type, String> {
         if *self.peek() == Tok::Amp {
             self.bump();
             let is_mut = if *self.peek() == Tok::Mut {
@@ -1172,6 +1195,13 @@ impl Parser {
     }
 
     fn parse_expr(&mut self) -> Result<Expr, String> {
+        self.enter()?;
+        let r = self.parse_expr_inner();
+        self.depth -= 1;
+        r
+    }
+
+    fn parse_expr_inner(&mut self) -> Result<Expr, String> {
         if *self.peek() == Tok::If {
             let if_loc = self.loc();
             let (cond, then_blk, else_blk) = self.parse_if_parts()?;
@@ -1432,6 +1462,7 @@ pub fn parse_source(src: &str, name: &str) -> Result<Program, String> {
         toks,
         pos: 0,
         file: name.to_string(),
+        depth: 0,
     };
     parser.parse_program()
 }

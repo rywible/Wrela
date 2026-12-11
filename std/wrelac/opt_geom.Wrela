@@ -458,7 +458,7 @@ fn n16_check_expr(nd: i32, iv_sym: i32, hi_c: i32) -> i32 {
         if vloc_find_n(s, vloc_cnt[0]) >= 0 { return 0; }
         let li: i32 = find_local(s);
         if li >= 0 {
-            if loc_foff[li] < 0 && ty_mod(loc_ty[li]) == 0 && ty_is_int32_like(loc_ty[li]) != 0 && ty_is_fixed(loc_ty[li]) == 0 { return 0; }
+            if loc_foff[li] < 0 && ty_mod(loc_ty[li]) == 0 && ty_is_int32_like(loc_ty[li]) != 0 && ty_is_tagged(loc_ty[li]) == 0 { return 0; }
             return -1;
         }
         let ci: i32 = find_const(s);
@@ -692,10 +692,10 @@ fn vec_expr_can_vectorize(nd: i32, iv_sym: i32, lanes: i32, lo_c: i32, hi_c: i32
         // Soundness (P0-6, P0-3): NEVER fall through to global const if local shadows it, and reject fixed-point!
         if li >= 0 {
             return (loc_foff[li] < 0) & (ty_mod(loc_ty[li]) == 0)
-                & (ty_is_int32_like(loc_ty[li]) != 0) & (ty_is_fixed(loc_ty[li]) == 0);
+                & (ty_is_int32_like(loc_ty[li]) != 0) & (ty_is_tagged(loc_ty[li]) == 0);
         }
         let ci: i32 = find_const(s);
-        if ci >= 0 && cst_evaled[ci] == 2 && ty_is_int32_like(cst_ty[ci]) != 0 && ty_is_fixed(cst_ty[ci]) == 0 { return 1; }
+        if ci >= 0 && cst_evaled[ci] == 2 && ty_is_int32_like(cst_ty[ci]) != 0 && ty_is_tagged(cst_ty[ci]) == 0 { return 1; }
         return 0;
     }
     if k == ND_INDEX {
@@ -1048,7 +1048,7 @@ fn try_emit_vec_for_loop(st: i32) -> i32 {
             if lsym < 0 || lsym == iv_sym || is_addr_taken(lsym) != 0
                 || find_local(lsym) >= 0 || vloc_find_n(lsym, vloc_cnt[0]) >= 0
             { return 0; }
-            if lty >= 0 && (ty_mod(lty) != 0 || ty_is_int32_like(lty) == 0 || ty_is_fixed(lty) != 0) { return 0; }
+            if lty >= 0 && (ty_mod(lty) != 0 || ty_is_int32_like(lty) == 0 || ty_is_tagged(lty) != 0) { return 0; }
             if vec_expr_can_vectorize(nd_c[s], iv_sym, lanes, lo_c, hi_c) == 0 { return 0; }
             if vloc_cnt[0] >= 32 { return 0; }
             vloc_sym[vloc_cnt[0]] = lsym;

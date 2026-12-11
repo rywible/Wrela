@@ -24,16 +24,16 @@ Keep all test and byte-shuttling logic in `.Wrela` under `std/`. Keep the Rust `
 
 | Path | Language | Role | Size Limit |
 |---|---|---|---|
-| `std/wrela_spec/main.Wrela` | `.Wrela` | Locked AST interpreter and static rule checker | 600 to 800 lines |
-| `std/wrela_spec/SPEC.sha256` | Text | SHA-256 `hash` lock for source, `s2_dev_seed.wasm`, and `spec_oracle.wasm` | 3 hashes |
-| `std/wrela_spec/s2_dev_seed.wasm` | `WASM` | Frozen previous-release `Stage 2` Dev seed compiler (post-cutover) | Audited binary |
-| `std/wrela_spec/spec_oracle.wasm` | `WASM` | Frozen oracle compiled once with `Stage 0` `-O0` (later `s2_dev_seed.wasm`) | Audited binary |
+| `std/wrela_spec/main.Wrela` | `.Wrela` | Locked Core `.Wrela` AST interpreter and static rule checker | 800 to 1,200 lines |
+| `std/wrela_spec/SPEC.sha256` | Text | SHA-256 `hash` lock for source, `s2_dev_seed.wasm` (post-M7), and `spec_oracle.wasm` | 2 to 3 hashes |
+| `std/wrela_spec/s2_dev_seed.wasm` | `WASM` | Frozen previous-release `Stage 2` Dev seed compiler (post-M7) | Audited binary |
+| `std/wrela_spec/spec_oracle.wasm` | `WASM` | Frozen oracle compiled once with `Stage 0` `-O0` (post-M7: `s2_dev_seed.wasm`) | Audited binary |
 | `std/wrela_dst/*.Wrela` | `.Wrela` | Typed AST builder, `command ring` driver, `choice stream`, `EMI`, `invariants`, shrinker | Pure `.Wrela` |
 | `std/wrela_dst/pinned_seeds.txt` | Text | Permanent list of failing `u64` seeds | Grows on bugs |
-| `crates/wrela-runtime/src/dst_bridge.rs` | Rust | Generic 5-opcode `Wasmtime` `hypervisor`, `audit`, and `fuel` reader | 60 to 80 lines |
-| `crates/wrela-cli/src/main.rs` | Rust | Adds `wrelac dst`, `wrelac oracle-rebuild`, and `wrelac seed-ratchet` | Under 80 lines |
-| `crates/wrela-runtime/tests/dst_gate.rs` | Rust | Thin `cargo test` entry point for `wrelac dst --mode ci` | Under 30 lines |
-| `archive/wrelac-stage0/` | Rust | Archived `Stage 0` Rust compiler for reference and emergency bootstrap | Read-only archive |
+| `crates/wrela-runtime/src/dst_bridge.rs` | Rust | Generic 5-opcode `Wasmtime` `hypervisor`, `audit`, and `fuel` reader (zero DST logic) | ~120 to 180 lines |
+| `crates/wrela-cli/src/main.rs` | Rust | Adds `wrelac dst`, `wrelac oracle-rebuild`, and `wrelac seed-ratchet` | Thin CLI glue |
+| `crates/wrela-runtime/tests/dst_gate.rs` | Rust | Thin `cargo test` entry point for `wrelac dst --mode ci` | Under 40 lines |
+| `archive/wrelac-stage0/` | Rust | Archived `Stage 0` Rust compiler (Phase 8 / M7 — held until after declarative layer) | Read-only archive |
 
 ### Mechanical Enforcement Against Circular Oracle Bugs
 
@@ -66,22 +66,23 @@ Every `.Wrela` module has zero imports, zero floating-point operations, zero har
 |---|---|---|---|
 | `seed_in[4]` | `input` | `i32` | `[0..1]=u64 seed, [2]=mode, [3]=seed_count` |
 | `cmd_res[16]` | `input` | `i32` | Host reply: `[0]=status, [1]=ret_lo, [2]=ret_hi, [3]=fuel_lo, [4]=fuel_hi, [5..12]=sha256` |
-| `cmd_out[8]` | `output` | `i32` | Next host opcode: `[0]=op, [1..7]=slot, offsets, len, export_id, or fuel limit` |
+| `cmd_out[12]` | `output` | `i32` | Next host opcode: `[0]=op, [1..11]=slot, offsets, len, export_name_off/len, fuel, arg0..arg2` |
 | `ast_out[65536]` | `output` | `i32` | Flat encoded `CoreProgram` `AST` for `spec_oracle.wasm` |
 | `src_out[262144]` | `output` | `u8` | Printed `.Wrela` source bytes for `Stage 0` and `Stage 2` |
-| `work_mem[1048576]` | `state` | `u8` | General byte staging area for `WASM` modules, `corpus` inputs, and target memory dumps |
-| `dst_meta[16]` | `output` | `i32` | `[0]=src_len, [1]=ast_len, [2]=is_fault, [3]=expect_err, [4]=swarm_mask, [5]=fail_inv_id` |
+| `corpus_in[4194304]` | `input` | `u8` | Preloaded read-only bundled corpus sources, `spec_oracle.wasm`, `SPEC.sha256`, and `pinned_seeds` |
+| `work_mem[4194304]` | `state` | `u8` | Mutable byte staging area for `WASM` outputs, `s2`/`s3` artifacts, and target memory dumps |
+| `dst_meta[16]` | `output` | `i32` | `[0]=src_len, [1]=ast_len, [2]=is_fault, [3]=expect_err, [4]=swarm_mask, [5]=fail_inv_id, [6]=seeds_done, [7]=fail_seed_lo, [8]=fail_seed_hi` |
 | `cov_ledger[512]` | `state` | `i32` | Persistent hit counts for `AST` nodes, errors, and `opt_stats` passes |
 
 ### 3.3 The Five Generic `Hypervisor` Opcodes
 
-`std/wrela_dst/driver.Wrela` writes one command to `cmd_out[0..8]` and returns. The Rust `hypervisor` runs that exact opcode, writes `cmd_res[0..16]`, and calls `dst_step()` again.
+`std/wrela_dst/driver.Wrela` writes one command to `cmd_out[0..12]` and returns. The Rust `hypervisor` runs that exact opcode, writes `cmd_res[0..16]`, and calls `dst_step()` again.
 
-| Opcode | Name | Arguments in `cmd_out[1..7]` | Host Action |
+| Opcode | Name | Arguments in `cmd_out[1..11]` | Host Action |
 |---|---|---|---|
 | `1` | `CMD_LOAD` | `slot, src_slot, off, len` | Read bytes from `src_slot[off..off+len]`, run `Wasmtime` validation and `audit_wasm`, and load into `slot`. |
 | `2` | `CMD_COPY` | `dst_slot, dst_off, src_slot, src_off, len` | Copy `len` raw bytes from `src_slot` linear memory to `dst_slot` linear memory. |
-| `3` | `CMD_CALL` | `slot, export_id, fuel_lo, fuel_hi` | Set deterministic `fuel`, call `export_id` on `slot`, and write status, return words, and used `fuel` to `cmd_res`. |
+| `3` | `CMD_CALL` | `slot, name_off, name_len, fuel_lo, fuel_hi, argc, arg0, arg1, arg2` | Set deterministic `fuel`, resolve export name from `slot 0` memory `[name_off..name_off+name_len]`, call with `argc` `i32` args (`0..=3`), and write status, return words, and used `fuel` to `cmd_res`. |
 | `4` | `CMD_SHA256` | `slot, off, len` | Compute SHA-256 of `slot[off..off+len]` and write 8 `i32` words to `cmd_res[5..12]`. |
 | `5` | `CMD_DONE` | `exit_code` | Stop the `hypervisor` loop and return `exit_code` to the CLI. |
 
@@ -95,12 +96,12 @@ The `std/wrela_spec/` program is the locked executable specification of `.Wrela`
 
 1. Make the directory `std/wrela_spec/`.
 2. Define a flat `CoreProgram` `AST` encoding in `std/wrela_spec/main.Wrela` with fixed static `scratch` arenas.
-3. Include every `.Wrela` construct in the `CoreProgram` format:
-   - Primitive types: `i32`, `i64`, `u8`, `u16`, `v128`, `Fix16`, `Q15`, `Q12`, `Bam16`, `Void`.
-   - Aggregates: `struct`, `enum`, `soa`, multi-dimensional buffers, `&T`, `&mut T`, `&[T]`, `&mut [T]`.
-   - Control flow: `if`, `if` expression, `match`, `for`, `par_for`, `while`, `break`, `return`, block expressions.
-   - Segments and grades: `state`, `input`, `table`, `output`, `eval`, `scratch`, `Copy`, `Affine`, `Linear`, `@pure`, `@comb`, `@linear`, `@tropical`, `@lut4`, `@reversible`, `@step`, `@observe`, `@eval`, `@init`.
-   - Transforms: `@morton`, `@unroll`, `@diff`, `@adjoint`, `@bounds_fn`, `@fuse_ticks`, `@slice`, `@reversible_step`.
+3. Include all Core `.Wrela` semantics directly in `std/wrela_spec/main.Wrela` (~800 to 1,200 lines) so the oracle stays small, bug-free, and auditable:
+   - Primitive types: `i32`, `i64`, `u8`, `u16`, `Fix16`, `Q15`, `Q12`, `Bam16`, `Void` (plus deterministic integer/wrapping arithmetic, shifts, comparisons, bitwise, `select`, `min`/`max`, `abs`, `clamp`, saturating ops, Q16 multiply, bit-counting).
+   - Aggregates and memory: typed `state`, `input`, `table`, `output`, `eval`, `scratch` buffers (1D/2D), `struct` fields, `enum` tags/payloads, `&T`/`&mut T` references, and slices.
+   - Control flow: `if`, `if` expression, `match`, `for`, `par_for` (sequential reference semantics), `while`, `break`, `return`, local `let`/`let mut`, function calls.
+   - Static rules: type checking, segment read/write permissions (`eval` forbidden in `@step`/`@observe`, writes forbidden in `@pure`/`@comb`/`@linear`/`@tropical`/`@lut4`), grades, `&mut` prefix alias checks, `Linear` single-use checks, shift bounds (`0..31` / `0..63`), and `match` exhaustiveness.
+   - Synthesis transforms (`@morton`, `@unroll`, `@diff`, `@adjoint`, `@bounds_fn`, `@fuse_ticks`, `@slice`, `@reversible`, `@reversible_step`, `@bitslice`, `@incremental`, `v128` SIMD): do **not** duplicate compiler synthesis passes inside `spec_oracle`; verify them axiomatically through the metamorphic laws `INV-6` through `INV-9` against Core semantics and multi-compiler parity (`INV-1`).
 4. Write `export fn spec_check_rules() -> i32` to examine types, segments, grades, borrow aliasing, linearity, shift bounds, and match exhaustiveness.
 5. Write `export fn spec_eval() -> i32` as a direct big-step interpreter over `ast_in`.
 6. Use exact wrapping two's-complement math for all `i32` and `i64` ops.
@@ -111,6 +112,8 @@ The `std/wrela_spec/` program is the locked executable specification of `.Wrela`
 11. Do a line-by-line human review of `std/wrela_spec/main.Wrela` and reach 100 percent branch coverage on it.
 12. Compute SHA-256 hashes for `std/wrela_spec/main.Wrela` and `std/wrela_spec/spec_oracle.wasm` and store them in `std/wrela_spec/SPEC.sha256`.
 13. Run the startup re-derivation proof in `dst.wasm` and fail startup if `s2_dev_seed(main.Wrela)` differs from `spec_oracle.wasm` or `SPEC.sha256`.
+
+**Spec-database updates (INV-13..INV-17, `std/spec_db.txt` / `docs/SPEC_DB.md`):** the declarative registry now pins every invariant, fault class, law kernel, Core production (PROD), and full-language anchor (FULL) mechanically via `crates/wrelac/src/spec_db.rs`. `NK_SELECT`/`NK_CLAMP` were retired from CoreProgram (DST desugars `select`→if-expr, `clamp`→`OP_MIN(OP_MAX(...))`); their exact semantics are pinned by INV-17 golden tests plus Stage0/Stage2 parity instead of oracle branches. SIMD (`v128`), comptime layout queries, `@bake_lut4`, and `comptime_for` — previously only covered by ad-hoc compiler tests — now have named invariants INV-13..INV-16 anchored in `crates/wrelac/tests/spec_invariants.rs` (scalar-reference, layout-equation, exhaustive-bake, and expansion-equivalence checks at `-O0` and `-O2`).
 
 ---
 
@@ -157,18 +160,18 @@ Write the entire DST engine in pure `.Wrela` inside `std/wrela_dst/`. Every modu
 
 ---
 
-## 6. Phase 3: Build the 60-to-80-Line Rust `Wasmtime` `Hypervisor`
+## 6. Phase 3: Build the Generic 5-Opcode Rust `Wasmtime` `Hypervisor`
 
 The Rust `hypervisor` holds zero DST logic, zero invariant math, and zero knowledge of compilers or oracles. All byte-shuttling schedules, `dirty session` sequences, and shrink loops live in `std/wrela_dst/driver.Wrela`.
 
 ### Procedure
 
-1. Add `crates/wrela-runtime/src/dst_bridge.rs` (60 to 80 lines maximum).
-2. Allocate a fixed table of 16 `Wasmtime` instance slots (`slots[0..16]`) with deterministic `fuel` enabled.
-3. Put `dst.wasm` in `slot 0` and preload static input blobs (`main.Wrela`, `s2_dev_seed.wasm`, `spec_oracle.wasm`, `SPEC.sha256`, `pinned_seeds.txt`, and `corpus` files) into `work_mem` of `slot 0`.
+1. Add `crates/wrela-runtime/src/dst_bridge.rs` (~120 to 180 lines, strictly 5 generic opcodes, zero DST/compiler logic).
+2. Allocate a fixed table of 16 `Wasmtime` instance slots (`slots[0..16]`) sharing one `Wasmtime` `Engine` with deterministic `fuel` and SIMD128 enabled.
+3. Put `dst.wasm` in `slot 0` and preload static bundled inputs (`std/wrela_spec/main.Wrela`, `spec_oracle.wasm`, `SPEC.sha256`, `pinned_seeds.txt`, and pre-bundled `corpus` files) into `corpus_in` of `slot 0` with a flat table-of-contents header.
 4. Run one generic dispatch loop:
    - Call `dst_step()` on `slot 0`.
-   - Read `cmd_out[0..8]` from `slot 0`.
+   - Read `cmd_out[0..12]` from `slot 0`.
    - Match on `cmd_out[0]` (`CMD_LOAD`, `CMD_COPY`, `CMD_CALL`, `CMD_SHA256`, or `CMD_DONE`).
    - Run the single requested `Wasmtime` or `audit_wasm` action and write the result to `cmd_res[0..16]` of `slot 0`.
    - Stop when `cmd_out[0] == CMD_DONE` and return `cmd_out[1]`.
@@ -191,17 +194,17 @@ Every seed passes only when all active invariants return `0`.
 
 | ID | Invariant Name | Exact Pass Condition |
 |---|---|---|
-| `INV-1` | **5-Way Execution Parity** | `spec_oracle`, `Stage 0 -O0`, `Stage 0 -O2`, `Stage 2 Dev`, and `Stage 2 Prod` return exact equal values, exact equal `state`/`output` bytes, and exact equal trap status. |
+| `INV-1` | **Checked & Unchecked Parity** | **Checked mode (all Core seeds, including OOB trap seeds):** `spec_oracle`, `Stage 2 compile_checked(0)`, `Stage 2 compile_checked(1)`, and `Stage 0 --checked` return exact equal values, exact equal `state`/`output` bytes, and exact equal trap status. **Unchecked mode (in-bounds seeds):** `Stage 2 compile_with_mode(0)`, `Stage 2 compile_with_mode(1)`, `Stage 0 -O0`, `Stage 0 -O2` (on seeded slice in CI), and `spec_oracle` match bit-for-bit. |
 | `INV-2` | **Binary Audit Compliance** | Every emitted `WASM` passes `Wasmtime` validation, `Stage 2` `audit_emitted_wasm()`, and Rust `audit_wasm()` (0 FP, 0 DIV/REM, 0 imports, 0 `memory.grow`, 0 mutable globals). |
 | `INV-3` | **Fail-Closed Rejection** | Every fault seed fails `spec_check_rules()` and causes `Stage 0` and `Stage 2` to return a clean error code with zero traps and zero emitted `WASM`. |
 | `INV-4` | **Dirty-Arena Determinism** | `Stage 2` emits bit-identical `WASM` bytes after 16 to 64 mixed valid, invalid, Dev, and Prod compiles as it emits in a fresh instance. |
 | `INV-5` | **EMI Equivalence** | Dead-branch mutations on profiled inputs produce bit-identical results and memory bytes in `Stage 2 Prod`. |
 | `INV-6` | **Reversibility Law** | For every `@reversible` or `@reversible_step` function `f`, `inv_f(f(S))` equals `S` bit-for-bit across all `state` bytes. |
-| `INV-7` | **Adjoint and Diff Laws** | For `@adjoint`, the integer dot product `<Jv, u>` equals `<v, J^T u>` mod $2^{32}$. For `@diff`, linear kernels match exact finite differences. |
+| `INV-7` | **Adjoint and Diff Laws** | For `@adjoint`, linear kernels satisfy the exact Q16/Q32 inner-product identity `<Jv, u> == <v, J^T u>` (exact bit parity matching Wrela fixed-point scaling). For `@diff`, linear kernels match exact finite differences. |
 | `INV-8` | **Bounds Soundness** | For every sampled input `x`, `@bounds_min(f) <= f(x) <= @bounds_max(f)`. |
 | `INV-9` | **Transform Invariance** | `@fuse_ticks(K)` equals `K` calls to `step()`. `@slice(t)` matches `t` bytes of the full program. Toggling `@morton`, `@unroll`, `par_for`, `inline`, or `@comb` changes 0 output bits. |
 | `INV-10` | **Self-Hosting Fixed Point** | `s2_dev == s3_dev` and `s2_prod == s3_prod` bit-for-bit on [std/wrelac/main.Wrela](/Users/ryanwible/projects/wrela-next-next/std/wrelac/main.Wrela) and `std/wrela_dst/main.Wrela`, including after dirty sessions. |
-| `INV-11` | **Deterministic Fuel Bounds** | `Stage 2 Prod` total dynamic `fuel` is lower than `Stage 2 Dev` across the batch and never exceeds `2.0x` on one seed. `Stage 2` compile `fuel` stays under `C0 + C1 * src_len`. |
+| `INV-11` | **Deterministic Fuel Bounds** | `Stage 2 Prod` total dynamic `fuel` is lower than `Stage 2 Dev` across the batch and never exceeds `2.0x` on one seed (exempting trivial `< 4`-op `@bitslice` scalar-transpose micro-kernels). `Stage 2` compile `fuel` stays under `C0 + C1 * src_len`. |
 | `INV-12` | **Coverage Ledger Gate** | Across a CI batch, every `CoreProgram` node kind, every `opt_stats[1..15]` and `opt_stats2[0..8]` counter, and every error class records at least 1 hit in `cov_ledger`. |
 
 ---
@@ -255,7 +258,7 @@ Make `wrelac dst` the single compiler test toolchain.
 
 | Mode | Command | Target Time | Workload |
 |---|---|---|---|
-| **CI Gate** | `wrelac dst --mode ci` | 10 to 20 seconds | All `pinned_seeds.txt` + full corpus (`INV-10`) + 1,000 swarm seeds + `INV-12` gate |
+| **CI Gate** | `wrelac dst --mode ci` | 10 to 20 seconds | Parallel worker threads across all `pinned_seeds.txt` + full corpus (`INV-10`) + 1,000 swarm seeds (`Stage 0 -O2` differential on a deterministic 10% slice, `Stage 2 Dev/Prod + spec_oracle` on 100%) + `INV-12` gate |
 | **Replay** | `wrelac dst --seed 0x...` | Under 1 second | Replays one exact seed and runs the shrinker on failure |
 | **Soak** | `wrelac dst --mode soak --seeds 1000000` | Multi-hour | Parallel worker threads across disjoint seed ranges (`base + worker * stride + step`) |
 
@@ -269,9 +272,11 @@ Make `wrelac dst` the single compiler test toolchain.
 
 ---
 
-## 11. Phase 8: Archive `Stage 0` Rust Compiler and Switch to `s2_dev_seed.wasm`
+## 11. Phase 8: Archive `Stage 0` Rust Compiler and Switch to `s2_dev_seed.wasm` (Held Until Post-Declarative Layer)
 
-After `M6` passes, remove the Rust compiler from the active build while you keep it in-repo as an archive for reference and emergency bootstrap fixes.
+> **Status:** Deliberately **held** until after the next-phase declarative optimization layers are implemented and proven. Keeping `Stage 0` active during M1–M6 and declarative-layer development provides free differential parity while `wrelac dst` serves as the single compiler test toolchain.
+
+After the declarative layer stabilizes, remove the Rust compiler from the active build while keeping it in-repo as an archive for reference and emergency bootstrap fixes.
 
 ### Procedure
 
@@ -282,7 +287,7 @@ After `M6` passes, remove the Rust compiler from the active build while you keep
 2. Let `wrelac seed-ratchet` write the audited `s2_dev.wasm` binary to `std/wrela_spec/s2_dev_seed.wasm` and write `oracle_s2.wasm` to `std/wrela_spec/spec_oracle.wasm`.
 3. Update `std/wrela_spec/SPEC.sha256` with the SHA-256 hashes of `main.Wrela`, `s2_dev_seed.wasm`, and `spec_oracle.wasm`.
 4. Add the CI `git diff` guard that fails if one commit touches both `std/wrelac/` and `std/wrela_spec/s2_dev_seed.wasm`.
-5. Move the standalone `WASM` opcode auditor (`audit.rs`) into `crates/wrela-runtime/` so host auditing stays active with zero dependency on `Stage 0`.
+5. Move the standalone `WASM` opcode auditor (`audit.rs`) and `bundle_program_source` into `crates/wrela-runtime/`, and switch `crates/wrela-cli` to invoke the Stage 2 `.wasm` compiler through `wrela-runtime` (dropping the `wrelac` crate dependency from `wrela-cli` and `wrela-runtime`).
 6. Move `crates/wrelac/` to `archive/wrelac-stage0/` and remove it from the `[workspace]` member list in [Cargo.toml](/Users/ryanwible/projects/wrela-next-next/Cargo.toml).
 7. Keep `archive/wrelac-stage0/` intact in the repository for reference and emergency bootstrap recovery; do not add new language features to it.
 8. Switch `INV-1` from 5-way parity (`Stage 0` + `Stage 2`) to 3-way parity (`spec_oracle.wasm` == `Stage 2 Dev` == `Stage 2 Prod`) plus optional archive-replay mode when you debug a bootstrap failure.
@@ -296,10 +301,10 @@ Complete milestones in strict order. Do not start the next milestone until the c
 
 | Milestone | Deliverable | Pass Criterion |
 |---|---|---|
-| **M1** | `std/wrela_spec/main.Wrela`, `spec_oracle.wasm`, `SPEC.sha256` | 600 to 800 lines, 0 FP/DIV/imports, 100 percent branch coverage, hashes locked. |
-| **M2** | `std/wrela_dst/` (`arenas`, `choice`, `swarm`, `gen`, `fault`, `print`) | Compiles cleanly with `Stage 2` Dev and Prod; hits 100 percent of `CoreProgram` nodes. |
-| **M3** | 60-to-80-line `dst_bridge.rs` `hypervisor` + `driver.Wrela` + `INV-1` to `INV-4` | Runs 1,000 seeds across all 5 targets in dirty sessions with startup oracle re-derivation proof, 0 mismatches, and 0 audit failures. |
-| **M4** | `INV-5` to `INV-12` + corpus + `emi.Wrela` | Self-host fixed points (`std/wrelac` and `std/wrela_dst`), `world3d`, `microc`, `EMI`, `fuel` ceilings, and 100 percent `opt_stats` coverage pass. |
+| **M1** | `std/wrela_spec/main.Wrela`, `spec_oracle.wasm`, `SPEC.sha256` | 800 to 1,200 lines Core `.Wrela` oracle, 0 FP/DIV/imports, full branch coverage across all Core constructs and static rules, hashes locked. |
+| **M2** | `std/wrela_dst/` (`arenas`, `choice`, `swarm`, `gen`, `fault`, `print`) | Compiles cleanly with `Stage 2` Dev and Prod; hits 100 percent of `CoreProgram` nodes and all fault classes. |
+| **M3** | Generic 5-opcode `dst_bridge.rs` `hypervisor` + `driver.Wrela` + `INV-1` to `INV-4` | Runs 1,000 seeds across checked/unchecked targets in dirty sessions with startup oracle re-derivation proof, 0 mismatches, and 0 audit failures. |
+| **M4** | `INV-5` to `INV-12` + corpus + `emi.Wrela` | Self-host fixed points (`std/wrelac` and `std/wrela_dst`), `world3d`, `microc`, `examples/`, `EMI`, `fuel` ceilings, and 100 percent `opt_stats`/`opt_stats2` coverage pass. |
 | **M5** | `std/wrela_dst/shrink.Wrela` | Reduces an injected optimizer bug from 100+ lines to under 12 lines automatically. |
-| **M6** | `dst_gate.rs` + cutover | `cargo test --workspace --release` passes with 0 warnings using `wrelac dst` as the compiler gate. |
-| **M7** | `s2_dev_seed.wasm` + `archive/wrelac-stage0/` + `AGENTS.md` | 100,000-seed Diverse Double-Compile soak passes; workspace builds cleanly with `archive/wrelac-stage0/` outside `[workspace]`. |
+| **M6** | `dst_gate.rs` + `wrelac dst`/`oracle-rebuild` CLI + cutover | `cargo test --workspace --release` passes with 0 warnings using `wrelac dst --mode ci` as the compiler gate. |
+| **M7** *(Held)* | `s2_dev_seed.wasm` + `archive/wrelac-stage0/` + `AGENTS.md` | Held until after declarative layer; 100,000-seed Diverse Double-Compile soak passes; workspace builds cleanly with `archive/wrelac-stage0/` outside `[workspace]`. |
