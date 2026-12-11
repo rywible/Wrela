@@ -445,6 +445,25 @@ impl<'a> LowerFnCtx<'a> {
                 return Ok(None);
             }
             "i64" | "u64" => {
+                if let Expr::Int(c) = args[0] {
+                    let d = self.f.fresh_val(Ty::I64);
+                    let val = if nm == "u64" && c < 0 { (c as i32 as u32) as i64 } else { c };
+                    ops.push(IrOp::ConstI64(d, val));
+                    return Ok(Some(d));
+                }
+                if nm == "i64" {
+                    if let Expr::Neg(inner) = &args[0] {
+                        if let Expr::Int(c) = **inner {
+                            let d = self.f.fresh_val(Ty::I64);
+                            ops.push(IrOp::ConstI64(d, c.wrapping_neg()));
+                            return Ok(Some(d));
+                        }
+                    }
+                }
+                let aty = self.infer_ty(&args[0], Some(Ty::I32))?;
+                if aty == Ty::I64 {
+                    return self.lower_expr(&args[0], Ty::I64, ops);
+                }
                 let v = self.lower_expr(&args[0], Ty::I32, ops)?.unwrap();
                 let d = self.f.fresh_val(Ty::I64);
                 ops.push(IrOp::Unary(d, if nm == "i64" { UnOp::I64ExtendI32S } else { UnOp::I64ExtendI32U }, v));

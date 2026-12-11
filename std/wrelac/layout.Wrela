@@ -1,0 +1,1611 @@
+// std/wrelac/layout.Wrela — Type Resolution, Const Eval, Struct/Enum/SoA/Buffer Arena Packer,
+// Pure-Integer 2-adic & Granlund-Montgomery Magic Math, and @reversible Inverse Synthesis.
+
+use "parser.Wrela";
+
+// ============================================================================
+// O(1) Symbol-Indexed Lookup Tables
+// ============================================================================
+inline fn find_const(sid: i32) -> i32 {
+    if sid >= 0 && sid < gstate[3] { sym_cst_idx[sid] } else { -1 }
+}
+
+inline fn find_struct(sid: i32) -> i32 {
+    if sid >= 0 && sid < gstate[3] { sym_st_idx[sid] } else { -1 }
+}
+
+inline fn find_enum(sid: i32) -> i32 {
+    if sid >= 0 && sid < gstate[3] { sym_en_idx[sid] } else { -1 }
+}
+
+inline fn find_buf(sid: i32) -> i32 {
+    if sid >= 0 && sid < gstate[3] { sym_buf_idx[sid] } else { -1 }
+}
+
+inline fn find_soa(sid: i32) -> i32 {
+    if sid >= 0 && sid < gstate[3] { sym_soa_idx[sid] } else { -1 }
+}
+
+inline fn find_fn(sid: i32) -> i32 {
+    if sid >= 0 && sid < gstate[3] { sym_fn_idx[sid] } else { -1 }
+}
+
+fn find_struct_field(si: i32, fsym: i32) -> i32 {
+    let st: i32 = st_fstart[si];
+    let fl: i32 = st_flen[si];
+    let mut i: i32 = 0;
+    while i < fl {
+        if sf_sym[st + i] == fsym { return st + i; }
+        i = i + 1;
+    }
+    -1
+}
+
+fn find_enum_var(ei: i32, vsym: i32) -> i32 {
+    let vs: i32 = en_vstart[ei];
+    let vl: i32 = en_vlen[ei];
+    let mut i: i32 = 0;
+    while i < vl {
+        if ev_sym[vs + i] == vsym { return i; }
+        i = i + 1;
+    }
+    -1
+}
+
+// ============================================================================
+// Pure-Integer 2-adic Modular Inverse & Granlund-Montgomery Magic Math (0 DIV!)
+// ============================================================================
+fn mod_inv_u32(c: i32) -> i32 {
+    let mut x: i32 = c;
+    let mut i: i32 = 0;
+    while i < 5 {
+        x = x * (2 - c * x);
+        i = i + 1;
+    }
+    x
+}
+
+fn mod_inv_u64(c: i64) -> i64 {
+    let mut x: i64 = c;
+    let mut i: i32 = 0;
+    while i < 6 {
+        x = x * (i64(2) - c * x);
+        i = i + 1;
+    }
+    x
+}
+
+// Unsigned 128-bit (hi, lo) divided by unsigned 32-bit `d` via binary long division (0 DIV/REM!).
+// Stores quotient in `magic_out[0..2]` (q_hi, q_lo) and remainder in `magic_out[2]`.
+scratch buffer magic_out[4]: i64;
+
+fn u128_div_u32(hi: i64, lo: i64, d: i64) {
+    let mut q_hi: i64 = i64(0);
+    let mut q_lo: i64 = i64(0);
+    let mut rem: i64 = i64(0);
+    let mut bit: i32 = 127;
+    while bit >= 0 {
+        let mut b: i64 = i64(0);
+        if bit >= 64 {
+            b = (hi >>> i64(bit - 64)) & i64(1);
+        } else {
+            b = (lo >>> i64(bit)) & i64(1);
+        }
+        rem = (rem << i64(1)) | b;
+        if rem >= d {
+            rem = rem - d;
+            if bit >= 64 {
+                q_hi = q_hi | (i64(1) << i64(bit - 64));
+            } else {
+                q_lo = q_lo | (i64(1) << i64(bit));
+            }
+        }
+        bit = bit - 1;
+    }
+    magic_out[0] = q_hi;
+    magic_out[1] = q_lo;
+    magic_out[2] = rem;
+}
+
+// Compute Granlund-Montgomery signed magic `(mag: i32, shift: i32)` into `magic_res[0..2]`
+scratch buffer magic_res[4]: i32;
+
+fn compute_magic_signed(d: i32) {
+    let ad: i64 = if d < 0 { i64(0) - i64(d) } else { i64(d) };
+    let neg_adj: i64 = if d < 0 { i64(1) } else { i64(0) };
+    let t: i64 = (i64(1) << i64(31)) + neg_adj;
+    u128_div_u32(i64(0), t, ad);
+    let anc: i64 = t - i64(1) - magic_out[2];
+    let mut p: i32 = 32;
+    while p <= 64 {
+        let mut tp_hi: i64 = i64(0);
+        let mut tp_lo: i64 = i64(0);
+        if p == 64 { tp_hi = i64(1); } else { tp_lo = i64(1) << i64(p); }
+        // num = two_p + ad - 1
+        let mut num_hi: i64 = tp_hi;
+        let mut num_lo: i64 = tp_lo + ad - i64(1);
+        if p < 64 && lt_u(i32(num_lo >>> i64(32)), i32(tp_lo >>> i64(32))) != 0 {
+            num_hi = num_hi + i64(1);
+        }
+        u128_div_u32(num_hi, num_lo, ad);
+        let m_lo: i64 = magic_out[1];
+        // e = m * ad - two_p == (ad - 1) - rem_of(two_p + ad - 1, ad)
+        let e: i64 = (ad - i64(1)) - magic_out[2];
+        // Compare e * anc < two_p (since e < ad <= 2^31 and anc <= 2^31, e * anc < 2^62 fits in signed i64!)
+        let prod: i64 = e * anc;
+        let mut ok: i32 = 0;
+        if p == 64 {
+            ok = 1;
+        } else if p == 63 {
+            // two_p = 2^63, any non-negative signed i64 < 2^63
+            ok = 1;
+        } else {
+            if prod < tp_lo { ok = 1; }
+        }
+        if ok != 0 {
+            let mut mag: i32 = i32(m_lo);
+            if d < 0 { mag = 0 - mag; }
+            magic_res[0] = mag;
+            magic_res[1] = p - 32;
+            return;
+        }
+        p = p + 1;
+    }
+    set_err(-50, 0, 0);
+}
+
+// Compute Granlund-Montgomery unsigned magic `(mag: i32, add_flag: i32, shift: i32)` into `magic_res[0..3]`
+fn compute_magic_unsigned(d_u32: i32) {
+    let d: i64 = u64(d_u32);
+    let two32: i64 = i64(1) << i64(32);
+    let sign64: i64 = i64(1) << i64(63);
+    u128_div_u32(i64(0), two32, d);
+    let nc: i64 = (two32 - i64(1)) - magic_out[2];
+    let mut p: i32 = 32;
+    while p <= 64 {
+        let mut tp_hi: i64 = i64(0);
+        let mut tp_lo: i64 = i64(0);
+        if p == 64 { tp_hi = i64(1); } else { tp_lo = i64(1) << i64(p); }
+        let mut num_hi: i64 = tp_hi;
+        let num_lo: i64 = tp_lo + (d - i64(1));
+        if (num_lo ^ sign64) < (tp_lo ^ sign64) {
+            num_hi = num_hi + i64(1);
+        }
+        u128_div_u32(num_hi, num_lo, d);
+        let m_lo: i64 = magic_out[1];
+        let e: i64 = (d - i64(1)) - magic_out[2];
+        // Exact unsigned 64-bit product compare `u64(e) * u64(nc) < two_p` (both < 2^32 so product fits in u64!)
+        let prod: i64 = e * nc;
+        let mut ok: i32 = 0;
+        if p == 64 {
+            ok = 1;
+        } else if (prod ^ sign64) < (tp_lo ^ sign64) {
+            ok = 1;
+        }
+        if ok != 0 {
+            let s: i32 = p - 32;
+            if m_lo < two32 {
+                magic_res[0] = i32(m_lo);
+                magic_res[1] = 0;
+                magic_res[2] = s;
+            } else {
+                magic_res[0] = i32(m_lo - two32);
+                magic_res[1] = 1;
+                magic_res[2] = s;
+            }
+            return;
+        }
+        p = p + 1;
+    }
+    set_err(-51, 0, 0);
+}
+
+// ============================================================================
+// Type Resolution & Byte Size/Align Layout
+// ============================================================================
+fn resolve_ty(t: i32) -> i32 {
+    if t < 0 { return t; }
+    let m: i32 = t & (7 << 16);
+    let b: i32 = ty_base(t);
+    if b >= TY_NAMED_BASE {
+        let sid: i32 = b - TY_NAMED_BASE;
+        let si: i32 = find_struct(sid);
+        if si >= 0 { return m | (TY_STRUCT_BASE + si); }
+        let ei: i32 = find_enum(sid);
+        if ei >= 0 { return m | (TY_ENUM_BASE + ei); }
+        set_err(-52, 0, 0);
+        return TY_I32;
+    }
+    t
+}
+
+fn ty_is_aggregate(t: i32) -> i32 {
+    if ty_mod(t) != 0 { return 0; }
+    let b: i32 = ty_base(t);
+    (b >= TY_STRUCT_BASE && b < TY_NAMED_BASE)
+}
+
+fn ty_size(t: i32) -> i32 {
+    let md: i32 = ty_mod(t);
+    if md == 1 || md == 2 { return 4; }
+    if md == 3 || md == 4 { return 8; }
+    let b: i32 = ty_base(t);
+    if b == TY_VOID { return 0; }
+    if b == TY_U8 { return 1; }
+    if b == TY_U16 { return 2; }
+    if b == TY_I32 || b == TY_FIX16 || b == TY_Q15 || b == TY_Q12 { return 4; }
+    if b == TY_I64 { return 8; }
+    if b == TY_V128 { return 16; }
+    if b >= TY_STRUCT_BASE && b < TY_ENUM_BASE { return st_size[b - TY_STRUCT_BASE]; }
+    if b >= TY_ENUM_BASE && b < TY_NAMED_BASE { return en_size[b - TY_ENUM_BASE]; }
+    4
+}
+
+fn ty_align(t: i32) -> i32 {
+    let md: i32 = ty_mod(t);
+    if md != 0 { return 4; }
+    let b: i32 = ty_base(t);
+    if b == TY_U8 { return 1; }
+    if b == TY_U16 { return 2; }
+    if b == TY_I32 || b == TY_FIX16 || b == TY_Q15 || b == TY_Q12 { return 4; }
+    if b == TY_I64 { return 8; }
+    if b == TY_V128 { return 16; }
+    if b >= TY_STRUCT_BASE && b < TY_ENUM_BASE { return st_align[b - TY_STRUCT_BASE]; }
+    if b >= TY_ENUM_BASE && b < TY_NAMED_BASE { return en_align[b - TY_ENUM_BASE]; }
+    4
+}
+
+inline fn align_up(v: i32, a: i32) -> i32 {
+    let al: i32 = if a < 1 { 1 } else { a };
+    (v + al - 1) & (0 - al)
+}
+
+fn resolve_all_types() {
+    let nc: i32 = gstate[14];
+    let mut i: i32 = 0;
+    while i < nc { cst_ty[i] = resolve_ty(cst_ty[i]); i = i + 1; }
+
+    let nsf: i32 = gstate[16];
+    i = 0;
+    while i < nsf { sf_ty[i] = resolve_ty(sf_ty[i]); i = i + 1; }
+
+    let nef: i32 = gstate[19];
+    i = 0;
+    while i < nef { ef_ty[i] = resolve_ty(ef_ty[i]); i = i + 1; }
+
+    let nb: i32 = gstate[20];
+    i = 0;
+    while i < nb { buf_elem_ty[i] = resolve_ty(buf_elem_ty[i]); i = i + 1; }
+
+    let nsoaf: i32 = gstate[23];
+    i = 0;
+    while i < nsoaf { soaf_ty[i] = resolve_ty(soaf_ty[i]); i = i + 1; }
+
+    let nf: i32 = gstate[24];
+    i = 0;
+    while i < nf { fn_ret_ty[i] = resolve_ty(fn_ret_ty[i]); i = i + 1; }
+
+    let np: i32 = gstate[25];
+    i = 0;
+    while i < np { pm_ty[i] = resolve_ty(pm_ty[i]); i = i + 1; }
+
+    let nn: i32 = gstate[7];
+    i = 0;
+    while i < nn {
+        if nd_kind[i] == ND_LET && nd_b[i] >= 0 {
+            nd_b[i] = resolve_ty(nd_b[i]);
+        }
+        i = i + 1;
+    }
+}
+
+scratch buffer ty_visit[384]: u8; // 0..255 structs, 256..383 enums
+
+fn check_agg_cycle(slot: i32) {
+    if has_err() != 0 { return; }
+    if ty_visit[slot] == 2 { return; }
+    if ty_visit[slot] == 1 { set_err(-54, 0, 0); return; }
+    ty_visit[slot] = 1;
+    if slot < 256 {
+        let fstart: i32 = st_fstart[slot];
+        let flen: i32 = st_flen[slot];
+        let mut k: i32 = 0;
+        while k < flen && has_err() == 0 {
+            let ft: i32 = sf_ty[fstart + k];
+            if ty_mod(ft) == 0 {
+                let b: i32 = ty_base(ft);
+                if b >= TY_STRUCT_BASE && b < TY_ENUM_BASE { check_agg_cycle(b - TY_STRUCT_BASE); }
+                else if b >= TY_ENUM_BASE && b < TY_NAMED_BASE { check_agg_cycle(256 + (b - TY_ENUM_BASE)); }
+            }
+            k = k + 1;
+        }
+    } else {
+        let ei: i32 = slot - 256;
+        let vstart: i32 = en_vstart[ei];
+        let vlen: i32 = en_vlen[ei];
+        let mut vi: i32 = 0;
+        while vi < vlen && has_err() == 0 {
+            let ef_st: i32 = ev_fstart[vstart + vi];
+            let ef_n: i32 = ev_flen[vstart + vi];
+            let mut j: i32 = 0;
+            while j < ef_n && has_err() == 0 {
+                let ft: i32 = ef_ty[ef_st + j];
+                if ty_mod(ft) == 0 {
+                    let b: i32 = ty_base(ft);
+                    if b >= TY_STRUCT_BASE && b < TY_ENUM_BASE { check_agg_cycle(b - TY_STRUCT_BASE); }
+                    else if b >= TY_ENUM_BASE && b < TY_NAMED_BASE { check_agg_cycle(256 + (b - TY_ENUM_BASE)); }
+                }
+                j = j + 1;
+            }
+            vi = vi + 1;
+        }
+    }
+    ty_visit[slot] = 2;
+}
+
+fn compute_struct_enum_layouts() {
+    let ns: i32 = gstate[15];
+    let ne: i32 = gstate[17];
+    // 1. Cycle detection + reject empty enums
+    let mut ci: i32 = 0;
+    while ci < 384 { ty_visit[ci] = 0; ci = ci + 1; }
+    ci = 0;
+    while ci < ns && has_err() == 0 {
+        st_size[ci] = 0; st_align[ci] = 1;
+        check_agg_cycle(ci);
+        ci = ci + 1;
+    }
+    ci = 0;
+    while ci < ne && has_err() == 0 {
+        if en_vlen[ci] == 0 { set_err(-54, 0, 0); return; }
+        en_size[ci] = 4; en_align[ci] = 4;
+        check_agg_cycle(256 + ci);
+        ci = ci + 1;
+    }
+    if has_err() != 0 { return; }
+
+    // 2. Iterate to exact fixpoint (handles arbitrary nesting depth!)
+    let max_passes: i32 = ns + ne + 2;
+    let mut pass: i32 = 0;
+    let mut changed: i32 = 1;
+    while pass < max_passes && changed != 0 {
+        changed = 0;
+        let mut si: i32 = 0;
+        while si < ns {
+            let fstart: i32 = st_fstart[si];
+            let flen: i32 = st_flen[si];
+            let mut off: i32 = 0;
+            let mut max_a: i32 = 1;
+            let mut k: i32 = 0;
+            while k < flen {
+                let ft: i32 = sf_ty[fstart + k];
+                if ty_mod(ft) != 0 || ft == TY_VOID { set_err(-58, 0, 0); return; }
+                let fa: i32 = ty_align(ft);
+                let fs: i32 = ty_size(ft);
+                if fa > max_a { max_a = fa; }
+                off = align_up(off, fa);
+                sf_off[fstart + k] = off;
+                off = off + fs;
+                k = k + 1;
+            }
+            let nsz: i32 = align_up(off, max_a);
+            if nsz != st_size[si] || max_a != st_align[si] { changed = 1; }
+            st_align[si] = max_a;
+            st_size[si] = nsz;
+            si = si + 1;
+        }
+        let mut ei: i32 = 0;
+        while ei < ne {
+            let vstart: i32 = en_vstart[ei];
+            let vlen: i32 = en_vlen[ei];
+            let mut max_sz: i32 = 4;
+            let mut max_a: i32 = 4;
+            let mut vi: i32 = 0;
+            while vi < vlen {
+                let ef_st: i32 = ev_fstart[vstart + vi];
+                let ef_n: i32 = ev_flen[vstart + vi];
+                let mut off: i32 = 4;
+                let mut j: i32 = 0;
+                while j < ef_n {
+                    let ft: i32 = ef_ty[ef_st + j];
+                    if ty_mod(ft) != 0 || ft == TY_VOID { set_err(-58, 0, 0); return; }
+                    let fa: i32 = ty_align(ft);
+                    let fs: i32 = ty_size(ft);
+                    if fa > max_a { max_a = fa; }
+                    off = align_up(off, fa);
+                    ef_off[ef_st + j] = off;
+                    off = off + fs;
+                    j = j + 1;
+                }
+                if off > max_sz { max_sz = off; }
+                vi = vi + 1;
+            }
+            let nsz: i32 = align_up(max_sz, max_a);
+            if nsz != en_size[ei] || max_a != en_align[ei] { changed = 1; }
+            en_align[ei] = max_a;
+            en_size[ei] = nsz;
+            ei = ei + 1;
+        }
+        pass = pass + 1;
+    }
+}
+
+// ============================================================================
+// Compile-Time Constant Evaluator
+// ============================================================================
+fn eval_const_sym(sid: i32) -> i64 {
+    let ci: i32 = find_const(sid);
+    if ci < 0 {
+        set_err(-53, 0, 0);
+        return i64(0);
+    }
+    if cst_evaled[ci] == 2 { return cst_val[ci]; }
+    if cst_evaled[ci] == 1 { set_err(-54, 0, 0); return i64(0); }
+    cst_evaled[ci] = 1;
+    let v: i64 = eval_const_expr(cst_expr[ci]);
+    cst_val[ci] = v;
+    cst_evaled[ci] = 2;
+    v
+}
+
+fn eval_const_expr(nd: i32) -> i64 {
+    let k: i32 = nd_kind[nd];
+    if k == ND_INT { return nd_i64[nd]; }
+    if k == ND_VAR { return eval_const_sym(nd_a[nd]); }
+    if k == ND_NEG { return i64(0) - eval_const_expr(nd_a[nd]); }
+    if k == ND_BIN {
+        let op: i32 = nd_a[nd];
+        let a: i64 = eval_const_expr(nd_b[nd]);
+        let b: i64 = eval_const_expr(nd_c[nd]);
+        if op == BIN_ADD { return a + b; }
+        if op == BIN_SUB { return a - b; }
+        if op == BIN_MUL { return a * b; }
+        if op == BIN_AND { return a & b; }
+        if op == BIN_OR { return a | b; }
+        if op == BIN_XOR { return a ^ b; }
+        if op == BIN_SHL {
+            if b < i64(0) || b > i64(63) { set_err(-56, nd_line[nd], nd_col[nd]); return i64(0); }
+            return a << b;
+        }
+        if op == BIN_SHRS {
+            if b < i64(0) || b > i64(63) { set_err(-56, nd_line[nd], nd_col[nd]); return i64(0); }
+            return a >> b;
+        }
+        if op == BIN_SHRU {
+            if b < i64(0) || b > i64(63) { set_err(-56, nd_line[nd], nd_col[nd]); return i64(0); }
+            return a >>> b;
+        }
+        if op == BIN_EQ { return i64(a == b); }
+        if op == BIN_NE { return i64(a != b); }
+        if op == BIN_LT { return i64(a < b); }
+        if op == BIN_LE { return i64(a <= b); }
+        if op == BIN_GT { return i64(a > b); }
+        if op == BIN_GE { return i64(a >= b); }
+        if op == BIN_LOGAND { return i64((a != i64(0)) && (b != i64(0))); }
+        if op == BIN_LOGOR { return i64((a != i64(0)) || (b != i64(0))); }
+    }
+    if k == ND_COMPTIME_CALL {
+        let q: i32 = nd_a[nd];
+        if q == kw_ids[KWI_COMPTIME] { return eval_const_expr(nd_b[nd]); }
+        if q == kw_ids[KWI_CT_ERROR] {
+            set_err(-60, nd_line[nd], nd_col[nd]);
+            return i64(0);
+        }
+        if q == kw_ids[KWI_SIZE_OF] {
+            let sid: i32 = nd_b[nd];
+            if sid == kw_ids[KWI_U8] { return i64(1); }
+            if sid == kw_ids[KWI_U16] { return i64(2); }
+            if sid == kw_ids[KWI_I32] || sid == kw_ids[KWI_U32] || sid == kw_ids[KWI_BAM16]
+                || sid == kw_ids[KWI_FIX16] || sid == kw_ids[KWI_Q16]
+                || sid == kw_ids[KWI_Q15] || sid == kw_ids[KWI_Q14]
+                || sid == kw_ids[KWI_Q12] || sid == kw_ids[KWI_Q8]
+            { return i64(4); }
+            if sid == kw_ids[KWI_I64] || sid == kw_ids[KWI_U64] { return i64(8); }
+            if sid == kw_ids[KWI_V128] || sid == kw_ids[KWI_I32X4] || sid == kw_ids[KWI_U16X8] { return i64(16); }
+            let si: i32 = find_struct(sid);
+            if si >= 0 { return i64(st_size[si]); }
+            let ei: i32 = find_enum(sid);
+            if ei >= 0 { return i64(en_size[ei]); }
+            set_err(-55, nd_line[nd], nd_col[nd]);
+            return i64(0);
+        }
+        if q == kw_ids[KWI_OFFSET_OF] {
+            let si: i32 = find_struct(nd_b[nd]);
+            if si < 0 { set_err(-55, nd_line[nd], nd_col[nd]); return i64(0); }
+            let fi: i32 = find_struct_field(si, resolve_ct_field_sym(nd_c[nd]));
+            if fi < 0 { set_err(-55, nd_line[nd], nd_col[nd]); return i64(0); }
+            return i64(sf_off[fi]);
+        }
+        if q == kw_ids[KWI_FIELD_INDEX] {
+            let slot: i32 = find_ct_for_slot(nd_b[nd]);
+            if slot < 0 { set_err(-55, nd_line[nd], nd_col[nd]); return i64(0); }
+            return i64(ct_for_idx[slot]);
+        }
+        if q == kw_ids[KWI_FIELD_OFFSET] {
+            let slot: i32 = find_ct_for_slot(nd_b[nd]);
+            if slot < 0 { set_err(-55, nd_line[nd], nd_col[nd]); return i64(0); }
+            return i64(ct_for_off[slot]);
+        }
+        if q == kw_ids[KWI_FIELD_SIZE] {
+            let slot: i32 = find_ct_for_slot(nd_b[nd]);
+            if slot < 0 { set_err(-55, nd_line[nd], nd_col[nd]); return i64(0); }
+            return i64(ct_for_sz[slot]);
+        }
+        if q == kw_ids[KWI_STATE_BYTES] {
+            return i64(gstate[30]);
+        }
+        if q == kw_ids[KWI_IS_REVERSIBLE] {
+            let fi: i32 = find_fn(nd_b[nd]);
+            if fi < 0 { set_err(-55, nd_line[nd], nd_col[nd]); return i64(0); }
+            return if (fn_flags[fi] & 32) != 0 { i64(1) } else { i64(0) };
+        }
+        if q == kw_ids[KWI_OP_COUNT] {
+            let fi: i32 = find_fn(nd_b[nd]);
+            if fi < 0 { set_err(-55, nd_line[nd], nd_col[nd]); return i64(0); }
+            return i64(est_ast_op_count(fn_body[fi]));
+        }
+        if q == kw_ids[KWI_WCET] {
+            let fi: i32 = find_fn(nd_b[nd]);
+            if fi < 0 { set_err(-55, nd_line[nd], nd_col[nd]); return i64(0); }
+            return i64(est_ast_wcet(fn_body[fi]));
+        }
+        if q == kw_ids[KWI_MAX_ERASED_BITS] {
+            let fi: i32 = find_fn(nd_b[nd]);
+            if fi < 0 { set_err(-55, nd_line[nd], nd_col[nd]); return i64(0); }
+            if (fn_flags[fi] & 32) != 0 { return i64(0); }
+            return i64(est_ast_erased_bits(fn_body[fi]));
+        }
+        if q == kw_ids[KWI_FIELD_COUNT] {
+            let si: i32 = find_struct(nd_b[nd]);
+            if si >= 0 { return i64(st_flen[si]); }
+            let soi: i32 = find_soa(nd_b[nd]);
+            if soi >= 0 { return i64(soa_flen[soi]); }
+            set_err(-55, nd_line[nd], nd_col[nd]);
+            return i64(0);
+        }
+        if q == kw_ids[KWI_LEN] {
+            let bi: i32 = find_buf(nd_b[nd]);
+            if bi >= 0 {
+                let mut prod: i64 = i64(1);
+                let ds: i32 = buf_dstart[bi];
+                let dl: i32 = buf_dlen[bi];
+                let mut j: i32 = 0;
+                while j < dl {
+                    prod = prod * i64(bdim_val[ds + j]);
+                    j = j + 1;
+                }
+                return prod;
+            }
+            let soi: i32 = find_soa(nd_b[nd]);
+            if soi >= 0 { return i64(soa_len_val[soi]); }
+            set_err(-55, nd_line[nd], nd_col[nd]);
+            return i64(0);
+        }
+    }
+    set_err(-56, nd_line[nd], nd_col[nd]);
+    i64(0)
+}
+
+fn expr_uses_late_layout_rec(nd: i32, depth: i32) -> i32 {
+    if nd < 0 { return 0; }
+    if depth >= 16 { return 1; }
+    let k: i32 = nd_kind[nd];
+    if k == ND_VAR {
+        let ci: i32 = find_const(nd_a[nd]);
+        if ci >= 0 && cst_evaled[ci] == 0 {
+            return expr_uses_late_layout_rec(cst_expr[ci], depth + 1);
+        }
+        return 0;
+    }
+    if k == ND_COMPTIME_CALL {
+        let q: i32 = nd_a[nd];
+        if q == kw_ids[KWI_LEN] || q == kw_ids[KWI_STATE_BYTES] || q == kw_ids[KWI_IS_REVERSIBLE]
+            || q == kw_ids[KWI_OP_COUNT] || q == kw_ids[KWI_WCET] || q == kw_ids[KWI_MAX_ERASED_BITS]
+            || q == kw_ids[KWI_BOUNDS_MIN] || q == kw_ids[KWI_BOUNDS_MAX]
+        { return 1; }
+        if q == kw_ids[KWI_COMPTIME] { return expr_uses_late_layout_rec(nd_b[nd], depth + 1); }
+        return 0;
+    }
+    if k == ND_COMPTIME_BLOCK || k == ND_CALL || k == ND_IF_EXPR || k == ND_BLOCK { return 1; }
+    if k == ND_NEG { return expr_uses_late_layout_rec(nd_a[nd], depth + 1); }
+    if k == ND_BIN {
+        if expr_uses_late_layout_rec(nd_b[nd], depth + 1) != 0 { return 1; }
+        return expr_uses_late_layout_rec(nd_c[nd], depth + 1);
+    }
+    0
+}
+
+fn expr_uses_late_layout(nd: i32) -> i32 {
+    expr_uses_late_layout_rec(nd, 0)
+}
+
+// ============================================================================
+// SoA Expansion + Contiguous 6-Segment Static Arena Layout Packer
+// ============================================================================
+// Returns 1 if `nd` contains ANY non-full-3D access to buffer `bsym` (addr_of, partial index, slice, bare var)
+fn morton_node_has_linear_use(nd: i32, bsym: i32) -> i32 {
+    if nd < 0 { return 0; }
+    let k: i32 = nd_kind[nd];
+    if k == ND_VAR { return nd_a[nd] == bsym; }
+    if k == ND_INT || k == ND_BREAK || k == ND_COMPTIME_CALL { return 0; }
+    if k == ND_INDEX {
+        // Count depth of nested ND_INDEX chain
+        let mut cur: i32 = nd;
+        let mut depth: i32 = 0;
+        while cur >= 0 && nd_kind[cur] == ND_INDEX {
+            if morton_node_has_linear_use(nd_b[cur], bsym) != 0 { return 1; }
+            cur = nd_a[cur];
+            depth = depth + 1;
+        }
+        if cur >= 0 && nd_kind[cur] == ND_VAR && nd_a[cur] == bsym {
+            // ONLY depth == 3 is valid Morton element access! Partial depth (<3) is a slice/sub-row!
+            return depth != 3;
+        }
+        return morton_node_has_linear_use(cur, bsym);
+    }
+    if k == ND_REF {
+        // `&g[z][y][x]` (depth 3 scalar element ref) is fine; `&g`, `&g[z]`, `&g[z][y]` are linear slices!
+        return morton_node_has_linear_use(nd_a[nd], bsym);
+    }
+    if k == ND_CALL {
+        if nd_a[nd] == kw_ids[KWI_ADDR_OF] && nd_d[nd] >= 1 {
+            let a0: i32 = list_buf[nd_c[nd]];
+            if nd_kind[a0] == ND_VAR && nd_a[a0] == bsym { return 1; }
+        }
+        let st: i32 = nd_c[nd]; let n: i32 = nd_d[nd]; let mut i: i32 = 0;
+        while i < n { if morton_node_has_linear_use(list_buf[st + i], bsym) != 0 { return 1; } i = i + 1; }
+        return 0;
+    }
+    if k == ND_BLOCK {
+        let st: i32 = nd_c[nd]; let n: i32 = nd_d[nd]; let mut i: i32 = 0;
+        while i < n { if morton_node_has_linear_use(list_buf[st + i], bsym) != 0 { return 1; } i = i + 1; }
+        return morton_node_has_linear_use(nd_a[nd], bsym);
+    }
+    if k == ND_LET { return morton_node_has_linear_use(nd_c[nd], bsym); }
+    if k == ND_ASSIGN || k == ND_SWAP { return morton_node_has_linear_use(nd_a[nd], bsym) | morton_node_has_linear_use(nd_b[nd], bsym); }
+    if k == ND_REVOP || k == ND_BIN { return morton_node_has_linear_use(nd_b[nd], bsym) | morton_node_has_linear_use(nd_c[nd], bsym); }
+    if k == ND_NEG || k == ND_FIELD || k == ND_RETURN || k == ND_EXPR_STMT || k == ND_COMPTIME_BLOCK {
+        return morton_node_has_linear_use(nd_a[nd], bsym);
+    }
+    if k == ND_BAKE_LUT4 { return morton_node_has_linear_use(nd_b[nd], bsym); }
+    if k == ND_IF_STMT || k == ND_IF_EXPR {
+        return morton_node_has_linear_use(nd_a[nd], bsym)
+            | morton_node_has_linear_use(nd_b[nd], bsym)
+            | morton_node_has_linear_use(nd_c[nd], bsym);
+    }
+    if k == ND_WHILE { return morton_node_has_linear_use(nd_a[nd], bsym) | morton_node_has_linear_use(nd_b[nd], bsym); }
+    if k == ND_FOR {
+        return morton_node_has_linear_use(nd_b[nd], bsym)
+            | morton_node_has_linear_use(nd_c[nd], bsym)
+            | morton_node_has_linear_use(nd_d[nd] & BODY_MASK, bsym);
+    }
+    if k == ND_COMPTIME_FOR { return morton_node_has_linear_use(nd_c[nd], bsym); }
+    if k == ND_MATCH {
+        if morton_node_has_linear_use(nd_a[nd], bsym) != 0 { return 1; }
+        let st: i32 = nd_c[nd]; let n: i32 = nd_d[nd]; let mut i: i32 = 0;
+        while i < n { if morton_node_has_linear_use(nd_d[list_buf[st + i]] & BODY_MASK, bsym) != 0 { return 1; } i = i + 1; }
+        return 0;
+    }
+    if k == ND_STRUCT_LIT {
+        let st: i32 = nd_c[nd]; let n: i32 = nd_d[nd]; let mut i: i32 = 0;
+        while i < n { if morton_node_has_linear_use(list_buf[st + (i << 1) + 1], bsym) != 0 { return 1; } i = i + 1; }
+        return 0;
+    }
+    if k == ND_ENUM_LIT {
+        let st: i32 = nd_c[nd]; let n: i32 = nd_d[nd]; let mut i: i32 = 0;
+        while i < n { if morton_node_has_linear_use(list_buf[st + i], bsym) != 0 { return 1; } i = i + 1; }
+        return 0;
+    }
+    0
+}
+
+fn buf_safe_for_auto_morton(bi: i32) -> i32 {
+    let bsym: i32 = buf_sym[bi];
+    let nf: i32 = gstate[24];
+    let mut fi: i32 = 0;
+    while fi < nf {
+        if fn_body[fi] >= 0 && morton_node_has_linear_use(fn_body[fi], bsym) != 0 { return 0; }
+        fi = fi + 1;
+    }
+    1
+}
+
+fn pack_memory_layout() {
+    // 1. Evaluate early consts (skip ones depending on @len / @state_bytes / @comptime fn until layout is ready)
+    let nc: i32 = gstate[14];
+    let mut i: i32 = 0;
+    while i < nc && has_err() == 0 {
+        if expr_uses_late_layout(cst_expr[i]) == 0 {
+            eval_const_sym(cst_sym[i]);
+        }
+        i = i + 1;
+    }
+    if has_err() != 0 { return; }
+
+    // 2. Expand SoAs into flat per-field buffers (respecting `@align(N)`, default 16, padded to multiple of 4)
+    let nsoa: i32 = gstate[22];
+    i = 0;
+    while i < nsoa && has_err() == 0 {
+        let len_64: i64 = eval_const_expr(soa_len_expr[i]);
+        if len_64 <= i64(0) || len_64 > i64(67108864) { set_err(-57, 0, 0); return; }
+        let len_v: i32 = i32(len_64);
+        soa_len_val[i] = len_v;
+        let padded: i32 = (len_v + 3) & (0 - 4);
+        let fstart: i32 = soa_fstart[i];
+        let flen: i32 = soa_flen[i];
+        let sal: i32 = if soa_align[i] > 16 { soa_align[i] } else { 16 };
+        let mut k: i32 = 0;
+        while k < flen {
+            let bi: i32 = gstate[20];
+            let di: i32 = gstate[21];
+            if bi >= MAX_BUFS || di >= MAX_BDIMS { set_err(-42, 0, 0); return; }
+            let fty: i32 = soaf_ty[fstart + k];
+            if ty_mod(fty) != 0 || fty == TY_VOID || ty_is_aggregate(fty) != 0 { set_err(-58, 0, 0); return; }
+            reg_sym_buf(intern_soa_buf_name(soa_sym[i], soaf_sym[fstart + k]), bi);
+            buf_seg[bi] = soa_seg[i];
+            buf_flags[bi] = 0;
+            buf_elem_ty[bi] = fty;
+            buf_align[bi] = sal;
+            buf_dstart[bi] = di;
+            buf_dlen[bi] = 1;
+            bdim_expr[di] = -1;
+            bdim_val[di] = padded;
+            soaf_buf_id[fstart + k] = bi;
+            gstate[20] = bi + 1;
+            gstate[21] = di + 1;
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+
+    // 3. Evaluate buffer dimensions and element sizes/strides (with 64-bit overflow guard!)
+    let nb: i32 = gstate[20];
+    i = 0;
+    while i < nb && has_err() == 0 {
+        let ety: i32 = buf_elem_ty[i];
+        if ty_mod(ety) != 0 || ety == TY_VOID { set_err(-58, 0, 0); return; }
+        let esz: i32 = ty_size(ety);
+        buf_elem_sz[i] = esz;
+        let ds: i32 = buf_dstart[i];
+        let dl: i32 = buf_dlen[i];
+        let mut d: i32 = 0;
+        while d < dl {
+            if bdim_expr[ds + d] >= 0 {
+                let dv64: i64 = eval_const_expr(bdim_expr[ds + d]);
+                if dv64 <= i64(0) || dv64 > i64(268435456) { set_err(-58, 0, 0); return; }
+                bdim_val[ds + d] = i32(dv64);
+            }
+            d = d + 1;
+        }
+        let mut stride64: i64 = i64(esz);
+        d = dl - 1;
+        while d >= 0 {
+            bdim_stride[ds + d] = i32(stride64);
+            stride64 = stride64 * i64(bdim_val[ds + d]);
+            if stride64 <= i64(0) || stride64 > i64(1073741824) { set_err(-58, 0, 0); return; }
+            d = d - 1;
+        }
+        buf_total[i] = i32(stride64);
+        i = i + 1;
+    }
+    if has_err() != 0 { return; }
+
+    // 3b. Validate `@morton` 3D buffers & auto-promote internal 3D power-of-2 scratch buffers in Prod mode!
+    i = 0;
+    while i < nb && has_err() == 0 {
+        if (buf_flags[i] & 1) != 0 {
+            if buf_dlen[i] != 3 || (buf_seg[i] != 0 && buf_seg[i] != 5) {
+                set_err(-58, 0, 0); return;
+            }
+            let ds: i32 = buf_dstart[i];
+            let dz: i32 = bdim_val[ds]; let dy: i32 = bdim_val[ds + 1]; let dx: i32 = bdim_val[ds + 2];
+            if dz < 2 || dz > 64 || (dz & (dz - 1)) != 0
+                || dy < 2 || dy > 64 || (dy & (dy - 1)) != 0
+                || dx < 2 || dx > 64 || (dx & (dx - 1)) != 0
+            {
+                set_err(-58, 0, 0); return;
+            }
+            opt_stats[8] = opt_stats[8] + 1;
+        } else if gstate[37] != 0 && buf_seg[i] == 5 && buf_dlen[i] == 3 {
+            let ds: i32 = buf_dstart[i];
+            let dz: i32 = bdim_val[ds]; let dy: i32 = bdim_val[ds + 1]; let dx: i32 = bdim_val[ds + 2];
+            if dz >= 4 && dz <= 64 && (dz & (dz - 1)) == 0
+                && dy >= 4 && dy <= 64 && (dy & (dy - 1)) == 0
+                && dx >= 4 && dx <= 64 && (dx & (dx - 1)) == 0
+                && buf_safe_for_auto_morton(i) != 0
+            {
+                buf_flags[i] = buf_flags[i] | 1;
+                opt_stats[8] = opt_stats[8] + 1;
+            }
+        }
+        i = i + 1;
+    }
+
+    // 4. Pack contiguously by segment 0..6 starting at 4096 (matches Rust desugar.rs!)
+    let mut cursor: i32 = 4096;
+    gstate[29] = 0;
+    gstate[30] = 0;
+    let mut seg: i32 = 0;
+    while seg < 6 {
+        let mut seg_base: i32 = 0;
+        let mut seg_has: i32 = 0;
+        let mut seg_end: i32 = 0;
+        i = 0;
+        while i < nb {
+            if buf_seg[i] == seg {
+                let ea: i32 = ty_align(buf_elem_ty[i]);
+                let def_al: i32 = if ea > 16 { ea } else { 16 };
+                let ba: i32 = buf_align[i];
+                let al: i32 = if ba > 0 { if ba > ea { ba } else { ea } } else { def_al };
+                cursor = align_up(cursor, al);
+                if seg_has == 0 {
+                    seg_base = cursor;
+                    seg_has = 1;
+                }
+                buf_base[i] = cursor;
+                let next_c: i64 = i64(cursor) + i64(buf_total[i]);
+                if next_c > i64(1073741824) { set_err(-58, 0, 0); return; }
+                cursor = i32(next_c);
+                seg_end = cursor;
+            }
+            i = i + 1;
+        }
+        if seg == 0 && seg_has != 0 {
+            gstate[29] = seg_base;
+            gstate[30] = seg_end - seg_base;
+        }
+        if seg_has != 0 {
+            cursor = align_up(cursor, 64);
+        }
+        seg = seg + 1;
+    }
+
+    // 5. Reserve scratch call-frame stack (16 KiB) if aggregates OR any `&local` ref exists
+    let mut has_ref: i32 = 0;
+    let nn: i32 = gstate[7];
+    i = 0;
+    while i < nn {
+        if nd_kind[i] == ND_REF { has_ref = 1; break; }
+        i = i + 1;
+    }
+    if gstate[15] > 0 || gstate[17] > 0 || has_ref != 0 {
+        cursor = align_up(cursor, 16);
+        gstate[31] = cursor; // 4-byte `sp` word (0 = empty, grows up from cursor + 16)
+        gstate[32] = 1;
+        cursor = cursor + 16 + 16384;
+    } else {
+        gstate[31] = 0;
+        gstate[32] = 0;
+    }
+
+    // 5b. Reserve static 64 KiB `__rev_hist` scratch undo buffer when any fn has `@reversible_step`
+    let mut has_rev_step: i32 = 0;
+    i = 0;
+    while i < gstate[24] {
+        if (fn_flags[i] & 1024) != 0 { has_rev_step = 1; break; }
+        i = i + 1;
+    }
+    if has_rev_step != 0 {
+        cursor = align_up(cursor, 16);
+        gstate[34] = cursor;
+        gstate[35] = 65532;
+        cursor = cursor + 65536;
+    } else {
+        gstate[34] = 0;
+        gstate[35] = 0;
+    }
+
+    gstate[27] = cursor;
+    let decl_pages: i32 = gstate[13];
+    let mut out_pages: i32 = 0;
+    if nb > 0 || gstate[32] != 0 || has_rev_step != 0 || decl_pages > 0 {
+        let need_pages: i32 = (cursor + 65535) >>> 16;
+        out_pages = if decl_pages > need_pages { decl_pages } else { need_pages };
+        if out_pages == 0 { out_pages = 1; }
+    }
+    if out_pages > 65536 { set_err(-58, 0, 0); return; }
+    gstate[28] = out_pages;
+}
+
+fn est_ast_op_count(nd: i32) -> i32 {
+    if nd < 0 { return 0; }
+    let k: i32 = nd_kind[nd];
+    if k == ND_BLOCK {
+        let st: i32 = nd_c[nd];
+        let n: i32 = nd_d[nd];
+        let mut tot: i32 = 0;
+        let mut i: i32 = 0;
+        while i < n { tot = tot + est_ast_op_count(list_buf[st + i]); i = i + 1; }
+        if nd_a[nd] >= 0 { tot = tot + est_ast_op_count(nd_a[nd]); }
+        return tot;
+    }
+    if k == ND_IF_STMT || k == ND_IF_EXPR {
+        return 1 + est_ast_op_count(nd_a[nd]) + est_ast_op_count(nd_b[nd]) + est_ast_op_count(nd_c[nd]);
+    }
+    if k == ND_FOR {
+        return 2 + est_ast_op_count(nd_b[nd]) + est_ast_op_count(nd_c[nd]) + est_ast_op_count(nd_d[nd] & BODY_MASK);
+    }
+    if k == ND_WHILE {
+        return 2 + est_ast_op_count(nd_a[nd]) + est_ast_op_count(nd_b[nd]);
+    }
+    if k == ND_LET { return 1 + est_ast_op_count(nd_c[nd]); }
+    if k == ND_ASSIGN || k == ND_SWAP { return 1 + est_ast_op_count(nd_a[nd]) + est_ast_op_count(nd_b[nd]); }
+    if k == ND_REVOP { return 2 + est_ast_op_count(nd_b[nd]) + est_ast_op_count(nd_c[nd]); }
+    if k == ND_BIN { return 1 + est_ast_op_count(nd_b[nd]) + est_ast_op_count(nd_c[nd]); }
+    if k == ND_INDEX { return 1 + est_ast_op_count(nd_a[nd]) + est_ast_op_count(nd_b[nd]); }
+    if k == ND_CALL {
+        let st: i32 = nd_c[nd];
+        let n: i32 = nd_d[nd];
+        let mut tot: i32 = 1;
+        let mut i: i32 = 0;
+        while i < n { tot = tot + est_ast_op_count(list_buf[st + i]); i = i + 1; }
+        return tot;
+    }
+    if k == ND_NEG || k == ND_FIELD || k == ND_RETURN || k == ND_EXPR_STMT {
+        return 1 + est_ast_op_count(nd_a[nd]);
+    }
+    1
+}
+
+fn est_ast_wcet(nd: i32) -> i32 {
+    if nd < 0 { return 0; }
+    let k: i32 = nd_kind[nd];
+    if k == ND_BLOCK {
+        let st: i32 = nd_c[nd];
+        let n: i32 = nd_d[nd];
+        let mut tot: i32 = 0;
+        let mut i: i32 = 0;
+        while i < n { tot = tot + est_ast_wcet(list_buf[st + i]); i = i + 1; }
+        if nd_a[nd] >= 0 { tot = tot + est_ast_wcet(nd_a[nd]); }
+        return tot;
+    }
+    if k == ND_IF_STMT || k == ND_IF_EXPR {
+        let t: i32 = est_ast_wcet(nd_b[nd]);
+        let e: i32 = est_ast_wcet(nd_c[nd]);
+        let mx: i32 = if t > e { t } else { e };
+        return 1 + est_ast_wcet(nd_a[nd]) + mx;
+    }
+    if k == ND_FOR {
+        let body_w: i32 = est_ast_wcet(nd_d[nd] & BODY_MASK);
+        let s: i32 = if nd_kind[nd_b[nd]] == ND_INT { i32(nd_i64[nd_b[nd]]) } else { 0 };
+        let e: i32 = if nd_kind[nd_c[nd]] == ND_INT { i32(nd_i64[nd_c[nd]]) } else { 16 };
+        let iters: i32 = if e > s { e - s } else { 0 };
+        return 2 + iters * (body_w + 2);
+    }
+    if k == ND_WHILE {
+        return 64 * (2 + est_ast_wcet(nd_a[nd]) + est_ast_wcet(nd_b[nd]));
+    }
+    est_ast_op_count(nd)
+}
+
+fn est_ast_erased_bits(nd: i32) -> i32 {
+    if nd < 0 { return 0; }
+    let k: i32 = nd_kind[nd];
+    if k == ND_BLOCK {
+        let st: i32 = nd_c[nd];
+        let n: i32 = nd_d[nd];
+        let mut tot: i32 = 0;
+        let mut i: i32 = 0;
+        while i < n { tot = tot + est_ast_erased_bits(list_buf[st + i]); i = i + 1; }
+        return tot;
+    }
+    if k == ND_ASSIGN {
+        let tgt: i32 = nd_a[nd];
+        let mut cur: i32 = tgt;
+        while nd_kind[cur] == ND_INDEX { cur = nd_a[cur]; }
+        if nd_kind[cur] == ND_VAR {
+            let bi: i32 = find_buf(nd_a[cur]);
+            if bi >= 0 && buf_seg[bi] == 0 {
+                return buf_elem_sz[bi] * 8;
+            }
+        }
+        return 0;
+    }
+    if k == ND_IF_STMT {
+        let t: i32 = est_ast_erased_bits(nd_b[nd]);
+        let e: i32 = est_ast_erased_bits(nd_c[nd]);
+        return if t > e { t } else { e };
+    }
+    if k == ND_FOR {
+        let b: i32 = est_ast_erased_bits(nd_d[nd] & BODY_MASK);
+        let s: i32 = if nd_kind[nd_b[nd]] == ND_INT { i32(nd_i64[nd_b[nd]]) } else { 0 };
+        let e: i32 = if nd_kind[nd_c[nd]] == ND_INT { i32(nd_i64[nd_c[nd]]) } else { 1 };
+        let iters: i32 = if e > s { e - s } else { 0 };
+        return b * iters;
+    }
+    0
+}
+
+// ============================================================================
+// AST Deep-Clone & Strict `@reversible` Validation + Inverse Synthesis (`inv_<name>`)
+// ============================================================================
+fn clone_expr(nd: i32) -> i32 {
+    if nd < 0 { return -1; }
+    let k: i32 = nd_kind[nd];
+    let ln: i32 = nd_line[nd];
+    let cl: i32 = nd_col[nd];
+    if k == ND_INT {
+        let r: i32 = alloc_node(ND_INT, 0, 0, 0, 0, ln, cl);
+        nd_i64[r] = nd_i64[nd];
+        return r;
+    }
+    if k == ND_VAR { return alloc_node(ND_VAR, nd_a[nd], 0, 0, 0, ln, cl); }
+    if k == ND_NEG { return alloc_node(ND_NEG, clone_expr(nd_a[nd]), 0, 0, 0, ln, cl); }
+    if k == ND_BIN {
+        return alloc_node(ND_BIN, nd_a[nd], clone_expr(nd_b[nd]), clone_expr(nd_c[nd]), 0, ln, cl);
+    }
+    if k == ND_INDEX {
+        return alloc_node(ND_INDEX, clone_expr(nd_a[nd]), clone_expr(nd_b[nd]), 0, 0, ln, cl);
+    }
+    if k == ND_FIELD {
+        return alloc_node(ND_FIELD, clone_expr(nd_a[nd]), nd_b[nd], 0, 0, ln, cl);
+    }
+    if k == ND_REF {
+        return alloc_node(ND_REF, clone_expr(nd_a[nd]), nd_b[nd], 0, 0, ln, cl);
+    }
+    if k == ND_COMPTIME_CALL {
+        let b2: i32 = if nd_a[nd] == kw_ids[KWI_COMPTIME] { clone_expr(nd_b[nd]) } else { nd_b[nd] };
+        return alloc_node(ND_COMPTIME_CALL, nd_a[nd], b2, nd_c[nd], nd_d[nd], ln, cl);
+    }
+    if k == ND_CALL {
+        let st: i32 = nd_c[nd];
+        let al: i32 = nd_d[nd];
+        let mk: i32 = gstate[9];
+        let mut i: i32 = 0;
+        while i < al { tmp_push(clone_expr(list_buf[st + i])); i = i + 1; }
+        let nst: i32 = flush_tmp_list(mk);
+        return alloc_node(ND_CALL, nd_a[nd], 0, nst, al, ln, cl);
+    }
+    if k == ND_IF_EXPR {
+        return alloc_node(ND_IF_EXPR, clone_expr(nd_a[nd]), clone_block(nd_b[nd]), clone_block(nd_c[nd]), 0, ln, cl);
+    }
+    if k == ND_STRUCT_LIT {
+        let st: i32 = nd_c[nd]; let al: i32 = nd_d[nd];
+        let mk: i32 = gstate[9]; let mut i: i32 = 0;
+        while i < al {
+            tmp_push(list_buf[st + (i << 1)]);
+            tmp_push(clone_expr(list_buf[st + (i << 1) + 1]));
+            i = i + 1;
+        }
+        let nst: i32 = flush_tmp_list(mk);
+        return alloc_node(ND_STRUCT_LIT, nd_a[nd], 0, nst, al, ln, cl);
+    }
+    if k == ND_ENUM_LIT {
+        let st: i32 = nd_c[nd]; let al: i32 = nd_d[nd];
+        let mk: i32 = gstate[9]; let mut i: i32 = 0;
+        while i < al { tmp_push(clone_expr(list_buf[st + i])); i = i + 1; }
+        let nst: i32 = flush_tmp_list(mk);
+        return alloc_node(ND_ENUM_LIT, nd_a[nd], nd_b[nd], nst, al, ln, cl);
+    }
+    if k == ND_MATCH {
+        let sc: i32 = clone_expr(nd_a[nd]);
+        let st: i32 = nd_c[nd]; let na: i32 = nd_d[nd];
+        let mk: i32 = gstate[9]; let mut i: i32 = 0;
+        while i < na {
+            let arm: i32 = list_buf[st + i];
+            let blen: i32 = nd_d[arm] >>> 20;
+            let ab: i32 = clone_block(nd_d[arm] & BODY_MASK);
+            tmp_push(alloc_node(ND_MATCH_ARM, nd_a[arm], nd_b[arm], nd_c[arm], (blen << 20) | ab, nd_line[arm], nd_col[arm]));
+            i = i + 1;
+        }
+        let nst: i32 = flush_tmp_list(mk);
+        return alloc_node(ND_MATCH, sc, 0, nst, na, ln, cl);
+    }
+    if k == ND_BAKE_LUT4 { return alloc_node(ND_BAKE_LUT4, nd_a[nd], clone_expr(nd_b[nd]), 0, 0, ln, cl); }
+    if k == ND_COMPTIME_BLOCK { return alloc_node(ND_COMPTIME_BLOCK, clone_block(nd_a[nd]), 0, 0, 0, ln, cl); }
+    if k == ND_BLOCK { return clone_block(nd); }
+    nd
+}
+
+fn clone_stmt(st: i32) -> i32 {
+    if st < 0 { return -1; }
+    let k: i32 = nd_kind[st];
+    let ln: i32 = nd_line[st];
+    let cl: i32 = nd_col[st];
+    if k == ND_LET { return alloc_node(ND_LET, nd_a[st], nd_b[st], clone_expr(nd_c[st]), nd_d[st], ln, cl); }
+    if k == ND_ASSIGN { return alloc_node(ND_ASSIGN, clone_expr(nd_a[st]), clone_expr(nd_b[st]), 0, 0, ln, cl); }
+    if k == ND_REVOP { return alloc_node(ND_REVOP, nd_a[st], clone_expr(nd_b[st]), clone_expr(nd_c[st]), 0, ln, cl); }
+    if k == ND_SWAP { return alloc_node(ND_SWAP, clone_expr(nd_a[st]), clone_expr(nd_b[st]), 0, 0, ln, cl); }
+    if k == ND_IF_STMT {
+        let eb: i32 = if nd_c[st] >= 0 { clone_block(nd_c[st]) } else { -1 };
+        return alloc_node(ND_IF_STMT, clone_expr(nd_a[st]), clone_block(nd_b[st]), eb, 0, ln, cl);
+    }
+    if k == ND_WHILE { return alloc_node(ND_WHILE, clone_expr(nd_a[st]), clone_block(nd_b[st]), nd_c[st], 0, ln, cl); }
+    if k == ND_FOR {
+        let fl: i32 = nd_d[st] & (0 - 1048576);
+        let nb: i32 = clone_block(nd_d[st] & BODY_MASK);
+        return alloc_node(ND_FOR, nd_a[st], clone_expr(nd_b[st]), clone_expr(nd_c[st]), fl | nb, ln, cl);
+    }
+    if k == ND_RETURN { return alloc_node(ND_RETURN, clone_expr(nd_a[st]), 0, 0, 0, ln, cl); }
+    if k == ND_EXPR_STMT { return alloc_node(ND_EXPR_STMT, clone_expr(nd_a[st]), 0, 0, 0, ln, cl); }
+    if k == ND_BREAK { return alloc_node(ND_BREAK, 0, 0, 0, 0, ln, cl); }
+    if k == ND_MATCH { return clone_expr(st); }
+    if k == ND_COMPTIME_FOR { return alloc_node(ND_COMPTIME_FOR, nd_a[st], nd_b[st], clone_block(nd_c[st]), 0, ln, cl); }
+    st
+}
+
+fn clone_block(blk: i32) -> i32 {
+    if blk < 0 { return -1; }
+    let sst: i32 = nd_c[blk];
+    let slen: i32 = nd_d[blk];
+    let mk: i32 = gstate[9];
+    let mut i: i32 = 0;
+    while i < slen { tmp_push(clone_stmt(list_buf[sst + i])); i = i + 1; }
+    let nst: i32 = flush_tmp_list(mk);
+    alloc_node(ND_BLOCK, clone_expr(nd_a[blk]), 0, nst, slen, nd_line[blk], nd_col[blk])
+}
+
+fn expr_syntactic_eq(a: i32, b: i32) -> i32 {
+    if a < 0 || b < 0 { return 0; }
+    let ka: i32 = nd_kind[a];
+    if ka != nd_kind[b] { return 0; }
+    if ka == ND_INT { return nd_i64[a] == nd_i64[b]; }
+    if ka == ND_VAR { return nd_a[a] == nd_a[b]; }
+    if ka == ND_INDEX {
+        return expr_syntactic_eq(nd_a[a], nd_a[b]) != 0 && expr_syntactic_eq(nd_b[a], nd_b[b]) != 0;
+    }
+    if ka == ND_FIELD {
+        return nd_b[a] == nd_b[b] && expr_syntactic_eq(nd_a[a], nd_a[b]) != 0;
+    }
+    0
+}
+
+// Conservative sound aliasing test between two places (matches Rust `reversible.rs::places_may_alias`)
+fn place_root_sym(nd: i32) -> i32 {
+    let mut cur: i32 = nd;
+    while nd_kind[cur] == ND_INDEX || nd_kind[cur] == ND_FIELD { cur = nd_a[cur]; }
+    if nd_kind[cur] == ND_VAR { return nd_a[cur]; }
+    -1
+}
+
+fn expr_uses_in_scope_var(nd: i32) -> i32 {
+    if nd < 0 { return 0; }
+    let k: i32 = nd_kind[nd];
+    if k == ND_VAR { return sv_find(nd_a[nd]) >= 0; }
+    if k == ND_NEG { return expr_uses_in_scope_var(nd_a[nd]); }
+    if k == ND_BIN { return expr_uses_in_scope_var(nd_b[nd]) | expr_uses_in_scope_var(nd_c[nd]); }
+    0
+}
+
+fn try_eval_const_pure(nd: i32) -> i32 {
+    // Returns 1 if `nd` is a pure constant (value written to `magic_out[0]`), else 0 without setting error.
+    let k: i32 = nd_kind[nd];
+    if k == ND_INT { magic_out[0] = nd_i64[nd]; return 1; }
+    if k == ND_VAR {
+        if sv_find(nd_a[nd]) >= 0 { return 0; } // shadowed by in-scope param or local!
+        let ci: i32 = find_const(nd_a[nd]);
+        if ci >= 0 && cst_evaled[ci] == 2 { magic_out[0] = cst_val[ci]; return 1; }
+    }
+    if k == ND_NEG && try_eval_const_pure(nd_a[nd]) != 0 {
+        magic_out[0] = i64(0) - magic_out[0];
+        return 1;
+    }
+    0
+}
+
+scratch buffer pa_k1[16]: i32;
+scratch buffer pa_v1[16]: i32;
+scratch buffer pa_k2[16]: i32;
+scratch buffer pa_v2[16]: i32;
+
+fn places_may_alias(p1: i32, p2: i32) -> i32 {
+    if expr_syntactic_eq(p1, p2) != 0 { return 1; }
+    let r1: i32 = place_root_sym(p1);
+    let r2: i32 = place_root_sym(p2);
+    // Conservative: unknown/non-variable root may alias anything!
+    if r1 < 0 || r2 < 0 { return 1; }
+    if r1 != r2 {
+        let l1: i32 = sv_find(r1);
+        let l2: i32 = sv_find(r2);
+        let m1: i32 = if l1 >= 0 { ty_mod(sv_ty[l1]) } else { 0 };
+        let m2: i32 = if l2 >= 0 { ty_mod(sv_ty[l2]) } else { 0 };
+        // Any local ref/slice (`let r = ...`, scope > 0) may alias anything!
+        if (l1 >= 0 && m1 != 0 && sv_scope[l1] > 0) || (l2 >= 0 && m2 != 0 && sv_scope[l2] > 0) { return 1; }
+        // A ref/slice param may alias any global buffer or SoA!
+        if (l1 >= 0 && m1 != 0 && l2 < 0 && (find_buf(r2) >= 0 || find_soa(r2) >= 0))
+            || (l2 >= 0 && m2 != 0 && l1 < 0 && (find_buf(r1) >= 0 || find_soa(r1) >= 0))
+        {
+            return 1;
+        }
+        return 0;
+    }
+    // Collect root-to-leaf path steps for both places so mismatched depths (e.g. `buf[0]` vs `buf[0][1]` or `s.a` vs `s.a.b`) never falsely compare unrelated steps!
+    let mut n1: i32 = 0;
+    let mut c1: i32 = p1;
+    while (nd_kind[c1] == ND_INDEX || nd_kind[c1] == ND_FIELD) && n1 < 16 {
+        pa_k1[n1] = nd_kind[c1];
+        pa_v1[n1] = nd_b[c1];
+        c1 = nd_a[c1];
+        n1 = n1 + 1;
+    }
+    let mut n2: i32 = 0;
+    let mut c2: i32 = p2;
+    while (nd_kind[c2] == ND_INDEX || nd_kind[c2] == ND_FIELD) && n2 < 16 {
+        pa_k2[n2] = nd_kind[c2];
+        pa_v2[n2] = nd_b[c2];
+        c2 = nd_a[c2];
+        n2 = n2 + 1;
+    }
+    let lim: i32 = if n1 < n2 { n1 } else { n2 };
+    let mut step: i32 = 0;
+    while step < lim {
+        let i1: i32 = n1 - 1 - step;
+        let i2: i32 = n2 - 1 - step;
+        if pa_k1[i1] == ND_FIELD && pa_k2[i2] == ND_FIELD {
+            if resolve_ct_field_sym(pa_v1[i1]) != resolve_ct_field_sym(pa_v2[i2]) { return 0; }
+        } else if pa_k1[i1] == ND_INDEX && pa_k2[i2] == ND_INDEX {
+            let ok1: i32 = try_eval_const_pure(pa_v1[i1]);
+            let cv1: i64 = magic_out[0];
+            let ok2: i32 = try_eval_const_pure(pa_v2[i2]);
+            let cv2: i64 = magic_out[0];
+            if ok1 != 0 && ok2 != 0 && cv1 != cv2 { return 0; }
+        }
+        step = step + 1;
+    }
+    1
+}
+
+fn expr_may_alias_place(hay: i32, tgt: i32) -> i32 {
+    if hay < 0 { return 0; }
+    let k: i32 = nd_kind[hay];
+    if k == ND_VAR || k == ND_INDEX || k == ND_FIELD {
+        if places_may_alias(hay, tgt) != 0 { return 1; }
+        return target_indices_may_alias(hay, tgt);
+    }
+    if k == ND_NEG || k == ND_REF { return expr_may_alias_place(nd_a[hay], tgt); }
+    if k == ND_BIN {
+        if expr_may_alias_place(nd_b[hay], tgt) != 0 { return 1; }
+        return expr_may_alias_place(nd_c[hay], tgt);
+    }
+    if k == ND_CALL {
+        // Raw memory loads/stores inside a @reversible RHS may read/write `tgt` or mutate state!
+        let bi: i32 = find_builtin(nd_a[hay]);
+        if bi >= 0 && (bi_kind[bi] == BIK_LOAD || bi_kind[bi] == BIK_STORE || bi_kind[bi] == BIK_VLOAD || bi_kind[bi] == BIK_VSTORE) {
+            return 1;
+        }
+        // Any non-@pure user function call inside a @reversible RHS may read/write `tgt`!
+        let cfi: i32 = find_fn(nd_a[hay]);
+        if cfi >= 0 && (fn_flags[cfi] & 8) == 0 { return 1; }
+        let st: i32 = nd_c[hay];
+        let n: i32 = nd_d[hay];
+        let mut i: i32 = 0;
+        while i < n {
+            if expr_may_alias_place(list_buf[st + i], tgt) != 0 { return 1; }
+            i = i + 1;
+        }
+        return 0;
+    }
+    if k == ND_STRUCT_LIT {
+        let st: i32 = nd_c[hay];
+        let n: i32 = nd_d[hay];
+        let mut i: i32 = 0;
+        while i < n {
+            if expr_may_alias_place(list_buf[st + (i << 1) + 1], tgt) != 0 { return 1; }
+            i = i + 1;
+        }
+        return 0;
+    }
+    if k == ND_ENUM_LIT {
+        let st: i32 = nd_c[hay];
+        let n: i32 = nd_d[hay];
+        let mut i: i32 = 0;
+        while i < n {
+            if expr_may_alias_place(list_buf[st + i], tgt) != 0 { return 1; }
+            i = i + 1;
+        }
+        return 0;
+    }
+    if k == ND_IF_EXPR {
+        if expr_may_alias_place(nd_a[hay], tgt) != 0 { return 1; }
+        if block_may_alias_place(nd_b[hay], tgt) != 0 { return 1; }
+        return block_may_alias_place(nd_c[hay], tgt);
+    }
+    if k == ND_MATCH {
+        if expr_may_alias_place(nd_a[hay], tgt) != 0 { return 1; }
+        let st: i32 = nd_c[hay];
+        let n: i32 = nd_d[hay];
+        let mut i: i32 = 0;
+        while i < n {
+            if block_may_alias_place(nd_d[list_buf[st + i]] & BODY_MASK, tgt) != 0 { return 1; }
+            i = i + 1;
+        }
+        return 0;
+    }
+    if k == ND_BLOCK { return block_may_alias_place(hay, tgt); }
+    if k == ND_BAKE_LUT4 { return expr_may_alias_place(nd_b[hay], tgt); }
+    if k == ND_INT || k == ND_COMPTIME_CALL || k == ND_COMPTIME_BLOCK { return 0; }
+    1 // fail-closed on any unhandled AST kind
+}
+
+fn block_may_alias_place(blk: i32, tgt: i32) -> i32 {
+    if blk < 0 { return 0; }
+    let st: i32 = nd_c[blk];
+    let n: i32 = nd_d[blk];
+    let mut i: i32 = 0;
+    while i < n {
+        let s: i32 = list_buf[st + i];
+        let sk: i32 = nd_kind[s];
+        if sk == ND_LET && expr_may_alias_place(nd_c[s], tgt) != 0 { return 1; }
+        // Any mutation, early return, or unbounded loop inside a @reversible RHS expression breaks invertibility!
+        if sk == ND_ASSIGN || sk == ND_REVOP || sk == ND_SWAP || sk == ND_WHILE || sk == ND_RETURN { return 1; }
+        if sk == ND_IF_STMT {
+            if expr_may_alias_place(nd_a[s], tgt) != 0 || block_may_alias_place(nd_b[s], tgt) != 0 || block_may_alias_place(nd_c[s], tgt) != 0 { return 1; }
+        }
+        if sk == ND_FOR {
+            if expr_may_alias_place(nd_b[s], tgt) != 0 || expr_may_alias_place(nd_c[s], tgt) != 0 || block_may_alias_place(nd_d[s] & BODY_MASK, tgt) != 0 { return 1; }
+        }
+        if sk == ND_COMPTIME_FOR && block_may_alias_place(nd_c[s], tgt) != 0 { return 1; }
+        if sk == ND_EXPR_STMT && expr_may_alias_place(nd_a[s], tgt) != 0 { return 1; }
+        i = i + 1;
+    }
+    expr_may_alias_place(nd_a[blk], tgt)
+}
+
+fn target_indices_may_alias(place: i32, tgt: i32) -> i32 {
+    let mut cur: i32 = place;
+    while nd_kind[cur] == ND_INDEX || nd_kind[cur] == ND_FIELD {
+        if nd_kind[cur] == ND_INDEX && expr_may_alias_place(nd_b[cur], tgt) != 0 {
+            return 1;
+        }
+        cur = nd_a[cur];
+    }
+    if nd_kind[cur] != ND_VAR {
+        return expr_may_alias_place(cur, tgt);
+    }
+    0
+}
+
+fn infer_rev_target_ty(fi: i32, target: i32) -> i32 {
+    let k: i32 = nd_kind[target];
+    if k == ND_VAR {
+        let sym: i32 = nd_a[target];
+        let ps: i32 = fn_pstart[fi];
+        let pl: i32 = fn_plen[fi];
+        let mut i: i32 = 0;
+        while i < pl {
+            if pm_sym[ps + i] == sym { return ty_base(pm_ty[ps + i]); }
+            i = i + 1;
+        }
+        return TY_I32;
+    }
+    if k == ND_FIELD {
+        let base: i32 = nd_a[target];
+        if nd_kind[base] == ND_VAR {
+            let bsym: i32 = nd_a[base];
+            let ps: i32 = fn_pstart[fi];
+            let pl: i32 = fn_plen[fi];
+            let mut is_pm: i32 = 0;
+            let mut pk: i32 = 0;
+            while pk < pl { if pm_sym[ps + pk] == bsym { is_pm = 1; break; } pk = pk + 1; }
+            if is_pm == 0 {
+                let soi: i32 = find_soa(bsym);
+                if soi >= 0 {
+                    let fs: i32 = soa_fstart[soi];
+                    let fl: i32 = soa_flen[soi];
+                    let mut i: i32 = 0;
+                    while i < fl {
+                        if soaf_sym[fs + i] == nd_b[target] { return soaf_ty[fs + i]; }
+                        i = i + 1;
+                    }
+                }
+            }
+        }
+        let bt: i32 = infer_rev_target_ty(fi, base);
+        let bb: i32 = ty_base(bt);
+        if bb >= TY_STRUCT_BASE && bb < TY_ENUM_BASE {
+            let sfi: i32 = find_struct_field(bb - TY_STRUCT_BASE, nd_b[target]);
+            if sfi >= 0 { return sf_ty[sfi]; }
+        }
+        return TY_I32;
+    }
+    if k == ND_INDEX {
+        let mut cur: i32 = nd_a[target];
+        while nd_kind[cur] == ND_INDEX { cur = nd_a[cur]; }
+        if nd_kind[cur] == ND_FIELD {
+            return infer_rev_target_ty(fi, cur);
+        }
+        if nd_kind[cur] == ND_VAR {
+            let sym: i32 = nd_a[cur];
+            let ps: i32 = fn_pstart[fi];
+            let pl: i32 = fn_plen[fi];
+            let mut i: i32 = 0;
+            while i < pl {
+                if pm_sym[ps + i] == sym { return ty_base(pm_ty[ps + i]); }
+                i = i + 1;
+            }
+            let bi: i32 = find_buf(sym);
+            if bi >= 0 { return buf_elem_ty[bi]; }
+        }
+    }
+    TY_I32
+}
+
+fn rev_callee_mutates_expr(cfi: i32, expr: i32, depth: i32) -> i32 {
+    if depth > 16 || cfi < 0 || fn_body[cfi] < 0 { return 1; }
+    let saved_sv: i32 = sv_meta[0];
+    let cps: i32 = fn_pstart[cfi];
+    let cpl: i32 = fn_plen[cfi];
+    let mut pk: i32 = 0;
+    while pk < cpl { sv_push(pm_sym[cps + pk], pm_ty[cps + pk]); pk = pk + 1; }
+    let body: i32 = fn_body[cfi];
+    let sst: i32 = nd_c[body];
+    let slen: i32 = nd_d[body];
+    let mut i: i32 = 0;
+    let mut mutates: i32 = 0;
+    while i < slen && mutates == 0 {
+        let st: i32 = list_buf[sst + i];
+        let sk: i32 = nd_kind[st];
+        if sk == ND_REVOP {
+            if expr_may_alias_place(expr, nd_b[st]) != 0 { mutates = 1; }
+        } else if sk == ND_SWAP {
+            if expr_may_alias_place(expr, nd_a[st]) != 0 || expr_may_alias_place(expr, nd_b[st]) != 0 { mutates = 1; }
+        } else if sk == ND_EXPR_STMT && nd_kind[nd_a[st]] == ND_CALL {
+            let sub_fi: i32 = find_fn(nd_a[nd_a[st]]);
+            if rev_callee_mutates_expr(sub_fi, expr, depth + 1) != 0 { mutates = 1; }
+        } else {
+            mutates = 1;
+        }
+        i = i + 1;
+    }
+    sv_meta[0] = saved_sv;
+    mutates
+}
+
+fn synthesize_reversible_inverses() {
+    let orig_nf: i32 = gstate[24];
+    let mut fi: i32 = 0;
+    while fi < orig_nf && has_err() == 0 {
+        if (fn_flags[fi] & 32) != 0 {
+            let body: i32 = fn_body[fi];
+            if nd_a[body] >= 0 || fn_ret_ty[fi] != TY_VOID {
+                set_err(-61, nd_line[body], nd_col[body]);
+                return;
+            }
+            // Populate `sv_*` with `fi`'s params so `try_eval_const_pure` respects param shadowing!
+            sv_meta[0] = 0; sv_meta[1] = 0;
+            let rps: i32 = fn_pstart[fi];
+            let rpl: i32 = fn_plen[fi];
+            let mut rpk: i32 = 0;
+            while rpk < rpl { sv_push(pm_sym[rps + rpk], pm_ty[rps + rpk]); rpk = rpk + 1; }
+            let sst: i32 = nd_c[body];
+            let slen: i32 = nd_d[body];
+            let mk: i32 = gstate[9];
+            let mut si: i32 = slen - 1;
+            while si >= 0 {
+                let st: i32 = list_buf[sst + si];
+                let sk: i32 = nd_kind[st];
+                let ln: i32 = nd_line[st];
+                let cl: i32 = nd_col[st];
+                if sk == ND_REVOP {
+                    let rop: i32 = nd_a[st];
+                    let tgt: i32 = nd_b[st];
+                    let rhs: i32 = nd_c[st];
+                    if target_indices_may_alias(tgt, tgt) != 0 {
+                        set_err(-64, ln, cl);
+                        return;
+                    }
+                    if rop == 3 {
+                        // *= odd const -> *= mod_inv(c)
+                        let tty: i32 = infer_rev_target_ty(fi, tgt);
+                        if tty != TY_I32 && tty != TY_I64 && tty != TY_V128 {
+                            set_err(-62, ln, cl);
+                            return;
+                        }
+                        if expr_uses_in_scope_var(rhs) != 0 { set_err(-62, ln, cl); return; }
+                        let c64: i64 = eval_const_expr(rhs);
+                        if has_err() != 0 || (i32(c64) & 1) == 0 { set_err(-62, ln, cl); return; }
+                        let inv64: i64 = if tty == TY_I64 { mod_inv_u64(c64) } else { i64(mod_inv_u32(i32(c64))) };
+                        let inv_nd: i32 = alloc_node(ND_INT, 0, 0, 0, 0, ln, cl);
+                        nd_i64[inv_nd] = inv64;
+                        tmp_push(alloc_node(ND_REVOP, 3, clone_expr(tgt), inv_nd, 0, ln, cl));
+                    } else if rop == 2 && nd_kind[rhs] == ND_BIN
+                        && (nd_a[rhs] == BIN_SHRU || nd_a[rhs] == BIN_SHL)
+                        && expr_syntactic_eq(nd_b[rhs], tgt) != 0
+                    {
+                        // Self-xorshift `x ^= x >>> k` or `x ^= x << k`: emit doubling sequence!
+                        let shop: i32 = nd_a[rhs];
+                        let tty: i32 = infer_rev_target_ty(fi, tgt);
+                        if tty != TY_I32 && tty != TY_I64 { set_err(-63, ln, cl); return; }
+                        if expr_uses_in_scope_var(nd_c[rhs]) != 0 { set_err(-63, ln, cl); return; }
+                        let k64: i64 = eval_const_expr(nd_c[rhs]);
+                        let width: i32 = if tty == TY_I64 { 64 } else { 32 };
+                        if has_err() != 0 || k64 <= i64(0) || k64 >= i64(width) { set_err(-63, ln, cl); return; }
+                        let mut step: i32 = i32(k64);
+                        while step < width {
+                            let cnd: i32 = alloc_node(ND_INT, 0, 0, 0, 0, ln, cl);
+                            nd_i64[cnd] = i64(step);
+                            let sh_e: i32 = alloc_node(ND_BIN, shop, clone_expr(tgt), cnd, 0, ln, cl);
+                            tmp_push(alloc_node(ND_REVOP, 2, clone_expr(tgt), sh_e, 0, ln, cl));
+                            step = step << 1;
+                        }
+                    } else {
+                        // Strict bijectivity check: RHS MUST NOT alias target!
+                        if expr_may_alias_place(rhs, tgt) != 0 {
+                            set_err(-64, ln, cl);
+                            return;
+                        }
+                        let inv_op: i32 = if rop == 0 { 1 } else if rop == 1 { 0 } else { 2 };
+                        tmp_push(alloc_node(ND_REVOP, inv_op, clone_expr(tgt), clone_expr(rhs), 0, ln, cl));
+                    }
+                } else if sk == ND_SWAP {
+                    let pa: i32 = nd_a[st];
+                    let pb: i32 = nd_b[st];
+                    if target_indices_may_alias(pa, pa) != 0 || target_indices_may_alias(pa, pb) != 0
+                        || target_indices_may_alias(pb, pa) != 0 || target_indices_may_alias(pb, pb) != 0
+                    {
+                        set_err(-64, ln, cl);
+                        return;
+                    }
+                    tmp_push(alloc_node(ND_SWAP, clone_expr(pa), clone_expr(pb), 0, 0, ln, cl));
+                } else if sk == ND_EXPR_STMT && nd_kind[nd_a[st]] == ND_CALL {
+                    let call_nd: i32 = nd_a[st];
+                    let cfi: i32 = find_fn(nd_a[call_nd]);
+                    if cfi < 0 || cfi >= orig_nf || (fn_flags[cfi] & 32) == 0 {
+                        set_err(-64, ln, cl);
+                        return;
+                    }
+                    // Reject nested `@reversible` call if any arg reads a place mutated by `cfi` OR aliases a `&mut` arg!
+                    let cast: i32 = nd_c[call_nd];
+                    let calen: i32 = nd_d[call_nd];
+                    let cps: i32 = fn_pstart[cfi];
+                    let cpl: i32 = fn_plen[cfi];
+                    let mut cai: i32 = 0;
+                    while cai < calen {
+                        let a_i: i32 = list_buf[cast + cai];
+                        if rev_callee_mutates_expr(cfi, a_i, 0) != 0 {
+                            set_err(-64, ln, cl);
+                            return;
+                        }
+                        if cai < cpl {
+                            let md: i32 = ty_mod(pm_ty[cps + cai]);
+                            if md == 2 || md == 4 {
+                                let tgt_i: i32 = if nd_kind[a_i] == ND_REF { nd_a[a_i] } else { a_i };
+                                let mut caj: i32 = 0;
+                                while caj < calen {
+                                    if caj != cai && expr_may_alias_place(list_buf[cast + caj], tgt_i) != 0 {
+                                        set_err(-64, ln, cl);
+                                        return;
+                                    }
+                                    caj = caj + 1;
+                                }
+                            }
+                        }
+                        cai = cai + 1;
+                    }
+                    let inv_nm: i32 = intern_prefixed_4('i','n','v','_', nd_a[call_nd]);
+                    let cloned_c: i32 = clone_expr(call_nd);
+                    nd_a[cloned_c] = inv_nm;
+                    tmp_push(alloc_node(ND_EXPR_STMT, cloned_c, 0, 0, 0, ln, cl));
+                } else {
+                    set_err(-64, ln, cl);
+                    return;
+                }
+                si = si - 1;
+            }
+            let rlen: i32 = gstate[9] - mk;
+            let rst: i32 = flush_tmp_list(mk);
+            let inv_body: i32 = alloc_node(ND_BLOCK, -1, 0, rst, rlen, nd_line[body], nd_col[body]);
+            let inv_sym: i32 = intern_prefixed_4('i','n','v','_', fn_sym[fi]);
+            if find_fn(inv_sym) >= 0 { set_err(-64, 0, 0); return; }
+            let nfi: i32 = gstate[24];
+            if nfi >= MAX_FUNCS { set_err(-47, 0, 0); return; }
+            reg_sym_fn(inv_sym, nfi);
+            fn_flags[nfi] = (fn_flags[fi] & 3) | 32; // preserve export/inline + reversible!
+            fn_bitslice_w[nfi] = 0;
+            fn_pstart[nfi] = fn_pstart[fi];
+            fn_plen[nfi] = fn_plen[fi];
+            fn_ret_ty[nfi] = TY_VOID;
+            fn_body[nfi] = inv_body;
+            fn_fuse_k[nfi] = 0;
+            fn_slice_start[nfi] = 0;
+            fn_slice_len[nfi] = 0;
+            fn_wasm_idx[nfi] = -1;
+            fn_synth_kind[nfi] = SYNTH_NONE;
+            fn_synth_src[nfi] = -1;
+            gstate[24] = nfi + 1;
+            sv_meta[0] = 0; sv_meta[1] = 0;
+        }
+        fi = fi + 1;
+    }
+    sv_meta[0] = 0; sv_meta[1] = 0;
+}

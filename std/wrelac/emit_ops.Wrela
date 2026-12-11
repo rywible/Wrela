@@ -1,0 +1,704 @@
+// std/wrelac/emit_ops.Wrela — Low-Level WASM Instruction Emitters, Builtin Codegen,
+// Magic Constant Division Emitters & Built-in Binary Opcode Auditor.
+
+use "sema.Wrela";
+
+// Temp local indices reserved in EVERY compiled function right after its WASM params:
+//   tbase + 0..7 : 8 x i32 temps
+//   tbase + 8..11: 4 x i64 temps
+//   tbase + 12..15: 4 x v128 temps
+//   tbase + 16   : frame_base (i32)
+// Stored in `cg_state[0] = tbase`.
+scratch buffer cg_state[32]: i32;
+// cg_state:
+//   0: tbase (base local idx of reserved temps)
+//   1: cur_fn_idx
+//   2: n_wasm_params
+//   3: n_extra_locs
+//   4: frame_bytes
+//   5: ret_ptr_loc (-1 if scalar/void return)
+//   6: scope_depth
+//   7: loc_count
+//   8: ctrl_depth
+//   9: loop_sp
+//  10: cur_ret_ty
+
+inline fn ti32(k: i32) -> i32 { cg_state[0] + k }
+inline fn ti64(k: i32) -> i32 { cg_state[0] + 8 + k }
+inline fn tv128(k: i32) -> i32 { cg_state[0] + 12 + k }
+inline fn tframe() -> i32 { cg_state[0] + 16 }
+
+inline fn eb_const32(v: i32) { emit_b(65); emit_b_sleb32(v); }
+inline fn eb_const64(v: i64) { emit_b(66); emit_b_sleb64(v); }
+inline fn eb_lget(idx: i32) { emit_b(32); emit_b_uleb(idx); }
+inline fn eb_lset(idx: i32) { emit_b(33); emit_b_uleb(idx); }
+inline fn eb_ltee(idx: i32) { emit_b(34); emit_b_uleb(idx); }
+inline fn eb_simd(sub: i32) { emit_b(253); emit_b_uleb(sub); }
+
+fn wasm_valtype(t: i32) -> i32 {
+    if ty_mod(t) != 0 { return 127; } // i32 ptr
+    let b: i32 = ty_base(t);
+    if b == TY_I64 { return 126; }    // 0x7E i64
+    if b == TY_V128 { return 123; }   // 0x7B v128
+    if b == TY_VOID { return 64; }    // 0x40 empty
+    127                               // 0x7F i32
+}
+
+fn emit_mem_load(ety: i32, off: i32) {
+    if ty_mod(ety) != 0 {
+        emit_b(40); emit_b(2); emit_b_uleb(off); // ref/ptr is always 4-byte i32
+        return;
+    }
+    let b: i32 = ty_base(ety);
+    if b == TY_U8 {
+        emit_b(45); emit_b(0); emit_b_uleb(off); // i32.load8_u
+    } else if b == TY_U16 {
+        emit_b(47); emit_b(1); emit_b_uleb(off); // i32.load16_u
+    } else if b == TY_I64 {
+        emit_b(41); emit_b(3); emit_b_uleb(off); // i64.load
+    } else if b == TY_V128 {
+        eb_simd(0); emit_b(4); emit_b_uleb(off); // v128.load
+    } else {
+        emit_b(40); emit_b(2); emit_b_uleb(off); // i32.load
+    }
+}
+
+fn emit_mem_store(ety: i32, off: i32) {
+    if ty_mod(ety) != 0 {
+        emit_b(54); emit_b(2); emit_b_uleb(off); // ref/ptr is always 4-byte i32
+        return;
+    }
+    let b: i32 = ty_base(ety);
+    if b == TY_U8 {
+        emit_b(58); emit_b(0); emit_b_uleb(off); // i32.store8
+    } else if b == TY_U16 {
+        emit_b(59); emit_b(1); emit_b_uleb(off); // i32.store16
+    } else if b == TY_I64 {
+        emit_b(55); emit_b(3); emit_b_uleb(off); // i64.store
+    } else if b == TY_V128 {
+        eb_simd(11); emit_b(4); emit_b_uleb(off); // v128.store
+    } else {
+        emit_b(54); emit_b(2); emit_b_uleb(off); // i32.store
+    }
+}
+
+// Copy `nbytes` from `src_loc` (i32 ptr local) to `dst_loc` (i32 ptr local)
+fn emit_memcpy_locs(dst_loc: i32, src_loc: i32, nbytes: i32) {
+    let mut off: i32 = 0;
+    while off + 16 <= nbytes {
+        eb_lget(dst_loc);
+        eb_lget(src_loc);
+        eb_simd(0); emit_b(4); emit_b_uleb(off);
+        eb_simd(11); emit_b(4); emit_b_uleb(off);
+        off = off + 16;
+    }
+    while off + 8 <= nbytes {
+        eb_lget(dst_loc);
+        eb_lget(src_loc);
+        emit_b(41); emit_b(3); emit_b_uleb(off);
+        emit_b(55); emit_b(3); emit_b_uleb(off);
+        off = off + 8;
+    }
+    while off + 4 <= nbytes {
+        eb_lget(dst_loc);
+        eb_lget(src_loc);
+        emit_b(40); emit_b(2); emit_b_uleb(off);
+        emit_b(54); emit_b(2); emit_b_uleb(off);
+        off = off + 4;
+    }
+    while off < nbytes {
+        eb_lget(dst_loc);
+        eb_lget(src_loc);
+        emit_b(45); emit_b(0); emit_b_uleb(off);
+        emit_b(58); emit_b(0); emit_b_uleb(off);
+        off = off + 1;
+    }
+}
+
+// Emit 3-stage `fwht8_i16x8` (optional overflow check on `[-4096, 4095]`)
+// Input v128 is on top of WASM stack; leaves output v128 on stack.
+fn emit_fwht8_body(checked: i32) {
+    let lv: i32 = tv128(0);
+    let la: i32 = tv128(1);
+    let lb: i32 = tv128(2);
+    eb_lset(lv);
+    if checked != 0 {
+        // Check any lane < -4096 or > 4095 -> trap
+        eb_lget(lv);
+        eb_const32(-4096);
+        eb_simd(16); // i16x8.splat
+        eb_simd(47); // i16x8.lt_s
+        eb_lget(lv);
+        eb_const32(4095);
+        eb_simd(16); // i16x8.splat
+        eb_simd(49); // i16x8.gt_s
+        eb_simd(80); // v128.or
+        eb_simd(83); // v128.any_true
+        emit_b(4); emit_b(64); // if (void)
+        emit_b(0);             // unreachable
+        emit_b(11);            // end
+    }
+    // Stage 1: stride 1
+    eb_lget(lv); eb_lget(lv);
+    eb_simd(13);
+    emit_b(0); emit_b(1); emit_b(0); emit_b(1); emit_b(4); emit_b(5); emit_b(4); emit_b(5);
+    emit_b(8); emit_b(9); emit_b(8); emit_b(9); emit_b(12); emit_b(13); emit_b(12); emit_b(13);
+    eb_lset(la);
+    eb_lget(lv); eb_lget(lv);
+    eb_simd(13);
+    emit_b(2); emit_b(3); emit_b(2); emit_b(3); emit_b(6); emit_b(7); emit_b(6); emit_b(7);
+    emit_b(10); emit_b(11); emit_b(10); emit_b(11); emit_b(14); emit_b(15); emit_b(14); emit_b(15);
+    eb_lset(lb);
+    eb_lget(la); eb_lget(lb); eb_simd(142);
+    eb_lget(la); eb_lget(lb); eb_simd(145);
+    eb_simd(13);
+    emit_b(0); emit_b(1); emit_b(18); emit_b(19); emit_b(4); emit_b(5); emit_b(22); emit_b(23);
+    emit_b(8); emit_b(9); emit_b(26); emit_b(27); emit_b(12); emit_b(13); emit_b(30); emit_b(31);
+    eb_lset(lv);
+
+    // Stage 2: stride 2
+    eb_lget(lv); eb_lget(lv);
+    eb_simd(13);
+    emit_b(0); emit_b(1); emit_b(2); emit_b(3); emit_b(0); emit_b(1); emit_b(2); emit_b(3);
+    emit_b(8); emit_b(9); emit_b(10); emit_b(11); emit_b(8); emit_b(9); emit_b(10); emit_b(11);
+    eb_lset(la);
+    eb_lget(lv); eb_lget(lv);
+    eb_simd(13);
+    emit_b(4); emit_b(5); emit_b(6); emit_b(7); emit_b(4); emit_b(5); emit_b(6); emit_b(7);
+    emit_b(12); emit_b(13); emit_b(14); emit_b(15); emit_b(12); emit_b(13); emit_b(14); emit_b(15);
+    eb_lset(lb);
+    eb_lget(la); eb_lget(lb); eb_simd(142);
+    eb_lget(la); eb_lget(lb); eb_simd(145);
+    eb_simd(13);
+    emit_b(0); emit_b(1); emit_b(2); emit_b(3); emit_b(20); emit_b(21); emit_b(22); emit_b(23);
+    emit_b(8); emit_b(9); emit_b(10); emit_b(11); emit_b(28); emit_b(29); emit_b(30); emit_b(31);
+    eb_lset(lv);
+
+    // Stage 3: stride 4
+    eb_lget(lv); eb_lget(lv);
+    eb_simd(13);
+    emit_b(0); emit_b(1); emit_b(2); emit_b(3); emit_b(4); emit_b(5); emit_b(6); emit_b(7);
+    emit_b(0); emit_b(1); emit_b(2); emit_b(3); emit_b(4); emit_b(5); emit_b(6); emit_b(7);
+    eb_lset(la);
+    eb_lget(lv); eb_lget(lv);
+    eb_simd(13);
+    emit_b(8); emit_b(9); emit_b(10); emit_b(11); emit_b(12); emit_b(13); emit_b(14); emit_b(15);
+    emit_b(8); emit_b(9); emit_b(10); emit_b(11); emit_b(12); emit_b(13); emit_b(14); emit_b(15);
+    eb_lset(lb);
+    eb_lget(la); eb_lget(lb); eb_simd(142);
+    eb_lget(la); eb_lget(lb); eb_simd(145);
+    eb_simd(13);
+    emit_b(0); emit_b(1); emit_b(2); emit_b(3); emit_b(4); emit_b(5); emit_b(6); emit_b(7);
+    emit_b(24); emit_b(25); emit_b(26); emit_b(27); emit_b(28); emit_b(29); emit_b(30); emit_b(31);
+}
+
+// ============================================================================
+// Four-Russians 4-Bit Swizzle Table/Sum, 5/3 Le Gall Wavelet Lifting & NTT SIMD
+// ============================================================================
+// Stack: [w0, w1, w2, w3] (4 x i32) -> [tbl: v128] (16 signed-byte partial sums in 4 SIMD ops!)
+fn emit_fr4_table_body() {
+    let lw3: i32 = ti32(3); let lw2: i32 = ti32(2); let lw1: i32 = ti32(1); let lw0: i32 = ti32(0);
+    eb_lset(lw3); eb_lset(lw2); eb_lset(lw1); eb_lset(lw0);
+    eb_lget(lw0); eb_simd(15); // i8x16.splat(w0)
+    eb_simd(12);
+    emit_b(0); emit_b(255); emit_b(0); emit_b(255); emit_b(0); emit_b(255); emit_b(0); emit_b(255);
+    emit_b(0); emit_b(255); emit_b(0); emit_b(255); emit_b(0); emit_b(255); emit_b(0); emit_b(255);
+    eb_simd(78); // v128.and
+    eb_lget(lw1); eb_simd(15);
+    eb_simd(12);
+    emit_b(0); emit_b(0); emit_b(255); emit_b(255); emit_b(0); emit_b(0); emit_b(255); emit_b(255);
+    emit_b(0); emit_b(0); emit_b(255); emit_b(255); emit_b(0); emit_b(0); emit_b(255); emit_b(255);
+    eb_simd(78); eb_simd(110); // i8x16.add
+    eb_lget(lw2); eb_simd(15);
+    eb_simd(12);
+    emit_b(0); emit_b(0); emit_b(0); emit_b(0); emit_b(255); emit_b(255); emit_b(255); emit_b(255);
+    emit_b(0); emit_b(0); emit_b(0); emit_b(0); emit_b(255); emit_b(255); emit_b(255); emit_b(255);
+    eb_simd(78); eb_simd(110);
+    eb_lget(lw3); eb_simd(15);
+    eb_simd(12);
+    emit_b(0); emit_b(0); emit_b(0); emit_b(0); emit_b(0); emit_b(0); emit_b(0); emit_b(0);
+    emit_b(255); emit_b(255); emit_b(255); emit_b(255); emit_b(255); emit_b(255); emit_b(255); emit_b(255);
+    eb_simd(78); eb_simd(110);
+}
+
+// Stack: [tbl: v128, nibbles16: v128] -> [sum: i32] (16 parallel 4-bit dot products, 0 multiplies!)
+fn emit_fr4_swizzle_sum_body() {
+    let lv: i32 = tv128(0);
+    eb_simd(14);  // i8x16.swizzle(tbl, nibbles16)
+    eb_simd(124); // i16x8.extadd_pairwise_i8x16_s
+    eb_simd(126); // i32x4.extadd_pairwise_i16x8_s
+    eb_ltee(lv); eb_simd(27); emit_b(0);
+    eb_lget(lv); eb_simd(27); emit_b(1); emit_b(106);
+    eb_lget(lv); eb_simd(27); emit_b(2); emit_b(106);
+    eb_lget(lv); eb_simd(27); emit_b(3); emit_b(106);
+}
+
+// Exact integer Le Gall 5/3 wavelet lifting predict (8-wide i16x8):
+//   Stack: [even_l, even_r, odd] -> [odd - ((even_l + even_r) >> 1)]
+fn emit_lift53_predict_body() {
+    let lodd: i32 = tv128(0);
+    let ler: i32 = tv128(1);
+    let lel: i32 = tv128(2);
+    eb_lset(lodd); eb_lset(ler); eb_lset(lel);
+    eb_lget(lodd);
+    eb_lget(lel); eb_lget(ler); eb_simd(142); // i16x8.add
+    eb_const32(1); eb_simd(140);              // i16x8.shr_s(1)
+    eb_simd(145);                             // i16x8.sub
+}
+
+// Exact integer Le Gall 5/3 wavelet lifting update (8-wide i16x8):
+//   Stack: [odd_l, odd_r, even] -> [even + ((odd_l + odd_r + 2) >> 2)]
+fn emit_lift53_update_body() {
+    let leven: i32 = tv128(0);
+    let lor: i32 = tv128(1);
+    let lol: i32 = tv128(2);
+    eb_lset(leven); eb_lset(lor); eb_lset(lol);
+    eb_lget(leven);
+    eb_lget(lol); eb_lget(lor); eb_simd(142); // i16x8.add
+    eb_const32(2); eb_simd(16); eb_simd(142); // + 2
+    eb_const32(2); eb_simd(140);              // i16x8.shr_s(2)
+    eb_simd(142);                             // i16x8.add
+}
+
+// Branchless 4-wide NTT modular add: Stack: [a, b, q] -> [(a + b) mod q]
+fn emit_ntt_add_mod_body() {
+    let lq: i32 = tv128(0);
+    let ls: i32 = tv128(1);
+    eb_lset(lq);
+    eb_simd(174); eb_ltee(ls);
+    eb_lget(lq); eb_simd(177);
+    eb_lget(ls);
+    eb_lget(ls); eb_lget(lq); eb_simd(63);
+    eb_simd(82);
+}
+
+// Branchless 4-wide NTT modular sub: Stack: [a, b, q] -> [(a - b + q) mod q]
+fn emit_ntt_sub_mod_body() {
+    let lq: i32 = tv128(0);
+    let ld: i32 = tv128(1);
+    eb_lset(lq);
+    eb_simd(177); eb_ltee(ld);
+    eb_lget(lq); eb_simd(174);
+    eb_lget(ld);
+    eb_lget(ld); eb_const32(0); eb_simd(17); eb_simd(57);
+    eb_simd(82);
+}
+
+// Exact 4-wide Montgomery mul mod q=3329 (R=2^16, q_inv=-1/q mod 2^16 = 3327, 0 DIV!):
+//   Stack: [a, b] (0 <= a, b < 3329) -> [a * b * 2^-16 mod 3329 in [0, 3328]]
+fn emit_ntt_mont_q3329_body() {
+    let lp: i32 = tv128(0);
+    let lu: i32 = tv128(1);
+    let lq: i32 = tv128(2);
+    eb_simd(181); eb_ltee(lp);
+    eb_const32(3327); eb_simd(17); eb_simd(181);
+    eb_const32(65535); eb_simd(17); eb_simd(78);
+    eb_const32(3329); eb_simd(17); eb_ltee(lq); eb_simd(181);
+    eb_lget(lp); eb_simd(174);
+    eb_const32(16); eb_simd(173); eb_ltee(lu);
+    eb_lget(lq); eb_simd(177);
+    eb_lget(lu);
+    eb_lget(lu); eb_lget(lq); eb_simd(63);
+    eb_simd(82);
+}
+
+// Emit signed `div_const(x, d)` where `x` is in local `lx` (`i32`), pushes quotient onto stack.
+fn emit_sdiv_const_from_loc(lx: i32, d: i32) {
+    if d == 0 { set_err(-70, 0, 0); return; }
+    if d == 1 { eb_lget(lx); return; }
+    if d == -1 { eb_const32(0); eb_lget(lx); emit_b(107); return; }
+    let ad: i32 = if d < 0 { 0 - d } else { d };
+    // Power of 2: (x + ((x >> 31) >>> (32 - k))) >> k
+    if ad > 0 && (ad & (ad - 1)) == 0 {
+        let k: i32 = ctz(ad);
+        eb_lget(lx);
+        eb_lget(lx);
+        eb_const32(31);
+        emit_b(117); // shr_s
+        eb_const32(32 - k);
+        emit_b(118); // shr_u
+        emit_b(106); // add
+        eb_const32(k);
+        emit_b(117); // shr_s
+        if d < 0 {
+            let lq: i32 = ti32(2);
+            eb_lset(lq);
+            eb_const32(0);
+            eb_lget(lq);
+            emit_b(107);
+        }
+        return;
+    }
+    compute_magic_signed(d);
+    let mag: i32 = magic_res[0];
+    let sh: i32 = magic_res[1];
+    let lq: i32 = ti32(2);
+    // q = i32((i64(x) * i64(mag)) >> 32)
+    eb_lget(lx);
+    emit_b(172); // i64.extend_i32_s
+    eb_const64(i64(mag));
+    emit_b(126); // i64.mul
+    eb_const64(i64(32));
+    emit_b(135); // i64.shr_s
+    emit_b(167); // i32.wrap_i64
+    // Correction when d > 0 && mag < 0: q += x; when d < 0 && mag > 0: q -= x
+    if d > 0 && mag < 0 {
+        eb_lget(lx);
+        emit_b(106); // i32.add
+    } else if d < 0 && mag > 0 {
+        eb_lget(lx);
+        emit_b(107); // i32.sub
+    }
+    if sh > 0 {
+        eb_const32(sh);
+        emit_b(117); // i32.shr_s
+    }
+    eb_ltee(lq);
+    eb_lget(lq);
+    eb_const32(31);
+    emit_b(118); // i32.shr_u
+    emit_b(106); // i32.add
+}
+
+// Emit unsigned `div_u_const(x, d)` where `x` is in local `lx`, pushes unsigned quotient onto stack.
+fn emit_udiv_const_from_loc(lx: i32, d: i32) {
+    if d == 0 { set_err(-70, 0, 0); return; }
+    if d == 1 { eb_lget(lx); return; }
+    if (d & (d - 1)) == 0 {
+        let k: i32 = ctz(d);
+        eb_lget(lx);
+        eb_const32(k);
+        emit_b(118); // i32.shr_u
+        return;
+    }
+    compute_magic_unsigned(d);
+    let mag: i32 = magic_res[0];
+    let add_f: i32 = magic_res[1];
+    let sh: i32 = magic_res[2];
+    let lq: i32 = ti32(2);
+    // q = i32((u64(x) * u64(mag)) >>> 32)
+    eb_lget(lx);
+    emit_b(173); // i64.extend_i32_u
+    eb_const64(u64(mag));
+    emit_b(126); // i64.mul
+    eb_const64(i64(32));
+    emit_b(136); // i64.shr_u
+    emit_b(167); // i32.wrap_i64
+    if add_f != 0 {
+        // ((x - q) >>> 1) + q, then >>> (sh - 1)
+        eb_lset(lq);
+        eb_lget(lx);
+        eb_lget(lq);
+        emit_b(107); // sub
+        eb_const32(1);
+        emit_b(118); // shr_u
+        eb_lget(lq);
+        emit_b(106); // add
+        if sh > 1 {
+            eb_const32(sh - 1);
+            emit_b(118); // shr_u
+        }
+    } else {
+        if sh > 0 {
+            eb_const32(sh);
+            emit_b(118); // shr_u
+        }
+    }
+}
+
+// ============================================================================
+// Fail-Closed Binary WASM Opcode Auditor
+// (0 FP, 0 SIMD-FP, 0 DIV/REM, 0 imports, 0 globals, 0 memory.grow, 0 call_indirect, 0 relaxed SIMD)
+// ============================================================================
+fn read_w_uleb_pos(pos_ref: i32) -> i32 {
+    let mut p: i32 = pos_ref;
+    let mut res: i32 = 0;
+    let mut sh: i32 = 0;
+    let mut bytes: i32 = 0;
+    let mut done: i32 = 0;
+    while done == 0 && p < gstate[10] && bytes < 5 {
+        let b: i32 = wasm_out[p];
+        if bytes == 4 && (b & 240) != 0 {
+            cg_state[20] = -1;
+            return -1;
+        }
+        p = p + 1;
+        res = res | ((b & 127) << sh);
+        sh = sh + 7;
+        bytes = bytes + 1;
+        if (b & 128) == 0 { done = 1; }
+    }
+    if done == 0 {
+        cg_state[20] = -1;
+        return -1;
+    }
+    cg_state[20] = p;
+    res
+}
+
+fn skip_w_sleb(pos_ref: i32, max_bytes: i32) -> i32 {
+    let mut p: i32 = pos_ref;
+    let mut n: i32 = 0;
+    while p < gstate[10] && n < max_bytes {
+        let b: i32 = wasm_out[p];
+        p = p + 1;
+        n = n + 1;
+        if (b & 128) == 0 { return p; }
+    }
+    -1
+}
+
+fn is_allowed_valtype(vt: i32) -> i32 {
+    vt == 127 || vt == 126 || vt == 123
+}
+
+fn is_allowed_simd_sub(sub: i32) -> i32 {
+    // Reject all relaxed SIMD (>= 256), all SIMD FP sub-opcodes, and all unassigned sub-opcodes!
+    if sub < 0 || sub >= 224 { return 0; }
+    if sub == 19 || sub == 20 { return 0; }               // f32x4/f64x2.splat
+    if sub >= 31 && sub <= 34 { return 0; }               // f32x4/f64x2.extract/replace
+    if sub >= 65 && sub <= 76 { return 0; }               // f32x4/f64x2 comparisons!
+    if sub == 94 || sub == 95 { return 0; }               // f32x4.demote / f64x2.promote
+    if sub >= 103 && sub <= 106 { return 0; }             // f32x4/f64x2 ceil/floor/trunc/nearest
+    if sub == 116 || sub == 117 || sub == 122 { return 0; }
+    if sub == 148 || sub == 154 || sub == 162 || sub == 165 || sub == 166 { return 0; }
+    if sub == 175 || sub == 176 || (sub >= 178 && sub <= 180) || sub == 187 { return 0; }
+    if sub == 194 || sub == 197 || sub == 198 || sub == 207 || sub == 208 { return 0; }
+    if (sub >= 210 && sub <= 212) || sub == 222 || sub == 223 { return 0; }
+    1
+}
+
+fn audit_emitted_wasm() -> i32 {
+    let len: i32 = gstate[10];
+    if len < 8 { return -90; }
+    // Verify exact `\0asm\1\0\0\0` magic + version 1
+    if wasm_out[0] != 0 || wasm_out[1] != 97 || wasm_out[2] != 115 || wasm_out[3] != 109
+        || wasm_out[4] != 1 || wasm_out[5] != 0 || wasm_out[6] != 0 || wasm_out[7] != 0
+    {
+        return -91;
+    }
+    let mut last_sec: i32 = 0;
+    let mut n_types: i32 = 0;
+    let mut n_funcs: i32 = 0;
+    let mut n_code_bodies: i32 = 0;
+    let mut p: i32 = 8;
+    while p < len {
+        let sec_id: i32 = wasm_out[p];
+        p = p + 1;
+        let sec_len: i32 = read_w_uleb_pos(p);
+        p = cg_state[20];
+        if p < 0 || sec_len < 0 || sec_len > len - p { return -92; }
+        let sec_end: i32 = p + sec_len;
+
+        // Strict section allowlist & monotonic ordering (no duplicate or out-of-order sections!):
+        // Type(1), Function(3), Memory(5), Export(7), Code(10) only!
+        if sec_id != 1 && sec_id != 3 && sec_id != 5 && sec_id != 7 && sec_id != 10 {
+            return -93;
+        }
+        if sec_id <= last_sec { return -93; }
+        last_sec = sec_id;
+
+        if sec_id == 1 {
+            // Audit Type section: zero f32/f64/ref types!
+            let nt: i32 = read_w_uleb_pos(p);
+            p = cg_state[20];
+            if p < 0 || nt < 0 { return -92; }
+            n_types = nt;
+            let mut ti: i32 = 0;
+            while ti < nt {
+                if p >= sec_end || wasm_out[p] != 96 { return -93; }
+                p = p + 1;
+                let np: i32 = read_w_uleb_pos(p); p = cg_state[20];
+                if p < 0 || np < 0 || np > sec_end - p { return -93; }
+                let mut j: i32 = 0;
+                while j < np {
+                    if is_allowed_valtype(wasm_out[p + j]) == 0 { return -95; }
+                    j = j + 1;
+                }
+                p = p + np;
+                let nr: i32 = read_w_uleb_pos(p); p = cg_state[20];
+                if p < 0 || nr < 0 || nr > sec_end - p { return -93; }
+                j = 0;
+                while j < nr {
+                    if is_allowed_valtype(wasm_out[p + j]) == 0 { return -95; }
+                    j = j + 1;
+                }
+                p = p + nr;
+                ti = ti + 1;
+            }
+            if p != sec_end { return -92; }
+        } else if sec_id == 3 {
+            // Function section: verify every type index is valid
+            let nf: i32 = read_w_uleb_pos(p);
+            p = cg_state[20];
+            if p < 0 || nf < 0 { return -92; }
+            n_funcs = nf;
+            let mut fi: i32 = 0;
+            while fi < nf {
+                let tidx: i32 = read_w_uleb_pos(p); p = cg_state[20];
+                if p < 0 || tidx < 0 || tidx >= n_types { return -93; }
+                fi = fi + 1;
+            }
+            if p != sec_end { return -92; }
+        } else if sec_id == 5 {
+            // Memory section: at most 1 non-shared 32-bit linear memory
+            let nm: i32 = read_w_uleb_pos(p); p = cg_state[20];
+            if p < 0 || nm < 0 || nm > 1 { return -93; }
+            let mut mi: i32 = 0;
+            while mi < nm {
+                if p >= sec_end { return -92; }
+                let fl: i32 = wasm_out[p]; p = p + 1;
+                if fl != 0 && fl != 1 { return -93; } // reject shared/memory64!
+                let _minp: i32 = read_w_uleb_pos(p); p = cg_state[20];
+                if p < 0 || p > sec_end { return -92; }
+                if fl == 1 {
+                    let _maxp: i32 = read_w_uleb_pos(p); p = cg_state[20];
+                    if p < 0 || p > sec_end { return -92; }
+                }
+                mi = mi + 1;
+            }
+            if p != sec_end { return -92; }
+        } else if sec_id == 7 {
+            // Export section: only Function(0) and Memory(2) exports allowed (no globals/tables!)
+            let ne: i32 = read_w_uleb_pos(p); p = cg_state[20];
+            if p < 0 || ne < 0 { return -92; }
+            let mut ei: i32 = 0;
+            while ei < ne {
+                let nlen: i32 = read_w_uleb_pos(p); p = cg_state[20];
+                if p < 0 || nlen < 0 || nlen > sec_end - p { return -92; }
+                p = p + nlen;
+                if p >= sec_end { return -92; }
+                let kind: i32 = wasm_out[p]; p = p + 1;
+                if kind != 0 && kind != 2 { return -93; }
+                let idx: i32 = read_w_uleb_pos(p); p = cg_state[20];
+                if p < 0 || idx < 0 || p > sec_end { return -92; }
+                if kind == 0 && idx >= n_funcs { return -93; }
+                ei = ei + 1;
+            }
+            if p != sec_end { return -92; }
+        } else if sec_id == 10 {
+            // Code section: fail-closed instruction allowlist & control-depth verification over EVERY byte!
+            let nf: i32 = read_w_uleb_pos(p);
+            p = cg_state[20];
+            if p < 0 || nf < 0 || nf != n_funcs { return -94; }
+            n_code_bodies = nf;
+            let mut fi: i32 = 0;
+            while fi < nf {
+                let blen: i32 = read_w_uleb_pos(p);
+                p = cg_state[20];
+                if p < 0 || blen < 0 || blen > sec_end - p { return -94; }
+                let bend: i32 = p + blen;
+                let ng: i32 = read_w_uleb_pos(p);
+                p = cg_state[20];
+                if p < 0 || ng < 0 { return -94; }
+                let mut gi: i32 = 0;
+                while gi < ng {
+                    let _cnt: i32 = read_w_uleb_pos(p);
+                    p = cg_state[20];
+                    if p < 0 || p >= bend { return -94; }
+                    if is_allowed_valtype(wasm_out[p]) == 0 { return -95; }
+                    p = p + 1;
+                    gi = gi + 1;
+                }
+                let mut cdepth: i32 = 1; // function body block
+                while p < bend {
+                    let op: i32 = wasm_out[p];
+                    p = p + 1;
+                    if op == 11 {
+                        cdepth = cdepth - 1;
+                        if cdepth < 0 { return -94; }
+                    } else if op == 0 || op == 1 || op == 5 || op == 15 || op == 26 || op == 27
+                        || (op >= 69 && op <= 90)
+                        || (op >= 103 && op <= 108)
+                        || (op >= 113 && op <= 126)
+                        || (op >= 131 && op <= 138)
+                        || op == 167 || op == 172 || op == 173
+                        || (op >= 192 && op <= 196)
+                    {
+                        // 0-immediate allowed core integer/control op
+                    } else if op == 2 || op == 3 || op == 4 {
+                        if p >= bend { return -94; }
+                        let bt: i32 = wasm_out[p];
+                        if bt != 64 && is_allowed_valtype(bt) == 0 { return -95; }
+                        p = p + 1;
+                        cdepth = cdepth + 1;
+                    } else if op == 12 || op == 13 || op == 16 || op == 32 || op == 33 || op == 34 {
+                        let _u: i32 = read_w_uleb_pos(p);
+                        p = cg_state[20];
+                        if p < 0 || p > bend { return -94; }
+                    } else if op == 14 {
+                        let cnt: i32 = read_w_uleb_pos(p);
+                        p = cg_state[20];
+                        if p < 0 || cnt < 0 || cnt > bend - p { return -94; }
+                        let mut bi: i32 = 0;
+                        while bi <= cnt {
+                            let _l: i32 = read_w_uleb_pos(p);
+                            p = cg_state[20];
+                            if p < 0 || p > bend { return -94; }
+                            bi = bi + 1;
+                        }
+                    } else if op == 28 {
+                        let cnt: i32 = read_w_uleb_pos(p);
+                        p = cg_state[20];
+                        if p < 0 || cnt < 0 || cnt > bend - p { return -94; }
+                        let mut ti: i32 = 0;
+                        while ti < cnt {
+                            if is_allowed_valtype(wasm_out[p + ti]) == 0 { return -95; }
+                            ti = ti + 1;
+                        }
+                        p = p + cnt;
+                    } else if op == 40 || op == 41 || (op >= 44 && op <= 55) || (op >= 58 && op <= 62) {
+                        // Integer memory load/store ONLY (f32/f64 load/store 42,43,56,57 REJECTED!)
+                        let _a: i32 = read_w_uleb_pos(p); p = cg_state[20]; if p < 0 || p > bend { return -94; }
+                        let _o: i32 = read_w_uleb_pos(p); p = cg_state[20]; if p < 0 || p > bend { return -94; }
+                    } else if op == 63 {
+                        if p >= bend || wasm_out[p] != 0 { return -94; }
+                        p = p + 1;
+                    } else if op == 65 {
+                        p = skip_w_sleb(p, 5);
+                        if p < 0 || p > bend { return -94; }
+                    } else if op == 66 {
+                        p = skip_w_sleb(p, 10);
+                        if p < 0 || p > bend { return -94; }
+                    } else if op == 253 {
+                        let sub: i32 = read_w_uleb_pos(p);
+                        p = cg_state[20];
+                        if p < 0 || p > bend { return -94; }
+                        if is_allowed_simd_sub(sub) == 0 { return -96; }
+                        if sub <= 11 || sub == 92 || sub == 93 {
+                            let al: i32 = read_w_uleb_pos(p); p = cg_state[20]; if p < 0 || p > bend { return -94; }
+                            let max_al: i32 = if sub == 0 || sub == 11 { 4 }
+                                else if sub == 7 { 0 }
+                                else if sub == 8 { 1 }
+                                else if sub == 9 || sub == 92 { 2 }
+                                else { 3 };
+                            if al < 0 || al > max_al { return -94; }
+                            let _o: i32 = read_w_uleb_pos(p); p = cg_state[20]; if p < 0 || p > bend { return -94; }
+                        } else if sub == 12 || sub == 13 {
+                            if 16 > bend - p { return -94; }
+                            p = p + 16;
+                        } else if sub >= 21 && sub <= 30 {
+                            if p >= bend { return -94; }
+                            p = p + 1;
+                        } else if sub >= 84 && sub <= 91 {
+                            let _a: i32 = read_w_uleb_pos(p); p = cg_state[20]; if p < 0 || p > bend { return -94; }
+                            let _o: i32 = read_w_uleb_pos(p); p = cg_state[20]; if p < 0 || p > bend { return -94; }
+                            if p >= bend { return -94; }
+                            p = p + 1; // lane byte
+                        }
+                    } else {
+                        // Fail-closed: reject ANY unknown/forbidden opcode (FP, DIV, REM, 0xFC, 0xFE, call_indirect, memory.grow, globals, table, ref)!
+                        return -95;
+                    }
+                    if cdepth == 0 && p < bend { return -94; }
+                }
+                if p != bend || cdepth != 0 { return -94; }
+                fi = fi + 1;
+            }
+            if p != sec_end { return -94; }
+        }
+        p = sec_end;
+    }
+    if n_funcs != n_code_bodies { return -94; }
+    0
+}

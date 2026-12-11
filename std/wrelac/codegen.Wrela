@@ -1,0 +1,3451 @@
+// std/wrelac/codegen.Wrela — Full Type-Directed Codegen, Scratch Frame Lowering,
+// Builtin Dispatch, Auto state_ptr/state_len/state_hash & WASM Module Assembly.
+
+use "opt_egraph.Wrela";
+
+// Per-function local symbol table
+scratch buffer loc_sym[8192]: i32;
+scratch buffer loc_ty[8192]: i32;
+scratch buffer loc_idx[8192]: i32;       // WASM local idx (for scalar/ptr/slice.ptr)
+scratch buffer loc_idx2[8192]: i32;      // WASM local idx for slice.len (-1 otherwise)
+scratch buffer loc_foff[8192]: i32;      // byte offset in scratch frame (-1 if native local)
+scratch buffer loc_scope[8192]: i32;
+scratch buffer extra_loc_ty[8192]: u8;   // WASM valtype byte of extra allocated locals
+scratch buffer loop_bdepth[64]: i32;     // enclosing block depth for `break`
+
+// WASM Type section deduplication table
+scratch buffer wt_pstart[512]: i32;
+scratch buffer wt_plen[512]: i32;
+scratch buffer wt_ret[512]: u8;
+scratch buffer wt_params[4096]: u8;
+scratch buffer wt_meta[4]: i32;          // [0]=n_types, [1]=params_pos, [2]=n_wasm_funcs
+
+// Nested stack for multi-dim index chain unwinding (`cg_state[21]` = sp)
+scratch buffer idx_chain[256]: i32;
+
+// Per-function set of address-taken local scalar symbols (`&x` / `&mut x`)
+scratch buffer addr_taken[64]: i32;
+scratch buffer addr_taken_cnt[1]: i32;
+
+// ============================================================================
+// Local & Scratch Frame Allocators
+// ============================================================================
+fn alloc_extra_local(wty: i32) -> i32 {
+    let k: i32 = cg_state[3];
+    if k >= 8192 { set_err(-71, 0, 0); return 0; }
+    extra_loc_ty[k] = wty;
+    cg_state[3] = k + 1;
+    cg_state[0] + 17 + k
+}
+
+fn alloc_frame(sz: i32, al: i32) -> i32 {
+    let off: i32 = align_up(cg_state[4], al);
+    cg_state[4] = off + sz;
+    off
+}
+
+fn push_local_var(sym: i32, ty: i32, idx: i32, idx2: i32, foff: i32) {
+    let k: i32 = cg_state[7];
+    if k >= 8192 { set_err(-72, 0, 0); return; }
+    loc_sym[k] = sym;
+    loc_ty[k] = ty;
+    loc_idx[k] = idx;
+    loc_idx2[k] = idx2;
+    loc_foff[k] = foff;
+    loc_scope[k] = cg_state[6];
+    cg_state[7] = k + 1;
+}
+
+fn is_addr_taken(sym: i32) -> i32 {
+    let n: i32 = addr_taken_cnt[0];
+    let mut i: i32 = 0;
+    while i < n {
+        if addr_taken[i] == sym { return 1; }
+        i = i + 1;
+    }
+    0
+}
+
+fn intern_rev_helper_name(base_sym: i32) -> i32 {
+    kr();
+    let off: i32 = sym_off[base_sym];
+    let ln: i32 = sym_len[base_sym];
+    let mut i: i32 = 0;
+    while i < ln { kp1(sym_pool[off + i]); i = i + 1; }
+    kp4('_','_','r','e'); kp2('v','h');
+    intern_kbuf()
+}
+
+inline fn deref_ty(t: i32) -> i32 {
+    if ty_mod(t) == 1 || ty_mod(t) == 2 { ty_base(t) } else { t }
+}
+
+fn try_eval_const_pure_cg(nd: i32) -> i32 {
+    // Local-shadowing-safe constant evaluator for codegen!
+    if nd < 0 { return 0; }
+    let k: i32 = nd_kind[nd];
+    if k == ND_INT { magic_out[0] = nd_i64[nd]; return 1; }
+    if k == ND_VAR {
+        if find_local(nd_a[nd]) >= 0 { return 0; }
+        let ci: i32 = find_const(nd_a[nd]);
+        if ci >= 0 && cst_evaled[ci] == 2 { magic_out[0] = cst_val[ci]; return 1; }
+        return 0;
+    }
+    if k == ND_NEG && try_eval_const_pure_cg(nd_a[nd]) != 0 {
+        magic_out[0] = i64(0) - magic_out[0];
+        return 1;
+    }
+    0
+}
+
+fn scan_addr_taken(nd: i32) {
+    if nd < 0 { return; }
+    let k: i32 = nd_kind[nd];
+    if k == ND_REF {
+        if nd_kind[nd_a[nd]] == ND_VAR {
+            let sym: i32 = nd_a[nd_a[nd]];
+            if (find_local(sym) >= 0 || find_buf(sym) < 0) && is_addr_taken(sym) == 0 {
+                if addr_taken_cnt[0] >= 64 { set_err(-72, nd_line[nd], nd_col[nd]); return; }
+                let c: i32 = addr_taken_cnt[0];
+                addr_taken[c] = sym;
+                addr_taken_cnt[0] = c + 1;
+            }
+        }
+        scan_addr_taken(nd_a[nd]);
+        return;
+    }
+    if k == ND_BLOCK {
+        let saved_loc: i32 = cg_state[7];
+        let st: i32 = nd_c[nd]; let n: i32 = nd_d[nd]; let mut i: i32 = 0;
+        while i < n { scan_addr_taken(list_buf[st + i]); i = i + 1; }
+        scan_addr_taken(nd_a[nd]);
+        cg_state[7] = saved_loc;
+        return;
+    }
+    if k == ND_LET {
+        scan_addr_taken(nd_c[nd]);
+        if nd_a[nd] >= 0 && cg_state[7] < 8192 {
+            let li: i32 = cg_state[7];
+            loc_sym[li] = nd_a[nd];
+            loc_ty[li] = if nd_b[nd] >= 0 { nd_b[nd] } else { TY_I32 };
+            loc_idx[li] = -1; loc_idx2[li] = -1; loc_foff[li] = -1; loc_scope[li] = 0;
+            cg_state[7] = li + 1;
+        }
+        return;
+    }
+    if k == ND_ASSIGN || k == ND_SWAP { scan_addr_taken(nd_a[nd]); scan_addr_taken(nd_b[nd]); return; }
+    if k == ND_REVOP { scan_addr_taken(nd_b[nd]); scan_addr_taken(nd_c[nd]); return; }
+    if k == ND_IF_STMT || k == ND_IF_EXPR {
+        scan_addr_taken(nd_a[nd]); scan_addr_taken(nd_b[nd]); scan_addr_taken(nd_c[nd]); return;
+    }
+    if k == ND_WHILE { scan_addr_taken(nd_a[nd]); scan_addr_taken(nd_b[nd]); return; }
+    if k == ND_FOR {
+        scan_addr_taken(nd_b[nd]); scan_addr_taken(nd_c[nd]);
+        let saved_loc: i32 = cg_state[7];
+        if nd_a[nd] >= 0 && cg_state[7] < 8192 {
+            let li: i32 = cg_state[7];
+            loc_sym[li] = nd_a[nd]; loc_ty[li] = TY_I32;
+            loc_idx[li] = -1; loc_idx2[li] = -1; loc_foff[li] = -1; loc_scope[li] = 0;
+            cg_state[7] = li + 1;
+        }
+        scan_addr_taken(nd_d[nd] & BODY_MASK);
+        cg_state[7] = saved_loc;
+        return;
+    }
+    if k == ND_MATCH {
+        scan_addr_taken(nd_a[nd]);
+        let st: i32 = nd_c[nd]; let n: i32 = nd_d[nd]; let mut i: i32 = 0;
+        while i < n {
+            let arm: i32 = list_buf[st + i];
+            let saved_loc: i32 = cg_state[7];
+            let bst: i32 = nd_c[arm]; let bn: i32 = nd_d[arm] >>> 20;
+            let mut b: i32 = 0;
+            while b < bn {
+                let bsym: i32 = list_buf[bst + b];
+                if bsym >= 0 && cg_state[7] < 8192 {
+                    let li: i32 = cg_state[7];
+                    loc_sym[li] = bsym; loc_ty[li] = TY_I32;
+                    loc_idx[li] = -1; loc_idx2[li] = -1; loc_foff[li] = -1; loc_scope[li] = 0;
+                    cg_state[7] = li + 1;
+                }
+                b = b + 1;
+            }
+            scan_addr_taken(nd_d[arm] & BODY_MASK);
+            cg_state[7] = saved_loc;
+            i = i + 1;
+        }
+        return;
+    }
+    if k == ND_CALL || k == ND_ENUM_LIT {
+        let st: i32 = nd_c[nd]; let n: i32 = nd_d[nd]; let mut i: i32 = 0;
+        while i < n { scan_addr_taken(list_buf[st + i]); i = i + 1; }
+        return;
+    }
+    if k == ND_STRUCT_LIT {
+        let st: i32 = nd_c[nd]; let n: i32 = nd_d[nd]; let mut i: i32 = 0;
+        while i < n { scan_addr_taken(list_buf[st + (i << 1) + 1]); i = i + 1; }
+        return;
+    }
+    if k == ND_BIN { scan_addr_taken(nd_b[nd]); scan_addr_taken(nd_c[nd]); return; }
+    if k == ND_INDEX { scan_addr_taken(nd_a[nd]); scan_addr_taken(nd_b[nd]); return; }
+    if k == ND_FIELD || k == ND_NEG || k == ND_RETURN || k == ND_EXPR_STMT { scan_addr_taken(nd_a[nd]); return; }
+    if k == ND_BAKE_LUT4 { scan_addr_taken(nd_b[nd]); return; }
+    if k == ND_COMPTIME_FOR { scan_addr_taken(nd_c[nd]); return; }
+}
+
+fn pop_scope_locals() {
+    let sc: i32 = cg_state[6];
+    let mut k: i32 = cg_state[7];
+    while k > 0 && loc_scope[k - 1] >= sc {
+        k = k - 1;
+    }
+    cg_state[7] = k;
+}
+
+fn find_local(sym: i32) -> i32 {
+    let mut i: i32 = cg_state[7] - 1;
+    while i >= 0 {
+        if loc_sym[i] == sym { return i; }
+        i = i - 1;
+    }
+    -1
+}
+
+fn emit_frame_addr(foff: i32) {
+    // Scratch frame lives at `(gstate[31] + 16) + old_sp + foff`
+    eb_const32(gstate[31] + 16 + foff);
+    eb_lget(tframe());
+    emit_b(106); // i32.add
+}
+
+fn emit_restore_sp() {
+    if cg_state[11] != 0 {
+        eb_const32(gstate[31]);
+        eb_lget(tframe());
+        emit_b(54); emit_b(2); emit_b(0); // i32.store
+    }
+}
+
+// Check if a function needs a scratch frame (any aggregate local, struct/enum literal, agg call param/ret, or `&local_scalar`)
+fn node_uses_agg(nd: i32) -> i32 {
+    if nd < 0 { return 0; }
+    let k: i32 = nd_kind[nd];
+    if k == ND_VAR {
+        let bi: i32 = find_buf(nd_a[nd]);
+        if bi >= 0 && ty_is_aggregate(buf_elem_ty[bi]) != 0 { return 1; }
+        return 0;
+    }
+    if k == ND_STRUCT_LIT || k == ND_ENUM_LIT || k == ND_MATCH { return 1; }
+    if k == ND_REF {
+        if nd_kind[nd_a[nd]] == ND_VAR && find_buf(nd_a[nd_a[nd]]) < 0 { return 1; }
+        return node_uses_agg(nd_a[nd]);
+    }
+    if k == ND_LET {
+        if nd_b[nd] >= 0 && ty_is_aggregate(nd_b[nd]) != 0 { return 1; }
+        return node_uses_agg(nd_c[nd]);
+    }
+    if k == ND_CALL {
+        let fi: i32 = find_fn(nd_a[nd]);
+        if fi >= 0 {
+            if ty_is_aggregate(fn_ret_ty[fi]) != 0 { return 1; }
+            let ps: i32 = fn_pstart[fi];
+            let pl: i32 = fn_plen[fi];
+            let mut j: i32 = 0;
+            while j < pl {
+                if ty_is_aggregate(pm_ty[ps + j]) != 0 { return 1; }
+                j = j + 1;
+            }
+        }
+        let st: i32 = nd_c[nd];
+        let n: i32 = nd_d[nd];
+        let mut i: i32 = 0;
+        while i < n {
+            if node_uses_agg(list_buf[st + i]) != 0 { return 1; }
+            i = i + 1;
+        }
+        return 0;
+    }
+    if k == ND_SWAP {
+        if node_uses_agg(nd_a[nd]) != 0 { return 1; }
+        return node_uses_agg(nd_b[nd]);
+    }
+    if k == ND_BLOCK {
+        let st: i32 = nd_c[nd];
+        let n: i32 = nd_d[nd];
+        let mut i: i32 = 0;
+        while i < n {
+            if node_uses_agg(list_buf[st + i]) != 0 { return 1; }
+            i = i + 1;
+        }
+        return node_uses_agg(nd_a[nd]);
+    }
+    if k == ND_IF_STMT || k == ND_IF_EXPR {
+        if node_uses_agg(nd_a[nd]) != 0 { return 1; }
+        if node_uses_agg(nd_b[nd]) != 0 { return 1; }
+        return node_uses_agg(nd_c[nd]);
+    }
+    if k == ND_WHILE {
+        if node_uses_agg(nd_a[nd]) != 0 { return 1; }
+        return node_uses_agg(nd_b[nd]);
+    }
+    if k == ND_FOR {
+        if node_uses_agg(nd_b[nd]) != 0 { return 1; }
+        if node_uses_agg(nd_c[nd]) != 0 { return 1; }
+        return node_uses_agg(nd_d[nd] & BODY_MASK);
+    }
+    if k == ND_ASSIGN {
+        if node_uses_agg(nd_a[nd]) != 0 { return 1; }
+        return node_uses_agg(nd_b[nd]);
+    }
+    if k == ND_REVOP {
+        if node_uses_agg(nd_b[nd]) != 0 { return 1; }
+        return node_uses_agg(nd_c[nd]);
+    }
+    if k == ND_BIN {
+        if node_uses_agg(nd_b[nd]) != 0 { return 1; }
+        return node_uses_agg(nd_c[nd]);
+    }
+    if k == ND_INDEX {
+        if node_uses_agg(nd_a[nd]) != 0 { return 1; }
+        return node_uses_agg(nd_b[nd]);
+    }
+    if k == ND_FIELD {
+        let sbi: i32 = resolve_soa_field_buf(nd);
+        if sbi >= 0 && ty_is_aggregate(buf_elem_ty[sbi]) != 0 { return 1; }
+        return node_uses_agg(nd_a[nd]);
+    }
+    if k == ND_EXPR_STMT {
+        return node_uses_agg(nd_a[nd]);
+    }
+    if k == ND_NEG || k == ND_RETURN {
+        return node_uses_agg(nd_a[nd]);
+    }
+    if k == ND_BAKE_LUT4 {
+        return node_uses_agg(nd_b[nd]);
+    }
+    if k == ND_COMPTIME_FOR {
+        let vnm: i32 = nd_a[nd];
+        let tnm: i32 = nd_b[nd];
+        let body: i32 = nd_c[nd];
+        let d: i32 = gstate[36];
+        if d < 8 {
+            let si: i32 = find_struct(tnm);
+            if si >= 0 {
+                let fs: i32 = st_fstart[si];
+                let fl: i32 = st_flen[si];
+                let mut i: i32 = 0;
+                while i < fl {
+                    ct_for_var[d] = vnm; ct_for_sym[d] = sf_sym[fs + i];
+                    gstate[36] = d + 1;
+                    let r: i32 = node_uses_agg(body);
+                    gstate[36] = d;
+                    if r != 0 { return 1; }
+                    i = i + 1;
+                }
+                return 0;
+            }
+            let soi: i32 = find_soa(tnm);
+            if soi >= 0 {
+                let fs: i32 = soa_fstart[soi];
+                let fl: i32 = soa_flen[soi];
+                let mut i: i32 = 0;
+                while i < fl {
+                    ct_for_var[d] = vnm; ct_for_sym[d] = soaf_sym[fs + i];
+                    gstate[36] = d + 1;
+                    let r: i32 = node_uses_agg(body);
+                    gstate[36] = d;
+                    if r != 0 { return 1; }
+                    i = i + 1;
+                }
+                return 0;
+            }
+        }
+        return node_uses_agg(body);
+    }
+    0
+}
+
+// ============================================================================
+// Type Inference
+// ============================================================================
+fn resolve_soa_field_buf(nd: i32) -> i32 {
+    if nd_kind[nd] == ND_FIELD && nd_kind[nd_a[nd]] == ND_VAR {
+        if find_local(nd_a[nd_a[nd]]) >= 0 { return -1; } // shadowed by in-scope param or local!
+        let soi: i32 = find_soa(nd_a[nd_a[nd]]);
+        if soi >= 0 {
+            let fs: i32 = soa_fstart[soi];
+            let fl: i32 = soa_flen[soi];
+            let fsym: i32 = resolve_ct_field_sym(nd_b[nd]);
+            let mut i: i32 = 0;
+            while i < fl {
+                if soaf_sym[fs + i] == fsym { return soaf_buf_id[fs + i]; }
+                i = i + 1;
+            }
+        }
+    }
+    -1
+}
+
+fn place_is_state_mem(nd: i32) -> i32 {
+    let mut cur: i32 = nd;
+    while nd_kind[cur] == ND_INDEX || nd_kind[cur] == ND_FIELD || nd_kind[cur] == ND_REF {
+        let sbi: i32 = resolve_soa_field_buf(cur);
+        if sbi >= 0 { return buf_seg[sbi] == 0; }
+        cur = nd_a[cur];
+    }
+    if nd_kind[cur] == ND_VAR {
+        let li: i32 = find_local(nd_a[cur]);
+        if li >= 0 {
+            let md: i32 = ty_mod(loc_ty[li]);
+            if md >= 1 && md <= 4 { return 1; }
+            return 0;
+        }
+        let bi: i32 = find_buf(nd_a[cur]);
+        if bi >= 0 { return buf_seg[bi] == 0; }
+    }
+    0
+}
+
+// Log `[addr: i32, old_val: 4|8|16 B, kind_tag: i32]` into `__rev_hist` before overwriting `addr_loc`.
+// `cg_state[12] != 0` enables logging; `cg_state[13] = mark_loc`, `cg_state[14] = sp_loc`.
+fn emit_rev_log_state_store(addr_loc: i32, pty: i32) {
+    if cg_state[12] == 0 || gstate[30] <= 0 { return; }
+    let b: i32 = ty_base(pty);
+    let mut ktag: i32 = 0;
+    let mut rsz: i32 = 12;
+    let mut tag_off: i32 = 8;
+    let mut store_sz: i32 = 4;
+    if b == TY_U8 { ktag = 1; store_sz = 1; }
+    else if b == TY_U16 { ktag = 2; store_sz = 2; }
+    else if b == TY_I64 { ktag = 3; rsz = 16; tag_off = 12; store_sz = 8; }
+    else if b == TY_V128 { ktag = 4; rsz = 24; tag_off = 20; store_sz = 16; }
+    if gstate[30] < store_sz { return; }
+    let hbase: i32 = gstate[34];
+    let hcap: i32 = gstate[35];
+    let sp_loc: i32 = cg_state[14];
+    let dst_loc: i32 = alloc_extra_local(127);
+
+    // Guard: ONLY log addresses where `[addr, addr + store_sz)` fits strictly inside State `[gstate[29], gstate[29] + gstate[30])`!
+    // Prevents `&mut local` scratch-frame stores or straddling/non-State `store*` from corrupting non-State memory on undo!
+    eb_lget(addr_loc);
+    eb_const32(gstate[29]);
+    emit_b(107); // i32.sub
+    eb_const32(gstate[30] - store_sz);
+    emit_b(77); // i32.le_u
+    emit_b(4); emit_b(64); // if (void)
+
+    // Unsigned bounds check: `if sp + rsz >u hcap { trap }`
+    eb_lget(sp_loc);
+    eb_const32(rsz);
+    emit_b(106); // i32.add
+    eb_const32(hcap);
+    emit_b(75); // i32.gt_u
+    emit_b(4); emit_b(64); // if (void)
+    emit_b(0); // unreachable
+    emit_b(11); // end
+
+    // dst = hbase + 4 + sp
+    eb_const32(hbase + 4);
+    eb_lget(sp_loc);
+    emit_b(106);
+    eb_ltee(dst_loc);
+    // [dst + 0] = addr
+    eb_lget(addr_loc);
+    emit_b(54); emit_b(2); emit_b(0);
+    // [dst + 4] = old_val loaded from addr
+    eb_lget(dst_loc);
+    eb_lget(addr_loc);
+    emit_mem_load(pty, 0);
+    if b == TY_I64 {
+        emit_b(55); emit_b(2); emit_b(4); // i64.store align=4 off=4
+    } else if b == TY_V128 {
+        eb_simd(11); emit_b(2); emit_b(4); // v128.store align=4 off=4
+    } else {
+        emit_b(54); emit_b(2); emit_b(4); // i32.store align=4 off=4
+    }
+    // [dst + tag_off] = ktag
+    eb_lget(dst_loc);
+    eb_const32(ktag);
+    emit_b(54); emit_b(2); emit_b_uleb(tag_off);
+    // sp += rsz
+    eb_lget(sp_loc);
+    eb_const32(rsz);
+    emit_b(106);
+    eb_lset(sp_loc);
+
+    emit_b(11); // end (state segment guard)
+}
+
+fn emit_rev_log_epilogue() {
+    if cg_state[12] == 0 { return; }
+    let hbase: i32 = gstate[34];
+    let sp_loc: i32 = cg_state[14];
+    if cg_state[12] == 2 {
+        // Helper `_rev` function: flush updated `sp` back to `[hbase]` (no separate mark frame!)
+        eb_const32(hbase);
+        eb_lget(sp_loc);
+        emit_b(54); emit_b(2); emit_b(0);
+        return;
+    }
+    let hcap: i32 = gstate[35];
+    let mark_loc: i32 = cg_state[13];
+    // Unsigned bounds check: `if sp + 4 >u hcap { trap }`
+    eb_lget(sp_loc);
+    eb_const32(4);
+    emit_b(106);
+    eb_const32(hcap);
+    emit_b(75); // i32.gt_u
+    emit_b(4); emit_b(64);
+    emit_b(0);
+    emit_b(11);
+    // [hbase + 4 + sp] = mark
+    eb_const32(hbase + 4);
+    eb_lget(sp_loc);
+    emit_b(106);
+    eb_lget(mark_loc);
+    emit_b(54); emit_b(2); emit_b(0);
+    // [hbase] = sp + 4
+    eb_const32(hbase);
+    eb_lget(sp_loc);
+    eb_const32(4);
+    emit_b(106);
+    emit_b(54); emit_b(2); emit_b(0);
+}
+
+// Log all words/bytes of an aggregate `State` destination before overwriting (`@reversible_step`)
+fn emit_rev_log_agg_store(base_loc: i32, nbytes: i32) {
+    if cg_state[12] == 0 { return; }
+    let wloc: i32 = alloc_extra_local(127);
+    let mut off: i32 = 0;
+    while off + 4 <= nbytes {
+        eb_lget(base_loc);
+        if off != 0 { eb_const32(off); emit_b(106); }
+        eb_lset(wloc);
+        emit_rev_log_state_store(wloc, TY_I32);
+        off = off + 4;
+    }
+    while off < nbytes {
+        eb_lget(base_loc);
+        if off != 0 { eb_const32(off); emit_b(106); }
+        eb_lset(wloc);
+        emit_rev_log_state_store(wloc, TY_U8);
+        off = off + 1;
+    }
+}
+
+// Zero-fill `nbytes` at `dst_loc` so padding & unused enum payload never leak scratch garbage!
+fn emit_memzero_locs(dst_loc: i32, nbytes: i32) {
+    let mut off: i32 = 0;
+    while off + 8 <= nbytes {
+        eb_lget(dst_loc); eb_const64(i64(0)); emit_b(55); emit_b(3); emit_b_uleb(off);
+        off = off + 8;
+    }
+    while off + 4 <= nbytes {
+        eb_lget(dst_loc); eb_const32(0); emit_b(54); emit_b(2); emit_b_uleb(off);
+        off = off + 4;
+    }
+    while off < nbytes {
+        eb_lget(dst_loc); eb_const32(0); emit_b(58); emit_b(0); emit_b_uleb(off);
+        off = off + 1;
+    }
+}
+
+fn infer_expr_ty(nd: i32) -> i32 {
+    if nd < 0 { return TY_VOID; }
+    let k: i32 = nd_kind[nd];
+    if k == ND_INT {
+        let v: i64 = nd_i64[nd];
+        if v < i64(-2147483648) || v > i64(4294967295) { return TY_I64; }
+        return TY_I32;
+    }
+    if k == ND_COMPTIME_CALL {
+        if nd_a[nd] == kw_ids[KWI_COMPTIME] { return infer_expr_ty(nd_b[nd]); }
+        return TY_I32;
+    }
+    if k == ND_COMPTIME_BLOCK {
+        return if infer_expr_ty(nd_a[nd]) == TY_I64 { TY_I64 } else { TY_I32 };
+    }
+    if k == ND_BAKE_LUT4 { return TY_I32; }
+    if k == ND_VAR {
+        let li: i32 = find_local(nd_a[nd]);
+        if li >= 0 { return loc_ty[li]; }
+        let ci: i32 = find_const(nd_a[nd]);
+        if ci >= 0 { return cst_ty[ci]; }
+        let bi: i32 = find_buf(nd_a[nd]);
+        if bi >= 0 { return TY_MOD_SLICE | buf_elem_ty[bi]; }
+        return TY_I32;
+    }
+    if k == ND_NEG { return deref_ty(infer_expr_ty(nd_a[nd])); }
+    if k == ND_BIN {
+        let op: i32 = nd_a[nd];
+        if op >= BIN_EQ { return TY_I32; }
+        let ta: i32 = deref_ty(infer_expr_ty(nd_b[nd]));
+        if op == BIN_SHL || op == BIN_SHRS || op == BIN_SHRU { return ta; }
+        let tb: i32 = deref_ty(infer_expr_ty(nd_c[nd]));
+        if ta == TY_I64 || tb == TY_I64 { return TY_I64; }
+        if ty_is_fixed(ta) != 0 { return ta; }
+        if ty_is_fixed(tb) != 0 { return tb; }
+        return ta;
+    }
+    if k == ND_STRUCT_LIT {
+        let si: i32 = find_struct(nd_a[nd]);
+        if si >= 0 { return TY_STRUCT_BASE + si; }
+        return TY_I32;
+    }
+    if k == ND_ENUM_LIT {
+        let ei: i32 = find_enum(nd_a[nd]);
+        if ei >= 0 { return TY_ENUM_BASE + ei; }
+        return TY_I32;
+    }
+    if k == ND_REF {
+        let inner: i32 = nd_a[nd];
+        let is_mut: i32 = nd_b[nd];
+        // Check local BEFORE global buffer (shadowing!)
+        if nd_kind[inner] == ND_VAR {
+            let li: i32 = find_local(nd_a[inner]);
+            if li >= 0 {
+                let lt: i32 = loc_ty[li];
+                let md: i32 = ty_mod(lt);
+                if md == 3 || md == 4 {
+                    let m: i32 = if is_mut != 0 { TY_MOD_SLICEMUT } else { TY_MOD_SLICE };
+                    return m | ty_base(lt);
+                }
+                let m2: i32 = if is_mut != 0 { TY_MOD_REFMUT } else { TY_MOD_REF };
+                return m2 | ty_base(lt);
+            }
+            let bi: i32 = find_buf(nd_a[inner]);
+            if bi >= 0 {
+                let m: i32 = if is_mut != 0 { TY_MOD_SLICEMUT } else { TY_MOD_SLICE };
+                return m | buf_elem_ty[bi];
+            }
+        }
+        let sbi: i32 = resolve_soa_field_buf(inner);
+        if sbi >= 0 {
+            let m: i32 = if is_mut != 0 { TY_MOD_SLICEMUT } else { TY_MOD_SLICE };
+            return m | buf_elem_ty[sbi];
+        }
+        if nd_kind[inner] == ND_INDEX {
+            let mut cur: i32 = inner;
+            let mut depth: i32 = 0;
+            while nd_kind[cur] == ND_INDEX {
+                cur = nd_a[cur];
+                depth = depth + 1;
+            }
+            if nd_kind[cur] == ND_VAR && find_local(nd_a[cur]) < 0 {
+                let bi: i32 = find_buf(nd_a[cur]);
+                if bi >= 0 && depth < buf_dlen[bi] {
+                    let m: i32 = if is_mut != 0 { TY_MOD_SLICEMUT } else { TY_MOD_SLICE };
+                    return m | buf_elem_ty[bi];
+                }
+            }
+        }
+        let it: i32 = infer_expr_ty(inner);
+        let md: i32 = ty_mod(it);
+        if md == 3 || md == 4 {
+            let m: i32 = if is_mut != 0 { TY_MOD_SLICEMUT } else { TY_MOD_SLICE };
+            return m | ty_base(it);
+        }
+        let m2: i32 = if is_mut != 0 { TY_MOD_REFMUT } else { TY_MOD_REF };
+        return m2 | ty_base(it);
+    }
+    if k == ND_INDEX {
+        let mut cur: i32 = nd;
+        let mut depth: i32 = 0;
+        while nd_kind[cur] == ND_INDEX {
+            cur = nd_a[cur];
+            depth = depth + 1;
+        }
+        let sbi: i32 = resolve_soa_field_buf(cur);
+        if sbi >= 0 { return buf_elem_ty[sbi]; }
+        if nd_kind[cur] == ND_VAR {
+            let li: i32 = find_local(nd_a[cur]);
+            if li >= 0 { return ty_base(loc_ty[li]); }
+            let bi: i32 = find_buf(nd_a[cur]);
+            if bi >= 0 {
+                if depth < buf_dlen[bi] { return TY_MOD_SLICE | buf_elem_ty[bi]; }
+                return buf_elem_ty[bi];
+            }
+        }
+        let bt: i32 = infer_expr_ty(nd_a[nd]);
+        return ty_base(bt);
+    }
+    if k == ND_FIELD {
+        let sbi: i32 = resolve_soa_field_buf(nd);
+        if sbi >= 0 { return TY_MOD_SLICE | buf_elem_ty[sbi]; }
+        let fsym: i32 = resolve_ct_field_sym(nd_b[nd]);
+        if fsym == kw_ids[KWI_LEN] {
+            let bt: i32 = infer_expr_ty(nd_a[nd]);
+            let md: i32 = ty_mod(bt);
+            if md == 3 || md == 4 { return TY_I32; }
+        }
+        let bt2: i32 = infer_expr_ty(nd_a[nd]);
+        let bb: i32 = ty_base(bt2);
+        if bb >= TY_STRUCT_BASE && bb < TY_ENUM_BASE {
+            let fi: i32 = find_struct_field(bb - TY_STRUCT_BASE, fsym);
+            if fi >= 0 { return sf_ty[fi]; }
+        }
+        return TY_I32;
+    }
+    if k == ND_CALL {
+        if nd_a[nd] == kw_ids[KWI_ADDR_OF] { return TY_I32; }
+        let bi: i32 = find_builtin(nd_a[nd]);
+        if bi >= 0 {
+            let r: i32 = bi_ret[bi];
+            if r >= 0 { return r; }
+            let ast: i32 = nd_c[nd];
+            if r == -2 { return deref_ty(infer_expr_ty(list_buf[ast])); }
+            if r == -3 {
+                let t0: i32 = deref_ty(infer_expr_ty(list_buf[ast]));
+                let t1: i32 = deref_ty(infer_expr_ty(list_buf[ast + 1]));
+                if t0 == TY_I64 || t1 == TY_I64 { return TY_I64; }
+                return t0;
+            }
+            if r == -4 {
+                let t1: i32 = deref_ty(infer_expr_ty(list_buf[ast + 1]));
+                let t2: i32 = deref_ty(infer_expr_ty(list_buf[ast + 2]));
+                if t1 == TY_I64 || t2 == TY_I64 { return TY_I64; }
+                return t1;
+            }
+            return TY_I32;
+        }
+        let fi: i32 = find_fn(nd_a[nd]);
+        if fi >= 0 { return fn_ret_ty[fi]; }
+        return TY_I32;
+    }
+    if k == ND_IF_EXPR {
+        let tb: i32 = nd_b[nd];
+        let eb: i32 = nd_c[nd];
+        let tt: i32 = if tb >= 0 && nd_a[tb] >= 0 { infer_expr_ty(tb) } else { TY_VOID };
+        let et: i32 = if eb >= 0 && nd_a[eb] >= 0 { infer_expr_ty(eb) } else { TY_VOID };
+        if tt == TY_I64 || et == TY_I64 { return TY_I64; }
+        if tt != TY_VOID { return tt; }
+        return et;
+    }
+    if k == ND_MATCH {
+        let ast: i32 = nd_c[nd];
+        let na: i32 = nd_d[nd];
+        let sb: i32 = ty_base(infer_expr_ty(nd_a[nd]));
+        let scrut_ei: i32 = if sb >= TY_ENUM_BASE && sb < TY_NAMED_BASE { sb - TY_ENUM_BASE } else { -1 };
+        let mut res: i32 = TY_VOID;
+        let mut i: i32 = 0;
+        while i < na {
+            let arm: i32 = list_buf[ast + i];
+            let blk: i32 = nd_d[arm] & BODY_MASK;
+            if nd_a[blk] >= 0 {
+                let saved_lc: i32 = cg_state[7];
+                let en_sym: i32 = nd_a[arm];
+                let ei: i32 = if en_sym >= 0 { find_enum(en_sym) } else { scrut_ei };
+                let vi: i32 = if ei >= 0 { find_enum_var(ei, nd_b[arm]) } else { -1 };
+                let ef_st: i32 = if vi >= 0 { ev_fstart[en_vstart[ei] + vi] } else { -1 };
+                let ef_n: i32 = if vi >= 0 { ev_flen[en_vstart[ei] + vi] } else { 0 };
+                let bst: i32 = nd_c[arm];
+                let bn: i32 = nd_d[arm] >>> 20;
+                let mut b: i32 = 0;
+                while b < bn {
+                    let bsym: i32 = list_buf[bst + b];
+                    if bsym >= 0 && cg_state[7] < 8192 {
+                        let li: i32 = cg_state[7];
+                        loc_sym[li] = bsym;
+                        loc_ty[li] = if ef_st >= 0 && b < ef_n { ef_ty[ef_st + b] } else { TY_I32 };
+                        loc_idx[li] = -1; loc_idx2[li] = -1; loc_foff[li] = -1; loc_scope[li] = 0;
+                        cg_state[7] = li + 1;
+                    }
+                    b = b + 1;
+                }
+                let at: i32 = infer_expr_ty(blk);
+                cg_state[7] = saved_lc;
+                if at == TY_I64 { return TY_I64; }
+                if res == TY_VOID { res = at; }
+            }
+            i = i + 1;
+        }
+        return res;
+    }
+    if k == ND_BLOCK {
+        let tail: i32 = nd_a[nd];
+        if tail >= 0 {
+            let saved_lc: i32 = cg_state[7];
+            let st: i32 = nd_c[nd];
+            let n: i32 = nd_d[nd];
+            let mut i: i32 = 0;
+            while i < n {
+                let s: i32 = list_buf[st + i];
+                if nd_kind[s] == ND_LET && nd_a[s] >= 0 && cg_state[7] < 8192 {
+                    let lt: i32 = if nd_b[s] >= 0 { nd_b[s] } else { infer_expr_ty(nd_c[s]) };
+                    let li: i32 = cg_state[7];
+                    loc_sym[li] = nd_a[s];
+                    loc_ty[li] = lt;
+                    loc_idx[li] = -1; loc_idx2[li] = -1; loc_foff[li] = -1; loc_scope[li] = 0;
+                    cg_state[7] = li + 1;
+                }
+                i = i + 1;
+            }
+            let rt: i32 = infer_expr_ty(tail);
+            cg_state[7] = saved_lc;
+            return rt;
+        }
+        return TY_VOID;
+    }
+    TY_I32
+}
+
+// ============================================================================
+// Place Address & Slice Pair Emitters (Nested Index Stack Safe!)
+// ============================================================================
+fn emit_place_addr(nd: i32) -> i32 {
+    let k: i32 = nd_kind[nd];
+    if k == ND_VAR {
+        let li: i32 = find_local(nd_a[nd]);
+        if li >= 0 {
+            let lt: i32 = loc_ty[li];
+            let md: i32 = ty_mod(lt);
+            if md == 1 || md == 2 {
+                eb_lget(loc_idx[li]);
+                return ty_base(lt);
+            }
+            if loc_foff[li] >= 0 {
+                emit_frame_addr(loc_foff[li]);
+                return lt;
+            }
+            if ty_is_aggregate(lt) != 0 {
+                eb_lget(loc_idx[li]);
+                return lt;
+            }
+        }
+        set_err(-73, nd_line[nd], nd_col[nd]);
+        return TY_I32;
+    }
+    if k == ND_INDEX {
+        // Unwind multi-dim index chain onto `idx_chain` stack so nested indexing NEVER clobbers!
+        let base_sp: i32 = cg_state[21];
+        let mut cur: i32 = nd;
+        let mut depth: i32 = 0;
+        while nd_kind[cur] == ND_INDEX {
+            if base_sp + depth >= 256 { set_err(-72, nd_line[nd], nd_col[nd]); cg_state[21] = base_sp; return TY_I32; }
+            idx_chain[base_sp + depth] = nd_b[cur];
+            cur = nd_a[cur];
+            depth = depth + 1;
+        }
+        cg_state[21] = base_sp + depth;
+
+        // Check SoA field buffer `Soa.field[i]`
+        let sbi: i32 = resolve_soa_field_buf(cur);
+        if sbi >= 0 {
+            let ds: i32 = buf_dstart[sbi];
+            let strd: i32 = bdim_stride[ds];
+            let ix_e: i32 = idx_chain[base_sp];
+            let soi: i32 = find_soa(nd_a[nd_a[cur]]);
+            let slim: i32 = if soi >= 0 { soa_len_val[soi] } else { bdim_val[ds] };
+            if gstate[37] != 0 && try_eval_const_pure_cg(ix_e) != 0 && magic_out[0] >= i64(0) && magic_out[0] < i64(slim) {
+                if gstate[38] != 0 { opt_stats2[6] = opt_stats2[6] + 1; }
+                eb_const32(buf_base[sbi] + i32(magic_out[0]) * strd);
+                cg_state[21] = base_sp;
+                return buf_elem_ty[sbi];
+            }
+            eb_const32(buf_base[sbi]);
+            if gstate[38] != 0 {
+                if gstate[37] != 0 && (nd_opt_flags[nd] & 1) != 0 {
+                    opt_stats2[6] = opt_stats2[6] + 1;
+                    emit_expr(ix_e, TY_I32);
+                } else {
+                    let lchk: i32 = alloc_extra_local(127);
+                    emit_expr(ix_e, TY_I32);
+                    eb_ltee(lchk);
+                    eb_const32(slim);
+                    emit_b(79); // i32.ge_u
+                    emit_b(4); emit_b(64); emit_b(0); emit_b(11);
+                    eb_lget(lchk);
+                }
+            } else {
+                emit_expr(ix_e, TY_I32);
+            }
+            if strd != 1 {
+                if gstate[37] != 0 && strd > 1 && (strd & (strd - 1)) == 0 {
+                    eb_const32(ctz(strd)); emit_b(116);
+                } else {
+                    eb_const32(strd); emit_b(108);
+                }
+            }
+            emit_b(106);
+            cg_state[21] = base_sp;
+            return buf_elem_ty[sbi];
+        }
+        // Check local slice BEFORE global buffer (shadowing safety!)
+        if nd_kind[cur] == ND_VAR {
+            let li: i32 = find_local(nd_a[cur]);
+            if li >= 0 && (ty_mod(loc_ty[li]) == 3 || ty_mod(loc_ty[li]) == 4) {
+                let ety: i32 = ty_base(loc_ty[li]);
+                let esz: i32 = ty_size(ety);
+                let ix_e: i32 = idx_chain[base_sp];
+                eb_lget(loc_idx[li]);
+                if gstate[38] != 0 {
+                    let lchk: i32 = alloc_extra_local(127);
+                    emit_expr(ix_e, TY_I32);
+                    eb_ltee(lchk);
+                    eb_lget(loc_idx2[li]);
+                    emit_b(79); // i32.ge_u
+                    emit_b(4); emit_b(64); emit_b(0); emit_b(11);
+                    eb_lget(lchk);
+                } else {
+                    emit_expr(ix_e, TY_I32);
+                }
+                if esz != 1 {
+                    if gstate[37] != 0 && esz > 1 && (esz & (esz - 1)) == 0 {
+                        eb_const32(ctz(esz)); emit_b(116);
+                    } else {
+                        eb_const32(esz); emit_b(108);
+                    }
+                }
+                emit_b(106);
+                cg_state[21] = base_sp;
+                return ety;
+            }
+            let bi: i32 = find_buf(nd_a[cur]);
+            if bi >= 0 && depth <= buf_dlen[bi] {
+                if (buf_flags[bi] & 1) != 0 && depth == 3 && buf_dlen[bi] == 3 {
+                    emit_morton3d_addr(bi, idx_chain[base_sp + 2], idx_chain[base_sp + 1], idx_chain[base_sp]);
+                    cg_state[21] = base_sp;
+                    return buf_elem_ty[bi];
+                }
+                let ds: i32 = buf_dstart[bi];
+                // Prod fast path: fold constant in-bounds 1D/ND index chain directly into a single `i32.const`!
+                if gstate[37] != 0 {
+                    let mut all_c: i32 = 1;
+                    let mut c_off: i32 = 0;
+                    let mut cd: i32 = 0;
+                    while cd < depth && all_c != 0 {
+                        let ce: i32 = idx_chain[base_sp + depth - 1 - cd];
+                        if try_eval_const_pure_cg(ce) != 0 && magic_out[0] >= i64(0) && magic_out[0] < i64(bdim_val[ds + cd]) {
+                            c_off = c_off + i32(magic_out[0]) * bdim_stride[ds + cd];
+                        } else {
+                            all_c = 0;
+                        }
+                        cd = cd + 1;
+                    }
+                    if all_c != 0 {
+                        if gstate[38] != 0 { opt_stats2[6] = opt_stats2[6] + 1; }
+                        eb_const32(buf_base[bi] + c_off);
+                        cg_state[21] = base_sp;
+                        return buf_elem_ty[bi];
+                    }
+                }
+                eb_const32(buf_base[bi]);
+                let mut d: i32 = 0;
+                while d < depth {
+                    let ix_expr: i32 = idx_chain[base_sp + depth - 1 - d];
+                    if gstate[38] != 0 {
+                        if gstate[37] != 0 && depth == 1 && buf_dlen[bi] == 1 && (nd_opt_flags[nd] & 1) != 0 {
+                            // Prod 4D-Lattice BCE: provably in-bounds -> elide runtime bounds trap!
+                            opt_stats2[6] = opt_stats2[6] + 1;
+                            emit_expr(ix_expr, TY_I32);
+                        } else if gstate[37] != 0 && try_eval_const_pure_cg(ix_expr) != 0 && magic_out[0] >= i64(0) && magic_out[0] < i64(bdim_val[ds + d]) {
+                            opt_stats2[6] = opt_stats2[6] + 1;
+                            eb_const32(i32(magic_out[0]));
+                        } else {
+                            let lchk: i32 = alloc_extra_local(127);
+                            emit_expr(ix_expr, TY_I32);
+                            eb_ltee(lchk);
+                            eb_const32(bdim_val[ds + d]);
+                            emit_b(79); // i32.ge_u (traps on < 0 OR >= dim!)
+                            emit_b(4); emit_b(64); emit_b(0); emit_b(11);
+                            eb_lget(lchk);
+                        }
+                    } else {
+                        emit_expr(ix_expr, TY_I32);
+                    }
+                    let strd: i32 = bdim_stride[ds + d];
+                    if strd != 1 {
+                        if gstate[37] != 0 && strd > 1 && (strd & (strd - 1)) == 0 {
+                            eb_const32(ctz(strd)); emit_b(116); // i32.shl instead of i32.mul!
+                        } else {
+                            eb_const32(strd); emit_b(108);
+                        }
+                    }
+                    emit_b(106);
+                    d = d + 1;
+                }
+                cg_state[21] = base_sp;
+                return buf_elem_ty[bi];
+            }
+        }
+        cg_state[21] = base_sp;
+        // Arbitrary slice-valued base expression (e.g. `(&buf2d[r])[c]`)
+        let bt: i32 = infer_expr_ty(nd_a[nd]);
+        if ty_mod(bt) == 3 || ty_mod(bt) == 4 {
+            let ety: i32 = ty_base(bt);
+            let esz: i32 = ty_size(ety);
+            emit_slice_pair(nd_a[nd]);
+            if gstate[38] != 0 {
+                let llen: i32 = alloc_extra_local(127);
+                let lchk: i32 = alloc_extra_local(127);
+                eb_lset(llen); // pop len, keep ptr on stack
+                emit_expr(nd_b[nd], TY_I32);
+                eb_ltee(lchk);
+                eb_lget(llen);
+                emit_b(79); // i32.ge_u
+                emit_b(4); emit_b(64); emit_b(0); emit_b(11);
+                eb_lget(lchk);
+            } else {
+                emit_b(26); // drop len, keep ptr
+                emit_expr(nd_b[nd], TY_I32);
+            }
+            if esz != 1 {
+                if gstate[37] != 0 && esz > 1 && (esz & (esz - 1)) == 0 {
+                    eb_const32(ctz(esz)); emit_b(116);
+                } else {
+                    eb_const32(esz); emit_b(108);
+                }
+            }
+            emit_b(106);
+            return ety;
+        }
+        set_err(-74, nd_line[nd], nd_col[nd]);
+        return TY_I32;
+    }
+    if k == ND_REF {
+        return emit_place_addr(nd_a[nd]);
+    }
+    if k == ND_FIELD {
+        let base_e: i32 = nd_a[nd];
+        let bk: i32 = nd_kind[base_e];
+        let mut base_ty: i32 = TY_I32;
+        if bk == ND_VAR || bk == ND_INDEX || bk == ND_FIELD || bk == ND_REF {
+            base_ty = emit_place_addr(base_e);
+        } else {
+            // Rvalue struct expression (e.g., `make_point().x`): materialize in temp scratch slot!
+            base_ty = infer_expr_ty(base_e);
+            let foff: i32 = alloc_frame(ty_size(base_ty), ty_align(base_ty));
+            let tmp_p: i32 = alloc_extra_local(127);
+            emit_frame_addr(foff);
+            eb_lset(tmp_p);
+            emit_agg_into(base_e, tmp_p);
+            eb_lget(tmp_p);
+        }
+        let bb: i32 = ty_base(base_ty);
+        if bb >= TY_STRUCT_BASE && bb < TY_ENUM_BASE {
+            let fi: i32 = find_struct_field(bb - TY_STRUCT_BASE, resolve_ct_field_sym(nd_b[nd]));
+            if fi >= 0 {
+                let foff: i32 = sf_off[fi];
+                if foff != 0 {
+                    eb_const32(foff);
+                    emit_b(106); // i32.add
+                }
+                return sf_ty[fi];
+            }
+        }
+        set_err(-75, nd_line[nd], nd_col[nd]);
+        return TY_I32;
+    }
+    set_err(-76, nd_line[nd], nd_col[nd]);
+    TY_I32
+}
+
+// Pushes `(ptr: i32, len: i32)` onto WASM stack for a slice expression (`&buf`, `&mut buf[r]`, `slice_var`)
+fn emit_slice_pair(nd: i32) {
+    let mut inner: i32 = nd;
+    if nd_kind[nd] == ND_REF { inner = nd_a[nd]; }
+    // Case 1: local slice variable (checked BEFORE global buffer!)
+    if nd_kind[inner] == ND_VAR {
+        let li: i32 = find_local(nd_a[inner]);
+        if li >= 0 && (ty_mod(loc_ty[li]) == 3 || ty_mod(loc_ty[li]) == 4) {
+            eb_lget(loc_idx[li]);
+            eb_lget(loc_idx2[li]);
+            return;
+        }
+        // Case 2: whole buffer `&buf`
+        let bi: i32 = find_buf(nd_a[inner]);
+        if bi >= 0 {
+            let ds: i32 = buf_dstart[bi];
+            let dl: i32 = buf_dlen[bi];
+            let mut tot: i32 = 1;
+            let mut j: i32 = 0;
+            while j < dl { tot = tot * bdim_val[ds + j]; j = j + 1; }
+            eb_const32(buf_base[bi]);
+            eb_const32(tot);
+            return;
+        }
+    }
+    // Case 3: SoA field `&Soa.field`
+    let sbi: i32 = resolve_soa_field_buf(inner);
+    if sbi >= 0 {
+        let soi: i32 = find_soa(nd_a[nd_a[inner]]);
+        let slim: i32 = if soi >= 0 { soa_len_val[soi] } else { bdim_val[buf_dstart[sbi]] };
+        eb_const32(buf_base[sbi]);
+        eb_const32(slim);
+        return;
+    }
+    // Case 4: partial index into multi-dim buffer (`&rows[r]`) — stack-safe!
+    if nd_kind[inner] == ND_INDEX {
+        let base_sp: i32 = cg_state[21];
+        let mut cur: i32 = inner;
+        let mut depth: i32 = 0;
+        while nd_kind[cur] == ND_INDEX {
+            if base_sp + depth >= 256 { set_err(-72, nd_line[nd], nd_col[nd]); cg_state[21] = base_sp; return; }
+            idx_chain[base_sp + depth] = nd_b[cur];
+            cur = nd_a[cur];
+            depth = depth + 1;
+        }
+        cg_state[21] = base_sp + depth;
+        if nd_kind[cur] == ND_VAR && find_local(nd_a[cur]) < 0 {
+            let bi: i32 = find_buf(nd_a[cur]);
+            if bi >= 0 && depth < buf_dlen[bi] {
+                let ds: i32 = buf_dstart[bi];
+                let dl: i32 = buf_dlen[bi];
+                eb_const32(buf_base[bi]);
+                let mut d: i32 = 0;
+                while d < depth {
+                    let ix_e: i32 = idx_chain[base_sp + depth - 1 - d];
+                    if gstate[38] != 0 {
+                        let lchk: i32 = alloc_extra_local(127);
+                        emit_expr(ix_e, TY_I32);
+                        eb_ltee(lchk);
+                        eb_const32(bdim_val[ds + d]);
+                        emit_b(79); // i32.ge_u
+                        emit_b(4); emit_b(64); emit_b(0); emit_b(11);
+                        eb_lget(lchk);
+                    } else {
+                        emit_expr(ix_e, TY_I32);
+                    }
+                    let strd: i32 = bdim_stride[ds + d];
+                    if strd != 1 {
+                        if gstate[37] != 0 && strd > 1 && (strd & (strd - 1)) == 0 {
+                            eb_const32(ctz(strd)); emit_b(116);
+                        } else {
+                            eb_const32(strd); emit_b(108);
+                        }
+                    }
+                    emit_b(106);
+                    d = d + 1;
+                }
+                let mut rem: i32 = 1;
+                while d < dl { rem = rem * bdim_val[ds + d]; d = d + 1; }
+                eb_const32(rem);
+                cg_state[21] = base_sp;
+                return;
+            }
+        }
+        cg_state[21] = base_sp;
+    }
+    // Case 5: conditional slice expression `if c { &a } else { &b }`
+    if nd_kind[inner] == ND_IF_EXPR {
+        let lp: i32 = alloc_extra_local(127);
+        let ll: i32 = alloc_extra_local(127);
+        emit_expr(nd_a[inner], TY_I32);
+        emit_b(4); emit_b(64);
+        cg_state[8] = cg_state[8] + 1;
+        emit_slice_pair(nd_b[inner]);
+        eb_lset(ll); eb_lset(lp);
+        emit_b(5);
+        emit_slice_pair(nd_c[inner]);
+        eb_lset(ll); eb_lset(lp);
+        emit_b(11);
+        cg_state[8] = cg_state[8] - 1;
+        eb_lget(lp); eb_lget(ll);
+        return;
+    }
+    // Case 6: block slice expression `{ ...; &a }`
+    if nd_kind[inner] == ND_BLOCK && nd_a[inner] >= 0 {
+        let saved_lc: i32 = cg_state[7];
+        let st: i32 = nd_c[inner];
+        let n: i32 = nd_d[inner];
+        let mut i: i32 = 0;
+        while i < n && has_err() == 0 { emit_stmt(list_buf[st + i]); i = i + 1; }
+        emit_slice_pair(nd_a[inner]);
+        cg_state[7] = saved_lc;
+        return;
+    }
+    set_err(-77, nd_line[nd], nd_col[nd]);
+}
+
+// Prod static `buf_base` memarg offset folding for dynamic in-bounds 1D buffer / SoA scalar accesses!
+// Returns element type (`>= 0`) and stores static memarg offset in `cg_state[22]`, or `-1` if not applicable.
+fn try_emit_folded_1d_addr(nd: i32) -> i32 {
+    if gstate[37] == 0 || cg_state[12] != 0 || nd_kind[nd] != ND_INDEX { return -1; }
+    let base: i32 = nd_a[nd];
+    let ix_e: i32 = nd_b[nd];
+    let mut bi: i32 = -1;
+    let mut lim: i32 = 0;
+    let sbi: i32 = resolve_soa_field_buf(base);
+    if sbi >= 0 {
+        bi = sbi;
+        let soi: i32 = find_soa(nd_a[nd_a[base]]);
+        lim = if soi >= 0 { soa_len_val[soi] } else { bdim_val[buf_dstart[sbi]] };
+    } else if nd_kind[base] == ND_VAR && find_local(nd_a[base]) < 0 {
+        let gbi: i32 = find_buf(nd_a[base]);
+        if gbi >= 0 && buf_dlen[gbi] == 1 && (buf_flags[gbi] & 1) == 0 {
+            bi = gbi;
+            lim = bdim_val[buf_dstart[gbi]];
+        }
+    }
+    if bi < 0 || ty_is_aggregate(buf_elem_ty[bi]) != 0 { return -1; }
+    // Require proven in-bounds (4D-lattice BCE bit 1) OR checked-bounds mode (runtime trap guarantees `0 <= idx < lim`)!
+    if (nd_opt_flags[nd] & 1) == 0 && gstate[38] == 0 { return -1; }
+    // Constant in-bounds indices already emit 1 `i32.const`; skip them here.
+    if try_eval_const_pure_cg(ix_e) != 0 && magic_out[0] >= i64(0) && magic_out[0] < i64(lim) { return -1; }
+    let strd: i32 = bdim_stride[buf_dstart[bi]];
+    if gstate[38] != 0 {
+        if (nd_opt_flags[nd] & 1) != 0 {
+            opt_stats2[6] = opt_stats2[6] + 1;
+            emit_expr(ix_e, TY_I32);
+        } else {
+            let lchk: i32 = alloc_extra_local(127);
+            emit_expr(ix_e, TY_I32);
+            eb_ltee(lchk);
+            eb_const32(lim);
+            emit_b(79); // i32.ge_u
+            emit_b(4); emit_b(64); emit_b(0); emit_b(11);
+            eb_lget(lchk);
+        }
+    } else {
+        emit_expr(ix_e, TY_I32);
+    }
+    if strd != 1 {
+        if strd > 1 && (strd & (strd - 1)) == 0 {
+            eb_const32(ctz(strd)); emit_b(116);
+        } else {
+            eb_const32(strd); emit_b(108);
+        }
+    }
+    cg_state[22] = buf_base[bi];
+    buf_elem_ty[bi]
+}
+
+// ============================================================================
+// Aggregate Expression Emitter (writes Struct/Enum value directly into `dst_loc`)
+// ============================================================================
+fn emit_agg_into(nd: i32, dst_loc: i32) {
+    let k: i32 = nd_kind[nd];
+    if k == ND_STRUCT_LIT {
+        let si: i32 = find_struct(nd_a[nd]);
+        if si < 0 { set_err(-78, nd_line[nd], nd_col[nd]); return; }
+        // Zero-initialize full struct size so padding bytes are deterministically 0!
+        emit_memzero_locs(dst_loc, st_size[si]);
+        let pst: i32 = nd_c[nd];
+        let np: i32 = nd_d[nd];
+        let mut i: i32 = 0;
+        while i < np {
+            let fsym: i32 = list_buf[pst + (i << 1)];
+            let fval: i32 = list_buf[pst + (i << 1) + 1];
+            let fi: i32 = find_struct_field(si, fsym);
+            if fi < 0 { set_err(-78, nd_line[nd], nd_col[nd]); return; }
+            let fty: i32 = sf_ty[fi];
+            let foff: i32 = sf_off[fi];
+            if ty_is_aggregate(fty) != 0 {
+                let sub_dst: i32 = alloc_extra_local(127);
+                eb_lget(dst_loc);
+                if foff != 0 { eb_const32(foff); emit_b(106); }
+                eb_lset(sub_dst);
+                emit_agg_into(fval, sub_dst);
+            } else {
+                eb_lget(dst_loc);
+                emit_expr(fval, fty);
+                emit_mem_store(fty, foff);
+            }
+            i = i + 1;
+        }
+        return;
+    }
+    if k == ND_ENUM_LIT {
+        let ei: i32 = find_enum(nd_a[nd]);
+        if ei < 0 { set_err(-79, nd_line[nd], nd_col[nd]); return; }
+        let vi: i32 = find_enum_var(ei, nd_b[nd]);
+        if vi < 0 { set_err(-79, nd_line[nd], nd_col[nd]); return; }
+        // Zero-initialize full enum size so unused variant payload bytes are deterministically 0!
+        emit_memzero_locs(dst_loc, en_size[ei]);
+        // Store variant tag at offset 0
+        eb_lget(dst_loc);
+        eb_const32(vi);
+        emit_b(54); emit_b(2); emit_b(0);
+        let vs: i32 = en_vstart[ei] + vi;
+        let ef_st: i32 = ev_fstart[vs];
+        let alen: i32 = nd_d[nd];
+        let ast: i32 = nd_c[nd];
+        let mut j: i32 = 0;
+        while j < alen {
+            let fty: i32 = ef_ty[ef_st + j];
+            let foff: i32 = ef_off[ef_st + j];
+            if ty_is_aggregate(fty) != 0 {
+                let sub_dst: i32 = alloc_extra_local(127);
+                eb_lget(dst_loc);
+                eb_const32(foff); emit_b(106);
+                eb_lset(sub_dst);
+                emit_agg_into(list_buf[ast + j], sub_dst);
+            } else {
+                eb_lget(dst_loc);
+                emit_expr(list_buf[ast + j], fty);
+                emit_mem_store(fty, foff);
+            }
+            j = j + 1;
+        }
+        return;
+    }
+    if k == ND_CALL {
+        let mut fi: i32 = find_fn(nd_a[nd]);
+        if fi < 0 { set_err(-80, nd_line[nd], nd_col[nd]); return; }
+        let mut is_rev_helper_call: i32 = 0;
+        if cg_state[12] != 0 && (fn_seg_w[fi] & (1 | 64 | 128)) != 0 {
+            let rev_sym: i32 = intern_rev_helper_name(fn_sym[fi]);
+            let rfi: i32 = find_fn(rev_sym);
+            if rfi >= 0 {
+                fi = rfi;
+                is_rev_helper_call = 1;
+            }
+        }
+        if fn_wasm_idx[fi] < 0 { set_err(-80, nd_line[nd], nd_col[nd]); return; }
+        emit_fn_call_args(fi, nd_c[nd], nd_d[nd]);
+        eb_lget(dst_loc); // hidden final `ret_ptr`
+        if is_rev_helper_call != 0 {
+            // Flush caller `sp_loc` AFTER arg evaluation & immediately BEFORE `call` (stack-neutral!)
+            eb_const32(gstate[34]);
+            eb_lget(cg_state[14]);
+            emit_b(54); emit_b(2); emit_b(0);
+        }
+        emit_b(16); emit_b_uleb(fn_wasm_idx[fi]);
+        if is_rev_helper_call != 0 {
+            eb_const32(gstate[34]);
+            emit_b(40); emit_b(2); emit_b(0);
+            eb_lset(cg_state[14]);
+        }
+        return;
+    }
+    if k == ND_IF_EXPR {
+        emit_expr(nd_a[nd], TY_I32);
+        emit_b(4); emit_b(64); // if (void)
+        cg_state[8] = cg_state[8] + 1;
+        emit_block_into_agg(nd_b[nd], dst_loc);
+        emit_b(5); // else
+        emit_block_into_agg(nd_c[nd], dst_loc);
+        emit_b(11); // end
+        cg_state[8] = cg_state[8] - 1;
+        return;
+    }
+    if k == ND_MATCH {
+        emit_match(nd, dst_loc, TY_VOID);
+        return;
+    }
+    if k == ND_BLOCK {
+        emit_block_into_agg(nd, dst_loc);
+        return;
+    }
+    // Otherwise addressable aggregate place (`var`, `buf[i]`, `s.f`): memcpy into `dst_loc`
+    let src_loc: i32 = alloc_extra_local(127);
+    let pty: i32 = emit_place_addr(nd);
+    eb_lset(src_loc);
+    emit_memcpy_locs(dst_loc, src_loc, ty_size(pty));
+}
+
+fn emit_block_into_agg(blk: i32, dst_loc: i32) {
+    cg_state[6] = cg_state[6] + 1;
+    let st: i32 = nd_c[blk];
+    let n: i32 = nd_d[blk];
+    let mut i: i32 = 0;
+    while i < n && has_err() == 0 {
+        emit_stmt(list_buf[st + i]);
+        i = i + 1;
+    }
+    if nd_a[blk] >= 0 && has_err() == 0 {
+        emit_agg_into(nd_a[blk], dst_loc);
+    }
+    pop_scope_locals();
+    cg_state[6] = cg_state[6] - 1;
+}
+
+// ============================================================================
+// Match Expression / Statement Emitter
+// ============================================================================
+// If `dst_loc >= 0`, writes aggregate result into `dst_loc` (void block); else pushes `res_ty` onto stack.
+fn emit_match(nd: i32, dst_loc: i32, res_ty: i32) {
+    let scrut: i32 = nd_a[nd];
+    let sty: i32 = infer_expr_ty(scrut);
+    let sb: i32 = ty_base(sty);
+    if sb < TY_ENUM_BASE || sb >= TY_NAMED_BASE {
+        set_err(-81, nd_line[nd], nd_col[nd]);
+        return;
+    }
+    let ei: i32 = sb - TY_ENUM_BASE;
+    // Materialize scrutinee address in a local
+    let sptr: i32 = alloc_extra_local(127);
+    if nd_kind[scrut] == ND_VAR || nd_kind[scrut] == ND_INDEX || nd_kind[scrut] == ND_FIELD || nd_kind[scrut] == ND_REF {
+        let _pt: i32 = emit_place_addr(scrut);
+        eb_lset(sptr);
+    } else {
+        let foff: i32 = alloc_frame(en_size[ei], en_align[ei]);
+        emit_frame_addr(foff);
+        eb_lset(sptr);
+        emit_agg_into(scrut, sptr);
+    }
+    // Load enum tag into local
+    let tag_loc: i32 = alloc_extra_local(127);
+    eb_lget(sptr);
+    emit_b(40); emit_b(2); emit_b(0);
+    eb_lset(tag_loc);
+
+    let mut scalar_res_loc: i32 = -1;
+    if dst_loc < 0 && res_ty != TY_VOID {
+        scalar_res_loc = alloc_extra_local(wasm_valtype(res_ty));
+    }
+
+    let ast: i32 = nd_c[nd];
+    let na: i32 = nd_d[nd];
+    let mut i: i32 = 0;
+    while i < na && has_err() == 0 {
+        let arm: i32 = list_buf[ast + i];
+        let vi: i32 = find_enum_var(ei, nd_b[arm]);
+        if vi < 0 { set_err(-82, nd_line[arm], nd_col[arm]); return; }
+        let vs: i32 = en_vstart[ei] + vi;
+        let ef_st: i32 = ev_fstart[vs];
+        let bst: i32 = nd_c[arm];
+        let blen: i32 = nd_d[arm] >>> 20;
+        let ablk: i32 = nd_d[arm] & BODY_MASK;
+
+        if i < na - 1 {
+            eb_lget(tag_loc);
+            eb_const32(vi);
+            emit_b(70); // i32.eq
+            emit_b(4); emit_b(64); // if (void)
+            cg_state[8] = cg_state[8] + 1;
+        }
+        // Bind destructured payload fields in a new scope
+        cg_state[6] = cg_state[6] + 1;
+        let mut b: i32 = 0;
+        while b < blen {
+            let bsym: i32 = list_buf[bst + b];
+            let fty: i32 = ef_ty[ef_st + b];
+            let foff: i32 = ef_off[ef_st + b];
+            if ty_is_aggregate(fty) != 0 {
+                let af: i32 = alloc_frame(ty_size(fty), ty_align(fty));
+                let dl: i32 = alloc_extra_local(127);
+                let sl: i32 = alloc_extra_local(127);
+                emit_frame_addr(af); eb_lset(dl);
+                eb_lget(sptr); eb_const32(foff); emit_b(106); eb_lset(sl);
+                emit_memcpy_locs(dl, sl, ty_size(fty));
+                push_local_var(bsym, fty, -1, -1, af);
+            } else if is_addr_taken(bsym) != 0 {
+                let af: i32 = alloc_frame(ty_size(fty), ty_align(fty));
+                emit_frame_addr(af);
+                eb_lget(sptr);
+                emit_mem_load(fty, foff);
+                emit_mem_store(fty, 0);
+                push_local_var(bsym, fty, -1, -1, af);
+            } else {
+                let bl: i32 = alloc_extra_local(wasm_valtype(fty));
+                eb_lget(sptr);
+                emit_mem_load(fty, foff);
+                eb_lset(bl);
+                push_local_var(bsym, fty, bl, -1, -1);
+            }
+            b = b + 1;
+        }
+        if dst_loc >= 0 {
+            emit_block_into_agg(ablk, dst_loc);
+        } else if scalar_res_loc >= 0 {
+            emit_block(ablk, res_ty);
+            eb_lset(scalar_res_loc);
+        } else {
+            emit_block(ablk, TY_VOID);
+        }
+        pop_scope_locals();
+        cg_state[6] = cg_state[6] - 1;
+
+        if i < na - 1 {
+            emit_b(5); // else
+        }
+        i = i + 1;
+    }
+    // Close `na - 1` nested `if` blocks
+    i = 0;
+    while i < na - 1 {
+        emit_b(11);
+        cg_state[8] = cg_state[8] - 1;
+        i = i + 1;
+    }
+    if scalar_res_loc >= 0 {
+        eb_lget(scalar_res_loc);
+    }
+}
+
+// ============================================================================
+// Function Call Argument Passing
+// ============================================================================
+fn emit_fn_call_args(fi: i32, ast: i32, alen: i32) {
+    let ps: i32 = fn_pstart[fi];
+    let pl: i32 = fn_plen[fi];
+    if alen != pl { set_err(-83, 0, 0); return; }
+    let mut i: i32 = 0;
+    while i < pl && has_err() == 0 {
+        let pty: i32 = pm_ty[ps + i];
+        let arg: i32 = list_buf[ast + i];
+        let md: i32 = ty_mod(pty);
+        if md == 3 || md == 4 {
+            // Slice param: push `(ptr, len)`
+            emit_slice_pair(arg);
+        } else if md == 1 || md == 2 {
+            // Ref param (`&T`/`&mut T`): push address
+            if nd_kind[arg] == ND_REF {
+                let _t: i32 = emit_place_addr(nd_a[arg]);
+            } else {
+                emit_expr(arg, pty);
+            }
+        } else if ty_is_aggregate(pty) != 0 {
+            // By-value struct/enum param: copy into a fresh caller scratch temp and pass ptr
+            let foff: i32 = alloc_frame(ty_size(pty), ty_align(pty));
+            let tmp_p: i32 = alloc_extra_local(127);
+            emit_frame_addr(foff);
+            eb_lset(tmp_p);
+            emit_agg_into(arg, tmp_p);
+            eb_lget(tmp_p);
+        } else {
+            emit_expr(arg, pty);
+        }
+        i = i + 1;
+    }
+}
+
+// ============================================================================
+// Builtin Call Codegen
+// ============================================================================
+fn emit_builtin_call(bi: i32, nd: i32) {
+    let bk: i32 = bi_kind[bi];
+    let op1: i32 = bi_op1[bi];
+    let op2: i32 = bi_op2[bi];
+    let ast: i32 = nd_c[nd];
+    let alen: i32 = nd_d[nd];
+    if alen != bi_arity[bi] {
+        set_err(-84, nd_line[nd], nd_col[nd]);
+        return;
+    }
+
+    if bk == BIK_TRAP {
+        emit_b(0); // unreachable
+        return;
+    }
+    if bk == BIK_CAST_I32 {
+        let t0: i32 = deref_ty(infer_expr_ty(list_buf[ast]));
+        emit_expr(list_buf[ast], t0);
+        if t0 == TY_I64 { emit_b(167); } // i32.wrap_i64
+        return;
+    }
+    if bk == BIK_CAST_I64 {
+        let a0: i32 = list_buf[ast];
+        if nd_kind[a0] == ND_INT {
+            eb_const64(nd_i64[a0]);
+            return;
+        }
+        if nd_kind[a0] == ND_NEG && nd_kind[nd_a[a0]] == ND_INT {
+            eb_const64(i64(0) - nd_i64[nd_a[a0]]);
+            return;
+        }
+        let t0: i32 = deref_ty(infer_expr_ty(a0));
+        emit_expr(a0, t0);
+        if t0 != TY_I64 { emit_b(172); } // i64.extend_i32_s
+        return;
+    }
+    if bk == BIK_CAST_U64 {
+        let a0: i32 = list_buf[ast];
+        if nd_kind[a0] == ND_INT {
+            let v64: i64 = nd_i64[a0];
+            if v64 < i64(0) && v64 >= i64(-2147483648) {
+                eb_const64(v64 & i64(4294967295));
+            } else {
+                eb_const64(v64);
+            }
+            return;
+        }
+        let t0: i32 = deref_ty(infer_expr_ty(a0));
+        emit_expr(a0, t0);
+        if t0 != TY_I64 { emit_b(173); } // i64.extend_i32_u
+        return;
+    }
+    if bk == BIK_CAST_TAG {
+        emit_expr(list_buf[ast], TY_I32);
+        return;
+    }
+    if bk == BIK_SCALAR1 {
+        let a0: i32 = list_buf[ast];
+        let t0: i32 = deref_ty(infer_expr_ty(a0));
+        let mut is64: i32 = if t0 == TY_I64 { 1 } else { 0 };
+        let ety: i32 = if is64 != 0 { TY_I64 } else { TY_I32 };
+        emit_expr(a0, ety);
+        if alen == 2 {
+            let a1: i32 = list_buf[ast + 1];
+            let t1: i32 = deref_ty(infer_expr_ty(a1));
+            if is64 != 0 && t1 != TY_I64 && nd_kind[a1] != ND_INT {
+                emit_expr(a1, TY_I32);
+                emit_b(172); // i64.extend_i32_s (preserve 32-bit RHS semantics!)
+            } else {
+                emit_expr(a1, ety);
+            }
+        }
+        if is64 != 0 { emit_b(op2); } else { emit_b(op1); }
+        return;
+    }
+    if bk == BIK_LOAD {
+        emit_expr(list_buf[ast], TY_I32);
+        emit_b(op1); emit_b(op2); emit_b(0);
+        return;
+    }
+    if bk == BIK_STORE {
+        let vty: i32 = if op1 == 55 { TY_I64 } else if op1 == 58 { TY_U8 } else if op1 == 59 { TY_U16 } else { TY_I32 };
+        if cg_state[12] != 0 {
+            let al: i32 = alloc_extra_local(127);
+            emit_expr(list_buf[ast], TY_I32);
+            eb_ltee(al);
+            emit_rev_log_state_store(al, vty);
+            emit_expr(list_buf[ast + 1], vty);
+            emit_b(op1); emit_b(op2); emit_b(0);
+            return;
+        }
+        emit_expr(list_buf[ast], TY_I32);
+        emit_expr(list_buf[ast + 1], vty);
+        emit_b(op1); emit_b(op2); emit_b(0);
+        return;
+    }
+    if bk == BIK_VLOAD {
+        emit_expr(list_buf[ast], TY_I32);
+        eb_simd(op1); emit_b(op2); emit_b(0);
+        return;
+    }
+    if bk == BIK_VSTORE {
+        if cg_state[12] != 0 {
+            let al: i32 = alloc_extra_local(127);
+            emit_expr(list_buf[ast], TY_I32);
+            eb_ltee(al);
+            emit_rev_log_state_store(al, TY_V128);
+            emit_expr(list_buf[ast + 1], TY_V128);
+            eb_simd(op1); emit_b(op2); emit_b(0);
+            return;
+        }
+        emit_expr(list_buf[ast], TY_I32);
+        emit_expr(list_buf[ast + 1], TY_V128);
+        eb_simd(op1); emit_b(op2); emit_b(0);
+        return;
+    }
+    if bk == BIK_V128_SELECT {
+        // Wrela API: `v128_select(mask, t_val, f_val)` -> WASM `v128.bitselect(t_val, f_val, mask)`!
+        emit_expr(list_buf[ast + 1], TY_V128);
+        emit_expr(list_buf[ast + 2], TY_V128);
+        emit_expr(list_buf[ast], TY_V128);
+        eb_simd(82); // v128.bitselect
+        return;
+    }
+    if bk == BIK_SIMD {
+        let mut i: i32 = 0;
+        while i < alen {
+            // Splat/shift counts take i32, otherwise v128
+            let mut aty: i32 = TY_V128;
+            if op1 == 15 || op1 == 16 || op1 == 17 { aty = TY_I32; }
+            else if op1 == 18 { aty = TY_I64; }
+            else if i == 1 && (op1 == 109 || op1 == 139 || op1 == 140 || op1 == 141 || op1 == 171 || op1 == 172 || op1 == 173 || op1 == 204) {
+                aty = TY_I32;
+            }
+            emit_expr(list_buf[ast + i], aty);
+            i = i + 1;
+        }
+        eb_simd(op1);
+        return;
+    }
+    if bk == BIK_SIMD_LANE {
+        let l64: i64 = eval_const_expr_full(list_buf[ast + 1]);
+        if has_err() != 0 || l64 < i64(0) || l64 >= i64(op2) { set_err(-85, nd_line[nd], nd_col[nd]); return; }
+        let lane: i32 = i32(l64);
+        emit_expr(list_buf[ast], TY_V128);
+        if alen == 3 {
+            let vty: i32 = if op1 == 30 { TY_I64 } else { TY_I32 };
+            emit_expr(list_buf[ast + 2], vty);
+        }
+        eb_simd(op1);
+        emit_b(lane);
+        return;
+    }
+    if bk == BIK_ABS {
+        let t0: i32 = deref_ty(infer_expr_ty(list_buf[ast]));
+        if t0 == TY_I64 {
+            let la: i32 = alloc_extra_local(126);
+            let lm: i32 = alloc_extra_local(126);
+            emit_expr(list_buf[ast], TY_I64);
+            eb_ltee(la);
+            eb_const64(i64(63));
+            emit_b(135); // i64.shr_s
+            eb_ltee(lm);
+            eb_lget(la);
+            emit_b(133); // i64.xor
+            eb_lget(lm);
+            emit_b(125); // i64.sub
+        } else {
+            let la: i32 = alloc_extra_local(127);
+            let lm: i32 = alloc_extra_local(127);
+            emit_expr(list_buf[ast], TY_I32);
+            eb_ltee(la);
+            eb_const32(31);
+            emit_b(117); // i32.shr_s
+            eb_ltee(lm);
+            eb_lget(la);
+            emit_b(115); // i32.xor
+            eb_lget(lm);
+            emit_b(107); // i32.sub
+        }
+        return;
+    }
+    if bk == BIK_MIN || bk == BIK_MAX {
+        let t0: i32 = deref_ty(infer_expr_ty(list_buf[ast]));
+        let t1: i32 = deref_ty(infer_expr_ty(list_buf[ast + 1]));
+        let is64: i32 = if t0 == TY_I64 || t1 == TY_I64 { 1 } else { 0 };
+        if is64 != 0 {
+            let la: i32 = alloc_extra_local(126);
+            let lb: i32 = alloc_extra_local(126);
+            let a0: i32 = list_buf[ast];
+            let a1: i32 = list_buf[ast + 1];
+            if t0 != TY_I64 && nd_kind[a0] != ND_INT { emit_expr(a0, TY_I32); emit_b(172); } else { emit_expr(a0, TY_I64); }
+            eb_lset(la);
+            if t1 != TY_I64 && nd_kind[a1] != ND_INT { emit_expr(a1, TY_I32); emit_b(172); } else { emit_expr(a1, TY_I64); }
+            eb_lset(lb);
+            eb_lget(la); eb_lget(lb);
+            eb_lget(la); eb_lget(lb);
+            if bk == BIK_MIN { emit_b(83); } else { emit_b(85); } // i64.lt_s / gt_s
+            emit_b(27); // select
+        } else {
+            let la: i32 = alloc_extra_local(127);
+            let lb: i32 = alloc_extra_local(127);
+            emit_expr(list_buf[ast], TY_I32); eb_lset(la);
+            emit_expr(list_buf[ast + 1], TY_I32); eb_lset(lb);
+            eb_lget(la); eb_lget(lb);
+            eb_lget(la); eb_lget(lb);
+            if bk == BIK_MIN { emit_b(72); } else { emit_b(74); } // i32.lt_s / gt_s
+            emit_b(27); // select
+        }
+        return;
+    }
+    if bk == BIK_SELECT {
+        let a1: i32 = list_buf[ast + 1];
+        let a2: i32 = list_buf[ast + 2];
+        let t1: i32 = deref_ty(infer_expr_ty(a1));
+        let t2: i32 = deref_ty(infer_expr_ty(a2));
+        let is64: i32 = if t1 == TY_I64 || t2 == TY_I64 { 1 } else { 0 };
+        if is64 != 0 {
+            if t1 != TY_I64 && nd_kind[a1] != ND_INT { emit_expr(a1, TY_I32); emit_b(172); } else { emit_expr(a1, TY_I64); }
+            if t2 != TY_I64 && nd_kind[a2] != ND_INT { emit_expr(a2, TY_I32); emit_b(172); } else { emit_expr(a2, TY_I64); }
+        } else {
+            emit_expr(a1, t1);
+            emit_expr(a2, t1);
+        }
+        emit_expr(list_buf[ast], TY_I32);
+        emit_b(27); // select
+        return;
+    }
+    if bk == BIK_CLAMP {
+        let lx: i32 = alloc_extra_local(127);
+        let llo: i32 = alloc_extra_local(127);
+        let lhi: i32 = alloc_extra_local(127);
+        emit_expr(list_buf[ast], TY_I32); eb_lset(lx);
+        emit_expr(list_buf[ast + 1], TY_I32); eb_lset(llo);
+        emit_expr(list_buf[ast + 2], TY_I32); eb_lset(lhi);
+        // m = max(x, lo)
+        eb_lget(lx); eb_lget(llo);
+        eb_lget(lx); eb_lget(llo);
+        emit_b(74); emit_b(27); // gt_s, select
+        eb_ltee(lx);
+        // min(m, hi)
+        eb_lget(lhi);
+        eb_lget(lx); eb_lget(lhi);
+        emit_b(72); emit_b(27); // lt_s, select
+        return;
+    }
+    if bk == BIK_SAT_ADD || bk == BIK_SAT_SUB {
+        let l64: i32 = alloc_extra_local(126);
+        emit_expr(list_buf[ast], TY_I32);
+        emit_b(172); // i64.extend_i32_s
+        emit_expr(list_buf[ast + 1], TY_I32);
+        emit_b(172);
+        if bk == BIK_SAT_ADD { emit_b(124); } else { emit_b(125); }
+        eb_lset(l64);
+        eb_const64(i64(-2147483648));
+        eb_lget(l64); eb_lget(l64);
+        eb_const64(i64(-2147483648));
+        emit_b(83); emit_b(27); // lt_s, select
+        eb_lset(l64);
+        eb_const64(i64(2147483647));
+        eb_lget(l64); eb_lget(l64);
+        eb_const64(i64(2147483647));
+        emit_b(85); emit_b(27); // gt_s, select
+        emit_b(167); // i32.wrap_i64
+        return;
+    }
+    if bk == BIK_QMUL {
+        let sh64: i64 = eval_const_expr_full(list_buf[ast + 2]);
+        if has_err() != 0 || sh64 < i64(0) || sh64 > i64(31) { set_err(-86, nd_line[nd], nd_col[nd]); return; }
+        let sh: i32 = i32(sh64);
+        emit_expr(list_buf[ast], TY_I32);
+        emit_b(172);
+        emit_expr(list_buf[ast + 1], TY_I32);
+        emit_b(172);
+        emit_b(126); // i64.mul
+        if sh > 0 {
+            eb_const64(i64(sh));
+            emit_b(135); // i64.shr_s
+        }
+        emit_b(167); // i32.wrap_i64
+        return;
+    }
+    if bk == BIK_V128_CONST {
+        eb_simd(12); // v128.const
+        let mut i: i32 = 0;
+        while i < 16 {
+            let bv: i32 = i32(eval_const_expr_full(list_buf[ast + i]));
+            if has_err() != 0 { return; }
+            emit_b(bv & 255);
+            i = i + 1;
+        }
+        return;
+    }
+    if bk == BIK_SHUFFLE {
+        emit_expr(list_buf[ast], TY_V128);
+        emit_expr(list_buf[ast + 1], TY_V128);
+        eb_simd(13); // i8x16.shuffle
+        let mut i: i32 = 0;
+        while i < 16 {
+            let lv64: i64 = eval_const_expr_full(list_buf[ast + 2 + i]);
+            if has_err() != 0 || lv64 < i64(0) || lv64 >= i64(32) { set_err(-85, nd_line[nd], nd_col[nd]); return; }
+            emit_b(i32(lv64));
+            i = i + 1;
+        }
+        return;
+    }
+    if bk == BIK_I32X4_MAKE {
+        emit_expr(list_buf[ast], TY_I32);
+        eb_simd(17); // i32x4.splat
+        emit_expr(list_buf[ast + 1], TY_I32); eb_simd(28); emit_b(1);
+        emit_expr(list_buf[ast + 2], TY_I32); eb_simd(28); emit_b(2);
+        emit_expr(list_buf[ast + 3], TY_I32); eb_simd(28); emit_b(3);
+        return;
+    }
+    if bk == BIK_I64X2_MAKE {
+        emit_expr(list_buf[ast], TY_I64);
+        eb_simd(18); // i64x2.splat
+        emit_expr(list_buf[ast + 1], TY_I64); eb_simd(30); emit_b(1);
+        return;
+    }
+    if bk == BIK_I32X4_PACK64 {
+        emit_expr(list_buf[ast], TY_V128);
+        emit_expr(list_buf[ast + 1], TY_V128);
+        // Shuffle low 32 bits of each i64 lane: [0,1,2,3, 8,9,10,11, 16,17,18,19, 24,25,26,27]
+        eb_simd(13);
+        emit_b(0); emit_b(1); emit_b(2); emit_b(3);
+        emit_b(8); emit_b(9); emit_b(10); emit_b(11);
+        emit_b(16); emit_b(17); emit_b(18); emit_b(19);
+        emit_b(24); emit_b(25); emit_b(26); emit_b(27);
+        return;
+    }
+    if bk == BIK_FWHT8 {
+        emit_expr(list_buf[ast], TY_V128);
+        emit_fwht8_body(op1);
+        return;
+    }
+    if bk == BIK_FR4_TABLE {
+        emit_expr(list_buf[ast], TY_I32);
+        emit_expr(list_buf[ast + 1], TY_I32);
+        emit_expr(list_buf[ast + 2], TY_I32);
+        emit_expr(list_buf[ast + 3], TY_I32);
+        emit_fr4_table_body();
+        opt_stats2[4] = opt_stats2[4] + 1;
+        return;
+    }
+    if bk == BIK_FR4_SWIZ_SUM {
+        emit_expr(list_buf[ast], TY_V128);
+        emit_expr(list_buf[ast + 1], TY_V128);
+        emit_fr4_swizzle_sum_body();
+        opt_stats2[4] = opt_stats2[4] + 1;
+        return;
+    }
+    if bk == BIK_LIFT53_PRED {
+        emit_expr(list_buf[ast], TY_V128);
+        emit_expr(list_buf[ast + 1], TY_V128);
+        emit_expr(list_buf[ast + 2], TY_V128);
+        emit_lift53_predict_body();
+        opt_stats2[7] = opt_stats2[7] + 1;
+        return;
+    }
+    if bk == BIK_LIFT53_UPD {
+        emit_expr(list_buf[ast], TY_V128);
+        emit_expr(list_buf[ast + 1], TY_V128);
+        emit_expr(list_buf[ast + 2], TY_V128);
+        emit_lift53_update_body();
+        opt_stats2[7] = opt_stats2[7] + 1;
+        return;
+    }
+    if bk == BIK_NTT_ADD_MOD {
+        emit_expr(list_buf[ast], TY_V128);
+        emit_expr(list_buf[ast + 1], TY_V128);
+        emit_expr(list_buf[ast + 2], TY_V128);
+        emit_ntt_add_mod_body();
+        opt_stats2[7] = opt_stats2[7] + 1;
+        return;
+    }
+    if bk == BIK_NTT_SUB_MOD {
+        emit_expr(list_buf[ast], TY_V128);
+        emit_expr(list_buf[ast + 1], TY_V128);
+        emit_expr(list_buf[ast + 2], TY_V128);
+        emit_ntt_sub_mod_body();
+        opt_stats2[7] = opt_stats2[7] + 1;
+        return;
+    }
+    if bk == BIK_NTT_MONT_Q3329 {
+        emit_expr(list_buf[ast], TY_V128);
+        emit_expr(list_buf[ast + 1], TY_V128);
+        emit_ntt_mont_q3329_body();
+        opt_stats2[7] = opt_stats2[7] + 1;
+        return;
+    }
+    if bk == BIK_DIV_CONST || bk == BIK_MOD_CONST {
+        let d64: i64 = eval_const_expr_full(list_buf[ast + 1]);
+        if has_err() != 0 || d64 == i64(0) || d64 < i64(-2147483648) || d64 > i64(2147483647) {
+            set_err(-70, nd_line[nd], nd_col[nd]);
+            return;
+        }
+        let d: i32 = i32(d64);
+        let lx: i32 = alloc_extra_local(127);
+        emit_expr(list_buf[ast], TY_I32);
+        eb_lset(lx);
+        if bk == BIK_DIV_CONST {
+            emit_sdiv_const_from_loc(lx, d);
+        } else {
+            eb_lget(lx);
+            emit_sdiv_const_from_loc(lx, d);
+            eb_const32(d);
+            emit_b(108); // mul
+            emit_b(107); // sub
+        }
+        return;
+    }
+    if bk == BIK_DIV_U_CONST || bk == BIK_MOD_U_CONST {
+        let d64: i64 = eval_const_expr_full(list_buf[ast + 1]);
+        if has_err() != 0 || d64 <= i64(0) || d64 > i64(4294967295) {
+            set_err(-70, nd_line[nd], nd_col[nd]);
+            return;
+        }
+        let d: i32 = i32(d64);
+        let lx: i32 = alloc_extra_local(127);
+        emit_expr(list_buf[ast], TY_I32);
+        eb_lset(lx);
+        if bk == BIK_DIV_U_CONST {
+            emit_udiv_const_from_loc(lx, d);
+        } else {
+            eb_lget(lx);
+            emit_udiv_const_from_loc(lx, d);
+            eb_const32(d);
+            emit_b(108); // mul
+            emit_b(107); // sub
+        }
+        return;
+    }
+    if bk == BIK_DIV_EXACT_CONST {
+        let d64: i64 = eval_const_expr_full(list_buf[ast + 1]);
+        if has_err() != 0 || d64 <= i64(0) || d64 > i64(4294967295) {
+            set_err(-70, nd_line[nd], nd_col[nd]);
+            return;
+        }
+        let d: i32 = i32(d64);
+        let k: i32 = ctz(d);
+        let odd: i32 = d >>> k;
+        let inv: i32 = mod_inv_u32(odd);
+        emit_expr(list_buf[ast], TY_I32);
+        if k > 0 { eb_const32(k); emit_b(117); } // shr_s
+        eb_const32(inv);
+        emit_b(108); // mul
+        return;
+    }
+    if bk == BIK_IS_DIV_CONST {
+        // Unsigned divisibility test `rotr(x * inv_odd, k) <=u (0xFFFFFFFF / d)`
+        let d64: i64 = eval_const_expr_full(list_buf[ast + 1]);
+        if has_err() != 0 || d64 <= i64(0) || d64 > i64(4294967295) {
+            set_err(-70, nd_line[nd], nd_col[nd]);
+            return;
+        }
+        let d: i32 = i32(d64);
+        let k: i32 = ctz(d);
+        let odd: i32 = d >>> k;
+        let inv: i32 = mod_inv_u32(odd);
+        u128_div_u32(i64(0), u64(-1), u64(d));
+        let bound: i32 = i32(magic_out[1]);
+        emit_expr(list_buf[ast], TY_I32);
+        eb_const32(inv);
+        emit_b(108); // mul
+        if k > 0 { eb_const32(k); emit_b(120); } // rotr
+        eb_const32(bound);
+        emit_b(77); // i32.le_u
+        return;
+    }
+    set_err(-87, nd_line[nd], nd_col[nd]);
+}
+
+// ============================================================================
+// Scalar Expression Emitter
+// ============================================================================
+fn emit_expr(nd: i32, exp_ty: i32) {
+    if has_err() != 0 { return; }
+    let k: i32 = nd_kind[nd];
+    if k == ND_INT {
+        if exp_ty == TY_I64 {
+            eb_const64(nd_i64[nd]);
+        } else {
+            eb_const32(i32(nd_i64[nd]));
+        }
+        return;
+    }
+    if k == ND_COMPTIME_CALL {
+        let v: i64 = eval_const_expr_full(nd);
+        if exp_ty == TY_I64 { eb_const64(v); } else { eb_const32(i32(v)); }
+        return;
+    }
+    if k == ND_COMPTIME_BLOCK {
+        let v: i64 = run_comptime_expr(nd);
+        if exp_ty == TY_I64 { eb_const64(v); } else { eb_const32(i32(v)); }
+        return;
+    }
+    if k == ND_BAKE_LUT4 {
+        let is_signed: i32 = bake_lut4_table(nd_a[nd], nd_line[nd], nd_col[nd]);
+        if has_err() != 0 { return; }
+        eb_simd(12); // v128.const
+        let mut i: i32 = 0;
+        while i < 16 { emit_b(lut4_bytes[i]); i = i + 1; }
+        emit_expr(nd_b[nd], TY_I32);
+        eb_simd(15); // i8x16.splat
+        eb_simd(14); // i8x16.swizzle
+        if is_signed != 0 { eb_simd(21); emit_b(0); } // i8x16.extract_lane_s 0
+        else { eb_simd(22); emit_b(0); }              // i8x16.extract_lane_u 0
+        if exp_ty == TY_I64 { emit_b(172); }
+        return;
+    }
+    if k == ND_REF {
+        let _pt: i32 = emit_place_addr(nd_a[nd]);
+        return;
+    }
+    if k == ND_VAR {
+        let li: i32 = find_local(nd_a[nd]);
+        if li >= 0 {
+            let lt: i32 = loc_ty[li];
+            if ty_mod(lt) == 1 || ty_mod(lt) == 2 {
+                // Reading scalar through `&T` / `&mut T`
+                eb_lget(loc_idx[li]);
+                if ty_mod(exp_ty) == 0 {
+                    emit_mem_load(ty_base(lt), 0);
+                    if exp_ty == TY_I64 && ty_base(lt) != TY_I64 { emit_b(172); }
+                }
+                return;
+            }
+            if loc_foff[li] >= 0 {
+                // Address-taken scalar local spilled to scratch frame!
+                emit_frame_addr(loc_foff[li]);
+                emit_mem_load(lt, 0);
+                if exp_ty == TY_I64 && lt != TY_I64 { emit_b(172); }
+                return;
+            }
+            eb_lget(loc_idx[li]);
+            if exp_ty == TY_I64 && lt != TY_I64 { emit_b(172); }
+            return;
+        }
+        let ci: i32 = find_const(nd_a[nd]);
+        if ci >= 0 {
+            if exp_ty == TY_I64 || (exp_ty != TY_I32 && cst_ty[ci] == TY_I64) {
+                eb_const64(cst_val[ci]);
+            } else {
+                eb_const32(i32(cst_val[ci]));
+            }
+            return;
+        }
+        set_err(-88, nd_line[nd], nd_col[nd]);
+        return;
+    }
+    if k == ND_NEG {
+        if try_eval_const_pure_cg(nd_a[nd]) != 0 {
+            let v: i64 = i64(0) - magic_out[0];
+            if exp_ty == TY_I64 { eb_const64(v); } else { eb_const32(i32(v)); }
+            return;
+        }
+        let t: i32 = deref_ty(infer_expr_ty(nd_a[nd]));
+        let is64: i32 = if t == TY_I64 || exp_ty == TY_I64 { 1 } else { 0 };
+        if is64 != 0 {
+            eb_const64(i64(0));
+            emit_expr(nd_a[nd], TY_I64);
+            emit_b(125); // i64.sub
+        } else {
+            eb_const32(0);
+            emit_expr(nd_a[nd], TY_I32);
+            emit_b(107); // i32.sub
+        }
+        return;
+    }
+    if k == ND_BIN {
+        let op: i32 = nd_a[nd];
+        let lhs: i32 = nd_b[nd];
+        let rhs: i32 = nd_c[nd];
+        if op == BIN_LOGAND {
+            emit_expr(lhs, TY_I32);
+            emit_b(4); emit_b(127); // if (i32)
+            cg_state[8] = cg_state[8] + 1;
+            emit_expr(rhs, TY_I32);
+            eb_const32(0);
+            emit_b(71); // i32.ne
+            emit_b(5); // else
+            eb_const32(0);
+            emit_b(11); // end
+            cg_state[8] = cg_state[8] - 1;
+            if exp_ty == TY_I64 { emit_b(172); }
+            return;
+        }
+        if op == BIN_LOGOR {
+            emit_expr(lhs, TY_I32);
+            emit_b(4); emit_b(127); // if (i32)
+            cg_state[8] = cg_state[8] + 1;
+            eb_const32(1);
+            emit_b(5); // else
+            emit_expr(rhs, TY_I32);
+            eb_const32(0);
+            emit_b(71); // i32.ne
+            emit_b(11); // end
+            cg_state[8] = cg_state[8] - 1;
+            if exp_ty == TY_I64 { emit_b(172); }
+            return;
+        }
+        let tl: i32 = deref_ty(infer_expr_ty(lhs));
+        let tr: i32 = deref_ty(infer_expr_ty(rhs));
+        // Fixed-point multiplication (`fix16 * fix16` -> >>16, `q15 * q15` -> >>15, `q12 * q12` -> >>12)
+        // Checked BEFORE `is64` so `let x: i64 = f1 * f2` still performs fixed-point multiply then extends!
+        if op == BIN_MUL && tl == tr && ty_is_fixed(tl) != 0 {
+            let sh: i32 = if tl == TY_FIX16 { 16 } else if tl == TY_Q15 { 15 } else { 12 };
+            emit_expr(lhs, TY_I32);
+            emit_b(172); // i64.extend_i32_s
+            emit_expr(rhs, TY_I32);
+            emit_b(172);
+            emit_b(126); // i64.mul
+            eb_const64(i64(sh));
+            emit_b(135); // i64.shr_s
+            emit_b(167); // i32.wrap_i64
+            if exp_ty == TY_I64 { emit_b(172); }
+            return;
+        }
+        let is_shift: i32 = op == BIN_SHL || op == BIN_SHRS || op == BIN_SHRU;
+        let is64: i32 = if is_shift != 0 {
+            if tl == TY_I64 || exp_ty == TY_I64 { 1 } else { 0 }
+        } else {
+            if tl == TY_I64 || tr == TY_I64 || (op < BIN_EQ && exp_ty == TY_I64) { 1 } else { 0 }
+        };
+        let op_ty: i32 = if is64 != 0 { TY_I64 } else { TY_I32 };
+        // Constant folding & algebraic identities (local-shadowing-safe!)
+        let lc_ok: i32 = try_eval_const_pure_cg(lhs);
+        let lc_val: i64 = magic_out[0];
+        let rc_ok: i32 = try_eval_const_pure_cg(rhs);
+        let rc_val: i64 = magic_out[0];
+        if lc_ok != 0 && rc_ok != 0 && op < BIN_EQ {
+            if is64 != 0 {
+                let mut f64: i64 = i64(0);
+                if op == BIN_ADD { f64 = lc_val + rc_val; }
+                else if op == BIN_SUB { f64 = lc_val - rc_val; }
+                else if op == BIN_MUL { f64 = lc_val * rc_val; }
+                else if op == BIN_AND { f64 = lc_val & rc_val; }
+                else if op == BIN_OR { f64 = lc_val | rc_val; }
+                else if op == BIN_XOR { f64 = lc_val ^ rc_val; }
+                else if op == BIN_SHL { f64 = lc_val << (rc_val & i64(63)); }
+                else if op == BIN_SHRS { f64 = lc_val >> (rc_val & i64(63)); }
+                else if op == BIN_SHRU { f64 = lc_val >>> (rc_val & i64(63)); }
+                eb_const64(f64);
+                return;
+            } else {
+                let a32: i32 = i32(lc_val);
+                let b32: i32 = i32(rc_val);
+                let mut f32: i32 = 0;
+                if op == BIN_ADD { f32 = a32 + b32; }
+                else if op == BIN_SUB { f32 = a32 - b32; }
+                else if op == BIN_MUL { f32 = a32 * b32; }
+                else if op == BIN_AND { f32 = a32 & b32; }
+                else if op == BIN_OR { f32 = a32 | b32; }
+                else if op == BIN_XOR { f32 = a32 ^ b32; }
+                else if op == BIN_SHL { f32 = a32 << (b32 & 31); }
+                else if op == BIN_SHRS { f32 = a32 >> (b32 & 31); }
+                else if op == BIN_SHRU { f32 = a32 >>> (b32 & 31); }
+                eb_const32(f32);
+                return;
+            }
+        }
+        // Algebraic strength reduction & identities: x+0, x-0, x*1, x|0, x^0, x<<0, x>>0, x>>>0
+        if rc_ok != 0 && rc_val == i64(0)
+            && (op == BIN_ADD || op == BIN_SUB || op == BIN_OR || op == BIN_XOR || op == BIN_SHL || op == BIN_SHRS || op == BIN_SHRU)
+        {
+            emit_expr(lhs, op_ty);
+            return;
+        }
+        if lc_ok != 0 && lc_val == i64(0) && (op == BIN_ADD || op == BIN_OR || op == BIN_XOR) {
+            emit_expr(rhs, op_ty);
+            return;
+        }
+        if rc_ok != 0 && rc_val == i64(1) && op == BIN_MUL {
+            emit_expr(lhs, op_ty);
+            return;
+        }
+        if lc_ok != 0 && lc_val == i64(1) && op == BIN_MUL {
+            emit_expr(rhs, op_ty);
+            return;
+        }
+        // Power-of-2 strength reduction: `x * 2^k -> x << k`
+        if rc_ok != 0 && op == BIN_MUL && is64 == 0 && rc_val > i64(1) && rc_val <= i64(1073741824) {
+            let rv32: i32 = i32(rc_val);
+            if (rv32 & (rv32 - 1)) == 0 {
+                emit_expr(lhs, TY_I32);
+                eb_const32(ctz(rv32));
+                emit_b(116); // i32.shl
+                return;
+            }
+        }
+        emit_expr(lhs, op_ty);
+        if is_shift != 0 && is64 != 0 && tr != TY_I64 && nd_kind[rhs] != ND_INT {
+            // Preserve 32-bit semantics on `i64 << i32_expr` instead of widening `i32_expr` to 64-bit!
+            emit_expr(rhs, TY_I32);
+            emit_b(172); // i64.extend_i32_s
+        } else {
+            emit_expr(rhs, op_ty);
+        }
+        if is64 != 0 {
+            if op == BIN_ADD { emit_b(124); }
+            else if op == BIN_SUB { emit_b(125); }
+            else if op == BIN_MUL { emit_b(126); }
+            else if op == BIN_AND { emit_b(131); }
+            else if op == BIN_OR { emit_b(132); }
+            else if op == BIN_XOR { emit_b(133); }
+            else if op == BIN_SHL { emit_b(134); }
+            else if op == BIN_SHRS { emit_b(135); }
+            else if op == BIN_SHRU { emit_b(136); }
+            else if op == BIN_EQ { emit_b(81); }
+            else if op == BIN_NE { emit_b(82); }
+            else if op == BIN_LT { emit_b(83); }
+            else if op == BIN_LE { emit_b(87); }
+            else if op == BIN_GT { emit_b(85); }
+            else if op == BIN_GE { emit_b(89); }
+        } else {
+            if op == BIN_ADD { emit_b(106); }
+            else if op == BIN_SUB { emit_b(107); }
+            else if op == BIN_MUL { emit_b(108); }
+            else if op == BIN_AND { emit_b(113); }
+            else if op == BIN_OR { emit_b(114); }
+            else if op == BIN_XOR { emit_b(115); }
+            else if op == BIN_SHL { emit_b(116); }
+            else if op == BIN_SHRS { emit_b(117); }
+            else if op == BIN_SHRU { emit_b(118); }
+            else if op == BIN_EQ { emit_b(70); }
+            else if op == BIN_NE { emit_b(71); }
+            else if op == BIN_LT { emit_b(72); }
+            else if op == BIN_LE { emit_b(76); }
+            else if op == BIN_GT { emit_b(74); }
+            else if op == BIN_GE { emit_b(78); }
+        }
+        if op >= BIN_EQ && exp_ty == TY_I64 { emit_b(172); }
+        return;
+    }
+    if k == ND_INDEX {
+        let fty: i32 = try_emit_folded_1d_addr(nd);
+        if fty >= 0 {
+            emit_mem_load(fty, cg_state[22]);
+            if exp_ty == TY_I64 && fty != TY_I64 { emit_b(172); }
+            return;
+        }
+        let ety: i32 = emit_place_addr(nd);
+        emit_mem_load(ety, 0);
+        if exp_ty == TY_I64 && ety != TY_I64 { emit_b(172); }
+        return;
+    }
+    if k == ND_FIELD {
+        if resolve_ct_field_sym(nd_b[nd]) == kw_ids[KWI_LEN] {
+            let base: i32 = nd_a[nd];
+            if nd_kind[base] == ND_VAR {
+                let li: i32 = find_local(nd_a[base]);
+                if li >= 0 && (ty_mod(loc_ty[li]) == 3 || ty_mod(loc_ty[li]) == 4) {
+                    eb_lget(loc_idx2[li]);
+                    if exp_ty == TY_I64 { emit_b(172); }
+                    return;
+                }
+                if li < 0 {
+                    let bi: i32 = find_buf(nd_a[base]);
+                    if bi >= 0 {
+                        let ds: i32 = buf_dstart[bi];
+                        let dl: i32 = buf_dlen[bi];
+                        let mut tot: i32 = 1;
+                        let mut j: i32 = 0;
+                        while j < dl { tot = tot * bdim_val[ds + j]; j = j + 1; }
+                        if exp_ty == TY_I64 { eb_const64(i64(tot)); } else { eb_const32(tot); }
+                        return;
+                    }
+                }
+            } else {
+                let bmd: i32 = ty_mod(infer_expr_ty(base));
+                if bmd == 3 || bmd == 4 {
+                    let tlen: i32 = alloc_extra_local(127);
+                    emit_slice_pair(base);
+                    eb_lset(tlen);
+                    emit_b(26); // drop ptr
+                    eb_lget(tlen);
+                    if exp_ty == TY_I64 { emit_b(172); }
+                    return;
+                }
+            }
+        }
+        let fty: i32 = emit_place_addr(nd);
+        emit_mem_load(fty, 0);
+        if exp_ty == TY_I64 && fty != TY_I64 { emit_b(172); }
+        return;
+    }
+    if k == ND_CALL {
+        // `addr_of(buf)` / `addr_of(Soa.field)` builtin
+        if nd_a[nd] == kw_ids[KWI_ADDR_OF] {
+            let a0: i32 = list_buf[nd_c[nd]];
+            let mut bi: i32 = -1;
+            if nd_kind[a0] == ND_VAR { bi = find_buf(nd_a[a0]); }
+            else { bi = resolve_soa_field_buf(a0); }
+            if bi < 0 { set_err(-80, nd_line[nd], nd_col[nd]); return; }
+            if exp_ty == TY_I64 { eb_const64(i64(buf_base[bi])); } else { eb_const32(buf_base[bi]); }
+            return;
+        }
+        let bi: i32 = find_builtin(nd_a[nd]);
+        if bi >= 0 {
+            emit_builtin_call(bi, nd);
+            if exp_ty == TY_I64 && infer_expr_ty(nd) != TY_I64 { emit_b(172); }
+            return;
+        }
+        let mut fi: i32 = find_fn(nd_a[nd]);
+        if fi < 0 { set_err(-80, nd_line[nd], nd_col[nd]); return; }
+        // Fold `@comptime fn` calls at compile time via comptime AST interpreter!
+        if (fn_flags[fi] & 128) != 0 {
+            let cv: i64 = run_comptime_expr(nd);
+            if exp_ty == TY_I64 { eb_const64(cv); } else { eb_const32(i32(cv)); }
+            return;
+        }
+        // Inside `@reversible_step` forward logger (`cg_state[12] != 0`), redirect state/indirect-mutating helpers to `<callee>__revh`!
+        let mut is_rev_helper_call: i32 = 0;
+        if cg_state[12] != 0 && (fn_seg_w[fi] & (1 | 64 | 128)) != 0 {
+            let rev_sym: i32 = intern_rev_helper_name(fn_sym[fi]);
+            let rfi: i32 = find_fn(rev_sym);
+            if rfi >= 0 {
+                fi = rfi;
+                is_rev_helper_call = 1;
+            }
+        }
+        if fn_wasm_idx[fi] < 0 { set_err(-80, nd_line[nd], nd_col[nd]); return; }
+        emit_fn_call_args(fi, nd_c[nd], nd_d[nd]);
+        if is_rev_helper_call != 0 {
+            // Flush caller `sp_loc` AFTER arg evaluation & immediately BEFORE `call` (stack-neutral!)
+            eb_const32(gstate[34]);
+            eb_lget(cg_state[14]);
+            emit_b(54); emit_b(2); emit_b(0);
+        }
+        emit_b(16); emit_b_uleb(fn_wasm_idx[fi]);
+        if is_rev_helper_call != 0 {
+            // Reload updated `sp_loc` from `[hbase]` after helper call
+            eb_const32(gstate[34]);
+            emit_b(40); emit_b(2); emit_b(0);
+            eb_lset(cg_state[14]);
+        }
+        if exp_ty == TY_I64 && fn_ret_ty[fi] != TY_I64 && fn_ret_ty[fi] != TY_VOID { emit_b(172); }
+        return;
+    }
+    if k == ND_IF_EXPR {
+        let rty: i32 = if exp_ty != TY_VOID { exp_ty } else { infer_expr_ty(nd) };
+        if try_eval_const_pure_cg(nd_a[nd]) != 0 {
+            if i32(magic_out[0]) != 0 { emit_block(nd_b[nd], rty); }
+            else { emit_block(nd_c[nd], rty); }
+            return;
+        }
+        emit_expr(nd_a[nd], TY_I32);
+        emit_b(4); emit_b(wasm_valtype(rty));
+        cg_state[8] = cg_state[8] + 1;
+        emit_block(nd_b[nd], rty);
+        emit_b(5);
+        emit_block(nd_c[nd], rty);
+        emit_b(11);
+        cg_state[8] = cg_state[8] - 1;
+        return;
+    }
+    if k == ND_MATCH {
+        let rty: i32 = if exp_ty != TY_VOID { exp_ty } else { infer_expr_ty(nd) };
+        emit_match(nd, -1, rty);
+        return;
+    }
+    if k == ND_BLOCK {
+        emit_block(nd, exp_ty);
+        return;
+    }
+    set_err(-89, nd_line[nd], nd_col[nd]);
+}
+
+// ============================================================================
+// Statement & Block Emitters
+// ============================================================================
+fn emit_revop_bin(rop: i32, pty: i32) {
+    let b: i32 = ty_base(pty);
+    if b == TY_V128 {
+        if rop == 0 { eb_simd(174); }      // i32x4.add
+        else if rop == 1 { eb_simd(177); } // i32x4.sub
+        else if rop == 2 { eb_simd(81); }  // v128.xor
+        else { eb_simd(181); }             // i32x4.mul
+    } else if b == TY_I64 {
+        if rop == 0 { emit_b(124); }
+        else if rop == 1 { emit_b(125); }
+        else if rop == 2 { emit_b(133); }
+        else { emit_b(126); }
+    } else {
+        if rop == 0 { emit_b(106); }
+        else if rop == 1 { emit_b(107); }
+        else if rop == 2 { emit_b(115); }
+        else { emit_b(108); }
+    }
+}
+
+fn emit_stmt(st: i32) {
+    if has_err() != 0 { return; }
+    let k: i32 = nd_kind[st];
+    if k == ND_LET {
+        let sym: i32 = nd_a[st];
+        let mut ty: i32 = nd_b[st];
+        let init_e: i32 = nd_c[st];
+        if ty < 0 { ty = infer_expr_ty(init_e); }
+        let md: i32 = ty_mod(ty);
+        if md == 3 || md == 4 {
+            // Slice local: 2 i32 locals (ptr, len)
+            let lp: i32 = alloc_extra_local(127);
+            let ll: i32 = alloc_extra_local(127);
+            emit_slice_pair(init_e);
+            eb_lset(ll);
+            eb_lset(lp);
+            push_local_var(sym, ty, lp, ll, -1);
+        } else if ty_is_aggregate(ty) != 0 {
+            let foff: i32 = alloc_frame(ty_size(ty), ty_align(ty));
+            let dl: i32 = alloc_extra_local(127);
+            emit_frame_addr(foff);
+            eb_lset(dl);
+            emit_agg_into(init_e, dl);
+            push_local_var(sym, ty, -1, -1, foff);
+        } else if md == 0 && is_addr_taken(sym) != 0 {
+            // Address-taken scalar local: store in scratch frame so `&x`/`&mut x` has a real address!
+            let foff: i32 = alloc_frame(ty_size(ty), ty_align(ty));
+            emit_frame_addr(foff);
+            emit_expr(init_e, ty);
+            emit_mem_store(ty, 0);
+            push_local_var(sym, ty, -1, -1, foff);
+        } else {
+            let li: i32 = alloc_extra_local(wasm_valtype(ty));
+            emit_expr(init_e, ty);
+            eb_lset(li);
+            push_local_var(sym, ty, li, -1, -1);
+        }
+        return;
+    }
+    if k == ND_ASSIGN {
+        let tgt: i32 = nd_a[st];
+        let val: i32 = nd_b[st];
+        if nd_kind[tgt] == ND_VAR {
+            let li: i32 = find_local(nd_a[tgt]);
+            if li >= 0 {
+                let lt: i32 = loc_ty[li];
+                let md: i32 = ty_mod(lt);
+                if md == 3 || md == 4 {
+                    emit_slice_pair(val);
+                    eb_lset(loc_idx2[li]);
+                    eb_lset(loc_idx[li]);
+                    return;
+                }
+                if md == 2 {
+                    // Writing through `&mut T` parameter/local!
+                    let bty: i32 = ty_base(lt);
+                    if ty_is_aggregate(bty) != 0 {
+                        // Evaluate RHS into a fresh scratch slot BEFORE overwriting dst (aliasing safety for `p = Point { x: p.y, y: p.x }` / `p = inc(&p)`)!
+                        let sz: i32 = ty_size(bty);
+                        let tfoff: i32 = alloc_frame(sz, ty_align(bty));
+                        let tp: i32 = alloc_extra_local(127);
+                        emit_frame_addr(tfoff); eb_lset(tp);
+                        emit_agg_into(val, tp);
+                        if cg_state[12] != 0 { emit_rev_log_agg_store(loc_idx[li], sz); }
+                        emit_memcpy_locs(loc_idx[li], tp, sz);
+                    } else {
+                        if cg_state[12] != 0 { emit_rev_log_state_store(loc_idx[li], bty); }
+                        eb_lget(loc_idx[li]);
+                        emit_expr(val, bty);
+                        emit_mem_store(bty, 0);
+                    }
+                    return;
+                }
+                if loc_foff[li] >= 0 {
+                    let dl: i32 = alloc_extra_local(127);
+                    emit_frame_addr(loc_foff[li]);
+                    eb_lset(dl);
+                    if ty_is_aggregate(lt) != 0 {
+                        let sz: i32 = ty_size(lt);
+                        let tfoff: i32 = alloc_frame(sz, ty_align(lt));
+                        let tp: i32 = alloc_extra_local(127);
+                        emit_frame_addr(tfoff); eb_lset(tp);
+                        emit_agg_into(val, tp);
+                        emit_memcpy_locs(dl, tp, sz);
+                    } else {
+                        eb_lget(dl);
+                        emit_expr(val, lt);
+                        emit_mem_store(lt, 0);
+                    }
+                    return;
+                }
+                if ty_is_aggregate(lt) != 0 {
+                    // By-value aggregate parameter: `loc_idx[li]` holds its pointer!
+                    let sz: i32 = ty_size(lt);
+                    let tfoff: i32 = alloc_frame(sz, ty_align(lt));
+                    let tp: i32 = alloc_extra_local(127);
+                    emit_frame_addr(tfoff); eb_lset(tp);
+                    emit_agg_into(val, tp);
+                    emit_memcpy_locs(loc_idx[li], tp, sz);
+                    return;
+                }
+                emit_expr(val, lt);
+                eb_lset(loc_idx[li]);
+                return;
+            }
+        }
+        if cg_state[12] == 0 {
+            let fty: i32 = try_emit_folded_1d_addr(tgt);
+            if fty >= 0 {
+                let moff: i32 = cg_state[22];
+                emit_expr(val, fty);
+                emit_mem_store(fty, moff);
+                return;
+            }
+            let inf_pt: i32 = deref_ty(infer_expr_ty(tgt));
+            if ty_is_aggregate(inf_pt) == 0 {
+                let pty: i32 = emit_place_addr(tgt);
+                emit_expr(val, pty);
+                emit_mem_store(pty, 0);
+                return;
+            }
+        }
+        let dl: i32 = alloc_extra_local(127);
+        let pty: i32 = emit_place_addr(tgt);
+        eb_lset(dl);
+        if ty_is_aggregate(pty) != 0 {
+            let sz: i32 = ty_size(pty);
+            let tfoff: i32 = alloc_frame(sz, ty_align(pty));
+            let tp: i32 = alloc_extra_local(127);
+            emit_frame_addr(tfoff); eb_lset(tp);
+            emit_agg_into(val, tp);
+            if cg_state[12] != 0 && place_is_state_mem(tgt) != 0 {
+                emit_rev_log_agg_store(dl, sz);
+            }
+            emit_memcpy_locs(dl, tp, sz);
+        } else {
+            if cg_state[12] != 0 && place_is_state_mem(tgt) != 0 {
+                emit_rev_log_state_store(dl, pty);
+            }
+            eb_lget(dl);
+            emit_expr(val, pty);
+            emit_mem_store(pty, 0);
+        }
+        return;
+    }
+    if k == ND_REVOP {
+        let rop: i32 = nd_a[st];
+        let tgt: i32 = nd_b[st];
+        let rhs: i32 = nd_c[st];
+        if nd_kind[tgt] == ND_VAR {
+            let li: i32 = find_local(nd_a[tgt]);
+            if li >= 0 && loc_foff[li] < 0 && ty_mod(loc_ty[li]) == 0 {
+                let lt: i32 = loc_ty[li];
+                eb_lget(loc_idx[li]);
+                if rop == 3 && ty_base(lt) == TY_V128 && deref_ty(infer_expr_ty(rhs)) != TY_V128 {
+                    emit_expr(rhs, TY_I32);
+                    eb_simd(17); // i32x4.splat
+                } else {
+                    emit_expr(rhs, lt);
+                }
+                emit_revop_bin(rop, lt);
+                eb_lset(loc_idx[li]);
+                return;
+            }
+        }
+        let al: i32 = alloc_extra_local(127);
+        let mut pty: i32 = -1;
+        let mut moff: i32 = 0;
+        if cg_state[12] == 0 {
+            pty = try_emit_folded_1d_addr(tgt);
+            if pty >= 0 { moff = cg_state[22]; }
+        }
+        if pty < 0 { pty = emit_place_addr(tgt); }
+        eb_ltee(al);
+        if cg_state[12] != 0 && place_is_state_mem(tgt) != 0 {
+            emit_rev_log_state_store(al, pty);
+        }
+        eb_lget(al);
+        emit_mem_load(pty, moff);
+        if rop == 3 && ty_base(pty) == TY_V128 && deref_ty(infer_expr_ty(rhs)) != TY_V128 {
+            emit_expr(rhs, TY_I32);
+            eb_simd(17); // i32x4.splat
+        } else {
+            emit_expr(rhs, pty);
+        }
+        emit_revop_bin(rop, pty);
+        emit_mem_store(pty, moff);
+        return;
+    }
+    if k == ND_SWAP {
+        let ea: i32 = nd_a[st];
+        let eb: i32 = nd_b[st];
+        let mut lia: i32 = -1;
+        let mut lib: i32 = -1;
+        if nd_kind[ea] == ND_VAR {
+            let l: i32 = find_local(nd_a[ea]);
+            if l >= 0 && loc_foff[l] < 0 && ty_mod(loc_ty[l]) == 0 && ty_is_aggregate(loc_ty[l]) == 0 { lia = l; }
+        }
+        if nd_kind[eb] == ND_VAR {
+            let l: i32 = find_local(nd_a[eb]);
+            if l >= 0 && loc_foff[l] < 0 && ty_mod(loc_ty[l]) == 0 && ty_is_aggregate(loc_ty[l]) == 0 { lib = l; }
+        }
+        if lia >= 0 && lib >= 0 {
+            let tmp: i32 = alloc_extra_local(wasm_valtype(loc_ty[lia]));
+            eb_lget(loc_idx[lia]); eb_lset(tmp);
+            eb_lget(loc_idx[lib]); eb_lset(loc_idx[lia]);
+            eb_lget(tmp); eb_lset(loc_idx[lib]);
+            return;
+        }
+        if lia >= 0 || lib >= 0 {
+            // Mixed scalar local + memory place swap!
+            let loc_i: i32 = if lia >= 0 { lia } else { lib };
+            let mem_e: i32 = if lia >= 0 { eb } else { ea };
+            let ml: i32 = alloc_extra_local(127);
+            let mty: i32 = emit_place_addr(mem_e);
+            eb_lset(ml);
+            if cg_state[12] != 0 && place_is_state_mem(mem_e) != 0 {
+                emit_rev_log_state_store(ml, mty);
+            }
+            let mv: i32 = alloc_extra_local(wasm_valtype(mty));
+            eb_lget(ml); emit_mem_load(mty, 0); eb_lset(mv);
+            eb_lget(ml); eb_lget(loc_idx[loc_i]); emit_mem_store(mty, 0);
+            eb_lget(mv); eb_lset(loc_idx[loc_i]);
+            return;
+        }
+        let la: i32 = alloc_extra_local(127);
+        let lb: i32 = alloc_extra_local(127);
+        let pty: i32 = emit_place_addr(ea);
+        eb_lset(la);
+        let _pty2: i32 = emit_place_addr(eb);
+        eb_lset(lb);
+        if ty_is_aggregate(pty) != 0 {
+            let sz: i32 = ty_size(pty);
+            if cg_state[12] != 0 {
+                if place_is_state_mem(ea) != 0 { emit_rev_log_agg_store(la, sz); }
+                if place_is_state_mem(eb) != 0 { emit_rev_log_agg_store(lb, sz); }
+            }
+            let foff: i32 = alloc_frame(sz, ty_align(pty));
+            let lt: i32 = alloc_extra_local(127);
+            emit_frame_addr(foff); eb_lset(lt);
+            emit_memcpy_locs(lt, la, sz);
+            emit_memcpy_locs(la, lb, sz);
+            emit_memcpy_locs(lb, lt, sz);
+            return;
+        }
+        if cg_state[12] != 0 {
+            if place_is_state_mem(ea) != 0 { emit_rev_log_state_store(la, pty); }
+            if place_is_state_mem(eb) != 0 { emit_rev_log_state_store(lb, pty); }
+        }
+        let va: i32 = alloc_extra_local(wasm_valtype(pty));
+        let vb: i32 = alloc_extra_local(wasm_valtype(pty));
+        eb_lget(la); emit_mem_load(pty, 0); eb_lset(va);
+        eb_lget(lb); emit_mem_load(pty, 0); eb_lset(vb);
+        eb_lget(la); eb_lget(vb); emit_mem_store(pty, 0);
+        eb_lget(lb); eb_lget(va); emit_mem_store(pty, 0);
+        return;
+    }
+    if k == ND_IF_STMT {
+        if try_eval_const_pure_cg(nd_a[st]) != 0 {
+            if i32(magic_out[0]) != 0 { emit_block(nd_b[st], TY_VOID); }
+            else if nd_c[st] >= 0 { emit_block(nd_c[st], TY_VOID); }
+            return;
+        }
+        emit_expr(nd_a[st], TY_I32);
+        emit_b(4); emit_b(64); // if (void)
+        cg_state[8] = cg_state[8] + 1;
+        emit_block(nd_b[st], TY_VOID);
+        if nd_c[st] >= 0 {
+            emit_b(5); // else
+            emit_block(nd_c[st], TY_VOID);
+        }
+        emit_b(11);
+        cg_state[8] = cg_state[8] - 1;
+        return;
+    }
+    if k == ND_WHILE {
+        let lsp: i32 = cg_state[9];
+        if lsp >= 64 { set_err(-72, nd_line[st], nd_col[st]); return; }
+        emit_b(2); emit_b(64); // block
+        cg_state[8] = cg_state[8] + 1;
+        loop_bdepth[lsp] = cg_state[8];
+        cg_state[9] = lsp + 1;
+        emit_b(3); emit_b(64); // loop
+        cg_state[8] = cg_state[8] + 1;
+        emit_expr(nd_a[st], TY_I32);
+        emit_b(69); // i32.eqz
+        emit_b(13); emit_b(1); // br_if 1 (exit block)
+        emit_block(nd_b[st], TY_VOID);
+        emit_b(12); emit_b(0); // br 0 (loop)
+        emit_b(11); // end loop
+        cg_state[8] = cg_state[8] - 1;
+        emit_b(11); // end block
+        cg_state[8] = cg_state[8] - 1;
+        cg_state[9] = lsp;
+        return;
+    }
+    if k == ND_FOR {
+        let vnm: i32 = nd_a[st];
+        let body: i32 = nd_d[st] & BODY_MASK;
+        let unroll: i32 = (nd_d[st] >>> 21);
+        let lsp: i32 = cg_state[9];
+        if lsp >= 64 { set_err(-72, nd_line[st], nd_col[st]); return; }
+        // Static unrolling when `@unroll(K)` is specified on a small constant-bound loop (64-bit safe!)
+        if unroll >= 2 && try_eval_const_pure_cg(nd_b[st]) != 0 {
+            let s64: i64 = magic_out[0];
+            if try_eval_const_pure_cg(nd_c[st]) != 0 {
+                let e64: i64 = magic_out[0];
+                if s64 >= i64(-2147483648) && e64 <= i64(2147483647) && e64 >= s64 && (e64 - s64) <= i64(16) {
+                    let s_c: i32 = i32(s64);
+                    let e_c: i32 = i32(e64);
+                    cg_state[6] = cg_state[6] + 1;
+                    let iv_taken: i32 = is_addr_taken(vnm);
+                    let mut iv_loc: i32 = -1;
+                    let mut iv_foff: i32 = -1;
+                    if iv_taken != 0 {
+                        iv_foff = alloc_frame(4, 4);
+                        push_local_var(vnm, TY_I32, -1, -1, iv_foff);
+                    } else {
+                        iv_loc = alloc_extra_local(127);
+                        push_local_var(vnm, TY_I32, iv_loc, -1, -1);
+                    }
+                    emit_b(2); emit_b(64); // outer block for `break`
+                    cg_state[8] = cg_state[8] + 1;
+                    loop_bdepth[lsp] = cg_state[8];
+                    cg_state[9] = lsp + 1;
+                    let mut cur: i32 = s_c;
+                    while cur < e_c && has_err() == 0 {
+                        if iv_taken != 0 {
+                            emit_frame_addr(iv_foff); eb_const32(cur); emit_mem_store(TY_I32, 0);
+                        } else {
+                            eb_const32(cur); eb_lset(iv_loc);
+                        }
+                        emit_block(body, TY_VOID);
+                        cur = cur + 1;
+                    }
+                    emit_b(11); // end block
+                    cg_state[8] = cg_state[8] - 1;
+                    cg_state[9] = lsp;
+                    pop_scope_locals();
+                    cg_state[6] = cg_state[6] - 1;
+                    return;
+                }
+            }
+        }
+        // Prod-mode Auto-SIMD Vectorizer (4-wide i32x4 / 8-wide i16x8 / 16-wide i8x16 + 16-wide @bake_lut4!)
+        if gstate[37] != 0 && try_emit_vec_for_loop(st) != 0 {
+            return;
+        }
+        cg_state[6] = cg_state[6] + 1;
+        let iv_loc: i32 = alloc_extra_local(127);
+        let end_loc: i32 = alloc_extra_local(127);
+        let iv_taken2: i32 = is_addr_taken(vnm);
+        let mut iv_foff2: i32 = -1;
+        emit_expr(nd_b[st], TY_I32);
+        eb_lset(iv_loc);
+        emit_expr(nd_c[st], TY_I32);
+        eb_lset(end_loc);
+        if iv_taken2 != 0 {
+            iv_foff2 = alloc_frame(4, 4);
+            push_local_var(vnm, TY_I32, -1, -1, iv_foff2);
+        } else {
+            push_local_var(vnm, TY_I32, iv_loc, -1, -1);
+        }
+
+        emit_b(2); emit_b(64); // block
+        cg_state[8] = cg_state[8] + 1;
+        loop_bdepth[lsp] = cg_state[8];
+        cg_state[9] = lsp + 1;
+        emit_b(3); emit_b(64); // loop
+        cg_state[8] = cg_state[8] + 1;
+        eb_lget(iv_loc);
+        eb_lget(end_loc);
+        emit_b(78); // i32.ge_s
+        emit_b(13); emit_b(1); // br_if 1
+        if iv_taken2 != 0 {
+            emit_frame_addr(iv_foff2); eb_lget(iv_loc); emit_mem_store(TY_I32, 0);
+        }
+        emit_block(body, TY_VOID);
+        eb_lget(iv_loc);
+        eb_const32(1);
+        emit_b(106); // i32.add
+        eb_lset(iv_loc);
+        emit_b(12); emit_b(0); // br 0
+        emit_b(11); // end loop
+        cg_state[8] = cg_state[8] - 1;
+        emit_b(11); // end block
+        cg_state[8] = cg_state[8] - 1;
+        cg_state[9] = lsp;
+        pop_scope_locals();
+        cg_state[6] = cg_state[6] - 1;
+        return;
+    }
+    if k == ND_BREAK {
+        let lsp: i32 = cg_state[9];
+        if lsp <= 0 { set_err(-88, nd_line[st], nd_col[st]); return; }
+        let rel: i32 = cg_state[8] - loop_bdepth[lsp - 1];
+        emit_b(12); emit_b_uleb(rel); // br rel
+        return;
+    }
+    if k == ND_COMPTIME_FOR {
+        let vnm: i32 = nd_a[st];
+        let tnm: i32 = nd_b[st];
+        let body: i32 = nd_c[st];
+        let d: i32 = gstate[36];
+        if d >= 8 { set_err(-88, nd_line[st], nd_col[st]); return; }
+        let si: i32 = find_struct(tnm);
+        if si >= 0 {
+            let fs: i32 = st_fstart[si];
+            let fl: i32 = st_flen[si];
+            let mut fi: i32 = 0;
+            while fi < fl && has_err() == 0 {
+                ct_for_var[d] = vnm;
+                ct_for_sym[d] = sf_sym[fs + fi];
+                ct_for_idx[d] = fi;
+                ct_for_off[d] = sf_off[fs + fi];
+                ct_for_sz[d] = ty_size(sf_ty[fs + fi]);
+                gstate[36] = d + 1;
+                emit_block(body, TY_VOID);
+                gstate[36] = d;
+                fi = fi + 1;
+            }
+            return;
+        }
+        let soi: i32 = find_soa(tnm);
+        if soi >= 0 {
+            let fs: i32 = soa_fstart[soi];
+            let fl: i32 = soa_flen[soi];
+            let mut fi: i32 = 0;
+            while fi < fl && has_err() == 0 {
+                ct_for_var[d] = vnm;
+                ct_for_sym[d] = soaf_sym[fs + fi];
+                ct_for_idx[d] = fi;
+                ct_for_off[d] = 0;
+                ct_for_sz[d] = ty_size(soaf_ty[fs + fi]);
+                gstate[36] = d + 1;
+                emit_block(body, TY_VOID);
+                gstate[36] = d;
+                fi = fi + 1;
+            }
+            return;
+        }
+        set_err(-88, nd_line[st], nd_col[st]);
+        return;
+    }
+    if k == ND_RETURN {
+        let rv: i32 = nd_a[st];
+        let rty: i32 = cg_state[10];
+        if rv >= 0 {
+            if cg_state[5] >= 0 {
+                emit_agg_into(rv, cg_state[5]);
+                emit_rev_log_epilogue();
+                emit_restore_sp();
+                emit_b(15); // return
+            } else if cg_state[11] != 0 || cg_state[12] != 0 {
+                let tmp: i32 = alloc_extra_local(wasm_valtype(rty));
+                emit_expr(rv, rty);
+                eb_lset(tmp);
+                emit_rev_log_epilogue();
+                emit_restore_sp();
+                eb_lget(tmp);
+                emit_b(15);
+            } else {
+                emit_expr(rv, rty);
+                emit_b(15);
+            }
+        } else {
+            emit_rev_log_epilogue();
+            emit_restore_sp();
+            emit_b(15);
+        }
+        return;
+    }
+    if k == ND_EXPR_STMT {
+        let e: i32 = nd_a[st];
+        let ety: i32 = infer_expr_ty(e);
+        if ety == TY_VOID {
+            emit_expr(e, TY_VOID);
+        } else if ty_is_aggregate(ety) != 0 {
+            let foff: i32 = alloc_frame(ty_size(ety), ty_align(ety));
+            let dl: i32 = alloc_extra_local(127);
+            emit_frame_addr(foff); eb_lset(dl);
+            emit_agg_into(e, dl);
+        } else {
+            emit_expr(e, ety);
+            emit_b(26); // drop
+        }
+        return;
+    }
+    set_err(-89, nd_line[st], nd_col[st]);
+}
+
+fn emit_block(blk: i32, exp_ty: i32) {
+    cg_state[6] = cg_state[6] + 1;
+    let st: i32 = nd_c[blk];
+    let n: i32 = nd_d[blk];
+    let mut i: i32 = 0;
+    while i < n && has_err() == 0 {
+        emit_stmt(list_buf[st + i]);
+        i = i + 1;
+    }
+    let tail: i32 = nd_a[blk];
+    if tail >= 0 && has_err() == 0 {
+        if exp_ty == TY_VOID {
+            let tty: i32 = infer_expr_ty(tail);
+            if ty_is_aggregate(tty) != 0 {
+                let foff: i32 = alloc_frame(ty_size(tty), ty_align(tty));
+                let dl: i32 = alloc_extra_local(127);
+                emit_frame_addr(foff); eb_lset(dl);
+                emit_agg_into(tail, dl);
+            } else {
+                emit_expr(tail, tty);
+                if tty != TY_VOID { emit_b(26); } // drop
+            }
+        } else {
+            emit_expr(tail, exp_ty);
+        }
+    } else if exp_ty != TY_VOID && has_err() == 0 {
+        // Divergent non-void branch (e.g. inner `if { return 1; } else { return 2; }`): emit `unreachable`!
+        emit_b(0);
+    }
+    pop_scope_locals();
+    cg_state[6] = cg_state[6] - 1;
+}
+
+// ============================================================================
+// WASM Function Compilation, Type Section & Module Assembly
+// ============================================================================
+fn intern_wasm_sig(pstart: i32, plen: i32, ret_wty: i32) -> i32 {
+    let nt: i32 = wt_meta[0];
+    let mut i: i32 = 0;
+    while i < nt {
+        if wt_plen[i] == plen && wt_ret[i] == ret_wty {
+            let ps: i32 = wt_pstart[i];
+            let mut eq: i32 = 1;
+            let mut j: i32 = 0;
+            while j < plen {
+                if wt_params[ps + j] != tmp_list[pstart + j] { eq = 0; break; }
+                j = j + 1;
+            }
+            if eq != 0 { return i; }
+        }
+        i = i + 1;
+    }
+    let ppos: i32 = wt_meta[1];
+    if nt >= 512 || ppos + plen > 4096 { set_err(-203, 0, 0); return 0; }
+    let mut k: i32 = 0;
+    while k < plen {
+        wt_params[ppos + k] = tmp_list[pstart + k];
+        k = k + 1;
+    }
+    wt_pstart[nt] = ppos;
+    wt_plen[nt] = plen;
+    wt_ret[nt] = ret_wty;
+    wt_meta[0] = nt + 1;
+    wt_meta[1] = ppos + plen;
+    nt
+}
+
+fn assign_func_sigs() {
+    wt_meta[0] = 0;
+    wt_meta[1] = 0;
+    wt_meta[2] = 0;
+    let nf: i32 = gstate[24];
+    let mut fi: i32 = 0;
+    while fi < nf {
+        if (fn_flags[fi] & 128) != 0 {
+            fn_wasm_idx[fi] = -1;
+        } else {
+            let mk: i32 = gstate[9];
+            let ps: i32 = fn_pstart[fi];
+            let pl: i32 = fn_plen[fi];
+            let mut i: i32 = 0;
+            while i < pl {
+                let pty: i32 = pm_ty[ps + i];
+                let md: i32 = ty_mod(pty);
+                if md == 3 || md == 4 {
+                    tmp_push(127);
+                    tmp_push(127);
+                } else if md == 1 || md == 2 || ty_is_aggregate(pty) != 0 {
+                    tmp_push(127);
+                } else {
+                    tmp_push(wasm_valtype(pty));
+                }
+                i = i + 1;
+            }
+            let rty: i32 = fn_ret_ty[fi];
+            let mut ret_w: i32 = 64;
+            if ty_is_aggregate(rty) != 0 {
+                tmp_push(127); // hidden ret_ptr
+                ret_w = 64;
+            } else {
+                ret_w = wasm_valtype(rty);
+            }
+            let nwp: i32 = gstate[9] - mk;
+            let tidx: i32 = intern_wasm_sig(mk, nwp, ret_w);
+            gstate[9] = mk;
+            fn_type_idx[fi] = tidx;
+            fn_wasm_idx[fi] = wt_meta[2];
+            wt_meta[2] = wt_meta[2] + 1;
+        }
+        fi = fi + 1;
+    }
+}
+
+fn commit_cur_body_to_code(fi: i32, has_prologue: i32, frame_bytes: i32) {
+    // If scratch-frame prologue is needed, prepend it into `cur_body` so peephole & dead-local compaction cover it cleanly!
+    if has_prologue != 0 {
+        let orig_len: i32 = gstate[12];
+        let pstart: i32 = orig_len;
+        let sp_a: i32 = gstate[31];
+        let fb: i32 = align_up(frame_bytes, 16);
+        let lnew: i32 = ti32(7);
+        eb_const32(sp_a);
+        emit_b(40); emit_b(2); emit_b(0); // i32.load
+        eb_ltee(tframe());
+        eb_const32(fb);
+        emit_b(106); // i32.add
+        eb_ltee(lnew);
+        eb_const32(16384);
+        emit_b(75); // i32.gt_u
+        emit_b(4); emit_b(64); emit_b(0); emit_b(11); // overflow trap!
+        eb_const32(sp_a);
+        eb_lget(lnew);
+        emit_b(54); emit_b(2); emit_b(0); // i32.store
+        let plen: i32 = gstate[12] - pstart;
+        if orig_len + plen > 262144 { set_err(-201, 0, 0); return; }
+        let mut k: i32 = 0;
+        while k < plen { peep_buf[k] = cur_body[pstart + k]; k = k + 1; }
+        k = 0;
+        while k < orig_len { peep_buf[plen + k] = cur_body[k]; k = k + 1; }
+        let tot: i32 = plen + orig_len;
+        k = 0;
+        while k < tot { cur_body[k] = peep_buf[k]; k = k + 1; }
+        gstate[12] = tot;
+    }
+
+    if gstate[37] != 0 {
+        peephole_cur_body();
+    }
+
+    let cstart: i32 = gstate[11];
+    let mut cp: i32 = cstart;
+    let n_extra: i32 = cg_state[3];
+    let mut used_compact: i32 = 0;
+
+    if gstate[37] != 0 {
+        // Dead-local compaction + run-length coalesced WASM local declaration groups!
+        let n_live: i32 = compact_cur_body_locals();
+        if n_live >= 0 {
+            used_compact = 1;
+            let blen_c: i32 = gstate[12];
+            if cp + 64 + (n_live << 2) + blen_c + 4 > CODE_BUF_CAP { set_err(-202, 0, 0); return; }
+            // Count RLE groups of consecutive identical valtypes in `comp_loc_ty[0..n_live]`
+            let mut n_grp: i32 = 0;
+            let mut g: i32 = 0;
+            while g < n_live {
+                let ty: i32 = comp_loc_ty[g];
+                n_grp = n_grp + 1;
+                g = g + 1;
+                while g < n_live && comp_loc_ty[g] == ty { g = g + 1; }
+            }
+            let mut v: i32 = n_grp;
+            let mut done: i32 = 0;
+            while done == 0 {
+                let b: i32 = v & 127;
+                v = v >>> 7;
+                if v != 0 { code_buf[cp] = b | 128; } else { code_buf[cp] = b; done = 1; }
+                cp = cp + 1;
+            }
+            g = 0;
+            while g < n_live {
+                let ty: i32 = comp_loc_ty[g];
+                let mut cnt: i32 = 1;
+                g = g + 1;
+                while g < n_live && comp_loc_ty[g] == ty { cnt = cnt + 1; g = g + 1; }
+                let mut cv: i32 = cnt;
+                let mut cd: i32 = 0;
+                while cd == 0 {
+                    let cb: i32 = cv & 127;
+                    cv = cv >>> 7;
+                    if cv != 0 { code_buf[cp] = cb | 128; } else { code_buf[cp] = cb; cd = 1; }
+                    cp = cp + 1;
+                }
+                code_buf[cp] = ty;
+                cp = cp + 1;
+            }
+        }
+    }
+
+    if used_compact == 0 {
+        let blen: i32 = gstate[12];
+        if cp + 64 + (n_extra << 1) + blen + 4 > CODE_BUF_CAP { set_err(-202, 0, 0); return; }
+        let n_groups: i32 = 4 + n_extra;
+        let mut v: i32 = n_groups;
+        let mut done: i32 = 0;
+        while done == 0 {
+            let b: i32 = v & 127;
+            v = v >>> 7;
+            if v != 0 { code_buf[cp] = b | 128; } else { code_buf[cp] = b; done = 1; }
+            cp = cp + 1;
+        }
+        code_buf[cp] = 8; code_buf[cp + 1] = 127; cp = cp + 2;
+        code_buf[cp] = 4; code_buf[cp + 1] = 126; cp = cp + 2;
+        code_buf[cp] = 4; code_buf[cp + 1] = 123; cp = cp + 2;
+        code_buf[cp] = 1; code_buf[cp + 1] = 127; cp = cp + 2;
+        let mut e: i32 = 0;
+        while e < n_extra {
+            code_buf[cp] = 1;
+            code_buf[cp + 1] = extra_loc_ty[e];
+            cp = cp + 2;
+            e = e + 1;
+        }
+    }
+
+    let blen2: i32 = gstate[12];
+    let mut i: i32 = 0;
+    while i < blen2 {
+        code_buf[cp] = cur_body[i];
+        cp = cp + 1;
+        i = i + 1;
+    }
+    code_buf[cp] = 11; // 0x0B end
+    cp = cp + 1;
+    fn_body_off[fi] = cstart;
+    fn_body_len[fi] = cp - cstart;
+    gstate[11] = cp;
+}
+
+fn compile_one_normal_func(fi: i32, rev_log: i32) {
+    gstate[12] = 0;
+    cg_state[1] = fi;
+    cg_state[3] = 0;
+    cg_state[4] = 0;
+    cg_state[5] = -1;
+    cg_state[6] = 0;
+    cg_state[7] = 0;
+    cg_state[8] = 0;
+    cg_state[9] = 0;
+    cg_state[12] = rev_log;
+    cg_state[13] = -1;
+    cg_state[14] = -1;
+    cg_state[21] = 0;
+    let rty: i32 = fn_ret_ty[fi];
+    cg_state[10] = rty;
+
+    let body: i32 = fn_body[fi];
+
+    // Bind parameters to sequential WASM param indices (spilling address-taken scalar params to scratch frame!)
+    let ps: i32 = fn_pstart[fi];
+    let pl: i32 = fn_plen[fi];
+    let mut widx: i32 = 0;
+    let mut i: i32 = 0;
+    while i < pl {
+        let pnm: i32 = pm_sym[ps + i];
+        let pty: i32 = pm_ty[ps + i];
+        let md: i32 = ty_mod(pty);
+        if md == 3 || md == 4 {
+            push_local_var(pnm, pty, widx, widx + 1, -1);
+            widx = widx + 2;
+        } else {
+            push_local_var(pnm, pty, widx, -1, -1);
+            widx = widx + 1;
+        }
+        i = i + 1;
+    }
+    if ty_is_aggregate(rty) != 0 {
+        cg_state[5] = widx;
+        widx = widx + 1;
+    }
+    cg_state[0] = widx; // tbase
+    cg_state[2] = widx;
+
+    addr_taken_cnt[0] = 0;
+    let saved_param_cnt: i32 = cg_state[7];
+    scan_addr_taken(body);
+    cg_state[7] = saved_param_cnt;
+
+    let mut param_agg: i32 = if cg_state[5] >= 0 { 1 } else { 0 };
+    let mut pi_a: i32 = 0;
+    while pi_a < pl {
+        if ty_is_aggregate(ty_base(loc_ty[pi_a])) != 0 { param_agg = 1; }
+        pi_a = pi_a + 1;
+    }
+    let uses_agg: i32 = if gstate[32] != 0 && (param_agg != 0 || node_uses_agg(body) != 0 || addr_taken_cnt[0] > 0) { 1 } else { 0 };
+    cg_state[11] = uses_agg;
+
+    // Spill any address-taken scalar parameter into scratch frame
+    i = 0;
+    while i < pl {
+        let pty: i32 = loc_ty[i];
+        if ty_mod(pty) == 0 && ty_is_aggregate(pty) == 0 && is_addr_taken(loc_sym[i]) != 0 {
+            let foff: i32 = alloc_frame(ty_size(pty), ty_align(pty));
+            emit_frame_addr(foff);
+            eb_lget(loc_idx[i]);
+            emit_mem_store(pty, 0);
+            loc_foff[i] = foff;
+        }
+        i = i + 1;
+    }
+
+    if rev_log != 0 {
+        let mark_loc: i32 = alloc_extra_local(127);
+        let sp_loc: i32 = alloc_extra_local(127);
+        cg_state[13] = mark_loc;
+        cg_state[14] = sp_loc;
+        eb_const32(gstate[34]);
+        emit_b(40); emit_b(2); emit_b(0); // i32.load hbase
+        eb_ltee(mark_loc);
+        eb_lset(sp_loc);
+    }
+
+    if cg_state[5] >= 0 {
+        emit_block_into_agg(body, cg_state[5]);
+        emit_rev_log_epilogue();
+        emit_restore_sp();
+    } else if rty != TY_VOID && nd_a[body] < 0 {
+        // Non-void function returning via explicit `return` statements (e.g. `if c { return 1; } else { return 2; }`)!
+        emit_block(body, TY_VOID);
+        emit_b(0); // unreachable satisfies WASM stack typing cleanly!
+    } else if rty != TY_VOID && (uses_agg != 0 || rev_log != 0) {
+        let rtmp: i32 = alloc_extra_local(wasm_valtype(rty));
+        emit_block(body, rty);
+        eb_lset(rtmp);
+        emit_rev_log_epilogue();
+        emit_restore_sp();
+        eb_lget(rtmp);
+    } else {
+        emit_block(body, rty);
+        emit_rev_log_epilogue();
+        if uses_agg != 0 { emit_restore_sp(); }
+    }
+
+    if has_err() != 0 { return; }
+    if cg_state[4] > 0 && uses_agg == 0 { set_err(-71, 0, 0); return; }
+    commit_cur_body_to_code(fi, uses_agg, cg_state[4]);
+}
+
+// ============================================================================
+// Auto-Synthesized `state_ptr()`, `state_len()`, `state_hash()` (Bit-Exact with Rust!)
+// ============================================================================
+fn add_auto_state_exports() {
+    if gstate[30] <= 0 { return; }
+    let sbase: i32 = gstate[29];
+    let slen: i32 = gstate[30];
+    let mk: i32 = gstate[9];
+    let sig_void_i32: i32 = intern_wasm_sig(mk, 0, 127);
+
+    // 1. state_ptr() -> i32
+    if find_fn(kw_ids[KWI_STATE_PTR]) < 0 {
+        let fi: i32 = gstate[24];
+        if fi >= MAX_FUNCS { set_err(-47, 0, 0); return; }
+        gstate[24] = fi + 1;
+        reg_sym_fn(kw_ids[KWI_STATE_PTR], fi);
+        fn_flags[fi] = 1;
+        fn_type_idx[fi] = sig_void_i32;
+        fn_wasm_idx[fi] = wt_meta[2];
+        wt_meta[2] = wt_meta[2] + 1;
+        gstate[12] = 0; cg_state[0] = 0; cg_state[3] = 0;
+        eb_const32(sbase);
+        commit_cur_body_to_code(fi, 0, 0);
+    }
+
+    // 2. state_len() -> i32
+    if find_fn(kw_ids[KWI_STATE_LEN]) < 0 {
+        let fi: i32 = gstate[24];
+        if fi >= MAX_FUNCS { set_err(-47, 0, 0); return; }
+        gstate[24] = fi + 1;
+        reg_sym_fn(kw_ids[KWI_STATE_LEN], fi);
+        fn_flags[fi] = 1;
+        fn_type_idx[fi] = sig_void_i32;
+        fn_wasm_idx[fi] = wt_meta[2];
+        wt_meta[2] = wt_meta[2] + 1;
+        gstate[12] = 0; cg_state[0] = 0; cg_state[3] = 0;
+        eb_const32(slen);
+        commit_cur_body_to_code(fi, 0, 0);
+    }
+
+    // 3. state_hash() -> i32 (exact FNV-1a + Murmur3 finalizer matching desugar.rs!)
+    if find_fn(kw_ids[KWI_STATE_HASH]) < 0 {
+        let fi: i32 = gstate[24];
+        if fi >= MAX_FUNCS { set_err(-47, 0, 0); return; }
+        gstate[24] = fi + 1;
+        reg_sym_fn(kw_ids[KWI_STATE_HASH], fi);
+        fn_flags[fi] = 1;
+        fn_type_idx[fi] = sig_void_i32;
+        fn_wasm_idx[fi] = wt_meta[2];
+        wt_meta[2] = wt_meta[2] + 1;
+        gstate[12] = 0; cg_state[0] = 0; cg_state[3] = 0;
+        let lh: i32 = ti32(0);
+        let lp: i32 = ti32(1);
+        let end4: i32 = sbase + (slen & (0 - 4));
+        let end_all: i32 = sbase + slen;
+        eb_const32(-2128831035); // 0x811c9dc5
+        eb_lset(lh);
+        eb_const32(sbase);
+        eb_lset(lp);
+        if end4 > sbase {
+            emit_b(2); emit_b(64); // block
+            emit_b(3); emit_b(64); // loop
+            eb_lget(lp); eb_const32(end4); emit_b(78); emit_b(13); emit_b(1); // p >= end4 -> br 1
+            eb_lget(lh); eb_lget(lp); emit_b(40); emit_b(2); emit_b(0); emit_b(115); // h ^ load32(p)
+            eb_const32(16777619); emit_b(108); eb_lset(lh);
+            eb_lget(lp); eb_const32(4); emit_b(106); eb_lset(lp);
+            emit_b(12); emit_b(0);
+            emit_b(11); emit_b(11);
+        }
+        if end_all > end4 {
+            emit_b(2); emit_b(64);
+            emit_b(3); emit_b(64);
+            eb_lget(lp); eb_const32(end_all); emit_b(78); emit_b(13); emit_b(1);
+            eb_lget(lh); eb_lget(lp); emit_b(45); emit_b(0); emit_b(0); emit_b(115);
+            eb_const32(16777619); emit_b(108); eb_lset(lh);
+            eb_lget(lp); eb_const32(1); emit_b(106); eb_lset(lp);
+            emit_b(12); emit_b(0);
+            emit_b(11); emit_b(11);
+        }
+        // Murmur3 finalizer: h ^= h >>> 16; h *= 0x85ebca6b; h ^= h >>> 13;
+        eb_lget(lh); eb_lget(lh); eb_const32(16); emit_b(118); emit_b(115); eb_lset(lh);
+        eb_lget(lh); eb_const32(-2048144789); emit_b(108); eb_lset(lh); // 0x85ebca6b
+        eb_lget(lh); eb_lget(lh); eb_const32(13); emit_b(118); emit_b(115);
+        commit_cur_body_to_code(fi, 0, 0);
+    }
+}
+
+// ============================================================================
+// WASM Binary Module Emitter
+// ============================================================================
+fn emit_wasm_module() {
+    gstate[10] = 0;
+    // Header: `\0asm\1\0\0\0`
+    emit_w(0); emit_w(97); emit_w(115); emit_w(109);
+    emit_w(1); emit_w(0); emit_w(0); emit_w(0);
+
+    // Section 1: Type section
+    let nt: i32 = wt_meta[0];
+    let mut tsec_len: i32 = uleb_size(nt);
+    let mut i: i32 = 0;
+    while i < nt {
+        let pl: i32 = wt_plen[i];
+        let rl: i32 = if wt_ret[i] == 64 { 0 } else { 1 };
+        tsec_len = tsec_len + 1 + uleb_size(pl) + pl + 1 + rl;
+        i = i + 1;
+    }
+    emit_w(1);
+    emit_w_uleb(tsec_len);
+    emit_w_uleb(nt);
+    i = 0;
+    while i < nt {
+        let ps: i32 = wt_pstart[i];
+        let pl: i32 = wt_plen[i];
+        emit_w(96); // 0x60 func
+        emit_w_uleb(pl);
+        let mut j: i32 = 0;
+        while j < pl { emit_w(wt_params[ps + j]); j = j + 1; }
+        if wt_ret[i] == 64 {
+            emit_w(0);
+        } else {
+            emit_w(1);
+            emit_w(wt_ret[i]);
+        }
+        i = i + 1;
+    }
+
+    // Section 3: Function section
+    let nwf: i32 = wt_meta[2];
+    let nf: i32 = gstate[24];
+    let mut fsec_len: i32 = uleb_size(nwf);
+    i = 0;
+    while i < nf {
+        if fn_wasm_idx[i] >= 0 { fsec_len = fsec_len + uleb_size(fn_type_idx[i]); }
+        i = i + 1;
+    }
+    emit_w(3);
+    emit_w_uleb(fsec_len);
+    emit_w_uleb(nwf);
+    i = 0;
+    while i < nf {
+        if fn_wasm_idx[i] >= 0 { emit_w_uleb(fn_type_idx[i]); }
+        i = i + 1;
+    }
+
+    // Section 5: Memory section (when out_mem_pages > 0)
+    let pages: i32 = gstate[28];
+    if pages > 0 {
+        let msec_len: i32 = 2 + uleb_size(pages);
+        emit_w(5);
+        emit_w_uleb(msec_len);
+        emit_w(1); // 1 memory
+        emit_w(0); // limits: min only
+        emit_w_uleb(pages);
+    }
+
+    // Section 7: Export section
+    let mut n_exp: i32 = if pages > 0 { 1 } else { 0 };
+    let mut esec_len: i32 = if pages > 0 { 1 + 6 + 1 + 1 } else { 0 }; // "memory" + kind(2) + idx(0)
+    i = 0;
+    while i < nf {
+        if fn_wasm_idx[i] >= 0 && (fn_flags[i] & 1) != 0 {
+            let sid: i32 = fn_sym[i];
+            let sl: i32 = sym_len[sid];
+            n_exp = n_exp + 1;
+            esec_len = esec_len + uleb_size(sl) + sl + 1 + uleb_size(fn_wasm_idx[i]);
+        }
+        i = i + 1;
+    }
+    esec_len = esec_len + uleb_size(n_exp);
+    emit_w(7);
+    emit_w_uleb(esec_len);
+    emit_w_uleb(n_exp);
+    if pages > 0 {
+        emit_w(6);
+        emit_w('m'); emit_w('e'); emit_w('m'); emit_w('o'); emit_w('r'); emit_w('y');
+        emit_w(2); // memory export kind
+        emit_w(0);
+    }
+    i = 0;
+    while i < nf {
+        if fn_wasm_idx[i] >= 0 && (fn_flags[i] & 1) != 0 {
+            emit_w_sym(fn_sym[i]);
+            emit_w(0); // func export kind
+            emit_w_uleb(fn_wasm_idx[i]);
+        }
+        i = i + 1;
+    }
+
+    // Section 10: Code section
+    let mut csec_len: i32 = uleb_size(nwf);
+    i = 0;
+    while i < nf {
+        if fn_wasm_idx[i] >= 0 {
+            let bl: i32 = fn_body_len[i];
+            csec_len = csec_len + uleb_size(bl) + bl;
+        }
+        i = i + 1;
+    }
+    emit_w(10);
+    emit_w_uleb(csec_len);
+    emit_w_uleb(nwf);
+    i = 0;
+    while i < nf {
+        if fn_wasm_idx[i] >= 0 {
+            let bo: i32 = fn_body_off[i];
+            let bl: i32 = fn_body_len[i];
+            emit_w_uleb(bl);
+            let mut j: i32 = 0;
+            while j < bl {
+                emit_w(code_buf[bo + j]);
+                j = j + 1;
+            }
+        }
+        i = i + 1;
+    }
+}

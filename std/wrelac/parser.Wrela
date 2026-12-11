@@ -1,0 +1,1085 @@
+// std/wrelac/parser.Wrela — Full Recursive-Descent Parser for 100% of .Wrela Syntax
+
+use "lexer.Wrela";
+
+inline fn peek_tk() -> i32 {
+    tok_kind[gstate[6]]
+}
+
+inline fn peek_val() -> i32 {
+    tok_val[gstate[6]]
+}
+
+inline fn peek_line() -> i32 {
+    tok_line[gstate[6]]
+}
+
+inline fn peek_col() -> i32 {
+    tok_col[gstate[6]]
+}
+
+inline fn peek_at(delta: i32) -> i32 {
+    let p: i32 = gstate[6] + delta;
+    if p < gstate[5] { tok_kind[p] } else { TK_EOF }
+}
+
+fn adv_tk() {
+    if gstate[6] < gstate[5] - 1 {
+        gstate[6] = gstate[6] + 1;
+    }
+}
+
+fn expect_tk(k: i32) -> i32 {
+    if peek_tk() != k {
+        set_err(-20 - k, peek_line(), peek_col());
+        return 0;
+    }
+    adv_tk();
+    1
+}
+
+fn expect_ident() -> i32 {
+    let tk: i32 = peek_tk();
+    // Allow identifier OR contextual keywords (`linear` used as `@linear` or field name)
+    if tk == TK_IDENT {
+        let s: i32 = peek_val();
+        adv_tk();
+        return s;
+    }
+    set_err(-21, peek_line(), peek_col());
+    0
+}
+
+fn expect_ident_or_kw() -> i32 {
+    let tk: i32 = peek_tk();
+    if tk == TK_IDENT || tk == TK_LINEAR || tk == TK_AFFINE || tk == TK_BUFFER
+        || tk == TK_MATCH || tk == TK_IN || tk == TK_INLINE || tk == TK_MEMORY
+    {
+        let s: i32 = peek_val();
+        adv_tk();
+        return s;
+    }
+    set_err(-21, peek_line(), peek_col());
+    0
+}
+
+// ============================================================================
+// Type Parser
+// ============================================================================
+fn parse_type() -> i32 {
+    let tk: i32 = peek_tk();
+    let ln: i32 = peek_line();
+    let cl: i32 = peek_col();
+    if tk == TK_AMP {
+        adv_tk();
+        let mut is_mut: i32 = 0;
+        if peek_tk() == TK_MUT {
+            is_mut = 1;
+            adv_tk();
+        }
+        if peek_tk() == TK_LBRACK {
+            adv_tk();
+            let inner: i32 = parse_type();
+            if ty_mod(inner) != 0 { set_err(-23, ln, cl); return TY_VOID; }
+            expect_tk(TK_RBRACK);
+            if is_mut != 0 { return TY_MOD_SLICEMUT | inner; }
+            return TY_MOD_SLICE | inner;
+        }
+        let inner2: i32 = parse_type();
+        if ty_mod(inner2) != 0 { set_err(-23, ln, cl); return TY_VOID; }
+        if is_mut != 0 { return TY_MOD_REFMUT | inner2; }
+        return TY_MOD_REF | inner2;
+    }
+    if tk == TK_IDENT {
+        let sid: i32 = peek_val();
+        adv_tk();
+        if sid == kw_ids[KWI_I32] || sid == kw_ids[KWI_U32] || sid == kw_ids[KWI_BAM16] { return TY_I32; }
+        if sid == kw_ids[KWI_I64] || sid == kw_ids[KWI_U64] { return TY_I64; }
+        if sid == kw_ids[KWI_U8] { return TY_U8; }
+        if sid == kw_ids[KWI_U16] { return TY_U16; }
+        if sid == kw_ids[KWI_V128] || sid == kw_ids[KWI_I32X4] || sid == kw_ids[KWI_U16X8] { return TY_V128; }
+        if sid == kw_ids[KWI_FIX16] || sid == kw_ids[KWI_Q16] { return TY_FIX16; }
+        if sid == kw_ids[KWI_Q15] || sid == kw_ids[KWI_Q14] { return TY_Q15; }
+        if sid == kw_ids[KWI_Q12] || sid == kw_ids[KWI_Q8] { return TY_Q12; }
+        if sid == kw_ids[KWI_VOID] { return TY_VOID; }
+        // Reject f32 / f64 float types explicitly!
+        let o: i32 = sym_off[sid];
+        let l: i32 = sym_len[sid];
+        if l == 3 && sym_pool[o] == 'f' {
+            if (sym_pool[o + 1] == '3' && sym_pool[o + 2] == '2')
+                || (sym_pool[o + 1] == '6' && sym_pool[o + 2] == '4')
+            {
+                set_err(-22, ln, cl);
+                return TY_VOID;
+            }
+        }
+        return TY_NAMED_BASE + sid;
+    }
+    set_err(-23, ln, cl);
+    TY_VOID
+}
+
+// ============================================================================
+// Expression Parser (Exact Precedence Climbing)
+// ============================================================================
+fn parse_expr(allow_s: i32) -> i32 {
+    parse_logor(allow_s)
+}
+
+fn parse_logor(allow_s: i32) -> i32 {
+    let mut lhs: i32 = parse_logand(allow_s);
+    while peek_tk() == TK_PIPEPIPE && has_err() == 0 {
+        let ln: i32 = peek_line();
+        let cl: i32 = peek_col();
+        adv_tk();
+        let rhs: i32 = parse_logand(allow_s);
+        lhs = alloc_node(ND_BIN, BIN_LOGOR, lhs, rhs, 0, ln, cl);
+    }
+    lhs
+}
+
+fn parse_logand(allow_s: i32) -> i32 {
+    let mut lhs: i32 = parse_cmp(allow_s);
+    while peek_tk() == TK_AMPAMP && has_err() == 0 {
+        let ln: i32 = peek_line();
+        let cl: i32 = peek_col();
+        adv_tk();
+        let rhs: i32 = parse_cmp(allow_s);
+        lhs = alloc_node(ND_BIN, BIN_LOGAND, lhs, rhs, 0, ln, cl);
+    }
+    lhs
+}
+
+fn parse_cmp(allow_s: i32) -> i32 {
+    let mut lhs: i32 = parse_bitor(allow_s);
+    while has_err() == 0 {
+        let tk: i32 = peek_tk();
+        let mut op: i32 = 0;
+        if tk == TK_EQEQ { op = BIN_EQ; }
+        else if tk == TK_BANGEQ { op = BIN_NE; }
+        else if tk == TK_LT { op = BIN_LT; }
+        else if tk == TK_LE { op = BIN_LE; }
+        else if tk == TK_GT { op = BIN_GT; }
+        else if tk == TK_GE { op = BIN_GE; }
+        else { break; }
+        let ln: i32 = peek_line();
+        let cl: i32 = peek_col();
+        adv_tk();
+        let rhs: i32 = parse_bitor(allow_s);
+        lhs = alloc_node(ND_BIN, op, lhs, rhs, 0, ln, cl);
+    }
+    lhs
+}
+
+fn parse_bitor(allow_s: i32) -> i32 {
+    let mut lhs: i32 = parse_bitxor(allow_s);
+    while peek_tk() == TK_PIPE && has_err() == 0 {
+        let ln: i32 = peek_line();
+        let cl: i32 = peek_col();
+        adv_tk();
+        let rhs: i32 = parse_bitxor(allow_s);
+        lhs = alloc_node(ND_BIN, BIN_OR, lhs, rhs, 0, ln, cl);
+    }
+    lhs
+}
+
+fn parse_bitxor(allow_s: i32) -> i32 {
+    let mut lhs: i32 = parse_bitand(allow_s);
+    while peek_tk() == TK_CARET && has_err() == 0 {
+        let ln: i32 = peek_line();
+        let cl: i32 = peek_col();
+        adv_tk();
+        let rhs: i32 = parse_bitand(allow_s);
+        lhs = alloc_node(ND_BIN, BIN_XOR, lhs, rhs, 0, ln, cl);
+    }
+    lhs
+}
+
+fn parse_bitand(allow_s: i32) -> i32 {
+    let mut lhs: i32 = parse_shift(allow_s);
+    while peek_tk() == TK_AMP && has_err() == 0 {
+        let ln: i32 = peek_line();
+        let cl: i32 = peek_col();
+        adv_tk();
+        let rhs: i32 = parse_shift(allow_s);
+        lhs = alloc_node(ND_BIN, BIN_AND, lhs, rhs, 0, ln, cl);
+    }
+    lhs
+}
+
+fn parse_shift(allow_s: i32) -> i32 {
+    let mut lhs: i32 = parse_add(allow_s);
+    while has_err() == 0 {
+        let tk: i32 = peek_tk();
+        let mut op: i32 = 0;
+        if tk == TK_SHL { op = BIN_SHL; }
+        else if tk == TK_SHRS { op = BIN_SHRS; }
+        else if tk == TK_SHRU { op = BIN_SHRU; }
+        else { break; }
+        let ln: i32 = peek_line();
+        let cl: i32 = peek_col();
+        adv_tk();
+        let rhs: i32 = parse_add(allow_s);
+        lhs = alloc_node(ND_BIN, op, lhs, rhs, 0, ln, cl);
+    }
+    lhs
+}
+
+fn parse_add(allow_s: i32) -> i32 {
+    let mut lhs: i32 = parse_mul(allow_s);
+    while (peek_tk() == TK_PLUS || peek_tk() == TK_MINUS) && has_err() == 0 {
+        let ln: i32 = peek_line();
+        let cl: i32 = peek_col();
+        let op: i32 = if peek_tk() == TK_PLUS { BIN_ADD } else { BIN_SUB };
+        adv_tk();
+        let rhs: i32 = parse_mul(allow_s);
+        lhs = alloc_node(ND_BIN, op, lhs, rhs, 0, ln, cl);
+    }
+    lhs
+}
+
+fn parse_mul(allow_s: i32) -> i32 {
+    let mut lhs: i32 = parse_unary(allow_s);
+    while peek_tk() == TK_STAR && has_err() == 0 {
+        let ln: i32 = peek_line();
+        let cl: i32 = peek_col();
+        adv_tk();
+        let rhs: i32 = parse_unary(allow_s);
+        lhs = alloc_node(ND_BIN, BIN_MUL, lhs, rhs, 0, ln, cl);
+    }
+    lhs
+}
+
+fn parse_unary(allow_s: i32) -> i32 {
+    let tk: i32 = peek_tk();
+    let ln: i32 = peek_line();
+    let cl: i32 = peek_col();
+    if tk == TK_MINUS {
+        adv_tk();
+        // Directly accept `-9223372036854775808` (`i64::MIN`, flagged with tok_val == 1)
+        if peek_tk() == TK_INT && tok_val[gstate[6]] == 1 {
+            let v64: i64 = tok_i64[gstate[6]];
+            adv_tk();
+            let nd: i32 = alloc_node(ND_INT, 0, 0, 0, 0, ln, cl);
+            nd_i64[nd] = v64;
+            return nd;
+        }
+        let inner: i32 = parse_unary(allow_s);
+        // Fold `-IntLiteral` directly so `-2147483648` / `-9223372036854775808` work identically to Rust
+        if nd_kind[inner] == ND_INT {
+            nd_i64[inner] = i64(0) - nd_i64[inner];
+            return inner;
+        }
+        return alloc_node(ND_NEG, inner, 0, 0, 0, ln, cl);
+    }
+    if tk == TK_AMP {
+        adv_tk();
+        let mut is_mut: i32 = 0;
+        if peek_tk() == TK_MUT {
+            is_mut = 1;
+            adv_tk();
+        }
+        let inner2: i32 = parse_unary(allow_s);
+        return alloc_node(ND_REF, inner2, is_mut, 0, 0, ln, cl);
+    }
+    parse_postfix(allow_s)
+}
+
+fn parse_postfix(allow_s: i32) -> i32 {
+    let mut base: i32 = parse_primary(allow_s);
+    while has_err() == 0 {
+        let tk: i32 = peek_tk();
+        if tk == TK_LBRACK {
+            let ln: i32 = peek_line();
+            let cl: i32 = peek_col();
+            adv_tk();
+            let idx: i32 = parse_expr(1);
+            expect_tk(TK_RBRACK);
+            base = alloc_node(ND_INDEX, base, idx, 0, 0, ln, cl);
+        } else if tk == TK_DOT {
+            let ln: i32 = peek_line();
+            let cl: i32 = peek_col();
+            adv_tk();
+            let fsym: i32 = expect_ident();
+            base = alloc_node(ND_FIELD, base, fsym, 0, 0, ln, cl);
+        } else {
+            break;
+        }
+    }
+    base
+}
+
+fn parse_if_expr() -> i32 {
+    let ln: i32 = peek_line();
+    let cl: i32 = peek_col();
+    expect_tk(TK_IF);
+    let cond: i32 = parse_expr(0);
+    let then_blk: i32 = parse_block();
+    expect_tk(TK_ELSE);
+    let mut else_blk: i32 = 0;
+    if peek_tk() == TK_IF {
+        let nested: i32 = parse_if_expr();
+        else_blk = alloc_node(ND_BLOCK, nested, 0, 0, 0, ln, cl);
+    } else {
+        else_blk = parse_block();
+    }
+    alloc_node(ND_IF_EXPR, cond, then_blk, else_blk, 0, ln, cl)
+}
+
+fn parse_match_expr() -> i32 {
+    let ln: i32 = peek_line();
+    let cl: i32 = peek_col();
+    expect_tk(TK_MATCH);
+    let scrut: i32 = parse_expr(0);
+    expect_tk(TK_LBRACE);
+    let mark: i32 = gstate[9];
+    while peek_tk() != TK_RBRACE && peek_tk() != TK_EOF && has_err() == 0 {
+        let aln: i32 = peek_line();
+        let acl: i32 = peek_col();
+        let esym: i32 = expect_ident();
+        expect_tk(TK_COLON2);
+        let vsym: i32 = expect_ident();
+        let bmark: i32 = gstate[9];
+        let mut blen: i32 = 0;
+        let mut bstart: i32 = 0;
+        if peek_tk() == TK_LPAREN {
+            adv_tk();
+            while peek_tk() != TK_RPAREN && peek_tk() != TK_EOF && has_err() == 0 {
+                let bsym: i32 = expect_ident();
+                tmp_push(bsym);
+                blen = blen + 1;
+                if peek_tk() == TK_COMMA { adv_tk(); } else { break; }
+            }
+            expect_tk(TK_RPAREN);
+            bstart = flush_tmp_list(bmark);
+        }
+        expect_tk(TK_FATARROW);
+        let mut body_blk: i32 = 0;
+        if peek_tk() == TK_LBRACE {
+            body_blk = parse_block();
+        } else {
+            let e: i32 = parse_expr(1);
+            body_blk = alloc_node(ND_BLOCK, e, 0, 0, 0, aln, acl);
+        }
+        if peek_tk() == TK_COMMA { adv_tk(); }
+        let arm: i32 = alloc_node(ND_MATCH_ARM, esym, vsym, bstart, (blen << 20) | body_blk, aln, acl);
+        tmp_push(arm);
+    }
+    expect_tk(TK_RBRACE);
+    let n_arms: i32 = gstate[9] - mark;
+    let astart: i32 = flush_tmp_list(mark);
+    alloc_node(ND_MATCH, scrut, 0, astart, n_arms, ln, cl)
+}
+
+fn parse_primary(allow_s: i32) -> i32 {
+    let tk: i32 = peek_tk();
+    let ln: i32 = peek_line();
+    let cl: i32 = peek_col();
+    if tk == TK_INT {
+        if tok_val[gstate[6]] == 1 {
+            set_err(-18, ln, cl);
+            return 0;
+        }
+        let v64: i64 = tok_i64[gstate[6]];
+        adv_tk();
+        let nd: i32 = alloc_node(ND_INT, 0, 0, 0, 0, ln, cl);
+        nd_i64[nd] = v64;
+        return nd;
+    }
+    if tk == TK_LPAREN {
+        adv_tk();
+        let e: i32 = parse_expr(1);
+        expect_tk(TK_RPAREN);
+        return e;
+    }
+    if tk == TK_IF {
+        return parse_if_expr();
+    }
+    if tk == TK_MATCH {
+        return parse_match_expr();
+    }
+    if tk == TK_AT {
+        adv_tk();
+        let qsym: i32 = expect_ident_or_kw();
+        expect_tk(TK_LPAREN);
+        if qsym == kw_ids[KWI_COMPTIME] {
+            let inner: i32 = parse_expr(1);
+            expect_tk(TK_RPAREN);
+            return alloc_node(ND_COMPTIME_CALL, qsym, inner, 0, 1, ln, cl);
+        }
+        if qsym == kw_ids[KWI_CT_ERROR] {
+            if peek_tk() == TK_STR { adv_tk(); }
+            expect_tk(TK_RPAREN);
+            return alloc_node(ND_COMPTIME_CALL, qsym, 0, 0, 0, ln, cl);
+        }
+        if qsym == kw_ids[KWI_BAKE_LUT4] {
+            let fn_s: i32 = expect_ident();
+            expect_tk(TK_COMMA);
+            let arg_e: i32 = parse_expr(1);
+            expect_tk(TK_RPAREN);
+            return alloc_node(ND_BAKE_LUT4, fn_s, arg_e, 0, 0, ln, cl);
+        }
+        if qsym == kw_ids[KWI_OFFSET_OF] {
+            let s1: i32 = expect_ident();
+            expect_tk(TK_COMMA);
+            let s2: i32 = expect_ident();
+            expect_tk(TK_RPAREN);
+            return alloc_node(ND_COMPTIME_CALL, qsym, s1, s2, 2, ln, cl);
+        }
+        if peek_tk() == TK_RPAREN {
+            // 0-arg query like `@state_bytes()`
+            adv_tk();
+            return alloc_node(ND_COMPTIME_CALL, qsym, 0, 0, 0, ln, cl);
+        }
+        // @size_of(T), @len(B), @field_count(S), @field_index(f), @field_offset(f), @field_size(f), @wcet(f), @op_count(f), @max_erased_bits(f), @is_reversible(f), @bounds_min(f), @bounds_max(f)
+        let arg_s: i32 = expect_ident_or_kw();
+        expect_tk(TK_RPAREN);
+        return alloc_node(ND_COMPTIME_CALL, qsym, arg_s, 0, 1, ln, cl);
+    }
+    if tk == TK_IDENT {
+        let sid: i32 = peek_val();
+        if sid == kw_ids[KWI_COMPTIME] && peek_at(1) == TK_LBRACE {
+            adv_tk();
+            let cblk: i32 = parse_block();
+            return alloc_node(ND_COMPTIME_BLOCK, cblk, 0, 0, 0, ln, cl);
+        }
+        adv_tk();
+        if peek_tk() == TK_COLON2 {
+            adv_tk();
+            let vsym: i32 = expect_ident();
+            let mut astart: i32 = 0;
+            let mut alen: i32 = 0;
+            if peek_tk() == TK_LPAREN {
+                adv_tk();
+                let mark: i32 = gstate[9];
+                while peek_tk() != TK_RPAREN && peek_tk() != TK_EOF && has_err() == 0 {
+                    let arg: i32 = parse_expr(1);
+                    tmp_push(arg);
+                    if peek_tk() == TK_COMMA { adv_tk(); } else { break; }
+                }
+                expect_tk(TK_RPAREN);
+                alen = gstate[9] - mark;
+                astart = flush_tmp_list(mark);
+            }
+            return alloc_node(ND_ENUM_LIT, sid, vsym, astart, alen, ln, cl);
+        }
+        if peek_tk() == TK_LPAREN {
+            adv_tk();
+            let mark: i32 = gstate[9];
+            while peek_tk() != TK_RPAREN && peek_tk() != TK_EOF && has_err() == 0 {
+                let arg: i32 = parse_expr(1);
+                tmp_push(arg);
+                if peek_tk() == TK_COMMA { adv_tk(); } else { break; }
+            }
+            expect_tk(TK_RPAREN);
+            let alen: i32 = gstate[9] - mark;
+            let astart: i32 = flush_tmp_list(mark);
+            return alloc_node(ND_CALL, sid, 0, astart, alen, ln, cl);
+        }
+        if allow_s != 0 && peek_tk() == TK_LBRACE {
+            adv_tk();
+            let mark: i32 = gstate[9];
+            let mut npairs: i32 = 0;
+            while peek_tk() != TK_RBRACE && peek_tk() != TK_EOF && has_err() == 0 {
+                let fsym: i32 = expect_ident();
+                expect_tk(TK_COLON);
+                let fval: i32 = parse_expr(1);
+                tmp_push(fsym);
+                tmp_push(fval);
+                npairs = npairs + 1;
+                if peek_tk() == TK_COMMA { adv_tk(); } else { break; }
+            }
+            expect_tk(TK_RBRACE);
+            let pstart: i32 = flush_tmp_list(mark);
+            return alloc_node(ND_STRUCT_LIT, sid, 0, pstart, npairs, ln, cl);
+        }
+        return alloc_node(ND_VAR, sid, 0, 0, 0, ln, cl);
+    }
+    set_err(-24, ln, cl);
+    0
+}
+
+// ============================================================================
+// Block & Statement Parser
+// ============================================================================
+fn parse_block() -> i32 {
+    let bln: i32 = peek_line();
+    let bcl: i32 = peek_col();
+    expect_tk(TK_LBRACE);
+    let mark: i32 = gstate[9];
+    let mut tail: i32 = -1;
+
+    while peek_tk() != TK_RBRACE && peek_tk() != TK_EOF && has_err() == 0 {
+        let tk: i32 = peek_tk();
+        let ln: i32 = peek_line();
+        let cl: i32 = peek_col();
+
+        if tk == TK_LET {
+            adv_tk();
+            let mut is_mut: i32 = 0;
+            if peek_tk() == TK_MUT {
+                is_mut = 1;
+                adv_tk();
+            }
+            let nm: i32 = expect_ident();
+            let mut ty: i32 = -1;
+            if peek_tk() == TK_COLON {
+                adv_tk();
+                ty = parse_type();
+            }
+            expect_tk(TK_EQ);
+            let init_e: i32 = parse_expr(1);
+            expect_tk(TK_SEMI);
+            tmp_push(alloc_node(ND_LET, nm, ty, init_e, is_mut, ln, cl));
+        } else if tk == TK_BREAK {
+            adv_tk();
+            expect_tk(TK_SEMI);
+            tmp_push(alloc_node(ND_BREAK, 0, 0, 0, 0, ln, cl));
+        } else if tk == TK_RETURN {
+            adv_tk();
+            let mut rv: i32 = -1;
+            if peek_tk() != TK_SEMI {
+                rv = parse_expr(1);
+            }
+            expect_tk(TK_SEMI);
+            tmp_push(alloc_node(ND_RETURN, rv, 0, 0, 0, ln, cl));
+        } else if tk == TK_IF {
+            adv_tk();
+            let cond: i32 = parse_expr(0);
+            let tb: i32 = parse_block();
+            let mut eb: i32 = -1;
+            if peek_tk() == TK_ELSE {
+                adv_tk();
+                if peek_tk() == TK_IF {
+                    // `else if`: parse as statement or expression depending on whether block ends here
+                    // Represent as a 1-stmt block containing the nested if!
+                    let n_mark: i32 = gstate[9];
+                    let nested_if: i32 = parse_if_stmt_after_else();
+                    if peek_tk() == TK_RBRACE && nd_kind[nested_if] == ND_IF_EXPR {
+                        // Value-producing else-if tail!
+                        gstate[9] = n_mark;
+                        eb = alloc_node(ND_BLOCK, nested_if, 0, 0, 0, ln, cl);
+                    } else if nd_kind[nested_if] == ND_IF_EXPR {
+                        tmp_push(alloc_node(ND_EXPR_STMT, nested_if, 0, 0, 0, ln, cl));
+                        let ns: i32 = flush_tmp_list(n_mark);
+                        eb = alloc_node(ND_BLOCK, -1, 0, ns, 1, ln, cl);
+                    } else {
+                        tmp_push(nested_if);
+                        let ns: i32 = flush_tmp_list(n_mark);
+                        eb = alloc_node(ND_BLOCK, -1, 0, ns, 1, ln, cl);
+                    }
+                } else {
+                    eb = parse_block();
+                }
+            }
+            if eb >= 0 && peek_tk() == TK_RBRACE && (nd_a[tb] >= 0 || nd_a[eb] >= 0) {
+                tail = alloc_node(ND_IF_EXPR, cond, tb, eb, 0, ln, cl);
+                break;
+            }
+            if peek_tk() == TK_SEMI { adv_tk(); }
+            tmp_push(alloc_node(ND_IF_STMT, cond, tb, eb, 0, ln, cl));
+        } else if tk == TK_AT || tk == TK_WHILE || tk == TK_FOR || tk == TK_PARFOR {
+            let mut unroll: i32 = 0;
+            let mut do_loop: i32 = 1;
+            if tk == TK_AT {
+                // Could be `@unroll(k)` before loop OR `@comptime_error(...)` / `@size_of(...)` expr!
+                if peek_at(1) == TK_IDENT && tok_val[gstate[6] + 1] == kw_ids[KWI_UNROLL] {
+                    adv_tk();
+                    adv_tk();
+                    expect_tk(TK_LPAREN);
+                    if peek_tk() != TK_INT { set_err(-25, peek_line(), peek_col()); break; }
+                    let u64v: i64 = tok_i64[gstate[6]];
+                    if u64v < i64(2) || u64v > i64(16) { set_err(-25, peek_line(), peek_col()); break; }
+                    unroll = i32(u64v);
+                    adv_tk();
+                    expect_tk(TK_RPAREN);
+                } else {
+                    do_loop = 0;
+                    let e: i32 = parse_expr(1);
+                    if peek_tk() == TK_SEMI {
+                        adv_tk();
+                        tmp_push(alloc_node(ND_EXPR_STMT, e, 0, 0, 0, ln, cl));
+                    } else {
+                        tail = e;
+                        break;
+                    }
+                }
+            }
+            if do_loop != 0 {
+                let ltk: i32 = peek_tk();
+                if ltk == TK_WHILE {
+                    adv_tk();
+                    let cond: i32 = parse_expr(0);
+                    let body: i32 = parse_block();
+                    tmp_push(alloc_node(ND_WHILE, cond, body, unroll, 0, ln, cl));
+                } else if ltk == TK_FOR || ltk == TK_PARFOR {
+                    let is_par: i32 = if ltk == TK_PARFOR { 1 } else { 0 };
+                    adv_tk();
+                    let vnm: i32 = expect_ident();
+                    expect_tk(TK_IN);
+                    let st_e: i32 = parse_expr(0);
+                    expect_tk(TK_DOT2);
+                    let en_e: i32 = parse_expr(0);
+                    let body: i32 = parse_block();
+                    let flags: i32 = (unroll << 1) | is_par;
+                    tmp_push(alloc_node(ND_FOR, vnm, st_e, en_e, (flags << 20) | body, ln, cl));
+                } else if unroll > 0 {
+                    set_err(-26, peek_line(), peek_col());
+                    break;
+                }
+            }
+        } else if tk == TK_IDENT && peek_val() == kw_ids[KWI_CT_FOR] {
+            adv_tk();
+            let vnm: i32 = expect_ident();
+            expect_tk(TK_IN);
+            expect_tk(TK_AT);
+            let fkw: i32 = expect_ident();
+            if fkw != kw_ids[KWI_FIELDS] { set_err(-27, ln, cl); break; }
+            expect_tk(TK_LPAREN);
+            let tnm: i32 = expect_ident();
+            expect_tk(TK_RPAREN);
+            let body: i32 = parse_block();
+            tmp_push(alloc_node(ND_COMPTIME_FOR, vnm, tnm, body, 0, ln, cl));
+        } else if tk == TK_IDENT && peek_val() == kw_ids[KWI_SWAP] && peek_at(1) == TK_LPAREN {
+            adv_tk();
+            expect_tk(TK_LPAREN);
+            let ea: i32 = parse_expr(1);
+            expect_tk(TK_COMMA);
+            let eb: i32 = parse_expr(1);
+            expect_tk(TK_RPAREN);
+            expect_tk(TK_SEMI);
+            tmp_push(alloc_node(ND_SWAP, ea, eb, 0, 0, ln, cl));
+        } else {
+            let lhs: i32 = parse_expr(1);
+            let ntk: i32 = peek_tk();
+            if ntk == TK_EQ {
+                adv_tk();
+                let rhs: i32 = parse_expr(1);
+                expect_tk(TK_SEMI);
+                tmp_push(alloc_node(ND_ASSIGN, lhs, rhs, 0, 0, ln, cl));
+            } else if ntk == TK_PLUSEQ || ntk == TK_MINUSEQ || ntk == TK_CARETEQ || ntk == TK_STAREQ {
+                let mut rop: i32 = 0;
+                if ntk == TK_MINUSEQ { rop = 1; }
+                else if ntk == TK_CARETEQ { rop = 2; }
+                else if ntk == TK_STAREQ { rop = 3; }
+                adv_tk();
+                let rhs: i32 = parse_expr(1);
+                expect_tk(TK_SEMI);
+                tmp_push(alloc_node(ND_REVOP, rop, lhs, rhs, 0, ln, cl));
+            } else if ntk == TK_SEMI {
+                adv_tk();
+                tmp_push(alloc_node(ND_EXPR_STMT, lhs, 0, 0, 0, ln, cl));
+            } else if ntk == TK_RBRACE {
+                tail = lhs;
+                break;
+            } else if nd_kind[lhs] == ND_MATCH {
+                // `match` statement without trailing `;`
+                tmp_push(alloc_node(ND_EXPR_STMT, lhs, 0, 0, 0, ln, cl));
+            } else {
+                set_err(-28, peek_line(), peek_col());
+                break;
+            }
+        }
+    }
+    expect_tk(TK_RBRACE);
+    let n_stmts: i32 = gstate[9] - mark;
+    let sstart: i32 = flush_tmp_list(mark);
+    alloc_node(ND_BLOCK, tail, 0, sstart, n_stmts, bln, bcl)
+}
+
+fn parse_if_stmt_after_else() -> i32 {
+    let ln: i32 = peek_line();
+    let cl: i32 = peek_col();
+    expect_tk(TK_IF);
+    let cond: i32 = parse_expr(0);
+    let tb: i32 = parse_block();
+    let mut eb: i32 = -1;
+    if peek_tk() == TK_ELSE {
+        adv_tk();
+        if peek_tk() == TK_IF {
+            let nested: i32 = parse_if_stmt_after_else();
+            if nd_kind[nested] == ND_IF_EXPR {
+                eb = alloc_node(ND_BLOCK, nested, 0, 0, 0, ln, cl);
+            } else {
+                let nm: i32 = gstate[9];
+                tmp_push(nested);
+                let ns: i32 = flush_tmp_list(nm);
+                eb = alloc_node(ND_BLOCK, -1, 0, ns, 1, ln, cl);
+            }
+        } else {
+            eb = parse_block();
+        }
+    }
+    if eb >= 0 && (nd_a[tb] >= 0 || nd_a[eb] >= 0) {
+        return alloc_node(ND_IF_EXPR, cond, tb, eb, 0, ln, cl);
+    }
+    alloc_node(ND_IF_STMT, cond, tb, eb, 0, ln, cl)
+}
+
+// ============================================================================
+// Top-Level Program Parser
+// ============================================================================
+fn parse_segment_kw(sid: i32) -> i32 {
+    if sid == kw_ids[KWI_STATE] { return 0; }
+    if sid == kw_ids[KWI_INPUT] { return 1; }
+    if sid == kw_ids[KWI_TABLE] { return 2; }
+    if sid == kw_ids[KWI_OUTPUT] { return 3; }
+    if sid == kw_ids[KWI_EVAL] { return 4; }
+    if sid == kw_ids[KWI_SCRATCH] { return 5; }
+    -1
+}
+
+fn parse_program() {
+    gstate[6] = 0;
+    gstate[7] = 0;
+    gstate[8] = 0;
+    gstate[9] = 0;
+    gstate[13] = 0;
+    gstate[14] = 0;
+    gstate[15] = 0;
+    gstate[16] = 0;
+    gstate[17] = 0;
+    gstate[18] = 0;
+    gstate[19] = 0;
+    gstate[20] = 0;
+    gstate[21] = 0;
+    gstate[22] = 0;
+    gstate[23] = 0;
+    gstate[24] = 0;
+    gstate[25] = 0;
+    gstate[26] = 0;
+
+    while peek_tk() != TK_EOF && has_err() == 0 {
+        let tk: i32 = peek_tk();
+        let ln: i32 = peek_line();
+        let cl: i32 = peek_col();
+
+        if tk == TK_USE {
+            adv_tk();
+            expect_tk(TK_STR);
+            expect_tk(TK_SEMI);
+        } else if tk == TK_MEMORY {
+            adv_tk();
+            if peek_tk() != TK_INT { set_err(-30, ln, cl); return; }
+            let p64: i64 = tok_i64[gstate[6]];
+            if p64 < i64(1) || p64 > i64(65536) { set_err(-30, ln, cl); return; }
+            let pages: i32 = i32(p64);
+            adv_tk();
+            expect_tk(TK_SEMI);
+            gstate[13] = pages;
+        } else if tk == TK_CONST {
+            adv_tk();
+            let nm: i32 = expect_ident();
+            expect_tk(TK_COLON);
+            let ty: i32 = parse_type();
+            expect_tk(TK_EQ);
+            let ex: i32 = parse_expr(1);
+            expect_tk(TK_SEMI);
+            let ci: i32 = gstate[14];
+            if ci >= MAX_CONSTS { set_err(-31, ln, cl); return; }
+            reg_sym_cst(nm, ci);
+            cst_ty[ci] = ty;
+            cst_expr[ci] = ex;
+            cst_val[ci] = i64(0);
+            cst_evaled[ci] = 0;
+            gstate[14] = ci + 1;
+        } else if tk == TK_IDENT && peek_val() == kw_ids[KWI_CT_ASSERT] {
+            adv_tk();
+            expect_tk(TK_LPAREN);
+            let ex: i32 = parse_expr(1);
+            if peek_tk() == TK_COMMA {
+                adv_tk();
+                if peek_tk() == TK_STR { adv_tk(); }
+            }
+            expect_tk(TK_RPAREN);
+            expect_tk(TK_SEMI);
+            let ai: i32 = gstate[26];
+            if ai >= MAX_COMPTIME_ASSERTS { set_err(-32, ln, cl); return; }
+            ct_assert_expr[ai] = ex;
+            gstate[26] = ai + 1;
+        } else if tk == TK_STRUCT || tk == TK_ENUM || tk == TK_LINEAR || tk == TK_AFFINE {
+            let mut own: i32 = 0;
+            if tk == TK_LINEAR { own = 1; adv_tk(); }
+            else if tk == TK_AFFINE { own = 2; adv_tk(); }
+            if peek_tk() == TK_STRUCT {
+                adv_tk();
+                let snm: i32 = expect_ident();
+                expect_tk(TK_LBRACE);
+                let si: i32 = gstate[15];
+                if si >= MAX_STRUCTS { set_err(-33, ln, cl); return; }
+                let fstart: i32 = gstate[16];
+                let mut flen: i32 = 0;
+                while peek_tk() != TK_RBRACE && peek_tk() != TK_EOF && has_err() == 0 {
+                    let fnm: i32 = expect_ident();
+                    expect_tk(TK_COLON);
+                    let fty: i32 = parse_type();
+                    if peek_tk() == TK_COMMA { adv_tk(); }
+                    let fi: i32 = gstate[16];
+                    if fi >= MAX_SFIELDS { set_err(-34, ln, cl); return; }
+                    sf_sym[fi] = fnm;
+                    sf_ty[fi] = fty;
+                    sf_off[fi] = 0;
+                    gstate[16] = fi + 1;
+                    flen = flen + 1;
+                }
+                expect_tk(TK_RBRACE);
+                reg_sym_st(snm, si);
+                st_own[si] = own;
+                st_fstart[si] = fstart;
+                st_flen[si] = flen;
+                gstate[15] = si + 1;
+            } else if peek_tk() == TK_ENUM {
+                adv_tk();
+                let enm: i32 = expect_ident();
+                expect_tk(TK_LBRACE);
+                let ei: i32 = gstate[17];
+                if ei >= MAX_ENUMS { set_err(-35, ln, cl); return; }
+                let vstart: i32 = gstate[18];
+                let mut vlen: i32 = 0;
+                while peek_tk() != TK_RBRACE && peek_tk() != TK_EOF && has_err() == 0 {
+                    let vnm: i32 = expect_ident();
+                    let ef_st: i32 = gstate[19];
+                    let mut ef_n: i32 = 0;
+                    if peek_tk() == TK_LPAREN {
+                        adv_tk();
+                        while peek_tk() != TK_RPAREN && peek_tk() != TK_EOF && has_err() == 0 {
+                            let ety: i32 = parse_type();
+                            let efi: i32 = gstate[19];
+                            if efi >= MAX_EFIELDS { set_err(-36, ln, cl); return; }
+                            ef_ty[efi] = ety;
+                            ef_off[efi] = 0;
+                            gstate[19] = efi + 1;
+                            ef_n = ef_n + 1;
+                            if peek_tk() == TK_COMMA { adv_tk(); } else { break; }
+                        }
+                        expect_tk(TK_RPAREN);
+                    }
+                    if peek_tk() == TK_COMMA { adv_tk(); }
+                    let vi: i32 = gstate[18];
+                    if vi >= MAX_EVARS { set_err(-37, ln, cl); return; }
+                    ev_sym[vi] = vnm;
+                    ev_fstart[vi] = ef_st;
+                    ev_flen[vi] = ef_n;
+                    gstate[18] = vi + 1;
+                    vlen = vlen + 1;
+                }
+                expect_tk(TK_RBRACE);
+                reg_sym_en(enm, ei);
+                en_own[ei] = own;
+                en_vstart[ei] = vstart;
+                en_vlen[ei] = vlen;
+                gstate[17] = ei + 1;
+            } else {
+                set_err(-38, peek_line(), peek_col());
+                return;
+            }
+        } else {
+            // Annotations + optional segment/export/inline/pure followed by `buffer`, `soa`, or `fn`
+            let mut align_v: i32 = 0;
+            let mut flags: i32 = 0;
+            let mut fuse_k: i32 = 0;
+            let mut slice_st: i32 = 0;
+            let mut slice_n: i32 = 0;
+            let mut bflags: i32 = 0;
+            let mut bslice_w: i32 = 0;
+
+            while peek_tk() == TK_AT && has_err() == 0 {
+                adv_tk();
+                let asym: i32 = expect_ident_or_kw();
+                if asym == kw_ids[KWI_ALIGN] {
+                    expect_tk(TK_LPAREN);
+                    if peek_tk() != TK_INT { set_err(-39, peek_line(), peek_col()); return; }
+                    let a64: i64 = tok_i64[gstate[6]];
+                    if a64 < i64(1) || a64 > i64(65536) { set_err(-39, peek_line(), peek_col()); return; }
+                    align_v = i32(a64);
+                    if (align_v & (align_v - 1)) != 0 {
+                        set_err(-39, peek_line(), peek_col());
+                        return;
+                    }
+                    adv_tk();
+                    expect_tk(TK_RPAREN);
+                } else if asym == kw_ids[KWI_PURE] { flags = flags | 8; }
+                else if asym == kw_ids[KWI_INIT] { flags = flags | 16; }
+                else if asym == kw_ids[KWI_REVERSIBLE] { flags = flags | 32; }
+                else if asym == kw_ids[KWI_CONSUME] { flags = flags | 64; }
+                else if asym == kw_ids[KWI_DIFF] { flags = flags | 4; }
+                else if asym == kw_ids[KWI_COMPTIME] { flags = flags | 128; }
+                else if asym == kw_ids[KWI_BOUNDS_FN] { flags = flags | 256; }
+                else if asym == kw_ids[KWI_ADJOINT] { flags = flags | 512; }
+                else if asym == kw_ids[KWI_REV_STEP] { flags = flags | 1024; }
+                else if asym == kw_ids[KWI_COMB] { flags = flags | 2048; }
+                else if asym == kw_ids[KWI_LINEAR] { flags = flags | 4096; }
+                else if asym == kw_ids[KWI_TROPICAL] { flags = flags | 8192; }
+                else if asym == kw_ids[KWI_LUT4] { flags = flags | 16384; }
+                else if asym == kw_ids[KWI_STEP] { flags = flags | 32768; }
+                else if asym == kw_ids[KWI_OBSERVE] { flags = flags | 65536; }
+                else if asym == kw_ids[KWI_EVAL] { flags = flags | 131072; }
+                else if asym == kw_ids[KWI_INCREMENTAL] { flags = flags | 262144; }
+                else if asym == kw_ids[KWI_MORTON] { bflags = bflags | 1; }
+                else if asym == kw_ids[KWI_BITSLICE] {
+                    expect_tk(TK_LPAREN);
+                    if peek_tk() != TK_INT { set_err(-40, peek_line(), peek_col()); return; }
+                    let w64: i64 = tok_i64[gstate[6]];
+                    if w64 < i64(1) || w64 > i64(8) { set_err(-40, peek_line(), peek_col()); return; }
+                    bslice_w = i32(w64);
+                    adv_tk();
+                    expect_tk(TK_RPAREN);
+                }
+                else if asym == kw_ids[KWI_FUSE_TICKS] {
+                    expect_tk(TK_LPAREN);
+                    if peek_tk() != TK_INT { set_err(-40, peek_line(), peek_col()); return; }
+                    let f64: i64 = tok_i64[gstate[6]];
+                    if f64 < i64(2) || f64 > i64(1024) { set_err(-40, peek_line(), peek_col()); return; }
+                    fuse_k = i32(f64);
+                    adv_tk();
+                    expect_tk(TK_RPAREN);
+                } else if asym == kw_ids[KWI_SLICE] {
+                    expect_tk(TK_LPAREN);
+                    let smark: i32 = gstate[9];
+                    while peek_tk() != TK_RPAREN && peek_tk() != TK_EOF && has_err() == 0 {
+                        tmp_push(expect_ident());
+                        if peek_tk() == TK_COMMA { adv_tk(); } else { break; }
+                    }
+                    expect_tk(TK_RPAREN);
+                    slice_n = gstate[9] - smark;
+                    if slice_n == 0 { set_err(-40, ln, cl); return; }
+                    slice_st = flush_tmp_list(smark);
+                } else {
+                    set_err(-41, ln, cl);
+                    return;
+                }
+            }
+
+            // Check optional segment keyword before `buffer` or `soa` (bare `buffer` defaults to Scratch, matching Rust!)
+            let mut seg: i32 = 5; // default = Scratch
+            let mut has_seg: i32 = 0;
+            if peek_tk() == TK_IDENT {
+                let s: i32 = parse_segment_kw(peek_val());
+                if s >= 0 {
+                    seg = s;
+                    has_seg = 1;
+                    adv_tk();
+                }
+            }
+
+            if peek_tk() == TK_BUFFER {
+                if flags != 0 || bslice_w != 0 || fuse_k != 0 || slice_n != 0 {
+                    set_err(-41, ln, cl); return;
+                }
+                adv_tk();
+                let bnm: i32 = expect_ident();
+                let bi: i32 = gstate[20];
+                if bi >= MAX_BUFS { set_err(-42, ln, cl); return; }
+                let dstart: i32 = gstate[21];
+                let mut dlen: i32 = 0;
+                while peek_tk() == TK_LBRACK && has_err() == 0 {
+                    adv_tk();
+                    let de: i32 = parse_expr(1);
+                    expect_tk(TK_RBRACK);
+                    let di: i32 = gstate[21];
+                    if di >= MAX_BDIMS { set_err(-43, ln, cl); return; }
+                    bdim_expr[di] = de;
+                    bdim_val[di] = 0;
+                    bdim_stride[di] = 0;
+                    gstate[21] = di + 1;
+                    dlen = dlen + 1;
+                }
+                if dlen == 0 { set_err(-43, ln, cl); return; }
+                expect_tk(TK_COLON);
+                let ety: i32 = parse_type();
+                expect_tk(TK_SEMI);
+                reg_sym_buf(bnm, bi);
+                buf_seg[bi] = seg;
+                buf_flags[bi] = bflags;
+                buf_elem_ty[bi] = ety;
+                buf_align[bi] = align_v;
+                buf_dstart[bi] = dstart;
+                buf_dlen[bi] = dlen;
+                gstate[20] = bi + 1;
+            } else if peek_tk() == TK_IDENT && peek_val() == kw_ids[KWI_SOA] {
+                if flags != 0 || bflags != 0 || bslice_w != 0 || fuse_k != 0 || slice_n != 0 {
+                    set_err(-41, ln, cl); return;
+                }
+                adv_tk();
+                let snm: i32 = expect_ident();
+                expect_tk(TK_LBRACK);
+                let lexpr: i32 = parse_expr(1);
+                expect_tk(TK_RBRACK);
+                expect_tk(TK_LBRACE);
+                let si: i32 = gstate[22];
+                if si >= MAX_SOAS { set_err(-44, ln, cl); return; }
+                let fstart: i32 = gstate[23];
+                let mut flen: i32 = 0;
+                while peek_tk() != TK_RBRACE && peek_tk() != TK_EOF && has_err() == 0 {
+                    let fnm: i32 = expect_ident();
+                    expect_tk(TK_COLON);
+                    let fty: i32 = parse_type();
+                    if peek_tk() == TK_COMMA { adv_tk(); }
+                    let fi: i32 = gstate[23];
+                    if fi >= MAX_SOA_FIELDS { set_err(-45, ln, cl); return; }
+                    soaf_sym[fi] = fnm;
+                    soaf_ty[fi] = fty;
+                    soaf_buf_id[fi] = -1;
+                    gstate[23] = fi + 1;
+                    flen = flen + 1;
+                }
+                expect_tk(TK_RBRACE);
+                reg_sym_soa(snm, si);
+                soa_seg[si] = seg;
+                soa_align[si] = align_v;
+                soa_len_expr[si] = lexpr;
+                soa_fstart[si] = fstart;
+                soa_flen[si] = flen;
+                gstate[22] = si + 1;
+            } else {
+                if has_seg != 0 { set_err(-46, ln, cl); return; }
+                if bflags != 0 { set_err(-41, ln, cl); return; }
+                while peek_tk() == TK_EXPORT || peek_tk() == TK_INLINE {
+                    if peek_tk() == TK_EXPORT { flags = flags | 1; }
+                    else { flags = flags | 2; }
+                    adv_tk();
+                }
+                expect_tk(TK_FN);
+                let fnm: i32 = expect_ident();
+                expect_tk(TK_LPAREN);
+                let fi: i32 = gstate[24];
+                if fi >= MAX_FUNCS { set_err(-47, ln, cl); return; }
+                let pstart: i32 = gstate[25];
+                let mut plen: i32 = 0;
+                while peek_tk() != TK_RPAREN && peek_tk() != TK_EOF && has_err() == 0 {
+                    let pnm: i32 = expect_ident();
+                    expect_tk(TK_COLON);
+                    let pty: i32 = parse_type();
+                    let pi: i32 = gstate[25];
+                    if pi >= MAX_PARAMS { set_err(-48, ln, cl); return; }
+                    pm_sym[pi] = pnm;
+                    pm_ty[pi] = pty;
+                    gstate[25] = pi + 1;
+                    plen = plen + 1;
+                    if peek_tk() == TK_COMMA { adv_tk(); } else { break; }
+                }
+                expect_tk(TK_RPAREN);
+                let mut rty: i32 = TY_VOID;
+                if peek_tk() == TK_ARROW {
+                    adv_tk();
+                    rty = parse_type();
+                }
+                let body: i32 = parse_block();
+                reg_sym_fn(fnm, fi);
+                fn_flags[fi] = flags;
+                fn_bitslice_w[fi] = bslice_w;
+                fn_pstart[fi] = pstart;
+                fn_plen[fi] = plen;
+                fn_ret_ty[fi] = rty;
+                fn_body[fi] = body;
+                fn_fuse_k[fi] = fuse_k;
+                fn_slice_start[fi] = slice_st;
+                fn_slice_len[fi] = slice_n;
+                fn_wasm_idx[fi] = -1;
+                fn_synth_kind[fi] = SYNTH_NONE;
+                fn_synth_src[fi] = -1;
+                gstate[24] = fi + 1;
+            }
+        }
+    }
+}

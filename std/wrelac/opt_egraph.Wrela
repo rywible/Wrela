@@ -1,0 +1,1429 @@
+// std/wrelac/opt_egraph.Wrela — Layer 4: Flat-Arena Budgeted E-Graph (Equality Saturation)
+// Zero heap allocation, O(1) generation-stamped hashcons reset, exact Z/2^32Z & Z/2^64Z & v128
+// algebraic identities + FWHT8 involution (H_8^2 = 8*I_8) + Estrin latency-depth balancing +
+// strict cost-guided AST extraction.
+
+use "opt_lattice.Wrela";
+
+const EG_CAP: i32 = 1024;
+const EG_HT_CAP: i32 = 2048;
+const EG_HT_MASK: i32 = 2047;
+
+// E-node op tags
+const EG_CONST: i32 = 1;
+const EG_OPAQUE: i32 = 2;
+const EG_NEG: i32 = 3;
+const EG_ADD: i32 = 4;
+const EG_SUB: i32 = 5;
+const EG_MUL: i32 = 6;
+const EG_AND: i32 = 7;
+const EG_OR: i32 = 8;
+const EG_XOR: i32 = 9;
+const EG_SHL: i32 = 10;
+const EG_SHRS: i32 = 11;
+const EG_SHRU: i32 = 12;
+const EG_MIN: i32 = 13;
+const EG_MAX: i32 = 14;
+const EG_CLAMP: i32 = 15;
+const EG_SELECT: i32 = 16;
+const EG_VSPLAT: i32 = 17;
+const EG_VADD: i32 = 18;
+const EG_VSUB: i32 = 19;
+const EG_VMUL: i32 = 20;
+const EG_VXOR: i32 = 21;
+const EG_VEXT: i32 = 22;
+const EG_VFWHT8: i32 = 23;
+const EG_VSHL16: i32 = 24;
+const EG_VAR: i32 = 25;
+
+// E-node width/type tags: 0 = i32, 1 = i64, 2 = v128
+const EGT_I32: i32 = 0;
+const EGT_I64: i32 = 1;
+const EGT_V128: i32 = 2;
+
+scratch buffer eg_op[1024]: u8;
+scratch buffer eg_ty[1024]: u8;
+scratch buffer eg_c0[1024]: i32;
+scratch buffer eg_c1[1024]: i32;
+scratch buffer eg_c2[1024]: i32;
+scratch buffer eg_val[1024]: i64;
+scratch buffer eg_uf[1024]: i32;
+scratch buffer eg_head[1024]: i32;
+scratch buffer eg_next[1024]: i32;
+scratch buffer eg_cost[1024]: i32;
+scratch buffer eg_depth[1024]: i32;
+scratch buffer eg_best[1024]: i32;
+scratch buffer eg_ht_key[2048]: i32;
+scratch buffer eg_ht_gen[2048]: i32;
+// eg_st: [0]=node_cnt, [1]=cur_gen, [2]=changed, [3]=ext_depth, [4]=cur_fi
+scratch buffer eg_st[8]: i32;
+
+// Local variable type stack for sound width & fixed-point inference during e-graph lifting
+scratch buffer egl_sym[256]: i32;
+scratch buffer egl_ty[256]: i32;
+scratch buffer egl_cnt[2]: i32; // [0]=count, [1]=overflow_flag
+
+fn egl_find_local_ty(sym: i32) -> i32 {
+    let mut i: i32 = egl_cnt[0] - 1;
+    while i >= 0 {
+        if egl_sym[i] == sym { return egl_ty[i]; }
+        i = i - 1;
+    }
+    -1
+}
+
+fn egl_find_ty(sym: i32) -> i32 {
+    let lt: i32 = egl_find_local_ty(sym);
+    if lt >= 0 { return lt; }
+    let ci: i32 = find_const(sym);
+    if ci >= 0 { return cst_ty[ci]; }
+    -1
+}
+
+fn egl_push(sym: i32, ty: i32) {
+    if sym < 0 { return; }
+    let n: i32 = egl_cnt[0];
+    if n < 256 {
+        egl_sym[n] = sym;
+        egl_ty[n] = ty;
+        egl_cnt[0] = n + 1;
+    } else {
+        egl_cnt[1] = 1;
+    }
+}
+
+fn eg_deref_ty(t: i32) -> i32 {
+    if ty_mod(t) == 1 || ty_mod(t) == 2 { ty_base(t) } else { t }
+}
+
+fn eg_infer_ty(nd: i32) -> i32 {
+    if nd < 0 { return TY_VOID; }
+    let k: i32 = nd_kind[nd];
+    if k == ND_INT {
+        let v: i64 = nd_i64[nd];
+        // Match sema.Wrela:1158 exact literal inference: [-2^31 .. 2^32-1] -> TY_I32, outside -> TY_I64!
+        if v < i64(-2147483648) || v > i64(4294967295) { return TY_I64; }
+        return TY_I32;
+    }
+    if k == ND_VAR {
+        let t: i32 = egl_find_ty(nd_a[nd]);
+        if t >= 0 { return eg_deref_ty(t); }
+        return TY_FIX16; // fail-closed opaque sentinel if symbol not in scope!
+    }
+    if k == ND_NEG { return eg_infer_ty(nd_a[nd]); }
+    if k == ND_BIN {
+        let op: i32 = nd_a[nd];
+        if op >= BIN_EQ && op <= BIN_LOGOR { return TY_I32; }
+        let tl: i32 = eg_infer_ty(nd_b[nd]);
+        let tr: i32 = eg_infer_ty(nd_c[nd]);
+        if op == BIN_SHL || op == BIN_SHRS || op == BIN_SHRU { return tl; }
+        if tl == TY_I64 || tr == TY_I64 { return TY_I64; }
+        if ty_is_fixed(tl) != 0 { return tl; }
+        if ty_is_fixed(tr) != 0 { return tr; }
+        return TY_I32;
+    }
+    if k == ND_CALL {
+        let bi: i32 = find_builtin(nd_a[nd]);
+        if bi >= 0 {
+            let rt: i32 = bi_ret[bi];
+            if rt >= 0 { return rt; }
+            if rt == -2 && nd_d[nd] >= 1 { return eg_infer_ty(list_buf[nd_c[nd]]); }
+            if rt == -3 && nd_d[nd] >= 2 {
+                let t0: i32 = eg_infer_ty(list_buf[nd_c[nd]]);
+                let t1: i32 = eg_infer_ty(list_buf[nd_c[nd] + 1]);
+                if t0 == TY_I64 || t1 == TY_I64 { return TY_I64; }
+                if ty_is_fixed(t0) != 0 { return t0; }
+                if ty_is_fixed(t1) != 0 { return t1; }
+                return t0;
+            }
+            if rt == -4 && nd_d[nd] >= 3 {
+                let t1: i32 = eg_infer_ty(list_buf[nd_c[nd] + 1]);
+                let t2: i32 = eg_infer_ty(list_buf[nd_c[nd] + 2]);
+                if t1 == TY_I64 || t2 == TY_I64 { return TY_I64; }
+                if ty_is_fixed(t1) != 0 { return t1; }
+                if ty_is_fixed(t2) != 0 { return t2; }
+                return t1;
+            }
+        }
+        let cfi: i32 = find_fn(nd_a[nd]);
+        if cfi >= 0 { return fn_ret_ty[cfi]; }
+    }
+    if k == ND_INDEX {
+        let mut cur: i32 = nd;
+        while nd_kind[cur] == ND_INDEX { cur = nd_a[cur]; }
+        let sbi: i32 = resolve_soa_field_buf(cur);
+        if sbi >= 0 {
+            let et: i32 = buf_elem_ty[sbi];
+            if et == TY_U8 || et == TY_U16 { return TY_I32; }
+            return et;
+        }
+        if nd_kind[cur] == ND_VAR {
+            let lt: i32 = egl_find_local_ty(nd_a[cur]);
+            if lt >= 0 {
+                if ty_mod(lt) == 3 || ty_mod(lt) == 4 {
+                    let et: i32 = ty_base(lt);
+                    if et == TY_U8 || et == TY_U16 { return TY_I32; }
+                    return et;
+                }
+                return TY_FIX16; // fail-closed on unexpected local base
+            }
+            let bi: i32 = find_buf(nd_a[cur]);
+            if bi >= 0 {
+                let et: i32 = buf_elem_ty[bi];
+                if et == TY_U8 || et == TY_U16 { return TY_I32; }
+                return et;
+            }
+        }
+        return TY_FIX16;
+    }
+    if k == ND_FIELD {
+        let sbi: i32 = resolve_soa_field_buf(nd);
+        if sbi >= 0 {
+            let et: i32 = buf_elem_ty[sbi];
+            if et == TY_U8 || et == TY_U16 { return TY_I32; }
+            return et;
+        }
+        let bt: i32 = eg_deref_ty(eg_infer_ty(nd_a[nd]));
+        let bb: i32 = ty_base(bt);
+        if bb >= TY_STRUCT_BASE && bb < TY_ENUM_BASE {
+            let sfi: i32 = find_struct_field(bb - TY_STRUCT_BASE, nd_b[nd]);
+            if sfi >= 0 {
+                let ft: i32 = sf_ty[sfi];
+                if ft == TY_U8 || ft == TY_U16 { return TY_I32; }
+                return ft;
+            }
+        }
+        return TY_FIX16;
+    }
+    if k == ND_IF_EXPR {
+        let tb: i32 = eg_infer_ty(nd_b[nd]);
+        let eb: i32 = eg_infer_ty(nd_c[nd]);
+        if tb == TY_I64 || eb == TY_I64 { return TY_I64; }
+        if ty_is_fixed(tb) != 0 { return tb; }
+        if ty_is_fixed(eb) != 0 { return eb; }
+        if tb != TY_VOID { return tb; }
+        return eb;
+    }
+    if k == ND_MATCH {
+        let na: i32 = nd_d[nd];
+        let mut res_t: i32 = TY_VOID;
+        let mut ai: i32 = 0;
+        while ai < na {
+            let arm: i32 = list_buf[nd_c[nd] + ai];
+            let sl: i32 = egl_cnt[0];
+            let bst: i32 = nd_c[arm]; let bn: i32 = nd_d[arm] >>> 20;
+            let ei: i32 = if nd_a[arm] >= 0 { find_enum(nd_a[arm]) } else { -1 };
+            let vi: i32 = if ei >= 0 { find_enum_var(ei, nd_b[arm]) } else { -1 };
+            let ef_st: i32 = if vi >= 0 { ev_fstart[en_vstart[ei] + vi] } else { -1 };
+            let ef_n: i32 = if vi >= 0 { ev_flen[en_vstart[ei] + vi] } else { 0 };
+            let mut b: i32 = 0;
+            while b < bn {
+                let bty: i32 = if ef_st >= 0 && b < ef_n { ef_ty[ef_st + b] } else { TY_FIX16 };
+                egl_push(list_buf[bst + b], bty);
+                b = b + 1;
+            }
+            let rt: i32 = eg_infer_ty(nd_d[arm] & BODY_MASK);
+            egl_cnt[0] = sl;
+            if rt == TY_I64 { res_t = TY_I64; }
+            else if ty_is_fixed(rt) != 0 && res_t != TY_I64 { res_t = rt; }
+            else if rt != TY_VOID && res_t == TY_VOID { res_t = rt; }
+            ai = ai + 1;
+        }
+        return if res_t != TY_VOID { res_t } else { TY_FIX16 };
+    }
+    if k == ND_BLOCK {
+        let tail: i32 = nd_a[nd];
+        if tail >= 0 {
+            let sl: i32 = egl_cnt[0];
+            let st: i32 = nd_c[nd];
+            let n: i32 = nd_d[nd];
+            let mut i: i32 = 0;
+            while i < n {
+                let s: i32 = list_buf[st + i];
+                if nd_kind[s] == ND_LET && nd_a[s] >= 0 {
+                    let lty: i32 = if nd_b[s] >= 0 { nd_b[s] } else { eg_infer_ty(nd_c[s]) };
+                    egl_push(nd_a[s], lty);
+                }
+                i = i + 1;
+            }
+            let rt: i32 = eg_infer_ty(tail);
+            egl_cnt[0] = sl;
+            return rt;
+        }
+        return TY_VOID;
+    }
+    TY_FIX16 // fail-closed opaque sentinel for unknown node kinds!
+}
+
+fn eg_reset() {
+    eg_st[0] = 0;
+    let g: i32 = eg_st[1] + 1;
+    if g <= 0 || g > 1000000000 {
+        let mut i: i32 = 0;
+        while i < EG_HT_CAP { eg_ht_gen[i] = 0; i = i + 1; }
+        eg_st[1] = 1;
+    } else {
+        eg_st[1] = g;
+    }
+}
+
+fn eg_find(x_in: i32) -> i32 {
+    let mut x: i32 = x_in;
+    while eg_uf[x] != x {
+        eg_uf[x] = eg_uf[eg_uf[x]];
+        x = eg_uf[x];
+    }
+    x
+}
+
+fn eg_is_comm(op: i32) -> i32 {
+    op == EG_ADD || op == EG_MUL || op == EG_AND || op == EG_OR || op == EG_XOR
+        || op == EG_MIN || op == EG_MAX || op == EG_VADD || op == EG_VMUL || op == EG_VXOR
+}
+
+fn eg_hash(op: i32, ty: i32, c0: i32, c1: i32, c2: i32, val: i64) -> i32 {
+    let mut h: i32 = (op * 2654435761) ^ (ty * 40503);
+    h = (h ^ c0) * 16777619;
+    h = (h ^ c1) * 16777619;
+    h = (h ^ c2) * 16777619;
+    h = (h ^ i32(val)) * 16777619;
+    h = (h ^ i32(val >>> i64(32))) * 16777619;
+    h & EG_HT_MASK
+}
+
+fn eg_add(op: i32, ty: i32, c0_in: i32, c1_in: i32, c2_in: i32, val_in: i64) -> i32 {
+    let mut c0: i32 = c0_in;
+    let mut c1: i32 = c1_in;
+    let mut c2: i32 = c2_in;
+    let val: i64 = if op == EG_CONST && ty == EGT_I32 { i64(i32(val_in)) } else { val_in };
+
+    if op != EG_CONST && op != EG_OPAQUE && op != EG_VAR {
+        // Strict negative-child rejection (prevents OOB eg_uf[-1] on arena/probe exhaustion!)
+        if c0 < 0 { return -1; }
+        c0 = eg_find(c0);
+        let is_unary: i32 = op == EG_NEG || op == EG_VSPLAT || op == EG_VFWHT8;
+        let has_imm_c1: i32 = op == EG_VEXT || op == EG_VSHL16;
+        if is_unary == 0 && has_imm_c1 == 0 {
+            if c1 < 0 { return -1; }
+            c1 = eg_find(c1);
+        }
+        if op == EG_CLAMP || op == EG_SELECT {
+            if c2 < 0 { return -1; }
+            c2 = eg_find(c2);
+        }
+        if eg_is_comm(op) != 0 && c0 > c1 {
+            let t: i32 = c0; c0 = c1; c1 = t;
+        }
+    }
+
+    let gen: i32 = eg_st[1];
+    let mut slot: i32 = eg_hash(op, ty, c0, c1, c2, val);
+    let mut probes: i32 = 0;
+    while probes < 64 {
+        if eg_ht_gen[slot] != gen {
+            let id: i32 = eg_st[0];
+            if id >= EG_CAP { return -1; }
+            eg_op[id] = op;
+            eg_ty[id] = ty;
+            eg_c0[id] = c0;
+            eg_c1[id] = c1;
+            eg_c2[id] = c2;
+            eg_val[id] = val;
+            eg_uf[id] = id;
+            eg_head[id] = id;
+            eg_next[id] = -1;
+            eg_ht_gen[slot] = gen;
+            eg_ht_key[slot] = id;
+            eg_st[0] = id + 1;
+            return id;
+        }
+        let eid: i32 = eg_ht_key[slot];
+        if eg_op[eid] == op && eg_ty[eid] == ty && eg_c0[eid] == c0 && eg_c1[eid] == c1
+            && eg_c2[eid] == c2 && eg_val[eid] == val
+        {
+            return eg_find(eid);
+        }
+        slot = (slot + 1) & EG_HT_MASK;
+        probes = probes + 1;
+    }
+    -1
+}
+
+fn eg_union(a: i32, b: i32) {
+    if a < 0 || b < 0 { return; }
+    let ra: i32 = eg_find(a);
+    let rb: i32 = eg_find(b);
+    if ra == rb { return; }
+    // Type safety invariant: NEVER merge e-classes of differing widths/types!
+    if eg_ty[ra] != eg_ty[rb] { return; }
+    eg_uf[rb] = ra;
+    let mut tail: i32 = eg_head[rb];
+    if tail >= 0 {
+        while eg_next[tail] >= 0 { tail = eg_next[tail]; }
+        eg_next[tail] = eg_head[ra];
+        eg_head[ra] = eg_head[rb];
+        eg_head[rb] = -1;
+    }
+    eg_st[2] = 1;
+}
+
+fn eg_class_const(c: i32) -> i32 {
+    if c < 0 { return -1; }
+    let r: i32 = eg_find(c);
+    let mut p: i32 = eg_head[r];
+    let mut guard: i32 = 0;
+    while p >= 0 && guard < 64 {
+        if eg_op[p] == EG_CONST { return p; }
+        p = eg_next[p];
+        guard = guard + 1;
+    }
+    -1
+}
+
+// Lift an AST expression into the flat e-graph respecting expected type `exp_ty`!
+fn eg_lift(nd: i32, exp_ty: i32) -> i32 {
+    if nd < 0 || eg_st[0] >= EG_CAP - 16 { return -1; }
+    let k: i32 = nd_kind[nd];
+    let inf_t: i32 = eg_infer_ty(nd);
+    let eff_t: i32 = if exp_ty == TY_I64 && (inf_t == TY_I32 || inf_t == TY_I64) { TY_I64 } else { inf_t };
+    let ety: i32 = if eff_t == TY_I64 { EGT_I64 } else if eff_t == TY_V128 { EGT_V128 } else { EGT_I32 };
+
+    // Keep fixed-point (`fix16`/`q15`/`q12`) expressions opaque so fixed-point mul semantics stay exact!
+    if ty_is_fixed(inf_t) != 0 || ty_is_fixed(exp_ty) != 0 {
+        return eg_add(EG_OPAQUE, EGT_I32, nd, 0, 0, i64(0));
+    }
+
+    if k == ND_INT {
+        let v: i64 = nd_i64[nd];
+        if ety == EGT_I32 && (v < i64(-2147483648) || v > i64(2147483647)) {
+            if exp_ty == TY_I32 {
+                return eg_add(EG_CONST, EGT_I32, 0, 0, 0, i64(i32(v)));
+            }
+            return eg_add(EG_OPAQUE, EGT_I32, nd, 0, 0, i64(0));
+        }
+        return eg_add(EG_CONST, ety, 0, 0, 0, v);
+    }
+    if k == ND_VAR {
+        // Check local-only shadowing BEFORE resolving global `const`!
+        if egl_find_local_ty(nd_a[nd]) < 0 {
+            let ci: i32 = find_const(nd_a[nd]);
+            if ci >= 0 && cst_evaled[ci] == 2 && (cst_ty[ci] == TY_I32 || cst_ty[ci] == TY_I64) {
+                let cty: i32 = if cst_ty[ci] == TY_I64 { EGT_I64 } else { EGT_I32 };
+                if cty == ety {
+                    return eg_add(EG_CONST, cty, 0, 0, 0, cst_val[ci]);
+                }
+            }
+        }
+        let v_ety: i32 = if inf_t == TY_I64 { EGT_I64 } else if inf_t == TY_V128 { EGT_V128 } else { EGT_I32 };
+        if inf_t != eff_t { return eg_add(EG_VAR, v_ety, nd_a[nd], 0, 0, i64(0)); }
+        return eg_add(EG_VAR, ety, nd_a[nd], 0, 0, i64(0));
+    }
+    if k == ND_NEG {
+        // Keep `-(ND_INT > 2^31-1)` in i64 width!
+        let a: i32 = eg_lift(nd_a[nd], eff_t);
+        if a >= 0 && eg_ty[eg_find(a)] == ety { return eg_add(EG_NEG, ety, a, -1, -1, i64(0)); }
+        return eg_add(EG_OPAQUE, ety, nd, 0, 0, i64(0));
+    }
+    if k == ND_BIN {
+        let op: i32 = nd_a[nd];
+        let mut eop: i32 = 0;
+        if op == BIN_ADD { eop = EG_ADD; }
+        else if op == BIN_SUB { eop = EG_SUB; }
+        else if op == BIN_MUL { eop = EG_MUL; }
+        else if op == BIN_AND { eop = EG_AND; }
+        else if op == BIN_OR { eop = EG_OR; }
+        else if op == BIN_XOR { eop = EG_XOR; }
+        else if op == BIN_SHL { eop = EG_SHL; }
+        else if op == BIN_SHRS { eop = EG_SHRS; }
+        else if op == BIN_SHRU { eop = EG_SHRU; }
+        if eop != 0 {
+            let tl: i32 = eg_infer_ty(nd_b[nd]);
+            let tr: i32 = eg_infer_ty(nd_c[nd]);
+            if ty_is_fixed(tl) == 0 && ty_is_fixed(tr) == 0 {
+                // Only lift uniform-width scalar ops (mixed i32/i64 stay opaque unless literal matches eff_t!)
+                let l_ok: i32 = if ety == EGT_I64 { tl == TY_I64 || nd_kind[nd_b[nd]] == ND_INT } else { tl == TY_I32 || tl == TY_U8 || tl == TY_U16 };
+                let r_ok: i32 = if ety == EGT_I64 { tr == TY_I64 || nd_kind[nd_c[nd]] == ND_INT } else { tr == TY_I32 || tr == TY_U8 || tr == TY_U16 };
+                if l_ok != 0 && r_ok != 0 {
+                    let a: i32 = eg_lift(nd_b[nd], eff_t);
+                    let b: i32 = eg_lift(nd_c[nd], eff_t);
+                    if a >= 0 && b >= 0 && eg_ty[eg_find(a)] == ety && eg_ty[eg_find(b)] == ety {
+                        return eg_add(eop, ety, a, b, -1, i64(0));
+                    }
+                }
+            }
+        }
+        return eg_add(EG_OPAQUE, ety, nd, 0, 0, i64(0));
+    }
+    if k == ND_CALL {
+        let bi: i32 = find_builtin(nd_a[nd]);
+        if bi >= 0 {
+            let bk: i32 = bi_kind[bi];
+            let st: i32 = nd_c[nd]; let n: i32 = nd_d[nd];
+            if (bk == BIK_MIN || bk == BIK_MAX) && n == 2 && ety != EGT_V128 {
+                let a0: i32 = list_buf[st]; let a1: i32 = list_buf[st + 1];
+                let ok64: i32 = if ety == EGT_I64 {
+                    (eg_infer_ty(a0) == TY_I64 || nd_kind[a0] == ND_INT) & (eg_infer_ty(a1) == TY_I64 || nd_kind[a1] == ND_INT)
+                } else { 1 };
+                if ok64 != 0 {
+                    let a: i32 = eg_lift(a0, eff_t);
+                    let b: i32 = eg_lift(a1, eff_t);
+                    if a >= 0 && b >= 0 && eg_ty[eg_find(a)] == ety && eg_ty[eg_find(b)] == ety {
+                        return eg_add(if bk == BIK_MIN { EG_MIN } else { EG_MAX }, ety, a, b, -1, i64(0));
+                    }
+                }
+            }
+            if bk == BIK_CLAMP && n == 3 && ety == EGT_I32 {
+                let a: i32 = eg_lift(list_buf[st], TY_I32);
+                let b: i32 = eg_lift(list_buf[st + 1], TY_I32);
+                let c: i32 = eg_lift(list_buf[st + 2], TY_I32);
+                if a >= 0 && b >= 0 && c >= 0
+                    && eg_ty[eg_find(a)] == EGT_I32 && eg_ty[eg_find(b)] == EGT_I32 && eg_ty[eg_find(c)] == EGT_I32
+                { return eg_add(EG_CLAMP, EGT_I32, a, b, c, i64(0)); }
+            }
+            if bk == BIK_SELECT && n == 3 && ety != EGT_V128 {
+                let a1: i32 = list_buf[st + 1]; let a2: i32 = list_buf[st + 2];
+                let ok64: i32 = if ety == EGT_I64 {
+                    (eg_infer_ty(a1) == TY_I64 || nd_kind[a1] == ND_INT) & (eg_infer_ty(a2) == TY_I64 || nd_kind[a2] == ND_INT)
+                } else { 1 };
+                if ok64 != 0 {
+                    let c: i32 = eg_lift(list_buf[st], TY_I32);
+                    let a: i32 = eg_lift(a1, eff_t);
+                    let b: i32 = eg_lift(a2, eff_t);
+                    if c >= 0 && a >= 0 && b >= 0
+                        && eg_ty[eg_find(c)] == EGT_I32 && eg_ty[eg_find(a)] == ety && eg_ty[eg_find(b)] == ety
+                    { return eg_add(EG_SELECT, ety, c, a, b, i64(0)); }
+                }
+            }
+            if bk == BIK_FWHT8 && bi_op1[bi] == 0 && n == 1 {
+                let a: i32 = eg_lift(list_buf[st], TY_V128);
+                if a >= 0 && eg_ty[eg_find(a)] == EGT_V128 { return eg_add(EG_VFWHT8, EGT_V128, a, -1, -1, i64(0)); }
+            }
+            if bk == BIK_SIMD {
+                let sub: i32 = bi_op1[bi];
+                if sub == 17 && n == 1 { // i32x4_splat — keep fixed-point opaque so i32x4_mul never turns into fix16 mul!
+                    let at: i32 = eg_infer_ty(list_buf[st]);
+                    if ty_is_fixed(at) == 0 && at != TY_I64 {
+                        let a: i32 = eg_lift(list_buf[st], TY_I32);
+                        if a >= 0 && eg_ty[eg_find(a)] == EGT_I32 { return eg_add(EG_VSPLAT, EGT_V128, a, -1, -1, i64(0)); }
+                    }
+                }
+                if (sub == 174 || sub == 177 || sub == 181 || sub == 81) && n == 2 {
+                    let a: i32 = eg_lift(list_buf[st], TY_V128);
+                    let b: i32 = eg_lift(list_buf[st + 1], TY_V128);
+                    if a >= 0 && b >= 0 && eg_ty[eg_find(a)] == EGT_V128 && eg_ty[eg_find(b)] == EGT_V128 {
+                        let eop: i32 = if sub == 174 { EG_VADD } else if sub == 177 { EG_VSUB } else if sub == 181 { EG_VMUL } else { EG_VXOR };
+                        return eg_add(eop, EGT_V128, a, b, -1, i64(0));
+                    }
+                }
+            }
+            if bk == BIK_SIMD_LANE && bi_op1[bi] == 27 && n == 2 { // i32x4_extract (strict lane 0..3 check!)
+                let ln_nd: i32 = list_buf[st + 1];
+                if nd_kind[ln_nd] == ND_INT && nd_i64[ln_nd] >= i64(0) && nd_i64[ln_nd] < i64(4) {
+                    let v: i32 = eg_lift(list_buf[st], TY_V128);
+                    if v >= 0 && eg_ty[eg_find(v)] == EGT_V128 {
+                        return eg_add(EG_VEXT, EGT_I32, v, i32(nd_i64[ln_nd]), -1, i64(0));
+                    }
+                }
+            }
+        }
+    }
+    eg_add(EG_OPAQUE, ety, nd, 0, 0, i64(0))
+}
+
+fn eg_try_pow2_log(v: i64, is64: i32) -> i32 {
+    if v <= i64(1) { return -1; }
+    if (v & (v - i64(1))) != i64(0) { return -1; }
+    let lim: i32 = if is64 != 0 { 62 } else { 30 };
+    let mut k: i32 = 1;
+    while k <= lim {
+        if (i64(1) << i64(k)) == v { return k; }
+        k = k + 1;
+    }
+    -1
+}
+
+fn eg_saturate_round() {
+    let snap_n: i32 = eg_st[0];
+    let mut id: i32 = 0;
+    while id < snap_n && eg_st[0] < EG_CAP - 16 {
+        let op: i32 = eg_op[id];
+        let ty: i32 = eg_ty[id];
+        let is64: i32 = ty == EGT_I64;
+        let max_sh: i64 = if is64 != 0 { i64(64) } else { i64(32) };
+
+        if op == EG_NEG {
+            let a: i32 = eg_find(eg_c0[id]);
+            let ca: i32 = eg_class_const(a);
+            if ca >= 0 {
+                let nv: i64 = if is64 != 0 { i64(0) - eg_val[ca] } else { i64(0 - i32(eg_val[ca])) };
+                eg_union(id, eg_add(EG_CONST, ty, 0, 0, 0, nv));
+            }
+            let mut p: i32 = eg_head[a]; let mut g: i32 = 0;
+            while p >= 0 && g < 32 && eg_st[0] < EG_CAP - 16 {
+                if eg_op[p] == EG_NEG { eg_union(id, eg_c0[p]); }
+                if eg_op[p] == EG_SUB { eg_union(id, eg_add(EG_SUB, ty, eg_c1[p], eg_c0[p], -1, i64(0))); }
+                p = eg_next[p]; g = g + 1;
+            }
+        } else if op >= EG_ADD && op <= EG_SHRU {
+            let a: i32 = eg_find(eg_c0[id]);
+            let b: i32 = eg_find(eg_c1[id]);
+            let ca: i32 = eg_class_const(a);
+            let cb: i32 = eg_class_const(b);
+
+            if ca >= 0 && cb >= 0 {
+                let va: i64 = eg_val[ca]; let vb: i64 = eg_val[cb];
+                let mut ok_c: i32 = 1;
+                let mut rv: i64 = i64(0);
+                if is64 != 0 {
+                    if op == EG_ADD { rv = va + vb; }
+                    else if op == EG_SUB { rv = va - vb; }
+                    else if op == EG_MUL { rv = va * vb; }
+                    else if op == EG_AND { rv = va & vb; }
+                    else if op == EG_OR { rv = va | vb; }
+                    else if op == EG_XOR { rv = va ^ vb; }
+                    else if vb >= i64(0) && vb < i64(64) {
+                        if op == EG_SHL { rv = va << vb; }
+                        else if op == EG_SHRS { rv = va >> vb; }
+                        else { rv = va >>> vb; }
+                    } else { ok_c = 0; }
+                } else {
+                    let a32: i32 = i32(va); let b32: i32 = i32(vb);
+                    if op == EG_ADD { rv = i64(a32 + b32); }
+                    else if op == EG_SUB { rv = i64(a32 - b32); }
+                    else if op == EG_MUL { rv = i64(a32 * b32); }
+                    else if op == EG_AND { rv = i64(a32 & b32); }
+                    else if op == EG_OR { rv = i64(a32 | b32); }
+                    else if op == EG_XOR { rv = i64(a32 ^ b32); }
+                    else if vb >= i64(0) && vb < i64(32) {
+                        if op == EG_SHL { rv = i64(a32 << b32); }
+                        else if op == EG_SHRS { rv = i64(a32 >> b32); }
+                        else { rv = i64(a32 >>> b32); }
+                    } else { ok_c = 0; }
+                }
+                if ok_c != 0 { eg_union(id, eg_add(EG_CONST, ty, 0, 0, 0, rv)); }
+            }
+
+            if op == EG_ADD {
+                if ca >= 0 && eg_val[ca] == i64(0) { eg_union(id, b); }
+                if cb >= 0 && eg_val[cb] == i64(0) { eg_union(id, a); }
+                if a == b { eg_union(id, eg_add(EG_SHL, ty, a, eg_add(EG_CONST, ty, 0, 0, 0, i64(1)), -1, i64(0))); }
+                let mut p: i32 = eg_head[a]; let mut g: i32 = 0;
+                while p >= 0 && g < 32 && eg_st[0] < EG_CAP - 16 {
+                    if eg_op[p] == EG_NEG && eg_find(eg_c0[p]) == b { eg_union(id, eg_add(EG_CONST, ty, 0, 0, 0, i64(0))); }
+                    if cb >= 0 && eg_op[p] == EG_ADD {
+                        let pc0: i32 = eg_class_const(eg_c0[p]);
+                        let pc1: i32 = eg_class_const(eg_c1[p]);
+                        if pc0 >= 0 { eg_union(id, eg_add(EG_ADD, ty, eg_c1[p], eg_add(EG_CONST, ty, 0, 0, 0, eg_val[pc0] + eg_val[cb]), -1, i64(0))); }
+                        else if pc1 >= 0 { eg_union(id, eg_add(EG_ADD, ty, eg_c0[p], eg_add(EG_CONST, ty, 0, 0, 0, eg_val[pc1] + eg_val[cb]), -1, i64(0))); }
+                    }
+                    if eg_op[p] == EG_ADD && eg_st[0] < EG_CAP - 32 {
+                        let px: i32 = eg_find(eg_c0[p]); let py: i32 = eg_find(eg_c1[p]);
+                        let mut q: i32 = eg_head[px]; let mut gq: i32 = 0;
+                        while q >= 0 && gq < 8 && eg_st[0] < EG_CAP - 16 {
+                            if eg_op[q] == EG_ADD {
+                                let rhs: i32 = eg_add(EG_ADD, ty, py, b, -1, i64(0));
+                                eg_union(id, eg_add(EG_ADD, ty, px, rhs, -1, i64(0)));
+                                break;
+                            }
+                            q = eg_next[q]; gq = gq + 1;
+                        }
+                    }
+                    if eg_op[p] == EG_MUL {
+                        let ma: i32 = eg_find(eg_c0[p]); let mb: i32 = eg_find(eg_c1[p]);
+                        if ma == b {
+                            eg_union(id, eg_add(EG_MUL, ty, ma, eg_add(EG_ADD, ty, mb, eg_add(EG_CONST, ty, 0, 0, 0, i64(1)), -1, i64(0)), -1, i64(0)));
+                        } else if mb == b {
+                            eg_union(id, eg_add(EG_MUL, ty, mb, eg_add(EG_ADD, ty, ma, eg_add(EG_CONST, ty, 0, 0, 0, i64(1)), -1, i64(0)), -1, i64(0)));
+                        }
+                        let mut q: i32 = eg_head[b]; let mut gq: i32 = 0;
+                        while q >= 0 && gq < 16 && eg_st[0] < EG_CAP - 16 {
+                            if eg_op[q] == EG_MUL {
+                                let na: i32 = eg_find(eg_c0[q]); let nb: i32 = eg_find(eg_c1[q]);
+                                if ma == na { eg_union(id, eg_add(EG_MUL, ty, ma, eg_add(EG_ADD, ty, mb, nb, -1, i64(0)), -1, i64(0))); }
+                                else if ma == nb { eg_union(id, eg_add(EG_MUL, ty, ma, eg_add(EG_ADD, ty, mb, na, -1, i64(0)), -1, i64(0))); }
+                                else if mb == na { eg_union(id, eg_add(EG_MUL, ty, mb, eg_add(EG_ADD, ty, ma, nb, -1, i64(0)), -1, i64(0))); }
+                                else if mb == nb { eg_union(id, eg_add(EG_MUL, ty, mb, eg_add(EG_ADD, ty, ma, na, -1, i64(0)), -1, i64(0))); }
+                            }
+                            q = eg_next[q]; gq = gq + 1;
+                        }
+                    }
+                    p = eg_next[p]; g = g + 1;
+                }
+                let mut q2: i32 = eg_head[b]; let mut gq2: i32 = 0;
+                while q2 >= 0 && gq2 < 24 && eg_st[0] < EG_CAP - 16 {
+                    if eg_op[q2] == EG_NEG && eg_find(eg_c0[q2]) == a {
+                        eg_union(id, eg_add(EG_CONST, ty, 0, 0, 0, i64(0)));
+                    }
+                    if eg_op[q2] == EG_MUL {
+                        let na: i32 = eg_find(eg_c0[q2]); let nb: i32 = eg_find(eg_c1[q2]);
+                        if na == a {
+                            eg_union(id, eg_add(EG_MUL, ty, na, eg_add(EG_ADD, ty, nb, eg_add(EG_CONST, ty, 0, 0, 0, i64(1)), -1, i64(0)), -1, i64(0)));
+                        } else if nb == a {
+                            eg_union(id, eg_add(EG_MUL, ty, nb, eg_add(EG_ADD, ty, na, eg_add(EG_CONST, ty, 0, 0, 0, i64(1)), -1, i64(0)), -1, i64(0)));
+                        }
+                    }
+                    if ca >= 0 && eg_op[q2] == EG_ADD {
+                        let qc0: i32 = eg_class_const(eg_c0[q2]);
+                        let qc1: i32 = eg_class_const(eg_c1[q2]);
+                        if qc0 >= 0 { eg_union(id, eg_add(EG_ADD, ty, eg_c1[q2], eg_add(EG_CONST, ty, 0, 0, 0, eg_val[qc0] + eg_val[ca]), -1, i64(0))); }
+                        else if qc1 >= 0 { eg_union(id, eg_add(EG_ADD, ty, eg_c0[q2], eg_add(EG_CONST, ty, 0, 0, 0, eg_val[qc1] + eg_val[ca]), -1, i64(0))); }
+                    }
+                    q2 = eg_next[q2]; gq2 = gq2 + 1;
+                }
+            } else if op == EG_SUB {
+                if cb >= 0 && eg_val[cb] == i64(0) { eg_union(id, a); }
+                if a == b { eg_union(id, eg_add(EG_CONST, ty, 0, 0, 0, i64(0))); }
+                if ca >= 0 && eg_val[ca] == i64(0) { eg_union(id, eg_add(EG_NEG, ty, b, -1, -1, i64(0))); }
+                let mut p: i32 = eg_head[a]; let mut g: i32 = 0;
+                while p >= 0 && g < 24 && eg_st[0] < EG_CAP - 16 {
+                    if eg_op[p] == EG_ADD {
+                        if eg_find(eg_c0[p]) == b { eg_union(id, eg_c1[p]); }
+                        if eg_find(eg_c1[p]) == b { eg_union(id, eg_c0[p]); }
+                    }
+                    if eg_op[p] == EG_MUL {
+                        let ma: i32 = eg_find(eg_c0[p]); let mb: i32 = eg_find(eg_c1[p]);
+                        let mut q: i32 = eg_head[b]; let mut gq: i32 = 0;
+                        while q >= 0 && gq < 16 && eg_st[0] < EG_CAP - 16 {
+                            if eg_op[q] == EG_MUL {
+                                let na: i32 = eg_find(eg_c0[q]); let nb: i32 = eg_find(eg_c1[q]);
+                                if ma == na { eg_union(id, eg_add(EG_MUL, ty, ma, eg_add(EG_SUB, ty, mb, nb, -1, i64(0)), -1, i64(0))); }
+                                else if ma == nb { eg_union(id, eg_add(EG_MUL, ty, ma, eg_add(EG_SUB, ty, mb, na, -1, i64(0)), -1, i64(0))); }
+                                else if mb == na { eg_union(id, eg_add(EG_MUL, ty, mb, eg_add(EG_SUB, ty, ma, nb, -1, i64(0)), -1, i64(0))); }
+                                else if mb == nb { eg_union(id, eg_add(EG_MUL, ty, mb, eg_add(EG_SUB, ty, ma, na, -1, i64(0)), -1, i64(0))); }
+                            }
+                            q = eg_next[q]; gq = gq + 1;
+                        }
+                    }
+                    p = eg_next[p]; g = g + 1;
+                }
+                let mut qb: i32 = eg_head[b]; let mut gb: i32 = 0;
+                while qb >= 0 && gb < 16 && eg_st[0] < EG_CAP - 16 {
+                    if eg_op[qb] == EG_NEG { eg_union(id, eg_add(EG_ADD, ty, a, eg_c0[qb], -1, i64(0))); }
+                    qb = eg_next[qb]; gb = gb + 1;
+                }
+            } else if op == EG_MUL {
+                if (ca >= 0 && eg_val[ca] == i64(0)) || (cb >= 0 && eg_val[cb] == i64(0)) {
+                    eg_union(id, eg_add(EG_CONST, ty, 0, 0, 0, i64(0)));
+                }
+                if ca >= 0 && eg_val[ca] == i64(1) { eg_union(id, b); }
+                if cb >= 0 && eg_val[cb] == i64(1) { eg_union(id, a); }
+                if ca >= 0 && eg_val[ca] == i64(-1) { eg_union(id, eg_add(EG_NEG, ty, b, -1, -1, i64(0))); }
+                if cb >= 0 && eg_val[cb] == i64(-1) { eg_union(id, eg_add(EG_NEG, ty, a, -1, -1, i64(0))); }
+                if ca >= 0 {
+                    let sh: i32 = eg_try_pow2_log(eg_val[ca], is64);
+                    if sh > 0 { eg_union(id, eg_add(EG_SHL, ty, b, eg_add(EG_CONST, ty, 0, 0, 0, i64(sh)), -1, i64(0))); }
+                    let mut q: i32 = eg_head[b]; let mut gq: i32 = 0;
+                    while q >= 0 && gq < 24 && eg_st[0] < EG_CAP - 16 {
+                        if eg_op[q] == EG_MUL {
+                            let qc0: i32 = eg_class_const(eg_c0[q]);
+                            let qc1: i32 = eg_class_const(eg_c1[q]);
+                            if qc0 >= 0 { eg_union(id, eg_add(EG_MUL, ty, eg_c1[q], eg_add(EG_CONST, ty, 0, 0, 0, eg_val[qc0] * eg_val[ca]), -1, i64(0))); }
+                            else if qc1 >= 0 { eg_union(id, eg_add(EG_MUL, ty, eg_c0[q], eg_add(EG_CONST, ty, 0, 0, 0, eg_val[qc1] * eg_val[ca]), -1, i64(0))); }
+                        }
+                        q = eg_next[q]; gq = gq + 1;
+                    }
+                }
+                if cb >= 0 {
+                    let sh: i32 = eg_try_pow2_log(eg_val[cb], is64);
+                    if sh > 0 { eg_union(id, eg_add(EG_SHL, ty, a, eg_add(EG_CONST, ty, 0, 0, 0, i64(sh)), -1, i64(0))); }
+                    let mut p: i32 = eg_head[a]; let mut g: i32 = 0;
+                    while p >= 0 && g < 24 && eg_st[0] < EG_CAP - 16 {
+                        if eg_op[p] == EG_MUL {
+                            let pc0: i32 = eg_class_const(eg_c0[p]);
+                            let pc1: i32 = eg_class_const(eg_c1[p]);
+                            if pc0 >= 0 { eg_union(id, eg_add(EG_MUL, ty, eg_c1[p], eg_add(EG_CONST, ty, 0, 0, 0, eg_val[pc0] * eg_val[cb]), -1, i64(0))); }
+                            else if pc1 >= 0 { eg_union(id, eg_add(EG_MUL, ty, eg_c0[p], eg_add(EG_CONST, ty, 0, 0, 0, eg_val[pc1] * eg_val[cb]), -1, i64(0))); }
+                        }
+                        p = eg_next[p]; g = g + 1;
+                    }
+                }
+            } else if op == EG_AND {
+                if (ca >= 0 && eg_val[ca] == i64(0)) || (cb >= 0 && eg_val[cb] == i64(0)) {
+                    eg_union(id, eg_add(EG_CONST, ty, 0, 0, 0, i64(0)));
+                }
+                if ca >= 0 && eg_val[ca] == i64(-1) { eg_union(id, b); }
+                if cb >= 0 && eg_val[cb] == i64(-1) { eg_union(id, a); }
+                if a == b { eg_union(id, a); }
+                let mut pa: i32 = eg_head[a]; let mut ga: i32 = 0;
+                while pa >= 0 && ga < 24 && eg_st[0] < EG_CAP - 16 {
+                    if eg_op[pa] == EG_OR && (eg_find(eg_c0[pa]) == b || eg_find(eg_c1[pa]) == b) { eg_union(id, b); }
+                    if cb >= 0 && eg_op[pa] == EG_AND {
+                        let pc0: i32 = eg_class_const(eg_c0[pa]);
+                        let pc1: i32 = eg_class_const(eg_c1[pa]);
+                        if pc0 >= 0 { eg_union(id, eg_add(EG_AND, ty, eg_c1[pa], eg_add(EG_CONST, ty, 0, 0, 0, eg_val[pc0] & eg_val[cb]), -1, i64(0))); }
+                        else if pc1 >= 0 { eg_union(id, eg_add(EG_AND, ty, eg_c0[pa], eg_add(EG_CONST, ty, 0, 0, 0, eg_val[pc1] & eg_val[cb]), -1, i64(0))); }
+                    }
+                    pa = eg_next[pa]; ga = ga + 1;
+                }
+                let mut qb: i32 = eg_head[b]; let mut gb: i32 = 0;
+                while qb >= 0 && gb < 24 && eg_st[0] < EG_CAP - 16 {
+                    if eg_op[qb] == EG_OR && (eg_find(eg_c0[qb]) == a || eg_find(eg_c1[qb]) == a) { eg_union(id, a); }
+                    if ca >= 0 && eg_op[qb] == EG_AND {
+                        let qc0: i32 = eg_class_const(eg_c0[qb]);
+                        let qc1: i32 = eg_class_const(eg_c1[qb]);
+                        if qc0 >= 0 { eg_union(id, eg_add(EG_AND, ty, eg_c1[qb], eg_add(EG_CONST, ty, 0, 0, 0, eg_val[qc0] & eg_val[ca]), -1, i64(0))); }
+                        else if qc1 >= 0 { eg_union(id, eg_add(EG_AND, ty, eg_c0[qb], eg_add(EG_CONST, ty, 0, 0, 0, eg_val[qc1] & eg_val[ca]), -1, i64(0))); }
+                    }
+                    qb = eg_next[qb]; gb = gb + 1;
+                }
+            } else if op == EG_OR {
+                if ca >= 0 && eg_val[ca] == i64(0) { eg_union(id, b); }
+                if cb >= 0 && eg_val[cb] == i64(0) { eg_union(id, a); }
+                if (ca >= 0 && eg_val[ca] == i64(-1)) || (cb >= 0 && eg_val[cb] == i64(-1)) {
+                    eg_union(id, eg_add(EG_CONST, ty, 0, 0, 0, i64(-1)));
+                }
+                if a == b { eg_union(id, a); }
+                let mut pa: i32 = eg_head[a]; let mut ga: i32 = 0;
+                while pa >= 0 && ga < 16 {
+                    if eg_op[pa] == EG_AND && (eg_find(eg_c0[pa]) == b || eg_find(eg_c1[pa]) == b) { eg_union(id, b); }
+                    pa = eg_next[pa]; ga = ga + 1;
+                }
+                let mut qb: i32 = eg_head[b]; let mut gb: i32 = 0;
+                while qb >= 0 && gb < 16 {
+                    if eg_op[qb] == EG_AND && (eg_find(eg_c0[qb]) == a || eg_find(eg_c1[qb]) == a) { eg_union(id, a); }
+                    qb = eg_next[qb]; gb = gb + 1;
+                }
+            } else if op == EG_XOR {
+                if ca >= 0 && eg_val[ca] == i64(0) { eg_union(id, b); }
+                if cb >= 0 && eg_val[cb] == i64(0) { eg_union(id, a); }
+                if a == b { eg_union(id, eg_add(EG_CONST, ty, 0, 0, 0, i64(0))); }
+                let mut p: i32 = eg_head[a]; let mut g: i32 = 0;
+                while p >= 0 && g < 24 && eg_st[0] < EG_CAP - 16 {
+                    if eg_op[p] == EG_XOR {
+                        if eg_find(eg_c0[p]) == b { eg_union(id, eg_c1[p]); }
+                        if eg_find(eg_c1[p]) == b { eg_union(id, eg_c0[p]); }
+                    }
+                    p = eg_next[p]; g = g + 1;
+                }
+                let mut qb: i32 = eg_head[b]; let mut gb: i32 = 0;
+                while qb >= 0 && gb < 24 && eg_st[0] < EG_CAP - 16 {
+                    if eg_op[qb] == EG_XOR {
+                        if eg_find(eg_c0[qb]) == a { eg_union(id, eg_c1[qb]); }
+                        if eg_find(eg_c1[qb]) == a { eg_union(id, eg_c0[qb]); }
+                    }
+                    qb = eg_next[qb]; gb = gb + 1;
+                }
+            } else if op == EG_SHL || op == EG_SHRS || op == EG_SHRU {
+                if cb >= 0 && eg_val[cb] == i64(0) { eg_union(id, a); }
+                if ca >= 0 && eg_val[ca] == i64(0) { eg_union(id, a); }
+                if cb >= 0 && eg_val[cb] >= i64(0) && eg_val[cb] < max_sh {
+                    let mut p: i32 = eg_head[a]; let mut g: i32 = 0;
+                    while p >= 0 && g < 24 && eg_st[0] < EG_CAP - 16 {
+                        if eg_op[p] == op {
+                            let pc1: i32 = eg_class_const(eg_c1[p]);
+                            // Guard BOTH `pc1 < max_sh` and `pc1 + cb < max_sh` (prevents i64 wrap overflow!)
+                            if pc1 >= 0 && eg_val[pc1] >= i64(0) && eg_val[pc1] < max_sh && eg_val[pc1] + eg_val[cb] < max_sh {
+                                eg_union(id, eg_add(op, ty, eg_c0[p], eg_add(EG_CONST, ty, 0, 0, 0, eg_val[pc1] + eg_val[cb]), -1, i64(0)));
+                            }
+                        }
+                        p = eg_next[p]; g = g + 1;
+                    }
+                }
+            }
+        } else if op == EG_MIN || op == EG_MAX {
+            let a: i32 = eg_find(eg_c0[id]); let b: i32 = eg_find(eg_c1[id]);
+            if a == b { eg_union(id, a); }
+            let ca: i32 = eg_class_const(a); let cb: i32 = eg_class_const(b);
+            if ca >= 0 && cb >= 0 {
+                let va: i64 = eg_val[ca]; let vb: i64 = eg_val[cb];
+                let rv: i64 = if op == EG_MIN { if va < vb { va } else { vb } } else { if va > vb { va } else { vb } };
+                eg_union(id, eg_add(EG_CONST, ty, 0, 0, 0, rv));
+            }
+            // Symmetric clamp fusion: matches `min(max(x, lo), hi)`, `min(hi, max(lo, x))`, `max(lo, min(hi, x))`, `max(min(x, hi), lo)`!
+            if ty == EGT_I32 {
+                if op == EG_MIN {
+                    let mut hi_c: i32 = -1; let mut other: i32 = -1;
+                    if cb >= 0 { hi_c = cb; other = a; } else if ca >= 0 { hi_c = ca; other = b; }
+                    if hi_c >= 0 {
+                        let mut p: i32 = eg_head[other]; let mut g: i32 = 0;
+                        while p >= 0 && g < 16 && eg_st[0] < EG_CAP - 16 {
+                            if eg_op[p] == EG_MAX {
+                                let ml: i32 = eg_class_const(eg_c0[p]);
+                                let mr: i32 = eg_class_const(eg_c1[p]);
+                                if ml >= 0 && eg_val[ml] <= eg_val[hi_c] { eg_union(id, eg_add(EG_CLAMP, EGT_I32, eg_c1[p], ml, hi_c, i64(0))); }
+                                else if mr >= 0 && eg_val[mr] <= eg_val[hi_c] { eg_union(id, eg_add(EG_CLAMP, EGT_I32, eg_c0[p], mr, hi_c, i64(0))); }
+                            }
+                            p = eg_next[p]; g = g + 1;
+                        }
+                    }
+                } else if op == EG_MAX {
+                    let mut lo_c: i32 = -1; let mut other: i32 = -1;
+                    if cb >= 0 { lo_c = cb; other = a; } else if ca >= 0 { lo_c = ca; other = b; }
+                    if lo_c >= 0 {
+                        let mut p: i32 = eg_head[other]; let mut g: i32 = 0;
+                        while p >= 0 && g < 16 && eg_st[0] < EG_CAP - 16 {
+                            if eg_op[p] == EG_MIN {
+                                let ml: i32 = eg_class_const(eg_c0[p]);
+                                let mr: i32 = eg_class_const(eg_c1[p]);
+                                if ml >= 0 && eg_val[lo_c] <= eg_val[ml] { eg_union(id, eg_add(EG_CLAMP, EGT_I32, eg_c1[p], lo_c, ml, i64(0))); }
+                                else if mr >= 0 && eg_val[lo_c] <= eg_val[mr] { eg_union(id, eg_add(EG_CLAMP, EGT_I32, eg_c0[p], lo_c, mr, i64(0))); }
+                            }
+                            p = eg_next[p]; g = g + 1;
+                        }
+                    }
+                }
+            }
+        } else if op == EG_SELECT {
+            let c: i32 = eg_find(eg_c0[id]); let a: i32 = eg_find(eg_c1[id]); let b: i32 = eg_find(eg_c2[id]);
+            if a == b { eg_union(id, a); }
+            let cc: i32 = eg_class_const(c);
+            if cc >= 0 {
+                if eg_val[cc] != i64(0) { eg_union(id, a); } else { eg_union(id, b); }
+            }
+        } else if op == EG_VADD || op == EG_VSUB || op == EG_VMUL {
+            let a: i32 = eg_find(eg_c0[id]); let b: i32 = eg_find(eg_c1[id]);
+            let mut p: i32 = eg_head[a]; let mut g: i32 = 0;
+            while p >= 0 && g < 12 && eg_st[0] < EG_CAP - 16 {
+                if eg_op[p] == EG_VSPLAT {
+                    let mut q: i32 = eg_head[b]; let mut gq: i32 = 0;
+                    while q >= 0 && gq < 12 && eg_st[0] < EG_CAP - 16 {
+                        if eg_op[q] == EG_VSPLAT {
+                            let sop: i32 = if op == EG_VADD { EG_ADD } else if op == EG_VSUB { EG_SUB } else { EG_MUL };
+                            let sc: i32 = eg_add(sop, EGT_I32, eg_c0[p], eg_c0[q], -1, i64(0));
+                            eg_union(id, eg_add(EG_VSPLAT, EGT_V128, sc, -1, -1, i64(0)));
+                        }
+                        q = eg_next[q]; gq = gq + 1;
+                    }
+                }
+                p = eg_next[p]; g = g + 1;
+            }
+        } else if op == EG_VXOR {
+            if eg_find(eg_c0[id]) == eg_find(eg_c1[id]) {
+                eg_union(id, eg_add(EG_VSPLAT, EGT_V128, eg_add(EG_CONST, EGT_I32, 0, 0, 0, i64(0)), -1, -1, i64(0)));
+            }
+        } else if op == EG_VEXT {
+            let v: i32 = eg_find(eg_c0[id]);
+            let mut p: i32 = eg_head[v]; let mut g: i32 = 0;
+            while p >= 0 && g < 16 {
+                if eg_op[p] == EG_VSPLAT { eg_union(id, eg_c0[p]); }
+                p = eg_next[p]; g = g + 1;
+            }
+        } else if op == EG_VFWHT8 {
+            // Exact Walsh-Hadamard Involution over Z/2^16Z: `fwht8_i16x8(fwht8_i16x8(v)) == i16x8_shl(v, 3)`!
+            let v: i32 = eg_find(eg_c0[id]);
+            let mut p: i32 = eg_head[v]; let mut g: i32 = 0;
+            while p >= 0 && g < 16 && eg_st[0] < EG_CAP - 16 {
+                if eg_op[p] == EG_VFWHT8 {
+                    eg_union(id, eg_add(EG_VSHL16, EGT_V128, eg_c0[p], 3, -1, i64(0)));
+                }
+                p = eg_next[p]; g = g + 1;
+            }
+        }
+
+        id = id + 1;
+    }
+}
+
+fn eg_op_base_cost(op: i32) -> i32 {
+    if op == EG_CONST { return 1; }
+    if op == EG_OPAQUE || op == EG_VAR { return 2; }
+    if op == EG_MUL { return 7; }
+    if op == EG_VMUL { return 8; }
+    if op == EG_VFWHT8 { return 24; }
+    if op == EG_VSHL16 { return 4; }
+    if op == EG_CLAMP { return 9; }
+    if op == EG_MIN || op == EG_MAX || op == EG_SELECT { return 6; }
+    if op >= EG_VSPLAT { return 5; }
+    4
+}
+
+fn eg_compute_costs() {
+    let n: i32 = eg_st[0];
+    let inf: i32 = 100000000;
+    let mut i: i32 = 0;
+    while i < n {
+        eg_cost[i] = inf;
+        eg_depth[i] = 1000;
+        eg_best[i] = -1;
+        i = i + 1;
+    }
+    let mut round: i32 = 0;
+    let mut ch: i32 = 1;
+    while round < 12 && ch != 0 {
+        ch = 0;
+        i = 0;
+        while i < n {
+            let op: i32 = eg_op[i];
+            let r: i32 = eg_find(i);
+            let mut c: i32 = eg_op_base_cost(op);
+            let mut d: i32 = 1;
+            if op == EG_CONST || op == EG_OPAQUE || op == EG_VAR {
+                d = 1;
+            } else if op == EG_NEG || op == EG_VSPLAT || op == EG_VEXT || op == EG_VFWHT8 || op == EG_VSHL16 {
+                let r0: i32 = eg_find(eg_c0[i]);
+                if eg_cost[r0] >= inf { c = inf; } else { c = c + eg_cost[r0]; d = 1 + eg_depth[r0]; }
+            } else if op == EG_CLAMP || op == EG_SELECT {
+                let r0: i32 = eg_find(eg_c0[i]); let r1: i32 = eg_find(eg_c1[i]); let r2: i32 = eg_find(eg_c2[i]);
+                if eg_cost[r0] >= inf || eg_cost[r1] >= inf || eg_cost[r2] >= inf { c = inf; }
+                else {
+                    c = c + eg_cost[r0] + eg_cost[r1] + eg_cost[r2];
+                    let m01: i32 = if eg_depth[r0] > eg_depth[r1] { eg_depth[r0] } else { eg_depth[r1] };
+                    d = 1 + (if m01 > eg_depth[r2] { m01 } else { eg_depth[r2] });
+                }
+            } else {
+                let r0: i32 = eg_find(eg_c0[i]); let r1: i32 = eg_find(eg_c1[i]);
+                if eg_cost[r0] >= inf || eg_cost[r1] >= inf { c = inf; }
+                else {
+                    c = c + eg_cost[r0] + eg_cost[r1];
+                    d = 1 + (if eg_depth[r0] > eg_depth[r1] { eg_depth[r0] } else { eg_depth[r1] });
+                }
+            }
+            if c < inf {
+                let sc_new: i32 = (c << 4) + (if d > 15 { 15 } else { d });
+                let sc_old: i32 = if eg_cost[r] >= inf { inf } else { (eg_cost[r] << 4) + (if eg_depth[r] > 15 { 15 } else { eg_depth[r] }) };
+                if sc_new < sc_old {
+                    eg_cost[r] = c;
+                    eg_depth[r] = d;
+                    eg_best[r] = i;
+                    ch = 1;
+                }
+            }
+            i = i + 1;
+        }
+        round = round + 1;
+    }
+}
+
+fn eg_extract(cls: i32, ln: i32, cl: i32) -> i32 {
+    if eg_st[3] >= 48 { return -1; }
+    let r: i32 = eg_find(cls);
+    let best: i32 = eg_best[r];
+    if best < 0 { return -1; }
+    let op: i32 = eg_op[best];
+    if op == EG_OPAQUE { return eg_c0[best]; }
+    if op == EG_VAR { return alloc_node(ND_VAR, eg_c0[best], 0, 0, 0, ln, cl); }
+    if op == EG_CONST {
+        let cn: i32 = alloc_node(ND_INT, 0, 0, 0, 0, ln, cl);
+        nd_i64[cn] = eg_val[best];
+        if eg_ty[best] == EGT_I64 && eg_val[best] >= i64(-2147483648) && eg_val[best] <= i64(4294967295) {
+            let mk: i32 = gstate[9]; tmp_push(cn);
+            let st: i32 = flush_tmp_list(mk);
+            return alloc_node(ND_CALL, kw_ids[KWI_I64], 0, st, 1, ln, cl);
+        }
+        return cn;
+    }
+    eg_st[3] = eg_st[3] + 1;
+    let mut res: i32 = -1;
+    if op == EG_NEG {
+        let a: i32 = eg_extract(eg_c0[best], ln, cl);
+        if a >= 0 { res = alloc_node(ND_NEG, a, 0, 0, 0, ln, cl); }
+    } else if op >= EG_ADD && op <= EG_SHRU {
+        let a: i32 = eg_extract(eg_c0[best], ln, cl);
+        let b: i32 = eg_extract(eg_c1[best], ln, cl);
+        if a >= 0 && b >= 0 {
+            let mut bop: i32 = BIN_ADD;
+            if op == EG_SUB { bop = BIN_SUB; }
+            else if op == EG_MUL { bop = BIN_MUL; }
+            else if op == EG_AND { bop = BIN_AND; }
+            else if op == EG_OR { bop = BIN_OR; }
+            else if op == EG_XOR { bop = BIN_XOR; }
+            else if op == EG_SHL { bop = BIN_SHL; }
+            else if op == EG_SHRS { bop = BIN_SHRS; }
+            else if op == EG_SHRU { bop = BIN_SHRU; }
+            res = alloc_node(ND_BIN, bop, a, b, 0, ln, cl);
+        }
+    } else if op == EG_MIN || op == EG_MAX {
+        let a: i32 = eg_extract(eg_c0[best], ln, cl);
+        let b: i32 = eg_extract(eg_c1[best], ln, cl);
+        if a >= 0 && b >= 0 {
+            let mk: i32 = gstate[9]; tmp_push(a); tmp_push(b);
+            let st: i32 = flush_tmp_list(mk);
+            res = alloc_node(ND_CALL, if op == EG_MIN { k3('m','i','n') } else { k3('m','a','x') }, 0, st, 2, ln, cl);
+        }
+    } else if op == EG_CLAMP || op == EG_SELECT {
+        let a: i32 = eg_extract(eg_c0[best], ln, cl);
+        let b: i32 = eg_extract(eg_c1[best], ln, cl);
+        let c: i32 = eg_extract(eg_c2[best], ln, cl);
+        if a >= 0 && b >= 0 && c >= 0 {
+            let mk: i32 = gstate[9]; tmp_push(a); tmp_push(b); tmp_push(c);
+            let st: i32 = flush_tmp_list(mk);
+            res = alloc_node(ND_CALL, if op == EG_CLAMP { k5('c','l','a','m','p') } else { k6('s','e','l','e','c','t') }, 0, st, 3, ln, cl);
+        }
+    } else if op == EG_VSPLAT {
+        let a: i32 = eg_extract(eg_c0[best], ln, cl);
+        if a >= 0 {
+            let mk: i32 = gstate[9]; tmp_push(a);
+            let st: i32 = flush_tmp_list(mk);
+            kr(); kp4('i','3','2','x'); kp4('4','_','s','p'); kp3('l','a','t');
+            res = alloc_node(ND_CALL, intern_kbuf(), 0, st, 1, ln, cl);
+        }
+    } else if op >= EG_VADD && op <= EG_VXOR {
+        let a: i32 = eg_extract(eg_c0[best], ln, cl);
+        let b: i32 = eg_extract(eg_c1[best], ln, cl);
+        if a >= 0 && b >= 0 {
+            let mk: i32 = gstate[9]; tmp_push(a); tmp_push(b);
+            let st: i32 = flush_tmp_list(mk);
+            kr();
+            if op == EG_VADD { kp4('i','3','2','x'); kp4('4','_','a','d'); kp1('d'); }
+            else if op == EG_VSUB { kp4('i','3','2','x'); kp4('4','_','s','u'); kp1('b'); }
+            else if op == EG_VMUL { kp4('i','3','2','x'); kp4('4','_','m','u'); kp1('l'); }
+            else { kp4('v','1','2','8'); kp4('_','x','o','r'); }
+            res = alloc_node(ND_CALL, intern_kbuf(), 0, st, 2, ln, cl);
+        }
+    } else if op == EG_VEXT {
+        let v: i32 = eg_extract(eg_c0[best], ln, cl);
+        if v >= 0 {
+            let lnn: i32 = alloc_node(ND_INT, 0, 0, 0, 0, ln, cl);
+            nd_i64[lnn] = i64(eg_c1[best]);
+            let mk: i32 = gstate[9]; tmp_push(v); tmp_push(lnn);
+            let st: i32 = flush_tmp_list(mk);
+            kr(); kp4('i','3','2','x'); kp4('4','_','e','x'); kp4('t','r','a','c'); kp1('t');
+            res = alloc_node(ND_CALL, intern_kbuf(), 0, st, 2, ln, cl);
+        }
+    } else if op == EG_VFWHT8 {
+        let v: i32 = eg_extract(eg_c0[best], ln, cl);
+        if v >= 0 {
+            let mk: i32 = gstate[9]; tmp_push(v);
+            let st: i32 = flush_tmp_list(mk);
+            kr(); kp4('f','w','h','t'); kp4('8','_','i','1'); kp3('6','x','8');
+            res = alloc_node(ND_CALL, intern_kbuf(), 0, st, 1, ln, cl);
+        }
+    } else if op == EG_VSHL16 {
+        let v: i32 = eg_extract(eg_c0[best], ln, cl);
+        if v >= 0 {
+            let shn: i32 = alloc_node(ND_INT, 0, 0, 0, 0, ln, cl);
+            nd_i64[shn] = i64(eg_c1[best]);
+            let mk: i32 = gstate[9]; tmp_push(v); tmp_push(shn);
+            let st: i32 = flush_tmp_list(mk);
+            kr(); kp4('i','1','6','x'); kp4('8','_','s','h'); kp1('l');
+            opt_stats2[7] = opt_stats2[7] + 1;
+            res = alloc_node(ND_CALL, intern_kbuf(), 0, st, 2, ln, cl);
+        }
+    }
+    eg_st[3] = eg_st[3] - 1;
+    res
+}
+
+fn eg_orig_ast_score(nd: i32) -> i32 {
+    if nd < 0 { return 0; }
+    let k: i32 = nd_kind[nd];
+    if k == ND_INT { return 1; }
+    if k == ND_VAR { return 2; }
+    if k == ND_NEG { return 4 + eg_orig_ast_score(nd_a[nd]); }
+    if k == ND_BIN {
+        let c: i32 = if nd_a[nd] == BIN_MUL { 7 } else { 4 };
+        return c + eg_orig_ast_score(nd_b[nd]) + eg_orig_ast_score(nd_c[nd]);
+    }
+    if k == ND_CALL {
+        let bi: i32 = find_builtin(nd_a[nd]);
+        if bi >= 0 {
+            let bk: i32 = bi_kind[bi];
+            let st: i32 = nd_c[nd]; let n: i32 = nd_d[nd];
+            if (bk == BIK_MIN || bk == BIK_MAX) && n == 2 { return 6 + eg_orig_ast_score(list_buf[st]) + eg_orig_ast_score(list_buf[st + 1]); }
+            if bk == BIK_CLAMP && n == 3 { return 9 + eg_orig_ast_score(list_buf[st]) + eg_orig_ast_score(list_buf[st + 1]) + eg_orig_ast_score(list_buf[st + 2]); }
+            if bk == BIK_SELECT && n == 3 { return 6 + eg_orig_ast_score(list_buf[st]) + eg_orig_ast_score(list_buf[st + 1]) + eg_orig_ast_score(list_buf[st + 2]); }
+            if bk == BIK_FWHT8 && bi_op1[bi] == 0 && n == 1 { return 24 + eg_orig_ast_score(list_buf[st]); }
+            if bk == BIK_SIMD {
+                let sub: i32 = bi_op1[bi];
+                if sub == 17 && n == 1 { return 5 + eg_orig_ast_score(list_buf[st]); }
+                if (sub == 174 || sub == 177 || sub == 81) && n == 2 { return 5 + eg_orig_ast_score(list_buf[st]) + eg_orig_ast_score(list_buf[st + 1]); }
+                if sub == 181 && n == 2 { return 8 + eg_orig_ast_score(list_buf[st]) + eg_orig_ast_score(list_buf[st + 1]); }
+            }
+            if bk == BIK_SIMD_LANE && bi_op1[bi] == 27 && n == 2 { return 5 + eg_orig_ast_score(list_buf[st]); }
+        }
+    }
+    2
+}
+
+// Strict purity guard for e-graph lifting: guarantees `* 0`, `& 0`, `x - x`, `select` NEVER drop traps or side effects!
+fn eg_subtree_is_pure(nd: i32) -> i32 {
+    if nd < 0 { return 1; }
+    let k: i32 = nd_kind[nd];
+    if k == ND_INT || k == ND_VAR || k == ND_COMPTIME_CALL { return 1; }
+    if k == ND_NEG { return eg_subtree_is_pure(nd_a[nd]); }
+    if k == ND_BIN { return eg_subtree_is_pure(nd_b[nd]) & eg_subtree_is_pure(nd_c[nd]); }
+    if k == ND_INDEX {
+        if (nd_opt_flags[nd] & 1) == 0 { return 0; }
+        return eg_subtree_is_pure(nd_b[nd]);
+    }
+    if k == ND_CALL {
+        let bi: i32 = find_builtin(nd_a[nd]);
+        if bi < 0 { return 0; }
+        let bk: i32 = bi_kind[bi];
+        if bk == BIK_TRAP || bk == BIK_LOAD || bk == BIK_STORE || bk == BIK_VLOAD || bk == BIK_VSTORE { return 0; }
+        if bk == BIK_FWHT8 && bi_op1[bi] != 0 { return 0; } // fwht8_i16x8_checked can trap!
+        let st: i32 = nd_c[nd]; let n: i32 = nd_d[nd]; let mut i: i32 = 0;
+        while i < n { if eg_subtree_is_pure(list_buf[st + i]) == 0 { return 0; } i = i + 1; }
+        return 1;
+    }
+    0
+}
+
+fn eg_orig_ast_depth(nd: i32) -> i32 {
+    if nd < 0 { return 1; }
+    let k: i32 = nd_kind[nd];
+    if k == ND_INT || k == ND_VAR { return 1; }
+    if k == ND_NEG { return 1 + eg_orig_ast_depth(nd_a[nd]); }
+    if k == ND_BIN {
+        if nd_a[nd] >= BIN_EQ { return 1; }
+        let dl: i32 = eg_orig_ast_depth(nd_b[nd]);
+        let dr: i32 = eg_orig_ast_depth(nd_c[nd]);
+        return 1 + (if dl > dr { dl } else { dr });
+    }
+    if k == ND_CALL {
+        let bi: i32 = find_builtin(nd_a[nd]);
+        if bi >= 0 {
+            let bk: i32 = bi_kind[bi];
+            let st: i32 = nd_c[nd]; let n: i32 = nd_d[nd];
+            if (bk == BIK_MIN || bk == BIK_MAX) && n == 2 {
+                let d0: i32 = eg_orig_ast_depth(list_buf[st]);
+                let d1: i32 = eg_orig_ast_depth(list_buf[st + 1]);
+                return 1 + (if d0 > d1 { d0 } else { d1 });
+            }
+            if (bk == BIK_CLAMP || bk == BIK_SELECT) && n == 3 {
+                let d0: i32 = eg_orig_ast_depth(list_buf[st]);
+                let d1: i32 = eg_orig_ast_depth(list_buf[st + 1]);
+                let d2: i32 = eg_orig_ast_depth(list_buf[st + 2]);
+                let m01: i32 = if d0 > d1 { d0 } else { d1 };
+                return 1 + (if m01 > d2 { m01 } else { d2 });
+            }
+        }
+    }
+    1
+}
+
+fn opt_egraph_expr(nd: i32, exp_ty: i32) -> i32 {
+    if nd < 0 || egl_cnt[1] != 0 || gstate[7] > NODE_CAP - 4096 { return nd; }
+    let k: i32 = nd_kind[nd];
+    if k == ND_INT || k == ND_VAR || k == ND_COMPTIME_CALL { return nd; }
+    if k == ND_BIN || k == ND_NEG || k == ND_CALL {
+        // Non-lifted binary ops (comparisons, &&, ||): ALWAYS recurse into both operands!
+        if k == ND_BIN && nd_a[nd] >= BIN_EQ {
+            let sub_exp: i32 = if nd_a[nd] == BIN_LOGAND || nd_a[nd] == BIN_LOGOR { TY_I32 } else { -1 };
+            nd_b[nd] = opt_egraph_expr(nd_b[nd], sub_exp);
+            nd_c[nd] = opt_egraph_expr(nd_c[nd], sub_exp);
+            return nd;
+        }
+        if eg_subtree_is_pure(nd) == 0 {
+            if k == ND_NEG { nd_a[nd] = opt_egraph_expr(nd_a[nd], exp_ty); }
+            else if k == ND_BIN {
+                let sop: i32 = nd_a[nd];
+                let r_exp: i32 = if sop == BIN_SHL || sop == BIN_SHRS || sop == BIN_SHRU { -1 } else { exp_ty };
+                nd_b[nd] = opt_egraph_expr(nd_b[nd], exp_ty);
+                nd_c[nd] = opt_egraph_expr(nd_c[nd], r_exp);
+            } else if k == ND_CALL {
+                let st: i32 = nd_c[nd]; let n: i32 = nd_d[nd]; let mut i: i32 = 0;
+                while i < n { list_buf[st + i] = opt_egraph_expr(list_buf[st + i], -1); i = i + 1; }
+            }
+            return nd;
+        }
+        if k == ND_CALL {
+            let bi: i32 = find_builtin(nd_a[nd]);
+            let mut liftable: i32 = 0;
+            if bi >= 0 {
+                let bk: i32 = bi_kind[bi];
+                if bk == BIK_MIN || bk == BIK_MAX || bk == BIK_CLAMP || bk == BIK_SELECT
+                    || (bk == BIK_FWHT8 && bi_op1[bi] == 0)
+                    || (bk == BIK_SIMD && (bi_op1[bi] == 17 || bi_op1[bi] == 174 || bi_op1[bi] == 177 || bi_op1[bi] == 181 || bi_op1[bi] == 81))
+                    || (bk == BIK_SIMD_LANE && bi_op1[bi] == 27)
+                { liftable = 1; }
+            }
+            if liftable == 0 {
+                let st: i32 = nd_c[nd]; let n: i32 = nd_d[nd]; let mut i: i32 = 0;
+                while i < n { list_buf[st + i] = opt_egraph_expr(list_buf[st + i], -1); i = i + 1; }
+                return nd;
+            }
+        }
+        let orig_c: i32 = eg_orig_ast_score(nd);
+        let orig_d: i32 = eg_orig_ast_depth(nd);
+        if orig_c <= 2 { opt_egraph_nested_opaque(nd); return nd; }
+        eg_reset();
+        let root: i32 = eg_lift(nd, exp_ty);
+        if root >= 0 {
+            let mut r: i32 = 0;
+            while r < 3 {
+                eg_st[2] = 0;
+                eg_saturate_round();
+                if eg_st[2] == 0 { break; }
+                r = r + 1;
+            }
+            eg_compute_costs();
+            let rr: i32 = eg_find(root);
+            let bd_c: i32 = if eg_depth[rr] > 15 { 15 } else { eg_depth[rr] };
+            let od_c: i32 = if orig_d > 15 { 15 } else { orig_d };
+            let best_score: i32 = (eg_cost[rr] << 4) + bd_c;
+            let orig_score: i32 = (orig_c << 4) + od_c;
+            if best_score < orig_score {
+                eg_st[3] = 0;
+                let out_nd: i32 = eg_extract(root, nd_line[nd], nd_col[nd]);
+                if out_nd >= 0 && out_nd != nd {
+                    opt_stats[1] = opt_stats[1] + 1;
+                    opt_uid[1] = 1;
+                    return out_nd;
+                }
+            }
+        }
+        // Even if the root e-graph didn't strictly improve, optimize nested opaque subexpressions (calls, indices, ifs, matches)!
+        opt_egraph_nested_opaque(nd);
+        return nd;
+    }
+    if k == ND_INDEX {
+        nd_a[nd] = opt_egraph_expr(nd_a[nd], -1);
+        nd_b[nd] = opt_egraph_expr(nd_b[nd], TY_I32);
+        return nd;
+    }
+    if k == ND_IF_EXPR {
+        nd_a[nd] = opt_egraph_expr(nd_a[nd], TY_I32);
+        opt_egraph_block(nd_b[nd], exp_ty);
+        opt_egraph_block(nd_c[nd], exp_ty);
+        return nd;
+    }
+    if k == ND_MATCH {
+        nd_a[nd] = opt_egraph_expr(nd_a[nd], -1);
+        let ast: i32 = nd_c[nd]; let na: i32 = nd_d[nd]; let mut ai: i32 = 0;
+        while ai < na {
+            let arm: i32 = list_buf[ast + ai];
+            let sl: i32 = egl_cnt[0];
+            let bst: i32 = nd_c[arm]; let bn: i32 = nd_d[arm] >>> 20;
+            let en_sym: i32 = nd_a[arm];
+            let var_sym: i32 = nd_b[arm];
+            let ei: i32 = if en_sym >= 0 { find_enum(en_sym) } else { -1 };
+            let vi: i32 = if ei >= 0 { find_enum_var(ei, var_sym) } else { -1 };
+            let ef_st: i32 = if vi >= 0 { ev_fstart[en_vstart[ei] + vi] } else { -1 };
+            let ef_n: i32 = if vi >= 0 { ev_flen[en_vstart[ei] + vi] } else { 0 };
+            let mut b: i32 = 0;
+            while b < bn {
+                let bty: i32 = if ef_st >= 0 && b < ef_n { ef_ty[ef_st + b] } else { TY_FIX16 };
+                egl_push(list_buf[bst + b], bty);
+                b = b + 1;
+            }
+            opt_egraph_block(nd_d[arm] & BODY_MASK, exp_ty);
+            egl_cnt[0] = sl;
+            ai = ai + 1;
+        }
+        return nd;
+    }
+    if k == ND_BLOCK { opt_egraph_block(nd, exp_ty); return nd; }
+    if k == ND_BAKE_LUT4 { nd_b[nd] = opt_egraph_expr(nd_b[nd], TY_I32); return nd; }
+    nd
+}
+
+fn opt_egraph_nested_opaque(nd: i32) {
+    if nd < 0 || egl_cnt[1] != 0 { return; }
+    let k: i32 = nd_kind[nd];
+    if k == ND_NEG {
+        let ch: i32 = nd_a[nd];
+        if ch >= 0 {
+            let ck: i32 = nd_kind[ch];
+            if ck == ND_BIN || ck == ND_NEG { opt_egraph_nested_opaque(ch); }
+            else { nd_a[nd] = opt_egraph_expr(ch, -1); }
+        }
+        return;
+    }
+    if k == ND_BIN {
+        let l: i32 = nd_b[nd];
+        let r: i32 = nd_c[nd];
+        if l >= 0 {
+            let lk: i32 = nd_kind[l];
+            if lk == ND_BIN || lk == ND_NEG { opt_egraph_nested_opaque(l); }
+            else { nd_b[nd] = opt_egraph_expr(l, -1); }
+        }
+        if r >= 0 {
+            let rk: i32 = nd_kind[r];
+            if rk == ND_BIN || rk == ND_NEG { opt_egraph_nested_opaque(r); }
+            else { nd_c[nd] = opt_egraph_expr(r, -1); }
+        }
+        return;
+    }
+    if k == ND_CALL {
+        let st: i32 = nd_c[nd]; let n: i32 = nd_d[nd]; let mut i: i32 = 0;
+        while i < n {
+            list_buf[st + i] = opt_egraph_expr(list_buf[st + i], -1);
+            i = i + 1;
+        }
+        return;
+    }
+}
+
+fn opt_egraph_place_indices(p: i32) {
+    let mut cur: i32 = p;
+    while cur >= 0 && (nd_kind[cur] == ND_INDEX || nd_kind[cur] == ND_FIELD) {
+        if nd_kind[cur] == ND_INDEX { nd_b[cur] = opt_egraph_expr(nd_b[cur], TY_I32); }
+        cur = nd_a[cur];
+    }
+}
+
+fn opt_egraph_block(blk: i32, exp_ty: i32) {
+    if blk < 0 || egl_cnt[1] != 0 { return; }
+    let saved_l: i32 = egl_cnt[0];
+    let st: i32 = nd_c[blk];
+    let n: i32 = nd_d[blk];
+    let mut i: i32 = 0;
+    while i < n && egl_cnt[1] == 0 {
+        let s: i32 = list_buf[st + i];
+        let sk: i32 = nd_kind[s];
+        if sk == ND_LET {
+            let l_exp: i32 = nd_b[s];
+            nd_c[s] = opt_egraph_expr(nd_c[s], l_exp);
+            let ty: i32 = if l_exp >= 0 { l_exp } else { eg_infer_ty(nd_c[s]) };
+            if nd_a[s] >= 0 { egl_push(nd_a[s], ty); }
+        } else if sk == ND_ASSIGN {
+            let lhs_ty: i32 = eg_infer_ty(nd_a[s]);
+            nd_b[s] = opt_egraph_expr(nd_b[s], lhs_ty);
+            opt_egraph_place_indices(nd_a[s]);
+        } else if sk == ND_REVOP {
+            let lhs_ty: i32 = eg_infer_ty(nd_b[s]);
+            nd_c[s] = opt_egraph_expr(nd_c[s], lhs_ty);
+            opt_egraph_place_indices(nd_b[s]);
+        } else if sk == ND_EXPR_STMT {
+            nd_a[s] = opt_egraph_expr(nd_a[s], -1);
+        } else if sk == ND_RETURN {
+            nd_a[s] = opt_egraph_expr(nd_a[s], fn_ret_ty[eg_st[4]]);
+        } else if sk == ND_IF_STMT {
+            nd_a[s] = opt_egraph_expr(nd_a[s], TY_I32);
+            opt_egraph_block(nd_b[s], -1);
+            opt_egraph_block(nd_c[s], -1);
+        } else if sk == ND_WHILE {
+            nd_a[s] = opt_egraph_expr(nd_a[s], TY_I32);
+            opt_egraph_block(nd_b[s], -1);
+        } else if sk == ND_FOR {
+            nd_b[s] = opt_egraph_expr(nd_b[s], TY_I32);
+            nd_c[s] = opt_egraph_expr(nd_c[s], TY_I32);
+            let sl: i32 = egl_cnt[0];
+            egl_push(nd_a[s], TY_I32);
+            opt_egraph_block(nd_d[s] & BODY_MASK, -1);
+            egl_cnt[0] = sl;
+        } else if sk == ND_MATCH {
+            nd_a[s] = opt_egraph_expr(nd_a[s], -1);
+            let ast: i32 = nd_c[s]; let na: i32 = nd_d[s]; let mut ai: i32 = 0;
+            while ai < na {
+                let arm: i32 = list_buf[ast + ai];
+                let sl: i32 = egl_cnt[0];
+                let bst: i32 = nd_c[arm]; let bn: i32 = nd_d[arm] >>> 20;
+                let en_sym: i32 = nd_a[arm];
+                let var_sym: i32 = nd_b[arm];
+                let ei: i32 = if en_sym >= 0 { find_enum(en_sym) } else { -1 };
+                let vi: i32 = if ei >= 0 { find_enum_var(ei, var_sym) } else { -1 };
+                let ef_st: i32 = if vi >= 0 { ev_fstart[en_vstart[ei] + vi] } else { -1 };
+                let ef_n: i32 = if vi >= 0 { ev_flen[en_vstart[ei] + vi] } else { 0 };
+                let mut b: i32 = 0;
+                while b < bn {
+                    let bty: i32 = if ef_st >= 0 && b < ef_n { ef_ty[ef_st + b] } else { TY_FIX16 };
+                    egl_push(list_buf[bst + b], bty);
+                    b = b + 1;
+                }
+                opt_egraph_block(nd_d[arm] & BODY_MASK, exp_ty);
+                egl_cnt[0] = sl;
+                ai = ai + 1;
+            }
+        }
+        i = i + 1;
+    }
+    if nd_a[blk] >= 0 && egl_cnt[1] == 0 {
+        nd_a[blk] = opt_egraph_expr(nd_a[blk], exp_ty);
+    }
+    egl_cnt[0] = saved_l;
+}
+
+fn opt_run_egraph_on_fn(fi: i32) {
+    let body: i32 = fn_body[fi];
+    if body < 0 { return; }
+    eg_st[4] = fi;
+    egl_cnt[0] = 0;
+    egl_cnt[1] = 0;
+    let ps: i32 = fn_pstart[fi];
+    let pl: i32 = fn_plen[fi];
+    let mut i: i32 = 0;
+    while i < pl { egl_push(pm_sym[ps + i], pm_ty[ps + i]); i = i + 1; }
+    opt_egraph_block(body, fn_ret_ty[fi]);
+}

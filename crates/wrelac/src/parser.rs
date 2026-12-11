@@ -10,6 +10,7 @@ use crate::ast::*;
 enum Tok {
     Ident(String),
     Int(i64),
+    IntMin,
     Str(String),
     Use,
     Memory,
@@ -113,6 +114,57 @@ fn lex(src: &str, file: &str) -> Result<Vec<SpannedTok>, String> {
                 "{file}:{tok_line}:{tok_col}: integer-only rule violation: operator '{c}' (division/remainder) is forbidden in Wrela; use shifts or reciprocal fixed-point math"
             ));
         }
+        if c == '\'' {
+            i += 1;
+            col += 1;
+            if i >= b.len() {
+                return Err(format!("{file}:{tok_line}:{tok_col}: unterminated char literal"));
+            }
+            let ch_byte: u8 = if b[i] == b'\\' {
+                i += 1;
+                col += 1;
+                if i >= b.len() {
+                    return Err(format!("{file}:{tok_line}:{tok_col}: unterminated char escape"));
+                }
+                let esc = match b[i] {
+                    b'n' => b'\n',
+                    b'r' => b'\r',
+                    b't' => b'\t',
+                    b'0' => 0,
+                    b'\\' => b'\\',
+                    b'\'' => b'\'',
+                    b'"' => b'"',
+                    other => {
+                        return Err(format!(
+                            "{file}:{tok_line}:{tok_col}: invalid char escape '\\{}'",
+                            other as char
+                        ));
+                    }
+                };
+                i += 1;
+                col += 1;
+                esc
+            } else {
+                let raw = b[i];
+                if raw == b'\n' || raw == b'\'' {
+                    return Err(format!("{file}:{tok_line}:{tok_col}: invalid char literal"));
+                }
+                i += 1;
+                col += 1;
+                raw
+            };
+            if i >= b.len() || b[i] != b'\'' {
+                return Err(format!("{file}:{tok_line}:{tok_col}: expected closing quote in char literal"));
+            }
+            i += 1;
+            col += 1;
+            out.push(SpannedTok {
+                tok: Tok::Int(ch_byte as i64),
+                line: tok_line,
+                col: tok_col,
+            });
+            continue;
+        }
         if c == '"' {
             i += 1;
             col += 1;
@@ -185,11 +237,16 @@ fn lex(src: &str, file: &str) -> Result<Vec<SpannedTok>, String> {
                 ));
             }
             let raw: String = src[start..i].chars().filter(|&ch| ch != '_').collect();
-            let v: i64 = raw
-                .parse()
-                .map_err(|e| format!("{file}:{tok_line}:{tok_col}: bad integer '{raw}': {e}"))?;
+            let tok = if raw == "9223372036854775808" {
+                Tok::IntMin
+            } else {
+                let v: i64 = raw
+                    .parse()
+                    .map_err(|e| format!("{file}:{tok_line}:{tok_col}: bad integer '{raw}': {e}"))?;
+                Tok::Int(v)
+            };
             out.push(SpannedTok {
-                tok: Tok::Int(v),
+                tok,
                 line: tok_line,
                 col: tok_col,
             });
@@ -1255,6 +1312,10 @@ impl Parser {
         }
         if *self.peek() == Tok::Minus {
             self.bump();
+            if *self.peek() == Tok::IntMin {
+                self.bump();
+                return Ok(Expr::Int(i64::MIN));
+            }
             if let Tok::Int(v) = *self.peek() {
                 self.bump();
                 return Ok(Expr::Int(v.wrapping_neg()));
@@ -1488,4 +1549,47 @@ pub fn load_program_in_memory(
 
     load_mem_rec(entry_name, entry_src, vfs, &mut visited, &mut combined)?;
     Ok(combined)
+}
+
+/// Flattens a `.Wrela` entry file and all transitive `use "..."` imports into a single
+/// standalone `.Wrela` source string (topological order, `use` lines stripped) suitable for
+/// feeding directly into the freestanding Stage 2 `.Wrela` self-hosted compiler.
+pub fn bundle_program_source(path: &Path) -> Result<String, String> {
+    let mut visited = HashSet::new();
+    let mut out = String::new();
+
+    fn bundle_rec(
+        path: &Path,
+        visited: &mut HashSet<PathBuf>,
+        out: &mut String,
+    ) -> Result<(), String> {
+        let canon = fs::canonicalize(path)
+            .map_err(|e| format!("failed to open {}: {e}", path.display()))?;
+        if !visited.insert(canon.clone()) {
+            return Ok(());
+        }
+        let src = fs::read_to_string(&canon)
+            .map_err(|e| format!("failed to read {}: {e}", canon.display()))?;
+        let prog = parse_source(&src, &canon.display().to_string())?;
+        let dir = canon.parent().unwrap_or_else(|| Path::new("."));
+        for imp in &prog.imports {
+            bundle_rec(&dir.join(imp), visited, out)?;
+        }
+        // Append file lines with top-level `use "...";` directives stripped (already inlined above)
+        for line in src.lines() {
+            let trimmed = line.trim_start();
+            let before_comment = trimmed.split("//").next().unwrap_or("").trim_end();
+            if before_comment.starts_with("use \"") && before_comment.ends_with("\";") {
+                out.push('\n');
+            } else {
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+        out.push('\n');
+        Ok(())
+    }
+
+    bundle_rec(path, &mut visited, &mut out)?;
+    Ok(out)
 }

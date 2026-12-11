@@ -1,0 +1,1078 @@
+// std/wrelac/arenas.Wrela — Static Memory Arenas, String Interner, AST Storage & Byte Emitters
+// Pure .Wrela (0 FP, 0 DIV, 0 imports, 0 memory.grow).
+
+memory 576;
+
+// ============================================================================
+// I/O Segments (Host writes source into `src_in` + `src_len`, reads `wasm_out` + `meta` + `opt_stats`)
+// ============================================================================
+input buffer src_in[1048576]: u8;
+input buffer src_len[1]: i32;
+
+output buffer wasm_out[1048576]: u8;
+// meta: [0]=status (0=ok, <0=err), [1]=wasm_len, [2]=err_line, [3]=err_col,
+//       [4]=n_funcs, [5]=mem_pages, [6]=n_toks, [7]=n_nodes
+output buffer meta[8]: i32;
+// opt_stats: [0]=opt_mode (0=dev,1=prod), [1]=egraph_rewrites, [2]=inlined_calls,
+//            [3]=tnum_folds, [4]=poly_fused_loops, [5]=simd_vec_loops, [6]=licm_hoists,
+//            [7]=lut4_fusions, [8]=morton_bufs, [9]=bitslice_kernels, [10]=incremental_kernels,
+//            [11]=wasm_peepholes, [12]=comb_selects, [13]=rev_cancels, [14]=opt_rounds, [15]=saved_bytes
+output buffer opt_stats[16]: i32;
+// opt_stats2: [0]=reg_forwards, [1]=dead_scratch_elims, [2]=tick_state_promos,
+//             [3]=narrow_simd_loops, [4]=four_russians_dots, [5]=while_licm_hoists,
+//             [6]=bce_elided_checks, [7]=spectral_wavelet_ops, [8]=dead_locals_compacted
+output buffer opt_stats2[16]: i32;
+
+// ============================================================================
+// Constants & Capacities
+// ============================================================================
+const SRC_CAP: i32 = 1048576;
+const WASM_CAP: i32 = 1048576;
+const SYM_POOL_CAP: i32 = 262144;
+const SYM_CAP: i32 = 16384;
+const SYM_HT_CAP: i32 = 32768;
+const SYM_HT_MASK: i32 = 32767;
+const TOK_CAP: i32 = 262144;
+const NODE_CAP: i32 = 262144;
+const LIST_CAP: i32 = 393216;
+const TMP_LIST_CAP: i32 = 32768;
+const MAX_CONSTS: i32 = 2048;
+const MAX_STRUCTS: i32 = 256;
+const MAX_SFIELDS: i32 = 2048;
+const MAX_ENUMS: i32 = 128;
+const MAX_EVARS: i32 = 1024;
+const MAX_EFIELDS: i32 = 2048;
+const MAX_BUFS: i32 = 512;
+const MAX_BDIMS: i32 = 2048;
+const MAX_SOAS: i32 = 128;
+const MAX_SOA_FIELDS: i32 = 1024;
+const MAX_FUNCS: i32 = 1024;
+const MAX_PARAMS: i32 = 4096;
+const MAX_LOCALS: i32 = 8192;
+const MAX_COMPTIME_ASSERTS: i32 = 256;
+
+// ============================================================================
+// Global Compiler State (in `scratch` — zero mutable WASM globals)
+// ============================================================================
+// gstate indices:
+//   0: err_code (0 = ok)
+//   1: err_line
+//   2: err_col
+//   3: sym_count
+//   4: sym_pool_pos
+//   5: tok_count
+//   6: tok_pos (parser cursor)
+//   7: node_count
+//   8: list_pos
+//   9: tmp_list_top
+//  10: wasm_pos
+//  11: code_pos (all function bodies concat)
+//  12: cur_body_pos (current function body bytes)
+//  13: decl_memory_pages (0 if unset)
+//  14: n_consts
+//  15: n_structs
+//  16: n_sfields
+//  17: n_enums
+//  18: n_evars
+//  19: n_efields
+//  20: n_bufs
+//  21: n_bdims
+//  22: n_soas
+//  23: n_soa_fields
+//  24: n_funcs
+//  25: n_params
+//  26: n_ct_asserts
+//  27: total_mem_bytes
+//  28: out_mem_pages
+//  29: state_base
+//  30: state_len
+//  31: scratch_sp_addr (static scratch stack pointer word for local structs/enums)
+//  32: need_scratch_frame (1 if any fn uses scratch frames)
+//  33: kbuf_len
+//  34: rev_hist_base (static 64 KiB undo buffer base when @reversible_step is used)
+//  35: rev_hist_cap (payload byte capacity = 65532)
+//  36: ct_for_depth (active comptime_for nesting depth, 0..8)
+//  37: opt_mode (0 = Dev, 1 = Prod)
+//  38: bounds_check_mode (0 = unchecked default, 1 = checked bounds with BCE elision in Prod)
+scratch buffer gstate[64]: i32;
+
+// Active `comptime_for f in @fields(S)` substitution stack (depth 8)
+scratch buffer ct_for_var[8]: i32;
+scratch buffer ct_for_sym[8]: i32;
+scratch buffer ct_for_idx[8]: i32;
+scratch buffer ct_for_off[8]: i32;
+scratch buffer ct_for_sz[8]: i32;
+
+// String interner & O(1) symbol-indexed dispatch tables
+scratch buffer sym_pool[262144]: u8;
+scratch buffer sym_off[16384]: i32;
+scratch buffer sym_len[16384]: i32;
+scratch buffer sym_hash[16384]: i32;
+scratch buffer sym_ht[32768]: i32;
+scratch buffer sym_kw_tok[16384]: u8;
+scratch buffer sym_bi_idx[16384]: i32;
+scratch buffer sym_cst_idx[16384]: i32;
+scratch buffer sym_st_idx[16384]: i32;
+scratch buffer sym_en_idx[16384]: i32;
+scratch buffer sym_buf_idx[16384]: i32;
+scratch buffer sym_soa_idx[16384]: i32;
+scratch buffer sym_fn_idx[16384]: i32;
+scratch buffer kbuf[256]: u8;
+
+// Keyword / builtin / type symbol IDs (populated by `init_keywords()`)
+scratch buffer kw_ids[192]: i32;
+
+// Token stream
+scratch buffer tok_kind[262144]: u8;
+scratch buffer tok_val[262144]: i32;
+scratch buffer tok_i64[262144]: i64;
+scratch buffer tok_line[262144]: i32;
+scratch buffer tok_col[262144]: i32;
+
+// Flat AST arena
+scratch buffer nd_kind[262144]: u8;
+scratch buffer nd_a[262144]: i32;
+scratch buffer nd_b[262144]: i32;
+scratch buffer nd_c[262144]: i32;
+scratch buffer nd_d[262144]: i32;
+scratch buffer nd_i64[262144]: i64;
+scratch buffer nd_line[262144]: i32;
+scratch buffer nd_col[262144]: i32;
+// Per-node optimization metadata: bit 0 (1)=BCE-safe index, bit 1 (2)=@comb select, bit 2 (4)=proven signed 16-bit [-32768, 32767]
+scratch buffer nd_opt_flags[262144]: u8;
+
+scratch buffer list_buf[393216]: i32;
+scratch buffer tmp_list[32768]: i32;
+
+// Program declaration tables
+// Consts
+scratch buffer cst_sym[2048]: i32;
+scratch buffer cst_ty[2048]: i32;
+scratch buffer cst_expr[2048]: i32;
+scratch buffer cst_val[2048]: i64;
+scratch buffer cst_evaled[2048]: u8; // 0=no, 1=visiting, 2=done
+
+// Structs
+scratch buffer st_sym[256]: i32;
+scratch buffer st_own[256]: u8;       // 0=copy, 1=linear, 2=affine
+scratch buffer st_fstart[256]: i32;
+scratch buffer st_flen[256]: i32;
+scratch buffer st_size[256]: i32;
+scratch buffer st_align[256]: i32;
+scratch buffer sf_sym[2048]: i32;
+scratch buffer sf_ty[2048]: i32;
+scratch buffer sf_off[2048]: i32;
+
+// Enums
+scratch buffer en_sym[128]: i32;
+scratch buffer en_own[128]: u8;
+scratch buffer en_vstart[128]: i32;
+scratch buffer en_vlen[128]: i32;
+scratch buffer en_size[128]: i32;
+scratch buffer en_align[128]: i32;
+scratch buffer ev_sym[1024]: i32;
+scratch buffer ev_fstart[1024]: i32;
+scratch buffer ev_flen[1024]: i32;
+scratch buffer ef_ty[2048]: i32;
+scratch buffer ef_off[2048]: i32;
+
+// Buffers (segment: 0=State, 1=Input, 2=Table, 3=Output, 4=Eval, 5=Scratch)
+scratch buffer buf_sym[512]: i32;
+scratch buffer buf_seg[512]: u8;
+scratch buffer buf_flags[512]: u8; // bit 0 (1)=@morton 3D Z-order layout
+scratch buffer buf_elem_ty[512]: i32;
+scratch buffer buf_align[512]: i32;
+scratch buffer buf_dstart[512]: i32;
+scratch buffer buf_dlen[512]: i32;
+scratch buffer buf_base[512]: i32;
+scratch buffer buf_elem_sz[512]: i32;
+scratch buffer buf_total[512]: i32;
+scratch buffer bdim_expr[2048]: i32;
+scratch buffer bdim_val[2048]: i32;
+scratch buffer bdim_stride[2048]: i32;
+
+// SoA declarations
+scratch buffer soa_sym[128]: i32;
+scratch buffer soa_seg[128]: u8;
+scratch buffer soa_align[128]: i32;
+scratch buffer soa_len_expr[128]: i32;
+scratch buffer soa_len_val[128]: i32;
+scratch buffer soa_fstart[128]: i32;
+scratch buffer soa_flen[128]: i32;
+scratch buffer soaf_sym[1024]: i32;
+scratch buffer soaf_ty[1024]: i32;
+scratch buffer soaf_buf_id[1024]: i32;
+
+// Functions
+// fn_flags bitmask:
+//   bit 0 (1):      exported
+//   bit 1 (2):      inline_hint
+//   bit 2 (4):      diff_hint
+//   bit 3 (8):      pure
+//   bit 4 (16):     init
+//   bit 5 (32):     reversible
+//   bit 6 (64):     consume
+//   bit 7 (128):    comptime_fn
+//   bit 8 (256):    bounds_fn
+//   bit 9 (512):    adjoint
+//   bit 10 (1024):  reversible_step
+//   bit 11 (2048):  comb
+//   bit 12 (4096):  linear
+//   bit 13 (8192):  tropical
+//   bit 14 (16384): lut4
+//   bit 15 (32768): step
+//   bit 16 (65536): observe
+//   bit 17 (131072): eval
+//   bit 18 (262144): incremental
+scratch buffer fn_sym[1024]: i32;
+scratch buffer fn_flags[1024]: i32;
+scratch buffer fn_bitslice_w[1024]: u8; // 0 = none, 1..8 = @bitslice(W)
+scratch buffer fn_pstart[1024]: i32;
+scratch buffer fn_plen[1024]: i32;
+scratch buffer fn_ret_ty[1024]: i32;
+scratch buffer fn_body[1024]: i32;
+scratch buffer fn_fuse_k[1024]: i32;
+scratch buffer fn_slice_start[1024]: i32;
+scratch buffer fn_slice_len[1024]: i32;
+scratch buffer fn_type_idx[1024]: i32;   // WASM type section index
+scratch buffer fn_wasm_idx[1024]: i32;   // WASM function index (-1 if comptime-only)
+scratch buffer fn_body_off[1024]: i32;
+scratch buffer fn_body_len[1024]: i32;
+// Synthesized function kind:
+//   0 = normal AST, 1 = @diff, 2 = @bounds_fn, 3 = @adjoint,
+//   4 = @reversible_step fwd, 5 = @reversible_step inv, 6 = rev_hist_bytes, 7 = @fuse_ticks driver
+scratch buffer fn_synth_kind[1024]: u8;
+scratch buffer fn_synth_src[1024]: i32;
+
+const SYNTH_NONE: i32 = 0;
+const SYNTH_DIFF: i32 = 1;
+const SYNTH_BOUNDS: i32 = 2;
+const SYNTH_ADJOINT: i32 = 3;
+const SYNTH_REV_STEP_FWD: i32 = 4;
+const SYNTH_REV_STEP_INV: i32 = 5;
+const SYNTH_REV_HIST_BYTES: i32 = 6;
+const SYNTH_FUSE_DRIVER: i32 = 7;
+const SYNTH_REV_STEP_HELPER: i32 = 8;
+const SYNTH_BITSLICE: i32 = 9;
+const SYNTH_INC_INIT: i32 = 10;
+const SYNTH_INC_MARK: i32 = 11;
+const SYNTH_INC_STEP: i32 = 12;
+
+scratch buffer pm_sym[4096]: i32;
+scratch buffer pm_ty[4096]: i32;
+
+// Comptime asserts
+scratch buffer ct_assert_expr[256]: i32;
+
+// Codegen byte buffers
+const CODE_BUF_CAP: i32 = 786432;
+scratch buffer code_buf[786432]: u8;
+scratch buffer cur_body[262144]: u8;
+
+// ============================================================================
+// Token Kinds
+// ============================================================================
+const TK_EOF: i32 = 0;
+const TK_IDENT: i32 = 1;
+const TK_INT: i32 = 2;
+const TK_STR: i32 = 3;
+const TK_USE: i32 = 4;
+const TK_MEMORY: i32 = 5;
+const TK_CONST: i32 = 6;
+const TK_BUFFER: i32 = 7;
+const TK_LINEAR: i32 = 8;
+const TK_AFFINE: i32 = 9;
+const TK_STRUCT: i32 = 10;
+const TK_ENUM: i32 = 11;
+const TK_MATCH: i32 = 12;
+const TK_INLINE: i32 = 13;
+const TK_FN: i32 = 14;
+const TK_EXPORT: i32 = 15;
+const TK_LET: i32 = 16;
+const TK_MUT: i32 = 17;
+const TK_IF: i32 = 18;
+const TK_ELSE: i32 = 19;
+const TK_WHILE: i32 = 20;
+const TK_FOR: i32 = 21;
+const TK_PARFOR: i32 = 22;
+const TK_IN: i32 = 23;
+const TK_BREAK: i32 = 24;
+const TK_RETURN: i32 = 25;
+const TK_AT: i32 = 26;
+const TK_LBRACE: i32 = 27;
+const TK_RBRACE: i32 = 28;
+const TK_LPAREN: i32 = 29;
+const TK_RPAREN: i32 = 30;
+const TK_LBRACK: i32 = 31;
+const TK_RBRACK: i32 = 32;
+const TK_COMMA: i32 = 33;
+const TK_COLON: i32 = 34;
+const TK_COLON2: i32 = 35;
+const TK_SEMI: i32 = 36;
+const TK_DOT: i32 = 37;
+const TK_DOT2: i32 = 38;
+const TK_ARROW: i32 = 39;
+const TK_FATARROW: i32 = 40;
+const TK_EQ: i32 = 41;
+const TK_PLUSEQ: i32 = 42;
+const TK_MINUSEQ: i32 = 43;
+const TK_CARETEQ: i32 = 44;
+const TK_STAREQ: i32 = 45;
+const TK_EQEQ: i32 = 46;
+const TK_BANGEQ: i32 = 47;
+const TK_LT: i32 = 48;
+const TK_LE: i32 = 49;
+const TK_GT: i32 = 50;
+const TK_GE: i32 = 51;
+const TK_AMPAMP: i32 = 52;
+const TK_PIPEPIPE: i32 = 53;
+const TK_PLUS: i32 = 54;
+const TK_MINUS: i32 = 55;
+const TK_STAR: i32 = 56;
+const TK_AMP: i32 = 57;
+const TK_PIPE: i32 = 58;
+const TK_CARET: i32 = 59;
+const TK_SHL: i32 = 60;
+const TK_SHRS: i32 = 61;
+const TK_SHRU: i32 = 62;
+const TK_BANG: i32 = 63;
+
+// ============================================================================
+// Encoded Type IDs (low 16 bits = base type, bits 16..18 = pointer/slice modifier)
+// ============================================================================
+//   Base (ty & 65535):
+//     0 = Void, 1 = I32, 2 = I64, 3 = U8, 4 = U16, 5 = V128, 6 = Fix16, 7 = Q15, 8 = Q12
+//     1000..1255  = Struct(id)
+//     2000..2127  = Enum(id)
+//     4000..20383 = Unresolved Named(sym_id) during parsing
+//   Modifier (ty >>> 16):
+//     0 = value, 1 = &T, 2 = &mut T, 3 = &[T], 4 = &mut [T]
+const TY_VOID: i32 = 0;
+const TY_I32: i32 = 1;
+const TY_I64: i32 = 2;
+const TY_U8: i32 = 3;
+const TY_U16: i32 = 4;
+const TY_V128: i32 = 5;
+const TY_FIX16: i32 = 6;
+const TY_Q15: i32 = 7;
+const TY_Q12: i32 = 8;
+const TY_STRUCT_BASE: i32 = 1000;
+const TY_ENUM_BASE: i32 = 2000;
+const TY_NAMED_BASE: i32 = 4000;
+const TY_MOD_REF: i32 = 65536;       // 1 << 16
+const TY_MOD_REFMUT: i32 = 131072;   // 2 << 16
+const TY_MOD_SLICE: i32 = 196608;    // 3 << 16
+const TY_MOD_SLICEMUT: i32 = 262144; // 4 << 16
+const BODY_MASK: i32 = 1048575;      // 0xFFFFF
+
+inline fn ty_base(t: i32) -> i32 { t & 65535 }
+inline fn ty_mod(t: i32) -> i32 { t >>> 16 }
+
+// ============================================================================
+// AST Node Kinds
+// ============================================================================
+// Expressions (1..39)
+const ND_INT: i32 = 1;         // nd_i64 = val
+const ND_VAR: i32 = 2;         // nd_a = sym
+const ND_NEG: i32 = 3;         // nd_a = expr
+const ND_BIN: i32 = 4;         // nd_a = op (BIN_*), nd_b = lhs, nd_c = rhs
+const ND_CALL: i32 = 5;        // nd_a = sym, nd_c = args_start, nd_d = args_len
+const ND_INDEX: i32 = 6;       // nd_a = base, nd_b = idx
+const ND_FIELD: i32 = 7;       // nd_a = base, nd_b = field_sym
+const ND_STRUCT_LIT: i32 = 8;  // nd_a = struct_sym, nd_c = pairs_start (sym,expr,...), nd_d = n_pairs
+const ND_ENUM_LIT: i32 = 9;    // nd_a = enum_sym, nd_b = var_sym, nd_c = args_start, nd_d = args_len
+const ND_REF: i32 = 10;        // nd_a = inner, nd_b = is_mut (0/1)
+const ND_IF_EXPR: i32 = 11;    // nd_a = cond, nd_b = then_blk, nd_c = else_blk
+const ND_MATCH: i32 = 12;      // nd_a = scrutinee, nd_c = arms_start, nd_d = arms_len
+const ND_MATCH_ARM: i32 = 13;  // nd_a = enum_sym, nd_b = var_sym, nd_c = bind_start, nd_d = (bind_len << 20) | body_blk
+const ND_BLOCK: i32 = 14;      // nd_a = tail_expr (-1 if none), nd_c = stmts_start, nd_d = stmts_len
+const ND_COMPTIME_CALL: i32 = 15; // nd_a = query_sym, nd_b = target_sym_or_expr, nd_c = field_sym_or_args, nd_d = nargs
+const ND_COMPTIME_BLOCK: i32 = 16; // nd_a = inner_block
+const ND_BAKE_LUT4: i32 = 17;      // nd_a = fn_sym, nd_b = arg_expr
+
+// Statements (40..59)
+const ND_LET: i32 = 40;        // nd_a = sym, nd_b = ty (-1 if inferred), nd_c = init_expr, nd_d = is_mut
+const ND_ASSIGN: i32 = 41;     // nd_a = target_expr, nd_b = val_expr
+const ND_REVOP: i32 = 42;      // nd_a = revop (0=+=,1=-=,2=^=,3=*=), nd_b = target_expr, nd_c = rhs_expr
+const ND_SWAP: i32 = 43;       // nd_a = expr_a, nd_b = expr_b
+const ND_IF_STMT: i32 = 44;    // nd_a = cond, nd_b = then_blk, nd_c = else_blk (-1 if none)
+const ND_WHILE: i32 = 45;      // nd_a = cond, nd_b = body_blk, nd_c = unroll
+const ND_FOR: i32 = 46;        // nd_a = var_sym, nd_b = start_expr, nd_c = end_expr, nd_d = (flags << 20) | body_blk
+const ND_BREAK: i32 = 47;
+const ND_RETURN: i32 = 48;     // nd_a = expr (-1 if void)
+const ND_EXPR_STMT: i32 = 49;  // nd_a = expr
+const ND_COMPTIME_FOR: i32 = 50; // nd_a = var_sym, nd_b = target_sym, nd_c = body_blk
+
+// Binary operators
+const BIN_ADD: i32 = 1;
+const BIN_SUB: i32 = 2;
+const BIN_MUL: i32 = 3;
+const BIN_AND: i32 = 4;
+const BIN_OR: i32 = 5;
+const BIN_XOR: i32 = 6;
+const BIN_SHL: i32 = 7;
+const BIN_SHRS: i32 = 8;
+const BIN_SHRU: i32 = 9;
+const BIN_EQ: i32 = 10;
+const BIN_NE: i32 = 11;
+const BIN_LT: i32 = 12;
+const BIN_LE: i32 = 13;
+const BIN_GT: i32 = 14;
+const BIN_GE: i32 = 15;
+const BIN_LOGAND: i32 = 16;
+const BIN_LOGOR: i32 = 17;
+
+// ============================================================================
+// Error Reporting & Arena Helpers
+// ============================================================================
+fn set_err(code: i32, line: i32, col: i32) {
+    if gstate[0] == 0 {
+        gstate[0] = code;
+        gstate[1] = line;
+        gstate[2] = col;
+    }
+}
+
+inline fn has_err() -> i32 {
+    gstate[0] != 0
+}
+
+fn alloc_node(kind: i32, a: i32, b: i32, c: i32, d: i32, line: i32, col: i32) -> i32 {
+    let idx: i32 = gstate[7];
+    if idx >= NODE_CAP {
+        set_err(-100, line, col);
+        return 0;
+    }
+    nd_kind[idx] = kind;
+    nd_a[idx] = a;
+    nd_b[idx] = b;
+    nd_c[idx] = c;
+    nd_d[idx] = d;
+    nd_i64[idx] = i64(0);
+    nd_line[idx] = line;
+    nd_col[idx] = col;
+    nd_opt_flags[idx] = 0;
+    gstate[7] = idx + 1;
+    idx
+}
+
+fn tmp_push(val: i32) {
+    let top: i32 = gstate[9];
+    if top >= TMP_LIST_CAP {
+        set_err(-101, 0, 0);
+        return;
+    }
+    tmp_list[top] = val;
+    gstate[9] = top + 1;
+}
+
+fn flush_tmp_list(mark: i32) -> i32 {
+    let top: i32 = gstate[9];
+    let n: i32 = top - mark;
+    let start: i32 = gstate[8];
+    if start + n > LIST_CAP {
+        set_err(-102, 0, 0);
+        gstate[9] = mark;
+        return 0;
+    }
+    let mut i: i32 = 0;
+    while i < n {
+        list_buf[start + i] = tmp_list[mark + i];
+        i = i + 1;
+    }
+    gstate[8] = start + n;
+    gstate[9] = mark;
+    start
+}
+
+// ============================================================================
+// String Interner (Power-of-2 FNV-1a Open-Addressed Hash Table)
+// ============================================================================
+fn interner_reset() {
+    gstate[3] = 0;
+    gstate[4] = 0;
+    let mut i: i32 = 0;
+    while i < SYM_HT_CAP {
+        sym_ht[i] = -1;
+        i = i + 1;
+    }
+}
+
+fn intern_from_src(off: i32, len: i32) -> i32 {
+    let mut h: i32 = -2128831035; // 0x811c9dc5
+    let mut i: i32 = 0;
+    while i < len {
+        h = (h ^ src_in[off + i]) * 16777619;
+        i = i + 1;
+    }
+    let mut slot: i32 = h & SYM_HT_MASK;
+    let mut probes: i32 = 0;
+    while probes < SYM_HT_CAP {
+        let sid: i32 = sym_ht[slot];
+        if sid < 0 {
+            let new_id: i32 = gstate[3];
+            let ppos: i32 = gstate[4];
+            if new_id >= SYM_CAP || ppos + len > SYM_POOL_CAP {
+                set_err(-103, 0, 0);
+                return 0;
+            }
+            let mut k: i32 = 0;
+            while k < len {
+                sym_pool[ppos + k] = src_in[off + k];
+                k = k + 1;
+            }
+            sym_off[new_id] = ppos;
+            sym_len[new_id] = len;
+            sym_hash[new_id] = h;
+            sym_kw_tok[new_id] = TK_IDENT;
+            sym_bi_idx[new_id] = -1;
+            sym_cst_idx[new_id] = -1;
+            sym_st_idx[new_id] = -1;
+            sym_en_idx[new_id] = -1;
+            sym_buf_idx[new_id] = -1;
+            sym_soa_idx[new_id] = -1;
+            sym_fn_idx[new_id] = -1;
+            sym_ht[slot] = new_id;
+            gstate[3] = new_id + 1;
+            gstate[4] = ppos + len;
+            return new_id;
+        }
+        if sym_hash[sid] == h && sym_len[sid] == len {
+            let soff: i32 = sym_off[sid];
+            let mut eq: i32 = 1;
+            let mut j: i32 = 0;
+            while j < len {
+                if sym_pool[soff + j] != src_in[off + j] {
+                    eq = 0;
+                    break;
+                }
+                j = j + 1;
+            }
+            if eq != 0 {
+                return sid;
+            }
+        }
+        slot = (slot + 1) & SYM_HT_MASK;
+        probes = probes + 1;
+    }
+    set_err(-104, 0, 0);
+    0
+}
+
+fn intern_kbuf() -> i32 {
+    let len: i32 = gstate[33];
+    let mut h: i32 = -2128831035;
+    let mut i: i32 = 0;
+    while i < len {
+        h = (h ^ kbuf[i]) * 16777619;
+        i = i + 1;
+    }
+    let mut slot: i32 = h & SYM_HT_MASK;
+    let mut probes: i32 = 0;
+    while probes < SYM_HT_CAP {
+        let sid: i32 = sym_ht[slot];
+        if sid < 0 {
+            let new_id: i32 = gstate[3];
+            let ppos: i32 = gstate[4];
+            if new_id >= SYM_CAP || ppos + len > SYM_POOL_CAP {
+                set_err(-103, 0, 0);
+                return 0;
+            }
+            let mut k: i32 = 0;
+            while k < len {
+                sym_pool[ppos + k] = kbuf[k];
+                k = k + 1;
+            }
+            sym_off[new_id] = ppos;
+            sym_len[new_id] = len;
+            sym_hash[new_id] = h;
+            sym_kw_tok[new_id] = TK_IDENT;
+            sym_bi_idx[new_id] = -1;
+            sym_cst_idx[new_id] = -1;
+            sym_st_idx[new_id] = -1;
+            sym_en_idx[new_id] = -1;
+            sym_buf_idx[new_id] = -1;
+            sym_soa_idx[new_id] = -1;
+            sym_fn_idx[new_id] = -1;
+            sym_ht[slot] = new_id;
+            gstate[3] = new_id + 1;
+            gstate[4] = ppos + len;
+            return new_id;
+        }
+        if sym_hash[sid] == h && sym_len[sid] == len {
+            let soff: i32 = sym_off[sid];
+            let mut eq: i32 = 1;
+            let mut j: i32 = 0;
+            while j < len {
+                if sym_pool[soff + j] != kbuf[j] {
+                    eq = 0;
+                    break;
+                }
+                j = j + 1;
+            }
+            if eq != 0 {
+                return sid;
+            }
+        }
+        slot = (slot + 1) & SYM_HT_MASK;
+        probes = probes + 1;
+    }
+    set_err(-104, 0, 0);
+    0
+}
+
+fn kr() { gstate[33] = 0; }
+fn kp1(a: i32) {
+    let p: i32 = gstate[33];
+    if p < 255 {
+        kbuf[p] = a;
+        gstate[33] = p + 1;
+    } else {
+        set_err(-105, 0, 0);
+    }
+}
+fn kp2(a: i32, b: i32) { kp1(a); kp1(b); }
+fn kp3(a: i32, b: i32, c: i32) { kp1(a); kp1(b); kp1(c); }
+fn kp4(a: i32, b: i32, c: i32, d: i32) { kp1(a); kp1(b); kp1(c); kp1(d); }
+
+fn k2(a: i32, b: i32) -> i32 { kr(); kp2(a, b); intern_kbuf() }
+fn k3(a: i32, b: i32, c: i32) -> i32 { kr(); kp3(a, b, c); intern_kbuf() }
+fn k4(a: i32, b: i32, c: i32, d: i32) -> i32 { kr(); kp4(a, b, c, d); intern_kbuf() }
+fn k5(a: i32, b: i32, c: i32, d: i32, e: i32) -> i32 { kr(); kp4(a, b, c, d); kp1(e); intern_kbuf() }
+fn k6(a: i32, b: i32, c: i32, d: i32, e: i32, f: i32) -> i32 { kr(); kp4(a, b, c, d); kp2(e, f); intern_kbuf() }
+fn k7(a: i32, b: i32, c: i32, d: i32, e: i32, f: i32, g: i32) -> i32 { kr(); kp4(a, b, c, d); kp3(e, f, g); intern_kbuf() }
+fn k8(a: i32, b: i32, c: i32, d: i32, e: i32, f: i32, g: i32, h: i32) -> i32 { kr(); kp4(a, b, c, d); kp4(e, f, g, h); intern_kbuf() }
+
+// Concatenate `prefix` + symbol `sid` and intern (e.g. `inv_` + fn_name, `soa__field`)
+fn kbuf_append_sym(sid: i32) {
+    let o: i32 = sym_off[sid];
+    let l: i32 = sym_len[sid];
+    let mut i: i32 = 0;
+    while i < l {
+        kp1(sym_pool[o + i]);
+        i = i + 1;
+    }
+}
+
+fn intern_prefixed_4(a: i32, b: i32, c: i32, d: i32, sid: i32) -> i32 {
+    kr();
+    kp4(a, b, c, d);
+    kbuf_append_sym(sid);
+    intern_kbuf()
+}
+
+fn intern_prefixed_5(a: i32, b: i32, c: i32, d: i32, e: i32, sid: i32) -> i32 {
+    kr();
+    kp4(a, b, c, d);
+    kp1(e);
+    kbuf_append_sym(sid);
+    intern_kbuf()
+}
+
+fn intern_prefixed_6(a: i32, b: i32, c: i32, d: i32, e: i32, f: i32, sid: i32) -> i32 {
+    kr();
+    kp4(a, b, c, d);
+    kp2(e, f);
+    kbuf_append_sym(sid);
+    intern_kbuf()
+}
+
+fn intern_prefixed_7(a: i32, b: i32, c: i32, d: i32, e: i32, f: i32, g: i32, sid: i32) -> i32 {
+    kr();
+    kp4(a, b, c, d);
+    kp3(e, f, g);
+    kbuf_append_sym(sid);
+    intern_kbuf()
+}
+
+fn intern_prefixed_8(a: i32, b: i32, c: i32, d: i32, e: i32, f: i32, g: i32, h: i32, sid: i32) -> i32 {
+    kr();
+    kp4(a, b, c, d);
+    kp4(e, f, g, h);
+    kbuf_append_sym(sid);
+    intern_kbuf()
+}
+
+fn intern_suffixed_4(sid: i32, a: i32, b: i32, c: i32, d: i32) -> i32 {
+    kr();
+    kbuf_append_sym(sid);
+    kp4(a, b, c, d);
+    intern_kbuf()
+}
+
+fn intern_fused_driver_name(sid: i32) -> i32 {
+    kr();
+    kp4('f', 'u', 's', 'e');
+    kp2('d', '_');
+    kbuf_append_sym(sid);
+    kp2('_', 'n');
+    intern_kbuf()
+}
+
+fn resolve_ct_field_sym(fsym: i32) -> i32 {
+    let mut d: i32 = gstate[36] - 1;
+    while d >= 0 {
+        if ct_for_var[d] == fsym { return ct_for_sym[d]; }
+        d = d - 1;
+    }
+    fsym
+}
+
+fn find_ct_for_slot(vsym: i32) -> i32 {
+    let mut d: i32 = gstate[36] - 1;
+    while d >= 0 {
+        if ct_for_var[d] == vsym { return d; }
+        d = d - 1;
+    }
+    -1
+}
+
+fn intern_soa_buf_name(soa_s: i32, field_s: i32) -> i32 {
+    kr();
+    kbuf_append_sym(soa_s);
+    kp2('_', '_');
+    kbuf_append_sym(field_s);
+    intern_kbuf()
+}
+
+// ============================================================================
+// Keyword & Type Symbol Table Indices (`kw_ids[...]`)
+// ============================================================================
+const KWI_USE: i32 = 0;
+const KWI_MEMORY: i32 = 1;
+const KWI_CONST: i32 = 2;
+const KWI_BUFFER: i32 = 3;
+const KWI_LINEAR: i32 = 4;
+const KWI_AFFINE: i32 = 5;
+const KWI_STRUCT: i32 = 6;
+const KWI_ENUM: i32 = 7;
+const KWI_MATCH: i32 = 8;
+const KWI_INLINE: i32 = 9;
+const KWI_FN: i32 = 10;
+const KWI_EXPORT: i32 = 11;
+const KWI_LET: i32 = 12;
+const KWI_MUT: i32 = 13;
+const KWI_IF: i32 = 14;
+const KWI_ELSE: i32 = 15;
+const KWI_WHILE: i32 = 16;
+const KWI_FOR: i32 = 17;
+const KWI_PARFOR: i32 = 18;
+const KWI_IN: i32 = 19;
+const KWI_BREAK: i32 = 20;
+const KWI_RETURN: i32 = 21;
+const KWI_SOA: i32 = 22;
+const KWI_STATE: i32 = 23;
+const KWI_INPUT: i32 = 24;
+const KWI_TABLE: i32 = 25;
+const KWI_OUTPUT: i32 = 26;
+const KWI_EVAL: i32 = 27;
+const KWI_SCRATCH: i32 = 28;
+const KWI_SWAP: i32 = 29;
+const KWI_PURE: i32 = 30;
+const KWI_INIT: i32 = 31;
+const KWI_REVERSIBLE: i32 = 32;
+const KWI_CONSUME: i32 = 33;
+const KWI_ALIGN: i32 = 34;
+const KWI_UNROLL: i32 = 35;
+const KWI_DIFF: i32 = 36;
+const KWI_BOUNDS_FN: i32 = 37;
+const KWI_ADJOINT: i32 = 38;
+const KWI_REV_STEP: i32 = 39;
+const KWI_SLICE: i32 = 40;
+const KWI_FUSE_TICKS: i32 = 41;
+const KWI_COMPTIME: i32 = 42;
+const KWI_CT_ASSERT: i32 = 43;
+const KWI_CT_FOR: i32 = 44;
+const KWI_COMB: i32 = 45;
+const KWI_TROPICAL: i32 = 46;
+const KWI_LUT4: i32 = 47;
+const KWI_I32: i32 = 48;
+const KWI_I64: i32 = 49;
+const KWI_U8: i32 = 50;
+const KWI_U16: i32 = 51;
+const KWI_V128: i32 = 52;
+const KWI_FIX16: i32 = 53;
+const KWI_Q15: i32 = 54;
+const KWI_Q12: i32 = 55;
+const KWI_VOID: i32 = 56;
+const KWI_LEN: i32 = 57;
+const KWI_AS_I32: i32 = 58;
+const KWI_SIZE_OF: i32 = 59;
+const KWI_OFFSET_OF: i32 = 60;
+const KWI_FIELD_COUNT: i32 = 61;
+const KWI_FIELDS: i32 = 62;
+const KWI_STATE_PTR: i32 = 63;
+const KWI_STATE_LEN: i32 = 64;
+const KWI_STATE_HASH: i32 = 65;
+const KWI_U64: i32 = 66;
+const KWI_DIV_CONST: i32 = 67;
+const KWI_MOD_CONST: i32 = 68;
+const KWI_DIV_U_CONST: i32 = 69;
+const KWI_MOD_U_CONST: i32 = 70;
+const KWI_DIV_EXACT_CONST: i32 = 71;
+const KWI_IS_DIV_CONST: i32 = 72;
+const KWI_WCET: i32 = 73;
+const KWI_OP_COUNT: i32 = 74;
+const KWI_MAX_ERASED_BITS: i32 = 75;
+const KWI_CT_ERROR: i32 = 76;
+const KWI_FIELD_INDEX: i32 = 77;
+const KWI_FIELD_OFFSET: i32 = 78;
+const KWI_FIELD_SIZE: i32 = 79;
+const KWI_STATE_BYTES: i32 = 80;
+const KWI_IS_REVERSIBLE: i32 = 81;
+const KWI_REV_HIST_BYTES: i32 = 82;
+const KWI_STEP: i32 = 83;
+const KWI_OBSERVE: i32 = 84;
+const KWI_U32: i32 = 85;
+const KWI_BAM16: i32 = 86;
+const KWI_Q16: i32 = 87;
+const KWI_Q14: i32 = 88;
+const KWI_Q8: i32 = 89;
+const KWI_I32X4: i32 = 90;
+const KWI_U16X8: i32 = 91;
+const KWI_BAKE_LUT4: i32 = 92;
+const KWI_BOUNDS_MIN: i32 = 93;
+const KWI_BOUNDS_MAX: i32 = 94;
+const KWI_ADDR_OF: i32 = 95;
+const KWI_MORTON: i32 = 96;
+const KWI_BITSLICE: i32 = 97;
+const KWI_INCREMENTAL: i32 = 98;
+
+fn reg_sym_cst(sid: i32, idx: i32) { cst_sym[idx] = sid; if sym_cst_idx[sid] < 0 { sym_cst_idx[sid] = idx; } }
+fn reg_sym_st(sid: i32, idx: i32) { st_sym[idx] = sid; if sym_st_idx[sid] < 0 { sym_st_idx[sid] = idx; } }
+fn reg_sym_en(sid: i32, idx: i32) { en_sym[idx] = sid; if sym_en_idx[sid] < 0 { sym_en_idx[sid] = idx; } }
+fn reg_sym_buf(sid: i32, idx: i32) { buf_sym[idx] = sid; if sym_buf_idx[sid] < 0 { sym_buf_idx[sid] = idx; } }
+fn reg_sym_soa(sid: i32, idx: i32) { soa_sym[idx] = sid; if sym_soa_idx[sid] < 0 { sym_soa_idx[sid] = idx; } }
+fn reg_sym_fn(sid: i32, idx: i32) { fn_sym[idx] = sid; if sym_fn_idx[sid] < 0 { sym_fn_idx[sid] = idx; } }
+
+fn init_keywords() {
+    kw_ids[KWI_USE] = k3('u','s','e');
+    kw_ids[KWI_MEMORY] = k6('m','e','m','o','r','y');
+    kw_ids[KWI_CONST] = k5('c','o','n','s','t');
+    kw_ids[KWI_BUFFER] = k6('b','u','f','f','e','r');
+    kw_ids[KWI_LINEAR] = k6('l','i','n','e','a','r');
+    kw_ids[KWI_AFFINE] = k6('a','f','f','i','n','e');
+    kw_ids[KWI_STRUCT] = k6('s','t','r','u','c','t');
+    kw_ids[KWI_ENUM] = k4('e','n','u','m');
+    kw_ids[KWI_MATCH] = k5('m','a','t','c','h');
+    kw_ids[KWI_INLINE] = k6('i','n','l','i','n','e');
+    kw_ids[KWI_FN] = k2('f','n');
+    kw_ids[KWI_EXPORT] = k6('e','x','p','o','r','t');
+    kw_ids[KWI_LET] = k3('l','e','t');
+    kw_ids[KWI_MUT] = k3('m','u','t');
+    kw_ids[KWI_IF] = k2('i','f');
+    kw_ids[KWI_ELSE] = k4('e','l','s','e');
+    kw_ids[KWI_WHILE] = k5('w','h','i','l','e');
+    kw_ids[KWI_FOR] = k3('f','o','r');
+    kw_ids[KWI_PARFOR] = k7('p','a','r','_','f','o','r');
+    kw_ids[KWI_IN] = k2('i','n');
+    kw_ids[KWI_BREAK] = k5('b','r','e','a','k');
+    kw_ids[KWI_RETURN] = k6('r','e','t','u','r','n');
+    kw_ids[KWI_SOA] = k3('s','o','a');
+    kw_ids[KWI_STATE] = k5('s','t','a','t','e');
+    kw_ids[KWI_INPUT] = k5('i','n','p','u','t');
+    kw_ids[KWI_TABLE] = k5('t','a','b','l','e');
+    kw_ids[KWI_OUTPUT] = k6('o','u','t','p','u','t');
+    kw_ids[KWI_EVAL] = k4('e','v','a','l');
+    kw_ids[KWI_SCRATCH] = k7('s','c','r','a','t','c','h');
+    kw_ids[KWI_SWAP] = k4('s','w','a','p');
+    kw_ids[KWI_PURE] = k4('p','u','r','e');
+    kw_ids[KWI_INIT] = k4('i','n','i','t');
+    kr(); kp4('r','e','v','e'); kp4('r','s','i','b'); kp2('l','e'); kw_ids[KWI_REVERSIBLE] = intern_kbuf();
+    kw_ids[KWI_CONSUME] = k7('c','o','n','s','u','m','e');
+    kw_ids[KWI_ALIGN] = k5('a','l','i','g','n');
+    kw_ids[KWI_UNROLL] = k6('u','n','r','o','l','l');
+    kw_ids[KWI_DIFF] = k4('d','i','f','f');
+    kr(); kp4('b','o','u','n'); kp4('d','s','_','f'); kp1('n'); kw_ids[KWI_BOUNDS_FN] = intern_kbuf();
+    kw_ids[KWI_ADJOINT] = k7('a','d','j','o','i','n','t');
+    kr(); kp4('r','e','v','e'); kp4('r','s','i','b'); kp4('l','e','_','s'); kp3('t','e','p'); kw_ids[KWI_REV_STEP] = intern_kbuf();
+    kw_ids[KWI_SLICE] = k5('s','l','i','c','e');
+    kr(); kp4('f','u','s','e'); kp4('_','t','i','c'); kp2('k','s'); kw_ids[KWI_FUSE_TICKS] = intern_kbuf();
+    kw_ids[KWI_COMPTIME] = k8('c','o','m','p','t','i','m','e');
+    kr(); kp4('c','o','m','p'); kp4('t','i','m','e'); kp4('_','a','s','s'); kp3('e','r','t'); kw_ids[KWI_CT_ASSERT] = intern_kbuf();
+    kr(); kp4('c','o','m','p'); kp4('t','i','m','e'); kp4('_','f','o','r'); kw_ids[KWI_CT_FOR] = intern_kbuf();
+    kw_ids[KWI_COMB] = k4('c','o','m','b');
+    kw_ids[KWI_TROPICAL] = k8('t','r','o','p','i','c','a','l');
+    kw_ids[KWI_LUT4] = k4('l','u','t','4');
+    kw_ids[KWI_I32] = k3('i','3','2');
+    kw_ids[KWI_I64] = k3('i','6','4');
+    kw_ids[KWI_U8] = k2('u','8');
+    kw_ids[KWI_U16] = k3('u','1','6');
+    kw_ids[KWI_V128] = k4('v','1','2','8');
+    kw_ids[KWI_FIX16] = k5('f','i','x','1','6');
+    kw_ids[KWI_Q15] = k3('q','1','5');
+    kw_ids[KWI_Q12] = k3('q','1','2');
+    kw_ids[KWI_VOID] = k4('v','o','i','d');
+    kw_ids[KWI_LEN] = k3('l','e','n');
+    kw_ids[KWI_AS_I32] = k6('a','s','_','i','3','2');
+    kw_ids[KWI_SIZE_OF] = k7('s','i','z','e','_','o','f');
+    kr(); kp4('o','f','f','s'); kp4('e','t','_','o'); kp1('f'); kw_ids[KWI_OFFSET_OF] = intern_kbuf();
+    kr(); kp4('f','i','e','l'); kp4('d','_','c','o'); kp3('u','n','t'); kw_ids[KWI_FIELD_COUNT] = intern_kbuf();
+    kw_ids[KWI_FIELDS] = k6('f','i','e','l','d','s');
+    kr(); kp4('s','t','a','t'); kp4('e','_','p','t'); kp1('r'); kw_ids[KWI_STATE_PTR] = intern_kbuf();
+    kr(); kp4('s','t','a','t'); kp4('e','_','l','e'); kp1('n'); kw_ids[KWI_STATE_LEN] = intern_kbuf();
+    kr(); kp4('s','t','a','t'); kp4('e','_','h','a'); kp2('s','h'); kw_ids[KWI_STATE_HASH] = intern_kbuf();
+    kw_ids[KWI_U64] = k3('u','6','4');
+    kr(); kp4('d','i','v','_'); kp4('c','o','n','s'); kp1('t'); kw_ids[KWI_DIV_CONST] = intern_kbuf();
+    kr(); kp4('m','o','d','_'); kp4('c','o','n','s'); kp1('t'); kw_ids[KWI_MOD_CONST] = intern_kbuf();
+    kr(); kp4('d','i','v','_'); kp4('u','_','c','o'); kp3('n','s','t'); kw_ids[KWI_DIV_U_CONST] = intern_kbuf();
+    kr(); kp4('m','o','d','_'); kp4('u','_','c','o'); kp3('n','s','t'); kw_ids[KWI_MOD_U_CONST] = intern_kbuf();
+    kr(); kp4('d','i','v','_'); kp4('e','x','a','c'); kp4('t','_','c','o'); kp3('n','s','t'); kw_ids[KWI_DIV_EXACT_CONST] = intern_kbuf();
+    kr(); kp4('i','s','_','d'); kp4('i','v','_','c'); kp4('o','n','s','t'); kw_ids[KWI_IS_DIV_CONST] = intern_kbuf();
+    kw_ids[KWI_WCET] = k4('w','c','e','t');
+    kw_ids[KWI_OP_COUNT] = k8('o','p','_','c','o','u','n','t');
+    kr(); kp4('m','a','x','_'); kp4('e','r','a','s'); kp4('e','d','_','b'); kp3('i','t','s'); kw_ids[KWI_MAX_ERASED_BITS] = intern_kbuf();
+    kr(); kp4('c','o','m','p'); kp4('t','i','m','e'); kp4('_','e','r','r'); kp2('o','r'); kw_ids[KWI_CT_ERROR] = intern_kbuf();
+    kr(); kp4('f','i','e','l'); kp4('d','_','i','n'); kp3('d','e','x'); kw_ids[KWI_FIELD_INDEX] = intern_kbuf();
+    kr(); kp4('f','i','e','l'); kp4('d','_','o','f'); kp4('f','s','e','t'); kw_ids[KWI_FIELD_OFFSET] = intern_kbuf();
+    kr(); kp4('f','i','e','l'); kp4('d','_','s','i'); kp2('z','e'); kw_ids[KWI_FIELD_SIZE] = intern_kbuf();
+    kr(); kp4('s','t','a','t'); kp4('e','_','b','y'); kp3('t','e','s'); kw_ids[KWI_STATE_BYTES] = intern_kbuf();
+    kr(); kp4('i','s','_','r'); kp4('e','v','e','r'); kp4('s','i','b','l'); kp1('e'); kw_ids[KWI_IS_REVERSIBLE] = intern_kbuf();
+    kr(); kp4('r','e','v','_'); kp4('h','i','s','t'); kp4('_','b','y','t'); kp2('e','s'); kw_ids[KWI_REV_HIST_BYTES] = intern_kbuf();
+    kw_ids[KWI_STEP] = k4('s','t','e','p');
+    kw_ids[KWI_OBSERVE] = k7('o','b','s','e','r','v','e');
+    kw_ids[KWI_U32] = k3('u','3','2');
+    kw_ids[KWI_BAM16] = k5('b','a','m','1','6');
+    kw_ids[KWI_Q16] = k3('q','1','6');
+    kw_ids[KWI_Q14] = k3('q','1','4');
+    kw_ids[KWI_Q8] = k2('q','8');
+    kw_ids[KWI_I32X4] = k5('i','3','2','x','4');
+    kw_ids[KWI_U16X8] = k5('u','1','6','x','8');
+    kr(); kp4('b','a','k','e'); kp4('_','l','u','t'); kp1('4'); kw_ids[KWI_BAKE_LUT4] = intern_kbuf();
+    kr(); kp4('b','o','u','n'); kp4('d','s','_','m'); kp2('i','n'); kw_ids[KWI_BOUNDS_MIN] = intern_kbuf();
+    kr(); kp4('b','o','u','n'); kp4('d','s','_','m'); kp2('a','x'); kw_ids[KWI_BOUNDS_MAX] = intern_kbuf();
+    kw_ids[KWI_ADDR_OF] = k7('a','d','d','r','_','o','f');
+    kw_ids[KWI_MORTON] = k6('m','o','r','t','o','n');
+    kw_ids[KWI_BITSLICE] = k8('b','i','t','s','l','i','c','e');
+    kr(); kp4('i','n','c','r'); kp4('e','m','e','n'); kp3('t','a','l'); kw_ids[KWI_INCREMENTAL] = intern_kbuf();
+
+    // Populate O(1) keyword token lookup table
+    sym_kw_tok[kw_ids[KWI_USE]] = TK_USE;
+    sym_kw_tok[kw_ids[KWI_MEMORY]] = TK_MEMORY;
+    sym_kw_tok[kw_ids[KWI_CONST]] = TK_CONST;
+    sym_kw_tok[kw_ids[KWI_BUFFER]] = TK_BUFFER;
+    sym_kw_tok[kw_ids[KWI_LINEAR]] = TK_LINEAR;
+    sym_kw_tok[kw_ids[KWI_AFFINE]] = TK_AFFINE;
+    sym_kw_tok[kw_ids[KWI_STRUCT]] = TK_STRUCT;
+    sym_kw_tok[kw_ids[KWI_ENUM]] = TK_ENUM;
+    sym_kw_tok[kw_ids[KWI_MATCH]] = TK_MATCH;
+    sym_kw_tok[kw_ids[KWI_INLINE]] = TK_INLINE;
+    sym_kw_tok[kw_ids[KWI_FN]] = TK_FN;
+    sym_kw_tok[kw_ids[KWI_EXPORT]] = TK_EXPORT;
+    sym_kw_tok[kw_ids[KWI_LET]] = TK_LET;
+    sym_kw_tok[kw_ids[KWI_MUT]] = TK_MUT;
+    sym_kw_tok[kw_ids[KWI_IF]] = TK_IF;
+    sym_kw_tok[kw_ids[KWI_ELSE]] = TK_ELSE;
+    sym_kw_tok[kw_ids[KWI_WHILE]] = TK_WHILE;
+    sym_kw_tok[kw_ids[KWI_FOR]] = TK_FOR;
+    sym_kw_tok[kw_ids[KWI_PARFOR]] = TK_PARFOR;
+    sym_kw_tok[kw_ids[KWI_IN]] = TK_IN;
+    sym_kw_tok[kw_ids[KWI_BREAK]] = TK_BREAK;
+    sym_kw_tok[kw_ids[KWI_RETURN]] = TK_RETURN;
+}
+
+// ============================================================================
+// WASM Byte / LEB128 Emitters (to `wasm_out` and `cur_body`)
+// ============================================================================
+fn emit_w(v: i32) {
+    let p: i32 = gstate[10];
+    if p < WASM_CAP {
+        wasm_out[p] = v & 255;
+        gstate[10] = p + 1;
+    } else {
+        set_err(-200, 0, 0);
+    }
+}
+
+fn emit_w_uleb(val: i32) {
+    let mut v: i32 = val;
+    let mut done: i32 = 0;
+    while done == 0 {
+        let b: i32 = v & 127;
+        v = v >>> 7;
+        if v != 0 {
+            emit_w(b | 128);
+        } else {
+            emit_w(b);
+            done = 1;
+        }
+    }
+}
+
+fn emit_w_sym(sid: i32) {
+    let o: i32 = sym_off[sid];
+    let l: i32 = sym_len[sid];
+    emit_w_uleb(l);
+    let mut i: i32 = 0;
+    while i < l {
+        emit_w(sym_pool[o + i]);
+        i = i + 1;
+    }
+}
+
+fn emit_b(v: i32) {
+    let p: i32 = gstate[12];
+    if p < 262144 {
+        cur_body[p] = v & 255;
+        gstate[12] = p + 1;
+    } else {
+        set_err(-201, 0, 0);
+    }
+}
+
+fn emit_b_uleb(val: i32) {
+    let mut v: i32 = val;
+    let mut done: i32 = 0;
+    while done == 0 {
+        let b: i32 = v & 127;
+        v = v >>> 7;
+        if v != 0 {
+            emit_b(b | 128);
+        } else {
+            emit_b(b);
+            done = 1;
+        }
+    }
+}
+
+fn emit_b_sleb32(val: i32) {
+    let mut v: i32 = val;
+    let mut done: i32 = 0;
+    while done == 0 {
+        let b: i32 = v & 127;
+        v = v >> 7;
+        let sb: i32 = b & 64;
+        if (v == 0 && sb == 0) || (v == -1 && sb != 0) {
+            emit_b(b);
+            done = 1;
+        } else {
+            emit_b(b | 128);
+        }
+    }
+}
+
+fn emit_b_sleb64(val: i64) {
+    let mut v: i64 = val;
+    let mut done: i32 = 0;
+    while done == 0 {
+        let b: i32 = i32(v) & 127;
+        v = v >> 7;
+        let sb: i32 = b & 64;
+        if (v == i64(0) && sb == 0) || (v == i64(-1) && sb != 0) {
+            emit_b(b);
+            done = 1;
+        } else {
+            emit_b(b | 128);
+        }
+    }
+}
+
+fn uleb_size(val: i32) -> i32 {
+    let mut n: i32 = 1;
+    let mut v: i32 = val >>> 7;
+    while v != 0 {
+        n = n + 1;
+        v = v >>> 7;
+    }
+    n
+}

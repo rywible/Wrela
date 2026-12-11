@@ -273,6 +273,8 @@ impl<'a> FnEmitter<'a> {
             if want != Ty::Void {
                 self.push_val(res)?;
             }
+        } else if want != Ty::Void {
+            self.insns.push(Instruction::Unreachable);
         }
         Ok(())
     }

@@ -1,0 +1,853 @@
+// std/wrelac/comptime.Wrela — Fuel-Bounded Deterministic Comptime AST Interpreter
+// Powers `@comptime fn`, `comptime { ... }`, `@bake_lut4(fn, x)`, and late `const`/`comptime_assert`.
+
+use "emit_ops.Wrela";
+
+// Comptime interpreter stack frames (max 32 nested calls, 512 total bindings)
+scratch buffer ct_sym[512]: i32;
+scratch buffer ct_val[512]: i64;
+scratch buffer ct_scope[512]: i32;
+scratch buffer ct_is64[512]: u8;
+// ct_st: [0]=fuel, [1]=var_top, [2]=scope, [3]=returned, [4]=broken, [5]=call_depth, [6]=last_is64
+scratch buffer ct_st[8]: i32;
+scratch buffer ct_ret[1]: i64;
+scratch buffer lut4_bytes[16]: u8;
+
+fn ct_push_var(sym: i32, val: i64, is64: i32) {
+    let t: i32 = ct_st[1];
+    if t >= 512 { set_err(-130, 0, 0); return; }
+    ct_sym[t] = sym;
+    ct_val[t] = if is64 != 0 { val } else { i64(i32(val)) };
+    ct_scope[t] = ct_st[2];
+    ct_is64[t] = is64;
+    ct_st[1] = t + 1;
+}
+
+fn ct_find_var(sym: i32, base: i32) -> i32 {
+    let mut i: i32 = ct_st[1] - 1;
+    while i >= base {
+        if ct_sym[i] == sym { return i; }
+        i = i - 1;
+    }
+    -1
+}
+
+fn ct_pop_scope() {
+    let sc: i32 = ct_st[2];
+    let mut t: i32 = ct_st[1];
+    while t > 0 && ct_scope[t - 1] >= sc { t = t - 1; }
+    ct_st[1] = t;
+}
+
+fn ct_tick(ln: i32, cl: i32) -> i32 {
+    if has_err() != 0 { return 0; }
+    let f: i32 = ct_st[0];
+    if f <= 0 { set_err(-131, ln, cl); return 0; } // comptime fuel exhausted!
+    ct_st[0] = f - 1;
+    1
+}
+
+fn ct_eval_const_in_place(sid: i32) -> i64 {
+    let ci: i32 = find_const(sid);
+    if ci < 0 { set_err(-53, 0, 0); ct_st[6] = 0; return i64(0); }
+    if cst_evaled[ci] == 2 {
+        ct_st[6] = if cst_ty[ci] == TY_I64 { 1 } else { 0 };
+        return cst_val[ci];
+    }
+    if cst_evaled[ci] == 1 { set_err(-54, 0, 0); ct_st[6] = 0; return i64(0); }
+    cst_evaled[ci] = 1;
+    let saved_ret: i32 = ct_st[3];
+    let saved_brk: i32 = ct_st[4];
+    let saved_top: i32 = ct_st[1];
+    ct_st[3] = 0;
+    ct_st[4] = 0;
+    let v: i64 = ct_eval_expr(cst_expr[ci], saved_top);
+    ct_st[1] = saved_top;
+    ct_st[3] = saved_ret;
+    ct_st[4] = saved_brk;
+    let is64: i32 = if cst_ty[ci] == TY_I64 { 1 } else { 0 };
+    let out_v: i64 = if is64 != 0 { v } else { i64(i32(v)) };
+    cst_val[ci] = out_v;
+    cst_evaled[ci] = 2;
+    ct_st[6] = is64;
+    out_v
+}
+
+fn ct_eval_expr(nd: i32, fbase: i32) -> i64 {
+    if nd < 0 || ct_tick(nd_line[nd], nd_col[nd]) == 0 { ct_st[6] = 0; return i64(0); }
+    let k: i32 = nd_kind[nd];
+    let ln: i32 = nd_line[nd];
+    let cl: i32 = nd_col[nd];
+    if k == ND_INT {
+        let v: i64 = nd_i64[nd];
+        ct_st[6] = if v < i64(-2147483648) || v > i64(4294967295) { 1 } else { 0 };
+        return v;
+    }
+    if k == ND_COMPTIME_CALL {
+        let q: i32 = nd_a[nd];
+        if q == kw_ids[KWI_COMPTIME] { return ct_eval_expr(nd_b[nd], fbase); }
+        ct_st[6] = 0;
+        if q == kw_ids[KWI_BOUNDS_MIN] { eval_fn_static_bounds(nd_b[nd]); return sb_out[0]; }
+        if q == kw_ids[KWI_BOUNDS_MAX] { eval_fn_static_bounds(nd_b[nd]); return sb_out[1]; }
+        return eval_const_expr(nd);
+    }
+    if k == ND_COMPTIME_BLOCK {
+        return ct_eval_block(nd_a[nd], fbase);
+    }
+    if k == ND_VAR {
+        let idx: i32 = ct_find_var(nd_a[nd], fbase);
+        if idx >= 0 {
+            ct_st[6] = ct_is64[idx];
+            return ct_val[idx];
+        }
+        let ci: i32 = find_const(nd_a[nd]);
+        if ci >= 0 { return ct_eval_const_in_place(nd_a[nd]); }
+        set_err(-132, ln, cl);
+        ct_st[6] = 0;
+        return i64(0);
+    }
+    if k == ND_NEG {
+        let v: i64 = ct_eval_expr(nd_a[nd], fbase);
+        if ct_st[6] != 0 { return i64(0) - v; }
+        return i64(0 - i32(v));
+    }
+    if k == ND_BIN {
+        let op: i32 = nd_a[nd];
+        let a: i64 = ct_eval_expr(nd_b[nd], fbase);
+        let a64: i32 = ct_st[6];
+        if has_err() != 0 { ct_st[6] = 0; return i64(0); }
+        if op == BIN_LOGAND {
+            ct_st[6] = 0;
+            if a == i64(0) { return i64(0); }
+            let b: i64 = ct_eval_expr(nd_c[nd], fbase);
+            ct_st[6] = 0;
+            return i64(b != i64(0));
+        }
+        if op == BIN_LOGOR {
+            ct_st[6] = 0;
+            if a != i64(0) { return i64(1); }
+            let b: i64 = ct_eval_expr(nd_c[nd], fbase);
+            ct_st[6] = 0;
+            return i64(b != i64(0));
+        }
+        let b: i64 = ct_eval_expr(nd_c[nd], fbase);
+        let b64: i32 = ct_st[6];
+        if has_err() != 0 { ct_st[6] = 0; return i64(0); }
+        let is_sh: i32 = op == BIN_SHL || op == BIN_SHRS || op == BIN_SHRU;
+        let use64: i32 = if is_sh != 0 { a64 } else { a64 | b64 };
+        if is_sh != 0 {
+            let lim: i64 = if use64 != 0 { i64(64) } else { i64(32) };
+            if b < i64(0) || b >= lim { set_err(-121, ln, cl); ct_st[6] = 0; return i64(0); }
+            ct_st[6] = use64;
+            if use64 != 0 {
+                if op == BIN_SHL { return a << b; }
+                if op == BIN_SHRS { return a >> b; }
+                return a >>> b;
+            }
+            let a32: i32 = i32(a);
+            let b32: i32 = i32(b);
+            if op == BIN_SHL { return i64(a32 << b32); }
+            if op == BIN_SHRS { return i64(a32 >> b32); }
+            return i64(a32 >>> b32);
+        }
+        if op >= BIN_EQ {
+            ct_st[6] = 0;
+            let la: i64 = if use64 != 0 { a } else { i64(i32(a)) };
+            let rb: i64 = if use64 != 0 { b } else { i64(i32(b)) };
+            if op == BIN_EQ { return i64(la == rb); }
+            if op == BIN_NE { return i64(la != rb); }
+            if op == BIN_LT { return i64(la < rb); }
+            if op == BIN_LE { return i64(la <= rb); }
+            if op == BIN_GT { return i64(la > rb); }
+            if op == BIN_GE { return i64(la >= rb); }
+            set_err(-132, ln, cl);
+            return i64(0);
+        }
+        ct_st[6] = use64;
+        if use64 != 0 {
+            if op == BIN_ADD { return a + b; }
+            if op == BIN_SUB { return a - b; }
+            if op == BIN_MUL { return a * b; }
+            if op == BIN_AND { return a & b; }
+            if op == BIN_OR { return a | b; }
+            if op == BIN_XOR { return a ^ b; }
+        } else {
+            let a32: i32 = i32(a);
+            let b32: i32 = i32(b);
+            if op == BIN_ADD { return i64(a32 + b32); }
+            if op == BIN_SUB { return i64(a32 - b32); }
+            if op == BIN_MUL { return i64(a32 * b32); }
+            if op == BIN_AND { return i64(a32 & b32); }
+            if op == BIN_OR { return i64(a32 | b32); }
+            if op == BIN_XOR { return i64(a32 ^ b32); }
+        }
+        set_err(-132, ln, cl);
+        return i64(0);
+    }
+    if k == ND_IF_EXPR {
+        let c: i64 = ct_eval_expr(nd_a[nd], fbase);
+        if has_err() != 0 { return i64(0); }
+        if c != i64(0) { return ct_eval_block(nd_b[nd], fbase); }
+        return ct_eval_block(nd_c[nd], fbase);
+    }
+    if k == ND_BLOCK {
+        return ct_eval_block(nd, fbase);
+    }
+    if k == ND_CALL {
+        let bi: i32 = find_builtin(nd_a[nd]);
+        let ast: i32 = nd_c[nd];
+        let alen: i32 = nd_d[nd];
+        if bi >= 0 {
+            let bk: i32 = bi_kind[bi];
+            if bk == BIK_CAST_I32 || bk == BIK_CAST_TAG {
+                let v: i64 = i64(i32(ct_eval_expr(list_buf[ast], fbase)));
+                ct_st[6] = 0;
+                return v;
+            }
+            if bk == BIK_CAST_I64 {
+                let v: i64 = ct_eval_expr(list_buf[ast], fbase);
+                ct_st[6] = 1;
+                return v;
+            }
+            if bk == BIK_CAST_U64 {
+                let v: i64 = ct_eval_expr(list_buf[ast], fbase);
+                let out_v: i64 = if ct_st[6] != 0 { v } else { u64(i32(v)) };
+                ct_st[6] = 1;
+                return out_v;
+            }
+            if bk == BIK_ABS {
+                let x: i64 = ct_eval_expr(list_buf[ast], fbase);
+                if ct_st[6] != 0 { return if x < i64(0) { i64(0) - x } else { x }; }
+                let x32: i32 = i32(x);
+                return i64(if x32 < 0 { 0 - x32 } else { x32 });
+            }
+            if bk == BIK_MIN {
+                let a: i64 = ct_eval_expr(list_buf[ast], fbase);
+                let a64: i32 = ct_st[6];
+                let b: i64 = ct_eval_expr(list_buf[ast + 1], fbase);
+                ct_st[6] = a64 | ct_st[6];
+                return if a < b { a } else { b };
+            }
+            if bk == BIK_MAX {
+                let a: i64 = ct_eval_expr(list_buf[ast], fbase);
+                let a64: i32 = ct_st[6];
+                let b: i64 = ct_eval_expr(list_buf[ast + 1], fbase);
+                ct_st[6] = a64 | ct_st[6];
+                return if a > b { a } else { b };
+            }
+            if bk == BIK_SELECT {
+                let c: i64 = ct_eval_expr(list_buf[ast], fbase);
+                let t: i64 = ct_eval_expr(list_buf[ast + 1], fbase);
+                let t64: i32 = ct_st[6];
+                let f: i64 = ct_eval_expr(list_buf[ast + 2], fbase);
+                ct_st[6] = t64 | ct_st[6];
+                return if c != i64(0) { t } else { f };
+            }
+            if bk == BIK_CLAMP {
+                let x: i64 = i64(i32(ct_eval_expr(list_buf[ast], fbase)));
+                let lo: i64 = i64(i32(ct_eval_expr(list_buf[ast + 1], fbase)));
+                let hi: i64 = i64(i32(ct_eval_expr(list_buf[ast + 2], fbase)));
+                ct_st[6] = 0;
+                let m: i64 = if x > lo { x } else { lo };
+                return if m < hi { m } else { hi };
+            }
+            if bk == BIK_QMUL {
+                let a: i64 = i64(i32(ct_eval_expr(list_buf[ast], fbase)));
+                let b: i64 = i64(i32(ct_eval_expr(list_buf[ast + 1], fbase)));
+                let sh: i64 = ct_eval_expr(list_buf[ast + 2], fbase);
+                ct_st[6] = 0;
+                if sh < i64(0) || sh > i64(31) { set_err(-121, ln, cl); return i64(0); }
+                return i64(i32((a * b) >> sh));
+            }
+            if bk == BIK_SAT_ADD || bk == BIK_SAT_SUB {
+                let a: i64 = i64(i32(ct_eval_expr(list_buf[ast], fbase)));
+                let b: i64 = i64(i32(ct_eval_expr(list_buf[ast + 1], fbase)));
+                ct_st[6] = 0;
+                let r: i64 = if bk == BIK_SAT_ADD { a + b } else { a - b };
+                if r < i64(-2147483648) { return i64(-2147483648); }
+                if r > i64(2147483647) { return i64(2147483647); }
+                return r;
+            }
+            if bk == BIK_SCALAR1 {
+                let a: i32 = i32(ct_eval_expr(list_buf[ast], fbase));
+                let op1: i32 = bi_op1[bi];
+                ct_st[6] = 0;
+                if op1 == 103 { return i64(clz(a)); }
+                if op1 == 104 { return i64(ctz(a)); }
+                if op1 == 105 { return i64(popcnt(a)); }
+                let b: i32 = i32(ct_eval_expr(list_buf[ast + 1], fbase));
+                ct_st[6] = 0;
+                if op1 == 119 { return i64(rotl(a, b)); }
+                if op1 == 120 { return i64(rotr(a, b)); }
+                if op1 == 73 { return i64(lt_u(a, b)); }
+                if op1 == 77 { return i64(le_u(a, b)); }
+                if op1 == 75 { return i64(gt_u(a, b)); }
+                if op1 == 79 { return i64(ge_u(a, b)); }
+            }
+            set_err(-132, ln, cl);
+            return i64(0);
+        }
+        // User `@comptime fn` or pure scalar fn call!
+        let cfi: i32 = find_fn(nd_a[nd]);
+        if cfi < 0 || alen != fn_plen[cfi] || ct_st[5] >= 32 {
+            set_err(-132, ln, cl);
+            return i64(0);
+        }
+        // Evaluate args before pushing callee frame
+        let new_fbase: i32 = ct_st[1];
+        let ps: i32 = fn_pstart[cfi];
+        let mut i: i32 = 0;
+        while i < alen && has_err() == 0 {
+            let av: i64 = ct_eval_expr(list_buf[ast + i], fbase);
+            let p64: i32 = if pm_ty[ps + i] == TY_I64 { 1 } else { 0 };
+            ct_push_var(pm_sym[ps + i], av, p64);
+            i = i + 1;
+        }
+        if has_err() != 0 { return i64(0); }
+        let saved_ret: i32 = ct_st[3];
+        let saved_brk: i32 = ct_st[4];
+        ct_st[3] = 0;
+        ct_st[4] = 0;
+        ct_st[5] = ct_st[5] + 1;
+        let res: i64 = ct_eval_block(fn_body[cfi], new_fbase);
+        let out_v: i64 = if ct_st[3] != 0 { ct_ret[0] } else { res };
+        ct_st[5] = ct_st[5] - 1;
+        ct_st[3] = saved_ret;
+        ct_st[4] = saved_brk;
+        ct_st[1] = new_fbase;
+        let r64: i32 = if fn_ret_ty[cfi] == TY_I64 { 1 } else { 0 };
+        ct_st[6] = r64;
+        return if r64 != 0 { out_v } else { i64(i32(out_v)) };
+    }
+    set_err(-132, ln, cl);
+    i64(0)
+}
+
+fn ct_eval_stmt(st: i32, fbase: i32) {
+    if has_err() != 0 || ct_st[3] != 0 || ct_st[4] != 0 { return; }
+    if ct_tick(nd_line[st], nd_col[st]) == 0 { return; }
+    let k: i32 = nd_kind[st];
+    if k == ND_LET {
+        let v: i64 = ct_eval_expr(nd_c[st], fbase);
+        let is64: i32 = if nd_b[st] == TY_I64 { 1 } else if nd_b[st] >= 0 { 0 } else { ct_st[6] };
+        ct_push_var(nd_a[st], v, is64);
+        return;
+    }
+    if k == ND_ASSIGN && nd_kind[nd_a[st]] == ND_VAR {
+        let idx: i32 = ct_find_var(nd_a[nd_a[st]], fbase);
+        if idx < 0 { set_err(-132, nd_line[st], nd_col[st]); return; }
+        let v: i64 = ct_eval_expr(nd_b[st], fbase);
+        ct_val[idx] = if ct_is64[idx] != 0 { v } else { i64(i32(v)) };
+        return;
+    }
+    if k == ND_REVOP && nd_kind[nd_b[st]] == ND_VAR {
+        let idx: i32 = ct_find_var(nd_a[nd_b[st]], fbase);
+        if idx < 0 { set_err(-132, nd_line[st], nd_col[st]); return; }
+        let rhs: i64 = ct_eval_expr(nd_c[st], fbase);
+        let rop: i32 = nd_a[st];
+        let mut nv: i64 = ct_val[idx];
+        if rop == 0 { nv = nv + rhs; }
+        else if rop == 1 { nv = nv - rhs; }
+        else if rop == 2 { nv = nv ^ rhs; }
+        else { nv = nv * rhs; }
+        ct_val[idx] = if ct_is64[idx] != 0 { nv } else { i64(i32(nv)) };
+        return;
+    }
+    if k == ND_SWAP && nd_kind[nd_a[st]] == ND_VAR && nd_kind[nd_b[st]] == ND_VAR {
+        let ia: i32 = ct_find_var(nd_a[nd_a[st]], fbase);
+        let ib: i32 = ct_find_var(nd_a[nd_b[st]], fbase);
+        if ia < 0 || ib < 0 { set_err(-132, nd_line[st], nd_col[st]); return; }
+        let tmp: i64 = ct_val[ia];
+        ct_val[ia] = ct_val[ib];
+        ct_val[ib] = tmp;
+        return;
+    }
+    if k == ND_IF_STMT {
+        let c: i64 = ct_eval_expr(nd_a[st], fbase);
+        if c != i64(0) {
+            let _t: i64 = ct_eval_block(nd_b[st], fbase);
+        } else if nd_c[st] >= 0 {
+            let _e: i64 = ct_eval_block(nd_c[st], fbase);
+        }
+        return;
+    }
+    if k == ND_WHILE {
+        while has_err() == 0 && ct_st[3] == 0 && ct_st[4] == 0 {
+            let c: i64 = ct_eval_expr(nd_a[st], fbase);
+            if c == i64(0) { break; }
+            let _b: i64 = ct_eval_block(nd_b[st], fbase);
+        }
+        ct_st[4] = 0;
+        return;
+    }
+    if k == ND_FOR {
+        let s: i64 = ct_eval_expr(nd_b[st], fbase);
+        let e: i64 = ct_eval_expr(nd_c[st], fbase);
+        let body: i32 = nd_d[st] & BODY_MASK;
+        ct_st[2] = ct_st[2] + 1;
+        let iv_slot: i32 = ct_st[1];
+        ct_push_var(nd_a[st], s, 0);
+        let mut cur: i64 = s;
+        while cur < e && has_err() == 0 && ct_st[3] == 0 && ct_st[4] == 0 {
+            ct_val[iv_slot] = cur;
+            let _b: i64 = ct_eval_block(body, fbase);
+            cur = cur + i64(1);
+        }
+        ct_st[4] = 0;
+        ct_pop_scope();
+        ct_st[2] = ct_st[2] - 1;
+        return;
+    }
+    if k == ND_BREAK { ct_st[4] = 1; return; }
+    if k == ND_RETURN {
+        if nd_a[st] >= 0 { ct_ret[0] = ct_eval_expr(nd_a[st], fbase); }
+        else { ct_ret[0] = i64(0); }
+        ct_st[3] = 1;
+        return;
+    }
+    if k == ND_EXPR_STMT {
+        let _v: i64 = ct_eval_expr(nd_a[st], fbase);
+        return;
+    }
+    set_err(-132, nd_line[st], nd_col[st]);
+}
+
+fn ct_eval_block(blk: i32, fbase: i32) -> i64 {
+    if blk < 0 || has_err() != 0 { return i64(0); }
+    ct_st[2] = ct_st[2] + 1;
+    let st: i32 = nd_c[blk];
+    let n: i32 = nd_d[blk];
+    let mut i: i32 = 0;
+    while i < n && has_err() == 0 && ct_st[3] == 0 && ct_st[4] == 0 {
+        ct_eval_stmt(list_buf[st + i], fbase);
+        i = i + 1;
+    }
+    let mut res: i64 = i64(0);
+    if nd_a[blk] >= 0 && has_err() == 0 && ct_st[3] == 0 && ct_st[4] == 0 {
+        res = ct_eval_expr(nd_a[blk], fbase);
+    }
+    ct_pop_scope();
+    ct_st[2] = ct_st[2] - 1;
+    res
+}
+
+fn run_comptime_expr(nd: i32) -> i64 {
+    ct_st[0] = 100000;
+    ct_st[1] = 0;
+    ct_st[2] = 0;
+    ct_st[3] = 0;
+    ct_st[4] = 0;
+    ct_st[5] = 0;
+    ct_eval_expr(nd, 0)
+}
+
+fn eval_const_sym_full(sid: i32) -> i64 {
+    let ci: i32 = find_const(sid);
+    if ci < 0 { set_err(-53, 0, 0); return i64(0); }
+    if cst_evaled[ci] == 2 { return cst_val[ci]; }
+    if cst_evaled[ci] == 1 { set_err(-54, 0, 0); return i64(0); }
+    cst_evaled[ci] = 1;
+    let v: i64 = eval_const_expr_full(cst_expr[ci]);
+    cst_val[ci] = v;
+    cst_evaled[ci] = 2;
+    v
+}
+
+// ============================================================================
+// Static Abstract-Interpretation Interval Analyzer for `@bounds_min(f)` / `@bounds_max(f)`
+// ============================================================================
+scratch buffer sb_sym[128]: i32;
+scratch buffer sb_lo[128]: i64;
+scratch buffer sb_hi[128]: i64;
+// sb_out: [0]=lo, [1]=hi, [2]=n_vars, [3]=ret_lo, [4]=ret_hi, [5]=has_ret
+scratch buffer sb_out[8]: i64;
+
+fn sb_set_top() {
+    sb_out[0] = i64(-2147483648);
+    sb_out[1] = i64(2147483647);
+}
+
+fn sb_widen_all_locals() {
+    let mut j: i32 = 0;
+    while j < i32(sb_out[2]) {
+        sb_lo[j] = i64(-2147483648);
+        sb_hi[j] = i64(2147483647);
+        j = j + 1;
+    }
+}
+
+fn sb_join_ret(lo: i64, hi: i64) {
+    if sb_out[5] == i64(0) {
+        sb_out[3] = lo;
+        sb_out[4] = hi;
+        sb_out[5] = i64(1);
+    } else {
+        if lo < sb_out[3] { sb_out[3] = lo; }
+        if hi > sb_out[4] { sb_out[4] = hi; }
+    }
+}
+
+fn sb_clamp_i32(lo: i64, hi: i64) {
+    if lo < i64(-2147483648) || hi > i64(2147483647) || lo > hi {
+        sb_set_top();
+    } else {
+        sb_out[0] = lo;
+        sb_out[1] = hi;
+    }
+}
+
+fn sb_find(sym: i32) -> i32 {
+    let mut i: i32 = i32(sb_out[2]) - 1;
+    while i >= 0 {
+        if sb_sym[i] == sym { return i; }
+        i = i - 1;
+    }
+    -1
+}
+
+fn sb_eval_expr(nd: i32) {
+    if nd < 0 { sb_set_top(); return; }
+    let k: i32 = nd_kind[nd];
+    if k == ND_INT {
+        sb_clamp_i32(nd_i64[nd], nd_i64[nd]);
+        return;
+    }
+    if k == ND_VAR {
+        let idx: i32 = sb_find(nd_a[nd]);
+        if idx >= 0 { sb_out[0] = sb_lo[idx]; sb_out[1] = sb_hi[idx]; return; }
+        let ci: i32 = find_const(nd_a[nd]);
+        if ci >= 0 && cst_evaled[ci] == 2 { sb_clamp_i32(cst_val[ci], cst_val[ci]); return; }
+        sb_set_top();
+        return;
+    }
+    if k == ND_NEG {
+        sb_eval_expr(nd_a[nd]);
+        let lo: i64 = sb_out[0];
+        let hi: i64 = sb_out[1];
+        sb_clamp_i32(i64(0) - hi, i64(0) - lo);
+        return;
+    }
+    if k == ND_BIN {
+        let op: i32 = nd_a[nd];
+        sb_eval_expr(nd_b[nd]);
+        let al: i64 = sb_out[0];
+        let ah: i64 = sb_out[1];
+        sb_eval_expr(nd_c[nd]);
+        let bl: i64 = sb_out[0];
+        let bh: i64 = sb_out[1];
+        if op == BIN_ADD { sb_clamp_i32(al + bl, ah + bh); return; }
+        if op == BIN_SUB { sb_clamp_i32(al - bh, ah - bl); return; }
+        if op == BIN_MUL {
+            let p1: i64 = al * bl;
+            let p2: i64 = al * bh;
+            let p3: i64 = ah * bl;
+            let p4: i64 = ah * bh;
+            let mut mn: i64 = if p1 < p2 { p1 } else { p2 };
+            if p3 < mn { mn = p3; }
+            if p4 < mn { mn = p4; }
+            let mut mx: i64 = if p1 > p2 { p1 } else { p2 };
+            if p3 > mx { mx = p3; }
+            if p4 > mx { mx = p4; }
+            sb_clamp_i32(mn, mx);
+            return;
+        }
+        if op == BIN_AND && bl == bh && bl >= i64(0) {
+            sb_clamp_i32(i64(0), bl);
+            return;
+        }
+        if op == BIN_SHRS && bl == bh && bl >= i64(0) && bl < i64(32) {
+            sb_clamp_i32(al >> bl, ah >> bl);
+            return;
+        }
+        if op == BIN_SHRU && bl == bh && bl > i64(0) && bl < i64(32) {
+            sb_clamp_i32(i64(0), i64(4294967295) >>> bl);
+            return;
+        }
+        if op >= BIN_EQ { sb_out[0] = i64(0); sb_out[1] = i64(1); return; }
+        sb_set_top();
+        return;
+    }
+    if k == ND_CALL {
+        let bi: i32 = find_builtin(nd_a[nd]);
+        let ast: i32 = nd_c[nd];
+        if bi >= 0 {
+            let bk: i32 = bi_kind[bi];
+            if bk == BIK_CLAMP {
+                // `min(max(x, lo), hi)` is monotonically non-decreasing in all 3 args:
+                //   min_out = min(max(xl, ll), hl), max_out = min(max(xh, lh), hh)
+                sb_eval_expr(list_buf[ast]);
+                let xl: i64 = sb_out[0]; let xh: i64 = sb_out[1];
+                sb_eval_expr(list_buf[ast + 1]);
+                let ll: i64 = sb_out[0]; let lh: i64 = sb_out[1];
+                sb_eval_expr(list_buf[ast + 2]);
+                let hl: i64 = sb_out[0]; let hh: i64 = sb_out[1];
+                let lo1: i64 = if xl > ll { xl } else { ll };
+                let lo2: i64 = if lo1 < hl { lo1 } else { hl };
+                let hi1: i64 = if xh > lh { xh } else { lh };
+                let hi2: i64 = if hi1 < hh { hi1 } else { hh };
+                sb_clamp_i32(lo2, hi2);
+                return;
+            }
+            if bk == BIK_MIN {
+                sb_eval_expr(list_buf[ast]);
+                let al: i64 = sb_out[0]; let ah: i64 = sb_out[1];
+                sb_eval_expr(list_buf[ast + 1]);
+                let bl: i64 = sb_out[0]; let bh: i64 = sb_out[1];
+                sb_clamp_i32(if al < bl { al } else { bl }, if ah < bh { ah } else { bh });
+                return;
+            }
+            if bk == BIK_MAX {
+                sb_eval_expr(list_buf[ast]);
+                let al: i64 = sb_out[0]; let ah: i64 = sb_out[1];
+                sb_eval_expr(list_buf[ast + 1]);
+                let bl: i64 = sb_out[0]; let bh: i64 = sb_out[1];
+                sb_clamp_i32(if al > bl { al } else { bl }, if ah > bh { ah } else { bh });
+                return;
+            }
+            if bk == BIK_ABS {
+                sb_eval_expr(list_buf[ast]);
+                let al: i64 = sb_out[0]; let ah: i64 = sb_out[1];
+                if al <= i64(-2147483648) { sb_set_top(); return; }
+                let a1: i64 = if al < i64(0) { i64(0) - al } else { al };
+                let a2: i64 = if ah < i64(0) { i64(0) - ah } else { ah };
+                let mx: i64 = if a1 > a2 { a1 } else { a2 };
+                let mn: i64 = if al <= i64(0) && ah >= i64(0) { i64(0) } else if a1 < a2 { a1 } else { a2 };
+                sb_clamp_i32(mn, mx);
+                return;
+            }
+            if bk == BIK_SAT_ADD {
+                sb_eval_expr(list_buf[ast]);
+                let al: i64 = sb_out[0]; let ah: i64 = sb_out[1];
+                sb_eval_expr(list_buf[ast + 1]);
+                let mut rl: i64 = al + sb_out[0];
+                let mut rh: i64 = ah + sb_out[1];
+                if rl < i64(-2147483648) { rl = i64(-2147483648); }
+                if rl > i64(2147483647) { rl = i64(2147483647); }
+                if rh < i64(-2147483648) { rh = i64(-2147483648); }
+                if rh > i64(2147483647) { rh = i64(2147483647); }
+                sb_clamp_i32(rl, rh);
+                return;
+            }
+        }
+        // Any user call may mutate &mut params or have side effects: widen locals conservatively!
+        sb_widen_all_locals();
+        sb_set_top();
+        return;
+    }
+    if k == ND_IF_EXPR {
+        sb_eval_expr(nd_a[nd]);
+        sb_eval_block(nd_b[nd]);
+        let tl: i64 = sb_out[0]; let th: i64 = sb_out[1];
+        sb_widen_all_locals();
+        sb_eval_block(nd_c[nd]);
+        let el: i64 = sb_out[0]; let eh: i64 = sb_out[1];
+        sb_widen_all_locals();
+        sb_clamp_i32(if tl < el { tl } else { el }, if th > eh { th } else { eh });
+        return;
+    }
+    if k == ND_MATCH {
+        sb_eval_expr(nd_a[nd]);
+        let ast: i32 = nd_c[nd];
+        let na: i32 = nd_d[nd];
+        let mut rlo: i64 = i64(2147483647);
+        let mut rhi: i64 = i64(-2147483648);
+        let mut i: i32 = 0;
+        while i < na {
+            sb_widen_all_locals();
+            sb_eval_block(nd_d[list_buf[ast + i]] & BODY_MASK);
+            if sb_out[0] < rlo { rlo = sb_out[0]; }
+            if sb_out[1] > rhi { rhi = sb_out[1]; }
+            i = i + 1;
+        }
+        sb_widen_all_locals();
+        sb_clamp_i32(rlo, rhi);
+        return;
+    }
+    if k == ND_BLOCK {
+        sb_eval_block(nd);
+        return;
+    }
+    sb_set_top();
+}
+
+fn sb_eval_block(blk: i32) {
+    if blk < 0 { sb_set_top(); return; }
+    let saved_nv: i64 = sb_out[2];
+    let st: i32 = nd_c[blk];
+    let n: i32 = nd_d[blk];
+    let mut i: i32 = 0;
+    while i < n {
+        let s: i32 = list_buf[st + i];
+        let sk: i32 = nd_kind[s];
+        if sk == ND_LET {
+            sb_eval_expr(nd_c[s]);
+            let nv: i32 = i32(sb_out[2]);
+            if nv < 128 {
+                sb_sym[nv] = nd_a[s];
+                sb_lo[nv] = sb_out[0];
+                sb_hi[nv] = sb_out[1];
+                sb_out[2] = i64(nv + 1);
+            }
+        } else if sk == ND_ASSIGN && nd_kind[nd_a[s]] == ND_VAR {
+            let idx: i32 = sb_find(nd_a[nd_a[s]]);
+            sb_eval_expr(nd_b[s]);
+            if idx >= 0 { sb_lo[idx] = sb_out[0]; sb_hi[idx] = sb_out[1]; }
+        } else if sk == ND_RETURN {
+            sb_eval_expr(nd_a[s]);
+            sb_join_ret(sb_out[0], sb_out[1]);
+            sb_out[2] = saved_nv;
+            return;
+        } else if sk == ND_IF_STMT {
+            // Evaluate both branches so any inner `return` is soundly joined into `sb_out[3..5]`!
+            sb_eval_expr(nd_a[s]);
+            sb_widen_all_locals();
+            sb_eval_block(nd_b[s]);
+            sb_widen_all_locals();
+            if nd_c[s] >= 0 { sb_eval_block(nd_c[s]); sb_widen_all_locals(); }
+        } else if sk == ND_WHILE {
+            sb_widen_all_locals();
+            sb_eval_expr(nd_a[s]);
+            sb_eval_block(nd_b[s]);
+            sb_widen_all_locals();
+        } else if sk == ND_FOR {
+            sb_widen_all_locals();
+            sb_eval_block(nd_d[s] & BODY_MASK);
+            sb_widen_all_locals();
+        } else if sk == ND_COMPTIME_FOR {
+            sb_widen_all_locals();
+            sb_eval_block(nd_c[s]);
+            sb_widen_all_locals();
+        } else if sk == ND_EXPR_STMT {
+            sb_eval_expr(nd_a[s]);
+        } else {
+            // ND_REVOP, ND_SWAP, indirect assign, etc.: soundly widen all locals!
+            sb_widen_all_locals();
+        }
+        i = i + 1;
+    }
+    if nd_a[blk] >= 0 {
+        sb_eval_expr(nd_a[blk]);
+    } else {
+        sb_set_top();
+    }
+    sb_out[2] = saved_nv;
+}
+
+fn eval_fn_static_bounds(fn_sym_id: i32) {
+    let fi: i32 = find_fn(fn_sym_id);
+    if fi < 0 { set_err(-56, 0, 0); sb_set_top(); return; }
+    if ty_is_int32_like(fn_ret_ty[fi]) == 0 { sb_set_top(); return; }
+    let ps: i32 = fn_pstart[fi];
+    let pl: i32 = fn_plen[fi];
+    sb_out[2] = i64(0);
+    sb_out[5] = i64(0);
+    let mut i: i32 = 0;
+    while i < pl && i < 128 {
+        sb_sym[i] = pm_sym[ps + i];
+        sb_lo[i] = i64(-2147483648);
+        sb_hi[i] = i64(2147483647);
+        sb_out[2] = i64(i + 1);
+        i = i + 1;
+    }
+    let body: i32 = fn_body[fi];
+    sb_eval_block(body);
+    if nd_a[body] >= 0 {
+        sb_join_ret(sb_out[0], sb_out[1]);
+    }
+    if sb_out[5] != i64(0) {
+        sb_out[0] = sb_out[3];
+        sb_out[1] = sb_out[4];
+    } else {
+        sb_set_top();
+    }
+}
+
+fn eval_const_expr_full(nd: i32) -> i64 {
+    run_comptime_expr(nd)
+}
+
+fn expr_needs_post_synth_rec(nd: i32, depth: i32) -> i32 {
+    if nd < 0 { return 0; }
+    if depth >= 16 { return 1; }
+    let k: i32 = nd_kind[nd];
+    if k == ND_VAR {
+        let ci: i32 = find_const(nd_a[nd]);
+        if ci >= 0 && cst_evaled[ci] == 0 {
+            return expr_needs_post_synth_rec(cst_expr[ci], depth + 1);
+        }
+        return 0;
+    }
+    if k == ND_COMPTIME_CALL {
+        let q: i32 = nd_a[nd];
+        if q == kw_ids[KWI_IS_REVERSIBLE] || q == kw_ids[KWI_OP_COUNT] || q == kw_ids[KWI_WCET]
+            || q == kw_ids[KWI_MAX_ERASED_BITS] || q == kw_ids[KWI_BOUNDS_MIN] || q == kw_ids[KWI_BOUNDS_MAX]
+        { return 1; }
+        if q == kw_ids[KWI_COMPTIME] { return expr_needs_post_synth_rec(nd_b[nd], depth + 1); }
+        return 0;
+    }
+    if k == ND_COMPTIME_BLOCK || k == ND_CALL || k == ND_IF_EXPR || k == ND_BLOCK { return 1; }
+    if k == ND_NEG { return expr_needs_post_synth_rec(nd_a[nd], depth + 1); }
+    if k == ND_BIN {
+        if expr_needs_post_synth_rec(nd_b[nd], depth + 1) != 0 { return 1; }
+        return expr_needs_post_synth_rec(nd_c[nd], depth + 1);
+    }
+    0
+}
+
+fn eval_late_consts_full(allow_post_synth: i32) {
+    let nc: i32 = gstate[14];
+    let mut i: i32 = 0;
+    while i < nc && has_err() == 0 {
+        if cst_evaled[i] == 0 {
+            if allow_post_synth != 0 || expr_needs_post_synth_rec(cst_expr[i], 0) == 0 {
+                eval_const_sym_full(cst_sym[i]);
+            }
+        }
+        i = i + 1;
+    }
+}
+
+fn verify_comptime_asserts_full() {
+    let na: i32 = gstate[26];
+    let mut i: i32 = 0;
+    while i < na && has_err() == 0 {
+        let ex: i32 = ct_assert_expr[i];
+        let v: i64 = eval_const_expr_full(ex);
+        if has_err() == 0 && v == i64(0) {
+            set_err(-60, nd_line[ex], nd_col[ex]);
+            return;
+        }
+        i = i + 1;
+    }
+}
+
+// Bake `@bake_lut4(fn_sym, x)`: runs `fn_sym(0..15)` through comptime interpreter into `lut4_bytes[0..16]`!
+// Returns 1 if all outputs fit in signed i8 [-128, 127], 0 if unsigned u8 [0, 255], or sets error -133.
+fn bake_lut4_table(fn_s: i32, ln: i32, cl: i32) -> i32 {
+    let cfi: i32 = find_fn(fn_s);
+    if cfi < 0 || fn_plen[cfi] != 1 { set_err(-133, ln, cl); return 0; }
+    let ps: i32 = fn_pstart[cfi];
+    let mut all_i8: i32 = 1;
+    let mut all_u8: i32 = 1;
+    let mut x: i32 = 0;
+    while x < 16 && has_err() == 0 {
+        ct_st[0] = 100000;
+        ct_st[1] = 0;
+        ct_st[2] = 0;
+        ct_st[3] = 0;
+        ct_st[4] = 0;
+        ct_st[5] = 0;
+        ct_push_var(pm_sym[ps], i64(x), 0);
+        let res: i64 = ct_eval_block(fn_body[cfi], 0);
+        let out_v: i64 = if ct_st[3] != 0 { ct_ret[0] } else { res };
+        if out_v < i64(-128) || out_v > i64(127) { all_i8 = 0; }
+        if out_v < i64(0) || out_v > i64(255) { all_u8 = 0; }
+        lut4_bytes[x] = i32(out_v) & 255;
+        x = x + 1;
+    }
+    if all_i8 == 0 && all_u8 == 0 {
+        set_err(-133, ln, cl);
+        return 0;
+    }
+    all_i8
+}

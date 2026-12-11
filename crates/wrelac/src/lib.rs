@@ -39,6 +39,7 @@ use ir::{verify_module, IrFunc, IrModule, IrOp, Ty, ValId};
 use ir_opt::{optimize_ir_module_with_flags, OptFlags, OptStats};
 use lower_ir::lower_core_to_ir;
 use parser::{load_program, load_program_in_memory, parse_source};
+pub use parser::bundle_program_source;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
