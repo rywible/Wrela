@@ -231,7 +231,7 @@ impl DesugarCtx {
             .unwrap_or(Ownership::Copy)
     }
 
-    fn is_buffer_root<'a>(&'a self, e: &'a Expr) -> Option<(&'a BufferLayout, Vec<&'a Expr>, Option<&'a str>)> {
+    fn is_buffer_root<'a>(&'a self, e: &'a Expr, env: &HashMap<String, Type>) -> Option<(&'a BufferLayout, Vec<&'a Expr>, Option<&'a str>)> {
         let mut field: Option<&str> = None;
         let mut cur = e;
         if let Expr::Field(base, f) = cur {
@@ -244,9 +244,11 @@ impl DesugarCtx {
             cur = base;
         }
         if let Expr::Var(nm) = cur {
-            if let Some(bl) = self.buffers.get(nm) {
-                rev_indices.reverse();
-                return Some((bl, rev_indices, field));
+            if !env.contains_key(nm) {
+                if let Some(bl) = self.buffers.get(nm) {
+                    rev_indices.reverse();
+                    return Some((bl, rev_indices, field));
+                }
             }
         }
         None
@@ -451,7 +453,7 @@ impl DesugarCtx {
         };
 
         // Case 1: Global buffer or sub-slice `&BUF`, `&BUF[row]`, `&mut BUF[r]`
-        if let Some((bl, indices, field)) = self.is_buffer_root(inner) {
+        if let Some((bl, indices, field)) = self.is_buffer_root(inner, env) {
             if field.is_some() {
                 return Err(format!(
                     "cannot take slice of struct field in call to '{callee_name}'"
@@ -997,7 +999,7 @@ impl DesugarCtx {
             Expr::RefMut(x) => self.expr_surface_ty(x, env).map(|t| Type::RefMut(Box::new(t))),
             Expr::StructLit(sn, _) => Some(Type::Struct(sn.clone())),
             Expr::Field(base, fname) => {
-                if let Some((bl, _, Some(f))) = self.is_buffer_root(e) {
+                if let Some((bl, _, Some(f))) = self.is_buffer_root(e, env) {
                     if let Type::Struct(sn) = &bl.elem_ty {
                         return self
                             .structs
@@ -1030,7 +1032,7 @@ impl DesugarCtx {
                 None
             }
             Expr::Index(_, _) => {
-                if let Some((bl, _, None)) = self.is_buffer_root(e) {
+                if let Some((bl, _, None)) = self.is_buffer_root(e, env) {
                     return Some(bl.elem_ty.clone());
                 }
                 if let Some((_, et, _, Some(_), None)) = self.match_slice_root(e, env, false) {
@@ -1134,7 +1136,7 @@ impl DesugarCtx {
                 Ok(res)
             }
             Expr::Index(_, _) => {
-                let base_addr = if let Some((bl, indices, field)) = self.is_buffer_root(e) {
+                let base_addr = if let Some((bl, indices, field)) = self.is_buffer_root(e, env) {
                     if field.is_some() {
                         return Err("nested struct-in-struct buffer field not supported yet".into());
                     }
@@ -1552,8 +1554,10 @@ impl DesugarCtx {
         match e {
             Expr::Int(v) => Ok(Expr::Int(*v)),
             Expr::Var(nm) => {
-                if let Some((_, val)) = self.consts.get(nm) {
-                    return Ok(Expr::Int(*val));
+                if !env.contains_key(nm) {
+                    if let Some((_, val)) = self.consts.get(nm) {
+                        return Ok(Expr::Int(*val));
+                    }
                 }
                 lin.check_alive(nm)?;
                 Ok(Expr::Var(nm.clone()))
@@ -1660,7 +1664,7 @@ impl DesugarCtx {
                 Ok(Expr::Bin(*op, Box::new(da), Box::new(db)))
             }
             Expr::Field(base, fname) => {
-                if let Some((bl, indices, Some(f))) = self.is_buffer_root(e) {
+                if let Some((bl, indices, Some(f))) = self.is_buffer_root(e, env) {
                     let bl_c = bl.clone();
                     let idx_owned: Vec<Expr> = indices.into_iter().cloned().collect();
                     let idx_refs: Vec<&Expr> = idx_owned.iter().collect();
@@ -1700,7 +1704,7 @@ impl DesugarCtx {
                 Err(format!("cannot access field '.{fname}' on non-struct expression"))
             }
             Expr::Index(_, _) => {
-                if let Some((bl, indices, field)) = self.is_buffer_root(e) {
+                if let Some((bl, indices, field)) = self.is_buffer_root(e, env) {
                     let bl_c = bl.clone();
                     let idx_owned: Vec<Expr> = indices.into_iter().cloned().collect();
                     let idx_refs: Vec<&Expr> = idx_owned.iter().collect();
@@ -1729,7 +1733,7 @@ impl DesugarCtx {
                     if args.len() != 1 {
                         return Err("addr_of expects 1 argument (buffer, slice, or element)".into());
                     }
-                    if let Some((bl, indices, field)) = self.is_buffer_root(&args[0]) {
+                    if let Some((bl, indices, field)) = self.is_buffer_root(&args[0], env) {
                         let bl_c = bl.clone();
                         let idx_owned: Vec<Expr> = indices.into_iter().cloned().collect();
                         let idx_refs: Vec<&Expr> = idx_owned.iter().collect();
@@ -1932,10 +1936,20 @@ impl DesugarCtx {
                     }
                     let fields = self.desugar_struct_expr(expr, &sn, env, lin, out)?;
                     lin.register(name, &sn, self.struct_ownership(&sn));
-                    for (fnm, _, fexpr) in fields {
+                    let mut tmps = Vec::with_capacity(fields.len());
+                    for (fnm, fty, fexpr) in fields {
+                        let t = self.fresh("stmp");
+                        out.push(Stmt::Let {
+                            name: t.clone(),
+                            ty: Some(core_ty(&fty)),
+                            expr: fexpr,
+                        });
+                        tmps.push((fnm, t));
+                    }
+                    for (fnm, t) in tmps {
                         out.push(Stmt::Assign {
                             name: format!("{name}__{fnm}"),
-                            expr: fexpr,
+                            expr: Expr::Var(t),
                         });
                     }
                     return Ok(());
@@ -1966,7 +1980,7 @@ impl DesugarCtx {
                         }
                     }
                 }
-                if let Some((bl, indices, field)) = self.is_buffer_root(target) {
+                if let Some((bl, indices, field)) = self.is_buffer_root(target, env) {
                     let bl_c = bl.clone();
                     self.check_buffer_writable(&bl_c)?;
                     let idx_owned: Vec<Expr> = indices.into_iter().cloned().collect();
@@ -2054,15 +2068,21 @@ impl DesugarCtx {
             }
             Stmt::RevOp { op, target, rhs } => {
                 let t_ty = self.expr_surface_ty(target, env).unwrap_or(Type::I32);
+                let r_ty = self.expr_surface_ty(rhs, env).unwrap_or(Type::I32);
                 let combine = |cur: Expr, r: Expr| -> Expr {
                     if t_ty == Type::V128 {
+                        let r_vec = if *op == RevOpKind::MulEq && r_ty != Type::V128 {
+                            Expr::Call("i32x4_splat".into(), vec![r])
+                        } else {
+                            r
+                        };
                         let fnm = match op {
                             RevOpKind::XorEq => "v128_xor",
                             RevOpKind::AddEq => "i32x4_add",
                             RevOpKind::SubEq => "i32x4_sub",
                             RevOpKind::MulEq => "i32x4_mul",
                         };
-                        Expr::Call(fnm.into(), vec![cur, r])
+                        Expr::Call(fnm.into(), vec![cur, r_vec])
                     } else {
                         let bop = match op {
                             RevOpKind::XorEq => BinOp::Xor,
@@ -2101,7 +2121,7 @@ impl DesugarCtx {
                         }
                     }
                 }
-                if let Some((bl, indices, field)) = self.is_buffer_root(target) {
+                if let Some((bl, indices, field)) = self.is_buffer_root(target, env) {
                     let bl_c = bl.clone();
                     self.check_buffer_writable(&bl_c)?;
                     let idx_owned: Vec<Expr> = indices.into_iter().cloned().collect();
@@ -2163,7 +2183,7 @@ impl DesugarCtx {
                                          lin: &mut LinState,
                                          out: &mut Vec<Stmt>|
                  -> Result<Option<(Expr, Type)>, String> {
-                    if let Some((bl, idx, f)) = ctx.is_buffer_root(p) {
+                    if let Some((bl, idx, f)) = ctx.is_buffer_root(p, env) {
                         let bl_c = bl.clone();
                         ctx.check_buffer_writable(&bl_c)?;
                         let idx_own: Vec<Expr> = idx.into_iter().cloned().collect();

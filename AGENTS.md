@@ -43,3 +43,42 @@ must strictly obey the rules below.
   verified on the current commit.
 - Keep `crates/wrelac` (the compiler library) free of runtime/ML dependencies so it compiles fast
   and can be embedded cleanly in both the host runner and nested inner sandboxes.
+
+## 3. Compiler Split, Locked Oracle & Stage 0 Cutover Policy
+
+The compiler and test architecture follows the cutover plan in `docs/DST_TEST_TOOLCHAIN_PLAN.md`.
+Every agent must respect the exact component split below:
+
+1. **Current status (`pre-cutover`, Milestones M1–M6 pending):**
+   - `std/wrelac/` is the self-hosted `.Wrela` compiler (`Dev` and `Prod` modes, `s2 == s3` bit-exact
+     fixed point).
+   - `crates/wrelac/` remains active in the workspace as the Stage 0 Rust bootstrap compiler and
+     differential reference until M1–M7 complete.
+2. **Target architecture (`post-cutover`, Milestone M7 onward):**
+   - **Active compiler (`std/wrelac/`):** Pure `.Wrela` self-hosted compiler (`Dev` and `Prod`),
+     bootstrapped from the frozen seed `std/wrela_spec/s2_dev_seed.wasm`.
+   - **Locked spec oracle (`std/wrela_spec/`):** Small (~600–800 LOC) `.Wrela` AST interpreter and
+     static rule checker, hash-locked in `std/wrela_spec/SPEC.sha256` together with its frozen
+     `spec_oracle.wasm` and `s2_dev_seed.wasm`.
+   - **Single compiler test toolchain (`std/wrela_dst/` + generic 5-opcode Rust hypervisor):** All
+     typed AST generation, byte-shuttling control (`driver.Wrela`), choice-stream/Perses shrinking,
+     fault injection, EMI mutation, coverage gating, and invariant checks live in `.Wrela`
+     (`std/wrela_dst/`). Rust (`crates/wrela-runtime/src/dst_bridge.rs`, 60–80 LOC) is a generic
+     5-opcode Wasmtime hypervisor (`CMD_LOAD`, `CMD_COPY`, `CMD_CALL`, `CMD_SHA256`, `CMD_DONE`)
+     with zero DST/compiler logic.
+   - **Archived Stage 0 Rust compiler (`archive/wrelac-stage0/`):** After M7, `crates/wrelac/` moves
+     to `archive/wrelac-stage0/` (excluded from `[workspace]` in `Cargo.toml`) and stays in-repo
+     strictly for reference and emergency bootstrap recovery.
+3. **Mechanically enforced oracle & archive rules:**
+   - **Never compile the locked oracle with the live compiler under test (mechanically enforced):**
+     `std/wrela_spec/main.Wrela` may only be built via `wrelac oracle-rebuild` using audited
+     Stage 0 `-O0` (pre-cutover) or frozen `std/wrela_spec/s2_dev_seed.wasm` with `mode = 0`
+     (post-cutover). Startup re-derives `spec_oracle.wasm` in memory (~2 ms) and fails immediately
+     on any bit mismatch; `s2_dev_seed.wasm` updates only through `wrelac seed-ratchet` (100k-seed
+     Diverse Double-Compile soak), and CI rejects commits touching both `std/wrelac/` and
+     `s2_dev_seed.wasm`.
+   - **Never edit `std/wrela_spec/` casually:** Touch it only for deliberate language-spec changes,
+     and refresh `SPEC.sha256` explicitly. Every new language feature must add both its semantics in
+     `std/wrela_spec/` and its generator production in `std/wrela_dst/gen.Wrela`.
+   - **Never delete `archive/wrelac-stage0/` and never develop new features in it:** Keep it intact
+     as a read-only reference and emergency bootstrap fallback.

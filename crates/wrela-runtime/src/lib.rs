@@ -42,7 +42,7 @@ impl WrelaEngine {
 
     pub fn load_compiled_unmetered(&self, compiled: &CompileOutput) -> Result<Cartridge, String> {
         let module = Module::new(&self.engine, &compiled.wasm_bytes)
-            .map_err(|e| format!("wasmtime module compile failed: {e}"))?;
+            .map_err(|e| format!("wasmtime module compile failed: {e:#}"))?;
         let mut store = Store::new(&self.engine, ());
         let instance = Instance::new(&mut store, &module, &[])
             .map_err(|e| format!("wasmtime instantiation failed (0 imports expected): {e}"))?;
@@ -57,7 +57,7 @@ impl WrelaEngine {
 
     pub fn load_raw_wasm_unmetered(&self, wasm_bytes: &[u8]) -> Result<Cartridge, String> {
         let module = Module::new(&self.engine, wasm_bytes)
-            .map_err(|e| format!("wasmtime raw module compile failed: {e}"))?;
+            .map_err(|e| format!("wasmtime raw module compile failed: {e:#}"))?;
         let mut store = Store::new(&self.engine, ());
         let instance = Instance::new(&mut store, &module, &[])
             .map_err(|e| format!("wasmtime raw instantiation failed: {e}"))?;
@@ -76,7 +76,7 @@ impl WrelaEngine {
         fuel_budget: u64,
     ) -> Result<Cartridge, String> {
         let module = Module::new(&self.engine, &compiled.wasm_bytes)
-            .map_err(|e| format!("wasmtime module compile failed: {e}"))?;
+            .map_err(|e| format!("wasmtime module compile failed: {e:#}"))?;
         let mut store = Store::new(&self.engine, ());
         store
             .set_fuel(fuel_budget)
