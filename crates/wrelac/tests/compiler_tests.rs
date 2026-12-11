@@ -2727,3 +2727,22 @@ fn adversarial_reaudit_compiler_soundness_regressions() {
     assert!(final_mse < init_mse * 0.01, "fit_params_dual must optimize gate: init={init_mse}, final={final_mse}");
     assert!((fitted[6] - 65536 * 3).abs() < 4096);
 }
+
+#[test]
+fn deep_nesting_returns_error_instead_of_overflowing_the_stack() {
+    let opts = CompileOptions::default();
+    let src = format!(
+        "@step export fn f() -> i32 {{ {} 0 {} }}",
+        "(".repeat(2000),
+        ")".repeat(2000)
+    );
+    let err = compile_source(&src, "deep_nest.Wrela", &opts)
+        .expect_err("2000 nested parens must be rejected, not accepted");
+    assert!(err.contains("nesting depth"), "expected a depth error, got: {err}");
+
+    // Spaces keep the lexer from folding `&&` into one token.
+    let ty_src = format!("@step export fn g(x: {}i32) -> i32 {{ 0 }}", "& ".repeat(2000));
+    let err = compile_source(&ty_src, "deep_type.Wrela", &opts)
+        .expect_err("2000 nested reference types must be rejected, not accepted");
+    assert!(err.contains("nesting depth"), "expected a depth error, got: {err}");
+}

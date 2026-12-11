@@ -1001,14 +1001,23 @@ fn verify_block(
                 }
             }
             IrOp::Unary(d, _, a) => {
-                check_val(f, *a, defined)?;
+                if check_val(f, *a, defined)? == Ty::Void {
+                    return Err(format!("IR verify ({}): unary operand cannot be Void", f.name));
+                }
                 let dt = f.vals.get(d.0 as usize).copied().unwrap_or(Ty::Void);
+                if dt == Ty::Void {
+                    return Err(format!("IR verify ({}): unary result cannot be Void", f.name));
+                }
                 define_val(f, *d, dt, defined)?;
             }
             IrOp::Binary(d, _, a, b) => {
-                check_val(f, *a, defined)?;
-                check_val(f, *b, defined)?;
+                if check_val(f, *a, defined)? == Ty::Void || check_val(f, *b, defined)? == Ty::Void {
+                    return Err(format!("IR verify ({}): binary operands cannot be Void", f.name));
+                }
                 let dt = f.vals.get(d.0 as usize).copied().unwrap_or(Ty::Void);
+                if dt == Ty::Void {
+                    return Err(format!("IR verify ({}): binary result cannot be Void", f.name));
+                }
                 define_val(f, *d, dt, defined)?;
             }
             IrOp::QMul { dst, a, b, frac_bits } => {
@@ -1053,10 +1062,28 @@ fn verify_block(
                         f.name, op, lane, max_lane
                     ));
                 }
+                let is_replace = matches!(
+                    op,
+                    LaneOp::I8x16Replace
+                        | LaneOp::I16x8Replace
+                        | LaneOp::I32x4Replace
+                        | LaneOp::I64x2Replace
+                );
+                if is_replace != val.is_some() {
+                    return Err(format!(
+                        "IR verify ({}): SimdLane {:?} requires val {}",
+                        f.name,
+                        op,
+                        if is_replace { "Some" } else { "None" }
+                    ));
+                }
                 if let Some(v) = val {
                     check_val(f, *v, defined)?;
                 }
                 let dt = f.vals.get(dst.0 as usize).copied().unwrap_or(Ty::Void);
+                if dt == Ty::Void {
+                    return Err(format!("IR verify ({}): SimdLane result cannot be Void", f.name));
+                }
                 define_val(f, *dst, dt, defined)?;
             }
             IrOp::SimdShuffle { dst, a, b, lanes } => {
@@ -1105,8 +1132,15 @@ fn verify_block(
                         return Err(format!("IR verify ({}): call '{}' arg {:?} != {:?}", f.name, cf.name, at, pt));
                     }
                 }
-                if let Some(d) = dst {
-                    define_val(f, *d, cf.ret, defined)?;
+                match (dst, cf.ret) {
+                    (Some(d), rt) => define_val(f, *d, rt, defined)?,
+                    (None, Ty::Void) => {}
+                    (None, rt) => {
+                        return Err(format!(
+                            "IR verify ({}): call to '{}' returns {:?} but has no destination",
+                            f.name, cf.name, rt
+                        ));
+                    }
                 }
             }
             IrOp::If { dst, cond, then_blk, else_blk } => {
@@ -1163,14 +1197,21 @@ fn verify_block(
                 verify_block(m, f, fi, body, &mut d_body)?;
             }
             IrOp::Break | IrOp::Trap => {}
-            IrOp::Return(opt) => {
-                if let Some(v) = opt {
+            IrOp::Return(opt) => match opt {
+                Some(v) => {
                     let vt = check_val(f, *v, defined)?;
                     if vt != f.ret {
                         return Err(format!("IR verify ({}): return {:?} != {:?}", f.name, vt, f.ret));
                     }
                 }
-            }
+                None if f.ret != Ty::Void => {
+                    return Err(format!(
+                        "IR verify ({}): return without value in {:?} function",
+                        f.name, f.ret
+                    ));
+                }
+                None => {}
+            },
         }
     }
     if let Some(r) = blk.result {
@@ -2485,6 +2526,18 @@ fn eval_binary(op: IrBinOp, a: RtVal, b: RtVal) -> RtVal {
                 }
                 i128::from_le_bytes(o)
             }
+            IrBinOp::I64x2GeS => {
+                let ba = x.to_le_bytes();
+                let bb = y.to_le_bytes();
+                let mut o = [0u8; 16];
+                for i in 0..2 {
+                    let xa = i64::from_le_bytes(ba[i * 8..i * 8 + 8].try_into().unwrap());
+                    let xb = i64::from_le_bytes(bb[i * 8..i * 8 + 8].try_into().unwrap());
+                    let r: i64 = if xa >= xb { -1 } else { 0 };
+                    o[i * 8..i * 8 + 8].copy_from_slice(&r.to_le_bytes());
+                }
+                i128::from_le_bytes(o)
+            }
             IrBinOp::I64x2ExtMulLo | IrBinOp::I64x2ExtMulHi => {
                 let ba = x.to_le_bytes();
                 let bb = y.to_le_bytes();
@@ -2587,7 +2640,7 @@ fn eval_binary(op: IrBinOp, a: RtVal, b: RtVal) -> RtVal {
                             o[i * 4..i * 4 + 4].copy_from_slice(&xa.wrapping_mul(xb).to_le_bytes());
                         }
                     }
-                    _ => {}
+                    _ => unreachable!("unimplemented v128 binop in Tier-0 interpreter: {:?}", op),
                 }
                 i128::from_le_bytes(o)
             }
@@ -2653,4 +2706,27 @@ pub fn eval_fwht8_v128(v: i128, checked: bool) -> Result<i128, String> {
         ob[2 * i..2 * i + 2].copy_from_slice(&out_lanes[i].to_le_bytes());
     }
     Ok(i128::from_le_bytes(ob))
+}
+
+#[cfg(test)]
+mod interp_simd_tests {
+    use super::*;
+
+    fn v128(hi: i64, lo: i64) -> RtVal {
+        RtVal::V128((((hi as u64 as u128) << 64) | (lo as u64 as u128)) as i128)
+    }
+
+    fn lanes(v: RtVal) -> (i64, i64) {
+        let out = v.as_v128();
+        ((out >> 64) as i64, out as u64 as i64)
+    }
+
+    #[test]
+    fn i64x2_ge_matches_signed_lane_semantics() {
+        assert_eq!(lanes(eval_binary(IrBinOp::I64x2GeS, v128(5, -3), v128(5, 7))), (-1, 0));
+        assert_eq!(
+            lanes(eval_binary(IrBinOp::I64x2GeS, v128(i64::MIN, i64::MAX), v128(i64::MAX, i64::MIN))),
+            (0, -1)
+        );
+    }
 }

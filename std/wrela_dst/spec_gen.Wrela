@@ -1,0 +1,183 @@
+// std/wrela_dst/spec_gen.Wrela — Spec-driven generic CoreProgram expression
+// generator (Phase 2 generic-engine path). Candidate node kinds, generation
+// patterns, and type-classes come from the GENPAT tables generated from
+// std/spec_db.txt (see spec_tables.Wrela, pinned by spec_db.rs tests); this
+// engine interprets those tables instead of hand-writing per-kind generation
+// logic. Scalar types only; aggregates/refs/slices stay on the handwritten
+// gen.Wrela paths. Returns a node id, or -1 when a pattern does not apply
+// (caller retries another row / falls back to a leaf constant).
+
+use "spec_tables.Wrela";
+
+fn spec_gen_leaf(want_ty: i32) -> i32 {
+    if want_ty == TY_I64 {
+        let lo: i32 = choose_corner_i32();
+        let hi: i32 = choose_u32(5) - 2;
+        return cp_int64(lo, hi);
+    }
+    if want_ty == TY_U8 { return cp_int32(TY_U8, choose_u32(256)); }
+    if want_ty == TY_U16 { return cp_int32(TY_U16, choose_u32(65536)); }
+    cp_int32(want_ty, choose_corner_i32())
+}
+
+// Pattern 3 (NK_BINOP) numeric op selection, mirroring gen.Wrela's per-type
+// valid-op subsets. Comparisons/logicals are only offered for i32 results.
+fn spec_gen_binop_op(want_ty: i32) -> i32 {
+    if want_ty == TY_I64 {
+        let p: i32 = choose_u32(11);
+        if p < 9 { return p; }
+        if p == 9 { return OP_MIN; }
+        return OP_MAX;
+    }
+    if want_ty == TY_FIX16 || want_ty == TY_Q15 || want_ty == TY_Q12 {
+        return choose_u32(3); // ADD / SUB / MUL only (fixed-point safe)
+    }
+    if want_ty == TY_BAM16 {
+        let p: i32 = choose_u32(8);
+        if p < 6 { return p; }
+        if p == 6 { return OP_MIN; }
+        return OP_MAX;
+    }
+    if want_ty == TY_U8 || want_ty == TY_U16 {
+        let p: i32 = choose_u32(11);
+        if p < 9 { return p; }
+        if p == 9 { return OP_MIN; }
+        return OP_MAX;
+    }
+    // TY_I32 (and anything else scalar): 25% comparisons/logicals, else numeric.
+    if choose_bool(25) != 0 {
+        return OP_EQ + choose_u32(8); // EQ..LOGOR, result i32
+    }
+    let p: i32 = choose_u32(14);
+    if p < 9 { return p; } // ADD..SHRU
+    if p == 9 { return OP_MIN; }
+    if p == 10 { return OP_MAX; }
+    if p == 11 { return OP_SAT_ADD; }
+    if p == 12 { return OP_SAT_SUB; }
+    OP_Q16_MUL
+}
+
+fn spec_gen_dispatch(pat: i32, want_ty: i32, depth: i32) -> i32 {
+    if pat == 1 { return spec_gen_leaf(want_ty); }
+    if pat == 2 {
+        let li: i32 = sc_find_scalar_local(want_ty);
+        if li >= 0 && choose_bool(60) != 0 {
+            return cp_node(NK_LOCAL, want_ty, li, 0, 0);
+        }
+        return spec_gen_leaf(want_ty);
+    }
+    if pat == 3 {
+        let op: i32 = spec_gen_binop_op(want_ty);
+        let lhs: i32 = spec_gen_expr(want_ty, depth - 1);
+        let mut rhs: i32 = 0;
+        if op == OP_SHL || op == OP_SHRS || op == OP_SHRU {
+            if want_ty == TY_I64 {
+                rhs = cp_int64(choose_u32(64), 0);
+            } else {
+                rhs = cp_int32(want_ty, choose_u32(32));
+            }
+        } else {
+            rhs = spec_gen_expr(want_ty, depth - 1);
+        }
+        let rty: i32 = if (op >= OP_EQ && op <= OP_LOGOR) || (op >= OP_LT_U && op <= OP_GE_U) { TY_I32 } else { want_ty };
+        if rty != want_ty {
+            return cp_node(NK_BINOP, want_ty, OP_ADD, lhs, rhs);
+        }
+        return cp_node(NK_BINOP, rty, op, lhs, rhs);
+    }
+    if pat == 5 {
+        // UNOP (i32/i64 only, enforced by type-class 2): NEG/BITNOT/LOGNOT/ABS/CLZ/CTZ/POPCNT.
+        let uop: i32 = choose_u32(7);
+        let inner: i32 = spec_gen_expr(want_ty, depth - 1);
+        return cp_node(NK_UNOP, want_ty, uop, inner, 0);
+    }
+    if pat == 6 {
+        let cmp_op: i32 = OP_EQ + choose_u32(6); // EQ..GE
+        let ca: i32 = spec_gen_expr(TY_I32, depth - 1);
+        let cb: i32 = spec_gen_expr(TY_I32, depth - 1);
+        let cond: i32 = cp_node(NK_BINOP, TY_I32, cmp_op, ca, cb);
+        let tv: i32 = spec_gen_expr(want_ty, depth - 1);
+        let ev: i32 = spec_gen_expr(want_ty, depth - 1);
+        return cp_node(NK_IF_EXPR, want_ty, cond, tv, ev);
+    }
+    if pat == 7 {
+        // CALL (i32 only): pure scalar helpers, mirroring gen.Wrela's guards.
+        if cp_cnt[3] <= 0 { return -1; }
+        let hfi: i32 = choose_u32(cp_cnt[3]);
+        let hfl: i32 = cp_fn[hfi * 12];
+        let hrty: i32 = cp_fn[hfi * 12 + 1];
+        let hnp: i32 = cp_fn[hfi * 12 + 2];
+        if hrty != TY_I32 || (hfl & 8) == 0 || hnp < 1 || hnp > 2 { return -1; }
+        let p0: i32 = cp_fn[hfi * 12 + 5];
+        let p1: i32 = cp_fn[hfi * 12 + 6];
+        if ty_mod(p0) != 0 { return -1; }
+        if hnp == 2 && ty_mod(p1) != 0 { return -1; }
+        let loff: i32 = cp_lst_reserve(hnp);
+        cp_lst[loff] = spec_gen_expr(p0, depth - 1);
+        if hnp == 2 { cp_lst[loff + 1] = spec_gen_expr(p1, depth - 1); }
+        return cp_node(NK_CALL, TY_I32, hfi, loff, hnp);
+    }
+    if pat == 8 {
+        // BUF_LOAD of want_ty (same shape logic as gen.Wrela's leaf buffer load).
+        let bi: i32 = find_buf_for_read(want_ty, sc_n[1]);
+        if bi < 0 { return -1; }
+        let ndim: i32 = cp_bf[bi * 8 + 2];
+        let d0: i32 = cp_bf[bi * 8 + 3];
+        let d1: i32 = cp_bf[bi * 8 + 4];
+        let d2: i32 = cp_bf[bi * 8 + 5];
+        if ndim == 1 {
+            return cp_node(NK_BUF_LOAD, want_ty, bi, gen_safe_idx(d0, 1), -1);
+        }
+        if ndim == 2 {
+            return cp_node(NK_BUF_LOAD, want_ty, bi, gen_safe_idx(d0, 1), gen_safe_idx(d1, 1));
+        }
+        let loff: i32 = cp_lst_reserve(3);
+        cp_lst[loff] = gen_safe_idx(d0, 1);
+        cp_lst[loff + 1] = gen_safe_idx(d1, 1);
+        cp_lst[loff + 2] = gen_safe_idx(d2, 1);
+        return cp_node(NK_BUF_LOAD, want_ty, bi, -1, loff);
+    }
+    if pat == 9 {
+        // FIELD_GET (i32 only): first live struct local (random field) with an i32 field.
+        let nl: i32 = sc_n[0];
+        let mut k: i32 = 0;
+        while k < nl {
+            if sc_decl[k] != 0 && sc_ty[k] >= TY_STRUCT_BASE && sc_ty[k] < TY_ENUM_BASE && sc_alive[k] != 0 {
+                let si: i32 = sc_ty[k] - TY_STRUCT_BASE;
+                let nfl: i32 = cp_st[si * 6 + 1];
+                let fi: i32 = choose_u32(nfl);
+                if cp_st[si * 6 + 2 + fi] == TY_I32 {
+                    return cp_node(NK_FIELD_GET, TY_I32, k, fi, 0);
+                }
+            }
+            k = k + 1;
+        }
+        return -1;
+    }
+    -1
+}
+
+fn spec_gen_expr(want_ty: i32, depth: i32) -> i32 {
+    spec_gen_init_tables();
+    if depth <= 0 { return spec_gen_leaf(want_ty); }
+    let mut tries: i32 = 0;
+    while tries < 8 {
+        tries = tries + 1;
+        let idx: i32 = choose_u32(SPEC_GEN_NKINDS);
+        let kind: i32 = genkinds[idx];
+        let cls: i32 = gencls[kind];
+        let mut compat: i32 = 1;
+        if cls == 1 && want_ty != TY_I32 { compat = 0; }
+        if cls == 2 && want_ty != TY_I32 && want_ty != TY_I64 { compat = 0; }
+        if compat != 0 {
+            let nd: i32 = spec_gen_dispatch(genpat[kind], want_ty, depth);
+            if nd >= 0 {
+                // OBLIG spec_gen_nonleaf (std/spec_db.txt, ledger slot 262): proof
+                // the table-driven path emits real composite nodes, not just leaves.
+                if cp_nd[nd * 5] != NK_INT { cov_hit(262); }
+                return nd;
+            }
+        }
+    }
+    spec_gen_leaf(want_ty)
+}

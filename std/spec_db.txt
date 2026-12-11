@@ -1,0 +1,202 @@
+// std/spec_db.txt — Canonical Spec Database (machine-checked by
+// crates/wrelac/src/spec_db.rs tests; see docs/SPEC_DB.md for the prose view).
+//
+// This file is the single declarative source for: which invariants exist and
+// where each is implemented (INV), which fault class negates which rule
+// (FAULT), which metamorphic law kernel covers which transform (LAW), which
+// grammar productions the locked oracle covers (PROD), which full-language
+// productions live outside the oracle and where they are anchored instead
+// (FULL), the compiler-internal optimizer counters the coverage gate watches
+// (OPT/OPT2), and boundary obligations the DST must hit (OBLIG).
+//
+// Row formats (whitespace-separated; `//` comments):
+//   INV-<n> <NAME> <anchor-file> <anchor-token>
+//   FAULT <class-id> <ERR_*>
+//   LAW <kind> <INV-id-or-class> <anchor-token-in-print.Wrela>
+//   PROD <grammar-production> <ORACLE>
+//   FULL <production> <ORACLE|LAW|PARITY|GOLDEN> <anchor-file> <anchor-token>
+//   ADV <family> cov_hit(<176+family>) (adv_gen.Wrela ledger slot, INV-12 gated)
+//   GEN <NK_name> <pattern-id> <type-class> (spec-driven DST generation;
+//        pattern: 1=leaf-const 2=local 3=binop-num 5=unop 6=if-expr 7=call-i32
+//        8=buf-load 9=field-get-i32; class: 0=any-scalar 1=i32-only 2=i32/i64)
+//   OPT <index> <counter-name>        (std/wrelac opt_stats)
+//   OPT2 <index> <counter-name>       (std/wrelac opt_stats2)
+//   OBLIG <name> <anchor-file> <token...rest of line>
+
+// --- Invariants INV-1..INV-17 -------------------------------------------------
+INV-1 PARITY std/wrela_dst/invariants.Wrela inv1_check_exec_match
+INV-2 AUDIT std/wrela_dst/driver.Wrela INV_2_AUDIT
+INV-3 FAILCLOSED std/wrela_dst/fault.Wrela gen_fault_case
+INV-4 DETERMINISM std/wrela_dst/driver.Wrela INV_4_DIRTY
+INV-5 EMI std/wrela_dst/emi.Wrela emi_mutate_core_program
+INV-6 REVERSIBLE std/wrela_dst/print.Wrela gen_law_kernel
+INV-7 ADJOINT std/wrela_dst/print.Wrela gen_law_kernel
+INV-8 BOUNDS std/wrela_dst/print.Wrela gen_law_kernel
+INV-9 TRANSFORM std/wrela_dst/print.Wrela gen_law_kernel
+INV-10 FIXEDPOINT std/wrela_dst/driver.Wrela INV_10_FIXEDPT
+INV-11 FUEL std/wrela_dst/invariants.Wrela inv11_check_compile_fuel
+INV-12 COVERAGE std/wrela_dst/invariants.Wrela inv12_check_coverage_gate
+INV-13 SIMD_SCALAR_REF crates/wrelac/tests/spec_invariants.rs inv13_simd_scalar_reference
+INV-14 COMPTIME_LAYOUT crates/wrelac/tests/spec_invariants.rs inv14_comptime_layout_equations
+INV-15 BAKE_LUT4_EXHAUSTIVE crates/wrelac/tests/spec_invariants.rs inv15_bake_lut4_exhaustive
+INV-16 COMPTIME_FOR_EXPANSION crates/wrelac/tests/spec_invariants.rs inv16_comptime_for_expansion
+INV-17 CLAMP_SELECT_DESUGAR crates/wrelac/tests/spec_invariants.rs inv17_clamp_select_semantics
+
+// --- Fault classes 0..17 (INV-3): class -> oracle error code ------------------
+FAULT 0 ERR_SEGMENT
+FAULT 1 ERR_SEGMENT
+FAULT 2 ERR_SEGMENT
+FAULT 3 ERR_SEGMENT
+FAULT 4 ERR_GRADE
+FAULT 5 ERR_BORROW
+FAULT 6 ERR_BORROW
+FAULT 7 ERR_LINEAR
+FAULT 8 ERR_LINEAR
+FAULT 9 ERR_SHIFT
+FAULT 10 ERR_MATCH
+FAULT 11 ERR_REVERSIBLE
+FAULT 12 ERR_TYPE
+FAULT 13 ERR_MALFORMED
+FAULT 14 ERR_LINEAR
+FAULT 15 ERR_TYPE
+FAULT 16 ERR_LINEAR
+FAULT 17 ERR_LINEAR
+
+// --- Metamorphic law / Prod-optimizer kernels (print.Wrela gen_law_kernel) ----
+LAW 0 INV-6 opt_stats[13]
+LAW 1 INV-7 @adjoint
+LAW 2 INV-8 @bounds_fn
+LAW 3 INV-9 opt_stats2[2]
+LAW 4 INV-9 @slice
+LAW 5 INV-9 opt_stats[8]
+LAW 6 OPT_PROD opt_stats[5]
+LAW 7 OPT_PROD opt_stats[7]
+LAW 8 OPT_PROD opt_stats[9]
+LAW 9 OPT_PROD opt_stats2[0]
+
+// --- CoreProgram grammar productions covered by the locked oracle -------------
+PROD program ORACLE
+PROD struct-decl ORACLE
+PROD field-list ORACLE
+PROD enum-decl ORACLE
+PROD variant-list ORACLE
+PROD buffer-decl ORACLE
+PROD segment ORACLE
+PROD dims ORACLE
+PROD function ORACLE
+PROD kind ORACLE
+PROD params ORACLE
+PROD param ORACLE
+PROD type ORACLE
+PROD base-type ORACLE
+PROD block ORACLE
+PROD stmt ORACLE
+PROD let-stmt ORACLE
+PROD assign-stmt ORACLE
+PROD field-set-stmt ORACLE
+PROD buf-store-stmt ORACLE
+PROD deref-set-stmt ORACLE
+PROD slice-store-stmt ORACLE
+PROD if-stmt ORACLE
+PROD while-stmt ORACLE
+PROD for-stmt ORACLE
+PROD match-stmt ORACLE
+PROD match-arm ORACLE
+PROD bindings ORACLE
+PROD break-stmt ORACLE
+PROD return-stmt ORACLE
+PROD expr-stmt ORACLE
+PROD expr ORACLE
+PROD if-expr ORACLE
+PROD block-expr ORACLE
+PROD binop-expr ORACLE
+PROD binop ORACLE
+PROD unop-expr ORACLE
+PROD primary ORACLE
+PROD literal ORACLE
+PROD local-ref ORACLE
+PROD call-expr ORACLE
+PROD args ORACLE
+PROD struct-lit ORACLE
+PROD fields ORACLE
+PROD enum-lit ORACLE
+PROD field-get ORACLE
+PROD buf-load ORACLE
+PROD slice-load ORACLE
+PROD buf-slice ORACLE
+PROD ref-expr ORACLE
+PROD deref-expr ORACLE
+PROD consume-expr ORACLE
+
+// --- Full-language productions outside the Core oracle ------------------------
+// Semantics anchored by law kernels / parity / golden execution tests instead
+// of the locked evaluator (see docs/SPEC_DB.md). Kinds 5 (NK_SELECT) and 6
+// (NK_CLAMP) were retired from CoreProgram for the same reason (INV-17).
+FULL v128-type GOLDEN crates/wrelac/tests/spec_invariants.rs inv13_simd_scalar_reference
+FULL simd-intrinsic LAW crates/wrelac/tests/spec_invariants.rs inv13_simd_scalar_reference
+FULL comptime-query GOLDEN crates/wrelac/tests/spec_invariants.rs inv14_comptime_layout_equations
+FULL bake-lut4 LAW crates/wrelac/tests/spec_invariants.rs inv15_bake_lut4_exhaustive
+FULL comptime-for LAW crates/wrelac/tests/spec_invariants.rs inv16_comptime_for_expansion
+FULL clamp-expr GOLDEN crates/wrelac/tests/spec_invariants.rs inv17_clamp_select_semantics
+FULL select-expr GOLDEN crates/wrelac/tests/spec_invariants.rs inv17_clamp_select_semantics
+FULL soa-decl GOLDEN crates/wrelac/tests/compiler_tests.rs Particles
+FULL synth-annotation LAW std/wrela_dst/print.Wrela gen_law_kernel
+FULL par-for LAW std/wrela_dst/print.Wrela gen_law_kernel
+FULL grade-annotation GOLDEN std/wrela_dst/fault.Wrela @linear
+
+// --- Adversarial generator families (adv_gen.Wrela; ledger slots 176+fam) -----
+ADV 0 cov_hit(176)
+ADV 1 cov_hit(177)
+ADV 2 cov_hit(178)
+ADV 3 cov_hit(179)
+ADV 4 cov_hit(180)
+ADV 5 cov_hit(181)
+
+// --- Spec-driven DST expression generation (GENPAT table in spec_tables.Wrela) -
+GEN NK_INT 1 0
+GEN NK_BINOP 3 0
+GEN NK_UNOP 5 2
+GEN NK_BUF_LOAD 8 0
+GEN NK_CALL 7 1
+GEN NK_FIELD_GET 9 1
+GEN NK_IF_EXPR 6 0
+GEN NK_LOCAL 2 0
+
+// --- Compiler-internal optimizer counters (INV-12 non-vacuity) ----------------
+OPT 1 egraph_rewrites
+OPT 2 inlined_calls
+OPT 3 tnum_folds
+OPT 4 poly_fused_loops
+OPT 5 simd_vec_loops
+OPT 6 licm_hoists
+OPT 7 lut4_fusions
+OPT 8 morton_bufs
+OPT 9 bitslice_kernels
+OPT 10 incremental_kernels
+OPT 11 wasm_peepholes
+OPT 12 comb_selects
+OPT 13 rev_cancels
+OPT 14 opt_rounds
+OPT 15 saved_bytes
+OPT2 0 reg_forwards
+OPT2 1 dead_scratch_elims
+OPT2 2 tick_state_promos
+OPT2 3 narrow_simd_loops
+OPT2 4 four_russians_dots
+OPT2 5 while_licm_hoists
+OPT2 6 bce_elided_checks
+OPT2 7 spectral_wavelet_ops
+OPT2 8 dead_locals_compacted
+
+// --- Boundary / corner obligations the DST generator must hit -----------------
+// Runtime-gated: each cov_hit slot below (256..262) is required >0 by both INV-12
+// gates (std/wrela_dst/invariants.Wrela inv12_check_coverage_gate and the host
+// duplicate in dst_bridge.rs check_merged_coverage_gate) over a CI batch.
+OBLIG bce_ihi_eq_dlen std/wrela_dst/gen.Wrela cov_hit(256)
+OBLIG bce_ilo_eq_minus1 std/wrela_dst/gen.Wrela cov_hit(257)
+OBLIG bce_wide_oob std/wrela_dst/gen.Wrela cov_hit(258)
+OBLIG shift_bounds_31_63 std/wrela_dst/gen.Wrela cov_hit(259)
+OBLIG corner_i32_values std/wrela_dst/choice.Wrela cov_hit(260)
+OBLIG sat_opcodes std/wrela_dst/gen.Wrela cov_hit(261)
+OBLIG spec_gen_nonleaf std/wrela_dst/spec_gen.Wrela cov_hit(262)
+OBLIG oob_trap_probe std/wrela_dst/invariants.Wrela 1451

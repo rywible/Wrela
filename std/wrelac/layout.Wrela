@@ -233,7 +233,7 @@ fn ty_size(t: i32) -> i32 {
     if b == TY_VOID { return 0; }
     if b == TY_U8 { return 1; }
     if b == TY_U16 { return 2; }
-    if b == TY_I32 || b == TY_FIX16 || b == TY_Q15 || b == TY_Q12 { return 4; }
+    if b == TY_I32 || b == TY_FIX16 || b == TY_Q15 || b == TY_Q12 || b == TY_BAM16 { return 4; }
     if b == TY_I64 { return 8; }
     if b == TY_V128 { return 16; }
     if b >= TY_STRUCT_BASE && b < TY_ENUM_BASE { return st_size[b - TY_STRUCT_BASE]; }
@@ -247,7 +247,7 @@ fn ty_align(t: i32) -> i32 {
     let b: i32 = ty_base(t);
     if b == TY_U8 { return 1; }
     if b == TY_U16 { return 2; }
-    if b == TY_I32 || b == TY_FIX16 || b == TY_Q15 || b == TY_Q12 { return 4; }
+    if b == TY_I32 || b == TY_FIX16 || b == TY_Q15 || b == TY_Q12 || b == TY_BAM16 { return 4; }
     if b == TY_I64 { return 8; }
     if b == TY_V128 { return 16; }
     if b >= TY_STRUCT_BASE && b < TY_ENUM_BASE { return st_align[b - TY_STRUCT_BASE]; }

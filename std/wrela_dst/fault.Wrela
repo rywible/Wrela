@@ -1,0 +1,300 @@
+// std/wrela_dst/fault.Wrela — Single-Rule Fault Injector for INV-3 Fail-Closed Soundness.
+// Covers all 9 static rule error classes + raw UTF-8/truncation lexer/parser faults:
+//   0: Oracle leak (read `eval` inside `@step` or `@observe`) -> ERR_SEGMENT (-3)
+//   1: Write `input` buffer -> ERR_SEGMENT (-3)
+//   2: Write `state` inside `@pure` -> ERR_SEGMENT (-3)
+//   3: Write `table` outside `@init` -> ERR_SEGMENT (-3)
+//   4: Algebraic grade violation (`@linear` non-linear mul / `@tropical` mul / `@comb` while / `@lut4` bad arity) -> ERR_GRADE (-4)
+//   5: Overlapping `&mut` alias in call arguments -> ERR_BORROW (-5)
+//   6: Write through immutable `&[i32]` slice borrow -> ERR_BORROW (-5)
+//   7: Use-after-move of `Linear` struct -> ERR_LINEAR (-6)
+//   8: Drop live `Linear` struct without `@consume` -> ERR_LINEAR (-6)
+//   9: Out-of-range constant shift (`x << 32` or `x >> -1`) -> ERR_SHIFT (-7)
+//  10: Non-exhaustive `match` (omitted variant, no wildcard) -> ERR_MATCH (-8)
+//  11: Non-bijective `@reversible` assignment (`x = y`) -> ERR_REVERSIBLE (-9)
+//  12: Type mismatch (`let x: i32 = i64(1);`) -> ERR_TYPE (-2)
+//  13: Raw lexer/parser byte corruption / truncation in `src_out` (guaranteed syntax error)
+//  14: Branch-asymmetric Linear consumption (`if cond { consume(s); }`) -> ERR_LINEAR (-6, spec_cov[42])
+//  15: Immutable-to-`&mut` branch escalation (`f0(if v0 != 0 { &b1 } else { &mut b0 })`) -> ERR_TYPE (-2)
+//  16: `break` inside `while` leaking a loop-local `Linear` struct -> ERR_LINEAR (-6)
+//  17: Moving an outer `Affine` struct inside a `while` condition -> ERR_LINEAR (-6)
+
+use "gen.Wrela";
+
+fn gen_fault_case(fault_kind: i32) {
+    dst_reset_case();
+    cp_cnt[7] = 1; // is_fault = 1
+    cp_cnt[13] = fault_kind; // save fault class for post-verification cov_hit(64 + cls)
+    dst_meta[2] = 1;
+
+    // Base buffers: b0=state, b1=input, b2=table, b3=output, b4=eval
+    let _b0: i32 = cp_add_buf(0, TY_I32, 1, 16, 0, 0, 0);
+    let _b1: i32 = cp_add_buf(1, TY_I32, 1, 16, 0, 0, 0);
+    let _b2: i32 = cp_add_buf(2, TY_I32, 1, 16, 0, 0, 0);
+    let _b3: i32 = cp_add_buf(3, TY_I32, 1, 16, 0, 0, 0);
+    let _b4: i32 = cp_add_buf(4, TY_I32, 1, 16, 0, 0, 0);
+
+    // Fault 0: Oracle leak — read `eval` buffer inside `@step` or `@observe`
+    if fault_kind == 0 {
+        cp_cnt[8] = ERR_SEGMENT;
+        let fl: i32 = if choose_bool(50) != 0 { 1 | 32768 } else { 1 | 65536 };
+        let rd: i32 = cp_node(NK_BUF_LOAD, TY_I32, 4, cp_int32(TY_I32, 0), -1);
+        let blk: i32 = cp_node(NK_BLOCK, TY_I32, 0, 0, rd);
+        let fi: i32 = cp_add_fn(fl, TY_I32, 0, 0, blk, 0, 0, 0, 0, 0);
+        cp_cnt[6] = fi;
+    }
+    // Fault 1: Write `input` buffer
+    else if fault_kind == 1 {
+        cp_cnt[8] = ERR_SEGMENT;
+        let st: i32 = cp_node(NK_BUF_STORE, TY_I32, 1, cp_int32(TY_I32, 0), cp_int32(TY_I32, 42));
+        let loff: i32 = cp_lst_reserve(1); cp_lst[loff] = st;
+        let blk: i32 = cp_node(NK_BLOCK, TY_I32, loff, 1, cp_int32(TY_I32, 0));
+        let fi: i32 = cp_add_fn(1, TY_I32, 0, 0, blk, 0, 0, 0, 0, 0);
+        cp_cnt[6] = fi;
+    }
+    // Fault 2: Write `state` inside `@pure`
+    else if fault_kind == 2 {
+        cp_cnt[8] = ERR_SEGMENT;
+        let st: i32 = cp_node(NK_BUF_STORE, TY_I32, 0, cp_int32(TY_I32, 0), cp_int32(TY_I32, 7));
+        let loff: i32 = cp_lst_reserve(1); cp_lst[loff] = st;
+        let blk: i32 = cp_node(NK_BLOCK, TY_I32, loff, 1, cp_int32(TY_I32, 1));
+        let fi: i32 = cp_add_fn(1 | 8, TY_I32, 0, 0, blk, 0, 0, 0, 0, 0);
+        cp_cnt[6] = fi;
+    }
+    // Fault 3: Write `table` outside `@init`
+    else if fault_kind == 3 {
+        cp_cnt[8] = ERR_SEGMENT;
+        let st: i32 = cp_node(NK_BUF_STORE, TY_I32, 2, cp_int32(TY_I32, 0), cp_int32(TY_I32, 9));
+        let loff: i32 = cp_lst_reserve(1); cp_lst[loff] = st;
+        let blk: i32 = cp_node(NK_BLOCK, TY_I32, loff, 1, cp_int32(TY_I32, 0));
+        let fi: i32 = cp_add_fn(1, TY_I32, 0, 0, blk, 0, 0, 0, 0, 0);
+        cp_cnt[6] = fi;
+    }
+    // Fault 4: Algebraic grade violation (`@linear`, `@tropical`, `@comb`, `@lut4`)
+    else if fault_kind == 4 {
+        cp_cnt[8] = ERR_GRADE;
+        let sub: i32 = choose_u32(4);
+        if sub == 0 {
+            // @linear multiplying two runtime params
+            let m: i32 = cp_node(NK_BINOP, TY_I32, OP_MUL,
+                cp_node(NK_LOCAL, TY_I32, 0, 0, 0), cp_node(NK_LOCAL, TY_I32, 1, 0, 0));
+            let blk: i32 = cp_node(NK_BLOCK, TY_I32, 0, 0, m);
+            let fi: i32 = cp_add_fn(1 | 4096, TY_I32, 2, 2, blk, TY_I32, TY_I32, 0, 0, 0);
+            cp_cnt[6] = fi;
+        } else if sub == 1 {
+            // @tropical using multiplication
+            let m: i32 = cp_node(NK_BINOP, TY_I32, OP_MUL,
+                cp_node(NK_LOCAL, TY_I32, 0, 0, 0), cp_int32(TY_I32, 3));
+            let blk: i32 = cp_node(NK_BLOCK, TY_I32, 0, 0, m);
+            let fi: i32 = cp_add_fn(1 | 8192, TY_I32, 1, 1, blk, TY_I32, 0, 0, 0, 0);
+            cp_cnt[6] = fi;
+        } else if sub == 2 {
+            // @comb containing a `while` loop
+            let cond: i32 = cp_node(NK_BINOP, TY_I32, OP_LT, cp_node(NK_LOCAL, TY_I32, 0, 0, 0), cp_int32(TY_I32, 0));
+            let bblk: i32 = cp_node(NK_BLOCK, TY_VOID, 0, 0, -1);
+            let wl: i32 = cp_node(NK_WHILE, TY_VOID, cond, bblk, 4);
+            let loff: i32 = cp_lst_reserve(1); cp_lst[loff] = wl;
+            let blk: i32 = cp_node(NK_BLOCK, TY_I32, loff, 1, cp_node(NK_LOCAL, TY_I32, 0, 0, 0));
+            let fi: i32 = cp_add_fn(1 | 2048, TY_I32, 1, 1, blk, TY_I32, 0, 0, 0, 0);
+            cp_cnt[6] = fi;
+        } else {
+            // @lut4 with 2 params (must be 1)
+            let s: i32 = cp_node(NK_BINOP, TY_I32, OP_ADD,
+                cp_node(NK_LOCAL, TY_I32, 0, 0, 0), cp_node(NK_LOCAL, TY_I32, 1, 0, 0));
+            let blk: i32 = cp_node(NK_BLOCK, TY_I32, 0, 0, s);
+            let fi: i32 = cp_add_fn(1 | 16384, TY_I32, 2, 2, blk, TY_I32, TY_I32, 0, 0, 0);
+            cp_cnt[6] = fi;
+        }
+    }
+    // Fault 5: Overlapping `&mut` alias in call arguments (`alias_fn(&mut b0, &mut b0)`)
+    else if fault_kind == 5 {
+        cp_cnt[8] = ERR_BORROW;
+        let sm: i32 = (4 << 8) | TY_I32;
+        let s0: i32 = cp_node(NK_SLICE_STORE, TY_I32, 0, cp_int32(TY_I32, 0),
+            cp_node(NK_SLICE_LOAD, TY_I32, 1, cp_int32(TY_I32, 0), 0));
+        let lo0: i32 = cp_lst_reserve(1); cp_lst[lo0] = s0;
+        let hblk: i32 = cp_node(NK_BLOCK, TY_VOID, lo0, 1, -1);
+        let hfi: i32 = cp_add_fn(0, TY_VOID, 2, 2, hblk, sm, sm, 0, 0, 0);
+        let al: i32 = cp_lst_reserve(2);
+        cp_lst[al] = cp_node(NK_BUF_SLICE, sm, 0, cp_int32(TY_I32, 0), cp_int32(TY_I32, 16));
+        cp_lst[al + 1] = cp_node(NK_BUF_SLICE, sm, 0, cp_int32(TY_I32, 0), cp_int32(TY_I32, 16));
+        let cl: i32 = cp_node(NK_CALL, TY_VOID, hfi, al, 2);
+        let lo1: i32 = cp_lst_reserve(1); cp_lst[lo1] = cp_node(NK_EXPR_STMT, TY_VOID, cl, 0, 0);
+        let eblk: i32 = cp_node(NK_BLOCK, TY_I32, lo1, 1, cp_int32(TY_I32, 0));
+        let efi: i32 = cp_add_fn(1, TY_I32, 0, 0, eblk, 0, 0, 0, 0, 0);
+        cp_cnt[6] = efi;
+    }
+    // Fault 6: Write through immutable `&[i32]` slice borrow (`fn f0(v0: &[i32]) { v0[0] = 9; }`)
+    else if fault_kind == 6 {
+        cp_cnt[8] = ERR_BORROW;
+        let s_immut: i32 = (3 << 8) | TY_I32; // `&[i32]` (read-only!)
+        let st: i32 = cp_node(NK_SLICE_STORE, TY_I32, 0, cp_int32(TY_I32, 0), cp_int32(TY_I32, 9));
+        let lo0: i32 = cp_lst_reserve(1); cp_lst[lo0] = st;
+        let hblk: i32 = cp_node(NK_BLOCK, TY_VOID, lo0, 1, -1);
+        let hfi: i32 = cp_add_fn(0, TY_VOID, 1, 1, hblk, s_immut, 0, 0, 0, 0);
+        let al: i32 = cp_lst_reserve(1);
+        cp_lst[al] = cp_node(NK_BUF_SLICE, s_immut, 0, cp_int32(TY_I32, 0), cp_int32(TY_I32, 16));
+        let cl: i32 = cp_node(NK_CALL, TY_VOID, hfi, al, 1);
+        let lo1: i32 = cp_lst_reserve(1); cp_lst[lo1] = cp_node(NK_EXPR_STMT, TY_VOID, cl, 0, 0);
+        let eblk: i32 = cp_node(NK_BLOCK, TY_I32, lo1, 1, cp_int32(TY_I32, 0));
+        let efi: i32 = cp_add_fn(1, TY_I32, 0, 0, eblk, 0, 0, 0, 0, 0);
+        cp_cnt[6] = efi;
+    }
+    // Fault 7: Use-after-move of `Linear` struct (consume twice)
+    else if fault_kind == 7 {
+        cp_cnt[8] = ERR_LINEAR;
+        let si: i32 = cp_add_struct(2, 2, TY_I32, TY_I32, 0, 0);
+        let fl: i32 = cp_lst_reserve(2); cp_lst[fl] = cp_int32(TY_I32, 1); cp_lst[fl + 1] = cp_int32(TY_I32, 2);
+        let sl: i32 = cp_node(NK_STRUCT_LIT, TY_STRUCT_BASE + si, si, fl, 2);
+        let s0: i32 = cp_node(NK_LET, TY_STRUCT_BASE + si, 0, sl, 0);
+        let s1: i32 = cp_node(NK_EXPR_STMT, TY_I32, cp_node(NK_CONSUME, TY_I32, 0, 0, 0), 0, 0);
+        let s2: i32 = cp_node(NK_CONSUME, TY_I32, 0, 0, 0);
+        let lo: i32 = cp_lst_reserve(2); cp_lst[lo] = s0; cp_lst[lo + 1] = s1;
+        let blk: i32 = cp_node(NK_BLOCK, TY_I32, lo, 2, s2);
+        let fi: i32 = cp_add_fn(1, TY_I32, 0, 1, blk, 0, 0, 0, 0, 0);
+        cp_cnt[6] = fi;
+    }
+    // Fault 8: Drop live `Linear` struct without consuming
+    else if fault_kind == 8 {
+        cp_cnt[8] = ERR_LINEAR;
+        let si: i32 = cp_add_struct(2, 2, TY_I32, TY_I32, 0, 0);
+        let fl: i32 = cp_lst_reserve(2); cp_lst[fl] = cp_int32(TY_I32, 3); cp_lst[fl + 1] = cp_int32(TY_I32, 4);
+        let sl: i32 = cp_node(NK_STRUCT_LIT, TY_STRUCT_BASE + si, si, fl, 2);
+        let s0: i32 = cp_node(NK_LET, TY_STRUCT_BASE + si, 0, sl, 0);
+        let lo: i32 = cp_lst_reserve(1); cp_lst[lo] = s0;
+        let blk: i32 = cp_node(NK_BLOCK, TY_I32, lo, 1, cp_int32(TY_I32, 0));
+        let fi: i32 = cp_add_fn(1, TY_I32, 0, 1, blk, 0, 0, 0, 0, 0);
+        cp_cnt[6] = fi;
+    }
+    // Fault 9: Out-of-range constant shift (`x << 32` or `x >> -1`)
+    else if fault_kind == 9 {
+        cp_cnt[8] = ERR_SHIFT;
+        let bad_sh: i32 = if choose_bool(50) != 0 { 32 + choose_u32(8) } else { -1 - choose_u32(4) };
+        let sh: i32 = cp_node(NK_BINOP, TY_I32, OP_SHL, cp_node(NK_LOCAL, TY_I32, 0, 0, 0), cp_int32(TY_I32, bad_sh));
+        let blk: i32 = cp_node(NK_BLOCK, TY_I32, 0, 0, sh);
+        let fi: i32 = cp_add_fn(1, TY_I32, 1, 1, blk, TY_I32, 0, 0, 0, 0);
+        cp_cnt[6] = fi;
+    }
+    // Fault 10: Non-exhaustive `match` (3 variants, only 2 handled, no wildcard)
+    else if fault_kind == 10 {
+        cp_cnt[8] = ERR_MATCH;
+        let ei: i32 = cp_add_enum(3, 1, TY_I32, TY_VOID, TY_VOID, TY_VOID);
+        let scr: i32 = cp_node(NK_ENUM_LIT, TY_ENUM_BASE + ei, ei, 1, -1);
+        let al: i32 = cp_lst_reserve(6);
+        cp_lst[al] = 0; cp_lst[al + 1] = -1; cp_lst[al + 2] = cp_node(NK_EXPR_STMT, TY_I32, cp_int32(TY_I32, 1), 0, 0);
+        cp_lst[al + 3] = 1; cp_lst[al + 4] = -1; cp_lst[al + 5] = cp_node(NK_EXPR_STMT, TY_I32, cp_int32(TY_I32, 2), 0, 0);
+        let mnd: i32 = cp_node(NK_MATCH, TY_VOID, scr, al, 2);
+        let lo: i32 = cp_lst_reserve(1); cp_lst[lo] = mnd;
+        let blk: i32 = cp_node(NK_BLOCK, TY_I32, lo, 1, cp_int32(TY_I32, 0));
+        let fi: i32 = cp_add_fn(1, TY_I32, 0, 0, blk, 0, 0, 0, 0, 0);
+        cp_cnt[6] = fi;
+    }
+    // Fault 11: Non-bijective `@reversible` buffer store (`b0[0] = v0;` instead of `+=`/`-=`/`^=`)
+    else if fault_kind == 11 {
+        cp_cnt[8] = ERR_REVERSIBLE;
+        let s0: i32 = cp_node(NK_BUF_STORE, TY_I32, 0, cp_int32(TY_I32, 0), cp_node(NK_LOCAL, TY_I32, 0, 0, 0));
+        let lo: i32 = cp_lst_reserve(1); cp_lst[lo] = s0;
+        let blk: i32 = cp_node(NK_BLOCK, TY_VOID, lo, 1, -1);
+        let fi: i32 = cp_add_fn(1 | 32, TY_VOID, 1, 1, blk, TY_I32, 0, 0, 0, 0);
+        cp_cnt[6] = fi;
+    }
+    // Fault 12: Type mismatch (`let x: i32 = i64(1);`)
+    else if fault_kind == 12 {
+        cp_cnt[8] = ERR_TYPE;
+        let s0: i32 = cp_node(NK_LET, TY_I32, 0, cp_int64(1, 0), 0);
+        let lo: i32 = cp_lst_reserve(1); cp_lst[lo] = s0;
+        let blk: i32 = cp_node(NK_BLOCK, TY_I32, lo, 1, cp_node(NK_LOCAL, TY_I32, 0, 0, 0));
+        let fi: i32 = cp_add_fn(1, TY_I32, 0, 1, blk, 0, 0, 0, 0, 0);
+        cp_cnt[6] = fi;
+    }
+    // Fault 13: Raw lexer/parser byte corruption / truncation (handled after printing in src_out)
+    else if fault_kind == 13 {
+        gen_core_program(0);
+        cp_cnt[7] = 1;
+        cp_cnt[8] = ERR_MALFORMED;
+        cp_cnt[12] = 1; // raw_corrupt = 1
+        cp_cnt[13] = 13;
+        dst_meta[2] = 1;
+        dst_meta[3] = ERR_MALFORMED;
+        return;
+    }
+    // Fault 14: Branch-asymmetric Linear consumption (`if v0 != 0 { consume(s); }` -> hits spec_cov[42]!)
+    else if fault_kind == 14 {
+        cp_cnt[8] = ERR_LINEAR;
+        cp_cnt[13] = 14;
+        let si: i32 = cp_add_struct(2, 2, TY_I32, TY_I32, 0, 0);
+        let fl: i32 = cp_lst_reserve(2); cp_lst[fl] = cp_int32(TY_I32, 5); cp_lst[fl + 1] = cp_int32(TY_I32, 6);
+        let sl: i32 = cp_node(NK_STRUCT_LIT, TY_STRUCT_BASE + si, si, fl, 2);
+        let s0: i32 = cp_node(NK_LET, TY_STRUCT_BASE + si, 1, sl, 0);
+        let cstmt: i32 = cp_node(NK_EXPR_STMT, TY_I32, cp_node(NK_CONSUME, TY_I32, 1, 0, 0), 0, 0);
+        let tlo: i32 = cp_lst_reserve(1); cp_lst[tlo] = cstmt;
+        let tblk: i32 = cp_node(NK_BLOCK, TY_VOID, tlo, 1, -1);
+        let cond: i32 = cp_node(NK_BINOP, TY_I32, OP_NE, cp_node(NK_LOCAL, TY_I32, 0, 0, 0), cp_int32(TY_I32, 0));
+        let ifs: i32 = cp_node(NK_IF, TY_VOID, cond, tblk, -1);
+        let lo: i32 = cp_lst_reserve(2); cp_lst[lo] = s0; cp_lst[lo + 1] = ifs;
+        let blk: i32 = cp_node(NK_BLOCK, TY_I32, lo, 2, cp_int32(TY_I32, 0));
+        let fi: i32 = cp_add_fn(1, TY_I32, 1, 2, blk, TY_I32, 0, 0, 0, 0);
+        cp_cnt[6] = fi;
+    }
+    // Fault 15: Immutable-to-`&mut` branch escalation (`f0((if v0 != 0 { &b1 } else { &mut b0 }))` -> ERR_TYPE!)
+    // Directly catches any branch type-join bug that escalates `&[T]` + `&mut [T]` to `&mut [T]`!
+    else if fault_kind == 15 {
+        cp_cnt[8] = ERR_TYPE;
+        cp_cnt[13] = 15;
+        let s_immut: i32 = (3 << 8) | TY_I32;
+        let s_mut: i32 = (4 << 8) | TY_I32;
+        let st: i32 = cp_node(NK_SLICE_STORE, TY_I32, 0, cp_int32(TY_I32, 0), cp_int32(TY_I32, 9));
+        let lo0: i32 = cp_lst_reserve(1); cp_lst[lo0] = st;
+        let hblk: i32 = cp_node(NK_BLOCK, TY_VOID, lo0, 1, -1);
+        let hfi: i32 = cp_add_fn(0, TY_VOID, 1, 1, hblk, s_mut, 0, 0, 0, 0);
+        let cond: i32 = cp_node(NK_BINOP, TY_I32, OP_NE, cp_node(NK_LOCAL, TY_I32, 0, 0, 0), cp_int32(TY_I32, 0));
+        let sl_ro: i32 = cp_node(NK_BUF_SLICE, s_immut, 1, cp_int32(TY_I32, 0), cp_int32(TY_I32, 16));
+        let sl_rw: i32 = cp_node(NK_BUF_SLICE, s_mut, 0, cp_int32(TY_I32, 0), cp_int32(TY_I32, 16));
+        let if_sl: i32 = cp_node(NK_IF_EXPR, s_immut, cond, sl_ro, sl_rw);
+        let al: i32 = cp_lst_reserve(1); cp_lst[al] = if_sl;
+        let cl: i32 = cp_node(NK_CALL, TY_VOID, hfi, al, 1);
+        let lo1: i32 = cp_lst_reserve(1); cp_lst[lo1] = cp_node(NK_EXPR_STMT, TY_VOID, cl, 0, 0);
+        let eblk: i32 = cp_node(NK_BLOCK, TY_I32, lo1, 1, cp_int32(TY_I32, 0));
+        let efi: i32 = cp_add_fn(1, TY_I32, 1, 1, eblk, TY_I32, 0, 0, 0, 0);
+        cp_cnt[6] = efi;
+    }
+    // Fault 16: `break` inside `while` leaking a loop-local `Linear` struct!
+    else if fault_kind == 16 {
+        cp_cnt[8] = ERR_LINEAR;
+        cp_cnt[13] = 16;
+        let si: i32 = cp_add_struct(2, 2, TY_I32, TY_I32, 0, 0);
+        let fl: i32 = cp_lst_reserve(2); cp_lst[fl] = cp_int32(TY_I32, 1); cp_lst[fl + 1] = cp_int32(TY_I32, 2);
+        let sl: i32 = cp_node(NK_STRUCT_LIT, TY_STRUCT_BASE + si, si, fl, 2);
+        let s0: i32 = cp_node(NK_LET, TY_STRUCT_BASE + si, 1, sl, 0);
+        let brk: i32 = cp_node(NK_BREAK, TY_VOID, 0, 0, 0);
+        let wlo: i32 = cp_lst_reserve(2); cp_lst[wlo] = s0; cp_lst[wlo + 1] = brk;
+        let wblk: i32 = cp_node(NK_BLOCK, TY_VOID, wlo, 2, -1);
+        let cond: i32 = cp_node(NK_BINOP, TY_I32, OP_NE, cp_node(NK_LOCAL, TY_I32, 0, 0, 0), cp_int32(TY_I32, 0));
+        let wh: i32 = cp_node(NK_WHILE, TY_VOID, cond, wblk, 4);
+        let lo: i32 = cp_lst_reserve(1); cp_lst[lo] = wh;
+        let blk: i32 = cp_node(NK_BLOCK, TY_I32, lo, 1, cp_int32(TY_I32, 0));
+        let fi: i32 = cp_add_fn(1, TY_I32, 1, 2, blk, TY_I32, 0, 0, 0, 0);
+        cp_cnt[6] = fi;
+    }
+    // Fault 17: Moving an outer `Affine` struct (`own == 1`) inside a `while` condition!
+    else {
+        cp_cnt[8] = ERR_LINEAR;
+        cp_cnt[13] = 17;
+        let si: i32 = cp_add_struct(1, 2, TY_I32, TY_I32, 0, 0); // Affine!
+        let fl: i32 = cp_lst_reserve(2); cp_lst[fl] = cp_int32(TY_I32, 7); cp_lst[fl + 1] = cp_int32(TY_I32, 8);
+        let sl: i32 = cp_node(NK_STRUCT_LIT, TY_STRUCT_BASE + si, si, fl, 2);
+        let s0: i32 = cp_node(NK_LET, TY_STRUCT_BASE + si, 1, sl, 0);
+        let cnd_m: i32 = cp_node(NK_BINOP, TY_I32, OP_NE, cp_node(NK_CONSUME, TY_I32, 1, 0, 0), cp_int32(TY_I32, 0));
+        let brk: i32 = cp_node(NK_BREAK, TY_VOID, 0, 0, 0);
+        let wlo: i32 = cp_lst_reserve(1); cp_lst[wlo] = brk;
+        let wblk: i32 = cp_node(NK_BLOCK, TY_VOID, wlo, 1, -1);
+        let wh: i32 = cp_node(NK_WHILE, TY_VOID, cnd_m, wblk, 4);
+        let lo: i32 = cp_lst_reserve(2); cp_lst[lo] = s0; cp_lst[lo + 1] = wh;
+        let blk: i32 = cp_node(NK_BLOCK, TY_I32, lo, 2, cp_int32(TY_I32, 0));
+        let fi: i32 = cp_add_fn(1, TY_I32, 1, 2, blk, TY_I32, 0, 0, 0, 0);
+        cp_cnt[6] = fi;
+    }
+
+    dst_meta[3] = cp_cnt[8];
+    let _alen: i32 = serialize_core_program();
+}

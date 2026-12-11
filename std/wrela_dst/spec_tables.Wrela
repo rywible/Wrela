@@ -1,0 +1,23 @@
+// std/wrela_dst/spec_tables.Wrela — GENERATED from the GEN rows of
+// std/spec_db.txt (pattern/type-class table for spec_gen.Wrela).
+// Pinned mechanically by crates/wrelac/src/spec_db.rs
+// (spec_db_gen_rows_match_tables): every assignment below must match its
+// GEN row exactly (kinds order = DB row order). Do not edit by hand without
+// updating std/spec_db.txt in the same change.
+
+state buffer genkinds[16]: i32;
+state buffer genpat[64]: i32;
+state buffer gencls[64]: i32;
+
+const SPEC_GEN_NKINDS: i32 = 8;
+
+fn spec_gen_init_tables() {
+    genkinds[0] = 1; genpat[1] = 1; gencls[1] = 0; // NK_INT
+    genkinds[1] = 3; genpat[3] = 3; gencls[3] = 0; // NK_BINOP
+    genkinds[2] = 4; genpat[4] = 5; gencls[4] = 2; // NK_UNOP
+    genkinds[3] = 7; genpat[7] = 8; gencls[7] = 0; // NK_BUF_LOAD
+    genkinds[4] = 8; genpat[8] = 7; gencls[8] = 1; // NK_CALL
+    genkinds[5] = 10; genpat[10] = 9; gencls[10] = 1; // NK_FIELD_GET
+    genkinds[6] = 12; genpat[12] = 6; gencls[12] = 0; // NK_IF_EXPR
+    genkinds[7] = 2; genpat[2] = 2; gencls[2] = 0; // NK_LOCAL
+}

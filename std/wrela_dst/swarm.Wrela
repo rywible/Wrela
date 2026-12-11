@@ -1,0 +1,46 @@
+// std/wrela_dst/swarm.Wrela — Sparse Feature-Mask Selector (Swarm Testing)
+// Turns on 3 to 7 random feature groups per seed so compiler pass interactions collide.
+
+use "choice.Wrela";
+
+const SWARM_I64: i32 = 1;
+const SWARM_FIXED: i32 = 2;       // Fix16 / Q15 / Q12 / Bam16 / u8 / u16
+const SWARM_STRUCT: i32 = 4;      // Copy / Affine / Linear structs
+const SWARM_ENUM: i32 = 8;        // Enums + match
+const SWARM_REFS: i32 = 16;       // &T / &mut T helper calls
+const SWARM_SLICES: i32 = 32;     // &[T] / &mut [T] slice calls
+const SWARM_BUFS_MD: i32 = 64;    // 2D / 3D multi-dim buffers
+const SWARM_LOOPS: i32 = 128;     // while / for / par_for / break
+const SWARM_CALLS: i32 = 256;     // Multi-function helper calls + early return
+const SWARM_BRANCHES: i32 = 512;  // if / if-expr / select / block-expr
+const SWARM_BITOPS: i32 = 1024;   // shifts, clz/ctz/popcnt, unsigned compares, sat/clamp
+const SWARM_GRADES: i32 = 2048;   // @pure / @comb / @linear / @tropical / @lut4 / @step / @observe
+
+fn select_swarm_profile() -> i32 {
+    let k: i32 = 3 + choose_u32(5); // exact 3..7 distinct active feature groups (sampled without replacement!)
+    let mut mask: i32 = 0;
+    let mut rem: i32 = 12;
+    let mut picked: i32 = 0;
+    while picked < k && rem > 0 {
+        let mut target: i32 = choose_u32(rem);
+        let mut bit: i32 = 0;
+        while bit < 12 {
+            if ((mask >>> bit) & 1) == 0 {
+                if target == 0 {
+                    mask = mask | (1 << bit);
+                    break;
+                }
+                target = target - 1;
+            }
+            bit = bit + 1;
+        }
+        rem = rem - 1;
+        picked = picked + 1;
+    }
+    tape_meta[3] = mask;
+    mask
+}
+
+fn swarm_has(flag: i32) -> i32 {
+    if (tape_meta[3] & flag) != 0 { 1 } else { 0 }
+}

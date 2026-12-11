@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use std::process;
 use std::time::Instant;
 
+use wrela_runtime::dst_bridge::{oracle_rebuild, run_dst, seed_ratchet, DstMode, DstReport, DstRunConfig};
 use wrela_runtime::{verify_file_o0_vs_o2, VerifyConfig};
 use wrelac::egraph::Profile;
 use wrelac::ir_opt::OptFlags;
@@ -10,9 +11,283 @@ use wrelac::{compile_file_with_flags, CompileOptions, OptLevel};
 
 fn usage() -> ! {
     eprintln!(
-        "Usage:\n  wrelac <input.Wrela> -o <output.wasm> [--profile cpu|nomul|tiny] [--O0|--O2] [--checked] [--dump-layout] [--emit-layout-json <path>] [--audit] [--no-coi] [--no-fuse-buf] [--no-fuse-ticks] [--no-lut4] [--no-narrow-i16] [--no-tropical-egg]\n  wrelac verify <input.Wrela> [--profile cpu|nomul|tiny] [--seeds <N>] [--checked] [--no-coi] [--no-fuse-buf] [--no-fuse-ticks] [--no-lut4] [--no-narrow-i16] [--no-tropical-egg]"
+        "Usage:\n  wrelac <input.Wrela> -o <output.wasm> [--profile cpu|nomul|tiny] [--O0|--O2] [--checked] [--dump-layout] [--emit-layout-json <path>] [--audit] [--no-coi] [--no-fuse-buf] [--no-fuse-ticks] [--no-lut4] [--no-narrow-i16] [--no-tropical-egg]\n  wrelac verify <input.Wrela> [--profile cpu|nomul|tiny] [--seeds <N>] [--checked] [--no-coi] [--no-fuse-buf] [--no-fuse-ticks] [--no-lut4] [--no-narrow-i16] [--no-tropical-egg]\n  wrelac dst [--mode ci|soak|selftest-shrink] [--seed <hex|u64>] [--seeds <N>] [--threads <T>] [--stage0-slice <K>]\n  wrelac oracle-rebuild\n  wrelac seed-ratchet [--seeds N] [--threads T] [--dry-run] [--seed-out <dir>]"
     );
     process::exit(2);
+}
+
+fn find_repo_root() -> PathBuf {
+    let mut cur = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    loop {
+        if cur.join("std/wrela_spec/main.Wrela").exists() {
+            return cur;
+        }
+        if !cur.pop() {
+            return std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        }
+    }
+}
+
+fn parse_u64_seed(s: &str) -> Option<u64> {
+    if let Some(h) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        u64::from_str_radix(h, 16).ok()
+    } else {
+        s.parse::<u64>().ok()
+    }
+}
+
+/// Second summary line with the Phase-0 wall-time breakdown, only under
+/// `DST_TIMING=1` (any set value except "0"). Purely observational.
+fn maybe_print_timing(rep: &DstReport) {
+    let enabled = std::env::var_os("DST_TIMING").is_some_and(|v| v != "0");
+    if !enabled {
+        return;
+    }
+    let t = &rep.timing;
+    println!(
+        "[DST TIMING] prepare={:.1}ms (cache_hit={} oracle={:.1} s1={:.1} s2={:.1} dst={:.1} corpus={:.1}) workers={:.1}ms stage0slice={:.1}ms module_new: {} calls {} B {:.1}ms audit: {} calls {:.1}ms",
+        t.prepare_ms,
+        t.prepare_cache_hit,
+        t.oracle_rederive_ms,
+        t.s1_compile_ms,
+        t.s2_selfcompile_ms,
+        t.dst_compile_ms,
+        t.corpus_ms,
+        t.workers_ms,
+        t.stage0_slice_ms,
+        t.module_new_calls,
+        t.module_new_bytes,
+        t.module_new_ms,
+        t.audit_calls,
+        t.audit_ms
+    );
+}
+
+fn run_dst_cli(args: &[String]) {
+    let mut mode = DstMode::Ci;
+    let mut explicit_mode = false;
+    let mut base_seed: u64 = 0x5EED_0000_0000_0001;
+    let mut seed_count: usize = 1000;
+    let mut threads: usize = std::thread::available_parallelism()
+        .map(|n| n.get().min(8))
+        .unwrap_or(4);
+    let mut stage0_diff_slice: usize = 64;
+    let mut explicit_seeds = false;
+    let mut explicit_stage0 = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--mode" => {
+                i += 1;
+                mode = match args.get(i).map(String::as_str) {
+                    Some("ci") => DstMode::Ci,
+                    Some("soak") => DstMode::Soak,
+                    Some("selftest-shrink") => DstMode::SelftestShrink,
+                    _ => usage(),
+                };
+                explicit_mode = true;
+            }
+            "--seed" => {
+                i += 1;
+                base_seed = args
+                    .get(i)
+                    .and_then(|s| parse_u64_seed(s))
+                    .unwrap_or_else(|| usage());
+                if !explicit_mode {
+                    mode = DstMode::Replay;
+                }
+            }
+            "--seeds" => {
+                i += 1;
+                seed_count = args
+                    .get(i)
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or_else(|| usage());
+                explicit_seeds = true;
+            }
+            "--threads" => {
+                i += 1;
+                threads = args
+                    .get(i)
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or_else(|| usage());
+            }
+            "--stage0-slice" => {
+                i += 1;
+                stage0_diff_slice = args
+                    .get(i)
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or_else(|| usage());
+                explicit_stage0 = true;
+            }
+            _ => usage(),
+        }
+        i += 1;
+    }
+    match mode {
+        DstMode::Replay => {
+            if !explicit_seeds {
+                seed_count = 1;
+            }
+            if !explicit_stage0 {
+                stage0_diff_slice = 0;
+            }
+        }
+        DstMode::Soak => {
+            if !explicit_seeds {
+                seed_count = 100_000;
+            }
+            if !explicit_stage0 {
+                stage0_diff_slice = 0;
+            }
+        }
+        DstMode::SelftestShrink => {
+            seed_count = 1;
+            threads = 1;
+            stage0_diff_slice = 0;
+        }
+        DstMode::Ci => {}
+    }
+
+    let cfg = DstRunConfig {
+        repo_root: find_repo_root(),
+        mode,
+        base_seed,
+        seed_count,
+        threads,
+        stage0_diff_slice,
+    };
+    let rep = run_dst(&cfg).unwrap_or_else(|e| {
+        eprintln!("[DST ERROR] {e}");
+        process::exit(1);
+    });
+    if mode == DstMode::SelftestShrink {
+        if rep.passed {
+            eprintln!("[DST SELFTEST-SHRINK FAIL] injected discrepancy was NOT detected!");
+            process::exit(1);
+        }
+        let src = rep.shrunk_source.as_deref().unwrap_or("");
+        let lines = src.lines().filter(|l| !l.trim().is_empty()).count();
+        if src.is_empty() || lines >= 12 {
+            eprintln!(
+                "[DST SELFTEST-SHRINK FAIL] expected < 12 lines, got {lines} lines ({} -> {} B in {} steps)\n{src}",
+                rep.orig_src_len, rep.shrunk_src_len, rep.shrink_steps
+            );
+            process::exit(1);
+        }
+        println!(
+            "[DST SELFTEST-SHRINK PASS] {} B -> {} B ({lines} lines) in {} steps | {} cmds | {:.1} ms",
+            rep.orig_src_len, rep.shrunk_src_len, rep.shrink_steps, rep.commands_run, rep.elapsed_ms
+        );
+        maybe_print_timing(&rep);
+        return;
+    }
+    if !rep.passed {
+        maybe_print_timing(&rep);
+        if let Some(sum) = &rep.failure_summary {
+            eprintln!("[DST FAIL] {sum}");
+        }
+        if let Some(src) = &rep.shrunk_source {
+            eprintln!("--- SHRUNK REPRODUCER ({} B) ---\n{src}\n--- END ---", rep.shrunk_src_len);
+        }
+        process::exit(1);
+    }
+    let ratio = if rep.dev_fuel_total > 0 {
+        (rep.prod_fuel_total as f64) / (rep.dev_fuel_total as f64)
+    } else {
+        1.0
+    };
+    println!(
+        "[DST PASS] mode={:?} | {} seeds | {} corpus/fixedpt | {} Stage0 5-way | {} hypervisor cmds | fuel Prod/Dev={:.3}x ({}/{}) | {:.1} ms",
+        mode,
+        rep.seeds_run,
+        rep.corpus_passed,
+        rep.stage0_diff_checked,
+        rep.commands_run,
+        ratio,
+        rep.prod_fuel_total,
+        rep.dev_fuel_total,
+        rep.elapsed_ms
+    );
+    maybe_print_timing(&rep);
+}
+
+fn run_oracle_rebuild_cli() {
+    let root = find_repo_root();
+    let (sh, wh, bytes) = oracle_rebuild(&root).unwrap_or_else(|e| {
+        eprintln!("[ORACLE-REBUILD FAIL] {e}");
+        process::exit(1);
+    });
+    println!(
+        "[ORACLE-REBUILD PASS] std/wrela_spec/spec_oracle.wasm ({bytes} B, Stage 0 -O0, 0 FP/0 DIV/0 imports)\n  src  sha256: {sh}\n  wasm sha256: {wh}\n  locked in std/wrela_spec/SPEC.sha256"
+    );
+}
+
+fn run_seed_ratchet_cli(args: &[String]) {
+    let mut seeds: usize = 100_000;
+    let mut threads: usize = std::thread::available_parallelism()
+        .map(|n| n.get().min(8))
+        .unwrap_or(4);
+    let mut dry_run = false;
+    let mut seed_out: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--seed-out" => {
+                i += 1;
+                seed_out = Some(PathBuf::from(args.get(i).unwrap_or_else(|| usage())));
+            }
+            "--seeds" => {
+                i += 1;
+                seeds = args
+                    .get(i)
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or_else(|| usage());
+            }
+            "--threads" => {
+                i += 1;
+                threads = args
+                    .get(i)
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or_else(|| usage());
+            }
+            "--dry-run" => dry_run = true,
+            _ => usage(),
+        }
+        i += 1;
+    }
+    let root = find_repo_root();
+    let rep = seed_ratchet(&root, seeds, threads, dry_run).unwrap_or_else(|e| {
+        eprintln!("[SEED-RATCHET FAIL] {e}");
+        process::exit(1);
+    });
+    if let Some(dir) = &seed_out {
+        // Artifact export for staging/testing a ratcheted spec tree elsewhere.
+        fs::create_dir_all(dir).unwrap_or_else(|e| {
+            eprintln!("[SEED-RATCHET FAIL] create {}: {e}", dir.display());
+            process::exit(1);
+        });
+        fs::write(dir.join("s2_dev_seed.wasm"), &rep.candidate_seed).unwrap_or_else(|e| {
+            eprintln!("[SEED-RATCHET FAIL] write seed-out: {e}");
+            process::exit(1);
+        });
+        fs::write(dir.join("spec_oracle.wasm"), &rep.oracle_s2).unwrap_or_else(|e| {
+            eprintln!("[SEED-RATCHET FAIL] write seed-out oracle: {e}");
+            process::exit(1);
+        });
+        println!("[SEED-RATCHET] wrote candidate artifacts to {}", dir.display());
+    }
+    println!(
+        "[SEED-RATCHET PASS{}] DDC fixed point s3==s2 | oracle_s0 sha256 {} oracle_s2 sha256 {} | candidate s2_dev_seed {} B sha256 {} | soak {} seeds passed{}",
+        if dry_run { " DRY-RUN" } else { "" },
+        rep.oracle_s0_hash,
+        rep.oracle_s2_hash,
+        rep.candidate_seed_len,
+        rep.candidate_seed_hash,
+        rep.seeds_run,
+        if dry_run { " (no files written)" } else { " | wrote std/wrela_spec/s2_dev_seed.wasm + SPEC.sha256 (3-line lock)" }
+    );
 }
 
 fn run_verify(args: &[String]) {
@@ -80,6 +355,18 @@ fn main() {
     }
     if args[1] == "verify" {
         run_verify(&args[2..]);
+        return;
+    }
+    if args[1] == "dst" {
+        run_dst_cli(&args[2..]);
+        return;
+    }
+    if args[1] == "oracle-rebuild" {
+        run_oracle_rebuild_cli();
+        return;
+    }
+    if args[1] == "seed-ratchet" {
+        run_seed_ratchet_cli(&args[2..]);
         return;
     }
 

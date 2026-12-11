@@ -1,0 +1,118 @@
+// std/wrela_dst/emi.Wrela — Equivalence Modulo Inputs (EMI) Opaque Dead-Branch Mutator.
+// Given a valid CoreProgram and its exact seeded runtime inputs `(case_args[0], case_args[1])`,
+// splices variable-dependent opaque never-taken dead branches BOTH inside existing `for`/`while`
+// loops (perturbing LICM, BCE, and loop unrolling) AND inside `entry()` (perturbing CFG, e-graph,
+// and memory aliasing) using:
+//   - Algebraic opaque-false predicate: `(((v0 * (v0 + 1)) & 1) != 0)` (always false for ALL i32!)
+//   - Input-profiled opaque-false predicate: `((v0 ^ (case_args[0] ^ 1)) == 0)` (false on profiled v0!)
+
+use "adv_gen.Wrela";
+
+fn emi_build_dead_if(variant: i32) -> i32 {
+    let mut dead_cond: i32 = 0;
+    if (variant & 1) == 0 {
+        // Algebraic invariant: v0 * (v0 + 1) is ALWAYS even (even under 32-bit wrapping!), so (& 1) != 0 is always false!
+        let v0a: i32 = cp_node(NK_LOCAL, TY_I32, 0, 0, 0);
+        let v0p1: i32 = cp_node(NK_BINOP, TY_I32, OP_ADD, cp_node(NK_LOCAL, TY_I32, 0, 0, 0), cp_int32(TY_I32, 1));
+        let prod: i32 = cp_node(NK_BINOP, TY_I32, OP_MUL, v0a, v0p1);
+        let bit0: i32 = cp_node(NK_BINOP, TY_I32, OP_AND, prod, cp_int32(TY_I32, 1));
+        dead_cond = cp_node(NK_BINOP, TY_I32, OP_NE, bit0, cp_int32(TY_I32, 0));
+    } else {
+        // Profiled-input opaque predicate: false specifically for v0 == case_args[0]!
+        let dead_val: i32 = case_args[0] ^ 1;
+        let xor_nd: i32 = cp_node(NK_BINOP, TY_I32, OP_XOR,
+            cp_node(NK_LOCAL, TY_I32, 0, 0, 0),
+            cp_int32(TY_I32, dead_val));
+        dead_cond = cp_node(NK_BINOP, TY_I32, OP_EQ, xor_nd, cp_int32(TY_I32, 0));
+    }
+
+    // Non-trivial dead block with buffer load, state store, shifts, and accumulator writes
+    let k_mul: i32 = 3 + ((case_args[1] & 15) * 2);
+    let bld: i32 = cp_node(NK_BUF_LOAD, TY_I32, 0, cp_node(NK_BINOP, TY_I32, OP_AND, cp_node(NK_LOCAL, TY_I32, 1, 0, 0), cp_int32(TY_I32, 15)), -1);
+    let m1: i32 = cp_node(NK_BINOP, TY_I32, OP_MUL, cp_node(NK_LOCAL, TY_I32, 2, 0, 0), cp_int32(TY_I32, k_mul));
+    let m2: i32 = cp_node(NK_BINOP, TY_I32, OP_XOR, m1, bld);
+    let ds0: i32 = cp_node(NK_ASSIGN, TY_I32, 2, m2, 1); // v2 += (v2 * k_mul) ^ b0[v1 & 15]
+    let ds1: i32 = cp_node(NK_BUF_STORE, TY_I32, 0, cp_int32(TY_I32, 0), cp_node(NK_LOCAL, TY_I32, 2, 0, 0));
+    let ds2: i32 = cp_node(NK_ASSIGN, TY_I32, 2,
+        cp_node(NK_BINOP, TY_I32, OP_SHL, cp_node(NK_LOCAL, TY_I32, 0, 0, 0), cp_int32(TY_I32, 3)), 3);
+
+    let dlo: i32 = cp_lst_reserve(3);
+    cp_lst[dlo] = ds0; cp_lst[dlo + 1] = ds1; cp_lst[dlo + 2] = ds2;
+    let dblk: i32 = cp_node(NK_BLOCK, TY_VOID, dlo, 3, -1);
+    cp_node(NK_IF, TY_VOID, dead_cond, dblk, -1)
+}
+
+fn emi_splice_into_block(blk: i32, dead_if: i32) -> i32 {
+    if blk < 0 || cp_nd[blk * 5] != NK_BLOCK { return 0; }
+    let old_off: i32 = cp_nd[blk * 5 + 2];
+    let old_n: i32 = cp_nd[blk * 5 + 3];
+    let old_tail: i32 = cp_nd[blk * 5 + 4];
+    if cp_cnt[5] + old_n + 4 >= 16320 { return 0; }
+    let new_lo: i32 = cp_lst_reserve(old_n + 1);
+    if cp_cnt[14] != 0 { return 0; }
+    let splice_pos: i32 = if old_n > 1 { 1 + (old_n >>> 1) } else { old_n };
+    let mut i: i32 = 0;
+    let mut dst_i: i32 = 0;
+    while i < old_n {
+        if i == splice_pos {
+            cp_lst[new_lo + dst_i] = dead_if;
+            dst_i = dst_i + 1;
+        }
+        cp_lst[new_lo + dst_i] = cp_lst[old_off + i];
+        dst_i = dst_i + 1;
+        i = i + 1;
+    }
+    if splice_pos >= old_n {
+        cp_lst[new_lo + dst_i] = dead_if;
+    }
+    cp_nd[blk * 5 + 2] = new_lo;
+    cp_nd[blk * 5 + 3] = old_n + 1;
+    cp_nd[blk * 5 + 4] = old_tail;
+    1
+}
+
+// Inject opaque dead branches into `entry()` AND inside the first loop/if sub-block (when present),
+// then re-print into `src_out` for Stage 2 Prod (both Checked & Unchecked) EMI equivalence (`INV-5`).
+fn emi_mutate_core_program() -> i32 {
+    let efi: i32 = cp_cnt[6];
+    if efi < 0 || efi >= cp_cnt[3] { return 0; }
+    let eblk: i32 = cp_fn[efi * 12 + 4];
+    if cp_nd[eblk * 5] != NK_BLOCK { return 0; }
+    let old_off: i32 = cp_nd[eblk * 5 + 2];
+    let old_n: i32 = cp_nd[eblk * 5 + 3];
+    if old_n < 2 || cp_cnt[4] + 64 >= 8190 || cp_cnt[5] + old_n + 32 >= 16320 { return 0; }
+
+    // 1. If entry() contains a `for`/`while`/`if` block (including `NK_BLOCK`-wrapped `while` loops!),
+    //    splice an algebraic opaque dead branch INSIDE it (perturbs LICM, BCE, and loop unrolling!)
+    let mut spliced_inner: i32 = 0;
+    let mut i: i32 = 0;
+    while i < old_n && spliced_inner == 0 {
+        let st: i32 = cp_lst[old_off + i];
+        let sk: i32 = cp_nd[st * 5];
+        if sk == NK_FOR {
+            spliced_inner = emi_splice_into_block(cp_nd[st * 5 + 4], emi_build_dead_if(0));
+        } else if sk == NK_WHILE || sk == NK_IF {
+            spliced_inner = emi_splice_into_block(cp_nd[st * 5 + 3], emi_build_dead_if(0));
+        } else if sk == NK_BLOCK {
+            // Descend into wrapper NK_BLOCK (used by `gen_stmt` to wrap `[let cnt = 0, NK_WHILE]`)!
+            let boff: i32 = cp_nd[st * 5 + 2];
+            let bn: i32 = cp_nd[st * 5 + 3];
+            let mut j: i32 = 0;
+            while j < bn && spliced_inner == 0 {
+                let cst: i32 = cp_lst[boff + j];
+                let ck: i32 = cp_nd[cst * 5];
+                if ck == NK_WHILE || ck == NK_IF {
+                    spliced_inner = emi_splice_into_block(cp_nd[cst * 5 + 3], emi_build_dead_if(0));
+                } else if ck == NK_FOR {
+                    spliced_inner = emi_splice_into_block(cp_nd[cst * 5 + 4], emi_build_dead_if(0));
+                }
+                j = j + 1;
+            }
+        }
+        i = i + 1;
+    }
+
+    // 2. Also splice a profiled-input opaque dead branch into top-level `entry()`!
+    let _ = emi_splice_into_block(eblk, emi_build_dead_if(1));
+    print_core_program()
+}

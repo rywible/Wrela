@@ -6,7 +6,7 @@ no C, Clang, LLVM, or Binaryen in the pipeline.
 
 ## Hard Guarantees
 
-Every compiled module is checked by the built-in Rust bytecode auditor (`src/audit.rs`):
+Every compiled module is checked by the built-in Rust bytecode auditor (`crates/wrelac/src/audit.rs`):
 
 - **0 floating-point instructions** (scalar or SIMD)
 - **0 hardware division or remainder instructions** (`div_s/u`, `rem_s/u`)
@@ -19,10 +19,13 @@ reproducible numeric kernels.
 ## Workspace Structure
 
 - `crates/wrelac`: Pure-Rust `.Wrela` -> freestanding audited `.wasm` compiler library (with `compile_in_memory()` VFS API and `MemoryLayout` JSON output)
-- `crates/wrela-runtime`: Pure-Rust Wasmtime cartridge host, fuel-metered sandbox, `state` snapshot/rollback, and `-O0` vs. `-O2` differential verifier
-- `crates/wrela-cli`: `wrelac` CLI (`compile`, `--audit`, `--dump-layout`, `--emit-layout-json`, `--checked`, `--O0`/`--O2`, and `wrelac verify`)
-- `crates/wrela-train`: Pure-Rust trainer crate (for Milestone 3+ embodied simulation & metacognition models)
+- `crates/wrela-runtime`: Pure-Rust Wasmtime cartridge host, fuel-metered sandbox, `state` snapshot/rollback, `-O0` vs. `-O2` differential verifier, and the DST hypervisor (`dst_bridge.rs`)
+- `crates/wrela-cli`: `wrelac` CLI (default compile mode, `--audit`, `--dump-layout`, `--emit-layout-json`, `--checked`, `--O0`/`--O2`, `wrelac verify`, `wrelac dst`, `wrelac oracle-rebuild`)
+- `std/`: the self-hosted `.Wrela` compiler (`std/wrelac`), the locked spec oracle (`std/wrela_spec`) and the DST toolchain (`std/wrela_dst`)
 - See [DESIGN.md](DESIGN.md) and [AGENTS.md](AGENTS.md) for the full architecture and scientific integrity rules.
+
+Earlier embodied-simulation and trainer work is archived at tag `pre-compiler-focus`
+(see [docs/HISTORICAL_RESULTS.md](docs/HISTORICAL_RESULTS.md)).
 
 ## Implemented Compiler Features
 
@@ -54,7 +57,7 @@ reproducible numeric kernels.
   while keeping `0 DIV/REM` in the audited WASM binary.
 - **Fixed-point, shift-width safety & `file:line:col` diagnostics** (`fix16` auto-widening
   Q16 multiply; compile-time range checks on `<<`, `>>`, `>>>`; span-annotated errors).
-- **Core IR optimizer (`src/opt.rs`)**: inlining, constant folding, algebraic/SIMD
+- **Core IR optimizer (`crates/wrelac/src/ir_opt.rs`)**: inlining, constant folding, algebraic/SIMD
   peepholes, LICM, loop-carried buffer `mem2reg`, store-to-load forwarding, DSE, and DCE.
 - **Equality saturation (`egg`, `src/egraph.rs`)** on both `i32` subtrees (including pure
   opaque leaves like buffer loads, shift fusion, ring factoring, and CSD constant-mul

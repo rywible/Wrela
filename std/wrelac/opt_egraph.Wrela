@@ -118,8 +118,8 @@ fn eg_infer_ty(nd: i32) -> i32 {
         let tr: i32 = eg_infer_ty(nd_c[nd]);
         if op == BIN_SHL || op == BIN_SHRS || op == BIN_SHRU { return tl; }
         if tl == TY_I64 || tr == TY_I64 { return TY_I64; }
-        if ty_is_fixed(tl) != 0 { return tl; }
-        if ty_is_fixed(tr) != 0 { return tr; }
+        if ty_is_tagged(tl) != 0 { return tl; }
+        if ty_is_tagged(tr) != 0 { return tr; }
         return TY_I32;
     }
     if k == ND_CALL {
@@ -132,17 +132,26 @@ fn eg_infer_ty(nd: i32) -> i32 {
                 let t0: i32 = eg_infer_ty(list_buf[nd_c[nd]]);
                 let t1: i32 = eg_infer_ty(list_buf[nd_c[nd] + 1]);
                 if t0 == TY_I64 || t1 == TY_I64 { return TY_I64; }
-                if ty_is_fixed(t0) != 0 { return t0; }
-                if ty_is_fixed(t1) != 0 { return t1; }
+                if ty_is_tagged(t0) != 0 { return t0; }
+                if ty_is_tagged(t1) != 0 { return t1; }
                 return t0;
             }
             if rt == -4 && nd_d[nd] >= 3 {
                 let t1: i32 = eg_infer_ty(list_buf[nd_c[nd] + 1]);
                 let t2: i32 = eg_infer_ty(list_buf[nd_c[nd] + 2]);
                 if t1 == TY_I64 || t2 == TY_I64 { return TY_I64; }
-                if ty_is_fixed(t1) != 0 { return t1; }
-                if ty_is_fixed(t2) != 0 { return t2; }
+                if ty_is_tagged(t1) != 0 { return t1; }
+                if ty_is_tagged(t2) != 0 { return t2; }
                 return t1;
+            }
+            if rt == -5 && nd_d[nd] >= 3 {
+                let t0: i32 = eg_infer_ty(list_buf[nd_c[nd]]);
+                let t1: i32 = eg_infer_ty(list_buf[nd_c[nd] + 1]);
+                let t2: i32 = eg_infer_ty(list_buf[nd_c[nd] + 2]);
+                if ty_is_tagged(t0) != 0 { return t0; }
+                if ty_is_tagged(t1) != 0 { return t1; }
+                if ty_is_tagged(t2) != 0 { return t2; }
+                return TY_I32;
             }
         }
         let cfi: i32 = find_fn(nd_a[nd]);
@@ -199,8 +208,8 @@ fn eg_infer_ty(nd: i32) -> i32 {
         let tb: i32 = eg_infer_ty(nd_b[nd]);
         let eb: i32 = eg_infer_ty(nd_c[nd]);
         if tb == TY_I64 || eb == TY_I64 { return TY_I64; }
-        if ty_is_fixed(tb) != 0 { return tb; }
-        if ty_is_fixed(eb) != 0 { return eb; }
+        if ty_is_tagged(tb) != 0 { return tb; }
+        if ty_is_tagged(eb) != 0 { return eb; }
         if tb != TY_VOID { return tb; }
         return eb;
     }
@@ -225,7 +234,7 @@ fn eg_infer_ty(nd: i32) -> i32 {
             let rt: i32 = eg_infer_ty(nd_d[arm] & BODY_MASK);
             egl_cnt[0] = sl;
             if rt == TY_I64 { res_t = TY_I64; }
-            else if ty_is_fixed(rt) != 0 && res_t != TY_I64 { res_t = rt; }
+            else if ty_is_tagged(rt) != 0 && res_t != TY_I64 { res_t = rt; }
             else if rt != TY_VOID && res_t == TY_VOID { res_t = rt; }
             ai = ai + 1;
         }
@@ -388,8 +397,8 @@ fn eg_lift(nd: i32, exp_ty: i32) -> i32 {
     let eff_t: i32 = if exp_ty == TY_I64 && (inf_t == TY_I32 || inf_t == TY_I64) { TY_I64 } else { inf_t };
     let ety: i32 = if eff_t == TY_I64 { EGT_I64 } else if eff_t == TY_V128 { EGT_V128 } else { EGT_I32 };
 
-    // Keep fixed-point (`fix16`/`q15`/`q12`) expressions opaque so fixed-point mul semantics stay exact!
-    if ty_is_fixed(inf_t) != 0 || ty_is_fixed(exp_ty) != 0 {
+    // Keep tagged (`fix16`/`q15`/`q12`/`bam16`) expressions opaque so fixed-point mul & tag semantics stay exact!
+    if ty_is_tagged(inf_t) != 0 || ty_is_tagged(exp_ty) != 0 {
         return eg_add(EG_OPAQUE, EGT_I32, nd, 0, 0, i64(0));
     }
 
@@ -439,7 +448,7 @@ fn eg_lift(nd: i32, exp_ty: i32) -> i32 {
         if eop != 0 {
             let tl: i32 = eg_infer_ty(nd_b[nd]);
             let tr: i32 = eg_infer_ty(nd_c[nd]);
-            if ty_is_fixed(tl) == 0 && ty_is_fixed(tr) == 0 {
+            if ty_is_tagged(tl) == 0 && ty_is_tagged(tr) == 0 {
                 // Only lift uniform-width scalar ops (mixed i32/i64 stay opaque unless literal matches eff_t!)
                 let l_ok: i32 = if ety == EGT_I64 { tl == TY_I64 || nd_kind[nd_b[nd]] == ND_INT } else { tl == TY_I32 || tl == TY_U8 || tl == TY_U16 };
                 let r_ok: i32 = if ety == EGT_I64 { tr == TY_I64 || nd_kind[nd_c[nd]] == ND_INT } else { tr == TY_I32 || tr == TY_U8 || tr == TY_U16 };
@@ -502,7 +511,7 @@ fn eg_lift(nd: i32, exp_ty: i32) -> i32 {
                 let sub: i32 = bi_op1[bi];
                 if sub == 17 && n == 1 { // i32x4_splat — keep fixed-point opaque so i32x4_mul never turns into fix16 mul!
                     let at: i32 = eg_infer_ty(list_buf[st]);
-                    if ty_is_fixed(at) == 0 && at != TY_I64 {
+                    if ty_is_tagged(at) == 0 && at != TY_I64 {
                         let a: i32 = eg_lift(list_buf[st], TY_I32);
                         if a >= 0 && eg_ty[eg_find(a)] == EGT_I32 { return eg_add(EG_VSPLAT, EGT_V128, a, -1, -1, i64(0)); }
                     }

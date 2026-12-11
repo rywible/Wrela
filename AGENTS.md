@@ -1,10 +1,14 @@
 # AGENTS.md — Engineering & Scientific Integrity Rules
 
-This repository (`wrela-next-next`) is an honest, pure-Rust + `.Wrela` embodied 3D simulation,
-inner-simulator calibration, and metacognition platform. Every agent working in this repository
-must strictly obey the rules below.
+This repository (`wrela-next-next`) is an honest, pure-Rust + `.Wrela` compiler project.
+It focuses on the `wrelac` compiler, the locked spec oracle and the DST test toolchain.
+Earlier embodied-simulation and trainer work is archived at tag `pre-compiler-focus`.
+Every agent working in this repository must strictly obey the rules below.
 
 ## 1. Non-Negotiable Scientific Integrity & Anti-Cheat Rules
+
+Rules 1 to 4 apply to the archived simulation and trainer work, and to any future redo.
+Rule 5 applies to all current work.
 
 1. **Zero oracle leaks:**
    - Embodied agents and policies receive *only* rendered pixels/raycast observations plus honest

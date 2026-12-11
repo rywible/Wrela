@@ -1795,17 +1795,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "wrela-train"
-version = "0.1.0"
-dependencies = [
- "rayon",
- "serde",
- "serde_json",
- "wrela-runtime",
- "wrelac",
-]
-
-[[package]]
 name = "wrelac"
 version = "0.1.0"
 dependencies = [

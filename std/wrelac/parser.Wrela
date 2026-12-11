@@ -93,7 +93,8 @@ fn parse_type() -> i32 {
     if tk == TK_IDENT {
         let sid: i32 = peek_val();
         adv_tk();
-        if sid == kw_ids[KWI_I32] || sid == kw_ids[KWI_U32] || sid == kw_ids[KWI_BAM16] { return TY_I32; }
+        if sid == kw_ids[KWI_I32] || sid == kw_ids[KWI_U32] { return TY_I32; }
+        if sid == kw_ids[KWI_BAM16] { return TY_BAM16; }
         if sid == kw_ids[KWI_I64] || sid == kw_ids[KWI_U64] { return TY_I64; }
         if sid == kw_ids[KWI_U8] { return TY_U8; }
         if sid == kw_ids[KWI_U16] { return TY_U16; }

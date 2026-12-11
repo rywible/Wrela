@@ -99,6 +99,7 @@ fn init_builtins() {
     reg_bi(kw_ids[KWI_FIX16], BIK_CAST_TAG, 0, 0, TY_FIX16, 1);
     reg_bi(kw_ids[KWI_Q15], BIK_CAST_TAG, 0, 0, TY_Q15, 1);
     reg_bi(kw_ids[KWI_Q12], BIK_CAST_TAG, 0, 0, TY_Q12, 1);
+    reg_bi(kw_ids[KWI_BAM16], BIK_CAST_TAG, 0, 0, TY_BAM16, 1);
     reg_bi(kw_ids[KWI_AS_I32], BIK_CAST_TAG, 0, 0, TY_I32, 1);
 
     // Scalar bitops & unsigned compares (op1=i32 opcode, op2=i64 opcode)
@@ -117,7 +118,7 @@ fn init_builtins() {
     reg_bi(k3('m','i','n'), BIK_MIN, 0, 0, -3, 2);
     reg_bi(k3('m','a','x'), BIK_MAX, 0, 0, -3, 2);
     reg_bi(k6('s','e','l','e','c','t'), BIK_SELECT, 0, 0, -4, 3);
-    reg_bi(k5('c','l','a','m','p'), BIK_CLAMP, 0, 0, TY_I32, 3);
+    reg_bi(k5('c','l','a','m','p'), BIK_CLAMP, 0, 0, -5, 3);
     reg_bi(k7('s','a','t','_','a','d','d'), BIK_SAT_ADD, 0, 0, TY_I32, 2);
     reg_bi(k7('s','a','t','_','s','u','b'), BIK_SAT_SUB, 0, 0, TY_I32, 2);
     reg_bi(k4('q','m','u','l'), BIK_QMUL, 0, 0, TY_I32, 3);

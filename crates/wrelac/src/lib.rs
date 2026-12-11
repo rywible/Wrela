@@ -9,6 +9,7 @@
 //!   - 0 external imports (no C, Clang, LLVM, or Binaryen)
 
 pub mod ast;
+pub mod ast_schema;
 pub mod audit;
 pub mod builtins;
 pub mod comptime;
@@ -25,6 +26,7 @@ pub mod micro;
 pub mod parser;
 pub mod reversible;
 pub mod slice;
+pub mod spec_db;
 
 use std::collections::HashMap;
 use std::path::Path;
