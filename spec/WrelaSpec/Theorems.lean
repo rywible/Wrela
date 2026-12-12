@@ -639,19 +639,20 @@ theorem checkProg_body {prog : CoreProg} (h : checkProg prog = true)
     {f : CoreFn} (hf : f ∈ prog.fns) :
     slicesPairwiseDisjoint f.slices = true ∧
       checkStmt prog f.kind f.slices (f.params ++ f.locals) f.retTy
-        f.body = true := by
+        (f.isComptime || decide (f.kind = .init)) f.body = true := by
   unfold checkProg at h
   have h1 := List.all_eq_true.mp h f hf
   simpa using h1
 
 theorem checkArmList_findArm : ∀ (prog : CoreProg) (kind : FnKind)
-    (s : List SliceRef) (scope : Scope) (retTy : Ty) (arms : ArmList)
-    (tag : Nat) (b : CoreStmt),
+    (s : List SliceRef) (scope : Scope) (retTy : Ty) (bakeOk : Bool)
+    (arms : ArmList) (tag : Nat) (b : CoreStmt),
     findArm arms tag = some b →
-    checkArmList prog kind s scope retTy arms = true →
-    checkStmt prog kind s scope retTy b = true
-  | _, _, _, _, _, .nil, _, _, h, _ => by simp [findArm] at h
-  | prog, kind, s, scope, retTy, .cons t body rest, tag, b, h, hall => by
+    checkArmList prog kind s scope retTy bakeOk arms = true →
+    checkStmt prog kind s scope retTy bakeOk b = true
+  | _, _, _, _, _, _, .nil, _, _, h, _ => by simp [findArm] at h
+  | prog, kind, s, scope, retTy, bakeOk, .cons t body rest, tag, b, h,
+    hall => by
       by_cases ht : t = tag
       · simp [findArm, ht] at h
         subst h
@@ -659,7 +660,7 @@ theorem checkArmList_findArm : ∀ (prog : CoreProg) (kind : FnKind)
         exact hall.1
       · simp [findArm, ht] at h
         simp only [checkArmList, Bool.and_eq_true_iff] at hall
-        exact checkArmList_findArm prog kind s scope retTy rest tag b
+        exact checkArmList_findArm prog kind s scope retTy bakeOk rest tag b
           h hall.2
 
 /-- Bounds preservation: a checked statement, executed with slice
@@ -667,21 +668,22 @@ theorem checkArmList_findArm : ∀ (prog : CoreProg) (kind : FnKind)
     any segment that has no declared slice in `s₂`. -/
 theorem eval_bounds_preservation : ∀ fuel : Nat,
     (∀ (prog : CoreProg) (kind : FnKind) (s₁ s₂ : List SliceRef)
-      (scope : Scope) (retTy : Ty) (env : Env) (mem : Mem)
+      (scope : Scope) (retTy : Ty) (bakeOk : Bool) (env : Env) (mem : Mem)
       (stmt : CoreStmt) (r : Env × Mem × CovMask × Flow),
       checkProg prog = true →
       (∀ s ∈ s₁, s ∈ s₂) →
-      checkStmt prog kind s₁ scope retTy stmt = true →
+      checkStmt prog kind s₁ scope retTy bakeOk stmt = true →
       evalStmt prog fuel kind s₂ env mem stmt = some r →
       ∀ seg : Segment, (∀ s ∈ s₂, s.seg ≠ seg) →
         getSeg r.2.1 seg = getSeg mem seg) ∧
     (∀ (prog : CoreProg) (kind : FnKind) (s₁ s₂ : List SliceRef)
-      (scope : Scope) (retTy : Ty) (count : Nat) (env : Env) (mem : Mem)
+      (scope : Scope) (retTy : Ty) (bakeOk : Bool) (count : Nat)
+      (env : Env) (mem : Mem)
       (cond : CoreExpr) (body : CoreStmt)
       (r : Env × Mem × CovMask × Flow),
       checkProg prog = true →
       (∀ s ∈ s₁, s ∈ s₂) →
-      checkStmt prog kind s₁ scope retTy body = true →
+      checkStmt prog kind s₁ scope retTy bakeOk body = true →
       evalWhile prog fuel kind s₂ count env mem cond body = some r →
       ∀ seg : Segment, (∀ s ∈ s₂, s.seg ≠ seg) →
         getSeg r.2.1 seg = getSeg mem seg) := by
@@ -689,16 +691,16 @@ theorem eval_bounds_preservation : ∀ fuel : Nat,
   induction fuel with
   | zero =>
       constructor
-      · intro prog kind s₁ s₂ scope retTy env mem stmt r _ _ _ he
+      · intro prog kind s₁ s₂ scope retTy bakeOk env mem stmt r _ _ _ he
         simp [evalStmt] at he
-      · intro prog kind s₁ s₂ scope retTy count env mem cond body r
+      · intro prog kind s₁ s₂ scope retTy bakeOk count env mem cond body r
           _ _ _ he
         simp [evalWhile] at he
   | succ fuel IH =>
       obtain ⟨IH1, IH2⟩ := IH
       constructor
-      · intro prog kind s₁ s₂ scope retTy env mem stmt r hProg hSub
-          hCheck heval
+      · intro prog kind s₁ s₂ scope retTy bakeOk env mem stmt r hProg
+          hSub hCheck heval
         obtain ⟨e', m', c', f'⟩ := r
         cases stmt with
         | skip =>
@@ -712,7 +714,7 @@ theorem eval_bounds_preservation : ∀ fuel : Nat,
             | none => simp [evalStmt, hb] at heval
             | some rb =>
                 obtain ⟨e1, m1, c1, f1⟩ := rb
-                have hbEq := IH1 prog kind s₁ s₂ scope retTy env mem
+                have hbEq := IH1 prog kind s₁ s₂ scope retTy false env mem
                   body (e1, m1, c1, f1) hProg hSub hCheck.1 hb
                 cases f1 with
                 | breakF =>
@@ -721,7 +723,7 @@ theorem eval_bounds_preservation : ∀ fuel : Nat,
                     | none => simp [evalStmt, hb, ho] at heval
                     | some ro =>
                         obtain ⟨e2, m2, c2, f2⟩ := ro
-                        have hoEq := IH1 prog kind s₁ s₂ scope retTy
+                        have hoEq := IH1 prog kind s₁ s₂ scope retTy false
                           e1 m1 onBreak (e2, m2, c2, f2) hProg hSub
                           hCheck.2 ho
                         simp [evalStmt, hb, ho] at heval
@@ -772,7 +774,7 @@ theorem eval_bounds_preservation : ∀ fuel : Nat,
             | none => simp [evalStmt, ha] at heval
             | some ra =>
                 obtain ⟨e1, m1, c1, f1⟩ := ra
-                have haEq := IH1 prog kind s₁ s₂ scope retTy env mem a
+                have haEq := IH1 prog kind s₁ s₂ scope retTy bakeOk env mem a
                   (e1, m1, c1, f1) hProg hSub hCheck.1 ha
                 cases f1 with
                 | returnF v =>
@@ -790,7 +792,7 @@ theorem eval_bounds_preservation : ∀ fuel : Nat,
                     | none => simp [evalStmt, ha, hb] at heval
                     | some rb =>
                         obtain ⟨e2, m2, c2, f2⟩ := rb
-                        have hbEq := IH1 prog kind s₁ s₂ scope retTy e1 m1
+                        have hbEq := IH1 prog kind s₁ s₂ scope retTy bakeOk e1 m1
                           b (e2, m2, c2, f2) hProg hSub hCheck.2 hb
                         simp [evalStmt, ha, hb] at heval
                         obtain ⟨rfl, rfl, rfl, rfl⟩ := heval
@@ -847,7 +849,7 @@ theorem eval_bounds_preservation : ∀ fuel : Nat,
                           simp at heval
                       | some rb =>
                           obtain ⟨e2, m2, c2, f2⟩ := rb
-                          have hbEq := IH1 prog kind s₁ s₂ scope retTy
+                          have hbEq := IH1 prog kind s₁ s₂ scope retTy false
                             env mem e (e2, m2, c2, f2) hProg hSub
                             hCheck.2 hb
                           simp only [evalStmt, hc, hsc, hb] at heval
@@ -863,7 +865,7 @@ theorem eval_bounds_preservation : ∀ fuel : Nat,
                           simp at heval
                       | some rb =>
                           obtain ⟨e2, m2, c2, f2⟩ := rb
-                          have hbEq := IH1 prog kind s₁ s₂ scope retTy
+                          have hbEq := IH1 prog kind s₁ s₂ scope retTy false
                             env mem t (e2, m2, c2, f2) hProg hSub
                             hCheck.1.2 hb
                           simp only [evalStmt, hc, hsc, hb] at heval
@@ -876,23 +878,24 @@ theorem eval_bounds_preservation : ∀ fuel : Nat,
             simp only [checkStmt, Bool.and_eq_true_iff] at hCheck
             simp only [evalStmt] at heval
             intro seg hseg
-            exact IH2 prog kind s₁ s₂ scope retTy 0 env mem cond body
+            exact IH2 prog kind s₁ s₂ scope retTy false 0 env mem cond body
               (e', m', c', f') hProg hSub hCheck.2 heval seg hseg
         | comptimeFor var lo hi body =>
             simp only [evalStmt] at heval
             intro seg hseg
             have hSeq : checkStmt prog kind s₁ ((var, .i64) :: scope)
-                retTy (.seq body (.assign var
+                retTy (bakeOk && !containsOuterBreak body)
+                (.seq body (.assign var
                   (.binop .i64 .add (.var var) (.lit .i64 1)))) = true := by
               simp only [checkStmt, Bool.and_eq_true_iff]
               have hBody : checkStmt prog kind s₁ ((var, .i64) :: scope)
-                  retTy body = true := by
+                  retTy (bakeOk && !containsOuterBreak body) body = true := by
                 have h2 := hCheck
                 simp only [checkStmt, Bool.and_eq_true_iff] at h2
                 exact h2.2
               refine ⟨hBody, ?_⟩
               simp [checkExpr, scopeHas, scopeTy, typeOfExpr, Ty.isScalar]
-            exact IH2 prog kind s₁ s₂ ((var, .i64) :: scope) retTy 0
+            exact IH2 prog kind s₁ s₂ ((var, .i64) :: scope) retTy (bakeOk && !containsOuterBreak body) 0
               (envSet env var (.scalar (BitVec.ofNat 128 lo))) mem
               (.binop .i64 .lt (.var var)
                 (.lit .i64 (BitVec.ofNat 128 hi)))
@@ -913,7 +916,7 @@ theorem eval_bounds_preservation : ∀ fuel : Nat,
                         | none => simp [evalStmt, hs, hvs, hfind, hb] at heval
                         | some rb =>
                             obtain ⟨e2, m2, c2, f2⟩ := rb
-                            have hbEq := IH1 prog kind s₁ s₂ scope retTy
+                            have hbEq := IH1 prog kind s₁ s₂ scope retTy false
                               env mem d (e2, m2, c2, f2) hProg hSub
                               hCheck.2 hb
                             simp [evalStmt, hs, hvs, hfind, hb] at heval
@@ -925,10 +928,10 @@ theorem eval_bounds_preservation : ∀ fuel : Nat,
                         | none => simp [evalStmt, hs, hvs, hfind, hb] at heval
                         | some rb =>
                             obtain ⟨e2, m2, c2, f2⟩ := rb
-                            have hbEq := IH1 prog kind s₁ s₂ scope retTy
+                            have hbEq := IH1 prog kind s₁ s₂ scope retTy false
                               env mem body (e2, m2, c2, f2) hProg hSub
                               (checkArmList_findArm prog kind s₁ scope
-                                retTy arms tag body hfind hCheck.1.2) hb
+                                retTy false arms tag body hfind hCheck.1.2) hb
                             simp [evalStmt, hs, hvs, hfind, hb] at heval
                             obtain ⟨rfl, rfl, rfl, rfl⟩ := heval
                             intro seg hseg
@@ -940,7 +943,7 @@ theorem eval_bounds_preservation : ∀ fuel : Nat,
                         | none => simp [evalStmt, hs, hvs, hfind, hb] at heval
                         | some rb =>
                             obtain ⟨e2, m2, c2, f2⟩ := rb
-                            have hbEq := IH1 prog kind s₁ s₂ scope retTy
+                            have hbEq := IH1 prog kind s₁ s₂ scope retTy false
                               env mem d (e2, m2, c2, f2) hProg hSub
                               hCheck.2 hb
                             simp [evalStmt, hs, hvs, hfind, hb] at heval
@@ -952,10 +955,10 @@ theorem eval_bounds_preservation : ∀ fuel : Nat,
                         | none => simp [evalStmt, hs, hvs, hfind, hb] at heval
                         | some rb =>
                             obtain ⟨e2, m2, c2, f2⟩ := rb
-                            have hbEq := IH1 prog kind s₁ s₂ scope retTy
+                            have hbEq := IH1 prog kind s₁ s₂ scope retTy false
                               env mem body (e2, m2, c2, f2) hProg hSub
                               (checkArmList_findArm prog kind s₁ scope
-                                retTy arms b.toNat body hfind hCheck.1.2) hb
+                                retTy false arms b.toNat body hfind hCheck.1.2) hb
                             simp [evalStmt, hs, hvs, hfind, hb] at heval
                             obtain ⟨rfl, rfl, rfl, rfl⟩ := heval
                             intro seg hseg
@@ -988,6 +991,7 @@ theorem eval_bounds_preservation : ∀ fuel : Nat,
                         have hbEq := IH1 prog callee.kind callee.slices
                           (callee.slices ++ s₂)
                           (callee.params ++ callee.locals) callee.retTy
+                          (callee.isComptime || decide (callee.kind = .init))
                           (envInit callee vals) mem callee.body
                           (e2, m2, c2, f2) hProg
                           (fun s hs => List.mem_append_left s₂ hs)
@@ -1045,6 +1049,7 @@ theorem eval_bounds_preservation : ∀ fuel : Nat,
                           have hbEq := IH1 prog callee.kind callee.slices
                             (callee.slices ++ s₂)
                             (callee.params ++ callee.locals) callee.retTy
+                            (callee.isComptime || decide (callee.kind = .init))
                             (envInit callee vals) mem callee.body
                             (e2, m2, c2, f2) hProg
                             (fun s hs => List.mem_append_left s₂ hs)
@@ -1077,8 +1082,8 @@ theorem eval_bounds_preservation : ∀ fuel : Nat,
                           | breakF =>
                               simp [evalStmt, hfn, hcomp, hargs, hb] at heval
                 · simp [evalStmt, hfn, hcomp] at heval
-      · intro prog kind s₁ s₂ scope retTy count env mem cond body r
-          hProg hSub hCheck heval
+      · intro prog kind s₁ s₂ scope retTy bakeOk count env mem cond body
+          r hProg hSub hCheck heval
         obtain ⟨e', m', c', f'⟩ := r
         cases hc : evalExpr kind s₂ env mem cond with
         | none => simp [evalWhile, hc] at heval
@@ -1101,7 +1106,7 @@ theorem eval_bounds_preservation : ∀ fuel : Nat,
                       simp at heval
                   | some rb =>
                       obtain ⟨e1, m1, c1, f1⟩ := rb
-                      have hbEq := IH1 prog kind s₁ s₂ scope retTy env
+                      have hbEq := IH1 prog kind s₁ s₂ scope retTy bakeOk env
                         mem body (e1, m1, c1, f1) hProg hSub hCheck hb
                       cases f1 with
                       | breakF =>
@@ -1128,7 +1133,7 @@ theorem eval_bounds_preservation : ∀ fuel : Nat,
                           | some rw =>
                               obtain ⟨e2, m2, c2, f2⟩ := rw
                               have hwEq := IH2 prog kind s₁ s₂ scope
-                                retTy (count + 1) e1 m1 cond body
+                                retTy bakeOk (count + 1) e1 m1 cond body
                                 (e2, m2, c2, f2) hProg hSub hCheck hw
                               simp only [evalWhile, hc, hsc, hb, hw] at heval
                               rw [ite_eq_right hbc] at heval
@@ -1160,6 +1165,7 @@ theorem evalStep_bounds_preservation {prog : CoreProg} {fn : String}
           have hcheck := (checkProg_body hProg hmem).2
           have hbEq := (eval_bounds_preservation fuel).1 prog f.kind
             f.slices f.slices (f.params ++ f.locals) f.retTy
+            (f.isComptime || decide (f.kind = .init))
             (envInit f []) mem f.body (e2, m2, c2, f2) hProg
             (fun s hs => hs) hcheck hb
           cases f2 with

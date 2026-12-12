@@ -110,6 +110,23 @@ def cfFlag : String := "__comptime_flag"
 def cfFlagFor (d : Nat) : String := cfFlag ++ toString d
 
 mutual
+/-- Structural size measure for statements. -/
+def stmtSize : CoreStmt → Nat
+  | .seq a b => 1 + stmtSize a + stmtSize b
+  | .ifStmt _ t e => 1 + stmtSize t + stmtSize e
+  | .whileStmt _ b => 1 + stmtSize b
+  | .matchStmt _ arms d => 1 + armsSize arms + stmtSize d
+  | .catchBreak b ob => 1 + stmtSize b + stmtSize ob
+  | .comptimeFor _ _ _ b => 1 + stmtSize b
+  | _ => 1
+
+def armsSize : ArmList → Nat
+  | .nil => 1
+  | .cons _ b rest => 1 + stmtSize b + armsSize rest
+end
+
+
+mutual
 /-- Does `stmt` assign to `x` (respecting `comptimeFor` shadowing)? -/
 def assignsVar (x : String) : CoreStmt → Bool
   | .assign name _ => name == x
@@ -190,6 +207,67 @@ def exprListContainsLoad : ExprList → Bool
 end
 
 mutual
+/-- Buffer loads reachable from `stmt` within `fuel` call layers
+    (used to keep `@comptime` callees buffer-free transitively). -/
+def loadsInCallGraph (prog : CoreProg) (fuel : Nat) (stmt : CoreStmt) :
+    Bool :=
+  match stmt with
+  | .assign _ e => exprContainsLoad e
+  | .seq a b => loadsInCallGraph prog fuel a ||
+      loadsInCallGraph prog fuel b
+  | .store _ idx _ e => exprContainsLoad idx || exprContainsLoad e
+  | .callStmt fn args _ =>
+      exprListContainsLoad args ||
+        (match fuel with
+         | 0 => false
+         | fuel + 1 =>
+             match lookupFn prog fn with
+             | some f => loadsInCallGraph prog fuel f.body
+             | none => false)
+  | .assignComptime _ fn args =>
+      exprListContainsLoad args ||
+        (match fuel with
+         | 0 => false
+         | fuel + 1 =>
+             match lookupFn prog fn with
+             | some f => loadsInCallGraph prog fuel f.body
+             | none => false)
+  | .comptimeFor _ _ _ b => loadsInCallGraph prog fuel b
+  | .bakeLut _ vals => exprListContainsLoad vals
+  | .ifStmt c t e => exprContainsLoad c ||
+      loadsInCallGraph prog fuel t || loadsInCallGraph prog fuel e
+  | .whileStmt c b => exprContainsLoad c ||
+      loadsInCallGraph prog fuel b
+  | .matchStmt s arms d => exprContainsLoad s ||
+      armLoadsInCallGraph prog fuel arms ||
+      loadsInCallGraph prog fuel d
+  | .catchBreak b ob => loadsInCallGraph prog fuel b ||
+      loadsInCallGraph prog fuel ob
+  | .returnStmt e => exprContainsLoad e
+  | _ => false
+termination_by (fuel, stmtSize stmt)
+decreasing_by
+  all_goals
+    first
+      | (apply Prod.Lex.left _; omega)
+      | (exact Prod.Lex.right _ (by simp [stmtSize] <;> omega))
+
+def armLoadsInCallGraph (prog : CoreProg) (fuel : Nat) (arms : ArmList) :
+    Bool :=
+  match arms with
+  | .nil => false
+  | .cons _ b rest =>
+      loadsInCallGraph prog fuel b ||
+        armLoadsInCallGraph prog fuel rest
+termination_by (fuel, armsSize arms)
+decreasing_by
+  all_goals
+    first
+      | (apply Prod.Lex.left _; omega)
+      | (exact Prod.Lex.right _ (by simp [armsSize] <;> omega))
+end
+
+mutual
 /-- Does the statement contain a nested `comptimeFor` binding `x`? -/
 def containsComptimeForVar (x : String) : CoreStmt → Bool
   | .comptimeFor var _ _ b => (var == x) || containsComptimeForVar x b
@@ -235,6 +313,24 @@ def comptimeDepth : CoreStmt → Nat
 def armComptimeDepth : ArmList → Nat
   | .nil => 0
   | .cons _ b rest => Nat.max (comptimeDepth b) (armComptimeDepth rest)
+end
+
+mutual
+/-- Does execution of this statement break out of an enclosing
+    loop (not counting breaks consumed by inner `while`/`catchBreak`)? -/
+def containsOuterBreak : CoreStmt → Bool
+  | .breakStmt => true
+  | .seq a b => containsOuterBreak a || containsOuterBreak b
+  | .ifStmt _ t e => containsOuterBreak t || containsOuterBreak e
+  | .comptimeFor _ _ _ b => containsOuterBreak b
+  | .matchStmt _ arms d => armContainsOuterBreak arms ||
+      containsOuterBreak d
+  | .catchBreak _ ob => containsOuterBreak ob
+  | _ => false
+
+def armContainsOuterBreak : ArmList → Bool
+  | .nil => false
+  | .cons _ b rest => containsOuterBreak b || armContainsOuterBreak rest
 end
 
 def allSegments : List Segment :=
@@ -334,20 +430,21 @@ end
 
 mutual
 def checkArmList (prog : CoreProg) (kind : FnKind)
-    (slices : List SliceRef) (scope : Scope) (retTy : Ty) :
-    ArmList → Bool
+    (slices : List SliceRef) (scope : Scope) (retTy : Ty)
+    (bakeOk : Bool) : ArmList → Bool
   | .nil => true
   | .cons _ body rest =>
-      checkStmt prog kind slices scope retTy body &&
-        checkArmList prog kind slices scope retTy rest
+      checkStmt prog kind slices scope retTy bakeOk body &&
+        checkArmList prog kind slices scope retTy bakeOk rest
 
 def checkStmt (prog : CoreProg) (kind : FnKind)
-    (slices : List SliceRef) (scope : Scope) (retTy : Ty) :
-    CoreStmt → Bool
+    (slices : List SliceRef) (scope : Scope) (retTy : Ty)
+    (bakeOk : Bool) : CoreStmt → Bool
   | .skip => true
-  | .seq a b => checkStmt prog kind slices scope retTy a &&
-      checkStmt prog kind slices scope retTy b
+  | .seq a b => checkStmt prog kind slices scope retTy bakeOk a &&
+      checkStmt prog kind slices scope retTy bakeOk b
   | .assign name e => scopeHas scope name &&
+      decide (typeOfExpr scope e = scopeTy scope name) &&
       checkExpr kind slices scope e
   | .store slice idx ty e =>
       slice.isMut && canWrite kind slice.seg &&
@@ -358,7 +455,7 @@ def checkStmt (prog : CoreProg) (kind : FnKind)
   | .callStmt fn args result =>
       (match lookupFn prog fn with
        | some f =>
-           scopeHas scope result &&
+           !f.isComptime && scopeHas scope result &&
              decide (ExprList.length args == f.params.length) &&
              kindLe kind f.kind && slicesSubset f.slices slices &&
              checkExprList kind slices scope args
@@ -368,26 +465,30 @@ def checkStmt (prog : CoreProg) (kind : FnKind)
         (match lookupFn prog fn with
          | some f =>
              f.isComptime && decide (f.kind = .pure) &&
-               f.retTy.isScalar && !stmtContainsLoad f.body &&
+               f.retTy.isScalar &&
+               !loadsInCallGraph prog (prog.fns.length + 1) f.body &&
                decide (ExprList.length args == f.params.length) &&
                kindLe kind f.kind && slicesSubset f.slices slices &&
                checkExprList kind slices scope args
          | none => false)
-  | .comptimeFor var _ _ body =>
-      !assignsVar var body && !assignsFlag cfFlag body &&
+  | .comptimeFor var lo hi body =>
+      decide (lo < 2 ^ 63) && decide (hi < 2 ^ 63) &&
+        !assignsVar var body && !assignsFlag cfFlag body &&
         !containsComptimeForVar var body &&
-        checkStmt prog kind slices ((var, .i64) :: scope) retTy body
-  | .bakeLut _ vals => checkExprList kind slices scope vals
+        checkStmt prog kind slices ((var, .i64) :: scope) retTy
+          (bakeOk && !containsOuterBreak body) body
+  | .bakeLut _ vals => bakeOk && !exprListContainsLoad vals &&
+      checkExprList kind slices scope vals
   | .ifStmt cond t e => checkExpr kind slices scope cond &&
-      checkStmt prog kind slices scope retTy t &&
-      checkStmt prog kind slices scope retTy e
+      checkStmt prog kind slices scope retTy false t &&
+      checkStmt prog kind slices scope retTy false e
   | .whileStmt cond body => checkExpr kind slices scope cond &&
-      checkStmt prog kind slices scope retTy body
+      checkStmt prog kind slices scope retTy false body
   | .matchStmt scrut arms d => checkExpr kind slices scope scrut &&
-      checkArmList prog kind slices scope retTy arms &&
-      checkStmt prog kind slices scope retTy d
-  | .catchBreak b ob => checkStmt prog kind slices scope retTy b &&
-      checkStmt prog kind slices scope retTy ob
+      checkArmList prog kind slices scope retTy false arms &&
+      checkStmt prog kind slices scope retTy false d
+  | .catchBreak b ob => checkStmt prog kind slices scope retTy false b &&
+      checkStmt prog kind slices scope retTy false ob
   | .breakStmt => true
   | .returnStmt e => checkExpr kind slices scope e &&
       decide (typeOfExpr scope e = some retTy)
@@ -396,6 +497,7 @@ end
 def checkProg (prog : CoreProg) : Bool :=
   prog.fns.all (fun f =>
     slicesPairwiseDisjoint f.slices &&
-      checkStmt prog f.kind f.slices (f.params ++ f.locals) f.retTy f.body)
+      checkStmt prog f.kind f.slices (f.params ++ f.locals) f.retTy
+        (f.isComptime || decide (f.kind = .init)) f.body)
 
 end WrelaSpec
