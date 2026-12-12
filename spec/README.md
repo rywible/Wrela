@@ -109,7 +109,7 @@ theorems below quantify over exactly the fragment that is supported):
   through an `invalid;` placeholder token stream rather than
   failing. All round-trip theorems quantify over `fnRoundTripOk`.
 - Seeds are modeled as plain `Nat`, not a distinct `Seed` type.
-- TCB size: the spec is ~20,700 lines, above the plan's
+- TCB size: the spec is ~21,400 lines, above the plan's
   1,500–3,000-line target. The excess is proof mass from the
   hostile-renderer round trip; accepted for these phases.
 
@@ -257,30 +257,35 @@ Phase 6 notes:
   the same decoder is the Phase 8 `verify` entry point for
   compiler-emitted modules.
 - Phase 8 (CLI): `wrela-oracle` (Lake `lean_exe`) with
-  `gen` (renderable-fragment programs via
-  `genRenderableCoreProg`, so emitted source parses back;
-  `coreCode` is `pairN depth seed` — `encProg` itself is
-  not used because its `pairN` recursion is infeasibly
-  deep on decoded programs with large literal fields;
-  depth capped at 10000), `eval` (full pipeline +
-  FNV-1a `stateHash` from `Memory`, output bytes, both
-  coverage masks), `parse-check` (the rejection oracle),
-  `verify` (audit decode + zero-padding-insensitive exact
-  table check, then either kernel recognition against the
-  `Validate` proofs — structural `CoreFn` equality modulo
-  desugarer-added locals — or a 32-case differential
-  core-vs-Wasm suite; only the recognized path is a proof,
-  the differential path is testing), and `worker`
-  (line-based stdin protocol: `gen`/`eval`/`parse-check`/
-  `verify` with hex arguments, `quit`/EOF exits). Exit
-  codes: 0 ok, 1 rejection/mismatch, 2 usage. The optional
-  C FFI wrappers are not implemented (no profiling shows a
+  `gen` (checker-sound `genCoreProg` programs,
+  `coreCode` = `pairN depth seed` since `encProg`'s
+  `pairN` recursion is infeasibly deep on decoded
+  programs; depth capped at 10000, seeds < 10^18;
+  rendered source parses back only inside the Phase 4
+  round-trip fragment, and at most seeds the decoded
+  program is trivial or the checker fallback — a Phase 5
+  generator-distribution limitation), `eval` (full
+  pipeline + FNV-1a `stateHash` from `Memory`,
+  output segment, both coverage masks, optional
+  `--fuel`), `parse-check` (the rejection oracle),
+  `verify` (audit decode + offset-exact table segment
+  check; exit 0 only on the proof-recognition path for
+  the six `Validate` kernels — structural `CoreFn`
+  equality modulo desugarer-added locals — while the
+  32-case differential suite is testing only and exits
+  nonzero; `sel` is currently unreachable by recognition
+  from surface source because the desugarer drops call
+  results to `__call_void`), and `worker` (line-based
+  stdin protocol: `gen`/`eval`/`parse-check`/`verify`
+  with hex arguments, `quit`/EOF exits). Exit codes:
+  0 ok, 1 rejection/mismatch, 2 usage. The optional C
+  FFI wrappers are not implemented (no profiling shows a
   pipe bottleneck; the worker mode addresses startup
   overhead). No Rust-side sabotage suite exists in this
-  repository, so the Phase 8 gate is exercised by the
-  end-to-end CLI smoke tests (gen→parse-check→eval
-  determinism, verify proof/differential/sabotage paths,
-  worker protocol) run during development.
+  repository (the Rust compiler/host are outside the Lean
+  scope); `spec/test-cli.sh` is the checked-in end-to-end
+  CLI test (gen/parse-check/eval determinism, verify
+  proof + sabotage paths, worker protocol).
 - Phase 6 known limitations (round-3 review): (a) i16 snap
   optimality is stated only on the non-wrapping domain —
   over the full i16 range the nearest lattice point can lie
