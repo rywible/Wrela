@@ -21,7 +21,7 @@ Modules marked *(planned)* arrive in Phases 7–8. Phases 1–6 are present.
 | `WrelaSpec/Theorems.lean` | Determinism, segment non-interference, type/bounds safety |
 | `WrelaSpec/Gen.lean` | Verified program generator (soundness/completeness), edge-biased buffers, rejection oracle |
 | `WrelaSpec/Contracts.lean` | `@reversible`/`@bounds_fn` laws, E8/Hamming/Morton/SDF kernel proofs |
-| `WrelaSpec/WasmAudit.lean`, `Validate.lean` *(planned)* | Audited-Wasm decoder/semantics; `bv_decide` translation validation |
+| `WrelaSpec/WasmAudit.lean`, `WrelaSpec/Validate.lean` | Audited-Wasm decoder/semantics; kernel-checked translation validation of four kernels |
 | `WrelaSpec/Cli.lean` *(planned)* | `wrela-oracle` native executable (`gen`/`eval`/`parse-check`/`verify`/`worker`) |
 
 ## TCB rules
@@ -106,7 +106,7 @@ theorems below quantify over exactly the fragment that is supported):
   through an `invalid;` placeholder token stream rather than
   failing. All round-trip theorems quantify over `fnRoundTripOk`.
 - Seeds are modeled as plain `Nat`, not a distinct `Seed` type.
-- TCB size: the spec is ~17,500 lines, above the plan's
+- TCB size: the spec is ~20,100 lines, above the plan's
   1,500–3,000-line target. The excess is proof mass from the
   hostile-renderer round trip; accepted for these phases.
 
@@ -209,6 +209,33 @@ Phase 6 notes:
   point may lie outside i16), so optimality is stated only on
   the non-wrapping domain. `snapBv` remains as the Int
   reference model.
+- Phase 7 (WasmAudit/Validate): `AuditInstr` has 108
+  constructors (structured control, locals/immutable globals,
+  fixed-memory load/store, full i32/i64 integer ops minus
+  div/rem, and the confidently encoded v128 subset:
+  load/store/const/shuffle/swizzle/splat/extract/replace/
+  bitwise). `decodeAuditWasm` parses the binary module
+  format (sections in spec order, LEB128, fuel-bounded) and
+  rejects floats (valtypes and opcodes), div/rem,
+  `memory.grow`, imports, mutable globals, start sections,
+  tables/elements, multiple memories, and unbounded memarg
+  alignments. `evalWasmCall` is a fuel-bounded pc machine
+  over one fixed byte array (precomputed block jump tables);
+  type errors trap dynamically rather than being statically
+  rejected. `Validate` proves core/Wasm kernel equivalence
+  with no `bv_decide`: reversible-xor (including a
+  hand-assembled byte module with a decode theorem),
+  signed clamp with the `@bounds_fn` range theorem,
+  baked-table lookup with `verifyTableBytes` exact-byte
+  equality and per-index kernel evaluation on both sides,
+  and the SDF truncated step (core saturating subtraction
+  vs Wasm wrapping subtraction agree only under an explicit
+  in-range side condition). Deviations: the plan's 50–70
+  figure describes wrelac's emitted subset, while the audit
+  model is a 108-opcode superset (everything outside the
+  table is rejected); passive data segments are dropped
+  (no `memory.init` in the audit set); SIMD arithmetic
+  beyond the listed subset is rejected at decode.
 - Phase 6 known limitations (round-3 review): (a) i16 snap
   optimality is stated only on the non-wrapping domain —
   over the full i16 range the nearest lattice point can lie
@@ -229,8 +256,10 @@ Phase 6 notes:
   lemmas), not `bv_decide` — this toolchain's `bv_decide`
   introduces `_native.bv_decide.ax_*` axioms on nontrivial
   goals, which would break the TCB axiom rule. No `bv_decide`
-  is used anywhere in the spec so far; Phase 7 must either
-  avoid it similarly or explicitly re-scope that rule.
+  is used anywhere in the spec so far. Phase 7 followed the
+  same avoidance route (see Phase 7 notes); the Phase 8
+  `verify` subcommand must either do the same or explicitly
+  re-scope that rule.
 - E8P tables: `e8pTable` is the 16-entry Hamming codeword-point
   table (`e8pTable_mem`: every entry is a scaled E8 point) and
   `e8pSnapTable` is a concrete 256-entry list of snapped base
