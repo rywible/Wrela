@@ -64,6 +64,14 @@ def fracBits : Ty → Nat
   | .fix16 => 8 | .q15 => 15 | .q12 => 12 | .bam16 => 16
   | _ => 0
 
+/-- True iff the type is a plain scalar (the only types the scalar
+    arithmetic operators below are defined on; `v128` uses lane
+    operators instead, aggregates have no scalar arithmetic). -/
+def isScalar : Ty → Bool
+  | .i8 | .i16 | .u8 | .u16 | .i32 | .i64
+  | .fix16 | .q15 | .q12 | .bam16 => true
+  | _ => false
+
 /-- Enum tag width in bytes: frozen 1/2/4-byte tags. -/
 def tagBytes (variants : Nat) : Nat :=
   if variants ≤ 256 then 1 else if variants ≤ 65536 then 2 else 4
@@ -174,6 +182,28 @@ theorem tagBytes_capacity (n : Nat) (h : enumWF n = true) :
       show n ≤ 4294967296
       exact hle
 
+mutual
+/-- Type well-formedness: enum variant counts fit their tag and the
+    payload list matches the variant count; components are WF. -/
+def Ty.WF : Ty → Bool
+  | .enumTy n ps =>
+      enumWF n && (TyList.length ps == n) && TyList.WF ps
+  | .structTy fs => TyList.WF fs
+  | .sliceTy e _ => e.WF
+  | _ => true
+
+def TyList.WF : TyList → Bool
+  | .nil => true
+  | .cons t ts => t.WF && TyList.WF ts
+
+def TyList.length : TyList → Nat
+  | .nil => 0
+  | .cons _ ts => ts.length + 1
+end
+
+example : (Ty.enumTy 2 (.cons .i16 (.cons .i32 .nil))).WF = true := by decide
+example : (Ty.enumTy 3 (.cons .i16 .nil)).WF = false := by decide
+
 theorem alignOf_pos (ty : Ty) : 0 < ty.alignOf := by
   cases ty with
   | structTy fs => exact maxAlignList_pos fs
@@ -268,7 +298,9 @@ def checkTy : Val → Ty → Bool
   | .scalar _, ty => !(ty.scalarWidth == 0)
   | .structVal vs, .structTy ts => checkValList vs ts
   | .enumVal tag p, .enumTy n ps =>
-      (tag < n) && checkTy p (Option.getD (fieldAt ps tag) .void)
+      match fieldAt ps tag with
+      | some pt => (tag < n) && checkTy p pt
+      | none => false
   | .voidVal, .void => true
   | _, _ => false
 
@@ -282,7 +314,12 @@ example : checkTy (.enumVal 0 (.scalar 5))
     (.enumTy 3 (.cons .i16 .nil)) = true := by decide
 
 /-- Clamp an integer to the signed/unsigned range of width `w` and pack
-    it into `BitVec w`. This is the saturating clamp used everywhere. -/
+    it into `BitVec w`. This is the saturating clamp used everywhere.
+    Deviations note (TCB "BitVec everywhere"): the widened-scalar
+    operators below are *specified* by this exact-integer clamp (the
+    mathematical definition of saturation); the BitVec-native lane
+    operators `satAddBV`/`satSubBV` further down implement the same
+    saturation by sign/carry detection on `BitVec w` for codegen. -/
 def clampPack (w : Nat) (signed : Bool) (x : Int) : BitVec w :=
   if w = 0 then 0
   else if signed then
@@ -293,6 +330,7 @@ def clampPack (w : Nat) (signed : Bool) (x : Int) : BitVec w :=
 /-- Saturating add on widened scalars of type `ty`. -/
 def satAdd (ty : Ty) (a b : BitVec 128) : BitVec 128 :=
   if ty.scalarWidth = 0 then 0
+  else if !ty.isScalar then 0
   else
     let r := clampPack ty.scalarWidth ty.isSigned
       (Val.toIntOf ty a + Val.toIntOf ty b)
@@ -301,6 +339,7 @@ def satAdd (ty : Ty) (a b : BitVec 128) : BitVec 128 :=
 /-- Saturating subtract on widened scalars of type `ty`. -/
 def satSub (ty : Ty) (a b : BitVec 128) : BitVec 128 :=
   if ty.scalarWidth = 0 then 0
+  else if !ty.isScalar then 0
   else
     let r := clampPack ty.scalarWidth ty.isSigned
       (Val.toIntOf ty a - Val.toIntOf ty b)
@@ -312,25 +351,36 @@ def satSub (ty : Ty) (a b : BitVec 128) : BitVec 128 :=
     multiplication (shift 0). -/
 def fixMul (ty : Ty) (a b : BitVec 128) : BitVec 128 :=
   if ty.scalarWidth = 0 then 0
+  else if !ty.isScalar then 0
   else
     let p := Val.toIntOf ty a * Val.toIntOf ty b
     let q := p / (2 ^ ty.fracBits : Int)
     BitVec.ofNat 128
       (clampPack ty.scalarWidth ty.isSigned q).toNat
 
-/-- Integer division with the frozen rule: division by zero yields 0. -/
+/-- Integer/fixed-point division with frozen rules: division by zero
+    yields 0; for fixed-point types the dividend is scaled by
+    `2^fracBits` first (so `1.0 / 1.0 = 1.0` in Q8.8); rounding is
+    Lean's Euclidean `Int` division (remainder takes the divisor's
+    sign) — this convention is frozen here so the Rust/Wasm oracle
+    must match it (Wasm `i32.div_s` truncates, so a truncating
+    adjustment is required at the Wasm boundary, see Phase 7). -/
 def safeDiv (ty : Ty) (a b : BitVec 128) : BitVec 128 :=
   if ty.scalarWidth = 0 then 0
+  else if !ty.isScalar then 0
   else
     let bv := Val.toIntOf ty b
     if bv = 0 then 0
     else
       BitVec.ofNat 128
-        (clampPack ty.scalarWidth ty.isSigned (Val.toIntOf ty a / bv)).toNat
+        (clampPack ty.scalarWidth ty.isSigned
+          ((Val.toIntOf ty a * (2 ^ ty.fracBits : Int)) / bv)).toNat
 
-/-- Remainder with the same zero rule (0 on division by zero). -/
+/-- Remainder of the raw representations with the same zero rule
+    (0 on division by zero); Euclidean sign convention (see `safeDiv`). -/
 def safeRem (ty : Ty) (a b : BitVec 128) : BitVec 128 :=
   if ty.scalarWidth = 0 then 0
+  else if !ty.isScalar then 0
   else
     let bv := Val.toIntOf ty b
     if bv = 0 then 0
@@ -364,8 +414,8 @@ def satSubBV {w : Nat} (signed : Bool) (a b : BitVec w) : BitVec w :=
         if a.toNat < r.toNat then 0 else r
     | true =>
         if (a.msb != b.msb) && (r.msb != a.msb) then
-          if a.msb then BitVec.ofNat w (2 ^ (w - 1) - 1)
-          else BitVec.ofNat w (2 ^ (w - 1))
+          if a.msb then BitVec.ofNat w (2 ^ (w - 1))
+          else BitVec.ofNat w (2 ^ (w - 1) - 1)
         else r
 
 theorem satAddBV_unsigned {w : Nat} (hw : 0 < w) (a b : BitVec w) :
@@ -423,6 +473,20 @@ theorem satAddBV_signed_examples :
     satAddBV false (255 : BitVec 8) 1 = 255 ∧
     satAddBV true (100 : BitVec 8) 27 = 127 := by
   refine ⟨?_, ?_, ?_, ?_⟩ <;> decide
+
+theorem satSubBV_signed_examples :
+    satSubBV true (-128 : BitVec 8) 1 = -128 ∧
+    satSubBV true (127 : BitVec 8) (-1) = 127 ∧
+    satSubBV true (100 : BitVec 8) 27 = 73 ∧
+    satSubBV false (0 : BitVec 8) 1 = 0 ∧
+    satSubBV false (255 : BitVec 8) 255 = 0 := by
+  refine ⟨?_, ?_, ?_, ?_, ?_⟩ <;> decide
+
+theorem safeDiv_fix16_one : safeDiv .fix16 256 256 = 256 := by decide
+theorem safeDiv_q15_half : safeDiv .q15 16384 16384 = 32767 := by decide
+theorem safeDiv_euclidean_example :
+    safeDiv .i8 (BitVec.ofInt 128 (-3)) 2 = 254 ∧
+    safeRem .i8 (BitVec.ofInt 128 (-3)) 2 = 1 := by decide
 
 /-- Little-endian byte encoding of the low `len` bytes of `v`. -/
 def encodeLE : Nat → Nat → List Nat
