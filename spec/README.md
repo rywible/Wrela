@@ -109,7 +109,7 @@ theorems below quantify over exactly the fragment that is supported):
   through an `invalid;` placeholder token stream rather than
   failing. All round-trip theorems quantify over `fnRoundTripOk`.
 - Seeds are modeled as plain `Nat`, not a distinct `Seed` type.
-- TCB size: the spec is ~21,400 lines, above the plan's
+- TCB size: the spec is ~23,100 lines, above the plan's
   1,500–3,000-line target. The excess is proof mass from the
   hostile-renderer round trip; accepted for these phases.
 

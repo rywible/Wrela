@@ -3,15 +3,14 @@
 
   Subcommands (line-delimited JSON output):
   * `gen --seed N --count K --depth D` (depth ≤ 10000):
-    verified generated programs (rendered source,
-    `coreCode` = `pairN depth seed`, the Gödel code of
-    the seed from which `genRenderableCoreProg depth seed`
-    reconstructs the program (the renderable fragment, so
-    the emitted source parses back), hex state/input
-    buffers)
-    for K seeds starting at N. (`encProg` itself is not
-    used here: its `pairN` recursion is infeasibly deep
-    on decoded programs with large literal fields.)
+    checker-sound generated programs (`genCoreProg`;
+    rendered source parses back only inside the Phase 4
+    round-trip fragment — see README limitations),
+    `coreCode` = hex of the structural `serProg`
+    serialization (inverse `deserProg` in-tree; `encProg`
+    is not used because its `pairN` recursion is
+    infeasibly deep on decoded programs), and hex
+    state/input buffers, for K seeds starting at N.
   * `eval --source F --state S --input I`: the pipeline
     lex → parseWithCov → desugar → elaborateComptime →
     evalStep on the first function; reports the FNV-1a
@@ -432,8 +431,474 @@ def serProg (p : CoreProg) : List UInt8 :=
 def findGenSeedAux : Nat → Nat → Nat → Nat
   | 0, _, seed => seed
   | fuel + 1, depth, seed =>
-      if 0 < (genCoreProg depth seed).fns.length then seed
+      if 0 < (genRenderableCoreProg depth seed).fns.length then seed
       else findGenSeedAux fuel depth (seed + 2)
+
+/-! ## `serProg` deserializer (inverse of the serializer
+    above; no round-trip theorem is claimed) -/
+
+def deserNatAux : Nat → List UInt8 → Option (Nat × List UInt8)
+  | 0, _ => none
+  | _, [] => none
+  | fuel + 1, b :: bs =>
+      if b.toNat < 128 then some (b.toNat, bs)
+      else
+        match deserNatAux fuel bs with
+        | some (v, rest) => some ((b.toNat - 128) + 128 * v, rest)
+        | none => none
+
+def deserNat (bs : List UInt8) : Option (Nat × List UInt8) :=
+  deserNatAux 20 bs
+
+def deserStr (bs : List UInt8) : Option (String × List UInt8) :=
+  match deserNat bs with
+  | some (len, rest) =>
+      if len ≤ rest.length then
+        some (String.ofList
+          ((rest.take len).map (fun b => Char.ofNat b.toNat)),
+          rest.drop len)
+      else none
+  | none => none
+
+def deserSeg : List UInt8 → Option (Segment × List UInt8)
+  | [] => none
+  | b :: bs =>
+      match b.toNat with
+      | 0 => some (.state, bs)
+      | 1 => some (.input, bs)
+      | 2 => some (.table, bs)
+      | 3 => some (.output, bs)
+      | 4 => some (.evalSeg, bs)
+      | 5 => some (.scratch, bs)
+      | _ => none
+
+def deserSliceRef : List UInt8 → Option (SliceRef × List UInt8)
+  | [] => none
+  | bs =>
+    match deserSeg bs with
+    | none => none
+    | some (seg, r1) =>
+      match deserNat r1 with
+      | none => none
+      | some (off, r2) =>
+        match deserNat r2 with
+        | none => none
+        | some (len, mb :: r4) =>
+            some (⟨seg, off, len, mb.toNat != 0⟩, r4)
+        | some (_, []) => none
+
+mutual
+def deserTy : Nat → List UInt8 → Option (Ty × List UInt8)
+  | 0, _ => none
+  | _, [] => none
+  | fuel + 1, b :: bs =>
+      match b.toNat with
+      | 1 => some (.i8, bs)
+      | 2 => some (.u8, bs)
+      | 3 => some (.i16, bs)
+      | 4 => some (.u16, bs)
+      | 5 => some (.i32, bs)
+      | 6 => some (.i64, bs)
+      | 7 => some (.fix16, bs)
+      | 8 => some (.q15, bs)
+      | 9 => some (.q12, bs)
+      | 10 => some (.bam16, bs)
+      | 11 => some (.v128, bs)
+      | 12 => some (.void, bs)
+      | 13 => match deserTyList fuel bs with
+              | some (fs, r) => some (.structTy fs, r)
+              | none => none
+      | 14 => match deserNat bs with
+              | some (n, r) =>
+                  match deserTyList fuel r with
+                  | some (ps, r2) => some (.enumTy n ps, r2)
+                  | none => none
+              | none => none
+      | 15 => match deserTy fuel bs with
+              | some (e, mb :: r) =>
+                  some (.sliceTy e (mb.toNat != 0), r)
+              | _ => none
+      | _ => none
+def deserTyList : Nat → List UInt8 → Option (TyList × List UInt8)
+  | _, [] => none
+  | _, 0 :: bs => some (.nil, bs)
+  | fuel + 1, 1 :: bs =>
+      match deserTy fuel bs with
+      | some (t, r) =>
+          match deserTyList fuel r with
+          | some (ts, r2) => some (.cons t ts, r2)
+          | none => none
+      | none => none
+  | _, _ => none
+end
+
+def deserBinOp : UInt8 → Option BinOp
+  | 1 => some .add | 2 => some .sub | 3 => some .mul
+  | 4 => some .div | 5 => some .rem | 6 => some .band
+  | 7 => some .bor | 8 => some .bxor | 9 => some .shl
+  | 10 => some .shr | 11 => some .eq | 12 => some .ne
+  | 13 => some .lt | 14 => some .gt | 15 => some .le
+  | 16 => some .ge
+  | _ => none
+
+def deserUnOp : UInt8 → Option UnOp
+  | 1 => some .neg | 2 => some .bnot | 3 => some .lnot
+  | _ => none
+
+def deserLaneOp : List UInt8 → Option (LaneOp × List UInt8)
+  | [] => none
+  | b :: bs =>
+      match b.toNat with
+      | 1 => some (.satAdd8, bs)
+      | 2 => some (.satSub8, bs)
+      | 3 => some (.satAdd16, bs)
+      | 4 => some (.satSub16, bs)
+      | 5 => some (.satUAdd8, bs)
+      | 6 => some (.satUSub8, bs)
+      | 7 => some (.satUAdd16, bs)
+      | 8 => some (.satUSub16, bs)
+      | 9 => some (.swizzle, bs)
+      | 10 => some (.dotI16, bs)
+      | 11 => some (.popcnt8, bs)
+      | 12 => some (.splat8, bs)
+      | 13 => some (.splat16, bs)
+      | 14 => some (.shl8, bs)
+      | 15 => some (.shr8, bs)
+      | 16 => some (.shl16, bs)
+      | 17 => some (.shr16, bs)
+      | 18 => some (.shrS8, bs)
+      | 19 => some (.shrS16, bs)
+      | 20 => match deserNat bs with
+              | some (i, r) => some (.extract8 i, r)
+              | none => none
+      | 21 => match deserNat bs with
+              | some (i, r) => some (.extract16 i, r)
+              | none => none
+      | 22 => match deserNat bs with
+              | some (i, r) => some (.insert8 i, r)
+              | none => none
+      | 23 => match deserNat bs with
+              | some (i, r) => some (.insert16 i, r)
+              | none => none
+      | _ => none
+
+mutual
+def deserExpr : Nat → List UInt8 → Option (CoreExpr × List UInt8)
+  | 0, _ => none
+  | _, [] => none
+  | fuel + 1, b :: bs =>
+      match b.toNat with
+      | 1 => match deserTy fuel bs with
+             | some (t, r) =>
+                 match deserNat r with
+                 | some (v, r2) =>
+                     some (.lit t (BitVec.ofNat 128 v), r2)
+                 | none => none
+             | none => none
+      | 2 => match deserStr bs with
+             | some (n, r) => some (.var n, r)
+             | none => none
+      | 3 => match deserTy fuel bs with
+             | some (t, o :: r) =>
+                 match deserBinOp o with
+                 | some op =>
+                     match deserExpr fuel r with
+                     | some (a, r2) =>
+                         match deserExpr fuel r2 with
+                         | some (b2, r3) => some (.binop t op a b2, r3)
+                         | none => none
+                     | none => none
+                 | none => none
+             | _ => none
+      | 4 => match deserTy fuel bs with
+             | some (t, o :: r) =>
+                 match deserUnOp o with
+                 | some op =>
+                     match deserExpr fuel r with
+                     | some (a, r2) => some (.unop t op a, r2)
+                     | none => none
+                 | none => none
+             | _ => none
+      | 5 => match deserSeg bs with
+             | some (s, r) =>
+                 match deserExpr fuel r with
+                 | some (i, r2) =>
+                     match deserTy fuel r2 with
+                     | some (t, r3) => some (.loadE s i t, r3)
+                     | none => none
+                 | none => none
+             | none => none
+      | 6 => match deserTy fuel bs with
+             | some (t, r) => some (.sizeOfE t, r)
+             | none => none
+      | 7 => match deserTy fuel bs with
+             | some (t, r) => some (.alignOfE t, r)
+             | none => none
+      | 8 => match deserTyList fuel bs with
+             | some (fs, r) =>
+                 match deserNat r with
+                 | some (i, r2) => some (.offsetOfE fs i, r2)
+                 | none => none
+             | none => none
+      | 9 => match deserLaneOp bs with
+             | some (o, r) =>
+                 match deserExpr fuel r with
+                 | some (a, r2) =>
+                     match deserExpr fuel r2 with
+                     | some (b2, r3) => some (.laneE o a b2, r3)
+                     | none => none
+                 | none => none
+             | none => none
+      | 10 => match deserTy fuel bs with
+              | some (t, r) =>
+                  match deserExpr fuel r with
+                  | some (a, r2) => some (.castE t a, r2)
+                  | none => none
+              | none => none
+      | 11 => match deserTy fuel bs with
+              | some (t, r) =>
+                  match deserNat r with
+                  | some (g, r2) =>
+                      match deserExpr fuel r2 with
+                      | some (p, r3) => some (.enumMk t g p, r3)
+                      | none => none
+                  | none => none
+              | none => none
+      | 12 => match deserTy fuel bs with
+              | some (t, r) =>
+                  match deserExprList fuel r with
+                  | some (fs, r2) => some (.structMk t fs, r2)
+                  | none => none
+              | none => none
+      | _ => none
+def deserExprList : Nat → List UInt8 →
+    Option (ExprList × List UInt8)
+  | _, [] => none
+  | _, 0 :: bs => some (.nil, bs)
+  | fuel + 1, 1 :: bs =>
+      match deserExpr fuel bs with
+      | some (e, r) =>
+          match deserExprList fuel r with
+          | some (es, r2) => some (.cons e es, r2)
+          | none => none
+      | none => none
+  | _, _ => none
+end
+
+mutual
+def deserStmt : Nat → List UInt8 → Option (CoreStmt × List UInt8)
+  | 0, _ => none
+  | _, [] => none
+  | fuel + 1, b :: bs =>
+      match b.toNat with
+      | 1 => some (.skip, bs)
+      | 2 => match deserStmt fuel bs with
+             | some (a, r) =>
+                 match deserStmt fuel r with
+                 | some (b2, r2) => some (.seq a b2, r2)
+                 | none => none
+             | none => none
+      | 3 => match deserStr bs with
+             | some (n, r) =>
+                 match deserExpr fuel r with
+                 | some (e, r2) => some (.assign n e, r2)
+                 | none => none
+             | none => none
+      | 4 => match deserSliceRef bs with
+             | some (s, r) =>
+                 match deserExpr fuel r with
+                 | some (i, r2) =>
+                     match deserTy fuel r2 with
+                     | some (t, r3) =>
+                         match deserExpr fuel r3 with
+                         | some (e, r4) => some (.store s i t e, r4)
+                         | none => none
+                     | none => none
+                 | none => none
+             | none => none
+      | 5 => match deserStr bs with
+             | some (f, r) =>
+                 match deserExprList fuel r with
+                 | some (args, r2) =>
+                     match deserStr r2 with
+                     | some (res, r3) => some (.callStmt f args res, r3)
+                     | none => none
+                 | none => none
+             | none => none
+      | 6 => match deserStr bs with
+             | some (n, r) =>
+                 match deserStr r with
+                 | some (f, r2) =>
+                     match deserExprList fuel r2 with
+                     | some (args, r3) =>
+                         some (.assignComptime n f args, r3)
+                     | none => none
+                 | none => none
+             | none => none
+      | 7 => match deserStr bs with
+             | some (v, r) =>
+                 match deserNat r with
+                 | some (lo, r2) =>
+                     match deserNat r2 with
+                     | some (hi, r3) =>
+                         match deserStmt fuel r3 with
+                         | some (b2, r4) =>
+                             some (.comptimeFor v lo hi b2, r4)
+                         | none => none
+                     | none => none
+                 | none => none
+             | none => none
+      | 8 => match deserNat bs with
+             | some (off, r) =>
+                 match deserExprList fuel r with
+                 | some (vals, r2) => some (.bakeLut off vals, r2)
+                 | none => none
+             | none => none
+      | 9 => match deserExpr fuel bs with
+             | some (c, r) =>
+                 match deserStmt fuel r with
+                 | some (t, r2) =>
+                     match deserStmt fuel r2 with
+                     | some (e, r3) => some (.ifStmt c t e, r3)
+                     | none => none
+                 | none => none
+             | none => none
+      | 10 => match deserExpr fuel bs with
+              | some (c, r) =>
+                  match deserStmt fuel r with
+                  | some (b2, r2) => some (.whileStmt c b2, r2)
+                  | none => none
+              | none => none
+      | 11 => match deserExpr fuel bs with
+              | some (s, r) =>
+                  match deserArmList fuel r with
+                  | some (arms, r2) =>
+                      match deserStmt fuel r2 with
+                      | some (d, r3) => some (.matchStmt s arms d, r3)
+                      | none => none
+                  | none => none
+              | none => none
+      | 12 => some (.breakStmt, bs)
+      | 13 => match deserStmt fuel bs with
+              | some (b2, r) =>
+                  match deserStmt fuel r with
+                  | some (o, r2) => some (.catchBreak b2 o, r2)
+                  | none => none
+              | none => none
+      | 14 => match deserExpr fuel bs with
+              | some (e, r) => some (.returnStmt e, r)
+              | none => none
+      | _ => none
+def deserArmList : Nat → List UInt8 → Option (ArmList × List UInt8)
+  | _, [] => none
+  | _, 0 :: bs => some (.nil, bs)
+  | fuel + 1, 1 :: bs =>
+      match deserNat bs with
+      | some (t, r) =>
+          match deserStmt fuel r with
+          | some (b2, r2) =>
+              match deserArmList fuel r2 with
+              | some (rest, r3) => some (.cons t b2 rest, r3)
+              | none => none
+          | none => none
+      | none => none
+  | _, _ => none
+end
+
+def deserKind : UInt8 → Option FnKind
+  | 0 => some .pure | 1 => some .step | 2 => some .observe
+  | 3 => some .evalFn | 4 => some .init
+  | _ => none
+
+def deserNamedTysAux : Nat → List UInt8 →
+    Option (List (String × Ty) × List UInt8)
+  | 0, bs => some ([], bs)
+  | fuel + 1, bs =>
+      match deserStr bs with
+      | some (n, r) =>
+          match deserTy (bs.length + 1) r with
+          | some (t, r2) =>
+              match deserNamedTysAux fuel r2 with
+              | some (rest, r3) => some ((n, t) :: rest, r3)
+              | none => none
+          | none => none
+      | none => none
+
+def deserNamedTys (bs : List UInt8) :
+    Option (List (String × Ty) × List UInt8) :=
+  match deserNat bs with
+  | some (n, r) => deserNamedTysAux n r
+  | none => none
+
+def deserSliceListAux : Nat → List UInt8 →
+    Option (List SliceRef × List UInt8)
+  | 0, bs => some ([], bs)
+  | fuel + 1, bs =>
+      match deserSliceRef bs with
+      | some (s, r) =>
+          match deserSliceListAux fuel r with
+          | some (rest, r2) => some (s :: rest, r2)
+          | none => none
+      | none => none
+
+def deserFn (bs : List UInt8) : Option (CoreFn × List UInt8) :=
+  match deserStr bs with
+  | none => none
+  | some (name, k :: r1) =>
+    match deserKind k with
+    | none => none
+    | some kind =>
+      match r1 with
+      | comp :: r2 =>
+        match deserNamedTys r2 with
+        | some (params, r3) =>
+          match deserNamedTys r3 with
+          | some (locals, r4) =>
+            match deserNat r4 with
+            | some (ns, r5) =>
+              match deserSliceListAux ns r5 with
+              | some (slices, r6) =>
+                match deserStmt (bs.length + 1) r6 with
+                | some (body, r7) =>
+                  match deserTy (bs.length + 1) r7 with
+                  | some (retTy, r8) =>
+                      some (⟨name, kind, comp.toNat != 0, params,
+                        locals, slices, body, retTy⟩, r8)
+                  | none => none
+                | none => none
+              | none => none
+            | none => none
+          | none => none
+        | none => none
+      | [] => none
+  | some (_, []) => none
+
+def deserFnListAux : Nat → List UInt8 →
+    Option (List CoreFn × List UInt8)
+  | 0, bs => some ([], bs)
+  | fuel + 1, bs =>
+      match deserFn bs with
+      | some (f, r) =>
+          match deserFnListAux fuel r with
+          | some (rest, r2) => some (f :: rest, r2)
+          | none => none
+      | none => none
+
+/-- Deserialize a `CoreProg` from `serProg` bytes
+    (inverse construction; no round-trip theorem). -/
+def deserProg (bs : List UInt8) : Option CoreProg :=
+  match deserNat bs with
+  | none => none
+  | some (n, r) =>
+    match deserFnListAux n r with
+    | none => none
+    | some (fns, r2) =>
+      match deserNat r2 with
+      | none => none
+      | some (tblen, r3) =>
+        if tblen ≤ r3.length then
+          some ⟨fns, ofBytesList (r3.take tblen)⟩
+        else none
 
 /-- One generated case as a JSON line. -/
 def genLine (seed depth : Nat) : String :=
@@ -745,11 +1210,15 @@ def workerStep (tokens : List String) : Option (List String) :=
           else
             some ((List.range count).map (fun i => genLine (seed + i) depth))
       | _, _, _ => some ["{\"ok\":false,\"error\":\"bad-args\"}"]
-  | "eval" :: hs :: ht :: hi :: _ =>
+  | "eval" :: hs :: ht :: hi :: rest =>
       match hexDecode hs, hexDecode ht, hexDecode hi with
       | some src, some st, some ib =>
+          let fnName := rest.head?
+          let fuel := match rest[1]? with
+            | some fs => (parseNat fs).getD comptimeFuel
+            | none => comptimeFuel
           match evalPipeline (ofBytesList src) (ofBytesList st)
-              (ofBytesList ib) comptimeFuel none with
+              (ofBytesList ib) fuel fnName with
           | some out => some [evalJson out]
           | none => some ["{\"ok\":false,\"stage\":\"pipeline\"}"]
       | _, _, _ => some ["{\"ok\":false,\"stage\":\"hex\"}"]
@@ -790,7 +1259,7 @@ def workerLoop : IO UInt32 := do
       | some lines =>
           lines.forM (fun l => IO.println l)
           stdout.flush
-      line := ← stdin.getLine
+          line := ← stdin.getLine
   return 0
 
 def cliMain (args : List String) : IO UInt32 :=

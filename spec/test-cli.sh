@@ -95,6 +95,20 @@ print("ok worker fixtures")
 PYEOF
 "$EXE" worker < "$TMP/worker.in" > "$TMP/w.jsonl" || fail "worker exit"
 grep -q '"ok":true' "$TMP/w.jsonl" || fail "worker eval body"
+python3 - "$EXE" <<'PYEOF'
+import subprocess, sys, time
+p = subprocess.Popen([sys.argv[1], "worker"], stdin=subprocess.PIPE,
+                     stdout=subprocess.PIPE, text=True)
+p.stdin.write("quit\n"); p.stdin.flush()
+try:
+    rc = p.wait(timeout=5)
+except subprocess.TimeoutExpired:
+    p.kill()
+    print("FAIL: worker quit did not exit promptly", file=sys.stderr)
+    sys.exit(1)
+assert rc == 0, rc
+print("ok worker quit")
+PYEOF
 echo "ok worker"
 
 echo "all CLI tests passed"
