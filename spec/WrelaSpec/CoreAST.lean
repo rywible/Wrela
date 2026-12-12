@@ -22,9 +22,10 @@ inductive UnOp where
     scalar operand of splat/shift/insert forms). -/
 inductive LaneOp where
   | satAdd8 | satSub8 | satAdd16 | satSub16
+  | satUAdd8 | satUSub8 | satUAdd16 | satUSub16
   | swizzle | dotI16 | popcnt8
   | splat8 | splat16
-  | shl8 | shr8 | shl16 | shr16
+  | shl8 | shr8 | shl16 | shr16 | shrS8 | shrS16
   | extract8 (i : Nat) | extract16 (i : Nat)
   | insert8 (i : Nat) | insert16 (i : Nat)
   deriving DecidableEq, Repr, Inhabited
@@ -100,6 +101,17 @@ structure CoreProg where
 def lookupFn (prog : CoreProg) (name : String) : Option CoreFn :=
   prog.fns.find? (fun f => f.name == name)
 
+def allSegments : List Segment :=
+  [.state, .input, .table, .output, .evalSeg, .scratch]
+
+/-- Permission compatibility: every segment the callee may write is
+    writable by the caller. `pure` callees are callable from anywhere. -/
+def kindLe (caller callee : FnKind) : Bool :=
+  allSegments.all (fun seg => !canWrite callee seg || canWrite caller seg)
+
+def slicesSubset (sub sup : List SliceRef) : Bool :=
+  sub.all (fun s => sup.contains s)
+
 /-! Syntactic checker. Scope is params ++ locals (all locals are
     declared up front, so assignments never extend the scope). -/
 
@@ -107,6 +119,27 @@ abbrev Scope := List (String × Ty)
 
 def scopeHas (scope : Scope) (name : String) : Bool :=
   scope.any (fun p => p.1 == name)
+
+def scopeTy (scope : Scope) (name : String) : Option Ty :=
+  (List.find? (fun p : String × Ty => p.1 == name) scope).map Prod.snd
+
+/-- Result type inference for expressions over a scope. -/
+def typeOfExpr (scope : Scope) : CoreExpr → Option Ty
+  | .lit ty _ => some ty
+  | .var name => scopeTy scope name
+  | .binop ty _ _ _ => some ty
+  | .unop ty _ _ => some ty
+  | .loadE _ _ ty => some ty
+  | .sizeOfE _ => some .i64
+  | .alignOfE _ => some .i64
+  | .offsetOfE _ _ => some .i64
+  | .laneE (.extract8 _) _ _ => some .i8
+  | .laneE (.extract16 _) _ _ => some .i16
+  | .laneE _ _ _ => some .v128
+  | .castE ty _ => some ty
+  | .enumMk ty _ _ => some ty
+  | .structMk ty _ => some ty
+
 
 def slicesPairwiseDisjoint (slices : List SliceRef) : Bool :=
   slices.all (fun s => slices.all (fun o =>
@@ -131,14 +164,21 @@ def checkExpr (kind : FnKind) (slices : List SliceRef)
     (scope : Scope) : CoreExpr → Bool
   | .lit ty _ => ty.isScalar || decide (ty = .v128) || decide (ty = .void)
   | .var name => scopeHas scope name
-  | .binop ty _ a b =>
-      (ty.isScalar || decide (ty = .v128)) &&
+  | .binop ty op a b =>
+      ((ty.isScalar && decide (op = .add ∨ op = .sub ∨ op = .mul ∨
+          op = .div ∨ op = .rem ∨ op = .band ∨ op = .bor ∨ op = .bxor ∨
+          op = .shl ∨ op = .shr ∨ op = .eq ∨ op = .ne ∨ op = .lt ∨
+          op = .gt ∨ op = .le ∨ op = .ge)) ||
+        (decide (ty = .v128) &&
+          decide (op = .band ∨ op = .bor ∨ op = .bxor))) &&
+        decide (typeOfExpr scope a = some ty) &&
+        decide (typeOfExpr scope b = some ty) &&
         checkExpr kind slices scope a && checkExpr kind slices scope b
   | .unop ty _ a =>
       ty.isScalar && checkExpr kind slices scope a
   | .loadE seg idx ty =>
       canRead kind seg &&
-        slices.any (fun s => decide (s.seg = seg) && !s.isMut &&
+        slices.any (fun s => decide (s.seg = seg) &&
           decide (ty.sizeOf ≤ s.len)) &&
         checkExpr kind slices scope idx
   | .sizeOfE ty => ty.WF
@@ -158,17 +198,19 @@ end
 
 mutual
 def checkArmList (prog : CoreProg) (kind : FnKind)
-    (slices : List SliceRef) (scope : Scope) : ArmList → Bool
+    (slices : List SliceRef) (scope : Scope) (retTy : Ty) :
+    ArmList → Bool
   | .nil => true
   | .cons _ body rest =>
-      checkStmt prog kind slices scope body &&
-        checkArmList prog kind slices scope rest
+      checkStmt prog kind slices scope retTy body &&
+        checkArmList prog kind slices scope retTy rest
 
 def checkStmt (prog : CoreProg) (kind : FnKind)
-    (slices : List SliceRef) (scope : Scope) : CoreStmt → Bool
+    (slices : List SliceRef) (scope : Scope) (retTy : Ty) :
+    CoreStmt → Bool
   | .skip => true
-  | .seq a b => checkStmt prog kind slices scope a &&
-      checkStmt prog kind slices scope b
+  | .seq a b => checkStmt prog kind slices scope retTy a &&
+      checkStmt prog kind slices scope retTy b
   | .assign name e => scopeHas scope name &&
       checkExpr kind slices scope e
   | .store slice idx ty e =>
@@ -178,31 +220,41 @@ def checkStmt (prog : CoreProg) (kind : FnKind)
         checkExpr kind slices scope idx &&
         checkExpr kind slices scope e
   | .callStmt fn args result =>
-      (lookupFn prog fn).isSome && scopeHas scope result &&
-        checkExprList kind slices scope args
+      (match lookupFn prog fn with
+       | some f =>
+           scopeHas scope result &&
+             decide (ExprList.length args == f.params.length) &&
+             kindLe kind f.kind && slicesSubset f.slices slices &&
+             checkExprList kind slices scope args
+       | none => false)
   | .assignComptime name fn args =>
       scopeHas scope name &&
         (match lookupFn prog fn with
-         | some f => f.isComptime && checkExprList kind slices scope args
+         | some f =>
+             f.isComptime &&
+               decide (ExprList.length args == f.params.length) &&
+               kindLe kind f.kind && slicesSubset f.slices slices &&
+               checkExprList kind slices scope args
          | none => false)
   | .comptimeFor var _ _ body =>
-      checkStmt prog kind slices ((var, .i64) :: scope) body
+      checkStmt prog kind slices ((var, .i64) :: scope) retTy body
   | .bakeLut _ vals => checkExprList kind slices scope vals
   | .ifStmt cond t e => checkExpr kind slices scope cond &&
-      checkStmt prog kind slices scope t &&
-      checkStmt prog kind slices scope e
+      checkStmt prog kind slices scope retTy t &&
+      checkStmt prog kind slices scope retTy e
   | .whileStmt cond body => checkExpr kind slices scope cond &&
-      checkStmt prog kind slices scope body
+      checkStmt prog kind slices scope retTy body
   | .matchStmt scrut arms d => checkExpr kind slices scope scrut &&
-      checkArmList prog kind slices scope arms &&
-      checkStmt prog kind slices scope d
+      checkArmList prog kind slices scope retTy arms &&
+      checkStmt prog kind slices scope retTy d
   | .breakStmt => true
-  | .returnStmt e => checkExpr kind slices scope e
+  | .returnStmt e => checkExpr kind slices scope e &&
+      decide (typeOfExpr scope e = some retTy)
 end
 
 def checkProg (prog : CoreProg) : Bool :=
   prog.fns.all (fun f =>
     slicesPairwiseDisjoint f.slices &&
-      checkStmt prog f.kind f.slices (f.params ++ f.locals) f.body)
+      checkStmt prog f.kind f.slices (f.params ++ f.locals) f.retTy f.body)
 
 end WrelaSpec

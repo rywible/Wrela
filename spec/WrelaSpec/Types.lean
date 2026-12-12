@@ -11,7 +11,9 @@ namespace WrelaSpec
 mutual
 /-- Scalar, fixed-point, vector and aggregate types of .Wrela.
     `fix16` is Q8.8, `q15` is Q1.15, `q12` is Q4.12, `bam16` is a
-    16-bit binary-angle measure (2^16 units per turn). -/
+    16-bit binary-angle measure (2^16 units per turn) whose arithmetic
+    in this spec saturates like every other 16-bit type (angle wrap
+    modulo a turn is *not* modelled here). -/
 inductive Ty where
   | i8 | i16 | u8 | u16 | i32 | i64
   | fix16 | q15 | q12 | bam16
@@ -295,7 +297,8 @@ end Val
 mutual
 /-- Structural type check of a value against a type. -/
 def checkTy : Val → Ty → Bool
-  | .scalar _, ty => !(ty.scalarWidth == 0)
+  | .scalar b, ty => !(ty.scalarWidth == 0) &&
+      ((Val.maskToWidth ty.scalarWidth b).toNat == b.toNat)
   | .structVal vs, .structTy ts => checkValList vs ts
   | .enumVal tag p, .enumTy n ps =>
       match fieldAt ps tag with
@@ -361,8 +364,9 @@ def fixMul (ty : Ty) (a b : BitVec 128) : BitVec 128 :=
 /-- Integer/fixed-point division with frozen rules: division by zero
     yields 0; for fixed-point types the dividend is scaled by
     `2^fracBits` first (so `1.0 / 1.0 = 1.0` in Q8.8); rounding is
-    Lean's Euclidean `Int` division (remainder takes the divisor's
-    sign) — this convention is frozen here so the Rust/Wasm oracle
+    Lean's Euclidean `Int` division (the remainder is always
+    non-negative, regardless of operand signs) — this convention is
+    frozen here so the Rust/Wasm oracle
     must match it (Wasm `i32.div_s` truncates, so a truncating
     adjustment is required at the Wasm boundary, see Phase 7). -/
 def safeDiv (ty : Ty) (a b : BitVec 128) : BitVec 128 :=

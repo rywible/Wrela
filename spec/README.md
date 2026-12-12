@@ -12,14 +12,14 @@ Build: `cd spec && lake build`
 |---|---|
 | `WrelaSpec/Types.lean` | `Ty` (i8…i64, fix16=Q8.8, q15, q12, bam16, v128, struct/enum/slice/void), `Val`, saturating/fixed-point arithmetic on `BitVec`, frozen C-style ABI (`sizeOf`/`alignOf`/`offsetOf`), little-endian scalar encode/decode |
 | `WrelaSpec/Memory.lean` | 6 segments, 5 function kinds, 5×6 permission matrix, permission/bounds/aliasing-checked load/store, FNV-1a-64 `stateHash` |
-The modules below marked *(planned)* are built in Phases 2–8 and do not
-exist yet; only `Types` and `Memory` are present so far.
+The modules below marked *(planned)* are built in Phases 3–8 and do not
+exist yet; `Types`, `Memory`, `CoreAST`, `Eval`, and `Theorems` are present.
 
-| `WrelaSpec/CoreAST.lean` *(planned)* | Desugared core IR (no optimization attributes) |
-| `WrelaSpec/Eval.lean` *(planned)* | Fuel-bounded operational semantics, v128 lane ops, `CovMask` |
+| `WrelaSpec/CoreAST.lean` | Desugared core IR (no optimization attributes) |
+| `WrelaSpec/Eval.lean` | Fuel-bounded operational semantics, v128 lane ops, `CovMask` |
 | `WrelaSpec/Comptime.lean` *(planned)* | Staged comptime elaboration (`comptimeFuel`, `elaborateComptime`) |
 | `WrelaSpec/SurfaceAST.lean`, `Lex.lean`, `Parse.lean`, `Desugar.lean`, `Render.lean` *(planned)* | Surface grammar, maximal-munch lexer, Pratt parser, desugarer, hostile unparser + round-trip proofs |
-| `WrelaSpec/Theorems.lean` *(planned)* | Determinism, segment non-interference, type/bounds safety |
+| `WrelaSpec/Theorems.lean` | Determinism, segment non-interference, type/bounds safety |
 | `WrelaSpec/Gen.lean` *(planned)* | Verified program generator (soundness/completeness) |
 | `WrelaSpec/Contracts.lean` *(planned)* | `@reversible`/`@bounds_fn` laws, E8/Hamming/Morton/SDF kernel proofs |
 | `WrelaSpec/WasmAudit.lean`, `Validate.lean` *(planned)* | Audited-Wasm decoder/semantics; `bv_decide` translation validation |

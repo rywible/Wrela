@@ -144,9 +144,17 @@ theorem disjoint_empty_right {a b : SliceRef} (h : b.len = 0) :
   unfold slicesDisjoint
   simp [h]
 
-/-- A slice is disjoint from every live `&mut` slice in the list. -/
+/-- `outer` fully contains `inner` (same segment, inner range inside). -/
+def containsSlice (outer inner : SliceRef) : Bool :=
+  decide (outer.seg = inner.seg) && decide (outer.off ≤ inner.off) &&
+    decide (inner.off + inner.len ≤ outer.off + outer.len)
+
+/-- A load through `s` may alias a live `&mut` slice only when that
+    `&mut` slice fully contains `s` (loading through one's own mutable
+    borrow); partial overlaps with any live `&mut` are rejected. -/
 def disjointFromLiveMut (s : SliceRef) (live : List SliceRef) : Bool :=
-  live.all (fun o => !(o.isMut) || s.slicesDisjoint o)
+  live.all (fun o =>
+    !(o.isMut) || s.slicesDisjoint o || containsSlice o s)
 
 end SliceRef
 
@@ -206,17 +214,18 @@ theorem loadBytes_some_length {k : FnKind} {m : Mem} {s : SliceRef}
 theorem loadBytes_some_disjoint_mut {k : FnKind} {m : Mem} {s o : SliceRef}
     {live : List SliceRef} {bs : ByteArray}
     (h : loadBytes k m s live = some bs) (ho : o ∈ live) (hm : o.isMut)
-    : s.slicesDisjoint o = true := by
+    : (s.slicesDisjoint o || SliceRef.containsSlice o s) = true := by
   unfold loadBytes at h
-  by_cases hb : canRead k s.seg && s.inBounds m && SliceRef.disjointFromLiveMut s live
+  by_cases hb : canRead k s.seg && s.inBounds m &&
+      SliceRef.disjointFromLiveMut s live
   · have h3 : SliceRef.disjointFromLiveMut s live = true := by
       have h4 : (canRead k s.seg = true ∧ s.inBounds m = true) ∧
           SliceRef.disjointFromLiveMut s live = true := by
         simpa using hb
       exact h4.2
-    have := List.all_eq_true.mp h3 o ho
-    simp [hm] at this
-    exact this
+    have hall := List.all_eq_true.mp h3 o ho
+    simp [hm] at hall
+    simpa using hall
   · rw [ite_eq_right hb] at h; cases h
 
 theorem pure_loadBytes_state_none (m : Mem) (s : SliceRef)
