@@ -193,7 +193,11 @@ def escapeJsonChar : Char → List Char
   | '\n' => ['\\', 'n']
   | '\r' => ['\\', 'r']
   | '\t' => ['\\', 't']
-  | c => [c]
+  | c =>
+      if c.toNat < 32 then
+        ['\\', 'u', '0', '0', hexDigit (c.toNat / 16),
+         hexDigit (c.toNat % 16)]
+      else [c]
 
 /-- Escape a string for inclusion in JSON output. -/
 def escapeJson (s : String) : String :=
@@ -242,11 +246,12 @@ structure EvalOut where
 
 /-- Run the first function of the elaborated program on
     the given state/input buffers. -/
-def evalPipeline (source state input : ByteArray) : Option EvalOut :=
+def evalPipeline (source state input : ByteArray) (fuel : Nat) :
+    Option EvalOut :=
   (coreProgOf source).bind fun (prog, gcov) =>
     (prog.fns.head?).bind fun f =>
       (evalStep prog f.name (withTable prog (memOfBuffers state input))
-        comptimeFuel).map fun (mem', cov, _) =>
+        fuel).map fun (mem', cov, _) =>
         ⟨(stateHash mem').toNat, byteList (getSeg mem' .output),
          gcov.toNat, cov.toNat⟩
 
@@ -258,7 +263,7 @@ def evalJson (o : EvalOut) : String :=
 
 /-- One generated case as a JSON line. -/
 def genLine (seed depth : Nat) : String :=
-  let prog := genRenderableCoreProg depth seed
+  let prog := genCoreProg depth seed
   "{\"seed\":" ++ toString seed ++
   ",\"coreCode\":" ++ toString (pairN depth seed) ++
   ",\"source\":\"" ++ escapeJson (render prog seed) ++
@@ -307,7 +312,7 @@ def differentialCheck (prog : CoreProg) (mod : AuditModule)
           match evalPure prog fn cargs (withTable prog emptyMem)
               100000,
               evalWasmCall mod fn wargs 100000 with
-          | none, none => true
+          | none, none => false
           | some (.scalar bits), some (vals, _) =>
               (vals.map wvalToBits128) == [bits]
           | _, _ => false
@@ -424,9 +429,19 @@ def proofRecognized (prog : CoreProg) (mod : AuditModule)
 def trimTrailingZeros (bs : List UInt8) : List UInt8 :=
   bs.reverse.dropWhile (fun b => b == 0) |>.reverse
 
+/-- The exact data-segment list a module must carry for
+    this program: the baked table bytes (zero-trimmed) as
+    a single segment at offset 0, or no segments when the
+    trimmed table is empty. -/
+def expectedTableSegs (prog : CoreProg) :
+    List (Nat × List UInt8) :=
+  let trimmed := trimTrailingZeros (byteList prog.tableBytes)
+  if trimmed == [] then [] else [(0, trimmed)]
+
 /-- Translation validation: audit-decode, exact table
-    check (up to zero padding), then proof-recognition or
-    differential suite. -/
+    check, then proof-recognition (exit 0 only on the
+    proof path) or the differential suite (exit 1 either
+    way: differential agreement is testing, not a proof). -/
 def verifyPipeline (source wasm : ByteArray) (fn : String) :
     Bool × String :=
   match decodeAuditWasm wasm with
@@ -435,13 +450,12 @@ def verifyPipeline (source wasm : ByteArray) (fn : String) :
     match coreProgOf source with
     | none => (false, "core-reject")
     | some (prog, _) =>
-      if !(trimTrailingZeros (byteList prog.tableBytes) ==
-          trimTrailingZeros (tableBytesOf mod)) then
+      if mod.dataSegs != expectedTableSegs prog then
         (false, "table-mismatch")
       else if proofRecognized prog mod fn then
         (true, "proof")
       else if differentialCheck prog mod fn then
-        (true, "differential")
+        (false, "differential-only")
       else
         (false, "differential-mismatch")
 
@@ -479,7 +493,10 @@ def evalCmd (args : List String) : IO UInt32 := do
       let ib ← readFileBytes ip
       match s, st, ib with
       | some source, some state, some input => do
-          match evalPipeline source state input with
+          let fuel := match flagVal args "--fuel" with
+            | none => comptimeFuel
+            | some fs => (parseNat fs).getD comptimeFuel
+          match evalPipeline source state input fuel with
           | some out =>
               IO.println (evalJson out)
               return 0
@@ -490,7 +507,7 @@ def evalCmd (args : List String) : IO UInt32 := do
           IO.println "{\"ok\":false,\"stage\":\"io\"}"
           IO.Process.exit 1
   | _, _, _ =>
-      usage "eval --source F --state S --input I"
+      usage "eval --source F --state S --input I [--fuel N]"
 
 def parseCheckCmd (args : List String) : IO UInt32 := do
   match flagVal args "--source" with
@@ -539,7 +556,7 @@ def workerStep (tokens : List String) : Option (List String) :=
       match hexDecode hs, hexDecode ht, hexDecode hi with
       | some src, some st, some ib =>
           match evalPipeline (ofBytesList src) (ofBytesList st)
-              (ofBytesList ib) with
+              (ofBytesList ib) comptimeFuel with
           | some out => some [evalJson out]
           | none => some ["{\"ok\":false,\"stage\":\"pipeline\"}"]
       | _, _, _ => some ["{\"ok\":false,\"stage\":\"hex\"}"]
