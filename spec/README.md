@@ -194,14 +194,24 @@ Phase 6 notes:
   the lattice (`e8pDecodeVec_mem`).
 - Morton encode/decode over 21-bit coordinates is proved by
   `bv_decide` (`morton_decode_encode_of_lt`).
-- SDF: `sdf_step_safe` (and fix16/q15/bam16 scaled instances)
-  prove sphere-tracing steps bounded by a conservative estimate
-  never overshoot. The i16x8 snap (`snapBv_spec`) is
-  overflow-free for inputs bounded by 32764.
-- Morton (via `bv_decide`, the plan-mandated tactic): in this
-  toolchain, nontrivial `bv_decide` proofs carry generated
-  `_native.bv_decide.ax_*` certificate axioms (checked by
-  `#print axioms` on `morton_decode_encode`). This is disclosed
-  rather than hidden; every other Phase 6 theorem depends only
-  on `propext`/`Classical.choice`/`Quot.sound`. Phase 7's
-  translation validation inherits the same caveat.
+- SDF: `sdf_step_safe` proves sphere-tracing steps bounded by a
+  conservative estimate never overshoot; the fix16/q15/bam16
+  instances (`sdf_step_safe_fix16` etc.) step by the
+  grid-truncated estimate (`truncToGrid`), derived via
+  `sdf_step_safe_trunc`. The i16x8 snap is implemented in
+  `BitVec 16` lane arithmetic (`snapBv16`: clear/set low bit
+  rounding, ±2 lane adjustments, argmin over candidates) and
+  `snapBv16_spec` proves it equals the mathematical snap (hence
+  is a lattice point) for inputs bounded by 32764, with no
+  wrapping. `snapBv` remains as the Int reference model.
+- Morton: proved by bit extensionality (`getLsbD` generic fuel
+  lemmas), not `bv_decide` — this toolchain's `bv_decide`
+  introduces `_native.bv_decide.ax_*` axioms on nontrivial
+  goals, which would break the TCB axiom rule. Phase 7 must
+  either avoid `bv_decide` similarly or explicitly re-scope
+  that rule.
+- E8P table: `e8pTable` is a concrete 256-entry list of snapped
+  base points with `e8pTable_mem` proving every entry is a
+  scaled E8 point; sign-mask decoding
+  (`e8pDecodeVec_mem`) is proved for even-weight masks (odd
+  masks genuinely leave the lattice for ±1 codeword points).
