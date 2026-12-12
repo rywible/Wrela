@@ -12,13 +12,12 @@ Build: `cd spec && lake build`
 |---|---|
 | `WrelaSpec/Types.lean` | `Ty` (i8…i64, fix16=Q8.8, q15, q12, bam16, v128, struct/enum/slice/void), `Val`, saturating/fixed-point arithmetic on `BitVec`, frozen C-style ABI (`sizeOf`/`alignOf`/`offsetOf`), little-endian scalar encode/decode |
 | `WrelaSpec/Memory.lean` | 6 segments, 5 function kinds, 5×6 permission matrix, permission/bounds/aliasing-checked load/store, FNV-1a-64 `stateHash` |
-The modules below marked *(planned)* are built in Phases 4–8 and do not
-exist yet; `Types`, `Memory`, `CoreAST`, `Eval`, `Theorems`, and `Comptime` are present.
+Modules marked *(planned)* arrive in Phases 5–8. Phases 1–4 are present.
 
 | `WrelaSpec/CoreAST.lean` | Desugared core IR (no optimization attributes) |
 | `WrelaSpec/Eval.lean` | Fuel-bounded operational semantics, v128 lane ops, `CovMask` |
 | `WrelaSpec/Comptime.lean` | Staged comptime elaboration (`comptimeFuel`, `elaborateComptime`) |
-| `WrelaSpec/SurfaceAST.lean`, `Lex.lean`, `Parse.lean`, `Desugar.lean`, `Render.lean` *(planned)* | Surface grammar, maximal-munch lexer, Pratt parser, desugarer, hostile unparser + round-trip proofs |
+| `WrelaSpec/SurfaceAST.lean`, `Lex.lean`, `Parse.lean`, `Desugar.lean`, `Render.lean` | Surface grammar, maximal-munch lexer, Pratt parser, desugarer, hostile unparser + round-trip proofs |
 | `WrelaSpec/Theorems.lean` | Determinism, segment non-interference, type/bounds safety |
 | `WrelaSpec/Gen.lean` *(planned)* | Verified program generator (soundness/completeness) |
 | `WrelaSpec/Contracts.lean` *(planned)* | `@reversible`/`@bounds_fn` laws, E8/Hamming/Morton/SDF kernel proofs |
@@ -53,3 +52,26 @@ Lean's `bv_decide` (LRAT certificates checked in-kernel); no external SMT trust.
 `fix16` is 16-bit Q8.8, `q15` Q1.15, `q12` Q4.12, `bam16` 16-bit binary
 angle. These are this spec's canonical choices; aligning any pre-existing
 Rust compiler layouts to them is integration work for Phase 8.
+
+Phase 4 notes:
+
+- The store checker requires `ty.sizeOf ≤ slice.len` (not equality):
+  desugared stores use full-segment windows, which are larger than the
+  stored element type. Bounds safety is the offset+width check in the
+  evaluator (`eval_bounds_preservation`), so the checker only requires
+  that one element fits in the window.
+- The hostile renderer's round-trip fragment (`fnRoundTripOk`,
+  `coreStmtOk`, `surfStmtOk`, `exprOk`, `exprTyped`) excludes
+  `catchBreak` (rendered as a `while`+`break` block, which desugars to
+  a `whileStmt`, not back to `catchBreak`), non-canonical store
+  windows (the desugarer always emits full-segment `&mut` windows),
+  and call results other than `__call_void`. A concrete inhabitant is
+  proved in `Render.lean` (`fnRoundTripOk_example`).
+- Separator elision, comment/CRLF insertion, and rendering via the
+  `render` printable string are covered by the join/render lemmas in
+  `Render.lean` (`lex_renderTokensJoin`, `lex_render`).
+- `surfStmtOfCore` renders every `seq` as a surface `block`; it never
+  produces the `.decl` or `.forLoop` surface sugar forms. Those forms
+  still parse and desugar (`forLoop` desugars to a `whileStmt`), but
+  the renderer emits the desugared block form, so surface sugar is
+  not preserved by a render/parse round trip.

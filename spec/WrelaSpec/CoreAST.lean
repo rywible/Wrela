@@ -449,6 +449,10 @@ def checkStmt (prog : CoreProg) (kind : FnKind)
   | .store slice idx ty e =>
       slice.isMut && canWrite kind slice.seg &&
         slices.contains slice &&
+        -- The slice window may be larger than the stored element type
+        -- (desugared stores use full-segment windows); safety is the
+        -- offset+width bounds check in the evaluator, so the checker
+        -- requires only that one element fits in the window.
         decide (ty.sizeOf ≤ slice.len) &&
         checkExpr kind slices scope idx &&
         checkExpr kind slices scope e
