@@ -100,6 +100,9 @@ structure SliceRef where
   seg : Segment
   off : Nat
   len : Nat
+  /-- Ownership: `true` for `&mut` slices. Loads through any slice and
+      stores through `&mut` slices must not alias a live `&mut`. -/
+  isMut : Bool
   deriving DecidableEq, Repr, Inhabited
 
 namespace SliceRef
@@ -108,61 +111,113 @@ def inBounds (m : Mem) (s : SliceRef) : Bool :=
   s.off + s.len ≤ (byteList (getSeg m s.seg)).length
 
 def slicesDisjoint (a b : SliceRef) : Bool :=
-  if a.seg = b.seg then
+  if a.len = 0 || b.len = 0 then true
+  else if a.seg = b.seg then
     (a.off + a.len ≤ b.off) || (b.off + b.len ≤ a.off)
   else true
 
 theorem disjoint_of_ne_seg {a b : SliceRef} (h : a.seg ≠ b.seg) :
     a.slicesDisjoint b = true := by
-  unfold slicesDisjoint
-  rw [ite_eq_right (by simp [h])]
+  by_cases ha0 : a.len = 0
+  · simp [slicesDisjoint, ha0]
+  · by_cases hb0 : b.len = 0
+    · simp [slicesDisjoint, hb0]
+    · unfold slicesDisjoint
+      rw [ite_eq_right (by simp [ha0, hb0]), ite_eq_right h]
 
 theorem disjoint_refl_of_empty (a : SliceRef) (h : a.len = 0) :
     a.slicesDisjoint a = true := by
   unfold slicesDisjoint
   simp [h]
 
+theorem disjoint_empty_left {a b : SliceRef} (h : a.len = 0) :
+    a.slicesDisjoint b = true := by
+  unfold slicesDisjoint
+  simp [h]
+
+theorem disjoint_empty_right {a b : SliceRef} (h : b.len = 0) :
+    a.slicesDisjoint b = true := by
+  unfold slicesDisjoint
+  simp [h]
+
+/-- A slice is disjoint from every live `&mut` slice in the list. -/
+def disjointFromLiveMut (s : SliceRef) (live : List SliceRef) : Bool :=
+  live.all (fun o => !(o.isMut) || s.slicesDisjoint o)
+
 end SliceRef
 
-/-- Load `len` bytes at `off` from a segment. Requires both the read
-    permission for `k` and in-bounds; `none` otherwise. -/
-def loadBytes (k : FnKind) (m : Mem) (s : SliceRef) : Option ByteArray :=
-  if canRead k s.seg && s.inBounds m then
+/-- Load `len` bytes at `off` from a segment. Requires the read
+    permission for `k`, in-bounds, and disjointness from every live
+    `&mut` slice in `live`; `none` otherwise. -/
+def loadBytes (k : FnKind) (m : Mem) (s : SliceRef)
+    (live : List SliceRef) : Option ByteArray :=
+  if canRead k s.seg && s.inBounds m && SliceRef.disjointFromLiveMut s live then
     some (ofBytesList
       (((byteList (getSeg m s.seg)).drop s.off).take s.len))
   else none
 
 theorem loadBytes_none_of_oob {k : FnKind} {m : Mem} {s : SliceRef}
-    (h : ¬ s.inBounds m) : loadBytes k m s = none := by
+    {live : List SliceRef}
+    (h : ¬ s.inBounds m) : loadBytes k m s live = none := by
   unfold loadBytes
   rw [ite_eq_right (by simp [h])]
 
 theorem loadBytes_none_of_no_perm {k : FnKind} {m : Mem} {s : SliceRef}
-    (h : ¬ canRead k s.seg) : loadBytes k m s = none := by
+    {live : List SliceRef}
+    (h : ¬ canRead k s.seg) : loadBytes k m s live = none := by
   unfold loadBytes
   rw [ite_eq_right (by simp [h])]
 
-theorem loadBytes_some_length {k : FnKind} {m : Mem} {s : SliceRef}
-    {bs : ByteArray}
-    (h : loadBytes k m s = some bs) : (byteList bs).length = s.len := by
+theorem loadBytes_some_inBounds {k : FnKind} {m : Mem} {s : SliceRef}
+    {live : List SliceRef} {bs : ByteArray}
+    (h : loadBytes k m s live = some bs) : s.inBounds m = true := by
   unfold loadBytes at h
-  by_cases hb : canRead k s.seg && s.inBounds m
+  by_cases hb : canRead k s.seg && s.inBounds m && SliceRef.disjointFromLiveMut s live
+  · have h3 : (canRead k s.seg = true ∧ s.inBounds m = true) ∧
+        SliceRef.disjointFromLiveMut s live = true := by
+      simpa using hb
+    exact h3.1.2
+  · rw [ite_eq_right hb] at h; cases h
+
+theorem loadBytes_some_length {k : FnKind} {m : Mem} {s : SliceRef}
+    {live : List SliceRef} {bs : ByteArray}
+    (h : loadBytes k m s live = some bs) : (byteList bs).length = s.len := by
+  unfold loadBytes at h
+  by_cases hb : canRead k s.seg && s.inBounds m && SliceRef.disjointFromLiveMut s live
   · rw [ite_eq_left hb] at h
     injection h with h
     rw [← h, byteList_ofBytesList]
     have hle : s.off + s.len ≤ (byteList (getSeg m s.seg)).length := by
       have hb2 : s.inBounds m = true := by
-        have h3 : (canRead k s.seg = true ∧ s.inBounds m = true) := by
+        have h3 : (canRead k s.seg = true ∧ s.inBounds m = true) ∧
+            SliceRef.disjointFromLiveMut s live = true := by
           simpa using hb
-        exact h3.2
+        exact h3.1.2
       unfold SliceRef.inBounds at hb2
       exact of_decide_eq_true hb2
     simp [List.length_take, List.length_drop]
     omega
   · rw [ite_eq_right hb] at h; cases h
 
-theorem pure_loadBytes_state_none (m : Mem) (s : SliceRef) :
-    s.seg = .state → loadBytes .pure m s = none := by
+theorem loadBytes_some_disjoint_mut {k : FnKind} {m : Mem} {s o : SliceRef}
+    {live : List SliceRef} {bs : ByteArray}
+    (h : loadBytes k m s live = some bs) (ho : o ∈ live) (hm : o.isMut)
+    : s.slicesDisjoint o = true := by
+  unfold loadBytes at h
+  by_cases hb : canRead k s.seg && s.inBounds m && SliceRef.disjointFromLiveMut s live
+  · have h3 : SliceRef.disjointFromLiveMut s live = true := by
+      have h4 : (canRead k s.seg = true ∧ s.inBounds m = true) ∧
+          SliceRef.disjointFromLiveMut s live = true := by
+        simpa using hb
+      exact h4.2
+    have := List.all_eq_true.mp h3 o ho
+    simp [hm] at this
+    exact this
+  · rw [ite_eq_right hb] at h; cases h
+
+theorem pure_loadBytes_state_none (m : Mem) (s : SliceRef)
+    (live : List SliceRef) :
+    s.seg = .state → loadBytes .pure m s live = none := by
   intro hs
   apply loadBytes_none_of_no_perm
   rw [hs]
@@ -200,10 +255,12 @@ def storeBytesDisjoint (k : FnKind) (m : Mem) (s : SliceRef)
     some (writeSegBytes m s (byteList bs))
   else none
 
-/-- Plain checked store (no live slices to protect). -/
+/-- Checked store protecting the caller's live slices. This is the
+    only store entry point: every store must name the slices that
+    stay live across it, and aliasing against them is rejected. -/
 def storeBytes (k : FnKind) (m : Mem) (s : SliceRef)
-    (bs : ByteArray) : Option Mem :=
-  storeBytesDisjoint k m s bs []
+    (bs : ByteArray) (others : List SliceRef) : Option Mem :=
+  storeBytesDisjoint k m s bs others
 
 theorem storeBytesDisjoint_preserves_other_seg {k : FnKind} {m m' : Mem}
     {s : SliceRef} {bs : ByteArray} {others : List SliceRef} {t : Segment}
@@ -220,8 +277,9 @@ theorem storeBytesDisjoint_preserves_other_seg {k : FnKind} {m m' : Mem}
   · rw [ite_eq_right hc] at h; cases h
 
 theorem storeBytes_preserves_other_seg {k : FnKind} {m m' : Mem}
-    {s : SliceRef} {bs : ByteArray} {t : Segment} (hseg : s.seg ≠ t)
-    (h : storeBytes k m s bs = some m') :
+    {s : SliceRef} {bs : ByteArray} {others : List SliceRef} {t : Segment}
+    (hseg : s.seg ≠ t)
+    (h : storeBytes k m s bs others = some m') :
     getSeg m' t = getSeg m t :=
   storeBytesDisjoint_preserves_other_seg hseg h
 
@@ -240,8 +298,8 @@ theorem storeBytesDisjoint_some_perm {k : FnKind} {m m' : Mem}
   · rw [ite_eq_right hc] at h; cases h
 
 theorem storeBytes_some_perm {k : FnKind} {m m' : Mem}
-    {s : SliceRef} {bs : ByteArray}
-    (h : storeBytes k m s bs = some m') : canWrite k s.seg = true :=
+    {s : SliceRef} {bs : ByteArray} {others : List SliceRef}
+    (h : storeBytes k m s bs others = some m') : canWrite k s.seg = true :=
   storeBytesDisjoint_some_perm h
 
 theorem storeBytesDisjoint_some_disjoint {k : FnKind} {m m' : Mem}
@@ -261,7 +319,7 @@ theorem storeBytesDisjoint_some_disjoint {k : FnKind} {m m' : Mem}
   · rw [ite_eq_right hc] at h; cases h
 
 /-- FNV-1a 64 over the state segment: the exact byte-level hash that
-    the host computes after every `step`. -/
+    the host recomputes after every `step`. -/
 def stateHashBytes (bs : ByteArray) : BitVec 64 :=
   (byteList bs).foldl (fun h b =>
     BitVec.ofNat 64 (((h ^^^ BitVec.ofNat 64 b.toNat).toNat *
@@ -277,18 +335,18 @@ theorem stateHash_depends_only_on_state {a b : Mem}
   unfold stateHash; rw [h]
 
 theorem scratch_store_preserves_stateHash {k : FnKind} {m m' : Mem}
-    {s : SliceRef} {bs : ByteArray}
+    {s : SliceRef} {bs : ByteArray} {others : List SliceRef}
     (hseg : s.seg = .scratch)
-    (h : storeBytes k m s bs = some m') :
+    (h : storeBytes k m s bs others = some m') :
     stateHash m' = stateHash m := by
   apply stateHash_depends_only_on_state
   have hne : s.seg ≠ Segment.state := by rw [hseg]; decide
   exact storeBytes_preserves_other_seg hne h
 
 theorem eval_store_preserves_stateHash {k : FnKind} {m m' : Mem}
-    {s : SliceRef} {bs : ByteArray}
+    {s : SliceRef} {bs : ByteArray} {others : List SliceRef}
     (hseg : s.seg = .evalSeg)
-    (h : storeBytes k m s bs = some m') :
+    (h : storeBytes k m s bs others = some m') :
     stateHash m' = stateHash m := by
   apply stateHash_depends_only_on_state
   have hne : s.seg ≠ Segment.state := by rw [hseg]; decide
@@ -321,6 +379,66 @@ theorem defaultMem_seg_length (s : Segment) :
       show (byteList (zeroBytes (segSize .scratch))).length = segSize .scratch
       unfold zeroBytes
       rw [byteList_ofBytesList, List.length_replicate]
+
+/-! Segment lifecycle invariant: segments have fixed canonical sizes
+    for the whole program lifetime (no segment ever grows or shrinks;
+    `memory.grow` is rejected by the audited-Wasm decoder in Phase 7). -/
+
+/-- Well-formedness of a whole-program memory: every segment has its
+    canonical frozen size. -/
+def Mem.WF (m : Mem) : Prop :=
+  ∀ s : Segment, (byteList (getSeg m s)).length = segSize s
+
+theorem defaultMem_WF : defaultMem.WF :=
+  fun s => defaultMem_seg_length s
+
+theorem setSeg_WF {m : Mem} (hm : m.WF) {s : Segment} {bs : ByteArray}
+    (hbs : (byteList bs).length = segSize s) :
+    (setSeg m s bs).WF := by
+  intro t
+  by_cases hts : t = s
+  · subst hts
+    rw [getSeg_setSeg_self]
+    exact hbs
+  · have hne : s ≠ t := fun h => hts h.symm
+    rw [getSeg_setSeg_ne hne]
+    exact hm t
+
+theorem writeSegBytes_WF {m : Mem} (hm : m.WF) {s : SliceRef}
+    {bs : List UInt8}
+    (h : s.off + bs.length ≤ (byteList (getSeg m s.seg)).length) :
+    (writeSegBytes m s bs).WF := by
+  intro t
+  by_cases hts : t = s.seg
+  · subst hts
+    rw [writeSegBytes_length h]
+    exact hm _
+  · have hne : s.seg ≠ t := fun he => hts he.symm
+    rw [writeSegBytes_other_seg hne]
+    exact hm t
+
+theorem storeBytes_WF {k : FnKind} {m m' : Mem} (hm : m.WF)
+    {s : SliceRef} {bs : ByteArray} {others : List SliceRef}
+    (h : storeBytes k m s bs others = some m') : m'.WF := by
+  unfold storeBytes storeBytesDisjoint at h
+  by_cases hc : canWrite k s.seg && s.inBounds m && (byteList bs).length == s.len &&
+      others.all (SliceRef.slicesDisjoint s)
+  · rw [ite_eq_left hc] at h
+    injection h with h
+    rw [← h]
+    apply writeSegBytes_WF hm
+    have h3 : ((canWrite k s.seg = true ∧ s.inBounds m = true) ∧
+        ((byteList bs).length == s.len) = true) ∧
+        others.all (SliceRef.slicesDisjoint s) = true := by
+      simpa using hc
+    have hlen : (byteList bs).length = s.len := by
+      have := h3.1.2
+      exact of_decide_eq_true this
+    have hb2 : s.inBounds m = true := h3.1.1.2
+    unfold SliceRef.inBounds at hb2
+    have hle := of_decide_eq_true hb2
+    omega
+  · rw [ite_eq_right hc] at h; cases h
 
 /-! Permission-matrix laws. -/
 

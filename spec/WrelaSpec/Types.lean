@@ -1,7 +1,8 @@
 /-
   WrelaSpec.Types — value types, fixed-point formats, canonical ABI.
   Background references (facts, not copied code) are listed in
-  spec/README.md; E8/Hamming/Morton facts are cited in Contracts.lean.
+  spec/README.md, including the E8/Hamming/Morton sources used by the
+  later Contracts module.
 -/
 namespace WrelaSpec
 
@@ -16,7 +17,7 @@ inductive Ty where
   | fix16 | q15 | q12 | bam16
   | v128 | void
   | structTy (fields : TyList)
-  | enumTy (variants : Nat)
+  | enumTy (variants : Nat) (payloads : TyList)
   | sliceTy (elem : Ty) (mutable : Bool)
   deriving DecidableEq, Repr, Inhabited
 
@@ -52,7 +53,7 @@ def scalarWidth : Ty → Nat
   | .i8 => 8 | .u8 => 8
   | .i16 => 16 | .u16 => 16 | .fix16 => 16 | .q15 => 16 | .q12 => 16 | .bam16 => 16
   | .i32 => 32 | .i64 => 64 | .v128 => 128 | .void => 0
-  | .structTy _ => 0 | .enumTy _ => 0 | .sliceTy _ _ => 128
+  | .structTy _ => 0 | .enumTy _ _ => 0 | .sliceTy _ _ => 128
 
 def isSigned : Ty → Bool
   | .i8 | .i16 | .i32 | .i64 | .fix16 | .q15 | .q12 => true
@@ -78,7 +79,7 @@ def Ty.alignOf : Ty → Nat
   | .i32 => 4
   | .i64 | .sliceTy _ _ => 8
   | .v128 => 16
-  | .enumTy n => Ty.tagBytes n
+  | .enumTy n ps => Nat.max (Ty.tagBytes n) (maxAlignList ps)
   | .structTy fs => maxAlignList fs
 
 def Ty.sizeOf : Ty → Nat
@@ -88,9 +89,15 @@ def Ty.sizeOf : Ty → Nat
   | .i32 => 4
   | .i64 => 8
   | .v128 => 16
-  | .enumTy n => Ty.tagBytes n
+  | .enumTy n ps =>
+      alignUp (Ty.tagBytes n + enumMaxSize ps)
+        (Nat.max (Ty.tagBytes n) (maxAlignList ps))
   | .sliceTy _ _ => 16
   | .structTy fs => alignUp (structSizeFrom fs 0) (maxAlignList fs)
+
+def enumMaxSize : TyList → Nat
+  | .nil => 0
+  | .cons f rest => Nat.max f.sizeOf (enumMaxSize rest)
 
 def maxAlignList : TyList → Nat
   | .nil => 1
@@ -145,10 +152,33 @@ theorem tagBytes_pos (n : Nat) : 0 < Ty.tagBytes n := by
   by_cases h1 : n ≤ 256 <;> by_cases h2 : n ≤ 65536 <;>
     simp [Ty.tagBytes, h1, h2]
 
+/-- An enum type is well-formed iff its variant count fits in the
+    largest frozen tag width (u32). -/
+def enumWF (n : Nat) : Bool := n ≤ 4294967296
+
+theorem tagBytes_capacity (n : Nat) (h : enumWF n = true) :
+    n ≤ 256 ^ Ty.tagBytes n := by
+  have hle : n ≤ 4294967296 := by
+    unfold enumWF at h
+    exact of_decide_eq_true h
+  by_cases h1 : n ≤ 256
+  · have ht : Ty.tagBytes n = 1 := by simp [Ty.tagBytes, h1]
+    rw [ht]; simp; exact h1
+  · by_cases h2 : n ≤ 65536
+    · have ht : Ty.tagBytes n = 2 := by simp [Ty.tagBytes, h1, h2]
+      rw [ht]
+      show n ≤ 65536
+      exact h2
+    · have ht : Ty.tagBytes n = 4 := by simp [Ty.tagBytes, h1, h2]
+      rw [ht]
+      show n ≤ 4294967296
+      exact hle
+
 theorem alignOf_pos (ty : Ty) : 0 < ty.alignOf := by
   cases ty with
   | structTy fs => exact maxAlignList_pos fs
-  | enumTy n => exact tagBytes_pos n
+  | enumTy n _ =>
+      exact Nat.lt_of_lt_of_le (tagBytes_pos n) (Nat.le_max_left _ _)
   | sliceTy _ _ =>
       show (0 : Nat) < 8
       omega
@@ -201,13 +231,18 @@ namespace Val
 
 def zero : Val := .scalar 0
 
-/-- Mask keeping the low `w` bits (w ≤ 128). -/
+/-- Mask keeping the low `w` bits: the value modulo `2 ^ w`
+    (equal to `b &&& (2^w - 1)` for `w ≤ 128`). -/
 def maskToWidth (w : Nat) (b : BitVec 128) : BitVec 128 :=
-  b &&& BitVec.ofNat 128 (2 ^ w - 1)
+  BitVec.ofNat 128 (b.toNat % 2 ^ w)
 
-/-- Normalise a widened scalar to the width of `ty`. -/
-def ofTy (ty : Ty) (b : BitVec 128) : Val :=
-  .scalar (maskToWidth ty.scalarWidth b)
+/-- Normalise a widened scalar to the width of `ty`. Returns `none`
+    for aggregate types (struct/enum), whose values are built with the
+    `structVal`/`enumVal` constructors instead. -/
+def ofTy (ty : Ty) (b : BitVec 128) : Option Val :=
+  if ty.scalarWidth = 0 then
+    if ty = .void then some .voidVal else none
+  else some (.scalar (maskToWidth ty.scalarWidth b))
 
 /-- Signed interpretation of the low `w` bits of a widened scalar. -/
 def toSigned (w : Nat) (b : BitVec 128) : Int :=
@@ -226,6 +261,25 @@ def toIntOf (ty : Ty) (b : BitVec 128) : Int :=
   else (toUnsigned ty.scalarWidth b : Int)
 
 end Val
+
+mutual
+/-- Structural type check of a value against a type. -/
+def checkTy : Val → Ty → Bool
+  | .scalar _, ty => !(ty.scalarWidth == 0)
+  | .structVal vs, .structTy ts => checkValList vs ts
+  | .enumVal tag p, .enumTy n ps =>
+      (tag < n) && checkTy p (Option.getD (fieldAt ps tag) .void)
+  | .voidVal, .void => true
+  | _, _ => false
+
+def checkValList : ValList → TyList → Bool
+  | .nil, .nil => true
+  | .cons v vs, .cons t ts => checkTy v t && checkValList vs ts
+  | _, _ => false
+end
+
+example : checkTy (.enumVal 0 (.scalar 5))
+    (.enumTy 3 (.cons .i16 .nil)) = true := by decide
 
 /-- Clamp an integer to the signed/unsigned range of width `w` and pack
     it into `BitVec w`. This is the saturating clamp used everywhere. -/
@@ -284,6 +338,92 @@ def safeRem (ty : Ty) (a b : BitVec 128) : BitVec 128 :=
       BitVec.ofNat 128
         (clampPack ty.scalarWidth ty.isSigned (Val.toIntOf ty a % bv)).toNat
 
+/-- BitVec-native saturating add: overflow is detected from the
+    sign/carry behaviour of the wrapped `BitVec` sum itself, and the
+    result is clamped to the type's INT_MIN/INT_MAX pattern. -/
+def satAddBV {w : Nat} (signed : Bool) (a b : BitVec w) : BitVec w :=
+  if w = 0 then 0
+  else
+    let r := a + b
+    match signed with
+    | false =>
+        if r.toNat < a.toNat then BitVec.ofNat w (2 ^ w - 1) else r
+    | true =>
+        if (a.msb == b.msb) && (r.msb != a.msb) then
+          if a.msb then BitVec.ofNat w (2 ^ (w - 1))
+          else BitVec.ofNat w (2 ^ (w - 1) - 1)
+        else r
+
+/-- BitVec-native saturating subtract (see `satAddBV`). -/
+def satSubBV {w : Nat} (signed : Bool) (a b : BitVec w) : BitVec w :=
+  if w = 0 then 0
+  else
+    let r := a - b
+    match signed with
+    | false =>
+        if a.toNat < r.toNat then 0 else r
+    | true =>
+        if (a.msb != b.msb) && (r.msb != a.msb) then
+          if a.msb then BitVec.ofNat w (2 ^ (w - 1) - 1)
+          else BitVec.ofNat w (2 ^ (w - 1))
+        else r
+
+theorem satAddBV_unsigned {w : Nat} (hw : 0 < w) (a b : BitVec w) :
+    (satAddBV false a b).toNat
+      = min (2 ^ w - 1) (a.toNat + b.toNat) := by
+  unfold satAddBV
+  rw [ite_eq_right (by omega : ¬ w = 0)]
+  show ((if (a + b).toNat < a.toNat then BitVec.ofNat w (2 ^ w - 1)
+      else a + b).toNat) = min (2 ^ w - 1) (a.toNat + b.toNat)
+  have hsum : (a + b).toNat = (a.toNat + b.toNat) % 2 ^ w :=
+    BitVec.toNat_add a b
+  have hlt : a.toNat < 2 ^ w := a.isLt
+  have hlt2 : b.toNat < 2 ^ w := b.isLt
+  have hpow : 0 < 2 ^ w := Nat.pow_pos (by decide)
+  by_cases hov : (a + b).toNat < a.toNat
+  · rw [ite_eq_left hov]
+    rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]
+    have hge : 2 ^ w ≤ a.toNat + b.toNat := by
+      rcases Nat.lt_or_ge (a.toNat + b.toNat) (2 ^ w) with hltw | hge
+      · exfalso
+        rw [Nat.mod_eq_of_lt hltw] at hsum
+        omega
+      · exact hge
+    have hmin : min (2 ^ w - 1) (a.toNat + b.toNat) = 2 ^ w - 1 := by omega
+    rw [hmin]
+  · rw [ite_eq_right hov]
+    have hltw : a.toNat + b.toNat < 2 ^ w := by
+      rcases Nat.lt_or_ge (a.toNat + b.toNat) (2 ^ w) with hltw | hge
+      · exact hltw
+      · exfalso
+        have hmod : (a.toNat + b.toNat) % 2 ^ w + 2 ^ w
+            = a.toNat + b.toNat := by
+          have h1 := Nat.mod_add_div (a.toNat + b.toNat) (2 ^ w)
+          have h2 : 1 ≤ (a.toNat + b.toNat) / 2 ^ w :=
+            (Nat.le_div_iff_mul_le hpow).mpr (by simpa using hge)
+          have h3 : 2 ^ w * 1 ≤ 2 ^ w * ((a.toNat + b.toNat) / 2 ^ w) :=
+            Nat.mul_le_mul_left _ h2
+          omega
+        omega
+    rw [hsum, Nat.mod_eq_of_lt hltw]
+    have hmin : min (2 ^ w - 1) (a.toNat + b.toNat)
+        = a.toNat + b.toNat := by omega
+    rw [hmin]
+
+/-- Concrete fixed-point rounding/shift behaviour (floor shift by the
+    type's fractional-bit count, then saturating clamp). -/
+theorem fixMul_q15_half : (fixMul .q15 16384 16384).toNat = 8192 := by decide
+theorem fixMul_q12_one : (fixMul .q12 4096 4096).toNat = 4096 := by decide
+theorem fixMul_fix16_half : (fixMul .fix16 128 256).toNat = 128 := by decide
+theorem safeDiv_i8_saturates : safeDiv .i8 (-128) (-1) = 127 := by decide
+theorem satAdd_i8_saturates : satAdd .i8 127 1 = 127 := by decide
+theorem satAddBV_signed_examples :
+    satAddBV true (127 : BitVec 8) 1 = 127 ∧
+    satAddBV true (-128 : BitVec 8) (-1) = -128 ∧
+    satAddBV false (255 : BitVec 8) 1 = 255 ∧
+    satAddBV true (100 : BitVec 8) 27 = 127 := by
+  refine ⟨?_, ?_, ?_, ?_⟩ <;> decide
+
 /-- Little-endian byte encoding of the low `len` bytes of `v`. -/
 def encodeLE : Nat → Nat → List Nat
   | 0, _ => []
@@ -334,6 +474,11 @@ theorem encodeLE_mem_lt (n : Nat) (v x : Nat) (h : x ∈ encodeLE n v) :
       · exact Nat.mod_lt _ (by decide)
       · exact ih _ h
 
+theorem encodeLE_length (n v : Nat) : (encodeLE n v).length = n := by
+  induction n generalizing v with
+  | zero => rfl
+  | succ k ih => simp [encodeLE, ih]
+
 /-- Construct a ByteArray from a list of bytes. -/
 def ofBytesList (l : List UInt8) : ByteArray := ⟨l.toArray⟩
 
@@ -347,14 +492,31 @@ theorem byteList_ofBytesList (l : List UInt8) :
 def encodeScalar (ty : Ty) (b : BitVec 128) : ByteArray :=
   ofBytesList ((encodeLE ty.sizeOf b.toNat).map (fun n => UInt8.ofNat n))
 
-/-- Decode canonical little-endian bytes to a widened scalar. -/
-def decodeScalar (_ty : Ty) (bs : ByteArray) : BitVec 128 :=
-  BitVec.ofNat 128 (decodeLE ((byteList bs).map UInt8.toNat))
+/-- Decode canonical little-endian bytes to a widened scalar of the
+    given type: reads exactly the type's `sizeOf` low bytes (extra
+    bytes are ignored, missing high bytes decode as zero) and masks
+    the result to the type's bit width. -/
+def decodeScalar (ty : Ty) (bs : ByteArray) : BitVec 128 :=
+  Val.maskToWidth (ty.sizeOf * 8)
+    (BitVec.ofNat 128 (decodeLE (((byteList bs).take ty.sizeOf).map UInt8.toNat)))
 
 theorem decode_encode_scalar (ty : Ty) (hsz : ty.sizeOf ≤ 16) (b : BitVec 128) :
     (decodeScalar ty (encodeScalar ty b)).toNat = b.toNat % 256 ^ ty.sizeOf := by
+  have hpow256 : ∀ n : Nat, 256 ^ n = 2 ^ (8 * n) := by
+    intro n
+    induction n with
+    | zero => rfl
+    | succ k ih =>
+        rw [Nat.pow_succ, ih]
+        have h8 : 8 * (k + 1) = 8 * k + 8 := by omega
+        rw [h8, Nat.pow_add]
   unfold decodeScalar encodeScalar
-  simp only [byteList_ofBytesList, List.map_map, BitVec.toNat_ofNat]
+  simp only [byteList_ofBytesList]
+  have hlen : ((encodeLE ty.sizeOf b.toNat).map
+      (fun n => UInt8.ofNat n)).length = ty.sizeOf := by
+    simp [List.length_map, encodeLE_length]
+  rw [List.take_of_length_le (Nat.le_of_eq hlen)]
+  simp only [List.map_map]
   have hmap : (List.map (UInt8.toNat ∘ fun n => UInt8.ofNat n)
       (encodeLE ty.sizeOf b.toNat))
       = encodeLE ty.sizeOf b.toNat := by
@@ -370,19 +532,18 @@ theorem decode_encode_scalar (ty : Ty) (hsz : ty.sizeOf ≤ 16) (b : BitVec 128)
           rw [hpt, ih hl.2]
     exact hgen _ (fun x hx => encodeLE_mem_lt _ _ _ hx)
   rw [hmap, decodeLE_encodeLE]
+  -- masked result: ((b % 256^n) % 2^(8n)) % 2^128 = b % 256^n
   have hpow : 256 ^ ty.sizeOf ≤ 2 ^ 128 := by
-    calc 256 ^ ty.sizeOf = 2 ^ (8 * ty.sizeOf) := by
-          have hgen : ∀ n : Nat, 256 ^ n = 2 ^ (8 * n) := by
-            intro n
-            induction n with
-            | zero => rfl
-            | succ k ih =>
-                rw [Nat.pow_succ, ih]
-                have h8 : 8 * (k + 1) = 8 * k + 8 := by omega
-                rw [h8, Nat.pow_add]
-          exact hgen _
+    calc 256 ^ ty.sizeOf = 2 ^ (8 * ty.sizeOf) := hpow256 _
       _ ≤ 2 ^ 128 := Nat.pow_le_pow_right (by decide) (by omega)
-  exact Nat.mod_eq_of_lt (Nat.lt_of_lt_of_le (Nat.mod_lt _ (Nat.pow_pos (by decide))) hpow)
+  have hx128 : b.toNat % 256 ^ ty.sizeOf < 2 ^ 128 :=
+    Nat.lt_of_lt_of_le (Nat.mod_lt _ (Nat.pow_pos (by decide))) hpow
+  have hxmod : b.toNat % 256 ^ ty.sizeOf < 256 ^ ty.sizeOf :=
+    Nat.mod_lt _ (Nat.pow_pos (by decide))
+  unfold Val.maskToWidth
+  simp only [BitVec.toNat_ofNat]
+  rw [Nat.mod_eq_of_lt hx128, Nat.mul_comm ty.sizeOf 8, ← hpow256 ty.sizeOf, Nat.mod_eq_of_lt hxmod]
+  exact Nat.mod_eq_of_lt hx128
 
 /-! Frozen ABI spot checks and arithmetic laws. -/
 
