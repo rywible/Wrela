@@ -382,7 +382,6 @@ def parse (toks : List Token) : Option SurfProg :=
   | some (fns, []) => some ⟨fns⟩
   | _ => none
 
-/-- Parse a single expression from the token front (rest returned). -/
 def parseExpr (toks : List Token) : Option (SurfExpr × List Token) :=
   parseExprF (3 * toks.length + 1000) 0 toks
 
@@ -442,6 +441,31 @@ def surfArmCov : SurfArmList → BitVec 64
   | .nil => 0
   | .cons _ b rest => surfStmtCov b ||| surfArmCov rest
 end
+
+
+/-- Instrumented parser entry point: parses and emits the
+    grammar-rule coverage bitmask of the resulting program
+    (`surfCovMask`) alongside it. -/
+def parseWithCov (toks : List Token) :
+    Option (SurfProg × BitVec 64) :=
+  (parse toks).map (fun p => (p, surfCovMask p))
+
+theorem parseWithCov_eq_some {toks : List Token} {p : SurfProg}
+    {m : BitVec 64} :
+    parseWithCov toks = some (p, m) ↔
+      parse toks = some p ∧ m = surfCovMask p := by
+  unfold parseWithCov
+  cases hp : parse toks with
+  | none => simp
+  | some p' =>
+      simp only [Option.map_some, Option.some.injEq, Prod.mk.injEq]
+      constructor
+      · intro h
+        obtain ⟨rfl, h2⟩ := h
+        exact ⟨rfl, h2.symm⟩
+      · intro ⟨h1, h2⟩
+        subst h1
+        exact ⟨rfl, h2.symm⟩
 
 end WrelaSpec
 

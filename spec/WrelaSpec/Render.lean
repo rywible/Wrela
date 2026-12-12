@@ -54,12 +54,50 @@ def pairOkVar (t1 t2 : Token) (s1 s2 : Nat) : Bool :=
 def needsSepVar (t1 t2 : Token) (s1 s2 : Nat) : Bool :=
   !pairOkVar t1 t2 s1 s2
 
-/-- Hostile separator bytes between adjacent tokens. Always begins
-    with a space (deviation: maximal-munch omission of the separator
-    is not used, so the join theorem needs only the space lemmas);
-    an optional tab follows by seed. -/
+/-- Scan-level safety of eliding the separator before a byte:
+    `scanToken` on `variantBytes t1 s1 ++ b :: bs` stops exactly at
+    the end of `t1`'s variant spelling. -/
+def elideSafe (t1 : Token) (s1 : Nat) (b : UInt8) : Bool :=
+  match t1 with
+  | .ident _ => !(isWordB b)
+  | .num _ =>
+      if s1 % 3 == 0 then !(isDigitB b) && !(b == 120) && !(b == 98)
+      else if s1 % 3 == 1 then (hexVal b).isNone
+      else (binVal b).isNone
+  | .lt => !(b == 60) && !(b == 61)
+  | .gt => !(b == 62) && !(b == 61)
+  | .assign => !(b == 61)
+  | .amp => !(b == 38)
+  | .pipe => !(b == 124)
+  | .bang => !(b == 61)
+  | .minus => !(b == 62)
+  | .dot => !(b == 46)
+  | _ => true
+
+/-- Whether the separator space before `t2` may be elided: the next
+    byte cannot extend `t1`, and (for `/`) cannot start a comment
+    that would swallow `t2` at the `lexListF` level. -/
+def elideOk (t1 t2 : Token) (s1 s2 : Nat) : Bool :=
+  match variantBytes t2 s2 with
+  | [] => false
+  | b :: _ =>
+      (match t1 with
+       | .slash => !(b == 47) && !(b == 42)
+       | _ => elideSafe t1 s1 b)
+
+/-- Hostile separator bytes between adjacent tokens: the separator
+    space (elided when maximal munch separates cleanly, and always
+    present before a comment following `/`), an optional comment
+    (block by even seed, line by odd), and optional tab/CRLF
+    whitespace, all seed-driven. -/
 def sepBytes (t1 t2 : Token) (s1 s2 seed : Nat) : List UInt8 :=
-  [32] ++ (if seed % 7 == 0 then [9] else [])
+  (if elideOk t1 t2 s1 s2 && !(t1 == .slash && seed % 5 == 0) then []
+   else [32]) ++
+  (if seed % 5 == 0 then
+    (if seed % 2 == 0 then [47, 42, 120, 42, 47]
+     else [47, 47, 120, 10])
+   else []) ++
+  (if seed % 7 == 0 then (if seed % 2 == 0 then [13, 10] else [9]) else [])
 
 /-- Join tokens with hostile separators (seed-threaded). -/
 def joinBytes : List Token → Nat → List UInt8
@@ -218,31 +256,31 @@ def toksCore (e : SurfExpr) (seed : Nat) : List Token :=
       else [.num n, .ident ("_" ++ tyNameOf ty)]
   | .var name => [.ident name]
   | .binop op a b =>
-      .lparen :: (toksParen a (seed + 1) ++ opTokS op ++
-        toksParen b (seed + 2) ++ [.rparen])
+      .lparen :: (toksCore a (seed + 1) ++ opTokS op ++
+        toksCore b (seed + 2) ++ [.rparen])
   | .unop op a =>
       (match op with
        | .neg => [.minus]
        | .lnot => [.bang]
-       | .bnot => [.tilde]) ++ toksParen a (seed + 1)
+       | .bnot => [.tilde]) ++ toksCore a (seed + 1)
   | .load seg idx =>
-      .ident seg :: .lbracket :: (toksParen idx (seed + 1) ++
+      .ident seg :: .lbracket :: (toksCore idx (seed + 1) ++
         [.rbracket])
   | .call fn args =>
-      .ident fn :: .lparen :: (toksParenList args (seed + 1) ++
+      .ident fn :: .lparen :: (toksCoreList args (seed + 1) ++
         [.rparen])
   | .sizeQuery isSize ty =>
       .ident (if isSize then "size_of" else "align_of") ::
         .lparen :: (toksOfTy ty ++ [.rparen])
   | .cast ty e =>
-      .lparen :: (toksParen e (seed + 1) ++
+      .lparen :: (toksCore e (seed + 1) ++
         .ident "as" :: (toksOfTy ty ++ [.rparen]))
 
-def toksParenList : SurfExprList → Nat → List Token
+def toksCoreList : SurfExprList → Nat → List Token
   | .nil, _ => []
-  | .cons e .nil, seed => toksParen e seed
+  | .cons e .nil, seed => toksCore e seed
   | .cons e rest, seed =>
-      toksParen e seed ++ .comma :: toksParenList rest (seed + 1)
+      toksCore e seed ++ .comma :: toksCoreList rest (seed + 1)
 end
 
 mutual
@@ -320,14 +358,14 @@ def stmtToks (s : SurfStmt) (seed : Nat) : List Token :=
           (toksParen e (seed + 1) ++ [.semi]))
   | .callStmt fn args =>
       .ident fn :: .lparen ::
-        (toksParenList args seed ++ [.rparen, .semi])
+        (toksCoreList args seed ++ [.rparen, .semi])
   | .assignComptime name fn args =>
       .at :: .ident "comptime" :: .ident name :: .assign ::
         .ident fn :: .lparen ::
-        (toksParenList args seed ++ [.rparen, .semi])
+        (toksCoreList args seed ++ [.rparen, .semi])
   | .bakeLut off vals =>
       .ident "bake_lut4" :: .lparen ::
-        (toksParenList (.cons off vals) seed ++ [.rparen, .semi])
+        (toksCoreList (.cons off vals) seed ++ [.rparen, .semi])
   | .ifStmt cond t e =>
       .ident "if" :: (toksParen cond seed ++ stmtToks t (seed + 1) ++
         .ident "else" :: stmtToks e (seed + 2))
@@ -853,6 +891,468 @@ theorem lexListF_ws_skip (w : List UInt8) : ∀ (f : Nat) (bs : List UInt8),
           congr 1
           omega
 
+
+theorem lexListF_lineComment (f : Nat) (bs : List UInt8) :
+    lexListF (f + 3) (47 :: 47 :: 120 :: 10 :: bs) = lexListF f bs := by
+  simp [lexListF, skipLineCommentF, isWs]
+
+theorem lexListF_blockComment (f : Nat) (bs : List UInt8) :
+    lexListF (f + 3) (47 :: 42 :: 120 :: 42 :: 47 :: bs) =
+      lexListF f bs := by
+  simp [lexListF, skipBlockCommentF, isWs]
+
+theorem scanToken_prefix_variant (t1 : Token) (s1 : Nat)
+    (hv : validToken t1 = true) (bs : List UInt8)
+    (hhead : ∃ b bs', bs = b :: bs' ∧ elideSafe t1 s1 b = true) :
+    scanToken (variantBytes t1 s1 ++ bs) = some (t1, bs) := by
+  obtain ⟨b, bs', rfl, hb⟩ := hhead
+  cases t1 with
+  | ident s =>
+      have hbword : isWordB b = false := by
+        have h1 : elideSafe (.ident s) s1 b = true := hb
+        simpa [elideSafe] using h1
+      show scanToken (tokenBytes (.ident s) ++ b :: bs') =
+        some (.ident s, b :: bs')
+      have hv1 := hv
+      simp only [validToken, Bool.and_eq_true, Bool.not_eq_true,
+        List.isEmpty_iff] at hv1
+      have hall : ∀ c ∈ s.toList, isWordB (UInt8.ofNat c.toNat) = true :=
+        fun c hc => List.all_eq_true.mp hv1.1.1.2 c hc
+      have h128 : ∀ c ∈ s.toList, c.toNat < 128 :=
+        fun c hc => by simpa using List.all_eq_true.mp hv1.1.2 c hc
+      have hne : s.toList ≠ [] := by
+        intro hcon
+        have h1 := hv1.1.1.1
+        rw [hcon] at h1
+        exact absurd h1 (by decide)
+      obtain ⟨c, cs, hs⟩ := List.exists_cons_of_ne_nil hne
+      have hL : tokenBytes (.ident s) =
+          (UInt8.ofNat c.toNat) ::
+            (cs.map (fun c => UInt8.ofNat c.toNat)) := by
+        simp [tokenBytes, hs]
+      have hword : ∀ b ∈ tokenBytes (.ident s), isWordB b = true := by
+        intro b hb
+        simp only [tokenBytes, List.mem_map] at hb
+        obtain ⟨c', hc', rfl⟩ := hb
+        exact hall c' hc'
+      have htake : (tokenBytes (.ident s) ++ b :: bs').takeWhile
+          isWordB = tokenBytes (.ident s) := by
+        rw [takeWhile_append_all isWordB _ _ hword]
+        simp [hbword]
+      have hident : identOfBytes (tokenBytes (.ident s)) = s :=
+        identOfBytes_tokenBytes s h128
+      have hhead' : isAlphaB (UInt8.ofNat c.toNat) = true ∨
+          ((UInt8.ofNat c.toNat) == 95) = true := by
+        have hh := hv1.2
+        rw [hs] at hh
+        simpa using hh
+      have hdrop : (tokenBytes (.ident s) ++ b :: bs').drop
+          (tokenBytes (.ident s)).length = b :: bs' :=
+        drop_append_length_left _ _
+      rw [hL] at htake hident hdrop ⊢
+      have htake' : ((UInt8.ofNat c.toNat) ::
+          (cs.map (fun c => UInt8.ofNat c.toNat) ++ b :: bs')).takeWhile
+          isWordB =
+          (UInt8.ofNat c.toNat) :: (cs.map (fun c => UInt8.ofNat c.toNat)) :=
+        htake
+      have hdrop' : ((UInt8.ofNat c.toNat) ::
+          (cs.map (fun c => UInt8.ofNat c.toNat) ++ b :: bs')).drop
+          ((UInt8.ofNat c.toNat) ::
+            (cs.map (fun c => UInt8.ofNat c.toNat))).length = b :: bs' :=
+        hdrop
+      by_cases ha : isAlphaB (UInt8.ofNat c.toNat) = true
+      · simp [scanToken, ha, htake', hident, hdrop']
+      · have h95 : ((UInt8.ofNat c.toNat) == 95) = true := by
+          rcases hhead' with h | h
+          · exact absurd h ha
+          · exact h
+        simp [scanToken, ha, h95, htake', hident, hdrop']
+  | num n =>
+      rcases (show s1 % 3 = 0 ∨ s1 % 3 = 1 ∨ s1 % 3 = 2 by omega)
+        with h | h | h
+      · have hbdigit : isDigitB b = false := by
+          have h1 : (!(isDigitB b) && !(b == 120) && !(b == 98)) = true := by
+            simpa [elideSafe, h] using hb
+          simp only [Bool.and_eq_true] at h1
+          simpa using h1.1.1
+        have hb120 : (b == 120) = false := by
+          have h1 : (!(isDigitB b) && !(b == 120) && !(b == 98)) = true := by
+            simpa [elideSafe, h] using hb
+          simp only [Bool.and_eq_true] at h1
+          simpa using h1.1.2
+        have hb98 : (b == 98) = false := by
+          have h1 : (!(isDigitB b) && !(b == 120) && !(b == 98)) = true := by
+            simpa [elideSafe, h] using hb
+          simp only [Bool.and_eq_true] at h1
+          simpa using h1.2
+        have hvb : variantBytes (.num n) s1 = tokenBytes (.num n) := by
+          simp [variantBytes, h]
+        rw [hvb]
+        obtain ⟨d0, ds, hd⟩ : ∃ d0 ds, genDigits 10 n = d0 :: ds := by
+          cases hg : genDigits 10 n with
+          | nil => exact absurd hg (genDigits_ne_nil 10 n)
+          | cons d ds => exact ⟨d, ds, rfl⟩
+        have hdmem : ∀ d ∈ genDigits 10 n, d < 10 :=
+          genDigits_lt 10 n (by decide)
+        have hbyte : ∀ d : Nat, d < 10 →
+            (UInt8.ofNat (48 + d)).toNat = 48 + d :=
+          fun d hd10 =>
+            UInt8.toNat_ofNat.trans (Nat.mod_eq_of_lt (by omega))
+        have hL : tokenBytes (.num n) =
+            (UInt8.ofNat (48 + d0)) ::
+              (ds.map (fun d => UInt8.ofNat (48 + d))) := by
+          simp [tokenBytes, hd]
+        have hd0 : d0 < 10 := hdmem d0 (by rw [hd]; simp)
+        have hdigit0 : isDigitB (UInt8.ofNat (48 + d0)) = true := by
+          simp only [isDigitB, hbyte d0 hd0, Bool.and_eq_true,
+            decide_eq_true_eq]
+          omega
+        have hallb : ∀ b ∈ tokenBytes (.num n), isDigitB b = true := by
+          intro b hb
+          simp only [tokenBytes, List.mem_map] at hb
+          obtain ⟨d, hdmem2, rfl⟩ := hb
+          have hd10 : d < 10 := hdmem d hdmem2
+          simp only [isDigitB, hbyte d hd10, Bool.and_eq_true,
+            decide_eq_true_eq]
+          omega
+        have htake : (tokenBytes (.num n) ++ b :: bs').takeWhile
+            isDigitB = tokenBytes (.num n) := by
+          rw [takeWhile_append_all isDigitB _ _ hallb]
+          simp [hbdigit]
+        have hval : digitsValue 10
+            ((tokenBytes (.num n)).map (fun x => x.toNat - 48)) = n := by
+          have hmap : (tokenBytes (.num n)).map
+              (fun x => x.toNat - 48) = genDigits 10 n := by
+            have h1 : (tokenBytes (.num n)).map (fun x => x.toNat - 48) =
+                (genDigits 10 n).map
+                  ((fun x => x.toNat - 48) ∘
+                    (fun d => UInt8.ofNat (48 + d))) := by
+              simp [tokenBytes, List.map_map]
+            rw [h1]
+            apply map_id_of_forall
+            intro d hdmem2
+            show (UInt8.ofNat (48 + d)).toNat - 48 = d
+            rw [hbyte d (hdmem d hdmem2)]
+            omega
+          rw [hmap]
+          exact genDigits_value 10 n (by decide)
+        have hne120 : ((ds.map (fun d => UInt8.ofNat (48 + d)) ++
+            b :: bs').take 1 == [120]) = false := by
+          cases ds with
+          | nil => simp [hb120]
+          | cons d1 ds' =>
+              have hd1 : d1 < 10 := by
+                have hmem : d1 ∈ genDigits 10 n := by
+                  rw [hd]
+                  exact List.mem_cons_of_mem d0 (by simp)
+                exact hdmem d1 hmem
+              have hne : (UInt8.ofNat (48 + d1)) ≠ 120 := by
+                intro he
+                have h2 := congrArg UInt8.toNat he
+                simp only [hbyte d1 hd1] at h2
+                simp at h2
+                omega
+              have hbeq : ((UInt8.ofNat (48 + d1)) == 120) = false :=
+                Bool.eq_false_iff.mpr (fun hh => hne (beq_iff_eq.mp hh))
+              show (((UInt8.ofNat (48 + d1)) == 120) && true) = false
+              simp [hbeq]
+              intro heq
+              have h2 := congrArg UInt8.toNat heq
+              simp [UInt8.toNat_add, UInt8.toNat_ofNat] at h2
+              omega
+        have hne98 : ((ds.map (fun d => UInt8.ofNat (48 + d)) ++
+            b :: bs').take 1 == [98]) = false := by
+          cases ds with
+          | nil => simp [hb98]
+          | cons d1 ds' =>
+              have hd1 : d1 < 10 := by
+                have hmem : d1 ∈ genDigits 10 n := by
+                  rw [hd]
+                  exact List.mem_cons_of_mem d0 (by simp)
+                exact hdmem d1 hmem
+              have hne : (UInt8.ofNat (48 + d1)) ≠ 98 := by
+                intro he
+                have h2 := congrArg UInt8.toNat he
+                simp only [hbyte d1 hd1] at h2
+                simp at h2
+                omega
+              have hbeq : ((UInt8.ofNat (48 + d1)) == 98) = false :=
+                Bool.eq_false_iff.mpr (fun hh => hne (beq_iff_eq.mp hh))
+              show (((UInt8.ofNat (48 + d1)) == 98) && true) = false
+              simp [hbeq]
+              intro heq
+              have h2 := congrArg UInt8.toNat heq
+              simp [UInt8.toNat_add, UInt8.toNat_ofNat] at h2
+              omega
+        have halpha0 : isAlphaB (UInt8.ofNat (48 + d0)) = false := by
+          simp only [isAlphaB, hbyte d0 hd0, Bool.or_eq_false_iff,
+            Bool.and_eq_false_iff]
+          refine ⟨Or.inl ?_, Or.inl ?_⟩ <;> simp <;> omega
+        have hne95 : (UInt8.ofNat (48 + d0)) ≠ 95 := by
+          intro he
+          have h2 := congrArg UInt8.toNat he
+          simp [hbyte d0 hd0] at h2
+          omega
+        have h95 : ((UInt8.ofNat (48 + d0)) == 95) = false := by
+          simp only [beq_iff_eq, Bool.eq_false_iff, hne95,
+            not_false_eq_true]
+          intro heqBool
+          have heq : (UInt8.ofNat (48 + d0)) = 95 := beq_iff_eq.mp heqBool
+          have h2 := congrArg UInt8.toNat heq
+          simp [UInt8.toNat_add, UInt8.toNat_ofNat] at h2
+          omega
+        have hdrop : (tokenBytes (.num n) ++ b :: bs').drop
+            (tokenBytes (.num n)).length = b :: bs' :=
+          drop_append_length_left _ _
+        rw [hL] at htake hval hdrop ⊢
+        have htake' : ((UInt8.ofNat (48 + d0)) ::
+            ((ds.map (fun d => UInt8.ofNat (48 + d))) ++ b :: bs')).takeWhile
+            isDigitB =
+            (UInt8.ofNat (48 + d0)) ::
+              (ds.map (fun d => UInt8.ofNat (48 + d))) :=
+          htake
+        have hdrop' : ((UInt8.ofNat (48 + d0)) ::
+            ((ds.map (fun d => UInt8.ofNat (48 + d))) ++ b :: bs')).drop
+            ((UInt8.ofNat (48 + d0)) ::
+              (ds.map (fun d => UInt8.ofNat (48 + d)))).length =
+            b :: bs' :=
+          hdrop
+        simp only [List.cons_append, scanToken, halpha0, h95, hdigit0,
+          hne120, hne98, htake', hval, hdrop', Bool.false_or,
+          Bool.false_eq_true, ite_true, ite_false]
+      · have hbhex : (hexVal b).isSome = false := by
+          have h1 : (hexVal b).isNone = true := by
+            simpa [elideSafe, h] using hb
+          cases h2 : hexVal b with
+          | none => rfl
+          | some v => simp [h2] at h1
+        have hdmem : ∀ d ∈ genDigits 16 n, d < 16 :=
+          genDigits_lt 16 n (by decide)
+        have htake : ((genDigits 16 n).map
+            (fun d => UInt8.ofNat (if d < 10 then 48 + d else 87 + d)) ++
+            b :: bs').takeWhile (fun x => (hexVal x).isSome) =
+            (genDigits 16 n).map
+              (fun d => UInt8.ofNat (if d < 10 then 48 + d else 87 + d)) := by
+          rw [takeWhile_append_all (fun x => (hexVal x).isSome) _ _
+            (by
+              intro b hb
+              simp only [List.mem_map] at hb
+              obtain ⟨d, hdmem2, rfl⟩ := hb
+              rw [hexVal_byte_ofNat d (hdmem d hdmem2)]
+              rfl)]
+          simp [hbhex]
+        have hval : digitsValue 16
+            (((genDigits 16 n).map
+              (fun d => UInt8.ofNat (if d < 10 then 48 + d else 87 + d))).map
+              (fun x => (hexVal x).getD 0)) = n := by
+          have hmap : ((genDigits 16 n).map
+              (fun d => UInt8.ofNat (if d < 10 then 48 + d else 87 + d))).map
+              (fun x => (hexVal x).getD 0) = genDigits 16 n := by
+            rw [List.map_map]
+            apply map_id_of_forall
+            intro d hdmem2
+            show (hexVal (UInt8.ofNat (if d < 10 then 48 + d else 87 + d))).getD 0
+              = d
+            rw [hexVal_byte_ofNat d (hdmem d hdmem2)]
+            rfl
+          rw [hmap]
+          exact genDigits_value 16 n (by decide)
+        have hdigit0 : isDigitB (48 : UInt8) = true := by decide
+        have hx : (((120 : UInt8) ::
+            ((genDigits 16 n).map
+              (fun d => UInt8.ofNat (if d < 10 then 48 + d else 87 + d)) ++
+              b :: bs')).take 1 == [120]) = true := by
+          simp
+        have hvb : variantBytes (.num n) s1 = hexBytes n := by
+          simp [variantBytes, h]
+        rw [hvb]
+        have hdrop : ((120 : UInt8) :: ((genDigits 16 n).map
+              (fun d => UInt8.ofNat (if d < 10 then 48 + d else 87 + d)) ++
+              b :: bs')).drop
+            (((genDigits 16 n).map
+              (fun d => UInt8.ofNat (if d < 10 then 48 + d else 87 + d))).length + 1) =
+            b :: bs' := by
+          simp only [List.drop]
+          exact drop_append_length_left _ _
+        simp [hexBytes, scanToken, isAlphaB, hdigit0, hx, htake, hval,
+          hdrop]
+        refine ⟨genDigits_ne_nil 16 n, ?_, ?_⟩
+        · rw [← List.map_map]
+          exact hval
+        · simpa [List.length_map, Nat.add_comm] using hdrop
+      · have hbbin : (binVal b).isSome = false := by
+          have h1 : (binVal b).isNone = true := by
+            simpa [elideSafe, h] using hb
+          cases h2 : binVal b with
+          | none => rfl
+          | some v => simp [h2] at h1
+        have hdmem : ∀ d ∈ genDigits 2 n, d < 2 :=
+          genDigits_lt 2 n (by decide)
+        have htake : ((genDigits 2 n).map
+            (fun d => 48 + UInt8.ofNat d) ++ b :: bs').takeWhile
+            (fun x => (binVal x).isSome) =
+            (genDigits 2 n).map (fun d => 48 + UInt8.ofNat d) := by
+          rw [takeWhile_append_all (fun x => (binVal x).isSome) _ _
+            (by
+              intro b hb
+              simp only [List.mem_map] at hb
+              obtain ⟨d, hdmem2, rfl⟩ := hb
+              have hbin : binVal (48 + UInt8.ofNat d) = some d := by
+                have hcases : d = 0 ∨ d = 1 := by
+                  have := hdmem d hdmem2
+                  omega
+                rcases hcases with rfl | rfl <;> decide
+              rw [hbin]
+              rfl)]
+          have h32 : (binVal b).isSome = false := hbbin
+          simp [h32]
+        have hval : digitsValue 2
+            (((genDigits 2 n).map (fun d => 48 + UInt8.ofNat d)).map
+              (fun x => (binVal x).getD 0)) = n := by
+          have hmap : ((genDigits 2 n).map
+              (fun d => 48 + UInt8.ofNat d)).map
+              (fun x => (binVal x).getD 0) = genDigits 2 n := by
+            rw [List.map_map]
+            apply map_id_of_forall
+            intro d hdmem2
+            show (binVal (48 + UInt8.ofNat d)).getD 0 = d
+            have hbin : binVal (48 + UInt8.ofNat d) = some d := by
+              have hcases : d = 0 ∨ d = 1 := by
+                have := hdmem d hdmem2
+                omega
+              rcases hcases with rfl | rfl <;> decide
+            rw [hbin]
+            rfl
+          rw [hmap]
+          exact genDigits_value 2 n (by decide)
+        have hdigit0 : isDigitB (48 : UInt8) = true := by decide
+        have hb : (((98 : UInt8) ::
+            ((genDigits 2 n).map (fun d => 48 + UInt8.ofNat d) ++
+              b :: bs')).take 1 == [98]) = true := by
+          simp
+        have hvb : variantBytes (.num n) s1 = binBytes n := by
+          simp [variantBytes, h]
+        rw [hvb]
+        have hdrop : ((98 : UInt8) :: ((genDigits 2 n).map
+              (fun d => 48 + UInt8.ofNat d) ++ b :: bs')).drop
+            (((genDigits 2 n).map (fun d => 48 + UInt8.ofNat d)).length + 1) =
+            b :: bs' := by
+          simp only [List.drop]
+          exact drop_append_length_left _ _
+        simp [binBytes, scanToken, isAlphaB, hdigit0, hb, htake, hval,
+          hdrop]
+        refine ⟨genDigits_ne_nil 2 n, ?_, ?_⟩
+        · rw [← List.map_map]
+          exact hval
+        · simpa [List.length_map, Nat.add_comm] using hdrop
+  | _ =>
+      cases bs' <;>
+        simp only [variantBytes, tokenBytes, List.cons_append] <;>
+        simp_all [scanToken, elideSafe, isAlphaB, isDigitB] <;>
+        split <;> simp_all
+
+
+theorem lexListF_sep_skip (f : Nat) (bs : List UInt8)
+    (w1 c w2 : List UInt8)
+    (hw1 : ∀ b ∈ w1, isWs b = true) (hw2 : ∀ b ∈ w2, isWs b = true)
+    (hc : c = [] ∨ c = [47, 47, 120, 10] ∨ c = [47, 42, 120, 42, 47])
+    (hf : w1.length + w2.length + (if c = [] then 0 else 3) ≤ f) :
+    lexListF f (w1 ++ c ++ w2 ++ bs) =
+      lexListF (f - (w1.length + w2.length + (if c = [] then 0 else 3))) bs := by
+  rcases hc with rfl | rfl | rfl
+  · simp at hf ⊢
+    rw [lexListF_ws_skip w1 f (w2 ++ bs) hw1 (by omega),
+      lexListF_ws_skip w2 (f - w1.length) bs hw2 (by omega)]
+    congr 1
+    omega
+  · simp at hf
+    have hne : ¬ ([47, 47, 120, 10] : List UInt8) = [] := by decide
+    simp only [List.append_assoc, List.cons_append, List.nil_append, hne,
+      if_false]
+    rw [lexListF_ws_skip w1 f (47 :: 47 :: 120 :: 10 :: (w2 ++ bs)) hw1 (by omega)]
+    rw [show f - w1.length = (f - w1.length - 3) + 3 from by omega]
+    rw [lexListF_lineComment]
+    rw [lexListF_ws_skip w2 (f - w1.length - 3) bs hw2 (by omega)]
+    congr 1
+    omega
+  · simp at hf
+    have hne : ¬ ([47, 42, 120, 42, 47] : List UInt8) = [] := by decide
+    simp only [List.append_assoc, List.cons_append, List.nil_append, hne,
+      if_false]
+    rw [lexListF_ws_skip w1 f (47 :: 42 :: 120 :: 42 :: 47 :: (w2 ++ bs)) hw1 (by omega)]
+    rw [show f - w1.length = (f - w1.length - 3) + 3 from by omega]
+    rw [lexListF_blockComment]
+    rw [lexListF_ws_skip w2 (f - w1.length - 3) bs hw2 (by omega)]
+    congr 1
+    omega
+
+theorem lexListF_cons47_scan {f : Nat} {bs : List UInt8} {t : Token}
+    (hhead : ∀ r, bs ≠ 47 :: r) (hhead2 : ∀ r, bs ≠ 42 :: r)
+    (hscan : scanToken (47 :: bs) = some (t, bs)) :
+    lexListF (f + 1) (47 :: bs) = (t :: ·) <$> lexListF f bs := by
+  have hws47 : isWs (47 : UInt8) = false := by decide
+  cases bs with
+  | nil => simp [lexListF, hscan, hws47]
+  | cons b bs' =>
+      have hb47 : b ≠ 47 := fun h => hhead bs' (by rw [h])
+      have hb42 : b ≠ 42 := fun h => hhead2 bs' (by rw [h])
+      simp [lexListF, hscan, hws47, hb47, hb42]
+
+theorem variantBytes_eq_cons47_slash (t : Token) (hv : validToken t = true)
+    (seed : Nat) {b : UInt8} {bs : List UInt8}
+    (h : variantBytes t seed = b :: bs) (h47 : b = 47) : t = Token.slash := by
+  cases t with
+  | ident s =>
+      have hv1 := hv
+      simp only [validToken, Bool.and_eq_true, Bool.not_eq_true,
+        List.isEmpty_iff] at hv1
+      have hall : ∀ c ∈ s.toList, isWordB (UInt8.ofNat c.toNat) = true :=
+        fun c hc => List.all_eq_true.mp hv1.1.1.2 c hc
+      have hne : s.toList ≠ [] := by
+        intro hcon
+        have h1 := hv1.1.1.1
+        rw [hcon] at h1
+        exact absurd h1 (by decide)
+      obtain ⟨c, cs, hs⟩ := List.exists_cons_of_ne_nil hne
+      have hb_eq : b = UInt8.ofNat c.toNat := by
+        simp [variantBytes, tokenBytes, hs] at h
+        exact h.1.symm
+      have hword := hall c (by rw [hs]; simp)
+      rw [← hb_eq, h47] at hword
+      exact absurd hword (by decide)
+  | num n =>
+      rcases (show seed % 3 = 0 ∨ seed % 3 = 1 ∨ seed % 3 = 2 by omega)
+        with hh | hh | hh
+      · obtain ⟨d0, ds, hd⟩ : ∃ d0 ds, genDigits 10 n = d0 :: ds := by
+          cases hg : genDigits 10 n with
+          | nil => exact absurd hg (genDigits_ne_nil 10 n)
+          | cons d ds => exact ⟨d, ds, rfl⟩
+        have hd0 : d0 < 10 := genDigits_lt 10 n (by decide) d0 (by rw [hd]; simp)
+        have hb_eq : b = 48 + UInt8.ofNat d0 := by
+          simp [variantBytes, hh, tokenBytes, hd] at h
+          exact h.1.symm
+        rw [h47] at hb_eq
+        have hbyte : ((48 : UInt8) + UInt8.ofNat d0).toNat = 48 + d0 := by
+          simp [UInt8.toNat_add, UInt8.toNat_ofNat]
+          omega
+        have h2 : (47 : UInt8).toNat = ((48 : UInt8) + UInt8.ofNat d0).toNat := by
+          rw [hb_eq]
+        rw [hbyte] at h2
+        simp at h2
+        omega
+      · simp [variantBytes, hh, hexBytes] at h
+        obtain ⟨rfl, -⟩ := h
+        simp at h47
+      · simp [variantBytes, hh, binBytes] at h
+        obtain ⟨rfl, -⟩ := h
+        simp at h47
+  | slash => rfl
+  | _ =>
+      all_goals simp [variantBytes, tokenBytes] at h
+      all_goals (
+        obtain ⟨rfl, -⟩ := h
+        simp at h47)
+
 theorem lex_joinBytes_aux : ∀ (ts : List Token) (seed f : Nat),
     (∀ t ∈ ts, validToken t = true) → (joinBytes ts seed).length ≤ f →
     lexListF f (joinBytes ts seed) = some ts := by
@@ -878,83 +1378,262 @@ theorem lex_joinBytes_aux : ∀ (ts : List Token) (seed f : Nat),
           have hv2 : ∀ t ∈ t2 :: rest, validToken t = true :=
             fun t ht => hv t (List.mem_cons_of_mem t1 ht)
           have hform : joinBytes (t1 :: t2 :: rest) seed =
-              variantBytes t1 seed ++ 32 :: ((if seed % 7 == 0 then ([9] : List UInt8) else []) ++ joinBytes (t2 :: rest) (seed + 1)) := by
-            show variantBytes t1 seed ++ sepBytes t1 t2 seed (seed + 1) seed ++
-                joinBytes (t2 :: rest) (seed + 1) = _
-            simp only [sepBytes, List.cons_append, List.append_assoc,
-              List.nil_append]
-          have htablen : (if seed % 7 == 0 then ([9] : List UInt8) else []).length ≤ 1 := by
-            by_cases hc : seed % 7 == 0 <;> simp [hc]
-          have hscan0 := scanToken_variantBytes_space t1 seed hv1 ((if seed % 7 == 0 then ([9] : List UInt8) else []) ++ joinBytes (t2 :: rest) (seed + 1))
+              variantBytes t1 seed ++ sepBytes t1 t2 seed (seed + 1) seed ++
+                joinBytes (t2 :: rest) (seed + 1) := by
+            simp [joinBytes]
           obtain ⟨b0, rest1, hL⟩ := variantBytes_ne_nil t1 hv1 seed
           have hws : isWs b0 = false :=
             variantBytes_head_not_ws t1 hv1 seed b0 rest1 hL
-          rw [hL] at hscan0
-          have hscan' : scanToken (b0 :: (rest1 ++ 32 :: ((if seed % 7 == 0 then ([9] : List UInt8) else []) ++ joinBytes (t2 :: rest) (seed + 1)))) =
-              some (t1, 32 :: ((if seed % 7 == 0 then ([9] : List UInt8) else []) ++ joinBytes (t2 :: rest) (seed + 1))) := hscan0
+          have hlenV1 : 1 ≤ (variantBytes t1 seed).length := by
+            rw [hL]
+            simp
+          have hhead : ∃ b bs', (sepBytes t1 t2 seed (seed + 1) seed ++
+                joinBytes (t2 :: rest) (seed + 1)) = b :: bs' ∧
+              elideSafe t1 seed b = true := by
+            obtain ⟨b2, bs2, hb2⟩ := variantBytes_ne_nil t2 (hv2 t2 (by simp)) (seed + 1)
+            obtain ⟨y, ys, hy⟩ : ∃ y ys, (sepBytes t1 t2 seed (seed + 1) seed ++
+                joinBytes (t2 :: rest) (seed + 1)) = y :: ys := by
+              apply List.exists_cons_of_ne_nil
+              intro hnil
+              cases rest with
+              | nil =>
+                  simp [joinBytes, hb2] at hnil
+              | cons t3 rest2 =>
+                  simp [joinBytes, hb2] at hnil
+            refine ⟨y, ys, hy, ?_⟩
+            by_cases hSpace : elideOk t1 t2 seed (seed + 1) &&
+                !(t1 == .slash && seed % 5 == 0) <;>
+            by_cases hCom : seed % 5 == 0 <;>
+            by_cases hWs : seed % 7 == 0 <;>
+            by_cases hc2 : seed % 2 == 0 <;>
+            cases rest <;>
+            simp only [sepBytes, hSpace, ite_true, ite_false, reduceCtorEq] at hy <;>
+            simp only [joinBytes, hb2, hCom, hWs, hc2, ite_true, ite_false,
+              reduceCtorEq, List.cons_append, List.nil_append,
+              List.append_assoc] at hy <;>
+            (try simp only [List.cons.injEq] at hy) <;>
+            obtain ⟨rfl, -⟩ := hy <;>
+            by_cases hEl : elideOk t1 t2 seed (seed + 1) = true <;>
+            cases t1 <;> simp only [elideSafe] <;> (try split) <;>
+              (try split) <;> (try decide) <;>
+                (try simp_all [elideOk, hb2, elideSafe, isWordB])
+          have hscan : scanToken (variantBytes t1 seed ++
+              (sepBytes t1 t2 seed (seed + 1) seed ++
+                joinBytes (t2 :: rest) (seed + 1))) =
+              some (t1, sepBytes t1 t2 seed (seed + 1) seed ++
+                joinBytes (t2 :: rest) (seed + 1)) :=
+            scanToken_prefix_variant t1 seed hv1 _ hhead
+          rw [hL] at hscan
+          have hscan' : scanToken (b0 :: (rest1 ++
+                (sepBytes t1 t2 seed (seed + 1) seed ++
+                  joinBytes (t2 :: rest) (seed + 1)))) =
+              some (t1, sepBytes t1 t2 seed (seed + 1) seed ++
+                joinBytes (t2 :: rest) (seed + 1)) := hscan
           cases f with
           | zero =>
               rw [hform, hL] at hf
               simp at hf
           | succ F =>
               rw [hform, hL] at hf
-              have hF1 : 1 ≤ F := by
-                simp only [List.length_cons, List.length_append] at hf
-                omega
-              have hjoinlen : (joinBytes (t2 :: rest) (seed + 1)).length ≤
-                  F - 1 - (if seed % 7 == 0 then ([9] : List UInt8) else []).length := by
-                simp only [List.length_cons, List.length_append] at hf ⊢
-                omega
-              have hrest : lexListF F (32 :: ((if seed % 7 == 0 then ([9] : List UInt8) else []) ++ joinBytes (t2 :: rest) (seed + 1))) =
-                  lexListF (F - 1 - (if seed % 7 == 0 then ([9] : List UInt8) else []).length)
-                    (joinBytes (t2 :: rest) (seed + 1)) := by
-                have hw1 : ∀ b ∈ ([32] : List UInt8), isWs b = true := by
-                  intro b hb
-                  simp only [List.mem_singleton] at hb
-                  subst hb
+              have hlenRest1 : rest1.length + 1 =
+                  (variantBytes t1 seed).length := by
+                rw [hL]
+                simp
+              have hw1 : ∀ b ∈ (if elideOk t1 t2 seed (seed + 1) &&
+                    !(t1 == .slash && seed % 5 == 0) then [] else [32]),
+                  isWs b = true := by
+                intro b hb
+                by_cases hSpace : (elideOk t1 t2 seed (seed + 1) &&
+                    !(t1 == .slash && seed % 5 == 0)) = true
+                · rw [ite_eq_left hSpace] at hb
+                  simp at hb
+                · rw [ite_eq_right hSpace] at hb
+                  have hb32 : b = 32 := by simpa using hb
+                  subst hb32
                   decide
-                have hlen1 : ([32] : List UInt8).length ≤ F := by
-                  simp only [List.length_singleton]
-                  omega
-                have step1 : lexListF F (32 :: ((if seed % 7 == 0 then ([9] : List UInt8) else []) ++ joinBytes (t2 :: rest) (seed + 1))) =
-                    lexListF (F - 1) ((if seed % 7 == 0 then ([9] : List UInt8) else []) ++ joinBytes (t2 :: rest) (seed + 1)) := by
-                  have e1 := lexListF_ws_skip [32] F ((if seed % 7 == 0 then ([9] : List UInt8) else []) ++ joinBytes (t2 :: rest) (seed + 1)) hw1 hlen1
-                  simpa using e1
-                have hwtab : ∀ b ∈ (if seed % 7 == 0 then ([9] : List UInt8) else []), isWs b = true := by
-                  intro b hb
-                  by_cases hc : seed % 7 == 0
-                  · simp only [hc, ite_true, List.mem_singleton] at hb
-                    subst hb
+              have hw2 : ∀ b ∈ (if seed % 7 == 0 then
+                    (if seed % 2 == 0 then [13, 10] else [9]) else []),
+                  isWs b = true := by
+                intro b hb
+                by_cases hWs : (seed % 7 == 0) = true
+                · rw [ite_eq_left hWs] at hb
+                  by_cases hc2 : (seed % 2 == 0) = true
+                  · rw [ite_eq_left hc2] at hb
+                    have hb1310 : b = 13 ∨ b = 10 := by simpa using hb
+                    rcases hb1310 with rfl | rfl <;> decide
+                  · rw [ite_eq_right hc2] at hb
+                    have hb9 : b = 9 := by simpa using hb
+                    subst hb9
                     decide
-                  · simp [hc] at hb
-                have hstep2 : lexListF (F - 1) ((if seed % 7 == 0 then ([9] : List UInt8) else []) ++ joinBytes (t2 :: rest) (seed + 1)) =
-                    lexListF (F - 1 - (if seed % 7 == 0 then ([9] : List UInt8) else []).length)
-                      (joinBytes (t2 :: rest) (seed + 1)) := by
-                  have hlen2 : (if seed % 7 == 0 then ([9] : List UInt8) else []).length ≤ F - 1 := by
-                    simp only [List.length_cons, List.length_append] at hf
-                    omega
-                  exact lexListF_ws_skip _ (F - 1)
-                    (joinBytes (t2 :: rest) (seed + 1)) hwtab hlen2
-                rw [step1, hstep2]
-              have hih := ih (seed + 1) (F - 1 - (if seed % 7 == 0 then ([9] : List UInt8) else []).length) hv2 hjoinlen
-              show lexListF (F + 1)
-                  (joinBytes (t1 :: t2 :: rest) seed) = some (t1 :: t2 :: rest)
-              rw [hform, hL]
-              show lexListF (F + 1) (b0 :: (rest1 ++ 32 :: ((if seed % 7 == 0 then ([9] : List UInt8) else []) ++ joinBytes (t2 :: rest) (seed + 1)))) =
+                · rw [ite_eq_right hWs] at hb
+                  simp at hb
+              have hcForm : (if seed % 5 == 0 then
+                    (if seed % 2 == 0 then ([47, 42, 120, 42, 47] : List UInt8)
+                     else ([47, 47, 120, 10] : List UInt8)) else []) = ([] : List UInt8) ∨
+                  (if seed % 5 == 0 then
+                    (if seed % 2 == 0 then ([47, 42, 120, 42, 47] : List UInt8)
+                     else ([47, 47, 120, 10] : List UInt8)) else []) = ([47, 47, 120, 10] : List UInt8) ∨
+                  (if seed % 5 == 0 then
+                    (if seed % 2 == 0 then ([47, 42, 120, 42, 47] : List UInt8)
+                     else ([47, 47, 120, 10] : List UInt8)) else []) =
+                    ([47, 42, 120, 42, 47] : List UInt8) := by
+                by_cases h5 : seed % 5 == 0 <;>
+                by_cases hc2 : seed % 2 == 0 <;> simp [h5, hc2]
+              have hfSep : (if elideOk t1 t2 seed (seed + 1) &&
+                    !(t1 == .slash && seed % 5 == 0) then ([] : List UInt8) else ([32] : List UInt8)).length +
+                  (if seed % 7 == 0 then
+                    (if seed % 2 == 0 then ([13, 10] : List UInt8) else ([9] : List UInt8)) else []).length +
+                  (if (if seed % 5 == 0 then
+                    (if seed % 2 == 0 then ([47, 42, 120, 42, 47] : List UInt8)
+                     else ([47, 47, 120, 10] : List UInt8)) else []) = [] then 0 else 3) ≤
+                  F := by
+                by_cases h5 : seed % 5 == 0 <;>
+                by_cases hc2 : seed % 2 == 0 <;>
+                by_cases hSpace : elideOk t1 t2 seed (seed + 1) &&
+                    !(t1 == .slash && seed % 5 == 0) <;>
+                by_cases hWs : seed % 7 == 0 <;>
+                simp [sepBytes, hSpace, h5, hc2, hWs] at hf ⊢ <;> omega
+              have hjoinlen : (joinBytes (t2 :: rest) (seed + 1)).length ≤
+                  F - ((if elideOk t1 t2 seed (seed + 1) &&
+                    !(t1 == .slash && seed % 5 == 0) then ([] : List UInt8) else ([32] : List UInt8)).length +
+                  (if seed % 7 == 0 then
+                    (if seed % 2 == 0 then ([13, 10] : List UInt8) else ([9] : List UInt8)) else []).length +
+                  (if (if seed % 5 == 0 then
+                    (if seed % 2 == 0 then ([47, 42, 120, 42, 47] : List UInt8)
+                     else ([47, 47, 120, 10] : List UInt8)) else []) = [] then 0 else 3)) := by
+                by_cases h5 : seed % 5 == 0 <;>
+                by_cases hc2 : seed % 2 == 0 <;>
+                by_cases hSpace : elideOk t1 t2 seed (seed + 1) &&
+                    !(t1 == .slash && seed % 5 == 0) <;>
+                by_cases hWs : seed % 7 == 0 <;>
+                simp [sepBytes, hSpace, h5, hc2, hWs] at hf ⊢ <;> omega
+              have hskip : lexListF F (sepBytes t1 t2 seed (seed + 1) seed ++
+                    joinBytes (t2 :: rest) (seed + 1)) =
+                  lexListF (F - ((if elideOk t1 t2 seed (seed + 1) &&
+                      !(t1 == .slash && seed % 5 == 0) then ([] : List UInt8) else ([32] : List UInt8)).length +
+                    (if seed % 7 == 0 then
+                      (if seed % 2 == 0 then ([13, 10] : List UInt8) else ([9] : List UInt8)) else []).length +
+                    (if (if seed % 5 == 0 then
+                      (if seed % 2 == 0 then ([47, 42, 120, 42, 47] : List UInt8)
+                       else ([47, 47, 120, 10] : List UInt8)) else []) = [] then 0 else 3)))
+                    (joinBytes (t2 :: rest) (seed + 1)) := by
+                have hsepForm : sepBytes t1 t2 seed (seed + 1) seed =
+                    (if elideOk t1 t2 seed (seed + 1) &&
+                      !(t1 == .slash && seed % 5 == 0) then ([] : List UInt8) else ([32] : List UInt8)) ++
+                    ((if seed % 5 == 0 then
+                      (if seed % 2 == 0 then ([47, 42, 120, 42, 47] : List UInt8)
+                       else ([47, 47, 120, 10] : List UInt8)) else []) ++
+                    (if seed % 7 == 0 then
+                      (if seed % 2 == 0 then ([13, 10] : List UInt8) else ([9] : List UInt8)) else [])) := by
+                  simp [sepBytes, List.append_assoc]
+                rw [hsepForm]
+                simp only [← List.append_assoc] at ⊢
+                exact lexListF_sep_skip F _ _ _ _ hw1 hw2 hcForm hfSep
+              have hih := ih (seed + 1)
+                (F - ((if elideOk t1 t2 seed (seed + 1) &&
+                  !(t1 == .slash && seed % 5 == 0) then ([] : List UInt8) else ([32] : List UInt8)).length +
+                (if seed % 7 == 0 then
+                  (if seed % 2 == 0 then ([13, 10] : List UInt8) else ([9] : List UInt8)) else []).length +
+                (if (if seed % 5 == 0 then
+                  (if seed % 2 == 0 then ([47, 42, 120, 42, 47] : List UInt8)
+                   else ([47, 47, 120, 10] : List UInt8)) else []) = [] then 0 else 3)))
+                hv2 hjoinlen
+              rw [hform, hL] at ⊢
+              rw [List.append_assoc]
+              show lexListF (F + 1) (b0 :: (rest1 ++
+                  (sepBytes t1 t2 seed (seed + 1) seed ++
+                    joinBytes (t2 :: rest) (seed + 1)))) =
                 some (t1 :: t2 :: rest)
               by_cases hb47 : (b0 == 47) = true
               · have hrest1 : rest1 = [] :=
                   variantBytes_head47_rest_nil t1 hv1 seed b0 rest1 hL hb47
                 subst hrest1
-                simp only [lexListF, hws, hb47, ite_true, ite_false,
-                  Bool.false_eq_true, List.nil_append, List.cons_append]
-                have hscan'' : scanToken (b0 :: 32 :: ((if seed % 7 == 0 then ([9] : List UInt8) else []) ++ joinBytes (t2 :: rest) (seed + 1))) =
-                    some (t1, 32 :: ((if seed % 7 == 0 then ([9] : List UInt8) else []) ++ joinBytes (t2 :: rest) (seed + 1))) := hscan'
-                rw [hscan'']
-                show (t1 :: ·) <$> lexListF F (32 :: ((if seed % 7 == 0 then ([9] : List UInt8) else []) ++ joinBytes (t2 :: rest) (seed + 1))) =
-                  some (t1 :: t2 :: rest)
-                rw [hrest, hih]
-                rfl
+                have hb47' : b0 = 47 := beq_iff_eq.mp hb47
+                subst hb47'
+                cases t1 with
+                | slash =>
+                    simp only [List.nil_append] at ⊢
+                    obtain ⟨b2, bs2, hb2v⟩ :=
+                      variantBytes_ne_nil t2 (hv2 t2 (by simp)) (seed + 1)
+                    obtain ⟨b, bs', hbform, -⟩ := hhead
+                    have hbne : b ≠ 47 ∧ b ≠ 42 := by
+                      by_cases hSpace : elideOk Token.slash t2 seed (seed + 1) &&
+                          !(Token.slash == Token.slash && seed % 5 == 0)
+                      · have hEl : elideOk Token.slash t2 seed (seed + 1) = true := by
+                          have h := hSpace
+                          simp only [Bool.and_eq_true] at h
+                          exact h.1
+                        have hComF : ¬(seed % 5 == 0) = true := by
+                          intro h5
+                          have h := hSpace
+                          simp only [Bool.and_eq_true] at h
+                          simp [h5] at h
+                        by_cases hWs : seed % 7 == 0
+                        · by_cases hc2 : seed % 2 == 0 <;>
+                          cases rest <;>
+                          simp only [sepBytes, hSpace, hWs, hc2,
+                            ite_true, ite_false, reduceCtorEq, List.cons_append,
+                            List.nil_append, List.append_assoc] at hbform <;>
+                          simp only [hComF, ite_true, ite_false, reduceCtorEq,
+                            Bool.false_eq_true, List.cons_append, List.nil_append,
+                            List.append_assoc] at hbform <;>
+                          simp only [joinBytes, hb2v, hComF, hWs, hc2, ite_true,
+                            ite_false, reduceCtorEq, List.cons_append,
+                            List.nil_append, List.append_assoc] at hbform <;>
+                          (try simp only [List.cons.injEq] at hbform) <;>
+                          obtain ⟨rfl, -⟩ := hbform <;>
+                          decide
+                        · have hEl2 : (!(b2 == 47) && !(b2 == 42)) = true := by
+                            simpa [elideOk, hb2v] using hEl
+                          have e1 : b2 ≠ 47 := by
+                            have h := hEl2
+                            simp only [Bool.and_eq_true] at h
+                            simpa using h.1
+                          have e2 : b2 ≠ 42 := by
+                            have h := hEl2
+                            simp only [Bool.and_eq_true] at h
+                            simpa using h.2
+                          cases rest <;>
+                          simp only [sepBytes, hSpace, hWs, ite_true,
+                            ite_false, reduceCtorEq, List.cons_append,
+                            List.nil_append, List.append_assoc] at hbform <;>
+                          simp only [hComF, ite_true, ite_false, reduceCtorEq,
+                            Bool.false_eq_true, List.cons_append, List.nil_append,
+                            List.append_assoc] at hbform <;>
+                          simp only [joinBytes, hb2v, hComF, hWs, ite_true,
+                            ite_false, reduceCtorEq, List.cons_append,
+                            List.nil_append, List.append_assoc] at hbform <;>
+                          (try simp only [List.cons.injEq] at hbform) <;>
+                          obtain ⟨rfl, -⟩ := hbform <;>
+                          exact ⟨e1, e2⟩
+                      · cases rest <;>
+                        simp only [sepBytes, hSpace, ite_true, ite_false,
+                          reduceCtorEq, List.cons_append, List.nil_append,
+                          List.append_assoc] at hbform <;>
+                        simp only [joinBytes, hb2v, ite_true, ite_false,
+                          reduceCtorEq, List.cons_append, List.nil_append,
+                          List.append_assoc] at hbform <;>
+                        (try simp only [List.cons.injEq] at hbform) <;>
+                        obtain ⟨rfl, -⟩ := hbform <;>
+                        decide
+                    have h47ne : ∀ r, (sepBytes Token.slash t2 seed (seed + 1) seed ++
+                        joinBytes (t2 :: rest) (seed + 1)) ≠ 47 :: r := by
+                      intro r hr
+                      rw [hbform] at hr
+                      simp only [List.cons.injEq] at hr
+                      exact hbne.1 hr.1
+                    have h42ne : ∀ r, (sepBytes Token.slash t2 seed (seed + 1) seed ++
+                        joinBytes (t2 :: rest) (seed + 1)) ≠ 42 :: r := by
+                      intro r hr
+                      rw [hbform] at hr
+                      simp only [List.cons.injEq] at hr
+                      exact hbne.2 hr.1
+                    rw [lexListF_cons47_scan h47ne h42ne hscan', hskip, hih]
+                    rfl
+                | _ =>
+                    all_goals (
+                      have ht := variantBytes_eq_cons47_slash _ hv1 seed hL rfl
+                      simp at ht)
               · have hb47f : (b0 == 47) = false := by
                   cases hbv : (b0 == 47) with
                   | false => rfl
@@ -963,9 +1642,8 @@ theorem lex_joinBytes_aux : ∀ (ts : List Token) (seed f : Nat),
                   Bool.false_eq_true, List.cons_append]
                 rw [hscan']
                 dsimp only
-                rw [hrest, hih]
+                rw [hskip, hih]
                 rfl
-
 theorem lex_renderTokensJoin (ts : List Token) (seed : Nat)
     (hv : ∀ t ∈ ts, validToken t = true) :
     lex (ofBytesList (joinBytes ts seed)) = some ts := by
@@ -1482,6 +2160,14 @@ theorem toksParen_ne_rparen (e : SurfExpr) (seed : Nat) (r : List Token) :
     simp [toksParen, extraParen, extraCloseParen, hc] at h
     exact toksCore_ne_rparen e seed r h
 
+theorem toksCore_length_pos (e : SurfExpr) (seed : Nat) :
+    1 ≤ (toksCore e seed).length := by
+  cases e with
+  | lit ty n =>
+      by_cases h : (ty == .i32) = true <;> simp [toksCore, h]
+  | unop op a => cases op <;> simp [toksCore]
+  | _ => simp [toksCore]
+
 theorem toksParen_append_ne_rparen (e : SurfExpr) (seed : Nat)
     (r r' : List Token) :
     toksParen e seed ++ r ≠ .rparen :: r' := by
@@ -1495,6 +2181,20 @@ theorem toksParen_append_ne_rparen (e : SurfExpr) (seed : Nat)
       injection h with h1
       subst h1
       exact toksParen_ne_rparen e seed tl (by rw [ht])
+
+theorem toksCore_append_ne_rparen (e : SurfExpr) (seed : Nat)
+    (r r' : List Token) :
+    toksCore e seed ++ r ≠ .rparen :: r' := by
+  intro h
+  have hpos := toksCore_length_pos e seed
+  cases ht : toksCore e seed with
+  | nil => simp [ht] at hpos
+  | cons tok tl =>
+      rw [ht] at h
+      simp only [List.cons_append] at h
+      injection h with h1 _
+      subst h1
+      exact toksCore_ne_rparen e seed tl ht
 
 theorem renderIdentOk_ne_size_of {s : String}
     (h : renderIdentOk s = true) : s ≠ "size_of" := by
@@ -1708,27 +2408,27 @@ theorem parse_all : ∀ (f : Nat) (e : SurfExpr),
                 cases F' with
                 | zero => omega
                 | succ F'' =>
-                    have hlenA : 1 ≤ (toksParen a (seed + 1)).length :=
-                      toksParen_length_pos a (seed + 1)
-                    have hlenB : 1 ≤ (toksParen b (seed + 2)).length :=
-                      toksParen_length_pos b (seed + 2)
+                    have hlenA : 1 ≤ (toksCore a (seed + 1)).length :=
+                      toksCore_length_pos a (seed + 1)
+                    have hlenB : 1 ≤ (toksCore b (seed + 2)).length :=
+                      toksCore_length_pos b (seed + 2)
                     have hlenOp : 1 ≤ (opTokS op).length :=
                       opTokS_length_pos op
                     have hlenCore : (toksCore (.binop op a b) seed).length =
-                        (toksParen a (seed + 1)).length +
+                        (toksCore a (seed + 1)).length +
                           (opTokS op).length +
-                          (toksParen b (seed + 2)).length + 2 := by
+                          (toksCore b (seed + 2)).length + 2 := by
                       simp only [toksCore, List.length_cons,
                         List.length_append, List.length_nil]
                     have hform : toksCore (.binop op a b) seed ++ rest =
-                        .lparen :: (toksParen a (seed + 1) ++
-                          opTokS op ++ toksParen b (seed + 2) ++
+                        .lparen :: (toksCore a (seed + 1) ++
+                          opTokS op ++ toksCore b (seed + 2) ++
                           .rparen :: rest) := by
                       simp [toksCore, List.append_assoc]
-                    obtain ⟨_, _, _, _, _, ihPAp, _, _⟩ :=
+                    obtain ⟨_, ihPAc, _, _, _, _, _, _⟩ :=
                       ih (F'' + 1) (by omega) a
-                    have hPA := ihPAp (seed + 1)
-                      (opTokS op ++ (toksParen b (seed + 2) ++
+                    have hPA := ihPAc (seed + 1)
+                      (opTokS op ++ (toksCore b (seed + 2) ++
                         .rparen :: rest)) hoka
                       (by intro s r h; cases op <;> simp [opTokS] at h)
                       (by intro r h; cases op <;> simp [opTokS] at h)
@@ -1740,35 +2440,33 @@ theorem parse_all : ∀ (f : Nat) (e : SurfExpr),
                         omega)
                     obtain ⟨prec, r', hbo, hr'⟩ :=
                       binopOfTok_opTokS op
-                        (toksParen b (seed + 2) ++ .rparen :: rest)
+                        (toksCore b (seed + 2) ++ .rparen :: rest)
                         (by
                           intro r h
-                          have hpos := toksParen_length_pos b (seed + 2)
-                          cases ht : toksParen b (seed + 2) with
+                          have hpos := toksCore_length_pos b (seed + 2)
+                          cases ht : toksCore b (seed + 2) with
                           | nil => simp [ht] at hpos
                           | cons tok tl =>
                               rw [ht] at h
                               simp only [List.cons_append] at h
                               injection h with h1
                               subst h1
-                              exact toksParen_ne_lt b (seed + 2) tl
-                                (by rw [ht]))
+                              exact toksCore_head_ne_lt b (seed + 2) tl ht)
                         (by
                           intro r h
-                          have hpos := toksParen_length_pos b (seed + 2)
-                          cases ht : toksParen b (seed + 2) with
+                          have hpos := toksCore_length_pos b (seed + 2)
+                          cases ht : toksCore b (seed + 2) with
                           | nil => simp [ht] at hpos
                           | cons tok tl =>
                               rw [ht] at h
                               simp only [List.cons_append] at h
                               injection h with h1
                               subst h1
-                              exact toksParen_ne_gt b (seed + 2) tl
-                                (by rw [ht]))
+                              exact toksCore_head_ne_gt b (seed + 2) tl ht)
                     subst hr'
-                    obtain ⟨_, _, _, _, _, _, ihPEp, _⟩ :=
+                    obtain ⟨_, _, ihPEc, _, _, _, _, _⟩ :=
                       ih F'' (by omega) b
-                    have hPE := ihPEp (seed + 2) (.rparen :: rest)
+                    have hPE := ihPEc (seed + 2) (.rparen :: rest)
                       (prec + 1) hokb
                       (by intro s r h; cases h)
                       (by intro r h; cases h)
@@ -1786,7 +2484,7 @@ theorem parse_all : ∀ (f : Nat) (e : SurfExpr),
                         intro op2 prec2 r2 h
                         simp [binopOfTok, binopTokPrec] at h)
                     have hloop1 : parseLoopF (F'' + 1) 0 a
-                        (opTokS op ++ (toksParen b (seed + 2) ++
+                        (opTokS op ++ (toksCore b (seed + 2) ++
                           .rparen :: rest)) =
                         some (.binop op a b, .rparen :: rest) := by
                       simp [parseLoopF, hbo, hPE, hloop,
@@ -1795,7 +2493,7 @@ theorem parse_all : ∀ (f : Nat) (e : SurfExpr),
                     simp only [parsePrimaryF, parseExprF, List.append_assoc]
                     rw [hPA]
                     show (parseLoopF (F'' + 1) 0 a
-                        (opTokS op ++ (toksParen b (seed + 2) ++
+                        (opTokS op ++ (toksCore b (seed + 2) ++
                           .rparen :: rest))).bind
                         (fun x => match x.snd with
                           | .rparen :: r4 => some (x.fst, r4)
@@ -1806,20 +2504,20 @@ theorem parse_all : ∀ (f : Nat) (e : SurfExpr),
         | unop op a =>
             have hoka : exprOk a = true := by
               simpa [exprOk] using hok
-            obtain ⟨_, _, _, _, ihPPp, _, _, _⟩ := ih F (by omega) a
+            obtain ⟨ihPPc, _, _, _, _, _, _, _⟩ := ih F (by omega) a
             cases op with
             | neg =>
                 have hcore : toksCore (.unop .neg a) seed =
-                    .minus :: toksParen a (seed + 1) := by simp [toksCore]
+                    .minus :: toksCore a (seed + 1) := by simp [toksCore]
                 have hform : toksCore (.unop .neg a) seed ++ rest =
-                    .minus :: (toksParen a (seed + 1) ++ rest) := by
+                    .minus :: (toksCore a (seed + 1) ++ rest) := by
                   rw [hcore]
                   rfl
-                have hPP := ihPPp (seed + 1) rest hoka hLit hLP hLB (by
-                  have hlenA : 1 ≤ (toksParen a (seed + 1)).length :=
-                    toksParen_length_pos a (seed + 1)
+                have hPP := ihPPc (seed + 1) rest hoka hLit hLP hLB (by
+                  have hlenA : 1 ≤ (toksCore a (seed + 1)).length :=
+                    toksCore_length_pos a (seed + 1)
                   have hlenCore : (toksCore (.unop .neg a) seed).length =
-                      (toksParen a (seed + 1)).length + 1 := by
+                      (toksCore a (seed + 1)).length + 1 := by
                     rw [hcore]
                     simp
                   omega)
@@ -1827,16 +2525,16 @@ theorem parse_all : ∀ (f : Nat) (e : SurfExpr),
                 simp [parsePrimaryF, hPP]
             | lnot =>
                 have hcore : toksCore (.unop .lnot a) seed =
-                    .bang :: toksParen a (seed + 1) := by simp [toksCore]
+                    .bang :: toksCore a (seed + 1) := by simp [toksCore]
                 have hform : toksCore (.unop .lnot a) seed ++ rest =
-                    .bang :: (toksParen a (seed + 1) ++ rest) := by
+                    .bang :: (toksCore a (seed + 1) ++ rest) := by
                   rw [hcore]
                   rfl
-                have hPP := ihPPp (seed + 1) rest hoka hLit hLP hLB (by
-                  have hlenA : 1 ≤ (toksParen a (seed + 1)).length :=
-                    toksParen_length_pos a (seed + 1)
+                have hPP := ihPPc (seed + 1) rest hoka hLit hLP hLB (by
+                  have hlenA : 1 ≤ (toksCore a (seed + 1)).length :=
+                    toksCore_length_pos a (seed + 1)
                   have hlenCore : (toksCore (.unop .lnot a) seed).length =
-                      (toksParen a (seed + 1)).length + 1 := by
+                      (toksCore a (seed + 1)).length + 1 := by
                     rw [hcore]
                     simp
                   omega)
@@ -1844,16 +2542,16 @@ theorem parse_all : ∀ (f : Nat) (e : SurfExpr),
                 simp [parsePrimaryF, hPP]
             | bnot =>
                 have hcore : toksCore (.unop .bnot a) seed =
-                    .tilde :: toksParen a (seed + 1) := by simp [toksCore]
+                    .tilde :: toksCore a (seed + 1) := by simp [toksCore]
                 have hform : toksCore (.unop .bnot a) seed ++ rest =
-                    .tilde :: (toksParen a (seed + 1) ++ rest) := by
+                    .tilde :: (toksCore a (seed + 1) ++ rest) := by
                   rw [hcore]
                   rfl
-                have hPP := ihPPp (seed + 1) rest hoka hLit hLP hLB (by
-                  have hlenA : 1 ≤ (toksParen a (seed + 1)).length :=
-                    toksParen_length_pos a (seed + 1)
+                have hPP := ihPPc (seed + 1) rest hoka hLit hLP hLB (by
+                  have hlenA : 1 ≤ (toksCore a (seed + 1)).length :=
+                    toksCore_length_pos a (seed + 1)
                   have hlenCore : (toksCore (.unop .bnot a) seed).length =
-                      (toksParen a (seed + 1)).length + 1 := by
+                      (toksCore a (seed + 1)).length + 1 := by
                     rw [hcore]
                     simp
                   omega)
@@ -1871,8 +2569,8 @@ theorem parse_all : ∀ (f : Nat) (e : SurfExpr),
               Bool.eq_false_iff.mpr (fun h => hne1 (beq_iff_eq.mp h))
             have hb2 : (seg == "align_of") = false :=
               Bool.eq_false_iff.mpr (fun h => hne2 (beq_iff_eq.mp h))
-            obtain ⟨_, _, _, _, _, _, ihPEp, _⟩ := ih F (by omega) idx
-            have hPE := ihPEp (seed + 1) (.rbracket :: rest) 0 hokidx
+            obtain ⟨_, _, ihPEc, _, _, _, _, _⟩ := ih F (by omega) idx
+            have hPE := ihPEc (seed + 1) (.rbracket :: rest) 0 hokidx
               (by intro s r h; cases h)
               (by intro r h; cases h)
               (by intro r h; cases h)
@@ -1881,16 +2579,16 @@ theorem parse_all : ∀ (f : Nat) (e : SurfExpr),
                 intro op prec r h
                 simp [binopOfTok, binopTokPrec] at h)
               (by
-                have hlenI : 1 ≤ (toksParen idx (seed + 1)).length :=
-                  toksParen_length_pos idx (seed + 1)
+                have hlenI : 1 ≤ (toksCore idx (seed + 1)).length :=
+                  toksCore_length_pos idx (seed + 1)
                 have hlenCore : (toksCore (.load seg idx) seed).length =
-                    (toksParen idx (seed + 1)).length + 3 := by
+                    (toksCore idx (seed + 1)).length + 3 := by
                   simp [toksCore]
                 simp only [List.length_cons] at hb ⊢
                 omega)
             have hform : toksCore (.load seg idx) seed ++ rest =
                 .ident seg :: .lbracket ::
-                  (toksParen idx (seed + 1) ++ .rbracket :: rest) := by
+                  (toksCore idx (seed + 1) ++ .rbracket :: rest) := by
               simp [toksCore, List.append_assoc]
             rw [hform]
             simp [parsePrimaryF, hb1, hb2, hPE]
@@ -1911,8 +2609,8 @@ theorem parse_all : ∀ (f : Nat) (e : SurfExpr),
                 (r : List Token),
                 exprListOk l = true → g ≤ F →
                 (∃ r2, r = .rparen :: r2) →
-                3 * (toksParenList l sd).length + r.length + 2 + 25 ≤ g →
-                parseExprListF g (toksParenList l sd ++ r) =
+                3 * (toksCoreList l sd).length + r.length + 2 + 25 ≤ g →
+                parseExprListF g (toksCoreList l sd ++ r) =
                   some (l, r) := by
               intro l
               refine SurfExprList.rec (motive_1 := fun _ => True)
@@ -1924,7 +2622,7 @@ theorem parse_all : ∀ (f : Nat) (e : SurfExpr),
                 obtain ⟨r2, rfl⟩ := hrp
                 cases g with
                 | zero => omega
-                | succ G => simp [toksParenList, parseExprListF]
+                | succ G => simp [toksCoreList, parseExprListF]
               · intro e1 rest1 _ ihl g sd r hokL hg hrp hb
                 have hok2 : exprOk e1 = true ∧
                     exprListOk rest1 = true := by
@@ -1936,12 +2634,12 @@ theorem parse_all : ∀ (f : Nat) (e : SurfExpr),
                     cases g with
                     | zero => omega
                     | succ G =>
-                        obtain ⟨_, _, _, _, _, _, ihPEp, _⟩ :=
+                        obtain ⟨_, _, ihPEc, _, _, _, _, _⟩ :=
                           ih G (by omega) e1
-                        have hlenL : (toksParenList (.cons e1 .nil) sd).length =
-                            (toksParen e1 sd).length := by
-                          simp [toksParenList]
-                        have hPE := ihPEp sd (.rparen :: r2) 0 hoke
+                        have hlenL : (toksCoreList (.cons e1 .nil) sd).length =
+                            (toksCore e1 sd).length := by
+                          simp [toksCoreList]
+                        have hPE := ihPEc sd (.rparen :: r2) 0 hoke
                           (by intro s r h; cases h)
                           (by intro r h; cases h)
                           (by intro r h; cases h)
@@ -1952,26 +2650,26 @@ theorem parse_all : ∀ (f : Nat) (e : SurfExpr),
                           (by
                             simp only [List.length_cons] at hb ⊢
                             omega)
-                        simp [toksParenList, parseExprListF, hPE,
-                          toksParen_append_ne_rparen]
+                        simp [toksCoreList, parseExprListF, hPE,
+                          toksCore_append_ne_rparen]
                 | cons e2 rest2 =>
                     cases g with
                     | zero => omega
                     | succ G =>
-                        obtain ⟨_, _, _, _, _, _, ihPEp, _⟩ :=
+                        obtain ⟨_, _, ihPEc, _, _, _, _, _⟩ :=
                           ih G (by omega) e1
-                        have hlenE : 1 ≤ (toksParen e1 sd).length :=
-                          toksParen_length_pos e1 sd
-                        have hlenL : (toksParenList
+                        have hlenE : 1 ≤ (toksCore e1 sd).length :=
+                          toksCore_length_pos e1 sd
+                        have hlenL : (toksCoreList
                             (.cons e1 (.cons e2 rest2)) sd).length =
-                            (toksParen e1 sd).length + 1 +
-                              (toksParenList (.cons e2 rest2)
+                            (toksCore e1 sd).length + 1 +
+                              (toksCoreList (.cons e2 rest2)
                                 (sd + 1)).length := by
-                          simp only [toksParenList, List.length_append,
+                          simp only [toksCoreList, List.length_append,
                             List.length_cons]
                           omega
-                        have hPE := ihPEp sd
-                          (.comma :: (toksParenList (.cons e2 rest2)
+                        have hPE := ihPEc sd
+                          (.comma :: (toksCoreList (.cons e2 rest2)
                             (sd + 1) ++ r)) 0 hoke
                           (by intro s r h; cases h)
                           (by intro r h; cases h)
@@ -1986,22 +2684,22 @@ theorem parse_all : ∀ (f : Nat) (e : SurfExpr),
                             omega)
                         have htail := ihl G (sd + 1) r hoktail
                           (by omega) hrp (by omega)
-                        have hformL : toksParenList
+                        have hformL : toksCoreList
                             (.cons e1 (.cons e2 rest2)) sd =
-                            toksParen e1 sd ++ .comma ::
-                              toksParenList (.cons e2 rest2) (sd + 1) := by
-                          simp [toksParenList]
+                            toksCore e1 sd ++ .comma ::
+                              toksCoreList (.cons e2 rest2) (sd + 1) := by
+                          simp [toksCoreList]
                         rw [hformL]
                         simp [parseExprListF, hPE, htail,
-                          toksParen_append_ne_rparen]
+                          toksCore_append_ne_rparen]
             have hform : toksCore (.call fn args) seed ++ rest =
                 .ident fn :: .lparen ::
-                  (toksParenList args (seed + 1) ++ .rparen :: rest) := by
+                  (toksCoreList args (seed + 1) ++ .rparen :: rest) := by
               simp [toksCore, List.append_assoc]
             have hPL' := hPL args F (seed + 1) (.rparen :: rest) hokargs
               (by omega) ⟨rest, rfl⟩ (by
                 have hlenCore : (toksCore (.call fn args) seed).length =
-                    (toksParenList args (seed + 1)).length + 3 := by
+                    (toksCoreList args (seed + 1)).length + 3 := by
                   simp [toksCore]
                 simp only [List.length_cons] at hb ⊢
                 omega)
@@ -2037,15 +2735,15 @@ theorem parse_all : ∀ (f : Nat) (e : SurfExpr),
             have hok2 : surfaceTypable ty = true ∧ exprOk a = true := by
               simpa [exprOk] using hok
             obtain ⟨hty, hoka⟩ := hok2
-            obtain ⟨_, _, _, _, _, _, _, ihPEasp⟩ := ih F (by omega) a
-            have hPE := ihPEasp (seed + 1) ty (.rparen :: rest) hoka hty
+            obtain ⟨_, _, _, ihPEasc, _, _, _, _⟩ := ih F (by omega) a
+            have hPE := ihPEasc (seed + 1) ty (.rparen :: rest) hoka hty
               (by intro r h; cases h)
               (by simp [binopOfTok, binopTokPrec])
               (by
-                have hlenA : 1 ≤ (toksParen a (seed + 1)).length :=
-                  toksParen_length_pos a (seed + 1)
+                have hlenA : 1 ≤ (toksCore a (seed + 1)).length :=
+                  toksCore_length_pos a (seed + 1)
                 have hlenCore : (toksCore (.cast ty a) seed).length =
-                    (toksParen a (seed + 1)).length +
+                    (toksCore a (seed + 1)).length +
                       (toksOfTy ty).length + 3 := by
                   simp only [toksCore, List.length_cons,
                     List.length_append, List.length_nil]
@@ -2053,7 +2751,7 @@ theorem parse_all : ∀ (f : Nat) (e : SurfExpr),
                 simp only [List.length_cons, List.length_append] at hb ⊢
                 omega)
             have hform : toksCore (.cast ty a) seed ++ rest =
-                .lparen :: (toksParen a (seed + 1) ++
+                .lparen :: (toksCore a (seed + 1) ++
                   .ident "as" :: (toksOfTy ty ++ .rparen :: rest)) := by
               simp [toksCore, List.append_assoc]
             rw [hform]
@@ -2529,7 +3227,7 @@ theorem validToken_toksParen (e : SurfExpr) :
       ∀ t ∈ toksParen e seed, validToken t = true := by
   refine SurfExpr.rec (motive_2 := fun l => ∀ (seed : Nat),
     exprListOk l = true →
-    ∀ t ∈ toksParenList l seed, validToken t = true)
+    ∀ t ∈ toksCoreList l seed, validToken t = true)
     ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ e
   · intro ty n seed _ t ht
     have ht2 : t ∈ extraParen seed ∨ t ∈ toksCore (.lit ty n) seed ∨
@@ -2597,12 +3295,12 @@ theorem validToken_toksParen (e : SurfExpr) :
         or_false, or_assoc] at ht
       rcases ht with rfl | ht | ht | ht | rfl
       · rfl
-      · exact iha (seed + 1) hoka t ht
+      · exact iha (seed + 1) hoka t (by simp only [toksParen, List.mem_append, or_assoc]; exact Or.inr (Or.inl ht))
       · cases op <;>
           simp only [opTokS, List.mem_cons, List.mem_singleton,
             List.not_mem_nil, or_false, or_self] at ht <;>
           subst ht <;> rfl
-      · exact ihb (seed + 2) hokb t ht
+      · exact ihb (seed + 2) hokb t (by simp only [toksParen, List.mem_append, or_assoc]; exact Or.inr (Or.inl ht))
       · rfl
     · exact validToken_extraCloseParen seed t ht
   · intro op a iha seed hok t ht
@@ -2620,19 +3318,19 @@ theorem validToken_toksParen (e : SurfExpr) :
             List.not_mem_nil, or_false, or_assoc] at ht
           rcases ht with rfl | ht
           · rfl
-          · exact iha (seed + 1) hoka t ht
+          · exact iha (seed + 1) hoka t (by simp only [toksParen, List.mem_append, or_assoc]; exact Or.inr (Or.inl ht))
       | lnot =>
           simp only [toksCore, List.mem_cons, List.mem_append,
             List.not_mem_nil, or_false, or_assoc] at ht
           rcases ht with rfl | ht
           · rfl
-          · exact iha (seed + 1) hoka t ht
+          · exact iha (seed + 1) hoka t (by simp only [toksParen, List.mem_append, or_assoc]; exact Or.inr (Or.inl ht))
       | bnot =>
           simp only [toksCore, List.mem_cons, List.mem_append,
             List.not_mem_nil, or_false, or_assoc] at ht
           rcases ht with rfl | ht
           · rfl
-          · exact iha (seed + 1) hoka t ht
+          · exact iha (seed + 1) hoka t (by simp only [toksParen, List.mem_append, or_assoc]; exact Or.inr (Or.inl ht))
     · exact validToken_extraCloseParen seed t ht
   · intro seg idx ihidx seed hok t ht
     have hok2 : renderIdentOk seg = true ∧ exprOk idx = true := by
@@ -2652,7 +3350,7 @@ theorem validToken_toksParen (e : SurfExpr) :
       rcases ht with rfl | rfl | ht | rfl
       · exact hvalid
       · rfl
-      · exact ihidx (seed + 1) hokidx t ht
+      · exact ihidx (seed + 1) hokidx t (by simp only [toksParen, List.mem_append, or_assoc]; exact Or.inr (Or.inl ht))
       · rfl
     · exact validToken_extraCloseParen seed t ht
   · intro fn args ihargs seed hok t ht
@@ -2707,35 +3405,35 @@ theorem validToken_toksParen (e : SurfExpr) :
         List.not_mem_nil, or_false, or_assoc] at ht
       rcases ht with rfl | ht | ht | ht | rfl
       · rfl
-      · exact ihe (seed + 1) hoke t ht
+      · exact ihe (seed + 1) hoke t (by simp only [toksParen, List.mem_append, or_assoc]; exact Or.inr (Or.inl ht))
       · subst ht
         decide
       · exact validToken_toksOfTy ty hty t ht
       · rfl
     · exact validToken_extraCloseParen seed t ht
   · intro seed _ t ht
-    simp [toksParenList] at ht
+    simp [toksCoreList] at ht
   · intro hd tl ihd ihtl seed hok t ht
     have hok2 : exprOk hd = true ∧ exprListOk tl = true := by
       simpa [exprListOk] using hok
     obtain ⟨hokhd, hoktl⟩ := hok2
     by_cases htl : tl = .nil
-    · have hform : toksParenList (.cons hd tl) seed =
-          toksParen hd seed := by
+    · have hform : toksCoreList (.cons hd tl) seed =
+          toksCore hd seed := by
         rw [htl]
-        simp [toksParenList]
+        simp [toksCoreList]
       rw [hform] at ht
-      exact ihd seed hokhd t ht
-    · have hform : toksParenList (.cons hd tl) seed =
-          toksParen hd seed ++ .comma :: toksParenList tl (seed + 1) := by
+      exact ihd seed hokhd t (by simp only [toksParen, List.mem_append, or_assoc]; exact Or.inr (Or.inl ht))
+    · have hform : toksCoreList (.cons hd tl) seed =
+          toksCore hd seed ++ .comma :: toksCoreList tl (seed + 1) := by
         cases tl with
         | nil => exact absurd rfl htl
-        | cons e2 rest2 => simp [toksParenList]
+        | cons e2 rest2 => simp [toksCoreList]
       rw [hform] at ht
       simp only [List.mem_append, List.mem_cons, List.not_mem_nil,
         or_false, or_assoc] at ht
       rcases ht with ht | rfl | ht
-      · exact ihd seed hokhd t ht
+      · exact ihd seed hokhd t (by simp only [toksParen, List.mem_append, or_assoc]; exact Or.inr (Or.inl ht))
       · rfl
       · exact ihtl (seed + 1) hoktl t ht
 
@@ -3305,11 +4003,11 @@ theorem stmtToks_head_props (s : SurfStmt) (seed : Nat)
     | returnStmt e => cases e <;> rfl
     | _ => rfl
 
-theorem parseExprListF_toksParenList : ∀ (l : SurfExprList) (f : Nat)
+theorem parseExprListF_toksCoreList : ∀ (l : SurfExprList) (f : Nat)
     (seed : Nat) (rest : List Token),
     exprListOk l = true → (∃ r2, rest = .rparen :: r2) →
-    3 * (toksParenList l seed).length + rest.length + 2 + 25 ≤ f →
-    parseExprListF f (toksParenList l seed ++ rest) = some (l, rest) := by
+    3 * (toksCoreList l seed).length + rest.length + 2 + 25 ≤ f →
+    parseExprListF f (toksCoreList l seed ++ rest) = some (l, rest) := by
   intro l
   refine SurfExprList.rec (motive_1 := fun _ => True)
     (fun _ _ => trivial) (fun _ => trivial)
@@ -3320,9 +4018,9 @@ theorem parseExprListF_toksParenList : ∀ (l : SurfExprList) (f : Nat)
     obtain ⟨r2, rfl⟩ := hrp
     cases f with
     | zero =>
-        simp only [toksParenList, List.length_nil, List.length_cons] at hb
+        simp only [toksCoreList, List.length_nil, List.length_cons] at hb
         omega
-    | succ G => simp [toksParenList, parseExprListF]
+    | succ G => simp [toksCoreList, parseExprListF]
   · intro hd tl _ ihtl f seed rest hok hrp hb
     have hok2 : exprOk hd = true ∧ exprListOk tl = true := by
       simpa [exprListOk] using hok
@@ -3330,14 +4028,14 @@ theorem parseExprListF_toksParenList : ∀ (l : SurfExprList) (f : Nat)
     obtain ⟨r2, rfl⟩ := hrp
     by_cases htl : tl = .nil
     · subst htl
-      have hform : toksParenList (.cons hd .nil) seed =
-          toksParen hd seed := by
-        simp [toksParenList]
+      have hform : toksCoreList (.cons hd .nil) seed =
+          toksCore hd seed := by
+        simp [toksCoreList]
       rw [hform] at hb ⊢
       cases f with
       | zero => omega
       | succ G =>
-          have hPE := (parse_all G hd).2.2.2.2.2.2.1 seed
+          have hPE := (parse_all G hd).2.2.1 seed
             (.rparen :: r2) 0 hokhd
             (by intro s r h; cases h)
             (by intro r h; cases h)
@@ -3349,27 +4047,27 @@ theorem parseExprListF_toksParenList : ∀ (l : SurfExprList) (f : Nat)
             (by
               simp only [List.length_cons] at hb ⊢
               omega)
-          simp [parseExprListF, hPE, toksParen_append_ne_rparen]
-    · have hform : toksParenList (.cons hd tl) seed =
-          toksParen hd seed ++ .comma ::
-            toksParenList tl (seed + 1) := by
+          simp [parseExprListF, hPE, toksCore_append_ne_rparen]
+    · have hform : toksCoreList (.cons hd tl) seed =
+          toksCore hd seed ++ .comma ::
+            toksCoreList tl (seed + 1) := by
         cases tl with
         | nil => exact absurd rfl htl
-        | cons e2 rest2 => simp [toksParenList]
+        | cons e2 rest2 => simp [toksCoreList]
       rw [hform] at hb ⊢
       cases f with
       | zero => omega
       | succ G =>
-          have hlenL : (toksParenList (.cons hd tl) seed).length =
-              (toksParen hd seed).length + 1 +
-                (toksParenList tl (seed + 1)).length := by
+          have hlenL : (toksCoreList (.cons hd tl) seed).length =
+              (toksCore hd seed).length + 1 +
+                (toksCoreList tl (seed + 1)).length := by
             rw [hform]
             simp only [List.length_append, List.length_cons]
             omega
-          have hlenE : 1 ≤ (toksParen hd seed).length :=
-            toksParen_length_pos hd seed
-          have hPE := (parse_all G hd).2.2.2.2.2.2.1 seed
-            (.comma :: (toksParenList tl (seed + 1) ++ .rparen :: r2)) 0
+          have hlenE : 1 ≤ (toksCore hd seed).length :=
+            toksCore_length_pos hd seed
+          have hPE := (parse_all G hd).2.2.1 seed
+            (.comma :: (toksCoreList tl (seed + 1) ++ .rparen :: r2)) 0
             hokhd
             (by intro s r h; cases h)
             (by intro r h; cases h)
@@ -3385,7 +4083,7 @@ theorem parseExprListF_toksParenList : ∀ (l : SurfExprList) (f : Nat)
             ⟨r2, rfl⟩ (by
               simp only [List.length_append, List.length_cons] at hb ⊢
               omega)
-          simp [parseExprListF, hPE, htail, toksParen_append_ne_rparen]
+          simp [parseExprListF, hPE, htail, toksCore_append_ne_rparen]
 
 
 theorem stmtToks_length_pos (s : SurfStmt) (seed : Nat) :
@@ -3940,9 +4638,9 @@ theorem parse_stmt_all : ∀ (f : Nat) (s : SurfStmt),
                 renderIdentOk_ne_break hokfn (beq_iff_eq.mp hh))
             have hform : stmtToks (.callStmt fn args) seed ++ rest =
                 .ident fn :: .lparen ::
-                  (toksParenList args seed ++ .rparen :: .semi :: rest) := by
+                  (toksCoreList args seed ++ .rparen :: .semi :: rest) := by
               simp [stmtToks, List.append_assoc]
-            have hPL := parseExprListF_toksParenList args F seed
+            have hPL := parseExprListF_toksCoreList args F seed
               (.rparen :: .semi :: rest) hokargs ⟨.semi :: rest, rfl⟩ (by
                 simp only [stmtToks, List.length_append, List.length_cons,
                   List.length_nil] at hb ⊢
@@ -3967,10 +4665,10 @@ theorem parse_stmt_all : ∀ (f : Nat) (s : SurfStmt),
                 rest =
                 .at :: .ident "comptime" :: .ident name :: .assign ::
                   .ident fn :: .lparen ::
-                    (toksParenList args seed ++
+                    (toksCoreList args seed ++
                       .rparen :: .semi :: rest) := by
               simp [stmtToks, List.append_assoc]
-            have hPL := parseExprListF_toksParenList args F seed
+            have hPL := parseExprListF_toksCoreList args F seed
               (.rparen :: .semi :: rest) hokargs ⟨.semi :: rest, rfl⟩ (by
                 simp only [stmtToks, List.length_append, List.length_cons,
                   List.length_nil] at hb ⊢
@@ -3985,10 +4683,10 @@ theorem parse_stmt_all : ∀ (f : Nat) (s : SurfStmt),
               simpa [surfStmtOk, exprListOk] using hok
             have hform : stmtToks (.bakeLut off vals) seed ++ rest =
                 .ident "bake_lut4" :: .lparen ::
-                  (toksParenList (.cons off vals) seed ++
+                  (toksCoreList (.cons off vals) seed ++
                     .rparen :: .semi :: rest) := by
               simp [stmtToks, List.append_assoc]
-            have hPL := parseExprListF_toksParenList (.cons off vals) F seed
+            have hPL := parseExprListF_toksCoreList (.cons off vals) F seed
               (.rparen :: .semi :: rest) hokargs ⟨.semi :: rest, rfl⟩ (by
                 simp only [stmtToks, List.length_append, List.length_cons,
                   List.length_nil] at hb ⊢
@@ -4347,38 +5045,38 @@ theorem parse_stmt_all : ∀ (f : Nat) (s : SurfStmt),
   exact ⟨hP1, hP2, hP3, hP4⟩
 
 
-theorem validToken_toksParenList (l : SurfExprList) :
+theorem validToken_toksCoreList (l : SurfExprList) :
     ∀ (seed : Nat), exprListOk l = true →
-      ∀ t ∈ toksParenList l seed, validToken t = true := by
+      ∀ t ∈ toksCoreList l seed, validToken t = true := by
   refine SurfExprList.rec (motive_1 := fun _ => True)
     (fun _ _ => trivial) (fun _ => trivial)
     (fun _ _ _ _ _ => trivial) (fun _ _ _ => trivial)
     (fun _ _ _ => trivial) (fun _ _ _ => trivial)
     (fun _ _ => trivial) (fun _ _ _ => trivial) ?_ ?_ l
   · intro seed _ t ht
-    simp [toksParenList] at ht
+    simp [toksCoreList] at ht
   · intro hd tl _ ihtl seed hok t ht
     have hok2 : exprOk hd = true ∧ exprListOk tl = true := by
       simpa [exprListOk] using hok
     obtain ⟨hokhd, hoktl⟩ := hok2
     by_cases htl : tl = .nil
     · subst htl
-      have hform : toksParenList (.cons hd .nil) seed =
-          toksParen hd seed := by
-        simp [toksParenList]
+      have hform : toksCoreList (.cons hd .nil) seed =
+          toksCore hd seed := by
+        simp [toksCoreList]
       rw [hform] at ht
-      exact validToken_toksParen hd seed hokhd t ht
-    · have hform : toksParenList (.cons hd tl) seed =
-          toksParen hd seed ++ .comma ::
-            toksParenList tl (seed + 1) := by
+      exact validToken_toksParen hd seed hokhd t (by simp only [toksParen, List.mem_append, or_assoc]; exact Or.inr (Or.inl ht))
+    · have hform : toksCoreList (.cons hd tl) seed =
+          toksCore hd seed ++ .comma ::
+            toksCoreList tl (seed + 1) := by
         cases tl with
         | nil => exact absurd rfl htl
-        | cons e2 rest2 => simp [toksParenList]
+        | cons e2 rest2 => simp [toksCoreList]
       rw [hform] at ht
       simp only [List.mem_append, List.mem_cons, List.not_mem_nil,
         or_false, or_assoc] at ht
       rcases ht with ht | rfl | ht
-      · exact validToken_toksParen hd seed hokhd t ht
+      · exact validToken_toksParen hd seed hokhd t (by simp only [toksParen, List.mem_append, or_assoc]; exact Or.inr (Or.inl ht))
       · rfl
       · exact ihtl (seed + 1) hoktl t ht
 
@@ -4490,7 +5188,7 @@ theorem validToken_stmtToks (s : SurfStmt) :
     rcases ht with rfl | rfl | ht | rfl | rfl
     · exact hvalid
     · rfl
-    · exact validToken_toksParenList args seed hok2.2 t ht
+    · exact validToken_toksCoreList args seed hok2.2 t ht
     · rfl
     · rfl
   · intro name fn args seed hok t ht
@@ -4514,7 +5212,7 @@ theorem validToken_stmtToks (s : SurfStmt) :
     · rfl
     · exact hvalid2
     · rfl
-    · exact validToken_toksParenList args seed hok2.2 t ht
+    · exact validToken_toksCoreList args seed hok2.2 t ht
     · rfl
     · rfl
   · intro off vals seed hok t ht
@@ -4527,7 +5225,7 @@ theorem validToken_stmtToks (s : SurfStmt) :
     rcases ht with rfl | rfl | ht | rfl | rfl
     · decide
     · rfl
-    · exact validToken_toksParenList (.cons off vals) seed hokargs t ht
+    · exact validToken_toksCoreList (.cons off vals) seed hokargs t ht
     · rfl
     · rfl
   · intro cond t e iht ihe seed hok t' ht
@@ -5181,6 +5879,210 @@ theorem lex_parse_desugar_render (p : CoreProg) (seed : Nat)
         dsimp only at htable
         subst htable
         simp [desugar, hd]
+
+
+/-- Source bytes of a rendered string (ASCII code points). -/
+def bytesOfString (s : String) : ByteArray :=
+  ofBytesList (s.toList.map (fun c => UInt8.ofNat c.toNat))
+
+theorem bytesOfString_ofList (bs : List UInt8)
+    (h : ∀ b ∈ bs, b.toNat < 128) :
+    bytesOfString (String.ofList (bs.map (fun b => Char.ofNat b.toNat))) =
+      ofBytesList bs := by
+  unfold bytesOfString
+  congr 1
+  rw [String.toList_ofList, List.map_map]
+  apply map_id_of_forall
+  intro b hb
+  have h128 : b.toNat < 128 := h b hb
+  show UInt8.ofNat (Char.ofNat b.toNat).toNat = b
+  have h1 : (Char.ofNat b.toNat).toNat = b.toNat := by
+    have hv : (b.toNat).isValidChar := Or.inl (by omega)
+    unfold Char.ofNat
+    rw [dif_pos hv]
+    rfl
+  rw [h1]
+  apply UInt8.toNat_inj.mp
+  exact (UInt8.toNat_ofNat).trans (Nat.mod_eq_of_lt b.toNat_lt)
+
+theorem variantBytes_lt128 (t : Token) (seed : Nat)
+    (hv : validToken t = true) :
+    ∀ b ∈ variantBytes t seed, b.toNat < 128 := by
+  intro b hb
+  cases t with
+  | ident s =>
+      have hv128 : ∀ c ∈ s.toList, c.toNat < 128 := by
+        have h := hv
+        simp only [validToken, Bool.and_eq_true, List.all_eq_true] at h
+        exact fun c hc => of_decide_eq_true (h.1.2 c hc)
+      simp only [variantBytes, tokenBytes, List.mem_map] at hb
+      obtain ⟨c, hc, rfl⟩ := hb
+      have h2 : (UInt8.ofNat c.toNat).toNat = c.toNat :=
+        (UInt8.toNat_ofNat).trans
+          (Nat.mod_eq_of_lt (by have hcc := hv128 c hc; omega))
+      rw [h2]
+      exact hv128 c hc
+  | num n =>
+      rcases (show seed % 3 = 0 ∨ seed % 3 = 1 ∨ seed % 3 = 2 by omega)
+        with h | h | h
+      · have hb2 : b ∈ tokenBytes (.num n) := by
+          simpa [variantBytes, h] using hb
+        simp only [tokenBytes, List.mem_map] at hb2
+        obtain ⟨d, hd, rfl⟩ := hb2
+        have hd10 : d < 10 := genDigits_lt 10 n (by decide) d hd
+        have h2 : (UInt8.ofNat (48 + d)).toNat = 48 + d :=
+          (UInt8.toNat_ofNat).trans
+            (Nat.mod_eq_of_lt (by omega))
+        rw [h2]
+        omega
+      · have hb2 : b ∈ hexBytes n := by
+          simpa [variantBytes, h] using hb
+        simp only [hexBytes, List.mem_cons, List.mem_map,
+          List.not_mem_nil, or_false, or_assoc] at hb2
+        rcases hb2 with rfl | rfl | hb2
+        · decide
+        · decide
+        · obtain ⟨d, hd, rfl⟩ := hb2
+          have hd16 : d < 16 := genDigits_lt 16 n (by decide) d hd
+          have h2 : (UInt8.ofNat
+                (if d < 10 then 48 + d else 87 + d)).toNat =
+              (if d < 10 then 48 + d else 87 + d) :=
+            (UInt8.toNat_ofNat).trans
+              (Nat.mod_eq_of_lt (by split <;> omega))
+          rw [h2]
+          split <;> omega
+      · have hb2 : b ∈ binBytes n := by
+          simpa [variantBytes, h] using hb
+        simp only [binBytes, List.mem_cons, List.mem_map,
+          List.not_mem_nil, or_false, or_assoc] at hb2
+        rcases hb2 with rfl | rfl | hb2
+        · decide
+        · decide
+        · obtain ⟨d, hd, rfl⟩ := hb2
+          have hd2 : d < 2 := genDigits_lt 2 n (by decide) d hd
+          have h2 : (UInt8.ofNat (48 + d)).toNat = 48 + d :=
+            (UInt8.toNat_ofNat).trans
+              (Nat.mod_eq_of_lt (by omega))
+          rw [h2]
+          omega
+  | lbrace => simp [variantBytes, tokenBytes] at hb <;> (try cases hb) <;> (try cases hb) <;> decide
+  | rbrace => simp [variantBytes, tokenBytes] at hb <;> (try cases hb) <;> (try cases hb) <;> decide
+  | lparen => simp [variantBytes, tokenBytes] at hb <;> (try cases hb) <;> (try cases hb) <;> decide
+  | rparen => simp [variantBytes, tokenBytes] at hb <;> (try cases hb) <;> (try cases hb) <;> decide
+  | lbracket => simp [variantBytes, tokenBytes] at hb <;> (try cases hb) <;> (try cases hb) <;> decide
+  | rbracket => simp [variantBytes, tokenBytes] at hb <;> (try cases hb) <;> (try cases hb) <;> decide
+  | semi => simp [variantBytes, tokenBytes] at hb <;> (try cases hb) <;> (try cases hb) <;> decide
+  | comma => simp [variantBytes, tokenBytes] at hb <;> (try cases hb) <;> (try cases hb) <;> decide
+  | colon => simp [variantBytes, tokenBytes] at hb <;> (try cases hb) <;> (try cases hb) <;> decide
+  | arrow => simp [variantBytes, tokenBytes] at hb <;> rcases hb with rfl | rfl <;> decide
+  | assign => simp [variantBytes, tokenBytes] at hb <;> (try cases hb) <;> (try cases hb) <;> decide
+  | plus => simp [variantBytes, tokenBytes] at hb <;> (try cases hb) <;> (try cases hb) <;> decide
+  | minus => simp [variantBytes, tokenBytes] at hb <;> (try cases hb) <;> (try cases hb) <;> decide
+  | star => simp [variantBytes, tokenBytes] at hb <;> (try cases hb) <;> (try cases hb) <;> decide
+  | slash => simp [variantBytes, tokenBytes] at hb <;> (try cases hb) <;> (try cases hb) <;> decide
+  | percent => simp [variantBytes, tokenBytes] at hb <;> (try cases hb) <;> (try cases hb) <;> decide
+  | eqeq => simp [variantBytes, tokenBytes] at hb <;> (try cases hb) <;> (try cases hb) <;> decide
+  | neq => simp [variantBytes, tokenBytes] at hb <;> rcases hb with rfl | rfl <;> decide
+  | lt => simp [variantBytes, tokenBytes] at hb <;> (try cases hb) <;> (try cases hb) <;> decide
+  | gt => simp [variantBytes, tokenBytes] at hb <;> (try cases hb) <;> (try cases hb) <;> decide
+  | le => simp [variantBytes, tokenBytes] at hb <;> rcases hb with rfl | rfl <;> decide
+  | ge => simp [variantBytes, tokenBytes] at hb <;> rcases hb with rfl | rfl <;> decide
+  | andand => simp [variantBytes, tokenBytes] at hb <;> (try cases hb) <;> (try cases hb) <;> decide
+  | oror => simp [variantBytes, tokenBytes] at hb <;> (try cases hb) <;> (try cases hb) <;> decide
+  | bang => simp [variantBytes, tokenBytes] at hb <;> (try cases hb) <;> (try cases hb) <;> decide
+  | amp => simp [variantBytes, tokenBytes] at hb <;> (try cases hb) <;> (try cases hb) <;> decide
+  | pipe => simp [variantBytes, tokenBytes] at hb <;> (try cases hb) <;> (try cases hb) <;> decide
+  | caret => simp [variantBytes, tokenBytes] at hb <;> (try cases hb) <;> (try cases hb) <;> decide
+  | tilde => simp [variantBytes, tokenBytes] at hb <;> (try cases hb) <;> (try cases hb) <;> decide
+  | dot => simp [variantBytes, tokenBytes] at hb <;> (try cases hb) <;> (try cases hb) <;> decide
+  | «at» => simp [variantBytes, tokenBytes] at hb <;> (try cases hb) <;> (try cases hb) <;> decide
+  | dotdot => simp [variantBytes, tokenBytes] at hb <;> (try cases hb) <;> (try cases hb) <;> decide
+
+theorem joinBytes_lt128 : ∀ (ts : List Token) (seed : Nat),
+    (∀ t ∈ ts, validToken t = true) →
+    ∀ b ∈ joinBytes ts seed, b.toNat < 128 := by
+  intro ts
+  induction ts with
+  | nil =>
+      intro seed _ b hb
+      simp [joinBytes] at hb
+  | cons t1 ts ih =>
+      intro seed hv b hb
+      by_cases hts : ts = []
+      · subst hts
+        have hh : b ∈ variantBytes t1 seed := by
+          simpa [joinBytes] using hb
+        exact variantBytes_lt128 t1 seed (hv t1 (by simp)) b hh
+      · rcases ts with _ | ⟨t2, rest⟩
+        · exact absurd rfl hts
+        · have hv1 : validToken t1 = true := hv t1 (by simp)
+          have hv2 : ∀ t ∈ t2 :: rest, validToken t = true :=
+            fun t ht => hv t (List.mem_cons_of_mem t1 ht)
+          simp only [joinBytes, List.mem_append, or_assoc] at hb
+          rcases hb with hb | hb | hb
+          · exact variantBytes_lt128 t1 seed hv1 b hb
+          · by_cases h5 : seed % 5 == 0 <;>
+            by_cases hc2 : seed % 2 == 0 <;>
+            by_cases hel : elideOk t1 t2 seed (seed + 1) <;>
+            by_cases h7 : seed % 7 == 0 <;>
+            simp [sepBytes, h5, hc2, hel, h7] at hb <;>
+            (try rcases hb with ⟨-, rfl⟩ | hb) <;> (try rcases hb with rfl | hb) <;> (try rcases hb with ⟨-, rfl⟩ | hb) <;> (try rcases hb with rfl | hb) <;> (try rcases hb with ⟨-, rfl⟩ | hb) <;> (try rcases hb with rfl | hb) <;> (try rcases hb with ⟨-, rfl⟩ | hb) <;> (try rcases hb with rfl | hb) <;> (try rcases hb with ⟨-, rfl⟩ | hb) <;> (try rcases hb with rfl | hb) <;> (try rcases hb with ⟨-, rfl⟩ | hb) <;> (try rcases hb with rfl | hb) <;> (try rcases hb with ⟨-, rfl⟩ | hb) <;> (try rcases hb with rfl | hb) <;> (try rcases hb with ⟨-, rfl⟩ | hb) <;> (try rcases hb with rfl | hb) <;> (try subst hb) <;> (try cases hb) <;> decide
+          · exact ih (seed + 1) hv2 b hb
+
+theorem validToken_progToks (p : CoreProg) (seed : Nat)
+    (hFn : ∀ f ∈ p.fns, fnRoundTripOk f) :
+    ∀ t ∈ progToks p seed, validToken t = true := by
+  intro t ht
+  simp only [progToks, List.mem_flatMap] at ht
+  obtain ⟨f, hf, ht⟩ := ht
+  obtain ⟨body', hbody, hokb, hokparams, hretTy, hname, hparams, -, -, -⟩ :=
+    hFn f hf
+  exact validToken_fnToks f body' seed hbody hokb hokparams hretTy hname
+    hparams t ht
+
+theorem lex_render (p : CoreProg) (seed : Nat)
+    (hFn : ∀ f ∈ p.fns, fnRoundTripOk f) :
+    lex (bytesOfString (render p seed)) = some (progToks p seed) := by
+  have hvalid := validToken_progToks p seed hFn
+  have hlt : ∀ b ∈ joinBytes (progToks p seed) seed, b.toNat < 128 := by
+    have hprog : progToks p seed =
+        p.fns.flatMap (fun f => fnToks f seed) := rfl
+    rw [hprog]
+    exact joinBytes_lt128 _ seed (fun t ht =>
+      hvalid t (by rw [hprog]; exact ht))
+  unfold render
+  rw [bytesOfString_ofList _ hlt]
+  exact lex_renderTokensJoin _ seed hvalid
+
+/-- A concrete core function in the round-trip fragment. -/
+def fnWitness : CoreFn :=
+  { name := "f", kind := .pure, isComptime := false, params := [],
+    locals := [("__call_void", .void)], slices := [], body := .skip,
+    retTy := .void }
+
+theorem fnRoundTripOk_example : fnRoundTripOk fnWitness := by
+  refine ⟨.skip, rfl, rfl, ?_, rfl, by decide, ?_, rfl, ?_, ?_⟩
+  · intro pp hpp
+    simp [fnWitness] at hpp
+  · intro pp hpp
+    simp [fnWitness] at hpp
+  · simp [fnLocalsOf, fnWitness, dedupByName, collectDecls, collectAssigns,
+      collectForVars]
+  · decide
+
+example : ∃ sp : SurfProg,
+    lex (bytesOfString (render ⟨[fnWitness], ofBytesList []⟩ 0)) =
+        some (progToks ⟨[fnWitness], ofBytesList []⟩ 0) ∧
+      parse (progToks ⟨[fnWitness], ofBytesList []⟩ 0) = some sp ∧
+      desugar sp = some ⟨[fnWitness], ofBytesList []⟩ := by
+  have hFn : ∀ f ∈ [fnWitness], fnRoundTripOk f := by
+    intro f hf
+    simp at hf
+    subst hf
+    exact fnRoundTripOk_example
+  obtain ⟨sp, -, h2, h3⟩ :=
+    lex_parse_desugar_render ⟨[fnWitness], ofBytesList []⟩ 0 rfl hFn
+  exact ⟨sp, lex_render _ _ hFn, h2, h3⟩
 
 
 end WrelaSpec
