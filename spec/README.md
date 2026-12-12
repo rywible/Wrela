@@ -12,14 +12,14 @@ Build: `cd spec && lake build`
 |---|---|
 | `WrelaSpec/Types.lean` | `Ty` (i8…i64, fix16=Q8.8, q15, q12, bam16, v128, struct/enum/slice/void), `Val`, saturating/fixed-point arithmetic on `BitVec`, frozen C-style ABI (`sizeOf`/`alignOf`/`offsetOf`), little-endian scalar encode/decode |
 | `WrelaSpec/Memory.lean` | 6 segments, 5 function kinds, 5×6 permission matrix, permission/bounds/aliasing-checked load/store, FNV-1a-64 `stateHash` |
-Modules marked *(planned)* arrive in Phases 5–8. Phases 1–4 are present.
+Modules marked *(planned)* arrive in Phases 6–8. Phases 1–5 are present.
 
 | `WrelaSpec/CoreAST.lean` | Desugared core IR (no optimization attributes) |
 | `WrelaSpec/Eval.lean` | Fuel-bounded operational semantics, v128 lane ops, `CovMask` |
 | `WrelaSpec/Comptime.lean` | Staged comptime elaboration (`comptimeFuel`, `elaborateComptime`) |
 | `WrelaSpec/SurfaceAST.lean`, `Lex.lean`, `Parse.lean`, `Desugar.lean`, `Render.lean` | Surface grammar, maximal-munch lexer, Pratt parser, desugarer, hostile unparser + round-trip proofs |
 | `WrelaSpec/Theorems.lean` | Determinism, segment non-interference, type/bounds safety |
-| `WrelaSpec/Gen.lean` *(planned)* | Verified program generator (soundness/completeness) |
+| `WrelaSpec/Gen.lean` | Verified program generator (soundness/completeness), edge-biased buffers, rejection oracle |
 | `WrelaSpec/Contracts.lean` *(planned)* | `@reversible`/`@bounds_fn` laws, E8/Hamming/Morton/SDF kernel proofs |
 | `WrelaSpec/WasmAudit.lean`, `Validate.lean` *(planned)* | Audited-Wasm decoder/semantics; `bv_decide` translation validation |
 | `WrelaSpec/Cli.lean` *(planned)* | `wrela-oracle` native executable (`gen`/`eval`/`parse-check`/`verify`/`worker`) |
@@ -109,3 +109,27 @@ theorems below quantify over exactly the fragment that is supported):
 - TCB size: the spec is ~12,500 lines, above the plan's
   1,500–3,000-line target. The excess is proof mass from the
   hostile-renderer round trip; accepted for these phases.
+
+Phase 5 notes:
+
+- The generator is a universal seed decoder (`decodeProg`) plus an
+  explicit encoding (`encProg`) of every core program, with
+  `decodeProg_encProg` proving the round trip. `genCoreProg` keeps
+  the decoded candidate iff `checkProg` accepts it, else emits a
+  fixed default program; `gen_sound` is the filter and
+  `gen_complete` (`depthProg p ≤ n → ∃ seed, genCoreProg n seed = p`)
+  is the encoding. Depth measures are sums, so fuel side conditions
+  close by `omega`.
+- The comptime tier is in the support: `gen_comptime_tier_support`
+  exhibits a seed generating a comptime program containing
+  `@bake_lut4`, a constant-bound `comptimeFor`, and a `size_of`.
+- `genBuffers` cycles an edge-biased pool (boundary bytes,
+  fixed-point fractional boundaries, and the 16 Hamming codewords);
+  `genBuffers_edge_mem` proves every pool byte occurs.
+- CovMask activation is proved for the 12 buckets reachable from
+  the two witness programs (`gen_covMask_activation`); the `decl`
+  and `forLoop` buckets are unreachable through the renderer (see
+  the Phase 4 deviations above).
+- The rejection oracle is the pipeline `lex → parse → desugar →
+  elaborateComptime`; failure at any stage is a mandatory reject
+  (`oracle_rejects_of_*`, `oracle_rejects_sound`).
