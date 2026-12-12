@@ -27,7 +27,7 @@ Modules marked *(planned)* arrive in Phases 7–8. Phases 1–6 are present.
 ## TCB rules
 
 Zero `sorry`; only Lean core axioms (`propext`, `Quot.sound`, `Classical.choice`)
-— check with `#print axioms` on the theorems in `Types`/`Memory`.
+— check with `#print axioms` on key theorems in each module.
 No `Float`, no `native_decide`. Optimization attributes
 (`@unroll`, `@bitslice`, `@fuse_ticks`, `@incremental`, `@slice`, `@morton`)
 will be parsed as surface no-ops and never enter the core IR. Solver proofs will use
@@ -106,7 +106,7 @@ theorems below quantify over exactly the fragment that is supported):
   through an `invalid;` placeholder token stream rather than
   failing. All round-trip theorems quantify over `fnRoundTripOk`.
 - Seeds are modeled as plain `Nat`, not a distinct `Seed` type.
-- TCB size: the spec is ~14,600 lines, above the plan's
+- TCB size: the spec is ~17,500 lines, above the plan's
   1,500–3,000-line target. The excess is proof mass from the
   hostile-renderer round trip; accepted for these phases.
 
@@ -192,26 +192,35 @@ Phase 6 notes:
   (`hamming_codewords_min_dist`, in `Gen.lean`), each gives a
   scaled E8 point, and even-weight sign-mask decoding stays in
   the lattice (`e8pDecodeVec_mem`).
-- Morton encode/decode over 21-bit coordinates is proved by
-  `bv_decide` (`morton_decode_encode_of_lt`).
 - SDF: `sdf_step_safe` proves sphere-tracing steps bounded by a
   conservative estimate never overshoot; the fix16/q15/bam16
   instances (`sdf_step_safe_fix16` etc.) step by the
   grid-truncated estimate (`truncToGrid`), derived via
   `sdf_step_safe_trunc`. The i16x8 snap is implemented in
   `BitVec 16` lane arithmetic (`snapBv16`: clear/set low bit
-  rounding, ±2 lane adjustments, argmin over candidates) and
-  `snapBv16_spec` proves it equals the mathematical snap (hence
-  is a lattice point) for inputs bounded by 32764, with no
-  wrapping. `snapBv` remains as the Int reference model.
+  rounding, ±2 lane adjustments, argmin over candidates).
+  `snapBv16_mem_all` proves the reinterpreted result is a scaled
+  E8 point for every i16 input (wrapping ±2 adjustments preserve
+  coordinate parity and the sum mod 4); `snapBv16_spec` proves
+  it equals the mathematical snap for inputs bounded by 32764
+  (no wrapping), and `snapBv16_optimal_on_domain` derives
+  optimality there from `snap_optimal`. At the i16 extremes the
+  lane fix is not distance-optimal (the true nearest lattice
+  point may lie outside i16), so optimality is stated only on
+  the non-wrapping domain. `snapBv` remains as the Int
+  reference model.
 - Morton: proved by bit extensionality (`getLsbD` generic fuel
   lemmas), not `bv_decide` — this toolchain's `bv_decide`
   introduces `_native.bv_decide.ax_*` axioms on nontrivial
-  goals, which would break the TCB axiom rule. Phase 7 must
-  either avoid `bv_decide` similarly or explicitly re-scope
-  that rule.
-- E8P table: `e8pTable` is a concrete 256-entry list of snapped
-  base points with `e8pTable_mem` proving every entry is a
-  scaled E8 point; sign-mask decoding
-  (`e8pDecodeVec_mem`) is proved for even-weight masks (odd
-  masks genuinely leave the lattice for ±1 codeword points).
+  goals, which would break the TCB axiom rule. No `bv_decide`
+  is used anywhere in the spec so far; Phase 7 must either
+  avoid it similarly or explicitly re-scope that rule.
+- E8P tables: `e8pTable` is the 16-entry Hamming codeword-point
+  table (`e8pTable_mem`: every entry is a scaled E8 point) and
+  `e8pSnapTable` is a concrete 256-entry list of snapped base
+  points (`e8pSnapTable_mem`). Sign-mask decoding is proved for
+  even-weight masks (`e8pDecodeVec_mem`, and on table entries
+  via `e8pDecodePoint_mem_table`); odd masks genuinely leave
+  the lattice for ±1 codeword points, so decoding is
+  exclusively lattice-valued only on the even-weight submask
+  set.
