@@ -19,6 +19,16 @@ def covLoop1 : CovMask := 16
 def covLoopGt8 : CovMask := 32
 def covMatch : CovMask := 64
 def covScratch : CovMask := 128
+/-- Finer saturation bits (INT_MIN / INT_MAX clamp events per width);
+    the legacy combined bits `covSat8`/`covSat16` are also set. -/
+def covSat8Min : CovMask := 256
+def covSat8Max : CovMask := 512
+def covSat16Min : CovMask := 1024
+def covSat16Max : CovMask := 2048
+def covMatchDefault : CovMask := 4096
+
+def loopCov (count : Nat) : CovMask :=
+  if count = 0 then covLoop1 else if 8 ≤ count then covLoopGt8 else 0
 
 inductive Flow where
   | normal
@@ -32,12 +42,26 @@ def envLookup (env : Env) (name : String) : Option Val :=
 def envSet (env : Env) (name : String) (v : Val) : Env :=
   (name, v) :: env
 
-def zeroValOfTy (ty : Ty) : Val :=
-  Option.getD (Val.ofTy ty 0) .voidVal
+mutual
+/-- The canonical zero value of a type (structs fieldwise, enums with
+    tag 0 and a zero payload). -/
+def zeroValOfTy : Ty → Val
+  | .structTy fs => .structVal (zeroValList fs)
+  | .enumTy _ ps =>
+      .enumVal 0 (match zeroValList ps with
+        | .cons v _ => v
+        | .nil => .voidVal)
+  | .void => .voidVal
+  | ty => Option.getD (Val.ofTy ty 0) .voidVal
+
+def zeroValList : TyList → ValList
+  | .nil => .nil
+  | .cons t ts => .cons (zeroValOfTy t) (zeroValList ts)
+end
 
 def envOfParams : List (String × Ty) → List Val → Env
   | [], _ => []
-  | _, [] => []
+  | (n, t) :: ps, [] => (n, zeroValOfTy t) :: envOfParams ps []
   | (n, _) :: ps, v :: vs => (n, v) :: envOfParams ps vs
 
 def envInit (f : CoreFn) (args : List Val) : Env :=
@@ -69,26 +93,38 @@ def laneSat (w : Nat) (signed : Bool) (a b : Nat) : Nat :=
 def laneSatSub (w : Nat) (signed : Bool) (a b : Nat) : Nat :=
   (satSubBV signed (BitVec.ofNat w a) (BitVec.ofNat w b)).toNat
 
-def laneSaturated (w : Nat) (signed : Bool) (a b : Nat) (sub : Bool) :
-    Bool :=
+def laneCov (w : Nat) (signed : Bool) (a b : Nat) (sub : Bool) :
+    CovMask :=
   let exact : Int :=
     if sub then sNat w a - sNat w b else sNat w a + sNat w b
   let lo : Int := if signed then -(2 ^ (w - 1) : Int) else 0
   let hi : Int :=
     if signed then 2 ^ (w - 1) - 1 else 2 ^ w - 1
-  exact < lo || hi < exact
+  let minBit : CovMask := if w = 8 then covSat8Min else covSat16Min
+  let maxBit : CovMask := if w = 8 then covSat8Max else covSat16Max
+  let legacy : CovMask := if w = 8 then covSat8 else covSat16
+  (if exact < lo then minBit ||| legacy else 0) |||
+    (if hi < exact then maxBit ||| legacy else 0)
 
-def laneOp8 (sub : Bool) (a b : BitVec 128) : BitVec 128 × Bool :=
+def laneOp8 (sub signed : Bool) (a b : BitVec 128) :
+    BitVec 128 × CovMask :=
   let bs := List.zipWith (fun x y => (x, y)) (bytesOf128 a) (bytesOf128 b)
-  let f := if sub then laneSatSub 8 true else laneSat 8 true
+  let f := if sub then laneSatSub 8 signed else laneSat 8 signed
   (packBytes128 (bs.map (fun p => f p.1 p.2)),
-   bs.any (fun p => laneSaturated 8 true p.1 p.2 sub))
+   bs.foldl (fun acc p => acc ||| laneCov 8 signed p.1 p.2 sub) 0)
 
-def laneOp16 (sub : Bool) (a b : BitVec 128) : BitVec 128 × Bool :=
+def laneOp16 (sub signed : Bool) (a b : BitVec 128) :
+    BitVec 128 × CovMask :=
   let bs := List.zipWith (fun x y => (x, y)) (lanes16Of128 a) (lanes16Of128 b)
-  let f := if sub then laneSatSub 16 true else laneSat 16 true
+  let f := if sub then laneSatSub 16 signed else laneSat 16 signed
   (packLanes16 (bs.map (fun p => f p.1 p.2)),
-   bs.any (fun p => laneSaturated 16 true p.1 p.2 sub))
+   bs.foldl (fun acc p => acc ||| laneCov 16 signed p.1 p.2 sub) 0)
+
+def laneShiftArith (w : Nat) (a : BitVec 128) (k : Nat) : BitVec 128 :=
+  let lanes := if w = 8 then bytesOf128 a else lanes16Of128 a
+  let shifted := lanes.map (fun x =>
+    ((sNat w x >>> (k % w)) % (2 ^ w : Int)).toNat)
+  if w = 8 then packBytes128 shifted else packLanes16 shifted
 
 def laneSwizzle (a idx : BitVec 128) : BitVec 128 :=
   let byteAt := bytesOf128 a
@@ -125,21 +161,34 @@ def evalBinop (ty : Ty) (op : BinOp) (a b : BitVec 128) :
   let satCov (exact : Int) : CovMask :=
     let lo : Int := if ty.isSigned then -(2 ^ (w - 1) : Int) else 0
     let hi : Int := if ty.isSigned then 2 ^ (w - 1) - 1 else 2 ^ w - 1
-    if exact < lo || hi < exact then
-      (if ty = .i8 then covSat8 else if ty = .i16 then covSat16 else 0)
-    else 0
+    let minBit : CovMask :=
+      if ty = .i8 then covSat8Min else if ty = .i16 then covSat16Min else 0
+    let maxBit : CovMask :=
+      if ty = .i8 then covSat8Max else if ty = .i16 then covSat16Max else 0
+    let legacy : CovMask :=
+      if ty = .i8 then covSat8 else if ty = .i16 then covSat16 else 0
+    (if exact < lo then minBit ||| legacy else 0) |||
+      (if hi < exact then maxBit ||| legacy else 0)
+  let fracPart (x : Int) : Int := x % (2 ^ ty.fracBits : Int)
   match op with
   | .add =>
       (satAdd ty a b,
-       satCov (Val.toIntOf ty a + Val.toIntOf ty b))
+       satCov (Val.toIntOf ty a + Val.toIntOf ty b) |||
+         (if ty.fracBits > 0 &&
+             (2 ^ ty.fracBits : Int) ≤
+               fracPart (Val.toIntOf ty a) + fracPart (Val.toIntOf ty b)
+          then covFixCarry else 0))
   | .sub =>
       (satSub ty a b,
-       satCov (Val.toIntOf ty a - Val.toIntOf ty b))
+       satCov (Val.toIntOf ty a - Val.toIntOf ty b) |||
+         (if ty.fracBits > 0 &&
+             fracPart (Val.toIntOf ty a) < fracPart (Val.toIntOf ty b)
+          then covFixCarry else 0))
   | .mul =>
       let exact := Val.toIntOf ty a * Val.toIntOf ty b
       let carry : CovMask :=
-        if ty.fracBits > 0 && (if exact < 0 then -exact else exact)
-            ≥ (2 ^ ty.fracBits : Int) then covFixCarry else 0
+        if ty.fracBits > 0 && exact % (2 ^ ty.fracBits : Int) ≠ 0
+          then covFixCarry else 0
       (fixMul ty a b, satCov (exact / (2 ^ ty.fracBits : Int)) ||| carry)
   | .div => (safeDiv ty a b, 0)
   | .rem => (safeRem ty a b, 0)
@@ -172,12 +221,14 @@ def evalUnop (ty : Ty) (op : UnOp) (a : BitVec 128) :
 def evalLane (op : LaneOp) (a b : BitVec 128) :
     BitVec 128 × CovMask :=
   match op with
-  | .satAdd8 => let (r, s) := laneOp8 false a b; (r, if s then covSat8 else 0)
-  | .satSub8 => let (r, s) := laneOp8 true a b; (r, if s then covSat8 else 0)
-  | .satAdd16 =>
-      let (r, s) := laneOp16 false a b; (r, if s then covSat16 else 0)
-  | .satSub16 =>
-      let (r, s) := laneOp16 true a b; (r, if s then covSat16 else 0)
+  | .satAdd8 => laneOp8 false true a b
+  | .satSub8 => laneOp8 true true a b
+  | .satUAdd8 => laneOp8 false false a b
+  | .satUSub8 => laneOp8 true false a b
+  | .satAdd16 => laneOp16 false true a b
+  | .satSub16 => laneOp16 true true a b
+  | .satUAdd16 => laneOp16 false false a b
+  | .satUSub16 => laneOp16 true false a b
   | .swizzle => (laneSwizzle a b, 0)
   | .dotI16 => (laneDot a b, 0)
   | .popcnt8 => (lanePopcnt8 a, 0)
@@ -187,6 +238,8 @@ def evalLane (op : LaneOp) (a b : BitVec 128) :
   | .shr8 => (laneShift 8 false a b.toNat, 0)
   | .shl16 => (laneShift 16 true a b.toNat, 0)
   | .shr16 => (laneShift 16 false a b.toNat, 0)
+  | .shrS8 => (laneShiftArith 8 a b.toNat, 0)
+  | .shrS16 => (laneShiftArith 16 a b.toNat, 0)
   | .extract8 i => (BitVec.ofNat 128 ((bytesOf128 a).getD i 0), 0)
   | .extract16 i => (BitVec.ofNat 128 ((lanes16Of128 a).getD i 0), 0)
   | .insert8 i =>
@@ -329,7 +382,7 @@ def evalStmt (prog : CoreProg) : Nat → FnKind → List SliceRef → Env →
             match evalExprList kind slices env mem args with
             | none => none
             | some (vals, c0) =>
-                match evalStmt prog fuel callee.kind callee.slices
+                match evalStmt prog fuel callee.kind (callee.slices ++ slices)
                     (envInit callee vals) mem callee.body with
                 | none => none
                 | some (_, m2, c2, .returnF v) =>
@@ -347,7 +400,7 @@ def evalStmt (prog : CoreProg) : Nat → FnKind → List SliceRef → Env →
               match evalExprList kind slices env mem args with
               | none => none
               | some (vals, c0) =>
-                  match evalStmt prog fuel callee.kind callee.slices
+                  match evalStmt prog fuel callee.kind (callee.slices ++ slices)
                       (envInit callee vals) mem callee.body with
                   | none => none
                   | some (_, m2, c2, .returnF v) =>
@@ -408,7 +461,7 @@ def evalStmt (prog : CoreProg) : Nat → FnKind → List SliceRef → Env →
                     match evalStmt prog fuel kind slices env mem d with
                     | none => none
                     | some (e2, m2, c2, f) =>
-                        some (e2, m2, cs ||| c2, f)
+                        some (e2, m2, cs ||| c2 ||| covMatchDefault, f)
     | .breakStmt => some (env, mem, 0, .breakF)
     | .returnStmt e =>
         match evalExpr kind slices env mem e with
@@ -433,18 +486,16 @@ def evalWhile (prog : CoreProg) : Nat → FnKind → List SliceRef → Nat →
               match evalStmt prog fuel kind slices env mem body with
               | none => none
               | some (e1, m1, c1, .breakF) =>
-                  some (e1, m1, cc ||| c1 |||
-                    (if count = 0 then covLoop1 else 0), .normal)
+                  some (e1, m1, cc ||| c1 ||| loopCov count, .normal)
               | some (e1, m1, c1, .returnF v) =>
-                  some (e1, m1, cc ||| c1, .returnF v)
+                  some (e1, m1, cc ||| c1 ||| loopCov count, .returnF v)
               | some (e1, m1, c1, .normal) =>
                   match evalWhile prog fuel kind slices (count + 1)
                       e1 m1 cond body with
                   | none => none
                   | some (e2, m2, c2, f) =>
                       some (e2, m2, cc ||| c1 ||| c2 |||
-                        (if count = 0 then covLoop1
-                         else if 8 ≤ count then covLoopGt8 else 0), f)
+                        loopCov count, f)
 end
 
 /-- Evaluate a function as a pure/comptime computation: bind args,
