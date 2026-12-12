@@ -20,9 +20,9 @@ Build: `cd spec && lake build`
 | `WrelaSpec/Gen.lean` | Verified program generator (soundness/completeness), edge-biased buffers, rejection oracle |
 | `WrelaSpec/Contracts.lean` | `@reversible`/`@bounds_fn` laws, E8/Hamming/Morton/SDF kernel proofs |
 | `WrelaSpec/WasmAudit.lean`, `WrelaSpec/Validate.lean` | Audited-Wasm decoder/semantics; kernel-checked translation validation of four kernels |
-| `WrelaSpec/Cli.lean` *(planned)* | `wrela-oracle` native executable (`gen`/`eval`/`parse-check`/`verify`/`worker`) |
+| `WrelaSpec/Cli.lean` | `wrela-oracle` native executable (`gen`/`eval`/`parse-check`/`verify`/`worker`), hex codec with roundtrip proof |
 
-Phases 1–7 are present; the CLI arrives in Phase 8.
+Phases 1–8 are present.
 
 ## TCB rules
 
@@ -256,6 +256,31 @@ Phase 6 notes:
   repository (the Rust compiler is outside the Lean scope);
   the same decoder is the Phase 8 `verify` entry point for
   compiler-emitted modules.
+- Phase 8 (CLI): `wrela-oracle` (Lake `lean_exe`) with
+  `gen` (renderable-fragment programs via
+  `genRenderableCoreProg`, so emitted source parses back;
+  `coreCode` is `pairN depth seed` — `encProg` itself is
+  not used because its `pairN` recursion is infeasibly
+  deep on decoded programs with large literal fields;
+  depth capped at 10000), `eval` (full pipeline +
+  FNV-1a `stateHash` from `Memory`, output bytes, both
+  coverage masks), `parse-check` (the rejection oracle),
+  `verify` (audit decode + zero-padding-insensitive exact
+  table check, then either kernel recognition against the
+  `Validate` proofs — structural `CoreFn` equality modulo
+  desugarer-added locals — or a 32-case differential
+  core-vs-Wasm suite; only the recognized path is a proof,
+  the differential path is testing), and `worker`
+  (line-based stdin protocol: `gen`/`eval`/`parse-check`/
+  `verify` with hex arguments, `quit`/EOF exits). Exit
+  codes: 0 ok, 1 rejection/mismatch, 2 usage. The optional
+  C FFI wrappers are not implemented (no profiling shows a
+  pipe bottleneck; the worker mode addresses startup
+  overhead). No Rust-side sabotage suite exists in this
+  repository, so the Phase 8 gate is exercised by the
+  end-to-end CLI smoke tests (gen→parse-check→eval
+  determinism, verify proof/differential/sabotage paths,
+  worker protocol) run during development.
 - Phase 6 known limitations (round-3 review): (a) i16 snap
   optimality is stated only on the non-wrapping domain —
   over the full i16 range the nearest lattice point can lie

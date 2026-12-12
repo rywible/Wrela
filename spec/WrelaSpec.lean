@@ -13,3 +13,4 @@ import WrelaSpec.Gen
 import WrelaSpec.Contracts
 import WrelaSpec.WasmAudit
 import WrelaSpec.Validate
+import WrelaSpec.Cli
