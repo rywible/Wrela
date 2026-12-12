@@ -53,6 +53,8 @@ def storesOnlyC (prog : CoreProg) : Nat → CoreStmt → Bool
       match lookupFn prog fn with
       | some f => storesOnlyC prog n f.body
       | none => false
+  | n + 1, .catchBreak b ob =>
+      storesOnlyC prog n b && storesOnlyC prog n ob
   | _, _ => true
 
 theorem mem_armBodies_of_findArm : ∀ (arms : ArmList) (tag : Nat)
@@ -144,6 +146,52 @@ theorem eval_preservation : ∀ fuel : Nat,
             simp [evalStmt] at heval
             obtain ⟨rfl, rfl, rfl, rfl⟩ := heval
             exact ⟨⟨hWF, rfl, rfl⟩, fun _ => ⟨rfl, rfl⟩⟩
+        | catchBreak body onBreak =>
+            cases hb : evalStmt prog fuel kind slices env mem body with
+            | none => simp [evalStmt, hb] at heval
+            | some rb =>
+                obtain ⟨e1, m1, c1, f1⟩ := rb
+                have hbRes := IH1 B' prog kind slices env mem body
+                  (e1, m1, c1, f1) (by omega) hWF hb
+                cases f1 with
+                | breakF =>
+                    cases ho : evalStmt prog fuel kind slices e1 m1
+                        onBreak with
+                    | none => simp [evalStmt, hb, ho] at heval
+                    | some ro =>
+                        obtain ⟨e2, m2, c2, f2⟩ := ro
+                        have hoRes := IH1 B' prog kind slices e1 m1
+                          onBreak (e2, m2, c2, f2) (by omega)
+                          hbRes.1.1 ho
+                        simp [evalStmt, hb, ho] at heval
+                        obtain ⟨rfl, rfl, rfl, rfl⟩ := heval
+                        refine ⟨⟨hoRes.1.1,
+                          hoRes.1.2.1.trans hbRes.1.2.1,
+                          hoRes.1.2.2.trans hbRes.1.2.2⟩,
+                          fun hOnly => ?_⟩
+                        have hOnly' : storesOnlyC prog B' body = true ∧
+                            storesOnlyC prog B' onBreak = true := by
+                          simpa [storesOnlyC] using hOnly
+                        exact ⟨(hoRes.2 hOnly'.2).1.trans
+                          (hbRes.2 hOnly'.1).1,
+                          (hoRes.2 hOnly'.2).2.trans
+                          (hbRes.2 hOnly'.1).2⟩
+                | normal =>
+                    simp [evalStmt, hb] at heval
+                    obtain ⟨rfl, rfl, rfl, rfl⟩ := heval
+                    refine ⟨hbRes.1, fun hOnly => ?_⟩
+                    have hOnly' : storesOnlyC prog B' body = true ∧
+                        storesOnlyC prog B' onBreak = true := by
+                      simpa [storesOnlyC] using hOnly
+                    exact hbRes.2 hOnly'.1
+                | returnF v =>
+                    simp [evalStmt, hb] at heval
+                    obtain ⟨rfl, rfl, rfl, rfl⟩ := heval
+                    refine ⟨hbRes.1, fun hOnly => ?_⟩
+                    have hOnly' : storesOnlyC prog B' body = true ∧
+                        storesOnlyC prog B' onBreak = true := by
+                      simpa [storesOnlyC] using hOnly
+                    exact hbRes.2 hOnly'.1
         | breakStmt =>
             simp [evalStmt] at heval
             obtain ⟨rfl, rfl, rfl, rfl⟩ := heval
@@ -658,6 +706,38 @@ theorem eval_bounds_preservation : ∀ fuel : Nat,
             obtain ⟨rfl, rfl, rfl, rfl⟩ := heval
             intro seg _
             rfl
+        | catchBreak body onBreak =>
+            simp only [checkStmt, Bool.and_eq_true_iff] at hCheck
+            cases hb : evalStmt prog fuel kind s₂ env mem body with
+            | none => simp [evalStmt, hb] at heval
+            | some rb =>
+                obtain ⟨e1, m1, c1, f1⟩ := rb
+                have hbEq := IH1 prog kind s₁ s₂ scope retTy env mem
+                  body (e1, m1, c1, f1) hProg hSub hCheck.1 hb
+                cases f1 with
+                | breakF =>
+                    cases ho : evalStmt prog fuel kind s₂ e1 m1
+                        onBreak with
+                    | none => simp [evalStmt, hb, ho] at heval
+                    | some ro =>
+                        obtain ⟨e2, m2, c2, f2⟩ := ro
+                        have hoEq := IH1 prog kind s₁ s₂ scope retTy
+                          e1 m1 onBreak (e2, m2, c2, f2) hProg hSub
+                          hCheck.2 ho
+                        simp [evalStmt, hb, ho] at heval
+                        obtain ⟨rfl, rfl, rfl, rfl⟩ := heval
+                        intro seg hseg
+                        exact (hoEq seg hseg).trans (hbEq seg hseg)
+                | normal =>
+                    simp [evalStmt, hb] at heval
+                    obtain ⟨rfl, rfl, rfl, rfl⟩ := heval
+                    intro seg hseg
+                    exact hbEq seg hseg
+                | returnF v =>
+                    simp [evalStmt, hb] at heval
+                    obtain ⟨rfl, rfl, rfl, rfl⟩ := heval
+                    intro seg hseg
+                    exact hbEq seg hseg
         | breakStmt =>
             simp [evalStmt] at heval
             obtain ⟨rfl, rfl, rfl, rfl⟩ := heval
@@ -805,7 +885,12 @@ theorem eval_bounds_preservation : ∀ fuel : Nat,
                 retTy (.seq body (.assign var
                   (.binop .i64 .add (.var var) (.lit .i64 1)))) = true := by
               simp only [checkStmt, Bool.and_eq_true_iff]
-              refine ⟨hCheck, ?_⟩
+              have hBody : checkStmt prog kind s₁ ((var, .i64) :: scope)
+                  retTy body = true := by
+                have h2 := hCheck
+                simp only [checkStmt, Bool.and_eq_true_iff] at h2
+                exact h2.2
+              refine ⟨hBody, ?_⟩
               simp [checkExpr, scopeHas, scopeTy, typeOfExpr, Ty.isScalar]
             exact IH2 prog kind s₁ s₂ ((var, .i64) :: scope) retTy 0
               (envSet env var (.scalar (BitVec.ofNat 128 lo))) mem
