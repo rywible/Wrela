@@ -12,5 +12,7 @@ import WrelaSpec.Render
 import WrelaSpec.Gen
 import WrelaSpec.Contracts
 import WrelaSpec.WasmAudit
+import WrelaSpec.WasmEncode
 import WrelaSpec.Validate
+import WrelaSpec.CompileDev
 import WrelaSpec.Cli
