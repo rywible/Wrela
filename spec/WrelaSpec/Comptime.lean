@@ -120,23 +120,6 @@ def packLut4 : List Nat → List Nat
   | v :: w :: rest => ((v % 16) + 16 * (w % 16)) :: packLut4 rest
 
 mutual
-/-- Structural size measure for statements (for the elaborator's
-    well-founded recursion, together with the budget). -/
-def stmtSize : CoreStmt → Nat
-  | .seq a b => 1 + stmtSize a + stmtSize b
-  | .ifStmt _ t e => 1 + stmtSize t + stmtSize e
-  | .whileStmt _ b => 1 + stmtSize b
-  | .matchStmt _ arms d => 1 + armsSize arms + stmtSize d
-  | .catchBreak b ob => 1 + stmtSize b + stmtSize ob
-  | .comptimeFor _ _ _ b => 1 + stmtSize b
-  | _ => 1
-
-def armsSize : ArmList → Nat
-  | .nil => 1
-  | .cons _ b rest => 1 + stmtSize b + armsSize rest
-end
-
-mutual
 /-- Elaborate match arms, returning the total budget charge. -/
 def elaborateArmList (prog : CoreProg) (depth budget : Nat)
     (tbl : List Nat) (arms : ArmList) :
@@ -184,32 +167,47 @@ def elaborateStmt (prog : CoreProg) (depth budget : Nat)
         (rewriteExpr e).map (fun e' =>
           (.store slice idx' ty e', tbl, 0)))
   | _, _budget, tbl, .callStmt fn args res =>
-      (rewriteExprList args).map (fun args' =>
-        (.callStmt fn args' res, tbl, 0))
+      match lookupFn prog fn with
+      | some f =>
+          if f.isComptime then none
+          else (rewriteExprList args).map (fun args' =>
+            (.callStmt fn args' res, tbl, 0))
+      | none =>
+          (rewriteExprList args).map (fun args' =>
+            (.callStmt fn args' res, tbl, 0))
   | _, 0, _, .assignComptime _ _ _ => none
   | _, _budget + 1, tbl, .assignComptime name fn args =>
       match lookupFn prog fn with
       | none => none
       | some callee =>
           if !callee.isComptime || !(callee.kind = .pure) ||
-              !callee.retTy.isScalar || stmtContainsLoad callee.body
+              !callee.retTy.isScalar ||
+              loadsInCallGraph prog (prog.fns.length + 1) callee.body
             then none
           else
             (evalClosedArgs args).bind (fun (vals, _) =>
               match evalPure prog fn vals defaultMem comptimeFuel with
               | some (.scalar bits) =>
-                  some (.assign name (.lit callee.retTy bits), tbl, 1)
+                  if (Val.maskToWidth callee.retTy.scalarWidth bits).toNat
+                      == bits.toNat then
+                    some (.assign name (.lit callee.retTy bits), tbl, 1)
+                  else none
               | _ => none)
   | depth, budget, tbl, .comptimeFor var lo hi body =>
       if hi < lo then
-        some (.assign var (.lit .i64 (BitVec.ofNat 128 lo)), tbl, 0)
+        if lo < 2 ^ 63 then
+          some (.assign var (.lit .i64 (BitVec.ofNat 128 lo)), tbl, 0)
+        else none
       else if hi = lo then
-        some (.seq (.assign (cfFlagFor depth) (.lit .i64 0))
-          (.seq .skip
-            (.ifStmt (.binop .i64 .eq (.var (cfFlagFor depth))
-                (.lit .i64 0))
-              (.assign var (.lit .i64 (BitVec.ofNat 128 hi))) .skip)),
-          tbl, 0)
+        if hi < 2 ^ 63 then
+          some (.seq (.assign (cfFlagFor depth) (.lit .i64 0))
+            (.seq .skip
+              (.ifStmt (.binop .i64 .eq (.var (cfFlagFor depth))
+                  (.lit .i64 0))
+                (.assign var (.lit .i64 (BitVec.ofNat 128 hi))) .skip)),
+            tbl, 0)
+        else none
+      else if 2 ^ 63 ≤ hi then none
       else if hi - lo > budget then none
       else
         let form : CoreStmt :=
@@ -287,7 +285,7 @@ def elaborateFns : CoreProg → List CoreFn → Nat → List Nat →
                 ((comptimeForVars f.body).map (fun v => (v, Ty.i64)) ++
                   (List.range (comptimeDepth f.body + 1)).map
                     (fun d => (cfFlagFor d, Ty.i64))).filter
-                  (fun p => !f.locals.contains p)
+                  (fun p => !f.locals.contains p && !f.params.contains p)
               ({ f with body := body', locals := f.locals ++ extraLocals } :: rest', tbl'', c + c2)))
 
 /-- Lower all compile-time constructs: `@comptime` calls (via the
@@ -516,7 +514,8 @@ theorem elaborateStmt_assignComptime {prog : CoreProg} {f : CoreFn}
     (hcomp : f.isComptime = true)
     (hkind : f.kind = .pure)
     (hret : f.retTy.isScalar = true)
-    (hload : stmtContainsLoad f.body = false)
+    (hload : loadsInCallGraph prog (prog.fns.length + 1) f.body = false)
+    (hnorm : Val.maskToWidth f.retTy.scalarWidth bits = bits)
     (hargs : evalExprList .pure [] [] defaultMem args =
       some (vals, c0))
     (hval : evalPure prog fn vals defaultMem comptimeFuel =
@@ -525,7 +524,7 @@ theorem elaborateStmt_assignComptime {prog : CoreProg} {f : CoreFn}
       some (.assign name (.lit f.retTy bits), tbl, 1) := by
   have hval' : evalPure prog fn vals defaultMem 100000 =
       some (.scalar bits) := hval
-  simp [elaborateStmt, evalClosedArgs, hfn, hcomp, hkind, hret, hload, hargs,
+  simp [elaborateStmt, evalClosedArgs, hfn, hcomp, hkind, hret, hload, hnorm, hargs,
     hval', comptimeFuel]
 
 /-- A pure `@comptime` function whose body is a single return
@@ -572,6 +571,55 @@ theorem staging_sound_assignComptime {prog : CoreProg} {f : CoreFn}
       all_goals simp [evalExpr, Val.ofTy, Ty.scalarWidth]
       all_goals exact hnorm
     simp [evalStmt, hexpr, envSet]
+
+/-- End-to-end staging for one comptime assignment: the elaborated
+    literal assignment and the original runtime `assignComptime`
+    agree on the resulting environment binding and memory. -/
+theorem elaborate_assignComptime_sound {prog : CoreProg} {f : CoreFn}
+    {tbl : List Nat} {name fn : String} {args : ExprList}
+    {vals : List Val} {c0 : CovMask} {bits : BitVec 128} {e2 : Env}
+    {c2 : CovMask}
+    (hfn : lookupFn prog fn = some f)
+    (hcomp : f.isComptime = true)
+    (hkind : f.kind = .pure)
+    (hret : f.retTy.isScalar = true)
+    (hnorm : Val.maskToWidth f.retTy.scalarWidth bits = bits)
+    (hload : loadsInCallGraph prog (prog.fns.length + 1) f.body = false)
+    (hargs : evalExprList .pure [] [] defaultMem args =
+      some (vals, c0))
+    (hcallee : evalStmt prog comptimeFuel f.kind f.slices
+        (envInit f vals) defaultMem f.body =
+      some (e2, defaultMem, c2, .returnF (.scalar bits))) :
+    ∀ (stmt' : CoreStmt) (tbl' : List Nat)
+      (r1 r2 : Env × Mem × CovMask × Flow),
+      elaborateStmt prog 0 comptimeFuel tbl
+          (.assignComptime name fn args) =
+        some (stmt', tbl', 1) →
+      evalStmt prog (comptimeFuel + 1) .pure [] [] defaultMem
+          (.assignComptime name fn args) = some r1 →
+      evalStmt prog (comptimeFuel + 1) .pure [] [] defaultMem stmt' =
+        some r2 →
+      r1.1 = r2.1 ∧ r1.2.1 = r2.2.1 := by
+  intro stmt' tbl' r1 r2 helab h1 h2
+  have hval : evalPure prog fn vals defaultMem comptimeFuel =
+      some (.scalar bits) := by
+    simp [evalPure, hfn, hcallee]
+  have hform : elaborateStmt prog 0 comptimeFuel tbl
+        (.assignComptime name fn args) =
+      some (.assign name (.lit f.retTy bits), tbl, 1) :=
+    elaborateStmt_assignComptime hfn hcomp hkind hret hload hnorm hargs
+      hval
+  rw [hform] at helab
+  simp only [Option.some.injEq, Prod.mk.injEq] at helab
+  obtain ⟨rfl, _, _⟩ := helab
+  obtain ⟨hstmt1, hstmt2⟩ := staging_sound_assignComptime hfn hcomp
+    hret hnorm hargs hcallee
+  rw [hstmt1] at h1
+  rw [hstmt2] at h2
+  injection h1 with h1'
+  injection h2 with h2'
+  rw [← h1', ← h2']
+  exact ⟨rfl, rfl⟩
 
 theorem evalPure_fuel_zero {prog : CoreProg} {fn : String}
     {args : List Val} {mem : Mem} :
