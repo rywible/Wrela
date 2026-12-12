@@ -325,7 +325,8 @@ def desugarStmt (retTy : Ty) (scope : Scope) : SurfStmt → Option CoreStmt
       (desugarExpr scope e).map (fun e' =>
         if typeOfExpr scope e' == some retTy then .returnStmt e'
         else .returnStmt (.castE retTy e'))
-  | .returnStmt none => some (.returnStmt (.lit .void 0))
+  | .returnStmt none =>
+      if retTy == .void then some (.returnStmt (.lit .void 0)) else none
 end
 
 def optAttrs : List String :=
