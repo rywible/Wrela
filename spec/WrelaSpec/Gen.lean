@@ -1312,6 +1312,7 @@ def edgePool : List UInt8 :=
   [0, 1, 2, 127, 128, 254, 255] ++
   [0, 0, 0, 128] ++ [255, 255, 255, 127] ++
   [0, 128] ++ [255, 127] ++ [0, 1, 0, 255] ++
+  [0, 64] ++ [0, 8] ++
   hammingCodewords
 
 /-- Edge-biased buffer generator: `len` bytes cycling through the
@@ -1736,29 +1737,46 @@ def hasComptimeForArmList : ArmList → Bool
   | .cons _ b rest => hasComptimeFor b || hasComptimeForArmList rest
 end
 
+/- Whether a statement contains a `@bake_lut4`. -/
+mutual
+def hasBakeLut : CoreStmt → Bool
+  | .bakeLut _ _ => true
+  | .seq a b => hasBakeLut a || hasBakeLut b
+  | .comptimeFor _ _ _ b => hasBakeLut b
+  | .ifStmt _ t e => hasBakeLut t || hasBakeLut e
+  | .whileStmt _ b => hasBakeLut b
+  | .matchStmt _ arms d => hasBakeLutArmList arms || hasBakeLut d
+  | .catchBreak a b => hasBakeLut a || hasBakeLut b
+  | _ => false
+
+def hasBakeLutArmList : ArmList → Bool
+  | .nil => false
+  | .cons _ b rest => hasBakeLut b || hasBakeLutArmList rest
+end
+
 /-- The comptime-tier wrapper function: a `@comptime` pure function
-    wrapping a generated pure expression, with a constant-bound
-    `comptimeFor`, a `@bake_lut4`, and `size_of`/`offset_of`
-    queries. -/
-def comptimeWrapperFn (n : Nat) (seed : Nat) : CoreFn :=
+    wrapping a generated pure expression `decodeExpr n exprSeed`,
+    with a constant-bound `comptimeFor`, a `@bake_lut4`, and
+    `size_of`/`offset_of` queries. -/
+def comptimeWrapperFn (n exprSeed : Nat) : CoreFn :=
   { name := "tier", kind := .pure, isComptime := true, params := [],
     locals := [("x", .i64), ("__call_void", .void)], slices := [],
-    body := .seq (.assign "x" (decodeExpr n seed))
+    body := .seq (.assign "x" (decodeExpr n exprSeed))
       (.seq (.comptimeFor "i" 0 3
               (.bakeLut 0 (.cons (.lit .i32 7) .nil)))
         (.returnStmt (.binop .i64 .add (.sizeOfE .i64)
           (.offsetOfE (.cons .i32 .nil) 0)))),
     retTy := .i64 }
 
-/-- Comptime-tier candidate: the wrapper prepended to a decoded
-    program. -/
+/-- Comptime-tier candidate: split the seed into a base-program
+    seed and a wrapped-expression seed, prepend the wrapper. -/
 def tierCandidate (n seed : Nat) : CoreProg :=
-  { fns := comptimeWrapperFn n seed :: (decodeProg n seed).fns,
-    tableBytes := (decodeProg n seed).tableBytes }
+  { fns := comptimeWrapperFn n (unpairN seed).2 ::
+      (decodeProg n (unpairN seed).1).fns,
+    tableBytes := (decodeProg n (unpairN seed).1).tableBytes }
 
-/-- The comptime generator tier: wrap generated pure expressions
-    in a `@comptime` function, kept iff the checker accepts the
-    result, else the comptime probe program. -/
+/-- The comptime generator tier: kept iff the checker accepts the
+    candidate, else the comptime probe program. -/
 def genComptimeCoreProg (n seed : Nat) : CoreProg :=
   if checkProg (tierCandidate n seed) then tierCandidate n seed
   else comptimeProbeProg
@@ -1778,10 +1796,55 @@ theorem genComptime_content (n seed : Nat) :
   unfold genComptimeCoreProg
   by_cases h : checkProg (tierCandidate n seed) = true
   · rw [ite_eq_left h]
-    exact ⟨comptimeWrapperFn n seed, by simp [tierCandidate], rfl,
-      by simp [comptimeWrapperFn, hasComptimeFor]⟩
+    exact ⟨comptimeWrapperFn n (unpairN seed).2, by simp [tierCandidate],
+      rfl, by simp [comptimeWrapperFn, hasComptimeFor]⟩
   · rw [ite_eq_right h]
     exact ⟨comptimeProbeFn, by simp [comptimeProbeProg], rfl, by decide⟩
+
+/-- The tier actually emits a wrapped candidate for some seed:
+    the seed splits into the default program and the literal
+    expression `7`, and the candidate passes the checker. -/
+theorem genComptime_tier_exhibits :
+    ∃ seed, genComptimeCoreProg (depthProg defaultCoreProg) seed =
+        tierCandidate (depthProg defaultCoreProg) seed ∧
+      decodeExpr (depthProg defaultCoreProg) (unpairN seed).2 =
+        .lit .i64 7 ∧
+      hasBakeLut (comptimeWrapperFn (depthProg defaultCoreProg)
+        (unpairN seed).2).body = true ∧
+      hasComptimeFor (comptimeWrapperFn (depthProg defaultCoreProg)
+        (unpairN seed).2).body = true := by
+  have hdecP : decodeProg (depthProg defaultCoreProg)
+      (encProg defaultCoreProg) = defaultCoreProg :=
+    decodeProg_encProg _ _ (by omega)
+  have hdecE : decodeExpr (depthProg defaultCoreProg)
+      (encExpr (.lit .i64 7)) = .lit .i64 7 :=
+    decodeExpr_encExpr _ _ (by decide)
+  have hcheck : checkProg (tierCandidate (depthProg defaultCoreProg)
+      (pairN (encProg defaultCoreProg) (encExpr (.lit .i64 7)))) = true := by
+    have htc : tierCandidate (depthProg defaultCoreProg)
+        (pairN (encProg defaultCoreProg) (encExpr (.lit .i64 7))) =
+        { fns := comptimeWrapperFn (depthProg defaultCoreProg)
+            (encExpr (.lit .i64 7)) :: defaultCoreProg.fns,
+          tableBytes := defaultCoreProg.tableBytes } := by
+      simp [tierCandidate, unpairN_pairN, hdecP]
+    rw [htc]
+    simp only [comptimeWrapperFn, hdecE]
+    simp [defaultCoreProg, fnWitness,
+      checkProg, checkStmt, checkExpr, checkExprList, checkArmList,
+      slicesPairwiseDisjoint, kindLe, lookupFn, scopeHas, scopeTy,
+      typeOfExpr, slicesSubset, assignsVar, assignsFlag,
+      containsComptimeForVar, containsOuterBreak, loadsInCallGraph,
+      exprContainsLoad, exprListContainsLoad, armLoadsInCallGraph,
+      Ty.sizeOf, segSize]
+    decide
+  refine ⟨pairN (encProg defaultCoreProg) (encExpr (.lit .i64 7)),
+    ?_, ?_, ?_, ?_⟩
+  · unfold genComptimeCoreProg
+    rw [ite_eq_left hcheck]
+  · rw [unpairN_pairN]
+    exact hdecE
+  · simp [comptimeWrapperFn, hasBakeLut, unpairN_pairN]
+  · simp [comptimeWrapperFn, hasComptimeFor, unpairN_pairN]
 
 /-- Every pool byte occurs in `genBuffers` at any seed, given a
     buffer at least one full pool cycle long. -/
@@ -1791,7 +1854,7 @@ theorem genBuffers_edge_mem_all (seed len : Nat)
   obtain ⟨idx, hidxmem, hidxeq⟩ :=
     List.mem_map.mp (mem_map_getD_range edgePool v hv)
   have hidxlt : idx < edgePool.length := List.mem_range.mp hidxmem
-  have hL : edgePool.length = 39 := by decide
+  have hL : edgePool.length = 43 := by decide
   by_cases hle : seed % edgePool.length ≤ idx
   · apply List.mem_map.mpr
     refine ⟨idx - seed % edgePool.length,
@@ -1833,5 +1896,315 @@ theorem mutateByte_rejects_of_lex_none (b : ByteArray) (i : Nat)
     (v : UInt8) (h : lex (mutateByte b i v) = none) :
     oracleRejects (mutateByte b i v) = true :=
   oracle_rejects_of_lex_none _ h
+
+
+/-- Lane saturation witness: `satAdd8` over all-127 lanes sets the
+    covSat8/covSat8Max bits through the lane path. -/
+def laneSat8Prog : CoreProg :=
+  ⟨[{ name := "f", kind := .pure, isComptime := false, params := [],
+      locals := [("__call_void", .void)], slices := [],
+      body := .returnStmt (.laneE .satAdd8
+        (.lit .v128 (BitVec.ofNat 128 (127 * (256 ^ 16 - 1) / 255)))
+        (.lit .v128 (BitVec.ofNat 128 (127 * (256 ^ 16 - 1) / 255)))),
+      retTy := .v128 }], ofBytesList []⟩
+
+/-- Lane saturation witness: `satAdd16` over all-32767 lanes. -/
+def laneSat16Prog : CoreProg :=
+  ⟨[{ name := "f", kind := .pure, isComptime := false, params := [],
+      locals := [("__call_void", .void)], slices := [],
+      body := .returnStmt (.laneE .satAdd16
+        (.lit .v128 (BitVec.ofNat 128 (32767 * (65536 ^ 8 - 1) / 65535)))
+        (.lit .v128 (BitVec.ofNat 128 (32767 * (65536 ^ 8 - 1) / 65535)))),
+      retTy := .v128 }], ofBytesList []⟩
+
+/-- q15 fixed-point carry witness. -/
+def fixCarryQ15Prog : CoreProg :=
+  ⟨[{ name := "f", kind := .pure, isComptime := false, params := [],
+      locals := [("__call_void", .void)], slices := [],
+      body := .returnStmt (.binop .q15 .add (.lit .q15 16384)
+        (.lit .q15 16384)),
+      retTy := .q15 }], ofBytesList []⟩
+
+/-- q12 fixed-point carry witness. -/
+def fixCarryQ12Prog : CoreProg :=
+  ⟨[{ name := "f", kind := .pure, isComptime := false, params := [],
+      locals := [("__call_void", .void)], slices := [],
+      body := .returnStmt (.binop .q12 .add (.lit .q12 2048)
+        (.lit .q12 2048)),
+      retTy := .q12 }], ofBytesList []⟩
+
+/-- Exhaustive-arms match witness (tags 0, 1, 2 plus default). -/
+def matchExhaustiveProg : CoreProg :=
+  ⟨[{ name := "f", kind := .pure, isComptime := false, params := [],
+      locals := [("__call_void", .void)], slices := [],
+      body := .matchStmt (.lit .i32 2)
+        (.cons 0 (.returnStmt (.lit .i32 10))
+        (.cons 1 (.returnStmt (.lit .i32 11))
+        (.cons 2 (.returnStmt (.lit .i32 12)) .nil)))
+        (.returnStmt (.lit .i32 99)),
+      retTy := .i32 }], ofBytesList []⟩
+
+/-- `evalSeg` write witness (sets covScratch via the evalSeg
+    disjunct). -/
+def evalSegProg : CoreProg :=
+  ⟨[{ name := "f", kind := .step, isComptime := false, params := [],
+      locals := [("__call_void", .void)],
+      slices := [{ seg := .evalSeg, off := 0, len := segSize .evalSeg,
+                   isMut := true }],
+      body := .seq
+        (.store { seg := .evalSeg, off := 0, len := segSize .evalSeg,
+                  isMut := true } (.lit .i32 0) .i32 (.lit .i32 1))
+        (.returnStmt (.lit .i32 0)),
+      retTy := .i32 }], ofBytesList []⟩
+
+def smallMemEval : Mem :=
+  ⟨ofBytesList [], ofBytesList [], ofBytesList [], ofBytesList [],
+   ofBytesList (List.replicate 16 0), ofBytesList []⟩
+
+/-- Lane saturation activation (covSat8 + covSat8Max via satAdd8). -/
+theorem gen_lane_sat8_activation :
+    ∃ seed, genCoreProg (depthProg laneSat8Prog) seed = laneSat8Prog ∧
+      ((evalStep laneSat8Prog "f" defaultMem 1000).map
+        (fun r => r.2.1 &&& (1 : BitVec 64))).getD 0 ≠ 0 ∧
+      ((evalStep laneSat8Prog "f" defaultMem 1000).map
+        (fun r => r.2.1 &&& (512 : BitVec 64))).getD 0 ≠ 0 := by
+  have hgen : ∃ seed, genCoreProg (depthProg laneSat8Prog) seed =
+      laneSat8Prog :=
+    gen_complete laneSat8Prog (by decide) (by omega)
+  obtain ⟨seed, hseed⟩ := hgen
+  exact ⟨seed, hseed, by decide, by decide⟩
+
+/-- Lane saturation activation (covSat16 + covSat16Max via satAdd16). -/
+theorem gen_lane_sat16_activation :
+    ∃ seed, genCoreProg (depthProg laneSat16Prog) seed = laneSat16Prog ∧
+      ((evalStep laneSat16Prog "f" defaultMem 1000).map
+        (fun r => r.2.1 &&& (2 : BitVec 64))).getD 0 ≠ 0 ∧
+      ((evalStep laneSat16Prog "f" defaultMem 1000).map
+        (fun r => r.2.1 &&& (2048 : BitVec 64))).getD 0 ≠ 0 := by
+  have hgen : ∃ seed, genCoreProg (depthProg laneSat16Prog) seed =
+      laneSat16Prog :=
+    gen_complete laneSat16Prog (by decide) (by omega)
+  obtain ⟨seed, hseed⟩ := hgen
+  exact ⟨seed, hseed, by decide, by decide⟩
+
+/-- q15 fixed-point carry activation. -/
+theorem gen_fixCarry_q15_activation :
+    ∃ seed, genCoreProg (depthProg fixCarryQ15Prog) seed =
+        fixCarryQ15Prog ∧
+      ((evalStep fixCarryQ15Prog "f" defaultMem 1000).map
+        (fun r => r.2.1 &&& (4 : BitVec 64))).getD 0 ≠ 0 := by
+  have hgen : ∃ seed, genCoreProg (depthProg fixCarryQ15Prog) seed =
+      fixCarryQ15Prog :=
+    gen_complete fixCarryQ15Prog (by decide) (by omega)
+  obtain ⟨seed, hseed⟩ := hgen
+  exact ⟨seed, hseed, by decide⟩
+
+/-- q12 fixed-point carry activation. -/
+theorem gen_fixCarry_q12_activation :
+    ∃ seed, genCoreProg (depthProg fixCarryQ12Prog) seed =
+        fixCarryQ12Prog ∧
+      ((evalStep fixCarryQ12Prog "f" defaultMem 1000).map
+        (fun r => r.2.1 &&& (4 : BitVec 64))).getD 0 ≠ 0 := by
+  have hgen : ∃ seed, genCoreProg (depthProg fixCarryQ12Prog) seed =
+      fixCarryQ12Prog :=
+    gen_complete fixCarryQ12Prog (by decide) (by omega)
+  obtain ⟨seed, hseed⟩ := hgen
+  exact ⟨seed, hseed, by decide⟩
+
+/-- Exhaustive-arms match activation. -/
+theorem gen_match_exhaustive_activation :
+    ∃ seed, genCoreProg (depthProg matchExhaustiveProg) seed =
+        matchExhaustiveProg ∧
+      ((evalStep matchExhaustiveProg "f" defaultMem 1000).map
+        (fun r => r.2.1 &&& (64 : BitVec 64))).getD 0 ≠ 0 := by
+  have hgen : ∃ seed, genCoreProg (depthProg matchExhaustiveProg) seed =
+      matchExhaustiveProg :=
+    gen_complete matchExhaustiveProg (by decide) (by omega)
+  obtain ⟨seed, hseed⟩ := hgen
+  exact ⟨seed, hseed, by decide⟩
+
+/-- evalSeg write activation. -/
+theorem gen_evalSeg_activation :
+    ∃ seed, genCoreProg (depthProg evalSegProg) seed = evalSegProg ∧
+      ((evalStep evalSegProg "f" smallMemEval 1000).map
+        (fun r => r.2.1 &&& (128 : BitVec 64))).getD 0 ≠ 0 := by
+  have hgen : ∃ seed, genCoreProg (depthProg evalSegProg) seed =
+      evalSegProg :=
+    gen_complete evalSegProg (by decide) (by omega)
+  obtain ⟨seed, hseed⟩ := hgen
+  exact ⟨seed, hseed, by decide⟩
+
+/-- Surface witness for the `decl` grammar bucket. -/
+def declProgSurf : SurfProg :=
+  ⟨[{ name := "f", attrs := ["pure"], params := [], retTy := some .void,
+      body := .block (.cons (.decl "x" .i32 none) (.cons .skip .nil)) }]⟩
+
+def declProgCore : CoreProg :=
+  ⟨[{ name := "f", kind := .pure, isComptime := false, params := [],
+      locals := [("x", .i32), ("__call_void", .void)], slices := [],
+      body := .seq (.assign "x" (.lit .i32 0)) .skip,
+      retTy := .void }], ofBytesList []⟩
+
+theorem desugar_declProgSurf :
+    desugar declProgSurf = some declProgCore := by
+  simp [declProgSurf, declProgCore, desugar, desugarFn, desugarStmt,
+    desugarStmtList, seqOfList, fnKindOfAttrs, segWindows, collectSegs,
+    collectSegsList', collectSegsExpr, collectSegsList,
+    collectDecls, collectDeclsList, collectAssigns, collectAssignsList,
+    collectForVars, collectForVarsList, dedupByName, desugarFnList]
+
+/-- Surface witness for the `forLoop` grammar bucket. -/
+def forLoopProgSurf : SurfProg :=
+  ⟨[{ name := "f", attrs := ["pure"], params := [], retTy := some .void,
+      body := .forLoop "i" (.lit .i64 0) (.lit .i64 3) .skip }]⟩
+
+def forLoopProgCore : CoreProg :=
+  ⟨[{ name := "f", kind := .pure, isComptime := false, params := [],
+      locals := [("i", .i64), ("__call_void", .void)], slices := [],
+      body := .seq (.assign "i" (.castE .i64 (.lit .i64 0)))
+        (.whileStmt (.binop .i64 .lt (.var "i") (.castE .i64 (.lit .i64 3)))
+          (.seq .skip (.assign "i"
+            (.binop .i64 .add (.var "i") (.lit .i64 1))))),
+      retTy := .void }], ofBytesList []⟩
+
+theorem desugar_forLoopProgSurf :
+    desugar forLoopProgSurf = some forLoopProgCore := by
+  simp [forLoopProgSurf, forLoopProgCore, desugar, desugarFn, desugarStmt,
+    desugarExpr, seqOfList, fnKindOfAttrs, segWindows, collectSegs,
+    collectSegsList', collectSegsExpr, collectSegsList,
+    collectDecls, collectDeclsList, collectAssigns, collectAssignsList,
+    collectForVars, collectForVarsList, dedupByName, desugarFnList,
+    typeOfSurf, Ty.scalarWidth]
+
+/-- The remaining two grammar buckets (`decl`, `forLoop`) are
+    activated by surface programs whose desugarings are generated. -/
+theorem gen_covMask_activation_surf :
+    ∀ v : BitVec 64, v = 2 ∨ v = 64 →
+      ∃ seed, ∃ (sp : SurfProg) (cp : CoreProg),
+        genCoreProg (depthProg cp) seed = cp ∧
+          desugar sp = some cp ∧
+          ((surfCovMask sp) &&& v) ≠ 0 := by
+  have hgendecl : ∃ seed, genCoreProg (depthProg declProgCore) seed =
+      declProgCore :=
+    gen_complete declProgCore (by decide) (by omega)
+  have hgenfor : ∃ seed, genCoreProg (depthProg forLoopProgCore) seed =
+      forLoopProgCore :=
+    gen_complete forLoopProgCore (by decide) (by omega)
+  obtain ⟨sdecl, hsdecl⟩ := hgendecl
+  obtain ⟨sfor, hsfor⟩ := hgenfor
+  intro v hv
+  rcases hv with rfl | rfl
+  · exact ⟨sdecl, declProgSurf, declProgCore, hsdecl,
+      desugar_declProgSurf, by decide⟩
+  · exact ⟨sfor, forLoopProgSurf, forLoopProgCore, hsfor,
+      desugar_forLoopProgSurf, by decide⟩
+
+
+theorem edgePool_contains_boundaries :
+    (0 : UInt8) ∈ edgePool ∧ (1 : UInt8) ∈ edgePool ∧
+    (255 : UInt8) ∈ edgePool ∧ (128 : UInt8) ∈ edgePool ∧
+    (127 : UInt8) ∈ edgePool ∧ (64 : UInt8) ∈ edgePool ∧
+    (8 : UInt8) ∈ edgePool := by
+  decide
+
+/-- Binary popcount (structural, via `Nat.testBit` over 8 bits). -/
+def popcountNat (n : Nat) : Nat :=
+  ((List.range 8).filter (fun i => n.testBit i)).length
+
+/-- Hamming distance between two bytes (popcount of the xor). -/
+def hammingDist (a b : UInt8) : Nat := popcountNat (a ^^^ b).toNat
+
+/-- The 16 codewords are pairwise at Hamming distance at least 4
+    (the extended `[8,4,4]` code). -/
+theorem hamming_codewords_min_dist :
+    ∀ a ∈ hammingCodewords, ∀ b ∈ hammingCodewords, a ≠ b →
+      4 ≤ hammingDist a b := by
+  decide
+
+/-- Renderability predicate (boolean form of the round-trip
+    fragment conditions). -/
+def renderableBool (p : CoreProg) : Bool :=
+  (p.tableBytes == ofBytesList []) &&
+  p.fns.all (fun f =>
+    (surfStmtOfCore f.body).isSome &&
+    surfStmtOk ((surfStmtOfCore f.body).getD .skip) &&
+    coreStmtOk f.retTy (fnScopeOf f ((surfStmtOfCore f.body).getD .skip))
+      f.body &&
+    decide (f.locals =
+      fnLocalsOf f ((surfStmtOfCore f.body).getD .skip)) &&
+    decide (segWindows (collectSegs ((surfStmtOfCore f.body).getD .skip)) =
+      some f.slices))
+
+theorem renderableBool_of_fnRoundTripOk (p : CoreProg)
+    (htable : p.tableBytes = ofBytesList [])
+    (hFn : ∀ f ∈ p.fns, fnRoundTripOk f) :
+    renderableBool p = true := by
+  unfold renderableBool
+  rw [htable]
+  simp only [beq_self_eq_true, Bool.true_and, List.all_eq_true]
+  intro f hf
+  obtain ⟨body', hbody, hokb, -, -, -, -, hstmt, hlocals, hslices⟩ :=
+    hFn f hf
+  simp only [hbody, Option.isSome_some, Bool.true_and, Option.getD_some,
+    Bool.and_eq_true]
+  exact ⟨⟨⟨hokb, hstmt⟩, by simp [hlocals]⟩, by simp [hslices]⟩
+
+theorem renderableBool_defaultCoreProg :
+    renderableBool defaultCoreProg = true := by
+  apply renderableBool_of_fnRoundTripOk _ rfl
+  intro f hf
+  simp [defaultCoreProg] at hf
+  subst hf
+  exact fnRoundTripOk_example
+
+/-- Generator variant filtered for renderability as well as
+    checking, so every emitted program round-trips through the
+    hostile renderer (no `invalid;` fallbacks). -/
+def genRenderableCoreProg (n seed : Nat) : CoreProg :=
+  if checkProg (decodeProg n seed) && renderableBool (decodeProg n seed)
+  then decodeProg n seed else defaultCoreProg
+
+theorem genRenderable_sound (n seed : Nat) :
+    checkProg (genRenderableCoreProg n seed) = true ∧
+      renderableBool (genRenderableCoreProg n seed) = true := by
+  unfold genRenderableCoreProg
+  by_cases h : (checkProg (decodeProg n seed) &&
+      renderableBool (decodeProg n seed)) = true
+  · rw [ite_eq_left h]
+    simp only [Bool.and_eq_true] at h
+    exact h
+  · rw [ite_eq_right h]
+    exact ⟨checkProg_defaultCoreProg, renderableBool_defaultCoreProg⟩
+
+theorem genRenderable_complete (p : CoreProg)
+    (hcheck : checkProg p = true)
+    (hFn : ∀ f ∈ p.fns, fnRoundTripOk f)
+    (htable : p.tableBytes = ofBytesList [])
+    (hdepth : depthProg p ≤ n) :
+    ∃ seed, genRenderableCoreProg n seed = p := by
+  refine ⟨encProg p, ?_⟩
+  have hdec : decodeProg n (encProg p) = p :=
+    decodeProg_encProg n p hdepth
+  unfold genRenderableCoreProg
+  rw [hdec, ite_eq_left (by
+    simp only [Bool.and_eq_true]
+    exact ⟨hcheck, renderableBool_of_fnRoundTripOk p htable hFn⟩)]
+
+/-- Mutations that fail at the parse stage are mandatory rejects. -/
+theorem mutateByte_rejects_of_parse_none (b : ByteArray) (i : Nat)
+    (v : UInt8) (toks : List Token)
+    (hlex : lex (mutateByte b i v) = some toks)
+    (hparse : parse toks = none) :
+    oracleRejects (mutateByte b i v) = true :=
+  oracle_rejects_of_parse_none _ _ hlex hparse
+
+/-- Mutations that fail at the desugar stage are mandatory rejects. -/
+theorem mutateByte_rejects_of_desugar_none (b : ByteArray) (i : Nat)
+    (v : UInt8) (toks : List Token) (sp : SurfProg)
+    (hlex : lex (mutateByte b i v) = some toks)
+    (hparse : parse toks = some sp)
+    (hdes : desugar sp = none) :
+    oracleRejects (mutateByte b i v) = true :=
+  oracle_rejects_of_desugar_none _ _ _ hlex hparse hdes
 
 end WrelaSpec
