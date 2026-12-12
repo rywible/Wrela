@@ -74,7 +74,9 @@ def desugarExprList (scope : Scope) : SurfExprList →
           .cons e' rest'))
 
 def desugarExpr (scope : Scope) : SurfExpr → Option CoreExpr
-  | .lit ty n => some (.lit ty (BitVec.ofNat 128 n))
+  | .lit ty n =>
+      if n < 2 ^ ty.scalarWidth then some (.lit ty (BitVec.ofNat 128 n))
+      else none
   | .var name => some (.var name)
   | .binop op a b =>
       (typeOfSurf scope a).bind (fun ta =>
@@ -225,7 +227,9 @@ def segWindows : List (String × Bool) → Option (List SliceRef)
   | (name, ismut) :: rest =>
       (segmentOfName name).bind (fun seg =>
         (segWindows rest).map (fun ws =>
-          if ws.any (fun w => w.seg == seg) then ws
+          if ws.any (fun w => w.seg == seg) then
+            ws.map (fun w =>
+              if w.seg == seg then { w with isMut := w.isMut || ismut } else w)
           else { seg := seg, off := 0, len := segSize seg, isMut := ismut } :: ws))
 
 mutual
@@ -254,7 +258,7 @@ def desugarStmtList (retTy : Ty) (scope : Scope) : SurfStmtList →
 def desugarStmt (retTy : Ty) (scope : Scope) : SurfStmt → Option CoreStmt
   | .skip => some .skip
   | .block ss => (desugarStmtList retTy scope ss).map seqOfList
-  | .decl name _ none => some (.assign name (.lit .i32 0))
+  | .decl name ty none => some (.assign name (.lit ty 0))
   | .decl name ty (some e) =>
       (desugarExpr scope e).map (fun e' =>
         if typeOfExpr scope e' == some ty then .assign name e'
@@ -386,7 +390,7 @@ def collectAssignsList (base : Scope) : SurfStmtList →
     List (String × Ty)
   | .nil => []
   | .cons s rest => collectAssigns base s ++
-      collectAssignsList base rest
+      collectAssignsList (base ++ collectAssigns base s) rest
 
 def collectAssignsArmList (base : Scope) : SurfArmList →
     List (String × Ty)
@@ -421,5 +425,36 @@ def desugarFnList : List SurfFn → Option (List CoreFn)
 def desugar (p : SurfProg) : Option CoreProg :=
   (desugarFnList p.fns).map (fun fns =>
     { fns := fns, tableBytes := ofBytesList [] })
+
+/-- Regression (Phase 4 review round 2, finding 6): an uninitialized
+    `let` must keep its declared type, not default to `i32`. -/
+theorem desugar_decl_none_ty_example :
+    desugarStmt .void [("x", .i64)] (.decl "x" .i64 none) =
+      some (.assign "x" (.lit .i64 0)) := rfl
+
+/-- Regression (finding 7): a segment window is mutable iff the
+    segment is stored to anywhere, regardless of use order. -/
+theorem segWindows_mutable_any_order_example :
+    segWindows [("state", true), ("state", false)] =
+      some [{ seg := .state, off := 0, len := segSize .state,
+              isMut := true }] ∧
+    segWindows [("state", false), ("state", true)] =
+      some [{ seg := .state, off := 0, len := segSize .state,
+              isMut := true }] := by
+  simp [segWindows, segmentOfName]
+
+/-- Regression (finding 8): assignments thread earlier assignments
+    through the scope, so `z = y` after `y = 1` infers `z`. -/
+theorem collectAssigns_threading_example :
+    collectAssigns [] (.block (.cons (.assign "y" (.lit .i32 1))
+      (.cons (.assign "z" (.var "y")) .nil))) = [("y", .i32), ("z", .i32)] := by
+  simp [collectAssigns, collectAssignsList, typeOfSurf, scopeTy]
+
+/-- Regression (finding 9): out-of-range literals are rejected
+    instead of silently truncated. -/
+theorem desugarExpr_lit_range_example :
+    desugarExpr [] (.lit .i8 256) = none ∧
+    desugarExpr [] (.lit .i8 255) = some (.lit .i8 255) := by
+  simp [desugarExpr, Ty.scalarWidth]
 
 end WrelaSpec
