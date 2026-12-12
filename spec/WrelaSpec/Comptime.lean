@@ -49,6 +49,8 @@ def substStmt (x : String) (v : BitVec 128) : CoreStmt → CoreStmt
   | .matchStmt s arms d =>
       .matchStmt (substExpr x v s) (substArmList x v arms)
         (substStmt x v d)
+  | .catchBreak b ob =>
+      .catchBreak (substStmt x v b) (substStmt x v ob)
   | .returnStmt e => .returnStmt (substExpr x v e)
   | s => s
 
@@ -57,13 +59,21 @@ def substArmList (x : String) (v : BitVec 128) : ArmList → ArmList
   | .cons t b rest => .cons t (substStmt x v b) (substArmList x v rest)
 end
 
-/-- Unroll `count` copies of `body` with `var` bound to consecutive
-    literal values starting at `start`. -/
-def unrollBody (var : String) : Nat → Nat → CoreStmt → CoreStmt
+/-- Unroll `count` iterations with a break flag: iteration `i`
+    runs only while the flag is still 0; a `break` in the body sets
+    the flag (via `catchBreak`) and stops later iterations, matching
+    the runtime `while` semantics of `comptimeFor`. The loop variable
+    is assigned `i` before each iteration (the checker forbids the
+    body from assigning it, so substitution of reads is sound). -/
+def unrollWithFlag (var flag : String) : Nat → Nat → CoreStmt → CoreStmt
   | 0, _, _ => .skip
   | count + 1, start, body =>
-      .seq (substStmt var (BitVec.ofNat 128 start) body)
-        (unrollBody var count (start + 1) body)
+      .seq (.ifStmt (.binop .i64 .eq (.var flag) (.lit .i64 0))
+        (.seq (.assign var (.lit .i64 (BitVec.ofNat 128 start)))
+          (.catchBreak (substStmt var (BitVec.ofNat 128 start) body)
+            (.assign flag (.lit .i64 1))))
+        .skip)
+        (unrollWithFlag var flag count (start + 1) body)
 
 /- Replace sizeOf/alignOf/offsetOf queries by exact integer
     literals from the canonical ABI. Fails on invalid field offsets. -/
@@ -102,9 +112,6 @@ def evalClosedArgs (args : ExprList) :
     Option (List Val × CovMask) :=
   evalExprList .pure [] [] defaultMem args
 
-def evalClosed (e : CoreExpr) : Option Val :=
-  (evalExpr .pure [] [] defaultMem e).map Prod.fst
-
 /-- Pack 4-bit values two per byte (low nibble first). -/
 def packLut4 : List Nat → List Nat
   | [] => []
@@ -112,99 +119,179 @@ def packLut4 : List Nat → List Nat
   | v :: w :: rest => ((v % 16) + 16 * (w % 16)) :: packLut4 rest
 
 mutual
-def elaborateArmList (prog : CoreProg) : List Nat → ArmList →
-    Option (ArmList × List Nat)
-  | _, .nil => some (.nil, [])
-  | tbl, .cons t b rest =>
-      (elaborateStmt prog tbl b).bind (fun (b', tbl') =>
-        (elaborateArmList prog tbl' rest).map (fun (rest', tbl'') =>
-          (.cons t b' rest', tbl'')))
+/-- Structural size measure for statements (for the elaborator's
+    well-founded recursion, together with the budget). -/
+def stmtSize : CoreStmt → Nat
+  | .seq a b => 1 + stmtSize a + stmtSize b
+  | .ifStmt _ t e => 1 + stmtSize t + stmtSize e
+  | .whileStmt _ b => 1 + stmtSize b
+  | .matchStmt _ arms d => 1 + armsSize arms + stmtSize d
+  | .catchBreak b ob => 1 + stmtSize b + stmtSize ob
+  | .comptimeFor _ _ _ b => 1 + stmtSize b
+  | _ => 1
+
+def armsSize : ArmList → Nat
+  | .nil => 1
+  | .cons _ b rest => 1 + stmtSize b + armsSize rest
+end
+
+mutual
+/-- Elaborate match arms, returning the total budget charge. -/
+def elaborateArmList (prog : CoreProg) (budget : Nat) (tbl : List Nat)
+    (arms : ArmList) : Option (ArmList × List Nat × Nat) :=
+  match budget, tbl, arms with
+  | _, _, .nil => some (.nil, [], 0)
+  | budget, tbl, .cons t b rest =>
+      (elaborateStmt prog budget tbl b).bind (fun (b', tbl', c1) =>
+        (elaborateArmList prog budget tbl' rest).map
+          (fun (rest', tbl'', c2) => (.cons t b' rest', tbl'', c1 + c2)))
+termination_by (budget, armsSize arms)
+decreasing_by
+  all_goals
+    first
+      | (apply Prod.Lex.left _; omega)
+      | (apply Prod.Lex.right _; simp [armsSize]; omega)
 
 /-- Eliminate compile-time constructs from one statement, threading
-    the baked-table byte accumulator (initially 4096 zero bytes). -/
-def elaborateStmt (prog : CoreProg) : List Nat → CoreStmt →
-    Option (CoreStmt × List Nat)
-  | tbl, .skip => some (.skip, tbl)
-  | tbl, .seq a b =>
-      (elaborateStmt prog tbl a).bind (fun (a', tbl') =>
-        (elaborateStmt prog tbl' b).map (fun (b', tbl'') =>
-          (.seq a' b', tbl'')))
-  | tbl, .assign name e =>
-      (rewriteExpr e).map (fun e' => (.assign name e', tbl))
-  | tbl, .store slice idx ty e =>
+    the baked-table accumulator and returning the budget charge
+    consumed (each unrolled `comptime_for` iteration costs 1 —
+    charged per elaborated copy, so nesting multiplies — and each
+    `assignComptime` costs 1 in addition to being evaluated with
+    the budget as its `evalPure` fuel). A statement whose charge
+    would exceed its budget is rejected (`none`). -/
+def elaborateStmt (prog : CoreProg) (budget : Nat) (tbl : List Nat)
+    (stmt : CoreStmt) : Option (CoreStmt × List Nat × Nat) :=
+  match budget, tbl, stmt with
+  | _, tbl, .skip => some (.skip, tbl, 0)
+  | budget, tbl, .seq a b =>
+      (elaborateStmt prog budget tbl a).bind (fun (a', tbl', ca) =>
+        (elaborateStmt prog budget tbl' b).bind (fun (b', tbl'', cb) =>
+          if ca + cb ≤ budget then
+            some (.seq a' b', tbl'', ca + cb)
+          else none))
+  | _budget, tbl, .assign name e =>
+      (rewriteExpr e).map (fun e' => (.assign name e', tbl, 0))
+  | _budget, tbl, .store slice idx ty e =>
       (rewriteExpr idx).bind (fun idx' =>
         (rewriteExpr e).map (fun e' =>
-          (.store slice idx' ty e', tbl)))
-  | tbl, .callStmt fn args res =>
+          (.store slice idx' ty e', tbl, 0)))
+  | _budget, tbl, .callStmt fn args res =>
       (rewriteExprList args).map (fun args' =>
-        (.callStmt fn args' res, tbl))
-  | tbl, .assignComptime name fn args =>
+        (.callStmt fn args' res, tbl, 0))
+  | 0, _, .assignComptime _ _ _ => none
+  | budget + 1, tbl, .assignComptime name fn args =>
       match lookupFn prog fn with
       | none => none
       | some callee =>
-          if !callee.isComptime then none
+          if !callee.isComptime || !(callee.kind = .pure) ||
+              !callee.retTy.isScalar then none
           else
             (evalClosedArgs args).bind (fun (vals, _) =>
-              match evalPure prog fn vals defaultMem comptimeFuel with
+              match evalPure prog fn vals defaultMem (budget + 1) with
               | some (.scalar bits) =>
-                  some (.assign name (.lit callee.retTy bits), tbl)
+                  some (.assign name (.lit callee.retTy bits), tbl, 1)
               | _ => none)
-  | tbl, .comptimeFor var lo hi body =>
-      if hi < lo then some (.skip, tbl)
-      else if comptimeFuel < hi - lo then none
+  | budget, tbl, .comptimeFor var lo hi body =>
+      if hi < lo then
+        some (.assign var (.lit .i64 (BitVec.ofNat 128 lo)), tbl, 0)
+      else if hi = lo then
+        some (.seq (.assign cfFlag (.lit .i64 0))
+          (.seq .skip
+            (.ifStmt (.binop .i64 .eq (.var cfFlag) (.lit .i64 0))
+              (.assign var (.lit .i64 (BitVec.ofNat 128 hi))) .skip)),
+          tbl, 0)
+      else if hi - lo > budget then none
       else
-        (elaborateStmt prog tbl body).map (fun (body', tbl') =>
-          (unrollBody var (hi - lo) lo body', tbl'))
-  | tbl, .bakeLut off vals =>
+        let form : CoreStmt :=
+          .seq (.assign cfFlag (.lit .i64 0))
+            (.seq (unrollWithFlag var cfFlag (hi - lo) lo body)
+              (.ifStmt (.binop .i64 .eq (.var cfFlag) (.lit .i64 0))
+                (.assign var (.lit .i64 (BitVec.ofNat 128 hi))) .skip))
+        (elaborateStmt prog (budget - (hi - lo)) tbl form).map
+          (fun (form', tbl', fc) => (form', tbl', (hi - lo) + fc))
+  | _budget, tbl, .bakeLut off vals =>
       (evalClosedArgs vals).bind (fun (vs, _) =>
         if vs.any (fun v => !(v matches .scalar _)) then none
         else
           let nums := vs.map (fun v => match v with
             | .scalar b => b.toNat
             | _ => 0)
-          let packed := packLut4 nums
-          if tbl.length < off + packed.length then none
+          if nums.any (fun n => 16 ≤ n) then none
           else
-            some (.skip,
-              tbl.take off ++ packed ++
-                tbl.drop (off + packed.length)))
-  | tbl, .ifStmt cond t e =>
+            let packed := packLut4 nums
+            if tbl.length < off + packed.length then none
+            else
+              some (.skip,
+                tbl.take off ++ packed ++
+                  tbl.drop (off + packed.length), 0))
+  | budget, tbl, .ifStmt cond t e =>
       (rewriteExpr cond).bind (fun cond' =>
-        (elaborateStmt prog tbl t).bind (fun (t', tbl') =>
-          (elaborateStmt prog tbl' e).map (fun (e', tbl'') =>
-            (.ifStmt cond' t' e', tbl''))))
-  | tbl, .whileStmt cond body =>
+        (elaborateStmt prog budget tbl t).bind (fun (t', tbl', ct) =>
+          (elaborateStmt prog budget tbl' e).bind (fun (e', tbl'', ce) =>
+            if ct + ce ≤ budget then
+              some (.ifStmt cond' t' e', tbl'', ct + ce)
+            else none)))
+  | budget, tbl, .whileStmt cond body =>
       (rewriteExpr cond).bind (fun cond' =>
-        (elaborateStmt prog tbl body).map (fun (body', tbl') =>
-          (.whileStmt cond' body', tbl')))
-  | tbl, .matchStmt scrut arms d =>
+        (elaborateStmt prog budget tbl body).map
+          (fun (body', tbl', cb) => (.whileStmt cond' body', tbl', cb)))
+  | budget, tbl, .matchStmt scrut arms d =>
       (rewriteExpr scrut).bind (fun scrut' =>
-        (elaborateArmList prog tbl arms).bind (fun (arms', tbl') =>
-          (elaborateStmt prog tbl' d).map (fun (d', tbl'') =>
-            (.matchStmt scrut' arms' d', tbl''))))
-  | tbl, .breakStmt => some (.breakStmt, tbl)
-  | tbl, .returnStmt e =>
-      (rewriteExpr e).map (fun e' => (.returnStmt e', tbl))
+        (elaborateArmList prog budget tbl arms).bind
+          (fun (arms', tbl', ca) =>
+            (elaborateStmt prog budget tbl' d).bind
+              (fun (d', tbl'', cd) =>
+                if ca + cd ≤ budget then
+                  some (.matchStmt scrut' arms' d', tbl'', ca + cd)
+                else none)))
+  | budget, tbl, .catchBreak b ob =>
+      (elaborateStmt prog budget tbl b).bind (fun (b', tbl', cb) =>
+        (elaborateStmt prog budget tbl' ob).bind (fun (ob', tbl'', co) =>
+          if cb + co ≤ budget then
+            some (.catchBreak b' ob', tbl'', cb + co)
+          else none))
+  | _budget, tbl, .breakStmt => some (.breakStmt, tbl, 0)
+  | _budget, tbl, .returnStmt e =>
+      (rewriteExpr e).map (fun e' => (.returnStmt e', tbl, 0))
+termination_by (budget, stmtSize stmt)
+decreasing_by
+  all_goals
+    first
+      | (apply Prod.Lex.left _; omega)
+      | (apply Prod.Lex.right _; simp [stmtSize] <;> omega)
 end
 
-def elaborateFns : CoreProg → List CoreFn → List Nat →
-    Option (List CoreFn × List Nat)
-  | _, [], tbl => some ([], tbl)
-  | prog, f :: rest, tbl =>
-      (elaborateStmt prog tbl f.body).bind (fun (body', tbl') =>
-        (elaborateFns prog rest tbl').map (fun (rest', tbl'') =>
-          ({ f with body := body' } :: rest', tbl'')))
+def elaborateFns : CoreProg → List CoreFn → Nat → List Nat →
+    Option (List CoreFn × List Nat × Nat)
+  | _, [], _, tbl => some ([], tbl, 0)
+  | prog, f :: rest, budget, tbl =>
+      (elaborateStmt prog budget tbl f.body).bind
+        (fun (body', tbl', c) =>
+          (elaborateFns prog rest (budget - c) tbl').map
+            (fun (rest', tbl'', c2) =>
+              ({ f with body := body' } :: rest', tbl'', c + c2)))
 
 /-- Lower all compile-time constructs: `@comptime` calls (via the
-    runtime `evalPure` at `comptimeFuel`), `comptime_for` unrolling,
-    `@bake_lut4` table bytes, and size/align/offset queries.
-    Returns `none` when the comptime budget is exhausted or a
-    compile-time evaluation fails — every compiler rejects alike. -/
+    runtime `evalPure` with the remaining budget as fuel),
+    `comptime_for` unrolling (flag-guarded, per-iteration budget),
+    `@bake_lut4` table bytes (also how `@init` bodies contribute
+    table bytes), and size/align/offset queries. The table starts
+    from the program's existing `tableBytes`, so elaboration is
+    idempotent on baked data. Returns `none` when the comptime
+    budget is exhausted or a compile-time evaluation fails — every
+    compiler rejects alike. Restrictions (enforced here and by the
+    checker): comptime call arguments must be closed (evaluate in
+    the empty environment — loop variables become literals through
+    unrolling before nested calls are elaborated), callees must be
+    `@pure` with scalar return type, and `comptime_for` bodies must
+    not assign the loop variable. -/
 def elaborateComptime (prog : CoreProg) :
     Option (CoreProg × ByteArray) :=
-  (elaborateFns prog prog.fns (List.replicate 4096 0)).map
-    (fun (fns, tbl) =>
-      (⟨fns, ofBytesList (tbl.map UInt8.ofNat)⟩, ofBytesList (tbl.map UInt8.ofNat)))
+  (elaborateFns prog prog.fns comptimeFuel
+    ((byteList (paddedTable prog.tableBytes)).map UInt8.toNat)).map
+    (fun (fns, tbl, _) =>
+      (⟨fns, ofBytesList (tbl.map UInt8.ofNat)⟩,
+        ofBytesList (tbl.map UInt8.ofNat)))
 
 /-! Staging soundness. -/
 
@@ -395,6 +482,40 @@ theorem rewriteExpr_sound : ∀ (e : CoreExpr),
           rw [rewriteExprList_sound fs hb fs' ha kind slices env mem]
 
 end
+
+/-- Elaboration of an `assignComptime` with a successful comptime
+    evaluation rewrites it to the literal assignment carrying the
+    evaluated value (charge 1). -/
+theorem elaborateStmt_assignComptime {prog : CoreProg} {f : CoreFn}
+    {tbl : List Nat} {name fn : String} {args : ExprList}
+    {vals : List Val} {c0 : CovMask} {bits : BitVec 128}
+    (hfn : lookupFn prog fn = some f)
+    (hcomp : f.isComptime = true)
+    (hkind : f.kind = .pure)
+    (hret : f.retTy.isScalar = true)
+    (hargs : evalExprList .pure [] [] defaultMem args =
+      some (vals, c0))
+    (hval : evalPure prog fn vals defaultMem comptimeFuel =
+      some (.scalar bits)) :
+    elaborateStmt prog comptimeFuel tbl (.assignComptime name fn args) =
+      some (.assign name (.lit f.retTy bits), tbl, 1) := by
+  have hval' : evalPure prog fn vals defaultMem 100000 =
+      some (.scalar bits) := hval
+  simp [elaborateStmt, evalClosedArgs, hfn, hcomp, hkind, hret, hargs,
+    hval', comptimeFuel]
+
+/-- A pure `@comptime` function whose body is a single return
+    evaluates, at fuel `fuel+1`, exactly the runtime expression
+    evaluation — comptime and runtime agree by construction. -/
+theorem evalPure_returnStmt {prog : CoreProg} {f : CoreFn}
+    {fn : String} {args : List Val} {mem : Mem} {fuel : Nat}
+    {e : CoreExpr}
+    (hfn : lookupFn prog fn = some f)
+    (hbody : f.body = .returnStmt e) :
+    evalPure prog fn args mem (fuel + 1) =
+      (evalExpr f.kind f.slices (envInit f args) mem e).map Prod.fst := by
+  cases he : evalExpr f.kind f.slices (envInit f args) mem e <;>
+    simp [evalPure, evalStmt, hfn, hbody, he]
 
 /-- Staging soundness for `@comptime` calls: running the elaborated
     literal assignment and running the original `assignComptime`

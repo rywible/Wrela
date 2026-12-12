@@ -472,6 +472,14 @@ def evalStmt (prog : CoreProg) : Nat → FnKind → List SliceRef → Env →
                     | none => none
                     | some (e2, m2, c2, f) =>
                         some (e2, m2, cs ||| c2 ||| covMatchDefault, f)
+    | .catchBreak body onBreak =>
+        match evalStmt prog fuel kind slices env mem body with
+        | none => none
+        | some (e1, m1, c1, .breakF) =>
+            match evalStmt prog fuel kind slices e1 m1 onBreak with
+            | none => none
+            | some (e2, m2, c2, f) => some (e2, m2, c1 ||| c2, f)
+        | some (e1, m1, c1, f) => some (e1, m1, c1, f)
     | .breakStmt => some (env, mem, 0, .breakF)
     | .returnStmt e =>
         match evalExpr kind slices env mem e with

@@ -70,6 +70,7 @@ inductive CoreStmt where
   | whileStmt (cond : CoreExpr) (body : CoreStmt)
   | matchStmt (scrut : CoreExpr) (arms : ArmList) (defaultS : CoreStmt)
   | breakStmt
+  | catchBreak (body onBreak : CoreStmt)
   | returnStmt (e : CoreExpr)
   deriving Repr, Inhabited
 
@@ -100,6 +101,28 @@ structure CoreProg where
 
 def lookupFn (prog : CoreProg) (name : String) : Option CoreFn :=
   prog.fns.find? (fun f => f.name == name)
+
+/-- Fresh flag variable used by comptime unrolling (the desugarer
+    must not allocate this name for user variables). -/
+def cfFlag : String := "__comptime_flag"
+
+mutual
+/-- Does `stmt` assign to `x` (respecting `comptimeFor` shadowing)? -/
+def assignsVar (x : String) : CoreStmt → Bool
+  | .assign name _ => name == x
+  | .seq a b => assignsVar x a || assignsVar x b
+  | .ifStmt _ t e => assignsVar x t || assignsVar x e
+  | .whileStmt _ b => assignsVar x b
+  | .matchStmt _ arms d => armAssignsVar x arms || assignsVar x d
+  | .comptimeFor var _ _ b =>
+      if var == x then false else assignsVar x b
+  | .catchBreak b ob => assignsVar x b || assignsVar x ob
+  | _ => false
+
+def armAssignsVar (x : String) : ArmList → Bool
+  | .nil => false
+  | .cons _ b rest => assignsVar x b || armAssignsVar x rest
+end
 
 def allSegments : List Segment :=
   [.state, .input, .table, .output, .evalSeg, .scratch]
@@ -231,13 +254,15 @@ def checkStmt (prog : CoreProg) (kind : FnKind)
       scopeHas scope name &&
         (match lookupFn prog fn with
          | some f =>
-             f.isComptime &&
+             f.isComptime && decide (f.kind = .pure) &&
+               f.retTy.isScalar &&
                decide (ExprList.length args == f.params.length) &&
                kindLe kind f.kind && slicesSubset f.slices slices &&
                checkExprList kind slices scope args
          | none => false)
   | .comptimeFor var _ _ body =>
-      checkStmt prog kind slices ((var, .i64) :: scope) retTy body
+      !assignsVar var body && !assignsVar cfFlag body &&
+        checkStmt prog kind slices ((var, .i64) :: scope) retTy body
   | .bakeLut _ vals => checkExprList kind slices scope vals
   | .ifStmt cond t e => checkExpr kind slices scope cond &&
       checkStmt prog kind slices scope retTy t &&
@@ -247,6 +272,8 @@ def checkStmt (prog : CoreProg) (kind : FnKind)
   | .matchStmt scrut arms d => checkExpr kind slices scope scrut &&
       checkArmList prog kind slices scope retTy arms &&
       checkStmt prog kind slices scope retTy d
+  | .catchBreak b ob => checkStmt prog kind slices scope retTy b &&
+      checkStmt prog kind slices scope retTy ob
   | .breakStmt => true
   | .returnStmt e => checkExpr kind slices scope e &&
       decide (typeOfExpr scope e = some retTy)
