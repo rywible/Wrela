@@ -8,7 +8,6 @@
 -/
 import WrelaSpec.Gen
 import WrelaSpec.Eval
-import Std.Tactic.BVDecide
 
 namespace WrelaSpec
 
@@ -1464,11 +1463,6 @@ theorem morton_decode_encode (x y z : BitVec 64) :
     mortonDecode (mortonEncode x y z) =
       (x &&& 0x1FFFFF, y &&& 0x1FFFFF, z &&& 0x1FFFFF) := by
   have hmask : (0x1FFFFF : BitVec 64).toNat = 2 ^ 21 - 1 := by decide
-  have key : ∀ (b : Nat) (w : BitVec 64),
-      compactBV b (mortonEncode x y z) = w &&& 0x1FFFFF →
-      (w = x ∧ b = 0) ∨ (w = y ∧ b = 1) ∨ (w = z ∧ b = 2) → True := by
-    intro b w _ _
-    trivial
   have h0 : compactBV 0 (mortonEncode x y z) = x &&& 0x1FFFFF := by
     apply BitVec.eq_of_getLsbD_eq
     intro i hi
@@ -2190,22 +2184,379 @@ def coordVecOfNat (i : Nat) : Vec8 :=
   (((i % 32 : Nat) : Int), (((i / 32) % 32 : Nat) : Int),
    0, 0, 0, 0, 0, 0)
 
-/-- Base point of the 256-entry E8P table (by construction a
-    snapped, hence lattice, point). -/
+/-- Base point of the 256-entry snapped table. -/
 def e8pBaseVec (i : Nat) : Vec8 := snap (coordVecOfNat i)
 
-/-- The 256-entry E8P base table. -/
-def e8pTable : List Vec8 := (List.range 256).map e8pBaseVec
+/-- The 256-entry snapped table (every entry a lattice point by
+    construction). -/
+def e8pSnapTable : List Vec8 := (List.range 256).map e8pBaseVec
 
-theorem e8pTable_length : e8pTable.length = 256 := by
-  simp [e8pTable]
+theorem e8pSnapTable_length : e8pSnapTable.length = 256 := by
+  simp [e8pSnapTable]
 
-/-- Every table entry decodes to a valid scaled E8 vector. -/
-theorem e8pTable_mem : ∀ x ∈ e8pTable, inE8Scaled x := by
+theorem e8pSnapTable_mem : ∀ x ∈ e8pSnapTable, inE8Scaled x := by
   intro x hx
-  simp only [e8pTable, List.mem_map, List.mem_range] at hx
+  simp only [e8pSnapTable, List.mem_map, List.mem_range] at hx
   obtain ⟨i, _, rfl⟩ := hx
   exact snap_mem _
+
+/-- The E8P codeword table: the 16 Hamming codeword points. -/
+def e8pTable : List Vec8 := hammingCodewords.map codewordPoint
+
+theorem e8pTable_length : e8pTable.length = 16 := by
+  simp [e8pTable, hammingCodewords]
+
+/-- Every codeword table entry is a scaled E8 point. -/
+theorem e8pTable_mem : ∀ x ∈ e8pTable, inE8Scaled x := by
+  intro x hx
+  simp only [e8pTable, List.mem_map] at hx
+  obtain ⟨cw, hc, rfl⟩ := hx
+  exact codewordPoint_mem cw hc
+
+/-- Hamming [8,4,4] minimum distance (proved in `Gen.lean` by
+    kernel `decide`; restated here as the Phase 6 deliverable). -/
+theorem hamming_codewords_min_dist_contracts :
+    ∀ a ∈ hammingCodewords, ∀ b ∈ hammingCodewords, a ≠ b →
+      4 ≤ hammingDist a b :=
+  hamming_codewords_min_dist
+
+/-- Sign-mask decoding on a base point. -/
+def e8pDecodePoint (pt : Vec8) (mask : Nat) : Vec8 :=
+  (if mask.testBit 0 then -pt.1 else pt.1,
+   if mask.testBit 1 then -pt.2.1 else pt.2.1,
+   if mask.testBit 2 then -pt.2.2.1 else pt.2.2.1,
+   if mask.testBit 3 then -pt.2.2.2.1 else pt.2.2.2.1,
+   if mask.testBit 4 then -pt.2.2.2.2.1 else pt.2.2.2.2.1,
+   if mask.testBit 5 then -pt.2.2.2.2.2.1 else pt.2.2.2.2.2.1,
+   if mask.testBit 6 then -pt.2.2.2.2.2.2.1 else pt.2.2.2.2.2.2.1,
+   if mask.testBit 7 then -pt.2.2.2.2.2.2.2 else pt.2.2.2.2.2.2.2)
+
+theorem e8pDecodePoint_codewordPoint (cw : UInt8) (mask : Nat) :
+    e8pDecodePoint (codewordPoint cw) mask = e8pDecodeVec cw mask :=
+  rfl
+
+/-- Decoding a table entry with an even-weight sign mask stays
+    in the scaled E8 lattice. -/
+theorem e8pDecodePoint_mem_table :
+    ∀ pt ∈ e8pTable, ∀ mask ∈ List.range 256,
+      ((List.range 8).filter (fun i => mask.testBit i)).length % 2 = 0 →
+      inE8Scaled (e8pDecodePoint pt mask) := by
+  intro pt hpt mask hm hev
+  simp only [e8pTable, List.mem_map] at hpt
+  obtain ⟨cw, hc, rfl⟩ := hpt
+  rw [e8pDecodePoint_codewordPoint]
+  exact e8pDecodeVec_mem cw hc mask hm hev
+
+theorem sNat16_add_mod4 (a b : BitVec 16) :
+    sNat 16 (a + b).toNat % 4 =
+      (sNat 16 a.toNat + sNat 16 b.toNat) % 4 := by
+  unfold sNat
+  rw [BitVec.toNat_add]
+  by_cases h1 : a.toNat < 32768 <;> by_cases h2 : b.toNat < 32768 <;>
+    by_cases h3 : (a.toNat + b.toNat) % 65536 < 32768 <;>
+    simp [h1, h2, h3] <;> omega
+
+theorem mem_adjustBV_even (k : Nat) (δ : BitVec 16) (u : Vec8BV)
+    (hk : k < 8) (hδ : sNat 16 δ.toNat = 2 ∨ sNat 16 δ.toNat = -2)
+    (heu : ∀ i, i < 8 → evenInt (sNat 16 (coordOfBV i u).toNat))
+    (hsum : sum8 (toIntVec8 u) % 4 = 2) :
+    inE8Scaled (toIntVec8 (adjustCoordBV k δ u)) := by
+  have hcong : ∀ i, i < 8 →
+      coordOf i (toIntVec8 (adjustCoordBV k δ u)) % 4 =
+        coordOf i (adjustCoord k (sNat 16 δ.toNat) (toIntVec8 u)) % 4 := by
+    intro i hi
+    by_cases hik : i = k
+    · subst hik
+      rw [coordOf_toIntVec8 _ _ hi, coordOfBV_adjustCoordBV_same i δ u hi,
+        coordOf_adjustCoord_same i (sNat 16 δ.toNat) (toIntVec8 u) hi,
+        coordOf_toIntVec8 _ _ hi]
+      exact sNat16_add_mod4 _ _
+    · rw [coordOf_toIntVec8 _ _ hi,
+        coordOfBV_adjustCoordBV_diff i k δ u hi hk hik,
+        coordOf_adjustCoord_diff i k (sNat 16 δ.toNat) (toIntVec8 u) hi hk
+          hik, coordOf_toIntVec8 _ _ hi]
+  have hsumadj : sum8 (adjustCoord k (sNat 16 δ.toNat) (toIntVec8 u)) =
+      sum8 (toIntVec8 u) + sNat 16 δ.toNat :=
+    sum8_adjustCoord k _ _ hk
+  have heven : ∀ i, i < 8 →
+      evenInt (coordOf i (toIntVec8 (adjustCoordBV k δ u))) := by
+    intro i hi
+    rw [coordOf_toIntVec8 _ _ hi]
+    by_cases hik : i = k
+    · subst hik
+      rw [coordOfBV_adjustCoordBV_same i δ u hi]
+      have hmod := sNat16_add_mod4 (coordOfBV i u) δ
+      have he := heu i hi
+      simp only [evenInt] at he ⊢
+      rcases hδ with hδ | hδ <;> omega
+    · rw [coordOfBV_adjustCoordBV_diff i k δ u hi hk hik]
+      exact heu i hi
+  have hsum2 : sum8 (toIntVec8 (adjustCoordBV k δ u)) % 4 = 0 := by
+    have h0 := hcong 0 (by omega)
+    have h1 := hcong 1 (by omega)
+    have h2 := hcong 2 (by omega)
+    have h3 := hcong 3 (by omega)
+    have h4 := hcong 4 (by omega)
+    have h5 := hcong 5 (by omega)
+    have h6 := hcong 6 (by omega)
+    have h7 := hcong 7 (by omega)
+    simp only [sum8_eq_coordOf_sum] at hsum hsumadj ⊢
+    rcases hδ with hδ | hδ <;> omega
+  exact ⟨Or.inl ⟨heven 0 (by omega), heven 1 (by omega), heven 2 (by omega),
+    heven 3 (by omega), heven 4 (by omega), heven 5 (by omega),
+    heven 6 (by omega), heven 7 (by omega)⟩, hsum2⟩
+
+theorem mem_adjustBV_odd (k : Nat) (δ : BitVec 16) (u : Vec8BV)
+    (hk : k < 8) (hδ : sNat 16 δ.toNat = 2 ∨ sNat 16 δ.toNat = -2)
+    (heu : ∀ i, i < 8 → oddInt (sNat 16 (coordOfBV i u).toNat))
+    (hsum : sum8 (toIntVec8 u) % 4 = 2) :
+    inE8Scaled (toIntVec8 (adjustCoordBV k δ u)) := by
+  have hcong : ∀ i, i < 8 →
+      coordOf i (toIntVec8 (adjustCoordBV k δ u)) % 4 =
+        coordOf i (adjustCoord k (sNat 16 δ.toNat) (toIntVec8 u)) % 4 := by
+    intro i hi
+    by_cases hik : i = k
+    · subst hik
+      rw [coordOf_toIntVec8 _ _ hi, coordOfBV_adjustCoordBV_same i δ u hi,
+        coordOf_adjustCoord_same i (sNat 16 δ.toNat) (toIntVec8 u) hi,
+        coordOf_toIntVec8 _ _ hi]
+      exact sNat16_add_mod4 _ _
+    · rw [coordOf_toIntVec8 _ _ hi,
+        coordOfBV_adjustCoordBV_diff i k δ u hi hk hik,
+        coordOf_adjustCoord_diff i k (sNat 16 δ.toNat) (toIntVec8 u) hi hk
+          hik, coordOf_toIntVec8 _ _ hi]
+  have hsumadj : sum8 (adjustCoord k (sNat 16 δ.toNat) (toIntVec8 u)) =
+      sum8 (toIntVec8 u) + sNat 16 δ.toNat :=
+    sum8_adjustCoord k _ _ hk
+  have hodd : ∀ i, i < 8 →
+      oddInt (coordOf i (toIntVec8 (adjustCoordBV k δ u))) := by
+    intro i hi
+    rw [coordOf_toIntVec8 _ _ hi]
+    by_cases hik : i = k
+    · subst hik
+      rw [coordOfBV_adjustCoordBV_same i δ u hi]
+      have hmod := sNat16_add_mod4 (coordOfBV i u) δ
+      have he := heu i hi
+      simp only [oddInt] at he ⊢
+      rcases hδ with hδ | hδ <;> omega
+    · rw [coordOfBV_adjustCoordBV_diff i k δ u hi hk hik]
+      exact heu i hi
+  have hsum2 : sum8 (toIntVec8 (adjustCoordBV k δ u)) % 4 = 0 := by
+    have h0 := hcong 0 (by omega)
+    have h1 := hcong 1 (by omega)
+    have h2 := hcong 2 (by omega)
+    have h3 := hcong 3 (by omega)
+    have h4 := hcong 4 (by omega)
+    have h5 := hcong 5 (by omega)
+    have h6 := hcong 6 (by omega)
+    have h7 := hcong 7 (by omega)
+    simp only [sum8_eq_coordOf_sum] at hsum hsumadj ⊢
+    rcases hδ with hδ | hδ <;> omega
+  exact ⟨Or.inr ⟨hodd 0 (by omega), hodd 1 (by omega), hodd 2 (by omega),
+    hodd 3 (by omega), hodd 4 (by omega), hodd 5 (by omega),
+    hodd 6 (by omega), hodd 7 (by omega)⟩, hsum2⟩
+
+theorem argminDistBV_spec (v : Vec8BV) :
+    ∀ (l : List Vec8BV) (acc : Vec8BV),
+      argminDistBV v l acc ∈ acc :: l ∧
+        dist2 (toIntVec8 (argminDistBV v l acc)) (toIntVec8 v) ≤
+          dist2 (toIntVec8 acc) (toIntVec8 v) ∧
+        ∀ c ∈ l, dist2 (toIntVec8 (argminDistBV v l acc)) (toIntVec8 v) ≤
+          dist2 (toIntVec8 c) (toIntVec8 v) := by
+  intro l
+  induction l with
+  | nil =>
+      intro acc
+      exact ⟨by simp [argminDistBV], by simp [argminDistBV], by simp⟩
+  | cons a l ih =>
+      intro acc
+      show argminDistBV v l
+          (if dist2 (toIntVec8 a) (toIntVec8 v) ≤
+            dist2 (toIntVec8 acc) (toIntVec8 v) then a else acc) ∈
+          acc :: a :: l ∧
+        dist2 (toIntVec8 (argminDistBV v l
+          (if dist2 (toIntVec8 a) (toIntVec8 v) ≤
+            dist2 (toIntVec8 acc) (toIntVec8 v) then a else acc)))
+          (toIntVec8 v) ≤ dist2 (toIntVec8 acc) (toIntVec8 v) ∧
+        ∀ c ∈ a :: l,
+          dist2 (toIntVec8 (argminDistBV v l
+            (if dist2 (toIntVec8 a) (toIntVec8 v) ≤
+              dist2 (toIntVec8 acc) (toIntVec8 v) then a else acc)))
+            (toIntVec8 v) ≤ dist2 (toIntVec8 c) (toIntVec8 v)
+      have hacc : dist2 (toIntVec8
+          (if dist2 (toIntVec8 a) (toIntVec8 v) ≤
+            dist2 (toIntVec8 acc) (toIntVec8 v) then a else acc))
+          (toIntVec8 v) ≤ dist2 (toIntVec8 acc) (toIntVec8 v) := by
+        by_cases hle : dist2 (toIntVec8 a) (toIntVec8 v) ≤
+            dist2 (toIntVec8 acc) (toIntVec8 v) <;> simp [hle]
+      have haccr : dist2 (toIntVec8
+          (if dist2 (toIntVec8 a) (toIntVec8 v) ≤
+            dist2 (toIntVec8 acc) (toIntVec8 v) then a else acc))
+          (toIntVec8 v) ≤ dist2 (toIntVec8 a) (toIntVec8 v) := by
+        by_cases hle : dist2 (toIntVec8 a) (toIntVec8 v) ≤
+            dist2 (toIntVec8 acc) (toIntVec8 v) <;> simp [hle] <;> omega
+      obtain ⟨hmem, hleacc, hleall⟩ :=
+        ih (if dist2 (toIntVec8 a) (toIntVec8 v) ≤
+          dist2 (toIntVec8 acc) (toIntVec8 v) then a else acc)
+      refine ⟨?_, by omega, ?_⟩
+      · by_cases hle : dist2 (toIntVec8 a) (toIntVec8 v) ≤
+            dist2 (toIntVec8 acc) (toIntVec8 v)
+        · simp only [hle, if_true] at hmem ⊢
+          exact List.mem_cons_of_mem acc hmem
+        · simp only [hle, if_false] at hmem ⊢
+          rcases List.mem_cons.mp hmem with h0 | hm
+          · rw [h0]; simp
+          · exact List.mem_cons_of_mem acc (List.mem_cons_of_mem a hm)
+      · intro c hc
+        simp only [List.mem_cons] at hc
+        rcases hc with rfl | hc
+        · omega
+        · exact hleall c hc
+
+set_option maxRecDepth 8192 in
+theorem snapEvenBv_mem (v : Vec8BV) :
+    inE8Scaled (toIntVec8 (snapEvenBv v)) := by
+  have hconv := toIntVec8_apply8BV_roundEven16 v
+  unfold snapEvenBv
+  by_cases hpar : parityOkEven (toIntVec8 (apply8BV roundEven16 v)) = true
+  · rw [ite_eq_left hpar, hconv]
+    obtain ⟨hg1, hg2, hg3, hg4, hg5, hg6, hg7, hg8⟩ :=
+      apply8_roundEven_even (toIntVec8 v)
+    simp only [evenInt] at hg1 hg2 hg3 hg4 hg5 hg6 hg7 hg8
+    refine ⟨Or.inl ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩, ?_⟩
+    · exact hg1
+    · exact hg2
+    · exact hg3
+    · exact hg4
+    · exact hg5
+    · exact hg6
+    · exact hg7
+    · exact hg8
+    · have hpar2 : parityOkEven (apply8 roundEven (toIntVec8 v)) = true := by
+        rw [← hconv]; exact hpar
+      have hsum2 : (sum8 (apply8 roundEven (toIntVec8 v)) / 2) % 2 = 0 := by
+        have h := hpar2
+        unfold parityOkEven at h
+        exact beq_iff_eq.mp h
+      simp only [sum8] at hsum2 ⊢
+      omega
+  · rw [ite_eq_right hpar]
+    have hmem := (argminDistBV_spec v (adjustCandidatesBV (apply8BV roundEven16 v))
+      (adjustCoordBV 0 2 (apply8BV roundEven16 v))).1
+    have hcand : argminDistBV v (adjustCandidatesBV (apply8BV roundEven16 v))
+        (adjustCoordBV 0 2 (apply8BV roundEven16 v)) ∈
+        adjustCandidatesBV (apply8BV roundEven16 v) := by
+      rcases List.mem_cons.mp hmem with h0 | h1
+      · rw [h0]; simp [adjustCandidatesBV]
+      · exact h1
+    have heu : ∀ i, i < 8 →
+        evenInt (sNat 16 (coordOfBV i (apply8BV roundEven16 v)).toNat) := by
+      intro i hi
+      rw [coordOfBV_apply8BV _ _ _ hi, roundEven16_spec]
+      unfold evenInt roundEven
+      by_cases h : sNat 16 (coordOfBV i v).toNat % 2 = 0 <;> simp [h] <;>
+        omega
+    have hsum : sum8 (toIntVec8 (apply8BV roundEven16 v)) % 4 = 2 := by
+      have hne : (sum8 (toIntVec8 (apply8BV roundEven16 v)) / 2) % 2 ≠ 0 := by
+        intro hc
+        apply hpar
+        simp [parityOkEven, hc]
+      have hev := apply8_roundEven_even (toIntVec8 v)
+      obtain ⟨g1, g2, g3, g4, g5, g6, g7, g8⟩ := hev
+      simp only [evenInt] at g1 g2 g3 g4 g5 g6 g7 g8
+      rw [hconv] at hne ⊢
+      simp only [sum8] at hne ⊢
+      omega
+    simp only [adjustCandidatesBV, List.mem_cons, List.not_mem_nil,
+      or_false] at hcand
+    simp only [adjustCandidatesBV] at ⊢
+    rcases hcand with h0 | h0 | h0 | h0 | h0 | h0 | h0 | h0 |
+      h0 | h0 | h0 | h0 | h0 | h0 | h0 | h0 <;> rw [h0] <;>
+      exact mem_adjustBV_even _ _ _ (by omega) (by decide) heu hsum
+
+set_option maxRecDepth 8192 in
+theorem snapOddBv_mem (v : Vec8BV) :
+    inE8Scaled (toIntVec8 (snapOddBv v)) := by
+  have hconv := toIntVec8_apply8BV_roundOdd16 v
+  unfold snapOddBv
+  by_cases hpar : parityOkOdd (toIntVec8 (apply8BV roundOdd16 v)) = true
+  · rw [ite_eq_left hpar, hconv]
+    obtain ⟨hg1, hg2, hg3, hg4, hg5, hg6, hg7, hg8⟩ :=
+      apply8_roundOdd_odd (toIntVec8 v)
+    simp only [oddInt] at hg1 hg2 hg3 hg4 hg5 hg6 hg7 hg8
+    refine ⟨Or.inr ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩, ?_⟩
+    · exact hg1
+    · exact hg2
+    · exact hg3
+    · exact hg4
+    · exact hg5
+    · exact hg6
+    · exact hg7
+    · exact hg8
+    · have hpar2 : parityOkOdd (apply8 roundOdd (toIntVec8 v)) = true := by
+        rw [← hconv]; exact hpar
+      have hsum2 : ((sum8 (apply8 roundOdd (toIntVec8 v)) - 8) / 2) % 2 = 0 := by
+        have h := hpar2
+        unfold parityOkOdd at h
+        exact beq_iff_eq.mp h
+      simp only [sum8] at hsum2 ⊢
+      omega
+  · rw [ite_eq_right hpar]
+    have hmem := (argminDistBV_spec v (adjustCandidatesBV (apply8BV roundOdd16 v))
+      (adjustCoordBV 0 2 (apply8BV roundOdd16 v))).1
+    have hcand : argminDistBV v (adjustCandidatesBV (apply8BV roundOdd16 v))
+        (adjustCoordBV 0 2 (apply8BV roundOdd16 v)) ∈
+        adjustCandidatesBV (apply8BV roundOdd16 v) := by
+      rcases List.mem_cons.mp hmem with h0 | h1
+      · rw [h0]; simp [adjustCandidatesBV]
+      · exact h1
+    have heu : ∀ i, i < 8 →
+        oddInt (sNat 16 (coordOfBV i (apply8BV roundOdd16 v)).toNat) := by
+      intro i hi
+      rw [coordOfBV_apply8BV _ _ _ hi, roundOdd16_spec]
+      unfold oddInt roundOdd
+      by_cases h : sNat 16 (coordOfBV i v).toNat % 2 = 0 <;> simp [h] <;>
+        omega
+    have hsum : sum8 (toIntVec8 (apply8BV roundOdd16 v)) % 4 = 2 := by
+      have hne : ((sum8 (toIntVec8 (apply8BV roundOdd16 v)) - 8) / 2) % 2 ≠ 0 := by
+        intro hc
+        apply hpar
+        simp [parityOkOdd, hc]
+      have hev := apply8_roundOdd_odd (toIntVec8 v)
+      obtain ⟨g1, g2, g3, g4, g5, g6, g7, g8⟩ := hev
+      simp only [oddInt] at g1 g2 g3 g4 g5 g6 g7 g8
+      rw [hconv] at hne ⊢
+      simp only [sum8] at hne ⊢
+      omega
+    simp only [adjustCandidatesBV, List.mem_cons, List.not_mem_nil,
+      or_false] at hcand
+    simp only [adjustCandidatesBV] at ⊢
+    rcases hcand with h0 | h0 | h0 | h0 | h0 | h0 | h0 | h0 |
+      h0 | h0 | h0 | h0 | h0 | h0 | h0 | h0 <;> rw [h0] <;>
+      exact mem_adjustBV_odd _ _ _ (by omega) (by decide) heu hsum
+
+/-- The i16 snap always lands in the scaled E8 lattice (full
+    i16 domain: wrapping ±2 adjustments preserve coordinate
+    parity and the sum mod 4). -/
+theorem snapBv16_mem_all (v : Vec8BV) :
+    inE8Scaled (toIntVec8 (snapBv16 v)) := by
+  unfold snapBv16
+  by_cases hle : dist2 (toIntVec8 (snapEvenBv v)) (toIntVec8 v) ≤
+      dist2 (toIntVec8 (snapOddBv v)) (toIntVec8 v)
+  · rw [ite_eq_left hle]
+    exact snapEvenBv_mem v
+  · rw [ite_eq_right hle]
+    exact snapOddBv_mem v
+
+/-- Optimality of the i16 snap on the non-wrapping domain. -/
+theorem snapBv16_optimal_on_domain (v : Vec8BV) (w : Vec8)
+    (hv : ∀ i, i < 8 → Int.natAbs (coordOf i (toIntVec8 v)) ≤ 32764)
+    (hw : inE8Scaled w) :
+    dist2 (toIntVec8 (snapBv16 v)) (toIntVec8 v) ≤
+      dist2 w (toIntVec8 v) := by
+  have heq := (snapBv16_spec v hv).1
+  rw [heq]
+  exact snap_optimal _ w hw
 
 end WrelaSpec
 
