@@ -106,7 +106,7 @@ theorems below quantify over exactly the fragment that is supported):
   through an `invalid;` placeholder token stream rather than
   failing. All round-trip theorems quantify over `fnRoundTripOk`.
 - Seeds are modeled as plain `Nat`, not a distinct `Seed` type.
-- TCB size: the spec is ~20,100 lines, above the plan's
+- TCB size: the spec is ~20,700 lines, above the plan's
   1,500–3,000-line target. The excess is proof mass from the
   hostile-renderer round trip; accepted for these phases.
 
@@ -209,12 +209,13 @@ Phase 6 notes:
   point may lie outside i16), so optimality is stated only on
   the non-wrapping domain. `snapBv` remains as the Int
   reference model.
-- Phase 7 (WasmAudit/Validate): `AuditInstr` has 108
+- Phase 7 (WasmAudit/Validate): `AuditInstr` has 125
   constructors (structured control, locals/immutable globals,
   fixed-memory load/store, full i32/i64 integer ops minus
-  div/rem, and the confidently encoded v128 subset:
-  load/store/const/shuffle/swizzle/splat/extract/replace/
-  bitwise). `decodeAuditWasm` parses the binary module
+  div/rem, and the confidently encoded v128 subset including
+  saturating i8x16/i16x8 lane add/sub, i16x8 mul, i32x4
+  add/sub/mul and i32x4 dot). `decodeAuditWasm` parses the
+  binary module
   format (sections in spec order, LEB128, fuel-bounded) and
   rejects floats (valtypes and opcodes), div/rem,
   `memory.grow`, imports, mutable globals, start sections,
@@ -230,12 +231,19 @@ Phase 6 notes:
   equality and per-index kernel evaluation on both sides,
   and the SDF truncated step (core saturating subtraction
   vs Wasm wrapping subtraction agree only under an explicit
-  in-range side condition). Deviations: the plan's 50–70
+  in-range side condition), and an E8P sign-mask kernel over
+  the Hamming codeword table (byte-level mask application
+  proved against both semantics, with the Vec8 lattice
+  membership tied in via `Contracts.e8pDecodeVec_mem`).
+  Every kernel module has a hand-assembled byte encoding
+  with a decode theorem. Deviations: the plan's 50–70
   figure describes wrelac's emitted subset, while the audit
-  model is a 108-opcode superset (everything outside the
+  model is a 125-opcode superset (everything outside the
   table is rejected); passive data segments are dropped
   (no `memory.init` in the audit set); SIMD arithmetic
-  beyond the listed subset is rejected at decode.
+  beyond the listed subset is rejected at decode; the SDF
+  equivalence is in-range only because core subtraction
+  saturates where Wasm wraps.
 - Phase 6 known limitations (round-3 review): (a) i16 snap
   optimality is stated only on the non-wrapping domain —
   over the full i16 range the nearest lattice point can lie
