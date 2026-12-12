@@ -209,7 +209,7 @@ Phase 6 notes:
   point may lie outside i16), so optimality is stated only on
   the non-wrapping domain. `snapBv` remains as the Int
   reference model.
-- Phase 7 (WasmAudit/Validate): `AuditInstr` has 125
+- Phase 7 (WasmAudit/Validate): `AuditInstr` has 127
   constructors (structured control, locals/immutable globals,
   fixed-memory load/store, full i32/i64 integer ops minus
   div/rem, and the confidently encoded v128 subset including
@@ -227,23 +227,32 @@ Phase 6 notes:
   with no `bv_decide`: reversible-xor (including a
   hand-assembled byte module with a decode theorem),
   signed clamp with the `@bounds_fn` range theorem,
-  baked-table lookup with `verifyTableBytes` exact-byte
-  equality and per-index kernel evaluation on both sides,
-  and the SDF truncated step (core saturating subtraction
-  vs Wasm wrapping subtraction agree only under an explicit
-  in-range side condition), and an E8P sign-mask kernel over
+  baked-table lookup with offset-exact `verifyTableBytesAt`
+  equality and full-range (4096-byte) equivalence on both
+  sides, the SDF truncated step (total equivalence: the
+  Wasm kernel reproduces the core's saturating subtraction
+  via i64 widening and select-based clamping), a
+  structured-control kernel exercising
+  `if`/`else`/`block`/`br`/`call`/`return` symbolically
+  plus concrete loop and `br_table` execution tests, and
+  an E8P sign-mask kernel over
   the Hamming codeword table (byte-level mask application
   proved against both semantics, with the Vec8 lattice
   membership tied in via `Contracts.e8pDecodeVec_mem`).
   Every kernel module has a hand-assembled byte encoding
   with a decode theorem. Deviations: the plan's 50–70
   figure describes wrelac's emitted subset, while the audit
-  model is a 125-opcode superset (everything outside the
+  model is a 127-opcode superset (everything outside the
   table is rejected); passive data segments are dropped
   (no `memory.init` in the audit set); SIMD arithmetic
-  beyond the listed subset is rejected at decode; the SDF
-  equivalence is in-range only because core subtraction
-  saturates where Wasm wraps.
+  beyond the listed subset is rejected at decode. The
+  decoder is permissive in places (non-canonical LEB128
+  accepted, no static stack typing, typed `select`'s type
+  discarded) and the validated modules are hand-assembled
+  byte encodings,since no compiler output exists in this
+  repository (the Rust compiler is outside the Lean scope);
+  the same decoder is the Phase 8 `verify` entry point for
+  compiler-emitted modules.
 - Phase 6 known limitations (round-3 review): (a) i16 snap
   optimality is stated only on the non-wrapping domain —
   over the full i16 range the nearest lattice point can lie

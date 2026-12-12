@@ -8,7 +8,7 @@
   no start section, no tables/elements, at most one fixed
   linear memory, section order enforced, memory alignment
   immediates bounded by natural alignment. The permitted
-  instruction set is the 125 `AuditInstr` constructors below
+  instruction set is the 127 `AuditInstr` constructors below
   (structured control, locals/immutable globals, fixed-memory
   load/store, i32/i64 integer ops minus div/rem, and the
   confidently encoded v128 subset: load/store/const/shuffle/
@@ -108,7 +108,7 @@ def writeLE (bs : List UInt8) (addr len n : Nat) : List UInt8 :=
 
 end WVal
 
-/-- The audited instruction set (125 constructors). Block types
+/-- The audited instruction set (127 constructors). Block types
     are stored resolved as (parameter types, result types).
     Memory instructions carry `(align, offset)`; semantics use
     the offset only (the decoder bounds the align). -/
@@ -179,6 +179,9 @@ inductive AuditInstr where
   | v128Add16 | v128AddSat16s | v128AddSat16u
   | v128Sub16 | v128SubSat16s | v128SubSat16u | v128Mul16
   | v128Add32 | v128Sub32 | v128Mul32 | v128Dot16
+  -- conversions (non-float only)
+  | i64ExtendI32S
+  | i32WrapI64
   deriving DecidableEq, Repr
 
 /-! ## LEB128 decoding (fuel-bounded) -/
@@ -417,9 +420,9 @@ def decodeInstr1 (types : List (List WTy × List WTy)) (bs : List UInt8) :
                     if k + 1 ≤ r1.length then
                       match decodeIdxVecAux (k + 1) r1 with
                       | some (idxs, r') =>
-                          match idxs with
+                          match idxs.reverse with
                           | [] => none
-                          | d :: ls => some (.brTable ls d, r')
+                          | d :: ls => some (.brTable ls.reverse d, r')
                       | none => none
                     else none
                 | none => none
@@ -545,6 +548,8 @@ def decodeInstr1 (types : List (List WTy × List WTy)) (bs : List UInt8) :
       | 0x88 => some (.i64ShrU, r)
       | 0x89 => some (.i64Rotl, r)
       | 0x8A => some (.i64Rotr, r)
+      | 0xA7 => some (.i32WrapI64, r)
+      | 0xAC => some (.i64ExtendI32S, r)
       | 0xFD => decodeV128Instr r
       | _ => none
 
@@ -1145,9 +1150,21 @@ def i64Bin (st : WState) (f : BitVec 64 → BitVec 64 → BitVec 64) :
       .cont { st with stack := rest ++ [.i64 (f a b)], pc := st.pc + 1 }
   | _ => .trap
 
-/-- i64 comparison helper. -/
+/-- i64 comparison helper (result is i32, per the Wasm spec). -/
 def i64Cmp (st : WState) (f : BitVec 64 → BitVec 64 → Bool) : WStepRes :=
-  i64Bin st (fun a b => if f a b then 1 else 0)
+  match popN 2 st.stack with
+  | some ([.i64 a, .i64 b], rest) =>
+      .cont { st with stack := rest ++
+        [.i32 (if f a b then 1 else 0)], pc := st.pc + 1 }
+  | _ => .trap
+
+/-- i64 test helper (result is i32, per the Wasm spec). -/
+def i64Test (st : WState) (f : BitVec 64 → Bool) : WStepRes :=
+  match popN 1 st.stack with
+  | some ([.i64 a], rest) =>
+      .cont { st with stack := rest ++
+        [.i32 (if f a then 1 else 0)], pc := st.pc + 1 }
+  | _ => .trap
 
 /-- i64 unary operation helper. -/
 def i64Un (st : WState) (f : BitVec 64 → BitVec 64) : WStepRes :=
@@ -1437,7 +1454,7 @@ def wasmStep (mod : AuditModule) (st : WState) : WStepRes :=
             BitVec.ofInt 32 (WVal.s32 a / 2 ^ (b.toNat % 32)))
       | .i32Rotl => i32Bin st (fun a b => a.rotateLeft b.toNat)
       | .i32Rotr => i32Bin st (fun a b => a.rotateRight b.toNat)
-      | .i64Eqz => i64Un st (fun a => if a = 0 then 1 else 0)
+      | .i64Eqz => i64Test st (· = 0)
       | .i64Eq => i64Cmp st (· = ·)
       | .i64Ne => i64Cmp st (· ≠ ·)
       | .i64LtS => i64Cmp st (fun a b => WVal.s64 a < WVal.s64 b)
@@ -1467,6 +1484,16 @@ def wasmStep (mod : AuditModule) (st : WState) : WStepRes :=
             BitVec.ofInt 64 (WVal.s64 a / 2 ^ (b.toNat % 64)))
       | .i64Rotl => i64Bin st (fun a b => a.rotateLeft b.toNat)
       | .i64Rotr => i64Bin st (fun a b => a.rotateRight b.toNat)
+      | .i64ExtendI32S =>
+          match popN 1 st.stack with
+          | some ([.i32 a], rest) =>
+              .cont { st with stack := rest ++ [.i64 (BitVec.ofInt 64 (WVal.s32 a))], pc := st.pc + 1 }
+          | _ => .trap
+      | .i32WrapI64 =>
+          match popN 1 st.stack with
+          | some ([.i64 a], rest) =>
+              .cont { st with stack := rest ++ [.i32 (BitVec.ofNat 32 (a.toNat % 2^32))], pc := st.pc + 1 }
+          | _ => .trap
       | .v128Splat8 =>
           match popN 1 st.stack with
           | some ([.i32 v], rest) =>
@@ -1876,5 +1903,17 @@ theorem decode_v128_add16 :
 
 theorem decode_v128_dot16 :
     decodeV128Instr [186, 1] = some (.v128Dot16, []) := by decide
+
+
+/-- `br_table` immediates are `vec(labelidx) default`: the
+    last index is the default. -/
+theorem decode_br_table :
+    decodeInstr1 [] [0x0E, 2, 5, 7, 9] =
+      some (.brTable [5, 7] 9, []) := by
+  decide
+
+theorem decode_br_table_empty :
+    decodeInstr1 [] [0x0E, 0, 9] = some (.brTable [] 9, []) := by
+  decide
 
 end WrelaSpec
