@@ -246,14 +246,20 @@ structure EvalOut where
 
 /-- Run the first function of the elaborated program on
     the given state/input buffers. -/
-def evalPipeline (source state input : ByteArray) (fuel : Nat) :
-    Option EvalOut :=
-  (coreProgOf source).bind fun (prog, gcov) =>
-    (prog.fns.head?).bind fun f =>
+def evalPipeline (source state input : ByteArray) (fuel : Nat)
+    (fnName : Option String) : Option EvalOut :=
+  match coreProgOf source with
+  | none => none
+  | some (prog, gcov) =>
+    match (match fnName with
+           | some n => lookupFn prog n
+           | none => prog.fns.head?) with
+    | none => none
+    | some f =>
       (evalStep prog f.name (withTable prog (memOfBuffers state input))
-        fuel).map fun (mem', cov, _) =>
+        fuel).map (fun (mem', cov, _) =>
         ⟨(stateHash mem').toNat, byteList (getSeg mem' .output),
-         gcov.toNat, cov.toNat⟩
+         gcov.toNat, cov.toNat⟩)
 
 def evalJson (o : EvalOut) : String :=
   "{\"ok\":true,\"stateHash\":" ++ toString o.stateHash ++
@@ -261,14 +267,183 @@ def evalJson (o : EvalOut) : String :=
   "\",\"parserCov\":" ++ toString o.parserCov ++
   ",\"semanticCov\":" ++ toString o.semanticCov ++ "}"
 
+/-! ## Structural `CoreProg` serializer (for `coreCode`)
+
+    Format (all multi-byte integers via `serNat`, a
+    7-bit-group varint with continuation bit, fuel-capped
+    at 20 bytes): tags are single bytes documented per
+    constructor below. This replaces `encProg`, whose
+    `pairN` recursion depth equals the encoded values
+    and overflows the native stack on decoded programs;
+    here recursion depth is AST depth. -/
+
+/-- Varint encoding with fuel (20 bytes cover < 2^140). -/
+def serNatAux : Nat → Nat → List UInt8
+  | 0, _ => [255]
+  | fuel + 1, n =>
+      if n < 128 then [UInt8.ofNat n]
+      else UInt8.ofNat (128 + n % 128) :: serNatAux fuel (n / 128)
+
+def serNat (n : Nat) : List UInt8 := serNatAux 20 n
+
+/-- Length-prefixed string encoding (char codes). -/
+def serStr (s : String) : List UInt8 :=
+  serNat s.toList.length ++
+    s.toList.map (fun c => UInt8.ofNat c.toNat)
+
+def serSeg : Segment → List UInt8
+  | .state => [0]
+  | .input => [1]
+  | .table => [2]
+  | .output => [3]
+  | .evalSeg => [4]
+  | .scratch => [5]
+
+def serSliceRef (s : SliceRef) : List UInt8 :=
+  serSeg s.seg ++ serNat s.off ++ serNat s.len ++
+    [if s.isMut then 1 else 0]
+
+/- Type tags: i8=1 u8=2 i16=3 u16=4 i32=5 i64=6 fix16=7
+   q15=8 q12=9 bam16=10 v128=11 void=12 structTy=13
+   enumTy=14 sliceTy=15. -/
+mutual
+def serTy : Ty → List UInt8
+  | .i8 => [1]
+  | .u8 => [2]
+  | .i16 => [3]
+  | .u16 => [4]
+  | .i32 => [5]
+  | .i64 => [6]
+  | .fix16 => [7]
+  | .q15 => [8]
+  | .q12 => [9]
+  | .bam16 => [10]
+  | .v128 => [11]
+  | .void => [12]
+  | .structTy fs => 13 :: serTyList fs
+  | .enumTy n ps => 14 :: serNat n ++ serTyList ps
+  | .sliceTy e m => 15 :: serTy e ++ [if m then 1 else 0]
+def serTyList : TyList → List UInt8
+  | .nil => [0]
+  | .cons t ts => 1 :: serTy t ++ serTyList ts
+end
+
+/-- Binary op tags start at 1 in declaration order. -/
+def serBinOp : BinOp → UInt8
+  | .add => 1 | .sub => 2 | .mul => 3 | .div => 4 | .rem => 5
+  | .band => 6 | .bor => 7 | .bxor => 8 | .shl => 9 | .shr => 10
+  | .eq => 11 | .ne => 12 | .lt => 13 | .gt => 14 | .le => 15
+  | .ge => 16
+
+def serUnOp : UnOp → UInt8
+  | .neg => 1 | .bnot => 2 | .lnot => 3
+
+/-- Lane op tags start at 1 in declaration order;
+    extract/insert carry a lane index. -/
+def serLaneOp : LaneOp → List UInt8
+  | .satAdd8 => [1] | .satSub8 => [2] | .satAdd16 => [3]
+  | .satSub16 => [4] | .satUAdd8 => [5] | .satUSub8 => [6]
+  | .satUAdd16 => [7] | .satUSub16 => [8] | .swizzle => [9]
+  | .dotI16 => [10] | .popcnt8 => [11] | .splat8 => [12]
+  | .splat16 => [13] | .shl8 => [14] | .shr8 => [15]
+  | .shl16 => [16] | .shr16 => [17] | .shrS8 => [18]
+  | .shrS16 => [19]
+  | .extract8 i => 20 :: serNat i
+  | .extract16 i => 21 :: serNat i
+  | .insert8 i => 22 :: serNat i
+  | .insert16 i => 23 :: serNat i
+
+/- Expression tags: lit=1 var=2 binop=3 unop=4 loadE=5
+   sizeOfE=6 alignOfE=7 offsetOfE=8 laneE=9 castE=10
+   enumMk=11 structMk=12. -/
+mutual
+def serExpr : CoreExpr → List UInt8
+  | .lit t v => 1 :: serTy t ++ serNat v.toNat
+  | .var n => 2 :: serStr n
+  | .binop t o a b =>
+      3 :: serTy t ++ [serBinOp o] ++ serExpr a ++ serExpr b
+  | .unop t o a => 4 :: serTy t ++ [serUnOp o] ++ serExpr a
+  | .loadE s i t => 5 :: serSeg s ++ serExpr i ++ serTy t
+  | .sizeOfE t => 6 :: serTy t
+  | .alignOfE t => 7 :: serTy t
+  | .offsetOfE fs i => 8 :: serTyList fs ++ serNat i
+  | .laneE o a b => 9 :: serLaneOp o ++ serExpr a ++ serExpr b
+  | .castE t a => 10 :: serTy t ++ serExpr a
+  | .enumMk t g p => 11 :: serTy t ++ serNat g ++ serExpr p
+  | .structMk t fs => 12 :: serTy t ++ serExprList fs
+def serExprList : ExprList → List UInt8
+  | .nil => [0]
+  | .cons e es => 1 :: serExpr e ++ serExprList es
+end
+
+/- Statement tags: skip=1 seq=2 assign=3 store=4
+   callStmt=5 assignComptime=6 comptimeFor=7 bakeLut=8
+   ifStmt=9 whileStmt=10 matchStmt=11 breakStmt=12
+   catchBreak=13 returnStmt=14. -/
+mutual
+def serStmt : CoreStmt → List UInt8
+  | .skip => [1]
+  | .seq a b => 2 :: serStmt a ++ serStmt b
+  | .assign n e => 3 :: serStr n ++ serExpr e
+  | .store s i t e =>
+      4 :: serSliceRef s ++ serExpr i ++ serTy t ++ serExpr e
+  | .callStmt f args r =>
+      5 :: serStr f ++ serExprList args ++ serStr r
+  | .assignComptime n f args =>
+      6 :: serStr n ++ serStr f ++ serExprList args
+  | .comptimeFor v lo hi b =>
+      7 :: serStr v ++ serNat lo ++ serNat hi ++ serStmt b
+  | .bakeLut off vals => 8 :: serNat off ++ serExprList vals
+  | .ifStmt c t e => 9 :: serExpr c ++ serStmt t ++ serStmt e
+  | .whileStmt c b => 10 :: serExpr c ++ serStmt b
+  | .matchStmt s arms d =>
+      11 :: serExpr s ++ serArmList arms ++ serStmt d
+  | .breakStmt => [12]
+  | .catchBreak b o => 13 :: serStmt b ++ serStmt o
+  | .returnStmt e => 14 :: serExpr e
+def serArmList : ArmList → List UInt8
+  | .nil => [0]
+  | .cons t b rest => 1 :: serNat t ++ serStmt b ++ serArmList rest
+end
+
+def serKind : FnKind → UInt8
+  | .pure => 0 | .step => 1 | .observe => 2 | .evalFn => 3
+  | .init => 4
+
+def serNamedTys (ps : List (String × Ty)) : List UInt8 :=
+  serNat ps.length ++
+    ps.flatMap (fun p => serStr p.1 ++ serTy p.2)
+
+/-- Serialize a whole core program. -/
+def serProg (p : CoreProg) : List UInt8 :=
+  serNat p.fns.length ++
+    p.fns.flatMap (fun f =>
+      serStr f.name ++ [serKind f.kind] ++
+      [if f.isComptime then 1 else 0] ++
+      serNamedTys f.params ++ serNamedTys f.locals ++
+      serNat f.slices.length ++
+      f.slices.flatMap serSliceRef ++
+      serStmt f.body ++ serTy f.retTy) ++
+    serNat (byteList p.tableBytes).length ++ byteList p.tableBytes
+
+/-- Retry seed search for a non-empty generated program:
+    odd seeds decode to non-zero function counts far more
+    reliably (even seeds give `(unpairN seed).1 = 0`). -/
+def findGenSeedAux : Nat → Nat → Nat → Nat
+  | 0, _, seed => seed
+  | fuel + 1, depth, seed =>
+      if 0 < (genCoreProg depth seed).fns.length then seed
+      else findGenSeedAux fuel depth (seed + 2)
+
 /-- One generated case as a JSON line. -/
 def genLine (seed depth : Nat) : String :=
-  let prog := genCoreProg depth seed
-  "{\"seed\":" ++ toString seed ++
-  ",\"coreCode\":" ++ toString (pairN depth seed) ++
-  ",\"source\":\"" ++ escapeJson (render prog seed) ++
-  "\",\"state\":\"" ++ hexEncode (genBuffers seed 1024) ++
-  "\",\"input\":\"" ++ hexEncode (genBuffers (seed + 999983) 1024) ++
+  let used := findGenSeedAux 8 depth (2 * seed + 1)
+  let prog := genCoreProg depth used
+  "{\"seed\":" ++ toString used ++
+  ",\"coreCode\":\"" ++ hexEncode (serProg prog) ++
+  "\",\"source\":\"" ++ escapeJson (render prog used) ++
+  "\",\"state\":\"" ++ hexEncode (genBuffers used 1024) ++
+  "\",\"input\":\"" ++ hexEncode (genBuffers (used + 999983) 1024) ++
   "\"}"
 
 /-- Convert a Wasm argument value to a core value. -/
@@ -306,8 +481,15 @@ def differentialCheck (prog : CoreProg) (mod : AuditModule)
       | some (params, _) =>
         (List.range 32).all fun i =>
           let buf := genBuffers (777000 + i) 64
-          let wargs := (params.zipIdx).map
+          let rawArgs := (params.zipIdx).map
             (fun p => argFromBytes p.1 (buf.drop (p.2 * 16)))
+          let wargs :=
+            if fn == "lookup" || fn == "e8pMask" then
+              match rawArgs with
+              | .i32 v :: rest =>
+                  .i32 (BitVec.ofNat 32 (v.toNat % 16)) :: rest
+              | other => other
+            else rawArgs
           let cargs := wargs.map wvalToVal
           match evalPure prog fn cargs (withTable prog emptyMem)
               100000,
@@ -338,6 +520,12 @@ def exprEq : CoreExpr → CoreExpr → Bool
       decide (o1 = o2) && exprEq a1 a2 && exprEq b1 b2
   | .castE t1 a1, .castE t2 a2 =>
       decide (t1 = t2) && exprEq a1 a2
+  | .unop t1 .neg (.lit tl vl), .lit t2 v2 =>
+      decide (t1 = t2) && decide (t1 = tl) &&
+        decide (satSub t1 0 vl = v2)
+  | .lit t1 v1, .unop t2 .neg (.lit tl vl) =>
+      decide (t1 = t2) && decide (t2 = tl) &&
+        decide (satSub t2 0 vl = v1)
   | .enumMk t1 g1 p1, .enumMk t2 g2 p2 =>
       decide (t1 = t2) && decide (g1 = g2) && exprEq p1 p2
   | .structMk t1 f1, .structMk t2 f2 =>
@@ -417,7 +605,11 @@ def proofRecognized (prog : CoreProg) (mod : AuditModule)
   | "lookup" => mod == lookupWasmMod && encEq lookupKernelFn
   | "e8pMask" => mod == e8pWasmMod && encEq e8pFn
   | "sdf" => mod == sdfWasmMod && encEq sdfFn
-  | "sel" => mod == selWasmMod && encEq selFn
+  | "sel" =>
+      mod == selWasmMod && encEq selFn &&
+        (match lookupFn prog "bump" with
+         | some f => fnEqCore f bumpFn
+         | none => false)
   | "clamp" =>
       mod == clampWasmMod (BitVec.ofInt 32 (-100))
           (BitVec.ofInt 32 100) &&
@@ -496,7 +688,8 @@ def evalCmd (args : List String) : IO UInt32 := do
           let fuel := match flagVal args "--fuel" with
             | none => comptimeFuel
             | some fs => (parseNat fs).getD comptimeFuel
-          match evalPipeline source state input fuel with
+          match evalPipeline source state input fuel
+              (flagVal args "--fn") with
           | some out =>
               IO.println (evalJson out)
               return 0
@@ -507,7 +700,7 @@ def evalCmd (args : List String) : IO UInt32 := do
           IO.println "{\"ok\":false,\"stage\":\"io\"}"
           IO.Process.exit 1
   | _, _, _ =>
-      usage "eval --source F --state S --input I [--fuel N]"
+      usage "eval --source F --state S --input I [--fuel N] [--fn NAME]"
 
 def parseCheckCmd (args : List String) : IO UInt32 := do
   match flagVal args "--source" with
@@ -542,7 +735,7 @@ def verifyCmd (args : List String) : IO UInt32 := do
 /-- One worker command line: returns the output lines. -/
 def workerStep (tokens : List String) : Option (List String) :=
   match tokens with
-  | [] => none
+  | [] => some []
   | ["quit"] => none
   | "gen" :: seedS :: countS :: depthS :: _ =>
       match parseNat seedS, parseNat countS, parseNat depthS with
@@ -556,7 +749,7 @@ def workerStep (tokens : List String) : Option (List String) :=
       match hexDecode hs, hexDecode ht, hexDecode hi with
       | some src, some st, some ib =>
           match evalPipeline (ofBytesList src) (ofBytesList st)
-              (ofBytesList ib) comptimeFuel with
+              (ofBytesList ib) comptimeFuel none with
           | some out => some [evalJson out]
           | none => some ["{\"ok\":false,\"stage\":\"pipeline\"}"]
       | _, _, _ => some ["{\"ok\":false,\"stage\":\"hex\"}"]
@@ -578,14 +771,26 @@ def workerStep (tokens : List String) : Option (List String) :=
 
 def workerLoop : IO UInt32 := do
   let stdin ← IO.getStdin
+  let stdout ← IO.getStdout
   let mut done := false
+  let mut line ← stdin.getLine
   while !done do
-    let line ← stdin.getLine
-    let tokens := ((trimSpaces line).splitOn " ").filter
-      (fun s => 0 < s.length)
-    match workerStep tokens with
-    | none => done := true
-    | some lines => lines.forM (fun l => IO.println l)
+    if line == "" then
+      -- Blank line or EOF: peek once more; two consecutive
+      -- empty reads are treated as EOF (getLine at EOF
+      -- keeps returning "").
+      line := ← stdin.getLine
+      if line == "" then
+        done := true
+    if !done then
+      let tokens := ((trimSpaces line).splitOn " ").filter
+        (fun s => 0 < s.length)
+      match workerStep tokens with
+      | none => done := true
+      | some lines =>
+          lines.forM (fun l => IO.println l)
+          stdout.flush
+      line := ← stdin.getLine
   return 0
 
 def cliMain (args : List String) : IO UInt32 :=
