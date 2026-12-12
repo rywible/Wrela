@@ -106,6 +106,9 @@ def lookupFn (prog : CoreProg) (name : String) : Option CoreFn :=
     must not allocate this name for user variables). -/
 def cfFlag : String := "__comptime_flag"
 
+/-- The unrolling flag for comptime-loop nesting depth `d`. -/
+def cfFlagFor (d : Nat) : String := cfFlag ++ toString d
+
 mutual
 /-- Does `stmt` assign to `x` (respecting `comptimeFor` shadowing)? -/
 def assignsVar (x : String) : CoreStmt → Bool
@@ -117,11 +120,121 @@ def assignsVar (x : String) : CoreStmt → Bool
   | .comptimeFor var _ _ b =>
       if var == x then false else assignsVar x b
   | .catchBreak b ob => assignsVar x b || assignsVar x ob
+  | .callStmt _ _ res => res == x
+  | .assignComptime name _ _ => name == x
   | _ => false
 
 def armAssignsVar (x : String) : ArmList → Bool
   | .nil => false
   | .cons _ b rest => assignsVar x b || armAssignsVar x rest
+end
+
+mutual
+/-- Does the statement assign any variable whose name starts with
+    the comptime flag prefix? -/
+def assignsFlag (pfx : String) : CoreStmt → Bool
+  | .assign name _ => name.take pfx.length == pfx
+  | .seq a b => assignsFlag pfx a || assignsFlag pfx b
+  | .ifStmt _ t e => assignsFlag pfx t || assignsFlag pfx e
+  | .whileStmt _ b => assignsFlag pfx b
+  | .matchStmt _ arms d => armAssignsFlag pfx arms || assignsFlag pfx d
+  | .comptimeFor var _ _ b =>
+      if var.take pfx.length == pfx then true
+      else assignsFlag pfx b
+  | .catchBreak b ob => assignsFlag pfx b || assignsFlag pfx ob
+  | .callStmt _ _ res => res.take pfx.length == pfx
+  | .assignComptime name _ _ => name.take pfx.length == pfx
+  | _ => false
+
+def armAssignsFlag (pfx : String) : ArmList → Bool
+  | .nil => false
+  | .cons _ b rest => assignsFlag pfx b || armAssignsFlag pfx rest
+end
+
+mutual
+/-- Does any expression in the statement load from a buffer segment? -/
+def stmtContainsLoad : CoreStmt → Bool
+  | .assign _ e => exprContainsLoad e
+  | .seq a b => stmtContainsLoad a || stmtContainsLoad b
+  | .store _ idx _ e => exprContainsLoad idx || exprContainsLoad e
+  | .callStmt _ args _ => exprListContainsLoad args
+  | .assignComptime _ _ args => exprListContainsLoad args
+  | .comptimeFor _ _ _ b => stmtContainsLoad b
+  | .bakeLut _ vals => exprListContainsLoad vals
+  | .ifStmt c t e => exprContainsLoad c || stmtContainsLoad t ||
+      stmtContainsLoad e
+  | .whileStmt c b => exprContainsLoad c || stmtContainsLoad b
+  | .matchStmt s arms d => exprContainsLoad s || armContainsLoad arms ||
+      stmtContainsLoad d
+  | .catchBreak b ob => stmtContainsLoad b || stmtContainsLoad ob
+  | .returnStmt e => exprContainsLoad e
+  | _ => false
+
+def armContainsLoad : ArmList → Bool
+  | .nil => false
+  | .cons _ b rest => stmtContainsLoad b || armContainsLoad rest
+
+def exprContainsLoad : CoreExpr → Bool
+  | .loadE _ _ _ => true
+  | .binop _ _ a b => exprContainsLoad a || exprContainsLoad b
+  | .unop _ _ a => exprContainsLoad a
+  | .laneE _ a b => exprContainsLoad a || exprContainsLoad b
+  | .castE _ a => exprContainsLoad a
+  | .enumMk _ _ p => exprContainsLoad p
+  | .structMk _ fs => exprListContainsLoad fs
+  | _ => false
+
+def exprListContainsLoad : ExprList → Bool
+  | .nil => false
+  | .cons e rest => exprContainsLoad e || exprListContainsLoad rest
+end
+
+mutual
+/-- Does the statement contain a nested `comptimeFor` binding `x`? -/
+def containsComptimeForVar (x : String) : CoreStmt → Bool
+  | .comptimeFor var _ _ b => (var == x) || containsComptimeForVar x b
+  | .seq a b => containsComptimeForVar x a || containsComptimeForVar x b
+  | .ifStmt _ t e => containsComptimeForVar x t ||
+      containsComptimeForVar x e
+  | .whileStmt _ b => containsComptimeForVar x b
+  | .matchStmt _ arms d => armContainsCFVar x arms ||
+      containsComptimeForVar x d
+  | .catchBreak b ob => containsComptimeForVar x b ||
+      containsComptimeForVar x ob
+  | _ => false
+
+def armContainsCFVar (x : String) : ArmList → Bool
+  | .nil => false
+  | .cons _ b rest => containsComptimeForVar x b || armContainsCFVar x rest
+
+/-- All `comptimeFor` binder names in a statement. -/
+def comptimeForVars : CoreStmt → List String
+  | .comptimeFor var _ _ b => var :: comptimeForVars b
+  | .seq a b => comptimeForVars a ++ comptimeForVars b
+  | .ifStmt _ t e => comptimeForVars t ++ comptimeForVars e
+  | .whileStmt _ b => comptimeForVars b
+  | .matchStmt _ arms d => armComptimeForVars arms ++ comptimeForVars d
+  | .catchBreak b ob => comptimeForVars b ++ comptimeForVars ob
+  | _ => []
+
+def armComptimeForVars : ArmList → List String
+  | .nil => []
+  | .cons _ b rest => comptimeForVars b ++ armComptimeForVars rest
+
+/-- Maximum `comptimeFor` nesting depth. -/
+def comptimeDepth : CoreStmt → Nat
+  | .comptimeFor _ _ _ b => comptimeDepth b + 1
+  | .seq a b => Nat.max (comptimeDepth a) (comptimeDepth b)
+  | .ifStmt _ t e => Nat.max (comptimeDepth t) (comptimeDepth e)
+  | .whileStmt _ b => comptimeDepth b
+  | .matchStmt _ arms d =>
+      Nat.max (armComptimeDepth arms) (comptimeDepth d)
+  | .catchBreak b ob => Nat.max (comptimeDepth b) (comptimeDepth ob)
+  | _ => 0
+
+def armComptimeDepth : ArmList → Nat
+  | .nil => 0
+  | .cons _ b rest => Nat.max (comptimeDepth b) (armComptimeDepth rest)
 end
 
 def allSegments : List Segment :=
@@ -255,13 +368,14 @@ def checkStmt (prog : CoreProg) (kind : FnKind)
         (match lookupFn prog fn with
          | some f =>
              f.isComptime && decide (f.kind = .pure) &&
-               f.retTy.isScalar &&
+               f.retTy.isScalar && !stmtContainsLoad f.body &&
                decide (ExprList.length args == f.params.length) &&
                kindLe kind f.kind && slicesSubset f.slices slices &&
                checkExprList kind slices scope args
          | none => false)
   | .comptimeFor var _ _ body =>
-      !assignsVar var body && !assignsVar cfFlag body &&
+      !assignsVar var body && !assignsFlag cfFlag body &&
+        !containsComptimeForVar var body &&
         checkStmt prog kind slices ((var, .i64) :: scope) retTy body
   | .bakeLut _ vals => checkExprList kind slices scope vals
   | .ifStmt cond t e => checkExpr kind slices scope cond &&
