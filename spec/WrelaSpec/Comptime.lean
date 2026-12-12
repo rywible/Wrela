@@ -41,7 +41,8 @@ def substStmt (x : String) (v : BitVec 128) : CoreStmt → CoreStmt
   | .assignComptime name fn args =>
       .assignComptime name fn (substExprList x v args)
   | .comptimeFor var lo hi body =>
-      .comptimeFor var lo hi (substStmt x v body)
+      if var == x then .comptimeFor var lo hi body
+      else .comptimeFor var lo hi (substStmt x v body)
   | .bakeLut off vals => .bakeLut off (substExprList x v vals)
   | .ifStmt c t e =>
       .ifStmt (substExpr x v c) (substStmt x v t) (substStmt x v e)
@@ -137,14 +138,17 @@ end
 
 mutual
 /-- Elaborate match arms, returning the total budget charge. -/
-def elaborateArmList (prog : CoreProg) (budget : Nat) (tbl : List Nat)
-    (arms : ArmList) : Option (ArmList × List Nat × Nat) :=
-  match budget, tbl, arms with
-  | _, _, .nil => some (.nil, [], 0)
-  | budget, tbl, .cons t b rest =>
-      (elaborateStmt prog budget tbl b).bind (fun (b', tbl', c1) =>
-        (elaborateArmList prog budget tbl' rest).map
-          (fun (rest', tbl'', c2) => (.cons t b' rest', tbl'', c1 + c2)))
+def elaborateArmList (prog : CoreProg) (depth budget : Nat)
+    (tbl : List Nat) (arms : ArmList) :
+    Option (ArmList × List Nat × Nat) :=
+  match depth, budget, tbl, arms with
+  | _, _, tbl, .nil => some (.nil, tbl, 0)
+  | depth, budget, tbl, .cons t b rest =>
+      (elaborateStmt prog depth budget tbl b).bind
+        (fun (b', tbl', c1) =>
+          (elaborateArmList prog depth budget tbl' rest).map
+            (fun (rest', tbl'', c2) =>
+              (.cons t b' rest', tbl'', c1 + c2)))
 termination_by (budget, armsSize arms)
 decreasing_by
   all_goals
@@ -153,63 +157,70 @@ decreasing_by
       | (apply Prod.Lex.right _; simp [armsSize]; omega)
 
 /-- Eliminate compile-time constructs from one statement, threading
-    the baked-table accumulator and returning the budget charge
-    consumed (each unrolled `comptime_for` iteration costs 1 —
-    charged per elaborated copy, so nesting multiplies — and each
-    `assignComptime` costs 1 in addition to being evaluated with
-    the budget as its `evalPure` fuel). A statement whose charge
-    would exceed its budget is rejected (`none`). -/
-def elaborateStmt (prog : CoreProg) (budget : Nat) (tbl : List Nat)
-    (stmt : CoreStmt) : Option (CoreStmt × List Nat × Nat) :=
-  match budget, tbl, stmt with
-  | _, tbl, .skip => some (.skip, tbl, 0)
-  | budget, tbl, .seq a b =>
-      (elaborateStmt prog budget tbl a).bind (fun (a', tbl', ca) =>
-        (elaborateStmt prog budget tbl' b).bind (fun (b', tbl'', cb) =>
-          if ca + cb ≤ budget then
-            some (.seq a' b', tbl'', ca + cb)
-          else none))
-  | _budget, tbl, .assign name e =>
+    the nesting depth (for fresh unrolling flags), the baked-table
+    accumulator, and returning the budget charge consumed: each
+    unrolled `comptime_for` iteration costs 1 (charged per
+    elaborated copy, so nesting multiplies) and each
+    `assignComptime` costs 1 plus is evaluated with the full
+    `comptimeFuel` as its `evalPure` fuel cap (the plan's
+    per-evaluation fuel). A statement whose charge would exceed
+    its budget is rejected (`none`). -/
+def elaborateStmt (prog : CoreProg) (depth budget : Nat)
+    (tbl : List Nat) (stmt : CoreStmt) :
+    Option (CoreStmt × List Nat × Nat) :=
+  match depth, budget, tbl, stmt with
+  | _, _, tbl, .skip => some (.skip, tbl, 0)
+  | depth, budget, tbl, .seq a b =>
+      (elaborateStmt prog depth budget tbl a).bind (fun (a', tbl', ca) =>
+        (elaborateStmt prog depth budget tbl' b).bind
+          (fun (b', tbl'', cb) =>
+            if ca + cb ≤ budget then
+              some (.seq a' b', tbl'', ca + cb)
+            else none))
+  | _, _budget, tbl, .assign name e =>
       (rewriteExpr e).map (fun e' => (.assign name e', tbl, 0))
-  | _budget, tbl, .store slice idx ty e =>
+  | _, _budget, tbl, .store slice idx ty e =>
       (rewriteExpr idx).bind (fun idx' =>
         (rewriteExpr e).map (fun e' =>
           (.store slice idx' ty e', tbl, 0)))
-  | _budget, tbl, .callStmt fn args res =>
+  | _, _budget, tbl, .callStmt fn args res =>
       (rewriteExprList args).map (fun args' =>
         (.callStmt fn args' res, tbl, 0))
-  | 0, _, .assignComptime _ _ _ => none
-  | budget + 1, tbl, .assignComptime name fn args =>
+  | _, 0, _, .assignComptime _ _ _ => none
+  | _, _budget + 1, tbl, .assignComptime name fn args =>
       match lookupFn prog fn with
       | none => none
       | some callee =>
           if !callee.isComptime || !(callee.kind = .pure) ||
-              !callee.retTy.isScalar then none
+              !callee.retTy.isScalar || stmtContainsLoad callee.body
+            then none
           else
             (evalClosedArgs args).bind (fun (vals, _) =>
-              match evalPure prog fn vals defaultMem (budget + 1) with
+              match evalPure prog fn vals defaultMem comptimeFuel with
               | some (.scalar bits) =>
                   some (.assign name (.lit callee.retTy bits), tbl, 1)
               | _ => none)
-  | budget, tbl, .comptimeFor var lo hi body =>
+  | depth, budget, tbl, .comptimeFor var lo hi body =>
       if hi < lo then
         some (.assign var (.lit .i64 (BitVec.ofNat 128 lo)), tbl, 0)
       else if hi = lo then
-        some (.seq (.assign cfFlag (.lit .i64 0))
+        some (.seq (.assign (cfFlagFor depth) (.lit .i64 0))
           (.seq .skip
-            (.ifStmt (.binop .i64 .eq (.var cfFlag) (.lit .i64 0))
+            (.ifStmt (.binop .i64 .eq (.var (cfFlagFor depth))
+                (.lit .i64 0))
               (.assign var (.lit .i64 (BitVec.ofNat 128 hi))) .skip)),
           tbl, 0)
       else if hi - lo > budget then none
       else
         let form : CoreStmt :=
-          .seq (.assign cfFlag (.lit .i64 0))
-            (.seq (unrollWithFlag var cfFlag (hi - lo) lo body)
-              (.ifStmt (.binop .i64 .eq (.var cfFlag) (.lit .i64 0))
+          .seq (.assign (cfFlagFor depth) (.lit .i64 0))
+            (.seq (unrollWithFlag var (cfFlagFor depth) (hi - lo) lo body)
+              (.ifStmt (.binop .i64 .eq (.var (cfFlagFor depth))
+                  (.lit .i64 0))
                 (.assign var (.lit .i64 (BitVec.ofNat 128 hi))) .skip))
-        (elaborateStmt prog (budget - (hi - lo)) tbl form).map
+        (elaborateStmt prog (depth + 1) (budget - (hi - lo)) tbl form).map
           (fun (form', tbl', fc) => (form', tbl', (hi - lo) + fc))
-  | _budget, tbl, .bakeLut off vals =>
+  | _, _budget, tbl, .bakeLut off vals =>
       (evalClosedArgs vals).bind (fun (vs, _) =>
         if vs.any (fun v => !(v matches .scalar _)) then none
         else
@@ -224,34 +235,37 @@ def elaborateStmt (prog : CoreProg) (budget : Nat) (tbl : List Nat)
               some (.skip,
                 tbl.take off ++ packed ++
                   tbl.drop (off + packed.length), 0))
-  | budget, tbl, .ifStmt cond t e =>
+  | depth, budget, tbl, .ifStmt cond t e =>
       (rewriteExpr cond).bind (fun cond' =>
-        (elaborateStmt prog budget tbl t).bind (fun (t', tbl', ct) =>
-          (elaborateStmt prog budget tbl' e).bind (fun (e', tbl'', ce) =>
-            if ct + ce ≤ budget then
-              some (.ifStmt cond' t' e', tbl'', ct + ce)
-            else none)))
-  | budget, tbl, .whileStmt cond body =>
+        (elaborateStmt prog depth budget tbl t).bind
+          (fun (t', tbl', ct) =>
+            (elaborateStmt prog depth budget tbl' e).bind
+              (fun (e', tbl'', ce) =>
+                if ct + ce ≤ budget then
+                  some (.ifStmt cond' t' e', tbl'', ct + ce)
+                else none)))
+  | depth, budget, tbl, .whileStmt cond body =>
       (rewriteExpr cond).bind (fun cond' =>
-        (elaborateStmt prog budget tbl body).map
+        (elaborateStmt prog depth budget tbl body).map
           (fun (body', tbl', cb) => (.whileStmt cond' body', tbl', cb)))
-  | budget, tbl, .matchStmt scrut arms d =>
+  | depth, budget, tbl, .matchStmt scrut arms d =>
       (rewriteExpr scrut).bind (fun scrut' =>
-        (elaborateArmList prog budget tbl arms).bind
+        (elaborateArmList prog depth budget tbl arms).bind
           (fun (arms', tbl', ca) =>
-            (elaborateStmt prog budget tbl' d).bind
+            (elaborateStmt prog depth budget tbl' d).bind
               (fun (d', tbl'', cd) =>
                 if ca + cd ≤ budget then
                   some (.matchStmt scrut' arms' d', tbl'', ca + cd)
                 else none)))
-  | budget, tbl, .catchBreak b ob =>
-      (elaborateStmt prog budget tbl b).bind (fun (b', tbl', cb) =>
-        (elaborateStmt prog budget tbl' ob).bind (fun (ob', tbl'', co) =>
-          if cb + co ≤ budget then
-            some (.catchBreak b' ob', tbl'', cb + co)
-          else none))
-  | _budget, tbl, .breakStmt => some (.breakStmt, tbl, 0)
-  | _budget, tbl, .returnStmt e =>
+  | depth, budget, tbl, .catchBreak b ob =>
+      (elaborateStmt prog depth budget tbl b).bind (fun (b', tbl', cb) =>
+        (elaborateStmt prog depth budget tbl' ob).bind
+          (fun (ob', tbl'', co) =>
+            if cb + co ≤ budget then
+              some (.catchBreak b' ob', tbl'', cb + co)
+            else none))
+  | _, _budget, tbl, .breakStmt => some (.breakStmt, tbl, 0)
+  | _, _budget, tbl, .returnStmt e =>
       (rewriteExpr e).map (fun e' => (.returnStmt e', tbl, 0))
 termination_by (budget, stmtSize stmt)
 decreasing_by
@@ -265,26 +279,35 @@ def elaborateFns : CoreProg → List CoreFn → Nat → List Nat →
     Option (List CoreFn × List Nat × Nat)
   | _, [], _, tbl => some ([], tbl, 0)
   | prog, f :: rest, budget, tbl =>
-      (elaborateStmt prog budget tbl f.body).bind
+      (elaborateStmt prog 0 budget tbl f.body).bind
         (fun (body', tbl', c) =>
           (elaborateFns prog rest (budget - c) tbl').map
             (fun (rest', tbl'', c2) =>
-              ({ f with body := body' } :: rest', tbl'', c + c2)))
+              let extraLocals :=
+                ((comptimeForVars f.body).map (fun v => (v, Ty.i64)) ++
+                  (List.range (comptimeDepth f.body + 1)).map
+                    (fun d => (cfFlagFor d, Ty.i64))).filter
+                  (fun p => !f.locals.contains p)
+              ({ f with body := body', locals := f.locals ++ extraLocals } :: rest', tbl'', c + c2)))
 
 /-- Lower all compile-time constructs: `@comptime` calls (via the
-    runtime `evalPure` with the remaining budget as fuel),
-    `comptime_for` unrolling (flag-guarded, per-iteration budget),
-    `@bake_lut4` table bytes (also how `@init` bodies contribute
-    table bytes), and size/align/offset queries. The table starts
-    from the program's existing `tableBytes`, so elaboration is
-    idempotent on baked data. Returns `none` when the comptime
-    budget is exhausted or a compile-time evaluation fails — every
-    compiler rejects alike. Restrictions (enforced here and by the
-    checker): comptime call arguments must be closed (evaluate in
-    the empty environment — loop variables become literals through
-    unrolling before nested calls are elaborated), callees must be
-    `@pure` with scalar return type, and `comptime_for` bodies must
-    not assign the loop variable. -/
+    runtime `evalPure` at the frozen `comptimeFuel` cap),
+    `comptime_for` unrolling (depth-indexed break flag, per-iteration
+    budget charges), `@bake_lut4` table bytes (also how `@init`
+    bodies contribute table bytes), and size/align/offset queries.
+    The table starts from the program's existing `tableBytes`, so
+    elaboration is idempotent on baked data. Returns `none` when
+    the comptime budget is exhausted or a compile-time evaluation
+    fails — every compiler rejects alike. Restrictions (enforced
+    here and by the checker): comptime call arguments must be
+    closed (evaluate in the empty environment — loop variables
+    become literals through unrolling before nested calls are
+    elaborated), callees must be `@pure`, buffer-free, with scalar
+    return type, and `comptime_for` bodies must not assign the loop
+    variable, any flag variable, or bind the same loop variable in
+    a nested `comptime_for`. Note: elaborated `comptimeFor`s emit
+    no loop-coverage bits (they no longer exist at runtime); their
+    iteration counts are accounted by budget charges instead. -/
 def elaborateComptime (prog : CoreProg) :
     Option (CoreProg × ByteArray) :=
   (elaborateFns prog prog.fns comptimeFuel
@@ -493,15 +516,16 @@ theorem elaborateStmt_assignComptime {prog : CoreProg} {f : CoreFn}
     (hcomp : f.isComptime = true)
     (hkind : f.kind = .pure)
     (hret : f.retTy.isScalar = true)
+    (hload : stmtContainsLoad f.body = false)
     (hargs : evalExprList .pure [] [] defaultMem args =
       some (vals, c0))
     (hval : evalPure prog fn vals defaultMem comptimeFuel =
       some (.scalar bits)) :
-    elaborateStmt prog comptimeFuel tbl (.assignComptime name fn args) =
+    elaborateStmt prog 0 comptimeFuel tbl (.assignComptime name fn args) =
       some (.assign name (.lit f.retTy bits), tbl, 1) := by
   have hval' : evalPure prog fn vals defaultMem 100000 =
       some (.scalar bits) := hval
-  simp [elaborateStmt, evalClosedArgs, hfn, hcomp, hkind, hret, hargs,
+  simp [elaborateStmt, evalClosedArgs, hfn, hcomp, hkind, hret, hload, hargs,
     hval', comptimeFuel]
 
 /-- A pure `@comptime` function whose body is a single return
@@ -574,5 +598,10 @@ theorem elaborateComptime_fuel_reject :
     elaborateComptime fuelRejectProg = none := by
   simp [elaborateComptime, elaborateFns, elaborateStmt, fuelRejectProg,
     fuelRejectFn, comptimeFuel]
+
+#print axioms elaborateStmt_assignComptime
+#print axioms staging_sound_assignComptime
+#print axioms rewriteExpr_sound
+#print axioms evalPure_returnStmt
 
 end WrelaSpec
