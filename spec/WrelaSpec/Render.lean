@@ -206,13 +206,13 @@ def exprTyped (scope : Scope) : CoreExpr → Bool
   | .laneE op a b =>
       match op with
       | .extract8 i =>
-          exprTyped scope a && isLitZero b && decide (i < 2 ^ 128)
+          exprTyped scope a && isLitZero b && decide (i < 2 ^ Ty.i32.scalarWidth)
       | .extract16 i =>
-          exprTyped scope a && isLitZero b && decide (i < 2 ^ 128)
+          exprTyped scope a && isLitZero b && decide (i < 2 ^ Ty.i32.scalarWidth)
       | .insert8 i =>
-          exprTyped scope a && exprTyped scope b && decide (i < 2 ^ 128)
+          exprTyped scope a && exprTyped scope b && decide (i < 2 ^ Ty.i32.scalarWidth)
       | .insert16 i =>
-          exprTyped scope a && exprTyped scope b && decide (i < 2 ^ 128)
+          exprTyped scope a && exprTyped scope b && decide (i < 2 ^ Ty.i32.scalarWidth)
       | .splat8 => exprTyped scope a && isLitZero b
       | .splat16 => exprTyped scope a && isLitZero b
       | .popcnt8 => exprTyped scope a && isLitZero b
@@ -1651,6 +1651,126 @@ theorem lex_renderTokensJoin (ts : List Token) (seed : Nat)
   rw [byteList_ofBytesList]
   exact lex_joinBytes_aux ts seed _ hv (by omega)
 
+/-- Token-pair table, safety direction: when the renderer elides
+    the separator space, the concatenated variant spellings already
+    lex back to exactly the pair. -/
+theorem lex_pair_of_elideOk (t1 t2 : Token) (s1 s2 : Nat)
+    (hv1 : validToken t1 = true) (hv2 : validToken t2 = true)
+    (hel : elideOk t1 t2 s1 s2 = true) :
+    lex (ofBytesList (variantBytes t1 s1 ++ variantBytes t2 s2)) =
+      some [t1, t2] := by
+  obtain ⟨b1, bs1, hb1⟩ := variantBytes_ne_nil t1 hv1 s1
+  obtain ⟨b2, bs2, hb2⟩ := variantBytes_ne_nil t2 hv2 s2
+  have hhead : ∃ b bs', variantBytes t2 s2 = b :: bs' ∧
+      elideSafe t1 s1 b = true := by
+    refine ⟨b2, bs2, hb2, ?_⟩
+    cases t1 with
+    | slash => rfl
+    | _ =>
+        have h := hel
+        simp [elideOk, hb2] at h
+        exact h
+  have hscan : scanToken (variantBytes t1 s1 ++ variantBytes t2 s2) =
+      some (t1, variantBytes t2 s2) :=
+    scanToken_prefix_variant t1 s1 hv1 _ hhead
+  have hlex2 : lexListF (variantBytes t2 s2).length (variantBytes t2 s2) =
+      some [t2] := by
+    have h := lex_variantBytes t2 s2 hv2
+    unfold lex at h
+    rwa [byteList_ofBytesList] at h
+  have hws : isWs b1 = false := variantBytes_head_not_ws t1 hv1 s1 b1 bs1 hb1
+  unfold lex
+  rw [byteList_ofBytesList]
+  by_cases ht1 : t1 = Token.slash
+  · subst ht1
+    have hb1eq : b1 = 47 := by
+      simp [variantBytes, tokenBytes] at hb1
+      exact hb1.1.symm
+    have hbs1 : bs1 = [] := by
+      simp [variantBytes, tokenBytes] at hb1
+      exact hb1.2
+    subst hb1eq
+    subst hbs1
+    have hEl2 : (!(b2 == 47) && !(b2 == 42)) = true := by
+      simpa [elideOk, hb2] using hel
+    have e1 : b2 ≠ 47 := by
+      have h := hEl2
+      simp only [Bool.and_eq_true] at h
+      simpa using h.1
+    have e2 : b2 ≠ 42 := by
+      have h := hEl2
+      simp only [Bool.and_eq_true] at h
+      simpa using h.2
+    have h47ne : ∀ r, variantBytes t2 s2 ≠ 47 :: r := by
+      intro r hr
+      rw [hb2] at hr
+      simp only [List.cons.injEq] at hr
+      exact e1 hr.1
+    have h42ne : ∀ r, variantBytes t2 s2 ≠ 42 :: r := by
+      intro r hr
+      rw [hb2] at hr
+      simp only [List.cons.injEq] at hr
+      exact e2 hr.1
+    have hscan' : scanToken (47 :: variantBytes t2 s2) =
+        some (Token.slash, variantBytes t2 s2) := hscan
+    show lexListF ((variantBytes t2 s2).length + 1)
+        (47 :: variantBytes t2 s2) = some [Token.slash, t2]
+    rw [lexListF_cons47_scan h47ne h42ne hscan', hlex2]
+    rfl
+  · have hb47 : (b1 == 47) = false := by
+      cases hbv : (b1 == 47) with
+      | false => rfl
+      | true =>
+          exact absurd (variantBytes_eq_cons47_slash t1 hv1 s1 hb1
+            (beq_iff_eq.mp hbv)) ht1
+    rw [hb1] at hscan ⊢
+    have hscan' : scanToken (b1 :: (bs1 ++ variantBytes t2 s2)) =
+        some (t1, variantBytes t2 s2) := hscan
+    show lexListF ((bs1 ++ variantBytes t2 s2).length + 1)
+        (b1 :: (bs1 ++ variantBytes t2 s2)) = some [t1, t2]
+    simp only [lexListF, hws, hb47, ite_false, Bool.false_eq_true]
+    rw [hscan']
+    dsimp only
+    rw [lexListF_fuel_mono ((bs1 ++ variantBytes t2 s2).length)
+      (variantBytes t2 s2).length (variantBytes t2 s2) (Nat.le_refl _)
+      (by simp only [List.length_append]; omega), hlex2]
+    rfl
+
+/-- The computed adjacency predicate agrees: elision is only used
+    for token pairs whose concatenated spellings lex cleanly. -/
+theorem pairOkVar_of_elideOk (t1 t2 : Token) (s1 s2 : Nat)
+    (hv1 : validToken t1 = true) (hv2 : validToken t2 = true)
+    (hel : elideOk t1 t2 s1 s2 = true) :
+    pairOkVar t1 t2 s1 s2 = true := by
+  unfold pairOkVar
+  rw [lex_pair_of_elideOk t1 t2 s1 s2 hv1 hv2 hel]
+  simp
+
+/-- Token-pair table, completeness direction: whenever the pair
+    does not lex cleanly without a separator, the renderer inserts
+    one (the space component of `sepBytes` is present). -/
+theorem elideOk_false_of_needsSepVar (t1 t2 : Token) (s1 s2 : Nat)
+    (hv1 : validToken t1 = true) (hv2 : validToken t2 = true)
+    (h : needsSepVar t1 t2 s1 s2 = true) :
+    elideOk t1 t2 s1 s2 = false := by
+  cases hel : elideOk t1 t2 s1 s2 with
+  | false => rfl
+  | true =>
+      have hok := pairOkVar_of_elideOk t1 t2 s1 s2 hv1 hv2 hel
+      simp [needsSepVar, hok] at h
+
+/-- Every rendered token pair (with its separator) re-lexes to
+    the pair, for all valid tokens and seeds. -/
+theorem lex_pair_joinBytes (t1 t2 : Token) (seed : Nat)
+    (hv1 : validToken t1 = true) (hv2 : validToken t2 = true) :
+    lex (ofBytesList (joinBytes [t1, t2] seed)) = some [t1, t2] := by
+  apply lex_renderTokensJoin
+  intro t ht
+  simp only [List.mem_cons, List.not_mem_nil, or_false] at ht
+  rcases ht with rfl | rfl
+  · exact hv1
+  · exact hv2
+
 /-- Conditions on the tokens following a rendered expression so the
     parser stops exactly there: no pending `as` cast, no literal
     suffix capture, no call/load capture after a variable. -/
@@ -2844,16 +2964,38 @@ theorem typeOfSurf_desugar_surfOfCore (scope : Scope) :
   refine CoreExpr.rec (motive_2 := fun l => ∀ (l' : SurfExprList),
     surfOfCoreList l = some l' → exprListTyped scope l = true →
     desugarExprList scope l' = some l) ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ e
-  · intro ty bits e' hs _
+  · intro ty bits e' hs hty
     simp [surfOfCore] at hs
     subst hs
     have hb : BitVec.ofNat 128 bits.toNat = bits := by
       apply BitVec.eq_of_toNat_eq
       rw [BitVec.toNat_ofNat]
       exact Nat.mod_eq_of_lt bits.isLt
+    have hw : ty.scalarWidth ≤ 128 := by
+      cases ty <;> simp [Ty.scalarWidth]
+    have hpos : 0 < 2 ^ ty.scalarWidth := Nat.pow_pos (by decide)
+    have hmaskEq : (Val.maskToWidth ty.scalarWidth bits).toNat =
+        bits.toNat % 2 ^ ty.scalarWidth := by
+      have h1 : bits.toNat % 2 ^ ty.scalarWidth < 2 ^ 128 := by
+        have hm := Nat.mod_lt bits.toNat hpos
+        have hle : 2 ^ ty.scalarWidth ≤ 2 ^ 128 :=
+          Nat.pow_le_pow_right (by decide) hw
+        omega
+      simp [Val.maskToWidth, BitVec.toNat_ofNat, Nat.mod_eq_of_lt h1]
+    have hty2 : (Val.maskToWidth ty.scalarWidth bits).toNat = bits.toNat := by
+      have h := hty
+      simp only [exprTyped, Bool.and_eq_true, beq_iff_eq] at h
+      exact h.2
+    rw [hmaskEq] at hty2
+    have hlt : bits.toNat < 2 ^ ty.scalarWidth := by
+      by_cases hlt : bits.toNat < 2 ^ ty.scalarWidth
+      · exact hlt
+      · have hmodlt : bits.toNat % 2 ^ ty.scalarWidth < 2 ^ ty.scalarWidth :=
+          Nat.mod_lt _ hpos
+        omega
     constructor
     · rfl
-    · simp [desugarExpr, hb]
+    · simp [desugarExpr, hb, hlt]
   · intro name e' hs _
     simp [surfOfCore] at hs
     subst hs
@@ -2949,11 +3091,15 @@ theorem typeOfSurf_desugar_surfOfCore (scope : Scope) :
     cases op with
     | extract8 i =>
         have hty2 : (exprTyped scope a = true ∧ isLitZero b = true) ∧
-            i < 2 ^ 128 := by
+            i < 2 ^ Ty.i32.scalarWidth := by
           simpa [exprTyped] using hty
         have htya : exprTyped scope a = true := hty2.1.1
         have hzero : isLitZero b = true := hty2.1.2
-        have hib : i < 2 ^ 128 := hty2.2
+        have hib : i < 2 ^ Ty.i32.scalarWidth := hty2.2
+        have h128 : i < 2 ^ 128 := by
+          have hle : (2 : Nat) ^ Ty.i32.scalarWidth ≤ 2 ^ 128 :=
+            Nat.pow_le_pow_right (by decide) (by decide)
+          omega
         have hb0 : b = .lit .i32 0 := hb0_of hzero
         cases ha : surfOfCore a with
         | none => simp [surfOfCore, ha] at hs
@@ -2964,14 +3110,18 @@ theorem typeOfSurf_desugar_surfOfCore (scope : Scope) :
             constructor
             · simp [typeOfSurf, laneOfName, typeOfExpr]
             · simp [desugarExpr, desugarExprList, laneOfName, hda, litNatOf,
-                hki i hib, hb0]
+                hki i h128, hib, hb0]
     | extract16 i =>
         have hty2 : (exprTyped scope a = true ∧ isLitZero b = true) ∧
-            i < 2 ^ 128 := by
+            i < 2 ^ Ty.i32.scalarWidth := by
           simpa [exprTyped] using hty
         have htya : exprTyped scope a = true := hty2.1.1
         have hzero : isLitZero b = true := hty2.1.2
-        have hib : i < 2 ^ 128 := hty2.2
+        have hib : i < 2 ^ Ty.i32.scalarWidth := hty2.2
+        have h128 : i < 2 ^ 128 := by
+          have hle : (2 : Nat) ^ Ty.i32.scalarWidth ≤ 2 ^ 128 :=
+            Nat.pow_le_pow_right (by decide) (by decide)
+          omega
         have hb0 : b = .lit .i32 0 := hb0_of hzero
         cases ha : surfOfCore a with
         | none => simp [surfOfCore, ha] at hs
@@ -2982,14 +3132,18 @@ theorem typeOfSurf_desugar_surfOfCore (scope : Scope) :
             constructor
             · simp [typeOfSurf, laneOfName, typeOfExpr]
             · simp [desugarExpr, desugarExprList, laneOfName, hda, litNatOf,
-                hki i hib, hb0]
+                hki i h128, hib, hb0]
     | insert8 i =>
         have hty2 : (exprTyped scope a = true ∧ exprTyped scope b = true) ∧
-            i < 2 ^ 128 := by
+            i < 2 ^ Ty.i32.scalarWidth := by
           simpa [exprTyped] using hty
         have htya : exprTyped scope a = true := hty2.1.1
         have htyb : exprTyped scope b = true := hty2.1.2
-        have hib : i < 2 ^ 128 := hty2.2
+        have hib : i < 2 ^ Ty.i32.scalarWidth := hty2.2
+        have h128 : i < 2 ^ 128 := by
+          have hle : (2 : Nat) ^ Ty.i32.scalarWidth ≤ 2 ^ 128 :=
+            Nat.pow_le_pow_right (by decide) (by decide)
+          omega
         cases ha : surfOfCore a with
         | none => simp [surfOfCore, ha] at hs
         | some a' =>
@@ -3003,14 +3157,18 @@ theorem typeOfSurf_desugar_surfOfCore (scope : Scope) :
                 constructor
                 · simp [typeOfSurf, laneOfName, typeOfExpr]
                 · simp [desugarExpr, desugarExprList, laneOfName, hda, hdb,
-                    litNatOf, hki i hib]
+                    litNatOf, hki i h128, hib]
     | insert16 i =>
         have hty2 : (exprTyped scope a = true ∧ exprTyped scope b = true) ∧
-            i < 2 ^ 128 := by
+            i < 2 ^ Ty.i32.scalarWidth := by
           simpa [exprTyped] using hty
         have htya : exprTyped scope a = true := hty2.1.1
         have htyb : exprTyped scope b = true := hty2.1.2
-        have hib : i < 2 ^ 128 := hty2.2
+        have hib : i < 2 ^ Ty.i32.scalarWidth := hty2.2
+        have h128 : i < 2 ^ 128 := by
+          have hle : (2 : Nat) ^ Ty.i32.scalarWidth ≤ 2 ^ 128 :=
+            Nat.pow_le_pow_right (by decide) (by decide)
+          omega
         cases ha : surfOfCore a with
         | none => simp [surfOfCore, ha] at hs
         | some a' =>
@@ -3024,7 +3182,7 @@ theorem typeOfSurf_desugar_surfOfCore (scope : Scope) :
                 constructor
                 · simp [typeOfSurf, laneOfName, typeOfExpr]
                 · simp [desugarExpr, desugarExprList, laneOfName, hda, hdb,
-                    litNatOf, hki i hib]
+                    litNatOf, hki i h128, hib]
     | popcnt8 =>
         have hty2 : exprTyped scope a = true ∧ isLitZero b = true := by
           simpa [exprTyped] using hty
@@ -6054,6 +6212,19 @@ theorem lex_render (p : CoreProg) (seed : Nat)
   rw [bytesOfString_ofList _ hlt]
   exact lex_renderTokensJoin _ seed hvalid
 
+/-- Full lex→parse→desugar round trip on the rendered *string*
+    (not just on the token join): the string re-lexes to the
+    rendered tokens, parses, and desugars back to the program. -/
+theorem lex_parse_desugar_render_string (p : CoreProg) (seed : Nat)
+    (htable : p.tableBytes = ofBytesList [])
+    (hFn : ∀ f ∈ p.fns, fnRoundTripOk f) :
+    ∃ sp : SurfProg,
+      lex (bytesOfString (render p seed)) = some (progToks p seed) ∧
+        parse (progToks p seed) = some sp ∧
+        desugar sp = some p := by
+  obtain ⟨sp, -, hparse, hdes⟩ := lex_parse_desugar_render p seed htable hFn
+  exact ⟨sp, lex_render p seed hFn, hparse, hdes⟩
+
 /-- A concrete core function in the round-trip fragment. -/
 def fnWitness : CoreFn :=
   { name := "f", kind := .pure, isComptime := false, params := [],
@@ -6083,6 +6254,65 @@ example : ∃ sp : SurfProg,
   obtain ⟨sp, -, h2, h3⟩ :=
     lex_parse_desugar_render ⟨[fnWitness], ofBytesList []⟩ 0 rfl hFn
   exact ⟨sp, lex_render _ _ hFn, h2, h3⟩
+
+/-- A nontrivial witness exercising parameters, an assignment with a
+    binary operation, a store, and a load on the same segment
+    (store-then-load order). -/
+def fnWitness2 : CoreFn :=
+  { name := "g", kind := .pure, isComptime := false,
+    params := [("x", .i32)],
+    locals := [("y", .i32), ("__call_void", .void)],
+    slices := [{ seg := .state, off := 0, len := segSize .state, isMut := true }],
+    body := .seq (.assign "y" (.binop .i32 .add (.var "x") (.lit .i32 1)))
+      (.seq (.store { seg := .state, off := 0, len := segSize .state, isMut := true }
+            (.lit .i32 0) .i32 (.var "y"))
+        (.returnStmt (.loadE .state (.lit .i32 0) .i32))),
+    retTy := .i32 }
+
+def bodyWitness2 : SurfStmt :=
+  .block (.cons (.assign "y" (.binop .add (.var "x") (.lit .i32 1)))
+    (.cons (.block (.cons (.store "state" (.lit .i32 0) (.var "y"))
+      (.cons (.returnStmt (some (.load "state" (.lit .i32 0)))) .nil)))
+      .nil))
+
+theorem fnScopeOf_fnWitness2 :
+    fnScopeOf fnWitness2 bodyWitness2 =
+      [("x", .i32), ("y", .i32), ("__call_void", .void)] := by
+  simp [fnWitness2, bodyWitness2, fnScopeOf, dedupByName, collectDecls,
+    collectDeclsList, collectAssigns, collectAssignsList, collectForVars,
+    collectForVarsList, typeOfSurf, scopeTy]
+
+theorem fnRoundTripOk_fnWitness2 : fnRoundTripOk fnWitness2 := by
+  refine ⟨bodyWitness2, ?_, by decide, ?_, by decide, by decide, ?_,
+    ?_, ?_, by decide⟩
+  · simp [fnWitness2, bodyWitness2, surfStmtOfCore, surfOfCore, segmentName]
+  · intro pp hpp
+    simp [fnWitness2] at hpp
+    subst hpp
+    rfl
+  · intro pp hpp
+    simp [fnWitness2] at hpp
+    subst hpp
+    decide
+  · rw [fnScopeOf_fnWitness2]
+    decide
+  · simp [fnWitness2, bodyWitness2, fnLocalsOf, dedupByName, collectDecls,
+      collectDeclsList, collectAssigns, collectAssignsList, collectForVars,
+      collectForVarsList, typeOfSurf, scopeTy]
+
+/-- End-to-end string round trip for the nontrivial witness at a
+    seed whose first separator carries a comment. -/
+example : ∃ sp : SurfProg,
+    lex (bytesOfString (render ⟨[fnWitness2], ofBytesList []⟩ 5)) =
+        some (progToks ⟨[fnWitness2], ofBytesList []⟩ 5) ∧
+      parse (progToks ⟨[fnWitness2], ofBytesList []⟩ 5) = some sp ∧
+      desugar sp = some ⟨[fnWitness2], ofBytesList []⟩ := by
+  have hFn : ∀ f ∈ [fnWitness2], fnRoundTripOk f := by
+    intro f hf
+    simp at hf
+    subst hf
+    exact fnRoundTripOk_fnWitness2
+  exact lex_parse_desugar_render_string _ _ rfl hFn
 
 
 end WrelaSpec

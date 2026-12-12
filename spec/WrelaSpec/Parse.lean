@@ -96,7 +96,7 @@ def parseExprF : Nat → Nat → List Token →
 
 def parseLoopF : Nat → Nat → SurfExpr → List Token →
     Option (SurfExpr × List Token)
-  | 0, _, lhs, _ => some (lhs, [])
+  | 0, _, _, _ => none
   | _, mp, lhs, [] => some (lhs, [])
   | fuel + 1, mp, lhs, toks =>
       match binopOfTok toks with

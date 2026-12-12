@@ -75,3 +75,37 @@ Phase 4 notes:
   still parse and desugar (`forLoop` desugars to a `whileStmt`), but
   the renderer emits the desugared block form, so surface sugar is
   not preserved by a render/parse round trip.
+
+Phase 4 deviations from the plan (formally re-scoped; the round-trip
+theorems below quantify over exactly the fragment that is supported):
+
+- Parentheses: binary-operator cores are always parenthesized, and
+  the seed-parity redundant outer pair (`toksParen`) is the only
+  optional-paren dropping implemented. Precedence-based dropping of
+  binop-core parentheses is deferred; nested binops still produce
+  multi-level redundant depth.
+- Sugar alternation: the renderer does not alternate equivalent
+  surface sugars (`for`/`while`, `decl`/assignment). It emits the
+  canonical desugared forms; both sugars parse and desugar to the
+  same core, so compiler front ends still see both shapes from
+  generated surface programs, just not from the unparser.
+- Round-trip fragment exclusions beyond the bullets above:
+  `p.tableBytes = ofBytesList []` is required (the desugarer always
+  emits empty table bytes, so baked-table programs cannot
+  round-trip), and `offsetOfE`/`enumMk`/`structMk` expressions have
+  no surface form (`surfOfCore = none`).
+- Lexer numerals: a `0x`/`0b` prefix is recognized after any single
+  leading digit, not only after `0` (so `1x34` lexes as 52). This is
+  a frozen lexer convention; the renderer's elision predicate
+  guards `x`/`b` after single-digit numerals accordingly.
+- CovMask: `parseWithCov` computes the mask from the parsed AST
+  (`surfCovMask`) rather than instrumenting productions as they are
+  matched. It therefore reports productions present in the final
+  AST, not productions that were parsed and discarded mid-parse.
+- `render` is total: bodies outside the round-trip fragment render
+  through an `invalid;` placeholder token stream rather than
+  failing. All round-trip theorems quantify over `fnRoundTripOk`.
+- Seeds are modeled as plain `Nat`, not a distinct `Seed` type.
+- TCB size: the spec is ~12,500 lines, above the plan's
+  1,500–3,000-line target. The excess is proof mass from the
+  hostile-renderer round trip; accepted for these phases.
