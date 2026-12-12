@@ -66,6 +66,24 @@ if "$EXE" verify --source "$TMP/rev.wrela" --wasm "$TMP/rev_bad.wasm" \
 fi
 echo "ok verify"
 
+# verify clamp proof path (negated literals recognized)
+python3 - "$TMP" <<'PYEOF'
+import pathlib, re, sys
+tmp = pathlib.Path(sys.argv[1])
+src = pathlib.Path("WrelaSpec/Validate.lean").read_text()
+m = re.search(r"def clampBytes : List UInt8 :=\s*\[(.*?)\]", src, re.S)
+nums = [int(x, 0) for x in re.findall(r"0x[0-9a-fA-F]+|\d+", m.group(1))]
+(tmp / "clamp.wasm").write_bytes(bytes(nums))
+(tmp / "clamp.wrela").write_text(
+    "@pure fn clamp(x : i32) -> i32 { let r : i32 = -100; "
+    "if (-100 < x) { r = x; } if (100 < r) { r = 100; } return r; }\n")
+print("ok clamp fixtures")
+PYEOF
+"$EXE" verify --source "$TMP/clamp.wrela" --wasm "$TMP/clamp.wasm" \
+  --fn clamp > "$TMP/vc.json" || fail "verify clamp exit"
+grep -q '"mode":"proof"' "$TMP/vc.json" || fail "verify clamp mode"
+echo "ok verify clamp"
+
 # worker protocol
 python3 - "$TMP" <<'PYEOF'
 import pathlib, sys

@@ -257,8 +257,9 @@ Phase 6 notes:
   the same decoder is the Phase 8 `verify` entry point for
   compiler-emitted modules.
 - Phase 8 (CLI): `wrela-oracle` (Lake `lean_exe`) with
-  `gen` (checker-sound `genCoreProg` programs,
-  `coreCode` = `pairN depth seed` since `encProg`'s
+  `gen` (checker-sound `genCoreProg` programs, derived
+  odd seeds with non-empty retry, `coreCode` = hex of a
+  structural `serProg` serialization since `encProg`'s
   `pairN` recursion is infeasibly deep on decoded
   programs; depth capped at 10000, seeds < 10^18;
   rendered source parses back only inside the Phase 4
