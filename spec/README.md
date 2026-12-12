@@ -125,23 +125,52 @@ Phase 5 notes:
   itself (there is no separate inductive judgment), and the
   decoder+filter shape gives stronger support (every checked
   program) than a template generator.
-- The comptime tier is `genComptimeCoreProg`: it wraps a generated
-  pure expression in a `@comptime` function with a constant-bound
-  `comptimeFor`, a `@bake_lut4`, and `size_of`/`offset_of` queries,
-  kept iff the checker accepts (else the comptime probe program).
-  `genComptime_sound` and `genComptime_content` (every output
-  contains a comptime function with a `comptimeFor`) are proved;
-  `gen_comptime_tier_support` also exhibits a generating seed.
+- The comptime tier is `genComptimeCoreProg`: it splits the seed
+  into a base-program seed and a wrapped-expression seed, wraps
+  the generated pure expression in a `@comptime` function with a
+  constant-bound `comptimeFor`, a `@bake_lut4`, and
+  `size_of`/`offset_of` queries, kept iff the checker accepts
+  (else the comptime probe program). `genComptime_sound` and
+  `genComptime_content` (every output contains a comptime function
+  with a `comptimeFor`) are proved, and `genComptime_tier_exhibits`
+  exhibits a seed where the tier emits a wrapped candidate (not
+  the fallback) containing `@bake_lut4` and both queries.
 - `genBuffers` cycles an edge-biased pool (boundary bytes,
-  fixed-point fractional boundaries, and the 16 Hamming codewords);
-  `genBuffers_edge_mem_all` proves every pool byte occurs at any
-  seed in any buffer at least one pool cycle long.
+  fix16/q15/q12 fractional boundaries, and the 16 Hamming
+  codewords); `genBuffers_edge_mem_all` proves every pool byte
+  occurs at any seed in any buffer at least one pool cycle long,
+  `edgePool_contains_boundaries` enumerates the claimed edge
+  values, and `hamming_codewords_min_dist` proves pairwise
+  distance ≥ 4 for the codewords.
 - CovMask activation: `gen_covMask_activation` proves 21 of the 23
-  grammar buckets (all but `decl` and `forLoop`, which the renderer
-  never emits — see Phase 4 deviations), and
-  `gen_semantic_cov_activation` proves all 13 semantic buckets
-  (saturation min/max per width, fix carry, loop 0/≥1/≥9, match,
-  match-default, scratch) by evaluating generated witness programs.
+  grammar buckets through the renderer, and
+  `gen_covMask_activation_surf` proves the remaining `decl` and
+  `forLoop` buckets via surface witnesses whose desugarings are
+  generated (`decl`/`forLoop` are unreachable through the renderer
+  itself — see Phase 4 deviations). `gen_semantic_cov_activation`
+  proves all 13 semantic buckets (saturation min/max per width,
+  fix carry, loop 0/≥1/≥9, match, match-default, scratch) by
+  evaluating generated witness programs; separate theorems cover
+  the lane (`satAdd8`/`satAdd16`), q15/q12 carry, exhaustive-match,
+  and `evalSeg`-write events.
+- Known checker weakness (inherited from Phase 2): `checkProg`
+  does not check call argument types against parameters, result
+  variable types against callee returns, `unop` operand types,
+  `laneE` operand types or indices, `structMk` field types, or
+  `Ty.WF` of parameter/local/return types. Generator soundness is
+  therefore `checkProg`-acceptance, not an independent judgment.
+- `depthProg` is a size measure (sums of component depths, string
+  lengths, slice offsets/lengths, and table-byte count), not pure
+  AST depth; completeness is exact reachability of checked
+  programs within that measure (no probability space; seeds are
+  plain `Nat`).
+- `genRenderableCoreProg` additionally filters for the
+  round-trip fragment (`renderableBool`), so its outputs never hit
+  the renderer's `invalid;` fallback; `genRenderable_complete`
+  covers exactly the checked, renderable, empty-table programs.
+- Single-byte mutations (`mutateByte`) that fail at the lex,
+  parse, or desugar stage are mandatory oracle rejects
+  (`mutateByte_rejects_of_*`).
 - The rejection oracle is the pipeline `lex → parse → desugar →
   elaborateComptime`; failure at any stage is a mandatory reject
   (`oracle_rejects_of_*`, `oracle_rejects_sound`).
