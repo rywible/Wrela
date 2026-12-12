@@ -1641,28 +1641,9 @@ theorem sdf_step_safe_trunc (g : Int) (hg : 0 < g)
   · have h := truncToGrid_le g (Int.natAbs (p - center) - radius) hg
     omega
 
-/-- fix16 scaled instance (grid 16). -/
+/-- fix16 scaled instance: grid `2^8 = 256` is one ULP of Q8.8
+    (`Ty.fix16.fracBits = 8`). -/
 theorem sdf_step_safe_fix16 (p center radius : Int)
-    (hradius : 0 ≤ radius) (hout : radius ≤ Int.natAbs (p - center)) :
-    radius ≤ Int.natAbs
-      (p - (if 0 ≤ p - center then
-          truncToGrid 16 (Int.natAbs (p - center) - radius)
-        else -truncToGrid 16 (Int.natAbs (p - center) - radius)) -
-        center) :=
-  sdf_step_safe_trunc 16 (by decide) p center radius hradius hout
-
-/-- q15 scaled instance (grid 128). -/
-theorem sdf_step_safe_q15 (p center radius : Int)
-    (hradius : 0 ≤ radius) (hout : radius ≤ Int.natAbs (p - center)) :
-    radius ≤ Int.natAbs
-      (p - (if 0 ≤ p - center then
-          truncToGrid 128 (Int.natAbs (p - center) - radius)
-        else -truncToGrid 128 (Int.natAbs (p - center) - radius)) -
-        center) :=
-  sdf_step_safe_trunc 128 (by decide) p center radius hradius hout
-
-/-- bam16 scaled instance (grid 256). -/
-theorem sdf_step_safe_bam16 (p center radius : Int)
     (hradius : 0 ≤ radius) (hout : radius ≤ Int.natAbs (p - center)) :
     radius ≤ Int.natAbs
       (p - (if 0 ≤ p - center then
@@ -1670,6 +1651,45 @@ theorem sdf_step_safe_bam16 (p center radius : Int)
         else -truncToGrid 256 (Int.natAbs (p - center) - radius)) -
         center) :=
   sdf_step_safe_trunc 256 (by decide) p center radius hradius hout
+
+/-- q15 scaled instance: grid `2^15 = 32768` (Q1.15 ULP). -/
+theorem sdf_step_safe_q15 (p center radius : Int)
+    (hradius : 0 ≤ radius) (hout : radius ≤ Int.natAbs (p - center)) :
+    radius ≤ Int.natAbs
+      (p - (if 0 ≤ p - center then
+          truncToGrid 32768 (Int.natAbs (p - center) - radius)
+        else -truncToGrid 32768 (Int.natAbs (p - center) - radius)) -
+        center) :=
+  sdf_step_safe_trunc 32768 (by decide) p center radius hradius hout
+
+/-- q12 scaled instance: grid `2^12 = 4096` (Q4.12 ULP). -/
+theorem sdf_step_safe_q12 (p center radius : Int)
+    (hradius : 0 ≤ radius) (hout : radius ≤ Int.natAbs (p - center)) :
+    radius ≤ Int.natAbs
+      (p - (if 0 ≤ p - center then
+          truncToGrid 4096 (Int.natAbs (p - center) - radius)
+        else -truncToGrid 4096 (Int.natAbs (p - center) - radius)) -
+        center) :=
+  sdf_step_safe_trunc 4096 (by decide) p center radius hradius hout
+
+/-- bam16 scaled instance: grid `2^16 = 65536` (one BAM ULP). -/
+theorem sdf_step_safe_bam16 (p center radius : Int)
+    (hradius : 0 ≤ radius) (hout : radius ≤ Int.natAbs (p - center)) :
+    radius ≤ Int.natAbs
+      (p - (if 0 ≤ p - center then
+          truncToGrid 65536 (Int.natAbs (p - center) - radius)
+        else -truncToGrid 65536 (Int.natAbs (p - center) - radius)) -
+        center) :=
+  sdf_step_safe_trunc 65536 (by decide) p center radius hradius hout
+
+/-- The SDF grids are exactly one ULP (`2^fracBits`) of each
+    fixed-point format in `Types.lean`. -/
+theorem sdf_grids_are_ulps :
+    (2 ^ Ty.fix16.fracBits : Int) = 256 ∧
+      (2 ^ Ty.q15.fracBits : Int) = 32768 ∧
+      (2 ^ Ty.q12.fracBits : Int) = 4096 ∧
+      (2 ^ Ty.bam16.fracBits : Int) = 65536 := by
+  decide
 
 /-! `@diff` / `@adjoint` predicates (kept outside the core kernel
     subset; stated here for completeness). -/

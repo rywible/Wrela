@@ -209,6 +209,22 @@ Phase 6 notes:
   point may lie outside i16), so optimality is stated only on
   the non-wrapping domain. `snapBv` remains as the Int
   reference model.
+- Phase 6 known limitations (round-3 review): (a) i16 snap
+  optimality is stated only on the non-wrapping domain —
+  over the full i16 range the nearest lattice point can lie
+  outside i16, so full-domain in-range optimality is
+  impossible as literally stated; full-domain lattice
+  membership holds (`snapBv16_mem_all`). (b) `snap2` is a
+  degenerate 2-stage model: since `snap` is already globally
+  optimal the residual stage can only tie; the plan's
+  coarse-table + fine-residual scheme is not modeled.
+  (c) The E8P tables are `Int`-point lists, not a 2048-byte
+  table; exclusive decoding is proved on even-weight masks
+  over the codeword table. (d) SDF instances are pure-`Int`
+  grid theorems with each format's ULP grid
+  (`sdf_grids_are_ulps`); they are not connected to the
+  `BitVec` fixed-point operations of `Types.lean`, and the
+  model is 1-D.
 - Morton: proved by bit extensionality (`getLsbD` generic fuel
   lemmas), not `bv_decide` — this toolchain's `bv_decide`
   introduces `_native.bv_decide.ax_*` axioms on nontrivial
