@@ -18,11 +18,11 @@ exist yet; only `Types` and `Memory` are present so far.
 | `WrelaSpec/CoreAST.lean` *(planned)* | Desugared core IR (no optimization attributes) |
 | `WrelaSpec/Eval.lean` *(planned)* | Fuel-bounded operational semantics, v128 lane ops, `CovMask` |
 | `WrelaSpec/Comptime.lean` *(planned)* | Staged comptime elaboration (`comptimeFuel`, `elaborateComptime`) |
-| `WrelaSpec/SurfaceAST.lean`, `Lex.lean`, `Parse.lean`, `Desugar.lean`, `Render.lean` | Surface grammar, maximal-munch lexer, Pratt parser, desugarer, hostile unparser + round-trip proofs |
+| `WrelaSpec/SurfaceAST.lean`, `Lex.lean`, `Parse.lean`, `Desugar.lean`, `Render.lean` *(planned)* | Surface grammar, maximal-munch lexer, Pratt parser, desugarer, hostile unparser + round-trip proofs |
 | `WrelaSpec/Theorems.lean` *(planned)* | Determinism, segment non-interference, type/bounds safety |
 | `WrelaSpec/Gen.lean` *(planned)* | Verified program generator (soundness/completeness) |
 | `WrelaSpec/Contracts.lean` *(planned)* | `@reversible`/`@bounds_fn` laws, E8/Hamming/Morton/SDF kernel proofs |
-| `WrelaSpec/WasmAudit.lean`, `Validate.lean` | Audited-Wasm decoder/semantics; `bv_decide` translation validation |
+| `WrelaSpec/WasmAudit.lean`, `Validate.lean` *(planned)* | Audited-Wasm decoder/semantics; `bv_decide` translation validation |
 | `WrelaSpec/Cli.lean` *(planned)* | `wrela-oracle` native executable (`gen`/`eval`/`parse-check`/`verify`/`worker`) |
 
 ## TCB rules
