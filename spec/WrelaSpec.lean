@@ -9,3 +9,4 @@ import WrelaSpec.Lex
 import WrelaSpec.Parse
 import WrelaSpec.Desugar
 import WrelaSpec.Render
+import WrelaSpec.Gen

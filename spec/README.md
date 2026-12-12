@@ -106,7 +106,7 @@ theorems below quantify over exactly the fragment that is supported):
   through an `invalid;` placeholder token stream rather than
   failing. All round-trip theorems quantify over `fnRoundTripOk`.
 - Seeds are modeled as plain `Nat`, not a distinct `Seed` type.
-- TCB size: the spec is ~12,500 lines, above the plan's
+- TCB size: the spec is ~14,600 lines, above the plan's
   1,500–3,000-line target. The excess is proof mass from the
   hostile-renderer round trip; accepted for these phases.
 
@@ -117,19 +117,31 @@ Phase 5 notes:
   `decodeProg_encProg` proving the round trip. `genCoreProg` keeps
   the decoded candidate iff `checkProg` accepts it, else emits a
   fixed default program; `gen_sound` is the filter and
-  `gen_complete` (`depthProg p ≤ n → ∃ seed, genCoreProg n seed = p`)
-  is the encoding. Depth measures are sums, so fuel side conditions
-  close by `omega`.
-- The comptime tier is in the support: `gen_comptime_tier_support`
-  exhibits a seed generating a comptime program containing
-  `@bake_lut4`, a constant-bound `comptimeFor`, and a `size_of`.
+  `gen_complete` (`checkProg p = true → depthProg p ≤ n →
+  ∃ seed, genCoreProg n seed = p`) is the encoding. Depth measures
+  are sums, so fuel side conditions close by `omega`. This is a
+  deliberate deviation from a typing-rule-directed generator
+  monad: CoreAST's typing relation is the boolean `checkProg`
+  itself (there is no separate inductive judgment), and the
+  decoder+filter shape gives stronger support (every checked
+  program) than a template generator.
+- The comptime tier is `genComptimeCoreProg`: it wraps a generated
+  pure expression in a `@comptime` function with a constant-bound
+  `comptimeFor`, a `@bake_lut4`, and `size_of`/`offset_of` queries,
+  kept iff the checker accepts (else the comptime probe program).
+  `genComptime_sound` and `genComptime_content` (every output
+  contains a comptime function with a `comptimeFor`) are proved;
+  `gen_comptime_tier_support` also exhibits a generating seed.
 - `genBuffers` cycles an edge-biased pool (boundary bytes,
   fixed-point fractional boundaries, and the 16 Hamming codewords);
-  `genBuffers_edge_mem` proves every pool byte occurs.
-- CovMask activation is proved for the 12 buckets reachable from
-  the two witness programs (`gen_covMask_activation`); the `decl`
-  and `forLoop` buckets are unreachable through the renderer (see
-  the Phase 4 deviations above).
+  `genBuffers_edge_mem_all` proves every pool byte occurs at any
+  seed in any buffer at least one pool cycle long.
+- CovMask activation: `gen_covMask_activation` proves 21 of the 23
+  grammar buckets (all but `decl` and `forLoop`, which the renderer
+  never emits — see Phase 4 deviations), and
+  `gen_semantic_cov_activation` proves all 13 semantic buckets
+  (saturation min/max per width, fix carry, loop 0/≥1/≥9, match,
+  match-default, scratch) by evaluating generated witness programs.
 - The rejection oracle is the pipeline `lex → parse → desugar →
   elaborateComptime`; failure at any stage is a mandatory reject
   (`oracle_rejects_of_*`, `oracle_rejects_sound`).

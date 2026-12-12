@@ -1390,6 +1390,54 @@ theorem gen_comptime_tier_support :
       comptimeProbeProg :=
   gen_complete comptimeProbeProg checkProg_comptimeProbeProg (by omega)
 
+/-- Grammar-coverage witness: one step function exercising unary
+    ops, casts, lane calls, call statements, comptime assignment,
+    if/while/match/break productions. -/
+def fnWitness4 : CoreFn :=
+  { name := "mega", kind := .step, isComptime := false,
+    params := [("x", .i32)],
+    locals := [("y", .i32), ("z", .i8), ("__call_void", .void)],
+    slices := [],
+    body :=
+      .seq (.assign "y" (.unop .i32 .neg (.var "x")))
+      (.seq (.assign "y" (.castE .i32 (.var "y")))
+      (.seq (.assign "z" (.laneE (.extract8 0) (.lit .v128 0)
+              (.lit .i32 0)))
+      (.seq (.callStmt "h" .nil "__call_void")
+      (.seq (.assignComptime "y" "cfn" .nil)
+      (.seq (.ifStmt (.var "x") (.assign "y" (.lit .i32 2)) .skip)
+      (.seq (.whileStmt (.var "x")
+              (.seq .breakStmt (.assign "y" (.lit .i32 3))))
+      (.seq (.matchStmt (.var "x")
+              (.cons 0 (.assign "y" (.lit .i32 4)) .nil)
+              (.assign "y" (.lit .i32 5)))
+        (.returnStmt (.var "y"))))))))),
+    retTy := .i32 }
+
+def helperFn : CoreFn :=
+  { name := "h", kind := .pure, isComptime := false, params := [],
+    locals := [("__call_void", .void)], slices := [], body := .skip,
+    retTy := .void }
+
+def comptimeHelperFn : CoreFn :=
+  { name := "cfn", kind := .pure, isComptime := true, params := [],
+    locals := [("__call_void", .void)], slices := [],
+    body := .returnStmt (.lit .i32 0), retTy := .i32 }
+
+def witness4Prog : CoreProg :=
+  ⟨[fnWitness4, helperFn, comptimeHelperFn], ofBytesList []⟩
+
+theorem checkProg_witness4Prog : checkProg witness4Prog = true := by
+  simp [checkProg, witness4Prog, fnWitness4, helperFn, comptimeHelperFn,
+    checkStmt, checkExpr, checkExprList, checkArmList,
+    slicesPairwiseDisjoint, kindLe, lookupFn, scopeHas, scopeTy,
+    typeOfExpr, slicesSubset, assignsVar, assignsFlag,
+    containsComptimeForVar, containsOuterBreak, loadsInCallGraph,
+    exprContainsLoad, exprListContainsLoad, armLoadsInCallGraph,
+    Ty.sizeOf, segSize]
+  decide
+
+set_option maxRecDepth 8192 in
 /-- CovMask bucket activation over the generator's support: every
     bucket reachable from the two witness programs (function,
     assign, store, comptimeFor, return, bakeLut, block, binop, lit,
@@ -1400,7 +1448,9 @@ theorem gen_covMask_activation :
     ∀ v : BitVec 64,
       v = 1 ∨ v = 4 ∨ v = 8 ∨ v = 128 ∨ v = 512 ∨ v = 4096 ∨
         v = 16384 ∨ v = 32768 ∨ v = 131072 ∨ v = 262144 ∨
-        v = 524288 ∨ v = 2097152 →
+        v = 524288 ∨ v = 2097152 ∨ v = 16 ∨ v = 32 ∨ v = 256 ∨
+        v = 1024 ∨ v = 2048 ∨ v = 8192 ∨ v = 65536 ∨ v = 1048576 ∨
+        v = 4194304 →
       ∃ seed, ∃ p : CoreProg,
         genCoreProg (depthProg p) seed = p ∧
           ((surfCovMask ((parse (progToks p 0)).getD ⟨[]⟩)) &&& v) ≠ 0 := by
@@ -1412,9 +1462,13 @@ theorem gen_covMask_activation :
       comptimeProbeProg :=
     gen_complete comptimeProbeProg checkProg_comptimeProbeProg (by omega)
   obtain ⟨seedc, hseedc⟩ := hgenc
+  have hgen4 : ∃ seed, genCoreProg (depthProg witness4Prog) seed =
+      witness4Prog :=
+    gen_complete witness4Prog checkProg_witness4Prog (by omega)
+  obtain ⟨seed4, hseed4⟩ := hgen4
   intro v hv
   rcases hv with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl |
-    rfl | rfl | rfl
+    rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
   · exact ⟨seed3, witness3Prog, hseed3, by decide⟩
   · exact ⟨seed3, witness3Prog, hseed3, by decide⟩
   · exact ⟨seed3, witness3Prog, hseed3, by decide⟩
@@ -1427,6 +1481,15 @@ theorem gen_covMask_activation :
   · exact ⟨seed3, witness3Prog, hseed3, by decide⟩
   · exact ⟨seed3, witness3Prog, hseed3, by decide⟩
   · exact ⟨seedc, comptimeProbeProg, hseedc, by decide⟩
+  · exact ⟨seed4, witness4Prog, hseed4, by decide⟩
+  · exact ⟨seed4, witness4Prog, hseed4, by decide⟩
+  · exact ⟨seed4, witness4Prog, hseed4, by decide⟩
+  · exact ⟨seed4, witness4Prog, hseed4, by decide⟩
+  · exact ⟨seed4, witness4Prog, hseed4, by decide⟩
+  · exact ⟨seed4, witness4Prog, hseed4, by decide⟩
+  · exact ⟨seed4, witness4Prog, hseed4, by decide⟩
+  · exact ⟨seed4, witness4Prog, hseed4, by decide⟩
+  · exact ⟨seed4, witness4Prog, hseed4, by decide⟩
 
 /-- The formal front-end pipeline: lex → parse → desugar →
     comptime elaboration. -/
@@ -1500,5 +1563,275 @@ theorem oracle_rejects_sound (b : ByteArray)
     simpa [oracleRejects] using h
   rw [hq] at hnone
   simp at hnone
+
+
+/-- Semantic-coverage witness programs (one per saturation/loop/
+    match/scratch event). -/
+def sat8MaxProg : CoreProg :=
+  ⟨[{ name := "f", kind := .pure, isComptime := false, params := [],
+      locals := [("__call_void", .void)], slices := [],
+      body := .returnStmt (.binop .i8 .add (.lit .i8 127) (.lit .i8 1)),
+      retTy := .i8 }], ofBytesList []⟩
+
+def sat8MinProg : CoreProg :=
+  ⟨[{ name := "f", kind := .pure, isComptime := false, params := [],
+      locals := [("__call_void", .void)], slices := [],
+      body := .returnStmt (.binop .i8 .add
+        (.lit .i8 (BitVec.ofNat 128 (2 ^ 128 - 128)))
+        (.lit .i8 (BitVec.ofNat 128 (2 ^ 128 - 1)))),
+      retTy := .i8 }], ofBytesList []⟩
+
+def sat16MaxProg : CoreProg :=
+  ⟨[{ name := "f", kind := .pure, isComptime := false, params := [],
+      locals := [("__call_void", .void)], slices := [],
+      body := .returnStmt (.binop .i16 .add (.lit .i16 32767) (.lit .i16 1)),
+      retTy := .i16 }], ofBytesList []⟩
+
+def sat16MinProg : CoreProg :=
+  ⟨[{ name := "f", kind := .pure, isComptime := false, params := [],
+      locals := [("__call_void", .void)], slices := [],
+      body := .returnStmt (.binop .i16 .add
+        (.lit .i16 (BitVec.ofNat 128 (2 ^ 128 - 32768)))
+        (.lit .i16 (BitVec.ofNat 128 (2 ^ 128 - 1)))),
+      retTy := .i16 }], ofBytesList []⟩
+
+def fixCarryProg : CoreProg :=
+  ⟨[{ name := "f", kind := .pure, isComptime := false, params := [],
+      locals := [("__call_void", .void)], slices := [],
+      body := .returnStmt (.binop .fix16 .add (.lit .fix16 200)
+        (.lit .fix16 200)),
+      retTy := .fix16 }], ofBytesList []⟩
+
+def loopProg (n : Nat) : CoreProg :=
+  ⟨[{ name := "f", kind := .pure, isComptime := false, params := [],
+      locals := [("i", .i64), ("__call_void", .void)], slices := [],
+      body := .seq (.assign "i" (.lit .i64 0))
+        (.seq (.whileStmt (.binop .i64 .lt (.var "i") (.lit .i64 n))
+            (.assign "i" (.binop .i64 .add (.var "i") (.lit .i64 1))))
+          (.returnStmt (.var "i"))),
+      retTy := .i64 }], ofBytesList []⟩
+
+def matchProg : CoreProg :=
+  ⟨[{ name := "f", kind := .pure, isComptime := false,
+      params := [("x", .i32)], locals := [("__call_void", .void)],
+      slices := [],
+      body := .matchStmt (.var "x")
+        (.cons 0 (.returnStmt (.lit .i32 1)) .nil)
+        (.returnStmt (.lit .i32 2)),
+      retTy := .i32 }], ofBytesList []⟩
+
+def matchDefaultProg : CoreProg :=
+  ⟨[{ name := "f", kind := .pure, isComptime := false, params := [],
+      locals := [("__call_void", .void)], slices := [],
+      body := .matchStmt (.lit .i32 1)
+        (.cons 0 (.returnStmt (.lit .i32 1)) .nil)
+        (.returnStmt (.lit .i32 2)),
+      retTy := .i32 }], ofBytesList []⟩
+
+def scratchProg : CoreProg :=
+  ⟨[{ name := "f", kind := .step, isComptime := false, params := [],
+      locals := [("__call_void", .void)],
+      slices := [{ seg := .scratch, off := 0, len := segSize .scratch,
+                   isMut := true }],
+      body := .seq
+        (.store { seg := .scratch, off := 0, len := segSize .scratch,
+                  isMut := true } (.lit .i32 0) .i32 (.lit .i32 1))
+        (.returnStmt (.lit .i32 0)),
+      retTy := .i32 }], ofBytesList []⟩
+
+/-- Small memory for the scratch witness (avoids deep replication
+    in kernel `decide` evaluation). -/
+def smallMem : Mem :=
+  ⟨ofBytesList [], ofBytesList [], ofBytesList [], ofBytesList [],
+   ofBytesList [], ofBytesList (List.replicate 16 0)⟩
+
+/-- Semantic CovMask activation: every one of the 13 semantic
+    coverage bits is produced by evaluating some generated
+    program. -/
+theorem gen_semantic_cov_activation :
+    ∀ v : BitVec 64,
+      v = 1 ∨ v = 2 ∨ v = 4 ∨ v = 8 ∨ v = 16 ∨ v = 32 ∨ v = 64 ∨
+        v = 128 ∨ v = 256 ∨ v = 512 ∨ v = 1024 ∨ v = 2048 ∨ v = 4096 →
+      ∃ seed, ∃ p : CoreProg, ∃ (name : String) (mem : Mem) (fuel : Nat),
+        genCoreProg (depthProg p) seed = p ∧
+          ((evalStep p name mem fuel).map
+            (fun r => r.2.1 &&& v)).getD 0 ≠ 0 := by
+  have g8max : ∃ seed, genCoreProg (depthProg sat8MaxProg) seed =
+      sat8MaxProg :=
+    gen_complete sat8MaxProg (by decide) (by omega)
+  have g8min : ∃ seed, genCoreProg (depthProg sat8MinProg) seed =
+      sat8MinProg :=
+    gen_complete sat8MinProg (by decide) (by omega)
+  have g16max : ∃ seed, genCoreProg (depthProg sat16MaxProg) seed =
+      sat16MaxProg :=
+    gen_complete sat16MaxProg (by decide) (by omega)
+  have g16min : ∃ seed, genCoreProg (depthProg sat16MinProg) seed =
+      sat16MinProg :=
+    gen_complete sat16MinProg (by decide) (by omega)
+  have gfix : ∃ seed, genCoreProg (depthProg fixCarryProg) seed =
+      fixCarryProg :=
+    gen_complete fixCarryProg (by decide) (by omega)
+  have gloop0 : ∃ seed, genCoreProg (depthProg (loopProg 0)) seed =
+      loopProg 0 :=
+    gen_complete (loopProg 0) (by decide) (by omega)
+  have gloop1 : ∃ seed, genCoreProg (depthProg (loopProg 1)) seed =
+      loopProg 1 :=
+    gen_complete (loopProg 1) (by decide) (by omega)
+  have gloop9 : ∃ seed, genCoreProg (depthProg (loopProg 9)) seed =
+      loopProg 9 :=
+    gen_complete (loopProg 9) (by decide) (by omega)
+  have gmatch : ∃ seed, genCoreProg (depthProg matchProg) seed =
+      matchProg :=
+    gen_complete matchProg (by decide) (by omega)
+  have gmatchd : ∃ seed, genCoreProg (depthProg matchDefaultProg) seed =
+      matchDefaultProg :=
+    gen_complete matchDefaultProg (by decide) (by omega)
+  have gscratch : ∃ seed, genCoreProg (depthProg scratchProg) seed =
+      scratchProg :=
+    gen_complete scratchProg (by decide) (by omega)
+  obtain ⟨s8max, hs8max⟩ := g8max
+  obtain ⟨s8min, hs8min⟩ := g8min
+  obtain ⟨s16max, hs16max⟩ := g16max
+  obtain ⟨s16min, hs16min⟩ := g16min
+  obtain ⟨sfix, hsfix⟩ := gfix
+  obtain ⟨sloop0, hsloop0⟩ := gloop0
+  obtain ⟨sloop1, hsloop1⟩ := gloop1
+  obtain ⟨sloop9, hsloop9⟩ := gloop9
+  obtain ⟨smatch, hsmatch⟩ := gmatch
+  obtain ⟨smatchd, hsmatchd⟩ := gmatchd
+  obtain ⟨sscratch, hsscratch⟩ := gscratch
+  intro v hv
+  rcases hv with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl |
+    rfl | rfl | rfl | rfl
+  · exact ⟨s8max, sat8MaxProg, "f", defaultMem, 1000, hs8max, by decide⟩
+  · exact ⟨s16max, sat16MaxProg, "f", defaultMem, 1000, hs16max, by decide⟩
+  · exact ⟨sfix, fixCarryProg, "f", defaultMem, 1000, hsfix, by decide⟩
+  · exact ⟨sloop0, loopProg 0, "f", defaultMem, 1000, hsloop0, by decide⟩
+  · exact ⟨sloop1, loopProg 1, "f", defaultMem, 1000, hsloop1, by decide⟩
+  · exact ⟨sloop9, loopProg 9, "f", defaultMem, 1000, hsloop9, by decide⟩
+  · exact ⟨smatch, matchProg, "f", defaultMem, 1000, hsmatch, by decide⟩
+  · exact ⟨sscratch, scratchProg, "f", smallMem, 1000, hsscratch, by decide⟩
+  · exact ⟨s8min, sat8MinProg, "f", defaultMem, 1000, hs8min, by decide⟩
+  · exact ⟨s8max, sat8MaxProg, "f", defaultMem, 1000, hs8max, by decide⟩
+  · exact ⟨s16min, sat16MinProg, "f", defaultMem, 1000, hs16min, by decide⟩
+  · exact ⟨s16max, sat16MaxProg, "f", defaultMem, 1000, hs16max, by decide⟩
+  · exact ⟨smatchd, matchDefaultProg, "f", defaultMem, 1000, hsmatchd, by decide⟩
+
+
+
+
+/- Whether a statement contains a `comptimeFor`. -/
+mutual
+def hasComptimeFor : CoreStmt → Bool
+  | .seq a b => hasComptimeFor a || hasComptimeFor b
+  | .comptimeFor _ _ _ _ => true
+  | .ifStmt _ t e => hasComptimeFor t || hasComptimeFor e
+  | .whileStmt _ b => hasComptimeFor b
+  | .matchStmt _ arms d => hasComptimeForArmList arms || hasComptimeFor d
+  | .catchBreak a b => hasComptimeFor a || hasComptimeFor b
+  | _ => false
+
+def hasComptimeForArmList : ArmList → Bool
+  | .nil => false
+  | .cons _ b rest => hasComptimeFor b || hasComptimeForArmList rest
+end
+
+/-- The comptime-tier wrapper function: a `@comptime` pure function
+    wrapping a generated pure expression, with a constant-bound
+    `comptimeFor`, a `@bake_lut4`, and `size_of`/`offset_of`
+    queries. -/
+def comptimeWrapperFn (n : Nat) (seed : Nat) : CoreFn :=
+  { name := "tier", kind := .pure, isComptime := true, params := [],
+    locals := [("x", .i64), ("__call_void", .void)], slices := [],
+    body := .seq (.assign "x" (decodeExpr n seed))
+      (.seq (.comptimeFor "i" 0 3
+              (.bakeLut 0 (.cons (.lit .i32 7) .nil)))
+        (.returnStmt (.binop .i64 .add (.sizeOfE .i64)
+          (.offsetOfE (.cons .i32 .nil) 0)))),
+    retTy := .i64 }
+
+/-- Comptime-tier candidate: the wrapper prepended to a decoded
+    program. -/
+def tierCandidate (n seed : Nat) : CoreProg :=
+  { fns := comptimeWrapperFn n seed :: (decodeProg n seed).fns,
+    tableBytes := (decodeProg n seed).tableBytes }
+
+/-- The comptime generator tier: wrap generated pure expressions
+    in a `@comptime` function, kept iff the checker accepts the
+    result, else the comptime probe program. -/
+def genComptimeCoreProg (n seed : Nat) : CoreProg :=
+  if checkProg (tierCandidate n seed) then tierCandidate n seed
+  else comptimeProbeProg
+
+theorem genComptime_sound (n seed : Nat) :
+    checkProg (genComptimeCoreProg n seed) = true := by
+  unfold genComptimeCoreProg
+  by_cases h : checkProg (tierCandidate n seed) = true
+  · rw [ite_eq_left h]; exact h
+  · rw [ite_eq_right h]; exact checkProg_comptimeProbeProg
+
+/-- Every comptime-tier output contains a `@comptime` function
+    with a `comptimeFor` in its body. -/
+theorem genComptime_content (n seed : Nat) :
+    ∃ f ∈ (genComptimeCoreProg n seed).fns,
+      f.isComptime = true ∧ hasComptimeFor f.body = true := by
+  unfold genComptimeCoreProg
+  by_cases h : checkProg (tierCandidate n seed) = true
+  · rw [ite_eq_left h]
+    exact ⟨comptimeWrapperFn n seed, by simp [tierCandidate], rfl,
+      by simp [comptimeWrapperFn, hasComptimeFor]⟩
+  · rw [ite_eq_right h]
+    exact ⟨comptimeProbeFn, by simp [comptimeProbeProg], rfl, by decide⟩
+
+/-- Every pool byte occurs in `genBuffers` at any seed, given a
+    buffer at least one full pool cycle long. -/
+theorem genBuffers_edge_mem_all (seed len : Nat)
+    (hlen : edgePool.length ≤ len) (v : UInt8) (hv : v ∈ edgePool) :
+    v ∈ genBuffers seed len := by
+  obtain ⟨idx, hidxmem, hidxeq⟩ :=
+    List.mem_map.mp (mem_map_getD_range edgePool v hv)
+  have hidxlt : idx < edgePool.length := List.mem_range.mp hidxmem
+  have hL : edgePool.length = 39 := by decide
+  by_cases hle : seed % edgePool.length ≤ idx
+  · apply List.mem_map.mpr
+    refine ⟨idx - seed % edgePool.length,
+      List.mem_range.mpr (by omega), ?_⟩
+    show edgePool.getD ((seed + (idx - seed % edgePool.length)) %
+      edgePool.length) 0 = v
+    have hmod : (seed + (idx - seed % edgePool.length)) %
+        edgePool.length = idx := by
+      rw [hL] at hle ⊢
+      omega
+    rw [hmod]
+    exact hidxeq
+  · apply List.mem_map.mpr
+    refine ⟨idx + edgePool.length - seed % edgePool.length,
+      List.mem_range.mpr (by omega), ?_⟩
+    show edgePool.getD ((seed + (idx + edgePool.length -
+      seed % edgePool.length)) % edgePool.length) 0 = v
+    have hmod : (seed + (idx + edgePool.length -
+        seed % edgePool.length)) % edgePool.length = idx := by
+      rw [hL] at ⊢
+      omega
+    rw [hmod]
+    exact hidxeq
+
+/-- Single-byte mutation of a buffer (oracle fuzzing input). -/
+def mutateByte (b : ByteArray) (i : Nat) (v : UInt8) : ByteArray :=
+  ofBytesList ((byteList b).set i v)
+
+theorem byteList_mutateByte (b : ByteArray) (i : Nat) (v : UInt8) :
+    byteList (mutateByte b i v) = (byteList b).set i v :=
+  byteList_ofBytesList _
+
+theorem mutateByte_length (b : ByteArray) (i : Nat) (v : UInt8) :
+    (byteList (mutateByte b i v)).length = (byteList b).length := by
+  rw [byteList_mutateByte, List.length_set]
+
+/-- Mutations that no longer lex are mandatory rejects. -/
+theorem mutateByte_rejects_of_lex_none (b : ByteArray) (i : Nat)
+    (v : UInt8) (h : lex (mutateByte b i v) = none) :
+    oracleRejects (mutateByte b i v) = true :=
+  oracle_rejects_of_lex_none _ h
 
 end WrelaSpec
