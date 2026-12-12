@@ -221,23 +221,17 @@ def devBinInstr (ty : WTy) (op : DevBinOp) : AuditInstr :=
   | .i64, .gt => .i64GtS
   | .i64, .le => .i64LeS
   | .i64, .ge => .i64GeS
-  | .v128, .eq => .i32Eq
-  | .v128, .ne => .i32Ne
-  | .v128, .lt => .i32LtS
-  | .v128, .gt => .i32GtS
-  | .v128, .le => .i32LeS
-  | .v128, .ge => .i32GeS
-  | .v128, _ => .i32Const 0
+  | .v128, _ => .unreachable
 
 /-- Wasm instructions for a Dev unary operator. -/
 def devUnInstrs (ty : WTy) (op : DevUnOp) : List AuditInstr :=
   match ty, op with
   | .i32, .bnot => [.i32Const (BitVec.allOnes 32), .i32Xor]
   | .i64, .bnot => [.i64Const (BitVec.allOnes 64), .i64Xor]
-  | .v128, .bnot => [.v128Const (BitVec.allOnes 128), .v128Xor]
+  | .v128, .bnot => [.unreachable]
   | .i32, .lnot => [.i32Eqz]
   | .i64, .lnot => [.i64Eqz]
-  | .v128, .lnot => [.i32Const 0]
+  | .v128, .lnot => [.unreachable]
 
 /-- Compile a Dev expression to audit instructions. -/
 def compileDevExpr (params : List (String × Ty)) : DevExpr → List AuditInstr
@@ -278,24 +272,23 @@ def coreBinInstr (ty : Ty) (op : BinOp) : AuditInstr :=
   | .i64, .gt => .i64GtS
   | .i64, .le => .i64LeS
   | .i64, .ge => .i64GeS
-  | _, .eq => .i32Eq
-  | _, .ne => .i32Ne
-  | _, .lt => .i32LtS
-  | _, .gt => .i32GtS
-  | _, .le => .i32LeS
-  | _, .ge => .i32GeS
-  | _, _ => .i32Const 0
+  | .i32, .eq => .i32Eq
+  | .i32, .ne => .i32Ne
+  | .i32, .lt => .i32LtS
+  | .i32, .gt => .i32GtS
+  | .i32, .le => .i32LeS
+  | .i32, .ge => .i32GeS
+  | _, _ => .unreachable
 
 /-- Wasm instructions for a general core unary operator. -/
 def coreUnInstrs (ty : Ty) (op : UnOp) : List AuditInstr :=
   match tyToWTy ty, op with
   | .i32, .bnot => [.i32Const (BitVec.allOnes 32), .i32Xor]
   | .i64, .bnot => [.i64Const (BitVec.allOnes 64), .i64Xor]
-  | .v128, .bnot => [.v128Const (BitVec.allOnes 128), .v128Xor]
+  | .v128, .bnot => [.unreachable]
   | .i32, .lnot => [.i32Eqz]
   | .i64, .lnot => [.i64Eqz]
-  | _, .neg => [.i32Const 0, .i32Sub]
-  | _, _ => [.i32Const 0]
+  | _, _ => [.unreachable]
 
 mutual
 /-- Compile a general core expression (total; constructs outside
@@ -312,19 +305,17 @@ def compileCoreExpr (names : List String) : CoreExpr → List AuditInstr
         [coreBinInstr ty op]
   | .unop ty op a =>
       compileCoreExpr names a ++ coreUnInstrs ty op
-  | .loadE _ _ ty =>
-      match tyToWTy ty with
-      | .i32 => [.i32Const 0]
-      | .i64 => [.i64Const 0]
-      | .v128 => [.v128Const 0]
+  | .loadE _ _ _ => [.unreachable]
   | .sizeOfE ty => [.i32Const (BitVec.ofNat 32 ty.sizeOf)]
   | .alignOfE ty => [.i32Const (BitVec.ofNat 32 ty.alignOf)]
   | .offsetOfE fs idx =>
       [.i32Const (BitVec.ofNat 32 ((offsetOf fs idx).getD 0))]
-  | .laneE _ a b => compileCoreExpr names a ++ compileCoreExpr names b
-  | .castE _ a => compileCoreExpr names a
-  | .enumMk _ _ payload => compileCoreExpr names payload
-  | .structMk _ fields => compileCoreList names fields
+  | .laneE _ a b =>
+      compileCoreExpr names a ++ compileCoreExpr names b ++
+        [.unreachable]
+  | .castE _ a => compileCoreExpr names a ++ [.unreachable]
+  | .enumMk _ _ _ => [.unreachable]
+  | .structMk _ _ => [.unreachable]
 
 /-- Compile a general core expression list. -/
 def compileCoreList (names : List String) : ExprList → List AuditInstr
@@ -2478,5 +2469,179 @@ theorem compileDev_sound (params : List (String × Ty)) (args : List Val)
     List.length_singleton, List.drop_zero, List.take_zero, Nat.zero_add,
     Nat.sub_self, Option.getD_some, if_pos (Nat.le_refl 1)]
 
+
+
+/-! ## Segment-to-flat-memory correspondence -/
+
+/-- Base offsets of the six segments in the flat memory layout
+    (cumulative `segSize`s: 1024 + 1024 + 4096 + 1024 + 256). -/
+def segBase : Segment → Nat
+  | .state => 0
+  | .input => 1024
+  | .table => 2048
+  | .output => 6144
+  | .evalSeg => 7168
+  | .scratch => 7424
+
+/-- The segment bytes of a whole-program memory. -/
+def segOf (m : Mem) : Segment → ByteArray
+  | .state => m.state
+  | .input => m.input
+  | .table => m.table
+  | .output => m.output
+  | .evalSeg => m.evalSeg
+  | .scratch => m.scratch
+
+/-- Flatten a segmented memory at the canonical bases. -/
+def flatMem (m : Mem) : List UInt8 :=
+  byteList m.state ++ byteList m.input ++ byteList m.table ++
+    byteList m.output ++ byteList m.evalSeg ++ byteList m.scratch
+
+theorem flatMem_length (m : Mem)
+    (h : ∀ s, (byteList (segOf m s)).length = segSize s) :
+    (flatMem m).length = 7680 := by
+  have h1 := h .state
+  have h2 := h .input
+  have h3 := h .table
+  have h4 := h .output
+  have h5 := h .evalSeg
+  have h6 := h .scratch
+  simp [flatMem, segOf, segSize] at h1 h2 h3 h4 h5 h6 ⊢
+  omega
+
+theorem flatMem_seg_slice (m : Mem)
+    (h : ∀ s, (byteList (segOf m s)).length = segSize s) (s : Segment) :
+    ((flatMem m).drop (segBase s)).take (segSize s) =
+      byteList (segOf m s) := by
+  have h1' : (byteList m.state).length = 1024 := h .state
+  have h2' : (byteList m.input).length = 1024 := h .input
+  have h3' : (byteList m.table).length = 4096 := h .table
+  have h4' : (byteList m.output).length = 1024 := h .output
+  have h5' : (byteList m.evalSeg).length = 256 := h .evalSeg
+  have h6' : (byteList m.scratch).length = 256 := h .scratch
+  cases s with
+  | state =>
+      have e2 : segSize Segment.state = (byteList m.state).length :=
+        h1'.symm
+      rw [e2]
+      simp only [flatMem, segBase, segSize, segOf, List.append_assoc,
+        List.drop_zero, List.take_left]
+  | input =>
+      have e1 : segBase Segment.input = (byteList m.state).length :=
+        h1'.symm
+      have e2 : segSize Segment.input = (byteList m.input).length :=
+        h2'.symm
+      rw [e1, e2]
+      simp only [flatMem, segOf, List.append_assoc, List.drop_left,
+        List.take_left]
+  | table =>
+      have e1 : segBase Segment.table =
+          (byteList m.state).length + (byteList m.input).length := by
+        show (2048 : Nat) = (byteList m.state).length + (byteList m.input).length
+        rw [h1', h2']
+      have e2 : segSize Segment.table = (byteList m.table).length :=
+        h3'.symm
+      rw [e1, e2]
+      simp only [flatMem, segOf, List.append_assoc, List.drop_append,
+        List.length_append, h1', h2', Nat.add_sub_cancel_left, Nat.sub_self, Nat.zero_sub,
+        List.drop_of_length_le, List.drop_left, List.drop_zero,
+        List.nil_append, List.take_left, Nat.le_refl,
+        show ∀ (a b : Nat), a ≤ a + b from fun a b => Nat.le_add_right a b]
+  | output =>
+      have e1 : segBase Segment.output = (byteList m.state).length +
+          (byteList m.input).length + (byteList m.table).length := by
+        show (6144 : Nat) = (byteList m.state).length +
+          (byteList m.input).length + (byteList m.table).length
+        rw [h1', h2', h3']
+      have e2 : segSize Segment.output = (byteList m.output).length :=
+        h4'.symm
+      rw [e1, e2]
+      simp only [flatMem, segOf, List.append_assoc, List.drop_append,
+        List.length_append, h1', h2', h3', Nat.add_sub_cancel_left, Nat.sub_self, Nat.zero_sub,
+        List.drop_of_length_le, List.drop_left, List.drop_zero,
+        List.nil_append, List.take_left, Nat.le_refl, Nat.add_assoc,
+        show ∀ (a b : Nat), a ≤ a + b from fun a b => Nat.le_add_right a b]
+  | evalSeg =>
+      have e1 : segBase Segment.evalSeg = (byteList m.state).length +
+          (byteList m.input).length + (byteList m.table).length +
+          (byteList m.output).length := by
+        show (7168 : Nat) = (byteList m.state).length +
+          (byteList m.input).length + (byteList m.table).length +
+          (byteList m.output).length
+        rw [h1', h2', h3', h4']
+      have e2 : segSize Segment.evalSeg = (byteList m.evalSeg).length :=
+        h5'.symm
+      rw [e1, e2]
+      simp only [flatMem, segOf, List.append_assoc, List.drop_append,
+        List.length_append, h1', h2', h3', h4', Nat.add_sub_cancel_left, Nat.sub_self, Nat.zero_sub,
+        List.drop_of_length_le, List.drop_left, List.drop_zero,
+        List.nil_append, List.take_left, Nat.le_refl, Nat.add_assoc,
+        show ∀ (a b : Nat), a ≤ a + b from fun a b => Nat.le_add_right a b]
+  | scratch =>
+      have e1 : segBase Segment.scratch = (byteList m.state).length +
+          (byteList m.input).length + (byteList m.table).length +
+          (byteList m.output).length + (byteList m.evalSeg).length := by
+        show (7424 : Nat) = (byteList m.state).length +
+          (byteList m.input).length + (byteList m.table).length +
+          (byteList m.output).length + (byteList m.evalSeg).length
+        rw [h1', h2', h3', h4', h5']
+      have e2 : segSize Segment.scratch = (byteList m.scratch).length :=
+        h6'.symm
+      rw [e1, e2]
+      simp only [flatMem, segOf, List.append_assoc, List.drop_append,
+        List.length_append, h1', h2', h3', h4', h5', Nat.add_sub_cancel_left, Nat.sub_self, Nat.zero_sub,
+        List.drop_of_length_le, List.drop_left, List.drop_zero,
+        List.nil_append, List.take_left, List.take_length, Nat.le_refl, Nat.add_assoc,
+        show ∀ (a b : Nat), a ≤ a + b from fun a b => Nat.le_add_right a b]
+
+theorem byteList_zeroBytes (n : Nat) :
+    byteList (zeroBytes n) = List.replicate n 0 := by
+  simp [zeroBytes, byteList, ofBytesList]
+
+theorem replicate_add_aux : ∀ (m n : Nat) (a : UInt8),
+    List.replicate (m + n) a = List.replicate m a ++ List.replicate n a := by
+  intro m
+  induction m with
+  | zero => intro n a; simp
+  | succ m ih =>
+      intro n a
+      simp only [Nat.succ_add, List.replicate_succ, List.cons_append, ih]
+
+theorem flatMem_defaultMem : flatMem defaultMem = List.replicate 7680 0 := by
+  simp only [flatMem, segOf, defaultMem, byteList_zeroBytes, segSize,
+    ← replicate_add_aux]
+  try rfl
+
+theorem initialMem_compileDev (prog : CoreProg) :
+    initialMem (compileDev prog) = some (List.replicate 65536 0) := by
+  simp only [initialMem, compileDev, List.foldl_nil, Nat.one_mul]
+
+/-- `evalPure` on a Dev program is exactly `devCoreVal` (the
+    fragment is load-free, so the result is independent of the
+    segmented memory and of fuel beyond the first step). -/
+theorem evalPure_devProg (params : List (String × Ty)) (de : DevExpr)
+    (args : List Val) (mem : Mem) (fuel : Nat) (hfuel : 1 ≤ fuel) :
+    evalPure (devProg params de) "main" args mem fuel =
+      devCoreVal params args de := by
+  cases fuel with
+  | zero => omega
+  | succ fuel =>
+      cases hev : evalExpr FnKind.pure [] (envOfParams params args) mem
+          (devToCore params de) with
+      | none =>
+          have hd : devCoreVal params args de = none := by
+            cases hd : devCoreVal params args de with
+            | none => rfl
+            | some v =>
+                obtain ⟨c, hc⟩ := evalExpr_devToCore params args
+                  FnKind.pure [] mem de v hd
+                rw [hc] at hev
+                exact absurd hev (by simp)
+          simp [evalPure, devProg, lookupFn, envInit, evalStmt, hev, hd]
+      | some p =>
+          obtain ⟨v, c⟩ := p
+          have hd := devCoreVal_of_evalExpr params args FnKind.pure [] mem
+            de v c hev
+          simp [evalPure, devProg, lookupFn, envInit, evalStmt, hev, hd]
 
 end WrelaSpec
