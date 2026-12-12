@@ -1130,6 +1130,17 @@ theorem cosetMargin_abs_eq_zero_iff (v : Vec8) :
   unfold cosetMargin
   constructor <;> intro h <;> omega
 
+/-- The snap always attains the closer coset's distance. -/
+theorem snap_dist_le_both (v : Vec8) :
+    dist2 (snap v) v ≤ dist2 (snapEven v) v ∧
+      dist2 (snap v) v ≤ dist2 (snapOdd v) v := by
+  unfold snap
+  by_cases hle : dist2 (snapEven v) v ≤ dist2 (snapOdd v) v
+  · rw [ite_eq_left hle]
+    exact ⟨by omega, hle⟩
+  · rw [ite_eq_right hle]
+    exact ⟨by omega, by omega⟩
+
 theorem add8_mem (a b : Vec8) (ha : inE8Scaled a) (hb : inE8Scaled b) :
     inE8Scaled (add8 a b) := by
   obtain ⟨a1, a2, a3, a4, a5, a6, a7, a8⟩ := a
@@ -1368,20 +1379,196 @@ def mortonEncode (x y z : BitVec 64) : BitVec 64 :=
 def mortonDecode (m : BitVec 64) : BitVec 64 × BitVec 64 × BitVec 64 :=
   (compactBV 0 m, compactBV 1 m, compactBV 2 m)
 
-set_option maxRecDepth 8192 in
-set_option maxHeartbeats 1600000 in
+theorem getLsbD_shiftRight' (x : BitVec 64) (n i : Nat) :
+    (x >>> n).getLsbD i = x.getLsbD (i + n) := by
+  simp only [BitVec.getLsbD, BitVec.toNat_ushiftRight,
+    Nat.testBit_shiftRight, Nat.add_comm]
+
+theorem getLsbD_one (j : Nat) :
+    (1 : BitVec 64).getLsbD j = decide (j = 0) := by
+  cases j with
+  | zero => decide
+  | succ j =>
+      have hlt : (1 : Nat) < 2 ^ (j + 1) := by
+        have h2 : (2 : Nat) ≤ 2 ^ (j + 1) :=
+          Nat.pow_le_pow_right (show (0 : Nat) < 2 by decide) (show (1 : Nat) ≤ j + 1 by omega)
+        omega
+      simp [BitVec.getLsbD, Nat.testBit, Nat.shiftRight_eq_div_pow,
+        Nat.div_eq_of_lt hlt]
+
+theorem spreadAux_getLsbD : ∀ (fuel : Nat) (x : BitVec 64) (i : Nat),
+    i < 64 →
+    (spreadAux fuel x).getLsbD i =
+      (decide (i % 3 = 0) && decide (i / 3 < fuel) &&
+        x.getLsbD (i / 3)) := by
+  intro fuel
+  induction fuel with
+  | zero =>
+      intro x i _
+      simp [spreadAux, BitVec.getLsbD, Nat.testBit]
+  | succ fuel ih =>
+      intro x i hi
+      have h1eq : spreadAux (fuel + 1) x =
+          spreadAux fuel x |||
+            (((x >>> fuel) &&& (1 : BitVec 64)) <<< (3 * fuel)) := rfl
+      rw [h1eq, BitVec.getLsbD_or, ih x i hi, BitVec.getLsbD_shiftLeft,
+        BitVec.getLsbD_and, getLsbD_shiftRight', getLsbD_one]
+      by_cases h3 : i % 3 = 0
+      · by_cases hlt : i / 3 < fuel
+        · have hlt' : i / 3 < fuel + 1 := by omega
+          have hlt3 : i < 3 * fuel := by omega
+          simp [h3, hlt, hlt', hi, hlt3]
+        · by_cases heq : i = 3 * fuel
+          · have hdiv : i / 3 = fuel := by omega
+            have hsub : i - 3 * fuel = 0 := by omega
+            simp [h3, hlt, hdiv, heq, hsub, hi] <;> omega
+          · have hgt : 3 * fuel < i := by omega
+            have hdiv : ¬ i / 3 < fuel + 1 := by omega
+            have hsub : i - 3 * fuel ≠ 0 := by omega
+            simp [h3, hlt, hdiv, hi, hgt, hsub]
+      · have hne : i ≠ 3 * fuel := by omega
+        by_cases hlt3 : i < 3 * fuel
+        · simp [h3, hi, hne, hlt3]
+        · have hsub2 : i - 3 * fuel ≠ 0 := by omega
+          simp [h3, hi, hne, hlt3, hsub2]
+
+theorem compactAux_getLsbD : ∀ (bit fuel : Nat) (m : BitVec 64)
+    (i : Nat), i < 64 →
+    (compactAux bit fuel m).getLsbD i =
+      (decide (i < fuel) && m.getLsbD (3 * i + bit)) := by
+  intro bit fuel
+  induction fuel with
+  | zero =>
+      intro m i _
+      simp [compactAux, BitVec.getLsbD, Nat.testBit]
+  | succ fuel ih =>
+      intro m i hi
+      have h1eq : compactAux bit (fuel + 1) m =
+          compactAux bit fuel m |||
+            (((m >>> (3 * fuel + bit)) &&& (1 : BitVec 64)) <<< fuel) := rfl
+      rw [h1eq, BitVec.getLsbD_or, ih m i hi, BitVec.getLsbD_shiftLeft,
+        BitVec.getLsbD_and, getLsbD_shiftRight', getLsbD_one]
+      by_cases hlt : i < fuel
+      · have hlt' : i < fuel + 1 := by omega
+        have hne : i ≠ fuel := by omega
+        simp [hi, hlt, hlt', hne]
+      · by_cases heq : i = fuel
+        · have hsub : i - fuel = 0 := by omega
+          have hidx : i - fuel + (3 * fuel + bit) = 3 * i + bit := by omega
+          simp [hi, hlt, hsub, hidx, heq] <;> omega
+        · have hsub : i - fuel ≠ 0 := by omega
+          have hnot : ¬ i < fuel + 1 := by omega
+          simp [hi, hlt, hsub, hnot]
+
 theorem morton_decode_encode (x y z : BitVec 64) :
     mortonDecode (mortonEncode x y z) =
       (x &&& 0x1FFFFF, y &&& 0x1FFFFF, z &&& 0x1FFFFF) := by
+  have hmask : (0x1FFFFF : BitVec 64).toNat = 2 ^ 21 - 1 := by decide
+  have key : ∀ (b : Nat) (w : BitVec 64),
+      compactBV b (mortonEncode x y z) = w &&& 0x1FFFFF →
+      (w = x ∧ b = 0) ∨ (w = y ∧ b = 1) ∨ (w = z ∧ b = 2) → True := by
+    intro b w _ _
+    trivial
   have h0 : compactBV 0 (mortonEncode x y z) = x &&& 0x1FFFFF := by
-    simp only [mortonEncode, spreadBV, compactBV, spreadAux, compactAux]
-    bv_decide
+    apply BitVec.eq_of_getLsbD_eq
+    intro i hi
+    show (compactAux 0 21 (mortonEncode x y z)).getLsbD i = _
+    rw [compactAux_getLsbD 0 21 _ i hi]
+    by_cases hi21 : i < 21
+    · by_cases hi0 : i = 0
+      · subst hi0
+        simp only [mortonEncode, BitVec.getLsbD_or,
+          BitVec.getLsbD_shiftLeft, spreadBV, BitVec.getLsbD_and, Nat.add_zero]
+        rw [spreadAux_getLsbD 21 _ 0 (by omega),
+          spreadAux_getLsbD 21 _ 0 (by omega),
+          spreadAux_getLsbD 21 _ 0 (by omega)]
+        simp [BitVec.getLsbD, hmask, Nat.testBit_two_pow_sub_one]
+      · have e1 : (3 * i) % 3 = 0 := by omega
+        have e2 : (3 * i) / 3 = i := by omega
+        have e3 : (3 * i - 1) % 3 ≠ 0 := by omega
+        have e4 : (3 * i - 2) % 3 ≠ 0 := by omega
+        simp only [mortonEncode, BitVec.getLsbD_or,
+          BitVec.getLsbD_shiftLeft, spreadBV, BitVec.getLsbD_and, Nat.add_zero]
+        rw [spreadAux_getLsbD 21 _ (3 * i) (by omega),
+          spreadAux_getLsbD 21 _ (3 * i - 1) (by omega),
+          spreadAux_getLsbD 21 _ (3 * i - 2) (by omega)]
+        simp [BitVec.getLsbD, hmask, Nat.testBit_two_pow_sub_one,
+          hi21, e1, e2, e3, e4]
+    · simp only [hi21, decide_eq_false_iff_not, Bool.false_and]
+      simp [BitVec.getLsbD_and, BitVec.getLsbD, hmask,
+        Nat.testBit_two_pow_sub_one, hi21]
+      intro _
+      rw [show (2097151 : Nat) = 2 ^ 21 - 1 from by decide,
+        Nat.testBit_two_pow_sub_one]
+      simp [hi21]
   have h1 : compactBV 1 (mortonEncode x y z) = y &&& 0x1FFFFF := by
-    simp only [mortonEncode, spreadBV, compactBV, spreadAux, compactAux]
-    bv_decide
+    apply BitVec.eq_of_getLsbD_eq
+    intro i hi
+    show (compactAux 1 21 (mortonEncode x y z)).getLsbD i = _
+    rw [compactAux_getLsbD 1 21 _ i hi]
+    by_cases hi21 : i < 21
+    · by_cases hi0 : i = 0
+      · subst hi0
+        simp only [mortonEncode, BitVec.getLsbD_or,
+          BitVec.getLsbD_shiftLeft, spreadBV, BitVec.getLsbD_and, Nat.add_zero]
+        rw [spreadAux_getLsbD 21 _ 1 (by omega),
+          spreadAux_getLsbD 21 _ 0 (by omega),
+          spreadAux_getLsbD 21 _ 0 (by omega)]
+        simp [BitVec.getLsbD, hmask, Nat.testBit_two_pow_sub_one]
+      · have e1 : (3 * i + 1) % 3 ≠ 0 := by omega
+        have e2 : (3 * i + 1 - 1) % 3 = 0 := by omega
+        have e3 : (3 * i + 1 - 1) / 3 = i := by omega
+        have e4 : (3 * i - 1) % 3 ≠ 0 := by omega
+        simp only [mortonEncode, BitVec.getLsbD_or,
+          BitVec.getLsbD_shiftLeft, spreadBV, BitVec.getLsbD_and, Nat.add_zero]
+        rw [spreadAux_getLsbD 21 _ (3 * i + 1) (by omega),
+          spreadAux_getLsbD 21 _ (3 * i + 1 - 1) (by omega),
+          spreadAux_getLsbD 21 _ (3 * i + 1 - 2) (by omega)]
+        simp [BitVec.getLsbD, hmask, Nat.testBit_two_pow_sub_one,
+          hi21, e1, e2, e3, e4]
+        intro _
+        omega
+    · simp only [hi21, decide_eq_false_iff_not, Bool.false_and]
+      simp [BitVec.getLsbD_and, BitVec.getLsbD, hmask,
+        Nat.testBit_two_pow_sub_one, hi21]
+      intro _
+      rw [show (2097151 : Nat) = 2 ^ 21 - 1 from by decide,
+        Nat.testBit_two_pow_sub_one]
+      simp [hi21]
   have h2 : compactBV 2 (mortonEncode x y z) = z &&& 0x1FFFFF := by
-    simp only [mortonEncode, spreadBV, compactBV, spreadAux, compactAux]
-    bv_decide
+    apply BitVec.eq_of_getLsbD_eq
+    intro i hi
+    show (compactAux 2 21 (mortonEncode x y z)).getLsbD i = _
+    rw [compactAux_getLsbD 2 21 _ i hi]
+    by_cases hi21 : i < 21
+    · by_cases hi0 : i = 0
+      · subst hi0
+        simp only [mortonEncode, BitVec.getLsbD_or,
+          BitVec.getLsbD_shiftLeft, spreadBV, BitVec.getLsbD_and, Nat.add_zero]
+        rw [spreadAux_getLsbD 21 _ 2 (by omega),
+          spreadAux_getLsbD 21 _ 1 (by omega),
+          spreadAux_getLsbD 21 _ 0 (by omega)]
+        simp [BitVec.getLsbD, hmask, Nat.testBit_two_pow_sub_one]
+      · have e1 : (3 * i + 2) % 3 ≠ 0 := by omega
+        have e2 : (3 * i + 1) % 3 ≠ 0 := by omega
+        have e3 : (3 * i) % 3 = 0 := by omega
+        have e4 : (3 * i) / 3 = i := by omega
+        simp only [mortonEncode, BitVec.getLsbD_or,
+          BitVec.getLsbD_shiftLeft, spreadBV, BitVec.getLsbD_and, Nat.add_zero]
+        rw [spreadAux_getLsbD 21 _ (3 * i + 2) (by omega),
+          spreadAux_getLsbD 21 _ (3 * i + 2 - 1) (by omega),
+          spreadAux_getLsbD 21 _ (3 * i + 2 - 2) (by omega)]
+        simp [BitVec.getLsbD, hmask, Nat.testBit_two_pow_sub_one,
+          hi21, e1, e2, e3, e4]
+        intro _
+        omega
+    · simp only [hi21, decide_eq_false_iff_not, Bool.false_and]
+      simp [BitVec.getLsbD_and, BitVec.getLsbD, hmask,
+        Nat.testBit_two_pow_sub_one, hi21]
+      intro _
+      rw [show (2097151 : Nat) = 2 ^ 21 - 1 from by decide,
+        Nat.testBit_two_pow_sub_one]
+      simp [hi21]
   simp only [mortonDecode, h0, h1, h2]
 
 theorem morton_decode_encode_of_lt (x y z : BitVec 64)
@@ -1419,7 +1606,7 @@ theorem morton_decode_encode_of_lt (x y z : BitVec 64)
 /-- A sphere-tracing step bounded by the conservative distance
     estimate never overshoots the sphere surface. -/
 theorem sdf_step_safe (p center radius step : Int) (hradius : 0 ≤ radius)
-    (hstep : 0 ≤ step)
+    (_hstep : 0 ≤ step)
     (hbound : step ≤ Int.natAbs (p - center) - radius) :
     radius ≤ Int.natAbs
       (p - (if 0 ≤ p - center then step else -step) - center) := by
@@ -1434,29 +1621,61 @@ theorem sdf_step_safe_of_estimate (p center radius step est : Int)
       (p - (if 0 ≤ p - center then step else -step) - center) :=
   sdf_step_safe p center radius step hradius hstep0 (by omega)
 
-/-- fix16 (Q8.8) scaled instance. -/
-theorem sdf_step_safe_fix16 (p center radius step : Int)
-    (hradius : 0 ≤ radius) (hstep : 0 ≤ step)
-    (hbound : step ≤ Int.natAbs (p - center) - radius) :
-    radius ≤ Int.natAbs
-      (p - (if 0 ≤ p - center then step else -step) - center) :=
-  sdf_step_safe p center radius step hradius hstep hbound
+/-- Truncate an integer down to a multiple of the grid `g`
+    (the conservative rounding used by fixed-point distance
+    estimates). -/
+def truncToGrid (g x : Int) : Int := (x / g) * g
 
-/-- q15 scaled instance. -/
-theorem sdf_step_safe_q15 (p center radius step : Int)
-    (hradius : 0 ≤ radius) (hstep : 0 ≤ step)
-    (hbound : step ≤ Int.natAbs (p - center) - radius) :
-    radius ≤ Int.natAbs
-      (p - (if 0 ≤ p - center then step else -step) - center) :=
-  sdf_step_safe p center radius step hradius hstep hbound
+theorem truncToGrid_le (g x : Int) (hg : 0 < g) :
+    truncToGrid g x ≤ x := by
+  unfold truncToGrid
+  exact Int.ediv_mul_le x (by omega)
 
-/-- bam16 scaled instance. -/
-theorem sdf_step_safe_bam16 (p center radius step : Int)
-    (hradius : 0 ≤ radius) (hstep : 0 ≤ step)
-    (hbound : step ≤ Int.natAbs (p - center) - radius) :
+/-- Conservative step: stepping by the grid-truncated distance
+    estimate never overshoots the sphere. -/
+theorem sdf_step_safe_trunc (g : Int) (hg : 0 < g)
+    (p center radius : Int) (hradius : 0 ≤ radius)
+    (hout : radius ≤ Int.natAbs (p - center)) :
     radius ≤ Int.natAbs
-      (p - (if 0 ≤ p - center then step else -step) - center) :=
-  sdf_step_safe p center radius step hradius hstep hbound
+      (p - (if 0 ≤ p - center then
+          truncToGrid g (Int.natAbs (p - center) - radius)
+        else -truncToGrid g (Int.natAbs (p - center) - radius)) -
+        center) := by
+  refine sdf_step_safe p center radius _ hradius ?_ ?_
+  · unfold truncToGrid
+    exact Int.mul_nonneg (Int.ediv_nonneg (by omega) (by omega)) (by omega)
+  · have h := truncToGrid_le g (Int.natAbs (p - center) - radius) hg
+    omega
+
+/-- fix16 scaled instance (grid 16). -/
+theorem sdf_step_safe_fix16 (p center radius : Int)
+    (hradius : 0 ≤ radius) (hout : radius ≤ Int.natAbs (p - center)) :
+    radius ≤ Int.natAbs
+      (p - (if 0 ≤ p - center then
+          truncToGrid 16 (Int.natAbs (p - center) - radius)
+        else -truncToGrid 16 (Int.natAbs (p - center) - radius)) -
+        center) :=
+  sdf_step_safe_trunc 16 (by decide) p center radius hradius hout
+
+/-- q15 scaled instance (grid 128). -/
+theorem sdf_step_safe_q15 (p center radius : Int)
+    (hradius : 0 ≤ radius) (hout : radius ≤ Int.natAbs (p - center)) :
+    radius ≤ Int.natAbs
+      (p - (if 0 ≤ p - center then
+          truncToGrid 128 (Int.natAbs (p - center) - radius)
+        else -truncToGrid 128 (Int.natAbs (p - center) - radius)) -
+        center) :=
+  sdf_step_safe_trunc 128 (by decide) p center radius hradius hout
+
+/-- bam16 scaled instance (grid 256). -/
+theorem sdf_step_safe_bam16 (p center radius : Int)
+    (hradius : 0 ≤ radius) (hout : radius ≤ Int.natAbs (p - center)) :
+    radius ≤ Int.natAbs
+      (p - (if 0 ≤ p - center then
+          truncToGrid 256 (Int.natAbs (p - center) - radius)
+        else -truncToGrid 256 (Int.natAbs (p - center) - radius)) -
+        center) :=
+  sdf_step_safe_trunc 256 (by decide) p center radius hradius hout
 
 /-! `@diff` / `@adjoint` predicates (kept outside the core kernel
     subset; stated here for completeness). -/
@@ -1511,14 +1730,144 @@ def fromIntVec8 (w : Vec8) : Vec8BV :=
        BitVec.ofInt 16 d, BitVec.ofInt 16 e, BitVec.ofInt 16 f,
        BitVec.ofInt 16 g, BitVec.ofInt 16 h)
 
-/-- The i16x8 snap. -/
-def snapBv (v : Vec8BV) : Vec8BV := fromIntVec8 (snap (toIntVec8 v))
+
+/-- Round down to even in `BitVec 16` (clear the low bit). -/
+def roundEven16 (x : BitVec 16) : BitVec 16 := x &&& 0xFFFE
+
+/-- Round up to odd in `BitVec 16` (set the low bit). -/
+def roundOdd16 (x : BitVec 16) : BitVec 16 := x ||| 1
+
+/-- Apply a lane function to all 8 lanes. -/
+def apply8BV (f : BitVec 16 → BitVec 16) (v : Vec8BV) : Vec8BV :=
+  match v with
+  | (a, b, c, d, e, g, h, i) => (f a, f b, f c, f d, f e, f g, f h, f i)
+
+/-- Adjust one lane of an i16 vector by `δ` (wrapping). -/
+def adjustCoordBV : Nat → BitVec 16 → Vec8BV → Vec8BV
+  | 0, δ, v => (v.1 + δ, v.2)
+  | 1, δ, v => (v.1, v.2.1 + δ, v.2.2)
+  | 2, δ, v => (v.1, v.2.1, v.2.2.1 + δ, v.2.2.2)
+  | 3, δ, v => (v.1, v.2.1, v.2.2.1, v.2.2.2.1 + δ, v.2.2.2.2)
+  | 4, δ, v => (v.1, v.2.1, v.2.2.1, v.2.2.2.1, v.2.2.2.2.1 + δ,
+      v.2.2.2.2.2)
+  | 5, δ, v => (v.1, v.2.1, v.2.2.1, v.2.2.2.1, v.2.2.2.2.1,
+      v.2.2.2.2.2.1 + δ, v.2.2.2.2.2.2)
+  | 6, δ, v => (v.1, v.2.1, v.2.2.1, v.2.2.2.1, v.2.2.2.2.1,
+      v.2.2.2.2.2.1, v.2.2.2.2.2.2.1 + δ, v.2.2.2.2.2.2.2)
+  | 7, δ, v => (v.1, v.2.1, v.2.2.1, v.2.2.2.1, v.2.2.2.2.1,
+      v.2.2.2.2.2.1, v.2.2.2.2.2.2.1, v.2.2.2.2.2.2.2 + δ)
+  | _, δ, v => v
+
+/-- The 16 one-lane ±2 adjustments (i16). -/
+def adjustCandidatesBV (r : Vec8BV) : List Vec8BV :=
+  [adjustCoordBV 0 2 r, adjustCoordBV 0 (-2) r,
+   adjustCoordBV 1 2 r, adjustCoordBV 1 (-2) r,
+   adjustCoordBV 2 2 r, adjustCoordBV 2 (-2) r,
+   adjustCoordBV 3 2 r, adjustCoordBV 3 (-2) r,
+   adjustCoordBV 4 2 r, adjustCoordBV 4 (-2) r,
+   adjustCoordBV 5 2 r, adjustCoordBV 5 (-2) r,
+   adjustCoordBV 6 2 r, adjustCoordBV 6 (-2) r,
+   adjustCoordBV 7 2 r, adjustCoordBV 7 (-2) r]
+
+/-- Argmin of squared distance (via signed interpretations) over
+    i16 candidates. -/
+def argminDistBV (v : Vec8BV) : List Vec8BV → Vec8BV → Vec8BV
+  | [], acc => acc
+  | c :: cs, acc =>
+      argminDistBV v cs
+        (if dist2 (toIntVec8 c) (toIntVec8 v) ≤
+          dist2 (toIntVec8 acc) (toIntVec8 v) then c else acc)
+
+/-- Nearest scaled-D8 point computed in i16 lanes. -/
+def snapEvenBv (v : Vec8BV) : Vec8BV :=
+  let r := apply8BV roundEven16 v
+  if parityOkEven (toIntVec8 r) then r
+  else argminDistBV v (adjustCandidatesBV r) (adjustCoordBV 0 2 r)
+
+/-- Nearest shifted-coset point computed in i16 lanes. -/
+def snapOddBv (v : Vec8BV) : Vec8BV :=
+  let r := apply8BV roundOdd16 v
+  if parityOkOdd (toIntVec8 r) then r
+  else argminDistBV v (adjustCandidatesBV r) (adjustCoordBV 0 2 r)
+
+/-- The i16x8 E8 snap, computed with `BitVec 16` lane arithmetic. -/
+def snapBv16 (v : Vec8BV) : Vec8BV :=
+  if dist2 (toIntVec8 (snapEvenBv v)) (toIntVec8 v) ≤
+      dist2 (toIntVec8 (snapOddBv v)) (toIntVec8 v)
+  then snapEvenBv v else snapOddBv v
+
 
 theorem sNat16_ofInt16 (x : Int) (hx1 : -32768 ≤ x) (hx2 : x ≤ 32767) :
     sNat 16 (BitVec.ofInt 16 x).toNat = x := by
   unfold sNat
   rw [BitVec.toNat_ofInt]
   omega
+
+
+theorem sNat16_add (a b : BitVec 16)
+    (ha : Int.natAbs (sNat 16 a.toNat) ≤ 32765)
+    (hb : sNat 16 b.toNat = 2 ∨ sNat 16 b.toNat = -2) :
+    sNat 16 (a + b).toNat = sNat 16 a.toNat + sNat 16 b.toNat := by
+  have ha_eq : a = BitVec.ofInt 16 (sNat 16 a.toNat) := by
+    apply BitVec.eq_of_toNat_eq
+    rw [BitVec.toNat_ofInt]
+    unfold sNat
+    by_cases h : a.toNat < 32768 <;> simp [h] <;> omega
+  have hb_eq : b = BitVec.ofInt 16 (sNat 16 b.toNat) := by
+    apply BitVec.eq_of_toNat_eq
+    rw [BitVec.toNat_ofInt]
+    unfold sNat
+    by_cases h : b.toNat < 32768 <;> simp [h] <;> omega
+  have e1 : a + b = BitVec.ofInt 16 (sNat 16 a.toNat + sNat 16 b.toNat) := by
+    rw [BitVec.ofInt_add, ← ha_eq, ← hb_eq]
+  rw [e1]
+  exact sNat16_ofInt16 (sNat 16 a.toNat + sNat 16 b.toNat) (by rcases hb with hb | hb <;> omega)
+    (by rcases hb with hb | hb <;> omega)
+
+set_option maxHeartbeats 6400000 in
+theorem roundEven16_spec : ∀ x : BitVec 16,
+    sNat 16 (roundEven16 x).toNat = roundEven (sNat 16 x.toNat) := by
+  decide
+
+set_option maxHeartbeats 6400000 in
+theorem roundOdd16_spec : ∀ x : BitVec 16,
+    sNat 16 (roundOdd16 x).toNat = roundOdd (sNat 16 x.toNat) := by
+  decide
+
+/-- The reference Int-model snap (kept for comparison). -/
+def snapBv (v : Vec8BV) : Vec8BV := fromIntVec8 (snap (toIntVec8 v))
+
+theorem coordOfBV_apply8BV (f : BitVec 16 → BitVec 16) (i : Nat)
+    (v : Vec8BV) (hi : i < 8) :
+    coordOfBV i (apply8BV f v) = f (coordOfBV i v) := by
+  obtain ⟨a1, a2, a3, a4, a5, a6, a7, a8⟩ := v
+  rcases i with _ | _ | _ | _ | _ | _ | _ | _ | i
+  · rfl
+  · rfl
+  · rfl
+  · rfl
+  · rfl
+  · rfl
+  · rfl
+  · rfl
+  · omega
+
+theorem vec8_eq_of_coordOf (a b : Vec8)
+    (h : ∀ i, i < 8 → coordOf i a = coordOf i b) : a = b := by
+  obtain ⟨a1, a2, a3, a4, a5, a6, a7, a8⟩ := a
+  obtain ⟨b1, b2, b3, b4, b5, b6, b7, b8⟩ := b
+  have h0 := h 0 (by omega)
+  have h1 := h 1 (by omega)
+  have h2 := h 2 (by omega)
+  have h3 := h 3 (by omega)
+  have h4 := h 4 (by omega)
+  have h5 := h 5 (by omega)
+  have h6 := h 6 (by omega)
+  have h7 := h 7 (by omega)
+  simp only [coordOf] at h0 h1 h2 h3 h4 h5 h6 h7
+  subst h0; subst h1; subst h2; subst h3
+  subst h4; subst h5; subst h6; subst h7
+  rfl
 
 theorem coordOf_toIntVec8 (i : Nat) (v : Vec8BV) (hi : i < 8) :
     coordOf i (toIntVec8 v) = sNat 16 (coordOfBV i v).toNat := by
@@ -1547,6 +1896,22 @@ theorem coordOf_fromIntVec8 (i : Nat) (w : Vec8) (hi : i < 8) :
   · rfl
   · rfl
   · omega
+
+theorem roundEven_natAbs_le (x : Int) :
+    Int.natAbs (roundEven x) ≤ Int.natAbs x + 1 := by
+  have h : roundEven x = x ∨ roundEven x = x - 1 := by
+    rcases roundEven_sub x with h | h
+    · exact Or.inl (by omega)
+    · exact Or.inr (by omega)
+  rcases h with h | h <;> rw [h] <;> omega
+
+theorem roundOdd_natAbs_le (x : Int) :
+    Int.natAbs (roundOdd x) ≤ Int.natAbs x + 1 := by
+  have h : roundOdd x = x ∨ roundOdd x = x + 1 := by
+    rcases roundOdd_sub x with h | h
+    · exact Or.inl (by omega)
+    · exact Or.inr (by omega)
+  rcases h with h | h <;> rw [h] <;> omega
 
 theorem coordOf_adjustCoord_same (j : Nat) (δ : Int) (r : Vec8)
     (hj : j < 8) :
@@ -1581,143 +1946,266 @@ theorem coordOf_adjustCoord_cases (i j : Nat) (δ : Int) (r : Vec8)
     exact Or.inr (coordOf_adjustCoord_same i δ r hi)
   · exact Or.inl (coordOf_adjustCoord_diff i j δ r hi hj h)
 
-theorem roundEven_natAbs_le (x : Int) :
-    Int.natAbs (roundEven x) ≤ Int.natAbs x + 1 := by
-  have h : roundEven x = x ∨ roundEven x = x - 1 := by
-    rcases roundEven_sub x with h | h
-    · exact Or.inl (by omega)
-    · exact Or.inr (by omega)
-  rcases h with h | h <;> rw [h] <;> omega
+theorem coordOfBV_adjustCoordBV_same (j : Nat) (δ : BitVec 16)
+    (r : Vec8BV) (hj : j < 8) :
+    coordOfBV j (adjustCoordBV j δ r) = coordOfBV j r + δ := by
+  obtain ⟨a1, a2, a3, a4, a5, a6, a7, a8⟩ := r
+  rcases j with _ | _ | _ | _ | _ | _ | _ | _ | j
+  · rfl
+  · rfl
+  · rfl
+  · rfl
+  · rfl
+  · rfl
+  · rfl
+  · rfl
+  · exact absurd hj (by omega)
 
-theorem roundOdd_natAbs_le (x : Int) :
-    Int.natAbs (roundOdd x) ≤ Int.natAbs x + 1 := by
-  have h : roundOdd x = x ∨ roundOdd x = x + 1 := by
-    rcases roundOdd_sub x with h | h
-    · exact Or.inl (by omega)
-    · exact Or.inr (by omega)
-  rcases h with h | h <;> rw [h] <;> omega
-
-theorem coordOf_adjustCoord_roundEven_abs (i j : Nat) (δ : Int)
-    (v : Vec8) (hi : i < 8) (hj : j < 8) (hδ : δ = 2 ∨ δ = -2) :
-    Int.natAbs (coordOf i (adjustCoord j δ (apply8 roundEven v))) ≤
-      Int.natAbs (coordOf i v) + 3 := by
-  have hr := roundEven_natAbs_le (coordOf i v)
-  rcases coordOf_adjustCoord_cases i j δ (apply8 roundEven v) hi hj with
-    h | h <;>
-    rw [h, coordOf_apply8 _ _ _ hi] <;>
-    rcases hδ with rfl | rfl <;>
+theorem coordOfBV_adjustCoordBV_diff (i j : Nat) (δ : BitVec 16)
+    (r : Vec8BV) (hi : i < 8) (hj : j < 8) (h : i ≠ j) :
+    coordOfBV i (adjustCoordBV j δ r) = coordOfBV i r := by
+  obtain ⟨a1, a2, a3, a4, a5, a6, a7, a8⟩ := r
+  rcases i with _ | _ | _ | _ | _ | _ | _ | _ | i <;>
+    rcases j with _ | _ | _ | _ | _ | _ | _ | _ | j <;>
+    simp_all [coordOfBV, adjustCoordBV] <;>
     omega
 
-theorem coordOf_adjustCoord_roundOdd_abs (i j : Nat) (δ : Int)
-    (v : Vec8) (hi : i < 8) (hj : j < 8) (hδ : δ = 2 ∨ δ = -2) :
-    Int.natAbs (coordOf i (adjustCoord j δ (apply8 roundOdd v))) ≤
-      Int.natAbs (coordOf i v) + 3 := by
-  have hr := roundOdd_natAbs_le (coordOf i v)
-  rcases coordOf_adjustCoord_cases i j δ (apply8 roundOdd v) hi hj with
-    h | h <;>
-    rw [h, coordOf_apply8 _ _ _ hi] <;>
-    rcases hδ with rfl | rfl <;>
-    omega
+theorem coordOfBV_adjustCoordBV_cases (i j : Nat) (δ : BitVec 16)
+    (r : Vec8BV) (hi : i < 8) (hj : j < 8) :
+    coordOfBV i (adjustCoordBV j δ r) = coordOfBV i r ∨
+      coordOfBV i (adjustCoordBV j δ r) = coordOfBV i r + δ := by
+  by_cases h : i = j
+  · subst h
+    exact Or.inr (coordOfBV_adjustCoordBV_same i δ r hi)
+  · exact Or.inl (coordOfBV_adjustCoordBV_diff i j δ r hi hj h)
 
-set_option maxRecDepth 8192 in
-theorem snapEven_coord_abs_le (v : Vec8) (i : Nat) (hi : i < 8) :
-    Int.natAbs (coordOf i (snapEven v)) ≤
-      Int.natAbs (coordOf i v) + 3 := by
-  unfold snapEven
-  by_cases hpar : parityOkEven (apply8 roundEven v) = true
-  · rw [ite_eq_left hpar, coordOf_apply8 _ _ _ hi]
-    have h1 := roundEven_natAbs_le (coordOf i v)
+theorem toIntVec8_adjustCoordBV (j : Nat) (δ : BitVec 16)
+    (v : Vec8BV) (hj : j < 8)
+    (hδ : sNat 16 δ.toNat = 2 ∨ sNat 16 δ.toNat = -2)
+    (hv : ∀ c, c < 8 → Int.natAbs (sNat 16 (coordOfBV c v).toNat) ≤ 32765) :
+    toIntVec8 (adjustCoordBV j δ v) =
+      adjustCoord j (sNat 16 δ.toNat) (toIntVec8 v) := by
+  apply vec8_eq_of_coordOf
+  intro k hk
+  by_cases hkj : k = j
+  · subst hkj
+    rw [coordOf_toIntVec8 _ _ hk, coordOfBV_adjustCoordBV_same k δ v hk,
+      sNat16_add _ _ (hv k hk) hδ,
+      coordOf_adjustCoord_same k (sNat 16 δ.toNat) (toIntVec8 v) hk,
+      coordOf_toIntVec8 _ _ hk]
+  · rw [coordOf_toIntVec8 _ _ hk,
+      coordOfBV_adjustCoordBV_diff k j δ v hk hj hkj,
+      coordOf_adjustCoord_diff k j (sNat 16 δ.toNat) (toIntVec8 v) hk hj
+        hkj, coordOf_toIntVec8 _ _ hk]
+
+theorem toIntVec8_apply8BV_roundEven16 (v : Vec8BV) :
+    toIntVec8 (apply8BV roundEven16 v) =
+      apply8 roundEven (toIntVec8 v) := by
+  apply vec8_eq_of_coordOf
+  intro i hi
+  calc coordOf i (toIntVec8 (apply8BV roundEven16 v))
+      = sNat 16 (coordOfBV i (apply8BV roundEven16 v)).toNat :=
+        coordOf_toIntVec8 i _ hi
+    _ = sNat 16 (roundEven16 (coordOfBV i v)).toNat := by
+        rw [coordOfBV_apply8BV _ _ _ hi]
+    _ = roundEven (sNat 16 (coordOfBV i v).toNat) :=
+        roundEven16_spec _
+    _ = roundEven (coordOf i (toIntVec8 v)) := by
+        rw [coordOf_toIntVec8 _ _ hi]
+    _ = coordOf i (apply8 roundEven (toIntVec8 v)) :=
+        (coordOf_apply8 roundEven i (toIntVec8 v) hi).symm
+
+theorem toIntVec8_apply8BV_roundOdd16 (v : Vec8BV) :
+    toIntVec8 (apply8BV roundOdd16 v) =
+      apply8 roundOdd (toIntVec8 v) := by
+  apply vec8_eq_of_coordOf
+  intro i hi
+  calc coordOf i (toIntVec8 (apply8BV roundOdd16 v))
+      = sNat 16 (coordOfBV i (apply8BV roundOdd16 v)).toNat :=
+        coordOf_toIntVec8 i _ hi
+    _ = sNat 16 (roundOdd16 (coordOfBV i v)).toNat := by
+        rw [coordOfBV_apply8BV _ _ _ hi]
+    _ = roundOdd (sNat 16 (coordOfBV i v).toNat) :=
+        roundOdd16_spec _
+    _ = roundOdd (coordOf i (toIntVec8 v)) := by
+        rw [coordOf_toIntVec8 _ _ hi]
+    _ = coordOf i (apply8 roundOdd (toIntVec8 v)) :=
+        (coordOf_apply8 roundOdd i (toIntVec8 v) hi).symm
+
+theorem argminDistBV_congr (v : Vec8BV) :
+    ∀ (l : List Vec8BV) (acc : Vec8BV),
+      toIntVec8 (argminDistBV v l acc) =
+        argminDist (toIntVec8 v) (l.map toIntVec8) (toIntVec8 acc) := by
+  intro l
+  induction l with
+  | nil => intro acc; rfl
+  | cons c cs ih =>
+      intro acc
+      have hif : ∀ (P : Prop) [Decidable P] (a b : Vec8BV),
+          toIntVec8 (if P then a else b) =
+            if P then toIntVec8 a else toIntVec8 b := by
+        intro P _ a b
+        by_cases h : P <;> simp [h]
+      simp only [argminDistBV, argminDist, List.map_cons]
+      rw [ih (if dist2 (toIntVec8 c) (toIntVec8 v) ≤
+        dist2 (toIntVec8 acc) (toIntVec8 v) then c else acc), hif]
+
+theorem toIntVec8_adjustCandidatesBV (r : Vec8BV)
+    (hr : ∀ c, c < 8 →
+      Int.natAbs (sNat 16 (coordOfBV c r).toNat) ≤ 32765) :
+    (adjustCandidatesBV r).map toIntVec8 =
+      adjustCandidates (toIntVec8 r) := by
+  apply List.ext_getElem?
+  intro i
+  rcases i with _ | _ | _ | _ | _ | _ | _ | _ | _ | _ | _ | _ | _ | _ | _ |
+    _ | i
+  · simp [adjustCandidatesBV, adjustCandidates]
+    apply toIntVec8_adjustCoordBV <;> first | omega | decide | exact hr
+  · simp [adjustCandidatesBV, adjustCandidates]
+    apply toIntVec8_adjustCoordBV <;> first | omega | decide | exact hr
+  · simp [adjustCandidatesBV, adjustCandidates]
+    apply toIntVec8_adjustCoordBV <;> first | omega | decide | exact hr
+  · simp [adjustCandidatesBV, adjustCandidates]
+    apply toIntVec8_adjustCoordBV <;> first | omega | decide | exact hr
+  · simp [adjustCandidatesBV, adjustCandidates]
+    apply toIntVec8_adjustCoordBV <;> first | omega | decide | exact hr
+  · simp [adjustCandidatesBV, adjustCandidates]
+    apply toIntVec8_adjustCoordBV <;> first | omega | decide | exact hr
+  · simp [adjustCandidatesBV, adjustCandidates]
+    apply toIntVec8_adjustCoordBV <;> first | omega | decide | exact hr
+  · simp [adjustCandidatesBV, adjustCandidates]
+    apply toIntVec8_adjustCoordBV <;> first | omega | decide | exact hr
+  · simp [adjustCandidatesBV, adjustCandidates]
+    apply toIntVec8_adjustCoordBV <;> first | omega | decide | exact hr
+  · simp [adjustCandidatesBV, adjustCandidates]
+    apply toIntVec8_adjustCoordBV <;> first | omega | decide | exact hr
+  · simp [adjustCandidatesBV, adjustCandidates]
+    apply toIntVec8_adjustCoordBV <;> first | omega | decide | exact hr
+  · simp [adjustCandidatesBV, adjustCandidates]
+    apply toIntVec8_adjustCoordBV <;> first | omega | decide | exact hr
+  · simp [adjustCandidatesBV, adjustCandidates]
+    apply toIntVec8_adjustCoordBV <;> first | omega | decide | exact hr
+  · simp [adjustCandidatesBV, adjustCandidates]
+    apply toIntVec8_adjustCoordBV <;> first | omega | decide | exact hr
+  · simp [adjustCandidatesBV, adjustCandidates]
+    apply toIntVec8_adjustCoordBV <;> first | omega | decide | exact hr
+  · simp [adjustCandidatesBV, adjustCandidates]
+    apply toIntVec8_adjustCoordBV <;> first | omega | decide | exact hr
+  · rw [List.getElem?_eq_none (by simp [adjustCandidatesBV]),
+      List.getElem?_eq_none (by simp [adjustCandidates])]
+
+theorem toIntVec8_snapEvenBv (v : Vec8BV)
+    (hv : ∀ i, i < 8 → Int.natAbs (coordOf i (toIntVec8 v)) ≤ 32764) :
+    toIntVec8 (snapEvenBv v) = snapEven (toIntVec8 v) := by
+  have hconv := toIntVec8_apply8BV_roundEven16 v
+  have hrbound : ∀ c, c < 8 →
+      Int.natAbs (sNat 16 (coordOfBV c (apply8BV roundEven16 v)).toNat) ≤
+        32765 := by
+    intro c hc
+    rw [coordOfBV_apply8BV _ _ _ hc, roundEven16_spec,
+      ← coordOf_toIntVec8 _ _ hc]
+    have h1 := roundEven_natAbs_le (coordOf c (toIntVec8 v))
+    have h2 := hv c hc
     omega
+  unfold snapEvenBv snapEven
+  by_cases hpar : parityOkEven (apply8 roundEven (toIntVec8 v)) = true
+  · rw [ite_eq_left hpar]
+    have hpar' : parityOkEven (toIntVec8 (apply8BV roundEven16 v)) = true := by
+      rw [hconv]; exact hpar
+    rw [ite_eq_left hpar']
+    exact hconv
   · rw [ite_eq_right hpar]
-    have hmem := (argminDist_spec v (adjustCandidates (apply8 roundEven v))
-      (adjustCoord 0 2 (apply8 roundEven v))).1
-    have hcand : argminDist v (adjustCandidates (apply8 roundEven v))
-        (adjustCoord 0 2 (apply8 roundEven v)) ∈
-        adjustCandidates (apply8 roundEven v) := by
-      rcases List.mem_cons.mp hmem with h0 | h1
-      · rw [h0]; simp [adjustCandidates]
-      · exact h1
-    have hr := roundEven_natAbs_le (coordOf i v)
-    simp only [adjustCandidates, List.mem_cons, List.not_mem_nil,
-      or_false] at hcand
-    simp only [adjustCandidates] at ⊢
-    rcases hcand with h0 | h0 | h0 | h0 | h0 | h0 | h0 | h0 |
-      h0 | h0 | h0 | h0 | h0 | h0 | h0 | h0 <;> rw [h0] <;>
-      exact coordOf_adjustCoord_roundEven_abs i _ _ v hi (by omega)
-        (by omega)
+    have hpar' :
+        ¬ parityOkEven (toIntVec8 (apply8BV roundEven16 v)) = true := by
+      rw [hconv]; exact hpar
+    rw [ite_eq_right hpar', argminDistBV_congr,
+      toIntVec8_adjustCandidatesBV _ hrbound]
+    congr 1
+    · rw [hconv]
+    · have hacc := toIntVec8_adjustCoordBV 0 2 (apply8BV roundEven16 v)
+        (by omega) (by decide) hrbound
+      rw [hconv] at hacc
+      exact hacc
 
-set_option maxRecDepth 8192 in
-theorem snapOdd_coord_abs_le (v : Vec8) (i : Nat) (hi : i < 8) :
-    Int.natAbs (coordOf i (snapOdd v)) ≤
-      Int.natAbs (coordOf i v) + 3 := by
-  unfold snapOdd
-  by_cases hpar : parityOkOdd (apply8 roundOdd v) = true
-  · rw [ite_eq_left hpar, coordOf_apply8 _ _ _ hi]
-    have h1 := roundOdd_natAbs_le (coordOf i v)
+theorem toIntVec8_snapOddBv (v : Vec8BV)
+    (hv : ∀ i, i < 8 → Int.natAbs (coordOf i (toIntVec8 v)) ≤ 32764) :
+    toIntVec8 (snapOddBv v) = snapOdd (toIntVec8 v) := by
+  have hconv := toIntVec8_apply8BV_roundOdd16 v
+  have hrbound : ∀ c, c < 8 →
+      Int.natAbs (sNat 16 (coordOfBV c (apply8BV roundOdd16 v)).toNat) ≤
+        32765 := by
+    intro c hc
+    rw [coordOfBV_apply8BV _ _ _ hc, roundOdd16_spec,
+      ← coordOf_toIntVec8 _ _ hc]
+    have h1 := roundOdd_natAbs_le (coordOf c (toIntVec8 v))
+    have h2 := hv c hc
     omega
+  unfold snapOddBv snapOdd
+  by_cases hpar : parityOkOdd (apply8 roundOdd (toIntVec8 v)) = true
+  · rw [ite_eq_left hpar]
+    have hpar' : parityOkOdd (toIntVec8 (apply8BV roundOdd16 v)) = true := by
+      rw [hconv]; exact hpar
+    rw [ite_eq_left hpar']
+    exact hconv
   · rw [ite_eq_right hpar]
-    have hmem := (argminDist_spec v (adjustCandidates (apply8 roundOdd v))
-      (adjustCoord 0 2 (apply8 roundOdd v))).1
-    have hcand : argminDist v (adjustCandidates (apply8 roundOdd v))
-        (adjustCoord 0 2 (apply8 roundOdd v)) ∈
-        adjustCandidates (apply8 roundOdd v) := by
-      rcases List.mem_cons.mp hmem with h0 | h1
-      · rw [h0]; simp [adjustCandidates]
-      · exact h1
-    have hr := roundOdd_natAbs_le (coordOf i v)
-    simp only [adjustCandidates, List.mem_cons, List.not_mem_nil,
-      or_false] at hcand
-    simp only [adjustCandidates] at ⊢
-    rcases hcand with h0 | h0 | h0 | h0 | h0 | h0 | h0 | h0 |
-      h0 | h0 | h0 | h0 | h0 | h0 | h0 | h0 <;> rw [h0] <;>
-      exact coordOf_adjustCoord_roundOdd_abs i _ _ v hi (by omega)
-        (by omega)
-
-theorem snap_coord_abs_le (v : Vec8) (i : Nat) (hi : i < 8) :
-    Int.natAbs (coordOf i (snap v)) ≤ Int.natAbs (coordOf i v) + 3 := by
-  unfold snap
-  by_cases hle : dist2 (snapEven v) v ≤ dist2 (snapOdd v) v
-  · rw [ite_eq_left hle]
-    exact snapEven_coord_abs_le v i hi
-  · rw [ite_eq_right hle]
-    exact snapOdd_coord_abs_le v i hi
-
-theorem vec8_eq_of_coordOf (a b : Vec8)
-    (h : ∀ i, i < 8 → coordOf i a = coordOf i b) : a = b := by
-  obtain ⟨a1, a2, a3, a4, a5, a6, a7, a8⟩ := a
-  obtain ⟨b1, b2, b3, b4, b5, b6, b7, b8⟩ := b
-  have h0 := h 0 (by omega)
-  have h1 := h 1 (by omega)
-  have h2 := h 2 (by omega)
-  have h3 := h 3 (by omega)
-  have h4 := h 4 (by omega)
-  have h5 := h 5 (by omega)
-  have h6 := h 6 (by omega)
-  have h7 := h 7 (by omega)
-  simp only [coordOf] at h0 h1 h2 h3 h4 h5 h6 h7
-  subst h0; subst h1; subst h2; subst h3
-  subst h4; subst h5; subst h6; subst h7
-  rfl
+    have hpar' :
+        ¬ parityOkOdd (toIntVec8 (apply8BV roundOdd16 v)) = true := by
+      rw [hconv]; exact hpar
+    rw [ite_eq_right hpar', argminDistBV_congr,
+      toIntVec8_adjustCandidatesBV _ hrbound]
+    congr 1
+    · rw [hconv]
+    · have hacc := toIntVec8_adjustCoordBV 0 2 (apply8BV roundOdd16 v)
+        (by omega) (by decide) hrbound
+      rw [hconv] at hacc
+      exact hacc
 
 /-- Overflow-freedom of the i16x8 snap: for inputs bounded by
     32764 in absolute value, the i16 snap reinterpreted as signed
     integers equals the mathematical snap (hence lies in the
     scaled E8 lattice, with no wrapping). -/
-theorem snapBv_spec (v : Vec8BV)
+theorem snapBv16_spec (v : Vec8BV)
     (hv : ∀ i, i < 8 → Int.natAbs (coordOf i (toIntVec8 v)) ≤ 32764) :
-    toIntVec8 (snapBv v) = snap (toIntVec8 v) ∧
-      inE8Scaled (toIntVec8 (snapBv v)) := by
-  have heq : toIntVec8 (snapBv v) = snap (toIntVec8 v) := by
-    apply vec8_eq_of_coordOf
-    intro i hi
-    have hbound : Int.natAbs (coordOf i (snap (toIntVec8 v))) ≤ 32767 := by
-      have h1 := snap_coord_abs_le (toIntVec8 v) i hi
-      have h2 := hv i hi
-      omega
-    simp only [snapBv, coordOf_toIntVec8 _ _ hi, coordOf_fromIntVec8 _ _ hi]
-    exact sNat16_ofInt16 _ (by omega) (by omega)
+    toIntVec8 (snapBv16 v) = snap (toIntVec8 v) ∧
+      inE8Scaled (toIntVec8 (snapBv16 v)) := by
+  have hev := toIntVec8_snapEvenBv v hv
+  have hod := toIntVec8_snapOddBv v hv
+  have heq : toIntVec8 (snapBv16 v) = snap (toIntVec8 v) := by
+    unfold snapBv16 snap
+    rw [hev, hod]
+    by_cases hle : dist2 (snapEven (toIntVec8 v)) (toIntVec8 v) ≤
+        dist2 (snapOdd (toIntVec8 v)) (toIntVec8 v)
+    · rw [ite_eq_left hle, ite_eq_left hle]
+      exact hev
+    · rw [ite_eq_right hle, ite_eq_right hle]
+      exact hod
   refine ⟨heq, ?_⟩
   rw [heq]
   exact snap_mem _
 
+
+
+/-- Coordinate vector of a table index (small bounded coords). -/
+def coordVecOfNat (i : Nat) : Vec8 :=
+  (((i % 32 : Nat) : Int), (((i / 32) % 32 : Nat) : Int),
+   0, 0, 0, 0, 0, 0)
+
+/-- Base point of the 256-entry E8P table (by construction a
+    snapped, hence lattice, point). -/
+def e8pBaseVec (i : Nat) : Vec8 := snap (coordVecOfNat i)
+
+/-- The 256-entry E8P base table. -/
+def e8pTable : List Vec8 := (List.range 256).map e8pBaseVec
+
+theorem e8pTable_length : e8pTable.length = 256 := by
+  simp [e8pTable]
+
+/-- Every table entry decodes to a valid scaled E8 vector. -/
+theorem e8pTable_mem : ∀ x ∈ e8pTable, inE8Scaled x := by
+  intro x hx
+  simp only [e8pTable, List.mem_map, List.mem_range] at hx
+  obtain ⟨i, _, rfl⟩ := hx
+  exact snap_mem _
+
 end WrelaSpec
+
