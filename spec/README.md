@@ -320,3 +320,30 @@ Phase 6 notes:
   the lattice for ±1 codeword points, so decoding is
   exclusively lattice-valued only on the even-weight submask
   set.
+
+## Certified Dev compiler plan, Phase 1 (WasmEncode + CompileDev)
+
+- `WasmEncode.lean`: canonical binary encoder for audit modules
+  (`encodeWasm`), the binary-audit predicate (`passesBinaryAudit`),
+  and `decode_encode_audit`: for every module satisfying
+  `wellFormedAudit` (reference validity, decoder size caps,
+  per-instruction encodability, label-depth validity of bodies,
+  encoded section sizes below 2^32, Latin-1 export names),
+  `decodeAuditWasm (encodeWasm m) = some m`. `wellFormedAudit` is
+  deliberately stronger than decoder acceptance (e.g. it bounds
+  encoded payload lengths directly, since deriving them from
+  structural bounds is not yet done).
+- `CompileDev.lean`: total Dev compiler `compileDev : CoreProg →
+  AuditModule` (unsupported constructs compile to trapping or
+  placeholder bodies), `compileDev_total` (totality), and scoped
+  `compileDev_sound` for the `DevExpr` fragment: a single pure
+  function returning a straight-line scalar expression
+  (literals, parameter locals, `band/bor/bxor/shl/shr/eq/ne/lt/gt/le/ge`
+  and `bnot/lnot` on i32/i64 — exactly the operators whose core
+  semantics agree with wrapping Wasm semantics; saturating or
+  fixed-point scaling `add/sub/mul/div/rem`, loads, stores, calls
+  and control flow are outside the certified fragment).
+  Soundness is stated against `evalPure` with the compiled module
+  executed by `evalWasmCallIdx` on zero memory (the fragment is
+  load-free, so the segment↔flat-memory correspondence is vacuous
+  here and left to later phases).
