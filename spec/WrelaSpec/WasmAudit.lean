@@ -18,7 +18,11 @@
   all float (0x8B–0xA6, 0x43/0x44), div/rem, conversion,
   sign-extension, reference, SIMD-arithmetic beyond the
   table, and prefixed (0xFC/0xFD non-listed, 0xFE) opcodes —
-  is rejected during decoding.
+  is rejected during decoding. Branches targeting the
+  implicit function-level label (depth equal to the block
+  nesting depth) are also rejected at decode: the machine
+  has no function label, so such branches would trap
+  rather than return; the audit refuses them outright.
 
   Deviation from the plan: translation validation is proved
   by kernel-checked extensionality/order lemmas rather than
@@ -575,9 +579,18 @@ def decodeInstrsAux (types : List (List WTy × List WTy)) :
             | .loop _ _ => depth + 1
             | .if_ _ _ => depth + 1
             | _ => depth
-          match decodeInstrsAux types fuel depth' h.2 with
-          | some (rest, r') => some (h.1 :: rest, r')
-          | none => none
+          let brOk :=
+            match h.1 with
+            | .br n => decide (n < depth)
+            | .brIf n => decide (n < depth)
+            | .brTable ts d =>
+                ts.all (fun n => n < depth) && decide (d < depth)
+            | _ => true
+          if brOk then
+              match decodeInstrsAux types fuel depth' h.2 with
+            | some (rest, r') => some (h.1 :: rest, r')
+            | none => none
+          else none
 
 /-- Decode a function body instruction sequence. -/
 def decodeInstrs (types : List (List WTy × List WTy)) (bs : List UInt8) :
@@ -693,7 +706,8 @@ def parseMemory (bs : List UInt8) : Option Nat :=
       if b.toNat = 0 || b.toNat = 1 then
         match uleb32 r with
         | some (minP, r1) =>
-            if b.toNat = 0 then
+            if 1000 < minP then none
+            else if b.toNat = 0 then
               if r1 = [] then some minP else none
             else
               match uleb32 r1 with
@@ -789,7 +803,7 @@ def parseLocalsAux : Nat → List UInt8 → Option (List WTy × List UInt8)
   | fuel + 1, bs =>
       match uleb32 bs with
       | some (n, r1) =>
-          if n ≤ 100000 then
+          if n ≤ 10000 then
             match readValty r1 with
             | some (t, r2) =>
                 match parseLocalsAux fuel r2 with
@@ -807,6 +821,7 @@ def parseBody (types : List (List WTy × List WTy)) (bs : List UInt8) :
       if k ≤ r.length then
         match parseLocalsAux k r with
         | some (locs, r1) =>
+            if 50000 < locs.length then none else
             match decodeInstrs types r1 with
             | some (instrs, []) => some (locs, instrs)
             | _ => none
@@ -1914,6 +1929,25 @@ theorem decode_br_table :
 
 theorem decode_br_table_empty :
     decodeInstr1 [] [0x0E, 0, 9] = some (.brTable [] 9, []) := by
+  decide
+
+/-- Evaluate an audit function by index (the plan's
+    `evalWasm` entry point). -/
+def evalWasm (mod : AuditModule) (f : Nat) (args : List WVal)
+    (fuel : Nat) : Option (List WVal × List UInt8) :=
+  evalWasmCallIdx mod f args fuel
+
+
+/-- A branch to the implicit function-level label
+    (depth 0 at body top level) is rejected at decode:
+    the audit machine has no function label. -/
+theorem decode_rejects_br_function_label :
+    decodeInstrs [] [0x0C, 0, 0x0B] = none := by
+  decide
+
+theorem decode_accepts_br_block :
+    decodeInstrs [] [0x02, 0x40, 0x0C, 0, 0x0B, 0x0B] =
+      some ([.block [] [], .br 0, .end_], []) := by
   decide
 
 end WrelaSpec

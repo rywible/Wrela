@@ -12,8 +12,6 @@ Build: `cd spec && lake build`
 |---|---|
 | `WrelaSpec/Types.lean` | `Ty` (i8…i64, fix16=Q8.8, q15, q12, bam16, v128, struct/enum/slice/void), `Val`, saturating/fixed-point arithmetic on `BitVec`, frozen C-style ABI (`sizeOf`/`alignOf`/`offsetOf`), little-endian scalar encode/decode |
 | `WrelaSpec/Memory.lean` | 6 segments, 5 function kinds, 5×6 permission matrix, permission/bounds/aliasing-checked load/store, FNV-1a-64 `stateHash` |
-Modules marked *(planned)* arrive in Phases 7–8. Phases 1–6 are present.
-
 | `WrelaSpec/CoreAST.lean` | Desugared core IR (no optimization attributes) |
 | `WrelaSpec/Eval.lean` | Fuel-bounded operational semantics, v128 lane ops, `CovMask` |
 | `WrelaSpec/Comptime.lean` | Staged comptime elaboration (`comptimeFuel`, `elaborateComptime`) |
@@ -24,14 +22,19 @@ Modules marked *(planned)* arrive in Phases 7–8. Phases 1–6 are present.
 | `WrelaSpec/WasmAudit.lean`, `WrelaSpec/Validate.lean` | Audited-Wasm decoder/semantics; kernel-checked translation validation of four kernels |
 | `WrelaSpec/Cli.lean` *(planned)* | `wrela-oracle` native executable (`gen`/`eval`/`parse-check`/`verify`/`worker`) |
 
+Phases 1–7 are present; the CLI arrives in Phase 8.
+
 ## TCB rules
 
 Zero `sorry`; only Lean core axioms (`propext`, `Quot.sound`, `Classical.choice`)
 — check with `#print axioms` on key theorems in each module.
 No `Float`, no `native_decide`. Optimization attributes
 (`@unroll`, `@bitslice`, `@fuse_ticks`, `@incremental`, `@slice`, `@morton`)
-will be parsed as surface no-ops and never enter the core IR. Solver proofs will use
-Lean's `bv_decide` (LRAT certificates checked in-kernel); no external SMT trust.
+will be parsed as surface no-ops and never enter the core IR. Solver-style
+goals are discharged by kernel-checked extensionality/order lemmas instead of
+`bv_decide`: in this toolchain nontrivial `bv_decide` goals depend on
+generated `_native.bv_decide.ax_*` axioms, which would break the axiom rule
+above (verified in Phase 6; see the Phase 6/7 notes).
 
 ## References (facts consulted; no code copied)
 
@@ -221,7 +224,7 @@ Phase 6 notes:
   `memory.grow`, imports, mutable globals, start sections,
   tables/elements, multiple memories, and unbounded memarg
   alignments. `evalWasmCall` is a fuel-bounded pc machine
-  over one fixed byte array (precomputed block jump tables);
+  over one fixed byte array (block jump targets recomputed per step);
   type errors trap dynamically rather than being statically
   rejected. `Validate` proves core/Wasm kernel equivalence
   with no `bv_decide`: reversible-xor (including a
