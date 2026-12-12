@@ -4,3 +4,8 @@ import WrelaSpec.CoreAST
 import WrelaSpec.Eval
 import WrelaSpec.Theorems
 import WrelaSpec.Comptime
+import WrelaSpec.SurfaceAST
+import WrelaSpec.Lex
+import WrelaSpec.Parse
+import WrelaSpec.Desugar
+import WrelaSpec.Render

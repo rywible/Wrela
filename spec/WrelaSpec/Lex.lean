@@ -229,12 +229,12 @@ def tokenBytes : Token → List UInt8
 
 /-- Hexadecimal spelling of a numeral (for hostile rendering). -/
 def hexBytes (n : Nat) : List UInt8 :=
-  120 :: (genDigits 16 n).map (fun d =>
+  48 :: 120 :: (genDigits 16 n).map (fun d =>
     UInt8.ofNat (if d < 10 then 48 + d else 87 + d))
 
 /-- Binary spelling of a numeral (for hostile rendering). -/
 def binBytes (n : Nat) : List UInt8 :=
-  98 :: (genDigits 2 n).map (fun d => UInt8.ofNat (48 + d))
+  48 :: 98 :: (genDigits 2 n).map (fun d => UInt8.ofNat (48 + d))
 
 /-- A token is valid for rendering if its spelling lexes back to
     itself: identifiers are nonempty ASCII word strings. -/
