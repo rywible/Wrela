@@ -226,21 +226,23 @@ theorem eval_preservation : ∀ fuel : Nat,
                         cases hse : scalarOf vee with
                         | none => simp [evalStmt, hi, he, hsi, hse] at heval
                         | some be =>
-                            simp only [evalStmt, hi, he, hsi, hse] at heval
-                            cases hstore : storeBytes kind mem
-                                { slice with off := slice.off + bi.toNat, len := ty.sizeOf }
-                                (encodeScalar ty be)
-                                (slices.filter (fun o => !(o == slice))) with
-                            | none => simp [hstore] at heval
-                            | some m2 =>
-                                simp [hstore] at heval
-                                obtain ⟨rfl, rfl, rfl, rfl⟩ := heval
-                                have hfacts := store_result_facts hWF
-                                  (s := { slice with off := slice.off + bi.toNat, len := ty.sizeOf }) hstore
-                                refine ⟨⟨hfacts.1, hfacts.2.1,
-                                  hfacts.2.2.1⟩, fun hOnly => ?_⟩
-                                simp [storesOnlyC] at hOnly
-                                exact hfacts.2.2.2 hOnly
+                            by_cases hle : bi.toNat + ty.sizeOf ≤ slice.len
+                            · simp only [evalStmt, hi, he, hsi, hse, ite_eq_left hle] at heval
+                              cases hstore : storeBytes kind mem
+                                  { slice with off := slice.off + bi.toNat, len := ty.sizeOf }
+                                  (encodeScalar ty be)
+                                  (slices.filter (fun o => !(o == slice))) with
+                              | none => simp [hstore] at heval
+                              | some m2 =>
+                                  simp [hstore] at heval
+                                  obtain ⟨rfl, rfl, rfl, rfl⟩ := heval
+                                  have hfacts := store_result_facts hWF
+                                    (s := { slice with off := slice.off + bi.toNat, len := ty.sizeOf }) hstore
+                                  refine ⟨⟨hfacts.1, hfacts.2.1,
+                                    hfacts.2.2.1⟩, fun hOnly => ?_⟩
+                                  simp [storesOnlyC] at hOnly
+                                  exact hfacts.2.2.2 hOnly
+                            · simp [evalStmt, hi, he, hsi, hse, ite_eq_right hle] at heval
         | ifStmt cond t e =>
             cases hc : evalExpr kind slices env mem cond with
             | none => simp [evalStmt, hc] at heval
@@ -734,18 +736,20 @@ theorem eval_bounds_preservation : ∀ fuel : Nat,
                         cases hse : scalarOf vee with
                         | none => simp [evalStmt, hi, he, hsi, hse] at heval
                         | some be =>
-                            simp only [evalStmt, hi, he, hsi, hse] at heval
-                            cases hstore : storeBytes kind mem
-                                { slice with off := slice.off + bi.toNat, len := ty.sizeOf }
-                                (encodeScalar ty be)
-                                (s₂.filter (fun o => !(o == slice))) with
-                            | none => simp [hstore] at heval
-                            | some m2 =>
-                                simp [hstore] at heval
-                                obtain ⟨rfl, rfl, rfl, rfl⟩ := heval
-                                intro seg hseg
-                                have hne : ({ slice with off := slice.off + bi.toNat, len := ty.sizeOf }).seg ≠ seg := hseg slice hmem2
-                                exact storeBytes_preserves_other_seg hne hstore
+                            by_cases hle : bi.toNat + ty.sizeOf ≤ slice.len
+                            · simp only [evalStmt, hi, he, hsi, hse, ite_eq_left hle] at heval
+                              cases hstore : storeBytes kind mem
+                                  { slice with off := slice.off + bi.toNat, len := ty.sizeOf }
+                                  (encodeScalar ty be)
+                                  (s₂.filter (fun o => !(o == slice))) with
+                              | none => simp [hstore] at heval
+                              | some m2 =>
+                                  simp [hstore] at heval
+                                  obtain ⟨rfl, rfl, rfl, rfl⟩ := heval
+                                  intro seg hseg
+                                  have hne : ({ slice with off := slice.off + bi.toNat, len := ty.sizeOf }).seg ≠ seg := hseg slice hmem2
+                                  exact storeBytes_preserves_other_seg hne hstore
+                            · simp [evalStmt, hi, he, hsi, hse, ite_eq_right hle] at heval
         | ifStmt cond t e =>
             simp only [checkStmt, Bool.and_eq_true_iff] at hCheck
             cases hc : evalExpr kind s₂ env mem cond with

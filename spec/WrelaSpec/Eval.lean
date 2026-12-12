@@ -27,6 +27,9 @@ def covSat16Min : CovMask := 1024
 def covSat16Max : CovMask := 2048
 def covMatchDefault : CovMask := 4096
 
+/-- Loop coverage for the iteration starting at index `count`:
+    `covLoop1` means "≥1 iterations occurred" (the first iteration),
+    `covLoopGt8` means "a 9th or later iteration occurred". -/
 def loopCov (count : Nat) : CovMask :=
   if count = 0 then covLoop1 else if 8 ≤ count then covLoopGt8 else 0
 
@@ -96,7 +99,10 @@ def laneSatSub (w : Nat) (signed : Bool) (a b : Nat) : Nat :=
 def laneCov (w : Nat) (signed : Bool) (a b : Nat) (sub : Bool) :
     CovMask :=
   let exact : Int :=
-    if sub then sNat w a - sNat w b else sNat w a + sNat w b
+    if signed then
+      (if sub then sNat w a - sNat w b else sNat w a + sNat w b)
+    else
+      (if sub then (a : Int) - (b : Int) else (a : Int) + (b : Int))
   let lo : Int := if signed then -(2 ^ (w - 1) : Int) else 0
   let hi : Int :=
     if signed then 2 ^ (w - 1) - 1 else 2 ^ w - 1
@@ -297,9 +303,11 @@ def evalExpr (kind : FnKind) (slices : List SliceRef) (env : Env)
             let slice : SliceRef :=
               { seg := seg, off := bi.toNat, len := ty.sizeOf,
                 isMut := false }
-            match loadBytes kind mem slice slices with
-            | none => none
-            | some bs => some (.scalar (decodeScalar ty bs), ci))
+            if slices.any (fun s => s.containsSlice slice) then
+              match loadBytes kind mem slice slices with
+              | none => none
+              | some bs => some (.scalar (decodeScalar ty bs), ci)
+            else none)
   | .sizeOfE ty => some (.scalar (BitVec.ofNat 128 ty.sizeOf), 0)
   | .alignOfE ty => some (.scalar (BitVec.ofNat 128 ty.alignOf), 0)
   | .offsetOfE fs idx =>
@@ -365,6 +373,7 @@ def evalStmt (prog : CoreProg) : Nat → FnKind → List SliceRef → Env →
             | some bi, some be =>
                 let eff : SliceRef := { slice with off := slice.off + bi.toNat, len := ty.sizeOf }
                 let others := slices.filter (fun o => !(o == slice))
+                if bi.toNat + ty.sizeOf ≤ slice.len then
                 match storeBytes kind mem eff (encodeScalar ty be)
                     others with
                 | none => none
@@ -373,6 +382,7 @@ def evalStmt (prog : CoreProg) : Nat → FnKind → List SliceRef → Env →
                       (if eff.seg = .scratch || eff.seg = .evalSeg
                        then covScratch else 0)
                     some (env, m2, cov, .normal)
+                else none
             | _, _ => none
         | _, _ => none
     | .callStmt fn args result =>
