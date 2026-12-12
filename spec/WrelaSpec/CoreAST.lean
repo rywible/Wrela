@@ -449,7 +449,7 @@ def checkStmt (prog : CoreProg) (kind : FnKind)
   | .store slice idx ty e =>
       slice.isMut && canWrite kind slice.seg &&
         slices.contains slice &&
-        decide (slice.len == ty.sizeOf) &&
+        decide (ty.sizeOf ≤ slice.len) &&
         checkExpr kind slices scope idx &&
         checkExpr kind slices scope e
   | .callStmt fn args result =>
