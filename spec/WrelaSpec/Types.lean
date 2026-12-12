@@ -101,18 +101,101 @@ def structSizeFrom : TyList → Nat → Nat
   | .cons f rest, acc =>
       structSizeFrom rest (alignUp acc f.alignOf + f.sizeOf)
 
-def headAlign : TyList → Nat
-  | .nil => 1
-  | .cons f _ => f.alignOf
+/-- Running-offset walk: byte offset of field `idx` given the current
+    accumulated offset `acc`. Each field starts at the next multiple of
+    its own alignment (C-style). `none` when `idx` is out of range. -/
+def offsetFrom : TyList → Nat → Nat → Option Nat
+  | .nil, _, _ => none
+  | .cons f _, 0, acc => some (alignUp acc f.alignOf)
+  | .cons f rest, n + 1, acc =>
+      offsetFrom rest n (alignUp acc f.alignOf + f.sizeOf)
 
-/-- Byte offset of field `idx` (0-based, C-style alignment: each field
-    starts at the next multiple of its own alignment). -/
-def offsetOf : TyList → Nat → Nat
-  | .nil, _ => 0
-  | _, 0 => 0
-  | .cons f rest, n + 1 =>
-      alignUp (f.sizeOf + offsetOf rest n) (headAlign rest)
+/-- Byte offset of field `idx`; `none` if the struct has no such field. -/
+def offsetOf (fs : TyList) (idx : Nat) : Option Nat :=
+  offsetFrom fs idx 0
+
+/-- The `idx`-th field type, `none` if out of range. -/
+def fieldAt : TyList → Nat → Option Ty
+  | .nil, _ => none
+  | .cons f _, 0 => some f
+  | .cons _ rest, n + 1 => fieldAt rest n
 end
+
+/-- Alignment never shrinks an offset. -/
+theorem alignUp_ge (n a : Nat) (ha : 0 < a) : n ≤ alignUp n a := by
+  unfold alignUp
+  have hdecomp : (n + a - 1) % a + a * ((n + a - 1) / a) = n + a - 1 :=
+    Nat.mod_add_div _ _
+  rw [Nat.mul_comm a ((n + a - 1) / a)] at hdecomp
+  have hr : (n + a - 1) % a < a := Nat.mod_lt _ ha
+  omega
+
+theorem alignUp_le_alignUp {x y a : Nat} (h : x ≤ y) :
+    alignUp x a ≤ alignUp y a := by
+  unfold alignUp
+  exact Nat.mul_le_mul_right a
+    (Nat.div_le_div_right (by omega : x + a - 1 ≤ y + a - 1))
+
+theorem maxAlignList_pos : ∀ fs : TyList, 0 < maxAlignList fs
+  | .nil => Nat.one_pos
+  | .cons _ rest =>
+      Nat.lt_of_lt_of_le (maxAlignList_pos rest) (Nat.le_max_right _ _)
+
+theorem tagBytes_pos (n : Nat) : 0 < Ty.tagBytes n := by
+  by_cases h1 : n ≤ 256 <;> by_cases h2 : n ≤ 65536 <;>
+    simp [Ty.tagBytes, h1, h2]
+
+theorem alignOf_pos (ty : Ty) : 0 < ty.alignOf := by
+  cases ty with
+  | structTy fs => exact maxAlignList_pos fs
+  | enumTy n => exact tagBytes_pos n
+  | sliceTy _ _ =>
+      show (0 : Nat) < 8
+      omega
+  | _ => decide
+
+theorem structSizeFrom_mono : ∀ (fs : TyList) (x y : Nat), x ≤ y →
+    structSizeFrom fs x ≤ structSizeFrom fs y
+  | .nil, _, _, h => h
+  | .cons _ rest, _, _, h =>
+      structSizeFrom_mono rest _ _
+        (Nat.add_le_add_right (alignUp_le_alignUp h) _)
+
+theorem structSizeFrom_ge_acc : ∀ (fs : TyList) (acc : Nat),
+    acc ≤ structSizeFrom fs acc
+  | .nil, _acc => Nat.le_refl _
+  | .cons f rest, acc =>
+      Nat.le_trans
+        (Nat.le_add_right_of_le (alignUp_ge acc f.alignOf (alignOf_pos f)))
+        (structSizeFrom_ge_acc rest _)
+
+theorem offsetFrom_field_le : ∀ (fs : TyList) (idx acc : Nat) (f : Ty),
+    fieldAt fs idx = some f → ∀ o : Nat, offsetFrom fs idx acc = some o →
+      o + f.sizeOf ≤ structSizeFrom fs acc
+  | .nil, _, _, _, hf, _, _ => by simp [fieldAt] at hf
+  | .cons g rest, 0, acc, f, hf, o, ho => by
+      simp only [fieldAt, Option.some_inj] at hf
+      subst hf
+      simp only [offsetFrom, Option.some_inj] at ho
+      subst ho
+      simp only [structSizeFrom]
+      exact structSizeFrom_ge_acc rest _
+  | .cons g rest, n + 1, acc, f, hf, o, ho => by
+      simp only [fieldAt] at hf
+      simp only [offsetFrom] at ho
+      exact offsetFrom_field_le rest n
+        (alignUp acc g.alignOf + g.sizeOf) f hf o ho
+
+theorem offsetOf_field_within_struct (fs : TyList) (idx : Nat) (f : Ty)
+    (hf : fieldAt fs idx = some f) :
+    ∀ o : Nat, offsetOf fs idx = some o →
+      o + f.sizeOf ≤ (Ty.structTy fs).sizeOf := by
+  intro o ho
+  have hraw := offsetFrom_field_le fs idx 0 f hf o ho
+  have hge : structSizeFrom fs 0 ≤ (Ty.structTy fs).sizeOf := by
+    show structSizeFrom fs 0 ≤ alignUp (structSizeFrom fs 0) (maxAlignList fs)
+    exact alignUp_ge _ _ (maxAlignList_pos fs)
+  exact Nat.le_trans hraw hge
 
 namespace Val
 
@@ -265,7 +348,7 @@ def encodeScalar (ty : Ty) (b : BitVec 128) : ByteArray :=
   ofBytesList ((encodeLE ty.sizeOf b.toNat).map (fun n => UInt8.ofNat n))
 
 /-- Decode canonical little-endian bytes to a widened scalar. -/
-def decodeScalar (ty : Ty) (bs : ByteArray) : BitVec 128 :=
+def decodeScalar (_ty : Ty) (bs : ByteArray) : BitVec 128 :=
   BitVec.ofNat 128 (decodeLE ((byteList bs).map UInt8.toNat))
 
 theorem decode_encode_scalar (ty : Ty) (hsz : ty.sizeOf ≤ 16) (b : BitVec 128) :
@@ -310,9 +393,30 @@ theorem alignOf_i64 : Ty.i64.alignOf = 8 := rfl
 theorem tagBytes_small : Ty.tagBytes 3 = 1 := rfl
 theorem tagBytes_mid : Ty.tagBytes 300 = 2 := rfl
 theorem offsetOf_struct_example :
-    offsetOf (.cons .i8 (.cons .i32 (.cons .i8 .nil))) 1 = 4 ∧
-    offsetOf (.cons .i8 (.cons .i32 (.cons .i8 .nil))) 2 = 8 := by
+    offsetOf (.cons .i8 (.cons .i32 (.cons .i8 .nil))) 1 = some 4 ∧
+    offsetOf (.cons .i8 (.cons .i32 (.cons .i8 .nil))) 2 = some 8 := by
   constructor <;> decide
+
+theorem offsetOf_three_field_i8_i8_i32 :
+    offsetOf (.cons .i8 (.cons .i8 (.cons .i32 .nil))) 2 = some 4 := by decide
+
+theorem offsetOf_three_field_i8_i8_i16 :
+    offsetOf (.cons .i8 (.cons .i8 (.cons .i16 .nil))) 2 = some 2 := by decide
+
+theorem offsetOf_three_field_u8_u8_i64 :
+    offsetOf (.cons .u8 (.cons .u8 (.cons .i64 .nil))) 2 = some 8 := by decide
+
+theorem offsetOf_three_field_i32_i8_i64 :
+    offsetOf (.cons .i32 (.cons .i8 (.cons .i64 .nil))) 2 = some 8 := by decide
+
+theorem offsetOf_oob : offsetOf (.cons .i8 .nil) 7 = none := by decide
+
+theorem decode_encode_scalar_of_inrange (ty : Ty) (hsz : ty.sizeOf ≤ 16)
+    (b : BitVec 128) (h : b.toNat < 256 ^ ty.sizeOf) :
+    decodeScalar ty (encodeScalar ty b) = b := by
+  have h1 := decode_encode_scalar ty hsz b
+  rw [Nat.mod_eq_of_lt h] at h1
+  exact BitVec.eq_of_toNat_eq h1
 
 theorem toSigned_zero (w : Nat) : Val.toSigned w 0 = 0 := by
   cases w with
@@ -324,34 +428,31 @@ theorem toSigned_zero (w : Nat) : Val.toSigned w 0 = 0 := by
 theorem toIntOf_zero (ty : Ty) : Val.toIntOf ty 0 = 0 := by
   unfold Val.toIntOf
   by_cases hs : ty.isSigned
-  · rw [if_pos hs]
+  · rw [ite_eq_left hs]
     exact toSigned_zero _
-  · rw [if_neg hs]
+  · rw [ite_eq_right hs]
     unfold Val.toUnsigned
     simp [Val.maskToWidth]
 
 theorem clampPack_zero (w : Nat) (s : Bool) : clampPack w s 0 = 0 := by
   unfold clampPack
   by_cases hw : w = 0
-  · rw [if_pos hw]
-  · rw [if_neg hw]
+  · rw [ite_eq_left hw]
+  · rw [ite_eq_right hw]
     by_cases hs : s = true
-    · rw [if_pos hs]
+    · rw [ite_eq_left hs]
       have h1 : (1 : Int) ≤ 2 ^ (w - 1) := by
         have h := @Nat.one_le_two_pow (w - 1)
         exact_mod_cast h
-      have hmin : min (2 ^ (w - 1) - 1 : Int) 0 = 0 :=
-        by omega
-      have hmax : max (-(2 ^ (w - 1) : Int)) 0 = 0 :=
-        by omega
+      have hmin : min (2 ^ (w - 1) - 1 : Int) 0 = 0 := by omega
+      have hmax : max (-(2 ^ (w - 1) : Int)) 0 = 0 := by omega
       rw [hmin, hmax]
       simp
-    · rw [if_neg hs]
+    · rw [ite_eq_right hs]
       have h1 : (1 : Int) ≤ 2 ^ w := by
         have h := @Nat.one_le_two_pow w
         exact_mod_cast h
-      have hmin : min (2 ^ w - 1 : Int) 0 = 0 :=
-        by omega
+      have hmin : min (2 ^ w - 1 : Int) 0 = 0 := by omega
       rw [hmin]
       simp
 
@@ -364,16 +465,16 @@ theorem fixMul_zero_right (ty : Ty) (a : BitVec 128) :
     fixMul ty a 0 = 0 := by
   unfold fixMul
   by_cases hw : ty.scalarWidth = 0
-  · rw [if_pos hw]
-  · rw [if_neg hw, toIntOf_zero]
+  · rw [ite_eq_left hw]
+  · rw [ite_eq_right hw, toIntOf_zero]
     simp [clampPack_zero]
 
 theorem safeDiv_zero_right (ty : Ty) (a : BitVec 128) :
     safeDiv ty a 0 = 0 := by
   unfold safeDiv
   by_cases hw : ty.scalarWidth = 0
-  · rw [if_pos hw]
-  · rw [if_neg hw, toIntOf_zero]
+  · rw [ite_eq_left hw]
+  · rw [ite_eq_right hw, toIntOf_zero]
     simp
 
 end WrelaSpec
