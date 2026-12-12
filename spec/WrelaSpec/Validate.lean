@@ -824,4 +824,455 @@ theorem sdfStep_le (d r : BitVec 32)
   rw [s32_ofInt32 _ hrng.1 hrng.2, intShiftRightDiv]
   omega
 
+/-- `(l.drop n).take 1` is the `n`-th element when in range. -/
+theorem drop_take_one : ∀ (l : List UInt8) (n : Nat) (d : UInt8),
+    n < l.length → (l.drop n).take 1 = [l.getD n d] := by
+  intro l
+  induction l with
+  | nil =>
+      intro n d h
+      simp at h
+  | cons a l ih =>
+      intro n d h
+      cases n with
+      | zero => simp
+      | succ n =>
+          simp only [List.length_cons] at h
+          have h' : n < l.length := by omega
+          simp only [List.drop_cons, List.getD_cons_succ]
+          exact ih n d h'
+
+/-- `getD` on an append looks into the left list when in range. -/
+theorem getD_append_left : ∀ (l1 l2 : List UInt8) (n : Nat) (d : UInt8),
+    n < l1.length → (l1 ++ l2).getD n d = l1.getD n d := by
+  intro l1
+  induction l1 with
+  | nil =>
+      intro l2 n d h
+      simp at h
+  | cons a l1 ih =>
+      intro l2 n d h
+      cases n with
+      | zero => simp
+      | succ n =>
+          simp only [List.length_cons] at h
+          have h' : n < l1.length := by omega
+          simp only [List.append_cons, List.getD_cons_succ]
+          exact ih l2 n d h'
+
+/-- `getD` in range is a member. -/
+theorem getD_mem : ∀ (l : List UInt8) (n : Nat) (d : UInt8),
+    n < l.length → l.getD n d ∈ l := by
+  intro l
+  induction l with
+  | nil =>
+      intro n d h
+      simp at h
+  | cons a l ih =>
+      intro n d h
+      cases n with
+      | zero =>
+          simp only [List.getD_cons_zero]
+          exact List.mem_cons_self
+      | succ n =>
+          simp only [List.length_cons] at h
+          have h' : n < l.length := by omega
+          simp only [List.getD_cons_succ]
+          exact List.mem_cons_of_mem a (ih n d h')
+
+/-- Exact (offset-sensitive) table verification: the module's
+    active segments must be exactly the expected segment list. -/
+def verifyTableBytesAt (offset : Nat) (bytes : List UInt8)
+    (mod : AuditModule) : Bool :=
+  mod.dataSegs == [(offset, bytes)]
+
+theorem verifyTableBytesAt_eq_true_iff (offset : Nat)
+    (bytes : List UInt8) (mod : AuditModule) :
+    verifyTableBytesAt offset bytes mod = true ↔
+      mod.dataSegs = [(offset, bytes)] := by
+  simp [verifyTableBytesAt]
+
+/-! ## Kernel 5: E8P sign-mask decode over the codeword table -/
+
+/-- Core E8P kernel: load a codeword byte from the baked
+    table and XOR it with the sign mask. -/
+def e8pFn : CoreFn :=
+  ⟨"e8pMask", .pure, false, [("idx", .i32), ("mask", .i32)], [],
+   [{ seg := .table, off := 0, len := 4096, isMut := false }],
+   .returnStmt (.binop .i32 .bxor
+     (.loadE .table (.var "idx") .u8) (.var "mask")), .i32⟩
+
+/-- Core program whose baked table is the Hamming codeword
+    table. -/
+def e8pCoreProg : CoreProg :=
+  ⟨[e8pFn], ofBytesList hammingCodewords⟩
+
+/-- Compiled E8P kernel (audit module). -/
+def e8pWasmMod : AuditModule :=
+  ⟨[([.i32, .i32], [.i32])], [0], [[]],
+   [[.localGet 0, .i32Load8u 0 0, .localGet 1, .i32Xor]],
+   1, [], [("e8pMask", 0)], [(0, hammingCodewords)]⟩
+
+/-- The module's table segment is exactly the baked core
+    table at offset 0. -/
+theorem verify_e8p_exact :
+    verifyProgTable e8pCoreProg e8pWasmMod = true ∧
+      verifyTableBytesAt 0 hammingCodewords e8pWasmMod = true := by
+  constructor <;> decide
+
+set_option maxRecDepth 8192 in
+set_option maxHeartbeats 6400000 in
+theorem eval_e8pCore (idx mask : BitVec 32) (hidx : idx.toNat < 16) :
+    evalPure e8pCoreProg "e8pMask"
+        [.scalar (BitVec.ofNat 128 idx.toNat),
+         .scalar (BitVec.ofNat 128 mask.toNat)]
+        (withTable e8pCoreProg emptyMem) 20 =
+      some (.scalar (BitVec.ofNat 128
+        ((hammingCodewords.getD idx.toNat 0).toNat ^^^ mask.toNat))) := by
+  have hlen16 : hammingCodewords.length = 16 := by decide
+  have h128 : ∀ b : BitVec 32, b.toNat < 2 ^ 128 := by
+    intro b
+    have hle : (2 : Nat) ^ 32 ≤ 2 ^ 128 := by decide
+    have hb := b.isLt
+    omega
+  have htab : byteList (getSeg (withTable e8pCoreProg emptyMem)
+        .table) =
+      hammingCodewords ++ List.replicate (4096 - 16) 0 := by
+    unfold withTable paddedTable
+    simp only [setSeg, getSeg, byteList_ofBytesList, hlen16, segSize,
+      e8pCoreProg, (show ((16 : Nat) ≤ 4096) ↔ True by decide), ite_true]
+  have hseglen : (byteList (getSeg (withTable e8pCoreProg emptyMem)
+        .table)).length = 4096 := by
+    rw [htab]
+    simp only [List.length_append, hlen16, List.length_replicate]
+  have hbyte : ((byteList (getSeg (withTable e8pCoreProg emptyMem)
+        .table)).drop idx.toNat).take 1 =
+      [hammingCodewords.getD idx.toNat 0] := by
+    rw [htab, drop_take_one _ _ 0 (by simp only [List.length_append, hlen16, List.length_replicate]; omega)]
+    congr 1
+    exact getD_append_left _ _ _ _ (by rw [hlen16]; exact hidx)
+  have hle4096 : idx.toNat + 1 ≤ 4096 := by omega
+  have hle4095 : idx.toNat ≤ 4095 := by omega
+  have hx : Val.maskToWidth 32
+        (BitVec.ofNat 128 (hammingCodewords.getD idx.toNat 0).toNat^^^
+          BitVec.ofNat 128 mask.toNat) =
+      BitVec.ofNat 128
+        ((hammingCodewords.getD idx.toNat 0).toNat ^^^ mask.toNat) := by
+    have hbyte128 : (hammingCodewords.getD idx.toNat 0).toNat < 2 ^ 128 := by
+      have hb := UInt8.toNat_lt (hammingCodewords.getD idx.toNat 0)
+      have hle : (2 : Nat) ^ 8 ≤ 2 ^ 128 := by decide
+      omega
+    have hbyte32 : (hammingCodewords.getD idx.toNat 0).toNat < 2 ^ 32 := by
+      have hb := UInt8.toNat_lt (hammingCodewords.getD idx.toNat 0)
+      have hle : (2 : Nat) ^ 8 ≤ 2 ^ 32 := by decide
+      omega
+    unfold Val.maskToWidth
+    congr 1
+    rw [BitVec.toNat_xor, BitVec.toNat_ofNat, BitVec.toNat_ofNat,
+      Nat.mod_eq_of_lt hbyte128, Nat.mod_eq_of_lt (h128 mask),
+      Nat.mod_eq_of_lt (Nat.xor_lt_two_pow hbyte32 mask.isLt)]
+  have hbyte128 : (hammingCodewords.getD idx.toNat 0).toNat < 2 ^ 128 := by
+    have hb := UInt8.toNat_lt (hammingCodewords.getD idx.toNat 0)
+    have hle : (2 : Nat) ^ 8 ≤ 2 ^ 128 := by decide
+    omega
+  have hmask8 : Val.maskToWidth 8
+        (BitVec.ofNat 128 (hammingCodewords.getD idx.toNat 0).toNat) =
+      BitVec.ofNat 128 (hammingCodewords.getD idx.toNat 0).toNat := by
+    unfold Val.maskToWidth
+    congr 1
+    rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt hbyte128,
+      Nat.mod_eq_of_lt (UInt8.toNat_lt (hammingCodewords.getD idx.toNat 0))]
+  have hmap : (evalStmt e8pCoreProg 20 .pure
+        [{ seg := .table, off := 0, len := 4096, isMut := false }]
+        (envInit e8pFn [.scalar (BitVec.ofNat 128 idx.toNat),
+          .scalar (BitVec.ofNat 128 mask.toNat)])
+        (withTable e8pCoreProg emptyMem) e8pFn.body).map
+        (fun r => r.2.2.2) =
+      some (.returnF (.scalar (BitVec.ofNat 128
+        ((hammingCodewords.getD idx.toNat 0).toNat ^^^ mask.toNat)))) := by
+    simp only [e8pFn, evalStmt, evalExpr, evalBinop, envInit,
+      envOfParams, envLookup, envSet, scalarOf, zeroValOfTy, Val.ofTy,
+      Ty.scalarWidth, Ty.isSigned, toIntOf32, hx, hmask8,
+      SliceRef.containsSlice, loadBytes, canRead, canAccess,
+      SliceRef.inBounds, SliceRef.disjointFromLiveMut, hseglen,
+      hle4096, hbyte, decodeScalar, decodeLE, segSize, byteList_ofBytesList,
+      List.any_cons, List.any_nil, Bool.or_false, List.all_cons,
+      List.all_nil, Bool.not_false, Bool.true_or, Bool.and_true,
+      Option.bind_some, Ty.sizeOf, Nat.mul_zero, Nat.add_zero,
+      (show decide True = true from rfl),
+      (show decide (Segment.table = Segment.table) = true from rfl),
+      (show decide (0 ≤ idx.toNat) = true from by simp),
+      (show decide (idx.toNat + 1 ≤ 0 + 4096) = true from by simp [hle4096]),
+      (show decide (idx.toNat + 1 ≤ 4096) = true from by simp [hle4096]),
+      (show ((AccessPerm.read != AccessPerm.none) = true) from by decide),
+      Nat.mod_eq_of_lt (UInt8.toNat_lt (hammingCodewords.getD idx.toNat 0)),
+      Nat.mod_eq_of_lt hbyte128, List.take,
+      (show ((1 : Nat) * 8) = 8 from rfl),
+      BitVec.toNat_ofNat,
+      Nat.mod_eq_of_lt idx.isLt, Nat.mod_eq_of_lt mask.isLt,
+      Nat.mod_eq_of_lt (h128 idx), Nat.mod_eq_of_lt (h128 mask),
+      List.find?, List.map_cons, List.map_nil, Option.map_some,
+      List.append, List.cons_append, List.nil_append,
+      (show ((1 : BitVec 128) = 0) ↔ False by decide),
+      (show ((32 : Nat) = 0) ↔ False by decide),
+      (show (Ty.i32 = Ty.void) ↔ False by decide),
+      (show ((0 : BitVec 128).toNat = 0) by decide),
+      Nat.zero_mod, ite_true, ite_false, Option.getD_some,
+      (show ((("idx" : String) == "idx") = true) by decide),
+      (show ((("idx" : String) == "mask") = false) by decide),
+      (show ((("mask" : String) == "idx") = false) by decide),
+      (show ((("mask" : String) == "mask") = true) by decide)]
+  obtain ⟨⟨e', m', c', f'⟩, hr, hrf⟩ := Option.map_eq_some_iff.mp hmap
+  simp only [] at hrf
+  subst hrf
+  show (match evalStmt e8pCoreProg 20 .pure
+      [{ seg := .table, off := 0, len := 4096, isMut := false }]
+      (envInit e8pFn [.scalar (BitVec.ofNat 128 idx.toNat),
+        .scalar (BitVec.ofNat 128 mask.toNat)])
+      (withTable e8pCoreProg emptyMem) e8pFn.body with
+    | some (_, _, _, .returnF v) => some v
+    | some (_, _, _, .normal) => some .voidVal
+    | _ => none) = _
+  rw [hr]
+
+set_option maxRecDepth 400000 in
+set_option maxHeartbeats 6400000 in
+theorem eval_e8pWasm (idx mask : BitVec 32) (hidx : idx.toNat < 16) :
+    (evalWasmCall e8pWasmMod "e8pMask" [.i32 idx, .i32 mask] 20).map
+        Prod.fst =
+      some [.i32 (BitVec.ofNat 32
+        ((hammingCodewords.getD idx.toNat 0).toNat ^^^ mask.toNat))] := by
+  have hlen16 : hammingCodewords.length = 16 := by decide
+  have hmem : initialMem e8pWasmMod =
+      some (hammingCodewords ++ List.replicate (65536 - 16) 0) := by
+    decide
+  have hmemidx : (hammingCodewords ++
+        List.replicate (65536 - 16) 0).getD idx.toNat 0 =
+      hammingCodewords.getD idx.toNat 0 :=
+    getD_append_left _ _ _ _ (by rw [hlen16]; exact hidx)
+  have hmemlen : (hammingCodewords ++
+        List.replicate (65536 - 16) 0).length = 65536 := by
+    simp only [hlen16, List.length_append, List.length_replicate]
+  have hle65536 : idx.toNat + 1 ≤ 65536 := by omega
+  have hbyte32 : (hammingCodewords.getD idx.toNat 0).toNat < 2 ^ 32 := by
+    have hb := UInt8.toNat_lt (hammingCodewords.getD idx.toNat 0)
+    have hle : (2 : Nat) ^ 8 ≤ 2 ^ 32 := by decide
+    omega
+  have hx32 : (BitVec.ofNat 32 (hammingCodewords.getD idx.toNat 0).toNat^^^
+        mask) =
+      BitVec.ofNat 32
+        ((hammingCodewords.getD idx.toNat 0).toNat ^^^ mask.toNat) := by
+    apply BitVec.eq_of_toNat_eq
+    rw [BitVec.toNat_xor, BitVec.toNat_ofNat, BitVec.toNat_ofNat,
+      Nat.mod_eq_of_lt hbyte32,
+      Nat.mod_eq_of_lt (Nat.xor_lt_two_pow hbyte32 mask.isLt)]
+  have u0 : wasmStep e8pWasmMod
+      ⟨0, 0, [.i32 idx, .i32 mask], [], [], [],
+        hammingCodewords ++ List.replicate (65536 - 16) 0, []⟩ =
+    .cont ⟨0, 1, [.i32 idx, .i32 mask], [.i32 idx], [], [],
+      hammingCodewords ++ List.replicate (65536 - 16) 0, []⟩ := rfl
+  have hread : WVal.readLE
+        (hammingCodewords ++ List.replicate (65536 - 16) 0) idx.toNat 1 =
+      (hammingCodewords.getD idx.toNat 0).toNat := by
+    unfold WVal.readLE
+    simp only [List.range_one, List.foldl_cons, List.foldl_nil,
+      Nat.mul_zero, (show ((2 : Nat) ^ 0) = 1 from rfl), Nat.mul_one,
+      Nat.add_zero, Nat.zero_add, hmemidx]
+  have u1 : wasmStep e8pWasmMod
+      ⟨0, 1, [.i32 idx, .i32 mask], [.i32 idx], [], [],
+        hammingCodewords ++ List.replicate (65536 - 16) 0, []⟩ =
+    .cont ⟨0, 2, [.i32 idx, .i32 mask],
+      [.i32 (BitVec.ofNat 32 (hammingCodewords.getD idx.toNat 0).toNat)],
+      [], [], hammingCodewords ++ List.replicate (65536 - 16) 0, []⟩ := by
+    have hbody1 : (e8pWasmMod.funcBodies.getD 0 [])[1]? =
+        some (.i32Load8u 0 0) := by decide
+    simp only [wasmStep, doLoad, popN, hread, hmemlen, hle65536,
+      hbody1, Nat.add_zero, ite_true, List.length_cons, List.length_nil,
+      List.drop_zero, List.take_zero, Nat.zero_add,
+      (show ((1 : Nat) - 1) = 0 from rfl),
+      (show ((1 : Nat) ≤ 0 + 1) ↔ True by decide),
+      List.nil_append, (show ((1 : Nat) + 1) = 2 from rfl)]
+  have u2 : wasmStep e8pWasmMod
+      ⟨0, 2, [.i32 idx, .i32 mask],
+        [.i32 (BitVec.ofNat 32 (hammingCodewords.getD idx.toNat 0).toNat)],
+        [], [], hammingCodewords ++ List.replicate (65536 - 16) 0, []⟩ =
+    .cont ⟨0, 3, [.i32 idx, .i32 mask],
+      [.i32 (BitVec.ofNat 32 (hammingCodewords.getD idx.toNat 0).toNat),
+       .i32 mask], [], [],
+      hammingCodewords ++ List.replicate (65536 - 16) 0, []⟩ := rfl
+  have u3 : wasmStep e8pWasmMod
+      ⟨0, 3, [.i32 idx, .i32 mask],
+        [.i32 (BitVec.ofNat 32 (hammingCodewords.getD idx.toNat 0).toNat),
+         .i32 mask], [], [],
+        hammingCodewords ++ List.replicate (65536 - 16) 0, []⟩ =
+    .cont ⟨0, 4, [.i32 idx, .i32 mask],
+      [.i32 (BitVec.ofNat 32 (hammingCodewords.getD idx.toNat 0).toNat^^^
+        mask)], [], [],
+      hammingCodewords ++ List.replicate (65536 - 16) 0, []⟩ := rfl
+  have u4 : wasmStep e8pWasmMod
+      ⟨0, 4, [.i32 idx, .i32 mask],
+        [.i32 (BitVec.ofNat 32 (hammingCodewords.getD idx.toNat 0).toNat^^^
+          mask)], [], [],
+        hammingCodewords ++ List.replicate (65536 - 16) 0, []⟩ =
+    .done [.i32 (BitVec.ofNat 32 (hammingCodewords.getD idx.toNat 0).toNat^^^
+      mask)] := by
+    simp [wasmStep, funcSig, e8pWasmMod, popN, doReturn]
+  have hcall : evalWasmCall e8pWasmMod "e8pMask" [.i32 idx, .i32 mask] 20 =
+      evalWasmFuel e8pWasmMod 20
+        ⟨0, 0, [.i32 idx, .i32 mask], [], [], [],
+          hammingCodewords ++ List.replicate (65536 - 16) 0, []⟩ := by
+    unfold evalWasmCall
+    rw [hmem]
+    simp only [e8pWasmMod, funcSig, WVal.ty, WVal.zeroOf, List.find?,
+      List.map_cons, List.map_nil, List.getD_eq_getElem?_getD,
+      List.getElem?_cons_zero, Option.map_some, Option.getD_some,
+      List.append_nil,
+      (show ((("e8pMask" : String) == "e8pMask") = true) by decide),
+      (show (([.i32, .i32] : List WTy) = [.i32, .i32]) ↔ True from
+        ⟨fun _ => trivial, fun _ => rfl⟩), ite_true]
+  have hrun : evalWasmFuel e8pWasmMod 20
+        ⟨0, 0, [.i32 idx, .i32 mask], [], [], [],
+          hammingCodewords ++ List.replicate (65536 - 16) 0, []⟩ =
+      some ([.i32 (BitVec.ofNat 32
+        ((hammingCodewords.getD idx.toNat 0).toNat ^^^ mask.toNat))],
+        hammingCodewords ++ List.replicate (65536 - 16) 0) := by
+    simp only [evalWasmFuel, u0, u1, u2, u3, u4]
+    simp only [hx32]
+  rw [hcall, hrun]
+  rfl
+
+/-- Kernel equivalence for the E8P sign-mask kernel: core
+    and audit-Wasm agree on every in-range codeword index
+    and every mask, and the table segments match exactly. -/
+theorem e8p_kernel_equiv (idx mask : BitVec 32) (hidx : idx.toNat < 16) :
+    verifyProgTable e8pCoreProg e8pWasmMod = true ∧
+      verifyTableBytesAt 0 hammingCodewords e8pWasmMod = true ∧
+      (evalWasmCall e8pWasmMod "e8pMask" [.i32 idx, .i32 mask] 20).map
+          Prod.fst =
+        some [.i32 (BitVec.ofNat 32
+          ((hammingCodewords.getD idx.toNat 0).toNat ^^^ mask.toNat))] ∧
+      evalPure e8pCoreProg "e8pMask"
+          [.scalar (BitVec.ofNat 128 idx.toNat),
+           .scalar (BitVec.ofNat 128 mask.toNat)]
+          (withTable e8pCoreProg emptyMem) 20 =
+        some (.scalar (BitVec.ofNat 128
+          ((hammingCodewords.getD idx.toNat 0).toNat ^^^ mask.toNat))) :=
+  ⟨verify_e8p_exact.1, verify_e8p_exact.2, eval_e8pWasm idx mask hidx,
+    eval_e8pCore idx mask hidx⟩
+
+/-- Lattice tie-in: the byte loaded by the kernel at index
+    `k` is the `k`-th Hamming codeword, and even-weight
+    sign-mask decoding of it (the `Vec8` operation the byte
+    kernel feeds) lands in the scaled E8 lattice. -/
+theorem e8pMask_mem (k : Nat) (hk : k < 16) (mask : Nat)
+    (hm256 : mask < 256)
+    (hev : ((List.range 8).filter
+      (fun i => mask.testBit i)).length % 2 = 0) :
+    inE8Scaled (e8pDecodeVec (hammingCodewords.getD k 0) mask) :=
+  e8pDecodeVec_mem _ (getD_mem _ _ _ (by
+    have hlen16 : hammingCodewords.length = 16 := by decide
+    omega)) mask (List.mem_range.mpr hm256) hev
+
+/-! ## Byte-level modules: every kernel passes the audit decoder -/
+
+/-- Hand-assembled bytes of the clamp module at
+    `lo = -100`, `hi = 100`. -/
+def clampBytes : List UInt8 :=
+  [0, 97, 115, 109, 1, 0, 0, 0, 1, 6, 1, 96, 1, 127, 1, 127, 3, 2, 1, 0,
+   7, 9, 1, 5, 99, 108, 97, 109, 112, 0, 0, 10, 32, 1, 30, 1, 1, 127, 32, 0,
+   65, 156, 127, 65, 156, 127, 32, 0, 72, 27, 33, 1, 65, 228, 0, 32, 1,
+   65, 228, 0, 32, 1, 72, 27, 11]
+
+theorem decode_clampBytes :
+    decodeAuditWasm (ofBytesList clampBytes) =
+      some (clampWasmMod (BitVec.ofInt 32 (-100)) (BitVec.ofInt 32 100)) := by
+  decide
+
+/-- Hand-assembled bytes of the SDF module. -/
+def sdfBytes : List UInt8 :=
+  [0, 97, 115, 109, 1, 0, 0, 0, 1, 7, 1, 96, 2, 127, 127, 1, 127, 3, 2,
+   1, 0, 7, 7, 1, 3, 115, 100, 102, 0, 0, 10, 12, 1, 10, 0, 32, 0, 32, 1,
+   107, 65, 8, 117, 11]
+
+theorem decode_sdfBytes :
+    decodeAuditWasm (ofBytesList sdfBytes) = some sdfWasmMod := by
+  decide
+
+/-- Hand-assembled bytes of the table-lookup module. -/
+def lookupBytes : List UInt8 :=
+  [0, 97, 115, 109, 1, 0, 0, 0, 1, 6, 1, 96, 1, 127, 1, 127, 3, 2, 1, 0,
+   5, 3, 1, 0, 1, 7, 10, 1, 6, 108, 111, 111, 107, 117, 112, 0, 0, 10, 9,
+   1, 7, 0, 32, 0, 45, 0, 0, 11, 11, 22, 1, 0, 65, 0, 11, 16] ++
+    lookupTable
+
+theorem decode_lookupBytes :
+    decodeAuditWasm (ofBytesList lookupBytes) = some lookupWasmMod := by
+  decide
+
+/-- Hand-assembled bytes of the E8P module. -/
+def e8pBytes : List UInt8 :=
+  [0, 97, 115, 109, 1, 0, 0, 0, 1, 7, 1, 96, 2, 127, 127, 1, 127, 3, 2,
+   1, 0, 5, 3, 1, 0, 1, 7, 11, 1, 7, 101, 56, 112, 77, 97, 115, 107, 0, 0,
+   10, 12, 1, 10, 0, 32, 0, 45, 0, 0, 32, 1, 115, 11, 11, 22, 1, 0, 65, 0,
+   11, 16] ++
+    hammingCodewords
+
+theorem decode_e8pBytes :
+    decodeAuditWasm (ofBytesList e8pBytes) = some e8pWasmMod := by
+  decide
+
+/-! ## Relational goals stated through the semantics -/
+
+/-- `@reversible` through the compiled Wasm semantics:
+    applying the kernel twice (via `evalWasmCall` bind) is
+    the identity. -/
+theorem rev_wasm_twice (x : BitVec 32) :
+    ((evalWasmCall revWasmMod "rev" [.i32 x] 10).bind
+      (fun r => evalWasmCall revWasmMod "rev" r.1 10)).map Prod.fst =
+      some [.i32 x] := by
+  obtain ⟨r, hr, hr1⟩ := Option.map_eq_some_iff.mp (eval_revWasm x)
+  rw [hr]
+  simp only [Option.bind_some]
+  rw [hr1, eval_revWasm]
+  simp [BitVec.xor_assoc]
+
+/-- `@bounds_fn` through the compiled Wasm semantics. -/
+theorem clamp_bounds_wasm (lo hi x r : BitVec 32)
+    (h : WVal.s32 lo ≤ WVal.s32 hi)
+    (hr : (evalWasmCall (clampWasmMod lo hi) "clamp" [.i32 x] 20).map
+        Prod.fst = some [.i32 r]) :
+    WVal.s32 lo ≤ WVal.s32 r ∧ WVal.s32 r ≤ WVal.s32 hi := by
+  rw [eval_clampWasm] at hr
+  simp at hr
+  subst hr
+  exact clamp_bounds lo hi x h
+
+/-- `@bounds_fn` through the core semantics. -/
+theorem clamp_bounds_core (lo hi x r : BitVec 32)
+    (h : WVal.s32 lo ≤ WVal.s32 hi)
+    (hr : evalPure (clampCoreProg lo hi) "clamp"
+        [.scalar (BitVec.ofNat 128 x.toNat)] emptyMem 20 =
+      some (.scalar (BitVec.ofNat 128 r.toNat))) :
+    WVal.s32 lo ≤ WVal.s32 r ∧ WVal.s32 r ≤ WVal.s32 hi := by
+  rw [eval_clampCore] at hr
+  simp only [Option.some.injEq, Val.scalar.injEq] at hr
+  have hreq : (BitVec.ofNat 128 (clampVal lo hi x).toNat) =
+      BitVec.ofNat 128 r.toNat := hr
+  have : (BitVec.ofNat 128 (clampVal lo hi x).toNat).toNat =
+      (BitVec.ofNat 128 r.toNat).toNat := by rw [hreq]
+  rw [BitVec.toNat_ofNat, BitVec.toNat_ofNat,
+    Nat.mod_eq_of_lt (by
+      have hb := (clampVal lo hi x).isLt
+      have hle : (2 : Nat) ^ 32 ≤ 2 ^ 128 := by decide
+      omega),
+    Nat.mod_eq_of_lt (by
+      have hb := r.isLt
+      have hle : (2 : Nat) ^ 32 ≤ 2 ^ 128 := by decide
+      omega)] at this
+  have hrr : r = clampVal lo hi x := by
+    apply BitVec.eq_of_toNat_eq
+    rw [this]
+  subst hrr
+  exact clamp_bounds lo hi x h
+
 end WrelaSpec

@@ -8,12 +8,13 @@
   no start section, no tables/elements, at most one fixed
   linear memory, section order enforced, memory alignment
   immediates bounded by natural alignment. The permitted
-  instruction set is the 108 `AuditInstr` constructors below
+  instruction set is the 125 `AuditInstr` constructors below
   (structured control, locals/immutable globals, fixed-memory
-  load/store, i32/i64 integer ops minus div/rem, saturating
-  lane ops are expressed via scalar ops, and the confidently
-  encoded v128 subset: load/store/const/shuffle/splat/
-  extract/replace/bitwise). Every other opcode — including
+  load/store, i32/i64 integer ops minus div/rem, and the
+  confidently encoded v128 subset: load/store/const/shuffle/
+  swizzle/splat/extract/replace/bitwise plus lane arithmetic
+  (i8x16/i16x8 add/sub with saturating forms, i16x8 mul,
+  i32x4 add/sub/mul, i32x4 dot). Every other opcode — including
   all float (0x8B–0xA6, 0x43/0x44), div/rem, conversion,
   sign-extension, reference, SIMD-arithmetic beyond the
   table, and prefixed (0xFC/0xFD non-listed, 0xFE) opcodes —
@@ -75,12 +76,14 @@ def clzAux : Nat → Nat → Nat → Nat → Nat
 def clz (w : Nat) (n : Nat) : Nat := clzAux (w + 1) n 0 w
 
 /-- Count of trailing zero bits. -/
-def ctzAux : Nat → Nat → Nat → Nat
-  | 0, _, i => i
-  | fuel + 1, n, i =>
-      if n.testBit i then i else ctzAux fuel n (i + 1)
+def ctzAux : Nat → Nat → Nat → Nat → Nat
+  | 0, _, i, _ => i
+  | fuel + 1, n, i, w =>
+      if i ≥ w then i
+      else if n.testBit i then i
+      else ctzAux fuel n (i + 1) w
 
-def ctz (w : Nat) (n : Nat) : Nat := ctzAux (w + 1) n 0
+def ctz (w : Nat) (n : Nat) : Nat := ctzAux (w + 1) n 0 w
 
 /-- Population count over `w` bits. -/
 def popcnt (w : Nat) (n : Nat) : Nat :=
@@ -105,7 +108,7 @@ def writeLE (bs : List UInt8) (addr len n : Nat) : List UInt8 :=
 
 end WVal
 
-/-- The audited instruction set (108 constructors). Block types
+/-- The audited instruction set (125 constructors). Block types
     are stored resolved as (parameter types, result types).
     Memory instructions carry `(align, offset)`; semantics use
     the offset only (the decoder bounds the align). -/
@@ -171,6 +174,11 @@ inductive AuditInstr where
   | v128Shuffle (lanes : List UInt8)
   | v128Swizzle
   | v128And | v128Andnot | v128Or | v128Xor | v128Not | v128Bitselect
+  | v128Add8 | v128AddSat8s | v128AddSat8u
+  | v128Sub8 | v128SubSat8s | v128SubSat8u
+  | v128Add16 | v128AddSat16s | v128AddSat16u
+  | v128Sub16 | v128SubSat16s | v128SubSat16u | v128Mul16
+  | v128Add32 | v128Sub32 | v128Mul32 | v128Dot16
   deriving DecidableEq, Repr
 
 /-! ## LEB128 decoding (fuel-bounded) -/
@@ -252,24 +260,25 @@ def decodeValtyVec (bs : List UInt8) : Option (List WTy × List UInt8) :=
 
 /-! ## Instruction decoding -/
 
-/-- Parse a blocktype: shorthand valtype/empty, or a type index
-    resolved against the module's type section. -/
+/-- Parse a blocktype as a signed 33-bit LEB: `-64` is the
+    empty type, `-1`/`-2`/`-5` are the i32/i64/v128 result
+    shorthands, non-negative values are type indices, and
+    every other negative value (including the float valtype
+    encodings `-3`/`-4` and reference types) is rejected. -/
 def decodeBlocktype (types : List (List WTy × List WTy)) (bs : List UInt8) :
     Option ((List WTy × List WTy) × List UInt8) :=
-  match bs with
-  | [] => none
-  | b :: rest =>
-      if b.toNat = 0x40 then some (([], []), rest)
-      else if b.toNat = 0x7F then some (([], [.i32]), rest)
-      else if b.toNat = 0x7E then some (([], [.i64]), rest)
-      else if b.toNat = 0x7B then some (([], [.v128]), rest)
-      else
-        match uleb32 bs with
-        | some (idx, r) =>
-            match types[idx]? with
-            | some t => some (t, r)
-            | none => none
+  match decodeSleb 5 bs with
+  | some (v, r) =>
+      if v = -64 then some (([], []), r)
+      else if v = -1 then some (([], [.i32]), r)
+      else if v = -2 then some (([], [.i64]), r)
+      else if v = -5 then some (([], [.v128]), r)
+      else if 0 ≤ v ∧ v < 2^31 then
+        match types[v.toNat]? with
+        | some ty => some (ty, r)
         | none => none
+      else none
+  | none => none
 
 /-- Parse a memarg `(align, offset)`, bounding the alignment. -/
 def decodeMemarg (maxAlign : Nat) (bs : List UInt8) :
@@ -355,6 +364,23 @@ def decodeV128Instr (bs : List UInt8) : Option (AuditInstr × List UInt8) :=
       | 80 => some (.v128Or, r)
       | 81 => some (.v128Xor, r)
       | 82 => some (.v128Bitselect, r)
+      | 110 => some (.v128Add8, r)
+      | 111 => some (.v128AddSat8s, r)
+      | 112 => some (.v128AddSat8u, r)
+      | 113 => some (.v128Sub8, r)
+      | 114 => some (.v128SubSat8s, r)
+      | 115 => some (.v128SubSat8u, r)
+      | 142 => some (.v128Add16, r)
+      | 143 => some (.v128AddSat16s, r)
+      | 144 => some (.v128AddSat16u, r)
+      | 145 => some (.v128Sub16, r)
+      | 146 => some (.v128SubSat16s, r)
+      | 147 => some (.v128SubSat16u, r)
+      | 149 => some (.v128Mul16, r)
+      | 174 => some (.v128Add32, r)
+      | 175 => some (.v128Sub32, r)
+      | 177 => some (.v128Mul32, r)
+      | 186 => some (.v128Dot16, r)
       | _ => none
 
 /-- Decode a single instruction (any prefix byte). This is the
@@ -458,10 +484,16 @@ def decodeInstr1 (types : List (List WTy × List WTy)) (bs : List UInt8) :
                 | b' :: r' => if b'.toNat = 0 then some (.memorySize, r') else none
                 | [] => none
       | 0x41 => match decodeSleb 5 r with
-                | some (v, r') => some (.i32Const (BitVec.ofInt 32 v), r')
+                | some (v, r') =>
+                    if -(2^31 : Int) ≤ v ∧ v < 2^31 then
+                      some (.i32Const (BitVec.ofInt 32 v), r')
+                    else none
                 | none => none
       | 0x42 => match decodeSleb 10 r with
-                | some (v, r') => some (.i64Const (BitVec.ofInt 64 v), r')
+                | some (v, r') =>
+                    if -(2^63 : Int) ≤ v ∧ v < 2^63 then
+                      some (.i64Const (BitVec.ofInt 64 v), r')
+                    else none
                 | none => none
       | 0x45 => some (.i32Eqz, r)
       | 0x46 => some (.i32Eq, r)
@@ -1149,6 +1181,30 @@ def doStore (st : WState) (offset len : Nat) (val : Nat) :
       else .trap
   | _ => .trap
 
+/-- Unsigned lane `i` of width `w` in a v128 value. -/
+def laneU (w : Nat) (x : BitVec 128) (i : Nat) : Nat :=
+  (x.toNat / 2^(w * i)) % 2^w
+
+/-- Signed lane `i` of width `w` in a v128 value. -/
+def sLane (w : Nat) (x : BitVec 128) (i : Nat) : Int :=
+  if laneU w x i < 2^(w - 1) then (laneU w x i : Int)
+  else (laneU w x i : Int) - 2^w
+
+/-- Pack lane values (each already reduced mod `2^w`) into a
+    v128. -/
+def packLanes (w count : Nat) (f : Nat → Nat) : BitVec 128 :=
+  BitVec.ofNat 128
+    ((List.range count).foldl (fun acc i => acc + f i * 2^(w * i)) 0)
+
+/-- Lane-wise binary v128 operation helper. -/
+def v128BinLanes (st : WState) (w count : Nat)
+    (f : BitVec 128 → BitVec 128 → Nat → Nat) : WStepRes :=
+  match popN 2 st.stack with
+  | some ([.v128 a, .v128 b], rest) =>
+      .cont { st with stack := rest ++ [.v128 (packLanes w count (f a b))],
+                      pc := st.pc + 1 }
+  | _ => .trap
+
 /-- One small step of the audit machine. -/
 def wasmStep (mod : AuditModule) (st : WState) : WStepRes :=
   let body := mod.funcBodies.getD st.func []
@@ -1564,6 +1620,63 @@ def wasmStep (mod : AuditModule) (st : WState) : WStepRes :=
               .cont { st with stack := rest ++
                 [.v128 ((a &&& c) ||| (b &&& ~~~c))], pc := st.pc + 1 }
           | _ => .trap
+      | .v128Add8 =>
+          v128BinLanes st 8 16
+            (fun a b i => (laneU 8 a i + laneU 8 b i) % 256)
+      | .v128AddSat8s =>
+          v128BinLanes st 8 16 (fun a b i =>
+            ((max (-128 : Int) (min (127 : Int)
+              (sLane 8 a i + sLane 8 b i)) % 256).toNat))
+      | .v128AddSat8u =>
+          v128BinLanes st 8 16
+            (fun a b i => min 255 (laneU 8 a i + laneU 8 b i))
+      | .v128Sub8 =>
+          v128BinLanes st 8 16
+            (fun a b i => (laneU 8 a i + 256 - laneU 8 b i) % 256)
+      | .v128SubSat8s =>
+          v128BinLanes st 8 16 (fun a b i =>
+            ((max (-128 : Int) (min (127 : Int)
+              (sLane 8 a i - sLane 8 b i)) % 256).toNat))
+      | .v128SubSat8u =>
+          v128BinLanes st 8 16
+            (fun a b i => laneU 8 a i - laneU 8 b i)
+      | .v128Add16 =>
+          v128BinLanes st 16 8
+            (fun a b i => (laneU 16 a i + laneU 16 b i) % 65536)
+      | .v128AddSat16s =>
+          v128BinLanes st 16 8 (fun a b i =>
+            ((max (-32768 : Int) (min (32767 : Int)
+              (sLane 16 a i + sLane 16 b i)) % 65536).toNat))
+      | .v128AddSat16u =>
+          v128BinLanes st 16 8
+            (fun a b i => min 65535 (laneU 16 a i + laneU 16 b i))
+      | .v128Sub16 =>
+          v128BinLanes st 16 8
+            (fun a b i => (laneU 16 a i + 65536 - laneU 16 b i) % 65536)
+      | .v128SubSat16s =>
+          v128BinLanes st 16 8 (fun a b i =>
+            ((max (-32768 : Int) (min (32767 : Int)
+              (sLane 16 a i - sLane 16 b i)) % 65536).toNat))
+      | .v128SubSat16u =>
+          v128BinLanes st 16 8
+            (fun a b i => laneU 16 a i - laneU 16 b i)
+      | .v128Mul16 =>
+          v128BinLanes st 16 8
+            (fun a b i => (laneU 16 a i * laneU 16 b i) % 65536)
+      | .v128Add32 =>
+          v128BinLanes st 32 4
+            (fun a b i => (laneU 32 a i + laneU 32 b i) % 4294967296)
+      | .v128Sub32 =>
+          v128BinLanes st 32 4
+            (fun a b i => (laneU 32 a i + 4294967296 - laneU 32 b i) % 4294967296)
+      | .v128Mul32 =>
+          v128BinLanes st 32 4
+            (fun a b i => (laneU 32 a i * laneU 32 b i) % 4294967296)
+      | .v128Dot16 =>
+          v128BinLanes st 32 4 (fun a b j =>
+            (((sLane 16 a (2 * j) * sLane 16 b (2 * j) +
+              sLane 16 a (2 * j + 1) * sLane 16 b (2 * j + 1)) %
+              4294967296).toNat))
 
 
 /-- Fuel-bounded execution: `none` on trap or fuel exhaustion. -/
@@ -1719,5 +1832,49 @@ theorem decode_rejects_truncated :
     decodeAuditWasm (ofBytesList
       [0, 97, 115, 109, 1, 0, 0, 0, 1, 6, 1, 0x60]) = none := by
   decide
+
+
+/-! ### Regression tests for audit holes found in review -/
+
+theorem ctz32_zero : WVal.ctz 32 0 = 32 := by decide
+
+theorem ctz64_zero : WVal.ctz 64 0 = 64 := by decide
+
+theorem ctz32_one : WVal.ctz 32 1 = 0 := by decide
+
+theorem ctz32_eight : WVal.ctz 32 8 = 3 := by decide
+
+/-- f64 blocktype (`0x7C` = -4) must not leak through as a
+    type index even when many types are present. -/
+theorem decodeBlocktype_rejects_f64 :
+    decodeBlocktype (List.replicate 125 ([], [])) [0x7C] = none := by
+  decide
+
+/-- f32 blocktype (`0x7D` = -3) is rejected. -/
+theorem decodeBlocktype_rejects_f32 :
+    decodeBlocktype (List.replicate 125 ([], [])) [0x7D] = none := by
+  decide
+
+/-- funcref blocktype (`0x70` = -16) is rejected. -/
+theorem decodeBlocktype_rejects_funcref :
+    decodeBlocktype (List.replicate 125 ([], [])) [0x70] = none := by
+  decide
+
+/-- An over-wide i32.const encoding is rejected. -/
+theorem decode_rejects_i32const_range :
+    decodeInstr1 [] [0x41, 0x80, 0x80, 0x80, 0x80, 0x3F] = none := by
+  decide
+
+
+/-! ### v128 arithmetic decode tests -/
+
+theorem decode_v128_addSat8s :
+    decodeV128Instr [111] = some (.v128AddSat8s, []) := by decide
+
+theorem decode_v128_add16 :
+    decodeV128Instr [142, 1] = some (.v128Add16, []) := by decide
+
+theorem decode_v128_dot16 :
+    decodeV128Instr [186, 1] = some (.v128Dot16, []) := by decide
 
 end WrelaSpec
