@@ -12,7 +12,7 @@ Build: `cd spec && lake build`
 |---|---|
 | `WrelaSpec/Types.lean` | `Ty` (i8…i64, fix16=Q8.8, q15, q12, bam16, v128, struct/enum/slice/void), `Val`, saturating/fixed-point arithmetic on `BitVec`, frozen C-style ABI (`sizeOf`/`alignOf`/`offsetOf`), little-endian scalar encode/decode |
 | `WrelaSpec/Memory.lean` | 6 segments, 5 function kinds, 5×6 permission matrix, permission/bounds/aliasing-checked load/store, FNV-1a-64 `stateHash` |
-Modules marked *(planned)* arrive in Phases 6–8. Phases 1–5 are present.
+Modules marked *(planned)* arrive in Phases 7–8. Phases 1–6 are present.
 
 | `WrelaSpec/CoreAST.lean` | Desugared core IR (no optimization attributes) |
 | `WrelaSpec/Eval.lean` | Fuel-bounded operational semantics, v128 lane ops, `CovMask` |
@@ -20,7 +20,7 @@ Modules marked *(planned)* arrive in Phases 6–8. Phases 1–5 are present.
 | `WrelaSpec/SurfaceAST.lean`, `Lex.lean`, `Parse.lean`, `Desugar.lean`, `Render.lean` | Surface grammar, maximal-munch lexer, Pratt parser, desugarer, hostile unparser + round-trip proofs |
 | `WrelaSpec/Theorems.lean` | Determinism, segment non-interference, type/bounds safety |
 | `WrelaSpec/Gen.lean` | Verified program generator (soundness/completeness), edge-biased buffers, rejection oracle |
-| `WrelaSpec/Contracts.lean` *(planned)* | `@reversible`/`@bounds_fn` laws, E8/Hamming/Morton/SDF kernel proofs |
+| `WrelaSpec/Contracts.lean` | `@reversible`/`@bounds_fn` laws, E8/Hamming/Morton/SDF kernel proofs |
 | `WrelaSpec/WasmAudit.lean`, `Validate.lean` *(planned)* | Audited-Wasm decoder/semantics; `bv_decide` translation validation |
 | `WrelaSpec/Cli.lean` *(planned)* | `wrela-oracle` native executable (`gen`/`eval`/`parse-check`/`verify`/`worker`) |
 
@@ -174,3 +174,34 @@ Phase 5 notes:
 - The rejection oracle is the pipeline `lex → parse → desugar →
   elaborateComptime`; failure at any stage is a mandatory reject
   (`oracle_rejects_of_*`, `oracle_rejects_sound`).
+
+Phase 6 notes:
+
+- Contracts: `Reversible` (xor involution, wrapping add/sub) and
+  `BoundsFn` (clamp) are proved for concrete witnesses.
+  `DiffBound`/`AdjointPair` are stated as predicates only
+  (kept outside the core kernel subset, per plan).
+- E8 snap (`snap` on scaled integer 8-vectors) rounds to the
+  nearer coset with a cheapest ±2 parity fix;
+  `snap_mem` proves the result is always a scaled E8 point and
+  `snap_optimal` proves it minimizes squared distance over the
+  whole lattice. `cosetMargin_eq_zero_iff` characterizes the
+  cliff edge, and `snap2_mono` proves residual refinement never
+  increases quantization error.
+- Hamming/E8P: the 16 codewords are pairwise at distance ≥ 4
+  (`hamming_codewords_min_dist`, in `Gen.lean`), each gives a
+  scaled E8 point, and even-weight sign-mask decoding stays in
+  the lattice (`e8pDecodeVec_mem`).
+- Morton encode/decode over 21-bit coordinates is proved by
+  `bv_decide` (`morton_decode_encode_of_lt`).
+- SDF: `sdf_step_safe` (and fix16/q15/bam16 scaled instances)
+  prove sphere-tracing steps bounded by a conservative estimate
+  never overshoot. The i16x8 snap (`snapBv_spec`) is
+  overflow-free for inputs bounded by 32764.
+- Morton (via `bv_decide`, the plan-mandated tactic): in this
+  toolchain, nontrivial `bv_decide` proofs carry generated
+  `_native.bv_decide.ax_*` certificate axioms (checked by
+  `#print axioms` on `morton_decode_encode`). This is disclosed
+  rather than hidden; every other Phase 6 theorem depends only
+  on `propext`/`Classical.choice`/`Quot.sound`. Phase 7's
+  translation validation inherits the same caveat.

@@ -10,3 +10,4 @@ import WrelaSpec.Parse
 import WrelaSpec.Desugar
 import WrelaSpec.Render
 import WrelaSpec.Gen
+import WrelaSpec.Contracts
