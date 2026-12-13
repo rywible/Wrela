@@ -1,0 +1,913 @@
+//! Core execution engine for `wrela test` (multi-core application DST seed
+//! spray, `@eval` non-interference verification, Wasmtime snapshot + `@reversible`
+//! rewind replay) and `wrela bench` (deterministic fuel, throughput, and state
+//! snapshot/restore latency).
+//!
+//! Strictly syntax-blind on `.Wrela` source: all compilation happens inside Lean
+//! (`wrela-oracle`), and test / eval / inverse entry points are discovered from
+//! the compiled `.wasm` module's export table.
+
+use rayon::prelude::*;
+use serde::Serialize;
+use std::collections::BTreeSet;
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Instant;
+use wrela_host::{
+    fnv1a_64, HostConfig, HostError, StateSnapshot, WrelaHost, WrelaModule, INPUT_SIZE,
+    STATE_SIZE,
+};
+use wrela_tune::{OracleClient, OracleError};
+
+#[derive(Debug)]
+pub enum CliError {
+    Oracle(OracleError),
+    Host(HostError),
+    Io(String),
+    ToolNotFound(String),
+    NoTestExports,
+    NoBenchmarkExport,
+    InvalidArg(String),
+}
+
+impl fmt::Display for CliError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Oracle(e) => write!(f, "oracle error: {e}"),
+            Self::Host(e) => write!(f, "wrela-host error: {e}"),
+            Self::Io(e) => write!(f, "I/O error: {e}"),
+            Self::ToolNotFound(e) => write!(f, "tool binary not found: {e}"),
+            Self::NoTestExports => write!(f, "no exported `test_*` functions found in module"),
+            Self::NoBenchmarkExport => write!(f, "no callable exported function found in module"),
+            Self::InvalidArg(e) => write!(f, "invalid argument: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for CliError {}
+
+impl From<OracleError> for CliError {
+    fn from(e: OracleError) -> Self {
+        Self::Oracle(e)
+    }
+}
+
+impl From<HostError> for CliError {
+    fn from(e: HostError) -> Self {
+        Self::Host(e)
+    }
+}
+
+/// Fixed-layout `DstReport` decoded from `output[0..16]` (little-endian `i32`s),
+/// matching `cartridges/std/dst.Wrela`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct DstReport {
+    pub fail_code: i32,
+    pub tick: i32,
+    pub actual: i32,
+    pub expected: i32,
+}
+
+impl DstReport {
+    pub fn decode_from_output(output: &[u8]) -> Self {
+        let rd = |off: usize| -> i32 {
+            let mut b = [0u8; 4];
+            if off + 4 <= output.len() {
+                b.copy_from_slice(&output[off..off + 4]);
+            }
+            i32::from_le_bytes(b)
+        };
+        Self {
+            fail_code: rd(0),
+            tick: rd(4),
+            actual: rd(8),
+            expected: rd(12),
+        }
+    }
+}
+
+#[inline]
+fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = x;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// Populate deterministic 1024-byte `input` buffer for `(seed, tick)`:
+/// - `input[0..8]`   = `seed` (little-endian `u64`)
+/// - `input[8..12]`  = `tick` (little-endian `u32`)
+/// - `input[12..16]` = mixed seed^tick word
+/// - `input[16..1024]` = deterministic SplitMix64 byte stream seeded by `(seed, tick)`
+pub fn fill_seed_input(buf: &mut [u8; INPUT_SIZE], seed: u64, tick: u32) {
+    buf[0..8].copy_from_slice(&seed.to_le_bytes());
+    buf[8..12].copy_from_slice(&tick.to_le_bytes());
+    let head_mix = ((seed as u32) ^ tick.wrapping_mul(0x9E37_79B9)).to_le_bytes();
+    buf[12..16].copy_from_slice(&head_mix);
+    let mut st = seed ^ ((tick as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9));
+    let mut off = 16;
+    while off + 8 <= INPUT_SIZE {
+        st = splitmix64(st);
+        buf[off..off + 8].copy_from_slice(&st.to_le_bytes());
+        off += 8;
+    }
+}
+
+pub fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0xf) as usize] as char);
+    }
+    out
+}
+
+/// Discover `wrela-dst` binary in standard workspace paths.
+pub fn discover_wrela_dst(explicit: Option<&Path>) -> Result<PathBuf, CliError> {
+    if let Some(p) = explicit {
+        if p.is_file() {
+            return Ok(p.to_path_buf());
+        }
+        return Err(CliError::ToolNotFound(p.display().to_string()));
+    }
+    if let Ok(env_p) = std::env::var("WRELA_DST") {
+        let p = PathBuf::from(&env_p);
+        if p.is_file() {
+            return Ok(p);
+        }
+    }
+    let candidates = [
+        PathBuf::from("spec/.lake/build/bin/wrela-dst"),
+        PathBuf::from("../spec/.lake/build/bin/wrela-dst"),
+        PathBuf::from("../../spec/.lake/build/bin/wrela-dst"),
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../spec/.lake/build/bin/wrela-dst"),
+    ];
+    for c in candidates {
+        if c.is_file() {
+            return Ok(c);
+        }
+    }
+    Err(CliError::ToolNotFound(
+        "wrela-dst (run `cd spec && lake build`)".to_string(),
+    ))
+}
+
+/// Discover `wrela-exec` binary in standard workspace paths.
+pub fn discover_wrela_exec(explicit: Option<&Path>) -> Result<PathBuf, CliError> {
+    if let Some(p) = explicit {
+        if p.is_file() {
+            return Ok(p.to_path_buf());
+        }
+        return Err(CliError::ToolNotFound(p.display().to_string()));
+    }
+    if let Ok(env_p) = std::env::var("WRELA_EXEC") {
+        let p = PathBuf::from(&env_p);
+        if p.is_file() {
+            return Ok(p);
+        }
+    }
+    let mut candidates = vec![
+        PathBuf::from("target/release/wrela-exec"),
+        PathBuf::from("target/debug/wrela-exec"),
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/release/wrela-exec"),
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/wrela-exec"),
+    ];
+    if let Ok(cur) = std::env::current_exe() {
+        if let Some(dir) = cur.parent() {
+            candidates.insert(0, dir.join("wrela-exec"));
+        }
+    }
+    for c in candidates {
+        if c.is_file() {
+            return Ok(c);
+        }
+    }
+    Err(CliError::ToolNotFound(
+        "wrela-exec (run `cargo build --offline -p wrela-exec`)".to_string(),
+    ))
+}
+
+/// Compile a `.Wrela` source file once via Lean's `wrela-oracle compile`.
+#[derive(Clone, Debug, Serialize)]
+pub struct BuildOutput {
+    pub mode: String,
+    pub wasm_bytes_len: usize,
+    pub state_table_hash: u64,
+    #[serde(skip)]
+    pub wasm_bytes: Vec<u8>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct BuildOptions {
+    pub trace: Option<String>,
+    pub trace_file: Option<PathBuf>,
+    pub target: Option<String>,
+    pub kernel: Option<String>,
+    pub hot_kernels: Vec<String>,
+    pub strict_prod: bool,
+}
+
+pub fn compile_via_oracle(
+    oracle: &OracleClient,
+    source_path: &Path,
+    opts: &BuildOptions,
+) -> Result<BuildOutput, CliError> {
+    let mut cmd = Command::new(oracle.bin_path());
+    cmd.arg("compile").arg("--source").arg(source_path);
+    if let Some(ref tr) = opts.trace {
+        cmd.arg("--trace").arg(tr);
+    }
+    if let Some(ref tf) = opts.trace_file {
+        cmd.arg("--trace-file").arg(tf);
+    }
+    if let Some(ref tgt) = opts.target {
+        cmd.arg("--target").arg(tgt);
+    }
+    if let Some(ref kn) = opts.kernel {
+        cmd.arg("--kernel").arg(kn);
+    }
+    if !opts.hot_kernels.is_empty() {
+        cmd.arg("--hot-kernel").arg(opts.hot_kernels.join(","));
+    }
+    if opts.strict_prod {
+        cmd.arg("--strict-prod");
+    }
+    let out = cmd.output().map_err(|e| CliError::Io(e.to_string()))?;
+    if !out.status.success() {
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(CliError::Oracle(OracleError::CommandFailed(format!(
+            "wrela-oracle compile failed (exit {:?}): stdout={stdout} stderr={stderr}",
+            out.status.code()
+        ))));
+    }
+    let js: serde_json::Value = serde_json::from_slice(&out.stdout)
+        .map_err(|e| CliError::Oracle(OracleError::Json(e.to_string())))?;
+    let mode = js["mode"].as_str().unwrap_or("unknown").to_string();
+    let wasm_hex = js["wasmHex"]
+        .as_str()
+        .ok_or_else(|| CliError::Oracle(OracleError::Json("missing wasmHex".to_string())))?;
+    let wasm_bytes = wrela_tune::oracle::hex_decode(wasm_hex)
+        .map_err(|e| CliError::Oracle(OracleError::Json(e)))?;
+    let hash = fnv1a_64(&wasm_bytes);
+    Ok(BuildOutput {
+        mode,
+        wasm_bytes_len: wasm_bytes.len(),
+        state_table_hash: hash,
+        wasm_bytes,
+    })
+}
+
+/// Discovered entry points from a compiled `.wasm` module's export table.
+#[derive(Clone, Debug, Serialize)]
+pub struct DiscoveredExports {
+    pub test_fns: Vec<String>,
+    pub eval_fns: Vec<String>,
+    pub reversible_pairs: Vec<(String, String)>,
+}
+
+pub fn discover_exports(module: &WrelaModule) -> DiscoveredExports {
+    let all = module.exported_functions();
+    let all_set: BTreeSet<&str> = all.iter().map(|s| s.as_str()).collect();
+    let mut test_fns = Vec::new();
+    let mut eval_fns = Vec::new();
+    let mut reversible_pairs = Vec::new();
+
+    for name in &all {
+        if name.starts_with("test_") && !name.ends_with("_inv") {
+            test_fns.push(name.clone());
+            let inv_name = format!("{name}_inv");
+            if all_set.contains(inv_name.as_str()) {
+                reversible_pairs.push((name.clone(), inv_name));
+            }
+        } else if name.starts_with("eval_") {
+            eval_fns.push(name.clone());
+        }
+    }
+
+    DiscoveredExports {
+        test_fns,
+        eval_fns,
+        reversible_pairs,
+    }
+}
+
+/// Failure record produced by `wrela test`.
+#[derive(Clone, Debug, Serialize)]
+pub struct TestFailure {
+    pub test_fn: String,
+    pub seed: u64,
+    pub tick: u32,
+    pub kind: String,
+    pub detail: String,
+    pub report: Option<DstReport>,
+}
+
+/// Options for `wrela test` seed spray.
+#[derive(Clone, Debug)]
+pub struct TestSprayOptions {
+    pub seeds: u64,
+    pub seed_start: u64,
+    pub ticks: u32,
+    pub threads: usize,
+    pub fuel_limit: u64,
+    pub filter_fn: Option<String>,
+}
+
+impl Default for TestSprayOptions {
+    fn default() -> Self {
+        let cpus = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
+        Self {
+            seeds: 1_000,
+            seed_start: 0,
+            ticks: 4,
+            threads: cpus,
+            fuel_limit: 5_000_000,
+            filter_fn: None,
+        }
+    }
+}
+
+/// Summary report from `wrela test` multi-core seed spray.
+#[derive(Clone, Debug, Serialize)]
+pub struct TestSprayReport {
+    pub ok: bool,
+    pub compile_mode: String,
+    pub wasm_bytes: usize,
+    pub threads: usize,
+    pub seeds: u64,
+    pub ticks_per_seed: u32,
+    pub discovered: DiscoveredExports,
+    pub total_runs: u64,
+    pub total_ticks_executed: u64,
+    pub total_fuel: u64,
+    pub eval_probes_executed: u64,
+    pub eval_state_hash_mutations: u64,
+    pub elapsed_ms: f64,
+    pub seeds_per_sec: f64,
+    pub failures: Vec<TestFailure>,
+}
+
+/// Execute multi-core application DST seed spray across all physical CPU cores
+/// using `rayon` + pooled `wrela-host` instances.
+pub fn run_test_spray(
+    wasm_bytes: &[u8],
+    compile_mode: &str,
+    opts: &TestSprayOptions,
+) -> Result<TestSprayReport, CliError> {
+    let threads = opts.threads.max(1);
+    let host = WrelaHost::new(HostConfig {
+        max_instances: (threads as u32).saturating_add(4),
+        ..HostConfig::default()
+    })?;
+    let module = host.compile(wasm_bytes)?;
+    let discovered = discover_exports(&module);
+    let active_tests: Vec<String> = match &opts.filter_fn {
+        Some(f) => discovered
+            .test_fns
+            .iter()
+            .filter(|n| *n == f)
+            .cloned()
+            .collect(),
+        None => discovered.test_fns.clone(),
+    };
+    if active_tests.is_empty() {
+        return Err(CliError::NoTestExports);
+    }
+
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .build()
+        .map_err(|e| CliError::Io(e.to_string()))?;
+
+    let t0 = Instant::now();
+    let eval_fns = &discovered.eval_fns;
+    let ticks = opts.ticks.max(1);
+    let fuel_limit = opts.fuel_limit;
+    let seed_start = opts.seed_start;
+    let total_seeds = opts.seeds;
+
+    // Partition seed range evenly across worker threads so each worker allocates
+    // exactly ONE pooled `WrelaInstance` and reuses it across thousands of seeds.
+    let chunk_size = total_seeds.div_ceil(threads as u64).max(1);
+    let chunks: Vec<(u64, u64)> = (0..threads as u64)
+        .filter_map(|wid| {
+            let lo = seed_start.saturating_add(wid.saturating_mul(chunk_size));
+            let end = seed_start.saturating_add(total_seeds);
+            if lo >= end {
+                None
+            } else {
+                Some((lo, lo.saturating_add(chunk_size).min(end)))
+            }
+        })
+        .collect();
+
+    struct WorkerAcc {
+        runs: u64,
+        ticks_exec: u64,
+        fuel: u64,
+        eval_probes: u64,
+        eval_mutations: u64,
+        failures: Vec<TestFailure>,
+    }
+
+    let worker_results: Result<Vec<WorkerAcc>, CliError> = pool.install(|| {
+        chunks
+            .into_par_iter()
+            .map(|(lo, hi)| -> Result<WorkerAcc, CliError> {
+                let mut inst = module.instantiate()?;
+                let zero_state = [0u8; STATE_SIZE];
+                let mut inp = [0u8; INPUT_SIZE];
+                let mut acc = WorkerAcc {
+                    runs: 0,
+                    ticks_exec: 0,
+                    fuel: 0,
+                    eval_probes: 0,
+                    eval_mutations: 0,
+                    failures: Vec::new(),
+                };
+
+                for seed in lo..hi {
+                    for test_fn in &active_tests {
+                        acc.runs += 1;
+                        inst.state_mut().copy_from_slice(&zero_state);
+                        inst.output_mut().fill(0);
+                        inst.eval_seg_mut().fill(0);
+                        inst.scratch_mut().fill(0);
+
+                        for tick in 0..ticks {
+                            fill_seed_input(&mut inp, seed, tick);
+                            inst.input_mut().copy_from_slice(&inp);
+                            inst.output_mut().fill(0);
+                            inst.scratch_mut().fill(0);
+
+                            match inst.call_zero_args(test_fn, fuel_limit) {
+                                Ok(res) => {
+                                    acc.ticks_exec += 1;
+                                    acc.fuel = acc.fuel.saturating_add(res.fuel_used);
+                                    let report = DstReport::decode_from_output(inst.output());
+                                    if report.fail_code != 0 {
+                                        if acc.failures.len() < 16 {
+                                            acc.failures.push(TestFailure {
+                                                test_fn: test_fn.clone(),
+                                                seed,
+                                                tick,
+                                                kind: "dst_report_fail".to_string(),
+                                                detail: format!(
+                                                    "fail_code={} actual={} expected={}",
+                                                    report.fail_code,
+                                                    report.actual,
+                                                    report.expected
+                                                ),
+                                                report: Some(report),
+                                            });
+                                        }
+                                        break;
+                                    }
+
+                                    // Verify EVERY `@eval` probe leaves `state` & `state_hash()` 100% untouched.
+                                    for ev_fn in eval_fns {
+                                        let h_before = inst.state_hash();
+                                        let snap_before = inst.snapshot_state();
+                                        match inst.call_zero_args(ev_fn, fuel_limit) {
+                                            Ok(ev_res) => {
+                                                acc.eval_probes += 1;
+                                                acc.fuel = acc.fuel.saturating_add(ev_res.fuel_used);
+                                                let h_after = inst.state_hash();
+                                                let snap_after = inst.snapshot_state();
+                                                if h_before != h_after || snap_before != snap_after {
+                                                    acc.eval_mutations += 1;
+                                                    if acc.failures.len() < 16 {
+                                                        acc.failures.push(TestFailure {
+                                                            test_fn: ev_fn.clone(),
+                                                            seed,
+                                                            tick,
+                                                            kind: "eval_mutated_state".to_string(),
+                                                            detail: format!(
+                                                                "state_hash 0x{h_before:016x} -> 0x{h_after:016x}"
+                                                            ),
+                                                            report: None,
+                                                        });
+                                                    }
+                                                }
+                                            }
+                                            Err(err) => {
+                                                if acc.failures.len() < 16 {
+                                                    acc.failures.push(TestFailure {
+                                                        test_fn: ev_fn.clone(),
+                                                        seed,
+                                                        tick,
+                                                        kind: "eval_trap".to_string(),
+                                                        detail: err.to_string(),
+                                                        report: None,
+                                                    });
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                Err(err) => {
+                                    if acc.failures.len() < 16 {
+                                        acc.failures.push(TestFailure {
+                                            test_fn: test_fn.clone(),
+                                            seed,
+                                            tick,
+                                            kind: "wasm_trap".to_string(),
+                                            detail: err.to_string(),
+                                            report: None,
+                                        });
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(acc)
+            })
+            .collect()
+    });
+
+    let elapsed = t0.elapsed();
+    let elapsed_ms = elapsed.as_secs_f64() * 1_000.0;
+    let mut total_runs = 0u64;
+    let mut total_ticks_executed = 0u64;
+    let mut total_fuel = 0u64;
+    let mut eval_probes_executed = 0u64;
+    let mut eval_state_hash_mutations = 0u64;
+    let mut failures = Vec::new();
+    for w in worker_results? {
+        total_runs += w.runs;
+        total_ticks_executed += w.ticks_exec;
+        total_fuel += w.fuel;
+        eval_probes_executed += w.eval_probes;
+        eval_state_hash_mutations += w.eval_mutations;
+        failures.extend(w.failures);
+    }
+    failures.sort_by(|a, b| {
+        a.seed
+            .cmp(&b.seed)
+            .then_with(|| a.test_fn.cmp(&b.test_fn))
+            .then_with(|| a.tick.cmp(&b.tick))
+    });
+
+    let seeds_per_sec = if elapsed.as_secs_f64() > 0.0 {
+        total_seeds as f64 / elapsed.as_secs_f64()
+    } else {
+        0.0
+    };
+
+    Ok(TestSprayReport {
+        ok: failures.is_empty() && eval_state_hash_mutations == 0,
+        compile_mode: compile_mode.to_string(),
+        wasm_bytes: wasm_bytes.len(),
+        threads,
+        seeds: total_seeds,
+        ticks_per_seed: ticks,
+        discovered,
+        total_runs,
+        total_ticks_executed,
+        total_fuel,
+        eval_probes_executed,
+        eval_state_hash_mutations,
+        elapsed_ms,
+        seeds_per_sec,
+        failures,
+    })
+}
+
+/// Replay dump & rewind verification record for one `test_*` entry point.
+#[derive(Clone, Debug, Serialize)]
+pub struct ReplayTestResult {
+    pub test_fn: String,
+    pub seed: u64,
+    pub dump_tick: u32,
+    pub rewind_to: u32,
+    pub state_hash_at_dump: String,
+    pub fuel_at_dump: u64,
+    pub report_at_dump: DstReport,
+    pub state_head_hex: String,
+    pub output_head_hex: String,
+    pub eval_probes_checked: u64,
+    pub eval_state_hash_mutations: u64,
+    pub snapshot_rewind_verified: bool,
+    pub reversible_inv_fn: Option<String>,
+    pub reversible_rewind_verified: Option<bool>,
+    pub reversible_rewound_hash: Option<String>,
+    pub snapshot_hash_at_rewind: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ReplayReport {
+    pub ok: bool,
+    pub compile_mode: String,
+    pub seed: u64,
+    pub dump_tick: u32,
+    pub rewind_to: u32,
+    pub results: Vec<ReplayTestResult>,
+}
+
+/// Deterministic `--replay <seed> --dump-tick <T> [--rewind-to <R>]` using
+/// Wasmtime `StateSnapshot` and `@reversible` `*_inv` rewind verification.
+pub fn run_test_replay(
+    wasm_bytes: &[u8],
+    compile_mode: &str,
+    seed: u64,
+    dump_tick: u32,
+    rewind_to: u32,
+    fuel_limit: u64,
+    filter_fn: Option<&str>,
+) -> Result<ReplayReport, CliError> {
+    if rewind_to > dump_tick {
+        return Err(CliError::InvalidArg(format!(
+            "--rewind-to ({rewind_to}) must be <= --dump-tick ({dump_tick})"
+        )));
+    }
+    let host = WrelaHost::new_default()?;
+    let module = host.compile(wasm_bytes)?;
+    let discovered = discover_exports(&module);
+    let active_tests: Vec<String> = match filter_fn {
+        Some(f) => discovered
+            .test_fns
+            .iter()
+            .filter(|n| n.as_str() == f)
+            .cloned()
+            .collect(),
+        None => discovered.test_fns.clone(),
+    };
+    if active_tests.is_empty() {
+        return Err(CliError::NoTestExports);
+    }
+
+    let mut inst = module.instantiate()?;
+    let mut results = Vec::with_capacity(active_tests.len());
+    let mut all_ok = true;
+
+    for test_fn in &active_tests {
+        inst.state_mut().fill(0);
+        inst.output_mut().fill(0);
+        inst.eval_seg_mut().fill(0);
+        inst.scratch_mut().fill(0);
+
+        let mut snapshots: Vec<StateSnapshot> = Vec::with_capacity((dump_tick + 2) as usize);
+        snapshots.push(inst.snapshot_state()); // state before tick 0
+
+        let mut inp = [0u8; INPUT_SIZE];
+        let mut dump_fuel = 0u64;
+        let mut dump_report = DstReport {
+            fail_code: 0,
+            tick: 0,
+            actual: 0,
+            expected: 0,
+        };
+        let mut dump_state_head = String::new();
+        let mut dump_output_head = String::new();
+        let mut eval_checked = 0u64;
+        let mut eval_mutations = 0u64;
+
+        for tick in 0..=dump_tick {
+            fill_seed_input(&mut inp, seed, tick);
+            inst.input_mut().copy_from_slice(&inp);
+            inst.output_mut().fill(0);
+            inst.scratch_mut().fill(0);
+
+            let res = inst.call_zero_args(test_fn, fuel_limit)?;
+            let rep = DstReport::decode_from_output(inst.output());
+            if rep.fail_code != 0 {
+                all_ok = false;
+            }
+            for ev_fn in &discovered.eval_fns {
+                let h0 = inst.state_hash();
+                let s0 = inst.snapshot_state();
+                let _ = inst.call_zero_args(ev_fn, fuel_limit)?;
+                eval_checked += 1;
+                if inst.state_hash() != h0 || inst.snapshot_state() != s0 {
+                    eval_mutations += 1;
+                    all_ok = false;
+                }
+            }
+            snapshots.push(inst.snapshot_state()); // state after `tick`
+            if tick == dump_tick {
+                dump_fuel = res.fuel_used;
+                dump_report = rep;
+                dump_state_head = hex_encode(&inst.state()[..32]);
+                dump_output_head = hex_encode(&inst.output()[..32]);
+            }
+        }
+
+        let post_dump_snap = *snapshots.last().unwrap();
+        let target_snap = snapshots[rewind_to as usize];
+
+        // 1. `@reversible` inverse rewind verification (if `<test_fn>_inv` exists)
+        let inv_fn = discovered
+            .reversible_pairs
+            .iter()
+            .find(|(fwd, _)| fwd == test_fn)
+            .map(|(_, inv)| inv.clone());
+        let (rev_verified, rev_hash) = if let Some(ref inv) = inv_fn {
+            // Rewind from post-`dump_tick` back to pre-`rewind_to` by invoking `inv`
+            // on ticks `dump_tick, dump_tick - 1, ..., rewind_to` in reverse order.
+            for tick in (rewind_to..=dump_tick).rev() {
+                fill_seed_input(&mut inp, seed, tick);
+                inst.input_mut().copy_from_slice(&inp);
+                inst.output_mut().fill(0);
+                inst.scratch_mut().fill(0);
+                let _ = inst.call_zero_args(inv, fuel_limit)?;
+            }
+            let rewound = inst.snapshot_state();
+            let ok = rewound == target_snap && rewound.state_hash() == target_snap.state_hash();
+            if !ok {
+                all_ok = false;
+            }
+            (Some(ok), Some(format!("0x{:016x}", rewound.state_hash())))
+        } else {
+            (None, None)
+        };
+
+        // 2. Wasmtime `StateSnapshot` restore + deterministic forward re-execution check
+        inst.restore_state(&target_snap);
+        for tick in rewind_to..=dump_tick {
+            fill_seed_input(&mut inp, seed, tick);
+            inst.input_mut().copy_from_slice(&inp);
+            inst.output_mut().fill(0);
+            inst.scratch_mut().fill(0);
+            let _ = inst.call_zero_args(test_fn, fuel_limit)?;
+        }
+        let replayed_snap = inst.snapshot_state();
+        let snap_ok = replayed_snap == post_dump_snap;
+        if !snap_ok {
+            all_ok = false;
+        }
+
+        results.push(ReplayTestResult {
+            test_fn: test_fn.clone(),
+            seed,
+            dump_tick,
+            rewind_to,
+            state_hash_at_dump: format!("0x{:016x}", post_dump_snap.state_hash()),
+            fuel_at_dump: dump_fuel,
+            report_at_dump: dump_report,
+            state_head_hex: dump_state_head,
+            output_head_hex: dump_output_head,
+            eval_probes_checked: eval_checked,
+            eval_state_hash_mutations: eval_mutations,
+            snapshot_rewind_verified: snap_ok,
+            reversible_inv_fn: inv_fn,
+            reversible_rewind_verified: rev_verified,
+            reversible_rewound_hash: rev_hash,
+            snapshot_hash_at_rewind: format!("0x{:016x}", target_snap.state_hash()),
+        });
+    }
+
+    Ok(ReplayReport {
+        ok: all_ok,
+        compile_mode: compile_mode.to_string(),
+        seed,
+        dump_tick,
+        rewind_to,
+        results,
+    })
+}
+
+/// Deterministic benchmark report for `wrela bench`.
+#[derive(Clone, Debug, Serialize)]
+pub struct BenchReport {
+    pub ok: bool,
+    pub compile_mode: String,
+    pub wasm_bytes: usize,
+    pub fn_name: String,
+    pub iterations: u32,
+    pub fuel_per_call: u64,
+    pub total_fuel: u64,
+    pub elapsed_ns: u64,
+    pub ns_per_call: f64,
+    pub calls_per_sec: f64,
+    pub state_clone_iters: u32,
+    pub state_clone_ns_per_op: f64,
+    pub state_restore_ns_per_op: f64,
+    pub final_state_hash: String,
+}
+
+pub fn run_bench(
+    wasm_bytes: &[u8],
+    compile_mode: &str,
+    explicit_fn: Option<&str>,
+    iters: u32,
+    warmup: u32,
+    clone_iters: u32,
+    fuel_limit: u64,
+) -> Result<BenchReport, CliError> {
+    let host = WrelaHost::new_default()?;
+    let module = host.compile(wasm_bytes)?;
+    let exports = module.exported_functions();
+    let fn_name = match explicit_fn {
+        Some(f) => f.to_string(),
+        None => exports
+            .first()
+            .cloned()
+            .ok_or(CliError::NoBenchmarkExport)?,
+    };
+
+    let mut inst = module.instantiate()?;
+    let mut inp = [0u8; INPUT_SIZE];
+    fill_seed_input(&mut inp, 0x1234_5678, 0);
+    inst.load_buffers(&[0u8; STATE_SIZE], &inp)?;
+
+    // Measure exact 1-call deterministic fuel
+    let first = inst.call_zero_args(&fn_name, fuel_limit)?;
+    let fuel_per_call = first.fuel_used;
+
+    // Warmup
+    if warmup > 0 {
+        let _ = inst.bench_zero_args(&fn_name, fuel_limit, warmup)?;
+    }
+
+    // Reset state & time `iters` calls
+    inst.load_buffers(&[0u8; STATE_SIZE], &inp)?;
+    let iters = iters.max(1);
+    let (elapsed_ns, total_fuel) = inst.bench_zero_args(&fn_name, fuel_limit, iters)?;
+    let final_hash = inst.state_hash();
+
+    // Measure `state` buffer snapshot/clone and restore latency
+    let c_iters = clone_iters.max(1);
+    let t_clone = Instant::now();
+    let mut last_snap = StateSnapshot::zeroed();
+    for _ in 0..c_iters {
+        last_snap = inst.snapshot_state();
+        std::hint::black_box(&last_snap);
+    }
+    let clone_ns = t_clone.elapsed().as_nanos() as f64 / f64::from(c_iters);
+
+    let t_rest = Instant::now();
+    for _ in 0..c_iters {
+        inst.restore_state(&last_snap);
+    }
+    let restore_ns = t_rest.elapsed().as_nanos() as f64 / f64::from(c_iters);
+
+    let ns_per_call = elapsed_ns as f64 / f64::from(iters);
+    let calls_per_sec = if elapsed_ns > 0 {
+        (f64::from(iters) * 1_000_000_000.0) / elapsed_ns as f64
+    } else {
+        0.0
+    };
+
+    Ok(BenchReport {
+        ok: true,
+        compile_mode: compile_mode.to_string(),
+        wasm_bytes: wasm_bytes.len(),
+        fn_name,
+        iterations: iters,
+        fuel_per_call,
+        total_fuel,
+        elapsed_ns,
+        ns_per_call,
+        calls_per_sec,
+        state_clone_iters: c_iters,
+        state_clone_ns_per_op: clone_ns,
+        state_restore_ns_per_op: restore_ns,
+        final_state_hash: format!("0x{final_hash:016x}"),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dst_report_decode_matches_little_endian_abi() {
+        let mut out = [0u8; 32];
+        out[0..4].copy_from_slice(&42i32.to_le_bytes());
+        out[4..8].copy_from_slice(&7i32.to_le_bytes());
+        out[8..12].copy_from_slice(&(-5i32).to_le_bytes());
+        out[12..16].copy_from_slice(&100i32.to_le_bytes());
+        let rep = DstReport::decode_from_output(&out);
+        assert_eq!(
+            rep,
+            DstReport {
+                fail_code: 42,
+                tick: 7,
+                actual: -5,
+                expected: 100,
+            }
+        );
+    }
+
+    #[test]
+    fn fill_seed_input_is_deterministic_and_distinct() {
+        let mut a = [0u8; INPUT_SIZE];
+        let mut b = [0u8; INPUT_SIZE];
+        let mut c = [0u8; INPUT_SIZE];
+        fill_seed_input(&mut a, 12345, 3);
+        fill_seed_input(&mut b, 12345, 3);
+        fill_seed_input(&mut c, 12345, 4);
+        assert_eq!(a, b);
+        assert_ne!(a, c);
+        assert_eq!(u64::from_le_bytes(a[0..8].try_into().unwrap()), 12345);
+        assert_eq!(u32::from_le_bytes(a[8..12].try_into().unwrap()), 3);
+    }
+}
