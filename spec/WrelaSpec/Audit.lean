@@ -179,3 +179,15 @@ import WrelaSpec
 #print axioms WrelaSpec.zdd_count_sound
 #print axioms WrelaSpec.zdd_weighted_sum_sound
 #print axioms WrelaSpec.phase11_anti_vacuity_witnesses
+
+-- Phase 12: Exact Symplectic Integrators, Verified Incremental Stencils, Yoneda Pass Fusion, Ramanujan Expanders & Pebble-Game Scheduling
+#print axioms WrelaSpec.symplectic_shearQ_bijective
+#print axioms WrelaSpec.symplectic_shearP_bijective
+#print axioms WrelaSpec.symplectic_leapfrog_iter_bijective
+#print axioms WrelaSpec.checkDirtyCovers_sound
+#print axioms WrelaSpec.incremental_dirty_stencil_sound
+#print axioms WrelaSpec.yoneda_pass_fusion_sound
+#print axioms WrelaSpec.ramanujan_spectral_gap_cert_sound
+#print axioms WrelaSpec.ramanujanC8Cert_valid
+#print axioms WrelaSpec.pebble_schedule_sound
+#print axioms WrelaSpec.phase12_anti_vacuity_witnesses

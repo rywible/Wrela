@@ -1,0 +1,186 @@
+// cartridges/bench/phase12_superopt_bench.Wrela
+// Phase 12 Frontier Proof-Carrying Superoptimization Benchmark (100% Audited Wasm SIMD128):
+// 1. Baked 128-byte ROM: 4-regular Ramanujan expander C_8(1,2) neighbor table (table[0..32]),
+//    nonlinear symplectic spring-force LUT (table[32..64]), Yoneda LUT4 swizzle table (table[64..80]),
+//    and certified Ramanujan header [n=8, d=4, boundSq=4, scale=6] (table[80..84]).
+// 2. Exact discrete symplectic Stormer-Verlet leapfrog integrator (exact @reversible bijection).
+// 3. Verified O(Delta) incremental dirty-cell 3-tap stencil update (verified bit-exact vs full frame).
+// 4. Sparse 4-regular Ramanujan C_8(1,2) expander mixing layer (verified ||Av||^2 <= 4||v||^2 on v _|_ 1).
+// 5. Yoneda-fused single-pass SIMD128 swizzle + 3-register rematerialized pebble DAG + magic_div_const.
+
+@init @bake_lut4 fn init() -> i32 {
+    bake_lut4(0, 1, 0, 2, 0, 6, 0, 7, 0, 2, 0, 3, 0, 7, 0, 0, 0, 3, 0, 4, 0, 0, 0, 1, 0, 4, 0, 5, 0, 1, 0, 2, 0, 5, 0, 6, 0, 2, 0, 3, 0, 6, 0, 7, 0, 3, 0, 4, 0, 7, 0, 0, 0, 4, 0, 5, 0, 0, 0, 1, 0, 5, 0, 6, 0, 8, 0, 0, 1, 14, 0, 2, 0, 12, 0, 12, 0, 2, 0, 14, 0, 0, 1, 8, 0, 6, 0, 10, 0, 4, 0, 4, 0, 10, 0, 6, 0, 8, 0, 0, 1, 14, 0, 2, 0, 12, 0, 12, 0, 2, 0, 14, 0, 0, 1, 8, 0, 6, 0, 10, 0, 4, 0, 4, 0, 10, 0, 6, 0, 3, 0, 8, 0, 13, 0, 2, 0, 7, 0, 12, 0, 1, 0, 6, 0, 11, 0, 0, 0, 5, 0, 10, 0, 15, 0, 4, 0, 9, 0, 14, 0, 8, 0, 4, 0, 4, 0, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    return 128;
+}
+
+@step fn ld_ylut() -> v128 {
+    let w0: i32 = table[64];
+    let w1: i32 = table[68];
+    let w2: i32 = table[72];
+    let w3: i32 = table[76];
+    let v: v128 = insert16(insert16(insert16(splat16(w0 & 65535), w0 >> 16, 1), w1 & 65535, 2), w1 >> 16, 3);
+    return insert16(insert16(insert16(insert16(v, w2 & 65535, 4), w2 >> 16, 5), w3 & 65535, 6), w3 >> 16, 7);
+}
+
+@step fn sf(x: i32, b: i32) -> i32 {
+    return (table[32 + (x & 31)] & 255) + b;
+}
+
+@step fn st3(k: i32) -> i32 {
+    scratch[252] = 0;
+    return scratch[k * 4] + (2 * scratch[4 + k * 4]) + scratch[8 + k * 4];
+}
+
+// 3-register rematerializing pebble-game DAG: ((x + y) * (y + z) + x) * z
+@pure fn remat3(x: i32, y: i32, z: i32) -> i32 {
+    let r2: i32 = (x + y) * (y + z);
+    return (r2 + x) * z;
+}
+
+@step fn phase12_superopt_step() -> i32 {
+    // 1. Exact 8-step discrete symplectic Stormer-Verlet leapfrog trajectory (mod 65536).
+    let q: i32 = input[16] & 65535;
+    let p: i32 = input[20] & 65535;
+    let bq: i32 = input[24] & 15;
+    let bp: i32 = input[28] & 15;
+    let i: i32 = 0;
+    let l: i32 = 0;
+    while (i < 8) {
+        l = sf(p, bq);
+        q = (q + l) & 65535;
+        l = sf(q, bp);
+        p = (p + l) & 65535;
+        l = sf(p, bq);
+        q = (q + l) & 65535;
+        i = i + 1;
+    }
+    output[0] = q;
+    output[4] = p;
+
+    // 2. Incremental O(Delta) dirty-cell 1D 3-tap stencil over 16 cells (scratch[4..68] with zero guards at 0 and 68).
+    scratch[0] = 0;
+    scratch[68] = 0;
+    i = 0;
+    while (i < 16) {
+        scratch[4 + i * 4] = (input[32 + i * 4] & 31) - 16;
+        i = i + 1;
+    }
+    let st_sum: i32 = 0;
+    i = 0;
+    while (i < 16) {
+        l = st3(i);
+        scratch[72 + i * 4] = l;
+        st_sum = st_sum + l;
+        i = i + 1;
+    }
+    // Mutate cell dk in [4..11] and incrementally update ONLY dirty neighborhood {dk-1, dk, dk+1}.
+    let dk: i32 = (input[96] & 7) + 4;
+    scratch[4 + dk * 4] = (input[100] & 31) - 16;
+    i = dk - 1;
+    while (i <= dk + 1) {
+        l = st3(i);
+        st_sum = st_sum - scratch[72 + i * 4] + l;
+        scratch[72 + i * 4] = l;
+        i = i + 1;
+    }
+    output[8] = st_sum;
+
+    // 3. Sparse 4-regular Ramanujan C_8(1,2) expander mixing layer on zero-mean v _|_ 1 (scratch[140..172]).
+    let r: i32 = 0;
+    let norm_v: i32 = 0;
+    i = 0;
+    while (i < 4) {
+        l = (input[104 + i * 4] & 15) - (input[120 + i * 4] & 15);
+        scratch[140 + i * 4] = l;
+        scratch[140 + (i + 4) * 4] = 0 - l;
+        norm_v = norm_v + (2 * l * l);
+        i = i + 1;
+    }
+    let norm_av: i32 = 0;
+    i = 0;
+    while (i < 8) {
+        l = table[i * 4];
+        r = scratch[140 + ((l & 7) * 4)]
+          + scratch[140 + (((l >> 8) & 7) * 4)]
+          + scratch[140 + (((l >> 16) & 7) * 4)]
+          + scratch[140 + (((l >> 24) & 7) * 4)];
+        norm_av = norm_av + (r * r);
+        i = i + 1;
+    }
+    output[12] = norm_av;
+    output[16] = norm_v;
+
+    // 4. Yoneda-fused single-pass SIMD128 swizzle + 3-reg remat pebble DAG + magic_div_const.
+    let vlut: v128 = ld_ylut();
+    let vmsk: v128 = splat8((input[136] & 15) | 1);
+    let vi: v128 = 0;
+    let acc: i32 = 0;
+    i = 0;
+    while (i < 16) {
+        dk = input[140 + i * 4];
+        vi = splat8(dk & 15);
+        l = extract8(swizzle(vlut, vi) ^ swizzle(vmsk, vi), 0) as i32;
+        r = remat3((dk & 7) - 3, ((dk >> 4) & 7) - 3, ((dk >> 8) & 7) - 3);
+        acc = acc ^ l ^ r ^ ((r & 16383) / 3) ^ ((r & 16383) / 7);
+        i = i + 1;
+    }
+    return q ^ p ^ st_sum ^ norm_av ^ acc ^ ((norm_av & 16383) / 5);
+}
+
+@step @reversible fn test_p12() -> i32 {
+    scratch[0] = 0;
+    let kr: i32 = phase12_superopt_step();
+    // Verify incremental dirty-cell stencil equals full-frame 16-cell recomputation!
+    let bad_st: i32 = 0;
+    let i: i32 = 0;
+    let t: i32 = 0;
+    while (i < 16) {
+        t = st3(i);
+        if (scratch[72 + i * 4] != t) {
+            bad_st = 1;
+        }
+        i = i + 1;
+    }
+    // Exact discrete symplectic Stormer-Verlet step on state[0..8] (mod 65536).
+    let sq: i32 = state[0] & 65535;
+    let sp: i32 = state[4] & 65535;
+    let bq: i32 = input[24] & 15;
+    let bp: i32 = input[28] & 15;
+    t = sf(sp, bq);
+    sq = (sq + t) & 65535;
+    t = sf(sq, bp);
+    sp = (sp + t) & 65535;
+    t = sf(sp, bq);
+    sq = (sq + t) & 65535;
+    state[0] = sq;
+    state[4] = sp;
+    state[8] = state[8] ^ kr;
+    // Verify Ramanujan spectral gap ||A v||^2 <= 4 * ||v||^2 and header metadata.
+    output[0] = ((bad_st != 0) || (output[12] > (4 * output[16])) || (table[80] == 0)) as i32;
+    return output[0];
+}
+
+@step @reversible fn test_p12_inv() -> i32 {
+    scratch[0] = 0;
+    let kr: i32 = phase12_superopt_step();
+    state[8] = state[8] ^ kr;
+    let sq: i32 = state[0] & 65535;
+    let sp: i32 = state[4] & 65535;
+    let bq: i32 = input[24] & 15;
+    let bp: i32 = input[28] & 15;
+    let t: i32 = sf(sp, bq);
+    sq = (sq + 65536 - t) & 65535;
+    t = sf(sq, bp);
+    sp = (sp + 65536 - t) & 65535;
+    t = sf(sp, bq);
+    sq = (sq + 65536 - t) & 65535;
+    state[0] = sq;
+    state[4] = sp;
+    output[0] = table[80] & 0;
+    return 0;
+}
+
+@eval fn ev() -> i32 {
+    eval[0] = state[0] ^ state[4] ^ state[8];
+    return eval[0];
+}
