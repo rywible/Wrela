@@ -263,7 +263,16 @@ fn wrela_bench_and_tune_and_help_subcommands() {
 fn wrela_dst_subcommand_invokes_lean_compiler_dst() {
     let root = repo_root();
     let dst = Command::new(wrela_bin())
-        .args(["dst", "--seeds", "24", "--workers", "2", "--no-sabotage", "--no-shrink-test"])
+        .args([
+            "dst",
+            "--seeds",
+            "24",
+            "--workers",
+            "4",
+            "--sabotage-budget",
+            "24",
+            "--no-shrink-test",
+        ])
         .current_dir(&root)
         .output()
         .expect("run wrela dst");
@@ -274,6 +283,7 @@ fn wrela_dst_subcommand_invokes_lean_compiler_dst() {
         String::from_utf8_lossy(&dst.stderr)
     );
     let stdout = String::from_utf8_lossy(&dst.stdout);
+    assert!(stdout.contains("sabotage=25/25"), "expected sabotage=25/25 in stdout: {stdout}");
     assert!(stdout.contains("DST PASS:"), "expected DST PASS in stdout: {stdout}");
 }
 
@@ -300,7 +310,20 @@ fn std_math_functions_verified_semantically_in_wasmtime() {
     let module = host.compile(&wasm).unwrap();
     let mut inst = module.instantiate().unwrap();
 
-    // 1. 3D Morton encode/decode bijection over representative 10-bit coordinates
+    // 1. 3D Morton encode/decode bijection + part1by2/compact1by2 helpers
+    for n in [0u32, 1, 42, 777, 1023] {
+        let p = inst
+            .call_args("morton_part1by2", &[wrela_host::ReturnVal::I32(n)], 100_000)
+            .unwrap()
+            .return_val
+            .unwrap();
+        let c = inst
+            .call_args("morton_compact1by2", &[p], 100_000)
+            .unwrap()
+            .return_val
+            .unwrap();
+        assert_eq!(c, wrela_host::ReturnVal::I32(n));
+    }
     for (x, y, z) in [(0u32, 0u32, 0u32), (13, 27, 41), (1023, 512, 1), (777, 333, 999)] {
         let enc = inst
             .call_args(
@@ -335,11 +358,12 @@ fn std_math_functions_verified_semantically_in_wasmtime() {
         assert_eq!(dz, wrela_host::ReturnVal::I32(z));
     }
 
-    // 2. fix16 (Q8.8: 1.0 = 256): test non-trivial fractional points and exact rescaling
+    // 2. fix16 (Q8.8: 1.0 = 256): test non-trivial fractional points AND extreme saturation endpoints
     for (a, b, t, expected) in [
-        (256u32, 768u32, 128u32, 512u32), // 1.0 -> 3.0 @ 0.5 = 2.0
-        (64, 192, 128, 128),              // 0.25 -> 0.75 @ 0.5 = 0.5
-        (100, 300, 64, 150),              // 100 + 200 * 0.25 = 150
+        (256u32, 768u32, 128u32, 512u32),      // 1.0 -> 3.0 @ 0.5 = 2.0
+        (64, 192, 128, 128),                   // 0.25 -> 0.75 @ 0.5 = 0.5
+        (100, 300, 64, 150),                   // 100 + 200 * 0.25 = 150
+        ((-32768i32) as u32 & 0xffff, 32767, 128, ((-1i32) as u32) & 0xffff), // extreme range: zero overflow!
     ] {
         let lerp = inst
             .call_args(
@@ -403,20 +427,19 @@ fn std_math_functions_verified_semantically_in_wasmtime() {
         .unwrap();
     assert_eq!(q12_res, wrela_host::ReturnVal::I32(1024));
 
-    // 5. bam16_wrap_delta: unsigned 16-bit angular difference
-    let bam_res = inst
-        .call_args(
-            "bam16_wrap_delta",
-            &[
-                wrela_host::ReturnVal::I32(100),
-                wrela_host::ReturnVal::I32(300),
-            ],
-            100_000,
-        )
-        .unwrap()
-        .return_val
-        .unwrap();
-    assert_eq!(bam_res, wrela_host::ReturnVal::I32(200));
+    // 5. bam16_wrap_delta: exact unsigned 16-bit wrapping angular difference in BOTH directions
+    for (a, b, expected) in [(100u32, 300u32, 200u32), (60000, 100, 5636), (65000, 100, 636)] {
+        let bam_res = inst
+            .call_args(
+                "bam16_wrap_delta",
+                &[wrela_host::ReturnVal::I32(a), wrela_host::ReturnVal::I32(b)],
+                100_000,
+            )
+            .unwrap()
+            .return_val
+            .unwrap();
+        assert_eq!(bam_res, wrela_host::ReturnVal::I32(expected));
+    }
 
     // 6. fix16_clamp(1000, 100, 500) = 500
     let clamped = inst
@@ -449,7 +472,35 @@ fn std_math_functions_verified_semantically_in_wasmtime() {
         .unwrap();
     assert_eq!(sat, wrela_host::ReturnVal::I32(32767));
 
-    // 8. v128_xor_popcnt_lane0(0b10101010, 0b11001100) = popcnt(0b01100110) = 4
+    // 8. v128_dot_lane0: full 32-bit dot lane (> 32767, zero 16-bit truncation!)
+    // lane0 = 200, lane1 = 200 -> 200*200 + 200*200 = 80_000
+    let v200 = (200u128) | (200u128 << 16);
+    let dot_res = inst
+        .call_args(
+            "v128_dot_lane0",
+            &[wrela_host::ReturnVal::V128(v200), wrela_host::ReturnVal::V128(v200)],
+            100_000,
+        )
+        .unwrap()
+        .return_val
+        .unwrap();
+    assert_eq!(dot_res, wrela_host::ReturnVal::I32(80_000));
+
+    // 9. v128_swizzle_lut: byte lookup via i8x16.swizzle
+    let lut = 0x0000_0000_0000_0000_0000_0000_4433_2211u128;
+    let idx = 0x0000_0000_0000_0000_0000_0000_0001_0203u128;
+    let swiz = inst
+        .call_args(
+            "v128_swizzle_lut",
+            &[wrela_host::ReturnVal::V128(lut), wrela_host::ReturnVal::V128(idx)],
+            100_000,
+        )
+        .unwrap()
+        .return_val
+        .unwrap();
+    assert_eq!(swiz.raw_bits() & 0xffff_ffff, 0x1122_3344);
+
+    // 10. v128_xor_popcnt_lane0(0b10101010, 0b11001100) = popcnt(0b01100110) = 4
     let ham = inst
         .call_args(
             "v128_xor_popcnt_lane0",
@@ -463,6 +514,128 @@ fn std_math_functions_verified_semantically_in_wasmtime() {
         .return_val
         .unwrap();
     assert_eq!(ham, wrela_host::ReturnVal::I32(4));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn std_dst_prng_helpers_are_bit_exact_and_non_degenerate() {
+    let root = repo_root();
+    let dir = tmp_dir("std_dst_prng");
+    let out_wasm = dir.join("dst.wasm");
+
+    let build = Command::new(wrela_bin())
+        .args([
+            "build",
+            root.join("cartridges/std/dst.Wrela").to_str().unwrap(),
+            "--out",
+            out_wasm.to_str().unwrap(),
+        ])
+        .current_dir(&root)
+        .output()
+        .expect("build std/dst.Wrela");
+    assert!(build.status.success());
+
+    let wasm = std::fs::read(&out_wasm).unwrap();
+    let host = wrela_host::WrelaHost::new_default().unwrap();
+    let module = host.compile(&wasm).unwrap();
+    let mut inst = module.instantiate().unwrap();
+
+    // Reference SplitMix64 & PCG64 (wrapping mod 2^64)
+    let ref_sm64 = |s: u64| -> u64 {
+        let mut z = s.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    };
+    let ref_pcg64 = |st: u64| -> u64 {
+        st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+    };
+
+    for seed in [0u64, 1, 42, 12345, 0xdead_beef_cafe_babe, u64::MAX] {
+        let sm = inst
+            .call_args("splitmix64_mix", &[wrela_host::ReturnVal::I64(seed)], 500_000)
+            .unwrap()
+            .return_val
+            .unwrap();
+        assert_eq!(sm, wrela_host::ReturnVal::I64(ref_sm64(seed)), "splitmix64_mix({seed})");
+
+        let pcg = inst
+            .call_args("pcg64_advance", &[wrela_host::ReturnVal::I64(seed)], 500_000)
+            .unwrap()
+            .return_val
+            .unwrap();
+        assert_eq!(pcg, wrela_host::ReturnVal::I64(ref_pcg64(seed)), "pcg64_advance({seed})");
+    }
+    // Canonical vector check: SplitMix64(0) == 0xe220a8397b1dcdaf
+    assert_eq!(ref_sm64(0), 0xe220_a839_7b1d_cdaf);
+
+    // Exercise dst_sample_mask, dst_fault_due, and dst_write_report (@observe)
+    let sampled = inst
+        .call_args(
+            "dst_sample_mask",
+            &[
+                wrela_host::ReturnVal::I64(0x1234_5678_9abc_def7),
+                wrela_host::ReturnVal::I32(10),
+                wrela_host::ReturnVal::I32(15),
+            ],
+            100_000,
+        )
+        .unwrap()
+        .return_val
+        .unwrap();
+    assert_eq!(sampled, wrela_host::ReturnVal::I32(17)); // 10 + (0x...f7 & 15) = 17
+
+    let fault0 = inst
+        .call_args(
+            "dst_fault_due",
+            &[
+                wrela_host::ReturnVal::I32(0),
+                wrela_host::ReturnVal::I32(0),
+                wrela_host::ReturnVal::I32(7),
+            ],
+            100_000,
+        )
+        .unwrap()
+        .return_val
+        .unwrap();
+    assert_eq!(fault0, wrela_host::ReturnVal::I32(1));
+
+    let h_before = inst.state_hash();
+    let _ = inst
+        .call_args(
+            "dst_write_report",
+            &[
+                wrela_host::ReturnVal::I32(7),
+                wrela_host::ReturnVal::I32(11),
+                wrela_host::ReturnVal::I32(13),
+                wrela_host::ReturnVal::I32(17),
+            ],
+            100_000,
+        )
+        .unwrap();
+    assert_eq!(inst.state_hash(), h_before);
+    assert_eq!(
+        wrela_cli::DstReport::decode_from_output(inst.output()),
+        wrela_cli::DstReport {
+            fail_code: 7,
+            tick: 11,
+            actual: 13,
+            expected: 17,
+        }
+    );
+
+    // Verify `test_dst_prng_and_morton` produces distinct state hashes across different seeds
+    let mut hashes = std::collections::BTreeSet::new();
+    for seed in 0u64..16 {
+        let mut inp = [0u8; wrela_host::INPUT_SIZE];
+        wrela_cli::fill_seed_input(&mut inp, seed, 0);
+        inst.load_buffers(&[0u8; wrela_host::STATE_SIZE], &inp).unwrap();
+        let res = inst.call_zero_args("test_dst_prng_and_morton", 200_000).unwrap();
+        assert_eq!(res.return_val, Some(wrela_host::ReturnVal::I32(0)));
+        hashes.insert(res.state_hash);
+    }
+    assert!(hashes.len() >= 14, "PRNG state hashes collapsed: {}", hashes.len());
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -554,6 +727,40 @@ fn wrela_test_negative_eval_mutation_and_broken_rewind_and_default_bench() {
     let j3: serde_json::Value = serde_json::from_slice(&out3.stdout).unwrap();
     assert_eq!(j3["ok"], true);
     assert!(j3["fuel_per_call"].as_u64().unwrap() > 0);
+
+    // 4. Negative test: nonzero return value WITHOUT writing `output[0]` must fail `wrela test`
+    let nz_src = dir.join("nz_ret.Wrela");
+    std::fs::write(
+        &nz_src,
+        "@pure fn test_nonzero_ret() -> i32 { return 5; }\n",
+    )
+    .unwrap();
+    let out4 = Command::new(wrela_bin())
+        .args(["test", nz_src.to_str().unwrap(), "--seeds", "2", "--ticks", "1"])
+        .current_dir(&root)
+        .output()
+        .expect("run nonzero return test");
+    assert!(!out4.status.success());
+    let j4: serde_json::Value = serde_json::from_slice(&out4.stdout).unwrap();
+    assert_eq!(j4["ok"], false);
+    assert_eq!(j4["failures"][0]["kind"], "nonzero_return");
+
+    // 5. Invalid `--rewind-to > --dump-tick` exits with usage code 2
+    let out5 = Command::new(wrela_bin())
+        .args([
+            "test",
+            root.join("cartridges/std/dst.Wrela").to_str().unwrap(),
+            "--replay",
+            "1",
+            "--dump-tick",
+            "2",
+            "--rewind-to",
+            "3",
+        ])
+        .current_dir(&root)
+        .output()
+        .expect("run invalid rewind ordering");
+    assert_eq!(out5.status.code(), Some(2));
 
     let _ = std::fs::remove_dir_all(&dir);
 }
