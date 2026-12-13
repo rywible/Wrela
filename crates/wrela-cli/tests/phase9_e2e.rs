@@ -265,3 +265,90 @@ fn phase9_rust_offline_octonion_weyl_tmac_tans_certificates() {
     assert_eq!(end_st, 16);
     assert_eq!(consumed, bits.len());
 }
+
+#[test]
+fn phase9_end_to_end_tans_encoded_stream_and_exact_8coord_weyl_dot_in_wasm() {
+    let root = repo_root();
+    let client = oracle();
+    let path = root.join("cartridges/bench/phase9_octonion_tans_bench.Wrela");
+    let prod = compile_via_oracle(
+        &client,
+        &path,
+        &BuildOptions {
+            strict_prod: true,
+            target: Some("apple-m4".to_string()),
+            kernel: Some("phase9_octonion_tans_step".to_string()),
+            ..BuildOptions::default()
+        },
+    )
+    .expect("strict-prod compile must succeed");
+
+    let host = WrelaHost::new_default().unwrap();
+    let prod_mod = host.compile(&prod.wasm_bytes).unwrap();
+    let mut inst = prod_mod.instantiate().unwrap();
+
+    // Encode a 16-symbol skewed stream with the certified [9,4,2,1] tANS table!
+    let tbl = TansTable::build(4, &[9, 4, 2, 1]).expect("canonical tANS table");
+    let syms: [usize; 16] = [0, 1, 0, 2, 0, 0, 3, 1, 0, 0, 2, 0, 1, 0, 0, 1];
+    let init_enc_state = 19usize;
+    let (start_dec_state, packed_bytes, total_bits) = tbl
+        .encode_stream_lsb_bytes(&syms, init_enc_state)
+        .expect("encode");
+    assert!(
+        total_bits < 32,
+        "16 skewed symbols should compress below 32 bits, got {}",
+        total_bits
+    );
+
+    // Copy the packed LSB-first bitstream into `input[4..]` and set `input[0] = start_dec_state - 16`.
+    let mut inp = [0u8; INPUT_SIZE];
+    inp[0..4].copy_from_slice(&((start_dec_state - 16) as i32).to_le_bytes());
+    inp[4..4 + packed_bytes.len()].copy_from_slice(&packed_bytes);
+    // Set distinct signed activations in `input[64 + 4*j]` for j = 0..16, including negatives!
+    let acts: [i32; 16] = [
+        -16, 15, -7, 9, -11, 13, -3, 6, 12, -14, 5, -9, 11, -1, 4, -8,
+    ];
+    for (j, &a) in acts.iter().enumerate() {
+        let raw = (a + 16) as i32;
+        inp[64 + j * 4..68 + j * 4].copy_from_slice(&raw.to_le_bytes());
+    }
+
+    // Read the 4 baked Weyl fundamental chamber 8D vectors directly from Wasm ROM table[64..96].
+    let rom = inst.table();
+    let mut chambers = [[0i32; 8]; 4];
+    for row in 0..4 {
+        for j in 0..8 {
+            chambers[row][j] = (rom[64 + row * 8 + j] as i32) - 8;
+        }
+        assert!(is_scaled_2e8(&chambers[row]));
+        let h4 = weyl_h4_reflect_8(&chambers[row]);
+        assert!(is_scaled_2e8(&h4), "H4 reflection must preserve 2*E8");
+    }
+
+    // Compute exact expected 8-coordinate Weyl dot product over all 16 decoded symbols
+    // (including the even 4-lane Weyl W(D8) sign flip on odd steps `(k & 4) != 0`).
+    let mut expected_da: i32 = 0;
+    for j in 0..16 {
+        let ch = chambers[syms[j]];
+        let a = acts[j];
+        let lo: i32 = (ch[0] + ch[1] + ch[2] + ch[3]) * a;
+        let hi: i32 = (ch[4] + ch[5] + ch[6] + ch[7]) * a;
+        expected_da += if j % 2 == 1 { -lo } else { lo } + hi;
+    }
+
+    inst.load_buffers(&[0u8; STATE_SIZE], &inp).unwrap();
+    let _ = inst
+        .call_zero_args("phase9_octonion_tans_step", 50_000_000)
+        .unwrap();
+    let out = inst.output();
+    let got_da = i32::from_le_bytes(out[0..4].try_into().unwrap());
+    let got_end_state = i32::from_le_bytes(out[12..16].try_into().unwrap());
+    assert_eq!(
+        got_end_state as usize, init_enc_state,
+        "Wasm sequential tANS decoder must finish at exact initial encoder state"
+    );
+    assert_eq!(
+        got_da, expected_da,
+        "Wasm fused tANS -> 8-coord Weyl unfold -> signed 32-bit dot must equal exact reference"
+    );
+}

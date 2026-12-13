@@ -10,23 +10,28 @@
      - Exact fixed-point truncation rounding bound for scaled octonion products
   2. Weyl-group W(E8) / Coxeter subgroup quotient folding:
      - Formal 2*E8 lattice invariant (uniform parity mod 2 + coordinate sum ≡ 0 mod 4)
-     - Signed-permutation Weyl action (`WeylOp`) + H4⊕H4 scaled Hadamard reflection
-     - Proof of exact 2*E8 closure under even-sign-flip permutations and H4⊕H4
-     - Exact involution/inverse (`weylUnfold_inv`) and fundamental Weyl chamber
-       `v128` swizzle + XOR sign-mask reconstruction soundness
+     - Signed-permutation `W(D8) ⊂ W(E8)` action (`WeylSignPerm`) + block-Hadamard
+       orthogonal involution `weylH4x2` in `W(E8)` (product of Hadamard reflections
+       along `(1/2)(1^4,0^4)` and `(1/2)(0^4,1^4)`)
+     - Proof of exact 2*E8 closure under both even-sign-flip permutations
+       (`weylSignPerm_preserves_2E8`) and block-Hadamard `weylH4x2` (`weylH4x2_preserves_2E8`)
+     - Exact inverse (`weylUnfold_inv`) and fundamental Weyl chamber certificate
+       checker (`checkWeylChamberCert_sound`) covering both signed permutations and `weylH4x2`
   3. In-register `i8x16.swizzle` 4-bit LUT MatMul (T-MAC / E8P style):
-     - Exact 4-bit partial-sum LUT equivalence (`lut4_dot_exact`) over signed {-1, +1}
-       and binary {0, 1} 4-bit weight nibbles
+     - Exact 4-bit partial-sum LUT equivalence (`lut4_matmul_exact`) over signed {-1, +1}
+       4-bit weight nibbles
      - XOR sign-mask pushdown (`lut4_xor_sign_pushdown`)
      - Overflow-free `i16x8` accumulation soundness (`lut4_i16_accum_no_overflow`)
      - Concrete `v128` `evalLane .swizzle` lane-level T-MAC equivalence (`v128_swizzle_lut4_lane_exact`)
   4. Fused tANS (tabled Asymmetric Numeral Systems) register-only decompression:
-     - Finite-state tANS encoder/decoder + O(L) table bijectivity certificate checker
+     - Finite-state tANS encoder/decoder + table bijectivity & frequency certificate checker
      - Exact step bijection (`tans_step_roundtrip`) and full stream bijection
        (`tans_stream_roundtrip`)
-     - Fused `tANS decode → Weyl E8 unfold → i32x4.dot_i16x8_s` register-only
-       pipeline soundness (`fused_tans_weyl_dot_sound`)
-  5. Anti-vacuity positive & negative certificate witnesses (`phase9_anti_vacuity_witnesses`).
+     - Exact SIMD128 `evalLane .dotI16` (`i32x4.dot_i16x8_s`) equivalence (`evalLane_dotI16_exact`)
+       and fused `tANS decode → Weyl E8 unfold → evalLane .dotI16` register-only
+       pipeline soundness (`fused_tans_weyl_dot_v128_sound`)
+  5. Anti-vacuity positive & negative certificate witnesses (`phase9_anti_vacuity_witnesses`),
+     including Lean kernel certification of the exact 16-state `[9,4,2,1]` benchmark tANS table.
 
   TCB hygiene: zero `sorry`, `admit`, `axiom`, `native_decide`, `Float`, `partial`,
   `unsafe`, `opaque`, `extern`, `implemented_by`.
@@ -480,18 +485,27 @@ theorem weylSignPerm_preserves_2E8 (g : WeylSignPerm) (hg : weylSignPermOk g)
     · rw [hv0] at hsum_diff
       omega
 
-/-- Scaled `H4 ⊕ H4` Hadamard reflection in `W(E8)` (normalized by `1/2`, exact on `2*E8`):
-    Maps `(x0,x1,x2,x3)` to `((x0+x1+x2+x3)/2, (x0-x1+x2-x3)/2, (x0+x1-x2-x3)/2, (x0-x1-x2+x3)/2)`
-    and identically on `(x4,x5,x6,x7)`. -/
+/-- Block-Hadamard orthogonal involution `(1/2)(H_4 ⊕ H_4) ∈ W(E8)` (determinant `+1`,
+    product of orthogonal Weyl reflections along `(1/2)(1,1,1,1,0,0,0,0)` and
+    `(1/2)(0,0,0,0,1,1,1,1)`): maps each 4-tuple `(x0,x1,x2,x3)` to
+    `((x0+x1+x2+x3)/2, (x0-x1+x2-x3)/2, (x0+x1-x2-x3)/2, (x0-x1-x2+x3)/2)`. -/
 def weylH4Block (x0 x1 x2 x3 : Int) : Int × Int × Int × Int :=
   ((x0 + x1 + x2 + x3) / 2,
    (x0 - x1 + x2 - x3) / 2,
    (x0 + x1 - x2 - x3) / 2,
    (x0 - x1 - x2 + x3) / 2)
 
-/-- `H4` reflection is an exact involution on any 4-tuple of same-parity integers
-    (`x0 ≡ x1 ≡ x2 ≡ x3 (mod 2)`), proving the Hadamard Weyl generator of `W(E8)`
-    is exact and self-inverse! -/
+/-- Full 8D block-Hadamard Weyl operator `weylH4x2 : Vec8Int → Vec8Int` in `W(E8)`. -/
+def weylH4x2 (v : Vec8Int) : Vec8Int :=
+  let (y0, y1, y2, y3) := weylH4Block (v 0) (v 1) (v 2) (v 3)
+  let (y4, y5, y6, y7) := weylH4Block (v 4) (v 5) (v 6) (v 7)
+  fun i =>
+    match i with
+    | ⟨0, _⟩ => y0 | ⟨1, _⟩ => y1 | ⟨2, _⟩ => y2 | ⟨3, _⟩ => y3
+    | ⟨4, _⟩ => y4 | ⟨5, _⟩ => y5 | ⟨6, _⟩ => y6 | ⟨7, _⟩ => y7
+
+/-- Each 4D Hadamard block is an exact involution on same-parity 4-tuples
+    (`x0 ≡ x1 ≡ x2 ≡ x3 (mod 2)`). -/
 theorem weylH4Block_involutive (x0 x1 x2 x3 : Int)
     (h1 : x1 % 2 = x0 % 2) (h2 : x2 % 2 = x0 % 2) (h3 : x3 % 2 = x0 % 2) :
     let (y0, y1, y2, y3) := weylH4Block x0 x1 x2 x3
@@ -499,8 +513,7 @@ theorem weylH4Block_involutive (x0 x1 x2 x3 : Int)
   simp only [weylH4Block, Prod.mk.injEq]
   omega
 
-/-- `H4` reflection preserves the squared L2 norm on same-parity 4-tuples
-    (orthogonal reflection in `O(4) ⊂ O(8)`). -/
+/-- Each 4D Hadamard block preserves squared L2 norm on same-parity 4-tuples. -/
 theorem weylH4Block_preserves_norm (x0 x1 x2 x3 : Int)
     (h1 : x1 % 2 = x0 % 2) (h2 : x2 % 2 = x0 % 2) (h3 : x3 % 2 = x0 % 2) :
     let (y0, y1, y2, y3) := weylH4Block x0 x1 x2 x3
@@ -512,19 +525,124 @@ theorem weylH4Block_preserves_norm (x0 x1 x2 x3 : Int)
   have hd3 : 2 * ((x0 - x1 - x2 + x3) / 2) = x0 - x1 - x2 + x3 := by omega
   grind
 
+private theorem weylH4Block_props (a b c d : Int)
+    (h1 : b % 2 = a % 2) (h2 : c % 2 = a % 2) (h3 : d % 2 = a % 2) :
+    let r := weylH4Block a b c d
+    r.2.1 % 2 = r.1 % 2 ∧
+    r.2.2.1 % 2 = r.1 % 2 ∧
+    r.2.2.2 % 2 = r.1 % 2 ∧
+    r.1 + r.2.1 + r.2.2.1 + r.2.2.2 = 2 * a ∧
+    2 * r.1 = a + b + c + d := by
+  simp only [weylH4Block]
+  omega
+
+/-- **8D Block-Hadamard Weyl Involution Theorem**:
+    `weylH4x2 (weylH4x2 v) = v` for every `v ∈ 2*E8`. -/
+theorem weylH4x2_involutive (v : Vec8Int) (hv : isScaled2E8 v) :
+    weylH4x2 (weylH4x2 v) = v := by
+  obtain ⟨hpar, _⟩ := hv
+  have p1 := hpar 1; have p2 := hpar 2; have p3 := hpar 3
+  have p4 := hpar 4; have p5 := hpar 5; have p6 := hpar 6; have p7 := hpar 7
+  have hiA := weylH4Block_involutive (v 0) (v 1) (v 2) (v 3) p1 p2 p3
+  have hiB := weylH4Block_involutive (v 4) (v 5) (v 6) (v 7)
+    (by omega) (by omega) (by omega)
+  have a0 : (weylH4Block (weylH4Block (v 0) (v 1) (v 2) (v 3)).1
+      (weylH4Block (v 0) (v 1) (v 2) (v 3)).2.1
+      (weylH4Block (v 0) (v 1) (v 2) (v 3)).2.2.1
+      (weylH4Block (v 0) (v 1) (v 2) (v 3)).2.2.2).1 = v 0 := congrArg (fun p => p.1) hiA
+  have a1 := congrArg (fun p => p.2.1) hiA
+  have a2 := congrArg (fun p => p.2.2.1) hiA
+  have a3 := congrArg (fun p => p.2.2.2) hiA
+  have b0 := congrArg (fun p => p.1) hiB
+  have b1 := congrArg (fun p => p.2.1) hiB
+  have b2 := congrArg (fun p => p.2.2.1) hiB
+  have b3 := congrArg (fun p => p.2.2.2) hiB
+  funext i
+  rcases i with ⟨idx, hi⟩
+  match idx with
+  | 0 => exact a0
+  | 1 => exact a1
+  | 2 => exact a2
+  | 3 => exact a3
+  | 4 => exact b0
+  | 5 => exact b1
+  | 6 => exact b2
+  | 7 => exact b3
+
+/-- **8D Block-Hadamard `2*E8` Closure Theorem**:
+    `weylH4x2` preserves `isScaled2E8` (uniform parity mod 2 and coordinate sum ≡ 0 mod 4)
+    for every `v ∈ 2*E8`. -/
+theorem weylH4x2_preserves_2E8 (v : Vec8Int) (hv : isScaled2E8 v) :
+    isScaled2E8 (weylH4x2 v) := by
+  obtain ⟨hpar, hsum⟩ := hv
+  have p1 := hpar 1; have p2 := hpar 2; have p3 := hpar 3
+  have p4 := hpar 4; have p5 := hpar 5; have p6 := hpar 6; have p7 := hpar 7
+  have hA := weylH4Block_props (v 0) (v 1) (v 2) (v 3) p1 p2 p3
+  have hB := weylH4Block_props (v 4) (v 5) (v 6) (v 7) (by omega) (by omega) (by omega)
+  obtain ⟨ha1, ha2, ha3, hasum, ha2y⟩ := hA
+  obtain ⟨hb1, hb2, hb3, hbsum, hb2y⟩ := hB
+  have hy4_par : (weylH4Block (v 4) (v 5) (v 6) (v 7)).1 % 2 =
+      (weylH4Block (v 0) (v 1) (v 2) (v 3)).1 % 2 := by omega
+  constructor
+  · intro i
+    rcases i with ⟨idx, hi⟩
+    match idx with
+    | 0 => rfl
+    | 1 => exact ha1
+    | 2 => exact ha2
+    | 3 => exact ha3
+    | 4 => exact hy4_par
+    | 5 => exact hb1.trans hy4_par
+    | 6 => exact hb2.trans hy4_par
+    | 7 => exact hb3.trans hy4_par
+  · change
+      ((weylH4Block (v 0) (v 1) (v 2) (v 3)).1 + (weylH4Block (v 0) (v 1) (v 2) (v 3)).2.1 +
+       (weylH4Block (v 0) (v 1) (v 2) (v 3)).2.2.1 + (weylH4Block (v 0) (v 1) (v 2) (v 3)).2.2.2 +
+       (weylH4Block (v 4) (v 5) (v 6) (v 7)).1 + (weylH4Block (v 4) (v 5) (v 6) (v 7)).2.1 +
+       (weylH4Block (v 4) (v 5) (v 6) (v 7)).2.2.1 + (weylH4Block (v 4) (v 5) (v 6) (v 7)).2.2.2) % 4 = 0
+    omega
+
+/-- Combined `W(E8)` unfolding operator: signed permutation in `W(D8)` followed by
+    optional block-Hadamard involution `weylH4x2`. -/
+def applyWeylUnfold (op : WeylSignPerm) (applyH4 : Bool) (v : Vec8Int) : Vec8Int :=
+  let w := applyWeylSignPerm op v
+  if applyH4 then weylH4x2 w else w
+
+/-- Exact inverse of `applyWeylUnfold`: undo `weylH4x2` (self-inverse), then undo `WeylSignPerm`. -/
+def applyWeylUnfoldInv (op : WeylSignPerm) (applyH4 : Bool) (w : Vec8Int) : Vec8Int :=
+  let u := if applyH4 then weylH4x2 w else w
+  applyWeylSignPermInv op u
+
+/-- **Exact Weyl Unfold Inverse Theorem (`weylUnfold_inv`)**:
+    For every `v ∈ 2*E8` and valid `W(D8)` signed permutation `op` + optional
+    block-Hadamard `applyH4`, `applyWeylUnfoldInv` exactly recovers `v`. -/
+theorem weylUnfold_inv (op : WeylSignPerm) (applyH4 : Bool) (hok : weylSignPermOk op)
+    (v : Vec8Int) (hv : isScaled2E8 v) :
+    applyWeylUnfoldInv op applyH4 (applyWeylUnfold op applyH4 v) = v := by
+  unfold applyWeylUnfoldInv applyWeylUnfold
+  cases applyH4 with
+  | false => exact weylSignPerm_inv_exact op hok v
+  | true =>
+      simp only [↓reduceIte]
+      have hw : isScaled2E8 (applyWeylSignPerm op v) := weylSignPerm_preserves_2E8 op hok v hv
+      rw [weylH4x2_involutive _ hw]
+      exact weylSignPerm_inv_exact op hok v
+
 /-- Register-resident Weyl fundamental chamber certificate:
-    A 16-byte `v128` register holds 2 fundamental chamber prototypes (each 8 bytes
-    of `uint8` shifted coordinates `c_i + 8`), and any codeword in the quotiented
-    codebook is reconstructed purely in registers via `i8x16.swizzle` (permutation)
-    followed by XOR sign-negation in two's-complement / shifted representation. -/
+    A 16-byte `v128` register holds fundamental chamber prototypes, and any
+    codeword in the quotiented codebook is reconstructed via a `W(D8)` signed
+    permutation (`op`) plus optional block-Hadamard `weylH4x2` (`applyH4x2`). -/
 structure WeylChamberCert where
   chamber : List Int       -- 8 fundamental chamber coordinates
   op : WeylSignPerm
+  applyH4x2 : Bool := false
   expected : List Int      -- expected reconstructed 8D codeword
 
-def evalWeylChamberList (chamber : List Int) (op : WeylSignPerm) : List Int :=
-  (List.finRange 8).map (fun i =>
-    weylSign op.signMask i.val * chamber.getD (op.perm i).val 0)
+def evalWeylChamberList (chamber : List Int) (op : WeylSignPerm) (applyH4x2 : Bool := false) :
+    List Int :=
+  let v : Vec8Int := fun i => chamber.getD i.val 0
+  let w := applyWeylUnfold op applyH4x2 v
+  (List.finRange 8).map w
 
 def checkWeylChamberCert (cert : WeylChamberCert) : Bool :=
   cert.chamber.length == 8 &&
@@ -533,21 +651,21 @@ def checkWeylChamberCert (cert : WeylChamberCert) : Bool :=
   (List.finRange 8).all (fun i => cert.op.invPerm (cert.op.perm i) == i) &&
   (List.finRange 8).all (fun j => cert.op.perm (cert.op.invPerm j) == j) &&
   (popcnt8Nat cert.op.signMask % 2 == 0) &&
-  (evalWeylChamberList cert.chamber cert.op == cert.expected)
+  (evalWeylChamberList cert.chamber cert.op cert.applyH4x2 == cert.expected)
 
-/-- Soundness of the O(1) Weyl chamber certificate checker:
+/-- Soundness of the O(1) Weyl chamber certificate checker (covering both signed
+    permutations and block-Hadamard `weylH4x2`):
     when `checkWeylChamberCert cert = true`, the reconstructed codeword is guaranteed
     to lie in `2*E8` and match `cert.expected` coordinate-for-coordinate. -/
 theorem checkWeylChamberCert_sound (cert : WeylChamberCert)
     (h : checkWeylChamberCert cert = true) :
     checkScaled2E8List cert.expected = true ∧
-    evalWeylChamberList cert.chamber cert.op = cert.expected := by
+    evalWeylChamberList cert.chamber cert.op cert.applyH4x2 = cert.expected := by
   unfold checkWeylChamberCert at h
   simp only [Bool.and_eq_true, beq_iff_eq] at h
   obtain ⟨⟨⟨⟨⟨⟨hcl, hel⟩, h2e8⟩, hi1⟩, hi2⟩, hpop⟩, heq⟩ := h
   refine ⟨?_, heq⟩
   rw [← heq]
-  -- Convert `cert.chamber` to `Vec8Int`, apply `weylSignPerm_preserves_2E8`
   let v : Vec8Int := fun i => cert.chamber.getD i.val 0
   have hok : weylSignPermOk cert.op := by
     refine ⟨?_, ?_, hpop⟩
@@ -585,39 +703,26 @@ theorem checkWeylChamberCert_sound (cert : WeylChamberCert)
     | [] | [_] | [_, _] | [_, _, _] | [_, _, _, _] | [_, _, _, _, _]
     | [_, _, _, _, _, _] | [_, _, _, _, _, _, _] | _::_::_::_::_::_::_::_::_::_ =>
         simp [hc] at hcl
-  have hres := weylSignPerm_preserves_2E8 cert.op hok v hv2e8
+  have hres : isScaled2E8 (applyWeylUnfold cert.op cert.applyH4x2 v) := by
+    unfold applyWeylUnfold
+    have hsp := weylSignPerm_preserves_2E8 cert.op hok v hv2e8
+    cases cert.applyH4x2 with
+    | false => exact hsp
+    | true => exact weylH4x2_preserves_2E8 _ hsp
   obtain ⟨hrp, hrs⟩ := hres
-  have hrp1 := hrp ⟨1, by omega⟩
-  have hrp2 := hrp ⟨2, by omega⟩
-  have hrp3 := hrp ⟨3, by omega⟩
-  have hrp4 := hrp ⟨4, by omega⟩
-  have hrp5 := hrp ⟨5, by omega⟩
-  have hrp6 := hrp ⟨6, by omega⟩
-  have hrp7 := hrp ⟨7, by omega⟩
-  simp only [applyWeylSignPerm, v] at hrp1 hrp2 hrp3 hrp4 hrp5 hrp6 hrp7 hrs
+  let w := applyWeylUnfold cert.op cert.applyH4x2 v
+  have hrp1 : w 1 % 2 = w 0 % 2 := hrp 1
+  have hrp2 : w 2 % 2 = w 0 % 2 := hrp 2
+  have hrp3 : w 3 % 2 = w 0 % 2 := hrp 3
+  have hrp4 : w 4 % 2 = w 0 % 2 := hrp 4
+  have hrp5 : w 5 % 2 = w 0 % 2 := hrp 5
+  have hrp6 : w 6 % 2 = w 0 % 2 := hrp 6
+  have hrp7 : w 7 % 2 = w 0 % 2 := hrp 7
   change
-    ((weylSign cert.op.signMask 1 * cert.chamber.getD (cert.op.perm ⟨1, by omega⟩).val 0 % 2 ==
-      weylSign cert.op.signMask 0 * cert.chamber.getD (cert.op.perm ⟨0, by omega⟩).val 0 % 2) &&
-     (weylSign cert.op.signMask 2 * cert.chamber.getD (cert.op.perm ⟨2, by omega⟩).val 0 % 2 ==
-      weylSign cert.op.signMask 0 * cert.chamber.getD (cert.op.perm ⟨0, by omega⟩).val 0 % 2) &&
-     (weylSign cert.op.signMask 3 * cert.chamber.getD (cert.op.perm ⟨3, by omega⟩).val 0 % 2 ==
-      weylSign cert.op.signMask 0 * cert.chamber.getD (cert.op.perm ⟨0, by omega⟩).val 0 % 2) &&
-     (weylSign cert.op.signMask 4 * cert.chamber.getD (cert.op.perm ⟨4, by omega⟩).val 0 % 2 ==
-      weylSign cert.op.signMask 0 * cert.chamber.getD (cert.op.perm ⟨0, by omega⟩).val 0 % 2) &&
-     (weylSign cert.op.signMask 5 * cert.chamber.getD (cert.op.perm ⟨5, by omega⟩).val 0 % 2 ==
-      weylSign cert.op.signMask 0 * cert.chamber.getD (cert.op.perm ⟨0, by omega⟩).val 0 % 2) &&
-     (weylSign cert.op.signMask 6 * cert.chamber.getD (cert.op.perm ⟨6, by omega⟩).val 0 % 2 ==
-      weylSign cert.op.signMask 0 * cert.chamber.getD (cert.op.perm ⟨0, by omega⟩).val 0 % 2) &&
-     (weylSign cert.op.signMask 7 * cert.chamber.getD (cert.op.perm ⟨7, by omega⟩).val 0 % 2 ==
-      weylSign cert.op.signMask 0 * cert.chamber.getD (cert.op.perm ⟨0, by omega⟩).val 0 % 2) &&
-     ((weylSign cert.op.signMask 0 * cert.chamber.getD (cert.op.perm ⟨0, by omega⟩).val 0 +
-       weylSign cert.op.signMask 1 * cert.chamber.getD (cert.op.perm ⟨1, by omega⟩).val 0 +
-       weylSign cert.op.signMask 2 * cert.chamber.getD (cert.op.perm ⟨2, by omega⟩).val 0 +
-       weylSign cert.op.signMask 3 * cert.chamber.getD (cert.op.perm ⟨3, by omega⟩).val 0 +
-       weylSign cert.op.signMask 4 * cert.chamber.getD (cert.op.perm ⟨4, by omega⟩).val 0 +
-       weylSign cert.op.signMask 5 * cert.chamber.getD (cert.op.perm ⟨5, by omega⟩).val 0 +
-       weylSign cert.op.signMask 6 * cert.chamber.getD (cert.op.perm ⟨6, by omega⟩).val 0 +
-       weylSign cert.op.signMask 7 * cert.chamber.getD (cert.op.perm ⟨7, by omega⟩).val 0) % 4 == 0)) = true
+    ((w 1 % 2 == w 0 % 2) && (w 2 % 2 == w 0 % 2) && (w 3 % 2 == w 0 % 2) &&
+     (w 4 % 2 == w 0 % 2) && (w 5 % 2 == w 0 % 2) && (w 6 % 2 == w 0 % 2) &&
+     (w 7 % 2 == w 0 % 2) &&
+     ((w 0 + w 1 + w 2 + w 3 + w 4 + w 5 + w 6 + w 7) % 4 == 0)) = true
   simp only [Bool.and_eq_true, beq_iff_eq]
   exact ⟨⟨⟨⟨⟨⟨⟨hrp1, hrp2⟩, hrp3⟩, hrp4⟩, hrp5⟩, hrp6⟩, hrp7⟩, hrs⟩
 
@@ -955,16 +1060,16 @@ def tansEncodeStep (tbl : TansTable) (s x : Nat) : Option (Nat × List Bool) :=
           else none
       | none => none)
 
-/-- **O(L) Finite-State tANS Table Validity Certificate Checker**:
+/-- **Finite-State tANS Table Validity & Frequency Certificate Checker** (`O(L^2)`):
     Checks that:
-    1. `logL ≥ 1` and `decodeTbl.length = L = 2^logL`,
-    2. Every decode entry `e` has `e.sym < freqs.length`, `e.nbBits ≤ logL`,
+    1. `logL ≥ 1`, `decodeTbl.length = L = 2^logL`, `symSpread.length = L`, `freqs.sum = L`,
+    2. `decodeTbl.map (·.sym) = symSpread` and every symbol `s` occurs exactly `freqs[s]`
+       times in `symSpread` (tying `freqs`, `symSpread`, and `decodeTbl` together!),
+    3. Every decode entry `e` has `e.sym < freqs.length`, `e.nbBits ≤ logL`,
        `L ≤ e.newBase`, and `e.newBase + 2^e.nbBits ≤ 2*L` (every decoded next state
        stays strictly inside `[L, 2L)`!),
-    3. For every symbol `s < freqs.length` and every state `x ∈ [L, 2L)`,
-       there exists a slot covering `(s, x)` (surjectivity/completeness of encode)
-       and every slot's interval `[newBase, newBase + 2^nbBits)` is disjoint per symbol
-       (exact partition of `[L, 2L)`!). -/
+    4. For every symbol `s < freqs.length` and every state `x ∈ [L, 2L)`,
+       there is a unique slot covering `(s, x)` (exact bijective partition of `[L, 2L)`). -/
 def checkTansTable (tbl : TansTable) : Bool :=
   let L := tbl.sizeL
   let nSyms := tbl.freqs.length
@@ -973,16 +1078,20 @@ def checkTansTable (tbl : TansTable) : Bool :=
   (tbl.decodeTbl.length == L) &&
   (tbl.symSpread.length == L) &&
   (tbl.freqs.sum == L) &&
+  (tbl.decodeTbl.map TansDecodeEntry.sym == tbl.symSpread) &&
+  (List.range nSyms).all (fun s =>
+    (tbl.symSpread.filter (fun x => x == s)).length == tbl.freqs.getD s 0) &&
   tbl.decodeTbl.all (fun e =>
     decide (e.sym < nSyms) &&
     decide (e.nbBits ≤ tbl.logL) &&
     decide (L ≤ e.newBase) &&
     decide (e.newBase + 2 ^ e.nbBits ≤ 2 * L)) &&
   (List.range nSyms).all (fun s =>
+    let sRanges := (tbl.decodeTbl.filter (fun e => e.sym == s)).map
+      (fun e => (e.newBase, e.newBase + 2 ^ e.nbBits))
     (List.range L).all (fun dx =>
       let x := L + dx
-      let hits := (tbl.decodeTbl.filter (fun e =>
-        e.sym == s && decide (e.newBase ≤ x) && decide (x < e.newBase + 2 ^ e.nbBits))).length
+      let hits := (sRanges.filter (fun r => decide (r.1 ≤ x) && decide (x < r.2))).length
       hits == 1))
 
 /-- **tANS Single-Step Bijection Theorem**:
@@ -1036,19 +1145,27 @@ theorem tans_encode_total_of_check (tbl : TansTable) (hchk : checkTansTable tbl 
       tbl.sizeL ≤ x' ∧ x' < 2 * tbl.sizeL := by
   unfold checkTansTable at hchk
   simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at hchk
-  obtain ⟨⟨⟨⟨⟨⟨_, _⟩, hlen⟩, _⟩, _⟩, _⟩, hcov⟩ := hchk
+  obtain ⟨⟨⟨⟨⟨⟨⟨⟨_, _⟩, hlen⟩, _⟩, _⟩, _⟩, _⟩, _⟩, hcov⟩ := hchk
   have hs_all := List.all_eq_true.mp hcov s (List.mem_range.mpr hs)
   have hx_eq := List.all_eq_true.mp hs_all (x - tbl.sizeL) (List.mem_range.mpr (by omega))
   simp only [beq_iff_eq] at hx_eq
   have hadd : tbl.sizeL + (x - tbl.sizeL) = x := by omega
   rw [hadd] at hx_eq
   -- Filter length = 1 implies there exists an element `e ∈ tbl.decodeTbl` matching `(s, x)`.
-  have hne : (tbl.decodeTbl.filter (fun e =>
-      e.sym == s && decide (e.newBase ≤ x) && decide (x < e.newBase + 2 ^ e.nbBits))) ≠ [] := by
+  let sRanges := (tbl.decodeTbl.filter (fun e => e.sym == s)).map
+    (fun e => (e.newBase, e.newBase + 2 ^ e.nbBits))
+  have hne : (sRanges.filter (fun r => decide (r.1 ≤ x) && decide (x < r.2))) ≠ [] := by
     intro hnil; rw [hnil] at hx_eq; simp at hx_eq
-  obtain ⟨e, he_mem⟩ := List.exists_mem_of_ne_nil _ hne
-  rw [List.mem_filter] at he_mem
-  obtain ⟨he_in, he_pred⟩ := he_mem
+  obtain ⟨r, hr_mem⟩ := List.exists_mem_of_ne_nil _ hne
+  rw [List.mem_filter] at hr_mem
+  obtain ⟨hr_in, hr_pred⟩ := hr_mem
+  rw [List.mem_map] at hr_in
+  obtain ⟨e, he_filt, rfl⟩ := hr_in
+  rw [List.mem_filter] at he_filt
+  obtain ⟨he_in, he_sym⟩ := he_filt
+  have he_pred : (e.sym == s && decide (e.newBase ≤ x) && decide (x < e.newBase + 2 ^ e.nbBits)) = true := by
+    simp only [Bool.and_eq_true] at hr_pred ⊢
+    exact ⟨⟨he_sym, hr_pred.1⟩, hr_pred.2⟩
   obtain ⟨y, hy_lt, hy_get⟩ := List.getElem_of_mem he_in
   have hy_ltL : y < tbl.sizeL := by omega
   -- Therefore `findSome?` on `List.range L` succeeds!
@@ -1204,7 +1321,7 @@ private theorem fusedTansWeylDot_aux (tbl : TansTable) (unfold : Nat → Vec8Int
                   rw [ih aa st1 bs1 (acc + dot8Int (unfold s) a) hlen' hr]
                   congr 1; omega
 
-/-- **Fused tANS → Weyl E8 → Dot Soundness Theorem**:
+/-- **Fused tANS → Weyl E8 → Dot Soundness Theorem (Scalar Model)**:
     The register-only fused pipeline (`fusedTansWeylDot`) produces the exact same
     dot product as full decompression followed by dense matrix-vector dot product! -/
 theorem fused_tans_weyl_dot_sound (tbl : TansTable) (unfold : Nat → Vec8Int)
@@ -1216,6 +1333,371 @@ theorem fused_tans_weyl_dot_sound (tbl : TansTable) (unfold : Nat → Vec8Int)
   have h := fusedTansWeylDot_aux tbl unfold syms acts initState finalState bs [] 0 hlen henc
   simpa using h
 
+/-- Signed `i16` packing for `z ∈ [-32768, 32767]`. -/
+def intToU16 (z : Int) : Nat :=
+  if z < 0 then (65536 + z).toNat % 65536 else z.toNat % 65536
+
+/-- Pack an 8D integer vector into a `v128` (`i16x8` lanes) matching Wasm `i16x8`. -/
+def packVec8I16 (v : Vec8Int) : BitVec 128 :=
+  packLanes16 ((List.finRange 8).map (fun i => intToU16 (v i)))
+
+/-- Sum the 4 signed `i32` lanes of a `v128` result of `evalLane .dotI16` (`i32x4.dot_i16x8_s`). -/
+def sumDotI16Lanes (dv : BitVec 128) : Int :=
+  sNat 32 (dv.toNat % 2 ^ 32) +
+  sNat 32 ((dv.toNat / 2 ^ 32) % 2 ^ 32) +
+  sNat 32 ((dv.toNat / 2 ^ 64) % 2 ^ 32) +
+  sNat 32 ((dv.toNat / 2 ^ 96) % 2 ^ 32)
+
+private theorem sNat16_intToU16 (z : Int) (hlo : -32768 ≤ z) (hhi : z ≤ 32767) :
+    sNat 16 (intToU16 z) = z := by
+  unfold sNat intToU16
+  split <;> split <;> omega
+
+private theorem mod_add_mul_base (x y B : Nat) (hx : x < B) :
+    (x + B * y) % B = x := by
+  rw [Nat.add_mul_mod_self_left, Nat.mod_eq_of_lt hx]
+
+private theorem div_add_mul_base (x y B : Nat) (hB : 0 < B) (hx : x < B) :
+    (x + B * y) / B = y := by
+  rw [Nat.add_mul_div_left x y hB, Nat.div_eq_of_lt hx, Nat.zero_add]
+
+private theorem lanes16Of128_packLanes16_getD (l : List Nat) (hlen : l.length = 8)
+    (hb : ∀ x ∈ l, x < 65536) (k : Nat) (hk : k < 8) :
+    (lanes16Of128 (packLanes16 l)).getD k 0 = l.getD k 0 := by
+  match hl : l with
+  | [x0, x1, x2, x3, x4, x5, x6, x7] =>
+      have b0 : x0 < 65536 := hb x0 (by simp)
+      have b1 : x1 < 65536 := hb x1 (by simp)
+      have b2 : x2 < 65536 := hb x2 (by simp)
+      have b3 : x3 < 65536 := hb x3 (by simp)
+      have b4 : x4 < 65536 := hb x4 (by simp)
+      have b5 : x5 < 65536 := hb x5 (by simp)
+      have b6 : x6 < 65536 := hb x6 (by simp)
+      have b7 : x7 < 65536 := hb x7 (by simp)
+      have hle2 : ∀ x y : Nat, x < 65536 →
+          x % 256 + 256 * (x / 256 % 256 + 256 * y) = x + 65536 * y := by
+        intro x y hx; omega
+      let N := x0 + 65536 * (x1 + 65536 * (x2 + 65536 * (x3 +
+               65536 * (x4 + 65536 * (x5 + 65536 * (x6 + 65536 * x7))))))
+      have hN_lt : N < 2 ^ 128 := by
+        have hstep : ∀ a b M : Nat, a < 65536 → b < M → a + 65536 * b < 65536 * M := by
+          intro a b M ha hb
+          have h1 : b + 1 ≤ M := hb
+          have h2 : 65536 * (b + 1) ≤ 65536 * M := Nat.mul_le_mul_left 65536 h1
+          omega
+        have h7 : x7 < 65536 := b7
+        have h6 : x6 + 65536 * x7 < 65536 * 65536 := hstep _ _ _ b6 h7
+        have h5 := hstep _ _ _ b5 h6
+        have h4 := hstep _ _ _ b4 h5
+        have h3 := hstep _ _ _ b3 h4
+        have h2 := hstep _ _ _ b2 h3
+        have h1 := hstep _ _ _ b1 h2
+        have h0 := hstep _ _ _ b0 h1
+        have hpow : 65536 * (65536 * (65536 * (65536 * (65536 * (65536 * (65536 * 65536)))))) = 2 ^ 128 := by decide
+        exact hpow ▸ h0
+      have hval : (packLanes16 [x0, x1, x2, x3, x4, x5, x6, x7]).toNat = N := by
+        simp only [packLanes16, packBytes128, List.flatMap, List.map, List.flatten, encodeLE,
+          decodeLE, List.append_eq, List.cons_append, List.nil_append, BitVec.toNat_ofNat]
+        rw [hle2 x7 0 b7, hle2 x6 _ b6, hle2 x5 _ b5, hle2 x4 _ b4,
+            hle2 x3 _ b3, hle2 x2 _ b2, hle2 x1 _ b1, hle2 x0 _ b0, Nat.mul_zero, Nat.add_zero]
+        exact Nat.mod_eq_of_lt hN_lt
+      have hB : 0 < 65536 := by decide
+      have d1 : N / 65536 = x1 + 65536 * (x2 + 65536 * (x3 +
+                65536 * (x4 + 65536 * (x5 + 65536 * (x6 + 65536 * x7))))) :=
+        div_add_mul_base _ _ 65536 hB b0
+      have d2 : N / 65536 ^ 2 = x2 + 65536 * (x3 +
+                65536 * (x4 + 65536 * (x5 + 65536 * (x6 + 65536 * x7)))) := by
+        rw [Nat.pow_succ, ← Nat.div_div_eq_div_mul, Nat.pow_one, d1]; exact div_add_mul_base _ _ 65536 hB b1
+      have d3 : N / 65536 ^ 3 = x3 + 65536 * (x4 + 65536 * (x5 + 65536 * (x6 + 65536 * x7))) := by
+        rw [Nat.pow_succ, ← Nat.div_div_eq_div_mul, d2]; exact div_add_mul_base _ _ 65536 hB b2
+      have d4 : N / 65536 ^ 4 = x4 + 65536 * (x5 + 65536 * (x6 + 65536 * x7)) := by
+        rw [Nat.pow_succ, ← Nat.div_div_eq_div_mul, d3]; exact div_add_mul_base _ _ 65536 hB b3
+      have d5 : N / 65536 ^ 5 = x5 + 65536 * (x6 + 65536 * x7) := by
+        rw [Nat.pow_succ, ← Nat.div_div_eq_div_mul, d4]; exact div_add_mul_base _ _ 65536 hB b4
+      have d6 : N / 65536 ^ 6 = x6 + 65536 * x7 := by
+        rw [Nat.pow_succ, ← Nat.div_div_eq_div_mul, d5]; exact div_add_mul_base _ _ 65536 hB b5
+      have d7 : N / 65536 ^ 7 = x7 := by
+        rw [Nat.pow_succ, ← Nat.div_div_eq_div_mul, d6]; exact div_add_mul_base _ _ 65536 hB b6
+      have hk_cases : k = 0 ∨ k = 1 ∨ k = 2 ∨ k = 3 ∨ k = 4 ∨ k = 5 ∨ k = 6 ∨ k = 7 := by omega
+      rcases hk_cases with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
+      · simp only [lanes16Of128, List.range, List.range.loop, List.map, List.getD_eq_getElem?_getD,
+          List.getElem?_cons_zero, Option.getD_some, hval, Nat.pow_zero, Nat.div_one]
+        exact mod_add_mul_base _ _ 65536 b0
+      · simp only [lanes16Of128, List.range, List.range.loop, List.map, List.getD_eq_getElem?_getD,
+          List.getElem?_cons_zero, List.getElem?_cons_succ, Option.getD_some, hval, Nat.pow_one, d1]
+        exact mod_add_mul_base _ _ 65536 b1
+      · simp only [lanes16Of128, List.range, List.range.loop, List.map, List.getD_eq_getElem?_getD,
+          List.getElem?_cons_zero, List.getElem?_cons_succ, Option.getD_some, hval, d2]
+        exact mod_add_mul_base _ _ 65536 b2
+      · simp only [lanes16Of128, List.range, List.range.loop, List.map, List.getD_eq_getElem?_getD,
+          List.getElem?_cons_zero, List.getElem?_cons_succ, Option.getD_some, hval, d3]
+        exact mod_add_mul_base _ _ 65536 b3
+      · simp only [lanes16Of128, List.range, List.range.loop, List.map, List.getD_eq_getElem?_getD,
+          List.getElem?_cons_zero, List.getElem?_cons_succ, Option.getD_some, hval, d4]
+        exact mod_add_mul_base _ _ 65536 b4
+      · simp only [lanes16Of128, List.range, List.range.loop, List.map, List.getD_eq_getElem?_getD,
+          List.getElem?_cons_zero, List.getElem?_cons_succ, Option.getD_some, hval, d5]
+        exact mod_add_mul_base _ _ 65536 b5
+      · simp only [lanes16Of128, List.range, List.range.loop, List.map, List.getD_eq_getElem?_getD,
+          List.getElem?_cons_zero, List.getElem?_cons_succ, Option.getD_some, hval, d6]
+        exact mod_add_mul_base _ _ 65536 b6
+      · simp only [lanes16Of128, List.range, List.range.loop, List.map, List.getD_eq_getElem?_getD,
+          List.getElem?_cons_zero, List.getElem?_cons_succ, Option.getD_some, hval, d7]
+        exact Nat.mod_eq_of_lt b7
+  | [] | [_] | [_, _] | [_, _, _] | [_, _, _, _] | [_, _, _, _, _]
+  | [_, _, _, _, _, _] | [_, _, _, _, _, _, _] | _::_::_::_::_::_::_::_::_::_ =>
+      simp at hlen
+
+private theorem int_mul_bound_256 (x y : Int)
+    (hx : -256 ≤ x ∧ x ≤ 256) (hy : -256 ≤ y ∧ y ≤ 256) :
+    -65536 ≤ x * y ∧ x * y ≤ 65536 := by
+  by_cases hx0 : 0 ≤ x <;> by_cases hy0 : 0 ≤ y
+  · have h1 : 0 ≤ x * y := Int.mul_nonneg hx0 hy0
+    have h2 : x * y ≤ 256 * 256 := Int.mul_le_mul hx.2 hy.2 hy0 (by omega)
+    omega
+  · have hy' : 0 ≤ -y := by omega
+    have h1 : 0 ≤ x * (-y) := Int.mul_nonneg hx0 hy'
+    have h2 : x * (-y) ≤ 256 * 256 := Int.mul_le_mul hx.2 (by omega) hy' (by omega)
+    have heq : x * (-y) = -(x * y) := Int.mul_neg x y
+    omega
+  · have hx' : 0 ≤ -x := by omega
+    have h1 : 0 ≤ (-x) * y := Int.mul_nonneg hx' hy0
+    have h2 : (-x) * y ≤ 256 * 256 := Int.mul_le_mul (by omega) hy.2 hy0 (by omega)
+    have heq : (-x) * y = -(x * y) := Int.neg_mul x y
+    omega
+  · have hx' : 0 ≤ -x := by omega
+    have hy' : 0 ≤ -y := by omega
+    have h1 : 0 ≤ (-x) * (-y) := Int.mul_nonneg hx' hy'
+    have h2 : (-x) * (-y) ≤ 256 * 256 := Int.mul_le_mul (by omega) (by omega) hy' (by omega)
+    have heq : (-x) * (-y) = x * y := Int.neg_mul_neg x y
+    omega
+
+private theorem sNat32_emod (z : Int) (hlo : -(2 ^ 31 : Int) ≤ z) (hhi : z < 2 ^ 31) :
+    sNat 32 (z % (2 ^ 32 : Int)).toNat = z := by
+  unfold sNat
+  split <;> omega
+
+private theorem digit_extract_4 (d0 d1 d2 d3 B : Nat) (hB : 0 < B)
+    (h0 : d0 < B) (h1 : d1 < B) (h2 : d2 < B) (h3 : d3 < B) :
+    let T := 0 + d0 * B ^ 0 + d1 * B ^ 1 + d2 * B ^ 2 + d3 * B ^ 3
+    T < B ^ 4 ∧
+    T % B = d0 ∧
+    (T / B) % B = d1 ∧
+    (T / B ^ 2) % B = d2 ∧
+    (T / B ^ 3) % B = d3 := by
+  intro T
+  have hT : T = d0 + B * (d1 + B * (d2 + B * d3)) := by
+    simp only [T, Nat.pow_succ, Nat.pow_zero, Nat.mul_one, Nat.zero_add, Nat.mul_add]
+    grind
+  have hstep : ∀ x y U : Nat, x < B → y < U → x + B * y < B * U := by
+    intro x y U hx hy
+    have hmul : B * (y + 1) ≤ B * U := Nat.mul_le_mul_left B hy
+    have hsucc : B * (y + 1) = B * y + B := Nat.mul_succ B y
+    omega
+  have hlt : d0 + B * (d1 + B * (d2 + B * d3)) < B ^ 4 := by
+    have a2 := hstep _ _ _ h2 h3
+    have a1 := hstep _ _ _ h1 a2
+    have a0 := hstep _ _ _ h0 a1
+    have hp : B * (B * (B * B)) = B ^ 4 := by simp [Nat.pow_succ]; grind
+    exact hp ▸ a0
+  have q1 : (d0 + B * (d1 + B * (d2 + B * d3))) / B = d1 + B * (d2 + B * d3) :=
+    div_add_mul_base _ _ B hB h0
+  have q2 : (d0 + B * (d1 + B * (d2 + B * d3))) / B ^ 2 = d2 + B * d3 := by
+    rw [show B ^ 2 = B * B by simp [Nat.pow_succ], ← Nat.div_div_eq_div_mul, q1]
+    exact div_add_mul_base _ _ B hB h1
+  have q3 : (d0 + B * (d1 + B * (d2 + B * d3))) / B ^ 3 = d3 := by
+    rw [show B ^ 3 = B ^ 2 * B by simp [Nat.pow_succ], ← Nat.div_div_eq_div_mul, q2]
+    exact div_add_mul_base _ _ B hB h2
+  rw [hT]
+  refine ⟨hlt, mod_add_mul_base _ _ B h0, ?_, ?_, ?_⟩
+  · rw [q1]; exact mod_add_mul_base _ _ B h1
+  · rw [q2]; exact mod_add_mul_base _ _ B h2
+  · rw [q3]; exact Nat.mod_eq_of_lt h3
+
+private theorem foldl_range4 {α : Type} (f : α → Nat → α) (init : α) :
+    (List.range 4).foldl f init = f (f (f (f init 0) 1) 2) 3 := rfl
+
+private theorem laneDot_sumDotI16Lanes (va vb : BitVec 128) :
+    let la := lanes16Of128 va
+    let lb := lanes16Of128 vb
+    let l (j : Nat) : Int :=
+      sNat 16 (la.getD (2 * j) 0) * sNat 16 (lb.getD (2 * j) 0) +
+      sNat 16 (la.getD (2 * j + 1) 0) * sNat 16 (lb.getD (2 * j + 1) 0)
+    sumDotI16Lanes (laneDot va vb) =
+      sNat 32 (l 0 % (2 ^ 32 : Int)).toNat +
+      sNat 32 (l 1 % (2 ^ 32 : Int)).toNat +
+      sNat 32 (l 2 % (2 ^ 32 : Int)).toNat +
+      sNat 32 (l 3 % (2 ^ 32 : Int)).toNat := by
+  dsimp only
+  let la := lanes16Of128 va
+  let lb := lanes16Of128 vb
+  let l (j : Nat) : Int :=
+    sNat 16 (la.getD (2 * j) 0) * sNat 16 (lb.getD (2 * j) 0) +
+    sNat 16 (la.getD (2 * j + 1) 0) * sNat 16 (lb.getD (2 * j + 1) 0)
+  have hlt : ∀ z : Int, (z % (2 ^ 32 : Int)).toNat < 2 ^ 32 := by
+    intro z
+    have h1 := Int.emod_lt_of_pos z (by omega : (0 : Int) < 2 ^ 32)
+    omega
+  have hB : 0 < (2 ^ 32 : Nat) := by omega
+  have hpow2 : (2 ^ 32 : Nat) ^ 2 = 2 ^ 64 := by rw [← Nat.pow_mul]
+  have hpow3 : (2 ^ 32 : Nat) ^ 3 = 2 ^ 96 := by rw [← Nat.pow_mul]
+  have hpow4 : (2 ^ 32 : Nat) ^ 4 = 2 ^ 128 := by rw [← Nat.pow_mul]
+  have hdig := digit_extract_4
+    (l 0 % (2 ^ 32 : Int)).toNat
+    (l 1 % (2 ^ 32 : Int)).toNat
+    (l 2 % (2 ^ 32 : Int)).toNat
+    (l 3 % (2 ^ 32 : Int)).toNat
+    (2 ^ 32) hB (hlt (l 0)) (hlt (l 1)) (hlt (l 2)) (hlt (l 3))
+  obtain ⟨hlt4, he0, he1, he2, he3⟩ := hdig
+  rw [hpow4] at hlt4
+  rw [hpow2] at he2
+  rw [hpow3] at he3
+  have htot : (laneDot va vb).toNat =
+      0 + (l 0 % (2 ^ 32 : Int)).toNat * (2 ^ 32) ^ 0 +
+          (l 1 % (2 ^ 32 : Int)).toNat * (2 ^ 32) ^ 1 +
+          (l 2 % (2 ^ 32 : Int)).toNat * (2 ^ 32) ^ 2 +
+          (l 3 % (2 ^ 32 : Int)).toNat * (2 ^ 32) ^ 3 := by
+    unfold laneDot
+    rw [BitVec.toNat_ofNat, foldl_range4]
+    exact Nat.mod_eq_of_lt hlt4
+  unfold sumDotI16Lanes
+  rw [htot, he0, he1, he2, he3]
+
+/-- **SIMD128 `i32x4.dot_i16x8_s` Exactness Theorem**:
+    For any 8D integer vectors `w, a : Vec8Int` with `|w_i| ≤ 256, |a_i| ≤ 256`,
+    executing Wasm SIMD128 `evalLane .dotI16 (packVec8I16 w) (packVec8I16 a)` and
+    summing its 4 signed `i32` lanes equals the exact integer dot product `dot8Int w a`! -/
+theorem evalLane_dotI16_exact (w a : Vec8Int)
+    (hw : ∀ i : Fin 8, -256 ≤ w i ∧ w i ≤ 256)
+    (ha : ∀ i : Fin 8, -256 ≤ a i ∧ a i ≤ 256) :
+    sumDotI16Lanes (evalLane .dotI16 (packVec8I16 w) (packVec8I16 a)).1 = dot8Int w a := by
+  have hlt_u16 : ∀ (f : Vec8Int), ∀ x ∈ (List.finRange 8).map (fun i => intToU16 (f i)), x < 65536 := by
+    intro f x hx
+    rw [List.mem_map] at hx
+    obtain ⟨i, _, rfl⟩ := hx
+    unfold intToU16; split <;> exact Nat.mod_lt _ (by decide)
+  have hgetW : ∀ k : Nat, (hk : k < 8) →
+      (lanes16Of128 (packVec8I16 w)).getD k 0 = intToU16 (w ⟨k, hk⟩) := by
+    intro k hk
+    unfold packVec8I16
+    rw [lanes16Of128_packLanes16_getD _ (by simp) (hlt_u16 w) k hk]
+    match k with
+    | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 => rfl
+  have hgetA : ∀ k : Nat, (hk : k < 8) →
+      (lanes16Of128 (packVec8I16 a)).getD k 0 = intToU16 (a ⟨k, hk⟩) := by
+    intro k hk
+    unfold packVec8I16
+    rw [lanes16Of128_packLanes16_getD _ (by simp) (hlt_u16 a) k hk]
+    match k with
+    | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 => rfl
+  have hsW : ∀ i : Fin 8, sNat 16 (intToU16 (w i)) = w i := fun i =>
+    sNat16_intToU16 (w i) (by have := hw i; omega) (by have := hw i; omega)
+  have hsA : ∀ i : Fin 8, sNat 16 (intToU16 (a i)) = a i := fun i =>
+    sNat16_intToU16 (a i) (by have := ha i; omega) (by have := ha i; omega)
+  have heval : (evalLane .dotI16 (packVec8I16 w) (packVec8I16 a)).1 =
+      laneDot (packVec8I16 w) (packVec8I16 a) := rfl
+  rw [heval, laneDot_sumDotI16Lanes]
+  dsimp only
+  rw [show 2 * 0 = 0 from rfl, show 2 * 0 + 1 = 1 from rfl,
+      show 2 * 1 = 2 from rfl, show 2 * 1 + 1 = 3 from rfl,
+      show 2 * 2 = 4 from rfl, show 2 * 2 + 1 = 5 from rfl,
+      show 2 * 3 = 6 from rfl, show 2 * 3 + 1 = 7 from rfl]
+  rw [hgetW 0 (by omega), hgetA 0 (by omega), hgetW 1 (by omega), hgetA 1 (by omega),
+      hgetW 2 (by omega), hgetA 2 (by omega), hgetW 3 (by omega), hgetA 3 (by omega),
+      hgetW 4 (by omega), hgetA 4 (by omega), hgetW 5 (by omega), hgetA 5 (by omega),
+      hgetW 6 (by omega), hgetA 6 (by omega), hgetW 7 (by omega), hgetA 7 (by omega)]
+  simp only [hsW, hsA]
+  have hb0 : -(2 ^ 31 : Int) ≤ w 0 * a 0 + w 1 * a 1 ∧ w 0 * a 0 + w 1 * a 1 < 2 ^ 31 := by
+    have := int_mul_bound_256 (w 0) (a 0) (hw 0) (ha 0)
+    have := int_mul_bound_256 (w 1) (a 1) (hw 1) (ha 1); omega
+  have hb1 : -(2 ^ 31 : Int) ≤ w 2 * a 2 + w 3 * a 3 ∧ w 2 * a 2 + w 3 * a 3 < 2 ^ 31 := by
+    have := int_mul_bound_256 (w 2) (a 2) (hw 2) (ha 2)
+    have := int_mul_bound_256 (w 3) (a 3) (hw 3) (ha 3); omega
+  have hb2 : -(2 ^ 31 : Int) ≤ w 4 * a 4 + w 5 * a 5 ∧ w 4 * a 4 + w 5 * a 5 < 2 ^ 31 := by
+    have := int_mul_bound_256 (w 4) (a 4) (hw 4) (ha 4)
+    have := int_mul_bound_256 (w 5) (a 5) (hw 5) (ha 5); omega
+  have hb3 : -(2 ^ 31 : Int) ≤ w 6 * a 6 + w 7 * a 7 ∧ w 6 * a 6 + w 7 * a 7 < 2 ^ 31 := by
+    have := int_mul_bound_256 (w 6) (a 6) (hw 6) (ha 6)
+    have := int_mul_bound_256 (w 7) (a 7) (hw 7) (ha 7); omega
+  change sNat 32 ((w 0 * a 0 + w 1 * a 1) % (2 ^ 32 : Int)).toNat +
+      sNat 32 ((w 2 * a 2 + w 3 * a 3) % (2 ^ 32 : Int)).toNat +
+      sNat 32 ((w 4 * a 4 + w 5 * a 5) % (2 ^ 32 : Int)).toNat +
+      sNat 32 ((w 6 * a 6 + w 7 * a 7) % (2 ^ 32 : Int)).toNat = dot8Int w a
+  rw [sNat32_emod _ hb0.1 hb0.2, sNat32_emod _ hb1.1 hb1.2,
+      sNat32_emod _ hb2.1 hb2.2, sNat32_emod _ hb3.1 hb3.2]
+  unfold dot8Int
+  omega
+
+/-- Fused register-only `tANS decode → Weyl E8 unfold → Wasm SIMD128 evalLane .dotI16` pipeline. -/
+def fusedTansWeylDotV128 (tbl : TansTable) (unfold : Nat → Vec8Int) :
+    Nat → Nat → List Bool → List Vec8Int → Int → Option Int
+  | 0, _, _, _, acc => some acc
+  | _, _, _, [], acc => some acc
+  | n + 1, st, bs, a :: aa, acc =>
+      match tansDecodeStep tbl st bs with
+      | none => none
+      | some (s, st1, bs1) =>
+          let dv := (evalLane .dotI16 (packVec8I16 (unfold s)) (packVec8I16 a)).1
+          fusedTansWeylDotV128 tbl unfold n st1 bs1 aa (acc + sumDotI16Lanes dv)
+
+private theorem fusedTansWeylDotV128_aux (tbl : TansTable) (unfold : Nat → Vec8Int)
+    (hw : ∀ s, ∀ i : Fin 8, -256 ≤ unfold s i ∧ unfold s i ≤ 256)
+    (syms : List Nat) (acts : List Vec8Int)
+    (ha : ∀ a ∈ acts, ∀ i : Fin 8, -256 ≤ a i ∧ a i ≤ 256)
+    (initState finalState : Nat) (bs tail : List Bool) (acc : Int)
+    (hlen : syms.length = acts.length)
+    (henc : tansEncodeStream tbl syms initState = some (finalState, bs)) :
+    fusedTansWeylDotV128 tbl unfold syms.length finalState (bs ++ tail) acts acc =
+    some (acc + denseWeylDot unfold syms acts) := by
+  induction syms generalizing acts finalState bs acc with
+  | nil =>
+      cases acts with
+      | nil => simp [fusedTansWeylDotV128, denseWeylDot]
+      | cons _ _ => simp at hlen
+  | cons s rest ih =>
+      cases acts with
+      | nil => simp at hlen
+      | cons a aa =>
+          simp only [tansEncodeStream] at henc
+          cases hr : tansEncodeStream tbl rest initState with
+          | none => simp [hr] at henc
+          | some p1 =>
+              rcases p1 with ⟨st1, bs1⟩
+              simp only [hr] at henc
+              cases hs : tansEncodeStep tbl s st1 with
+              | none => simp [hs] at henc
+              | some p2 =>
+                  rcases p2 with ⟨st2, b⟩
+                  simp only [hs, Option.some.injEq, Prod.mk.injEq] at henc
+                  obtain ⟨hf, hbs⟩ := henc
+                  subst hf hbs
+                  simp only [List.length_cons, fusedTansWeylDotV128, List.append_assoc, denseWeylDot]
+                  rw [tans_step_roundtrip tbl s st1 st2 b (bs1 ++ tail) hs]
+                  dsimp only
+                  have ha0 : ∀ i : Fin 8, -256 ≤ a i ∧ a i ≤ 256 := ha a (by simp)
+                  rw [evalLane_dotI16_exact (unfold s) a (hw s) ha0]
+                  have hlen' : rest.length = aa.length := by simp at hlen; omega
+                  have ha' : ∀ a' ∈ aa, ∀ i : Fin 8, -256 ≤ a' i ∧ a' i ≤ 256 :=
+                    fun a' hm => ha a' (by simp [hm])
+                  rw [ih aa ha' st1 bs1 (acc + dot8Int (unfold s) a) hlen' hr]
+                  congr 1; omega
+
+/-- **Fused tANS → Weyl E8 → SIMD128 `i32x4.dot_i16x8_s` Pipeline Soundness Theorem**:
+    Executing the register-only fused pipeline directly over Wasm SIMD128 `evalLane .dotI16`
+    produces the exact same result as decompressing the full weight stream and running
+    dense dot products! -/
+theorem fused_tans_weyl_dot_v128_sound (tbl : TansTable) (unfold : Nat → Vec8Int)
+    (hw : ∀ s, ∀ i : Fin 8, -256 ≤ unfold s i ∧ unfold s i ≤ 256)
+    (syms : List Nat) (acts : List Vec8Int)
+    (ha : ∀ a ∈ acts, ∀ i : Fin 8, -256 ≤ a i ∧ a i ≤ 256)
+    (initState finalState : Nat) (bs : List Bool)
+    (hlen : syms.length = acts.length)
+    (henc : tansEncodeStream tbl syms initState = some (finalState, bs)) :
+    fusedTansWeylDotV128 tbl unfold syms.length finalState bs acts 0 =
+    some (denseWeylDot unfold syms acts) := by
+  have h := fusedTansWeylDotV128_aux tbl unfold hw syms acts ha initState finalState bs [] 0 hlen henc
+  simpa using h
+
 /-! ## 5. Concrete Phase 9 Certificates & Anti-Vacuity Positive + Negative Witnesses -/
 
 /-- Concrete integral Cayley octonions witnessing non-trivial Degen 8-square norm. -/
@@ -1223,32 +1705,39 @@ def sampleOctA : Octonion := ⟨2, -1, 3, 0, -2, 1, 1, -1⟩
 def sampleOctB : Octonion := ⟨1, 2, -1, 2, 0, -1, 2, 1⟩
 
 /-- Concrete Weyl fundamental chamber representative in `2*E8` (`D8` even coset, sum = 8 ≡ 0 mod 4)
-    and a valid signed-permutation cert with even popcount (`0b00001010`, popcnt = 2). -/
+    and a valid signed-permutation cert with even popcount (`0b00110000`, popcnt = 2). -/
 def revPerm8 : Fin 8 → Fin 8 := fun i => ⟨7 - i.val, by omega⟩
 
 def goodWeylCert : WeylChamberCert :=
   { chamber := [2, 2, 2, 2, 0, 0, 0, 0]
     op := { perm := revPerm8, invPerm := revPerm8, signMask := 0b00110000 }
+    applyH4x2 := false
     expected := [0, 0, 0, 0, -2, -2, 2, 2] }
+
+/-- Concrete Weyl cert exercising the block-Hadamard involution `weylH4x2` in `W(E8)`:
+    maps `D8+1` vector `[1,1,1,1,1,1,1,1]` (odd coset) → `D8` vector `[2,0,0,0,2,0,0,0]` (even coset)! -/
+def goodWeylCertH4 : WeylChamberCert :=
+  { chamber := [1, 1, 1, 1, 1, 1, 1, 1]
+    op := { perm := id, invPerm := id, signMask := 0 }
+    applyH4x2 := true
+    expected := [2, 0, 0, 0, 2, 0, 0, 0] }
 
 /-- Mutated Weyl cert with odd sign-flip popcount (`0b00010000`, popcnt = 1): MUST be rejected! -/
 def badWeylCertOddSigns : WeylChamberCert :=
   { chamber := [2, 2, 2, 2, 0, 0, 0, 0]
     op := { perm := revPerm8, invPerm := revPerm8, signMask := 0b00010000 }
+    applyH4x2 := false
     expected := [0, 0, 0, 0, -2, 2, 2, 2] }
 
-/-- Mutated Weyl cert with non-E8 chamber (`sum = 2 mod 4`): MUST be rejected! -/
+/-- Mutated Weyl cert with non-E8 chamber (`sum = 2 mod 4`) + Hadamard flag: MUST be rejected! -/
 def badWeylCertNonE8 : WeylChamberCert :=
   { chamber := [2, 0, 0, 0, 0, 0, 0, 0]
     op := { perm := revPerm8, invPerm := revPerm8, signMask := 0 }
-    expected := [0, 0, 0, 0, 0, 0, 0, 2] }
+    applyH4x2 := true
+    expected := [0, 0, 0, 0, 1, -1, -1, 1] }
 
 /-- Concrete 8-state (`L = 8, R = 3`) 3-symbol skewed tANS table:
-    frequencies `[4, 2, 2]` (entropy `1.5` bits/sym vs `2` bits fixed-width!),
-    bijectively partitioning `[8, 16)` for every symbol `s ∈ {0, 1, 2}`.
-    - Symbol 0 (`f=4`): occ 0..3 → `u ∈ {4,5,6,7}`, `nbBits=1`, bases `8, 10, 12, 14` (ranges `[8,10),[10,12),[12,14),[14,16)`).
-    - Symbol 1 (`f=2`): occ 0..1 → `u ∈ {2,3}`, `nbBits=2`, bases `8, 12` (ranges `[8,12),[12,16)`).
-    - Symbol 2 (`f=2`): occ 0..1 → `u ∈ {2,3}`, `nbBits=2`, bases `8, 12` (ranges `[8,12),[12,16)`). -/
+    frequencies `[4, 2, 2]` (entropy `1.5` bits/sym vs `2` bits fixed-width!). -/
 def sampleTans8Table : TansTable :=
   { logL := 3
     freqs := [4, 2, 2]
@@ -1263,6 +1752,30 @@ def sampleTans8Table : TansTable :=
         { sym := 0, nbBits := 1, newBase := 14 },
         { sym := 2, nbBits := 2, newBase := 12 } ] }
 
+/-- Exact 16-state (`L = 16, R = 4`) 4-symbol skewed tANS table (`freqs = [9, 4, 2, 1]`,
+    Shannon entropy `1.592` bits/sym) baked into `cartridges/bench/phase9_octonion_tans_bench.Wrela`. -/
+def benchTans16Table : TansTable :=
+  { logL := 4
+    freqs := [9, 4, 2, 1]
+    symSpread := [0, 0, 1, 3, 0, 1, 2, 0, 0, 2, 0, 0, 1, 0, 0, 1]
+    decodeTbl :=
+      [ { sym := 0, nbBits := 1, newBase := 18 },
+        { sym := 0, nbBits := 1, newBase := 20 },
+        { sym := 1, nbBits := 2, newBase := 16 },
+        { sym := 3, nbBits := 4, newBase := 16 },
+        { sym := 0, nbBits := 1, newBase := 22 },
+        { sym := 1, nbBits := 2, newBase := 20 },
+        { sym := 2, nbBits := 3, newBase := 16 },
+        { sym := 0, nbBits := 1, newBase := 24 },
+        { sym := 0, nbBits := 1, newBase := 26 },
+        { sym := 2, nbBits := 3, newBase := 24 },
+        { sym := 0, nbBits := 1, newBase := 28 },
+        { sym := 0, nbBits := 1, newBase := 30 },
+        { sym := 1, nbBits := 2, newBase := 24 },
+        { sym := 0, nbBits := 0, newBase := 16 },
+        { sym := 0, nbBits := 0, newBase := 17 },
+        { sym := 1, nbBits := 2, newBase := 28 } ] }
+
 /-- Mutated tANS table with overlapping decode ranges (missing state 14 for sym 0): MUST be rejected! -/
 def badTans8TableOverlap : TansTable :=
   { sampleTans8Table with
@@ -1276,19 +1789,26 @@ def badTans8TableOverlap : TansTable :=
         { sym := 0, nbBits := 1, newBase := 12 }, -- corrupted duplicate base 12 instead of 14
         { sym := 2, nbBits := 2, newBase := 12 } ] }
 
+/-- Mutated tANS table with mismatched frequency table: MUST be rejected! -/
+def badTans8TableFreqMismatch : TansTable :=
+  { sampleTans8Table with freqs := [5, 2, 1] }
+
 /-- **Phase 9 Anti-Vacuity Positive + Negative Witnesses** (proved by kernel reduction):
-    Every Phase 9 certificate checker accepts valid mathematical certificates and
-    strictly rejects corrupted/mutated certificates, and concrete tANS stream
-    encode→decode round-trips with fractional-bit compression (7 symbols in 10 bits = 1.43 b/sym!). -/
+    Every Phase 9 certificate checker accepts valid mathematical certificates (including
+    Hadamard `weylH4x2` and the exact 16-state `[9,4,2,1]` benchmark tANS table) and
+    strictly rejects corrupted/mutated certificates. -/
 theorem phase9_anti_vacuity_witnesses :
     (octNorm (octMul sampleOctA sampleOctB) == octNorm sampleOctA * octNorm sampleOctB) = true ∧
     (octNorm sampleOctA == 21) = true ∧
     (octNorm sampleOctB == 16) = true ∧
     checkWeylChamberCert goodWeylCert = true ∧
+    checkWeylChamberCert goodWeylCertH4 = true ∧
     checkWeylChamberCert badWeylCertOddSigns = false ∧
     checkWeylChamberCert badWeylCertNonE8 = false ∧
     checkTansTable sampleTans8Table = true ∧
+    checkTansTable benchTans16Table = true ∧
     checkTansTable badTans8TableOverlap = false ∧
+    checkTansTable badTans8TableFreqMismatch = false ∧
     (match tansEncodeStream sampleTans8Table [0, 1, 0, 0, 2, 0, 1] 8 with
      | some (st, bs) =>
          bs.length == 10 &&
