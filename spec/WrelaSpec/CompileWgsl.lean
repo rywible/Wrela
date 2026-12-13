@@ -859,6 +859,7 @@ private def wgslCoerceToU32 (srcTy : Ty) (expr : String) : String :=
 
 private def wgslCoerceToTy (srcTy dstTy : Ty) (expr : String) : String :=
   match srcTy, dstTy with
+  | _, .void => "0u"
   | .i64, .i64 => expr
   | .v128, .v128 => expr
   | .i64, .v128 => "vec4<u32>((" ++ expr ++ ").x, (" ++ expr ++ ").y, 0u, 0u)"
@@ -1089,9 +1090,12 @@ private def emitWgslStmt (sh : WgslShader) (scope : List (String × Ty)) (retTy 
           emitWgslStmt sh scope retTy fuel (ind + 1) brkVar? e ++
           pad ++ "}\n"
       | .whileStmt cond body =>
+          let lbv := "w_lbrk_" ++ toString fuel ++ "_" ++ toString ind
+          pad ++ "var " ++ lbv ++ ": bool = false;\n" ++
           pad ++ "loop {\n" ++
           emitWgslIndent (ind + 1) ++ "if !" ++ wgslCondTruthy scope cond ++ " { break; }\n" ++
-          emitWgslStmt sh scope retTy fuel (ind + 1) none body ++
+          emitWgslStmt sh scope retTy fuel (ind + 1) (some lbv) body ++
+          emitWgslIndent (ind + 1) ++ "if (" ++ lbv ++ ") { break; }\n" ++
           pad ++ "}\n"
       | .matchStmt scrut arms defS =>
           let scS := wgslCoerceToU32 (wgslExprTy scope scrut) (emitWgslExpr scope scrut)
@@ -1100,7 +1104,10 @@ private def emitWgslStmt (sh : WgslShader) (scope : List (String × Ty)) (retTy 
           emitWgslIndent (ind + 1) ++ "default: {\n" ++
           emitWgslStmt sh scope retTy fuel (ind + 2) brkVar? defS ++
           emitWgslIndent (ind + 1) ++ "}\n" ++
-          pad ++ "}\n"
+          pad ++ "}\n" ++
+          (match brkVar? with
+           | some bv => pad ++ "if (" ++ bv ++ ") { break; }\n"
+           | none => "")
       | .breakStmt =>
           match brkVar? with
           | some bv => pad ++ bv ++ " = true;\n" ++ pad ++ "break;\n"
@@ -1592,10 +1599,10 @@ def wgslRuntimePreamble : String :=
 "  }\n" ++
 "  return r;\n" ++
 "}\n\n" ++
-"fn w_v128_extract8(a: vec4<u32>, i: u32) -> u32 { return w_v128_get_byte(a, i & 15u); }\n" ++
-"fn w_v128_extract16(a: vec4<u32>, i: u32) -> u32 { return w_v128_get_u16(a, i & 7u); }\n" ++
-"fn w_v128_insert8(a: vec4<u32>, i: u32, v: u32) -> vec4<u32> { return w_v128_set_byte(a, i & 15u, v); }\n" ++
-"fn w_v128_insert16(a: vec4<u32>, i: u32, v: u32) -> vec4<u32> { return w_v128_set_u16(a, i & 7u, v); }\n\n" ++
+"fn w_v128_extract8(a: vec4<u32>, i: u32) -> u32 { if (i >= 16u) { return 0u; } return w_v128_get_byte(a, i); }\n" ++
+"fn w_v128_extract16(a: vec4<u32>, i: u32) -> u32 { if (i >= 8u) { return 0u; } return w_v128_get_u16(a, i); }\n" ++
+"fn w_v128_insert8(a: vec4<u32>, i: u32, v: u32) -> vec4<u32> { if (i >= 16u) { return a; } return w_v128_set_byte(a, i, v); }\n" ++
+"fn w_v128_insert16(a: vec4<u32>, i: u32, v: u32) -> vec4<u32> { if (i >= 8u) { return a; } return w_v128_set_u16(a, i, v); }\n\n" ++
 "fn w_dot4_i8_packed(a: u32, b: u32) -> i32 {\n" ++
 "  let a0 = (bitcast<i32>(a) << 24u) >> 24u;\n" ++
 "  let b0 = (bitcast<i32>(b) << 24u) >> 24u;\n" ++

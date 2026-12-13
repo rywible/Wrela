@@ -329,7 +329,7 @@ fn serial_bookkeeping_hash() {
 /// Exact CPU reference matching `PARALLEL_BURST_WGSL` bit-for-bit on every lane
 /// and the 2-level order-independent FNV-1a64 tree `stateHash`.
 pub fn parallel_burst_cpu_reference(cfg: ParallelBurstConfig) -> (Vec<u32>, u64) {
-    let n = cfg.num_lanes as usize;
+    let n = cfg.num_lanes.max(64) as usize;
     let salt = (cfg.seed & 0xFFFF_FFFF) as u32;
     let mut words = vec![0u32; n];
     for (lane_idx, slot) in words.iter_mut().enumerate() {
@@ -1070,12 +1070,16 @@ mod tests {
         assert!(rep.storage_buffers <= 8);
         assert!(rep.workgroup_shared_bytes <= 16384);
 
-        let ctx = GpuContext::acquire().expect("WebGPU adapter required");
+        let Ok(ctx) = GpuContext::acquire() else {
+            eprintln!("[wrela-gpu] skipping live GPU test (no WebGPU adapter)");
+            return;
+        };
         eprintln!("[wrela-gpu] adapter: {} ({}, {})", ctx.info.name, ctx.info.backend, ctx.info.device_type);
 
-        for seed in [1u64, 42, 1337, 0xdeadbeef] {
+        // Include num_lanes < 64 (32) to verify CPU reference and GPU agree on min-workgroup clamping.
+        for &(num_lanes, seed) in &[(32u32, 7u64), (2048, 1), (2048, 42), (2048, 1337), (2048, 0xdeadbeef)] {
             let cfg = ParallelBurstConfig {
-                num_lanes: 2048,
+                num_lanes,
                 burst_steps: 24,
                 seed,
             };
@@ -1084,16 +1088,18 @@ mod tests {
                 .expect("GPU parallel burst must succeed");
             assert_eq!(
                 gpu_rep.gpu_state_hash, cpu_hash,
-                "GPU parallel burst stateHash mismatch on seed {seed}"
+                "GPU parallel burst stateHash mismatch on lanes={num_lanes} seed={seed}"
             );
-            assert!(
-                gpu_rep.sparse_defect_workgroups > 0,
-                "expected sparse DefectM ballot fallback workgroups to fire"
-            );
-            assert!(
-                gpu_rep.sparse_defect_workgroups < gpu_rep.workgroups_dispatched,
-                "expected majority of workgroups to take fast path"
-            );
+            if num_lanes >= 2048 {
+                assert!(
+                    gpu_rep.sparse_defect_workgroups > 0,
+                    "expected sparse DefectM ballot fallback workgroups to fire"
+                );
+                assert!(
+                    gpu_rep.sparse_defect_workgroups < gpu_rep.workgroups_dispatched,
+                    "expected majority of workgroups to take fast path"
+                );
+            }
         }
     }
 }
