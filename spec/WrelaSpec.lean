@@ -22,6 +22,7 @@ import WrelaSpec.CompileDev
 import WrelaSpec.CompileDevSteps
 import WrelaSpec.CompileDevSound
 import WrelaSpec.Rvsdg
+import WrelaSpec.SpeculativeSuperopt
 import WrelaSpec.RewriteRules
 import WrelaSpec.CompileProd
 import WrelaSpec.Schedules

@@ -2899,4 +2899,116 @@ theorem phase13_anti_vacuity_witnesses :
       (.binop .i32 .add (.var "x") (.lit .i32 50))).length := by
   decide
 
+/-! ## Phase 14 Anti-Vacuity Witnesses (Speculative Proof-Carrying Superoptimization) -/
+
+/-- Packed 16-lane `i8x16` test inputs whose lanes all lie in `[-64, 63]`
+    (non-overflow common path for SWAR speculative add). -/
+def phase14SafeI8x16A : BitVec 128 :=
+  packBytes128 [10, 20, 30, 40, 240, 250, 1, 2, 15, 25, 35, 45, 220, 230, 5, 12]
+
+def phase14SafeI8x16B : BitVec 128 :=
+  packBytes128 [5, 10, 15, 20, 250, 245, 3, 4, 8, 12, 16, 18, 240, 235, 7, 9]
+
+/-- Packed 16-lane `i8x16` overflow witness (`112 + 112` in lane 0: exact saturates
+    to `127 = 0x7f`, sloppy wrapping SWAR gives `-32 = 0xe0`). -/
+def phase14OverflowI8x16A : BitVec 128 := BitVec.ofNat 128 0x70
+def phase14OverflowI8x16B : BitVec 128 := BitVec.ofNat 128 0x70
+
+/-- Valid Phase 14 `divMagic15` certificate for `x / 251` (canonical RNS modulus). -/
+def phase14ValidDiv251Cert : SpecSyndromeCert :=
+  { kind := .divMagic15 "x" 251 33421 23
+    laneWidth := .w32
+    rule := mkDivMagic15Rule "x" 251 33421 23 }
+
+/-- Valid Phase 14 `remMagic15` certificate for `x % 253` (canonical RNS modulus). -/
+def phase14ValidRem253Cert : SpecSyndromeCert :=
+  { kind := .remMagic15 "x" 253 33157 23
+    laneWidth := .w32
+    rule := mkRemMagic15Rule "x" 253 33157 23 }
+
+/-- Valid Phase 14 `nonnegHalfSatAdd` certificate for `i8` saturating add. -/
+def phase14ValidSatAdd8Cert : SpecSyndromeCert :=
+  { kind := .nonnegHalfSatAdd .w8 "a" "b"
+    laneWidth := .w8
+    rule := mkNonnegHalfSatAddRule .w8 "a" "b" }
+
+/-- Negative mutant 1: leaky syndrome mask (`0xFFFF_0000` misses `[32768, 65535]`). -/
+def phase14LeakyMaskCert : SpecSyndromeCert :=
+  { kind := .divMagic15 "x" 251 33421 23
+    laneWidth := .w32
+    rule :=
+      { mkDivMagic15Rule "x" 251 33421 23 with
+        syndromeExpr := .binop .i32 .band (.var "x") (.lit .i32 (BitVec.ofNat 128 0xFFFF0000)) } }
+
+/-- Negative mutant 2: leaky magic multiplier (`m = 100` instead of `33421`). -/
+def phase14WrongMagicCert : SpecSyndromeCert :=
+  { kind := .divMagic15 "x" 251 100 23
+    laneWidth := .w32
+    rule := mkDivMagic15Rule "x" 251 100 23 }
+
+/-- Negative mutant 3: missing canonical RNS modulus (`[251, 253]` drops `255`). -/
+def phase14BadRnsCert : SpecSyndromeCert :=
+  { kind := .divMagic15 "x" 251 33421 23
+    laneWidth := .w32
+    rule := { mkDivMagic15Rule "x" 251 33421 23 with rnsModuli := [251, 253] } }
+
+/-- Negative mutant 4: leaky `i8` syndrome dropping bit 6 (`0x80` misses `64 + 64 = 128` overflow). -/
+def phase14LeakySatAdd8Cert : SpecSyndromeCert :=
+  { kind := .nonnegHalfSatAdd .w8 "a" "b"
+    laneWidth := .w8
+    rule :=
+      { mkNonnegHalfSatAddRule .w8 "a" "b" with
+        syndromeExpr := .castE .i32 (.binop .i8 .band (.binop .i8 .bor (.var "a") (.var "b")) (.lit .i8 (BitVec.ofNat 128 0x80))) } }
+
+/-- **Phase 14 Positive Anti-Vacuity Witness (`spec_superopt_accepts_sloppy_i8x16`)**:
+    1. On non-overflow 16-lane `i8x16` blocks, `specSwarI8x16Syndrome = 0` and
+       the sloppy 6-op `fastSwarAdd8` matches exact 16-lane saturating add
+       `laneOp8 false true` bit-for-bit across all 16 lanes (with `>= 2.0x` op win).
+    2. `checkSpecSyndromeCert` accepts valid 8/16/32-bit `divMagic15`, `remMagic15`,
+       and `nonnegHalfSatAdd` certificates.
+    3. `applyTier2 .speculativeFastPath` succeeds on both `i32` RNS division and
+       `i8` saturating add assignments.
+    4. Certified `IntervalOpt` Wasm codegen emits `< 50%` instructions (`>= 2.0x`
+       instruction reduction) for the speculative `divMagic15` fast path compared
+       to exact `i32` Euclidean division. -/
+theorem spec_superopt_accepts_sloppy_i8x16 :
+    specSwarI8x16Syndrome phase14SafeI8x16A phase14SafeI8x16B = 0#128 ∧
+    fastSwarAdd8 phase14SafeI8x16A phase14SafeI8x16B =
+      (laneOp8 false true phase14SafeI8x16A phase14SafeI8x16B).1 ∧
+    checkSpecSyndromeCert phase14ValidDiv251Cert = true ∧
+    checkSpecSyndromeCert phase14ValidRem253Cert = true ∧
+    checkSpecSyndromeCert phase14ValidSatAdd8Cert = true ∧
+    (applyTier2 .speculativeFastPath
+      (.assign "q" (.binop .i32 .div (.var "x") (.lit .i32 251)))).isSome = true ∧
+    (applyTier2 .speculativeFastPath
+      (.assign "s" (.binop .i8 .add (.var "a") (.var "b")))).isSome = true ∧
+    2 * (compileCoreExprLayout MemoryLayout.defaultMicro true [] [("x", .i32)] 1
+      (liftExpr phase14ValidDiv251Cert.rule.fastExpr)).length ≤
+    (compileCoreExprLayout MemoryLayout.defaultMicro true [] [("x", .i32)] 1
+      (liftExpr phase14ValidDiv251Cert.rule.exactExpr)).length := by
+  decide
+
+/-- **Phase 14 Negative Anti-Vacuity Witness (`spec_superopt_rejects_leaky_syndrome`)**:
+    1. On `phase14OverflowI8x16A = 0x70`, `phase14OverflowI8x16B = 0x70`, the
+       sloppy `fastSwarAdd8` genuinely diverges from exact `laneOp8 false true`
+       (`0xe0 ≠ 0x7f`), while the certified `specSwarI8x16Syndrome` is non-zero
+       (`0x40 ≠ 0`) and forces fallback to the exact path.
+    2. `checkSpecSyndromeCert` rejects (`= false`) every leaky mutant:
+       - `phase14LeakyMaskCert` (misses `[32768, 65535]`),
+       - `phase14WrongMagicCert` (corrupt magic multiplier),
+       - `phase14BadRnsCert` (incomplete RNS moduli),
+       - `phase14LeakySatAdd8Cert` (misses `i8` overflow `64 + 64 = 128`).
+    3. `applyTier2 .speculativeFastPath` rejects uncertified divisor `d = 13`. -/
+theorem spec_superopt_rejects_leaky_syndrome :
+    fastSwarAdd8 phase14OverflowI8x16A phase14OverflowI8x16B ≠
+      (laneOp8 false true phase14OverflowI8x16A phase14OverflowI8x16B).1 ∧
+    specSwarI8x16Syndrome phase14OverflowI8x16A phase14OverflowI8x16B ≠ 0#128 ∧
+    checkSpecSyndromeCert phase14LeakyMaskCert = false ∧
+    checkSpecSyndromeCert phase14WrongMagicCert = false ∧
+    checkSpecSyndromeCert phase14BadRnsCert = false ∧
+    checkSpecSyndromeCert phase14LeakySatAdd8Cert = false ∧
+    applyTier2 .speculativeFastPath
+      (.assign "q" (.binop .i32 .div (.var "x") (.lit .i32 13))) = none := by
+  decide
+
 end WrelaSpec

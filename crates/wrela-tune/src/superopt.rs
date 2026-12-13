@@ -368,7 +368,11 @@ pub fn synthesize_ramanujan_ldlt_cert(
     bound_sq: i64,
 ) -> Option<RamanujanSpecCert> {
     let n = adj.len();
-    if n == 0 || degree < 1 || bound_sq > 4 * ((degree as i64) - 1) {
+    if n == 0
+        || degree < 1
+        || bound_sq > 4 * ((degree as i64) - 1)
+        || adj.iter().any(|row| row.len() != n)
+    {
         return None;
     }
     // Choose smallest integer `c_j >= 0` making `bound_sq - d^2 + n * c_j > 0`.
@@ -743,7 +747,51 @@ fn collect_region_moves(
             collect_region_moves(fn_idx, b, r_path, catalog, out);
             r_path.pop();
         }
-        RvsdgRegionJson::Assign { e, .. } | RvsdgRegionJson::Ret { e } => {
+        RvsdgRegionJson::Assign { e, .. } => {
+            if catalog.has_tier2("speculative_fast_path") {
+                if let RvsdgExprJson::Binop { ty, op, a, b } = e {
+                    if ty == "i32" && (op == "div" || op == "rem") {
+                        if let (RvsdgExprJson::Var { .. }, RvsdgExprJson::Lit { ty: lt, v }) =
+                            (a.as_ref(), b.as_ref())
+                        {
+                            if lt == "i32" {
+                                if let Ok(d) = v.parse::<u32>() {
+                                    if let Some((m, s)) = crate::speculative::spec_magic_div15_params(d) {
+                                        let kind = if op == "div" {
+                                            crate::speculative::SpecKernelKind::DivI32Const(d)
+                                        } else {
+                                            crate::speculative::SpecKernelKind::RemI32Const(d)
+                                        };
+                                        let cand = if op == "div" {
+                                            crate::speculative::SloppyFastCandidate::MagicDiv15 { d, m, s }
+                                        } else {
+                                            crate::speculative::SloppyFastCandidate::MagicRem15 { d, m, s }
+                                        };
+                                        let trace = crate::speculative::build_common_trace(kind, 128);
+                                        if crate::speculative::synthesize_certified_syndrome(
+                                            kind, cand, &trace, &[],
+                                        )
+                                        .certified
+                                        {
+                                            out.push(LocalMove {
+                                                step: LeanRewriteStep::Tier2 {
+                                                    fn_idx,
+                                                    r_path: r_path.to_vec(),
+                                                    rule: "speculative_fast_path".to_string(),
+                                                },
+                                                is_reducing: true,
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            collect_expr_moves(fn_idx, r_path, 0, e, &mut ep, catalog, out);
+        }
+        RvsdgRegionJson::Ret { e } => {
             collect_expr_moves(fn_idx, r_path, 0, e, &mut ep, catalog, out);
         }
         RvsdgRegionJson::Store { idx, e, .. } => {
@@ -752,13 +800,25 @@ fn collect_region_moves(
             collect_expr_moves(fn_idx, r_path, 1, e, &mut ep, catalog, out);
         }
         RvsdgRegionJson::Gamma { c, t, e } => {
-            collect_expr_moves(fn_idx, r_path, 0, c, &mut ep, catalog, out);
-            r_path.push("gammaT");
-            collect_region_moves(fn_idx, t, r_path, catalog, out);
-            r_path.pop();
-            r_path.push("gammaE");
-            collect_region_moves(fn_idx, e, r_path, catalog, out);
-            r_path.pop();
+            // Skip recursing into an already-synthesized speculative syndrome branch
+            // so STOKE MCMC never nests `speculative_fast_path` inside its own fallback!
+            let is_spec_gamma = matches!(
+                c,
+                RvsdgExprJson::Binop { ty, op, a, b }
+                    if ty == "i32"
+                        && op == "eq"
+                        && matches!(b.as_ref(), RvsdgExprJson::Lit { ty: lt, v } if lt == "i32" && v == "0")
+                        && matches!(a.as_ref(), RvsdgExprJson::Binop { ty: aty, op: aop, .. } if aty == "i32" && aop == "band")
+            );
+            if !is_spec_gamma {
+                collect_expr_moves(fn_idx, r_path, 0, c, &mut ep, catalog, out);
+                r_path.push("gammaT");
+                collect_region_moves(fn_idx, t, r_path, catalog, out);
+                r_path.pop();
+                r_path.push("gammaE");
+                collect_region_moves(fn_idx, e, r_path, catalog, out);
+                r_path.pop();
+            }
         }
         RvsdgRegionJson::Theta { c, b } => {
             collect_expr_moves(fn_idx, r_path, 0, c, &mut ep, catalog, out);
@@ -932,6 +992,112 @@ fn apply_t1_step_in_region(
     }
 }
 
+fn apply_t2_speculative_in_region(r: &mut RvsdgRegionJson, r_path: &[&'static str]) -> bool {
+    if let Some((&head, rest)) = r_path.split_first() {
+        return match (head, r) {
+            ("seqL", RvsdgRegionJson::Seq { a, .. }) => apply_t2_speculative_in_region(a, rest),
+            ("seqR", RvsdgRegionJson::Seq { b, .. }) => apply_t2_speculative_in_region(b, rest),
+            ("gammaT", RvsdgRegionJson::Gamma { t, .. }) => apply_t2_speculative_in_region(t, rest),
+            ("gammaE", RvsdgRegionJson::Gamma { e, .. }) => apply_t2_speculative_in_region(e, rest),
+            ("thetaB", RvsdgRegionJson::Theta { b, .. }) => apply_t2_speculative_in_region(b, rest),
+            _ => false,
+        };
+    }
+    if let RvsdgRegionJson::Assign { n, e } = r {
+        if let RvsdgExprJson::Binop { ty, op, a, b } = e {
+            if ty == "i32" && (op == "div" || op == "rem") {
+                if let (RvsdgExprJson::Var { n: vn }, RvsdgExprJson::Lit { ty: lt, v }) =
+                    (a.as_ref(), b.as_ref())
+                {
+                    if lt == "i32" {
+                        if let Ok(d) = v.parse::<u32>() {
+                            if let Some((m, s)) = crate::speculative::spec_magic_div15_params(d) {
+                                let var_expr = RvsdgExprJson::Var { n: vn.clone() };
+                                let low15 = RvsdgExprJson::Binop {
+                                    ty: "i32".to_string(),
+                                    op: "band".to_string(),
+                                    a: Box::new(var_expr.clone()),
+                                    b: Box::new(RvsdgExprJson::Lit {
+                                        ty: "i32".to_string(),
+                                        v: "32767".to_string(),
+                                    }),
+                                };
+                                let q_expr = RvsdgExprJson::Binop {
+                                    ty: "i32".to_string(),
+                                    op: "shr".to_string(),
+                                    a: Box::new(RvsdgExprJson::Binop {
+                                        ty: "i32".to_string(),
+                                        op: "mul".to_string(),
+                                        a: Box::new(low15.clone()),
+                                        b: Box::new(RvsdgExprJson::Lit {
+                                            ty: "i32".to_string(),
+                                            v: m.to_string(),
+                                        }),
+                                    }),
+                                    b: Box::new(RvsdgExprJson::Lit {
+                                        ty: "i32".to_string(),
+                                        v: s.to_string(),
+                                    }),
+                                };
+                                let fast_expr = if op == "div" {
+                                    q_expr
+                                } else {
+                                    RvsdgExprJson::Binop {
+                                        ty: "i32".to_string(),
+                                        op: "sub".to_string(),
+                                        a: Box::new(low15),
+                                        b: Box::new(RvsdgExprJson::Binop {
+                                            ty: "i32".to_string(),
+                                            op: "mul".to_string(),
+                                            a: Box::new(q_expr),
+                                            b: Box::new(RvsdgExprJson::Lit {
+                                                ty: "i32".to_string(),
+                                                v: d.to_string(),
+                                            }),
+                                        }),
+                                    }
+                                };
+                                let syn_expr = RvsdgExprJson::Binop {
+                                    ty: "i32".to_string(),
+                                    op: "eq".to_string(),
+                                    a: Box::new(RvsdgExprJson::Binop {
+                                        ty: "i32".to_string(),
+                                        op: "band".to_string(),
+                                        a: Box::new(var_expr),
+                                        b: Box::new(RvsdgExprJson::Lit {
+                                            ty: "i32".to_string(),
+                                            v: "4294934528".to_string(),
+                                        }),
+                                    }),
+                                    b: Box::new(RvsdgExprJson::Lit {
+                                        ty: "i32".to_string(),
+                                        v: "0".to_string(),
+                                    }),
+                                };
+                                let exact_assign = RvsdgRegionJson::Assign {
+                                    n: n.clone(),
+                                    e: e.clone(),
+                                };
+                                let fast_assign = RvsdgRegionJson::Assign {
+                                    n: n.clone(),
+                                    e: fast_expr,
+                                };
+                                *r = RvsdgRegionJson::Gamma {
+                                    c: syn_expr,
+                                    t: Box::new(fast_assign),
+                                    e: Box::new(exact_assign),
+                                };
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 fn apply_step(prog: &mut RvsdgProgJson, step: &LeanRewriteStep) -> bool {
     match step {
         LeanRewriteStep::Tier1 {
@@ -947,7 +1113,18 @@ fn apply_step(prog: &mut RvsdgProgJson, step: &LeanRewriteStep) -> bool {
                 false
             }
         }
-        LeanRewriteStep::Tier2 { .. } => false,
+        LeanRewriteStep::Tier2 {
+            fn_idx,
+            r_path,
+            rule,
+        } => {
+            if rule == "speculative_fast_path" {
+                if let Some(f) = prog.fns.get_mut(*fn_idx) {
+                    return apply_t2_speculative_in_region(&mut f.body, r_path);
+                }
+            }
+            false
+        }
     }
 }
 
@@ -1023,6 +1200,7 @@ pub fn stoke_mcmc_superoptimize(
                 .iter()
                 .map(|st| match st {
                     LeanRewriteStep::Tier1 { rule, .. } if rule == "magic_div_const" => 120,
+                    LeanRewriteStep::Tier2 { rule, .. } if rule == "speculative_fast_path" => 160,
                     LeanRewriteStep::Tier1 { rule, .. } if rule == "swizzle_xor_fuse" => 40,
                     LeanRewriteStep::Tier1 { rule, .. } if rule == "xor_self" => 25,
                     _ => 0,
