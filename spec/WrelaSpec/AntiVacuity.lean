@@ -39,6 +39,7 @@ import WrelaSpec.Theorems
 import WrelaSpec.Render
 import WrelaSpec.LightCone
 import WrelaSpec.ExactDistill
+import WrelaSpec.VerifiedNet
 
 namespace WrelaSpec
 
@@ -3361,5 +3362,112 @@ theorem phase15_defect_anti_vacuity_witnesses :
     worldStateHash phase15SleepCoords
       (lockstepAdvance phase15WaveStep phase15InitWorld 2) := by
   decide
+
+/-! ## Phase 16 Anti-Vacuity Positive & Negative Witnesses -/
+
+/-- Unit-norm basis octonions (`octNorm = 1`) for a concrete 4-layer reversible
+    Octonion–Ramanujan stack using the certified 4-regular `C_8(1, 2)` Ramanujan graph. -/
+def phase16UnitOct0 : Octonion := ⟨0, 1, 0, 0, 0, 0, 0, 0⟩
+def phase16UnitOct1 : Octonion := ⟨0, 0, 0, 1, 0, 0, 0, 0⟩
+def phase16UnitOct2 : Octonion := ⟨0, 0, 0, 0, 0, -1, 0, 0⟩
+def phase16UnitOct3 : Octonion := ⟨0, 0, 0, 0, 0, 0, 0, 1⟩
+
+/-- Non-unit octonion (`octNorm = 2 ≠ 1`): negative mutant proving unit-norm is non-vacuous! -/
+def phase16NonUnitOct : Octonion := ⟨1, 1, 0, 0, 0, 0, 0, 0⟩
+
+def phase16SampleLayers : List OctRamanujanLayer :=
+  [ { octWeight := phase16UnitOct0, adj := ramanujanC8Cert.adj,
+      biasP := ⟨1, -1, 2, 0, 1, 0, -2, 1⟩, biasQ := ⟨0, 2, -1, 1, 0, -1, 1, 0⟩ },
+    { octWeight := phase16UnitOct1, adj := ramanujanC8Cert.adj,
+      biasP := ⟨-1, 0, 1, -2, 2, 1, 0, -1⟩, biasQ := ⟨1, 0, 0, -1, 2, 0, -1, 1⟩ },
+    { octWeight := phase16UnitOct2, adj := ramanujanC8Cert.adj,
+      biasP := ⟨2, 1, 0, 1, -1, -2, 1, 0⟩, biasQ := ⟨-1, 1, 1, 0, -1, 2, 0, -1⟩ },
+    { octWeight := phase16UnitOct3, adj := ramanujanC8Cert.adj,
+      biasP := ⟨0, -2, 1, 1, 0, 1, 2, -1⟩, biasQ := ⟨2, -1, 0, 1, 1, 0, -2, 1⟩ } ]
+
+def phase16NonUnitLayer : OctRamanujanLayer :=
+  { octWeight := phase16NonUnitOct, adj := ramanujanC8Cert.adj,
+    biasP := ⟨0, 0, 0, 0, 0, 0, 0, 0⟩, biasQ := ⟨0, 0, 0, 0, 0, 0, 0, 0⟩ }
+
+def phase16InitState : OctState :=
+  (⟨3, -2, 5, 1, -4, 2, 0, 6⟩, ⟨-1, 4, -3, 2, 5, -2, 1, -3⟩)
+
+/-- Concrete `2*E8` codebook (3 widely separated lattice points, each satisfying `inE8Scaled`). -/
+def phase16E8Codebook : List Vec8 :=
+  [ (0, 0, 0, 0, 0, 0, 0, 0),
+    (20, 20, 0, 0, 0, 0, 0, 0),
+    (0, 0, 20, 20, 0, 0, 0, 0) ]
+
+/-- Positive `RobustnessCert`: center `(2, 0, 0, 0, 0, 0, 0, 0)` has `dist2 = 4 ≤ 2²` to `c0 = 0`,
+    and `dist2 ≥ 724 ≥ 26² = 676` to both competing codewords; cliff margin `m = 26 - 2 = 24`.
+    With `kLip = 2` and `epsRadius = 5`, `2 * 2 * 5 = 20 < 24` passes `checkRobustnessCert = true`! -/
+def phase16GoodRobCert : RobustnessCert :=
+  { codebook := phase16E8Codebook
+    centerInput := (1, 0, 0, 0, 0, 0, 0, 0)
+    centerOut := (2, 0, 0, 0, 0, 0, 0, 0)
+    centerCodeword := (0, 0, 0, 0, 0, 0, 0, 0)
+    d0Ub := 2
+    d1Lb := 26
+    kLip := 2
+    epsRadius := 5 }
+
+/-- Negative mutant 1: overclaimed `epsRadius = 6` (`2 * 2 * 6 = 24`, not `< 24`): MUST reject! -/
+def phase16BadRadCert : RobustnessCert :=
+  { phase16GoodRobCert with epsRadius := 6 }
+
+/-- Negative mutant 2: overclaimed `d1Lb = 30` (`30² = 900 > 724`): MUST reject! -/
+def phase16BadMarginCert : RobustnessCert :=
+  { phase16GoodRobCert with d1Lb := 30 }
+
+/-- 2-Lipschitz test map `x ↦ 2 * x` on `Vec8`. -/
+def phase16Scale2Vec8 (v : Vec8) : Vec8 :=
+  (2 * v.1, 2 * v.2.1, 2 * v.2.2.1, 2 * v.2.2.2.1,
+   2 * v.2.2.2.2.1, 2 * v.2.2.2.2.2.1, 2 * v.2.2.2.2.2.2.1, 2 * v.2.2.2.2.2.2.2)
+
+/-- **Phase 16 Anti-Vacuity Positive + Negative Witnesses (`phase16_anti_vacuity_witnesses`)**:
+    1. 4-layer unit-norm Octonion–Ramanujan stack (`C_8(1, 2)`) preserves exact octonion norm
+       and recovers all 5 forward activations backward bit-for-bit with zero tape (`backwardRecoverO1`).
+    2. Non-unit octonion (`norm = 2`) fails exact inversion (`layerInv (layerFwd s) ≠ s`).
+    3. `checkRobustnessCert` accepts valid `phase16GoodRobCert`, `robustnessToDefectM` sets
+       `delta = 0#32` for perturbation `(3, 4, 0..0)` (`‖d‖² = 25 ≤ 5²`) and matches exact snap,
+       while an out-of-ball perturbation `(10, 10, 0..0)` genuinely flips the snapped E8 codeword!
+    4. `checkRobustnessCert` rejects both `phase16BadRadCert` (overclaimed radius) and
+       `phase16BadMarginCert` (overclaimed cliff margin).
+    5. `ramanujanC8Cert` passes `checkRamanujanCert = true` and Hamming `[8, 4, 4]` distance
+       witnesses `hammingDist8 (hamming84Encode 0#4) (hamming84Encode 1#4) = 4`. -/
+theorem phase16_anti_vacuity_witnesses :
+    octNorm (octStackFwd [phase16UnitOct0, phase16UnitOct1, phase16UnitOct2, phase16UnitOct3]
+      phase16InitState.1) = octNorm phase16InitState.1 ∧
+    backwardRecoverO1 phase16SampleLayers (stackFwd phase16SampleLayers phase16InitState) =
+      (forwardActivations phase16SampleLayers phase16InitState).reverse ∧
+    layerInv phase16NonUnitLayer (layerFwd phase16NonUnitLayer phase16InitState) ≠
+      phase16InitState ∧
+    checkRobustnessCert phase16GoodRobCert = true ∧
+    checkRobustnessCert phase16BadRadCert = false ∧
+    checkRobustnessCert phase16BadMarginCert = false ∧
+    (robustnessToDefectM phase16GoodRobCert phase16Scale2Vec8).delta (3, 4, 0, 0, 0, 0, 0, 0) = 0#32 ∧
+    (robustnessToDefectM phase16GoodRobCert phase16Scale2Vec8).fast (3, 4, 0, 0, 0, 0, 0, 0) =
+      (robustnessToDefectM phase16GoodRobCert phase16Scale2Vec8).exact (3, 4, 0, 0, 0, 0, 0, 0) ∧
+    (robustnessToDefectM phase16GoodRobCert phase16Scale2Vec8).delta (10, 10, 0, 0, 0, 0, 0, 0) ≠ 0#32 ∧
+    (robustnessToDefectM phase16GoodRobCert phase16Scale2Vec8).exact (10, 10, 0, 0, 0, 0, 0, 0) ≠
+      phase16GoodRobCert.centerCodeword ∧
+    checkRamanujanCert ramanujanC8Cert = true ∧
+    hammingDist8 (hamming84Encode 0#4) (hamming84Encode 1#4) = 4 := by
+  have hunit4 : ∀ l ∈ phase16SampleLayers, octNorm l.octWeight = 1 := by
+    intro l hl
+    simp only [phase16SampleLayers, List.mem_cons, List.not_mem_nil, or_false] at hl
+    rcases hl with rfl | rfl | rfl | rfl <;> decide
+  refine ⟨by decide,
+    reversible_credit_o1_memory phase16SampleLayers hunit4 phase16InitState,
+    by decide,
+    by decide,
+    by decide,
+    by decide,
+    by decide,
+    by decide,
+    by decide,
+    by decide,
+    ramanujanC8Cert_valid,
+    by decide⟩
 
 end WrelaSpec
