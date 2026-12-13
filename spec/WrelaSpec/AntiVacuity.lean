@@ -2725,7 +2725,7 @@ def prodOptCand : CoreProg :=
 theorem prod_accepts_opt :
     ∃ out : ProdOutput,
       validateWitness prodOptOrig prodOptCand prodOptTrace = true ∧
-      compileProd prodOptOrig (some (prodOptCand, prodOptTrace)) true = some out ∧
+      compileProd prodOptOrig (some (prodOptCand, prodOptTrace)) true ["v128_opt_kernel"] = some out ∧
       out.mode = .optimized ∧
       passesBinaryAudit out.wasm = true ∧
       ((compileDev out.core).funcBodies.foldl (fun acc b => acc + b.length) 0) <
@@ -2733,11 +2733,12 @@ theorem prod_accepts_opt :
       ProgRefines prodOptOrig out.core := by
   have hokOrig : runtimeProgOkBool prodOptOrig = true := by decide
   have hval : validateWitness prodOptOrig prodOptCand prodOptTrace = true := by decide
-  have hcomp : compileProd prodOptOrig (some (prodOptCand, prodOptTrace)) true =
+  have hhk : allHotKernelsOptimized prodOptOrig prodOptTrace ["v128_opt_kernel"] = true := by decide
+  have hcomp : compileProd prodOptOrig (some (prodOptCand, prodOptTrace)) true ["v128_opt_kernel"] =
       some { mode := .optimized, core := prodOptCand, wasm := compileDevBytes prodOptCand } := by
     unfold compileProd
-    simp [hokOrig, hval]
-  have hs := compileProd_sound prodOptOrig (some (prodOptCand, prodOptTrace)) true _ hcomp
+    simp [hokOrig, hval, hhk]
+  have hs := compileProd_sound prodOptOrig (some (prodOptCand, prodOptTrace)) true _ ["v128_opt_kernel"] hcomp
   have hsmaller : ((compileDev prodOptCand).funcBodies.foldl (fun acc b => acc + b.length) 0) <
       ((compileDev prodOptOrig).funcBodies.foldl (fun acc b => acc + b.length) 0) := by
     have hfb1 : (compileDev prodOptCand).funcBodies =
