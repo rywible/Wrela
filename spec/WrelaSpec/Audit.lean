@@ -303,3 +303,22 @@ import WrelaSpec
 #print axioms WrelaSpec.promoteDefectCombinator_sound
 #print axioms WrelaSpec.promotedDefectEval_exact
 #print axioms WrelaSpec.phase19_anti_vacuity_witnesses
+
+-- Phase 20: Certified Dual-Backend WebGPU (AuditWGSL = AuditWasm)
+#print axioms WrelaSpec.tyToWgslTy_zeroFloat
+#print axioms WrelaSpec.pairToU64_u64ToPair
+#print axioms WrelaSpec.u64ToPair_pairToU64
+#print axioms WrelaSpec.u64PairAdd_exact
+#print axioms WrelaSpec.u64PairSub_exact
+#print axioms WrelaSpec.u64PairXor_exact
+#print axioms WrelaSpec.u64PairMul_exact
+#print axioms WrelaSpec.vec4uToV128_v128ToVec4u
+#print axioms WrelaSpec.wgslDot4I8Packed_exact
+#print axioms WrelaSpec.applyWgslWriteOp_commute
+#print axioms WrelaSpec.wgsl_order_independent
+#print axioms WrelaSpec.wgsl_defect_ballot_sound
+#print axioms WrelaSpec.compileWgsl_zero_float
+#print axioms WrelaSpec.compileWgsl_sound_step
+#print axioms WrelaSpec.compileWgsl_equiv_wasm
+#print axioms WrelaSpec.compileWgsl_equiv_prod
+#print axioms WrelaSpec.phase20_anti_vacuity_witnesses

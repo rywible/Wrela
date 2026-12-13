@@ -43,6 +43,7 @@ import WrelaSpec.VerifiedNet
 import WrelaSpec.LeechClifford
 import WrelaSpec.SheafMera
 import WrelaSpec.LandauerGodel
+import WrelaSpec.CompileWgsl
 
 namespace WrelaSpec
 
@@ -3945,5 +3946,109 @@ theorem phase19_anti_vacuity_witnesses :
         "b" (.scalar 11)) "a" (.scalar 29), rfl, rfl, rfl⟩
   exact ⟨h1, h3, by decide, by decide, hswap, by decide,
     by decide, by decide, by decide, by decide, by decide, by decide, by decide, by decide, by decide⟩
+
+/-! ## Phase 20 Anti-Vacuity Witnesses (`AuditWGSL` = `AuditWasm`) -/
+
+private def phase20TinyMem : Mem :=
+  { state := ofBytesList (List.replicate 16 0)
+    input := ofBytesList (List.replicate 16 0)
+    table := ofBytesList (List.replicate 16 0)
+    output := ofBytesList (List.replicate 16 0)
+    evalSeg := ofBytesList (List.replicate 16 0)
+    scratch := ofBytesList (List.replicate 16 0) }
+
+private def phase20CompatTasks : List WgslWorkgroupTask :=
+  [ { wgId := 0, ops := [.disjointSlice ⟨.state, 0, 4, true⟩ [1, 2, 3, 4],
+                         .atomicU32Add .state 3 10#32,
+                         .atomicU32Xor .output 0 0x55#32] }
+  , { wgId := 1, ops := [.disjointSlice ⟨.state, 4, 4, true⟩ [5, 6, 7, 8],
+                         .atomicU32Add .state 3 25#32,
+                         .atomicU32Xor .output 0 0x33#32] }
+  , { wgId := 2, ops := [.disjointSlice ⟨.state, 8, 4, true⟩ [9, 10, 11, 12],
+                         .atomicU32Add .state 3 7#32] } ]
+
+private def phase20OverlapTasks : List WgslWorkgroupTask :=
+  [ { wgId := 0, ops := [.disjointSlice ⟨.state, 0, 4, true⟩ [1, 2, 3, 4]] }
+  , { wgId := 1, ops := [.disjointSlice ⟨.state, 2, 4, true⟩ [5, 6, 7, 8]] } ]
+
+private def phase20MixedAtomicTasks : List WgslWorkgroupTask :=
+  [ { wgId := 0, ops := [.atomicU32Add .state 0 1#32] }
+  , { wgId := 1, ops := [.atomicU32Xor .state 0 1#32] } ]
+
+private def phase20FloatTypeShader : WgslShader :=
+  { layout := MemoryLayout.defaultMicro
+    bindings := canonicalWgslBindings MemoryLayout.defaultMicro
+    workgroupSharedBytes := 0
+    tableBytes := ByteArray.empty
+    fns := [{ name := "bad_f32", kind := .pure, params := [("x", .i32, .f32)],
+              locals := [], slices := [], body := .skip, retTy := .void, retWgslTy := .void }] }
+
+private def phase20FloatLitShader : WgslShader :=
+  { layout := MemoryLayout.defaultMicro
+    bindings := canonicalWgslBindings MemoryLayout.defaultMicro
+    workgroupSharedBytes := 0
+    tableBytes := ByteArray.empty
+    fns := [{ name := "bad_lit", kind := .pure, params := [], locals := [], slices := [],
+              body := .returnStmt (.floatLit .f32 0x3f800000#32), retTy := .i32, retWgslTy := .i32 }] }
+
+private def phase20FloatBuiltinShader : WgslShader :=
+  { layout := MemoryLayout.defaultMicro
+    bindings := canonicalWgslBindings MemoryLayout.defaultMicro
+    workgroupSharedBytes := 0
+    tableBytes := ByteArray.empty
+    fns := [{ name := "bad_sin", kind := .pure, params := [], locals := [], slices := [],
+              body := .returnStmt (.builtinCall .sinF32 .nil), retTy := .i32, retWgslTy := .i32 }] }
+
+private def phase20OversizedSharedShader : WgslShader :=
+  { layout := MemoryLayout.defaultMicro
+    bindings := canonicalWgslBindings MemoryLayout.defaultMicro
+    workgroupSharedBytes := 32768
+    tableBytes := ByteArray.empty
+    fns := [] }
+
+private def phase20BallotLanes : Fin 2 → DefectM (BitVec 32) (BitVec 32) 0 := fun _ =>
+  { fast := fun x => x + 1#32
+    delta := fun x => if x == 0xFFFFFFFF#32 then 1#32 else 0#32
+    exact := fun x => if x == 0xFFFFFFFF#32 then 0xFFFFFFFF#32 else x + 1#32
+    dist := discreteDist }
+
+/-- **Phase 20 Anti-Vacuity Witnesses**:
+    1. Positive witnesses:
+       - `compileWgsl phase19GodelProg` succeeds and passes `wgslZeroFloatAudit = true`,
+       - `u64PairMul` reproduces exact FNV-1a64 step on 64-bit values using strictly `u32` ops,
+       - `wgslDot4I8PackedFallback` computes exact signed `4 × (i8 × i8)` dot product (`-2 * 3 + 4 * -5 + 7 * 2 + -1 * -6 = -6`),
+       - Disjoint-slice + `atomicU32Add` + `atomicU32Xor` tasks satisfy `wgslAllTasksCompatible = true` AND
+         produce bit-identical `Mem` and `stateHash` under forward `[0, 1, 2]` vs scrambled `[2, 0, 1]` schedules,
+       - `wgslDefectBallotRun` matches exact on BOTH clean (`ballot == 0`) AND defective (`ballot != 0`) batches.
+    2. Negative mutant rejection witnesses:
+       - `wgslZeroFloatAudit` REJECTS `f32` parameter type, `floatLit`, `sinF32` builtin, and `workgroupSharedBytes = 32768 > 16384`,
+       - `wgslAllTasksCompatible` REJECTS overlapping non-atomic slices AND mixed `atomicAdd`/`atomicXor` on the same word. -/
+theorem phase20_anti_vacuity_witnesses :
+    (∃ sh, compileWgsl phase19GodelProg = some sh ∧ wgslZeroFloatAudit sh = true) ∧
+    pairToU64 (u64PairMul (u64ToPair 0xcbf29ce484222325#64) (u64ToPair 0x00000100000001b3#64)) =
+      0xcbf29ce484222325#64 * 0x00000100000001b3#64 ∧
+    wgslDot4I8PackedFallback 0xFF0704FE#32 0xFA02FB03#32 = BitVec.ofInt 32 (-6) ∧
+    wgslAllTasksCompatible phase20CompatTasks = true ∧
+    evalWgslDispatch phase20CompatTasks [0, 1, 2] phase20TinyMem =
+      evalWgslDispatch phase20CompatTasks [2, 0, 1] phase20TinyMem ∧
+    stateHash (evalWgslDispatch phase20CompatTasks [0, 1, 2] phase20TinyMem) =
+      stateHash (evalWgslDispatch phase20CompatTasks [2, 0, 1] phase20TinyMem) ∧
+    wgslDefectBallotRun phase20BallotLanes (fun i => if i.val = 0 then 10#32 else 20#32) 0 = 11#32 ∧
+    wgslDefectBallotRun phase20BallotLanes (fun i => if i.val = 0 then 0xFFFFFFFF#32 else 20#32) 0 = 0xFFFFFFFF#32 ∧
+    wgslZeroFloatAudit phase20FloatTypeShader = false ∧
+    wgslZeroFloatAudit phase20FloatLitShader = false ∧
+    wgslZeroFloatAudit phase20FloatBuiltinShader = false ∧
+    wgslZeroFloatAudit phase20OversizedSharedShader = false ∧
+    wgslAllTasksCompatible phase20OverlapTasks = false ∧
+    wgslAllTasksCompatible phase20MixedAtomicTasks = false := by
+  have hcomp : ∃ sh, compileWgsl phase19GodelProg = some sh ∧ wgslZeroFloatAudit sh = true := by
+    cases hc : compileWgsl phase19GodelProg with
+    | none => exfalso; revert hc; decide
+    | some sh => exact ⟨sh, rfl, compileWgsl_zero_float _ _ _ hc⟩
+  have hperm : List.Perm [0, 1, 2] [2, 0, 1] := by
+    exact List.Perm.trans (List.Perm.cons 0 (List.Perm.swap 2 1 [])) (List.Perm.swap 2 0 [1])
+  have hord := wgsl_order_independent phase20CompatTasks (by decide) [0, 1, 2] [2, 0, 1] hperm phase20TinyMem
+  exact ⟨hcomp, u64PairMul_exact _ _, by decide, by decide, hord.1, hord.2,
+    by decide, by decide, by decide, by decide, by decide, by decide, by decide, by decide⟩
 
 end WrelaSpec

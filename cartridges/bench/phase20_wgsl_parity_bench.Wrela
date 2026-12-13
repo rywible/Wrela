@@ -1,0 +1,214 @@
+// Phase 20 Dual-Backend Benchmark: AuditWasm == AuditWGSL (Pure-Integer WebGPU).
+// Exercises tier-l cortical column updates, speculative over-relaxed 3D SDF
+// sphere-tracing with DefectM 0 rewind fallback, 64-bit SplitMix/FNV mixing
+// (emulated as (lo: u32, hi: u32) pairs in WGSL), fix16 arithmetic, and v128
+// SIMD128 lane ops (emulated as vec4<u32> in WGSL).
+
+@pure fn i32_abs(x: i32) -> i32 {
+    if (x < 0) {
+        return 0 - x;
+    } else {
+        return x;
+    }
+}
+
+@pure fn i32_max(a: i32, b: i32) -> i32 {
+    if (a > b) {
+        return a;
+    } else {
+        return b;
+    }
+}
+
+@pure fn i32_min(a: i32, b: i32) -> i32 {
+    if (a < b) {
+        return a;
+    } else {
+        return b;
+    }
+}
+
+@pure fn sdf_box_exact(px: i32, py: i32, pz: i32, b: i32) -> i32 {
+    let ax: i32 = 0;
+    let ay: i32 = 0;
+    let az: i32 = 0;
+    ax = i32_abs(px);
+    ay = i32_abs(py);
+    az = i32_abs(pz);
+    let qx: i32 = ax - b;
+    let qy: i32 = ay - b;
+    let qz: i32 = az - b;
+    let mx: i32 = 0;
+    let my: i32 = 0;
+    let mz: i32 = 0;
+    mx = i32_max(qx, 0);
+    my = i32_max(qy, 0);
+    mz = i32_max(qz, 0);
+    let hi1: i32 = 0;
+    let hi2: i32 = 0;
+    let lo1: i32 = 0;
+    let lo2: i32 = 0;
+    hi1 = i32_max(my, mz);
+    hi2 = i32_max(mx, hi1);
+    lo1 = i32_min(my, mz);
+    lo2 = i32_min(mx, lo1);
+    let out_d: i32 = hi2 + ((lo2 * 3) >> 3);
+    let iq1: i32 = 0;
+    let iq2: i32 = 0;
+    let in_d: i32 = 0;
+    iq1 = i32_max(qy, qz);
+    iq2 = i32_max(qx, iq1);
+    in_d = i32_min(iq2, 0);
+    return out_d + in_d;
+}
+
+@pure fn overrelax_sdf_ray(ox: i32, oy: i32, oz: i32) -> i32 {
+    let t: i32 = 0;
+    let d_old: i32 = 0;
+    let step_prev: i32 = 0;
+    let iter: i32 = 0;
+    let hit: i32 = 0;
+    while (iter < 16) {
+        let px: i32 = ox + t;
+        let py: i32 = oy - (t >> 1);
+        let pz: i32 = oz + (t >> 2);
+        let d_new: i32 = 0;
+        d_new = sdf_box_exact(px, py, pz, 180);
+        if (step_prev > d_old) {
+            if (d_old + d_new < step_prev) {
+                t = t - step_prev + d_old;
+                step_prev = 0;
+                d_old = 0;
+                iter = iter + 1;
+            } else {
+                if (d_new <= 4) {
+                    hit = 16 - iter;
+                    iter = 16;
+                } else {
+                    let leap: i32 = (d_new * 400) >> 8;
+                    if (leap < 1) {
+                        leap = 1;
+                    }
+                    d_old = d_new;
+                    step_prev = leap;
+                    t = t + leap;
+                    iter = iter + 1;
+                }
+            }
+        } else {
+            if (d_new <= 4) {
+                hit = 16 - iter;
+                iter = 16;
+            } else {
+                let leap2: i32 = (d_new * 400) >> 8;
+                if (leap2 < 1) {
+                    leap2 = 1;
+                }
+                d_old = d_new;
+                step_prev = leap2;
+                t = t + leap2;
+                iter = iter + 1;
+            }
+        }
+    }
+    return (t & 65535) ^ (hit << 16);
+}
+
+@pure fn splitmix_step64(x: i64, salt: i64) -> i64 {
+    let a: i64 = x ^ salt;
+    let s17: i64 = 17 as i64;
+    let s13: i64 = 13 as i64;
+    let mul_k: i64 = 16777619 as i64;
+    let b: i64 = a ^ (a >> s17);
+    let c: i64 = b * mul_k;
+    return c ^ (c >> s13);
+}
+
+@pure fn simd_column_mix(a: i32, b: i32) -> i32 {
+    let va: v128 = splat8(a);
+    let vb: v128 = splat8(b);
+    let vs: v128 = sadd8(va, vb);
+    let vp: v128 = popcnt(vs);
+    let e0: i32 = extract8(vs, 0) as i32;
+    let e1: i32 = extract8(vp, 0) as i32;
+    return (e0 & 255) | ((e1 & 255) << 8);
+}
+
+@step fn phase20_wgsl_parity_step() -> i32 {
+    let seed0: i32 = input[0];
+    let seed1: i32 = input[4];
+    let acc64: i64 = 2166136261 as i64;
+    let col: i32 = 0;
+    let checksum: i32 = 0;
+
+    while (col < 16) {
+        let off: i32 = col * 4;
+        let prev: i32 = state[off];
+        let inp: i32 = input[off];
+
+        let simd_v: i32 = 0;
+        simd_v = simd_column_mix(prev ^ seed0, inp ^ seed1);
+
+        let rx: i32 = ((prev ^ (col * 37) ^ seed0) & 511) - 256;
+        let ry: i32 = ((inp ^ (col * 53) ^ seed1) & 511) - 256;
+        let rz: i32 = (((prev + inp) ^ (col * 71)) & 511) - 256;
+        let ray_v: i32 = 0;
+        ray_v = overrelax_sdf_ray(rx, ry, rz);
+
+        let mixed: i32 = (prev + simd_v) ^ ray_v ^ (col * 265443576);
+        state[off] = mixed;
+
+        let f_a: fix16 = ((mixed & 1023) - 512) as fix16;
+        let f_b: fix16 = ((inp & 511) + 128) as fix16;
+        let f_prod: fix16 = f_a * f_b;
+        let f_i32: i32 = f_prod as i32;
+        let out_v: i32 = mixed ^ (f_i32 & 65535);
+        output[off] = out_v;
+        scratch[off] = ray_v;
+
+        let mix64: i64 = ((mixed & 65535) | ((col + 1) << 16)) as i64;
+        acc64 = splitmix_step64(acc64, mix64);
+        checksum = checksum ^ out_v;
+        col = col + 1;
+    }
+
+    let acc_lo: i32 = (acc64 & (2147483647 as i64)) as i32;
+    state[64] = acc_lo;
+    output[64] = checksum;
+    return checksum;
+}
+
+@step fn phase20_cpu_burst_step() -> i32 {
+    let salt: i32 = input[0];
+    let lane: i32 = 0;
+    let total: i32 = 0;
+    while (lane < 256) {
+        let px: i32 = ((lane * 17 + salt) & 1023) - 512;
+        let py: i32 = ((lane * 31 + (salt >> 3)) & 1023) - 512;
+        let pz: i32 = ((lane * 53 + (salt >> 7)) & 1023) - 512;
+        let t: i32 = 0;
+        let acc: i32 = lane * 131 + salt;
+        let s: i32 = 0;
+        while (s < 32) {
+            let d: i32 = 0;
+            d = sdf_box_exact(px + t, py - (t >> 1), pz + (t >> 2), 180);
+            let step_d: i32 = d;
+            if (step_d > 64) {
+                step_d = 64;
+            }
+            if (step_d < 0 - 64) {
+                step_d = 0 - 64;
+            }
+            t = t + step_d;
+            acc = (acc ^ t) * 16777 + lane * 26544 + s;
+            acc = acc ^ (acc >> 13);
+            s = s + 1;
+        }
+        let off: i32 = (lane & 63) * 4;
+        state[off] = acc;
+        total = total ^ acc;
+        lane = lane + 1;
+    }
+    output[0] = total;
+    return total;
+}

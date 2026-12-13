@@ -11,6 +11,7 @@ serde.workspace = true
 serde_json.workspace = true
 wrela-host = { path = "../wrela-host" }
 wrela-tune = { path = "../wrela-tune" }
+wrela-gpu = { path = "../wrela-gpu" }
 
 [[bin]]
 name = "wrela"
