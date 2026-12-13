@@ -316,6 +316,8 @@ import WrelaSpec
 #print axioms WrelaSpec.wgslDot4I8Packed_exact
 #print axioms WrelaSpec.applyWgslWriteOp_commute
 #print axioms WrelaSpec.wgsl_order_independent
+#print axioms WrelaSpec.wgsl_workgroup_atomicOr_order_independent
+#print axioms WrelaSpec.wgslSubgroupAnyBallot_eq_false_iff
 #print axioms WrelaSpec.wgsl_defect_ballot_sound
 #print axioms WrelaSpec.compileWgsl_zero_float
 #print axioms WrelaSpec.compileWgsl_sound_step

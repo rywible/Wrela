@@ -1506,20 +1506,109 @@ theorem wgsl_order_independent (tasks : List WgslWorkgroupTask)
 
 /-! ## 7. `DefectM` Parallel Warp / Workgroup Ballot Lowering (`wgsl_defect_ballot_sound`) -/
 
-/-- WGSL workgroup/subgroup ballot reduction (`subgroupAny` / `var<workgroup> atomicOr`)
-    over `n` lanes, identical to `DefectCore.warpBallot`. -/
-def wgslSubgroupBallot {X Y : Type} {eps n : Nat}
-    (lanes : Fin n → DefectM X Y eps) (xs : Fin n → X) : BitVec 32 :=
-  warpBallot lanes xs
+/-- WGSL `subgroupAny(delta != 0#32)` hardware subgroup ballot lowering over `n` lanes. -/
+def wgslSubgroupAnyBallot {X Y : Type} {eps n : Nat}
+    (lanes : Fin n → DefectM X Y eps) (xs : Fin n → X) : Bool :=
+  (List.finRange n).any (fun i => (lanes i).delta (xs i) != 0#32)
 
-/-- Speculative WGSL workgroup/subgroup ballot execution across `n` lanes:
-    computes `wgslSubgroupBallot lanes xs` once across the subgroup/workgroup
-    (via `subgroupAny` or `var<workgroup> atomicOr`); when zero, executes the
-    uniform branchless fast path across all `n` lanes, otherwise executes the
-    exact fallback across all `n` lanes. -/
+/-- WGSL `var<workgroup> atomicOr(&wg_ballot, delta)` fallback lowering executed in
+    an arbitrary lane-arrival schedule `sched : List (Fin n)`. -/
+def wgslWorkgroupAtomicOrBallot {X Y : Type} {eps n : Nat}
+    (lanes : Fin n → DefectM X Y eps) (xs : Fin n → X) (sched : List (Fin n)) : BitVec 32 :=
+  sched.foldl (fun acc i => acc ||| (lanes i).delta (xs i)) 0#32
+
+private theorem foldl_or_init (l : List (BitVec 32)) (a : BitVec 32) :
+    l.foldl (· ||| ·) a = a ||| l.foldl (· ||| ·) 0#32 := by
+  induction l generalizing a with
+  | nil => simp
+  | cons d ds ih =>
+      simp only [List.foldl_cons, BitVec.zero_or]
+      rw [ih (a ||| d), ih d, BitVec.or_assoc]
+
+private theorem foldl_or_eq_reduceOr (l : List (BitVec 32)) :
+    l.foldl (· ||| ·) 0#32 = reduceOrBv32 l := by
+  induction l with
+  | nil => rfl
+  | cons d ds ih =>
+      simp only [List.foldl_cons, BitVec.zero_or, reduceOrBv32]
+      rw [foldl_or_init ds d, ih]
+
+/-- **WGSL `var<workgroup> atomicOr` Schedule-Invariance Theorem**:
+    For ANY lane arrival permutation `sched` of `List.finRange n`, the WGSL
+    `atomicOr` shared-memory ballot reduction produces the EXACT SAME 32-bit
+    syndrome word as `DefectCore.warpBallot`! -/
+theorem wgsl_workgroup_atomicOr_order_independent {X Y : Type} {eps n : Nat}
+    (lanes : Fin n → DefectM X Y eps) (xs : Fin n → X)
+    (sched : List (Fin n)) (hperm : List.Perm sched (List.finRange n)) :
+    wgslWorkgroupAtomicOrBallot lanes xs sched = warpBallot lanes xs := by
+  have hmap : List.Perm (sched.map (fun i => (lanes i).delta (xs i)))
+      ((List.finRange n).map (fun i => (lanes i).delta (xs i))) :=
+    hperm.map _
+  have hfold_perm : ∀ l1 l2 : List (BitVec 32), List.Perm l1 l2 →
+      ∀ acc, l1.foldl (· ||| ·) acc = l2.foldl (· ||| ·) acc := by
+    intro l1 l2 hp
+    induction hp with
+    | nil => intro acc; rfl
+    | cons x _ ih => intro acc; simp only [List.foldl_cons]; exact ih _
+    | swap x y l =>
+        intro acc
+        simp only [List.foldl_cons]
+        have hc : (acc ||| y) ||| x = (acc ||| x) ||| y := by
+          rw [BitVec.or_assoc, BitVec.or_comm y x, ← BitVec.or_assoc]
+        rw [hc]
+    | trans _ _ ih1 ih2 => intro acc; exact Eq.trans (ih1 acc) (ih2 acc)
+  have hfold_map : ∀ (ls : List (Fin n)) (acc : BitVec 32),
+      ls.foldl (fun a i => a ||| (lanes i).delta (xs i)) acc =
+      (ls.map (fun i => (lanes i).delta (xs i))).foldl (· ||| ·) acc := by
+    intro ls
+    induction ls with
+    | nil => intro acc; rfl
+    | cons i rest ih => intro acc; simp only [List.foldl_cons, List.map_cons]; exact ih _
+  unfold wgslWorkgroupAtomicOrBallot warpBallot
+  rw [hfold_map sched 0#32, hfold_perm _ _ hmap 0#32, foldl_or_eq_reduceOr]
+
+/-- **WGSL `subgroupAny` Ballot Equivalence**:
+    `subgroupAny(delta != 0) = false` iff `warpBallot = 0#32`. -/
+theorem wgslSubgroupAnyBallot_eq_false_iff {X Y : Type} {eps n : Nat}
+    (lanes : Fin n → DefectM X Y eps) (xs : Fin n → X) :
+    wgslSubgroupAnyBallot lanes xs = false ↔ warpBallot lanes xs = 0#32 := by
+  unfold wgslSubgroupAnyBallot warpBallot
+  rw [reduceOrBv32_eq_zero_iff]
+  constructor
+  · intro h d hd
+    obtain ⟨i, hi, rfl⟩ := List.mem_map.mp hd
+    have hfalse : ∀ x ∈ List.finRange n, ((lanes x).delta (xs x) != 0#32) = false := by
+      intro x hx
+      cases hb : ((lanes x).delta (xs x) != 0#32) with
+      | false => rfl
+      | true =>
+          have hany : (List.finRange n).any (fun j => (lanes j).delta (xs j) != 0#32) = true :=
+            List.any_eq_true.mpr ⟨x, hx, hb⟩
+          rw [hany] at h; cases h
+    have hbi := hfalse i hi
+    simp only [bne_eq_false_iff_eq] at hbi
+    exact hbi
+  · intro hall
+    cases hany : (List.finRange n).any (fun j => (lanes j).delta (xs j) != 0#32) with
+    | false => rfl
+    | true =>
+        obtain ⟨i, hi, hne⟩ := List.any_eq_true.mp hany
+        have hzero := hall ((lanes i).delta (xs i)) (List.mem_map.mpr ⟨i, hi, rfl⟩)
+        simp [hzero] at hne
+
+/-- Speculative WGSL `subgroupAny` ballot execution across `n` lanes:
+    executes the uniform branchless fast path iff `wgslSubgroupAnyBallot = false`. -/
 def wgslDefectBallotRun {X Y : Type} {eps n : Nat}
     (lanes : Fin n → DefectM X Y eps) (xs : Fin n → X) : Fin n → Y :=
-  (defectWarpPar lanes).run xs
+  if !wgslSubgroupAnyBallot lanes xs then fun i => (lanes i).fast (xs i)
+  else fun i => (lanes i).exact (xs i)
+
+/-- Speculative WGSL `var<workgroup> atomicOr` fallback ballot execution under
+    an arbitrary lane schedule `sched : List (Fin n)`. -/
+def wgslWorkgroupBallotRun {X Y : Type} {eps n : Nat}
+    (lanes : Fin n → DefectM X Y eps) (xs : Fin n → X) (sched : List (Fin n)) : Fin n → Y :=
+  if wgslWorkgroupAtomicOrBallot lanes xs sched == 0#32 then fun i => (lanes i).fast (xs i)
+  else fun i => (lanes i).exact (xs i)
 
 /-- Lift `n` lane outputs to disjoint flat-memory slice writes so we can certify
     exact `Mem` and `stateHash` invariance directly. -/
@@ -1531,25 +1620,40 @@ def wgslApplyLaneOutputs {Y : Type} {n : Nat} (encode : Y → List UInt8)
     if bs.length == sl.len && sl.inBounds cur then writeSegBytes cur sl bs else cur) m
 
 /-- **Phase 20 Core Theorem (`wgsl_defect_ballot_sound`)**:
-    Lowering `DefectM 0` (`defectWarpPar`) to a WGSL `subgroupAny` /
-    `var<workgroup> atomicOr` ballot fast-path produces:
-    1. Bit-for-bit identical lane outputs (`wgslDefectBallotRun lanes xs = fun i => (lanes i).exact (xs i)`),
+    Lowering `DefectM 0` (`defectWarpPar`) to EITHER WGSL `subgroupAny` OR
+    `var<workgroup> atomicOr` (under ANY lane arrival schedule permutation `sched`)
+    produces:
+    1. Bit-for-bit identical lane outputs (`wgslDefectBallotRun` = `wgslWorkgroupBallotRun` = `exact`),
     2. Bit-for-bit identical final flat memory `Mem`, AND
     3. Identical `stateHash`! -/
 theorem wgsl_defect_ballot_sound {X Y : Type} [DecidableEq Y] {n : Nat}
     (lanes : Fin n → DefectM X Y 0)
     (hlanes : ∀ i : Fin n, (lanes i).sound)
     (hdists : ∀ i : Fin n, (lanes i).dist = discreteDist)
-    (xs : Fin n → X) (encode : Y → List UInt8) (slices : Fin n → SliceRef) (mem : Mem) :
+    (xs : Fin n → X) (sched : List (Fin n)) (hperm : List.Perm sched (List.finRange n))
+    (encode : Y → List UInt8) (slices : Fin n → SliceRef) (mem : Mem) :
     wgslDefectBallotRun lanes xs = (fun i => (lanes i).exact (xs i)) ∧
+    wgslWorkgroupBallotRun lanes xs sched = (fun i => (lanes i).exact (xs i)) ∧
     wgslApplyLaneOutputs encode slices (wgslDefectBallotRun lanes xs) mem =
       wgslApplyLaneOutputs encode slices (fun i => (lanes i).exact (xs i)) mem ∧
     stateHash (wgslApplyLaneOutputs encode slices (wgslDefectBallotRun lanes xs) mem) =
       stateHash (wgslApplyLaneOutputs encode slices (fun i => (lanes i).exact (xs i)) mem) := by
-  have hrun : wgslDefectBallotRun lanes xs = (fun i => (lanes i).exact (xs i)) := by
-    unfold wgslDefectBallotRun DefectM.run
-    have hwp := (defectWarpPar_sound lanes hlanes).2 xs
-    cases hb : ((defectWarpPar lanes).delta xs == 0#32) with
+  have hwp := (defectWarpPar_sound lanes hlanes).2 xs
+  have hsub : wgslDefectBallotRun lanes xs = (fun i => (lanes i).exact (xs i)) := by
+    unfold wgslDefectBallotRun
+    cases hb : wgslSubgroupAnyBallot lanes xs with
+    | true => rfl
+    | false =>
+        simp only [Bool.not_false, ↓reduceIte]
+        funext i
+        have hzero : warpBallot lanes xs = 0#32 := (wgslSubgroupAnyBallot_eq_false_iff lanes xs).mp hb
+        have hi := (hwp hzero i).2
+        rw [hdists i] at hi
+        exact (discreteDist_eq_zero_iff _ _).mp (Nat.eq_zero_of_le_zero hi)
+  have hwg : wgslWorkgroupBallotRun lanes xs sched = (fun i => (lanes i).exact (xs i)) := by
+    unfold wgslWorkgroupBallotRun
+    rw [wgsl_workgroup_atomicOr_order_independent lanes xs sched hperm]
+    cases hb : (warpBallot lanes xs == 0#32) with
     | false => rfl
     | true =>
         simp only [↓reduceIte]
@@ -1558,8 +1662,8 @@ theorem wgsl_defect_ballot_sound {X Y : Type} [DecidableEq Y] {n : Nat}
         have hi := (hwp hzero i).2
         rw [hdists i] at hi
         exact (discreteDist_eq_zero_iff _ _).mp (Nat.eq_zero_of_le_zero hi)
-  refine ⟨hrun, ?_, ?_⟩
-  · rw [hrun]
-  · rw [hrun]
+  refine ⟨hsub, hwg, ?_, ?_⟩
+  · rw [hsub]
+  · rw [hsub]
 
 end WrelaSpec

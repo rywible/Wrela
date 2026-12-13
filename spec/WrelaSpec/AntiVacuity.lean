@@ -4035,6 +4035,8 @@ theorem phase20_anti_vacuity_witnesses :
       stateHash (evalWgslDispatch phase20CompatTasks [2, 0, 1] phase20TinyMem) ∧
     wgslDefectBallotRun phase20BallotLanes (fun i => if i.val = 0 then 10#32 else 20#32) 0 = 11#32 ∧
     wgslDefectBallotRun phase20BallotLanes (fun i => if i.val = 0 then 0xFFFFFFFF#32 else 20#32) 0 = 0xFFFFFFFF#32 ∧
+    wgslWorkgroupBallotRun phase20BallotLanes (fun i => if i.val = 0 then 10#32 else 20#32) [⟨1, by omega⟩, ⟨0, by omega⟩] 0 = 11#32 ∧
+    wgslWorkgroupBallotRun phase20BallotLanes (fun i => if i.val = 0 then 0xFFFFFFFF#32 else 20#32) [⟨1, by omega⟩, ⟨0, by omega⟩] 0 = 0xFFFFFFFF#32 ∧
     wgslZeroFloatAudit phase20FloatTypeShader = false ∧
     wgslZeroFloatAudit phase20FloatLitShader = false ∧
     wgslZeroFloatAudit phase20FloatBuiltinShader = false ∧
@@ -4049,6 +4051,6 @@ theorem phase20_anti_vacuity_witnesses :
     exact List.Perm.trans (List.Perm.cons 0 (List.Perm.swap 2 1 [])) (List.Perm.swap 2 0 [1])
   have hord := wgsl_order_independent phase20CompatTasks (by decide) [0, 1, 2] [2, 0, 1] hperm phase20TinyMem
   exact ⟨hcomp, u64PairMul_exact _ _, by decide, by decide, hord.1, hord.2,
-    by decide, by decide, by decide, by decide, by decide, by decide, by decide, by decide⟩
+    by decide, by decide, by decide, by decide, by decide, by decide, by decide, by decide, by decide, by decide⟩
 
 end WrelaSpec

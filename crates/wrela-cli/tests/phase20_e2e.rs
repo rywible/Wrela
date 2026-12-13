@@ -16,6 +16,7 @@
 //!    executing in the same GPU command buffer with ZERO alteration to `stateHash`.
 //! 5. CLI subcommands `wrela build --target wgsl` and `wrela bench --gpu`.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::process::Command;
 use std::time::Instant;
@@ -23,7 +24,7 @@ use wrela_cli::{
     compile_via_oracle, compile_wgsl_via_oracle, fill_seed_input, BuildOptions,
 };
 use wrela_gpu::audit::{validate_wgsl_zero_float, WgslAuditError};
-use wrela_gpu::host::{parallel_burst_cpu_reference, PARALLEL_BURST_WGSL};
+use wrela_gpu::host::{parallel_burst_cpu_reference, GpuError, PARALLEL_BURST_WGSL};
 use wrela_gpu::sdf_observe::{
     PerceptualSdfConfig, PerceptualSdfPipeline, PERCEPTUAL_4K_SDF_WGSL, UPSCALER_MAX_WEIGHT_BYTES,
 };
@@ -104,23 +105,30 @@ fn phase20_1000_seed_parity_gpu_wasm_and_lean() {
     let mut wasm_inst = module.instantiate().expect("Wasmtime instantiate failed");
     let table_bytes = wasm_inst.table().to_vec();
 
-    let mut gpu_host = WrelaGpuHost::new(
+    let mut gpu_host = match WrelaGpuHost::new(
         &built_wgsl.wgsl_source,
         MemoryLayout::default_micro(),
         &table_bytes,
-    )
-    .expect("WrelaGpuHost init failed");
+    ) {
+        Ok(h) => h,
+        Err(GpuError::NoAdapter) => {
+            eprintln!("[phase20] skipping GPU parity test: no WebGPU adapter");
+            return;
+        }
+        Err(e) => panic!("WrelaGpuHost init failed: {e}"),
+    };
 
     // 1. Direct 3-way parity: Lean `evalStep` == Wasmtime `AuditWasm` == WebGPU `AuditWGSL`
-    //    across 16 diverse seeds (verifying full stateHash and output segment).
+    //    across 64 diverse seeds (verifying full stateHash and output segment).
     let zero_state = vec![0u8; 1024];
-    let tmp_state = std::env::temp_dir().join("phase20_lean_state.bin");
-    let tmp_input = std::env::temp_dir().join("phase20_lean_input.bin");
+    let tmp_state = std::env::temp_dir().join(format!("phase20_lean_state_{}.bin", std::process::id()));
+    let tmp_input = std::env::temp_dir().join(format!("phase20_lean_input_{}.bin", std::process::id()));
     std::fs::write(&tmp_state, &zero_state).unwrap();
 
-    for seed in 0u64..16u64 {
+    let mut lean_distinct = HashSet::new();
+    for seed in 0u64..64u64 {
         let mut inp = [0u8; INPUT_SIZE];
-        fill_seed_input(&mut inp, seed.wrapping_mul(0x9E37_79B9).wrapping_add(1), 0);
+        fill_seed_input(&mut inp, seed.wrapping_mul(0x9E37_79B9).wrapping_add(1), (seed & 0xFF) as u32);
         std::fs::write(&tmp_input, &inp).unwrap();
 
         let lean_out = Command::new(oracle.bin_path())
@@ -184,7 +192,13 @@ fn phase20_1000_seed_parity_gpu_wasm_and_lean() {
             gpu_output, lean_output,
             "GPU AuditWGSL vs Lean output segment mismatch on seed {seed}"
         );
+        lean_distinct.insert(lean_hash);
     }
+    assert!(
+        lean_distinct.len() >= 60,
+        "expected >= 60 distinct Lean/Wasm/GPU stateHashes across 64 seeds, got {}",
+        lean_distinct.len()
+    );
     let _ = std::fs::remove_file(&tmp_state);
     let _ = std::fs::remove_file(&tmp_input);
 
@@ -194,6 +208,7 @@ fn phase20_1000_seed_parity_gpu_wasm_and_lean() {
     wasm_inst.output_mut().fill(0);
     gpu_host.reset_segments();
 
+    let mut distinct_hashes = HashSet::with_capacity(1000);
     for seed in 0u64..1000u64 {
         let mut inp = [0u8; INPUT_SIZE];
         fill_seed_input(&mut inp, seed, (seed & 0xFF) as u32);
@@ -210,6 +225,7 @@ fn phase20_1000_seed_parity_gpu_wasm_and_lean() {
             gpu_res.state_hash, wasm_hash,
             "1,000-seed AuditWGSL vs AuditWasm stateHash mismatch at seed {seed}"
         );
+        distinct_hashes.insert(gpu_res.state_hash);
         if seed % 250 == 249 {
             let gpu_out = gpu_host.read_output_bytes().expect("GPU output readback failed");
             assert_eq!(
@@ -219,8 +235,14 @@ fn phase20_1000_seed_parity_gpu_wasm_and_lean() {
             );
         }
     }
+    assert!(
+        distinct_hashes.len() > 900,
+        "expected > 900 distinct evolving stateHashes across 1,000 seeds, got {}",
+        distinct_hashes.len()
+    );
     eprintln!(
-        "[phase20] 1,000-seed bit-exact AuditWGSL == AuditWasm == Lean evalStep parity PASSED on {} ({})",
+        "[phase20] 1,000-seed bit-exact AuditWGSL == AuditWasm ({} distinct hashes) + 64-seed Lean evalStep parity PASSED on {} ({})",
+        distinct_hashes.len(),
         gpu_host.device_info().name,
         gpu_host.device_info().backend
     );
@@ -236,7 +258,14 @@ fn phase20_parallel_tier_l_sdf_gpu_speedup_ge_10x() {
     let module = host.compile(&built_wasm.wasm_bytes).expect("Wasmtime compile failed");
     let mut wasm_inst = module.instantiate().expect("Wasmtime instantiate failed");
 
-    let ctx = wrela_gpu::host::GpuContext::acquire().expect("WebGPU adapter required");
+    let ctx = match wrela_gpu::host::GpuContext::acquire() {
+        Ok(c) => c,
+        Err(GpuError::NoAdapter) => {
+            eprintln!("[phase20] skipping GPU speedup test: no WebGPU adapter");
+            return;
+        }
+        Err(e) => panic!("WebGPU adapter init failed: {e}"),
+    };
     let burst_cfg = ParallelBurstConfig {
         num_lanes: 32768,
         burst_steps: 96,
@@ -313,9 +342,14 @@ fn phase20_perceptual_4k_sdf_observe_zero_state_hash_drift() {
     )
     .expect("WGSL compile failed");
 
-    let mut gpu_host =
-        WrelaGpuHost::new(&built_wgsl.wgsl_source, MemoryLayout::default_micro(), &[])
-            .expect("WrelaGpuHost init failed");
+    let mut gpu_host = match WrelaGpuHost::new(&built_wgsl.wgsl_source, MemoryLayout::default_micro(), &[]) {
+        Ok(h) => h,
+        Err(GpuError::NoAdapter) => {
+            eprintln!("[phase20] skipping 4K SDF @observe test: no WebGPU adapter");
+            return;
+        }
+        Err(e) => panic!("WrelaGpuHost init failed: {e}"),
+    };
     let sdf_pipe =
         PerceptualSdfPipeline::new(gpu_host.context().clone(), PerceptualSdfConfig::default())
             .expect("PerceptualSdfPipeline init failed");
@@ -358,8 +392,55 @@ fn phase20_perceptual_4k_sdf_observe_zero_state_hash_drift() {
     );
     assert_eq!(sdf_pipe.output_texture().width(), 3840);
     assert_eq!(sdf_pipe.output_texture().height(), 2160);
+
+    // Also verify non-black rendered pixels + active dirty-tile classification + Pga16 reprojection
+    // on a compact non-multiple-of-8 render target driven by the same GPU state buffer.
+    let small_pipe = PerceptualSdfPipeline::new(
+        gpu_host.context().clone(),
+        PerceptualSdfConfig {
+            base_width: 50,
+            base_height: 34,
+            upscale_factor: 2,
+            holo_cells: 64,
+        },
+    )
+    .expect("small PerceptualSdfPipeline init failed");
+    // Frame 0 primes temporal history; Frame 1 exercises Pga16 motor reprojection
+    // + mixed clean VRS (0) and dirty refined (1) tiles.
+    let _ = gpu_host
+        .step_ticks_with_observe(
+            &inp,
+            1,
+            Some(|enc: &mut _, state_buf: &_| {
+                small_pipe.encode_into(enc, state_buf, 0, 0, 0);
+            }),
+        )
+        .expect("GPU step with small @observe frame 0 failed");
+    let _ = gpu_host
+        .step_ticks_with_observe(
+            &inp,
+            1,
+            Some(|enc: &mut _, state_buf: &_| {
+                small_pipe.encode_into(enc, state_buf, 4, -2, 6);
+            }),
+        )
+        .expect("GPU step with small @observe frame 1 failed");
+    let dirty_flags = small_pipe.read_tile_dirty_flags().expect("read_tile_dirty_flags");
+    assert!(dirty_flags.contains(&0u32), "expected clean VRS tiles");
+    assert!(dirty_flags.contains(&1u32), "expected dirty refined tiles");
+    let pixels = small_pipe.read_output_pixels().expect("read_output_pixels");
+    assert_eq!(pixels.len(), 100 * 68 * 4);
+    assert!(
+        pixels.chunks_exact(4).any(|px| px[0] > 0 || px[1] > 0 || px[2] > 0),
+        "expected non-black SDF pixels"
+    );
+    assert!(
+        pixels.chunks_exact(4).all(|px| px[3] == 255),
+        "expected opaque alpha"
+    );
+
     eprintln!(
-        "[phase20] 4K SDF @observe ({}x{}, weights={} B) single-cmdbuf invariance PASSED (stateHash={:016x})",
+        "[phase20] 4K SDF @observe ({}x{}, weights={} B) single-cmdbuf invariance + Pga16/HoloTree/dirty-tile pixel check PASSED (stateHash={:016x})",
         sdf_pipe.output_texture().width(),
         sdf_pipe.output_texture().height(),
         sdf_pipe.upscaler_weight_bytes(),
