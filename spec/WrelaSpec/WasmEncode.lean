@@ -592,7 +592,7 @@ def encGlobals (gs : List WVal) : List UInt8 :=
 def encExports (es : List (String × Nat)) : List UInt8 :=
   encVec (es.map (fun e =>
     encUleb e.1.toList.length ++
-      e.1.toList.map (fun c => UInt8.ofNat c.toNat) ++
+      e.1.toList.map (fun c : Char => UInt8.ofNat c.toNat) ++
       [0x00] ++ encUleb e.2))
 
 def encLocals (ls : List WTy) : List UInt8 :=
@@ -614,6 +614,22 @@ def encData (segs : List (Nat × List UInt8)) : List UInt8 :=
     [0x00, 0x41] ++ encSleb5 (WVal.s32 (BitVec.ofNat 32 s.1)) ++
       [0x0B] ++ encUleb s.2.length ++ s.2))
 
+/-- Export entry for linear memory 0 (`(export "memory" (memory 0))`),
+    emitted whenever `memPages > 0` so Wasmtime hosts can inspect
+    segments directly; `parseExportsAux` skips kind=2 exports so
+    `decode_encode_audit` still round-trips identically. -/
+def encMemExport : List UInt8 :=
+  [6, 109, 101, 109, 111, 114, 121, 2, 0]
+
+def encExportsFor (memPages : Nat) (es : List (String × Nat)) : List UInt8 :=
+  if memPages == 0 then encExports es
+  else
+    encUleb (es.length + 1) ++ encMemExport ++
+      (es.map (fun e =>
+        encUleb e.1.toList.length ++
+          e.1.toList.map (fun c : Char => UInt8.ofNat c.toNat) ++
+          [0x00] ++ encUleb e.2)).flatten
+
 /-- Encode an audit module to `.wasm` bytes (canonical
     section order; empty optional sections omitted). -/
 def encodeWasm (m : AuditModule) : ByteArray :=
@@ -625,7 +641,7 @@ def encodeWasm (m : AuditModule) : ByteArray :=
       else encSection 5 (encMemory m.memPages)) ++
      (if m.globals == [] then []
       else encSection 6 (encGlobals m.globals)) ++
-     encSection 7 (encExports m.exports) ++
+     encSection 7 (encExportsFor m.memPages m.exports) ++
      encSection 10 (encCode m.types m.funcLocals m.funcBodies) ++
      (if m.dataSegs == [] then []
       else encSection 11 (encData m.dataSegs)))
@@ -650,7 +666,7 @@ def wellFormedAudit (m : AuditModule) : Bool :=
   m.funcBodies.all (fun b => b.length ≤ 1000000) &&
   m.memPages ≤ 1000 &&
   m.globals.length < 2^32 &&
-  m.exports.length < 2^32 &&
+  m.exports.length + 1 < 2^32 &&
   m.dataSegs.length < 2^32 &&
   m.exports.all (fun e => e.2 < m.funcTypeIdx.length) &&
   m.exports.all (fun e => e.1.toList.all (fun c => c.toNat < 256)) &&
@@ -660,7 +676,7 @@ def wellFormedAudit (m : AuditModule) : Bool :=
   (encTypes m.types).length < 2^32 &&
   (encFuncs m.funcTypeIdx).length < 2^32 &&
   (encGlobals m.globals).length < 2^32 &&
-  (encExports m.exports).length < 2^32 &&
+  (encExportsFor m.memPages m.exports).length < 2^32 &&
   (encCode m.types m.funcLocals m.funcBodies).length < 2^32 &&
   (encData m.dataSegs).length < 2^32
 
@@ -1877,7 +1893,7 @@ theorem parseExportsAux_enc (es0 : List (String × Nat)) :
       parseExportsAux es0.length
           ((es0.map (fun e =>
             encUleb e.1.toList.length ++
-              e.1.toList.map (fun c => UInt8.ofNat c.toNat) ++
+              e.1.toList.map (fun c : Char => UInt8.ofNat c.toNat) ++
               [0x00] ++ encUleb e.2)).flatten ++ rest) =
         some (es0, rest) := by
   induction es0 with
@@ -1903,7 +1919,7 @@ theorem parseExportsAux_enc (es0 : List (String × Nat)) :
                   [0x00] ++ encUleb idx) ++
                 ((es.map (fun e =>
                   encUleb e.1.toList.length ++
-                    e.1.toList.map (fun c => UInt8.ofNat c.toNat) ++
+                    e.1.toList.map (fun c : Char => UInt8.ofNat c.toNat) ++
                     [0x00] ++ encUleb e.2)).flatten)) ++ rest =
               encUleb (name.toList.map
                   (fun c => UInt8.ofNat c.toNat)).length ++
@@ -1911,7 +1927,7 @@ theorem parseExportsAux_enc (es0 : List (String × Nat)) :
                   ((0 : UInt8) :: (encUleb idx ++
                     (((es.map (fun e =>
                       encUleb e.1.toList.length ++
-                        e.1.toList.map (fun c => UInt8.ofNat c.toNat) ++
+                        e.1.toList.map (fun c : Char => UInt8.ofNat c.toNat) ++
                         [0x00] ++ encUleb e.2)).flatten) ++ rest)))) := by
             simp [List.append_assoc, List.length_map]
           simp only [List.length_cons, List.map_cons, List.flatten_cons, happ]
@@ -1937,6 +1953,50 @@ theorem parseExports_enc (es : List (String × Nat))
       simp only [List.length_append]
       have h1 := encUleb_length_pos e.1.toList.length
       omega) es)]
+
+theorem parseExports_encFor (memPages : Nat) (es : List (String × Nat))
+    (hlen : es.length + 1 < 4294967296)
+    (hes : ∀ e ∈ es, e.1.toList.length < 4294967296 ∧ e.2 < 4294967296 ∧
+      ∀ c ∈ e.1.toList, c.toNat < 256) :
+    parseExports (encExportsFor memPages es) = some es := by
+  unfold encExportsFor
+  by_cases hm : memPages = 0
+  · simp [hm, parseExports_enc es (by omega) hes]
+  · simp only [hm, beq_iff_eq, ↓reduceIte]
+    unfold parseExports
+    rw [List.append_assoc, uleb32_encUleb (es.length + 1) hlen]
+    have hge : es.length + 1 ≤
+        (encMemExport ++ (es.map (fun e : String × Nat =>
+          encUleb e.1.toList.length ++
+            e.1.toList.map (fun c : Char => UInt8.ofNat c.toNat) ++
+            [0x00] ++ encUleb e.2)).flatten).length := by
+      have h1 := length_flatten_map_ge (fun e : String × Nat =>
+        encUleb e.1.toList.length ++
+          e.1.toList.map (fun c : Char => UInt8.ofNat c.toNat) ++
+          [0x00] ++ encUleb e.2)
+        (fun e => by
+          simp only [List.length_append]
+          have hp := encUleb_length_pos e.1.toList.length
+          omega) es
+      simp only [List.length_append, encMemExport, List.length_cons,
+        List.length_nil]
+      omega
+    simp only [hge, ↓reduceIte]
+    have haux := parseExportsAux_enc es [] hes
+    simp only [List.append_nil] at haux
+    have hstep : parseExportsAux (es.length + 1)
+        (encMemExport ++ (es.map (fun e =>
+          encUleb e.1.toList.length ++
+            e.1.toList.map (fun c : Char => UInt8.ofNat c.toNat) ++
+            [0x00] ++ encUleb e.2)).flatten) =
+        parseExportsAux es.length
+          ((es.map (fun e =>
+            encUleb e.1.toList.length ++
+              e.1.toList.map (fun c : Char => UInt8.ofNat c.toNat) ++
+              [0x00] ++ encUleb e.2)).flatten) := by
+      unfold encMemExport
+      simp [parseExportsAux, decodeBytes, uleb32, decodeUleb]
+    rw [hstep, haux]
 
 theorem parseDataAux_succ_cons (fuel : Nat) (b : UInt8) (r : List UInt8) :
     parseDataAux (fuel + 1) (b :: r) =
@@ -2190,7 +2250,7 @@ theorem decode_encode_audit (m : AuditModule) (h : wellFormedAudit m = true) :
       have hFunc32 : funcTypeIdx.length < 4294967296 := by omega
       have hBodies32 : funcBodies.length < 4294967296 := by omega
       have hGlob32 : globals.length < 4294967296 := by omega
-      have hExp32 : exports.length < 4294967296 := by omega
+      have hExp32 : exports.length + 1 < 4294967296 := by omega
       have hData32 : dataSegs.length < 4294967296 := by omega
       have hParams : ∀ t ∈ types, t.1.length < 4294967296 ∧
           t.2.length < 4294967296 := by
@@ -2214,7 +2274,7 @@ theorem decode_encode_audit (m : AuditModule) (h : wellFormedAudit m = true) :
       have hEncT : (encTypes types).length < 4294967296 := by omega
       have hEncF : (encFuncs funcTypeIdx).length < 4294967296 := by omega
       have hEncG : (encGlobals globals).length < 4294967296 := by omega
-      have hEncE : (encExports exports).length < 4294967296 := by omega
+      have hEncE : (encExportsFor memPages exports).length < 4294967296 := by omega
       have hEncC : (encCode types funcLocals funcBodies).length < 4294967296 := by
         omega
       have hEncD : (encData dataSegs).length < 4294967296 := by omega
@@ -2234,15 +2294,22 @@ theorem decode_encode_audit (m : AuditModule) (h : wellFormedAudit m = true) :
           e.2 < 4294967296 ∧ ∀ c ∈ e.1.toList, c.toNat < 256 := by
         intro e he
         have hentry : (encUleb e.1.toList.length ++
-              e.1.toList.map (fun c => UInt8.ofNat c.toNat) ++
+              e.1.toList.map (fun c : Char => UInt8.ofNat c.toNat) ++
               [0x00] ++ encUleb e.2) ∈
             (exports.map (fun e => encUleb e.1.toList.length ++
-              e.1.toList.map (fun c => UInt8.ofNat c.toNat) ++
+              e.1.toList.map (fun c : Char => UInt8.ofNat c.toNat) ++
               [0x00] ++ encUleb e.2)) :=
           List.mem_map.mpr ⟨e, he, rfl⟩
         have h1 := mem_length_le_flatten_length _ _ hentry
         have hEncE' := hEncE
-        simp only [encExports, encVec, List.length_append] at hEncE'
+        have hEncFlat : ((exports.map (fun e => encUleb e.1.toList.length ++
+              e.1.toList.map (fun c : Char => UInt8.ofNat c.toNat) ++
+              [0x00] ++ encUleb e.2)).flatten).length ≤ (encExportsFor memPages exports).length := by
+          unfold encExportsFor
+          by_cases hmp : memPages = 0
+          · simp [hmp, encExports, encVec]
+          · simp [hmp]
+            omega
         have h2 : e.1.toList.length ≤ (encUleb e.1.toList.length ++
               e.1.toList.map (fun c : Char => UInt8.ofNat c.toNat) ++
               [0x00] ++ encUleb e.2).length := by
@@ -2263,7 +2330,7 @@ theorem decode_encode_audit (m : AuditModule) (h : wellFormedAudit m = true) :
       have hPF := parseIdxVec_enc funcTypeIdx hFunc32 hIdx32
       have hPM := parseMemory_enc memPages hpages (by omega)
       have hPG := parseGlobals_enc globals hGlob32
-      have hPE := parseExports_enc exports hExp32 hExpHyps
+      have hPE := parseExports_encFor memPages exports hExp32 hExpHyps
       have hPC := parseCode_enc types ht1 funcLocals funcBodies hlen2.symm
         hBodies32 hlocs hBodyOk hCodeBodies
       have hPD := parseData_enc dataSegs hData32 hDataHyps
@@ -2277,10 +2344,10 @@ theorem decode_encode_audit (m : AuditModule) (h : wellFormedAudit m = true) :
         by_cases hd : dataSegs = []
       · have hbytes : byteList (encodeWasm ⟨types, funcTypeIdx, funcLocals,
               funcBodies, memPages, globals, exports, dataSegs⟩) =
-            [0, 97, 115, 109, 1, 0, 0, 0] ++ (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 7 (encExports exports) ++ (encSection 10 (encCode types funcLocals funcBodies))))) := by
+            [0, 97, 115, 109, 1, 0, 0, 0] ++ (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 7 (encExportsFor memPages exports) ++ (encSection 10 (encCode types funcLocals funcBodies))))) := by
           simp [encodeWasm, byteList, ofBytesList, hm, hg, hd, beq_iff_eq,
             List.append_assoc]
-        have hb : ∀ s ∈ [(1, encTypes types), (3, encFuncs funcTypeIdx), (7, encExports exports), (10, encCode types funcLocals funcBodies)], s.1 < 4294967296 ∧
+        have hb : ∀ s ∈ [(1, encTypes types), (3, encFuncs funcTypeIdx), (7, encExportsFor memPages exports), (10, encCode types funcLocals funcBodies)], s.1 < 4294967296 ∧
             s.2.length < 4294967296 := by
           intro s hs
           simp only [List.mem_cons, List.mem_singleton, List.not_mem_nil, or_false] at hs
@@ -2305,42 +2372,43 @@ theorem decode_encode_audit (m : AuditModule) (h : wellFormedAudit m = true) :
                   | exact ⟨by decide, hEncC⟩
                   | exact ⟨by decide, hEncD⟩)
         have hsec : parseSectionsAux
-            (([0, 97, 115, 109, 1, 0, 0, 0] ++ (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 7 (encExports exports) ++ (encSection 10 (encCode types funcLocals funcBodies)))))).length + 1)
-            (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 7 (encExports exports) ++ (encSection 10 (encCode types funcLocals funcBodies))))) = some [(1, encTypes types), (3, encFuncs funcTypeIdx), (7, encExports exports), (10, encCode types funcLocals funcBodies)] := by
-          have h := parseSectionsAux_encSections [(1, encTypes types), (3, encFuncs funcTypeIdx), (7, encExports exports), (10, encCode types funcLocals funcBodies)] 1 [] [] (by decide)
+            (([0, 97, 115, 109, 1, 0, 0, 0] ++ (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 7 (encExportsFor memPages exports) ++ (encSection 10 (encCode types funcLocals funcBodies)))))).length + 1)
+            (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 7 (encExportsFor memPages exports) ++ (encSection 10 (encCode types funcLocals funcBodies))))) = some [(1, encTypes types), (3, encFuncs funcTypeIdx), (7, encExportsFor memPages exports), (10, encCode types funcLocals funcBodies)] := by
+          have h := parseSectionsAux_encSections [(1, encTypes types), (3, encFuncs funcTypeIdx), (7, encExportsFor memPages exports), (10, encCode types funcLocals funcBodies)] 1 [] [] (by decide)
             (by simp [parseSectionsAux]) hb
-          have h' : parseSectionsAux (1 + [(1, encTypes types), (3, encFuncs funcTypeIdx), (7, encExports exports), (10, encCode types funcLocals funcBodies)].length)
-              ([(1, encTypes types), (3, encFuncs funcTypeIdx), (7, encExports exports), (10, encCode types funcLocals funcBodies)].flatMap (fun s => encSection s.1 s.2)) =
-              some [(1, encTypes types), (3, encFuncs funcTypeIdx), (7, encExports exports), (10, encCode types funcLocals funcBodies)] := by
+          have h' : parseSectionsAux (1 + [(1, encTypes types), (3, encFuncs funcTypeIdx), (7, encExportsFor memPages exports), (10, encCode types funcLocals funcBodies)].length)
+              ([(1, encTypes types), (3, encFuncs funcTypeIdx), (7, encExportsFor memPages exports), (10, encCode types funcLocals funcBodies)].flatMap (fun s => encSection s.1 s.2)) =
+              some [(1, encTypes types), (3, encFuncs funcTypeIdx), (7, encExportsFor memPages exports), (10, encCode types funcLocals funcBodies)] := by
             simpa using h
           have hmono : parseSectionsAux
-              (([0, 97, 115, 109, 1, 0, 0, 0] ++ (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 7 (encExports exports) ++ (encSection 10 (encCode types funcLocals funcBodies)))))).length + 1)
-              ([(1, encTypes types), (3, encFuncs funcTypeIdx), (7, encExports exports), (10, encCode types funcLocals funcBodies)].flatMap (fun s => encSection s.1 s.2)) =
-              some [(1, encTypes types), (3, encFuncs funcTypeIdx), (7, encExports exports), (10, encCode types funcLocals funcBodies)] := by
+              (([0, 97, 115, 109, 1, 0, 0, 0] ++ (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 7 (encExportsFor memPages exports) ++ (encSection 10 (encCode types funcLocals funcBodies)))))).length + 1)
+              ([(1, encTypes types), (3, encFuncs funcTypeIdx), (7, encExportsFor memPages exports), (10, encCode types funcLocals funcBodies)].flatMap (fun s => encSection s.1 s.2)) =
+              some [(1, encTypes types), (3, encFuncs funcTypeIdx), (7, encExportsFor memPages exports), (10, encCode types funcLocals funcBodies)] := by
             apply parseSectionsAux_mono _ _ _ _ _ h'
-            have hSeq : (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 7 (encExports exports) ++ (encSection 10 (encCode types funcLocals funcBodies))))) =
-                [(1, encTypes types), (3, encFuncs funcTypeIdx), (7, encExports exports), (10, encCode types funcLocals funcBodies)].flatMap (fun s => encSection s.1 s.2) := by
+            have hSeq : (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 7 (encExportsFor memPages exports) ++ (encSection 10 (encCode types funcLocals funcBodies))))) =
+                [(1, encTypes types), (3, encFuncs funcTypeIdx), (7, encExportsFor memPages exports), (10, encCode types funcLocals funcBodies)].flatMap (fun s => encSection s.1 s.2) := by
               simp [List.flatMap_cons, List.append_assoc]
             have h1 := length_flatMap_ge (fun s => encSection s.1 s.2)
-              (fun s => encSection_length_pos s.1 s.2) [(1, encTypes types), (3, encFuncs funcTypeIdx), (7, encExports exports), (10, encCode types funcLocals funcBodies)]
+              (fun s => encSection_length_pos s.1 s.2) [(1, encTypes types), (3, encFuncs funcTypeIdx), (7, encExportsFor memPages exports), (10, encCode types funcLocals funcBodies)]
             rw [hSeq]
             simp only [List.length_append, List.length_cons, List.length_nil]
               at h1 ⊢
             omega
           simpa [List.flatMap_cons, List.append_assoc] using hmono
-        have hfold : foldSectionsAux ([(1, encTypes types), (3, encFuncs funcTypeIdx), (7, encExports exports), (10, encCode types funcLocals funcBodies)].length + 1) ModBuild.empty
-            [(1, encTypes types), (3, encFuncs funcTypeIdx), (7, encExports exports), (10, encCode types funcLocals funcBodies)] =
+        have hfold : foldSectionsAux ([(1, encTypes types), (3, encFuncs funcTypeIdx), (7, encExportsFor memPages exports), (10, encCode types funcLocals funcBodies)].length + 1) ModBuild.empty
+            [(1, encTypes types), (3, encFuncs funcTypeIdx), (7, encExportsFor memPages exports), (10, encCode types funcLocals funcBodies)] =
             some ⟨types, funcTypeIdx, funcLocals, funcBodies, memPages, globals,
               exports, dataSegs, none, dataSegs.length, 11⟩ := by
           simp [foldSectionsAux_succ_cons, foldSectionsAux, sectionRank,
-            ModBuild.empty, applySection, hPT, hPF, hPM, hPG, hPE, hPC, hPD, hm, hg, hd]
-        have htake : ([0, 97, 115, 109, 1, 0, 0, 0] ++ (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 7 (encExports exports) ++ (encSection 10 (encCode types funcLocals funcBodies)))))).take 8 =
+            ModBuild.empty, applySection, hPT, hPF, hPM, hPG, hPE, hPC, hPD]
+          try simp [hm, hg, hd]
+        have htake : ([0, 97, 115, 109, 1, 0, 0, 0] ++ (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 7 (encExportsFor memPages exports) ++ (encSection 10 (encCode types funcLocals funcBodies)))))).take 8 =
             [0, 97, 115, 109, 1, 0, 0, 0] := by
           rw [show (8 : Nat) =
             ([0, 97, 115, 109, 1, 0, 0, 0] : List UInt8).length from rfl]
           exact List.take_left
-        have hdrop : ([0, 97, 115, 109, 1, 0, 0, 0] ++ (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 7 (encExports exports) ++ (encSection 10 (encCode types funcLocals funcBodies)))))).drop 8 =
-            (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 7 (encExports exports) ++ (encSection 10 (encCode types funcLocals funcBodies))))) := by
+        have hdrop : ([0, 97, 115, 109, 1, 0, 0, 0] ++ (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 7 (encExportsFor memPages exports) ++ (encSection 10 (encCode types funcLocals funcBodies)))))).drop 8 =
+            (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 7 (encExportsFor memPages exports) ++ (encSection 10 (encCode types funcLocals funcBodies))))) := by
           rw [show (8 : Nat) =
             ([0, 97, 115, 109, 1, 0, 0, 0] : List UInt8).length from rfl]
           exact List.drop_left
@@ -2358,10 +2426,10 @@ theorem decode_encode_audit (m : AuditModule) (h : wellFormedAudit m = true) :
         exact ⟨hdec, by rw [passesBinaryAudit, hdec]; rfl⟩
       · have hbytes : byteList (encodeWasm ⟨types, funcTypeIdx, funcLocals,
               funcBodies, memPages, globals, exports, dataSegs⟩) =
-            [0, 97, 115, 109, 1, 0, 0, 0] ++ (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 7 (encExports exports) ++ (encSection 10 (encCode types funcLocals funcBodies) ++ (encSection 11 (encData dataSegs)))))) := by
+            [0, 97, 115, 109, 1, 0, 0, 0] ++ (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 7 (encExportsFor memPages exports) ++ (encSection 10 (encCode types funcLocals funcBodies) ++ (encSection 11 (encData dataSegs)))))) := by
           simp [encodeWasm, byteList, ofBytesList, hm, hg, hd, beq_iff_eq,
             List.append_assoc]
-        have hb : ∀ s ∈ [(1, encTypes types), (3, encFuncs funcTypeIdx), (7, encExports exports), (10, encCode types funcLocals funcBodies), (11, encData dataSegs)], s.1 < 4294967296 ∧
+        have hb : ∀ s ∈ [(1, encTypes types), (3, encFuncs funcTypeIdx), (7, encExportsFor memPages exports), (10, encCode types funcLocals funcBodies), (11, encData dataSegs)], s.1 < 4294967296 ∧
             s.2.length < 4294967296 := by
           intro s hs
           simp only [List.mem_cons, List.mem_singleton, List.not_mem_nil, or_false] at hs
@@ -2386,42 +2454,43 @@ theorem decode_encode_audit (m : AuditModule) (h : wellFormedAudit m = true) :
                   | exact ⟨by decide, hEncC⟩
                   | exact ⟨by decide, hEncD⟩)
         have hsec : parseSectionsAux
-            (([0, 97, 115, 109, 1, 0, 0, 0] ++ (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 7 (encExports exports) ++ (encSection 10 (encCode types funcLocals funcBodies) ++ (encSection 11 (encData dataSegs))))))).length + 1)
-            (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 7 (encExports exports) ++ (encSection 10 (encCode types funcLocals funcBodies) ++ (encSection 11 (encData dataSegs)))))) = some [(1, encTypes types), (3, encFuncs funcTypeIdx), (7, encExports exports), (10, encCode types funcLocals funcBodies), (11, encData dataSegs)] := by
-          have h := parseSectionsAux_encSections [(1, encTypes types), (3, encFuncs funcTypeIdx), (7, encExports exports), (10, encCode types funcLocals funcBodies), (11, encData dataSegs)] 1 [] [] (by decide)
+            (([0, 97, 115, 109, 1, 0, 0, 0] ++ (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 7 (encExportsFor memPages exports) ++ (encSection 10 (encCode types funcLocals funcBodies) ++ (encSection 11 (encData dataSegs))))))).length + 1)
+            (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 7 (encExportsFor memPages exports) ++ (encSection 10 (encCode types funcLocals funcBodies) ++ (encSection 11 (encData dataSegs)))))) = some [(1, encTypes types), (3, encFuncs funcTypeIdx), (7, encExportsFor memPages exports), (10, encCode types funcLocals funcBodies), (11, encData dataSegs)] := by
+          have h := parseSectionsAux_encSections [(1, encTypes types), (3, encFuncs funcTypeIdx), (7, encExportsFor memPages exports), (10, encCode types funcLocals funcBodies), (11, encData dataSegs)] 1 [] [] (by decide)
             (by simp [parseSectionsAux]) hb
-          have h' : parseSectionsAux (1 + [(1, encTypes types), (3, encFuncs funcTypeIdx), (7, encExports exports), (10, encCode types funcLocals funcBodies), (11, encData dataSegs)].length)
-              ([(1, encTypes types), (3, encFuncs funcTypeIdx), (7, encExports exports), (10, encCode types funcLocals funcBodies), (11, encData dataSegs)].flatMap (fun s => encSection s.1 s.2)) =
-              some [(1, encTypes types), (3, encFuncs funcTypeIdx), (7, encExports exports), (10, encCode types funcLocals funcBodies), (11, encData dataSegs)] := by
+          have h' : parseSectionsAux (1 + [(1, encTypes types), (3, encFuncs funcTypeIdx), (7, encExportsFor memPages exports), (10, encCode types funcLocals funcBodies), (11, encData dataSegs)].length)
+              ([(1, encTypes types), (3, encFuncs funcTypeIdx), (7, encExportsFor memPages exports), (10, encCode types funcLocals funcBodies), (11, encData dataSegs)].flatMap (fun s => encSection s.1 s.2)) =
+              some [(1, encTypes types), (3, encFuncs funcTypeIdx), (7, encExportsFor memPages exports), (10, encCode types funcLocals funcBodies), (11, encData dataSegs)] := by
             simpa using h
           have hmono : parseSectionsAux
-              (([0, 97, 115, 109, 1, 0, 0, 0] ++ (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 7 (encExports exports) ++ (encSection 10 (encCode types funcLocals funcBodies) ++ (encSection 11 (encData dataSegs))))))).length + 1)
-              ([(1, encTypes types), (3, encFuncs funcTypeIdx), (7, encExports exports), (10, encCode types funcLocals funcBodies), (11, encData dataSegs)].flatMap (fun s => encSection s.1 s.2)) =
-              some [(1, encTypes types), (3, encFuncs funcTypeIdx), (7, encExports exports), (10, encCode types funcLocals funcBodies), (11, encData dataSegs)] := by
+              (([0, 97, 115, 109, 1, 0, 0, 0] ++ (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 7 (encExportsFor memPages exports) ++ (encSection 10 (encCode types funcLocals funcBodies) ++ (encSection 11 (encData dataSegs))))))).length + 1)
+              ([(1, encTypes types), (3, encFuncs funcTypeIdx), (7, encExportsFor memPages exports), (10, encCode types funcLocals funcBodies), (11, encData dataSegs)].flatMap (fun s => encSection s.1 s.2)) =
+              some [(1, encTypes types), (3, encFuncs funcTypeIdx), (7, encExportsFor memPages exports), (10, encCode types funcLocals funcBodies), (11, encData dataSegs)] := by
             apply parseSectionsAux_mono _ _ _ _ _ h'
-            have hSeq : (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 7 (encExports exports) ++ (encSection 10 (encCode types funcLocals funcBodies) ++ (encSection 11 (encData dataSegs)))))) =
-                [(1, encTypes types), (3, encFuncs funcTypeIdx), (7, encExports exports), (10, encCode types funcLocals funcBodies), (11, encData dataSegs)].flatMap (fun s => encSection s.1 s.2) := by
+            have hSeq : (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 7 (encExportsFor memPages exports) ++ (encSection 10 (encCode types funcLocals funcBodies) ++ (encSection 11 (encData dataSegs)))))) =
+                [(1, encTypes types), (3, encFuncs funcTypeIdx), (7, encExportsFor memPages exports), (10, encCode types funcLocals funcBodies), (11, encData dataSegs)].flatMap (fun s => encSection s.1 s.2) := by
               simp [List.flatMap_cons, List.append_assoc]
             have h1 := length_flatMap_ge (fun s => encSection s.1 s.2)
-              (fun s => encSection_length_pos s.1 s.2) [(1, encTypes types), (3, encFuncs funcTypeIdx), (7, encExports exports), (10, encCode types funcLocals funcBodies), (11, encData dataSegs)]
+              (fun s => encSection_length_pos s.1 s.2) [(1, encTypes types), (3, encFuncs funcTypeIdx), (7, encExportsFor memPages exports), (10, encCode types funcLocals funcBodies), (11, encData dataSegs)]
             rw [hSeq]
             simp only [List.length_append, List.length_cons, List.length_nil]
               at h1 ⊢
             omega
           simpa [List.flatMap_cons, List.append_assoc] using hmono
-        have hfold : foldSectionsAux ([(1, encTypes types), (3, encFuncs funcTypeIdx), (7, encExports exports), (10, encCode types funcLocals funcBodies), (11, encData dataSegs)].length + 1) ModBuild.empty
-            [(1, encTypes types), (3, encFuncs funcTypeIdx), (7, encExports exports), (10, encCode types funcLocals funcBodies), (11, encData dataSegs)] =
+        have hfold : foldSectionsAux ([(1, encTypes types), (3, encFuncs funcTypeIdx), (7, encExportsFor memPages exports), (10, encCode types funcLocals funcBodies), (11, encData dataSegs)].length + 1) ModBuild.empty
+            [(1, encTypes types), (3, encFuncs funcTypeIdx), (7, encExportsFor memPages exports), (10, encCode types funcLocals funcBodies), (11, encData dataSegs)] =
             some ⟨types, funcTypeIdx, funcLocals, funcBodies, memPages, globals,
               exports, dataSegs, none, dataSegs.length, 12⟩ := by
           simp [foldSectionsAux_succ_cons, foldSectionsAux, sectionRank,
-            ModBuild.empty, applySection, hPT, hPF, hPM, hPG, hPE, hPC, hPD, hm, hg, hd]
-        have htake : ([0, 97, 115, 109, 1, 0, 0, 0] ++ (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 7 (encExports exports) ++ (encSection 10 (encCode types funcLocals funcBodies) ++ (encSection 11 (encData dataSegs))))))).take 8 =
+            ModBuild.empty, applySection, hPT, hPF, hPM, hPG, hPE, hPC, hPD]
+          try simp [hm, hg, hd]
+        have htake : ([0, 97, 115, 109, 1, 0, 0, 0] ++ (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 7 (encExportsFor memPages exports) ++ (encSection 10 (encCode types funcLocals funcBodies) ++ (encSection 11 (encData dataSegs))))))).take 8 =
             [0, 97, 115, 109, 1, 0, 0, 0] := by
           rw [show (8 : Nat) =
             ([0, 97, 115, 109, 1, 0, 0, 0] : List UInt8).length from rfl]
           exact List.take_left
-        have hdrop : ([0, 97, 115, 109, 1, 0, 0, 0] ++ (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 7 (encExports exports) ++ (encSection 10 (encCode types funcLocals funcBodies) ++ (encSection 11 (encData dataSegs))))))).drop 8 =
-            (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 7 (encExports exports) ++ (encSection 10 (encCode types funcLocals funcBodies) ++ (encSection 11 (encData dataSegs)))))) := by
+        have hdrop : ([0, 97, 115, 109, 1, 0, 0, 0] ++ (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 7 (encExportsFor memPages exports) ++ (encSection 10 (encCode types funcLocals funcBodies) ++ (encSection 11 (encData dataSegs))))))).drop 8 =
+            (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 7 (encExportsFor memPages exports) ++ (encSection 10 (encCode types funcLocals funcBodies) ++ (encSection 11 (encData dataSegs)))))) := by
           rw [show (8 : Nat) =
             ([0, 97, 115, 109, 1, 0, 0, 0] : List UInt8).length from rfl]
           exact List.drop_left
@@ -2439,10 +2508,10 @@ theorem decode_encode_audit (m : AuditModule) (h : wellFormedAudit m = true) :
         exact ⟨hdec, by rw [passesBinaryAudit, hdec]; rfl⟩
       · have hbytes : byteList (encodeWasm ⟨types, funcTypeIdx, funcLocals,
               funcBodies, memPages, globals, exports, dataSegs⟩) =
-            [0, 97, 115, 109, 1, 0, 0, 0] ++ (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 6 (encGlobals globals) ++ (encSection 7 (encExports exports) ++ (encSection 10 (encCode types funcLocals funcBodies)))))) := by
+            [0, 97, 115, 109, 1, 0, 0, 0] ++ (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 6 (encGlobals globals) ++ (encSection 7 (encExportsFor memPages exports) ++ (encSection 10 (encCode types funcLocals funcBodies)))))) := by
           simp [encodeWasm, byteList, ofBytesList, hm, hg, hd, beq_iff_eq,
             List.append_assoc]
-        have hb : ∀ s ∈ [(1, encTypes types), (3, encFuncs funcTypeIdx), (6, encGlobals globals), (7, encExports exports), (10, encCode types funcLocals funcBodies)], s.1 < 4294967296 ∧
+        have hb : ∀ s ∈ [(1, encTypes types), (3, encFuncs funcTypeIdx), (6, encGlobals globals), (7, encExportsFor memPages exports), (10, encCode types funcLocals funcBodies)], s.1 < 4294967296 ∧
             s.2.length < 4294967296 := by
           intro s hs
           simp only [List.mem_cons, List.mem_singleton, List.not_mem_nil, or_false] at hs
@@ -2467,42 +2536,43 @@ theorem decode_encode_audit (m : AuditModule) (h : wellFormedAudit m = true) :
                   | exact ⟨by decide, hEncC⟩
                   | exact ⟨by decide, hEncD⟩)
         have hsec : parseSectionsAux
-            (([0, 97, 115, 109, 1, 0, 0, 0] ++ (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 6 (encGlobals globals) ++ (encSection 7 (encExports exports) ++ (encSection 10 (encCode types funcLocals funcBodies))))))).length + 1)
-            (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 6 (encGlobals globals) ++ (encSection 7 (encExports exports) ++ (encSection 10 (encCode types funcLocals funcBodies)))))) = some [(1, encTypes types), (3, encFuncs funcTypeIdx), (6, encGlobals globals), (7, encExports exports), (10, encCode types funcLocals funcBodies)] := by
-          have h := parseSectionsAux_encSections [(1, encTypes types), (3, encFuncs funcTypeIdx), (6, encGlobals globals), (7, encExports exports), (10, encCode types funcLocals funcBodies)] 1 [] [] (by decide)
+            (([0, 97, 115, 109, 1, 0, 0, 0] ++ (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 6 (encGlobals globals) ++ (encSection 7 (encExportsFor memPages exports) ++ (encSection 10 (encCode types funcLocals funcBodies))))))).length + 1)
+            (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 6 (encGlobals globals) ++ (encSection 7 (encExportsFor memPages exports) ++ (encSection 10 (encCode types funcLocals funcBodies)))))) = some [(1, encTypes types), (3, encFuncs funcTypeIdx), (6, encGlobals globals), (7, encExportsFor memPages exports), (10, encCode types funcLocals funcBodies)] := by
+          have h := parseSectionsAux_encSections [(1, encTypes types), (3, encFuncs funcTypeIdx), (6, encGlobals globals), (7, encExportsFor memPages exports), (10, encCode types funcLocals funcBodies)] 1 [] [] (by decide)
             (by simp [parseSectionsAux]) hb
-          have h' : parseSectionsAux (1 + [(1, encTypes types), (3, encFuncs funcTypeIdx), (6, encGlobals globals), (7, encExports exports), (10, encCode types funcLocals funcBodies)].length)
-              ([(1, encTypes types), (3, encFuncs funcTypeIdx), (6, encGlobals globals), (7, encExports exports), (10, encCode types funcLocals funcBodies)].flatMap (fun s => encSection s.1 s.2)) =
-              some [(1, encTypes types), (3, encFuncs funcTypeIdx), (6, encGlobals globals), (7, encExports exports), (10, encCode types funcLocals funcBodies)] := by
+          have h' : parseSectionsAux (1 + [(1, encTypes types), (3, encFuncs funcTypeIdx), (6, encGlobals globals), (7, encExportsFor memPages exports), (10, encCode types funcLocals funcBodies)].length)
+              ([(1, encTypes types), (3, encFuncs funcTypeIdx), (6, encGlobals globals), (7, encExportsFor memPages exports), (10, encCode types funcLocals funcBodies)].flatMap (fun s => encSection s.1 s.2)) =
+              some [(1, encTypes types), (3, encFuncs funcTypeIdx), (6, encGlobals globals), (7, encExportsFor memPages exports), (10, encCode types funcLocals funcBodies)] := by
             simpa using h
           have hmono : parseSectionsAux
-              (([0, 97, 115, 109, 1, 0, 0, 0] ++ (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 6 (encGlobals globals) ++ (encSection 7 (encExports exports) ++ (encSection 10 (encCode types funcLocals funcBodies))))))).length + 1)
-              ([(1, encTypes types), (3, encFuncs funcTypeIdx), (6, encGlobals globals), (7, encExports exports), (10, encCode types funcLocals funcBodies)].flatMap (fun s => encSection s.1 s.2)) =
-              some [(1, encTypes types), (3, encFuncs funcTypeIdx), (6, encGlobals globals), (7, encExports exports), (10, encCode types funcLocals funcBodies)] := by
+              (([0, 97, 115, 109, 1, 0, 0, 0] ++ (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 6 (encGlobals globals) ++ (encSection 7 (encExportsFor memPages exports) ++ (encSection 10 (encCode types funcLocals funcBodies))))))).length + 1)
+              ([(1, encTypes types), (3, encFuncs funcTypeIdx), (6, encGlobals globals), (7, encExportsFor memPages exports), (10, encCode types funcLocals funcBodies)].flatMap (fun s => encSection s.1 s.2)) =
+              some [(1, encTypes types), (3, encFuncs funcTypeIdx), (6, encGlobals globals), (7, encExportsFor memPages exports), (10, encCode types funcLocals funcBodies)] := by
             apply parseSectionsAux_mono _ _ _ _ _ h'
-            have hSeq : (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 6 (encGlobals globals) ++ (encSection 7 (encExports exports) ++ (encSection 10 (encCode types funcLocals funcBodies)))))) =
-                [(1, encTypes types), (3, encFuncs funcTypeIdx), (6, encGlobals globals), (7, encExports exports), (10, encCode types funcLocals funcBodies)].flatMap (fun s => encSection s.1 s.2) := by
+            have hSeq : (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 6 (encGlobals globals) ++ (encSection 7 (encExportsFor memPages exports) ++ (encSection 10 (encCode types funcLocals funcBodies)))))) =
+                [(1, encTypes types), (3, encFuncs funcTypeIdx), (6, encGlobals globals), (7, encExportsFor memPages exports), (10, encCode types funcLocals funcBodies)].flatMap (fun s => encSection s.1 s.2) := by
               simp [List.flatMap_cons, List.append_assoc]
             have h1 := length_flatMap_ge (fun s => encSection s.1 s.2)
-              (fun s => encSection_length_pos s.1 s.2) [(1, encTypes types), (3, encFuncs funcTypeIdx), (6, encGlobals globals), (7, encExports exports), (10, encCode types funcLocals funcBodies)]
+              (fun s => encSection_length_pos s.1 s.2) [(1, encTypes types), (3, encFuncs funcTypeIdx), (6, encGlobals globals), (7, encExportsFor memPages exports), (10, encCode types funcLocals funcBodies)]
             rw [hSeq]
             simp only [List.length_append, List.length_cons, List.length_nil]
               at h1 ⊢
             omega
           simpa [List.flatMap_cons, List.append_assoc] using hmono
-        have hfold : foldSectionsAux ([(1, encTypes types), (3, encFuncs funcTypeIdx), (6, encGlobals globals), (7, encExports exports), (10, encCode types funcLocals funcBodies)].length + 1) ModBuild.empty
-            [(1, encTypes types), (3, encFuncs funcTypeIdx), (6, encGlobals globals), (7, encExports exports), (10, encCode types funcLocals funcBodies)] =
+        have hfold : foldSectionsAux ([(1, encTypes types), (3, encFuncs funcTypeIdx), (6, encGlobals globals), (7, encExportsFor memPages exports), (10, encCode types funcLocals funcBodies)].length + 1) ModBuild.empty
+            [(1, encTypes types), (3, encFuncs funcTypeIdx), (6, encGlobals globals), (7, encExportsFor memPages exports), (10, encCode types funcLocals funcBodies)] =
             some ⟨types, funcTypeIdx, funcLocals, funcBodies, memPages, globals,
               exports, dataSegs, none, dataSegs.length, 11⟩ := by
           simp [foldSectionsAux_succ_cons, foldSectionsAux, sectionRank,
-            ModBuild.empty, applySection, hPT, hPF, hPM, hPG, hPE, hPC, hPD, hm, hg, hd]
-        have htake : ([0, 97, 115, 109, 1, 0, 0, 0] ++ (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 6 (encGlobals globals) ++ (encSection 7 (encExports exports) ++ (encSection 10 (encCode types funcLocals funcBodies))))))).take 8 =
+            ModBuild.empty, applySection, hPT, hPF, hPM, hPG, hPE, hPC, hPD]
+          try simp [hm, hg, hd]
+        have htake : ([0, 97, 115, 109, 1, 0, 0, 0] ++ (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 6 (encGlobals globals) ++ (encSection 7 (encExportsFor memPages exports) ++ (encSection 10 (encCode types funcLocals funcBodies))))))).take 8 =
             [0, 97, 115, 109, 1, 0, 0, 0] := by
           rw [show (8 : Nat) =
             ([0, 97, 115, 109, 1, 0, 0, 0] : List UInt8).length from rfl]
           exact List.take_left
-        have hdrop : ([0, 97, 115, 109, 1, 0, 0, 0] ++ (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 6 (encGlobals globals) ++ (encSection 7 (encExports exports) ++ (encSection 10 (encCode types funcLocals funcBodies))))))).drop 8 =
-            (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 6 (encGlobals globals) ++ (encSection 7 (encExports exports) ++ (encSection 10 (encCode types funcLocals funcBodies)))))) := by
+        have hdrop : ([0, 97, 115, 109, 1, 0, 0, 0] ++ (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 6 (encGlobals globals) ++ (encSection 7 (encExportsFor memPages exports) ++ (encSection 10 (encCode types funcLocals funcBodies))))))).drop 8 =
+            (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 6 (encGlobals globals) ++ (encSection 7 (encExportsFor memPages exports) ++ (encSection 10 (encCode types funcLocals funcBodies)))))) := by
           rw [show (8 : Nat) =
             ([0, 97, 115, 109, 1, 0, 0, 0] : List UInt8).length from rfl]
           exact List.drop_left
@@ -2520,10 +2590,10 @@ theorem decode_encode_audit (m : AuditModule) (h : wellFormedAudit m = true) :
         exact ⟨hdec, by rw [passesBinaryAudit, hdec]; rfl⟩
       · have hbytes : byteList (encodeWasm ⟨types, funcTypeIdx, funcLocals,
               funcBodies, memPages, globals, exports, dataSegs⟩) =
-            [0, 97, 115, 109, 1, 0, 0, 0] ++ (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 6 (encGlobals globals) ++ (encSection 7 (encExports exports) ++ (encSection 10 (encCode types funcLocals funcBodies) ++ (encSection 11 (encData dataSegs))))))) := by
+            [0, 97, 115, 109, 1, 0, 0, 0] ++ (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 6 (encGlobals globals) ++ (encSection 7 (encExportsFor memPages exports) ++ (encSection 10 (encCode types funcLocals funcBodies) ++ (encSection 11 (encData dataSegs))))))) := by
           simp [encodeWasm, byteList, ofBytesList, hm, hg, hd, beq_iff_eq,
             List.append_assoc]
-        have hb : ∀ s ∈ [(1, encTypes types), (3, encFuncs funcTypeIdx), (6, encGlobals globals), (7, encExports exports), (10, encCode types funcLocals funcBodies), (11, encData dataSegs)], s.1 < 4294967296 ∧
+        have hb : ∀ s ∈ [(1, encTypes types), (3, encFuncs funcTypeIdx), (6, encGlobals globals), (7, encExportsFor memPages exports), (10, encCode types funcLocals funcBodies), (11, encData dataSegs)], s.1 < 4294967296 ∧
             s.2.length < 4294967296 := by
           intro s hs
           simp only [List.mem_cons, List.mem_singleton, List.not_mem_nil, or_false] at hs
@@ -2548,42 +2618,43 @@ theorem decode_encode_audit (m : AuditModule) (h : wellFormedAudit m = true) :
                   | exact ⟨by decide, hEncC⟩
                   | exact ⟨by decide, hEncD⟩)
         have hsec : parseSectionsAux
-            (([0, 97, 115, 109, 1, 0, 0, 0] ++ (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 6 (encGlobals globals) ++ (encSection 7 (encExports exports) ++ (encSection 10 (encCode types funcLocals funcBodies) ++ (encSection 11 (encData dataSegs)))))))).length + 1)
-            (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 6 (encGlobals globals) ++ (encSection 7 (encExports exports) ++ (encSection 10 (encCode types funcLocals funcBodies) ++ (encSection 11 (encData dataSegs))))))) = some [(1, encTypes types), (3, encFuncs funcTypeIdx), (6, encGlobals globals), (7, encExports exports), (10, encCode types funcLocals funcBodies), (11, encData dataSegs)] := by
-          have h := parseSectionsAux_encSections [(1, encTypes types), (3, encFuncs funcTypeIdx), (6, encGlobals globals), (7, encExports exports), (10, encCode types funcLocals funcBodies), (11, encData dataSegs)] 1 [] [] (by decide)
+            (([0, 97, 115, 109, 1, 0, 0, 0] ++ (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 6 (encGlobals globals) ++ (encSection 7 (encExportsFor memPages exports) ++ (encSection 10 (encCode types funcLocals funcBodies) ++ (encSection 11 (encData dataSegs)))))))).length + 1)
+            (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 6 (encGlobals globals) ++ (encSection 7 (encExportsFor memPages exports) ++ (encSection 10 (encCode types funcLocals funcBodies) ++ (encSection 11 (encData dataSegs))))))) = some [(1, encTypes types), (3, encFuncs funcTypeIdx), (6, encGlobals globals), (7, encExportsFor memPages exports), (10, encCode types funcLocals funcBodies), (11, encData dataSegs)] := by
+          have h := parseSectionsAux_encSections [(1, encTypes types), (3, encFuncs funcTypeIdx), (6, encGlobals globals), (7, encExportsFor memPages exports), (10, encCode types funcLocals funcBodies), (11, encData dataSegs)] 1 [] [] (by decide)
             (by simp [parseSectionsAux]) hb
-          have h' : parseSectionsAux (1 + [(1, encTypes types), (3, encFuncs funcTypeIdx), (6, encGlobals globals), (7, encExports exports), (10, encCode types funcLocals funcBodies), (11, encData dataSegs)].length)
-              ([(1, encTypes types), (3, encFuncs funcTypeIdx), (6, encGlobals globals), (7, encExports exports), (10, encCode types funcLocals funcBodies), (11, encData dataSegs)].flatMap (fun s => encSection s.1 s.2)) =
-              some [(1, encTypes types), (3, encFuncs funcTypeIdx), (6, encGlobals globals), (7, encExports exports), (10, encCode types funcLocals funcBodies), (11, encData dataSegs)] := by
+          have h' : parseSectionsAux (1 + [(1, encTypes types), (3, encFuncs funcTypeIdx), (6, encGlobals globals), (7, encExportsFor memPages exports), (10, encCode types funcLocals funcBodies), (11, encData dataSegs)].length)
+              ([(1, encTypes types), (3, encFuncs funcTypeIdx), (6, encGlobals globals), (7, encExportsFor memPages exports), (10, encCode types funcLocals funcBodies), (11, encData dataSegs)].flatMap (fun s => encSection s.1 s.2)) =
+              some [(1, encTypes types), (3, encFuncs funcTypeIdx), (6, encGlobals globals), (7, encExportsFor memPages exports), (10, encCode types funcLocals funcBodies), (11, encData dataSegs)] := by
             simpa using h
           have hmono : parseSectionsAux
-              (([0, 97, 115, 109, 1, 0, 0, 0] ++ (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 6 (encGlobals globals) ++ (encSection 7 (encExports exports) ++ (encSection 10 (encCode types funcLocals funcBodies) ++ (encSection 11 (encData dataSegs)))))))).length + 1)
-              ([(1, encTypes types), (3, encFuncs funcTypeIdx), (6, encGlobals globals), (7, encExports exports), (10, encCode types funcLocals funcBodies), (11, encData dataSegs)].flatMap (fun s => encSection s.1 s.2)) =
-              some [(1, encTypes types), (3, encFuncs funcTypeIdx), (6, encGlobals globals), (7, encExports exports), (10, encCode types funcLocals funcBodies), (11, encData dataSegs)] := by
+              (([0, 97, 115, 109, 1, 0, 0, 0] ++ (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 6 (encGlobals globals) ++ (encSection 7 (encExportsFor memPages exports) ++ (encSection 10 (encCode types funcLocals funcBodies) ++ (encSection 11 (encData dataSegs)))))))).length + 1)
+              ([(1, encTypes types), (3, encFuncs funcTypeIdx), (6, encGlobals globals), (7, encExportsFor memPages exports), (10, encCode types funcLocals funcBodies), (11, encData dataSegs)].flatMap (fun s => encSection s.1 s.2)) =
+              some [(1, encTypes types), (3, encFuncs funcTypeIdx), (6, encGlobals globals), (7, encExportsFor memPages exports), (10, encCode types funcLocals funcBodies), (11, encData dataSegs)] := by
             apply parseSectionsAux_mono _ _ _ _ _ h'
-            have hSeq : (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 6 (encGlobals globals) ++ (encSection 7 (encExports exports) ++ (encSection 10 (encCode types funcLocals funcBodies) ++ (encSection 11 (encData dataSegs))))))) =
-                [(1, encTypes types), (3, encFuncs funcTypeIdx), (6, encGlobals globals), (7, encExports exports), (10, encCode types funcLocals funcBodies), (11, encData dataSegs)].flatMap (fun s => encSection s.1 s.2) := by
+            have hSeq : (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 6 (encGlobals globals) ++ (encSection 7 (encExportsFor memPages exports) ++ (encSection 10 (encCode types funcLocals funcBodies) ++ (encSection 11 (encData dataSegs))))))) =
+                [(1, encTypes types), (3, encFuncs funcTypeIdx), (6, encGlobals globals), (7, encExportsFor memPages exports), (10, encCode types funcLocals funcBodies), (11, encData dataSegs)].flatMap (fun s => encSection s.1 s.2) := by
               simp [List.flatMap_cons, List.append_assoc]
             have h1 := length_flatMap_ge (fun s => encSection s.1 s.2)
-              (fun s => encSection_length_pos s.1 s.2) [(1, encTypes types), (3, encFuncs funcTypeIdx), (6, encGlobals globals), (7, encExports exports), (10, encCode types funcLocals funcBodies), (11, encData dataSegs)]
+              (fun s => encSection_length_pos s.1 s.2) [(1, encTypes types), (3, encFuncs funcTypeIdx), (6, encGlobals globals), (7, encExportsFor memPages exports), (10, encCode types funcLocals funcBodies), (11, encData dataSegs)]
             rw [hSeq]
             simp only [List.length_append, List.length_cons, List.length_nil]
               at h1 ⊢
             omega
           simpa [List.flatMap_cons, List.append_assoc] using hmono
-        have hfold : foldSectionsAux ([(1, encTypes types), (3, encFuncs funcTypeIdx), (6, encGlobals globals), (7, encExports exports), (10, encCode types funcLocals funcBodies), (11, encData dataSegs)].length + 1) ModBuild.empty
-            [(1, encTypes types), (3, encFuncs funcTypeIdx), (6, encGlobals globals), (7, encExports exports), (10, encCode types funcLocals funcBodies), (11, encData dataSegs)] =
+        have hfold : foldSectionsAux ([(1, encTypes types), (3, encFuncs funcTypeIdx), (6, encGlobals globals), (7, encExportsFor memPages exports), (10, encCode types funcLocals funcBodies), (11, encData dataSegs)].length + 1) ModBuild.empty
+            [(1, encTypes types), (3, encFuncs funcTypeIdx), (6, encGlobals globals), (7, encExportsFor memPages exports), (10, encCode types funcLocals funcBodies), (11, encData dataSegs)] =
             some ⟨types, funcTypeIdx, funcLocals, funcBodies, memPages, globals,
               exports, dataSegs, none, dataSegs.length, 12⟩ := by
           simp [foldSectionsAux_succ_cons, foldSectionsAux, sectionRank,
-            ModBuild.empty, applySection, hPT, hPF, hPM, hPG, hPE, hPC, hPD, hm, hg, hd]
-        have htake : ([0, 97, 115, 109, 1, 0, 0, 0] ++ (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 6 (encGlobals globals) ++ (encSection 7 (encExports exports) ++ (encSection 10 (encCode types funcLocals funcBodies) ++ (encSection 11 (encData dataSegs)))))))).take 8 =
+            ModBuild.empty, applySection, hPT, hPF, hPM, hPG, hPE, hPC, hPD]
+          try simp [hm, hg, hd]
+        have htake : ([0, 97, 115, 109, 1, 0, 0, 0] ++ (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 6 (encGlobals globals) ++ (encSection 7 (encExportsFor memPages exports) ++ (encSection 10 (encCode types funcLocals funcBodies) ++ (encSection 11 (encData dataSegs)))))))).take 8 =
             [0, 97, 115, 109, 1, 0, 0, 0] := by
           rw [show (8 : Nat) =
             ([0, 97, 115, 109, 1, 0, 0, 0] : List UInt8).length from rfl]
           exact List.take_left
-        have hdrop : ([0, 97, 115, 109, 1, 0, 0, 0] ++ (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 6 (encGlobals globals) ++ (encSection 7 (encExports exports) ++ (encSection 10 (encCode types funcLocals funcBodies) ++ (encSection 11 (encData dataSegs)))))))).drop 8 =
-            (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 6 (encGlobals globals) ++ (encSection 7 (encExports exports) ++ (encSection 10 (encCode types funcLocals funcBodies) ++ (encSection 11 (encData dataSegs))))))) := by
+        have hdrop : ([0, 97, 115, 109, 1, 0, 0, 0] ++ (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 6 (encGlobals globals) ++ (encSection 7 (encExportsFor memPages exports) ++ (encSection 10 (encCode types funcLocals funcBodies) ++ (encSection 11 (encData dataSegs)))))))).drop 8 =
+            (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 6 (encGlobals globals) ++ (encSection 7 (encExportsFor memPages exports) ++ (encSection 10 (encCode types funcLocals funcBodies) ++ (encSection 11 (encData dataSegs))))))) := by
           rw [show (8 : Nat) =
             ([0, 97, 115, 109, 1, 0, 0, 0] : List UInt8).length from rfl]
           exact List.drop_left
@@ -2601,10 +2672,10 @@ theorem decode_encode_audit (m : AuditModule) (h : wellFormedAudit m = true) :
         exact ⟨hdec, by rw [passesBinaryAudit, hdec]; rfl⟩
       · have hbytes : byteList (encodeWasm ⟨types, funcTypeIdx, funcLocals,
               funcBodies, memPages, globals, exports, dataSegs⟩) =
-            [0, 97, 115, 109, 1, 0, 0, 0] ++ (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 5 (encMemory memPages) ++ (encSection 7 (encExports exports) ++ (encSection 10 (encCode types funcLocals funcBodies)))))) := by
+            [0, 97, 115, 109, 1, 0, 0, 0] ++ (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 5 (encMemory memPages) ++ (encSection 7 (encExportsFor memPages exports) ++ (encSection 10 (encCode types funcLocals funcBodies)))))) := by
           simp [encodeWasm, byteList, ofBytesList, hm, hg, hd, beq_iff_eq,
             List.append_assoc]
-        have hb : ∀ s ∈ [(1, encTypes types), (3, encFuncs funcTypeIdx), (5, encMemory memPages), (7, encExports exports), (10, encCode types funcLocals funcBodies)], s.1 < 4294967296 ∧
+        have hb : ∀ s ∈ [(1, encTypes types), (3, encFuncs funcTypeIdx), (5, encMemory memPages), (7, encExportsFor memPages exports), (10, encCode types funcLocals funcBodies)], s.1 < 4294967296 ∧
             s.2.length < 4294967296 := by
           intro s hs
           simp only [List.mem_cons, List.mem_singleton, List.not_mem_nil, or_false] at hs
@@ -2629,42 +2700,43 @@ theorem decode_encode_audit (m : AuditModule) (h : wellFormedAudit m = true) :
                   | exact ⟨by decide, hEncC⟩
                   | exact ⟨by decide, hEncD⟩)
         have hsec : parseSectionsAux
-            (([0, 97, 115, 109, 1, 0, 0, 0] ++ (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 5 (encMemory memPages) ++ (encSection 7 (encExports exports) ++ (encSection 10 (encCode types funcLocals funcBodies))))))).length + 1)
-            (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 5 (encMemory memPages) ++ (encSection 7 (encExports exports) ++ (encSection 10 (encCode types funcLocals funcBodies)))))) = some [(1, encTypes types), (3, encFuncs funcTypeIdx), (5, encMemory memPages), (7, encExports exports), (10, encCode types funcLocals funcBodies)] := by
-          have h := parseSectionsAux_encSections [(1, encTypes types), (3, encFuncs funcTypeIdx), (5, encMemory memPages), (7, encExports exports), (10, encCode types funcLocals funcBodies)] 1 [] [] (by decide)
+            (([0, 97, 115, 109, 1, 0, 0, 0] ++ (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 5 (encMemory memPages) ++ (encSection 7 (encExportsFor memPages exports) ++ (encSection 10 (encCode types funcLocals funcBodies))))))).length + 1)
+            (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 5 (encMemory memPages) ++ (encSection 7 (encExportsFor memPages exports) ++ (encSection 10 (encCode types funcLocals funcBodies)))))) = some [(1, encTypes types), (3, encFuncs funcTypeIdx), (5, encMemory memPages), (7, encExportsFor memPages exports), (10, encCode types funcLocals funcBodies)] := by
+          have h := parseSectionsAux_encSections [(1, encTypes types), (3, encFuncs funcTypeIdx), (5, encMemory memPages), (7, encExportsFor memPages exports), (10, encCode types funcLocals funcBodies)] 1 [] [] (by decide)
             (by simp [parseSectionsAux]) hb
-          have h' : parseSectionsAux (1 + [(1, encTypes types), (3, encFuncs funcTypeIdx), (5, encMemory memPages), (7, encExports exports), (10, encCode types funcLocals funcBodies)].length)
-              ([(1, encTypes types), (3, encFuncs funcTypeIdx), (5, encMemory memPages), (7, encExports exports), (10, encCode types funcLocals funcBodies)].flatMap (fun s => encSection s.1 s.2)) =
-              some [(1, encTypes types), (3, encFuncs funcTypeIdx), (5, encMemory memPages), (7, encExports exports), (10, encCode types funcLocals funcBodies)] := by
+          have h' : parseSectionsAux (1 + [(1, encTypes types), (3, encFuncs funcTypeIdx), (5, encMemory memPages), (7, encExportsFor memPages exports), (10, encCode types funcLocals funcBodies)].length)
+              ([(1, encTypes types), (3, encFuncs funcTypeIdx), (5, encMemory memPages), (7, encExportsFor memPages exports), (10, encCode types funcLocals funcBodies)].flatMap (fun s => encSection s.1 s.2)) =
+              some [(1, encTypes types), (3, encFuncs funcTypeIdx), (5, encMemory memPages), (7, encExportsFor memPages exports), (10, encCode types funcLocals funcBodies)] := by
             simpa using h
           have hmono : parseSectionsAux
-              (([0, 97, 115, 109, 1, 0, 0, 0] ++ (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 5 (encMemory memPages) ++ (encSection 7 (encExports exports) ++ (encSection 10 (encCode types funcLocals funcBodies))))))).length + 1)
-              ([(1, encTypes types), (3, encFuncs funcTypeIdx), (5, encMemory memPages), (7, encExports exports), (10, encCode types funcLocals funcBodies)].flatMap (fun s => encSection s.1 s.2)) =
-              some [(1, encTypes types), (3, encFuncs funcTypeIdx), (5, encMemory memPages), (7, encExports exports), (10, encCode types funcLocals funcBodies)] := by
+              (([0, 97, 115, 109, 1, 0, 0, 0] ++ (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 5 (encMemory memPages) ++ (encSection 7 (encExportsFor memPages exports) ++ (encSection 10 (encCode types funcLocals funcBodies))))))).length + 1)
+              ([(1, encTypes types), (3, encFuncs funcTypeIdx), (5, encMemory memPages), (7, encExportsFor memPages exports), (10, encCode types funcLocals funcBodies)].flatMap (fun s => encSection s.1 s.2)) =
+              some [(1, encTypes types), (3, encFuncs funcTypeIdx), (5, encMemory memPages), (7, encExportsFor memPages exports), (10, encCode types funcLocals funcBodies)] := by
             apply parseSectionsAux_mono _ _ _ _ _ h'
-            have hSeq : (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 5 (encMemory memPages) ++ (encSection 7 (encExports exports) ++ (encSection 10 (encCode types funcLocals funcBodies)))))) =
-                [(1, encTypes types), (3, encFuncs funcTypeIdx), (5, encMemory memPages), (7, encExports exports), (10, encCode types funcLocals funcBodies)].flatMap (fun s => encSection s.1 s.2) := by
+            have hSeq : (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 5 (encMemory memPages) ++ (encSection 7 (encExportsFor memPages exports) ++ (encSection 10 (encCode types funcLocals funcBodies)))))) =
+                [(1, encTypes types), (3, encFuncs funcTypeIdx), (5, encMemory memPages), (7, encExportsFor memPages exports), (10, encCode types funcLocals funcBodies)].flatMap (fun s => encSection s.1 s.2) := by
               simp [List.flatMap_cons, List.append_assoc]
             have h1 := length_flatMap_ge (fun s => encSection s.1 s.2)
-              (fun s => encSection_length_pos s.1 s.2) [(1, encTypes types), (3, encFuncs funcTypeIdx), (5, encMemory memPages), (7, encExports exports), (10, encCode types funcLocals funcBodies)]
+              (fun s => encSection_length_pos s.1 s.2) [(1, encTypes types), (3, encFuncs funcTypeIdx), (5, encMemory memPages), (7, encExportsFor memPages exports), (10, encCode types funcLocals funcBodies)]
             rw [hSeq]
             simp only [List.length_append, List.length_cons, List.length_nil]
               at h1 ⊢
             omega
           simpa [List.flatMap_cons, List.append_assoc] using hmono
-        have hfold : foldSectionsAux ([(1, encTypes types), (3, encFuncs funcTypeIdx), (5, encMemory memPages), (7, encExports exports), (10, encCode types funcLocals funcBodies)].length + 1) ModBuild.empty
-            [(1, encTypes types), (3, encFuncs funcTypeIdx), (5, encMemory memPages), (7, encExports exports), (10, encCode types funcLocals funcBodies)] =
+        have hfold : foldSectionsAux ([(1, encTypes types), (3, encFuncs funcTypeIdx), (5, encMemory memPages), (7, encExportsFor memPages exports), (10, encCode types funcLocals funcBodies)].length + 1) ModBuild.empty
+            [(1, encTypes types), (3, encFuncs funcTypeIdx), (5, encMemory memPages), (7, encExportsFor memPages exports), (10, encCode types funcLocals funcBodies)] =
             some ⟨types, funcTypeIdx, funcLocals, funcBodies, memPages, globals,
               exports, dataSegs, none, dataSegs.length, 11⟩ := by
           simp [foldSectionsAux_succ_cons, foldSectionsAux, sectionRank,
-            ModBuild.empty, applySection, hPT, hPF, hPM, hPG, hPE, hPC, hPD, hm, hg, hd]
-        have htake : ([0, 97, 115, 109, 1, 0, 0, 0] ++ (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 5 (encMemory memPages) ++ (encSection 7 (encExports exports) ++ (encSection 10 (encCode types funcLocals funcBodies))))))).take 8 =
+            ModBuild.empty, applySection, hPT, hPF, hPM, hPG, hPE, hPC, hPD]
+          try simp [hm, hg, hd]
+        have htake : ([0, 97, 115, 109, 1, 0, 0, 0] ++ (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 5 (encMemory memPages) ++ (encSection 7 (encExportsFor memPages exports) ++ (encSection 10 (encCode types funcLocals funcBodies))))))).take 8 =
             [0, 97, 115, 109, 1, 0, 0, 0] := by
           rw [show (8 : Nat) =
             ([0, 97, 115, 109, 1, 0, 0, 0] : List UInt8).length from rfl]
           exact List.take_left
-        have hdrop : ([0, 97, 115, 109, 1, 0, 0, 0] ++ (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 5 (encMemory memPages) ++ (encSection 7 (encExports exports) ++ (encSection 10 (encCode types funcLocals funcBodies))))))).drop 8 =
-            (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 5 (encMemory memPages) ++ (encSection 7 (encExports exports) ++ (encSection 10 (encCode types funcLocals funcBodies)))))) := by
+        have hdrop : ([0, 97, 115, 109, 1, 0, 0, 0] ++ (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 5 (encMemory memPages) ++ (encSection 7 (encExportsFor memPages exports) ++ (encSection 10 (encCode types funcLocals funcBodies))))))).drop 8 =
+            (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 5 (encMemory memPages) ++ (encSection 7 (encExportsFor memPages exports) ++ (encSection 10 (encCode types funcLocals funcBodies)))))) := by
           rw [show (8 : Nat) =
             ([0, 97, 115, 109, 1, 0, 0, 0] : List UInt8).length from rfl]
           exact List.drop_left
@@ -2682,10 +2754,10 @@ theorem decode_encode_audit (m : AuditModule) (h : wellFormedAudit m = true) :
         exact ⟨hdec, by rw [passesBinaryAudit, hdec]; rfl⟩
       · have hbytes : byteList (encodeWasm ⟨types, funcTypeIdx, funcLocals,
               funcBodies, memPages, globals, exports, dataSegs⟩) =
-            [0, 97, 115, 109, 1, 0, 0, 0] ++ (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 5 (encMemory memPages) ++ (encSection 7 (encExports exports) ++ (encSection 10 (encCode types funcLocals funcBodies) ++ (encSection 11 (encData dataSegs))))))) := by
+            [0, 97, 115, 109, 1, 0, 0, 0] ++ (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 5 (encMemory memPages) ++ (encSection 7 (encExportsFor memPages exports) ++ (encSection 10 (encCode types funcLocals funcBodies) ++ (encSection 11 (encData dataSegs))))))) := by
           simp [encodeWasm, byteList, ofBytesList, hm, hg, hd, beq_iff_eq,
             List.append_assoc]
-        have hb : ∀ s ∈ [(1, encTypes types), (3, encFuncs funcTypeIdx), (5, encMemory memPages), (7, encExports exports), (10, encCode types funcLocals funcBodies), (11, encData dataSegs)], s.1 < 4294967296 ∧
+        have hb : ∀ s ∈ [(1, encTypes types), (3, encFuncs funcTypeIdx), (5, encMemory memPages), (7, encExportsFor memPages exports), (10, encCode types funcLocals funcBodies), (11, encData dataSegs)], s.1 < 4294967296 ∧
             s.2.length < 4294967296 := by
           intro s hs
           simp only [List.mem_cons, List.mem_singleton, List.not_mem_nil, or_false] at hs
@@ -2710,42 +2782,43 @@ theorem decode_encode_audit (m : AuditModule) (h : wellFormedAudit m = true) :
                   | exact ⟨by decide, hEncC⟩
                   | exact ⟨by decide, hEncD⟩)
         have hsec : parseSectionsAux
-            (([0, 97, 115, 109, 1, 0, 0, 0] ++ (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 5 (encMemory memPages) ++ (encSection 7 (encExports exports) ++ (encSection 10 (encCode types funcLocals funcBodies) ++ (encSection 11 (encData dataSegs)))))))).length + 1)
-            (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 5 (encMemory memPages) ++ (encSection 7 (encExports exports) ++ (encSection 10 (encCode types funcLocals funcBodies) ++ (encSection 11 (encData dataSegs))))))) = some [(1, encTypes types), (3, encFuncs funcTypeIdx), (5, encMemory memPages), (7, encExports exports), (10, encCode types funcLocals funcBodies), (11, encData dataSegs)] := by
-          have h := parseSectionsAux_encSections [(1, encTypes types), (3, encFuncs funcTypeIdx), (5, encMemory memPages), (7, encExports exports), (10, encCode types funcLocals funcBodies), (11, encData dataSegs)] 1 [] [] (by decide)
+            (([0, 97, 115, 109, 1, 0, 0, 0] ++ (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 5 (encMemory memPages) ++ (encSection 7 (encExportsFor memPages exports) ++ (encSection 10 (encCode types funcLocals funcBodies) ++ (encSection 11 (encData dataSegs)))))))).length + 1)
+            (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 5 (encMemory memPages) ++ (encSection 7 (encExportsFor memPages exports) ++ (encSection 10 (encCode types funcLocals funcBodies) ++ (encSection 11 (encData dataSegs))))))) = some [(1, encTypes types), (3, encFuncs funcTypeIdx), (5, encMemory memPages), (7, encExportsFor memPages exports), (10, encCode types funcLocals funcBodies), (11, encData dataSegs)] := by
+          have h := parseSectionsAux_encSections [(1, encTypes types), (3, encFuncs funcTypeIdx), (5, encMemory memPages), (7, encExportsFor memPages exports), (10, encCode types funcLocals funcBodies), (11, encData dataSegs)] 1 [] [] (by decide)
             (by simp [parseSectionsAux]) hb
-          have h' : parseSectionsAux (1 + [(1, encTypes types), (3, encFuncs funcTypeIdx), (5, encMemory memPages), (7, encExports exports), (10, encCode types funcLocals funcBodies), (11, encData dataSegs)].length)
-              ([(1, encTypes types), (3, encFuncs funcTypeIdx), (5, encMemory memPages), (7, encExports exports), (10, encCode types funcLocals funcBodies), (11, encData dataSegs)].flatMap (fun s => encSection s.1 s.2)) =
-              some [(1, encTypes types), (3, encFuncs funcTypeIdx), (5, encMemory memPages), (7, encExports exports), (10, encCode types funcLocals funcBodies), (11, encData dataSegs)] := by
+          have h' : parseSectionsAux (1 + [(1, encTypes types), (3, encFuncs funcTypeIdx), (5, encMemory memPages), (7, encExportsFor memPages exports), (10, encCode types funcLocals funcBodies), (11, encData dataSegs)].length)
+              ([(1, encTypes types), (3, encFuncs funcTypeIdx), (5, encMemory memPages), (7, encExportsFor memPages exports), (10, encCode types funcLocals funcBodies), (11, encData dataSegs)].flatMap (fun s => encSection s.1 s.2)) =
+              some [(1, encTypes types), (3, encFuncs funcTypeIdx), (5, encMemory memPages), (7, encExportsFor memPages exports), (10, encCode types funcLocals funcBodies), (11, encData dataSegs)] := by
             simpa using h
           have hmono : parseSectionsAux
-              (([0, 97, 115, 109, 1, 0, 0, 0] ++ (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 5 (encMemory memPages) ++ (encSection 7 (encExports exports) ++ (encSection 10 (encCode types funcLocals funcBodies) ++ (encSection 11 (encData dataSegs)))))))).length + 1)
-              ([(1, encTypes types), (3, encFuncs funcTypeIdx), (5, encMemory memPages), (7, encExports exports), (10, encCode types funcLocals funcBodies), (11, encData dataSegs)].flatMap (fun s => encSection s.1 s.2)) =
-              some [(1, encTypes types), (3, encFuncs funcTypeIdx), (5, encMemory memPages), (7, encExports exports), (10, encCode types funcLocals funcBodies), (11, encData dataSegs)] := by
+              (([0, 97, 115, 109, 1, 0, 0, 0] ++ (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 5 (encMemory memPages) ++ (encSection 7 (encExportsFor memPages exports) ++ (encSection 10 (encCode types funcLocals funcBodies) ++ (encSection 11 (encData dataSegs)))))))).length + 1)
+              ([(1, encTypes types), (3, encFuncs funcTypeIdx), (5, encMemory memPages), (7, encExportsFor memPages exports), (10, encCode types funcLocals funcBodies), (11, encData dataSegs)].flatMap (fun s => encSection s.1 s.2)) =
+              some [(1, encTypes types), (3, encFuncs funcTypeIdx), (5, encMemory memPages), (7, encExportsFor memPages exports), (10, encCode types funcLocals funcBodies), (11, encData dataSegs)] := by
             apply parseSectionsAux_mono _ _ _ _ _ h'
-            have hSeq : (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 5 (encMemory memPages) ++ (encSection 7 (encExports exports) ++ (encSection 10 (encCode types funcLocals funcBodies) ++ (encSection 11 (encData dataSegs))))))) =
-                [(1, encTypes types), (3, encFuncs funcTypeIdx), (5, encMemory memPages), (7, encExports exports), (10, encCode types funcLocals funcBodies), (11, encData dataSegs)].flatMap (fun s => encSection s.1 s.2) := by
+            have hSeq : (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 5 (encMemory memPages) ++ (encSection 7 (encExportsFor memPages exports) ++ (encSection 10 (encCode types funcLocals funcBodies) ++ (encSection 11 (encData dataSegs))))))) =
+                [(1, encTypes types), (3, encFuncs funcTypeIdx), (5, encMemory memPages), (7, encExportsFor memPages exports), (10, encCode types funcLocals funcBodies), (11, encData dataSegs)].flatMap (fun s => encSection s.1 s.2) := by
               simp [List.flatMap_cons, List.append_assoc]
             have h1 := length_flatMap_ge (fun s => encSection s.1 s.2)
-              (fun s => encSection_length_pos s.1 s.2) [(1, encTypes types), (3, encFuncs funcTypeIdx), (5, encMemory memPages), (7, encExports exports), (10, encCode types funcLocals funcBodies), (11, encData dataSegs)]
+              (fun s => encSection_length_pos s.1 s.2) [(1, encTypes types), (3, encFuncs funcTypeIdx), (5, encMemory memPages), (7, encExportsFor memPages exports), (10, encCode types funcLocals funcBodies), (11, encData dataSegs)]
             rw [hSeq]
             simp only [List.length_append, List.length_cons, List.length_nil]
               at h1 ⊢
             omega
           simpa [List.flatMap_cons, List.append_assoc] using hmono
-        have hfold : foldSectionsAux ([(1, encTypes types), (3, encFuncs funcTypeIdx), (5, encMemory memPages), (7, encExports exports), (10, encCode types funcLocals funcBodies), (11, encData dataSegs)].length + 1) ModBuild.empty
-            [(1, encTypes types), (3, encFuncs funcTypeIdx), (5, encMemory memPages), (7, encExports exports), (10, encCode types funcLocals funcBodies), (11, encData dataSegs)] =
+        have hfold : foldSectionsAux ([(1, encTypes types), (3, encFuncs funcTypeIdx), (5, encMemory memPages), (7, encExportsFor memPages exports), (10, encCode types funcLocals funcBodies), (11, encData dataSegs)].length + 1) ModBuild.empty
+            [(1, encTypes types), (3, encFuncs funcTypeIdx), (5, encMemory memPages), (7, encExportsFor memPages exports), (10, encCode types funcLocals funcBodies), (11, encData dataSegs)] =
             some ⟨types, funcTypeIdx, funcLocals, funcBodies, memPages, globals,
               exports, dataSegs, none, dataSegs.length, 12⟩ := by
           simp [foldSectionsAux_succ_cons, foldSectionsAux, sectionRank,
-            ModBuild.empty, applySection, hPT, hPF, hPM, hPG, hPE, hPC, hPD, hm, hg, hd]
-        have htake : ([0, 97, 115, 109, 1, 0, 0, 0] ++ (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 5 (encMemory memPages) ++ (encSection 7 (encExports exports) ++ (encSection 10 (encCode types funcLocals funcBodies) ++ (encSection 11 (encData dataSegs)))))))).take 8 =
+            ModBuild.empty, applySection, hPT, hPF, hPM, hPG, hPE, hPC, hPD]
+          try simp [hm, hg, hd]
+        have htake : ([0, 97, 115, 109, 1, 0, 0, 0] ++ (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 5 (encMemory memPages) ++ (encSection 7 (encExportsFor memPages exports) ++ (encSection 10 (encCode types funcLocals funcBodies) ++ (encSection 11 (encData dataSegs)))))))).take 8 =
             [0, 97, 115, 109, 1, 0, 0, 0] := by
           rw [show (8 : Nat) =
             ([0, 97, 115, 109, 1, 0, 0, 0] : List UInt8).length from rfl]
           exact List.take_left
-        have hdrop : ([0, 97, 115, 109, 1, 0, 0, 0] ++ (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 5 (encMemory memPages) ++ (encSection 7 (encExports exports) ++ (encSection 10 (encCode types funcLocals funcBodies) ++ (encSection 11 (encData dataSegs)))))))).drop 8 =
-            (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 5 (encMemory memPages) ++ (encSection 7 (encExports exports) ++ (encSection 10 (encCode types funcLocals funcBodies) ++ (encSection 11 (encData dataSegs))))))) := by
+        have hdrop : ([0, 97, 115, 109, 1, 0, 0, 0] ++ (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 5 (encMemory memPages) ++ (encSection 7 (encExportsFor memPages exports) ++ (encSection 10 (encCode types funcLocals funcBodies) ++ (encSection 11 (encData dataSegs)))))))).drop 8 =
+            (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 5 (encMemory memPages) ++ (encSection 7 (encExportsFor memPages exports) ++ (encSection 10 (encCode types funcLocals funcBodies) ++ (encSection 11 (encData dataSegs))))))) := by
           rw [show (8 : Nat) =
             ([0, 97, 115, 109, 1, 0, 0, 0] : List UInt8).length from rfl]
           exact List.drop_left
@@ -2763,10 +2836,10 @@ theorem decode_encode_audit (m : AuditModule) (h : wellFormedAudit m = true) :
         exact ⟨hdec, by rw [passesBinaryAudit, hdec]; rfl⟩
       · have hbytes : byteList (encodeWasm ⟨types, funcTypeIdx, funcLocals,
               funcBodies, memPages, globals, exports, dataSegs⟩) =
-            [0, 97, 115, 109, 1, 0, 0, 0] ++ (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 5 (encMemory memPages) ++ (encSection 6 (encGlobals globals) ++ (encSection 7 (encExports exports) ++ (encSection 10 (encCode types funcLocals funcBodies))))))) := by
+            [0, 97, 115, 109, 1, 0, 0, 0] ++ (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 5 (encMemory memPages) ++ (encSection 6 (encGlobals globals) ++ (encSection 7 (encExportsFor memPages exports) ++ (encSection 10 (encCode types funcLocals funcBodies))))))) := by
           simp [encodeWasm, byteList, ofBytesList, hm, hg, hd, beq_iff_eq,
             List.append_assoc]
-        have hb : ∀ s ∈ [(1, encTypes types), (3, encFuncs funcTypeIdx), (5, encMemory memPages), (6, encGlobals globals), (7, encExports exports), (10, encCode types funcLocals funcBodies)], s.1 < 4294967296 ∧
+        have hb : ∀ s ∈ [(1, encTypes types), (3, encFuncs funcTypeIdx), (5, encMemory memPages), (6, encGlobals globals), (7, encExportsFor memPages exports), (10, encCode types funcLocals funcBodies)], s.1 < 4294967296 ∧
             s.2.length < 4294967296 := by
           intro s hs
           simp only [List.mem_cons, List.mem_singleton, List.not_mem_nil, or_false] at hs
@@ -2791,42 +2864,43 @@ theorem decode_encode_audit (m : AuditModule) (h : wellFormedAudit m = true) :
                   | exact ⟨by decide, hEncC⟩
                   | exact ⟨by decide, hEncD⟩)
         have hsec : parseSectionsAux
-            (([0, 97, 115, 109, 1, 0, 0, 0] ++ (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 5 (encMemory memPages) ++ (encSection 6 (encGlobals globals) ++ (encSection 7 (encExports exports) ++ (encSection 10 (encCode types funcLocals funcBodies)))))))).length + 1)
-            (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 5 (encMemory memPages) ++ (encSection 6 (encGlobals globals) ++ (encSection 7 (encExports exports) ++ (encSection 10 (encCode types funcLocals funcBodies))))))) = some [(1, encTypes types), (3, encFuncs funcTypeIdx), (5, encMemory memPages), (6, encGlobals globals), (7, encExports exports), (10, encCode types funcLocals funcBodies)] := by
-          have h := parseSectionsAux_encSections [(1, encTypes types), (3, encFuncs funcTypeIdx), (5, encMemory memPages), (6, encGlobals globals), (7, encExports exports), (10, encCode types funcLocals funcBodies)] 1 [] [] (by decide)
+            (([0, 97, 115, 109, 1, 0, 0, 0] ++ (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 5 (encMemory memPages) ++ (encSection 6 (encGlobals globals) ++ (encSection 7 (encExportsFor memPages exports) ++ (encSection 10 (encCode types funcLocals funcBodies)))))))).length + 1)
+            (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 5 (encMemory memPages) ++ (encSection 6 (encGlobals globals) ++ (encSection 7 (encExportsFor memPages exports) ++ (encSection 10 (encCode types funcLocals funcBodies))))))) = some [(1, encTypes types), (3, encFuncs funcTypeIdx), (5, encMemory memPages), (6, encGlobals globals), (7, encExportsFor memPages exports), (10, encCode types funcLocals funcBodies)] := by
+          have h := parseSectionsAux_encSections [(1, encTypes types), (3, encFuncs funcTypeIdx), (5, encMemory memPages), (6, encGlobals globals), (7, encExportsFor memPages exports), (10, encCode types funcLocals funcBodies)] 1 [] [] (by decide)
             (by simp [parseSectionsAux]) hb
-          have h' : parseSectionsAux (1 + [(1, encTypes types), (3, encFuncs funcTypeIdx), (5, encMemory memPages), (6, encGlobals globals), (7, encExports exports), (10, encCode types funcLocals funcBodies)].length)
-              ([(1, encTypes types), (3, encFuncs funcTypeIdx), (5, encMemory memPages), (6, encGlobals globals), (7, encExports exports), (10, encCode types funcLocals funcBodies)].flatMap (fun s => encSection s.1 s.2)) =
-              some [(1, encTypes types), (3, encFuncs funcTypeIdx), (5, encMemory memPages), (6, encGlobals globals), (7, encExports exports), (10, encCode types funcLocals funcBodies)] := by
+          have h' : parseSectionsAux (1 + [(1, encTypes types), (3, encFuncs funcTypeIdx), (5, encMemory memPages), (6, encGlobals globals), (7, encExportsFor memPages exports), (10, encCode types funcLocals funcBodies)].length)
+              ([(1, encTypes types), (3, encFuncs funcTypeIdx), (5, encMemory memPages), (6, encGlobals globals), (7, encExportsFor memPages exports), (10, encCode types funcLocals funcBodies)].flatMap (fun s => encSection s.1 s.2)) =
+              some [(1, encTypes types), (3, encFuncs funcTypeIdx), (5, encMemory memPages), (6, encGlobals globals), (7, encExportsFor memPages exports), (10, encCode types funcLocals funcBodies)] := by
             simpa using h
           have hmono : parseSectionsAux
-              (([0, 97, 115, 109, 1, 0, 0, 0] ++ (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 5 (encMemory memPages) ++ (encSection 6 (encGlobals globals) ++ (encSection 7 (encExports exports) ++ (encSection 10 (encCode types funcLocals funcBodies)))))))).length + 1)
-              ([(1, encTypes types), (3, encFuncs funcTypeIdx), (5, encMemory memPages), (6, encGlobals globals), (7, encExports exports), (10, encCode types funcLocals funcBodies)].flatMap (fun s => encSection s.1 s.2)) =
-              some [(1, encTypes types), (3, encFuncs funcTypeIdx), (5, encMemory memPages), (6, encGlobals globals), (7, encExports exports), (10, encCode types funcLocals funcBodies)] := by
+              (([0, 97, 115, 109, 1, 0, 0, 0] ++ (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 5 (encMemory memPages) ++ (encSection 6 (encGlobals globals) ++ (encSection 7 (encExportsFor memPages exports) ++ (encSection 10 (encCode types funcLocals funcBodies)))))))).length + 1)
+              ([(1, encTypes types), (3, encFuncs funcTypeIdx), (5, encMemory memPages), (6, encGlobals globals), (7, encExportsFor memPages exports), (10, encCode types funcLocals funcBodies)].flatMap (fun s => encSection s.1 s.2)) =
+              some [(1, encTypes types), (3, encFuncs funcTypeIdx), (5, encMemory memPages), (6, encGlobals globals), (7, encExportsFor memPages exports), (10, encCode types funcLocals funcBodies)] := by
             apply parseSectionsAux_mono _ _ _ _ _ h'
-            have hSeq : (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 5 (encMemory memPages) ++ (encSection 6 (encGlobals globals) ++ (encSection 7 (encExports exports) ++ (encSection 10 (encCode types funcLocals funcBodies))))))) =
-                [(1, encTypes types), (3, encFuncs funcTypeIdx), (5, encMemory memPages), (6, encGlobals globals), (7, encExports exports), (10, encCode types funcLocals funcBodies)].flatMap (fun s => encSection s.1 s.2) := by
+            have hSeq : (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 5 (encMemory memPages) ++ (encSection 6 (encGlobals globals) ++ (encSection 7 (encExportsFor memPages exports) ++ (encSection 10 (encCode types funcLocals funcBodies))))))) =
+                [(1, encTypes types), (3, encFuncs funcTypeIdx), (5, encMemory memPages), (6, encGlobals globals), (7, encExportsFor memPages exports), (10, encCode types funcLocals funcBodies)].flatMap (fun s => encSection s.1 s.2) := by
               simp [List.flatMap_cons, List.append_assoc]
             have h1 := length_flatMap_ge (fun s => encSection s.1 s.2)
-              (fun s => encSection_length_pos s.1 s.2) [(1, encTypes types), (3, encFuncs funcTypeIdx), (5, encMemory memPages), (6, encGlobals globals), (7, encExports exports), (10, encCode types funcLocals funcBodies)]
+              (fun s => encSection_length_pos s.1 s.2) [(1, encTypes types), (3, encFuncs funcTypeIdx), (5, encMemory memPages), (6, encGlobals globals), (7, encExportsFor memPages exports), (10, encCode types funcLocals funcBodies)]
             rw [hSeq]
             simp only [List.length_append, List.length_cons, List.length_nil]
               at h1 ⊢
             omega
           simpa [List.flatMap_cons, List.append_assoc] using hmono
-        have hfold : foldSectionsAux ([(1, encTypes types), (3, encFuncs funcTypeIdx), (5, encMemory memPages), (6, encGlobals globals), (7, encExports exports), (10, encCode types funcLocals funcBodies)].length + 1) ModBuild.empty
-            [(1, encTypes types), (3, encFuncs funcTypeIdx), (5, encMemory memPages), (6, encGlobals globals), (7, encExports exports), (10, encCode types funcLocals funcBodies)] =
+        have hfold : foldSectionsAux ([(1, encTypes types), (3, encFuncs funcTypeIdx), (5, encMemory memPages), (6, encGlobals globals), (7, encExportsFor memPages exports), (10, encCode types funcLocals funcBodies)].length + 1) ModBuild.empty
+            [(1, encTypes types), (3, encFuncs funcTypeIdx), (5, encMemory memPages), (6, encGlobals globals), (7, encExportsFor memPages exports), (10, encCode types funcLocals funcBodies)] =
             some ⟨types, funcTypeIdx, funcLocals, funcBodies, memPages, globals,
               exports, dataSegs, none, dataSegs.length, 11⟩ := by
           simp [foldSectionsAux_succ_cons, foldSectionsAux, sectionRank,
-            ModBuild.empty, applySection, hPT, hPF, hPM, hPG, hPE, hPC, hPD, hm, hg, hd]
-        have htake : ([0, 97, 115, 109, 1, 0, 0, 0] ++ (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 5 (encMemory memPages) ++ (encSection 6 (encGlobals globals) ++ (encSection 7 (encExports exports) ++ (encSection 10 (encCode types funcLocals funcBodies)))))))).take 8 =
+            ModBuild.empty, applySection, hPT, hPF, hPM, hPG, hPE, hPC, hPD]
+          try simp [hm, hg, hd]
+        have htake : ([0, 97, 115, 109, 1, 0, 0, 0] ++ (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 5 (encMemory memPages) ++ (encSection 6 (encGlobals globals) ++ (encSection 7 (encExportsFor memPages exports) ++ (encSection 10 (encCode types funcLocals funcBodies)))))))).take 8 =
             [0, 97, 115, 109, 1, 0, 0, 0] := by
           rw [show (8 : Nat) =
             ([0, 97, 115, 109, 1, 0, 0, 0] : List UInt8).length from rfl]
           exact List.take_left
-        have hdrop : ([0, 97, 115, 109, 1, 0, 0, 0] ++ (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 5 (encMemory memPages) ++ (encSection 6 (encGlobals globals) ++ (encSection 7 (encExports exports) ++ (encSection 10 (encCode types funcLocals funcBodies)))))))).drop 8 =
-            (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 5 (encMemory memPages) ++ (encSection 6 (encGlobals globals) ++ (encSection 7 (encExports exports) ++ (encSection 10 (encCode types funcLocals funcBodies))))))) := by
+        have hdrop : ([0, 97, 115, 109, 1, 0, 0, 0] ++ (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 5 (encMemory memPages) ++ (encSection 6 (encGlobals globals) ++ (encSection 7 (encExportsFor memPages exports) ++ (encSection 10 (encCode types funcLocals funcBodies)))))))).drop 8 =
+            (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 5 (encMemory memPages) ++ (encSection 6 (encGlobals globals) ++ (encSection 7 (encExportsFor memPages exports) ++ (encSection 10 (encCode types funcLocals funcBodies))))))) := by
           rw [show (8 : Nat) =
             ([0, 97, 115, 109, 1, 0, 0, 0] : List UInt8).length from rfl]
           exact List.drop_left
@@ -2844,10 +2918,10 @@ theorem decode_encode_audit (m : AuditModule) (h : wellFormedAudit m = true) :
         exact ⟨hdec, by rw [passesBinaryAudit, hdec]; rfl⟩
       · have hbytes : byteList (encodeWasm ⟨types, funcTypeIdx, funcLocals,
               funcBodies, memPages, globals, exports, dataSegs⟩) =
-            [0, 97, 115, 109, 1, 0, 0, 0] ++ (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 5 (encMemory memPages) ++ (encSection 6 (encGlobals globals) ++ (encSection 7 (encExports exports) ++ (encSection 10 (encCode types funcLocals funcBodies) ++ (encSection 11 (encData dataSegs)))))))) := by
+            [0, 97, 115, 109, 1, 0, 0, 0] ++ (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 5 (encMemory memPages) ++ (encSection 6 (encGlobals globals) ++ (encSection 7 (encExportsFor memPages exports) ++ (encSection 10 (encCode types funcLocals funcBodies) ++ (encSection 11 (encData dataSegs)))))))) := by
           simp [encodeWasm, byteList, ofBytesList, hm, hg, hd, beq_iff_eq,
             List.append_assoc]
-        have hb : ∀ s ∈ [(1, encTypes types), (3, encFuncs funcTypeIdx), (5, encMemory memPages), (6, encGlobals globals), (7, encExports exports), (10, encCode types funcLocals funcBodies), (11, encData dataSegs)], s.1 < 4294967296 ∧
+        have hb : ∀ s ∈ [(1, encTypes types), (3, encFuncs funcTypeIdx), (5, encMemory memPages), (6, encGlobals globals), (7, encExportsFor memPages exports), (10, encCode types funcLocals funcBodies), (11, encData dataSegs)], s.1 < 4294967296 ∧
             s.2.length < 4294967296 := by
           intro s hs
           simp only [List.mem_cons, List.mem_singleton, List.not_mem_nil, or_false] at hs
@@ -2872,42 +2946,43 @@ theorem decode_encode_audit (m : AuditModule) (h : wellFormedAudit m = true) :
                   | exact ⟨by decide, hEncC⟩
                   | exact ⟨by decide, hEncD⟩)
         have hsec : parseSectionsAux
-            (([0, 97, 115, 109, 1, 0, 0, 0] ++ (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 5 (encMemory memPages) ++ (encSection 6 (encGlobals globals) ++ (encSection 7 (encExports exports) ++ (encSection 10 (encCode types funcLocals funcBodies) ++ (encSection 11 (encData dataSegs))))))))).length + 1)
-            (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 5 (encMemory memPages) ++ (encSection 6 (encGlobals globals) ++ (encSection 7 (encExports exports) ++ (encSection 10 (encCode types funcLocals funcBodies) ++ (encSection 11 (encData dataSegs)))))))) = some [(1, encTypes types), (3, encFuncs funcTypeIdx), (5, encMemory memPages), (6, encGlobals globals), (7, encExports exports), (10, encCode types funcLocals funcBodies), (11, encData dataSegs)] := by
-          have h := parseSectionsAux_encSections [(1, encTypes types), (3, encFuncs funcTypeIdx), (5, encMemory memPages), (6, encGlobals globals), (7, encExports exports), (10, encCode types funcLocals funcBodies), (11, encData dataSegs)] 1 [] [] (by decide)
+            (([0, 97, 115, 109, 1, 0, 0, 0] ++ (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 5 (encMemory memPages) ++ (encSection 6 (encGlobals globals) ++ (encSection 7 (encExportsFor memPages exports) ++ (encSection 10 (encCode types funcLocals funcBodies) ++ (encSection 11 (encData dataSegs))))))))).length + 1)
+            (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 5 (encMemory memPages) ++ (encSection 6 (encGlobals globals) ++ (encSection 7 (encExportsFor memPages exports) ++ (encSection 10 (encCode types funcLocals funcBodies) ++ (encSection 11 (encData dataSegs)))))))) = some [(1, encTypes types), (3, encFuncs funcTypeIdx), (5, encMemory memPages), (6, encGlobals globals), (7, encExportsFor memPages exports), (10, encCode types funcLocals funcBodies), (11, encData dataSegs)] := by
+          have h := parseSectionsAux_encSections [(1, encTypes types), (3, encFuncs funcTypeIdx), (5, encMemory memPages), (6, encGlobals globals), (7, encExportsFor memPages exports), (10, encCode types funcLocals funcBodies), (11, encData dataSegs)] 1 [] [] (by decide)
             (by simp [parseSectionsAux]) hb
-          have h' : parseSectionsAux (1 + [(1, encTypes types), (3, encFuncs funcTypeIdx), (5, encMemory memPages), (6, encGlobals globals), (7, encExports exports), (10, encCode types funcLocals funcBodies), (11, encData dataSegs)].length)
-              ([(1, encTypes types), (3, encFuncs funcTypeIdx), (5, encMemory memPages), (6, encGlobals globals), (7, encExports exports), (10, encCode types funcLocals funcBodies), (11, encData dataSegs)].flatMap (fun s => encSection s.1 s.2)) =
-              some [(1, encTypes types), (3, encFuncs funcTypeIdx), (5, encMemory memPages), (6, encGlobals globals), (7, encExports exports), (10, encCode types funcLocals funcBodies), (11, encData dataSegs)] := by
+          have h' : parseSectionsAux (1 + [(1, encTypes types), (3, encFuncs funcTypeIdx), (5, encMemory memPages), (6, encGlobals globals), (7, encExportsFor memPages exports), (10, encCode types funcLocals funcBodies), (11, encData dataSegs)].length)
+              ([(1, encTypes types), (3, encFuncs funcTypeIdx), (5, encMemory memPages), (6, encGlobals globals), (7, encExportsFor memPages exports), (10, encCode types funcLocals funcBodies), (11, encData dataSegs)].flatMap (fun s => encSection s.1 s.2)) =
+              some [(1, encTypes types), (3, encFuncs funcTypeIdx), (5, encMemory memPages), (6, encGlobals globals), (7, encExportsFor memPages exports), (10, encCode types funcLocals funcBodies), (11, encData dataSegs)] := by
             simpa using h
           have hmono : parseSectionsAux
-              (([0, 97, 115, 109, 1, 0, 0, 0] ++ (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 5 (encMemory memPages) ++ (encSection 6 (encGlobals globals) ++ (encSection 7 (encExports exports) ++ (encSection 10 (encCode types funcLocals funcBodies) ++ (encSection 11 (encData dataSegs))))))))).length + 1)
-              ([(1, encTypes types), (3, encFuncs funcTypeIdx), (5, encMemory memPages), (6, encGlobals globals), (7, encExports exports), (10, encCode types funcLocals funcBodies), (11, encData dataSegs)].flatMap (fun s => encSection s.1 s.2)) =
-              some [(1, encTypes types), (3, encFuncs funcTypeIdx), (5, encMemory memPages), (6, encGlobals globals), (7, encExports exports), (10, encCode types funcLocals funcBodies), (11, encData dataSegs)] := by
+              (([0, 97, 115, 109, 1, 0, 0, 0] ++ (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 5 (encMemory memPages) ++ (encSection 6 (encGlobals globals) ++ (encSection 7 (encExportsFor memPages exports) ++ (encSection 10 (encCode types funcLocals funcBodies) ++ (encSection 11 (encData dataSegs))))))))).length + 1)
+              ([(1, encTypes types), (3, encFuncs funcTypeIdx), (5, encMemory memPages), (6, encGlobals globals), (7, encExportsFor memPages exports), (10, encCode types funcLocals funcBodies), (11, encData dataSegs)].flatMap (fun s => encSection s.1 s.2)) =
+              some [(1, encTypes types), (3, encFuncs funcTypeIdx), (5, encMemory memPages), (6, encGlobals globals), (7, encExportsFor memPages exports), (10, encCode types funcLocals funcBodies), (11, encData dataSegs)] := by
             apply parseSectionsAux_mono _ _ _ _ _ h'
-            have hSeq : (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 5 (encMemory memPages) ++ (encSection 6 (encGlobals globals) ++ (encSection 7 (encExports exports) ++ (encSection 10 (encCode types funcLocals funcBodies) ++ (encSection 11 (encData dataSegs)))))))) =
-                [(1, encTypes types), (3, encFuncs funcTypeIdx), (5, encMemory memPages), (6, encGlobals globals), (7, encExports exports), (10, encCode types funcLocals funcBodies), (11, encData dataSegs)].flatMap (fun s => encSection s.1 s.2) := by
+            have hSeq : (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 5 (encMemory memPages) ++ (encSection 6 (encGlobals globals) ++ (encSection 7 (encExportsFor memPages exports) ++ (encSection 10 (encCode types funcLocals funcBodies) ++ (encSection 11 (encData dataSegs)))))))) =
+                [(1, encTypes types), (3, encFuncs funcTypeIdx), (5, encMemory memPages), (6, encGlobals globals), (7, encExportsFor memPages exports), (10, encCode types funcLocals funcBodies), (11, encData dataSegs)].flatMap (fun s => encSection s.1 s.2) := by
               simp [List.flatMap_cons, List.append_assoc]
             have h1 := length_flatMap_ge (fun s => encSection s.1 s.2)
-              (fun s => encSection_length_pos s.1 s.2) [(1, encTypes types), (3, encFuncs funcTypeIdx), (5, encMemory memPages), (6, encGlobals globals), (7, encExports exports), (10, encCode types funcLocals funcBodies), (11, encData dataSegs)]
+              (fun s => encSection_length_pos s.1 s.2) [(1, encTypes types), (3, encFuncs funcTypeIdx), (5, encMemory memPages), (6, encGlobals globals), (7, encExportsFor memPages exports), (10, encCode types funcLocals funcBodies), (11, encData dataSegs)]
             rw [hSeq]
             simp only [List.length_append, List.length_cons, List.length_nil]
               at h1 ⊢
             omega
           simpa [List.flatMap_cons, List.append_assoc] using hmono
-        have hfold : foldSectionsAux ([(1, encTypes types), (3, encFuncs funcTypeIdx), (5, encMemory memPages), (6, encGlobals globals), (7, encExports exports), (10, encCode types funcLocals funcBodies), (11, encData dataSegs)].length + 1) ModBuild.empty
-            [(1, encTypes types), (3, encFuncs funcTypeIdx), (5, encMemory memPages), (6, encGlobals globals), (7, encExports exports), (10, encCode types funcLocals funcBodies), (11, encData dataSegs)] =
+        have hfold : foldSectionsAux ([(1, encTypes types), (3, encFuncs funcTypeIdx), (5, encMemory memPages), (6, encGlobals globals), (7, encExportsFor memPages exports), (10, encCode types funcLocals funcBodies), (11, encData dataSegs)].length + 1) ModBuild.empty
+            [(1, encTypes types), (3, encFuncs funcTypeIdx), (5, encMemory memPages), (6, encGlobals globals), (7, encExportsFor memPages exports), (10, encCode types funcLocals funcBodies), (11, encData dataSegs)] =
             some ⟨types, funcTypeIdx, funcLocals, funcBodies, memPages, globals,
               exports, dataSegs, none, dataSegs.length, 12⟩ := by
           simp [foldSectionsAux_succ_cons, foldSectionsAux, sectionRank,
-            ModBuild.empty, applySection, hPT, hPF, hPM, hPG, hPE, hPC, hPD, hm, hg, hd]
-        have htake : ([0, 97, 115, 109, 1, 0, 0, 0] ++ (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 5 (encMemory memPages) ++ (encSection 6 (encGlobals globals) ++ (encSection 7 (encExports exports) ++ (encSection 10 (encCode types funcLocals funcBodies) ++ (encSection 11 (encData dataSegs))))))))).take 8 =
+            ModBuild.empty, applySection, hPT, hPF, hPM, hPG, hPE, hPC, hPD]
+          try simp [hm, hg, hd]
+        have htake : ([0, 97, 115, 109, 1, 0, 0, 0] ++ (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 5 (encMemory memPages) ++ (encSection 6 (encGlobals globals) ++ (encSection 7 (encExportsFor memPages exports) ++ (encSection 10 (encCode types funcLocals funcBodies) ++ (encSection 11 (encData dataSegs))))))))).take 8 =
             [0, 97, 115, 109, 1, 0, 0, 0] := by
           rw [show (8 : Nat) =
             ([0, 97, 115, 109, 1, 0, 0, 0] : List UInt8).length from rfl]
           exact List.take_left
-        have hdrop : ([0, 97, 115, 109, 1, 0, 0, 0] ++ (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 5 (encMemory memPages) ++ (encSection 6 (encGlobals globals) ++ (encSection 7 (encExports exports) ++ (encSection 10 (encCode types funcLocals funcBodies) ++ (encSection 11 (encData dataSegs))))))))).drop 8 =
-            (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 5 (encMemory memPages) ++ (encSection 6 (encGlobals globals) ++ (encSection 7 (encExports exports) ++ (encSection 10 (encCode types funcLocals funcBodies) ++ (encSection 11 (encData dataSegs)))))))) := by
+        have hdrop : ([0, 97, 115, 109, 1, 0, 0, 0] ++ (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 5 (encMemory memPages) ++ (encSection 6 (encGlobals globals) ++ (encSection 7 (encExportsFor memPages exports) ++ (encSection 10 (encCode types funcLocals funcBodies) ++ (encSection 11 (encData dataSegs))))))))).drop 8 =
+            (encSection 1 (encTypes types) ++ (encSection 3 (encFuncs funcTypeIdx) ++ (encSection 5 (encMemory memPages) ++ (encSection 6 (encGlobals globals) ++ (encSection 7 (encExportsFor memPages exports) ++ (encSection 10 (encCode types funcLocals funcBodies) ++ (encSection 11 (encData dataSegs)))))))) := by
           rw [show (8 : Nat) =
             ([0, 97, 115, 109, 1, 0, 0, 0] : List UInt8).length from rfl]
           exact List.drop_left
