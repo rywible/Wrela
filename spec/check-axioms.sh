@@ -57,6 +57,17 @@ def strip_lean_comments(src: str) -> str:
                 while i < n and src[i] != "\n":
                     out.append(" ")
                     i += 1
+            elif c == "'" and i + 2 < n and src[i + 1] != "'" and src[i + 1] != "\n":
+                # Lean char literal: `'x'` or `'\x'` (must not toggle string state on `'"'`)
+                if src[i + 1] == "\\" and i + 3 < n and src[i + 3] == "'":
+                    out.append("    ")
+                    i += 4
+                elif src[i + 2] == "'":
+                    out.append("   ")
+                    i += 3
+                else:
+                    out.append(c)
+                    i += 1
             elif c == '"':
                 in_str = True
                 out.append('"')

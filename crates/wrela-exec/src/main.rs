@@ -317,4 +317,57 @@ mod tests {
         let err = process_stream(&host, &mut Cursor::new(&req), &mut out).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
+
+    #[test]
+    fn enforces_immutability_status4_and_i64_v128_return_tags() {
+        let host = WrelaHost::new_default().expect("init host");
+        // Module that writes to INPUT_OFFSET (1024) — must trigger status 4!
+        let mut_input_wasm: Vec<u8> = vec![
+            0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+            0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7f,
+            0x03, 0x02, 0x01, 0x00,
+            0x05, 0x04, 0x01, 0x01, 0x01, 0x01,
+            0x07, 0x11, 0x02,
+              0x06, b'm', b'e', b'm', b'o', b'r', b'y', 0x02, 0x00,
+              0x04, b's', b't', b'e', b'p', 0x00, 0x00,
+            0x0a, 0x0e, 0x01, 0x0c, 0x00,
+              0x41, 0x80, 0x08, // i32.const 1024 (INPUT_OFFSET)
+              0x41, 0x2a,       // i32.const 42
+              0x36, 0x02, 0x00, // i32.store
+              0x41, 0x00,       // i32.const 0
+              0x0b,
+        ];
+        // Module returning i64 = 0x0000_0001_0000_002a (exercises ReturnVal::I64 tag=2)
+        let i64_wasm: Vec<u8> = vec![
+            0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+            0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7e, // () -> i64
+            0x03, 0x02, 0x01, 0x00,
+            0x05, 0x04, 0x01, 0x01, 0x01, 0x01,
+            0x07, 0x11, 0x02,
+              0x06, b'm', b'e', b'm', b'o', b'r', b'y', 0x02, 0x00,
+              0x04, b's', b't', b'e', b'p', 0x00, 0x00,
+            0x0a, 0x06, 0x01, 0x04, 0x00, 0x42, 0x2a, 0x0b, // i64.const 42
+        ];
+        let st = [0u8; STATE_SIZE];
+        let inp = [0u8; INPUT_SIZE];
+
+        let mut req = Vec::new();
+        req.extend_from_slice(&encode_req(&mut_input_wasm, "step", &st, &inp, 10_000));
+        req.extend_from_slice(&encode_req(&i64_wasm, "step", &st, &inp, 10_000));
+        req.extend_from_slice(&SHUTDOWN_SENTINEL.to_le_bytes());
+
+        let mut resp = Vec::new();
+        process_stream(&host, &mut Cursor::new(&req), &mut resp).unwrap();
+
+        let mut cur = Cursor::new(&resp);
+        let mut h1 = [0u8; 58];
+        cur.read_exact(&mut h1).unwrap();
+        assert_eq!(h1[0], 4); // immutable input mutated => status 4!
+
+        let mut h2 = [0u8; 58];
+        cur.read_exact(&mut h2).unwrap();
+        assert_eq!(h2[0], 0);
+        assert_eq!(h2[33], 2); // ret_type tag 2 = i64
+        assert_eq!(u128::from_le_bytes(h2[34..50].try_into().unwrap()), 42);
+    }
 }
