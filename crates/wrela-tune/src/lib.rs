@@ -19,6 +19,7 @@ pub mod egraph;
 pub mod frontier_alg;
 pub mod frontier_geom;
 pub mod frontier_octonion;
+pub mod frontier_synth;
 pub mod oracle;
 pub mod rvsdg;
 
