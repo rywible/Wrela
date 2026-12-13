@@ -104,6 +104,7 @@ pub struct ExprData {
     pub sym: Option<Symbol>,
     pub lit: Option<(String, u128)>,
     pub canonical_rank: u64,
+    pub is_masked_i32: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -118,6 +119,7 @@ impl Analysis<ExprLang> for ExprAnalysis {
                 sym: Some(*s),
                 lit: None,
                 canonical_rank: fnv_sym(s.as_str()),
+                is_masked_i32: false,
             },
             ExprLang::Lit([ty_id, val_id]) => {
                 let ty = egraph[*ty_id].data.sym.map(|s| s.as_str().to_string());
@@ -129,6 +131,7 @@ impl Analysis<ExprLang> for ExprAnalysis {
                     (Some(t), Some(v)) => Some((t, v)),
                     _ => None,
                 };
+                let is_masked_i32 = matches!(&lit, Some((t, v)) if t == "i32" && mask_to_width(32, *v) == *v);
                 let rank = lit
                     .as_ref()
                     .map(|(_, v)| (*v as u64).wrapping_mul(31))
@@ -137,6 +140,7 @@ impl Analysis<ExprLang> for ExprAnalysis {
                     sym: None,
                     lit,
                     canonical_rank: rank,
+                    is_masked_i32,
                 }
             }
             other => {
@@ -144,10 +148,26 @@ impl Analysis<ExprLang> for ExprAnalysis {
                 for &c in other.children() {
                     h = h.wrapping_mul(1_099_511_628_211) ^ egraph[c].data.canonical_rank;
                 }
+                let is_masked_i32 = match other {
+                    ExprLang::Cast([ty_id, _])
+                    | ExprLang::Band([ty_id, _, _])
+                    | ExprLang::Bor([ty_id, _, _])
+                    | ExprLang::Bxor([ty_id, _, _])
+                    | ExprLang::Shl([ty_id, _, _])
+                    | ExprLang::Add([ty_id, _, _])
+                    | ExprLang::Sub([ty_id, _, _])
+                    | ExprLang::Mul([ty_id, _, _]) => egraph[*ty_id]
+                        .data
+                        .sym
+                        .map(|s| s.as_str() == "i32")
+                        .unwrap_or(false),
+                    _ => false,
+                };
                 ExprData {
                     sym: None,
                     lit: None,
                     canonical_rank: h,
+                    is_masked_i32,
                 }
             }
         }
@@ -165,6 +185,11 @@ impl Analysis<ExprLang> for ExprAnalysis {
         }
         if b.canonical_rank < a.canonical_rank {
             a.canonical_rank = b.canonical_rank;
+            changed = true;
+        }
+        let prev_masked = a.is_masked_i32;
+        a.is_masked_i32 &= b.is_masked_i32;
+        if a.is_masked_i32 != prev_masked {
             changed = true;
         }
         DidMerge(changed, false)
@@ -336,6 +361,61 @@ impl Applier<ExprLang, ExprAnalysis> for ConstFoldBinopApplier {
     }
 }
 
+/// Condition checking `isMaskedI32Expr ?var` conservatively across all e-class members.
+struct IsMaskedI32Cond {
+    var: Var,
+}
+
+impl Condition<ExprLang, ExprAnalysis> for IsMaskedI32Cond {
+    fn check(&self, egraph: &mut EGraph<ExprLang, ExprAnalysis>, _eclass: Id, subst: &Subst) -> bool {
+        egraph[subst[self.var]].data.is_masked_i32
+    }
+}
+
+/// Untrusted constant-folding applier for `const_fold_cast` on scalar literals.
+struct ConstFoldCastApplier {
+    ty_var: Var,
+    src_ty_var: Var,
+    val_var: Var,
+}
+
+impl Applier<ExprLang, ExprAnalysis> for ConstFoldCastApplier {
+    fn apply_one(
+        &self,
+        egraph: &mut EGraph<ExprLang, ExprAnalysis>,
+        eclass: Id,
+        subst: &Subst,
+        searcher_ast: Option<&egg::PatternAst<ExprLang>>,
+        rule_name: Symbol,
+    ) -> Vec<Id> {
+        let Some(ty_sym) = egraph[subst[self.ty_var]].data.sym else {
+            return vec![];
+        };
+        let Some(src_sym) = egraph[subst[self.src_ty_var]].data.sym else {
+            return vec![];
+        };
+        let ty = ty_sym.as_str();
+        let src_ty = src_sym.as_str();
+        if !is_scalar_ty(ty) || !is_scalar_ty(src_ty) {
+            return vec![];
+        }
+        let Some(raw) = egraph[subst[self.val_var]]
+            .data
+            .sym
+            .and_then(|s| parse_u128_dec_or_hex(s.as_str()))
+        else {
+            return vec![];
+        };
+        let vs = mask_to_width(scalar_width(src_ty), raw);
+        let r = mask_to_width(scalar_width(ty), vs);
+        let rhs_str = format!("(lit {ty} {r})");
+        let Ok(rhs_pat) = Pattern::<ExprLang>::from_str(&rhs_str) else {
+            return vec![];
+        };
+        rhs_pat.apply_one(egraph, eclass, subst, searcher_ast, rule_name)
+    }
+}
+
 /// Build the Tier 1 `egg::Rewrite` ruleset directly from Lean's exported `RuleCatalog`.
 pub fn build_tier1_rewrites(catalog: &RuleCatalog) -> Vec<Rewrite<ExprLang, ExprAnalysis>> {
     let mut rules = Vec::new();
@@ -372,6 +452,51 @@ pub fn build_tier1_rewrites(catalog: &RuleCatalog) -> Vec<Rewrite<ExprLang, Expr
                         applier: rhs,
                     },
                 ) {
+                    rules.push(rw);
+                }
+            }
+            "add_i32_zero_r" => {
+                let lhs: Pattern<ExprLang> = "(add i32 ?a (lit i32 0))".parse().unwrap();
+                let rhs: Pattern<ExprLang> = "?a".parse().unwrap();
+                let cond = IsMaskedI32Cond {
+                    var: "?a".parse().unwrap(),
+                };
+                if let Ok(rw) = Rewrite::new(
+                    entry.name.as_str(),
+                    lhs,
+                    egg::ConditionalApplier {
+                        condition: cond,
+                        applier: rhs,
+                    },
+                ) {
+                    rules.push(rw);
+                }
+            }
+            "add_i32_zero_l" => {
+                let lhs: Pattern<ExprLang> = "(add i32 (lit i32 0) ?b)".parse().unwrap();
+                let rhs: Pattern<ExprLang> = "?b".parse().unwrap();
+                let cond = IsMaskedI32Cond {
+                    var: "?b".parse().unwrap(),
+                };
+                if let Ok(rw) = Rewrite::new(
+                    entry.name.as_str(),
+                    lhs,
+                    egg::ConditionalApplier {
+                        condition: cond,
+                        applier: rhs,
+                    },
+                ) {
+                    rules.push(rw);
+                }
+            }
+            "const_fold_cast" => {
+                let lhs: Pattern<ExprLang> = "(cast ?t (lit ?s ?a))".parse().unwrap();
+                let applier = ConstFoldCastApplier {
+                    ty_var: "?t".parse().unwrap(),
+                    src_ty_var: "?s".parse().unwrap(),
+                    val_var: "?a".parse().unwrap(),
+                };
+                if let Ok(rw) = Rewrite::new(entry.name.as_str(), lhs, applier) {
                     rules.push(rw);
                 }
             }
@@ -1096,6 +1221,33 @@ struct RegionData {
     is_assign: bool,
     first_is_store: bool,
     first_is_assign: bool,
+    has_outer_break: bool,
+}
+
+fn region_contains_outer_break(r: &RvsdgRegionJson) -> bool {
+    match r {
+        RvsdgRegionJson::Brk => true,
+        RvsdgRegionJson::Seq { a, b } => {
+            region_contains_outer_break(a) || region_contains_outer_break(b)
+        }
+        RvsdgRegionJson::Gamma { t, e, .. } => {
+            region_contains_outer_break(t) || region_contains_outer_break(e)
+        }
+        RvsdgRegionJson::Switch { arms, d, .. } => {
+            arms.iter().any(|arm| region_contains_outer_break(&arm.b))
+                || region_contains_outer_break(d)
+        }
+        RvsdgRegionJson::CatchBreak { ob, .. } => region_contains_outer_break(ob),
+        RvsdgRegionJson::ComptimeFor { b, .. } => region_contains_outer_break(b),
+        RvsdgRegionJson::Noop
+        | RvsdgRegionJson::Assign { .. }
+        | RvsdgRegionJson::Store { .. }
+        | RvsdgRegionJson::Theta { .. }
+        | RvsdgRegionJson::Call { .. }
+        | RvsdgRegionJson::AssignComptime { .. }
+        | RvsdgRegionJson::BakeLut { .. }
+        | RvsdgRegionJson::Ret { .. } => false,
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1113,6 +1265,7 @@ impl Analysis<RegionLang> for RegionAnalysis {
                 let s_str = s.as_str();
                 let mut const_scalar = None;
                 let mut fp = None;
+                let mut has_outer_break = false;
                 if let Some(e) = st.get_expr(s_str) {
                     let mut efp = Footprint::default();
                     expr_footprint(e, &mut efp);
@@ -1127,6 +1280,7 @@ impl Analysis<RegionLang> for RegionAnalysis {
                     }
                 } else if let Some(r) = st.get_opaque(s_str) {
                     fp = Some(crate::rvsdg::region_footprint(r));
+                    has_outer_break = region_contains_outer_break(r);
                 }
                 RegionData {
                     sym: Some(*s),
@@ -1137,9 +1291,10 @@ impl Analysis<RegionLang> for RegionAnalysis {
                     is_assign: false,
                     first_is_store: false,
                     first_is_assign: false,
+                    has_outer_break,
                 }
             }
-            RegionLang::Noop | RegionLang::Brk => RegionData {
+            RegionLang::Noop => RegionData {
                 sym: None,
                 footprint: Some(Footprint::default()),
                 const_scalar: None,
@@ -1148,6 +1303,18 @@ impl Analysis<RegionLang> for RegionAnalysis {
                 is_assign: false,
                 first_is_store: false,
                 first_is_assign: false,
+                has_outer_break: false,
+            },
+            RegionLang::Brk => RegionData {
+                sym: None,
+                footprint: Some(Footprint::default()),
+                const_scalar: None,
+                arms: None,
+                is_store: false,
+                is_assign: false,
+                first_is_store: false,
+                first_is_assign: false,
+                has_outer_break: true,
             },
             RegionLang::Assign([nm_id, e_id]) => {
                 let mut fp = egraph[*e_id].data.footprint.clone().unwrap_or_default();
@@ -1163,6 +1330,7 @@ impl Analysis<RegionLang> for RegionAnalysis {
                     is_assign: true,
                     first_is_store: false,
                     first_is_assign: true,
+                    has_outer_break: false,
                 }
             }
             RegionLang::Store([sl_id, idx_id, _, val_id]) => {
@@ -1184,9 +1352,10 @@ impl Analysis<RegionLang> for RegionAnalysis {
                     is_assign: false,
                     first_is_store: true,
                     first_is_assign: false,
+                    has_outer_break: false,
                 }
             }
-            RegionLang::Seq([a, b]) | RegionLang::CatchBreak([a, b]) => {
+            RegionLang::Seq([a, b]) => {
                 let mut fp = egraph[*a].data.footprint.clone().unwrap_or_default();
                 if let Some(bfp) = &egraph[*b].data.footprint {
                     fp.union_with(bfp);
@@ -1200,6 +1369,25 @@ impl Analysis<RegionLang> for RegionAnalysis {
                     is_assign: false,
                     first_is_store: egraph[*a].data.first_is_store,
                     first_is_assign: egraph[*a].data.first_is_assign,
+                    has_outer_break: egraph[*a].data.has_outer_break
+                        || egraph[*b].data.has_outer_break,
+                }
+            }
+            RegionLang::CatchBreak([a, b]) => {
+                let mut fp = egraph[*a].data.footprint.clone().unwrap_or_default();
+                if let Some(bfp) = &egraph[*b].data.footprint {
+                    fp.union_with(bfp);
+                }
+                RegionData {
+                    sym: None,
+                    footprint: Some(fp),
+                    const_scalar: None,
+                    arms: None,
+                    is_store: false,
+                    is_assign: false,
+                    first_is_store: egraph[*a].data.first_is_store,
+                    first_is_assign: egraph[*a].data.first_is_assign,
+                    has_outer_break: egraph[*b].data.has_outer_break,
                 }
             }
             RegionLang::Gamma([c, t, e]) => {
@@ -1219,6 +1407,8 @@ impl Analysis<RegionLang> for RegionAnalysis {
                     is_assign: false,
                     first_is_store: false,
                     first_is_assign: false,
+                    has_outer_break: egraph[*t].data.has_outer_break
+                        || egraph[*e].data.has_outer_break,
                 }
             }
             RegionLang::Theta([c, b]) => {
@@ -1235,6 +1425,7 @@ impl Analysis<RegionLang> for RegionAnalysis {
                     is_assign: false,
                     first_is_store: false,
                     first_is_assign: false,
+                    has_outer_break: false,
                 }
             }
             RegionLang::Switch([sc, arms_id, d]) => {
@@ -1254,6 +1445,8 @@ impl Analysis<RegionLang> for RegionAnalysis {
                     is_assign: false,
                     first_is_store: false,
                     first_is_assign: false,
+                    has_outer_break: egraph[*arms_id].data.has_outer_break
+                        || egraph[*d].data.has_outer_break,
                 }
             }
             RegionLang::ArmsNil => RegionData {
@@ -1265,6 +1458,7 @@ impl Analysis<RegionLang> for RegionAnalysis {
                 is_assign: false,
                 first_is_store: false,
                 first_is_assign: false,
+                has_outer_break: false,
             },
             RegionLang::ArmsCons([tag_id, body_id, rest_id]) => {
                 let mut fp = egraph[*body_id].data.footprint.clone().unwrap_or_default();
@@ -1289,9 +1483,11 @@ impl Analysis<RegionLang> for RegionAnalysis {
                     is_assign: false,
                     first_is_store: false,
                     first_is_assign: false,
+                    has_outer_break: egraph[*body_id].data.has_outer_break
+                        || egraph[*rest_id].data.has_outer_break,
                 }
             }
-            RegionLang::Ret(e_id) | RegionLang::Opaque(e_id) => RegionData {
+            RegionLang::Ret(e_id) => RegionData {
                 sym: None,
                 footprint: egraph[*e_id].data.footprint.clone(),
                 const_scalar: None,
@@ -1300,6 +1496,18 @@ impl Analysis<RegionLang> for RegionAnalysis {
                 is_assign: false,
                 first_is_store: false,
                 first_is_assign: false,
+                has_outer_break: false,
+            },
+            RegionLang::Opaque(o_id) => RegionData {
+                sym: None,
+                footprint: egraph[*o_id].data.footprint.clone(),
+                const_scalar: None,
+                arms: None,
+                is_store: false,
+                is_assign: false,
+                first_is_store: false,
+                first_is_assign: false,
+                has_outer_break: egraph[*o_id].data.has_outer_break,
             },
         }
     }
@@ -1351,14 +1559,17 @@ impl Analysis<RegionLang> for RegionAnalysis {
         let prev_assign = a.is_assign;
         let prev_fstore = a.first_is_store;
         let prev_fassign = a.first_is_assign;
+        let prev_brk = a.has_outer_break;
         a.is_store |= b.is_store;
         a.is_assign |= b.is_assign;
         a.first_is_store |= b.first_is_store;
         a.first_is_assign |= b.first_is_assign;
+        a.has_outer_break |= b.has_outer_break;
         if a.is_store != prev_store
             || a.is_assign != prev_assign
             || a.first_is_store != prev_fstore
             || a.first_is_assign != prev_fassign
+            || a.has_outer_break != prev_brk
         {
             changed_a = true;
         }
@@ -1366,10 +1577,26 @@ impl Analysis<RegionLang> for RegionAnalysis {
             || a.is_assign != b.is_assign
             || a.first_is_store != b.first_is_store
             || a.first_is_assign != b.first_is_assign
+            || a.has_outer_break != b.has_outer_break
         {
             changed_b = true;
         }
         DidMerge(changed_a, changed_b)
+    }
+}
+
+struct NoOuterBreakCond {
+    b_var: Var,
+}
+
+impl Condition<RegionLang, RegionAnalysis> for NoOuterBreakCond {
+    fn check(
+        &self,
+        egraph: &mut EGraph<RegionLang, RegionAnalysis>,
+        _eclass: Id,
+        subst: &Subst,
+    ) -> bool {
+        !egraph[subst[self.b_var]].data.has_outer_break
     }
 }
 
@@ -1486,6 +1713,25 @@ fn build_tier2_rewrites(catalog: &RuleCatalog) -> Vec<Rewrite<RegionLang, Region
                 ) {
                     rules.push(rw);
                 }
+            }
+            "catch_break_no_break" => {
+                let lhs: Pattern<RegionLang> = "(catchBreak ?b ?ob)".parse().unwrap();
+                let rhs: Pattern<RegionLang> = "?b".parse().unwrap();
+                if let Ok(rw) = Rewrite::new(
+                    "catch_break_no_break",
+                    lhs,
+                    egg::ConditionalApplier {
+                        condition: NoOuterBreakCond {
+                            b_var: "?b".parse().unwrap(),
+                        },
+                        applier: rhs,
+                    },
+                ) {
+                    rules.push(rw);
+                }
+            }
+            "unrolled_flag_elim" => {
+                // Applied deterministically in linear time by `apply_unrolled_flag_elim_pass`.
             }
             "switch_const_fold" => {
                 let lhs: Pattern<RegionLang> = "(switch ?sc ?arms ?d)".parse().unwrap();
@@ -1987,9 +2233,150 @@ fn find_region_flat_rewrite(
     None
 }
 
+/// Mirror of Lean's `elimUnrolledFlag` over `RvsdgRegionJson`.
+fn elim_unrolled_flag_json(flag: &str, v: u128, r: &RvsdgRegionJson) -> (RvsdgRegionJson, bool) {
+    match r {
+        RvsdgRegionJson::Seq { a, b } => {
+            let (a2, ca) = elim_unrolled_flag_json(flag, v, a);
+            let writes_flag = crate::rvsdg::region_footprint(a).write_vars.contains(flag);
+            let (b2, cb) = if !writes_flag {
+                elim_unrolled_flag_json(flag, v, b)
+            } else {
+                ((**b).clone(), false)
+            };
+            (
+                RvsdgRegionJson::Seq {
+                    a: Box::new(a2),
+                    b: Box::new(b2),
+                },
+                ca || cb,
+            )
+        }
+        RvsdgRegionJson::Gamma {
+            c:
+                RvsdgExprJson::Binop {
+                    ty,
+                    op,
+                    a,
+                    b,
+                },
+            t,
+            e,
+        } if ty == "i64" && op == "eq" && matches!(**e, RvsdgRegionJson::Noop) => {
+            if let (
+                RvsdgExprJson::Var { n: y },
+                RvsdgExprJson::Lit { ty: wty, v: wv },
+            ) = (a.as_ref(), b.as_ref())
+            {
+                if y == flag && wty == "i64" {
+                    if let Some(w_raw) = parse_u128_dec_or_hex(wv) {
+                        if mask_to_width(64, v) == mask_to_width(64, w_raw) {
+                            return ((**t).clone(), true);
+                        }
+                    }
+                }
+            }
+            (r.clone(), false)
+        }
+        _ => (r.clone(), false),
+    }
+}
+
+/// Deterministic post-pass mirroring Lean's `applyTier2 .unrolledFlagElim`, emitting
+/// exact `Tier2` `unrolled_flag_elim` steps at every matching `seq (assign flag (lit i64 v)) rest`.
+fn apply_unrolled_flag_elim_pass(
+    region: &RvsdgRegionJson,
+    fn_idx: usize,
+    r_path: &mut Vec<&'static str>,
+    steps: &mut Vec<LeanRewriteStep>,
+) -> RvsdgRegionJson {
+    match region {
+        RvsdgRegionJson::Seq { a, b } => {
+            r_path.push("seqL");
+            let a2 = apply_unrolled_flag_elim_pass(a, fn_idx, r_path, steps);
+            r_path.pop();
+            r_path.push("seqR");
+            let b2 = apply_unrolled_flag_elim_pass(b, fn_idx, r_path, steps);
+            r_path.pop();
+            if let RvsdgRegionJson::Assign {
+                n: flag,
+                e: RvsdgExprJson::Lit { ty, v },
+            } = &a2
+            {
+                if ty == "i64" {
+                    if let Some(v_raw) = parse_u128_dec_or_hex(v) {
+                        let (b3, changed) = elim_unrolled_flag_json(flag, v_raw, &b2);
+                        if changed {
+                            steps.push(LeanRewriteStep::Tier2 {
+                                fn_idx,
+                                r_path: r_path.clone(),
+                                rule: "unrolled_flag_elim".to_string(),
+                            });
+                            return RvsdgRegionJson::Seq {
+                                a: Box::new(a2),
+                                b: Box::new(b3),
+                            };
+                        }
+                    }
+                }
+            }
+            RvsdgRegionJson::Seq {
+                a: Box::new(a2),
+                b: Box::new(b2),
+            }
+        }
+        RvsdgRegionJson::Gamma { c, t, e } => {
+            r_path.push("gammaT");
+            let t2 = apply_unrolled_flag_elim_pass(t, fn_idx, r_path, steps);
+            r_path.pop();
+            r_path.push("gammaE");
+            let e2 = apply_unrolled_flag_elim_pass(e, fn_idx, r_path, steps);
+            r_path.pop();
+            RvsdgRegionJson::Gamma {
+                c: c.clone(),
+                t: Box::new(t2),
+                e: Box::new(e2),
+            }
+        }
+        RvsdgRegionJson::Theta { c, b } => {
+            r_path.push("thetaB");
+            let b2 = apply_unrolled_flag_elim_pass(b, fn_idx, r_path, steps);
+            r_path.pop();
+            RvsdgRegionJson::Theta {
+                c: c.clone(),
+                b: Box::new(b2),
+            }
+        }
+        RvsdgRegionJson::Switch { sc, arms, d } => {
+            r_path.push("switchDef");
+            let d2 = apply_unrolled_flag_elim_pass(d, fn_idx, r_path, steps);
+            r_path.pop();
+            RvsdgRegionJson::Switch {
+                sc: sc.clone(),
+                arms: arms.clone(),
+                d: Box::new(d2),
+            }
+        }
+        RvsdgRegionJson::CatchBreak { b, ob } => {
+            r_path.push("catchB");
+            let b2 = apply_unrolled_flag_elim_pass(b, fn_idx, r_path, steps);
+            r_path.pop();
+            r_path.push("catchO");
+            let ob2 = apply_unrolled_flag_elim_pass(ob, fn_idx, r_path, steps);
+            r_path.pop();
+            RvsdgRegionJson::CatchBreak {
+                b: Box::new(b2),
+                ob: Box::new(ob2),
+            }
+        }
+        other => other.clone(),
+    }
+}
+
 fn saturate_region_tier2(
     region: &RvsdgRegionJson,
     tier2_rules: &[Rewrite<RegionLang, RegionAnalysis>],
+    enable_unrolled_flag_elim: bool,
     profiles: &[CostProfile],
     fn_idx: usize,
     stats: &mut SaturationStats,
@@ -2024,42 +2411,47 @@ fn saturate_region_tier2(
         };
         let extractor = Extractor::new(&runner.egraph, cost_fn);
         let (_cost, best_rec) = extractor.find_best(root);
-        if best_rec == init_rec {
-            out.push((region.clone(), Vec::new()));
-            continue;
-        }
         let key = best_rec.to_string();
         if let Some(cached) = expl_cache.get(&key) {
             out.push(cached.clone());
             continue;
         }
-        let mut expl = runner.explain_equivalence(&init_rec, &best_rec);
-        let flat = expl.make_flat_explanation();
-        let mut steps = Vec::new();
-        let mut last_valid = 0usize;
-        for (i, ft) in flat.iter().enumerate().skip(1) {
-            let mut rp = Vec::new();
-            let Some((r_path, raw_rule, is_back)) = find_region_flat_rewrite(ft, &mut rp) else {
-                break;
-            };
-            let Some(rule) = normalize_tier2_rule(&raw_rule, is_back) else {
-                break;
-            };
-            steps.push(LeanRewriteStep::Tier2 {
-                fn_idx,
-                r_path,
-                rule,
-            });
-            last_valid = i;
-        }
-        let res = if steps.is_empty() {
+        let (mut final_r, mut steps) = if best_rec == init_rec {
             (region.clone(), Vec::new())
         } else {
-            let final_rec = flat[last_valid].get_recexpr();
-            let final_r = recexpr_to_region_json(&final_rec, &store)
-                .unwrap_or_else(|| region.clone());
-            (final_r, steps)
+            let mut expl = runner.explain_equivalence(&init_rec, &best_rec);
+            let flat = expl.make_flat_explanation();
+            let mut steps = Vec::new();
+            let mut last_valid = 0usize;
+            for (i, ft) in flat.iter().enumerate().skip(1) {
+                let mut rp = Vec::new();
+                let Some((r_path, raw_rule, is_back)) = find_region_flat_rewrite(ft, &mut rp) else {
+                    break;
+                };
+                let Some(rule) = normalize_tier2_rule(&raw_rule, is_back) else {
+                    break;
+                };
+                steps.push(LeanRewriteStep::Tier2 {
+                    fn_idx,
+                    r_path,
+                    rule,
+                });
+                last_valid = i;
+            }
+            if steps.is_empty() {
+                (region.clone(), Vec::new())
+            } else {
+                let final_rec = flat[last_valid].get_recexpr();
+                let final_r = recexpr_to_region_json(&final_rec, &store)
+                    .unwrap_or_else(|| region.clone());
+                (final_r, steps)
+            }
         };
+        if enable_unrolled_flag_elim {
+            let mut rp = Vec::new();
+            final_r = apply_unrolled_flag_elim_pass(&final_r, fn_idx, &mut rp, &mut steps);
+        }
+        let res = (final_r, steps);
         expl_cache.insert(key, res.clone());
         out.push(res);
     }
@@ -2337,6 +2729,9 @@ pub fn extract_top_k_candidates_for_target(
     let profiles = diverse_cost_profiles_for_target(target, top_k);
     let tier1_rules = build_tier1_rewrites(catalog);
     let tier2_rules = build_tier2_rewrites(catalog);
+    let enable_unrolled_flag_elim = catalog
+        .tier2_rules()
+        .any(|r| r.name == "unrolled_flag_elim");
 
     let mut stats = SaturationStats {
         profiles_evaluated: profiles.len(),
@@ -2371,7 +2766,14 @@ pub fn extract_top_k_candidates_for_target(
 
     for (fn_idx, f) in prog.fns.iter().enumerate() {
         // Stage A: Tier 2 macro-structural
-        let stage_a = saturate_region_tier2(&f.body, &tier2_rules, &profiles, fn_idx, &mut stats);
+        let stage_a = saturate_region_tier2(
+            &f.body,
+            &tier2_rules,
+            enable_unrolled_flag_elim,
+            &profiles,
+            fn_idx,
+            &mut stats,
+        );
 
         // Standalone Tier 1 directly on original (only when Stage A actually transformed the body,
         // otherwise Stage B below already runs on the unchanged original body).
@@ -2443,6 +2845,7 @@ pub fn extract_top_k_candidates_for_target(
                 let stage_c = saturate_region_tier2(
                     &reg_ab,
                     &tier2_rules,
+                    enable_unrolled_flag_elim,
                     &c_profiles,
                     fn_idx,
                     &mut stats,

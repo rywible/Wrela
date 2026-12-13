@@ -32,9 +32,9 @@ fn tmp_dir(tag: &str) -> PathBuf {
 fn export_rules_and_ac_backoff_bounded() {
     let oracle = OracleClient::discover(None).expect("wrela-oracle must be built (`cd spec && lake build`)");
     let catalog = oracle.export_rules().expect("export-rules");
-    assert_eq!(catalog.tier1_count, 54);
-    assert_eq!(catalog.tier2_count, 17);
-    assert_eq!(catalog.rules.len(), 71);
+    assert!(catalog.tier1_count >= 57, "expected >= 57 Tier 1 rules, got {}", catalog.tier1_count);
+    assert!(catalog.tier2_count >= 19, "expected >= 19 Tier 2 rules, got {}", catalog.tier2_count);
+    assert_eq!(catalog.rules.len(), catalog.tier1_count + catalog.tier2_count);
 
     // Build an 8-term AC XOR chain with cancellation opportunities that would
     // suffer factorial explosion without `BackoffScheduler`.

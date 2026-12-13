@@ -260,16 +260,28 @@ def desugarStmt (retTy : Ty) (scope : Scope) : SurfStmt → Option CoreStmt
   | .block ss => (desugarStmtList retTy scope ss).map seqOfList
   | .decl name ty none => some (.assign name (.lit ty 0))
   | .decl name ty (some e) =>
-      (desugarExpr scope e).map (fun e' =>
-        if typeOfExpr scope e' == some ty then .assign name e'
-        else .assign name (.castE ty e'))
+      match desugarExpr scope e with
+      | some e' =>
+          if typeOfExpr scope e' == some ty then some (.assign name e')
+          else some (.assign name (.castE ty e'))
+      | none =>
+          match e with
+          | .call fn args =>
+              (desugarExprList scope args).map (fun args' => .callStmt fn args' name)
+          | _ => none
   | .assign name e =>
-      (desugarExpr scope e).map (fun e' =>
-        match scopeTy scope name with
-        | some ty =>
-            if typeOfExpr scope e' == some ty then .assign name e'
-            else .assign name (.castE ty e')
-        | none => .assign name e')
+      match desugarExpr scope e with
+      | some e' =>
+          match scopeTy scope name with
+          | some ty =>
+              if typeOfExpr scope e' == some ty then some (.assign name e')
+              else some (.assign name (.castE ty e'))
+          | none => some (.assign name e')
+      | none =>
+          match e with
+          | .call fn args =>
+              (desugarExprList scope args).map (fun args' => .callStmt fn args' name)
+          | _ => none
   | .store segname idx e =>
       (segmentOfName segname).bind (fun seg =>
         (typeOfSurf scope e).bind (fun ty =>
