@@ -882,8 +882,9 @@ def runWorkerSeeds (execPath : String) (seedStart count : Nat) : IO WorkerResult
               executed := executed + 1
               if isRandom then
                 randomExec := randomExec + 1
-                let h := (stateHashBytes src).toNat.toUInt64
-                distinctHashes := insertDistinctBounded distinctHashes h
+                -- Hash canonical (seed=0) rendering of the generated AST so formatting variation cannot spoof distinctness.
+                let canonHash := (stateHashBytes (srcBytes (render (genRandomRenderableProg seed) 0))).toNat.toUInt64
+                distinctHashes := insertDistinctBounded distinctHashes canonHash
             else
               skipped := skipped + 1
             gMask := gMask ||| gc
