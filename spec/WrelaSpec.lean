@@ -25,5 +25,6 @@ import WrelaSpec.CompileProd
 import WrelaSpec.Schedules
 import WrelaSpec.FrontierAlgebra
 import WrelaSpec.FrontierOctonionTans
+import WrelaSpec.FrontierGeometry
 import WrelaSpec.AntiVacuity
 import WrelaSpec.Cli

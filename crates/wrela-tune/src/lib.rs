@@ -17,6 +17,7 @@ pub mod bench;
 pub mod cost;
 pub mod egraph;
 pub mod frontier_alg;
+pub mod frontier_geom;
 pub mod frontier_octonion;
 pub mod oracle;
 pub mod rvsdg;
