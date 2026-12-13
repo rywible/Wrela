@@ -30,11 +30,11 @@ pub fn morton_lca_depth(a: CellCoord, b: CellCoord) -> u32 {
     (msb / 3) + 1
 }
 
-/// Chebyshev (`L_∞`) distance matching Lean `WrelaSpec.chebyshevDist`.
+/// Chebyshev (`L_∞`) distance over 10-bit coordinates matching Lean `WrelaSpec.chebyshevDist`.
 pub fn chebyshev_dist(a: CellCoord, b: CellCoord) -> u32 {
-    let dx = a.0.abs_diff(b.0);
-    let dy = a.1.abs_diff(b.1);
-    let dz = a.2.abs_diff(b.2);
+    let dx = (a.0 & 0x3ff).abs_diff(b.0 & 0x3ff);
+    let dy = (a.1 & 0x3ff).abs_diff(b.1 & 0x3ff);
+    let dz = (a.2 & 0x3ff).abs_diff(b.2 & 0x3ff);
     dx.max(dy).max(dz)
 }
 
@@ -80,21 +80,36 @@ pub struct AsyncSchedule {
     pub safe_horizon: u32,
     pub active_clusters: Vec<LightConeCluster>,
     pub skipped_sleeping_cells: Vec<CellCoord>,
+    /// Sleeping cells within `<= r_step * safe_horizon` of an active cluster (cannot be skipped).
+    pub boundary_sleeping_cells: Vec<CellCoord>,
     pub pairwise_certs: Vec<LightConeCert>,
 }
 
 impl AsyncSchedule {
-    /// Verify every pairwise active-cluster certificate AND sleeping-region causal separation.
+    /// Verify every pairwise active-cluster certificate (complete coverage of all pairs!)
+    /// AND sleeping-region causal separation.
     pub fn verify(&self) -> bool {
         if self.safe_horizon == 0 {
             return self.pairwise_certs.is_empty();
         }
-        for cert in &self.pairwise_certs {
-            if cert.r_step != self.r_step || cert.horizon != self.safe_horizon {
-                return false;
-            }
-            if !check_lightcone_cert(cert) {
-                return false;
+        let n = self.active_clusters.len();
+        let expected_pairs = n * n.saturating_sub(1) / 2;
+        if self.pairwise_certs.len() != expected_pairs {
+            return false;
+        }
+        let mut idx = 0usize;
+        for i in 0..n {
+            for j in (i + 1)..n {
+                let cert = &self.pairwise_certs[idx];
+                if cert.r_step != self.r_step
+                    || cert.horizon != self.safe_horizon
+                    || cert.cells_a != self.active_clusters[i].cells
+                    || cert.cells_b != self.active_clusters[j].cells
+                    || !check_lightcone_cert(cert)
+                {
+                    return false;
+                }
+                idx += 1;
             }
         }
         // Check O(1) sleeping region separation: dist(R, Active) > r_step * k
@@ -127,6 +142,7 @@ pub fn build_lightcone_schedule(
             safe_horizon: horizon_cap,
             active_clusters: Vec::new(),
             skipped_sleeping_cells: sleeping_cells.to_vec(),
+            boundary_sleeping_cells: Vec::new(),
             pairwise_certs: Vec::new(),
         };
     }
@@ -186,6 +202,7 @@ pub fn build_lightcone_schedule(
 
     // 3. Partition sleeping cells into provably O(1)-skippable (`dist > r_step * k`) vs boundary.
     let mut skippable = Vec::new();
+    let mut boundary_sleeping = Vec::new();
     let sleep_thresh = (r_step as u64) * (safe_k as u64);
     for &s in sleeping_cells {
         let mut min_d = u32::MAX;
@@ -196,6 +213,8 @@ pub fn build_lightcone_schedule(
         }
         if (min_d as u64) > sleep_thresh {
             skippable.push(s);
+        } else {
+            boundary_sleeping.push(s);
         }
     }
 
@@ -219,6 +238,7 @@ pub fn build_lightcone_schedule(
         safe_horizon: safe_k,
         active_clusters: clusters,
         skipped_sleeping_cells: skippable,
+        boundary_sleeping_cells: boundary_sleeping,
         pairwise_certs: certs,
     }
 }

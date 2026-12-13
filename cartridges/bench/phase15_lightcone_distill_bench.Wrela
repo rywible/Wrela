@@ -267,21 +267,122 @@
     return acc;
 }
 
-// Combined production entry combining both Phase 15 certified kernels.
+// Reference stepped SDF collision march for 16 particles inside 1-Lipschitz wall SDF `100 - pos`.
+@step fn ballistic_march_ref() -> i32 {
+    let i: i32 = 0;
+    let acc: i32 = 0;
+    let pos: i32 = 0;
+    let vel: i32 = 0;
+    let steps: i32 = 0;
+    let dir: i32 = 0;
+    let s: i32 = 0;
+    let cur: i32 = 0;
+    let off: i32 = 0;
+    while (i < 16) {
+        off = i * 4;
+        pos = (input[off] & 31) + 10;
+        vel = ((input[off] >> 5) & 31) - 12;
+        if ((i & 7) == 7) {
+            pos = 88;
+            vel = 20;
+        }
+        dir = 0;
+        steps = vel;
+        if (vel > 0) {
+            dir = 1;
+        }
+        if (vel < 0) {
+            dir = 0 - 1;
+            steps = 0 - vel;
+        }
+        cur = pos;
+        s = 0;
+        while (s < steps) {
+            if ((100 - cur) <= 2) {
+                s = steps;
+            } else {
+                cur = cur + dir;
+                s = s + 1;
+            }
+        }
+        state[320 + off] = cur;
+        acc = (acc * 3) ^ cur;
+        i = i + 1;
+    }
+    output[16] = acc;
+    return acc;
+}
+
+// Certified `DefectM 0` Ballistic Collision-Skip:
+// Syndrome: `cached_sdf_dist > |vel| + margin` (`100 - pos > steps + 2`).
+// When `delta == 0`, leaps in O(1) directly to `pos + vel` with zero SDF queries;
+// otherwise falls back to exact stepped march!
+@step fn ballistic_skip_fast() -> i32 {
+    let i: i32 = 0;
+    let acc: i32 = 0;
+    let pos: i32 = 0;
+    let vel: i32 = 0;
+    let steps: i32 = 0;
+    let dir: i32 = 0;
+    let s: i32 = 0;
+    let cur: i32 = 0;
+    let off: i32 = 0;
+    while (i < 16) {
+        off = i * 4;
+        pos = (input[off] & 31) + 10;
+        vel = ((input[off] >> 5) & 31) - 12;
+        if ((i & 7) == 7) {
+            pos = 88;
+            vel = 20;
+        }
+        steps = vel;
+        if (vel < 0) {
+            steps = 0 - vel;
+        }
+        if ((100 - pos) > (steps + 2)) {
+            // DefectM 0 fast path: O(1) ballistic leap!
+            cur = pos + vel;
+        } else {
+            dir = 0;
+            if (vel > 0) { dir = 1; }
+            if (vel < 0) { dir = 0 - 1; }
+            cur = pos;
+            s = 0;
+            while (s < steps) {
+                if ((100 - cur) <= 2) {
+                    s = steps;
+                } else {
+                    cur = cur + dir;
+                    s = s + 1;
+                }
+            }
+        }
+        state[320 + off] = cur;
+        acc = (acc * 3) ^ cur;
+        i = i + 1;
+    }
+    output[16] = acc;
+    return acc;
+}
+
+// Combined production entry combining Phase 15 certified LightCone + Distill + Ballistic DefectM.
 @step fn phase15_lightcone_distill_step() -> i32 {
     let in_touch: i32 = input[0];
     let hw: i32 = 0;
     let ht: i32 = 0;
+    let hb: i32 = 0;
     hw = world_lightcone_async();
     ht = tropical_distilled_step();
-    let combined: i32 = (hw ^ ht ^ (in_touch & 0)) & 1073741823;
+    hb = ballistic_skip_fast();
+    let combined: i32 = (hw ^ ht ^ hb ^ (in_touch & 0)) & 1073741823;
     state[288] = combined;
     output[8] = combined;
     return combined;
 }
 
-// DST property test: asserts bit-exact parity of ALL 64 rooms (async vs lockstep)
-// AND ALL 8 tropical query outputs (distilled vs full 64-primitive) on every seed!
+// DST property test: asserts bit-exact parity of ALL 64 rooms (async vs lockstep),
+// ALL 8 tropical query outputs (distilled vs full 64-primitive),
+// AND ALL 16 ballistic particle trajectories (DefectM ballistic skip vs exact march)!
 @step fn test_phase15_dst() -> i32 {
     let in_touch: i32 = input[0];
     scratch[0] = in_touch & 0;
@@ -313,6 +414,13 @@
     let t_dist: i32 = 0;
     t_dist = tropical_distilled_step();
 
+    let b_ref: i32 = 0;
+    b_ref = ballistic_march_ref();
+    let b0_ref: i32 = state[320];
+    let b7_ref: i32 = state[348];
+    let b_fast: i32 = 0;
+    b_fast = ballistic_skip_fast();
+
     let fail_code: i32 = 0;
     if (h_ref != h_async) { fail_code = 1; }
     if (s0_ref != state[0]) { fail_code = 2; }
@@ -321,10 +429,13 @@
     if (t_ref != t_dist) { fail_code = 5; }
     if (t0_ref != state[256]) { fail_code = 6; }
     if (t7_ref != state[284]) { fail_code = 7; }
+    if (b_ref != b_fast) { fail_code = 8; }
+    if (b0_ref != state[320]) { fail_code = 9; }
+    if (b7_ref != state[348]) { fail_code = 10; }
     state[292] = fail_code;
     output[0] = fail_code;
     output[4] = h_async;
     output[8] = t_dist;
-    output[12] = 0;
+    output[12] = b_fast;
     return fail_code;
 }

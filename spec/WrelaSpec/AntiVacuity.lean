@@ -3273,4 +3273,93 @@ theorem phase15_anti_vacuity_witnesses :
     verifyDistillCert phase15OrigNet phase15GoodKernel phase15BadBoxDomCert = false := by
   decide
 
+/-! ## Phase 15 Part 0 (`DefectCore`) + Speculative Physics Anti-Vacuity Witnesses -/
+
+/-- Concrete 1-Lipschitz wall SDF at `x = 100`: `sdf(p) = 100 - p`. -/
+def phase15WallSdf (p : Int) : Int := 100 - p
+
+/-- Concrete 2-stage exact `LevinCascade` for `x ↦ x * x` over `[-8, 8]`:
+    - Stage 0 (ultra-fast): handles `x ∈ {0, 1}` via identity `x`,
+    - Stage 1 (medium-fast): handles `|x| ≤ 4` via lookup / shift,
+    - Fallback (`exact`): computes `x * x`. -/
+def phase15GoodCascade : LevinCascade Int Int 0 :=
+  { stages :=
+      [ { fast := fun x => x
+          delta := fun x => if x == 0 || x == 1 then 0#32 else 1#32
+          fuelEst := 2 },
+        { fast := fun x => x * x
+          delta := fun x => if (-4 ≤ x ∧ x ≤ 4) then 0#32 else 2#32
+          fuelEst := 5 } ]
+    exact := fun x => x * x
+    exactFuelEst := 20
+    dist := discreteDist }
+
+/-- Negative mutant: leaky Stage 0 claims `x = 2` is safe (`delta 2 = 0#32`) while
+    returning `fast 2 = 2 ≠ exact 2 = 4`! MUST be rejected by `checkLevinCascadeFinite`. -/
+def phase15LeakyCascade : LevinCascade Int Int 0 :=
+  { phase15GoodCascade with
+    stages :=
+      [ { fast := fun x => x
+          delta := fun x => if x == 0 || x == 1 || x == 2 then 0#32 else 1#32
+          fuelEst := 2 } ] }
+
+def phase15CascadeDom : List Int := [-6, -4, -1, 0, 1, 2, 4, 6]
+
+/-- 4-lane parallel warp of `narrowFluxDefect` for testing `warpBallot`. -/
+def phase15FluxWarpLanes : Fin 4 → DefectM FluxPair (Int × Int) 0 := fun _ => narrowFluxDefect
+
+def phase15SafeWarpInputs : Fin 4 → FluxPair := fun i =>
+  { u := 10 + (i.val : Int), v := 20, df := 5 }
+
+def phase15OverflowWarpInputs : Fin 4 → FluxPair := fun i =>
+  if i.val == 2 then { u := 120, v := 120, df := -20 } else { u := 10, v := 20, df := 5 }
+
+/-- Safe ballistic leap (`pos = 10, vel = 20, sdf = 90 > 20 + 2 = 22`) vs
+    colliding trajectory (`pos = 85, vel = 20, sdf = 15 ≤ 22`). -/
+def phase15SafeBallistic : BallisticState :=
+  { pos := 10, vel := 20, cachedSdfDist := 90, margin := 2 }
+
+def phase15CollideBallistic : BallisticState :=
+  { pos := 85, vel := 20, cachedSdfDist := 15, margin := 2 }
+
+/-- Concrete sleeping-region witness for `sleeping_region_o1_skip`:
+    Active room `{0, 1}`, sleeping room `R = {6}` (`dist(6, {0,1}) = 5 > 1 * 2 = 2`). -/
+def phase15SleepCoords : List CellCoord :=
+  [phase15Cell 0, phase15Cell 1, phase15Cell 6]
+
+/-- **Phase 15 Part 0 & Speculative Physics Anti-Vacuity Witnesses**:
+    1. Valid 2-stage `LevinCascade` passes `checkLevinCascadeFinite = true` and agrees with `exact`;
+       leaky cascade stage (`delta 2 = 0` with `fast 2 ≠ exact 2`) is rejected (`= false`)!
+    2. `defectWarpPar` returns `warpBallot = 0#32` on 4 safe flux lanes and non-zero ballot
+       when lane 2 overflows `i8`.
+    3. `ballisticSkipDefect` sets `delta = 0#32` on safe leap (`fast = exact = 30`), and
+       sets `delta ≠ 0#32` on colliding leap where `fast = 105 ≠ exact = 98`!
+    4. `narrowFluxDefect` sets `delta = 0#32` on safe flux (`fast = exact`, exact conservation)
+       and `delta ≠ 0#32` on overflow flux where `fast` loses conservation while `run` recovers exact!
+    5. Concrete `sleeping_region_o1_skip` witness confirms `regionAdvance Active` matches
+       `lockstepAdvance` and `worldStateHash` while skipping sleeping room `R = {6}` in O(1)! -/
+theorem phase15_defect_anti_vacuity_witnesses :
+    checkLevinCascadeFinite phase15GoodCascade phase15CascadeDom = true ∧
+    checkLevinCascadeFinite phase15LeakyCascade phase15CascadeDom = false ∧
+    evalLevinCascade phase15GoodCascade 6 = 36 ∧
+    warpBallot phase15FluxWarpLanes phase15SafeWarpInputs = 0#32 ∧
+    warpBallot phase15FluxWarpLanes phase15OverflowWarpInputs ≠ 0#32 ∧
+    (ballisticSkipDefect phase15WallSdf).delta phase15SafeBallistic = 0#32 ∧
+    (ballisticSkipDefect phase15WallSdf).fast phase15SafeBallistic =
+      (ballisticSkipDefect phase15WallSdf).exact phase15SafeBallistic ∧
+    (ballisticSkipDefect phase15WallSdf).delta phase15CollideBallistic ≠ 0#32 ∧
+    (ballisticSkipDefect phase15WallSdf).fast phase15CollideBallistic ≠
+      (ballisticSkipDefect phase15WallSdf).exact phase15CollideBallistic ∧
+    narrowFluxDefect.delta { u := 50, v := 40, df := 15 } = 0#32 ∧
+    narrowFluxDefect.fast { u := 50, v := 40, df := 15 } = (35, 55) ∧
+    narrowFluxDefect.delta { u := 120, v := 120, df := -20 } ≠ 0#32 ∧
+    narrowFluxDefect.fast { u := 120, v := 120, df := -20 } ≠
+      narrowFluxDefect.exact { u := 120, v := 120, df := -20 } ∧
+    narrowFluxDefect.run { u := 120, v := 120, df := -20 } = (140, 100) ∧
+    worldStateHash phase15SleepCoords
+      (regionAdvance (memCellList [phase15Cell 0, phase15Cell 1]) phase15WaveStep phase15InitWorld 2) =
+    worldStateHash phase15SleepCoords
+      (lockstepAdvance phase15WaveStep phase15InitWorld 2) := by
+  decide
+
 end WrelaSpec

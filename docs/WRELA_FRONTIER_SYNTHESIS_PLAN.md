@@ -22,6 +22,9 @@ The toolchain enforces five non-negotiable engineering boundaries across all nin
 |---|---|
 | `MemoryLayout` | Explicit 6-segment byte-offset and byte-capacity descriptor for one `.Wrela` cartridge. |
 | `SpecSyndrome` | Pure integer bitmask guard `S(x)` that validates a speculative fast-path kernel. |
+| `DefectM` | Metric defect-graded morphism `(fast, delta, exact, proof)` certifying `delta x = 0 -> dist(fast x, exact x) <= eps`. |
+| `CliffordLane16` | Unified 16-lane integer geometric-product ALU parameterized by metric signature (`Pga16`, `Spinor8`, `E8`, `Leech24`). |
+| `HoloTree` | Unified 64-byte-header Morton-MERA-Sheaf tree storing generative laws, bounds, defect masks, and cold slab pointers. |
 | `LightConeBound` | Conservative `fix16` upper bound on spatial influence per simulation tick. |
 | `DistillCert` | Combined demanded-bits, Farkas LP, Weyl, Re-Pair DAG, and tANS equivalence certificate. |
 | `Golay24` | Extended binary `[24, 12, 8]` self-dual Golay linear code over `F_2`. |
@@ -47,7 +50,7 @@ Add new Lean modules to `spec/WrelaSpec/` and new Rust crates to `Cargo.toml`. M
 |---|---|---|---|
 | 13 | `MemoryLayout.lean` (update `Memory.lean`, `CompileDevCore.lean`, `CompileProd.lean`, `Schedules.lean`) | `crates/wrela-host`, `crates/wrela-tune` | `e8_snap_bench.Wrela`, `sparse_dot_bench.Wrela`, `sdf_march_bench.Wrela`, `tier_l_bench.Wrela` |
 | 14 | `SpeculativeSuperopt.lean` | `crates/wrela-tune/src/speculative.rs` | `phase14_speculative_bench.Wrela` |
-| 15 | `LightCone.lean`, `ExactDistill.lean` | `crates/wrela-tune/src/lightcone.rs`, `distill.rs` | `phase15_lightcone_distill_bench.Wrela` |
+| 15 | `DefectCore.lean`, `LightCone.lean`, `ExactDistill.lean` | `crates/wrela-tune/src/defect_cascade.rs`, `lightcone.rs`, `distill.rs` | `phase15_lightcone_distill_bench.Wrela` |
 | 16 | `VerifiedNet.lean` | `crates/wrela-tune/src/net_cert.rs` | `phase16_verified_net_bench.Wrela` |
 | 17 | `LeechClifford.lean` | `crates/wrela-tune/src/leech_pga.rs` | `phase17_leech_pga_bench.Wrela` |
 | 18 | `SheafMera.lean` | `crates/wrela-tune/src/sheaf_mera.rs` | `phase18_sheaf_mera_bench.Wrela` |
@@ -148,13 +151,24 @@ If Lean verifies `forall x, S(x) = 0 -> Fast(x) = Exact(x)`, then the composite 
 
 ---
 
-## 6. Phase 15: Relativistic Light-Cone Async Simulation and Exact Zero-Loss Distillation
+## 6. Phase 15: Unified `DefectM` Core, Relativistic Light-Cone Async Simulation, and Exact Zero-Loss Distillation
 
 ### 6.1 Objective
 
-Phase 15 combines two cross-module syntheses built from Phases 8, 9, 10, 11, and 12. First, it proves that causally separated Morton regions can advance asynchronously without changing global `stateHash`. Second, it proves bit-exact equivalence between a large tropical/ReLU/SDF graph and a compressed DAG-Weyl-tANS kernel.
+Phase 15 establishes `DefectCore.lean` as the single unifying abstraction for all later phases. It generalizes Phase 14's syndrome guard into composable multi-stage Levin cascades and parallel warp ballots. It then instantiates `DefectM` for relativistic Light-Cone physics, ballistic skips, and exact tropical distillation.
 
-### 6.2 Part A: Discrete Spacetime Light-Cone Theorem (`spec/WrelaSpec/LightCone.lean`)
+### 6.2 Part 0: Metric Defect-Graded Core (`spec/WrelaSpec/DefectCore.lean`)
+
+1. Define `structure DefectM (X Y : Type) (eps : Nat)` holding `fast`, `delta : X -> BitVec 32`, `exact`, and distance metric `dist`.
+2. Define `DefectM.sound` requiring `forall x, delta x = 0 -> dist (fast x) (exact x) <= eps`.
+3. Define sequential composition `defectSeq` combining `f` and `g` with `delta x = f.delta x ||| g.delta (f.fast x)`.
+4. Prove `defectSeq_sound`: if `f` and `g` satisfy `DefectM.sound` (with `eps = 0` or Lipschitz bound), `defectSeq f g` satisfies `DefectM.sound`.
+5. Define `LevinCascade` chaining `k` fuel-graded `DefectM` stages (`p1/S1 -> p2/S2 -> exact`) and prove `levinCascade_sound`.
+6. Define parallel lane composition `defectWarpPar` using lane-OR ballot `warpBallot = reduce (|||) deltas`.
+7. Prove `defectWarpPar_sound`: when `warpBallot = 0`, every lane's fast path satisfies its `DefectM` bound with zero branch divergence.
+8. Wrap Phase 14's `SpeculativeRule` as a `DefectM 0` instance so all earlier proofs reuse `DefectCore`.
+
+### 6.3 Part A: Discrete Spacetime Light-Cone and Speculative Physics (`spec/WrelaSpec/LightCone.lean`)
 
 1. Define `CellCoord := (BitVec 10 × BitVec 10 × BitVec 10)` and reuse the 3D Morton bijection and ultrametric LCA depth `mortonLcaDepth` from `FrontierGeometry.lean`.
 2. Define a discrete locality radius `r_step : Nat` bounding the maximum Chebyshev cell distance any single tick can read or write.
@@ -162,8 +176,10 @@ Phase 15 combines two cross-module syntheses built from Phases 8, 9, 10, 11, and
 4. Define `asyncAdvance (world : WorldState) (A B : CellSet) (k : Nat)` that ticks `A` locally `k` times, then ticks `B` locally `k` times.
 5. Prove `light_cone_commutes`: if `dist(A, B) > 2 * r_step * k`, then `asyncAdvance world A B k` produces the exact same `WorldState` and `stateHash` as `k` global lockstep ticks.
 6. Prove `sleeping_region_o1_skip`. If `R` has zero gradient and `dist(R, Active) > r_step * k`, skipping `R` preserves `stateHash`.
+7. Instantiate `DefectM 0` for speculative physics cascades: ballistic collision-skip (`cached_sdf_dist > |vel| + margin`), narrow `i8x16` speculative `flux`, and multi-tick strides.
+8. Prove `ballistic_skip_sound` and `narrow_flux_defect_sound` showing bit-exact parity with exact collision and wide `flux` steps.
 
-### 6.3 Part B: Exact Zero-Loss Distillation (`spec/WrelaSpec/ExactDistill.lean`)
+### 6.4 Part B: Exact Zero-Loss Distillation (`spec/WrelaSpec/ExactDistill.lean`)
 
 1. Define `TropicalNet` representing layered integer piecewise-linear (`min`, `max`, `add`, affine dot) graphs and 3D CSG SDF trees.
 2. Define `DistillPipelineCert` chaining four verified sub-certificates:
@@ -174,16 +190,17 @@ Phase 15 combines two cross-module syntheses built from Phases 8, 9, 10, 11, and
 3. Implement `verifyDistillCert (orig : TropicalNet) (comp : CompressedKernel) (cert : DistillPipelineCert) : Bool`.
 4. Prove `verifyDistillCert_sound`: if `verifyDistillCert orig comp cert = true`, then `forall x in Domain, evalCompressed comp x = evalTropicalNet orig x`.
 
-### 6.4 Rust Solvers (`crates/wrela-tune/src/lightcone.rs`, `distill.rs`)
+### 6.5 Rust Solvers (`crates/wrela-tune/src/defect_cascade.rs`, `lightcone.rs`, `distill.rs`)
 
-1. Implement `build_lightcone_schedule` in Rust. Cluster active Morton cells by `clz(m1 ^ m2)`. Compute safe horizon `k`, and emit certified async tick schedules.
-2. Implement `distill_exact` in Rust. Run interval tightening, Farkas LP pruning, Weyl folding, Re-Pair compression, and tANS encoding. Emit one `DistillPipelineCert`.
-3. Create `cartridges/bench/phase15_lightcone_distill_bench.Wrela`. Test a 64-room sparse world (2 active rooms) and a 64-primitive CSG plus 3-layer ReLU tree.
+1. Implement `synth_levin_cascade` in `defect_cascade.rs`. Order candidate fast paths by expected fuel `fuel(p_i) + miss_rate * fuel(next)` and emit `LevinCascade` certificates.
+2. Implement `build_lightcone_schedule` in Rust. Cluster active Morton cells by `clz(m1 ^ m2)`, emit ballistic skips and safe horizon `k`, and output certified async schedules.
+3. Implement `distill_exact` in Rust. Run interval tightening, Farkas LP pruning, Weyl folding, Re-Pair compression, and tANS encoding. Emit one `DistillPipelineCert`.
+4. Create `cartridges/bench/phase15_lightcone_distill_bench.Wrela`. Test a 64-room sparse world (2 active rooms), ballistic particle leaps, and a 64-primitive CSG plus 3-layer ReLU tree.
 
-### 6.5 Exit Gate
+### 6.6 Exit Gate
 
-- `light_cone_commutes`, `sleeping_region_o1_skip`, and `verifyDistillCert_sound` pass `./check-axioms.sh`.
-- Negative witnesses confirm Lean rejects an invalid horizon `k` violating the light cone and rejects a Farkas certificate with a negative weight.
+- `defectSeq_sound`, `levinCascade_sound`, `defectWarpPar_sound`, `light_cone_commutes`, `ballistic_skip_sound`, and `verifyDistillCert_sound` pass `./check-axioms.sh`.
+- Negative witnesses confirm Lean rejects a leaky cascade stage, an invalid light-cone horizon `k`, and a negative Farkas weight.
 - `phase15_lightcone_distill_bench.Wrela` achieves `>= 8.0x` fuel speedup on the sparse multi-room world and `>= 3.0x` fuel speedup on the distilled tropical net with bit-exact `stateHash`.
 
 ---
@@ -202,7 +219,8 @@ Phase 16 fuses integral octonions (`FrontierOctonionTans.lean`), Ramanujan `LDL^
 4. Prove `reversible_credit_o1_memory`. Show backward activation recovery matches forward activations bit-for-bit in `O(1)` buffer space.
 5. Define `RobustnessCert` combining an E8 dual-coset cliff margin `m = |d0 - d1|` with an SOS/Affine Lipschitz upper bound `K_lip`.
 6. Prove `e8_certified_robust_radius`: for any perturbation `delta` with `||delta||_2 * K_lip < m / 2`, the perturbed input snaps to the exact same E8 codeword.
-7. Prove `hdc_ramanujan_crosstalk_bound`. Combine Hamming `[8,4,4]` distance 4 with spectral gap `lambda_2 <= 2 * sqrt(d - 1)` to bound crosstalk for `M` items.
+7. Export `robustnessToDefectM` lifting `RobustnessCert` into a `DefectM eps` margin (`eps < m / (2 * K_lip)`) for bounded-error speculation.
+8. Prove `hdc_ramanujan_crosstalk_bound`. Combine Hamming `[8,4,4]` distance 4 with spectral gap `lambda_2 <= 2 * sqrt(d - 1)` to bound crosstalk for `M` items.
 
 ### 7.3 Rust Certificate Builder and Benchmark
 
@@ -240,19 +258,19 @@ Phase 17 lifts `.Wrela` lattice geometry from 8D (`E8`) to 24D (`Leech24`). It a
 4. Define `inLeech24 (x : Vector Int 24) : Prop` using the exact `mod 4` and `mod 8` Conway–Sloane conditions above.
 5. Prove `leech24_min_norm_32`: every nonzero `x` in `Leech24` has squared norm `>= 32`. Witness Type 1, Type 2, and Type 3 norm-32 vectors.
 6. Implement `turynDecodeLeech24` over three 8D integer blocks and prove `turynDecodeLeech24_valid`: every output satisfies `inLeech24` with zero intermediate overflow.
-7. Define `pgaMul16` over `BitVec 128` (`16 x i8` or `2 x v128` `fix16`) using the 4-bit XOR + `swapParity` Cayley table.
-8. Prove `pga16_assoc`, `pga16_e0_nilpotent`, and `pga16_motor_preserves_distance` for unit rigid motors.
-9. Prove `spinor8_interference_norm_conserved` for discrete `Cl(0,8)` phase superpositions.
+7. Define unified `CliffordLane16` (`cliffordMul16 (sig : MetricSig)`) over `BitVec 128` parameterized by metric signature bitmask.
+8. Instantiate `pgaMul16` (`Cl(3,0,1)`) and `spinor8Mul` (`Cl(0,8)`) as specializations of `cliffordMul16`, and wrap `Golay24` parity checks as `DefectM 0`.
+9. Prove `pga16_assoc`, `pga16_e0_nilpotent`, `pga16_motor_preserves_distance`, and `spinor8_interference_norm_conserved` on the shared `CliffordLane16` core.
 
 ### 8.4 Rust Optimizer and Benchmark (`crates/wrela-tune/src/leech_pga.rs`)
 
-1. Run Boyar–Peralta SLP minimization on the `Pga16` geometric product and `Golay24` syndrome matrix to minimize `v128` XOR/add/swizzle instructions.
+1. Run Boyar–Peralta SLP minimization on `CliffordLane16` and `Golay24` syndrome matrices to minimize `v128` XOR, add, and swizzle instructions.
 2. Create `cartridges/bench/phase17_leech_pga_bench.Wrela` running 24D `Leech24` vector quantization, 3-error `Golay24` correction across 3 modalities, and `Pga16` rigid-body ray transforms.
 
 ### 8.5 Exit Gate
 
 - `golay24_min_distance_8`, `golay24_corrects_3_errors`, `leech24_min_norm_32`, `turynDecodeLeech24_valid`, and `pga16_assoc` pass `./check-axioms.sh`.
-- `phase17_leech_pga_bench.Wrela` passes 10,000 DST seeds, achieves `>= 15%` lower quantization MSE than 3 independent E8 snaps at matched bitrate, and achieves `>= 2.0x` fuel speedup under `--strict-prod`.
+- `phase17_leech_pga_bench.Wrela` passes 10,000 DST seeds and cuts quantization MSE `>= 15%` below 3 independent E8 snaps. It also achieves `>= 2.0x` fuel speedup under `--strict-prod`.
 
 ---
 
@@ -275,9 +293,10 @@ Phase 18 adds two topological and holographic algorithms. Cellular sheaf cohomol
 3. Define `H1ObstructionCert` containing a left-kernel vector `w` satisfying `w^T * delta0 = 0` and `w^T * c != 0` over `F_2`.
 4. Prove `h1_obstruction_cert_sound`: if `verifyH1Cert sh c w = true`, then no global section `s` satisfies `coboundary0 sh s = c`.
 5. Prove `morse_collapse_preserves_consistency`: collapsing an acyclic invertible edge matching preserves solvability of `coboundary0 sh s = c`.
-6. Define `MeraLayer` and `evalMeraFull` (contracting all nodes) versus `evalMeraCausalCone` (contracting only the `O(log N)` ancestor cone of leaf `idx`).
-7. Prove `mera_causal_cone_exact`: when every disentangler satisfies `disentanglerIsometric U`, `evalMeraCausalCone tree idx = evalMeraFull tree idx`.
-8. Prove `mera_gauge_invariant`: conjugating adjacent layers by any `W(E8)`/octonion isometry `G` and `G^-1` leaves all leaf observables bit-identical.
+6. Define `HoloNode` (64-byte header: `formulaId`, `envelope`, `defectMask`, `clockEpoch`, `residualPtr`) unifying Morton SDF, Sheaf, and MERA nodes into `HoloTree`.
+7. Define `evalHoloFull` (contracting all nodes) versus `evalHoloCausalCone` (contracting only the `O(log N)` ancestor cone of leaf `idx` and skipping `defectMask = 0` subtrees).
+8. Prove `mera_causal_cone_exact`: when every disentangler satisfies `disentanglerIsometric U`, `evalHoloCausalCone tree idx = evalHoloFull tree idx`.
+9. Prove `holo_defect_skip_sound` (as a `DefectM 0` instance) and `mera_gauge_invariant` under `W(E8)`/octonion gauge conjugation.
 
 ### 9.4 Rust Solvers and Benchmark (`crates/wrela-tune/src/sheaf_mera.rs`)
 
@@ -315,8 +334,8 @@ Phase 19 enables exact backward time-travel even for irreversible, dissipative, 
 4. Prove `landauer_rewind_exact`: for any terminating execution `(mem', tape', v) = evalStepLogged prog mem []`, `evalStepUncompute prog mem' tape' = some mem` and `stateHash (uncompute ...) = stateHash mem`.
 5. Prove `bijective_stmt_zero_tape`: any pure symplectic shear or XOR-swap step appends `0` bits to `LandauerTape`.
 6. Define `LayerAConstraint` encoding constitutional floor predicates (immutable floor guard call before action commit, `0 mJ` energy balance conservation, and segment bounds).
-7. Define `godelSwitchCheck (cur : CoreProg) (tr : RewriteTrace) (c : LayerAConstraint) : Option CoreProg`.
-8. Prove `godelSwitchCheck_sound`: any accepted self-modification `prog'` satisfies `ProgRefines cur prog'`, `RuntimeProgOk prog'`, and `preservesLayerA prog' c`.
+7. Define `godelSwitchCheck (cur : CoreProg) (tr : RewriteTrace) (c : LayerAConstraint) : Option CoreProg` and DreamCoder sleep combinator promotion `promoteDefectCombinator`.
+8. Prove `godelSwitchCheck_sound` and `promoteDefectCombinator_sound`: any accepted self-modification or promoted combinator satisfies `ProgRefines`, `RuntimeProgOk`, and `preservesLayerA`.
 
 ### 10.4 Rust Runtime and Superoptimizer Integration
 
@@ -353,20 +372,27 @@ Phase 20 adds a formally verified, pure-integer WebGPU backend (`AuditWGSL`) dir
 2. Define `wgslZeroFloatAudit (s : WgslShader) : Bool` rejecting any float type, float literal, or non-audited builtin.
 3. Implement `compileWgsl : CoreProg -> Option WgslShader` and `emitWgslText : WgslShader -> String`.
 4. Define `WorkgroupSchedule := List Nat` representing any permutation of workgroup execution order.
-5. Prove `wgsl_order_independent`. Under `disjointOrCommutative` writes, any two workgroup permutations `pi1, pi2` produce identical final memory and `stateHash`.
-6. Prove `compileWgsl_equiv_wasm`. For any accepted `CoreProg`, `evalWgsl` matches `evalWasm` (`compileDev` and `compileProd`) and `evalStep` on `stateHash`, `output`, and return value.
+5. Lower `DefectM` parallel regions (`defectWarpPar`) into WGSL workgroup/subgroup ballot fast-paths (`subgroupAny` or `var<workgroup> atomicOr` fallback).
+6. Prove `wgsl_order_independent` and `wgsl_defect_ballot_sound`. Any workgroup permutation and ballot fast-path produce identical final memory and `stateHash`.
+7. Prove `compileWgsl_equiv_wasm`. For any accepted `CoreProg`, `evalWgsl` matches `evalWasm` (`compileDev` and `compileProd`) and `evalStep` on `stateHash`, `output`, and return value.
 
-### 11.4 Rust GPU-Resident Host (`crates/wrela-gpu`)
+### 11.4 Rust GPU-Resident Host and Perceptual 4K SDF Pipeline (`crates/wrela-gpu`)
 
 1. Add `crates/wrela-gpu` using `wgpu` (supporting Apple Metal, Vulkan, DX12, and browser WebGPU) and `naga` validation.
 2. Implement `WrelaGpuHost` executing an entire tick or `DeepTime` burst in one GPU command buffer:
    - Upload tiny `input` bytes via `queue.write_buffer`,
-   - Dispatch parallel brain/physics passes and `dispatch_workgroups_indirect` sparse passes,
+   - Dispatch parallel brain/physics passes and `dispatch_workgroups_indirect` sparse passes using `DefectM` ballots,
    - Dispatch `1x1x1` serial bookkeeping pass in the same command buffer,
-   - Render optional 3D SDF output directly into a GPU texture with zero CPU readback, and
+   - Render optional 3D SDF `@observe` output directly into a GPU texture with zero CPU readback, and
    - Copy the 8-byte `stateHash` asynchronously via a double-buffered staging buffer.
-3. Add CLI command `wrela build --target wgsl` and `wrela bench --gpu`.
-4. Create `cartridges/bench/phase20_wgsl_parity_bench.Wrela` testing `tier-l` column steps and 3D SDF ray-marching on both `AuditWasm` and `AuditWGSL`.
+3. Implement the pure-integer perceptual 4K SDF `@observe` pipeline in `crates/wrela-gpu` (never altering `stateHash`):
+   - `HoloTree` 1-primitive cell SDF proxy guarded by cell-margin `DefectM`,
+   - Over-relaxation leaps (`d_old + d_new >= step`) with exact `DefectM 0` fallback,
+   - `8x8` dirty-tile plus edge-aware variable-rate shading,
+   - `Pga16` temporal reprojection, and
+   - A `<= 64 KB` pure-integer `dot4I8Packed` temporal upscaler (`720p/1080p -> 4K`) with zero floats.
+4. Add CLI command `wrela build --target wgsl` and `wrela bench --gpu`.
+5. Create `cartridges/bench/phase20_wgsl_parity_bench.Wrela` testing `tier-l` column steps and speculative 3D SDF ray-marching on both `AuditWasm` and `AuditWGSL`.
 
 ### 11.5 Exit Gate
 
@@ -388,10 +414,11 @@ Phase 21 completes the end-to-end delivery vision. It adds deterministic NVMe/OP
 2. Prove `lazy_decay_equiv_dense`: updating idle neuron state lazily on wake produces the exact same `stateHash` as dense per-tick decay.
 3. Implement `crates/wrela-flash` following Alizadeh et al. (*LLM in a Flash*):
    - Pack cold sparse experts into 64 KB to 256 KB row-column-bundled `FlashSlab` files on NVMe (desktop) or OPFS `FileSystemSyncAccessHandle` (browser worker),
+   - Maintain a RAM-resident `HoloTree` Bloom/syndrome `defectMask` (`DefectM`) to skip cold slab I/O whenever `defectMask = 0`,
    - Maintain a bounded RAM LRU windowing cache,
    - Enforce a **deterministic tick-delay contract**: a cold slab requested at tick `T` becomes visible at exact tick `T + K` regardless of physical disk speed, and
    - Store cold episodic `WideHv4k` / library indices in SQLite/LMDB.
-4. Prove `flash_delay_contract_deterministic`: any two hosts with arbitrary physical I/O latencies produce bit-identical `stateHash` under the `T + K` contract.
+4. Prove `flash_delay_contract_deterministic` and `zero_ssd_defect_bypass_sound`: skipping I/O on `defectMask = 0` preserves bit-exact `stateHash` across arbitrary disk latencies.
 
 ### 12.3 Part B: Browser "1.5 MB Fertilized Egg" (`crates/wrela-web`)
 

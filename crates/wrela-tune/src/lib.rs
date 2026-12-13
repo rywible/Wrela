@@ -15,6 +15,7 @@
 
 pub mod bench;
 pub mod cost;
+pub mod defect_cascade;
 pub mod distill;
 pub mod egraph;
 pub mod frontier_alg;

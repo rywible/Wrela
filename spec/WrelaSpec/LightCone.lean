@@ -11,6 +11,7 @@
 -/
 import WrelaSpec.Memory
 import WrelaSpec.FrontierGeometry
+import WrelaSpec.DefectCore
 
 namespace WrelaSpec
 
@@ -455,5 +456,174 @@ theorem checkLightConeCert_sound (cert : LightConeCert)
   have ha_mem : a ∈ cert.cellsA := by simpa [memCellList] using hA
   have hb_mem : b ∈ cert.cellsB := by simpa [memCellList] using hB
   exact h.2 a ha_mem b hb_mem
+
+/-! ## 5. Unified `DefectM 0` Speculative Physics Cascades (Ballistic Skip, Narrow Flux, Light-Cone Stride) -/
+
+/-- 1-Lipschitz discrete signed distance field: `|sdf p - sdf q| ≤ |p - q|`. -/
+def IsLipschitz1 (sdf : Int → Int) : Prop :=
+  ∀ p q : Int, (sdf p - sdf q).natAbs ≤ (p - q).natAbs
+
+/-- Unit step direction of an integer velocity (`+1`, `-1`, or `0`). -/
+def velDir (vel : Int) : Int :=
+  if 0 < vel then 1 else if vel < 0 then -1 else 0
+
+/-- Exact fine-grained SDF collision march taking `steps` unit sub-steps along `dir`,
+    halting immediately if `sdf cur ≤ margin`. -/
+def sdfMarchExact (sdf : Int → Int) (margin : Nat) (dir : Int) : Nat → Int → Int
+  | 0, pos => pos
+  | n + 1, pos =>
+      if sdf pos ≤ (margin : Int) then pos
+      else sdfMarchExact sdf margin dir n (pos + dir)
+
+/-- Particle state for speculative ballistic collision-skip (`DefectM 0`). -/
+structure BallisticState where
+  pos : Int
+  vel : Int
+  cachedSdfDist : Int
+  margin : Nat
+  deriving DecidableEq, Repr
+
+/-- Speculative ballistic leap `DefectM 0`:
+    - `delta = 0#32` when `cachedSdfDist > |vel| + margin`,
+    - `fast` leaps in `O(1)` directly to `pos + vel` with zero SDF queries,
+    - `exact` executes the full unit-step `sdfMarchExact` collision march. -/
+def ballisticSkipDefect (sdf : Int → Int) : DefectM BallisticState Int 0 where
+  fast s := s.pos + s.vel
+  delta s := if ((s.vel.natAbs + s.margin : Nat) : Int) < s.cachedSdfDist then 0#32 else 1#32
+  exact s := sdfMarchExact sdf s.margin (velDir s.vel) s.vel.natAbs s.pos
+  dist := discreteDist
+
+private theorem sdfMarchExact_free (sdf : Int → Int) (margin : Nat) (dir : Int)
+    (hlip : IsLipschitz1 sdf) (hdir : dir.natAbs ≤ 1) :
+    ∀ (steps : Nat) (pos : Int),
+      ((steps + margin : Nat) : Int) < sdf pos →
+      sdfMarchExact sdf margin dir steps pos = pos + (steps : Int) * dir
+  | 0, pos, _ => by simp [sdfMarchExact]
+  | n + 1, pos, hdist => by
+      simp only [sdfMarchExact]
+      have hgt : ¬(sdf pos ≤ (margin : Int)) := by omega
+      simp only [hgt, ↓reduceIte]
+      have hlip_step := hlip (pos + dir) pos
+      have hdiff : ((pos + dir) - pos).natAbs = dir.natAbs := by
+        have : (pos + dir) - pos = dir := by omega
+        rw [this]
+      rw [hdiff] at hlip_step
+      have hnext : ((n + margin : Nat) : Int) < sdf (pos + dir) := by omega
+      rw [sdfMarchExact_free sdf margin dir hlip hdir n (pos + dir) hnext]
+      have hmul : ((n + 1 : Nat) : Int) * dir = dir + (n : Int) * dir := by
+        have : ((n + 1 : Nat) : Int) = 1 + (n : Int) := by omega
+        rw [this, Int.add_mul, Int.one_mul]
+      omega
+
+/-- **Ballistic Collision-Skip Soundness Theorem (`ballistic_skip_sound`)**:
+    For any `1`-Lipschitz SDF `sdf` and any particle state `s` whose `cachedSdfDist`
+    is a sound lower bound (`s.cachedSdfDist ≤ sdf s.pos`), whenever the O(1) ballistic
+    syndrome is zero (`cachedSdfDist > |vel| + margin`), the O(1) ballistic leap
+    `s.pos + s.vel` is bit-for-bit identical to the exact stepped SDF march
+    `sdfMarchExact`! -/
+theorem ballistic_skip_sound (sdf : Int → Int) (hlip : IsLipschitz1 sdf)
+    (s : BallisticState) (hcache : s.cachedSdfDist ≤ sdf s.pos)
+    (hdelta : (ballisticSkipDefect sdf).delta s = 0#32) :
+    (ballisticSkipDefect sdf).fast s = (ballisticSkipDefect sdf).exact s := by
+  dsimp only [ballisticSkipDefect] at hdelta ⊢
+  by_cases hgt : ((s.vel.natAbs + s.margin : Nat) : Int) < s.cachedSdfDist
+  · have hsdf : ((s.vel.natAbs + s.margin : Nat) : Int) < sdf s.pos := by omega
+    have hdir : (velDir s.vel).natAbs ≤ 1 := by
+      unfold velDir
+      by_cases hp : 0 < s.vel
+      · simp [hp]
+      · by_cases hn : s.vel < 0 <;> simp [hp, hn]
+    rw [sdfMarchExact_free sdf s.margin (velDir s.vel) hlip hdir s.vel.natAbs s.pos hsdf]
+    have hvel : (s.vel.natAbs : Int) * velDir s.vel = s.vel := by
+      unfold velDir
+      by_cases hp : 0 < s.vel
+      · simp only [hp, ↓reduceIte, Int.mul_one]; omega
+      · by_cases hn : s.vel < 0
+        · simp only [hp, hn, ↓reduceIte]; omega
+        · simp only [hp, hn, ↓reduceIte, Int.mul_zero]; omega
+    omega
+  · simp only [hgt, ↓reduceIte] at hdelta
+    cases hdelta
+
+/-- Input pair `(u, v)` and signed transfer `df` for conservative `flux [u -> v]`. -/
+structure FluxPair where
+  u : Int
+  v : Int
+  df : Int
+  deriving DecidableEq, Repr
+
+/-- Signed `i8` saturating clamp (`[-128, 127]`), modeling narrow `i8x16` SIMD lanes. -/
+def clampI8Int (x : Int) : Int :=
+  if x < -128 then -128 else if 127 < x then 127 else x
+
+/-- Speculative narrow `i8` `flux [u -> v]` wrapped as `DefectM 0`:
+    - `fast` computes clamped narrow `i8` lane results `(clampI8 (u - df), clampI8 (v + df))`,
+    - `exact` computes unbounded wide integer flux `(u - df, v + df)`,
+    - `delta` is `0#32` iff both results fit in signed `i8` `[-128, 127]`. -/
+def narrowFluxDefect : DefectM FluxPair (Int × Int) 0 where
+  fast fp := (clampI8Int (fp.u - fp.df), clampI8Int (fp.v + fp.df))
+  delta fp :=
+    let u' := fp.u - fp.df
+    let v' := fp.v + fp.df
+    if (-128 ≤ u' ∧ u' ≤ 127 ∧ -128 ≤ v' ∧ v' ≤ 127) then 0#32 else 1#32
+  exact fp := (fp.u - fp.df, fp.v + fp.df)
+  dist := discreteDist
+
+/-- **Narrow `i8x16` Speculative Flux Soundness & Exact Conservation (`narrow_flux_defect_sound`)**:
+    1. `narrowFluxDefect.sound` holds universally (zero error whenever `delta = 0#32`),
+    2. For EVERY `fp`, `narrowFluxDefect.run fp = (fp.u - fp.df, fp.v + fp.df)`, AND
+    3. Exact zero-drift conservation `(narrowFluxDefect.run fp).1 + (narrowFluxDefect.run fp).2 = fp.u + fp.v`! -/
+theorem narrow_flux_defect_sound :
+    narrowFluxDefect.sound ∧
+    ∀ fp : FluxPair,
+      narrowFluxDefect.run fp = (fp.u - fp.df, fp.v + fp.df) ∧
+      (narrowFluxDefect.run fp).1 + (narrowFluxDefect.run fp).2 = fp.u + fp.v := by
+  have hsound : narrowFluxDefect.sound := by
+    intro fp hdelta
+    dsimp only [narrowFluxDefect] at hdelta ⊢
+    by_cases hfit : (-128 ≤ fp.u - fp.df ∧ fp.u - fp.df ≤ 127 ∧
+                     -128 ≤ fp.v + fp.df ∧ fp.v + fp.df ≤ 127)
+    · have hc1 : clampI8Int (fp.u - fp.df) = fp.u - fp.df := by unfold clampI8Int; omega
+      have hc2 : clampI8Int (fp.v + fp.df) = fp.v + fp.df := by unfold clampI8Int; omega
+      rw [hc1, hc2]
+      simp [discreteDist]
+    · simp only [hfit, ↓reduceIte] at hdelta
+      cases hdelta
+  refine ⟨hsound, fun fp => ?_⟩
+  have hrun : narrowFluxDefect.run fp = narrowFluxDefect.exact fp :=
+    defectM_zero_exact narrowFluxDefect hsound rfl fp
+  refine ⟨hrun, ?_⟩
+  rw [hrun]
+  dsimp only [narrowFluxDefect]
+  omega
+
+/-- Multi-tick light-cone stride wrapped as a `DefectM 0` instance over a `LightConeCert`:
+    - `fast` executes `asyncAdvance` + hashes `coords`,
+    - `exact` executes `lockstepAdvance` + hashes `coords`,
+    - `delta` is `0#32` iff `checkLightConeCert cert = true`. -/
+def lightConeStrideDefect (step : WorldState → CellCoord → Int)
+    (world : WorldState) (coords : List CellCoord) :
+    DefectM LightConeCert (BitVec 64) 0 where
+  fast cert := worldStateHash coords
+    (asyncAdvance step world (memCellList cert.cellsA) (memCellList cert.cellsB) cert.horizon)
+  delta cert := if checkLightConeCert cert then 0#32 else 1#32
+  exact cert := worldStateHash coords (lockstepAdvance step world cert.horizon)
+  dist := discreteDist
+
+theorem lightConeStrideDefect_sound (step : WorldState → CellCoord → Int)
+    (world : WorldState) (coords : List CellCoord) (cert : LightConeCert)
+    (hloc : LocalStepRadius cert.r_step step)
+    (hquiet : ∀ (w : WorldState) (p : CellCoord),
+      memCellList cert.cellsA p = false → memCellList cert.cellsB p = false → step w p = w p)
+    (hdelta : (lightConeStrideDefect step world coords).delta cert = 0#32) :
+    (lightConeStrideDefect step world coords).fast cert =
+      (lightConeStrideDefect step world coords).exact cert := by
+  dsimp only [lightConeStrideDefect] at hdelta ⊢
+  cases hchk : checkLightConeCert cert with
+  | false => simp [hchk] at hdelta
+  | true =>
+      have hsep := checkLightConeCert_sound cert hchk
+      exact (light_cone_commutes cert.r_step cert.horizon step world
+        (memCellList cert.cellsA) (memCellList cert.cellsB) coords hloc hsep hquiet).2
 
 end WrelaSpec
