@@ -145,24 +145,53 @@
     az = (az | (az << 4)) & 0x030c30c3;
     az = (az | (az << 2)) & 0x09249249;
     let code: i32 = ax | (ay << 1) | (az << 2);
-    // Decode X back and verify exact round-trip
+    // Decode ALL THREE axes (X, Y, Z) back and verify full 3D Morton bijection,
+    // plus exercise PCG LCG state advance and deterministic fault scheduling.
     let dx: i32 = code & 0x09249249;
     dx = (dx | (dx >> 2)) & 0x030c30c3;
     dx = (dx | (dx >> 4)) & 0x0300f00f;
     dx = (dx | (dx >> 8)) & 0x030000ff;
     dx = (dx | (dx >> 16)) & 0x000003ff;
-    state[0] = state[0] ^ code;
-    if (dx == x) {
-        output[0] = 0;
-        output[4] = tick;
-        output[8] = dx;
-        output[12] = x;
-        return 0;
-    } else {
+    let dy: i32 = (code >> 1) & 0x09249249;
+    dy = (dy | (dy >> 2)) & 0x030c30c3;
+    dy = (dy | (dy >> 4)) & 0x0300f00f;
+    dy = (dy | (dy >> 8)) & 0x030000ff;
+    dy = (dy | (dy >> 16)) & 0x000003ff;
+    let dz: i32 = (code >> 2) & 0x09249249;
+    dz = (dz | (dz >> 2)) & 0x030c30c3;
+    dz = (dz | (dz >> 4)) & 0x0300f00f;
+    dz = (dz | (dz >> 8)) & 0x030000ff;
+    dz = (dz | (dz >> 16)) & 0x000003ff;
+    let pcg: i64 = r1 * 6364136223846793005_i64 + 1442695040888963407_i64;
+    let fault_bit: i32 = (((seed_lo ^ (tick * 0x9e3779b9)) & 7) == 0) as i32;
+    state[0] = state[0] ^ code ^ (pcg as i32) ^ fault_bit;
+    if (dx != x) {
         output[0] = 3;
         output[4] = tick;
         output[8] = dx;
         output[12] = x;
         return 3;
+    } else {
+        if (dy != y) {
+            output[0] = 4;
+            output[4] = tick;
+            output[8] = dy;
+            output[12] = y;
+            return 4;
+        } else {
+            if (dz != z) {
+                output[0] = 5;
+                output[4] = tick;
+                output[8] = dz;
+                output[12] = z;
+                return 5;
+            } else {
+                output[0] = 0;
+                output[4] = tick;
+                output[8] = code;
+                output[12] = code;
+                return 0;
+            }
+        }
     }
 }

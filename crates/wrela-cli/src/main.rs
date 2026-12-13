@@ -112,7 +112,6 @@ fn cmd_build(args: &[String]) -> ExitCode {
                 }
             },
             "--strict-prod" => opts.strict_prod = true,
-            "--prod" => {}
             other if !other.starts_with('-') && source.is_none() => {
                 source = Some(PathBuf::from(other));
             }
@@ -389,8 +388,8 @@ fn cmd_test(args: &[String]) -> ExitCode {
     let mut build_opts = BuildOptions::default();
     let mut spray_opts = TestSprayOptions::default();
     let mut replay_seed: Option<u64> = None;
-    let mut dump_tick: u32 = 0;
-    let mut rewind_to: u32 = 0;
+    let mut dump_tick: Option<u32> = None;
+    let mut rewind_to: Option<u32> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -464,7 +463,7 @@ fn cmd_test(args: &[String]) -> ExitCode {
             "--dump-tick" => match next_val(args, &mut i, "--dump-tick")
                 .and_then(|v| v.parse::<u32>().map_err(|_| "invalid u32".to_string()))
             {
-                Ok(t) => dump_tick = t,
+                Ok(t) => dump_tick = Some(t),
                 Err(e) => {
                     eprintln!("error: {e}");
                     return ExitCode::from(2);
@@ -473,7 +472,7 @@ fn cmd_test(args: &[String]) -> ExitCode {
             "--rewind-to" => match next_val(args, &mut i, "--rewind-to")
                 .and_then(|v| v.parse::<u32>().map_err(|_| "invalid u32".to_string()))
             {
-                Ok(r) => rewind_to = r,
+                Ok(r) => rewind_to = Some(r),
                 Err(e) => {
                     eprintln!("error: {e}");
                     return ExitCode::from(2);
@@ -502,6 +501,10 @@ fn cmd_test(args: &[String]) -> ExitCode {
         eprintln!("error: source `.Wrela` path is required");
         return ExitCode::from(2);
     };
+    if replay_seed.is_none() && (dump_tick.is_some() || rewind_to.is_some()) {
+        eprintln!("error: --dump-tick and --rewind-to require --replay <seed>");
+        return ExitCode::from(2);
+    }
     let oracle = match OracleClient::discover(oracle_bin.as_deref()) {
         Ok(o) => o,
         Err(e) => {
@@ -522,8 +525,8 @@ fn cmd_test(args: &[String]) -> ExitCode {
             &built.wasm_bytes,
             &built.mode,
             seed,
-            dump_tick,
-            rewind_to,
+            dump_tick.unwrap_or(0),
+            rewind_to.unwrap_or(0),
             spray_opts.fuel_limit,
             spray_opts.filter_fn.as_deref(),
         ) {

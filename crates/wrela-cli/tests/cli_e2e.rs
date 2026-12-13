@@ -335,23 +335,90 @@ fn std_math_functions_verified_semantically_in_wasmtime() {
         assert_eq!(dz, wrela_host::ReturnVal::I32(z));
     }
 
-    // 2. fix16_lerp(1.0 = 256, 3.0 = 768, 0.5 = 128) = 2.0 = 512
-    let lerp = inst
+    // 2. fix16 (Q8.8: 1.0 = 256): test non-trivial fractional points and exact rescaling
+    for (a, b, t, expected) in [
+        (256u32, 768u32, 128u32, 512u32), // 1.0 -> 3.0 @ 0.5 = 2.0
+        (64, 192, 128, 128),              // 0.25 -> 0.75 @ 0.5 = 0.5
+        (100, 300, 64, 150),              // 100 + 200 * 0.25 = 150
+    ] {
+        let lerp = inst
+            .call_args(
+                "fix16_lerp",
+                &[
+                    wrela_host::ReturnVal::I32(a),
+                    wrela_host::ReturnVal::I32(b),
+                    wrela_host::ReturnVal::I32(t),
+                ],
+                100_000,
+            )
+            .unwrap()
+            .return_val
+            .unwrap();
+        assert_eq!(lerp, wrela_host::ReturnVal::I32(expected));
+    }
+
+    // 3. q15 (Q1.15: 0.5 = 16384): exact rescaled MAC AND signed INT16_MAX saturation
+    let q15_ok = inst
         .call_args(
-            "fix16_lerp",
+            "q15_mac",
             &[
-                wrela_host::ReturnVal::I32(256),
-                wrela_host::ReturnVal::I32(768),
-                wrela_host::ReturnVal::I32(128),
+                wrela_host::ReturnVal::I32(16384),
+                wrela_host::ReturnVal::I32(16384),
+                wrela_host::ReturnVal::I32(16384),
             ],
             100_000,
         )
         .unwrap()
         .return_val
         .unwrap();
-    assert_eq!(lerp, wrela_host::ReturnVal::I32(512));
+    assert_eq!(q15_ok, wrela_host::ReturnVal::I32(24576)); // 0.5 + 0.5*0.5 = 0.75
 
-    // 3. fix16_clamp(1000, 100, 500) = 500
+    let q15_sat = inst
+        .call_args(
+            "q15_mac",
+            &[
+                wrela_host::ReturnVal::I32(30000),
+                wrela_host::ReturnVal::I32(16384),
+                wrela_host::ReturnVal::I32(16384),
+            ],
+            100_000,
+        )
+        .unwrap()
+        .return_val
+        .unwrap();
+    assert_eq!(q15_sat, wrela_host::ReturnVal::I32(32767)); // saturates at INT16_MAX
+
+    // 4. q12 (Q4.12: 0.5 = 2048): 0.5 * 0.5 = 0.25 = 1024
+    let q12_res = inst
+        .call_args(
+            "q12_mul",
+            &[
+                wrela_host::ReturnVal::I32(2048),
+                wrela_host::ReturnVal::I32(2048),
+            ],
+            100_000,
+        )
+        .unwrap()
+        .return_val
+        .unwrap();
+    assert_eq!(q12_res, wrela_host::ReturnVal::I32(1024));
+
+    // 5. bam16_wrap_delta: unsigned 16-bit angular difference
+    let bam_res = inst
+        .call_args(
+            "bam16_wrap_delta",
+            &[
+                wrela_host::ReturnVal::I32(100),
+                wrela_host::ReturnVal::I32(300),
+            ],
+            100_000,
+        )
+        .unwrap()
+        .return_val
+        .unwrap();
+    assert_eq!(bam_res, wrela_host::ReturnVal::I32(200));
+
+    // 6. fix16_clamp(1000, 100, 500) = 500
     let clamped = inst
         .call_args(
             "fix16_clamp",
@@ -367,7 +434,7 @@ fn std_math_functions_verified_semantically_in_wasmtime() {
         .unwrap();
     assert_eq!(clamped, wrela_host::ReturnVal::I32(500));
 
-    // 4. v128_sadd16_lane0(30000, 30000) saturates at INT16_MAX = 32767
+    // 7. v128_sadd16_lane0(30000, 30000) saturates at INT16_MAX = 32767
     let sat = inst
         .call_args(
             "v128_sadd16_lane0",
@@ -382,7 +449,7 @@ fn std_math_functions_verified_semantically_in_wasmtime() {
         .unwrap();
     assert_eq!(sat, wrela_host::ReturnVal::I32(32767));
 
-    // 5. v128_xor_popcnt_lane0(0b10101010, 0b11001100) = popcnt(0b01100110) = 4
+    // 8. v128_xor_popcnt_lane0(0b10101010, 0b11001100) = popcnt(0b01100110) = 4
     let ham = inst
         .call_args(
             "v128_xor_popcnt_lane0",
@@ -396,6 +463,97 @@ fn std_math_functions_verified_semantically_in_wasmtime() {
         .return_val
         .unwrap();
     assert_eq!(ham, wrela_host::ReturnVal::I32(4));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wrela_test_negative_eval_mutation_and_broken_rewind_and_default_bench() {
+    let root = repo_root();
+    let dir = tmp_dir("neg_checks");
+
+    // 1. Negative test: an `eval_*` probe that mutates `state[0]` must be caught!
+    let mut_src = dir.join("bad_eval.Wrela");
+    std::fs::write(
+        &mut_src,
+        r#"
+@step fn test_ok() -> i32 {
+    state[0] = state[0] + 1;
+    output[0] = 0;
+    return 0;
+}
+@step fn eval_bad_mutator() -> i32 {
+    state[0] = state[0] ^ 12345;
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+    let out1 = Command::new(wrela_bin())
+        .args(["test", mut_src.to_str().unwrap(), "--seeds", "4", "--ticks", "2"])
+        .current_dir(&root)
+        .output()
+        .expect("run bad eval test");
+    assert!(!out1.status.success());
+    let j1: serde_json::Value = serde_json::from_slice(&out1.stdout).unwrap();
+    assert_eq!(j1["ok"], false);
+    assert!(j1["eval_state_hash_mutations"].as_u64().unwrap() > 0);
+
+    // 2. Negative test: broken `@reversible` inverse must fail `--replay` rewind check!
+    let rev_src = dir.join("bad_rev.Wrela");
+    std::fs::write(
+        &rev_src,
+        r#"
+@step @reversible fn test_step() -> i32 {
+    state[0] = state[0] + 5;
+    output[0] = 0;
+    return 0;
+}
+@step @reversible fn test_step_inv() -> i32 {
+    state[0] = state[0] - 4;
+    output[0] = 0;
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+    let out2 = Command::new(wrela_bin())
+        .args([
+            "test",
+            rev_src.to_str().unwrap(),
+            "--replay",
+            "1",
+            "--dump-tick",
+            "3",
+            "--rewind-to",
+            "1",
+        ])
+        .current_dir(&root)
+        .output()
+        .expect("run broken rewind test");
+    assert!(!out2.status.success());
+    let j2: serde_json::Value = serde_json::from_slice(&out2.stdout).unwrap();
+    assert_eq!(j2["ok"], false);
+    assert_eq!(j2["results"][0]["reversible_rewind_verified"], false);
+
+    // 3. `wrela bench` with NO `--fn` cleanly skips parameterized exports (`splitmix64_mix(i64)`)
+    //    and benchmarks a 0-arg export on `cartridges/std/dst.Wrela`.
+    let out3 = Command::new(wrela_bin())
+        .args([
+            "bench",
+            root.join("cartridges/std/dst.Wrela").to_str().unwrap(),
+            "--iters",
+            "50",
+            "--clone-iters",
+            "100",
+        ])
+        .current_dir(&root)
+        .output()
+        .expect("run default bench");
+    assert!(out3.status.success(), "default bench failed: {}", String::from_utf8_lossy(&out3.stderr));
+    let j3: serde_json::Value = serde_json::from_slice(&out3.stdout).unwrap();
+    assert_eq!(j3["ok"], true);
+    assert!(j3["fuel_per_call"].as_u64().unwrap() > 0);
 
     let _ = std::fs::remove_dir_all(&dir);
 }
