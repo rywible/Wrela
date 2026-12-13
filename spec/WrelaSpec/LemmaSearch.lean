@@ -392,32 +392,45 @@ def refilterWithBank (bank : List InputTuple) (cands : List CandidateRule) :
   cands.filter (fun c =>
     bank.all (fun inp => evalSearchExpr inp c.lhs == evalSearchExpr inp c.rhs))
 
-/-- Existing certified identities already present in `RewriteRules.lean`, used
-    to seed candidate deduplication so `LemmaSearch` does not re-emit already
-    certified Tier 1 identities. -/
+/-- Existing certified identities already present in `RewriteRules.lean`,
+    covering all `SearchExpr`-representable Tier 1 rules so `LemmaSearch` does
+    not re-emit already-certified identities. -/
 def existingKnownRules : List CandidateRule :=
-  [ -- v128 bitwise & SIMD identities
+  [ -- v128 bitwise, shift, & SIMD identities (all representable Tier 1 rules)
     { ty := .v128, lhs := .vXor (.vVar 0) (.vVar 0), rhs := .vZero },
     { ty := .v128, lhs := .vXor (.vVar 0) .vZero, rhs := .vVar 0 },
     { ty := .v128, lhs := .vXor .vZero (.vVar 0), rhs := .vVar 0 },
+    { ty := .v128, lhs := .vXor (.vVar 0) (.vVar 1), rhs := .vXor (.vVar 1) (.vVar 0) },
+    { ty := .v128, lhs := .vXor (.vXor (.vVar 0) (.vVar 1)) (.vVar 2),
+      rhs := .vXor (.vVar 0) (.vXor (.vVar 1) (.vVar 2)) },
+    { ty := .v128, lhs := .vXor (.vXor (.vVar 0) (.vVar 1)) (.vVar 1), rhs := .vVar 0 },
+    { ty := .v128, lhs := .vXor (.vVar 0) (.vXor (.vVar 0) (.vVar 1)), rhs := .vVar 1 },
     { ty := .v128, lhs := .vAnd (.vVar 0) (.vVar 0), rhs := .vVar 0 },
     { ty := .v128, lhs := .vAnd (.vVar 0) .vZero, rhs := .vZero },
     { ty := .v128, lhs := .vAnd .vZero (.vVar 0), rhs := .vZero },
+    { ty := .v128, lhs := .vAnd (.vVar 0) (.vVar 1), rhs := .vAnd (.vVar 1) (.vVar 0) },
     { ty := .v128, lhs := .vOr (.vVar 0) (.vVar 0), rhs := .vVar 0 },
     { ty := .v128, lhs := .vOr (.vVar 0) .vZero, rhs := .vVar 0 },
     { ty := .v128, lhs := .vOr .vZero (.vVar 0), rhs := .vVar 0 },
+    { ty := .v128, lhs := .vOr (.vVar 0) (.vVar 1), rhs := .vOr (.vVar 1) (.vVar 0) },
     { ty := .v128, lhs := .vBnot (.vBnot (.vVar 0)), rhs := .vVar 0 },
+    { ty := .v128, lhs := .vSatAdd16 (.vVar 0) (.vVar 1), rhs := .vSatAdd16 (.vVar 1) (.vVar 0) },
     { ty := .v128, lhs := .vSatAdd16 (.vVar 0) .vZero, rhs := .vVar 0 },
     { ty := .v128, lhs := .vSatAdd16 .vZero (.vVar 0), rhs := .vVar 0 },
     { ty := .v128, lhs := .vSatSub16 (.vVar 0) .vZero, rhs := .vVar 0 },
     { ty := .v128, lhs := .vSatSub16 (.vVar 0) (.vVar 0), rhs := .vZero },
+    { ty := .v128, lhs := .vSatAdd8 (.vVar 0) (.vVar 1), rhs := .vSatAdd8 (.vVar 1) (.vVar 0) },
     { ty := .v128, lhs := .vSatAdd8 (.vVar 0) .vZero, rhs := .vVar 0 },
     { ty := .v128, lhs := .vSwizzle (.vVar 0) .vIdSwizzle, rhs := .vVar 0 },
     { ty := .v128, lhs := .vSwizzle .vZero (.vVar 0), rhs := .vZero },
     { ty := .v128, lhs := .vSwizzle (.vVar 0) .vOobSwizzle, rhs := .vZero },
+    { ty := .v128, lhs := .vDotI16 (.vVar 0) (.vVar 1), rhs := .vDotI16 (.vVar 1) (.vVar 0) },
     { ty := .v128, lhs := .vDotI16 (.vVar 0) .vZero, rhs := .vZero },
     { ty := .v128, lhs := .vDotI16 .vZero (.vVar 0), rhs := .vZero },
     { ty := .v128, lhs := .vPopcnt8 .vZero, rhs := .vZero },
+    { ty := .v128, lhs := .vPopcnt8 (.vXor (.vVar 0) (.vVar 0)), rhs := .vZero },
+    { ty := .v128, lhs := .vPopcnt8 (.vXor (.vVar 0) (.vVar 1)),
+      rhs := .vPopcnt8 (.vXor (.vVar 1) (.vVar 0)) },
     { ty := .v128, lhs := .vShl8 (.vVar 0) 0, rhs := .vVar 0 },
     { ty := .v128, lhs := .vShr8 (.vVar 0) 0, rhs := .vVar 0 },
     { ty := .v128, lhs := .vShl16 (.vVar 0) 0, rhs := .vVar 0 },
@@ -425,16 +438,31 @@ def existingKnownRules : List CandidateRule :=
     { ty := .v128, lhs := .vShrS8 (.vVar 0) 0, rhs := .vVar 0 },
     { ty := .v128, lhs := .vShrS16 (.vVar 0) 0, rhs := .vVar 0 },
     -- fix16 identities
+    { ty := .fix16, lhs := .fAdd (.fVar 0) (.fVar 1), rhs := .fAdd (.fVar 1) (.fVar 0) },
+    { ty := .fix16, lhs := .fMul (.fVar 0) (.fVar 1), rhs := .fMul (.fVar 1) (.fVar 0) },
     { ty := .fix16, lhs := .fMul (.fVar 0) .fZero, rhs := .fZero },
     { ty := .fix16, lhs := .fMul (.fVar 0) .fOne, rhs := .fVar 0 },
     { ty := .fix16, lhs := .fSub (.fVar 0) (.fVar 0), rhs := .fZero },
     { ty := .fix16, lhs := .fXor (.fVar 0) (.fVar 0), rhs := .fZero },
+    { ty := .fix16, lhs := .fXor (.fVar 0) (.fVar 1), rhs := .fXor (.fVar 1) (.fVar 0) },
+    { ty := .fix16, lhs := .fAnd (.fVar 0) .fZero, rhs := .fZero },
+    { ty := .fix16, lhs := .fAnd .fZero (.fVar 0), rhs := .fZero },
+    { ty := .fix16, lhs := .fAnd (.fVar 0) (.fVar 1), rhs := .fAnd (.fVar 1) (.fVar 0) },
+    { ty := .fix16, lhs := .fOr (.fVar 0) (.fVar 1), rhs := .fOr (.fVar 1) (.fVar 0) },
     -- bv32 / Morton mask identities
     { ty := .bv32, lhs := .mXor (.mVar 0) (.mVar 0), rhs := .mZero },
+    { ty := .bv32, lhs := .mXor (.mVar 0) (.mVar 1), rhs := .mXor (.mVar 1) (.mVar 0) },
+    { ty := .bv32, lhs := .mAnd (.mVar 0) .mZero, rhs := .mZero },
+    { ty := .bv32, lhs := .mAnd .mZero (.mVar 0), rhs := .mZero },
+    { ty := .bv32, lhs := .mAnd (.mVar 0) (.mVar 1), rhs := .mAnd (.mVar 1) (.mVar 0) },
+    { ty := .bv32, lhs := .mOr (.mVar 0) (.mVar 1), rhs := .mOr (.mVar 1) (.mVar 0) },
     { ty := .bv32, lhs := .mShl (.mVar 0) 0, rhs := .mVar 0 },
     { ty := .bv32, lhs := .mShr (.mVar 0) 0, rhs := .mVar 0 },
     { ty := .bv32, lhs := .mAnd (.mAnd (.mVar 0) (.mMask 0x09249249)) (.mMask 0x09249249),
-      rhs := .mAnd (.mVar 0) (.mMask 0x09249249) } ]
+      rhs := .mAnd (.mVar 0) (.mMask 0x09249249) },
+    { ty := .bv32,
+      lhs := .mAnd (.mShl (.mAnd (.mVar 0) (.mMask 0x09249249)) 1) (.mAnd (.mVar 1) (.mMask 0x09249249)),
+      rhs := .mZero } ]
 
 /-! ## 5. Lean 4 `bv_decide` Submission & Refutation Counterexample Feedback -/
 
@@ -496,9 +524,13 @@ private def exprUsesV128Helper : SearchExpr → Bool
   | .vBnot a => exprUsesV128Helper a
   | _ => false
 
-/-- Bit-exact Lean 4 `BitVec` helper definitions matching `Eval.lean` for
-    `bv_decide` verification (including truncating `sdiv 256#32` for `fix16Mul`
-    and exact lanewise `v128` SIMD helpers). -/
+/-- Bit-exact Lean 4 `BitVec` helper definitions matching `Eval.lean` / `Types.lean`
+    for `bv_decide` verification:
+    * `fix16Mul` uses arithmetic right shift `.sshiftRight 8`, which equals exact
+      floor division by `256` on two's-complement signed 32-bit products —
+      matching `Types.fixMul`'s Euclidean `Int` `/` (`p / (2 ^ 8 : Int)`).
+    * `v128` SIMD helpers match `Eval.evalLane` lanewise bit-for-bit.
+    Verified differentially against `Eval` by `selfTestHelperEquiv` (`--test-equiv`). -/
 private def bvHelpersFor (ty : SearchTy) (usesV128Simd : Bool) : String :=
   match ty with
   | .fix16 =>
@@ -509,7 +541,7 @@ private def bvHelpersFor (ty : SearchTy) (usesV128Simd : Bool) : String :=
       "  let s : BitVec 32 := a.signExtend 32 - b.signExtend 32\n" ++
       "  if s.slt (-32768#32) then (-32768#16) else if (32767#32).slt s then 32767#16 else s.truncate 16\n" ++
       "def fix16Mul (a b : BitVec 16) : BitVec 16 :=\n" ++
-      "  let p : BitVec 32 := (a.signExtend 32 * b.signExtend 32).sdiv 256#32\n" ++
+      "  let p : BitVec 32 := (a.signExtend 32 * b.signExtend 32).sshiftRight 8\n" ++
       "  if p.slt (-32768#32) then (-32768#16) else if (32767#32).slt p then 32767#16 else p.truncate 16\n"
   | .v128 =>
       if !usesV128Simd then ""
@@ -581,8 +613,9 @@ def renderBvDecideCheck (cand : CandidateRule) : Option String := do
     unfoldClause ++ "  bv_decide\n")
 
 /-- Emit a self-contained Lean 4 module containing LRAT/`bv_decide`-verified
-    discovered identities ready to be compiled by `lake env lean` or merged into
-    a generated section of `RewriteRules.lean`. -/
+    discovered identities. Kept separate from the trusted `Audit.lean` core
+    because nontrivial `bv_decide` proofs depend on `_native.bv_decide.ax_*`
+    axioms disallowed by `spec/check-axioms.sh`. -/
 def emitVerifiedLeanModule (verified : List CandidateRule) : String :=
   let header :=
     "/-\n" ++
@@ -590,7 +623,8 @@ def emitVerifiedLeanModule (verified : List CandidateRule) : String :=
     "  Generated by `wrela-lemma-search`.\n" ++
     "-/\n" ++
     "import Std.Tactic.BVDecide\n" ++
-    "set_option linter.unusedSimpArgs false\n\n" ++
+    "set_option linter.unusedSimpArgs false\n" ++
+    "set_option linter.unusedVariables false\n\n" ++
     "namespace WrelaSpec.AutoDiscovered\n\n" ++
     bvHelpersFor .fix16 false ++ "\n" ++
     bvHelpersFor .v128 true ++ "\n"
@@ -717,29 +751,128 @@ def runDiscovery (maxDepth : Nat := 2) (maxBvChecks : Nat := 24) (runBv : Bool :
                 loop k bank rest verified refutedCount
     loop maxBvChecks bank0 dedupCands [] 0
 
-/-- Verify the counterexample feedback loop end-to-end: submit a false equality
-    `(fxor fx fy) = (for fx fy)` that holds on `{0, 0}` and `{1, 0}` (tiny bank),
-    confirm `bv_decide` refutes it with a real counterexample, append that
-    counterexample to the bank, and confirm `refilterWithBank` rejects it. -/
+/-! ## 6. Differential Helper-vs-`Eval` Equivalence & Refutation Self-Tests -/
+
+private def bvSatAdd16 (a b : BitVec 16) : BitVec 16 :=
+  let s : BitVec 32 := a.signExtend 32 + b.signExtend 32
+  if s.slt (-32768#32) then (-32768#16) else if (32767#32).slt s then 32767#16 else s.truncate 16
+
+private def bvSatSub16 (a b : BitVec 16) : BitVec 16 :=
+  let s : BitVec 32 := a.signExtend 32 - b.signExtend 32
+  if s.slt (-32768#32) then (-32768#16) else if (32767#32).slt s then 32767#16 else s.truncate 16
+
+private def bvFix16Mul (a b : BitVec 16) : BitVec 16 :=
+  let p : BitVec 32 := (a.signExtend 32 * b.signExtend 32).sshiftRight 8
+  if p.slt (-32768#32) then (-32768#16) else if (32767#32).slt p then 32767#16 else p.truncate 16
+
+private def bvSatAdd8L (a b : BitVec 8) : BitVec 8 :=
+  let s := a.signExtend 16 + b.signExtend 16
+  if s.slt (-128#16) then (-128#8) else if (127#16).slt s then 127#8 else s.truncate 8
+
+private def bvLane16 (v : BitVec 128) (i : Nat) : BitVec 16 := v.extractLsb' (16 * i) 16
+private def bvLane8 (v : BitVec 128) (i : Nat) : BitVec 8 := v.extractLsb' (8 * i) 8
+private def bvPack8x16 (f : Nat → BitVec 16) : BitVec 128 :=
+  f 7 ++ f 6 ++ f 5 ++ f 4 ++ f 3 ++ f 2 ++ f 1 ++ f 0
+private def bvPack16x8 (f : Nat → BitVec 8) : BitVec 128 :=
+  f 15 ++ f 14 ++ f 13 ++ f 12 ++ f 11 ++ f 10 ++ f 9 ++ f 8 ++
+  f 7 ++ f 6 ++ f 5 ++ f 4 ++ f 3 ++ f 2 ++ f 1 ++ f 0
+
+private def bvV128SatAdd16 (a b : BitVec 128) : BitVec 128 := bvPack8x16 (fun i => bvSatAdd16 (bvLane16 a i) (bvLane16 b i))
+private def bvV128SatSub16 (a b : BitVec 128) : BitVec 128 := bvPack8x16 (fun i => bvSatSub16 (bvLane16 a i) (bvLane16 b i))
+private def bvV128SatAdd8 (a b : BitVec 128) : BitVec 128 := bvPack16x8 (fun i => bvSatAdd8L (bvLane8 a i) (bvLane8 b i))
+private def bvV128Shl8 (a : BitVec 128) (k : Nat) : BitVec 128 := bvPack16x8 (fun i => bvLane8 a i <<< k)
+private def bvV128Shr8 (a : BitVec 128) (k : Nat) : BitVec 128 := bvPack16x8 (fun i => bvLane8 a i >>> k)
+private def bvV128Shl16 (a : BitVec 128) (k : Nat) : BitVec 128 := bvPack8x16 (fun i => bvLane16 a i <<< k)
+private def bvV128Shr16 (a : BitVec 128) (k : Nat) : BitVec 128 := bvPack8x16 (fun i => bvLane16 a i >>> k)
+private def bvV128ShrS8 (a : BitVec 128) (k : Nat) : BitVec 128 := bvPack16x8 (fun i => (bvLane8 a i).sshiftRight k)
+private def bvV128ShrS16 (a : BitVec 128) (k : Nat) : BitVec 128 := bvPack8x16 (fun i => (bvLane16 a i).sshiftRight k)
+private def bvPop8 (b : BitVec 8) : BitVec 8 :=
+  (if b.getLsbD 0 then 1#8 else 0#8) + (if b.getLsbD 1 then 1#8 else 0#8) +
+  (if b.getLsbD 2 then 1#8 else 0#8) + (if b.getLsbD 3 then 1#8 else 0#8) +
+  (if b.getLsbD 4 then 1#8 else 0#8) + (if b.getLsbD 5 then 1#8 else 0#8) +
+  (if b.getLsbD 6 then 1#8 else 0#8) + (if b.getLsbD 7 then 1#8 else 0#8)
+private def bvV128Popcnt8 (a : BitVec 128) : BitVec 128 := bvPack16x8 (fun i => bvPop8 (bvLane8 a i))
+private def bvSwizByte (a : BitVec 128) (idx : BitVec 8) : BitVec 8 :=
+  if idx == 0#8 then bvLane8 a 0 else if idx == 1#8 then bvLane8 a 1 else
+  if idx == 2#8 then bvLane8 a 2 else if idx == 3#8 then bvLane8 a 3 else
+  if idx == 4#8 then bvLane8 a 4 else if idx == 5#8 then bvLane8 a 5 else
+  if idx == 6#8 then bvLane8 a 6 else if idx == 7#8 then bvLane8 a 7 else
+  if idx == 8#8 then bvLane8 a 8 else if idx == 9#8 then bvLane8 a 9 else
+  if idx == 10#8 then bvLane8 a 10 else if idx == 11#8 then bvLane8 a 11 else
+  if idx == 12#8 then bvLane8 a 12 else if idx == 13#8 then bvLane8 a 13 else
+  if idx == 14#8 then bvLane8 a 14 else if idx == 15#8 then bvLane8 a 15 else 0#8
+private def bvV128Swizzle (a idx : BitVec 128) : BitVec 128 := bvPack16x8 (fun i => bvSwizByte a (bvLane8 idx i))
+private def bvDot32 (a b : BitVec 128) (j : Nat) : BitVec 32 :=
+  (bvLane16 a (2 * j)).signExtend 32 * (bvLane16 b (2 * j)).signExtend 32 +
+  (bvLane16 a (2 * j + 1)).signExtend 32 * (bvLane16 b (2 * j + 1)).signExtend 32
+private def bvV128DotI16 (a b : BitVec 128) : BitVec 128 :=
+  bvDot32 a b 3 ++ bvDot32 a b 2 ++ bvDot32 a b 1 ++ bvDot32 a b 0
+
+/-- Concrete kernel-checked witness confirming `bvFix16Mul` matches `Types.fixMul`
+    floor division on the negative boundary product `0xffff * 0x7fff = -32767`,
+    yielding `0xff80` (`-128`), NOT truncating `-127` (`0xff81`). -/
+theorem fix16Mul_floor_witness :
+    fixMul .fix16 0xffff 0x7fff = 0xff80 ∧
+    bvFix16Mul 0xffff#16 0x7fff#16 = 0xff80#16 := by
+  decide
+
+/-- Differential test comparing EVERY rendered `bv_decide` helper against the
+    real `Eval.evalBinop` / `Eval.evalLane` semantics across the entire 64-entry
+    edge-biased corpus plus the explicit negative-floor boundary `(0xffff, 0x7fff)`. -/
+def selfTestHelperEquiv : Bool :=
+  let corpus : List InputTuple :=
+    { x := 0xffff, y := 0x7fff, z := 0x8000 } ::
+    { x := 0xffff, y := 0x0001, z := 0x8000 } ::
+    { x := 0x8000, y := 0x8000, z := 0xffff } ::
+    defaultCvecBank
+  corpus.all (fun inp =>
+    let ax16 := inp.x.truncate 16
+    let by16 := inp.y.truncate 16
+    let ax16w := Val.maskToWidth 16 inp.x
+    let by16w := Val.maskToWidth 16 inp.y
+    let ax32 := inp.x.truncate 32
+    let ax32w := Val.maskToWidth 32 inp.x
+    let k32 := inp.y.toNat % 32
+    let k8 := inp.y.toNat % 8
+    let k16 := inp.y.toNat % 16
+    (BitVec.ofNat 128 (bvSatAdd16 ax16 by16).toNat == (evalBinop .fix16 .add ax16w by16w).1) &&
+    (BitVec.ofNat 128 (bvSatSub16 ax16 by16).toNat == (evalBinop .fix16 .sub ax16w by16w).1) &&
+    (BitVec.ofNat 128 (bvFix16Mul ax16 by16).toNat == (evalBinop .fix16 .mul ax16w by16w).1) &&
+    (BitVec.ofNat 128 (ax32.sshiftRight k32).toNat == (evalBinop .i32 .shr ax32w (BitVec.ofNat 128 k32)).1) &&
+    (bvV128SatAdd16 inp.x inp.y == (evalLane .satAdd16 inp.x inp.y).1) &&
+    (bvV128SatSub16 inp.x inp.y == (evalLane .satSub16 inp.x inp.y).1) &&
+    (bvV128SatAdd8 inp.x inp.y == (evalLane .satAdd8 inp.x inp.y).1) &&
+    (bvV128Shl8 inp.x k8 == (evalLane .shl8 inp.x (BitVec.ofNat 128 k8)).1) &&
+    (bvV128Shr8 inp.x k8 == (evalLane .shr8 inp.x (BitVec.ofNat 128 k8)).1) &&
+    (bvV128Shl16 inp.x k16 == (evalLane .shl16 inp.x (BitVec.ofNat 128 k16)).1) &&
+    (bvV128Shr16 inp.x k16 == (evalLane .shr16 inp.x (BitVec.ofNat 128 k16)).1) &&
+    (bvV128ShrS8 inp.x k8 == (evalLane .shrS8 inp.x (BitVec.ofNat 128 k8)).1) &&
+    (bvV128ShrS16 inp.x k16 == (evalLane .shrS16 inp.x (BitVec.ofNat 128 k16)).1) &&
+    (bvV128Popcnt8 inp.x == (evalLane .popcnt8 inp.x 0).1) &&
+    (bvV128Swizzle inp.x inp.y == (evalLane .swizzle inp.x inp.y).1) &&
+    (bvV128DotI16 inp.x inp.y == (evalLane .dotI16 inp.x inp.y).1))
+
+/-- Verify the counterexample feedback loop end-to-end on BOTH bitwise and
+    `fix16Mul` bogus equalities: submit equalities that hold on a tiny initial
+    bank, confirm `bv_decide` refutes each with a real counterexample, append
+    that counterexample to the bank, and confirm `refilterWithBank` rejects it. -/
 def selfTestRefutationLoop : IO Bool := do
-  let tinyBank : List InputTuple := [
-    { x := 0, y := 0, z := 0 },
-    { x := 1, y := 0, z := 0 }
-  ]
-  let bogus : CandidateRule := {
-    ty := .fix16
-    lhs := .fXor (.fVar 0) (.fVar 1)
-    rhs := .fOr (.fVar 0) (.fVar 1)
-  }
-  -- Holds on tinyBank before refutation:
-  let holdsBefore := tinyBank.all (fun inp => evalSearchExpr inp bogus.lhs == evalSearchExpr inp bogus.rhs)
-  if !holdsBefore then return false
-  match ← submitCandidateToBvDecide bogus with
-  | .refuted cex =>
-      let bank' := tinyBank ++ [cex]
-      let remaining := refilterWithBank bank' [bogus]
-      pure (bank'.length == 3 && remaining.isEmpty)
-  | _ => pure false
+  let checkOne (tinyBank : List InputTuple) (bogus : CandidateRule) : IO Bool := do
+    let holdsBefore := tinyBank.all (fun inp => evalSearchExpr inp bogus.lhs == evalSearchExpr inp bogus.rhs)
+    if !holdsBefore then return false
+    match ← submitCandidateToBvDecide bogus with
+    | .refuted cex =>
+        let bank' := tinyBank ++ [cex]
+        let remaining := refilterWithBank bank' [bogus]
+        pure (bank'.length == tinyBank.length + 1 && remaining.isEmpty)
+    | _ => pure false
+  let okXor ← checkOne
+    [{ x := 0, y := 0, z := 0 }, { x := 1, y := 0, z := 0 }]
+    { ty := .fix16, lhs := .fXor (.fVar 0) (.fVar 1), rhs := .fOr (.fVar 0) (.fVar 1) }
+  let okFixMul ← checkOne
+    [{ x := 0, y := 0, z := 0 }, { x := 256, y := 256, z := 0 }]
+    { ty := .fix16, lhs := .fMul (.fVar 0) (.fVar 1), rhs := .fMul (.fVar 0) (.fVar 0) }
+  pure (okXor && okFixMul)
 
 private def findFlagVal : List String → String → Option String
   | [], _ => none
@@ -775,6 +908,10 @@ def main (args : List String) : IO UInt32 := do
       IO.FS.writeFile outPath leanSrc
       IO.println s!"wrela-lemma-search: emitted {verified.length} verified lemmas to {outPath}"
   | none => pure ()
+  if args.contains "--test-equiv" || args.contains "--test-refutation" then
+    let okEq := selfTestHelperEquiv
+    IO.println s!"wrela-lemma-search: helper_eval_equiv_test={if okEq then "PASS" else "FAIL"}"
+    if !okEq then return 1
   if args.contains "--test-depth" then
     let t2 := (enumerateTemplates 2).length
     let t3 := (enumerateTemplates 3).length

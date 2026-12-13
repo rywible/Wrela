@@ -1296,10 +1296,15 @@ def workerStep (tokens : List String) : Option (List String) :=
             | none => some none
             | some "-" => some none
             | some trStr => (parseRewriteTrace trStr).map some
+          let hotKernels : List String :=
+            match rest[1]? with
+            | none => []
+            | some "-" => []
+            | some hkStr => (hkStr.splitOn ",").filter (fun nm => !nm.isEmpty)
           match trOpt with
           | none => some ["{\"ok\":false,\"stage\":\"trace-parse\"}"]
           | some tr? =>
-              match compileSourceProd (ofBytesList src) tr? strictProd with
+              match compileSourceProd (ofBytesList src) tr? strictProd hotKernels with
               | none => some ["{\"ok\":false,\"stage\":\"compile\",\"strictProd\":" ++ boolStr strictProd ++ "}"]
               | some out =>
                   let modeStr := match out.mode with | .optimized => "optimized" | .fallbackDev => "fallback_dev"

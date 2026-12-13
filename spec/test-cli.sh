@@ -154,4 +154,23 @@ assert len(p) < len(d), f"expected optimized wasm ({len(p)}) < dev wasm ({len(d)
 print(f"ok compile prod ({len(d)}B -> {len(p)}B)")
 PYEOF
 
+# worker compile with --hot-kernel enforcement
+python3 - "$TMP" "$EXE" <<'PYEOF'
+import json, pathlib, subprocess, sys
+tmp = pathlib.Path(sys.argv[1])
+exe = sys.argv[2]
+src_hex = (tmp / "opt.wrela").read_bytes().hex()
+cmd = (
+    f"compile {src_hex} strict t2:0:-:gamma_const_true;t1:0:-:0:-:xor_self opt_test\n"
+    f"compile {src_hex} strict t2:0:-:gamma_const_true missing_kernel\n"
+    "quit\n"
+)
+out = subprocess.check_output([exe, "worker"], input=cmd, text=True)
+lines = [json.loads(l) for l in out.splitlines() if l.strip()]
+assert len(lines) == 2, lines
+assert lines[0]["ok"] is True and lines[0]["mode"] == "optimized", lines[0]
+assert lines[1]["ok"] is False and lines[1]["strictProd"] is True, lines[1]
+print("ok worker compile hot-kernel")
+PYEOF
+
 echo "all CLI tests passed"
