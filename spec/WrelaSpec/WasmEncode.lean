@@ -671,11 +671,28 @@ def instrRefsOk (nFuncs nGlobals nLocals : Nat) (hasMem : Bool) : AuditInstr →
   | .call f => decide (f < nFuncs)
   | .localGet i | .localSet i | .localTee i => decide (i < nLocals)
   | .globalGet i => decide (i < nGlobals)
+  | .memorySize
   | .i32Load _ _ | .i64Load _ _ | .i32Load8u _ _ | .i32Load16u _ _
   | .i64Load8u _ _ | .i64Load16u _ _ | .v128Load _ _
   | .i32Store _ _ | .i32Store8 _ _ | .i32Store16 _ _
   | .i64Store _ _ | .i64Store8 _ _ | .i64Store16 _ _ | .v128Store _ _ => hasMem
   | _ => true
+
+/-- Structured `else` placement check: `else` may appear at most once and only
+    directly inside an open `if` block (never at top level, inside `block`/`loop`,
+    or duplicated). -/
+def elseOkAux : List Bool → List AuditInstr → Bool
+  | st, [] => st.isEmpty
+  | st, .block _ _ :: rest => elseOkAux (false :: st) rest
+  | st, .loop _ _ :: rest => elseOkAux (false :: st) rest
+  | st, .if_ _ _ :: rest => elseOkAux (true :: st) rest
+  | true :: st, .else_ :: rest => elseOkAux (false :: st) rest
+  | _, .else_ :: _ => false
+  | _ :: st, .end_ :: rest => elseOkAux st rest
+  | [], .end_ :: _ => false
+  | st, _ :: rest => elseOkAux st rest
+
+def bodyElseOk (body : List AuditInstr) : Bool := elseOkAux [] body
 
 /-- The determinism / opcode-subset binary audit: acceptance by `decodeAuditWasm`.
     Note: `decodeAuditWasm` checks opcode-subset safety and structural section
@@ -713,6 +730,7 @@ def wellFormedAudit (m : AuditModule) : Bool :=
   (m.memPages == 0 || m.exports.all (fun e => !(e.1 == "memory"))) &&
   m.funcBodies.all (fun body => body.all (instrOk m.types)) &&
   m.funcBodies.all bodyLabelOk &&
+  m.funcBodies.all bodyElseOk &&
   (List.range m.funcBodies.length).all (fun i =>
     match m.funcTypeIdx[i]?, m.funcLocals[i]?, m.funcBodies[i]? with
     | some ti, some ls, some body =>
@@ -2296,7 +2314,7 @@ theorem decode_encode_audit (m : AuditModule) (h : wellFormedAudit m = true) :
         decide_eq_true_eq, beq_iff_eq, and_assoc] at h
       obtain ⟨ht1, ht2, hlen1, hlen2, hidx, hlocs, hbodies1, hbodies2, hpages,
         hgloblen, hexplen, hdatalen, hexpidx, hexpchars128, _hexpnodup, _hexpmem,
-        hinstrk, hlabelok, _hrefsok, _hdatanem, hdatabounds,
+        hinstrk, hlabelok, _helseok, _hrefsok, _hdatanem, hdatabounds,
         hencT, hencF, hencG, hencE, hencC, hencD⟩ := h
       have hexpchars : ∀ x ∈ exports, ∀ c ∈ x.1.toList, c.toNat < 256 := fun x hx c hc =>
         Nat.lt_trans (hexpchars128 x hx c hc) (by decide)
@@ -3061,7 +3079,7 @@ theorem wellFormedAudit_initialMem_some (m : AuditModule) (h : wellFormedAudit m
     simp only [wellFormedAudit, Bool.and_eq_true, List.all_eq_true,
       decide_eq_true_eq, beq_iff_eq, and_assoc] at h
     intro s hs
-    exact (h.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 s hs).2.2
+    exact (h.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 s hs).2.2
   have hfold : ∀ (segs : List (Nat × List UInt8)) (mem0 : List UInt8),
       mem0.length = m.memPages * 65536 →
       (∀ s ∈ segs, s.1 + s.2.length ≤ m.memPages * 65536) →

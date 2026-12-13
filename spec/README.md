@@ -364,19 +364,26 @@ Phase 6 notes:
     export names), `compileDev prog` satisfies `wellFormedAudit`,
     round-trips identically through `decodeAuditWasm`, and passes
     `passesBinaryAudit`.
-  - `compileDev_sound_mem` / `compileDev_sound` and
-    `compileDev_sound_step_mem` / `compileDev_sound_step`: universal
-    forward simulation over `RuntimeProgOk prog` and arbitrary
-    well-formed initial memory `mem` (`mem.WF`) — proving exact
-    return-value equality, byte-for-byte linear-memory equality
-    (`wasmMemOf m2`), and FNV-1a-64 `stateHash` equality
-    (`stateHashBytes (ofBytesList ((wasmMemOf m2).take 1024)) =
-    stateHash m2`). Soundness is one-directional on defined
-    (in-bounds, non-trapping) executions and is bounded by the
-    explicit `progSize prog ≤ 1000` proof ceiling.
+  - `compileDev_sound_mem` / `compileDev_sound` (pure return-value
+    soundness for `evalPure`: `compileDev_sound_mem` quantifies over
+    arbitrary well-formed initial memory `mem` (`mem.WF`) via
+    `evalWasmCallMem`, and `compileDev_sound` instantiates it on
+    `withTable prog defaultMem` via `evalWasmCall`) and
+    `compileDev_sound_step_mem` / `compileDev_sound_step` (step
+    soundness for `evalStep`: `compileDev_sound_step_mem` quantifies
+    over arbitrary `mem` (`mem.WF`) and proves exact return-value
+    equality, byte-for-byte linear-memory equality `wasmMemOf m2`,
+    and FNV-1a-64 `stateHash` equality
+    `stateHashBytes (ofBytesList ((wasmMemOf m2).take 1024)) =
+    stateHash m2`; `compileDev_sound_step` instantiates it on
+    `withTable prog defaultMem`). Soundness is one-directional on
+    defined (in-bounds, non-trapping) executions and is bounded by
+    the explicit `progSize prog ≤ 1000` proof ceiling.
   - Non-vacuity witness (`runtimeProgOk_witness`,
-    `runtimeWitness_helper_compiled`): in-repo machine-checked
-    inhabitation of `RuntimeProgOk` and `compileDev_sound_mem` on a
-    multi-function program exercising loops, calls, `match`,
-    `catchBreak`, `v128` SIMD, `fix16`, and non-zero `input`/`state`/
-    `output` buffers.
+    `runtimeWitness_helper_compiled`): `runtimeProgOk_witness` proves
+    `RuntimeProgOk` for a multi-function program (`helper` + `step`)
+    exercising loops, calls, `match`, `catchBreak`, `v128` SIMD,
+    `fix16`, and `input`/`state`/`output` segments;
+    `runtimeWitness_helper_compiled` instantiates
+    `compileDev_sound_mem` on `helper` with non-zero `input` memory
+    (`runtimeWitnessMem`) to prove concrete return-value agreement.
