@@ -1,9 +1,10 @@
 /-
-  WrelaSpec.Audit — Phase 2 axiom audit gate.
+  WrelaSpec.Audit — Certified compiler axiom audit gate (Phases 1–5).
 
-  Prints the exact Lean kernel axiom footprint of the 72 curated top-level
+  Prints the exact Lean kernel axiom footprint of the 74 curated top-level
   theorems across `AntiVacuity`, `WasmEncode`, `CompileDev`, `CompileDevSound`,
-  `Rvsdg`, `RewriteRules`, `CompileProd`, `Theorems`, `Render`, and `Gen`.
+  `Rvsdg`, `RewriteRules`, `CompileProd`, `Schedules`, `Theorems`, `Render`,
+  and `Gen`.
   Used by `spec/check-axioms.sh` to enforce that each audited theorem depends
   solely on Lean core axioms (`propext`, `Quot.sound`, `Classical.choice`).
 -/
@@ -88,6 +89,10 @@ import WrelaSpec
 #print axioms WrelaSpec.aosToSoa_soaToAos
 #print axioms WrelaSpec.dirty_bit_union_compose
 #print axioms WrelaSpec.swizzle_and_commute
+
+-- Phase 5: Explicit Lean per-target Schedules
+#print axioms WrelaSpec.compileWithSchedule_sound
+#print axioms WrelaSpec.compileWithSchedule_strict_no_fallback
 #print axioms WrelaSpec.applyStep_sound
 #print axioms WrelaSpec.runtimeProgOkBool_sound
 #print axioms WrelaSpec.exportNamesOkBool_sound

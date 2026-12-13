@@ -792,8 +792,8 @@ def tier1RuleGuard : Tier1Rule → String
 
 /-- Side-condition metadata for each Tier 2 rule (exact match to `applyTier2`). -/
 def tier2RuleGuard : Tier2Rule → String
-  | .gammaConstTrue => "isScalarTy ?t && maskToWidth ?v != 0"
-  | .gammaConstFalse | .thetaConstFalse => "isScalarTy ?t && maskToWidth ?v == 0"
+  | .gammaConstTrue => "isScalarTy ?t && maskToWidth ?nz != 0"
+  | .gammaConstFalse | .thetaConstFalse => "isScalarTy ?t"
   | .switchConstFold => "isScalarTy ?t"
   | .commuteIndepAssignStore | .commuteIndepStoreAssign | .commuteIndepStores => "regionsIndependent"
   | _ => "none"

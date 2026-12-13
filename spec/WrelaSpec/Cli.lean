@@ -35,6 +35,7 @@
 import WrelaSpec.Validate
 import WrelaSpec.Render
 import WrelaSpec.CompileProd
+import WrelaSpec.Schedules
 
 namespace WrelaSpec
 
@@ -1203,7 +1204,7 @@ def hasFlag (args : List String) (flag : String) : Bool :=
 
 def compileCmd (args : List String) : IO UInt32 := do
   match flagVal args "--source" with
-  | none => usage "compile --source F [--out W] [--trace T | --trace-file TF] [--strict-prod] [--hot-kernel K1,K2]"
+  | none => usage "compile --source F [--out W] [--trace T | --trace-file TF | --target T --kernel K] [--strict-prod] [--hot-kernel K1,K2]"
   | some sp => do
       let strictProd := hasFlag args "--strict-prod"
       let hotKernels : List String :=
@@ -1216,30 +1217,30 @@ def compileCmd (args : List String) : IO UInt32 := do
           IO.println "{\"ok\":false,\"stage\":\"io\"}"
           IO.Process.exit 1
       | some source => do
-          let traceOpt ←
-            match flagVal args "--trace", flagVal args "--trace-file" with
-            | some tStr, _ =>
-                match parseRewriteTrace tStr with
-                | some tr => pure (some (some tr))
-                | none => pure none
-            | none, some tf => do
-                match ← readFileBytes tf with
-                | none => pure none
-                | some bs =>
-                    let txt := String.ofList ((byteList bs).map (fun b => Char.ofNat b.toNat))
-                    match parseRewriteTrace txt with
-                    | some tr => pure (some (some tr))
-                    | none => pure none
-            | none, none => pure (some none)
-          match traceOpt with
+          -- Optional explicit Lean per-target schedule lookup (`--target <cpu> --kernel <name>`).
+          let targetRes ←
+            match flagVal args "--target" with
+            | none => pure (some (none : Option (CpuTarget × String)))
+            | some tName =>
+                match CpuTarget.ofString tName, flagVal args "--kernel" with
+                | some tgt, some kn => pure (some (some (tgt, kn)))
+                | _, _ => pure none
+          match targetRes with
           | none => do
-              IO.println "{\"ok\":false,\"stage\":\"trace-parse\"}"
+              IO.println "{\"ok\":false,\"stage\":\"target-parse\"}"
               IO.Process.exit 1
-          | some tr? => do
-              match compileSourceProd source tr? strictProd hotKernels with
+          | some (some (tgt, kn)) => do
+              let outOpt :=
+                match oraclePipeline source with
+                | none => none
+                | some (prog, tableBytes) =>
+                    compileWithSchedule { prog with tableBytes := tableBytes }
+                      defaultTargetSchedules tgt kn strictProd
+              match outOpt with
               | none => do
-                  IO.println ("{\"ok\":false,\"stage\":\"compile\",\"strictProd\":" ++
-                    boolStr strictProd ++ "}")
+                  IO.println ("{\"ok\":false,\"stage\":\"compile\",\"target\":\"" ++
+                    escapeJson tgt.name ++ "\",\"kernel\":\"" ++ escapeJson kn ++
+                    "\",\"strictProd\":" ++ boolStr strictProd ++ "}")
                   IO.Process.exit 1
               | some out => do
                   let modeStr := match out.mode with
@@ -1250,14 +1251,61 @@ def compileCmd (args : List String) : IO UInt32 := do
                   | some outPath => do
                       IO.FS.writeBinFile outPath out.wasm
                       IO.println ("{\"ok\":true,\"mode\":\"" ++ modeStr ++
+                        "\",\"target\":\"" ++ escapeJson tgt.name ++
+                        "\",\"kernel\":\"" ++ escapeJson kn ++
                         "\",\"wasmBytes\":" ++ toString bs.length ++
                         ",\"out\":\"" ++ escapeJson outPath ++ "\"}")
                       return 0
                   | none => do
                       IO.println ("{\"ok\":true,\"mode\":\"" ++ modeStr ++
+                        "\",\"target\":\"" ++ escapeJson tgt.name ++
+                        "\",\"kernel\":\"" ++ escapeJson kn ++
                         "\",\"wasmBytes\":" ++ toString bs.length ++
                         ",\"wasmHex\":\"" ++ hexEncode bs ++ "\"}")
                       return 0
+          | some none => do
+              let traceOpt ←
+                match flagVal args "--trace", flagVal args "--trace-file" with
+                | some tStr, _ =>
+                    match parseRewriteTrace tStr with
+                    | some tr => pure (some (some tr))
+                    | none => pure none
+                | none, some tf => do
+                    match ← readFileBytes tf with
+                    | none => pure none
+                    | some bs =>
+                        let txt := String.ofList ((byteList bs).map (fun b => Char.ofNat b.toNat))
+                        match parseRewriteTrace txt with
+                        | some tr => pure (some (some tr))
+                        | none => pure none
+                | none, none => pure (some none)
+              match traceOpt with
+              | none => do
+                  IO.println "{\"ok\":false,\"stage\":\"trace-parse\"}"
+                  IO.Process.exit 1
+              | some tr? => do
+                  match compileSourceProd source tr? strictProd hotKernels with
+                  | none => do
+                      IO.println ("{\"ok\":false,\"stage\":\"compile\",\"strictProd\":" ++
+                        boolStr strictProd ++ "}")
+                      IO.Process.exit 1
+                  | some out => do
+                      let modeStr := match out.mode with
+                        | .optimized => "optimized"
+                        | .fallbackDev => "fallback_dev"
+                      let bs := byteList out.wasm
+                      match flagVal args "--out" with
+                      | some outPath => do
+                          IO.FS.writeBinFile outPath out.wasm
+                          IO.println ("{\"ok\":true,\"mode\":\"" ++ modeStr ++
+                            "\",\"wasmBytes\":" ++ toString bs.length ++
+                            ",\"out\":\"" ++ escapeJson outPath ++ "\"}")
+                          return 0
+                      | none => do
+                          IO.println ("{\"ok\":true,\"mode\":\"" ++ modeStr ++
+                            "\",\"wasmBytes\":" ++ toString bs.length ++
+                            ",\"wasmHex\":\"" ++ hexEncode bs ++ "\"}")
+                          return 0
 
 def exportRulesCmd : IO UInt32 := do
   IO.println exportRewriteCatalogJson

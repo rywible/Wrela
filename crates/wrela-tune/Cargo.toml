@@ -1,0 +1,16 @@
+[package]
+name = "wrela-tune"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Syntax-blind, semantics-blind egg e-graph auto-tuner and in-process Wasmtime benchmarker for .Wrela hot kernels"
+
+[dependencies]
+egg.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+wrela-host = { path = "../wrela-host" }
+
+[[bin]]
+name = "wrela-tune"
+path = "src/main.rs"
