@@ -340,10 +340,22 @@ def parseParamListF : Nat → List Token →
         | _ => none)
   | _, _ => none
 
+/-- Allowed surface attributes: function kinds (`pure`, `step`,
+    `observe`, `eval`, `init`) and observable API/ABI/staging
+    constructs (`comptime`, `reversible`, `bounds_fn`, `bake_lut4`,
+    `morton`). Manual tuning hints (`@unroll`, `@slice`, `@bitslice`,
+    `@incremental`, `@fuse_ticks`) are rejected at parse time. -/
+def allowedSurfaceAttr : String → Bool
+  | "pure" | "step" | "observe" | "eval" | "init"
+  | "comptime" | "reversible" | "bounds_fn" | "bake_lut4" | "morton" => true
+  | _ => false
+
 def parseAttrsF : Nat → List Token → Option (List String × List Token)
   | 0, toks => some ([], toks)
   | fuel + 1, .at :: .ident name :: rest =>
-      (parseAttrsF fuel rest).map (fun (as, r2) => (name :: as, r2))
+      if allowedSurfaceAttr name then
+        (parseAttrsF fuel rest).map (fun (as, r2) => (name :: as, r2))
+      else none
   | _, toks => some ([], toks)
 
 def parseFnF : Nat → List Token → Option (SurfFn × List Token)
@@ -466,6 +478,25 @@ theorem parseWithCov_eq_some {toks : List Token} {p : SurfProg}
       · intro ⟨h1, h2⟩
         subst h1
         exact ⟨rfl, h2.symm⟩
+
+/-- Phase 1 surface-syntax lock: manual tuning hints are rejected at
+    parse time while observable API/ABI attributes are accepted. -/
+theorem parse_rejects_tuning_hints :
+    parse [.at, .ident "unroll", .at, .ident "pure", .ident "fn",
+           .ident "f", .lparen, .rparen, .lbrace, .rbrace] = none ∧
+    parse [.at, .ident "slice", .at, .ident "pure", .ident "fn",
+           .ident "f", .lparen, .rparen, .lbrace, .rbrace] = none ∧
+    parse [.at, .ident "bitslice", .at, .ident "pure", .ident "fn",
+           .ident "f", .lparen, .rparen, .lbrace, .rbrace] = none ∧
+    parse [.at, .ident "incremental", .at, .ident "pure", .ident "fn",
+           .ident "f", .lparen, .rparen, .lbrace, .rbrace] = none ∧
+    parse [.at, .ident "fuse_ticks", .at, .ident "pure", .ident "fn",
+           .ident "f", .lparen, .rparen, .lbrace, .rbrace] = none ∧
+    (parse [.at, .ident "reversible", .at, .ident "bounds_fn",
+            .at, .ident "morton", .at, .ident "comptime",
+            .at, .ident "bake_lut4", .at, .ident "pure", .ident "fn",
+            .ident "f", .lparen, .rparen, .lbrace, .rbrace]).isSome = true := by
+  decide
 
 end WrelaSpec
 

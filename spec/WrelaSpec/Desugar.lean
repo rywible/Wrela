@@ -329,19 +329,23 @@ def desugarStmt (retTy : Ty) (scope : Scope) : SurfStmt → Option CoreStmt
       if retTy == .void then some (.returnStmt (.lit .void 0)) else none
 end
 
-def optAttrs : List String :=
-  ["unroll", "bitslice", "fuse_ticks", "incremental", "slice", "morton"]
+/-- Observable API/ABI surface attributes preserved as surface syntax
+    (no-op metadata once lowered to `CoreAST`; manual tuning hints
+    `@unroll`, `@bitslice`, `@fuse_ticks`, `@incremental`, `@slice`
+    are excluded from both `Parse.lean` and `Desugar.lean`). -/
+def surfaceAbiAttrs : List String :=
+  ["reversible", "bounds_fn", "bake_lut4", "morton"]
 
 /-- Function kind from attributes: exactly one kind attribute
-    required; `@comptime` sets the flag; optimization attributes
-    are dropped; anything else is rejected. -/
+    required; `@comptime` sets the flag; observable API/ABI
+    attributes are accepted; anything else is rejected. -/
 def fnKindOfAttrs (attrs : List String) : Option (FnKind × Bool) :=
   let kinds := attrs.filter (fun a =>
     a == "pure" || a == "step" || a == "observe" || a == "eval" ||
       a == "init")
   let known : List String :=
     ["pure", "step", "observe", "eval", "init", "comptime"] ++
-      optAttrs
+      surfaceAbiAttrs
   if attrs.any (fun a => !known.contains a) then none
   else if kinds.length != 1 then none
   else

@@ -14,5 +14,9 @@ import WrelaSpec.Contracts
 import WrelaSpec.WasmAudit
 import WrelaSpec.WasmEncode
 import WrelaSpec.Validate
+import WrelaSpec.CompileDevCore
+import WrelaSpec.CompileDevArith
 import WrelaSpec.CompileDev
+import WrelaSpec.CompileDevSteps
+import WrelaSpec.CompileDevSound
 import WrelaSpec.Cli

@@ -5570,13 +5570,14 @@ theorem toksOfTy_length_pos (ty : Ty) : 1 ≤ (toksOfTy ty).length := by
 
 theorem parseAttrsF_toks : ∀ (attrs : List String) (f : Nat)
     (rest : List Token),
+    (∀ a ∈ attrs, allowedSurfaceAttr a = true) →
     (∀ r, rest ≠ .at :: r) → 2 * attrs.length + 1 ≤ f →
     parseAttrsF f ((attrs.flatMap (fun a => ([Token.at, Token.ident a] : List Token))) ++ rest) =
       some (attrs, rest) := by
   intro attrs
   induction attrs with
   | nil =>
-      intro f rest hne _
+      intro f rest _ hne _
       cases f with
       | zero => rfl
       | succ F =>
@@ -5587,10 +5588,13 @@ theorem parseAttrsF_toks : ∀ (attrs : List String) (f : Nat)
               | «at» => exact absurd rfl (hne rest)
               | _ => rfl
   | cons a attrs ih =>
-      intro f rest hne hb
+      intro f rest hallow hne hb
       cases f with
       | zero => simp at hb
       | succ F =>
+          have ha : allowedSurfaceAttr a = true := hallow a (by simp)
+          have hallow' : ∀ x ∈ attrs, allowedSurfaceAttr x = true :=
+            fun x hx => hallow x (by simp [hx])
           have e1 : (a :: attrs).flatMap
                 (fun a => ([Token.at, Token.ident a] : List Token)) ++
               rest =
@@ -5600,10 +5604,10 @@ theorem parseAttrsF_toks : ∀ (attrs : List String) (f : Nat)
                   rest) := by
             simp
           rw [e1]
-          have e2 := ih F rest hne (by
+          have e2 := ih F rest hallow' hne (by
             simp only [List.length_cons] at hb ⊢
             omega)
-          simp [parseAttrsF, e2]
+          simp [parseAttrsF, ha, e2]
 
 theorem parseParamListF_toks : ∀ (ps : List (String × Ty)) (f : Nat)
     (rest : List Token),
@@ -5753,6 +5757,11 @@ theorem parseFnF_toks (f : CoreFn) (body' : SurfStmt) (seed : Nat)
                   | .void => []
                   | ty => .arrow :: toksOfTy ty) ++
                   (stmtToks body' seed ++ rest))))
+            (by
+              intro a ha
+              cases hk : f.kind <;> cases hc : f.isComptime <;>
+                simp [hk, hc, kindAttrName, allowedSurfaceAttr] at ha ⊢ <;>
+                try (rcases ha with rfl | rfl <;> rfl))
             (by intro r h; cases h)
             (by
               have hlenA : (kindAttrName f.kind ::
@@ -5796,6 +5805,11 @@ theorem parseFnF_toks (f : CoreFn) (body' : SurfStmt) (seed : Nat)
                   | .void => []
                   | ty => .arrow :: toksOfTy ty) ++
                   (stmtToks body' seed ++ rest))))
+            (by
+              intro a ha
+              cases hk : f.kind <;> cases hc : f.isComptime <;>
+                simp [hk, hc, kindAttrName, allowedSurfaceAttr] at ha ⊢ <;>
+                try (rcases ha with rfl | rfl <;> rfl))
             (by intro r h; cases h)
             (by
               have hlenA : (kindAttrName f.kind ::
