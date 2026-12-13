@@ -274,6 +274,20 @@ impl WrelaModule {
             .collect()
     }
 
+    /// Return the names of all exported functions with 0 parameters in deterministic
+    /// module order (useful for `wrela bench` default entry selection).
+    pub fn exported_zero_arg_functions(&self) -> Vec<String> {
+        self.module
+            .exports()
+            .filter_map(|e| match e.ty() {
+                wasmtime::ExternType::Func(ft) if ft.params().len() == 0 => {
+                    Some(e.name().to_string())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Instantiate the module from the pooling allocator with its active data
     /// segments (`table` @ 2048) already initialized.
     pub fn instantiate(&self) -> Result<WrelaInstance, HostError> {
@@ -509,14 +523,28 @@ impl WrelaInstance {
             .get_func(&mut self.store, fn_name)
             .ok_or_else(|| HostError::MissingExport(fn_name.to_string()))?;
         let ty = func.ty(&self.store);
-        let args: Vec<Val> = arg_vals
-            .iter()
-            .map(|a| match *a {
-                ReturnVal::I32(x) => Val::I32(x as i32),
-                ReturnVal::I64(x) => Val::I64(x as i64),
-                ReturnVal::V128(x) => Val::V128(x.into()),
-            })
-            .collect();
+        let param_tys: Vec<ValType> = ty.params().collect();
+        if param_tys.len() != arg_vals.len() {
+            return Err(HostError::UnsupportedValType(format!(
+                "function {fn_name:?} expects {} args, got {}",
+                param_tys.len(),
+                arg_vals.len()
+            )));
+        }
+        let mut args = Vec::with_capacity(arg_vals.len());
+        for (idx, (expected_ty, a)) in param_tys.iter().zip(arg_vals.iter()).enumerate() {
+            let v = match (expected_ty, *a) {
+                (ValType::I32, ReturnVal::I32(x)) => Val::I32(x as i32),
+                (ValType::I64, ReturnVal::I64(x)) => Val::I64(x as i64),
+                (ValType::V128, ReturnVal::V128(x)) => Val::V128(x.into()),
+                (et, got) => {
+                    return Err(HostError::UnsupportedValType(format!(
+                        "arg #{idx} of {fn_name:?}: expected {et:?}, got {got:?}"
+                    )));
+                }
+            };
+            args.push(v);
+        }
         let mut results = Vec::with_capacity(ty.results().len());
         for r in ty.results() {
             let v = match r {

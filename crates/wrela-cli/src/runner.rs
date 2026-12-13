@@ -804,12 +804,13 @@ pub fn run_bench(
 ) -> Result<BenchReport, CliError> {
     let host = WrelaHost::new_default()?;
     let module = host.compile(wasm_bytes)?;
-    let exports = module.exported_functions();
+    let zero_arg_exports = module.exported_zero_arg_functions();
     let fn_name = match explicit_fn {
         Some(f) => f.to_string(),
-        None => exports
+        None => zero_arg_exports
             .first()
             .cloned()
+            .or_else(|| module.exported_functions().into_iter().next())
             .ok_or(CliError::NoBenchmarkExport)?,
     };
 
