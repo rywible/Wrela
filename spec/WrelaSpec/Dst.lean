@@ -4,24 +4,28 @@
   Drives deterministic simulation testing of the certified compiler against
   physical-silicon Wasmtime (`crates/wrela-exec` built on `crates/wrela-host`):
   - Spawns persistent `wrela-exec` worker processes across CPU cores with
-    `IO.asTask` (`Task.Priority.dedicated`).
-  - Generates hostile valid `.Wrela` source programs (`genRenderableCoreProg` +
-    `render`, plus seed-driven edge/grammar/SIMD/comptime templates) and
-    mutated invalid byte strings (`mutateByte` + banned tuning hints).
-  - Compiles valid programs with `compileSourceToWasm` / `compileDevBytes`,
-    checks `passesBinaryAudit` + `decodeAuditWasm`, runs both Lean `evalStep`
-    and physical Wasmtime (`wrela-exec`), and asserts exact raw-byte equality
-    on `state` (1024 B), `output` (1024 B), `stateHash` (FNV-1a-64), and
-    scalar return value bits.
+    `IO.asTask` (`Task.Priority.dedicated`) and reaps every child cleanly via
+    the explicit `0xFFFF_FFFF` shutdown sentinel + `try ... finally`.
+  - Generates genuinely diverse random well-typed `fnRoundTripOk` `CoreProg`s
+    (`genRandomRenderableProg`) rendered through the hostile `Render.render`
+    unparser (enforcing a strict non-vacuity distinctness gate), PLUS
+    seed-parameterized edge/grammar/all-23-`v128`-SIMD/comptime/table sources
+    and `mutateByte` invalid byte strings + banned tuning hints.
+  - Compiles valid programs with `compileDevBytes`, checks `passesBinaryAudit`,
+    `decodeAuditWasm`, and `wellFormedAudit`, runs both Lean `evalStep` and
+    physical Wasmtime (`wrela-exec`), and asserts exact raw-byte equality on
+    `state` (1024 B), `output` (1024 B), FNV-1a-64 `stateHash`, `evalSeg` hash,
+    `scratch` hash, `input`/`table` immutability, AND Wasm return type + bits.
   - Enforces mandatory `CovMask` gates across BOTH all 13 semantic edge bits
     (`0x1fff`) and all 23 grammar production bits (`0x7fffff`).
-  - Includes deterministic AST shrinking (`shrinkCounterexample`) to minimize
-    any failing counterexample.
+  - Includes deterministic, failure-category-preserving AST shrinking
+    (`shrinkCounterexample`) with a self-test verifying BOTH strict size
+    reduction AND continued reproduction of the exact failure category.
   - Includes a 25-mutant compiler sabotage suite (`sabotageMutants`) requiring
     100% (25/25) mutant kill rate within a fixed seed budget.
 
-  TCB hygiene: zero `sorry`, `admit`, `Float`, `native_decide`, `partial`, or
-  `unsafe`.
+  TCB hygiene: zero `sorry`, `admit`, `axiom`, `constant`, `Float`,
+  `native_decide`, `partial`, or `unsafe`.
 -/
 import WrelaSpec.AntiVacuity
 
@@ -56,7 +60,8 @@ def getU128LE (ba : ByteArray) (off : Nat) : Nat :=
   let hi := (getU64LE ba (off + 8)).toNat
   lo + hi * (2 ^ 64)
 
-/-- Read exactly `need` bytes from a pipe handle using bounded retries (zero `partial`). -/
+/-- Read exactly `need` bytes from a pipe handle using bounded retries
+    (zero `partial`, O(1) fast path on single-chunk reads). -/
 def readExactAux (h : IO.FS.Handle) : Nat → Nat → ByteArray → IO ByteArray
   | 0, need, acc =>
       if need == 0 then pure acc
@@ -68,18 +73,22 @@ def readExactAux (h : IO.FS.Handle) : Nat → Nat → ByteArray → IO ByteArray
         let chunk ← h.read need.toUSize
         if chunk.size == 0 then
           throw (IO.userError s!"unexpected EOF from wrela-exec ({need} bytes remaining)")
+        else if chunk.size == need && acc.size == 0 then
+          pure chunk
         else
-          let next := acc ++ chunk
-          readExactAux h fuel (need - chunk.size) next
+          readExactAux h fuel (need - chunk.size) (acc ++ chunk)
 
 def readExact (h : IO.FS.Handle) (need : Nat) : IO ByteArray :=
-  readExactAux h (need + 64) need ByteArray.empty
+  if need == 0 then pure ByteArray.empty
+  else readExactAux h (need + 64) need ByteArray.empty
 
 structure ExecResponse where
   status : UInt8
   fuelUsed : UInt64
   stateHash : UInt64
-  hasReturn : Bool
+  evalHash : UInt64
+  scratchHash : UInt64
+  retTypeTag : UInt8 -- 0=none/void, 1=i32, 2=i64, 3=v128
   returnBits : Nat
   stateBytes : ByteArray
   outputBytes : ByteArray
@@ -111,34 +120,56 @@ def ExecWorker.call (w : ExecWorker) (wasmBytes : ByteArray) (fnName : String)
   req := req ++ wasmBytes ++ fnBytes ++ stateBytes ++ inputBytes
   w.stdin.write req
   w.stdin.flush
-  -- Header: 1 (status) + 8 (fuel) + 8 (hash) + 1 (hasRet) + 16 (retBits) + 4 (stLen) + 4 (outLen) = 42 B
-  let hdr ← readExact w.child.stdout 42
+  -- Header: 1 (status) + 8 (fuel) + 8 (stateHash) + 8 (evalHash) + 8 (scratchHash)
+  --       + 1 (retType) + 16 (retBits) + 4 (stLen) + 4 (outLen) = 58 B
+  let hdr ← readExact w.child.stdout 58
   let status := hdr.get! 0
   let fuelUsed := getU64LE hdr 1
   let stHash := getU64LE hdr 9
-  let hasRet := hdr.get! 17 != 0
-  let retBits := getU128LE hdr 18
-  let stLen := (getU32LE hdr 34).toNat
-  let outLen := (getU32LE hdr 38).toNat
+  let evHash := getU64LE hdr 17
+  let scHash := getU64LE hdr 25
+  let retType := hdr.get! 33
+  let retBits := getU128LE hdr 34
+  let stLen := (getU32LE hdr 50).toNat
+  let outLen := (getU32LE hdr 54).toNat
+  if status == 0 then
+    if stLen != 1024 || outLen != 1024 then
+      throw (IO.userError s!"wrela-exec protocol error: expected 1024/1024 on status=0, got {stLen}/{outLen}")
+  else
+    if stLen != 0 || outLen != 0 then
+      throw (IO.userError s!"wrela-exec protocol error: expected 0/0 on status={status}, got {stLen}/{outLen}")
   let stBs ← readExact w.child.stdout stLen
   let outBs ← readExact w.child.stdout outLen
   pure {
     status := status
     fuelUsed := fuelUsed
     stateHash := stHash
-    hasReturn := hasRet
+    evalHash := evHash
+    scratchHash := scHash
+    retTypeTag := retType
     returnBits := retBits
     stateBytes := stBs
     outputBytes := outBs
   }
 
 def ExecWorker.close (w : ExecWorker) : IO UInt32 := do
-  -- Send explicit shutdown sentinel (0xFFFF_FFFF) and reap child process cleanly.
-  w.stdin.write (pushU32LE ByteArray.empty 0xffffffff)
-  w.stdin.flush
+  -- Best-effort shutdown sentinel so even if the child already exited we still reap it.
+  try
+    w.stdin.write (pushU32LE ByteArray.empty 0xffffffff)
+    w.stdin.flush
+  catch _ =>
+    pure ()
   w.child.wait
 
-/-! ## 2. Deterministic PRNG & Seed-Driven Hostile Program Corpus -/
+/-- Run an IO action with a persistent `ExecWorker`, guaranteeing child reaping on exit or error. -/
+def withExecWorker (execPath : String) (f : ExecWorker → IO α) : IO α := do
+  let w ← ExecWorker.spawn execPath
+  try
+    f w
+  finally
+    let _ ← w.close
+
+/-! ## 2. Deterministic PRNG, Constructive Random `fnRoundTripOk` Generator & Corpus -/
 
 /-- SplitMix64 step (pure `UInt64`, zero `Float`). -/
 def sm64 (x : UInt64) : UInt64 :=
@@ -154,24 +185,135 @@ def pickNat (seed : Nat) (bound : Nat) : Nat :=
 def dstBuf1024 (seed : Nat) : ByteArray :=
   ofBytesList (genBuffers seed 1024)
 
-/-- 13-bit required semantic `CovMask` (`0x1fff`):
-    sat8, sat16, fixCarry, loop0, loop1, loopGt8, match, scratch,
-    sat8Min, sat8Max, sat16Min, sat16Max, matchDefault. -/
+/-- 13-bit required semantic `CovMask` (`0x1fff`). -/
 def requiredSemanticMask : BitVec 64 := 0x1fff
 
-/-- 23-bit required grammar `surfCovMask` (`0x7fffff`):
-    all 23 surface AST productions (`fn`, `decl`, `assign`, `store`, `if`,
-    `while`, `for`, `comptime_for`, `match`, `return`, `break`, `callStmt`,
-    `bake_lut4`, `@comptime`, `block`, `binop`, `unop`, `lit`, `var`, `load`,
-    `call`, `size_of`/`align_of`, `cast`). -/
+/-- 23-bit required grammar `surfCovMask` (`0x7fffff`). -/
 def requiredGrammarMask : BitVec 64 := 0x7fffff
+
+-- Constructive random well-typed `fnRoundTripOk` `CoreProg` generator driven by `seed`,
+-- rendered through `Render.render` (hostile comments/whitespace/CRLF/parens).
+
+def randI32BinOp (k : Nat) : BinOp :=
+  match k % 14 with
+  | 0 => .add | 1 => .sub | 2 => .mul | 3 => .band | 4 => .bor
+  | 5 => .bxor | 6 => .shl | 7 => .shr | 8 => .lt | 9 => .le
+  | 10 => .eq | 11 => .ne | 12 => .gt | _ => .ge
+
+def randI32Leaf (seed : Nat) : CoreExpr :=
+  match pickNat seed 8 with
+  | 0 => .var "a"
+  | 1 => .var "b"
+  | 2 => .var "c"
+  | 3 => .loadE .input (.lit .i32 (BitVec.ofNat 128 (4 * pickNat (seed + 3) 4))) .i32
+  | 4 => .loadE .state (.lit .i32 (BitVec.ofNat 128 (4 * pickNat (seed + 5) 4))) .i32
+  | 5 => .lit .i32 (BitVec.ofNat 128 (pickNat (seed + 7) 500))
+  | 6 => .unop .i32 .bnot (.var "a")
+  | _ => .unop .i32 .neg (.var "b")
+
+def randI32Expr : Nat → Nat → CoreExpr
+  | 0, seed => randI32Leaf seed
+  | d + 1, seed =>
+      let kind := pickNat (seed * 3 + d) 10
+      if kind < 5 then
+        let op := randI32BinOp (pickNat (seed * 5 + d) 14)
+        .binop .i32 op (randI32Expr d (seed * 7 + 1)) (randI32Expr d (seed * 11 + 2))
+      else if kind == 5 then
+        -- Safe non-zero divisor for Euclidean div/rem
+        let dval := 1 + pickNat (seed * 13 + d) 31
+        let op := if pickNat (seed + d) 2 == 0 then BinOp.div else BinOp.rem
+        .binop .i32 op (randI32Expr d (seed * 17 + 3)) (.lit .i32 (BitVec.ofNat 128 dval))
+      else if kind == 6 then
+        let un := match pickNat (seed * 19 + d) 3 with | 0 => UnOp.neg | 1 => UnOp.bnot | _ => UnOp.lnot
+        .unop .i32 un (randI32Expr d (seed * 23 + 4))
+      else if kind == 7 then
+        -- v128 lane expression lowered back to i32 via extract8 + cast
+        let laneOp := match pickNat (seed * 29 + d) 6 with
+          | 0 => LaneOp.satAdd8 | 1 => LaneOp.satSub8 | 2 => LaneOp.satUAdd8
+          | 3 => LaneOp.satUSub8 | 4 => LaneOp.shl8 | _ => LaneOp.shrS8
+        let v1 : CoreExpr := .laneE .splat8 (randI32Leaf (seed + 31)) (.lit .i32 0)
+        let v2 : CoreExpr := if laneOp == .shl8 || laneOp == .shrS8 then
+            .lit .i32 (BitVec.ofNat 128 (pickNat (seed + 37) 7))
+          else .laneE .splat8 (randI32Leaf (seed + 41)) (.lit .i32 0)
+        .castE .i32 (.laneE (.extract8 (pickNat (seed + 43) 16)) (.laneE laneOp v1 v2) (.lit .i32 0))
+      else
+        randI32Leaf (seed * 31 + d)
+
+def randStmt : Nat → Nat → CoreStmt
+  | 0, seed =>
+      let dst := match pickNat seed 3 with | 0 => "a" | 1 => "b" | _ => "c"
+      .assign dst (randI32Expr 1 (seed * 5 + 1))
+  | d + 1, seed =>
+      match pickNat (seed * 7 + d) 6 with
+      | 0 =>
+          let dst := match pickNat (seed + 1) 3 with | 0 => "a" | 1 => "b" | _ => "c"
+          .assign dst (randI32Expr 2 (seed * 11 + d))
+      | 1 =>
+          .ifStmt (randI32Expr 1 (seed * 13 + 1))
+            (randStmt d (seed * 17 + 2))
+            (randStmt d (seed * 19 + 3))
+      | 2 =>
+          let scr := .binop .i32 .band (randI32Leaf (seed + 23)) (.lit .i32 3)
+          .matchStmt scr
+            (.cons 0 (randStmt d (seed * 29 + 1))
+              (.cons 1 (randStmt d (seed * 31 + 2)) .nil))
+            (randStmt d (seed * 37 + 3))
+      | 3 =>
+          -- Bounded random loop (0..5 iterations, guaranteed terminating)
+          let lim := pickNat (seed * 41 + d) 6
+          let dst := match pickNat (seed * 43 + 1) 3 with | 0 => "a" | 1 => "b" | _ => "c"
+          .seq (.assign "i" (.lit .i32 0))
+            (.whileStmt (.binop .i32 .lt (.var "i") (.lit .i32 (BitVec.ofNat 128 lim)))
+              (.seq (.assign dst (randI32Expr 1 (seed * 43 + 7)))
+                    (.assign "i" (.binop .i32 .add (.var "i") (.lit .i32 1)))))
+      | 4 =>
+          -- Ephemeral scratch write (must never leak to state)
+          let off := 4 * pickNat (seed * 47 + d) 4
+          .store ⟨.scratch, 0, 256, true⟩ (.lit .i32 (BitVec.ofNat 128 off)) .i32
+            (randI32Expr 1 (seed * 53 + 1))
+      | _ =>
+          .seq (randStmt d (seed * 59 + 1)) (randStmt d (seed * 61 + 2))
+
+/-- Constructive random well-typed, `renderableBool`-valid `CoreProg` generator.
+    Guaranteed to produce diverse, non-default programs that round-trip through
+    the hostile `Render.render` unparser (`lex → parse → desugar`). -/
+def genRandomRenderableProg (seed : Nat) : CoreProg :=
+  let slIn : SliceRef := ⟨.input, 0, 1024, false⟩
+  let slSt : SliceRef := ⟨.state, 0, 1024, true⟩
+  let slOut : SliceRef := ⟨.output, 0, 1024, true⟩
+  let slScr : SliceRef := ⟨.scratch, 0, 256, true⟩
+  let stOff := 4 * pickNat (seed * 3 + 1) 4
+  let outOff := 4 * pickNat (seed * 5 + 2) 4
+  let initA := .assign "a" (.loadE .input (.lit .i32 0) .i32)
+  let initB := .assign "b" (.loadE .state (.lit .i32 0) .i32)
+  let initC := .assign "c" (.lit .i32 (BitVec.ofNat 128 (1 + pickNat (seed * 7 + 3) 999)))
+  let s1 := randStmt 1 (seed * 11 + 1)
+  let s2 := randStmt 1 (seed * 13 + 2)
+  let finExpr := .binop .i32 .add (.binop .i32 .bxor (.var "a") (.var "b")) (.var "c")
+  let storeSt := .store slSt (.lit .i32 (BitVec.ofNat 128 stOff)) .i32 finExpr
+  let storeOut := .store slOut (.lit .i32 (BitVec.ofNat 128 outOff)) .i32 (.var "a")
+  let ret := .returnStmt finExpr
+  let body :=
+    .seq initA (.seq initB (.seq initC (.seq s1 (.seq s2 (.seq storeSt (.seq storeOut ret))))))
+  let fn : CoreFn := {
+    name := "step"
+    kind := .step
+    isComptime := false
+    params := []
+    locals := [("a", .i32), ("b", .i32), ("c", .i32), ("i", .i32), ("__call_void", .void)]
+    slices := [slIn, slSt, slOut, slScr]
+    retTy := .i32
+    body := body
+  }
+  { fns := [fn], tableBytes := ofBytesList [] }
 
 /-- Curated seed-parameterized `.Wrela` source generator covering EVERY
     grammar production, EVERY semantic edge bit, ALL 23 `v128` SIMD lane ops,
     ALL scalar/fixed-point types, `i64` sat/div/rem, `bake_lut4`, `@comptime`,
     `for`/`comptime_for`/`while`/`break`/`match`, `scratch`/`eval`/`table`
-    isolation, AND `genRenderableCoreProg` + hostile `render`. -/
-def dstCaseForSeed (seed : Nat) : ByteArray × String :=
+    isolation, PLUS genuinely diverse random `CoreProg`s rendered through the
+    hostile `Render.render` unparser (40% of seeds, `seed % 20 ≥ 12`). -/
+def dstCaseForSeed (seed : Nat) : ByteArray × String × Bool :=
   let k := seed % 20
   let a := 1 + pickNat (seed * 7 + 1) 120
   let b := 1 + pickNat (seed * 13 + 3) 120
@@ -185,7 +327,7 @@ def dstCaseForSeed (seed : Nat) : ByteArray × String :=
         s!"  let y : i8 = (0 as i8) - (100 as i8) - ({b} as i8);\n" ++
         s!"  let z : i32 = (x as i32) + (y as i32) + input[0];\n" ++
         s!"  state[0] = z; output[0] = z; return z;\n}\n"
-      (srcBytes src, "step")
+      (srcBytes src, "step", false)
   | 1 =>
       -- 16-bit saturation min & max (`covSat16`, `covSat16Min`, `covSat16Max`)
       let src :=
@@ -194,7 +336,7 @@ def dstCaseForSeed (seed : Nat) : ByteArray × String :=
         s!"  let n : i16 = (0 as i16) - (25000 as i16) - (25000 as i16);\n" ++
         s!"  let r : i32 = (p as i32) + (n as i32) + ({c});\n" ++
         s!"  state[0] = r; output[0] = r; return r;\n}\n"
-      (srcBytes src, "step")
+      (srcBytes src, "step", false)
   | 2 =>
       -- Fixed-point Q8.8 (`fix16`), Q1.15 (`q15`), Q4.12 (`q12`) carries + mul (`covFixCarry`)
       let src :=
@@ -205,7 +347,7 @@ def dstCaseForSeed (seed : Nat) : ByteArray × String :=
         s!"  let q2 : q12 = (3000 as q12) + (3000 as q12);\n" ++
         s!"  let r : i32 = (f2 as i32) + (q1 as i32) + (q2 as i32) + ({a});\n" ++
         s!"  state[0] = r; output[0] = r; return r;\n}\n"
-      (srcBytes src, "step")
+      (srcBytes src, "step", false)
   | 3 =>
       -- Loops: 0-iter (`covLoop0`), 1-iter (`covLoop1`), >8-iter (`covLoopGt8`), `for`, `break`
       let src :=
@@ -216,7 +358,7 @@ def dstCaseForSeed (seed : Nat) : ByteArray × String :=
         s!"  while (i < 1) \{ s = s + ({a}); i = i + 1; }\n" ++
         s!"  for j in 0..12 \{ s = s + j; if (j == 11) \{ break; } else \{ s = s + 1; } }\n" ++
         s!"  state[0] = s; output[0] = s; return s;\n}\n"
-      (srcBytes src, "step")
+      (srcBytes src, "step", false)
   | 4 =>
       -- `match` arm hit (`covMatch`) AND default (`covMatchDefault`) + `unop` (`-`, `~`, `!`)
       let src :=
@@ -228,18 +370,18 @@ def dstCaseForSeed (seed : Nat) : ByteArray × String :=
         s!"  match (7) \{ 0 -> m2 = 1; 1 -> m2 = 2; _ -> m2 = ~({c}); }\n" ++
         s!"  let r : i32 = m1 + m2 + (-{a}) + (!0);\n" ++
         s!"  state[0] = r; output[0] = r; return r;\n}\n"
-      (srcBytes src, "step")
+      (srcBytes src, "step", false)
   | 5 =>
-      -- `scratch` isolation (`covScratch`) + `@observe` + `state` preservation
+      -- `scratch` isolation (`covScratch`) + `@observe`
       let src :=
         s!"@step fn step() -> i32 \{\n" ++
         s!"  scratch[0] = {a + b};\n" ++
         s!"  let v : i32 = scratch[0] + input[0];\n" ++
         s!"  output[0] = v; state[0] = v; return v;\n}\n" ++
         s!"@observe fn obs() \{ output[0] = {c}; }\n"
-      (srcBytes src, "step")
+      (srcBytes src, "step", false)
   | 6 =>
-      -- `v128` signed & unsigned 8-bit & 16-bit saturating add/sub (`sadd8`, `ssub8`, `sadd16`, `ssub16`, `usadd8`, `ussub8`, `usadd16`, `ussub16`)
+      -- `v128` signed & unsigned 8-bit & 16-bit saturating add/sub (8 lane ops + splat8/16 + extract8/16)
       let src :=
         s!"@step fn step() -> i32 \{\n" ++
         s!"  let va : v128 = splat8({100 + (a % 25)});\n" ++
@@ -250,9 +392,10 @@ def dstCaseForSeed (seed : Nat) : ByteArray × String :=
         s!"  let r4 : i32 = (extract16(usadd16(splat16(50000), splat16(30000)), 0) as i32) + (extract16(ussub16(splat16(100), splat16(500)), 0) as i32);\n" ++
         s!"  let r : i32 = r1 + r2 + r3 + r4;\n" ++
         s!"  state[0] = r; output[0] = r; return r;\n}\n"
-      (srcBytes src, "step")
+      (srcBytes src, "step", false)
   | 7 =>
-      -- `v128` swizzle, dot, popcnt, shifts, insert8/insert16 (`insert8(vec, val, lane)`)
+      -- Remaining 11 `v128` lane ops: swizzle, dot, popcnt, shl8, shr8, shl16, shr16, shrs8, shrs16, insert8, insert16
+      -- Combined with case 6, ALL 23 `LaneOp` constructors execute directly on Wasmtime SIMD128!
       let src :=
         s!"@step fn step() -> i32 \{\n" ++
         s!"  let v0 : v128 = insert8(splat8({a}), {(a + 37) % 120 + 1}, 1);\n" ++
@@ -260,11 +403,12 @@ def dstCaseForSeed (seed : Nat) : ByteArray × String :=
         s!"  let sw : i32 = extract8(swizzle(v0, idx), 0) as i32;\n" ++
         s!"  let dt : i32 = extract16(dot(splat16({a % 16}), splat16({b % 16})), 0) as i32;\n" ++
         s!"  let pc : i32 = extract8(popcnt(splat8({c})), 0) as i32;\n" ++
-        s!"  let sh : i32 = (extract8(shl8(splat8({a % 32}), 2), 0) as i32) + (extract8(shr8(splat8({c}), 1), 0) as i32);\n" ++
+        s!"  let sh8 : i32 = (extract8(shl8(splat8({a % 32}), 2), 0) as i32) + (extract8(shr8(splat8({c}), 1), 0) as i32) + (extract8(shrs8(splat8(-{(a % 64) + 1}), 2), 0) as i32);\n" ++
+        s!"  let sh16 : i32 = (extract16(shl16(splat16({a % 100}), 3), 0) as i32) + (extract16(shr16(splat16({c + 500}), 2), 0) as i32) + (extract16(shrs16(splat16(-{b + 300}), 3), 0) as i32);\n" ++
         s!"  let ins16 : i32 = extract16(insert16(splat16({a}), {b + 300}, 2), 2) as i32;\n" ++
-        s!"  let r : i32 = sw + dt + pc + sh + ins16;\n" ++
+        s!"  let r : i32 = sw + dt + pc + sh8 + sh16 + ins16;\n" ++
         s!"  state[0] = r; output[0] = r; return r;\n}\n"
-      (srcBytes src, "step")
+      (srcBytes src, "step", false)
   | 8 =>
       -- `@comptime` + `comptime_for` + `bake_lut4` + `size_of`/`align_of` + `callStmt` + table load
       let src :=
@@ -278,9 +422,9 @@ def dstCaseForSeed (seed : Nat) : ByteArray × String :=
         s!"  comptime_for i in 0..4 \{ acc = acc + (i as i32); }\n" ++
         s!"  helper();\n" ++
         s!"  state[0] = acc; output[0] = acc; return acc;\n}\n"
-      (srcBytes src, "step")
+      (srcBytes src, "step", false)
   | 9 =>
-      -- Scalar Euclidean `div` / `rem` (i32 & i64) + comparisons (`<`, `<=`, `==`, `!=`, `>`, `>=`) + bitwise (`&`, `|`, `^`, `<<`, `>>`)
+      -- Scalar Euclidean `div` / `rem` (i32) + comparisons + bitwise
       let d := 1 + (b % 15)
       let src :=
         s!"@step fn step() -> i32 \{\n" ++
@@ -291,17 +435,18 @@ def dstCaseForSeed (seed : Nat) : ByteArray × String :=
         s!"  let bw : i32 = ((x & 255) | ({b} ^ 170)) + ((({a} & 15) << 3) >> 1);\n" ++
         s!"  let r : i32 = q + rem + cmp + bw;\n" ++
         s!"  state[0] = r; output[0] = r; return r;\n}\n"
-      (srcBytes src, "step")
+      (srcBytes src, "step", false)
   | 10 =>
-      -- `i64` saturating add/sub/mul + Euclidean div/rem (exercises `satMul_i64_split32` & `udivLoop_64`)
+      -- `i64` saturating mul + Euclidean div/rem AND `i64` return type verification
       let src :=
-        s!"@step fn step() -> i32 \{\n" ++
+        s!"@step fn step() -> i64 \{\n" ++
         s!"  let x : i64 = ({a + 100000} as i64) * ({b + 100000} as i64);\n" ++
         s!"  let y : i64 = x / ({1 + (c % 97)} as i64);\n" ++
         s!"  let z : i64 = x % ({1 + (c % 97)} as i64);\n" ++
-        s!"  let r : i32 = ((y + z) & (2147483647 as i64)) as i32;\n" ++
-        s!"  state[0] = r; output[0] = r; return r;\n}\n"
-      (srcBytes src, "step")
+        s!"  let r : i64 = y + z;\n" ++
+        s!"  let lo : i32 = (r & (2147483647 as i64)) as i32;\n" ++
+        s!"  state[0] = lo; output[0] = lo; return r;\n}\n"
+      (srcBytes src, "step", false)
   | 11 =>
       -- Hostile multi-segment read/write (`input` + `state` feedback + `output` + `scratch`)
       let src :=
@@ -312,13 +457,12 @@ def dstCaseForSeed (seed : Nat) : ByteArray × String :=
         s!"  scratch[0] = nxt - {b};\n" ++
         s!"  let outv : i32 = nxt + (scratch[0] & 63);\n" ++
         s!"  state[0] = nxt; output[0] = outv; return outv;\n}\n"
-      (srcBytes src, "step")
+      (srcBytes src, "step", false)
   | _ =>
-      -- Verified `genRenderableCoreProg` + hostile `render` (randomized comments, whitespace, CRLF, parens!)
-      let p := genRenderableCoreProg 3 seed
+      -- Genuine random well-typed `CoreProg` rendered through hostile `Render.render`!
+      let p := genRandomRenderableProg seed
       let rendered := render p seed
-      let fnName := match p.fns.head? with | some f => f.name | none => "step"
-      (srcBytes rendered, fnName)
+      (srcBytes rendered, "step", true)
 
 /-! ## 3. Differential Oracle (Lean `evalStep` vs Physical-Silicon Wasmtime `wrela-exec`) -/
 
@@ -331,21 +475,44 @@ structure DiffFailure where
   inputBytes : ByteArray
   deriving Inhabited
 
-/-- Compare a Core `Val` against Wasmtime's zero-extended `returnBits` for
-    scalar / void return types (matching `wasmValOfTy`). -/
-def returnMatches (retTy : Ty) (v : Val) (hasRet : Bool) (retBits : Nat) : Bool :=
-  if !hasRet then
-    retTy == .void
+/-- Coarse failure category used by the AST shrinker to prevent drifting to an
+    unrelated error (e.g. audit failure vs stateHash mismatch). -/
+def failureCategory (msg : String) : String :=
+  if msg.startsWith "binary audit" then "binary_audit"
+  else if msg.startsWith "decodeAuditWasm" then "decode_audit"
+  else if msg.startsWith "wellFormedAudit" then "well_formed"
+  else if msg.startsWith "immutable segment" then "immutable_segment"
+  else if msg.startsWith "stateHash mismatch" then "state_hash"
+  else if msg.startsWith "raw state bytes mismatch" then "state_bytes"
+  else if msg.startsWith "raw output bytes mismatch" then "output_bytes"
+  else if msg.startsWith "evalSeg hash mismatch" then "eval_seg"
+  else if msg.startsWith "scratch hash mismatch" then "scratch_seg"
+  else if msg.startsWith "return value mismatch" then "return_val"
+  else if msg.startsWith "wrela-exec failed" then "wasm_exec_err"
+  else "other"
+
+/-- Expected Wasm wire `retTypeTag` matching `crates/wrela-host::ReturnVal::type_tag`
+    (note `CompileDev` lowers `.void` functions to `i32` returning `0`). -/
+def expectedRetTag (retTy : Ty) : UInt8 :=
+  match tyToWTy retTy with
+  | .i32 => 1
+  | .i64 => 2
+  | .v128 => 3
+
+/-- Validate BOTH Wasm value type (`retTypeTag`) AND exact return value bits
+    against `wasmValOfTy retTy v`. -/
+def returnMatches (retTy : Ty) (v : Val) (retTypeTag : UInt8) (retBits : Nat) : Bool :=
+  if retTypeTag != expectedRetTag retTy then false
   else
     match wasmValOfTy retTy v with
-    | .i32 b => retBits % (2 ^ 32) == b.toNat
-    | .i64 b => retBits % (2 ^ 64) == b.toNat
+    | .i32 b => retBits == b.toNat
+    | .i64 b => retBits == b.toNat
     | .v128 b => retBits == b.toNat
 
-/-- Compare Lean `evalStep` vs `wrela-exec`.
-    Returns `Except String (Bool × CovMask × UInt64)` where the Bool indicates
-    whether `evalStep` terminated and actually executed in Wasmtime (`true`) or
-    was skipped due to fuel/oob (`false`). -/
+/-- Compile `prog'` with `compileFn` and differentially execute Lean `evalStep`
+    vs physical-silicon Wasmtime (`wrela-exec`), checking ALL 6 segments
+    (`state`, `output`, `evalSeg`, `scratch`, plus immutable `input`/`table`),
+    `stateHash`, and typed return value. -/
 def diffProgWithCompiler (w : ExecWorker)
     (compileFn : CoreProg → ByteArray) (auditRequired : Bool)
     (prog' : CoreProg) (fnName : String)
@@ -363,13 +530,14 @@ def diffProgWithCompiler (w : ExecWorker)
   let initMem := memOfRawBytes stateBytes inputBytes prog'.tableBytes
   match evalStep prog' fnName initMem coreFuel with
   | none =>
-      -- Core run did not terminate within coreFuel (e.g. out-of-bounds/fuel); skip differential check
       return .ok (false, 0, 0)
   | some (m2, cov, v) =>
       let f? := lookupFn prog' fnName
       let retTy := match f? with | some f => f.retTy | none => .void
       let sanName := sanitizeExportName fnName
       let resp ← w.call wasmBytes sanName stateBytes inputBytes wasmFuel
+      if resp.status == 4 then
+        return .error "immutable segment (input or table) mutated by wasm guest"
       if resp.status != 0 then
         return .error s!"wrela-exec failed with status={resp.status} fuel={resp.fuelUsed}"
       let expectedHash := (stateHash m2).toNat.toUInt64
@@ -379,8 +547,14 @@ def diffProgWithCompiler (w : ExecWorker)
         return .error "raw state bytes mismatch (1024 B)"
       if resp.outputBytes != m2.output then
         return .error "raw output bytes mismatch (1024 B)"
-      if !returnMatches retTy v resp.hasReturn resp.returnBits then
-        return .error s!"return value mismatch: wasmRet={resp.returnBits} (has={resp.hasReturn})"
+      let expectedEvalHash := (stateHashBytes m2.evalSeg).toNat.toUInt64
+      if resp.evalHash != expectedEvalHash then
+        return .error s!"evalSeg hash mismatch: wasm=0x{Nat.toDigits 16 resp.evalHash.toNat |> String.ofList} lean=0x{Nat.toDigits 16 expectedEvalHash.toNat |> String.ofList}"
+      let expectedScratchHash := (stateHashBytes m2.scratch).toNat.toUInt64
+      if resp.scratchHash != expectedScratchHash then
+        return .error s!"scratch hash mismatch: wasm=0x{Nat.toDigits 16 resp.scratchHash.toNat |> String.ofList} lean=0x{Nat.toDigits 16 expectedScratchHash.toNat |> String.ofList}"
+      if !returnMatches retTy v resp.retTypeTag resp.returnBits then
+        return .error s!"return value mismatch: wasmType={resp.retTypeTag} expectedType={expectedRetTag retTy} wasmRet={resp.returnBits}"
       return .ok (true, cov, resp.fuelUsed)
 
 /-- Parse, elaborate, compile, and differentially test raw `.Wrela` source bytes. -/
@@ -411,7 +585,24 @@ def diffSource (w : ExecWorker) (src : ByteArray) (fnName : String)
                   | .error msg => return .error (msg, some prog')
                   | .ok (executed, scov, fuel) => return .ok (executed, gcov, scov, fuel)
 
-/-! ## 4. AST Shrinking for Minimal Failing Counterexamples -/
+/-! ## 4. Failure-Category-Preserving AST Shrinking -/
+
+mutual
+def stmtCallsFn (target : String) : CoreStmt → Bool
+  | .callStmt fn _ _ => fn == target
+  | .assignComptime _ fn _ => fn == target
+  | .seq a b => stmtCallsFn target a || stmtCallsFn target b
+  | .ifStmt _ t e => stmtCallsFn target t || stmtCallsFn target e
+  | .whileStmt _ b => stmtCallsFn target b
+  | .matchStmt _ arms d => armCallsFn target arms || stmtCallsFn target d
+  | .catchBreak b ob => stmtCallsFn target b || stmtCallsFn target ob
+  | .comptimeFor _ _ _ b => stmtCallsFn target b
+  | _ => false
+
+def armCallsFn (target : String) : ArmList → Bool
+  | .nil => false
+  | .cons _ b rest => stmtCallsFn target b || armCallsFn target rest
+end
 
 /-- Generate single-step simplified `CoreStmt` candidates strictly smaller than `s`. -/
 def shrinkStmtCandidates : CoreStmt → List CoreStmt
@@ -432,47 +623,55 @@ def shrinkStmtCandidates : CoreStmt → List CoreStmt
   | .returnStmt _ => []
   | .assignComptime _ _ _ | .comptimeFor _ _ _ _ | .bakeLut _ _ => [.skip]
 
-/-- Generate single-step smaller `CoreProg` candidates preserving `checkProg`. -/
+/-- Generate single-step smaller `CoreProg` candidates preserving `checkProg`
+    and never dropping functions still called by `fnName`. -/
 def shrinkProgCandidates (prog : CoreProg) (fnName : String) : List CoreProg :=
-  let dropOtherFns : List CoreProg :=
-    if prog.fns.length > 1 then
-      let onlyTarget := { prog with fns := prog.fns.filter (fun f => f.name == fnName) }
-      [onlyTarget]
-    else []
+  let dropUnusedFns : List CoreProg :=
+    match lookupFn prog fnName with
+    | none => []
+    | some targetFn =>
+        let kept := prog.fns.filter (fun g => g.name == fnName || stmtCallsFn g.name targetFn.body)
+        if kept.length < prog.fns.length then [{ prog with fns := kept }] else []
   let bodyShrinks : List CoreProg :=
     prog.fns.flatMap (fun f =>
       if f.name == fnName then
         (shrinkStmtCandidates f.body).map (fun b' =>
           { prog with fns := prog.fns.map (fun g => if g.name == fnName then { g with body := b' } else g) })
       else [])
-  (dropOtherFns ++ bodyShrinks).filter (fun cand =>
+  (dropUnusedFns ++ bodyShrinks).filter (fun cand =>
     checkProg cand && decide (progSize cand < progSize prog) &&
     decide (progSize cand ≤ 1000))
 
 def findFirstFailing (w : ExecWorker) (compileFn : CoreProg → ByteArray) (auditRequired : Bool)
-    (fnName : String) (stateBytes inputBytes : ByteArray) :
+    (fnName : String) (stateBytes inputBytes : ByteArray) (expectedCat : String) :
     List CoreProg → IO (Option CoreProg)
   | [] => pure none
   | c :: rest => do
       match ← diffProgWithCompiler w compileFn auditRequired c fnName stateBytes inputBytes 400 2000000 with
-      | .error _ => pure (some c)
-      | .ok _ => findFirstFailing w compileFn auditRequired fnName stateBytes inputBytes rest
+      | .error msg =>
+          if failureCategory msg == expectedCat then pure (some c)
+          else findFirstFailing w compileFn auditRequired fnName stateBytes inputBytes expectedCat rest
+      | .ok _ =>
+          findFirstFailing w compileFn auditRequired fnName stateBytes inputBytes expectedCat rest
 
 /-- Fuel-bounded greedy AST shrinker: reduces a failing `CoreProg` until no
-    strictly smaller `checkProg`-valid candidate reproduces the failure. -/
+    strictly smaller `checkProg`-valid candidate reproduces the same failure category. -/
 def shrinkCounterexampleAux (w : ExecWorker) (compileFn : CoreProg → ByteArray) (auditRequired : Bool)
-    (fnName : String) (stateBytes inputBytes : ByteArray) :
+    (fnName : String) (stateBytes inputBytes : ByteArray) (expectedCat : String) :
     Nat → CoreProg → IO CoreProg
   | 0, cur => pure cur
   | fuel + 1, cur => do
       let cands := shrinkProgCandidates cur fnName
-      match ← findFirstFailing w compileFn auditRequired fnName stateBytes inputBytes cands with
+      match ← findFirstFailing w compileFn auditRequired fnName stateBytes inputBytes expectedCat cands with
       | none => pure cur
-      | some smaller => shrinkCounterexampleAux w compileFn auditRequired fnName stateBytes inputBytes fuel smaller
+      | some smaller =>
+          shrinkCounterexampleAux w compileFn auditRequired fnName stateBytes inputBytes expectedCat fuel smaller
 
 def shrinkCounterexample (w : ExecWorker) (compileFn : CoreProg → ByteArray) (auditRequired : Bool)
-    (prog : CoreProg) (fnName : String) (stateBytes inputBytes : ByteArray) : IO CoreProg :=
-  shrinkCounterexampleAux w compileFn auditRequired fnName stateBytes inputBytes 32 prog
+    (prog : CoreProg) (fnName : String) (stateBytes inputBytes : ByteArray)
+    (initialReason : String) : IO CoreProg :=
+  shrinkCounterexampleAux w compileFn auditRequired fnName stateBytes inputBytes
+    (failureCategory initialReason) 32 prog
 
 /-! ## 5. 25-Mutant Compiler Sabotage Suite -/
 
@@ -482,11 +681,9 @@ structure SabotageMutant where
   compile : CoreProg → ByteArray
   auditRequired : Bool := true
 
--- Helper: map every `AuditInstr` in every function body of an `AuditModule`.
 def mapModuleInstrs (f : AuditInstr → AuditInstr) (mod : AuditModule) : AuditModule :=
   { mod with funcBodies := mod.funcBodies.map (fun body => body.map f) }
 
--- Helper: map `CoreExpr` inside a `CoreProg`.
 mutual
 def mapCoreExpr (f : CoreExpr → CoreExpr) : CoreExpr → CoreExpr
   | .binop ty op a b => f (.binop ty op (mapCoreExpr f a) (mapCoreExpr f b))
@@ -640,93 +837,104 @@ def sabotageMutants : List SabotageMutant := [
 
 theorem sabotageMutants_count : sabotageMutants.length = 25 := rfl
 
-/-! ## 6. Multi-Core Persistent Worker Loop & CLI Entrypoint -/
+/-! ## 6. Multi-Core Persistent Worker Loop & Strict CLI Entrypoint -/
 
 structure WorkerResult where
   tested : Nat
   executed : Nat
-  renderableExecuted : Nat
+  coreSkipped : Nat
+  randomRenderableExecuted : Nat
+  distinctRandomHashes : List UInt64
   mutatedRejected : Nat
   grammarMask : BitVec 64
   semanticMask : BitVec 64
   totalFuel : UInt64
   failure : Option (DiffFailure × Option CoreProg)
 
-/-- Run a worker over `[seedStart, seedStart + count)` using one persistent
-    `wrela-exec` process (zero `partial`). -/
-def runWorkerSeeds (execPath : String) (seedStart count : Nat) : IO WorkerResult := do
-  let w ← ExecWorker.spawn execPath
-  let mut tested : Nat := 0
-  let mut executed : Nat := 0
-  let mut renderableExecuted : Nat := 0
-  let mut mutatedRejected : Nat := 0
-  let mut gMask : BitVec 64 := 0
-  let mut sMask : BitVec 64 := 0
-  let mut totalFuel : UInt64 := 0
-  let mut firstFail : Option (DiffFailure × Option CoreProg) := none
+def insertDistinctBounded (xs : List UInt64) (h : UInt64) (cap : Nat := 256) : List UInt64 :=
+  if xs.length ≥ cap || xs.contains h then xs else h :: xs
 
-  for offset in [0:count] do
-    if firstFail.isNone then
-      let seed := seedStart + offset
-      let (src, fnName) := dstCaseForSeed seed
-      let stBs := dstBuf1024 (seed * 31 + 11)
-      let inBs := dstBuf1024 (seed * 37 + 19)
-      match ← diffSource w src fnName stBs inBs with
-      | .ok (didExec, gc, sc, fuel) =>
-          tested := tested + 1
-          if didExec then
-            executed := executed + 1
-            if seed % 20 ≥ 12 then
-              renderableExecuted := renderableExecuted + 1
-          gMask := gMask ||| gc
-          sMask := sMask ||| sc
-          totalFuel := totalFuel + fuel
-      | .error (reason, prog?) =>
-          let shrunk? ← match prog? with
-            | some p => some <$> shrinkCounterexample w compileDevBytes true p fnName stBs inBs
-            | none => pure none
-          firstFail := some ({
-            seed := seed
-            fnName := fnName
-            reason := reason
-            prog := prog?
-            stateBytes := stBs
-            inputBytes := inBs
-          }, shrunk?)
-      -- Hostile mutated invalid byte-string check (every 5th seed)
-      if firstFail.isNone && offset % 5 == 0 then
-        let pos := pickNat (seed * 41 + 3) (if src.size == 0 then 1 else src.size)
-        let bad := mutateByte src pos 0xff
-        match compileSourceToWasm bad with
-        | none => mutatedRejected := mutatedRejected + 1
-        | some wb =>
-            -- If a random mutation still happens to be valid source, it must still pass audit!
-            if !passesBinaryAudit wb then
-              firstFail := some ({
-                seed := seed
-                fnName := fnName
-                reason := "mutated source produced wasm failing passesBinaryAudit"
-                prog := none
-                stateBytes := stBs
-                inputBytes := inBs
-              }, none)
-  let _ ← w.close
-  pure {
-    tested := tested
-    executed := executed
-    renderableExecuted := renderableExecuted
-    mutatedRejected := mutatedRejected
-    grammarMask := gMask
-    semanticMask := sMask
-    totalFuel := totalFuel
-    failure := firstFail
-  }
+/-- Run a worker over `[seedStart, seedStart + count)` using one persistent
+    `wrela-exec` process (guaranteed reaped via `withExecWorker`). -/
+def runWorkerSeeds (execPath : String) (seedStart count : Nat) : IO WorkerResult :=
+  withExecWorker execPath fun w => do
+    let mut tested : Nat := 0
+    let mut executed : Nat := 0
+    let mut skipped : Nat := 0
+    let mut randomExec : Nat := 0
+    let mut distinctHashes : List UInt64 := []
+    let mut mutatedRejected : Nat := 0
+    let mut gMask : BitVec 64 := 0
+    let mut sMask : BitVec 64 := 0
+    let mut totalFuel : UInt64 := 0
+    let mut firstFail : Option (DiffFailure × Option CoreProg) := none
+
+    for offset in [0:count] do
+      if firstFail.isNone then
+        let seed := seedStart + offset
+        let (src, fnName, isRandom) := dstCaseForSeed seed
+        let stBs := dstBuf1024 (seed * 31 + 11)
+        let inBs := dstBuf1024 (seed * 37 + 19)
+        match ← diffSource w src fnName stBs inBs with
+        | .ok (didExec, gc, sc, fuel) =>
+            tested := tested + 1
+            if didExec then
+              executed := executed + 1
+              if isRandom then
+                randomExec := randomExec + 1
+                let h := (stateHashBytes src).toNat.toUInt64
+                distinctHashes := insertDistinctBounded distinctHashes h
+            else
+              skipped := skipped + 1
+            gMask := gMask ||| gc
+            sMask := sMask ||| sc
+            totalFuel := totalFuel + fuel
+        | .error (reason, prog?) =>
+            let shrunk? ← match prog? with
+              | some p => some <$> shrinkCounterexample w compileDevBytes true p fnName stBs inBs reason
+              | none => pure none
+            firstFail := some ({
+              seed := seed
+              fnName := fnName
+              reason := reason
+              prog := prog?
+              stateBytes := stBs
+              inputBytes := inBs
+            }, shrunk?)
+        -- Hostile mutated invalid byte-string check (every 5th seed)
+        if firstFail.isNone && offset % 5 == 0 then
+          let pos := pickNat (seed * 41 + 3) (if src.size == 0 then 1 else src.size)
+          let bad := mutateByte src pos 0xff
+          match compileSourceToWasm bad with
+          | none => mutatedRejected := mutatedRejected + 1
+          | some wb =>
+              if !passesBinaryAudit wb then
+                firstFail := some ({
+                  seed := seed
+                  fnName := fnName
+                  reason := "mutated source produced wasm failing passesBinaryAudit"
+                  prog := none
+                  stateBytes := stBs
+                  inputBytes := inBs
+                }, none)
+    pure {
+      tested := tested
+      executed := executed
+      coreSkipped := skipped
+      randomRenderableExecuted := randomExec
+      distinctRandomHashes := distinctHashes
+      mutatedRejected := mutatedRejected
+      grammarMask := gMask
+      semanticMask := sMask
+      totalFuel := totalFuel
+      failure := firstFail
+    }
 
 /-- Check whether one sabotage mutant is killed within `seedBudget` seeds. -/
 def testSabotageMutant (w : ExecWorker) (m : SabotageMutant) (seedBudget : Nat) :
     IO (Bool × Nat × String) := do
   for s in [0:seedBudget] do
-    let (src, fnName) := dstCaseForSeed s
+    let (src, fnName, _) := dstCaseForSeed s
     let stBs := dstBuf1024 (s * 31 + 11)
     let inBs := dstBuf1024 (s * 37 + 19)
     match ← diffSource w src fnName stBs inBs m.compile m.auditRequired with
@@ -744,13 +952,12 @@ def runSabotageSuite (execPath : String) (numWorkers seedBudget : Nat) :
   for wid in [0:nWorkers] do
     let slice := indexed.filter (fun (_, idx) => idx % nWorkers == wid) |>.map Prod.fst
     let t ← IO.asTask (prio := .dedicated) do
-      let w ← ExecWorker.spawn execPath
-      let mut out : List (String × Bool × Nat × String) := []
-      for m in slice do
-        let (killed, seedHit, reason) ← testSabotageMutant w m seedBudget
-        out := out ++ [(m.id, killed, seedHit, reason)]
-      let _ ← w.close
-      pure out
+      withExecWorker execPath fun w => do
+        let mut out : List (String × Bool × Nat × String) := []
+        for m in slice do
+          let (killed, seedHit, reason) ← testSabotageMutant w m seedBudget
+          out := out ++ [(m.id, killed, seedHit, reason)]
+        pure out
     tasks := tasks ++ [t]
   let mut results : List (String × Bool × Nat × String) := []
   for t in tasks do
@@ -768,8 +975,10 @@ def checkBannedHints : Bool :=
   compileSourceToWasm srcBadIncremental == none &&
   compileSourceToWasm srcBadFuseTicks == none
 
-/-- Self-test AST shrinking on a deliberately sabotaged multi-statement program. -/
-def selfTestShrink (execPath : String) : IO (Bool × Nat × Nat) := do
+/-- Self-test AST shrinking on a deliberately sabotaged multi-statement program,
+    verifying BOTH strict size reduction AND continued failure reproduction with
+    the exact same failure category. -/
+def selfTestShrink (execPath : String) : IO (Bool × Nat × Nat × String) := do
   let src := srcBytes (
     "@step fn step() -> i32 {\n" ++
     "  let a : i32 = 1;\n" ++
@@ -781,18 +990,26 @@ def selfTestShrink (execPath : String) : IO (Bool × Nat × Nat) := do
     "  output[0] = d;\n" ++
     "  return d;\n}\n")
   match oraclePipeline src with
-  | none => pure (false, 0, 0)
+  | none => pure (false, 0, 0, "pipeline failed")
   | some (p, tb) =>
       let prog' : CoreProg := { p with tableBytes := tb }
       let origSz := progSize prog'
       let badCompile := (sabotageMutants.find? (fun m => m.id == "m15_scalar_add_to_sub")).getD
         { id := "", description := "", compile := compileDevBytes }
-      let w ← ExecWorker.spawn execPath
-      let shrunk ← shrinkCounterexample w badCompile.compile true prog' "step"
-        (zeroBytes 1024) (zeroBytes 1024)
-      let _ ← w.close
-      let shrunkSz := progSize shrunk
-      pure (shrunkSz < origSz, origSz, shrunkSz)
+      withExecWorker execPath fun w => do
+        match ← diffProgWithCompiler w badCompile.compile true prog' "step"
+            (zeroBytes 1024) (zeroBytes 1024) 400 2000000 with
+        | .ok _ => pure (false, origSz, origSz, "initial program did not fail")
+        | .error initReason =>
+            let shrunk ← shrinkCounterexample w badCompile.compile true prog' "step"
+              (zeroBytes 1024) (zeroBytes 1024) initReason
+            let shrunkSz := progSize shrunk
+            match ← diffProgWithCompiler w badCompile.compile true shrunk "step"
+                (zeroBytes 1024) (zeroBytes 1024) 400 2000000 with
+            | .ok _ => pure (false, origSz, shrunkSz, "shrunk program no longer fails")
+            | .error shrunkReason =>
+                let sameCat := failureCategory shrunkReason == failureCategory initReason
+                pure (shrunkSz < origSz && sameCat, origSz, shrunkSz, shrunkReason)
 
 structure CliOpts where
   execPath : String := "../target/release/wrela-exec"
@@ -803,22 +1020,45 @@ structure CliOpts where
   runSabotage : Bool := true
   runShrinkTest : Bool := true
 
-def parseArgs : List String → CliOpts → CliOpts
-  | [], opts => opts
+def parseNatArg (flag val : String) : Except String Nat :=
+  match val.toNat? with
+  | some n => .ok n
+  | none => .error s!"invalid numeric value for {flag}: {val}"
+
+def parseArgs : List String → CliOpts → Except String CliOpts
+  | [], opts => .ok opts
   | "--exec" :: p :: rest, opts => parseArgs rest { opts with execPath := p }
-  | "--seeds" :: n :: rest, opts => parseArgs rest { opts with seeds := n.toNat?.getD opts.seeds }
-  | "--workers" :: n :: rest, opts => parseArgs rest { opts with workers := n.toNat?.getD opts.workers }
-  | "--seed-start" :: n :: rest, opts => parseArgs rest { opts with seedStart := n.toNat?.getD opts.seedStart }
-  | "--sabotage-budget" :: n :: rest, opts => parseArgs rest { opts with sabotageBudget := n.toNat?.getD opts.sabotageBudget }
+  | ["--exec"], _ => .error "missing value for --exec"
+  | "--seeds" :: n :: rest, opts => do
+      let v ← parseNatArg "--seeds" n
+      parseArgs rest { opts with seeds := v }
+  | ["--seeds"], _ => .error "missing value for --seeds"
+  | "--workers" :: n :: rest, opts => do
+      let v ← parseNatArg "--workers" n
+      parseArgs rest { opts with workers := v }
+  | ["--workers"], _ => .error "missing value for --workers"
+  | "--seed-start" :: n :: rest, opts => do
+      let v ← parseNatArg "--seed-start" n
+      parseArgs rest { opts with seedStart := v }
+  | ["--seed-start"], _ => .error "missing value for --seed-start"
+  | "--sabotage-budget" :: n :: rest, opts => do
+      let v ← parseNatArg "--sabotage-budget" n
+      parseArgs rest { opts with sabotageBudget := v }
+  | ["--sabotage-budget"], _ => .error "missing value for --sabotage-budget"
   | "--no-sabotage" :: rest, opts => parseArgs rest { opts with runSabotage := false }
   | "--no-shrink-test" :: rest, opts => parseArgs rest { opts with runShrinkTest := false }
-  | _ :: rest, opts => parseArgs rest opts
+  | bad :: _, _ => .error s!"unknown argument: {bad}"
 
 end WrelaSpec.Dst
 
 open WrelaSpec WrelaSpec.Dst in
 def main (args : List String) : IO UInt32 := do
-  let opts := parseArgs args {}
+  let opts ← match parseArgs args {} with
+    | .ok o => pure o
+    | .error msg =>
+        IO.eprintln s!"USAGE ERROR: {msg}"
+        IO.eprintln "usage: wrela-dst [--exec PATH] [--seeds N] [--workers N] [--seed-start N] [--sabotage-budget N] [--no-sabotage] [--no-shrink-test]"
+        return 2
   let nWorkers := if opts.workers == 0 then 1 else opts.workers
   if !checkBannedHints then
     IO.eprintln "FAIL: surface syntax lock failed to reject banned tuning hints"
@@ -838,7 +1078,9 @@ def main (args : List String) : IO UInt32 := do
 
   let mut totalTested : Nat := 0
   let mut totalExecuted : Nat := 0
-  let mut totalRenderableExec : Nat := 0
+  let mut totalSkipped : Nat := 0
+  let mut totalRandomExec : Nat := 0
+  let mut allRandomHashes : List UInt64 := []
   let mut totalMutRej : Nat := 0
   let mut gMask : BitVec 64 := 0
   let mut sMask : BitVec 64 := 0
@@ -853,7 +1095,10 @@ def main (args : List String) : IO UInt32 := do
     | .ok wr =>
         totalTested := totalTested + wr.tested
         totalExecuted := totalExecuted + wr.executed
-        totalRenderableExec := totalRenderableExec + wr.renderableExecuted
+        totalSkipped := totalSkipped + wr.coreSkipped
+        totalRandomExec := totalRandomExec + wr.randomRenderableExecuted
+        for h in wr.distinctRandomHashes do
+          allRandomHashes := insertDistinctBounded allRandomHashes h 512
         totalMutRej := totalMutRej + wr.mutatedRejected
         gMask := gMask ||| wr.grammarMask
         sMask := sMask ||| wr.semanticMask
@@ -870,11 +1115,19 @@ def main (args : List String) : IO UInt32 := do
       return 1
   | none => pure ()
 
-  -- 2. Enforce mandatory semantic & grammar CovMask gates
+  -- 2. Enforce mandatory non-vacuity, semantic, and grammar CovMask gates
   let missingSem := requiredSemanticMask &&& ~~~sMask
   let missingGram := requiredGrammarMask &&& ~~~gMask
-  IO.println s!"DST differential: seeds={opts.seeds} tested={totalTested} executed={totalExecuted} renderable_executed={totalRenderableExec} mutated_rejected={totalMutRej} workers={nWorkers} total_wasm_fuel={totalFuel}"
+  let distinctRand := allRandomHashes.length
+  IO.println s!"DST differential: seeds={opts.seeds} tested={totalTested} executed={totalExecuted} skipped={totalSkipped} random_rendered={totalRandomExec} distinct_random={distinctRand} mutated_rejected={totalMutRej} workers={nWorkers} total_wasm_fuel={totalFuel}"
   IO.println s!"DST coverage: semantic=0x{String.ofList (Nat.toDigits 16 sMask.toNat)}/0x1fff grammar=0x{String.ofList (Nat.toDigits 16 gMask.toNat)}/0x7fffff"
+  if totalExecuted == 0 then
+    IO.eprintln "FAIL: zero differential cases actually executed in Wasmtime"
+    return 1
+  let minDistinct := min 8 totalRandomExec
+  if opts.seeds ≥ 20 && (totalRandomExec == 0 || distinctRand < minDistinct) then
+    IO.eprintln s!"FAIL: random renderable generator vacuity gate failed (executed={totalRandomExec}, distinct={distinctRand}, required>={minDistinct})"
+    return 1
   if missingSem != 0 then
     IO.eprintln s!"FAIL: missing semantic CovMask bits: 0x{String.ofList (Nat.toDigits 16 missingSem.toNat)}"
     return 1
@@ -883,15 +1136,18 @@ def main (args : List String) : IO UInt32 := do
     return 1
 
   -- 3. Self-test AST shrinking
-  if opts.runShrinkTest then
-    let (ok, origSz, shrunkSz) ← selfTestShrink opts.execPath
-    IO.println s!"DST shrink self-test: ok={ok} orig_size={origSz} -> shrunk_size={shrunkSz}"
+  let shrinkStatus ← if opts.runShrinkTest then do
+    let (ok, origSz, shrunkSz, reason) ← selfTestShrink opts.execPath
+    IO.println s!"DST shrink self-test: ok={ok} orig_size={origSz} -> shrunk_size={shrunkSz} (reproduced: {reason})"
     if !ok then
-      IO.eprintln "FAIL: AST shrink self-test failed to shrink counterexample"
+      IO.eprintln "FAIL: AST shrink self-test failed to shrink counterexample while preserving failure"
       return 1
+    pure "shrink=PASS"
+  else
+    pure "shrink=SKIPPED"
 
   -- 4. 25-mutant compiler sabotage suite
-  if opts.runSabotage then
+  let sabotageStatus ← if opts.runSabotage then do
     let (killed, details) ← runSabotageSuite opts.execPath nWorkers opts.sabotageBudget
     IO.println s!"DST sabotage suite: killed={killed}/{sabotageMutants.length} (budget={opts.sabotageBudget} seeds/mutant)"
     for (mid, ok, hit, reason) in details do
@@ -902,6 +1158,9 @@ def main (args : List String) : IO UInt32 := do
     if killed != sabotageMutants.length then
       IO.eprintln s!"FAIL: sabotage suite killed {killed}/{sabotageMutants.length} mutants (100% required)"
       return 1
+    pure s!"sabotage={killed}/{sabotageMutants.length}"
+  else
+    pure "sabotage=SKIPPED"
 
-  IO.println "DST PASS: all differential checks, CovMask gates, shrinker, and 25/25 sabotage mutants passed."
+  IO.println s!"DST PASS: differential=PASS covMask=PASS {shrinkStatus} {sabotageStatus}"
   return 0

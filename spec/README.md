@@ -4,7 +4,7 @@ Standalone Lake package (no Mathlib/Batteries dependency; Lean core only),
 pinned to `leanprover/lean4:v4.36.0` in `lean-toolchain`.
 
 Build: `cd spec && lake build`
-(The native `wrela-oracle` executable arrives in Phase 8.)
+(Builds the `WrelaSpec` library plus native `wrela-oracle` and `wrela-dst` executables.)
 
 ## Layout
 
@@ -436,43 +436,54 @@ Phase 6 notes:
   `state[0] = output[0] = 42`, and a `stateHashBytes` strictly
   distinct from the zero-state hash.
 - `WrelaSpec/Audit.lean` & `spec/check-axioms.sh`: CI axiom gate
-  verifying zero forbidden TCB constructs and that all 35 top-level
-  theorems depend solely on `{propext, Quot.sound, Classical.choice}`.
+  verifying zero forbidden TCB constructs across all
+  `WrelaSpec/*.lean` files and that the 35 curated top-level theorems
+  depend solely on `{propext, Quot.sound, Classical.choice}`.
 
 ## Certified Dev compiler plan, Phase 3 (Rust Wasmtime host + `wrela-exec` + Lean `Dst.lean`)
 
 - Root Cargo workspace (`Cargo.toml`):
   - `crates/wrela-host`: deterministic Wasmtime 49.0.7 host library
-    configured with `PoolingAllocationConfig`, 4 GiB virtual address
-    reservation + 4 GiB virtual guard pages, SIMD128, NaN
-    canonicalization, and deterministic fuel metering. Exposes
-    zero-copy linear-memory handles matching `CompileDevCore.lean`
-    (`state@0`, `input@1024`, `table@2048`, `output@6144`,
-    `eval@7168`, `scratch@7424`), `StateSnapshot` microsecond
-    snapshot/restore helpers, and canonical FNV-1a-64 `fnv1a_64`.
+    configured with `PoolingAllocationConfig` (default 4 pooled
+    instances, `table_elements(0)`, synchronous `total_stacks(0)`),
+    4 GiB virtual address reservation + 4 GiB virtual guard pages,
+    SIMD128, NaN canonicalization, and deterministic fuel metering.
+    Exposes zero-copy linear-memory handles matching
+    `CompileDevCore.lean` (`state@0`, `input@1024`, `table@2048`,
+    `output@6144`, `eval@7168`, `scratch@7424`), `StateSnapshot`
+    microsecond snapshot/restore helpers, typed `ReturnVal`, and
+    canonical FNV-1a-64 `fnv1a_64`.
   - `crates/wrela-exec`: persistent framed binary stdin/stdout
-    worker binary on top of `wrela-host` accepting
-    `(wasm_bytes, fn_name, state_bytes, input_bytes, fuel_limit)`
-    and returning `(status, fuel_used, state_hash, return_bits,
-    state_bytes, output_bytes)`, with single-entry compiled-module
-    caching and explicit `0xFFFF_FFFF` shutdown sentinel for clean
-    child-process reaping.
+    worker binary on top of `wrela-host` validating all frame sizes
+    before allocation, checking `input`/`table` immutability, and
+    returning `(status, fuel_used, state_hash, eval_hash,
+    scratch_hash, ret_type, return_bits, state_bytes, output_bytes)`,
+    with single-entry compiled-module caching and explicit
+    `0xFFFF_FFFF` shutdown sentinel for clean child-process reaping.
 - `spec/WrelaSpec/Dst.lean` (`wrela-dst` executable in
   `spec/lakefile.lean`, zero `partial`/`unsafe`/`Float`/`sorry`):
   - Spawns persistent `wrela-exec` workers across CPU cores via
-    `IO.asTask (prio := .dedicated)`.
-  - Drives both `genRenderableCoreProg` + hostile `render` and
-    seed-parameterized edge/SIMD/comptime/table/control-flow
-    sources plus `mutateByte` invalid byte strings and banned-hint
+    `IO.asTask (prio := .dedicated)` and guarantees reaping via
+    `withExecWorker`.
+  - Drives both a constructive random well-typed `CoreProg`
+    generator (`genRandomRenderableProg`) rendered through hostile
+    `Render.render` (enforcing a distinct-program non-vacuity gate)
+    and seed-parameterized edge/all-23-`v128`-SIMD/comptime/table
+    templates, plus `mutateByte` invalid byte strings and banned-hint
     rejection checks.
   - Compiles valid sources with `compileDevBytes`, checks
     `passesBinaryAudit` + `decodeAuditWasm` + `wellFormedAudit`,
     runs Lean `evalStep` vs physical-silicon Wasmtime (`wrela-exec`),
-    and asserts exact raw-byte equality on `state` (1024 B),
-    `output` (1024 B), FNV-1a-64 `stateHash`, and return value bits.
-  - Enforces mandatory 13-bit semantic `CovMask` (`0x1fff`) and
-    23-bit grammar `surfCovMask` (`0x7fffff`) gates.
-  - Includes fuel-bounded greedy AST shrinking (`shrinkCounterexample`,
-    self-tested via `selfTestShrink`) and a 25-mutant compiler
-    sabotage suite (`sabotageMutants_count : sabotageMutants.length = 25`)
+    and asserts exact equality across all 6 segments (`state`,
+    `output`, `evalSeg`, `scratch`, immutable `input`/`table`),
+    FNV-1a-64 `stateHash`, and typed Wasm return value.
+  - Enforces mandatory 13-bit semantic `CovMask` (`0x1fff`),
+    23-bit grammar `surfCovMask` (`0x7fffff`), and random-generator
+    non-vacuity gates; strict CLI argument validation (exit code 2
+    on malformed args).
+  - Includes failure-category-preserving greedy AST shrinking
+    (`shrinkCounterexample`, self-tested via `selfTestShrink`
+    verifying both strict shrinkage and continued failure
+    reproduction) and a 25-mutant compiler sabotage suite
+    (`sabotageMutants_count : sabotageMutants.length = 25`)
     requiring 100% (25/25) kill rate within a fixed seed budget.

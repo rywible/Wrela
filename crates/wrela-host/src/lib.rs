@@ -105,7 +105,9 @@ pub struct HostConfig {
 impl Default for HostConfig {
     fn default() -> Self {
         Self {
-            max_instances: 64,
+            // 4 pooled slots × (4 GiB reservation + 4 GiB guard) = 32 GiB virtual space per host;
+            // callers running more concurrent instances in one Engine can raise `max_instances`.
+            max_instances: 4,
             max_memory_bytes: WASM_PAGE_BYTES,
             memory_reservation_bytes: GUARD_4GIB,
             memory_guard_bytes: GUARD_4GIB,
@@ -160,12 +162,42 @@ impl fmt::Display for HostError {
 
 impl std::error::Error for HostError {}
 
+/// Typed WebAssembly return value (preserving Wasm value type alongside raw bits).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReturnVal {
+    I32(u32),
+    I64(u64),
+    V128(u128),
+}
+
+impl ReturnVal {
+    /// Wire tag for the binary `wrela-exec` protocol (`1=i32, 2=i64, 3=v128`).
+    #[inline]
+    pub const fn type_tag(&self) -> u8 {
+        match self {
+            Self::I32(_) => 1,
+            Self::I64(_) => 2,
+            Self::V128(_) => 3,
+        }
+    }
+
+    /// Zero-extended raw bits.
+    #[inline]
+    pub const fn raw_bits(&self) -> u128 {
+        match *self {
+            Self::I32(x) => x as u128,
+            Self::I64(x) => x as u128,
+            Self::V128(x) => x,
+        }
+    }
+}
+
 /// Outcome of a single deterministic function invocation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExecResult {
     pub fuel_used: u64,
     pub state_hash: u64,
-    pub return_bits: Option<u128>,
+    pub return_val: Option<ReturnVal>,
 }
 
 /// Shared deterministic Wasmtime engine configured with pooling allocator,
@@ -186,7 +218,6 @@ impl WrelaHost {
         config.cranelift_nan_canonicalization(true);
         config.memory_reservation(host_cfg.memory_reservation_bytes);
         config.memory_guard_size(host_cfg.memory_guard_bytes);
-        config.memory_reservation_for_growth(0);
 
         let mut pooling = PoolingAllocationConfig::default();
         pooling.total_core_instances(host_cfg.max_instances);
@@ -195,6 +226,8 @@ impl WrelaHost {
         pooling.max_memory_size(host_cfg.max_memory_bytes);
         pooling.total_tables(host_cfg.max_instances);
         pooling.max_tables_per_module(1);
+        pooling.table_elements(0);
+        // Synchronous host execution only (no async/fiber stacks needed).
         pooling.total_stacks(0);
         config.allocation_strategy(InstanceAllocationStrategy::Pooling(pooling));
 
@@ -433,17 +466,17 @@ impl WrelaInstance {
 
         let rem = self.store.get_fuel().unwrap_or(0);
         let fuel_used = fuel_limit.saturating_sub(rem);
-        let return_bits = results.first().and_then(|v| match *v {
-            Val::I32(x) => Some((x as u32) as u128),
-            Val::I64(x) => Some((x as u64) as u128),
-            Val::V128(x) => Some(x.as_u128()),
+        let return_val = results.first().and_then(|v| match *v {
+            Val::I32(x) => Some(ReturnVal::I32(x as u32)),
+            Val::I64(x) => Some(ReturnVal::I64(x as u64)),
+            Val::V128(x) => Some(ReturnVal::V128(x.as_u128())),
             _ => None,
         });
 
         Ok(ExecResult {
             fuel_used,
             state_hash: self.state_hash(),
-            return_bits,
+            return_val,
         })
     }
 }
@@ -516,17 +549,19 @@ mod tests {
 
         let snap0 = inst.snapshot_state();
         let res = inst.call_zero_args("step", 10_000).expect("exec step");
-        assert_eq!(res.return_bits, Some(42));
+        assert_eq!(res.return_val, Some(ReturnVal::I32(42)));
         assert!(res.fuel_used > 0 && res.fuel_used < 10_000);
         assert_eq!(inst.state()[0], 42);
         assert_eq!(inst.output()[0], 42);
         assert_eq!(res.state_hash, inst.state_hash());
         assert_ne!(res.state_hash, snap0.state_hash());
 
-        // Snapshot rollback restores exact state hash
+        // Snapshot rollback restores exact state hash, and re-running is fuel-deterministic
         inst.restore_state(&snap0);
         assert_eq!(inst.state()[0], 0);
         assert_eq!(inst.state_hash(), snap0.state_hash());
+        let res2 = inst.call_zero_args("step", 10_000).expect("exec step replay");
+        assert_eq!(res2, res);
 
         // Exhausting fuel traps deterministically
         let trap = inst.call_zero_args("step", 1).unwrap_err();
@@ -589,7 +624,7 @@ mod tests {
         assert_eq!(&inst.table()[0..2], &[33, 67]);
 
         let res = inst.call_zero_args("step", 10_000).expect("exec simd+table");
-        assert_eq!(res.return_bits, Some(160));
+        assert_eq!(res.return_val, Some(ReturnVal::I32(160)));
         assert_eq!(inst.state()[0], 160);
         assert_eq!(inst.output()[0], 160);
         // Zero-copy eval and scratch handles remain valid and zeroed
