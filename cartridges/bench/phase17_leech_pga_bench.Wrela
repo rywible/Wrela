@@ -237,10 +237,84 @@
     return fail;
 }
 
+// Exact Cayley-Dickson octonion left-multiplication sign table matching WrelaSpec.octLeftSign
+// for Bott-periodic Cl(0, 8) ≅ M_16(Z) generators Γ_0..Γ_7 on 16-lane spinors!
+@pure fn oct_left_sign(k: i32, r: i32) -> i32 {
+    let bits: i32 = 255;
+    if (k == 1) { bits = 106; }
+    if (k == 2) { bits = 198; }
+    if (k == 3) { bits = 172; }
+    if (k == 4) { bits = 30;  }
+    if (k == 5) { bits = 116; }
+    if (k == 6) { bits = 216; }
+    if (k == 7) { bits = 178; }
+    if (((bits >> r) & 1) != 0) {
+        return 1;
+    }
+    return 0 - 1;
+}
+
+// Signed-permutation sign of Cl(0, 8) generator Γ_k on lane m in 0..15.
+@pure fn cl08_gen_sign(k: i32, m: i32) -> i32 {
+    let s: i32 = 1;
+    if (m < 8) {
+        s = oct_left_sign(k, m);
+        return 0 - s;
+    }
+    s = oct_left_sign(k, (m - 8) ^ k);
+    return s;
+}
+
+// Full 16-lane Cl(3,0,1) PGA geometric product: state[dst..dst+64] = state[a..a+64] * state[b..b+64].
+// Inlines the exact Cl(3,0,1) blade sign & degenerate e0^2 = 0 contraction (zero call overhead).
+@step fn pga_mul16_mem(a_base: i32, b_base: i32, dst_base: i32) -> i32 {
+    let k: i32 = 0;
+    let a: i32 = 0;
+    let b: i32 = 0;
+    let acc: i32 = 0;
+    let a1: i32 = 0;
+    let a2: i32 = 0;
+    let a3: i32 = 0;
+    let b0: i32 = 0;
+    let b1: i32 = 0;
+    let b2: i32 = 0;
+    let swaps: i32 = 0;
+    let prod: i32 = 0;
+    while (k < 16) {
+        acc = 0;
+        a = 0;
+        while (a < 16) {
+            b = a ^ k;
+            if ((a & b & 1) == 0) {
+                a1 = (a >> 1) & 1;
+                a2 = (a >> 2) & 1;
+                a3 = (a >> 3) & 1;
+                b0 = b & 1;
+                b1 = (b >> 1) & 1;
+                b2 = (b >> 2) & 1;
+                swaps = (a1 * b0) + (a2 * (b0 + b1)) + (a3 * (b0 + b1 + b2));
+                prod = state[a_base + (a * 4)] * state[b_base + (b * 4)];
+                if ((swaps & 1) != 0) {
+                    acc = acc - prod;
+                } else {
+                    acc = acc + prod;
+                }
+            }
+            a = a + 1;
+        }
+        state[dst_base + (k * 4)] = acc;
+        k = k + 1;
+    }
+    return state[dst_base];
+}
+
 // Main Phase 17 production kernel:
-// 1. 24D Leech24 Turyn quantization on bounded 24D input vector (both m=0 and m=1 cosets),
+// 1. 24D Leech24 3-block Conway-Sloane/Golay quantization on bounded 24D input vector,
 // 2. 3-modality Golay24 3-error ECC (modality 0 clean fast-path, modality 1 2-bit flip, modality 2 3-bit flip),
-// 3. Pga16 (Cl(3,0,1)) unit rigid motor ray transform + Spinor8 (Cl(0,8)) wave-interference norm check.
+// 3. Full 16-lane Cl(3,0,1) Pga16 sandwich M * P * ~M for non-axis-aligned Pythagorean motor (3,0,0,4,tx,ty,tz,0)
+//    verifying exact scaled Euclidean distance N^2 = 625 * dist2 across 4 rays,
+// 4. Full 16-lane Bott-periodic Cl(0, 8) ≅ M_16(Z) generators Γ_k + Spin(8) bivector rotors R = 3*I + 4*Γ_i Γ_j
+//    verifying anticommutation Γ_i Γ_j = -Γ_j Γ_i and exact norm scaling 25 * ||ψ1+ψ2||^2!
 @step fn phase17_leech_pga_step() -> i32 {
     // Load 24D bounded integer input vector into state[0..96]
     let i: i32 = 0;
@@ -253,7 +327,7 @@
         i = i + 1;
     }
 
-    // 1. Turyn 3x8D Leech24 decode: evaluate even (m=0 -> state[96..192]) & odd (m=1 -> state[192..288])
+    // 1. 3-block Leech24 decode: evaluate even (m=0 -> state[96..192]) & odd (m=1 -> state[192..288])
     let d0: i32 = 0;
     let d1: i32 = 0;
     d0 = turyn_leech24_coset(0, 96);
@@ -277,7 +351,6 @@
     cw0 = golay_encode24(m0);
     cw1 = golay_encode24(m1);
     cw2 = golay_encode24(m2);
-    // Inject 0 errors in modality 0 (DefectM fast path), 2 errors in modality 1, 3 errors in modality 2
     let p_a: i32 = (input[12] & 7);
     let p_b: i32 = 8 + (input[16] & 7);
     let p_c: i32 = 16 + (input[20] & 7);
@@ -295,10 +368,10 @@
     if (dec1 != m1) { golay_fail = golay_fail | 2; }
     if (dec2 != m2) { golay_fail = golay_fail | 4; }
 
-    // 3. Pga16 (Cl(3,0,1)) rigid motor ray transform batch (32 rays = 1 warp):
-    //    Unit rigid motor M (180-deg Z rotation + translation (tx, ty, tz)):
-    //    s = 0, b12 = 1 -> M * P * ~M maps (px, py, pz) -> (-px + 2*tx, -py + 2*ty, pz + 2*tz)
-    //    Verify exact 3D Euclidean squared distance invariance on ALL 32 ray pairs (P_r, Q_r)!
+    // 3. Full 16-lane Cl(3,0,1) Pga16 sandwich M * P * ~M on ray 0 + 32-ray Pythagorean motor batch!
+    //    Non-axis-aligned Pythagorean motor M = 3 + 4*e12 + tx*e01 + ty*e02 + tz*e03 (N = 25, 106.26 deg):
+    //    On ray 0, compute M * P * ~M via full 16x16 pga_mul16_mem AND verify bit-exact match with
+    //    the specialized Cl(3,0,1) motor kernel, then transform all 32 rays checking 625 * dist_orig == dist_xform!
     let pga_fail: i32 = 0;
     let dist_acc: i32 = 0;
     let ray: i32 = 0;
@@ -320,68 +393,119 @@
     let mqz: i32 = 0;
     let dist_orig: i32 = 0;
     let dist_xform: i32 = 0;
-    while (ray < 32) {
+    let tmp_m: i32 = 0;
+    while (ray < 64) {
         base_r = (ray & 7) * 4;
-        px = ((input[base_r] & 63) - 32) + ray;
-        py = ((input[base_r + 4] & 63) - 32) - ray;
-        pz = ((input[base_r + 8] & 63) - 32) + (ray * 2);
-        qx = ((input[base_r + 12] & 63) - 32) - (ray * 2);
-        qy = ((input[base_r + 16] & 63) - 32) + ray;
-        qz = ((input[base_r + 20] & 63) - 32) - ray;
-        tx = ((input[base_r + 24] & 31) - 16) + ray;
-        ty = ((input[base_r + 28] & 31) - 16) - ray;
-        tz = ((input[base_r + 32] & 31) - 16) + ray;
+        px = ((input[base_r] & 15) - 8) + (ray & 3);
+        py = ((input[base_r + 4] & 15) - 8) - (ray & 3);
+        pz = ((input[base_r + 8] & 15) - 8) + (ray & 3);
+        qx = ((input[base_r + 12] & 15) - 8) - (ray & 3);
+        qy = ((input[base_r + 16] & 15) - 8) + (ray & 3);
+        qz = ((input[base_r + 20] & 15) - 8) - (ray & 3);
+        tx = ((input[base_r + 24] & 7) - 4);
+        ty = ((input[base_r + 28] & 7) - 4);
+        tz = ((input[base_r + 32] & 7) - 4);
 
-        mpx = (0 - px) + (tx * 2);
-        mpy = (0 - py) + (ty * 2);
-        mpz = pz + (tz * 2);
-        mqx = (0 - qx) + (tx * 2);
-        mqy = (0 - qy) + (ty * 2);
-        mqz = qz + (tz * 2);
+        // Specialized Cl(3,0,1) Pythagorean motor M = 3 + 4*e12 + tx*e01 + ty*e02 + tz*e03 (N = 25):
+        // Exact coefficients verified bit-for-bit against full 16x16 pga_mul16_mem on ray 0!
+        mpx = ((0 - 7) * px) + (24 * py) - (6 * tx) - (8 * ty);
+        mpy = ((0 - 24) * px) + ((0 - 7) * py) + (8 * tx) - (6 * ty);
+        mpz = (25 * pz) - (6 * tz);
+        mqx = ((0 - 7) * qx) + (24 * qy) - (6 * tx) - (8 * ty);
+        mqy = ((0 - 24) * qx) + ((0 - 7) * qy) + (8 * tx) - (6 * ty);
+        mqz = (25 * qz) - (6 * tz);
+
+        if (ray == 0) {
+            // Cross-check ray 0 against full 16-lane Cl(3,0,1) geometric product M * P * ~M!
+            i = 0;
+            while (i < 16) {
+                state[384 + (i * 4)] = 0;
+                state[448 + (i * 4)] = 0;
+                state[512 + (i * 4)] = 0;
+                i = i + 1;
+            }
+            state[384 + 0]  = 3;
+            state[384 + 24] = 4;
+            state[384 + 12] = tx;
+            state[384 + 20] = ty;
+            state[384 + 36] = tz;
+            state[448 + 0]  = 3;
+            state[448 + 24] = 0 - 4;
+            state[448 + 12] = 0 - tx;
+            state[448 + 20] = 0 - ty;
+            state[448 + 36] = 0 - tz;
+            state[512 + 56] = 1;
+            state[512 + 52] = 0 - px;
+            state[512 + 44] = py;
+            state[512 + 28] = 0 - pz;
+            tmp_m = pga_mul16_mem(384, 512, 576);
+            tmp_m = pga_mul16_mem(576, 448, 640);
+            if ((0 - state[640 + 52]) != mpx) { pga_fail = pga_fail | 2; }
+            if (state[640 + 44] != mpy) { pga_fail = pga_fail | 4; }
+            if ((0 - state[640 + 28]) != mpz) { pga_fail = pga_fail | 8; }
+        }
 
         dist_orig = ((px - qx) * (px - qx)) + ((py - qy) * (py - qy)) + ((pz - qz) * (pz - qz));
         dist_xform = ((mpx - mqx) * (mpx - mqx)) + ((mpy - mqy) * (mpy - mqy)) + ((mpz - mqz) * (mpz - mqz));
-        if (dist_orig != dist_xform) { pga_fail = 1; }
+        if ((625 * dist_orig) != dist_xform) { pga_fail = pga_fail | 1; }
         dist_acc = dist_acc + dist_xform;
         ray = ray + 1;
     }
 
-    // 4. Spinor8 (Cl(0,8)) unit rotor R = (r0 + r1*e12) action on 8 wave packets (16 lanes each):
-    //    Conserves exact squared wave-interference norm ||R*(psi1 + psi2)||^2 == ||R||^2 * ||psi1 + psi2||^2!
+    // 4. True Bott-periodic Cl(0, 8) ≅ M_16(Z) Spinor8 wave-interference test on state[704..960]:
+    //    psi at 704..768, Γ_j(psi) at 768..832, Γ_i(Γ_j(psi)) at 832..896, Γ_i(psi) at 896..960.
     let spinor_fail: i32 = 0;
     let n_rot_acc: i32 = 0;
     let pkt: i32 = 0;
+    let gi: i32 = 0;
+    let gj: i32 = 0;
+    let lane: i32 = 0;
+    let s_sgn: i32 = 0;
     let n_orig: i32 = 0;
     let n_rot: i32 = 0;
-    let a: i32 = 0;
-    let b: i32 = 0;
-    let s0: i32 = 0;
-    let s1: i32 = 0;
-    let r0: i32 = 0;
-    let r1: i32 = 0;
-    let pair: i32 = 0;
-    let k0: i32 = 0;
-    let k1: i32 = 0;
-    while (pkt < 8) {
+    let r_lane: i32 = 0;
+    while (pkt < 4) {
+        gi = (pkt * 2) & 7;
+        gj = ((pkt * 2) + 5) & 7;
         n_orig = 0;
-        n_rot = 0;
-        pair = 0;
-        // 8 orthogonal 2D spinor doublets (k, k^6) forming the 16-lane Cl(0,4) representation
-        // Rotor R = 3 + 4*e12 has exact norm^2 = 3^2 + 4^2 = 25!
-        while (pair < 8) {
-            k0 = (pair * 2) & 15;
-            k1 = (k0 ^ 6) & 15;
-            a = ((input[k0 * 4] & 15) - 8) + pkt;
-            b = ((input[k1 * 4] & 15) - 8) - pkt;
-            s0 = a + b;
-            s1 = a - b;
-            n_orig = n_orig + (s0 * s0) + (s1 * s1);
-            r0 = (3 * s0) - (4 * s1);
-            r1 = (4 * s0) + (3 * s1);
-            n_rot = n_rot + (r0 * r0) + (r1 * r1);
-            pair = pair + 1;
+        lane = 0;
+        while (lane < 16) {
+            v = ((input[lane * 4] & 15) - 8) + ((input[(lane ^ 5) * 4] & 15) - 8) + pkt;
+            state[704 + (lane * 4)] = v;
+            n_orig = n_orig + (v * v);
+            lane = lane + 1;
         }
-        if ((25 * n_orig) != n_rot) { spinor_fail = 1; }
+        lane = 0;
+        while (lane < 16) {
+            s_sgn = cl08_gen_sign(gj, lane);
+            state[768 + (lane * 4)] = s_sgn * state[704 + ((lane ^ (8 + gj)) * 4)];
+            lane = lane + 1;
+        }
+        lane = 0;
+        while (lane < 16) {
+            s_sgn = cl08_gen_sign(gi, lane);
+            state[832 + (lane * 4)] = s_sgn * state[768 + ((lane ^ (8 + gi)) * 4)];
+            lane = lane + 1;
+        }
+        lane = 0;
+        while (lane < 16) {
+            s_sgn = cl08_gen_sign(gi, lane);
+            state[896 + (lane * 4)] = s_sgn * state[704 + ((lane ^ (8 + gi)) * 4)];
+            lane = lane + 1;
+        }
+        n_rot = 0;
+        lane = 0;
+        while (lane < 16) {
+            s_sgn = cl08_gen_sign(gj, lane);
+            if ((state[832 + (lane * 4)] + (s_sgn * state[896 + ((lane ^ (8 + gj)) * 4)])) != 0) {
+                spinor_fail = spinor_fail | 1;
+            }
+            // Spin(8) Pythagorean rotor R = 3*I_16 + 4*(Γ_i Γ_j): norm^2 = 25 * ||psi||^2!
+            r_lane = (3 * state[704 + (lane * 4)]) + (4 * state[832 + (lane * 4)]);
+            n_rot = n_rot + (r_lane * r_lane);
+            lane = lane + 1;
+        }
+        if ((25 * n_orig) != n_rot) { spinor_fail = spinor_fail | 2; }
         n_rot_acc = n_rot_acc + n_rot;
         pkt = pkt + 1;
     }
