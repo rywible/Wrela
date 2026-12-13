@@ -1,10 +1,11 @@
 /-
-  WrelaSpec.Audit — Certified compiler axiom audit gate (Phases 1–10).
+  WrelaSpec.Audit — Certified compiler axiom audit gate (Phases 1–11).
 
   Prints the exact Lean kernel axiom footprint of all curated top-level
   theorems across `AntiVacuity`, `WasmEncode`, `CompileDev`, `CompileDevSound`,
   `Rvsdg`, `RewriteRules`, `CompileProd`, `Schedules`, `FrontierAlgebra`,
-  `FrontierOctonionTans`, `FrontierGeometry`, `Theorems`, `Render`, and `Gen`.
+  `FrontierOctonionTans`, `FrontierGeometry`, `FrontierSynth`, `Theorems`,
+  `Render`, and `Gen`.
   Used by `spec/check-axioms.sh` to enforce that each audited theorem depends
   solely on Lean core axioms (`propext`, `Quot.sound`, `Classical.choice`).
 -/
@@ -166,3 +167,15 @@ import WrelaSpec
 #print axioms WrelaSpec.morton_ultrametric_triangle
 #print axioms WrelaSpec.morton_xor_lca_depth_sound
 #print axioms WrelaSpec.phase10_anti_vacuity_witnesses
+
+-- Phase 11: Syndrome-Corrected Speculative SIMD, Bitsliced SAT/CEGIS, Sparsity Skip Trees, Re-Pair DAG & ZDD
+#print axioms WrelaSpec.evalLane_satAdd8_no_overflow_exact
+#print axioms WrelaSpec.syndrome_speculative_i8x16_sound
+#print axioms WrelaSpec.bitslice_transpose_bit
+#print axioms WrelaSpec.bitslice_transpose_invol
+#print axioms WrelaSpec.bool_dag_equiv_sound
+#print axioms WrelaSpec.sparsity_skip_tree_sound
+#print axioms WrelaSpec.dag_monoid_homomorphism_sound
+#print axioms WrelaSpec.zdd_count_sound
+#print axioms WrelaSpec.zdd_weighted_sum_sound
+#print axioms WrelaSpec.phase11_anti_vacuity_witnesses
