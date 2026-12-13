@@ -15,6 +15,9 @@ use wrela_cli::{
 };
 use wrela_host::{HostConfig, WrelaHost, INPUT_SIZE};
 use wrela_tune::{
+    defect_cascade::{
+        synth_levin_cascade, verify_cascade_samples, warp_ballot_or, CascadeCandidate,
+    },
     distill::{
         count_tropical_terms, distill_exact, eval_compressed, eval_tropical_net,
         verify_distill_cert, DistillTreeCert, PruneStepCert, TropicalNet,
@@ -142,6 +145,46 @@ fn phase15_lightcone_and_distill_fuel_speedups_and_bit_exact_hash() {
     assert!(
         distill_speedup >= 3.0,
         "expected >= 3.0x fuel speedup on distilled tropical net, got {distill_speedup:.2}x"
+    );
+
+    // Part C: DefectM 0 Ballistic Collision-Skip — stepped SDF march vs O(1) ballistic leap
+    let mut total_fuel_march: u64 = 0;
+    let mut total_fuel_ballistic: u64 = 0;
+
+    for seed in 1u64..=256 {
+        fill_seed_input(&mut input_buf, seed, 2);
+
+        let mut inst_march = module.instantiate().unwrap();
+        inst_march.input_mut().copy_from_slice(&input_buf);
+        let r_march = inst_march
+            .call_zero_args("ballistic_march_ref", 2_000_000)
+            .unwrap();
+        let hash_march = inst_march.state_hash();
+        let state_march = inst_march.state().to_vec();
+
+        let mut inst_bal = module.instantiate().unwrap();
+        inst_bal.input_mut().copy_from_slice(&input_buf);
+        let r_bal = inst_bal
+            .call_zero_args("ballistic_skip_fast", 2_000_000)
+            .unwrap();
+        let hash_bal = inst_bal.state_hash();
+        let state_bal = inst_bal.state().to_vec();
+
+        assert_eq!(r_bal.return_val, r_march.return_val, "ballistic ret mismatch on seed {seed}");
+        assert_eq!(hash_bal, hash_march, "ballistic stateHash mismatch on seed {seed}");
+        assert_eq!(state_bal, state_march, "ballistic state mismatch on seed {seed}");
+
+        total_fuel_march += r_march.fuel_used;
+        total_fuel_ballistic += r_bal.fuel_used;
+    }
+
+    let ballistic_speedup = total_fuel_march as f64 / total_fuel_ballistic as f64;
+    eprintln!(
+        "[Phase 15 Ballistic DefectM] march_fuel={total_fuel_march}, skip_fuel={total_fuel_ballistic}, speedup={ballistic_speedup:.2}x"
+    );
+    assert!(
+        ballistic_speedup >= 2.0,
+        "expected >= 2.0x fuel speedup on ballistic skip, got {ballistic_speedup:.2}x"
     );
 }
 
@@ -277,4 +320,34 @@ fn phase15_rust_solvers_certify_and_reject_invalid_witnesses() {
         }
     }
     assert!(!verify_distill_cert(&orig, &kernel, &neg_cert));
+
+    // 3. Levin Cascade synthesizer + leaky stage rejection + warp ballot
+    let cands = vec![
+        CascadeCandidate {
+            name: "ballistic_leap".into(),
+            fuel_cost: 15,
+            miss_rate_ppm: 125_000,
+            eps_bound: 0,
+            syndrome_tag: "sdf_gt_vel_margin".into(),
+        },
+        CascadeCandidate {
+            name: "narrow_flux_i8".into(),
+            fuel_cost: 40,
+            miss_rate_ppm: 20_000,
+            eps_bound: 0,
+            syndrome_tag: "i8_range".into(),
+        },
+    ];
+    let cascade = synth_levin_cascade(&cands, 400, 0);
+    assert_eq!(cascade.ordered_stages[0].name, "ballistic_leap");
+    assert!(cascade.expected_fuel_cascade < 50);
+
+    let dom: Vec<i64> = (-4..=4).collect();
+    let leaky: Vec<(Box<dyn Fn(&i64) -> i64>, Box<dyn Fn(&i64) -> u32>)> = vec![(
+        Box::new(|x: &i64| *x),
+        Box::new(|x: &i64| if *x == 2 { 0 } else { 1 }),
+    )];
+    assert!(verify_cascade_samples(&leaky, |x| x * x, |a, b| u32::from(a != b), 0, &dom).is_err());
+    assert_eq!(warp_ballot_or(&[0, 0, 0, 0]), 0);
+    assert_ne!(warp_ballot_or(&[0, 0, 2, 0]), 0);
 }

@@ -314,15 +314,16 @@ fn verify_tree_cert(
                 return false;
             }
             let expanded = cl.dag.expand();
-            let kept: Vec<AffTerm> = expanded
-                .into_iter()
-                .map(|id| {
-                    usize::try_from(id)
-                        .ok()
-                        .and_then(|u| terms.get(u).cloned())
-                        .unwrap_or_else(|| AffTerm::new(Vec::new(), 0))
-                })
-                .collect();
+            let mut kept = Vec::with_capacity(expanded.len());
+            for id in expanded {
+                let Ok(u) = usize::try_from(id) else {
+                    return false;
+                };
+                let Some(t) = terms.get(u) else {
+                    return false;
+                };
+                kept.push(t.clone());
+            }
             check_prune_sequence(true, dim, domain, orig_ts, &kept, steps)
         }
         (
@@ -334,15 +335,16 @@ fn verify_tree_cert(
                 return false;
             }
             let expanded = cl.dag.expand();
-            let kept: Vec<AffTerm> = expanded
-                .into_iter()
-                .map(|id| {
-                    usize::try_from(id)
-                        .ok()
-                        .and_then(|u| terms.get(u).cloned())
-                        .unwrap_or_else(|| AffTerm::new(Vec::new(), 0))
-                })
-                .collect();
+            let mut kept = Vec::with_capacity(expanded.len());
+            for id in expanded {
+                let Ok(u) = usize::try_from(id) else {
+                    return false;
+                };
+                let Some(t) = terms.get(u) else {
+                    return false;
+                };
+                kept.push(t.clone());
+            }
             check_prune_sequence(false, dim, domain, orig_ts, &kept, steps)
         }
         (
