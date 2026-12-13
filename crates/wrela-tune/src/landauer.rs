@@ -260,6 +260,20 @@ pub fn extract_sleep_combinators(
     out
 }
 
+/// Rank `(candidate_id, fuel, LandauerCostMetrics)` candidates by combined
+/// `(fuel + tape_weight * erased_bits)` Pareto objective (ascending).
+pub fn rank_candidates_pareto(
+    candidates: &[(usize, u64, LandauerCostMetrics)],
+    tape_weight: u64,
+) -> Vec<(usize, u64)> {
+    let mut scored: Vec<(usize, u64)> = candidates
+        .iter()
+        .map(|(id, fuel, m)| (*id, m.composite_score(*fuel, tape_weight)))
+        .collect();
+    scored.sort_by_key(|&(_, score)| score);
+    scored
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

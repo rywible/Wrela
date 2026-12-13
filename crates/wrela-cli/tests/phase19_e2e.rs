@@ -20,7 +20,7 @@ use wrela_host::{
     INPUT_SIZE, STATE_SIZE,
 };
 use wrela_tune::{
-    landauer::{analyze_fn_landauer_cost, extract_sleep_combinators},
+    landauer::{analyze_fn_landauer_cost, extract_sleep_combinators, rank_candidates_pareto},
     rvsdg::LeanRewriteStep,
     OracleClient,
 };
@@ -277,8 +277,12 @@ fn phase19_strict_prod_10k_dst_and_landauer_rvsdg_cost() {
     let client = oracle();
     let path = root.join("cartridges/bench/phase19_landauer_godel_bench.Wrela");
 
-    // Verify all 3 CPU targets compile strictly without fallback
+    // Verify all 3 CPU targets compile strictly without fallback and execute cleanly
     let mut prod_m4 = None;
+    let host = WrelaHost::new(HostConfig::default()).unwrap();
+    let mut probe_inp = [0u8; INPUT_SIZE];
+    fill_seed_input(&mut probe_inp, 42, 0);
+    let mut ref_out: Option<(Option<wrela_host::ReturnVal>, u64)> = None;
     for tgt in ["apple-m4", "rpi5", "generic-x86_64"] {
         let p = compile_via_oracle(
             &client,
@@ -292,6 +296,17 @@ fn phase19_strict_prod_10k_dst_and_landauer_rvsdg_cost() {
         )
         .expect("strict-prod compile of phase19_landauer_godel_bench must succeed");
         assert_eq!(p.mode, "optimized");
+        let m = host.compile(&p.wasm_bytes).unwrap();
+        let mut inst = m.instantiate().unwrap();
+        inst.input_mut().copy_from_slice(&probe_inp);
+        let r = inst.call_zero_args("test_phase19_dst", 2_000_000).unwrap();
+        assert_eq!(r.return_val, Some(wrela_host::ReturnVal::I32(0)));
+        if let Some((prev_ret, prev_hash)) = ref_out {
+            assert_eq!(r.return_val, prev_ret);
+            assert_eq!(r.state_hash, prev_hash);
+        } else {
+            ref_out = Some((r.return_val, r.state_hash));
+        }
         if tgt == "apple-m4" {
             prod_m4 = Some(p);
         }
@@ -316,7 +331,7 @@ fn phase19_strict_prod_10k_dst_and_landauer_rvsdg_cost() {
     assert_eq!(spray.total_runs, 10_000);
     assert!(spray.failures.is_empty());
 
-    // Verify Landauer bit-erasure cost analyzer over Lean-exported RVSDG JSON (syntax-blind!)
+    // Verify Landauer bit-erasure cost analyzer & Pareto ranking over Lean-exported RVSDG JSON (syntax-blind!)
     let rvsdg = client.export_rvsdg(&path).unwrap();
     let metrics = analyze_fn_landauer_cost(&rvsdg, "phase19_godel_agent_step").unwrap();
     // phase19_godel_agent_step includes a 3-step bijective XOR-swap (`bijective_assigns >= 3`)
@@ -326,6 +341,10 @@ fn phase19_strict_prod_10k_dst_and_landauer_rvsdg_cost() {
         metrics
     );
     assert!(metrics.erased_bits > 0 && metrics.erased_bits <= 4096);
+    let mut low_erasure = metrics.clone();
+    low_erasure.erased_bits = metrics.erased_bits / 2;
+    let ranked = rank_candidates_pareto(&[(0, 10_000, metrics), (1, 10_000, low_erasure)], 10);
+    assert_eq!(ranked[0].0, 1, "lower Landauer erasure must win Pareto tie-break");
 
     // Verify DreamCoder sleep combinator mining over recurring verified traces
     let step = LeanRewriteStep::Tier2 {

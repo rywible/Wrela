@@ -149,17 +149,57 @@ struct CompressedTickFrame {
     tans_bytes: Vec<u8>,
     bit_len: u32,
     final_state: u16,
-    nibble_count: u16,
+    nibble_count: u32,
 }
 
 impl CompressedTickFrame {
     fn heap_bytes(&self) -> usize {
-        self.tans_bytes.len() + 8
+        self.tans_bytes.len() + 10
+    }
+}
+
+/// Encode an arbitrary `usize` using a 3-bit-payload + 1-bit-continuation nibble varint
+/// (zero silent truncation for offsets up to 64-bit / tier-l 64 MiB layouts and arbitrary run counts).
+fn push_nibble_varint(out: &mut Vec<u8>, mut val: usize) {
+    loop {
+        let mut nib = (val & 0x07) as u8;
+        val >>= 3;
+        if val != 0 {
+            nib |= 0x08;
+        }
+        out.push(nib);
+        if val == 0 {
+            break;
+        }
+    }
+}
+
+fn read_nibble_varint(nibbles: &[u8], idx: &mut usize) -> Result<usize, HostError> {
+    let mut val = 0usize;
+    let mut shift = 0u32;
+    loop {
+        if *idx >= nibbles.len() {
+            return Err(HostError::GodelRejected(
+                "truncated varint in sparse Landauer delta".to_string(),
+            ));
+        }
+        let nib = nibbles[*idx];
+        *idx += 1;
+        if shift >= usize::BITS {
+            return Err(HostError::GodelRejected(
+                "varint overflow in sparse Landauer delta".to_string(),
+            ));
+        }
+        val |= ((nib & 0x07) as usize) << shift;
+        if (nib & 0x08) == 0 {
+            return Ok(val);
+        }
+        shift += 3;
     }
 }
 
 /// Encode sparse changed byte runs between `prev_state` and `next_state` into
-/// nibbles (`[run_count_lo, run_count_hi, (off_lo, off_mid, off_hi, len_lo, len_hi, xor_nibbles...)...]`).
+/// lossless nibble-varint deltas (`[varint(run_count), (varint(delta_off), varint(len), xor_nibbles...)...]`).
 fn encode_sparse_xor_nibbles(prev_state: &[u8], next_state: &[u8]) -> Vec<u8> {
     debug_assert_eq!(prev_state.len(), next_state.len());
     let mut runs: Vec<(usize, Vec<u8>)> = Vec::new();
@@ -169,7 +209,7 @@ fn encode_sparse_xor_nibbles(prev_state: &[u8], next_state: &[u8]) -> Vec<u8> {
         if prev_state[i] != next_state[i] {
             let start = i;
             let mut xors = Vec::new();
-            while i < n && prev_state[i] != next_state[i] && xors.len() < 255 {
+            while i < n && prev_state[i] != next_state[i] {
                 xors.push(prev_state[i] ^ next_state[i]);
                 i += 1;
             }
@@ -182,16 +222,13 @@ fn encode_sparse_xor_nibbles(prev_state: &[u8], next_state: &[u8]) -> Vec<u8> {
         return Vec::new();
     }
     let mut nibbles = Vec::new();
-    let rc = runs.len();
-    nibbles.push((rc & 0x0f) as u8);
-    nibbles.push(((rc >> 4) & 0x0f) as u8);
+    push_nibble_varint(&mut nibbles, runs.len());
+    let mut prev_end = 0usize;
     for (off, xors) in runs {
-        nibbles.push((off & 0x0f) as u8);
-        nibbles.push(((off >> 4) & 0x0f) as u8);
-        nibbles.push(((off >> 8) & 0x0f) as u8);
-        let len = xors.len();
-        nibbles.push((len & 0x0f) as u8);
-        nibbles.push(((len >> 4) & 0x0f) as u8);
+        // Delta-encode offsets relative to previous run end for tight varints even at large offsets.
+        push_nibble_varint(&mut nibbles, off - prev_end);
+        push_nibble_varint(&mut nibbles, xors.len());
+        prev_end = off + xors.len();
         for b in xors {
             nibbles.push(b & 0x0f);
             nibbles.push((b >> 4) & 0x0f);
@@ -204,25 +241,22 @@ fn apply_sparse_xor_nibbles(state: &mut [u8], nibbles: &[u8]) -> Result<(), Host
     if nibbles.is_empty() {
         return Ok(());
     }
-    if nibbles.len() < 2 {
-        return Err(HostError::GodelRejected(
-            "corrupted sparse Landauer delta header".to_string(),
-        ));
-    }
-    let rc = (nibbles[0] as usize) | ((nibbles[1] as usize) << 4);
-    let mut idx = 2usize;
+    let mut idx = 0usize;
+    let rc = read_nibble_varint(nibbles, &mut idx)?;
+    let mut prev_end = 0usize;
     for _ in 0..rc {
-        if idx + 5 > nibbles.len() {
-            return Err(HostError::GodelRejected(
-                "truncated sparse Landauer run header".to_string(),
-            ));
-        }
-        let off = (nibbles[idx] as usize)
-            | ((nibbles[idx + 1] as usize) << 4)
-            | ((nibbles[idx + 2] as usize) << 8);
-        let len = (nibbles[idx + 3] as usize) | ((nibbles[idx + 4] as usize) << 4);
-        idx += 5;
-        if idx + 2 * len > nibbles.len() || off + len > state.len() {
+        let delta_off = read_nibble_varint(nibbles, &mut idx)?;
+        let len = read_nibble_varint(nibbles, &mut idx)?;
+        let off = prev_end.checked_add(delta_off).ok_or_else(|| {
+            HostError::GodelRejected("offset overflow in sparse Landauer delta".to_string())
+        })?;
+        let end = off.checked_add(len).ok_or_else(|| {
+            HostError::GodelRejected("run end overflow in sparse Landauer delta".to_string())
+        })?;
+        let need_nibbles = len.checked_mul(2).ok_or_else(|| {
+            HostError::GodelRejected("run payload size overflow".to_string())
+        })?;
+        if idx + need_nibbles > nibbles.len() || end > state.len() {
             return Err(HostError::GodelRejected(
                 "out-of-bounds sparse Landauer delta payload".to_string(),
             ));
@@ -232,6 +266,13 @@ fn apply_sparse_xor_nibbles(state: &mut [u8], nibbles: &[u8]) -> Result<(), Host
             state[off + k] ^= b;
             idx += 2;
         }
+        prev_end = end;
+    }
+    if idx != nibbles.len() {
+        return Err(HostError::GodelRejected(format!(
+            "trailing garbage nibbles in Landauer delta: consumed {idx}, total {}",
+            nibbles.len()
+        )));
     }
     Ok(())
 }
@@ -273,11 +314,14 @@ impl LandauerRewindLog {
             return;
         }
         let (tans_bytes, bit_len, final_state) = self.codec.encode_nibbles(&nibbles);
+        let nibble_count = u32::try_from(nibbles.len())
+            .expect("Landauer tick delta exceeds u32 nibble limit");
+        let bit_len = u32::try_from(bit_len).expect("Landauer tANS bitstream exceeds u32 bit limit");
         self.frames.push(CompressedTickFrame {
             tans_bytes,
-            bit_len: bit_len as u32,
+            bit_len,
             final_state,
-            nibble_count: nibbles.len() as u16,
+            nibble_count,
         });
     }
 
@@ -423,10 +467,19 @@ impl LevineShermanPebbler {
         inputs: &[[u8; INPUT_SIZE]],
         fuel_limit: u64,
     ) -> Result<u64, HostError> {
+        if target_tick > inputs.len() {
+            return Err(HostError::GodelRejected(format!(
+                "seek target_tick {target_tick} exceeds available input trace length {}",
+                inputs.len()
+            )));
+        }
         let ckpt = self.nearest_checkpoint_le(target_tick).ok_or_else(|| {
             HostError::GodelRejected(format!("no checkpoint <= tick {target_tick}"))
         })?;
         inst.state_mut().copy_from_slice(&ckpt.state_bytes);
+        inst.output_mut().fill(0);
+        inst.eval_seg_mut().fill(0);
+        inst.scratch_mut().fill(0);
         for t in ckpt.tick..target_tick {
             inst.input_mut().copy_from_slice(&inputs[t]);
             inst.call_zero_args(fn_name, fuel_limit)?;
@@ -604,6 +657,14 @@ impl WrelaInstance {
         let cand_mem = cand_inst
             .get_memory(&mut cand_store, "memory")
             .ok_or(HostError::MissingMemory)?;
+        let actual_mem = cand_mem.data_size(&cand_store);
+        let needed_mem = self.layout.total_bytes();
+        if actual_mem < needed_mem {
+            return Err(HostError::MemoryTooSmall {
+                actual: actual_mem,
+                needed: needed_mem,
+            });
+        }
         let mut cand_runner = WrelaInstance {
             engine: self.engine.clone(),
             store: cand_store,
@@ -765,5 +826,47 @@ mod tests {
         let rewound_hash = log.rewind_to_tick_zero(&mut state).unwrap();
         assert_eq!(rewound_hash, tick0_hash);
         assert_eq!(state, tick0);
+    }
+
+    #[test]
+    fn sparse_delta_handles_large_offsets_dense_runs_and_rejects_trailing_garbage() {
+        // 1. Offset > 4095 (8 KiB and 128 KiB states) must rewind bit-exact without truncation.
+        for &(sz, off) in &[(8192usize, 5000usize), (131_072usize, 100_000usize)] {
+            let mut state = vec![0x2au8; sz];
+            let tick0 = state.clone();
+            let mut log = LandauerRewindLog::new(sz);
+            let prev = state.clone();
+            state[off] ^= 0xff;
+            log.record_tick(&prev, &state);
+            assert_ne!(state, tick0);
+            let h = log.rewind_to_tick_zero(&mut state).unwrap();
+            assert_eq!(h, fnv1a_64(&tick0));
+            assert_eq!(state, tick0);
+        }
+
+        // 2. > 255 alternating single-byte runs (300 and 512 runs in 1 KiB state) must rewind bit-exact.
+        for &num_runs in &[300usize, 512usize] {
+            let mut state = vec![0x11u8; 1024];
+            let tick0 = state.clone();
+            let mut log = LandauerRewindLog::new(1024);
+            let prev = state.clone();
+            for r in 0..num_runs {
+                state[r * 2] ^= ((r * 17 + 3) & 0xff) as u8 | 1;
+            }
+            log.record_tick(&prev, &state);
+            assert_ne!(state, tick0);
+            let h = log.rewind_to_tick_zero(&mut state).unwrap();
+            assert_eq!(h, fnv1a_64(&tick0));
+            assert_eq!(state, tick0);
+        }
+
+        // 3. Trailing garbage nibbles must be rejected with Err(HostError::GodelRejected(_)).
+        let prev = vec![0u8; 64];
+        let mut next = prev.clone();
+        next[4] = 0x5a;
+        let mut nibs = encode_sparse_xor_nibbles(&prev, &next);
+        nibs.push(0x03); // trailing garbage nibble
+        let res = apply_sparse_xor_nibbles(&mut next, &nibs);
+        assert!(matches!(res, Err(HostError::GodelRejected(_))));
     }
 }
