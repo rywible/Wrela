@@ -1751,6 +1751,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "wrela-cli"
+version = "0.1.0"
+dependencies = [
+ "rayon",
+ "serde",
+ "serde_json",
+ "wrela-host",
+ "wrela-tune",
+]
+
+[[package]]
 name = "wrela-exec"
 version = "0.1.0"
 dependencies = [

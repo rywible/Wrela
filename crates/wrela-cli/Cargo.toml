@@ -1,0 +1,17 @@
+[package]
+name = "wrela-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "User CLI and multi-core application DST runner (`wrela`) for the .Wrela certified toolchain"
+
+[dependencies]
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+wrela-host = { path = "../wrela-host" }
+wrela-tune = { path = "../wrela-tune" }
+
+[[bin]]
+name = "wrela"
+path = "src/main.rs"

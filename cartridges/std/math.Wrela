@@ -1,0 +1,127 @@
+// cartridges/std/math.Wrela
+// Standard library fixed-point, 3D Morton, and v128 SIMD128 helpers for .Wrela.
+// Compiled and certified directly by Lean 4 (`wrela-oracle`) with zero floats.
+
+// Linear interpolation in Q8.8 fixed-point: a + (b - a) * t
+@pure fn fix16_lerp(a: fix16, b: fix16, t: fix16) -> fix16 {
+    let diff: fix16 = b - a;
+    let scaled: fix16 = diff * t;
+    return a + scaled;
+}
+
+// Clamp a fix16 value to [lo, hi]
+@pure fn fix16_clamp(x: fix16, lo: fix16, hi: fix16) -> fix16 {
+    if (x < lo) {
+        return lo;
+    } else {
+        if (x > hi) {
+            return hi;
+        } else {
+            return x;
+        }
+    }
+}
+
+// Saturating Q1.15 multiply-accumulate
+@pure fn q15_mac(acc: q15, a: q15, b: q15) -> q15 {
+    let prod: q15 = a * b;
+    return acc + prod;
+}
+
+// Q4.12 fixed-point product
+@pure fn q12_mul(a: q12, b: q12) -> q12 {
+    return a * b;
+}
+
+// 16-bit Binary Angular Measure (BAM16) wrapping difference
+@pure fn bam16_wrap_delta(a: bam16, b: bam16) -> bam16 {
+    return b - a;
+}
+
+// Expand low 10 bits of an i32 into every 3rd bit (bits 0, 3, 6, ..., 27)
+@pure @morton fn morton_part1by2(n: i32) -> i32 {
+    let x: i32 = n & 0x000003ff;
+    x = (x | (x << 16)) & 0x030000ff;
+    x = (x | (x << 8)) & 0x0300f00f;
+    x = (x | (x << 4)) & 0x030c30c3;
+    x = (x | (x << 2)) & 0x09249249;
+    return x;
+}
+
+// Compact every 3rd bit of a 30-bit Morton code back into low 10 bits
+@pure @morton fn morton_compact1by2(n: i32) -> i32 {
+    let x: i32 = n & 0x09249249;
+    x = (x | (x >> 2)) & 0x030c30c3;
+    x = (x | (x >> 4)) & 0x0300f00f;
+    x = (x | (x >> 8)) & 0x030000ff;
+    x = (x | (x >> 16)) & 0x000003ff;
+    return x;
+}
+
+// 3D Morton (Z-order) encode for 10-bit coordinates (x, y, z in [0, 1023])
+@pure @morton fn morton3d_encode(x: i32, y: i32, z: i32) -> i32 {
+    let ax: i32 = x & 0x000003ff;
+    ax = (ax | (ax << 16)) & 0x030000ff;
+    ax = (ax | (ax << 8)) & 0x0300f00f;
+    ax = (ax | (ax << 4)) & 0x030c30c3;
+    ax = (ax | (ax << 2)) & 0x09249249;
+    let ay: i32 = y & 0x000003ff;
+    ay = (ay | (ay << 16)) & 0x030000ff;
+    ay = (ay | (ay << 8)) & 0x0300f00f;
+    ay = (ay | (ay << 4)) & 0x030c30c3;
+    ay = (ay | (ay << 2)) & 0x09249249;
+    let az: i32 = z & 0x000003ff;
+    az = (az | (az << 16)) & 0x030000ff;
+    az = (az | (az << 8)) & 0x0300f00f;
+    az = (az | (az << 4)) & 0x030c30c3;
+    az = (az | (az << 2)) & 0x09249249;
+    return ax | (ay << 1) | (az << 2);
+}
+
+// 3D Morton decode axis X / Y / Z
+@pure @morton fn morton3d_decode_x(m: i32) -> i32 {
+    let x: i32 = m & 0x09249249;
+    x = (x | (x >> 2)) & 0x030c30c3;
+    x = (x | (x >> 4)) & 0x0300f00f;
+    x = (x | (x >> 8)) & 0x030000ff;
+    x = (x | (x >> 16)) & 0x000003ff;
+    return x;
+}
+
+@pure @morton fn morton3d_decode_y(m: i32) -> i32 {
+    let y: i32 = (m >> 1) & 0x09249249;
+    y = (y | (y >> 2)) & 0x030c30c3;
+    y = (y | (y >> 4)) & 0x0300f00f;
+    y = (y | (y >> 8)) & 0x030000ff;
+    y = (y | (y >> 16)) & 0x000003ff;
+    return y;
+}
+
+@pure @morton fn morton3d_decode_z(m: i32) -> i32 {
+    let z: i32 = (m >> 2) & 0x09249249;
+    z = (z | (z >> 2)) & 0x030c30c3;
+    z = (z | (z >> 4)) & 0x0300f00f;
+    z = (z | (z >> 8)) & 0x030000ff;
+    z = (z | (z >> 16)) & 0x000003ff;
+    return z;
+}
+
+// v128 SIMD128 lane helpers
+@pure fn v128_sadd16_lane0(a: v128, b: v128) -> i32 {
+    let s: v128 = sadd16(a, b);
+    return extract16(s, 0) as i32;
+}
+
+@pure fn v128_dot_lane0(a: v128, b: v128) -> i32 {
+    let d: v128 = dot(a, b);
+    return extract16(d, 0) as i32;
+}
+
+@pure fn v128_xor_popcnt_lane0(a: v128, b: v128) -> i32 {
+    let p: v128 = popcnt(a ^ b);
+    return extract8(p, 0) as i32;
+}
+
+@pure fn v128_swizzle_lut(lut: v128, idx: v128) -> v128 {
+    return swizzle(lut, idx);
+}

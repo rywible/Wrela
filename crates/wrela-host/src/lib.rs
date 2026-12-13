@@ -258,6 +258,22 @@ pub struct WrelaModule {
 }
 
 impl WrelaModule {
+    /// Return the names of all exported functions in deterministic module order
+    /// (used by `wrela test` to discover `test_*`, `eval_*`, and `*_inv` exports
+    /// directly from compiled Wasm without parsing `.Wrela` syntax).
+    pub fn exported_functions(&self) -> Vec<String> {
+        self.module
+            .exports()
+            .filter_map(|e| {
+                if matches!(e.ty(), wasmtime::ExternType::Func(_)) {
+                    Some(e.name().to_string())
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
     /// Instantiate the module from the pooling allocator with its active data
     /// segments (`table` @ 2048) already initialized.
     pub fn instantiate(&self) -> Result<WrelaInstance, HostError> {
@@ -475,6 +491,62 @@ impl WrelaInstance {
 
         Ok(ExecResult {
             fuel_used,
+            state_hash: self.state_hash(),
+            return_val,
+        })
+    }
+
+    /// Call an exported function with explicit typed arguments (`i32`/`i64`/`v128`)
+    /// under a deterministic `fuel_limit`.
+    pub fn call_args(
+        &mut self,
+        fn_name: &str,
+        arg_vals: &[ReturnVal],
+        fuel_limit: u64,
+    ) -> Result<ExecResult, HostError> {
+        let func = self
+            .instance
+            .get_func(&mut self.store, fn_name)
+            .ok_or_else(|| HostError::MissingExport(fn_name.to_string()))?;
+        let ty = func.ty(&self.store);
+        let args: Vec<Val> = arg_vals
+            .iter()
+            .map(|a| match *a {
+                ReturnVal::I32(x) => Val::I32(x as i32),
+                ReturnVal::I64(x) => Val::I64(x as i64),
+                ReturnVal::V128(x) => Val::V128(x.into()),
+            })
+            .collect();
+        let mut results = Vec::with_capacity(ty.results().len());
+        for r in ty.results() {
+            let v = match r {
+                ValType::I32 => Val::I32(0),
+                ValType::I64 => Val::I64(0),
+                ValType::V128 => Val::V128(0u128.into()),
+                other => return Err(HostError::UnsupportedValType(format!("{other:?}"))),
+            };
+            results.push(v);
+        }
+        self.store
+            .set_fuel(fuel_limit)
+            .map_err(|e| HostError::EngineInit(e.to_string()))?;
+
+        if let Err(err) = func.call(&mut self.store, &args, &mut results) {
+            let rem = self.store.get_fuel().unwrap_or(0);
+            return Err(HostError::Trap {
+                message: err.to_string(),
+                fuel_used: fuel_limit.saturating_sub(rem),
+            });
+        }
+        let rem = self.store.get_fuel().unwrap_or(0);
+        let return_val = results.first().and_then(|v| match *v {
+            Val::I32(x) => Some(ReturnVal::I32(x as u32)),
+            Val::I64(x) => Some(ReturnVal::I64(x as u64)),
+            Val::V128(x) => Some(ReturnVal::V128(x.as_u128())),
+            _ => None,
+        });
+        Ok(ExecResult {
+            fuel_used: fuel_limit.saturating_sub(rem),
             state_hash: self.state_hash(),
             return_val,
         })
