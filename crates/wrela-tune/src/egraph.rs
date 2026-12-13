@@ -1849,6 +1849,9 @@ fn build_tier2_rewrites(catalog: &RuleCatalog) -> Vec<Rewrite<RegionLang, Region
             "unrolled_flag_elim" => {
                 // Applied deterministically in linear time by `apply_unrolled_flag_elim_pass`.
             }
+            "speculative_fast_path" => {
+                // Proposed and CEGIS-certified by `crate::speculative::extract_speculative_candidates`.
+            }
             "switch_const_fold" => {
                 let lhs: Pattern<RegionLang> = "(switch ?sc ?arms ?d)".parse().unwrap();
                 if let Ok(rw) = Rewrite::new(
@@ -3011,6 +3014,14 @@ pub fn extract_top_k_candidates_for_target(
         push_cand(p, "t2_t1", trace_ab[i].clone(), metrics_ab[i]);
         push_cand(p, "t1_only", trace_b[i].clone(), metrics_b[i]);
         push_cand(p, "t2_only", trace_a[i].clone(), metrics_a[i]);
+    }
+
+    // Phase 14: append CEGIS-certified speculative fast-path candidates (`speculative_fast_path`).
+    for spec_cand in crate::speculative::extract_speculative_candidates(prog, catalog, target, 0) {
+        stats.raw_candidates += 1;
+        if seen_traces.insert(spec_cand.trace.clone()) {
+            pool.push(spec_cand);
+        }
     }
 
     // Enforce structural diversity in Top-K selection: bucket candidates by

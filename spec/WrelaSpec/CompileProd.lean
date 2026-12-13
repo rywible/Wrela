@@ -780,7 +780,8 @@ def tier2RuleCatalog : List (String × Tier2Rule × String × String) :=
     ("switch_const_fold", .switchConstFold, "(switch (lit ?t ?k) ?arms ?d)", "(arm ?arms ?k ?d)"),
     ("commute_indep_assign_store", .commuteIndepAssignStore, "(seq (assign ?x ?e) (store ?sl ?i ?t ?v))", "(seq (store ?sl ?i ?t ?v) (assign ?x ?e))"),
     ("commute_indep_store_assign", .commuteIndepStoreAssign, "(seq (store ?sl ?i ?t ?v) (assign ?x ?e))", "(seq (assign ?x ?e) (store ?sl ?i ?t ?v))"),
-    ("commute_indep_stores", .commuteIndepStores, "(seq (store ?s1 ?i1 ?t1 ?v1) (store ?s2 ?i2 ?t2 ?v2))", "(seq (store ?s2 ?i2 ?t2 ?v2) (store ?s1 ?i1 ?t1 ?v1))") ]
+    ("commute_indep_stores", .commuteIndepStores, "(seq (store ?s1 ?i1 ?t1 ?v1) (store ?s2 ?i2 ?t2 ?v2))", "(seq (store ?s2 ?i2 ?t2 ?v2) (store ?s1 ?i1 ?t1 ?v1))"),
+    ("speculative_fast_path", .speculativeFastPath, "(assign ?dst ?exact)", "(gamma (eq ?syndrome 0) (assign ?dst ?fast) (assign ?dst ?exact))") ]
 
 def tier1RuleOfName (name : String) : Option Tier1Rule :=
   (tier1RuleCatalog.find? (fun e => e.1 == name)).map (fun e => e.2.1)
@@ -885,6 +886,7 @@ def tier2RuleGuard : Tier2Rule → String
   | .unrolledFlagElim => "elimUnrolledFlag ?flag ?v ?rest != ?rest"
   | .switchConstFold => "isScalarTy ?t"
   | .commuteIndepAssignStore | .commuteIndepStoreAssign | .commuteIndepStores => "regionsIndependent"
+  | .speculativeFastPath => "checkSpecSyndromeCert"
   | _ => "none"
 
 /-- Export the complete certified Tier 1 and Tier 2 rule catalog with

@@ -576,7 +576,7 @@ def diffSource (w : ExecWorker) (src : ByteArray) (fnName : String)
               | none => return .error ("elaborateComptime failed", none)
               | some (prog, tableBytes) =>
                   let prog' : CoreProg := { prog with tableBytes := tableBytes }
-                  if !checkProg prog' || !(progSize prog' ≤ 1000) ||
+                  if !checkProg prog' || !(progSize prog' ≤ MemoryLayout.defaultMicro.maxAstNodes) ||
                       !listNoDup (prog'.fns.map (fun f => sanitizeExportName f.name)) ||
                       !prog'.fns.all (fun f => !(sanitizeExportName f.name == "memory")) then
                     return .ok (false, gcov, 0, 0)
@@ -640,7 +640,7 @@ def shrinkProgCandidates (prog : CoreProg) (fnName : String) : List CoreProg :=
       else [])
   (dropUnusedFns ++ bodyShrinks).filter (fun cand =>
     checkProg cand && decide (progSize cand < progSize prog) &&
-    decide (progSize cand ≤ 1000))
+    decide (progSize cand ≤ MemoryLayout.defaultMicro.maxAstNodes))
 
 def findFirstFailing (w : ExecWorker) (compileFn : CoreProg → ByteArray) (auditRequired : Bool)
     (fnName : String) (stateBytes inputBytes : ByteArray) (expectedCat : String) :

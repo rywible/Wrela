@@ -658,18 +658,20 @@ impl WrelaInstance {
         &mut self.linear_memory_mut()[off..off + len]
     }
 
-    /// Microsecond copy of the leading 1024-byte `state` segment (defaultMicro).
+    /// Microsecond copy of the leading `min(STATE_SIZE, layout.state_bytes)` bytes of `state`.
     #[inline]
     pub fn snapshot_state(&self) -> StateSnapshot {
         let mut bytes = [0u8; STATE_SIZE];
-        bytes.copy_from_slice(&self.state()[..STATE_SIZE]);
+        let n = STATE_SIZE.min(self.layout.state_bytes);
+        bytes[..n].copy_from_slice(&self.state()[..n]);
         StateSnapshot { bytes }
     }
 
     /// Microsecond restore of a previously captured [`StateSnapshot`].
     #[inline]
     pub fn restore_state(&mut self, snap: &StateSnapshot) {
-        self.state_mut()[..STATE_SIZE].copy_from_slice(&snap.bytes);
+        let n = STATE_SIZE.min(self.layout.state_bytes);
+        self.state_mut()[..n].copy_from_slice(&snap.bytes[..n]);
     }
 
     /// Current linear-memory size in bytes.

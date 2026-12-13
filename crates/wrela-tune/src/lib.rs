@@ -22,6 +22,7 @@ pub mod frontier_octonion;
 pub mod frontier_synth;
 pub mod oracle;
 pub mod rvsdg;
+pub mod speculative;
 pub mod superopt;
 
 pub use bench::{

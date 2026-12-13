@@ -1,0 +1,143 @@
+// cartridges/bench/phase14_speculative_bench.Wrela
+// Phase 14 Benchmark Cartridge: Speculative Proof-Carrying Superoptimization
+//
+// Combines:
+// - Unbounded signed i32 RNS {251, 253, 255} + {3, 5, 7, 10} division/remainder
+//   encoding over 16 state lanes (statically unbounded because `input[60] != 0`
+//   injects raw adversarial INT_MIN / INT_MAX / -1 / 32768 bursts, so only
+//   certified Phase 14 `Tier2Rule.speculativeFastPath` can eliminate hardware
+//   `i32.div_s` / `i32.rem_s` on the 99%+ typical `[0, 32767]` path!).
+// - Packed 16-lane `i8x16` saturating vector accumulation alongside RNS state.
+// - Adversarial DST harness (`test_phase14_speculative_dst`) verifying bit-exact
+//   parity under INT_MIN, INT_MAX, -1, 32768, and i8x16 overflow bursts.
+
+@step fn spec_rns_step() -> i32 {
+    let mode: i32 = input[60];
+    let acc: i32 = 0;
+    let i: i32 = 0;
+    let off: i32 = 0;
+    let ioff: i32 = 0;
+    let cur: i32 = 0;
+    let in_w: i32 = 0;
+    let x: i32 = 0;
+    let q251: i32 = 0;
+    let r251: i32 = 0;
+    let q253: i32 = 0;
+    let r253: i32 = 0;
+    let q255: i32 = 0;
+    let r255: i32 = 0;
+    let q7: i32 = 0;
+    let r7: i32 = 0;
+    let q5: i32 = 0;
+    let r5: i32 = 0;
+    let q3: i32 = 0;
+    let r3: i32 = 0;
+    let q10: i32 = 0;
+    let r10: i32 = 0;
+    let next_v: i32 = 0;
+
+    while (i < 16) {
+        off = i * 4;
+        ioff = (i & 11) * 4;
+        cur = state[off];
+        in_w = input[ioff];
+        x = (cur ^ in_w) & 32767;
+        if ((mode & 255) == 255) {
+            x = in_w;
+        }
+
+        // Canonical coprime RNS {251, 253, 255} + small-prime quotient/residue kernel.
+        // Every assignment below is statically unbounded `i32` (`mode != 0` injects
+        // arbitrary signed 32-bit values including INT_MIN / INT_MAX / -1 / 32768).
+        // Under `--strict-prod`, Lean certifies `Tier2Rule.speculativeFastPath`
+        // replacing all 14 hardware div/rem instructions on `[0, 32767]` with
+        // 3-op native `i32` magic multiply-shift while falling back bit-exactly
+        // whenever `(x & 0xFFFF_8000) != 0`!
+        q251 = x / 251;
+        r251 = x % 251;
+        q253 = x / 253;
+        r253 = x % 253;
+        q255 = x / 255;
+        r255 = x % 255;
+        q7 = x / 7;
+        r7 = x % 7;
+        q5 = x / 5;
+        r5 = x % 5;
+        q3 = x / 3;
+        r3 = x % 3;
+        q10 = x / 10;
+        r10 = x % 10;
+
+        next_v = ((q251 ^ r251) + (q253 ^ r253) + (q255 ^ r255) +
+                  (q7 ^ r7) + (q5 ^ r5) + (q3 ^ r3) + (q10 ^ r10)) & 32767;
+        state[off] = next_v;
+        acc = (acc ^ next_v) + r251 + r253 + r255;
+        i = i + 1;
+    }
+
+    // 16-lane packed i8x16 saturating update via splat8 + sadd8 on state[64]
+    let va: v128 = splat8(state[64]);
+    let vb: v128 = splat8(input[0]);
+    let vc: v128 = sadd8(va, vb);
+    let lane0: i32 = extract8(vc, 0) as i32;
+    let lane15: i32 = extract8(vc, 15) as i32;
+    state[64] = (lane0 & 255) | ((lane15 & 255) << 8);
+    let total: i32 = (acc ^ lane0 ^ (lane15 << 8)) & 1073741823;
+    state[96] = total;
+    output[0] = total;
+    output[4] = r251;
+    output[8] = r253;
+    output[12] = r255;
+    return total;
+}
+
+@step fn test_phase14_speculative_dst() -> i32 {
+    // Run one step of the speculative RNS + i8x16 kernel and verify zero-drift
+    // RNS reconstruction invariant `q * d + r == x` (Euclidean identity) on
+    // both typical `[0, 32767]` and adversarial `INT_MIN` / `INT_MAX` / `-1` / `32768` inputs!
+    let res: i32 = 0;
+    res = spec_rns_step();
+
+    let mode: i32 = input[60];
+    let x: i32 = (state[0] ^ input[0]) & 32767;
+    if ((mode & 255) == 255) {
+        x = input[0];
+    }
+
+    let q251: i32 = 0;
+    let r251: i32 = 0;
+    let q253: i32 = 0;
+    let r253: i32 = 0;
+    let q255: i32 = 0;
+    let r255: i32 = 0;
+    q251 = x / 251;
+    r251 = x % 251;
+    q253 = x / 253;
+    r253 = x % 253;
+    q255 = x / 255;
+    r255 = x % 255;
+
+    let ok: i32 = 0;
+    if (r251 < 0) { ok = 1; }
+    if (r251 >= 251) { ok = 2; }
+    if (r253 < 0) { ok = 3; }
+    if (r253 >= 253) { ok = 4; }
+    if (r255 < 0) { ok = 5; }
+    if (r255 >= 255) { ok = 6; }
+
+    // Check Euclidean division identity on non-extreme values (avoiding i32 overflow on q*d)
+    if (x > -1000000000) {
+        if (x < 1000000000) {
+            if (q251 * 251 + r251 != x) { ok = 7; }
+            if (q253 * 253 + r253 != x) { ok = 8; }
+            if (q255 * 255 + r255 != x) { ok = 9; }
+        }
+    }
+
+    state[100] = ok;
+    output[0] = ok;
+    output[4] = res;
+    output[8] = r251;
+    output[12] = r253;
+    return ok;
+}

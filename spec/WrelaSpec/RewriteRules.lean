@@ -27,6 +27,7 @@ import WrelaSpec.Rvsdg
 import WrelaSpec.Contracts
 import WrelaSpec.CompileDevCore
 import WrelaSpec.FrontierAlgebra
+import WrelaSpec.SpeculativeSuperopt
 
 namespace WrelaSpec
 
@@ -1920,6 +1921,7 @@ inductive Tier2Rule where
   | commuteIndepAssignStore
   | commuteIndepStoreAssign
   | commuteIndepStores
+  | speculativeFastPath
   deriving DecidableEq, Repr, Inhabited
 
 /-- Find matching arm in an `RvsdgArmList`. -/
@@ -2010,6 +2012,15 @@ def applyTier2 (rule : Tier2Rule) (r : RvsdgRegion) : Option RvsdgRegion :=
           if regionsIndependent (.store sl1 i1 t1 v1) (.store sl2 i2 t2 v2) then
             some (.seq (.store sl2 i2 t2 v2) (.store sl1 i1 t1 v1))
           else none
+      | _ => none
+  | .speculativeFastPath => match r with
+      | .assign dst e =>
+          match synthesizeSpecCert e with
+          | some cert =>
+              if checkSpecSyndromeCert cert then
+                some (mkSpeculativeRegion cert.rule dst)
+              else none
+          | none => none
       | _ => none
 
 private theorem not_mem_of_contains_false [BEq α] [LawfulBEq α] {l : List α} {x : α}
@@ -3537,6 +3548,24 @@ theorem applyTier2_sound (rule : Tier2Rule) (r r' : RvsdgRegion)
                   · simp at h
               | _ => simp [applyTier2] at h
           | _ => simp [applyTier2] at h
+      | _ => simp [applyTier2] at h
+  | speculativeFastPath =>
+      cases r with
+      | assign dst e =>
+          simp only [applyTier2] at h
+          cases hs : synthesizeSpecCert e with
+          | none => simp [hs] at h
+          | some cert =>
+              simp only [hs] at h
+              split at h
+              · rename_i hck
+                injection h with hr'; subst hr'
+                have hv := synthesizeSpecCert_valid e cert hs
+                have hguard := checkSpecSyndromeCert_sound cert hck
+                have href := mkSpeculativeRegion_refines cert.rule dst hguard
+                rw [hv.2] at href
+                exact href prog fuel kind slices env mem e' m' c1 fl hev
+              · cases h
       | _ => simp [applyTier2] at h
 
 /-! ## 4. RVSDG Pass-Commutation Theorems & Tier 2B Model-Level Structural Theorems -/

@@ -204,3 +204,12 @@ import WrelaSpec
 #print axioms WrelaSpec.compileProd_sound_layout
 #print axioms WrelaSpec.compileProdFromTrace_sound_layout
 #print axioms WrelaSpec.phase13_anti_vacuity_witnesses
+
+-- Phase 14: Speculative Proof-Carrying Superoptimization
+#print axioms WrelaSpec.mkSpeculativeRegion_refines
+#print axioms WrelaSpec.rns_crt_injective_251_253_255
+#print axioms WrelaSpec.spec_swar_i8x16_sound
+#print axioms WrelaSpec.synthesizeSpecCert_valid
+#print axioms WrelaSpec.checkSpecSyndromeCert_sound
+#print axioms WrelaSpec.spec_superopt_accepts_sloppy_i8x16
+#print axioms WrelaSpec.spec_superopt_rejects_leaky_syndrome

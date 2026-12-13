@@ -174,7 +174,7 @@ end
 /-- Well-formedness and certification precondition for post-comptime `.Wrela`
     programs compiled by `compileDev`:
     * passes `checkProg` (slice disjointness, capability/kind rules, AST checks);
-    * respects the explicit proof-budget ceiling `progSize prog ≤ 1000`;
+    * respects the explicit proof-budget ceiling `progSize prog ≤ L.maxAstNodes` (`16384` in `defaultMicro`);
     * has pairwise-distinct function names AND valid distinct non-`"memory"`
       ASCII/UTF-8 sanitized export names (`ExportNamesOk prog`, preventing
       Wasmtime duplicate-export / invalid-UTF-8 rejections);
