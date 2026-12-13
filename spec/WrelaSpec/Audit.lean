@@ -1,11 +1,11 @@
 /-
   WrelaSpec.Audit — Phase 2 axiom audit gate.
 
-  Prints the exact Lean kernel axiom footprint of the 35 curated top-level
+  Prints the exact Lean kernel axiom footprint of the 56 curated top-level
   theorems across `AntiVacuity`, `WasmEncode`, `CompileDev`, `CompileDevSound`,
-  `Theorems`, `Render`, and `Gen`. Used by `spec/check-axioms.sh` to enforce
-  that each audited theorem depends solely on Lean core axioms
-  (`propext`, `Quot.sound`, `Classical.choice`).
+  `Rvsdg`, `RewriteRules`, `CompileProd`, `Theorems`, `Render`, and `Gen`.
+  Used by `spec/check-axioms.sh` to enforce that each audited theorem depends
+  solely on Lean core axioms (`propext`, `Quot.sound`, `Classical.choice`).
 -/
 import WrelaSpec
 
@@ -53,3 +53,26 @@ import WrelaSpec
 #print axioms WrelaSpec.hamming_codewords_min_dist
 #print axioms WrelaSpec.mutateByte_rejects_of_parse_none
 #print axioms WrelaSpec.mutateByte_rejects_of_desugar_none
+
+-- Phase 4: RVSDG, Certified Tier 1/2 Rewrite Rules, CompileProd, Prod Anti-Vacuity
+#print axioms WrelaSpec.evalRvsdgExpr_lowerExpr
+#print axioms WrelaSpec.evalRvsdgRegion_lowerStmt
+#print axioms WrelaSpec.evalRvsdgStep_lowerProg
+#print axioms WrelaSpec.progRefines_of_fnsBodyRefines
+#print axioms WrelaSpec.applyTier1_sound
+#print axioms WrelaSpec.applyTier2_sound
+#print axioms WrelaSpec.loop_fusion_map
+#print axioms WrelaSpec.loop_interchange_2d
+#print axioms WrelaSpec.unbitslice_bitslice_id
+#print axioms WrelaSpec.bitslice_xor_commute
+#print axioms WrelaSpec.dot8_signMask_pushdown_left
+#print axioms WrelaSpec.swizzle_xor_commute
+#print axioms WrelaSpec.zero_skip_guard_hoist_dot
+#print axioms WrelaSpec.dirty_bit_invariance
+#print axioms WrelaSpec.morton_scratch_write_read_commute
+#print axioms WrelaSpec.replayRewrites_sound
+#print axioms WrelaSpec.validateWitness_sound
+#print axioms WrelaSpec.compileProd_sound
+#print axioms WrelaSpec.compileProd_strict_no_fallback
+#print axioms WrelaSpec.prod_accepts_opt
+#print axioms WrelaSpec.prod_rejects_sat_mutant
