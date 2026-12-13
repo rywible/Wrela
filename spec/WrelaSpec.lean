@@ -37,5 +37,6 @@ import WrelaSpec.ExactDistill
 import WrelaSpec.VerifiedNet
 import WrelaSpec.LeechClifford
 import WrelaSpec.SheafMera
+import WrelaSpec.LandauerGodel
 import WrelaSpec.AntiVacuity
 import WrelaSpec.Cli
