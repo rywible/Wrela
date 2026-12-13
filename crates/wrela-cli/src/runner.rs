@@ -890,6 +890,277 @@ pub fn run_bench(
     })
 }
 
+/// Encode a `u32` as unsigned LEB128 for minimal Wasm binary synthesis.
+fn push_uleb128(out: &mut Vec<u8>, mut v: u32) {
+    loop {
+        let mut byte = (v & 0x7f) as u8;
+        v >>= 7;
+        if v != 0 {
+            byte |= 0x80;
+        }
+        out.push(byte);
+        if v == 0 {
+            break;
+        }
+    }
+}
+
+/// Build a minimal valid WebAssembly binary exporting `(memory (export "memory") pages pages)`
+/// for benchmarking `wrela-host` state-buffer cloning and restore latency on 256 KB–2 MB
+/// linear memories.
+pub fn build_minimal_sized_wasm(pages: u32) -> Vec<u8> {
+    let mut wasm = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+    // Section 5: Memory (1 memory with min = max = pages)
+    let mut mem_sec = vec![0x01, 0x01];
+    push_uleb128(&mut mem_sec, pages);
+    push_uleb128(&mut mem_sec, pages);
+    wasm.push(0x05);
+    push_uleb128(&mut wasm, mem_sec.len() as u32);
+    wasm.extend_from_slice(&mem_sec);
+    // Section 7: Export "memory" -> memory 0
+    let exp_sec = [
+        0x01, 0x06, b'm', b'e', b'm', b'o', b'r', b'y', 0x02, 0x00,
+    ];
+    wasm.push(0x07);
+    push_uleb128(&mut wasm, exp_sec.len() as u32);
+    wasm.extend_from_slice(&exp_sec);
+    wasm
+}
+
+/// Single data point in a multi-core scaling sweep (`threads = 1, 2, 4, ...`).
+#[derive(Clone, Debug, Serialize)]
+pub struct ScalingPoint {
+    pub threads: usize,
+    pub total_calls: u64,
+    pub total_fuel: u64,
+    pub elapsed_ms: f64,
+    pub aggregate_calls_per_sec: f64,
+    pub scaling_vs_1t: f64,
+}
+
+/// Single data point in a 256 KB–2 MB cartridge `state` buffer clone/restore sweep.
+#[derive(Clone, Debug, Serialize)]
+pub struct StateClonePoint {
+    pub state_bytes: usize,
+    pub wasm_pages: u32,
+    pub iterations: u32,
+    pub clone_us_per_op: f64,
+    pub restore_us_per_op: f64,
+    pub clone_gb_per_sec: f64,
+    pub restore_gb_per_sec: f64,
+    pub roundtrip_hash_verified: bool,
+}
+
+/// Combined Phase 7 host readiness benchmark: single-thread baseline, multi-core
+/// scaling sweep, and 256 KB to 2 MB `state` buffer cloning latency sweep.
+#[derive(Clone, Debug, Serialize)]
+pub struct ScalingBenchReport {
+    pub ok: bool,
+    pub compile_mode: String,
+    pub wasm_bytes: usize,
+    pub fn_name: String,
+    pub host_threads_available: usize,
+    pub fuel_per_call: u64,
+    pub multi_core_scaling: Vec<ScalingPoint>,
+    pub state_clone_sweep: Vec<StateClonePoint>,
+}
+
+/// Benchmark `wrela-host` `state` buffer clone & restore latency across cartridge
+/// memory sizes from 256 KiB up to 2 MiB (4, 8, 16, 32 Wasm pages).
+pub fn run_state_clone_sweep(clone_iters: u32) -> Result<Vec<StateClonePoint>, CliError> {
+    let sizes_kb: &[(usize, u32)] = &[
+        (256 * 1024, 4),
+        (512 * 1024, 8),
+        (1024 * 1024, 16),
+        (2 * 1024 * 1024, 32),
+    ];
+    let max_bytes = 2 * 1024 * 1024;
+    let host = WrelaHost::new(HostConfig {
+        max_instances: 2,
+        max_memory_bytes: max_bytes,
+        ..HostConfig::default()
+    })?;
+    let mut points = Vec::with_capacity(sizes_kb.len());
+    for &(size_bytes, pages) in sizes_kb {
+        let wasm = build_minimal_sized_wasm(pages);
+        let module = host.compile(&wasm)?;
+        let mut inst = module.instantiate()?;
+        // Populate the cartridge state region with deterministic non-zero bytes
+        let mut pattern = vec![0u8; size_bytes];
+        for (i, b) in pattern.iter_mut().enumerate() {
+            *b = ((i.wrapping_mul(131) ^ (i >> 7)) & 0xff) as u8;
+        }
+        inst.restore_state_region(&pattern)?;
+        let expected_hash = wrela_host::fnv1a_64(&pattern);
+
+        let mut scratch_buf = vec![0u8; size_bytes];
+        let iters = clone_iters.max(1);
+        // Warmup
+        inst.clone_state_region_into(&mut scratch_buf)?;
+        inst.restore_state_region(&scratch_buf)?;
+
+        let t_clone = Instant::now();
+        for _ in 0..iters {
+            inst.clone_state_region_into(&mut scratch_buf)?;
+            std::hint::black_box(scratch_buf[0]);
+        }
+        let clone_ns = t_clone.elapsed().as_nanos() as f64 / f64::from(iters);
+
+        let t_restore = Instant::now();
+        for _ in 0..iters {
+            inst.restore_state_region(&scratch_buf)?;
+            std::hint::black_box(inst.state()[0]);
+        }
+        let restore_ns = t_restore.elapsed().as_nanos() as f64 / f64::from(iters);
+
+        // Verify byte-exact round-trip
+        let verify_buf = inst.clone_state_region(size_bytes)?;
+        let verified = wrela_host::fnv1a_64(&verify_buf) == expected_hash;
+
+        let clone_gb_s = if clone_ns > 0.0 {
+            (size_bytes as f64) / clone_ns
+        } else {
+            0.0
+        };
+        let restore_gb_s = if restore_ns > 0.0 {
+            (size_bytes as f64) / restore_ns
+        } else {
+            0.0
+        };
+        points.push(StateClonePoint {
+            state_bytes: size_bytes,
+            wasm_pages: pages,
+            iterations: iters,
+            clone_us_per_op: clone_ns / 1_000.0,
+            restore_us_per_op: restore_ns / 1_000.0,
+            clone_gb_per_sec: clone_gb_s,
+            restore_gb_per_sec: restore_gb_s,
+            roundtrip_hash_verified: verified,
+        });
+    }
+    Ok(points)
+}
+
+/// Benchmark multi-core throughput scaling (`1, 2, 4, max_threads`) of a compiled
+/// `.Wrela` kernel on `wrela-host` plus the 256 KB–2 MB `state` clone sweep.
+pub fn run_scaling_bench(
+    wasm_bytes: &[u8],
+    compile_mode: &str,
+    explicit_fn: Option<&str>,
+    calls_per_thread: u32,
+    clone_iters: u32,
+    fuel_limit: u64,
+) -> Result<ScalingBenchReport, CliError> {
+    let probe_host = WrelaHost::new_default()?;
+    let probe_mod = probe_host.compile(wasm_bytes)?;
+    let zero_arg_exports = probe_mod.exported_zero_arg_functions();
+    let fn_name = match explicit_fn {
+        Some(f) => f.to_string(),
+        None => zero_arg_exports
+            .first()
+            .cloned()
+            .or_else(|| probe_mod.exported_functions().into_iter().next())
+            .ok_or(CliError::NoBenchmarkExport)?,
+    };
+    let mut probe_inst = probe_mod.instantiate()?;
+    let mut inp = [0u8; INPUT_SIZE];
+    fill_seed_input(&mut inp, 0x1234_5678, 0);
+    probe_inst.load_buffers(&[0u8; STATE_SIZE], &inp)?;
+    let fuel_per_call = probe_inst.call_zero_args(&fn_name, fuel_limit)?.fuel_used;
+
+    let max_threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .max(1);
+    let mut thread_counts = vec![1usize];
+    for &t in &[2usize, 4, 8] {
+        if t < max_threads {
+            thread_counts.push(t);
+        }
+    }
+    if max_threads > 1 && !thread_counts.contains(&max_threads) {
+        thread_counts.push(max_threads);
+    }
+
+    let calls = calls_per_thread.max(1);
+    let mut scaling = Vec::with_capacity(thread_counts.len());
+    let mut baseline_cps = 0.0f64;
+
+    for &threads in &thread_counts {
+        // Pre-compile one module per worker thread via a single shared Engine so
+        // the timed window measures pure parallel Wasm execution across cores.
+        let host = WrelaHost::new(HostConfig {
+            max_instances: (threads as u32).max(4),
+            ..HostConfig::default()
+        })?;
+        let module = host.compile(wasm_bytes)?;
+        let mut instances: Vec<wrela_host::WrelaInstance> = Vec::with_capacity(threads);
+        for tid in 0..threads {
+            let mut inst = module.instantiate()?;
+            let mut t_inp = [0u8; INPUT_SIZE];
+            fill_seed_input(&mut t_inp, 0x1234_5678 + tid as u64, 0);
+            inst.load_buffers(&[0u8; STATE_SIZE], &t_inp)?;
+            let _ = inst.bench_zero_args(&fn_name, fuel_limit, 16)?;
+            inst.load_buffers(&[0u8; STATE_SIZE], &t_inp)?;
+            instances.push(inst);
+        }
+
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .map_err(|e| CliError::Io(format!("rayon pool: {e}")))?;
+
+        let t0 = Instant::now();
+        let fuels: Result<Vec<u64>, wrela_host::HostError> = pool.install(|| {
+            instances
+                .par_iter_mut()
+                .map(|inst| {
+                    let (_, f) = inst.bench_zero_args(&fn_name, fuel_limit, calls)?;
+                    Ok(f)
+                })
+                .collect()
+        });
+        let elapsed_ns = t0.elapsed().as_nanos() as u64;
+        let total_fuel: u64 = fuels?.into_iter().sum();
+        let total_calls = u64::from(calls) * (threads as u64);
+        let cps = if elapsed_ns > 0 {
+            (total_calls as f64 * 1_000_000_000.0) / elapsed_ns as f64
+        } else {
+            0.0
+        };
+        if threads == 1 {
+            baseline_cps = cps;
+        }
+        let scaling_factor = if baseline_cps > 0.0 {
+            cps / baseline_cps
+        } else {
+            1.0
+        };
+        scaling.push(ScalingPoint {
+            threads,
+            total_calls,
+            total_fuel,
+            elapsed_ms: elapsed_ns as f64 / 1_000_000.0,
+            aggregate_calls_per_sec: cps,
+            scaling_vs_1t: scaling_factor,
+        });
+    }
+
+    let state_clone_sweep = run_state_clone_sweep(clone_iters.min(2_000).max(64))?;
+    let ok = state_clone_sweep.iter().all(|p| p.roundtrip_hash_verified);
+
+    Ok(ScalingBenchReport {
+        ok,
+        compile_mode: compile_mode.to_string(),
+        wasm_bytes: wasm_bytes.len(),
+        fn_name,
+        host_threads_available: max_threads,
+        fuel_per_call,
+        multi_core_scaling: scaling,
+        state_clone_sweep,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
