@@ -1,10 +1,10 @@
 /-
-  WrelaSpec.Audit — Certified compiler axiom audit gate (Phases 1–5).
+  WrelaSpec.Audit — Certified compiler axiom audit gate (Phases 1–10).
 
-  Prints the exact Lean kernel axiom footprint of the 74 curated top-level
+  Prints the exact Lean kernel axiom footprint of all curated top-level
   theorems across `AntiVacuity`, `WasmEncode`, `CompileDev`, `CompileDevSound`,
-  `Rvsdg`, `RewriteRules`, `CompileProd`, `Schedules`, `Theorems`, `Render`,
-  and `Gen`.
+  `Rvsdg`, `RewriteRules`, `CompileProd`, `Schedules`, `FrontierAlgebra`,
+  `FrontierOctonionTans`, `FrontierGeometry`, `Theorems`, `Render`, and `Gen`.
   Used by `spec/check-axioms.sh` to enforce that each audited theorem depends
   solely on Lean core axioms (`propext`, `Quot.sound`, `Classical.choice`).
 -/
@@ -150,3 +150,19 @@ import WrelaSpec
 #print axioms WrelaSpec.evalLane_dotI16_exact
 #print axioms WrelaSpec.fused_tans_weyl_dot_v128_sound
 #print axioms WrelaSpec.phase9_anti_vacuity_witnesses
+
+-- Phase 10: Tropical Geometry (Farkas), Affine/Lipschitz SDFs, Positivstellensatz SOS, Ultrametric Morton
+#print axioms WrelaSpec.farkas_tropical_min_prune_sound
+#print axioms WrelaSpec.farkas_tropical_max_prune_sound
+#print axioms WrelaSpec.tropical_minkowski_dist_sound
+#print axioms WrelaSpec.affine_add_sound
+#print axioms WrelaSpec.affine_sub_sound
+#print axioms WrelaSpec.affine_interval_bound_sound
+#print axioms WrelaSpec.affine_mul_fix16_sound
+#print axioms WrelaSpec.lipschitz_segment_no_tunneling
+#print axioms WrelaSpec.morton_block_skip_sound
+#print axioms WrelaSpec.sos_ldlt_nonneg
+#print axioms WrelaSpec.positivstellensatz_sdf_lower_bound_sound
+#print axioms WrelaSpec.morton_ultrametric_triangle
+#print axioms WrelaSpec.morton_xor_lca_depth_sound
+#print axioms WrelaSpec.phase10_anti_vacuity_witnesses
