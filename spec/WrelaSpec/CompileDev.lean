@@ -31,6 +31,7 @@
     memory correspondence (`state`, `output`, `stateHash`, return value).
 -/
 import WrelaSpec.CompileDevArith
+import WrelaSpec.IntervalOpt
 
 namespace WrelaSpec
 
@@ -562,11 +563,145 @@ def compileLaneCode (base : Nat) (op : LaneOp)
           [.localGet tV, .v128Extract16s i, .localGet t32, .i32ShrS,
            .i32Const 65535, .i32And, .v128Replace16 i])
 
+/-- 64-bit SWAR parallel 8-lane byte popcount sequence (21 flat instructions). -/
+def swarPopcnt64Instrs (t64 : Nat) : List AuditInstr :=
+  let t := t64 % 4294967296
+  [.localTee t,
+   .localGet t, .i64Const 1, .i64ShrU,
+   .i64Const (BitVec.ofNat 64 0x5555555555555555), .i64And,
+   .i64Sub,
+   .localTee t,
+   .i64Const (BitVec.ofNat 64 0x3333333333333333), .i64And,
+   .localGet t, .i64Const 2, .i64ShrU,
+   .i64Const (BitVec.ofNat 64 0x3333333333333333), .i64And,
+   .i64Add,
+   .localTee t,
+   .localGet t, .i64Const 4, .i64ShrU,
+   .i64Add,
+   .i64Const (BitVec.ofNat 64 0x0f0f0f0f0f0f0f0f), .i64And]
+
+/-- Optional fast `v128` lane lowering (`optI32 = true`): replaces the 66-instr
+    per-byte `.popcnt8` loop with 48-instr 64-bit SWAR parallel byte popcount. -/
+def compileLaneOpt (optI32 : Bool) (base : Nat) (op : LaneOp)
+    (codeA codeB : List AuditInstr) (tyA tyB : Option Ty) : List AuditInstr :=
+  if optI32 then
+    match op with
+    | .popcnt8 =>
+        let t64 := base % 4294967296
+        let tV := (base + 4) % 4294967296
+        codeA ++ [.localSet tV, .v128Const 0, .localGet tV, .v128Extract64 0] ++
+          swarPopcnt64Instrs t64 ++
+          [.v128Replace64 0, .localGet tV, .v128Extract64 1] ++
+          swarPopcnt64Instrs t64 ++
+          [.v128Replace64 1]
+    | _ => compileLaneCode base op codeA codeB tyA tyB
+  else
+    compileLaneCode base op codeA codeB tyA tyB
+
+def cmp32InstrOf : BinOp → AuditInstr
+  | .eq => .i32Eq
+  | .ne => .i32Ne
+  | .lt => .i32LtS
+  | .gt => .i32GtS
+  | .le => .i32LeS
+  | .ge => .i32GeS
+  | _ => .unreachable
+
+def shiftNarrowCmpArg (ty : Ty) (e : CoreExpr) (code : List AuditInstr) : List AuditInstr :=
+  match e with
+  | .lit ty' v =>
+      if ty' == ty then
+        let m := Val.maskToWidth ty.scalarWidth v
+        [.i32Const (BitVec.ofNat 32 m.toNat <<< (32 - ty.scalarWidth))]
+      else
+        code ++ [.i32Const (BitVec.ofNat 32 (32 - ty.scalarWidth)), .i32Shl]
+  | _ => code ++ [.i32Const (BitVec.ofNat 32 (32 - ty.scalarWidth)), .i32Shl]
+
+/-- Optional fast lowering when `optI32 = true`:
+    1. Overflow-free `i32` `.add`/`.sub`/`.mul` → single native `.i32Add`/`.i32Sub`/`.i32Mul`.
+    2. One-sided `i32` `.add`/`.sub` (literal RHS or proved non-negative/non-positive RHS
+       interval) → 8-instr (literal) or 11-instr (general) branchless 32-bit saturation.
+    3. Narrow scalar comparisons (`w < 32`) → 32-bit comparisons without `i64` widening. -/
+def compileBinopOpt (optI32 : Bool) (scope : Scope) (vb : VarBounds) (base : Nat)
+    (ty : Ty) (op : BinOp) (a b : CoreExpr) (codeA codeB : List AuditInstr) :
+    List AuditInstr :=
+  if !optI32 then
+    compileBinopCode base ty op codeA codeB
+  else if ty == .i32 && binopFitsI32 scope vb op a b then
+    match op with
+    | .add => codeA ++ codeB ++ [.i32Add]
+    | .sub => codeA ++ codeB ++ [.i32Sub]
+    | .mul => codeA ++ codeB ++ [.i32Mul]
+    | _ => compileBinopCode base ty op codeA codeB
+  else if ty == .i32 && (op == .add || op == .sub) then
+    let t32a := (base + 1) % 4294967296
+    let t32b := (base + 2) % 4294967296
+    match op, b with
+    | .add, .lit .i32 cv =>
+        let c := Val.toIntOf .i32 (Val.maskToWidth 32 cv)
+        if c == 0 then codeA
+        else if 0 < c then
+          codeA ++ [.localTee t32a, .i32Const (BitVec.ofInt 32 c), .i32Add,
+            .i32Const (BitVec.ofInt 32 i32Hi), .localGet t32a,
+            .i32Const (BitVec.ofInt 32 (i32Hi - c)), .i32LeS, .select]
+        else if i32Lo < c then
+          codeA ++ [.localTee t32a, .i32Const (BitVec.ofInt 32 c), .i32Add,
+            .i32Const (BitVec.ofInt 32 i32Lo), .localGet t32a,
+            .i32Const (BitVec.ofInt 32 (i32Lo - c)), .i32GeS, .select]
+        else compileBinopCode base ty op codeA codeB
+    | .sub, .lit .i32 cv =>
+        let c := Val.toIntOf .i32 (Val.maskToWidth 32 cv)
+        if c == 0 then codeA
+        else if 0 < c then
+          codeA ++ [.localTee t32a, .i32Const (BitVec.ofInt 32 c), .i32Sub,
+            .i32Const (BitVec.ofInt 32 i32Lo), .localGet t32a,
+            .i32Const (BitVec.ofInt 32 (i32Lo + c)), .i32GeS, .select]
+        else if i32Lo < c then
+          codeA ++ [.localTee t32a, .i32Const (BitVec.ofInt 32 c), .i32Sub,
+            .i32Const (BitVec.ofInt 32 i32Hi), .localGet t32a,
+            .i32Const (BitVec.ofInt 32 (i32Hi + c)), .i32LeS, .select]
+        else compileBinopCode base ty op codeA codeB
+    | .add, _ =>
+        match exprInterval scope vb b with
+        | some (loB, hiB) =>
+            if 0 ≤ loB then
+              codeA ++ codeB ++ [.localSet t32b, .localTee t32a, .localGet t32b, .i32Add,
+                .i32Const (BitVec.ofInt 32 i32Hi), .localGet t32a,
+                .i32Const (BitVec.ofInt 32 i32Hi), .localGet t32b, .i32Sub, .i32LeS, .select]
+            else if i32Lo < loB && hiB ≤ 0 then
+              codeA ++ codeB ++ [.localSet t32b, .localTee t32a, .localGet t32b, .i32Add,
+                .i32Const (BitVec.ofInt 32 i32Lo), .localGet t32a,
+                .i32Const (BitVec.ofInt 32 i32Lo), .localGet t32b, .i32Sub, .i32GeS, .select]
+            else compileBinopCode base ty op codeA codeB
+        | none => compileBinopCode base ty op codeA codeB
+    | .sub, _ =>
+        match exprInterval scope vb b with
+        | some (loB, hiB) =>
+            if 0 ≤ loB then
+              codeA ++ codeB ++ [.localSet t32b, .localTee t32a, .localGet t32b, .i32Sub,
+                .i32Const (BitVec.ofInt 32 i32Lo), .localGet t32a,
+                .i32Const (BitVec.ofInt 32 i32Lo), .localGet t32b, .i32Add, .i32GeS, .select]
+            else if i32Lo < loB && hiB ≤ 0 then
+              codeA ++ codeB ++ [.localSet t32b, .localTee t32a, .localGet t32b, .i32Sub,
+                .i32Const (BitVec.ofInt 32 i32Hi), .localGet t32a,
+                .i32Const (BitVec.ofInt 32 i32Hi), .localGet t32b, .i32Add, .i32LeS, .select]
+            else compileBinopCode base ty op codeA codeB
+        | none => compileBinopCode base ty op codeA codeB
+    | _, _ => compileBinopCode base ty op codeA codeB
+  else if ty.isScalar && ty.scalarWidth < 32 &&
+      (op == .eq || op == .ne || op == .lt || op == .gt || op == .le || op == .ge) then
+    if op == .eq || op == .ne || !ty.isSigned then
+      codeA ++ codeB ++ [cmp32InstrOf op]
+    else
+      shiftNarrowCmpArg ty a codeA ++ shiftNarrowCmpArg ty b codeB ++ [cmp32InstrOf op]
+  else
+    compileBinopCode base ty op codeA codeB
+
 mutual
-/-- Compile any core expression. Every generated sequence is `IsBalanced`,
-    `instrOk`, label-valid at every outer nesting depth `d`, and pushes one
-    Wasm value of type `tyToWTy (typeOfExpr scope e)`. -/
-def compileCoreExpr (scope : Scope) (base : Nat) : CoreExpr → List AuditInstr
+/-- Compile any core expression under parameterized `MemoryLayout L` and
+    optional certified overflow-free `i32` lowering (`optI32`). -/
+def compileCoreExprLayout (L : MemoryLayout) (optI32 : Bool) (vb : VarBounds)
+    (scope : Scope) (base : Nat) : CoreExpr → List AuditInstr
   | .lit ty v =>
       let m := Val.maskToWidth ty.scalarWidth v
       match tyToWTy ty with
@@ -575,27 +710,29 @@ def compileCoreExpr (scope : Scope) (base : Nat) : CoreExpr → List AuditInstr
       | .v128 => [.v128Const v]
   | .var name => [.localGet (nameIndex (scope.map Prod.fst) name % 4294967296)]
   | .binop ty op a b =>
-      compileBinopCode base ty op
-        (compileCoreExpr scope base a) (compileCoreExpr scope base b)
+      compileBinopOpt optI32 scope vb base ty op a b
+        (compileCoreExprLayout L optI32 vb scope base a)
+        (compileCoreExprLayout L optI32 vb scope base b)
   | .unop ty op a =>
-      compileUnopCode base ty op (compileCoreExpr scope base a)
+      compileUnopCode base ty op (compileCoreExprLayout L optI32 vb scope base a)
   | .loadE seg idx ty =>
-      compileCoreExpr scope base idx ++
+      compileCoreExprLayout L optI32 vb scope base idx ++
         idxToI32 (typeOfExpr scope idx) ++
-        loadInstrFor ty (segBase seg)
+        loadInstrFor ty (segBaseOf L seg)
   | .sizeOfE ty => [.i64Const (BitVec.ofNat 64 ty.sizeOf)]
   | .alignOfE ty => [.i64Const (BitVec.ofNat 64 ty.alignOf)]
   | .offsetOfE fs idx =>
       [.i64Const (BitVec.ofNat 64 ((offsetOf fs idx).getD 0))]
   | .laneE op a b =>
-      compileLaneCode base op
-        (compileCoreExpr scope base a) (compileCoreExpr scope base b)
+      compileLaneOpt optI32 base op
+        (compileCoreExprLayout L optI32 vb scope base a)
+        (compileCoreExprLayout L optI32 vb scope base b)
         (typeOfExpr scope a) (typeOfExpr scope b)
   | .castE ty a =>
       let t64 := base % 4294967296
       let t32 := (base + 1) % 4294967296
       let src := typeOfExpr scope a
-      let codeA := compileCoreExpr scope base a
+      let codeA := compileCoreExprLayout L optI32 vb scope base a
       if ty == .void then codeA ++ [.drop_, .i32Const 0]
       else
         match src, tyToWTy ty with
@@ -612,62 +749,80 @@ def compileCoreExpr (scope : Scope) (base : Nat) : CoreExpr → List AuditInstr
         | some _, .v128 => codeA ++ [.localSet t32, .v128Const 0, .localGet t32, .v128Replace32 0]
         | none, _ => [.unreachable]
   | .enumMk _ tag payload =>
-      compileCoreExpr scope base payload ++ [.drop_, .i32Const (BitVec.ofNat 32 tag)]
+      compileCoreExprLayout L optI32 vb scope base payload ++ [.drop_, .i32Const (BitVec.ofNat 32 tag)]
   | .structMk _ fields =>
-      compileCoreDropList scope base fields ++ [.i32Const 0]
+      compileCoreDropListLayout L optI32 vb scope base fields ++ [.i32Const 0]
 
-def compileCoreList (scope : Scope) (base : Nat) : ExprList → List AuditInstr
+def compileCoreListLayout (L : MemoryLayout) (optI32 : Bool) (vb : VarBounds)
+    (scope : Scope) (base : Nat) : ExprList → List AuditInstr
   | .nil => []
   | .cons e rest =>
-      compileCoreExpr scope base e ++ compileCoreList scope base rest
+      compileCoreExprLayout L optI32 vb scope base e ++
+        compileCoreListLayout L optI32 vb scope base rest
 
-def compileCoreDropList (scope : Scope) (base : Nat) : ExprList → List AuditInstr
+def compileCoreDropListLayout (L : MemoryLayout) (optI32 : Bool) (vb : VarBounds)
+    (scope : Scope) (base : Nat) : ExprList → List AuditInstr
   | .nil => []
   | .cons e rest =>
-      compileCoreExpr scope base e ++ [.drop_] ++ compileCoreDropList scope base rest
+      compileCoreExprLayout L optI32 vb scope base e ++ [.drop_] ++
+        compileCoreDropListLayout L optI32 vb scope base rest
 end
+
+abbrev compileCoreExpr (scope : Scope) (base : Nat) : CoreExpr → List AuditInstr :=
+  compileCoreExprLayout MemoryLayout.defaultMicro false [] scope base
+
+abbrev compileCoreList (scope : Scope) (base : Nat) : ExprList → List AuditInstr :=
+  compileCoreListLayout MemoryLayout.defaultMicro false [] scope base
+
+abbrev compileCoreDropList (scope : Scope) (base : Nat) : ExprList → List AuditInstr :=
+  compileCoreDropListLayout MemoryLayout.defaultMicro false [] scope base
 
 def fnIdxOf : List (String × Nat) → String → Option Nat
   | [], _ => none
   | (n, i) :: rest, name => if n == name then some i else fnIdxOf rest name
 
 mutual
-/-- Compile any post-comptime `CoreStmt` with exact structured control flow
-    and break-depth tracking. -/
-def compileStmtCore (fnTab : List (String × Nat)) (scope : Scope)
-    (base : Nat) (breakDepth : Option Nat) : CoreStmt → List AuditInstr
+/-- Compile any post-comptime `CoreStmt` under parameterized `MemoryLayout L`
+    and optional certified overflow-free `i32` lowering (`optI32`). -/
+def compileStmtCoreLayout (L : MemoryLayout) (optI32 : Bool)
+    (fnTab : List (String × Nat)) (scope : Scope) (base : Nat)
+    (vb : VarBounds) (breakDepth : Option Nat) : CoreStmt → List AuditInstr
   | .skip => []
   | .seq a b =>
-      compileStmtCore fnTab scope base breakDepth a ++
-        compileStmtCore fnTab scope base breakDepth b
+      let vb1 := if optI32 then stepBoundsStmt scope vb a else []
+      compileStmtCoreLayout L optI32 fnTab scope base vb breakDepth a ++
+        compileStmtCoreLayout L optI32 fnTab scope base vb1 breakDepth b
   | .assign name e =>
-      compileCoreExpr scope base e ++
+      compileCoreExprLayout L optI32 vb scope base e ++
         [.localSet (nameIndex (scope.map Prod.fst) name % 4294967296)]
   | .store slice idx ty e =>
-      let idxCode := compileCoreExpr scope base idx ++
+      let idxCode := compileCoreExprLayout L optI32 vb scope base idx ++
         idxToI32 (typeOfExpr scope idx)
       let addrCode :=
         if slice.off == 0 then idxCode
         else idxCode ++ [.i32Const (BitVec.ofNat 32 slice.off), .i32Add]
       addrCode ++
-        compileCoreExpr scope base e ++
-        storeInstrFor ty (segBase slice.seg)
+        compileCoreExprLayout L optI32 vb scope base e ++
+        storeInstrFor ty (segBaseOf L slice.seg)
   | .ifStmt cond t e =>
       let bd' := breakDepth.map (· + 1)
-      compileCoreExpr scope base cond ++
+      let vbt := if optI32 then refineCond scope vb cond else []
+      compileCoreExprLayout L optI32 vb scope base cond ++
         condToI32Code base (typeOfExpr scope cond) ++
         [.if_ [] []] ++
-        compileStmtCore fnTab scope base bd' t ++
+        compileStmtCoreLayout L optI32 fnTab scope base vbt bd' t ++
         [.else_] ++
-        compileStmtCore fnTab scope base bd' e ++
+        compileStmtCoreLayout L optI32 fnTab scope base vb bd' e ++
         [.end_]
   | .whileStmt cond body =>
+      let vbInv := if optI32 then loopInvFor scope vb cond body else []
+      let vbBody := if optI32 then refineCond scope vbInv cond else []
       [.block [] []] ++
         ([.loop [] []] ++
-          compileCoreExpr scope base cond ++
+          compileCoreExprLayout L optI32 vbInv scope base cond ++
           condToI32Code base (typeOfExpr scope cond) ++
           [.i32Eqz, .brIf 1] ++
-          compileStmtCore fnTab scope base (some 1) body ++
+          compileStmtCoreLayout L optI32 fnTab scope base vbBody (some 1) body ++
           [.br 0, .end_]) ++
         [.end_]
   | .breakStmt =>
@@ -678,63 +833,78 @@ def compileStmtCore (fnTab : List (String × Nat)) (scope : Scope)
       match typeOfExpr scope scrut with
       | some .i64 =>
           let t64 := base % 4294967296
-          compileCoreExpr scope base scrut ++
+          compileCoreExprLayout L optI32 vb scope base scrut ++
             [.localSet t64] ++
-            compileArmsCore fnTab scope base breakDepth true t64 arms defaultS
+            compileArmsCoreLayout L optI32 fnTab scope base vb breakDepth true t64 arms defaultS
       | _ =>
           let t32 := (base + 1) % 4294967296
-          compileCoreExpr scope base scrut ++
+          compileCoreExprLayout L optI32 vb scope base scrut ++
             idxToI32 (typeOfExpr scope scrut) ++
             [.localSet t32] ++
-            compileArmsCore fnTab scope base breakDepth false t32 arms defaultS
+            compileArmsCoreLayout L optI32 fnTab scope base vb breakDepth false t32 arms defaultS
   | .callStmt fn args result =>
       match fnIdxOf fnTab fn with
       | some idx =>
-          compileCoreList scope base args ++
+          compileCoreListLayout L optI32 vb scope base args ++
             [.call (idx % 4294967296),
              .localSet (nameIndex (scope.map Prod.fst) result % 4294967296)]
       | none => [.unreachable]
   | .returnStmt e =>
-      compileCoreExpr scope base e ++ [.return_]
+      compileCoreExprLayout L optI32 vb scope base e ++ [.return_]
   | .bakeLut _ _ => []
   | .catchBreak body onBreak =>
       let bd' := breakDepth.map (· + 1)
       [.block [] []] ++
         ([.block [] []] ++
-          compileStmtCore fnTab scope base (some 0) body ++
+          compileStmtCoreLayout L optI32 fnTab scope base vb (some 0) body ++
           [.br 1, .end_]) ++
-        compileStmtCore fnTab scope base bd' onBreak ++
+        compileStmtCoreLayout L optI32 fnTab scope base [] bd' onBreak ++
         [.end_]
   | .assignComptime _ _ _ => [.unreachable]
   | .comptimeFor _ _ _ _ => [.unreachable]
 termination_by s => stmtSize s
 decreasing_by all_goals (simp [stmtSize, armsSize]; try omega)
 
-def compileArmsCore (fnTab : List (String × Nat)) (scope : Scope)
-    (base : Nat) (breakDepth : Option Nat) (is64 : Bool) (scrutLoc : Nat) :
+def compileArmsCoreLayout (L : MemoryLayout) (optI32 : Bool)
+    (fnTab : List (String × Nat)) (scope : Scope)
+    (base : Nat) (vb : VarBounds) (breakDepth : Option Nat) (is64 : Bool) (scrutLoc : Nat) :
     ArmList → CoreStmt → List AuditInstr
   | .nil, defaultS =>
-      compileStmtCore fnTab scope base breakDepth defaultS
+      compileStmtCoreLayout L optI32 fnTab scope base vb breakDepth defaultS
   | .cons tag body rest, defaultS =>
       let bd' := breakDepth.map (· + 1)
       let cmpCode : List AuditInstr :=
         if is64 then [.localGet scrutLoc, .i64Const (BitVec.ofNat 64 tag), .i64Eq]
         else [.localGet scrutLoc, .i32Const (BitVec.ofNat 32 tag), .i32Eq]
       cmpCode ++ [.if_ [] []] ++
-        compileStmtCore fnTab scope base bd' body ++
+        compileStmtCoreLayout L optI32 fnTab scope base vb bd' body ++
         [.else_] ++
-        compileArmsCore fnTab scope base bd' is64 scrutLoc rest defaultS ++
+        compileArmsCoreLayout L optI32 fnTab scope base vb bd' is64 scrutLoc rest defaultS ++
         [.end_]
 termination_by arms defaultS => armsSize arms + stmtSize defaultS
 decreasing_by all_goals (simp [stmtSize, armsSize]; try omega)
 end
 
-def compileFnBody (fnTab : List (String × Nat)) (f : CoreFn) : List AuditInstr :=
+abbrev compileStmtCore (fnTab : List (String × Nat)) (scope : Scope)
+    (base : Nat) (breakDepth : Option Nat) : CoreStmt → List AuditInstr :=
+  compileStmtCoreLayout MemoryLayout.defaultMicro false fnTab scope base [] breakDepth
+
+abbrev compileArmsCore (fnTab : List (String × Nat)) (scope : Scope)
+    (base : Nat) (breakDepth : Option Nat) (is64 : Bool) (scrutLoc : Nat) :
+    ArmList → CoreStmt → List AuditInstr :=
+  compileArmsCoreLayout MemoryLayout.defaultMicro false fnTab scope base [] breakDepth is64 scrutLoc
+
+def compileFnBodyLayout (L : MemoryLayout) (optI32 : Bool)
+    (fnTab : List (String × Nat)) (f : CoreFn) : List AuditInstr :=
   let scope := f.params ++ f.locals
-  compileStmtCore fnTab scope scope.length none f.body ++
+  let vb0 := if optI32 then initFnBounds f else []
+  compileStmtCoreLayout L optI32 fnTab scope scope.length vb0 none f.body ++
     [zeroConstOfWTy (tyToWTy f.retTy)]
 
-def compileDev (prog : CoreProg) : AuditModule :=
+def compileFnBody (fnTab : List (String × Nat)) (f : CoreFn) : List AuditInstr :=
+  compileFnBodyLayout MemoryLayout.defaultMicro false fnTab f
+
+def compileDevLayout (L : MemoryLayout) (optI32 : Bool) (prog : CoreProg) : AuditModule :=
   let fnTab : List (String × Nat) :=
     (List.range prog.fns.length).map (fun i => ((prog.fns.getD i default).name, i))
   { types := prog.fns.map (fun f =>
@@ -742,13 +912,19 @@ def compileDev (prog : CoreProg) : AuditModule :=
     funcTypeIdx := List.range prog.fns.length
     funcLocals := prog.fns.map (fun f =>
       f.locals.map (fun p => tyToWTy p.2) ++ scratchLocalTys)
-    funcBodies := prog.fns.map (compileFnBody fnTab)
-    memPages := 1
+    funcBodies := prog.fns.map (compileFnBodyLayout L optI32 fnTab)
+    memPages := wasmPagesOf L
     globals := []
     exports := (List.range prog.fns.length).map (fun i =>
       (sanitizeExportName (prog.fns.getD i default).name, i))
     dataSegs := if prog.tableBytes.size == 0 then []
-      else [(segBase .table, byteList (paddedTable prog.tableBytes))] }
+      else [(segBaseOf L .table, byteList (paddedTableLayout L prog.tableBytes))] }
+
+def compileDevLayoutBytes (L : MemoryLayout) (optI32 : Bool) (prog : CoreProg) : ByteArray :=
+  encodeWasm (compileDevLayout L optI32 prog)
+
+def compileDev (prog : CoreProg) : AuditModule :=
+  compileDevLayout MemoryLayout.defaultMicro false prog
 
 def compileDevWithTable (prog : CoreProg) (tableBytes : ByteArray) : AuditModule :=
   compileDev { prog with tableBytes := tableBytes }
@@ -756,12 +932,13 @@ def compileDevWithTable (prog : CoreProg) (tableBytes : ByteArray) : AuditModule
 def compileDevBytes (prog : CoreProg) : ByteArray :=
   encodeWasm (compileDev prog)
 
-theorem initialMem_compileDev (prog : CoreProg) :
-    initialMem (compileDev prog) = some (wasmMemOf (withTable prog defaultMem)) := by
-  unfold compileDev initialMem
+theorem initialMem_compileDevLayout (L : MemoryLayout) (optI32 : Bool) (prog : CoreProg) :
+    initialMem (compileDevLayout L optI32 prog) =
+      some (wasmMemOfLayout L (withTableLayout L prog (defaultMemLayout L))) := by
+  unfold compileDevLayout initialMem
   dsimp only
   by_cases h0 : prog.tableBytes.size == 0
-  · simp only [h0, ↓reduceIte, List.foldl_nil, Nat.one_mul]
+  · simp only [h0, ↓reduceIte, List.foldl_nil]
     have hbl : byteList prog.tableBytes = [] := by
       have hs : prog.tableBytes.size = 0 := beq_iff_eq.mp h0
       cases h : prog.tableBytes with
@@ -769,21 +946,32 @@ theorem initialMem_compileDev (prog : CoreProg) :
           rw [h] at hs
           simp only [ByteArray.size, Array.size] at hs
           exact List.eq_nil_of_length_eq_zero hs
-    have hpt : paddedTable prog.tableBytes = zeroBytes (segSize .table) := by
-      unfold paddedTable zeroBytes
-      dsimp only
+    have hpt : paddedTableLayout L prog.tableBytes = zeroBytes L.tableBytes := by
+      unfold paddedTableLayout zeroBytes
       rw [hbl]
-      simp only [List.length_nil, segSize, Nat.zero_le, ↓reduceIte,
-        List.nil_append, Nat.sub_zero]
-    have hwt : withTable prog defaultMem = defaultMem := by
-      unfold withTable setSeg
+      simp only [List.length_nil, Nat.zero_le, ↓reduceIte, List.nil_append, Nat.sub_zero]
+    have hwt : withTableLayout L prog (defaultMemLayout L) = defaultMemLayout L := by
+      unfold withTableLayout setSeg
       rw [hpt]
       rfl
-    rw [hwt, wasmMemOf_defaultMem]
-  · simp only [h0, Bool.false_eq_true, ↓reduceIte, List.foldl_cons, List.foldl_nil,
-      Nat.one_mul, segBase, paddedTable_length, List.length_replicate,
-      show 2048 + 4096 ≤ 65536 by decide, ↓reduceIte]
-    exact congrArg some (initialMem_withTable_dataSeg prog.tableBytes)
+    rw [hwt, wasmMemOfLayout_defaultMemLayout L]
+  · have hbound : segBaseOf L .table + L.tableBytes ≤ wasmPagesOf L * 65536 :=
+      Nat.le_trans (segBaseOf_add_segSizeOf_le L .table) (totalBytes_le_wasmPages L)
+    simp only [h0, Bool.false_eq_true, ↓reduceIte, List.foldl_cons, List.foldl_nil,
+      paddedTableLayout_length, List.length_replicate, hbound, ↓reduceIte]
+    exact congrArg some (initialMem_withTableLayout_dataSeg L prog.tableBytes)
+
+theorem initialMem_compileDev (prog : CoreProg) :
+    initialMem (compileDev prog) = some (wasmMemOf (withTable prog defaultMem)) := by
+  have h := initialMem_compileDevLayout MemoryLayout.defaultMicro false prog
+  have hdm : defaultMemLayout MemoryLayout.defaultMicro = defaultMem := rfl
+  have hpt : paddedTableLayout MemoryLayout.defaultMicro prog.tableBytes = paddedTable prog.tableBytes := rfl
+  have hwt : withTableLayout MemoryLayout.defaultMicro prog (defaultMemLayout MemoryLayout.defaultMicro) =
+      withTable prog defaultMem := by
+    unfold withTableLayout withTable
+    rw [hdm, hpt]
+  rw [hwt, wasmMemOfLayout_defaultMicro] at h
+  exact h
 
 /-! ## 3. Totality & wire-format certificate (`compileDev_total`) -/
 
@@ -1503,18 +1691,195 @@ theorem codeOk_compileLaneCode (types : List (List WTy × List WTy))
       · simp only [List.length_append, List.length_cons, List.length_nil]
         have _ := hiA.2; have _ := hiB.2; omega
 
-theorem compileCoreExpr_props (types : List (List WTy × List WTy))
-    (scope : Scope) (base : Nat) :
+theorem codeOk_compileLaneOpt (types : List (List WTy × List WTy)) (d : Nat)
+    (optI32 : Bool) (base : Nat) (op : LaneOp)
+    (ca cb : List AuditInstr) (tyA tyB : Option Ty)
+    (ha : CodeOk types d ca) (hb : CodeOk types d cb) :
+    CodeOk types d (compileLaneOpt optI32 base op ca cb tyA tyB) ∧
+      (compileLaneOpt optI32 base op ca cb tyA tyB).length ≤ ca.length + cb.length + 120 := by
+  unfold compileLaneOpt
+  cases optI32 with
+  | false => exact codeOk_compileLaneCode types d base op ca cb tyA tyB ha hb
+  | true =>
+      simp only [↓reduceIte]
+      cases op with
+      | popcnt8 =>
+          have hm0 : base % 4294967296 < 4294967296 := Nat.mod_lt _ (by decide)
+          have hm4 : (base + 4) % 4294967296 < 4294967296 := Nat.mod_lt _ (by decide)
+          have hswar : AllFlatOk types (swarPopcnt64Instrs (base % 4294967296)) ∧
+              (swarPopcnt64Instrs (base % 4294967296)).length ≤ 25 := by
+            refine ⟨?_, by simp [swarPopcnt64Instrs]⟩
+            unfold swarPopcnt64Instrs
+            repeat (first
+              | exact allFlatOk_nil _
+              | (refine allFlatOk_cons
+                  ⟨trivial, by simp [instrOk, hm0], encInstr_le_20 types _ trivial, rfl⟩ ?_))
+          have hpre : AllFlatOk types
+              [.localSet ((base + 4) % 4294967296), .v128Const 0,
+               .localGet ((base + 4) % 4294967296), .v128Extract64 0] := by
+            repeat (first
+              | exact allFlatOk_nil _
+              | (refine allFlatOk_cons
+                  ⟨trivial, by simp [instrOk, hm4], encInstr_le_20 types _ trivial, rfl⟩ ?_))
+          have hmid : AllFlatOk types
+              [.v128Replace64 0, .localGet ((base + 4) % 4294967296), .v128Extract64 1] := by
+            repeat (first
+              | exact allFlatOk_nil _
+              | (refine allFlatOk_cons
+                  ⟨trivial, by simp [instrOk, hm4], encInstr_le_20 types _ trivial, rfl⟩ ?_))
+          have hend : AllFlatOk types [.v128Replace64 1] :=
+            allFlatOk_cons ⟨trivial, by simp [instrOk], encInstr_le_20 types _ trivial, rfl⟩ (allFlatOk_nil _)
+          refine ⟨codeOk_append (codeOk_append (codeOk_append (codeOk_append
+            (codeOk_append ha (codeOk_of_allFlatOk hpre))
+            (codeOk_of_allFlatOk hswar.1))
+            (codeOk_of_allFlatOk hmid))
+            (codeOk_of_allFlatOk hswar.1))
+            (codeOk_of_allFlatOk hend), ?_⟩
+          simp only [List.length_append, List.length_cons, List.length_nil]
+          have _ := hswar.2; omega
+      | _ => exact codeOk_compileLaneCode types d base _ ca cb tyA tyB ha hb
+
+private theorem codeOk_shiftNarrowCmpArg (types : List (List WTy × List WTy)) (d : Nat)
+    (ty : Ty) (e : CoreExpr) (code : List AuditInstr) (hC : CodeOk types d code) :
+    CodeOk types d (shiftNarrowCmpArg ty e code) ∧
+    (shiftNarrowCmpArg ty e code).length ≤ code.length + 2 := by
+  unfold shiftNarrowCmpArg
+  cases e with
+  | lit ty' v =>
+      dsimp only
+      split
+      · exact ⟨codeOk_of_allFlatOk (allFlatOk_cons
+          ⟨trivial, rfl, encInstr_le_20 types _ trivial, rfl⟩ (allFlatOk_nil _)), by simp⟩
+      · refine ⟨codeOk_append hC (codeOk_of_allFlatOk (by
+          repeat (first
+            | exact allFlatOk_nil _
+            | (refine allFlatOk_cons
+                ⟨trivial, rfl, encInstr_le_20 types _ trivial, rfl⟩ ?_)))), by simp⟩
+  | _ =>
+      refine ⟨codeOk_append hC (codeOk_of_allFlatOk (by
+        repeat (first
+          | exact allFlatOk_nil _
+          | (refine allFlatOk_cons
+              ⟨trivial, rfl, encInstr_le_20 types _ trivial, rfl⟩ ?_)))), by simp⟩
+
+theorem codeOk_compileBinopOpt (types : List (List WTy × List WTy)) (d : Nat)
+    (optI32 : Bool) (scope : Scope) (vb : VarBounds) (base : Nat)
+    (ty : Ty) (op : BinOp) (a b : CoreExpr) (codeA codeB : List AuditInstr)
+    (hA : CodeOk types d codeA) (hB : CodeOk types d codeB) :
+    CodeOk types d (compileBinopOpt optI32 scope vb base ty op a b codeA codeB) ∧
+    (compileBinopOpt optI32 scope vb base ty op a b codeA codeB).length ≤
+      codeA.length + codeB.length + 180 := by
+  have hm1 : (base + 1) % 4294967296 < 4294967296 := Nat.mod_lt _ (by decide)
+  have hm2 : (base + 2) % 4294967296 < 4294967296 := Nat.mod_lt _ (by decide)
+  have hflat8 : ∀ (tail : List AuditInstr), AllFlatOk types tail → tail.length ≤ 12 →
+      CodeOk types d (codeA ++ tail) ∧ (codeA ++ tail).length ≤ codeA.length + codeB.length + 180 :=
+    fun tail hf hlen => ⟨codeOk_append hA (codeOk_of_allFlatOk hf), by simp [List.length_append]; omega⟩
+  have hflat11 : ∀ (tail : List AuditInstr), AllFlatOk types tail → tail.length ≤ 12 →
+      CodeOk types d (codeA ++ codeB ++ tail) ∧ (codeA ++ codeB ++ tail).length ≤ codeA.length + codeB.length + 180 :=
+    fun tail hf hlen => ⟨codeOk_append (codeOk_append hA hB) (codeOk_of_allFlatOk hf), by simp [List.length_append]; omega⟩
+  unfold compileBinopOpt
+  cases optI32 with
+  | false =>
+      simp only [Bool.not_false, ↓reduceIte]
+      exact codeOk_compileBinopCode types d base ty op codeA codeB hA hB
+  | true =>
+      simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+      by_cases h1 : (ty == .i32 && binopFitsI32 scope vb op a b) = true
+      · simp only [h1, ↓reduceIte]
+        cases op with
+        | add | sub | mul =>
+            exact hflat11 _ (allFlatOk_cons ⟨trivial, rfl, encInstr_le_20 types _ trivial, rfl⟩ (allFlatOk_nil _)) (by simp)
+        | _ => exact codeOk_compileBinopCode types d base ty _ codeA codeB hA hB
+      · simp only [h1, Bool.false_eq_true, ↓reduceIte]
+        by_cases h2 : (ty == .i32 && (op == .add || op == .sub)) = true
+        · simp only [h2, ↓reduceIte]
+          cases op with
+          | add | sub =>
+              cases b with
+              | lit tyB cv =>
+                  cases tyB with
+                  | i32 =>
+                      dsimp only
+                      by_cases h0 : (Val.toIntOf .i32 (Val.maskToWidth 32 cv) == 0) = true
+                      · simp only [h0, ↓reduceIte]; exact ⟨hA, by omega⟩
+                      · simp only [h0, Bool.false_eq_true, ↓reduceIte]
+                        by_cases hp : 0 < Val.toIntOf .i32 (Val.maskToWidth 32 cv)
+                        · simp only [hp, ↓reduceIte]
+                          exact hflat8 _ (by repeat (first | exact allFlatOk_nil _ |
+                            (refine allFlatOk_cons ⟨trivial, by simp [instrOk, hm1, hm2], encInstr_le_20 types _ trivial, rfl⟩ ?_))) (by simp)
+                        · simp only [hp, ↓reduceIte]
+                          by_cases hn : i32Lo < Val.toIntOf .i32 (Val.maskToWidth 32 cv)
+                          · simp only [hn, ↓reduceIte]
+                            exact hflat8 _ (by repeat (first | exact allFlatOk_nil _ |
+                              (refine allFlatOk_cons ⟨trivial, by simp [instrOk, hm1, hm2], encInstr_le_20 types _ trivial, rfl⟩ ?_))) (by simp)
+                          · simp only [hn, ↓reduceIte]
+                            exact codeOk_compileBinopCode types d base ty _ codeA codeB hA hB
+                  | _ =>
+                      dsimp only
+                      cases exprInterval scope vb (.lit _ cv) with
+                      | none => exact codeOk_compileBinopCode types d base ty _ codeA codeB hA hB
+                      | some iv =>
+                          rcases iv with ⟨loB, hiB⟩
+                          by_cases hp : 0 ≤ loB
+                          · simp only [hp, ↓reduceIte]
+                            exact hflat11 _ (by repeat (first | exact allFlatOk_nil _ |
+                              (refine allFlatOk_cons ⟨trivial, by simp [instrOk, hm1, hm2], encInstr_le_20 types _ trivial, rfl⟩ ?_))) (by simp)
+                          · simp only [hp, ↓reduceIte]
+                            by_cases hn : (decide (i32Lo < loB) && decide (hiB ≤ 0)) = true
+                            · simp only [hn, ↓reduceIte]
+                              exact hflat11 _ (by repeat (first | exact allFlatOk_nil _ |
+                                (refine allFlatOk_cons ⟨trivial, by simp [instrOk, hm1, hm2], encInstr_le_20 types _ trivial, rfl⟩ ?_))) (by simp)
+                            · simp only [hn, Bool.false_eq_true, ↓reduceIte]
+                              exact codeOk_compileBinopCode types d base ty _ codeA codeB hA hB
+              | _ =>
+                  dsimp only
+                  cases exprInterval scope vb _ with
+                  | none => exact codeOk_compileBinopCode types d base ty _ codeA codeB hA hB
+                  | some iv =>
+                      rcases iv with ⟨loB, hiB⟩
+                      by_cases hp : 0 ≤ loB
+                      · simp only [hp, ↓reduceIte]
+                        exact hflat11 _ (by repeat (first | exact allFlatOk_nil _ |
+                          (refine allFlatOk_cons ⟨trivial, by simp [instrOk, hm1, hm2], encInstr_le_20 types _ trivial, rfl⟩ ?_))) (by simp)
+                      · simp only [hp, ↓reduceIte]
+                        by_cases hn : (decide (i32Lo < loB) && decide (hiB ≤ 0)) = true
+                        · simp only [hn, ↓reduceIte]
+                          exact hflat11 _ (by repeat (first | exact allFlatOk_nil _ |
+                            (refine allFlatOk_cons ⟨trivial, by simp [instrOk, hm1, hm2], encInstr_le_20 types _ trivial, rfl⟩ ?_))) (by simp)
+                        · simp only [hn, Bool.false_eq_true, ↓reduceIte]
+                          exact codeOk_compileBinopCode types d base ty _ codeA codeB hA hB
+          | _ => exact codeOk_compileBinopCode types d base ty _ codeA codeB hA hB
+        · simp only [h2, Bool.false_eq_true, ↓reduceIte]
+          by_cases h3 : (ty.isScalar && decide (ty.scalarWidth < 32) &&
+              (op == .eq || op == .ne || op == .lt || op == .gt || op == .le || op == .ge)) = true
+          · simp only [h3, ↓reduceIte]
+            have hcmp : CodeOk types d [cmp32InstrOf op] := by
+              cases op <;> exact codeOk_of_allFlatOk (allFlatOk_cons
+                ⟨trivial, rfl, encInstr_le_20 types _ trivial, rfl⟩ (allFlatOk_nil _))
+            by_cases h4 : (op == .eq || op == .ne || !ty.isSigned) = true
+            · simp only [h4, ↓reduceIte]
+              exact ⟨codeOk_append (codeOk_append hA hB) hcmp, by simp [List.length_append]; omega⟩
+            · simp only [h4, Bool.false_eq_true, ↓reduceIte]
+              have hsA := codeOk_shiftNarrowCmpArg types d ty a codeA hA
+              have hsB := codeOk_shiftNarrowCmpArg types d ty b codeB hB
+              refine ⟨codeOk_append (codeOk_append hsA.1 hsB.1) hcmp, ?_⟩
+              simp only [List.length_append, List.length_singleton]
+              have _ := hsA.2; have _ := hsB.2; omega
+          · simp only [h3, Bool.false_eq_true, ↓reduceIte]
+            exact codeOk_compileBinopCode types d base ty op codeA codeB hA hB
+
+theorem compileCoreExprLayout_props (L : MemoryLayout) (optI32 : Bool) (vb : VarBounds)
+    (types : List (List WTy × List WTy)) (scope : Scope) (base : Nat) :
     ∀ (k : Nat) (d : Nat),
       (∀ e : CoreExpr, exprSize2 e ≤ k →
-        CodeOk types d (compileCoreExpr scope base e) ∧
-        (compileCoreExpr scope base e).length ≤ 200 * exprSize2 e) ∧
+        CodeOk types d (compileCoreExprLayout L optI32 vb scope base e) ∧
+        (compileCoreExprLayout L optI32 vb scope base e).length ≤ 200 * exprSize2 e) ∧
       (∀ es : ExprList, exprListSize2 es ≤ k →
-        CodeOk types d (compileCoreList scope base es) ∧
-        (compileCoreList scope base es).length ≤ 200 * exprListSize2 es) ∧
+        CodeOk types d (compileCoreListLayout L optI32 vb scope base es) ∧
+        (compileCoreListLayout L optI32 vb scope base es).length ≤ 200 * exprListSize2 es) ∧
       (∀ es : ExprList, exprListSize2 es ≤ k →
-        CodeOk types d (compileCoreDropList scope base es) ∧
-        (compileCoreDropList scope base es).length ≤ 200 * exprListSize2 es) := by
+        CodeOk types d (compileCoreDropListLayout L optI32 vb scope base es) ∧
+        (compileCoreDropListLayout L optI32 vb scope base es).length ≤ 200 * exprListSize2 es) := by
   intro k d
   induction k with
   | zero =>
@@ -1526,51 +1891,51 @@ theorem compileCoreExpr_props (types : List (List WTy × List WTy))
       · intro e he
         cases e with
         | lit ty v =>
-            simp only [compileCoreExpr, exprSize2]
+            simp only [compileCoreExprLayout, exprSize2]
             cases tyToWTy ty <;>
               exact ⟨codeOk_of_allFlatOk (allFlatOk_cons
                 ⟨trivial, rfl, encInstr_le_20 types _ trivial, rfl⟩ (allFlatOk_nil _)), by simp⟩
         | var name =>
-            simp only [compileCoreExpr, exprSize2]
+            simp only [compileCoreExprLayout, exprSize2]
             exact ⟨codeOk_of_allFlatOk (allFlatOk_cons
               ⟨trivial, by simp [instrOk, Nat.mod_lt _ (by decide : 0 < 4294967296)],
                 encInstr_le_20 types _ trivial, rfl⟩ (allFlatOk_nil _)), by simp⟩
         | sizeOfE _ | alignOfE _ | offsetOfE _ _ =>
-            simp only [compileCoreExpr, exprSize2]
+            simp only [compileCoreExprLayout, exprSize2]
             exact ⟨codeOk_of_allFlatOk (allFlatOk_cons
               ⟨trivial, rfl, encInstr_le_20 types _ trivial, rfl⟩ (allFlatOk_nil _)), by simp⟩
         | binop ty op a b =>
             simp only [exprSize2] at he ⊢
             have ha := ih.1 a (by omega)
             have hb := ih.1 b (by omega)
-            have hbin := codeOk_compileBinopCode types d base ty op _ _ ha.1 hb.1
-            exact ⟨hbin.1, by simp only [compileCoreExpr]; omega⟩
+            have hbin := codeOk_compileBinopOpt types d optI32 scope vb base ty op a b _ _ ha.1 hb.1
+            exact ⟨hbin.1, by simp only [compileCoreExprLayout]; omega⟩
         | unop ty op a =>
             simp only [exprSize2] at he ⊢
             have ha := ih.1 a (by omega)
             have hun := codeOk_compileUnopCode types d base ty op _ ha.1
-            exact ⟨hun.1, by simp only [compileCoreExpr]; omega⟩
+            exact ⟨hun.1, by simp only [compileCoreExprLayout]; omega⟩
         | loadE seg idx ty =>
             simp only [exprSize2] at he ⊢
             have hi := ih.1 idx (by omega)
             have hix := flatOk_idxToI32 types (typeOfExpr scope idx)
-            have hld := flatOk_loadInstrFor types ty (segBase seg)
+            have hld := flatOk_loadInstrFor types ty (segBaseOf L seg)
             refine ⟨codeOk_append (codeOk_append hi.1 (codeOk_of_allFlatOk hix.1))
               (codeOk_of_allFlatOk hld.1), ?_⟩
-            simp only [compileCoreExpr, List.length_append]
+            simp only [compileCoreExprLayout, List.length_append]
             have _ := hix.2; have _ := hld.2; omega
         | laneE op a b =>
             simp only [exprSize2] at he ⊢
             have ha := ih.1 a (by omega)
             have hb := ih.1 b (by omega)
-            have hln := codeOk_compileLaneCode types d base op _ _
+            have hln := codeOk_compileLaneOpt types d optI32 base op _ _
               (typeOfExpr scope a) (typeOfExpr scope b) ha.1 hb.1
-            exact ⟨hln.1, by simp only [compileCoreExpr]; omega⟩
+            exact ⟨hln.1, by simp only [compileCoreExprLayout]; omega⟩
         | castE ty a =>
             simp only [exprSize2] at he ⊢
             have ha := ih.1 a (by omega)
             have hma := flatOk_maskI32 types ty
-            simp only [compileCoreExpr]
+            simp only [compileCoreExprLayout]
             split
             · refine ⟨codeOk_append ha.1 (codeOk_of_allFlatOk (by
                 repeat (first
@@ -1608,25 +1973,25 @@ theorem compileCoreExpr_props (types : List (List WTy × List WTy))
                 | exact allFlatOk_nil _
                 | (refine allFlatOk_cons
                     ⟨trivial, rfl, encInstr_le_20 types _ trivial, rfl⟩ ?_)))), ?_⟩
-            simp only [compileCoreExpr, List.length_append, List.length_cons, List.length_nil]; omega
+            simp only [compileCoreExprLayout, List.length_append, List.length_cons, List.length_nil]; omega
         | structMk _ fs =>
             simp only [exprSize2] at he ⊢
             have hfs := ih.2.2 fs (by omega)
             refine ⟨codeOk_append hfs.1 (codeOk_of_allFlatOk (allFlatOk_cons
               ⟨trivial, rfl, encInstr_le_20 types _ trivial, rfl⟩ (allFlatOk_nil _))), ?_⟩
-            simp only [compileCoreExpr, List.length_append, List.length_singleton]; omega
+            simp only [compileCoreExprLayout, List.length_append, List.length_singleton]; omega
       · intro es hes
         cases es with
-        | nil => exact ⟨codeOk_of_allFlatOk (allFlatOk_nil _), by simp [compileCoreList]⟩
+        | nil => exact ⟨codeOk_of_allFlatOk (allFlatOk_nil _), by simp [compileCoreListLayout]⟩
         | cons e rest =>
             simp only [exprListSize2] at hes ⊢
             have he := ih.1 e (by omega)
             have hr := ih.2.1 rest (by omega)
             refine ⟨codeOk_append he.1 hr.1, ?_⟩
-            simp only [compileCoreList, List.length_append]; omega
+            simp only [compileCoreListLayout, List.length_append]; omega
       · intro es hes
         cases es with
-        | nil => exact ⟨codeOk_of_allFlatOk (allFlatOk_nil _), by simp [compileCoreDropList]⟩
+        | nil => exact ⟨codeOk_of_allFlatOk (allFlatOk_nil _), by simp [compileCoreDropListLayout]⟩
         | cons e rest =>
             simp only [exprListSize2] at hes ⊢
             have he := ih.1 e (by omega)
@@ -1634,51 +1999,51 @@ theorem compileCoreExpr_props (types : List (List WTy × List WTy))
             have hd : CodeOk types d [.drop_] :=
               codeOk_of_allFlatOk (allFlatOk_cons ⟨trivial, rfl, encInstr_le_20 types _ trivial, rfl⟩ (allFlatOk_nil _))
             refine ⟨codeOk_append (codeOk_append he.1 hd) hr.1, ?_⟩
-            simp only [compileCoreDropList, List.length_append, List.length_singleton]; omega
+            simp only [compileCoreDropListLayout, List.length_append, List.length_singleton]; omega
 
-theorem compileStmtCore_props (types : List (List WTy × List WTy))
+theorem compileStmtCoreLayout_props (L : MemoryLayout) (optI32 : Bool)
+    (types : List (List WTy × List WTy))
     (fnTab : List (String × Nat)) (scope : Scope) (base : Nat) :
     ∀ (k : Nat),
-      (∀ (s : CoreStmt) (d : Nat) (bd : Option Nat),
+      (∀ (s : CoreStmt) (vb : VarBounds) (d : Nat) (bd : Option Nat),
         stmtSize2 s ≤ k → (∀ b, bd = some b → b < d) →
-        CodeOk types d (compileStmtCore fnTab scope base bd s) ∧
-        (compileStmtCore fnTab scope base bd s).length ≤ 220 * stmtSize2 s) ∧
-      (∀ (arms : ArmList) (defS : CoreStmt) (d : Nat) (bd : Option Nat)
+        CodeOk types d (compileStmtCoreLayout L optI32 fnTab scope base vb bd s) ∧
+        (compileStmtCoreLayout L optI32 fnTab scope base vb bd s).length ≤ 220 * stmtSize2 s) ∧
+      (∀ (arms : ArmList) (defS : CoreStmt) (vb : VarBounds) (d : Nat) (bd : Option Nat)
          (is64 : Bool) (scrutLoc : Nat),
         armsSize2 arms + stmtSize2 defS ≤ k → (∀ b, bd = some b → b < d) →
         scrutLoc < 4294967296 →
-        CodeOk types d (compileArmsCore fnTab scope base bd is64 scrutLoc arms defS) ∧
-        (compileArmsCore fnTab scope base bd is64 scrutLoc arms defS).length ≤
+        CodeOk types d (compileArmsCoreLayout L optI32 fnTab scope base vb bd is64 scrutLoc arms defS) ∧
+        (compileArmsCoreLayout L optI32 fnTab scope base vb bd is64 scrutLoc arms defS).length ≤
           220 * (armsSize2 arms + stmtSize2 defS)) := by
   intro k
   induction k with
   | zero =>
       constructor
-      · intro s _ _ hs _; have := stmtSize2_pos s; omega
-      · intro arms defS _ _ _ _ hs _ _; have := stmtSize2_pos defS; omega
+      · intro s _ _ _ hs _; have := stmtSize2_pos s; omega
+      · intro arms defS _ _ _ _ _ hs _ _; have := stmtSize2_pos defS; omega
   | succ k ih =>
       constructor
-      · intro s d bd hs hbd
-        have hexpr := compileCoreExpr_props types scope base
+      · intro s vb d bd hs hbd
         cases s with
         | skip | bakeLut _ _ =>
-            simp only [compileStmtCore]
+            simp only [compileStmtCoreLayout]
             exact ⟨codeOk_of_allFlatOk (allFlatOk_nil _), by simp⟩
         | assignComptime _ _ _ | comptimeFor _ _ _ _ =>
-            simp only [compileStmtCore]
+            simp only [compileStmtCoreLayout]
             exact ⟨codeOk_of_allFlatOk (allFlatOk_cons
               ⟨trivial, rfl, encInstr_le_20 types _ trivial, rfl⟩ (allFlatOk_nil _)),
               by simp [stmtSize2]; omega⟩
         | seq a b =>
             simp only [stmtSize2] at hs ⊢
-            simp only [compileStmtCore]
-            have ha := ih.1 a d bd (by omega) hbd
-            have hb := ih.1 b d bd (by omega) hbd
+            simp only [compileStmtCoreLayout]
+            have ha := ih.1 a vb d bd (by omega) hbd
+            have hb := ih.1 b (if optI32 then stepBoundsStmt scope vb a else []) d bd (by omega) hbd
             exact ⟨codeOk_append ha.1 hb.1, by simp only [List.length_append]; omega⟩
         | assign name e =>
             simp only [stmtSize2] at hs ⊢
-            simp only [compileStmtCore]
-            have he := (hexpr (exprSize2 e) d).1 e (Nat.le_refl _)
+            simp only [compileStmtCoreLayout]
+            have he := (compileCoreExprLayout_props L optI32 vb types scope base (exprSize2 e) d).1 e (Nat.le_refl _)
             have hset : CodeOk types d [.localSet (nameIndex (scope.map Prod.fst) name % 4294967296)] :=
               codeOk_of_allFlatOk (allFlatOk_cons
                 ⟨trivial, by simp [instrOk, Nat.mod_lt _ (by decide : 0 < 4294967296)],
@@ -1686,14 +2051,14 @@ theorem compileStmtCore_props (types : List (List WTy × List WTy))
             exact ⟨codeOk_append he.1 hset, by simp only [List.length_append, List.length_singleton]; omega⟩
         | store slice idx ty e =>
             simp only [stmtSize2] at hs ⊢
-            have hi := (hexpr (exprSize2 idx) d).1 idx (Nat.le_refl _)
+            have hi := (compileCoreExprLayout_props L optI32 vb types scope base (exprSize2 idx) d).1 idx (Nat.le_refl _)
             have hix := flatOk_idxToI32 types (typeOfExpr scope idx)
-            have he := (hexpr (exprSize2 e) d).1 e (Nat.le_refl _)
-            have hst := flatOk_storeInstrFor types ty (segBase slice.seg)
+            have he := (compileCoreExprLayout_props L optI32 vb types scope base (exprSize2 e) d).1 e (Nat.le_refl _)
+            have hst := flatOk_storeInstrFor types ty (segBaseOf L slice.seg)
             have hadd : CodeOk types d [.i32Const (BitVec.ofNat 32 slice.off), .i32Add] :=
               codeOk_of_allFlatOk (allFlatOk_cons ⟨trivial, rfl, encInstr_le_20 types _ trivial, rfl⟩
                 (allFlatOk_cons ⟨trivial, rfl, encInstr_le_20 types _ trivial, rfl⟩ (allFlatOk_nil _)))
-            simp only [compileStmtCore]
+            simp only [compileStmtCoreLayout]
             by_cases h0 : slice.off == 0
             · simp only [h0, ↓reduceIte]
               refine ⟨codeOk_append (codeOk_append (codeOk_append hi.1 (codeOk_of_allFlatOk hix.1)) he.1)
@@ -1707,20 +2072,20 @@ theorem compileStmtCore_props (types : List (List WTy × List WTy))
               have _ := hix.2; have _ := hst.2; omega
         | returnStmt e =>
             simp only [stmtSize2] at hs ⊢
-            simp only [compileStmtCore]
-            have he := (hexpr (exprSize2 e) d).1 e (Nat.le_refl _)
+            simp only [compileStmtCoreLayout]
+            have he := (compileCoreExprLayout_props L optI32 vb types scope base (exprSize2 e) d).1 e (Nat.le_refl _)
             have hr : CodeOk types d [.return_] :=
               codeOk_of_allFlatOk (allFlatOk_cons ⟨trivial, rfl, encInstr_le_20 types _ trivial, rfl⟩ (allFlatOk_nil _))
             exact ⟨codeOk_append he.1 hr, by simp only [List.length_append, List.length_singleton]; omega⟩
         | callStmt fn args result =>
             simp only [stmtSize2] at hs ⊢
-            simp only [compileStmtCore]
+            simp only [compileStmtCoreLayout]
             cases hfn : fnIdxOf fnTab fn with
             | none =>
                 exact ⟨codeOk_of_allFlatOk (allFlatOk_cons
                   ⟨trivial, rfl, encInstr_le_20 types _ trivial, rfl⟩ (allFlatOk_nil _)), by simp; omega⟩
             | some idx =>
-                have ha := (hexpr (exprListSize2 args) d).2.1 args (Nat.le_refl _)
+                have ha := (compileCoreExprLayout_props L optI32 vb types scope base (exprListSize2 args) d).2.1 args (Nat.le_refl _)
                 have hcs : CodeOk types d [.call (idx % 4294967296),
                     .localSet (nameIndex (scope.map Prod.fst) result % 4294967296)] :=
                   codeOk_of_allFlatOk (allFlatOk_cons
@@ -1733,32 +2098,34 @@ theorem compileStmtCore_props (types : List (List WTy × List WTy))
         | breakStmt =>
             cases hbdEq : bd with
             | none =>
-                simp only [compileStmtCore, stmtSize2]
+                simp only [compileStmtCoreLayout, stmtSize2]
                 exact ⟨codeOk_of_allFlatOk (allFlatOk_cons
                   ⟨trivial, rfl, encInstr_le_20 types _ trivial, rfl⟩ (allFlatOk_nil _)), by simp⟩
             | some b =>
-                simp only [compileStmtCore, stmtSize2]
+                simp only [compileStmtCoreLayout, stmtSize2]
                 exact ⟨codeOk_br (hbd b hbdEq), by simp⟩
         | ifStmt cond t e =>
             simp only [stmtSize2] at hs ⊢
-            have hc := (hexpr (exprSize2 cond) d).1 cond (Nat.le_refl _)
+            have hc := (compileCoreExprLayout_props L optI32 vb types scope base (exprSize2 cond) d).1 cond (Nat.le_refl _)
             have hci := flatOk_condToI32Code types base (typeOfExpr scope cond)
             have hbd' : ∀ b, bd.map (· + 1) = some b → b < d + 1 := by
               intro b hb; cases hbe : bd with
               | none => simp [hbe] at hb
               | some b0 => simp [hbe] at hb; subst hb; have := hbd b0 hbe; omega
-            have ht := ih.1 t (d + 1) (bd.map (· + 1)) (by omega) hbd'
-            have he := ih.1 e (d + 1) (bd.map (· + 1)) (by omega) hbd'
+            have ht := ih.1 t (if optI32 then refineCond scope vb cond else []) (d + 1) (bd.map (· + 1)) (by omega) hbd'
+            have he := ih.1 e vb (d + 1) (bd.map (· + 1)) (by omega) hbd'
             have htot := codeOk_append (codeOk_append hc.1 (codeOk_of_allFlatOk hci.1))
               (codeOk_ifElse ht.1 he.1)
-            refine ⟨by simpa [compileStmtCore, List.append_assoc] using htot, ?_⟩
-            simp only [compileStmtCore, List.length_append, List.length_singleton]
+            refine ⟨by simpa [compileStmtCoreLayout, List.append_assoc] using htot, ?_⟩
+            simp only [compileStmtCoreLayout, List.length_append, List.length_singleton]
             have _ := hci.2; omega
         | whileStmt cond body =>
             simp only [stmtSize2] at hs ⊢
-            have hc := (hexpr (exprSize2 cond) (d + 2)).1 cond (Nat.le_refl _)
+            let vbInv := if optI32 then loopInvFor scope vb cond body else []
+            let vbBody := if optI32 then refineCond scope vbInv cond else []
+            have hc := (compileCoreExprLayout_props L optI32 vbInv types scope base (exprSize2 cond) (d + 2)).1 cond (Nat.le_refl _)
             have hci := flatOk_condToI32Code types base (typeOfExpr scope cond)
-            have hb := ih.1 body (d + 2) (some 1) (by omega) (by intro b hb; injection hb with h; omega)
+            have hb := ih.1 body vbBody (d + 2) (some 1) (by omega) (by intro b hb; injection hb with h; omega)
             have heqz : CodeOk types (d + 2) [.i32Eqz] :=
               codeOk_of_allFlatOk (allFlatOk_cons ⟨trivial, rfl, encInstr_le_20 types _ trivial, rfl⟩ (allFlatOk_nil _))
             have hbrIf : CodeOk types (d + 2) [.brIf 1] := by
@@ -1768,21 +2135,25 @@ theorem compileStmtCore_props (types : List (List WTy × List WTy))
             have hinner := codeOk_append (codeOk_append (codeOk_append
               (codeOk_append (codeOk_append hc.1 (codeOk_of_allFlatOk hci.1)) heqz) hbrIf) hb.1) hbr0
             have htot := codeOk_block (codeOk_loop hinner)
-            refine ⟨by simpa [compileStmtCore, List.append_assoc] using htot, ?_⟩
-            simp only [compileStmtCore, List.length_append, List.length_cons, List.length_nil]
-            have _ := hci.2; omega
+            refine ⟨by simpa [compileStmtCoreLayout, vbInv, vbBody, List.append_assoc] using htot, ?_⟩
+            simp only [compileStmtCoreLayout, List.length_append, List.length_cons, List.length_nil]
+            have hc2 := hc.2
+            have hb2 := hb.2
+            have hci2 := hci.2
+            dsimp only [vbInv, vbBody] at hc2 hb2
+            omega
         | matchStmt scrut arms defS =>
             simp only [stmtSize2] at hs ⊢
-            have he := (hexpr (exprSize2 scrut) d).1 scrut (Nat.le_refl _)
+            have he := (compileCoreExprLayout_props L optI32 vb types scope base (exprSize2 scrut) d).1 scrut (Nat.le_refl _)
             have hix := flatOk_idxToI32 types (typeOfExpr scope scrut)
-            simp only [compileStmtCore]
+            simp only [compileStmtCoreLayout]
             cases htyS : typeOfExpr scope scrut with
             | none =>
                 have hset : CodeOk types d [.localSet ((base + 1) % 4294967296)] :=
                   codeOk_of_allFlatOk (allFlatOk_cons
                     ⟨trivial, by simp [instrOk, Nat.mod_lt _ (by decide : 0 < 4294967296)],
                       encInstr_le_20 types _ trivial, rfl⟩ (allFlatOk_nil _))
-                have har := ih.2 arms defS d bd false ((base + 1) % 4294967296)
+                have har := ih.2 arms defS vb d bd false ((base + 1) % 4294967296)
                   (by omega) hbd (Nat.mod_lt _ (by decide))
                 refine ⟨by simpa [List.append_assoc, htyS, idxToI32] using
                   codeOk_append (codeOk_append he.1 hset) har.1, ?_⟩
@@ -1795,7 +2166,7 @@ theorem compileStmtCore_props (types : List (List WTy × List WTy))
                       codeOk_of_allFlatOk (allFlatOk_cons
                         ⟨trivial, by simp [instrOk, Nat.mod_lt _ (by decide : 0 < 4294967296)],
                           encInstr_le_20 types _ trivial, rfl⟩ (allFlatOk_nil _))
-                    have har := ih.2 arms defS d bd true (base % 4294967296)
+                    have har := ih.2 arms defS vb d bd true (base % 4294967296)
                       (by omega) hbd (Nat.mod_lt _ (by decide))
                     refine ⟨by simpa [List.append_assoc] using
                       codeOk_append (codeOk_append he.1 hset) har.1, ?_⟩
@@ -1805,7 +2176,7 @@ theorem compileStmtCore_props (types : List (List WTy × List WTy))
                       codeOk_of_allFlatOk (allFlatOk_cons
                         ⟨trivial, by simp [instrOk, Nat.mod_lt _ (by decide : 0 < 4294967296)],
                           encInstr_le_20 types _ trivial, rfl⟩ (allFlatOk_nil _))
-                    have har := ih.2 arms defS d bd false ((base + 1) % 4294967296)
+                    have har := ih.2 arms defS vb d bd false ((base + 1) % 4294967296)
                       (by omega) hbd (Nat.mod_lt _ (by decide))
                     have hix' := flatOk_idxToI32 types (typeOfExpr scope scrut)
                     rw [htyS] at hix'
@@ -1819,19 +2190,19 @@ theorem compileStmtCore_props (types : List (List WTy × List WTy))
               intro b hb; cases hbe : bd with
               | none => simp [hbe] at hb
               | some b0 => simp [hbe] at hb; subst hb; have := hbd b0 hbe; omega
-            have hb := ih.1 body (d + 2) (some 0) (by omega) (by intro b hb; injection hb with h; omega)
-            have hob := ih.1 onBreak (d + 1) (bd.map (· + 1)) (by omega) hbd'
+            have hb := ih.1 body vb (d + 2) (some 0) (by omega) (by intro b hb; injection hb with h; omega)
+            have hob := ih.1 onBreak [] (d + 1) (bd.map (· + 1)) (by omega) hbd'
             have hbr1 : CodeOk types (d + 2) [.br 1] := by
               simpa using codeOk_br (types := types) (d := d + 2) (l := 1) (by omega)
             have htot := codeOk_block (codeOk_append (codeOk_block (codeOk_append hb.1 hbr1)) hob.1)
-            refine ⟨by simpa [compileStmtCore, List.append_assoc] using htot, ?_⟩
-            simp only [compileStmtCore, List.length_append, List.length_cons, List.length_nil]; omega
-      · intro arms defS d bd is64 scrutLoc hs hbd hloc
+            refine ⟨by simpa [compileStmtCoreLayout, List.append_assoc] using htot, ?_⟩
+            simp only [compileStmtCoreLayout, List.length_append, List.length_cons, List.length_nil]; omega
+      · intro arms defS vb d bd is64 scrutLoc hs hbd hloc
         cases arms with
         | nil =>
             simp only [armsSize2] at hs ⊢
-            simp only [compileArmsCore]
-            have hd := ih.1 defS d bd (by omega) hbd
+            simp only [compileArmsCoreLayout]
+            have hd := ih.1 defS vb d bd (by omega) hbd
             exact ⟨hd.1, by omega⟩
         | cons tag body rest =>
             simp only [armsSize2] at hs ⊢
@@ -1839,8 +2210,8 @@ theorem compileStmtCore_props (types : List (List WTy × List WTy))
               intro b hb; cases hbe : bd with
               | none => simp [hbe] at hb
               | some b0 => simp [hbe] at hb; subst hb; have := hbd b0 hbe; omega
-            have hb := ih.1 body (d + 1) (bd.map (· + 1)) (by omega) hbd'
-            have hr := ih.2 rest defS (d + 1) (bd.map (· + 1)) is64 scrutLoc (by omega) hbd' hloc
+            have hb := ih.1 body vb (d + 1) (bd.map (· + 1)) (by omega) hbd'
+            have hr := ih.2 rest defS vb (d + 1) (bd.map (· + 1)) is64 scrutLoc (by omega) hbd' hloc
             have hcmp : CodeOk types d
                 (if is64 then [.localGet scrutLoc, .i64Const (BitVec.ofNat 64 tag), .i64Eq]
                  else [.localGet scrutLoc, .i32Const (BitVec.ofNat 32 tag), .i32Eq]) := by
@@ -1851,8 +2222,8 @@ theorem compileStmtCore_props (types : List (List WTy × List WTy))
                   | (refine allFlatOk_cons
                       ⟨trivial, by simp [instrOk, hloc], encInstr_le_20 types _ trivial, rfl⟩ ?_))
             have htot := codeOk_append hcmp (codeOk_ifElse hb.1 hr.1)
-            refine ⟨by simpa [compileArmsCore, List.append_assoc] using htot, ?_⟩
-            simp only [compileArmsCore, List.length_append, List.length_cons, List.length_nil]
+            refine ⟨by simpa [compileArmsCoreLayout, List.append_assoc] using htot, ?_⟩
+            simp only [compileArmsCoreLayout, List.length_append, List.length_cons, List.length_nil]
             cases is64 <;> simp <;> omega
 
 theorem encVec_length_le (l : List (List UInt8)) :
@@ -2146,39 +2517,156 @@ private theorem refsOk_lane (nf ng base : Nat) (hb : base + 10 < 4294967296)
     (simp only [compileLaneCode]; try split) <;>
     simp [instrRefsOk, hA', hB', hI, h1, h4, List.all_eq_true]
 
+theorem refsOk_laneOpt (nf ng base : Nat) (hb : base + 10 < 4294967296)
+    (optI32 : Bool) (op : LaneOp) (cA cB : List AuditInstr) (tA tB : Option Ty)
+    (hA : ∀ i ∈ cA, instrRefsOk nf ng (base + 10) true i = true)
+    (hB : ∀ i ∈ cB, instrRefsOk nf ng (base + 10) true i = true) :
+    ∀ i ∈ compileLaneOpt optI32 base op cA cB tA tB,
+      instrRefsOk nf ng (base + 10) true i = true := by
+  unfold compileLaneOpt
+  cases optI32 with
+  | false => exact refsOk_lane nf ng base hb op cA cB tA tB hA hB
+  | true =>
+      simp only [↓reduceIte]
+      cases op with
+      | popcnt8 =>
+          have h0 : base % 4294967296 < base + 10 := by
+            have := refsOk_scratch (nf := nf) (ng := ng) hb 0 (by decide)
+            simpa using this
+          have h4 := refsOk_scratch (nf := nf) (ng := ng) hb 4 (by decide)
+          have hA' : cA.all (instrRefsOk nf ng (base + 10) true) = true := List.all_eq_true.mpr hA
+          apply List.all_eq_true.mp
+          simp [swarPopcnt64Instrs, instrRefsOk, hA', h0, h4]
+      | _ => exact refsOk_lane nf ng base hb _ cA cB tA tB hA hB
+
+private theorem refsOk_shiftNarrowCmpArg (nf ng nLocs : Nat)
+    (ty : Ty) (e : CoreExpr) (c : List AuditInstr)
+    (hC : ∀ i ∈ c, instrRefsOk nf ng nLocs true i = true) :
+    ∀ i ∈ shiftNarrowCmpArg ty e c, instrRefsOk nf ng nLocs true i = true := by
+  have hC' : c.all (instrRefsOk nf ng nLocs true) = true := List.all_eq_true.mpr hC
+  apply List.all_eq_true.mp
+  unfold shiftNarrowCmpArg
+  cases e with
+  | lit _ _ => dsimp only; split <;> simp [instrRefsOk, hC']
+  | _ => simp [instrRefsOk, hC']
+
+theorem refsOk_binopOpt (nf ng base : Nat) (hb : base + 10 < 4294967296)
+    (optI32 : Bool) (scope : Scope) (vb : VarBounds) (ty : Ty) (op : BinOp)
+    (a b : CoreExpr) (cA cB : List AuditInstr)
+    (hA : ∀ i ∈ cA, instrRefsOk nf ng (base + 10) true i = true)
+    (hB : ∀ i ∈ cB, instrRefsOk nf ng (base + 10) true i = true) :
+    ∀ i ∈ compileBinopOpt optI32 scope vb base ty op a b cA cB,
+      instrRefsOk nf ng (base + 10) true i = true := by
+  have h1 := refsOk_scratch (nf := nf) (ng := ng) hb 1 (by decide)
+  have h2 := refsOk_scratch (nf := nf) (ng := ng) hb 2 (by decide)
+  have hA' : cA.all (instrRefsOk nf ng (base + 10) true) = true := List.all_eq_true.mpr hA
+  have hB' : cB.all (instrRefsOk nf ng (base + 10) true) = true := List.all_eq_true.mpr hB
+  have hFB : ∀ op', (compileBinopCode base ty op' cA cB).all (instrRefsOk nf ng (base + 10) true) = true :=
+    fun op' => List.all_eq_true.mpr (refsOk_binop nf ng base hb ty op' cA cB hA hB)
+  have hSA' : (shiftNarrowCmpArg ty a cA).all (instrRefsOk nf ng (base + 10) true) = true :=
+    List.all_eq_true.mpr (refsOk_shiftNarrowCmpArg nf ng (base + 10) ty a cA hA)
+  have hSB' : (shiftNarrowCmpArg ty b cB).all (instrRefsOk nf ng (base + 10) true) = true :=
+    List.all_eq_true.mpr (refsOk_shiftNarrowCmpArg nf ng (base + 10) ty b cB hB)
+  have hCmp' : (cmp32InstrOf op |> fun x => instrRefsOk nf ng (base + 10) true x) = true := by
+    cases op <;> rfl
+  apply List.all_eq_true.mp
+  unfold compileBinopOpt
+  cases optI32 with
+  | false => exact hFB op
+  | true =>
+      simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+      by_cases hc1 : (ty == .i32 && binopFitsI32 scope vb op a b) = true
+      · simp only [hc1, ↓reduceIte]
+        cases op <;> simp [instrRefsOk, hA', hB', hFB]
+      · simp only [hc1, Bool.false_eq_true, ↓reduceIte]
+        by_cases hc2 : (ty == .i32 && (op == .add || op == .sub)) = true
+        · simp only [hc2, ↓reduceIte]
+          cases op with
+          | add | sub =>
+              cases b with
+              | lit tyB cv =>
+                  cases tyB with
+                  | i32 =>
+                      dsimp only
+                      by_cases h0 : (Val.toIntOf .i32 (Val.maskToWidth 32 cv) == 0) = true
+                      · simp only [h0, ↓reduceIte]; exact hA'
+                      · simp only [h0, Bool.false_eq_true, ↓reduceIte]
+                        by_cases hp : 0 < Val.toIntOf .i32 (Val.maskToWidth 32 cv)
+                        · simp only [hp, ↓reduceIte]; simp [instrRefsOk, hA', h1]
+                        · simp only [hp, ↓reduceIte]
+                          by_cases hn : i32Lo < Val.toIntOf .i32 (Val.maskToWidth 32 cv)
+                          · simp only [hn, ↓reduceIte]; simp [instrRefsOk, hA', h1]
+                          · simp only [hn, ↓reduceIte]; exact hFB _
+                  | _ =>
+                      dsimp only
+                      cases exprInterval scope vb (.lit _ cv) with
+                      | none => exact hFB _
+                      | some iv =>
+                          rcases iv with ⟨loB, hiB⟩
+                          by_cases hp : 0 ≤ loB
+                          · simp only [hp, ↓reduceIte]; simp [instrRefsOk, hA', hB', h1, h2]
+                          · simp only [hp, ↓reduceIte]
+                            by_cases hn : (decide (i32Lo < loB) && decide (hiB ≤ 0)) = true
+                            · simp only [hn, ↓reduceIte]; simp [instrRefsOk, hA', hB', h1, h2]
+                            · simp only [hn, Bool.false_eq_true, ↓reduceIte]; exact hFB _
+              | _ =>
+                  dsimp only
+                  cases exprInterval scope vb _ with
+                  | none => exact hFB _
+                  | some iv =>
+                      rcases iv with ⟨loB, hiB⟩
+                      by_cases hp : 0 ≤ loB
+                      · simp only [hp, ↓reduceIte]; simp [instrRefsOk, hA', hB', h1, h2]
+                      · simp only [hp, ↓reduceIte]
+                        by_cases hn : (decide (i32Lo < loB) && decide (hiB ≤ 0)) = true
+                        · simp only [hn, ↓reduceIte]; simp [instrRefsOk, hA', hB', h1, h2]
+                        · simp only [hn, Bool.false_eq_true, ↓reduceIte]; exact hFB _
+          | _ => exact hFB _
+        · simp only [hc2, Bool.false_eq_true, ↓reduceIte]
+          by_cases hc3 : (ty.isScalar && decide (ty.scalarWidth < 32) &&
+              (op == .eq || op == .ne || op == .lt || op == .gt || op == .le || op == .ge)) = true
+          · simp only [hc3, ↓reduceIte]
+            by_cases hc4 : (op == .eq || op == .ne || !ty.isSigned) = true
+            · simp only [hc4, ↓reduceIte]; simp [hA', hB', hCmp']
+            · simp only [hc4, Bool.false_eq_true, ↓reduceIte]; simp [hSA', hSB', hCmp']
+          · simp only [hc3, Bool.false_eq_true, ↓reduceIte]; exact hFB op
+
 mutual
-theorem compileCoreExpr_refsOk (nf ng : Nat) (scope : Scope) (hb : scope.length + 10 < 4294967296) :
-    ∀ (e : CoreExpr), ∀ i ∈ compileCoreExpr scope scope.length e,
+theorem compileCoreExprLayout_refsOk (L : MemoryLayout) (optI32 : Bool) (vb : VarBounds)
+    (nf ng : Nat) (scope : Scope) (hb : scope.length + 10 < 4294967296) :
+    ∀ (e : CoreExpr), ∀ i ∈ compileCoreExprLayout L optI32 vb scope scope.length e,
       instrRefsOk nf ng (scope.length + 10) true i = true
   | .lit ty v =>
-      List.all_eq_true.mp (by unfold compileCoreExpr; cases tyToWTy ty <;> simp [instrRefsOk])
+      List.all_eq_true.mp (by unfold compileCoreExprLayout; cases tyToWTy ty <;> simp [instrRefsOk])
   | .var name => by
       have hle : nameIndex (scope.map Prod.fst) name ≤ scope.length := by
         simpa using nameIndex_le (scope.map Prod.fst) name
       have hlt : nameIndex (scope.map Prod.fst) name % 4294967296 < scope.length + 10 := by
         rw [Nat.mod_eq_of_lt (by omega)]; omega
-      exact List.all_eq_true.mp (by simp [compileCoreExpr, instrRefsOk, hlt])
+      exact List.all_eq_true.mp (by simp [compileCoreExprLayout, instrRefsOk, hlt])
   | .sizeOfE _ | .alignOfE _ | .offsetOfE _ _ =>
-      List.all_eq_true.mp (by simp [compileCoreExpr, instrRefsOk])
+      List.all_eq_true.mp (by simp [compileCoreExprLayout, instrRefsOk])
   | .loadE seg idx ty =>
-      refsOk_append (refsOk_append (compileCoreExpr_refsOk nf ng scope hb idx)
-        (refsOk_idxToI32 nf ng (scope.length + 10) _)) (refsOk_load nf ng (scope.length + 10) ty (segBase seg))
+      refsOk_append (refsOk_append (compileCoreExprLayout_refsOk L optI32 vb nf ng scope hb idx)
+        (refsOk_idxToI32 nf ng (scope.length + 10) _)) (refsOk_load nf ng (scope.length + 10) ty (segBaseOf L seg))
   | .binop ty op a b =>
-      refsOk_binop nf ng scope.length hb ty op _ _
-        (compileCoreExpr_refsOk nf ng scope hb a) (compileCoreExpr_refsOk nf ng scope hb b)
+      refsOk_binopOpt nf ng scope.length hb optI32 scope vb ty op a b _ _
+        (compileCoreExprLayout_refsOk L optI32 vb nf ng scope hb a)
+        (compileCoreExprLayout_refsOk L optI32 vb nf ng scope hb b)
   | .unop ty op a =>
-      refsOk_unop nf ng scope.length hb ty op _ (compileCoreExpr_refsOk nf ng scope hb a)
+      refsOk_unop nf ng scope.length hb ty op _ (compileCoreExprLayout_refsOk L optI32 vb nf ng scope hb a)
   | .laneE op a b =>
-      refsOk_lane nf ng scope.length hb op _ _ _ _
-        (compileCoreExpr_refsOk nf ng scope hb a) (compileCoreExpr_refsOk nf ng scope hb b)
+      refsOk_laneOpt nf ng scope.length hb optI32 op _ _ _ _
+        (compileCoreExprLayout_refsOk L optI32 vb nf ng scope hb a)
+        (compileCoreExprLayout_refsOk L optI32 vb nf ng scope hb b)
   | .castE ty a => by
       have h0 : scope.length % 4294967296 < scope.length + 10 := by
         simpa using refsOk_scratch (nf := nf) (ng := ng) hb 0 (by decide)
       have h1 := refsOk_scratch (nf := nf) (ng := ng) hb 1 (by decide)
-      have hA' := List.all_eq_true.mpr (compileCoreExpr_refsOk nf ng scope hb a)
+      have hA' := List.all_eq_true.mpr (compileCoreExprLayout_refsOk L optI32 vb nf ng scope hb a)
       have hM := List.all_eq_true.mpr (refsOk_maskI32 nf ng (scope.length + 10) ty)
       apply List.all_eq_true.mp
-      unfold compileCoreExpr; dsimp only
+      unfold compileCoreExprLayout; dsimp only
       by_cases hv : (ty == .void) = true
       · simp [hv, hA', instrRefsOk]
       · simp only [hv, Bool.false_eq_true, ↓reduceIte]
@@ -2187,126 +2675,137 @@ theorem compileCoreExpr_refsOk (nf ng : Nat) (scope : Scope) (hb : scope.length 
         | some st => cases st <;> cases tyToWTy ty <;> simp [hA', hM, instrRefsOk, h0, h1]
   | .enumMk _ _ p =>
       List.all_eq_true.mp (by
-        have hP := List.all_eq_true.mpr (compileCoreExpr_refsOk nf ng scope hb p)
-        simp [compileCoreExpr, hP, instrRefsOk])
+        have hP := List.all_eq_true.mpr (compileCoreExprLayout_refsOk L optI32 vb nf ng scope hb p)
+        simp [compileCoreExprLayout, hP, instrRefsOk])
   | .structMk _ fs =>
       List.all_eq_true.mp (by
-        have hF := List.all_eq_true.mpr (compileCoreDropList_refsOk nf ng scope hb fs)
-        simp [compileCoreExpr, hF, instrRefsOk])
+        have hF := List.all_eq_true.mpr (compileCoreDropListLayout_refsOk L optI32 vb nf ng scope hb fs)
+        simp [compileCoreExprLayout, hF, instrRefsOk])
 
-theorem compileCoreList_refsOk (nf ng : Nat) (scope : Scope) (hb : scope.length + 10 < 4294967296) :
-    ∀ (es : ExprList), ∀ i ∈ compileCoreList scope scope.length es,
+theorem compileCoreListLayout_refsOk (L : MemoryLayout) (optI32 : Bool) (vb : VarBounds)
+    (nf ng : Nat) (scope : Scope) (hb : scope.length + 10 < 4294967296) :
+    ∀ (es : ExprList), ∀ i ∈ compileCoreListLayout L optI32 vb scope scope.length es,
       instrRefsOk nf ng (scope.length + 10) true i = true
   | .nil => fun _ hi => by cases hi
   | .cons e rest =>
-      refsOk_append (compileCoreExpr_refsOk nf ng scope hb e) (compileCoreList_refsOk nf ng scope hb rest)
+      refsOk_append (compileCoreExprLayout_refsOk L optI32 vb nf ng scope hb e)
+        (compileCoreListLayout_refsOk L optI32 vb nf ng scope hb rest)
 
-theorem compileCoreDropList_refsOk (nf ng : Nat) (scope : Scope) (hb : scope.length + 10 < 4294967296) :
-    ∀ (es : ExprList), ∀ i ∈ compileCoreDropList scope scope.length es,
+theorem compileCoreDropListLayout_refsOk (L : MemoryLayout) (optI32 : Bool) (vb : VarBounds)
+    (nf ng : Nat) (scope : Scope) (hb : scope.length + 10 < 4294967296) :
+    ∀ (es : ExprList), ∀ i ∈ compileCoreDropListLayout L optI32 vb scope scope.length es,
       instrRefsOk nf ng (scope.length + 10) true i = true
   | .nil => fun _ hi => by cases hi
   | .cons e rest =>
       refsOk_append
-        (refsOk_append (compileCoreExpr_refsOk nf ng scope hb e) (fun _ hi => by simp at hi; subst hi; rfl))
-        (compileCoreDropList_refsOk nf ng scope hb rest)
+        (refsOk_append (compileCoreExprLayout_refsOk L optI32 vb nf ng scope hb e) (fun _ hi => by simp at hi; subst hi; rfl))
+        (compileCoreDropListLayout_refsOk L optI32 vb nf ng scope hb rest)
 end
 
 mutual
-theorem compileStmtCore_refsOk (nf ng : Nat) (fnTab : List (String × Nat))
+theorem compileStmtCoreLayout_refsOk (L : MemoryLayout) (optI32 : Bool)
+    (nf ng : Nat) (fnTab : List (String × Nat))
     (hfn : ∀ p ∈ fnTab, p.2 < nf) (hnf32 : nf < 4294967296)
     (scope : Scope) (hb : scope.length + 10 < 4294967296) :
-    ∀ (bd : Option Nat) (s : CoreStmt), ∀ i ∈ compileStmtCore fnTab scope scope.length bd s,
-      instrRefsOk nf ng (scope.length + 10) true i = true
-  | _, .skip => fun _ hi => by simp [compileStmtCore] at hi
-  | _, .bakeLut _ _ => fun _ hi => by simp [compileStmtCore] at hi
-  | _, .assignComptime _ _ _ => List.all_eq_true.mp (by simp [compileStmtCore, instrRefsOk])
-  | _, .comptimeFor _ _ _ _ => List.all_eq_true.mp (by simp [compileStmtCore, instrRefsOk])
-  | bd, .seq a b => by
-      simpa [compileStmtCore] using refsOk_append
-        (compileStmtCore_refsOk nf ng fnTab hfn hnf32 scope hb bd a)
-        (compileStmtCore_refsOk nf ng fnTab hfn hnf32 scope hb bd b)
-  | _, .assign name e => by
-      have hE := List.all_eq_true.mpr (compileCoreExpr_refsOk nf ng scope hb e)
+    ∀ (vb : VarBounds) (bd : Option Nat) (s : CoreStmt),
+      ∀ i ∈ compileStmtCoreLayout L optI32 fnTab scope scope.length vb bd s,
+        instrRefsOk nf ng (scope.length + 10) true i = true
+  | _, _, .skip => fun _ hi => by simp [compileStmtCoreLayout] at hi
+  | _, _, .bakeLut _ _ => fun _ hi => by simp [compileStmtCoreLayout] at hi
+  | _, _, .assignComptime _ _ _ => List.all_eq_true.mp (by simp [compileStmtCoreLayout, instrRefsOk])
+  | _, _, .comptimeFor _ _ _ _ => List.all_eq_true.mp (by simp [compileStmtCoreLayout, instrRefsOk])
+  | vb, bd, .seq a b => by
+      simpa [compileStmtCoreLayout] using refsOk_append
+        (compileStmtCoreLayout_refsOk L optI32 nf ng fnTab hfn hnf32 scope hb vb bd a)
+        (compileStmtCoreLayout_refsOk L optI32 nf ng fnTab hfn hnf32 scope hb
+          (if optI32 then stepBoundsStmt scope vb a else []) bd b)
+  | vb, _, .assign name e => by
+      have hE := List.all_eq_true.mpr (compileCoreExprLayout_refsOk L optI32 vb nf ng scope hb e)
       have hle : nameIndex (scope.map Prod.fst) name ≤ scope.length := by
         simpa using nameIndex_le (scope.map Prod.fst) name
       have hlt : nameIndex (scope.map Prod.fst) name % 4294967296 < scope.length + 10 := by
         rw [Nat.mod_eq_of_lt (by omega)]; omega
-      exact List.all_eq_true.mp (by simp [compileStmtCore, hE, instrRefsOk, hlt])
-  | _, .store sl idx ty e => by
-      have hI := List.all_eq_true.mpr (compileCoreExpr_refsOk nf ng scope hb idx)
+      exact List.all_eq_true.mp (by simp [compileStmtCoreLayout, hE, instrRefsOk, hlt])
+  | vb, _, .store sl idx ty e => by
+      have hI := List.all_eq_true.mpr (compileCoreExprLayout_refsOk L optI32 vb nf ng scope hb idx)
       have hIdx := List.all_eq_true.mpr (refsOk_idxToI32 nf ng (scope.length + 10) (typeOfExpr scope idx))
-      have hE := List.all_eq_true.mpr (compileCoreExpr_refsOk nf ng scope hb e)
-      have hS := List.all_eq_true.mpr (refsOk_store nf ng (scope.length + 10) ty (segBase sl.seg))
+      have hE := List.all_eq_true.mpr (compileCoreExprLayout_refsOk L optI32 vb nf ng scope hb e)
+      have hS := List.all_eq_true.mpr (refsOk_store nf ng (scope.length + 10) ty (segBaseOf L sl.seg))
       apply List.all_eq_true.mp
-      unfold compileStmtCore; dsimp only
+      unfold compileStmtCoreLayout; dsimp only
       by_cases h0 : (sl.off == 0) = true <;> simp [h0, hI, hIdx, hE, hS, instrRefsOk]
-  | bd, .ifStmt cond t e => by
-      have hC := List.all_eq_true.mpr (compileCoreExpr_refsOk nf ng scope hb cond)
+  | vb, bd, .ifStmt cond t e => by
+      have hC := List.all_eq_true.mpr (compileCoreExprLayout_refsOk L optI32 vb nf ng scope hb cond)
       have hC2 := List.all_eq_true.mpr (refsOk_condToI32 nf ng scope.length hb (typeOfExpr scope cond))
-      have hT := List.all_eq_true.mpr (compileStmtCore_refsOk nf ng fnTab hfn hnf32 scope hb (bd.map (· + 1)) t)
-      have hE := List.all_eq_true.mpr (compileStmtCore_refsOk nf ng fnTab hfn hnf32 scope hb (bd.map (· + 1)) e)
-      exact List.all_eq_true.mp (by simp [compileStmtCore, hC, hC2, hT, hE, instrRefsOk])
-  | _, .whileStmt cond body => by
-      have hC := List.all_eq_true.mpr (compileCoreExpr_refsOk nf ng scope hb cond)
+      have hT := List.all_eq_true.mpr (compileStmtCoreLayout_refsOk L optI32 nf ng fnTab hfn hnf32 scope hb
+        (if optI32 then refineCond scope vb cond else []) (bd.map (· + 1)) t)
+      have hE := List.all_eq_true.mpr (compileStmtCoreLayout_refsOk L optI32 nf ng fnTab hfn hnf32 scope hb
+        vb (bd.map (· + 1)) e)
+      exact List.all_eq_true.mp (by simp [compileStmtCoreLayout, hC, hC2, hT, hE, instrRefsOk])
+  | vb, _, .whileStmt cond body => by
+      let vbInv := if optI32 then loopInvFor scope vb cond body else []
+      let vbBody := if optI32 then refineCond scope vbInv cond else []
+      have hC := List.all_eq_true.mpr (compileCoreExprLayout_refsOk L optI32 vbInv nf ng scope hb cond)
       have hC2 := List.all_eq_true.mpr (refsOk_condToI32 nf ng scope.length hb (typeOfExpr scope cond))
-      have hB := List.all_eq_true.mpr (compileStmtCore_refsOk nf ng fnTab hfn hnf32 scope hb (some 1) body)
-      exact List.all_eq_true.mp (by simp [compileStmtCore, hC, hC2, hB, instrRefsOk])
-  | bd, .breakStmt =>
-      List.all_eq_true.mp (by cases bd <;> simp [compileStmtCore, instrRefsOk])
-  | bd, .matchStmt scrut arms defS => by
+      have hB := List.all_eq_true.mpr (compileStmtCoreLayout_refsOk L optI32 nf ng fnTab hfn hnf32 scope hb vbBody (some 1) body)
+      exact List.all_eq_true.mp (by simp [compileStmtCoreLayout, vbInv, vbBody, hC, hC2, hB, instrRefsOk])
+  | _, bd, .breakStmt =>
+      List.all_eq_true.mp (by cases bd <;> simp [compileStmtCoreLayout, instrRefsOk])
+  | vb, bd, .matchStmt scrut arms defS => by
       have h0 : scope.length % 4294967296 < scope.length + 10 := by
         simpa using refsOk_scratch (nf := nf) (ng := ng) hb 0 (by decide)
       have h1 := refsOk_scratch (nf := nf) (ng := ng) hb 1 (by decide)
-      have hS := List.all_eq_true.mpr (compileCoreExpr_refsOk nf ng scope hb scrut)
+      have hS := List.all_eq_true.mpr (compileCoreExprLayout_refsOk L optI32 vb nf ng scope hb scrut)
       have hI := List.all_eq_true.mpr (refsOk_idxToI32 nf ng (scope.length + 10) (typeOfExpr scope scrut))
-      have hA64 := List.all_eq_true.mpr (compileArmsCore_refsOk nf ng fnTab hfn hnf32 scope hb bd true _ h0 arms defS)
-      have hA32 := List.all_eq_true.mpr (compileArmsCore_refsOk nf ng fnTab hfn hnf32 scope hb bd false _ h1 arms defS)
+      have hA64 := List.all_eq_true.mpr (compileArmsCoreLayout_refsOk L optI32 nf ng fnTab hfn hnf32 scope hb vb bd true _ h0 arms defS)
+      have hA32 := List.all_eq_true.mpr (compileArmsCoreLayout_refsOk L optI32 nf ng fnTab hfn hnf32 scope hb vb bd false _ h1 arms defS)
       apply List.all_eq_true.mp
-      unfold compileStmtCore; dsimp only
+      unfold compileStmtCoreLayout; dsimp only
       cases ht : typeOfExpr scope scrut with
       | none => rw [ht] at hI; simp [hS, hI, hA32, instrRefsOk, h1]
       | some t =>
           cases t with
           | i64 => simp [hS, hA64, instrRefsOk, h0]
           | _ => rw [ht] at hI; simp [hS, hI, hA32, instrRefsOk, h1]
-  | _, .callStmt fn args result => by
-      have hA := List.all_eq_true.mpr (compileCoreList_refsOk nf ng scope hb args)
+  | vb, _, .callStmt fn args result => by
+      have hA := List.all_eq_true.mpr (compileCoreListLayout_refsOk L optI32 vb nf ng scope hb args)
       have hle : nameIndex (scope.map Prod.fst) result ≤ scope.length := by
         simpa using nameIndex_le (scope.map Prod.fst) result
       have hlt : nameIndex (scope.map Prod.fst) result % 4294967296 < scope.length + 10 := by
         rw [Nat.mod_eq_of_lt (by omega)]; omega
       apply List.all_eq_true.mp
-      unfold compileStmtCore
+      unfold compileStmtCoreLayout
       cases hlu : fnIdxOf fnTab fn with
       | none => simp [instrRefsOk]
       | some idx =>
           have hidx := hfn (fn, idx) (fnIdxOf_mem hlu)
           have hmod : idx % 4294967296 < nf := by rw [Nat.mod_eq_of_lt (by omega)]; exact hidx
           simp [hA, instrRefsOk, hmod, hlt]
-  | _, .returnStmt e => by
-      have hE := List.all_eq_true.mpr (compileCoreExpr_refsOk nf ng scope hb e)
-      exact List.all_eq_true.mp (by simp [compileStmtCore, hE, instrRefsOk])
-  | bd, .catchBreak body onBreak => by
-      have hB := List.all_eq_true.mpr (compileStmtCore_refsOk nf ng fnTab hfn hnf32 scope hb (some 0) body)
-      have hOB := List.all_eq_true.mpr (compileStmtCore_refsOk nf ng fnTab hfn hnf32 scope hb (bd.map (· + 1)) onBreak)
-      exact List.all_eq_true.mp (by simp [compileStmtCore, hB, hOB, instrRefsOk])
-termination_by _ s => stmtSize s
+  | vb, _, .returnStmt e => by
+      have hE := List.all_eq_true.mpr (compileCoreExprLayout_refsOk L optI32 vb nf ng scope hb e)
+      exact List.all_eq_true.mp (by simp [compileStmtCoreLayout, hE, instrRefsOk])
+  | vb, bd, .catchBreak body onBreak => by
+      have hB := List.all_eq_true.mpr (compileStmtCoreLayout_refsOk L optI32 nf ng fnTab hfn hnf32 scope hb vb (some 0) body)
+      have hOB := List.all_eq_true.mpr (compileStmtCoreLayout_refsOk L optI32 nf ng fnTab hfn hnf32 scope hb [] (bd.map (· + 1)) onBreak)
+      exact List.all_eq_true.mp (by simp [compileStmtCoreLayout, hB, hOB, instrRefsOk])
+termination_by _ _ s => stmtSize s
 decreasing_by all_goals (simp [stmtSize, armsSize]; try omega)
 
-theorem compileArmsCore_refsOk (nf ng : Nat) (fnTab : List (String × Nat))
+theorem compileArmsCoreLayout_refsOk (L : MemoryLayout) (optI32 : Bool)
+    (nf ng : Nat) (fnTab : List (String × Nat))
     (hfn : ∀ p ∈ fnTab, p.2 < nf) (hnf32 : nf < 4294967296)
     (scope : Scope) (hb : scope.length + 10 < 4294967296) :
-    ∀ (bd : Option Nat) (is64 : Bool) (scrutLoc : Nat) (_ : scrutLoc < scope.length + 10)
+    ∀ (vb : VarBounds) (bd : Option Nat) (is64 : Bool) (scrutLoc : Nat) (_ : scrutLoc < scope.length + 10)
       (arms : ArmList) (defS : CoreStmt),
-      ∀ i ∈ compileArmsCore fnTab scope scope.length bd is64 scrutLoc arms defS,
+      ∀ i ∈ compileArmsCoreLayout L optI32 fnTab scope scope.length vb bd is64 scrutLoc arms defS,
         instrRefsOk nf ng (scope.length + 10) true i = true
-  | bd, _, _, _, .nil, defS => by
-      simpa [compileArmsCore] using compileStmtCore_refsOk nf ng fnTab hfn hnf32 scope hb bd defS
-  | bd, is64, scrutLoc, hscr, .cons tag body rest, defS => by
-      have hB := List.all_eq_true.mpr (compileStmtCore_refsOk nf ng fnTab hfn hnf32 scope hb (bd.map (· + 1)) body)
-      have hR := List.all_eq_true.mpr (compileArmsCore_refsOk nf ng fnTab hfn hnf32 scope hb (bd.map (· + 1)) is64 scrutLoc hscr rest defS)
-      exact List.all_eq_true.mp (by cases is64 <;> simp [compileArmsCore, hB, hR, instrRefsOk, hscr])
-termination_by _ _ _ _ arms defS => armsSize arms + stmtSize defS
+  | vb, bd, _, _, _, .nil, defS => by
+      simpa [compileArmsCoreLayout] using compileStmtCoreLayout_refsOk L optI32 nf ng fnTab hfn hnf32 scope hb vb bd defS
+  | vb, bd, is64, scrutLoc, hscr, .cons tag body rest, defS => by
+      have hB := List.all_eq_true.mpr (compileStmtCoreLayout_refsOk L optI32 nf ng fnTab hfn hnf32 scope hb vb (bd.map (· + 1)) body)
+      have hR := List.all_eq_true.mpr (compileArmsCoreLayout_refsOk L optI32 nf ng fnTab hfn hnf32 scope hb vb (bd.map (· + 1)) is64 scrutLoc hscr rest defS)
+      exact List.all_eq_true.mp (by cases is64 <;> simp [compileArmsCoreLayout, hB, hR, instrRefsOk, hscr])
+termination_by _ _ _ _ _ arms defS => armsSize arms + stmtSize defS
 decreasing_by all_goals (simp [stmtSize, armsSize]; try omega)
 end
 
@@ -2338,18 +2837,26 @@ theorem elseOkAux_balanced {is : List AuditInstr} (hb : IsBalanced is) :
       change elseOkAux (false :: st) (_ ++ (.end_ :: rest)) = _
       rw [ihe]; rfl
 
-/-- `compileDev` is total and wire-format certified: every bounded `CoreProg`
-    (`progSize prog ≤ 1000`) with valid distinct non-`"memory"` sanitized export
-    names (`ExportNamesOk prog`) compiles unconditionally to a `wellFormedAudit`
-    module (strict ASCII/UTF-8 unique exports, `"memory"` reserved, in-bounds
-    data segment, valid local/func/global/memory instruction indices, balanced
-    labels) that round-trips identically through `decodeAuditWasm` and passes
-    `passesBinaryAudit`. -/
-theorem compileDev_total (prog : CoreProg) (hsize : progSize prog ≤ 1000)
+/-- **Theorem (`compileDev_total_layout`)**:
+    For EVERY valid `MemoryLayout L` (`L.maxAstNodes ≤ 16_384`, `wasmPagesOf L ≤ 65_536`),
+    EVERY optimization mode `optI32 : Bool`, and EVERY bounded `CoreProg`
+    (`progSize prog ≤ L.maxAstNodes`) with valid distinct non-`"memory"` ASCII-sanitized
+    export names (`ExportNamesOk prog`), `compileDevLayout L optI32 prog` produces a
+    `wellFormedAudit` Wasm module that round-trips identically through `decodeAuditWasm`
+    and passes `passesBinaryAudit`. -/
+theorem compileDev_total_layout (L : MemoryLayout) (hL : L.valid = true) (optI32 : Bool)
+    (prog : CoreProg) (hsize : progSize prog ≤ L.maxAstNodes)
     (hexp : ExportNamesOk prog) :
-    wellFormedAudit (compileDev prog) = true ∧
-    decodeAuditWasm (encodeWasm (compileDev prog)) = some (compileDev prog) ∧
-    passesBinaryAudit (encodeWasm (compileDev prog)) = true := by
+    wellFormedAudit (compileDevLayout L optI32 prog) = true ∧
+    decodeAuditWasm (encodeWasm (compileDevLayout L optI32 prog)) = some (compileDevLayout L optI32 prog) ∧
+    passesBinaryAudit (encodeWasm (compileDevLayout L optI32 prog)) = true := by
+  have hmax : L.maxAstNodes ≤ 16384 := maxAstNodes_le_of_valid L hL
+  have hpg_pos : 0 < wasmPagesOf L := wasmPagesOf_pos_of_valid L hL
+  have hpg_le : wasmPagesOf L ≤ 65536 := wasmPagesOf_le_65536_of_valid L hL
+  have htab_le : L.tableBytes ≤ 268435456 := tableBytes_le_of_valid L hL
+  have htab_base_lt : segBaseOf L .table < 4294967296 := segBaseOf_lt_2p32_of_valid L hL .table
+  have htab_in_pages : segBaseOf L .table + L.tableBytes ≤ wasmPagesOf L * 65536 :=
+    Nat.le_trans (segBaseOf_add_segSizeOf_le L .table) (totalBytes_le_wasmPages L)
   have hterm : ∀ f ∈ prog.fns,
       1 + f.params.length + f.locals.length + f.name.toList.length +
         stmtSize2 f.body ≤ progSize prog :=
@@ -2366,10 +2873,10 @@ theorem compileDev_total (prog : CoreProg) (hsize : progSize prog ≤ 1000)
     have hi : i < prog.fns.length := by simpa using hi2
     simp only [List.getElem_map, List.getElem_range, List.getD_eq_getElem?_getD,
       List.getElem?_eq_getElem hi, Option.getD_some]
-  have hwf : wellFormedAudit (compileDev prog) = true := by
+  have hwf : wellFormedAudit (compileDevLayout L optI32 prog) = true := by
     simp only [wellFormedAudit, Bool.and_eq_true, Bool.or_eq_true, List.all_eq_true,
       decide_eq_true_eq, beq_iff_eq, and_assoc]
-    simp only [compileDev, List.length_map, List.length_range]
+    simp only [compileDevLayout, List.length_map, List.length_range]
     refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_,
       ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
     · omega
@@ -2390,14 +2897,14 @@ theorem compileDev_total (prog : CoreProg) (hsize : progSize prog ≤ 1000)
     · intro b hb
       obtain ⟨f, hf, rfl⟩ := List.mem_map.mp hb
       have h := hterm f hf
-      have hsp := (compileStmtCore_props (compileDev prog).types
+      have hsp := (compileStmtCoreLayout_props L optI32 (compileDevLayout L optI32 prog).types
         ((List.range prog.fns.length).map (fun i => ((prog.fns.getD i default).name, i)))
         (f.params ++ f.locals) (f.params ++ f.locals).length (stmtSize2 f.body)).1
-        f.body 0 none (Nat.le_refl _) (by intro _ h0; cases h0)
-      unfold compileFnBody; dsimp only
+        f.body (if optI32 then initFnBounds f else []) 0 none (Nat.le_refl _) (by intro _ h0; cases h0)
+      unfold compileFnBodyLayout; dsimp only
       rw [List.length_append, List.length_singleton]
       have hsp2 := hsp.2; omega
-    · decide
+    · exact hpg_le
     · decide
     · omega
     · by_cases h0 : prog.tableBytes.size == 0 <;> simp [h0]
@@ -2417,40 +2924,41 @@ theorem compileDev_total (prog : CoreProg) (hsize : progSize prog ≤ 1000)
       simp [beq_eq_false_iff_ne, hexp.2 _ (List.getElem_mem hilt)]
     · intro body hb instr hinstr
       obtain ⟨f, hf, rfl⟩ := List.mem_map.mp hb
-      have hsp := (compileStmtCore_props
+      have hsp := (compileStmtCoreLayout_props L optI32
         (prog.fns.map (fun f => (f.params.map (fun p => tyToWTy p.2), [tyToWTy f.retTy])))
         ((List.range prog.fns.length).map (fun i => ((prog.fns.getD i default).name, i)))
         (f.params ++ f.locals) (f.params ++ f.locals).length (stmtSize2 f.body)).1
-        f.body 0 none (Nat.le_refl _) (by intro _ h0; cases h0)
-      simp only [compileFnBody, List.mem_append, List.mem_singleton] at hinstr
+        f.body (if optI32 then initFnBounds f else []) 0 none (Nat.le_refl _) (by intro _ h0; cases h0)
+      simp only [compileFnBodyLayout, List.mem_append, List.mem_singleton] at hinstr
       rcases hinstr with hinstr | rfl
       · exact (hsp.1.1 instr hinstr).1
       · cases tyToWTy f.retTy <;> rfl
     · intro body hb
       obtain ⟨f, hf, rfl⟩ := List.mem_map.mp hb
-      have hsp := (compileStmtCore_props
+      have hsp := (compileStmtCoreLayout_props L optI32
         (prog.fns.map (fun f => (f.params.map (fun p => tyToWTy p.2), [tyToWTy f.retTy])))
         ((List.range prog.fns.length).map (fun i => ((prog.fns.getD i default).name, i)))
         (f.params ++ f.locals) (f.params ++ f.locals).length (stmtSize2 f.body)).1
-        f.body 0 none (Nat.le_refl _) (by intro _ h0; cases h0)
+        f.body (if optI32 then initFnBounds f else []) 0 none (Nat.le_refl _) (by intro _ h0; cases h0)
       rw [bodyLabelOk_iff]
-      simp only [compileFnBody]
+      simp only [compileFnBodyLayout]
       rw [hsp.1.2.2]
       cases tyToWTy f.retTy <;> rfl
     · intro body hb
       obtain ⟨f, hf, rfl⟩ := List.mem_map.mp hb
-      have hsp := (compileStmtCore_props
+      have hsp := (compileStmtCoreLayout_props L optI32
         (prog.fns.map (fun f => (f.params.map (fun p => tyToWTy p.2), [tyToWTy f.retTy])))
         ((List.range prog.fns.length).map (fun i => ((prog.fns.getD i default).name, i)))
         (f.params ++ f.locals) (f.params ++ f.locals).length (stmtSize2 f.body)).1
-        f.body 0 none (Nat.le_refl _) (by intro _ h0; cases h0)
-      unfold bodyElseOk compileFnBody
+        f.body (if optI32 then initFnBounds f else []) 0 none (Nat.le_refl _) (by intro _ h0; cases h0)
+      unfold bodyElseOk compileFnBodyLayout
       rw [elseOkAux_balanced hsp.1.2.1]
       cases tyToWTy f.retTy <;> rfl
     · intro i hi
       have hilt : i < prog.fns.length := List.mem_range.mp hi
       have hf := List.getElem_mem hilt
       have hbound := hterm (prog.fns[i]) hf
+      have hpg_gt : wasmPagesOf L > 0 := hpg_pos
       simp only [List.getElem?_range hilt, List.getElem?_map, List.getElem?_eq_getElem hilt,
         Option.map_some, List.all_eq_true]
       intro instr hinstr
@@ -2459,25 +2967,25 @@ theorem compileDev_total (prog : CoreProg) (hsize : progSize prog ≤ 1000)
           (prog.fns[i].params ++ prog.fns[i].locals).length + 10 := by
         simp [scratchLocalTys]; omega
       rw [hlen_eq]
-      simp only [compileFnBody, List.mem_append, List.mem_singleton] at hinstr
+      simp only [compileFnBodyLayout, List.mem_append, List.mem_singleton] at hinstr
       rcases hinstr with hinstr | rfl
-      · exact compileStmtCore_refsOk prog.fns.length 0
+      · simpa [List.length_nil, hpg_pos] using compileStmtCoreLayout_refsOk L optI32 prog.fns.length 0
           ((List.range prog.fns.length).map (fun j => ((prog.fns.getD j default).name, j)))
           (fun p hp => by obtain ⟨j, hj, rfl⟩ := List.mem_map.mp hp; exact List.mem_range.mp hj)
           (by omega) (prog.fns[i].params ++ prog.fns[i].locals)
-          (by simp; omega) none prog.fns[i].body instr hinstr
+          (by simp; omega) (if optI32 then initFnBounds prog.fns[i] else []) none prog.fns[i].body instr hinstr
       · cases tyToWTy prog.fns[i].retTy <;> rfl
-    · left; decide
+    · left; exact hpg_pos
     · intro s hs
       by_cases h0 : prog.tableBytes.size == 0
       · simp [h0] at hs
       · simp only [h0, Bool.false_eq_true, ↓reduceIte, List.mem_singleton] at hs
         subst hs
-        refine ⟨by simp [segBase], ?_, ?_⟩
-        · rw [paddedTable_length]; decide
-        · rw [paddedTable_length]; simp [segBase]
-    · have h1 := encTypes_length_le (compileDev prog).types
-      have h2 : ((compileDev prog).types.map
+        refine ⟨htab_base_lt, ?_, ?_⟩
+        · rw [paddedTableLayout_length]; exact htab_le
+        · rw [paddedTableLayout_length]; exact htab_in_pages
+    · have h1 := encTypes_length_le (compileDevLayout L optI32 prog).types
+      have h2 : ((compileDevLayout L optI32 prog).types.map
           (fun t => 12 + t.1.length + t.2.length)).sum ≤ 14 * progSize prog := by
         have h2a := sum_le_sum_aux
           (fun f : CoreFn => 12 + (f.params.map (fun p => tyToWTy p.2)).length +
@@ -2487,14 +2995,15 @@ theorem compileDev_total (prog : CoreProg) (hsize : progSize prog ≤ 1000)
           intro f hf
           simp only [List.length_map, List.length_singleton]; omega)
         rw [sum_mul_const] at h2a
-        simpa [compileDev, progSize, List.map_map, Function.comp_def] using h2a
-      simp only [compileDev] at h1 h2; omega
-    · have h1 := encFuncs_length_le (compileDev prog).funcTypeIdx
-      simp only [compileDev, List.length_range] at h1 ⊢; omega
+        simpa [compileDevLayout, progSize, List.map_map, Function.comp_def] using h2a
+      simp only [compileDevLayout] at h1 h2; omega
+    · have h1 := encFuncs_length_le (compileDevLayout L optI32 prog).funcTypeIdx
+      simp only [compileDevLayout, List.length_range] at h1 ⊢; omega
     · have h1 := encUleb_length_le 0
       simp only [encGlobals, encVec, List.map_nil, List.flatten_nil,
         List.length_append, List.length_nil]; omega
-    · simp only [encExportsFor, encMemExport, beq_iff_eq, Nat.one_ne_zero, ↓reduceIte,
+    · have hpg_ne : (wasmPagesOf L == 0) = false := beq_false_of_ne (by omega)
+      simp only [encExportsFor, encMemExport, hpg_ne, Bool.false_eq_true, ↓reduceIte,
         List.length_append, List.length_cons, List.length_nil, List.length_map,
         List.length_range, List.length_flatten, List.map_map, Function.comp_def]
       have hu := encUleb_length_le (prog.fns.length + 1)
@@ -2502,13 +3011,13 @@ theorem compileDev_total (prog : CoreProg) (hsize : progSize prog ≤ 1000)
           (fun i => (encUleb (sanitizeExportName (prog.fns.getD i default).name).toList.length ++
             (sanitizeExportName (prog.fns.getD i default).name).toList.map
               (fun c : Char => UInt8.ofNat c.toNat) ++
-            [0x00] ++ encUleb i).length)).sum ≤ 1012 * prog.fns.length := by
+            [0x00] ++ encUleb i).length)).sum ≤ 16396 * prog.fns.length := by
         have hle := sum_le_sum_aux
           (fun i => (encUleb (sanitizeExportName (prog.fns.getD i default).name).toList.length ++
             (sanitizeExportName (prog.fns.getD i default).name).toList.map
               (fun c : Char => UInt8.ofNat c.toNat) ++
             [0x00] ++ encUleb i).length)
-          (fun _ => 1012) (List.range prog.fns.length) (by
+          (fun _ => 16396) (List.range prog.fns.length) (by
             intro i hi
             rw [List.mem_range] at hi
             have hfmem : prog.fns.getD i default ∈ prog.fns := by
@@ -2520,9 +3029,9 @@ theorem compileDev_total (prog : CoreProg) (hsize : progSize prog ≤ 1000)
             have hu1 := encUleb_length_le (sanitizeExportName (prog.fns.getD i default).name).toList.length
             have hu2 := encUleb_length_le i
             omega)
-        have hconst : ((List.range prog.fns.length).map (fun _ => 1012)).sum =
-            1012 * prog.fns.length := by
-          have h := sum_mul_const 1012 (fun _ => 1) (List.range prog.fns.length)
+        have hconst : ((List.range prog.fns.length).map (fun _ => 16396)).sum =
+            16396 * prog.fns.length := by
+          have h := sum_mul_const 16396 (fun _ => 1) (List.range prog.fns.length)
           have h1s : ((List.range prog.fns.length).map (fun _ => 1)).sum = prog.fns.length := by
             have : ∀ l : List Nat, (l.map (fun _ => 1)).sum = l.length := by
               intro l; induction l with | nil => rfl | cons _ tl ih => simp [ih]; omega
@@ -2538,46 +3047,46 @@ theorem compileDev_total (prog : CoreProg) (hsize : progSize prog ≤ 1000)
         omega
       simpa only [List.length_append, List.length_cons, List.length_nil,
         List.length_map] using hlenE
-    · have hzip : (compileDev prog).funcBodies.zip (compileDev prog).funcLocals =
+    · have hzip : (compileDevLayout L optI32 prog).funcBodies.zip (compileDevLayout L optI32 prog).funcLocals =
           prog.fns.map (fun f =>
-            (compileFnBody
+            (compileFnBodyLayout L optI32
               ((List.range prog.fns.length).map (fun i => ((prog.fns.getD i default).name, i))) f,
              f.locals.map (fun p => tyToWTy p.2) ++ scratchLocalTys)) := by
-        simp [compileDev, zip_map_map_aux]
-      have h1 := encVec_length_le (((compileDev prog).funcBodies.zip
-        (compileDev prog).funcLocals).map (fun p => encBody (compileDev prog).types p.2 p.1))
+        simp [compileDevLayout, zip_map_map_aux]
+      have h1 := encVec_length_le (((compileDevLayout L optI32 prog).funcBodies.zip
+        (compileDevLayout L optI32 prog).funcLocals).map (fun p => encBody (compileDevLayout L optI32 prog).types p.2 p.1))
       rw [hzip, List.map_map, List.map_map] at h1
       simp only [Function.comp_def] at h1
       have hsum := sum_le_sum_aux
         (fun f : CoreFn =>
-          (encBody (compileDev prog).types
+          (encBody (compileDevLayout L optI32 prog).types
             (f.locals.map (fun p => tyToWTy p.2) ++ scratchLocalTys)
-            (compileFnBody
+            (compileFnBodyLayout L optI32
               ((List.range prog.fns.length).map (fun i => ((prog.fns.getD i default).name, i))) f)).length)
         (fun f : CoreFn => 4600 * (1 + f.params.length + f.locals.length +
           f.name.toList.length + stmtSize2 f.body)) prog.fns (by
         intro f hf
-        have hsp := (compileStmtCore_props (compileDev prog).types
+        have hsp := (compileStmtCoreLayout_props L optI32 (compileDevLayout L optI32 prog).types
           ((List.range prog.fns.length).map (fun i => ((prog.fns.getD i default).name, i)))
           (f.params ++ f.locals) (f.params ++ f.locals).length (stmtSize2 f.body)).1
-          f.body 0 none (Nat.le_refl _) (by intro _ h0; cases h0)
-        have h20 : ∀ i ∈ compileFnBody
+          f.body (if optI32 then initFnBounds f else []) 0 none (Nat.le_refl _) (by intro _ h0; cases h0)
+        have h20 : ∀ i ∈ compileFnBodyLayout L optI32
             ((List.range prog.fns.length).map (fun i => ((prog.fns.getD i default).name, i))) f,
-            (encInstr (compileDev prog).types i).length ≤ 20 := by
+            (encInstr (compileDevLayout L optI32 prog).types i).length ≤ 20 := by
           intro i hi
-          simp only [compileFnBody, List.mem_append, List.mem_singleton] at hi
+          simp only [compileFnBodyLayout, List.mem_append, List.mem_singleton] at hi
           rcases hi with hi | rfl
           · exact (hsp.1.1 i hi).2
           · cases tyToWTy f.retTy <;> exact encInstr_le_20 _ _ trivial
-        have hb := encBody_length_le (compileDev prog).types
+        have hb := encBody_length_le (compileDevLayout L optI32 prog).types
           (f.locals.map (fun p => tyToWTy p.2) ++ scratchLocalTys)
-          (compileFnBody
+          (compileFnBodyLayout L optI32
             ((List.range prog.fns.length).map (fun i => ((prog.fns.getD i default).name, i))) f)
           h20
-        have hlenB : (compileFnBody
+        have hlenB : (compileFnBodyLayout L optI32
             ((List.range prog.fns.length).map (fun i => ((prog.fns.getD i default).name, i))) f).length ≤
             220 * stmtSize2 f.body + 1 := by
-          unfold compileFnBody; dsimp only
+          unfold compileFnBodyLayout; dsimp only
           rw [List.length_append, List.length_singleton]
           have hsp2 := hsp.2; omega
         have hsc : scratchLocalTys.length = 10 := rfl
@@ -2585,15 +3094,15 @@ theorem compileDev_total (prog : CoreProg) (hsize : progSize prog ≤ 1000)
         have _ := stmtSize2_pos f.body
         omega)
       rw [sum_mul_const] at hsum
-      have hcode : (encCode (compileDev prog).types (compileDev prog).funcLocals
-          (compileDev prog).funcBodies).length ≤
+      have hcode : (encCode (compileDevLayout L optI32 prog).types (compileDevLayout L optI32 prog).funcLocals
+          (compileDevLayout L optI32 prog).funcBodies).length ≤
           5 + (prog.fns.map (fun f =>
-            (encBody (compileDev prog).types
+            (encBody (compileDevLayout L optI32 prog).types
               (f.locals.map (fun p => tyToWTy p.2) ++ scratchLocalTys)
-              (compileFnBody
+              (compileFnBodyLayout L optI32
                 ((List.range prog.fns.length).map (fun i => ((prog.fns.getD i default).name, i))) f)).length)).sum := by
         simpa [encCode, hzip, List.map_map, Function.comp_def] using h1
-      simp only [compileDev, progSize] at hcode hsum hsize
+      simp only [compileDevLayout, progSize] at hcode hsum hsize
       omega
     · by_cases h0 : prog.tableBytes.size == 0
       · simp only [h0, ↓reduceIte, encData, encVec, List.map_nil, List.flatten_nil,
@@ -2602,11 +3111,24 @@ theorem compileDev_total (prog : CoreProg) (hsize : progSize prog ≤ 1000)
       · simp only [h0, Bool.false_eq_true, ↓reduceIte, encData, encVec,
           List.map_cons, List.map_nil, List.flatten_cons, List.flatten_nil,
           List.append_nil, List.length_append, List.length_cons, List.length_nil,
-          Nat.zero_add, encSleb5_len, paddedTable_length]
+          Nat.zero_add, encSleb5_len, paddedTableLayout_length]
         have hu1 := encUleb_length_le 1
-        have hu3 := encUleb_length_le 4096
+        have hu3 := encUleb_length_le L.tableBytes
         omega
-  have hdec := decode_encode_audit (compileDev prog) hwf
+  have hdec := decode_encode_audit (compileDevLayout L optI32 prog) hwf
   exact ⟨hwf, hdec.1, hdec.2⟩
+
+/-- `compileDev` is total and wire-format certified: every bounded `CoreProg`
+    (`progSize prog ≤ 1000`) with valid distinct non-`"memory"` sanitized export
+    names (`ExportNamesOk prog`) compiles unconditionally to a `wellFormedAudit`
+    module that round-trips identically through `decodeAuditWasm` and passes
+    `passesBinaryAudit`. -/
+theorem compileDev_total (prog : CoreProg) (hsize : progSize prog ≤ 1000)
+    (hexp : ExportNamesOk prog) :
+    wellFormedAudit (compileDev prog) = true ∧
+    decodeAuditWasm (encodeWasm (compileDev prog)) = some (compileDev prog) ∧
+    passesBinaryAudit (encodeWasm (compileDev prog)) = true :=
+  compileDev_total_layout MemoryLayout.defaultMicro defaultMicro_valid false prog
+    (Nat.le_trans hsize (by decide)) hexp
 
 end WrelaSpec

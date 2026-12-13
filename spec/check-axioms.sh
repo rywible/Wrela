@@ -141,8 +141,8 @@ if unexpected:
         print("  ", u, file=sys.stderr)
     sys.exit(1)
 
-if seen != 157:
-    print(f"FAIL: expected exactly 157 audited theorems in Audit.lean, saw {seen}", file=sys.stderr)
+if seen != 168:
+    print(f"FAIL: expected exactly 168 audited theorems in Audit.lean, saw {seen}", file=sys.stderr)
     sys.exit(1)
 
 if bad:

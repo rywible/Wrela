@@ -706,7 +706,7 @@ def parseMemory (bs : List UInt8) : Option Nat :=
       if b.toNat = 0 || b.toNat = 1 then
         match uleb32 r with
         | some (minP, r1) =>
-            if 1000 < minP then none
+            if 65536 < minP then none
             else if b.toNat = 0 then
               if r1 = [] then some minP else none
             else

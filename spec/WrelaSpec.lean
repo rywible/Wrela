@@ -3,6 +3,8 @@ import WrelaSpec.Memory
 import WrelaSpec.CoreAST
 import WrelaSpec.Eval
 import WrelaSpec.Theorems
+import WrelaSpec.MemoryLayout
+import WrelaSpec.IntervalOpt
 import WrelaSpec.Comptime
 import WrelaSpec.SurfaceAST
 import WrelaSpec.Lex

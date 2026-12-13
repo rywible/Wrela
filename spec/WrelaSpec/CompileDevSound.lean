@@ -183,9 +183,9 @@ end
       functions (`f.retTy == .void || definitelyReturns f.body`), and
       post-comptime well-typed statements (`runtimeStmtOk`, excluding
       unelaborated `assignComptime`/`comptimeFor`). -/
-def RuntimeProgOk (prog : CoreProg) : Prop :=
+def RuntimeProgOkLayout (L : MemoryLayout) (prog : CoreProg) : Prop :=
   checkProg prog = true ∧
-  progSize prog ≤ 1000 ∧
+  progSize prog ≤ L.maxAstNodes ∧
   (prog.fns.map CoreFn.name).Nodup ∧
   ExportNamesOk prog ∧
   ∀ f ∈ prog.fns,
@@ -195,6 +195,9 @@ def RuntimeProgOk (prog : CoreProg) : Prop :=
     isValueTy f.retTy = true ∧
     (f.retTy == .void || definitelyReturns f.body) = true ∧
     runtimeStmtOk prog scope f.retTy false f.body = true
+
+abbrev RuntimeProgOk (prog : CoreProg) : Prop :=
+  RuntimeProgOkLayout MemoryLayout.defaultMicro prog
 
 /-! ## 2. Locals correspondence invariant (`LocalsMatch`) -/
 
@@ -720,41 +723,69 @@ theorem localsMatch_of_pres {scope : Scope} {env : Env} {locs locs' : List WVal}
   obtain ⟨v, hlu, hty, hloc⟩ := hm.2 i hi
   exact ⟨v, hlu, hty, (hpres i hi).trans hloc⟩
 
+theorem compileCoreExprLayout_balanced (L : MemoryLayout) (optI32 : Bool) (vb : VarBounds)
+    (scope : Scope) (base : Nat) (e : CoreExpr) :
+    IsBalanced (compileCoreExprLayout L optI32 vb scope base e) :=
+  ((compileCoreExprLayout_props L optI32 vb [] scope base (exprSize2 e) 0).1 e (Nat.le_refl _)).1.2.1
+
+theorem compileCoreListLayout_balanced (L : MemoryLayout) (optI32 : Bool) (vb : VarBounds)
+    (scope : Scope) (base : Nat) (es : ExprList) :
+    IsBalanced (compileCoreListLayout L optI32 vb scope base es) :=
+  ((compileCoreExprLayout_props L optI32 vb [] scope base (exprListSize2 es) 0).2.1 es (Nat.le_refl _)).1.2.1
+
+theorem compileCoreDropListLayout_balanced (L : MemoryLayout) (optI32 : Bool) (vb : VarBounds)
+    (scope : Scope) (base : Nat) (es : ExprList) :
+    IsBalanced (compileCoreDropListLayout L optI32 vb scope base es) :=
+  ((compileCoreExprLayout_props L optI32 vb [] scope base (exprListSize2 es) 0).2.2 es (Nat.le_refl _)).1.2.1
+
+theorem compileStmtCoreLayout_balanced (L : MemoryLayout) (optI32 : Bool)
+    (fnTab : List (String × Nat)) (scope : Scope) (base : Nat) (vb : VarBounds)
+    (bd : Option Nat) (s : CoreStmt) :
+    IsBalanced (compileStmtCoreLayout L optI32 fnTab scope base vb bd s) := by
+  cases bd with
+  | none =>
+      exact ((compileStmtCoreLayout_props L optI32 [] fnTab scope base (stmtSize2 s)).1 s vb 0 none
+        (Nat.le_refl _) (by intro _ h; cases h)).1.2.1
+  | some d =>
+      exact ((compileStmtCoreLayout_props L optI32 [] fnTab scope base (stmtSize2 s)).1 s vb (d + 1) (some d)
+        (Nat.le_refl _) (by intro b hb; injection hb with h; omega)).1.2.1
+
+theorem compileArmsCoreLayout_balanced (L : MemoryLayout) (optI32 : Bool)
+    (fnTab : List (String × Nat)) (scope : Scope) (base : Nat) (vb : VarBounds)
+    (bd : Option Nat) (is64 : Bool) (scrutLoc : Nat)
+    (arms : ArmList) (defS : CoreStmt) (hloc : scrutLoc < 4294967296) :
+    IsBalanced (compileArmsCoreLayout L optI32 fnTab scope base vb bd is64 scrutLoc arms defS) := by
+  cases bd with
+  | none =>
+      exact ((compileStmtCoreLayout_props L optI32 [] fnTab scope base (armsSize2 arms + stmtSize2 defS)).2
+        arms defS vb 0 none is64 scrutLoc (Nat.le_refl _) (by intro _ h; cases h) hloc).1.2.1
+  | some d =>
+      exact ((compileStmtCoreLayout_props L optI32 [] fnTab scope base (armsSize2 arms + stmtSize2 defS)).2
+        arms defS vb (d + 1) (some d) is64 scrutLoc (Nat.le_refl _)
+        (by intro b hb; injection hb with h; omega) hloc).1.2.1
+
 theorem compileCoreExpr_balanced (scope : Scope) (base : Nat) (e : CoreExpr) :
     IsBalanced (compileCoreExpr scope base e) :=
-  ((compileCoreExpr_props [] scope base (exprSize2 e) 0).1 e (Nat.le_refl _)).1.2.1
+  compileCoreExprLayout_balanced MemoryLayout.defaultMicro false [] scope base e
 
 theorem compileCoreList_balanced (scope : Scope) (base : Nat) (es : ExprList) :
     IsBalanced (compileCoreList scope base es) :=
-  ((compileCoreExpr_props [] scope base (exprListSize2 es) 0).2.1 es (Nat.le_refl _)).1.2.1
+  compileCoreListLayout_balanced MemoryLayout.defaultMicro false [] scope base es
 
 theorem compileCoreDropList_balanced (scope : Scope) (base : Nat) (es : ExprList) :
     IsBalanced (compileCoreDropList scope base es) :=
-  ((compileCoreExpr_props [] scope base (exprListSize2 es) 0).2.2 es (Nat.le_refl _)).1.2.1
+  compileCoreDropListLayout_balanced MemoryLayout.defaultMicro false [] scope base es
 
 theorem compileStmtCore_balanced (fnTab : List (String × Nat)) (scope : Scope)
     (base : Nat) (bd : Option Nat) (s : CoreStmt) :
-    IsBalanced (compileStmtCore fnTab scope base bd s) := by
-  cases bd with
-  | none =>
-      exact ((compileStmtCore_props [] fnTab scope base (stmtSize2 s)).1 s 0 none
-        (Nat.le_refl _) (by intro _ h; cases h)).1.2.1
-  | some d =>
-      exact ((compileStmtCore_props [] fnTab scope base (stmtSize2 s)).1 s (d + 1) (some d)
-        (Nat.le_refl _) (by intro b hb; injection hb with h; omega)).1.2.1
+    IsBalanced (compileStmtCore fnTab scope base bd s) :=
+  compileStmtCoreLayout_balanced MemoryLayout.defaultMicro false fnTab scope base [] bd s
 
 theorem compileArmsCore_balanced (fnTab : List (String × Nat)) (scope : Scope)
     (base : Nat) (bd : Option Nat) (is64 : Bool) (scrutLoc : Nat)
     (arms : ArmList) (defS : CoreStmt) (hloc : scrutLoc < 4294967296) :
-    IsBalanced (compileArmsCore fnTab scope base bd is64 scrutLoc arms defS) := by
-  cases bd with
-  | none =>
-      exact ((compileStmtCore_props [] fnTab scope base (armsSize2 arms + stmtSize2 defS)).2 arms defS
-        0 none is64 scrutLoc (Nat.le_refl _) (by intro _ h; cases h) hloc).1.2.1
-  | some d =>
-      exact ((compileStmtCore_props [] fnTab scope base (armsSize2 arms + stmtSize2 defS)).2 arms defS
-        (d + 1) (some d) is64 scrutLoc (Nat.le_refl _)
-        (by intro b hb; injection hb with h; omega) hloc).1.2.1
+    IsBalanced (compileArmsCore fnTab scope base bd is64 scrutLoc arms defS) :=
+  compileArmsCoreLayout_balanced MemoryLayout.defaultMicro false fnTab scope base [] bd is64 scrutLoc arms defS hloc
 
 theorem isBalanced_widenToI64 (ty : Ty) : IsBalanced (widenToI64 ty) := by
   cases ty <;>
@@ -940,33 +971,39 @@ private theorem getSeg_setSeg_eq' (m : Mem) (s : Segment) (v : ByteArray) :
 private theorem getSeg_setSeg_ne' (m : Mem) {s t : Segment} (h : s ≠ t) (v : ByteArray) :
     getSeg (setSeg m s v) t = getSeg m t := by cases s <;> cases t <;> simp_all [getSeg, setSeg]
 
-/-- Exact `stepN` for `loadInstrFor ty (segBase seg)` reading `decodeScalar ty bs`
-    from `wasmMemOf mem`. -/
-theorem stepN_loadInstr (mod : AuditModule) (st : WState)
+/-- Exact `stepN` for `loadInstrFor ty (segBaseOf L seg)` reading `decodeScalar ty bs`
+    from `wasmMemOfLayout L mem` under any valid `MemoryLayout L`. -/
+theorem stepN_loadInstrLayout (L : MemoryLayout) (hL : L.valid = true)
+    (mod : AuditModule) (st : WState)
     (pre post : List AuditInstr) (seg : Segment) (ty : Ty)
     (mem : Mem) (off : Nat) (s0 : List WVal)
-    (hwf : mem.WF) (hsv : isScalarOrVecTy ty = true)
-    (hbounds : off + ty.sizeOf ≤ segSize seg)
-    (hbody : mod.funcBodies.getD st.func [] = pre ++ loadInstrFor ty (segBase seg) ++ post)
+    (hwf : mem.WFLayout L) (hsv : isScalarOrVecTy ty = true)
+    (hbounds : off + ty.sizeOf ≤ segSizeOf L seg)
+    (hbody : mod.funcBodies.getD st.func [] = pre ++ loadInstrFor ty (segBaseOf L seg) ++ post)
     (hpc : st.pc = pre.length)
     (hstack : st.stack = s0 ++ [.i32 (BitVec.ofNat 32 off)])
-    (hmem : st.mem = wasmMemOf mem) :
+    (hmem : st.mem = wasmMemOfLayout L mem) :
     let bs : ByteArray := ofBytesList (((byteList (getSeg mem seg)).drop off).take ty.sizeOf)
     checkTy (.scalar (decodeScalar ty bs)) ty = true ∧
-    stepN mod (loadInstrFor ty (segBase seg)).length st =
+    stepN mod (loadInstrFor ty (segBaseOf L seg)).length st =
       some { st with
-        pc := pre.length + (loadInstrFor ty (segBase seg)).length,
+        pc := pre.length + (loadInstrFor ty (segBaseOf L seg)).length,
         stack := s0 ++ [wasmValOfTy ty (.scalar (decodeScalar ty bs))] } := by
   intro bs
-  have hseg_le4096 : segSize seg ≤ 4096 := by cases seg <;> decide
+  have hsegle : segBaseOf L seg + segSizeOf L seg ≤ L.totalBytes := segBaseOf_add_segSizeOf_le L seg
+  have htot_le : L.totalBytes ≤ 4294967296 := by
+    unfold MemoryLayout.valid at hL
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at hL
+    exact hL.1.1.1.2
+  have hpg_le : L.totalBytes ≤ wasmPagesOf L * 65536 := totalBytes_le_wasmPages L
+  have hsz_pos : 1 ≤ ty.sizeOf := by cases ty <;> first | exact Bool.noConfusion hsv | decide
   have hoff_lt : off < 2 ^ 32 := by omega
-  have hseg_lt : segBase seg < 4294967296 := by cases seg <;> decide
-  have hmod_seg : segBase seg % 4294967296 = segBase seg := Nat.mod_eq_of_lt hseg_lt
+  have hseg_lt : segBaseOf L seg < 4294967296 := segBaseOf_lt_2p32_of_valid L hL seg
+  have hmod_seg : segBaseOf L seg % 4294967296 = segBaseOf L seg := Nat.mod_eq_of_lt hseg_lt
   have hoff_bv : (BitVec.ofNat 32 off).toNat = off := by
     rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt hoff_lt]
-  have hmemlen : (wasmMemOf mem).length = 65536 := wasmMemOf_length mem hwf
-  have hsegle : segBase seg + segSize seg ≤ 7680 := segBase_add_segSize_le seg
-  have hread := readLE_wasmMemOf mem hwf seg off ty.sizeOf hbounds
+  have hmemlen : (wasmMemOfLayout L mem).length = wasmPagesOf L * 65536 := wasmMemOfLayout_length L mem hwf
+  have hread := readLE_wasmMemOfLayout L mem hwf seg off ty.sizeOf hbounds
   have hbs_list : (byteList bs).take ty.sizeOf =
       ((byteList (getSeg mem seg)).drop off).take ty.sizeOf := by
     dsimp only [bs]
@@ -999,25 +1036,131 @@ theorem stepN_loadInstr (mod : AuditModule) (st : WState)
     rw [hdec_val, hw_eq]
     exact hdec_lt
   refine ⟨hck, ?_⟩
-  have hadd_comm : off + segBase seg = segBase seg + off := Nat.add_comm _ _
+  have hadd_comm : off + segBaseOf L seg = segBaseOf L seg + off := Nat.add_comm _ _
+  have hbd : segBaseOf L seg + off + ty.sizeOf ≤ wasmPagesOf L * 65536 := by omega
   cases ty <;> first
     | exact Bool.noConfusion hsv
     | (simp only [loadInstrFor, hmod_seg] at hbody ⊢
+       simp only [Ty.sizeOf] at hbd hread hdec_val
        have hpc0 := congrArg (fun l => l[st.pc]?) hbody
        rw [hpc, getElem?_pre_single, ← hpc] at hpc0
        unfold stepN wasmStep
        simp only [List.length_singleton, stepN, hpc0, hstack, hmem,
-         doLoad, popN_1, hoff_bv, hadd_comm, hmemlen,
-         show segBase seg + off + 1 ≤ 65536 by omega, show segBase seg + off + 2 ≤ 65536 by omega,
-         show segBase seg + off + 4 ≤ 65536 by omega, show segBase seg + off + 8 ≤ 65536 by omega,
-         show segBase seg + off + 16 ≤ 65536 by omega, ↓reduceIte, wasmValOfTy]
-       simp only [Ty.sizeOf] at hread hdec_val
+         doLoad, popN_1, hoff_bv, hadd_comm, hmemlen, hbd, ↓reduceIte, wasmValOfTy]
        rw [hread, ← hdec_val, hpc]
        try (rw [show BitVec.ofNat 128 (decodeScalar .v128 bs).toNat = decodeScalar .v128 bs from
          BitVec.eq_of_toNat_eq (by simp)]))
 
-/-- Exact `stepN` for `storeInstrFor ty (segBase seg)` writing `encodeScalar ty b`
-    into `wasmMemOf mem`. -/
+theorem stepN_loadInstr (mod : AuditModule) (st : WState)
+    (pre post : List AuditInstr) (seg : Segment) (ty : Ty)
+    (mem : Mem) (off : Nat) (s0 : List WVal)
+    (hwf : mem.WF) (hsv : isScalarOrVecTy ty = true)
+    (hbounds : off + ty.sizeOf ≤ segSize seg)
+    (hbody : mod.funcBodies.getD st.func [] = pre ++ loadInstrFor ty (segBase seg) ++ post)
+    (hpc : st.pc = pre.length)
+    (hstack : st.stack = s0 ++ [.i32 (BitVec.ofNat 32 off)])
+    (hmem : st.mem = wasmMemOf mem) :
+    let bs : ByteArray := ofBytesList (((byteList (getSeg mem seg)).drop off).take ty.sizeOf)
+    checkTy (.scalar (decodeScalar ty bs)) ty = true ∧
+    stepN mod (loadInstrFor ty (segBase seg)).length st =
+      some { st with
+        pc := pre.length + (loadInstrFor ty (segBase seg)).length,
+        stack := s0 ++ [wasmValOfTy ty (.scalar (decodeScalar ty bs))] } := by
+  simpa [segBaseOf_defaultMicro, segSizeOf_defaultMicro, wasmMemOfLayout_defaultMicro] using
+    stepN_loadInstrLayout MemoryLayout.defaultMicro defaultMicro_valid mod st pre post seg ty mem off s0
+      ((mem_WFLayout_defaultMicro_iff mem).mpr hwf) hsv
+      (by simpa [segSizeOf_defaultMicro] using hbounds)
+      (by simpa [segBaseOf_defaultMicro] using hbody) hpc hstack
+      (by simpa [wasmMemOfLayout_defaultMicro] using hmem)
+
+/-- Exact `stepN` for `storeInstrFor ty (segBaseOf L seg)` writing `encodeScalar ty b`
+    into `wasmMemOfLayout L mem` under any valid `MemoryLayout L`. -/
+theorem stepN_storeInstrLayout (L : MemoryLayout) (hL : L.valid = true)
+    (mod : AuditModule) (st : WState)
+    (pre post : List AuditInstr) (seg : Segment) (ty : Ty)
+    (mem : Mem) (off : Nat) (b : BitVec 128) (s0 : List WVal)
+    (hwf : mem.WFLayout L) (hsv : isScalarOrVecTy ty = true)
+    (hck : checkTy (.scalar b) ty = true)
+    (hbounds : off + ty.sizeOf ≤ segSizeOf L seg)
+    (hbody : mod.funcBodies.getD st.func [] = pre ++ storeInstrFor ty (segBaseOf L seg) ++ post)
+    (hpc : st.pc = pre.length)
+    (hstack : st.stack = s0 ++ [.i32 (BitVec.ofNat 32 off), wasmValOfTy ty (.scalar b)])
+    (hmem : st.mem = wasmMemOfLayout L mem) :
+    let m2 := writeSegBytes mem ⟨seg, off, ty.sizeOf, true⟩ (byteList (encodeScalar ty b))
+    m2.WFLayout L ∧
+    stepN mod (storeInstrFor ty (segBaseOf L seg)).length st =
+      some { st with
+        pc := pre.length + (storeInstrFor ty (segBaseOf L seg)).length,
+        stack := s0,
+        mem := wasmMemOfLayout L m2 } := by
+  intro m2
+  have hsegle : segBaseOf L seg + segSizeOf L seg ≤ L.totalBytes := segBaseOf_add_segSizeOf_le L seg
+  have htot_le : L.totalBytes ≤ 4294967296 := by
+    unfold MemoryLayout.valid at hL
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at hL
+    exact hL.1.1.1.2
+  have hpg_le : L.totalBytes ≤ wasmPagesOf L * 65536 := totalBytes_le_wasmPages L
+  have hsz_pos : 1 ≤ ty.sizeOf := by cases ty <;> first | exact Bool.noConfusion hsv | decide
+  have hoff_lt : off < 2 ^ 32 := by omega
+  have hseg_lt : segBaseOf L seg < 4294967296 := segBaseOf_lt_2p32_of_valid L hL seg
+  have hmod_seg : segBaseOf L seg % 4294967296 = segBaseOf L seg := Nat.mod_eq_of_lt hseg_lt
+  have hoff_bv : (BitVec.ofNat 32 off).toNat = off := by
+    rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt hoff_lt]
+  have hmemlen : (wasmMemOfLayout L mem).length = wasmPagesOf L * 65536 := wasmMemOfLayout_length L mem hwf
+  have hadd_comm : off + segBaseOf L seg = segBaseOf L seg + off := Nat.add_comm _ _
+  have hwrite := writeLE_wasmMemOfLayout L mem hwf seg off ty.sizeOf b.toNat hbounds
+  have henc : byteList (encodeScalar ty b) = (encodeLE ty.sizeOf b.toNat).map UInt8.ofNat := by
+    simp [encodeScalar, byteList_ofBytesList]
+  have hwf2 : m2.WFLayout L := by
+    intro s
+    have hbl : (byteList (encodeScalar ty b)).length = ty.sizeOf := by
+      rw [henc, List.length_map, encodeLE_length]
+    by_cases hs : s = seg
+    · subst hs
+      simp only [m2, writeSegBytes, getSeg_setSeg_eq', byteList_ofBytesList, List.length_append,
+        List.length_take, List.length_drop, hwf s, hbl]
+      omega
+    · simp only [m2, writeSegBytes, getSeg_setSeg_ne' mem (Ne.symm hs), hwf s]
+  refine ⟨hwf2, ?_⟩
+  have hbd : segBaseOf L seg + off + ty.sizeOf ≤ wasmPagesOf L * 65536 := by omega
+  cases ty
+  case v128 =>
+    simp only [Ty.sizeOf] at hbd hwrite henc
+    have hpc0 : (mod.funcBodies.getD st.func [])[st.pc]? = some (.v128Store 0 (segBaseOf L seg)) := by
+      rw [hpc, hbody]; simp only [storeInstrFor, hmod_seg]; exact getElem?_pre_single pre post _
+    simp only [storeInstrFor, hmod_seg, List.length_singleton, stepN, wasmStep, hpc0, hstack, hmem,
+      doStore, popN_2, hoff_bv, hadd_comm, hmemlen, hbd, ↓reduceIte, wasmValOfTy]
+    dsimp only [m2, Ty.sizeOf]
+    rw [hwrite, ← henc, hpc]
+  case i64 =>
+    simp only [Ty.sizeOf] at hbd hwrite henc
+    have hlt : b.toNat < 2 ^ 64 := by simpa [Ty.scalarWidth] using checkTy_scalar_lt hck
+    have hpc0 : (mod.funcBodies.getD st.func [])[st.pc]? = some (.i64Store 0 (segBaseOf L seg)) := by
+      rw [hpc, hbody]; simp only [storeInstrFor, hmod_seg]; exact getElem?_pre_single pre post _
+    simp only [storeInstrFor, hmod_seg, List.length_singleton, stepN, wasmStep, hpc0, hstack, hmem,
+      doStore, popN_2, hoff_bv, hadd_comm, hmemlen, hbd, ↓reduceIte, wasmValOfTy]
+    have hval : (BitVec.ofNat 64 b.toNat).toNat = b.toNat := by
+      rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt hlt]
+    dsimp only [m2, Ty.sizeOf]
+    rw [hval, hwrite, ← henc, hpc]
+  all_goals
+    first
+    | exact Bool.noConfusion hsv
+    | (simp only [Ty.sizeOf] at hbd hwrite henc
+       have hlt : b.toNat < 2 ^ 32 := by
+         have h := checkTy_scalar_lt hck
+         exact Nat.lt_of_lt_of_le h (Nat.pow_le_pow_right (by decide) (by decide))
+       simp only [storeInstrFor, hmod_seg] at hbody ⊢
+       have hpc0 := congrArg (fun l => l[st.pc]?) hbody
+       rw [hpc, getElem?_pre_single, ← hpc] at hpc0
+       unfold stepN wasmStep
+       simp only [List.length_singleton, stepN, hpc0, hstack, hmem,
+         doStore, popN_2, hoff_bv, hadd_comm, hmemlen, hbd, ↓reduceIte, wasmValOfTy]
+       have hval : (BitVec.ofNat 32 b.toNat).toNat = b.toNat := by
+         rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt hlt]
+       dsimp only [m2, Ty.sizeOf]
+       rw [hval, hwrite, ← henc, hpc])
+
 theorem stepN_storeInstr (mod : AuditModule) (st : WState)
     (pre post : List AuditInstr) (seg : Segment) (ty : Ty)
     (mem : Mem) (off : Nat) (b : BitVec 128) (s0 : List WVal)
@@ -1035,71 +1178,12 @@ theorem stepN_storeInstr (mod : AuditModule) (st : WState)
         pc := pre.length + (storeInstrFor ty (segBase seg)).length,
         stack := s0,
         mem := wasmMemOf m2 } := by
-  intro m2
-  have hseg_le4096 : segSize seg ≤ 4096 := by cases seg <;> decide
-  have hoff_lt : off < 2 ^ 32 := by omega
-  have hseg_lt : segBase seg < 4294967296 := by cases seg <;> decide
-  have hmod_seg : segBase seg % 4294967296 = segBase seg := Nat.mod_eq_of_lt hseg_lt
-  have hoff_bv : (BitVec.ofNat 32 off).toNat = off := by
-    rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt hoff_lt]
-  have hmemlen : (wasmMemOf mem).length = 65536 := wasmMemOf_length mem hwf
-  have hsegle : segBase seg + segSize seg ≤ 7680 := segBase_add_segSize_le seg
-  have hadd_comm : off + segBase seg = segBase seg + off := Nat.add_comm _ _
-  have hwrite := writeLE_wasmMemOf mem hwf seg off ty.sizeOf b.toNat hbounds
-  have henc : byteList (encodeScalar ty b) = (encodeLE ty.sizeOf b.toNat).map UInt8.ofNat := by
-    simp [encodeScalar, byteList_ofBytesList]
-  have hwf2 : m2.WF := by
-    intro s
-    have hbl : (byteList (encodeScalar ty b)).length = ty.sizeOf := by
-      rw [henc, List.length_map, encodeLE_length]
-    by_cases hs : s = seg
-    · subst hs
-      simp only [m2, writeSegBytes, getSeg_setSeg_eq', byteList_ofBytesList, List.length_append,
-        List.length_take, List.length_drop, hwf s, hbl]
-      omega
-    · simp only [m2, writeSegBytes, getSeg_setSeg_ne' mem (Ne.symm hs), hwf s]
-  refine ⟨hwf2, ?_⟩
-  cases ty
-  case v128 =>
-    have hpc0 : (mod.funcBodies.getD st.func [])[st.pc]? = some (.v128Store 0 (segBase seg)) := by
-      rw [hpc, hbody]; simp only [storeInstrFor, hmod_seg]; exact getElem?_pre_single pre post _
-    simp only [storeInstrFor, hmod_seg, List.length_singleton, stepN, wasmStep, hpc0, hstack, hmem,
-      doStore, popN_2, hoff_bv, hadd_comm, hmemlen,
-      show segBase seg + off + 16 ≤ 65536 by omega, ↓reduceIte, wasmValOfTy]
-    simp only [Ty.sizeOf] at hwrite henc
-    dsimp only [m2, Ty.sizeOf]
-    rw [hwrite, ← henc, hpc]
-  case i64 =>
-    have hlt : b.toNat < 2 ^ 64 := by simpa [Ty.scalarWidth] using checkTy_scalar_lt hck
-    have hpc0 : (mod.funcBodies.getD st.func [])[st.pc]? = some (.i64Store 0 (segBase seg)) := by
-      rw [hpc, hbody]; simp only [storeInstrFor, hmod_seg]; exact getElem?_pre_single pre post _
-    simp only [storeInstrFor, hmod_seg, List.length_singleton, stepN, wasmStep, hpc0, hstack, hmem,
-      doStore, popN_2, hoff_bv, hadd_comm, hmemlen,
-      show segBase seg + off + 8 ≤ 65536 by omega, ↓reduceIte, wasmValOfTy]
-    have hval : (BitVec.ofNat 64 b.toNat).toNat = b.toNat := by
-      rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt hlt]
-    simp only [Ty.sizeOf] at hwrite henc
-    dsimp only [m2, Ty.sizeOf]
-    rw [hval, hwrite, ← henc, hpc]
-  all_goals
-    first
-    | exact Bool.noConfusion hsv
-    | (have hlt : b.toNat < 2 ^ 32 := by
-         have h := checkTy_scalar_lt hck
-         exact Nat.lt_of_lt_of_le h (Nat.pow_le_pow_right (by decide) (by decide))
-       simp only [storeInstrFor, hmod_seg] at hbody ⊢
-       have hpc0 := congrArg (fun l => l[st.pc]?) hbody
-       rw [hpc, getElem?_pre_single, ← hpc] at hpc0
-       unfold stepN wasmStep
-       simp only [List.length_singleton, stepN, hpc0, hstack, hmem,
-         doStore, popN_2, hoff_bv, hadd_comm, hmemlen,
-         show segBase seg + off + 1 ≤ 65536 by omega, show segBase seg + off + 2 ≤ 65536 by omega,
-         show segBase seg + off + 4 ≤ 65536 by omega, ↓reduceIte, wasmValOfTy]
-       have hval : (BitVec.ofNat 32 b.toNat).toNat = b.toNat := by
-         rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt hlt]
-       simp only [Ty.sizeOf] at hwrite henc
-       dsimp only [m2, Ty.sizeOf]
-       rw [hval, hwrite, ← henc, hpc])
+  simpa [mem_WFLayout_defaultMicro_iff, segBaseOf_defaultMicro, segSizeOf_defaultMicro, wasmMemOfLayout_defaultMicro] using
+    stepN_storeInstrLayout MemoryLayout.defaultMicro defaultMicro_valid mod st pre post seg ty mem off b s0
+      ((mem_WFLayout_defaultMicro_iff mem).mpr hwf) hsv hck
+      (by simpa [segSizeOf_defaultMicro] using hbounds)
+      (by simpa [segBaseOf_defaultMicro] using hbody) hpc hstack
+      (by simpa [wasmMemOfLayout_defaultMicro] using hmem)
 
 /-! ## 5. Certified `stepN` for `binop`, `unop`, `laneE`, `castE`, and `evalExpr` -/
 
@@ -2664,6 +2748,867 @@ theorem stepN_binopCode (mod : AuditModule) (st : WState)
       exact stepN_binopCode_w32 mod st pre post codeA codeB base ty op ba bb s0
         hpre hbalA hbalB hs hw32 hckA hckB hblen hb32 hbody hpc hstack hrunA hrunB
 
+private theorem fe_i32Mul {is l s l' s'} {a b : BitVec 32}
+    (h : FlatExec is l (s ++ [.i32 (a * b)]) l' s') :
+    FlatExec (.i32Mul :: is) l (s ++ [.i32 a] ++ [.i32 b]) l' s' :=
+  fe_step (fun mod st hpc hl hs => by
+    unfold wasmStep; simp only [hpc, hl, hs, i32Bin, List.append_assoc, List.singleton_append, popN_2]) h
+
+private theorem fe_select_i32 {is l s l' s'} {v1 v2 c : BitVec 32}
+    (h : FlatExec is l (s ++ [.i32 (if c ≠ 0 then v1 else v2)]) l' s') :
+    FlatExec (.select :: is) l (s ++ [.i32 v1] ++ [.i32 v2] ++ [.i32 c]) l' s' :=
+  fe_step (fun mod st hpc hl hs => by
+    have hp : popN 3 (s ++ [.i32 v1] ++ [.i32 v2] ++ [.i32 c]) = some ([.i32 v1, .i32 v2, .i32 c], s) := by
+      rw [List.append_assoc, List.append_assoc]; exact popN_3 s _ _ _
+    unfold wasmStep
+    simp only [hpc, hl, hs, hp, WVal.ty, ↓reduceIte]
+    split <;> rfl) h
+
+private theorem fe_select_i32_prop {is l s l' s'} {v1 v2 : BitVec 32} {P : Prop} [Decidable P]
+    (h : FlatExec is l (s ++ [.i32 (if P then v1 else v2)]) l' s') :
+    FlatExec (.select :: is) l (s ++ [.i32 v1] ++ [.i32 v2] ++ [.i32 (if P then 1 else 0)]) l' s' := by
+  apply fe_select_i32
+  by_cases hp : P
+  · simpa [hp] using h
+  · simpa [hp] using h
+
+private theorem evalExpr_lit_i32_val (kind : FnKind) (slices : List SliceRef) (env : Env) (mem : Mem)
+    (cv ba : BitVec 128) (c : CovMask)
+    (h : evalExpr kind slices env mem (.lit .i32 cv) = some (.scalar ba, c)) :
+    ba = Val.maskToWidth 32 cv := by
+  simp only [evalExpr, Val.ofTy, Ty.scalarWidth, show (32 : Nat) ≠ 0 by decide, ↓reduceIte,
+    Option.map_some, Option.some.injEq, Prod.mk.injEq, Val.scalar.injEq] at h
+  exact h.1.symm
+
+private theorem bv32_ofNat_eq_ofInt_i32 (b : BitVec 128) :
+    BitVec.ofNat 32 b.toNat = BitVec.ofInt 32 (Val.toIntOf .i32 b) := by
+  apply BitVec.eq_of_toNat_eq
+  have hlt128 : b.toNat % 2 ^ 32 < 2 ^ 128 := by
+    have := Nat.mod_lt b.toNat (show 0 < 2 ^ 32 by decide); omega
+  unfold Val.toIntOf Val.toSigned Val.maskToWidth
+  simp only [Ty.scalarWidth, Ty.isSigned, show (32 : Nat) ≠ 0 by decide, ↓reduceIte,
+    BitVec.toNat_ofNat, BitVec.toNat_ofInt, Nat.mod_eq_of_lt hlt128]
+  have hlt32 := Nat.mod_lt b.toNat (show 0 < 2 ^ 32 by decide)
+  by_cases h31 : b.toNat % 2 ^ 32 < 2 ^ 31
+  · simp only [h31, ↓reduceIte]
+    have hm : ((b.toNat % 2 ^ 32 : Nat) : Int) % ((2 ^ 32 : Nat) : Int) = ((b.toNat % 2 ^ 32 : Nat) : Int) :=
+      Int.emod_eq_of_lt (by omega) (by omega)
+    rw [hm]; omega
+  · simp only [h31, ↓reduceIte]
+    have hm : (((b.toNat % 2 ^ 32 : Nat) : Int) - (2 ^ 32 : Int)) % ((2 ^ 32 : Nat) : Int) =
+        ((b.toNat % 2 ^ 32 : Nat) : Int) := by
+      have h1 := Int.emod_eq_of_lt (a := ((b.toNat % 2 ^ 32 : Nat) : Int)) (b := ((2 ^ 32 : Nat) : Int)) (by omega) (by omega)
+      rw [show ((b.toNat % 2 ^ 32 : Nat) : Int) - (2 ^ 32 : Int) =
+        ((b.toNat % 2 ^ 32 : Nat) : Int) + (-1) * ((2 ^ 32 : Nat) : Int) by omega,
+        Int.add_mul_emod_self_right]
+      exact h1
+    rw [hm]; omega
+
+private theorem stepN_i32_sat_add_interval (scope : Scope) (vb : VarBounds)
+    (kind : FnKind) (slices : List SliceRef) (env : Env) (mem : Mem)
+    (mod : AuditModule) (st : WState)
+    (pre post codeA codeB : List AuditInstr) (base : Nat)
+    (b : CoreExpr) (ba bb : BitVec 128) (cb : CovMask) (s0 : List WVal)
+    (hpre : PreOk pre) (hbalA : IsBalanced codeA) (hbalB : IsBalanced codeB)
+    (hckA : checkTy (.scalar ba) .i32 = true) (hckB : checkTy (.scalar bb) .i32 = true)
+    (htyp : EnvTyped scope env) (hvb' : BoundsHold scope env vb)
+    (heb : evalExpr kind slices env mem b = some (.scalar bb, cb))
+    (hblen : base + 10 ≤ st.locals.length) (hb32 : base + 10 < 4294967296)
+    (hbd : mod.funcBodies.getD st.func [] = pre ++ (match exprInterval scope vb b with
+      | some (loB, hiB) =>
+          if 0 ≤ loB then
+            codeA ++ codeB ++ ([.localSet ((base + 2) % 4294967296), .localTee ((base + 1) % 4294967296),
+              .localGet ((base + 2) % 4294967296), .i32Add,
+              .i32Const (BitVec.ofInt 32 i32Hi), .localGet ((base + 1) % 4294967296),
+              .i32Const (BitVec.ofInt 32 i32Hi), .localGet ((base + 2) % 4294967296), .i32Sub, .i32LeS, .select] : List AuditInstr)
+          else if i32Lo < loB && hiB ≤ 0 then
+            codeA ++ codeB ++ ([.localSet ((base + 2) % 4294967296), .localTee ((base + 1) % 4294967296),
+              .localGet ((base + 2) % 4294967296), .i32Add,
+              .i32Const (BitVec.ofInt 32 i32Lo), .localGet ((base + 1) % 4294967296),
+              .i32Const (BitVec.ofInt 32 i32Lo), .localGet ((base + 2) % 4294967296), .i32Sub, .i32GeS, .select] : List AuditInstr)
+          else compileBinopCode base .i32 .add codeA codeB
+      | none => compileBinopCode base .i32 .add codeA codeB) ++ post)
+    (hpc : st.pc = pre.length) (hstack : st.stack = s0)
+    (hrunA : ∀ (preA postA : List AuditInstr) (stA : WState),
+      PreOk preA → mod.funcBodies.getD stA.func [] = preA ++ codeA ++ postA →
+      stA.pc = preA.length → stA.locals = st.locals → stA.mem = st.mem → stA.stack = s0 →
+      ∃ kA lA, lA.length = st.locals.length ∧ (∀ j < base, lA[j]? = st.locals[j]?) ∧
+        stepN mod kA stA = some { stA with
+          pc := preA.length + codeA.length, locals := lA, stack := s0 ++ [wasmValOfTy .i32 (.scalar ba)] })
+    (hrunB : ∀ (preB postB : List AuditInstr) (stB : WState) (sB : List WVal),
+      PreOk preB → mod.funcBodies.getD stB.func [] = preB ++ codeB ++ postB →
+      stB.pc = preB.length → stB.locals.length = st.locals.length →
+      (∀ j < base, stB.locals[j]? = st.locals[j]?) → stB.mem = st.mem → stB.stack = sB →
+      ∃ kB lB, lB.length = st.locals.length ∧ (∀ j < base, lB[j]? = st.locals[j]?) ∧
+        stepN mod kB stB = some { stB with
+          pc := preB.length + codeB.length, locals := lB, stack := sB ++ [wasmValOfTy .i32 (.scalar bb)] }) :
+    ∃ k locs', locs'.length = st.locals.length ∧ (∀ j < base, locs'[j]? = st.locals[j]?) ∧
+      stepN mod k st = some { st with
+        pc := pre.length + (match exprInterval scope vb b with
+          | some (loB, hiB) =>
+              if 0 ≤ loB then
+                codeA ++ codeB ++ ([.localSet ((base + 2) % 4294967296), .localTee ((base + 1) % 4294967296),
+                  .localGet ((base + 2) % 4294967296), .i32Add,
+                  .i32Const (BitVec.ofInt 32 i32Hi), .localGet ((base + 1) % 4294967296),
+                  .i32Const (BitVec.ofInt 32 i32Hi), .localGet ((base + 2) % 4294967296), .i32Sub, .i32LeS, .select] : List AuditInstr)
+              else if i32Lo < loB && hiB ≤ 0 then
+                codeA ++ codeB ++ ([.localSet ((base + 2) % 4294967296), .localTee ((base + 1) % 4294967296),
+                  .localGet ((base + 2) % 4294967296), .i32Add,
+                  .i32Const (BitVec.ofInt 32 i32Lo), .localGet ((base + 1) % 4294967296),
+                  .i32Const (BitVec.ofInt 32 i32Lo), .localGet ((base + 2) % 4294967296), .i32Sub, .i32GeS, .select] : List AuditInstr)
+              else compileBinopCode base .i32 .add codeA codeB
+          | none => compileBinopCode base .i32 .add codeA codeB).length,
+        locals := locs',
+        stack := s0 ++ [wasmValOfTy .i32 (.scalar (evalBinop .i32 .add ba bb).1)] } := by
+  have hm1 : (base + 1) % 4294967296 = base + 1 := Nat.mod_eq_of_lt (by omega)
+  have hm2 : (base + 2) % 4294967296 = base + 2 := Nat.mod_eq_of_lt (by omega)
+  cases hiv : exprInterval scope vb b with
+  | none =>
+      simp only [hiv] at hbd ⊢
+      exact stepN_binopCode mod st pre post codeA codeB base .i32 .add ba bb s0
+        hpre hbalA hbalB rfl hckA hckB hblen hb32 hbd hpc hstack hrunA hrunB
+  | some iv =>
+      rcases iv with ⟨loB, hiB⟩
+      obtain ⟨bb', hvb_eq, hloB, hhiB⟩ := exprInterval_sound scope kind slices env mem vb htyp hvb' b loB hiB _ cb hiv heb
+      injection hvb_eq with hbb_eq; subst hbb_eq
+      simp only [hiv] at hbd ⊢
+      by_cases hpos : 0 ≤ loB
+      · simp only [hpos, ↓reduceIte] at hbd ⊢
+        have hsat := satAdd_i32_pos_rhs ba bb (by omega)
+        rw [show (evalBinop .i32 .add ba bb).1 = satAdd .i32 ba bb from rfl]
+        simp only [wasmValOfTy, ← hsat]
+        let tail : List AuditInstr :=
+          [.localSet ((base + 2) % 4294967296), .localTee ((base + 1) % 4294967296),
+           .localGet ((base + 2) % 4294967296), .i32Add,
+           .i32Const (BitVec.ofInt 32 i32Hi), .localGet ((base + 1) % 4294967296),
+           .i32Const (BitVec.ofInt 32 i32Hi), .localGet ((base + 2) % 4294967296), .i32Sub, .i32LeS, .select]
+        exact runAB_tail_helper mod st pre post codeA codeB tail base .i32
+          (.i32 (BitVec.ofNat 32 ba.toNat)) (.i32 (BitVec.ofNat 32 bb.toNat)) _ s0
+          hpre hbalA hbalB hbd hpc hstack hrunA hrunB
+          (fun stAB _ hbd' hpc' hl' hpr' hst' => by
+            let l1 := stAB.locals.set (base + 2) (.i32 (BitVec.ofNat 32 bb.toNat))
+            let l2 := l1.set (base + 1) (.i32 (BitVec.ofNat 32 ba.toNat))
+            have hfe : FlatExec tail stAB.locals
+                ((s0 ++ [.i32 (BitVec.ofNat 32 ba.toNat)]) ++ [.i32 (BitVec.ofNat 32 bb.toNat)]) l2
+                (s0 ++ [.i32 (if WVal.s32 (BitVec.ofNat 32 ba.toNat) ≤
+                    WVal.s32 (BitVec.ofInt 32 (2 ^ 31 - 1) - BitVec.ofNat 32 bb.toNat)
+                  then BitVec.ofNat 32 ba.toNat + BitVec.ofNat 32 bb.toNat
+                  else BitVec.ofInt 32 (2 ^ 31 - 1))]) := by
+              simp only [tail, hm1, hm2, i32Hi]
+              apply fe_localSet (by omega)
+              apply fe_localTee (by simp [l1]; omega)
+              apply fe_localGet (by rw [List.getElem?_set_ne (by omega)]; exact List.getElem?_set_self (by omega))
+              apply fe_i32Add; apply fe_i32Const
+              apply fe_localGet (List.getElem?_set_self (by simp [l1]; omega))
+              apply fe_i32Const
+              apply fe_localGet (by rw [List.getElem?_set_ne (by omega)]; exact List.getElem?_set_self (by omega))
+              apply fe_i32Sub; apply fe_i32LeS; apply fe_select_i32_prop; exact fe_nil
+            exact ⟨_, l2, by simp [l2, l1, hl'], fun j hj => by
+              simp [l2, l1, List.getElem?_set_ne (show base + 1 ≠ j by omega),
+                List.getElem?_set_ne (show base + 2 ≠ j by omega), hpr' j hj],
+              hfe mod _ _ stAB hbd' hpc' rfl (by simpa [List.append_assoc] using hst')⟩)
+      · simp only [hpos, ↓reduceIte] at hbd ⊢
+        by_cases hneg : i32Lo < loB ∧ hiB ≤ 0
+        · have hnegB : (decide (i32Lo < loB) && decide (hiB ≤ 0)) = true := by simp [hneg.1, hneg.2]
+          simp only [hnegB, ↓reduceIte] at hbd ⊢
+          have hsat := satAdd_i32_neg_rhs ba bb (by unfold i32Lo at hneg; omega) (by omega)
+          rw [show (evalBinop .i32 .add ba bb).1 = satAdd .i32 ba bb from rfl]
+          simp only [wasmValOfTy, ← hsat]
+          let tail : List AuditInstr :=
+            [.localSet ((base + 2) % 4294967296), .localTee ((base + 1) % 4294967296),
+             .localGet ((base + 2) % 4294967296), .i32Add,
+             .i32Const (BitVec.ofInt 32 i32Lo), .localGet ((base + 1) % 4294967296),
+             .i32Const (BitVec.ofInt 32 i32Lo), .localGet ((base + 2) % 4294967296), .i32Sub, .i32GeS, .select]
+          exact runAB_tail_helper mod st pre post codeA codeB tail base .i32
+            (.i32 (BitVec.ofNat 32 ba.toNat)) (.i32 (BitVec.ofNat 32 bb.toNat)) _ s0
+            hpre hbalA hbalB hbd hpc hstack hrunA hrunB
+            (fun stAB _ hbd' hpc' hl' hpr' hst' => by
+              let l1 := stAB.locals.set (base + 2) (.i32 (BitVec.ofNat 32 bb.toNat))
+              let l2 := l1.set (base + 1) (.i32 (BitVec.ofNat 32 ba.toNat))
+              have hfe : FlatExec tail stAB.locals
+                  ((s0 ++ [.i32 (BitVec.ofNat 32 ba.toNat)]) ++ [.i32 (BitVec.ofNat 32 bb.toNat)]) l2
+                  (s0 ++ [.i32 (if WVal.s32 (BitVec.ofNat 32 ba.toNat) ≥
+                      WVal.s32 (BitVec.ofInt 32 (-(2 ^ 31 : Int)) - BitVec.ofNat 32 bb.toNat)
+                    then BitVec.ofNat 32 ba.toNat + BitVec.ofNat 32 bb.toNat
+                    else BitVec.ofInt 32 (-(2 ^ 31 : Int)))]) := by
+                simp only [tail, hm1, hm2, i32Lo]
+                apply fe_localSet (by omega)
+                apply fe_localTee (by simp [l1]; omega)
+                apply fe_localGet (by rw [List.getElem?_set_ne (by omega)]; exact List.getElem?_set_self (by omega))
+                apply fe_i32Add; apply fe_i32Const
+                apply fe_localGet (List.getElem?_set_self (by simp [l1]; omega))
+                apply fe_i32Const
+                apply fe_localGet (by rw [List.getElem?_set_ne (by omega)]; exact List.getElem?_set_self (by omega))
+                apply fe_i32Sub; apply fe_i32GeS; apply fe_select_i32_prop; exact fe_nil
+              exact ⟨_, l2, by simp [l2, l1, hl'], fun j hj => by
+                simp [l2, l1, List.getElem?_set_ne (show base + 1 ≠ j by omega),
+                  List.getElem?_set_ne (show base + 2 ≠ j by omega), hpr' j hj],
+                hfe mod _ _ stAB hbd' hpc' rfl (by simpa [List.append_assoc] using hst')⟩)
+        · have hnegB : (decide (i32Lo < loB) && decide (hiB ≤ 0)) = false := by
+            by_cases ha1 : i32Lo < loB
+            · have ha2 : ¬(hiB ≤ 0) := fun h => hneg ⟨ha1, h⟩; simp [ha1, ha2]
+            · simp [ha1]
+          simp only [hnegB, Bool.false_eq_true, ↓reduceIte] at hbd ⊢
+          exact stepN_binopCode mod st pre post codeA codeB base .i32 .add ba bb s0
+            hpre hbalA hbalB rfl hckA hckB hblen hb32 hbd hpc hstack hrunA hrunB
+
+private theorem stepN_i32_sat_sub_interval (scope : Scope) (vb : VarBounds)
+    (kind : FnKind) (slices : List SliceRef) (env : Env) (mem : Mem)
+    (mod : AuditModule) (st : WState)
+    (pre post codeA codeB : List AuditInstr) (base : Nat)
+    (b : CoreExpr) (ba bb : BitVec 128) (cb : CovMask) (s0 : List WVal)
+    (hpre : PreOk pre) (hbalA : IsBalanced codeA) (hbalB : IsBalanced codeB)
+    (hckA : checkTy (.scalar ba) .i32 = true) (hckB : checkTy (.scalar bb) .i32 = true)
+    (htyp : EnvTyped scope env) (hvb' : BoundsHold scope env vb)
+    (heb : evalExpr kind slices env mem b = some (.scalar bb, cb))
+    (hblen : base + 10 ≤ st.locals.length) (hb32 : base + 10 < 4294967296)
+    (hbd : mod.funcBodies.getD st.func [] = pre ++ (match exprInterval scope vb b with
+      | some (loB, hiB) =>
+          if 0 ≤ loB then
+            codeA ++ codeB ++ ([.localSet ((base + 2) % 4294967296), .localTee ((base + 1) % 4294967296),
+              .localGet ((base + 2) % 4294967296), .i32Sub,
+              .i32Const (BitVec.ofInt 32 i32Lo), .localGet ((base + 1) % 4294967296),
+              .i32Const (BitVec.ofInt 32 i32Lo), .localGet ((base + 2) % 4294967296), .i32Add, .i32GeS, .select] : List AuditInstr)
+          else if i32Lo < loB && hiB ≤ 0 then
+            codeA ++ codeB ++ ([.localSet ((base + 2) % 4294967296), .localTee ((base + 1) % 4294967296),
+              .localGet ((base + 2) % 4294967296), .i32Sub,
+              .i32Const (BitVec.ofInt 32 i32Hi), .localGet ((base + 1) % 4294967296),
+              .i32Const (BitVec.ofInt 32 i32Hi), .localGet ((base + 2) % 4294967296), .i32Add, .i32LeS, .select] : List AuditInstr)
+          else compileBinopCode base .i32 .sub codeA codeB
+      | none => compileBinopCode base .i32 .sub codeA codeB) ++ post)
+    (hpc : st.pc = pre.length) (hstack : st.stack = s0)
+    (hrunA : ∀ (preA postA : List AuditInstr) (stA : WState),
+      PreOk preA → mod.funcBodies.getD stA.func [] = preA ++ codeA ++ postA →
+      stA.pc = preA.length → stA.locals = st.locals → stA.mem = st.mem → stA.stack = s0 →
+      ∃ kA lA, lA.length = st.locals.length ∧ (∀ j < base, lA[j]? = st.locals[j]?) ∧
+        stepN mod kA stA = some { stA with
+          pc := preA.length + codeA.length, locals := lA, stack := s0 ++ [wasmValOfTy .i32 (.scalar ba)] })
+    (hrunB : ∀ (preB postB : List AuditInstr) (stB : WState) (sB : List WVal),
+      PreOk preB → mod.funcBodies.getD stB.func [] = preB ++ codeB ++ postB →
+      stB.pc = preB.length → stB.locals.length = st.locals.length →
+      (∀ j < base, stB.locals[j]? = st.locals[j]?) → stB.mem = st.mem → stB.stack = sB →
+      ∃ kB lB, lB.length = st.locals.length ∧ (∀ j < base, lB[j]? = st.locals[j]?) ∧
+        stepN mod kB stB = some { stB with
+          pc := preB.length + codeB.length, locals := lB, stack := sB ++ [wasmValOfTy .i32 (.scalar bb)] }) :
+    ∃ k locs', locs'.length = st.locals.length ∧ (∀ j < base, locs'[j]? = st.locals[j]?) ∧
+      stepN mod k st = some { st with
+        pc := pre.length + (match exprInterval scope vb b with
+          | some (loB, hiB) =>
+              if 0 ≤ loB then
+                codeA ++ codeB ++ ([.localSet ((base + 2) % 4294967296), .localTee ((base + 1) % 4294967296),
+                  .localGet ((base + 2) % 4294967296), .i32Sub,
+                  .i32Const (BitVec.ofInt 32 i32Lo), .localGet ((base + 1) % 4294967296),
+                  .i32Const (BitVec.ofInt 32 i32Lo), .localGet ((base + 2) % 4294967296), .i32Add, .i32GeS, .select] : List AuditInstr)
+              else if i32Lo < loB && hiB ≤ 0 then
+                codeA ++ codeB ++ ([.localSet ((base + 2) % 4294967296), .localTee ((base + 1) % 4294967296),
+                  .localGet ((base + 2) % 4294967296), .i32Sub,
+                  .i32Const (BitVec.ofInt 32 i32Hi), .localGet ((base + 1) % 4294967296),
+                  .i32Const (BitVec.ofInt 32 i32Hi), .localGet ((base + 2) % 4294967296), .i32Add, .i32LeS, .select] : List AuditInstr)
+              else compileBinopCode base .i32 .sub codeA codeB
+          | none => compileBinopCode base .i32 .sub codeA codeB).length,
+        locals := locs',
+        stack := s0 ++ [wasmValOfTy .i32 (.scalar (evalBinop .i32 .sub ba bb).1)] } := by
+  have hm1 : (base + 1) % 4294967296 = base + 1 := Nat.mod_eq_of_lt (by omega)
+  have hm2 : (base + 2) % 4294967296 = base + 2 := Nat.mod_eq_of_lt (by omega)
+  cases hiv : exprInterval scope vb b with
+  | none =>
+      simp only [hiv] at hbd ⊢
+      exact stepN_binopCode mod st pre post codeA codeB base .i32 .sub ba bb s0
+        hpre hbalA hbalB rfl hckA hckB hblen hb32 hbd hpc hstack hrunA hrunB
+  | some iv =>
+      rcases iv with ⟨loB, hiB⟩
+      obtain ⟨bb', hvb_eq, hloB, hhiB⟩ := exprInterval_sound scope kind slices env mem vb htyp hvb' b loB hiB _ cb hiv heb
+      injection hvb_eq with hbb_eq; subst hbb_eq
+      simp only [hiv] at hbd ⊢
+      by_cases hpos : 0 ≤ loB
+      · simp only [hpos, ↓reduceIte] at hbd ⊢
+        have hsat := satSub_i32_pos_rhs ba bb (by omega)
+        rw [show (evalBinop .i32 .sub ba bb).1 = satSub .i32 ba bb from rfl]
+        simp only [wasmValOfTy, ← hsat]
+        let tail : List AuditInstr :=
+          [.localSet ((base + 2) % 4294967296), .localTee ((base + 1) % 4294967296),
+           .localGet ((base + 2) % 4294967296), .i32Sub,
+           .i32Const (BitVec.ofInt 32 i32Lo), .localGet ((base + 1) % 4294967296),
+           .i32Const (BitVec.ofInt 32 i32Lo), .localGet ((base + 2) % 4294967296), .i32Add, .i32GeS, .select]
+        exact runAB_tail_helper mod st pre post codeA codeB tail base .i32
+          (.i32 (BitVec.ofNat 32 ba.toNat)) (.i32 (BitVec.ofNat 32 bb.toNat)) _ s0
+          hpre hbalA hbalB hbd hpc hstack hrunA hrunB
+          (fun stAB _ hbd' hpc' hl' hpr' hst' => by
+            let l1 := stAB.locals.set (base + 2) (.i32 (BitVec.ofNat 32 bb.toNat))
+            let l2 := l1.set (base + 1) (.i32 (BitVec.ofNat 32 ba.toNat))
+            have hfe : FlatExec tail stAB.locals
+                ((s0 ++ [.i32 (BitVec.ofNat 32 ba.toNat)]) ++ [.i32 (BitVec.ofNat 32 bb.toNat)]) l2
+                (s0 ++ [.i32 (if WVal.s32 (BitVec.ofNat 32 ba.toNat) ≥
+                    WVal.s32 (BitVec.ofInt 32 (-(2 ^ 31 : Int)) + BitVec.ofNat 32 bb.toNat)
+                  then BitVec.ofNat 32 ba.toNat - BitVec.ofNat 32 bb.toNat
+                  else BitVec.ofInt 32 (-(2 ^ 31 : Int)))]) := by
+              simp only [tail, hm1, hm2, i32Lo]
+              apply fe_localSet (by omega)
+              apply fe_localTee (by simp [l1]; omega)
+              apply fe_localGet (by rw [List.getElem?_set_ne (by omega)]; exact List.getElem?_set_self (by omega))
+              apply fe_i32Sub; apply fe_i32Const
+              apply fe_localGet (List.getElem?_set_self (by simp [l1]; omega))
+              apply fe_i32Const
+              apply fe_localGet (by rw [List.getElem?_set_ne (by omega)]; exact List.getElem?_set_self (by omega))
+              apply fe_i32Add; apply fe_i32GeS; apply fe_select_i32_prop; exact fe_nil
+            exact ⟨_, l2, by simp [l2, l1, hl'], fun j hj => by
+              simp [l2, l1, List.getElem?_set_ne (show base + 1 ≠ j by omega),
+                List.getElem?_set_ne (show base + 2 ≠ j by omega), hpr' j hj],
+              hfe mod _ _ stAB hbd' hpc' rfl (by simpa [List.append_assoc] using hst')⟩)
+      · simp only [hpos, ↓reduceIte] at hbd ⊢
+        by_cases hneg : i32Lo < loB ∧ hiB ≤ 0
+        · have hnegB : (decide (i32Lo < loB) && decide (hiB ≤ 0)) = true := by simp [hneg.1, hneg.2]
+          simp only [hnegB, ↓reduceIte] at hbd ⊢
+          have hsat := satSub_i32_neg_rhs ba bb (by unfold i32Lo at hneg; omega) (by omega)
+          rw [show (evalBinop .i32 .sub ba bb).1 = satSub .i32 ba bb from rfl]
+          simp only [wasmValOfTy, ← hsat]
+          let tail : List AuditInstr :=
+            [.localSet ((base + 2) % 4294967296), .localTee ((base + 1) % 4294967296),
+             .localGet ((base + 2) % 4294967296), .i32Sub,
+             .i32Const (BitVec.ofInt 32 i32Hi), .localGet ((base + 1) % 4294967296),
+             .i32Const (BitVec.ofInt 32 i32Hi), .localGet ((base + 2) % 4294967296), .i32Add, .i32LeS, .select]
+          exact runAB_tail_helper mod st pre post codeA codeB tail base .i32
+            (.i32 (BitVec.ofNat 32 ba.toNat)) (.i32 (BitVec.ofNat 32 bb.toNat)) _ s0
+            hpre hbalA hbalB hbd hpc hstack hrunA hrunB
+            (fun stAB _ hbd' hpc' hl' hpr' hst' => by
+              let l1 := stAB.locals.set (base + 2) (.i32 (BitVec.ofNat 32 bb.toNat))
+              let l2 := l1.set (base + 1) (.i32 (BitVec.ofNat 32 ba.toNat))
+              have hfe : FlatExec tail stAB.locals
+                  ((s0 ++ [.i32 (BitVec.ofNat 32 ba.toNat)]) ++ [.i32 (BitVec.ofNat 32 bb.toNat)]) l2
+                  (s0 ++ [.i32 (if WVal.s32 (BitVec.ofNat 32 ba.toNat) ≤
+                      WVal.s32 (BitVec.ofInt 32 (2 ^ 31 - 1) + BitVec.ofNat 32 bb.toNat)
+                    then BitVec.ofNat 32 ba.toNat - BitVec.ofNat 32 bb.toNat
+                    else BitVec.ofInt 32 (2 ^ 31 - 1))]) := by
+                simp only [tail, hm1, hm2, i32Hi]
+                apply fe_localSet (by omega)
+                apply fe_localTee (by simp [l1]; omega)
+                apply fe_localGet (by rw [List.getElem?_set_ne (by omega)]; exact List.getElem?_set_self (by omega))
+                apply fe_i32Sub; apply fe_i32Const
+                apply fe_localGet (List.getElem?_set_self (by simp [l1]; omega))
+                apply fe_i32Const
+                apply fe_localGet (by rw [List.getElem?_set_ne (by omega)]; exact List.getElem?_set_self (by omega))
+                apply fe_i32Add; apply fe_i32LeS; apply fe_select_i32_prop; exact fe_nil
+              exact ⟨_, l2, by simp [l2, l1, hl'], fun j hj => by
+                simp [l2, l1, List.getElem?_set_ne (show base + 1 ≠ j by omega),
+                  List.getElem?_set_ne (show base + 2 ≠ j by omega), hpr' j hj],
+                hfe mod _ _ stAB hbd' hpc' rfl (by simpa [List.append_assoc] using hst')⟩)
+        · have hnegB : (decide (i32Lo < loB) && decide (hiB ≤ 0)) = false := by
+            by_cases ha1 : i32Lo < loB
+            · have ha2 : ¬(hiB ≤ 0) := fun h => hneg ⟨ha1, h⟩; simp [ha1, ha2]
+            · simp [ha1]
+          simp only [hnegB, Bool.false_eq_true, ↓reduceIte] at hbd ⊢
+          exact stepN_binopCode mod st pre post codeA codeB base .i32 .sub ba bb s0
+            hpre hbalA hbalB rfl hckA hckB hblen hb32 hbd hpc hstack hrunA hrunB
+
+private theorem stepN_narrow_cmp32
+    (kind : FnKind) (slices : List SliceRef) (env : Env) (mem : Mem)
+    (mod : AuditModule) (st : WState)
+    (pre post codeA codeB : List AuditInstr) (base : Nat) (ty : Ty) (op : BinOp)
+    (a b : CoreExpr) (ba bb : BitVec 128) (ca cb : CovMask) (s0 : List WVal)
+    (hpre : PreOk pre) (hbalA : IsBalanced codeA) (hbalB : IsBalanced codeB)
+    (hs : ty.isScalar = true) (hwlt : ty.scalarWidth < 32)
+    (hop3 : (op == .eq || op == .ne || op == .lt || op == .gt || op == .le || op == .ge) = true)
+    (hckA : checkTy (.scalar ba) ty = true) (hckB : checkTy (.scalar bb) ty = true)
+    (hea : evalExpr kind slices env mem a = some (.scalar ba, ca))
+    (heb : evalExpr kind slices env mem b = some (.scalar bb, cb))
+    (hbody : mod.funcBodies.getD st.func [] = pre ++ (
+      if op == .eq || op == .ne || !ty.isSigned then
+        codeA ++ codeB ++ [cmp32InstrOf op]
+      else
+        shiftNarrowCmpArg ty a codeA ++ shiftNarrowCmpArg ty b codeB ++ [cmp32InstrOf op]) ++ post)
+    (hpc : st.pc = pre.length) (hstack : st.stack = s0)
+    (hrunA : ∀ (preA postA : List AuditInstr) (stA : WState),
+      PreOk preA → mod.funcBodies.getD stA.func [] = preA ++ codeA ++ postA →
+      stA.pc = preA.length → stA.locals = st.locals → stA.mem = st.mem → stA.stack = s0 →
+      ∃ kA lA, lA.length = st.locals.length ∧ (∀ j < base, lA[j]? = st.locals[j]?) ∧
+        stepN mod kA stA = some { stA with
+          pc := preA.length + codeA.length, locals := lA, stack := s0 ++ [wasmValOfTy ty (.scalar ba)] })
+    (hrunB : ∀ (preB postB : List AuditInstr) (stB : WState) (sB : List WVal),
+      PreOk preB → mod.funcBodies.getD stB.func [] = preB ++ codeB ++ postB →
+      stB.pc = preB.length → stB.locals.length = st.locals.length →
+      (∀ j < base, stB.locals[j]? = st.locals[j]?) → stB.mem = st.mem → stB.stack = sB →
+      ∃ kB lB, lB.length = st.locals.length ∧ (∀ j < base, lB[j]? = st.locals[j]?) ∧
+        stepN mod kB stB = some { stB with
+          pc := preB.length + codeB.length, locals := lB, stack := sB ++ [wasmValOfTy ty (.scalar bb)] }) :
+    ∃ k locs', locs'.length = st.locals.length ∧ (∀ j < base, locs'[j]? = st.locals[j]?) ∧
+      stepN mod k st = some { st with
+        pc := pre.length + (if op == .eq || op == .ne || !ty.isSigned then
+          codeA ++ codeB ++ [cmp32InstrOf op]
+        else
+          shiftNarrowCmpArg ty a codeA ++ shiftNarrowCmpArg ty b codeB ++ [cmp32InstrOf op]).length,
+        locals := locs',
+        stack := s0 ++ [wasmValOfTy ty (.scalar (evalBinop ty op ba bb).1)] } := by
+  have hltA : ba.toNat < 2 ^ ty.scalarWidth := checkTy_scalar_lt hckA
+  have hltB : bb.toNat < 2 ^ ty.scalarWidth := checkTy_scalar_lt hckB
+  have hwv : ∀ x, wasmValOfTy ty (.scalar x) = .i32 (BitVec.ofNat 32 x.toNat) := fun x => by
+    cases ty <;> first | exact Bool.noConfusion hs | exact absurd hwlt (by decide) | rfl
+  have hltA32 : ba.toNat < 2 ^ 32 := Nat.lt_of_lt_of_le hltA (Nat.pow_le_pow_right (by decide) (by omega))
+  have hltB32 : bb.toNat < 2 ^ 32 := Nat.lt_of_lt_of_le hltB (Nat.pow_le_pow_right (by decide) (by omega))
+  have hbv_eq_iff : (BitVec.ofNat 32 ba.toNat = BitVec.ofNat 32 bb.toNat) ↔
+      (Val.toIntOf ty ba = Val.toIntOf ty bb) := by
+    have htoNat : (BitVec.ofNat 32 ba.toNat = BitVec.ofNat 32 bb.toNat) ↔ ba.toNat = bb.toNat := by
+      constructor
+      · intro heq; have h := congrArg BitVec.toNat heq
+        simpa [BitVec.toNat_ofNat, Nat.mod_eq_of_lt hltA32, Nat.mod_eq_of_lt hltB32] using h
+      · intro h; rw [h]
+    rw [htoNat]
+    have hmA : (Val.maskToWidth ty.scalarWidth ba).toNat = ba.toNat := by
+      unfold Val.maskToWidth; rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt hltA, Nat.mod_eq_of_lt ba.isLt]
+    have hmB : (Val.maskToWidth ty.scalarWidth bb).toNat = bb.toNat := by
+      unfold Val.maskToWidth; rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt hltB, Nat.mod_eq_of_lt bb.isLt]
+    cases ty <;> first
+      | exact Bool.noConfusion hs
+      | exact absurd hwlt (by decide)
+      | (unfold Val.toIntOf Val.toSigned Val.toUnsigned
+         simp only [Ty.scalarWidth] at hmA hmB hltA hltB
+         simp only [Ty.scalarWidth, Ty.isSigned, hmA, hmB,
+           show (8 : Nat) ≠ 0 by decide, show (16 : Nat) ≠ 0 by decide,
+           Bool.false_eq_true, ↓reduceIte] at hltA hltB ⊢
+         constructor
+         · intro h; rw [h]
+         · intro h; (try split at h) <;> (try split at h) <;> omega)
+  have runCmp32 : ∀ (cA cB : List AuditInstr) (vA vB : BitVec 32),
+      IsBalanced cA → IsBalanced cB →
+      mod.funcBodies.getD st.func [] = pre ++ (cA ++ cB ++ [cmp32InstrOf op]) ++ post →
+      (∀ (preA postA : List AuditInstr) (stA : WState),
+        PreOk preA → mod.funcBodies.getD stA.func [] = preA ++ cA ++ postA →
+        stA.pc = preA.length → stA.locals = st.locals → stA.mem = st.mem → stA.stack = s0 →
+        ∃ kA lA, lA.length = st.locals.length ∧ (∀ j < base, lA[j]? = st.locals[j]?) ∧
+          stepN mod kA stA = some { stA with pc := preA.length + cA.length, locals := lA, stack := s0 ++ [.i32 vA] }) →
+      (∀ (preB postB : List AuditInstr) (stB : WState) (sB : List WVal),
+        PreOk preB → mod.funcBodies.getD stB.func [] = preB ++ cB ++ postB →
+        stB.pc = preB.length → stB.locals.length = st.locals.length →
+        (∀ j < base, stB.locals[j]? = st.locals[j]?) → stB.mem = st.mem → stB.stack = sB →
+        ∃ kB lB, lB.length = st.locals.length ∧ (∀ j < base, lB[j]? = st.locals[j]?) ∧
+          stepN mod kB stB = some { stB with pc := preB.length + cB.length, locals := lB, stack := sB ++ [.i32 vB] }) →
+      (match op with
+       | .eq => (vA = vB) ↔ (Val.toIntOf ty ba = Val.toIntOf ty bb)
+       | .ne => (vA ≠ vB) ↔ (Val.toIntOf ty ba ≠ Val.toIntOf ty bb)
+       | .lt => (WVal.s32 vA < WVal.s32 vB) ↔ (Val.toIntOf ty ba < Val.toIntOf ty bb)
+       | .gt => (WVal.s32 vA > WVal.s32 vB) ↔ (Val.toIntOf ty ba > Val.toIntOf ty bb)
+       | .le => (WVal.s32 vA ≤ WVal.s32 vB) ↔ (Val.toIntOf ty ba ≤ Val.toIntOf ty bb)
+       | .ge => (WVal.s32 vA ≥ WVal.s32 vB) ↔ (Val.toIntOf ty ba ≥ Val.toIntOf ty bb)
+       | _ => False) →
+      ∃ k locs', locs'.length = st.locals.length ∧ (∀ j < base, locs'[j]? = st.locals[j]?) ∧
+        stepN mod k st = some { st with
+          pc := pre.length + (cA ++ cB ++ [cmp32InstrOf op]).length,
+          locals := locs',
+          stack := s0 ++ [wasmValOfTy ty (.scalar (evalBinop ty op ba bb).1)] } := by
+    intro cA cB vA vB hbcA hbcB hbdC hrA hrB hiff
+    have hres_bit : ∀ (P Q : Prop) [Decidable P] [Decidable Q], (P ↔ Q) →
+        WVal.i32 (if P then 1 else 0) = wasmValOfTy ty (.scalar (if Q then 1 else 0)) := by
+      intro P Q _ _ hpq
+      rw [hwv]; congr 1
+      by_cases hq : Q
+      · have hp : P := hpq.mpr hq; simp [hp, hq]
+      · have hp : ¬P := fun h => hq (hpq.mp h); simp [hp, hq]
+    cases op <;> try (simp at hop3; done)
+    · rw [show (evalBinop ty .eq ba bb).1 = (if Val.toIntOf ty ba = Val.toIntOf ty bb then 1 else 0) by simp [evalBinop]]
+      rw [← hres_bit (vA = vB) _ hiff]
+      exact runAB_tail_helper mod st pre post cA cB [.i32Eq] base ty (.i32 vA) (.i32 vB) _ s0
+        hpre hbcA hbcB hbdC hpc hstack hrA hrB
+        (fun stAB _ hbd' hpc' hl' hpr' hst' => ⟨1, stAB.locals, hl', hpr',
+          (fe_i32Eq fe_nil) mod _ _ stAB hbd' hpc' rfl (by simpa [List.append_assoc] using hst')⟩)
+    · rw [show (evalBinop ty .ne ba bb).1 = (if Val.toIntOf ty ba ≠ Val.toIntOf ty bb then 1 else 0) by simp [evalBinop]]
+      rw [← hres_bit (vA ≠ vB) _ hiff]
+      exact runAB_tail_helper mod st pre post cA cB [.i32Ne] base ty (.i32 vA) (.i32 vB) _ s0
+        hpre hbcA hbcB hbdC hpc hstack hrA hrB
+        (fun stAB _ hbd' hpc' hl' hpr' hst' => ⟨1, stAB.locals, hl', hpr',
+          (fe_i32Ne fe_nil) mod _ _ stAB hbd' hpc' rfl (by simpa [List.append_assoc] using hst')⟩)
+    · rw [show (evalBinop ty .lt ba bb).1 = (if Val.toIntOf ty ba < Val.toIntOf ty bb then 1 else 0) by simp [evalBinop]]
+      rw [← hres_bit (WVal.s32 vA < WVal.s32 vB) _ hiff]
+      exact runAB_tail_helper mod st pre post cA cB [.i32LtS] base ty (.i32 vA) (.i32 vB) _ s0
+        hpre hbcA hbcB hbdC hpc hstack hrA hrB
+        (fun stAB _ hbd' hpc' hl' hpr' hst' => ⟨1, stAB.locals, hl', hpr',
+          (fe_i32LtS fe_nil) mod _ _ stAB hbd' hpc' rfl (by simpa [List.append_assoc] using hst')⟩)
+    · rw [show (evalBinop ty .gt ba bb).1 = (if Val.toIntOf ty ba > Val.toIntOf ty bb then 1 else 0) by simp [evalBinop]]
+      rw [← hres_bit (WVal.s32 vA > WVal.s32 vB) _ hiff]
+      exact runAB_tail_helper mod st pre post cA cB [.i32GtS] base ty (.i32 vA) (.i32 vB) _ s0
+        hpre hbcA hbcB hbdC hpc hstack hrA hrB
+        (fun stAB _ hbd' hpc' hl' hpr' hst' => ⟨1, stAB.locals, hl', hpr',
+          (fe_i32GtS fe_nil) mod _ _ stAB hbd' hpc' rfl (by simpa [List.append_assoc] using hst')⟩)
+    · rw [show (evalBinop ty .le ba bb).1 = (if Val.toIntOf ty ba ≤ Val.toIntOf ty bb then 1 else 0) by simp [evalBinop]]
+      rw [← hres_bit (WVal.s32 vA ≤ WVal.s32 vB) _ hiff]
+      exact runAB_tail_helper mod st pre post cA cB [.i32LeS] base ty (.i32 vA) (.i32 vB) _ s0
+        hpre hbcA hbcB hbdC hpc hstack hrA hrB
+        (fun stAB _ hbd' hpc' hl' hpr' hst' => ⟨1, stAB.locals, hl', hpr',
+          (fe_i32LeS fe_nil) mod _ _ stAB hbd' hpc' rfl (by simpa [List.append_assoc] using hst')⟩)
+    · rw [show (evalBinop ty .ge ba bb).1 = (if Val.toIntOf ty ba ≥ Val.toIntOf ty bb then 1 else 0) by simp [evalBinop]]
+      rw [← hres_bit (WVal.s32 vA ≥ WVal.s32 vB) _ hiff]
+      exact runAB_tail_helper mod st pre post cA cB [.i32GeS] base ty (.i32 vA) (.i32 vB) _ s0
+        hpre hbcA hbcB hbdC hpc hstack hrA hrB
+        (fun stAB _ hbd' hpc' hl' hpr' hst' => ⟨1, stAB.locals, hl', hpr',
+          (fe_i32GeS fe_nil) mod _ _ stAB hbd' hpc' rfl (by simpa [List.append_assoc] using hst')⟩)
+  by_cases hraw : (op == .eq || op == .ne || !ty.isSigned) = true
+  · simp only [hraw, ↓reduceIte] at hbody ⊢
+    exact runCmp32 codeA codeB (BitVec.ofNat 32 ba.toNat) (BitVec.ofNat 32 bb.toNat)
+      hbalA hbalB hbody
+      (fun pA poA stA hpA hbA hpcA hlA hmA hsA => by simpa [hwv] using hrunA pA poA stA hpA hbA hpcA hlA hmA hsA)
+      (fun pB poB stB sB hpB hbB hpcB hlB hprB hmB hsB => by simpa [hwv] using hrunB pB poB stB sB hpB hbB hpcB hlB hprB hmB hsB)
+      (by
+        cases op <;> try (simp at hop3; done)
+        · exact hbv_eq_iff
+        · exact not_congr hbv_eq_iff
+        all_goals
+          have huns : ty.isSigned = false := by simp at hraw; exact hraw
+          rw [s32_narrow_unsigned ty ba hs hwlt huns hltA,
+            s32_narrow_unsigned ty bb hs hwlt huns hltB])
+  · have hrawF : (op == .eq || op == .ne || !ty.isSigned) = false := Bool.eq_false_iff.mpr hraw
+    have hsig : ty.isSigned = true := by cases hsg : ty.isSigned <;> simp_all
+    simp only [hrawF, Bool.false_eq_true, ↓reduceIte] at hbody ⊢
+    have hsh_mod : (BitVec.ofNat 32 (32 - ty.scalarWidth)).toNat % 32 = 32 - ty.scalarWidth := by
+      cases ty <;> first | exact Bool.noConfusion hs | exact absurd hwlt (by decide) | decide
+    have hbalShift : ∀ (e : CoreExpr) (c : List AuditInstr), IsBalanced c → IsBalanced (shiftNarrowCmpArg ty e c) := by
+      intro e c hbc
+      have hsh2 : IsBalanced ([AuditInstr.i32Const (BitVec.ofNat 32 (32 - ty.scalarWidth)), AuditInstr.i32Shl] : List AuditInstr) :=
+        IsBalanced.append (.flat (AuditInstr.i32Const (BitVec.ofNat 32 (32 - ty.scalarWidth))) trivial) (.flat AuditInstr.i32Shl trivial)
+      unfold shiftNarrowCmpArg
+      cases e with
+      | lit _ _ =>
+          dsimp only
+          split
+          · exact .flat _ trivial
+          · exact IsBalanced.append hbc hsh2
+      | _ => exact IsBalanced.append hbc hsh2
+    have runShift : ∀ (e : CoreExpr) (c : List AuditInstr) (bx : BitVec 128) (cx : CovMask),
+        evalExpr kind slices env mem e = some (.scalar bx, cx) →
+        ∀ (preX postX : List AuditInstr) (stX : WState) (sX : List WVal),
+          PreOk preX →
+          mod.funcBodies.getD stX.func [] = preX ++ shiftNarrowCmpArg ty e c ++ postX →
+          stX.pc = preX.length → stX.locals.length = st.locals.length →
+          (∀ j < base, stX.locals[j]? = st.locals[j]?) → stX.mem = st.mem → stX.stack = sX →
+          (mod.funcBodies.getD stX.func [] =
+              preX ++ c ++ ([.i32Const (BitVec.ofNat 32 (32 - ty.scalarWidth)), .i32Shl] ++ postX) →
+            ∃ k0 l0, l0.length = st.locals.length ∧ (∀ j < base, l0[j]? = st.locals[j]?) ∧
+              stepN mod k0 stX = some { stX with pc := preX.length + c.length, locals := l0, stack := sX ++ [.i32 (BitVec.ofNat 32 bx.toNat)] }) →
+          ∃ kX lX, lX.length = st.locals.length ∧ (∀ j < base, lX[j]? = st.locals[j]?) ∧
+            stepN mod kX stX = some { stX with
+              pc := preX.length + (shiftNarrowCmpArg ty e c).length,
+              locals := lX,
+              stack := sX ++ [.i32 (BitVec.ofNat 32 bx.toNat <<< (32 - ty.scalarWidth))] } := by
+      intro e c bx cx hevX preX postX stX sX hpreX hbdX hpcX hlX hprX hmX hsX hrX
+      have hfallback :
+          mod.funcBodies.getD stX.func [] = preX ++ (c ++ ([AuditInstr.i32Const (BitVec.ofNat 32 (32 - ty.scalarWidth)), AuditInstr.i32Shl] : List AuditInstr)) ++ postX →
+          ∃ kX lX, lX.length = st.locals.length ∧ (∀ j < base, lX[j]? = st.locals[j]?) ∧
+            stepN mod kX stX = some { stX with
+              pc := preX.length + (c ++ ([AuditInstr.i32Const (BitVec.ofNat 32 (32 - ty.scalarWidth)), AuditInstr.i32Shl] : List AuditInstr)).length,
+              locals := lX,
+              stack := sX ++ [.i32 (BitVec.ofNat 32 bx.toNat <<< (32 - ty.scalarWidth))] } := by
+        intro hbdF
+        obtain ⟨k0, l0, hl0_len, hl0_pres, hs0⟩ := hrX (by simpa [List.append_assoc] using hbdF)
+        let st0 : WState := { stX with pc := preX.length + c.length, locals := l0, stack := sX ++ [.i32 (BitVec.ofNat 32 bx.toNat)] }
+        have hfe := (fe_i32Const (fe_i32Shl fe_nil)) mod (preX ++ c) postX st0
+          (by change mod.funcBodies.getD stX.func [] = _; simpa [List.append_assoc] using hbdF)
+          (by simp [st0]) rfl rfl
+        rw [hsh_mod] at hfe
+        refine ⟨k0 + 2, l0, hl0_len, hl0_pres, ?_⟩
+        have hpc_e : (preX ++ c).length + 2 = preX.length + (c ++ [AuditInstr.i32Const (BitVec.ofNat 32 (32 - ty.scalarWidth)), AuditInstr.i32Shl]).length := by
+          simp [List.length_append]; omega
+        rw [← hpc_e]; exact stepN_trans hs0 hfe
+      unfold shiftNarrowCmpArg at hbdX ⊢
+      cases e with
+      | lit ty' v =>
+          dsimp only at hbdX ⊢
+          by_cases hty' : (ty' == ty) = true
+          · simp only [hty', ↓reduceIte] at hbdX ⊢
+            rcases beq_iff_eq.mp hty' with rfl
+            have hw0 : ty'.scalarWidth ≠ 0 := by cases ty' <;> first | exact Bool.noConfusion hs | decide
+            simp only [evalExpr, Val.ofTy, hw0, ↓reduceIte, Option.map_some,
+              Option.some.injEq, Prod.mk.injEq, Val.scalar.injEq] at hevX
+            have hbx_eq : bx = Val.maskToWidth ty'.scalarWidth v := hevX.1.symm
+            subst hbx_eq
+            exact ⟨1, stX.locals, hlX, hprX, (fe_i32Const fe_nil) mod preX postX stX hbdX hpcX rfl hsX⟩
+          · simp only [hty', Bool.false_eq_true, ↓reduceIte] at hbdX ⊢
+            exact hfallback hbdX
+      | _ => exact hfallback hbdX
+    have hscA := s32_shl_narrow_signed ty ba hs hwlt hsig hltA
+    have hscB := s32_shl_narrow_signed ty bb hs hwlt hsig hltB
+    have hscale_lt : ∀ (x y : Int),
+        ((2 ^ (32 - ty.scalarWidth) : Int) * x < (2 ^ (32 - ty.scalarWidth) : Int) * y) ↔ x < y := by
+      intro x y
+      cases ty <;> first | exact Bool.noConfusion hs | exact Bool.noConfusion hsig | exact absurd hwlt (by decide) |
+        (simp only [Ty.scalarWidth]; omega)
+    have hscale_le : ∀ (x y : Int),
+        ((2 ^ (32 - ty.scalarWidth) : Int) * x ≤ (2 ^ (32 - ty.scalarWidth) : Int) * y) ↔ x ≤ y := by
+      intro x y
+      cases ty <;> first | exact Bool.noConfusion hs | exact Bool.noConfusion hsig | exact absurd hwlt (by decide) |
+        (simp only [Ty.scalarWidth]; omega)
+    exact runCmp32 (shiftNarrowCmpArg ty a codeA) (shiftNarrowCmpArg ty b codeB)
+      (BitVec.ofNat 32 ba.toNat <<< (32 - ty.scalarWidth))
+      (BitVec.ofNat 32 bb.toNat <<< (32 - ty.scalarWidth))
+      (hbalShift a codeA hbalA) (hbalShift b codeB hbalB) hbody
+      (fun pA poA stA hpA hbA hpcA hlA hmA hsA =>
+        runShift a codeA ba ca hea pA poA stA s0 hpA hbA hpcA (by rw [hlA]) (fun _ _ => by rw [hlA]) hmA hsA
+          (fun hbd0 => by simpa [hwv] using hrunA pA _ stA hpA hbd0 hpcA hlA hmA hsA))
+      (fun pB poB stB sB hpB hbB hpcB hlB hprB hmB hsB =>
+        runShift b codeB bb cb heb pB poB stB sB hpB hbB hpcB hlB hprB hmB hsB
+          (fun hbd0 => by simpa [hwv] using hrunB pB _ stB sB hpB hbd0 hpcB hlB hprB hmB hsB))
+      (by
+        cases op <;> try (simp at hop3; done)
+        · simp at hrawF
+        · simp at hrawF
+        · rw [hscA, hscB]; exact hscale_lt _ _
+        · rw [hscA, hscB]; exact hscale_lt _ _
+        · rw [hscA, hscB]; exact hscale_le _ _
+        · rw [hscA, hscB]; exact hscale_le _ _)
+
+/-- Certified `stepN` proof for `compileBinopOpt`, covering:
+    1. Overflow-free `i32` `.add`/`.sub`/`.mul` → single native opcode.
+    2. One-sided `i32` `.add`/`.sub` (literal or proved half-line interval RHS).
+    3. Narrow scalar comparisons (`w < 32`) → 32-bit comparisons.
+    4. Exact fallback to `stepN_binopCode` otherwise. -/
+theorem stepN_binopOpt (optI32 : Bool) (scope : Scope) (vb : VarBounds)
+    (kind : FnKind) (slices : List SliceRef) (env : Env) (mem : Mem)
+    (mod : AuditModule) (st : WState)
+    (pre post codeA codeB : List AuditInstr) (base : Nat) (ty : Ty) (op : BinOp)
+    (a b : CoreExpr) (ba bb : BitVec 128) (ca cb : CovMask) (s0 : List WVal)
+    (hpre : PreOk pre) (hbalA : IsBalanced codeA) (hbalB : IsBalanced codeB)
+    (hok : (ty.isScalar || (ty == .v128 && (op == .band || op == .bor || op == .bxor))) = true)
+    (hckA : checkTy (.scalar ba) ty = true) (hckB : checkTy (.scalar bb) ty = true)
+    (htyp : EnvTyped scope env) (hvb : optI32 = true → BoundsHold scope env vb)
+    (hea : evalExpr kind slices env mem a = some (.scalar ba, ca))
+    (heb : evalExpr kind slices env mem b = some (.scalar bb, cb))
+    (hblen : base + 10 ≤ st.locals.length) (hb32 : base + 10 < 4294967296)
+    (hbody : mod.funcBodies.getD st.func [] = pre ++ compileBinopOpt optI32 scope vb base ty op a b codeA codeB ++ post)
+    (hpc : st.pc = pre.length) (hstack : st.stack = s0)
+    (hrunA : ∀ (preA postA : List AuditInstr) (stA : WState),
+      PreOk preA → mod.funcBodies.getD stA.func [] = preA ++ codeA ++ postA →
+      stA.pc = preA.length → stA.locals = st.locals → stA.mem = st.mem → stA.stack = s0 →
+      ∃ kA lA, lA.length = st.locals.length ∧ (∀ j < base, lA[j]? = st.locals[j]?) ∧
+        stepN mod kA stA = some { stA with
+          pc := preA.length + codeA.length, locals := lA, stack := s0 ++ [wasmValOfTy ty (.scalar ba)] })
+    (hrunB : ∀ (preB postB : List AuditInstr) (stB : WState) (sB : List WVal),
+      PreOk preB → mod.funcBodies.getD stB.func [] = preB ++ codeB ++ postB →
+      stB.pc = preB.length → stB.locals.length = st.locals.length →
+      (∀ j < base, stB.locals[j]? = st.locals[j]?) → stB.mem = st.mem → stB.stack = sB →
+      ∃ kB lB, lB.length = st.locals.length ∧ (∀ j < base, lB[j]? = st.locals[j]?) ∧
+        stepN mod kB stB = some { stB with
+          pc := preB.length + codeB.length, locals := lB, stack := sB ++ [wasmValOfTy ty (.scalar bb)] }) :
+    ∃ k locs', locs'.length = st.locals.length ∧ (∀ j < base, locs'[j]? = st.locals[j]?) ∧
+      stepN mod k st = some { st with
+        pc := pre.length + (compileBinopOpt optI32 scope vb base ty op a b codeA codeB).length,
+        locals := locs',
+        stack := s0 ++ [wasmValOfTy ty (.scalar (evalBinop ty op ba bb).1)] } := by
+  have hm1 : (base + 1) % 4294967296 = base + 1 := Nat.mod_eq_of_lt (by omega)
+  cases optI32 with
+  | false =>
+      unfold compileBinopOpt at hbody ⊢
+      simp only [Bool.not_false, ↓reduceIte] at hbody ⊢
+      exact stepN_binopCode mod st pre post codeA codeB base ty op ba bb s0
+        hpre hbalA hbalB hok hckA hckB hblen hb32 hbody hpc hstack hrunA hrunB
+  | true =>
+      have hvb' : BoundsHold scope env vb := hvb rfl
+      by_cases h1 : (ty == .i32 && binopFitsI32 scope vb op a b) = true
+      · have hc := h1
+        simp only [Bool.and_eq_true, beq_iff_eq] at hc
+        obtain ⟨rfl, hfit⟩ := hc
+        have hsound := binopFitsI32_sound scope kind slices env mem vb op a b ba bb ca cb
+          htyp hvb' hfit hea heb
+        unfold compileBinopOpt at hbody ⊢
+        simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, h1] at hbody ⊢
+        cases op with
+        | add =>
+            have hres : WVal.i32 (BitVec.ofNat 32 ba.toNat + BitVec.ofNat 32 bb.toNat) =
+                wasmValOfTy .i32 (.scalar (evalBinop .i32 .add ba bb).1) := by
+              simp only [evalBinop, wasmValOfTy]
+              exact congrArg WVal.i32 (bv32_add_eq_satAdd_i32 ba bb hsound.1 hsound.2)
+            rw [← hres]
+            exact runAB_tail_helper mod st pre post codeA codeB [.i32Add] base .i32
+              (.i32 (BitVec.ofNat 32 ba.toNat)) (.i32 (BitVec.ofNat 32 bb.toNat)) _ s0
+              hpre hbalA hbalB hbody hpc hstack hrunA hrunB
+              (fun stAB _ hbd hpc' hl' hpr' hst' => ⟨1, stAB.locals, hl', hpr',
+                (fe_i32Add fe_nil) mod _ _ stAB hbd hpc' rfl (by simpa [List.append_assoc] using hst')⟩)
+        | sub =>
+            have hres : WVal.i32 (BitVec.ofNat 32 ba.toNat - BitVec.ofNat 32 bb.toNat) =
+                wasmValOfTy .i32 (.scalar (evalBinop .i32 .sub ba bb).1) := by
+              simp only [evalBinop, wasmValOfTy]
+              exact congrArg WVal.i32 (bv32_sub_eq_satSub_i32 ba bb hsound.1 hsound.2)
+            rw [← hres]
+            exact runAB_tail_helper mod st pre post codeA codeB [.i32Sub] base .i32
+              (.i32 (BitVec.ofNat 32 ba.toNat)) (.i32 (BitVec.ofNat 32 bb.toNat)) _ s0
+              hpre hbalA hbalB hbody hpc hstack hrunA hrunB
+              (fun stAB _ hbd hpc' hl' hpr' hst' => ⟨1, stAB.locals, hl', hpr',
+                (fe_i32Sub fe_nil) mod _ _ stAB hbd hpc' rfl (by simpa [List.append_assoc] using hst')⟩)
+        | mul =>
+            have hres : WVal.i32 (BitVec.ofNat 32 ba.toNat * BitVec.ofNat 32 bb.toNat) =
+                wasmValOfTy .i32 (.scalar (evalBinop .i32 .mul ba bb).1) := by
+              simp only [evalBinop, wasmValOfTy]
+              exact congrArg WVal.i32 (bv32_mul_eq_fixMul_i32 ba bb hsound.1 hsound.2)
+            rw [← hres]
+            exact runAB_tail_helper mod st pre post codeA codeB [.i32Mul] base .i32
+              (.i32 (BitVec.ofNat 32 ba.toNat)) (.i32 (BitVec.ofNat 32 bb.toNat)) _ s0
+              hpre hbalA hbalB hbody hpc hstack hrunA hrunB
+              (fun stAB _ hbd hpc' hl' hpr' hst' => ⟨1, stAB.locals, hl', hpr',
+                (fe_i32Mul fe_nil) mod _ _ stAB hbd hpc' rfl (by simpa [List.append_assoc] using hst')⟩)
+        | _ => exact False.elim hsound
+      · have h1f : (ty == .i32 && binopFitsI32 scope vb op a b) = false := Bool.eq_false_iff.mpr h1
+        by_cases h2 : (ty == .i32 && (op == .add || op == .sub)) = true
+        · have hc2 := h2
+          simp only [Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq] at hc2
+          obtain ⟨rfl, hop2⟩ := hc2
+          unfold compileBinopOpt at hbody ⊢
+          simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, h1f, h2] at hbody ⊢
+          have runLitTail : ∀ (tail : List AuditInstr) (res32 : BitVec 32),
+              mod.funcBodies.getD st.func [] = pre ++ (codeA ++ tail) ++ post →
+              WVal.i32 res32 = wasmValOfTy .i32 (.scalar (evalBinop .i32 op ba bb).1) →
+              (∀ (l : List WVal), l.length = st.locals.length →
+                ∃ l', l'.length = st.locals.length ∧ (∀ j < base, l'[j]? = l[j]?) ∧
+                  FlatExec tail l (s0 ++ [.i32 (BitVec.ofNat 32 ba.toNat)]) l' (s0 ++ [.i32 res32])) →
+              ∃ k locs', locs'.length = st.locals.length ∧ (∀ j < base, locs'[j]? = st.locals[j]?) ∧
+                stepN mod k st = some { st with
+                  pc := pre.length + (codeA ++ tail).length,
+                  locals := locs',
+                  stack := s0 ++ [wasmValOfTy .i32 (.scalar (evalBinop .i32 op ba bb).1)] } := by
+            intro tail res32 hbd hres hfe
+            obtain ⟨kA, lA, hlA_len, hlA_pres, hsA⟩ := hrunA pre (tail ++ post) st hpre
+              (by simpa [List.append_assoc] using hbd) hpc rfl rfl hstack
+            let stA : WState := { st with
+              pc := pre.length + codeA.length, locals := lA,
+              stack := s0 ++ [.i32 (BitVec.ofNat 32 ba.toNat)] }
+            obtain ⟨lT, hlT_len, hlT_pres, hfeT⟩ := hfe lA hlA_len
+            have hsT := hfeT mod (pre ++ codeA) post stA
+              (by change mod.funcBodies.getD st.func [] = _; simpa [List.append_assoc] using hbd)
+              (by simp [stA]) rfl rfl
+            have htot := stepN_trans hsA hsT
+            refine ⟨kA + tail.length, lT, hlT_len, fun j hj => (hlT_pres j hj).trans (hlA_pres j hj), ?_⟩
+            have hpc_e : (pre ++ codeA).length + tail.length = pre.length + (codeA ++ tail).length := by
+              simp [List.length_append]; omega
+            rw [← hres, ← hpc_e]; exact htot
+          rcases hop2 with rfl | rfl
+          · cases b with
+            | lit tyB cv =>
+                cases tyB with
+                | i32 =>
+                    have hbb_eq := evalExpr_lit_i32_val kind slices env mem cv bb cb heb
+                    subst hbb_eq
+                    dsimp only at hbody ⊢
+                    have hbvB : BitVec.ofNat 32 (Val.maskToWidth 32 cv).toNat =
+                        BitVec.ofInt 32 (Val.toIntOf .i32 (Val.maskToWidth 32 cv)) :=
+                      bv32_ofNat_eq_ofInt_i32 _
+                    by_cases hc0 : (Val.toIntOf .i32 (Val.maskToWidth 32 cv) == 0) = true
+                    · simp only [hc0, ↓reduceIte] at hbody ⊢
+                      have hsat := satAdd_i32_zero_rhs ba (Val.maskToWidth 32 cv) (beq_iff_eq.mp hc0)
+                      obtain ⟨kA, lA, hlA_len, hlA_pres, hsA⟩ := hrunA pre post st hpre hbody hpc rfl rfl hstack
+                      exact ⟨kA, lA, hlA_len, hlA_pres, by simpa [evalBinop, wasmValOfTy, ← hsat] using hsA⟩
+                    · simp only [hc0, Bool.false_eq_true, ↓reduceIte] at hbody ⊢
+                      by_cases hcp : 0 < Val.toIntOf .i32 (Val.maskToWidth 32 cv)
+                      · simp only [hcp, ↓reduceIte] at hbody ⊢
+                        have hsat := satAdd_i32_pos_rhs ba (Val.maskToWidth 32 cv) (by omega)
+                        dsimp only at hsat
+                        have hsub_c : BitVec.ofInt 32 (2 ^ 31 - 1) - BitVec.ofInt 32 (Val.toIntOf .i32 (Val.maskToWidth 32 cv)) =
+                            BitVec.ofInt 32 (i32Hi - Val.toIntOf .i32 (Val.maskToWidth 32 cv)) := by
+                          unfold i32Hi; rw [BitVec.sub_eq_add_neg, ← BitVec.ofInt_neg, ← BitVec.ofInt_add]; rfl
+                        rw [hbvB, hsub_c] at hsat
+                        exact runLitTail _ _ hbody (by simp only [evalBinop, wasmValOfTy, ← hsat]; rfl) (fun l hl => by
+                          let l1 := l.set (base + 1) (.i32 (BitVec.ofNat 32 ba.toNat))
+                          refine ⟨l1, by simp [l1, hl], fun j hj => List.getElem?_set_ne (by omega), ?_⟩
+                          simp only [hm1, i32Hi]
+                          apply fe_localTee (by omega); apply fe_i32Const; apply fe_i32Add
+                          apply fe_i32Const; apply fe_localGet (List.getElem?_set_self (by omega))
+                          apply fe_i32Const; apply fe_i32LeS; apply fe_select_i32_prop; exact fe_nil)
+                      · simp only [hcp, ↓reduceIte] at hbody ⊢
+                        by_cases hcn : i32Lo < Val.toIntOf .i32 (Val.maskToWidth 32 cv)
+                        · simp only [hcn, ↓reduceIte] at hbody ⊢
+                          have hsat := satAdd_i32_neg_rhs ba (Val.maskToWidth 32 cv) (by unfold i32Lo at hcn; omega) (by omega)
+                          dsimp only at hsat
+                          have hsub_c : BitVec.ofInt 32 (-(2 ^ 31 : Int)) - BitVec.ofInt 32 (Val.toIntOf .i32 (Val.maskToWidth 32 cv)) =
+                              BitVec.ofInt 32 (i32Lo - Val.toIntOf .i32 (Val.maskToWidth 32 cv)) := by
+                            unfold i32Lo; rw [BitVec.sub_eq_add_neg, ← BitVec.ofInt_neg, ← BitVec.ofInt_add]; rfl
+                          rw [hbvB, hsub_c] at hsat
+                          exact runLitTail _ _ hbody (by simp only [evalBinop, wasmValOfTy, ← hsat]; rfl) (fun l hl => by
+                            let l1 := l.set (base + 1) (.i32 (BitVec.ofNat 32 ba.toNat))
+                            refine ⟨l1, by simp [l1, hl], fun j hj => List.getElem?_set_ne (by omega), ?_⟩
+                            simp only [hm1, i32Lo]
+                            apply fe_localTee (by omega); apply fe_i32Const; apply fe_i32Add
+                            apply fe_i32Const; apply fe_localGet (List.getElem?_set_self (by omega))
+                            apply fe_i32Const; apply fe_i32GeS; apply fe_select_i32_prop; exact fe_nil)
+                        · simp only [hcn, ↓reduceIte] at hbody ⊢
+                          exact stepN_binopCode mod st pre post codeA codeB base .i32 .add ba _ s0
+                            hpre hbalA hbalB hok hckA hckB hblen hb32 hbody hpc hstack hrunA hrunB
+                | _ =>
+                    dsimp only at hbody ⊢
+                    exact stepN_i32_sat_add_interval scope vb kind slices env mem mod st pre post codeA codeB base _ ba bb cb s0
+                      hpre hbalA hbalB hckA hckB htyp hvb' heb hblen hb32 hbody hpc hstack hrunA hrunB
+            | _ =>
+                dsimp only at hbody ⊢
+                exact stepN_i32_sat_add_interval scope vb kind slices env mem mod st pre post codeA codeB base _ ba bb cb s0
+                  hpre hbalA hbalB hckA hckB htyp hvb' heb hblen hb32 hbody hpc hstack hrunA hrunB
+          · cases b with
+            | lit tyB cv =>
+                cases tyB with
+                | i32 =>
+                    have hbb_eq := evalExpr_lit_i32_val kind slices env mem cv bb cb heb
+                    subst hbb_eq
+                    dsimp only at hbody ⊢
+                    have hbvB : BitVec.ofNat 32 (Val.maskToWidth 32 cv).toNat =
+                        BitVec.ofInt 32 (Val.toIntOf .i32 (Val.maskToWidth 32 cv)) :=
+                      bv32_ofNat_eq_ofInt_i32 _
+                    by_cases hc0 : (Val.toIntOf .i32 (Val.maskToWidth 32 cv) == 0) = true
+                    · simp only [hc0, ↓reduceIte] at hbody ⊢
+                      have hsat := satSub_i32_zero_rhs ba (Val.maskToWidth 32 cv) (beq_iff_eq.mp hc0)
+                      obtain ⟨kA, lA, hlA_len, hlA_pres, hsA⟩ := hrunA pre post st hpre hbody hpc rfl rfl hstack
+                      exact ⟨kA, lA, hlA_len, hlA_pres, by simpa [evalBinop, wasmValOfTy, ← hsat] using hsA⟩
+                    · simp only [hc0, Bool.false_eq_true, ↓reduceIte] at hbody ⊢
+                      by_cases hcp : 0 < Val.toIntOf .i32 (Val.maskToWidth 32 cv)
+                      · simp only [hcp, ↓reduceIte] at hbody ⊢
+                        have hsat := satSub_i32_pos_rhs ba (Val.maskToWidth 32 cv) (by omega)
+                        dsimp only at hsat
+                        have hadd_c : BitVec.ofInt 32 (-(2 ^ 31 : Int)) + BitVec.ofInt 32 (Val.toIntOf .i32 (Val.maskToWidth 32 cv)) =
+                            BitVec.ofInt 32 (i32Lo + Val.toIntOf .i32 (Val.maskToWidth 32 cv)) := by
+                          unfold i32Lo; exact (BitVec.ofInt_add _ _).symm
+                        rw [hbvB, hadd_c] at hsat
+                        exact runLitTail _ _ hbody (by simp only [evalBinop, wasmValOfTy, ← hsat]; rfl) (fun l hl => by
+                          let l1 := l.set (base + 1) (.i32 (BitVec.ofNat 32 ba.toNat))
+                          refine ⟨l1, by simp [l1, hl], fun j hj => List.getElem?_set_ne (by omega), ?_⟩
+                          simp only [hm1, i32Lo]
+                          apply fe_localTee (by omega); apply fe_i32Const; apply fe_i32Sub
+                          apply fe_i32Const; apply fe_localGet (List.getElem?_set_self (by omega))
+                          apply fe_i32Const; apply fe_i32GeS; apply fe_select_i32_prop; exact fe_nil)
+                      · simp only [hcp, ↓reduceIte] at hbody ⊢
+                        by_cases hcn : i32Lo < Val.toIntOf .i32 (Val.maskToWidth 32 cv)
+                        · simp only [hcn, ↓reduceIte] at hbody ⊢
+                          have hsat := satSub_i32_neg_rhs ba (Val.maskToWidth 32 cv) (by unfold i32Lo at hcn; omega) (by omega)
+                          dsimp only at hsat
+                          have hadd_c : BitVec.ofInt 32 (2 ^ 31 - 1) + BitVec.ofInt 32 (Val.toIntOf .i32 (Val.maskToWidth 32 cv)) =
+                              BitVec.ofInt 32 (i32Hi + Val.toIntOf .i32 (Val.maskToWidth 32 cv)) := by
+                            unfold i32Hi; exact (BitVec.ofInt_add _ _).symm
+                          rw [hbvB, hadd_c] at hsat
+                          exact runLitTail _ _ hbody (by simp only [evalBinop, wasmValOfTy, ← hsat]; rfl) (fun l hl => by
+                            let l1 := l.set (base + 1) (.i32 (BitVec.ofNat 32 ba.toNat))
+                            refine ⟨l1, by simp [l1, hl], fun j hj => List.getElem?_set_ne (by omega), ?_⟩
+                            simp only [hm1, i32Hi]
+                            apply fe_localTee (by omega); apply fe_i32Const; apply fe_i32Sub
+                            apply fe_i32Const; apply fe_localGet (List.getElem?_set_self (by omega))
+                            apply fe_i32Const; apply fe_i32LeS; apply fe_select_i32_prop; exact fe_nil)
+                        · simp only [hcn, ↓reduceIte] at hbody ⊢
+                          exact stepN_binopCode mod st pre post codeA codeB base .i32 .sub ba _ s0
+                            hpre hbalA hbalB hok hckA hckB hblen hb32 hbody hpc hstack hrunA hrunB
+                | _ =>
+                    dsimp only at hbody ⊢
+                    exact stepN_i32_sat_sub_interval scope vb kind slices env mem mod st pre post codeA codeB base _ ba bb cb s0
+                      hpre hbalA hbalB hckA hckB htyp hvb' heb hblen hb32 hbody hpc hstack hrunA hrunB
+            | _ =>
+                dsimp only at hbody ⊢
+                exact stepN_i32_sat_sub_interval scope vb kind slices env mem mod st pre post codeA codeB base _ ba bb cb s0
+                  hpre hbalA hbalB hckA hckB htyp hvb' heb hblen hb32 hbody hpc hstack hrunA hrunB
+        · have h2f : (ty == .i32 && (op == .add || op == .sub)) = false := Bool.eq_false_iff.mpr h2
+          by_cases h3 : (ty.isScalar && decide (ty.scalarWidth < 32) &&
+              (op == .eq || op == .ne || op == .lt || op == .gt || op == .le || op == .ge)) = true
+          · have hc3 := h3
+            simp only [Bool.and_eq_true, decide_eq_true_eq] at hc3
+            obtain ⟨⟨hs, hwlt⟩, hop3⟩ := hc3
+            unfold compileBinopOpt at hbody ⊢
+            simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, h1f, h2f, h3] at hbody ⊢
+            exact stepN_narrow_cmp32 kind slices env mem mod st pre post codeA codeB base ty op a b ba bb ca cb s0
+              hpre hbalA hbalB hs hwlt hop3 hckA hckB hea heb hbody hpc hstack hrunA hrunB
+          · have h3f : (ty.isScalar && decide (ty.scalarWidth < 32) &&
+                (op == .eq || op == .ne || op == .lt || op == .gt || op == .le || op == .ge)) = false :=
+              Bool.eq_false_iff.mpr h3
+            unfold compileBinopOpt at hbody ⊢
+            simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, h1f, h2f, h3f] at hbody ⊢
+            exact stepN_binopCode mod st pre post codeA codeB base ty op ba bb s0
+              hpre hbalA hbalB hok hckA hckB hblen hb32 hbody hpc hstack hrunA hrunB
+
 /-- Compositional `stepN` proof for `compileUnopCode base ty op codeA`
     (all 3 unary ops × all 10 scalar types). -/
 theorem stepN_unopCode (mod : AuditModule) (st : WState)
@@ -3334,6 +4279,165 @@ theorem stepN_laneCode (mod : AuditModule) (st : WState)
     · simp only [evalLane]; unfold laneShiftArith; dsimp only; simp only [hbv32_mod16]
     · rfl
 
+private theorem flatExec_swarPopcnt64 (l s0 : List WVal) (t : Nat) (x : BitVec 64)
+    (ht : t < l.length) (ht32 : t < 4294967296) :
+    ∃ l', l'.length = l.length ∧ (∀ j, j ≠ t → l'[j]? = l[j]?) ∧
+      FlatExec (swarPopcnt64Instrs t) l (s0 ++ [.i64 x]) l' (s0 ++ [.i64 (swarPopcnt64Val x)]) := by
+  have hmt : t % 4294967296 = t := Nat.mod_eq_of_lt ht32
+  let s1 : BitVec 64 := x - ((x >>> 1) &&& BitVec.ofNat 64 0x5555555555555555)
+  let s2 : BitVec 64 := (s1 &&& BitVec.ofNat 64 0x3333333333333333) +
+    ((s1 >>> 2) &&& BitVec.ofNat 64 0x3333333333333333)
+  let l1 := l.set t (.i64 x)
+  let l2 := l1.set t (.i64 s1)
+  let l3 := l2.set t (.i64 s2)
+  have hl1 : l1.length = l.length := by simp [l1]
+  have hl2 : l2.length = l.length := by simp [l2, l1]
+  have hl3 : l3.length = l.length := by simp [l3, l2, l1]
+  refine ⟨l3, hl3, fun j hne => by
+    simp [l3, l2, l1, List.getElem?_set_ne (Ne.symm hne)], ?_⟩
+  unfold swarPopcnt64Instrs swarPopcnt64Val
+  simp only [hmt]
+  apply fe_localTee (by omega)
+  apply fe_localGet (List.getElem?_set_self (by omega))
+  apply fe_i64Const; apply fe_i64ShrU; apply fe_i64Const; apply fe_i64And; apply fe_i64Sub
+  have hsh1 : (1 : BitVec 64).toNat % 64 = 1 := by decide
+  rw [hsh1]
+  change FlatExec _ l1 (s0 ++ [.i64 s1]) l3 _
+  apply fe_localTee (by omega)
+  apply fe_i64Const; apply fe_i64And
+  apply fe_localGet (List.getElem?_set_self (by omega))
+  apply fe_i64Const; apply fe_i64ShrU; apply fe_i64Const; apply fe_i64And; apply fe_i64Add
+  have hsh2 : (2 : BitVec 64).toNat % 64 = 2 := by decide
+  rw [hsh2]
+  change FlatExec _ l2 (s0 ++ [.i64 s2]) l3 _
+  apply fe_localTee (by omega)
+  apply fe_localGet (List.getElem?_set_self (by omega))
+  apply fe_i64Const; apply fe_i64ShrU; apply fe_i64Add; apply fe_i64Const; apply fe_i64And
+  have hsh4 : (4 : BitVec 64).toNat % 64 = 4 := by decide
+  rw [hsh4]
+  exact fe_nil
+
+/-- Certified `stepN` proof for `compileLaneOpt` (all 23 `v128` ops + SWAR `popcnt8`). -/
+theorem stepN_laneOpt (optI32 : Bool) (mod : AuditModule) (st : WState)
+    (pre post codeA codeB : List AuditInstr) (base : Nat) (op : LaneOp)
+    (tyA tyB : Ty) (ba bb : BitVec 128) (s0 : List WVal)
+    (hpre : PreOk pre) (hbalA : IsBalanced codeA) (hbalB : IsBalanced codeB)
+    (hsvA : isScalarOrVecTy tyA = true) (hsvB : isScalarOrVecTy tyB = true)
+    (hckA : checkTy (.scalar ba) tyA = true) (hckB : checkTy (.scalar bb) tyB = true)
+    (htyOk : match op with
+      | .satAdd8 | .satSub8 | .satUAdd8 | .satUSub8
+      | .satAdd16 | .satSub16 | .satUAdd16 | .satUSub16
+      | .swizzle | .dotI16 => tyA = .v128 ∧ tyB = .v128
+      | .shl8 | .shr8 | .shrS8 | .shl16 | .shr16 | .shrS16
+      | .insert8 _ | .insert16 _ | .popcnt8 | .extract8 _ | .extract16 _ => tyA = .v128
+      | .splat8 | .splat16 => True)
+    (hblen : base + 10 ≤ st.locals.length) (hb32 : base + 10 < 4294967296)
+    (hbody : mod.funcBodies.getD st.func [] =
+      pre ++ compileLaneOpt optI32 base op codeA codeB (some tyA) (some tyB) ++ post)
+    (hpc : st.pc = pre.length) (hstack : st.stack = s0)
+    (hrunA : ∀ (preA postA : List AuditInstr) (stA : WState),
+      PreOk preA → mod.funcBodies.getD stA.func [] = preA ++ codeA ++ postA →
+      stA.pc = preA.length → stA.locals = st.locals → stA.mem = st.mem → stA.stack = s0 →
+      ∃ kA lA, lA.length = st.locals.length ∧ (∀ j < base, lA[j]? = st.locals[j]?) ∧
+        stepN mod kA stA = some { stA with
+          pc := preA.length + codeA.length, locals := lA, stack := s0 ++ [wasmValOfTy tyA (.scalar ba)] })
+    (hrunB : ∀ (preB postB : List AuditInstr) (stB : WState) (sB : List WVal),
+      PreOk preB → mod.funcBodies.getD stB.func [] = preB ++ codeB ++ postB →
+      stB.pc = preB.length → stB.locals.length = st.locals.length →
+      (∀ j < base, stB.locals[j]? = st.locals[j]?) → stB.mem = st.mem → stB.stack = sB →
+      ∃ kB lB, lB.length = st.locals.length ∧ (∀ j < base, lB[j]? = st.locals[j]?) ∧
+        stepN mod kB stB = some { stB with
+          pc := preB.length + codeB.length, locals := lB, stack := sB ++ [wasmValOfTy tyB (.scalar bb)] }) :
+    let resTy : Ty := match op with | .extract8 _ => .i8 | .extract16 _ => .i16 | _ => .v128
+    ∃ k locs', locs'.length = st.locals.length ∧ (∀ j < base, locs'[j]? = st.locals[j]?) ∧
+      stepN mod k st = some { st with
+        pc := pre.length + (compileLaneOpt optI32 base op codeA codeB (some tyA) (some tyB)).length,
+        locals := locs',
+        stack := s0 ++ [wasmValOfTy resTy (.scalar (evalLane op ba bb).1)] } := by
+  cases optI32 with
+  | false =>
+      unfold compileLaneOpt at hbody ⊢
+      simp only [Bool.false_eq_true, ↓reduceIte] at hbody ⊢
+      exact stepN_laneCode mod st pre post codeA codeB base op tyA tyB ba bb s0
+        hpre hbalA hbalB hsvA hsvB hckA hckB htyOk hblen hb32 hbody hpc hstack hrunA hrunB
+  | true =>
+      cases op with
+      | popcnt8 =>
+          subst htyOk
+          have hm0 : base % 4294967296 = base := Nat.mod_eq_of_lt (by omega)
+          have hm4 : (base + 4) % 4294967296 = base + 4 := Nat.mod_eq_of_lt (by omega)
+          let tail := [.localSet (base + 4), .v128Const 0, .localGet (base + 4), .v128Extract64 0] ++
+            swarPopcnt64Instrs base ++
+            [.v128Replace64 0, .localGet (base + 4), .v128Extract64 1] ++
+            swarPopcnt64Instrs base ++
+            [.v128Replace64 1]
+          have hsh : compileLaneOpt true base .popcnt8 codeA codeB (some .v128) (some tyB) = codeA ++ tail := by
+            simp [compileLaneOpt, tail, hm0, hm4, List.append_assoc]
+          rw [hsh] at hbody ⊢
+          obtain ⟨kA, lA, hlA_len, hlA_pres, hsA⟩ := hrunA pre (tail ++ post) st hpre
+            (by simpa [List.append_assoc] using hbody) hpc rfl rfl hstack
+          let stA : WState := { st with
+            pc := pre.length + codeA.length, locals := lA, stack := s0 ++ [.v128 ba] }
+          let loIn := BitVec.ofNat 64 (ba.toNat / 2 ^ (64 * 0) % 2 ^ 64)
+          let hiIn := BitVec.ofNat 64 (ba.toNat / 2 ^ (64 * 1) % 2 ^ 64)
+          let lo64 := swarPopcnt64Val loIn
+          let hi64 := swarPopcnt64Val hiIn
+          let lV := lA.set (base + 4) (.v128 ba)
+          have hlV_len : lV.length = st.locals.length := by simp [lV, hlA_len]
+          obtain ⟨l1, hl1_len, hl1_pres, hfe1⟩ := flatExec_swarPopcnt64 lV (s0 ++ [.v128 0]) base loIn
+            (by omega) (by omega)
+          let mid128 : BitVec 128 := BitVec.ofNat 128
+            ((0 : BitVec 128).toNat % 2 ^ (64 * 0) + (0 : BitVec 128).toNat / 2 ^ (64 * 0 + 64) * 2 ^ (64 * 0 + 64) + lo64.toNat * 2 ^ (64 * 0))
+          obtain ⟨l2, hl2_len, hl2_pres, hfe2⟩ := flatExec_swarPopcnt64 l1 (s0 ++ [.v128 mid128]) base hiIn
+            (by omega) (by omega)
+          have hl1_getV : l1[base + 4]? = some (.v128 ba) := by
+            rw [hl1_pres (base + 4) (by omega)]
+            exact List.getElem?_set_self (by omega)
+          have hfeAll : FlatExec tail lA (s0 ++ [.v128 ba]) l2
+              (s0 ++ [.v128 (BitVec.ofNat 128 (lo64.toNat + hi64.toNat * 2 ^ 64))]) := by
+            dsimp only [tail]
+            have hp1 : FlatExec [.localSet (base + 4), .v128Const 0, .localGet (base + 4), .v128Extract64 0]
+                lA (s0 ++ [.v128 ba]) lV ((s0 ++ [.v128 0]) ++ [.i64 loIn]) := by
+              apply fe_localSet (by omega); apply fe_v128Const
+              apply fe_localGet (List.getElem?_set_self (by omega)); apply fe_v128Extract64; exact fe_nil
+            have hp2 : FlatExec [.v128Replace64 0, .localGet (base + 4), .v128Extract64 1]
+                l1 ((s0 ++ [.v128 0]) ++ [.i64 lo64]) l1 ((s0 ++ [.v128 mid128]) ++ [.i64 hiIn]) := by
+              apply fe_v128Replace64; apply fe_localGet hl1_getV; apply fe_v128Extract64; exact fe_nil
+            have hmid_eq : mid128.toNat = lo64.toNat := by
+              simp only [mid128, BitVec.toNat_ofNat, Nat.mul_zero, Nat.pow_zero, Nat.zero_add,
+                Nat.mul_one, Nat.mod_one, show (0 : BitVec 128).toNat = 0 by decide, Nat.zero_div, Nat.zero_mul]
+              exact Nat.mod_eq_of_lt (Nat.lt_trans lo64.isLt (by decide))
+            have hfin_eq : BitVec.ofNat 128
+                (mid128.toNat % 2 ^ (64 * 1) + mid128.toNat / 2 ^ (64 * 1 + 64) * 2 ^ (64 * 1 + 64) + hi64.toNat * 2 ^ (64 * 1)) =
+                BitVec.ofNat 128 (lo64.toNat + hi64.toNat * 2 ^ 64) := by
+              rw [hmid_eq, Nat.mod_eq_of_lt lo64.isLt,
+                Nat.div_eq_of_lt (Nat.lt_trans lo64.isLt (by decide : 2 ^ 64 < 2 ^ (64 * 1 + 64))),
+                Nat.zero_mul, Nat.add_zero, Nat.mul_one]
+            have hp3 : FlatExec [.v128Replace64 1] l2 ((s0 ++ [.v128 mid128]) ++ [.i64 hi64])
+                l2 (s0 ++ [.v128 (BitVec.ofNat 128 (lo64.toNat + hi64.toNat * 2 ^ 64))]) := by
+              apply fe_v128Replace64; rw [hfin_eq]; exact fe_nil
+            exact fe_append (fe_append (fe_append (fe_append hp1 hfe1) hp2) hfe2) hp3
+          have hsT := hfeAll mod (pre ++ codeA) post stA
+            (by change mod.funcBodies.getD st.func [] = _; simpa [List.append_assoc] using hbody)
+            (by simp [stA]) rfl rfl
+          have htot := stepN_trans hsA hsT
+          have heq := swarPopcnt64_v128_eq_evalLane_popcnt8 ba bb
+          have hlo_eq : loIn = BitVec.ofNat 64 (ba.toNat % 2 ^ 64) := by simp [loIn]
+          have hhi_eq : hiIn = BitVec.ofNat 64 (ba.toNat / 2 ^ 64 % 2 ^ 64) := by simp [hiIn]
+          rw [← hlo_eq, ← hhi_eq] at heq
+          refine ⟨kA + tail.length, l2, by omega, fun j hj => ?_, ?_⟩
+          · rw [hl2_pres j (by omega), hl1_pres j (by omega)]
+            simp only [lV, List.getElem?_set_ne (show base + 4 ≠ j by omega), hlA_pres j hj]
+          · have hpc_e : (pre ++ codeA).length + tail.length = pre.length + (codeA ++ tail).length := by
+              simp [List.length_append]; omega
+            simp only [wasmValOfTy, ← heq, ← hpc_e]
+            exact htot
+      | _ =>
+          unfold compileLaneOpt at hbody ⊢
+          simp only [↓reduceIte] at hbody ⊢
+          exact stepN_laneCode mod st pre post codeA codeB base _ tyA tyB ba bb s0
+            hpre hbalA hbalB hsvA hsvB hckA hckB htyOk hblen hb32 hbody hpc hstack hrunA hrunB
+
 /-- Certified `FlatExec` for the tail emitted by `compileCoreExpr (.castE ty a)`
     across all `(srcTy, dstTy)` combinations. -/
 theorem flatExec_castTail (base : Nat) (srcTy dstTy : Ty) (ba : BitVec 128) (v : Val)
@@ -3722,12 +4826,25 @@ theorem evalExprList_checkTy (kind : FnKind) (slices : List SliceRef)
                   simp [hckE, hckR]
 end
 
+theorem envTyped_of_localsMatch {scope : Scope} {env : Env} {locs : List WVal}
+    (hnd : (scope.map Prod.fst).Nodup) (hlm : LocalsMatch scope env locs) :
+    EnvTyped scope env := by
+  intro x ty hty
+  obtain ⟨hidx_len, hidx_eq⟩ := nameIndex_nodup_getElem scope x ty hnd hty
+  obtain ⟨v, hlu, hck, _⟩ := hlm.2 (nameIndex (scope.map Prod.fst) x) hidx_len
+  rw [hidx_eq] at hlu hck
+  exact ⟨v, hlu, hck⟩
+
 -- Master expression forward simulation (mutually with `evalExprList` and
--- `compileCoreDropList`) across ALL post-comptime `CoreExpr` forms.
+-- `compileCoreDropListLayout`) across ALL post-comptime `CoreExpr` forms,
+-- parameterized by valid `MemoryLayout L` and optional certified `i32` lowering.
 mutual
-theorem stepN_evalExpr (mod : AuditModule) (kind : FnKind)
+theorem stepN_evalExpr (L : MemoryLayout) (hL : L.valid = true)
+    (optI32 : Bool) (vb : VarBounds)
+    (mod : AuditModule) (kind : FnKind)
     (slices : List SliceRef) (scope : Scope) (env : Env) (mem : Mem)
-    (hnd : (scope.map Prod.fst).Nodup) (hwf : mem.WF)
+    (hnd : (scope.map Prod.fst).Nodup) (hwf : mem.WFLayout L)
+    (hvb : optI32 = true → BoundsHold scope env vb)
     (hb32 : scope.length + 10 < 4294967296) :
     ∀ (e : CoreExpr) (ty : Ty) (val : Val) (cov : CovMask)
       (pre post : List AuditInstr) (st : WState) (s0 : List WVal),
@@ -3736,15 +4853,15 @@ theorem stepN_evalExpr (mod : AuditModule) (kind : FnKind)
       evalExpr kind slices env mem e = some (val, cov) →
       PreOk pre →
       LocalsMatch scope env st.locals →
-      st.mem = wasmMemOf mem →
-      mod.funcBodies.getD st.func [] = pre ++ compileCoreExpr scope scope.length e ++ post →
+      st.mem = wasmMemOfLayout L mem →
+      mod.funcBodies.getD st.func [] = pre ++ compileCoreExprLayout L optI32 vb scope scope.length e ++ post →
       st.pc = pre.length →
       st.stack = s0 →
       ∃ k locs',
         LocalsMatch scope env locs' ∧
         checkTy val ty = true ∧
         stepN mod k st = some { st with
-          pc := pre.length + (compileCoreExpr scope scope.length e).length,
+          pc := pre.length + (compileCoreExprLayout L optI32 vb scope scope.length e).length,
           locals := locs',
           stack := s0 ++ [wasmValOfTy ty val] }
   | .lit ty0 v0, ty, val, cov, pre, post, st, s0, hok, hty, hev, _, hlm, _, hbody, hpc, hstack => by
@@ -3760,7 +4877,7 @@ theorem stepN_evalExpr (mod : AuditModule) (kind : FnKind)
           by_cases hv : ty0 = .void
           · subst hv
             simp only [Val.ofTy, Ty.scalarWidth, ↓reduceIte, Option.some.injEq] at hof; subst hof
-            simp only [compileCoreExpr, tyToWTy, Val.maskToWidth, Ty.scalarWidth, Nat.pow_zero,
+            simp only [compileCoreExprLayout, tyToWTy, Val.maskToWidth, Ty.scalarWidth, Nat.pow_zero,
               Nat.mod_one, BitVec.toNat_ofNat, wasmValOfTy] at hbody ⊢
             exact (fe_i32Const fe_nil) mod pre post st hbody hpc rfl hstack
           · have hw0 : ty0.scalarWidth ≠ 0 := by
@@ -3774,7 +4891,7 @@ theorem stepN_evalExpr (mod : AuditModule) (kind : FnKind)
               | (have hm128 : Val.maskToWidth 128 v0 = v0 := by
                    apply BitVec.eq_of_toNat_eq; unfold Val.maskToWidth
                    rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt v0.isLt, Nat.mod_eq_of_lt v0.isLt]
-                 simp only [compileCoreExpr, tyToWTy, wasmValOfTy, Ty.scalarWidth, hm128] at hbody ⊢
+                 simp only [compileCoreExprLayout, tyToWTy, wasmValOfTy, Ty.scalarWidth, hm128] at hbody ⊢
                  exact (fe_v128Const fe_nil) mod pre post st hbody hpc rfl hstack)
   | .var name, ty, val, cov, pre, post, st, s0, _, hty, hev, _, hlm, _, hbody, hpc, hstack => by
       simp only [typeOfExpr] at hty
@@ -3787,7 +4904,7 @@ theorem stepN_evalExpr (mod : AuditModule) (kind : FnKind)
       rw [hidx_eq] at hlu0 hck0 hloc0
       rw [hlu] at hlu0; injection hlu0 with hv0; subst hv0
       refine ⟨1, st.locals, hlm, hck0, ?_⟩
-      simp only [compileCoreExpr, hmod] at hbody ⊢
+      simp only [compileCoreExprLayout, hmod] at hbody ⊢
       exact (fe_localGet hloc0 fe_nil) mod pre post st hbody hpc rfl hstack
   | .sizeOfE ty0, ty, val, cov, pre, post, st, s0, hok, hty, hev, _, hlm, _, hbody, hpc, hstack => by
       simp only [typeOfExpr, Option.some.injEq] at hty; subst hty
@@ -3800,7 +4917,7 @@ theorem stepN_evalExpr (mod : AuditModule) (kind : FnKind)
       refine ⟨1, st.locals, hlm, hck, ?_⟩
       have hbv : BitVec.ofNat 64 (BitVec.ofNat 128 ty0.sizeOf).toNat = BitVec.ofNat 64 ty0.sizeOf := by
         rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt hlt128]
-      simp only [compileCoreExpr, wasmValOfTy, hbv] at hbody ⊢
+      simp only [compileCoreExprLayout, wasmValOfTy, hbv] at hbody ⊢
       exact (fe_i64Const fe_nil) mod pre post st hbody hpc rfl hstack
   | .alignOfE ty0, ty, val, cov, pre, post, st, s0, hok, hty, hev, _, hlm, _, hbody, hpc, hstack => by
       simp only [typeOfExpr, Option.some.injEq] at hty; subst hty
@@ -3813,7 +4930,7 @@ theorem stepN_evalExpr (mod : AuditModule) (kind : FnKind)
       refine ⟨1, st.locals, hlm, hck, ?_⟩
       have hbv : BitVec.ofNat 64 (BitVec.ofNat 128 ty0.alignOf).toNat = BitVec.ofNat 64 ty0.alignOf := by
         rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt hlt128]
-      simp only [compileCoreExpr, wasmValOfTy, hbv] at hbody ⊢
+      simp only [compileCoreExprLayout, wasmValOfTy, hbv] at hbody ⊢
       exact (fe_i64Const fe_nil) mod pre post st hbody hpc rfl hstack
   | .offsetOfE fs idx, ty, val, cov, pre, post, st, s0, hok, hty, hev, _, hlm, _, hbody, hpc, hstack => by
       simp only [typeOfExpr, Option.some.injEq] at hty; subst hty
@@ -3826,7 +4943,7 @@ theorem stepN_evalExpr (mod : AuditModule) (kind : FnKind)
       refine ⟨1, st.locals, hlm, hck, ?_⟩
       have hbv : BitVec.ofNat 64 (BitVec.ofNat 128 o).toNat = BitVec.ofNat 64 o := by
         rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt hlt128]
-      simp only [compileCoreExpr, ho, Option.getD_some, wasmValOfTy, hbv] at hbody ⊢
+      simp only [compileCoreExprLayout, ho, Option.getD_some, wasmValOfTy, hbv] at hbody ⊢
       exact (fe_i64Const fe_nil) mod pre post st hbody hpc rfl hstack
   | .loadE seg idxE ty0, ty, val, cov, pre, post, st, s0, hok, hty, hev, hpre, hlm, hmem, hbody, hpc, hstack => by
       simp only [typeOfExpr, Option.some.injEq] at hty; subst hty
@@ -3853,40 +4970,40 @@ theorem stepN_evalExpr (mod : AuditModule) (kind : FnKind)
                         rw [hlb] at hev; simp only [Option.some.injEq, Prod.mk.injEq] at hev
                         obtain ⟨rfl, rfl⟩ := hev
                         have hib := loadBytes_some_inBounds hlb
-                        have hbounds : bi.toNat + ty0.sizeOf ≤ segSize seg := by
+                        have hbounds : bi.toNat + ty0.sizeOf ≤ segSizeOf L seg := by
                           unfold SliceRef.inBounds at hib; rw [hwf seg] at hib; exact of_decide_eq_true hib
                         have hbs_eq : bs = ofBytesList (((byteList (getSeg mem seg)).drop bi.toNat).take ty0.sizeOf) := by
                           unfold loadBytes at hlb
                           split at hlb
                           · injection hlb with h; exact h.symm
                           · cases hlb
-                        obtain ⟨kI, lI, hlmI, hckI, hsI⟩ := stepN_evalExpr mod kind slices scope env mem hnd hwf hb32
+                        obtain ⟨kI, lI, hlmI, hckI, hsI⟩ := stepN_evalExpr L hL optI32 vb mod kind slices scope env mem hnd hwf hvb hb32
                           idxE tyI (.scalar bi) cI pre
-                          (idxToI32 (some tyI) ++ loadInstrFor ty0 (segBase seg) ++ post) st s0
+                          (idxToI32 (some tyI) ++ loadInstrFor ty0 (segBaseOf L seg) ++ post) st s0
                           hokIdx hti hevI hpre hlm hmem
-                          (by simpa [compileCoreExpr, hti, List.append_assoc] using hbody) hpc hstack
+                          (by simpa [compileCoreExprLayout, hti, List.append_assoc] using hbody) hpc hstack
                         let stI : WState := { st with
-                          pc := pre.length + (compileCoreExpr scope scope.length idxE).length,
+                          pc := pre.length + (compileCoreExprLayout L optI32 vb scope scope.length idxE).length,
                           locals := lI, stack := s0 ++ [wasmValOfTy tyI (.scalar bi)] }
                         have hsIdx := (flatExec_idxToI32 tyI bi lI s0 hidxTyOk hckI) mod
-                          (pre ++ compileCoreExpr scope scope.length idxE) (loadInstrFor ty0 (segBase seg) ++ post) stI
-                          (by change mod.funcBodies.getD st.func [] = _; simpa [compileCoreExpr, hti, List.append_assoc] using hbody)
+                          (pre ++ compileCoreExprLayout L optI32 vb scope scope.length idxE) (loadInstrFor ty0 (segBaseOf L seg) ++ post) stI
+                          (by change mod.funcBodies.getD st.func [] = _; simpa [compileCoreExprLayout, hti, List.append_assoc] using hbody)
                           (by simp [stI]) rfl rfl
                         let stLd : WState := { stI with
-                          pc := (pre ++ compileCoreExpr scope scope.length idxE).length + (idxToI32 (some tyI)).length,
+                          pc := (pre ++ compileCoreExprLayout L optI32 vb scope scope.length idxE).length + (idxToI32 (some tyI)).length,
                           stack := s0 ++ [.i32 (BitVec.ofNat 32 bi.toNat)] }
-                        obtain ⟨hckR, hsLd⟩ := stepN_loadInstr mod stLd
-                          (pre ++ compileCoreExpr scope scope.length idxE ++ idxToI32 (some tyI)) post seg ty0
+                        obtain ⟨hckR, hsLd⟩ := stepN_loadInstrLayout L hL mod stLd
+                          (pre ++ compileCoreExprLayout L optI32 vb scope scope.length idxE ++ idxToI32 (some tyI)) post seg ty0
                           mem bi.toNat s0 hwf hsv0 hbounds
-                          (by change mod.funcBodies.getD st.func [] = _; simpa [compileCoreExpr, hti, List.append_assoc] using hbody)
+                          (by change mod.funcBodies.getD st.func [] = _; simpa [compileCoreExprLayout, hti, List.append_assoc] using hbody)
                           (by simp [stLd, stI, List.length_append]; omega) rfl hmem
                         have htot := stepN_trans (stepN_trans hsI hsIdx) hsLd
                         rw [hbs_eq]
-                        refine ⟨kI + (idxToI32 (some tyI)).length + (loadInstrFor ty0 (segBase seg)).length, lI, hlmI, hckR, ?_⟩
-                        have hpc_e : (pre ++ compileCoreExpr scope scope.length idxE ++ idxToI32 (some tyI)).length +
-                            (loadInstrFor ty0 (segBase seg)).length =
-                            pre.length + (compileCoreExpr scope scope.length (.loadE seg idxE ty0)).length := by
-                          simp [compileCoreExpr, hti, List.length_append]; omega
+                        refine ⟨kI + (idxToI32 (some tyI)).length + (loadInstrFor ty0 (segBaseOf L seg)).length, lI, hlmI, hckR, ?_⟩
+                        have hpc_e : (pre ++ compileCoreExprLayout L optI32 vb scope scope.length idxE ++ idxToI32 (some tyI)).length +
+                            (loadInstrFor ty0 (segBaseOf L seg)).length =
+                            pre.length + (compileCoreExprLayout L optI32 vb scope scope.length (.loadE seg idxE ty0)).length := by
+                          simp [compileCoreExprLayout, hti, List.length_append]; omega
                         rw [← hpc_e]; exact htot
                   · cases hev
   | .binop ty0 op a b, ty, val, cov, pre, post, st, s0, hok, hty, hev, hpre, hlm, hmem, hbody, hpc, hstack => by
@@ -3926,20 +5043,23 @@ theorem stepN_evalExpr (mod : AuditModule) (kind : FnKind)
                         obtain ⟨v1, hl1, _, hloc1⟩ := hlm.2 j hj
                         obtain ⟨v2, hl2, _, hloc2⟩ := hlm'.2 j hj
                         rw [hl1] at hl2; injection hl2 with hv; subst hv; rw [hloc1, hloc2]
-                      obtain ⟨k, locs', hlen, hpres, hstep⟩ := stepN_binopCode mod st pre post
-                        (compileCoreExpr scope scope.length a) (compileCoreExpr scope scope.length b) scope.length ty0 op ba bb s0
-                        hpre (compileCoreExpr_balanced scope scope.length a) (compileCoreExpr_balanced scope scope.length b)
-                        htyOp hckA hckB (by rw [hlm.1]; omega) hb32 hbody hpc hstack
+                      obtain ⟨k, locs', hlen, hpres, hstep⟩ := stepN_binopOpt optI32 scope vb kind slices env mem mod st pre post
+                        (compileCoreExprLayout L optI32 vb scope scope.length a)
+                        (compileCoreExprLayout L optI32 vb scope scope.length b) scope.length ty0 op a b ba bb cA cB s0
+                        hpre (compileCoreExprLayout_balanced L optI32 vb scope scope.length a)
+                        (compileCoreExprLayout_balanced L optI32 vb scope scope.length b)
+                        htyOp hckA hckB (envTyped_of_localsMatch hnd hlm) hvb hevA hevB
+                        (by rw [hlm.1]; omega) hb32 hbody hpc hstack
                         (fun preA postA stA hpreA hbdA hpcA hlA hmA hsA => by
                           have hlmA : LocalsMatch scope env stA.locals := hlA.symm ▸ hlm
-                          obtain ⟨kA, lA, hlmA', _, hsA'⟩ := stepN_evalExpr mod kind slices scope env mem hnd hwf hb32
+                          obtain ⟨kA, lA, hlmA', _, hsA'⟩ := stepN_evalExpr L hL optI32 vb mod kind slices scope env mem hnd hwf hvb hb32
                             a ty0 (.scalar ba) cA preA postA stA s0
                             hokA hta hevA hpreA hlmA (hmA.trans hmem) hbdA hpcA hsA
                           have hp := hpres_lm lA hlmA'
                           exact ⟨kA, lA, hp.1, hp.2, hsA'⟩)
                         (fun preB postB stB sB hpreB hbdB hpcB hlB hprB hmB hsB => by
                           have hlmB : LocalsMatch scope env stB.locals := localsMatch_of_pres hlm hlB hprB
-                          obtain ⟨kB, lB, hlmB', _, hsB'⟩ := stepN_evalExpr mod kind slices scope env mem hnd hwf hb32
+                          obtain ⟨kB, lB, hlmB', _, hsB'⟩ := stepN_evalExpr L hL optI32 vb mod kind slices scope env mem hnd hwf hvb hb32
                             b ty0 (.scalar bb) cB preB postB stB sB
                             hokB htb hevB hpreB hlmB (hmB.trans hmem) hbdB hpcB hsB
                           have hp := hpres_lm lB hlmB'
@@ -3974,11 +5094,11 @@ theorem stepN_evalExpr (mod : AuditModule) (kind : FnKind)
                 obtain ⟨v2, hl2, _, hloc2⟩ := hlm'.2 j hj
                 rw [hl1] at hl2; injection hl2 with hv; subst hv; rw [hloc1, hloc2]
               obtain ⟨k, locs', hlen, hpres, hstep⟩ := stepN_unopCode mod st pre post
-                (compileCoreExpr scope scope.length a) scope.length ty0 op ba s0
-                hpre (compileCoreExpr_balanced scope scope.length a) hs0 hckA (by rw [hlm.1]; omega) hb32 hbody hpc hstack
+                (compileCoreExprLayout L optI32 vb scope scope.length a) scope.length ty0 op ba s0
+                hpre (compileCoreExprLayout_balanced L optI32 vb scope scope.length a) hs0 hckA (by rw [hlm.1]; omega) hb32 hbody hpc hstack
                 (fun preA postA stA sA hpreA hbdA hpcA hlA hprA hmA hsA => by
                   have hlmA : LocalsMatch scope env stA.locals := localsMatch_of_pres hlm hlA hprA
-                  obtain ⟨kA, lA, hlmA', _, hsA'⟩ := stepN_evalExpr mod kind slices scope env mem hnd hwf hb32
+                  obtain ⟨kA, lA, hlmA', _, hsA'⟩ := stepN_evalExpr L hL optI32 vb mod kind slices scope env mem hnd hwf hvb hb32
                     a ty0 (.scalar ba) cA preA postA stA sA
                     hokA hta hevA hpreA hlmA (hmA.trans hmem) hbdA hpcA hsA
                   have hp := hpres_lm lA hlmA'
@@ -4053,21 +5173,23 @@ theorem stepN_evalExpr (mod : AuditModule) (kind : FnKind)
                         obtain ⟨v1, hl1, _, hloc1⟩ := hlm.2 j hj
                         obtain ⟨v2, hl2, _, hloc2⟩ := hlm'.2 j hj
                         rw [hl1] at hl2; injection hl2 with hv; subst hv; rw [hloc1, hloc2]
-                      simp only [compileCoreExpr, hta, htb] at hbody ⊢
-                      obtain ⟨k, locs', hlen, hpres, hstep⟩ := stepN_laneCode mod st pre post
-                        (compileCoreExpr scope scope.length a) (compileCoreExpr scope scope.length b) scope.length op tyA tyB ba bb s0
-                        hpre (compileCoreExpr_balanced scope scope.length a) (compileCoreExpr_balanced scope scope.length b)
+                      simp only [compileCoreExprLayout, hta, htb] at hbody ⊢
+                      obtain ⟨k, locs', hlen, hpres, hstep⟩ := stepN_laneOpt optI32 mod st pre post
+                        (compileCoreExprLayout L optI32 vb scope scope.length a)
+                        (compileCoreExprLayout L optI32 vb scope scope.length b) scope.length op tyA tyB ba bb s0
+                        hpre (compileCoreExprLayout_balanced L optI32 vb scope scope.length a)
+                        (compileCoreExprLayout_balanced L optI32 vb scope scope.length b)
                         hsvA hsvB hckA hckB (by cases op <;> exact htyOk) (by rw [hlm.1]; omega) hb32 hbody hpc hstack
                         (fun preA postA stA hpreA hbdA hpcA hlA hmA hsA => by
                           have hlmA : LocalsMatch scope env stA.locals := hlA.symm ▸ hlm
-                          obtain ⟨kA, lA, hlmA', _, hsA'⟩ := stepN_evalExpr mod kind slices scope env mem hnd hwf hb32
+                          obtain ⟨kA, lA, hlmA', _, hsA'⟩ := stepN_evalExpr L hL optI32 vb mod kind slices scope env mem hnd hwf hvb hb32
                             a tyA (.scalar ba) cA preA postA stA s0
                             hokA hta hevA hpreA hlmA (hmA.trans hmem) hbdA hpcA hsA
                           have hp := hpres_lm lA hlmA'
                           exact ⟨kA, lA, hp.1, hp.2, hsA'⟩)
                         (fun preB postB stB sB hpreB hbdB hpcB hlB hprB hmB hsB => by
                           have hlmB : LocalsMatch scope env stB.locals := localsMatch_of_pres hlm hlB hprB
-                          obtain ⟨kB, lB, hlmB', _, hsB'⟩ := stepN_evalExpr mod kind slices scope env mem hnd hwf hb32
+                          obtain ⟨kB, lB, hlmB', _, hsB'⟩ := stepN_evalExpr L hL optI32 vb mod kind slices scope env mem hnd hwf hvb hb32
                             b tyB (.scalar bb) cB preB postB stB sB
                             hokB htb hevB hpreB hlmB (hmB.trans hmem) hbdB hpcB hsB
                           have hp := hpres_lm lB hlmB'
@@ -4114,29 +5236,29 @@ theorem stepN_evalExpr (mod : AuditModule) (kind : FnKind)
                           | some _, .i64 => [.i64ExtendI32S, .i64Const (BitVec.ofNat 64 (2 ^ 32 - 1)), .i64And]
                           | some _, .v128 => [.localSet t32, .v128Const 0, .localGet t32, .v128Replace32 0]
                           | none, _ => [.unreachable]
-                      have hsh : compileCoreExpr scope scope.length (.castE ty0 a) =
-                          compileCoreExpr scope scope.length a ++ tail := by
-                        simp only [compileCoreExpr, hta, tail]
+                      have hsh : compileCoreExprLayout L optI32 vb scope scope.length (.castE ty0 a) =
+                          compileCoreExprLayout L optI32 vb scope scope.length a ++ tail := by
+                        simp only [compileCoreExprLayout, hta, tail]
                         by_cases hv : (ty0 == .void) = true
                         · simp [hv]
                         · simp only [hv, Bool.false_eq_true, ↓reduceIte]
                           cases srcTy <;> cases tyToWTy ty0 <;> simp [t32, t64, List.append_assoc]
                       rw [hsh] at hbody ⊢
-                      obtain ⟨kA, lA, hlmA, hckA, hsA⟩ := stepN_evalExpr mod kind slices scope env mem hnd hwf hb32
+                      obtain ⟨kA, lA, hlmA, hckA, hsA⟩ := stepN_evalExpr L hL optI32 vb mod kind slices scope env mem hnd hwf hvb hb32
                         a srcTy (.scalar ba) cA pre (tail ++ post) st s0
                         hokA hta hevA hpre hlm hmem (by simpa [List.append_assoc] using hbody) hpc hstack
                       let stA : WState := { st with
-                        pc := pre.length + (compileCoreExpr scope scope.length a).length,
+                        pc := pre.length + (compileCoreExprLayout L optI32 vb scope scope.length a).length,
                         locals := lA, stack := s0 ++ [wasmValOfTy srcTy (.scalar ba)] }
                       obtain ⟨l', hl'l, hl'p, hfeT⟩ := flatExec_castTail scope.length srcTy ty0 ba v' lA s0
                         hsrcOk hdst hckA hof (by rw [hlmA.1]; omega) hb32
-                      have hsT := hfeT mod (pre ++ compileCoreExpr scope scope.length a) post stA
+                      have hsT := hfeT mod (pre ++ compileCoreExprLayout L optI32 vb scope scope.length a) post stA
                         (by change mod.funcBodies.getD st.func [] = _; simpa [tail, List.append_assoc] using hbody)
                         (by simp [stA]) rfl rfl
                       have htot := stepN_trans hsA hsT
                       refine ⟨kA + tail.length, l', localsMatch_of_pres hlmA hl'l hl'p, checkTy_of_ofTy hof, ?_⟩
-                      have hpc_e : (pre ++ compileCoreExpr scope scope.length a).length + tail.length =
-                          pre.length + (compileCoreExpr scope scope.length a ++ tail).length := by
+                      have hpc_e : (pre ++ compileCoreExprLayout L optI32 vb scope scope.length a).length + tail.length =
+                          pre.length + (compileCoreExprLayout L optI32 vb scope scope.length a ++ tail).length := by
                         simp [List.length_append]; omega
                       rw [← hpc_e]; exact htot
   | .enumMk ty0 tag p, ty, val, cov, pre, post, st, s0, hok, hty, hev, hpre, hlm, hmem, hbody, hpc, hstack => by
@@ -4151,24 +5273,24 @@ theorem stepN_evalExpr (mod : AuditModule) (kind : FnKind)
           | none => simp [hfa] at hpt
           | some pt =>
               rw [hfa, beq_iff_eq] at hpt
-              obtain ⟨kP, lP, hlmP, hckP, hsP⟩ := stepN_evalExpr mod kind slices scope env mem hnd hwf hb32
+              obtain ⟨kP, lP, hlmP, hckP, hsP⟩ := stepN_evalExpr L hL optI32 vb mod kind slices scope env mem hnd hwf hvb hb32
                 p pt vp cp pre ([.drop_, .i32Const (BitVec.ofNat 32 tag)] ++ post)
                 st s0 hokP hpt hevP hpre hlm hmem
-                (by simpa [compileCoreExpr, List.append_assoc] using hbody) hpc hstack
+                (by simpa [compileCoreExprLayout, List.append_assoc] using hbody) hpc hstack
               let stP : WState := { st with
-                pc := pre.length + (compileCoreExpr scope scope.length p).length,
+                pc := pre.length + (compileCoreExprLayout L optI32 vb scope scope.length p).length,
                 locals := lP, stack := s0 ++ [wasmValOfTy pt vp] }
-              have hsT := (fe_drop (fe_i32Const fe_nil)) mod (pre ++ compileCoreExpr scope scope.length p) post stP
-                (by change mod.funcBodies.getD st.func [] = _; simpa [compileCoreExpr, List.append_assoc] using hbody)
+              have hsT := (fe_drop (fe_i32Const fe_nil)) mod (pre ++ compileCoreExprLayout L optI32 vb scope scope.length p) post stP
+                (by change mod.funcBodies.getD st.func [] = _; simpa [compileCoreExprLayout, List.append_assoc] using hbody)
                 (by simp [stP]) rfl rfl
               have htot := stepN_trans hsP hsT
               have hckE : checkTy (.enumVal tag vp) (.enumTy n ps) = true := by
                 change (match fieldAt ps tag with | some t => decide (tag < n) && checkTy vp t | none => false) = true
                 simp [htag, hfa, hckP]
               refine ⟨kP + 2, lP, hlmP, hckE, ?_⟩
-              have hpc_e : (pre ++ compileCoreExpr scope scope.length p).length + 2 =
-                  pre.length + (compileCoreExpr scope scope.length (.enumMk (.enumTy n ps) tag p)).length := by
-                simp [compileCoreExpr, List.length_append]; omega
+              have hpc_e : (pre ++ compileCoreExprLayout L optI32 vb scope scope.length p).length + 2 =
+                  pre.length + (compileCoreExprLayout L optI32 vb scope scope.length (.enumMk (.enumTy n ps) tag p)).length := by
+                simp [compileCoreExprLayout, List.length_append]; omega
               simp only [wasmValOfTy, ← hpc_e]; exact htot
       | _ => simp [runtimeExprOk] at hok
   | .structMk ty0 fs, ty, val, cov, pre, post, st, s0, hok, hty, hev, hpre, hlm, hmem, hbody, hpc, hstack => by
@@ -4177,27 +5299,30 @@ theorem stepN_evalExpr (mod : AuditModule) (kind : FnKind)
       obtain ⟨⟨vs, cs⟩, hevF, rfl, rfl⟩ := hev
       cases ty0 with
       | structTy ts =>
-          obtain ⟨kF, lF, hlmF, hckF, hsF⟩ := stepN_evalExprDropList mod kind slices scope env mem hnd hwf hb32
+          obtain ⟨kF, lF, hlmF, hckF, hsF⟩ := stepN_evalExprDropList L hL optI32 vb mod kind slices scope env mem hnd hwf hvb hb32
             fs ts vs cs pre ([.i32Const 0] ++ post) st s0
             hok hevF hpre hlm hmem
-            (by simpa [compileCoreExpr, List.append_assoc] using hbody) hpc hstack
+            (by simpa [compileCoreExprLayout, List.append_assoc] using hbody) hpc hstack
           let stF : WState := { st with
-            pc := pre.length + (compileCoreDropList scope scope.length fs).length, locals := lF, stack := s0 }
-          have hsT := (fe_i32Const fe_nil) mod (pre ++ compileCoreDropList scope scope.length fs) post stF
-            (by change mod.funcBodies.getD st.func [] = _; simpa [compileCoreExpr, List.append_assoc] using hbody)
+            pc := pre.length + (compileCoreDropListLayout L optI32 vb scope scope.length fs).length, locals := lF, stack := s0 }
+          have hsT := (fe_i32Const fe_nil) mod (pre ++ compileCoreDropListLayout L optI32 vb scope scope.length fs) post stF
+            (by change mod.funcBodies.getD st.func [] = _; simpa [compileCoreExprLayout, List.append_assoc] using hbody)
             (by simp [stF]) rfl rfl
           have htot := stepN_trans hsF hsT
           have hckS : checkTy (.structVal (ValList.ofList vs)) (.structTy ts) = true := hckF
           refine ⟨kF + 1, lF, hlmF, hckS, ?_⟩
-          have hpc_e : (pre ++ compileCoreDropList scope scope.length fs).length + 1 =
-              pre.length + (compileCoreExpr scope scope.length (.structMk (.structTy ts) fs)).length := by
-            simp [compileCoreExpr, List.length_append]; omega
+          have hpc_e : (pre ++ compileCoreDropListLayout L optI32 vb scope scope.length fs).length + 1 =
+              pre.length + (compileCoreExprLayout L optI32 vb scope scope.length (.structMk (.structTy ts) fs)).length := by
+            simp [compileCoreExprLayout, List.length_append]; omega
           simp only [wasmValOfTy, ← hpc_e]; exact htot
       | _ => simp [runtimeExprOk] at hok
 
-theorem stepN_evalExprList (mod : AuditModule) (kind : FnKind)
+theorem stepN_evalExprList (L : MemoryLayout) (hL : L.valid = true)
+    (optI32 : Bool) (vb : VarBounds)
+    (mod : AuditModule) (kind : FnKind)
     (slices : List SliceRef) (scope : Scope) (env : Env) (mem : Mem)
-    (hnd : (scope.map Prod.fst).Nodup) (hwf : mem.WF)
+    (hnd : (scope.map Prod.fst).Nodup) (hwf : mem.WFLayout L)
+    (hvb : optI32 = true → BoundsHold scope env vb)
     (hb32 : scope.length + 10 < 4294967296) :
     ∀ (es : ExprList) (params : List (String × Ty)) (vals : List Val) (cov : CovMask)
       (pre post : List AuditInstr) (st : WState) (s0 : List WVal),
@@ -4205,8 +5330,8 @@ theorem stepN_evalExprList (mod : AuditModule) (kind : FnKind)
       evalExprList kind slices env mem es = some (vals, cov) →
       PreOk pre →
       LocalsMatch scope env st.locals →
-      st.mem = wasmMemOf mem →
-      mod.funcBodies.getD st.func [] = pre ++ compileCoreList scope scope.length es ++ post →
+      st.mem = wasmMemOfLayout L mem →
+      mod.funcBodies.getD st.func [] = pre ++ compileCoreListLayout L optI32 vb scope scope.length es ++ post →
       st.pc = pre.length →
       st.stack = s0 →
       ∃ k locs',
@@ -4214,7 +5339,7 @@ theorem stepN_evalExprList (mod : AuditModule) (kind : FnKind)
         vals.length = params.length ∧
         (∀ i (hi : i < params.length), checkTy (vals.getD i .voidVal) (params[i]).2 = true) ∧
         stepN mod k st = some { st with
-          pc := pre.length + (compileCoreList scope scope.length es).length,
+          pc := pre.length + (compileCoreListLayout L optI32 vb scope scope.length es).length,
           locals := locs',
           stack := s0 ++ List.zipWith (fun p v => wasmValOfTy p.2 v) params vals }
   | .nil, params, vals, cov, pre, post, st, s0, hok, hev, _, hlm, _, _, hpc, hstack => by
@@ -4224,7 +5349,7 @@ theorem stepN_evalExprList (mod : AuditModule) (kind : FnKind)
           simp only [evalExprList, Option.some.injEq, Prod.mk.injEq] at hev
           obtain ⟨rfl, rfl⟩ := hev
           refine ⟨0, st.locals, hlm, rfl, (fun _ hi => by cases hi), ?_⟩
-          cases st; simp only [stepN, compileCoreList, List.length_nil, Nat.add_zero,
+          cases st; simp only [stepN, compileCoreListLayout, List.length_nil, Nat.add_zero,
             List.zipWith_nil_left, List.append_nil] at hpc hstack ⊢; subst hpc hstack; rfl
   | .cons e rest, params, vals, cov, pre, post, st, s0, hok, hev, hpre, hlm, hmem, hbody, hpc, hstack => by
       cases params with
@@ -4241,34 +5366,37 @@ theorem stepN_evalExprList (mod : AuditModule) (kind : FnKind)
               | some p2 =>
                   rw [h1, h2] at hev; simp only [Option.some.injEq, Prod.mk.injEq] at hev
                   obtain ⟨rfl, rfl⟩ := hev
-                  obtain ⟨k1, l1, hlm1, hck1, hs1⟩ := stepN_evalExpr mod kind slices scope env mem hnd hwf hb32
-                    e p.2 p1.1 p1.2 pre (compileCoreList scope scope.length rest ++ post) st s0
+                  obtain ⟨k1, l1, hlm1, hck1, hs1⟩ := stepN_evalExpr L hL optI32 vb mod kind slices scope env mem hnd hwf hvb hb32
+                    e p.2 p1.1 p1.2 pre (compileCoreListLayout L optI32 vb scope scope.length rest ++ post) st s0
                     hokE hte h1 hpre hlm hmem
-                    (by simpa [compileCoreList, List.append_assoc] using hbody) hpc hstack
+                    (by simpa [compileCoreListLayout, List.append_assoc] using hbody) hpc hstack
                   let st1 : WState := { st with
-                    pc := pre.length + (compileCoreExpr scope scope.length e).length,
+                    pc := pre.length + (compileCoreExprLayout L optI32 vb scope scope.length e).length,
                     locals := l1, stack := s0 ++ [wasmValOfTy p.2 p1.1] }
-                  obtain ⟨k2, l2, hlm2, hlen2, hck2, hs2⟩ := stepN_evalExprList mod kind slices scope env mem hnd hwf hb32
-                    rest ps p2.1 p2.2 (pre ++ compileCoreExpr scope scope.length e) post st1 (s0 ++ [wasmValOfTy p.2 p1.1])
-                    hokR h2 (preOk_append_balanced hpre (compileCoreExpr_balanced scope scope.length e)) hlm1 hmem
-                    (by change mod.funcBodies.getD st.func [] = _; simpa [compileCoreList, List.append_assoc] using hbody)
+                  obtain ⟨k2, l2, hlm2, hlen2, hck2, hs2⟩ := stepN_evalExprList L hL optI32 vb mod kind slices scope env mem hnd hwf hvb hb32
+                    rest ps p2.1 p2.2 (pre ++ compileCoreExprLayout L optI32 vb scope scope.length e) post st1 (s0 ++ [wasmValOfTy p.2 p1.1])
+                    hokR h2 (preOk_append_balanced hpre (compileCoreExprLayout_balanced L optI32 vb scope scope.length e)) hlm1 hmem
+                    (by change mod.funcBodies.getD st.func [] = _; simpa [compileCoreListLayout, List.append_assoc] using hbody)
                     (by simp [st1]) rfl
                   refine ⟨k1 + k2, l2, hlm2, by simp [hlen2], ?_, ?_⟩
                   · intro i hi; cases i with
                     | zero => simpa using hck1
                     | succ i' => simpa using hck2 i' (by simp at hi; omega)
                   · have htot := stepN_trans hs1 hs2
-                    have hpc_e : (pre ++ compileCoreExpr scope scope.length e).length + (compileCoreList scope scope.length rest).length =
-                        pre.length + (compileCoreList scope scope.length (.cons e rest)).length := by
-                      simp [compileCoreList, List.length_append]; omega
+                    have hpc_e : (pre ++ compileCoreExprLayout L optI32 vb scope scope.length e).length + (compileCoreListLayout L optI32 vb scope scope.length rest).length =
+                        pre.length + (compileCoreListLayout L optI32 vb scope scope.length (.cons e rest)).length := by
+                      simp [compileCoreListLayout, List.length_append]; omega
                     have hst_e : s0 ++ [wasmValOfTy p.2 p1.1] ++ List.zipWith (fun p v => wasmValOfTy p.2 v) ps p2.1 =
                         s0 ++ List.zipWith (fun p v => wasmValOfTy p.2 v) (p :: ps) (p1.1 :: p2.1) := by
                       simp [List.append_assoc]
                     rw [← hpc_e, ← hst_e]; exact htot
 
-theorem stepN_evalExprDropList (mod : AuditModule) (kind : FnKind)
+theorem stepN_evalExprDropList (L : MemoryLayout) (hL : L.valid = true)
+    (optI32 : Bool) (vb : VarBounds)
+    (mod : AuditModule) (kind : FnKind)
     (slices : List SliceRef) (scope : Scope) (env : Env) (mem : Mem)
-    (hnd : (scope.map Prod.fst).Nodup) (hwf : mem.WF)
+    (hnd : (scope.map Prod.fst).Nodup) (hwf : mem.WFLayout L)
+    (hvb : optI32 = true → BoundsHold scope env vb)
     (hb32 : scope.length + 10 < 4294967296) :
     ∀ (es : ExprList) (ts : TyList) (vals : List Val) (cov : CovMask)
       (pre post : List AuditInstr) (st : WState) (s0 : List WVal),
@@ -4276,15 +5404,15 @@ theorem stepN_evalExprDropList (mod : AuditModule) (kind : FnKind)
       evalExprList kind slices env mem es = some (vals, cov) →
       PreOk pre →
       LocalsMatch scope env st.locals →
-      st.mem = wasmMemOf mem →
-      mod.funcBodies.getD st.func [] = pre ++ compileCoreDropList scope scope.length es ++ post →
+      st.mem = wasmMemOfLayout L mem →
+      mod.funcBodies.getD st.func [] = pre ++ compileCoreDropListLayout L optI32 vb scope scope.length es ++ post →
       st.pc = pre.length →
       st.stack = s0 →
       ∃ k locs',
         LocalsMatch scope env locs' ∧
         checkValList (ValList.ofList vals) ts = true ∧
         stepN mod k st = some { st with
-          pc := pre.length + (compileCoreDropList scope scope.length es).length,
+          pc := pre.length + (compileCoreDropListLayout L optI32 vb scope scope.length es).length,
           locals := locs',
           stack := s0 }
   | .nil, ts, vals, cov, pre, post, st, s0, hok, hev, _, hlm, _, _, hpc, hstack => by
@@ -4294,7 +5422,7 @@ theorem stepN_evalExprDropList (mod : AuditModule) (kind : FnKind)
           simp only [evalExprList, Option.some.injEq, Prod.mk.injEq] at hev
           obtain ⟨rfl, rfl⟩ := hev
           refine ⟨0, st.locals, hlm, rfl, ?_⟩
-          cases st; simp only [stepN, compileCoreDropList, List.length_nil, Nat.add_zero] at hpc hstack ⊢
+          cases st; simp only [stepN, compileCoreDropListLayout, List.length_nil, Nat.add_zero] at hpc hstack ⊢
           subst hpc hstack; rfl
   | .cons e rest, ts, vals, cov, pre, post, st, s0, hok, hev, hpre, hlm, hmem, hbody, hpc, hstack => by
       cases ts with
@@ -4311,33 +5439,33 @@ theorem stepN_evalExprDropList (mod : AuditModule) (kind : FnKind)
               | some p2 =>
                   rw [h1, h2] at hev; simp only [Option.some.injEq, Prod.mk.injEq] at hev
                   obtain ⟨rfl, rfl⟩ := hev
-                  obtain ⟨k1, l1, hlm1, hck1, hs1⟩ := stepN_evalExpr mod kind slices scope env mem hnd hwf hb32
-                    e t p1.1 p1.2 pre ([.drop_] ++ compileCoreDropList scope scope.length rest ++ post) st s0
+                  obtain ⟨k1, l1, hlm1, hck1, hs1⟩ := stepN_evalExpr L hL optI32 vb mod kind slices scope env mem hnd hwf hvb hb32
+                    e t p1.1 p1.2 pre ([.drop_] ++ compileCoreDropListLayout L optI32 vb scope scope.length rest ++ post) st s0
                     hokE hte h1 hpre hlm hmem
-                    (by simpa [compileCoreDropList, List.append_assoc] using hbody) hpc hstack
+                    (by simpa [compileCoreDropListLayout, List.append_assoc] using hbody) hpc hstack
                   let st1 : WState := { st with
-                    pc := pre.length + (compileCoreExpr scope scope.length e).length,
+                    pc := pre.length + (compileCoreExprLayout L optI32 vb scope scope.length e).length,
                     locals := l1, stack := s0 ++ [wasmValOfTy t p1.1] }
-                  have hsDrop := (fe_drop fe_nil) mod (pre ++ compileCoreExpr scope scope.length e)
-                    (compileCoreDropList scope scope.length rest ++ post) st1
-                    (by change mod.funcBodies.getD st.func [] = _; simpa [compileCoreDropList, List.append_assoc] using hbody)
+                  have hsDrop := (fe_drop fe_nil) mod (pre ++ compileCoreExprLayout L optI32 vb scope scope.length e)
+                    (compileCoreDropListLayout L optI32 vb scope scope.length rest ++ post) st1
+                    (by change mod.funcBodies.getD st.func [] = _; simpa [compileCoreDropListLayout, List.append_assoc] using hbody)
                     (by simp [st1]) rfl rfl
                   let st2 : WState := { st1 with
-                    pc := (pre ++ compileCoreExpr scope scope.length e).length + 1, stack := s0 }
-                  obtain ⟨k2, l2, hlm2, hck2, hs2⟩ := stepN_evalExprDropList mod kind slices scope env mem hnd hwf hb32
-                    rest ts' p2.1 p2.2 (pre ++ compileCoreExpr scope scope.length e ++ [.drop_]) post st2 s0
-                    hokR h2 (preOk_append_balanced (preOk_append_balanced hpre (compileCoreExpr_balanced scope scope.length e)) (.flat AuditInstr.drop_ trivial))
+                    pc := (pre ++ compileCoreExprLayout L optI32 vb scope scope.length e).length + 1, stack := s0 }
+                  obtain ⟨k2, l2, hlm2, hck2, hs2⟩ := stepN_evalExprDropList L hL optI32 vb mod kind slices scope env mem hnd hwf hvb hb32
+                    rest ts' p2.1 p2.2 (pre ++ compileCoreExprLayout L optI32 vb scope scope.length e ++ [.drop_]) post st2 s0
+                    hokR h2 (preOk_append_balanced (preOk_append_balanced hpre (compileCoreExprLayout_balanced L optI32 vb scope scope.length e)) (.flat AuditInstr.drop_ trivial))
                     hlm1 hmem
-                    (by change mod.funcBodies.getD st.func [] = _; simpa [compileCoreDropList, List.append_assoc] using hbody)
+                    (by change mod.funcBodies.getD st.func [] = _; simpa [compileCoreDropListLayout, List.append_assoc] using hbody)
                     (by simp [st2, List.length_append]; omega) rfl
                   refine ⟨k1 + 1 + k2, l2, hlm2, ?_, ?_⟩
                   · change (checkTy p1.1 t && checkValList (ValList.ofList p2.1) ts') = true
                     simp [hck1, hck2]
                   · have htot := stepN_trans (stepN_trans hs1 hsDrop) hs2
-                    have hpc_e : (pre ++ compileCoreExpr scope scope.length e ++ [AuditInstr.drop_]).length +
-                        (compileCoreDropList scope scope.length rest).length =
-                        pre.length + (compileCoreDropList scope scope.length (.cons e rest)).length := by
-                      simp [compileCoreDropList, List.length_append]; omega
+                    have hpc_e : (pre ++ compileCoreExprLayout L optI32 vb scope scope.length e ++ [AuditInstr.drop_]).length +
+                        (compileCoreDropListLayout L optI32 vb scope scope.length rest).length =
+                        pre.length + (compileCoreDropListLayout L optI32 vb scope scope.length (.cons e rest)).length := by
+                      simp [compileCoreDropListLayout, List.length_append]; omega
                     rw [← hpc_e]; exact htot
 end
 
@@ -4486,6 +5614,37 @@ theorem localsMatch_envInit_nil (f : CoreFn)
       List.getElem?_map, List.getElem?_eq_getElem hj, Option.map_some, Option.map_some,
       wasmValOfTy_zeroValOfTy]
 
+theorem boundsHold_initFnBounds (f : CoreFn) (args : List Val)
+    (hnd : ((f.params ++ f.locals).map Prod.fst).Nodup) :
+    BoundsHold (f.params ++ f.locals) (envInit f args) (initFnBounds f) := by
+  intro x lo hi hlu
+  have hmem := vbLookup_mem (initFnBounds f) x (lo, hi) hlu
+  unfold initFnBounds at hmem
+  obtain ⟨⟨nx, tyx⟩, hp_mem, hfm⟩ := List.mem_filterMap.mp hmem
+  by_cases hc : (tyx == .i32 && scopeTy (f.params ++ f.locals) nx == some .i32) = true
+  · simp only [hc, ↓reduceIte, Option.some.injEq, Prod.mk.injEq] at hfm
+    obtain ⟨rfl, rfl, rfl⟩ := hfm
+    simp only [Bool.and_eq_true, beq_iff_eq] at hc
+    obtain ⟨rfl, hsty⟩ := hc
+    obtain ⟨j, hj, hget⟩ := List.mem_iff_getElem.mp hp_mem
+    have hfst : (envInit f args).map Prod.fst = (f.params ++ f.locals).map Prod.fst := by
+      simp [envInit, List.map_append, envOfParams_map_fst, List.map_map, Function.comp_def]
+    have hnd_env : ((envInit f args).map Prod.fst).Nodup := hfst ▸ hnd
+    have helen : (envInit f args).length = f.params.length + f.locals.length := by
+      simp [envInit, envOfParams_length]
+    have hi_lt : f.params.length + j < (envInit f args).length := by omega
+    have hlu_env := envLookup_nodup_getElem (envInit f args) hnd_env (f.params.length + j) hi_lt
+    have hei : (envInit f args)[f.params.length + j]'hi_lt = (nx, zeroValOfTy .i32) := by
+      simp only [envInit]
+      rw [List.getElem_append_right (by rw [envOfParams_length]; omega)]
+      simp only [envOfParams_length, Nat.add_sub_cancel_left, List.getElem_map, hget]
+    rw [hei] at hlu_env
+    refine ⟨hsty, 0, hlu_env, by decide, by decide, by decide⟩
+  · have hcf : (tyx == .i32 && scopeTy (f.params ++ f.locals) nx == some .i32) = false :=
+      Bool.eq_false_iff.mpr hc
+    simp only [hcf, Bool.false_eq_true, ↓reduceIte] at hfm
+    cases hfm
+
 def compileDevFnTab (prog : CoreProg) : List (String × Nat) :=
   (List.range prog.fns.length).map (fun i => ((prog.fns.getD i default).name, i))
 
@@ -4564,12 +5723,12 @@ theorem lookupFn_getElem_nodup (prog : CoreProg) (hnd : (prog.fns.map CoreFn.nam
   have hnm : (prog.fns[fIdx]).name = name := by rw [heq, hmem.2]
   rw [← hnm]; exact fnIdxOf_range_nodup prog.fns hnd fIdx hi
 
-theorem export_find_compileDev (prog : CoreProg)
+theorem export_find_compileDevLayout (L : MemoryLayout) (optI32 : Bool) (prog : CoreProg)
     (hnd : (prog.fns.map (fun f => sanitizeExportName f.name)).Nodup)
     (fIdx : Nat) (hi : fIdx < prog.fns.length) :
-    ((compileDev prog).exports.find? (fun e => e.1 == sanitizeExportName (prog.fns[fIdx]).name)).map Prod.snd =
+    ((compileDevLayout L optI32 prog).exports.find? (fun e => e.1 == sanitizeExportName (prog.fns[fIdx]).name)).map Prod.snd =
       some fIdx := by
-  simp only [compileDev]
+  simp only [compileDevLayout]
   have hgen : ∀ (k : Nat) (hk : k ≤ prog.fns.length), fIdx < k →
       (((List.range k).map (fun j => (sanitizeExportName (prog.fns.getD j default).name, j))).find?
         (fun e => e.1 == sanitizeExportName (prog.fns[fIdx]).name)).map Prod.snd = some fIdx := by
@@ -4606,6 +5765,13 @@ theorem export_find_compileDev (prog : CoreProg)
           simp [List.find?, List.getD_eq_getElem?_getD, List.getElem?_eq_getElem hi]
   exact hgen prog.fns.length (Nat.le_refl _) hi
 
+theorem export_find_compileDev (prog : CoreProg)
+    (hnd : (prog.fns.map (fun f => sanitizeExportName f.name)).Nodup)
+    (fIdx : Nat) (hi : fIdx < prog.fns.length) :
+    ((compileDev prog).exports.find? (fun e => e.1 == sanitizeExportName (prog.fns[fIdx]).name)).map Prod.snd =
+      some fIdx :=
+  export_find_compileDevLayout MemoryLayout.defaultMicro false prog hnd fIdx hi
+
 theorem le_list_sum_of_mem : ∀ {l : List Nat} {x : Nat}, x ∈ l → x ≤ l.sum
   | [], _, h => by cases h
   | a :: rest, x, h => by
@@ -4615,17 +5781,22 @@ theorem le_list_sum_of_mem : ∀ {l : List Nat} {x : Nat}, x ∈ l → x ≤ l.s
       · omega
       · have := le_list_sum_of_mem h; omega
 
-theorem progSize_fn_bound (prog : CoreProg) (hsz : progSize prog ≤ 1000)
+theorem progSize_fn_bound_layout (bound : Nat) (prog : CoreProg) (hsz : progSize prog ≤ bound)
     (f : CoreFn) (hf : f ∈ prog.fns) :
-    1 + f.params.length + f.locals.length + f.name.toList.length + stmtSize2 f.body ≤ 1000 := by
+    1 + f.params.length + f.locals.length + f.name.toList.length + stmtSize2 f.body ≤ bound := by
   have hle : (1 + f.params.length + f.locals.length + f.name.toList.length + stmtSize2 f.body) ≤
       (prog.fns.map (fun f =>
         1 + f.params.length + f.locals.length + f.name.toList.length + stmtSize2 f.body)).sum :=
     le_list_sum_of_mem (List.mem_map.mpr ⟨f, hf, rfl⟩)
   unfold progSize at hsz; omega
 
-theorem progSize_fns_len (prog : CoreProg) (hsz : progSize prog ≤ 1000) :
-    prog.fns.length ≤ 1000 := by
+theorem progSize_fn_bound (prog : CoreProg) (hsz : progSize prog ≤ 1000)
+    (f : CoreFn) (hf : f ∈ prog.fns) :
+    1 + f.params.length + f.locals.length + f.name.toList.length + stmtSize2 f.body ≤ 1000 :=
+  progSize_fn_bound_layout 1000 prog hsz f hf
+
+theorem progSize_fns_len_layout (bound : Nat) (prog : CoreProg) (hsz : progSize prog ≤ bound) :
+    prog.fns.length ≤ bound := by
   have hge : ∀ (l : List CoreFn), l.length ≤
       (l.map (fun f =>
         1 + f.params.length + f.locals.length + f.name.toList.length + stmtSize2 f.body)).sum := by
@@ -4633,6 +5804,10 @@ theorem progSize_fns_len (prog : CoreProg) (hsz : progSize prog ≤ 1000) :
     | nil => simp
     | cons f rest ih => simp; omega
   have := hge prog.fns; unfold progSize at hsz; omega
+
+theorem progSize_fns_len (prog : CoreProg) (hsz : progSize prog ≤ 1000) :
+    prog.fns.length ≤ 1000 :=
+  progSize_fns_len_layout 1000 prog hsz
 
 mutual
 def stmtNestDepth : CoreStmt → Nat
@@ -5224,16 +6399,18 @@ theorem breakInv_mono {inLoop : Bool} {bd : Option Nat} {labs : List WLabel}
       obtain ⟨hl, hd, brLab, hget, ha, hh, hil⟩ := h
       exact ⟨hl, by omega, brLab, hget, ha, hh, hil⟩
 
-def StmtOutcome (mod : AuditModule) (scope : Scope) (retTy : Ty)
+def StmtOutcomeLayout (L : MemoryLayout) (optI32 : Bool) (vbOut : VarBounds)
+    (mod : AuditModule) (scope : Scope) (retTy : Ty)
     (endPc : Nat) (st0 : WState) (breakDepth : Option Nat)
     (env' : Env) (mem' : Mem) (flow : Flow) : Prop :=
-  mem'.WF ∧
+  mem'.WFLayout L ∧
   match flow with
   | .normal =>
+      (optI32 = true → BoundsHold scope env' vbOut) ∧
       ∃ k locs',
         LocalsMatch scope env' locs' ∧
         stepN mod k st0 = some { st0 with
-          pc := endPc, locals := locs', stack := [], mem := wasmMemOf mem' }
+          pc := endPc, locals := locs', stack := [], mem := wasmMemOfLayout L mem' }
   | .breakF =>
       ∃ d brLab,
         breakDepth = some d ∧
@@ -5243,36 +6420,60 @@ def StmtOutcome (mod : AuditModule) (scope : Scope) (retTy : Ty)
           LocalsMatch scope env' locs' ∧
           stepN mod k st0 = some { st0 with
             pc := brLab.target, locals := locs', stack := [],
-            labels := st0.labels.drop (d + 1), mem := wasmMemOf mem' }
+            labels := st0.labels.drop (d + 1), mem := wasmMemOfLayout L mem' }
   | .returnF v =>
       checkTy v retTy = true ∧
       ∃ k stRet,
         stRet.func = st0.func ∧
         stRet.calls = st0.calls ∧
         stRet.globals = st0.globals ∧
-        stRet.mem = wasmMemOf mem' ∧
+        stRet.mem = wasmMemOfLayout L mem' ∧
         stRet.stack = [wasmValOfTy retTy v] ∧
         (mod.funcBodies.getD st0.func [])[stRet.pc]? = some .return_ ∧
         stepN mod k st0 = some stRet
 
+theorem compileDevLayout_funcSig (L : MemoryLayout) (optI32 : Bool)
+    (prog : CoreProg) (fIdx : Nat) (hi : fIdx < prog.fns.length) :
+    funcSig (compileDevLayout L optI32 prog) fIdx =
+      some ((prog.fns[fIdx]).params.map (fun p => tyToWTy p.2), [tyToWTy (prog.fns[fIdx]).retTy]) := by
+  simp [funcSig, compileDevLayout, List.getElem?_range hi, List.getElem?_map, List.getElem?_eq_getElem hi]
+
+theorem compileDevLayout_funcBody (L : MemoryLayout) (optI32 : Bool)
+    (prog : CoreProg) (fIdx : Nat) (hi : fIdx < prog.fns.length) :
+    (compileDevLayout L optI32 prog).funcBodies[fIdx]? =
+      some (compileFnBodyLayout L optI32 (compileDevFnTab prog) prog.fns[fIdx]) := by
+  simp [compileDevLayout, compileDevFnTab, List.getElem?_map, List.getElem?_eq_getElem hi]
+
+theorem compileDevLayout_funcBody_getD (L : MemoryLayout) (optI32 : Bool)
+    (prog : CoreProg) (fIdx : Nat) (hi : fIdx < prog.fns.length) :
+    (compileDevLayout L optI32 prog).funcBodies.getD fIdx [] =
+      compileFnBodyLayout L optI32 (compileDevFnTab prog) prog.fns[fIdx] := by
+  rw [List.getD_eq_getElem?_getD, compileDevLayout_funcBody L optI32 prog fIdx hi]; rfl
+
+theorem compileDevLayout_funcLocals_getD (L : MemoryLayout) (optI32 : Bool)
+    (prog : CoreProg) (fIdx : Nat) (hi : fIdx < prog.fns.length) :
+    (compileDevLayout L optI32 prog).funcLocals.getD fIdx [] =
+      (prog.fns[fIdx]).locals.map (fun p => tyToWTy p.2) ++ scratchLocalTys := by
+  rw [List.getD_eq_getElem?_getD]
+  simp [compileDevLayout, List.getElem?_map, List.getElem?_eq_getElem hi]
+
 theorem compileDev_funcSig (prog : CoreProg) (fIdx : Nat) (hi : fIdx < prog.fns.length) :
     funcSig (compileDev prog) fIdx =
-      some ((prog.fns[fIdx]).params.map (fun p => tyToWTy p.2), [tyToWTy (prog.fns[fIdx]).retTy]) := by
-  simp [funcSig, compileDev, List.getElem?_range hi, List.getElem?_map, List.getElem?_eq_getElem hi]
+      some ((prog.fns[fIdx]).params.map (fun p => tyToWTy p.2), [tyToWTy (prog.fns[fIdx]).retTy]) :=
+  compileDevLayout_funcSig MemoryLayout.defaultMicro false prog fIdx hi
 
 theorem compileDev_funcBody (prog : CoreProg) (fIdx : Nat) (hi : fIdx < prog.fns.length) :
-    (compileDev prog).funcBodies[fIdx]? = some (compileFnBody (compileDevFnTab prog) prog.fns[fIdx]) := by
-  simp [compileDev, compileDevFnTab, List.getElem?_map, List.getElem?_eq_getElem hi]
+    (compileDev prog).funcBodies[fIdx]? = some (compileFnBody (compileDevFnTab prog) prog.fns[fIdx]) :=
+  compileDevLayout_funcBody MemoryLayout.defaultMicro false prog fIdx hi
 
 theorem compileDev_funcBody_getD (prog : CoreProg) (fIdx : Nat) (hi : fIdx < prog.fns.length) :
-    (compileDev prog).funcBodies.getD fIdx [] = compileFnBody (compileDevFnTab prog) prog.fns[fIdx] := by
-  rw [List.getD_eq_getElem?_getD, compileDev_funcBody prog fIdx hi]; rfl
+    (compileDev prog).funcBodies.getD fIdx [] = compileFnBody (compileDevFnTab prog) prog.fns[fIdx] :=
+  compileDevLayout_funcBody_getD MemoryLayout.defaultMicro false prog fIdx hi
 
 theorem compileDev_funcLocals_getD (prog : CoreProg) (fIdx : Nat) (hi : fIdx < prog.fns.length) :
     (compileDev prog).funcLocals.getD fIdx [] =
-      (prog.fns[fIdx]).locals.map (fun p => tyToWTy p.2) ++ scratchLocalTys := by
-  rw [List.getD_eq_getElem?_getD]
-  simp [compileDev, List.getElem?_map, List.getElem?_eq_getElem hi]
+      (prog.fns[fIdx]).locals.map (fun p => tyToWTy p.2) ++ scratchLocalTys :=
+  compileDevLayout_funcLocals_getD MemoryLayout.defaultMicro false prog fIdx hi
 
 theorem evalWasmFuel_of_stepN_done (mod : AuditModule) :
     ∀ (k : Nat) (st stEnd : WState) (vals : List WVal),
@@ -5292,9 +6493,10 @@ theorem evalWasmFuel_of_stepN_done (mod : AuditModule) :
       | done _ => rw [h1] at hs; cases hs
       | trap => rw [h1] at hs; cases hs
 
-/-- Helper for `compileArmsCore` parameterized by a statement-simulation oracle
+/-- Helper for `compileArmsCoreLayout` parameterized by a statement-simulation oracle
     at the inner fuel level. -/
-theorem stepN_evalArms (prog : CoreProg) (kind : FnKind) (slices : List SliceRef)
+theorem stepN_evalArms (L : MemoryLayout) (optI32 : Bool) (vb : VarBounds)
+    (prog : CoreProg) (kind : FnKind) (slices : List SliceRef)
     (scope : Scope) (retTy : Ty) (env env' : Env) (mem mem' : Mem) (cov : CovMask) (flow : Flow)
     (is64 : Bool) (scrutLoc : Nat) (hscr32 : scrutLoc < 4294967296) (tag : Nat) (defaultS : CoreStmt)
     (ihStmt : ∀ (s : CoreStmt) (inLoop : Bool) (bd : Option Nat) (pre post : List AuditInstr) (st : WState),
@@ -5303,14 +6505,14 @@ theorem stepN_evalArms (prog : CoreProg) (kind : FnKind) (slices : List SliceRef
       BreakInv inLoop bd st.labels (stmtNestDepth s) →
       PreOk pre →
       LocalsMatch scope env st.locals →
-      st.mem = wasmMemOf mem →
-      (compileDev prog).funcBodies.getD st.func [] =
-        pre ++ compileStmtCore (compileDevFnTab prog) scope scope.length bd s ++ post →
+      st.mem = wasmMemOfLayout L mem →
+      (compileDevLayout L optI32 prog).funcBodies.getD st.func [] =
+        pre ++ compileStmtCoreLayout L optI32 (compileDevFnTab prog) scope scope.length vb bd s ++ post →
       st.pc = pre.length →
       st.stack = [] →
       evalStmt prog fuel_inner kind slices env mem s = some (env', mem', cov, flow) →
-      StmtOutcome (compileDev prog) scope retTy
-        (pre.length + (compileStmtCore (compileDevFnTab prog) scope scope.length bd s).length)
+      StmtOutcomeLayout L optI32 (stepBoundsStmt scope vb s) (compileDevLayout L optI32 prog) scope retTy
+        (pre.length + (compileStmtCoreLayout L optI32 (compileDevFnTab prog) scope scope.length vb bd s).length)
         st bd env' mem' flow) :
     ∀ (arms : ArmList) (inLoop : Bool) (bd : Option Nat) (pre post : List AuditInstr) (st : WState),
       runtimeArmsOk prog scope retTy inLoop arms = true →
@@ -5321,33 +6523,33 @@ theorem stepN_evalArms (prog : CoreProg) (kind : FnKind) (slices : List SliceRef
       LocalsMatch scope env st.locals →
       (if is64 then tag < 2 ^ 64 ∧ st.locals[scrutLoc]? = some (.i64 (BitVec.ofNat 64 tag))
        else tag < 2 ^ 32 ∧ st.locals[scrutLoc]? = some (.i32 (BitVec.ofNat 32 tag))) →
-      st.mem = wasmMemOf mem →
-      (compileDev prog).funcBodies.getD st.func [] =
-        pre ++ compileArmsCore (compileDevFnTab prog) scope scope.length bd is64 scrutLoc arms defaultS ++ post →
+      st.mem = wasmMemOfLayout L mem →
+      (compileDevLayout L optI32 prog).funcBodies.getD st.func [] =
+        pre ++ compileArmsCoreLayout L optI32 (compileDevFnTab prog) scope scope.length vb bd is64 scrutLoc arms defaultS ++ post →
       st.pc = pre.length →
       st.stack = [] →
       evalStmt prog fuel_inner kind slices env mem (match findArm arms tag with | some b => b | none => defaultS) =
         some (env', mem', cov, flow) →
-      StmtOutcome (compileDev prog) scope retTy
-        (pre.length + (compileArmsCore (compileDevFnTab prog) scope scope.length bd is64 scrutLoc arms defaultS).length)
+      StmtOutcomeLayout L optI32 (stepBoundsArms scope vb arms defaultS) (compileDevLayout L optI32 prog) scope retTy
+        (pre.length + (compileArmsCoreLayout L optI32 (compileDevFnTab prog) scope scope.length vb bd is64 scrutLoc arms defaultS).length)
         st bd env' mem' flow
   | .nil, inLoop, bd, pre, post, st, _, hokD, hndA, hbi, hpre, hlm, _, hmem, hbody, hpc, hst, hev => by
-      simp only [findArm, compileArmsCore, armsNestDepth] at hev hbody hndA hbi ⊢
+      simp only [findArm, compileArmsCoreLayout, armsNestDepth, stepBoundsArms] at hev hbody hndA hbi ⊢
       exact ihStmt defaultS inLoop bd pre post st hokD hndA hbi hpre hlm hmem hbody hpc hst hev
   | .cons armTag armBody rest, inLoop, bd, pre, post, st, hokA, hokD, hndA, hbi, hpre, hlm, hscr, hmem, hbody, hpc, hst, hev => by
-      let mod := compileDev prog
+      let mod := compileDevLayout L optI32 prog
       let fnTab := compileDevFnTab prog
       let bd' := bd.map (· + 1)
       let cmpCode : List AuditInstr :=
         if is64 then [.localGet scrutLoc, .i64Const (BitVec.ofNat 64 armTag), .i64Eq]
         else [.localGet scrutLoc, .i32Const (BitVec.ofNat 32 armTag), .i32Eq]
-      let bCode := compileStmtCore fnTab scope scope.length bd' armBody
-      let rCode := compileArmsCore fnTab scope scope.length bd' is64 scrutLoc rest defaultS
+      let bCode := compileStmtCoreLayout L optI32 fnTab scope scope.length vb bd' armBody
+      let rCode := compileArmsCoreLayout L optI32 fnTab scope scope.length vb bd' is64 scrutLoc rest defaultS
       simp only [runtimeArmsOk, Bool.and_eq_true, decide_eq_true_eq] at hokA
       obtain ⟨⟨htag32, hokB⟩, hokR⟩ := hokA
-      have hsh : compileArmsCore fnTab scope scope.length bd is64 scrutLoc (.cons armTag armBody rest) defaultS =
+      have hsh : compileArmsCoreLayout L optI32 fnTab scope scope.length vb bd is64 scrutLoc (.cons armTag armBody rest) defaultS =
           cmpCode ++ [.if_ [] []] ++ bCode ++ [.else_] ++ rCode ++ [.end_] := by
-        simp [compileArmsCore, cmpCode, bd', bCode, rCode, List.append_assoc]
+        simp [compileArmsCoreLayout, cmpCode, bd', bCode, rCode, List.append_assoc]
       have hcmp_bal : IsBalanced cmpCode := by
         cases is64
         · exact IsBalanced.append (.flat (AuditInstr.localGet scrutLoc) trivial)
@@ -5356,8 +6558,8 @@ theorem stepN_evalArms (prog : CoreProg) (kind : FnKind) (slices : List SliceRef
         · exact IsBalanced.append (.flat (AuditInstr.localGet scrutLoc) trivial)
             (IsBalanced.append (.flat (AuditInstr.i64Const (BitVec.ofNat 64 armTag)) trivial)
               (.flat AuditInstr.i64Eq trivial))
-      have hb_bal : IsBalanced bCode := compileStmtCore_balanced fnTab scope scope.length bd' armBody
-      have hr_bal : IsBalanced rCode := compileArmsCore_balanced fnTab scope scope.length bd' is64 scrutLoc rest defaultS hscr32
+      have hb_bal : IsBalanced bCode := compileStmtCoreLayout_balanced L optI32 fnTab scope scope.length vb bd' armBody
+      have hr_bal : IsBalanced rCode := compileArmsCoreLayout_balanced L optI32 fnTab scope scope.length vb bd' is64 scrutLoc rest defaultS hscr32
       -- Step 1: evaluate `cmpCode` (3 flat instructions) -> pushes `.i32 (if armTag = tag then 1 else 0)`
       have hcmp_fe : ∃ c : BitVec 32, (c ≠ 0 ↔ armTag = tag) ∧
           FlatExec cmpCode st.locals [] st.locals [.i32 c] := by
@@ -5399,7 +6601,7 @@ theorem stepN_evalArms (prog : CoreProg) (kind : FnKind) (slices : List SliceRef
       let stCmp : WState := { st with pc := pre.length + cmpCode.length, stack := [.i32 c] }
       have hpreCmp : PreOk (pre ++ cmpCode) := preOk_append_balanced hpre hcmp_bal
       have hendPc_eq : (pre ++ cmpCode).length + 1 + bCode.length + 1 + rCode.length + 1 =
-          pre.length + (compileArmsCore fnTab scope scope.length bd is64 scrutLoc (.cons armTag armBody rest) defaultS).length := by
+          pre.length + (compileArmsCoreLayout L optI32 fnTab scope scope.length vb bd is64 scrutLoc (.cons armTag armBody rest) defaultS).length := by
         rw [hsh]; simp [List.length_append]; omega
       let labIf : WLabel := ⟨(pre ++ cmpCode).length + 1 + bCode.length + 1 + rCode.length + 1, 0, 0, false⟩
       by_cases hhit : armTag = tag
@@ -5426,18 +6628,19 @@ theorem stepN_evalArms (prog : CoreProg) (kind : FnKind) (slices : List SliceRef
         refine ⟨hout.1, ?_⟩
         cases flow with
         | normal =>
-            obtain ⟨kB, lB, hlmB, hsB⟩ := hout.2
+            obtain ⟨hvbB, kB, lB, hlmB, hsB⟩ := hout.2
             let stElse : WState := { stIn with
               pc := (pre ++ cmpCode ++ [AuditInstr.if_ [] []]).length + bCode.length,
-              locals := lB, stack := [], mem := wasmMemOf mem' }
+              locals := lB, stack := [], mem := wasmMemOfLayout L mem' }
             have hsElse := stepN_one mod stElse _ (step_else_jump mod stElse
               (pre ++ cmpCode ++ [AuditInstr.if_ [] []] ++ bCode) (rCode ++ [.end_] ++ post) labIf st.labels
               (by change mod.funcBodies.getD st.func [] = _; simpa [mod, fnTab, hsh, List.append_assoc] using hbody)
               (by simp [stElse, List.length_append]; omega) rfl)
-            refine ⟨cmpCode.length + 1 + kB + 1, lB, hlmB, ?_⟩
+            refine ⟨fun hopt => by simp only [stepBoundsArms]; exact boundsHold_join_left (hvbB hopt),
+              cmpCode.length + 1 + kB + 1, lB, hlmB, ?_⟩
             have htot := stepN_trans (stepN_trans hstIn hsB) hsElse
             have hlt : labIf.target = pre.length +
-                (compileArmsCore fnTab scope scope.length bd is64 scrutLoc (.cons armTag armBody rest) defaultS).length := hendPc_eq
+                (compileArmsCoreLayout L optI32 fnTab scope scope.length vb bd is64 scrutLoc (.cons armTag armBody rest) defaultS).length := hendPc_eq
             simpa [stIn, stElse, hlt] using htot
         | breakF =>
             obtain ⟨d', brLab, hbd', hlab', ha, hh, hil, kB, lB, hlmB, hsB⟩ := hout.2
@@ -5473,7 +6676,7 @@ theorem stepN_evalArms (prog : CoreProg) (kind : FnKind) (slices : List SliceRef
           breakInv_push_label labIf hbi (by simp only [armsNestDepth, Nat.max_def]; split <;> omega)
         have hpreEl : PreOk (pre ++ cmpCode ++ [AuditInstr.if_ [] []] ++ bCode ++ [AuditInstr.else_]) :=
           preOk_append_else (preOk_append_balanced (preOk_append_if hpreCmp [] []) hb_bal)
-        have hout := stepN_evalArms prog kind slices scope retTy env env' mem mem' cov flow
+        have hout := stepN_evalArms L optI32 vb prog kind slices scope retTy env env' mem mem' cov flow
           is64 scrutLoc hscr32 tag defaultS ihStmt rest inLoop bd'
           (pre ++ cmpCode ++ [AuditInstr.if_ [] []] ++ bCode ++ [AuditInstr.else_]) ([.end_] ++ post) stEl
           hokR hokD (by simp only [armsNestDepth, Nat.max_def] at hndA; split at hndA <;> omega) hbiR hpreEl hlm hscr hmem
@@ -5482,18 +6685,19 @@ theorem stepN_evalArms (prog : CoreProg) (kind : FnKind) (slices : List SliceRef
         refine ⟨hout.1, ?_⟩
         cases flow with
         | normal =>
-            obtain ⟨kR, lR, hlmR, hsR⟩ := hout.2
+            obtain ⟨hvbR, kR, lR, hlmR, hsR⟩ := hout.2
             let stEnd : WState := { stEl with
               pc := (pre ++ cmpCode ++ [AuditInstr.if_ [] []] ++ bCode ++ [AuditInstr.else_]).length + rCode.length,
-              locals := lR, stack := [], mem := wasmMemOf mem' }
+              locals := lR, stack := [], mem := wasmMemOfLayout L mem' }
             have hsEnd := stepN_one mod stEnd _ (step_end_pop mod stEnd
               (pre ++ cmpCode ++ [AuditInstr.if_ [] []] ++ bCode ++ [AuditInstr.else_] ++ rCode) post labIf st.labels
               (by change mod.funcBodies.getD st.func [] = _; simpa [mod, fnTab, hsh, List.append_assoc] using hbody)
               (by simp [stEnd, List.length_append]; omega) rfl)
-            refine ⟨cmpCode.length + 1 + kR + 1, lR, hlmR, ?_⟩
+            refine ⟨fun hopt => by simp only [stepBoundsArms]; exact boundsHold_join_right (hvbR hopt),
+              cmpCode.length + 1 + kR + 1, lR, hlmR, ?_⟩
             have htot := stepN_trans (stepN_trans hstEl hsR) hsEnd
             have hpc_e : (pre ++ cmpCode ++ [AuditInstr.if_ [] []] ++ bCode ++ [AuditInstr.else_] ++ rCode).length + 1 =
-                pre.length + (compileArmsCore fnTab scope scope.length bd is64 scrutLoc (.cons armTag armBody rest) defaultS).length := by
+                pre.length + (compileArmsCoreLayout L optI32 fnTab scope scope.length vb bd is64 scrutLoc (.cons armTag armBody rest) defaultS).length := by
               rw [hsh]; simp [List.length_append]; omega
             rw [hpc_e] at htot; simpa [stEl, stEnd] using htot
         | breakF =>
@@ -5513,65 +6717,72 @@ theorem stepN_evalArms (prog : CoreProg) (kind : FnKind) (slices : List SliceRef
 /-- Master fuel-inductive forward simulation for `evalStmt` and `evalWhile` across
     ALL post-comptime statements (including `callStmt`, `whileStmt`, `matchStmt`,
     `catchBreak`, `ifStmt`, `store`, `assign`, `returnStmt`, `breakStmt`, `skip`,
-    `bakeLut`). -/
-theorem stepN_evalStmt_while (prog : CoreProg) (hprog : RuntimeProgOk prog) :
+    `bakeLut`), parameterized by ANY valid `MemoryLayout L` and optional certified
+    overflow-free `i32` lowering (`optI32`). -/
+theorem stepN_evalStmt_while (L : MemoryLayout) (hL : L.valid = true) (optI32 : Bool)
+    (prog : CoreProg) (hprog : RuntimeProgOkLayout L prog) :
     ∀ (fuel : Nat),
       (∀ (kind : FnKind) (slices : List SliceRef) (scope : Scope) (retTy : Ty)
-          (inLoop : Bool) (bd : Option Nat) (s : CoreStmt)
+          (vb : VarBounds) (inLoop : Bool) (bd : Option Nat) (s : CoreStmt)
           (env env' : Env) (mem mem' : Mem) (cov : CovMask) (flow : Flow)
           (pre post : List AuditInstr) (st : WState),
         (scope.map Prod.fst).Nodup →
         (∀ p ∈ scope, isValueTy p.2 = true) →
         scope.length + 10 < 4294967296 →
-        mem.WF →
+        mem.WFLayout L →
+        (optI32 = true → BoundsHold scope env vb) →
         runtimeStmtOk prog scope retTy inLoop s = true →
         stmtNestDepth s < 2 ^ 30 →
         BreakInv inLoop bd st.labels (stmtNestDepth s) →
         PreOk pre →
         LocalsMatch scope env st.locals →
-        st.mem = wasmMemOf mem →
-        (compileDev prog).funcBodies.getD st.func [] =
-          pre ++ compileStmtCore (compileDevFnTab prog) scope scope.length bd s ++ post →
+        st.mem = wasmMemOfLayout L mem →
+        (compileDevLayout L optI32 prog).funcBodies.getD st.func [] =
+          pre ++ compileStmtCoreLayout L optI32 (compileDevFnTab prog) scope scope.length vb bd s ++ post →
         st.pc = pre.length →
         st.stack = [] →
         evalStmt prog fuel kind slices env mem s = some (env', mem', cov, flow) →
-        StmtOutcome (compileDev prog) scope retTy
-          (pre.length + (compileStmtCore (compileDevFnTab prog) scope scope.length bd s).length)
+        StmtOutcomeLayout L optI32 (stepBoundsStmt scope vb s) (compileDevLayout L optI32 prog) scope retTy
+          (pre.length + (compileStmtCoreLayout L optI32 (compileDevFnTab prog) scope scope.length vb bd s).length)
           st bd env' mem' flow) ∧
       (∀ (kind : FnKind) (slices : List SliceRef) (scope : Scope) (retTy : Ty)
-          (cnt : Nat) (cond : CoreExpr) (body : CoreStmt)
+          (vbInv : VarBounds) (cnt : Nat) (cond : CoreExpr) (body : CoreStmt)
           (env env' : Env) (mem mem' : Mem) (cov : CovMask) (flow : Flow)
           (pre post : List AuditInstr) (st : WState) (labOut : WLabel) (labs : List WLabel),
         (scope.map Prod.fst).Nodup →
         (∀ p ∈ scope, isValueTy p.2 = true) →
         scope.length + 10 < 4294967296 →
-        mem.WF →
+        mem.WFLayout L →
+        (optI32 = true → BoundsHold scope env vbInv) →
+        (optI32 = true → vbSubset (stepBoundsStmt scope (refineCond scope vbInv cond) body) vbInv = true) →
         runtimeStmtOk prog scope retTy false (.whileStmt cond body) = true →
         stmtNestDepth body < 2 ^ 30 →
         PreOk pre →
         LocalsMatch scope env st.locals →
-        st.mem = wasmMemOf mem →
+        st.mem = wasmMemOfLayout L mem →
+        let vbBody := if optI32 then refineCond scope vbInv cond else []
         let loopBody :=
-          compileCoreExpr scope scope.length cond ++
+          compileCoreExprLayout L optI32 vbInv scope scope.length cond ++
           condToI32Code scope.length (typeOfExpr scope cond) ++
           [.i32Eqz, .brIf 1] ++
-          compileStmtCore (compileDevFnTab prog) scope scope.length (some 1) body ++
+          compileStmtCoreLayout L optI32 (compileDevFnTab prog) scope scope.length vbBody (some 1) body ++
           [.br 0]
-        (compileDev prog).funcBodies.getD st.func [] =
+        (compileDevLayout L optI32 prog).funcBodies.getD st.func [] =
           pre ++ loopBody ++ [.end_, .end_] ++ post →
         st.pc = pre.length →
         st.stack = [] →
         st.labels = ⟨pre.length, 0, 0, true⟩ :: labOut :: labs →
         labOut.arity = 0 → labOut.height = 0 → labOut.isLoop = false →
         evalWhile prog fuel kind slices cnt env mem cond body = some (env', mem', cov, flow) →
-        mem'.WF ∧
+        mem'.WFLayout L ∧
         match flow with
         | .normal =>
+            (optI32 = true → BoundsHold scope env' (if hasBreakStmt body then [] else vbInv)) ∧
             ∃ k locs',
               LocalsMatch scope env' locs' ∧
-              stepN (compileDev prog) k st = some { st with
+              stepN (compileDevLayout L optI32 prog) k st = some { st with
                 pc := labOut.target, locals := locs', stack := [],
-                labels := labs, mem := wasmMemOf mem' }
+                labels := labs, mem := wasmMemOfLayout L mem' }
         | .breakF => False
         | .returnF v =>
             checkTy v retTy = true ∧
@@ -5579,51 +6790,53 @@ theorem stepN_evalStmt_while (prog : CoreProg) (hprog : RuntimeProgOk prog) :
               stRet.func = st.func ∧
               stRet.calls = st.calls ∧
               stRet.globals = st.globals ∧
-              stRet.mem = wasmMemOf mem' ∧
+              stRet.mem = wasmMemOfLayout L mem' ∧
               stRet.stack = [wasmValOfTy retTy v] ∧
-              ((compileDev prog).funcBodies.getD st.func [])[stRet.pc]? = some .return_ ∧
-              stepN (compileDev prog) k st = some stRet) := by
-  let mod := compileDev prog
+              ((compileDevLayout L optI32 prog).funcBodies.getD st.func [])[stRet.pc]? = some .return_ ∧
+              stepN (compileDevLayout L optI32 prog) k st = some stRet) := by
+  let mod := compileDevLayout L optI32 prog
   let fnTab := compileDevFnTab prog
+  have hmaxAst : L.maxAstNodes ≤ 16384 := maxAstNodes_le_of_valid L hL
   intro fuel
   induction fuel with
   | zero =>
       constructor
-      · intro _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ hev; simp [evalStmt] at hev
-      · intro _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ hev; simp [evalWhile] at hev
+      · intro _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ hev; simp [evalStmt] at hev
+      · intros; simp [evalWhile] at *
   | succ fuel ih =>
       obtain ⟨ihS, ihW⟩ := ih
       constructor
       · -- Statement simulation at `fuel + 1`
-        intro kind slices scope retTy inLoop bd s env env' mem mem' cov flow pre post st
-          hnd hval hb32 hwf hok hndep hbi hpre hlm hmem hbody hpc hst hev
+        intro kind slices scope retTy vb inLoop bd s env env' mem mem' cov flow pre post st
+          hnd hval hb32 hwf hvb hok hndep hbi hpre hlm hmem hbody hpc hst hev
         cases s with
         | skip =>
             simp only [evalStmt, Option.some.injEq, Prod.mk.injEq] at hev
             obtain ⟨rfl, rfl, rfl, rfl⟩ := hev
-            refine ⟨hwf, 0, st.locals, hlm, ?_⟩
-            cases st; simp only [stepN, compileStmtCore, List.length_nil, Nat.add_zero] at hpc hst hmem ⊢
+            refine ⟨hwf, by simpa [stepBoundsStmt] using hvb, 0, st.locals, hlm, ?_⟩
+            cases st; simp only [stepN, compileStmtCoreLayout, List.length_nil, Nat.add_zero] at hpc hst hmem ⊢
             subst hpc hst hmem; rfl
         | bakeLut _ _ =>
             simp only [evalStmt, Option.some.injEq, Prod.mk.injEq] at hev
             obtain ⟨rfl, rfl, rfl, rfl⟩ := hev
-            refine ⟨hwf, 0, st.locals, hlm, ?_⟩
-            cases st; simp only [stepN, compileStmtCore, List.length_nil, Nat.add_zero] at hpc hst hmem ⊢
+            refine ⟨hwf, by simpa [stepBoundsStmt] using hvb, 0, st.locals, hlm, ?_⟩
+            cases st; simp only [stepN, compileStmtCoreLayout, List.length_nil, Nat.add_zero] at hpc hst hmem ⊢
             subst hpc hst hmem; rfl
         | assignComptime _ _ _ | comptimeFor _ _ _ _ =>
             simp [runtimeStmtOk] at hok
         | seq a b =>
             simp only [runtimeStmtOk, Bool.and_eq_true] at hok
             simp only [evalStmt] at hev
+            let vb1 := if optI32 then stepBoundsStmt scope vb a else []
             cases h1 : evalStmt prog fuel kind slices env mem a with
             | none => simp [h1] at hev
             | some r1 =>
                 rcases r1 with ⟨e1, m1, c1, f1⟩; rw [h1] at hev
                 have hbiA := breakInv_mono hbi (by simp only [stmtNestDepth]; exact Nat.le_max_left _ _)
-                have houtA := ihS kind slices scope retTy inLoop bd a env e1 mem m1 c1 f1 pre
-                  (compileStmtCore fnTab scope scope.length bd b ++ post) st
-                  hnd hval hb32 hwf hok.1 (Nat.lt_of_le_of_lt (Nat.le_max_left _ _) hndep) hbiA hpre hlm hmem
-                  (by simpa [mod, fnTab, compileStmtCore, List.append_assoc] using hbody) hpc hst h1
+                have houtA := ihS kind slices scope retTy vb inLoop bd a env e1 mem m1 c1 f1 pre
+                  (compileStmtCoreLayout L optI32 fnTab scope scope.length vb1 bd b ++ post) st
+                  hnd hval hb32 hwf hvb hok.1 (Nat.lt_of_le_of_lt (Nat.le_max_left _ _) hndep) hbiA hpre hlm hmem
+                  (by simpa [mod, fnTab, vb1, compileStmtCoreLayout, List.append_assoc] using hbody) hpc hst h1
                 cases f1 with
                 | returnF v =>
                     simp only [Option.some.injEq, Prod.mk.injEq] at hev
@@ -5641,26 +6854,31 @@ theorem stepN_evalStmt_while (prog : CoreProg) (hprog : RuntimeProgOk prog) :
                         rcases r2 with ⟨e2, m2, c2, f2⟩; rw [h2] at hev
                         simp only [Option.some.injEq, Prod.mk.injEq] at hev
                         obtain ⟨rfl, rfl, rfl, rfl⟩ := hev
-                        obtain ⟨hwf1, kA, lA, hlmA, hsA⟩ := houtA
+                        obtain ⟨hwf1, hvb1_raw, kA, lA, hlmA, hsA⟩ := houtA
+                        have hvb1 : optI32 = true → BoundsHold scope e1 vb1 := fun hopt => by
+                          simp only [vb1, hopt, ↓reduceIte]; exact hvb1_raw hopt
                         let stA : WState := { st with
-                          pc := pre.length + (compileStmtCore fnTab scope scope.length bd a).length,
-                          locals := lA, stack := [], mem := wasmMemOf m1 }
-                        have hpreB := preOk_append_balanced hpre (compileStmtCore_balanced fnTab scope scope.length bd a)
+                          pc := pre.length + (compileStmtCoreLayout L optI32 fnTab scope scope.length vb bd a).length,
+                          locals := lA, stack := [], mem := wasmMemOfLayout L m1 }
+                        have hpreB := preOk_append_balanced hpre (compileStmtCoreLayout_balanced L optI32 fnTab scope scope.length vb bd a)
                         have hbiB := breakInv_mono hbi (by simp only [stmtNestDepth]; exact Nat.le_max_right _ _)
-                        have houtB := ihS kind slices scope retTy inLoop bd b e1 e2 m1 m2 c2 f2
-                          (pre ++ compileStmtCore fnTab scope scope.length bd a) post stA
-                          hnd hval hb32 hwf1 hok.2 (Nat.lt_of_le_of_lt (Nat.le_max_right _ _) hndep) hbiB hpreB hlmA rfl
-                          (by change mod.funcBodies.getD st.func [] = _; simpa [mod, fnTab, compileStmtCore, List.append_assoc] using hbody)
+                        have houtB := ihS kind slices scope retTy vb1 inLoop bd b e1 e2 m1 m2 c2 f2
+                          (pre ++ compileStmtCoreLayout L optI32 fnTab scope scope.length vb bd a) post stA
+                          hnd hval hb32 hwf1 hvb1 hok.2 (Nat.lt_of_le_of_lt (Nat.le_max_right _ _) hndep) hbiB hpreB hlmA rfl
+                          (by change mod.funcBodies.getD st.func [] = _; simpa [mod, fnTab, vb1, compileStmtCoreLayout, List.append_assoc] using hbody)
                           (by simp [stA]) rfl h2
                         refine ⟨houtB.1, ?_⟩
                         cases f2 with
                         | normal =>
-                            obtain ⟨kB, lB, hlmB, hsB⟩ := houtB.2
-                            refine ⟨kA + kB, lB, hlmB, ?_⟩
-                            have hpc_e : (pre ++ compileStmtCore fnTab scope scope.length bd a).length +
-                                (compileStmtCore fnTab scope scope.length bd b).length =
-                                pre.length + (compileStmtCore fnTab scope scope.length bd (.seq a b)).length := by
-                              simp [compileStmtCore, List.length_append]; omega
+                            obtain ⟨hvb2, kB, lB, hlmB, hsB⟩ := houtB.2
+                            refine ⟨fun hopt => by
+                              have h := hvb2 hopt
+                              simpa [vb1, hopt, stepBoundsStmt] using h,
+                              kA + kB, lB, hlmB, ?_⟩
+                            have hpc_e : (pre ++ compileStmtCoreLayout L optI32 fnTab scope scope.length vb bd a).length +
+                                (compileStmtCoreLayout L optI32 fnTab scope scope.length vb1 bd b).length =
+                                pre.length + (compileStmtCoreLayout L optI32 fnTab scope scope.length vb bd (.seq a b)).length := by
+                              simp [compileStmtCoreLayout, vb1, List.length_append]; omega
                             have htot := stepN_trans hsA hsB
                             rw [hpc_e] at htot; simpa [stA, fnTab] using htot
                         | breakF =>
@@ -5705,27 +6923,44 @@ theorem stepN_evalStmt_while (prog : CoreProg) (hprog : RuntimeProgOk prog) :
                     obtain ⟨hidx_lt, hidx_eq⟩ := nameIndex_nodup_getElem scope name tyE hnd hst_ty
                     have hmod : nameIndex (scope.map Prod.fst) name % 4294967296 =
                         nameIndex (scope.map Prod.fst) name := Nat.mod_eq_of_lt (by omega)
-                    obtain ⟨kE, lE, hlmE, hckE, hsE⟩ := stepN_evalExpr mod kind slices scope env mem hnd hwf hb32
+                    obtain ⟨kE, lE, hlmE, hckE, hsE⟩ := stepN_evalExpr L hL optI32 vb mod kind slices scope env mem hnd hwf hvb hb32
                       e tyE vE cE pre ([.localSet (nameIndex (scope.map Prod.fst) name % 4294967296)] ++ post) st []
                       hokE htyEq hevE hpre hlm hmem
-                      (by simpa [mod, compileStmtCore, List.append_assoc] using hbody) hpc hst
+                      (by simpa [mod, compileStmtCoreLayout, List.append_assoc] using hbody) hpc hst
                     let stE : WState := { st with
-                      pc := pre.length + (compileCoreExpr scope scope.length e).length,
+                      pc := pre.length + (compileCoreExprLayout L optI32 vb scope scope.length e).length,
                       locals := lE, stack := [wasmValOfTy tyE vE] }
                     have hfeSet : FlatExec [.localSet (nameIndex (scope.map Prod.fst) name)] lE [wasmValOfTy tyE vE]
                         (lE.set (nameIndex (scope.map Prod.fst) name) (wasmValOfTy tyE vE)) [] := by
                       exact fe_localSet (s := []) (by rw [hlmE.1]; omega) fe_nil
-                    have hsSet := hfeSet mod (pre ++ compileCoreExpr scope scope.length e) post stE
-                      (by change mod.funcBodies.getD st.func [] = _; simpa [mod, compileStmtCore, hmod, List.append_assoc] using hbody)
+                    have hsSet := hfeSet mod (pre ++ compileCoreExprLayout L optI32 vb scope scope.length e) post stE
+                      (by change mod.funcBodies.getD st.func [] = _; simpa [mod, compileStmtCoreLayout, hmod, List.append_assoc] using hbody)
                       (by simp [stE]) rfl rfl
                     have hlm' : LocalsMatch scope (envSet env name vE)
                         (lE.set (nameIndex (scope.map Prod.fst) name) (wasmValOfTy tyE vE)) :=
                       localsMatch_assign hlmE hnd name tyE vE hst_ty hckE
-                    refine ⟨hwf, kE + 1, lE.set (nameIndex (scope.map Prod.fst) name) (wasmValOfTy tyE vE), hlm', ?_⟩
+                    have hvbOut : optI32 = true → BoundsHold scope (envSet env name vE) (stepBoundsStmt scope vb (.assign name e)) := by
+                      intro hopt
+                      simp only [stepBoundsStmt, hst_ty]
+                      by_cases hi32 : tyE = .i32
+                      · subst hi32
+                        simp only [beq_self_eq_true, ↓reduceIte]
+                        cases heiv : exprInterval scope vb e with
+                        | none => exact boundsHold_set_none (hvb hopt) name vE
+                        | some iv =>
+                            rcases iv with ⟨lo, hi⟩
+                            obtain ⟨bE, rfl, hlo, hhi⟩ := exprInterval_sound scope kind slices env mem vb
+                              (envTyped_of_localsMatch hnd hlm) (hvb hopt) e lo hi vE cE heiv hevE
+                            exact boundsHold_set_some (hvb hopt) name bE lo hi hst_ty hckE hlo hhi
+                      · have hne : (some tyE == some Ty.i32) = false := by
+                          rw [beq_eq_false_iff_ne]; intro h; injection h with h'; exact hi32 h'
+                        simp only [hne, Bool.false_eq_true, ↓reduceIte]
+                        exact boundsHold_erase (hvb hopt) name vE
+                    refine ⟨hwf, hvbOut, kE + 1, lE.set (nameIndex (scope.map Prod.fst) name) (wasmValOfTy tyE vE), hlm', ?_⟩
                     have htot := stepN_trans hsE hsSet
-                    have hpc_e : (pre ++ compileCoreExpr scope scope.length e).length + 1 =
-                        pre.length + (compileStmtCore fnTab scope scope.length bd (.assign name e)).length := by
-                      simp [compileStmtCore, List.length_append]; omega
+                    have hpc_e : (pre ++ compileCoreExprLayout L optI32 vb scope scope.length e).length + 1 =
+                        pre.length + (compileStmtCoreLayout L optI32 fnTab scope scope.length vb bd (.assign name e)).length := by
+                      simp [compileStmtCoreLayout, List.length_append]; omega
                     simp only [List.length_singleton] at htot
                     rw [hpc_e] at htot; simpa [stE, fnTab, hmem] using htot
         | store sl idx ty e =>
@@ -5774,20 +7009,19 @@ theorem stepN_evalStmt_while (prog : CoreProg) (hprog : RuntimeProgOk prog) :
                                           exact ⟨hc.1.1.1.1, hc.1.1.2, hm2.symm⟩
                                         · cases hsb
                                       obtain ⟨hmut, hib, hm2_eq⟩ := hsb_parts
-                                      have hbounds : (sl.off + bi.toNat) + ty.sizeOf ≤ segSize sl.seg := by
+                                      have hbounds : (sl.off + bi.toNat) + ty.sizeOf ≤ segSizeOf L sl.seg := by
                                         unfold SliceRef.inBounds at hib; rw [hwf sl.seg] at hib
                                         exact of_decide_eq_true hib
-                                      have hseg_lt : segSize sl.seg ≤ 4096 := by cases sl.seg <;> decide
-                                      let idxCode := compileCoreExpr scope scope.length idx ++ idxToI32 (some tyI)
+                                      let idxCode := compileCoreExprLayout L optI32 vb scope scope.length idx ++ idxToI32 (some tyI)
                                       let addrCode := if sl.off == 0 then idxCode else idxCode ++ [.i32Const (BitVec.ofNat 32 sl.off), .i32Add]
-                                      let eCode := compileCoreExpr scope scope.length e
-                                      let stCode := storeInstrFor ty (segBase sl.seg)
-                                      have hsh : compileStmtCore fnTab scope scope.length bd (.store sl idx ty e) =
+                                      let eCode := compileCoreExprLayout L optI32 vb scope scope.length e
+                                      let stCode := storeInstrFor ty (segBaseOf L sl.seg)
+                                      have hsh : compileStmtCoreLayout L optI32 fnTab scope scope.length vb bd (.store sl idx ty e) =
                                           addrCode ++ eCode ++ stCode := by
-                                        simp [compileStmtCore, hti, idxCode, addrCode, eCode, stCode]
+                                        simp [compileStmtCoreLayout, hti, idxCode, addrCode, eCode, stCode]
                                       have haddr_bal : IsBalanced addrCode := by
                                         have hi_bal : IsBalanced idxCode :=
-                                          IsBalanced.append (compileCoreExpr_balanced scope scope.length idx)
+                                          IsBalanced.append (compileCoreExprLayout_balanced L optI32 vb scope scope.length idx)
                                             (isBalanced_idxToI32 (some tyI))
                                         by_cases h0 : (sl.off == 0) = true
                                         · simp [addrCode, h0, hi_bal]
@@ -5803,37 +7037,37 @@ theorem stepN_evalStmt_while (prog : CoreProg) (hprog : RuntimeProgOk prog) :
                                         by_cases h0 : sl.off = 0
                                         · have hb0 : (sl.off == 0) = true := beq_iff_eq.mpr h0
                                           have haeq : addrCode = idxCode := by simp [addrCode, hb0]
-                                          obtain ⟨kI, lI, hlmI, hckI, hsI⟩ := stepN_evalExpr mod kind slices scope env mem hnd hwf hb32
+                                          obtain ⟨kI, lI, hlmI, hckI, hsI⟩ := stepN_evalExpr L hL optI32 vb mod kind slices scope env mem hnd hwf hvb hb32
                                             idx tyI (.scalar bi) cI pre (idxToI32 (some tyI) ++ eCode ++ stCode ++ post) st []
                                             hokIdx hti hevI hpre hlm hmem
                                             (by simpa [mod, fnTab, hsh, haeq, idxCode, List.append_assoc] using hbody) hpc hst
                                           let stI : WState := { st with
-                                            pc := pre.length + (compileCoreExpr scope scope.length idx).length,
+                                            pc := pre.length + (compileCoreExprLayout L optI32 vb scope scope.length idx).length,
                                             locals := lI, stack := [wasmValOfTy tyI (.scalar bi)] }
                                           have hsIdx := (flatExec_idxToI32 tyI bi lI [] hidxTyOk hckI) mod
-                                            (pre ++ compileCoreExpr scope scope.length idx) (eCode ++ stCode ++ post) stI
+                                            (pre ++ compileCoreExprLayout L optI32 vb scope scope.length idx) (eCode ++ stCode ++ post) stI
                                             (by change mod.funcBodies.getD st.func [] = _; simpa [mod, fnTab, hsh, haeq, idxCode, List.append_assoc] using hbody)
                                             (by simp [stI]) rfl rfl
                                           refine ⟨kI + (idxToI32 (some tyI)).length, lI, hlmI, ?_⟩
-                                          have hpc_a : (pre ++ compileCoreExpr scope scope.length idx).length + (idxToI32 (some tyI)).length =
+                                          have hpc_a : (pre ++ compileCoreExprLayout L optI32 vb scope scope.length idx).length + (idxToI32 (some tyI)).length =
                                               pre.length + addrCode.length := by rw [haeq]; simp [idxCode, List.length_append]; omega
                                           have htot := stepN_trans hsI hsIdx
                                           rw [hpc_a] at htot; simpa [stI, h0] using htot
                                         · have hb0 : (sl.off == 0) = false := beq_eq_false_iff_ne.mpr h0
                                           have haeq : addrCode = idxCode ++ [.i32Const (BitVec.ofNat 32 sl.off), .i32Add] := by
                                             simp [addrCode, hb0]
-                                          obtain ⟨kI, lI, hlmI, hckI, hsI⟩ := stepN_evalExpr mod kind slices scope env mem hnd hwf hb32
+                                          obtain ⟨kI, lI, hlmI, hckI, hsI⟩ := stepN_evalExpr L hL optI32 vb mod kind slices scope env mem hnd hwf hvb hb32
                                             idx tyI (.scalar bi) cI pre
                                             (idxToI32 (some tyI) ++ [.i32Const (BitVec.ofNat 32 sl.off), .i32Add] ++ eCode ++ stCode ++ post) st []
                                             hokIdx hti hevI hpre hlm hmem
                                             (by simpa [mod, fnTab, hsh, haeq, idxCode, List.append_assoc] using hbody) hpc hst
                                           let stI : WState := { st with
-                                            pc := pre.length + (compileCoreExpr scope scope.length idx).length,
+                                            pc := pre.length + (compileCoreExprLayout L optI32 vb scope scope.length idx).length,
                                             locals := lI, stack := [wasmValOfTy tyI (.scalar bi)] }
                                           have hfeAdd := fe_append (flatExec_idxToI32 tyI bi lI [] hidxTyOk hckI)
                                             (fe_i32Const (v := BitVec.ofNat 32 sl.off) (s := [.i32 (BitVec.ofNat 32 bi.toNat)])
                                               (fe_i32Add (s := []) fe_nil))
-                                          have hsAdd := hfeAdd mod (pre ++ compileCoreExpr scope scope.length idx)
+                                          have hsAdd := hfeAdd mod (pre ++ compileCoreExprLayout L optI32 vb scope scope.length idx)
                                             (eCode ++ stCode ++ post) stI
                                             (by change mod.funcBodies.getD st.func [] = _; simpa [mod, fnTab, hsh, haeq, idxCode, List.append_assoc] using hbody)
                                             (by simp [stI]) rfl rfl
@@ -5842,7 +7076,7 @@ theorem stepN_evalStmt_while (prog : CoreProg) (hprog : RuntimeProgOk prog) :
                                             apply BitVec.eq_of_toNat_eq
                                             simp [BitVec.toNat_add, BitVec.toNat_ofNat, Nat.add_comm]
                                           refine ⟨kI + (idxToI32 (some tyI) ++ [AuditInstr.i32Const (BitVec.ofNat 32 sl.off), AuditInstr.i32Add]).length, lI, hlmI, ?_⟩
-                                          have hpc_a : (pre ++ compileCoreExpr scope scope.length idx).length +
+                                          have hpc_a : (pre ++ compileCoreExprLayout L optI32 vb scope scope.length idx).length +
                                               (idxToI32 (some tyI) ++ [AuditInstr.i32Const (BitVec.ofNat 32 sl.off), AuditInstr.i32Add]).length =
                                               pre.length + addrCode.length := by rw [haeq]; simp [idxCode, List.length_append]; omega
                                           have htot := stepN_trans hsI hsAdd
@@ -5852,7 +7086,7 @@ theorem stepN_evalStmt_while (prog : CoreProg) (hprog : RuntimeProgOk prog) :
                                         pc := pre.length + addrCode.length, locals := lA,
                                         stack := [.i32 (BitVec.ofNat 32 (sl.off + bi.toNat))] }
                                       -- Step 2: evaluate `e` onto `[.i32 (off + bi)]`
-                                      obtain ⟨kE, lE, hlmE, hckE, hsE⟩ := stepN_evalExpr mod kind slices scope env mem hnd hwf hb32
+                                      obtain ⟨kE, lE, hlmE, hckE, hsE⟩ := stepN_evalExpr L hL optI32 vb mod kind slices scope env mem hnd hwf hvb hb32
                                         e ty (.scalar be) cE (pre ++ addrCode) (stCode ++ post) stA
                                         [.i32 (BitVec.ofNat 32 (sl.off + bi.toNat))]
                                         hokE hte hevE (preOk_append_balanced hpre haddr_bal) hlmA hmem
@@ -5862,7 +7096,7 @@ theorem stepN_evalStmt_while (prog : CoreProg) (hprog : RuntimeProgOk prog) :
                                         pc := (pre ++ addrCode).length + eCode.length, locals := lE,
                                         stack := [.i32 (BitVec.ofNat 32 (sl.off + bi.toNat)), wasmValOfTy ty (.scalar be)] }
                                       -- Step 3: execute `storeInstrFor`
-                                      obtain ⟨hwf2, hsSt⟩ := stepN_storeInstr mod stE (pre ++ addrCode ++ eCode) post
+                                      obtain ⟨hwf2, hsSt⟩ := stepN_storeInstrLayout L hL mod stE (pre ++ addrCode ++ eCode) post
                                         sl.seg ty mem (sl.off + bi.toNat) be [] hwf hsv hckE hbounds
                                         (by change mod.funcBodies.getD st.func [] = _; simpa [mod, fnTab, hsh, List.append_assoc] using hbody)
                                         (by simp [stE, stA, List.length_append]; omega) rfl hmem
@@ -5870,10 +7104,10 @@ theorem stepN_evalStmt_while (prog : CoreProg) (hprog : RuntimeProgOk prog) :
                                         cases sl; simp [eff] at hmut ⊢; exact hmut
                                       rw [heff_eq] at hm2_eq
                                       rw [hm2_eq]
-                                      refine ⟨hwf2, kA + kE + stCode.length, lE, hlmE, ?_⟩
+                                      refine ⟨hwf2, by simpa [stepBoundsStmt] using hvb, kA + kE + stCode.length, lE, hlmE, ?_⟩
                                       have htot := stepN_trans (stepN_trans hsA hsE) hsSt
                                       have hpc_e : (pre ++ addrCode ++ eCode).length + stCode.length =
-                                          pre.length + (compileStmtCore fnTab scope scope.length bd (.store sl idx ty e)).length := by
+                                          pre.length + (compileStmtCoreLayout L optI32 fnTab scope scope.length vb bd (.store sl idx ty e)).length := by
                                         rw [hsh]; simp [List.length_append]; omega
                                       rw [hpc_e] at htot; simpa [stA, stE, fnTab] using htot
                                 · cases hev
@@ -5886,7 +7120,7 @@ theorem stepN_evalStmt_while (prog : CoreProg) (hprog : RuntimeProgOk prog) :
                 obtain ⟨_, hd32, brLab, hlab, ha, hh, hil⟩ := hbi
                 have hmod : d % 4294967296 = d := Nat.mod_eq_of_lt (by omega)
                 have hsBr := stepN_one mod st _ (step_br_nonloop mod st pre post d brLab
-                  (by simpa [mod, compileStmtCore, hmod] using hbody) hpc hlab ha hh hil)
+                  (by simpa [mod, compileStmtCoreLayout, hmod] using hbody) hpc hlab ha hh hil)
                 exact ⟨hwf, d, brLab, rfl, hlab, ha, hh, hil, 1, st.locals, hlm, by simpa [hmem] using hsBr⟩
         | returnStmt e =>
             simp only [runtimeStmtOk, Bool.and_eq_true, beq_iff_eq] at hok
@@ -5898,17 +7132,17 @@ theorem stepN_evalStmt_while (prog : CoreProg) (hprog : RuntimeProgOk prog) :
                 obtain ⟨vE, cE⟩ := pE; rw [hevE] at hev
                 simp only [Option.some.injEq, Prod.mk.injEq] at hev
                 obtain ⟨rfl, rfl, rfl, rfl⟩ := hev
-                obtain ⟨kE, lE, hlmE, hckE, hsE⟩ := stepN_evalExpr mod kind slices scope env mem hnd hwf hb32
+                obtain ⟨kE, lE, hlmE, hckE, hsE⟩ := stepN_evalExpr L hL optI32 vb mod kind slices scope env mem hnd hwf hvb hb32
                   e retTy vE cE pre ([.return_] ++ post) st [] hokE hte hevE hpre hlm hmem
-                  (by simpa [mod, compileStmtCore, List.append_assoc] using hbody) hpc hst
+                  (by simpa [mod, compileStmtCoreLayout, List.append_assoc] using hbody) hpc hst
                 refine ⟨hwf, hckE, kE, { st with
-                  pc := pre.length + (compileCoreExpr scope scope.length e).length,
+                  pc := pre.length + (compileCoreExprLayout L optI32 vb scope scope.length e).length,
                   locals := lE, stack := [wasmValOfTy retTy vE] }, rfl, rfl, rfl, hmem, rfl, ?_, hsE⟩
-                have hget : (mod.funcBodies.getD st.func [])[(pre ++ compileCoreExpr scope scope.length e).length]? = some .return_ := by
+                have hget : (mod.funcBodies.getD st.func [])[(pre ++ compileCoreExprLayout L optI32 vb scope scope.length e).length]? = some .return_ := by
                   rw [show mod.funcBodies.getD st.func [] =
-                    (pre ++ compileCoreExpr scope scope.length e) ++ [.return_] ++ post by
-                    simpa [mod, compileStmtCore, List.append_assoc] using hbody]
-                  exact getElem?_pre_single (pre ++ compileCoreExpr scope scope.length e) post .return_
+                    (pre ++ compileCoreExprLayout L optI32 vb scope scope.length e) ++ [.return_] ++ post by
+                    simpa [mod, compileStmtCoreLayout, List.append_assoc] using hbody]
+                  exact getElem?_pre_single (pre ++ compileCoreExprLayout L optI32 vb scope scope.length e) post .return_
                 simpa [List.length_append] using hget
         | ifStmt cond t e =>
             simp only [runtimeStmtOk, Bool.and_eq_true] at hok
@@ -5928,14 +7162,15 @@ theorem stepN_evalStmt_while (prog : CoreProg) (hprog : RuntimeProgOk prog) :
                         rw [hscC] at hev; dsimp only at hev
                         have hvC := scalarOf_eq_some hscC; subst hvC
                         let bd' := bd.map (· + 1)
-                        let cCode := compileCoreExpr scope scope.length cond
+                        let vbt := if optI32 then refineCond scope vb cond else []
+                        let cCode := compileCoreExprLayout L optI32 vb scope scope.length cond
                         let c2i := condToI32Code scope.length (some tyC)
-                        let tCode := compileStmtCore fnTab scope scope.length bd' t
-                        let eCode := compileStmtCore fnTab scope scope.length bd' e
-                        have hsh : compileStmtCore fnTab scope scope.length bd (.ifStmt cond t e) =
+                        let tCode := compileStmtCoreLayout L optI32 fnTab scope scope.length vbt bd' t
+                        let eCode := compileStmtCoreLayout L optI32 fnTab scope scope.length vb bd' e
+                        have hsh : compileStmtCoreLayout L optI32 fnTab scope scope.length vb bd (.ifStmt cond t e) =
                             cCode ++ c2i ++ [.if_ [] []] ++ tCode ++ [.else_] ++ eCode ++ [.end_] := by
-                          simp [compileStmtCore, htc, bd', cCode, c2i, tCode, eCode, List.append_assoc]
-                        obtain ⟨kC, lC, hlmC, hckC, hsC⟩ := stepN_evalExpr mod kind slices scope env mem hnd hwf hb32
+                          simp [compileStmtCoreLayout, htc, bd', vbt, cCode, c2i, tCode, eCode, List.append_assoc]
+                        obtain ⟨kC, lC, hlmC, hckC, hsC⟩ := stepN_evalExpr L hL optI32 vb mod kind slices scope env mem hnd hwf hvb hb32
                           cond tyC (.scalar bc) cC pre (c2i ++ [.if_ [] []] ++ tCode ++ [.else_] ++ eCode ++ [.end_] ++ post) st []
                           hokC htc hevC hpre hlm hmem
                           (by simpa [mod, fnTab, hsh, List.append_assoc] using hbody) hpc hst
@@ -5949,13 +7184,13 @@ theorem stepN_evalStmt_while (prog : CoreProg) (hprog : RuntimeProgOk prog) :
                         let stI : WState := { st with pc := (pre ++ cCode).length + c2i.length, locals := lI, stack := [.i32 cv] }
                         have hstI : stepN mod (kC + c2i.length) st = some stI := by simpa [stC, stI] using stepN_trans hsC hsI
                         have hpreI : PreOk (pre ++ cCode ++ c2i) :=
-                          preOk_append_balanced (preOk_append_balanced hpre (compileCoreExpr_balanced scope scope.length cond))
+                          preOk_append_balanced (preOk_append_balanced hpre (compileCoreExprLayout_balanced L optI32 vb scope scope.length cond))
                             (isBalanced_condToI32Code scope.length (some tyC))
-                        have ht_bal := compileStmtCore_balanced fnTab scope scope.length bd' t
-                        have he_bal := compileStmtCore_balanced fnTab scope scope.length bd' e
+                        have ht_bal := compileStmtCoreLayout_balanced L optI32 fnTab scope scope.length vbt bd' t
+                        have he_bal := compileStmtCoreLayout_balanced L optI32 fnTab scope scope.length vb bd' e
                         let labIf : WLabel := ⟨(pre ++ cCode ++ c2i).length + 1 + tCode.length + 1 + eCode.length + 1, 0, 0, false⟩
                         have hendPc_eq : labIf.target = pre.length +
-                            (compileStmtCore fnTab scope scope.length bd (.ifStmt cond t e)).length := by
+                            (compileStmtCoreLayout L optI32 fnTab scope scope.length vb bd (.ifStmt cond t e)).length := by
                           rw [hsh]; simp [labIf, List.length_append]; omega
                         split at hev
                         · -- `bc = 0`: take `else` branch `e`
@@ -5983,26 +7218,27 @@ theorem stepN_evalStmt_while (prog : CoreProg) (hprog : RuntimeProgOk prog) :
                                 preOk_append_else (preOk_append_balanced (preOk_append_if hpreI [] []) ht_bal)
                               have hbiE := breakInv_push_label labIf hbi (by
                                 simp only [stmtNestDepth]; rw [Nat.add_comm 1 (max _ _)]; exact Nat.add_le_add_right (Nat.le_max_right _ _) 1)
-                              have hout := ihS kind slices scope retTy inLoop bd' e env e2 mem m2 c2 f2
+                              have hout := ihS kind slices scope retTy vb inLoop bd' e env e2 mem m2 c2 f2
                                 (pre ++ cCode ++ c2i ++ [AuditInstr.if_ [] []] ++ tCode ++ [AuditInstr.else_]) ([.end_] ++ post) stE
-                                hnd hval hb32 hwf hokE (by
+                                hnd hval hb32 hwf hvb hokE (by
                                   simp only [stmtNestDepth, Nat.max_def] at hndep; split at hndep <;> omega) hbiE hpreE hlmI hmem
                                 (by change mod.funcBodies.getD st.func [] = _; simpa [mod, fnTab, hsh, List.append_assoc] using hbody)
                                 (by simp [stE, List.length_append]; omega) rfl hevE
                               refine ⟨hout.1, ?_⟩
                               cases f2 with
                               | normal =>
-                                  obtain ⟨kE, lE, hlmE, hsE⟩ := hout.2
+                                  obtain ⟨hvbE, kE, lE, hlmE, hsE⟩ := hout.2
                                   let stEnd : WState := { stE with
                                     pc := (pre ++ cCode ++ c2i ++ [AuditInstr.if_ [] []] ++ tCode ++ [AuditInstr.else_]).length + eCode.length,
-                                    locals := lE, stack := [], mem := wasmMemOf m2 }
+                                    locals := lE, stack := [], mem := wasmMemOfLayout L m2 }
                                   have hsEnd := stepN_one mod stEnd _ (step_end_pop mod stEnd
                                     (pre ++ cCode ++ c2i ++ [AuditInstr.if_ [] []] ++ tCode ++ [AuditInstr.else_] ++ eCode) post labIf st.labels
                                     (by change mod.funcBodies.getD st.func [] = _; simpa [mod, fnTab, hsh, List.append_assoc] using hbody)
                                     (by simp [stEnd, List.length_append]; omega) rfl)
-                                  refine ⟨kC + c2i.length + 1 + kE + 1, lE, hlmE, ?_⟩
+                                  refine ⟨fun hopt => by simp only [stepBoundsStmt]; exact boundsHold_join_right (hvbE hopt),
+                                    kC + c2i.length + 1 + kE + 1, lE, hlmE, ?_⟩
                                   have hpc_e : (pre ++ cCode ++ c2i ++ [AuditInstr.if_ [] []] ++ tCode ++ [AuditInstr.else_] ++ eCode).length + 1 =
-                                      pre.length + (compileStmtCore fnTab scope scope.length bd (.ifStmt cond t e)).length := by
+                                      pre.length + (compileStmtCoreLayout L optI32 fnTab scope scope.length vb bd (.ifStmt cond t e)).length := by
                                     rw [hsh]; simp [List.length_append]; omega
                                   have htot := stepN_trans (stepN_trans hstE hsE) hsEnd
                                   rw [hpc_e] at htot; simpa [stE, stEnd, fnTab] using htot
@@ -6021,6 +7257,10 @@ theorem stepN_evalStmt_while (prog : CoreProg) (hprog : RuntimeProgOk prog) :
                         · -- `bc ≠ 0`: take `then` branch `t`
                           rename_i hbcne
                           have hcvne : cv ≠ 0 := hcv_iff.mpr hbcne
+                          have hvbt : optI32 = true → BoundsHold scope env vbt := fun hopt => by
+                            simp only [vbt, hopt, ↓reduceIte]
+                            exact refineCond_sound scope kind slices env mem vb cond bc cC
+                              (envTyped_of_localsMatch hnd hlm) (hvb hopt) hevC hbcne
                           cases hevT : evalStmt prog fuel kind slices env mem t with
                           | none => simp [hevT] at hev
                           | some rT =>
@@ -6039,24 +7279,28 @@ theorem stepN_evalStmt_while (prog : CoreProg) (hprog : RuntimeProgOk prog) :
                               have hpreT : PreOk (pre ++ cCode ++ c2i ++ [AuditInstr.if_ [] []]) := preOk_append_if hpreI [] []
                               have hbiT := breakInv_push_label labIf hbi (by
                                 simp only [stmtNestDepth]; rw [Nat.add_comm 1 (max _ _)]; exact Nat.add_le_add_right (Nat.le_max_left _ _) 1)
-                              have hout := ihS kind slices scope retTy inLoop bd' t env e2 mem m2 c2 f2
+                              have hout := ihS kind slices scope retTy vbt inLoop bd' t env e2 mem m2 c2 f2
                                 (pre ++ cCode ++ c2i ++ [AuditInstr.if_ [] []]) ([.else_] ++ eCode ++ [.end_] ++ post) stT
-                                hnd hval hb32 hwf hokT (by
+                                hnd hval hb32 hwf hvbt hokT (by
                                   simp only [stmtNestDepth, Nat.max_def] at hndep; split at hndep <;> omega) hbiT hpreT hlmI hmem
                                 (by change mod.funcBodies.getD st.func [] = _; simpa [mod, fnTab, hsh, List.append_assoc] using hbody)
                                 (by simp [stT, List.length_append]; omega) rfl hevT
                               refine ⟨hout.1, ?_⟩
                               cases f2 with
                               | normal =>
-                                  obtain ⟨kT, lT, hlmT, hsT⟩ := hout.2
+                                  obtain ⟨hvbT, kT, lT, hlmT, hsT⟩ := hout.2
                                   let stElse : WState := { stT with
                                     pc := (pre ++ cCode ++ c2i ++ [AuditInstr.if_ [] []]).length + tCode.length,
-                                    locals := lT, stack := [], mem := wasmMemOf m2 }
+                                    locals := lT, stack := [], mem := wasmMemOfLayout L m2 }
                                   have hsElse := stepN_one mod stElse _ (step_else_jump mod stElse
                                     (pre ++ cCode ++ c2i ++ [AuditInstr.if_ [] []] ++ tCode) (eCode ++ [.end_] ++ post) labIf st.labels
                                     (by change mod.funcBodies.getD st.func [] = _; simpa [mod, fnTab, hsh, List.append_assoc] using hbody)
                                     (by simp [stElse, List.length_append]; omega) rfl)
-                                  refine ⟨kC + c2i.length + 1 + kT + 1, lT, hlmT, ?_⟩
+                                  refine ⟨fun hopt => by
+                                    have h := hvbT hopt
+                                    simp only [vbt, hopt, ↓reduceIte] at h
+                                    simp only [stepBoundsStmt]; exact boundsHold_join_left h,
+                                    kC + c2i.length + 1 + kT + 1, lT, hlmT, ?_⟩
                                   have htot := stepN_trans (stepN_trans hstT hsT) hsElse
                                   simpa [stT, stElse, fnTab, hendPc_eq] using htot
                               | breakF =>
@@ -6073,24 +7317,26 @@ theorem stepN_evalStmt_while (prog : CoreProg) (hprog : RuntimeProgOk prog) :
                                   exact ⟨hckV, kC + c2i.length + 1 + kT, stRet, hrf, hrc, hrg, hrm, hrs, hri, stepN_trans hstT hsT⟩
         | whileStmt cond body =>
             simp only [evalStmt] at hev
+            let vbInv := if optI32 then loopInvFor scope vb cond body else []
+            let vbBody := if optI32 then refineCond scope vbInv cond else []
             let loopBody :=
-              compileCoreExpr scope scope.length cond ++
+              compileCoreExprLayout L optI32 vbInv scope scope.length cond ++
               condToI32Code scope.length (typeOfExpr scope cond) ++
               [.i32Eqz, .brIf 1] ++
-              compileStmtCore fnTab scope scope.length (some 1) body ++
+              compileStmtCoreLayout L optI32 fnTab scope scope.length vbBody (some 1) body ++
               [.br 0]
             let innerLoop := [.loop [] []] ++ loopBody ++ [.end_]
-            have hsh : compileStmtCore fnTab scope scope.length bd (.whileStmt cond body) =
+            have hsh : compileStmtCoreLayout L optI32 fnTab scope scope.length vb bd (.whileStmt cond body) =
                 [.block [] []] ++ innerLoop ++ [.end_] := by
-              simp [compileStmtCore, innerLoop, loopBody, List.append_assoc]
+              simp [compileStmtCoreLayout, innerLoop, loopBody, vbInv, vbBody, List.append_assoc]
             have hlb_bal : IsBalanced loopBody :=
               IsBalanced.append
                 (IsBalanced.append
                   (IsBalanced.append
-                    (IsBalanced.append (compileCoreExpr_balanced scope scope.length cond)
+                    (IsBalanced.append (compileCoreExprLayout_balanced L optI32 vbInv scope scope.length cond)
                       (isBalanced_condToI32Code scope.length (typeOfExpr scope cond)))
                     (IsBalanced.append (.flat AuditInstr.i32Eqz trivial) (.flat (AuditInstr.brIf 1) trivial)))
-                  (compileStmtCore_balanced fnTab scope scope.length (some 1) body))
+                  (compileStmtCoreLayout_balanced L optI32 fnTab scope scope.length vbBody (some 1) body))
                 (.flat (AuditInstr.br 0) trivial)
             have hin_bal : IsBalanced innerLoop := IsBalanced.loop hlb_bal
             have hsBlk := stepN_one mod st _ (step_block_empty mod st pre innerLoop post hpre hin_bal
@@ -6110,18 +7356,28 @@ theorem stepN_evalStmt_while (prog : CoreProg) (hprog : RuntimeProgOk prog) :
             have hpreLp : PreOk (pre ++ [AuditInstr.block [] [], AuditInstr.loop [] []]) := by
               simpa [List.append_assoc] using preOk_append_loop (preOk_append_block hpre [] []) [] []
             have hokW : runtimeStmtOk prog scope retTy false (.whileStmt cond body) = true := hok
-            have hout := ihW kind slices scope retTy 0 cond body env env' mem mem' cov flow
+            have hspec := verifyLoopInv_spec scope vb cond body (stepBoundsStmt scope · body)
+            have hvbInv : optI32 = true → BoundsHold scope env vbInv := fun hopt => by
+              simp only [vbInv, hopt, ↓reduceIte, loopInvFor]
+              exact boundsHold_of_vbSubset hspec.1 (hvb hopt)
+            have hinvStep : optI32 = true → vbSubset (stepBoundsStmt scope (refineCond scope vbInv cond) body) vbInv = true := fun hopt => by
+              simp only [vbInv, hopt, ↓reduceIte, loopInvFor]
+              exact hspec.2
+            have hout := ihW kind slices scope retTy vbInv 0 cond body env env' mem mem' cov flow
               (pre ++ [AuditInstr.block [] [], AuditInstr.loop [] []]) post stLp labOut st.labels
-              hnd hval hb32 hwf hokW hndep hpreLp hlm hmem
-              (by change mod.funcBodies.getD st.func [] = _; simpa [mod, fnTab, hsh, innerLoop, loopBody, List.append_assoc] using hbody)
+              hnd hval hb32 hwf hvbInv hinvStep hokW hndep hpreLp hlm hmem
+              (by change mod.funcBodies.getD st.func [] = _; simpa [mod, fnTab, hsh, innerLoop, loopBody, vbBody, List.append_assoc] using hbody)
               (by simp [stLp, List.length_append]) rfl (by simp [stLp, List.length_append]) rfl rfl rfl hev
             refine ⟨hout.1, ?_⟩
             cases flow with
             | normal =>
-                obtain ⟨kW, lW, hlmW, hsW⟩ := hout.2
-                refine ⟨2 + kW, lW, hlmW, ?_⟩
+                obtain ⟨hvbW, kW, lW, hlmW, hsW⟩ := hout.2
+                refine ⟨fun hopt => by
+                  have h := hvbW hopt
+                  simpa [vbInv, hopt, loopInvFor, stepBoundsStmt] using h,
+                  2 + kW, lW, hlmW, ?_⟩
                 have htarget : labOut.target = pre.length +
-                    (compileStmtCore fnTab scope scope.length bd (.whileStmt cond body)).length := by
+                    (compileStmtCoreLayout L optI32 fnTab scope scope.length vb bd (.whileStmt cond body)).length := by
                   rw [hsh]; simp [labOut, List.length_append]; omega
                 simpa [stLp, fnTab, htarget] using stepN_trans hstLp hsW
             | breakF => exact False.elim hout.2
@@ -6133,14 +7389,14 @@ theorem stepN_evalStmt_while (prog : CoreProg) (hprog : RuntimeProgOk prog) :
             obtain ⟨hokB, hokOB⟩ := hok
             simp only [evalStmt] at hev
             let bd' := bd.map (· + 1)
-            let bCode := compileStmtCore fnTab scope scope.length (some 0) body
-            let obCode := compileStmtCore fnTab scope scope.length bd' onBreak
+            let bCode := compileStmtCoreLayout L optI32 fnTab scope scope.length vb (some 0) body
+            let obCode := compileStmtCoreLayout L optI32 fnTab scope scope.length [] bd' onBreak
             let innerBlk := [AuditInstr.block [] []] ++ bCode ++ [AuditInstr.br 1, AuditInstr.end_]
-            have hsh : compileStmtCore fnTab scope scope.length bd (.catchBreak body onBreak) =
+            have hsh : compileStmtCoreLayout L optI32 fnTab scope scope.length vb bd (.catchBreak body onBreak) =
                 [.block [] []] ++ (innerBlk ++ obCode) ++ [.end_] := by
-              simp [compileStmtCore, innerBlk, bd', bCode, obCode, List.append_assoc]
-            have hb_bal := compileStmtCore_balanced fnTab scope scope.length (some 0) body
-            have hob_bal := compileStmtCore_balanced fnTab scope scope.length bd' onBreak
+              simp [compileStmtCoreLayout, innerBlk, bd', bCode, obCode, List.append_assoc]
+            have hb_bal := compileStmtCoreLayout_balanced L optI32 fnTab scope scope.length vb (some 0) body
+            have hob_bal := compileStmtCoreLayout_balanced L optI32 fnTab scope scope.length [] bd' onBreak
             have hinner1_bal : IsBalanced (bCode ++ [AuditInstr.br 1]) := IsBalanced.append hb_bal (.flat (AuditInstr.br 1) trivial)
             have hinnerBlk_bal : IsBalanced innerBlk := by
               simpa [innerBlk, List.append_assoc] using IsBalanced.block (p := []) (r := []) hinner1_bal
@@ -6174,27 +7430,28 @@ theorem stepN_evalStmt_while (prog : CoreProg) (hprog : RuntimeProgOk prog) :
                   simp only [stmtNestDepth] at hndep; omega
                 have hbiB : BreakInv true (some 0) stIn.labels (stmtNestDepth body) :=
                   ⟨rfl, by omega, labIn, rfl, rfl, rfl, rfl⟩
-                have houtB := ihS kind slices scope retTy true (some 0) body env e1 mem m1 c1 f1
+                have houtB := ihS kind slices scope retTy vb true (some 0) body env e1 mem m1 c1 f1
                   (pre ++ [AuditInstr.block [] [], AuditInstr.block [] []]) ([.br 1, .end_] ++ obCode ++ [.end_] ++ post) stIn
-                  hnd hval hb32 hwf hokB hndB hbiB hpreIn hlm hmem
+                  hnd hval hb32 hwf hvb hokB hndB hbiB hpreIn hlm hmem
                   (by change mod.funcBodies.getD st.func [] = _; simpa [mod, fnTab, hsh, innerBlk, List.append_assoc] using hbody)
                   (by simp [stIn, List.length_append]) rfl h1
                 have htargetOut : labOut.target = pre.length +
-                    (compileStmtCore fnTab scope scope.length bd (.catchBreak body onBreak)).length := by
+                    (compileStmtCoreLayout L optI32 fnTab scope scope.length vb bd (.catchBreak body onBreak)).length := by
                   rw [hsh]; simp [labOut, List.length_append]; omega
                 cases f1 with
                 | normal =>
                     simp only [Option.some.injEq, Prod.mk.injEq] at hev
                     obtain ⟨rfl, rfl, rfl, rfl⟩ := hev
-                    obtain ⟨hwf1, kB, lB, hlmB, hsB⟩ := houtB
+                    obtain ⟨hwf1, hvbB, kB, lB, hlmB, hsB⟩ := houtB
                     let stBr1 : WState := { stIn with
                       pc := (pre ++ [AuditInstr.block [] [], AuditInstr.block [] []]).length + bCode.length,
-                      locals := lB, stack := [], mem := wasmMemOf m1 }
+                      locals := lB, stack := [], mem := wasmMemOfLayout L m1 }
                     have hsBr1 := stepN_one mod stBr1 _ (step_br_nonloop mod stBr1
                       (pre ++ [AuditInstr.block [] [], AuditInstr.block [] []] ++ bCode) ([.end_] ++ obCode ++ [.end_] ++ post) 1 labOut
                       (by change mod.funcBodies.getD st.func [] = _; simpa [mod, fnTab, hsh, innerBlk, List.append_assoc] using hbody)
                       (by simp [stBr1, List.length_append]; omega) rfl rfl rfl rfl)
-                    refine ⟨hwf1, 2 + kB + 1, lB, hlmB, ?_⟩
+                    refine ⟨hwf1, fun hopt => by simp only [stepBoundsStmt]; exact boundsHold_join_left (hvbB hopt),
+                      2 + kB + 1, lB, hlmB, ?_⟩
                     have htot := stepN_trans (stepN_trans hstIn hsB) hsBr1
                     simpa [stIn, stBr1, fnTab, htargetOut] using htot
                 | returnF v =>
@@ -6215,7 +7472,7 @@ theorem stepN_evalStmt_while (prog : CoreProg) (hprog : RuntimeProgOk prog) :
                         simp only [stIn, List.getElem?_cons_zero, Option.some.injEq] at hlab0; subst hlab0
                         let stOB : WState := { st with
                           pc := labIn.target, locals := lB, stack := [],
-                          labels := labOut :: st.labels, mem := wasmMemOf m1 }
+                          labels := labOut :: st.labels, mem := wasmMemOfLayout L m1 }
                         have hstOB : stepN mod (2 + kB) st = some stOB := by
                           simpa [stIn, stOB] using stepN_trans hstIn hsB
                         have hpreOB : PreOk (pre ++ [AuditInstr.block [] []] ++ innerBlk) :=
@@ -6224,25 +7481,26 @@ theorem stepN_evalStmt_while (prog : CoreProg) (hprog : RuntimeProgOk prog) :
                           simp only [stmtNestDepth]; rw [Nat.add_comm 1 (max _ _)]; exact Nat.add_le_add_right (Nat.le_max_right _ _) 1)
                         have hpcOB : stOB.pc = (pre ++ [AuditInstr.block [] []] ++ innerBlk).length := by
                           simp [stOB, labIn, innerBlk, List.length_append]; omega
-                        have houtOB := ihS kind slices scope retTy inLoop bd' onBreak e1 e2 m1 m2 c2 f2
+                        have houtOB := ihS kind slices scope retTy [] inLoop bd' onBreak e1 e2 m1 m2 c2 f2
                           (pre ++ [AuditInstr.block [] []] ++ innerBlk) ([.end_] ++ post) stOB
-                          hnd hval hb32 hwf1 hokOB hndOB hbiOB hpreOB hlmB rfl
+                          hnd hval hb32 hwf1 (fun _ => boundsHold_nil scope e1) hokOB hndOB hbiOB hpreOB hlmB rfl
                           (by change mod.funcBodies.getD st.func [] = _; simpa [mod, fnTab, hsh, List.append_assoc] using hbody)
                           hpcOB rfl h2
                         refine ⟨houtOB.1, ?_⟩
                         cases f2 with
                         | normal =>
-                            obtain ⟨kOB, lOB, hlmOB, hsOB⟩ := houtOB.2
+                            obtain ⟨hvbOB, kOB, lOB, hlmOB, hsOB⟩ := houtOB.2
                             let stEnd : WState := { stOB with
                               pc := (pre ++ [AuditInstr.block [] []] ++ innerBlk).length + obCode.length,
-                              locals := lOB, stack := [], mem := wasmMemOf m2 }
+                              locals := lOB, stack := [], mem := wasmMemOfLayout L m2 }
                             have hsEnd := stepN_one mod stEnd _ (step_end_pop mod stEnd
                               (pre ++ [AuditInstr.block [] []] ++ innerBlk ++ obCode) post labOut st.labels
                               (by change mod.funcBodies.getD st.func [] = _; simpa [mod, fnTab, hsh, List.append_assoc] using hbody)
                               (by simp [stEnd, List.length_append]; omega) rfl)
-                            refine ⟨2 + kB + kOB + 1, lOB, hlmOB, ?_⟩
+                            refine ⟨fun hopt => by simp only [stepBoundsStmt]; exact boundsHold_join_right (hvbOB hopt),
+                              2 + kB + kOB + 1, lOB, hlmOB, ?_⟩
                             have hpc_e : (pre ++ [AuditInstr.block [] []] ++ innerBlk ++ obCode).length + 1 =
-                                pre.length + (compileStmtCore fnTab scope scope.length bd (.catchBreak body onBreak)).length := by
+                                pre.length + (compileStmtCoreLayout L optI32 fnTab scope scope.length vb bd (.catchBreak body onBreak)).length := by
                               rw [hsh]; simp [List.length_append]; omega
                             have htot := stepN_trans (stepN_trans hstOB hsOB) hsEnd
                             rw [hpc_e] at htot; simpa [stOB, stEnd, fnTab] using htot
@@ -6271,7 +7529,7 @@ theorem stepN_evalStmt_while (prog : CoreProg) (hprog : RuntimeProgOk prog) :
                 | some pS =>
                     obtain ⟨vS, cS⟩ := pS; rw [hevS] at hev; dsimp only at hev
                     -- Evaluate `scrut`
-                    let sCode := compileCoreExpr scope scope.length scrut
+                    let sCode := compileCoreExprLayout L optI32 vb scope scope.length scrut
                     -- Extract tag and handle `tyS = .i64` vs `tyS ≠ .i64`
                     have htag_ex : ∃ tag,
                         (match vS with | .enumVal t _ => some t | .scalar b => some b.toNat | _ => none) = some tag ∧
@@ -6317,11 +7575,11 @@ theorem stepN_evalStmt_while (prog : CoreProg) (hprog : RuntimeProgOk prog) :
                     by_cases h64 : tyS = .i64
                     · subst h64
                       let t64 := scope.length % 4294967296
-                      let aCode := compileArmsCore fnTab scope scope.length bd true t64 arms defS
-                      have hsh : compileStmtCore fnTab scope scope.length bd (.matchStmt scrut arms defS) =
+                      let aCode := compileArmsCoreLayout L optI32 fnTab scope scope.length vb bd true t64 arms defS
+                      have hsh : compileStmtCoreLayout L optI32 fnTab scope scope.length vb bd (.matchStmt scrut arms defS) =
                           sCode ++ [.localSet t64] ++ aCode := by
-                        simp [compileStmtCore, hts, sCode, t64, aCode, List.append_assoc]
-                      obtain ⟨kS, lS, hlmS, hckS, hsS⟩ := stepN_evalExpr mod kind slices scope env mem hnd hwf hb32
+                        simp [compileStmtCoreLayout, hts, sCode, t64, aCode, List.append_assoc]
+                      obtain ⟨kS, lS, hlmS, hckS, hsS⟩ := stepN_evalExpr L hL optI32 vb mod kind slices scope env mem hnd hwf hvb hb32
                         scrut .i64 vS cS pre ([.localSet t64] ++ aCode ++ post) st []
                         hokS hts hevS hpre hlm hmem
                         (by simpa [mod, fnTab, hsh, List.append_assoc] using hbody) hpc hst
@@ -6351,15 +7609,15 @@ theorem stepN_evalStmt_while (prog : CoreProg) (hprog : RuntimeProgOk prog) :
                         pc := (pre ++ sCode).length + 1,
                         locals := lS.set scope.length (.i64 (BitVec.ofNat 64 tag)), stack := [] }
                       have hpreA := preOk_append_balanced
-                        (preOk_append_balanced hpre (compileCoreExpr_balanced scope scope.length scrut))
+                        (preOk_append_balanced hpre (compileCoreExprLayout_balanced L optI32 vb scope scope.length scrut))
                         (.flat (AuditInstr.localSet t64) trivial)
                       have hloc64 : stA.locals[t64]? = some (.i64 (BitVec.ofNat 64 tag)) := by
                         simp only [stA, hm64]; exact List.getElem?_set_self (by rw [hlmS.1]; omega)
-                      have hout := stepN_evalArms prog kind slices scope retTy env env' mem mem' covArm flow
+                      have hout := stepN_evalArms L optI32 vb prog kind slices scope retTy env env' mem mem' covArm flow
                         true t64 (by rw [hm64]; omega) tag defS
                         (fun s' il bd' pre' post' st' hok' hnd' hbi' hpre' hlm' hmem' hbd' hpc' hst' hev' =>
-                          ihS kind slices scope retTy il bd' s' env env' mem mem' covArm flow pre' post' st'
-                            hnd hval hb32 hwf hok' hnd' hbi' hpre' hlm' hmem' hbd' hpc' hst' hev')
+                          ihS kind slices scope retTy vb il bd' s' env env' mem mem' covArm flow pre' post' st'
+                            hnd hval hb32 hwf hvb hok' hnd' hbi' hpre' hlm' hmem' hbd' hpc' hst' hev')
                         arms inLoop bd (pre ++ sCode ++ [AuditInstr.localSet t64]) post stA
                         hokA hokD hndep hbi hpreA hlmA ⟨htag64, hloc64⟩ hmem
                         (by change mod.funcBodies.getD st.func [] = _; simpa [mod, fnTab, hsh, List.append_assoc] using hbody)
@@ -6367,10 +7625,10 @@ theorem stepN_evalStmt_while (prog : CoreProg) (hprog : RuntimeProgOk prog) :
                       refine ⟨hout.1, ?_⟩
                       cases flow with
                       | normal =>
-                          obtain ⟨kA, lA, hlmA', hsA⟩ := hout.2
-                          refine ⟨kS + 1 + kA, lA, hlmA', ?_⟩
+                          obtain ⟨hvbA, kA, lA, hlmA', hsA⟩ := hout.2
+                          refine ⟨by simpa [stepBoundsStmt] using hvbA, kS + 1 + kA, lA, hlmA', ?_⟩
                           have hpc_e : (pre ++ sCode ++ [AuditInstr.localSet t64]).length + aCode.length =
-                              pre.length + (compileStmtCore fnTab scope scope.length bd (.matchStmt scrut arms defS)).length := by
+                              pre.length + (compileStmtCoreLayout L optI32 fnTab scope scope.length vb bd (.matchStmt scrut arms defS)).length := by
                             rw [hsh]; simp [List.length_append]; omega
                           have htot := stepN_trans hstA hsA
                           rw [hpc_e] at htot; simpa [stA, fnTab] using htot
@@ -6383,15 +7641,15 @@ theorem stepN_evalStmt_while (prog : CoreProg) (hprog : RuntimeProgOk prog) :
                           exact ⟨hckV, kS + 1 + kA, stRet, hrf, hrc, hrg, hrm, hrs, hri, stepN_trans hstA hsA⟩
                     · -- `tyS ≠ .i64`: either scalar with `width ≤ 32` or `.enumTy n ps`
                       let t32 := (scope.length + 1) % 4294967296
-                      let aCode := compileArmsCore fnTab scope scope.length bd false t32 arms defS
-                      have hsh : compileStmtCore fnTab scope scope.length bd (.matchStmt scrut arms defS) =
+                      let aCode := compileArmsCoreLayout L optI32 fnTab scope scope.length vb bd false t32 arms defS
+                      have hsh : compileStmtCoreLayout L optI32 fnTab scope scope.length vb bd (.matchStmt scrut arms defS) =
                           sCode ++ [.localSet t32] ++ aCode := by
-                        unfold compileStmtCore; dsimp only; rw [hts]
+                        unfold compileStmtCoreLayout; dsimp only; rw [hts]
                         cases tyS <;> first
                           | exact absurd rfl h64
                           | (simp [Ty.isScalar] at hscrTyOk; done)
                           | simp [sCode, t32, aCode, idxToI32, List.append_assoc]
-                      obtain ⟨kS, lS, hlmS, hckS, hsS⟩ := stepN_evalExpr mod kind slices scope env mem hnd hwf hb32
+                      obtain ⟨kS, lS, hlmS, hckS, hsS⟩ := stepN_evalExpr L hL optI32 vb mod kind slices scope env mem hnd hwf hvb hb32
                         scrut tyS vS cS pre ([.localSet t32] ++ aCode ++ post) st []
                         hokS hts hevS hpre hlm hmem
                         (by simpa [mod, fnTab, hsh, List.append_assoc] using hbody) hpc hst
@@ -6437,15 +7695,15 @@ theorem stepN_evalStmt_while (prog : CoreProg) (hprog : RuntimeProgOk prog) :
                         pc := (pre ++ sCode).length + 1,
                         locals := lS.set (scope.length + 1) (.i32 (BitVec.ofNat 32 tag)), stack := [] }
                       have hpreA := preOk_append_balanced
-                        (preOk_append_balanced hpre (compileCoreExpr_balanced scope scope.length scrut))
+                        (preOk_append_balanced hpre (compileCoreExprLayout_balanced L optI32 vb scope scope.length scrut))
                         (.flat (AuditInstr.localSet t32) trivial)
                       have hloc32 : stA.locals[t32]? = some (.i32 (BitVec.ofNat 32 tag)) := by
                         simp only [stA, hm32]; exact List.getElem?_set_self (by rw [hlmS.1]; omega)
-                      have hout := stepN_evalArms prog kind slices scope retTy env env' mem mem' covArm flow
+                      have hout := stepN_evalArms L optI32 vb prog kind slices scope retTy env env' mem mem' covArm flow
                         false t32 (by rw [hm32]; omega) tag defS
                         (fun s' il bd' pre' post' st' hok' hnd' hbi' hpre' hlm' hmem' hbd' hpc' hst' hev' =>
-                          ihS kind slices scope retTy il bd' s' env env' mem mem' covArm flow pre' post' st'
-                            hnd hval hb32 hwf hok' hnd' hbi' hpre' hlm' hmem' hbd' hpc' hst' hev')
+                          ihS kind slices scope retTy vb il bd' s' env env' mem mem' covArm flow pre' post' st'
+                            hnd hval hb32 hwf hvb hok' hnd' hbi' hpre' hlm' hmem' hbd' hpc' hst' hev')
                         arms inLoop bd (pre ++ sCode ++ [AuditInstr.localSet t32]) post stA
                         hokA hokD hndep hbi hpreA hlmA ⟨htag32, hloc32⟩ hmem
                         (by change mod.funcBodies.getD st.func [] = _; simpa [mod, fnTab, hsh, List.append_assoc] using hbody)
@@ -6453,10 +7711,10 @@ theorem stepN_evalStmt_while (prog : CoreProg) (hprog : RuntimeProgOk prog) :
                       refine ⟨hout.1, ?_⟩
                       cases flow with
                       | normal =>
-                          obtain ⟨kA, lA, hlmA', hsA⟩ := hout.2
-                          refine ⟨kS + 1 + kA, lA, hlmA', ?_⟩
+                          obtain ⟨hvbA, kA, lA, hlmA', hsA⟩ := hout.2
+                          refine ⟨by simpa [stepBoundsStmt] using hvbA, kS + 1 + kA, lA, hlmA', ?_⟩
                           have hpc_e : (pre ++ sCode ++ [AuditInstr.localSet t32]).length + aCode.length =
-                              pre.length + (compileStmtCore fnTab scope scope.length bd (.matchStmt scrut arms defS)).length := by
+                              pre.length + (compileStmtCoreLayout L optI32 fnTab scope scope.length vb bd (.matchStmt scrut arms defS)).length := by
                             rw [hsh]; simp [List.length_append]; omega
                           have htot := stepN_trans hstA hsA
                           rw [hpc_e] at htot; simpa [stA, fnTab] using htot
@@ -6478,20 +7736,20 @@ theorem stepN_evalStmt_while (prog : CoreProg) (hprog : RuntimeProgOk prog) :
                 obtain ⟨fIdx, hfIdx_lt, hfn_eq, hfnIdx⟩ := lookupFn_getElem_nodup prog hprog.2.2.1 fn callee hlu
                 have hfMem : callee ∈ prog.fns := hfn_eq ▸ List.getElem_mem hfIdx_lt
                 obtain ⟨hndC, hvalC, _, hretC, hokC⟩ := hprog.2.2.2.2 callee hfMem
-                have hszC := progSize_fn_bound prog hprog.2.1 callee hfMem
-                have hnfns := progSize_fns_len prog hprog.2.1
+                have hszC := progSize_fn_bound_layout L.maxAstNodes prog hprog.2.1 callee hfMem
+                have hnfns := progSize_fns_len_layout L.maxAstNodes prog hprog.2.1
                 have hfIdx_mod : fIdx % 4294967296 = fIdx := Nat.mod_eq_of_lt (by omega)
                 cases hevArgs : evalExprList kind slices env mem args with
                 | none => simp [hevArgs] at hev
                 | some pArgs =>
                     obtain ⟨vals, c0⟩ := pArgs; rw [hevArgs] at hev; dsimp only at hev
-                    let aCode := compileCoreList scope scope.length args
+                    let aCode := compileCoreListLayout L optI32 vb scope scope.length args
                     let resLoc := nameIndex (scope.map Prod.fst) result % 4294967296
-                    have hsh : compileStmtCore fnTab scope scope.length bd (.callStmt fn args result) =
+                    have hsh : compileStmtCoreLayout L optI32 fnTab scope scope.length vb bd (.callStmt fn args result) =
                         aCode ++ [.call fIdx, .localSet resLoc] := by
-                      simp [compileStmtCore, fnTab, hfnIdx, hfIdx_mod, aCode, resLoc]
+                      simp [compileStmtCoreLayout, fnTab, hfnIdx, hfIdx_mod, aCode, resLoc]
                     -- Step 1: evaluate arguments onto stack
-                    obtain ⟨kA, lA, hlmA, hvals_len, hvals_ck, hsA⟩ := stepN_evalExprList mod kind slices scope env mem hnd hwf hb32
+                    obtain ⟨kA, lA, hlmA, hvals_len, hvals_ck, hsA⟩ := stepN_evalExprList L hL optI32 vb mod kind slices scope env mem hnd hwf hvb hb32
                       args callee.params vals c0 pre ([.call fIdx, .localSet resLoc] ++ post) st []
                       hargsOk hevArgs hpre hlm hmem
                       (by simpa [mod, fnTab, hsh, List.append_assoc] using hbody) hpc hst
@@ -6506,7 +7764,7 @@ theorem stepN_evalStmt_while (prog : CoreProg) (hprog : RuntimeProgOk prog) :
                       exact wasmValOfTy_ty _ _
                     let calleeLocs := wargs ++ (callee.locals.map (fun p => tyToWTy p.2) ++ scratchLocalTys).map WVal.zeroOf
                     let save : WSave := ⟨st.func, (pre ++ aCode).length + 1, lA, [], st.labels⟩
-                    let stCallee : WState := ⟨fIdx, 0, calleeLocs, [], [], save :: st.calls, wasmMemOf mem, st.globals⟩
+                    let stCallee : WState := ⟨fIdx, 0, calleeLocs, [], [], save :: st.calls, wasmMemOfLayout L mem, st.globals⟩
                     have hsCall : wasmStep mod stCall = .cont stCallee := by
                       unfold wasmStep; dsimp only
                       have hget : (mod.funcBodies.getD st.func [])[stCall.pc]? = some (.call fIdx) := by
@@ -6514,32 +7772,35 @@ theorem stepN_evalStmt_while (prog : CoreProg) (hprog : RuntimeProgOk prog) :
                           simpa [mod, fnTab, hsh, List.append_assoc] using hbody]
                         simpa [stCall, List.length_append] using getElem?_pre_single (pre ++ aCode) ([.localSet resLoc] ++ post) (.call fIdx)
                       rw [hget]; dsimp only
-                      rw [compileDev_funcSig prog fIdx hfIdx_lt, compileDev_funcBody prog fIdx hfIdx_lt, hfn_eq]
+                      rw [compileDevLayout_funcSig L optI32 prog fIdx hfIdx_lt, compileDevLayout_funcBody L optI32 prog fIdx hfIdx_lt, hfn_eq]
                       simp only [mod, stCall, popN, List.length_map, hwargs_len, Nat.le_refl, ↓reduceIte,
                         Nat.sub_self, List.drop_zero, List.take_zero, hwargs_ty,
-                        compileDev_funcLocals_getD prog fIdx hfIdx_lt, hfn_eq, hmem, stCallee, calleeLocs, save, List.length_append]
+                        compileDevLayout_funcLocals_getD L optI32 prog fIdx hfIdx_lt, hfn_eq, hmem, stCallee, calleeLocs, save, List.length_append]
                     -- Step 3: run `callee.body` via `ihS`
                     have hlmC := localsMatch_envInit_args callee vals hndC hvalC hvals_len hvals_ck
                     have hcb32 : (callee.params ++ callee.locals).length + 10 < 4294967296 := by
                       simp only [List.length_append]; omega
                     have hcndep : stmtNestDepth callee.body < 2 ^ 30 :=
                       Nat.lt_of_le_of_lt (stmtNestDepth_le_size2 callee.body) (by omega)
+                    let vbC := if optI32 then initFnBounds callee else []
+                    have hvbC : optI32 = true → BoundsHold (callee.params ++ callee.locals) (envInit callee vals) vbC := fun hopt => by
+                      simp only [vbC, hopt, ↓reduceIte]; exact boundsHold_initFnBounds callee vals hndC
                     cases hevC : evalStmt prog fuel callee.kind (callee.slices ++ slices) (envInit callee vals) mem callee.body with
                     | none => simp [hevC] at hev
                     | some rC =>
                         rcases rC with ⟨eC, m2, c2, fC⟩; rw [hevC] at hev
                         have houtC := ihS callee.kind (callee.slices ++ slices) (callee.params ++ callee.locals) callee.retTy
-                          false none callee.body (envInit callee vals) eC mem m2 c2 fC []
+                          vbC false none callee.body (envInit callee vals) eC mem m2 c2 fC []
                           [zeroConstOfWTy (tyToWTy callee.retTy)] stCallee
-                          hndC hvalC hcb32 hwf hokC hcndep rfl preOk_nil hlmC rfl
-                          (by change mod.funcBodies.getD fIdx [] = _; rw [compileDev_funcBody_getD prog fIdx hfIdx_lt, hfn_eq]; rfl)
+                          hndC hvalC hcb32 hwf hvbC hokC hcndep rfl preOk_nil hlmC rfl
+                          (by change mod.funcBodies.getD fIdx [] = _; rw [compileDevLayout_funcBody_getD L optI32 prog fIdx hfIdx_lt, hfn_eq]; rfl)
                           rfl rfl hevC
                         -- Unify `.returnF v` and `.normal` (only when `callee.retTy = .void`) into a return back to caller!
                         have hret_back : ∃ resVal, env' = envSet env result resVal ∧ mem' = m2 ∧ flow = .normal ∧
                             checkTy resVal callee.retTy = true ∧
                             ∃ kRet, stepN mod kRet stCallee = some { st with
                               pc := (pre ++ aCode).length + 1, locals := lA,
-                              stack := [wasmValOfTy callee.retTy resVal], mem := wasmMemOf m2 } := by
+                              stack := [wasmValOfTy callee.retTy resVal], mem := wasmMemOfLayout L m2 } := by
                           cases fC with
                           | breakF => cases hev
                           | returnF v =>
@@ -6548,10 +7809,10 @@ theorem stepN_evalStmt_while (prog : CoreProg) (hprog : RuntimeProgOk prog) :
                               obtain ⟨_, hckV, kB, stRet, hrf, hrc, hrg, hrm, hrs, hri, hsB⟩ := houtC
                               have hsRet : wasmStep mod stRet = .cont { st with
                                   pc := (pre ++ aCode).length + 1, locals := lA,
-                                  stack := [wasmValOfTy callee.retTy v], mem := wasmMemOf m2 } := by
+                                  stack := [wasmValOfTy callee.retTy v], mem := wasmMemOfLayout L m2 } := by
                                 unfold wasmStep; dsimp only
                                 rw [hrf]
-                                rw [hri, compileDev_funcSig prog fIdx hfIdx_lt, hfn_eq]
+                                rw [hri, compileDevLayout_funcSig L optI32 prog fIdx hfIdx_lt, hfn_eq]
                                 unfold doReturn; rw [hrs, hrc, hrg]
                                 simp only [stCallee, List.length_singleton, popN, Nat.le_refl, ↓reduceIte,
                                   Nat.sub_self, List.drop_zero, List.take_zero, List.nil_append, save, hrm]
@@ -6567,22 +7828,22 @@ theorem stepN_evalStmt_while (prog : CoreProg) (hprog : RuntimeProgOk prog) :
                                     (callee.params ++ callee.locals) callee.retTy (envInit callee vals) eC mem m2 callee.body c2 .normal
                                     hokC hdr hevC
                                   cases hc
-                              obtain ⟨_, kB, lB, _, hsB⟩ := houtC
-                              let bBody := compileStmtCore fnTab (callee.params ++ callee.locals) (callee.params ++ callee.locals).length none callee.body
-                              let stZero : WState := { stCallee with pc := bBody.length, locals := lB, stack := [], mem := wasmMemOf m2 }
+                              obtain ⟨_, _, kB, lB, _, hsB⟩ := houtC
+                              let bBody := compileStmtCoreLayout L optI32 fnTab (callee.params ++ callee.locals) (callee.params ++ callee.locals).length vbC none callee.body
+                              let stZero : WState := { stCallee with pc := bBody.length, locals := lB, stack := [], mem := wasmMemOfLayout L m2 }
                               have hsZero := (fe_i32Const (v := 0) (s := []) fe_nil) mod bBody [] stZero
-                                (by change mod.funcBodies.getD fIdx [] = _; rw [compileDev_funcBody_getD prog fIdx hfIdx_lt, hfn_eq]; simp [compileFnBody, bBody, fnTab, compileDevFnTab, hvoid, tyToWTy, zeroConstOfWTy])
+                                (by change mod.funcBodies.getD fIdx [] = _; rw [compileDevLayout_funcBody_getD L optI32 prog fIdx hfIdx_lt, hfn_eq]; simp [compileFnBodyLayout, bBody, vbC, fnTab, compileDevFnTab, hvoid, tyToWTy, zeroConstOfWTy])
                                 rfl rfl rfl
                               let stEnd : WState := { stZero with pc := bBody.length + 1, stack := [.i32 0] }
                               have hsRet : wasmStep mod stEnd = .cont { st with
                                   pc := (pre ++ aCode).length + 1, locals := lA,
-                                  stack := [.i32 0], mem := wasmMemOf m2 } := by
+                                  stack := [.i32 0], mem := wasmMemOfLayout L m2 } := by
                                 unfold wasmStep; dsimp only
                                 have hnone : (mod.funcBodies.getD fIdx [])[bBody.length + 1]? = none := by
-                                  rw [compileDev_funcBody_getD prog fIdx hfIdx_lt, hfn_eq]
-                                  apply List.getElem?_eq_none; simp [compileFnBody, bBody, fnTab, compileDevFnTab, hvoid, tyToWTy, zeroConstOfWTy]
+                                  rw [compileDevLayout_funcBody_getD L optI32 prog fIdx hfIdx_lt, hfn_eq]
+                                  apply List.getElem?_eq_none; simp [compileFnBodyLayout, bBody, vbC, fnTab, compileDevFnTab, hvoid, tyToWTy, zeroConstOfWTy]
                                 rw [show stEnd.func = fIdx from rfl, show stEnd.pc = bBody.length + 1 from rfl, hnone,
-                                  compileDev_funcSig prog fIdx hfIdx_lt, hfn_eq]
+                                  compileDevLayout_funcSig L optI32 prog fIdx hfIdx_lt, hfn_eq]
                                 unfold doReturn
                                 simp only [stEnd, stZero, stCallee, save, List.length_singleton, popN,
                                   Nat.le_refl, ↓reduceIte, Nat.sub_self, List.drop_zero, List.take_zero, List.nil_append]
@@ -6596,7 +7857,7 @@ theorem stepN_evalStmt_while (prog : CoreProg) (hprog : RuntimeProgOk prog) :
                         have hres_mod : resLoc = nameIndex (scope.map Prod.fst) result := Nat.mod_eq_of_lt (by omega)
                         let stPostCall : WState := { st with
                           pc := (pre ++ aCode).length + 1, locals := lA,
-                          stack := [wasmValOfTy callee.retTy resVal], mem := wasmMemOf mem' }
+                          stack := [wasmValOfTy callee.retTy resVal], mem := wasmMemOfLayout L mem' }
                         have hfeSetR : FlatExec [.localSet (nameIndex (scope.map Prod.fst) result)] lA
                             [wasmValOfTy callee.retTy resVal]
                             (lA.set (nameIndex (scope.map Prod.fst) result) (wasmValOfTy callee.retTy resVal)) [] := by
@@ -6605,17 +7866,18 @@ theorem stepN_evalStmt_while (prog : CoreProg) (hprog : RuntimeProgOk prog) :
                           (by change mod.funcBodies.getD st.func [] = _; simpa [mod, fnTab, hsh, hres_mod, List.append_assoc] using hbody)
                           (by simp [stPostCall, List.length_append]; omega) rfl rfl
                         have hlm' := localsMatch_assign hlmA hnd result callee.retTy resVal hresTy hckRes
-                        refine ⟨houtC.1, kA + 1 + kRet + 1,
+                        refine ⟨houtC.1, fun hopt => by simp only [stepBoundsStmt]; exact boundsHold_erase (hvb hopt) result resVal,
+                          kA + 1 + kRet + 1,
                           lA.set (nameIndex (scope.map Prod.fst) result) (wasmValOfTy callee.retTy resVal), hlm', ?_⟩
                         have htot := stepN_trans (stepN_trans (stepN_trans hsA (stepN_one mod stCall _ hsCall)) hsRet) hsSet
                         have hpc_e : (pre ++ aCode ++ [AuditInstr.call fIdx]).length + 1 =
-                            pre.length + (compileStmtCore fnTab scope scope.length bd (.callStmt fn args result)).length := by
+                            pre.length + (compileStmtCoreLayout L optI32 fnTab scope scope.length vb bd (.callStmt fn args result)).length := by
                           rw [hsh]; simp [List.length_append]; omega
                         simp only [List.length_singleton] at htot
                         rw [hpc_e] at htot; simpa [stCall, stPostCall, fnTab] using htot
       · -- `evalWhile` simulation at `fuel + 1`
-        intro kind slices scope retTy cnt cond body env env' mem mem' cov flow pre post st labOut labs
-          hnd hval hb32 hwf hok hndep hpre hlm hmem loopBody hbody hpc hst hlabs ha hh hil hev
+        intro kind slices scope retTy vbInv cnt cond body env env' mem mem' cov flow pre post st labOut labs
+          hnd hval hb32 hwf hvbInv hinvStep hok hndep hpre hlm hmem vbBody loopBody hbody hpc hst hlabs ha hh hil hev
         simp only [runtimeStmtOk, Bool.and_eq_true] at hok
         obtain ⟨⟨hcTyOk, hokC⟩, hokB⟩ := hok
         cases htc : typeOfExpr scope cond with
@@ -6632,13 +7894,13 @@ theorem stepN_evalStmt_while (prog : CoreProg) (hprog : RuntimeProgOk prog) :
                 | some bc =>
                     rw [hscC] at hev; dsimp only at hev
                     have hvC := scalarOf_eq_some hscC; subst hvC
-                    let cCode := compileCoreExpr scope scope.length cond
+                    let cCode := compileCoreExprLayout L optI32 vbInv scope scope.length cond
                     let c2i := condToI32Code scope.length (some tyC)
-                    let bCode := compileStmtCore fnTab scope scope.length (some 1) body
+                    let bCode := compileStmtCoreLayout L optI32 fnTab scope scope.length vbBody (some 1) body
                     have hlb_eq : loopBody = cCode ++ c2i ++ [AuditInstr.i32Eqz, AuditInstr.brIf 1] ++ bCode ++ [AuditInstr.br 0] := by
                       simp [loopBody, htc, cCode, c2i, bCode, fnTab]
                     -- Step 1: evaluate `cond` + `condToI32` + `.i32Eqz`
-                    obtain ⟨kC, lC, hlmC, hckC, hsC⟩ := stepN_evalExpr mod kind slices scope env mem hnd hwf hb32
+                    obtain ⟨kC, lC, hlmC, hckC, hsC⟩ := stepN_evalExpr L hL optI32 vbInv mod kind slices scope env mem hnd hwf hvbInv hb32
                       cond tyC (.scalar bc) cC pre
                       (c2i ++ [.i32Eqz, .brIf 1] ++ bCode ++ [.br 0, .end_, .end_] ++ post) st []
                       hokC htc hevC hpre hlm hmem
@@ -6672,7 +7934,11 @@ theorem stepN_evalStmt_while (prog : CoreProg) (hprog : RuntimeProgOk prog) :
                         (by rw [heqz1]; decide)
                         (by change mod.funcBodies.getD st.func [] = _; simpa [mod, fnTab, hlb_eq, List.append_assoc] using hbody)
                         (by simp [stEqz, List.length_append]; omega) rfl (by simp [stEqz, hlabs]) ha hh hil)
-                      refine ⟨hwf, kC + (c2i ++ [AuditInstr.i32Eqz]).length + 1, lI, hlmI, ?_⟩
+                      refine ⟨hwf, fun hopt => by
+                        split
+                        · exact boundsHold_nil scope env
+                        · exact hvbInv hopt,
+                        kC + (c2i ++ [AuditInstr.i32Eqz]).length + 1, lI, hlmI, ?_⟩
                       simpa [stEqz, hlabs, hmem] using stepN_trans hstEqz hsBr
                     · -- `bc ≠ 0`: `brIf 1` does NOT jump; run `body`!
                       rename_i hbcne
@@ -6689,18 +7955,22 @@ theorem stepN_evalStmt_while (prog : CoreProg) (hprog : RuntimeProgOk prog) :
                       have hpreB : PreOk (pre ++ cCode ++ c2i ++ [AuditInstr.i32Eqz, AuditInstr.brIf 1]) :=
                         preOk_append_balanced
                           (preOk_append_balanced
-                            (preOk_append_balanced hpre (compileCoreExpr_balanced scope scope.length cond))
+                            (preOk_append_balanced hpre (compileCoreExprLayout_balanced L optI32 vbInv scope scope.length cond))
                             (isBalanced_condToI32Code scope.length (some tyC)))
                           (IsBalanced.append (.flat AuditInstr.i32Eqz trivial) (.flat (AuditInstr.brIf 1) trivial))
                       have hbiB : BreakInv true (some 1) stB.labels (stmtNestDepth body) :=
                         ⟨rfl, by omega, labOut, by simp [stB, hlabs], ha, hh, hil⟩
+                      have hvbBody : optI32 = true → BoundsHold scope env vbBody := fun hopt => by
+                        simp only [vbBody, hopt, ↓reduceIte]
+                        exact refineCond_sound scope kind slices env mem vbInv cond bc cC
+                          (envTyped_of_localsMatch hnd hlm) (hvbInv hopt) hevC hbcne
                       cases hevB : evalStmt prog fuel kind slices env mem body with
                       | none => simp [hevB] at hev
                       | some rB =>
                           rcases rB with ⟨e1, m1, c1, f1⟩; rw [hevB] at hev
-                          have houtB := ihS kind slices scope retTy true (some 1) body env e1 mem m1 c1 f1
+                          have houtB := ihS kind slices scope retTy vbBody true (some 1) body env e1 mem m1 c1 f1
                             (pre ++ cCode ++ c2i ++ [AuditInstr.i32Eqz, AuditInstr.brIf 1]) ([.br 0, .end_, .end_] ++ post) stB
-                            hnd hval hb32 hwf hokB hndep hbiB hpreB hlmI hmem
+                            hnd hval hb32 hwf hvbBody hokB hndep hbiB hpreB hlmI hmem
                             (by change mod.funcBodies.getD st.func [] = _; simpa [mod, fnTab, hlb_eq, List.append_assoc] using hbody)
                             (by simp [stB, List.length_append]; omega) rfl hevB
                           cases f1 with
@@ -6711,7 +7981,13 @@ theorem stepN_evalStmt_while (prog : CoreProg) (hprog : RuntimeProgOk prog) :
                               injection hd1 with hd1'; subst hd1'
                               simp only [stB, hlabs, List.getElem?_cons_succ, List.getElem?_cons_zero, Option.some.injEq] at hlab1
                               subst hlab1
-                              refine ⟨hwf1, kC + (c2i ++ [AuditInstr.i32Eqz]).length + 1 + kB, lB, hlmB, ?_⟩
+                              have hhb : hasBreakStmt body = true := by
+                                cases hb : hasBreakStmt body with
+                                | true => rfl
+                                | false =>
+                                    exact absurd rfl (hasBreakStmt_false_no_break fuel prog kind slices env mem body e1 m1 c1 .breakF hb hevB)
+                              refine ⟨hwf1, fun _ => by simp only [hhb, ↓reduceIte]; exact boundsHold_nil scope e1,
+                                kC + (c2i ++ [AuditInstr.i32Eqz]).length + 1 + kB, lB, hlmB, ?_⟩
                               simpa [stB, hlabs] using stepN_trans hstB hsB
                           | returnF v =>
                               simp only [Option.some.injEq, Prod.mk.injEq] at hev
@@ -6727,28 +8003,32 @@ theorem stepN_evalStmt_while (prog : CoreProg) (hprog : RuntimeProgOk prog) :
                                   rcases rW2 with ⟨e2, m2, c2, f2⟩; rw [hevW2] at hev
                                   simp only [Option.some.injEq, Prod.mk.injEq] at hev
                                   obtain ⟨rfl, rfl, rfl, rfl⟩ := hev
-                                  obtain ⟨hwf1, kB, lB, hlmB, hsB⟩ := houtB
+                                  obtain ⟨hwf1, hvb1_raw, kB, lB, hlmB, hsB⟩ := houtB
+                                  have hvbInv1 : optI32 = true → BoundsHold scope e1 vbInv := fun hopt => by
+                                    have h1 := hvb1_raw hopt
+                                    simp only [vbBody, hopt, ↓reduceIte] at h1
+                                    exact boundsHold_of_vbSubset (hinvStep hopt) h1
                                   let stBr0 : WState := { stB with
                                     pc := (pre ++ cCode ++ c2i ++ [AuditInstr.i32Eqz, AuditInstr.brIf 1]).length + bCode.length,
-                                    locals := lB, stack := [], mem := wasmMemOf m1 }
+                                    locals := lB, stack := [], mem := wasmMemOfLayout L m1 }
                                   have hsBr0 := stepN_one mod stBr0 _ (step_br_loop0 mod stBr0
                                     (pre ++ cCode ++ c2i ++ [AuditInstr.i32Eqz, AuditInstr.brIf 1] ++ bCode) ([.end_, .end_] ++ post)
                                     ⟨pre.length, 0, 0, true⟩ (labOut :: labs)
                                     (by change mod.funcBodies.getD st.func [] = _; simpa [mod, fnTab, hlb_eq, List.append_assoc] using hbody)
                                     (by simp [stBr0, List.length_append]; omega) (by simp [stBr0, stB, hlabs]) rfl rfl rfl)
                                   let stNext : WState := { st with
-                                    pc := pre.length, locals := lB, stack := [], mem := wasmMemOf m1 }
+                                    pc := pre.length, locals := lB, stack := [], mem := wasmMemOfLayout L m1 }
                                   have hstNext : stepN mod (kC + (c2i ++ [AuditInstr.i32Eqz]).length + 1 + kB + 1) st = some stNext := by
                                     simpa [stB, stBr0, stNext, hlabs] using stepN_trans (stepN_trans hstB hsB) hsBr0
-                                  have hout2 := ihW kind slices scope retTy (cnt + 1) cond body e1 e2 m1 m2 c2 f2
-                                    pre post stNext labOut labs hnd hval hb32 hwf1
+                                  have hout2 := ihW kind slices scope retTy vbInv (cnt + 1) cond body e1 e2 m1 m2 c2 f2
+                                    pre post stNext labOut labs hnd hval hb32 hwf1 hvbInv1 hinvStep
                                     (by simp [runtimeStmtOk, htc, hcTyOk, hokC, hokB]) hndep hpre hlmB rfl
                                     hbody rfl rfl hlabs ha hh hil hevW2
                                   refine ⟨hout2.1, ?_⟩
                                   cases f2 with
                                   | normal =>
-                                      obtain ⟨k2, l2, hlm2, hs2⟩ := hout2.2
-                                      exact ⟨kC + (c2i ++ [AuditInstr.i32Eqz]).length + 1 + kB + 1 + k2, l2, hlm2,
+                                      obtain ⟨hvb2, k2, l2, hlm2, hs2⟩ := hout2.2
+                                      exact ⟨hvb2, kC + (c2i ++ [AuditInstr.i32Eqz]).length + 1 + kB + 1 + k2, l2, hlm2,
                                         by simpa [stNext] using stepN_trans hstNext hs2⟩
                                   | breakF => exact False.elim hout2.2
                                   | returnF v =>
@@ -6795,20 +8075,126 @@ theorem evalWasmCall_eq_evalWasmCallMem (mod : AuditModule) (name : String)
               dsimp only
               split <;> simp [hmem]
 
-/-- **Universal Soundness Theorem over Arbitrary Well-Formed Memory (`compileDev_sound_mem`)**:
-    For ANY program `prog` satisfying `RuntimeProgOk prog` (in particular
-    `progSize prog ≤ 1000` and `ExportNamesOk prog`), ANY well-formed initial
-    memory `mem` (`mem.WF`, with arbitrary `state`/`input`/`table`/`output`/
-    `eval`/`scratch` contents), ANY exported function `name` in `prog`, ANY
-    well-typed argument list `args`, and ANY defined (in-bounds, non-trapping)
-    terminating `evalPure` execution:
-    1. `compileDevBytes prog` passes `wellFormedAudit`, `passesBinaryAudit`, and
-       decodes cleanly through `decodeAuditWasm`.
-    2. Evaluating the exported function from `wasmMemOf mem` in the audited
-       Wasm semantics (`evalWasmCallMem`) terminates without trapping and
-       returns the exact encoded value `[wasmValOfTy f.retTy v]`.
-    (Forward simulation on defined executions; trap preservation on out-of-bounds
-    source accesses is outside this one-directional theorem.) -/
+/-- **Universal Soundness Theorem over Parameterized `MemoryLayout L` and
+    Optional Certified `i32` Lowering (`compileDev_sound_mem_layout`)**:
+    For ANY valid `MemoryLayout L`, ANY `optI32 : Bool`, ANY program `prog`
+    satisfying `RuntimeProgOkLayout L prog` (`progSize prog ≤ L.maxAstNodes ≤ 16384`
+    and `ExportNamesOk prog`), ANY well-formed initial memory `mem` (`mem.WFLayout L`),
+    ANY exported function `name` in `prog`, ANY well-typed argument list `args`,
+    and ANY defined terminating `evalPure` execution:
+    1. `compileDevLayoutBytes L optI32 prog` passes `wellFormedAudit`,
+       `passesBinaryAudit`, and decodes cleanly through `decodeAuditWasm`.
+    2. Evaluating the exported function from `wasmMemOfLayout L mem` terminates
+       without trapping and returns `[wasmValOfTy f.retTy v]`. -/
+theorem compileDev_sound_mem_layout (L : MemoryLayout) (hL : L.valid = true) (optI32 : Bool)
+    (prog : CoreProg) (name : String)
+    (args : List Val) (mem : Mem) (fuel : Nat) (v : Val)
+    (hok : RuntimeProgOkLayout L prog) (hwf0 : mem.WFLayout L)
+    (hargs : ∀ f, lookupFn prog name = some f →
+      args.length = f.params.length ∧
+      ∀ i (hi : i < f.params.length),
+        checkTy (args.getD i .voidVal) (f.params[i]).2 = true)
+    (heval : evalPure prog name args mem fuel = some v) :
+    ∃ (mod : AuditModule) (f : CoreFn) (wfuel : Nat) (wmem : List UInt8),
+      lookupFn prog name = some f ∧
+      wellFormedAudit mod = true ∧
+      decodeAuditWasm (compileDevLayoutBytes L optI32 prog) = some mod ∧
+      evalWasmCallMem mod (sanitizeExportName name)
+        (List.zipWith (fun p a => wasmValOfTy p.2 a) f.params args)
+        (wasmMemOfLayout L mem) wfuel =
+        some ([wasmValOfTy f.retTy v], wmem) := by
+  have hmaxAst : L.maxAstNodes ≤ 16384 := maxAstNodes_le_of_valid L hL
+  unfold evalPure at heval
+  cases hlu : lookupFn prog name with
+  | none => simp [hlu] at heval
+  | some f =>
+      rw [hlu] at heval; dsimp only at heval
+      obtain ⟨hlen, hck⟩ := hargs f hlu
+      obtain ⟨fIdx, hfIdx_lt, hfn_eq, _⟩ := lookupFn_getElem_nodup prog hok.2.2.1 name f hlu
+      have hfMem : f ∈ prog.fns := hfn_eq ▸ List.getElem_mem hfIdx_lt
+      obtain ⟨hnd, hval, _, hretF, hokB⟩ := hok.2.2.2.2 f hfMem
+      have hsz := progSize_fn_bound_layout L.maxAstNodes prog hok.2.1 f hfMem
+      have htotC := compileDev_total_layout L hL optI32 prog hok.2.1 hok.2.2.2.1
+      have hwfMod : wellFormedAudit (compileDevLayout L optI32 prog) = true := htotC.1
+      have hdec : decodeAuditWasm (compileDevLayoutBytes L optI32 prog) = some (compileDevLayout L optI32 prog) := htotC.2.1
+      let mod := compileDevLayout L optI32 prog
+      let wargs := List.zipWith (fun p a => wasmValOfTy p.2 a) f.params args
+      let initLocs := wargs ++ (f.locals.map (fun p => tyToWTy p.2) ++ scratchLocalTys).map WVal.zeroOf
+      let st0 : WState := ⟨fIdx, 0, initLocs, [], [], [], wasmMemOfLayout L mem, mod.globals⟩
+      have hlm0 := localsMatch_envInit_args f args hnd hval hlen hck
+      have hwargs_ty : wargs.map WVal.ty = f.params.map (fun p => tyToWTy p.2) := by
+        apply List.ext_getElem (by simp [wargs, hlen])
+        intro i _ _; simp only [List.getElem_map, wargs, List.getElem_zipWith]; exact wasmValOfTy_ty _ _
+      have hexp := export_find_compileDevLayout L optI32 prog hok.2.2.2.1.1 fIdx hfIdx_lt
+      have hfn_name : (prog.fns[fIdx]).name = name := by
+        unfold lookupFn at hlu; obtain ⟨_, hb⟩ := find?_eq_some_mem_pred _ hlu
+        rw [hfn_eq]; exact beq_iff_eq.mp hb
+      rw [hfn_name] at hexp
+      let vb0 := if optI32 then initFnBounds f else []
+      have hvb0 : optI32 = true → BoundsHold (f.params ++ f.locals) (envInit f args) vb0 := fun hopt => by
+        simp only [vb0, hopt, ↓reduceIte]; exact boundsHold_initFnBounds f args hnd
+      cases hevS : evalStmt prog fuel f.kind f.slices (envInit f args) mem f.body with
+      | none => simp [hevS] at heval
+      | some rS =>
+          rcases rS with ⟨e1, m2, c1, fl⟩; rw [hevS] at heval
+          have hout := (stepN_evalStmt_while L hL optI32 prog hok fuel).1 f.kind f.slices (f.params ++ f.locals) f.retTy
+            vb0 false none f.body (envInit f args) e1 mem m2 c1 fl
+            [] [zeroConstOfWTy (tyToWTy f.retTy)] st0
+            hnd hval (by simp only [List.length_append]; omega) hwf0 hvb0 hokB
+            (Nat.lt_of_le_of_lt (stmtNestDepth_le_size2 f.body) (by omega)) rfl preOk_nil hlm0 rfl
+            (by change mod.funcBodies.getD fIdx [] = _; rw [compileDevLayout_funcBody_getD L optI32 prog fIdx hfIdx_lt, hfn_eq]; rfl)
+            rfl rfl hevS
+          have hrun : ∃ wfuel, evalWasmFuel mod wfuel st0 = some ([wasmValOfTy f.retTy v], wasmMemOfLayout L m2) := by
+            cases fl with
+            | breakF => cases heval
+            | returnF rv =>
+                simp only [Option.some.injEq] at heval; subst heval
+                obtain ⟨_, _, kB, stRet, hrf, hrc, _, hrm, hrs, hri, hsB⟩ := hout
+                have hdone : wasmStep mod stRet = .done [wasmValOfTy f.retTy rv] := by
+                  unfold wasmStep; dsimp only; rw [hrf]
+                  rw [hri, compileDevLayout_funcSig L optI32 prog fIdx hfIdx_lt, hfn_eq]
+                  unfold doReturn; rw [hrs, hrc]
+                  simp [st0, popN]
+                exact ⟨kB + 1, by simpa [hrm] using evalWasmFuel_of_stepN_done mod kB st0 stRet _ hsB hdone⟩
+            | normal =>
+                simp only [Option.some.injEq] at heval; obtain rfl := heval
+                have hvoid : f.retTy = .void := by
+                  simp only [Bool.or_eq_true, beq_iff_eq] at hretF
+                  rcases hretF with hv | hdr
+                  · exact hv
+                  · obtain ⟨_, hc⟩ := definitelyReturns_returns prog fuel f.kind f.slices
+                      (f.params ++ f.locals) f.retTy (envInit f args) e1 mem m2 f.body c1 .normal
+                      hokB hdr hevS
+                    cases hc
+                obtain ⟨_, _, kB, lB, _, hsB⟩ := hout
+                let bBody := compileStmtCoreLayout L optI32 (compileDevFnTab prog) (f.params ++ f.locals) (f.params ++ f.locals).length vb0 none f.body
+                let stZero : WState := { st0 with pc := bBody.length, locals := lB, stack := [], mem := wasmMemOfLayout L m2 }
+                have hsZero := (fe_i32Const (v := 0) (s := []) fe_nil) mod bBody [] stZero
+                  (by change mod.funcBodies.getD fIdx [] = _; rw [compileDevLayout_funcBody_getD L optI32 prog fIdx hfIdx_lt, hfn_eq]; simp [compileFnBodyLayout, bBody, vb0, compileDevFnTab, hvoid, tyToWTy, zeroConstOfWTy])
+                  rfl rfl rfl
+                let stEnd : WState := { stZero with pc := bBody.length + 1, stack := [.i32 0] }
+                have hdone : wasmStep mod stEnd = .done [.i32 0] := by
+                  unfold wasmStep; dsimp only
+                  have hnone : (mod.funcBodies.getD fIdx [])[bBody.length + 1]? = none := by
+                    rw [compileDevLayout_funcBody_getD L optI32 prog fIdx hfIdx_lt, hfn_eq]
+                    apply List.getElem?_eq_none; simp [compileFnBodyLayout, bBody, vb0, compileDevFnTab, hvoid, tyToWTy, zeroConstOfWTy]
+                  rw [show stEnd.func = fIdx from rfl, show stEnd.pc = bBody.length + 1 from rfl, hnone,
+                    compileDevLayout_funcSig L optI32 prog fIdx hfIdx_lt, hfn_eq]
+                  unfold doReturn; simp [stEnd, stZero, st0, popN]
+                refine ⟨kB + 1 + 1, ?_⟩
+                rw [hvoid]
+                exact evalWasmFuel_of_stepN_done mod (kB + 1) st0 stEnd [.i32 0]
+                  (stepN_trans (by simpa [stZero, bBody] using hsB) hsZero) hdone
+          obtain ⟨wfuel, hwfuel⟩ := hrun
+          refine ⟨mod, f, wfuel, wasmMemOfLayout L m2, rfl, hwfMod, hdec, ?_⟩
+          unfold evalWasmCallMem
+          rw [hexp]; dsimp only
+          rw [compileDevLayout_funcSig L optI32 prog fIdx hfIdx_lt, compileDevLayout_funcBody L optI32 prog fIdx hfIdx_lt, hfn_eq]
+          simp only [wargs] at hwargs_ty
+          rw [hwargs_ty]
+          simp only [↓reduceIte, mod, compileDevLayout_funcLocals_getD L optI32 prog fIdx hfIdx_lt, hfn_eq]
+          exact hwfuel
+
 theorem compileDev_sound_mem (prog : CoreProg) (name : String)
     (args : List Val) (mem : Mem) (fuel : Nat) (v : Val)
     (hok : RuntimeProgOk prog) (hwf0 : mem.WF)
@@ -6825,99 +8211,13 @@ theorem compileDev_sound_mem (prog : CoreProg) (name : String)
         (List.zipWith (fun p a => wasmValOfTy p.2 a) f.params args)
         (wasmMemOf mem) wfuel =
         some ([wasmValOfTy f.retTy v], wmem) := by
-  unfold evalPure at heval
-  cases hlu : lookupFn prog name with
-  | none => simp [hlu] at heval
-  | some f =>
-      rw [hlu] at heval; dsimp only at heval
-      obtain ⟨hlen, hck⟩ := hargs f hlu
-      obtain ⟨fIdx, hfIdx_lt, hfn_eq, _⟩ := lookupFn_getElem_nodup prog hok.2.2.1 name f hlu
-      have hfMem : f ∈ prog.fns := hfn_eq ▸ List.getElem_mem hfIdx_lt
-      obtain ⟨hnd, hval, _, hretF, hokB⟩ := hok.2.2.2.2 f hfMem
-      have hsz := progSize_fn_bound prog hok.2.1 f hfMem
-      have htotC := compileDev_total prog hok.2.1 hok.2.2.2.1
-      have hwfMod : wellFormedAudit (compileDev prog) = true := htotC.1
-      have hdec : decodeAuditWasm (compileDevBytes prog) = some (compileDev prog) := htotC.2.1
-      let mod := compileDev prog
-      let wargs := List.zipWith (fun p a => wasmValOfTy p.2 a) f.params args
-      let initLocs := wargs ++ (f.locals.map (fun p => tyToWTy p.2) ++ scratchLocalTys).map WVal.zeroOf
-      let st0 : WState := ⟨fIdx, 0, initLocs, [], [], [], wasmMemOf mem, mod.globals⟩
-      have hlm0 := localsMatch_envInit_args f args hnd hval hlen hck
-      have hwargs_ty : wargs.map WVal.ty = f.params.map (fun p => tyToWTy p.2) := by
-        apply List.ext_getElem (by simp [wargs, hlen])
-        intro i _ _; simp only [List.getElem_map, wargs, List.getElem_zipWith]; exact wasmValOfTy_ty _ _
-      have hexp := export_find_compileDev prog hok.2.2.2.1.1 fIdx hfIdx_lt
-      have hfn_name : (prog.fns[fIdx]).name = name := by
-        unfold lookupFn at hlu; obtain ⟨_, hb⟩ := find?_eq_some_mem_pred _ hlu
-        rw [hfn_eq]; exact beq_iff_eq.mp hb
-      rw [hfn_name] at hexp
-      cases hevS : evalStmt prog fuel f.kind f.slices (envInit f args) mem f.body with
-      | none => simp [hevS] at heval
-      | some rS =>
-          rcases rS with ⟨e1, m2, c1, fl⟩; rw [hevS] at heval
-          have hout := (stepN_evalStmt_while prog hok fuel).1 f.kind f.slices (f.params ++ f.locals) f.retTy
-            false none f.body (envInit f args) e1 mem m2 c1 fl
-            [] [zeroConstOfWTy (tyToWTy f.retTy)] st0
-            hnd hval (by simp only [List.length_append]; omega) hwf0 hokB
-            (Nat.lt_of_le_of_lt (stmtNestDepth_le_size2 f.body) (by omega)) rfl preOk_nil hlm0 rfl
-            (by change mod.funcBodies.getD fIdx [] = _; rw [compileDev_funcBody_getD prog fIdx hfIdx_lt, hfn_eq]; rfl)
-            rfl rfl hevS
-          have hrun : ∃ wfuel, evalWasmFuel mod wfuel st0 = some ([wasmValOfTy f.retTy v], wasmMemOf m2) := by
-            cases fl with
-            | breakF => cases heval
-            | returnF rv =>
-                simp only [Option.some.injEq] at heval; subst heval
-                obtain ⟨_, _, kB, stRet, hrf, hrc, _, hrm, hrs, hri, hsB⟩ := hout
-                have hdone : wasmStep mod stRet = .done [wasmValOfTy f.retTy rv] := by
-                  unfold wasmStep; dsimp only; rw [hrf]
-                  rw [hri, compileDev_funcSig prog fIdx hfIdx_lt, hfn_eq]
-                  unfold doReturn; rw [hrs, hrc]
-                  simp [st0, popN]
-                exact ⟨kB + 1, by simpa [hrm] using evalWasmFuel_of_stepN_done mod kB st0 stRet _ hsB hdone⟩
-            | normal =>
-                simp only [Option.some.injEq] at heval; obtain rfl := heval
-                have hvoid : f.retTy = .void := by
-                  simp only [Bool.or_eq_true, beq_iff_eq] at hretF
-                  rcases hretF with hv | hdr
-                  · exact hv
-                  · obtain ⟨_, hc⟩ := definitelyReturns_returns prog fuel f.kind f.slices
-                      (f.params ++ f.locals) f.retTy (envInit f args) e1 mem m2 f.body c1 .normal
-                      hokB hdr hevS
-                    cases hc
-                obtain ⟨_, kB, lB, _, hsB⟩ := hout
-                let bBody := compileStmtCore (compileDevFnTab prog) (f.params ++ f.locals) (f.params ++ f.locals).length none f.body
-                let stZero : WState := { st0 with pc := bBody.length, locals := lB, stack := [], mem := wasmMemOf m2 }
-                have hsZero := (fe_i32Const (v := 0) (s := []) fe_nil) mod bBody [] stZero
-                  (by change mod.funcBodies.getD fIdx [] = _; rw [compileDev_funcBody_getD prog fIdx hfIdx_lt, hfn_eq]; simp [compileFnBody, bBody, compileDevFnTab, hvoid, tyToWTy, zeroConstOfWTy])
-                  rfl rfl rfl
-                let stEnd : WState := { stZero with pc := bBody.length + 1, stack := [.i32 0] }
-                have hdone : wasmStep mod stEnd = .done [.i32 0] := by
-                  unfold wasmStep; dsimp only
-                  have hnone : (mod.funcBodies.getD fIdx [])[bBody.length + 1]? = none := by
-                    rw [compileDev_funcBody_getD prog fIdx hfIdx_lt, hfn_eq]
-                    apply List.getElem?_eq_none; simp [compileFnBody, bBody, compileDevFnTab, hvoid, tyToWTy, zeroConstOfWTy]
-                  rw [show stEnd.func = fIdx from rfl, show stEnd.pc = bBody.length + 1 from rfl, hnone,
-                    compileDev_funcSig prog fIdx hfIdx_lt, hfn_eq]
-                  unfold doReturn; simp [stEnd, stZero, st0, popN]
-                refine ⟨kB + 1 + 1, ?_⟩
-                rw [hvoid]
-                exact evalWasmFuel_of_stepN_done mod (kB + 1) st0 stEnd [.i32 0]
-                  (stepN_trans (by simpa [stZero, bBody] using hsB) hsZero) hdone
-          obtain ⟨wfuel, hwfuel⟩ := hrun
-          refine ⟨mod, f, wfuel, wasmMemOf m2, rfl, hwfMod, hdec, ?_⟩
-          unfold evalWasmCallMem
-          rw [hexp]; dsimp only
-          rw [compileDev_funcSig prog fIdx hfIdx_lt, compileDev_funcBody prog fIdx hfIdx_lt, hfn_eq]
-          simp only [wargs] at hwargs_ty
-          rw [hwargs_ty]
-          simp only [↓reduceIte, mod, compileDev_funcLocals_getD prog fIdx hfIdx_lt, hfn_eq]
-          exact hwfuel
+  simpa [compileDevBytes, compileDevLayoutBytes, compileDev, wasmMemOfLayout_defaultMicro] using
+    compileDev_sound_mem_layout MemoryLayout.defaultMicro defaultMicro_valid false prog name args mem fuel v hok
+      ((mem_WFLayout_defaultMicro_iff mem).mpr hwf0) hargs heval
 
 /-- **Universal Soundness Theorem (`compileDev_sound`)** instantiated on the
     module's canonical initial memory (`withTable prog defaultMem`), using
-    `evalWasmCall` (which installs the baked `table` data segment automatically).
-    Applies to any `RuntimeProgOk prog` (`progSize prog ≤ 1000`, `ExportNamesOk prog`);
-    forward simulation on defined executions. -/
+    `evalWasmCall` (which installs the baked `table` data segment automatically). -/
 theorem compileDev_sound (prog : CoreProg) (name : String)
     (args : List Val) (fuel : Nat) (v : Val)
     (hok : RuntimeProgOk prog)
@@ -6936,28 +8236,136 @@ theorem compileDev_sound (prog : CoreProg) (name : String)
     compileDev_sound_mem prog name args (withTable prog defaultMem) fuel v hok
       (withTable_WF prog defaultMem defaultMem_WF) hargs heval
   have hmod_eq : mod = compileDev prog := by
-    have h1 := (compileDev_total prog hok.2.1 hok.2.2.2.1).2.1
-    change decodeAuditWasm (encodeWasm (compileDev prog)) = some mod at hdec
+    have h1 := (compileDev_total_layout MemoryLayout.defaultMicro defaultMicro_valid false prog hok.2.1 hok.2.2.2.1).2.1
+    change decodeAuditWasm (encodeWasm (compileDevLayout MemoryLayout.defaultMicro false prog)) = some mod at hdec
     rw [h1] at hdec; injection hdec with hm; exact hm.symm
   subst hmod_eq
   refine ⟨compileDev prog, f, wfuel, wmem, hlu, hdec, ?_⟩
   rw [evalWasmCall_eq_evalWasmCallMem _ _ _ _ _ (initialMem_compileDev prog)]
   exact hcall
 
-/-- **Universal Step Soundness Theorem over Arbitrary Well-Formed Memory (`compileDev_sound_step_mem`)**:
-    For ANY program `prog` satisfying `RuntimeProgOk prog`, ANY well-formed
-    initial memory `mem` (`mem.WF`, including arbitrary non-zero `input`, `state`,
-    and `table` segments), ANY function `name` in `prog`, and ANY defined
+/-- **Universal Step Soundness Theorem over Parameterized `MemoryLayout L` and
+    Optional Certified `i32` Lowering (`compileDev_sound_step_mem_layout`)**:
+    For ANY valid `MemoryLayout L`, ANY `optI32 : Bool`, ANY program `prog`
+    satisfying `RuntimeProgOkLayout L prog`, ANY well-formed initial memory
+    `mem` (`mem.WFLayout L`), ANY function `name` in `prog`, and ANY defined
     terminating `evalStep` execution producing `(m2, cov, v)`:
-    1. `compileDevBytes prog` passes `wellFormedAudit`, `passesBinaryAudit`, and
-       decodes cleanly through `decodeAuditWasm`.
-    2. Evaluating the exported Wasm function from `wasmMemOf mem` returns
-       `[wasmValOfTy f.retTy v]` AND the exact byte-for-byte linear memory
-       `wasmMemOf m2` (matching `state`, `output`, `input`, `table`, `eval`,
-       and `scratch` segments).
-    3. `m2.WF` holds AND the canonical FNV-1a64 state hash matches:
-       `stateHashBytes (ofBytesList ((wasmMemOf m2).take 1024)) = stateHash m2`.
-    (One-directional forward simulation on defined executions; `progSize ≤ 1000`.) -/
+    1. `compileDevLayoutBytes L optI32 prog` passes `wellFormedAudit`,
+       `passesBinaryAudit`, and decodes cleanly through `decodeAuditWasm`.
+    2. Evaluating the exported Wasm function from `wasmMemOfLayout L mem`
+       returns `[wasmValOfTy f.retTy v]` AND the exact byte-for-byte linear
+       memory `wasmMemOfLayout L m2`.
+    3. `m2.WFLayout L` holds AND the canonical FNV-1a64 state hash matches:
+       `stateHashBytes (ofBytesList ((wasmMemOfLayout L m2).take L.stateBytes)) = stateHash m2`. -/
+theorem compileDev_sound_step_mem_layout (L : MemoryLayout) (hL : L.valid = true) (optI32 : Bool)
+    (prog : CoreProg) (name : String)
+    (mem : Mem) (fuel : Nat) (m2 : Mem) (cov : CovMask) (v : Val)
+    (hok : RuntimeProgOkLayout L prog) (hwf0 : mem.WFLayout L)
+    (heval : evalStep prog name mem fuel = some (m2, cov, v)) :
+    ∃ (mod : AuditModule) (f : CoreFn) (wfuel : Nat),
+      lookupFn prog name = some f ∧
+      wellFormedAudit mod = true ∧
+      decodeAuditWasm (compileDevLayoutBytes L optI32 prog) = some mod ∧
+      evalWasmCallMem mod (sanitizeExportName name)
+        (f.params.map (fun p => WVal.zeroOf (tyToWTy p.2)))
+        (wasmMemOfLayout L mem) wfuel =
+        some ([wasmValOfTy f.retTy v], wasmMemOfLayout L m2) ∧
+      m2.WFLayout L ∧
+      stateHashBytes (ofBytesList ((wasmMemOfLayout L m2).take L.stateBytes)) = stateHash m2 := by
+  have hmaxAst : L.maxAstNodes ≤ 16384 := maxAstNodes_le_of_valid L hL
+  unfold evalStep at heval
+  cases hlu : lookupFn prog name with
+  | none => simp [hlu] at heval
+  | some f =>
+      rw [hlu] at heval; dsimp only at heval
+      obtain ⟨fIdx, hfIdx_lt, hfn_eq, _⟩ := lookupFn_getElem_nodup prog hok.2.2.1 name f hlu
+      have hfMem : f ∈ prog.fns := hfn_eq ▸ List.getElem_mem hfIdx_lt
+      obtain ⟨hnd, hval, _, hretF, hokB⟩ := hok.2.2.2.2 f hfMem
+      have hsz := progSize_fn_bound_layout L.maxAstNodes prog hok.2.1 f hfMem
+      have htotC := compileDev_total_layout L hL optI32 prog hok.2.1 hok.2.2.2.1
+      have hwfMod : wellFormedAudit (compileDevLayout L optI32 prog) = true := htotC.1
+      have hdec : decodeAuditWasm (compileDevLayoutBytes L optI32 prog) = some (compileDevLayout L optI32 prog) := htotC.2.1
+      let mod := compileDevLayout L optI32 prog
+      let wargs := f.params.map (fun p => WVal.zeroOf (tyToWTy p.2))
+      let initLocs := wargs ++ (f.locals.map (fun p => tyToWTy p.2) ++ scratchLocalTys).map WVal.zeroOf
+      let st0 : WState := ⟨fIdx, 0, initLocs, [], [], [], wasmMemOfLayout L mem, mod.globals⟩
+      have hlm0 := localsMatch_envInit_nil f hnd hval
+      have hwargs_ty : wargs.map WVal.ty = f.params.map (fun p => tyToWTy p.2) := by
+        apply List.ext_getElem (by simp [wargs])
+        intro i hi1 hi2
+        have hi : i < f.params.length := by simpa [wargs] using hi1
+        simp only [List.getElem_map, wargs]; cases tyToWTy (f.params[i]'hi).2 <;> rfl
+      have hexp := export_find_compileDevLayout L optI32 prog hok.2.2.2.1.1 fIdx hfIdx_lt
+      have hfn_name : (prog.fns[fIdx]).name = name := by
+        unfold lookupFn at hlu; obtain ⟨_, hb⟩ := find?_eq_some_mem_pred _ hlu
+        rw [hfn_eq]; exact beq_iff_eq.mp hb
+      rw [hfn_name] at hexp
+      let vb0 := if optI32 then initFnBounds f else []
+      have hvb0 : optI32 = true → BoundsHold (f.params ++ f.locals) (envInit f []) vb0 := fun hopt => by
+        simp only [vb0, hopt, ↓reduceIte]; exact boundsHold_initFnBounds f [] hnd
+      cases hevS : evalStmt prog fuel f.kind f.slices (envInit f []) mem f.body with
+      | none => simp [hevS] at heval
+      | some rS =>
+          rcases rS with ⟨e1, m2', c1, fl⟩; rw [hevS] at heval
+          have hout := (stepN_evalStmt_while L hL optI32 prog hok fuel).1 f.kind f.slices (f.params ++ f.locals) f.retTy
+            vb0 false none f.body (envInit f []) e1 mem m2' c1 fl
+            [] [zeroConstOfWTy (tyToWTy f.retTy)] st0
+            hnd hval (by simp only [List.length_append]; omega) hwf0 hvb0 hokB
+            (Nat.lt_of_le_of_lt (stmtNestDepth_le_size2 f.body) (by omega)) rfl preOk_nil hlm0 rfl
+            (by change mod.funcBodies.getD fIdx [] = _; rw [compileDevLayout_funcBody_getD L optI32 prog fIdx hfIdx_lt, hfn_eq]; rfl)
+            rfl rfl hevS
+          have hrun : m2' = m2 ∧ ∃ wfuel, evalWasmFuel mod wfuel st0 = some ([wasmValOfTy f.retTy v], wasmMemOfLayout L m2) := by
+            cases fl with
+            | breakF => cases heval
+            | returnF rv =>
+                simp only [Option.some.injEq, Prod.mk.injEq] at heval
+                obtain ⟨rfl, rfl, rfl⟩ := heval
+                obtain ⟨_, _, kB, stRet, hrf, hrc, _, hrm, hrs, hri, hsB⟩ := hout
+                have hdone : wasmStep mod stRet = .done [wasmValOfTy f.retTy rv] := by
+                  unfold wasmStep; dsimp only; rw [hrf]
+                  rw [hri, compileDevLayout_funcSig L optI32 prog fIdx hfIdx_lt, hfn_eq]
+                  unfold doReturn; rw [hrs, hrc]; simp [st0, popN]
+                exact ⟨rfl, kB + 1, by simpa [hrm] using evalWasmFuel_of_stepN_done mod kB st0 stRet _ hsB hdone⟩
+            | normal =>
+                simp only [Option.some.injEq, Prod.mk.injEq] at heval
+                obtain ⟨rfl, rfl, rfl⟩ := heval
+                have hvoid : f.retTy = .void := by
+                  simp only [Bool.or_eq_true, beq_iff_eq] at hretF
+                  rcases hretF with hv | hdr
+                  · exact hv
+                  · obtain ⟨_, hc⟩ := definitelyReturns_returns prog fuel f.kind f.slices
+                      (f.params ++ f.locals) f.retTy (envInit f []) e1 mem m2' f.body c1 .normal
+                      hokB hdr hevS
+                    cases hc
+                obtain ⟨_, _, kB, lB, _, hsB⟩ := hout
+                let bBody := compileStmtCoreLayout L optI32 (compileDevFnTab prog) (f.params ++ f.locals) (f.params ++ f.locals).length vb0 none f.body
+                let stZero : WState := { st0 with pc := bBody.length, locals := lB, stack := [], mem := wasmMemOfLayout L m2' }
+                have hsZero := (fe_i32Const (v := 0) (s := []) fe_nil) mod bBody [] stZero
+                  (by change mod.funcBodies.getD fIdx [] = _; rw [compileDevLayout_funcBody_getD L optI32 prog fIdx hfIdx_lt, hfn_eq]; simp [compileFnBodyLayout, bBody, vb0, compileDevFnTab, hvoid, tyToWTy, zeroConstOfWTy])
+                  rfl rfl rfl
+                let stEnd : WState := { stZero with pc := bBody.length + 1, stack := [.i32 0] }
+                have hdone : wasmStep mod stEnd = .done [.i32 0] := by
+                  unfold wasmStep; dsimp only
+                  have hnone : (mod.funcBodies.getD fIdx [])[bBody.length + 1]? = none := by
+                    rw [compileDevLayout_funcBody_getD L optI32 prog fIdx hfIdx_lt, hfn_eq]
+                    apply List.getElem?_eq_none; simp [compileFnBodyLayout, bBody, vb0, compileDevFnTab, hvoid, tyToWTy, zeroConstOfWTy]
+                  rw [show stEnd.func = fIdx from rfl, show stEnd.pc = bBody.length + 1 from rfl, hnone,
+                    compileDevLayout_funcSig L optI32 prog fIdx hfIdx_lt, hfn_eq]
+                  unfold doReturn; simp [stEnd, stZero, st0, popN]
+                refine ⟨rfl, kB + 1 + 1, ?_⟩
+                rw [hvoid]
+                exact evalWasmFuel_of_stepN_done mod (kB + 1) st0 stEnd [.i32 0]
+                  (stepN_trans (by simpa [stZero, bBody] using hsB) hsZero) hdone
+          obtain ⟨rfl, wfuel, hwfuel⟩ := hrun
+          refine ⟨mod, f, wfuel, rfl, hwfMod, hdec, ?_, hout.1, stateHash_wasmMemOfLayout L m2' hout.1⟩
+          unfold evalWasmCallMem
+          rw [hexp]; dsimp only
+          rw [compileDevLayout_funcSig L optI32 prog fIdx hfIdx_lt, compileDevLayout_funcBody L optI32 prog fIdx hfIdx_lt, hfn_eq]
+          simp only [wargs] at hwargs_ty
+          rw [hwargs_ty]
+          simp only [↓reduceIte, mod, compileDevLayout_funcLocals_getD L optI32 prog fIdx hfIdx_lt, hfn_eq]
+          exact hwfuel
+
 theorem compileDev_sound_step_mem (prog : CoreProg) (name : String)
     (mem : Mem) (fuel : Nat) (m2 : Mem) (cov : CovMask) (v : Val)
     (hok : RuntimeProgOk prog) (hwf0 : mem.WF)
@@ -6972,95 +8380,11 @@ theorem compileDev_sound_step_mem (prog : CoreProg) (name : String)
         some ([wasmValOfTy f.retTy v], wasmMemOf m2) ∧
       m2.WF ∧
       stateHashBytes (ofBytesList ((wasmMemOf m2).take 1024)) = stateHash m2 := by
-  unfold evalStep at heval
-  cases hlu : lookupFn prog name with
-  | none => simp [hlu] at heval
-  | some f =>
-      rw [hlu] at heval; dsimp only at heval
-      obtain ⟨fIdx, hfIdx_lt, hfn_eq, _⟩ := lookupFn_getElem_nodup prog hok.2.2.1 name f hlu
-      have hfMem : f ∈ prog.fns := hfn_eq ▸ List.getElem_mem hfIdx_lt
-      obtain ⟨hnd, hval, _, hretF, hokB⟩ := hok.2.2.2.2 f hfMem
-      have hsz := progSize_fn_bound prog hok.2.1 f hfMem
-      have htotC := compileDev_total prog hok.2.1 hok.2.2.2.1
-      have hwfMod : wellFormedAudit (compileDev prog) = true := htotC.1
-      have hdec : decodeAuditWasm (compileDevBytes prog) = some (compileDev prog) := htotC.2.1
-      let mod := compileDev prog
-      let wargs := f.params.map (fun p => WVal.zeroOf (tyToWTy p.2))
-      let initLocs := wargs ++ (f.locals.map (fun p => tyToWTy p.2) ++ scratchLocalTys).map WVal.zeroOf
-      let st0 : WState := ⟨fIdx, 0, initLocs, [], [], [], wasmMemOf mem, mod.globals⟩
-      have hlm0 := localsMatch_envInit_nil f hnd hval
-      have hwargs_ty : wargs.map WVal.ty = f.params.map (fun p => tyToWTy p.2) := by
-        apply List.ext_getElem (by simp [wargs])
-        intro i hi1 hi2
-        have hi : i < f.params.length := by simpa [wargs] using hi1
-        simp only [List.getElem_map, wargs]; cases tyToWTy (f.params[i]'hi).2 <;> rfl
-      have hexp := export_find_compileDev prog hok.2.2.2.1.1 fIdx hfIdx_lt
-      have hfn_name : (prog.fns[fIdx]).name = name := by
-        unfold lookupFn at hlu; obtain ⟨_, hb⟩ := find?_eq_some_mem_pred _ hlu
-        rw [hfn_eq]; exact beq_iff_eq.mp hb
-      rw [hfn_name] at hexp
-      cases hevS : evalStmt prog fuel f.kind f.slices (envInit f []) mem f.body with
-      | none => simp [hevS] at heval
-      | some rS =>
-          rcases rS with ⟨e1, m2', c1, fl⟩; rw [hevS] at heval
-          have hout := (stepN_evalStmt_while prog hok fuel).1 f.kind f.slices (f.params ++ f.locals) f.retTy
-            false none f.body (envInit f []) e1 mem m2' c1 fl
-            [] [zeroConstOfWTy (tyToWTy f.retTy)] st0
-            hnd hval (by simp only [List.length_append]; omega) hwf0 hokB
-            (Nat.lt_of_le_of_lt (stmtNestDepth_le_size2 f.body) (by omega)) rfl preOk_nil hlm0 rfl
-            (by change mod.funcBodies.getD fIdx [] = _; rw [compileDev_funcBody_getD prog fIdx hfIdx_lt, hfn_eq]; rfl)
-            rfl rfl hevS
-          have hrun : m2' = m2 ∧ ∃ wfuel, evalWasmFuel mod wfuel st0 = some ([wasmValOfTy f.retTy v], wasmMemOf m2) := by
-            cases fl with
-            | breakF => cases heval
-            | returnF rv =>
-                simp only [Option.some.injEq, Prod.mk.injEq] at heval
-                obtain ⟨rfl, rfl, rfl⟩ := heval
-                obtain ⟨_, _, kB, stRet, hrf, hrc, _, hrm, hrs, hri, hsB⟩ := hout
-                have hdone : wasmStep mod stRet = .done [wasmValOfTy f.retTy rv] := by
-                  unfold wasmStep; dsimp only; rw [hrf]
-                  rw [hri, compileDev_funcSig prog fIdx hfIdx_lt, hfn_eq]
-                  unfold doReturn; rw [hrs, hrc]; simp [st0, popN]
-                exact ⟨rfl, kB + 1, by simpa [hrm] using evalWasmFuel_of_stepN_done mod kB st0 stRet _ hsB hdone⟩
-            | normal =>
-                simp only [Option.some.injEq, Prod.mk.injEq] at heval
-                obtain ⟨rfl, rfl, rfl⟩ := heval
-                have hvoid : f.retTy = .void := by
-                  simp only [Bool.or_eq_true, beq_iff_eq] at hretF
-                  rcases hretF with hv | hdr
-                  · exact hv
-                  · obtain ⟨_, hc⟩ := definitelyReturns_returns prog fuel f.kind f.slices
-                      (f.params ++ f.locals) f.retTy (envInit f []) e1 mem m2' f.body c1 .normal
-                      hokB hdr hevS
-                    cases hc
-                obtain ⟨_, kB, lB, _, hsB⟩ := hout
-                let bBody := compileStmtCore (compileDevFnTab prog) (f.params ++ f.locals) (f.params ++ f.locals).length none f.body
-                let stZero : WState := { st0 with pc := bBody.length, locals := lB, stack := [], mem := wasmMemOf m2' }
-                have hsZero := (fe_i32Const (v := 0) (s := []) fe_nil) mod bBody [] stZero
-                  (by change mod.funcBodies.getD fIdx [] = _; rw [compileDev_funcBody_getD prog fIdx hfIdx_lt, hfn_eq]; simp [compileFnBody, bBody, compileDevFnTab, hvoid, tyToWTy, zeroConstOfWTy])
-                  rfl rfl rfl
-                let stEnd : WState := { stZero with pc := bBody.length + 1, stack := [.i32 0] }
-                have hdone : wasmStep mod stEnd = .done [.i32 0] := by
-                  unfold wasmStep; dsimp only
-                  have hnone : (mod.funcBodies.getD fIdx [])[bBody.length + 1]? = none := by
-                    rw [compileDev_funcBody_getD prog fIdx hfIdx_lt, hfn_eq]
-                    apply List.getElem?_eq_none; simp [compileFnBody, bBody, compileDevFnTab, hvoid, tyToWTy, zeroConstOfWTy]
-                  rw [show stEnd.func = fIdx from rfl, show stEnd.pc = bBody.length + 1 from rfl, hnone,
-                    compileDev_funcSig prog fIdx hfIdx_lt, hfn_eq]
-                  unfold doReturn; simp [stEnd, stZero, st0, popN]
-                refine ⟨rfl, kB + 1 + 1, ?_⟩
-                rw [hvoid]
-                exact evalWasmFuel_of_stepN_done mod (kB + 1) st0 stEnd [.i32 0]
-                  (stepN_trans (by simpa [stZero, bBody] using hsB) hsZero) hdone
-          obtain ⟨rfl, wfuel, hwfuel⟩ := hrun
-          refine ⟨mod, f, wfuel, rfl, hwfMod, hdec, ?_, hout.1, stateHash_wasmMemOf m2' hout.1⟩
-          unfold evalWasmCallMem
-          rw [hexp]; dsimp only
-          rw [compileDev_funcSig prog fIdx hfIdx_lt, compileDev_funcBody prog fIdx hfIdx_lt, hfn_eq]
-          simp only [wargs] at hwargs_ty
-          rw [hwargs_ty]
-          simp only [↓reduceIte, mod, compileDev_funcLocals_getD prog fIdx hfIdx_lt, hfn_eq]
-          exact hwfuel
+  have h := compileDev_sound_step_mem_layout MemoryLayout.defaultMicro defaultMicro_valid false prog name mem fuel m2 cov v hok
+    ((mem_WFLayout_defaultMicro_iff mem).mpr hwf0) heval
+  have hst1024 : MemoryLayout.defaultMicro.stateBytes = 1024 := rfl
+  rw [hst1024] at h
+  simpa [compileDevBytes, compileDevLayoutBytes, compileDev, wasmMemOfLayout_defaultMicro, mem_WFLayout_defaultMicro_iff] using h
 
 /-- **Universal Step Soundness Theorem (`compileDev_sound_step`)** instantiated on
     the module's canonical initial memory (`withTable prog defaultMem`), using
@@ -7081,8 +8405,8 @@ theorem compileDev_sound_step (prog : CoreProg) (name : String)
     compileDev_sound_step_mem prog name (withTable prog defaultMem) fuel m2 cov v hok
       (withTable_WF prog defaultMem defaultMem_WF) heval
   have hmod_eq : mod = compileDev prog := by
-    have h1 := (compileDev_total prog hok.2.1 hok.2.2.2.1).2.1
-    change decodeAuditWasm (encodeWasm (compileDev prog)) = some mod at hdec
+    have h1 := (compileDev_total_layout MemoryLayout.defaultMicro defaultMicro_valid false prog hok.2.1 hok.2.2.2.1).2.1
+    change decodeAuditWasm (encodeWasm (compileDevLayout MemoryLayout.defaultMicro false prog)) = some mod at hdec
     rw [h1] at hdec; injection hdec with hm; exact hm.symm
   subst hmod_eq
   refine ⟨compileDev prog, f, wfuel, hlu, hdec, ?_, hwf2, hhash⟩

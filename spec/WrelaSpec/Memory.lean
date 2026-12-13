@@ -432,17 +432,22 @@ theorem defaultMem_seg_length (s : Segment) :
     for the whole program lifetime (no segment ever grows or shrinks;
     `memory.grow` is rejected by the audited-Wasm decoder in Phase 7). -/
 
+/-- Parameterized well-formedness of a whole-program memory under any
+    segment-size table `sz : Segment → Nat`. -/
+def Mem.WFSz (sz : Segment → Nat) (m : Mem) : Prop :=
+  ∀ s : Segment, (byteList (getSeg m s)).length = sz s
+
 /-- Well-formedness of a whole-program memory: every segment has its
     canonical frozen size. -/
 def Mem.WF (m : Mem) : Prop :=
-  ∀ s : Segment, (byteList (getSeg m s)).length = segSize s
+  m.WFSz segSize
 
 theorem defaultMem_WF : defaultMem.WF :=
   fun s => defaultMem_seg_length s
 
-theorem setSeg_WF {m : Mem} (hm : m.WF) {s : Segment} {bs : ByteArray}
-    (hbs : (byteList bs).length = segSize s) :
-    (setSeg m s bs).WF := by
+theorem setSeg_WFSz {sz : Segment → Nat} {m : Mem} (hm : m.WFSz sz)
+    {s : Segment} {bs : ByteArray} (hbs : (byteList bs).length = sz s) :
+    (setSeg m s bs).WFSz sz := by
   intro t
   by_cases hts : t = s
   · subst hts
@@ -452,10 +457,15 @@ theorem setSeg_WF {m : Mem} (hm : m.WF) {s : Segment} {bs : ByteArray}
     rw [getSeg_setSeg_ne hne]
     exact hm t
 
-theorem writeSegBytes_WF {m : Mem} (hm : m.WF) {s : SliceRef}
-    {bs : List UInt8}
+theorem setSeg_WF {m : Mem} (hm : m.WF) {s : Segment} {bs : ByteArray}
+    (hbs : (byteList bs).length = segSize s) :
+    (setSeg m s bs).WF :=
+  setSeg_WFSz hm hbs
+
+theorem writeSegBytes_WFSz {sz : Segment → Nat} {m : Mem} (hm : m.WFSz sz)
+    {s : SliceRef} {bs : List UInt8}
     (h : s.off + bs.length ≤ (byteList (getSeg m s.seg)).length) :
-    (writeSegBytes m s bs).WF := by
+    (writeSegBytes m s bs).WFSz sz := by
   intro t
   by_cases hts : t = s.seg
   · subst hts
@@ -465,9 +475,15 @@ theorem writeSegBytes_WF {m : Mem} (hm : m.WF) {s : SliceRef}
     rw [writeSegBytes_other_seg hne]
     exact hm t
 
-theorem storeBytes_WF {k : FnKind} {m m' : Mem} (hm : m.WF)
+theorem writeSegBytes_WF {m : Mem} (hm : m.WF) {s : SliceRef}
+    {bs : List UInt8}
+    (h : s.off + bs.length ≤ (byteList (getSeg m s.seg)).length) :
+    (writeSegBytes m s bs).WF :=
+  writeSegBytes_WFSz hm h
+
+theorem storeBytes_WFSz {sz : Segment → Nat} {k : FnKind} {m m' : Mem} (hm : m.WFSz sz)
     {s : SliceRef} {bs : ByteArray} {others : List SliceRef}
-    (h : storeBytes k m s bs others = some m') : m'.WF := by
+    (h : storeBytes k m s bs others = some m') : m'.WFSz sz := by
   unfold storeBytes storeBytesDisjoint at h
   by_cases hc : s.isMut && canWrite k s.seg && s.inBounds m &&
       (byteList bs).length == s.len &&
@@ -475,7 +491,7 @@ theorem storeBytes_WF {k : FnKind} {m m' : Mem} (hm : m.WF)
   · rw [ite_eq_left hc] at h
     injection h with h
     rw [← h]
-    apply writeSegBytes_WF hm
+    apply writeSegBytes_WFSz hm
     have h3 : (((s.isMut = true ∧ canWrite k s.seg = true) ∧
         s.inBounds m = true) ∧ (byteList bs).length = s.len) ∧
       ∀ x ∈ others, s.slicesDisjoint x = true := by
@@ -486,6 +502,11 @@ theorem storeBytes_WF {k : FnKind} {m m' : Mem} (hm : m.WF)
     have hle := of_decide_eq_true hb2
     omega
   · rw [ite_eq_right hc] at h; cases h
+
+theorem storeBytes_WF {k : FnKind} {m m' : Mem} (hm : m.WF)
+    {s : SliceRef} {bs : ByteArray} {others : List SliceRef}
+    (h : storeBytes k m s bs others = some m') : m'.WF :=
+  storeBytes_WFSz hm h
 
 /-! Permission-matrix laws. -/
 

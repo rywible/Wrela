@@ -191,3 +191,16 @@ import WrelaSpec
 #print axioms WrelaSpec.ramanujanC8Cert_valid
 #print axioms WrelaSpec.pebble_schedule_sound
 #print axioms WrelaSpec.phase12_anti_vacuity_witnesses
+
+-- Phase 13: Parameterized MemoryLayout ABI & Certified Overflow-Free i32 Lowering
+#print axioms WrelaSpec.segDisjoint_of_valid
+#print axioms WrelaSpec.scratch_noninterference_layout
+#print axioms WrelaSpec.eval_noninterference_layout
+#print axioms WrelaSpec.exprInterval_sound
+#print axioms WrelaSpec.binopFitsI32_sound
+#print axioms WrelaSpec.compileDev_total_layout
+#print axioms WrelaSpec.compileDev_sound_mem_layout
+#print axioms WrelaSpec.compileDev_sound_step_mem_layout
+#print axioms WrelaSpec.compileProd_sound_layout
+#print axioms WrelaSpec.compileProdFromTrace_sound_layout
+#print axioms WrelaSpec.phase13_anti_vacuity_witnesses
