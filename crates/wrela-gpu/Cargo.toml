@@ -1,0 +1,14 @@
+[package]
+name = "wrela-gpu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Certified pure-integer WebGPU (AuditWGSL) host, naga zero-float auditor, and 4K SDF @observe pipeline"
+
+[dependencies]
+wgpu.workspace = true
+naga.workspace = true
+pollster.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+wrela-host = { path = "../wrela-host" }

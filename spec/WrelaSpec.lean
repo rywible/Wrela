@@ -38,5 +38,7 @@ import WrelaSpec.VerifiedNet
 import WrelaSpec.LeechClifford
 import WrelaSpec.SheafMera
 import WrelaSpec.LandauerGodel
+import WrelaSpec.WgslAudit
+import WrelaSpec.CompileWgsl
 import WrelaSpec.AntiVacuity
 import WrelaSpec.Cli

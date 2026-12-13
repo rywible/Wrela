@@ -11,8 +11,9 @@
 use std::path::PathBuf;
 use std::process::{Command, ExitCode};
 use wrela_cli::{
-    compile_via_oracle, discover_wrela_dst, discover_wrela_exec, run_bench, run_scaling_bench,
-    run_test_replay, run_test_spray, BuildOptions, TestSprayOptions,
+    compile_via_oracle, compile_wgsl_via_oracle, discover_wrela_dst, discover_wrela_exec,
+    run_bench, run_gpu_bench, run_scaling_bench, run_test_replay, run_test_spray, BuildOptions,
+    TestSprayOptions,
 };
 use wrela_tune::{tune_source, CpuTarget, OracleClient, TraceFileJson, TuneConfig};
 
@@ -21,11 +22,11 @@ fn usage() {
         "usage: wrela <command> [options]\n\
          \n\
          commands:\n\
-         \x20 build <file.Wrela> [--out W] [--strict-prod] [--trace T | --trace-file TF | --target T --kernel K] [--hot-kernel K1,K2] [--oracle BIN]\n\
+         \x20 build <file.Wrela> [--out W] [--strict-prod] [--trace T | --trace-file TF | --target wgsl|T [--kernel K]] [--entry E] [--hot-kernel K1,K2] [--oracle BIN]\n\
          \x20 dst   [--seeds N] [--workers W] [--seed-start S] [--sabotage-budget B] [--no-sabotage] [--no-shrink-test] [--dst-bin P] [--exec-bin P]\n\
          \x20 tune  <file.Wrela> [--trace-file TF] [--out W] [--target apple-m4|rpi5|generic-x86_64] [--fn F] [--hot-kernel K1,K2] [--top-k N] [--repeats N] [--strict-prod] [--emit-lean-schedule F.lean] [--oracle BIN]\n\
          \x20 test  <file.Wrela> [--seeds N] [--seed-start S] [--ticks T] [--threads W] [--fn F] [--strict-prod] [--trace T | --target T --kernel K] [--replay SEED [--dump-tick T] [--rewind-to R]] [--oracle BIN]\n\
-         \x20 bench <file.Wrela> [--fn F] [--iters N] [--warmup W] [--clone-iters C] [--scaling] [--strict-prod] [--trace T | --target T --kernel K] [--oracle BIN]"
+         \x20 bench <file.Wrela> [--fn F] [--iters N] [--warmup W] [--clone-iters C] [--scaling] [--gpu] [--strict-prod] [--trace T | --target T --kernel K] [--oracle BIN]"
     );
 }
 
@@ -44,6 +45,7 @@ fn cmd_build(args: &[String]) -> ExitCode {
     let mut source: Option<PathBuf> = None;
     let mut out_wasm: Option<PathBuf> = None;
     let mut oracle_bin: Option<PathBuf> = None;
+    let mut entry_fn: Option<String> = None;
     let mut opts = BuildOptions::default();
 
     let mut i = 0;
@@ -98,6 +100,13 @@ fn cmd_build(args: &[String]) -> ExitCode {
                     return ExitCode::from(2);
                 }
             },
+            "--entry" => match next_val(args, &mut i, "--entry") {
+                Ok(v) => entry_fn = Some(v.to_string()),
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
             "--hot-kernel" => match next_val(args, &mut i, "--hot-kernel") {
                 Ok(v) => {
                     opts.hot_kernels = v
@@ -134,6 +143,31 @@ fn cmd_build(args: &[String]) -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    if opts.target.as_deref() == Some("wgsl") {
+        let built = match compile_wgsl_via_oracle(&oracle, &src, entry_fn.as_deref(), &opts) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("error: {e}");
+                return ExitCode::from(1);
+            }
+        };
+        let out_path = out_wasm.unwrap_or_else(|| src.with_extension("wgsl"));
+        if let Err(e) = std::fs::write(&out_path, &built.wgsl_source) {
+            eprintln!("error writing {}: {e}", out_path.display());
+            return ExitCode::from(1);
+        }
+        let summary = serde_json::json!({
+            "ok": true,
+            "mode": built.mode,
+            "wgsl_bytes": built.wgsl_bytes_len,
+            "zero_float_certified": built.audit_report.zero_float_certified,
+            "storage_buffers": built.audit_report.storage_buffers,
+            "workgroup_shared_bytes": built.audit_report.workgroup_shared_bytes,
+            "out": out_path.display().to_string(),
+        });
+        println!("{}", serde_json::to_string_pretty(&summary).unwrap());
+        return ExitCode::SUCCESS;
+    }
     let built = match compile_via_oracle(&oracle, &src, &opts) {
         Ok(b) => b,
         Err(e) => {
@@ -594,6 +628,7 @@ fn cmd_bench(args: &[String]) -> ExitCode {
     let mut warmup: u32 = 64;
     let mut clone_iters: u32 = 10_000;
     let mut scaling_mode = false;
+    let mut gpu_mode = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -668,6 +703,7 @@ fn cmd_bench(args: &[String]) -> ExitCode {
                 }
             },
             "--scaling" => scaling_mode = true,
+            "--gpu" => gpu_mode = true,
             "--strict-prod" => build_opts.strict_prod = true,
             other if !other.starts_with('-') && source.is_none() => {
                 source = Some(PathBuf::from(other));
@@ -691,6 +727,22 @@ fn cmd_bench(args: &[String]) -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    if gpu_mode {
+        return match run_gpu_bench(&oracle, &src, fn_name.as_deref(), &build_opts) {
+            Ok(rep) => {
+                println!("{}", serde_json::to_string_pretty(&rep).unwrap());
+                if rep.ok {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::from(1)
+                }
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::from(1)
+            }
+        };
+    }
     let built = match compile_via_oracle(&oracle, &src, &build_opts) {
         Ok(b) => b,
         Err(e) => {

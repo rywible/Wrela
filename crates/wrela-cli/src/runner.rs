@@ -24,6 +24,7 @@ use wrela_tune::{OracleClient, OracleError};
 pub enum CliError {
     Oracle(OracleError),
     Host(HostError),
+    Gpu(String),
     Io(String),
     ToolNotFound(String),
     NoTestExports,
@@ -36,6 +37,7 @@ impl fmt::Display for CliError {
         match self {
             Self::Oracle(e) => write!(f, "oracle error: {e}"),
             Self::Host(e) => write!(f, "wrela-host error: {e}"),
+            Self::Gpu(e) => write!(f, "wrela-gpu error: {e}"),
             Self::Io(e) => write!(f, "I/O error: {e}"),
             Self::ToolNotFound(e) => write!(f, "tool binary not found: {e}"),
             Self::NoTestExports => write!(f, "no exported `test_*` functions found in module"),
@@ -258,6 +260,178 @@ pub fn compile_via_oracle(
         wasm_bytes_len: wasm_bytes.len(),
         state_table_hash: hash,
         wasm_bytes,
+    })
+}
+
+/// Output from Lean's certified `compile-wgsl` + `naga` zero-float audit.
+#[derive(Clone, Debug, Serialize)]
+pub struct WgslBuildOutput {
+    pub mode: String,
+    pub entry_fn: String,
+    pub wgsl_bytes_len: usize,
+    pub audit_report: wrela_gpu::WgslAuditReport,
+    #[serde(skip_serializing)]
+    pub wgsl_source: String,
+}
+
+/// Compile a `.Wrela` source file to Lean-certified `AuditWGSL` via
+/// `wrela-oracle compile-wgsl` AND validate zero-float compliance via `naga`.
+pub fn compile_wgsl_via_oracle(
+    oracle: &OracleClient,
+    source_path: &Path,
+    entry_fn: Option<&str>,
+    opts: &BuildOptions,
+) -> Result<WgslBuildOutput, CliError> {
+    let tmp_path = std::env::temp_dir().join(format!(
+        "wrela_wgsl_{}_{}.wgsl",
+        std::process::id(),
+        fnv1a_64(source_path.to_string_lossy().as_bytes())
+    ));
+    let mut cmd = Command::new(oracle.bin_path());
+    cmd.arg("compile-wgsl")
+        .arg("--source")
+        .arg(source_path)
+        .arg("--out")
+        .arg(&tmp_path);
+    if let Some(en) = entry_fn {
+        cmd.arg("--entry").arg(en);
+    }
+    if let Some(ref tr) = opts.trace {
+        cmd.arg("--trace").arg(tr);
+    }
+    if let Some(ref tf) = opts.trace_file {
+        cmd.arg("--trace-file").arg(tf);
+    }
+    let out = cmd.output().map_err(|e| CliError::Io(e.to_string()))?;
+    if !out.status.success() {
+        let _ = std::fs::remove_file(&tmp_path);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(CliError::Oracle(OracleError::CommandFailed(format!(
+            "wrela-oracle compile-wgsl failed (exit {:?}): stdout={stdout} stderr={stderr}",
+            out.status.code()
+        ))));
+    }
+    let js: serde_json::Value = serde_json::from_slice(&out.stdout)
+        .map_err(|e| CliError::Oracle(OracleError::Json(e.to_string())))?;
+    let resolved_entry = js["entryFn"]
+        .as_str()
+        .unwrap_or_else(|| entry_fn.unwrap_or(""))
+        .to_string();
+    let wgsl_source = std::fs::read_to_string(&tmp_path).map_err(|e| CliError::Io(e.to_string()))?;
+    let _ = std::fs::remove_file(&tmp_path);
+
+    let audit_report = wrela_gpu::validate_wgsl_zero_float(&wgsl_source)
+        .map_err(|e| CliError::Gpu(format!("naga zero-float audit failed: {e}")))?;
+
+    Ok(WgslBuildOutput {
+        mode: "audit_wgsl".to_string(),
+        entry_fn: resolved_entry,
+        wgsl_bytes_len: wgsl_source.len(),
+        audit_report,
+        wgsl_source,
+    })
+}
+
+/// GPU dual-backend benchmark report (`wrela bench <file> --gpu`).
+#[derive(Clone, Debug, Serialize)]
+pub struct GpuBenchReport {
+    pub ok: bool,
+    pub device: wrela_gpu::GpuDeviceInfo,
+    pub wgsl_audit: wrela_gpu::WgslAuditReport,
+    pub wasm_state_hash: String,
+    pub wgsl_state_hash: String,
+    pub parity_exact: bool,
+    pub burst_lanes: u32,
+    pub burst_steps: u32,
+    pub burst_parity_exact: bool,
+    pub burst_sparse_defect_workgroups: u32,
+    pub cpu_burst_wall_us: u64,
+    pub gpu_burst_wall_us: u64,
+    pub gpu_speedup_x: f64,
+}
+
+/// Run dual-backend parity (`AuditWasm` vs `AuditWGSL`) plus parallel `tier-l`/SDF
+/// GPU burst benchmark (`wrela bench --gpu`).
+pub fn run_gpu_bench(
+    oracle: &OracleClient,
+    source_path: &Path,
+    entry_fn: Option<&str>,
+    opts: &BuildOptions,
+) -> Result<GpuBenchReport, CliError> {
+    let mut wasm_opts = opts.clone();
+    if wasm_opts.target.as_deref() == Some("wgsl") {
+        wasm_opts.target = None;
+    }
+    let built_wasm = compile_via_oracle(oracle, source_path, &wasm_opts)?;
+    let built_wgsl = compile_wgsl_via_oracle(oracle, source_path, entry_fn, &wasm_opts)?;
+
+    let host = WrelaHost::new_default()?;
+    let module = host.compile(&built_wasm.wasm_bytes)?;
+    let resolved_fn = if let Some(en) = entry_fn {
+        en.to_string()
+    } else if !built_wgsl.entry_fn.is_empty() {
+        built_wgsl.entry_fn.clone()
+    } else {
+        let exps = module.exported_functions();
+        exps.iter()
+            .find(|n| n.contains("step"))
+            .or_else(|| exps.first())
+            .cloned()
+            .unwrap_or_else(|| "step".to_string())
+    };
+
+    let mut wasm_inst = module.instantiate()?;
+    let mut seed_input = [0u8; INPUT_SIZE];
+    fill_seed_input(&mut seed_input, 42, 0);
+    wasm_inst.input_mut().copy_from_slice(&seed_input);
+    let table_bytes = wasm_inst.table().to_vec();
+    let _ = wasm_inst.call_zero_args(&resolved_fn, 50_000_000)?;
+    let wasm_hash = wasm_inst.state_hash();
+
+    let mut gpu_host = wrela_gpu::WrelaGpuHost::new(
+        &built_wgsl.wgsl_source,
+        wrela_host::MemoryLayout::default_micro(),
+        &table_bytes,
+    )
+    .map_err(|e| CliError::Gpu(e.to_string()))?;
+    let gpu_step = gpu_host
+        .step_ticks(&seed_input, 1)
+        .map_err(|e| CliError::Gpu(e.to_string()))?;
+    let parity_exact = wasm_hash == gpu_step.state_hash;
+
+    // Parallel tier-l + 3D SDF burst benchmark on GPU vs single-threaded CPU
+    let burst_cfg = wrela_gpu::ParallelBurstConfig {
+        num_lanes: 32768,
+        burst_steps: 96,
+        seed: 42,
+    };
+    let cpu_t0 = Instant::now();
+    let (_, cpu_burst_hash) = wrela_gpu::host::parallel_burst_cpu_reference(burst_cfg);
+    let cpu_wall_us = cpu_t0.elapsed().as_micros().max(1) as u64;
+
+    // Warm up pipeline once, then measure GPU burst
+    let _ = wrela_gpu::WrelaGpuHost::run_parallel_burst(gpu_host.context(), burst_cfg)
+        .map_err(|e| CliError::Gpu(e.to_string()))?;
+    let gpu_burst = wrela_gpu::WrelaGpuHost::run_parallel_burst(gpu_host.context(), burst_cfg)
+        .map_err(|e| CliError::Gpu(e.to_string()))?;
+    let burst_parity_exact = cpu_burst_hash == gpu_burst.gpu_state_hash;
+    let gpu_speedup_x = (cpu_wall_us as f64) / (gpu_burst.gpu_wall_us.max(1) as f64);
+
+    Ok(GpuBenchReport {
+        ok: parity_exact && burst_parity_exact,
+        device: gpu_host.device_info().clone(),
+        wgsl_audit: built_wgsl.audit_report,
+        wasm_state_hash: format!("{wasm_hash:016x}"),
+        wgsl_state_hash: format!("{:016x}", gpu_step.state_hash),
+        parity_exact,
+        burst_lanes: burst_cfg.num_lanes,
+        burst_steps: burst_cfg.burst_steps,
+        burst_parity_exact,
+        burst_sparse_defect_workgroups: gpu_burst.sparse_defect_workgroups,
+        cpu_burst_wall_us: cpu_wall_us,
+        gpu_burst_wall_us: gpu_burst.gpu_wall_us,
+        gpu_speedup_x,
     })
 }
 

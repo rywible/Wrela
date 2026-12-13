@@ -37,6 +37,7 @@ import WrelaSpec.Render
 import WrelaSpec.CompileProd
 import WrelaSpec.Schedules
 import WrelaSpec.LandauerGodel
+import WrelaSpec.CompileWgsl
 
 namespace WrelaSpec
 
@@ -1478,6 +1479,84 @@ def godelCheckCmd (args : List String) : IO UInt32 := do
                           return 0
   | _, _ => usage "godel-check --source F --trace TR [--floor-guard G] [--entry E] [--energy-fn M] [--max-erased N] [--out W]"
 
+def compileWgslCmd (args : List String) : IO UInt32 := do
+  match flagVal args "--source" with
+  | none => usage "compile-wgsl --source F [--entry E] [--trace TR | --trace-file TF] [--out W]"
+  | some sp => do
+      match ← readFileBytes sp with
+      | none => do
+          IO.println "{\"ok\":false,\"stage\":\"io\"}"
+          IO.Process.exit 1
+      | some source => do
+          match oraclePipeline source with
+          | none => do
+              IO.println "{\"ok\":false,\"stage\":\"pipeline\"}"
+              IO.Process.exit 1
+          | some (prog, tableBytes) => do
+              let cur : CoreProg := { prog with tableBytes := tableBytes }
+              let traceStrOpt ←
+                match flagVal args "--trace-file" with
+                | some tfp => do
+                    match ← readFileBytes tfp with
+                    | some bs => pure (some (String.fromUTF8! bs))
+                    | none => do
+                        IO.println "{\"ok\":false,\"stage\":\"trace-io\"}"
+                        IO.Process.exit 1
+                | none => pure (flagVal args "--trace")
+              let finalProg ←
+                match traceStrOpt with
+                | none => pure cur
+                | some trStr =>
+                    match parseRewriteTrace trStr with
+                    | none => do
+                        IO.println "{\"ok\":false,\"stage\":\"trace-parse\"}"
+                        IO.Process.exit 1
+                    | some tr =>
+                        match replayRewrites (lowerProg cur) tr with
+                        | none => do
+                            IO.println "{\"ok\":false,\"stage\":\"trace-replay\"}"
+                            IO.Process.exit 1
+                        | some r' =>
+                            let cand := { liftProg r' with tableBytes := tableBytes }
+                            match compileProdLayout MemoryLayout.defaultMicro cur (some (cand, tr)) true [] with
+                            | some out => pure out.core
+                            | none => do
+                                IO.println "{\"ok\":false,\"stage\":\"prod-reject\"}"
+                                IO.Process.exit 1
+              match compileWgsl finalProg with
+              | none => do
+                  IO.println "{\"ok\":false,\"stage\":\"compile-wgsl\"}"
+                  IO.Process.exit 1
+              | some sh => do
+                  let entryFnReq := (flagVal args "--entry").getD ""
+                  let resolvedEntry :=
+                    if !entryFnReq.isEmpty then entryFnReq
+                    else match sh.fns.find? (fun f => f.kind == .step) with
+                      | some f => f.name
+                      | none => match sh.fns.head? with
+                        | some f => f.name
+                        | none => ""
+                  let wgslText := emitWgslText sh resolvedEntry
+                  let audited := wgslZeroFloatAudit sh
+                  match flagVal args "--out" with
+                  | some outPath => do
+                      IO.FS.writeFile outPath wgslText
+                      IO.println ("{\"ok\":true,\"wgslZeroFloatAudit\":" ++ boolStr audited ++
+                        ",\"entryFn\":\"" ++ escapeJson resolvedEntry ++
+                        "\",\"wgslBytes\":" ++ toString wgslText.utf8ByteSize ++
+                        ",\"fnCount\":" ++ toString sh.fns.length ++
+                        ",\"bindings\":" ++ toString sh.bindings.length ++
+                        ",\"out\":\"" ++ escapeJson outPath ++ "\"}")
+                      return 0
+                  | none => do
+                      IO.println ("{\"ok\":true,\"wgslZeroFloatAudit\":" ++ boolStr audited ++
+                        ",\"entryFn\":\"" ++ escapeJson resolvedEntry ++
+                        "\",\"wgslBytes\":" ++ toString wgslText.utf8ByteSize ++
+                        ",\"fnCount\":" ++ toString sh.fns.length ++
+                        ",\"bindings\":" ++ toString sh.bindings.length ++
+                        ",\"wgsl\":\"" ++ escapeJson wgslText ++ "\"}")
+                      return 0
+
 def cliMain (args : List String) : IO UInt32 :=
   match args with
   | "gen" :: rest => genCmd rest
@@ -1485,11 +1564,12 @@ def cliMain (args : List String) : IO UInt32 :=
   | "parse-check" :: rest => parseCheckCmd rest
   | "verify" :: rest => verifyCmd rest
   | "compile" :: rest => compileCmd rest
+  | "compile-wgsl" :: rest => compileWgslCmd rest
   | "godel-check" :: rest => godelCheckCmd rest
   | "export-rules" :: _ => exportRulesCmd
   | "export-rvsdg" :: rest => exportRvsdgCmd rest
   | "worker" :: _ => workerLoop
-  | _ => usage "<gen|eval|parse-check|verify|compile|godel-check|export-rules|export-rvsdg|worker> [options]"
+  | _ => usage "<gen|eval|parse-check|verify|compile|compile-wgsl|godel-check|export-rules|export-rvsdg|worker> [options]"
 
 theorem hexEncode_example : hexEncode [171, 5] = "ab05" := by
   decide
