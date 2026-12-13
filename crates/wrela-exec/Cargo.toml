@@ -1,0 +1,9 @@
+[package]
+name = "wrela-exec"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Framed binary stdin/stdout Wasmtime worker for Lean 4 compiler DST"
+
+[dependencies]
+wrela-host = { path = "../wrela-host" }

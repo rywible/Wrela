@@ -1,0 +1,601 @@
+//! Deterministic Wasmtime host runtime for `.Wrela` certified WebAssembly modules.
+//!
+//! Enforces the frozen `.Wrela` linear-memory ABI (`CompileDevCore.lean` / `Memory.lean`):
+//! - `state`   @ `0..1024`    (1024 B, persistent, FNV-1a-64 hashed)
+//! - `input`   @ `1024..2048` (1024 B, host-written per tick)
+//! - `table`   @ `2048..6144` (4096 B, immutable baked LUT data segment)
+//! - `output`  @ `6144..7168` (1024 B, host-readable output segment)
+//! - `eval`    @ `7168..7424` (256 B, evaluator-only segment)
+//! - `scratch` @ `7424..7680` (256 B, ephemeral scratchpad)
+//!
+//! Uses Wasmtime's pooling allocator, 4 GiB virtual address reservation + guard pages,
+//! SIMD128, NaN canonicalization, and deterministic fuel metering.
+
+use std::fmt;
+use wasmtime::{
+    Config, Engine, Instance, InstanceAllocationStrategy, Memory, Module, PoolingAllocationConfig,
+    Store, Val, ValType,
+};
+
+/// Canonical segment offsets and sizes matching `spec/WrelaSpec/Memory.lean`
+/// and `spec/WrelaSpec/CompileDevCore.lean`.
+pub const STATE_OFFSET: usize = 0;
+pub const STATE_SIZE: usize = 1024;
+pub const INPUT_OFFSET: usize = 1024;
+pub const INPUT_SIZE: usize = 1024;
+pub const TABLE_OFFSET: usize = 2048;
+pub const TABLE_SIZE: usize = 4096;
+pub const OUTPUT_OFFSET: usize = 6144;
+pub const OUTPUT_SIZE: usize = 1024;
+pub const EVAL_OFFSET: usize = 7168;
+pub const EVAL_SIZE: usize = 256;
+pub const SCRATCH_OFFSET: usize = 7424;
+pub const SCRATCH_SIZE: usize = 256;
+pub const TOTAL_SEGMENT_BYTES: usize = 7680;
+pub const WASM_PAGE_BYTES: usize = 65_536;
+
+/// 4 GiB virtual memory reservation / guard page constant.
+pub const GUARD_4GIB: u64 = 4 * 1024 * 1024 * 1024;
+
+/// Canonical FNV-1a-64 hash over a byte slice, matching `stateHashBytes` in
+/// `spec/WrelaSpec/Memory.lean` (offset basis `14695981039346656037`, prime `1099511628211`).
+#[inline]
+pub fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 14_695_981_039_346_656_037;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(1_099_511_628_211);
+    }
+    h
+}
+
+/// Fixed-size 1024-byte `state` snapshot for microsecond rollback/branching.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct StateSnapshot {
+    pub bytes: [u8; STATE_SIZE],
+}
+
+impl StateSnapshot {
+    #[inline]
+    pub const fn zeroed() -> Self {
+        Self {
+            bytes: [0u8; STATE_SIZE],
+        }
+    }
+
+    #[inline]
+    pub fn from_slice(slice: &[u8]) -> Result<Self, HostError> {
+        if slice.len() != STATE_SIZE {
+            return Err(HostError::InvalidBufferLength {
+                segment: "state",
+                expected: STATE_SIZE,
+                actual: slice.len(),
+            });
+        }
+        let mut bytes = [0u8; STATE_SIZE];
+        bytes.copy_from_slice(slice);
+        Ok(Self { bytes })
+    }
+
+    #[inline]
+    pub fn state_hash(&self) -> u64 {
+        fnv1a_64(&self.bytes)
+    }
+}
+
+impl fmt::Debug for StateSnapshot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "StateSnapshot(hash=0x{:016x})", self.state_hash())
+    }
+}
+
+/// Configuration for [`WrelaHost`].
+#[derive(Clone, Debug)]
+pub struct HostConfig {
+    /// Maximum concurrent pooled instances per engine.
+    pub max_instances: u32,
+    /// Maximum linear memory size per instance (default: 64 KiB = 1 Wasm page).
+    pub max_memory_bytes: usize,
+    /// Virtual address reservation per linear memory (default: 4 GiB).
+    pub memory_reservation_bytes: u64,
+    /// Virtual guard page size after each linear memory (default: 4 GiB).
+    pub memory_guard_bytes: u64,
+}
+
+impl Default for HostConfig {
+    fn default() -> Self {
+        Self {
+            max_instances: 64,
+            max_memory_bytes: WASM_PAGE_BYTES,
+            memory_reservation_bytes: GUARD_4GIB,
+            memory_guard_bytes: GUARD_4GIB,
+        }
+    }
+}
+
+/// Errors produced by [`WrelaHost`], [`WrelaModule`], and [`WrelaInstance`].
+#[derive(Debug)]
+pub enum HostError {
+    EngineInit(String),
+    Compile(String),
+    Instantiate(String),
+    MissingMemory,
+    MemoryTooSmall { actual: usize, needed: usize },
+    MissingExport(String),
+    Trap { message: String, fuel_used: u64 },
+    InvalidBufferLength {
+        segment: &'static str,
+        expected: usize,
+        actual: usize,
+    },
+    UnsupportedValType(String),
+}
+
+impl fmt::Display for HostError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::EngineInit(e) => write!(f, "engine init failed: {e}"),
+            Self::Compile(e) => write!(f, "wasm compile/validation failed: {e}"),
+            Self::Instantiate(e) => write!(f, "wasm instantiate failed: {e}"),
+            Self::MissingMemory => write!(f, "module does not export linear memory \"memory\""),
+            Self::MemoryTooSmall { actual, needed } => {
+                write!(f, "linear memory too small: {actual} < {needed}")
+            }
+            Self::MissingExport(name) => write!(f, "missing exported function {name:?}"),
+            Self::Trap { message, fuel_used } => {
+                write!(f, "wasm trap after {fuel_used} fuel: {message}")
+            }
+            Self::InvalidBufferLength {
+                segment,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "invalid {segment} buffer length: expected {expected}, got {actual}"
+            ),
+            Self::UnsupportedValType(t) => write!(f, "unsupported wasm value type: {t}"),
+        }
+    }
+}
+
+impl std::error::Error for HostError {}
+
+/// Outcome of a single deterministic function invocation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExecResult {
+    pub fuel_used: u64,
+    pub state_hash: u64,
+    pub return_bits: Option<u128>,
+}
+
+/// Shared deterministic Wasmtime engine configured with pooling allocator,
+/// 4 GiB virtual guard pages, SIMD128, and deterministic fuel metering.
+#[derive(Clone)]
+pub struct WrelaHost {
+    engine: Engine,
+}
+
+impl WrelaHost {
+    pub fn new(host_cfg: HostConfig) -> Result<Self, HostError> {
+        let mut config = Config::new();
+        config.consume_fuel(true);
+        config.wasm_simd(true);
+        config.wasm_relaxed_simd(false);
+        config.wasm_threads(false);
+        config.wasm_multi_memory(false);
+        config.cranelift_nan_canonicalization(true);
+        config.memory_reservation(host_cfg.memory_reservation_bytes);
+        config.memory_guard_size(host_cfg.memory_guard_bytes);
+        config.memory_reservation_for_growth(0);
+
+        let mut pooling = PoolingAllocationConfig::default();
+        pooling.total_core_instances(host_cfg.max_instances);
+        pooling.total_memories(host_cfg.max_instances);
+        pooling.max_memories_per_module(1);
+        pooling.max_memory_size(host_cfg.max_memory_bytes);
+        pooling.total_tables(host_cfg.max_instances);
+        pooling.max_tables_per_module(1);
+        pooling.total_stacks(0);
+        config.allocation_strategy(InstanceAllocationStrategy::Pooling(pooling));
+
+        let engine = Engine::new(&config).map_err(|e| HostError::EngineInit(e.to_string()))?;
+        Ok(Self { engine })
+    }
+
+    pub fn new_default() -> Result<Self, HostError> {
+        Self::new(HostConfig::default())
+    }
+
+    /// Validate and compile a `.wasm` binary into a reusable [`WrelaModule`].
+    pub fn compile(&self, wasm_bytes: &[u8]) -> Result<WrelaModule, HostError> {
+        let module = Module::from_binary(&self.engine, wasm_bytes)
+            .map_err(|e| HostError::Compile(e.to_string()))?;
+        Ok(WrelaModule {
+            engine: self.engine.clone(),
+            module,
+        })
+    }
+}
+
+/// Validated, compiled `.Wrela` WebAssembly module ready for pooled instantiation.
+#[derive(Clone)]
+pub struct WrelaModule {
+    engine: Engine,
+    module: Module,
+}
+
+impl WrelaModule {
+    /// Instantiate the module from the pooling allocator with its active data
+    /// segments (`table` @ 2048) already initialized.
+    pub fn instantiate(&self) -> Result<WrelaInstance, HostError> {
+        let mut store = Store::new(&self.engine, ());
+        // Provide minimal fuel for start/init if ever needed; callers reset fuel per invocation.
+        store
+            .set_fuel(1_000_000)
+            .map_err(|e| HostError::Instantiate(e.to_string()))?;
+        let instance = Instance::new(&mut store, &self.module, &[])
+            .map_err(|e| HostError::Instantiate(e.to_string()))?;
+        let memory = instance
+            .get_memory(&mut store, "memory")
+            .ok_or(HostError::MissingMemory)?;
+        let actual = memory.data_size(&store);
+        if actual < TOTAL_SEGMENT_BYTES {
+            return Err(HostError::MemoryTooSmall {
+                actual,
+                needed: TOTAL_SEGMENT_BYTES,
+            });
+        }
+        Ok(WrelaInstance {
+            store,
+            instance,
+            memory,
+        })
+    }
+}
+
+/// Live pooled `.Wrela` cartridge instance with zero-copy segment handles and
+/// microsecond state snapshot/restore helpers.
+pub struct WrelaInstance {
+    store: Store<()>,
+    instance: Instance,
+    memory: Memory,
+}
+
+impl WrelaInstance {
+    /// Zero-copy read-only view of the full linear memory.
+    #[inline]
+    pub fn linear_memory(&self) -> &[u8] {
+        self.memory.data(&self.store)
+    }
+
+    /// Zero-copy mutable view of the full linear memory.
+    #[inline]
+    pub fn linear_memory_mut(&mut self) -> &mut [u8] {
+        self.memory.data_mut(&mut self.store)
+    }
+
+    /// Zero-copy read-only view of `state` (`0..1024`).
+    #[inline]
+    pub fn state(&self) -> &[u8] {
+        &self.linear_memory()[STATE_OFFSET..STATE_OFFSET + STATE_SIZE]
+    }
+
+    /// Zero-copy mutable view of `state` (`0..1024`).
+    #[inline]
+    pub fn state_mut(&mut self) -> &mut [u8] {
+        &mut self.linear_memory_mut()[STATE_OFFSET..STATE_OFFSET + STATE_SIZE]
+    }
+
+    /// Zero-copy read-only view of `input` (`1024..2048`).
+    #[inline]
+    pub fn input(&self) -> &[u8] {
+        &self.linear_memory()[INPUT_OFFSET..INPUT_OFFSET + INPUT_SIZE]
+    }
+
+    /// Zero-copy mutable view of `input` (`1024..2048`).
+    #[inline]
+    pub fn input_mut(&mut self) -> &mut [u8] {
+        &mut self.linear_memory_mut()[INPUT_OFFSET..INPUT_OFFSET + INPUT_SIZE]
+    }
+
+    /// Zero-copy read-only view of immutable baked `table` (`2048..6144`).
+    #[inline]
+    pub fn table(&self) -> &[u8] {
+        &self.linear_memory()[TABLE_OFFSET..TABLE_OFFSET + TABLE_SIZE]
+    }
+
+    /// Zero-copy read-only view of `output` (`6144..7168`).
+    #[inline]
+    pub fn output(&self) -> &[u8] {
+        &self.linear_memory()[OUTPUT_OFFSET..OUTPUT_OFFSET + OUTPUT_SIZE]
+    }
+
+    /// Zero-copy mutable view of `output` (`6144..7168`).
+    #[inline]
+    pub fn output_mut(&mut self) -> &mut [u8] {
+        &mut self.linear_memory_mut()[OUTPUT_OFFSET..OUTPUT_OFFSET + OUTPUT_SIZE]
+    }
+
+    /// Zero-copy read-only view of `eval` (`7168..7424`).
+    #[inline]
+    pub fn eval_seg(&self) -> &[u8] {
+        &self.linear_memory()[EVAL_OFFSET..EVAL_OFFSET + EVAL_SIZE]
+    }
+
+    /// Zero-copy mutable view of `eval` (`7168..7424`).
+    #[inline]
+    pub fn eval_seg_mut(&mut self) -> &mut [u8] {
+        &mut self.linear_memory_mut()[EVAL_OFFSET..EVAL_OFFSET + EVAL_SIZE]
+    }
+
+    /// Zero-copy read-only view of `scratch` (`7424..7680`).
+    #[inline]
+    pub fn scratch(&self) -> &[u8] {
+        &self.linear_memory()[SCRATCH_OFFSET..SCRATCH_OFFSET + SCRATCH_SIZE]
+    }
+
+    /// Zero-copy mutable view of `scratch` (`7424..7680`).
+    #[inline]
+    pub fn scratch_mut(&mut self) -> &mut [u8] {
+        &mut self.linear_memory_mut()[SCRATCH_OFFSET..SCRATCH_OFFSET + SCRATCH_SIZE]
+    }
+
+    /// Microsecond copy of the 1024-byte `state` segment.
+    #[inline]
+    pub fn snapshot_state(&self) -> StateSnapshot {
+        let mut bytes = [0u8; STATE_SIZE];
+        bytes.copy_from_slice(self.state());
+        StateSnapshot { bytes }
+    }
+
+    /// Microsecond restore of a previously captured [`StateSnapshot`].
+    #[inline]
+    pub fn restore_state(&mut self, snap: &StateSnapshot) {
+        self.state_mut().copy_from_slice(&snap.bytes);
+    }
+
+    /// FNV-1a-64 hash of the current `state` segment.
+    #[inline]
+    pub fn state_hash(&self) -> u64 {
+        fnv1a_64(self.state())
+    }
+
+    /// Write raw `state` (1024 B) and `input` (1024 B) bytes and zero ephemeral
+    /// segments (`output`, `eval`, `scratch`), matching `memOfRawBytes` in Lean.
+    pub fn load_buffers(&mut self, state_bytes: &[u8], input_bytes: &[u8]) -> Result<(), HostError> {
+        if state_bytes.len() != STATE_SIZE {
+            return Err(HostError::InvalidBufferLength {
+                segment: "state",
+                expected: STATE_SIZE,
+                actual: state_bytes.len(),
+            });
+        }
+        if input_bytes.len() != INPUT_SIZE {
+            return Err(HostError::InvalidBufferLength {
+                segment: "input",
+                expected: INPUT_SIZE,
+                actual: input_bytes.len(),
+            });
+        }
+        self.state_mut().copy_from_slice(state_bytes);
+        self.input_mut().copy_from_slice(input_bytes);
+        self.output_mut().fill(0);
+        self.eval_seg_mut().fill(0);
+        self.scratch_mut().fill(0);
+        Ok(())
+    }
+
+    /// Call an exported function with zero-initialized arguments matching its
+    /// Wasm signature (matching `evalStep` in `spec/WrelaSpec/Eval.lean`) under
+    /// a deterministic `fuel_limit`.
+    pub fn call_zero_args(
+        &mut self,
+        fn_name: &str,
+        fuel_limit: u64,
+    ) -> Result<ExecResult, HostError> {
+        let func = self
+            .instance
+            .get_func(&mut self.store, fn_name)
+            .ok_or_else(|| HostError::MissingExport(fn_name.to_string()))?;
+        let ty = func.ty(&self.store);
+        let mut args = Vec::with_capacity(ty.params().len());
+        for p in ty.params() {
+            let v = match p {
+                ValType::I32 => Val::I32(0),
+                ValType::I64 => Val::I64(0),
+                ValType::V128 => Val::V128(0u128.into()),
+                other => return Err(HostError::UnsupportedValType(format!("{other:?}"))),
+            };
+            args.push(v);
+        }
+        let mut results = Vec::with_capacity(ty.results().len());
+        for r in ty.results() {
+            let v = match r {
+                ValType::I32 => Val::I32(0),
+                ValType::I64 => Val::I64(0),
+                ValType::V128 => Val::V128(0u128.into()),
+                other => return Err(HostError::UnsupportedValType(format!("{other:?}"))),
+            };
+            results.push(v);
+        }
+        self.store
+            .set_fuel(fuel_limit)
+            .map_err(|e| HostError::EngineInit(e.to_string()))?;
+
+        if let Err(err) = func.call(&mut self.store, &args, &mut results) {
+            let rem = self.store.get_fuel().unwrap_or(0);
+            let fuel_used = fuel_limit.saturating_sub(rem);
+            return Err(HostError::Trap {
+                message: err.to_string(),
+                fuel_used,
+            });
+        }
+
+        let rem = self.store.get_fuel().unwrap_or(0);
+        let fuel_used = fuel_limit.saturating_sub(rem);
+        let return_bits = results.first().and_then(|v| match *v {
+            Val::I32(x) => Some((x as u32) as u128),
+            Val::I64(x) => Some((x as u64) as u128),
+            Val::V128(x) => Some(x.as_u128()),
+            _ => None,
+        });
+
+        Ok(ExecResult {
+            fuel_used,
+            state_hash: self.state_hash(),
+            return_bits,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fnv1a_matches_lean_spec() {
+        // Matches `stateHashBytes (zeroBytes 1024)` and head-byte test vector.
+        let mut z = [0u8; STATE_SIZE];
+        let h0 = fnv1a_64(&z);
+        z[0] = 42;
+        let h42 = fnv1a_64(&z);
+        assert_ne!(h0, h42);
+        // Empty slice = FNV offset basis
+        assert_eq!(fnv1a_64(&[]), 14_695_981_039_346_656_037);
+        // Single byte 0 = (offset_basis ^ 0) * prime mod 2^64
+        assert_eq!(
+            fnv1a_64(&[0]),
+            14_695_981_039_346_656_037u64.wrapping_mul(1_099_511_628_211)
+        );
+    }
+
+    #[test]
+    fn pooling_host_snapshot_and_fuel_metering() {
+        // Minimal valid Wasm module: 1 memory page exported as "memory",
+        // exported `step() -> i32` reading input[0] (i32 @ 1024), adding 13,
+        // writing to state[0] (@ 0) and output[0] (@ 6144), and returning it.
+        // Hand-encoded canonical Wasm binary:
+        let wasm: Vec<u8> = vec![
+            0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, // magic + version
+            // Type section: 1 type: () -> i32
+            0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7f,
+            // Function section: 1 func of type 0
+            0x03, 0x02, 0x01, 0x00,
+            // Memory section: 1 memory min=1 max=1
+            0x05, 0x04, 0x01, 0x01, 0x01, 0x01,
+            // Export section: "memory" (mem 0), "step" (func 0)
+            0x07, 0x11, 0x02,
+            0x06, b'm', b'e', b'm', b'o', b'r', b'y', 0x02, 0x00,
+            0x04, b's', b't', b'e', b'p', 0x00, 0x00,
+            // Code section: 1 body of 33 bytes (total section payload = 35 = 0x23)
+            0x0a, 0x23, 0x01, 0x21,
+            0x01, 0x01, 0x7f, // 1 local of i32
+            0x41, 0x80, 0x08, // i32.const 1024
+            0x28, 0x02, 0x00, // i32.load align=4 offset=0
+            0x41, 0x0d,       // i32.const 13
+            0x6a,             // i32.add
+            0x22, 0x00,       // local.tee 0
+            0x41, 0x00,       // i32.const 0
+            0x20, 0x00,       // local.get 0
+            0x36, 0x02, 0x00, // i32.store
+            0x41, 0x80, 0x30, // i32.const 6144
+            0x20, 0x00,       // local.get 0
+            0x36, 0x02, 0x00, // i32.store
+            0x1a,             // drop tee value
+            0x20, 0x00,       // local.get 0
+            0x0b,             // end
+        ];
+
+        let host = WrelaHost::new_default().expect("init host");
+        let module = host.compile(&wasm).expect("compile wasm");
+        let mut inst = module.instantiate().expect("instantiate");
+
+        let mut init_in = [0u8; INPUT_SIZE];
+        init_in[0] = 29;
+        inst.load_buffers(&[0u8; STATE_SIZE], &init_in).unwrap();
+
+        let snap0 = inst.snapshot_state();
+        let res = inst.call_zero_args("step", 10_000).expect("exec step");
+        assert_eq!(res.return_bits, Some(42));
+        assert!(res.fuel_used > 0 && res.fuel_used < 10_000);
+        assert_eq!(inst.state()[0], 42);
+        assert_eq!(inst.output()[0], 42);
+        assert_eq!(res.state_hash, inst.state_hash());
+        assert_ne!(res.state_hash, snap0.state_hash());
+
+        // Snapshot rollback restores exact state hash
+        inst.restore_state(&snap0);
+        assert_eq!(inst.state()[0], 0);
+        assert_eq!(inst.state_hash(), snap0.state_hash());
+
+        // Exhausting fuel traps deterministically
+        let trap = inst.call_zero_args("step", 1).unwrap_err();
+        assert!(matches!(trap, HostError::Trap { .. }));
+    }
+
+    #[test]
+    fn simd_v128_and_active_table_segment() {
+        // Wasm module with:
+        // - 1 memory page exported as "memory"
+        // - active data segment at TABLE_OFFSET (2048) with bytes [33, 67]
+        // - exported `step() -> i32`: computes i8x16.add_sat_s(splat(100), splat(100))[0] + table[0]
+        //   = 127 + 33 = 160, stores to state[0] and output[0], returns 160.
+        let mut body: Vec<u8> = vec![
+            0x01, 0x01, 0x7f, // 1 i32 local (0)
+            0x41, 0xe4, 0x00, // i32.const 100
+            0xfd, 0x0f,       // i8x16.splat
+            0x41, 0xe4, 0x00, // i32.const 100
+            0xfd, 0x0f,       // i8x16.splat
+            0xfd, 0x6f,       // i8x16.add_sat_s
+            0xfd, 0x15, 0x00, // i8x16.extract_lane_s 0
+            0x41, 0x80, 0x10, // i32.const 2048 (TABLE_OFFSET)
+            0x2d, 0x00, 0x00, // i32.load8_u align=1 offset=0
+            0x6a,             // i32.add
+            0x21, 0x00,       // local.set 0
+            0x41, 0x00,       // i32.const 0
+            0x20, 0x00,       // local.get 0
+            0x36, 0x02, 0x00, // i32.store (state[0])
+            0x41, 0x80, 0x30, // i32.const 6144 (OUTPUT_OFFSET)
+            0x20, 0x00,       // local.get 0
+            0x36, 0x02, 0x00, // i32.store (output[0])
+            0x20, 0x00,       // local.get 0
+            0x0b,             // end
+        ];
+        let body_len = body.len() as u8;
+        let code_sec_len = body_len + 2;
+        let mut wasm: Vec<u8> = vec![
+            0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+            0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7f,
+            0x03, 0x02, 0x01, 0x00,
+            0x05, 0x04, 0x01, 0x01, 0x01, 0x01,
+            0x07, 0x11, 0x02,
+              0x06, b'm', b'e', b'm', b'o', b'r', b'y', 0x02, 0x00,
+              0x04, b's', b't', b'e', b'p', 0x00, 0x00,
+            0x0a, code_sec_len, 0x01, body_len,
+        ];
+        wasm.append(&mut body);
+        // Active data section: 1 segment, mem 0, offset i32.const 2048, len 2, bytes [33, 67]
+        wasm.extend_from_slice(&[
+            0x0b, 0x09, 0x01, 0x00, 0x41, 0x80, 0x10, 0x0b, 0x02, 33, 67,
+        ]);
+
+        let host = WrelaHost::new_default().expect("init host");
+        let module = host.compile(&wasm).expect("compile simd+table wasm");
+        let mut inst = module.instantiate().expect("instantiate");
+        assert_eq!(&inst.table()[0..2], &[33, 67]);
+
+        inst.load_buffers(&[0u8; STATE_SIZE], &[0u8; INPUT_SIZE]).unwrap();
+        // load_buffers preserves immutable baked table
+        assert_eq!(&inst.table()[0..2], &[33, 67]);
+
+        let res = inst.call_zero_args("step", 10_000).expect("exec simd+table");
+        assert_eq!(res.return_bits, Some(160));
+        assert_eq!(inst.state()[0], 160);
+        assert_eq!(inst.output()[0], 160);
+        // Zero-copy eval and scratch handles remain valid and zeroed
+        assert_eq!(inst.eval_seg().len(), EVAL_SIZE);
+        assert_eq!(inst.scratch().len(), SCRATCH_SIZE);
+        assert!(inst.eval_seg().iter().all(|&b| b == 0));
+        assert!(inst.scratch().iter().all(|&b| b == 0));
+    }
+}

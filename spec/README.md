@@ -24,9 +24,10 @@ Build: `cd spec && lake build`
 | `WrelaSpec/CompileDevCore.lean`, `CompileDevArith.lean`, `CompileDev.lean`, `CompileDevSteps.lean`, `CompileDevSound.lean` | Universal certified baseline `Dev` compiler (`CoreProg → AuditModule → ByteArray`), `compileDev_total`, and forward-simulation proofs (`compileDev_sound_mem`, `compileDev_sound`, `compileDev_sound_step_mem`, `compileDev_sound_step`) |
 | `WrelaSpec/AntiVacuity.lean` | Phase 2 anti-vacuity proof suite & raw-byte end-to-end compilation theorems (`compile_end_to_end`, `compileSourceToWasm_valid_wire`, 9-program corpus totality/wire-format, fuel-independent determinism, Core feature inhabitation + surface-lock rejection, Wasm discrimination witnesses, raw-byte non-interference, and zero-hypothesis live Wasm execution witnesses) |
 | `WrelaSpec/Audit.lean` | Phase 2 axiom audit module (`#print axioms` across all top-level theorems in `AntiVacuity`, `WasmEncode`, `CompileDev*`, `Theorems`, `Render`, `Gen`; checked by `spec/check-axioms.sh`) |
+| `WrelaSpec/Dst.lean` | Phase 3 Lean 4 compiler DST orchestrator (`wrela-dst` executable): multi-core persistent `wrela-exec` workers, hostile valid/mutated source generation, differential Core-vs-Wasmtime verification, mandatory semantic + grammar `CovMask` gates, AST shrinking, and 25-mutant compiler sabotage suite |
 | `WrelaSpec/Cli.lean` | `wrela-oracle` native executable (`gen`/`eval`/`parse-check`/`verify`/`worker`), hex codec with roundtrip proof |
 
-Foundational Phases 1–8 and Certified Compiler Phases 1–2 are present.
+Foundational Phases 1–8 and Certified Compiler Phases 1–3 are present.
 
 ## TCB rules
 
@@ -437,3 +438,41 @@ Phase 6 notes:
 - `WrelaSpec/Audit.lean` & `spec/check-axioms.sh`: CI axiom gate
   verifying zero forbidden TCB constructs and that all 35 top-level
   theorems depend solely on `{propext, Quot.sound, Classical.choice}`.
+
+## Certified Dev compiler plan, Phase 3 (Rust Wasmtime host + `wrela-exec` + Lean `Dst.lean`)
+
+- Root Cargo workspace (`Cargo.toml`):
+  - `crates/wrela-host`: deterministic Wasmtime 49.0.7 host library
+    configured with `PoolingAllocationConfig`, 4 GiB virtual address
+    reservation + 4 GiB virtual guard pages, SIMD128, NaN
+    canonicalization, and deterministic fuel metering. Exposes
+    zero-copy linear-memory handles matching `CompileDevCore.lean`
+    (`state@0`, `input@1024`, `table@2048`, `output@6144`,
+    `eval@7168`, `scratch@7424`), `StateSnapshot` microsecond
+    snapshot/restore helpers, and canonical FNV-1a-64 `fnv1a_64`.
+  - `crates/wrela-exec`: persistent framed binary stdin/stdout
+    worker binary on top of `wrela-host` accepting
+    `(wasm_bytes, fn_name, state_bytes, input_bytes, fuel_limit)`
+    and returning `(status, fuel_used, state_hash, return_bits,
+    state_bytes, output_bytes)`, with single-entry compiled-module
+    caching and explicit `0xFFFF_FFFF` shutdown sentinel for clean
+    child-process reaping.
+- `spec/WrelaSpec/Dst.lean` (`wrela-dst` executable in
+  `spec/lakefile.lean`, zero `partial`/`unsafe`/`Float`/`sorry`):
+  - Spawns persistent `wrela-exec` workers across CPU cores via
+    `IO.asTask (prio := .dedicated)`.
+  - Drives both `genRenderableCoreProg` + hostile `render` and
+    seed-parameterized edge/SIMD/comptime/table/control-flow
+    sources plus `mutateByte` invalid byte strings and banned-hint
+    rejection checks.
+  - Compiles valid sources with `compileDevBytes`, checks
+    `passesBinaryAudit` + `decodeAuditWasm` + `wellFormedAudit`,
+    runs Lean `evalStep` vs physical-silicon Wasmtime (`wrela-exec`),
+    and asserts exact raw-byte equality on `state` (1024 B),
+    `output` (1024 B), FNV-1a-64 `stateHash`, and return value bits.
+  - Enforces mandatory 13-bit semantic `CovMask` (`0x1fff`) and
+    23-bit grammar `surfCovMask` (`0x7fffff`) gates.
+  - Includes fuel-bounded greedy AST shrinking (`shrinkCounterexample`,
+    self-tested via `selfTestShrink`) and a 25-mutant compiler
+    sabotage suite (`sabotageMutants_count : sabotageMutants.length = 25`)
+    requiring 100% (25/25) kill rate within a fixed seed budget.

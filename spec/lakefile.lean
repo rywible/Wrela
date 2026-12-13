@@ -10,3 +10,7 @@ lean_lib WrelaSpec where
 @[default_target]
 lean_exe "wrela-oracle" where
   root := `WrelaSpec.Cli
+
+@[default_target]
+lean_exe "wrela-dst" where
+  root := `WrelaSpec.Dst
