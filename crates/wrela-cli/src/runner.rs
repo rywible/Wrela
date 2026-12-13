@@ -961,6 +961,7 @@ pub struct ScalingBenchReport {
     pub fn_name: String,
     pub host_threads_available: usize,
     pub fuel_per_call: u64,
+    pub best_scaling_vs_1t: f64,
     pub multi_core_scaling: Vec<ScalingPoint>,
     pub state_clone_sweep: Vec<StateClonePoint>,
 }
@@ -985,6 +986,12 @@ pub fn run_state_clone_sweep(clone_iters: u32) -> Result<Vec<StateClonePoint>, C
         let wasm = build_minimal_sized_wasm(pages);
         let module = host.compile(&wasm)?;
         let mut inst = module.instantiate()?;
+        if inst.memory_bytes() != size_bytes {
+            return Err(CliError::Io(format!(
+                "sized wasm memory mismatch: expected {size_bytes} bytes, got {}",
+                inst.memory_bytes()
+            )));
+        }
         // Populate the cartridge state region with deterministic non-zero bytes
         let mut pattern = vec![0u8; size_bytes];
         for (i, b) in pattern.iter_mut().enumerate() {
@@ -1013,9 +1020,12 @@ pub fn run_state_clone_sweep(clone_iters: u32) -> Result<Vec<StateClonePoint>, C
         }
         let restore_ns = t_restore.elapsed().as_nanos() as f64 / f64::from(iters);
 
-        // Verify byte-exact round-trip
-        let verify_buf = inst.clone_state_region(size_bytes)?;
-        let verified = wrela_host::fnv1a_64(&verify_buf) == expected_hash;
+        // Verify byte-exact round-trip AND non-vacuous corruption sensitivity
+        let mut verify_buf = inst.clone_state_region(size_bytes)?;
+        let intact_ok = wrela_host::fnv1a_64(&verify_buf) == expected_hash;
+        verify_buf[size_bytes / 2] ^= 0x01;
+        let corruption_detected = wrela_host::fnv1a_64(&verify_buf) != expected_hash;
+        let verified = intact_ok && corruption_detected;
 
         let clone_gb_s = if clone_ns > 0.0 {
             (size_bytes as f64) / clone_ns
@@ -1147,7 +1157,12 @@ pub fn run_scaling_bench(
     }
 
     let state_clone_sweep = run_state_clone_sweep(clone_iters.min(2_000).max(64))?;
-    let ok = state_clone_sweep.iter().all(|p| p.roundtrip_hash_verified);
+    let best_scaling_vs_1t = scaling
+        .iter()
+        .map(|p| p.scaling_vs_1t)
+        .fold(1.0f64, f64::max);
+    let scaling_ok = max_threads <= 1 || best_scaling_vs_1t > 1.0;
+    let ok = state_clone_sweep.iter().all(|p| p.roundtrip_hash_verified) && scaling_ok;
 
     Ok(ScalingBenchReport {
         ok,
@@ -1156,6 +1171,7 @@ pub fn run_scaling_bench(
         fn_name,
         host_threads_available: max_threads,
         fuel_per_call,
+        best_scaling_vs_1t,
         multi_core_scaling: scaling,
         state_clone_sweep,
     })

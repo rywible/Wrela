@@ -669,13 +669,16 @@ def tier1RuleCatalog : List (String × Tier1Rule × String × String) :=
     ("popcnt8_xor_comm", .popcnt8XorComm, "(lane popcnt8 (bxor v128 ?a ?b) ?c)", "(lane popcnt8 (bxor v128 ?b ?a) ?c)"),
     ("add_comm", .addComm, "(add ?t ?a ?b)", "(add ?t ?b ?a)"),
     ("sub_self", .subSelf, "(sub ?t ?a ?a)", "(lit ?t 0)"),
+    ("add_i32_zero_r", .addI32ZeroR, "(add i32 ?a (lit i32 0))", "?a"),
+    ("add_i32_zero_l", .addI32ZeroL, "(add i32 (lit i32 0) ?a)", "?a"),
     ("fix16_mul_comm", .fix16MulComm, "(mul ?t ?a ?b)", "(mul ?t ?b ?a)"),
     ("fix16_mul_zero_r", .fix16MulZeroR, "(mul ?t ?a (lit ?t 0))", "(lit ?t 0)"),
     ("fix16_mul_one_r", .fix16MulOneR, "(mul fix16 (band fix16 ?a ?b) (lit fix16 256))", "(band fix16 ?a ?b)"),
     ("morton_mask_idemp", .mortonMaskIdemp, "(band i32 (band i32 ?a (lit i32 ?m)) (lit i32 ?m))", "(band i32 ?a (lit i32 ?m))"),
     ("morton_mask_disjoint_and", .mortonMaskDisjointAnd, "(band i32 (shl i32 (band i32 ?a (lit i32 0x09249249)) (lit i32 1)) (band i32 ?b (lit i32 0x09249249)))", "(lit i32 0)"),
     ("const_fold_binop", .constFoldBinop, "(binop ?t ?op (lit ?t ?a) (lit ?t ?b))", "(lit ?t (eval ?t ?op ?a ?b))"),
-    ("const_fold_lane", .constFoldLane, "(lane ?op (lit v128 ?a) (lit v128 ?b))", "(lit v128 (evalLane ?op ?a ?b))") ]
+    ("const_fold_lane", .constFoldLane, "(lane ?op (lit v128 ?a) (lit v128 ?b))", "(lit v128 (evalLane ?op ?a ?b))"),
+    ("const_fold_cast", .constFoldCast, "(cast ?t (lit ?s ?a))", "(lit ?t (castVal ?t ?s ?a))") ]
 
 /-- Canonical `(name, rule, lhs_pattern, rhs_pattern)` catalog of all 17
     executable Tier 2 structural RVSDG rewrite rules exported to `crates/wrela-tune`. -/
@@ -693,6 +696,8 @@ def tier2RuleCatalog : List (String × Tier2Rule × String × String) :=
     ("catch_break_noop", .catchBreakNoop, "(catchBreak noop ?ob)", "noop"),
     ("catch_break_brk", .catchBreakBrk, "(catchBreak brk ?ob)", "?ob"),
     ("catch_break_ret", .catchBreakRet, "(catchBreak (ret ?e) ?ob)", "(ret ?e)"),
+    ("catch_break_no_break", .catchBreakNoBreak, "(catchBreak ?b ?ob)", "?b"),
+    ("unrolled_flag_elim", .unrolledFlagElim, "(seq (assign ?flag (lit i64 ?v)) ?rest)", "(seq (assign ?flag (lit i64 ?v)) (elimFlag ?flag ?v ?rest))"),
     ("switch_const_fold", .switchConstFold, "(switch (lit ?t ?k) ?arms ?d)", "(arm ?arms ?k ?d)"),
     ("commute_indep_assign_store", .commuteIndepAssignStore, "(seq (assign ?x ?e) (store ?sl ?i ?t ?v))", "(seq (store ?sl ?i ?t ?v) (assign ?x ?e))"),
     ("commute_indep_store_assign", .commuteIndepStoreAssign, "(seq (store ?sl ?i ?t ?v) (assign ?x ?e))", "(seq (assign ?x ?e) (store ?sl ?i ?t ?v))"),

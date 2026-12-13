@@ -576,11 +576,20 @@ inductive Tier1Rule where
   | dotI16Comm | dotI16ZeroR | dotI16ZeroL
   | popcnt8Zero | popcnt8XorSelf | popcnt8XorComm
   -- Scalar, fix16 & Morton & constant folding
-  | addComm | subSelf
+  | addComm | subSelf | addI32ZeroR | addI32ZeroL
   | fix16MulComm | fix16MulZeroR | fix16MulOneR
   | mortonMaskIdemp | mortonMaskDisjointAnd
-  | constFoldBinop | constFoldLane
+  | constFoldBinop | constFoldLane | constFoldCast
   deriving DecidableEq, Repr, Inhabited
+
+/-- Syntactic check that an `RvsdgExpr` always evaluates to a 32-bit masked scalar. -/
+def isMaskedI32Expr : RvsdgExpr → Bool
+  | .lit .i32 v => Val.maskToWidth 32 v == v
+  | .castE .i32 _ => true
+  | .binop .i32 .band _ _ | .binop .i32 .bor _ _ | .binop .i32 .bxor _ _
+  | .binop .i32 .shl _ _ | .binop .i32 .add _ _ | .binop .i32 .sub _ _
+  | .binop .i32 .mul _ _ => true
+  | _ => false
 
 /-- Check whether `Val.ofTy ty v = some (.scalar (Val.maskToWidth ty.scalarWidth v))`. -/
 def isScalarTy : Ty → Bool
@@ -667,6 +676,10 @@ def applyTier1 (rule : Tier1Rule) (e : RvsdgExpr) : Option RvsdgExpr :=
   | .addComm, .binop ty .add a b => some (.binop ty .add b a)
   | .subSelf, .binop ty .sub a b =>
       if a == b && isScalarTy ty then some (.lit ty 0) else none
+  | .addI32ZeroR, .binop .i32 .add a (.lit .i32 b) =>
+      if Val.maskToWidth 32 b == 0#128 && isMaskedI32Expr a then some a else none
+  | .addI32ZeroL, .binop .i32 .add (.lit .i32 a) b =>
+      if Val.maskToWidth 32 a == 0#128 && isMaskedI32Expr b then some b else none
   | .fix16MulComm, .binop ty .mul a b => some (.binop ty .mul b a)
   | .fix16MulZeroR, .binop ty .mul _ (.lit ty2 0) =>
       if ty == ty2 && isScalarTy ty then some (.lit ty 0) else none
@@ -690,6 +703,11 @@ def applyTier1 (rule : Tier1Rule) (e : RvsdgExpr) : Option RvsdgExpr :=
       else none
   | .constFoldLane, .laneE op (.lit .v128 a) (.lit .v128 b) =>
       some (.lit .v128 (evalLane op a b).1)
+  | .constFoldCast, .castE ty (.lit srcTy v) =>
+      if isScalarTy ty && isScalarTy srcTy then
+        let vs := Val.maskToWidth srcTy.scalarWidth v
+        some (.lit ty (Val.maskToWidth ty.scalarWidth vs))
+      else none
   | _, _ => none
 
 /-! ### Helper inversion lemmas for `evalExpr` -/
@@ -719,6 +737,117 @@ private theorem evalBinop_inv {k sl env mem ty op a b v c1}
                   exact ⟨ba, ca, bb, cb, rfl, rfl, (congrArg Prod.fst hp).symm⟩
               | _ => simp [scalarOf] at h
           | _ => simp [scalarOf] at h
+
+private theorem evalCast_inv {k sl env mem ty a v c1}
+    (h : evalRvsdgExpr k sl env mem (.castE ty a) = some (v, c1)) :
+    ∃ ba ca,
+      evalExpr k sl env mem (liftExpr a) = some (.scalar ba, ca) ∧
+      Val.ofTy ty ba = some v := by
+  simp only [evalRvsdgExpr, liftExpr, evalExpr] at h
+  cases ha : evalExpr k sl env mem (liftExpr a) with
+  | none => simp [ha] at h
+  | some pa =>
+      obtain ⟨va, ca⟩ := pa
+      simp only [ha] at h
+      cases va with
+      | scalar ba =>
+          simp only [scalarOf] at h
+          cases hv : Val.ofTy ty ba with
+          | none => simp [hv] at h
+          | some v' =>
+              simp only [hv, Option.bind_some, Option.map_some, Option.some.injEq, Prod.mk.injEq] at h
+              obtain ⟨rfl, _⟩ := h
+              exact ⟨ba, ca, rfl, hv⟩
+      | _ => simp [scalarOf] at h
+
+private theorem clampPack_i32_toIntOf (ba : BitVec 128) :
+    BitVec.ofNat 128 (clampPack 32 true (Val.toIntOf .i32 ba)).toNat = Val.maskToWidth 32 ba := by
+  unfold clampPack Val.toIntOf Val.toSigned Val.maskToWidth
+  simp only [Ty.isSigned, Ty.scalarWidth, ↓reduceIte, Nat.reduceEqDiff, Nat.reduceSub, Nat.reducePow]
+  have hlt : ba.toNat % 4294967296 < 4294967296 := Nat.mod_lt _ (by decide)
+  have hm128 : ba.toNat % 4294967296 % 2 ^ 128 = ba.toNat % 4294967296 := Nat.mod_eq_of_lt (by omega)
+  apply BitVec.eq_of_toNat_eq
+  simp only [BitVec.toNat_ofNat, hm128]
+  split
+  · rename_i hlt2
+    rw [BitVec.toNat_ofInt]
+    omega
+  · rename_i hge
+    rw [BitVec.toNat_ofInt]
+    omega
+
+private theorem satAdd_i32_zero_r (ba : BitVec 128) :
+    satAdd .i32 ba 0#128 = Val.maskToWidth 32 ba := by
+  unfold satAdd
+  have hz : Val.toIntOf .i32 0#128 = 0 := by decide
+  simp only [Ty.scalarWidth, Ty.isScalar, Ty.isSigned, hz, Int.add_zero]
+  simpa using clampPack_i32_toIntOf ba
+
+private theorem satAdd_i32_zero_l (ba : BitVec 128) :
+    satAdd .i32 0#128 ba = Val.maskToWidth 32 ba := by
+  rw [satAdd_comm, satAdd_i32_zero_r]
+
+private theorem evalBinop_i32_masked (op : BinOp) (ba bb : BitVec 128)
+    (hop : op = .band ∨ op = .bor ∨ op = .bxor ∨ op = .shl ∨ op = .add ∨ op = .sub ∨ op = .mul) :
+    Val.maskToWidth 32 (evalBinop .i32 op ba bb).1 = (evalBinop .i32 op ba bb).1 := by
+  rcases hop with rfl | rfl | rfl | rfl | rfl | rfl | rfl
+  · simp [evalBinop, Ty.scalarWidth, maskToWidth_idemp]
+  · simp [evalBinop, Ty.scalarWidth, maskToWidth_idemp]
+  · simp [evalBinop, Ty.scalarWidth, maskToWidth_idemp]
+  · simp [evalBinop, Ty.scalarWidth, maskToWidth_idemp]
+  · simp only [evalBinop, satAdd, Ty.scalarWidth, Ty.isScalar, Ty.isSigned, Nat.reduceEqDiff,
+      Bool.not_true, Bool.false_eq_true, ↓reduceIte, Val.maskToWidth]
+    apply BitVec.eq_of_toNat_eq
+    have hlt := (clampPack 32 true (Val.toIntOf .i32 ba + Val.toIntOf .i32 bb)).isLt
+    simp only [BitVec.toNat_ofNat]
+    have h1 : (clampPack 32 true (Val.toIntOf .i32 ba + Val.toIntOf .i32 bb)).toNat < 2 ^ 128 := by omega
+    rw [Nat.mod_eq_of_lt h1, Nat.mod_eq_of_lt hlt, Nat.mod_eq_of_lt h1]
+  · simp only [evalBinop, satSub, Ty.scalarWidth, Ty.isScalar, Ty.isSigned, Nat.reduceEqDiff,
+      Bool.not_true, Bool.false_eq_true, ↓reduceIte, Val.maskToWidth]
+    apply BitVec.eq_of_toNat_eq
+    have hlt := (clampPack 32 true (Val.toIntOf .i32 ba - Val.toIntOf .i32 bb)).isLt
+    simp only [BitVec.toNat_ofNat]
+    have h1 : (clampPack 32 true (Val.toIntOf .i32 ba - Val.toIntOf .i32 bb)).toNat < 2 ^ 128 := by omega
+    rw [Nat.mod_eq_of_lt h1, Nat.mod_eq_of_lt hlt, Nat.mod_eq_of_lt h1]
+  · simp only [evalBinop, fixMul, Ty.scalarWidth, Ty.isScalar, Ty.isSigned, Ty.fracBits,
+      Nat.reduceEqDiff, Bool.not_true, Bool.false_eq_true, ↓reduceIte, Val.maskToWidth]
+    apply BitVec.eq_of_toNat_eq
+    have hlt := (clampPack 32 true (Val.toIntOf .i32 ba * Val.toIntOf .i32 bb / 2 ^ 0)).isLt
+    simp only [BitVec.toNat_ofNat]
+    have h1 : (clampPack 32 true (Val.toIntOf .i32 ba * Val.toIntOf .i32 bb / 2 ^ 0)).toNat < 2 ^ 128 := by omega
+    rw [Nat.mod_eq_of_lt h1, Nat.mod_eq_of_lt hlt, Nat.mod_eq_of_lt h1]
+
+private theorem isMaskedI32Expr_eval {k sl env mem a ba ca}
+    (hm : isMaskedI32Expr a = true)
+    (ha : evalExpr k sl env mem (liftExpr a) = some (.scalar ba, ca)) :
+    Val.maskToWidth 32 ba = ba := by
+  cases a with
+  | lit ty v =>
+      cases ty <;> simp [isMaskedI32Expr] at hm
+      simp only [liftExpr, evalExpr, valOfTy_mask_of_isScalarTy (ty := .i32) rfl, Ty.scalarWidth,
+        Option.map_some, Option.some.injEq, Prod.mk.injEq, Val.scalar.injEq] at ha
+      obtain ⟨rfl, _⟩ := ha
+      simp [maskToWidth_idemp]
+  | castE ty x =>
+      cases ty <;> simp [isMaskedI32Expr] at hm
+      have hcast := evalCast_inv (ty := .i32) (a := x) (by simpa [evalRvsdgExpr] using ha)
+      obtain ⟨bx, _, _, hof⟩ := hcast
+      simp only [valOfTy_mask_of_isScalarTy (ty := .i32) rfl, Option.some.injEq, Val.scalar.injEq] at hof
+      subst hof
+      simp [Ty.scalarWidth, maskToWidth_idemp]
+  | binop ty op x y =>
+      cases ty <;> simp [isMaskedI32Expr] at hm
+      obtain ⟨bx, _, by_, _, _, _, hv⟩ := evalBinop_inv (by simpa [evalRvsdgExpr] using ha)
+      injection hv with hba; subst hba
+      cases op <;> simp [isMaskedI32Expr] at hm
+      · exact evalBinop_i32_masked .add bx by_ (by simp)
+      · exact evalBinop_i32_masked .sub bx by_ (by simp)
+      · exact evalBinop_i32_masked .mul bx by_ (by simp)
+      · exact evalBinop_i32_masked .band bx by_ (by simp)
+      · exact evalBinop_i32_masked .bor bx by_ (by simp)
+      · exact evalBinop_i32_masked .bxor bx by_ (by simp)
+      · exact evalBinop_i32_masked .shl bx by_ (by simp)
+  | _ => simp [isMaskedI32Expr] at hm
 
 private theorem evalLane_inv {k sl env mem op a b v c1}
     (h : evalRvsdgExpr k sl env mem (.laneE op a b) = some (v, c1)) :
@@ -1147,6 +1276,32 @@ theorem applyTier1_sound (rule : Tier1Rule) (e e' : RvsdgExpr)
       rw [hv]; simp only [evalBinop, satSub_self_eq_zero]
       exact ⟨0, by simp [evalRvsdgExpr, liftExpr, evalExpr, valOfTy_zero_of_isScalarTy hsc]⟩
     · simp at h
+  · -- addI32ZeroR
+    rename_i a vb
+    split at h
+    · rename_i hcond; injection h with he'; subst he'
+      simp only [Bool.and_eq_true, beq_iff_eq] at hcond; obtain ⟨hz, hm⟩ := hcond
+      obtain ⟨ba, ca, bb, cb, ha, hb, hv⟩ := evalBinop_inv hev
+      have hbb := evalLit_scalar_inv hb (ty := .i32) rfl
+      simp only [Ty.scalarWidth] at hbb
+      rw [hz] at hbb; subst hbb
+      have hba_m := isMaskedI32Expr_eval hm ha
+      rw [hv]; simp only [evalBinop, satAdd_i32_zero_r, hba_m]
+      exact ⟨ca, ha⟩
+    · simp at h
+  · -- addI32ZeroL
+    rename_i va b
+    split at h
+    · rename_i hcond; injection h with he'; subst he'
+      simp only [Bool.and_eq_true, beq_iff_eq] at hcond; obtain ⟨hz, hm⟩ := hcond
+      obtain ⟨ba, ca, bb, cb, ha, hb, hv⟩ := evalBinop_inv hev
+      have hba := evalLit_scalar_inv ha (ty := .i32) rfl
+      simp only [Ty.scalarWidth] at hba
+      rw [hz] at hba; subst hba
+      have hbb_m := isMaskedI32Expr_eval hm hb
+      rw [hv]; simp only [evalBinop, satAdd_i32_zero_l, hbb_m]
+      exact ⟨cb, hb⟩
+    · simp at h
   · -- fix16MulComm
     rename_i ty a b; injection h with he'; subst he'
     obtain ⟨ba, ca, bb, cb, ha, hb, hv⟩ := evalBinop_inv hev
@@ -1243,6 +1398,17 @@ theorem applyTier1_sound (rule : Tier1Rule) (e e' : RvsdgExpr)
     subst hba; subst hbb
     rw [hv]
     exact ⟨0, by simp [evalRvsdgExpr, liftExpr, evalExpr, valOfTy_mask_of_isScalarTy (ty := .v128) rfl, Ty.scalarWidth, maskToWidth_128]⟩
+  · -- constFoldCast
+    rename_i ty srcTy vv
+    split at h
+    · rename_i hcond; injection h with he'; subst he'
+      simp only [Bool.and_eq_true] at hcond; obtain ⟨hty, hsrc⟩ := hcond
+      obtain ⟨ba, ca, ha, hof⟩ := evalCast_inv hev
+      have hba := evalLit_scalar_inv ha hsrc; subst hba
+      rw [valOfTy_mask_of_isScalarTy hty] at hof
+      injection hof with hv; subst hv
+      exact ⟨0, by simp [evalRvsdgExpr, liftExpr, evalExpr, valOfTy_mask_of_isScalarTy hty, maskToWidth_idemp]⟩
+    · simp at h
   · simp at h
 
 /-! ## 3. Tier 2A: Executable RVSDG Structural Rewrite Rules -/
@@ -1263,6 +1429,8 @@ inductive Tier2Rule where
   | catchBreakNoop
   | catchBreakBrk
   | catchBreakRet
+  | catchBreakNoBreak
+  | unrolledFlagElim
   | switchConstFold
   | commuteIndepAssignStore
   | commuteIndepStoreAssign
@@ -1280,6 +1448,22 @@ theorem findArm_liftArmList : ∀ (arms : RvsdgArmList) (tag : Nat),
   | .cons t b rest, tag => by
       simp only [liftArmList, findArm, findRvsdgArm]
       by_cases h : t = tag <;> simp [h, findArm_liftArmList rest tag]
+
+/-- Linear-time elimination of redundant `if (flag == v)` guards emitted by
+    `comptime_for` unrolling once `flag` is assigned constant `v` and never
+    reassigned across sequenced sub-regions. -/
+def elimUnrolledFlag (flag : String) (v : BitVec 128) : RvsdgRegion → RvsdgRegion
+  | .seq a b =>
+      if !(regionWritesVars a).contains flag then
+        .seq (elimUnrolledFlag flag v a) (elimUnrolledFlag flag v b)
+      else
+        .seq (elimUnrolledFlag flag v a) b
+  | .gamma (.binop .i64 .eq (.var y) (.lit .i64 w)) t .noop =>
+      if y == flag && Val.maskToWidth 64 v == Val.maskToWidth 64 w then
+        t
+      else
+        .gamma (.binop .i64 .eq (.var y) (.lit .i64 w)) t .noop
+  | r => r
 
 /-- Apply a certified Tier 2 structural rule to the root of an `RvsdgRegion`.
     Dispatches flatly on `rule` first so every rule's pattern splitter stays O(1). -/
@@ -1309,6 +1493,14 @@ def applyTier2 (rule : Tier2Rule) (r : RvsdgRegion) : Option RvsdgRegion :=
   | .catchBreakNoop => match r with | .catchBreak .noop _ => some .noop | _ => none
   | .catchBreakBrk => match r with | .catchBreak .brk ob => some ob | _ => none
   | .catchBreakRet => match r with | .catchBreak (.ret e) _ => some (.ret e) | _ => none
+  | .catchBreakNoBreak => match r with
+      | .catchBreak b _ => if !containsOuterBreak (liftRegion b) then some b else none
+      | _ => none
+  | .unrolledFlagElim => match r with
+      | .seq (.assign flag (.lit .i64 v)) rest =>
+          let rest' := elimUnrolledFlag flag v rest
+          if rest' != rest then some (.seq (.assign flag (.lit .i64 v)) rest') else none
+      | _ => none
   | .switchConstFold => match r with
       | .switch (.lit ty v) arms d =>
           if isScalarTy ty then
@@ -1426,6 +1618,700 @@ private theorem storeBytes_comm_seg {kind : FnKind} {mem m1 m2 : Mem}
   · simp at h1
 
 /-- Unified soundness theorem for ALL 17 executable Tier 2 RVSDG structural rules. -/
+private theorem evalWhile_no_break (prog : CoreProg) :
+    ∀ (fuel : Nat) (kind : FnKind) (slices : List SliceRef) (count : Nat)
+      (env : Env) (mem : Mem) (cond : CoreExpr) (body : CoreStmt)
+      (e' : Env) (m' : Mem) (c : CovMask) (fl : Flow),
+      evalWhile prog fuel kind slices count env mem cond body = some (e', m', c, fl) →
+      fl ≠ .breakF
+  | 0, _, _, _, _, _, _, _, _, _, _, _, h => by simp [evalWhile] at h
+  | fuel + 1, kind, slices, count, env, mem, cond, body, e', m', c, fl, h => by
+      simp only [evalWhile] at h
+      cases hc : evalExpr kind slices env mem cond with
+      | none => simp [hc] at h
+      | some pc =>
+          obtain ⟨vc, cc⟩ := pc
+          simp only [hc] at h
+          cases hs : scalarOf vc with
+          | none => simp [hs] at h
+          | some bc =>
+              simp only [hs] at h
+              by_cases hz : bc = 0
+              · simp only [hz, ↓reduceIte, Option.some.injEq, Prod.mk.injEq] at h
+                obtain ⟨_, _, _, rfl⟩ := h
+                intro hc; cases hc
+              · simp only [hz, ↓reduceIte] at h
+                cases hb : evalStmt prog fuel kind slices env mem body with
+                | none => simp [hb] at h
+                | some rb =>
+                    obtain ⟨e1, m1, c1, fl1⟩ := rb
+                    simp only [hb] at h
+                    cases fl1 with
+                    | breakF =>
+                        simp only [Option.some.injEq, Prod.mk.injEq] at h
+                        obtain ⟨_, _, _, rfl⟩ := h
+                        intro hc; cases hc
+                    | returnF rv =>
+                        simp only [Option.some.injEq, Prod.mk.injEq] at h
+                        obtain ⟨_, _, _, rfl⟩ := h
+                        intro hc; cases hc
+                    | normal =>
+                        cases hrec : evalWhile prog fuel kind slices (count + 1) e1 m1 cond body with
+                        | none => simp [hrec] at h
+                        | some rr =>
+                            obtain ⟨e2, m2, c2, fl2⟩ := rr
+                            simp only [hrec, Option.some.injEq, Prod.mk.injEq] at h
+                            obtain ⟨_, _, _, rfl⟩ := h
+                            exact evalWhile_no_break prog fuel kind slices (count + 1) e1 m1 cond body e2 m2 c2 fl2 hrec
+
+private theorem armContainsOuterBreak_findArm :
+    ∀ (arms : ArmList) (tag : Nat) (body : CoreStmt),
+      armContainsOuterBreak arms = false →
+      findArm arms tag = some body →
+      containsOuterBreak body = false
+  | .nil, _, _, _, h => by simp [findArm] at h
+  | .cons t b rest, tag, body, hno, hfind => by
+      simp only [armContainsOuterBreak, Bool.or_eq_false_iff] at hno
+      simp only [findArm] at hfind
+      by_cases ht : t = tag
+      · simp only [ht, ↓reduceIte, Option.some.injEq] at hfind
+        subst hfind; exact hno.1
+      · simp only [ht, ↓reduceIte] at hfind
+        exact armContainsOuterBreak_findArm rest tag body hno.2 hfind
+
+private theorem evalStmt_no_break_of_not_containsOuterBreak (prog : CoreProg) :
+    ∀ (fuel : Nat) (kind : FnKind) (slices : List SliceRef)
+      (env : Env) (mem : Mem) (s : CoreStmt)
+      (e' : Env) (m' : Mem) (c : CovMask) (fl : Flow),
+      containsOuterBreak s = false →
+      evalStmt prog fuel kind slices env mem s = some (e', m', c, fl) →
+      fl ≠ .breakF
+  | 0, _, _, _, _, _, _, _, _, _, _, h => by simp [evalStmt] at h
+  | fuel + 1, kind, slices, env, mem, s, e', m', c, fl, hno, h => by
+      cases s with
+      | skip =>
+          simp only [evalStmt, Option.some.injEq, Prod.mk.injEq] at h
+          obtain ⟨_, _, _, rfl⟩ := h; intro hc; cases hc
+      | breakStmt => simp [containsOuterBreak] at hno
+      | assign name e =>
+          simp only [evalStmt] at h
+          cases he : evalExpr kind slices env mem e with
+          | none => simp [he] at h
+          | some pe =>
+              simp only [he, Option.some.injEq, Prod.mk.injEq] at h
+              obtain ⟨_, _, _, rfl⟩ := h; intro hc; cases hc
+      | store sl idx ty e =>
+          simp only [evalStmt] at h
+          cases hi : evalExpr kind slices env mem idx with
+          | none => simp [hi] at h
+          | some pi =>
+              cases he : evalExpr kind slices env mem e with
+              | none => simp [hi, he] at h
+              | some pe =>
+                  simp only [hi, he] at h
+                  cases hsi : scalarOf pi.1 with
+                  | none => simp [hsi] at h
+                  | some bi =>
+                      cases hse : scalarOf pe.1 with
+                      | none => simp [hsi, hse] at h
+                      | some be =>
+                          simp only [hsi, hse] at h
+                          split at h
+                          · split at h
+                            · simp at h
+                            · simp only [Option.some.injEq, Prod.mk.injEq] at h
+                              obtain ⟨_, _, _, rfl⟩ := h; intro hc; cases hc
+                          · simp at h
+      | callStmt fn args res =>
+          simp only [evalStmt] at h
+          cases hlu : lookupFn prog fn with
+          | none => simp [hlu] at h
+          | some callee =>
+              simp only [hlu] at h
+              cases ha : evalExprList kind slices env mem args with
+              | none => simp [ha] at h
+              | some pa =>
+                  simp only [ha] at h
+                  cases hb : evalStmt prog fuel callee.kind (callee.slices ++ slices)
+                      (envInit callee pa.1) mem callee.body with
+                  | none => simp [hb] at h
+                  | some rb =>
+                      obtain ⟨_, _, _, flb⟩ := rb
+                      simp only [hb] at h
+                      cases flb with
+                      | normal =>
+                          simp only [Option.some.injEq, Prod.mk.injEq] at h
+                          obtain ⟨_, _, _, rfl⟩ := h; intro hc; cases hc
+                      | returnF _ =>
+                          simp only [Option.some.injEq, Prod.mk.injEq] at h
+                          obtain ⟨_, _, _, rfl⟩ := h; intro hc; cases hc
+                      | breakF => simp at h
+      | assignComptime name fn args =>
+          simp only [evalStmt] at h
+          cases hlu : lookupFn prog fn with
+          | none => simp [hlu] at h
+          | some callee =>
+              simp only [hlu] at h
+              split at h
+              · simp at h
+              · cases ha : evalExprList kind slices env mem args with
+                | none => simp [ha] at h
+                | some pa =>
+                    simp only [ha] at h
+                    cases hb : evalStmt prog fuel callee.kind (callee.slices ++ slices)
+                        (envInit callee pa.1) mem callee.body with
+                    | none => simp [hb] at h
+                    | some rb =>
+                        obtain ⟨_, _, _, flb⟩ := rb
+                        simp only [hb] at h
+                        cases flb with
+                        | normal =>
+                            simp only [Option.some.injEq, Prod.mk.injEq] at h
+                            obtain ⟨_, _, _, rfl⟩ := h; intro hc; cases hc
+                        | returnF _ =>
+                            simp only [Option.some.injEq, Prod.mk.injEq] at h
+                            obtain ⟨_, _, _, rfl⟩ := h; intro hc; cases hc
+                        | breakF => simp at h
+      | bakeLut _ _ =>
+          simp only [evalStmt, Option.some.injEq, Prod.mk.injEq] at h
+          obtain ⟨_, _, _, rfl⟩ := h; intro hc; cases hc
+      | returnStmt e =>
+          simp only [evalStmt] at h
+          cases he : evalExpr kind slices env mem e with
+          | none => simp [he] at h
+          | some pe =>
+              simp only [he, Option.some.injEq, Prod.mk.injEq] at h
+              obtain ⟨_, _, _, rfl⟩ := h; intro hc; cases hc
+      | whileStmt cond body =>
+          exact evalWhile_no_break prog fuel kind slices 0 env mem cond body e' m' c fl (by simpa [evalStmt] using h)
+      | comptimeFor var lo hi body =>
+          exact evalWhile_no_break prog fuel kind slices 0 _ mem _ _ e' m' c fl (by simpa [evalStmt] using h)
+      | seq a b =>
+          simp only [containsOuterBreak, Bool.or_eq_false_iff] at hno
+          simp only [evalStmt] at h
+          cases ha : evalStmt prog fuel kind slices env mem a with
+          | none => simp [ha] at h
+          | some ra =>
+              obtain ⟨e1, m1, c1, fla⟩ := ra
+              simp only [ha] at h
+              have hne_a := evalStmt_no_break_of_not_containsOuterBreak prog fuel kind slices env mem a e1 m1 c1 fla hno.1 ha
+              cases fla with
+              | breakF => exact absurd rfl hne_a
+              | returnF rv =>
+                  simp only [Option.some.injEq, Prod.mk.injEq] at h
+                  obtain ⟨_, _, _, rfl⟩ := h; intro hc; cases hc
+              | normal =>
+                  cases hb : evalStmt prog fuel kind slices e1 m1 b with
+                  | none => simp [hb] at h
+                  | some rb =>
+                      obtain ⟨e2, m2, c2, flb⟩ := rb
+                      simp only [hb, Option.some.injEq, Prod.mk.injEq] at h
+                      obtain ⟨_, _, _, rfl⟩ := h
+                      exact evalStmt_no_break_of_not_containsOuterBreak prog fuel kind slices e1 m1 b e2 m2 c2 flb hno.2 hb
+      | ifStmt cond t e =>
+          simp only [containsOuterBreak, Bool.or_eq_false_iff] at hno
+          simp only [evalStmt] at h
+          cases hc : evalExpr kind slices env mem cond with
+          | none => simp [hc] at h
+          | some pc =>
+              simp only [hc] at h
+              cases hs : scalarOf pc.1 with
+              | none => simp [hs] at h
+              | some bc =>
+                  simp only [hs] at h
+                  by_cases hz : bc = 0
+                  · simp only [hz, ↓reduceIte] at h
+                    cases he : evalStmt prog fuel kind slices env mem e with
+                    | none => simp [he] at h
+                    | some re =>
+                        obtain ⟨e2, m2, c2, fle⟩ := re
+                        simp only [he, Option.some.injEq, Prod.mk.injEq] at h
+                        obtain ⟨_, _, _, rfl⟩ := h
+                        exact evalStmt_no_break_of_not_containsOuterBreak prog fuel kind slices env mem e e2 m2 c2 fle hno.2 he
+                  · simp only [hz, ↓reduceIte] at h
+                    cases ht : evalStmt prog fuel kind slices env mem t with
+                    | none => simp [ht] at h
+                    | some rt =>
+                        obtain ⟨e2, m2, c2, flt⟩ := rt
+                        simp only [ht, Option.some.injEq, Prod.mk.injEq] at h
+                        obtain ⟨_, _, _, rfl⟩ := h
+                        exact evalStmt_no_break_of_not_containsOuterBreak prog fuel kind slices env mem t e2 m2 c2 flt hno.1 ht
+      | matchStmt scrut arms d =>
+          simp only [containsOuterBreak, Bool.or_eq_false_iff] at hno
+          simp only [evalStmt] at h
+          cases hsc : evalExpr kind slices env mem scrut with
+          | none => simp [hsc] at h
+          | some ps =>
+              obtain ⟨vs, cs⟩ := ps
+              simp only [hsc] at h
+              split at h
+              · simp at h
+              · rename_i tag _
+                cases hfa : findArm arms tag with
+                  | none =>
+                      simp only [hfa] at h
+                      cases hd : evalStmt prog fuel kind slices env mem d with
+                      | none => simp [hd] at h
+                      | some rd =>
+                          obtain ⟨e2, m2, c2, fld⟩ := rd
+                          simp only [hd, Option.some.injEq, Prod.mk.injEq] at h
+                          obtain ⟨_, _, _, rfl⟩ := h
+                          exact evalStmt_no_break_of_not_containsOuterBreak prog fuel kind slices env mem d e2 m2 c2 fld hno.2 hd
+                  | some body =>
+                      simp only [hfa] at h
+                      have hnob := armContainsOuterBreak_findArm arms tag body hno.1 hfa
+                      cases hb : evalStmt prog fuel kind slices env mem body with
+                      | none => simp [hb] at h
+                      | some rb =>
+                          obtain ⟨e2, m2, c2, flb⟩ := rb
+                          simp only [hb, Option.some.injEq, Prod.mk.injEq] at h
+                          obtain ⟨_, _, _, rfl⟩ := h
+                          exact evalStmt_no_break_of_not_containsOuterBreak prog fuel kind slices env mem body e2 m2 c2 flb hnob hb
+      | catchBreak b ob =>
+          simp only [containsOuterBreak] at hno
+          simp only [evalStmt] at h
+          cases hb : evalStmt prog fuel kind slices env mem b with
+          | none => simp [hb] at h
+          | some rb =>
+              obtain ⟨e1, m1, c1, flb⟩ := rb
+              simp only [hb] at h
+              cases flb with
+              | breakF =>
+                  cases ho : evalStmt prog fuel kind slices e1 m1 ob with
+                  | none => simp [ho] at h
+                  | some ro =>
+                      obtain ⟨e2, m2, c2, flo⟩ := ro
+                      simp only [ho, Option.some.injEq, Prod.mk.injEq] at h
+                      obtain ⟨_, _, _, rfl⟩ := h
+                      exact evalStmt_no_break_of_not_containsOuterBreak prog fuel kind slices e1 m1 ob e2 m2 c2 flo hno ho
+              | normal =>
+                  simp only [Option.some.injEq, Prod.mk.injEq] at h
+                  obtain ⟨_, _, _, rfl⟩ := h; intro hc; cases hc
+              | returnF rv =>
+                  simp only [Option.some.injEq, Prod.mk.injEq] at h
+                  obtain ⟨_, _, _, rfl⟩ := h; intro hc; cases hc
+
+private theorem armsWritesVars_findArm :
+    ∀ (arms : RvsdgArmList) (tag : Nat) (body : CoreStmt) (x : String),
+      (armsWritesVars arms).contains x = false →
+      findArm (liftArmList arms) tag = some body →
+      ∃ r : RvsdgRegion, liftRegion r = body ∧ (regionWritesVars r).contains x = false
+  | .nil, _, _, _, _, h => by simp [liftArmList, findArm] at h
+  | .cons t b rest, tag, body, x, hno, hfind => by
+      simp only [armsWritesVars, List.contains_append, Bool.or_eq_false_iff] at hno
+      simp only [liftArmList, findArm] at hfind
+      by_cases ht : t = tag
+      · simp only [ht, ↓reduceIte, Option.some.injEq] at hfind
+        exact ⟨b, hfind, hno.1⟩
+      · simp only [ht, ↓reduceIte] at hfind
+        exact armsWritesVars_findArm rest tag body x hno.2 hfind
+
+mutual
+private theorem evalWhile_preserves_env_of_not_writes (prog : CoreProg) (x : String) :
+    ∀ (fuel : Nat) (kind : FnKind) (slices : List SliceRef) (count : Nat)
+      (env : Env) (mem : Mem) (cond : CoreExpr) (b : RvsdgRegion)
+      (e' : Env) (m' : Mem) (c : CovMask) (fl : Flow),
+      (regionWritesVars b).contains x = false →
+      evalWhile prog fuel kind slices count env mem cond (liftRegion b) = some (e', m', c, fl) →
+      envLookup e' x = envLookup env x
+  | 0, _, _, _, _, _, _, _, _, _, _, _, _, h => by simp [evalWhile] at h
+  | fuel + 1, kind, slices, count, env, mem, cond, b, e', m', c, fl, hno, h => by
+      simp only [evalWhile] at h
+      cases hc : evalExpr kind slices env mem cond with
+      | none => simp [hc] at h
+      | some pc =>
+          simp only [hc] at h
+          cases hs : scalarOf pc.1 with
+          | none => simp [hs] at h
+          | some bc =>
+              simp only [hs] at h
+              by_cases hz : bc = 0
+              · simp only [hz, ↓reduceIte, Option.some.injEq, Prod.mk.injEq] at h
+                obtain ⟨rfl, _, _, _⟩ := h; rfl
+              · simp only [hz, ↓reduceIte] at h
+                cases hb : evalStmt prog fuel kind slices env mem (liftRegion b) with
+                | none => simp [hb] at h
+                | some rb =>
+                    obtain ⟨e1, m1, c1, fl1⟩ := rb
+                    simp only [hb] at h
+                    have he1 := evalStmt_preserves_env_of_not_writes prog x fuel kind slices env mem b e1 m1 c1 fl1 hno hb
+                    cases fl1 with
+                    | breakF =>
+                        simp only [Option.some.injEq, Prod.mk.injEq] at h
+                        obtain ⟨rfl, _, _, _⟩ := h; exact he1
+                    | returnF rv =>
+                        simp only [Option.some.injEq, Prod.mk.injEq] at h
+                        obtain ⟨rfl, _, _, _⟩ := h; exact he1
+                    | normal =>
+                        cases hrec : evalWhile prog fuel kind slices (count + 1) e1 m1 cond (liftRegion b) with
+                        | none => simp [hrec] at h
+                        | some rr =>
+                            obtain ⟨e2, m2, c2, fl2⟩ := rr
+                            simp only [hrec, Option.some.injEq, Prod.mk.injEq] at h
+                            obtain ⟨rfl, _, _, _⟩ := h
+                            rw [evalWhile_preserves_env_of_not_writes prog x fuel kind slices (count + 1) e1 m1 cond b e2 m2 c2 fl2 hno hrec, he1]
+
+private theorem evalStmt_preserves_env_of_not_writes (prog : CoreProg) (x : String) :
+    ∀ (fuel : Nat) (kind : FnKind) (slices : List SliceRef)
+      (env : Env) (mem : Mem) (r : RvsdgRegion)
+      (e' : Env) (m' : Mem) (c : CovMask) (fl : Flow),
+      (regionWritesVars r).contains x = false →
+      evalStmt prog fuel kind slices env mem (liftRegion r) = some (e', m', c, fl) →
+      envLookup e' x = envLookup env x
+  | 0, _, _, _, _, _, _, _, _, _, _, h => by simp [evalStmt] at h
+  | fuel + 1, kind, slices, env, mem, r, e', m', c, fl, hno, h => by
+      cases r with
+      | noop =>
+          simp only [liftRegion, evalStmt, Option.some.injEq, Prod.mk.injEq] at h
+          obtain ⟨rfl, _, _, _⟩ := h; rfl
+      | brk =>
+          simp only [liftRegion, evalStmt, Option.some.injEq, Prod.mk.injEq] at h
+          obtain ⟨rfl, _, _, _⟩ := h; rfl
+      | bakeLut _ _ =>
+          simp only [liftRegion, evalStmt, Option.some.injEq, Prod.mk.injEq] at h
+          obtain ⟨rfl, _, _, _⟩ := h; rfl
+      | ret e =>
+          simp only [liftRegion, evalStmt] at h
+          cases he : evalExpr kind slices env mem (liftExpr e) with
+          | none => simp [he] at h
+          | some pe =>
+              simp only [he, Option.some.injEq, Prod.mk.injEq] at h
+              obtain ⟨rfl, _, _, _⟩ := h; rfl
+      | assign name e =>
+          simp only [regionWritesVars, List.contains_cons, List.contains_nil, Bool.or_false] at hno
+          have hne : name ≠ x := fun hEq => by simp [hEq] at hno
+          simp only [liftRegion, evalStmt] at h
+          cases he : evalExpr kind slices env mem (liftExpr e) with
+          | none => simp [he] at h
+          | some pe =>
+              simp only [he, Option.some.injEq, Prod.mk.injEq] at h
+              obtain ⟨rfl, _, _, _⟩ := h
+              exact envLookup_envSet_ne env name x pe.1 hne
+      | store sl idx ty e =>
+          simp only [liftRegion, evalStmt] at h
+          cases hi : evalExpr kind slices env mem (liftExpr idx) with
+          | none => simp [hi] at h
+          | some pi =>
+              cases he : evalExpr kind slices env mem (liftExpr e) with
+              | none => simp [hi, he] at h
+              | some pe =>
+                  simp only [hi, he] at h
+                  cases hsi : scalarOf pi.1 with
+                  | none => simp [hsi] at h
+                  | some bi =>
+                      cases hse : scalarOf pe.1 with
+                      | none => simp [hsi, hse] at h
+                      | some be =>
+                          simp only [hsi, hse] at h
+                          split at h
+                          · split at h
+                            · simp at h
+                            · simp only [Option.some.injEq, Prod.mk.injEq] at h
+                              obtain ⟨rfl, _, _, _⟩ := h; rfl
+                          · simp at h
+      | call fn args res =>
+          simp only [regionWritesVars, List.contains_cons, List.contains_nil, Bool.or_false] at hno
+          have hne : res ≠ x := fun hEq => by simp [hEq] at hno
+          simp only [liftRegion, evalStmt] at h
+          cases hlu : lookupFn prog fn with
+          | none => simp [hlu] at h
+          | some callee =>
+              simp only [hlu] at h
+              cases ha : evalExprList kind slices env mem (liftExprList args) with
+              | none => simp [ha] at h
+              | some pa =>
+                  simp only [ha] at h
+                  cases hb : evalStmt prog fuel callee.kind (callee.slices ++ slices)
+                      (envInit callee pa.1) mem callee.body with
+                  | none => simp [hb] at h
+                  | some rb =>
+                      obtain ⟨_, _, _, flb⟩ := rb
+                      simp only [hb] at h
+                      cases flb with
+                      | normal =>
+                          simp only [Option.some.injEq, Prod.mk.injEq] at h
+                          obtain ⟨rfl, _, _, _⟩ := h; exact envLookup_envSet_ne env res x .voidVal hne
+                      | returnF rv =>
+                          simp only [Option.some.injEq, Prod.mk.injEq] at h
+                          obtain ⟨rfl, _, _, _⟩ := h; exact envLookup_envSet_ne env res x rv hne
+                      | breakF => simp at h
+      | assignComptime name fn args =>
+          simp only [regionWritesVars, List.contains_cons, List.contains_nil, Bool.or_false] at hno
+          have hne : name ≠ x := fun hEq => by simp [hEq] at hno
+          simp only [liftRegion, evalStmt] at h
+          cases hlu : lookupFn prog fn with
+          | none => simp [hlu] at h
+          | some callee =>
+              simp only [hlu] at h
+              split at h
+              · simp at h
+              · cases ha : evalExprList kind slices env mem (liftExprList args) with
+                | none => simp [ha] at h
+                | some pa =>
+                    simp only [ha] at h
+                    cases hb : evalStmt prog fuel callee.kind (callee.slices ++ slices)
+                        (envInit callee pa.1) mem callee.body with
+                    | none => simp [hb] at h
+                    | some rb =>
+                        obtain ⟨_, _, _, flb⟩ := rb
+                        simp only [hb] at h
+                        cases flb with
+                        | normal =>
+                            simp only [Option.some.injEq, Prod.mk.injEq] at h
+                            obtain ⟨rfl, _, _, _⟩ := h; exact envLookup_envSet_ne env name x .voidVal hne
+                        | returnF rv =>
+                            simp only [Option.some.injEq, Prod.mk.injEq] at h
+                            obtain ⟨rfl, _, _, _⟩ := h; exact envLookup_envSet_ne env name x rv hne
+                        | breakF => simp at h
+      | seq a b =>
+          simp only [regionWritesVars, List.contains_append, Bool.or_eq_false_iff] at hno
+          simp only [liftRegion, evalStmt] at h
+          cases ha : evalStmt prog fuel kind slices env mem (liftRegion a) with
+          | none => simp [ha] at h
+          | some ra =>
+              obtain ⟨e1, m1, c1, fla⟩ := ra
+              simp only [ha] at h
+              have he1 := evalStmt_preserves_env_of_not_writes prog x fuel kind slices env mem a e1 m1 c1 fla hno.1 ha
+              cases fla with
+              | breakF =>
+                  simp only [Option.some.injEq, Prod.mk.injEq] at h
+                  obtain ⟨rfl, _, _, _⟩ := h; exact he1
+              | returnF rv =>
+                  simp only [Option.some.injEq, Prod.mk.injEq] at h
+                  obtain ⟨rfl, _, _, _⟩ := h; exact he1
+              | normal =>
+                  cases hb : evalStmt prog fuel kind slices e1 m1 (liftRegion b) with
+                  | none => simp [hb] at h
+                  | some rb =>
+                      obtain ⟨e2, m2, c2, flb⟩ := rb
+                      simp only [hb, Option.some.injEq, Prod.mk.injEq] at h
+                      obtain ⟨rfl, _, _, _⟩ := h
+                      rw [evalStmt_preserves_env_of_not_writes prog x fuel kind slices e1 m1 b e2 m2 c2 flb hno.2 hb, he1]
+      | gamma cond t e =>
+          simp only [regionWritesVars, List.contains_append, Bool.or_eq_false_iff] at hno
+          simp only [liftRegion, evalStmt] at h
+          cases hc : evalExpr kind slices env mem (liftExpr cond) with
+          | none => simp [hc] at h
+          | some pc =>
+              simp only [hc] at h
+              cases hs : scalarOf pc.1 with
+              | none => simp [hs] at h
+              | some bc =>
+                  simp only [hs] at h
+                  by_cases hz : bc = 0
+                  · simp only [hz, ↓reduceIte] at h
+                    cases he : evalStmt prog fuel kind slices env mem (liftRegion e) with
+                    | none => simp [he] at h
+                    | some re =>
+                        obtain ⟨e2, m2, c2, fle⟩ := re
+                        simp only [he, Option.some.injEq, Prod.mk.injEq] at h
+                        obtain ⟨rfl, _, _, _⟩ := h
+                        exact evalStmt_preserves_env_of_not_writes prog x fuel kind slices env mem e e2 m2 c2 fle hno.2 he
+                  · simp only [hz, ↓reduceIte] at h
+                    cases ht : evalStmt prog fuel kind slices env mem (liftRegion t) with
+                    | none => simp [ht] at h
+                    | some rt =>
+                        obtain ⟨e2, m2, c2, flt⟩ := rt
+                        simp only [ht, Option.some.injEq, Prod.mk.injEq] at h
+                        obtain ⟨rfl, _, _, _⟩ := h
+                        exact evalStmt_preserves_env_of_not_writes prog x fuel kind slices env mem t e2 m2 c2 flt hno.1 ht
+      | theta cond b =>
+          simp only [regionWritesVars] at hno
+          exact evalWhile_preserves_env_of_not_writes prog x fuel kind slices 0 env mem (liftExpr cond) b e' m' c fl hno (by simpa [liftRegion, evalStmt] using h)
+      | comptimeFor var lo hi b =>
+          simp only [regionWritesVars, List.contains_cons, Bool.or_eq_false_iff] at hno
+          have hne : var ≠ x := fun hEq => by have h1 := hno.1; simp [hEq] at h1
+          have hbody_no : (regionWritesVars (.seq b (.assign var (.binop .i64 .add (.var var) (.lit .i64 1))))).contains x = false := by
+            simp only [regionWritesVars, List.contains_append, List.contains_cons, List.contains_nil, Bool.or_false,
+              Bool.or_eq_false_iff]
+            exact ⟨hno.2, beq_false_of_ne hne.symm⟩
+          have hstep := evalWhile_preserves_env_of_not_writes prog x fuel kind slices 0
+            (envSet env var (.scalar (BitVec.ofNat 128 lo))) mem
+            (.binop .i64 .lt (.var var) (.lit .i64 (BitVec.ofNat 128 hi)))
+            (.seq b (.assign var (.binop .i64 .add (.var var) (.lit .i64 1))))
+            e' m' c fl hbody_no (by simpa [liftRegion, liftExpr, evalStmt] using h)
+          rw [hstep, envLookup_envSet_ne env var x _ hne]
+      | switch scrut arms d =>
+          simp only [regionWritesVars, List.contains_append, Bool.or_eq_false_iff] at hno
+          simp only [liftRegion, evalStmt] at h
+          cases hsc : evalExpr kind slices env mem (liftExpr scrut) with
+          | none => simp [hsc] at h
+          | some ps =>
+              obtain ⟨vs, cs⟩ := ps
+              simp only [hsc] at h
+              split at h
+              · simp at h
+              · rename_i tag _
+                cases hfa : findArm (liftArmList arms) tag with
+                  | none =>
+                      simp only [hfa] at h
+                      cases hd : evalStmt prog fuel kind slices env mem (liftRegion d) with
+                      | none => simp [hd] at h
+                      | some rd =>
+                          obtain ⟨e2, m2, c2, fld⟩ := rd
+                          simp only [hd, Option.some.injEq, Prod.mk.injEq] at h
+                          obtain ⟨rfl, _, _, _⟩ := h
+                          exact evalStmt_preserves_env_of_not_writes prog x fuel kind slices env mem d e2 m2 c2 fld hno.2 hd
+                  | some body =>
+                      simp only [hfa] at h
+                      obtain ⟨rb_, hrb_eq, hrb_no⟩ := armsWritesVars_findArm arms tag body x hno.1 hfa
+                      subst hrb_eq
+                      cases hb : evalStmt prog fuel kind slices env mem (liftRegion rb_) with
+                      | none => simp [hb] at h
+                      | some rb =>
+                          obtain ⟨e2, m2, c2, flb⟩ := rb
+                          simp only [hb, Option.some.injEq, Prod.mk.injEq] at h
+                          obtain ⟨rfl, _, _, _⟩ := h
+                          exact evalStmt_preserves_env_of_not_writes prog x fuel kind slices env mem rb_ e2 m2 c2 flb hrb_no hb
+      | catchBreak b ob =>
+          simp only [regionWritesVars, List.contains_append, Bool.or_eq_false_iff] at hno
+          simp only [liftRegion, evalStmt] at h
+          cases hb : evalStmt prog fuel kind slices env mem (liftRegion b) with
+          | none => simp [hb] at h
+          | some rb =>
+              obtain ⟨e1, m1, c1, flb⟩ := rb
+              simp only [hb] at h
+              have he1 := evalStmt_preserves_env_of_not_writes prog x fuel kind slices env mem b e1 m1 c1 flb hno.1 hb
+              cases flb with
+              | breakF =>
+                  cases ho : evalStmt prog fuel kind slices e1 m1 (liftRegion ob) with
+                  | none => simp [ho] at h
+                  | some ro =>
+                      obtain ⟨e2, m2, c2, flo⟩ := ro
+                      simp only [ho, Option.some.injEq, Prod.mk.injEq] at h
+                      obtain ⟨rfl, _, _, _⟩ := h
+                      rw [evalStmt_preserves_env_of_not_writes prog x fuel kind slices e1 m1 ob e2 m2 c2 flo hno.2 ho, he1]
+              | normal =>
+                  simp only [Option.some.injEq, Prod.mk.injEq] at h
+                  obtain ⟨rfl, _, _, _⟩ := h; exact he1
+              | returnF rv =>
+                  simp only [Option.some.injEq, Prod.mk.injEq] at h
+                  obtain ⟨rfl, _, _, _⟩ := h; exact he1
+end
+
+private theorem evalBinop_i64_eq_same_mask (v w : BitVec 128)
+    (hm : Val.maskToWidth 64 v = Val.maskToWidth 64 w) :
+    (evalBinop .i64 .eq (Val.maskToWidth 64 v) (Val.maskToWidth 64 w)).1 = 1#128 := by
+  simp [evalBinop, hm]
+
+private theorem elimUnrolledFlag_sound (prog : RvsdgProg) (flag : String) (v : BitVec 128) :
+    ∀ (r : RvsdgRegion) (fuel : Nat) (kind : FnKind) (slices : List SliceRef)
+      (env : Env) (mem : Mem) (e' : Env) (m' : Mem) (c1 : CovMask) (fl : Flow),
+      envLookup env flag = some (.scalar (Val.maskToWidth 64 v)) →
+      evalRvsdgRegion prog fuel kind slices env mem r = some (e', m', c1, fl) →
+      ∃ fuel2 c2,
+        evalRvsdgRegion prog fuel2 kind slices env mem (elimUnrolledFlag flag v r) = some (e', m', c2, fl)
+  | r, fuel, kind, slices, env, mem, e', m', c1, fl, henv, hev => by
+      unfold elimUnrolledFlag
+      split
+      · rename_i a b
+        cases fuel with
+        | zero => simp [evalRvsdgRegion, evalStmt] at hev
+        | succ f =>
+            simp only [evalRvsdgRegion, liftRegion] at hev
+            rw [evalStmt] at hev
+            cases ha : evalStmt (liftProg prog) f kind slices env mem (liftRegion a) with
+            | none => simp [ha] at hev
+            | some ra =>
+                obtain ⟨e1, m1, ca, fla⟩ := ra
+                simp only [ha] at hev
+                have ⟨fa', ca', ha'⟩ :=
+                  elimUnrolledFlag_sound prog flag v a f kind slices env mem e1 m1 ca fla henv ha
+                simp only [evalRvsdgRegion] at ha'
+                by_cases hno : (regionWritesVars a).contains flag = false
+                · simp only [hno, Bool.not_false, ↓reduceIte]
+                  cases fla with
+                  | returnF rv =>
+                      simp only [Option.some.injEq, Prod.mk.injEq] at hev
+                      obtain ⟨rfl, rfl, _, rfl⟩ := hev
+                      refine ⟨fa' + 1, ca', ?_⟩
+                      simp only [evalRvsdgRegion, liftRegion]
+                      rw [evalStmt, ha']
+                  | breakF =>
+                      simp only [Option.some.injEq, Prod.mk.injEq] at hev
+                      obtain ⟨rfl, rfl, _, rfl⟩ := hev
+                      refine ⟨fa' + 1, ca', ?_⟩
+                      simp only [evalRvsdgRegion, liftRegion]
+                      rw [evalStmt, ha']
+                  | normal =>
+                      cases hb : evalStmt (liftProg prog) f kind slices e1 m1 (liftRegion b) with
+                      | none => simp [hb] at hev
+                      | some rb =>
+                          obtain ⟨e2, m2, cb, flb⟩ := rb
+                          simp only [hb, Option.some.injEq, Prod.mk.injEq] at hev
+                          obtain ⟨rfl, rfl, _, rfl⟩ := hev
+                          have he1 : envLookup e1 flag = some (.scalar (Val.maskToWidth 64 v)) := by
+                            rw [evalStmt_preserves_env_of_not_writes (liftProg prog) flag f kind slices env mem a e1 m1 ca .normal hno ha, henv]
+                          have ⟨fb', cb', hb'⟩ :=
+                            elimUnrolledFlag_sound prog flag v b f kind slices e1 m1 e2 m2 cb flb he1 hb
+                          have ha_m := (rvsdg_evalStmt_fuel_mono (liftProg prog) fa' (max fa' fb') (Nat.le_max_left _ _)).1
+                            kind slices env mem (liftRegion (elimUnrolledFlag flag v a)) _ ha'
+                          have hb_m := (rvsdg_evalStmt_fuel_mono (liftProg prog) fb' (max fa' fb') (Nat.le_max_right _ _)).1
+                            kind slices e1 m1 (liftRegion (elimUnrolledFlag flag v b)) _ hb'
+                          refine ⟨max fa' fb' + 1, ca' ||| cb', ?_⟩
+                          simp only [evalRvsdgRegion, liftRegion]
+                          rw [evalStmt, ha_m]
+                          simp only [hb_m]
+                · have htr : (regionWritesVars a).contains flag = true := by
+                    cases hc : (regionWritesVars a).contains flag
+                    · exact absurd hc hno
+                    · rfl
+                  simp only [htr, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+                  cases fla with
+                  | returnF rv =>
+                      simp only [Option.some.injEq, Prod.mk.injEq] at hev
+                      obtain ⟨rfl, rfl, _, rfl⟩ := hev
+                      refine ⟨fa' + 1, ca', ?_⟩
+                      simp only [evalRvsdgRegion, liftRegion]
+                      rw [evalStmt, ha']
+                  | breakF =>
+                      simp only [Option.some.injEq, Prod.mk.injEq] at hev
+                      obtain ⟨rfl, rfl, _, rfl⟩ := hev
+                      refine ⟨fa' + 1, ca', ?_⟩
+                      simp only [evalRvsdgRegion, liftRegion]
+                      rw [evalStmt, ha']
+                  | normal =>
+                      cases hb : evalStmt (liftProg prog) f kind slices e1 m1 (liftRegion b) with
+                      | none => simp [hb] at hev
+                      | some rb =>
+                          obtain ⟨e2, m2, cb, flb⟩ := rb
+                          simp only [hb, Option.some.injEq, Prod.mk.injEq] at hev
+                          obtain ⟨rfl, rfl, _, rfl⟩ := hev
+                          have ha_m := (rvsdg_evalStmt_fuel_mono (liftProg prog) fa' (max fa' f) (Nat.le_max_left _ _)).1
+                            kind slices env mem (liftRegion (elimUnrolledFlag flag v a)) _ ha'
+                          have hb_m := (rvsdg_evalStmt_fuel_mono (liftProg prog) f (max fa' f) (Nat.le_max_right _ _)).1
+                            kind slices e1 m1 (liftRegion b) _ hb
+                          refine ⟨max fa' f + 1, ca' ||| cb, ?_⟩
+                          simp only [evalRvsdgRegion, liftRegion]
+                          rw [evalStmt, ha_m]
+                          simp only [hb_m]
+      · rename_i y w t
+        by_cases hcond : (y == flag && Val.maskToWidth 64 v == Val.maskToWidth 64 w) = true
+        · simp only [hcond, ↓reduceIte]
+          simp only [Bool.and_eq_true, beq_iff_eq] at hcond
+          obtain ⟨rfl, hvw⟩ := hcond
+          cases fuel with
+          | zero => simp [evalRvsdgRegion, evalStmt] at hev
+          | succ f =>
+              simp only [evalRvsdgRegion, liftRegion, evalStmt, liftExpr] at hev
+              have hcond_eval : evalExpr kind slices env mem
+                  (.binop .i64 .eq (.var y) (.lit .i64 w)) = some (.scalar 1#128, 0#64) := by
+                simp [evalExpr, henv, valOfTy_mask_of_isScalarTy (ty := .i64) rfl, Ty.scalarWidth,
+                  scalarOf, evalBinop, hvw]
+              rw [hcond_eval] at hev
+              simp only [scalarOf, show (1#128 : BitVec 128) ≠ 0 from by decide, ↓reduceIte] at hev
+              cases ht : evalStmt (liftProg prog) f kind slices env mem (liftRegion t) with
+              | none => simp [ht] at hev
+              | some rt =>
+                  obtain ⟨e2, m2, ct, flt⟩ := rt
+                  simp only [ht, Option.some.injEq, Prod.mk.injEq] at hev
+                  obtain ⟨rfl, rfl, _, rfl⟩ := hev
+                  exact ⟨f, ct, ht⟩
+        · simp only [Bool.not_eq_true] at hcond
+          simp only [hcond, Bool.false_eq_true, ↓reduceIte]
+          exact ⟨fuel, c1, hev⟩
+      · exact ⟨fuel, c1, hev⟩
+
 theorem applyTier2_sound (rule : Tier2Rule) (r r' : RvsdgRegion)
     (h : applyTier2 rule r = some r') :
     RegionRefines r r' := by
@@ -1833,6 +2719,78 @@ theorem applyTier2_sound (rule : Tier2Rule) (r r' : RvsdgRegion)
                     injection hev with hp
                     obtain ⟨rfl, rfl, _, rfl⟩ : env = e' ∧ mem = m' ∧ ce = c1 ∧ Flow.returnF ve = fl := by simpa using hp
                     exact ⟨1, ce, by simp [evalRvsdgRegion, liftRegion, evalStmt, he]⟩
+      · simp at h
+  | catchBreakNoBreak =>
+      simp only [applyTier2] at h
+      split at h
+      · rename_i b ob
+        split at h
+        · rename_i hno; injection h with hr'; subst hr'
+          simp only [Bool.not_eq_true'] at hno
+          cases fuel with
+          | zero => simp [evalRvsdgRegion, evalStmt] at hev
+          | succ f =>
+              simp only [evalRvsdgRegion, liftRegion, evalStmt] at hev
+              cases hb : evalStmt (liftProg prog) f kind slices env mem (liftRegion b) with
+              | none => simp [hb] at hev
+              | some rb =>
+                  obtain ⟨e1, m1, cb, flb⟩ := rb
+                  simp only [hb] at hev
+                  have hne := evalStmt_no_break_of_not_containsOuterBreak (liftProg prog) f kind slices env mem (liftRegion b) e1 m1 cb flb hno hb
+                  cases flb with
+                  | breakF => exact absurd rfl hne
+                  | normal =>
+                      simp only [Option.some.injEq, Prod.mk.injEq] at hev
+                      obtain ⟨rfl, rfl, _, rfl⟩ := hev
+                      exact ⟨f, cb, hb⟩
+                  | returnF rv =>
+                      simp only [Option.some.injEq, Prod.mk.injEq] at hev
+                      obtain ⟨rfl, rfl, _, rfl⟩ := hev
+                      exact ⟨f, cb, hb⟩
+        · simp at h
+      · simp at h
+  | unrolledFlagElim =>
+      simp only [applyTier2] at h
+      split at h
+      · rename_i flag v rest
+        split at h
+        · injection h with hr'; subst hr'
+          cases fuel with
+          | zero => simp [evalRvsdgRegion, evalStmt] at hev
+          | succ f =>
+              cases f with
+              | zero => simp [evalRvsdgRegion, liftRegion, evalStmt] at hev
+              | succ f2 =>
+                  simp only [evalRvsdgRegion, liftRegion] at hev
+                  rw [evalStmt] at hev
+                  have hass : evalStmt (liftProg prog) (f2 + 1) kind slices env mem
+                      (.assign flag (liftExpr (.lit .i64 v))) =
+                      some (envSet env flag (.scalar (Val.maskToWidth 64 v)), mem, 0#64, .normal) := by
+                    simp [evalStmt, liftExpr, evalExpr, valOfTy_mask_of_isScalarTy (ty := .i64) rfl, Ty.scalarWidth]
+                  rw [hass] at hev
+                  cases hr : evalStmt (liftProg prog) (f2 + 1) kind slices
+                      (envSet env flag (.scalar (Val.maskToWidth 64 v))) mem (liftRegion rest) with
+                  | none => simp [hr] at hev
+                  | some rr =>
+                      obtain ⟨e2, m2, cr, flr⟩ := rr
+                      simp only [hr, Option.some.injEq, Prod.mk.injEq] at hev
+                      obtain ⟨rfl, rfl, _, rfl⟩ := hev
+                      have henv := envLookup_envSet_self env flag (.scalar (Val.maskToWidth 64 v))
+                      obtain ⟨f_rest, c_rest, hrest'⟩ :=
+                        elimUnrolledFlag_sound prog flag v rest (f2 + 1) kind slices
+                          (envSet env flag (.scalar (Val.maskToWidth 64 v))) mem e2 m2 cr flr henv hr
+                      refine ⟨f_rest + 2, 0#64 ||| c_rest, ?_⟩
+                      have hass' : evalStmt (liftProg prog) (f_rest + 1) kind slices env mem
+                          (.assign flag (liftExpr (.lit .i64 v))) =
+                          some (envSet env flag (.scalar (Val.maskToWidth 64 v)), mem, 0#64, .normal) := by
+                        simp [evalStmt, liftExpr, evalExpr, valOfTy_mask_of_isScalarTy (ty := .i64) rfl, Ty.scalarWidth]
+                      have hstep := (rvsdg_evalStmt_fuel_mono (liftProg prog) f_rest (f_rest + 1) (Nat.le_succ _)).1
+                        kind slices (envSet env flag (.scalar (Val.maskToWidth 64 v))) mem
+                        (liftRegion (elimUnrolledFlag flag v rest)) _ hrest'
+                      simp only [evalRvsdgRegion, liftRegion]
+                      rw [evalStmt, hass']
+                      simp only [hstep]
+        · simp at h
       · simp at h
   | switchConstFold =>
       simp only [applyTier2] at h

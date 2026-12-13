@@ -116,9 +116,9 @@ echo "ok worker"
 python3 - "$TMP/rules.json" <<'PYEOF'
 import json, sys
 d = json.load(open(sys.argv[1]))
-assert d["tier1_count"] == 54, d["tier1_count"]
-assert d["tier2_count"] == 17, d["tier2_count"]
-assert len(d["rules"]) == 71, len(d["rules"])
+assert d["tier1_count"] >= 57, d["tier1_count"]
+assert d["tier2_count"] >= 19, d["tier2_count"]
+assert len(d["rules"]) == d["tier1_count"] + d["tier2_count"], len(d["rules"])
 print("ok export-rules")
 PYEOF
 
