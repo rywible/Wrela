@@ -1,0 +1,158 @@
+// cartridges/bench/phase9_octonion_tans_bench.Wrela
+// Phase 9 Frontier Benchmark (100% Audited WebAssembly SIMD128):
+// 1. Baked 16-state skewed tANS decode table (freqs [9,4,2,1], H=1.59 b/sym)
+//    + 4 Weyl W(E8) fundamental chamber prototypes in table[0..128]
+// 2. Fused register-only `tANS decode -> Weyl E8 unfold -> i32x4.dot_i16x8_s`
+// 3. In-register `i8x16.swizzle` half-LUT 4-bit T-MAC MatMul with XOR sign-mask
+//    pushdown (`nib ^ 15`) + genuine XOR-fused parity channel (`swizzle_xor_fuse`)
+// 4. Integral Cayley-Dickson Octonion multiplication via quaternion doubling
+//    + Degen 8-square norm identity (`N(a * b) == N(a) * N(b)`) verified in @reversible DST.
+
+@init @bake_lut4 fn init_p9() -> i32 {
+    bake_lut4(0, 0, 0, 1, 0, 2, 1, 0, 0, 0, 0, 1, 0, 4, 1, 0, 0, 1, 0, 2, 0, 0, 1, 0, 0, 3, 0, 4, 0, 0, 1, 0, 0, 0, 0, 1, 0, 6, 1, 0, 0, 1, 0, 2, 0, 4, 1, 0, 0, 2, 0, 3, 0, 0, 1, 0, 0, 0, 0, 1, 0, 8, 1, 0, 0, 0, 0, 1, 0, 10, 1, 0, 0, 2, 0, 3, 0, 8, 1, 0, 0, 0, 0, 1, 0, 12, 1, 0, 0, 0, 0, 1, 0, 14, 1, 0, 0, 1, 0, 2, 0, 8, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 1, 0, 2, 0, 12, 1, 0, 0, 10, 0, 10, 0, 10, 0, 10, 0, 8, 0, 8, 0, 8, 0, 8, 0, 12, 0, 8, 0, 8, 0, 8, 0, 8, 0, 8, 0, 8, 0, 8, 0, 9, 0, 9, 0, 9, 0, 9, 0, 9, 0, 9, 0, 9, 0, 9, 0, 11, 0, 9, 0, 9, 0, 9, 0, 9, 0, 9, 0, 7, 0, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    return 128;
+}
+
+// Unpack 4 shifted (+8) Weyl chamber bytes from i32 word and SIMD128-dot against `va`.
+@pure fn wd(w: i32, va: v128) -> i32 {
+    let d: v128 = dot(ssub16(insert16(insert16(insert16(splat16(w & 255), (w >> 8) & 255, 1), (w >> 16) & 255, 2), (w >> 24) & 255, 3), splat16(8)), va);
+    return (extract16(d, 0) as i32) + (extract16(d, 2) as i32);
+}
+
+// Half-LUT butterfly (entries 0..7) for 4-bit T-MAC; entries 8..15 follow by XOR sign-pushdown `nib ^ 15`.
+@pure fn tm8(a0: i32, a1: i32, a2: i32, a3: i32) -> v128 {
+    let p0: i32 = a0 + a1;
+    let m0: i32 = a1 - a0;
+    let p2: i32 = a2 + a3;
+    let m2: i32 = a3 - a2;
+    let v: v128 = insert8(insert8(insert8(splat8(p0 + p2), m0 + p2, 1), p2 - m0, 2), p2 - p0, 3);
+    return insert8(insert8(insert8(insert8(v, p0 + m2, 4), m0 + m2, 5), m2 - m0, 6), m2 - p0, 7);
+}
+
+// Hamilton quaternion product in scratch[d..d+16].
+@step fn qm(d: i32, o1: i32, o2: i32) -> i32 {
+    let a0: i32 = scratch[o1]; let a1: i32 = scratch[o1 + 4];
+    let a2: i32 = scratch[o1 + 8]; let a3: i32 = scratch[o1 + 12];
+    let b0: i32 = scratch[o2]; let b1: i32 = scratch[o2 + 4];
+    let b2: i32 = scratch[o2 + 8]; let b3: i32 = scratch[o2 + 12];
+    scratch[d] = a0 * b0 - a1 * b1 - a2 * b2 - a3 * b3;
+    scratch[d + 4] = a0 * b1 + a1 * b0 + a2 * b3 - a3 * b2;
+    scratch[d + 8] = a0 * b2 - a1 * b3 + a2 * b0 + a3 * b1;
+    scratch[d + 12] = a0 * b3 + a1 * b2 - a2 * b1 + a3 * b0;
+    return 0;
+}
+
+// Cayley-Dickson integral octonion multiplication (p,q)*(r,s) = (pr - conj(s)q, sp + q conj(r))
+// using scratch[0..64] = (p,q,r,s) and scratch[64..96] = (conj(r), conj(s)), returning N(A * B).
+@step fn onorm() -> i32 {
+    let i: i32 = qm(96, 0, 32);
+    i = qm(112, 80, 16);
+    i = qm(128, 48, 0);
+    i = qm(144, 16, 64);
+    let n: i32 = 0;
+    let l: i32 = 0;
+    let h: i32 = 0;
+    i = 0;
+    while (i < 16) {
+        l = scratch[96 + i] - scratch[112 + i];
+        h = scratch[128 + i] + scratch[144 + i];
+        n = n + (l * l) + (h * h);
+        i = i + 4;
+    }
+    scratch[160] = n;
+    return n;
+}
+
+// Hot kernel:
+// 1. Fused register-only tANS decode -> Weyl E8 unfold -> SIMD128 i32x4.dot_i16x8_s
+// 2. In-register i8x16.swizzle half-LUT 4-bit T-MAC + XOR sign-mask pushdown + swizzle_xor_fuse
+// 3. Integral Cayley-Dickson octonion multiplication + Degen norm + magic-div scaling
+@step fn phase9_octonion_tans_step() -> i32 {
+    let st: i32 = 16 + (input[0] & 15);
+    let da: i32 = 0;
+    let k: i32 = 0;
+    let e: i32 = 0;
+    let nb: i32 = 0;
+    let c0: i32 = 0;
+    let va: v128 = 0;
+    let dv: v128 = 0;
+    while (k < 64) {
+        e = table[(st - 16) * 4];
+        nb = (e >> 8) & 255;
+        st = ((e >> 16) & 255) + ((input[4 + ((k >> 4) * 4)] >> (k & 12)) & ((1 << nb) - 1));
+        c0 = 64 + ((e & 255) * 8);
+        va = splat16((input[64 + k] & 31) - 16);
+        nb = wd(table[c0], va);
+        da = da + nb;
+        nb = wd(table[c0 + 4], va);
+        da = da + nb;
+        k = k + 4;
+    }
+    let vl: v128 = tm8((input[128] & 31) - 16, (input[132] & 31) - 16, (input[136] & 31) - 16, (input[140] & 31) - 16);
+    let vp: v128 = splat8((input[124] & 127) | 1);
+    let ta: i32 = 0;
+    let pa: i32 = 0;
+    k = 0;
+    while (k < 64) {
+        c0 = (input[144 + k] & 255) & 15;
+        nb = c0 >> 3;
+        va = splat8(c0 ^ ((0 - nb) & 15));
+        dv = swizzle(vl, va) ^ swizzle(vp, va);
+        e = extract8(swizzle(vl, va), 0) as i32;
+        e = ((e - ((e & 128) * 2)) ^ (0 - nb)) + nb;
+        ta = ta + e + ((c0 & 16383) / 3);
+        pa = pa ^ (extract8(dv, 0) as i32);
+        c0 = (input[208 + k] & 15) - 8;
+        scratch[k] = c0;
+        if ((k & 12) != 0) { c0 = 0 - c0; }
+        scratch[k + 32] = c0;
+        k = k + 4;
+    }
+    c0 = onorm();
+    nb = (c0 & 16383) / 13;
+    output[0] = da;
+    output[4] = e;
+    output[8] = c0;
+    output[12] = st;
+    return da ^ ta ^ pa ^ c0 ^ nb ^ st;
+}
+
+@step @reversible fn test_p9() -> i32 {
+    let kr: i32 = phase9_octonion_tans_step();
+    let na: i32 = 0;
+    let nb: i32 = 0;
+    let rd: i32 = 0;
+    let i: i32 = 0;
+    let x: i32 = 0;
+    while (i < 32) {
+        x = (input[208 + i] & 15) - 8;
+        na = na + (x * x);
+        x = (input[240 + i] & 15) - 8;
+        nb = nb + (x * x);
+        if (i < 16) {
+            x = (input[128 + i] & 31) - 16;
+            rd = rd + (x - (2 * x * ((input[204] >> (i >> 2)) & 1)));
+        }
+        i = i + 4;
+    }
+    let f: i32 = ((output[8] != (na * nb)) || (table[0] == 0) || (output[4] != rd) || ((output[12] >> 4) != 1)) as i32;
+    scratch[164] = f;
+    state[0] = state[0] ^ kr;
+    state[4] = state[4] ^ state[0] ^ output[8];
+    output[0] = f;
+    return f;
+}
+
+@step @reversible fn test_p9_inv() -> i32 {
+    let kr: i32 = phase9_octonion_tans_step();
+    scratch[164] = table[0] ^ input[0];
+    state[4] = state[4] ^ state[0] ^ output[8];
+    state[0] = state[0] ^ kr;
+    output[0] = 0;
+    return 0;
+}
+
+@eval fn eval_p9() -> i32 {
+    eval[0] = state[0] ^ state[4];
+    return eval[0];
+}

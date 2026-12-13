@@ -661,6 +661,8 @@ def tier1RuleCatalog : List (String × Tier1Rule × String × String) :=
     ("swizzle_id", .swizzleId, "(lane swizzle ?a (lit v128 id16))", "?a"),
     ("swizzle_zero_data", .swizzleZeroData, "(lane swizzle (lit v128 0) ?idx)", "(lit v128 0)"),
     ("swizzle_out_of_range", .swizzleOutOfRange, "(lane swizzle ?a (lit v128 oob))", "(lit v128 0)"),
+    ("swizzle_xor_fuse", .swizzleXorFuse, "(bxor v128 (lane swizzle ?a ?idx) (lane swizzle ?b ?idx))", "(lane swizzle (bxor v128 ?a ?b) ?idx)"),
+    ("swizzle_and_fuse", .swizzleAndFuse, "(band v128 (lane swizzle ?a ?idx) (lane swizzle ?b ?idx))", "(lane swizzle (band v128 ?a ?b) ?idx)"),
     ("dot_i16_comm", .dotI16Comm, "(lane dotI16 ?a ?b)", "(lane dotI16 ?b ?a)"),
     ("dot_i16_zero_r", .dotI16ZeroR, "(lane dotI16 ?a (lit v128 0))", "(lit v128 0)"),
     ("dot_i16_zero_l", .dotI16ZeroL, "(lane dotI16 (lit v128 0) ?a)", "(lit v128 0)"),

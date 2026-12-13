@@ -121,3 +121,27 @@ import WrelaSpec
 #print axioms WrelaSpec.carrySave_step_sound
 #print axioms WrelaSpec.carrySave_fold_sound
 #print axioms WrelaSpec.phase8_anti_vacuity_witnesses
+
+-- Phase 9: Integral Octonions, Weyl W(E8) Folding, Swizzle 4-bit LUT MatMul & Fused tANS
+#print axioms WrelaSpec.octonion_norm_mul
+#print axioms WrelaSpec.octMul_conj_right
+#print axioms WrelaSpec.octMul_conj_left
+#print axioms WrelaSpec.octMul_left_cancel_conj
+#print axioms WrelaSpec.octMul_right_cancel_conj
+#print axioms WrelaSpec.octonion_moufang_middle
+#print axioms WrelaSpec.octonion_spin8_triality_norms
+#print axioms WrelaSpec.octMul_fixed_point_round_bound
+#print axioms WrelaSpec.weylSignPerm_inv_exact
+#print axioms WrelaSpec.weylSignPerm_preserves_2E8
+#print axioms WrelaSpec.weylH4Block_involutive
+#print axioms WrelaSpec.weylH4Block_preserves_norm
+#print axioms WrelaSpec.checkWeylChamberCert_sound
+#print axioms WrelaSpec.lut4_matmul_exact
+#print axioms WrelaSpec.lut4_xor_sign_pushdown
+#print axioms WrelaSpec.v128_swizzle_lut4_lane_exact
+#print axioms WrelaSpec.lut4_i16_accum_no_overflow
+#print axioms WrelaSpec.tans_step_roundtrip
+#print axioms WrelaSpec.tans_encode_total_of_check
+#print axioms WrelaSpec.tans_stream_roundtrip
+#print axioms WrelaSpec.fused_tans_weyl_dot_sound
+#print axioms WrelaSpec.phase9_anti_vacuity_witnesses

@@ -24,5 +24,6 @@ import WrelaSpec.RewriteRules
 import WrelaSpec.CompileProd
 import WrelaSpec.Schedules
 import WrelaSpec.FrontierAlgebra
+import WrelaSpec.FrontierOctonionTans
 import WrelaSpec.AntiVacuity
 import WrelaSpec.Cli
