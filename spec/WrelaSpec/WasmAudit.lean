@@ -1004,12 +1004,22 @@ def foldSectionsAux : Nat → ModBuild → List (Nat × List UInt8) →
         | none => none
       else none
 
-/-- Decode an audit module from bytes. Rejects (returns
-    `none`): bad magic/version, truncated sections, imports,
-    start section, float valtypes/instructions, div/rem,
-    `memory.grow`, mutable globals, tables/elements, multiple
-    memories, out-of-order or unknown sections, dangling
-    references (functions/types/exports/datacount). -/
+/-- Decode an audit module from bytes (determinism / opcode-subset audit).
+    Rejects (returns `none`): bad magic/version, truncated sections, imports,
+    start section, float valtypes/instructions, div/rem, `memory.grow`,
+    mutable globals, tables/elements, multiple memories, out-of-order or
+    unknown sections, dangling function/type/export/datacount references.
+
+    Note: `decodeAuditWasm` is intentionally lossy on non-executable/host
+    metadata (it skips custom sections `sid = 0`, passive data segments,
+    data-count section metadata after checking count, and non-function
+    export kinds 2/3 such as `(export "memory" (memory 0))`), and does not
+    perform full Wasm 1.0 stack-type validation. Structural validity
+    (ASCII/UTF-8 unique export names, `"memory"` reservation, in-bounds
+    active data segments requiring memory 0, valid local/func/global/memory
+    instruction indices, balanced labels) is enforced by
+    `WasmEncode.wellFormedAudit`, and dynamic stack/type safety for
+    compiled `.Wrela` modules is established by `CompileDevSound`. -/
 def decodeAuditWasm (bs : ByteArray) : Option AuditModule :=
   let bytes := byteList bs
   if bytes.take 8 = [0, 97, 115, 109, 1, 0, 0, 0] then

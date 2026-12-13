@@ -20,21 +20,24 @@ Build: `cd spec && lake build`
 | `WrelaSpec/Gen.lean` | Verified program generator (soundness/completeness), edge-biased buffers, rejection oracle |
 | `WrelaSpec/Contracts.lean` | `@reversible`/`@bounds_fn` laws, E8/Hamming/Morton/SDF kernel proofs |
 | `WrelaSpec/WasmAudit.lean`, `WrelaSpec/Validate.lean` | Audited-Wasm decoder/semantics; kernel-checked translation validation of four kernels |
+| `WrelaSpec/WasmEncode.lean` | Binary `.wasm` wire encoder (`encodeWasm`), determinism audit (`passesBinaryAudit`), structural validity (`wellFormedAudit`), and `decode_encode_audit` round-trip proof |
+| `WrelaSpec/CompileDevCore.lean`, `CompileDevArith.lean`, `CompileDev.lean`, `CompileDevSteps.lean`, `CompileDevSound.lean` | Universal certified baseline `Dev` compiler (`CoreProg → AuditModule → ByteArray`), `compileDev_total`, and forward-simulation proofs (`compileDev_sound_mem`, `compileDev_sound`, `compileDev_sound_step_mem`, `compileDev_sound_step`) |
 | `WrelaSpec/Cli.lean` | `wrela-oracle` native executable (`gen`/`eval`/`parse-check`/`verify`/`worker`), hex codec with roundtrip proof |
 
-Phases 1–8 are present.
+Foundational Phases 1–8 and Certified Compiler Phase 1 are present.
 
 ## TCB rules
 
 Zero `sorry`; only Lean core axioms (`propext`, `Quot.sound`, `Classical.choice`)
 — check with `#print axioms` on key theorems in each module.
-No `Float`, no `native_decide`. Optimization attributes
-(`@unroll`, `@bitslice`, `@fuse_ticks`, `@incremental`, `@slice`, `@morton`)
-will be parsed as surface no-ops and never enter the core IR. Solver-style
-goals are discharged by kernel-checked extensionality/order lemmas instead of
-`bv_decide`: in this toolchain nontrivial `bv_decide` goals depend on
-generated `_native.bv_decide.ax_*` axioms, which would break the axiom rule
-above (verified in Phase 6; see the Phase 6/7 notes).
+No `Float`, no `native_decide`. Manual optimization hints that do not affect
+observable semantics (`@unroll`, `@slice`, `@bitslice`, `@incremental`,
+`@fuse_ticks`) are rejected at parse time in `Parse.lean`; observable API/ABI
+constructs (`@reversible`, `@bounds_fn`, `@comptime`, `@bake_lut4`, `@morton`)
+are retained. Solver-style goals are discharged by kernel-checked
+extensionality/order lemmas instead of `bv_decide`: in this toolchain nontrivial
+`bv_decide` goals depend on generated `_native.bv_decide.ax_*` axioms, which
+would break the axiom rule above (verified in Phase 6; see the Phase 6/7 notes).
 
 ## References (facts consulted; no code copied)
 
@@ -321,29 +324,59 @@ Phase 6 notes:
   exclusively lattice-valued only on the even-weight submask
   set.
 
-## Certified Dev compiler plan, Phase 1 (WasmEncode + CompileDev)
+## Certified Dev compiler plan, Phase 1 (WasmEncode + CompileDev*)
 
-- `WasmEncode.lean`: canonical binary encoder for audit modules
-  (`encodeWasm`), the binary-audit predicate (`passesBinaryAudit`),
-  and `decode_encode_audit`: for every module satisfying
-  `wellFormedAudit` (reference validity, decoder size caps,
-  per-instruction encodability, label-depth validity of bodies,
-  encoded section sizes below 2^32, Latin-1 export names),
-  `decodeAuditWasm (encodeWasm m) = some m`. `wellFormedAudit` is
-  deliberately stronger than decoder acceptance (e.g. it bounds
-  encoded payload lengths directly, since deriving them from
-  structural bounds is not yet done).
-- `CompileDev.lean`: total Dev compiler `compileDev : CoreProg →
-  AuditModule` (unsupported constructs compile to trapping or
-  placeholder bodies), `compileDev_total` (totality), and scoped
-  `compileDev_sound` for the `DevExpr` fragment: a single pure
-  function returning a straight-line scalar expression
-  (literals, parameter locals, `band/bor/bxor/shl/shr/eq/ne/lt/gt/le/ge`
-  and `bnot/lnot` on i32/i64 — exactly the operators whose core
-  semantics agree with wrapping Wasm semantics; saturating or
-  fixed-point scaling `add/sub/mul/div/rem`, loads, stores, calls
-  and control flow are outside the certified fragment).
-  Soundness is stated against `evalPure` with the compiled module
-  executed by `evalWasmCallIdx` on zero memory (the fragment is
-  load-free, so the segment↔flat-memory correspondence is vacuous
-  here and left to later phases).
+- Surface syntax lock (`Parse.lean`, `Desugar.lean`, `Render.lean`):
+  rejects manual tuning hints (`@unroll`, `@slice`, `@bitslice`,
+  `@incremental`, `@fuse_ticks`) at parse time while retaining
+  observable ABI attributes (`@comptime`, `@reversible`,
+  `@bounds_fn`, `@bake_lut4`, `@morton`).
+- `WasmEncode.lean`: canonical binary encoder (`encodeWasm`),
+  linear-memory export `(export "memory" (memory 0))` emitted when
+  `memPages > 0`, determinism / opcode-subset audit predicate
+  (`passesBinaryAudit`), structural validity predicate
+  (`wellFormedAudit`: reference validity, decoder size caps, strict
+  ASCII/UTF-8 unique export names, `"memory"` reservation when
+  `memPages > 0`, active data segments requiring memory 0 and
+  staying within `memPages * 65536`, valid local/func/global/memory
+  instruction indices, label-depth validity, and encoded section
+  sizes below `2^32`), `wellFormedAudit_initialMem_some`, and
+  `decode_encode_audit`.
+- `CompileDevCore.lean`, `CompileDevArith.lean`, `CompileDev.lean`,
+  `CompileDevSteps.lean`, `CompileDevSound.lean`:
+  - `compileDev : CoreProg → AuditModule` and `compileDevBytes :
+    CoreProg → ByteArray` lower the full post-comptime `CoreAST`:
+    all scalar & fixed-point types (`i8`, `u8`, `i16`, `u16`, `i32`,
+    `i64`, `fix16`, `q15`, `q12`, `bam16`) with exact saturating
+    arithmetic (incl. 32×32-split saturating `i64` multiply) and
+    software 64-iteration binary restoring Euclidean `div`/`rem`
+    (zero Wasm `div`/`rem` opcodes), all 23 `v128` SIMD `laneE`
+    operations, all 6 linear-memory segments (`state@0`,
+    `input@1024`, `table@2048`, `output@6144`, `evalSeg@7168`,
+    `scratch@7424`) with active data segment for baked `tableBytes`,
+    and all structured control-flow & expression forms (`skip`,
+    `seq`, `assign`, `store`, `ifStmt`, `whileStmt`, `breakStmt`,
+    `matchStmt`, `callStmt`, `catchBreak`, `returnStmt`, `bakeLut`,
+    `loadE`, `castE`, `enumMk`, `structMk`, `sizeOfE`, `alignOfE`,
+    `offsetOfE`).
+  - `compileDev_total`: for every `prog` with `progSize prog ≤ 1000`
+    and `ExportNamesOk prog` (distinct non-`"memory"` ASCII-sanitized
+    export names), `compileDev prog` satisfies `wellFormedAudit`,
+    round-trips identically through `decodeAuditWasm`, and passes
+    `passesBinaryAudit`.
+  - `compileDev_sound_mem` / `compileDev_sound` and
+    `compileDev_sound_step_mem` / `compileDev_sound_step`: universal
+    forward simulation over `RuntimeProgOk prog` and arbitrary
+    well-formed initial memory `mem` (`mem.WF`) — proving exact
+    return-value equality, byte-for-byte linear-memory equality
+    (`wasmMemOf m2`), and FNV-1a-64 `stateHash` equality
+    (`stateHashBytes (ofBytesList ((wasmMemOf m2).take 1024)) =
+    stateHash m2`). Soundness is one-directional on defined
+    (in-bounds, non-trapping) executions and is bounded by the
+    explicit `progSize prog ≤ 1000` proof ceiling.
+  - Non-vacuity witness (`runtimeProgOk_witness`,
+    `runtimeWitness_helper_compiled`): in-repo machine-checked
+    inhabitation of `RuntimeProgOk` and `compileDev_sound_mem` on a
+    multi-function program exercising loops, calls, `match`,
+    `catchBreak`, `v128` SIMD, `fix16`, and non-zero `input`/`state`/
+    `output` buffers.
