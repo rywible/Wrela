@@ -16,7 +16,7 @@
   - Refinement relations (`ExprRefines`, `RegionRefines`, `ProgRefines`)
     modulo `CovMask` and fuel, with full congruence theorems across
     expression paths (`ExprPath`), region paths (`RegionPath`), and
-    arbitrary inter-function calls (`progRefines_of_bodyRefines`).
+    arbitrary inter-function calls (`progRefines_of_fnsBodyRefines`).
   - Variable/segment read/write footprint analysis (`rvsdgExprReadsVars`,
     `rvsdgExprReadsSegs`, `regionReadsVars`, `regionWritesVars`,
     `regionReadsSegs`, `regionWritesSegs`, `regionsIndependent`) and frame

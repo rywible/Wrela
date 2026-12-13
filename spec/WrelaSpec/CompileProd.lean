@@ -540,57 +540,82 @@ theorem compileProd_sound (orig : CoreProg)
   rw [hwasm]
   exact compileDev_sound_step_mem out.core fnName mem fuel2 m2 cov2 v hokOut hwf hev2
 
-/-- Single-pass `compileProdFromTrace` soundness theorem: proves `ProgRefines`,
-    `RuntimeProgOk`, and `passesBinaryAudit` directly without redundant replay. -/
+/-- Single-pass `compileProdFromTrace` universal soundness theorem: proves the
+    full Wasm forward-simulation guarantee (`ProgRefines`, `RuntimeProgOk`,
+    `passesBinaryAudit`, `evalWasmCallMem` bit-exact return value, linear
+    memory, and `stateHash`) directly for the primary CLI trace path. -/
 theorem compileProdFromTrace_sound (orig : CoreProg) (trace : RewriteTrace)
     (strictProd : Bool) (out : ProdOutput) (hotKernels : List String := [])
     (h : compileProdFromTrace orig trace strictProd hotKernels = some out) :
     ProgRefines orig out.core ∧
     RuntimeProgOk out.core ∧
-    passesBinaryAudit out.wasm = true := by
-  unfold compileProdFromTrace at h
-  by_cases ho : runtimeProgOkBool orig = true
-  · simp only [ho, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at h
-    have hokOrig := runtimeProgOkBool_sound orig ho
-    by_cases hopt : (!trace.isEmpty && allHotKernelsOptimized orig trace hotKernels) = true
-    · simp only [hopt, ↓reduceIte] at h
-      cases hrep : replayRewrites (lowerProg orig) trace with
-      | none =>
-          simp only [hrep] at h
-          cases strictProd with
-          | true => simp at h
-          | false =>
-              simp only [Bool.false_eq_true, ↓reduceIte, Option.some.injEq] at h
-              subst h
-              exact ⟨progRefines_refl orig, hokOrig, (compileDev_total orig hokOrig.2.1 hokOrig.2.2.2.1).2.2⟩
-      | some r' =>
-          simp only [hrep] at h
-          by_cases hc : runtimeProgOkBool (liftProg r') = true
-          · simp only [hc, ↓reduceIte, Option.some.injEq] at h
-            subst h
-            have href := replayRewrites_sound trace (lowerProg orig) r' hrep
-            simp only [liftProg_lowerProg] at href
-            have hokC := runtimeProgOkBool_sound (liftProg r') hc
-            exact ⟨href, hokC, (compileDev_total (liftProg r') hokC.2.1 hokC.2.2.2.1).2.2⟩
-          · have hcf : runtimeProgOkBool (liftProg r') = false := Bool.eq_false_iff.mpr hc
-            simp only [hcf, Bool.false_eq_true, ↓reduceIte] at h
+    passesBinaryAudit out.wasm = true ∧
+    ∀ (fnName : String) (mem : Mem) (fuel : Nat) (m2 : Mem) (cov : CovMask) (v : Val),
+      mem.WF →
+      evalStep orig fnName mem fuel = some (m2, cov, v) →
+      ∃ (mod : AuditModule) (f : CoreFn) (wfuel : Nat),
+        lookupFn out.core fnName = some f ∧
+        wellFormedAudit mod = true ∧
+        decodeAuditWasm out.wasm = some mod ∧
+        evalWasmCallMem mod (sanitizeExportName fnName)
+          (f.params.map (fun p => WVal.zeroOf (tyToWTy p.2)))
+          (wasmMemOf mem) wfuel =
+          some ([wasmValOfTy f.retTy v], wasmMemOf m2) ∧
+        m2.WF ∧
+        stateHashBytes (ofBytesList ((wasmMemOf m2).take 1024)) = stateHash m2 := by
+  have hcore : ProgRefines orig out.core ∧ RuntimeProgOk out.core ∧
+      out.wasm = compileDevBytes out.core := by
+    unfold compileProdFromTrace at h
+    by_cases ho : runtimeProgOkBool orig = true
+    · simp only [ho, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at h
+      have hokOrig := runtimeProgOkBool_sound orig ho
+      by_cases hopt : (!trace.isEmpty && allHotKernelsOptimized orig trace hotKernels) = true
+      · simp only [hopt, ↓reduceIte] at h
+        cases hrep : replayRewrites (lowerProg orig) trace with
+        | none =>
+            simp only [hrep] at h
             cases strictProd with
             | true => simp at h
             | false =>
                 simp only [Bool.false_eq_true, ↓reduceIte, Option.some.injEq] at h
                 subst h
-                exact ⟨progRefines_refl orig, hokOrig, (compileDev_total orig hokOrig.2.1 hokOrig.2.2.2.1).2.2⟩
-    · have hoptf : (!trace.isEmpty && allHotKernelsOptimized orig trace hotKernels) = false :=
-        Bool.eq_false_iff.mpr hopt
-      simp only [hoptf, Bool.false_eq_true, ↓reduceIte] at h
-      cases strictProd with
-      | true => simp at h
-      | false =>
-          simp only [Bool.false_eq_true, ↓reduceIte, Option.some.injEq] at h
-          subst h
-          exact ⟨progRefines_refl orig, hokOrig, (compileDev_total orig hokOrig.2.1 hokOrig.2.2.2.1).2.2⟩
-  · have hof : runtimeProgOkBool orig = false := Bool.eq_false_iff.mpr ho
-    simp [hof] at h
+                exact ⟨progRefines_refl orig, hokOrig, rfl⟩
+        | some r' =>
+            simp only [hrep] at h
+            by_cases hc : runtimeProgOkBool (liftProg r') = true
+            · simp only [hc, ↓reduceIte, Option.some.injEq] at h
+              subst h
+              have href := replayRewrites_sound trace (lowerProg orig) r' hrep
+              simp only [liftProg_lowerProg] at href
+              exact ⟨href, runtimeProgOkBool_sound (liftProg r') hc, rfl⟩
+            · have hcf : runtimeProgOkBool (liftProg r') = false := Bool.eq_false_iff.mpr hc
+              simp only [hcf, Bool.false_eq_true, ↓reduceIte] at h
+              cases strictProd with
+              | true => simp at h
+              | false =>
+                  simp only [Bool.false_eq_true, ↓reduceIte, Option.some.injEq] at h
+                  subst h
+                  exact ⟨progRefines_refl orig, hokOrig, rfl⟩
+      · have hoptf : (!trace.isEmpty && allHotKernelsOptimized orig trace hotKernels) = false :=
+          Bool.eq_false_iff.mpr hopt
+        simp only [hoptf, Bool.false_eq_true, ↓reduceIte] at h
+        cases strictProd with
+        | true => simp at h
+        | false =>
+            simp only [Bool.false_eq_true, ↓reduceIte, Option.some.injEq] at h
+            subst h
+            exact ⟨progRefines_refl orig, hokOrig, rfl⟩
+    · have hof : runtimeProgOkBool orig = false := Bool.eq_false_iff.mpr ho
+      simp [hof] at h
+  obtain ⟨href, hokOut, hwasm⟩ := hcore
+  have haudit : passesBinaryAudit out.wasm = true := by
+    rw [hwasm]
+    exact (compileDev_total out.core hokOut.2.1 hokOut.2.2.2.1).2.2
+  refine ⟨href, hokOut, haudit, ?_⟩
+  intro fnName mem fuel m2 cov v hwf hev
+  obtain ⟨fuel2, cov2, hev2⟩ := href.2 fnName mem fuel m2 cov v hev
+  rw [hwasm]
+  exact compileDev_sound_step_mem out.core fnName mem fuel2 m2 cov2 v hokOut hwf hev2
 
 /-! ## 5. Certified Rule Catalog & Trace Wire Serialization (for Phase 5 `wrela-tune`) -/
 
@@ -644,11 +669,11 @@ def tier1RuleCatalog : List (String × Tier1Rule × String × String) :=
     ("popcnt8_xor_comm", .popcnt8XorComm, "(lane popcnt8 (bxor v128 ?a ?b) ?c)", "(lane popcnt8 (bxor v128 ?b ?a) ?c)"),
     ("add_comm", .addComm, "(add ?t ?a ?b)", "(add ?t ?b ?a)"),
     ("sub_self", .subSelf, "(sub ?t ?a ?a)", "(lit ?t 0)"),
-    ("fix16_mul_comm", .fix16MulComm, "(mul fix16 ?a ?b)", "(mul fix16 ?b ?a)"),
-    ("fix16_mul_zero_r", .fix16MulZeroR, "(mul fix16 ?a (lit fix16 0))", "(lit fix16 0)"),
+    ("fix16_mul_comm", .fix16MulComm, "(mul ?t ?a ?b)", "(mul ?t ?b ?a)"),
+    ("fix16_mul_zero_r", .fix16MulZeroR, "(mul ?t ?a (lit ?t 0))", "(lit ?t 0)"),
     ("fix16_mul_one_r", .fix16MulOneR, "(mul fix16 (band fix16 ?a ?b) (lit fix16 256))", "(band fix16 ?a ?b)"),
-    ("morton_mask_idemp", .mortonMaskIdemp, "(band ?t (band ?t ?a (lit ?t 0x09249249)) (lit ?t 0x09249249))", "(band ?t ?a (lit ?t 0x09249249))"),
-    ("morton_mask_disjoint_and", .mortonMaskDisjointAnd, "(band ?t (band ?t ?a (lit ?t 0x09249249)) (shl ?t (band ?t ?b (lit ?t 0x09249249)) (lit ?t 1)))", "(lit ?t 0)"),
+    ("morton_mask_idemp", .mortonMaskIdemp, "(band i32 (band i32 ?a (lit i32 ?m)) (lit i32 ?m))", "(band i32 ?a (lit i32 ?m))"),
+    ("morton_mask_disjoint_and", .mortonMaskDisjointAnd, "(band i32 (shl i32 (band i32 ?a (lit i32 0x09249249)) (lit i32 1)) (band i32 ?b (lit i32 0x09249249)))", "(lit i32 0)"),
     ("const_fold_binop", .constFoldBinop, "(binop ?t ?op (lit ?t ?a) (lit ?t ?b))", "(lit ?t (eval ?t ?op ?a ?b))"),
     ("const_fold_lane", .constFoldLane, "(lane ?op (lit v128 ?a) (lit v128 ?b))", "(lit v128 (evalLane ?op ?a ?b))") ]
 
@@ -759,9 +784,9 @@ def parseRewriteTrace (s : String) : Option RewriteTrace :=
 def tier1RuleGuard : Tier1Rule → String
   | .xorSelf | .andZeroR | .andZeroL | .laneShl8Zero | .laneShr8Zero
   | .laneShl16Zero | .laneShr16Zero | .laneShrS8Zero | .laneShrS16Zero
-  | .subSelf | .mortonMaskIdemp | .mortonMaskDisjointAnd => "isScalarTy ?t"
+  | .subSelf | .fix16MulZeroR => "isScalarTy ?t"
   | .xorAssocR | .xorAssocL => "ty == ty2"
-  | .constFoldBinop => "isScalarTy ?t && constant operands"
+  | .constFoldBinop => "ty == ty1 && ty == ty2 && isScalarTy ty && Val.maskToWidth ty.scalarWidth r == r"
   | .constFoldLane => "v128 constant operands"
   | _ => "none"
 
@@ -827,6 +852,11 @@ private def laneOpTag : LaneOp → String
   | .insert8 i => "insert8_" ++ toString i
   | .insert16 i => "insert16_" ++ toString i
 
+private def tyListToJson : TyList → String
+  | .nil => ""
+  | .cons t .nil => jsonStr (tyTag t)
+  | .cons t ts => jsonStr (tyTag t) ++ "," ++ tyListToJson ts
+
 mutual
 def rvsdgExprToJson : RvsdgExpr → String
   | .lit ty v => "{\"k\":\"lit\",\"ty\":" ++ jsonStr (tyTag ty) ++ ",\"v\":" ++ jsonStr (toString v.toNat) ++ "}"
@@ -842,7 +872,8 @@ def rvsdgExprToJson : RvsdgExpr → String
       ",\"idx\":" ++ rvsdgExprToJson idx ++ "}"
   | .sizeOfE ty => "{\"k\":\"sizeOf\",\"ty\":" ++ jsonStr (tyTag ty) ++ "}"
   | .alignOfE ty => "{\"k\":\"alignOf\",\"ty\":" ++ jsonStr (tyTag ty) ++ "}"
-  | .offsetOfE _ i => "{\"k\":\"offsetOf\",\"i\":" ++ toString i ++ "}"
+  | .offsetOfE fs i =>
+      "{\"k\":\"offsetOf\",\"fields\":[" ++ tyListToJson fs ++ "],\"i\":" ++ toString i ++ "}"
   | .laneE op a b =>
       "{\"k\":\"lane\",\"op\":" ++ jsonStr (laneOpTag op) ++
       ",\"a\":" ++ rvsdgExprToJson a ++ ",\"b\":" ++ rvsdgExprToJson b ++ "}"
