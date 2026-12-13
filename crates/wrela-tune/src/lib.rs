@@ -27,6 +27,7 @@ pub mod lightcone;
 pub mod net_cert;
 pub mod oracle;
 pub mod rvsdg;
+pub mod sheaf_mera;
 pub mod speculative;
 pub mod superopt;
 

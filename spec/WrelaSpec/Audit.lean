@@ -274,3 +274,18 @@ import WrelaSpec
 #print axioms WrelaSpec.cl08_gen_anticomm
 #print axioms WrelaSpec.spinor8_interference_norm_conserved
 #print axioms WrelaSpec.phase17_anti_vacuity_witnesses
+
+-- Phase 18: Cellular Sheaf Cohomology (H^1), Discrete Morse Collapse & Holographic Octonion-Tropical MERA
+#print axioms WrelaSpec.dotF2_matVec_adjoint
+#print axioms WrelaSpec.coboundary0_adjoint
+#print axioms WrelaSpec.sheafLaplacian0_vanishes_on_h0
+#print axioms WrelaSpec.h1_obstruction_cert_sound
+#print axioms WrelaSpec.morse_collapse_preserves_consistency
+#print axioms WrelaSpec.checkDisentanglerIsometric_iff
+#print axioms WrelaSpec.checkHoloTreeIsometric_iff
+#print axioms WrelaSpec.octDot8_matVec_adjoint
+#print axioms WrelaSpec.disentangler_preserves_dot
+#print axioms WrelaSpec.mera_causal_cone_exact
+#print axioms WrelaSpec.holo_defect_skip_sound
+#print axioms WrelaSpec.mera_gauge_invariant
+#print axioms WrelaSpec.phase18_anti_vacuity_witnesses

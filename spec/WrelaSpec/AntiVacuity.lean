@@ -41,6 +41,7 @@ import WrelaSpec.LightCone
 import WrelaSpec.ExactDistill
 import WrelaSpec.VerifiedNet
 import WrelaSpec.LeechClifford
+import WrelaSpec.SheafMera
 
 namespace WrelaSpec
 
@@ -3548,5 +3549,161 @@ theorem phase17_anti_vacuity_witnesses :
       spinor8_interference_norm_conserved 3 4 ⟨2, by decide⟩ ⟨7, by decide⟩ (by decide)
         phase17SpinorA phase17SpinorB,
     by decide⟩
+
+/-! ### Phase 18 Anti-Vacuity Positive + Negative Witnesses (`SheafMera`) -/
+
+/-- 3-agent cyclic-lie sheaf `0 → 1 → 2 → 0` with identity restriction maps over `F_2^8`. -/
+def phase18Cyclic3Sheaf : CellularSheafF2 :=
+  { numVerts := 3
+    edges :=
+      [ { src := 0, dst := 1, rhoSrc := matIdF2, rhoDst := matIdF2 },
+        { src := 1, dst := 2, rhoSrc := matIdF2, rhoDst := matIdF2 },
+        { src := 2, dst := 0, rhoSrc := matIdF2, rhoDst := matIdF2 } ] }
+
+/-- 4-vertex sheaf extending `phase18Cyclic3Sheaf` with a dangling invertible tail edge `2 → 3`. -/
+def phase18Tail4Sheaf : CellularSheafF2 :=
+  { numVerts := 4
+    edges := phase18Cyclic3Sheaf.edges ++
+      [ { src := 2, dst := 3, rhoSrc := matIdF2, rhoDst := matIdF2 } ] }
+
+/-- Negative mutant: dangling tail edge `2 → 3` with singular (zero) destination restriction map. -/
+def phase18SingularTailSheaf : CellularSheafF2 :=
+  { numVerts := 4
+    edges := phase18Cyclic3Sheaf.edges ++
+      [ { src := 2, dst := 3, rhoSrc := matIdF2, rhoDst := Vector.replicate 8 0#8 } ] }
+
+def phase18MorseTailStep : MorseCollapseStep :=
+  { edgeIdx := 3, freeVert := 3, freeIsDst := true, invMap := matIdF2 }
+
+def phase18MorseBadVertStep : MorseCollapseStep :=
+  { edgeIdx := 3, freeVert := 2, freeIsDst := false, invMap := matIdF2 }
+
+/-- Non-trivial signed-permutation `W(E8)` orthogonal disentangler: cyclic shift with alternating signs. -/
+def phase18We8Disentangler : OctMat8 :=
+  fun i j =>
+    if (j.val + 1) % 8 == i.val then (if i.val % 2 == 0 then 1 else -1) else 0
+
+/-- Distinct non-trivial `W(E8)` orthogonal gauge: index reversal with block sign flip. -/
+def phase18We8Gauge : OctMat8 :=
+  fun i j =>
+    if i.val + j.val == 7 then (if i.val < 4 then 1 else -1) else 0
+
+/-- Negative mutant: non-isometric scaling matrix `2 * I_8` (`U^T U = 4 * I_8 ≠ I_8`). -/
+def phase18BadDisentangler : OctMat8 :=
+  fun i j => if i = j then 2 else 0
+
+def phase18MkHdr (mask : BitVec 32) (env : Vector Int 8) : HoloNode :=
+  { formulaId := 1#32, clockEpoch := 0#32, defectMask := mask,
+    residualPtr := 0#32, envelope := env, gaugeKey := #v[1, 0, 0, 0] }
+
+def phase18Leaf0 : HoloTree :=
+  .leaf (phase18MkHdr 0#32 #v[3, -1, 2, 0, 4, -2, 1, 5])
+    (fun i => (#v[3, -1, 2, 0, 4, -2, 1, 5] : Vector Int 8)[i])
+    (fun _ => 7)
+
+def phase18Leaf1 : HoloTree :=
+  .leaf (phase18MkHdr 1#32 #v[1, 2, -3, 4, 0, 1, -2, 3])
+    (fun i => (#v[1, 2, -3, 4, 0, 1, -2, 3] : Vector Int 8)[i])
+    (fun i => if i.val = 0 then 11 else 0)
+
+def phase18Leaf2 : HoloTree :=
+  .leaf (phase18MkHdr 0#32 #v[-2, 4, 1, -1, 3, 0, 2, -4])
+    (fun i => (#v[-2, 4, 1, -1, 3, 0, 2, -4] : Vector Int 8)[i])
+    (fun _ => 0)
+
+def phase18Leaf3 : HoloTree :=
+  .leaf (phase18MkHdr 0#32 #v[5, 0, -2, 3, -1, 2, 4, 1])
+    (fun i => (#v[5, 0, -2, 3, -1, 2, 4, 1] : Vector Int 8)[i])
+    (fun _ => 0)
+
+def phase18GoodHoloTree : HoloTree :=
+  .node (phase18MkHdr 0#32 #v[2, 1, 0, 1, 2, 1, 1, 1]) phase18We8Disentangler
+    (.node (phase18MkHdr 0#32 #v[2, 1, -1, 2, 2, -1, 0, 4]) phase18We8Disentangler phase18Leaf0 phase18Leaf1)
+    (.node (phase18MkHdr 0#32 #v[1, 2, 0, 1, 1, 1, 3, -1]) phase18We8Disentangler phase18Leaf2 phase18Leaf3)
+
+/-- Mutant `HoloTree` with ONE non-isometric off-cone disentangler (`2 * I_8`) on the right subtree. -/
+def phase18BadHoloTree : HoloTree :=
+  .node (phase18MkHdr 0#32 #v[2, 1, 0, 1, 2, 1, 1, 1]) phase18We8Disentangler
+    (.node (phase18MkHdr 0#32 #v[2, 1, -1, 2, 2, -1, 0, 4]) phase18We8Disentangler phase18Leaf0 phase18Leaf1)
+    (.node (phase18MkHdr 0#32 #v[1, 2, 0, 1, 1, 1, 3, -1]) phase18BadDisentangler phase18Leaf2 phase18Leaf3)
+
+def phase18QueryState : OctVec8 :=
+  fun i => (#v[2, -3, 1, 4, -2, 5, -1, 3] : Vector Int 8)[i]
+
+/-- **Phase 18 Anti-Vacuity Positive + Negative Witnesses (`phase18_anti_vacuity_witnesses`)**:
+    1. Positive `H^1` obstruction: 3-agent cyclic lie `[0#8, 0#8, 1#8]` is certified
+       inconsistent (`verifyH1Cert = true` ⇒ `∀ s, coboundary0 ≠ cLie`).
+    2. Negative `H^1` mutants: consistent cocycle `[1#8, 1#8, 0#8]` has an explicit global
+       section AND `verifyH1Cert` rejects the fake witness `[1#8, 1#8, 1#8]`; non-kernel
+       witness `[1#8, 0#8, 1#8]` is also rejected on the cyclic lie.
+    3. Positive + negative Discrete Morse collapse: collapsing dangling edge `2 → 3`
+       reduces `phase18Tail4Sheaf` to `phase18Cyclic3Sheaf`, while singular restriction maps
+       and non-free vertices are rejected (`applyMorseCollapseStep = none`).
+    4. Positive + negative MERA causal cone: `holoNodeHeaderBytes = 64`, `phase18GoodHoloTree`
+       passes `checkHoloTreeIsometric = true` with `evalHoloCausalCone = evalHoloFull`, whereas
+       mutating one off-cone node to `2 * I_8` yields `checkHoloTreeIsometric = false` AND
+       `evalHoloCausalCone ≠ evalHoloFull`.
+    5. Positive + negative `holoDefectSkip` (`DefectM 0`): clean path (leaf 0, `defectMask = 0`)
+       has `delta = 0#32` and `fast = exact`, while dirty path (leaf 1, `defectMask = 1`)
+       has `delta ≠ 0#32` and `fast ≠ exact`.
+    6. Positive non-trivial `W(E8)` gauge invariance: `phase18We8Gauge` changes the boundary
+       state (`G state ≠ state`) while keeping `evalHoloCausalCone` bit-identical. -/
+theorem phase18_anti_vacuity_witnesses :
+    let cLie : Cochain1 := [0#8, 0#8, 1#8]
+    let cOk  : Cochain1 := [1#8, 1#8, 0#8]
+    let certGood : H1ObstructionCert := ⟨[1#8, 1#8, 1#8]⟩
+    let certBadKer : H1ObstructionCert := ⟨[1#8, 0#8, 1#8]⟩
+    let sOk : Cochain0 := fun v => if v == 1 then 1#8 else 0#8
+    verifyH1Cert phase18Cyclic3Sheaf cLie certGood = true ∧
+    (∀ s : Cochain0, coboundary0 phase18Cyclic3Sheaf s ≠ cLie) ∧
+    coboundary0 phase18Cyclic3Sheaf sOk = cOk ∧
+    verifyH1Cert phase18Cyclic3Sheaf cOk certGood = false ∧
+    verifyH1Cert phase18Cyclic3Sheaf cLie certBadKer = false ∧
+    verifyMorseCollapseSeq phase18Tail4Sheaf [0#8, 0#8, 1#8, 0x55#8] [phase18MorseTailStep] =
+      some ({ phase18Cyclic3Sheaf with numVerts := 4 }, cLie) ∧
+    applyMorseCollapseStep phase18SingularTailSheaf [0#8, 0#8, 1#8, 0x55#8] phase18MorseTailStep = none ∧
+    applyMorseCollapseStep phase18Tail4Sheaf [0#8, 0#8, 1#8, 0x55#8] phase18MorseBadVertStep = none ∧
+    holoNodeHeaderBytes = 64 ∧
+    checkHoloTreeIsometric phase18GoodHoloTree = true ∧
+    evalHoloCausalCone phase18GoodHoloTree phase18QueryState 2 =
+      evalHoloFull phase18GoodHoloTree phase18QueryState 2 ∧
+    checkHoloTreeIsometric phase18BadHoloTree = false ∧
+    evalHoloCausalCone phase18BadHoloTree phase18QueryState 0 ≠
+      evalHoloFull phase18BadHoloTree phase18QueryState 0 ∧
+    holoDefectSkip.delta (phase18GoodHoloTree, phase18QueryState, 0) = 0#32 ∧
+    holoDefectSkip.fast (phase18GoodHoloTree, phase18QueryState, 0) =
+      holoDefectSkip.exact (phase18GoodHoloTree, phase18QueryState, 0) ∧
+    holoDefectSkip.delta (phase18GoodHoloTree, phase18QueryState, 2) ≠ 0#32 ∧
+    holoDefectSkip.fast (phase18GoodHoloTree, phase18QueryState, 2) ≠
+      holoDefectSkip.exact (phase18GoodHoloTree, phase18QueryState, 2) ∧
+    octMatVec8 phase18We8Gauge phase18QueryState ⟨0, by decide⟩ ≠ phase18QueryState ⟨0, by decide⟩ ∧
+    evalHoloCausalCone (gaugeTransformHoloTree phase18We8Gauge phase18GoodHoloTree)
+        (octMatVec8 phase18We8Gauge phase18QueryState) 3 =
+      evalHoloCausalCone phase18GoodHoloTree phase18QueryState 3 := by
+  have hcert : verifyH1Cert phase18Cyclic3Sheaf [0#8, 0#8, 1#8] ⟨[1#8, 1#8, 1#8]⟩ = true := by decide
+  have hiso : checkHoloTreeIsometric phase18GoodHoloTree = true := by decide
+  have hG1 : checkDisentanglerIsometric phase18We8Gauge = true := by decide
+  have hG2 : checkDisentanglerIsometric (octMatTranspose8 phase18We8Gauge) = true := by decide
+  have hG : gaugeOrthogonal phase18We8Gauge :=
+    ⟨(checkDisentanglerIsometric_iff _).mp hG1, (checkDisentanglerIsometric_iff _).mp hG2⟩
+  refine ⟨hcert,
+    h1_obstruction_cert_sound phase18Cyclic3Sheaf [0#8, 0#8, 1#8] ⟨[1#8, 1#8, 1#8]⟩ hcert,
+    by decide,
+    by decide,
+    by decide,
+    by decide,
+    by decide,
+    by decide,
+    rfl,
+    hiso,
+    mera_causal_cone_exact phase18GoodHoloTree ((checkHoloTreeIsometric_iff _).mp hiso) phase18QueryState 2,
+    by decide,
+    by decide,
+    by decide,
+    by decide,
+    by decide,
+    by decide,
+    by decide,
+    mera_gauge_invariant phase18We8Gauge hG phase18GoodHoloTree phase18QueryState 3⟩
 
 end WrelaSpec
