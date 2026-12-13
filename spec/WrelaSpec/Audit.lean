@@ -97,3 +97,27 @@ import WrelaSpec
 #print axioms WrelaSpec.runtimeProgOkBool_sound
 #print axioms WrelaSpec.exportNamesOkBool_sound
 #print axioms WrelaSpec.compileProdFromTrace_sound
+
+-- Phase 8: 2-adic Algebra, Magic Division, F2 SLPs, FWHT, M4R, Demanded-Bits & RNS
+#print axioms WrelaSpec.magicDiv_sound
+#print axioms WrelaSpec.magicRem_sound
+#print axioms WrelaSpec.oddInv2Adic_sound
+#print axioms WrelaSpec.hensel_quad_lift_sound
+#print axioms WrelaSpec.rivest_right_inv
+#print axioms WrelaSpec.rivest_injective_mod
+#print axioms WrelaSpec.rivest_poly_bijective
+#print axioms WrelaSpec.evalF2Slp_xor
+#print axioms WrelaSpec.f2Slp_equiv_of_basis
+#print axioms WrelaSpec.fwht_involutive
+#print axioms WrelaSpec.grayCode_diff_single_bit
+#print axioms WrelaSpec.m4r_gray_table_sound
+#print axioms WrelaSpec.absEvalExpr_sound
+#print axioms WrelaSpec.demandedMask_elim_sound
+#print axioms WrelaSpec.deadClamp_elim_sound
+#print axioms WrelaSpec.laneNarrow_i16_to_i8_satAdd_exact
+#print axioms WrelaSpec.rns_crt_roundtrip
+#print axioms WrelaSpec.rns_homomorphism_add
+#print axioms WrelaSpec.rns_homomorphism_mul
+#print axioms WrelaSpec.carrySave_step_sound
+#print axioms WrelaSpec.carrySave_fold_sound
+#print axioms WrelaSpec.phase8_anti_vacuity_witnesses

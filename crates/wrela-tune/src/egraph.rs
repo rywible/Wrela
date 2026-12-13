@@ -416,6 +416,98 @@ impl Applier<ExprLang, ExprAnalysis> for ConstFoldCastApplier {
     }
 }
 
+/// Untrusted applier for `and_mask_fold`: `((a & m1) & m2) -> (a & (m1 & m2))`.
+struct AndMaskFoldApplier {
+    ty_var: Var,
+    a_var: Var,
+    m1_var: Var,
+    m2_var: Var,
+}
+
+impl Applier<ExprLang, ExprAnalysis> for AndMaskFoldApplier {
+    fn apply_one(
+        &self,
+        egraph: &mut EGraph<ExprLang, ExprAnalysis>,
+        eclass: Id,
+        subst: &Subst,
+        searcher_ast: Option<&egg::PatternAst<ExprLang>>,
+        rule_name: Symbol,
+    ) -> Vec<Id> {
+        let Some(ty_sym) = egraph[subst[self.ty_var]].data.sym else {
+            return vec![];
+        };
+        let ty = ty_sym.as_str();
+        if !is_scalar_ty(ty) {
+            return vec![];
+        }
+        let Some(m1) = egraph[subst[self.m1_var]]
+            .data
+            .sym
+            .and_then(|s| parse_u128_dec_or_hex(s.as_str()))
+        else {
+            return vec![];
+        };
+        let Some(m2) = egraph[subst[self.m2_var]]
+            .data
+            .sym
+            .and_then(|s| parse_u128_dec_or_hex(s.as_str()))
+        else {
+            return vec![];
+        };
+        let w = scalar_width(ty);
+        let combined = mask_to_width(w, m1 & m2);
+        let rhs_str = format!("(band {ty} ?a (lit {ty} {combined}))");
+        let Ok(rhs_pat) = Pattern::<ExprLang>::from_str(&rhs_str) else {
+            return vec![];
+        };
+        let _ = self.a_var;
+        rhs_pat.apply_one(egraph, eclass, subst, searcher_ast, rule_name)
+    }
+}
+
+/// Untrusted Granlund–Montgomery magic division applier for `magic_div_const`:
+/// `(div i32 (band i32 ?x (lit i32 ?mask)) (lit i32 ?d)) -> (shr i32 (mul i32 (band i32 ?x (lit i32 ?mask)) (lit i32 m)) (lit i32 s))`.
+struct MagicDivConstApplier {
+    mask_var: Var,
+    d_var: Var,
+}
+
+impl Applier<ExprLang, ExprAnalysis> for MagicDivConstApplier {
+    fn apply_one(
+        &self,
+        egraph: &mut EGraph<ExprLang, ExprAnalysis>,
+        eclass: Id,
+        subst: &Subst,
+        searcher_ast: Option<&egg::PatternAst<ExprLang>>,
+        rule_name: Symbol,
+    ) -> Vec<Id> {
+        let Some(mask_raw) = egraph[subst[self.mask_var]]
+            .data
+            .sym
+            .and_then(|s| parse_u128_dec_or_hex(s.as_str()))
+        else {
+            return vec![];
+        };
+        let Some(d_raw) = egraph[subst[self.d_var]]
+            .data
+            .sym
+            .and_then(|s| parse_u128_dec_or_hex(s.as_str()))
+        else {
+            return vec![];
+        };
+        let mask = (mask_raw & 0xffff_ffff) as u64;
+        let d = (d_raw & 0xffff_ffff) as u64;
+        let Some((m, s)) = crate::frontier_alg::synth_magic_div_i32(mask, d) else {
+            return vec![];
+        };
+        let rhs_str = format!("(shr i32 (mul i32 (band i32 ?x (lit i32 ?mask)) (lit i32 {m})) (lit i32 {s}))");
+        let Ok(rhs_pat) = Pattern::<ExprLang>::from_str(&rhs_str) else {
+            return vec![];
+        };
+        rhs_pat.apply_one(egraph, eclass, subst, searcher_ast, rule_name)
+    }
+}
+
 /// Build the Tier 1 `egg::Rewrite` ruleset directly from Lean's exported `RuleCatalog`.
 pub fn build_tier1_rewrites(catalog: &RuleCatalog) -> Vec<Rewrite<ExprLang, ExprAnalysis>> {
     let mut rules = Vec::new();
@@ -495,6 +587,30 @@ pub fn build_tier1_rewrites(catalog: &RuleCatalog) -> Vec<Rewrite<ExprLang, Expr
                     ty_var: "?t".parse().unwrap(),
                     src_ty_var: "?s".parse().unwrap(),
                     val_var: "?a".parse().unwrap(),
+                };
+                if let Ok(rw) = Rewrite::new(entry.name.as_str(), lhs, applier) {
+                    rules.push(rw);
+                }
+            }
+            "and_mask_fold" => {
+                let lhs: Pattern<ExprLang> =
+                    "(band ?t (band ?t ?a (lit ?t ?m1)) (lit ?t ?m2))".parse().unwrap();
+                let applier = AndMaskFoldApplier {
+                    ty_var: "?t".parse().unwrap(),
+                    a_var: "?a".parse().unwrap(),
+                    m1_var: "?m1".parse().unwrap(),
+                    m2_var: "?m2".parse().unwrap(),
+                };
+                if let Ok(rw) = Rewrite::new(entry.name.as_str(), lhs, applier) {
+                    rules.push(rw);
+                }
+            }
+            "magic_div_const" => {
+                let lhs: Pattern<ExprLang> =
+                    "(div i32 (band i32 ?x (lit i32 ?mask)) (lit i32 ?d))".parse().unwrap();
+                let applier = MagicDivConstApplier {
+                    mask_var: "?mask".parse().unwrap(),
+                    d_var: "?d".parse().unwrap(),
                 };
                 if let Ok(rw) = Rewrite::new(entry.name.as_str(), lhs, applier) {
                     rules.push(rw);
@@ -859,8 +975,8 @@ impl<'a> CostFunction<ExprLang> for ExprCostFn<'a> {
                     .map(|s| s.as_str() == "v128")
                     .unwrap_or(false);
                 let op_mult = match enode {
-                    ExprLang::Mul(_) => 3,
-                    ExprLang::Div(_) | ExprLang::Rem(_) => 6,
+                    ExprLang::Mul(_) => 2,
+                    ExprLang::Div(_) | ExprLang::Rem(_) => 14,
                     _ => 1,
                 };
                 let regs = ershov_combine(ca.v128_regs, cb.v128_regs, is_v128);

@@ -26,6 +26,7 @@
 import WrelaSpec.Rvsdg
 import WrelaSpec.Contracts
 import WrelaSpec.CompileDevCore
+import WrelaSpec.FrontierAlgebra
 
 namespace WrelaSpec
 
@@ -575,12 +576,70 @@ inductive Tier1Rule where
   | swizzleId | swizzleZeroData | swizzleOutOfRange
   | dotI16Comm | dotI16ZeroR | dotI16ZeroL
   | popcnt8Zero | popcnt8XorSelf | popcnt8XorComm
-  -- Scalar, fix16 & Morton & constant folding
+  -- Scalar, fix16 & Morton & constant folding & Phase 8 algebraic rules
   | addComm | subSelf | addI32ZeroR | addI32ZeroL
   | fix16MulComm | fix16MulZeroR | fix16MulOneR
   | mortonMaskIdemp | mortonMaskDisjointAnd
+  | andMaskFold | magicDivConst
   | constFoldBinop | constFoldLane | constFoldCast
   deriving DecidableEq, Repr, Inhabited
+
+/-- Deterministic certified Granlund–Montgomery magic multiplier search for
+    non-negative masked `i32` division `(x & mask) / d → ((x & mask) * m) >> s`,
+    guaranteeing zero `i32` saturation (`mask * m < 2^31`) and exactness via
+    `checkMagicDivCert`. -/
+def synthMagicDivI32 (mask d : Nat) : Option (Nat × Nat) :=
+  if decide (1 < d) && decide (d < 2 ^ 31) && decide (mask < 2 ^ 31) then
+    let shifts : List Nat := [16, 17, 18, 19, 20, 21, 22, 23, 24]
+    shifts.findSome? (fun s =>
+      let m := (2 ^ s + d - 1) / d
+      if decide (m < 2 ^ 31) && decide (mask * m < 2 ^ 31) &&
+         checkMagicDivCert { d := d, m := m, s := s, bound := mask + 1 } then
+        some (m, s)
+      else none)
+  else none
+
+private theorem synthMagicDivI32_spec (mask d m s : Nat)
+    (h : synthMagicDivI32 mask d = some (m, s)) :
+    1 < d ∧ d < 2 ^ 31 ∧ mask < 2 ^ 31 ∧ m < 2 ^ 31 ∧ mask * m < 2 ^ 31 ∧
+    s < 32 ∧ checkMagicDivCert { d := d, m := m, s := s, bound := mask + 1 } = true := by
+  unfold synthMagicDivI32 at h
+  split at h
+  · rename_i hpre
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at hpre
+    obtain ⟨⟨hd1, hd31⟩, hmask31⟩ := hpre
+    have hmem : ∀ (l : List Nat), (∀ k ∈ l, k < 32) →
+        l.findSome? (fun s =>
+          let m := (2 ^ s + d - 1) / d
+          if decide (m < 2 ^ 31) && decide (mask * m < 2 ^ 31) &&
+             checkMagicDivCert { d := d, m := m, s := s, bound := mask + 1 } then
+            some (m, s)
+          else none) = some (m, s) →
+        m < 2 ^ 31 ∧ mask * m < 2 ^ 31 ∧ s < 32 ∧
+        checkMagicDivCert { d := d, m := m, s := s, bound := mask + 1 } = true := by
+      intro l
+      induction l with
+      | nil => intro _ hf; simp at hf
+      | cons k t ih =>
+          intro hlt hf
+          simp only [List.findSome?_cons] at hf
+          by_cases hc : (decide ((2 ^ k + d - 1) / d < 2 ^ 31) &&
+              decide (mask * ((2 ^ k + d - 1) / d) < 2 ^ 31) &&
+              checkMagicDivCert { d := d, m := (2 ^ k + d - 1) / d, s := k, bound := mask + 1 }) = true
+          · simp only [hc, ↓reduceIte, Option.some.injEq, Prod.mk.injEq] at hf
+            obtain ⟨rfl, rfl⟩ := hf
+            simp only [Bool.and_eq_true, decide_eq_true_eq] at hc
+            obtain ⟨⟨hm1, hm2⟩, hm3⟩ := hc
+            exact ⟨hm1, hm2, hlt k (by simp), hm3⟩
+          · have hcf : (decide ((2 ^ k + d - 1) / d < 2 ^ 31) &&
+                decide (mask * ((2 ^ k + d - 1) / d) < 2 ^ 31) &&
+                checkMagicDivCert { d := d, m := (2 ^ k + d - 1) / d, s := k, bound := mask + 1 }) = false :=
+              Bool.eq_false_iff.mpr hc
+            simp only [hcf, Bool.false_eq_true, ↓reduceIte] at hf
+            exact ih (fun u hu => hlt u (by simp [hu])) hf
+    have hs := hmem [16, 17, 18, 19, 20, 21, 22, 23, 24] (by intro k hk; simp at hk; omega) h
+    exact ⟨hd1, hd31, hmask31, hs.1, hs.2.1, hs.2.2.1, hs.2.2.2⟩
+  · simp at h
 
 /-- Syntactic check that an `RvsdgExpr` always evaluates to a 32-bit masked scalar. -/
 def isMaskedI32Expr : RvsdgExpr → Bool
@@ -694,6 +753,19 @@ def applyTier1 (rule : Tier1Rule) (e : RvsdgExpr) : Option RvsdgExpr :=
       if m1 == BitVec.ofNat 128 0x09249249 && m2 == BitVec.ofNat 128 0x09249249 && sh == 1 then
         some (.lit .i32 0)
       else none
+  | .andMaskFold, .binop ty .band (.binop ty2 .band a (.lit ty3 m1)) (.lit ty4 m2) =>
+      if ty == ty2 && ty == ty3 && ty == ty4 && isScalarTy ty then
+        some (.binop ty .band a (.lit ty (Val.maskToWidth ty.scalarWidth (m1 &&& m2))))
+      else none
+  | .magicDivConst, .binop .i32 .div (.binop .i32 .band x (.lit .i32 mask)) (.lit .i32 d) =>
+      let mv := (Val.maskToWidth 32 mask).toNat
+      let dv := (Val.maskToWidth 32 d).toNat
+      match synthMagicDivI32 mv dv with
+      | some (m, s) =>
+          some (.binop .i32 .shr
+            (.binop .i32 .mul (.binop .i32 .band x (.lit .i32 mask)) (.lit .i32 (BitVec.ofNat 128 m)))
+            (.lit .i32 (BitVec.ofNat 128 s)))
+      | none => none
   | .constFoldBinop, .binop ty op (.lit ty1 a) (.lit ty2 b) =>
       if ty == ty1 && ty == ty2 && isScalarTy ty then
         let va := Val.maskToWidth ty.scalarWidth a
@@ -1371,6 +1443,154 @@ theorem applyTier1_sound (rule : Tier1Rule) (e e' : RvsdgExpr)
       rw [hsh1, mortonMask_disjoint_and]
       exact ⟨0, by simp [evalRvsdgExpr, liftExpr, evalExpr, valOfTy_zero_of_isScalarTy (ty := .i32) rfl]⟩
     · simp at h
+  · -- andMaskFold
+    rename_i ty ty2 a ty3 m1 ty4 m2
+    split at h
+    · rename_i hcond; injection h with he'; subst he'
+      simp only [Bool.and_eq_true, beq_iff_eq] at hcond
+      obtain ⟨⟨⟨rfl, rfl⟩, rfl⟩, hsc⟩ := hcond
+      obtain ⟨blhs, clhs, bm2, cm2, hlhs, hm2, hv⟩ := evalBinop_inv hev
+      obtain ⟨ba, ca, bm1, cm1, ha, hm1, hvl⟩ := evalBinop_inv hlhs
+      have hbm1 := evalLit_scalar_inv hm1 hsc
+      have hbm2 := evalLit_scalar_inv hm2 hsc
+      subst hbm1; subst hbm2
+      injection hvl with hbl; subst hbl
+      rw [hv]
+      have heq_mask :
+          Val.maskToWidth ty.scalarWidth (Val.maskToWidth ty.scalarWidth (ba &&& Val.maskToWidth ty.scalarWidth m1) &&& Val.maskToWidth ty.scalarWidth m2) =
+          Val.maskToWidth ty.scalarWidth (ba &&& Val.maskToWidth ty.scalarWidth (Val.maskToWidth ty.scalarWidth (m1 &&& m2))) := by
+        apply BitVec.eq_of_getLsbD_eq; intro i hi
+        simp only [maskToWidth_getLsbD, BitVec.getLsbD_and]
+        cases decide (i < 128) <;> cases decide (i < ty.scalarWidth) <;>
+        cases ba.getLsbD i <;> cases m1.getLsbD i <;> cases m2.getLsbD i <;> rfl
+      refine ⟨ca ||| 0 ||| 0, ?_⟩
+      simp only [evalRvsdgExpr, liftExpr, evalExpr, ha, valOfTy_mask_of_isScalarTy hsc, scalarOf,
+        evalBinop, heq_mask]
+    · simp at h
+  · -- magicDivConst
+    rename_i x mask d
+    cases hsyn : synthMagicDivI32 (Val.maskToWidth 32 mask).toNat (Val.maskToWidth 32 d).toNat with
+    | none => simp [hsyn] at h
+    | some ms =>
+        obtain ⟨m, s⟩ := ms
+        simp only [hsyn, Option.some.injEq] at h
+        subst h
+        obtain ⟨hd1, hd31, hmask31, hm31, hprod31, hs32, hcert⟩ := synthMagicDivI32_spec _ _ m s hsyn
+        obtain ⟨blhs, clhs, bd, cd, hlhs, hd_ev, hv⟩ := evalBinop_inv hev
+        obtain ⟨bx, cx, bmask, cmask, hx_ev, hmask_ev, hvl⟩ := evalBinop_inv hlhs
+        have hbd := evalLit_scalar_inv hd_ev (ty := .i32) rfl
+        have hbmask := evalLit_scalar_inv hmask_ev (ty := .i32) rfl
+        simp only [Ty.scalarWidth] at hbd hbmask
+        subst hbd; subst hbmask
+        injection hvl with hbl
+        -- Prove blhs.toNat ≤ mv < 2^31 so signed i32 toIntOf / safeDiv / fixMul / shr are exact Nat ops!
+        have hblhs_le : blhs.toNat ≤ (Val.maskToWidth 32 mask).toNat := by
+          have h1 : blhs = Val.maskToWidth 32 (bx &&& Val.maskToWidth 32 mask) := hbl
+          rw [h1]
+          have h2 : (Val.maskToWidth 32 (bx &&& Val.maskToWidth 32 mask)).toNat ≤ (bx &&& Val.maskToWidth 32 mask).toNat := by
+            unfold Val.maskToWidth; rw [BitVec.toNat_ofNat]
+            have hlt : (bx &&& Val.maskToWidth 32 mask).toNat % 2 ^ 32 < 2 ^ 32 := Nat.mod_lt _ (by decide)
+            rw [Nat.mod_eq_of_lt (by omega)]; exact Nat.mod_le _ _
+          have h3 : (bx &&& Val.maskToWidth 32 mask).toNat ≤ (Val.maskToWidth 32 mask).toNat := by
+            rw [BitVec.toNat_and]; exact Nat.and_le_right
+          omega
+        have hblhs_lt31 : blhs.toNat < 2 ^ 31 := by omega
+        have htoInt_pos : ∀ (n : Nat), n < 2 ^ 31 → Val.toIntOf .i32 (BitVec.ofNat 128 n) = (n : Int) := by
+          intro n hn
+          unfold Val.toIntOf Val.toSigned Val.maskToWidth
+          simp only [Ty.scalarWidth, Ty.isSigned, BitVec.toNat_ofNat,
+            show ¬(32 = 0) by decide, ↓reduceIte]
+          have hlt128 : n < 2 ^ 128 := by omega
+          have hlt32 : n < 2 ^ 32 := by omega
+          rw [Nat.mod_eq_of_lt hlt128, Nat.mod_eq_of_lt hlt32, Nat.mod_eq_of_lt hlt128]
+          have hlt31' : n < 2 ^ (32 - 1) := by omega
+          simp [hlt31']
+        have hclamp_pos : ∀ (n : Nat), n < 2 ^ 31 →
+            BitVec.ofNat 128 (clampPack 32 true (n : Int)).toNat = BitVec.ofNat 128 n := by
+          intro n hn
+          unfold clampPack
+          apply BitVec.eq_of_toNat_eq
+          simp only [show ¬(32 = 0) by decide, ↓reduceIte, BitVec.toNat_ofNat]
+          have hmin : min (2 ^ (32 - 1) - 1 : Int) (n : Int) = (n : Int) := by omega
+          have hmax : max (-(2 ^ (32 - 1)) : Int) (n : Int) = (n : Int) := by omega
+          rw [hmin, hmax, BitVec.toNat_ofInt]
+          have hlt32 : n < 2 ^ 32 := by omega
+          have hlt128 : n < 2 ^ 128 := by omega
+          have hmodI : ((n : Int) % ((2 ^ 32 : Nat) : Int)).toNat = n := by
+            have : (n : Int) % ((2 ^ 32 : Nat) : Int) = (n : Int) := Int.emod_eq_of_lt (by omega) (by omega)
+            omega
+          rw [hmodI]
+        have hblhs_eq : blhs = BitVec.ofNat 128 blhs.toNat := by
+          apply BitVec.eq_of_toNat_eq; rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt blhs.isLt]
+        have hd_eq : Val.maskToWidth 32 d = BitVec.ofNat 128 (Val.maskToWidth 32 d).toNat := by
+          apply BitVec.eq_of_toNat_eq; rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (Val.maskToWidth 32 d).isLt]
+        have hm_mask : Val.maskToWidth 32 (BitVec.ofNat 128 m) = BitVec.ofNat 128 m := by
+          unfold Val.maskToWidth; apply BitVec.eq_of_toNat_eq
+          simp only [BitVec.toNat_ofNat]
+          rw [Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega)]
+        have hs_mask : Val.maskToWidth 32 (BitVec.ofNat 128 s) = BitVec.ofNat 128 s := by
+          unfold Val.maskToWidth; apply BitVec.eq_of_toNat_eq
+          simp only [BitVec.toNat_ofNat]
+          rw [Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega)]
+        have hblhs_i : Val.toIntOf .i32 blhs = (blhs.toNat : Int) := by
+          calc Val.toIntOf .i32 blhs = Val.toIntOf .i32 (BitVec.ofNat 128 blhs.toNat) := congrArg _ hblhs_eq
+            _ = (blhs.toNat : Int) := htoInt_pos _ hblhs_lt31
+        have hd_i : Val.toIntOf .i32 (Val.maskToWidth 32 d) = ((Val.maskToWidth 32 d).toNat : Int) := by
+          calc Val.toIntOf .i32 (Val.maskToWidth 32 d) = Val.toIntOf .i32 (BitVec.ofNat 128 (Val.maskToWidth 32 d).toNat) := congrArg _ hd_eq
+            _ = ((Val.maskToWidth 32 d).toNat : Int) := htoInt_pos _ hd31
+        -- Evaluate LHS: safeDiv .i32 blhs (maskToWidth 32 d) = BitVec.ofNat 128 (blhs.toNat / dv)
+        have hdiv_val : (evalBinop .i32 .div blhs (Val.maskToWidth 32 d)).1 =
+            BitVec.ofNat 128 (blhs.toNat / (Val.maskToWidth 32 d).toNat) := by
+          simp only [evalBinop, safeDiv, Ty.scalarWidth, Ty.isScalar, Ty.fracBits, Ty.isSigned,
+            show ¬(32 = 0) by decide, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+          rw [hblhs_i, hd_i]
+          have hd_ne : ((Val.maskToWidth 32 d).toNat : Int) ≠ 0 := by omega
+          simp only [hd_ne, ↓reduceIte, show (2 ^ 0 : Int) = 1 from rfl, Int.mul_one]
+          have hdivI : (blhs.toNat : Int) / ((Val.maskToWidth 32 d).toNat : Int) =
+              ((blhs.toNat / (Val.maskToWidth 32 d).toNat : Nat) : Int) := rfl
+          rw [hdivI]
+          have hq_lt : blhs.toNat / (Val.maskToWidth 32 d).toNat < 2 ^ 31 :=
+            Nat.lt_of_le_of_lt (Nat.div_le_self _ _) hblhs_lt31
+          exact hclamp_pos _ hq_lt
+        -- Evaluate RHS mul: fixMul .i32 blhs (ofNat m) = BitVec.ofNat 128 (blhs.toNat * m)
+        have hprod_lt31 : blhs.toNat * m < 2 ^ 31 :=
+          Nat.lt_of_le_of_lt (Nat.mul_le_mul_right m hblhs_le) hprod31
+        have hmul_val : (evalBinop .i32 .mul blhs (BitVec.ofNat 128 m)).1 =
+            BitVec.ofNat 128 (blhs.toNat * m) := by
+          simp only [evalBinop, fixMul, Ty.scalarWidth, Ty.isScalar, Ty.fracBits, Ty.isSigned,
+            show ¬(32 = 0) by decide, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+          rw [hblhs_i, htoInt_pos _ hm31]
+          have hmulI : (blhs.toNat : Int) * (m : Int) / (2 ^ 0 : Int) = ((blhs.toNat * m : Nat) : Int) := by
+            rw [show (2 ^ 0 : Int) = 1 from rfl, Int.ediv_one, ← Int.natCast_mul]
+          rw [hmulI]
+          exact hclamp_pos _ hprod_lt31
+        -- Evaluate RHS shr: shr .i32 (ofNat (blhs.toNat * m)) (ofNat s) = BitVec.ofNat 128 ((blhs.toNat * m) / 2^s)
+        have hshr_val : (evalBinop .i32 .shr (BitVec.ofNat 128 (blhs.toNat * m)) (BitVec.ofNat 128 s)).1 =
+            BitVec.ofNat 128 ((blhs.toNat * m) / 2 ^ s) := by
+          simp only [evalBinop, Ty.scalarWidth, Ty.isSigned, ↓reduceIte, BitVec.toNat_ofNat]
+          rw [htoInt_pos _ hprod_lt31]
+          have hs_lt128 : s < 2 ^ 128 := Nat.lt_trans hs32 (by decide)
+          have hs_mod : s % 2 ^ 128 % max 32 1 = s := by
+            rw [Nat.mod_eq_of_lt hs_lt128, show max 32 1 = 32 by decide, Nat.mod_eq_of_lt hs32]
+          rw [hs_mod]
+          have hshiftI : ((blhs.toNat * m : Nat) : Int) >>> s = (((blhs.toNat * m) / 2 ^ s : Nat) : Int) := by
+            change Int.ofNat (blhs.toNat * m) >>> s = Int.ofNat ((blhs.toNat * m) / 2 ^ s)
+            simp [Int.shiftRight_eq_div_pow, Int.natCast_ediv]
+          rw [hshiftI]
+          have hq_lt : (blhs.toNat * m) / 2 ^ s < 2 ^ 31 :=
+            Nat.lt_of_le_of_lt (Nat.div_le_self _ _) hprod_lt31
+          exact hclamp_pos _ hq_lt
+        -- Connect via our Phase 8 theorem `magicDiv_sound`!
+        let mcert : MagicDivCert := { d := (Val.maskToWidth 32 d).toNat, m := m, s := s, bound := (Val.maskToWidth 32 mask).toNat + 1 }
+        have hmagic := magicDiv_sound mcert hcert blhs.toNat (Nat.lt_succ_of_le hblhs_le)
+        rw [hv, hdiv_val, ← hmagic]
+        refine ⟨((clhs ||| 0 ||| (evalBinop .i32 .mul blhs (BitVec.ofNat 128 m)).2) ||| 0 ||| 0), ?_⟩
+        simp only [evalRvsdgExpr, liftExpr, evalExpr] at hlhs ⊢
+        rw [hlhs]
+        simp only [valOfTy_mask_of_isScalarTy (ty := .i32) rfl, Ty.scalarWidth, hm_mask, hs_mask,
+          scalarOf, Option.some.injEq, Prod.mk.injEq]
+        rw [hmul_val, hshr_val]
+        exact ⟨rfl, rfl⟩
   · -- constFoldBinop
     rename_i ty op ty1 va ty2 vb
     split at h

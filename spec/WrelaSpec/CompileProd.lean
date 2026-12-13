@@ -676,6 +676,8 @@ def tier1RuleCatalog : List (String × Tier1Rule × String × String) :=
     ("fix16_mul_one_r", .fix16MulOneR, "(mul fix16 (band fix16 ?a ?b) (lit fix16 256))", "(band fix16 ?a ?b)"),
     ("morton_mask_idemp", .mortonMaskIdemp, "(band i32 (band i32 ?a (lit i32 ?m)) (lit i32 ?m))", "(band i32 ?a (lit i32 ?m))"),
     ("morton_mask_disjoint_and", .mortonMaskDisjointAnd, "(band i32 (shl i32 (band i32 ?a (lit i32 0x09249249)) (lit i32 1)) (band i32 ?b (lit i32 0x09249249)))", "(lit i32 0)"),
+    ("and_mask_fold", .andMaskFold, "(band ?t (band ?t ?a (lit ?t ?m1)) (lit ?t ?m2))", "(band ?t ?a (lit ?t (band ?m1 ?m2)))"),
+    ("magic_div_const", .magicDivConst, "(div i32 (band i32 ?x (lit i32 ?mask)) (lit i32 ?d))", "(shr i32 (mul i32 (band i32 ?x (lit i32 ?mask)) (lit i32 ?m)) (lit i32 ?s))"),
     ("const_fold_binop", .constFoldBinop, "(binop ?t ?op (lit ?t ?a) (lit ?t ?b))", "(lit ?t (eval ?t ?op ?a ?b))"),
     ("const_fold_lane", .constFoldLane, "(lane ?op (lit v128 ?a) (lit v128 ?b))", "(lit v128 (evalLane ?op ?a ?b))"),
     ("const_fold_cast", .constFoldCast, "(cast ?t (lit ?s ?a))", "(lit ?t (castVal ?t ?s ?a))") ]
@@ -789,21 +791,26 @@ def parseRewriteTrace (s : String) : Option RewriteTrace :=
 def tier1RuleGuard : Tier1Rule → String
   | .xorSelf | .andZeroR | .andZeroL | .laneShl8Zero | .laneShr8Zero
   | .laneShl16Zero | .laneShr16Zero | .laneShrS8Zero | .laneShrS16Zero
-  | .subSelf | .fix16MulZeroR => "isScalarTy ?t"
+  | .subSelf | .fix16MulZeroR | .andMaskFold => "isScalarTy ?t"
+  | .addI32ZeroR | .addI32ZeroL => "isMaskedI32Expr"
   | .xorAssocR | .xorAssocL => "ty == ty2"
+  | .magicDivConst => "synthMagicDivI32 ?mask ?d = some (?m, ?s)"
   | .constFoldBinop => "ty == ty1 && ty == ty2 && isScalarTy ty && Val.maskToWidth ty.scalarWidth r == r"
   | .constFoldLane => "v128 constant operands"
+  | .constFoldCast => "isScalarTy ?t && isScalarTy ?s"
   | _ => "none"
 
 /-- Side-condition metadata for each Tier 2 rule (exact match to `applyTier2`). -/
 def tier2RuleGuard : Tier2Rule → String
   | .gammaConstTrue => "isScalarTy ?t && maskToWidth ?nz != 0"
   | .gammaConstFalse | .thetaConstFalse => "isScalarTy ?t && maskToWidth 0 == 0"
+  | .catchBreakNoBreak => "!containsOuterBreak ?b"
+  | .unrolledFlagElim => "elimUnrolledFlag ?flag ?v ?rest != ?rest"
   | .switchConstFold => "isScalarTy ?t"
   | .commuteIndepAssignStore | .commuteIndepStoreAssign | .commuteIndepStores => "regionsIndependent"
   | _ => "none"
 
-/-- Export the complete certified Tier 1 (54) and Tier 2 (17) rule catalog with
+/-- Export the complete certified Tier 1 and Tier 2 rule catalog with
     exact side-condition guards as deterministic JSON for `crates/wrela-tune`. -/
 def exportRewriteCatalogJson : String :=
   let mkEntry (tier : Nat) (name lhs rhs guard : String) : String :=
