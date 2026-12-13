@@ -35,5 +35,6 @@ import WrelaSpec.DefectCore
 import WrelaSpec.LightCone
 import WrelaSpec.ExactDistill
 import WrelaSpec.VerifiedNet
+import WrelaSpec.LeechClifford
 import WrelaSpec.AntiVacuity
 import WrelaSpec.Cli
