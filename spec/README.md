@@ -22,7 +22,8 @@ Build: `cd spec && lake build`
 | `WrelaSpec/WasmAudit.lean`, `WrelaSpec/Validate.lean` | Audited-Wasm decoder/semantics; kernel-checked translation validation of four kernels |
 | `WrelaSpec/WasmEncode.lean` | Binary `.wasm` wire encoder (`encodeWasm`), determinism audit (`passesBinaryAudit`), structural validity (`wellFormedAudit`), and `decode_encode_audit` round-trip proof |
 | `WrelaSpec/CompileDevCore.lean`, `CompileDevArith.lean`, `CompileDev.lean`, `CompileDevSteps.lean`, `CompileDevSound.lean` | Universal certified baseline `Dev` compiler (`CoreProg → AuditModule → ByteArray`), `compileDev_total`, and forward-simulation proofs (`compileDev_sound_mem`, `compileDev_sound`, `compileDev_sound_step_mem`, `compileDev_sound_step`) |
-| `WrelaSpec/AntiVacuity.lean` | Phase 2 anti-vacuity proof suite & raw-byte end-to-end compilation theorems (`compile_end_to_end`, totality/wire-format, fuel-independent determinism, all-feature inhabitation + surface-lock rejection, discrimination witnesses, raw-byte non-interference, and zero-hypothesis live Wasm execution witnesses) |
+| `WrelaSpec/AntiVacuity.lean` | Phase 2 anti-vacuity proof suite & raw-byte end-to-end compilation theorems (`compile_end_to_end`, `compileSourceToWasm_valid_wire`, 9-program corpus totality/wire-format, fuel-independent determinism, Core feature inhabitation + surface-lock rejection, Wasm discrimination witnesses, raw-byte non-interference, and zero-hypothesis live Wasm execution witnesses) |
+| `WrelaSpec/Audit.lean` | Phase 2 axiom audit module (`#print axioms` across all top-level theorems in `AntiVacuity`, `WasmEncode`, `CompileDev*`, `Theorems`, `Render`, `Gen`; checked by `spec/check-axioms.sh`) |
 | `WrelaSpec/Cli.lean` | `wrela-oracle` native executable (`gen`/`eval`/`parse-check`/`verify`/`worker`), hex codec with roundtrip proof |
 
 Foundational Phases 1–8 and Certified Compiler Phases 1–2 are present.
@@ -389,31 +390,35 @@ Phase 6 notes:
     `compileDev_sound_mem` on `helper` with non-zero `input` memory
     (`runtimeWitnessMem`) to prove concrete return-value agreement.
 
-## Certified Dev compiler plan, Phase 2 (`AntiVacuity.lean`)
+## Certified Dev compiler plan, Phase 2 (`AntiVacuity.lean` + `Audit.lean` + `check-axioms.sh`)
 
 - `compileSourceToWasm : ByteArray → Option ByteArray`: full
   end-to-end raw-source certified `Dev` pipeline (`lex → parse →
   desugar → elaborateComptime → checkProg + progSize ≤ 1000 +
-  ExportNamesOk → compileDevBytes`).
+  ExportNamesOk → compileDevBytes`), with universal wire-format
+  soundness proved by `compileSourceToWasm_valid_wire`.
 - `compile_end_to_end`: end-to-end soundness theorem stated directly
   over raw source `ByteArray` inputs and raw linear-memory
   `ByteArray` outputs (`wasmStateBytes`, `wasmOutputBytes`,
   `stateHashBytes`), without custom equivalence predicates.
-- `av_totality_and_wire_format`: zero-hypothesis proof that all 9
-  concrete `.Wrela` feature programs compile end-to-end from raw
-  source bytes to `passesBinaryAudit` + `wellFormedAudit` Wasm
-  modules.
-- `av_termination_and_determinism`: fuel-independent determinism
-  (`evalStmt_fuel_mono` + `eval_deterministic`) plus finite-fuel
-  non-trapping Wasm execution agreement.
+- `av_totality_and_wire_format`: zero-hypothesis 9-program corpus
+  witness proving all 9 concrete `.Wrela` feature snippets compile
+  end-to-end from raw source bytes to `passesBinaryAudit` +
+  `wellFormedAudit` Wasm modules.
+- `av_termination_and_determinism`: for any pair of successful
+  `evalStep` runs at arbitrary fuels `fuel1, fuel2`, proves exact
+  Core agreement (`m1 = m2`, `c1 = c2`, `v1 = v2`,
+  `stateHash m1 = stateHash m2`) plus finite-fuel non-trapping Wasm
+  execution agreement.
 - `av_inhabitation_all_features` & `av_surface_lock_rejects_hints`:
-  zero-hypothesis inhabitation witnesses for `v128` saturation
-  (`sadd8`/`splat8`/`extract8`), `fix16` Q8.8 multiply, `@morton`,
-  `@comptime`, `bake_lut4`, `match`, `while`, and `scratch`
-  isolation, plus parse-time rejection (`compileSourceToWasm = none`)
-  of all 5 banned manual tuning hints (`@unroll`, `@slice`,
-  `@bitslice`, `@incremental`, `@fuse_ticks`).
-- `av_discrimination_witnesses`: zero-hypothesis Wasm execution
+  zero-hypothesis Core-evaluation inhabitation witnesses for `v128`
+  saturation (`sadd8`/`splat8`/`extract8`), `fix16` Q8.8 multiply,
+  `@morton` attribute acceptance, `@comptime`, `bake_lut4`, `match`,
+  `while`, and Core `scratch` isolation (`witness_scratch_isolation`),
+  plus parse-time rejection (`compileSourceToWasm = none`) of all 5
+  banned manual tuning hints (`@unroll`, `@slice`, `@bitslice`,
+  `@incremental`, `@fuse_ticks`).
+- `av_discrimination_witnesses`: zero-hypothesis compiled-Wasm
   witness proving distinct raw inputs (`1` vs `2`) yield distinct
   return values (`14` vs `15`), distinct `wasmOutputBytes`, and
   distinct FNV-1a-64 `stateHashBytes` (using symbolic invertibility
@@ -422,10 +427,13 @@ Phase 6 notes:
   universal raw-byte non-interference proving `table`/`input`
   immutability for all functions and `state`/`stateHashBytes`
   preservation for all `@pure`/`@observe`/`@evalFn` functions in
-  compiled Wasm linear memory, plus zero-hypothesis concrete
-  witnesses for both `scratch_step` and `@observe fn obs_out()`.
+  compiled Wasm linear memory, plus a zero-hypothesis Wasm witness
+  for `@observe fn obs_out()`.
 - `av_end_to_end_live_witness`: zero-hypothesis end-to-end witness
   compiling raw `.Wrela` source `srcLiveStep` and executing it in
   Wasm on `input[0] = 29` to produce return value `42`, non-zero
   `state[0] = output[0] = 42`, and a `stateHashBytes` strictly
   distinct from the zero-state hash.
+- `WrelaSpec/Audit.lean` & `spec/check-axioms.sh`: CI axiom gate
+  verifying zero forbidden TCB constructs and that all 35 top-level
+  theorems depend solely on `{propext, Quot.sound, Classical.choice}`.

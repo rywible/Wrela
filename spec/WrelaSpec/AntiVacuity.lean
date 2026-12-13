@@ -1,29 +1,33 @@
 /-
-  WrelaSpec.AntiVacuity — Phase 2 anti-vacuity suite and raw-byte
+  WrelaSpec.AntiVacuity — Phase 2 anti-vacuity proof suite and raw-byte
   end-to-end compilation theorems.
 
-  Seals every logical escape hatch in the certified baseline (`Dev`)
-  compiler before adding untrusted optimizations or Rust runtime code:
-  1. `compile_end_to_end`: end-to-end theorem directly over raw source
+  Concrete anti-vacuity coverage over the certified baseline (`Dev`) compiler:
+  1. `compile_end_to_end`: end-to-end soundness theorem directly over raw source
      `ByteArray` inputs and raw linear-memory `ByteArray` outputs
      (`state`, `output`, `stateHashBytes`) without custom equivalence
      predicates.
-  2. `av_totality_and_wire_format`: zero-hypothesis totality + wire-format
-     witness from raw `.Wrela` source bytes to audited `.wasm` bytes.
-  3. `av_termination_and_determinism`: fuel-independent determinism +
-     finite-fuel non-trapping termination across source and Wasm semantics.
-  4. `av_inhabitation_all_features`: constructive zero-hypothesis
-     inhabitation witnesses for concrete `.Wrela` source snippets covering
-     `v128` saturation, `fix16` multiply, `@morton`, `@comptime`,
-     `@bake_lut4`, `match`, `while`, `scratch` isolation, plus
-     surface-syntax lock rejection of banned hints (`@unroll`, `@slice`,
-     `@bitslice`, `@incremental`, `@fuse_ticks`).
-  5. `av_discrimination_witnesses`: concrete witnesses proving distinct
-     inputs yield distinct raw output bytes and distinct `stateHash` values
-     in `CoreAST` evaluation (and in compiled Wasm via `compile_end_to_end`).
-  6. `av_noninterference_raw`: raw-`ByteArray` non-interference for
-     `table`/`input` immutability, `@pure`/`@observe`/`@evalFn` state
-     preservation, and `scratch` isolation.
+  2. `compileSourceToWasm_valid_wire` & `av_totality_and_wire_format`:
+     universal wire-format soundness for `compileSourceToWasm` plus a
+     zero-hypothesis 9-program corpus witness compiling raw `.Wrela` source
+     bytes to audited, structurally valid `.wasm` bytes.
+  3. `av_termination_and_determinism`: fuel-independent determinism for any
+     pair of successful `evalStep` runs (including `c1 = c2`) plus finite-fuel
+     non-trapping Wasm execution agreement.
+  4. `av_inhabitation_all_features` & `av_surface_lock_rejects_hints`:
+     zero-hypothesis Core-evaluation inhabitation witnesses for concrete
+     `.Wrela` source snippets covering `v128` saturation, `fix16` Q8.8
+     multiply, `@morton` attribute acceptance, `@comptime`, `bake_lut4`,
+     `match`, `while`, and Core `scratch` isolation, plus parse-time rejection
+     of banned hints (`@unroll`, `@slice`, `@bitslice`, `@incremental`,
+     `@fuse_ticks`).
+  5. `av_discrimination_witnesses`: zero-hypothesis compiled-Wasm witness
+     proving distinct raw inputs yield distinct return values, distinct raw
+     `wasmOutputBytes`, and distinct `stateHashBytes`.
+  6. `av_noninterference_raw` & `av_noninterference_observe_witness`:
+     universal raw-`ByteArray` non-interference in compiled Wasm linear memory
+     for `table`/`input` immutability and `@pure`/`@observe`/`@evalFn` state
+     preservation, plus a zero-hypothesis Wasm witness for `@observe fn obs_out()`.
   7. `av_end_to_end_live_witness`: zero-hypothesis end-to-end witness
      connecting raw `.Wrela` source bytes through `compile_end_to_end`
      to non-zero compiled Wasm output, linear-memory bytes, and `stateHash`.
@@ -1805,8 +1809,41 @@ private theorem compile_of_pipeline_ok (src : ByteArray) (p : CoreProg) (tb : By
     simp only [Option.bind_some, p', hchk', decide_eq_true hsz', hnd, hnm, Bool.and_true, ↓reduceIte]
   exact ⟨compileDevBytes p', compileDev p', hcomp, hpa, hdec, hwf⟩
 
+/-- Universal wire-format soundness for `compileSourceToWasm`: whenever
+    `compileSourceToWasm src` succeeds with `some wasmBytes`, the emitted
+    binary passes `passesBinaryAudit` and decodes via `decodeAuditWasm` to a
+    `wellFormedAudit` module. -/
+theorem compileSourceToWasm_valid_wire (src wasmBytes : ByteArray)
+    (h : compileSourceToWasm src = some wasmBytes) :
+    ∃ mod,
+      passesBinaryAudit wasmBytes = true ∧
+      decodeAuditWasm wasmBytes = some mod ∧
+      wellFormedAudit mod = true := by
+  unfold compileSourceToWasm at h
+  cases hp : oraclePipeline src with
+  | none => simp [hp] at h
+  | some pair =>
+      obtain ⟨prog, tableBytes⟩ := pair
+      simp only [hp, Option.bind_some] at h
+      let prog' : CoreProg := { prog with tableBytes := tableBytes }
+      split at h
+      · rename_i hcond
+        simp only [Option.some.injEq] at h
+        subst h
+        simp only [Bool.and_eq_true, decide_eq_true_eq] at hcond
+        have hsz : progSize prog' ≤ 1000 := hcond.1.1.2
+        have hnd : (prog'.fns.map (fun f => sanitizeExportName f.name)).Nodup :=
+          (listNoDup_iff_nodup _).mp hcond.1.2
+        have hnm : ∀ f ∈ prog'.fns, sanitizeExportName f.name ≠ "memory" := fun f hf => by
+          have h1 := List.all_eq_true.mp hcond.2 f hf
+          simp only [Bool.not_eq_true', beq_eq_false_iff_ne] at h1
+          exact h1
+        obtain ⟨hwf, hdec, hpa⟩ := compileDev_total prog' hsz ⟨hnd, hnm⟩
+        exact ⟨compileDev prog', hpa, hdec, hwf⟩
+      · simp at h
+
 /-- **Anti-Vacuity Theorem 2 (`av_totality_and_wire_format`)**:
-    Zero-hypothesis totality + wire-format certificate:
+    Zero-hypothesis 9-program corpus totality + wire-format certificate:
     all 9 concrete `.Wrela` feature programs compile end-to-end from raw source
     `ByteArray`s to audited, structurally valid `.wasm` binaries that decode via
     `decodeAuditWasm` to `wellFormedAudit` modules. -/
@@ -1832,9 +1869,10 @@ theorem av_totality_and_wire_format :
   · exact compile_of_pipeline_ok _ _ _ parse_srcLiveStep (by decide) (by decide) (by decide) (by decide)
 
 /-- **Anti-Vacuity Theorem 3 (`av_termination_and_determinism`)**:
-    Any `RuntimeProgOk` program is fuel-independently deterministic (`m1 = m2`,
-    `v1 = v2`, `stateHash m1 = stateHash m2`) AND compiles to a Wasm module
-    whose execution on `wasmMemOf mem` terminates within finite `wfuel`
+    For any `RuntimeProgOk` program and any pair of successful `evalStep` runs
+    at arbitrary fuels `fuel1, fuel2`, the Core runs agree identically
+    (`m1 = m2`, `c1 = c2`, `v1 = v2`, `stateHash m1 = stateHash m2`), AND the
+    compiled Wasm module terminates on `wasmMemOf mem` within finite `wfuel`
     without trapping and matches both the return value and linear memory. -/
 theorem av_termination_and_determinism (prog : CoreProg) (name : String)
     (mem : Mem) (fuel1 fuel2 : Nat)
@@ -1842,7 +1880,7 @@ theorem av_termination_and_determinism (prog : CoreProg) (name : String)
     (hok : RuntimeProgOk prog) (hwf : mem.WF)
     (h1 : evalStep prog name mem fuel1 = some (m1, c1, v1))
     (h2 : evalStep prog name mem fuel2 = some (m2, c2, v2)) :
-    m1 = m2 ∧ v1 = v2 ∧ stateHash m1 = stateHash m2 ∧
+    m1 = m2 ∧ c1 = c2 ∧ v1 = v2 ∧ stateHash m1 = stateHash m2 ∧
     ∃ (mod : AuditModule) (f : CoreFn) (wfuel : Nat),
       lookupFn prog name = some f ∧
       decodeAuditWasm (compileDevBytes prog) = some mod ∧
@@ -1870,12 +1908,16 @@ theorem av_termination_and_determinism (prog : CoreProg) (name : String)
   obtain ⟨rfl, rfl, rfl⟩ := heq
   obtain ⟨mod, f, wfuel, hlu, _, hdec, hcall, _, _⟩ :=
     compileDev_sound_step_mem prog name mem fuel1 m1 c1 v1 hok hwf h1
-  exact ⟨rfl, rfl, rfl, mod, f, wfuel, hlu, hdec, hcall⟩
+  exact ⟨rfl, rfl, rfl, rfl, mod, f, wfuel, hlu, hdec, hcall⟩
 
 /-- **Anti-Vacuity Theorem 4a (`av_inhabitation_all_features`)**:
-    Zero-hypothesis constructive inhabitation witnesses across all core `.Wrela`
-    features (`v128` saturation, `fix16` multiply, `@morton`, `@comptime`,
-    `@bake_lut4`, `match`, `while`, and `scratch` isolation). -/
+    Zero-hypothesis constructive Core-evaluation inhabitation witnesses across
+    `.Wrela` features: `v128` saturation, `fix16` Q8.8 multiply, `@morton`
+    attribute acceptance, `@comptime`, `bake_lut4`, `match`, `while`, and
+    Core `scratch` isolation. (Each snippet is also wire-format compiled in
+    `av_totality_and_wire_format`; formal `evalWasmCallMem` execution witnesses
+    are proved in `av_discrimination_witnesses`, `av_noninterference_observe_witness`,
+    and `av_end_to_end_live_witness`.) -/
 theorem av_inhabitation_all_features :
     ((oraclePipeline srcV128Sat).bind (fun (p, _) =>
         evalPure p "sat8_demo" [.scalar 100, .scalar 100] avEmptyMem 20) = some (.scalar 127)) ∧
@@ -2338,15 +2380,15 @@ theorem av_discrimination_witnesses :
   exact ⟨wb1, mod1, wf1, wf2, wm1, wm2, hcomp1, hdec1, hcall1, hcall2, hne_out, hne_hash⟩
 
 /-- **Anti-Vacuity Theorem 6 (`av_noninterference_raw`)**:
-    Raw-`ByteArray` non-interference across both Core semantics and compiled
-    Wasm linear memory:
+    Raw-`ByteArray` non-interference in compiled Wasm linear memory:
     1. Any `RuntimeProgOk` function of ANY kind leaves `table` and `input`
        raw bytes completely unchanged in compiled Wasm linear memory.
     2. Any `@pure`, `@observe`, or `@evalFn` function (`canWrite f.kind .state = false`)
        leaves raw `state` bytes and `stateHashBytes` completely unchanged in
        compiled Wasm linear memory.
-    3. Concrete zero-hypothesis witness: `scratch_step` writes `scratch[0] = 99`
-       while leaving `state` and `stateHash` invariant for every well-formed `mem`. -/
+    (See `av_noninterference_observe_witness` for a zero-hypothesis Wasm witness
+    on `@observe fn obs_out()`, and `witness_scratch_isolation` in
+    `av_inhabitation_all_features` for a Core-semantics scratch-isolation witness.) -/
 theorem av_noninterference_raw (prog : CoreProg) (name : String)
     (stateBs inputBs tableBs : ByteArray) (fuel : Nat)
     (m2 : Mem) (cov : CovMask) (v : Val)

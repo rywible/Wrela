@@ -1,0 +1,55 @@
+/-
+  WrelaSpec.Audit — Phase 2 axiom audit gate.
+
+  Prints the exact Lean kernel axiom footprint of every top-level theorem
+  across `AntiVacuity`, `WasmEncode`, `CompileDev`, `CompileDevSound`,
+  `Theorems`, `Render`, and `Gen`. Used by `spec/check-axioms.sh` to enforce
+  that every theorem depends solely on Lean core axioms
+  (`propext`, `Quot.sound`, `Classical.choice`).
+-/
+import WrelaSpec
+
+-- Phase 2: AntiVacuity
+#print axioms WrelaSpec.compile_end_to_end
+#print axioms WrelaSpec.compileSourceToWasm_valid_wire
+#print axioms WrelaSpec.av_totality_and_wire_format
+#print axioms WrelaSpec.av_termination_and_determinism
+#print axioms WrelaSpec.av_inhabitation_all_features
+#print axioms WrelaSpec.av_surface_lock_rejects_hints
+#print axioms WrelaSpec.av_discrimination_witnesses
+#print axioms WrelaSpec.av_noninterference_raw
+#print axioms WrelaSpec.av_noninterference_observe_witness
+#print axioms WrelaSpec.av_end_to_end_live_witness
+#print axioms WrelaSpec.stateHashBytes_head_ne
+
+-- Phase 1: WasmEncode + CompileDev*
+#print axioms WrelaSpec.decode_encode_audit
+#print axioms WrelaSpec.compileDev_total
+#print axioms WrelaSpec.compileDev_sound_mem
+#print axioms WrelaSpec.compileDev_sound
+#print axioms WrelaSpec.compileDev_sound_step_mem
+#print axioms WrelaSpec.compileDev_sound_step
+#print axioms WrelaSpec.runtimeProgOk_witness
+
+-- Foundational Theorems
+#print axioms WrelaSpec.eval_preservation
+#print axioms WrelaSpec.eval_deterministic
+#print axioms WrelaSpec.scratch_noninterference
+#print axioms WrelaSpec.evalStep_preserves
+#print axioms WrelaSpec.evalStep_bounds_preservation
+
+-- Hostile Render round-trip
+#print axioms WrelaSpec.lex_parse_desugar_render
+#print axioms WrelaSpec.lex_render
+#print axioms WrelaSpec.lex_parse_desugar_render_string
+#print axioms WrelaSpec.fnRoundTripOk_example
+#print axioms WrelaSpec.fnRoundTripOk_fnWitness2
+
+-- Verified Generator
+#print axioms WrelaSpec.genRenderable_sound
+#print axioms WrelaSpec.genRenderable_complete
+#print axioms WrelaSpec.gen_covMask_activation_surf
+#print axioms WrelaSpec.edgePool_contains_boundaries
+#print axioms WrelaSpec.hamming_codewords_min_dist
+#print axioms WrelaSpec.mutateByte_rejects_of_parse_none
+#print axioms WrelaSpec.mutateByte_rejects_of_desugar_none
