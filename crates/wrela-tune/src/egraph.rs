@@ -13,7 +13,11 @@
 //! Every candidate's `RewriteTrace` is derived directly from `egg`'s
 //! `FlatExplanation` proof steps and verified by Lean `CompileProd.lean`.
 
-use crate::cost::{analyze_expr_metrics, diverse_cost_profiles, ershov_combine, AnalyticalMetrics, CostProfile};
+use crate::bench::CpuTarget;
+use crate::cost::{
+    analyze_expr_metrics, diverse_cost_profiles_for_target, ershov_combine, AnalyticalMetrics,
+    CostProfile,
+};
 use crate::rvsdg::{
     expr_footprint, is_scalar_ty, mask_to_width, render_trace, scalar_width, Footprint,
     LeanRewriteStep, RuleCatalog, RvsdgExprJson, RvsdgProgJson, RvsdgRegionJson, SliceRefJson,
@@ -26,7 +30,6 @@ use egg::{
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::str::FromStr;
-use std::time::Duration;
 
 /// Identity swizzle vector (`bytes [0, 1, ..., 15]` little-endian), matching
 /// `idSwizzleVec` in `spec/WrelaSpec/RewriteRules.lean`.
@@ -424,17 +427,19 @@ pub fn build_tier1_rewrites(catalog: &RuleCatalog) -> Vec<Rewrite<ExprLang, Expr
 }
 
 /// Convert an `RvsdgExprJson` losslessly into an `egg::RecExpr<ExprLang>`.
-pub fn expr_json_to_recexpr(e: &RvsdgExprJson) -> RecExpr<ExprLang> {
+/// Returns `None` if an unrecognized `binop` or `unop` tag is encountered
+/// (never silently maps unknown operators).
+pub fn expr_json_to_recexpr(e: &RvsdgExprJson) -> Option<RecExpr<ExprLang>> {
     let mut rec = RecExpr::default();
-    push_expr_json(e, &mut rec);
-    rec
+    push_expr_json(e, &mut rec)?;
+    Some(rec)
 }
 
 fn push_sym(rec: &mut RecExpr<ExprLang>, s: &str) -> Id {
     rec.add(ExprLang::Symbol(Symbol::from(s)))
 }
 
-fn push_expr_json(e: &RvsdgExprJson, rec: &mut RecExpr<ExprLang>) -> Id {
+fn push_expr_json(e: &RvsdgExprJson, rec: &mut RecExpr<ExprLang>) -> Option<Id> {
     match e {
         RvsdgExprJson::Lit { ty, v } => {
             let t = push_sym(rec, ty);
@@ -442,16 +447,16 @@ fn push_expr_json(e: &RvsdgExprJson, rec: &mut RecExpr<ExprLang>) -> Id {
                 .map(|n| n.to_string())
                 .unwrap_or_else(|| v.clone());
             let val = push_sym(rec, &canonical_v);
-            rec.add(ExprLang::Lit([t, val]))
+            Some(rec.add(ExprLang::Lit([t, val])))
         }
         RvsdgExprJson::Var { n } => {
             let s = push_sym(rec, n);
-            rec.add(ExprLang::Var(s))
+            Some(rec.add(ExprLang::Var(s)))
         }
         RvsdgExprJson::Binop { ty, op, a, b } => {
             let t = push_sym(rec, ty);
-            let ia = push_expr_json(a, rec);
-            let ib = push_expr_json(b, rec);
+            let ia = push_expr_json(a, rec)?;
+            let ib = push_expr_json(b, rec)?;
             let node = match op.as_str() {
                 "bxor" => ExprLang::Bxor([t, ia, ib]),
                 "band" => ExprLang::Band([t, ia, ib]),
@@ -468,33 +473,35 @@ fn push_expr_json(e: &RvsdgExprJson, rec: &mut RecExpr<ExprLang>) -> Id {
                 "lt" => ExprLang::Lt([t, ia, ib]),
                 "gt" => ExprLang::Gt([t, ia, ib]),
                 "le" => ExprLang::Le([t, ia, ib]),
-                _ => ExprLang::Ge([t, ia, ib]),
+                "ge" => ExprLang::Ge([t, ia, ib]),
+                _ => return None,
             };
-            rec.add(node)
+            Some(rec.add(node))
         }
         RvsdgExprJson::Unop { ty, op, a } => {
             let t = push_sym(rec, ty);
-            let ia = push_expr_json(a, rec);
+            let ia = push_expr_json(a, rec)?;
             let node = match op.as_str() {
                 "bnot" => ExprLang::Bnot([t, ia]),
                 "neg" => ExprLang::Neg([t, ia]),
-                _ => ExprLang::Lnot([t, ia]),
+                "lnot" => ExprLang::Lnot([t, ia]),
+                _ => return None,
             };
-            rec.add(node)
+            Some(rec.add(node))
         }
         RvsdgExprJson::Load { seg, ty, idx } => {
             let s = push_sym(rec, seg);
             let t = push_sym(rec, ty);
-            let ii = push_expr_json(idx, rec);
-            rec.add(ExprLang::Load([s, t, ii]))
+            let ii = push_expr_json(idx, rec)?;
+            Some(rec.add(ExprLang::Load([s, t, ii])))
         }
         RvsdgExprJson::SizeOf { ty } => {
             let t = push_sym(rec, ty);
-            rec.add(ExprLang::SizeOf(t))
+            Some(rec.add(ExprLang::SizeOf(t)))
         }
         RvsdgExprJson::AlignOf { ty } => {
             let t = push_sym(rec, ty);
-            rec.add(ExprLang::AlignOf(t))
+            Some(rec.add(ExprLang::AlignOf(t)))
         }
         RvsdgExprJson::OffsetOf { fields, i } => {
             let mut ids = Vec::with_capacity(fields.len() + 1);
@@ -502,32 +509,32 @@ fn push_expr_json(e: &RvsdgExprJson, rec: &mut RecExpr<ExprLang>) -> Id {
             for f in fields {
                 ids.push(push_sym(rec, f));
             }
-            rec.add(ExprLang::OffsetOf(ids.into_boxed_slice()))
+            Some(rec.add(ExprLang::OffsetOf(ids.into_boxed_slice())))
         }
         RvsdgExprJson::Lane { op, a, b } => {
             let o = push_sym(rec, op);
-            let ia = push_expr_json(a, rec);
-            let ib = push_expr_json(b, rec);
-            rec.add(ExprLang::Lane([o, ia, ib]))
+            let ia = push_expr_json(a, rec)?;
+            let ib = push_expr_json(b, rec)?;
+            Some(rec.add(ExprLang::Lane([o, ia, ib])))
         }
         RvsdgExprJson::Cast { ty, a } => {
             let t = push_sym(rec, ty);
-            let ia = push_expr_json(a, rec);
-            rec.add(ExprLang::Cast([t, ia]))
+            let ia = push_expr_json(a, rec)?;
+            Some(rec.add(ExprLang::Cast([t, ia])))
         }
         RvsdgExprJson::EnumMk { ty, tag, p } => {
             let t = push_sym(rec, ty);
             let tg = push_sym(rec, &tag.to_string());
-            let ip = push_expr_json(p, rec);
-            rec.add(ExprLang::EnumMk([t, tg, ip]))
+            let ip = push_expr_json(p, rec)?;
+            Some(rec.add(ExprLang::EnumMk([t, tg, ip])))
         }
         RvsdgExprJson::StructMk { ty, fs } => {
             let mut ids = Vec::with_capacity(fs.len() + 1);
             ids.push(push_sym(rec, ty));
             for f in fs {
-                ids.push(push_expr_json(f, rec));
+                ids.push(push_expr_json(f, rec)?);
             }
-            rec.add(ExprLang::StructMk(ids.into_boxed_slice()))
+            Some(rec.add(ExprLang::StructMk(ids.into_boxed_slice())))
         }
     }
 }
@@ -735,18 +742,17 @@ impl<'a> CostFunction<ExprLang> for ExprCostFn<'a> {
                 let extra_reg_pen = regs.saturating_sub(ca.v128_regs.max(cb.v128_regs)) * p.w_v128_reg;
 
                 // AC orientation / canonicalization tie-breaker (small compared to instruction savings).
-                // Profile orientation 0 keeps original operand order when costs tie so minimal
-                // traces avoid unnecessary `*_comm` noise; orientations 1..4 explore diverse orders.
+                // Orientations 0 and 4 (Tier-2 store-first) keep minimal expression order when
+                // costs tie; orientations 1..3 explore diverse AC operand orderings.
                 let ra = self.egraph[*a].data.canonical_rank;
                 let rb = self.egraph[*b].data.canonical_rank;
                 let orient_pen: u64 = match p.orientation_bias {
-                    0 => 0,
+                    0 | 4 => 0,
                     2 => u64::from(ra > rb), // canonical ascending order / right-assoc
                     1 => u64::from(ra < rb), // left-assoc / inverted order
-                    3 => u64::from(ra <= rb), // commuted operands
-                    _ => u64::from((ra ^ p.diversity_salt) > (rb ^ p.diversity_salt)),
+                    _ => u64::from(ra <= rb), // commuted operands
                 };
-                let tk = if p.orientation_bias == 0 {
+                let tk = if p.orientation_bias == 0 || p.orientation_bias == 4 {
                     0
                 } else {
                     (ca.tie_key.wrapping_mul(31) ^ cb.tie_key).wrapping_add(orient_pen)
@@ -774,7 +780,7 @@ impl<'a> CostFunction<ExprLang> for ExprCostFn<'a> {
                 let ra = self.egraph[*a].data.canonical_rank;
                 let rb = self.egraph[*b].data.canonical_rank;
                 let orient_pen = match p.orientation_bias {
-                    0 => 0,
+                    0 | 4 => 0,
                     3 => u64::from(ra <= rb),
                     _ => u64::from(ra > rb),
                 };
@@ -786,7 +792,7 @@ impl<'a> CostFunction<ExprLang> for ExprCostFn<'a> {
                         .saturating_add(extra_reg_pen)
                         .saturating_add(orient_pen),
                     v128_regs: regs,
-                    tie_key: if p.orientation_bias == 0 {
+                    tie_key: if p.orientation_bias == 0 || p.orientation_bias == 4 {
                         0
                     } else {
                         ca.tie_key.wrapping_mul(37) ^ cb.tie_key
@@ -942,16 +948,19 @@ fn saturate_expr_slot(
     slot: usize,
     stats: &mut SaturationStats,
 ) -> Vec<(RvsdgExprJson, Vec<LeanRewriteStep>)> {
-    let init_rec = expr_json_to_recexpr(expr);
+    let Some(init_rec) = expr_json_to_recexpr(expr) else {
+        return vec![(expr.clone(), Vec::new()); profiles.len()];
+    };
     let scheduler = BackoffScheduler::default()
         .with_initial_match_limit(12)
         .with_ban_length(6);
+    // Purely deterministic limits (no wall-clock time limit) so saturation is
+    // 100% reproducible across machines and load conditions.
     let mut runner = Runner::default()
         .with_explanations_enabled()
         .with_scheduler(scheduler)
         .with_iter_limit(10)
         .with_node_limit(1_500)
-        .with_time_limit(Duration::from_millis(200))
         .with_expr(&init_rec)
         .run(tier1_rules);
     stats.tier1_egraphs_run += 1;
@@ -1085,6 +1094,8 @@ struct RegionData {
     arms: Option<Vec<(u64, Id)>>,
     is_store: bool,
     is_assign: bool,
+    first_is_store: bool,
+    first_is_assign: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1124,6 +1135,8 @@ impl Analysis<RegionLang> for RegionAnalysis {
                     arms: None,
                     is_store: false,
                     is_assign: false,
+                    first_is_store: false,
+                    first_is_assign: false,
                 }
             }
             RegionLang::Noop | RegionLang::Brk => RegionData {
@@ -1133,6 +1146,8 @@ impl Analysis<RegionLang> for RegionAnalysis {
                 arms: None,
                 is_store: false,
                 is_assign: false,
+                first_is_store: false,
+                first_is_assign: false,
             },
             RegionLang::Assign([nm_id, e_id]) => {
                 let mut fp = egraph[*e_id].data.footprint.clone().unwrap_or_default();
@@ -1146,6 +1161,8 @@ impl Analysis<RegionLang> for RegionAnalysis {
                     arms: None,
                     is_store: false,
                     is_assign: true,
+                    first_is_store: false,
+                    first_is_assign: true,
                 }
             }
             RegionLang::Store([sl_id, idx_id, _, val_id]) => {
@@ -1165,6 +1182,8 @@ impl Analysis<RegionLang> for RegionAnalysis {
                     arms: None,
                     is_store: true,
                     is_assign: false,
+                    first_is_store: true,
+                    first_is_assign: false,
                 }
             }
             RegionLang::Seq([a, b]) | RegionLang::CatchBreak([a, b]) => {
@@ -1179,6 +1198,8 @@ impl Analysis<RegionLang> for RegionAnalysis {
                     arms: None,
                     is_store: false,
                     is_assign: false,
+                    first_is_store: egraph[*a].data.first_is_store,
+                    first_is_assign: egraph[*a].data.first_is_assign,
                 }
             }
             RegionLang::Gamma([c, t, e]) => {
@@ -1196,6 +1217,8 @@ impl Analysis<RegionLang> for RegionAnalysis {
                     arms: None,
                     is_store: false,
                     is_assign: false,
+                    first_is_store: false,
+                    first_is_assign: false,
                 }
             }
             RegionLang::Theta([c, b]) => {
@@ -1210,6 +1233,8 @@ impl Analysis<RegionLang> for RegionAnalysis {
                     arms: None,
                     is_store: false,
                     is_assign: false,
+                    first_is_store: false,
+                    first_is_assign: false,
                 }
             }
             RegionLang::Switch([sc, arms_id, d]) => {
@@ -1227,6 +1252,8 @@ impl Analysis<RegionLang> for RegionAnalysis {
                     arms: None,
                     is_store: false,
                     is_assign: false,
+                    first_is_store: false,
+                    first_is_assign: false,
                 }
             }
             RegionLang::ArmsNil => RegionData {
@@ -1236,6 +1263,8 @@ impl Analysis<RegionLang> for RegionAnalysis {
                 arms: Some(Vec::new()),
                 is_store: false,
                 is_assign: false,
+                first_is_store: false,
+                first_is_assign: false,
             },
             RegionLang::ArmsCons([tag_id, body_id, rest_id]) => {
                 let mut fp = egraph[*body_id].data.footprint.clone().unwrap_or_default();
@@ -1258,6 +1287,8 @@ impl Analysis<RegionLang> for RegionAnalysis {
                     arms: Some(arms),
                     is_store: false,
                     is_assign: false,
+                    first_is_store: false,
+                    first_is_assign: false,
                 }
             }
             RegionLang::Ret(e_id) | RegionLang::Opaque(e_id) => RegionData {
@@ -1267,27 +1298,78 @@ impl Analysis<RegionLang> for RegionAnalysis {
                 arms: None,
                 is_store: false,
                 is_assign: false,
+                first_is_store: false,
+                first_is_assign: false,
             },
         }
     }
 
     fn merge(&mut self, a: &mut Self::Data, b: Self::Data) -> DidMerge {
-        let mut changed = false;
+        let mut changed_a = false;
+        let mut changed_b = false;
         if a.sym.is_none() && b.sym.is_some() {
             a.sym = b.sym;
-            changed = true;
+            changed_a = true;
+        } else if a.sym.is_some() && b.sym.is_none() {
+            changed_b = true;
+        }
+        // Commutative, conservative footprint union so `regionsIndependent` holds
+        // soundly regardless of merge order across equivalent representatives.
+        match (&mut a.footprint, b.footprint) {
+            (Some(fa), Some(fb)) => {
+                let before_a = fa.clone();
+                fa.union_with(&fb);
+                if *fa != before_a {
+                    changed_a = true;
+                }
+                if *fa != fb {
+                    changed_b = true;
+                }
+            }
+            (None, Some(fb)) => {
+                a.footprint = Some(fb);
+                changed_a = true;
+            }
+            (Some(_), None) => {
+                changed_b = true;
+            }
+            (None, None) => {}
         }
         if a.const_scalar.is_none() && b.const_scalar.is_some() {
             a.const_scalar = b.const_scalar;
-            changed = true;
+            changed_a = true;
+        } else if a.const_scalar.is_some() && b.const_scalar.is_none() {
+            changed_b = true;
         }
         if a.arms.is_none() && b.arms.is_some() {
             a.arms = b.arms;
-            changed = true;
+            changed_a = true;
+        } else if a.arms.is_some() && b.arms.is_none() {
+            changed_b = true;
         }
+        let prev_store = a.is_store;
+        let prev_assign = a.is_assign;
+        let prev_fstore = a.first_is_store;
+        let prev_fassign = a.first_is_assign;
         a.is_store |= b.is_store;
         a.is_assign |= b.is_assign;
-        DidMerge(changed, false)
+        a.first_is_store |= b.first_is_store;
+        a.first_is_assign |= b.first_is_assign;
+        if a.is_store != prev_store
+            || a.is_assign != prev_assign
+            || a.first_is_store != prev_fstore
+            || a.first_is_assign != prev_fassign
+        {
+            changed_a = true;
+        }
+        if a.is_store != b.is_store
+            || a.is_assign != b.is_assign
+            || a.first_is_store != b.first_is_store
+            || a.first_is_assign != b.first_is_assign
+        {
+            changed_b = true;
+        }
+        DidMerge(changed_a, changed_b)
     }
 }
 
@@ -1786,15 +1868,41 @@ impl<'a> CostFunction<RegionLang> for RegionCostFn<'a> {
             RegionLang::Seq([a, b]) => {
                 let ca = costs(*a);
                 let cb = costs(*b);
-                let mut pen = 1u64;
-                // Scheduling bias for independent store/assign ordering diversity
-                if p.orientation_bias == 4 && self.egraph[*a].data.is_assign && self.egraph[*b].data.is_store {
-                    pen += 3;
-                } else if p.orientation_bias == 0 && self.egraph[*a].data.is_store && self.egraph[*b].data.is_assign {
-                    pen += 3;
-                } else if p.orientation_bias == 3 && self.egraph[*a].data.is_store && self.egraph[*b].data.is_store {
-                    pen += u64::from(usize::from(*a) < usize::from(*b)) * 2;
-                }
+                // Scheduling bias for independent store/assign ordering diversity using
+                // leaf `is_store`/`is_assign` flags (never polluted by `Seq` e-class merges):
+                // - `orientation_bias == 4` (Apple M4 store-first): rewards `(seq store assign)` (cost 1)
+                //   over neutral `seq` (cost 6) and penalizes `(seq assign store)` (cost 12).
+                // - `orientation_bias == 0` (RPi5 / x86_64 assign-first): rewards `(seq assign store)` (cost 1)
+                //   over neutral `seq` (cost 6) and penalizes `(seq store assign)` (cost 12).
+                let a_store = self.egraph[*a].data.is_store;
+                let a_assign = self.egraph[*a].data.is_assign;
+                let b_store = self.egraph[*b].data.is_store;
+                let b_assign = self.egraph[*b].data.is_assign;
+                let pen: u64 = if p.orientation_bias == 4 {
+                    if a_store && b_assign {
+                        1
+                    } else if a_assign && b_store {
+                        12
+                    } else {
+                        6
+                    }
+                } else if p.orientation_bias == 0 {
+                    if a_assign && b_store {
+                        1
+                    } else if a_store && b_assign {
+                        12
+                    } else {
+                        6
+                    }
+                } else if p.orientation_bias == 3 && a_store && b_store {
+                    if usize::from(*a) < usize::from(*b) {
+                        10
+                    } else {
+                        2
+                    }
+                } else {
+                    6
+                };
                 ca.saturating_add(cb).saturating_add(pen)
             }
             RegionLang::Assign([_, e]) => p.w_inst.saturating_add(expr_score(*e)),
@@ -1896,13 +2004,13 @@ fn saturate_region_tier2(
     let scheduler = BackoffScheduler::default()
         .with_initial_match_limit(24)
         .with_ban_length(5);
+    // Purely deterministic limits (no wall-clock time limit) for cross-run reproducibility.
     let mut runner = Runner::default()
         .with_explanations_enabled()
         .with_egraph(egraph)
         .with_scheduler(scheduler)
         .with_iter_limit(12)
         .with_node_limit(2_000)
-        .with_time_limit(Duration::from_millis(200))
         .run(tier2_rules);
     stats.tier2_egraphs_run += 1;
     stats.total_tier2_nodes += runner.egraph.total_number_of_nodes();
@@ -2142,6 +2250,25 @@ fn collect_region_metrics(r: &RvsdgRegionJson, acc: &mut AnalyticalMetrics) {
             acc.ctrl_nodes += 1;
         }
         RvsdgRegionJson::Seq { a, b } => {
+            fn count_kinds(r: &RvsdgRegionJson) -> (u64, u64) {
+                match r {
+                    RvsdgRegionJson::Assign { .. } => (1, 0),
+                    RvsdgRegionJson::Store { .. } => (0, 1),
+                    RvsdgRegionJson::Seq { a, b } => {
+                        let (aa, sa) = count_kinds(a);
+                        let (ab, sb) = count_kinds(b);
+                        (aa + ab, sa + sb)
+                    }
+                    _ => (0, 0),
+                }
+            }
+            let (assigns_a, stores_a) = count_kinds(a);
+            let (assigns_b, stores_b) = count_kinds(b);
+            // Exact inversion counts across every `(stmt_in_a, stmt_in_b)` pair:
+            // invariant under `seq_assoc_l/r`, strictly reduced by hoisting an
+            // independent `store` ahead of an `assign` (`commute_indep_assign_store`).
+            acc.assign_before_store_pairs += assigns_a.saturating_mul(stores_b);
+            acc.store_before_assign_pairs += stores_a.saturating_mul(assigns_b);
             collect_region_metrics(a, acc);
             collect_region_metrics(b, acc);
         }
@@ -2197,15 +2324,17 @@ fn collect_region_metrics(r: &RvsdgRegionJson, acc: &mut AnalyticalMetrics) {
 }
 
 /// Run the full stratified 3-stage `egg` saturation pipeline over an exported
-/// `RvsdgProgJson` and extract up to `top_k` (20–100) structurally diverse
-/// certified candidate traces.
-pub fn extract_top_k_candidates(
+/// `RvsdgProgJson` for a specific [`CpuTarget`] and extract up to `top_k`
+/// structurally diverse certified candidate traces scored commensurably on the
+/// target's analytical cost model.
+pub fn extract_top_k_candidates_for_target(
     prog: &RvsdgProgJson,
     catalog: &RuleCatalog,
+    target: CpuTarget,
     top_k: usize,
 ) -> (Vec<CandidateKernel>, SaturationStats) {
     let top_k = top_k.clamp(1, 100);
-    let profiles = diverse_cost_profiles(top_k);
+    let profiles = diverse_cost_profiles_for_target(target, top_k);
     let tier1_rules = build_tier1_rewrites(catalog);
     let tier2_rules = build_tier2_rewrites(catalog);
 
@@ -2214,7 +2343,7 @@ pub fn extract_top_k_candidates(
         ..Default::default()
     };
 
-    // Per-function stratified extraction across all profiles.
+    // Per-function stratified extraction across all target-anchored profiles.
     // For each profile `p_idx`, collect:
     //  - `stage_a`: Tier 2 macro-structural only
     //  - `stage_b`: Tier 1 peepholes on original (without Stage A)
@@ -2236,6 +2365,8 @@ pub fn extract_top_k_candidates(
         dst.mem_ops += src.mem_ops;
         dst.est_v128_regs = dst.est_v128_regs.max(src.est_v128_regs);
         dst.ctrl_nodes += src.ctrl_nodes;
+        dst.store_before_assign_pairs += src.store_before_assign_pairs;
+        dst.assign_before_store_pairs += src.assign_before_store_pairs;
     };
 
     for (fn_idx, f) in prog.fns.iter().enumerate() {
@@ -2327,8 +2458,8 @@ pub fn extract_top_k_candidates(
         }
     }
 
-    // Collect deduplicated candidate traces across all stages & profiles, sorted
-    // deterministically by analytical cost so Top-K always keeps the best diverse set.
+    // Collect deduplicated candidate traces across all stages & profiles, scoring
+    // EVERY candidate on the SAME commensurable `target_score(target)` scale.
     let mut seen_traces: BTreeSet<String> = BTreeSet::new();
     let mut pool: Vec<CandidateKernel> = Vec::new();
 
@@ -2342,7 +2473,7 @@ pub fn extract_top_k_candidates(
         stats.raw_candidates += 1;
         let trace = render_trace(&steps);
         if seen_traces.insert(trace.clone()) {
-            let analytical_cost = metrics.score(profile);
+            let analytical_cost = metrics.target_score(target);
             pool.push(CandidateKernel {
                 id: 0,
                 profile_name: profile.name.clone(),
@@ -2361,29 +2492,192 @@ pub fn extract_top_k_candidates(
         push_cand(p, "t2_t1", trace_ab[i].clone(), metrics_ab[i]);
         push_cand(p, "t1_only", trace_b[i].clone(), metrics_b[i]);
         push_cand(p, "t2_only", trace_a[i].clone(), metrics_a[i]);
+    }
 
-        // Also generate partial prefix candidates (dropping trailing steps) when a full
-        // trace is multi-step, adding genuine structural diversity across intermediate states.
-        let full = &trace_abc[i];
-        if full.len() >= 2 {
-            for split in 1..full.len().min(5) {
-                let prefix = full[..split].to_vec();
-                push_cand(p, &format!("prefix_{split}"), prefix, metrics_ab[i]);
+    // Enforce structural diversity in Top-K selection: bucket candidates by
+    // `(stage_tag, sorted_unique_rule_names)`, sort each bucket by commensurable
+    // `target_score`, and draw round-robin across buckets so Top-K covers
+    // distinct structural transformation families before filling remaining slots.
+    let mut buckets: BTreeMap<(String, Vec<String>), Vec<CandidateKernel>> = BTreeMap::new();
+    for c in pool {
+        let mut rule_set: BTreeSet<String> = BTreeSet::new();
+        for st in &c.steps {
+            match st {
+                LeanRewriteStep::Tier1 { rule, .. } | LeanRewriteStep::Tier2 { rule, .. } => {
+                    rule_set.insert(rule.clone());
+                }
             }
         }
+        let sig: Vec<String> = rule_set.into_iter().collect();
+        buckets.entry((c.stage_tag.clone(), sig)).or_default().push(c);
+    }
+    for list in buckets.values_mut() {
+        list.sort_by(|a, b| {
+            a.analytical_cost
+                .cmp(&b.analytical_cost)
+                .then_with(|| a.steps.len().cmp(&b.steps.len()))
+                .then_with(|| a.trace.cmp(&b.trace))
+        });
+    }
+    // Order buckets by their best candidate's commensurable analytical cost.
+    let mut ordered_buckets: Vec<Vec<CandidateKernel>> = buckets.into_values().collect();
+    ordered_buckets.sort_by(|a, b| {
+        a[0].analytical_cost
+            .cmp(&b[0].analytical_cost)
+            .then_with(|| a[0].trace.cmp(&b[0].trace))
+    });
+
+    let mut selected: Vec<CandidateKernel> = Vec::with_capacity(top_k);
+    let mut depth = 0usize;
+    while selected.len() < top_k {
+        let mut added_any = false;
+        for bucket in &ordered_buckets {
+            if depth < bucket.len() {
+                selected.push(bucket[depth].clone());
+                added_any = true;
+                if selected.len() >= top_k {
+                    break;
+                }
+            }
+        }
+        if !added_any {
+            break;
+        }
+        depth += 1;
     }
 
-    // Deterministic sort by (analytical_cost, trace.len(), trace)
-    pool.sort_by(|a, b| {
-        a.analytical_cost
-            .cmp(&b.analytical_cost)
-            .then_with(|| a.steps.len().cmp(&b.steps.len()))
-            .then_with(|| a.trace.cmp(&b.trace))
-    });
-    pool.truncate(top_k);
-    for (idx, c) in pool.iter_mut().enumerate() {
+    for (idx, c) in selected.iter_mut().enumerate() {
         c.id = idx;
     }
-    stats.unique_candidates = pool.len();
-    (pool, stats)
+    stats.unique_candidates = selected.len();
+    (selected, stats)
+}
+
+/// Convenience wrapper running [`extract_top_k_candidates_for_target`] for [`CpuTarget::AppleM4`].
+pub fn extract_top_k_candidates(
+    prog: &RvsdgProgJson,
+    catalog: &RuleCatalog,
+    top_k: usize,
+) -> (Vec<CandidateKernel>, SaturationStats) {
+    extract_top_k_candidates_for_target(prog, catalog, CpuTarget::AppleM4, top_k)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unknown_binop_and_unop_rejected_cleanly() {
+        let bad_bin = RvsdgExprJson::Binop {
+            ty: "i32".to_string(),
+            op: "bogus_op".to_string(),
+            a: Box::new(RvsdgExprJson::Lit {
+                ty: "i32".to_string(),
+                v: "1".to_string(),
+            }),
+            b: Box::new(RvsdgExprJson::Lit {
+                ty: "i32".to_string(),
+                v: "2".to_string(),
+            }),
+        };
+        assert!(expr_json_to_recexpr(&bad_bin).is_none());
+
+        let bad_un = RvsdgExprJson::Unop {
+            ty: "i32".to_string(),
+            op: "bogus_unop".to_string(),
+            a: Box::new(RvsdgExprJson::Lit {
+                ty: "i32".to_string(),
+                v: "1".to_string(),
+            }),
+        };
+        assert!(expr_json_to_recexpr(&bad_un).is_none());
+    }
+
+    #[test]
+    fn region_analysis_merge_footprint_is_commutative() {
+        let mut a = RegionData::default();
+        let mut fp_a = Footprint::default();
+        fp_a.write_vars.insert("x".to_string());
+        fp_a.read_segs.insert("input".to_string());
+        a.footprint = Some(fp_a);
+
+        let mut b = RegionData::default();
+        let mut fp_b = Footprint::default();
+        fp_b.write_segs.insert("state".to_string());
+        b.footprint = Some(fp_b);
+
+        let mut analysis = RegionAnalysis::default();
+        let mut ab = a.clone();
+        analysis.merge(&mut ab, b.clone());
+        let mut ba = b.clone();
+        analysis.merge(&mut ba, a.clone());
+        assert_eq!(ab.footprint, ba.footprint);
+        let merged = ab.footprint.unwrap();
+        assert!(merged.write_vars.contains("x"));
+        assert!(merged.read_segs.contains("input"));
+        assert!(merged.write_segs.contains("state"));
+    }
+
+    #[test]
+    fn apple_m4_and_rpi5_diverge_on_independent_assign_store() {
+        let catalog = crate::oracle::OracleClient::discover(None)
+            .expect("oracle")
+            .export_rules()
+            .expect("rules");
+        let prog = RvsdgProgJson {
+            table_bytes_hex: String::new(),
+            fns: vec![crate::rvsdg::RvsdgFnJson {
+                name: "sched_pair".to_string(),
+                export: "sched_pair".to_string(),
+                kind: "step".to_string(),
+                is_comptime: false,
+                params: vec![],
+                locals: vec![],
+                slices: vec![],
+                ret_ty: "i32".to_string(),
+                body: RvsdgRegionJson::Seq {
+                    a: Box::new(RvsdgRegionJson::Assign {
+                        n: "a".to_string(),
+                        e: RvsdgExprJson::Lit {
+                            ty: "i32".to_string(),
+                            v: "7".to_string(),
+                        },
+                    }),
+                    b: Box::new(RvsdgRegionJson::Store {
+                        slice: SliceRefJson {
+                            seg: "output".to_string(),
+                            off: 0,
+                            len: 1024,
+                            is_mut: true,
+                        },
+                        ty: "i32".to_string(),
+                        idx: RvsdgExprJson::Lit {
+                            ty: "i32".to_string(),
+                            v: "0".to_string(),
+                        },
+                        e: RvsdgExprJson::Lit {
+                            ty: "i32".to_string(),
+                            v: "42".to_string(),
+                        },
+                    }),
+                },
+            }],
+        };
+        let (m4_cands, _) = extract_top_k_candidates_for_target(&prog, &catalog, CpuTarget::AppleM4, 12);
+        let (pi_cands, _) = extract_top_k_candidates_for_target(&prog, &catalog, CpuTarget::Rpi5, 12);
+        assert!(
+            m4_cands.iter().any(|c| c.trace.contains("commute_indep_assign_store")),
+            "expected AppleM4 to explore commute_indep_assign_store: {m4_cands:?}"
+        );
+        // AppleM4 (prefer_store_first=true) ranks commuted store-first lower than Rpi5
+        let m4_best = m4_cands
+            .iter()
+            .find(|c| c.trace.contains("commute_indep_assign_store"))
+            .unwrap();
+        let pi_same = pi_cands
+            .iter()
+            .find(|c| c.trace.contains("commute_indep_assign_store"))
+            .unwrap();
+        assert_ne!(m4_best.analytical_cost, pi_same.analytical_cost);
+    }
 }

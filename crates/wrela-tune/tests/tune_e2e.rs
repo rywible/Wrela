@@ -13,7 +13,6 @@
 
 use std::path::PathBuf;
 use std::process::Command;
-use std::time::Instant;
 use wrela_tune::{
     extract_top_k_candidates, tune_source, CpuTarget, OracleClient, RvsdgExprJson, RvsdgFnJson,
     RvsdgProgJson, RvsdgRegionJson, TraceFileJson, TuneConfig, TuneError,
@@ -67,15 +66,10 @@ fn export_rules_and_ac_backoff_bounded() {
         }],
     };
 
-    let t0 = Instant::now();
     let (cands, stats) = extract_top_k_candidates(&prog, &catalog, 32);
-    let elapsed = t0.elapsed();
+    // Deterministic anti-explosion assertion (no wall-clock flakiness):
     assert!(
-        elapsed.as_secs() < 5,
-        "AC backoff took too long: {elapsed:?}"
-    );
-    assert!(
-        stats.total_tier1_nodes <= 12_000,
+        stats.total_tier1_nodes <= 3_000,
         "e-graph node explosion: {}",
         stats.total_tier1_nodes
     );
@@ -312,6 +306,118 @@ fn tune_from_external_dense_sparse_trace_file() {
     assert!(rep.winner.metrics.total_fuel < rep.dev_baseline.total_fuel);
     assert!(rep.winner.fuel_speedup > 1.3, "expected >1.3x fuel speedup, got {:.2}x", rep.winner.fuel_speedup);
     assert!(rep.lean_schedule_code.contains(".rpi5"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn per_target_schedules_diverge_and_emitted_lean_module_elaborates() {
+    let oracle = OracleClient::discover(None).expect("wrela-oracle binary");
+    let dir = tmp_dir("per_target");
+    let src_path = dir.join("target_pair.Wrela");
+    let src = r#"
+@step fn target_pair() -> i32 {
+    let x: i32 = input[0];
+    let y: i32 = input[4];
+    let v: v128 = splat16(x);
+    let m: i32 = ((x & 0x09249249) & 0x09249249) + (((x & 0x09249249) << 1) & (y & 0x09249249));
+    let acc: i32 = (extract16(sadd16(v, (v ^ v)), 0) as i32) + m;
+    output[0] = m;
+    state[0] = acc;
+    return acc;
+}
+"#;
+    std::fs::write(&src_path, src).unwrap();
+    let tf = TraceFileJson::default_dense_sparse(Some("target_pair".to_string()));
+
+    let m4_rep = tune_source(
+        &oracle,
+        &src_path,
+        &tf,
+        &TuneConfig {
+            target: CpuTarget::AppleM4,
+            entry_fn: Some("target_pair".to_string()),
+            hot_kernels: vec!["target_pair".to_string()],
+            top_k: 24,
+            bench_repeats: 3,
+            fuel_limit: 50_000_000,
+            strict_prod: true,
+        },
+    )
+    .expect("tune AppleM4");
+
+    let pi_rep = tune_source(
+        &oracle,
+        &src_path,
+        &tf,
+        &TuneConfig {
+            target: CpuTarget::Rpi5,
+            entry_fn: Some("target_pair".to_string()),
+            hot_kernels: vec!["target_pair".to_string()],
+            top_k: 24,
+            bench_repeats: 3,
+            fuel_limit: 50_000_000,
+            strict_prod: true,
+        },
+    )
+    .expect("tune Rpi5");
+
+    // 1. Apple M4 and RPi5 produce genuinely different certified rewrite traces & Wasm binaries
+    assert_ne!(m4_rep.winner.trace, pi_rep.winner.trace);
+    assert_ne!(m4_rep.winner_wasm, pi_rep.winner_wasm);
+    assert!(m4_rep.winner.trace.contains("commute_indep_assign_store"));
+    assert!(!pi_rep.winner.trace.contains("commute_indep_assign_store"));
+    assert!(m4_rep.bit_exact_verified && pi_rep.bit_exact_verified);
+
+    // 2. Emitted Lean schedule module elaborates cleanly under `lake env lean` with zero errors
+    let spec_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../spec");
+    let m4_lean = dir.join("TunedM4.lean");
+    std::fs::write(&m4_lean, &m4_rep.lean_schedule_module).unwrap();
+    let lean_out = Command::new("lake")
+        .args(["env", "lean", m4_lean.to_str().unwrap()])
+        .current_dir(&spec_dir)
+        .output()
+        .expect("run lake env lean on emitted schedule");
+    assert!(
+        lean_out.status.success(),
+        "emitted Lean schedule failed to elaborate:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&lean_out.stdout),
+        String::from_utf8_lossy(&lean_out.stderr)
+    );
+
+    // 3. Built-in Lean `Schedules.lean` compiles `target_pair` to distinct certified Wasm per target
+    let m4_cli = Command::new(oracle.bin_path())
+        .args([
+            "compile",
+            "--source",
+            src_path.to_str().unwrap(),
+            "--target",
+            "apple-m4",
+            "--kernel",
+            "target_pair",
+            "--strict-prod",
+        ])
+        .output()
+        .expect("compile apple-m4 from Schedules.lean");
+    let pi_cli = Command::new(oracle.bin_path())
+        .args([
+            "compile",
+            "--source",
+            src_path.to_str().unwrap(),
+            "--target",
+            "rpi5",
+            "--kernel",
+            "target_pair",
+            "--strict-prod",
+        ])
+        .output()
+        .expect("compile rpi5 from Schedules.lean");
+    assert!(m4_cli.status.success() && pi_cli.status.success());
+    let m4_js: serde_json::Value = serde_json::from_slice(&m4_cli.stdout).unwrap();
+    let pi_js: serde_json::Value = serde_json::from_slice(&pi_cli.stdout).unwrap();
+    assert_eq!(m4_js["mode"], "optimized");
+    assert_eq!(pi_js["mode"], "optimized");
+    assert_ne!(m4_js["wasmHex"], pi_js["wasmHex"]);
 
     let _ = std::fs::remove_dir_all(&dir);
 }

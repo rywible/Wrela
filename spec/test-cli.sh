@@ -173,11 +173,21 @@ assert lines[1]["ok"] is False and lines[1]["strictProd"] is True, lines[1]
 print("ok worker compile hot-kernel")
 PYEOF
 
-# Explicit Lean per-target schedule compilation (`--target apple-m4|rpi5 --kernel opt_test --strict-prod`)
-"$EXE" compile --source "$TMP/opt.wrela" --target apple-m4 --kernel opt_test --strict-prod > "$TMP/ctgt1.json" || fail "compile target apple-m4 exit"
-grep -q '"mode":"optimized"' "$TMP/ctgt1.json" || fail "compile target apple-m4 mode"
-"$EXE" compile --source "$TMP/opt.wrela" --target rpi5 --kernel opt_test --strict-prod > "$TMP/ctgt2.json" || fail "compile target rpi5 exit"
-grep -q '"mode":"optimized"' "$TMP/ctgt2.json" || fail "compile target rpi5 mode"
+# Explicit Lean per-target schedule compilation (`--target apple-m4|rpi5|generic-x86_64 --kernel opt_test --strict-prod`)
+for tgt in apple-m4 rpi5 generic-x86_64; do
+  "$EXE" compile --source "$TMP/opt.wrela" --target "$tgt" --kernel opt_test --strict-prod > "$TMP/ctgt_${tgt}.json" || fail "compile target $tgt exit"
+  grep -q '"mode":"optimized"' "$TMP/ctgt_${tgt}.json" || fail "compile target $tgt mode"
+  grep -q "\"target\":\"${tgt}\"" "$TMP/ctgt_${tgt}.json" || fail "compile target $tgt field"
+done
+# Reject conflicting `--target` + `--trace` and `--kernel` without `--target`
+if "$EXE" compile --source "$TMP/opt.wrela" --target apple-m4 --kernel opt_test --trace "bogus" --strict-prod > "$TMP/cconf1.json"; then
+  fail "compile --target + --trace should fail"
+fi
+grep -q '"stage":"args"' "$TMP/cconf1.json" || fail "compile conflict1 stage"
+if "$EXE" compile --source "$TMP/opt.wrela" --kernel opt_test > "$TMP/cconf2.json"; then
+  fail "compile --kernel without --target should fail"
+fi
+grep -q '"stage":"args"' "$TMP/cconf2.json" || fail "compile conflict2 stage"
 echo "ok compile per-target schedules"
 
 echo "all CLI tests passed"

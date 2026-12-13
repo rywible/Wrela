@@ -1,5 +1,4 @@
-//! Standalone CLI entry point for `wrela-tune` (also invoked by `wrela tune`
-//! in `crates/wrela-cli`).
+//! Standalone CLI entry point for `wrela-tune`.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -9,14 +8,18 @@ fn usage() {
     eprintln!(
         "usage: wrela-tune --source <file.Wrela> [--trace-file <trace.json>] [--out <winner.wasm>]\n\
          \x20                 [--target <apple-m4|rpi5|generic-x86_64>] [--fn <name>]\n\
-         \x20                 [--hot-kernel <k1,k2>] [--top-k <20..100>] [--repeats <N>]\n\
+         \x20                 [--hot-kernel <k1,k2>] [--top-k <1..100>] [--repeats <N>]\n\
          \x20                 [--strict-prod] [--emit-lean-schedule <file.lean>] [--oracle <bin>]"
     );
 }
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.is_empty() || args.iter().any(|a| a == "-h" || a == "--help") {
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        usage();
+        return ExitCode::SUCCESS;
+    }
+    if args.is_empty() {
         usage();
         return ExitCode::from(2);
     }
@@ -79,6 +82,10 @@ fn main() -> ExitCode {
                     eprintln!("error: invalid --top-k integer");
                     return ExitCode::from(2);
                 };
+                if !(1..=100).contains(&k) {
+                    eprintln!("error: --top-k must be in 1..=100 (got {k})");
+                    return ExitCode::from(2);
+                }
                 cfg.top_k = k;
             }
             "--repeats" => {
@@ -87,6 +94,10 @@ fn main() -> ExitCode {
                     eprintln!("error: invalid --repeats integer");
                     return ExitCode::from(2);
                 };
+                if r == 0 {
+                    eprintln!("error: --repeats must be >= 1");
+                    return ExitCode::from(2);
+                }
                 cfg.bench_repeats = r;
             }
             "--strict-prod" => {
@@ -142,7 +153,7 @@ fn main() -> ExitCode {
     }
 
     if let Some(lean_p) = emit_lean {
-        if let Err(e) = std::fs::write(&lean_p, &report.lean_schedule_code) {
+        if let Err(e) = std::fs::write(&lean_p, &report.lean_schedule_module) {
             eprintln!("error writing {}: {e}", lean_p.display());
             return ExitCode::from(1);
         }
