@@ -451,16 +451,26 @@ pub fn run_test_spray(
                                     acc.ticks_exec += 1;
                                     acc.fuel = acc.fuel.saturating_add(res.fuel_used);
                                     let report = DstReport::decode_from_output(inst.output());
-                                    if report.fail_code != 0 {
+                                    let ret_nonzero = match res.return_val {
+                                        Some(wrela_host::ReturnVal::I32(v)) => v != 0,
+                                        Some(wrela_host::ReturnVal::I64(v)) => v != 0,
+                                        _ => false,
+                                    };
+                                    if report.fail_code != 0 || ret_nonzero {
                                         if acc.failures.len() < 16 {
                                             acc.failures.push(TestFailure {
                                                 test_fn: test_fn.clone(),
                                                 seed,
                                                 tick,
-                                                kind: "dst_report_fail".to_string(),
+                                                kind: if report.fail_code != 0 {
+                                                    "dst_report_fail".to_string()
+                                                } else {
+                                                    "nonzero_return".to_string()
+                                                },
                                                 detail: format!(
-                                                    "fail_code={} actual={} expected={}",
+                                                    "fail_code={} ret={:?} actual={} expected={}",
                                                     report.fail_code,
+                                                    res.return_val,
                                                     report.actual,
                                                     report.expected
                                                 ),
@@ -678,7 +688,12 @@ pub fn run_test_replay(
 
             let res = inst.call_zero_args(test_fn, fuel_limit)?;
             let rep = DstReport::decode_from_output(inst.output());
-            if rep.fail_code != 0 {
+            let ret_nonzero = match res.return_val {
+                Some(wrela_host::ReturnVal::I32(v)) => v != 0,
+                Some(wrela_host::ReturnVal::I64(v)) => v != 0,
+                _ => false,
+            };
+            if rep.fail_code != 0 || ret_nonzero {
                 all_ok = false;
             }
             for ev_fn in &discovered.eval_fns {

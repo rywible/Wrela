@@ -1,7 +1,9 @@
 // cartridges/std/dst.Wrela
 // Deterministic Simulation Testing (DST) standard helpers for .Wrela cartridges.
-// Zero new language primitives: pure deterministic BitVec / i64 PRNG, range
-// sampling, fault-schedule triggers, fixed-layout DstReport output ABI, and
+// Zero new language primitives: bit-exact wrapping 64-bit SplitMix64 & PCG64
+// PRNGs via 3-limb 22-bit unsigned arithmetic (max intermediate < 2^46 << 2^63,
+// so .Wrela's saturating `i64` `*`/`+` NEVER saturate), range sampling,
+// deterministic fault-schedule triggers, fixed-layout DstReport output ABI, and
 // non-interfering @eval / @observe invariant conventions.
 //
 // Fixed-layout DstReport in `output` segment (16 bytes, little-endian i32):
@@ -9,35 +11,65 @@
 //   output[4]  : tick      (tick index at check/failure)
 //   output[8]  : actual    (observed value)
 //   output[12] : expected  (expected value)
-//
-// Input convention for `wrela test` seed spray:
-//   input[0]   : seed_lo (i32)
-//   input[4]   : seed_hi (i32)
-//   input[8]   : tick    (i32)
 
-// Deterministic SplitMix64 mixing function over i64
+// Bit-exact SplitMix64 over i64 (mod 2^64 via non-saturating 3-limb 22-bit limbs).
+// Matches canonical SplitMix64(0) == 0xe220a8397b1dcdaf bit-for-bit.
 @pure fn splitmix64_mix(seed: i64) -> i64 {
-    let z: i64 = seed + 0x9e3779b97f4a7c15_i64;
-    z = (z ^ (z >> 30_i64)) * 0xbf58476d1ce4e5b9_i64;
-    z = (z ^ (z >> 27_i64)) * 0x94d049bb133111eb_i64;
-    return z ^ (z >> 31_i64);
+    let lo0: i64 = (seed & 0xffffffff_i64) + 0x7f4a7c15_i64;
+    let hi0: i64 = ((seed >> 32_i64) & 0xffffffff_i64) + 0x9e3779b9_i64 + ((lo0 >> 32_i64) & 1_i64);
+    let z: i64 = (lo0 & 0xffffffff_i64) | ((hi0 & 0xffffffff_i64) << 32_i64);
+    let b0: i64 = 2418105_i64;
+    let b1: i64 = 1946739_i64;
+    let b2: i64 = 783748_i64;
+    let a0: i64 = 0_i64;
+    let a1: i64 = 0_i64;
+    let a2: i64 = 0_i64;
+    let p0: i64 = 0_i64;
+    let p1: i64 = 0_i64;
+    let p2: i64 = 0_i64;
+    let rd: i32 = 0;
+    while (rd < 2) {
+        if (rd == 0) {
+            z = z ^ ((z >> 30_i64) & 0x3ffffffff_i64);
+        } else {
+            z = z ^ ((z >> 27_i64) & 0x1fffffffff_i64);
+            b0 = 3215851_i64;
+            b1 = 2550860_i64;
+            b2 = 609540_i64;
+        }
+        a0 = z & 0x3fffff_i64;
+        a1 = (z >> 22_i64) & 0x3fffff_i64;
+        a2 = (z >> 44_i64) & 0xfffff_i64;
+        p0 = a0 * b0;
+        p1 = a0 * b1 + a1 * b0 + (p0 >> 22_i64);
+        p2 = a0 * b2 + a1 * b1 + a2 * b0 + (p1 >> 22_i64);
+        z = (p0 & 0x3fffff_i64) | ((p1 & 0x3fffff_i64) << 22_i64) | ((p2 & 0xfffff_i64) << 44_i64);
+        rd = rd + 1;
+    }
+    return z ^ ((z >> 31_i64) & 0x1ffffffff_i64);
 }
 
-// Deterministic 64-bit PCG LCG state transition
+// Bit-exact 64-bit PCG LCG: st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
 @pure fn pcg64_advance(st: i64) -> i64 {
-    return st * 6364136223846793005_i64 + 1442695040888963407_i64;
+    let a0: i64 = st & 0x3fffff_i64;
+    let a1: i64 = (st >> 22_i64) & 0x3fffff_i64;
+    let a2: i64 = (st >> 44_i64) & 0xfffff_i64;
+    let p0: i64 = a0 * 1408813_i64 + 2589007_i64;
+    let p1: i64 = a0 * 1094962_i64 + a1 * 1408813_i64 + 3013597_i64 + (p0 >> 22_i64);
+    let p2: i64 = a0 * 361759_i64 + a1 * 1094962_i64 + a2 * 1408813_i64 + 82007_i64 + (p1 >> 22_i64);
+    return (p0 & 0x3fffff_i64) | ((p1 & 0x3fffff_i64) << 22_i64) | ((p2 & 0xfffff_i64) << 44_i64);
 }
 
 // Bitmask range sampling in [lo, lo + mask]
 @pure fn dst_sample_mask(rnd: i64, lo: i32, mask: i32) -> i32 {
-    let raw: i32 = (rnd as i32) & mask;
-    return lo + raw;
+    return lo + ((rnd as i32) & mask);
 }
 
-// Deterministic fault-injection schedule: returns 1 when fault fires on `tick`
+// Deterministic fault-injection schedule (non-saturating xorshift mix): returns 1 when fault fires
 @pure fn dst_fault_due(seed_lo: i32, tick: i32, rate_mask: i32) -> i32 {
-    let h: i32 = (seed_lo ^ (tick * 0x9e3779b9)) & rate_mask;
-    if (h == 0) {
+    let h: i32 = seed_lo ^ (tick << 5) ^ ((tick >> 3) & 0x1fffffff);
+    h = h ^ ((h >> 13) & 0x0007ffff);
+    if ((h & rate_mask) == 0) {
         return 1;
     } else {
         return 0;
@@ -53,8 +85,7 @@
     return fail_code;
 }
 
-// Non-interfering @eval invariant probe: inspects `state` and writes diagnostic
-// telemetry exclusively to `eval` segment (guaranteed never to alter stateHash).
+// Non-interfering @eval invariant probe: writes exclusively to `eval` segment
 @eval fn eval_dst_probe() -> i32 {
     let s0: i32 = state[0];
     let s1: i32 = state[4];
@@ -70,35 +101,23 @@
     let tick: i32 = input[8];
     let s0: i32 = state[0];
     let s1: i32 = state[4];
-    let delta: i32 = (seed_lo ^ (tick * 2654435761)) & 0x0000ffff;
+    let delta: i32 = (seed_lo ^ (tick << 7) ^ tick) & 0x0000ffff;
     let next0: i32 = s0 + delta + 1;
     let next1: i32 = s1 ^ next0;
     state[0] = next0;
     state[4] = next1;
-    // Check reversible invariant & write DstReport (fail_code = 0 on pass)
-    let back1: i32 = next1 ^ next0;
-    let back0: i32 = next0 - delta - 1;
-    if (back0 == s0) {
-        if (back1 == s1) {
-            output[0] = 0;
-            output[4] = tick;
-            output[8] = next0;
-            output[12] = next0;
-            return 0;
-        } else {
-            output[0] = 2;
-            output[4] = tick;
-            output[8] = back1;
-            output[12] = s1;
-            return 2;
-        }
-    } else {
-        output[0] = 1;
-        output[4] = tick;
-        output[8] = back0;
-        output[12] = s0;
-        return 1;
+    let fail: i32 = 0;
+    if ((next0 - delta - 1) != s0) {
+        fail = 1;
     }
+    if ((next1 ^ next0) != s1) {
+        fail = 2;
+    }
+    output[0] = fail;
+    output[4] = tick;
+    output[8] = next0;
+    output[12] = next0;
+    return fail;
 }
 
 // Exact algebraic inverse of `test_dst_reversible_step` (rewinds state 1 tick).
@@ -107,7 +126,7 @@
     let tick: i32 = input[8];
     let next0: i32 = state[0];
     let next1: i32 = state[4];
-    let delta: i32 = (seed_lo ^ (tick * 2654435761)) & 0x0000ffff;
+    let delta: i32 = (seed_lo ^ (tick << 7) ^ tick) & 0x0000ffff;
     let s1: i32 = next1 ^ next0;
     let s0: i32 = next0 - delta - 1;
     state[0] = s0;
@@ -119,79 +138,52 @@
     return 0;
 }
 
-// Application DST test checking SplitMix64 + PCG + fault schedule + Morton bijection
+// Application DST test exercising non-saturating xorshift64 + full 3D Morton X/Y/Z bijection
 @step fn test_dst_prng_and_morton() -> i32 {
     let seed_lo: i32 = input[0];
+    let seed_hi: i32 = input[4];
     let tick: i32 = input[8];
-    let s: i64 = (seed_lo as i64) + ((tick as i64) << 16_i64);
-    let r1: i64 = s + 0x9e3779b97f4a7c15_i64;
-    r1 = (r1 ^ (r1 >> 30_i64)) * 0xbf58476d1ce4e5b9_i64;
-    r1 = (r1 ^ (r1 >> 27_i64)) * 0x94d049bb133111eb_i64;
-    r1 = r1 ^ (r1 >> 31_i64);
-    let x: i32 = (r1 as i32) & 0x000003ff;
-    let y: i32 = ((r1 >> 10_i64) as i32) & 0x000003ff;
-    let z: i32 = ((r1 >> 20_i64) as i32) & 0x000003ff;
-    // Encode 3D Morton
-    let ax: i32 = (x | (x << 16)) & 0x030000ff;
-    ax = (ax | (ax << 8)) & 0x0300f00f;
-    ax = (ax | (ax << 4)) & 0x030c30c3;
-    ax = (ax | (ax << 2)) & 0x09249249;
-    let ay: i32 = (y | (y << 16)) & 0x030000ff;
-    ay = (ay | (ay << 8)) & 0x0300f00f;
-    ay = (ay | (ay << 4)) & 0x030c30c3;
-    ay = (ay | (ay << 2)) & 0x09249249;
-    let az: i32 = (z | (z << 16)) & 0x030000ff;
-    az = (az | (az << 8)) & 0x0300f00f;
-    az = (az | (az << 4)) & 0x030c30c3;
-    az = (az | (az << 2)) & 0x09249249;
-    let code: i32 = ax | (ay << 1) | (az << 2);
-    // Decode ALL THREE axes (X, Y, Z) back and verify full 3D Morton bijection,
-    // plus exercise PCG LCG state advance and deterministic fault scheduling.
-    let dx: i32 = code & 0x09249249;
-    dx = (dx | (dx >> 2)) & 0x030c30c3;
-    dx = (dx | (dx >> 4)) & 0x0300f00f;
-    dx = (dx | (dx >> 8)) & 0x030000ff;
-    dx = (dx | (dx >> 16)) & 0x000003ff;
-    let dy: i32 = (code >> 1) & 0x09249249;
-    dy = (dy | (dy >> 2)) & 0x030c30c3;
-    dy = (dy | (dy >> 4)) & 0x0300f00f;
-    dy = (dy | (dy >> 8)) & 0x030000ff;
-    dy = (dy | (dy >> 16)) & 0x000003ff;
-    let dz: i32 = (code >> 2) & 0x09249249;
-    dz = (dz | (dz >> 2)) & 0x030c30c3;
-    dz = (dz | (dz >> 4)) & 0x0300f00f;
-    dz = (dz | (dz >> 8)) & 0x030000ff;
-    dz = (dz | (dz >> 16)) & 0x000003ff;
-    let pcg: i64 = r1 * 6364136223846793005_i64 + 1442695040888963407_i64;
-    let fault_bit: i32 = (((seed_lo ^ (tick * 0x9e3779b9)) & 7) == 0) as i32;
-    state[0] = state[0] ^ code ^ (pcg as i32) ^ fault_bit;
-    if (dx != x) {
-        output[0] = 3;
-        output[4] = tick;
-        output[8] = dx;
-        output[12] = x;
-        return 3;
-    } else {
-        if (dy != y) {
-            output[0] = 4;
-            output[4] = tick;
-            output[8] = dy;
-            output[12] = y;
-            return 4;
-        } else {
-            if (dz != z) {
-                output[0] = 5;
-                output[4] = tick;
-                output[8] = dz;
-                output[12] = z;
-                return 5;
-            } else {
-                output[0] = 0;
-                output[4] = tick;
-                output[8] = code;
-                output[12] = code;
-                return 0;
-            }
-        }
+    let r: i64 = ((seed_lo as i64) & 0xffffffff_i64) | (((seed_hi as i64) & 0xffffffff_i64) << 32_i64);
+    r = r ^ (((tick as i64) & 0xffffffff_i64) << 16_i64) ^ 0x9e3779b97f4a7c15_i64;
+    r = r ^ ((r >> 12_i64) & 0x000fffffffffffff_i64);
+    r = r ^ (r << 25_i64);
+    r = r ^ ((r >> 27_i64) & 0x0000001fffffffff_i64);
+    // Encode all 3 axes (X=0, Y=1, Z=2) into 30-bit Morton code
+    let code: i32 = 0;
+    let i: i32 = 0;
+    let c: i32 = 0;
+    let a: i32 = 0;
+    while (i < 3) {
+        c = ((r >> ((i * 10) as i64)) as i32) & 0x3ff;
+        a = (c | (c << 16)) & 0x030000ff;
+        a = (a | (a << 8)) & 0x0300f00f;
+        a = (a | (a << 4)) & 0x030c30c3;
+        a = (a | (a << 2)) & 0x09249249;
+        code = code | (a << i);
+        i = i + 1;
     }
+    state[0] = state[0] ^ code;
+    // Decode all 3 axes (X=0, Y=1, Z=2) back and verify exact bijection
+    i = 0;
+    while (i < 3) {
+        c = ((r >> ((i * 10) as i64)) as i32) & 0x3ff;
+        a = (code >> i) & 0x09249249;
+        a = (a | (a >> 2)) & 0x030c30c3;
+        a = (a | (a >> 4)) & 0x0300f00f;
+        a = (a | (a >> 8)) & 0x030000ff;
+        a = (a | (a >> 16)) & 0x000003ff;
+        if (a != c) {
+            output[0] = 3 + i;
+            output[4] = tick;
+            output[8] = a;
+            output[12] = c;
+            return 3 + i;
+        }
+        i = i + 1;
+    }
+    output[0] = 0;
+    output[4] = tick;
+    output[8] = code;
+    output[12] = code;
+    return 0;
 }

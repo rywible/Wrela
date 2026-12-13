@@ -8,11 +8,23 @@
 // - `q12`:   signed 16-bit Q4.12 (`fracBits = 12`, `1.0 = 4096`; `+`/`-`/`*` rescale & saturate automatically)
 // - `bam16`: unsigned 16-bit binary angular measure (`0..65535` = `[0, 2*pi)`)
 
-// Linear interpolation in Q8.8 fixed-point: a + (b - a) * t
+// Overflow-free Q8.8 linear interpolation: a + floor((b - a) * t / 256), clamped to fix16.
+// Widens to i32 so extreme endpoints (e.g. a = -32768, b = 32767) never saturate `b - a`.
 @pure fn fix16_lerp(a: fix16, b: fix16, t: fix16) -> fix16 {
-    let diff: fix16 = b - a;
-    let scaled: fix16 = diff * t;
-    return a + scaled;
+    let ai: i32 = ((a as i32) << 16) >> 16;
+    let bi: i32 = ((b as i32) << 16) >> 16;
+    let ti: i32 = ((t as i32) << 16) >> 16;
+    let diff: i32 = bi - ai;
+    let res: i32 = ai + ((diff * ti) >> 8);
+    if (res < -32768) {
+        return (-32768) as fix16;
+    } else {
+        if (res > 32767) {
+            return 32767 as fix16;
+        } else {
+            return res as fix16;
+        }
+    }
 }
 
 // Clamp a fix16 value to [lo, hi]
@@ -28,20 +40,21 @@
     }
 }
 
-// Saturating Q1.15 multiply-accumulate
+// Saturating Q1.15 multiply-accumulate (uses built-in rescaled saturating q15 `*` and `+`)
 @pure fn q15_mac(acc: q15, a: q15, b: q15) -> q15 {
     let prod: q15 = a * b;
     return acc + prod;
 }
 
-// Q4.12 fixed-point product
+// Q4.12 fixed-point product (uses built-in rescaled saturating q12 `*`)
 @pure fn q12_mul(a: q12, b: q12) -> q12 {
     return a * b;
 }
 
-// 16-bit Binary Angular Measure (BAM16) wrapping difference
+// Exact modular 16-bit Binary Angular Measure (BAM16) wrapping difference: (b - a) mod 65536
 @pure fn bam16_wrap_delta(a: bam16, b: bam16) -> bam16 {
-    return b - a;
+    let d: i32 = ((b as i32) - (a as i32)) & 0x0000ffff;
+    return d as bam16;
 }
 
 // Expand low 10 bits of an i32 into every 3rd bit (bits 0, 3, 6, ..., 27)
@@ -118,9 +131,12 @@
     return extract16(s, 0) as i32;
 }
 
+// Full 32-bit lane 0 of `i32x4.dot_i16x8_s` (reconstructed from 16-bit halves, zero truncation)
 @pure fn v128_dot_lane0(a: v128, b: v128) -> i32 {
     let d: v128 = dot(a, b);
-    return extract16(d, 0) as i32;
+    let lo: i32 = (extract16(d, 0) as i32) & 0x0000ffff;
+    let hi: i32 = extract16(d, 1) as i32;
+    return lo | (hi << 16);
 }
 
 @pure fn v128_xor_popcnt_lane0(a: v128, b: v128) -> i32 {

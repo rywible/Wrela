@@ -521,12 +521,18 @@ fn cmd_test(args: &[String]) -> ExitCode {
     };
 
     if let Some(seed) = replay_seed {
+        let dt = dump_tick.unwrap_or(0);
+        let rt = rewind_to.unwrap_or(0);
+        if rt > dt {
+            eprintln!("error: --rewind-to ({rt}) must be <= --dump-tick ({dt})");
+            return ExitCode::from(2);
+        }
         match run_test_replay(
             &built.wasm_bytes,
             &built.mode,
             seed,
-            dump_tick.unwrap_or(0),
-            rewind_to.unwrap_or(0),
+            dt,
+            rt,
             spray_opts.fuel_limit,
             spray_opts.filter_fn.as_deref(),
         ) {
