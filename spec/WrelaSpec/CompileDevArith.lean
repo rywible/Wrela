@@ -1139,4 +1139,741 @@ theorem replace16_spec (a : BitVec 128) (lane : Nat) (hl : lane < 8) (v : BitVec
     · exact Nat.mod_lt _ (by decide)
     · exact Nat.mod_lt _ (by decide)
 
+/-! ## 5. Certified Fast-Path Arithmetic Lemmas (Phase 13 `optI32`) -/
+
+private theorem toIntOf_i32_eq_s32 (a : BitVec 128) :
+    Val.toIntOf .i32 a = WVal.s32 (BitVec.ofNat 32 a.toNat) := by
+  have hlt128 : a.toNat % 2 ^ 32 < 2 ^ 128 := by
+    have := Nat.mod_lt a.toNat (show 0 < 2 ^ 32 by decide); omega
+  unfold Val.toIntOf Val.toSigned Val.maskToWidth WVal.s32
+  simp only [Ty.scalarWidth, Ty.isSigned, show (32 : Nat) ≠ 0 by decide, ↓reduceIte,
+    BitVec.toNat_ofNat, Nat.mod_eq_of_lt hlt128]
+
+private theorem s32_ofInt_in_range (z : Int) (hlo : -(2 ^ 31 : Int) ≤ z) (hhi : z < 2 ^ 31) :
+    WVal.s32 (BitVec.ofInt 32 z) = z := by
+  unfold WVal.s32
+  rw [BitVec.toNat_ofInt]
+  by_cases hz : z < 0
+  · have hmod : z % ((2 ^ 32 : Nat) : Int) = z + 2 ^ 32 := by
+      have h := Int.emod_eq_of_lt (a := z + 2 ^ 32) (b := 2 ^ 32) (by omega) (by omega)
+      rw [Int.add_emod_right] at h; exact h
+    rw [hmod]
+    have hge : ¬((z + (2 ^ 32 : Int)).toNat < 2 ^ 31) := by omega
+    simp only [hge, ↓reduceIte]; omega
+  · have hmod : z % ((2 ^ 32 : Nat) : Int) = z := Int.emod_eq_of_lt (by omega) (by omega)
+    rw [hmod]
+    have hlt : z.toNat < 2 ^ 31 := by omega
+    simp only [hlt, ↓reduceIte]; omega
+
+private theorem bv32_ofInt_clampPack_i32 (z : Int) :
+    BitVec.ofInt 32 (max (-(2 ^ 31 : Int)) (min (2 ^ 31 - 1) z)) =
+      BitVec.ofNat 32 (BitVec.ofNat 128 (clampPack 32 true z).toNat).toNat := by
+  apply BitVec.eq_of_toNat_eq
+  simp only [clampPack, show (32 : Nat) ≠ 0 by decide, ↓reduceIte,
+    show (32 - 1 : Nat) = 31 by decide, BitVec.toNat_ofNat]
+  have hlt := (BitVec.ofInt 32 (max (-(2 ^ 31 : Int)) (min (2 ^ 31 - 1) z))).isLt
+  have hlt128 : (BitVec.ofInt 32 (max (-(2 ^ 31 : Int)) (min (2 ^ 31 - 1) z))).toNat < 2 ^ 128 := by omega
+  rw [Nat.mod_eq_of_lt hlt128, Nat.mod_eq_of_lt hlt]
+
+private theorem bv32_eq_ofInt_s32 (x : BitVec 32) : x = BitVec.ofInt 32 (WVal.s32 x) := by
+  apply BitVec.eq_of_toNat_eq
+  have hlt := x.isLt
+  unfold WVal.s32
+  rw [BitVec.toNat_ofInt]
+  split
+  · rename_i h
+    have hm : (x.toNat : Int) % (2 ^ 32 : Int) = (x.toNat : Int) :=
+      Int.emod_eq_of_lt (by omega) (by omega)
+    rw [show ((2 ^ 32 : Nat) : Int) = (2 ^ 32 : Int) by rfl, hm]; omega
+  · rename_i h
+    have hm : ((x.toNat : Int) - (2 ^ 32 : Int)) % (2 ^ 32 : Int) = (x.toNat : Int) := by
+      have h1 := Int.emod_eq_of_lt (a := (x.toNat : Int)) (b := 2 ^ 32) (by omega) (by omega)
+      rw [show (x.toNat : Int) - 2 ^ 32 = (x.toNat : Int) + (-1) * 2 ^ 32 by omega, Int.add_mul_emod_self_right]
+      exact h1
+    rw [show ((2 ^ 32 : Nat) : Int) = (2 ^ 32 : Int) by rfl, hm]; omega
+
+private theorem bv32_add_ofInt (x y : BitVec 32) :
+    x + y = BitVec.ofInt 32 (WVal.s32 x + WVal.s32 y) := by
+  conv => lhs; rw [bv32_eq_ofInt_s32 x, bv32_eq_ofInt_s32 y]
+  exact (BitVec.ofInt_add (n := 32) (WVal.s32 x) (WVal.s32 y)).symm
+
+private theorem bv32_sub_ofInt (x y : BitVec 32) :
+    x - y = BitVec.ofInt 32 (WVal.s32 x - WVal.s32 y) := by
+  conv => lhs; rw [bv32_eq_ofInt_s32 x, bv32_eq_ofInt_s32 y]
+  have h : BitVec.ofInt 32 (WVal.s32 x) - BitVec.ofInt 32 (WVal.s32 y) =
+      BitVec.ofInt 32 (WVal.s32 x - WVal.s32 y) := by
+    rw [BitVec.sub_eq_add_neg, ← BitVec.ofInt_neg, ← BitVec.ofInt_add]; rfl
+  exact h
+
+private theorem s32_bounds (x : BitVec 32) :
+    -(2 ^ 31 : Int) ≤ WVal.s32 x ∧ WVal.s32 x ≤ 2 ^ 31 - 1 := by
+  have hlt := x.isLt; unfold WVal.s32; split <;> omega
+
+theorem satAdd_i32_pos_rhs (a b : BitVec 128) (hb : 0 ≤ Val.toIntOf .i32 b) :
+    let a32 := BitVec.ofNat 32 a.toNat
+    let b32 := BitVec.ofNat 32 b.toNat
+    (if WVal.s32 a32 ≤ WVal.s32 (BitVec.ofInt 32 (2 ^ 31 - 1) - b32) then a32 + b32
+     else BitVec.ofInt 32 (2 ^ 31 - 1)) =
+    BitVec.ofNat 32 (satAdd .i32 a b).toNat := by
+  intro a32 b32
+  have ha_eq : Val.toIntOf .i32 a = WVal.s32 a32 := toIntOf_i32_eq_s32 a
+  have hb_eq : Val.toIntOf .i32 b = WVal.s32 b32 := toIntOf_i32_eq_s32 b
+  have ha_b := s32_bounds a32
+  have hb_b := s32_bounds b32
+  have hb0 : 0 ≤ WVal.s32 b32 := by rw [← hb_eq]; exact hb
+  have hth : WVal.s32 (BitVec.ofInt 32 (2 ^ 31 - 1) - b32) = (2 ^ 31 - 1) - WVal.s32 b32 := by
+    rw [bv32_sub_ofInt, s32_ofInt_in_range (2 ^ 31 - 1) (by omega) (by omega),
+      s32_ofInt_in_range _ (by omega) (by omega)]
+  change (if WVal.s32 a32 ≤ WVal.s32 (BitVec.ofInt 32 (2 ^ 31 - 1) - b32) then a32 + b32
+     else BitVec.ofInt 32 (2 ^ 31 - 1)) =
+    BitVec.ofNat 32 (BitVec.ofNat 128 (clampPack 32 true (Val.toIntOf .i32 a + Val.toIntOf .i32 b)).toNat).toNat
+  rw [← bv32_ofInt_clampPack_i32, ha_eq, hb_eq, hth, bv32_add_ofInt]
+  by_cases h : WVal.s32 a32 ≤ 2 ^ 31 - 1 - WVal.s32 b32
+  · rw [ite_eq_left h]; exact congrArg (BitVec.ofInt 32) (by omega)
+  · rw [ite_eq_right h]; exact congrArg (BitVec.ofInt 32) (by omega)
+
+theorem satAdd_i32_neg_rhs (a b : BitVec 128)
+    (hb1 : -(2 ^ 31 : Int) < Val.toIntOf .i32 b) (hb2 : Val.toIntOf .i32 b ≤ 0) :
+    let a32 := BitVec.ofNat 32 a.toNat
+    let b32 := BitVec.ofNat 32 b.toNat
+    (if WVal.s32 a32 ≥ WVal.s32 (BitVec.ofInt 32 (-(2 ^ 31 : Int)) - b32) then a32 + b32
+     else BitVec.ofInt 32 (-(2 ^ 31 : Int))) =
+    BitVec.ofNat 32 (satAdd .i32 a b).toNat := by
+  intro a32 b32
+  have ha_eq : Val.toIntOf .i32 a = WVal.s32 a32 := toIntOf_i32_eq_s32 a
+  have hb_eq : Val.toIntOf .i32 b = WVal.s32 b32 := toIntOf_i32_eq_s32 b
+  have ha_b := s32_bounds a32
+  have hb_b := s32_bounds b32
+  have hb1' : -(2 ^ 31 : Int) < WVal.s32 b32 := by rw [← hb_eq]; exact hb1
+  have hb2' : WVal.s32 b32 ≤ 0 := by rw [← hb_eq]; exact hb2
+  have hth : WVal.s32 (BitVec.ofInt 32 (-(2 ^ 31 : Int)) - b32) = -(2 ^ 31 : Int) - WVal.s32 b32 := by
+    rw [bv32_sub_ofInt, s32_ofInt_in_range (-(2 ^ 31 : Int)) (by omega) (by omega),
+      s32_ofInt_in_range _ (by omega) (by omega)]
+  change (if WVal.s32 a32 ≥ WVal.s32 (BitVec.ofInt 32 (-(2 ^ 31 : Int)) - b32) then a32 + b32
+     else BitVec.ofInt 32 (-(2 ^ 31 : Int))) =
+    BitVec.ofNat 32 (BitVec.ofNat 128 (clampPack 32 true (Val.toIntOf .i32 a + Val.toIntOf .i32 b)).toNat).toNat
+  rw [← bv32_ofInt_clampPack_i32, ha_eq, hb_eq, hth, bv32_add_ofInt]
+  by_cases h : WVal.s32 a32 ≥ -(2 ^ 31 : Int) - WVal.s32 b32
+  · rw [ite_eq_left h]; exact congrArg (BitVec.ofInt 32) (by omega)
+  · rw [ite_eq_right h]; exact congrArg (BitVec.ofInt 32) (by omega)
+
+theorem satSub_i32_pos_rhs (a b : BitVec 128) (hb : 0 ≤ Val.toIntOf .i32 b) :
+    let a32 := BitVec.ofNat 32 a.toNat
+    let b32 := BitVec.ofNat 32 b.toNat
+    (if WVal.s32 a32 ≥ WVal.s32 (BitVec.ofInt 32 (-(2 ^ 31 : Int)) + b32) then a32 - b32
+     else BitVec.ofInt 32 (-(2 ^ 31 : Int))) =
+    BitVec.ofNat 32 (satSub .i32 a b).toNat := by
+  intro a32 b32
+  have ha_eq : Val.toIntOf .i32 a = WVal.s32 a32 := toIntOf_i32_eq_s32 a
+  have hb_eq : Val.toIntOf .i32 b = WVal.s32 b32 := toIntOf_i32_eq_s32 b
+  have ha_b := s32_bounds a32
+  have hb_b := s32_bounds b32
+  have hb0 : 0 ≤ WVal.s32 b32 := by rw [← hb_eq]; exact hb
+  have hth : WVal.s32 (BitVec.ofInt 32 (-(2 ^ 31 : Int)) + b32) = -(2 ^ 31 : Int) + WVal.s32 b32 := by
+    rw [bv32_add_ofInt, s32_ofInt_in_range (-(2 ^ 31 : Int)) (by omega) (by omega),
+      s32_ofInt_in_range _ (by omega) (by omega)]
+  change (if WVal.s32 a32 ≥ WVal.s32 (BitVec.ofInt 32 (-(2 ^ 31 : Int)) + b32) then a32 - b32
+     else BitVec.ofInt 32 (-(2 ^ 31 : Int))) =
+    BitVec.ofNat 32 (BitVec.ofNat 128 (clampPack 32 true (Val.toIntOf .i32 a - Val.toIntOf .i32 b)).toNat).toNat
+  rw [← bv32_ofInt_clampPack_i32, ha_eq, hb_eq, hth, bv32_sub_ofInt]
+  by_cases h : WVal.s32 a32 ≥ -(2 ^ 31 : Int) + WVal.s32 b32
+  · rw [ite_eq_left h]; exact congrArg (BitVec.ofInt 32) (by omega)
+  · rw [ite_eq_right h]; exact congrArg (BitVec.ofInt 32) (by omega)
+
+theorem satSub_i32_neg_rhs (a b : BitVec 128)
+    (hb1 : -(2 ^ 31 : Int) < Val.toIntOf .i32 b) (hb2 : Val.toIntOf .i32 b ≤ 0) :
+    let a32 := BitVec.ofNat 32 a.toNat
+    let b32 := BitVec.ofNat 32 b.toNat
+    (if WVal.s32 a32 ≤ WVal.s32 (BitVec.ofInt 32 (2 ^ 31 - 1) + b32) then a32 - b32
+     else BitVec.ofInt 32 (2 ^ 31 - 1)) =
+    BitVec.ofNat 32 (satSub .i32 a b).toNat := by
+  intro a32 b32
+  have ha_eq : Val.toIntOf .i32 a = WVal.s32 a32 := toIntOf_i32_eq_s32 a
+  have hb_eq : Val.toIntOf .i32 b = WVal.s32 b32 := toIntOf_i32_eq_s32 b
+  have ha_b := s32_bounds a32
+  have hb_b := s32_bounds b32
+  have hb1' : -(2 ^ 31 : Int) < WVal.s32 b32 := by rw [← hb_eq]; exact hb1
+  have hb2' : WVal.s32 b32 ≤ 0 := by rw [← hb_eq]; exact hb2
+  have hth : WVal.s32 (BitVec.ofInt 32 (2 ^ 31 - 1) + b32) = (2 ^ 31 - 1) + WVal.s32 b32 := by
+    rw [bv32_add_ofInt, s32_ofInt_in_range (2 ^ 31 - 1) (by omega) (by omega),
+      s32_ofInt_in_range _ (by omega) (by omega)]
+  change (if WVal.s32 a32 ≤ WVal.s32 (BitVec.ofInt 32 (2 ^ 31 - 1) + b32) then a32 - b32
+     else BitVec.ofInt 32 (2 ^ 31 - 1)) =
+    BitVec.ofNat 32 (BitVec.ofNat 128 (clampPack 32 true (Val.toIntOf .i32 a - Val.toIntOf .i32 b)).toNat).toNat
+  rw [← bv32_ofInt_clampPack_i32, ha_eq, hb_eq, hth, bv32_sub_ofInt]
+  by_cases h : WVal.s32 a32 ≤ 2 ^ 31 - 1 + WVal.s32 b32
+  · rw [ite_eq_left h]; exact congrArg (BitVec.ofInt 32) (by omega)
+  · rw [ite_eq_right h]; exact congrArg (BitVec.ofInt 32) (by omega)
+
+theorem satAdd_i32_zero_rhs (a b : BitVec 128) (hb : Val.toIntOf .i32 b = 0) :
+    BitVec.ofNat 32 a.toNat = BitVec.ofNat 32 (satAdd .i32 a b).toNat := by
+  have ha_eq := toIntOf_i32_eq_s32 a
+  have ha_b := s32_bounds (BitVec.ofNat 32 a.toNat)
+  change BitVec.ofNat 32 a.toNat =
+    BitVec.ofNat 32 (BitVec.ofNat 128 (clampPack 32 true (Val.toIntOf .i32 a + Val.toIntOf .i32 b)).toNat).toNat
+  rw [← bv32_ofInt_clampPack_i32, hb, Int.add_zero, ha_eq]
+  rw [show max (-(2 ^ 31 : Int)) (min (2 ^ 31 - 1) (WVal.s32 (BitVec.ofNat 32 a.toNat))) =
+    WVal.s32 (BitVec.ofNat 32 a.toNat) by omega]
+  exact bv32_eq_ofInt_s32 _
+
+theorem satSub_i32_zero_rhs (a b : BitVec 128) (hb : Val.toIntOf .i32 b = 0) :
+    BitVec.ofNat 32 a.toNat = BitVec.ofNat 32 (satSub .i32 a b).toNat := by
+  have ha_eq := toIntOf_i32_eq_s32 a
+  have ha_b := s32_bounds (BitVec.ofNat 32 a.toNat)
+  change BitVec.ofNat 32 a.toNat =
+    BitVec.ofNat 32 (BitVec.ofNat 128 (clampPack 32 true (Val.toIntOf .i32 a - Val.toIntOf .i32 b)).toNat).toNat
+  rw [← bv32_ofInt_clampPack_i32, hb, Int.sub_zero, ha_eq]
+  rw [show max (-(2 ^ 31 : Int)) (min (2 ^ 31 - 1) (WVal.s32 (BitVec.ofNat 32 a.toNat))) =
+    WVal.s32 (BitVec.ofNat 32 a.toNat) by omega]
+  exact bv32_eq_ofInt_s32 _
+
+/-- For narrow signed scalar types (`w ∈ {8, 16}`), left-shifting into the MSB
+    of `i32` scales the exact signed value by `2 ^ (32 - w)`, preserving order! -/
+theorem s32_shl_narrow_signed (ty : Ty) (a : BitVec 128)
+    (hs : ty.isScalar = true) (hw : ty.scalarWidth < 32) (hsig : ty.isSigned = true)
+    (hlt : a.toNat < 2 ^ ty.scalarWidth) :
+    WVal.s32 (BitVec.ofNat 32 a.toNat <<< (32 - ty.scalarWidth)) =
+      (2 ^ (32 - ty.scalarWidth) : Int) * Val.toIntOf ty a := by
+  cases ty <;> first
+    | exact Bool.noConfusion hs
+    | exact Bool.noConfusion hsig
+    | exact absurd hw (by decide)
+    | (simp only [Ty.scalarWidth, Ty.isSigned] at hlt ⊢
+       have hlt32 : a.toNat < 2 ^ 32 := by omega
+       have hlt128 : a.toNat < 2 ^ 128 := by omega
+       unfold WVal.s32 Val.toIntOf Val.toSigned Val.maskToWidth
+       simp only [Ty.scalarWidth, Ty.isSigned, BitVec.toNat_shiftLeft, BitVec.toNat_ofNat,
+         Nat.shiftLeft_eq, Nat.mod_eq_of_lt hlt32, Nat.mod_eq_of_lt hlt128,
+         Nat.mod_eq_of_lt hlt, ↓reduceIte, show (8 : Nat) ≠ 0 by decide, show (16 : Nat) ≠ 0 by decide]
+       first
+       | (have hm : a.toNat * 2 ^ 24 < 2 ^ 32 := by omega
+          rw [Nat.mod_eq_of_lt hm]
+          by_cases h1 : a.toNat < 128 <;> simp [h1] <;> omega)
+       | (have hm : a.toNat * 2 ^ 16 < 2 ^ 32 := by omega
+          rw [Nat.mod_eq_of_lt hm]
+          by_cases h1 : a.toNat < 32768 <;> simp [h1] <;> omega))
+
+/-- For narrow unsigned scalar types (`u8`, `u16`, `bam16`), the raw `i32`
+    representation is in `[0, 65535] < 2^31`, so `WVal.s32` equals `Val.toIntOf`. -/
+theorem s32_narrow_unsigned (ty : Ty) (a : BitVec 128)
+    (hs : ty.isScalar = true) (hw : ty.scalarWidth < 32) (huns : ty.isSigned = false)
+    (hlt : a.toNat < 2 ^ ty.scalarWidth) :
+    WVal.s32 (BitVec.ofNat 32 a.toNat) = Val.toIntOf ty a := by
+  cases ty <;> first
+    | exact Bool.noConfusion hs
+    | exact Bool.noConfusion huns
+    | exact absurd hw (by decide)
+    | (simp only [Ty.scalarWidth] at hlt ⊢
+       have hlt31 : a.toNat < 2 ^ 31 := by omega
+       have hlt32 : a.toNat < 2 ^ 32 := by omega
+       have hlt128 : a.toNat < 2 ^ 128 := by omega
+       unfold WVal.s32 Val.toIntOf Val.toUnsigned Val.maskToWidth
+       simp only [Ty.scalarWidth, Ty.isSigned, BitVec.toNat_ofNat,
+         Nat.mod_eq_of_lt hlt32, Nat.mod_eq_of_lt hlt128, Nat.mod_eq_of_lt hlt,
+         hlt31, ↓reduceIte, Bool.false_eq_true])
+
+/-- Reference single-byte popcount matching `lanePopcnt8`. -/
+def bytePopcntRef (byte : Nat) : Nat :=
+  ((List.range 8).filter (fun i => Nat.testBit byte i)).length
+
+/-- Single-byte SWAR popcount matching `bytePopcntRef` over all 256 byte values. -/
+def swarPopcntByte (b : Nat) : Nat :=
+  let s1 := b - ((b / 2) &&& 0x55)
+  let s2 := (s1 &&& 0x33) + ((s1 / 4) &&& 0x33)
+  (s2 + (s2 / 16)) &&& 0x0f
+
+private def allUnder16 (f : Nat → Bool) : Bool :=
+  f 0 && f 1 && f 2 && f 3 && f 4 && f 5 && f 6 && f 7 &&
+  f 8 && f 9 && f 10 && f 11 && f 12 && f 13 && f 14 && f 15
+
+private theorem allUnder16_sound (f : Nat → Bool) (h : allUnder16 f = true) (k : Nat) (hk : k < 16) :
+    f k = true := by
+  unfold allUnder16 at h
+  simp only [Bool.and_eq_true] at h
+  match k with
+  | 0 => exact h.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1
+  | 1 => exact h.1.1.1.1.1.1.1.1.1.1.1.1.1.1.2
+  | 2 => exact h.1.1.1.1.1.1.1.1.1.1.1.1.1.2
+  | 3 => exact h.1.1.1.1.1.1.1.1.1.1.1.1.2
+  | 4 => exact h.1.1.1.1.1.1.1.1.1.1.1.2
+  | 5 => exact h.1.1.1.1.1.1.1.1.1.1.2
+  | 6 => exact h.1.1.1.1.1.1.1.1.1.2
+  | 7 => exact h.1.1.1.1.1.1.1.1.2
+  | 8 => exact h.1.1.1.1.1.1.1.2
+  | 9 => exact h.1.1.1.1.1.1.2
+  | 10 => exact h.1.1.1.1.1.2
+  | 11 => exact h.1.1.1.1.2
+  | 12 => exact h.1.1.1.2
+  | 13 => exact h.1.1.2
+  | 14 => exact h.1.2
+  | 15 => exact h.2
+  | k + 16 => omega
+
+private def allUnder256 (f : Nat → Bool) : Bool :=
+  allUnder16 (fun hi => allUnder16 (fun lo => f (hi * 16 + lo)))
+
+private theorem allUnder256_sound (f : Nat → Bool) (h : allUnder256 f = true) (b : Nat) (hb : b < 256) :
+    f b = true := by
+  have h1 := allUnder16_sound _ h (b / 16) (by omega)
+  have h2 := allUnder16_sound _ h1 (b % 16) (by omega)
+  have heq : b / 16 * 16 + b % 16 = b := by omega
+  rwa [heq] at h2
+
+private def swarByteAllOk (b : Nat) : Bool :=
+  let s1 := b - ((b / 2) &&& 0x55)
+  let s2 := (s1 &&& 0x33) + ((s1 / 4) &&& 0x33)
+  decide (((b / 2) &&& 0x55) ≤ b) &&
+  decide (s2 < 69) &&
+  decide (s2 % 16 ≤ 4) &&
+  decide (swarPopcntByte b = bytePopcntRef b) &&
+  allUnder16 (fun hi => decide (((s2 + (s2 / 16) + hi * 16) % 256) &&& 0x0f = swarPopcntByte b))
+
+private theorem swarByteAllOk_true : allUnder256 swarByteAllOk = true := by decide
+
+/-- 64-bit SWAR parallel 8-lane byte popcount value. -/
+def swarPopcnt64Val (x : BitVec 64) : BitVec 64 :=
+  let s1 := x - ((x >>> 1) &&& BitVec.ofNat 64 0x5555555555555555)
+  let s2 := (s1 &&& BitVec.ofNat 64 0x3333333333333333) + ((s1 >>> 2) &&& BitVec.ofNat 64 0x3333333333333333)
+  (s2 + (s2 >>> 4)) &&& BitVec.ofNat 64 0x0f0f0f0f0f0f0f0f
+
+private theorem swar_mask_rep (m : Nat) (hm : m < 256) :
+    ∀ k : Nat, ∀ j < k,
+      (((List.range k).foldl (fun acc i => acc + m * 256 ^ i) 0) / 256 ^ j) % 256 = m := by
+  intro k
+  induction k with
+  | zero => intro j hj; omega
+  | succ k ih =>
+      intro j hj
+      rw [List.range_succ, List.foldl_append, List.foldl_cons, List.foldl_nil]
+      let base := (List.range k).foldl (fun acc i => acc + m * 256 ^ i) 0
+      change ((base + m * 256 ^ k) / 256 ^ j) % 256 = m
+      have hbase_lt : base < 256 ^ k := by
+        clear ih hj
+        dsimp only [base]
+        induction k with
+        | zero => simp
+        | succ r ihr =>
+            rw [List.range_succ, List.foldl_append, List.foldl_cons, List.foldl_nil]
+            have : 256 ^ (r + 1) = 256 ^ r + 255 * 256 ^ r := by rw [Nat.pow_succ]; omega
+            have hmul : m * 256 ^ r ≤ 255 * 256 ^ r := Nat.mul_le_mul_right _ (by omega)
+            omega
+      by_cases hjk : j < k
+      · have hpow : 256 ^ k = 256 ^ j * 256 ^ (k - j) := by rw [← Nat.pow_add, Nat.add_sub_of_le (by omega)]
+        have hge1 : 1 ≤ k - j := by omega
+        have h256 : 256 ∣ 256 ^ (k - j) := by
+          obtain ⟨d, hd⟩ : ∃ d, k - j = d + 1 := ⟨k - j - 1, by omega⟩
+          rw [hd, Nat.pow_succ]; exact Nat.dvd_mul_left 256 _
+        obtain ⟨q, hq⟩ := h256
+        have hdiv : (base + m * 256 ^ k) / 256 ^ j = base / 256 ^ j + m * 256 ^ (k - j) := by
+          rw [hpow, ← Nat.mul_assoc, Nat.mul_comm m (256 ^ j), Nat.mul_assoc,
+            Nat.add_mul_div_left _ _ (Nat.pow_pos (by decide : 0 < 256))]
+        rw [hdiv, hq, ← Nat.mul_assoc, Nat.mul_right_comm m 256 q, Nat.mul_comm (m * q) 256,
+          Nat.add_mul_mod_self_left]
+        exact ih j hjk
+      · have hjeq : j = k := by omega
+        subst hjeq
+        rw [Nat.add_mul_div_right _ _ (Nat.pow_pos (by decide : 0 < 256)),
+          Nat.div_eq_of_lt hbase_lt, Nat.zero_add, Nat.mod_eq_of_lt hm]
+
+private theorem nat_byte_sub_no_borrow (a b : Nat)
+    (hnb : ∀ i, (b / 256 ^ i) % 256 ≤ (a / 256 ^ i) % 256) :
+    ∀ k i, i < k → a < 256 ^ k → b < 256 ^ k →
+      ((a - b) / 256 ^ i) % 256 = (a / 256 ^ i) % 256 - (b / 256 ^ i) % 256 := by
+  intro k
+  induction k generalizing a b with
+  | zero => intro i hi; omega
+  | succ k ih =>
+      intro i hi ha hb
+      have h0 := hnb 0
+      simp only [Nat.pow_zero, Nat.div_one] at h0
+      have hdmA := Nat.div_add_mod a 256
+      have hdmB := Nat.div_add_mod b 256
+      have hq_le : b / 256 ≤ a / 256 := by
+        have hgen : ∀ n (x y : Nat), x < 256 ^ n → y < 256 ^ n →
+            (∀ j, (y / 256 ^ j) % 256 ≤ (x / 256 ^ j) % 256) → y ≤ x := by
+          intro n
+          induction n with
+          | zero => intro x y hx hy _; simp at hx hy; omega
+          | succ m ihm =>
+              intro x y hx hy hle
+              have hm0 := hle 0; simp at hm0
+              have hrec := ihm (x / 256) (y / 256)
+                (Nat.div_lt_of_lt_mul (by rw [Nat.pow_succ, Nat.mul_comm] at hx; exact hx))
+                (Nat.div_lt_of_lt_mul (by rw [Nat.pow_succ, Nat.mul_comm] at hy; exact hy))
+                (fun j => by
+                  have h := hle (j + 1)
+                  rwa [Nat.pow_succ, Nat.mul_comm, ← Nat.div_div_eq_div_mul,
+                    ← Nat.div_div_eq_div_mul] at h)
+              omega
+        exact hgen k (a / 256) (b / 256)
+          (Nat.div_lt_of_lt_mul (by rw [Nat.pow_succ, Nat.mul_comm] at ha; exact ha))
+          (Nat.div_lt_of_lt_mul (by rw [Nat.pow_succ, Nat.mul_comm] at hb; exact hb))
+          (fun j => by
+            have h := hnb (j + 1)
+            rwa [Nat.pow_succ, Nat.mul_comm, ← Nat.div_div_eq_div_mul, ← Nat.div_div_eq_div_mul] at h)
+      have hsub_eq : a - b = 256 * (a / 256 - b / 256) + (a % 256 - b % 256) := by omega
+      have hr_lt : a % 256 - b % 256 < 256 := by have := Nat.mod_lt a (by decide : 0 < 256); omega
+      cases i with
+      | zero =>
+          simp only [Nat.pow_zero, Nat.div_one]
+          rw [hsub_eq, Nat.mul_add_mod_self_left, Nat.mod_eq_of_lt hr_lt]
+      | succ i' =>
+          have hdiv_sub : (a - b) / 256 = a / 256 - b / 256 := by
+            rw [hsub_eq, Nat.mul_add_div (by decide : 0 < 256), Nat.div_eq_of_lt hr_lt, Nat.add_zero]
+          rw [Nat.pow_succ, Nat.mul_comm (256 ^ i') 256, ← Nat.div_div_eq_div_mul,
+            ← Nat.div_div_eq_div_mul, ← Nat.div_div_eq_div_mul, hdiv_sub]
+          exact ih (a / 256) (b / 256) (fun j => by
+            have h := hnb (j + 1)
+            rwa [Nat.pow_succ, Nat.mul_comm, ← Nat.div_div_eq_div_mul, ← Nat.div_div_eq_div_mul] at h)
+            i' (by omega)
+            (Nat.div_lt_of_lt_mul (by rw [Nat.pow_succ, Nat.mul_comm] at ha; exact ha))
+            (Nat.div_lt_of_lt_mul (by rw [Nat.pow_succ, Nat.mul_comm] at hb; exact hb))
+
+private theorem nat_byte_add_no_carry (a b : Nat)
+    (hnc : ∀ i, (a / 256 ^ i) % 256 + (b / 256 ^ i) % 256 < 256) :
+    ∀ k i, i < k →
+      ((a + b) / 256 ^ i) % 256 = (a / 256 ^ i) % 256 + (b / 256 ^ i) % 256 := by
+  intro k
+  induction k generalizing a b with
+  | zero => intro i hi; omega
+  | succ k ih =>
+      intro i hi
+      have h0 := hnc 0; simp only [Nat.pow_zero, Nat.div_one] at h0
+      have hdmA := Nat.div_add_mod a 256
+      have hdmB := Nat.div_add_mod b 256
+      have hadd_eq : a + b = 256 * (a / 256 + b / 256) + (a % 256 + b % 256) := by omega
+      cases i with
+      | zero =>
+          simp only [Nat.pow_zero, Nat.div_one]
+          rw [hadd_eq, Nat.mul_add_mod_self_left, Nat.mod_eq_of_lt h0]
+      | succ i' =>
+          have hdiv_add : (a + b) / 256 = a / 256 + b / 256 := by
+            rw [hadd_eq, Nat.mul_add_div (by decide : 0 < 256), Nat.div_eq_of_lt h0, Nat.add_zero]
+          rw [Nat.pow_succ, Nat.mul_comm (256 ^ i') 256, ← Nat.div_div_eq_div_mul,
+            ← Nat.div_div_eq_div_mul, ← Nat.div_div_eq_div_mul, hdiv_add]
+          exact ih (a / 256) (b / 256) (fun j => by
+            have h := hnc (j + 1)
+            rwa [Nat.pow_succ, Nat.mul_comm, ← Nat.div_div_eq_div_mul, ← Nat.div_div_eq_div_mul] at h)
+            i' (by omega)
+
+private theorem nat_byte_and (a b i : Nat) :
+    ((a &&& b) / 256 ^ i) % 256 = ((a / 256 ^ i) % 256) &&& ((b / 256 ^ i) % 256) := by
+  apply Nat.eq_of_testBit_eq
+  intro t
+  have h256 : (256 : Nat) ^ i = 2 ^ (8 * i) := by rw [show (256 : Nat) = 2 ^ 8 by decide, ← Nat.pow_mul]
+  rw [h256, show (256 : Nat) = 2 ^ 8 by decide, Nat.testBit_mod_two_pow, Nat.testBit_and,
+    Nat.testBit_mod_two_pow, Nat.testBit_mod_two_pow,
+    Nat.testBit_div_two_pow, Nat.testBit_div_two_pow, Nat.testBit_div_two_pow, Nat.testBit_and]
+  cases decide (t < 8) <;> cases a.testBit (8 * i + t) <;> cases b.testBit (8 * i + t) <;> rfl
+
+private theorem nat_byte_div_and (a s m i : Nat)
+    (hs : s ≤ 8) (hm : m < 2 ^ (8 - s)) :
+    (((a / 2 ^ s) / 256 ^ i) % 256) &&& m = (((a / 256 ^ i) % 256) / 2 ^ s) &&& m := by
+  apply Nat.eq_of_testBit_eq
+  intro t
+  have h256 : (256 : Nat) ^ i = 2 ^ (8 * i) := by rw [show (256 : Nat) = 2 ^ 8 by decide, ← Nat.pow_mul]
+  rw [Nat.testBit_and, Nat.testBit_and]
+  by_cases ht : t < 8 - s
+  · have ht8 : t < 8 := by omega
+    have hts8 : s + t < 8 := by omega
+    rw [h256, show (256 : Nat) = 2 ^ 8 by decide, Nat.testBit_mod_two_pow,
+      Nat.testBit_div_two_pow, Nat.testBit_div_two_pow, Nat.testBit_div_two_pow,
+      Nat.testBit_mod_two_pow, Nat.testBit_div_two_pow]
+    simp only [decide_eq_true ht8, Bool.true_and, show decide (t + s < 8) = true from decide_eq_true (by omega)]
+    exact congrArg (fun k => a.testBit k && m.testBit t) (by omega)
+  · have hm0 : m.testBit t = false :=
+      Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le hm (Nat.pow_le_pow_right (by decide : 0 < 2) (by omega)))
+    simp [hm0]
+
+private theorem swar_step1_le (b : Nat) (hb : b < 256) : ((b / 2) &&& 0x55) ≤ b := by
+  have h := allUnder256_sound swarByteAllOk swarByteAllOk_true b hb
+  unfold swarByteAllOk at h; simp only [Bool.and_eq_true, decide_eq_true_eq] at h; exact h.1.1.1.1
+
+private theorem swar_step2_add_lt (b : Nat) (hb : b < 256) :
+    let s1 := b - ((b / 2) &&& 0x55)
+    (s1 &&& 0x33) + ((s1 / 4) &&& 0x33) < 69 := by
+  have h := allUnder256_sound swarByteAllOk swarByteAllOk_true b hb
+  unfold swarByteAllOk at h; simp only [Bool.and_eq_true, decide_eq_true_eq] at h; exact h.1.1.1.2
+
+private theorem swar_step2_low4 (b : Nat) (hb : b < 256) :
+    let s1 := b - ((b / 2) &&& 0x55)
+    (((s1 &&& 0x33) + ((s1 / 4) &&& 0x33)) % 16) ≤ 4 := by
+  have h := allUnder256_sound swarByteAllOk swarByteAllOk_true b hb
+  unfold swarByteAllOk at h; simp only [Bool.and_eq_true, decide_eq_true_eq] at h; exact h.1.1.2
+
+private theorem swarPopcntByte_eq_ref (b : Nat) (hb : b < 256) :
+    swarPopcntByte b = bytePopcntRef b := by
+  have h := allUnder256_sound swarByteAllOk swarByteAllOk_true b hb
+  unfold swarByteAllOk at h; simp only [Bool.and_eq_true, decide_eq_true_eq] at h; exact h.1.2
+
+private theorem swar_step3_byte_eq (b : Nat) (hb : b < 256) (hi : Nat) (hhi : hi < 16) :
+    let s1 := b - ((b / 2) &&& 0x55)
+    let s2 := (s1 &&& 0x33) + ((s1 / 4) &&& 0x33)
+    ((s2 + (s2 / 16) + hi * 16) % 256) &&& 0x0f = swarPopcntByte b := by
+  have h := allUnder256_sound swarByteAllOk swarByteAllOk_true b hb
+  unfold swarByteAllOk at h; simp only [Bool.and_eq_true] at h
+  exact of_decide_eq_true (allUnder16_sound _ h.2 hi hhi)
+
+private theorem nat_byte_sub_no_borrow_all (a b : Nat) (ha : a < 256 ^ 8) (hb : b < 256 ^ 8)
+    (hnb : ∀ i < 8, (b / 256 ^ i) % 256 ≤ (a / 256 ^ i) % 256) :
+    b ≤ a ∧ ∀ i < 8, ((a - b) / 256 ^ i) % 256 = (a / 256 ^ i) % 256 - (b / 256 ^ i) % 256 := by
+  have hall : ∀ i, (b / 256 ^ i) % 256 ≤ (a / 256 ^ i) % 256 := by
+    intro i
+    by_cases hi : i < 8
+    · exact hnb i hi
+    · have hge : 256 ^ 8 ≤ 256 ^ i := Nat.pow_le_pow_right (by decide : 0 < 256) (by omega)
+      rw [Nat.div_eq_of_lt (by omega : b < 256 ^ i), Nat.zero_mod]
+      exact Nat.zero_le _
+  have hle : b ≤ a := by
+    have hgen : ∀ n (x y : Nat), x < 256 ^ n → y < 256 ^ n →
+        (∀ j, (y / 256 ^ j) % 256 ≤ (x / 256 ^ j) % 256) → y ≤ x := by
+      intro n
+      induction n with
+      | zero => intro x y hx hy _; simp at hx hy; omega
+      | succ m ihm =>
+          intro x y hx hy hle'
+          have hm0 := hle' 0; simp at hm0
+          have hrec := ihm (x / 256) (y / 256)
+            (Nat.div_lt_of_lt_mul (by rw [Nat.pow_succ, Nat.mul_comm] at hx; exact hx))
+            (Nat.div_lt_of_lt_mul (by rw [Nat.pow_succ, Nat.mul_comm] at hy; exact hy))
+            (fun j => by
+              have h := hle' (j + 1)
+              rwa [Nat.pow_succ, Nat.mul_comm, ← Nat.div_div_eq_div_mul, ← Nat.div_div_eq_div_mul] at h)
+          omega
+    exact hgen 8 a b ha hb hall
+  exact ⟨hle, fun i hi => nat_byte_sub_no_borrow a b hall 8 i hi ha hb⟩
+
+private theorem nat_byte_add_no_carry_all (a b : Nat) (ha : a < 256 ^ 8) (hb : b < 256 ^ 8)
+    (hnc : ∀ i < 8, (a / 256 ^ i) % 256 + (b / 256 ^ i) % 256 < 256) :
+    a + b < 256 ^ 8 ∧ ∀ i < 8, ((a + b) / 256 ^ i) % 256 = (a / 256 ^ i) % 256 + (b / 256 ^ i) % 256 := by
+  have hall : ∀ i, (a / 256 ^ i) % 256 + (b / 256 ^ i) % 256 < 256 := by
+    intro i
+    by_cases hi : i < 8
+    · exact hnc i hi
+    · have hge : 256 ^ 8 ≤ 256 ^ i := Nat.pow_le_pow_right (by decide : 0 < 256) (by omega)
+      rw [Nat.div_eq_of_lt (by omega : a < 256 ^ i), Nat.div_eq_of_lt (by omega : b < 256 ^ i)]
+      decide
+  have hlt : a + b < 256 ^ 8 := by
+    have hgen : ∀ n (x y : Nat), x < 256 ^ n → y < 256 ^ n →
+        (∀ j, (x / 256 ^ j) % 256 + (y / 256 ^ j) % 256 < 256) → x + y < 256 ^ n := by
+      intro n
+      induction n with
+      | zero => intro x y hx hy _; simp at hx hy; omega
+      | succ m ihm =>
+          intro x y hx hy hnc'
+          have hm0 := hnc' 0; simp at hm0
+          have hrec := ihm (x / 256) (y / 256)
+            (Nat.div_lt_of_lt_mul (by rw [Nat.pow_succ, Nat.mul_comm] at hx; exact hx))
+            (Nat.div_lt_of_lt_mul (by rw [Nat.pow_succ, Nat.mul_comm] at hy; exact hy))
+            (fun j => by
+              have h := hnc' (j + 1)
+              rwa [Nat.pow_succ, Nat.mul_comm, ← Nat.div_div_eq_div_mul, ← Nat.div_div_eq_div_mul] at h)
+          rw [Nat.pow_succ]
+          omega
+    exact hgen 8 a b ha hb hall
+  exact ⟨hlt, fun i hi => nat_byte_add_no_carry a b hall 8 i hi⟩
+
+theorem swarPopcnt64Val_byte (x : BitVec 64) (i : Nat) (hi : i < 8) :
+    ((swarPopcnt64Val x).toNat / 256 ^ i) % 256 = bytePopcntRef ((x.toNat / 256 ^ i) % 256) := by
+  have hx64 : x.toNat < 256 ^ 8 := by simpa [show (256 : Nat) ^ 8 = 2 ^ 64 by decide] using x.isLt
+  have hm55 : ∀ j < 8, ((0x5555555555555555 : Nat) / 256 ^ j) % 256 = 0x55 := by
+    intro j hj
+    have hrep : (0x5555555555555555 : Nat) = (List.range 8).foldl (fun acc k => acc + 0x55 * 256 ^ k) 0 := by decide
+    rw [hrep]; exact swar_mask_rep 0x55 (by decide) 8 j hj
+  have hm33 : ∀ j < 8, ((0x3333333333333333 : Nat) / 256 ^ j) % 256 = 0x33 := by
+    intro j hj
+    have hrep : (0x3333333333333333 : Nat) = (List.range 8).foldl (fun acc k => acc + 0x33 * 256 ^ k) 0 := by decide
+    rw [hrep]; exact swar_mask_rep 0x33 (by decide) 8 j hj
+  have hm0f : ∀ j < 8, ((0x0f0f0f0f0f0f0f0f : Nat) / 256 ^ j) % 256 = 0x0f := by
+    intro j hj
+    have hrep : (0x0f0f0f0f0f0f0f0f : Nat) = (List.range 8).foldl (fun acc k => acc + 0x0f * 256 ^ k) 0 := by decide
+    rw [hrep]; exact swar_mask_rep 0x0f (by decide) 8 j hj
+  let m1 : BitVec 64 := (x >>> 1) &&& BitVec.ofNat 64 0x5555555555555555
+  have hm1_toNat : m1.toNat = (x.toNat / 2) &&& 0x5555555555555555 := by
+    simp only [m1, BitVec.toNat_and, BitVec.toNat_ushiftRight, BitVec.toNat_ofNat,
+      Nat.shiftRight_eq_div_pow, Nat.pow_one,
+      Nat.mod_eq_of_lt (by decide : 0x5555555555555555 < 2 ^ 64)]
+  have hm1_byte : ∀ j < 8, (m1.toNat / 256 ^ j) % 256 = (((x.toNat / 256 ^ j) % 256) / 2) &&& 0x55 := by
+    intro j hj
+    rw [hm1_toNat, nat_byte_and, hm55 j hj]
+    exact nat_byte_div_and x.toNat 1 0x55 j (by decide) (by decide)
+  have hs1_nb := nat_byte_sub_no_borrow_all x.toNat m1.toNat hx64
+    (by simpa [show (256 : Nat) ^ 8 = 2 ^ 64 by decide] using m1.isLt)
+    (fun j hj => by
+      rw [hm1_byte j hj]
+      exact swar_step1_le _ (Nat.mod_lt _ (by decide)))
+  let s1 : BitVec 64 := x - m1
+  have hs1_toNat : s1.toNat = x.toNat - m1.toNat := by
+    rw [BitVec.toNat_sub_of_le (BitVec.le_def.mpr hs1_nb.1)]
+  have hs1_byte : ∀ j < 8, (s1.toNat / 256 ^ j) % 256 =
+      ((x.toNat / 256 ^ j) % 256) - ((((x.toNat / 256 ^ j) % 256) / 2) &&& 0x55) := by
+    intro j hj
+    rw [hs1_toNat, hs1_nb.2 j hj, hm1_byte j hj]
+  let a2 : BitVec 64 := s1 &&& BitVec.ofNat 64 0x3333333333333333
+  let b2 : BitVec 64 := (s1 >>> 2) &&& BitVec.ofNat 64 0x3333333333333333
+  have ha2_byte : ∀ j < 8, (a2.toNat / 256 ^ j) % 256 = ((s1.toNat / 256 ^ j) % 256) &&& 0x33 := by
+    intro j hj
+    simp only [a2, BitVec.toNat_and, BitVec.toNat_ofNat,
+      Nat.mod_eq_of_lt (by decide : 0x3333333333333333 < 2 ^ 64)]
+    rw [nat_byte_and, hm33 j hj]
+  have hb2_byte : ∀ j < 8, (b2.toNat / 256 ^ j) % 256 = (((s1.toNat / 256 ^ j) % 256) / 4) &&& 0x33 := by
+    intro j hj
+    simp only [b2, BitVec.toNat_and, BitVec.toNat_ushiftRight, BitVec.toNat_ofNat,
+      Nat.shiftRight_eq_div_pow, show (2 : Nat) ^ 2 = 4 by decide,
+      Nat.mod_eq_of_lt (by decide : 0x3333333333333333 < 2 ^ 64)]
+    rw [nat_byte_and, hm33 j hj]
+    exact nat_byte_div_and s1.toNat 2 0x33 j (by decide) (by decide)
+  have hs2_nc := nat_byte_add_no_carry_all a2.toNat b2.toNat
+    (by simpa [show (256 : Nat) ^ 8 = 2 ^ 64 by decide] using a2.isLt)
+    (by simpa [show (256 : Nat) ^ 8 = 2 ^ 64 by decide] using b2.isLt)
+    (fun j hj => by
+      rw [ha2_byte j hj, hb2_byte j hj, hs1_byte j hj]
+      have h69 := swar_step2_add_lt ((x.toNat / 256 ^ j) % 256) (Nat.mod_lt _ (by decide))
+      omega)
+  let s2 : BitVec 64 := a2 + b2
+  have hs2_toNat : s2.toNat = a2.toNat + b2.toNat := by
+    rw [BitVec.toNat_add, Nat.mod_eq_of_lt (by simpa [show (256 : Nat) ^ 8 = 2 ^ 64 by decide] using hs2_nc.1)]
+  have hs2_byte : ∀ j < 8, (s2.toNat / 256 ^ j) % 256 =
+      let b := (x.toNat / 256 ^ j) % 256
+      let s1b := b - ((b / 2) &&& 0x55)
+      (s1b &&& 0x33) + ((s1b / 4) &&& 0x33) := by
+    intro j hj
+    rw [hs2_toNat, hs2_nc.2 j hj, ha2_byte j hj, hb2_byte j hj, hs1_byte j hj]
+  let b3 : BitVec 64 := s2 >>> 4
+  have hb3_byte : ∀ j < 8, ∃ hi_n : Nat, hi_n < 16 ∧
+      (b3.toNat / 256 ^ j) % 256 = ((s2.toNat / 256 ^ j) % 256) / 16 + hi_n * 16 ∧
+      (s2.toNat / 256 ^ j) % 256 + (b3.toNat / 256 ^ j) % 256 < 256 := by
+    intro j hj
+    have hb3_toNat : b3.toNat = s2.toNat / 16 := by
+      simp only [b3, BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow, show (2 : Nat) ^ 4 = 16 by decide]
+    have hs2_lt : (s2.toNat / 256 ^ j) % 256 < 69 := by
+      rw [hs2_byte j hj]; exact swar_step2_add_lt _ (Nat.mod_lt _ (by decide))
+    have hdiv_eq : (s2.toNat / 16) / 256 ^ j = (s2.toNat / 256 ^ j) / 16 := by
+      rw [Nat.div_div_eq_div_mul, Nat.mul_comm, ← Nat.div_div_eq_div_mul]
+    let q := s2.toNat / 256 ^ j
+    have hq_split : q / 16 = (q / 256) * 16 + (q % 256) / 16 := by omega
+    have hmod_eq : (q / 16) % 256 = (q % 256) / 16 + ((q / 256) % 16) * 16 := by
+      rw [hq_split]; omega
+    have hnext_lt : (q / 256) % 16 ≤ 4 := by
+      have hqdiv : q / 256 = s2.toNat / 256 ^ (j + 1) := by
+        simp only [q, Nat.pow_succ, Nat.div_div_eq_div_mul]
+      by_cases hj1 : j + 1 < 8
+      · have hmod256 : (q / 256) % 16 = ((s2.toNat / 256 ^ (j + 1)) % 256) % 16 := by
+          rw [hqdiv, show (256 : Nat) = 16 * 16 by decide, Nat.mod_mul_right_mod]
+        rw [hmod256, hs2_byte (j + 1) hj1]
+        exact swar_step2_low4 _ (Nat.mod_lt _ (by decide))
+      · have hj7 : j = 7 := by omega
+        subst hj7
+        have hs2_lt64 : s2.toNat < 256 ^ 8 := by simpa [show (256 : Nat) ^ 8 = 2 ^ 64 by decide] using s2.isLt
+        rw [hqdiv, Nat.div_eq_of_lt hs2_lt64]; decide
+    refine ⟨(q / 256) % 16, by omega, ?_, ?_⟩
+    · rw [hb3_toNat, hdiv_eq, hmod_eq]
+    · rw [hb3_toNat, hdiv_eq, hmod_eq]; omega
+  have hs3_nc := nat_byte_add_no_carry_all s2.toNat b3.toNat
+    (by simpa [show (256 : Nat) ^ 8 = 2 ^ 64 by decide] using s2.isLt)
+    (by simpa [show (256 : Nat) ^ 8 = 2 ^ 64 by decide] using b3.isLt)
+    (fun j hj => by obtain ⟨_, _, _, hlt⟩ := hb3_byte j hj; exact hlt)
+  have hsum_toNat : (s2 + b3).toNat = s2.toNat + b3.toNat := by
+    rw [BitVec.toNat_add, Nat.mod_eq_of_lt (by simpa [show (256 : Nat) ^ 8 = 2 ^ 64 by decide] using hs3_nc.1)]
+  change (((s2 + b3) &&& BitVec.ofNat 64 0x0f0f0f0f0f0f0f0f).toNat / 256 ^ i) % 256 = _
+  rw [BitVec.toNat_and, BitVec.toNat_ofNat,
+    Nat.mod_eq_of_lt (by decide : 0x0f0f0f0f0f0f0f0f < 2 ^ 64),
+    nat_byte_and, hm0f i hi, hsum_toNat, hs3_nc.2 i hi]
+  obtain ⟨hi_n, hhi_lt, hbi_eq, hsum_lt256⟩ := hb3_byte i hi
+  rw [hbi_eq] at hsum_lt256 ⊢
+  rw [hs2_byte i hi] at hsum_lt256 ⊢
+  have hst3 := swar_step3_byte_eq ((x.toNat / 256 ^ i) % 256) (Nat.mod_lt _ (by decide)) hi_n hhi_lt
+  have hpop := swarPopcntByte_eq_ref ((x.toNat / 256 ^ i) % 256) (Nat.mod_lt _ (by decide))
+  rw [← hpop, ← hst3]
+  dsimp only at hsum_lt256 ⊢
+  congr 1
+  have hsum_lt' : (((x.toNat / 256 ^ i) % 256 - ((x.toNat / 256 ^ i) % 256 / 2 &&& 0x55) &&& 0x33) +
+      (((x.toNat / 256 ^ i) % 256 - ((x.toNat / 256 ^ i) % 256 / 2 &&& 0x55)) / 4 &&& 0x33) +
+      (((x.toNat / 256 ^ i) % 256 - ((x.toNat / 256 ^ i) % 256 / 2 &&& 0x55) &&& 0x33) +
+      (((x.toNat / 256 ^ i) % 256 - ((x.toNat / 256 ^ i) % 256 / 2 &&& 0x55)) / 4 &&& 0x33)) / 16 +
+      hi_n * 16) < 256 := by omega
+  rw [Nat.mod_eq_of_lt hsum_lt']
+  omega
+
+/-- Combining the two 64-bit SWAR popcount halves into a `v128` matches
+    `(evalLane .popcnt8 a b).1` bit-for-bit. -/
+theorem swarPopcnt64_v128_eq_evalLane_popcnt8 (a b : BitVec 128) :
+    let lo64 := swarPopcnt64Val (BitVec.ofNat 64 (a.toNat % 2 ^ 64))
+    let hi64 := swarPopcnt64Val (BitVec.ofNat 64 (a.toNat / 2 ^ 64 % 2 ^ 64))
+    BitVec.ofNat 128 (lo64.toNat + hi64.toNat * 2 ^ 64) = (evalLane .popcnt8 a b).1 := by
+  intro lo64 hi64
+  have hbytes : ∀ i < 16,
+      ((BitVec.ofNat 128 (lo64.toNat + hi64.toNat * 2 ^ 64)).toNat / 256 ^ i) % 256 =
+      bytePopcntRef ((a.toNat / 256 ^ i) % 256) := by
+    intro i hi
+    have hlt128 : lo64.toNat + hi64.toNat * 2 ^ 64 < 2 ^ 128 := by
+      have h1 := lo64.isLt; have h2 := hi64.isLt; omega
+    rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt hlt128]
+    by_cases hi8 : i < 8
+    · have hpow : 2 ^ 64 = 256 ^ i * 256 ^ (8 - i) := by
+        rw [show (2 : Nat) ^ 64 = 256 ^ 8 by decide, ← Nat.pow_add, Nat.add_sub_of_le (by omega)]
+      have hdiv256 : 256 ∣ 256 ^ (8 - i) := by
+        obtain ⟨d, hd⟩ : ∃ d, 8 - i = d + 1 := ⟨8 - i - 1, by omega⟩
+        rw [hd, Nat.pow_succ]; exact Nat.dvd_mul_left 256 _
+      obtain ⟨q, hq⟩ := hdiv256
+      have hdiv : (lo64.toNat + hi64.toNat * 2 ^ 64) / 256 ^ i =
+          lo64.toNat / 256 ^ i + hi64.toNat * 256 ^ (8 - i) := by
+        rw [hpow, ← Nat.mul_assoc, Nat.mul_comm hi64.toNat (256 ^ i), Nat.mul_assoc,
+          Nat.add_mul_div_left _ _ (Nat.pow_pos (by decide : 0 < 256))]
+      rw [hdiv, hq, ← Nat.mul_assoc, Nat.mul_right_comm hi64.toNat 256 q,
+        Nat.mul_comm (hi64.toNat * q) 256, Nat.add_mul_mod_self_left]
+      have hb := swarPopcnt64Val_byte (BitVec.ofNat 64 (a.toNat % 2 ^ 64)) i hi8
+      have hmod64 : ((BitVec.ofNat 64 (a.toNat % 2 ^ 64)).toNat / 256 ^ i) % 256 =
+          (a.toNat / 256 ^ i) % 256 := by
+        rw [BitVec.toNat_ofNat, Nat.mod_mod]
+        have hdm := Nat.div_add_mod a.toNat (2 ^ 64)
+        have hdiv' : a.toNat / 256 ^ i = (a.toNat / 2 ^ 64) * 256 ^ (8 - i) + (a.toNat % 2 ^ 64) / 256 ^ i := by
+          have : a.toNat = 256 ^ i * ((a.toNat / 2 ^ 64) * 256 ^ (8 - i)) + a.toNat % 2 ^ 64 := by
+            rw [← Nat.mul_assoc, Nat.mul_comm (256 ^ i), Nat.mul_assoc, ← hpow]; omega
+          conv => lhs; rw [this]
+          rw [Nat.mul_add_div (Nat.pow_pos (by decide : 0 < 256))]
+        rw [hdiv', hq, ← Nat.mul_assoc, Nat.mul_right_comm (a.toNat / 2 ^ 64) 256 q,
+          Nat.mul_comm ((a.toNat / 2 ^ 64) * q) 256, Nat.mul_add_mod_self_left]
+      rw [← hmod64]; exact hb
+    · have hi' : i - 8 < 8 := by omega
+      have hpow : 256 ^ i = 2 ^ 64 * 256 ^ (i - 8) := by
+        rw [show (2 : Nat) ^ 64 = 256 ^ 8 by decide, ← Nat.pow_add, Nat.add_sub_of_le (by omega)]
+      rw [hpow, ← Nat.div_div_eq_div_mul,
+        Nat.add_mul_div_right _ _ (by decide : 0 < 2 ^ 64),
+        Nat.div_eq_of_lt lo64.isLt, Nat.zero_add]
+      have hb := swarPopcnt64Val_byte (BitVec.ofNat 64 (a.toNat / 2 ^ 64 % 2 ^ 64)) (i - 8) hi'
+      have hhi64 : (BitVec.ofNat 64 (a.toNat / 2 ^ 64 % 2 ^ 64)).toNat = a.toNat / 2 ^ 64 := by
+        have hlt64 : a.toNat / 2 ^ 64 < 2 ^ 64 := by have := a.isLt; omega
+        rw [BitVec.toNat_ofNat, Nat.mod_mod, Nat.mod_eq_of_lt hlt64]
+      rw [hhi64] at hb
+      rw [← Nat.div_div_eq_div_mul]
+      exact hb
+  have h1 : BitVec.ofNat 128 (lo64.toNat + hi64.toNat * 2 ^ 64) =
+      packBytes128 (encodeLE 16 (BitVec.ofNat 128 (lo64.toNat + hi64.toNat * 2 ^ 64)).toNat) := by
+    unfold packBytes128
+    rw [decodeLE_encodeLE]
+    apply BitVec.eq_of_toNat_eq
+    simp only [BitVec.toNat_ofNat, show (256 : Nat) ^ 16 = 2 ^ 128 by decide, Nat.mod_mod]
+  rw [h1]
+  simp only [evalLane, lanePopcnt8]
+  congr 1
+  apply List.ext_getElem
+  · simp [bytesOf128, encodeLE_length]
+  · intro i hlen1 hlen2
+    have hi16 : i < 16 := by simpa [encodeLE_length] using hlen1
+    have hpow8 : (2 : Nat) ^ (8 * i) = 256 ^ i := by rw [Nat.pow_mul]
+    have hg1 : (encodeLE 16 (BitVec.ofNat 128 (lo64.toNat + hi64.toNat * 2 ^ 64)).toNat)[i]'hlen1 =
+        ((BitVec.ofNat 128 (lo64.toNat + hi64.toNat * 2 ^ 64)).toNat / 256 ^ i) % 256 := by
+      have := encodeLE_getD_eq 16 (BitVec.ofNat 128 (lo64.toNat + hi64.toNat * 2 ^ 64)).toNat i hi16
+      rw [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem hlen1, Option.getD_some, hpow8] at this
+      exact this
+    have hlenA : i < (bytesOf128 a).length := by simpa [bytesOf128, encodeLE_length] using hi16
+    have hbyte : (bytesOf128 a)[i]'hlenA = (a.toNat / 256 ^ i) % 256 := by
+      have := encodeLE_getD_eq 16 a.toNat i hi16
+      rw [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem (by simpa [bytesOf128] using hlenA),
+        Option.getD_some, hpow8] at this
+      exact this
+    rw [hg1, List.getElem_map, hbyte]
+    exact hbytes i hi16
+
 end WrelaSpec

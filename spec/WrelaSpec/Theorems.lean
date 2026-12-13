@@ -75,11 +75,11 @@ theorem storesOnlyC_findArm (prog : CoreProg) (n : Nat) (arms : ArmList)
     storesOnlyC prog n b = true :=
   List.all_eq_true.mp hall b (mem_armBodies_of_findArm arms tag b hfind)
 
-/-- Facts about a single successful checked store. -/
-theorem store_result_facts {k : FnKind} {m m' : Mem} (hm : m.WF)
-    {s : SliceRef} {bs : ByteArray} {others : List SliceRef}
+/-- Facts about a single successful checked store under arbitrary segment sizes `sz`. -/
+theorem store_result_facts_sz {sz : Segment → Nat} {k : FnKind} {m m' : Mem}
+    (hm : m.WFSz sz) {s : SliceRef} {bs : ByteArray} {others : List SliceRef}
     (h : storeBytes k m s bs others = some m') :
-    m'.WF ∧ getSeg m' .table = getSeg m .table ∧
+    m'.WFSz sz ∧ getSeg m' .table = getSeg m .table ∧
     getSeg m' .input = getSeg m .input ∧
     ((s.seg = .scratch ∨ s.seg = .evalSeg) →
       getSeg m' .state = getSeg m .state ∧
@@ -93,7 +93,7 @@ theorem store_result_facts {k : FnKind} {m m' : Mem} (hm : m.WF)
     intro he
     rw [he, input_never_writable k] at hperm
     cases hperm
-  refine ⟨storeBytes_WF hm h,
+  refine ⟨storeBytes_WFSz hm h,
     storeBytes_preserves_other_seg hne_table h,
     storeBytes_preserves_other_seg hne_input h, ?_⟩
   intro hseg
@@ -104,13 +104,23 @@ theorem store_result_facts {k : FnKind} {m m' : Mem} (hm : m.WF)
   exact ⟨storeBytes_preserves_other_seg hne_state h,
     storeBytes_preserves_other_seg hne_output h⟩
 
-theorem eval_preservation : ∀ fuel : Nat,
+theorem store_result_facts {k : FnKind} {m m' : Mem} (hm : m.WF)
+    {s : SliceRef} {bs : ByteArray} {others : List SliceRef}
+    (h : storeBytes k m s bs others = some m') :
+    m'.WF ∧ getSeg m' .table = getSeg m .table ∧
+    getSeg m' .input = getSeg m .input ∧
+    ((s.seg = .scratch ∨ s.seg = .evalSeg) →
+      getSeg m' .state = getSeg m .state ∧
+      getSeg m' .output = getSeg m .output) :=
+  store_result_facts_sz hm h
+
+theorem eval_preservation_sz (sz : Segment → Nat) : ∀ fuel : Nat,
     (∀ (B : Nat) (prog : CoreProg) (kind : FnKind)
       (slices : List SliceRef) (env : Env) (mem : Mem) (stmt : CoreStmt)
       (r : Env × Mem × CovMask × Flow),
-      fuel + 1 ≤ B → mem.WF →
+      fuel + 1 ≤ B → mem.WFSz sz →
       evalStmt prog fuel kind slices env mem stmt = some r →
-      (r.2.1.WF ∧ getSeg r.2.1 .table = getSeg mem .table ∧
+      (r.2.1.WFSz sz ∧ getSeg r.2.1 .table = getSeg mem .table ∧
         getSeg r.2.1 .input = getSeg mem .input) ∧
       (storesOnlyC prog B stmt = true →
         getSeg r.2.1 .state = getSeg mem .state ∧
@@ -119,10 +129,10 @@ theorem eval_preservation : ∀ fuel : Nat,
       (slices : List SliceRef) (count : Nat) (env : Env) (mem : Mem)
       (cond : CoreExpr) (body : CoreStmt)
       (r : Env × Mem × CovMask × Flow),
-      fuel + 1 ≤ B → mem.WF →
+      fuel + 1 ≤ B → mem.WFSz sz →
       evalWhile prog fuel kind slices count env mem cond body
         = some r →
-      (r.2.1.WF ∧ getSeg r.2.1 .table = getSeg mem .table ∧
+      (r.2.1.WFSz sz ∧ getSeg r.2.1 .table = getSeg mem .table ∧
         getSeg r.2.1 .input = getSeg mem .input) ∧
       (storesOnlyC prog B body = true →
         getSeg r.2.1 .state = getSeg mem .state ∧
@@ -284,7 +294,7 @@ theorem eval_preservation : ∀ fuel : Nat,
                               | some m2 =>
                                   simp [hstore] at heval
                                   obtain ⟨rfl, rfl, rfl, rfl⟩ := heval
-                                  have hfacts := store_result_facts hWF
+                                  have hfacts := store_result_facts_sz hWF
                                     (s := { slice with off := slice.off + bi.toNat, len := ty.sizeOf }) hstore
                                   refine ⟨⟨hfacts.1, hfacts.2.1,
                                     hfacts.2.2.1⟩, fun hOnly => ?_⟩
@@ -562,6 +572,31 @@ theorem eval_preservation : ∀ fuel : Nat,
                                 (hbRes.2 hOnly).1,
                                 (hwRes.2 hOnly).2.trans
                                 (hbRes.2 hOnly).2⟩
+
+theorem eval_preservation : ∀ fuel : Nat,
+    (∀ (B : Nat) (prog : CoreProg) (kind : FnKind)
+      (slices : List SliceRef) (env : Env) (mem : Mem) (stmt : CoreStmt)
+      (r : Env × Mem × CovMask × Flow),
+      fuel + 1 ≤ B → mem.WF →
+      evalStmt prog fuel kind slices env mem stmt = some r →
+      (r.2.1.WF ∧ getSeg r.2.1 .table = getSeg mem .table ∧
+        getSeg r.2.1 .input = getSeg mem .input) ∧
+      (storesOnlyC prog B stmt = true →
+        getSeg r.2.1 .state = getSeg mem .state ∧
+        getSeg r.2.1 .output = getSeg mem .output)) ∧
+    (∀ (B : Nat) (prog : CoreProg) (kind : FnKind)
+      (slices : List SliceRef) (count : Nat) (env : Env) (mem : Mem)
+      (cond : CoreExpr) (body : CoreStmt)
+      (r : Env × Mem × CovMask × Flow),
+      fuel + 1 ≤ B → mem.WF →
+      evalWhile prog fuel kind slices count env mem cond body
+        = some r →
+      (r.2.1.WF ∧ getSeg r.2.1 .table = getSeg mem .table ∧
+        getSeg r.2.1 .input = getSeg mem .input) ∧
+      (storesOnlyC prog B body = true →
+        getSeg r.2.1 .state = getSeg mem .state ∧
+        getSeg r.2.1 .output = getSeg mem .output)) :=
+  eval_preservation_sz segSize
 
 /-- Determinism: `evalStep` is a function, so two successful runs
     from identical inputs agree on memory, coverage, value, and

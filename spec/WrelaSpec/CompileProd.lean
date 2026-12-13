@@ -42,10 +42,10 @@ theorem exportNamesOkBool_sound (prog : CoreProg) (h : exportNamesOkBool prog = 
   simp [heq] at h1
 
 /-- Decidable well-typedness and certification precondition for post-comptime
-    `CoreProg` values (`RuntimeProgOk`). -/
-def runtimeProgOkBool (prog : CoreProg) : Bool :=
+    `CoreProg` values under parameterized `MemoryLayout L` (`RuntimeProgOkLayout`). -/
+def runtimeProgOkBoolLayout (L : MemoryLayout) (prog : CoreProg) : Bool :=
   checkProg prog &&
-  decide (progSize prog ≤ 1000) &&
+  decide (progSize prog ≤ L.maxAstNodes) &&
   listNoDup (prog.fns.map CoreFn.name) &&
   exportNamesOkBool prog &&
   prog.fns.all (fun f =>
@@ -56,9 +56,13 @@ def runtimeProgOkBool (prog : CoreProg) : Bool :=
     (f.retTy == .void || definitelyReturns f.body) &&
     runtimeStmtOk prog scope f.retTy false f.body)
 
-theorem runtimeProgOkBool_sound (prog : CoreProg) (h : runtimeProgOkBool prog = true) :
-    RuntimeProgOk prog := by
-  unfold runtimeProgOkBool at h
+abbrev runtimeProgOkBool (prog : CoreProg) : Bool :=
+  runtimeProgOkBoolLayout MemoryLayout.defaultMicro prog
+
+theorem runtimeProgOkBoolLayout_sound (L : MemoryLayout) (prog : CoreProg)
+    (h : runtimeProgOkBoolLayout L prog = true) :
+    RuntimeProgOkLayout L prog := by
+  unfold runtimeProgOkBoolLayout at h
   simp only [Bool.and_eq_true, decide_eq_true_eq] at h
   obtain ⟨⟨⟨⟨hck, hsz⟩, hnd⟩, hexp⟩, hfns⟩ := h
   refine ⟨hck, hsz, (listNoDup_iff_nodup _).mp hnd, exportNamesOkBool_sound prog hexp, ?_⟩
@@ -69,6 +73,10 @@ theorem runtimeProgOkBool_sound (prog : CoreProg) (h : runtimeProgOkBool prog = 
   refine ⟨(listNoDup_iff_nodup _).mp hsnd, ?_, hret, hdef, hst⟩
   intro p hp
   exact List.all_eq_true.mp hsty p hp
+
+theorem runtimeProgOkBool_sound (prog : CoreProg) (h : runtimeProgOkBool prog = true) :
+    RuntimeProgOk prog :=
+  runtimeProgOkBoolLayout_sound MemoryLayout.defaultMicro prog h
 
 /-! ## 2. Certified Rewrite Trace & Linear-Time Replayer -/
 
@@ -319,22 +327,23 @@ theorem rvsdgProgEq_sound (a b : RvsdgProg) (h : rvsdgProgEq a b = true) : a = b
           subst htb
           rfl
 
-/-- Trusted witness validator: verifies that `trace` is non-empty, that an
-    untrusted optimized candidate `cand` is reached from `orig` by replaying
-    the explicit `trace` of certified Tier 1 / Tier 2 rules, AND that `cand`
-    remains post-comptime well-typed and within the certified proof budget
-    (`runtimeProgOkBool`). -/
-def validateWitness (orig cand : CoreProg) (trace : RewriteTrace) : Bool :=
+/-- Trusted witness validator under parameterized `MemoryLayout L`: verifies
+    that `trace` is non-empty, that `cand` is reached from `orig` by replaying
+    `trace`, AND that `cand` passes `runtimeProgOkBoolLayout L`. -/
+def validateWitnessLayout (L : MemoryLayout) (orig cand : CoreProg) (trace : RewriteTrace) : Bool :=
   !trace.isEmpty &&
   (match replayRewrites (lowerProg orig) trace with
    | some r' => rvsdgProgEq r' (lowerProg cand)
    | none => false) &&
-  runtimeProgOkBool cand
+  runtimeProgOkBoolLayout L cand
 
-theorem validateWitness_sound (orig cand : CoreProg) (trace : RewriteTrace)
-    (h : validateWitness orig cand trace = true) :
-    ProgRefines orig cand ∧ RuntimeProgOk cand := by
-  unfold validateWitness at h
+abbrev validateWitness (orig cand : CoreProg) (trace : RewriteTrace) : Bool :=
+  validateWitnessLayout MemoryLayout.defaultMicro orig cand trace
+
+theorem validateWitnessLayout_sound (L : MemoryLayout) (orig cand : CoreProg) (trace : RewriteTrace)
+    (h : validateWitnessLayout L orig cand trace = true) :
+    ProgRefines orig cand ∧ RuntimeProgOkLayout L cand := by
+  unfold validateWitnessLayout at h
   simp only [Bool.and_eq_true] at h
   obtain ⟨⟨_, hrep⟩, hok⟩ := h
   cases hr : replayRewrites (lowerProg orig) trace with
@@ -345,7 +354,12 @@ theorem validateWitness_sound (orig cand : CoreProg) (trace : RewriteTrace)
       subst heq
       have href := replayRewrites_sound trace (lowerProg orig) (lowerProg cand) hr
       simp only [liftProg_lowerProg] at href
-      exact ⟨href, runtimeProgOkBool_sound cand hok⟩
+      exact ⟨href, runtimeProgOkBoolLayout_sound L cand hok⟩
+
+theorem validateWitness_sound (orig cand : CoreProg) (trace : RewriteTrace)
+    (h : validateWitness orig cand trace = true) :
+    ProgRefines orig cand ∧ RuntimeProgOk cand :=
+  validateWitnessLayout_sound MemoryLayout.defaultMicro orig cand trace h
 
 /-- Function index targeted by a `RewriteStep`. -/
 def rewriteStepFnIdx : RewriteStep → Nat
@@ -380,66 +394,62 @@ structure ProdOutput where
   core : CoreProg
   wasm : ByteArray
 
-/-- Trusted `Prod` compiler wrapper around an untrusted optimization witness
-    `(cand, trace)`.
-    * Certification precondition: `orig` must satisfy `runtimeProgOkBool orig = true`
-      (ill-typed or over-budget programs fail compilation rather than emitting
-      uncertified Wasm).
-    * If `cand? = some (cand, trace)` passes `validateWitness orig cand trace`
-      AND satisfies `allHotKernelsOptimized orig trace hotKernels`, emits
-      `compileDevBytes cand` with `mode = .optimized`.
-    * Otherwise, if `strictProd = true` (`--strict-prod`), FAILS (`none`) with
-      zero silent fallback to `compileDev`.
-    * Otherwise (`strictProd = false`), safely falls back to `compileDevBytes orig`
-      with `mode = .fallbackDev`.
-    * Note on refinement directionality: `ProgRefines` is one-directional
-      forward behavioral refinement matching `CompileDevSound.lean`'s forward
-      simulation convention (every successful terminating `evalStep` of `orig`
-      is preserved bit-for-bit in `out.core` and `out.wasm`). -/
-def compileProd (orig : CoreProg) (cand? : Option (CoreProg × RewriteTrace))
+/-- Trusted `Prod` compiler parameterized by `MemoryLayout L`:
+    * Requires `L.valid = true` and `runtimeProgOkBoolLayout L orig = true`.
+    * Emits certified overflow-free `i32` lowering (`optI32 = true`) for
+      `.optimized` candidates and conservative `optI32 = false` fallback
+      (`compileDevLayoutBytes L false orig`) when `strictProd = false`. -/
+def compileProdLayout (L : MemoryLayout) (orig : CoreProg)
+    (cand? : Option (CoreProg × RewriteTrace))
     (strictProd : Bool) (hotKernels : List String := []) : Option ProdOutput :=
-  if !runtimeProgOkBool orig then
+  if !L.valid || !runtimeProgOkBoolLayout L orig then
     none
   else
     match cand? with
     | some (cand, trace) =>
-        if validateWitness orig cand trace && allHotKernelsOptimized orig trace hotKernels then
-          some { mode := .optimized, core := cand, wasm := compileDevBytes cand }
+        if validateWitnessLayout L orig cand trace && allHotKernelsOptimized orig trace hotKernels then
+          some { mode := .optimized, core := cand, wasm := compileDevLayoutBytes L true cand }
         else if strictProd then
           none
         else
-          some { mode := .fallbackDev, core := orig, wasm := compileDevBytes orig }
+          some { mode := .fallbackDev, core := orig, wasm := compileDevLayoutBytes L false orig }
     | none =>
         if strictProd then
           none
         else
-          some { mode := .fallbackDev, core := orig, wasm := compileDevBytes orig }
+          some { mode := .fallbackDev, core := orig, wasm := compileDevLayoutBytes L false orig }
 
-/-- Single-pass trace compilation when the untrusted optimizer supplies a
-    `RewriteTrace` directly: replays `trace` ONCE (no redundant second replay),
-    never labels an empty trace `.optimized`, checks `allHotKernelsOptimized`,
-    and enforces `--strict-prod` zero-fallback semantics. -/
-def compileProdFromTrace (orig : CoreProg) (trace : RewriteTrace)
+def compileProd (orig : CoreProg) (cand? : Option (CoreProg × RewriteTrace))
     (strictProd : Bool) (hotKernels : List String := []) : Option ProdOutput :=
-  if !runtimeProgOkBool orig then
+  compileProdLayout MemoryLayout.defaultMicro orig cand? strictProd hotKernels
+
+/-- Single-pass trace compilation parameterized by `MemoryLayout L` with
+    certified overflow-free `i32` lowering (`optI32 = true`) on `.optimized`. -/
+def compileProdFromTraceLayout (L : MemoryLayout) (orig : CoreProg) (trace : RewriteTrace)
+    (strictProd : Bool) (hotKernels : List String := []) : Option ProdOutput :=
+  if !L.valid || !runtimeProgOkBoolLayout L orig then
     none
   else if !trace.isEmpty && allHotKernelsOptimized orig trace hotKernels then
     match replayRewrites (lowerProg orig) trace with
     | some r' =>
         let cand := liftProg r'
-        if runtimeProgOkBool cand then
-          some { mode := .optimized, core := cand, wasm := compileDevBytes cand }
+        if runtimeProgOkBoolLayout L cand then
+          some { mode := .optimized, core := cand, wasm := compileDevLayoutBytes L true cand }
         else if strictProd then
           none
         else
-          some { mode := .fallbackDev, core := orig, wasm := compileDevBytes orig }
+          some { mode := .fallbackDev, core := orig, wasm := compileDevLayoutBytes L false orig }
     | none =>
         if strictProd then none
-        else some { mode := .fallbackDev, core := orig, wasm := compileDevBytes orig }
+        else some { mode := .fallbackDev, core := orig, wasm := compileDevLayoutBytes L false orig }
   else if strictProd then
     none
   else
-    some { mode := .fallbackDev, core := orig, wasm := compileDevBytes orig }
+    some { mode := .fallbackDev, core := orig, wasm := compileDevLayoutBytes L false orig }
+
+def compileProdFromTrace (orig : CoreProg) (trace : RewriteTrace)
+    (strictProd : Bool) (hotKernels : List String := []) : Option ProdOutput :=
+  compileProdFromTraceLayout MemoryLayout.defaultMicro orig trace strictProd hotKernels
 
 /-- End-to-end raw-source `.Wrela` `Prod` compilation pipeline:
     `oraclePipeline` (`lex → parse → desugar → elaborateComptime`) →
@@ -458,7 +468,8 @@ theorem compileProd_strict_no_fallback (orig : CoreProg)
     (hotKernels : List String := [])
     (h : compileProd orig cand? true hotKernels = some out) :
     out.mode = .optimized := by
-  unfold compileProd at h
+  unfold compileProd compileProdLayout at h
+  simp only [defaultMicro_valid, Bool.not_true, Bool.false_or] at h
   by_cases ho : runtimeProgOkBool orig = true
   · simp only [ho, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at h
     cases cand? with
@@ -472,12 +483,78 @@ theorem compileProd_strict_no_fallback (orig : CoreProg)
   · have hof : runtimeProgOkBool orig = false := Bool.eq_false_iff.mpr ho
     simp [hof] at h
 
-/-- **Universal Certified `Prod` Soundness Theorem (`compileProd_sound`)**:
-    Every `.wasm` binary emitted by `compileProd` (whether `.optimized` via
-    validated rewrite replay or `.fallbackDev`) passes the binary audit AND
+/-- **Universal Certified `Prod` Soundness Theorem over Parameterized `MemoryLayout L`**:
+    Every `.wasm` binary emitted by `compileProdLayout L` (whether `.optimized`
+    with `optI32 = true` or `.fallbackDev`) passes `passesBinaryAudit` AND
     forward-simulates `orig`'s `evalStep` semantics bit-for-bit on return value,
-    linear memory (`wasmMemOf m2`), and `stateHash` over arbitrary well-formed
-    initial memory `mem`. -/
+    linear memory (`wasmMemOfLayout L m2`), and `stateHash`. -/
+theorem compileProd_sound_layout (L : MemoryLayout) (orig : CoreProg)
+    (cand? : Option (CoreProg × RewriteTrace)) (strictProd : Bool)
+    (out : ProdOutput) (hotKernels : List String := [])
+    (hcomp : compileProdLayout L orig cand? strictProd hotKernels = some out) :
+    L.valid = true ∧
+    ProgRefines orig out.core ∧
+    RuntimeProgOkLayout L out.core ∧
+    passesBinaryAudit out.wasm = true ∧
+    ∀ (fnName : String) (mem : Mem) (fuel : Nat) (m2 : Mem) (cov : CovMask) (v : Val),
+      mem.WFLayout L →
+      evalStep orig fnName mem fuel = some (m2, cov, v) →
+      ∃ (mod : AuditModule) (f : CoreFn) (wfuel : Nat),
+        lookupFn out.core fnName = some f ∧
+        wellFormedAudit mod = true ∧
+        decodeAuditWasm out.wasm = some mod ∧
+        evalWasmCallMem mod (sanitizeExportName fnName)
+          (f.params.map (fun p => WVal.zeroOf (tyToWTy p.2)))
+          (wasmMemOfLayout L mem) wfuel =
+          some ([wasmValOfTy f.retTy v], wasmMemOfLayout L m2) ∧
+        m2.WFLayout L ∧
+        stateHashBytes (ofBytesList ((wasmMemOfLayout L m2).take L.stateBytes)) = stateHash m2 := by
+  have hcore : L.valid = true ∧ ProgRefines orig out.core ∧ RuntimeProgOkLayout L out.core ∧
+      ∃ optI32, out.wasm = compileDevLayoutBytes L optI32 out.core := by
+    unfold compileProdLayout at hcomp
+    by_cases hLv : L.valid = true
+    · simp only [hLv, Bool.not_true, Bool.false_or] at hcomp
+      by_cases ho : runtimeProgOkBoolLayout L orig = true
+      · simp only [ho, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hcomp
+        have hokOrig := runtimeProgOkBoolLayout_sound L orig ho
+        cases cand? with
+        | none =>
+            cases strictProd with
+            | true => simp at hcomp
+            | false =>
+                simp only [Bool.false_eq_true, ↓reduceIte, Option.some.injEq] at hcomp
+                subst hcomp
+                exact ⟨hLv, progRefines_refl orig, hokOrig, false, rfl⟩
+        | some p =>
+            obtain ⟨cand, trace⟩ := p
+            by_cases hv : (validateWitnessLayout L orig cand trace && allHotKernelsOptimized orig trace hotKernels) = true
+            · simp only [hv, ↓reduceIte, Option.some.injEq] at hcomp
+              subst hcomp
+              have hv1 : validateWitnessLayout L orig cand trace = true := (Bool.and_eq_true _ _).mp hv |>.1
+              obtain ⟨href, hokCand⟩ := validateWitnessLayout_sound L orig cand trace hv1
+              exact ⟨hLv, href, hokCand, true, rfl⟩
+            · have hvf : (validateWitnessLayout L orig cand trace && allHotKernelsOptimized orig trace hotKernels) = false :=
+                Bool.eq_false_iff.mpr hv
+              cases strictProd with
+              | true => simp [hvf] at hcomp
+              | false =>
+                  simp only [hvf, Bool.false_eq_true, ↓reduceIte, Option.some.injEq] at hcomp
+                  subst hcomp
+                  exact ⟨hLv, progRefines_refl orig, hokOrig, false, rfl⟩
+      · have hof : runtimeProgOkBoolLayout L orig = false := Bool.eq_false_iff.mpr ho
+        simp [hof] at hcomp
+    · have hLf : L.valid = false := Bool.eq_false_iff.mpr hLv
+      simp [hLf] at hcomp
+  obtain ⟨hLv, href, hokOut, optI32, hwasm⟩ := hcore
+  have haudit : passesBinaryAudit out.wasm = true := by
+    rw [hwasm]
+    exact (compileDev_total_layout L hLv optI32 out.core hokOut.2.1 hokOut.2.2.2.1).2.2
+  refine ⟨hLv, href, hokOut, haudit, ?_⟩
+  intro fnName mem fuel m2 cov v hwf hev
+  obtain ⟨fuel2, cov2, hev2⟩ := href.2 fnName mem fuel m2 cov v hev
+  rw [hwasm]
+  exact compileDev_sound_step_mem_layout L hLv optI32 out.core fnName mem fuel2 m2 cov2 v hokOut hwf hev2
+
 theorem compileProd_sound (orig : CoreProg)
     (cand? : Option (CoreProg × RewriteTrace)) (strictProd : Bool)
     (out : ProdOutput) (hotKernels : List String := [])
@@ -498,52 +575,96 @@ theorem compileProd_sound (orig : CoreProg)
           some ([wasmValOfTy f.retTy v], wasmMemOf m2) ∧
         m2.WF ∧
         stateHashBytes (ofBytesList ((wasmMemOf m2).take 1024)) = stateHash m2 := by
-  have hcore : ProgRefines orig out.core ∧ RuntimeProgOk out.core ∧
-      out.wasm = compileDevBytes out.core := by
-    unfold compileProd at hcomp
-    by_cases ho : runtimeProgOkBool orig = true
-    · simp only [ho, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hcomp
-      have hokOrig := runtimeProgOkBool_sound orig ho
-      cases cand? with
-      | none =>
+  obtain ⟨_, href, hokOut, haudit, hsim⟩ :=
+    compileProd_sound_layout MemoryLayout.defaultMicro orig cand? strictProd out hotKernels hcomp
+  refine ⟨href, hokOut, haudit, fun fnName mem fuel m2 cov v hwf hev => ?_⟩
+  have h := hsim fnName mem fuel m2 cov v ((mem_WFLayout_defaultMicro_iff mem).mpr hwf) hev
+  have hst1024 : MemoryLayout.defaultMicro.stateBytes = 1024 := rfl
+  rw [hst1024] at h
+  simpa [wasmMemOfLayout_defaultMicro, mem_WFLayout_defaultMicro_iff] using h
+
+/-- **Universal Single-Pass Trace Soundness Theorem over Parameterized `MemoryLayout L`**:
+    Guarantees `L.valid`, `ProgRefines`, `RuntimeProgOkLayout L`, `passesBinaryAudit`,
+    and bit-exact `evalWasmCallMem` simulation (including `optI32 = true` lowering)
+    for every binary emitted by `compileProdFromTraceLayout L`. -/
+theorem compileProdFromTrace_sound_layout (L : MemoryLayout) (orig : CoreProg) (trace : RewriteTrace)
+    (strictProd : Bool) (out : ProdOutput) (hotKernels : List String := [])
+    (h : compileProdFromTraceLayout L orig trace strictProd hotKernels = some out) :
+    L.valid = true ∧
+    ProgRefines orig out.core ∧
+    RuntimeProgOkLayout L out.core ∧
+    passesBinaryAudit out.wasm = true ∧
+    ∀ (fnName : String) (mem : Mem) (fuel : Nat) (m2 : Mem) (cov : CovMask) (v : Val),
+      mem.WFLayout L →
+      evalStep orig fnName mem fuel = some (m2, cov, v) →
+      ∃ (mod : AuditModule) (f : CoreFn) (wfuel : Nat),
+        lookupFn out.core fnName = some f ∧
+        wellFormedAudit mod = true ∧
+        decodeAuditWasm out.wasm = some mod ∧
+        evalWasmCallMem mod (sanitizeExportName fnName)
+          (f.params.map (fun p => WVal.zeroOf (tyToWTy p.2)))
+          (wasmMemOfLayout L mem) wfuel =
+          some ([wasmValOfTy f.retTy v], wasmMemOfLayout L m2) ∧
+        m2.WFLayout L ∧
+        stateHashBytes (ofBytesList ((wasmMemOfLayout L m2).take L.stateBytes)) = stateHash m2 := by
+  have hcore : L.valid = true ∧ ProgRefines orig out.core ∧ RuntimeProgOkLayout L out.core ∧
+      ∃ optI32, out.wasm = compileDevLayoutBytes L optI32 out.core := by
+    unfold compileProdFromTraceLayout at h
+    by_cases hLv : L.valid = true
+    · simp only [hLv, Bool.not_true, Bool.false_or] at h
+      by_cases ho : runtimeProgOkBoolLayout L orig = true
+      · simp only [ho, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at h
+        have hokOrig := runtimeProgOkBoolLayout_sound L orig ho
+        by_cases hopt : (!trace.isEmpty && allHotKernelsOptimized orig trace hotKernels) = true
+        · simp only [hopt, ↓reduceIte] at h
+          cases hrep : replayRewrites (lowerProg orig) trace with
+          | none =>
+              simp only [hrep] at h
+              cases strictProd with
+              | true => simp at h
+              | false =>
+                  simp only [Bool.false_eq_true, ↓reduceIte, Option.some.injEq] at h
+                  subst h
+                  exact ⟨hLv, progRefines_refl orig, hokOrig, false, rfl⟩
+          | some r' =>
+              simp only [hrep] at h
+              by_cases hc : runtimeProgOkBoolLayout L (liftProg r') = true
+              · simp only [hc, ↓reduceIte, Option.some.injEq] at h
+                subst h
+                have href := replayRewrites_sound trace (lowerProg orig) r' hrep
+                simp only [liftProg_lowerProg] at href
+                exact ⟨hLv, href, runtimeProgOkBoolLayout_sound L (liftProg r') hc, true, rfl⟩
+              · have hcf : runtimeProgOkBoolLayout L (liftProg r') = false := Bool.eq_false_iff.mpr hc
+                simp only [hcf, Bool.false_eq_true, ↓reduceIte] at h
+                cases strictProd with
+                | true => simp at h
+                | false =>
+                    simp only [Bool.false_eq_true, ↓reduceIte, Option.some.injEq] at h
+                    subst h
+                    exact ⟨hLv, progRefines_refl orig, hokOrig, false, rfl⟩
+        · have hoptf : (!trace.isEmpty && allHotKernelsOptimized orig trace hotKernels) = false :=
+            Bool.eq_false_iff.mpr hopt
+          simp only [hoptf, Bool.false_eq_true, ↓reduceIte] at h
           cases strictProd with
-          | true => simp at hcomp
+          | true => simp at h
           | false =>
-              simp only [Bool.false_eq_true, ↓reduceIte, Option.some.injEq] at hcomp
-              subst hcomp
-              exact ⟨progRefines_refl orig, hokOrig, rfl⟩
-      | some p =>
-          obtain ⟨cand, trace⟩ := p
-          by_cases hv : (validateWitness orig cand trace && allHotKernelsOptimized orig trace hotKernels) = true
-          · simp only [hv, ↓reduceIte, Option.some.injEq] at hcomp
-            subst hcomp
-            have hv1 : validateWitness orig cand trace = true := (Bool.and_eq_true _ _).mp hv |>.1
-            obtain ⟨href, hokCand⟩ := validateWitness_sound orig cand trace hv1
-            exact ⟨href, hokCand, rfl⟩
-          · have hvf : (validateWitness orig cand trace && allHotKernelsOptimized orig trace hotKernels) = false :=
-              Bool.eq_false_iff.mpr hv
-            cases strictProd with
-            | true => simp [hvf] at hcomp
-            | false =>
-                simp only [hvf, Bool.false_eq_true, ↓reduceIte, Option.some.injEq] at hcomp
-                subst hcomp
-                exact ⟨progRefines_refl orig, hokOrig, rfl⟩
-    · have hof : runtimeProgOkBool orig = false := Bool.eq_false_iff.mpr ho
-      simp [hof] at hcomp
-  obtain ⟨href, hokOut, hwasm⟩ := hcore
+              simp only [Bool.false_eq_true, ↓reduceIte, Option.some.injEq] at h
+              subst h
+              exact ⟨hLv, progRefines_refl orig, hokOrig, false, rfl⟩
+      · have hof : runtimeProgOkBoolLayout L orig = false := Bool.eq_false_iff.mpr ho
+        simp [hof] at h
+    · have hLf : L.valid = false := Bool.eq_false_iff.mpr hLv
+      simp [hLf] at h
+  obtain ⟨hLv, href, hokOut, optI32, hwasm⟩ := hcore
   have haudit : passesBinaryAudit out.wasm = true := by
     rw [hwasm]
-    exact (compileDev_total out.core hokOut.2.1 hokOut.2.2.2.1).2.2
-  refine ⟨href, hokOut, haudit, ?_⟩
+    exact (compileDev_total_layout L hLv optI32 out.core hokOut.2.1 hokOut.2.2.2.1).2.2
+  refine ⟨hLv, href, hokOut, haudit, ?_⟩
   intro fnName mem fuel m2 cov v hwf hev
   obtain ⟨fuel2, cov2, hev2⟩ := href.2 fnName mem fuel m2 cov v hev
   rw [hwasm]
-  exact compileDev_sound_step_mem out.core fnName mem fuel2 m2 cov2 v hokOut hwf hev2
+  exact compileDev_sound_step_mem_layout L hLv optI32 out.core fnName mem fuel2 m2 cov2 v hokOut hwf hev2
 
-/-- Single-pass `compileProdFromTrace` universal soundness theorem: proves the
-    full Wasm forward-simulation guarantee (`ProgRefines`, `RuntimeProgOk`,
-    `passesBinaryAudit`, `evalWasmCallMem` bit-exact return value, linear
-    memory, and `stateHash`) directly for the primary CLI trace path. -/
 theorem compileProdFromTrace_sound (orig : CoreProg) (trace : RewriteTrace)
     (strictProd : Bool) (out : ProdOutput) (hotKernels : List String := [])
     (h : compileProdFromTrace orig trace strictProd hotKernels = some out) :
@@ -563,59 +684,13 @@ theorem compileProdFromTrace_sound (orig : CoreProg) (trace : RewriteTrace)
           some ([wasmValOfTy f.retTy v], wasmMemOf m2) ∧
         m2.WF ∧
         stateHashBytes (ofBytesList ((wasmMemOf m2).take 1024)) = stateHash m2 := by
-  have hcore : ProgRefines orig out.core ∧ RuntimeProgOk out.core ∧
-      out.wasm = compileDevBytes out.core := by
-    unfold compileProdFromTrace at h
-    by_cases ho : runtimeProgOkBool orig = true
-    · simp only [ho, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at h
-      have hokOrig := runtimeProgOkBool_sound orig ho
-      by_cases hopt : (!trace.isEmpty && allHotKernelsOptimized orig trace hotKernels) = true
-      · simp only [hopt, ↓reduceIte] at h
-        cases hrep : replayRewrites (lowerProg orig) trace with
-        | none =>
-            simp only [hrep] at h
-            cases strictProd with
-            | true => simp at h
-            | false =>
-                simp only [Bool.false_eq_true, ↓reduceIte, Option.some.injEq] at h
-                subst h
-                exact ⟨progRefines_refl orig, hokOrig, rfl⟩
-        | some r' =>
-            simp only [hrep] at h
-            by_cases hc : runtimeProgOkBool (liftProg r') = true
-            · simp only [hc, ↓reduceIte, Option.some.injEq] at h
-              subst h
-              have href := replayRewrites_sound trace (lowerProg orig) r' hrep
-              simp only [liftProg_lowerProg] at href
-              exact ⟨href, runtimeProgOkBool_sound (liftProg r') hc, rfl⟩
-            · have hcf : runtimeProgOkBool (liftProg r') = false := Bool.eq_false_iff.mpr hc
-              simp only [hcf, Bool.false_eq_true, ↓reduceIte] at h
-              cases strictProd with
-              | true => simp at h
-              | false =>
-                  simp only [Bool.false_eq_true, ↓reduceIte, Option.some.injEq] at h
-                  subst h
-                  exact ⟨progRefines_refl orig, hokOrig, rfl⟩
-      · have hoptf : (!trace.isEmpty && allHotKernelsOptimized orig trace hotKernels) = false :=
-          Bool.eq_false_iff.mpr hopt
-        simp only [hoptf, Bool.false_eq_true, ↓reduceIte] at h
-        cases strictProd with
-        | true => simp at h
-        | false =>
-            simp only [Bool.false_eq_true, ↓reduceIte, Option.some.injEq] at h
-            subst h
-            exact ⟨progRefines_refl orig, hokOrig, rfl⟩
-    · have hof : runtimeProgOkBool orig = false := Bool.eq_false_iff.mpr ho
-      simp [hof] at h
-  obtain ⟨href, hokOut, hwasm⟩ := hcore
-  have haudit : passesBinaryAudit out.wasm = true := by
-    rw [hwasm]
-    exact (compileDev_total out.core hokOut.2.1 hokOut.2.2.2.1).2.2
-  refine ⟨href, hokOut, haudit, ?_⟩
-  intro fnName mem fuel m2 cov v hwf hev
-  obtain ⟨fuel2, cov2, hev2⟩ := href.2 fnName mem fuel m2 cov v hev
-  rw [hwasm]
-  exact compileDev_sound_step_mem out.core fnName mem fuel2 m2 cov2 v hokOut hwf hev2
+  obtain ⟨_, href, hokOut, haudit, hsim⟩ :=
+    compileProdFromTrace_sound_layout MemoryLayout.defaultMicro orig trace strictProd out hotKernels h
+  refine ⟨href, hokOut, haudit, fun fnName mem fuel m2 cov v hwf hev => ?_⟩
+  have h := hsim fnName mem fuel m2 cov v ((mem_WFLayout_defaultMicro_iff mem).mpr hwf) hev
+  have hst1024 : MemoryLayout.defaultMicro.stateBytes = 1024 := rfl
+  rw [hst1024] at h
+  simpa [wasmMemOfLayout_defaultMicro, mem_WFLayout_defaultMicro_iff] using h
 
 /-! ## 5. Certified Rule Catalog & Trace Wire Serialization (for Phase 5 `wrela-tune`) -/
 

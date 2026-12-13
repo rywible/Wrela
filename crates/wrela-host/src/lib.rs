@@ -37,6 +37,169 @@ pub const WASM_PAGE_BYTES: usize = 65_536;
 /// 4 GiB virtual memory reservation / guard page constant.
 pub const GUARD_4GIB: u64 = 4 * 1024 * 1024 * 1024;
 
+/// Parameterized 6-segment linear-memory ABI descriptor matching
+/// `spec/WrelaSpec/MemoryLayout.lean`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MemoryLayout {
+    pub state_bytes: usize,
+    pub input_bytes: usize,
+    pub table_bytes: usize,
+    pub output_bytes: usize,
+    pub eval_bytes: usize,
+    pub scratch_bytes: usize,
+    pub max_ast_nodes: usize,
+}
+
+impl MemoryLayout {
+    /// Frozen Phase 1–12 micro-cartridge layout (`7,680` active bytes, 1 Wasm page).
+    pub const fn default_micro() -> Self {
+        Self {
+            state_bytes: STATE_SIZE,
+            input_bytes: INPUT_SIZE,
+            table_bytes: TABLE_SIZE,
+            output_bytes: OUTPUT_SIZE,
+            eval_bytes: EVAL_SIZE,
+            scratch_bytes: SCRATCH_SIZE,
+            max_ast_nodes: 16_384,
+        }
+    }
+
+    /// Desktop `tier-l` cortical layout: 64 MiB `state` + 128 MiB `table` +
+    /// 64 KiB `input`/`output`/`scratch` + 4 KiB `eval`.
+    pub const fn tier_l_desktop() -> Self {
+        Self {
+            state_bytes: 67_108_864,
+            input_bytes: 65_536,
+            table_bytes: 134_217_728,
+            output_bytes: 65_536,
+            eval_bytes: 4_096,
+            scratch_bytes: 65_536,
+            max_ast_nodes: 16_384,
+        }
+    }
+
+    #[inline]
+    pub const fn total_bytes(&self) -> usize {
+        self.state_bytes
+            .saturating_add(self.input_bytes)
+            .saturating_add(self.table_bytes)
+            .saturating_add(self.output_bytes)
+            .saturating_add(self.eval_bytes)
+            .saturating_add(self.scratch_bytes)
+    }
+
+    #[inline]
+    pub const fn wasm_pages(&self) -> usize {
+        (self.total_bytes() + WASM_PAGE_BYTES - 1) / WASM_PAGE_BYTES
+    }
+
+    /// Matches `MemoryLayout.valid` in `spec/WrelaSpec/MemoryLayout.lean`.
+    #[inline]
+    pub const fn valid(&self) -> bool {
+        let sizes_ok = self.state_bytes > 0
+            && self.state_bytes % 64 == 0
+            && self.input_bytes > 0
+            && self.input_bytes % 64 == 0
+            && self.table_bytes > 0
+            && self.table_bytes % 64 == 0
+            && self.output_bytes > 0
+            && self.output_bytes % 64 == 0
+            && self.eval_bytes > 0
+            && self.eval_bytes % 64 == 0
+            && self.scratch_bytes > 0
+            && self.scratch_bytes % 64 == 0;
+        let sum_u64 = (self.state_bytes as u64)
+            + (self.input_bytes as u64)
+            + (self.table_bytes as u64)
+            + (self.output_bytes as u64)
+            + (self.eval_bytes as u64)
+            + (self.scratch_bytes as u64);
+        sizes_ok
+            && sum_u64 <= 4_294_967_296
+            && self.table_bytes <= 268_435_456
+            && self.max_ast_nodes > 0
+            && self.max_ast_nodes <= 16_384
+    }
+
+    #[inline]
+    pub const fn state_offset(&self) -> usize {
+        0
+    }
+    #[inline]
+    pub const fn input_offset(&self) -> usize {
+        self.state_bytes
+    }
+    #[inline]
+    pub const fn table_offset(&self) -> usize {
+        self.state_bytes + self.input_bytes
+    }
+    #[inline]
+    pub const fn output_offset(&self) -> usize {
+        self.state_bytes + self.input_bytes + self.table_bytes
+    }
+    #[inline]
+    pub const fn eval_offset(&self) -> usize {
+        self.state_bytes + self.input_bytes + self.table_bytes + self.output_bytes
+    }
+    #[inline]
+    pub const fn scratch_offset(&self) -> usize {
+        self.state_bytes
+            + self.input_bytes
+            + self.table_bytes
+            + self.output_bytes
+            + self.eval_bytes
+    }
+
+    /// Encode this layout descriptor into a 32-byte little-endian cartridge header
+    /// (`"WRLM"` magic + 7 × `u32`).
+    pub fn to_header_bytes(&self) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        out[0..4].copy_from_slice(b"WRLM");
+        out[4..8].copy_from_slice(&(self.state_bytes as u32).to_le_bytes());
+        out[8..12].copy_from_slice(&(self.input_bytes as u32).to_le_bytes());
+        out[12..16].copy_from_slice(&(self.table_bytes as u32).to_le_bytes());
+        out[16..20].copy_from_slice(&(self.output_bytes as u32).to_le_bytes());
+        out[20..24].copy_from_slice(&(self.eval_bytes as u32).to_le_bytes());
+        out[24..28].copy_from_slice(&(self.scratch_bytes as u32).to_le_bytes());
+        out[28..32].copy_from_slice(&(self.max_ast_nodes as u32).to_le_bytes());
+        out
+    }
+
+    /// Parse and validate a 32-byte cartridge `MemoryLayout` header descriptor.
+    pub fn from_header_bytes(bytes: &[u8]) -> Result<Self, HostError> {
+        if bytes.len() < 32 || &bytes[0..4] != b"WRLM" {
+            return Err(HostError::InvalidLayout(
+                "missing or truncated WRLM layout header".to_string(),
+            ));
+        }
+        let rd = |off: usize| -> usize {
+            u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
+                as usize
+        };
+        let layout = Self {
+            state_bytes: rd(4),
+            input_bytes: rd(8),
+            table_bytes: rd(12),
+            output_bytes: rd(16),
+            eval_bytes: rd(20),
+            scratch_bytes: rd(24),
+            max_ast_nodes: rd(28),
+        };
+        if !layout.valid() {
+            return Err(HostError::InvalidLayout(format!(
+                "invalid MemoryLayout descriptor: {layout:?}"
+            )));
+        }
+        Ok(layout)
+    }
+}
+
+impl Default for MemoryLayout {
+    fn default() -> Self {
+        Self::default_micro()
+    }
+}
+
 /// Canonical FNV-1a-64 hash over a byte slice, matching `stateHashBytes` in
 /// `spec/WrelaSpec/Memory.lean` (offset basis `14695981039346656037`, prime `1099511628211`).
 #[inline]
@@ -131,6 +294,7 @@ pub enum HostError {
         actual: usize,
     },
     UnsupportedValType(String),
+    InvalidLayout(String),
 }
 
 impl fmt::Display for HostError {
@@ -156,6 +320,7 @@ impl fmt::Display for HostError {
                 "invalid {segment} buffer length: expected {expected}, got {actual}"
             ),
             Self::UnsupportedValType(t) => write!(f, "unsupported wasm value type: {t}"),
+            Self::InvalidLayout(msg) => write!(f, "invalid memory layout: {msg}"),
         }
     }
 }
@@ -239,6 +404,18 @@ impl WrelaHost {
         Self::new(HostConfig::default())
     }
 
+    /// Construct a pooled host configured for a specific validated [`MemoryLayout`].
+    pub fn with_layout(layout: MemoryLayout) -> Result<Self, HostError> {
+        if !layout.valid() {
+            return Err(HostError::InvalidLayout(format!(
+                "invalid MemoryLayout: {layout:?}"
+            )));
+        }
+        let mut cfg = HostConfig::default();
+        cfg.max_memory_bytes = layout.wasm_pages() * WASM_PAGE_BYTES;
+        Self::new(cfg)
+    }
+
     /// Validate and compile a `.wasm` binary into a reusable [`WrelaModule`].
     pub fn compile(&self, wasm_bytes: &[u8]) -> Result<WrelaModule, HostError> {
         let module = Module::from_binary(&self.engine, wasm_bytes)
@@ -288,9 +465,23 @@ impl WrelaModule {
             .collect()
     }
 
-    /// Instantiate the module from the pooling allocator with its active data
-    /// segments (`table` @ 2048) already initialized.
+    /// Instantiate the module from the pooling allocator with the default Phase 1–12
+    /// micro-cartridge layout (`MemoryLayout::default_micro()`).
     pub fn instantiate(&self) -> Result<WrelaInstance, HostError> {
+        self.instantiate_with_layout(MemoryLayout::default_micro())
+    }
+
+    /// Instantiate the module from the pooling allocator using an explicit
+    /// validated [`MemoryLayout`] descriptor (e.g. read from a cartridge header).
+    pub fn instantiate_with_layout(
+        &self,
+        layout: MemoryLayout,
+    ) -> Result<WrelaInstance, HostError> {
+        if !layout.valid() {
+            return Err(HostError::InvalidLayout(format!(
+                "invalid MemoryLayout: {layout:?}"
+            )));
+        }
         let mut store = Store::new(&self.engine, ());
         // Provide minimal fuel for start/init if ever needed; callers reset fuel per invocation.
         store
@@ -302,16 +493,15 @@ impl WrelaModule {
             .get_memory(&mut store, "memory")
             .ok_or(HostError::MissingMemory)?;
         let actual = memory.data_size(&store);
-        if actual < TOTAL_SEGMENT_BYTES {
-            return Err(HostError::MemoryTooSmall {
-                actual,
-                needed: TOTAL_SEGMENT_BYTES,
-            });
+        let needed = layout.total_bytes();
+        if actual < needed {
+            return Err(HostError::MemoryTooSmall { actual, needed });
         }
         Ok(WrelaInstance {
             store,
             instance,
             memory,
+            layout,
         })
     }
 }
@@ -322,9 +512,16 @@ pub struct WrelaInstance {
     store: Store<()>,
     instance: Instance,
     memory: Memory,
+    layout: MemoryLayout,
 }
 
 impl WrelaInstance {
+    /// Active [`MemoryLayout`] for this instance.
+    #[inline]
+    pub const fn layout(&self) -> MemoryLayout {
+        self.layout
+    }
+
     /// Zero-copy read-only view of the full linear memory.
     #[inline]
     pub fn linear_memory(&self) -> &[u8] {
@@ -337,84 +534,142 @@ impl WrelaInstance {
         self.memory.data_mut(&mut self.store)
     }
 
-    /// Zero-copy read-only view of `state` (`0..1024`).
+    /// Zero-copy read-only view of `state` using the instance's `MemoryLayout`.
+    #[inline]
+    pub fn state_slice(&self) -> &[u8] {
+        let off = self.layout.state_offset();
+        let len = self.layout.state_bytes;
+        &self.linear_memory()[off..off + len]
+    }
+
+    /// Zero-copy read-only view of `state`.
     #[inline]
     pub fn state(&self) -> &[u8] {
-        &self.linear_memory()[STATE_OFFSET..STATE_OFFSET + STATE_SIZE]
+        self.state_slice()
     }
 
-    /// Zero-copy mutable view of `state` (`0..1024`).
+    /// Zero-copy mutable view of `state`.
     #[inline]
     pub fn state_mut(&mut self) -> &mut [u8] {
-        &mut self.linear_memory_mut()[STATE_OFFSET..STATE_OFFSET + STATE_SIZE]
+        let off = self.layout.state_offset();
+        let len = self.layout.state_bytes;
+        &mut self.linear_memory_mut()[off..off + len]
     }
 
-    /// Zero-copy read-only view of `input` (`1024..2048`).
+    /// Zero-copy read-only view of `input` using the instance's `MemoryLayout`.
+    #[inline]
+    pub fn input_slice(&self) -> &[u8] {
+        let off = self.layout.input_offset();
+        let len = self.layout.input_bytes;
+        &self.linear_memory()[off..off + len]
+    }
+
+    /// Zero-copy read-only view of `input`.
     #[inline]
     pub fn input(&self) -> &[u8] {
-        &self.linear_memory()[INPUT_OFFSET..INPUT_OFFSET + INPUT_SIZE]
+        self.input_slice()
     }
 
-    /// Zero-copy mutable view of `input` (`1024..2048`).
+    /// Zero-copy mutable view of `input`.
     #[inline]
     pub fn input_mut(&mut self) -> &mut [u8] {
-        &mut self.linear_memory_mut()[INPUT_OFFSET..INPUT_OFFSET + INPUT_SIZE]
+        let off = self.layout.input_offset();
+        let len = self.layout.input_bytes;
+        &mut self.linear_memory_mut()[off..off + len]
     }
 
-    /// Zero-copy read-only view of immutable baked `table` (`2048..6144`).
+    /// Zero-copy read-only view of immutable baked `table` using the instance's `MemoryLayout`.
+    #[inline]
+    pub fn table_slice(&self) -> &[u8] {
+        let off = self.layout.table_offset();
+        let len = self.layout.table_bytes;
+        &self.linear_memory()[off..off + len]
+    }
+
+    /// Zero-copy read-only view of immutable baked `table`.
     #[inline]
     pub fn table(&self) -> &[u8] {
-        &self.linear_memory()[TABLE_OFFSET..TABLE_OFFSET + TABLE_SIZE]
+        self.table_slice()
     }
 
-    /// Zero-copy read-only view of `output` (`6144..7168`).
+    /// Zero-copy read-only view of `output` using the instance's `MemoryLayout`.
+    #[inline]
+    pub fn output_slice(&self) -> &[u8] {
+        let off = self.layout.output_offset();
+        let len = self.layout.output_bytes;
+        &self.linear_memory()[off..off + len]
+    }
+
+    /// Zero-copy read-only view of `output`.
     #[inline]
     pub fn output(&self) -> &[u8] {
-        &self.linear_memory()[OUTPUT_OFFSET..OUTPUT_OFFSET + OUTPUT_SIZE]
+        self.output_slice()
     }
 
-    /// Zero-copy mutable view of `output` (`6144..7168`).
+    /// Zero-copy mutable view of `output`.
     #[inline]
     pub fn output_mut(&mut self) -> &mut [u8] {
-        &mut self.linear_memory_mut()[OUTPUT_OFFSET..OUTPUT_OFFSET + OUTPUT_SIZE]
+        let off = self.layout.output_offset();
+        let len = self.layout.output_bytes;
+        &mut self.linear_memory_mut()[off..off + len]
     }
 
-    /// Zero-copy read-only view of `eval` (`7168..7424`).
+    /// Zero-copy read-only view of `eval` using the instance's `MemoryLayout`.
+    #[inline]
+    pub fn eval_slice(&self) -> &[u8] {
+        let off = self.layout.eval_offset();
+        let len = self.layout.eval_bytes;
+        &self.linear_memory()[off..off + len]
+    }
+
+    /// Zero-copy read-only view of `eval`.
     #[inline]
     pub fn eval_seg(&self) -> &[u8] {
-        &self.linear_memory()[EVAL_OFFSET..EVAL_OFFSET + EVAL_SIZE]
+        self.eval_slice()
     }
 
-    /// Zero-copy mutable view of `eval` (`7168..7424`).
+    /// Zero-copy mutable view of `eval`.
     #[inline]
     pub fn eval_seg_mut(&mut self) -> &mut [u8] {
-        &mut self.linear_memory_mut()[EVAL_OFFSET..EVAL_OFFSET + EVAL_SIZE]
+        let off = self.layout.eval_offset();
+        let len = self.layout.eval_bytes;
+        &mut self.linear_memory_mut()[off..off + len]
     }
 
-    /// Zero-copy read-only view of `scratch` (`7424..7680`).
+    /// Zero-copy read-only view of `scratch` using the instance's `MemoryLayout`.
+    #[inline]
+    pub fn scratch_slice(&self) -> &[u8] {
+        let off = self.layout.scratch_offset();
+        let len = self.layout.scratch_bytes;
+        &self.linear_memory()[off..off + len]
+    }
+
+    /// Zero-copy read-only view of `scratch`.
     #[inline]
     pub fn scratch(&self) -> &[u8] {
-        &self.linear_memory()[SCRATCH_OFFSET..SCRATCH_OFFSET + SCRATCH_SIZE]
+        self.scratch_slice()
     }
 
-    /// Zero-copy mutable view of `scratch` (`7424..7680`).
+    /// Zero-copy mutable view of `scratch`.
     #[inline]
     pub fn scratch_mut(&mut self) -> &mut [u8] {
-        &mut self.linear_memory_mut()[SCRATCH_OFFSET..SCRATCH_OFFSET + SCRATCH_SIZE]
+        let off = self.layout.scratch_offset();
+        let len = self.layout.scratch_bytes;
+        &mut self.linear_memory_mut()[off..off + len]
     }
 
-    /// Microsecond copy of the 1024-byte `state` segment.
+    /// Microsecond copy of the leading 1024-byte `state` segment (defaultMicro).
     #[inline]
     pub fn snapshot_state(&self) -> StateSnapshot {
         let mut bytes = [0u8; STATE_SIZE];
-        bytes.copy_from_slice(self.state());
+        bytes.copy_from_slice(&self.state()[..STATE_SIZE]);
         StateSnapshot { bytes }
     }
 
     /// Microsecond restore of a previously captured [`StateSnapshot`].
     #[inline]
     pub fn restore_state(&mut self, snap: &StateSnapshot) {
-        self.state_mut().copy_from_slice(&snap.bytes);
+        self.state_mut()[..STATE_SIZE].copy_from_slice(&snap.bytes);
     }
 
     /// Current linear-memory size in bytes.
@@ -467,20 +722,22 @@ impl WrelaInstance {
         fnv1a_64(self.state())
     }
 
-    /// Write raw `state` (1024 B) and `input` (1024 B) bytes and zero ephemeral
-    /// segments (`output`, `eval`, `scratch`), matching `memOfRawBytes` in Lean.
+    /// Write raw `state` and `input` bytes (matching the active `MemoryLayout`)
+    /// and zero ephemeral segments (`output`, `eval`, `scratch`).
     pub fn load_buffers(&mut self, state_bytes: &[u8], input_bytes: &[u8]) -> Result<(), HostError> {
-        if state_bytes.len() != STATE_SIZE {
+        let expected_state = self.layout.state_bytes;
+        let expected_input = self.layout.input_bytes;
+        if state_bytes.len() != expected_state {
             return Err(HostError::InvalidBufferLength {
                 segment: "state",
-                expected: STATE_SIZE,
+                expected: expected_state,
                 actual: state_bytes.len(),
             });
         }
-        if input_bytes.len() != INPUT_SIZE {
+        if input_bytes.len() != expected_input {
             return Err(HostError::InvalidBufferLength {
                 segment: "input",
-                expected: INPUT_SIZE,
+                expected: expected_input,
                 actual: input_bytes.len(),
             });
         }

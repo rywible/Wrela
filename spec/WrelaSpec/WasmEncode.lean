@@ -719,8 +719,8 @@ def wellFormedAudit (m : AuditModule) : Bool :=
   m.funcTypeIdx.all (fun i => i < m.types.length) &&
   m.funcLocals.all (fun ls => ls.length ≤ 50000) &&
   m.funcBodies.length ≤ 100000 &&
-  m.funcBodies.all (fun b => b.length ≤ 1000000) &&
-  m.memPages ≤ 1000 &&
+  m.funcBodies.all (fun b => b.length ≤ 4000000) &&
+  m.memPages ≤ 65536 &&
   m.globals.length < 2^32 &&
   m.exports.length + 1 < 2^32 &&
   m.dataSegs.length < 2^32 &&
@@ -741,7 +741,7 @@ def wellFormedAudit (m : AuditModule) : Bool :=
         | none => false
     | _, _, _ => false) &&
   (decide (m.memPages > 0) || m.dataSegs.isEmpty) &&
-  m.dataSegs.all (fun s => s.1 < 2^32 && s.2.length ≤ 1000000 && s.1 + s.2.length ≤ m.memPages * 65536) &&
+  m.dataSegs.all (fun s => s.1 < 2^32 && s.2.length ≤ 268435456 && s.1 + s.2.length ≤ m.memPages * 65536) &&
   (encTypes m.types).length < 2^32 &&
   (encFuncs m.funcTypeIdx).length < 2^32 &&
   (encGlobals m.globals).length < 2^32 &&
@@ -2171,7 +2171,7 @@ theorem parseData_enc (segs : List (Nat × List UInt8))
   simp only [List.length_map, uleb32_encUleb segs.length hlen, haux]
   rw [if_pos (length_flatten_map_ge _ (fun s => by simp) segs)]
 
-theorem parseMemory_enc (pages : Nat) (hpages : pages ≤ 1000)
+theorem parseMemory_enc (pages : Nat) (hpages : pages ≤ 65536)
     (h32 : pages < 4294967296) :
     parseMemory (encMemory pages) = some pages := by
   unfold parseMemory encMemory
@@ -2180,7 +2180,7 @@ theorem parseMemory_enc (pages : Nat) (hpages : pages ≤ 1000)
     rw [← List.append_nil (encUleb pages)]
     exact uleb32_encUleb pages h32 []
   simp [uleb32_encUleb 1 (by decide), h2,
-    show ¬ (1000 < pages) by omega]
+    show ¬ (65536 < pages) by omega]
 
 
 theorem parseSectionsAux_succ_cons (fuel : Nat) (b : UInt8) (r : List UInt8) :
@@ -2318,7 +2318,7 @@ theorem decode_encode_audit (m : AuditModule) (h : wellFormedAudit m = true) :
         hencT, hencF, hencG, hencE, hencC, hencD⟩ := h
       have hexpchars : ∀ x ∈ exports, ∀ c ∈ x.1.toList, c.toNat < 256 := fun x hx c hc =>
         Nat.lt_trans (hexpchars128 x hx c hc) (by decide)
-      have hdatabounds : ∀ s ∈ dataSegs, s.1 < 2 ^ 32 ∧ s.2.length ≤ 1000000 := fun s hs =>
+      have hdatabounds : ∀ s ∈ dataSegs, s.1 < 2 ^ 32 ∧ s.2.length ≤ 268435456 := fun s hs =>
         ⟨(hdatabounds s hs).1, (hdatabounds s hs).2.1⟩
       have hTypes32 : types.length < 4294967296 := by omega
       have hFunc32 : funcTypeIdx.length < 4294967296 := by omega

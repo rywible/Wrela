@@ -5,6 +5,7 @@
   `CompileDev.lean`.
 -/
 import WrelaSpec.WasmEncode
+import WrelaSpec.MemoryLayout
 
 namespace WrelaSpec
 
@@ -413,6 +414,268 @@ theorem initialMem_withTable_dataSeg (bs : ByteArray) :
     List.take_zero, List.nil_append, List.drop_replicate, Nat.sub_self,
     List.replicate_zero, List.append_nil]
   rfl
+
+/-! ## 1b. Layout-Parameterized Flat Linear-Memory Correspondence (`MemoryLayout`) -/
+
+/-- Full `wasmPagesOf L`-page Wasm linear memory corresponding to `m` under layout `L`. -/
+def wasmMemOfLayout (L : MemoryLayout) (m : Mem) : List UInt8 :=
+  flatMem m ++ List.replicate (wasmPagesOf L * 65536 - L.totalBytes) 0
+
+theorem wasmMemOfLayout_defaultMicro (m : Mem) :
+    wasmMemOfLayout MemoryLayout.defaultMicro m = wasmMemOf m := rfl
+
+theorem segBaseOf_defaultMicro (s : Segment) :
+    segBaseOf MemoryLayout.defaultMicro s = segBase s := by
+  cases s <;> rfl
+
+theorem flatMem_length_layout (L : MemoryLayout) (m : Mem) (hwf : m.WFLayout L) :
+    (flatMem m).length = L.totalBytes := by
+  have h1 := hwf .state
+  have h2 := hwf .input
+  have h3 := hwf .table
+  have h4 := hwf .output
+  have h5 := hwf .evalSeg
+  have h6 := hwf .scratch
+  unfold flatMem MemoryLayout.totalBytes
+  simp only [List.length_append, getSeg, segSizeOf] at h1 h2 h3 h4 h5 h6 ⊢
+  omega
+
+theorem wasmMemOfLayout_length (L : MemoryLayout) (m : Mem) (hwf : m.WFLayout L) :
+    (wasmMemOfLayout L m).length = wasmPagesOf L * 65536 := by
+  unfold wasmMemOfLayout
+  have hle := totalBytes_le_wasmPages L
+  rw [List.length_append, flatMem_length_layout L m hwf, List.length_replicate]
+  omega
+
+theorem flatMem_seg_slice_layout (L : MemoryLayout) (m : Mem) (hwf : m.WFLayout L) (s : Segment) :
+    ((flatMem m).drop (segBaseOf L s)).take (segSizeOf L s) =
+      byteList (getSeg m s) := by
+  have h1' : (byteList m.state).length = L.stateBytes := hwf .state
+  have h2' : (byteList m.input).length = L.inputBytes := hwf .input
+  have h3' : (byteList m.table).length = L.tableBytes := hwf .table
+  have h4' : (byteList m.output).length = L.outputBytes := hwf .output
+  have h5' : (byteList m.evalSeg).length = L.evalBytes := hwf .evalSeg
+  have h6' : (byteList m.scratch).length = L.scratchBytes := hwf .scratch
+  unfold flatMem
+  simp only [List.append_assoc]
+  cases s
+  · simp [segBaseOf, segSizeOf, getSeg, List.take_append_of_le_length, h1']
+  · simp only [segBaseOf, segSizeOf, getSeg]
+    rw [drop_append_ge _ _ _ (by omega), h1', Nat.sub_self,
+      List.drop_zero, List.take_append_of_le_length (by omega), ← h2',
+      List.take_length]
+  · simp only [segBaseOf, segSizeOf, getSeg]
+    rw [drop_append_ge _ _ _ (by omega), h1',
+      show L.stateBytes + L.inputBytes - L.stateBytes = L.inputBytes by omega,
+      drop_append_ge _ _ _ (by omega), h2', Nat.sub_self,
+      List.drop_zero, List.take_append_of_le_length (by omega), ← h3',
+      List.take_length]
+  · simp only [segBaseOf, segSizeOf, getSeg]
+    rw [drop_append_ge _ _ _ (by omega), h1',
+      show L.stateBytes + L.inputBytes + L.tableBytes - L.stateBytes =
+        L.inputBytes + L.tableBytes by omega,
+      drop_append_ge _ _ _ (by omega), h2',
+      show L.inputBytes + L.tableBytes - L.inputBytes = L.tableBytes by omega,
+      drop_append_ge _ _ _ (by omega), h3', Nat.sub_self,
+      List.drop_zero, List.take_append_of_le_length (by omega), ← h4',
+      List.take_length]
+  · simp only [segBaseOf, segSizeOf, getSeg]
+    rw [drop_append_ge _ _ _ (by omega), h1',
+      show L.stateBytes + L.inputBytes + L.tableBytes + L.outputBytes - L.stateBytes =
+        L.inputBytes + L.tableBytes + L.outputBytes by omega,
+      drop_append_ge _ _ _ (by omega), h2',
+      show L.inputBytes + L.tableBytes + L.outputBytes - L.inputBytes =
+        L.tableBytes + L.outputBytes by omega,
+      drop_append_ge _ _ _ (by omega), h3',
+      show L.tableBytes + L.outputBytes - L.tableBytes = L.outputBytes by omega,
+      drop_append_ge _ _ _ (by omega), h4', Nat.sub_self,
+      List.drop_zero, List.take_append_of_le_length (by omega), ← h5',
+      List.take_length]
+  · simp only [segBaseOf, segSizeOf, getSeg]
+    rw [drop_append_ge _ _ _ (by omega), h1',
+      show L.stateBytes + L.inputBytes + L.tableBytes + L.outputBytes + L.evalBytes - L.stateBytes =
+        L.inputBytes + L.tableBytes + L.outputBytes + L.evalBytes by omega,
+      drop_append_ge _ _ _ (by omega), h2',
+      show L.inputBytes + L.tableBytes + L.outputBytes + L.evalBytes - L.inputBytes =
+        L.tableBytes + L.outputBytes + L.evalBytes by omega,
+      drop_append_ge _ _ _ (by omega), h3',
+      show L.tableBytes + L.outputBytes + L.evalBytes - L.tableBytes =
+        L.outputBytes + L.evalBytes by omega,
+      drop_append_ge _ _ _ (by omega), h4',
+      show L.outputBytes + L.evalBytes - L.outputBytes = L.evalBytes by omega,
+      drop_append_ge _ _ _ (by omega), h5', Nat.sub_self,
+      List.drop_zero, ← h6', List.take_length]
+
+theorem wasmMemOfLayout_seg_slice (L : MemoryLayout) (m : Mem) (hwf : m.WFLayout L) (s : Segment) :
+    ((wasmMemOfLayout L m).drop (segBaseOf L s)).take (segSizeOf L s) =
+      byteList (getSeg m s) := by
+  unfold wasmMemOfLayout
+  have hfl := flatMem_length_layout L m hwf
+  have hle := segBaseOf_add_segSizeOf_le L s
+  rw [List.drop_append_of_le_length (by omega),
+    List.take_append_of_le_length (by simp [List.length_drop, hfl]; omega)]
+  exact flatMem_seg_slice_layout L m hwf s
+
+theorem wasmMemOfLayout_state (L : MemoryLayout) (m : Mem) (hwf : m.WFLayout L) :
+    (wasmMemOfLayout L m).take L.stateBytes = byteList m.state := by
+  simpa [segBaseOf, segSizeOf, getSeg] using wasmMemOfLayout_seg_slice L m hwf .state
+
+theorem stateHash_wasmMemOfLayout (L : MemoryLayout) (m : Mem) (hwf : m.WFLayout L) :
+    stateHashBytes (ofBytesList ((wasmMemOfLayout L m).take L.stateBytes)) = stateHash m := by
+  unfold stateHash stateHashBytes
+  rw [byteList_ofBytesList, wasmMemOfLayout_state L m hwf]
+  rfl
+
+theorem readLE_wasmMemOfLayout (L : MemoryLayout) (m : Mem) (hwf : m.WFLayout L) (s : Segment)
+    (off len : Nat) (hbounds : off + len ≤ segSizeOf L s) :
+    WVal.readLE (wasmMemOfLayout L m) (segBaseOf L s + off) len =
+      decodeLE ((((byteList (getSeg m s)).drop off).take len).map UInt8.toNat) := by
+  have hmemlen := wasmMemOfLayout_length L m hwf
+  have hsegle := segBaseOf_add_segSizeOf_le L s
+  have hpg := totalBytes_le_wasmPages L
+  rw [readLE_eq_decodeLE_slice len (wasmMemOfLayout L m) (segBaseOf L s + off) (by omega)]
+  have hslice : ((wasmMemOfLayout L m).drop (segBaseOf L s + off)).take len =
+      ((byteList (getSeg m s)).drop off).take len := by
+    rw [← wasmMemOfLayout_seg_slice L m hwf s, List.drop_take, List.take_take,
+      List.drop_drop, Nat.min_eq_left (by omega)]
+  rw [hslice]
+
+theorem writeLE_wasmMemOfLayout (L : MemoryLayout) (m : Mem) (hwf : m.WFLayout L) (s : Segment)
+    (off len n : Nat) (hbounds : off + len ≤ segSizeOf L s) :
+    WVal.writeLE (wasmMemOfLayout L m) (segBaseOf L s + off) len n =
+      wasmMemOfLayout L (writeSegBytes m ⟨s, off, len, true⟩
+        ((encodeLE len n).map UInt8.ofNat)) := by
+  unfold WVal.writeLE
+  rw [range_leByte_eq_encodeLE len n]
+  have hblen : ((encodeLE len n).map UInt8.ofNat).length = len := by
+    simp [encodeLE_length]
+  generalize ((encodeLE len n).map UInt8.ofNat) = bs at hblen ⊢
+  have h1' : (byteList m.state).length = L.stateBytes := hwf .state
+  have h2' : (byteList m.input).length = L.inputBytes := hwf .input
+  have h3' : (byteList m.table).length = L.tableBytes := hwf .table
+  have h4' : (byteList m.output).length = L.outputBytes := hwf .output
+  have h5' : (byteList m.evalSeg).length = L.evalBytes := hwf .evalSeg
+  have h6' : (byteList m.scratch).length = L.scratchBytes := hwf .scratch
+  have hfl : (flatMem m).length = L.totalBytes := flatMem_length_layout L m hwf
+  have hsegle := segBaseOf_add_segSizeOf_le L s
+  unfold wasmMemOfLayout
+  rw [show segBaseOf L s + off + len = segBaseOf L s + off + bs.length by omega,
+    List.append_assoc,
+    splice_append_left (flatMem m) _ bs (segBaseOf L s + off) (by omega)]
+  congr 1
+  unfold flatMem writeSegBytes
+  cases s
+  · simp only [segBaseOf, segSizeOf, getSeg, setSeg, byteList_ofBytesList,
+      Nat.zero_add] at hbounds ⊢
+    simp only [List.append_assoc]
+    rw [splice_append_left (byteList m.state) _ bs off (by omega)]
+    simp [List.append_assoc]
+  · simp only [segBaseOf, segSizeOf, getSeg, setSeg, byteList_ofBytesList] at hbounds ⊢
+    simp only [List.append_assoc]
+    rw [splice_append_right (byteList m.state) _ bs (L.stateBytes + off) (by omega),
+      h1', show L.stateBytes + off - L.stateBytes = off by omega,
+      splice_append_left (byteList m.input) _ bs off (by omega)]
+    simp [List.append_assoc]
+  · simp only [segBaseOf, segSizeOf, getSeg, setSeg, byteList_ofBytesList] at hbounds ⊢
+    simp only [List.append_assoc]
+    rw [splice_append_right (byteList m.state) _ bs (L.stateBytes + L.inputBytes + off) (by omega),
+      h1', show L.stateBytes + L.inputBytes + off - L.stateBytes = L.inputBytes + off by omega,
+      splice_append_right (byteList m.input) _ bs (L.inputBytes + off) (by omega),
+      h2', show L.inputBytes + off - L.inputBytes = off by omega,
+      splice_append_left (byteList m.table) _ bs off (by omega)]
+    simp [List.append_assoc]
+  · simp only [segBaseOf, segSizeOf, getSeg, setSeg, byteList_ofBytesList] at hbounds ⊢
+    simp only [List.append_assoc]
+    rw [splice_append_right (byteList m.state) _ bs (L.stateBytes + L.inputBytes + L.tableBytes + off) (by omega),
+      h1', show L.stateBytes + L.inputBytes + L.tableBytes + off - L.stateBytes =
+        L.inputBytes + L.tableBytes + off by omega,
+      splice_append_right (byteList m.input) _ bs (L.inputBytes + L.tableBytes + off) (by omega),
+      h2', show L.inputBytes + L.tableBytes + off - L.inputBytes = L.tableBytes + off by omega,
+      splice_append_right (byteList m.table) _ bs (L.tableBytes + off) (by omega),
+      h3', show L.tableBytes + off - L.tableBytes = off by omega,
+      splice_append_left (byteList m.output) _ bs off (by omega)]
+    simp [List.append_assoc]
+  · simp only [segBaseOf, segSizeOf, getSeg, setSeg, byteList_ofBytesList] at hbounds ⊢
+    simp only [List.append_assoc]
+    rw [splice_append_right (byteList m.state) _ bs (L.stateBytes + L.inputBytes + L.tableBytes + L.outputBytes + off) (by omega),
+      h1', show L.stateBytes + L.inputBytes + L.tableBytes + L.outputBytes + off - L.stateBytes =
+        L.inputBytes + L.tableBytes + L.outputBytes + off by omega,
+      splice_append_right (byteList m.input) _ bs (L.inputBytes + L.tableBytes + L.outputBytes + off) (by omega),
+      h2', show L.inputBytes + L.tableBytes + L.outputBytes + off - L.inputBytes =
+        L.tableBytes + L.outputBytes + off by omega,
+      splice_append_right (byteList m.table) _ bs (L.tableBytes + L.outputBytes + off) (by omega),
+      h3', show L.tableBytes + L.outputBytes + off - L.tableBytes =
+        L.outputBytes + off by omega,
+      splice_append_right (byteList m.output) _ bs (L.outputBytes + off) (by omega),
+      h4', show L.outputBytes + off - L.outputBytes = off by omega,
+      splice_append_left (byteList m.evalSeg) _ bs off (by omega)]
+    simp [List.append_assoc]
+  · simp only [segBaseOf, segSizeOf, getSeg, setSeg, byteList_ofBytesList] at hbounds ⊢
+    simp only [List.append_assoc]
+    rw [splice_append_right (byteList m.state) _ bs (L.stateBytes + L.inputBytes + L.tableBytes + L.outputBytes + L.evalBytes + off) (by omega),
+      h1', show L.stateBytes + L.inputBytes + L.tableBytes + L.outputBytes + L.evalBytes + off - L.stateBytes =
+        L.inputBytes + L.tableBytes + L.outputBytes + L.evalBytes + off by omega,
+      splice_append_right (byteList m.input) _ bs (L.inputBytes + L.tableBytes + L.outputBytes + L.evalBytes + off) (by omega),
+      h2', show L.inputBytes + L.tableBytes + L.outputBytes + L.evalBytes + off - L.inputBytes =
+        L.tableBytes + L.outputBytes + L.evalBytes + off by omega,
+      splice_append_right (byteList m.table) _ bs (L.tableBytes + L.outputBytes + L.evalBytes + off) (by omega),
+      h3', show L.tableBytes + L.outputBytes + L.evalBytes + off - L.tableBytes =
+        L.outputBytes + L.evalBytes + off by omega,
+      splice_append_right (byteList m.output) _ bs (L.outputBytes + L.evalBytes + off) (by omega),
+      h4', show L.outputBytes + L.evalBytes + off - L.outputBytes =
+        L.evalBytes + off by omega,
+      splice_append_right (byteList m.evalSeg) _ bs (L.evalBytes + off) (by omega),
+      h5', show L.evalBytes + off - L.evalBytes = off by omega]
+
+theorem flatMem_defaultMemLayout (L : MemoryLayout) :
+    flatMem (defaultMemLayout L) = List.replicate L.totalBytes 0 := by
+  simp only [flatMem, defaultMemLayout, byteList_zeroBytes, MemoryLayout.totalBytes,
+    replicate_add_aux]
+
+theorem wasmMemOfLayout_defaultMemLayout (L : MemoryLayout) :
+    wasmMemOfLayout L (defaultMemLayout L) = List.replicate (wasmPagesOf L * 65536) 0 := by
+  unfold wasmMemOfLayout
+  rw [flatMem_defaultMemLayout L, replicate_add_aux]
+  have hle := totalBytes_le_wasmPages L
+  rw [show L.totalBytes + (wasmPagesOf L * 65536 - L.totalBytes) = wasmPagesOf L * 65536 by omega]
+
+theorem withTableLayout_WF (L : MemoryLayout) (prog : CoreProg) (m : Mem) (hwf : m.WFLayout L) :
+    (withTableLayout L prog m).WFLayout L := by
+  intro s
+  cases s with
+  | table =>
+      simpa [withTableLayout, getSeg, setSeg, segSizeOf] using paddedTableLayout_length L prog.tableBytes
+  | state => exact hwf .state
+  | input => exact hwf .input
+  | output => exact hwf .output
+  | evalSeg => exact hwf .evalSeg
+  | scratch => exact hwf .scratch
+
+theorem initialMem_withTableLayout_dataSeg (L : MemoryLayout) (bs : ByteArray) :
+    WVal.writeLE (List.replicate (wasmPagesOf L * 65536) 0) (segBaseOf L .table) L.tableBytes
+      (WVal.readLE (byteList (paddedTableLayout L bs)) 0 L.tableBytes) =
+    wasmMemOfLayout L (setSeg (defaultMemLayout L) .table (paddedTableLayout L bs)) := by
+  have hlen := paddedTableLayout_length L bs
+  rw [← wasmMemOfLayout_defaultMemLayout L]
+  rw [readLE_eq_decodeLE_slice L.tableBytes (byteList (paddedTableLayout L bs)) 0 (by omega)]
+  have htake : ((byteList (paddedTableLayout L bs)).drop 0).take L.tableBytes =
+      byteList (paddedTableLayout L bs) := by
+    rw [List.drop_zero, ← hlen, List.take_length]
+  rw [htake]
+  have hw := writeLE_wasmMemOfLayout L (defaultMemLayout L) (defaultMemLayout_WF L) .table 0 L.tableBytes
+    (decodeLE ((byteList (paddedTableLayout L bs)).map UInt8.toNat)) (by simp [segSizeOf])
+  simp only [Nat.add_zero] at hw
+  rw [hw]
+  have henc : (encodeLE L.tableBytes (decodeLE ((byteList (paddedTableLayout L bs)).map UInt8.toNat))).map
+      UInt8.ofNat = byteList (paddedTableLayout L bs) := by
+    rw [← hlen]
+    exact encodeLE_decodeLE_bytes (byteList (paddedTableLayout L bs))
+  rw [henc]
+  congr 1
+  unfold writeSegBytes
+  simp only [getSeg, defaultMemLayout, byteList_zeroBytes, segSizeOf, hlen,
+    Nat.zero_add, List.take_zero, List.nil_append, List.drop_replicate, Nat.sub_self,
+    List.replicate_zero, List.append_nil, ofBytesList_byteList]
 
 /-! ## 2. Balanced-block `matchTables` invariants -/
 
