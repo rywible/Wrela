@@ -190,38 +190,66 @@ fn phase14_100k_seed_dst_and_adversarial_overflow_parity() {
     }
 
     // 3. Measure isolated typical-input wall-clock & fuel speedup >= 2.5x!
-    dev_inst.state_mut().copy_from_slice(&[0u8; STATE_SIZE]);
-    prod_inst.state_mut().copy_from_slice(&[0u8; STATE_SIZE]);
+    //    Warm up both Dev and Prod and interleave timing batches to avoid cache-order bias.
     let mut typical_inp = [0u8; INPUT_SIZE];
     fill_seed_input(&mut typical_inp, 0x1414_0000_1234, 0);
     typical_inp[60..64].copy_from_slice(&0i32.to_le_bytes());
-    dev_inst.input_mut().copy_from_slice(&typical_inp);
-    prod_inst.input_mut().copy_from_slice(&typical_inp);
 
-    let iters = 400usize;
-    let t0 = Instant::now();
+    // Warmup both
+    dev_inst.load_buffers(&[0u8; STATE_SIZE], &typical_inp).unwrap();
+    prod_inst.load_buffers(&[0u8; STATE_SIZE], &typical_inp).unwrap();
+    for _ in 0..20 {
+        let _ = dev_inst.call_zero_args("spec_rns_step", 2_000_000).unwrap();
+        let _ = prod_inst.call_zero_args("spec_rns_step", 2_000_000).unwrap();
+    }
+
+    dev_inst.load_buffers(&[0u8; STATE_SIZE], &typical_inp).unwrap();
+    prod_inst.load_buffers(&[0u8; STATE_SIZE], &typical_inp).unwrap();
+    let batches = 8usize;
+    let per_batch = 50usize;
     let mut dev_fuel = 0u64;
-    let mut dev_last_hash = 0u64;
-    for _ in 0..iters {
-        let r = dev_inst.call_zero_args("spec_rns_step", 2_000_000).unwrap();
-        dev_fuel += r.fuel_used;
-        dev_last_hash = r.state_hash;
-    }
-    let dev_ns = t0.elapsed().as_nanos().max(1) as f64;
-
-    let t1 = Instant::now();
     let mut prod_fuel = 0u64;
+    let mut dev_ns = 0u128;
+    let mut prod_ns = 0u128;
+    let mut dev_last_hash = 0u64;
     let mut prod_last_hash = 0u64;
-    for _ in 0..iters {
-        let r = prod_inst.call_zero_args("spec_rns_step", 2_000_000).unwrap();
-        prod_fuel += r.fuel_used;
-        prod_last_hash = r.state_hash;
+    for b in 0..batches {
+        if b % 2 == 0 {
+            let t0 = Instant::now();
+            for _ in 0..per_batch {
+                let r = prod_inst.call_zero_args("spec_rns_step", 2_000_000).unwrap();
+                prod_fuel += r.fuel_used;
+                prod_last_hash = r.state_hash;
+            }
+            prod_ns += t0.elapsed().as_nanos();
+            let t1 = Instant::now();
+            for _ in 0..per_batch {
+                let r = dev_inst.call_zero_args("spec_rns_step", 2_000_000).unwrap();
+                dev_fuel += r.fuel_used;
+                dev_last_hash = r.state_hash;
+            }
+            dev_ns += t1.elapsed().as_nanos();
+        } else {
+            let t1 = Instant::now();
+            for _ in 0..per_batch {
+                let r = dev_inst.call_zero_args("spec_rns_step", 2_000_000).unwrap();
+                dev_fuel += r.fuel_used;
+                dev_last_hash = r.state_hash;
+            }
+            dev_ns += t1.elapsed().as_nanos();
+            let t0 = Instant::now();
+            for _ in 0..per_batch {
+                let r = prod_inst.call_zero_args("spec_rns_step", 2_000_000).unwrap();
+                prod_fuel += r.fuel_used;
+                prod_last_hash = r.state_hash;
+            }
+            prod_ns += t0.elapsed().as_nanos();
+        }
     }
-    let prod_ns = t1.elapsed().as_nanos().max(1) as f64;
 
     assert_eq!(dev_last_hash, prod_last_hash);
     let fuel_speedup = (dev_fuel as f64) / (prod_fuel as f64);
-    let wall_speedup = dev_ns / prod_ns;
+    let wall_speedup = (dev_ns.max(1) as f64) / (prod_ns.max(1) as f64);
     assert!(
         fuel_speedup >= 10.0,
         "typical-path fuel speedup {fuel_speedup:.2}x < 10.0x"

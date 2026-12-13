@@ -1000,6 +1000,15 @@ fn apply_t2_speculative_in_region(r: &mut RvsdgRegionJson, r_path: &[&'static st
             ("gammaT", RvsdgRegionJson::Gamma { t, .. }) => apply_t2_speculative_in_region(t, rest),
             ("gammaE", RvsdgRegionJson::Gamma { e, .. }) => apply_t2_speculative_in_region(e, rest),
             ("thetaB", RvsdgRegionJson::Theta { b, .. }) => apply_t2_speculative_in_region(b, rest),
+            ("switchDef", RvsdgRegionJson::Switch { d, .. }) => {
+                apply_t2_speculative_in_region(d, rest)
+            }
+            ("catchB", RvsdgRegionJson::CatchBreak { b, .. }) => {
+                apply_t2_speculative_in_region(b, rest)
+            }
+            ("catchO", RvsdgRegionJson::CatchBreak { ob, .. }) => {
+                apply_t2_speculative_in_region(ob, rest)
+            }
             _ => false,
         };
     }

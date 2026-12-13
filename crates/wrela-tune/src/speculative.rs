@@ -15,9 +15,10 @@
 //!    or canonical RNS `{251, 253, 255}` check) that evaluates to `!= 0` on
 //!    every counterexample and `== 0` on all common-path inputs.
 //! 4. **Verification feedback loop**: validates `(exact, fast, syndrome)`
-//!    against the exact mirror of Lean's `checkSpecSyndromeCert` (and optional
-//!    Lean oracle worker). Any refuting counterexample is appended back to the
-//!    CEGIS bank and synthesis retries until certified or rejected.
+//!    against the exact mirror of Lean's `checkSpecSyndromeCert`. Any refuting
+//!    counterexample is appended back to the CEGIS bank and synthesis retries
+//!    until certified or rejected; Lean's kernel then certifies the emitted
+//!    `Tier2::speculative_fast_path` trace during `CompileProd` replay.
 //! 5. **Certified RVSDG trace emitter**: emits `Tier2::speculative_fast_path`
 //!    rewrite traces validated in linear time by Lean `CompileProd.lean`.
 
@@ -607,20 +608,14 @@ fn cegis_syndrome_candidates(kind: SpecKernelKind) -> Vec<SpecSyndrome> {
     }
 }
 
-/// Run the full Phase 14 CEGIS speculative superoptimization synthesis loop:
-/// 1. Score `cand` on `common_trace` using `pass_rate_on_common_trace`.
-/// 2. Retain only if `>= 99%` typical accuracy and `>= 1.5x` lower fuel cost.
-/// 3. Seed failing counterexamples from `build_edge_biased_bank(kind)` plus any
-///    caller-supplied refutations (`extra_counterexamples`).
-/// 4. Iteratively pick the cheapest 1..=4 op `SpecSyndrome` that is nonzero on
-///    all counterexamples and zero on >= 99% of common inputs, then submit to
-///    `verify_spec_triple`. On refutation, append the new counterexample to the
-///    CEGIS bank and continue!
-pub fn synthesize_certified_syndrome(
+/// Run the Phase 14 CEGIS speculative guard synthesis loop starting from an
+/// explicit `initial_bank` of seed counterexamples. Any verifier refutation
+/// (`Err(new_ce)`) is appended to `bank` and re-synthesized in subsequent rounds.
+pub fn synthesize_certified_syndrome_with_bank(
     kind: SpecKernelKind,
     cand: SloppyFastCandidate,
     common_trace: &[SpecInput],
-    extra_counterexamples: &[SpecInput],
+    initial_bank: &[SpecInput],
 ) -> CegisSpecResult {
     let pass_rate = pass_rate_on_common_trace(kind, cand, common_trace);
     let speedup_ratio =
@@ -641,11 +636,7 @@ pub fn synthesize_certified_syndrome(
 
     let mut bank: Vec<SpecInput> = Vec::new();
     let mut seen_ce: HashSet<SpecInput> = HashSet::new();
-    for inp in build_edge_biased_bank(kind)
-        .into_iter()
-        .chain(extra_counterexamples.iter().copied())
-        .chain(common_trace.iter().copied())
-    {
+    for &inp in initial_bank {
         if eval_fast(cand, inp) != eval_exact(kind, inp) && seen_ce.insert(inp) {
             bank.push(inp);
         }
@@ -739,6 +730,23 @@ pub fn synthesize_certified_syndrome(
         counterexample_bank_size: bank.len(),
         certified: false,
     }
+}
+
+/// Run the full Phase 14 CEGIS speculative superoptimization synthesis loop:
+/// seeds failing counterexamples from `build_edge_biased_bank(kind)`, `extra_counterexamples`,
+/// and `common_trace`, then delegates to `synthesize_certified_syndrome_with_bank`.
+pub fn synthesize_certified_syndrome(
+    kind: SpecKernelKind,
+    cand: SloppyFastCandidate,
+    common_trace: &[SpecInput],
+    extra_counterexamples: &[SpecInput],
+) -> CegisSpecResult {
+    let initial: Vec<SpecInput> = build_edge_biased_bank(kind)
+        .into_iter()
+        .chain(extra_counterexamples.iter().copied())
+        .chain(common_trace.iter().copied())
+        .collect();
+    synthesize_certified_syndrome_with_bank(kind, cand, common_trace, &initial)
 }
 
 // ============================================================================
@@ -1044,15 +1052,27 @@ mod tests {
 
     #[test]
     fn cegis_feedback_loop_refutes_leaky_syndrome_and_converges() {
-        // Seed CEGIS with an EMPTY bank except one small negative input so the leaky
-        // mask `0xFFFF_0000` initially looks good, then the verifier refutes it with
-        // `32768` and CEGIS upgrades to `0xFFFF_8000`!
+        // Seed CEGIS with ONLY `x = -1` (omitting `32768` and `65536`!) so round 1
+        // picks the leaky sign-bit mask `0x8000_0000`, `verify_spec_triple` returns
+        // `Err(32768)`, CEGIS appends `32768` to the bank, and a subsequent round
+        // converges to the certified `0xFFFF_8000` mask!
         let kind = SpecKernelKind::DivI32Const(251);
         let (m, s) = spec_magic_div15_params(251).unwrap();
         let cand = SloppyFastCandidate::MagicDiv15 { d: 251, m, s };
         let trace = build_common_trace(kind, 200);
-        let res = synthesize_certified_syndrome(kind, cand, &trace, &[]);
+        let minimal_bank = [SpecInput::scalar1(-1)];
+        let res = synthesize_certified_syndrome_with_bank(kind, cand, &trace, &minimal_bank);
         assert!(res.certified);
+        assert!(
+            res.cegis_rounds >= 2,
+            "expected verifier refutation feedback loop (>= 2 rounds), got {}",
+            res.cegis_rounds
+        );
+        assert!(
+            res.counterexample_bank_size >= 2,
+            "expected verifier refutation to grow bank (>= 2), got {}",
+            res.counterexample_bank_size
+        );
         assert_eq!(
             res.syndrome,
             Some(SpecSyndrome::HighBitMaskI32 { mask: 0xFFFF_8000 })

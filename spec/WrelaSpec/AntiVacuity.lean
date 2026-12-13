@@ -2932,6 +2932,13 @@ def phase14ValidSatAdd8Cert : SpecSyndromeCert :=
     laneWidth := .w8
     rule := mkNonnegHalfSatAddRule .w8 "a" "b" }
 
+/-- Valid Phase 14 `sloppyI8x16Add` certificate replacing 16-lane exact scalar
+    `i8x16` saturating add with sloppy `i8x16.add_sat_u` guarded by `0xC0..C0`. -/
+def phase14ValidSloppyI8x16Cert : SpecSyndromeCert :=
+  { kind := .sloppyI8x16Add "va" "vb"
+    laneWidth := .w8
+    rule := mkSloppyI8x16AddRule "va" "vb" }
+
 /-- Negative mutant 1: leaky syndrome mask (`0xFFFF_0000` misses `[32768, 65535]`). -/
 def phase14LeakyMaskCert : SpecSyndromeCert :=
   { kind := .divMagic15 "x" 251 33421 23
@@ -2960,53 +2967,130 @@ def phase14LeakySatAdd8Cert : SpecSyndromeCert :=
       { mkNonnegHalfSatAddRule .w8 "a" "b" with
         syndromeExpr := .castE .i32 (.binop .i8 .band (.binop .i8 .bor (.var "a") (.var "b")) (.lit .i8 (BitVec.ofNat 128 0x80))) } }
 
+/-- Negative mutant 5: leaky `i8x16` syndrome dropping lane 0 (misses lane-0 overflow `0x70 + 0x70`). -/
+def phase14LeakySloppyI8x16Cert : SpecSyndromeCert :=
+  { kind := .sloppyI8x16Add "va" "vb"
+    laneWidth := .w8
+    rule :=
+      { mkSloppyI8x16AddRule "va" "vb" with
+        syndromeExpr := .lit .i32 0 } }
+
 /-- **Phase 14 Positive Anti-Vacuity Witness (`spec_superopt_accepts_sloppy_i8x16`)**:
     1. On non-overflow 16-lane `i8x16` blocks, `specSwarI8x16Syndrome = 0` and
-       the sloppy 6-op `fastSwarAdd8` matches exact 16-lane saturating add
-       `laneOp8 false true` bit-for-bit across all 16 lanes (with `>= 2.0x` op win).
-    2. `checkSpecSyndromeCert` accepts valid 8/16/32-bit `divMagic15`, `remMagic15`,
-       and `nonnegHalfSatAdd` certificates.
-    3. `applyTier2 .speculativeFastPath` succeeds on both `i32` RNS division and
-       `i8` saturating add assignments.
-    4. Certified `IntervalOpt` Wasm codegen emits `< 50%` instructions (`>= 2.0x`
-       instruction reduction) for the speculative `divMagic15` fast path compared
-       to exact `i32` Euclidean division. -/
+       the sloppy `fastSwarAdd8` matches exact 16-lane signed saturating add
+       `laneOp8 false true` bit-for-bit across all 16 lanes.
+    2. `checkSpecSyndromeCert` accepts valid `sloppyI8x16Add`, `divMagic15`,
+       `remMagic15`, and `nonnegHalfSatAdd` certificates.
+    3. `applyTier2 .speculativeFastPath` succeeds directly on `mkExactScalarI8x16AddExpr`,
+       `i32` RNS division (`x / 251`), and `i8` saturating add assignments.
+    4. Compiled `AuditWasm` instruction counts via `compileCoreExprLayout` prove
+       a `>= 2.0x` instruction/fuel reduction on BOTH:
+       - the certified `i8x16` speculative fast path (even including the full
+         `syndromeExpr` + `fastExpr` instruction count vs `exactExpr`!), and
+       - the certified `i32` `divMagic15` fast path (`fastExpr` vs `exactExpr`). -/
+private theorem phase14_i8x16_prefix_len_ge (n : Nat) (hn : n ≤ 16) :
+    1 + 18 * n ≤
+      (compileCoreExprLayout MemoryLayout.defaultMicro true [] [("va", .v128), ("vb", .v128)] 2
+        (liftExpr (mkExactScalarI8x16AddPrefix "va" "vb" n))).length := by
+  induction n with
+  | zero => decide
+  | succ k ih =>
+      have hk : k < 16 := by omega
+      have hih := ih (by omega)
+      have hstep :
+          (compileCoreExprLayout MemoryLayout.defaultMicro true [] [("va", .v128), ("vb", .v128)] 2
+            (liftExpr (mkExactScalarI8x16AddPrefix "va" "vb" (k + 1)))).length =
+          (compileCoreExprLayout MemoryLayout.defaultMicro true [] [("va", .v128), ("vb", .v128)] 2
+            (liftExpr (mkExactScalarI8x16AddPrefix "va" "vb" k))).length +
+          (compileCoreExprLayout MemoryLayout.defaultMicro true [] [("va", .v128), ("vb", .v128)] 2
+            (.binop .i8 .add
+              (.castE .i8 (.laneE (.extract8 k) (.var "va") (.lit .i32 0)))
+              (.castE .i8 (.laneE (.extract8 k) (.var "vb") (.lit .i32 0))))).length + 1 := by
+        change (compileLaneOpt true 2 (.insert8 k)
+            (compileCoreExprLayout MemoryLayout.defaultMicro true [] [("va", .v128), ("vb", .v128)] 2
+              (liftExpr (mkExactScalarI8x16AddPrefix "va" "vb" k)))
+            (compileCoreExprLayout MemoryLayout.defaultMicro true [] [("va", .v128), ("vb", .v128)] 2
+              (.binop .i8 .add
+                (.castE .i8 (.laneE (.extract8 k) (.var "va") (.lit .i32 0)))
+                (.castE .i8 (.laneE (.extract8 k) (.var "vb") (.lit .i32 0)))))
+            (typeOfExpr [("va", .v128), ("vb", .v128)] (liftExpr (mkExactScalarI8x16AddPrefix "va" "vb" k)))
+            (some .i8)).length = _
+        simp [compileLaneOpt, compileLaneCode, idxToI32, hk, Nat.add_assoc]
+      have hlane_ge :
+          17 ≤ (compileCoreExprLayout MemoryLayout.defaultMicro true [] [("va", .v128), ("vb", .v128)] 2
+            (.binop .i8 .add
+              (.castE .i8 (.laneE (.extract8 k) (.var "va") (.lit .i32 0)))
+              (.castE .i8 (.laneE (.extract8 k) (.var "vb") (.lit .i32 0))))).length := by
+        simp [compileCoreExprLayout, compileBinopOpt, compileBinopCode, typeOfExpr, tyToWTy,
+          Ty.scalarWidth, Ty.isScalar]
+        have hconst :
+            17 ≤ (maskI32Instrs .i8).length + (widenToI64 .i8).length +
+                 (maskI32Instrs .i8).length + (widenToI64 .i8).length +
+                 (clampI64Instrs 2 (scalarLoInt .i8) (scalarHiInt .i8)).length +
+                 (narrowFromI64 .i8).length + 1 := by decide
+        omega
+      omega
+
 theorem spec_superopt_accepts_sloppy_i8x16 :
     specSwarI8x16Syndrome phase14SafeI8x16A phase14SafeI8x16B = 0#128 ∧
     fastSwarAdd8 phase14SafeI8x16A phase14SafeI8x16B =
       (laneOp8 false true phase14SafeI8x16A phase14SafeI8x16B).1 ∧
+    checkSpecSyndromeCert phase14ValidSloppyI8x16Cert = true ∧
     checkSpecSyndromeCert phase14ValidDiv251Cert = true ∧
     checkSpecSyndromeCert phase14ValidRem253Cert = true ∧
     checkSpecSyndromeCert phase14ValidSatAdd8Cert = true ∧
     (applyTier2 .speculativeFastPath
+      (.assign "out" (mkExactScalarI8x16AddExpr "va" "vb"))).isSome = true ∧
+    (applyTier2 .speculativeFastPath
       (.assign "q" (.binop .i32 .div (.var "x") (.lit .i32 251)))).isSome = true ∧
     (applyTier2 .speculativeFastPath
       (.assign "s" (.binop .i8 .add (.var "a") (.var "b")))).isSome = true ∧
+    2 * ((compileCoreExprLayout MemoryLayout.defaultMicro true [] [("va", .v128), ("vb", .v128)] 2
+            (liftExpr phase14ValidSloppyI8x16Cert.rule.syndromeExpr)).length +
+         (compileCoreExprLayout MemoryLayout.defaultMicro true [] [("va", .v128), ("vb", .v128)] 2
+            (liftExpr phase14ValidSloppyI8x16Cert.rule.fastExpr)).length) ≤
+    (compileCoreExprLayout MemoryLayout.defaultMicro true [] [("va", .v128), ("vb", .v128)] 2
+      (liftExpr phase14ValidSloppyI8x16Cert.rule.exactExpr)).length ∧
     2 * (compileCoreExprLayout MemoryLayout.defaultMicro true [] [("x", .i32)] 1
       (liftExpr phase14ValidDiv251Cert.rule.fastExpr)).length ≤
     (compileCoreExprLayout MemoryLayout.defaultMicro true [] [("x", .i32)] 1
       (liftExpr phase14ValidDiv251Cert.rule.exactExpr)).length := by
-  decide
+  have hi8x16_exact_ge :
+      289 ≤ (compileCoreExprLayout MemoryLayout.defaultMicro true [] [("va", .v128), ("vb", .v128)] 2
+        (liftExpr phase14ValidSloppyI8x16Cert.rule.exactExpr)).length :=
+    phase14_i8x16_prefix_len_ge 16 (Nat.le_refl 16)
+  have hi8x16_fast_le :
+      2 * ((compileCoreExprLayout MemoryLayout.defaultMicro true [] [("va", .v128), ("vb", .v128)] 2
+              (liftExpr phase14ValidSloppyI8x16Cert.rule.syndromeExpr)).length +
+           (compileCoreExprLayout MemoryLayout.defaultMicro true [] [("va", .v128), ("vb", .v128)] 2
+              (liftExpr phase14ValidSloppyI8x16Cert.rule.fastExpr)).length) ≤ 289 := by
+    decide
+  refine ⟨by decide, by decide, by decide, by decide, by decide, by decide, by decide, by decide,
+    by decide, Nat.le_trans hi8x16_fast_le hi8x16_exact_ge, by decide⟩
 
 /-- **Phase 14 Negative Anti-Vacuity Witness (`spec_superopt_rejects_leaky_syndrome`)**:
-    1. On `phase14OverflowI8x16A = 0x70`, `phase14OverflowI8x16B = 0x70`, the
-       sloppy `fastSwarAdd8` genuinely diverges from exact `laneOp8 false true`
-       (`0xe0 ≠ 0x7f`), while the certified `specSwarI8x16Syndrome` is non-zero
-       (`0x40 ≠ 0`) and forces fallback to the exact path.
+    1. On `phase14OverflowI8x16A = 0x70`, `phase14OverflowI8x16B = 0x70`, BOTH
+       sloppy `fastSwarAdd8` AND sloppy `laneOp8 false false` (`i8x16.add_sat_u`)
+       genuinely diverge from exact signed `laneOp8 false true` (`0xe0 ≠ 0x7f`),
+       while `specSwarI8x16Syndrome` is non-zero (`0x40 ≠ 0`) and forces fallback.
     2. `checkSpecSyndromeCert` rejects (`= false`) every leaky mutant:
        - `phase14LeakyMaskCert` (misses `[32768, 65535]`),
        - `phase14WrongMagicCert` (corrupt magic multiplier),
        - `phase14BadRnsCert` (incomplete RNS moduli),
-       - `phase14LeakySatAdd8Cert` (misses `i8` overflow `64 + 64 = 128`).
+       - `phase14LeakySatAdd8Cert` (misses `i8` overflow `64 + 64 = 128`),
+       - `phase14LeakySloppyI8x16Cert` (leaky `i8x16` syndrome missing overflow lanes).
     3. `applyTier2 .speculativeFastPath` rejects uncertified divisor `d = 13`. -/
 theorem spec_superopt_rejects_leaky_syndrome :
     fastSwarAdd8 phase14OverflowI8x16A phase14OverflowI8x16B ≠
+      (laneOp8 false true phase14OverflowI8x16A phase14OverflowI8x16B).1 ∧
+    (laneOp8 false false phase14OverflowI8x16A phase14OverflowI8x16B).1 ≠
       (laneOp8 false true phase14OverflowI8x16A phase14OverflowI8x16B).1 ∧
     specSwarI8x16Syndrome phase14OverflowI8x16A phase14OverflowI8x16B ≠ 0#128 ∧
     checkSpecSyndromeCert phase14LeakyMaskCert = false ∧
     checkSpecSyndromeCert phase14WrongMagicCert = false ∧
     checkSpecSyndromeCert phase14BadRnsCert = false ∧
     checkSpecSyndromeCert phase14LeakySatAdd8Cert = false ∧
+    checkSpecSyndromeCert phase14LeakySloppyI8x16Cert = false ∧
     applyTier2 .speculativeFastPath
       (.assign "q" (.binop .i32 .div (.var "x") (.lit .i32 13))) = none := by
   decide

@@ -208,6 +208,9 @@ import WrelaSpec
 -- Phase 14: Speculative Proof-Carrying Superoptimization
 #print axioms WrelaSpec.mkSpeculativeRegion_refines
 #print axioms WrelaSpec.rns_crt_injective_251_253_255
+#print axioms WrelaSpec.maskHigh17_zero_implies_range
+#print axioms WrelaSpec.evalBinop_i32_div_eq_magic15
+#print axioms WrelaSpec.evalBinop_i32_rem_eq_magic15
 #print axioms WrelaSpec.spec_swar_i8x16_sound
 #print axioms WrelaSpec.synthesizeSpecCert_valid
 #print axioms WrelaSpec.checkSpecSyndromeCert_sound

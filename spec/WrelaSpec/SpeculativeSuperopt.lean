@@ -899,6 +899,7 @@ inductive SpecCertKind where
   | divMagic15 (varName : String) (d m s : Nat)
   | remMagic15 (varName : String) (d m s : Nat)
   | nonnegHalfSatAdd (w : SpecLaneWidth) (varA varB : String)
+  | sloppyI8x16Add (varA varB : String)
   deriving DecidableEq, Repr, Inhabited
 
 /-- Certificate bundling a `SpeculativeRule` with its target lane width and
@@ -966,8 +967,47 @@ def mkNonnegHalfSatAddRule (w : SpecLaneWidth) (varA varB : String) : Speculativ
     syndromeExpr := .castE .i32 (.binop ty .band (.binop ty .bor a b) (.lit ty hiM))
     rnsModuli := rnsModuliCanonical }
 
+/-- 128-bit packed `i8x16` high-2-bit overflow-guard mask (`0xC0` in all 16 lanes). -/
+def mC0_128 : BitVec 128 :=
+  BitVec.ofNat 128 0xC0C0C0C0C0C0C0C0C0C0C0C0C0C0C0C0
+
+/-- Prefix builder for the exact 16-lane scalar-extracted `i8x16` signed
+    saturating add (`0..n-1` lanes packed via `extract8`/`castE .i8`/`satAdd .i8`/`insert8`). -/
+def mkExactScalarI8x16AddPrefix (varA varB : String) : Nat → RvsdgExpr
+  | 0 => .lit .v128 0
+  | k + 1 =>
+      .laneE (.insert8 k) (mkExactScalarI8x16AddPrefix varA varB k)
+        (.binop .i8 .add
+          (.castE .i8 (.laneE (.extract8 k) (.var varA) (.lit .i32 0)))
+          (.castE .i8 (.laneE (.extract8 k) (.var varB) (.lit .i32 0))))
+
+/-- Exact 16-lane scalar-emulated `i8x16` signed saturating add RVSDG expression. -/
+def mkExactScalarI8x16AddExpr (varA varB : String) : RvsdgExpr :=
+  mkExactScalarI8x16AddPrefix varA varB 16
+
+/-- Compact `i8x16` syndrome expression reducing `((varA ||| varB) &&& 0xC0..C0)`
+    across all 16 lanes into a single `i32` value (`0` iff every lane lies in `[0, 63]`). -/
+def mkI8x16NonnegHalfSyndromeExpr (varA varB : String) : RvsdgExpr :=
+  let svec : RvsdgExpr :=
+    .binop .v128 .band (.binop .v128 .bor (.var varA) (.var varB)) (.lit .v128 mC0_128)
+  let ext (j : Nat) : RvsdgExpr := .laneE (.extract16 j) svec (.lit .i32 0)
+  let q01 := RvsdgExpr.binop .i32 .bor (ext 0) (ext 1)
+  let q23 := RvsdgExpr.binop .i32 .bor (ext 2) (ext 3)
+  let q45 := RvsdgExpr.binop .i32 .bor (ext 4) (ext 5)
+  let q67 := RvsdgExpr.binop .i32 .bor (ext 6) (ext 7)
+  .binop .i32 .bor (.binop .i32 .bor q01 q23) (.binop .i32 .bor q45 q67)
+
+/-- Construct the canonical `sloppyI8x16Add` speculative rule replacing 16-lane
+    exact scalar-emulated `i8x16` saturating add with the sloppy unsigned
+    `i8x16.add_sat_u` fast path guarded by `mkI8x16NonnegHalfSyndromeExpr`. -/
+def mkSloppyI8x16AddRule (varA varB : String) : SpeculativeRule :=
+  { exactExpr := mkExactScalarI8x16AddExpr varA varB
+    fastExpr := .laneE .satUAdd8 (.var varA) (.var varB)
+    syndromeExpr := mkI8x16NonnegHalfSyndromeExpr varA varB
+    rnsModuli := rnsModuliCanonical }
+
 /-- Decidable O(1) RNS-plus-overflow bitmask certificate checker covering
-    8-bit, 16-bit, and 32-bit lane widths with canonical RNS moduli `{251, 253, 255}`. -/
+    8-bit, 16-bit, 32-bit, and packed 16-lane `i8x16` widths with canonical RNS moduli `{251, 253, 255}`. -/
 def checkSpecSyndromeCert (cert : SpecSyndromeCert) : Bool :=
   (cert.rule.rnsModuli == rnsModuliCanonical) &&
   match cert.kind with
@@ -986,9 +1026,13 @@ def checkSpecSyndromeCert (cert : SpecSyndromeCert) : Bool :=
   | .nonnegHalfSatAdd w varA varB =>
       (cert.laneWidth == w) &&
       (cert.rule == mkNonnegHalfSatAddRule w varA varB)
+  | .sloppyI8x16Add varA varB =>
+      (cert.laneWidth == .w8) &&
+      (cert.rule == mkSloppyI8x16AddRule varA varB)
 
 /-- Linear-time speculative certificate recognizer for `Tier2Rule.speculativeFastPath`. -/
-def synthesizeSpecCert : RvsdgExpr → Option SpecSyndromeCert
+def synthesizeSpecCert (e : RvsdgExpr) : Option SpecSyndromeCert :=
+  match e with
   | .binop .i32 .div (.var v) (.lit .i32 dv) =>
       let d := (Val.maskToWidth 32 dv).toNat
       match specMagicDiv15Params d with
@@ -1031,6 +1075,17 @@ def synthesizeSpecCert : RvsdgExpr → Option SpecSyndromeCert
           laneWidth := .w32
           rule := mkNonnegHalfSatAddRule .w32 a b }
       if checkSpecSyndromeCert cert then some cert else none
+  | .laneE (.insert8 15) _
+      (.binop .i8 .add
+        (.castE .i8 (.laneE (.extract8 15) (.var a) (.lit .i32 0)))
+        (.castE .i8 (.laneE (.extract8 15) (.var b) (.lit .i32 0)))) =>
+      if e == mkExactScalarI8x16AddExpr a b then
+        let cert : SpecSyndromeCert :=
+          { kind := .sloppyI8x16Add a b
+            laneWidth := .w8
+            rule := mkSloppyI8x16AddRule a b }
+        if checkSpecSyndromeCert cert then some cert else none
+      else none
   | _ => none
 
 theorem synthesizeSpecCert_valid (e : RvsdgExpr) (cert : SpecSyndromeCert)
@@ -1078,6 +1133,16 @@ theorem synthesizeSpecCert_valid (e : RvsdgExpr) (cert : SpecSyndromeCert)
     dsimp only at h
     split at h
     · rename_i hck; injection h with hcert; subst hcert; exact ⟨hck, rfl⟩
+    · cases h
+  · rename_i _ a b _
+    dsimp only at h
+    split at h
+    · rename_i heq
+      split at h
+      · rename_i hck
+        injection h with hcert; subst hcert
+        exact ⟨hck, (beq_iff_eq.mp heq).symm⟩
+      · cases h
     · cases h
   · cases h
 
@@ -1167,6 +1232,404 @@ private theorem halfRange_zero_implies_masked (w : SpecLaneWidth) (ba bb : BitVe
   | w8 => exact hmask_aux 8 63 192 ba bb (Or.inl ⟨rfl, rfl, rfl⟩) hz
   | w16 => exact hmask_aux 16 16383 49152 ba bb (Or.inr (Or.inl ⟨rfl, rfl, rfl⟩)) hz
   | w32 => exact hmask_aux 32 1073741823 3221225472 ba bb (Or.inr (Or.inr ⟨rfl, rfl, rfl⟩)) hz
+
+private theorem satAdd_i8_byte_eq (a b : Nat) (ha : a < 256) (hb : b < 256) :
+    (satAdd .i8 (BitVec.ofNat 128 a) (BitVec.ofNat 128 b)).toNat % 256 =
+      laneSat 8 true a b := by
+  have hmsbof : ∀ x : Nat, x < 256 → (BitVec.ofNat 8 x).msb = decide (128 ≤ x) := by
+    intro x hx
+    rw [BitVec.msb_eq_getLsbD_last, BitVec.getLsbD_ofNat]
+    simp only [show (8 - 1 : Nat) < 8 by decide, decide_true, Bool.true_and]
+    have h := Nat.testBit_div_two_pow (x := x) (i := 0) (n := 7)
+    rw [show (2 ^ 7 : Nat) = 128 by decide, Nat.testBit_zero] at h
+    have hq : (x / 128) % 2 = if 128 ≤ x then 1 else 0 := by split <;> omega
+    rw [show (8 - 1 : Nat) = 7 by decide, show (7 : Nat) = 0 + 7 by decide, ← h, hq]
+    split <;> rename_i hge <;> simp [hge]
+  have hsum_bv : BitVec.ofNat 8 a + BitVec.ofNat 8 b = BitVec.ofNat 8 ((a + b) % 256) := by
+    apply BitVec.eq_of_toNat_eq
+    rw [BitVec.toNat_add, BitVec.toNat_ofNat, BitVec.toNat_ofNat, BitVec.toNat_ofNat,
+      Nat.mod_eq_of_lt ha, Nat.mod_eq_of_lt hb, Nat.mod_mod]
+  have htoInt : ∀ x : Nat, x < 256 →
+      Val.toIntOf .i8 (BitVec.ofNat 128 x) = if x < 128 then (x : Int) else (x : Int) - 256 := by
+    intro x hx
+    unfold Val.toIntOf Val.toSigned Val.maskToWidth
+    simp only [Ty.isSigned, Ty.scalarWidth, show (8 : Nat) ≠ 0 by decide, ↓reduceIte,
+      BitVec.toNat_ofNat, Nat.mod_eq_of_lt (show x < 2 ^ 128 by omega),
+      Nat.mod_eq_of_lt (show x < 2 ^ 8 by omega)]
+    rfl
+  unfold satAdd laneSat satAddBV
+  simp only [Ty.scalarWidth, Ty.isSigned, show (8 : Nat) ≠ 0 by decide,
+    show (!Ty.isScalar .i8) = false by decide, Bool.false_eq_true, ↓reduceIte,
+    htoInt a ha, htoInt b hb, hsum_bv, hmsbof a ha, hmsbof b hb,
+    hmsbof ((a + b) % 256) (Nat.mod_lt _ (by decide))]
+  unfold clampPack
+  simp only [↓reduceIte, BitVec.toNat_ofNat]
+  by_cases ha1 : a < 128 <;> by_cases hb1 : b < 128
+  · have hna : ¬(128 ≤ a) := by omega
+    have hnb : ¬(128 ≤ b) := by omega
+    by_cases hov : a + b < 128
+    · have hns : ¬(128 ≤ (a + b) % 256) := by omega
+      have hc : (max (-128 : Int) (min 127 ((a : Int) + (b : Int))) % 256).toNat = a + b := by omega
+      simp [ha1, hb1, hna, hnb, hns, hc]
+    · have hs : 128 ≤ (a + b) % 256 := by omega
+      have hc : (max (-128 : Int) (min 127 ((a : Int) + (b : Int))) % 256).toNat = 127 := by omega
+      simp [ha1, hb1, hna, hnb, hs, hc]
+  · have hna : ¬(128 ≤ a) := by omega
+    have hhb : 128 ≤ b := by omega
+    have hc : (max (-128 : Int) (min 127 ((a : Int) + ((b : Int) - 256))) % 256).toNat = (a + b) % 256 := by omega
+    simp [ha1, hb1, hna, hhb, hc]
+  · have hha : 128 ≤ a := by omega
+    have hnb : ¬(128 ≤ b) := by omega
+    have hc : (max (-128 : Int) (min 127 (((a : Int) - 256) + (b : Int))) % 256).toNat = (a + b) % 256 := by omega
+    simp [ha1, hb1, hha, hnb, hc]
+  · have hha : 128 ≤ a := by omega
+    have hhb : 128 ≤ b := by omega
+    by_cases hov : 384 ≤ a + b
+    · have hs : 128 ≤ (a + b) % 256 := by omega
+      have hc : (max (-128 : Int) (min 127 (((a : Int) - 256) + ((b : Int) - 256))) % 256).toNat = (a + b) % 256 := by omega
+      simp [ha1, hb1, hha, hhb, hs, hc]
+    · have hns : ¬(128 ≤ (a + b) % 256) := by omega
+      have hc : (max (-128 : Int) (min 127 (((a : Int) - 256) + ((b : Int) - 256))) % 256).toNat = 128 := by omega
+      simp [ha1, hb1, hha, hhb, hns, hc]
+
+private theorem bytesOf128_packBytes128_eq_of_len (xs : List Nat) (hlen : xs.length = 16)
+    (hlt : ∀ x ∈ xs, x < 256) :
+    bytesOf128 (packBytes128 xs) = xs := by
+  have hlenEnc : ∀ n v, (encodeLE n v).length = n := fun n => by
+    induction n with
+    | zero => intro _; rfl
+    | succ m ih => intro v; simp [encodeLE, ih]
+  have hdec_lt : decodeLE xs < 2 ^ 128 := by
+    have haux : ∀ l : List Nat, (∀ x ∈ l, x < 256) → decodeLE l < 256 ^ l.length := by
+      intro l
+      induction l with
+      | nil => intro _; simp [decodeLE]
+      | cons hd tl ih =>
+          intro hall
+          have hhd : hd < 256 := hall hd (List.mem_cons_self)
+          have htl := ih (fun x hx => hall x (List.mem_cons_of_mem _ hx))
+          simp only [decodeLE, List.length_cons, Nat.pow_succ]
+          omega
+    have h1 := haux xs hlt
+    rw [hlen] at h1
+    simpa [show (256 : Nat) ^ 16 = 2 ^ 128 by decide] using h1
+  apply List.ext_getElem
+  · simp [bytesOf128, hlenEnc, hlen]
+  · intro i h1 h2
+    have hi : i < 16 := by rw [hlen] at h2; exact h2
+    have hge := encodeLE_getElem? 16 (packBytes128 xs).toNat i hi
+    have hval : (bytesOf128 (packBytes128 xs))[i]'h1 = ((packBytes128 xs).toNat / 2 ^ (8 * i)) % 256 := by
+      have h0 : (bytesOf128 (packBytes128 xs))[i]? = some ((bytesOf128 (packBytes128 xs))[i]'h1) :=
+        List.getElem?_eq_getElem h1
+      unfold bytesOf128 at h0
+      rw [hge] at h0
+      exact (Option.some.inj h0).symm
+    rw [hval]
+    have htoNat : (packBytes128 xs).toNat = decodeLE xs := by
+      simp [packBytes128, BitVec.toNat_ofNat, Nat.mod_eq_of_lt hdec_lt]
+    rw [htoNat, decodeLE_byte xs i hlt (by rw [hlen]; exact hi)]
+    rw [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem h2, Option.getD_some]
+
+private theorem evalExactScalarI8x16Prefix_sound (kind : FnKind) (slices : List SliceRef)
+    (env : Env) (mem : Mem) (varA varB : String) (ba bb : BitVec 128)
+    (hluA : envLookup env varA = some (.scalar ba))
+    (hluB : envLookup env varB = some (.scalar bb)) :
+    ∀ n : Nat, n ≤ 16 →
+      ∃ cov : CovMask,
+        evalExpr kind slices env mem (liftExpr (mkExactScalarI8x16AddPrefix varA varB n)) =
+          some (.scalar (packBytes128 (List.ofFn fun i : Fin 16 =>
+            if i.val < n then laneSat 8 true ((bytesOf128 ba).getD i.val 0) ((bytesOf128 bb).getD i.val 0) else 0)), cov) := by
+  intro n
+  induction n with
+  | zero =>
+      intro _
+      refine ⟨0, ?_⟩
+      simp only [mkExactScalarI8x16AddPrefix, liftExpr, evalExpr, Val.ofTy, Ty.scalarWidth,
+        show (128 : Nat) ≠ 0 by decide, ↓reduceIte, Option.some.injEq, Prod.mk.injEq, and_true]
+      have h0eq : Val.maskToWidth 128 (0 : BitVec 128) = packBytes128 (List.ofFn fun _ : Fin 16 => 0) := by decide
+      exact congrArg Val.scalar h0eq
+  | succ k ih =>
+      intro hle
+      obtain ⟨cPrev, hPrev⟩ := ih (by omega)
+      have hk : k < 16 := by omega
+      have hlenA : (bytesOf128 ba).length = 16 := by
+        have hlenEnc : ∀ m v, (encodeLE m v).length = m := fun m => by
+          induction m with | zero => intro _; rfl | succ r ihr => intro v; simp [encodeLE, ihr]
+        exact hlenEnc 16 ba.toNat
+      have hltByte : ∀ (v : BitVec 128) (j : Nat), j < 16 → (bytesOf128 v).getD j 0 < 256 := by
+        intro v j hj
+        rw [List.getD_eq_getElem?_getD, bytesOf128, encodeLE_getElem? 16 v.toNat j hj, Option.getD_some]
+        exact Nat.mod_lt _ (by decide)
+      have ha_lt := hltByte ba k hk
+      have hb_lt := hltByte bb k hk
+      have hof8 : ∀ x : Nat, x < 256 →
+          Val.ofTy .i8 (BitVec.ofNat 128 x) = some (.scalar (BitVec.ofNat 128 x)) := by
+        intro x hx
+        simp only [Val.ofTy, Ty.scalarWidth, show (8 : Nat) ≠ 0 by decide, ↓reduceIte,
+          Option.some.injEq, Val.scalar.injEq]
+        unfold Val.maskToWidth
+        apply BitVec.eq_of_toNat_eq
+        simp only [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (show x < 2 ^ 128 by omega),
+          Nat.mod_eq_of_lt (show x < 2 ^ 8 by omega)]
+      have hof32_0 : Val.ofTy .i32 0 = some (.scalar 0) := by
+        simp [Val.ofTy, Ty.scalarWidth, Val.maskToWidth]
+      let prevList : List Nat := List.ofFn fun i : Fin 16 =>
+        if i.val < k then laneSat 8 true ((bytesOf128 ba).getD i.val 0) ((bytesOf128 bb).getD i.val 0) else 0
+      have hprev_len : prevList.length = 16 := by simp [prevList]
+      have hprev_lt : ∀ x ∈ prevList, x < 256 := by
+        intro x hx
+        simp only [prevList, List.mem_ofFn] at hx
+        obtain ⟨i, rfl⟩ := hx
+        split
+        · exact (satAddBV true _ _).isLt
+        · decide
+      have hbytes_prev : bytesOf128 (packBytes128 prevList) = prevList :=
+        bytesOf128_packBytes128_eq_of_len prevList hprev_len hprev_lt
+      have hset_eq : prevList.set k (laneSat 8 true ((bytesOf128 ba).getD k 0) ((bytesOf128 bb).getD k 0)) =
+          List.ofFn fun i : Fin 16 =>
+            if i.val < k + 1 then laneSat 8 true ((bytesOf128 ba).getD i.val 0) ((bytesOf128 bb).getD i.val 0) else 0 := by
+        apply List.ext_getElem
+        · simp [prevList]
+        · intro i h1 h2
+          have hi : i < 16 := by simpa [prevList] using h1
+          by_cases hik : i = k
+          · subst hik
+            rw [List.getElem_set_self, List.getElem_ofFn]
+            simp
+          · rw [List.getElem_set_ne (Ne.symm hik), List.getElem_ofFn]
+            simp only [List.getElem_ofFn]
+            have hiff : (i < k) ↔ (i < k + 1) := by omega
+            simp [hiff]
+      exact ⟨_, by
+        simp only [mkExactScalarI8x16AddPrefix, liftExpr, evalExpr, hPrev, hluA, hluB, hof32_0,
+          scalarOf, evalLane, Option.bind_some, Option.map_some, hof8 _ ha_lt, hof8 _ hb_lt,
+          evalBinop, Option.some.injEq, Prod.mk.injEq]
+        refine ⟨congrArg Val.scalar ?_, rfl⟩
+        rw [hbytes_prev, satAdd_i8_byte_eq _ _ ha_lt hb_lt, hset_eq]⟩
+
+private theorem evalExactScalarI8x16_eq_laneOp8 (kind : FnKind) (slices : List SliceRef)
+    (env : Env) (mem : Mem) (varA varB : String) (ba bb : BitVec 128)
+    (hluA : envLookup env varA = some (.scalar ba))
+    (hluB : envLookup env varB = some (.scalar bb)) :
+    ∃ cov : CovMask,
+      evalExpr kind slices env mem (liftExpr (mkExactScalarI8x16AddExpr varA varB)) =
+        some (.scalar (laneOp8 false true ba bb).1, cov) := by
+  obtain ⟨cov, hev⟩ := evalExactScalarI8x16Prefix_sound kind slices env mem varA varB ba bb hluA hluB 16 (Nat.le_refl 16)
+  refine ⟨cov, ?_⟩
+  rw [mkExactScalarI8x16AddExpr, hev]
+  apply congrArg (fun (x : BitVec 128) => some (Val.scalar x, cov))
+  unfold laneOp8
+  simp only [Bool.false_eq_true, ↓reduceIte]
+  apply congrArg packBytes128
+  have hlenEnc : ∀ m v, (encodeLE m v).length = m := fun m => by
+    induction m with | zero => intro _; rfl | succ r ihr => intro v; simp [encodeLE, ihr]
+  have hlenA : (bytesOf128 ba).length = 16 := hlenEnc 16 ba.toNat
+  have hlenB : (bytesOf128 bb).length = 16 := hlenEnc 16 bb.toNat
+  apply List.ext_getElem
+  · simp [List.length_zipWith, hlenA, hlenB]
+  · intro i h1 h2
+    have hi : i < 16 := by simpa using h1
+    simp only [List.getElem_ofFn, hi, ↓reduceIte, List.getElem_map, List.getElem_zipWith]
+    rw [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem (by rw [hlenA]; exact hi), Option.getD_some]
+    rw [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem (by rw [hlenB]; exact hi), Option.getD_some]
+
+private theorem evalExactScalarI8x16_needs_vars (kind : FnKind) (slices : List SliceRef)
+    (env : Env) (mem : Mem) (varA varB : String) (v : Val) (cE : CovMask)
+    (hev : evalExpr kind slices env mem (liftExpr (mkExactScalarI8x16AddExpr varA varB)) = some (v, cE)) :
+    ∃ ba bb : BitVec 128,
+      envLookup env varA = some (.scalar ba) ∧ envLookup env varB = some (.scalar bb) := by
+  have hev' :
+      evalExpr kind slices env mem
+        (.laneE (.insert8 15) (liftExpr (mkExactScalarI8x16AddPrefix varA varB 15))
+          (.binop .i8 .add
+            (.castE .i8 (.laneE (.extract8 15) (.var varA) (.lit .i32 0)))
+            (.castE .i8 (.laneE (.extract8 15) (.var varB) (.lit .i32 0))))) = some (v, cE) := hev
+  simp only [evalExpr] at hev'
+  cases hp15 : evalExpr kind slices env mem (liftExpr (mkExactScalarI8x16AddPrefix varA varB 15)) with
+  | none => simp [hp15] at hev'
+  | some _ =>
+      simp only [hp15] at hev'
+      cases hA : envLookup env varA with
+      | none => simp [hA] at hev'
+      | some va =>
+          cases va with
+          | scalar ba =>
+              cases hB : envLookup env varB with
+              | none => simp [hA, hB] at hev'
+              | some vb =>
+                  cases vb with
+                  | scalar bb => exact ⟨ba, bb, rfl, rfl⟩
+                  | _ => simp [hA, hB, scalarOf, Val.ofTy, Ty.scalarWidth, Val.maskToWidth] at hev'
+          | _ => simp [hA, scalarOf, Val.ofTy, Ty.scalarWidth, Val.maskToWidth] at hev'
+
+private theorem i8x16_nonnegHalf_syndrome_implies_satU_eq_satS (ba bb : BitVec 128)
+    (hzero : ((ba ||| bb) &&& mC0_128) = 0#128) :
+    (laneOp8 false false ba bb).1 = (laneOp8 false true ba bb).1 := by
+  have hmC0_6 : ∀ k : Nat, k < 16 → mC0_128.getLsbD (8 * k + 6) = true := by
+    have hall : ∀ k : Fin 16, mC0_128.getLsbD (8 * k.val + 6) = true := by decide
+    intro k hk; exact hall ⟨k, hk⟩
+  have hmC0_7 : ∀ k : Nat, k < 16 → mC0_128.getLsbD (8 * k + 7) = true := by
+    have hall : ∀ k : Fin 16, mC0_128.getLsbD (8 * k.val + 7) = true := by decide
+    intro k hk; exact hall ⟨k, hk⟩
+  have hbyte_lt64 : ∀ (v : BitVec 128) (k : Nat), k < 16 →
+      (v.getLsbD (8 * k + 6) = false) → (v.getLsbD (8 * k + 7) = false) →
+      (v.toNat / 2 ^ (8 * k)) % 256 < 64 := by
+    intro v k hk h6 h7
+    let b := (v.toNat / 2 ^ (8 * k)) % 256
+    have hb256 : b < 256 := Nat.mod_lt _ (by decide)
+    have htb : ∀ j : Nat, j < 8 → b.testBit j = v.getLsbD (8 * k + j) := by
+      intro j hj
+      show ((v.toNat / 2 ^ (8 * k)) % 256).testBit j = _
+      rw [show (256 : Nat) = 2 ^ 8 by decide, Nat.testBit_mod_two_pow, Nat.testBit_div_two_pow,
+          Nat.add_comm j (8 * k)]
+      simp [hj, BitVec.getLsbD]
+    have hb6 : b.testBit 6 = false := by rw [htb 6 (by decide)]; exact h6
+    have hb7 : b.testBit 7 = false := by rw [htb 7 (by decide)]; exact h7
+    have hd6 := Nat.testBit_div_two_pow (x := b) (i := 0) (n := 6)
+    rw [show (2 ^ 6 : Nat) = 64 by decide, Nat.testBit_zero, show (0 + 6 : Nat) = 6 by decide, hb6] at hd6
+    have hd7 := Nat.testBit_div_two_pow (x := b) (i := 0) (n := 7)
+    rw [show (2 ^ 7 : Nat) = 128 by decide, Nat.testBit_zero, show (0 + 7 : Nat) = 7 by decide, hb7] at hd7
+    have hq6 : (b / 64) % 2 = 0 := by
+      by_cases h0 : (b / 64) % 2 = 0
+      · exact h0
+      · have h1 : (b / 64) % 2 = 1 := by omega
+        rw [h1] at hd6; simp at hd6
+    have hq7 : (b / 128) % 2 = 0 := by
+      by_cases h0 : (b / 128) % 2 = 0
+      · exact h0
+      · have h1 : (b / 128) % 2 = 1 := by omega
+        rw [h1] at hd7; simp at hd7
+    omega
+  have hlane_lt64 : ∀ k : Nat, k < 16 →
+      ((bytesOf128 ba).getD k 0 < 64) ∧ ((bytesOf128 bb).getD k 0 < 64) := by
+    intro k hk
+    have hbit6 : ((ba ||| bb) &&& mC0_128).getLsbD (8 * k + 6) = false := by rw [hzero]; simp
+    have hbit7 : ((ba ||| bb) &&& mC0_128).getLsbD (8 * k + 7) = false := by rw [hzero]; simp
+    rw [BitVec.getLsbD_and, hmC0_6 k hk, Bool.and_true, BitVec.getLsbD_or] at hbit6
+    rw [BitVec.getLsbD_and, hmC0_7 k hk, Bool.and_true, BitVec.getLsbD_or] at hbit7
+    have ha6 : ba.getLsbD (8 * k + 6) = false := (Bool.or_eq_false_iff.mp hbit6).1
+    have hb6 : bb.getLsbD (8 * k + 6) = false := (Bool.or_eq_false_iff.mp hbit6).2
+    have ha7 : ba.getLsbD (8 * k + 7) = false := (Bool.or_eq_false_iff.mp hbit7).1
+    have hb7 : bb.getLsbD (8 * k + 7) = false := (Bool.or_eq_false_iff.mp hbit7).2
+    have hget : ∀ (v : BitVec 128), (bytesOf128 v).getD k 0 = (v.toNat / 2 ^ (8 * k)) % 256 := fun v => by
+      rw [List.getD_eq_getElem?_getD, bytesOf128, encodeLE_getElem? 16 v.toNat k hk, Option.getD_some]
+    rw [hget ba, hget bb]
+    exact ⟨hbyte_lt64 ba k hk ha6 ha7, hbyte_lt64 bb k hk hb6 hb7⟩
+  have hsat_u_s : ∀ a b : Nat, a < 64 → b < 64 → laneSat 8 false a b = laneSat 8 true a b := by
+    have hfin : ∀ a b : Fin 64, laneSat 8 false a.val b.val = laneSat 8 true a.val b.val := by decide
+    intro a b ha hb; exact hfin ⟨a, ha⟩ ⟨b, hb⟩
+  unfold laneOp8
+  simp only [Bool.false_eq_true, ↓reduceIte]
+  apply congrArg packBytes128
+  have hlenEnc : ∀ m v, (encodeLE m v).length = m := fun m => by
+    induction m with | zero => intro _; rfl | succ r ihr => intro v; simp [encodeLE, ihr]
+  have hlenA : (bytesOf128 ba).length = 16 := hlenEnc 16 ba.toNat
+  have hlenB : (bytesOf128 bb).length = 16 := hlenEnc 16 bb.toNat
+  apply List.ext_getElem
+  · simp [List.length_zipWith, hlenA, hlenB]
+  · intro i h1 h2
+    have hi : i < 16 := by simpa [List.length_zipWith, hlenA, hlenB] using h1
+    simp only [List.getElem_map, List.getElem_zipWith]
+    have hlt := hlane_lt64 i hi
+    rw [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem (by rw [hlenA]; exact hi), Option.getD_some] at hlt
+    rw [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem (by rw [hlenB]; exact hi), Option.getD_some] at hlt
+    exact hsat_u_s _ _ hlt.1 hlt.2
+
+private theorem or8_lanes16_zero_implies_vec_zero (svec : BitVec 128)
+    (hz : Val.toIntOf .i32
+      (Val.maskToWidth 32
+        (Val.maskToWidth 32
+          (Val.maskToWidth 32 (BitVec.ofNat 128 ((lanes16Of128 svec).getD 0 0) |||
+                               BitVec.ofNat 128 ((lanes16Of128 svec).getD 1 0)) |||
+           Val.maskToWidth 32 (BitVec.ofNat 128 ((lanes16Of128 svec).getD 2 0) |||
+                               BitVec.ofNat 128 ((lanes16Of128 svec).getD 3 0))) |||
+         Val.maskToWidth 32
+          (Val.maskToWidth 32 (BitVec.ofNat 128 ((lanes16Of128 svec).getD 4 0) |||
+                               BitVec.ofNat 128 ((lanes16Of128 svec).getD 5 0)) |||
+           Val.maskToWidth 32 (BitVec.ofNat 128 ((lanes16Of128 svec).getD 6 0) |||
+                               BitVec.ofNat 128 ((lanes16Of128 svec).getD 7 0))))) = 0) :
+    svec = 0#128 := by
+  have hlane_lt : ∀ j : Nat, j < 8 → (lanes16Of128 svec).getD j 0 < 65536 := by
+    intro j hj
+    simp only [lanes16Of128, List.getD_eq_getElem?_getD, List.getElem?_map,
+      List.getElem?_range hj, Option.map_some, Option.getD_some]
+    exact Nat.mod_lt _ (by decide)
+  have hmask_id : ∀ x : BitVec 128, x.toNat < 65536 → Val.maskToWidth 32 x = x := by
+    intro x hx
+    unfold Val.maskToWidth
+    apply BitVec.eq_of_toNat_eq
+    simp only [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (show x.toNat < 2 ^ 32 by omega),
+      Nat.mod_eq_of_lt (show x.toNat < 2 ^ 128 by omega)]
+  have hor_lt : ∀ x y : BitVec 128, x.toNat < 65536 → y.toNat < 65536 → (x ||| y).toNat < 65536 := by
+    intro x y hx hy
+    rw [BitVec.toNat_or]
+    exact Nat.or_lt_two_pow (n := 16) hx hy
+  let v (j : Nat) : BitVec 128 := BitVec.ofNat 128 ((lanes16Of128 svec).getD j 0)
+  have hv_lt : ∀ j : Nat, j < 8 → (v j).toNat < 65536 := by
+    intro j hj
+    have h1 := hlane_lt j hj
+    simp only [v, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (show (lanes16Of128 svec).getD j 0 < 2 ^ 128 by omega)]
+    exact h1
+  have h01 := hor_lt (v 0) (v 1) (hv_lt 0 (by decide)) (hv_lt 1 (by decide))
+  have h23 := hor_lt (v 2) (v 3) (hv_lt 2 (by decide)) (hv_lt 3 (by decide))
+  have h45 := hor_lt (v 4) (v 5) (hv_lt 4 (by decide)) (hv_lt 5 (by decide))
+  have h67 := hor_lt (v 6) (v 7) (hv_lt 6 (by decide)) (hv_lt 7 (by decide))
+  have h03 := hor_lt _ _ h01 h23
+  have h47 := hor_lt _ _ h45 h67
+  have h07 := hor_lt _ _ h03 h47
+  change Val.toIntOf .i32
+    (Val.maskToWidth 32
+      (Val.maskToWidth 32 (Val.maskToWidth 32 (v 0 ||| v 1) ||| Val.maskToWidth 32 (v 2 ||| v 3)) |||
+       Val.maskToWidth 32 (Val.maskToWidth 32 (v 4 ||| v 5) ||| Val.maskToWidth 32 (v 6 ||| v 7)))) = 0 at hz
+  rw [hmask_id _ h01, hmask_id _ h23, hmask_id _ h45, hmask_id _ h67,
+      hmask_id _ h03, hmask_id _ h47, hmask_id _ h07] at hz
+  have htoNat0 : (((v 0 ||| v 1) ||| (v 2 ||| v 3)) ||| ((v 4 ||| v 5) ||| (v 6 ||| v 7))).toNat = 0 := by
+    unfold Val.toIntOf Val.toSigned at hz
+    simp only [Ty.isSigned, Ty.scalarWidth, show (32 : Nat) ≠ 0 by decide, ↓reduceIte,
+      hmask_id _ h07] at hz
+    split at hz <;> omega
+  have hor_zero : ∀ x y : BitVec 128, (x ||| y).toNat = 0 → x.toNat = 0 ∧ y.toNat = 0 := by
+    intro x y hxy
+    have hboth : ∀ k : Nat, x.toNat.testBit k = false ∧ y.toNat.testBit k = false := by
+      intro k
+      have h := congrArg (fun n => n.testBit k) hxy
+      rw [BitVec.toNat_or, Nat.testBit_or, Nat.zero_testBit] at h
+      exact Bool.or_eq_false_iff.mp h
+    exact ⟨Nat.eq_of_testBit_eq (fun k => by rw [(hboth k).1, Nat.zero_testBit]),
+           Nat.eq_of_testBit_eq (fun k => by rw [(hboth k).2, Nat.zero_testBit])⟩
+  obtain ⟨h03z, h47z⟩ := hor_zero _ _ htoNat0
+  obtain ⟨h01z, h23z⟩ := hor_zero _ _ h03z
+  obtain ⟨h45z, h67z⟩ := hor_zero _ _ h47z
+  obtain ⟨hv0, hv1⟩ := hor_zero _ _ h01z
+  obtain ⟨hv2, hv3⟩ := hor_zero _ _ h23z
+  obtain ⟨hv4, hv5⟩ := hor_zero _ _ h45z
+  obtain ⟨hv6, hv7⟩ := hor_zero _ _ h67z
+  have hall_lane0 : ∀ j : Nat, j < 8 → (svec.toNat / 2 ^ (16 * j)) % 65536 = 0 := by
+    intro j hj
+    have hvj : (v j).toNat = 0 := by
+      match j with
+      | 0 => exact hv0 | 1 => exact hv1 | 2 => exact hv2 | 3 => exact hv3
+      | 4 => exact hv4 | 5 => exact hv5 | 6 => exact hv6 | 7 => exact hv7
+      | _ + 8 => omega
+    have hlt := hlane_lt j hj
+    simp only [v, BitVec.toNat_ofNat, lanes16Of128, List.getD_eq_getElem?_getD, List.getElem?_map,
+      List.getElem?_range hj, Option.map_some, Option.getD_some] at hvj
+    rw [show (65536 : Nat) ^ j = 2 ^ (16 * j) by rw [show (65536 : Nat) = 2 ^ 16 by decide, ← Nat.pow_mul]] at hvj
+    have hlt128 : (svec.toNat / 2 ^ (16 * j)) % 65536 < 2 ^ 128 :=
+      Nat.lt_trans (Nat.mod_lt _ (by decide)) (by decide)
+    rw [Nat.mod_eq_of_lt hlt128] at hvj
+    exact hvj
+  apply BitVec.eq_of_getLsbD_eq; intro i hi
+  let j := i / 16
+  let r := i % 16
+  have hj : j < 8 := by omega
+  have hr : r < 16 := by omega
+  have hij : r + 16 * j = i := by omega
+  have h1 := congrArg (fun n => n.testBit r) (hall_lane0 j hj)
+  rw [show (65536 : Nat) = 2 ^ 16 by decide, Nat.testBit_mod_two_pow, Nat.testBit_div_two_pow,
+      hij, Nat.zero_testBit] at h1
+  simp only [hr, decide_true, Bool.true_and] at h1
+  simpa [BitVec.getLsbD] using h1
 
 /-- Universal soundness of `checkSpecSyndromeCert`: any certificate accepted by
     Lean's O(1) checker satisfies `speculativeGuardOk cert.rule`, guaranteeing
@@ -1298,5 +1761,50 @@ theorem checkSpecSyndromeCert_sound (cert : SpecSyndromeCert)
                   | _ => simp [hluA, hluB, Option.map_some, scalarOf] at hev
           | _ =>
               cases hluB : envLookup env varB <;> simp [hluA, hluB, Option.map_some, scalarOf] at hev
+  | sloppyI8x16Add varA varB =>
+      rw [hk] at hbody
+      simp only [Bool.and_eq_true, beq_iff_eq] at hbody
+      obtain ⟨_, hrule⟩ := hbody
+      rw [hrule]
+      intro kind slices env mem v cE hev
+      unfold evalRvsdgExpr mkSloppyI8x16AddRule at hev ⊢
+      obtain ⟨ba, bb, hluA, hluB⟩ := evalExactScalarI8x16_needs_vars kind slices env mem varA varB v cE hev
+      obtain ⟨covExact, hExact⟩ := evalExactScalarI8x16_eq_laneOp8 kind slices env mem varA varB ba bb hluA hluB
+      rw [hExact] at hev
+      injection hev with hp
+      have hv_eq : v = .scalar (laneOp8 false true ba bb).1 := (Prod.mk.inj hp).1.symm
+      subst hv_eq
+      let svec : BitVec 128 := Val.maskToWidth 128 (Val.maskToWidth 128 (ba ||| bb) &&& Val.maskToWidth 128 mC0_128)
+      have hsvec_eq : svec = (ba ||| bb) &&& mC0_128 := by
+        simp only [svec, Val.maskToWidth]
+        have hm128 : ∀ x : BitVec 128, BitVec.ofNat 128 (x.toNat % 2 ^ 128) = x := fun x => by
+          apply BitVec.eq_of_toNat_eq; simp [Nat.mod_eq_of_lt x.isLt]
+        rw [hm128, hm128, hm128]
+      let synVal : BitVec 128 :=
+        Val.maskToWidth 32
+          (Val.maskToWidth 32
+            (Val.maskToWidth 32 (BitVec.ofNat 128 ((lanes16Of128 svec).getD 0 0) |||
+                                 BitVec.ofNat 128 ((lanes16Of128 svec).getD 1 0)) |||
+             Val.maskToWidth 32 (BitVec.ofNat 128 ((lanes16Of128 svec).getD 2 0) |||
+                                 BitVec.ofNat 128 ((lanes16Of128 svec).getD 3 0))) |||
+           Val.maskToWidth 32
+            (Val.maskToWidth 32 (BitVec.ofNat 128 ((lanes16Of128 svec).getD 4 0) |||
+                                 BitVec.ofNat 128 ((lanes16Of128 svec).getD 5 0)) |||
+             Val.maskToWidth 32 (BitVec.ofNat 128 ((lanes16Of128 svec).getD 6 0) |||
+                                 BitVec.ofNat 128 ((lanes16Of128 svec).getD 7 0))))
+      refine ⟨synVal, 0, ?_, ?_⟩
+      · have hof128 : Val.ofTy .v128 mC0_128 = some (.scalar (Val.maskToWidth 128 mC0_128)) := by
+          simp [Val.ofTy, Ty.scalarWidth]
+        have hof32_0 : Val.ofTy .i32 0 = some (.scalar 0) := by
+          simp [Val.ofTy, Ty.scalarWidth, Val.maskToWidth]
+        simp only [mkI8x16NonnegHalfSyndromeExpr, liftExpr, evalExpr, hluA, hluB, hof128, hof32_0,
+          Option.map_some, scalarOf, evalBinop, evalLane, Ty.scalarWidth, svec, synVal]
+        rfl
+      · intro hz
+        have hsvec0 : svec = 0#128 := or8_lanes16_zero_implies_vec_zero svec hz
+        rw [hsvec_eq] at hsvec0
+        have hsat_eq := i8x16_nonnegHalf_syndrome_implies_satU_eq_satS ba bb hsvec0
+        exact ⟨_, by
+          simp only [liftExpr, evalExpr, hluA, hluB, Option.map_some, scalarOf, evalLane, hsat_eq]; rfl⟩
 
 end WrelaSpec
