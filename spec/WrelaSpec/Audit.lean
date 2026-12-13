@@ -241,3 +241,17 @@ import WrelaSpec
 #print axioms WrelaSpec.verifyDistillCert_sound
 #print axioms WrelaSpec.phase15_anti_vacuity_witnesses
 #print axioms WrelaSpec.phase15_defect_anti_vacuity_witnesses
+
+-- Phase 16: Certified Octonion-Ramanujan Networks, O(1) Reversible Credit & Robustness
+#print axioms WrelaSpec.octonion_layer_exact_norm
+#print axioms WrelaSpec.layer_bijective
+#print axioms WrelaSpec.oct_ramanujan_stack_reversible
+#print axioms WrelaSpec.reversible_credit_o1_memory
+#print axioms WrelaSpec.cauchy_schwarz_8
+#print axioms WrelaSpec.normSq8_add_le_sq
+#print axioms WrelaSpec.normSq8_add_ge_sq
+#print axioms WrelaSpec.e8_certified_robust_radius
+#print axioms WrelaSpec.robustnessToDefectM_sound
+#print axioms WrelaSpec.hamming84_min_distance_4
+#print axioms WrelaSpec.hdc_ramanujan_crosstalk_bound
+#print axioms WrelaSpec.phase16_anti_vacuity_witnesses
