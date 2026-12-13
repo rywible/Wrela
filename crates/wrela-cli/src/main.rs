@@ -11,8 +11,8 @@
 use std::path::PathBuf;
 use std::process::{Command, ExitCode};
 use wrela_cli::{
-    compile_via_oracle, discover_wrela_dst, discover_wrela_exec, run_bench, run_test_replay,
-    run_test_spray, BuildOptions, TestSprayOptions,
+    compile_via_oracle, discover_wrela_dst, discover_wrela_exec, run_bench, run_scaling_bench,
+    run_test_replay, run_test_spray, BuildOptions, TestSprayOptions,
 };
 use wrela_tune::{tune_source, CpuTarget, OracleClient, TraceFileJson, TuneConfig};
 
@@ -24,8 +24,8 @@ fn usage() {
          \x20 build <file.Wrela> [--out W] [--strict-prod] [--trace T | --trace-file TF | --target T --kernel K] [--hot-kernel K1,K2] [--oracle BIN]\n\
          \x20 dst   [--seeds N] [--workers W] [--seed-start S] [--sabotage-budget B] [--no-sabotage] [--no-shrink-test] [--dst-bin P] [--exec-bin P]\n\
          \x20 tune  <file.Wrela> [--trace-file TF] [--out W] [--target apple-m4|rpi5|generic-x86_64] [--fn F] [--hot-kernel K1,K2] [--top-k N] [--repeats N] [--strict-prod] [--emit-lean-schedule F.lean] [--oracle BIN]\n\
-         \x20 test  <file.Wrela> [--seeds N] [--seed-start S] [--ticks T] [--threads W] [--fn F] [--strict-prod] [--trace T] [--replay SEED [--dump-tick T] [--rewind-to R]] [--oracle BIN]\n\
-         \x20 bench <file.Wrela> [--fn F] [--iters N] [--warmup W] [--clone-iters C] [--strict-prod] [--trace T] [--oracle BIN]"
+         \x20 test  <file.Wrela> [--seeds N] [--seed-start S] [--ticks T] [--threads W] [--fn F] [--strict-prod] [--trace T | --target T --kernel K] [--replay SEED [--dump-tick T] [--rewind-to R]] [--oracle BIN]\n\
+         \x20 bench <file.Wrela> [--fn F] [--iters N] [--warmup W] [--clone-iters C] [--scaling] [--strict-prod] [--trace T | --target T --kernel K] [--oracle BIN]"
     );
 }
 
@@ -485,6 +485,20 @@ fn cmd_test(args: &[String]) -> ExitCode {
                     return ExitCode::from(2);
                 }
             },
+            "--target" => match next_val(args, &mut i, "--target") {
+                Ok(v) => build_opts.target = Some(v.to_string()),
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--kernel" => match next_val(args, &mut i, "--kernel") {
+                Ok(v) => build_opts.kernel = Some(v.to_string()),
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
             "--strict-prod" => build_opts.strict_prod = true,
             other if !other.starts_with('-') && source.is_none() => {
                 source = Some(PathBuf::from(other));
@@ -579,6 +593,7 @@ fn cmd_bench(args: &[String]) -> ExitCode {
     let mut iters: u32 = 1_000;
     let mut warmup: u32 = 64;
     let mut clone_iters: u32 = 10_000;
+    let mut scaling_mode = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -638,6 +653,21 @@ fn cmd_bench(args: &[String]) -> ExitCode {
                     return ExitCode::from(2);
                 }
             },
+            "--target" => match next_val(args, &mut i, "--target") {
+                Ok(v) => build_opts.target = Some(v.to_string()),
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--kernel" => match next_val(args, &mut i, "--kernel") {
+                Ok(v) => build_opts.kernel = Some(v.to_string()),
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--scaling" => scaling_mode = true,
             "--strict-prod" => build_opts.strict_prod = true,
             other if !other.starts_with('-') && source.is_none() => {
                 source = Some(PathBuf::from(other));
@@ -668,6 +698,29 @@ fn cmd_bench(args: &[String]) -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    if scaling_mode {
+        return match run_scaling_bench(
+            &built.wasm_bytes,
+            &built.mode,
+            fn_name.as_deref(),
+            iters,
+            clone_iters,
+            50_000_000,
+        ) {
+            Ok(rep) => {
+                println!("{}", serde_json::to_string_pretty(&rep).unwrap());
+                if rep.ok {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::from(1)
+                }
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::from(1)
+            }
+        };
+    }
     match run_bench(
         &built.wasm_bytes,
         &built.mode,

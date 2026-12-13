@@ -417,6 +417,50 @@ impl WrelaInstance {
         self.state_mut().copy_from_slice(&snap.bytes);
     }
 
+    /// Current linear-memory size in bytes.
+    #[inline]
+    pub fn memory_bytes(&self) -> usize {
+        self.linear_memory().len()
+    }
+
+    /// Copy the leading `dst.len()` bytes of linear memory (`0..dst.len()`) into
+    /// a caller-provided buffer (for benchmarking/snapshotting large 256 KB–2 MB
+    /// cartridge state buffers without per-op heap allocation).
+    #[inline]
+    pub fn clone_state_region_into(&self, dst: &mut [u8]) -> Result<(), HostError> {
+        let mem = self.linear_memory();
+        if dst.len() > mem.len() {
+            return Err(HostError::MemoryTooSmall {
+                actual: mem.len(),
+                needed: dst.len(),
+            });
+        }
+        dst.copy_from_slice(&mem[..dst.len()]);
+        Ok(())
+    }
+
+    /// Allocate and return a copy of the leading `len` bytes of linear memory.
+    pub fn clone_state_region(&self, len: usize) -> Result<Vec<u8>, HostError> {
+        let mut buf = vec![0u8; len];
+        self.clone_state_region_into(&mut buf)?;
+        Ok(buf)
+    }
+
+    /// Restore a previously cloned leading state region (`0..src.len()`) into
+    /// linear memory.
+    #[inline]
+    pub fn restore_state_region(&mut self, src: &[u8]) -> Result<(), HostError> {
+        let mem = self.linear_memory_mut();
+        if src.len() > mem.len() {
+            return Err(HostError::MemoryTooSmall {
+                actual: mem.len(),
+                needed: src.len(),
+            });
+        }
+        mem[..src.len()].copy_from_slice(src);
+        Ok(())
+    }
+
     /// FNV-1a-64 hash of the current `state` segment.
     #[inline]
     pub fn state_hash(&self) -> u64 {

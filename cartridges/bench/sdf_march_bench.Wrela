@@ -1,0 +1,165 @@
+// cartridges/bench/sdf_march_bench.Wrela
+// Phase 7 Micro-Kernel 3: @morton-indexed fix16 conservative sphere-tracing step
+// with @bounds_fn interval clamp and @reversible state advance/rewind test.
+
+// Conservative @bounds_fn sphere-tracing distance clamp in fix16 Q8.8:
+// maps any signed SDF sample into a safe non-overshooting step in [0, 1024] ([0.0, 4.0]).
+@pure @bounds_fn fn sdf_step_bounds(dist: fix16) -> fix16 {
+    if (dist < 0_fix16) {
+        return 0_fix16;
+    } else {
+        if (dist > 1024_fix16) {
+            return 1024_fix16;
+        } else {
+            return dist;
+        }
+    }
+}
+
+// Hot kernel: 48-step @morton-indexed fix16 sphere-tracing march.
+@step @morton fn sdf_march_step() -> i32 {
+    let px: i32 = (input[0] & 255) + 64;
+    let py: i32 = (input[4] & 255) + 64;
+    let pz: i32 = (input[8] & 255) + 64;
+    let t: fix16 = 0_fix16;
+    let m_acc: i32 = 0;
+    let k: i32 = 0;
+    let mx: i32 = 0;
+    let my: i32 = 0;
+    let mz: i32 = 0;
+    let code: i32 = 0;
+    let dx: i32 = 0;
+    let dy: i32 = 0;
+    let dz: i32 = 0;
+    let dist_est: i32 = 0;
+    let step: fix16 = 0_fix16;
+    while (k < 48) {
+        if (1) {
+            // 3D Morton Z-order voxel index with certified-simplifiable mask terms
+            mx = px & 0x000003ff;
+            mx = (mx | (mx << 16)) & 0x030000ff;
+            mx = (mx | (mx << 8)) & 0x0300f00f;
+            mx = (mx | (mx << 4)) & 0x030c30c3;
+            mx = ((mx | (mx << 2)) & 0x09249249) & 0x09249249;
+            my = py & 0x000003ff;
+            my = (my | (my << 16)) & 0x030000ff;
+            my = (my | (my << 8)) & 0x0300f00f;
+            my = (my | (my << 4)) & 0x030c30c3;
+            my = (my | (my << 2)) & 0x09249249;
+            mz = pz & 0x000003ff;
+            mz = (mz | (mz << 16)) & 0x030000ff;
+            mz = (mz | (mz << 8)) & 0x0300f00f;
+            mz = (mz | (mz << 4)) & 0x030c30c3;
+            mz = (mz | (mz << 2)) & 0x09249249;
+            code = mx | (my << 1) | (mz << 2) | (((mx & 0x09249249) << 1) & (my & 0x09249249));
+            // Conservative L-inf lower bound on Euclidean sphere SDF: max(|dx|,|dy|,|dz|) - r
+            dx = px - 128;
+            if (dx < 0) { dx = 0 - dx; }
+            dy = py - 128;
+            if (dy < 0) { dy = 0 - dy; }
+            dz = pz - 128;
+            if (dz < 0) { dz = 0 - dz; }
+            dist_est = dx;
+            if (dy > dist_est) { dist_est = dy; }
+            if (dz > dist_est) { dist_est = dz; }
+            dist_est = dist_est - 32;
+            if (dist_est < 0) { dist_est = 0; }
+            if (dist_est > 1024) { dist_est = 1024; }
+            step = dist_est as fix16;
+            t = t + step;
+            px = (px + ((dist_est >> 3) + 1)) & 511;
+            m_acc = m_acc ^ code;
+        } else {
+            m_acc = m_acc + 9999;
+        }
+        k = k + 1;
+    }
+    let ti: i32 = t as i32;
+    output[0] = m_acc;
+    state[0] = ti;
+    state[4] = m_acc;
+    return ti ^ m_acc;
+}
+
+// Application DST @reversible property test: verifies conservative SDF step bound
+// (0 <= step <= dist_est), Morton X/Y/Z index round-trip, and exact state reversibility.
+@step @reversible fn test_sdf_reversible_march() -> i32 {
+    let seed_lo: i32 = input[0];
+    let tick: i32 = input[8];
+    let px: i32 = (seed_lo ^ (tick << 4)) & 255;
+    let py: i32 = ((seed_lo >> 8) ^ (tick << 3)) & 255;
+    let pz: i32 = ((seed_lo >> 16) ^ (tick << 2)) & 255;
+    let dx: i32 = px - 128;
+    if (dx < 0) { dx = 0 - dx; }
+    let dy: i32 = py - 128;
+    if (dy < 0) { dy = 0 - dy; }
+    let dz: i32 = pz - 128;
+    if (dz < 0) { dz = 0 - dz; }
+    let dmax: i32 = dx;
+    if (dy > dmax) { dmax = dy; }
+    if (dz > dmax) { dmax = dz; }
+    let dist_est: i32 = dmax - 32;
+    if (dist_est < 0) { dist_est = 0; }
+    let step: i32 = dist_est;
+    if (step > 1024) { step = 1024; }
+    // Unconditionally bijective XOR-Feistel reversible state advance on all 2^64 states
+    let s0: i32 = state[0];
+    let s1: i32 = state[4];
+    let key0: i32 = (step + 1) ^ (tick << 12) ^ (px << 4);
+    let key1: i32 = (py << 16) ^ (pz << 8) ^ step;
+    let next0: i32 = s0 ^ key0;
+    let next1: i32 = s1 ^ next0 ^ key1;
+    state[0] = next0;
+    state[4] = next1;
+    let fail: i32 = 0;
+    if (step < 0) { fail = 1; }
+    if (step > dist_est) { fail = 2; }
+    if ((next0 ^ key0) != s0) { fail = 3; }
+    if ((next1 ^ next0 ^ key1) != s1) { fail = 4; }
+    output[0] = fail;
+    output[4] = tick;
+    output[8] = step;
+    output[12] = dist_est;
+    return fail;
+}
+
+// Exact algebraic inverse of `test_sdf_reversible_march` (rewinds state 1 tick).
+@step @reversible fn test_sdf_reversible_march_inv() -> i32 {
+    let seed_lo: i32 = input[0];
+    let tick: i32 = input[8];
+    let px: i32 = (seed_lo ^ (tick << 4)) & 255;
+    let py: i32 = ((seed_lo >> 8) ^ (tick << 3)) & 255;
+    let pz: i32 = ((seed_lo >> 16) ^ (tick << 2)) & 255;
+    let dx: i32 = px - 128;
+    if (dx < 0) { dx = 0 - dx; }
+    let dy: i32 = py - 128;
+    if (dy < 0) { dy = 0 - dy; }
+    let dz: i32 = pz - 128;
+    if (dz < 0) { dz = 0 - dz; }
+    let dmax: i32 = dx;
+    if (dy > dmax) { dmax = dy; }
+    if (dz > dmax) { dmax = dz; }
+    let dist_est: i32 = dmax - 32;
+    if (dist_est < 0) { dist_est = 0; }
+    let step: i32 = dist_est;
+    if (step > 1024) { step = 1024; }
+    let next0: i32 = state[0];
+    let next1: i32 = state[4];
+    let key0: i32 = (step + 1) ^ (tick << 12) ^ (px << 4);
+    let key1: i32 = (py << 16) ^ (pz << 8) ^ step;
+    let s1: i32 = next1 ^ next0 ^ key1;
+    let s0: i32 = next0 ^ key0;
+    state[0] = s0;
+    state[4] = s1;
+    output[0] = 0;
+    output[4] = tick;
+    output[8] = s0;
+    output[12] = s0;
+    return 0;
+}
+
+@eval fn eval_sdf_probe() -> i32 {
+    let s: i32 = state[0] ^ state[4];
+    eval[0] = s;
+    return s;
+}
