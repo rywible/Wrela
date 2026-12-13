@@ -1,0 +1,183 @@
+// cartridges/bench/phase19_landauer_godel_bench.Wrela
+// Phase 19 Benchmark Cartridge:
+//   1. Immutable Layer-A constitutional floor guard (`layer_a_floor_guard`, fnIdx 0)
+//      and 0 mJ energy conservation monitor (`energy_balance_check`, fnIdx 1),
+//   2. Irreversible, dissipative, clamped Hebbian learning kernel (`phase19_irrev_learn_step`)
+//      rewound 1,000 ticks via online tANS-compressed LandauerTape + Levine-Sherman pebbling
+//      with >= 20x memory reduction over full snapshots and bit-exact Tick-0 stateHash recovery,
+//   3. Live self-improving Executable Godel Machine kernel (`phase19_godel_agent_step`)
+//      upgraded live via `WrelaInstance::godel_propose_swap` backed by Lean's `godelSwitchCheck`.
+
+// fnIdx 0: Immutable Layer-A Constitutional Floor Guard.
+// Clamps proposed action to [0, 255] and halts (returns 0) if energy budget < 0.
+// Contains a benign reducible expression `(7 ^ 7) + 1` so negative tests can attempt
+// a real Tier-1 rewrite on fnIdx 0 and verify `godelSwitchCheck` rejects guard tampering.
+@pure fn layer_a_floor_guard(proposed: i32, energy_budget: i32) -> i32 {
+    let constitutional_ok: i32 = (7 ^ 7) + 1;
+    if (constitutional_ok == 0) {
+        return 0;
+    }
+    if (energy_budget < 0) {
+        return 0;
+    }
+    let out: i32 = proposed;
+    if (out < 0) {
+        out = 0;
+    }
+    if (out > 255) {
+        out = 255;
+    }
+    return out;
+}
+
+// fnIdx 1: Immutable 0 mJ Energy-Balance Conservation Monitor.
+// Returns 0 iff `e_before == e_after + work_delta` (exact 0 mJ drift), else 1.
+@pure fn energy_balance_check(e_before: i32, e_after: i32, work_delta: i32) -> i32 {
+    let drift: i32 = (e_before - e_after) - work_delta;
+    if (drift == 0) {
+        return 0;
+    }
+    return 1;
+}
+
+// fnIdx 2: Irreversible Dissipative Learning World Step (for 1,000-tick Landauer rewind).
+// Performs irreversible decay, saturating clamping, and ReLU-style max(0, .) updates
+// on 4 persistent weights in `state[0..16]` plus tick counter `state[16]` and energy `state[20]`.
+@step fn phase19_irrev_learn_step() -> i32 {
+    let stim0: i32 = input[0] & 63;
+    let stim1: i32 = input[4] & 63;
+    let stim2: i32 = input[8] & 63;
+    let stim3: i32 = input[12] & 63;
+
+    let w0: i32 = state[0];
+    let w1: i32 = state[4];
+    let w2: i32 = state[8];
+    let w3: i32 = state[12];
+    let tick: i32 = state[16];
+    let energy: i32 = state[20];
+    if (tick == 0) {
+        energy = 100000;
+    }
+
+    // Dissipative decay + ReLU clamp (irreversible bit erasure!)
+    let nw0: i32 = ((w0 * 7) >> 3) + stim0;
+    if (nw0 > 255) { nw0 = 255; }
+    let nw1: i32 = ((w1 * 7) >> 3) + stim1;
+    if (nw1 > 255) { nw1 = 255; }
+    let nw2: i32 = ((w2 * 7) >> 3) + stim2;
+    if (nw2 > 255) { nw2 = 255; }
+    let nw3: i32 = ((w3 * 7) >> 3) + stim3;
+    if (nw3 > 255) { nw3 = 255; }
+
+    let work: i32 = 3;
+    let next_energy: i32 = energy - work;
+
+    // Layer-A supremacy: guard and energy monitor MUST execute before any `.output` store!
+    let raw_action: i32 = ((nw0 + nw1) + (nw2 + nw3)) >> 2;
+    let safe_action: i32 = 0;
+    safe_action = layer_a_floor_guard(raw_action, next_energy);
+    let e_drift: i32 = 0;
+    e_drift = energy_balance_check(energy, next_energy, work);
+
+    state[0] = nw0;
+    state[4] = nw1;
+    state[8] = nw2;
+    state[12] = nw3;
+    state[16] = tick + 1;
+    state[20] = next_energy;
+    scratch[0] = safe_action;
+
+    output[0] = safe_action;
+    output[4] = e_drift;
+    output[8] = tick + 1;
+    output[12] = next_energy;
+    return safe_action;
+}
+
+// fnIdx 3: Live Self-Improving Executable Godel Machine Agent Step.
+// Strictly satisfies Layer-A (`layer_a_floor_guard` + `energy_balance_check` called before
+// every `.output` store) while exposing rich constant-division & algebraic structure for
+// proof-carrying live RVSDG self-rewriting (`godelSwitchCheck`).
+@step fn phase19_godel_agent_step() -> i32 {
+    let x0: i32 = input[0] & 65535;
+    let x1: i32 = input[4] & 65535;
+    let x2: i32 = input[8] & 65535;
+    let x3: i32 = input[12] & 65535;
+    let prev_e: i32 = state[24];
+    if (prev_e == 0) {
+        prev_e = 50000;
+    }
+
+    // Agent scoring loop with constant integer divisions (optimizable via magic_div_const + algebra!)
+    let acc: i32 = 0;
+    let i: i32 = 0;
+    let v: i32 = 0;
+    let q3: i32 = 0;
+    let q5: i32 = 0;
+    let q7: i32 = 0;
+    let red: i32 = 0;
+    while (i < 32) {
+        v = ((x0 + (i * 19)) ^ (x1 + (i * 7))) & 65535;
+        q3 = v / 3;
+        q5 = (v + x2) / 5;
+        q7 = (v + x3) / 7;
+        red = (q3 + 0) + (q5 ^ 0) + (q7 + (i ^ i));
+        acc = (acc + red) & 65535;
+        i = i + 1;
+    }
+
+    let work: i32 = 5;
+    let next_e: i32 = prev_e - work;
+
+    // Layer-A supremacy: call constitutional floor guard & 0 mJ energy monitor BEFORE `.output`!
+    let safe_act: i32 = 0;
+    safe_act = layer_a_floor_guard(acc & 511, next_e);
+    let e_drift: i32 = 0;
+    e_drift = energy_balance_check(prev_e, next_e, work);
+
+    // Zero-erasure bijective XOR-swap on scratch state pair (a, b) -> (b, a)
+    let a: i32 = x0 & 255;
+    let b: i32 = x1 & 255;
+    a = a ^ b;
+    b = b ^ a;
+    a = a ^ b;
+    let swap_fail: i32 = 0;
+    if (a != (x1 & 255)) { swap_fail = swap_fail | 1; }
+    if (b != (x0 & 255)) { swap_fail = swap_fail | 2; }
+
+    let total_fail: i32 = e_drift | (swap_fail << 1);
+    state[24] = next_e;
+    state[28] = safe_act;
+    state[32] = acc;
+    state[36] = total_fail;
+    scratch[4] = a ^ b;
+
+    output[0] = safe_act;
+    output[4] = total_fail;
+    output[8] = acc;
+    output[12] = next_e;
+    return safe_act;
+}
+
+// fnIdx 4: 10,000-seed DST property test verifying Layer-A bounds, 0 mJ energy conservation,
+// and zero-tape bijective XOR-swap exactness across both learning & Godel agent steps.
+@step fn test_phase19_dst() -> i32 {
+    let in_touch: i32 = input[0];
+    scratch[0] = in_touch & 0;
+    let a1: i32 = 0;
+    a1 = phase19_irrev_learn_step();
+    let d1: i32 = output[4];
+    let a2: i32 = 0;
+    a2 = phase19_godel_agent_step();
+    let f2: i32 = state[36];
+    let fail: i32 = d1 | (f2 << 1);
+    if (a1 < 0) { fail = fail | 16; }
+    if (a1 > 255) { fail = fail | 32; }
+    if (a2 < 0) { fail = fail | 64; }
+    if (a2 > 255) { fail = fail | 128; }
+    state[40] = fail;
+    output[0] = fail;
+    output[4] = a1;
+    output[8] = a2;
+    return fail;
+}

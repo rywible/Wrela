@@ -17,6 +17,12 @@ use wasmtime::{
     Store, Val, ValType,
 };
 
+pub mod landauer_godel;
+pub use landauer_godel::{
+    CheckpointPebble, GodelSwapReport, LandauerRewindLog, LayerAConfig, LevineShermanPebbler,
+    TansNibbleCodec,
+};
+
 /// Canonical segment offsets and sizes matching `spec/WrelaSpec/Memory.lean`
 /// and `spec/WrelaSpec/CompileDevCore.lean`.
 pub const STATE_OFFSET: usize = 0;
@@ -295,6 +301,7 @@ pub enum HostError {
     },
     UnsupportedValType(String),
     InvalidLayout(String),
+    GodelRejected(String),
 }
 
 impl fmt::Display for HostError {
@@ -321,6 +328,7 @@ impl fmt::Display for HostError {
             ),
             Self::UnsupportedValType(t) => write!(f, "unsupported wasm value type: {t}"),
             Self::InvalidLayout(msg) => write!(f, "invalid memory layout: {msg}"),
+            Self::GodelRejected(msg) => write!(f, "godel switch rejected: {msg}"),
         }
     }
 }
@@ -498,6 +506,7 @@ impl WrelaModule {
             return Err(HostError::MemoryTooSmall { actual, needed });
         }
         Ok(WrelaInstance {
+            engine: self.engine.clone(),
             store,
             instance,
             memory,
@@ -509,6 +518,7 @@ impl WrelaModule {
 /// Live pooled `.Wrela` cartridge instance with zero-copy segment handles and
 /// microsecond state snapshot/restore helpers.
 pub struct WrelaInstance {
+    engine: Engine,
     store: Store<()>,
     instance: Instance,
     memory: Memory,

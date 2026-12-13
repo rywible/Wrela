@@ -36,6 +36,7 @@ import WrelaSpec.Validate
 import WrelaSpec.Render
 import WrelaSpec.CompileProd
 import WrelaSpec.Schedules
+import WrelaSpec.LandauerGodel
 
 namespace WrelaSpec
 
@@ -1428,6 +1429,55 @@ def workerLoop : IO UInt32 := do
           line := ← stdin.getLine
   return 0
 
+def godelCheckCmd (args : List String) : IO UInt32 := do
+  match flagVal args "--source", flagVal args "--trace" with
+  | some sp, some trStr => do
+      match ← readFileBytes sp with
+      | none => do
+          IO.println "{\"ok\":false,\"stage\":\"io\"}"
+          IO.Process.exit 1
+      | some source => do
+          match oraclePipeline source with
+          | none => do
+              IO.println "{\"ok\":false,\"stage\":\"pipeline\"}"
+              IO.Process.exit 1
+          | some (prog, tableBytes) => do
+              let cur : CoreProg := { prog with tableBytes := tableBytes }
+              match parseRewriteTrace trStr with
+              | none => do
+                  IO.println "{\"ok\":false,\"stage\":\"trace-parse\"}"
+                  IO.Process.exit 1
+              | some tr => do
+                  let fg := (flagVal args "--floor-guard").getD ""
+                  let en := (flagVal args "--entry").getD ""
+                  let ec := (flagVal args "--energy-fn").getD ""
+                  let maxE := ((flagVal args "--max-erased").bind parseNat).getD 0
+                  let constraint : LayerAConstraint :=
+                    { floorGuardFn := fg
+                      entryFn := en
+                      requireFloorBeforeOutput := fg != ""
+                      energyConservedFn := ec
+                      maxErasedBits := maxE
+                      requiredTablePrefix := [] }
+                  match godelSwitchCheck cur tr constraint with
+                  | none => do
+                      IO.println "{\"ok\":false,\"stage\":\"godel-reject\"}"
+                      IO.Process.exit 1
+                  | some cand => do
+                      let wasm := compileDevLayoutBytes MemoryLayout.defaultMicro true cand
+                      let bs := byteList wasm
+                      match flagVal args "--out" with
+                      | some outPath => do
+                          IO.FS.writeBinFile outPath wasm
+                          IO.println ("{\"ok\":true,\"mode\":\"godel_verified\",\"wasmBytes\":" ++
+                            toString bs.length ++ ",\"out\":\"" ++ escapeJson outPath ++ "\"}")
+                          return 0
+                      | none => do
+                          IO.println ("{\"ok\":true,\"mode\":\"godel_verified\",\"wasmBytes\":" ++
+                            toString bs.length ++ ",\"wasmHex\":\"" ++ hexEncode bs ++ "\"}")
+                          return 0
+  | _, _ => usage "godel-check --source F --trace TR [--floor-guard G] [--entry E] [--energy-fn M] [--max-erased N] [--out W]"
+
 def cliMain (args : List String) : IO UInt32 :=
   match args with
   | "gen" :: rest => genCmd rest
@@ -1435,10 +1485,11 @@ def cliMain (args : List String) : IO UInt32 :=
   | "parse-check" :: rest => parseCheckCmd rest
   | "verify" :: rest => verifyCmd rest
   | "compile" :: rest => compileCmd rest
+  | "godel-check" :: rest => godelCheckCmd rest
   | "export-rules" :: _ => exportRulesCmd
   | "export-rvsdg" :: rest => exportRvsdgCmd rest
   | "worker" :: _ => workerLoop
-  | _ => usage "<gen|eval|parse-check|verify|compile|export-rules|export-rvsdg|worker> [options]"
+  | _ => usage "<gen|eval|parse-check|verify|compile|godel-check|export-rules|export-rvsdg|worker> [options]"
 
 theorem hexEncode_example : hexEncode [171, 5] = "ab05" := by
   decide

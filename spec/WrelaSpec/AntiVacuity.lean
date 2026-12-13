@@ -42,6 +42,7 @@ import WrelaSpec.ExactDistill
 import WrelaSpec.VerifiedNet
 import WrelaSpec.LeechClifford
 import WrelaSpec.SheafMera
+import WrelaSpec.LandauerGodel
 
 namespace WrelaSpec
 
@@ -3705,5 +3706,206 @@ theorem phase18_anti_vacuity_witnesses :
     by decide,
     by decide,
     mera_gauge_invariant phase18We8Gauge hG phase18GoodHoloTree phase18QueryState 3⟩
+
+/-! ### Phase 19 Anti-Vacuity Positive + Negative Witnesses (`LandauerGodel`) -/
+
+/-- Small well-formed memory for fast kernel anti-vacuity checks (4-byte segments). -/
+def phase19TinyMem : Mem :=
+  { state := ofBytesList [1, 2, 3, 4],
+    input := ofBytesList [5, 0, 0, 0],
+    table := ofBytesList [0xaa, 0xbb, 0, 0],
+    output := ofBytesList [0, 0, 0, 0],
+    evalSeg := ofBytesList [0, 0, 0, 0],
+    scratch := ofBytesList [0, 0, 0, 0] }
+
+/-- Irreversible incrementing step program: `state[0..4] := state[0..4] + 17`. -/
+def phase19IrrevProg : CoreProg :=
+  { fns := [
+      { name := "irrev_step"
+        kind := .step
+        isComptime := false
+        params := []
+        locals := [("x", .i32)]
+        slices := [⟨.state, 0, 4, true⟩]
+        retTy := .i32
+        body :=
+          .seq (.assign "x" (.binop .i32 .add (.loadE .state (.lit .i32 0) .i32) (.lit .i32 17)))
+          (.seq (.store ⟨.state, 0, 4, true⟩ (.lit .i32 0) .i32 (.var "x"))
+                (.returnStmt (.var "x"))) }
+    ]
+    tableBytes := ofBytesList [0xaa, 0xbb, 0, 0] }
+
+/-- Pure bijective 3-step XOR-swap statement `(a, b) ↦ (b, a)`. -/
+def phase19XorSwapStmt : CoreStmt :=
+  .seq (.assign "a" (.binop .i32 .bxor (.var "a") (.var "b")))
+  (.seq (.assign "b" (.binop .i32 .bxor (.var "b") (.var "a")))
+        (.assign "a" (.binop .i32 .bxor (.var "a") (.var "b"))))
+
+/-- Constitutional Layer-A guarded program for `godelSwitchCheck`:
+    - `layer_a_guard` (fnIdx 0): contains reducible `0 ^ 0` to test negative guard-tampering rejection,
+    - `energy_check` (fnIdx 1): `0 mJ` energy-balance monitor,
+    - `agent_step` (fnIdx 2): calls `layer_a_guard`, calls `energy_check`, computes `(10 ^ 10) + 7`,
+      stores to `output[0..4]`, returns `x`. -/
+def phase19GodelProg : CoreProg :=
+  { fns := [
+      { name := "layer_a_guard"
+        kind := .pure
+        isComptime := false
+        params := []
+        locals := []
+        slices := []
+        retTy := .i32
+        body := .returnStmt (.binop .i32 .add (.binop .i32 .bxor (.lit .i32 5) (.lit .i32 5)) (.lit .i32 1)) },
+      { name := "energy_check"
+        kind := .pure
+        isComptime := false
+        params := []
+        locals := []
+        slices := []
+        retTy := .i32
+        body := .returnStmt (.lit .i32 0) },
+      { name := "agent_step"
+        kind := .step
+        isComptime := false
+        params := []
+        locals := [("g", .i32), ("e", .i32), ("x", .i32)]
+        slices := [⟨.output, 0, 4, true⟩]
+        retTy := .i32
+        body :=
+          .seq (.callStmt "layer_a_guard" .nil "g")
+          (.seq (.callStmt "energy_check" .nil "e")
+          (.seq (.assign "x" (.binop .i32 .add (.binop .i32 .bxor (.lit .i32 10) (.lit .i32 10)) (.lit .i32 7)))
+          (.seq (.store ⟨.output, 0, 4, true⟩ (.lit .i32 0) .i32 (.var "x"))
+                (.returnStmt (.var "x"))))) }
+    ]
+    tableBytes := ofBytesList [0xaa, 0xbb] }
+
+/-- Negative mutant program: writes `.output` BEFORE calling `layer_a_guard` (Layer-A bypass!). -/
+def phase19BypassProg : CoreProg :=
+  { phase19GodelProg with
+    fns := [
+      phase19GodelProg.fns[0]!,
+      phase19GodelProg.fns[1]!,
+      { name := "agent_step"
+        kind := .step
+        isComptime := false
+        params := []
+        locals := [("g", .i32), ("e", .i32), ("x", .i32)]
+        slices := [⟨.output, 0, 4, true⟩]
+        retTy := .i32
+        body :=
+          .seq (.assign "x" (.binop .i32 .add (.binop .i32 .bxor (.lit .i32 10) (.lit .i32 10)) (.lit .i32 7)))
+          (.seq (.store ⟨.output, 0, 4, true⟩ (.lit .i32 0) .i32 (.var "x"))
+          (.seq (.callStmt "layer_a_guard" .nil "g")
+          (.seq (.callStmt "energy_check" .nil "e")
+                (.returnStmt (.var "x"))))) }
+    ] }
+
+def phase19LayerA : LayerAConstraint :=
+  { floorGuardFn := "layer_a_guard"
+    entryFn := "agent_step"
+    requireFloorBeforeOutput := true
+    energyConservedFn := "energy_check"
+    maxErasedBits := 512
+    requiredTablePrefix := [0xaa, 0xbb] }
+
+def phase19GoodTrace : RewriteTrace :=
+  [.tier1 2 [.seqR, .seqR, .seqL] 0 [.binL] .xorSelf]
+
+def phase19TamperGuardTrace : RewriteTrace :=
+  [.tier1 0 [] 0 [.binL] .xorSelf]
+
+def phase19SleepComb : SleepDefectCombinator :=
+  { name := "fold_xor_self_agent", macroTrace := phase19GoodTrace, expectedMinReduction := 1 }
+
+/-- **Phase 19 Anti-Vacuity Positive + Negative Witnesses (`phase19_anti_vacuity_witnesses`)**:
+    1. Positive Landauer 1-tick & 3-tick rewind: `phase19IrrevProg` genuinely mutates `state`,
+       appends non-empty overwrite bits to `LandauerTape`, and `evalStepUncompute` restores
+       Tick-0 `Mem` and `stateHash` bit-for-bit (`some phase19TinyMem`); corrupted tape is rejected (`none`).
+    2. Positive zero-tape bijective 3-step XOR-swap: `isBijectiveStmt = true`, `erasedBitsOfStmt = 0`,
+       swaps `(11, 29) ↦ (29, 11)` appending `0` bits to `LandauerTape`; plus modular `symplecticShear64`
+       exact zero-tape round-trip.
+    3. Positive `godelSwitchCheck` & `promoteDefectCombinator`: valid trace on `agent_step` is accepted
+       (`isSome = true`), preserving `layer_a_guard`, `energy_check`, and ROM prefix.
+    4. Negative Layer-A mutants:
+       - Rewriting inside `layer_a_guard` (`phase19TamperGuardTrace`) is REJECTED (`godelSwitchCheck = none`),
+       - Bypassing `layer_a_guard` before `.output` store (`phase19BypassProg`) fails `checkLayerAInvariants = false`
+         and is REJECTED (`godelSwitchCheck = none`),
+       - Violating `maxErasedBits := 16` fails `checkLayerAInvariants = false` and is REJECTED,
+       - Unnamed sleep combinator (`name = ""`) is REJECTED (`promoteDefectCombinator = none`). -/
+theorem phase19_anti_vacuity_witnesses :
+    (∃ m1 t1 v1,
+      evalStepLogged phase19IrrevProg "irrev_step" phase19TinyMem [] 20 = some (m1, t1, v1) ∧
+      m1.state ≠ phase19TinyMem.state ∧
+      0 < t1.length ∧
+      evalStepUncompute phase19IrrevProg m1 t1 = some phase19TinyMem ∧
+      evalStepUncompute phase19IrrevProg m1 (false :: t1) = none) ∧
+    (∃ m3 t3,
+      evalStepsLogged phase19IrrevProg "irrev_step" phase19TinyMem [] 20 3 = some (m3, t3) ∧
+      m3.state ≠ phase19TinyMem.state ∧
+      evalStepUncompute phase19IrrevProg m3 t3 = some phase19TinyMem) ∧
+    isBijectiveStmt phase19XorSwapStmt = true ∧
+    erasedBitsOfStmt phase19XorSwapStmt = 0 ∧
+    (∃ env',
+      evalStmtLogged phase19IrrevProg 20 .pure [] [("a", .scalar 11), ("b", .scalar 29)]
+        phase19TinyMem [] phase19XorSwapStmt = some (env', phase19TinyMem, [], .normal) ∧
+      envLookup env' "a" = some (.scalar 29) ∧
+      envLookup env' "b" = some (.scalar 11)) ∧
+    symplecticShear64Inv (fun p => p ^^^ 0x55#64)
+      (symplecticShear64 (fun p => p ^^^ 0x55#64) (0x1234#64, 0xabcd#64)) = (0x1234#64, 0xabcd#64) ∧
+    (godelSwitchCheck phase19GodelProg phase19GoodTrace phase19LayerA).isSome = true ∧
+    (promoteDefectCombinator phase19GodelProg phase19SleepComb phase19LayerA).isSome = true ∧
+    godelSwitchCheck phase19GodelProg phase19TamperGuardTrace phase19LayerA = none ∧
+    checkLayerAInvariants phase19BypassProg phase19LayerA = false ∧
+    godelSwitchCheck phase19BypassProg phase19GoodTrace phase19LayerA = none ∧
+    checkLayerAInvariants phase19GodelProg { phase19LayerA with maxErasedBits := 16 } = false ∧
+    promoteDefectCombinator phase19GodelProg { phase19SleepComb with name := "" } phase19LayerA = none := by
+  have h1 : ∃ m1 t1 v1,
+      evalStepLogged phase19IrrevProg "irrev_step" phase19TinyMem [] 20 = some (m1, t1, v1) ∧
+      m1.state ≠ phase19TinyMem.state ∧
+      0 < t1.length ∧
+      evalStepUncompute phase19IrrevProg m1 t1 = some phase19TinyMem ∧
+      evalStepUncompute phase19IrrevProg m1 (false :: t1) = none := by
+    cases hstep : evalStepLogged phase19IrrevProg "irrev_step" phase19TinyMem [] 20 with
+    | none => exfalso; revert hstep; decide
+    | some r =>
+        obtain ⟨m1, t1, v1⟩ := r
+        refine ⟨m1, t1, v1, rfl, ?_, ?_, (landauer_rewind_exact _ _ _ _ _ _ _ hstep).1, ?_⟩
+        · have hm : m1.state ≠ phase19TinyMem.state := by
+            have hne : (evalStepLogged phase19IrrevProg "irrev_step" phase19TinyMem [] 20).map
+                (fun r => r.1.state == phase19TinyMem.state) = some false := by decide
+            rw [hstep] at hne
+            simp only [Option.map_some, Option.some.injEq, beq_eq_false_iff_ne] at hne
+            exact hne
+          exact hm
+        · have hlt : (evalStepLogged phase19IrrevProg "irrev_step" phase19TinyMem [] 20).map
+              (fun r => decide (0 < r.2.1.length)) = some true := by decide
+          rw [hstep] at hlt
+          simp only [Option.map_some, Option.some.injEq, decide_eq_true_eq] at hlt
+          exact hlt
+        · simp [evalStepUncompute, unwindLandauerTape]
+  have h3 : ∃ m3 t3,
+      evalStepsLogged phase19IrrevProg "irrev_step" phase19TinyMem [] 20 3 = some (m3, t3) ∧
+      m3.state ≠ phase19TinyMem.state ∧
+      evalStepUncompute phase19IrrevProg m3 t3 = some phase19TinyMem := by
+    cases hst3 : evalStepsLogged phase19IrrevProg "irrev_step" phase19TinyMem [] 20 3 with
+    | none => exfalso; revert hst3; decide
+    | some r =>
+        obtain ⟨m3, t3⟩ := r
+        refine ⟨m3, t3, rfl, ?_, (landauer_multitick_rewind_exact _ _ _ _ _ _ _ hst3).1⟩
+        have hne : (evalStepsLogged phase19IrrevProg "irrev_step" phase19TinyMem [] 20 3).map
+            (fun r => r.1.state == phase19TinyMem.state) = some false := by decide
+        rw [hst3] at hne
+        simp only [Option.map_some, Option.some.injEq, beq_eq_false_iff_ne] at hne
+        exact hne
+  have hswap : ∃ env',
+      evalStmtLogged phase19IrrevProg 20 .pure [] [("a", .scalar 11), ("b", .scalar 29)]
+        phase19TinyMem [] phase19XorSwapStmt = some (env', phase19TinyMem, [], .normal) ∧
+      envLookup env' "a" = some (.scalar 29) ∧
+      envLookup env' "b" = some (.scalar 11) := by
+    refine ⟨envSet (envSet (envSet [("a", .scalar 11), ("b", .scalar 29)] "a" (.scalar 22))
+        "b" (.scalar 11)) "a" (.scalar 29), rfl, rfl, rfl⟩
+  exact ⟨h1, h3, by decide, by decide, hswap, by decide,
+    by decide, by decide, by decide, by decide, by decide, by decide, by decide⟩
 
 end WrelaSpec

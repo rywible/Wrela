@@ -289,3 +289,17 @@ import WrelaSpec
 #print axioms WrelaSpec.holo_defect_skip_sound
 #print axioms WrelaSpec.mera_gauge_invariant
 #print axioms WrelaSpec.phase18_anti_vacuity_witnesses
+
+-- Phase 19: Landauer Garbage-Bit Rewind, Executable Gödel Machine & DreamCoder Sleep Promotion
+#print axioms WrelaSpec.bijective_stmt_erasedBits_zero
+#print axioms WrelaSpec.writeSegBytes_undo_exact
+#print axioms WrelaSpec.evalStepLogged_equiv_evalStep
+#print axioms WrelaSpec.landauer_rewind_exact
+#print axioms WrelaSpec.landauer_multitick_rewind_exact
+#print axioms WrelaSpec.bijective_stmt_zero_tape
+#print axioms WrelaSpec.symplectic_shear_zero_tape
+#print axioms WrelaSpec.godelSwitchCheck_sound
+#print axioms WrelaSpec.godelSwitchCheck_compiles_sound
+#print axioms WrelaSpec.promoteDefectCombinator_sound
+#print axioms WrelaSpec.promotedDefectEval_exact
+#print axioms WrelaSpec.phase19_anti_vacuity_witnesses
