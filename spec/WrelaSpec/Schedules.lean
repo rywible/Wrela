@@ -1,0 +1,168 @@
+/-
+  WrelaSpec.Schedules — Phase 5 explicit Lean-code CPU target schedules.
+
+  Winning optimization schedules discovered by `crates/wrela-tune` are passed
+  explicitly in Lean build code per CPU target (NO YAML or external config
+  files). Every compiled schedule flows through `compileProdFromTrace`,
+  inheriting the full universal Wasm forward-simulation soundness theorem
+  (`compileWithSchedule_sound`).
+-/
+import WrelaSpec.CompileProd
+
+namespace WrelaSpec
+
+/-- Supported physical CPU targets for tuned `.Wrela` schedules. -/
+inductive CpuTarget where
+  | appleM4
+  | rpi5
+  | genericX86_64
+  deriving DecidableEq, Repr, Inhabited
+
+def CpuTarget.name : CpuTarget → String
+  | .appleM4 => "apple-m4"
+  | .rpi5 => "rpi5"
+  | .genericX86_64 => "generic-x86_64"
+
+def CpuTarget.ofString : String → Option CpuTarget
+  | "apple-m4" | "appleM4" => some .appleM4
+  | "rpi5" | "raspberry-pi-5" => some .rpi5
+  | "generic-x86_64" | "x86_64" | "generic" => some .genericX86_64
+  | _ => none
+
+/-- A single explicit, deterministic, Lean-checked optimization schedule entry
+    for a `(CpuTarget, kernelName)` pair. -/
+structure KernelSchedule where
+  target : CpuTarget
+  kernelName : String
+  traceStr : String
+  notes : String := ""
+  deriving DecidableEq, Repr
+
+/-- Table of explicit per-target kernel schedules defined in Lean build code. -/
+abbrev TargetScheduleTable := List KernelSchedule
+
+/-- Look up the winning schedule for `(target, kernelName)`. -/
+def lookupKernelSchedule (schedules : TargetScheduleTable) (target : CpuTarget)
+    (kernelName : String) : Option KernelSchedule :=
+  schedules.find? (fun s => s.target == target && s.kernelName == kernelName)
+
+/-- Default built-in Lean schedule table for reference targets (Apple M4,
+    Raspberry Pi 5, generic x86_64). Populated explicitly in Lean code by
+    `wrela tune --emit-lean-schedule` with zero external YAML/config files. -/
+def defaultTargetSchedules : TargetScheduleTable :=
+  [ { target := .appleM4
+      kernelName := "opt_test"
+      traceStr := "t2:0:-:gamma_const_true;t1:0:-:0:-:xor_self"
+      notes := "Phase 4/5 smoke kernel schedule for Apple M4" },
+    { target := .rpi5
+      kernelName := "opt_test"
+      traceStr := "t2:0:-:gamma_const_true;t1:0:-:0:-:xor_self"
+      notes := "Phase 4/5 smoke kernel schedule for Raspberry Pi 5" },
+    { target := .genericX86_64
+      kernelName := "opt_test"
+      traceStr := "t2:0:-:gamma_const_true;t1:0:-:0:-:xor_self"
+      notes := "Phase 4/5 smoke kernel schedule for generic x86_64" } ]
+
+/-- Compile a post-comptime `CoreProg` using an explicit Lean `TargetScheduleTable`
+    for `(target, kernelName)`. If a schedule exists and parses, runs
+    `compileProdFromTrace` enforcing `kernelName` as a hot kernel when
+    `strictProd = true`. If no schedule is found: fails when `strictProd = true`,
+    or falls back to `compileDev` when `strictProd = false`. -/
+def compileWithSchedule (orig : CoreProg) (schedules : TargetScheduleTable)
+    (target : CpuTarget) (kernelName : String) (strictProd : Bool) : Option ProdOutput :=
+  match lookupKernelSchedule schedules target kernelName with
+  | some sched =>
+      match parseRewriteTrace sched.traceStr with
+      | some trace => compileProdFromTrace orig trace strictProd [kernelName]
+      | none =>
+          if strictProd then none
+          else compileProdFromTrace orig [] false []
+  | none =>
+      if strictProd then none
+      else compileProdFromTrace orig [] false []
+
+/-- Universal soundness theorem for `compileWithSchedule`: every `.wasm` binary
+    emitted via an explicit Lean per-target schedule refines `orig`, satisfies
+    `RuntimeProgOk` and `passesBinaryAudit`, and satisfies full bit-exact Wasm
+    forward simulation (`evalWasmCallMem` + `stateHash`). -/
+theorem compileWithSchedule_sound (orig : CoreProg) (schedules : TargetScheduleTable)
+    (target : CpuTarget) (kernelName : String) (strictProd : Bool) (out : ProdOutput)
+    (h : compileWithSchedule orig schedules target kernelName strictProd = some out) :
+    ProgRefines orig out.core ∧
+    RuntimeProgOk out.core ∧
+    passesBinaryAudit out.wasm = true ∧
+    ∀ (fnName : String) (mem : Mem) (fuel : Nat) (m2 : Mem) (cov : CovMask) (v : Val),
+      mem.WF →
+      evalStep orig fnName mem fuel = some (m2, cov, v) →
+      ∃ (mod : AuditModule) (f : CoreFn) (wfuel : Nat),
+        lookupFn out.core fnName = some f ∧
+        wellFormedAudit mod = true ∧
+        decodeAuditWasm out.wasm = some mod ∧
+        evalWasmCallMem mod (sanitizeExportName fnName)
+          (f.params.map (fun p => WVal.zeroOf (tyToWTy p.2)))
+          (wasmMemOf mem) wfuel =
+          some ([wasmValOfTy f.retTy v], wasmMemOf m2) ∧
+        m2.WF ∧
+        stateHashBytes (ofBytesList ((wasmMemOf m2).take 1024)) = stateHash m2 := by
+  unfold compileWithSchedule at h
+  cases hlu : lookupKernelSchedule schedules target kernelName with
+  | some sched =>
+      simp only [hlu] at h
+      cases htr : parseRewriteTrace sched.traceStr with
+      | some trace =>
+          simp only [htr] at h
+          exact compileProdFromTrace_sound orig trace strictProd out [kernelName] h
+      | none =>
+          simp only [htr] at h
+          cases strictProd with
+          | true => simp at h
+          | false =>
+              simp only [Bool.false_eq_true, ↓reduceIte] at h
+              exact compileProdFromTrace_sound orig [] false out [] h
+  | none =>
+      simp only [hlu] at h
+      cases strictProd with
+      | true => simp at h
+      | false =>
+          simp only [Bool.false_eq_true, ↓reduceIte] at h
+          exact compileProdFromTrace_sound orig [] false out [] h
+
+/-- Strict-mode non-fallback guarantee for `compileWithSchedule`: whenever
+    `strictProd = true`, every accepted output MUST be `.optimized` (never
+    falling back to `compileDev`). -/
+theorem compileWithSchedule_strict_no_fallback (orig : CoreProg)
+    (schedules : TargetScheduleTable) (target : CpuTarget) (kernelName : String)
+    (out : ProdOutput)
+    (h : compileWithSchedule orig schedules target kernelName true = some out) :
+    out.mode = .optimized := by
+  unfold compileWithSchedule at h
+  cases hlu : lookupKernelSchedule schedules target kernelName with
+  | none => simp [hlu] at h
+  | some sched =>
+      simp only [hlu] at h
+      cases htr : parseRewriteTrace sched.traceStr with
+      | none => simp [htr] at h
+      | some trace =>
+          simp only [htr] at h
+          unfold compileProdFromTrace at h
+          by_cases ho : runtimeProgOkBool orig = true
+          · simp only [ho, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at h
+            by_cases hopt : (!trace.isEmpty && allHotKernelsOptimized orig trace [kernelName]) = true
+            · simp only [hopt, ↓reduceIte] at h
+              cases hrep : replayRewrites (lowerProg orig) trace with
+              | none => simp [hrep] at h
+              | some r' =>
+                  simp only [hrep] at h
+                  by_cases hc : runtimeProgOkBool (liftProg r') = true
+                  · simp only [hc, ↓reduceIte, Option.some.injEq] at h
+                    subst h
+                    rfl
+                  · have hcf : runtimeProgOkBool (liftProg r') = false := Bool.eq_false_iff.mpr hc
+                    simp [hcf] at h
+            · have hoptf : (!trace.isEmpty && allHotKernelsOptimized orig trace [kernelName]) = false :=
+                Bool.eq_false_iff.mpr hopt
+              simp [hoptf] at h
+          · have hof : runtimeProgOkBool orig = false := Bool.eq_false_iff.mpr ho
+            simp [hof] at h
+
+end WrelaSpec

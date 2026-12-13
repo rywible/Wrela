@@ -22,5 +22,6 @@ import WrelaSpec.CompileDevSound
 import WrelaSpec.Rvsdg
 import WrelaSpec.RewriteRules
 import WrelaSpec.CompileProd
+import WrelaSpec.Schedules
 import WrelaSpec.AntiVacuity
 import WrelaSpec.Cli

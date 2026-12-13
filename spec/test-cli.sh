@@ -173,4 +173,11 @@ assert lines[1]["ok"] is False and lines[1]["strictProd"] is True, lines[1]
 print("ok worker compile hot-kernel")
 PYEOF
 
+# Explicit Lean per-target schedule compilation (`--target apple-m4|rpi5 --kernel opt_test --strict-prod`)
+"$EXE" compile --source "$TMP/opt.wrela" --target apple-m4 --kernel opt_test --strict-prod > "$TMP/ctgt1.json" || fail "compile target apple-m4 exit"
+grep -q '"mode":"optimized"' "$TMP/ctgt1.json" || fail "compile target apple-m4 mode"
+"$EXE" compile --source "$TMP/opt.wrela" --target rpi5 --kernel opt_test --strict-prod > "$TMP/ctgt2.json" || fail "compile target rpi5 exit"
+grep -q '"mode":"optimized"' "$TMP/ctgt2.json" || fail "compile target rpi5 mode"
+echo "ok compile per-target schedules"
+
 echo "all CLI tests passed"

@@ -479,6 +479,110 @@ impl WrelaInstance {
             return_val,
         })
     }
+
+    /// Execute an exported function `iterations` times with zero per-call
+    /// lookup or heap-allocation overhead, returning `(elapsed_ns, total_fuel)`.
+    /// Used by `wrela-tune` and `wrela bench` for low-jitter in-process timing.
+    pub fn bench_zero_args(
+        &mut self,
+        fn_name: &str,
+        fuel_per_call: u64,
+        iterations: u32,
+    ) -> Result<(u64, u64), HostError> {
+        let func = self
+            .instance
+            .get_func(&mut self.store, fn_name)
+            .ok_or_else(|| HostError::MissingExport(fn_name.to_string()))?;
+        let ty = func.ty(&self.store);
+        let mut args = Vec::with_capacity(ty.params().len());
+        for p in ty.params() {
+            let v = match p {
+                ValType::I32 => Val::I32(0),
+                ValType::I64 => Val::I64(0),
+                ValType::V128 => Val::V128(0u128.into()),
+                other => return Err(HostError::UnsupportedValType(format!("{other:?}"))),
+            };
+            args.push(v);
+        }
+        let mut results = Vec::with_capacity(ty.results().len());
+        for r in ty.results() {
+            let v = match r {
+                ValType::I32 => Val::I32(0),
+                ValType::I64 => Val::I64(0),
+                ValType::V128 => Val::V128(0u128.into()),
+                other => return Err(HostError::UnsupportedValType(format!("{other:?}"))),
+            };
+            results.push(v);
+        }
+        let total_budget = fuel_per_call.saturating_mul(u64::from(iterations.max(1)));
+        self.store
+            .set_fuel(total_budget)
+            .map_err(|e| HostError::EngineInit(e.to_string()))?;
+
+        // Fast zero-marshaling `TypedFunc` paths for common 0-arg kernel signatures
+        // so wall-clock benchmarks measure JITed Wasm execution rather than dynamic
+        // `Val` slice validation overhead.
+        let t0 = std::time::Instant::now();
+        if args.is_empty() {
+            if let Ok(tf) = func.typed::<(), i32>(&self.store) {
+                for _ in 0..iterations {
+                    if let Err(err) = tf.call(&mut self.store, ()) {
+                        let rem = self.store.get_fuel().unwrap_or(0);
+                        return Err(HostError::Trap {
+                            message: err.to_string(),
+                            fuel_used: total_budget.saturating_sub(rem),
+                        });
+                    }
+                }
+                let elapsed_ns = t0.elapsed().as_nanos() as u64;
+                let rem = self.store.get_fuel().unwrap_or(0);
+                return Ok((elapsed_ns, total_budget.saturating_sub(rem)));
+            }
+            if let Ok(tf) = func.typed::<(), i64>(&self.store) {
+                for _ in 0..iterations {
+                    if let Err(err) = tf.call(&mut self.store, ()) {
+                        let rem = self.store.get_fuel().unwrap_or(0);
+                        return Err(HostError::Trap {
+                            message: err.to_string(),
+                            fuel_used: total_budget.saturating_sub(rem),
+                        });
+                    }
+                }
+                let elapsed_ns = t0.elapsed().as_nanos() as u64;
+                let rem = self.store.get_fuel().unwrap_or(0);
+                return Ok((elapsed_ns, total_budget.saturating_sub(rem)));
+            }
+            if let Ok(tf) = func.typed::<(), ()>(&self.store) {
+                for _ in 0..iterations {
+                    if let Err(err) = tf.call(&mut self.store, ()) {
+                        let rem = self.store.get_fuel().unwrap_or(0);
+                        return Err(HostError::Trap {
+                            message: err.to_string(),
+                            fuel_used: total_budget.saturating_sub(rem),
+                        });
+                    }
+                }
+                let elapsed_ns = t0.elapsed().as_nanos() as u64;
+                let rem = self.store.get_fuel().unwrap_or(0);
+                return Ok((elapsed_ns, total_budget.saturating_sub(rem)));
+            }
+        }
+
+        for _ in 0..iterations {
+            if let Err(err) = func.call(&mut self.store, &args, &mut results) {
+                let rem = self.store.get_fuel().unwrap_or(0);
+                let fuel_used = total_budget.saturating_sub(rem);
+                return Err(HostError::Trap {
+                    message: err.to_string(),
+                    fuel_used,
+                });
+            }
+        }
+        let elapsed_ns = t0.elapsed().as_nanos() as u64;
+        let rem = self.store.get_fuel().unwrap_or(0);
+        let fuel_used = total_budget.saturating_sub(rem);
+        Ok((elapsed_ns, fuel_used))
+    }
 }
 
 #[cfg(test)]
