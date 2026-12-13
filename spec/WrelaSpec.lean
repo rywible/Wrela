@@ -31,5 +31,7 @@ import WrelaSpec.FrontierOctonionTans
 import WrelaSpec.FrontierGeometry
 import WrelaSpec.FrontierSynth
 import WrelaSpec.FrontierSuperopt
+import WrelaSpec.LightCone
+import WrelaSpec.ExactDistill
 import WrelaSpec.AntiVacuity
 import WrelaSpec.Cli

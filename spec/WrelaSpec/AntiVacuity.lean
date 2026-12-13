@@ -37,6 +37,8 @@ import WrelaSpec.CompileProd
 import WrelaSpec.Gen
 import WrelaSpec.Theorems
 import WrelaSpec.Render
+import WrelaSpec.LightCone
+import WrelaSpec.ExactDistill
 
 namespace WrelaSpec
 
@@ -3093,6 +3095,182 @@ theorem spec_superopt_rejects_leaky_syndrome :
     checkSpecSyndromeCert phase14LeakySloppyI8x16Cert = false ∧
     applyTier2 .speculativeFastPath
       (.assign "q" (.binop .i32 .div (.var "x") (.lit .i32 13))) = none := by
+  decide
+
+/-! ## Phase 15 Anti-Vacuity Positive & Negative Witnesses -/
+
+/-- Concrete 1D-in-3D radius-1 discrete diffusion/wave step inside two separated rooms
+    (`x ∈ {0, 1}` and `x ∈ {11, 12}`) with quiescent vacuum outside:
+    each room cell reads `w(x,0,0) + w(x-1,0,0) + w(x+1,0,0)`. -/
+def phase15WaveStep (w : WorldState) (p : CellCoord) : Int :=
+  let (x, y, z) := p
+  if y == 0#10 && z == 0#10 && (x.toNat ≤ 1 || (11 ≤ x.toNat && x.toNat ≤ 12)) then
+    let xm : BitVec 10 := if x.toNat > 0 then BitVec.ofNat 10 (x.toNat - 1) else x
+    let xp : BitVec 10 := if x.toNat < 1023 then BitVec.ofNat 10 (x.toNat + 1) else x
+    w (x, y, z) + w (xm, y, z) + w (xp, y, z)
+  else w p
+
+def phase15Cell (x : Nat) : CellCoord := (BitVec.ofNat 10 x, 0#10, 0#10)
+
+/-- Concrete sparse initial world: impulses at `x = 0` (Room A) and `x = 12` (Room B),
+    all other cells 0. -/
+def phase15InitWorld : WorldState := fun p =>
+  if p == phase15Cell 0 then 3
+  else if p == phase15Cell 12 then 5
+  else 0
+
+/-- Separated Room A (`x ∈ {0, 1}`) and Room B (`x ∈ {11, 12}`):
+    min Chebyshev distance is `10 > 2 * 1 * 4 = 8` → valid horizon `k = 4`! -/
+def phase15GoodLightConeCert : LightConeCert :=
+  { cellsA := [phase15Cell 0, phase15Cell 1]
+    cellsB := [phase15Cell 11, phase15Cell 12]
+    r_step := 1
+    horizon := 4 }
+
+/-- Invalid horizon `k = 5` (`2 * 1 * 5 = 10`, not strictly `< 10`): MUST be rejected! -/
+def phase15BadHorizonCert : LightConeCert :=
+  { cellsA := [phase15Cell 0, phase15Cell 1]
+    cellsB := [phase15Cell 11, phase15Cell 12]
+    r_step := 1
+    horizon := 5 }
+
+/-- Adjacent rooms `A = {0}`, `B = {1}` (`dist = 1`, violating `dist > 2 * 1 * 1 = 2`):
+    concrete counterexample where `asyncAdvance` genuinely diverges from `lockstepAdvance`! -/
+def phase15AdjacentCoords : List CellCoord := [phase15Cell 0, phase15Cell 1]
+
+def phase15InitAdj : WorldState := fun p =>
+  if p == phase15Cell 0 then 7 else if p == phase15Cell 1 then 1 else 0
+
+/-- Phase 15 4-Stage Distillation concrete witness:
+    - Domain box: `x ∈ [-4, 4] × [-4, 4] × [-4, 4]` (3D CSG cell).
+    - Original 4-term `leafMin`:
+      - `t0 = ([0, 0, 0], 100)`: dominated by `t2` on box (`boxDom 1` since `evalAffBox t2 = (-8, 8) ≤ (100, 100)`!)
+      - `t1 = ([1, 1, 0], 5)`: convex combination of `t2 = ([2, 0, 0], 0)` and `t3 = ([0, 2, 0], 0)`
+        with exact Farkas weights `[1, 1]`, denom `2` (`sum = [2,2,0] = 2*[1,1,0]`, bias `0 ≤ 10`)!
+      - `t2 = ([2, 0, 0], 0)`: kept (Weyl codeword 0)
+      - `t3 = ([0, 2, 0], 0)`: kept (Weyl codeword 1 = coordinate permutation of codeword 0!) -/
+def phase15Box : DomainBox := [(-4, 4), (-4, 4), (-4, 4)]
+
+def phase15Term0 : AffTerm := ([0, 0, 0], 100)
+def phase15Term1 : AffTerm := ([1, 1, 0], 5)
+def phase15Term2 : AffTerm := ([2, 0, 0], 0)
+def phase15Term3 : AffTerm := ([0, 2, 0], 0)
+
+def phase15OrigNet : TropicalNet :=
+  .leafMin [phase15Term0, phase15Term1, phase15Term2, phase15Term3]
+
+def phase15FarkasGood : FarkasCert :=
+  { pruned := phase15Term1
+    kept := [phase15Term2, phase15Term3]
+    weights := [1, 1]
+    denom := 2 }
+
+/-- Negative mutant: Farkas cert with a negative weight `[-1, 3]` (sum = 2, but `w_0 = -1 < 0`):
+    MUST be rejected by `verifyDistillCert`! -/
+def phase15FarkasNegWeight : FarkasCert :=
+  { pruned := phase15Term1
+    kept := [phase15Term2, phase15Term3]
+    weights := [-1, 3]
+    denom := 2 }
+
+/-- Weyl `W(E8)` quotient codebook sharing a SINGLE base vector `[2, 0, 0, 0, 0, 0, 0, 0]`
+    unfolded by identity perm (`[0..7]`) and swap-0-1 perm (`[1,0,2..7]`)! -/
+def phase15WeylCodebook : List WeylAffineCodeword :=
+  [ { base8 := [2, 0, 0, 0, 0, 0, 0, 0], signMask := 0,
+      perm := [0, 1, 2, 3, 4, 5, 6, 7], applyH4 := false, dim := 3, bias := 0 },
+    { base8 := [2, 0, 0, 0, 0, 0, 0, 0], signMask := 0,
+      perm := [1, 0, 2, 3, 4, 5, 6, 7], applyH4 := false, dim := 3, bias := 0 } ]
+
+/-- Encode symbol sequence `[0, 1]` through `sampleTans8Table` starting from state `8`. -/
+def phase15TansEnc : Nat × List Bool :=
+  match tansEncodeStream sampleTans8Table [0, 1] 8 with
+  | some p => p
+  | none => (0, [])
+
+def phase15GoodKernel : CompressedKernel :=
+  { tansTable := sampleTans8Table
+    numSyms := 2
+    finalState := phase15TansEnc.1
+    bitStream := phase15TansEnc.2
+    weylCodebook := phase15WeylCodebook
+    tree := .leaf {
+      isMin := true
+      dagRules := [.term 0, .term 1, .concat 0 1]
+      dagRoot := 2 } }
+
+def phase15GoodDistillCert : DistillPipelineCert :=
+  { dim := 3
+    domain := phase15Box
+    tansInitState := 8
+    expectedSyms := [0, 1]
+    treeCert := .leaf [
+      some (.boxDom 1),
+      some (.farkas phase15FarkasGood),
+      none,
+      none ] }
+
+def phase15BadFarkasCert : DistillPipelineCert :=
+  { phase15GoodDistillCert with
+    treeCert := .leaf [
+      some (.boxDom 1),
+      some (.farkas phase15FarkasNegWeight),
+      none,
+      none ] }
+
+def phase15BadTansKernel : CompressedKernel :=
+  { phase15GoodKernel with finalState := phase15GoodKernel.finalState + 1 }
+
+def phase15CyclicDagKernel : CompressedKernel :=
+  { phase15GoodKernel with
+    tree := .leaf {
+      isMin := true
+      dagRules := [.term 0, .term 1, .concat 2 1]
+      dagRoot := 2 } }
+
+def phase15BadBoxDomCert : DistillPipelineCert :=
+  { phase15GoodDistillCert with
+    treeCert := .leaf [
+      some (.boxDom 1),
+      some (.boxDom 0),
+      none,
+      none ] }
+
+/-- **Phase 15 Anti-Vacuity Positive + Negative Witnesses (`phase15_anti_vacuity_witnesses`)**:
+    1. Positive light-cone cert (`k = 4`, `dist = 10 > 8`) passes `checkLightConeCert`, AND
+       concrete `worldStateHash` of `asyncAdvance` matches `lockstepAdvance` on `phase15WaveStep`.
+    2. Negative light-cone witnesses:
+       - `checkLightConeCert` rejects invalid horizon `k = 5` (`dist = 10 ≤ 10`),
+       - on adjacent rooms (`dist = 1`), `asyncAdvance` genuinely produces a DIFFERENT
+         `worldStateHash` from `lockstepAdvance` (proving the light-cone bound is non-vacuous!).
+    3. Positive 4-stage `DistillPipelineCert` (Phase 8 box dominance + Phase 10 Farkas dual +
+       Phase 9 Weyl `W(E8)` + tANS stream + Phase 11 Re-Pair DAG) passes `verifyDistillCert`,
+       and `evalCompressed` matches `evalTropicalNet` on concrete test points in the domain.
+    4. Negative distillation mutants are ALL rejected (`= false`) by `verifyDistillCert`:
+       - Farkas dual certificate with a negative weight (`[-1, 3]`),
+       - Corrupted tANS `finalState`,
+       - Cyclic Re-Pair DAG rule (`.concat 2 1` at index 2),
+       - Unsound `boxDom` claim on a non-dominated term! -/
+theorem phase15_anti_vacuity_witnesses :
+    checkLightConeCert phase15GoodLightConeCert = true ∧
+    checkLightConeCert phase15BadHorizonCert = false ∧
+    worldStateHash [phase15Cell 0, phase15Cell 1, phase15Cell 11, phase15Cell 12]
+      (asyncAdvance phase15WaveStep phase15InitWorld
+        (memCellList phase15GoodLightConeCert.cellsA)
+        (memCellList phase15GoodLightConeCert.cellsB) 2) =
+    worldStateHash [phase15Cell 0, phase15Cell 1, phase15Cell 11, phase15Cell 12]
+      (lockstepAdvance phase15WaveStep phase15InitWorld 2) ∧
+    worldStateHash phase15AdjacentCoords
+      (asyncAdvance phase15WaveStep phase15InitAdj
+        (memCellList [phase15Cell 0]) (memCellList [phase15Cell 1]) 1) ≠
+    worldStateHash phase15AdjacentCoords
+      (lockstepAdvance phase15WaveStep phase15InitAdj 1) ∧
+    verifyDistillCert phase15OrigNet phase15GoodKernel phase15GoodDistillCert = true ∧
+    evalCompressed phase15GoodKernel [3, -2, 1] = evalTropicalNet [3, -2, 1] phase15OrigNet ∧
+    evalCompressed phase15GoodKernel [-4, 4, 0] = evalTropicalNet [-4, 4, 0] phase15OrigNet ∧
+    verifyDistillCert phase15OrigNet phase15GoodKernel phase15BadFarkasCert = false ∧
+    verifyDistillCert phase15OrigNet phase15BadTansKernel phase15GoodDistillCert = false ∧
+    verifyDistillCert phase15OrigNet phase15CyclicDagKernel phase15GoodDistillCert = false ∧
+    verifyDistillCert phase15OrigNet phase15GoodKernel phase15BadBoxDomCert = false := by
   decide
 
 end WrelaSpec
