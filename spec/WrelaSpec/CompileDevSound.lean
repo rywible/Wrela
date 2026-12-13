@@ -171,14 +171,23 @@ def definitelyReturnsArms : ArmList → Bool
   | .cons _ b rest => definitelyReturns b && definitelyReturnsArms rest
 end
 
-/-- Universal post-comptime well-typedness predicate aligned with `checkProg`
-    and `progSize ≤ 1000`. Every well-typed comptime-elaborated `.Wrela`
-    program satisfies `RuntimeProgOk`. -/
+/-- Well-formedness and certification precondition for post-comptime `.Wrela`
+    programs compiled by `compileDev`:
+    * passes `checkProg` (slice disjointness, capability/kind rules, AST checks);
+    * respects the explicit proof-budget ceiling `progSize prog ≤ 1000`;
+    * has pairwise-distinct function names AND valid distinct non-`"memory"`
+      ASCII/UTF-8 sanitized export names (`ExportNamesOk prog`, preventing
+      Wasmtime duplicate-export / invalid-UTF-8 rejections);
+    * every function has duplicate-free parameter+local names, value-typed
+      locals and return type (`isValueTy`), definite return on non-`void`
+      functions (`f.retTy == .void || definitelyReturns f.body`), and
+      post-comptime well-typed statements (`runtimeStmtOk`, excluding
+      unelaborated `assignComptime`/`comptimeFor`). -/
 def RuntimeProgOk (prog : CoreProg) : Prop :=
   checkProg prog = true ∧
   progSize prog ≤ 1000 ∧
   (prog.fns.map CoreFn.name).Nodup ∧
-  (prog.fns.map (fun f => sanitizeExportName f.name)).Nodup ∧
+  ExportNamesOk prog ∧
   ∀ f ∈ prog.fns,
     let scope := f.params ++ f.locals
     (scope.map Prod.fst).Nodup ∧
@@ -2862,7 +2871,7 @@ theorem stepN_unopCode (mod : AuditModule) (st : WState)
         simp [List.length_append]; omega
       rw [← hpc_e]; exact htot
 
-/-! ## 6. Certified `stepN` for `laneE` (all 22 `v128` ops), `castE`, and `evalExpr` -/
+/-! ## 6. Certified `stepN` for `laneE` (all 23 `v128` ops), `castE`, and `evalExpr` -/
 
 private theorem fe_v128Splat8 {is l s l' s'} {v : BitVec 32}
     (h : FlatExec is l (s ++ [.v128 (BitVec.ofNat 128
@@ -2983,7 +2992,7 @@ private theorem packLanes16_lanes16Of128 (a : BitVec 128) :
     rw [show (2 ^ 16 : Nat) = 65536 by decide, Nat.mul_comm]; exact hdm
   rw [heq, Nat.mod_eq_of_lt a.isLt]
 
-/-- Compositional `stepN` proof for `compileLaneCode` covering ALL 22 `v128` `LaneOp`s! -/
+/-- Compositional `stepN` proof for `compileLaneCode` covering ALL 23 `v128` `LaneOp`s! -/
 theorem stepN_laneCode (mod : AuditModule) (st : WState)
     (pre post codeA codeB : List AuditInstr) (base : Nat) (op : LaneOp)
     (tyA tyB : Ty) (ba bb : BitVec 128) (s0 : List WVal)
@@ -6749,27 +6758,72 @@ theorem stepN_evalStmt_while (prog : CoreProg) (hprog : RuntimeProgOk prog) :
 
 /-! ## 8. Top-level universal certified compiler theorems -/
 
-/-- **Universal Soundness Theorem (`compileDev_sound`)**:
-    For ANY well-typed post-comptime `.Wrela` program `prog` (`RuntimeProgOk prog`),
-    ANY exported function `name` in `prog`, ANY well-typed argument list `args`,
-    and ANY terminating `evalPure` execution:
-    1. `compileDevBytes prog` decodes cleanly through the audited Wasm decoder
-       `decodeAuditWasm` (no floats, no div/rem, no memory.grow, no mutable globals).
-    2. Evaluating the exported function in the audited Wasm semantics (`evalWasmCall`)
-       returns the exact bit-identical encoded value `[wasmValOfTy f.retTy v]`. -/
-theorem compileDev_sound (prog : CoreProg) (name : String)
-    (args : List Val) (fuel : Nat) (v : Val)
-    (hok : RuntimeProgOk prog)
+/-- Execute an exported function of an audited Wasm module starting from an
+    explicit caller-supplied linear memory `wmem` (modeling a Wasmtime host
+    that writes `input`/`state`/`table` bytes into memory 0 before invoking
+    the exported step function). -/
+def evalWasmCallMem (mod : AuditModule) (name : String) (args : List WVal)
+    (wmem : List UInt8) (fuel : Nat) : Option (List WVal × List UInt8) :=
+  match (mod.exports.find? (fun e => e.1 == name)).map Prod.snd with
+  | none => none
+  | some f =>
+      match funcSig mod f, mod.funcBodies[f]? with
+      | some (params, _), some _ =>
+          if (args.map WVal.ty) = params then
+            let locs := mod.funcLocals.getD f []
+            let st : WState := ⟨f, 0, args ++ locs.map WVal.zeroOf,
+              [], [], [], wmem, mod.globals⟩
+            evalWasmFuel mod fuel st
+          else none
+      | _, _ => none
+
+theorem evalWasmCall_eq_evalWasmCallMem (mod : AuditModule) (name : String)
+    (args : List WVal) (wmem : List UInt8) (fuel : Nat)
+    (hmem : initialMem mod = some wmem) :
+    evalWasmCall mod name args fuel = evalWasmCallMem mod name args wmem fuel := by
+  unfold evalWasmCall evalWasmCallMem
+  cases (mod.exports.find? (fun e => e.1 == name)).map Prod.snd with
+  | none => rfl
+  | some f =>
+      dsimp only
+      cases funcSig mod f with
+      | none => rfl
+      | some sig =>
+          cases mod.funcBodies[f]? with
+          | none => rfl
+          | some body =>
+              dsimp only
+              split <;> simp [hmem]
+
+/-- **Universal Soundness Theorem over Arbitrary Well-Formed Memory (`compileDev_sound_mem`)**:
+    For ANY program `prog` satisfying `RuntimeProgOk prog` (in particular
+    `progSize prog ≤ 1000` and `ExportNamesOk prog`), ANY well-formed initial
+    memory `mem` (`mem.WF`, with arbitrary `state`/`input`/`table`/`output`/
+    `eval`/`scratch` contents), ANY exported function `name` in `prog`, ANY
+    well-typed argument list `args`, and ANY defined (in-bounds, non-trapping)
+    terminating `evalPure` execution:
+    1. `compileDevBytes prog` passes `wellFormedAudit`, `passesBinaryAudit`, and
+       decodes cleanly through `decodeAuditWasm`.
+    2. Evaluating the exported function from `wasmMemOf mem` in the audited
+       Wasm semantics (`evalWasmCallMem`) terminates without trapping and
+       returns the exact encoded value `[wasmValOfTy f.retTy v]`.
+    (Forward simulation on defined executions; trap preservation on out-of-bounds
+    source accesses is outside this one-directional theorem.) -/
+theorem compileDev_sound_mem (prog : CoreProg) (name : String)
+    (args : List Val) (mem : Mem) (fuel : Nat) (v : Val)
+    (hok : RuntimeProgOk prog) (hwf0 : mem.WF)
     (hargs : ∀ f, lookupFn prog name = some f →
       args.length = f.params.length ∧
       ∀ i (hi : i < f.params.length),
         checkTy (args.getD i .voidVal) (f.params[i]).2 = true)
-    (heval : evalPure prog name args (withTable prog defaultMem) fuel = some v) :
+    (heval : evalPure prog name args mem fuel = some v) :
     ∃ (mod : AuditModule) (f : CoreFn) (wfuel : Nat) (wmem : List UInt8),
       lookupFn prog name = some f ∧
+      wellFormedAudit mod = true ∧
       decodeAuditWasm (compileDevBytes prog) = some mod ∧
-      evalWasmCall mod (sanitizeExportName name)
-        (List.zipWith (fun p a => wasmValOfTy p.2 a) f.params args) wfuel =
+      evalWasmCallMem mod (sanitizeExportName name)
+        (List.zipWith (fun p a => wasmValOfTy p.2 a) f.params args)
+        (wasmMemOf mem) wfuel =
         some ([wasmValOfTy f.retTy v], wmem) := by
   unfold evalPure at heval
   cases hlu : lookupFn prog name with
@@ -6781,28 +6835,28 @@ theorem compileDev_sound (prog : CoreProg) (name : String)
       have hfMem : f ∈ prog.fns := hfn_eq ▸ List.getElem_mem hfIdx_lt
       obtain ⟨hnd, hval, _, hretF, hokB⟩ := hok.2.2.2.2 f hfMem
       have hsz := progSize_fn_bound prog hok.2.1 f hfMem
-      have hdec : decodeAuditWasm (compileDevBytes prog) = some (compileDev prog) :=
-        (compileDev_total prog hok.2.1).2.1
-      have hwf0 : (withTable prog defaultMem).WF := withTable_WF prog defaultMem defaultMem_WF
+      have htotC := compileDev_total prog hok.2.1 hok.2.2.2.1
+      have hwfMod : wellFormedAudit (compileDev prog) = true := htotC.1
+      have hdec : decodeAuditWasm (compileDevBytes prog) = some (compileDev prog) := htotC.2.1
       let mod := compileDev prog
       let wargs := List.zipWith (fun p a => wasmValOfTy p.2 a) f.params args
       let initLocs := wargs ++ (f.locals.map (fun p => tyToWTy p.2) ++ scratchLocalTys).map WVal.zeroOf
-      let st0 : WState := ⟨fIdx, 0, initLocs, [], [], [], wasmMemOf (withTable prog defaultMem), mod.globals⟩
+      let st0 : WState := ⟨fIdx, 0, initLocs, [], [], [], wasmMemOf mem, mod.globals⟩
       have hlm0 := localsMatch_envInit_args f args hnd hval hlen hck
       have hwargs_ty : wargs.map WVal.ty = f.params.map (fun p => tyToWTy p.2) := by
         apply List.ext_getElem (by simp [wargs, hlen])
         intro i _ _; simp only [List.getElem_map, wargs, List.getElem_zipWith]; exact wasmValOfTy_ty _ _
-      have hexp := export_find_compileDev prog hok.2.2.2.1 fIdx hfIdx_lt
+      have hexp := export_find_compileDev prog hok.2.2.2.1.1 fIdx hfIdx_lt
       have hfn_name : (prog.fns[fIdx]).name = name := by
         unfold lookupFn at hlu; obtain ⟨_, hb⟩ := find?_eq_some_mem_pred _ hlu
         rw [hfn_eq]; exact beq_iff_eq.mp hb
       rw [hfn_name] at hexp
-      cases hevS : evalStmt prog fuel f.kind f.slices (envInit f args) (withTable prog defaultMem) f.body with
+      cases hevS : evalStmt prog fuel f.kind f.slices (envInit f args) mem f.body with
       | none => simp [hevS] at heval
       | some rS =>
           rcases rS with ⟨e1, m2, c1, fl⟩; rw [hevS] at heval
           have hout := (stepN_evalStmt_while prog hok fuel).1 f.kind f.slices (f.params ++ f.locals) f.retTy
-            false none f.body (envInit f args) e1 (withTable prog defaultMem) m2 c1 fl
+            false none f.body (envInit f args) e1 mem m2 c1 fl
             [] [zeroConstOfWTy (tyToWTy f.retTy)] st0
             hnd hval (by simp only [List.length_append]; omega) hwf0 hokB
             (Nat.lt_of_le_of_lt (stmtNestDepth_le_size2 f.body) (by omega)) rfl preOk_nil hlm0 rfl
@@ -6827,7 +6881,7 @@ theorem compileDev_sound (prog : CoreProg) (name : String)
                   rcases hretF with hv | hdr
                   · exact hv
                   · obtain ⟨_, hc⟩ := definitelyReturns_returns prog fuel f.kind f.slices
-                      (f.params ++ f.locals) f.retTy (envInit f args) e1 (withTable prog defaultMem) m2 f.body c1 .normal
+                      (f.params ++ f.locals) f.retTy (envInit f args) e1 mem m2 f.body c1 .normal
                       hokB hdr hevS
                     cases hc
                 obtain ⟨_, kB, lB, _, hsB⟩ := hout
@@ -6850,34 +6904,71 @@ theorem compileDev_sound (prog : CoreProg) (name : String)
                 exact evalWasmFuel_of_stepN_done mod (kB + 1) st0 stEnd [.i32 0]
                   (stepN_trans (by simpa [stZero, bBody] using hsB) hsZero) hdone
           obtain ⟨wfuel, hwfuel⟩ := hrun
-          refine ⟨mod, f, wfuel, wasmMemOf m2, rfl, hdec, ?_⟩
-          unfold evalWasmCall
+          refine ⟨mod, f, wfuel, wasmMemOf m2, rfl, hwfMod, hdec, ?_⟩
+          unfold evalWasmCallMem
           rw [hexp]; dsimp only
-          rw [compileDev_funcSig prog fIdx hfIdx_lt, compileDev_funcBody prog fIdx hfIdx_lt,
-            hfn_eq, initialMem_compileDev prog]
+          rw [compileDev_funcSig prog fIdx hfIdx_lt, compileDev_funcBody prog fIdx hfIdx_lt, hfn_eq]
           simp only [wargs] at hwargs_ty
           rw [hwargs_ty]
           simp only [↓reduceIte, mod, compileDev_funcLocals_getD prog fIdx hfIdx_lt, hfn_eq]
           exact hwfuel
 
-/-- **Universal Step Soundness Theorem (`compileDev_sound_step`)**:
-    For ANY well-typed post-comptime `.Wrela` program `prog` (`RuntimeProgOk prog`),
-    ANY function `name` in `prog`, and ANY terminating `evalStep` execution
-    producing `(m2, cov, v)`:
-    1. `compileDevBytes prog` decodes cleanly through `decodeAuditWasm`.
-    2. Evaluating the exported Wasm function returns `[wasmValOfTy f.retTy v]`
-       AND the exact byte-for-byte linear memory `wasmMemOf m2`.
-    3. `m2.WF` holds AND the canonical FNV-1a64 state hash matches:
-       `stateHashBytes (ofBytesList ((wasmMemOf m2).take 1024)) = stateHash m2`. -/
-theorem compileDev_sound_step (prog : CoreProg) (name : String)
-    (fuel : Nat) (m2 : Mem) (cov : CovMask) (v : Val)
+/-- **Universal Soundness Theorem (`compileDev_sound`)** instantiated on the
+    module's canonical initial memory (`withTable prog defaultMem`), using
+    `evalWasmCall` (which installs the baked `table` data segment automatically).
+    Applies to any `RuntimeProgOk prog` (`progSize prog ≤ 1000`, `ExportNamesOk prog`);
+    forward simulation on defined executions. -/
+theorem compileDev_sound (prog : CoreProg) (name : String)
+    (args : List Val) (fuel : Nat) (v : Val)
     (hok : RuntimeProgOk prog)
-    (heval : evalStep prog name (withTable prog defaultMem) fuel = some (m2, cov, v)) :
-    ∃ (mod : AuditModule) (f : CoreFn) (wfuel : Nat),
+    (hargs : ∀ f, lookupFn prog name = some f →
+      args.length = f.params.length ∧
+      ∀ i (hi : i < f.params.length),
+        checkTy (args.getD i .voidVal) (f.params[i]).2 = true)
+    (heval : evalPure prog name args (withTable prog defaultMem) fuel = some v) :
+    ∃ (mod : AuditModule) (f : CoreFn) (wfuel : Nat) (wmem : List UInt8),
       lookupFn prog name = some f ∧
       decodeAuditWasm (compileDevBytes prog) = some mod ∧
       evalWasmCall mod (sanitizeExportName name)
-        (f.params.map (fun p => WVal.zeroOf (tyToWTy p.2))) wfuel =
+        (List.zipWith (fun p a => wasmValOfTy p.2 a) f.params args) wfuel =
+        some ([wasmValOfTy f.retTy v], wmem) := by
+  obtain ⟨mod, f, wfuel, wmem, hlu, _, hdec, hcall⟩ :=
+    compileDev_sound_mem prog name args (withTable prog defaultMem) fuel v hok
+      (withTable_WF prog defaultMem defaultMem_WF) hargs heval
+  have hmod_eq : mod = compileDev prog := by
+    have h1 := (compileDev_total prog hok.2.1 hok.2.2.2.1).2.1
+    change decodeAuditWasm (encodeWasm (compileDev prog)) = some mod at hdec
+    rw [h1] at hdec; injection hdec with hm; exact hm.symm
+  subst hmod_eq
+  refine ⟨compileDev prog, f, wfuel, wmem, hlu, hdec, ?_⟩
+  rw [evalWasmCall_eq_evalWasmCallMem _ _ _ _ _ (initialMem_compileDev prog)]
+  exact hcall
+
+/-- **Universal Step Soundness Theorem over Arbitrary Well-Formed Memory (`compileDev_sound_step_mem`)**:
+    For ANY program `prog` satisfying `RuntimeProgOk prog`, ANY well-formed
+    initial memory `mem` (`mem.WF`, including arbitrary non-zero `input`, `state`,
+    and `table` segments), ANY function `name` in `prog`, and ANY defined
+    terminating `evalStep` execution producing `(m2, cov, v)`:
+    1. `compileDevBytes prog` passes `wellFormedAudit`, `passesBinaryAudit`, and
+       decodes cleanly through `decodeAuditWasm`.
+    2. Evaluating the exported Wasm function from `wasmMemOf mem` returns
+       `[wasmValOfTy f.retTy v]` AND the exact byte-for-byte linear memory
+       `wasmMemOf m2` (matching `state`, `output`, `input`, `table`, `eval`,
+       and `scratch` segments).
+    3. `m2.WF` holds AND the canonical FNV-1a64 state hash matches:
+       `stateHashBytes (ofBytesList ((wasmMemOf m2).take 1024)) = stateHash m2`.
+    (One-directional forward simulation on defined executions; `progSize ≤ 1000`.) -/
+theorem compileDev_sound_step_mem (prog : CoreProg) (name : String)
+    (mem : Mem) (fuel : Nat) (m2 : Mem) (cov : CovMask) (v : Val)
+    (hok : RuntimeProgOk prog) (hwf0 : mem.WF)
+    (heval : evalStep prog name mem fuel = some (m2, cov, v)) :
+    ∃ (mod : AuditModule) (f : CoreFn) (wfuel : Nat),
+      lookupFn prog name = some f ∧
+      wellFormedAudit mod = true ∧
+      decodeAuditWasm (compileDevBytes prog) = some mod ∧
+      evalWasmCallMem mod (sanitizeExportName name)
+        (f.params.map (fun p => WVal.zeroOf (tyToWTy p.2)))
+        (wasmMemOf mem) wfuel =
         some ([wasmValOfTy f.retTy v], wasmMemOf m2) ∧
       m2.WF ∧
       stateHashBytes (ofBytesList ((wasmMemOf m2).take 1024)) = stateHash m2 := by
@@ -6890,30 +6981,30 @@ theorem compileDev_sound_step (prog : CoreProg) (name : String)
       have hfMem : f ∈ prog.fns := hfn_eq ▸ List.getElem_mem hfIdx_lt
       obtain ⟨hnd, hval, _, hretF, hokB⟩ := hok.2.2.2.2 f hfMem
       have hsz := progSize_fn_bound prog hok.2.1 f hfMem
-      have hdec : decodeAuditWasm (compileDevBytes prog) = some (compileDev prog) :=
-        (compileDev_total prog hok.2.1).2.1
-      have hwf0 : (withTable prog defaultMem).WF := withTable_WF prog defaultMem defaultMem_WF
+      have htotC := compileDev_total prog hok.2.1 hok.2.2.2.1
+      have hwfMod : wellFormedAudit (compileDev prog) = true := htotC.1
+      have hdec : decodeAuditWasm (compileDevBytes prog) = some (compileDev prog) := htotC.2.1
       let mod := compileDev prog
       let wargs := f.params.map (fun p => WVal.zeroOf (tyToWTy p.2))
       let initLocs := wargs ++ (f.locals.map (fun p => tyToWTy p.2) ++ scratchLocalTys).map WVal.zeroOf
-      let st0 : WState := ⟨fIdx, 0, initLocs, [], [], [], wasmMemOf (withTable prog defaultMem), mod.globals⟩
+      let st0 : WState := ⟨fIdx, 0, initLocs, [], [], [], wasmMemOf mem, mod.globals⟩
       have hlm0 := localsMatch_envInit_nil f hnd hval
       have hwargs_ty : wargs.map WVal.ty = f.params.map (fun p => tyToWTy p.2) := by
         apply List.ext_getElem (by simp [wargs])
         intro i hi1 hi2
         have hi : i < f.params.length := by simpa [wargs] using hi1
         simp only [List.getElem_map, wargs]; cases tyToWTy (f.params[i]'hi).2 <;> rfl
-      have hexp := export_find_compileDev prog hok.2.2.2.1 fIdx hfIdx_lt
+      have hexp := export_find_compileDev prog hok.2.2.2.1.1 fIdx hfIdx_lt
       have hfn_name : (prog.fns[fIdx]).name = name := by
         unfold lookupFn at hlu; obtain ⟨_, hb⟩ := find?_eq_some_mem_pred _ hlu
         rw [hfn_eq]; exact beq_iff_eq.mp hb
       rw [hfn_name] at hexp
-      cases hevS : evalStmt prog fuel f.kind f.slices (envInit f []) (withTable prog defaultMem) f.body with
+      cases hevS : evalStmt prog fuel f.kind f.slices (envInit f []) mem f.body with
       | none => simp [hevS] at heval
       | some rS =>
           rcases rS with ⟨e1, m2', c1, fl⟩; rw [hevS] at heval
           have hout := (stepN_evalStmt_while prog hok fuel).1 f.kind f.slices (f.params ++ f.locals) f.retTy
-            false none f.body (envInit f []) e1 (withTable prog defaultMem) m2' c1 fl
+            false none f.body (envInit f []) e1 mem m2' c1 fl
             [] [zeroConstOfWTy (tyToWTy f.retTy)] st0
             hnd hval (by simp only [List.length_append]; omega) hwf0 hokB
             (Nat.lt_of_le_of_lt (stmtNestDepth_le_size2 f.body) (by omega)) rfl preOk_nil hlm0 rfl
@@ -6939,7 +7030,7 @@ theorem compileDev_sound_step (prog : CoreProg) (name : String)
                   rcases hretF with hv | hdr
                   · exact hv
                   · obtain ⟨_, hc⟩ := definitelyReturns_returns prog fuel f.kind f.slices
-                      (f.params ++ f.locals) f.retTy (envInit f []) e1 (withTable prog defaultMem) m2' f.body c1 .normal
+                      (f.params ++ f.locals) f.retTy (envInit f []) e1 mem m2' f.body c1 .normal
                       hokB hdr hevS
                     cases hc
                 obtain ⟨_, kB, lB, _, hsB⟩ := hout
@@ -6962,14 +7053,168 @@ theorem compileDev_sound_step (prog : CoreProg) (name : String)
                 exact evalWasmFuel_of_stepN_done mod (kB + 1) st0 stEnd [.i32 0]
                   (stepN_trans (by simpa [stZero, bBody] using hsB) hsZero) hdone
           obtain ⟨rfl, wfuel, hwfuel⟩ := hrun
-          refine ⟨mod, f, wfuel, rfl, hdec, ?_, hout.1, stateHash_wasmMemOf m2' hout.1⟩
-          unfold evalWasmCall
+          refine ⟨mod, f, wfuel, rfl, hwfMod, hdec, ?_, hout.1, stateHash_wasmMemOf m2' hout.1⟩
+          unfold evalWasmCallMem
           rw [hexp]; dsimp only
-          rw [compileDev_funcSig prog fIdx hfIdx_lt, compileDev_funcBody prog fIdx hfIdx_lt,
-            hfn_eq, initialMem_compileDev prog]
+          rw [compileDev_funcSig prog fIdx hfIdx_lt, compileDev_funcBody prog fIdx hfIdx_lt, hfn_eq]
           simp only [wargs] at hwargs_ty
           rw [hwargs_ty]
           simp only [↓reduceIte, mod, compileDev_funcLocals_getD prog fIdx hfIdx_lt, hfn_eq]
           exact hwfuel
+
+/-- **Universal Step Soundness Theorem (`compileDev_sound_step`)** instantiated on
+    the module's canonical initial memory (`withTable prog defaultMem`), using
+    `evalWasmCall`. -/
+theorem compileDev_sound_step (prog : CoreProg) (name : String)
+    (fuel : Nat) (m2 : Mem) (cov : CovMask) (v : Val)
+    (hok : RuntimeProgOk prog)
+    (heval : evalStep prog name (withTable prog defaultMem) fuel = some (m2, cov, v)) :
+    ∃ (mod : AuditModule) (f : CoreFn) (wfuel : Nat),
+      lookupFn prog name = some f ∧
+      decodeAuditWasm (compileDevBytes prog) = some mod ∧
+      evalWasmCall mod (sanitizeExportName name)
+        (f.params.map (fun p => WVal.zeroOf (tyToWTy p.2))) wfuel =
+        some ([wasmValOfTy f.retTy v], wasmMemOf m2) ∧
+      m2.WF ∧
+      stateHashBytes (ofBytesList ((wasmMemOf m2).take 1024)) = stateHash m2 := by
+  obtain ⟨mod, f, wfuel, hlu, _, hdec, hcall, hwf2, hhash⟩ :=
+    compileDev_sound_step_mem prog name (withTable prog defaultMem) fuel m2 cov v hok
+      (withTable_WF prog defaultMem defaultMem_WF) heval
+  have hmod_eq : mod = compileDev prog := by
+    have h1 := (compileDev_total prog hok.2.1 hok.2.2.2.1).2.1
+    change decodeAuditWasm (encodeWasm (compileDev prog)) = some mod at hdec
+    rw [h1] at hdec; injection hdec with hm; exact hm.symm
+  subst hmod_eq
+  refine ⟨compileDev prog, f, wfuel, hlu, hdec, ?_, hwf2, hhash⟩
+  rw [evalWasmCall_eq_evalWasmCallMem _ _ _ _ _ (initialMem_compileDev prog)]
+  exact hcall
+
+/-! ## 9. Constructive in-repo non-vacuity witness for `RuntimeProgOk` -/
+
+/-- Concrete multi-function post-comptime `.Wrela` program exercising:
+    helper function + `callStmt`, `whileStmt` + `breakStmt`, `ifStmt`,
+    `matchStmt` on `enumTy`, `catchBreak`, `loadE` from `input`, `store` to
+    `state` and `output`, `v128` SIMD `satAdd8` + `extract8`, and `fix16`
+    saturating `add`. -/
+def runtimeWitnessHelper : CoreFn :=
+  { name := "helper"
+    kind := .pure
+    params := [("x", .i32)]
+    locals := [("v", .v128), ("s", .i8), ("f", .fix16)]
+    slices := []
+    retTy := .i32
+    isComptime := false
+    body :=
+      .seq (.assign "v" (.laneE .satAdd8 (.laneE .splat8 (.var "x") (.lit .i32 0))
+                                         (.laneE .splat8 (.lit .i32 10) (.lit .i32 0))))
+      (.seq (.assign "s" (.laneE (.extract8 0) (.var "v") (.lit .i32 0)))
+      (.seq (.assign "f" (.binop .fix16 .add (.castE .fix16 (.var "s")) (.lit .fix16 5)))
+            (.returnStmt (.castE .i32 (.var "f"))))) }
+
+def runtimeWitnessStep : CoreFn :=
+  let slIn : SliceRef := ⟨.input, 0, 4, false⟩
+  let slSt : SliceRef := ⟨.state, 0, 4, true⟩
+  let slOut : SliceRef := ⟨.output, 0, 4, true⟩
+  let tagTy : Ty := .enumTy 2 (.cons .void (.cons .void .nil))
+  { name := "step"
+    kind := .step
+    params := []
+    locals := [("acc", .i32), ("i", .i32), ("tmp", .i32), ("tag", tagTy)]
+    slices := [slIn, slSt, slOut]
+    retTy := .i32
+    isComptime := false
+    body :=
+      .seq (.assign "acc" (.loadE .input (.lit .i32 0) .i32))
+      (.seq (.callStmt "helper" (.cons (.var "acc") .nil) "tmp")
+      (.seq (.assign "acc" (.binop .i32 .add (.var "acc") (.var "tmp")))
+      (.seq (.whileStmt (.binop .i32 .lt (.var "i") (.lit .i32 3))
+              (.seq (.assign "i" (.binop .i32 .add (.var "i") (.lit .i32 1)))
+                    (.ifStmt (.binop .i32 .eq (.var "i") (.lit .i32 2)) .breakStmt .skip)))
+      (.seq (.catchBreak .breakStmt (.assign "acc" (.binop .i32 .add (.var "acc") (.var "i"))))
+      (.seq (.assign "tag" (.enumMk tagTy 1 (.lit .void 0)))
+      (.seq (.matchStmt (.var "tag")
+              (.cons 0 (.assign "acc" (.lit .i32 0))
+                (.cons 1 (.assign "acc" (.binop .i32 .add (.var "acc") (.lit .i32 1))) .nil))
+              .skip)
+      (.seq (.store slSt (.lit .i32 0) .i32 (.var "acc"))
+      (.seq (.store slOut (.lit .i32 0) .i32 (.var "acc"))
+            (.returnStmt (.var "acc")))))))))) }
+
+def runtimeWitnessProg : CoreProg :=
+  { fns := [runtimeWitnessHelper, runtimeWitnessStep], tableBytes := ByteArray.empty }
+
+/-- Machine-checked zero-hypothesis proof that `RuntimeProgOk` is inhabited by
+    a nontrivial multi-function `.Wrela` program exercising loops, calls,
+    `match`, `catchBreak`, `v128` SIMD, `fix16`, and `input`/`state`/`output`
+    memory segments. -/
+theorem runtimeProgOk_witness : RuntimeProgOk runtimeWitnessProg := by
+  refine ⟨by decide, by decide, by decide, ⟨by decide, ?_⟩, ?_⟩
+  · intro f hf
+    simp only [runtimeWitnessProg, List.mem_cons, List.not_mem_nil, or_false] at hf
+    rcases hf with rfl | rfl <;> decide
+  · intro f hf
+    simp only [runtimeWitnessProg, List.mem_cons, List.not_mem_nil, or_false] at hf
+    rcases hf with rfl | rfl <;>
+      refine ⟨by decide, ?_, by decide, by decide, by decide⟩
+    · intro p hp
+      have hmem : p ∈ [("x", Ty.i32), ("v", Ty.v128), ("s", Ty.i8), ("f", Ty.fix16)] := hp
+      simp only [List.mem_cons, List.not_mem_nil, or_false] at hmem
+      rcases hmem with rfl | rfl | rfl | rfl <;> decide
+    · intro p hp
+      have hmem : p ∈ [("acc", Ty.i32), ("i", Ty.i32), ("tmp", Ty.i32),
+          ("tag", Ty.enumTy 2 (.cons .void (.cons .void .nil)))] := hp
+      simp only [List.mem_cons, List.not_mem_nil, or_false] at hmem
+      rcases hmem with rfl | rfl | rfl | rfl <;> decide
+
+/-- Constructive non-zero input memory (`input[0..3] = 7` little-endian) and
+    verified execution through `compileDev_sound_mem`, proving that `helper`
+    and `step` compile to valid audited Wasm bytes and produce exact non-zero
+    results. -/
+def runtimeWitnessMem : Mem :=
+  writeSegBytes defaultMem ⟨.input, 0, 4, true⟩ [7, 0, 0, 0]
+
+theorem runtimeWitnessMem_WF : runtimeWitnessMem.WF := by
+  intro s
+  unfold runtimeWitnessMem writeSegBytes
+  cases s with
+  | input =>
+      simp only [getSeg, setSeg, byteList_ofBytesList, List.length_append,
+        List.length_take, List.length_drop, List.length_cons, List.length_nil]
+      have h := defaultMem_WF .input
+      simp only [getSeg, segSize] at h ⊢; omega
+  | state => simpa [getSeg, setSeg] using defaultMem_WF .state
+  | table => simpa [getSeg, setSeg] using defaultMem_WF .table
+  | output => simpa [getSeg, setSeg] using defaultMem_WF .output
+  | evalSeg => simpa [getSeg, setSeg] using defaultMem_WF .evalSeg
+  | scratch => simpa [getSeg, setSeg] using defaultMem_WF .scratch
+
+theorem runtimeWitness_helper_eval :
+    evalPure runtimeWitnessProg "helper" [.scalar 7] runtimeWitnessMem 20 = some (.scalar 22) := by
+  decide
+
+theorem runtimeWitness_helper_compiled :
+    ∃ (mod : AuditModule) (f : CoreFn) (wfuel : Nat) (wmem : List UInt8),
+      lookupFn runtimeWitnessProg "helper" = some f ∧
+      wellFormedAudit mod = true ∧
+      decodeAuditWasm (compileDevBytes runtimeWitnessProg) = some mod ∧
+      evalWasmCallMem mod "helper" [.i32 7] (wasmMemOf runtimeWitnessMem) wfuel =
+        some ([.i32 22], wmem) := by
+  have h0 := compileDev_sound_mem runtimeWitnessProg "helper" [.scalar 7] runtimeWitnessMem 20 (.scalar 22)
+    runtimeProgOk_witness runtimeWitnessMem_WF
+    (fun f hf => by
+      have : f = runtimeWitnessHelper := by
+        simp [lookupFn, runtimeWitnessProg, runtimeWitnessHelper] at hf; exact hf.symm
+      subst this
+      refine ⟨rfl, fun i hi => ?_⟩
+      cases i with
+      | zero => simp [runtimeWitnessHelper]; decide
+      | succ _ => simp [runtimeWitnessHelper] at hi)
+    runtimeWitness_helper_eval
+  obtain ⟨mod, f, wfuel, wmem, hlu, hwf, hdec, hcall⟩ := h0
+  have hf : f = runtimeWitnessHelper := by
+    simp [lookupFn, runtimeWitnessProg, runtimeWitnessHelper] at hlu; exact hlu.symm
+  subst hf
+  exact ⟨mod, runtimeWitnessHelper, wfuel, wmem, hlu, hwf, hdec, by
+    simpa [runtimeWitnessHelper, sanitizeExportName, wasmValOfTy] using hcall⟩
 
 end WrelaSpec

@@ -8,8 +8,14 @@
   global, export, code, data), minimal LEB128, locals
   encoded one group per local, fixed-width SLEB for
   constants (5 bytes for i32, 10 for i64) and blocktype
-  type indices. `passesBinaryAudit` is acceptance by
-  the audit decoder itself.
+  type indices. `passesBinaryAudit` is acceptance by the
+  determinism / opcode-subset audit decoder (`decodeAuditWasm`).
+  `wellFormedAudit` additionally enforces Wasmtime-compatible
+  structural validity: strict ASCII (valid UTF-8) unique export
+  names, `"memory"` reservation when `memPages > 0`, active data
+  segments requiring memory 0 and staying within `memPages * 65536`,
+  valid local/func/global/memory instruction indices, label-depth
+  validity, and section-length bounds.
 -/
 import WrelaSpec.WasmAudit
 
@@ -646,15 +652,48 @@ def encodeWasm (m : AuditModule) : ByteArray :=
      (if m.dataSegs == [] then []
       else encSection 11 (encData m.dataSegs)))
 
-/-- The binary audit: acceptance by `decodeAuditWasm`. -/
+/-- Decidable duplicate-free check on a list of strings (used for export names). -/
+def listNoDup : List String → Bool
+  | [] => true
+  | x :: xs => !(xs.any (fun y => y == x)) && listNoDup xs
+
+theorem listNoDup_iff_nodup : ∀ xs : List String, listNoDup xs = true ↔ xs.Nodup
+  | [] => by simp [listNoDup]
+  | x :: xs => by
+      simp only [listNoDup, Bool.and_eq_true, Bool.not_eq_true', List.any_eq_false,
+        beq_iff_eq, List.nodup_cons, listNoDup_iff_nodup xs]
+      constructor
+      · intro ⟨h1, h2⟩; exact ⟨fun hm => h1 x hm rfl, h2⟩
+      · intro ⟨h1, h2⟩; exact ⟨fun y hy heq => h1 (heq ▸ hy), h2⟩
+
+/-- Instruction-level index and memory-existence validity check. -/
+def instrRefsOk (nFuncs nGlobals nLocals : Nat) (hasMem : Bool) : AuditInstr → Bool
+  | .call f => decide (f < nFuncs)
+  | .localGet i | .localSet i | .localTee i => decide (i < nLocals)
+  | .globalGet i => decide (i < nGlobals)
+  | .i32Load _ _ | .i64Load _ _ | .i32Load8u _ _ | .i32Load16u _ _
+  | .i64Load8u _ _ | .i64Load16u _ _ | .v128Load _ _
+  | .i32Store _ _ | .i32Store8 _ _ | .i32Store16 _ _
+  | .i64Store _ _ | .i64Store8 _ _ | .i64Store16 _ _ | .v128Store _ _ => hasMem
+  | _ => true
+
+/-- The determinism / opcode-subset binary audit: acceptance by `decodeAuditWasm`.
+    Note: `decodeAuditWasm` checks opcode-subset safety and structural section
+    order (skipping kind=2 memory exports and passive/custom sections); structural
+    validity (UTF-8 unique export names, `"memory"` reservation, data-segment
+    bounds, local/func/global/memory indices, label depth) is enforced by
+    `wellFormedAudit`, and dynamic stack/type safety for compiled `.Wrela`
+    modules is established by `compileDev_sound*`. -/
 def passesBinaryAudit (bs : ByteArray) : Bool :=
   (decodeAuditWasm bs).isSome
 
-/-- Well-formedness for the encode/decode round trip:
-    reference validity, size caps compatible with the
-    decoder's bounds, per-instruction encodability,
-    label-depth validity of bodies, and encoded section
-    sizes below `2^32` (the u32 length fields). -/
+/-- Well-formedness for the encode/decode round trip and Wasm structural
+    validity: reference validity, decoder size caps, strict ASCII (valid UTF-8)
+    unique export names with `"memory"` reserved when `memPages > 0`, active
+    data segments requiring memory 0 and staying within `memPages * 65536`,
+    valid local/func/global/memory instruction references, per-instruction
+    encodability, label-depth validity of bodies, and encoded section sizes
+    below `2^32`. -/
 def wellFormedAudit (m : AuditModule) : Bool :=
   m.types.length ≤ 100000 &&
   m.types.all (fun t => t.1.length ≤ 100000 && t.2.length ≤ 100000) &&
@@ -669,10 +708,22 @@ def wellFormedAudit (m : AuditModule) : Bool :=
   m.exports.length + 1 < 2^32 &&
   m.dataSegs.length < 2^32 &&
   m.exports.all (fun e => e.2 < m.funcTypeIdx.length) &&
-  m.exports.all (fun e => e.1.toList.all (fun c => c.toNat < 256)) &&
+  m.exports.all (fun e => e.1.toList.all (fun c => c.toNat < 128)) &&
+  listNoDup (m.exports.map Prod.fst) &&
+  (m.memPages == 0 || m.exports.all (fun e => !(e.1 == "memory"))) &&
   m.funcBodies.all (fun body => body.all (instrOk m.types)) &&
   m.funcBodies.all bodyLabelOk &&
-  m.dataSegs.all (fun s => s.1 < 2^32 && s.2.length ≤ 1000000) &&
+  (List.range m.funcBodies.length).all (fun i =>
+    match m.funcTypeIdx[i]?, m.funcLocals[i]?, m.funcBodies[i]? with
+    | some ti, some ls, some body =>
+        match m.types[ti]? with
+        | some (ps, _) =>
+            body.all (instrRefsOk m.funcBodies.length m.globals.length
+              (ps.length + ls.length) (decide (m.memPages > 0)))
+        | none => false
+    | _, _, _ => false) &&
+  (decide (m.memPages > 0) || m.dataSegs.isEmpty) &&
+  m.dataSegs.all (fun s => s.1 < 2^32 && s.2.length ≤ 1000000 && s.1 + s.2.length ≤ m.memPages * 65536) &&
   (encTypes m.types).length < 2^32 &&
   (encFuncs m.funcTypeIdx).length < 2^32 &&
   (encGlobals m.globals).length < 2^32 &&
@@ -2244,8 +2295,13 @@ theorem decode_encode_audit (m : AuditModule) (h : wellFormedAudit m = true) :
       simp only [wellFormedAudit, Bool.and_eq_true, List.all_eq_true,
         decide_eq_true_eq, beq_iff_eq, and_assoc] at h
       obtain ⟨ht1, ht2, hlen1, hlen2, hidx, hlocs, hbodies1, hbodies2, hpages,
-        hgloblen, hexplen, hdatalen, hexpidx, hexpchars, hinstrk, hlabelok,
-        hdatabounds, hencT, hencF, hencG, hencE, hencC, hencD⟩ := h
+        hgloblen, hexplen, hdatalen, hexpidx, hexpchars128, _hexpnodup, _hexpmem,
+        hinstrk, hlabelok, _hrefsok, _hdatanem, hdatabounds,
+        hencT, hencF, hencG, hencE, hencC, hencD⟩ := h
+      have hexpchars : ∀ x ∈ exports, ∀ c ∈ x.1.toList, c.toNat < 256 := fun x hx c hc =>
+        Nat.lt_trans (hexpchars128 x hx c hc) (by decide)
+      have hdatabounds : ∀ s ∈ dataSegs, s.1 < 2 ^ 32 ∧ s.2.length ≤ 1000000 := fun s hs =>
+        ⟨(hdatabounds s hs).1, (hdatabounds s hs).2.1⟩
       have hTypes32 : types.length < 4294967296 := by omega
       have hFunc32 : funcTypeIdx.length < 4294967296 := by omega
       have hBodies32 : funcBodies.length < 4294967296 := by omega
@@ -2998,5 +3054,38 @@ theorem decode_encode_audit (m : AuditModule) (h : wellFormedAudit m = true) :
             have h2 : b < funcTypeIdx.length := hexpidx (a, b) hab
             omega⟩
         exact ⟨hdec, by rw [passesBinaryAudit, hdec]; rfl⟩
+
+theorem wellFormedAudit_initialMem_some (m : AuditModule) (h : wellFormedAudit m = true) :
+    ∃ mem, initialMem m = some mem ∧ mem.length = m.memPages * 65536 := by
+  have hbounds : ∀ s ∈ m.dataSegs, s.1 + s.2.length ≤ m.memPages * 65536 := by
+    simp only [wellFormedAudit, Bool.and_eq_true, List.all_eq_true,
+      decide_eq_true_eq, beq_iff_eq, and_assoc] at h
+    intro s hs
+    exact (h.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 s hs).2.2
+  have hfold : ∀ (segs : List (Nat × List UInt8)) (mem0 : List UInt8),
+      mem0.length = m.memPages * 65536 →
+      (∀ s ∈ segs, s.1 + s.2.length ≤ m.memPages * 65536) →
+      ∃ mem, segs.foldl (fun acc seg =>
+        match acc with
+        | none => none
+        | some mem =>
+            if seg.1 + seg.2.length ≤ mem.length then
+              some (WVal.writeLE mem seg.1 seg.2.length (WVal.readLE seg.2 0 seg.2.length))
+            else none) (some mem0) = some mem ∧ mem.length = m.memPages * 65536 := by
+    intro segs
+    induction segs with
+    | nil => intro mem0 hlen _; exact ⟨mem0, rfl, hlen⟩
+    | cons s rest ih =>
+        intro mem0 hlen hbs
+        have hs := hbs s List.mem_cons_self
+        have hle : s.1 + s.2.length ≤ mem0.length := by omega
+        simp only [List.foldl_cons, hle, ↓reduceIte]
+        apply ih
+        · unfold WVal.writeLE
+          simp only [List.length_append, List.length_take, List.length_drop, List.length_map,
+            List.length_range]
+          omega
+        · intro x hx; exact hbs x (List.mem_cons_of_mem _ hx)
+  exact hfold m.dataSegs (List.replicate (m.memPages * 65536) 0) (by simp) hbounds
 
 end WrelaSpec

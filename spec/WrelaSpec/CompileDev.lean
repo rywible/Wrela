@@ -9,7 +9,7 @@
     `mul` (including 32×32-split saturating `i64` multiply and fixed-point
     fractional shifts), exact software Euclidean `div`/`rem` (zero Wasm
     `div`/`rem` opcodes), bitwise, shifts, comparisons, and unary ops.
-  * All 22 `v128` SIMD128 `laneE` operations (`satAdd8/16`, `satSub8/16`,
+  * All 23 `v128` SIMD128 `laneE` operations (`satAdd8/16`, `satSub8/16`,
     `satUAdd8/16`, `satUSub8/16`, `swizzle`, `dotI16`, `popcnt8`,
     `splat8/16`, `shl8/16`, `shr8/16`, `shrS8/16`, `extract8/16`,
     `insert8/16`) and `v128` bitwise ops.
@@ -50,14 +50,18 @@ def nameIndex : List String → String → Nat
   | n :: ns, x => if n == x then 0 else nameIndex ns x + 1
 
 def sanitizeExportName (s : String) : String :=
-  String.ofList (s.toList.filter (fun c => c.toNat < 256))
+  String.ofList (s.toList.filter (fun c => c.toNat < 128))
 
-theorem sanitizeExportName_latin1 (s : String) :
-    ∀ c ∈ (sanitizeExportName s).toList, c.toNat < 256 := by
+theorem sanitizeExportName_ascii_lt128 (s : String) :
+    ∀ c ∈ (sanitizeExportName s).toList, c.toNat < 128 := by
   intro c hc
   unfold sanitizeExportName at hc
   rw [String.toList_ofList] at hc
   exact of_decide_eq_true (List.mem_filter.mp hc).2
+
+theorem sanitizeExportName_latin1 (s : String) :
+    ∀ c ∈ (sanitizeExportName s).toList, c.toNat < 256 := fun c hc =>
+  Nat.lt_trans (sanitizeExportName_ascii_lt128 s c hc) (by decide)
 
 theorem sanitizeExportName_length_le (s : String) :
     (sanitizeExportName s).toList.length ≤ s.toList.length := by
@@ -66,10 +70,10 @@ theorem sanitizeExportName_length_le (s : String) :
   exact List.length_filter_le _ _
 
 theorem sanitizeExportName_ascii (s : String)
-    (h : ∀ c ∈ s.toList, c.toNat < 256) :
+    (h : ∀ c ∈ s.toList, c.toNat < 128) :
     sanitizeExportName s = s := by
   unfold sanitizeExportName
-  have hf : s.toList.filter (fun c => c.toNat < 256) = s.toList := by
+  have hf : s.toList.filter (fun c => c.toNat < 128) = s.toList := by
     apply List.filter_eq_self.mpr
     intro c hc
     exact decide_eq_true (h c hc)
@@ -1966,12 +1970,354 @@ theorem zip_map_map_aux {α β γ : Type} (f : α → β) (g : α → γ) :
   | [] => rfl
   | x :: xs => by simp [zip_map_map_aux f g xs]
 
-/-- `compileDev` is total and wire-format certified: every bounded
-    `CoreProg` (`progSize prog ≤ 1000`) compiles unconditionally to a
-    `wellFormedAudit` module that round-trips identically through
-    `decodeAuditWasm (encodeWasm (compileDev prog))` and passes
+theorem nameIndex_le : ∀ (xs : List String) (x : String), nameIndex xs x ≤ xs.length
+  | [], _ => Nat.le_refl _
+  | y :: ys, x => by
+      simp only [nameIndex, List.length_cons]
+      split
+      · omega
+      · have := nameIndex_le ys x; omega
+
+theorem fnIdxOf_mem : ∀ {tab : List (String × Nat)} {nm : String} {i : Nat},
+    fnIdxOf tab nm = some i → (nm, i) ∈ tab
+  | [], _, _, h => by cases h
+  | (n, k) :: rest, nm, i, h => by
+      simp only [fnIdxOf] at h
+      split at h
+      · rename_i heq
+        have hn := beq_iff_eq.mp heq
+        injection h with hi; subst hn hi
+        exact List.mem_cons_self
+      · exact List.mem_cons_of_mem _ (fnIdxOf_mem h)
+
+/-- Export-name well-formedness required for Wasmtime / WebAssembly 1.0 module
+    validity: sanitized function export names are pairwise distinct and do not
+    collide with the reserved `"memory"` export emitted when `memPages > 0`. -/
+def ExportNamesOk (prog : CoreProg) : Prop :=
+  (prog.fns.map (fun f => sanitizeExportName f.name)).Nodup ∧
+  ∀ f ∈ prog.fns, sanitizeExportName f.name ≠ "memory"
+
+private theorem refsOk_append {nf ng nl : Nat} {hm : Bool} {xs ys : List AuditInstr}
+    (hx : ∀ i ∈ xs, instrRefsOk nf ng nl hm i = true)
+    (hy : ∀ i ∈ ys, instrRefsOk nf ng nl hm i = true) :
+    ∀ i ∈ xs ++ ys, instrRefsOk nf ng nl hm i = true := by
+  intro i hi
+  rcases List.mem_append.mp hi with h | h
+  · exact hx i h
+  · exact hy i h
+
+private theorem refsOk_flatMap {α : Type} {nf ng nl : Nat} {hm : Bool}
+    {xs : List α} {f : α → List AuditInstr}
+    (hf : ∀ x ∈ xs, ∀ i ∈ f x, instrRefsOk nf ng nl hm i = true) :
+    ∀ i ∈ xs.flatMap f, instrRefsOk nf ng nl hm i = true := by
+  intro i hi
+  obtain ⟨x, hx, hix⟩ := List.mem_flatMap.mp hi
+  exact hf x hx i hix
+
+private theorem refsOk_scratch {nf ng base : Nat} (hb : base + 10 < 4294967296)
+    (k : Nat) (hk : k < 10) :
+    ((base + k) % 4294967296) < base + 10 := by
+  rw [Nat.mod_eq_of_lt (by omega)]; omega
+
+private theorem refsOk_clampI64 (nf ng base : Nat) (hb : base + 10 < 4294967296)
+    (t : Nat) (ht : t < base + 10) (lo hi : Int) :
+    ∀ i ∈ clampI64Instrs t lo hi, instrRefsOk nf ng (base + 10) true i = true := by
+  have hm : t % 4294967296 < base + 10 := by rw [Nat.mod_eq_of_lt (by omega)]; exact ht
+  exact List.all_eq_true.mp (by simp [clampI64Instrs, instrRefsOk, hm])
+
+private theorem refsOk_widen (nf ng nl : Nat) (ty : Ty) :
+    ∀ i ∈ widenToI64 ty, instrRefsOk nf ng nl true i = true :=
+  List.all_eq_true.mp (by cases ty <;> simp [widenToI64, Ty.isSigned, Ty.scalarWidth, instrRefsOk])
+
+private theorem refsOk_narrow (nf ng nl : Nat) (ty : Ty) :
+    ∀ i ∈ narrowFromI64 ty, instrRefsOk nf ng nl true i = true :=
+  List.all_eq_true.mp (by cases ty <;> simp [narrowFromI64, Ty.scalarWidth, instrRefsOk])
+
+private theorem refsOk_maskI32 (nf ng nl : Nat) (ty : Ty) :
+    ∀ i ∈ maskI32Instrs ty, instrRefsOk nf ng nl true i = true :=
+  List.all_eq_true.mp (by cases ty <;> simp [maskI32Instrs, Ty.scalarWidth, instrRefsOk])
+
+private theorem refsOk_idxToI32 (nf ng nl : Nat) (ty : Option Ty) :
+    ∀ i ∈ idxToI32 ty, instrRefsOk nf ng nl true i = true :=
+  List.all_eq_true.mp (by cases ty with | none => rfl | some t => cases t <;> simp [idxToI32, instrRefsOk])
+
+private theorem refsOk_condToI32 (nf ng base : Nat) (hb : base + 10 < 4294967296) (ty : Option Ty) :
+    ∀ i ∈ condToI32Code base ty, instrRefsOk nf ng (base + 10) true i = true := by
+  have h4 := refsOk_scratch (nf := nf) (ng := ng) hb 4 (by decide)
+  exact List.all_eq_true.mp (by cases ty with | none => rfl | some t => cases t <;> simp [condToI32Code, instrRefsOk, h4])
+
+private theorem refsOk_load (nf ng nl : Nat) (ty : Ty) (segOff : Nat) :
+    ∀ i ∈ loadInstrFor ty segOff, instrRefsOk nf ng nl true i = true :=
+  List.all_eq_true.mp (by cases ty <;> simp [loadInstrFor, instrRefsOk])
+
+private theorem refsOk_store (nf ng nl : Nat) (ty : Ty) (segOff : Nat) :
+    ∀ i ∈ storeInstrFor ty segOff, instrRefsOk nf ng nl true i = true :=
+  List.all_eq_true.mp (by cases ty <;> simp [storeInstrFor, instrRefsOk])
+
+private theorem refsOk_satMul64 (nf ng base : Nat) (hb : base + 10 < 4294967296) :
+    ∀ i ∈ compileSatMul64Instrs base, instrRefsOk nf ng (base + 10) true i = true := by
+  have h0 : base % 4294967296 < base + 10 := by simpa using refsOk_scratch (nf := nf) (ng := ng) hb 0 (by decide)
+  have h1 := refsOk_scratch (nf := nf) (ng := ng) hb 1 (by decide)
+  have h2 := refsOk_scratch (nf := nf) (ng := ng) hb 2 (by decide)
+  have h3 := refsOk_scratch (nf := nf) (ng := ng) hb 3 (by decide)
+  have h4 := refsOk_scratch (nf := nf) (ng := ng) hb 4 (by decide)
+  have h5 := refsOk_scratch (nf := nf) (ng := ng) hb 5 (by decide)
+  have h6 := refsOk_scratch (nf := nf) (ng := ng) hb 6 (by decide)
+  have h7 := refsOk_scratch (nf := nf) (ng := ng) hb 7 (by decide)
+  have h8 := refsOk_scratch (nf := nf) (ng := ng) hb 8 (by decide)
+  have h9 := refsOk_scratch (nf := nf) (ng := ng) hb 9 (by decide)
+  exact List.all_eq_true.mp (by simp [compileSatMul64Instrs, instrRefsOk, h0, h1, h2, h3, h4, h5, h6, h7, h8, h9])
+
+private theorem refsOk_divRem64 (nf ng base : Nat) (hb : base + 10 < 4294967296) (isRem : Bool) :
+    ∀ i ∈ compileDivRem64Instrs base isRem, instrRefsOk nf ng (base + 10) true i = true := by
+  have h0 : base % 4294967296 < base + 10 := by simpa using refsOk_scratch (nf := nf) (ng := ng) hb 0 (by decide)
+  have h1 := refsOk_scratch (nf := nf) (ng := ng) hb 1 (by decide)
+  have h2 := refsOk_scratch (nf := nf) (ng := ng) hb 2 (by decide)
+  have h3 := refsOk_scratch (nf := nf) (ng := ng) hb 3 (by decide)
+  have h5 := refsOk_scratch (nf := nf) (ng := ng) hb 5 (by decide)
+  have h6 := refsOk_scratch (nf := nf) (ng := ng) hb 6 (by decide)
+  have h7 := refsOk_scratch (nf := nf) (ng := ng) hb 7 (by decide)
+  have h8 := refsOk_scratch (nf := nf) (ng := ng) hb 8 (by decide)
+  have h9 := refsOk_scratch (nf := nf) (ng := ng) hb 9 (by decide)
+  exact List.all_eq_true.mp (by cases isRem <;> simp [compileDivRem64Instrs, instrRefsOk, h0, h1, h2, h3, h5, h6, h7, h8, h9])
+
+private theorem refsOk_binop (nf ng base : Nat) (hb : base + 10 < 4294967296)
+    (ty : Ty) (op : BinOp) (cA cB : List AuditInstr)
+    (hA : ∀ i ∈ cA, instrRefsOk nf ng (base + 10) true i = true)
+    (hB : ∀ i ∈ cB, instrRefsOk nf ng (base + 10) true i = true) :
+    ∀ i ∈ compileBinopCode base ty op cA cB, instrRefsOk nf ng (base + 10) true i = true := by
+  have h0 : base % 4294967296 < base + 10 := by simpa using refsOk_scratch (nf := nf) (ng := ng) hb 0 (by decide)
+  have h1 := refsOk_scratch (nf := nf) (ng := ng) hb 1 (by decide)
+  have h2 := refsOk_scratch (nf := nf) (ng := ng) hb 2 (by decide)
+  have h3 := refsOk_scratch (nf := nf) (ng := ng) hb 3 (by decide)
+  have h5 := refsOk_scratch (nf := nf) (ng := ng) hb 5 (by decide)
+  have hA' : cA.all (instrRefsOk nf ng (base + 10) true) = true := List.all_eq_true.mpr hA
+  have hB' : cB.all (instrRefsOk nf ng (base + 10) true) = true := List.all_eq_true.mpr hB
+  have hSM := List.all_eq_true.mpr (refsOk_satMul64 nf ng base hb)
+  have hDR0 := List.all_eq_true.mpr (refsOk_divRem64 nf ng base hb false)
+  have hDR1 := List.all_eq_true.mpr (refsOk_divRem64 nf ng base hb true)
+  have hW : ∀ t, (widenToI64 t).all (instrRefsOk nf ng (base + 10) true) = true :=
+    fun t => List.all_eq_true.mpr (refsOk_widen nf ng (base + 10) t)
+  have hN : ∀ t, (narrowFromI64 t).all (instrRefsOk nf ng (base + 10) true) = true :=
+    fun t => List.all_eq_true.mpr (refsOk_narrow nf ng (base + 10) t)
+  have hC : ∀ lo hi, (clampI64Instrs (base % 4294967296) lo hi).all (instrRefsOk nf ng (base + 10) true) = true :=
+    fun lo hi => List.all_eq_true.mpr (refsOk_clampI64 nf ng base hb _ h0 lo hi)
+  have hC0 : ∀ lo hi, (clampI64Instrs base lo hi).all (instrRefsOk nf ng (base + 10) true) = true :=
+    fun lo hi => List.all_eq_true.mpr (refsOk_clampI64 nf ng base hb base (by omega) lo hi)
+  have hM : ∀ t, (maskI32Instrs t).all (instrRefsOk nf ng (base + 10) true) = true :=
+    fun t => List.all_eq_true.mpr (refsOk_maskI32 nf ng (base + 10) t)
+  apply List.all_eq_true.mp
+  cases ty <;> cases op <;>
+    simp [compileBinopCode, Ty.isScalar, Ty.isSigned, Ty.scalarWidth, Ty.fracBits, tyToWTy,
+      instrRefsOk, hA', hB', hSM, hDR0, hDR1, hW, hN, hC, hC0, hM, h0, h1, h2, h3, h5]
+
+private theorem refsOk_unop (nf ng base : Nat) (hb : base + 10 < 4294967296)
+    (ty : Ty) (op : UnOp) (cA : List AuditInstr)
+    (hA : ∀ i ∈ cA, instrRefsOk nf ng (base + 10) true i = true) :
+    ∀ i ∈ compileUnopCode base ty op cA, instrRefsOk nf ng (base + 10) true i = true := by
+  have hA' : cA.all (instrRefsOk nf ng (base + 10) true) = true := List.all_eq_true.mpr hA
+  have hM : ∀ t, (maskI32Instrs t).all (instrRefsOk nf ng (base + 10) true) = true :=
+    fun t => List.all_eq_true.mpr (refsOk_maskI32 nf ng (base + 10) t)
+  cases op
+  · cases ty <;>
+      first
+      | (simp only [compileUnopCode, Ty.isScalar, Ty.scalarWidth];
+         try simp only [show (8 ≤ 32) = True by decide, show (16 ≤ 32) = True by decide,
+           show (32 ≤ 32) = True by decide, decide_true, Bool.and_true, ↓reduceIte];
+         exact refsOk_binop nf ng base hb _ .sub _ cA (List.all_eq_true.mp (by simp [instrRefsOk])) hA)
+      | exact List.all_eq_true.mp (by simp [compileUnopCode, Ty.isScalar, instrRefsOk])
+  · exact List.all_eq_true.mp (by cases ty <;> simp [compileUnopCode, Ty.isScalar, Ty.scalarWidth, instrRefsOk, hA'])
+  · exact List.all_eq_true.mp (by cases ty <;> simp [compileUnopCode, Ty.isScalar, Ty.scalarWidth, instrRefsOk, hA', hM])
+
+private theorem refsOk_lane (nf ng base : Nat) (hb : base + 10 < 4294967296)
+    (op : LaneOp) (cA cB : List AuditInstr) (tyA tyB : Option Ty)
+    (hA : ∀ i ∈ cA, instrRefsOk nf ng (base + 10) true i = true)
+    (hB : ∀ i ∈ cB, instrRefsOk nf ng (base + 10) true i = true) :
+    ∀ i ∈ compileLaneCode base op cA cB tyA tyB, instrRefsOk nf ng (base + 10) true i = true := by
+  have h1 := refsOk_scratch (nf := nf) (ng := ng) hb 1 (by decide)
+  have h4 := refsOk_scratch (nf := nf) (ng := ng) hb 4 (by decide)
+  have hA' : cA.all (instrRefsOk nf ng (base + 10) true) = true := List.all_eq_true.mpr hA
+  have hB' : cB.all (instrRefsOk nf ng (base + 10) true) = true := List.all_eq_true.mpr hB
+  have hI : ∀ t, (idxToI32 t).all (instrRefsOk nf ng (base + 10) true) = true :=
+    fun t => List.all_eq_true.mpr (refsOk_idxToI32 nf ng (base + 10) t)
+  apply List.all_eq_true.mp
+  cases op <;>
+    (simp only [compileLaneCode]; try split) <;>
+    simp [instrRefsOk, hA', hB', hI, h1, h4, List.all_eq_true]
+
+mutual
+theorem compileCoreExpr_refsOk (nf ng : Nat) (scope : Scope) (hb : scope.length + 10 < 4294967296) :
+    ∀ (e : CoreExpr), ∀ i ∈ compileCoreExpr scope scope.length e,
+      instrRefsOk nf ng (scope.length + 10) true i = true
+  | .lit ty v =>
+      List.all_eq_true.mp (by unfold compileCoreExpr; cases tyToWTy ty <;> simp [instrRefsOk])
+  | .var name => by
+      have hle : nameIndex (scope.map Prod.fst) name ≤ scope.length := by
+        simpa using nameIndex_le (scope.map Prod.fst) name
+      have hlt : nameIndex (scope.map Prod.fst) name % 4294967296 < scope.length + 10 := by
+        rw [Nat.mod_eq_of_lt (by omega)]; omega
+      exact List.all_eq_true.mp (by simp [compileCoreExpr, instrRefsOk, hlt])
+  | .sizeOfE _ | .alignOfE _ | .offsetOfE _ _ =>
+      List.all_eq_true.mp (by simp [compileCoreExpr, instrRefsOk])
+  | .loadE seg idx ty =>
+      refsOk_append (refsOk_append (compileCoreExpr_refsOk nf ng scope hb idx)
+        (refsOk_idxToI32 nf ng (scope.length + 10) _)) (refsOk_load nf ng (scope.length + 10) ty (segBase seg))
+  | .binop ty op a b =>
+      refsOk_binop nf ng scope.length hb ty op _ _
+        (compileCoreExpr_refsOk nf ng scope hb a) (compileCoreExpr_refsOk nf ng scope hb b)
+  | .unop ty op a =>
+      refsOk_unop nf ng scope.length hb ty op _ (compileCoreExpr_refsOk nf ng scope hb a)
+  | .laneE op a b =>
+      refsOk_lane nf ng scope.length hb op _ _ _ _
+        (compileCoreExpr_refsOk nf ng scope hb a) (compileCoreExpr_refsOk nf ng scope hb b)
+  | .castE ty a => by
+      have h0 : scope.length % 4294967296 < scope.length + 10 := by
+        simpa using refsOk_scratch (nf := nf) (ng := ng) hb 0 (by decide)
+      have h1 := refsOk_scratch (nf := nf) (ng := ng) hb 1 (by decide)
+      have hA' := List.all_eq_true.mpr (compileCoreExpr_refsOk nf ng scope hb a)
+      have hM := List.all_eq_true.mpr (refsOk_maskI32 nf ng (scope.length + 10) ty)
+      apply List.all_eq_true.mp
+      unfold compileCoreExpr; dsimp only
+      by_cases hv : (ty == .void) = true
+      · simp [hv, hA', instrRefsOk]
+      · simp only [hv, Bool.false_eq_true, ↓reduceIte]
+        cases typeOfExpr scope a with
+        | none => simp [hA', instrRefsOk]
+        | some st => cases st <;> cases tyToWTy ty <;> simp [hA', hM, instrRefsOk, h0, h1]
+  | .enumMk _ _ p =>
+      List.all_eq_true.mp (by
+        have hP := List.all_eq_true.mpr (compileCoreExpr_refsOk nf ng scope hb p)
+        simp [compileCoreExpr, hP, instrRefsOk])
+  | .structMk _ fs =>
+      List.all_eq_true.mp (by
+        have hF := List.all_eq_true.mpr (compileCoreDropList_refsOk nf ng scope hb fs)
+        simp [compileCoreExpr, hF, instrRefsOk])
+
+theorem compileCoreList_refsOk (nf ng : Nat) (scope : Scope) (hb : scope.length + 10 < 4294967296) :
+    ∀ (es : ExprList), ∀ i ∈ compileCoreList scope scope.length es,
+      instrRefsOk nf ng (scope.length + 10) true i = true
+  | .nil => fun _ hi => by cases hi
+  | .cons e rest =>
+      refsOk_append (compileCoreExpr_refsOk nf ng scope hb e) (compileCoreList_refsOk nf ng scope hb rest)
+
+theorem compileCoreDropList_refsOk (nf ng : Nat) (scope : Scope) (hb : scope.length + 10 < 4294967296) :
+    ∀ (es : ExprList), ∀ i ∈ compileCoreDropList scope scope.length es,
+      instrRefsOk nf ng (scope.length + 10) true i = true
+  | .nil => fun _ hi => by cases hi
+  | .cons e rest =>
+      refsOk_append
+        (refsOk_append (compileCoreExpr_refsOk nf ng scope hb e) (fun _ hi => by simp at hi; subst hi; rfl))
+        (compileCoreDropList_refsOk nf ng scope hb rest)
+end
+
+mutual
+theorem compileStmtCore_refsOk (nf ng : Nat) (fnTab : List (String × Nat))
+    (hfn : ∀ p ∈ fnTab, p.2 < nf) (hnf32 : nf < 4294967296)
+    (scope : Scope) (hb : scope.length + 10 < 4294967296) :
+    ∀ (bd : Option Nat) (s : CoreStmt), ∀ i ∈ compileStmtCore fnTab scope scope.length bd s,
+      instrRefsOk nf ng (scope.length + 10) true i = true
+  | _, .skip => fun _ hi => by simp [compileStmtCore] at hi
+  | _, .bakeLut _ _ => fun _ hi => by simp [compileStmtCore] at hi
+  | _, .assignComptime _ _ _ => List.all_eq_true.mp (by simp [compileStmtCore, instrRefsOk])
+  | _, .comptimeFor _ _ _ _ => List.all_eq_true.mp (by simp [compileStmtCore, instrRefsOk])
+  | bd, .seq a b => by
+      simpa [compileStmtCore] using refsOk_append
+        (compileStmtCore_refsOk nf ng fnTab hfn hnf32 scope hb bd a)
+        (compileStmtCore_refsOk nf ng fnTab hfn hnf32 scope hb bd b)
+  | _, .assign name e => by
+      have hE := List.all_eq_true.mpr (compileCoreExpr_refsOk nf ng scope hb e)
+      have hle : nameIndex (scope.map Prod.fst) name ≤ scope.length := by
+        simpa using nameIndex_le (scope.map Prod.fst) name
+      have hlt : nameIndex (scope.map Prod.fst) name % 4294967296 < scope.length + 10 := by
+        rw [Nat.mod_eq_of_lt (by omega)]; omega
+      exact List.all_eq_true.mp (by simp [compileStmtCore, hE, instrRefsOk, hlt])
+  | _, .store sl idx ty e => by
+      have hI := List.all_eq_true.mpr (compileCoreExpr_refsOk nf ng scope hb idx)
+      have hIdx := List.all_eq_true.mpr (refsOk_idxToI32 nf ng (scope.length + 10) (typeOfExpr scope idx))
+      have hE := List.all_eq_true.mpr (compileCoreExpr_refsOk nf ng scope hb e)
+      have hS := List.all_eq_true.mpr (refsOk_store nf ng (scope.length + 10) ty (segBase sl.seg))
+      apply List.all_eq_true.mp
+      unfold compileStmtCore; dsimp only
+      by_cases h0 : (sl.off == 0) = true <;> simp [h0, hI, hIdx, hE, hS, instrRefsOk]
+  | bd, .ifStmt cond t e => by
+      have hC := List.all_eq_true.mpr (compileCoreExpr_refsOk nf ng scope hb cond)
+      have hC2 := List.all_eq_true.mpr (refsOk_condToI32 nf ng scope.length hb (typeOfExpr scope cond))
+      have hT := List.all_eq_true.mpr (compileStmtCore_refsOk nf ng fnTab hfn hnf32 scope hb (bd.map (· + 1)) t)
+      have hE := List.all_eq_true.mpr (compileStmtCore_refsOk nf ng fnTab hfn hnf32 scope hb (bd.map (· + 1)) e)
+      exact List.all_eq_true.mp (by simp [compileStmtCore, hC, hC2, hT, hE, instrRefsOk])
+  | _, .whileStmt cond body => by
+      have hC := List.all_eq_true.mpr (compileCoreExpr_refsOk nf ng scope hb cond)
+      have hC2 := List.all_eq_true.mpr (refsOk_condToI32 nf ng scope.length hb (typeOfExpr scope cond))
+      have hB := List.all_eq_true.mpr (compileStmtCore_refsOk nf ng fnTab hfn hnf32 scope hb (some 1) body)
+      exact List.all_eq_true.mp (by simp [compileStmtCore, hC, hC2, hB, instrRefsOk])
+  | bd, .breakStmt =>
+      List.all_eq_true.mp (by cases bd <;> simp [compileStmtCore, instrRefsOk])
+  | bd, .matchStmt scrut arms defS => by
+      have h0 : scope.length % 4294967296 < scope.length + 10 := by
+        simpa using refsOk_scratch (nf := nf) (ng := ng) hb 0 (by decide)
+      have h1 := refsOk_scratch (nf := nf) (ng := ng) hb 1 (by decide)
+      have hS := List.all_eq_true.mpr (compileCoreExpr_refsOk nf ng scope hb scrut)
+      have hI := List.all_eq_true.mpr (refsOk_idxToI32 nf ng (scope.length + 10) (typeOfExpr scope scrut))
+      have hA64 := List.all_eq_true.mpr (compileArmsCore_refsOk nf ng fnTab hfn hnf32 scope hb bd true _ h0 arms defS)
+      have hA32 := List.all_eq_true.mpr (compileArmsCore_refsOk nf ng fnTab hfn hnf32 scope hb bd false _ h1 arms defS)
+      apply List.all_eq_true.mp
+      unfold compileStmtCore; dsimp only
+      cases ht : typeOfExpr scope scrut with
+      | none => rw [ht] at hI; simp [hS, hI, hA32, instrRefsOk, h1]
+      | some t =>
+          cases t with
+          | i64 => simp [hS, hA64, instrRefsOk, h0]
+          | _ => rw [ht] at hI; simp [hS, hI, hA32, instrRefsOk, h1]
+  | _, .callStmt fn args result => by
+      have hA := List.all_eq_true.mpr (compileCoreList_refsOk nf ng scope hb args)
+      have hle : nameIndex (scope.map Prod.fst) result ≤ scope.length := by
+        simpa using nameIndex_le (scope.map Prod.fst) result
+      have hlt : nameIndex (scope.map Prod.fst) result % 4294967296 < scope.length + 10 := by
+        rw [Nat.mod_eq_of_lt (by omega)]; omega
+      apply List.all_eq_true.mp
+      unfold compileStmtCore
+      cases hlu : fnIdxOf fnTab fn with
+      | none => simp [instrRefsOk]
+      | some idx =>
+          have hidx := hfn (fn, idx) (fnIdxOf_mem hlu)
+          have hmod : idx % 4294967296 < nf := by rw [Nat.mod_eq_of_lt (by omega)]; exact hidx
+          simp [hA, instrRefsOk, hmod, hlt]
+  | _, .returnStmt e => by
+      have hE := List.all_eq_true.mpr (compileCoreExpr_refsOk nf ng scope hb e)
+      exact List.all_eq_true.mp (by simp [compileStmtCore, hE, instrRefsOk])
+  | bd, .catchBreak body onBreak => by
+      have hB := List.all_eq_true.mpr (compileStmtCore_refsOk nf ng fnTab hfn hnf32 scope hb (some 0) body)
+      have hOB := List.all_eq_true.mpr (compileStmtCore_refsOk nf ng fnTab hfn hnf32 scope hb (bd.map (· + 1)) onBreak)
+      exact List.all_eq_true.mp (by simp [compileStmtCore, hB, hOB, instrRefsOk])
+termination_by _ s => stmtSize s
+decreasing_by all_goals (simp [stmtSize, armsSize]; try omega)
+
+theorem compileArmsCore_refsOk (nf ng : Nat) (fnTab : List (String × Nat))
+    (hfn : ∀ p ∈ fnTab, p.2 < nf) (hnf32 : nf < 4294967296)
+    (scope : Scope) (hb : scope.length + 10 < 4294967296) :
+    ∀ (bd : Option Nat) (is64 : Bool) (scrutLoc : Nat) (_ : scrutLoc < scope.length + 10)
+      (arms : ArmList) (defS : CoreStmt),
+      ∀ i ∈ compileArmsCore fnTab scope scope.length bd is64 scrutLoc arms defS,
+        instrRefsOk nf ng (scope.length + 10) true i = true
+  | bd, _, _, _, .nil, defS => by
+      simpa [compileArmsCore] using compileStmtCore_refsOk nf ng fnTab hfn hnf32 scope hb bd defS
+  | bd, is64, scrutLoc, hscr, .cons tag body rest, defS => by
+      have hB := List.all_eq_true.mpr (compileStmtCore_refsOk nf ng fnTab hfn hnf32 scope hb (bd.map (· + 1)) body)
+      have hR := List.all_eq_true.mpr (compileArmsCore_refsOk nf ng fnTab hfn hnf32 scope hb (bd.map (· + 1)) is64 scrutLoc hscr rest defS)
+      exact List.all_eq_true.mp (by cases is64 <;> simp [compileArmsCore, hB, hR, instrRefsOk, hscr])
+termination_by _ _ _ _ arms defS => armsSize arms + stmtSize defS
+decreasing_by all_goals (simp [stmtSize, armsSize]; try omega)
+end
+
+/-- `compileDev` is total and wire-format certified: every bounded `CoreProg`
+    (`progSize prog ≤ 1000`) with valid distinct non-`"memory"` sanitized export
+    names (`ExportNamesOk prog`) compiles unconditionally to a `wellFormedAudit`
+    module (strict ASCII/UTF-8 unique exports, `"memory"` reserved, in-bounds
+    data segment, valid local/func/global/memory instruction indices, balanced
+    labels) that round-trips identically through `decodeAuditWasm` and passes
     `passesBinaryAudit`. -/
-theorem compileDev_total (prog : CoreProg) (hsize : progSize prog ≤ 1000) :
+theorem compileDev_total (prog : CoreProg) (hsize : progSize prog ≤ 1000)
+    (hexp : ExportNamesOk prog) :
     wellFormedAudit (compileDev prog) = true ∧
     decodeAuditWasm (encodeWasm (compileDev prog)) = some (compileDev prog) ∧
     passesBinaryAudit (encodeWasm (compileDev prog)) = true := by
@@ -1983,12 +2329,20 @@ theorem compileDev_total (prog : CoreProg) (hsize : progSize prog ≤ 1000) :
         stmtSize2 f.body) prog.fns f hf
   have hfnslen : prog.fns.length ≤ progSize prog :=
     length_le_sum_pos _ (fun f => by omega) prog.fns
+  have hexpMap : ((List.range prog.fns.length).map
+      (fun i => (sanitizeExportName (prog.fns.getD i default).name, i))).map Prod.fst =
+      prog.fns.map (fun f => sanitizeExportName f.name) := by
+    apply List.ext_getElem (by simp)
+    intro i hi1 hi2
+    have hi : i < prog.fns.length := by simpa using hi2
+    simp only [List.getElem_map, List.getElem_range, List.getD_eq_getElem?_getD,
+      List.getElem?_eq_getElem hi, Option.getD_some]
   have hwf : wellFormedAudit (compileDev prog) = true := by
-    simp only [wellFormedAudit, Bool.and_eq_true, List.all_eq_true,
+    simp only [wellFormedAudit, Bool.and_eq_true, Bool.or_eq_true, List.all_eq_true,
       decide_eq_true_eq, beq_iff_eq, and_assoc]
     simp only [compileDev, List.length_map, List.length_range]
     refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_,
-      ?_, ?_, ?_, ?_, ?_, ?_⟩
+      ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
     · omega
     · intro t ht
       obtain ⟨f, hf, rfl⟩ := List.mem_map.mp ht
@@ -2023,7 +2377,15 @@ theorem compileDev_total (prog : CoreProg) (hsize : progSize prog ≤ 1000) :
       exact List.mem_range.mp hi
     · intro e he c hc
       obtain ⟨i, hi, rfl⟩ := List.mem_map.mp he
-      exact sanitizeExportName_latin1 _ c hc
+      exact sanitizeExportName_ascii_lt128 _ c hc
+    · rw [hexpMap, listNoDup_iff_nodup]; exact hexp.1
+    · right; intro e he
+      obtain ⟨i, hi, rfl⟩ := List.mem_map.mp he
+      have hilt : i < prog.fns.length := List.mem_range.mp hi
+      have hgd : prog.fns.getD i default = prog.fns[i] := by
+        rw [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem hilt]; rfl
+      rw [hgd]
+      simp [beq_eq_false_iff_ne, hexp.2 _ (List.getElem_mem hilt)]
     · intro body hb instr hinstr
       obtain ⟨f, hf, rfl⟩ := List.mem_map.mp hb
       have hsp := (compileStmtCore_props
@@ -2046,13 +2408,35 @@ theorem compileDev_total (prog : CoreProg) (hsize : progSize prog ≤ 1000) :
       simp only [compileFnBody]
       rw [hsp.1.2.2]
       cases tyToWTy f.retTy <;> rfl
+    · intro i hi
+      have hilt : i < prog.fns.length := List.mem_range.mp hi
+      have hf := List.getElem_mem hilt
+      have hbound := hterm (prog.fns[i]) hf
+      simp only [List.getElem?_range hilt, List.getElem?_map, List.getElem?_eq_getElem hilt,
+        Option.map_some, List.all_eq_true]
+      intro instr hinstr
+      have hlen_eq : (prog.fns[i].params.map (fun p => tyToWTy p.2)).length +
+          (prog.fns[i].locals.map (fun p => tyToWTy p.2) ++ scratchLocalTys).length =
+          (prog.fns[i].params ++ prog.fns[i].locals).length + 10 := by
+        simp [scratchLocalTys]; omega
+      rw [hlen_eq]
+      simp only [compileFnBody, List.mem_append, List.mem_singleton] at hinstr
+      rcases hinstr with hinstr | rfl
+      · exact compileStmtCore_refsOk prog.fns.length 0
+          ((List.range prog.fns.length).map (fun j => ((prog.fns.getD j default).name, j)))
+          (fun p hp => by obtain ⟨j, hj, rfl⟩ := List.mem_map.mp hp; exact List.mem_range.mp hj)
+          (by omega) (prog.fns[i].params ++ prog.fns[i].locals)
+          (by simp; omega) none prog.fns[i].body instr hinstr
+      · cases tyToWTy prog.fns[i].retTy <;> rfl
+    · left; decide
     · intro s hs
       by_cases h0 : prog.tableBytes.size == 0
       · simp [h0] at hs
       · simp only [h0, Bool.false_eq_true, ↓reduceIte, List.mem_singleton] at hs
         subst hs
-        refine ⟨by simp [segBase], ?_⟩
-        rw [paddedTable_length]; decide
+        refine ⟨by simp [segBase], ?_, ?_⟩
+        · rw [paddedTable_length]; decide
+        · rw [paddedTable_length]; simp [segBase]
     · have h1 := encTypes_length_le (compileDev prog).types
       have h2 : ((compileDev prog).types.map
           (fun t => 12 + t.1.length + t.2.length)).sum ≤ 14 * progSize prog := by
