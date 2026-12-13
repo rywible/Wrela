@@ -1,0 +1,157 @@
+// cartridges/bench/phase8_algebra_bench.Wrela
+// Phase 8 Frontier Benchmark:
+// 1. Granlund-Montgomery magic division elimination (`magic_div_const`) on RNS
+//    moduli (251, 253, 255) + scaling divisors (7, 10) over proved masked ranges
+// 2. Demanded-bits cascaded mask folding (`and_mask_fold`)
+// 3. Boyar-Peralta minimized F2 Hamming [8,4,4] linear SLP (shared-XOR circuit)
+// 4. Carry-free RNS (251, 253, 255) accumulation + exact Garner CRT decode
+//    (M = 251 * 253 * 255 = 16,193,265, inv12 = 126, inv12_3 = 32)
+// 5. @reversible 2-adic Rivest permutation polynomial mix + exact Hensel inverse
+
+// Boyar-Peralta minimized F2 Hamming [8,4,4] linear SLP (6 XORs via t0, t1).
+@pure fn bp_h84(n: i32) -> i32 {
+    let d: i32 = (n & 255) & 15;
+    let x0: i32 = d & 1;
+    let x1: i32 = (d >> 1) & 1;
+    let x2: i32 = (d >> 2) & 1;
+    let x3: i32 = (d >> 3) & 1;
+    let t0: i32 = x0 ^ x1;
+    let t1: i32 = x2 ^ x3;
+    return d | ((t0 ^ x2) << 4) | ((t0 ^ x3) << 5) | ((x0 ^ t1) << 6) | ((x1 ^ t1) << 7);
+}
+
+// 2-adic Rivest permutation polynomial mod 2^12: P(x) = (1 + 3x + 2x^2) mod 2^12.
+@pure fn riv_p12(x: i32) -> i32 {
+    let v: i32 = (x & 65535) & 4095;
+    return (1 + (3 * v) + (2 * (v * v))) & 4095;
+}
+
+// Exact Hensel-lifted inverse of P(x) = 1 + 3x + 2x^2 mod 2^12.
+@pure fn riv_inv(y: i32) -> i32 {
+    let t: i32 = (y & 65535) & 4095;
+    let x: i32 = (t ^ 1) & 1;
+    let k: i32 = 1;
+    let b: i32 = 2;
+    while (k < 12) {
+        if (((1 + (3 * x) + (2 * (x * x))) & b) != (t & b)) {
+            x = x | b;
+        }
+        b = b * 2;
+        k = k + 1;
+    }
+    return x & 4095;
+}
+
+// Exact Garner CRT reconstruction for coprime RNS basis (251, 253, 255), M = 16193265.
+@pure fn rns_crt(r0: i32, r1: i32, r2: i32) -> i32 {
+    let d1: i32 = (r1 - r0) + 253;
+    d1 = (d1 - (((d1 & 1023) / 253) * 253)) * 126;
+    let t1: i32 = d1 - (((d1 & 32767) / 253) * 253);
+    let x12: i32 = r0 + (251 * t1);
+    let s: i32 = ((x12 & 16383) - (((x12 & 16383) / 255) * 255)) + ((x12 >> 14) * 64);
+    let d2: i32 = (r2 - (s - (((s & 16383) / 255) * 255))) + 255;
+    d2 = (d2 - (((d2 & 1023) / 255) * 255)) * 32;
+    let t2: i32 = d2 - (((d2 & 16383) / 255) * 255);
+    return x12 + (63503 * t2);
+}
+
+// Hot kernel: 32-element RNS (251, 253, 255) + magic-div scaling + Boyar-Peralta
+// Hamming [8,4,4] SLP + Garner CRT decode + Rivest 2-adic mix.
+@step fn phase8_algebra_step() -> i32 {
+    let r0: i32 = 0;
+    let r1: i32 = 0;
+    let r2: i32 = 0;
+    let sa: i32 = 0;
+    let qa: i32 = 0;
+    let k: i32 = 0;
+    let x: i32 = 0;
+    let cw: i32 = 0;
+    while (k < 32) {
+        x = (input[k * 4] & 32767) & 16383;
+        r0 = r0 + (x - (((x & 16383) / 251) * 251));
+        r1 = r1 + (x - (((x & 16383) / 253) * 253));
+        r2 = r2 + (x - (((x & 16383) / 255) * 255));
+        qa = qa + ((x & 16383) / 7) + ((x & 16383) / 10);
+        cw = bp_h84(x);
+        sa = sa ^ (cw + k);
+        k = k + 1;
+    }
+    r0 = r0 - (((r0 & 16383) / 251) * 251);
+    r1 = r1 - (((r1 & 16383) / 253) * 253);
+    r2 = r2 - (((r2 & 16383) / 255) * 255);
+    let crt: i32 = rns_crt(r0, r1, r2);
+    let mix: i32 = riv_p12(crt ^ sa);
+    output[0] = crt;
+    output[4] = sa;
+    output[8] = qa;
+    output[12] = mix;
+    return crt ^ sa ^ qa ^ mix;
+}
+
+// Non-vacuous @reversible DST property test: directly calls `phase8_algebra_step()`,
+// verifies Garner CRT, Boyar-Peralta Hamming [8,4,4], magic-div scaling, Rivest
+// Hensel bijection, and advances @reversible state.
+@step @reversible fn test_phase8_algebra() -> i32 {
+    let s0: i32 = state[0];
+    let s1: i32 = state[4];
+    let kret: i32 = phase8_algebra_step();
+    let crt: i32 = output[0];
+    let sa: i32 = output[4];
+    let qa: i32 = output[8];
+    let mix: i32 = output[12];
+    let fail: i32 = 0;
+    let rs: i32 = 0;
+    let rh: i32 = 0;
+    let rq: i32 = 0;
+    let k: i32 = 0;
+    let x: i32 = 0;
+    let b0: i32 = 0;
+    let b1: i32 = 0;
+    let b2: i32 = 0;
+    let b3: i32 = 0;
+    while (k < 32) {
+        x = input[k * 4] & 16383;
+        rs = rs + x;
+        rq = rq + (x / 7) + (x / 10);
+        b0 = x & 1;
+        b1 = (x >> 1) & 1;
+        b2 = (x >> 2) & 1;
+        b3 = (x >> 3) & 1;
+        rh = rh ^ (((x & 15) | ((b0 ^ b1 ^ b2) << 4) | ((b0 ^ b1 ^ b3) << 5) | ((b0 ^ b2 ^ b3) << 6) | ((b1 ^ b2 ^ b3) << 7)) + k);
+        k = k + 1;
+    }
+    if ((crt != rs) || (sa != rh) || (qa != rq)) { fail = 1; }
+    let invm: i32 = riv_inv(mix);
+    if ((invm != ((crt ^ sa) & 4095)) || (kret != (crt ^ sa ^ qa ^ mix))) { fail = 2; }
+    let next0: i32 = s0 ^ (kret ^ (input[8] << 8));
+    let rn0: i32 = riv_p12(next0);
+    state[0] = next0;
+    state[4] = s1 ^ rn0 ^ crt;
+    output[0] = fail;
+    output[4] = crt;
+    output[8] = mix;
+    output[12] = invm;
+    return fail;
+}
+
+// Exact algebraic inverse of `test_phase8_algebra` (rewinds state 1 tick).
+@step @reversible fn test_phase8_algebra_inv() -> i32 {
+    let n0: i32 = state[0];
+    let n1: i32 = state[4];
+    let kret: i32 = phase8_algebra_step();
+    let crt: i32 = output[0];
+    let rn0: i32 = riv_p12(n0);
+    state[0] = n0 ^ (kret ^ (input[8] << 8));
+    state[4] = n1 ^ rn0 ^ crt;
+    output[0] = 0;
+    output[4] = crt;
+    output[8] = output[12];
+    output[12] = input[8];
+    return 0;
+}
+
+@eval fn eval_phase8_probe() -> i32 {
+    let s: i32 = state[0] ^ state[4];
+    eval[0] = s;
+    return s;
+}
