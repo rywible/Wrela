@@ -118,26 +118,26 @@ impl WeylSignPerm {
     }
 }
 
-/// Check `2*E8` lattice membership (uniform parity mod 2 and sum ≡ 0 mod 4).
+/// Check `2*E8` lattice membership (uniform parity mod 2 and sum ≡ 0 mod 4), using `i128` to avoid overflow.
 pub fn is_scaled_2e8(v: &[i32; 8]) -> bool {
     let p = v[0].rem_euclid(2);
     if v.iter().any(|&x| x.rem_euclid(2) != p) {
         return false;
     }
-    let sum: i32 = v.iter().sum();
+    let sum: i128 = v.iter().map(|&x| x as i128).sum();
     sum.rem_euclid(4) == 0
 }
 
-/// Exact `H4 ⊕ H4` scaled Hadamard reflection in `W(E8)`.
+/// Exact `(1/2)(H4 ⊕ H4)` block-Hadamard orthogonal involution in `W(E8)`.
 pub fn weyl_h4_reflect_8(v: &[i32; 8]) -> [i32; 8] {
     let mut out = [0i32; 8];
     for blk in 0..2 {
         let b = blk * 4;
-        let (x0, x1, x2, x3) = (v[b], v[b + 1], v[b + 2], v[b + 3]);
-        out[b] = (x0 + x1 + x2 + x3).div_euclid(2);
-        out[b + 1] = (x0 - x1 + x2 - x3).div_euclid(2);
-        out[b + 2] = (x0 + x1 - x2 - x3).div_euclid(2);
-        out[b + 3] = (x0 - x1 - x2 + x3).div_euclid(2);
+        let (x0, x1, x2, x3) = (v[b] as i64, v[b + 1] as i64, v[b + 2] as i64, v[b + 3] as i64);
+        out[b] = (x0 + x1 + x2 + x3).div_euclid(2) as i32;
+        out[b + 1] = (x0 - x1 + x2 - x3).div_euclid(2) as i32;
+        out[b + 2] = (x0 + x1 - x2 - x3).div_euclid(2) as i32;
+        out[b + 3] = (x0 - x1 - x2 + x3).div_euclid(2) as i32;
     }
     out
 }
@@ -342,6 +342,19 @@ impl TansTable {
         if self.freqs.iter().sum::<usize>() != l {
             return false;
         }
+        if self
+            .decode_tbl
+            .iter()
+            .zip(self.sym_spread.iter())
+            .any(|(e, &s)| e.sym != s)
+        {
+            return false;
+        }
+        for (s, &f) in self.freqs.iter().enumerate() {
+            if self.sym_spread.iter().filter(|&&x| x == s).count() != f {
+                return false;
+            }
+        }
         for e in &self.decode_tbl {
             if e.sym >= self.freqs.len()
                 || e.nb_bits > self.log_l
@@ -401,6 +414,48 @@ impl TansTable {
             stream.extend_from_slice(&c);
         }
         Some((st, stream))
+    }
+
+    /// Encode a symbol stream into a packed LSB-first byte stream (`(start_dec_state, bytes, total_bits)`)
+    /// matching the register-only Wasm bitreader `(input[4 + (bp >> 3)] >> (bp & 7)) & ((1 << nb) - 1)`.
+    pub fn encode_stream_lsb_bytes(
+        &self,
+        syms: &[usize],
+        init_state: usize,
+    ) -> Option<(usize, Vec<u8>, usize)> {
+        let l = self.size_l();
+        let mut st = init_state;
+        let mut chunks: Vec<(usize, u32)> = Vec::with_capacity(syms.len());
+        for &s in syms.iter().rev() {
+            if st < l || st >= 2 * l {
+                return None;
+            }
+            let mut found = None;
+            for (y, e) in self.decode_tbl.iter().enumerate() {
+                if e.sym == s && e.new_base <= st && st < e.new_base + (1usize << e.nb_bits) {
+                    found = Some((l + y, st - e.new_base, e.nb_bits));
+                    break;
+                }
+            }
+            let (st2, val, nb) = found?;
+            chunks.push((val, nb));
+            st = st2;
+        }
+        let mut total_bits = 0usize;
+        let mut bytes: Vec<u8> = Vec::new();
+        for (val, nb) in chunks.into_iter().rev() {
+            for k in 0..nb as usize {
+                let byte_idx = total_bits / 8;
+                if byte_idx >= bytes.len() {
+                    bytes.push(0);
+                }
+                if ((val >> k) & 1) == 1 {
+                    bytes[byte_idx] |= 1u8 << (total_bits % 8);
+                }
+                total_bits += 1;
+            }
+        }
+        Some((st, bytes, total_bits))
     }
 
     /// Decode `n` symbols matching `WrelaSpec.tansDecodeStream`.
@@ -499,15 +554,20 @@ mod tests {
             }
         }
         let folded = WeylQuotientCodebook::fold(&cws).expect("all codewords in 2*E8");
-        assert!(
-            folded.chambers.len() <= 8,
-            "expected <=8 fundamental chambers for 64 orbit points, got {}",
+        assert_eq!(
+            folded.chambers.len(),
+            4,
+            "expected exactly 4 fundamental chambers for the 4 seed orbits, got {}",
             folded.chambers.len()
         );
         for (i, cw) in cws.iter().enumerate() {
             assert_eq!(folded.unfold(i), *cw);
-            // H4⊕H4 reflection is an exact norm-preserving involution
+            // (1/2)(H4⊕H4) involution preserves 2*E8 membership, L2 norm, and is self-inverse
             let r = weyl_h4_reflect_8(cw);
+            assert!(is_scaled_2e8(&r), "H4x2 output {r:?} must remain in 2*E8");
+            let norm_cw: i64 = cw.iter().map(|&x| (x as i64) * (x as i64)).sum();
+            let norm_r: i64 = r.iter().map(|&x| (x as i64) * (x as i64)).sum();
+            assert_eq!(norm_r, norm_cw);
             assert_eq!(weyl_h4_reflect_8(&r), *cw);
         }
     }

@@ -135,6 +135,9 @@ import WrelaSpec
 #print axioms WrelaSpec.weylSignPerm_preserves_2E8
 #print axioms WrelaSpec.weylH4Block_involutive
 #print axioms WrelaSpec.weylH4Block_preserves_norm
+#print axioms WrelaSpec.weylH4x2_involutive
+#print axioms WrelaSpec.weylH4x2_preserves_2E8
+#print axioms WrelaSpec.weylUnfold_inv
 #print axioms WrelaSpec.checkWeylChamberCert_sound
 #print axioms WrelaSpec.lut4_matmul_exact
 #print axioms WrelaSpec.lut4_xor_sign_pushdown
@@ -144,4 +147,6 @@ import WrelaSpec
 #print axioms WrelaSpec.tans_encode_total_of_check
 #print axioms WrelaSpec.tans_stream_roundtrip
 #print axioms WrelaSpec.fused_tans_weyl_dot_sound
+#print axioms WrelaSpec.evalLane_dotI16_exact
+#print axioms WrelaSpec.fused_tans_weyl_dot_v128_sound
 #print axioms WrelaSpec.phase9_anti_vacuity_witnesses
