@@ -40,9 +40,9 @@ impl LandauerCostMetrics {
 fn ty_size_bits(ty: &str) -> u64 {
     match ty {
         "i8" | "u8" => 8,
-        "i16" | "u16" | "fix16" => 16,
-        "i32" | "u32" | "fix32" => 32,
-        "i64" | "u64" => 64,
+        "i16" | "u16" | "fix16" | "q15" | "q12" | "bam16" => 16,
+        "i32" => 32,
+        "i64" => 64,
         "v128" => 128,
         "void" => 0,
         _ => 64,
@@ -50,7 +50,7 @@ fn ty_size_bits(ty: &str) -> u64 {
 }
 
 fn is_scalar_ty(ty: &str) -> bool {
-    matches!(ty, "i8" | "u8" | "i16" | "u16" | "i32" | "u32" | "i64" | "u64" | "fix16" | "fix32")
+    crate::rvsdg::is_scalar_ty(ty) && ty != "v128"
 }
 
 /// Check whether variable `var` occurs free inside `expr`.
@@ -260,9 +260,31 @@ pub fn extract_sleep_combinators(
     out
 }
 
-/// Rank `(candidate_id, fuel, LandauerCostMetrics)` candidates by combined
-/// `(fuel + tape_weight * erased_bits)` Pareto objective (ascending).
-pub fn rank_candidates_pareto(
+/// Extract the true 2D Pareto-optimal frontier over `(fuel, erased_bits)`
+/// (returns all non-dominated candidates sorted ascending by fuel).
+pub fn pareto_frontier(
+    candidates: &[(usize, u64, LandauerCostMetrics)],
+) -> Vec<(usize, u64, u64)> {
+    let mut frontier = Vec::new();
+    for &(id_a, fuel_a, ref m_a) in candidates {
+        let bits_a = m_a.erased_bits;
+        let dominated = candidates.iter().any(|&(id_b, fuel_b, ref m_b)| {
+            let bits_b = m_b.erased_bits;
+            id_b != id_a
+                && fuel_b <= fuel_a
+                && bits_b <= bits_a
+                && (fuel_b < fuel_a || bits_b < bits_a)
+        });
+        if !dominated {
+            frontier.push((id_a, fuel_a, bits_a));
+        }
+    }
+    frontier.sort_by_key(|&(_, fuel, bits)| (fuel, bits));
+    frontier
+}
+
+/// Scalarized weighted-sum ranking over `(fuel + tape_weight * erased_bits)` (ascending).
+pub fn rank_by_weighted_score(
     candidates: &[(usize, u64, LandauerCostMetrics)],
     tape_weight: u64,
 ) -> Vec<(usize, u64)> {

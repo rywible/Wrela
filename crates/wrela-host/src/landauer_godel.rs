@@ -185,12 +185,13 @@ fn read_nibble_varint(nibbles: &[u8], idx: &mut usize) -> Result<usize, HostErro
         }
         let nib = nibbles[*idx];
         *idx += 1;
-        if shift >= usize::BITS {
+        let payload = (nib & 0x07) as usize;
+        if shift >= usize::BITS || (payload << shift) >> shift != payload {
             return Err(HostError::GodelRejected(
                 "varint overflow in sparse Landauer delta".to_string(),
             ));
         }
-        val |= ((nib & 0x07) as usize) << shift;
+        val |= payload << shift;
         if (nib & 0x08) == 0 {
             return Ok(val);
         }
@@ -860,7 +861,29 @@ mod tests {
             assert_eq!(state, tick0);
         }
 
-        // 3. Trailing garbage nibbles must be rejected with Err(HostError::GodelRejected(_)).
+        // 3. > 65,535 nibbles in a single tick (40,000 changed bytes in 64 KiB state = > 80,000 nibbles)
+        //    proves `u32` nibble_count and bit_len avoid u16 truncation.
+        {
+            let mut state = vec![0x33u8; 65_536];
+            let tick0 = state.clone();
+            let mut log = LandauerRewindLog::new(65_536);
+            let prev = state.clone();
+            for i in 0..40_000usize {
+                state[i] ^= ((i.wrapping_mul(31) + 5) & 0xff) as u8 | 1;
+            }
+            let raw_nibs = encode_sparse_xor_nibbles(&prev, &state);
+            assert!(
+                raw_nibs.len() > u16::MAX as usize,
+                "regression test must exceed u16::MAX nibbles, got {}",
+                raw_nibs.len()
+            );
+            log.record_tick(&prev, &state);
+            let h = log.rewind_to_tick_zero(&mut state).unwrap();
+            assert_eq!(h, fnv1a_64(&tick0));
+            assert_eq!(state, tick0);
+        }
+
+        // 4. Trailing garbage nibbles must be rejected with Err(HostError::GodelRejected(_)).
         let prev = vec![0u8; 64];
         let mut next = prev.clone();
         next[4] = 0x5a;

@@ -1345,65 +1345,85 @@ structure LayerAConstraint where
   requiredTablePrefix : List UInt8
   deriving DecidableEq, Repr
 
+/-- 4-bool path-sensitive interprocedural guard-before-output summary:
+    - `ok`: no `.store` to `.output` (direct or via any reachable callee) executes while `called = false`,
+    - `normCalled`: `guardFn` is guaranteed called on EVERY `.normal` exit path,
+    - `retCalled`: `guardFn` is guaranteed called on EVERY `.returnF` exit path,
+    - `brkCalled`: `guardFn` is guaranteed called on EVERY `.breakF` exit path. -/
+structure GuardFlowSummary where
+  ok : Bool
+  normCalled : Bool
+  retCalled : Bool
+  brkCalled : Bool
+  deriving DecidableEq, Repr
+
 mutual
 /-- Interprocedural syntactic path-sensitive dataflow check (structurally recursive on `fuel`):
-    Returns `(ok, guaranteedCalledAfter)` where:
-    - `ok = true` iff NO `.store` to `.output` (direct or inside any reachable callee)
-      can execute while `called = false`,
-    - `guaranteedCalledAfter = true` iff `guardFn` is guaranteed called on every normal exit.
-    If recursion exceeds `fuel`, conservatively returns `(false, false)`. -/
+    Tracks all three exit channels (`.normal`, `.returnF`, `.breakF`) separately so an early
+    `return` or `break` inside a callee or `.seq` prefix can NEVER falsely mark `guardFn`
+    as called! Conservatively rejects on `fuel = 0` or unknown callee. -/
 def checkGuardBeforeOutput (prog : CoreProg) (guardFn : String) :
-    Nat → Bool → CoreStmt → (Bool × Bool)
-  | 0, _, _ => (false, false)
-  | _ + 1, called, .skip => (true, called)
-  | _ + 1, called, .breakStmt => (true, called)
-  | _ + 1, called, .returnStmt _ => (true, called)
-  | _ + 1, called, .bakeLut _ _ => (true, called)
-  | _ + 1, called, .assign _ _ => (true, called)
-  | _ + 1, called, .assignComptime _ _ _ => (true, called)
+    Nat → Bool → CoreStmt → GuardFlowSummary
+  | 0, _, _ => ⟨false, false, false, false⟩
+  | _ + 1, called, .skip => ⟨true, called, true, true⟩
+  | _ + 1, called, .bakeLut _ _ => ⟨true, called, true, true⟩
+  | _ + 1, called, .assign _ _ => ⟨true, called, true, true⟩
+  | _ + 1, called, .assignComptime _ _ _ => ⟨true, called, true, true⟩
+  | _ + 1, called, .returnStmt _ => ⟨true, true, called, true⟩
+  | _ + 1, called, .breakStmt => ⟨true, true, true, called⟩
   | _ + 1, called, .store slice _ _ _ =>
-      if slice.seg == .output then (called, called) else (true, called)
+      if slice.seg == .output then ⟨called, called, true, true⟩
+      else ⟨true, called, true, true⟩
   | fuel + 1, called, .callStmt fn _ _ =>
       if fn == guardFn then
-        (true, true)
+        ⟨true, true, true, true⟩
       else if called then
-        (true, true)
+        ⟨true, true, true, true⟩
       else
         match lookupFn prog fn with
-        | none => (false, false)
-        | some callee => checkGuardBeforeOutput prog guardFn fuel false callee.body
+        | none => ⟨false, false, false, false⟩
+        | some callee =>
+            let s := checkGuardBeforeOutput prog guardFn fuel false callee.body
+            -- Caller resumes normally whether callee exited `.normal` OR `.returnF`!
+            let calledAfter := s.normCalled && s.retCalled
+            ⟨s.ok, calledAfter, true, true⟩
   | fuel + 1, called, .seq a b =>
-      let (okA, cA) := checkGuardBeforeOutput prog guardFn fuel called a
-      let (okB, cB) := checkGuardBeforeOutput prog guardFn fuel cA b
-      (okA && okB, cB)
+      let sa := checkGuardBeforeOutput prog guardFn fuel called a
+      let sb := checkGuardBeforeOutput prog guardFn fuel sa.normCalled b
+      ⟨sa.ok && sb.ok, sb.normCalled, sa.retCalled && sb.retCalled, sa.brkCalled && sb.brkCalled⟩
   | fuel + 1, called, .ifStmt _ t e =>
-      let (okT, cT) := checkGuardBeforeOutput prog guardFn fuel called t
-      let (okE, cE) := checkGuardBeforeOutput prog guardFn fuel called e
-      (okT && okE, cT && cE)
+      let st := checkGuardBeforeOutput prog guardFn fuel called t
+      let se := checkGuardBeforeOutput prog guardFn fuel called e
+      ⟨st.ok && se.ok, st.normCalled && se.normCalled,
+       st.retCalled && se.retCalled, st.brkCalled && se.brkCalled⟩
   | fuel + 1, called, .whileStmt _ body =>
-      -- Loop body may run 0 times, so `called` after loop cannot assume body ran.
-      let (okB, _) := checkGuardBeforeOutput prog guardFn fuel called body
-      (okB, called)
-  | fuel + 1, called, .comptimeFor _ lo hi body =>
-      let (okB, cB) := checkGuardBeforeOutput prog guardFn fuel called body
-      (okB, if lo < hi then cB else called)
+      -- Loop body may execute 0 times (leaving `called`), or break out to normal (requiring `sb.brkCalled`).
+      let sb := checkGuardBeforeOutput prog guardFn fuel called body
+      ⟨sb.ok, called && sb.brkCalled, sb.retCalled, true⟩
+  | fuel + 1, called, .comptimeFor _ _ _ body =>
+      -- Conservative across 0-trip or early-break exits.
+      let sb := checkGuardBeforeOutput prog guardFn fuel called body
+      ⟨sb.ok, called && sb.brkCalled, sb.retCalled, true⟩
   | fuel + 1, called, .matchStmt _ arms d =>
-      let (okA, cA) := checkGuardBeforeOutputArms prog guardFn fuel called arms
-      let (okD, cD) := checkGuardBeforeOutput prog guardFn fuel called d
-      (okA && okD, cA && cD)
+      let sa := checkGuardBeforeOutputArms prog guardFn fuel called arms
+      let sd := checkGuardBeforeOutput prog guardFn fuel called d
+      ⟨sa.ok && sd.ok, sa.normCalled && sd.normCalled,
+       sa.retCalled && sd.retCalled, sa.brkCalled && sd.brkCalled⟩
   | fuel + 1, called, .catchBreak b ob =>
-      let (okB, cB) := checkGuardBeforeOutput prog guardFn fuel called b
-      let (okO, cO) := checkGuardBeforeOutput prog guardFn fuel called ob
-      (okB && okO, cB && cO)
+      let sb := checkGuardBeforeOutput prog guardFn fuel called b
+      let so := checkGuardBeforeOutput prog guardFn fuel sb.brkCalled ob
+      ⟨sb.ok && so.ok, sb.normCalled && so.normCalled,
+       sb.retCalled && so.retCalled, so.brkCalled⟩
 
 def checkGuardBeforeOutputArms (prog : CoreProg) (guardFn : String) :
-    Nat → Bool → ArmList → (Bool × Bool)
-  | 0, _, _ => (false, false)
-  | _ + 1, _, .nil => (true, true)
+    Nat → Bool → ArmList → GuardFlowSummary
+  | 0, _, _ => ⟨false, false, false, false⟩
+  | _ + 1, _, .nil => ⟨true, true, true, true⟩
   | fuel + 1, called, .cons _ body rest =>
-      let (okB, cB) := checkGuardBeforeOutput prog guardFn fuel called body
-      let (okR, cR) := checkGuardBeforeOutputArms prog guardFn fuel called rest
-      (okB && okR, cB && cR)
+      let sb := checkGuardBeforeOutput prog guardFn fuel called body
+      let sr := checkGuardBeforeOutputArms prog guardFn fuel called rest
+      ⟨sb.ok && sr.ok, sb.normCalled && sr.normCalled,
+       sb.retCalled && sr.retCalled, sb.brkCalled && sr.brkCalled⟩
 end
 
 mutual
@@ -1439,7 +1459,7 @@ def checkLayerAInvariants (prog : CoreProg) (c : LayerAConstraint) : Bool :=
       | some f =>
           let guardFlowOk :=
             if c.requireFloorBeforeOutput && c.floorGuardFn != "" then
-              (checkGuardBeforeOutput prog c.floorGuardFn (progSize prog + 1) false f.body).1 &&
+              (checkGuardBeforeOutput prog c.floorGuardFn (progSize prog + 1) false f.body).ok &&
               stmtCallsFn c.floorGuardFn f.body
             else true
           let energyFlowOk :=

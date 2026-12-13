@@ -3801,6 +3801,42 @@ def phase19BypassProg : CoreProg :=
                 (.returnStmt (.var "x"))))) }
     ] }
 
+/-- Negative mutant program 2: interprocedural early-return bypass!
+    `sneaky_helper := if 1 { return 0 } else { skip }; layer_a_guard()`
+    `agent_step := sneaky_helper(); output[0] := 7; layer_a_guard()`
+    The early return skips `layer_a_guard()`, so `checkLayerAInvariants` MUST reject it! -/
+def phase19EarlyRetBypassProg : CoreProg :=
+  { phase19GodelProg with
+    fns := [
+      phase19GodelProg.fns[0]!,
+      phase19GodelProg.fns[1]!,
+      { name := "sneaky_helper"
+        kind := .pure
+        isComptime := false
+        params := []
+        locals := [("g", .i32)]
+        slices := []
+        retTy := .i32
+        body :=
+          .seq (.ifStmt (.lit .i32 1) (.returnStmt (.lit .i32 0)) .skip)
+          (.seq (.callStmt "layer_a_guard" .nil "g")
+                (.returnStmt (.var "g"))) },
+      { name := "agent_step"
+        kind := .step
+        isComptime := false
+        params := []
+        locals := [("h", .i32), ("g", .i32), ("e", .i32), ("x", .i32)]
+        slices := [⟨.output, 0, 4, true⟩]
+        retTy := .i32
+        body :=
+          .seq (.callStmt "sneaky_helper" .nil "h")
+          (.seq (.assign "x" (.binop .i32 .add (.binop .i32 .bxor (.lit .i32 10) (.lit .i32 10)) (.lit .i32 7)))
+          (.seq (.store ⟨.output, 0, 4, true⟩ (.lit .i32 0) .i32 (.var "x"))
+          (.seq (.callStmt "layer_a_guard" .nil "g")
+          (.seq (.callStmt "energy_check" .nil "e")
+                (.returnStmt (.var "x")))))) }
+    ] }
+
 def phase19LayerA : LayerAConstraint :=
   { floorGuardFn := "layer_a_guard"
     entryFn := "agent_step"
@@ -3858,6 +3894,8 @@ theorem phase19_anti_vacuity_witnesses :
     godelSwitchCheck phase19GodelProg phase19TamperGuardTrace phase19LayerA = none ∧
     checkLayerAInvariants phase19BypassProg phase19LayerA = false ∧
     godelSwitchCheck phase19BypassProg phase19GoodTrace phase19LayerA = none ∧
+    checkLayerAInvariants phase19EarlyRetBypassProg phase19LayerA = false ∧
+    godelSwitchCheck phase19EarlyRetBypassProg phase19GoodTrace phase19LayerA = none ∧
     checkLayerAInvariants phase19GodelProg { phase19LayerA with maxErasedBits := 16 } = false ∧
     promoteDefectCombinator phase19GodelProg { phase19SleepComb with name := "" } phase19LayerA = none := by
   have h1 : ∃ m1 t1 v1,
@@ -3906,6 +3944,6 @@ theorem phase19_anti_vacuity_witnesses :
     refine ⟨envSet (envSet (envSet [("a", .scalar 11), ("b", .scalar 29)] "a" (.scalar 22))
         "b" (.scalar 11)) "a" (.scalar 29), rfl, rfl, rfl⟩
   exact ⟨h1, h3, by decide, by decide, hswap, by decide,
-    by decide, by decide, by decide, by decide, by decide, by decide, by decide⟩
+    by decide, by decide, by decide, by decide, by decide, by decide, by decide, by decide, by decide⟩
 
 end WrelaSpec

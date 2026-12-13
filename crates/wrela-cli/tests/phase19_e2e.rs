@@ -20,7 +20,10 @@ use wrela_host::{
     INPUT_SIZE, STATE_SIZE,
 };
 use wrela_tune::{
-    landauer::{analyze_fn_landauer_cost, extract_sleep_combinators, rank_candidates_pareto},
+    landauer::{
+        analyze_fn_landauer_cost, extract_sleep_combinators, pareto_frontier,
+        rank_by_weighted_score,
+    },
     rvsdg::LeanRewriteStep,
     OracleClient,
 };
@@ -282,7 +285,7 @@ fn phase19_strict_prod_10k_dst_and_landauer_rvsdg_cost() {
     let host = WrelaHost::new(HostConfig::default()).unwrap();
     let mut probe_inp = [0u8; INPUT_SIZE];
     fill_seed_input(&mut probe_inp, 42, 0);
-    let mut ref_out: Option<(Option<wrela_host::ReturnVal>, u64)> = None;
+    let mut ref_out: Option<(Option<wrela_host::ReturnVal>, u64, Vec<u8>)> = None;
     for tgt in ["apple-m4", "rpi5", "generic-x86_64"] {
         let p = compile_via_oracle(
             &client,
@@ -301,11 +304,12 @@ fn phase19_strict_prod_10k_dst_and_landauer_rvsdg_cost() {
         inst.input_mut().copy_from_slice(&probe_inp);
         let r = inst.call_zero_args("test_phase19_dst", 2_000_000).unwrap();
         assert_eq!(r.return_val, Some(wrela_host::ReturnVal::I32(0)));
-        if let Some((prev_ret, prev_hash)) = ref_out {
+        if let Some((prev_ret, prev_hash, ref prev_output)) = ref_out {
             assert_eq!(r.return_val, prev_ret);
             assert_eq!(r.state_hash, prev_hash);
+            assert_eq!(inst.output(), prev_output.as_slice());
         } else {
-            ref_out = Some((r.return_val, r.state_hash));
+            ref_out = Some((r.return_val, r.state_hash, inst.output().to_vec()));
         }
         if tgt == "apple-m4" {
             prod_m4 = Some(p);
@@ -343,8 +347,21 @@ fn phase19_strict_prod_10k_dst_and_landauer_rvsdg_cost() {
     assert!(metrics.erased_bits > 0 && metrics.erased_bits <= 4096);
     let mut low_erasure = metrics.clone();
     low_erasure.erased_bits = metrics.erased_bits / 2;
-    let ranked = rank_candidates_pareto(&[(0, 10_000, metrics), (1, 10_000, low_erasure)], 10);
-    assert_eq!(ranked[0].0, 1, "lower Landauer erasure must win Pareto tie-break");
+    let mut high_erasure_fast = metrics.clone();
+    high_erasure_fast.erased_bits = metrics.erased_bits * 2;
+    let cands = [
+        (0, 10_000, metrics),
+        (1, 10_000, low_erasure),
+        (2, 8_000, high_erasure_fast),
+    ];
+    let frontier = pareto_frontier(&cands);
+    // Candidate 0 is strictly dominated by Candidate 1 (same fuel, half erased_bits);
+    // Candidates 1 and 2 are both non-dominated Pareto-optimal points!
+    assert_eq!(frontier.len(), 2);
+    assert_eq!(frontier[0].0, 2);
+    assert_eq!(frontier[1].0, 1);
+    let ranked = rank_by_weighted_score(&cands, 10);
+    assert_eq!(ranked[0].0, 1, "lower Landauer erasure must win weighted tie-break");
 
     // Verify DreamCoder sleep combinator mining over recurring verified traces
     let step = LeanRewriteStep::Tier2 {
