@@ -19,4 +19,5 @@ import WrelaSpec.CompileDevArith
 import WrelaSpec.CompileDev
 import WrelaSpec.CompileDevSteps
 import WrelaSpec.CompileDevSound
+import WrelaSpec.AntiVacuity
 import WrelaSpec.Cli

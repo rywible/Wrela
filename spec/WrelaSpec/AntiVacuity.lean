@@ -1,0 +1,2624 @@
+/-
+  WrelaSpec.AntiVacuity — Phase 2 anti-vacuity suite and raw-byte
+  end-to-end compilation theorems.
+
+  Seals every logical escape hatch in the certified baseline (`Dev`)
+  compiler before adding untrusted optimizations or Rust runtime code:
+  1. `compile_end_to_end`: end-to-end theorem directly over raw source
+     `ByteArray` inputs and raw linear-memory `ByteArray` outputs
+     (`state`, `output`, `stateHashBytes`) without custom equivalence
+     predicates.
+  2. `av_totality_and_wire_format`: zero-hypothesis totality + wire-format
+     witness from raw `.Wrela` source bytes to audited `.wasm` bytes.
+  3. `av_termination_and_determinism`: fuel-independent determinism +
+     finite-fuel non-trapping termination across source and Wasm semantics.
+  4. `av_inhabitation_all_features`: constructive zero-hypothesis
+     inhabitation witnesses for concrete `.Wrela` source snippets covering
+     `v128` saturation, `fix16` multiply, `@morton`, `@comptime`,
+     `@bake_lut4`, `match`, `while`, `scratch` isolation, plus
+     surface-syntax lock rejection of banned hints (`@unroll`, `@slice`,
+     `@bitslice`, `@incremental`, `@fuse_ticks`).
+  5. `av_discrimination_witnesses`: concrete witnesses proving distinct
+     inputs yield distinct raw output bytes and distinct `stateHash` values
+     in `CoreAST` evaluation (and in compiled Wasm via `compile_end_to_end`).
+  6. `av_noninterference_raw`: raw-`ByteArray` non-interference for
+     `table`/`input` immutability, `@pure`/`@observe`/`@evalFn` state
+     preservation, and `scratch` isolation.
+  7. `av_end_to_end_live_witness`: zero-hypothesis end-to-end witness
+     connecting raw `.Wrela` source bytes through `compile_end_to_end`
+     to non-zero compiled Wasm output, linear-memory bytes, and `stateHash`.
+-/
+import WrelaSpec.CompileDevSound
+import WrelaSpec.Gen
+import WrelaSpec.Theorems
+import WrelaSpec.Render
+
+namespace WrelaSpec
+
+/-! ## 1. Raw-byte end-to-end pipeline definitions & fast symbolic lemmas -/
+
+/-- Convert an ASCII string literal directly to raw UTF-8/ASCII bytes. -/
+def srcBytes (s : String) : ByteArray :=
+  ofBytesList (s.toList.map (fun c => UInt8.ofNat c.toNat))
+
+/-- End-to-end certified `Dev` compiler from raw `.Wrela` source `ByteArray`
+    to audited `.wasm` `ByteArray`:
+    `lex → parse → desugar → elaborateComptime → checkProg + size/export check → compileDevBytes`. -/
+def compileSourceToWasm (src : ByteArray) : Option ByteArray :=
+  (oraclePipeline src).bind (fun (prog, tableBytes) =>
+    let prog' := { prog with tableBytes := tableBytes }
+    if checkProg prog' &&
+        decide (progSize prog' ≤ 1000) &&
+        listNoDup (prog'.fns.map (fun f => sanitizeExportName f.name)) &&
+        prog'.fns.all (fun f => !(sanitizeExportName f.name == "memory")) then
+      some (compileDevBytes prog')
+    else none)
+
+/-- Build a well-formed `Mem` directly from raw `state` (1024 B),
+    `input` (1024 B), and `table` (arbitrary, padded/truncated to 4096 B)
+    byte arrays, with zeroed `output`, `evalSeg`, and `scratch`. -/
+def memOfRawBytes (stateBs inputBs tableBs : ByteArray) : Mem :=
+  { state := stateBs
+    input := inputBs
+    table := paddedTable tableBs
+    output := zeroBytes (segSize .output)
+    evalSeg := zeroBytes (segSize .evalSeg)
+    scratch := zeroBytes (segSize .scratch) }
+
+theorem memOfRawBytes_WF (stateBs inputBs tableBs : ByteArray)
+    (hs : (byteList stateBs).length = 1024)
+    (hi : (byteList inputBs).length = 1024) :
+    (memOfRawBytes stateBs inputBs tableBs).WF := by
+  intro s
+  cases s with
+  | state => simpa [memOfRawBytes, getSeg, segSize] using hs
+  | input => simpa [memOfRawBytes, getSeg, segSize] using hi
+  | table => simpa [memOfRawBytes, getSeg, segSize] using paddedTable_length tableBs
+  | output => simp [memOfRawBytes, getSeg, zeroBytes, byteList_ofBytesList]
+  | evalSeg => simp [memOfRawBytes, getSeg, zeroBytes, byteList_ofBytesList]
+  | scratch => simp [memOfRawBytes, getSeg, zeroBytes, byteList_ofBytesList]
+
+/-- Raw-byte extraction of the 1024-byte `state` segment from Wasm linear memory. -/
+def wasmStateBytes (wmem : List UInt8) : ByteArray :=
+  ofBytesList (wmem.take 1024)
+
+/-- Raw-byte extraction of the 1024-byte `input` segment from Wasm linear memory. -/
+def wasmInputBytes (wmem : List UInt8) : ByteArray :=
+  ofBytesList ((wmem.drop 1024).take 1024)
+
+/-- Raw-byte extraction of the 4096-byte `table` segment from Wasm linear memory. -/
+def wasmTableBytes (wmem : List UInt8) : ByteArray :=
+  ofBytesList ((wmem.drop 2048).take 4096)
+
+/-- Raw-byte extraction of the 1024-byte `output` segment from Wasm linear memory. -/
+def wasmOutputBytes (wmem : List UInt8) : ByteArray :=
+  ofBytesList ((wmem.drop 6144).take 1024)
+
+theorem wasmStateBytes_wasmMemOf (m : Mem) (hwf : m.WF) :
+    wasmStateBytes (wasmMemOf m) = m.state := by
+  unfold wasmStateBytes
+  rw [wasmMemOf_state m hwf]
+  exact ofBytesList_byteList m.state
+
+theorem wasmInputBytes_wasmMemOf (m : Mem) (hwf : m.WF) :
+    wasmInputBytes (wasmMemOf m) = m.input := by
+  have hst := hwf .state
+  have hin := hwf .input
+  simp only [getSeg, segSize] at hst hin
+  unfold wasmInputBytes wasmMemOf flatMem
+  have hassoc : byteList m.state ++ byteList m.input ++ byteList m.table ++
+      byteList m.output ++ byteList m.evalSeg ++ byteList m.scratch ++
+      List.replicate (65536 - 7680) 0 =
+      byteList m.state ++ (byteList m.input ++ (byteList m.table ++
+        byteList m.output ++ byteList m.evalSeg ++ byteList m.scratch ++
+        List.replicate (65536 - 7680) 0)) := by
+    simp only [List.append_assoc]
+  rw [hassoc, List.drop_append, hst, Nat.sub_self, List.drop_zero,
+    List.drop_eq_nil_of_le (Nat.le_of_eq hst), List.nil_append, List.take_left' hin]
+  exact ofBytesList_byteList m.input
+
+theorem wasmTableBytes_wasmMemOf (m : Mem) (hwf : m.WF) :
+    wasmTableBytes (wasmMemOf m) = m.table := by
+  have hst := hwf .state
+  have hin := hwf .input
+  have htb := hwf .table
+  simp only [getSeg, segSize] at hst hin htb
+  unfold wasmTableBytes wasmMemOf flatMem
+  have hpre : (byteList m.state ++ byteList m.input).length = 2048 := by
+    simp only [List.length_append, hst, hin]
+  have hassoc : byteList m.state ++ byteList m.input ++ byteList m.table ++
+      byteList m.output ++ byteList m.evalSeg ++ byteList m.scratch ++
+      List.replicate (65536 - 7680) 0 =
+      (byteList m.state ++ byteList m.input) ++ (byteList m.table ++
+        (byteList m.output ++ byteList m.evalSeg ++ byteList m.scratch ++
+          List.replicate (65536 - 7680) 0)) := by
+    simp only [List.append_assoc]
+  rw [hassoc, List.drop_append, hpre, Nat.sub_self, List.drop_zero,
+    List.drop_eq_nil_of_le (Nat.le_of_eq hpre), List.nil_append, List.take_left' htb]
+  exact ofBytesList_byteList m.table
+
+theorem wasmOutputBytes_wasmMemOf (m : Mem) (hwf : m.WF) :
+    wasmOutputBytes (wasmMemOf m) = m.output := by
+  have hst := hwf .state
+  have hin := hwf .input
+  have htb := hwf .table
+  have hout := hwf .output
+  simp only [getSeg, segSize] at hst hin htb hout
+  unfold wasmOutputBytes wasmMemOf flatMem
+  have hpre_len : (byteList m.state ++ byteList m.input ++ byteList m.table).length = 6144 := by
+    simp only [List.length_append, hst, hin, htb]
+  have hassoc : byteList m.state ++ byteList m.input ++ byteList m.table ++
+      byteList m.output ++ byteList m.evalSeg ++ byteList m.scratch ++
+      List.replicate (65536 - 7680) 0 =
+      (byteList m.state ++ byteList m.input ++ byteList m.table) ++
+      (byteList m.output ++ (byteList m.evalSeg ++ byteList m.scratch ++
+        List.replicate (65536 - 7680) 0)) := by
+    simp only [List.append_assoc]
+  rw [hassoc, List.drop_append, hpre_len, Nat.sub_self, List.drop_zero,
+    List.drop_eq_nil_of_le (Nat.le_of_eq hpre_len), List.nil_append, List.take_left' hout]
+  exact ofBytesList_byteList m.output
+
+/-- Single FNV-1a-64 round used in `stateHashBytes` (prime `1099511628211`,
+    invertible mod `2^64` with inverse `14886173955864302971`). -/
+private def fnvStep (h : BitVec 64) (b : UInt8) : BitVec 64 :=
+  BitVec.ofNat 64 (((h ^^^ BitVec.ofNat 64 b.toNat).toNat * 1099511628211) % 2 ^ 64)
+
+private theorem fnvStep_inj (b : UInt8) {h1 h2 : BitVec 64}
+    (h : fnvStep h1 b = fnvStep h2 b) : h1 = h2 := by
+  have htn := congrArg BitVec.toNat h
+  simp only [fnvStep, BitVec.toNat_ofNat, Nat.mod_mod] at htn
+  have hinv : (1099511628211 * 14886173955864302971) % 2 ^ 64 = 1 := by decide
+  have hmul : ∀ x : BitVec 64,
+      ((x.toNat * 1099511628211) % 2 ^ 64 * 14886173955864302971) % 2 ^ 64 = x.toNat := by
+    intro x
+    rw [Nat.mod_mul_mod, Nat.mul_assoc, Nat.mul_mod, hinv, Nat.mul_one, Nat.mod_mod,
+      Nat.mod_eq_of_lt x.isLt]
+  have hxor_nat : (h1 ^^^ BitVec.ofNat 64 b.toNat).toNat = (h2 ^^^ BitVec.ofNat 64 b.toNat).toNat := by
+    rw [← hmul (h1 ^^^ BitVec.ofNat 64 b.toNat), htn, hmul (h2 ^^^ BitVec.ofNat 64 b.toNat)]
+  have hxor : h1 ^^^ BitVec.ofNat 64 b.toNat = h2 ^^^ BitVec.ofNat 64 b.toNat :=
+    BitVec.eq_of_toNat_eq hxor_nat
+  have hcancel := congrArg (fun x => x ^^^ BitVec.ofNat 64 b.toNat) hxor
+  simpa [BitVec.xor_assoc] using hcancel
+
+private theorem fnvStep_foldl_inj : ∀ (bs : List UInt8) {h1 h2 : BitVec 64},
+    bs.foldl fnvStep h1 = bs.foldl fnvStep h2 → h1 = h2
+  | [], _, _, h => h
+  | b :: rest, _, _, h => fnvStep_inj b (fnvStep_foldl_inj rest h)
+
+/-- FNV-1a-64 hash discrimination: any two byte arrays differing in byte 0
+    and sharing the same tail have provably distinct `stateHashBytes`
+    (independent of tail length, zero kernel unrolling). -/
+theorem stateHashBytes_head_ne (a b : UInt8) (tail : List UInt8) (hne : a ≠ b) :
+    stateHashBytes (ofBytesList (a :: tail)) ≠ stateHashBytes (ofBytesList (b :: tail)) := by
+  intro heq
+  unfold stateHashBytes at heq
+  rw [byteList_ofBytesList, byteList_ofBytesList] at heq
+  have h1 : fnvStep (BitVec.ofNat 64 14695981039346656037) a =
+      fnvStep (BitVec.ofNat 64 14695981039346656037) b :=
+    fnvStep_foldl_inj tail heq
+  have htn := congrArg BitVec.toNat h1
+  simp only [fnvStep, BitVec.toNat_ofNat, Nat.mod_mod] at htn
+  have hinv : (1099511628211 * 14886173955864302971) % 2 ^ 64 = 1 := by decide
+  have hmul : ∀ x : BitVec 64,
+      ((x.toNat * 1099511628211) % 2 ^ 64 * 14886173955864302971) % 2 ^ 64 = x.toNat := by
+    intro x
+    rw [Nat.mod_mul_mod, Nat.mul_assoc, Nat.mul_mod, hinv, Nat.mul_one, Nat.mod_mod,
+      Nat.mod_eq_of_lt x.isLt]
+  have hxor : BitVec.ofNat 64 14695981039346656037 ^^^ BitVec.ofNat 64 a.toNat =
+      BitVec.ofNat 64 14695981039346656037 ^^^ BitVec.ofNat 64 b.toNat := by
+    apply BitVec.eq_of_toNat_eq
+    rw [← hmul _, htn, hmul _]
+  have hcancel := congrArg (fun x => BitVec.ofNat 64 14695981039346656037 ^^^ x) hxor
+  simp only [← BitVec.xor_assoc, BitVec.xor_self, BitVec.zero_xor] at hcancel
+  have hnat := congrArg BitVec.toNat hcancel
+  have ha2 : a.toNat < 2 ^ 64 := Nat.lt_trans a.toNat_lt (by decide)
+  have hb2 : b.toNat < 2 ^ 64 := Nat.lt_trans b.toNat_lt (by decide)
+  simp only [BitVec.toNat_ofNat, Nat.mod_eq_of_lt ha2, Nat.mod_eq_of_lt hb2] at hnat
+  exact hne (UInt8.eq_of_toBitVec_eq (BitVec.eq_of_toNat_eq hnat))
+
+private theorem ofBytesList_map_toNat_ofNat (bs : ByteArray) :
+    ofBytesList (((byteList bs).map UInt8.toNat).map UInt8.ofNat) = bs := by
+  rw [List.map_map]
+  have hid : (UInt8.ofNat ∘ UInt8.toNat) = id := by funext x; simp
+  rw [hid, List.map_id, ofBytesList_byteList]
+
+private theorem paddedTable_empty :
+    paddedTable (ofBytesList []) = zeroBytes 4096 := by
+  unfold paddedTable zeroBytes
+  simp only [byteList_ofBytesList, List.length_nil, segSize, Nat.zero_le, ↓reduceIte,
+    List.nil_append, Nat.sub_zero]
+
+/-- Fast symbolic parser helpers avoiding Peano reduction of `3 * len + 1000`. -/
+private theorem parse_of_sym (toks : List Token) (k : Nat) (hk : k ≤ 1000) (fns : List SurfFn)
+    (h : ∀ f : Nat, parseFnListF (f + k) toks = some (fns, [])) :
+    parse toks = some ⟨fns⟩ := by
+  unfold parse
+  rw [show 3 * toks.length + 1000 = (3 * toks.length + (1000 - k)) + k by omega, h]
+
+private theorem parse_none_of_sym (toks : List Token) (k : Nat) (hk : k ≤ 1000)
+    (h : ∀ f : Nat, parseFnListF (f + k) toks = none) :
+    parse toks = none := by
+  unfold parse
+  rw [show 3 * toks.length + 1000 = (3 * toks.length + (1000 - k)) + k by omega, h]
+
+-- Fast symbolic elaboration lemma for simple statements (no comptime/size/call).
+mutual
+def isSimpleExpr : CoreExpr → Bool
+  | .lit _ _ | .var _ => true
+  | .binop _ _ a b => isSimpleExpr a && isSimpleExpr b
+  | .unop _ _ a => isSimpleExpr a
+  | .loadE _ idx _ => isSimpleExpr idx
+  | .laneE _ a b => isSimpleExpr a && isSimpleExpr b
+  | .castE _ a => isSimpleExpr a
+  | .enumMk _ _ p => isSimpleExpr p
+  | .structMk _ fs => isSimpleExprList fs
+  | .sizeOfE _ | .alignOfE _ | .offsetOfE _ _ => false
+
+def isSimpleExprList : ExprList → Bool
+  | .nil => true
+  | .cons e rest => isSimpleExpr e && isSimpleExprList rest
+end
+
+mutual
+def isSimpleStmt : CoreStmt → Bool
+  | .skip | .breakStmt => true
+  | .seq a b => isSimpleStmt a && isSimpleStmt b
+  | .assign _ e => isSimpleExpr e
+  | .store _ idx _ e => isSimpleExpr idx && isSimpleExpr e
+  | .ifStmt c t e => isSimpleExpr c && isSimpleStmt t && isSimpleStmt e
+  | .whileStmt c b => isSimpleExpr c && isSimpleStmt b
+  | .matchStmt s arms d => isSimpleExpr s && isSimpleArms arms && isSimpleStmt d
+  | .catchBreak b ob => isSimpleStmt b && isSimpleStmt ob
+  | .returnStmt e => isSimpleExpr e
+  | .callStmt _ _ _ | .assignComptime _ _ _ | .comptimeFor _ _ _ _ | .bakeLut _ _ => false
+
+def isSimpleArms : ArmList → Bool
+  | .nil => true
+  | .cons _ b rest => isSimpleStmt b && isSimpleArms rest
+end
+
+mutual
+theorem rewriteExpr_of_simple : ∀ e : CoreExpr, isSimpleExpr e = true → rewriteExpr e = some e
+  | .lit _ _, _ => rfl
+  | .var _, _ => rfl
+  | .binop _ _ a b, h => by
+      simp only [isSimpleExpr, Bool.and_eq_true] at h
+      simp [rewriteExpr, rewriteExpr_of_simple a h.1, rewriteExpr_of_simple b h.2]
+  | .unop _ _ a, h => by simp [rewriteExpr, rewriteExpr_of_simple a h]
+  | .loadE _ idx _, h => by simp [rewriteExpr, rewriteExpr_of_simple idx h]
+  | .laneE _ a b, h => by
+      simp only [isSimpleExpr, Bool.and_eq_true] at h
+      simp [rewriteExpr, rewriteExpr_of_simple a h.1, rewriteExpr_of_simple b h.2]
+  | .castE _ a, h => by simp [rewriteExpr, rewriteExpr_of_simple a h]
+  | .enumMk _ _ p, h => by simp [rewriteExpr, rewriteExpr_of_simple p h]
+  | .structMk _ fs, h => by simp [rewriteExpr, rewriteExprList_of_simple fs h]
+  | .sizeOfE _, h | .alignOfE _, h | .offsetOfE _ _, h => by cases h
+
+theorem rewriteExprList_of_simple : ∀ es : ExprList, isSimpleExprList es = true → rewriteExprList es = some es
+  | .nil, _ => rfl
+  | .cons e rest, h => by
+      simp only [isSimpleExprList, Bool.and_eq_true] at h
+      simp [rewriteExprList, rewriteExpr_of_simple e h.1, rewriteExprList_of_simple rest h.2]
+end
+
+mutual
+theorem elaborateStmt_of_simple (prog : CoreProg) (depth budget : Nat) (tbl : List Nat) :
+    ∀ s : CoreStmt, isSimpleStmt s = true →
+      elaborateStmt prog depth budget tbl s = some (s, tbl, 0)
+  | .skip, _ => by simp [elaborateStmt]
+  | .breakStmt, _ => by simp [elaborateStmt]
+  | .seq a b, h => by
+      simp only [isSimpleStmt, Bool.and_eq_true] at h
+      simp [elaborateStmt, elaborateStmt_of_simple prog depth budget tbl a h.1,
+        elaborateStmt_of_simple prog depth budget tbl b h.2]
+  | .assign _ e, h => by simp [elaborateStmt, rewriteExpr_of_simple e h]
+  | .store _ idx _ e, h => by
+      simp only [isSimpleStmt, Bool.and_eq_true] at h
+      simp [elaborateStmt, rewriteExpr_of_simple idx h.1, rewriteExpr_of_simple e h.2]
+  | .ifStmt c t e, h => by
+      simp only [isSimpleStmt, Bool.and_eq_true] at h
+      simp [elaborateStmt, rewriteExpr_of_simple c h.1.1,
+        elaborateStmt_of_simple prog depth budget tbl t h.1.2,
+        elaborateStmt_of_simple prog depth budget tbl e h.2]
+  | .whileStmt c b, h => by
+      simp only [isSimpleStmt, Bool.and_eq_true] at h
+      simp [elaborateStmt, rewriteExpr_of_simple c h.1,
+        elaborateStmt_of_simple prog depth budget tbl b h.2]
+  | .matchStmt s arms d, h => by
+      simp only [isSimpleStmt, Bool.and_eq_true] at h
+      simp [elaborateStmt, rewriteExpr_of_simple s h.1.1,
+        elaborateArmList_of_simple prog depth budget tbl arms h.1.2,
+        elaborateStmt_of_simple prog depth budget tbl d h.2]
+  | .catchBreak b ob, h => by
+      simp only [isSimpleStmt, Bool.and_eq_true] at h
+      simp [elaborateStmt, elaborateStmt_of_simple prog depth budget tbl b h.1,
+        elaborateStmt_of_simple prog depth budget tbl ob h.2]
+  | .returnStmt e, h => by simp [elaborateStmt, rewriteExpr_of_simple e h]
+  | .callStmt _ _ _, h | .assignComptime _ _ _, h
+  | .comptimeFor _ _ _ _, h | .bakeLut _ _, h => by cases h
+
+theorem elaborateArmList_of_simple (prog : CoreProg) (depth budget : Nat) (tbl : List Nat) :
+    ∀ arms : ArmList, isSimpleArms arms = true →
+      elaborateArmList prog depth budget tbl arms = some (arms, tbl, 0)
+  | .nil, _ => by simp [elaborateArmList]
+  | .cons _ b rest, h => by
+      simp only [isSimpleArms, Bool.and_eq_true] at h
+      simp [elaborateArmList, elaborateStmt_of_simple prog depth budget tbl b h.1,
+        elaborateArmList_of_simple prog depth budget tbl rest h.2]
+end
+
+def addSimpleExtraLocals (f : CoreFn) : CoreFn :=
+  let extraLocals :=
+    ((comptimeForVars f.body).map (fun v => (v, Ty.i64)) ++
+      (List.range (comptimeDepth f.body + 1)).map (fun d => (cfFlagFor d, Ty.i64))).filter
+      (fun p => !f.locals.contains p && !f.params.contains p)
+  { f with locals := f.locals ++ extraLocals }
+
+theorem elaborateFns_of_simple (prog : CoreProg) (budget : Nat) (tbl : List Nat) :
+    ∀ fns : List CoreFn, fns.all (fun f => isSimpleStmt f.body) = true →
+      elaborateFns prog fns budget tbl = some (fns.map addSimpleExtraLocals, tbl, 0)
+  | [], _ => rfl
+  | f :: rest, h => by
+      simp only [List.all_cons, Bool.and_eq_true] at h
+      simp [elaborateFns, elaborateStmt_of_simple prog 0 budget tbl f.body h.1,
+        elaborateFns_of_simple prog budget tbl rest h.2, addSimpleExtraLocals]
+
+theorem elaborateComptime_of_simple (prog : CoreProg)
+    (hsimple : prog.fns.all (fun f => isSimpleStmt f.body) = true) :
+    elaborateComptime prog =
+      some ({ fns := prog.fns.map addSimpleExtraLocals, tableBytes := paddedTable prog.tableBytes },
+            paddedTable prog.tableBytes) := by
+  unfold elaborateComptime
+  rw [elaborateFns_of_simple prog comptimeFuel _ prog.fns hsimple]
+  simp only [Option.map_some, ofBytesList_map_toNat_ofNat]
+
+-- `loadsInCallGraph` only inspects `prog.fns`, never `prog.tableBytes`.
+mutual
+private theorem loadsInCallGraph_tb_irrel (fns : List CoreFn) (tb1 tb2 : ByteArray) :
+    ∀ (fuel : Nat) (s : CoreStmt),
+      loadsInCallGraph { fns := fns, tableBytes := tb1 } fuel s =
+      loadsInCallGraph { fns := fns, tableBytes := tb2 } fuel s
+  | fuel, .seq a b => by
+      simp [loadsInCallGraph, loadsInCallGraph_tb_irrel fns tb1 tb2 fuel a,
+        loadsInCallGraph_tb_irrel fns tb1 tb2 fuel b]
+  | fuel, .ifStmt _ t e => by
+      simp [loadsInCallGraph, loadsInCallGraph_tb_irrel fns tb1 tb2 fuel t,
+        loadsInCallGraph_tb_irrel fns tb1 tb2 fuel e]
+  | fuel, .whileStmt _ b => by
+      simp [loadsInCallGraph, loadsInCallGraph_tb_irrel fns tb1 tb2 fuel b]
+  | fuel, .matchStmt _ arms d => by
+      simp [loadsInCallGraph, armLoadsInCallGraph_tb_irrel fns tb1 tb2 fuel arms,
+        loadsInCallGraph_tb_irrel fns tb1 tb2 fuel d]
+  | fuel, .comptimeFor _ _ _ b => by
+      simp [loadsInCallGraph, loadsInCallGraph_tb_irrel fns tb1 tb2 fuel b]
+  | fuel, .catchBreak b ob => by
+      simp [loadsInCallGraph, loadsInCallGraph_tb_irrel fns tb1 tb2 fuel b,
+        loadsInCallGraph_tb_irrel fns tb1 tb2 fuel ob]
+  | 0, .callStmt _ _ _ => by simp [loadsInCallGraph]
+  | fuel + 1, .callStmt fn _ _ => by
+      simp only [loadsInCallGraph, lookupFn]
+      cases List.find? (fun f => f.name == fn) fns with
+      | none => rfl
+      | some f => simp [loadsInCallGraph_tb_irrel fns tb1 tb2 fuel f.body]
+  | 0, .assignComptime _ _ _ => by simp [loadsInCallGraph]
+  | fuel + 1, .assignComptime _ fn _ => by
+      simp only [loadsInCallGraph, lookupFn]
+      cases List.find? (fun f => f.name == fn) fns with
+      | none => rfl
+      | some f => simp [loadsInCallGraph_tb_irrel fns tb1 tb2 fuel f.body]
+  | _, .skip | _, .breakStmt | _, .assign _ _ | _, .store _ _ _ _
+  | _, .bakeLut _ _ | _, .returnStmt _ => by simp [loadsInCallGraph]
+termination_by fuel s => (fuel, sizeOf s)
+
+private theorem armLoadsInCallGraph_tb_irrel (fns : List CoreFn) (tb1 tb2 : ByteArray) :
+    ∀ (fuel : Nat) (arms : ArmList),
+      armLoadsInCallGraph { fns := fns, tableBytes := tb1 } fuel arms =
+      armLoadsInCallGraph { fns := fns, tableBytes := tb2 } fuel arms
+  | _, .nil => by simp [armLoadsInCallGraph]
+  | fuel, .cons _ b rest => by
+      simp [armLoadsInCallGraph, loadsInCallGraph_tb_irrel fns tb1 tb2 fuel b,
+        armLoadsInCallGraph_tb_irrel fns tb1 tb2 fuel rest]
+termination_by fuel arms => (fuel, sizeOf arms)
+end
+
+mutual
+private theorem checkStmt_tb_irrel (fns : List CoreFn) (tb1 tb2 : ByteArray) :
+    ∀ (kind : FnKind) (sl : List SliceRef) (sc : Scope) (rt : Ty) (bk : Bool) (s : CoreStmt),
+      checkStmt { fns := fns, tableBytes := tb1 } kind sl sc rt bk s =
+      checkStmt { fns := fns, tableBytes := tb2 } kind sl sc rt bk s
+  | kind, sl, sc, rt, bk, .seq a b => by
+      simp [checkStmt, checkStmt_tb_irrel fns tb1 tb2 kind sl sc rt bk a,
+        checkStmt_tb_irrel fns tb1 tb2 kind sl sc rt bk b]
+  | kind, sl, sc, rt, bk, .ifStmt _ t e => by
+      simp [checkStmt, checkStmt_tb_irrel fns tb1 tb2 kind sl sc rt false t,
+        checkStmt_tb_irrel fns tb1 tb2 kind sl sc rt false e]
+  | kind, sl, sc, rt, bk, .whileStmt _ b => by
+      simp [checkStmt, checkStmt_tb_irrel fns tb1 tb2 kind sl sc rt false b]
+  | kind, sl, sc, rt, bk, .matchStmt _ arms d => by
+      simp [checkStmt, checkArmList_tb_irrel fns tb1 tb2 kind sl sc rt false arms,
+        checkStmt_tb_irrel fns tb1 tb2 kind sl sc rt false d]
+  | kind, sl, sc, rt, bk, .comptimeFor v _ _ b => by
+      simp [checkStmt, checkStmt_tb_irrel fns tb1 tb2 kind sl ((v, .i64) :: sc) rt
+        (bk && !containsOuterBreak b) b]
+  | kind, sl, sc, rt, bk, .catchBreak b ob => by
+      simp [checkStmt, checkStmt_tb_irrel fns tb1 tb2 kind sl sc rt false b,
+        checkStmt_tb_irrel fns tb1 tb2 kind sl sc rt false ob]
+  | _, _, _, _, _, .callStmt _ _ _ => by simp [checkStmt, lookupFn]
+  | _, _, _, _, _, .assignComptime _ fn _ => by
+      simp only [checkStmt, lookupFn]
+      cases List.find? (fun f => f.name == fn) fns with
+      | none => rfl
+      | some f => simp [loadsInCallGraph_tb_irrel fns tb1 tb2 (fns.length + 1) f.body]
+  | _, _, _, _, _, .skip | _, _, _, _, _, .breakStmt | _, _, _, _, _, .assign _ _
+  | _, _, _, _, _, .store _ _ _ _ | _, _, _, _, _, .bakeLut _ _
+  | _, _, _, _, _, .returnStmt _ => rfl
+
+private theorem checkArmList_tb_irrel (fns : List CoreFn) (tb1 tb2 : ByteArray) :
+    ∀ (kind : FnKind) (sl : List SliceRef) (sc : Scope) (rt : Ty) (bk : Bool) (arms : ArmList),
+      checkArmList { fns := fns, tableBytes := tb1 } kind sl sc rt bk arms =
+      checkArmList { fns := fns, tableBytes := tb2 } kind sl sc rt bk arms
+  | _, _, _, _, _, .nil => rfl
+  | kind, sl, sc, rt, bk, .cons _ b rest => by
+      simp [checkArmList, checkStmt_tb_irrel fns tb1 tb2 kind sl sc rt bk b,
+        checkArmList_tb_irrel fns tb1 tb2 kind sl sc rt bk rest]
+end
+
+private theorem checkProg_tableBytes_irrel (fns : List CoreFn) (tb1 tb2 : ByteArray) :
+    checkProg { fns := fns, tableBytes := tb1 } = checkProg { fns := fns, tableBytes := tb2 } := by
+  unfold checkProg
+  congr 1
+  funext f
+  simp [checkStmt_tb_irrel fns tb1 tb2]
+
+/-- Table bytes are irrelevant to `evalPure` (`evalStmt` only reads `prog.fns`). -/
+private theorem evalStmt_tableBytes_irrel (fns : List CoreFn) (tb1 tb2 : ByteArray) :
+    ∀ fuel : Nat,
+      (∀ kind slices env mem s,
+        evalStmt { fns := fns, tableBytes := tb1 } fuel kind slices env mem s =
+        evalStmt { fns := fns, tableBytes := tb2 } fuel kind slices env mem s) ∧
+      (∀ kind slices cnt env mem c b,
+        evalWhile { fns := fns, tableBytes := tb1 } fuel kind slices cnt env mem c b =
+        evalWhile { fns := fns, tableBytes := tb2 } fuel kind slices cnt env mem c b) := by
+  intro fuel; induction fuel with
+  | zero => exact ⟨fun _ _ _ _ _ => rfl, fun _ _ _ _ _ _ _ => rfl⟩
+  | succ fuel ih =>
+      obtain ⟨ihS, ihW⟩ := ih
+      constructor
+      · intro kind slices env mem s
+        cases s <;> simp [evalStmt, lookupFn, ihS, ihW]
+      · intro kind slices cnt env mem c b
+        simp [evalWhile, ihS, ihW]
+
+theorem evalPure_tableBytes_irrel (fns : List CoreFn) (tb1 tb2 : ByteArray)
+    (name : String) (args : List Val) (mem : Mem) (fuel : Nat) :
+    evalPure { fns := fns, tableBytes := tb1 } name args mem fuel =
+      evalPure { fns := fns, tableBytes := tb2 } name args mem fuel := by
+  unfold evalPure lookupFn
+  simp [(evalStmt_tableBytes_irrel fns tb1 tb2 fuel).1]
+
+/-- Fuel monotonicity of `evalStmt`/`evalWhile`: if a run terminates with `some r`
+    at `fuel1`, any `fuel2 ≥ fuel1` yields the exact same `some r`. -/
+theorem evalStmt_fuel_mono (prog : CoreProg) :
+    ∀ fuel1 fuel2 : Nat, fuel1 ≤ fuel2 →
+      (∀ kind slices env mem stmt r,
+        evalStmt prog fuel1 kind slices env mem stmt = some r →
+        evalStmt prog fuel2 kind slices env mem stmt = some r) ∧
+      (∀ kind slices cnt env mem cond body r,
+        evalWhile prog fuel1 kind slices cnt env mem cond body = some r →
+        evalWhile prog fuel2 kind slices cnt env mem cond body = some r) := by
+  intro fuel1
+  induction fuel1 with
+  | zero =>
+      intro fuel2 _
+      constructor
+      · intro _ _ _ _ _ _ h; simp [evalStmt] at h
+      · intro _ _ _ _ _ _ _ _ h; simp [evalWhile] at h
+  | succ f1 ih =>
+      intro fuel2 hle
+      cases fuel2 with
+      | zero => omega
+      | succ f2 =>
+          have ⟨ihS, ihW⟩ := ih f2 (Nat.le_of_succ_le_succ hle)
+          constructor
+          · intro kind slices env mem stmt r h
+            cases stmt with
+            | skip | breakStmt | assign _ _ | store _ _ _ _ | returnStmt _ | bakeLut _ _ =>
+                simpa [evalStmt] using h
+            | comptimeFor var lo hi body =>
+                simp only [evalStmt] at h ⊢
+                exact ihW _ _ _ _ _ _ _ _ h
+            | seq a b =>
+                simp only [evalStmt] at h ⊢
+                cases ha : evalStmt prog f1 kind slices env mem a with
+                | none => simp [ha] at h
+                | some ra =>
+                    obtain ⟨e1, m1, c1, fl1⟩ := ra
+                    rw [ihS _ _ _ _ _ _ ha]
+                    simp only [ha] at h
+                    cases fl1 with
+                    | normal =>
+                        simp only at h ⊢
+                        cases hb : evalStmt prog f1 kind slices e1 m1 b with
+                        | none => simp [hb] at h
+                        | some rb =>
+                            rw [ihS _ _ _ _ _ _ hb]
+                            simpa [hb] using h
+                    | breakF | returnF _ => exact h
+            | ifStmt c t e =>
+                simp only [evalStmt] at h ⊢
+                cases hc : evalExpr kind slices env mem c with
+                | none => simp [hc] at h
+                | some vc =>
+                    simp only [hc] at h ⊢
+                    cases hs : scalarOf vc.1 with
+                    | none => simp [hs] at h
+                    | some b =>
+                        simp only [hs] at h ⊢
+                        by_cases hb0 : b = 0
+                        · simp only [hb0, ↓reduceIte] at h ⊢
+                          cases he' : evalStmt prog f1 kind slices env mem e with
+                          | none => simp [he'] at h
+                          | some re =>
+                              rw [ihS _ _ _ _ _ _ he']
+                              simpa [he'] using h
+                        · simp only [hb0, ↓reduceIte] at h ⊢
+                          cases ht' : evalStmt prog f1 kind slices env mem t with
+                          | none => simp [ht'] at h
+                          | some rt =>
+                              rw [ihS _ _ _ _ _ _ ht']
+                              simpa [ht'] using h
+            | whileStmt c b =>
+                simp only [evalStmt] at h ⊢
+                exact ihW _ _ _ _ _ _ _ _ h
+            | matchStmt sc arms d =>
+                simp only [evalStmt] at h ⊢
+                cases hs : evalExpr kind slices env mem sc with
+                | none => simp [hs] at h
+                | some vs =>
+                    simp only [hs] at h ⊢
+                    cases hv : vs.1 with
+                    | enumVal tg _ =>
+                        simp only [hv] at h ⊢
+                        cases hfa : findArm arms tg with
+                        | some arm =>
+                            simp only [hfa] at h ⊢
+                            cases ha : evalStmt prog f1 kind slices env mem arm with
+                            | none => simp [ha] at h
+                            | some ra =>
+                                rw [ihS _ _ _ _ _ _ ha]
+                                simpa [ha] using h
+                        | none =>
+                            simp only [hfa] at h ⊢
+                            cases hd : evalStmt prog f1 kind slices env mem d with
+                            | none => simp [hd] at h
+                            | some rd =>
+                                rw [ihS _ _ _ _ _ _ hd]
+                                simpa [hd] using h
+                    | scalar b =>
+                        simp only [hv] at h ⊢
+                        cases hfa : findArm arms b.toNat with
+                        | some arm =>
+                            simp only [hfa] at h ⊢
+                            cases ha : evalStmt prog f1 kind slices env mem arm with
+                            | none => simp [ha] at h
+                            | some ra =>
+                                rw [ihS _ _ _ _ _ _ ha]
+                                simpa [ha] using h
+                        | none =>
+                            simp only [hfa] at h ⊢
+                            cases hd : evalStmt prog f1 kind slices env mem d with
+                            | none => simp [hd] at h
+                            | some rd =>
+                                rw [ihS _ _ _ _ _ _ hd]
+                                simpa [hd] using h
+                    | _ => simp [hv] at h
+            | catchBreak b ob =>
+                simp only [evalStmt] at h ⊢
+                cases hb : evalStmt prog f1 kind slices env mem b with
+                | none => simp [hb] at h
+                | some rb =>
+                    obtain ⟨e1, m1, c1, fl1⟩ := rb
+                    rw [ihS _ _ _ _ _ _ hb]
+                    simp only [hb] at h
+                    cases fl1 with
+                    | breakF =>
+                        simp only at h ⊢
+                        cases ho : evalStmt prog f1 kind slices e1 m1 ob with
+                        | none => simp [ho] at h
+                        | some ro =>
+                            rw [ihS _ _ _ _ _ _ ho]
+                            simpa [ho] using h
+                    | normal | returnF _ => exact h
+            | callStmt fn args res =>
+                simp only [evalStmt] at h ⊢
+                cases hlu : lookupFn prog fn with
+                | none => simp [hlu] at h
+                | some callee =>
+                    simp only [hlu] at h ⊢
+                    cases hargs : evalExprList kind slices env mem args with
+                    | none => simp [hargs] at h
+                    | some va =>
+                        simp only [hargs] at h ⊢
+                        cases hb : evalStmt prog f1 callee.kind (callee.slices ++ slices)
+                            (envInit callee va.1) mem callee.body with
+                        | none => simp [hb] at h
+                        | some rb =>
+                            rw [ihS _ _ _ _ _ _ hb]
+                            simpa [hb] using h
+            | assignComptime name fn args =>
+                simp only [evalStmt] at h ⊢
+                cases hlu : lookupFn prog fn with
+                | none => simp [hlu] at h
+                | some callee =>
+                    simp only [hlu] at h ⊢
+                    cases hct : callee.isComptime with
+                    | false => simp [hct] at h
+                    | true =>
+                        simp only [hct, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at h ⊢
+                        cases hargs : evalExprList kind slices env mem args with
+                        | none => simp [hargs] at h
+                        | some va =>
+                            simp only [hargs] at h ⊢
+                            cases hb : evalStmt prog f1 callee.kind (callee.slices ++ slices)
+                                (envInit callee va.1) mem callee.body with
+                            | none => simp [hb] at h
+                            | some rb =>
+                                rw [ihS _ _ _ _ _ _ hb]
+                                simpa [hb] using h
+          · intro kind slices cnt env mem cond body r h
+            simp only [evalWhile] at h ⊢
+            cases hc : evalExpr kind slices env mem cond with
+            | none => simp [hc] at h
+            | some vc =>
+                simp only [hc] at h ⊢
+                cases hs : scalarOf vc.1 with
+                | none => simp [hs] at h
+                | some b =>
+                    simp only [hs] at h ⊢
+                    by_cases hb0 : b = 0
+                    · simp only [hb0, ↓reduceIte] at h ⊢; exact h
+                    · simp only [hb0, ↓reduceIte] at h ⊢
+                      cases hb : evalStmt prog f1 kind slices env mem body with
+                      | none => simp [hb] at h
+                      | some rb =>
+                          obtain ⟨e1, m1, c1, fl1⟩ := rb
+                          rw [ihS _ _ _ _ _ _ hb]
+                          simp only [hb] at h
+                          cases fl1 with
+                          | normal =>
+                              simp only at h ⊢
+                              cases hw : evalWhile prog f1 kind slices (cnt + 1) e1 m1 cond body with
+                              | none => simp [hw] at h
+                              | some rw' =>
+                                  rw [ihW _ _ _ _ _ _ _ _ hw]
+                                  simpa [hw] using h
+                          | breakF | returnF _ => exact h
+
+/-- Segment write-permission noninterference: if `checkProg prog = true`,
+    a statement checked at `kind` never mutates any segment `seg` for which
+    `canWrite kind seg = false` (in particular `.state` for `.pure`, `.observe`,
+    and `.evalFn`, since `kindLe` propagates write restrictions across calls). -/
+theorem evalStmt_preserves_unwritable (prog : CoreProg) (hProg : checkProg prog = true) :
+    ∀ fuel : Nat,
+      (∀ kind s1 s2 scope retTy bakeOk env mem stmt r,
+        checkStmt prog kind s1 scope retTy bakeOk stmt = true →
+        evalStmt prog fuel kind s2 env mem stmt = some r →
+        ∀ seg : Segment, canWrite kind seg = false → getSeg r.2.1 seg = getSeg mem seg) ∧
+      (∀ kind s1 s2 scope retTy bakeOk cnt env mem cond body r,
+        checkStmt prog kind s1 scope retTy bakeOk body = true →
+        evalWhile prog fuel kind s2 cnt env mem cond body = some r →
+        ∀ seg : Segment, canWrite kind seg = false → getSeg r.2.1 seg = getSeg mem seg) := by
+  intro fuel
+  induction fuel with
+  | zero =>
+      exact ⟨fun _ _ _ _ _ _ _ _ _ _ _ h => by simp [evalStmt] at h,
+             fun _ _ _ _ _ _ _ _ _ _ _ _ _ h => by simp [evalWhile] at h⟩
+  | succ f ih =>
+      obtain ⟨ihS, ihW⟩ := ih
+      constructor
+      · intro kind s1 s2 scope retTy bakeOk env mem stmt r hchk heval seg hnw
+        cases stmt with
+        | skip | breakStmt | bakeLut _ _ =>
+            simp [evalStmt] at heval; obtain ⟨rfl, rfl, rfl, rfl⟩ := heval; rfl
+        | assign name e =>
+            simp only [evalStmt] at heval
+            cases he : evalExpr kind s2 env mem e with
+            | none => simp [he] at heval
+            | some ve => simp [he] at heval; obtain ⟨rfl, rfl, rfl, rfl⟩ := heval; rfl
+        | returnStmt e =>
+            simp only [evalStmt] at heval
+            cases he : evalExpr kind s2 env mem e with
+            | none => simp [he] at heval
+            | some ve => simp [he] at heval; obtain ⟨rfl, rfl, rfl, rfl⟩ := heval; rfl
+        | comptimeFor var lo hi body =>
+            simp only [checkStmt, Bool.and_eq_true] at hchk
+            have hinc : checkStmt prog kind s1 ((var, .i64) :: scope) retTy
+                (bakeOk && !containsOuterBreak body)
+                (.seq body (.assign var (.binop .i64 .add (.var var) (.lit .i64 1)))) = true := by
+              have hvar : scopeHas ((var, .i64) :: scope) var = true := by
+                simp [scopeHas]
+              have hsty : scopeTy ((var, .i64) :: scope) var = some .i64 := by
+                simp [scopeTy]
+              have hty : typeOfExpr ((var, .i64) :: scope) (.var var) = some .i64 := by
+                simp [typeOfExpr, hsty]
+              have hexpr : checkExpr kind s1 ((var, .i64) :: scope)
+                  (.binop .i64 .add (.var var) (.lit .i64 1)) = true := by
+                simp [checkExpr, hvar, hsty, typeOfExpr, Ty.isScalar]
+              unfold checkStmt
+              rw [hchk.2]
+              simp only [Bool.true_and]
+              unfold checkStmt
+              simp only [hvar, hexpr, typeOfExpr, hsty, Bool.and_true, decide_true]
+            exact ihW _ _ _ _ _ _ _ _ _ _ _ _ hinc heval seg hnw
+        | store sl idx ty e =>
+            simp only [evalStmt] at heval
+            cases hi : evalExpr kind s2 env mem idx with
+            | none => simp [hi] at heval
+            | some vi =>
+                cases hv : evalExpr kind s2 env mem e with
+                | none => simp [hi, hv] at heval
+                | some vv =>
+                    simp only [hi, hv] at heval
+                    cases hsi : scalarOf vi.1 with
+                    | none => simp [hsi] at heval
+                    | some bi =>
+                        cases hsv : scalarOf vv.1 with
+                        | none => simp [hsi, hsv] at heval
+                        | some be =>
+                            simp only [hsi, hsv] at heval
+                            by_cases hle : bi.toNat + ty.sizeOf ≤ sl.len
+                            · simp only [hle, ↓reduceIte] at heval
+                              cases hst : storeBytes kind mem ⟨sl.seg, sl.off + bi.toNat, ty.sizeOf, sl.isMut⟩
+                                  (encodeScalar ty be) (s2.filter (fun o => !(o == sl))) with
+                              | none => simp [hst] at heval
+                              | some m' =>
+                                  simp only [hst, Option.some.injEq] at heval
+                                  obtain ⟨rfl, rfl, rfl, rfl⟩ := heval
+                                  have hperm := storeBytes_some_perm hst
+                                  have hne : sl.seg ≠ seg := by
+                                    intro heq; rw [heq, hnw] at hperm; cases hperm
+                                  unfold storeBytes storeBytesDisjoint at hst
+                                  split at hst
+                                  · simp only [Option.some.injEq] at hst
+                                    subst hst
+                                    unfold writeSegBytes
+                                    cases seg <;> cases hss : sl.seg <;>
+                                      simp only [getSeg, setSeg] <;>
+                                      first | rfl | exact absurd hss hne
+                                  · simp at hst
+                            · simp [hle] at heval
+        | seq a b =>
+            simp only [checkStmt, Bool.and_eq_true] at hchk
+            simp only [evalStmt] at heval
+            cases ha : evalStmt prog f kind s2 env mem a with
+            | none => simp [ha] at heval
+            | some ra =>
+                simp only [ha] at heval
+                have h1 := ihS _ _ _ _ _ _ _ _ _ _ hchk.1 ha seg hnw
+                obtain ⟨e1, m1, c1, fl1⟩ := ra
+                cases fl1 with
+                | normal =>
+                    cases hb : evalStmt prog f kind s2 e1 m1 b with
+                    | none => simp [hb] at heval
+                    | some rb =>
+                        simp only [hb] at heval
+                        obtain ⟨rfl, rfl, rfl, rfl⟩ := heval
+                        exact (ihS _ _ _ _ _ _ _ _ _ _ hchk.2 hb seg hnw).trans h1
+                | breakF | returnF _ =>
+                    obtain ⟨rfl, rfl, rfl, rfl⟩ := heval; exact h1
+        | ifStmt c t e =>
+            simp only [checkStmt, Bool.and_eq_true] at hchk
+            simp only [evalStmt] at heval
+            cases hc : evalExpr kind s2 env mem c with
+            | none => simp [hc] at heval
+            | some vc =>
+                simp only [hc] at heval
+                cases hs : scalarOf vc.1 with
+                | none => simp [hs] at heval
+                | some b =>
+                    simp only [hs] at heval
+                    split at heval
+                    · cases he' : evalStmt prog f kind s2 env mem e with
+                      | none => simp [he'] at heval
+                      | some re =>
+                          simp only [he'] at heval
+                          obtain ⟨rfl, rfl, rfl, rfl⟩ := heval
+                          exact ihS _ _ _ _ _ _ _ _ _ _ hchk.2 he' seg hnw
+                    · cases ht' : evalStmt prog f kind s2 env mem t with
+                      | none => simp [ht'] at heval
+                      | some rt =>
+                          simp only [ht'] at heval
+                          obtain ⟨rfl, rfl, rfl, rfl⟩ := heval
+                          exact ihS _ _ _ _ _ _ _ _ _ _ hchk.1.2 ht' seg hnw
+        | whileStmt c b =>
+            simp only [checkStmt, Bool.and_eq_true] at hchk
+            exact ihW _ _ _ _ _ _ _ _ _ _ _ _ hchk.2 heval seg hnw
+        | matchStmt sc arms d =>
+            simp only [checkStmt, Bool.and_eq_true] at hchk
+            simp only [evalStmt] at heval
+            cases hs : evalExpr kind s2 env mem sc with
+            | none => simp [hs] at heval
+            | some vs =>
+                simp only [hs] at heval
+                cases hv : vs.1 with
+                | enumVal tg _ =>
+                    simp only [hv] at heval
+                    cases hfa : findArm arms tg with
+                    | some arm =>
+                        simp only [hfa] at heval
+                        have harm := checkArmList_findArm prog kind s1 scope retTy false arms tg arm hfa hchk.1.2
+                        cases ha : evalStmt prog f kind s2 env mem arm with
+                        | none => simp [ha] at heval
+                        | some ra =>
+                            simp only [ha, Option.some.injEq] at heval
+                            obtain ⟨rfl, rfl, rfl, rfl⟩ := heval
+                            exact ihS _ _ _ _ _ _ _ _ _ _ harm ha seg hnw
+                    | none =>
+                        simp only [hfa] at heval
+                        cases hd : evalStmt prog f kind s2 env mem d with
+                        | none => simp [hd] at heval
+                        | some rd =>
+                            simp only [hd, Option.some.injEq] at heval
+                            obtain ⟨rfl, rfl, rfl, rfl⟩ := heval
+                            exact ihS _ _ _ _ _ _ _ _ _ _ hchk.2 hd seg hnw
+                | scalar b =>
+                    simp only [hv] at heval
+                    cases hfa : findArm arms b.toNat with
+                    | some arm =>
+                        simp only [hfa] at heval
+                        have harm := checkArmList_findArm prog kind s1 scope retTy false arms b.toNat arm hfa hchk.1.2
+                        cases ha : evalStmt prog f kind s2 env mem arm with
+                        | none => simp [ha] at heval
+                        | some ra =>
+                            simp only [ha, Option.some.injEq] at heval
+                            obtain ⟨rfl, rfl, rfl, rfl⟩ := heval
+                            exact ihS _ _ _ _ _ _ _ _ _ _ harm ha seg hnw
+                    | none =>
+                        simp only [hfa] at heval
+                        cases hd : evalStmt prog f kind s2 env mem d with
+                        | none => simp [hd] at heval
+                        | some rd =>
+                            simp only [hd, Option.some.injEq] at heval
+                            obtain ⟨rfl, rfl, rfl, rfl⟩ := heval
+                            exact ihS _ _ _ _ _ _ _ _ _ _ hchk.2 hd seg hnw
+                | _ => simp [hv] at heval
+        | catchBreak b ob =>
+            simp only [checkStmt, Bool.and_eq_true] at hchk
+            simp only [evalStmt] at heval
+            cases hb : evalStmt prog f kind s2 env mem b with
+            | none => simp [hb] at heval
+            | some rb =>
+                simp only [hb] at heval
+                have h1 := ihS _ _ _ _ _ _ _ _ _ _ hchk.1 hb seg hnw
+                obtain ⟨e1, m1, c1, fl1⟩ := rb
+                cases fl1 with
+                | breakF =>
+                    cases ho : evalStmt prog f kind s2 e1 m1 ob with
+                    | none => simp [ho] at heval
+                    | some ro =>
+                        simp only [ho] at heval
+                        obtain ⟨rfl, rfl, rfl, rfl⟩ := heval
+                        exact (ihS _ _ _ _ _ _ _ _ _ _ hchk.2 ho seg hnw).trans h1
+                | normal | returnF _ =>
+                    obtain ⟨rfl, rfl, rfl, rfl⟩ := heval; exact h1
+        | callStmt fn args res =>
+            simp only [checkStmt] at hchk
+            simp only [evalStmt] at heval
+            cases hlu : lookupFn prog fn with
+            | none => simp [hlu] at heval
+            | some callee =>
+                simp only [hlu, Bool.and_eq_true] at hchk heval
+                have hle : kindLe kind callee.kind = true := hchk.1.1.2
+                have hnw' : canWrite callee.kind seg = false := by
+                  unfold kindLe at hle
+                  have hseg_mem : seg ∈ allSegments := by cases seg <;> decide
+                  have hall := List.all_eq_true.mp hle seg hseg_mem
+                  simp [hnw] at hall; exact hall
+                have hmem : callee ∈ prog.fns := List.mem_of_find?_eq_some hlu
+                have hcc := (checkProg_body hProg hmem).2
+                cases hargs : evalExprList kind s2 env mem args with
+                | none => simp [hargs] at heval
+                | some va =>
+                    simp only [hargs] at heval
+                    cases hb : evalStmt prog f callee.kind (callee.slices ++ s2)
+                        (envInit callee va.1) mem callee.body with
+                    | none => simp [hb] at heval
+                    | some rb =>
+                        simp only [hb] at heval
+                        obtain ⟨e2, m2, c2, fl2⟩ := rb
+                        cases fl2 with
+                        | breakF => simp at heval
+                        | normal | returnF _ =>
+                            obtain ⟨rfl, rfl, rfl, rfl⟩ := heval
+                            exact ihS _ _ _ _ _ _ _ _ _ _ hcc hb seg hnw'
+        | assignComptime name fn args =>
+            simp only [checkStmt] at hchk
+            simp only [evalStmt] at heval
+            cases hlu : lookupFn prog fn with
+            | none => simp [hlu] at heval
+            | some callee =>
+                simp only [hlu, Bool.and_eq_true] at hchk heval
+                have hle : kindLe kind callee.kind = true := hchk.2.1.1.2
+                have hnw' : canWrite callee.kind seg = false := by
+                  unfold kindLe at hle
+                  have hseg_mem : seg ∈ allSegments := by cases seg <;> decide
+                  have hall := List.all_eq_true.mp hle seg hseg_mem
+                  simp [hnw] at hall; exact hall
+                have hmem : callee ∈ prog.fns := List.mem_of_find?_eq_some hlu
+                have hcc := (checkProg_body hProg hmem).2
+                cases hct : callee.isComptime with
+                | false => simp [hct] at heval
+                | true =>
+                    simp only [hct, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at heval
+                    cases hargs : evalExprList kind s2 env mem args with
+                    | none => simp [hargs] at heval
+                    | some va =>
+                        simp only [hargs] at heval
+                        cases hb : evalStmt prog f callee.kind (callee.slices ++ s2)
+                            (envInit callee va.1) mem callee.body with
+                        | none => simp [hb] at heval
+                        | some rb =>
+                            simp only [hb] at heval
+                            obtain ⟨e2, m2, c2, fl2⟩ := rb
+                            cases fl2 with
+                            | breakF => simp at heval
+                            | normal | returnF _ =>
+                                simp only [Option.some.injEq] at heval
+                                obtain ⟨rfl, rfl, rfl, rfl⟩ := heval
+                                exact ihS _ _ _ _ _ _ _ _ _ _ hcc hb seg hnw'
+      · intro kind s1 s2 scope retTy bakeOk cnt env mem cond body r hchk heval seg hnw
+        simp only [evalWhile] at heval
+        cases hc : evalExpr kind s2 env mem cond with
+        | none => simp [hc] at heval
+        | some vc =>
+            simp only [hc] at heval
+            cases hs : scalarOf vc.1 with
+            | none => simp [hs] at heval
+            | some b =>
+                simp only [hs] at heval
+                by_cases hb0 : b = 0
+                · simp only [hb0, ↓reduceIte, Option.some.injEq] at heval
+                  obtain ⟨rfl, rfl, rfl, rfl⟩ := heval; rfl
+                · simp only [hb0, ↓reduceIte] at heval
+                  cases hb : evalStmt prog f kind s2 env mem body with
+                  | none => simp [hb] at heval
+                  | some rb =>
+                      simp only [hb] at heval
+                      have h1 := ihS _ _ _ _ _ _ _ _ _ _ hchk hb seg hnw
+                      obtain ⟨e1, m1, c1, fl1⟩ := rb
+                      cases fl1 with
+                      | breakF | returnF _ =>
+                          simp only [Option.some.injEq] at heval
+                          obtain ⟨rfl, rfl, rfl, rfl⟩ := heval; exact h1
+                      | normal =>
+                          cases hw : evalWhile prog f kind s2 (cnt + 1) e1 m1 cond body with
+                          | none => simp [hw] at heval
+                          | some rw' =>
+                              simp only [hw, Option.some.injEq] at heval
+                              obtain ⟨rfl, rfl, rfl, rfl⟩ := heval
+                              exact (ihW _ _ _ _ _ _ _ _ _ _ _ _ hchk hw seg hnw).trans h1
+
+/-! ## 2. Top-level anti-vacuity theorem 1: `compile_end_to_end` -/
+
+/-- **Anti-Vacuity Theorem 1 (`compile_end_to_end`)**:
+    Stated directly over raw source `ByteArray` inputs (`src`), raw initial
+    `state`/`input` `ByteArray`s (1024 B each), and raw linear-memory `ByteArray`
+    outputs (`m2.state`, `m2.output`, `stateHashBytes`), with NO custom
+    equivalence predicates. -/
+theorem compile_end_to_end (src stateBs inputBs : ByteArray)
+    (name : String) (fuel : Nat)
+    (prog : CoreProg) (tableBytes : ByteArray)
+    (m2 : Mem) (cov : CovMask) (v : Val)
+    (hsLen : (byteList stateBs).length = 1024)
+    (hiLen : (byteList inputBs).length = 1024)
+    (hpipe : oraclePipeline src = some (prog, tableBytes))
+    (hok : RuntimeProgOk { prog with tableBytes := tableBytes })
+    (heval : evalStep { prog with tableBytes := tableBytes } name
+      (memOfRawBytes stateBs inputBs tableBytes) fuel = some (m2, cov, v)) :
+    ∃ (wasmBytes : ByteArray) (mod : AuditModule) (f : CoreFn)
+      (wfuel : Nat) (wmem : List UInt8),
+      compileSourceToWasm src = some wasmBytes ∧
+      passesBinaryAudit wasmBytes = true ∧
+      wellFormedAudit mod = true ∧
+      decodeAuditWasm wasmBytes = some mod ∧
+      lookupFn { prog with tableBytes := tableBytes } name = some f ∧
+      evalWasmCallMem mod (sanitizeExportName name)
+        (f.params.map (fun p => WVal.zeroOf (tyToWTy p.2)))
+        (wasmMemOf (memOfRawBytes stateBs inputBs tableBytes)) wfuel =
+        some ([wasmValOfTy f.retTy v], wmem) ∧
+      wasmStateBytes wmem = m2.state ∧
+      wasmOutputBytes wmem = m2.output ∧
+      stateHashBytes (wasmStateBytes wmem) = stateHash m2 := by
+  let prog' : CoreProg := { prog with tableBytes := tableBytes }
+  have hcomp : compileSourceToWasm src = some (compileDevBytes prog') := by
+    unfold compileSourceToWasm
+    rw [hpipe]
+    simp only [Option.bind_some]
+    have h0 : checkProg prog' = true := hok.1
+    have h1 : decide (progSize prog' ≤ 1000) = true := decide_eq_true hok.2.1
+    have h2 : listNoDup (prog'.fns.map (fun f => sanitizeExportName f.name)) = true :=
+      (listNoDup_iff_nodup _).mpr hok.2.2.2.1.1
+    have h3 : prog'.fns.all (fun f => !(sanitizeExportName f.name == "memory")) = true := by
+      rw [List.all_eq_true]
+      intro f hf
+      simp [beq_eq_false_iff_ne, hok.2.2.2.1.2 f hf]
+    simp [prog', h0, h1, h2, h3]
+  have hwf0 : (memOfRawBytes stateBs inputBs tableBytes).WF :=
+    memOfRawBytes_WF stateBs inputBs tableBytes hsLen hiLen
+  obtain ⟨mod, f, wfuel, hlu, hwfMod, hdec, hcall, hwf2, hhash⟩ :=
+    compileDev_sound_step_mem prog' name (memOfRawBytes stateBs inputBs tableBytes)
+      fuel m2 cov v hok hwf0 heval
+  have hpa : passesBinaryAudit (compileDevBytes prog') = true := by
+    rw [passesBinaryAudit, hdec]; rfl
+  exact ⟨compileDevBytes prog', mod, f, wfuel, wasmMemOf m2,
+    hcomp, hpa, hwfMod, hdec, hlu, hcall,
+    wasmStateBytes_wasmMemOf m2 hwf2,
+    wasmOutputBytes_wasmMemOf m2 hwf2,
+    hhash⟩
+
+/-! ## 3. Concrete `.Wrela` raw-source snippets & fast symbolic pipelines -/
+
+/-- Lightweight empty `Mem` used for pure-function witnesses. -/
+def avEmptyMem : Mem :=
+  { state := ByteArray.empty, input := ByteArray.empty, table := ByteArray.empty,
+    output := ByteArray.empty, evalSeg := ByteArray.empty, scratch := ByteArray.empty }
+
+def srcV128Sat : ByteArray :=
+  srcBytes "@pure fn sat8_demo(a : i32, b : i32) -> i8 { return extract8(sadd8(splat8(a), splat8(b)), 0); }\n"
+
+def srcFix16Mul : ByteArray :=
+  srcBytes "@pure fn fix16_mul_demo(a : fix16, b : fix16) -> fix16 { return a * b; }\n"
+
+def srcMortonAttr : ByteArray :=
+  srcBytes "@morton @pure fn morton_demo(x : i32) -> i32 { return (x & 255) | ((x & 255) << 8); }\n"
+
+def srcComptime : ByteArray :=
+  srcBytes "@comptime @pure fn ct_magic() -> i32 { return 17 + 25; }\n@pure fn use_ct(x : i32) -> i32 { let k : i32 = 0; @comptime k = ct_magic(); return x + k; }\n"
+
+def srcBakeLut4 : ByteArray :=
+  srcBytes "@init fn bake_demo() { bake_lut4(0, 1, 2, 3, 4); }\n"
+
+def srcMatch : ByteArray :=
+  srcBytes "@pure fn match_demo(x : i32) -> i32 { match (x) { 0 -> return 10; 1 -> return 20; _ -> return 30; } return 0; }\n"
+
+def srcWhile : ByteArray :=
+  srcBytes "@pure fn while_demo(n : i32) -> i32 { let i : i32 = 0; let s : i32 = 0; while (i < n) { s = s + i; i = i + 1; } return s; }\n"
+
+def srcScratchIso : ByteArray :=
+  srcBytes "@step fn scratch_step() { scratch[0] = 99; }\n@observe fn obs_out() { output[0] = 77; }\n"
+
+def srcLiveStep : ByteArray :=
+  srcBytes "@step fn step() -> i32 { let x : i32 = input[0]; let y : i32 = x + 13; state[0] = y; output[0] = y; return y; }\n"
+
+def srcBadUnroll : ByteArray := srcBytes "@unroll @pure fn f() -> i32 { return 1; }\n"
+def srcBadSlice : ByteArray := srcBytes "@slice @pure fn f() -> i32 { return 1; }\n"
+def srcBadBitslice : ByteArray := srcBytes "@bitslice @pure fn f() -> i32 { return 1; }\n"
+def srcBadIncremental : ByteArray := srcBytes "@incremental @pure fn f() -> i32 { return 1; }\n"
+def srcBadFuseTicks : ByteArray := srcBytes "@fuse_ticks @pure fn f() -> i32 { return 1; }\n"
+
+-- Parsed `SurfProg` and desugared `CoreProg` definitions for the 9 snippets.
+
+private def spV128Sat : SurfProg :=
+  ⟨[⟨"sat8_demo", ["pure"], [("a", .i32), ("b", .i32)], some .i8,
+    .block (.cons (.returnStmt (some (.call "extract8" (.cons
+      (.call "sadd8" (.cons (.call "splat8" (.cons (.var "a") .nil))
+        (.cons (.call "splat8" (.cons (.var "b") .nil)) .nil)))
+      (.cons (.lit .i32 0) .nil))))) .nil)⟩]⟩
+
+private def cpV128Sat : CoreProg :=
+  { fns := [{ name := "sat8_demo", kind := .pure, isComptime := false,
+              params := [("a", .i32), ("b", .i32)],
+              locals := [("__call_void", .void)], slices := [], retTy := .i8,
+              body := .returnStmt (.laneE (.extract8 0)
+                (.laneE .satAdd8 (.laneE .splat8 (.var "a") (.lit .i32 0))
+                                 (.laneE .splat8 (.var "b") (.lit .i32 0)))
+                (.lit .i32 0)) }],
+    tableBytes := ofBytesList [] }
+
+private def spFix16Mul : SurfProg :=
+  ⟨[⟨"fix16_mul_demo", ["pure"], [("a", .fix16), ("b", .fix16)], some .fix16,
+    .block (.cons (.returnStmt (some (.binop .mul (.var "a") (.var "b")))) .nil)⟩]⟩
+
+private def cpFix16Mul : CoreProg :=
+  { fns := [{ name := "fix16_mul_demo", kind := .pure, isComptime := false,
+              params := [("a", .fix16), ("b", .fix16)],
+              locals := [("__call_void", .void)], slices := [], retTy := .fix16,
+              body := .returnStmt (.binop .fix16 .mul (.var "a") (.var "b")) }],
+    tableBytes := ofBytesList [] }
+
+private def spMortonAttr : SurfProg :=
+  ⟨[⟨"morton_demo", ["morton", "pure"], [("x", .i32)], some .i32,
+    .block (.cons (.returnStmt (some (.binop .bor
+      (.binop .band (.var "x") (.lit .i32 255))
+      (.binop .shl (.binop .band (.var "x") (.lit .i32 255)) (.lit .i32 8))))) .nil)⟩]⟩
+
+private def cpMortonAttr : CoreProg :=
+  { fns := [{ name := "morton_demo", kind := .pure, isComptime := false,
+              params := [("x", .i32)],
+              locals := [("__call_void", .void)], slices := [], retTy := .i32,
+              body := .returnStmt (.binop .i32 .bor
+                (.binop .i32 .band (.var "x") (.lit .i32 255))
+                (.binop .i32 .shl (.binop .i32 .band (.var "x") (.lit .i32 255)) (.lit .i32 8))) }],
+    tableBytes := ofBytesList [] }
+
+private def spComptime : SurfProg :=
+  ⟨[⟨"ct_magic", ["comptime", "pure"], [], some .i32,
+      .block (.cons (.returnStmt (some (.binop .add (.lit .i32 17) (.lit .i32 25)))) .nil)⟩,
+    ⟨"use_ct", ["pure"], [("x", .i32)], some .i32,
+      .block (.cons (.decl "k" .i32 (some (.lit .i32 0)))
+        (.cons (.assignComptime "k" "ct_magic" .nil)
+          (.cons (.returnStmt (some (.binop .add (.var "x") (.var "k")))) .nil)))⟩]⟩
+
+private def cpComptime : CoreProg :=
+  { fns := [{ name := "ct_magic", kind := .pure, isComptime := true,
+              params := [], locals := [("__call_void", .void)], slices := [], retTy := .i32,
+              body := .returnStmt (.binop .i32 .add (.lit .i32 17) (.lit .i32 25)) },
+            { name := "use_ct", kind := .pure, isComptime := false,
+              params := [("x", .i32)],
+              locals := [("k", .i32), ("__call_void", .void)], slices := [], retTy := .i32,
+              body := .seq (.assign "k" (.lit .i32 0))
+                (.seq (.assignComptime "k" "ct_magic" .nil)
+                      (.returnStmt (.binop .i32 .add (.var "x") (.var "k")))) }],
+    tableBytes := ofBytesList [] }
+
+private def spBakeLut4 : SurfProg :=
+  ⟨[⟨"bake_demo", ["init"], [], none,
+    .block (.cons (.bakeLut (.lit .i32 0) (.cons (.lit .i32 1) (.cons (.lit .i32 2)
+      (.cons (.lit .i32 3) (.cons (.lit .i32 4) .nil))))) .nil)⟩]⟩
+
+private def cpBakeLut4 : CoreProg :=
+  { fns := [{ name := "bake_demo", kind := .init, isComptime := false,
+              params := [], locals := [("__call_void", .void)], slices := [], retTy := .void,
+              body := .bakeLut 0 (.cons (.lit .i32 1) (.cons (.lit .i32 2)
+                (.cons (.lit .i32 3) (.cons (.lit .i32 4) .nil)))) }],
+    tableBytes := ofBytesList [] }
+
+private def spMatch : SurfProg :=
+  ⟨[⟨"match_demo", ["pure"], [("x", .i32)], some .i32,
+    .block (.cons (.matchStmt (.var "x")
+      (.cons 0 (.returnStmt (some (.lit .i32 10)))
+        (.cons 1 (.returnStmt (some (.lit .i32 20))) .nil))
+      (some (.returnStmt (some (.lit .i32 30)))))
+      (.cons (.returnStmt (some (.lit .i32 0))) .nil))⟩]⟩
+
+private def cpMatch : CoreProg :=
+  { fns := [{ name := "match_demo", kind := .pure, isComptime := false,
+              params := [("x", .i32)],
+              locals := [("__call_void", .void)], slices := [], retTy := .i32,
+              body := .seq (.matchStmt (.var "x")
+                (.cons 0 (.returnStmt (.lit .i32 10))
+                  (.cons 1 (.returnStmt (.lit .i32 20)) .nil))
+                (.returnStmt (.lit .i32 30)))
+                (.returnStmt (.lit .i32 0)) }],
+    tableBytes := ofBytesList [] }
+
+private def spWhile : SurfProg :=
+  ⟨[⟨"while_demo", ["pure"], [("n", .i32)], some .i32,
+    .block (.cons (.decl "i" .i32 (some (.lit .i32 0)))
+      (.cons (.decl "s" .i32 (some (.lit .i32 0)))
+        (.cons (.whileStmt (.binop .lt (.var "i") (.var "n"))
+          (.block (.cons (.assign "s" (.binop .add (.var "s") (.var "i")))
+            (.cons (.assign "i" (.binop .add (.var "i") (.lit .i32 1))) .nil))))
+          (.cons (.returnStmt (some (.var "s"))) .nil))))⟩]⟩
+
+private def cpWhile : CoreProg :=
+  { fns := [{ name := "while_demo", kind := .pure, isComptime := false,
+              params := [("n", .i32)],
+              locals := [("i", .i32), ("s", .i32), ("__call_void", .void)],
+              slices := [], retTy := .i32,
+              body := .seq (.assign "i" (.lit .i32 0))
+                (.seq (.assign "s" (.lit .i32 0))
+                  (.seq (.whileStmt (.binop .i32 .lt (.var "i") (.var "n"))
+                    (.seq (.assign "s" (.binop .i32 .add (.var "s") (.var "i")))
+                          (.assign "i" (.binop .i32 .add (.var "i") (.lit .i32 1)))))
+                    (.returnStmt (.var "s")))) }],
+    tableBytes := ofBytesList [] }
+
+private def spScratchIso : SurfProg :=
+  ⟨[⟨"scratch_step", ["step"], [], none,
+      .block (.cons (.store "scratch" (.lit .i32 0) (.lit .i32 99)) .nil)⟩,
+    ⟨"obs_out", ["observe"], [], none,
+      .block (.cons (.store "output" (.lit .i32 0) (.lit .i32 77)) .nil)⟩]⟩
+
+private def cpScratchIso : CoreProg :=
+  { fns := [{ name := "scratch_step", kind := .step, isComptime := false,
+              params := [], locals := [("__call_void", .void)],
+              slices := [⟨.scratch, 0, 256, true⟩], retTy := .void,
+              body := .store ⟨.scratch, 0, 256, true⟩ (.lit .i32 0) .i32 (.lit .i32 99) },
+            { name := "obs_out", kind := .observe, isComptime := false,
+              params := [], locals := [("__call_void", .void)],
+              slices := [⟨.output, 0, 1024, true⟩], retTy := .void,
+              body := .store ⟨.output, 0, 1024, true⟩ (.lit .i32 0) .i32 (.lit .i32 77) }],
+    tableBytes := ofBytesList [] }
+
+private def spLiveStep : SurfProg :=
+  ⟨[⟨"step", ["step"], [], some .i32,
+    .block (.cons (.decl "x" .i32 (some (.load "input" (.lit .i32 0))))
+      (.cons (.decl "y" .i32 (some (.binop .add (.var "x") (.lit .i32 13))))
+        (.cons (.store "state" (.lit .i32 0) (.var "y"))
+          (.cons (.store "output" (.lit .i32 0) (.var "y"))
+            (.cons (.returnStmt (some (.var "y"))) .nil)))))⟩]⟩
+
+private def cpLiveStep : CoreProg :=
+  { fns := [{ name := "step", kind := .step, isComptime := false,
+              params := [],
+              locals := [("x", .i32), ("y", .i32), ("__call_void", .void)],
+              slices := [⟨.input, 0, 1024, false⟩, ⟨.state, 0, 1024, true⟩, ⟨.output, 0, 1024, true⟩],
+              retTy := .i32,
+              body := .seq (.assign "x" (.loadE .input (.lit .i32 0) .i32))
+                (.seq (.assign "y" (.binop .i32 .add (.var "x") (.lit .i32 13)))
+                  (.seq (.store ⟨.state, 0, 1024, true⟩ (.lit .i32 0) .i32 (.var "y"))
+                    (.seq (.store ⟨.output, 0, 1024, true⟩ (.lit .i32 0) .i32 (.var "y"))
+                          (.returnStmt (.var "y"))))) }],
+    tableBytes := ofBytesList [] }
+
+private theorem oraclePipeline_of_simple (src : ByteArray) (toks : List Token)
+    (sp : SurfProg) (cp : CoreProg)
+    (hl : lex src = some toks) (hp : parse toks = some sp)
+    (hd : desugar sp = some cp)
+    (hsimple : cp.fns.all (fun f => isSimpleStmt f.body) = true)
+    (htb : cp.tableBytes = ofBytesList []) :
+    oraclePipeline src =
+      some ({ fns := cp.fns.map addSimpleExtraLocals, tableBytes := zeroBytes 4096 },
+            zeroBytes 4096) := by
+  unfold oraclePipeline
+  rw [hl, Option.bind_some, hp, Option.bind_some, hd, Option.bind_some,
+    elaborateComptime_of_simple cp hsimple, htb, paddedTable_empty]
+
+private theorem desugar_spV128Sat : desugar spV128Sat = some cpV128Sat := by
+  simp [spV128Sat, cpV128Sat, desugar, desugarFnList, desugarFn, fnKindOfAttrs, surfaceAbiAttrs,
+    segWindows, collectSegs, collectSegsList', collectSegsExpr, collectSegsList, collectDecls,
+    collectDeclsList, collectAssigns, collectAssignsList, collectForVars, collectForVarsList,
+    dedupByName, desugarStmt, desugarStmtList, desugarExpr, desugarExprList,
+    typeOfExpr, scopeTy, seqOfList, laneOfName, litNatOf, Ty.scalarWidth]
+
+private theorem desugar_spFix16Mul : desugar spFix16Mul = some cpFix16Mul := by
+  simp [spFix16Mul, cpFix16Mul, desugar, desugarFnList, desugarFn, fnKindOfAttrs, surfaceAbiAttrs,
+    segWindows, collectSegs, collectSegsList', collectSegsExpr, collectDecls, collectDeclsList,
+    collectAssigns, collectAssignsList, collectForVars, collectForVarsList, dedupByName,
+    desugarStmt, desugarStmtList, desugarExpr, typeOfSurf, typeOfExpr, scopeTy, seqOfList,
+    Ty.scalarWidth]
+
+private theorem desugar_spMortonAttr : desugar spMortonAttr = some cpMortonAttr := by
+  simp [spMortonAttr, cpMortonAttr, desugar, desugarFnList, desugarFn, fnKindOfAttrs, surfaceAbiAttrs,
+    segWindows, collectSegs, collectSegsList', collectSegsExpr, collectDecls, collectDeclsList,
+    collectAssigns, collectAssignsList, collectForVars, collectForVarsList, dedupByName,
+    desugarStmt, desugarStmtList, desugarExpr, typeOfSurf, typeOfExpr, scopeTy, seqOfList,
+    Ty.scalarWidth]
+
+private theorem desugar_spComptime : desugar spComptime = some cpComptime := by
+  simp [spComptime, cpComptime, desugar, desugarFnList, desugarFn, fnKindOfAttrs, surfaceAbiAttrs,
+    segWindows, collectSegs, collectSegsList', collectSegsExpr, collectSegsList, collectDecls,
+    collectDeclsList, collectAssigns, collectAssignsList, collectForVars, collectForVarsList,
+    dedupByName, desugarStmt, desugarStmtList, desugarExpr, desugarExprList, typeOfSurf,
+    typeOfExpr, scopeTy, seqOfList, Ty.scalarWidth]
+
+private theorem desugar_spBakeLut4 : desugar spBakeLut4 = some cpBakeLut4 := by
+  simp [spBakeLut4, cpBakeLut4, desugar, desugarFnList, desugarFn, fnKindOfAttrs, surfaceAbiAttrs,
+    segWindows, collectSegs, collectSegsList', collectSegsExpr, collectSegsList, collectDecls,
+    collectDeclsList, collectAssigns, collectAssignsList, collectForVars, collectForVarsList,
+    dedupByName, desugarStmt, desugarStmtList, desugarExpr, desugarExprList,
+    seqOfList, litNatOf, Ty.scalarWidth]
+
+private theorem desugar_spMatch : desugar spMatch = some cpMatch := by
+  simp [spMatch, cpMatch, desugar, desugarFnList, desugarFn, fnKindOfAttrs, surfaceAbiAttrs,
+    segWindows, collectSegs, collectSegsList', collectSegsArmList, collectSegsExpr, collectDecls,
+    collectDeclsList, collectDeclsArmList, collectAssigns, collectAssignsList,
+    collectAssignsArmList, collectForVars, collectForVarsList, collectForVarsArmList, dedupByName,
+    desugarStmt, desugarStmtList, desugarArmList, desugarExpr, typeOfExpr, scopeTy,
+    seqOfList, Ty.scalarWidth]
+
+private theorem desugar_spWhile : desugar spWhile = some cpWhile := by
+  simp [spWhile, cpWhile, desugar, desugarFnList, desugarFn, fnKindOfAttrs, surfaceAbiAttrs,
+    segWindows, collectSegs, collectSegsList', collectSegsExpr, collectDecls, collectDeclsList,
+    collectAssigns, collectAssignsList, collectForVars, collectForVarsList, dedupByName,
+    desugarStmt, desugarStmtList, desugarExpr, typeOfSurf, typeOfExpr, scopeTy, seqOfList,
+    Ty.scalarWidth]
+
+private theorem desugar_spScratchIso : desugar spScratchIso = some cpScratchIso := by
+  simp [spScratchIso, cpScratchIso, desugar, desugarFnList, desugarFn, fnKindOfAttrs, surfaceAbiAttrs,
+    segWindows, collectSegs, collectSegsList', collectSegsExpr, collectDecls, collectDeclsList,
+    collectAssigns, collectAssignsList, collectForVars, collectForVarsList, dedupByName,
+    desugarStmt, desugarStmtList, desugarExpr, typeOfSurf, seqOfList,
+    segmentOfName, segSize, Ty.scalarWidth]
+
+private theorem desugar_spLiveStep : desugar spLiveStep = some cpLiveStep := by
+  simp [spLiveStep, cpLiveStep, desugar, desugarFnList, desugarFn, fnKindOfAttrs, surfaceAbiAttrs,
+    segWindows, collectSegs, collectSegsList', collectSegsExpr, collectDecls, collectDeclsList,
+    collectAssigns, collectAssignsList, collectForVars, collectForVarsList, dedupByName,
+    desugarStmt, desugarStmtList, desugarExpr, typeOfSurf, typeOfExpr, scopeTy, seqOfList,
+    segmentOfName, segSize, Ty.scalarWidth]
+
+set_option maxRecDepth 2048 in
+private theorem parse_srcV128Sat :
+    oraclePipeline srcV128Sat =
+      some ({ fns := cpV128Sat.fns.map addSimpleExtraLocals, tableBytes := zeroBytes 4096 },
+            zeroBytes 4096) := by
+  let toks : List Token := [.at, .ident "pure", .ident "fn", .ident "sat8_demo", .lparen,
+    .ident "a", .colon, .ident "i32", .comma, .ident "b", .colon, .ident "i32", .rparen,
+    .arrow, .ident "i8", .lbrace, .ident "return", .ident "extract8", .lparen, .ident "sadd8",
+    .lparen, .ident "splat8", .lparen, .ident "a", .rparen, .comma, .ident "splat8", .lparen,
+    .ident "b", .rparen, .rparen, .comma, .num 0, .rparen, .semi, .rbrace]
+  have hl : lex srcV128Sat = some toks := by decide
+  have hp : parse toks = some spV128Sat := parse_of_sym toks 30 (by decide) spV128Sat.fns (fun f => by
+    simp [toks, spV128Sat, parseFnListF, parseFnF, parseAttrsF, allowedSurfaceAttr,
+      parseParamListF, parseTyF, parseStmtF, parseStmtListF, parseExprF, parseLoopF,
+      parsePrimaryF, parseAtomF, parseCastF, parseExprListF, binopOfTok, binopTokPrec, typeName])
+  exact oraclePipeline_of_simple srcV128Sat toks spV128Sat cpV128Sat
+    hl hp desugar_spV128Sat (by decide) rfl
+
+set_option maxRecDepth 2048 in
+private theorem parse_srcFix16Mul :
+    oraclePipeline srcFix16Mul =
+      some ({ fns := cpFix16Mul.fns.map addSimpleExtraLocals, tableBytes := zeroBytes 4096 },
+            zeroBytes 4096) := by
+  let toks : List Token := [.at, .ident "pure", .ident "fn", .ident "fix16_mul_demo", .lparen,
+    .ident "a", .colon, .ident "fix16", .comma, .ident "b", .colon, .ident "fix16", .rparen,
+    .arrow, .ident "fix16", .lbrace, .ident "return", .ident "a", .star, .ident "b", .semi, .rbrace]
+  have hl : lex srcFix16Mul = some toks := by decide
+  have hp : parse toks = some spFix16Mul := parse_of_sym toks 20 (by decide) spFix16Mul.fns (fun f => by
+    simp [toks, spFix16Mul, parseFnListF, parseFnF, parseAttrsF, allowedSurfaceAttr,
+      parseParamListF, parseTyF, parseStmtF, parseStmtListF, parseExprF, parseLoopF,
+      parsePrimaryF, parseAtomF, parseCastF, binopOfTok, binopTokPrec, typeName])
+  exact oraclePipeline_of_simple srcFix16Mul toks spFix16Mul cpFix16Mul
+    hl hp desugar_spFix16Mul (by decide) rfl
+
+set_option maxRecDepth 2048 in
+private theorem parse_srcMortonAttr :
+    oraclePipeline srcMortonAttr =
+      some ({ fns := cpMortonAttr.fns.map addSimpleExtraLocals, tableBytes := zeroBytes 4096 },
+            zeroBytes 4096) := by
+  let toks : List Token := [.at, .ident "morton", .at, .ident "pure", .ident "fn",
+    .ident "morton_demo", .lparen, .ident "x", .colon, .ident "i32", .rparen, .arrow, .ident "i32",
+    .lbrace, .ident "return", .lparen, .ident "x", .amp, .num 255, .rparen, .pipe, .lparen,
+    .lparen, .ident "x", .amp, .num 255, .rparen, .lt, .lt, .num 8, .rparen, .semi, .rbrace]
+  have hl : lex srcMortonAttr = some toks := by decide
+  have hp : parse toks = some spMortonAttr := parse_of_sym toks 30 (by decide) spMortonAttr.fns (fun f => by
+    simp [toks, spMortonAttr, parseFnListF, parseFnF, parseAttrsF, allowedSurfaceAttr,
+      parseParamListF, parseTyF, parseStmtF, parseStmtListF, parseExprF, parseLoopF,
+      parsePrimaryF, parseAtomF, parseCastF, binopOfTok, binopTokPrec, typeName])
+  exact oraclePipeline_of_simple srcMortonAttr toks spMortonAttr cpMortonAttr
+    hl hp desugar_spMortonAttr (by decide) rfl
+
+set_option maxRecDepth 2048 in
+private theorem parse_srcMatch :
+    oraclePipeline srcMatch =
+      some ({ fns := cpMatch.fns.map addSimpleExtraLocals, tableBytes := zeroBytes 4096 },
+            zeroBytes 4096) := by
+  let toks : List Token := [.at, .ident "pure", .ident "fn", .ident "match_demo", .lparen,
+    .ident "x", .colon, .ident "i32", .rparen, .arrow, .ident "i32", .lbrace,
+    .ident "match", .lparen, .ident "x", .rparen, .lbrace,
+    .num 0, .arrow, .ident "return", .num 10, .semi,
+    .num 1, .arrow, .ident "return", .num 20, .semi,
+    .ident "_", .arrow, .ident "return", .num 30, .semi, .rbrace,
+    .ident "return", .num 0, .semi, .rbrace]
+  have hl : lex srcMatch = some toks := by decide
+  have hp : parse toks = some spMatch := parse_of_sym toks 40 (by decide) spMatch.fns (fun f => by
+    simp [toks, spMatch, parseFnListF, parseFnF, parseAttrsF, allowedSurfaceAttr,
+      parseParamListF, parseTyF, parseStmtF, parseStmtListF, parseExprF, parseLoopF,
+      parsePrimaryF, parseAtomF, parseCastF, parseMatchArmsF, reverseArms, armAppend,
+      binopOfTok, binopTokPrec, typeName])
+  exact oraclePipeline_of_simple srcMatch toks spMatch cpMatch
+    hl hp desugar_spMatch (by decide) rfl
+
+set_option maxRecDepth 2048 in
+private theorem parse_srcWhile :
+    oraclePipeline srcWhile =
+      some ({ fns := cpWhile.fns.map addSimpleExtraLocals, tableBytes := zeroBytes 4096 },
+            zeroBytes 4096) := by
+  let toks : List Token := [.at, .ident "pure", .ident "fn", .ident "while_demo", .lparen,
+    .ident "n", .colon, .ident "i32", .rparen, .arrow, .ident "i32", .lbrace,
+    .ident "let", .ident "i", .colon, .ident "i32", .assign, .num 0, .semi,
+    .ident "let", .ident "s", .colon, .ident "i32", .assign, .num 0, .semi,
+    .ident "while", .lparen, .ident "i", .lt, .ident "n", .rparen, .lbrace,
+    .ident "s", .assign, .ident "s", .plus, .ident "i", .semi,
+    .ident "i", .assign, .ident "i", .plus, .num 1, .semi, .rbrace,
+    .ident "return", .ident "s", .semi, .rbrace]
+  have hl : lex srcWhile = some toks := by decide
+  have hp : parse toks = some spWhile := parse_of_sym toks 40 (by decide) spWhile.fns (fun f => by
+    simp [toks, spWhile, parseFnListF, parseFnF, parseAttrsF, allowedSurfaceAttr,
+      parseParamListF, parseTyF, parseStmtF, parseStmtListF, parseExprF, parseLoopF,
+      parsePrimaryF, parseAtomF, parseCastF, binopOfTok, binopTokPrec, typeName])
+  exact oraclePipeline_of_simple srcWhile toks spWhile cpWhile
+    hl hp desugar_spWhile (by decide) rfl
+
+set_option maxRecDepth 2048 in
+private theorem parse_srcScratchIso :
+    oraclePipeline srcScratchIso =
+      some ({ fns := cpScratchIso.fns.map addSimpleExtraLocals, tableBytes := zeroBytes 4096 },
+            zeroBytes 4096) := by
+  let toks : List Token := [.at, .ident "step", .ident "fn", .ident "scratch_step", .lparen, .rparen,
+    .lbrace, .ident "scratch", .lbracket, .num 0, .rbracket, .assign, .num 99, .semi, .rbrace,
+    .at, .ident "observe", .ident "fn", .ident "obs_out", .lparen, .rparen,
+    .lbrace, .ident "output", .lbracket, .num 0, .rbracket, .assign, .num 77, .semi, .rbrace]
+  have hl : lex srcScratchIso = some toks := by decide
+  have hp : parse toks = some spScratchIso := parse_of_sym toks 30 (by decide) spScratchIso.fns (fun f => by
+    simp [toks, spScratchIso, parseFnListF, parseFnF, parseAttrsF, allowedSurfaceAttr,
+      parseParamListF, parseStmtF, parseStmtListF, parseExprF, parseLoopF,
+      parsePrimaryF, parseAtomF, parseCastF, binopOfTok, binopTokPrec])
+  exact oraclePipeline_of_simple srcScratchIso toks spScratchIso cpScratchIso
+    hl hp desugar_spScratchIso (by decide) rfl
+
+set_option maxRecDepth 2048 in
+private theorem parse_srcLiveStep :
+    oraclePipeline srcLiveStep =
+      some ({ fns := cpLiveStep.fns.map addSimpleExtraLocals, tableBytes := zeroBytes 4096 },
+            zeroBytes 4096) := by
+  let toks : List Token := [.at, .ident "step", .ident "fn", .ident "step", .lparen, .rparen,
+    .arrow, .ident "i32", .lbrace,
+    .ident "let", .ident "x", .colon, .ident "i32", .assign, .ident "input", .lbracket, .num 0, .rbracket, .semi,
+    .ident "let", .ident "y", .colon, .ident "i32", .assign, .ident "x", .plus, .num 13, .semi,
+    .ident "state", .lbracket, .num 0, .rbracket, .assign, .ident "y", .semi,
+    .ident "output", .lbracket, .num 0, .rbracket, .assign, .ident "y", .semi,
+    .ident "return", .ident "y", .semi, .rbrace]
+  have hl : lex srcLiveStep = some toks := by decide
+  have hp : parse toks = some spLiveStep := parse_of_sym toks 40 (by decide) spLiveStep.fns (fun f => by
+    simp [toks, spLiveStep, parseFnListF, parseFnF, parseAttrsF, allowedSurfaceAttr,
+      parseParamListF, parseTyF, parseStmtF, parseStmtListF, parseExprF, parseLoopF,
+      parsePrimaryF, parseAtomF, parseCastF, binopOfTok, binopTokPrec, typeName])
+  exact oraclePipeline_of_simple srcLiveStep toks spLiveStep cpLiveStep
+    hl hp desugar_spLiveStep (by decide) rfl
+
+private def comptimeElabFns : List CoreFn :=
+  [{ name := "ct_magic", kind := .pure, isComptime := true,
+     params := [], locals := [("__call_void", .void), ("__comptime_flag0", .i64)],
+     slices := [], retTy := .i32,
+     body := .returnStmt (.binop .i32 .add (.lit .i32 17) (.lit .i32 25)) },
+   { name := "use_ct", kind := .pure, isComptime := false,
+     params := [("x", .i32)],
+     locals := [("k", .i32), ("__call_void", .void), ("__comptime_flag0", .i64)],
+     slices := [], retTy := .i32,
+     body := .seq (.assign "k" (.lit .i32 0))
+       (.seq (.assign "k" (.lit .i32 42))
+             (.returnStmt (.binop .i32 .add (.var "x") (.var "k")))) }]
+
+set_option maxRecDepth 2048 in
+private theorem parse_srcComptime :
+    oraclePipeline srcComptime =
+      some ({ fns := comptimeElabFns, tableBytes := zeroBytes 4096 }, zeroBytes 4096) := by
+  let toks : List Token := [.at, .ident "comptime", .at, .ident "pure", .ident "fn", .ident "ct_magic",
+    .lparen, .rparen, .arrow, .ident "i32", .lbrace, .ident "return", .num 17, .plus, .num 25, .semi, .rbrace,
+    .at, .ident "pure", .ident "fn", .ident "use_ct", .lparen, .ident "x", .colon, .ident "i32", .rparen,
+    .arrow, .ident "i32", .lbrace, .ident "let", .ident "k", .colon, .ident "i32", .assign, .num 0, .semi,
+    .at, .ident "comptime", .ident "k", .assign, .ident "ct_magic", .lparen, .rparen, .semi,
+    .ident "return", .ident "x", .plus, .ident "k", .semi, .rbrace]
+  have hl : lex srcComptime = some toks := by decide
+  have hp : parse toks = some spComptime := parse_of_sym toks 60 (by decide) spComptime.fns (fun f => by
+    simp [toks, spComptime, parseFnListF, parseFnF, parseAttrsF, allowedSurfaceAttr,
+      parseParamListF, parseTyF, parseStmtF, parseStmtListF, parseExprF, parseLoopF,
+      parsePrimaryF, parseAtomF, parseCastF, parseExprListF, binopOfTok, binopTokPrec, typeName])
+  unfold oraclePipeline
+  rw [hl, Option.bind_some, hp, Option.bind_some, desugar_spComptime, Option.bind_some]
+  unfold elaborateComptime
+  have h1 : lookupFn cpComptime "ct_magic" =
+      some { name := "ct_magic", kind := .pure, isComptime := true, params := [],
+             locals := [("__call_void", .void)], slices := [], retTy := .i32,
+             body := .returnStmt (.binop .i32 .add (.lit .i32 17) (.lit .i32 25)) } := by
+    simp [cpComptime, lookupFn]
+  have h2 : evalPure cpComptime "ct_magic" [] defaultMem comptimeFuel = some (.scalar 42) := by
+    unfold evalPure
+    rw [h1]
+    rw [show comptimeFuel = 99999 + 1 from rfl]
+    simp only [envInit, envOfParams, List.map_cons, List.map_nil, List.nil_append,
+      evalStmt, evalExpr, Val.ofTy, Ty.scalarWidth, Val.maskToWidth, scalarOf]
+    rfl
+  have hno : loadsInCallGraph cpComptime (cpComptime.fns.length + 1)
+      (.returnStmt (.binop .i32 .add (.lit .i32 17) (.lit .i32 25))) = false := by
+    simp [cpComptime, loadsInCallGraph, exprContainsLoad]
+  have helab : ∀ tbl : List Nat,
+      elaborateFns cpComptime cpComptime.fns comptimeFuel tbl = some (comptimeElabFns, tbl, 1) := by
+    intro tbl
+    have hcf : cfFlagFor 0 = "__comptime_flag0" := by decide
+    have hac : elaborateStmt cpComptime 0 comptimeFuel tbl (.assignComptime "k" "ct_magic" .nil) =
+        some (.assign "k" (.lit .i32 42), tbl, 1) := by
+      have hsub : elaborateStmt cpComptime 0 (99999 + 1) tbl (.assignComptime "k" "ct_magic" .nil) =
+          some (.assign "k" (.lit .i32 42), tbl, 1) := by
+        simp only [elaborateStmt, h1, hno, evalClosedArgs, evalExprList, h2,
+          Option.bind_some, Bool.not_true, Bool.false_or, Bool.false_eq_true,
+          decide_true, show Ty.i32.isScalar = true from rfl,
+          show (Val.maskToWidth Ty.i32.scalarWidth 42).toNat == (42 : BitVec 128).toNat by decide,
+          ↓reduceIte]
+      exact hsub
+    have hct1 : elaborateStmt cpComptime 0 comptimeFuel tbl
+        (.returnStmt (.binop .i32 .add (.lit .i32 17) (.lit .i32 25))) =
+        some (.returnStmt (.binop .i32 .add (.lit .i32 17) (.lit .i32 25)), tbl, 0) :=
+      elaborateStmt_of_simple _ _ _ _ _ (by decide)
+    have hct2 : elaborateStmt cpComptime 0 comptimeFuel tbl
+        (.seq (.assign "k" (.lit .i32 0))
+          (.seq (.assignComptime "k" "ct_magic" .nil)
+                (.returnStmt (.binop .i32 .add (.var "x") (.var "k"))))) =
+        some (.seq (.assign "k" (.lit .i32 0))
+          (.seq (.assign "k" (.lit .i32 42))
+                (.returnStmt (.binop .i32 .add (.var "x") (.var "k")))), tbl, 1) := by
+      have ha0 : elaborateStmt cpComptime 0 comptimeFuel tbl (.assign "k" (.lit .i32 0)) =
+          some (.assign "k" (.lit .i32 0), tbl, 0) :=
+        elaborateStmt_of_simple _ _ _ _ _ (by decide)
+      have ha2 : elaborateStmt cpComptime 0 comptimeFuel tbl
+          (.returnStmt (.binop .i32 .add (.var "x") (.var "k"))) =
+          some (.returnStmt (.binop .i32 .add (.var "x") (.var "k")), tbl, 0) :=
+        elaborateStmt_of_simple _ _ _ _ _ (by decide)
+      have hsub : elaborateStmt cpComptime 0 comptimeFuel tbl
+          (.seq (.assignComptime "k" "ct_magic" .nil)
+                (.returnStmt (.binop .i32 .add (.var "x") (.var "k")))) =
+          some (.seq (.assign "k" (.lit .i32 42))
+                (.returnStmt (.binop .i32 .add (.var "x") (.var "k"))), tbl, 1) := by
+        unfold elaborateStmt
+        rw [hac]
+        simp only [Option.bind_some, ha2, Nat.add_zero, show 1 ≤ comptimeFuel by decide, ↓reduceIte]
+      unfold elaborateStmt
+      rw [ha0]
+      simp only [Option.bind_some, hsub, Nat.zero_add, show 1 ≤ comptimeFuel by decide, ↓reduceIte]
+    have hfn_tail : elaborateFns cpComptime [] (comptimeFuel - 1) tbl = some ([], tbl, 0) := rfl
+    have hfn2 : elaborateFns cpComptime [cpComptime.fns[1]] comptimeFuel tbl =
+        some ([comptimeElabFns[1]], tbl, 1) := by
+      have hf1 : cpComptime.fns[1] =
+          { name := "use_ct", kind := .pure, isComptime := false,
+            params := [("x", .i32)],
+            locals := [("k", .i32), ("__call_void", .void)], slices := [], retTy := .i32,
+            body := .seq (.assign "k" (.lit .i32 0))
+              (.seq (.assignComptime "k" "ct_magic" .nil)
+                    (.returnStmt (.binop .i32 .add (.var "x") (.var "k")))) } := rfl
+      rw [hf1]
+      unfold elaborateFns
+      dsimp only
+      rw [hct2]
+      simp only [Option.bind_some, hfn_tail, Option.map_some, Nat.add_zero,
+        comptimeElabFns, comptimeForVars, comptimeDepth,
+        List.range_succ, List.map_nil, List.nil_append, List.append_nil, List.contains]
+      rfl
+    unfold elaborateFns
+    change (elaborateStmt cpComptime 0 comptimeFuel tbl _).bind _ = _
+    rw [hct1]
+    simp only [Option.bind_some, Nat.sub_zero]
+    change (elaborateFns cpComptime [cpComptime.fns[1]] comptimeFuel tbl).map _ = _
+    rw [hfn2]
+    simp only [Option.map_some, Nat.zero_add, comptimeElabFns, comptimeForVars, comptimeDepth, hcf,
+      List.range_succ, List.range_zero, List.map_cons, List.map_nil, List.nil_append,
+      List.filter_cons, List.filter_nil]
+    rfl
+  rw [helab]
+  simp only [Option.map_some, ofBytesList_map_toNat_ofNat, cpComptime, paddedTable_empty]
+
+private def bakeElabFns : List CoreFn :=
+  [{ name := "bake_demo", kind := .init, isComptime := false,
+     params := [], locals := [("__call_void", .void), ("__comptime_flag0", .i64)],
+     slices := [], retTy := .void, body := .skip }]
+
+private def bakedTableBytes : ByteArray :=
+  ofBytesList (33 :: 67 :: List.replicate 4094 0)
+
+set_option maxRecDepth 2048 in
+private theorem parse_srcBakeLut4 :
+    oraclePipeline srcBakeLut4 =
+      some ({ fns := bakeElabFns, tableBytes := bakedTableBytes }, bakedTableBytes) := by
+  let toks : List Token := [.at, .ident "init", .ident "fn", .ident "bake_demo", .lparen, .rparen,
+    .lbrace, .ident "bake_lut4", .lparen, .num 0, .comma, .num 1, .comma, .num 2, .comma,
+    .num 3, .comma, .num 4, .rparen, .semi, .rbrace]
+  have hl : lex srcBakeLut4 = some toks := by decide
+  have hp : parse toks = some spBakeLut4 := parse_of_sym toks 30 (by decide) spBakeLut4.fns (fun f => by
+    simp [toks, spBakeLut4, parseFnListF, parseFnF, parseAttrsF, allowedSurfaceAttr,
+      parseParamListF, parseStmtF, parseStmtListF, parseExprF, parseLoopF,
+      parsePrimaryF, parseAtomF, parseCastF, parseExprListF, binopOfTok, binopTokPrec])
+  unfold oraclePipeline
+  rw [hl, Option.bind_some, hp, Option.bind_some, desugar_spBakeLut4, Option.bind_some]
+  unfold elaborateComptime
+  have htbl0 : (byteList (paddedTable cpBakeLut4.tableBytes)).map UInt8.toNat =
+      List.replicate 4096 0 := by
+    simp only [cpBakeLut4, paddedTable_empty, zeroBytes, byteList_ofBytesList,
+      List.map_replicate, UInt8.toNat_zero]
+  have hpack : packLut4 [1, 2, 3, 4] = [33, 67] := by decide
+  have hdrop : (List.replicate 4096 (0 : Nat)).drop 2 = List.replicate 4094 0 := by
+    simp only [List.drop_replicate]
+  have hmap : ([33, 67] ++ List.replicate 4094 0).map UInt8.ofNat =
+      (33 : UInt8) :: 67 :: List.replicate 4094 0 := by
+    simp only [List.map_append, List.map_cons, List.map_nil, List.map_replicate]; rfl
+  have heval : evalClosedArgs (.cons (.lit .i32 1) (.cons (.lit .i32 2)
+      (.cons (.lit .i32 3) (.cons (.lit .i32 4) .nil)))) =
+      some ([.scalar 1, .scalar 2, .scalar 3, .scalar 4], 0) := by decide
+  rw [htbl0]
+  simp only [cpBakeLut4, elaborateFns, elaborateStmt, heval, Option.bind_some, Option.map_some,
+    List.any_cons, List.any_nil, List.map_cons, List.map_nil,
+    show BitVec.toNat (1 : BitVec 128) = 1 from rfl,
+    show BitVec.toNat (2 : BitVec 128) = 2 from rfl,
+    show BitVec.toNat (3 : BitVec 128) = 3 from rfl,
+    show BitVec.toNat (4 : BitVec 128) = 4 from rfl,
+    hpack, List.length_replicate, List.length_cons, List.length_nil, Nat.zero_add,
+    List.take_zero, List.nil_append, hdrop, hmap,
+    show ¬ (4096 < 0 + 2) by decide, ↓reduceIte,
+    show ¬ (16 ≤ (1 : Nat)) by decide, show ¬ (16 ≤ (2 : Nat)) by decide,
+    show ¬ (16 ≤ (3 : Nat)) by decide, show ¬ (16 ≤ (4 : Nat)) by decide,
+    Bool.not_true, Bool.or_false, Bool.false_eq_true, decide_false]
+  have hcf : cfFlagFor 0 = "__comptime_flag0" := by decide
+  simp only [bakeElabFns, bakedTableBytes, comptimeForVars, comptimeDepth,
+    List.range_succ, List.range_zero, List.map_cons, List.map_nil, List.nil_append,
+    hcf, List.filter_cons, List.filter_nil]
+  rfl
+
+-- Surface-syntax lock: banned tuning hints fail parsing (`oraclePipeline = none`).
+/-! ## 4. Individual concrete feature evaluation witnesses (zero hypotheses) -/
+
+theorem witness_v128_sat :
+    (oraclePipeline srcV128Sat).bind (fun (p, _) =>
+      evalPure p "sat8_demo" [.scalar 100, .scalar 100] avEmptyMem 20) =
+    some (.scalar 127) := by
+  rw [parse_srcV128Sat, Option.bind_some]
+  dsimp only
+  rw [evalPure_tableBytes_irrel _ (zeroBytes 4096) ByteArray.empty]
+  decide
+
+theorem witness_fix16_mul :
+    (oraclePipeline srcFix16Mul).bind (fun (p, _) =>
+      evalPure p "fix16_mul_demo" [.scalar 384, .scalar 512] avEmptyMem 20) =
+    some (.scalar 768) := by
+  rw [parse_srcFix16Mul, Option.bind_some]
+  dsimp only
+  rw [evalPure_tableBytes_irrel _ (zeroBytes 4096) ByteArray.empty]
+  decide
+
+theorem witness_morton_attr :
+    (oraclePipeline srcMortonAttr).bind (fun (p, _) =>
+      evalPure p "morton_demo" [.scalar 5] avEmptyMem 20) =
+    some (.scalar 1285) := by
+  rw [parse_srcMortonAttr, Option.bind_some]
+  dsimp only
+  rw [evalPure_tableBytes_irrel _ (zeroBytes 4096) ByteArray.empty]
+  decide
+
+theorem witness_comptime :
+    (oraclePipeline srcComptime).bind (fun (p, _) =>
+      evalPure p "use_ct" [.scalar 8] avEmptyMem 20) =
+    some (.scalar 50) := by
+  rw [parse_srcComptime, Option.bind_some]
+  dsimp only
+  rw [evalPure_tableBytes_irrel _ (zeroBytes 4096) ByteArray.empty]
+  decide
+
+theorem witness_bake_lut4 :
+    (oraclePipeline srcBakeLut4).map (fun (_, tb) =>
+      (byteList tb).take 2) =
+    some [33, 67] := by
+  rw [parse_srcBakeLut4]
+  simp only [Option.map_some, bakedTableBytes, byteList_ofBytesList, List.take_succ_cons, List.take_zero]
+
+theorem witness_match :
+    (oraclePipeline srcMatch).bind (fun (p, _) =>
+      evalPure p "match_demo" [.scalar 0] avEmptyMem 20) = some (.scalar 10) ∧
+    (oraclePipeline srcMatch).bind (fun (p, _) =>
+      evalPure p "match_demo" [.scalar 1] avEmptyMem 20) = some (.scalar 20) ∧
+    (oraclePipeline srcMatch).bind (fun (p, _) =>
+      evalPure p "match_demo" [.scalar 9] avEmptyMem 20) = some (.scalar 30) := by
+  rw [parse_srcMatch, Option.bind_some]
+  dsimp only
+  rw [evalPure_tableBytes_irrel _ (zeroBytes 4096) ByteArray.empty]
+  exact ⟨by decide, by decide, by decide⟩
+
+theorem witness_while :
+    (oraclePipeline srcWhile).bind (fun (p, _) =>
+      evalPure p "while_demo" [.scalar 5] avEmptyMem 40) =
+    some (.scalar 10) := by
+  rw [parse_srcWhile, Option.bind_some]
+  dsimp only
+  rw [evalPure_tableBytes_irrel _ (zeroBytes 4096) ByteArray.empty]
+  decide
+
+private def scratchIsoElab : CoreProg :=
+  { fns := cpScratchIso.fns.map addSimpleExtraLocals, tableBytes := zeroBytes 4096 }
+
+theorem witness_scratch_isolation (mem : Mem) (hwf : mem.WF) :
+    ∃ m2 cov,
+      evalStep scratchIsoElab "scratch_step" mem 20 = some (m2, cov, .voidVal) ∧
+      m2.state = mem.state ∧
+      stateHash m2 = stateHash mem ∧
+      (byteList m2.scratch).take 4 = [99, 0, 0, 0] := by
+  let slScr : SliceRef := ⟨.scratch, 0, 256, true⟩
+  let slStore : SliceRef := ⟨.scratch, 0, 4, true⟩
+  have hscr_len : (byteList mem.scratch).length = 256 := by
+    simpa [getSeg, segSize] using hwf .scratch
+  have hsc_inb : slStore.inBounds mem = true := by
+    unfold SliceRef.inBounds; simp [slStore, getSeg, hscr_len]
+  have hsb : storeBytes .step mem slStore (encodeScalar .i32 99)
+      (List.filter (fun o => !(o == slScr)) [slScr]) =
+      some (writeSegBytes mem slStore [99, 0, 0, 0]) := by
+    unfold storeBytes storeBytesDisjoint
+    have hdisj : (List.filter (fun o => !(o == slScr)) [slScr]) = [] := by decide
+    have henc : byteList (encodeScalar .i32 99) = [99, 0, 0, 0] := by decide
+    rw [henc]
+    simp [slStore, hsc_inb, hdisj, canWrite, canAccess]
+  have hfn_eq : lookupFn scratchIsoElab "scratch_step" =
+      some { name := "scratch_step", kind := .step, isComptime := false, params := [],
+             locals := [("__call_void", .void), ("__comptime_flag0", .i64)],
+             slices := [slScr], retTy := .void,
+             body := .store slScr (.lit .i32 0) .i32 (.lit .i32 99) } := by
+    have hcf : cfFlagFor 0 = "__comptime_flag0" := by decide
+    simp [scratchIsoElab, cpScratchIso, addSimpleExtraLocals, comptimeForVars,
+      comptimeDepth, hcf, lookupFn, slScr]
+  refine ⟨writeSegBytes mem slStore [99, 0, 0, 0], covScratch, ?_, rfl, rfl, ?_⟩
+  · unfold evalStep
+    rw [hfn_eq]
+    have h0 : evalExpr .step [slScr]
+        (envInit { name := "scratch_step", kind := .step, isComptime := false, params := [],
+                   locals := [("__call_void", .void), ("__comptime_flag0", .i64)],
+                   slices := [slScr], retTy := .void,
+                   body := .store slScr (.lit .i32 0) .i32 (.lit .i32 99) } []) mem
+        (.lit .i32 0) = some (.scalar 0, 0) := by
+      simp [evalExpr, Val.ofTy, Ty.scalarWidth, Val.maskToWidth]
+    have h99 : evalExpr .step [slScr]
+        (envInit { name := "scratch_step", kind := .step, isComptime := false, params := [],
+                   locals := [("__call_void", .void), ("__comptime_flag0", .i64)],
+                   slices := [slScr], retTy := .void,
+                   body := .store slScr (.lit .i32 0) .i32 (.lit .i32 99) } []) mem
+        (.lit .i32 99) = some (.scalar 99, 0) := by
+      simp [evalExpr, Val.ofTy, Ty.scalarWidth, Val.maskToWidth]
+    have hstmt : evalStmt scratchIsoElab 20 .step [slScr]
+        (envInit { name := "scratch_step", kind := .step, isComptime := false, params := [],
+                   locals := [("__call_void", .void), ("__comptime_flag0", .i64)],
+                   slices := [slScr], retTy := .void,
+                   body := .store slScr (.lit .i32 0) .i32 (.lit .i32 99) } []) mem
+        (.store slScr (.lit .i32 0) .i32 (.lit .i32 99)) =
+        some (envInit { name := "scratch_step", kind := .step, isComptime := false, params := [],
+                        locals := [("__call_void", .void), ("__comptime_flag0", .i64)],
+                        slices := [slScr], retTy := .void,
+                        body := .store slScr (.lit .i32 0) .i32 (.lit .i32 99) } [],
+              writeSegBytes mem slStore [99, 0, 0, 0], covScratch, .normal) := by
+      rw [show (20 : Nat) = 19 + 1 from rfl]; unfold evalStmt; dsimp only
+      rw [h0, h99]
+      simp only [scalarOf, show BitVec.toNat (0 : BitVec 128) = 0 from rfl,
+        show slScr.len = 256 from rfl, show slScr.off = 0 from rfl,
+        Ty.sizeOf, Nat.zero_add, show 4 ≤ 256 by decide, ↓reduceIte,
+        show { slScr with off := 0, len := 4 } = slStore from rfl, hsb]
+      simp [slScr, slStore, BitVec.zero_or]
+    dsimp only
+    rw [hstmt]
+  · simp [writeSegBytes, slStore, getSeg, setSeg, byteList_ofBytesList]
+
+/-! ## 5. Top-level anti-vacuity theorems 2–7 -/
+
+/-- Helper: compile any elaborated simple/concrete program whose metadata passes
+    `checkProg`, `progSize ≤ 1000`, and `ExportNamesOk`. -/
+private theorem compile_of_pipeline_ok (src : ByteArray) (p : CoreProg) (tb : ByteArray)
+    (hp : oraclePipeline src = some (p, tb))
+    (hchk : checkProg { fns := p.fns, tableBytes := ByteArray.empty } = true)
+    (hsz : progSize { fns := p.fns, tableBytes := ByteArray.empty } ≤ 1000)
+    (hnd : listNoDup (p.fns.map (fun f => sanitizeExportName f.name)) = true)
+    (hnm : p.fns.all (fun f => !(sanitizeExportName f.name == "memory")) = true) :
+    ∃ wasmBytes mod,
+      compileSourceToWasm src = some wasmBytes ∧
+      passesBinaryAudit wasmBytes = true ∧
+      decodeAuditWasm wasmBytes = some mod ∧
+      wellFormedAudit mod = true := by
+  let p' : CoreProg := { p with tableBytes := tb }
+  have hchk' : checkProg p' = true := by
+    change checkProg { fns := p.fns, tableBytes := tb } = true
+    rw [checkProg_tableBytes_irrel p.fns tb ByteArray.empty]
+    exact hchk
+  have hsz' : progSize p' ≤ 1000 := hsz
+  have hnd' : (p'.fns.map (fun f => sanitizeExportName f.name)).Nodup :=
+    (listNoDup_iff_nodup _).mp hnd
+  have hnm' : ∀ f ∈ p'.fns, sanitizeExportName f.name ≠ "memory" := fun f hf => by
+    have h1 := List.all_eq_true.mp hnm f hf
+    simp only [Bool.not_eq_true', beq_eq_false_iff_ne] at h1
+    exact h1
+  obtain ⟨hwf, hdec, hpa⟩ := compileDev_total p' hsz' ⟨hnd', hnm'⟩
+  have hcomp : compileSourceToWasm src = some (compileDevBytes p') := by
+    unfold compileSourceToWasm
+    rw [hp]
+    simp only [Option.bind_some, p', hchk', decide_eq_true hsz', hnd, hnm, Bool.and_true, ↓reduceIte]
+  exact ⟨compileDevBytes p', compileDev p', hcomp, hpa, hdec, hwf⟩
+
+/-- **Anti-Vacuity Theorem 2 (`av_totality_and_wire_format`)**:
+    Zero-hypothesis totality + wire-format certificate:
+    all 9 concrete `.Wrela` feature programs compile end-to-end from raw source
+    `ByteArray`s to audited, structurally valid `.wasm` binaries that decode via
+    `decodeAuditWasm` to `wellFormedAudit` modules. -/
+theorem av_totality_and_wire_format :
+    (∀ src ∈ [srcV128Sat, srcFix16Mul, srcMortonAttr, srcComptime,
+              srcBakeLut4, srcMatch, srcWhile, srcScratchIso, srcLiveStep],
+      ∃ wasmBytes mod,
+        compileSourceToWasm src = some wasmBytes ∧
+        passesBinaryAudit wasmBytes = true ∧
+        decodeAuditWasm wasmBytes = some mod ∧
+        wellFormedAudit mod = true) := by
+  intro src hmem
+  simp only [List.mem_cons, List.not_mem_nil, or_false] at hmem
+  rcases hmem with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
+  · exact compile_of_pipeline_ok _ _ _ parse_srcV128Sat (by decide) (by decide) (by decide) (by decide)
+  · exact compile_of_pipeline_ok _ _ _ parse_srcFix16Mul (by decide) (by decide) (by decide) (by decide)
+  · exact compile_of_pipeline_ok _ _ _ parse_srcMortonAttr (by decide) (by decide) (by decide) (by decide)
+  · exact compile_of_pipeline_ok _ _ _ parse_srcComptime (by decide) (by decide) (by decide) (by decide)
+  · exact compile_of_pipeline_ok _ _ _ parse_srcBakeLut4 (by decide) (by decide) (by decide) (by decide)
+  · exact compile_of_pipeline_ok _ _ _ parse_srcMatch (by decide) (by decide) (by decide) (by decide)
+  · exact compile_of_pipeline_ok _ _ _ parse_srcWhile (by decide) (by decide) (by decide) (by decide)
+  · exact compile_of_pipeline_ok _ _ _ parse_srcScratchIso (by decide) (by decide) (by decide) (by decide)
+  · exact compile_of_pipeline_ok _ _ _ parse_srcLiveStep (by decide) (by decide) (by decide) (by decide)
+
+/-- **Anti-Vacuity Theorem 3 (`av_termination_and_determinism`)**:
+    Any `RuntimeProgOk` program is fuel-independently deterministic (`m1 = m2`,
+    `v1 = v2`, `stateHash m1 = stateHash m2`) AND compiles to a Wasm module
+    whose execution on `wasmMemOf mem` terminates within finite `wfuel`
+    without trapping and matches both the return value and linear memory. -/
+theorem av_termination_and_determinism (prog : CoreProg) (name : String)
+    (mem : Mem) (fuel1 fuel2 : Nat)
+    (m1 m2 : Mem) (c1 c2 : CovMask) (v1 v2 : Val)
+    (hok : RuntimeProgOk prog) (hwf : mem.WF)
+    (h1 : evalStep prog name mem fuel1 = some (m1, c1, v1))
+    (h2 : evalStep prog name mem fuel2 = some (m2, c2, v2)) :
+    m1 = m2 ∧ v1 = v2 ∧ stateHash m1 = stateHash m2 ∧
+    ∃ (mod : AuditModule) (f : CoreFn) (wfuel : Nat),
+      lookupFn prog name = some f ∧
+      decodeAuditWasm (compileDevBytes prog) = some mod ∧
+      evalWasmCallMem mod (sanitizeExportName name)
+        (f.params.map (fun p => WVal.zeroOf (tyToWTy p.2)))
+        (wasmMemOf mem) wfuel =
+        some ([wasmValOfTy f.retTy v1], wasmMemOf m1) := by
+  have hstep_mono : ∀ fa fb r, fa ≤ fb → evalStep prog name mem fa = some r →
+      evalStep prog name mem fb = some r := by
+    intro fa fb r hle ha
+    unfold evalStep at ha ⊢
+    cases hlu : lookupFn prog name with
+    | none => simp [hlu] at ha
+    | some f =>
+        simp only [hlu] at ha ⊢
+        cases hb : evalStmt prog fa f.kind f.slices (envInit f []) mem f.body with
+        | none => simp [hb] at ha
+        | some rb =>
+            rw [(evalStmt_fuel_mono prog fa fb hle).1 _ _ _ _ _ _ hb]
+            simpa [hb] using ha
+  have heq : (m1, c1, v1) = (m2, c2, v2) := by
+    rcases Nat.le_total fuel1 fuel2 with hle | hle
+    · exact eval_deterministic (hstep_mono fuel1 fuel2 _ hle h1) h2
+    · exact eval_deterministic h1 (hstep_mono fuel2 fuel1 _ hle h2)
+  obtain ⟨rfl, rfl, rfl⟩ := heq
+  obtain ⟨mod, f, wfuel, hlu, _, hdec, hcall, _, _⟩ :=
+    compileDev_sound_step_mem prog name mem fuel1 m1 c1 v1 hok hwf h1
+  exact ⟨rfl, rfl, rfl, mod, f, wfuel, hlu, hdec, hcall⟩
+
+/-- **Anti-Vacuity Theorem 4a (`av_inhabitation_all_features`)**:
+    Zero-hypothesis constructive inhabitation witnesses across all core `.Wrela`
+    features (`v128` saturation, `fix16` multiply, `@morton`, `@comptime`,
+    `@bake_lut4`, `match`, `while`, and `scratch` isolation). -/
+theorem av_inhabitation_all_features :
+    ((oraclePipeline srcV128Sat).bind (fun (p, _) =>
+        evalPure p "sat8_demo" [.scalar 100, .scalar 100] avEmptyMem 20) = some (.scalar 127)) ∧
+    ((oraclePipeline srcFix16Mul).bind (fun (p, _) =>
+        evalPure p "fix16_mul_demo" [.scalar 384, .scalar 512] avEmptyMem 20) = some (.scalar 768)) ∧
+    ((oraclePipeline srcMortonAttr).bind (fun (p, _) =>
+        evalPure p "morton_demo" [.scalar 5] avEmptyMem 20) = some (.scalar 1285)) ∧
+    ((oraclePipeline srcComptime).bind (fun (p, _) =>
+        evalPure p "use_ct" [.scalar 8] avEmptyMem 20) = some (.scalar 50)) ∧
+    ((oraclePipeline srcBakeLut4).map (fun (_, tb) => (byteList tb).take 2) = some [33, 67]) ∧
+    ((oraclePipeline srcMatch).bind (fun (p, _) =>
+        evalPure p "match_demo" [.scalar 1] avEmptyMem 20) = some (.scalar 20)) ∧
+    ((oraclePipeline srcWhile).bind (fun (p, _) =>
+        evalPure p "while_demo" [.scalar 5] avEmptyMem 40) = some (.scalar 10)) ∧
+    (∀ mem : Mem, mem.WF → ∃ m2 cov,
+        evalStep scratchIsoElab "scratch_step" mem 20 = some (m2, cov, .voidVal) ∧
+        m2.state = mem.state ∧ stateHash m2 = stateHash mem ∧
+        (byteList m2.scratch).take 4 = [99, 0, 0, 0]) :=
+  ⟨witness_v128_sat, witness_fix16_mul, witness_morton_attr, witness_comptime,
+   witness_bake_lut4, witness_match.2.1, witness_while, witness_scratch_isolation⟩
+
+-- Surface-syntax lock: banned tuning hints fail parsing (`oraclePipeline = none`).
+set_option maxRecDepth 2048 in
+private theorem parse_bad_unroll : oraclePipeline srcBadUnroll = none := by
+  let toks : List Token := [.at, .ident "unroll", .at, .ident "pure", .ident "fn", .ident "f",
+    .lparen, .rparen, .arrow, .ident "i32", .lbrace, .ident "return", .num 1, .semi, .rbrace]
+  have hl : lex srcBadUnroll = some toks := by decide
+  have hp : parse toks = none := parse_none_of_sym toks 6 (by decide) (fun f => by
+    simp [toks, parseFnListF, parseFnF, parseAttrsF, allowedSurfaceAttr])
+  simp [oraclePipeline, hl, hp]
+
+set_option maxRecDepth 2048 in
+private theorem parse_bad_slice : oraclePipeline srcBadSlice = none := by
+  let toks : List Token := [.at, .ident "slice", .at, .ident "pure", .ident "fn", .ident "f",
+    .lparen, .rparen, .arrow, .ident "i32", .lbrace, .ident "return", .num 1, .semi, .rbrace]
+  have hl : lex srcBadSlice = some toks := by decide
+  have hp : parse toks = none := parse_none_of_sym toks 6 (by decide) (fun f => by
+    simp [toks, parseFnListF, parseFnF, parseAttrsF, allowedSurfaceAttr])
+  simp [oraclePipeline, hl, hp]
+
+set_option maxRecDepth 2048 in
+private theorem parse_bad_bitslice : oraclePipeline srcBadBitslice = none := by
+  let toks : List Token := [.at, .ident "bitslice", .at, .ident "pure", .ident "fn", .ident "f",
+    .lparen, .rparen, .arrow, .ident "i32", .lbrace, .ident "return", .num 1, .semi, .rbrace]
+  have hl : lex srcBadBitslice = some toks := by decide
+  have hp : parse toks = none := parse_none_of_sym toks 6 (by decide) (fun f => by
+    simp [toks, parseFnListF, parseFnF, parseAttrsF, allowedSurfaceAttr])
+  simp [oraclePipeline, hl, hp]
+
+set_option maxRecDepth 2048 in
+private theorem parse_bad_incremental : oraclePipeline srcBadIncremental = none := by
+  let toks : List Token := [.at, .ident "incremental", .at, .ident "pure", .ident "fn", .ident "f",
+    .lparen, .rparen, .arrow, .ident "i32", .lbrace, .ident "return", .num 1, .semi, .rbrace]
+  have hl : lex srcBadIncremental = some toks := by decide
+  have hp : parse toks = none := parse_none_of_sym toks 6 (by decide) (fun f => by
+    simp [toks, parseFnListF, parseFnF, parseAttrsF, allowedSurfaceAttr])
+  simp [oraclePipeline, hl, hp]
+
+set_option maxRecDepth 2048 in
+private theorem parse_bad_fuse_ticks : oraclePipeline srcBadFuseTicks = none := by
+  let toks : List Token := [.at, .ident "fuse_ticks", .at, .ident "pure", .ident "fn", .ident "f",
+    .lparen, .rparen, .arrow, .ident "i32", .lbrace, .ident "return", .num 1, .semi, .rbrace]
+  have hl : lex srcBadFuseTicks = some toks := by decide
+  have hp : parse toks = none := parse_none_of_sym toks 6 (by decide) (fun f => by
+    simp [toks, parseFnListF, parseFnF, parseAttrsF, allowedSurfaceAttr])
+  simp [oraclePipeline, hl, hp]
+
+/-- **Anti-Vacuity Theorem 4b (`av_surface_lock_rejects_hints`)**:
+    Zero-hypothesis proof that all 5 banned manual tuning hints (`@unroll`,
+    `@slice`, `@bitslice`, `@incremental`, `@fuse_ticks`) are rejected at
+    parse time (`compileSourceToWasm = none`). -/
+theorem av_surface_lock_rejects_hints :
+    compileSourceToWasm srcBadUnroll = none ∧
+    compileSourceToWasm srcBadSlice = none ∧
+    compileSourceToWasm srcBadBitslice = none ∧
+    compileSourceToWasm srcBadIncremental = none ∧
+    compileSourceToWasm srcBadFuseTicks = none := by
+  simp [compileSourceToWasm, parse_bad_unroll, parse_bad_slice, parse_bad_bitslice,
+    parse_bad_incremental, parse_bad_fuse_ticks]
+
+-- Symbolic live-step program used by Theorems 5 and 7.
+private def liveStepFns : List CoreFn :=
+  cpLiveStep.fns.map addSimpleExtraLocals
+
+private def liveStepProg : CoreProg :=
+  { fns := liveStepFns, tableBytes := zeroBytes 4096 }
+
+private def inputBufOfU8 (b : UInt8) : ByteArray :=
+  ofBytesList (b :: List.replicate 1023 0)
+
+theorem runtimeProgOk_liveStepProg : RuntimeProgOk liveStepProg := by
+  have hchk : checkProg { fns := liveStepFns, tableBytes := ByteArray.empty } = true := by decide
+  have hsz : progSize { fns := liveStepFns, tableBytes := ByteArray.empty } ≤ 1000 := by decide
+  refine ⟨hchk, hsz, by decide, ⟨by decide, ?_⟩, ?_⟩
+  · intro f hf
+    have h1 : liveStepFns.all (fun f => !(sanitizeExportName f.name == "memory")) = true := by decide
+    have h2 := List.all_eq_true.mp h1 f hf
+    simp only [Bool.not_eq_true', beq_eq_false_iff_ne] at h2
+    exact h2
+  · intro f hf
+    have hlen : liveStepProg.fns.length = 1 := by decide
+    obtain ⟨idx, hidx, rfl⟩ := List.mem_iff_getElem.mp hf
+    rw [hlen] at hidx
+    have hi0 : idx = 0 := by omega
+    subst hi0
+    have hf0 : liveStepProg.fns[0]'(by omega) =
+        { name := "step", kind := .step, isComptime := false, params := [],
+          locals := [("x", .i32), ("y", .i32), ("__call_void", .void), ("__comptime_flag0", .i64)],
+          slices := [⟨.input, 0, 1024, false⟩, ⟨.state, 0, 1024, true⟩, ⟨.output, 0, 1024, true⟩],
+          retTy := .i32,
+          body :=
+            .seq (.assign "x" (.loadE .input (.lit .i32 0) .i32))
+            (.seq (.assign "y" (.binop .i32 .add (.var "x") (.lit .i32 13)))
+            (.seq (.store ⟨.state, 0, 1024, true⟩ (.lit .i32 0) .i32 (.var "y"))
+            (.seq (.store ⟨.output, 0, 1024, true⟩ (.lit .i32 0) .i32 (.var "y"))
+                  (.returnStmt (.var "y"))))) } := by
+      have hcf : cfFlagFor 0 = "__comptime_flag0" := by decide
+      simp [liveStepProg, liveStepFns, cpLiveStep, addSimpleExtraLocals, comptimeForVars, comptimeDepth, hcf]
+    rw [hf0]
+    refine ⟨by decide, ?_, by decide, by decide, ?_⟩
+    · intro p hp
+      simp only [List.nil_append, List.mem_cons, List.not_mem_nil, or_false] at hp
+      rcases hp with rfl | rfl | rfl | rfl <;> decide
+    · change runtimeStmtOk liveStepProg _ _ false _ = true
+      have hrt : runtimeStmtOk { fns := liveStepFns, tableBytes := ByteArray.empty }
+          [("x", .i32), ("y", .i32), ("__call_void", .void), ("__comptime_flag0", .i64)] .i32 false
+          (.seq (.assign "x" (.loadE .input (.lit .i32 0) .i32))
+            (.seq (.assign "y" (.binop .i32 .add (.var "x") (.lit .i32 13)))
+            (.seq (.store ⟨.state, 0, 1024, true⟩ (.lit .i32 0) .i32 (.var "y"))
+            (.seq (.store ⟨.output, 0, 1024, true⟩ (.lit .i32 0) .i32 (.var "y"))
+                  (.returnStmt (.var "y")))))) = true := by decide
+      exact hrt
+
+/-- Exact symbolic evaluation of `liveStepProg` on `inputBufOfU8 k` for any
+    `k` with `k.toNat + 13 < 256` (zero kernel unrolling of 1024-byte arrays). -/
+theorem evalStep_liveStep (k : UInt8) (hk : k.toNat + 13 < 256) :
+    let initMem := memOfRawBytes (zeroBytes 1024) (inputBufOfU8 k) (zeroBytes 4096)
+    let resByte := UInt8.ofNat (k.toNat + 13)
+    ∃ m2 cov,
+      evalStep liveStepProg "step" initMem 30 =
+        some (m2, cov, .scalar (BitVec.ofNat 128 (k.toNat + 13))) ∧
+      m2.state = ofBytesList (resByte :: List.replicate 1023 0) ∧
+      m2.output = ofBytesList (resByte :: List.replicate 1023 0) := by
+  intro initMem resByte
+  let slIn : SliceRef := ⟨.input, 0, 1024, false⟩
+  let slSt : SliceRef := ⟨.state, 0, 1024, true⟩
+  let slOut : SliceRef := ⟨.output, 0, 1024, true⟩
+  let slIn4 : SliceRef := ⟨.input, 0, 4, false⟩
+  let slSt4 : SliceRef := ⟨.state, 0, 4, true⟩
+  let slOut4 : SliceRef := ⟨.output, 0, 4, true⟩
+  have hfn : lookupFn liveStepProg "step" =
+      some { name := "step", kind := .step, isComptime := false, params := [],
+             locals := [("x", .i32), ("y", .i32), ("__call_void", .void), ("__comptime_flag0", .i64)],
+             slices := [slIn, slSt, slOut], retTy := .i32,
+             body :=
+               .seq (.assign "x" (.loadE .input (.lit .i32 0) .i32))
+               (.seq (.assign "y" (.binop .i32 .add (.var "x") (.lit .i32 13)))
+               (.seq (.store slSt (.lit .i32 0) .i32 (.var "y"))
+               (.seq (.store slOut (.lit .i32 0) .i32 (.var "y"))
+                     (.returnStmt (.var "y"))))) } := by
+    have hcf : cfFlagFor 0 = "__comptime_flag0" := by decide
+    simp [liveStepProg, liveStepFns, cpLiveStep, addSimpleExtraLocals, comptimeForVars,
+      comptimeDepth, hcf, lookupFn, slIn, slSt, slOut]
+  have hload : loadBytes .step initMem slIn4 [slIn, slSt, slOut] =
+      some (ofBytesList [k, 0, 0, 0]) := by
+    unfold loadBytes
+    have hc : canRead .step .input = true := rfl
+    have hinb : SliceRef.inBounds initMem slIn4 = true := by
+      unfold SliceRef.inBounds
+      simp only [slIn4, initMem, memOfRawBytes, getSeg, inputBufOfU8, byteList_ofBytesList,
+        List.length_cons, List.length_replicate]; decide
+    have hcont : [slIn, slSt, slOut].any (fun a => a.containsSlice slIn4) = true := by decide
+    simp only [hinb, Bool.and_true]
+    have htake : (k :: List.replicate 1023 (0 : UInt8)).take 4 = [k, 0, 0, 0] := by
+      rw [show (1023 : Nat) = 1020 + 3 from rfl,
+        List.replicate_succ, List.replicate_succ, List.replicate_succ]; rfl
+    change (if canRead .step .input && true && [slIn, slSt, slOut].any (fun a => a.containsSlice slIn4) then
+      some (ofBytesList (((byteList (inputBufOfU8 k)).drop 0).take 4)) else none) = _
+    rw [hc, hcont]
+    simp only [Bool.and_true, ↓reduceIte]
+    rw [show byteList (inputBufOfU8 k) = k :: List.replicate 1023 0 from byteList_ofBytesList _,
+      List.drop_zero, htake]
+  have hdec : decodeScalar .i32 (ofBytesList [k, 0, 0, 0]) = BitVec.ofNat 128 k.toNat := by
+    unfold decodeScalar Val.maskToWidth decodeLE
+    simp only [Ty.sizeOf, byteList_ofBytesList, List.take_succ_cons,
+      List.take_zero, List.map_cons, List.map_nil, UInt8.toNat_zero]
+    have h000 : decodeLE [0, 0, 0] = 0 := rfl
+    rw [h000]
+    have hklt : k.toNat < 256 := k.toNat_lt
+    apply BitVec.eq_of_toNat_eq
+    simp only [BitVec.toNat_ofNat, Nat.mul_zero, Nat.add_zero]
+    rw [Nat.mod_eq_of_lt (by omega : k.toNat < 2 ^ 128),
+      Nat.mod_eq_of_lt (by omega : k.toNat < 2 ^ (4 * 8)),
+      Nat.mod_eq_of_lt (by omega : k.toNat < 2 ^ 128)]
+  have hadd : evalBinop .i32 .add (BitVec.ofNat 128 k.toNat) (BitVec.ofNat 128 13) =
+      (BitVec.ofNat 128 (k.toNat + 13), 0) := by
+    have hklt : k.toNat < 256 := k.toNat_lt
+    have hmask : (Val.maskToWidth 32 (BitVec.ofNat 128 k.toNat)).toNat = k.toNat := by
+      unfold Val.maskToWidth
+      simp only [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega : k.toNat < 2 ^ 128),
+        Nat.mod_eq_of_lt (by omega : k.toNat < 2 ^ 32)]
+    have hka : Val.toIntOf .i32 (BitVec.ofNat 128 k.toNat) = (k.toNat : Int) := by
+      unfold Val.toIntOf Val.toSigned
+      have hlt31 : k.toNat < 2 ^ (32 - 1) := by omega
+      simp only [Ty.scalarWidth, Ty.isSigned, show (32 : Nat) ≠ 0 by decide, hmask, hlt31, ↓reduceIte]
+    have hkb : Val.toIntOf .i32 (BitVec.ofNat 128 13) = (13 : Int) := by decide
+    have hcp : clampPack 32 true ((k.toNat : Int) + 13) = BitVec.ofNat 32 (k.toNat + 13) := by
+      unfold clampPack
+      have hmin : min (2 ^ (32 - 1) - 1 : Int) ((k.toNat : Int) + 13) = (k.toNat : Int) + 13 := by omega
+      have hmax : max (-(2 ^ (32 - 1) : Int)) ((k.toNat : Int) + 13) = (k.toNat : Int) + 13 := by omega
+      simp only [show (32 : Nat) ≠ 0 by decide, ↓reduceIte]
+      rw [hmin, hmax]
+      apply BitVec.eq_of_toNat_eq
+      simp only [BitVec.toNat_ofInt, BitVec.toNat_ofNat]
+      have : (((k.toNat : Int) + 13) % (2 ^ 32 : Int)).toNat = (k.toNat + 13) % 2 ^ 32 := by omega
+      exact this
+    have hsat : satAdd .i32 (BitVec.ofNat 128 k.toNat) (BitVec.ofNat 128 13) =
+        BitVec.ofNat 128 (k.toNat + 13) := by
+      unfold satAdd
+      simp only [Ty.scalarWidth, Ty.isScalar, Ty.isSigned, Bool.not_true, Bool.false_eq_true,
+        show (32 : Nat) ≠ 0 by decide, ↓reduceIte, hka, hkb, hcp, BitVec.toNat_ofNat,
+        Nat.mod_eq_of_lt (by omega : k.toNat + 13 < 2 ^ 32)]
+    unfold evalBinop
+    rw [hsat]
+    simp [Ty.scalarWidth, Ty.fracBits]
+  have henc : byteList (encodeScalar .i32 (BitVec.ofNat 128 (k.toNat + 13))) = [resByte, 0, 0, 0] := by
+    unfold encodeScalar encodeLE
+    simp only [Ty.sizeOf, byteList_ofBytesList, List.map_cons, BitVec.toNat_ofNat,
+      Nat.mod_eq_of_lt (by omega : k.toNat + 13 < 2 ^ 128), Nat.div_eq_of_lt hk]
+    have hmod : (k.toNat + 13) % 256 = k.toNat + 13 := Nat.mod_eq_of_lt hk
+    simp only [resByte, hmod]
+    rfl
+  let m1 := writeSegBytes initMem slSt4 [resByte, 0, 0, 0]
+  let m2 := writeSegBytes m1 slOut4 [resByte, 0, 0, 0]
+  have hst1 : storeBytes .step initMem slSt4 (encodeScalar .i32 (BitVec.ofNat 128 (k.toNat + 13)))
+      ([slIn, slSt, slOut].filter (fun o => !(o == slSt))) = some m1 := by
+    unfold storeBytes storeBytesDisjoint
+    have hinb : SliceRef.inBounds initMem slSt4 = true := by
+      unfold SliceRef.inBounds
+      simp only [slSt4, initMem, memOfRawBytes, getSeg, zeroBytes, byteList_ofBytesList,
+        List.length_replicate]; decide
+    have hdisj : ([slIn, slSt, slOut].filter (fun o => !(o == slSt))).all
+        (SliceRef.slicesDisjoint slSt4) = true := by decide
+    rw [henc]
+    simp only [slSt4, canWrite, canAccess, hinb, hdisj, List.length_cons, List.length_nil,
+      beq_self_eq_true, Bool.and_true, ↓reduceIte, m1]
+  have hst2 : storeBytes .step m1 slOut4 (encodeScalar .i32 (BitVec.ofNat 128 (k.toNat + 13)))
+      ([slIn, slSt, slOut].filter (fun o => !(o == slOut))) = some m2 := by
+    unfold storeBytes storeBytesDisjoint
+    have hinb : SliceRef.inBounds m1 slOut4 = true := by
+      unfold SliceRef.inBounds
+      change decide (0 + 4 ≤ (byteList (zeroBytes (segSize .output))).length) = true
+      simp only [zeroBytes, segSize, byteList_ofBytesList, List.length_replicate]; decide
+    have hdisj : ([slIn, slSt, slOut].filter (fun o => !(o == slOut))).all
+        (SliceRef.slicesDisjoint slOut4) = true := by decide
+    rw [henc]
+    simp only [slOut4, canWrite, canAccess, hinb, hdisj, List.length_cons, List.length_nil,
+      beq_self_eq_true, Bool.and_true, ↓reduceIte, m2]
+  have hm2_st : m2.state = ofBytesList (resByte :: List.replicate 1023 0) := by
+    have hdrop : (List.replicate 1024 (0 : UInt8)).drop 4 = List.replicate 1020 0 := by
+      simp only [List.drop_replicate]
+    have hrep : ([resByte, 0, 0, 0] ++ List.replicate 1020 (0 : UInt8)) =
+        resByte :: List.replicate 1023 (0 : UInt8) := by
+      rw [show (1023 : Nat) = 1020 + 3 from rfl,
+        List.replicate_succ, List.replicate_succ, List.replicate_succ]; rfl
+    change ofBytesList ((byteList (zeroBytes 1024)).take 0 ++ [resByte, 0, 0, 0] ++
+      (byteList (zeroBytes 1024)).drop (0 + 4)) = _
+    rw [show byteList (zeroBytes 1024) = List.replicate 1024 0 from byteList_ofBytesList _,
+      List.take_zero, List.nil_append, Nat.zero_add, hdrop, hrep]
+  have hm2_out : m2.output = ofBytesList (resByte :: List.replicate 1023 0) := by
+    have hdrop : (List.replicate 1024 (0 : UInt8)).drop 4 = List.replicate 1020 0 := by
+      simp only [List.drop_replicate]
+    have hrep : ([resByte, 0, 0, 0] ++ List.replicate 1020 (0 : UInt8)) =
+        resByte :: List.replicate 1023 (0 : UInt8) := by
+      rw [show (1023 : Nat) = 1020 + 3 from rfl,
+        List.replicate_succ, List.replicate_succ, List.replicate_succ]; rfl
+    change ofBytesList ((byteList (zeroBytes (segSize .output))).take 0 ++ [resByte, 0, 0, 0] ++
+      (byteList (zeroBytes (segSize .output))).drop (0 + 4)) = _
+    rw [show byteList (zeroBytes (segSize .output)) = List.replicate 1024 0 from byteList_ofBytesList _,
+      List.take_zero, List.nil_append, Nat.zero_add, hdrop, hrep]
+  refine ⟨m2, 0, ?_, hm2_st, hm2_out⟩
+  unfold evalStep
+  rw [hfn]
+  let env0 : Env := [("x", .scalar 0), ("y", .scalar 0), ("__call_void", .voidVal), ("__comptime_flag0", .scalar 0)]
+  let env1 : Env := envSet env0 "x" (.scalar (BitVec.ofNat 128 k.toNat))
+  let env2 : Env := envSet env1 "y" (.scalar (BitVec.ofNat 128 (k.toNat + 13)))
+  have henv1x : envLookup env1 "x" = some (.scalar (BitVec.ofNat 128 k.toNat)) := by
+    simp [env1, env0, envSet, envLookup]
+  have henv2y : envLookup env2 "y" = some (.scalar (BitVec.ofNat 128 (k.toNat + 13))) := by
+    simp [env2, env1, env0, envSet, envLookup]
+  have h0 : Val.maskToWidth Ty.i32.scalarWidth 0 = BitVec.ofNat 128 0 := by decide
+  have h13 : Val.maskToWidth Ty.i32.scalarWidth 13 = BitVec.ofNat 128 13 := by decide
+  have he_lit0 : ∀ e m, evalExpr .step [slIn, slSt, slOut] e m (.lit .i32 0) =
+      some (.scalar (BitVec.ofNat 128 0), 0) := fun _ _ => by
+    simp [evalExpr, Val.ofTy, Ty.scalarWidth, Val.maskToWidth]
+  have he_lit13 : evalExpr .step [slIn, slSt, slOut] env1 initMem (.lit .i32 13) =
+      some (.scalar (BitVec.ofNat 128 13), 0) := by
+    simp [evalExpr, Val.ofTy, Ty.scalarWidth, Val.maskToWidth]
+  have he_varx : evalExpr .step [slIn, slSt, slOut] env1 initMem (.var "x") =
+      some (.scalar (BitVec.ofNat 128 k.toNat), 0) := by simp [evalExpr, henv1x]
+  have he_vary : ∀ m, evalExpr .step [slIn, slSt, slOut] env2 m (.var "y") =
+      some (.scalar (BitVec.ofNat 128 (k.toNat + 13)), 0) := fun _ => by simp [evalExpr, henv2y]
+  have he_load : evalExpr .step [slIn, slSt, slOut] env0 initMem (.loadE .input (.lit .i32 0) .i32) =
+      some (.scalar (BitVec.ofNat 128 k.toNat), 0) := by
+    unfold evalExpr
+    rw [he_lit0]
+    simp only [scalarOf, Option.bind_some, BitVec.toNat_ofNat, Nat.zero_mod,
+      Ty.sizeOf, show (⟨Segment.input, 0, 4, false⟩ : SliceRef) = slIn4 from rfl,
+      show ([slIn, slSt, slOut].any (fun s => s.containsSlice slIn4)) = true by decide,
+      ↓reduceIte, hload, hdec]
+  have hs1 : evalStmt liveStepProg 29 .step [slIn, slSt, slOut] env0 initMem
+      (.assign "x" (.loadE .input (.lit .i32 0) .i32)) = some (env1, initMem, 0, .normal) := by
+    rw [show (29 : Nat) = 28 + 1 from rfl]; unfold evalStmt; dsimp only; rw [he_load]
+  have he_add : evalExpr .step [slIn, slSt, slOut] env1 initMem
+      (.binop .i32 .add (.var "x") (.lit .i32 13)) =
+      some (.scalar (BitVec.ofNat 128 (k.toNat + 13)), 0) := by
+    unfold evalExpr
+    rw [he_varx, he_lit13]
+    simp only [scalarOf, hadd]; rfl
+  have hs2 : evalStmt liveStepProg 28 .step [slIn, slSt, slOut] env1 initMem
+      (.assign "y" (.binop .i32 .add (.var "x") (.lit .i32 13))) = some (env2, initMem, 0, .normal) := by
+    rw [show (28 : Nat) = 27 + 1 from rfl]; unfold evalStmt; dsimp only; rw [he_add]
+  have hs3 : evalStmt liveStepProg 27 .step [slIn, slSt, slOut] env2 initMem
+      (.store slSt (.lit .i32 0) .i32 (.var "y")) = some (env2, m1, 0, .normal) := by
+    rw [show (27 : Nat) = 26 + 1 from rfl]; unfold evalStmt; dsimp only
+    rw [he_lit0, he_vary]
+    dsimp only [scalarOf]
+    rw [ite_eq_left (show (BitVec.ofNat 128 0).toNat + Ty.i32.sizeOf ≤ slSt.len by decide)]
+    have hst1' : storeBytes .step initMem
+        { slSt with off := slSt.off + (BitVec.ofNat 128 0).toNat, len := Ty.i32.sizeOf }
+        (encodeScalar .i32 (BitVec.ofNat 128 (k.toNat + 13)))
+        ([slIn, slSt, slOut].filter (fun o => !(o == slSt))) = some m1 := hst1
+    rw [hst1']
+    simp [slSt]
+  have hs4 : evalStmt liveStepProg 26 .step [slIn, slSt, slOut] env2 m1
+      (.store slOut (.lit .i32 0) .i32 (.var "y")) = some (env2, m2, 0, .normal) := by
+    rw [show (26 : Nat) = 25 + 1 from rfl]; unfold evalStmt; dsimp only
+    rw [he_lit0, he_vary]
+    dsimp only [scalarOf]
+    rw [ite_eq_left (show (BitVec.ofNat 128 0).toNat + Ty.i32.sizeOf ≤ slOut.len by decide)]
+    have hst2' : storeBytes .step m1
+        { slOut with off := slOut.off + (BitVec.ofNat 128 0).toNat, len := Ty.i32.sizeOf }
+        (encodeScalar .i32 (BitVec.ofNat 128 (k.toNat + 13)))
+        ([slIn, slSt, slOut].filter (fun o => !(o == slOut))) = some m2 := hst2
+    rw [hst2']
+    simp [slOut]
+  have hs5 : evalStmt liveStepProg 26 .step [slIn, slSt, slOut] env2 m2
+      (.returnStmt (.var "y")) = some (env2, m2, 0, .returnF (.scalar (BitVec.ofNat 128 (k.toNat + 13)))) := by
+    rw [show (26 : Nat) = 25 + 1 from rfl]; unfold evalStmt; dsimp only; rw [he_vary]
+  have hinit : envInit
+      { name := "step", kind := .step, isComptime := false, params := [],
+        locals := [("x", .i32), ("y", .i32), ("__call_void", .void), ("__comptime_flag0", .i64)],
+        slices := [slIn, slSt, slOut], retTy := .i32,
+        body :=
+          .seq (.assign "x" (.loadE .input (.lit .i32 0) .i32))
+          (.seq (.assign "y" (.binop .i32 .add (.var "x") (.lit .i32 13)))
+          (.seq (.store slSt (.lit .i32 0) .i32 (.var "y"))
+          (.seq (.store slOut (.lit .i32 0) .i32 (.var "y"))
+                (.returnStmt (.var "y"))))) } [] = env0 := by
+    simp [envInit, envOfParams, zeroValOfTy, Val.ofTy, Ty.scalarWidth, Val.maskToWidth, env0]
+  dsimp only
+  rw [hinit]
+  have hseq4 : evalStmt liveStepProg 27 .step [slIn, slSt, slOut] env2 m1
+      (.seq (.store slOut (.lit .i32 0) .i32 (.var "y")) (.returnStmt (.var "y"))) =
+      some (env2, m2, 0, .returnF (.scalar (BitVec.ofNat 128 (k.toNat + 13)))) := by
+    rw [show (27 : Nat) = 26 + 1 from rfl]; unfold evalStmt; dsimp only; rw [hs4]; dsimp only; rw [hs5]; rfl
+  have hseq3 : evalStmt liveStepProg 28 .step [slIn, slSt, slOut] env2 initMem
+      (.seq (.store slSt (.lit .i32 0) .i32 (.var "y"))
+        (.seq (.store slOut (.lit .i32 0) .i32 (.var "y")) (.returnStmt (.var "y")))) =
+      some (env2, m2, 0, .returnF (.scalar (BitVec.ofNat 128 (k.toNat + 13)))) := by
+    rw [show (28 : Nat) = 27 + 1 from rfl]; unfold evalStmt; dsimp only; rw [hs3]; dsimp only; rw [hseq4]; rfl
+  have hseq2 : evalStmt liveStepProg 29 .step [slIn, slSt, slOut] env1 initMem
+      (.seq (.assign "y" (.binop .i32 .add (.var "x") (.lit .i32 13)))
+        (.seq (.store slSt (.lit .i32 0) .i32 (.var "y"))
+          (.seq (.store slOut (.lit .i32 0) .i32 (.var "y")) (.returnStmt (.var "y"))))) =
+      some (env2, m2, 0, .returnF (.scalar (BitVec.ofNat 128 (k.toNat + 13)))) := by
+    rw [show (29 : Nat) = 28 + 1 from rfl]; unfold evalStmt; dsimp only; rw [hs2]; dsimp only; rw [hseq3]; rfl
+  have hseq1 : evalStmt liveStepProg 30 .step [slIn, slSt, slOut] env0 initMem
+      (.seq (.assign "x" (.loadE .input (.lit .i32 0) .i32))
+        (.seq (.assign "y" (.binop .i32 .add (.var "x") (.lit .i32 13)))
+          (.seq (.store slSt (.lit .i32 0) .i32 (.var "y"))
+            (.seq (.store slOut (.lit .i32 0) .i32 (.var "y")) (.returnStmt (.var "y")))))) =
+      some (env2, m2, 0, .returnF (.scalar (BitVec.ofNat 128 (k.toNat + 13)))) := by
+    rw [show (30 : Nat) = 29 + 1 from rfl]; unfold evalStmt; dsimp only; rw [hs1]; dsimp only; rw [hseq2]; rfl
+  rw [hseq1]
+
+/-- **Anti-Vacuity Theorem 5 (`av_discrimination_witnesses`)**:
+    Zero-hypothesis discrimination witnesses proving distinct raw inputs produce
+    distinct raw output `ByteArray`s, distinct `stateHashBytes` values, AND
+    distinct compiled Wasm linear-memory outputs (ruling out any constant/trivial
+    compiler or vacuous `stateHash`). -/
+theorem av_discrimination_witnesses :
+    ∃ (wasmBytes : ByteArray) (mod : AuditModule)
+      (wfuel1 wfuel2 : Nat) (wmem1 wmem2 : List UInt8),
+      compileSourceToWasm srcLiveStep = some wasmBytes ∧
+      decodeAuditWasm wasmBytes = some mod ∧
+      evalWasmCallMem mod "step" []
+        (wasmMemOf (memOfRawBytes (zeroBytes 1024) (inputBufOfU8 1) (zeroBytes 4096))) wfuel1 =
+        some ([WVal.i32 14], wmem1) ∧
+      evalWasmCallMem mod "step" []
+        (wasmMemOf (memOfRawBytes (zeroBytes 1024) (inputBufOfU8 2) (zeroBytes 4096))) wfuel2 =
+        some ([WVal.i32 15], wmem2) ∧
+      wasmOutputBytes wmem1 ≠ wasmOutputBytes wmem2 ∧
+      stateHashBytes (wasmStateBytes wmem1) ≠ stateHashBytes (wasmStateBytes wmem2) := by
+  have hsLen : (byteList (zeroBytes 1024)).length = 1024 := by
+    simp only [zeroBytes, byteList_ofBytesList, List.length_replicate]
+  have hiLen1 : (byteList (inputBufOfU8 1)).length = 1024 := by
+    simp only [inputBufOfU8, byteList_ofBytesList, List.length_cons, List.length_replicate]
+  have hiLen2 : (byteList (inputBufOfU8 2)).length = 1024 := by
+    simp only [inputBufOfU8, byteList_ofBytesList, List.length_cons, List.length_replicate]
+  obtain ⟨m1, c1, hev1, hst1, hout1⟩ := evalStep_liveStep 1 (by decide)
+  obtain ⟨m2, c2, hev2, hst2, hout2⟩ := evalStep_liveStep 2 (by decide)
+  obtain ⟨wb1, mod1, f1, wf1, wm1, hcomp1, _, _, hdec1, hlu1, hcall1, hws1, hwo1, hwh1⟩ :=
+    compile_end_to_end srcLiveStep (zeroBytes 1024) (inputBufOfU8 1) "step" 30
+      liveStepProg (zeroBytes 4096) m1 c1 (.scalar (BitVec.ofNat 128 14))
+      hsLen hiLen1 parse_srcLiveStep runtimeProgOk_liveStepProg hev1
+  obtain ⟨wb2, mod2, f2, wf2, wm2, hcomp2, _, _, hdec2, hlu2, hcall2, hws2, hwo2, hwh2⟩ :=
+    compile_end_to_end srcLiveStep (zeroBytes 1024) (inputBufOfU8 2) "step" 30
+      liveStepProg (zeroBytes 4096) m2 c2 (.scalar (BitVec.ofNat 128 15))
+      hsLen hiLen2 parse_srcLiveStep runtimeProgOk_liveStepProg hev2
+  have hwb : wb2 = wb1 := Option.some.inj (hcomp2.symm.trans hcomp1)
+  rw [hwb] at hdec2
+  have hmod : mod2 = mod1 := Option.some.inj (hdec2.symm.trans hdec1)
+  rw [hmod] at hcall2
+  let expectedStepFn : CoreFn :=
+    { name := "step", kind := .step, isComptime := false, params := [],
+      locals := [("x", .i32), ("y", .i32), ("__call_void", .void), ("__comptime_flag0", .i64)],
+      slices := [⟨.input, 0, 1024, false⟩, ⟨.state, 0, 1024, true⟩, ⟨.output, 0, 1024, true⟩],
+      retTy := .i32,
+      body :=
+        .seq (.assign "x" (.loadE .input (.lit .i32 0) .i32))
+        (.seq (.assign "y" (.binop .i32 .add (.var "x") (.lit .i32 13)))
+        (.seq (.store ⟨.state, 0, 1024, true⟩ (.lit .i32 0) .i32 (.var "y"))
+        (.seq (.store ⟨.output, 0, 1024, true⟩ (.lit .i32 0) .i32 (.var "y"))
+              (.returnStmt (.var "y"))))) }
+  have hf_eq : f1 = expectedStepFn := by
+    have hl : lookupFn liveStepProg "step" = some expectedStepFn := by
+      have hcf : cfFlagFor 0 = "__comptime_flag0" := by decide
+      simp [expectedStepFn, liveStepProg, liveStepFns, cpLiveStep, addSimpleExtraLocals,
+        comptimeForVars, comptimeDepth, hcf, lookupFn]
+    exact Option.some.inj (hlu1.symm.trans hl)
+  have hf2_eq : f2 = f1 := Option.some.inj (hlu2.symm.trans hlu1)
+  subst hf2_eq
+  rw [hf_eq] at hcall1 hcall2
+  have hne_out : wasmOutputBytes wm1 ≠ wasmOutputBytes wm2 := by
+    rw [hwo1, hwo2, hout1, hout2]
+    intro h
+    have hb := congrArg (fun bs => (byteList bs).head?) h
+    simp only [byteList_ofBytesList, List.head?_cons, Option.some.injEq] at hb
+    exact absurd hb (by decide)
+  have hne_hash : stateHashBytes (wasmStateBytes wm1) ≠ stateHashBytes (wasmStateBytes wm2) := by
+    rw [hws1, hws2, hst1, hst2]
+    exact stateHashBytes_head_ne (UInt8.ofNat 14) (UInt8.ofNat 15)
+      (List.replicate 1023 0) (by decide)
+  have hv14 : wasmValOfTy .i32 (.scalar (BitVec.ofNat 128 14)) = WVal.i32 14 := by decide
+  have hv15 : wasmValOfTy .i32 (.scalar (BitVec.ofNat 128 15)) = WVal.i32 15 := by decide
+  have hsan : sanitizeExportName "step" = "step" := by decide
+  dsimp only [expectedStepFn] at hcall1 hcall2
+  simp only [List.map_nil, hv14, hv15, hsan] at hcall1 hcall2
+  exact ⟨wb1, mod1, wf1, wf2, wm1, wm2, hcomp1, hdec1, hcall1, hcall2, hne_out, hne_hash⟩
+
+/-- **Anti-Vacuity Theorem 6 (`av_noninterference_raw`)**:
+    Raw-`ByteArray` non-interference across both Core semantics and compiled
+    Wasm linear memory:
+    1. Any `RuntimeProgOk` function of ANY kind leaves `table` and `input`
+       raw bytes completely unchanged in compiled Wasm linear memory.
+    2. Any `@pure`, `@observe`, or `@evalFn` function (`canWrite f.kind .state = false`)
+       leaves raw `state` bytes and `stateHashBytes` completely unchanged in
+       compiled Wasm linear memory.
+    3. Concrete zero-hypothesis witness: `scratch_step` writes `scratch[0] = 99`
+       while leaving `state` and `stateHash` invariant for every well-formed `mem`. -/
+theorem av_noninterference_raw (prog : CoreProg) (name : String)
+    (stateBs inputBs tableBs : ByteArray) (fuel : Nat)
+    (m2 : Mem) (cov : CovMask) (v : Val)
+    (hsLen : (byteList stateBs).length = 1024)
+    (hiLen : (byteList inputBs).length = 1024)
+    (hok : RuntimeProgOk prog)
+    (heval : evalStep prog name (memOfRawBytes stateBs inputBs tableBs) fuel = some (m2, cov, v)) :
+    ∃ (mod : AuditModule) (f : CoreFn) (wfuel : Nat) (wmem : List UInt8),
+      lookupFn prog name = some f ∧
+      decodeAuditWasm (compileDevBytes prog) = some mod ∧
+      evalWasmCallMem mod (sanitizeExportName name)
+        (f.params.map (fun p => WVal.zeroOf (tyToWTy p.2)))
+        (wasmMemOf (memOfRawBytes stateBs inputBs tableBs)) wfuel =
+        some ([wasmValOfTy f.retTy v], wmem) ∧
+      wasmTableBytes wmem = paddedTable tableBs ∧
+      wasmInputBytes wmem = inputBs ∧
+      (canWrite f.kind .state = false →
+        wasmStateBytes wmem = stateBs ∧
+        stateHashBytes (wasmStateBytes wmem) = stateHashBytes stateBs) := by
+  have hwf0 := memOfRawBytes_WF stateBs inputBs tableBs hsLen hiLen
+  obtain ⟨hwf2, htbl, hinp⟩ := evalStep_preserves hwf0 heval
+  obtain ⟨mod, f, wfuel, hlu, _, hdec, hcall, _, _⟩ :=
+    compileDev_sound_step_mem prog name (memOfRawBytes stateBs inputBs tableBs)
+      fuel m2 cov v hok hwf0 heval
+  refine ⟨mod, f, wfuel, wasmMemOf m2, hlu, hdec, hcall, ?_, ?_, ?_⟩
+  · rw [wasmTableBytes_wasmMemOf m2 hwf2]
+    simpa [getSeg, memOfRawBytes] using htbl
+  · rw [wasmInputBytes_wasmMemOf m2 hwf2]
+    simpa [getSeg, memOfRawBytes] using hinp
+  · intro hnw
+    unfold evalStep at heval
+    rw [hlu] at heval
+    cases hb : evalStmt prog fuel f.kind f.slices (envInit f [])
+        (memOfRawBytes stateBs inputBs tableBs) f.body with
+    | none => simp [hb] at heval
+    | some rb =>
+        obtain ⟨e', m', c', fl'⟩ := rb
+        have hmem : f ∈ prog.fns := List.mem_of_find?_eq_some hlu
+        have hcc := (checkProg_body hok.1 hmem).2
+        have hst := (evalStmt_preserves_unwritable prog hok.1 fuel).1
+          f.kind f.slices f.slices (f.params ++ f.locals) f.retTy
+          (f.isComptime || decide (f.kind = .init))
+          (envInit f []) (memOfRawBytes stateBs inputBs tableBs) f.body
+          (e', m', c', fl') hcc hb .state hnw
+        cases fl' with
+        | breakF => simp [hb] at heval
+        | normal | returnF _ =>
+            simp only [hb, Option.some.injEq, Prod.mk.injEq] at heval
+            obtain ⟨rfl, _, _⟩ := heval
+            have hst' : m'.state = stateBs := by simpa [getSeg, memOfRawBytes] using hst
+            rw [wasmStateBytes_wasmMemOf m' hwf2, hst']
+            exact ⟨rfl, rfl⟩
+
+/-- **Anti-Vacuity Theorem 7 (`av_end_to_end_live_witness`)**:
+    Zero-hypothesis end-to-end live witness: raw `.Wrela` source `srcLiveStep`
+    compiles via `compileSourceToWasm` to an audited, well-formed `.wasm` binary
+    which, when executed via `evalWasmCallMem` on raw linear memory with
+    `input[0] = 29`, terminates without trapping, returns `WVal.i32 42`,
+    writes byte `42` into both `state[0]` and `output[0]` (non-zero, distinct
+    from the zeroed initial state), and produces a `stateHashBytes` strictly
+    distinct from the initial zero-state hash. -/
+theorem av_end_to_end_live_witness :
+    ∃ (wasmBytes : ByteArray) (mod : AuditModule) (wfuel : Nat) (wmem : List UInt8),
+      compileSourceToWasm srcLiveStep = some wasmBytes ∧
+      passesBinaryAudit wasmBytes = true ∧
+      wellFormedAudit mod = true ∧
+      decodeAuditWasm wasmBytes = some mod ∧
+      evalWasmCallMem mod "step" []
+        (wasmMemOf (memOfRawBytes (zeroBytes 1024) (inputBufOfU8 29) (zeroBytes 4096))) wfuel =
+        some ([WVal.i32 42], wmem) ∧
+      (byteList (wasmStateBytes wmem)).head? = some 42 ∧
+      (byteList (wasmOutputBytes wmem)).head? = some 42 ∧
+      stateHashBytes (wasmStateBytes wmem) ≠ stateHashBytes (zeroBytes 1024) := by
+  have hsLen : (byteList (zeroBytes 1024)).length = 1024 := by
+    simp only [zeroBytes, byteList_ofBytesList, List.length_replicate]
+  have hiLen : (byteList (inputBufOfU8 29)).length = 1024 := by
+    simp only [inputBufOfU8, byteList_ofBytesList, List.length_cons, List.length_replicate]
+  obtain ⟨m2, cov, hev, hst, hout⟩ := evalStep_liveStep 29 (by decide)
+  obtain ⟨wb, mod, f, wfuel, wmem, hcomp, hpa, hwfMod, hdec, hlu, hcall, hws, hwo, _⟩ :=
+    compile_end_to_end srcLiveStep (zeroBytes 1024) (inputBufOfU8 29) "step" 30
+      liveStepProg (zeroBytes 4096) m2 cov (.scalar (BitVec.ofNat 128 42))
+      hsLen hiLen parse_srcLiveStep runtimeProgOk_liveStepProg hev
+  let expectedStepFn : CoreFn :=
+    { name := "step", kind := .step, isComptime := false, params := [],
+      locals := [("x", .i32), ("y", .i32), ("__call_void", .void), ("__comptime_flag0", .i64)],
+      slices := [⟨.input, 0, 1024, false⟩, ⟨.state, 0, 1024, true⟩, ⟨.output, 0, 1024, true⟩],
+      retTy := .i32,
+      body :=
+        .seq (.assign "x" (.loadE .input (.lit .i32 0) .i32))
+        (.seq (.assign "y" (.binop .i32 .add (.var "x") (.lit .i32 13)))
+        (.seq (.store ⟨.state, 0, 1024, true⟩ (.lit .i32 0) .i32 (.var "y"))
+        (.seq (.store ⟨.output, 0, 1024, true⟩ (.lit .i32 0) .i32 (.var "y"))
+              (.returnStmt (.var "y"))))) }
+  have hf_eq : f = expectedStepFn := by
+    have hl : lookupFn liveStepProg "step" = some expectedStepFn := by
+      have hcf : cfFlagFor 0 = "__comptime_flag0" := by decide
+      simp [expectedStepFn, liveStepProg, liveStepFns, cpLiveStep, addSimpleExtraLocals,
+        comptimeForVars, comptimeDepth, hcf, lookupFn]
+    exact Option.some.inj (hlu.symm.trans hl)
+  rw [hf_eq] at hcall
+  have hv42 : wasmValOfTy .i32 (.scalar (BitVec.ofNat 128 42)) = WVal.i32 42 := by decide
+  have hsan : sanitizeExportName "step" = "step" := by decide
+  dsimp only [expectedStepFn] at hcall
+  simp only [List.map_nil, hv42, hsan] at hcall
+  have hhead_st : (byteList (wasmStateBytes wmem)).head? = some 42 := by
+    rw [hws, hst, byteList_ofBytesList]; rfl
+  have hhead_out : (byteList (wasmOutputBytes wmem)).head? = some 42 := by
+    rw [hwo, hout, byteList_ofBytesList]; rfl
+  have hhash_ne : stateHashBytes (wasmStateBytes wmem) ≠ stateHashBytes (zeroBytes 1024) := by
+    rw [hws, hst]
+    have hz : zeroBytes 1024 = ofBytesList ((0 : UInt8) :: List.replicate 1023 0) := by
+      unfold zeroBytes
+      rw [show (1024 : Nat) = 1023 + 1 from rfl, List.replicate_succ]
+    rw [hz]
+    exact stateHashBytes_head_ne (UInt8.ofNat 42) 0 (List.replicate 1023 0) (by decide)
+  exact ⟨wb, mod, wfuel, wmem, hcomp, hpa, hwfMod, hdec, hcall, hhead_st, hhead_out, hhash_ne⟩
+
+/-- Concrete zero-hypothesis `@observe` Wasm non-interference witness:
+    compiling `srcScratchIso` and executing `@observe fn obs_out()` on a non-zero
+    initial state (`state[0] = 55`) writes `77` to `output[0]` while leaving
+    `wasmStateBytes` and `stateHashBytes` strictly unchanged. -/
+theorem av_noninterference_observe_witness :
+    let initState := inputBufOfU8 55
+    ∃ (wasmBytes : ByteArray) (mod : AuditModule) (wfuel : Nat) (wmem : List UInt8),
+      compileSourceToWasm srcScratchIso = some wasmBytes ∧
+      decodeAuditWasm wasmBytes = some mod ∧
+      evalWasmCallMem mod "obs_out" []
+        (wasmMemOf (memOfRawBytes initState (zeroBytes 1024) (zeroBytes 4096))) wfuel =
+        some ([WVal.i32 0], wmem) ∧
+      wasmStateBytes wmem = initState ∧
+      stateHashBytes (wasmStateBytes wmem) = stateHashBytes initState ∧
+      (byteList (wasmOutputBytes wmem)).head? = some 77 := by
+  intro initState
+  let slOut : SliceRef := ⟨.output, 0, 1024, true⟩
+  let slOut4 : SliceRef := ⟨.output, 0, 4, true⟩
+  let initMem := memOfRawBytes initState (zeroBytes 1024) (zeroBytes 4096)
+  have hok : RuntimeProgOk scratchIsoElab := by
+    have hchk : checkProg { fns := scratchIsoElab.fns, tableBytes := ByteArray.empty } = true := by decide
+    have hchk' : checkProg scratchIsoElab = true := by
+      change checkProg { fns := scratchIsoElab.fns, tableBytes := zeroBytes 4096 } = true
+      rw [checkProg_tableBytes_irrel scratchIsoElab.fns (zeroBytes 4096) ByteArray.empty]
+      exact hchk
+    have hsz : progSize scratchIsoElab ≤ 1000 := by decide
+    refine ⟨hchk', hsz, by decide, ⟨by decide, ?_⟩, ?_⟩
+    · intro f hf
+      have h1 : scratchIsoElab.fns.all (fun f => !(sanitizeExportName f.name == "memory")) = true := by decide
+      have h2 := List.all_eq_true.mp h1 f hf
+      simp only [Bool.not_eq_true', beq_eq_false_iff_ne] at h2
+      exact h2
+    · intro f hf
+      have hlen : scratchIsoElab.fns.length = 2 := by decide
+      obtain ⟨idx, hidx, rfl⟩ := List.mem_iff_getElem.mp hf
+      rw [hlen] at hidx
+      have hcf : cfFlagFor 0 = "__comptime_flag0" := by decide
+      rcases (show idx = 0 ∨ idx = 1 by omega) with rfl | rfl
+      · have hf0 : scratchIsoElab.fns[0]'(by omega) =
+            { name := "scratch_step", kind := .step, isComptime := false, params := [],
+              locals := [("__call_void", .void), ("__comptime_flag0", .i64)],
+              slices := [⟨.scratch, 0, 256, true⟩], retTy := .void,
+              body := .store ⟨.scratch, 0, 256, true⟩ (.lit .i32 0) .i32 (.lit .i32 99) } := by
+          simp [scratchIsoElab, cpScratchIso, addSimpleExtraLocals, comptimeForVars, comptimeDepth, hcf]
+        rw [hf0]
+        refine ⟨by decide, ?_, by decide, by decide, ?_⟩
+        · intro p hp
+          simp only [List.nil_append, List.mem_cons, List.not_mem_nil, or_false] at hp
+          rcases hp with rfl | rfl <;> decide
+        · have hrt : runtimeStmtOk { fns := scratchIsoElab.fns, tableBytes := ByteArray.empty }
+              [("__call_void", .void), ("__comptime_flag0", .i64)] .void false
+              (.store ⟨.scratch, 0, 256, true⟩ (.lit .i32 0) .i32 (.lit .i32 99)) = true := by decide
+          exact hrt
+      · have hf1 : scratchIsoElab.fns[1]'(by omega) =
+            { name := "obs_out", kind := .observe, isComptime := false, params := [],
+              locals := [("__call_void", .void), ("__comptime_flag0", .i64)],
+              slices := [slOut], retTy := .void,
+              body := .store slOut (.lit .i32 0) .i32 (.lit .i32 77) } := by
+          simp [scratchIsoElab, cpScratchIso, addSimpleExtraLocals, comptimeForVars, comptimeDepth, hcf, slOut]
+        rw [hf1]
+        refine ⟨by decide, ?_, by decide, by decide, ?_⟩
+        · intro p hp
+          simp only [List.nil_append, List.mem_cons, List.not_mem_nil, or_false] at hp
+          rcases hp with rfl | rfl <;> decide
+        · have hrt : runtimeStmtOk { fns := scratchIsoElab.fns, tableBytes := ByteArray.empty }
+              [("__call_void", .void), ("__comptime_flag0", .i64)] .void false
+              (.store slOut (.lit .i32 0) .i32 (.lit .i32 77)) = true := by decide
+          exact hrt
+  have hfn : lookupFn scratchIsoElab "obs_out" =
+      some { name := "obs_out", kind := .observe, isComptime := false, params := [],
+             locals := [("__call_void", .void), ("__comptime_flag0", .i64)],
+             slices := [slOut], retTy := .void,
+             body := .store slOut (.lit .i32 0) .i32 (.lit .i32 77) } := by
+    have hcf : cfFlagFor 0 = "__comptime_flag0" := by decide
+    simp [scratchIsoElab, cpScratchIso, addSimpleExtraLocals, comptimeForVars,
+      comptimeDepth, hcf, lookupFn, slOut]
+  let m2 := writeSegBytes initMem slOut4 [77, 0, 0, 0]
+  have hst : storeBytes .observe initMem slOut4 (encodeScalar .i32 77)
+      ([slOut].filter (fun o => !(o == slOut))) = some m2 := by
+    unfold storeBytes storeBytesDisjoint
+    have hinb : SliceRef.inBounds initMem slOut4 = true := by
+      unfold SliceRef.inBounds
+      simp only [slOut4, initMem, memOfRawBytes, getSeg, zeroBytes, segSize, byteList_ofBytesList,
+        List.length_replicate]; decide
+    have hdisj : ([slOut].filter (fun o => !(o == slOut))).all (SliceRef.slicesDisjoint slOut4) = true := by
+      decide
+    have henc : byteList (encodeScalar .i32 77) = [77, 0, 0, 0] := by decide
+    rw [henc]
+    simp only [slOut4, canWrite, canAccess, hinb, hdisj, List.length_cons, List.length_nil,
+      beq_self_eq_true, Bool.and_true, ↓reduceIte, m2]
+  have heval : evalStep scratchIsoElab "obs_out" initMem 20 = some (m2, 0, .voidVal) := by
+    unfold evalStep
+    rw [hfn]
+    have h0 : evalExpr .observe [slOut]
+        (envInit { name := "obs_out", kind := .observe, isComptime := false, params := [],
+                   locals := [("__call_void", .void), ("__comptime_flag0", .i64)],
+                   slices := [slOut], retTy := .void,
+                   body := .store slOut (.lit .i32 0) .i32 (.lit .i32 77) } []) initMem
+        (.lit .i32 0) = some (.scalar 0, 0) := by
+      simp [evalExpr, Val.ofTy, Ty.scalarWidth, Val.maskToWidth]
+    have h77 : evalExpr .observe [slOut]
+        (envInit { name := "obs_out", kind := .observe, isComptime := false, params := [],
+                   locals := [("__call_void", .void), ("__comptime_flag0", .i64)],
+                   slices := [slOut], retTy := .void,
+                   body := .store slOut (.lit .i32 0) .i32 (.lit .i32 77) } []) initMem
+        (.lit .i32 77) = some (.scalar 77, 0) := by
+      simp [evalExpr, Val.ofTy, Ty.scalarWidth, Val.maskToWidth]
+    have hstmt : evalStmt scratchIsoElab 20 .observe [slOut]
+        (envInit { name := "obs_out", kind := .observe, isComptime := false, params := [],
+                   locals := [("__call_void", .void), ("__comptime_flag0", .i64)],
+                   slices := [slOut], retTy := .void,
+                   body := .store slOut (.lit .i32 0) .i32 (.lit .i32 77) } []) initMem
+        (.store slOut (.lit .i32 0) .i32 (.lit .i32 77)) =
+        some (envInit { name := "obs_out", kind := .observe, isComptime := false, params := [],
+                        locals := [("__call_void", .void), ("__comptime_flag0", .i64)],
+                        slices := [slOut], retTy := .void,
+                        body := .store slOut (.lit .i32 0) .i32 (.lit .i32 77) } [],
+              m2, 0, .normal) := by
+      rw [show (20 : Nat) = 19 + 1 from rfl]; unfold evalStmt; dsimp only
+      rw [h0, h77]
+      dsimp only [scalarOf]
+      rw [ite_eq_left (show (0 : BitVec 128).toNat + Ty.i32.sizeOf ≤ slOut.len by decide)]
+      have hst' : storeBytes .observe initMem
+          { slOut with off := slOut.off + (0 : BitVec 128).toNat, len := Ty.i32.sizeOf }
+          (encodeScalar .i32 77) ([slOut].filter (fun o => !(o == slOut))) = some m2 := hst
+      rw [hst']
+      simp [slOut]
+    dsimp only
+    rw [hstmt]
+  have hsLen : (byteList initState).length = 1024 := by
+    simp only [initState, inputBufOfU8, byteList_ofBytesList, List.length_cons, List.length_replicate]
+  have hiLen : (byteList (zeroBytes 1024)).length = 1024 := by
+    simp only [zeroBytes, byteList_ofBytesList, List.length_replicate]
+  obtain ⟨wb, mod, f, wfuel, wmem, hcomp, _, _, hdec, hlu, hcall, hws, hwo, _⟩ :=
+    compile_end_to_end srcScratchIso initState (zeroBytes 1024) "obs_out" 20
+      scratchIsoElab (zeroBytes 4096) m2 0 .voidVal
+      hsLen hiLen parse_srcScratchIso hok heval
+  have hf_eq : f =
+      { name := "obs_out", kind := .observe, isComptime := false, params := [],
+        locals := [("__call_void", .void), ("__comptime_flag0", .i64)],
+        slices := [slOut], retTy := .void,
+        body := .store slOut (.lit .i32 0) .i32 (.lit .i32 77) } :=
+    Option.some.inj (hlu.symm.trans hfn)
+  rw [hf_eq] at hcall
+  have hsan : sanitizeExportName "obs_out" = "obs_out" := by decide
+  have hv0 : wasmValOfTy .void .voidVal = WVal.i32 0 := rfl
+  simp only [List.map_nil, hsan, hv0] at hcall
+  have hm2_st : m2.state = initState := rfl
+  have hm2_out : (byteList m2.output).head? = some 77 := by
+    change (byteList (ofBytesList ((byteList (zeroBytes (segSize .output))).take 0 ++
+      [77, 0, 0, 0] ++ (byteList (zeroBytes (segSize .output))).drop (0 + 4)))).head? = some 77
+    rw [byteList_ofBytesList, List.take_zero, List.nil_append]; rfl
+  refine ⟨wb, mod, wfuel, wmem, hcomp, hdec, hcall, ?_, ?_, ?_⟩
+  · rw [hws, hm2_st]
+  · rw [hws, hm2_st]
+  · rw [hwo, hm2_out]
+
+end WrelaSpec
