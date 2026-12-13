@@ -21,10 +21,11 @@
     `store`, `ifStmt`, `whileStmt`, `breakStmt`, `matchStmt`, `callStmt`,
     `catchBreak`, `returnStmt`, `bakeLut`, `loadE`, `sizeOfE`, `alignOfE`,
     `offsetOfE`, `castE`, `enumMk`, `structMk`.
-  * `compileDev_total`: every bounded `CoreProg` compiles unconditionally
-    to a `wellFormedAudit` module that round-trips through
-    `decodeAuditWasm (encodeWasm (compileDev prog)) = some (compileDev prog)`
-    and passes `passesBinaryAudit`.
+  * `compileDev_total`: every bounded `CoreProg` (`progSize prog ≤ 1000`)
+    with valid distinct non-`"memory"` ASCII-sanitized export names
+    (`ExportNamesOk prog`) compiles unconditionally to a `wellFormedAudit`
+    module that round-trips through `decodeAuditWasm (encodeWasm (compileDev prog)) =
+    some (compileDev prog)` and passes `passesBinaryAudit`.
   * `compileDev_sound` & `compileDev_sound_step`: forward simulation over
     the full well-typed post-comptime `CoreAST` with exact segment-to-flat-
     memory correspondence (`state`, `output`, `stateHash`, return value).
@@ -2309,6 +2310,34 @@ termination_by _ _ _ _ arms defS => armsSize arms + stmtSize defS
 decreasing_by all_goals (simp [stmtSize, armsSize]; try omega)
 end
 
+theorem elseOkAux_balanced {is : List AuditInstr} (hb : IsBalanced is) :
+    ∀ (st : List Bool) (rest : List AuditInstr),
+      elseOkAux st (is ++ rest) = elseOkAux st rest := by
+  induction hb with
+  | nil => intro st rest; rfl
+  | flat i h =>
+      intro st rest
+      cases i <;> first | exact False.elim h | rfl
+  | append _ _ iha ihb =>
+      intro st rest; rw [List.append_assoc, iha, ihb]
+  | block _ ihi =>
+      intro st rest
+      rw [List.append_assoc, List.append_assoc, List.singleton_append]
+      change elseOkAux (false :: st) (_ ++ (.end_ :: rest)) = _
+      rw [ihi]; rfl
+  | loop _ ihi =>
+      intro st rest
+      rw [List.append_assoc, List.append_assoc, List.singleton_append]
+      change elseOkAux (false :: st) (_ ++ (.end_ :: rest)) = _
+      rw [ihi]; rfl
+  | ifElse _ _ iht ihe =>
+      intro st rest
+      simp only [List.append_assoc, List.singleton_append]
+      change elseOkAux (true :: st) (_ ++ (.else_ :: (_ ++ (.end_ :: rest)))) = _
+      rw [iht]
+      change elseOkAux (false :: st) (_ ++ (.end_ :: rest)) = _
+      rw [ihe]; rfl
+
 /-- `compileDev` is total and wire-format certified: every bounded `CoreProg`
     (`progSize prog ≤ 1000`) with valid distinct non-`"memory"` sanitized export
     names (`ExportNamesOk prog`) compiles unconditionally to a `wellFormedAudit`
@@ -2342,7 +2371,7 @@ theorem compileDev_total (prog : CoreProg) (hsize : progSize prog ≤ 1000)
       decide_eq_true_eq, beq_iff_eq, and_assoc]
     simp only [compileDev, List.length_map, List.length_range]
     refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_,
-      ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+      ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
     · omega
     · intro t ht
       obtain ⟨f, hf, rfl⟩ := List.mem_map.mp ht
@@ -2407,6 +2436,16 @@ theorem compileDev_total (prog : CoreProg) (hsize : progSize prog ≤ 1000)
       rw [bodyLabelOk_iff]
       simp only [compileFnBody]
       rw [hsp.1.2.2]
+      cases tyToWTy f.retTy <;> rfl
+    · intro body hb
+      obtain ⟨f, hf, rfl⟩ := List.mem_map.mp hb
+      have hsp := (compileStmtCore_props
+        (prog.fns.map (fun f => (f.params.map (fun p => tyToWTy p.2), [tyToWTy f.retTy])))
+        ((List.range prog.fns.length).map (fun i => ((prog.fns.getD i default).name, i)))
+        (f.params ++ f.locals) (f.params ++ f.locals).length (stmtSize2 f.body)).1
+        f.body 0 none (Nat.le_refl _) (by intro _ h0; cases h0)
+      unfold bodyElseOk compileFnBody
+      rw [elseOkAux_balanced hsp.1.2.1]
       cases tyToWTy f.retTy <;> rfl
     · intro i hi
       have hilt : i < prog.fns.length := List.mem_range.mp hi
