@@ -403,6 +403,222 @@ theorem laneSwizzle_oob (a idx : BitVec 128)
       simp [hnot]
   rw [hmap, packBytes128_replicate_zero]
 
+private theorem bytesOf128_xor_getD (a b : BitVec 128) (i : Nat) (hi : i < 16) :
+    (bytesOf128 (a ^^^ b)).getD i 0 = (bytesOf128 a).getD i 0 ^^^ (bytesOf128 b).getD i 0 := by
+  have hlen : ∀ x : BitVec 128, (bytesOf128 x).length = 16 := fun x => by rw [bytesOf128_eq_range]; simp
+  have hget : ∀ x : BitVec 128, (bytesOf128 x).getD i 0 = (x.toNat / 256 ^ i) % 256 := fun x => by
+    rw [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem (by rw [hlen]; exact hi), Option.getD_some]
+    have h1 : (bytesOf128 x)[i]'(by rw [hlen]; exact hi) =
+        ((List.range 16).map (fun j => laneU 8 x j))[i]'(by simp [hi]) := by
+      simp only [bytesOf128_eq_range]
+    rw [h1, List.getElem_map, List.getElem_range]
+    unfold laneU; rw [Nat.pow_mul]
+  rw [hget (a ^^^ b), hget a, hget b]
+  apply Nat.eq_of_testBit_eq
+  intro k
+  rw [Nat.testBit_xor]
+  have hpow : (256 : Nat) = 2 ^ 8 := by decide
+  rw [hpow, ← Nat.pow_mul, Nat.testBit_mod_two_pow, Nat.testBit_mod_two_pow, Nat.testBit_mod_two_pow]
+  by_cases hk : k < 8
+  · simp only [hk, decide_true, Bool.true_and]
+    rw [Nat.testBit_div_two_pow, Nat.testBit_div_two_pow, Nat.testBit_div_two_pow]
+    rw [BitVec.toNat_xor, Nat.testBit_xor]
+  · simp [hk]
+
+private theorem bytesOf128_and_getD (a b : BitVec 128) (i : Nat) (hi : i < 16) :
+    (bytesOf128 (a &&& b)).getD i 0 = (bytesOf128 a).getD i 0 &&& (bytesOf128 b).getD i 0 := by
+  have hlen : ∀ x : BitVec 128, (bytesOf128 x).length = 16 := fun x => by rw [bytesOf128_eq_range]; simp
+  have hget : ∀ x : BitVec 128, (bytesOf128 x).getD i 0 = (x.toNat / 256 ^ i) % 256 := fun x => by
+    rw [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem (by rw [hlen]; exact hi), Option.getD_some]
+    have h1 : (bytesOf128 x)[i]'(by rw [hlen]; exact hi) =
+        ((List.range 16).map (fun j => laneU 8 x j))[i]'(by simp [hi]) := by
+      simp only [bytesOf128_eq_range]
+    rw [h1, List.getElem_map, List.getElem_range]
+    unfold laneU; rw [Nat.pow_mul]
+  rw [hget (a &&& b), hget a, hget b]
+  apply Nat.eq_of_testBit_eq
+  intro k
+  rw [Nat.testBit_and]
+  have hpow : (256 : Nat) = 2 ^ 8 := by decide
+  rw [hpow, ← Nat.pow_mul, Nat.testBit_mod_two_pow, Nat.testBit_mod_two_pow, Nat.testBit_mod_two_pow]
+  by_cases hk : k < 8
+  · simp only [hk, decide_true, Bool.true_and]
+    rw [Nat.testBit_div_two_pow, Nat.testBit_div_two_pow, Nat.testBit_div_two_pow]
+    rw [BitVec.toNat_and, Nat.testBit_and]
+  · simp [hk]
+
+private theorem testBit_add_mul_256 (u v k : Nat) (hu : u < 256) :
+    (u + 256 * v).testBit k = if k < 8 then u.testBit k else v.testBit (k - 8) := by
+  simp only [Nat.testBit, Nat.shiftRight_eq_div_pow]
+  by_cases hk : k < 8
+  · simp only [hk, ↓reduceIte]
+    have hpow : 256 = 2 ^ k * 2 ^ (8 - k) := by
+      rw [← Nat.pow_add, Nat.add_sub_of_le (by omega : k ≤ 8)]
+    have hpos : 0 < 2 ^ k := Nat.two_pow_pos k
+    have heven : 2 ∣ 2 ^ (8 - k) := by
+      obtain ⟨m, hm⟩ : ∃ m, 8 - k = m + 1 := ⟨7 - k, by omega⟩
+      rw [hm, Nat.pow_succ]; exact Nat.dvd_mul_left 2 _
+    obtain ⟨q, hq⟩ := heven
+    have hdiv : (u + 256 * v) / 2 ^ k = u / 2 ^ k + 2 * (q * v) := by
+      rw [hpow, Nat.mul_assoc, Nat.add_mul_div_left u _ hpos, hq, Nat.mul_assoc]
+    rw [hdiv]
+    have hmod : (u / 2 ^ k + 2 * (q * v)) % 2 = (u / 2 ^ k) % 2 := by omega
+    simp [Nat.and_one_is_mod, hmod]
+  · simp only [hk, ↓reduceIte]
+    have hpow : 2 ^ k = 256 * 2 ^ (k - 8) := by
+      have h8 : 256 = 2 ^ 8 := by decide
+      rw [h8, ← Nat.pow_add, Nat.add_sub_of_le (by omega : 8 ≤ k)]
+    have hdiv : (u + 256 * v) / 2 ^ k = v / 2 ^ (k - 8) := by
+      rw [hpow, ← Nat.div_div_eq_div_mul, Nat.add_mul_div_left u v (by decide : 0 < 256),
+          Nat.div_eq_of_lt hu, Nat.zero_add]
+    rw [hdiv]
+
+private theorem packBytes128_xor_list (xs ys : List Nat)
+    (hx : xs.length = 16) (hy : ys.length = 16)
+    (hxb : ∀ i (h : i < xs.length), xs[i] < 256)
+    (hyb : ∀ i (h : i < ys.length), ys[i] < 256) :
+    packBytes128 (List.zipWith (· ^^^ ·) xs ys) = packBytes128 xs ^^^ packBytes128 ys := by
+  have hdec : ∀ (l1 l2 : List Nat), l1.length = l2.length →
+      (∀ i (h : i < l1.length), l1[i] < 256) →
+      (∀ i (h : i < l2.length), l2[i] < 256) →
+      decodeLE (List.zipWith (· ^^^ ·) l1 l2) = decodeLE l1 ^^^ decodeLE l2 := by
+    intro l1
+    induction l1 with
+    | nil => intro l2 hl _ _; cases l2 with | nil => rfl | cons _ _ => simp at hl
+    | cons a as ih =>
+        intro l2 hl h1 h2
+        cases l2 with
+        | nil => simp at hl
+        | cons b bs =>
+            simp only [List.length_cons, Nat.succ.injEq] at hl
+            simp only [List.zipWith_cons_cons, decodeLE]
+            rw [ih bs hl (fun i hi => h1 (i + 1) (by simp; omega)) (fun i hi => h2 (i + 1) (by simp; omega))]
+            have ha : a < 256 := h1 0 (by simp)
+            have hb : b < 256 := h2 0 (by simp)
+            have hxor_lt : a ^^^ b < 256 := Nat.xor_lt_two_pow (n := 8) ha hb
+            apply Nat.eq_of_testBit_eq
+            intro k
+            rw [Nat.testBit_xor, testBit_add_mul_256 _ _ k hxor_lt,
+                testBit_add_mul_256 _ _ k ha, testBit_add_mul_256 _ _ k hb]
+            by_cases hk : k < 8 <;> simp [hk, Nat.testBit_xor]
+  unfold packBytes128
+  rw [hdec xs ys (by omega) hxb hyb]
+  apply BitVec.eq_of_toNat_eq
+  rw [BitVec.toNat_xor, BitVec.toNat_ofNat, BitVec.toNat_ofNat, BitVec.toNat_ofNat]
+  apply Nat.eq_of_testBit_eq; intro k
+  rw [Nat.testBit_xor, Nat.testBit_mod_two_pow, Nat.testBit_mod_two_pow, Nat.testBit_mod_two_pow, Nat.testBit_xor]
+  by_cases hk : k < 128 <;> simp [hk]
+
+private theorem packBytes128_and_list (xs ys : List Nat)
+    (hx : xs.length = 16) (hy : ys.length = 16)
+    (hxb : ∀ i (h : i < xs.length), xs[i] < 256)
+    (hyb : ∀ i (h : i < ys.length), ys[i] < 256) :
+    packBytes128 (List.zipWith (· &&& ·) xs ys) = packBytes128 xs &&& packBytes128 ys := by
+  have hdec : ∀ (l1 l2 : List Nat), l1.length = l2.length →
+      (∀ i (h : i < l1.length), l1[i] < 256) →
+      (∀ i (h : i < l2.length), l2[i] < 256) →
+      decodeLE (List.zipWith (· &&& ·) l1 l2) = decodeLE l1 &&& decodeLE l2 := by
+    intro l1
+    induction l1 with
+    | nil => intro l2 hl _ _; cases l2 with | nil => rfl | cons _ _ => simp at hl
+    | cons a as ih =>
+        intro l2 hl h1 h2
+        cases l2 with
+        | nil => simp at hl
+        | cons b bs =>
+            simp only [List.length_cons, Nat.succ.injEq] at hl
+            simp only [List.zipWith_cons_cons, decodeLE]
+            rw [ih bs hl (fun i hi => h1 (i + 1) (by simp; omega)) (fun i hi => h2 (i + 1) (by simp; omega))]
+            have ha : a < 256 := h1 0 (by simp)
+            have hb : b < 256 := h2 0 (by simp)
+            have hand_lt : a &&& b < 256 := Nat.and_lt_two_pow (n := 8) a hb
+            apply Nat.eq_of_testBit_eq
+            intro k
+            rw [Nat.testBit_and, testBit_add_mul_256 _ _ k hand_lt,
+                testBit_add_mul_256 _ _ k ha, testBit_add_mul_256 _ _ k hb]
+            by_cases hk : k < 8 <;> simp [hk, Nat.testBit_and]
+  unfold packBytes128
+  rw [hdec xs ys (by omega) hxb hyb]
+  apply BitVec.eq_of_toNat_eq
+  rw [BitVec.toNat_and, BitVec.toNat_ofNat, BitVec.toNat_ofNat, BitVec.toNat_ofNat]
+  apply Nat.eq_of_testBit_eq; intro k
+  rw [Nat.testBit_and, Nat.testBit_mod_two_pow, Nat.testBit_mod_two_pow, Nat.testBit_mod_two_pow, Nat.testBit_and]
+  by_cases hk : k < 128 <;> simp [hk]
+
+/-- 29. `i8x16.swizzle` distributes across bitwise `XOR` (`swizzle (a ^^^ b) idx = swizzle a idx ^^^ swizzle b idx`). -/
+theorem swizzle_xor_commute (a b idx : BitVec 128) :
+    laneSwizzle (a ^^^ b) idx = laneSwizzle a idx ^^^ laneSwizzle b idx := by
+  simp only [laneSwizzle]
+  have hlen : (bytesOf128 idx).length = 16 := by rw [bytesOf128_eq_range]; simp
+  have hzip : (bytesOf128 idx).map (fun i => if i < 16 then (bytesOf128 (a ^^^ b)).getD i 0 else 0) =
+      List.zipWith (· ^^^ ·)
+        ((bytesOf128 idx).map (fun i => if i < 16 then (bytesOf128 a).getD i 0 else 0))
+        ((bytesOf128 idx).map (fun i => if i < 16 then (bytesOf128 b).getD i 0 else 0)) := by
+    apply List.ext_getElem
+    · simp [hlen]
+    · intro k h1 h2
+      simp only [List.getElem_map, List.getElem_zipWith]
+      by_cases hlt : (bytesOf128 idx)[k]'(by simp at h1; exact h1) < 16
+      · simp only [hlt, ↓reduceIte, bytesOf128_xor_getD a b _ hlt]
+      · simp [hlt]
+  rw [hzip]
+  apply packBytes128_xor_list
+  · simp [hlen]
+  · simp [hlen]
+  · intro k hk
+    simp only [List.getElem_map]
+    split
+    · rename_i hlt
+      have hlenA : (bytesOf128 a).length = 16 := by rw [bytesOf128_eq_range]; simp
+      rw [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem (by rw [hlenA]; exact hlt), Option.getD_some]
+      exact bytesOf128_getElem_lt a _ _
+    · decide
+  · intro k hk
+    simp only [List.getElem_map]
+    split
+    · rename_i hlt
+      have hlenB : (bytesOf128 b).length = 16 := by rw [bytesOf128_eq_range]; simp
+      rw [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem (by rw [hlenB]; exact hlt), Option.getD_some]
+      exact bytesOf128_getElem_lt b _ _
+    · decide
+
+/-- 30. `i8x16.swizzle` distributes across bitwise `AND` (`swizzle (a &&& b) idx = swizzle a idx &&& swizzle b idx`). -/
+theorem swizzle_and_commute (a b idx : BitVec 128) :
+    laneSwizzle (a &&& b) idx = laneSwizzle a idx &&& laneSwizzle b idx := by
+  simp only [laneSwizzle]
+  have hlen : (bytesOf128 idx).length = 16 := by rw [bytesOf128_eq_range]; simp
+  have hzip : (bytesOf128 idx).map (fun i => if i < 16 then (bytesOf128 (a &&& b)).getD i 0 else 0) =
+      List.zipWith (· &&& ·)
+        ((bytesOf128 idx).map (fun i => if i < 16 then (bytesOf128 a).getD i 0 else 0))
+        ((bytesOf128 idx).map (fun i => if i < 16 then (bytesOf128 b).getD i 0 else 0)) := by
+    apply List.ext_getElem
+    · simp [hlen]
+    · intro k h1 h2
+      simp only [List.getElem_map, List.getElem_zipWith]
+      by_cases hlt : (bytesOf128 idx)[k]'(by simp at h1; exact h1) < 16
+      · simp only [hlt, ↓reduceIte, bytesOf128_and_getD a b _ hlt]
+      · simp [hlt]
+  rw [hzip]
+  apply packBytes128_and_list
+  · simp [hlen]
+  · simp [hlen]
+  · intro k hk
+    simp only [List.getElem_map]
+    split
+    · rename_i hlt
+      have hlenA : (bytesOf128 a).length = 16 := by rw [bytesOf128_eq_range]; simp
+      rw [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem (by rw [hlenA]; exact hlt), Option.getD_some]
+      exact bytesOf128_getElem_lt a _ _
+    · decide
+  · intro k hk
+    simp only [List.getElem_map]
+    split
+    · rename_i hlt
+      have hlenB : (bytesOf128 b).length = 16 := by rw [bytesOf128_eq_range]; simp
+      rw [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem (by rw [hlenB]; exact hlt), Option.getD_some]
+      exact bytesOf128_getElem_lt b _ _
+    · decide
+
 theorem laneDot_comm (a b : BitVec 128) : laneDot a b = laneDot b a := by
   unfold laneDot
   congr 1
@@ -574,6 +790,7 @@ inductive Tier1Rule where
   | satAdd8Comm | satAdd8ZeroR | satSub8ZeroR | satSub8Self
   | satUAdd8Comm | satUAdd16Comm
   | swizzleId | swizzleZeroData | swizzleOutOfRange
+  | swizzleXorFuse | swizzleAndFuse
   | dotI16Comm | dotI16ZeroR | dotI16ZeroL
   | popcnt8Zero | popcnt8XorSelf | popcnt8XorComm
   -- Scalar, fix16 & Morton & constant folding & Phase 8 algebraic rules
@@ -724,6 +941,10 @@ def applyTier1 (rule : Tier1Rule) (e : RvsdgExpr) : Option RvsdgExpr :=
   | .swizzleZeroData, .laneE .swizzle (.lit .v128 0) _ => some (.lit .v128 0)
   | .swizzleOutOfRange, .laneE .swizzle _ (.lit .v128 idx) =>
       if (bytesOf128 idx).all (fun i => decide (16 ≤ i)) then some (.lit .v128 0) else none
+  | .swizzleXorFuse, .binop .v128 .bxor (.laneE .swizzle a idx1) (.laneE .swizzle b idx2) =>
+      if idx1 == idx2 then some (.laneE .swizzle (.binop .v128 .bxor a b) idx1) else none
+  | .swizzleAndFuse, .binop .v128 .band (.laneE .swizzle a idx1) (.laneE .swizzle b idx2) =>
+      if idx1 == idx2 then some (.laneE .swizzle (.binop .v128 .band a b) idx1) else none
   | .dotI16Comm, .laneE .dotI16 a b => some (.laneE .dotI16 b a)
   | .dotI16ZeroR, .laneE .dotI16 _ (.lit .v128 0) => some (.lit .v128 0)
   | .dotI16ZeroL, .laneE .dotI16 (.lit .v128 0) _ => some (.lit .v128 0)
@@ -1288,6 +1509,50 @@ theorem applyTier1_sound (rule : Tier1Rule) (e e' : RvsdgExpr)
       have hbb := evalLit_v128_inv hb; subst hbb
       rw [hv]; simp only [evalLane, laneSwizzle_oob ba bb hoob]
       exact ⟨0, by simp [evalRvsdgExpr, liftExpr, evalExpr, valOfTy_zero_of_isScalarTy (ty := .v128) rfl]⟩
+    · simp at h
+  · -- swizzleXorFuse
+    rename_i a idx1 b idx2
+    split at h
+    · rename_i hidx; injection h with he'; subst he'
+      have hieq : idx1 = idx2 := beq_iff_eq.mp hidx; subst hieq
+      obtain ⟨bl, cl, br, cr, hl, hr, hv⟩ := evalBinop_inv hev
+      obtain ⟨ba, ca, bi1, ci1, ha, hi1, hlv⟩ := evalLane_inv hl
+      obtain ⟨bb, cb, bi2, ci2, hb, hi2, hrv⟩ := evalLane_inv hr
+      have hsame := hi1.symm.trans hi2
+      simp only [Option.some.injEq, Prod.mk.injEq, Val.scalar.injEq] at hsame
+      obtain ⟨hbi, _⟩ := hsame; subst hbi
+      have hbl : bl = laneSwizzle ba bi1 := by
+        simp only [evalLane, Val.scalar.injEq] at hlv; exact hlv
+      have hbr : br = laneSwizzle bb bi1 := by
+        simp only [evalLane, Val.scalar.injEq] at hrv; exact hrv
+      subst hbl hbr
+      rw [hv]
+      simp only [evalBinop, Ty.scalarWidth, maskToWidth_128]
+      exact ⟨(ca ||| cb ||| 0) ||| ci1 ||| 0, by
+        simp [evalRvsdgExpr, liftExpr, evalExpr, ha, hb, hi1, scalarOf,
+          evalBinop, Ty.scalarWidth, maskToWidth_128, evalLane, swizzle_xor_commute]⟩
+    · simp at h
+  · -- swizzleAndFuse
+    rename_i a idx1 b idx2
+    split at h
+    · rename_i hidx; injection h with he'; subst he'
+      have hieq : idx1 = idx2 := beq_iff_eq.mp hidx; subst hieq
+      obtain ⟨bl, cl, br, cr, hl, hr, hv⟩ := evalBinop_inv hev
+      obtain ⟨ba, ca, bi1, ci1, ha, hi1, hlv⟩ := evalLane_inv hl
+      obtain ⟨bb, cb, bi2, ci2, hb, hi2, hrv⟩ := evalLane_inv hr
+      have hsame := hi1.symm.trans hi2
+      simp only [Option.some.injEq, Prod.mk.injEq, Val.scalar.injEq] at hsame
+      obtain ⟨hbi, _⟩ := hsame; subst hbi
+      have hbl : bl = laneSwizzle ba bi1 := by
+        simp only [evalLane, Val.scalar.injEq] at hlv; exact hlv
+      have hbr : br = laneSwizzle bb bi1 := by
+        simp only [evalLane, Val.scalar.injEq] at hrv; exact hrv
+      subst hbl hbr
+      rw [hv]
+      simp only [evalBinop, Ty.scalarWidth, maskToWidth_128]
+      exact ⟨(ca ||| cb ||| 0) ||| ci1 ||| 0, by
+        simp [evalRvsdgExpr, liftExpr, evalExpr, ha, hb, hi1, scalarOf,
+          evalBinop, Ty.scalarWidth, maskToWidth_128, evalLane, swizzle_and_commute]⟩
     · simp at h
   · -- dotI16Comm
     rename_i a b; injection h with he'; subst he'
@@ -3805,222 +4070,6 @@ theorem lut_xor_signMask_pushdown (lut : Nat → Fin 8 → Int) (idx : Nat)
     dot8 (applySignMask8 m1 (applySignMask8 m2 (lut idx))) query =
       dot8 (lut idx) (applySignMask8 (m1 ^^^ m2) query) := by
   rw [applySignMask8_compose, dot8_signMask_pushdown_left]
-
-private theorem bytesOf128_xor_getD (a b : BitVec 128) (i : Nat) (hi : i < 16) :
-    (bytesOf128 (a ^^^ b)).getD i 0 = (bytesOf128 a).getD i 0 ^^^ (bytesOf128 b).getD i 0 := by
-  have hlen : ∀ x : BitVec 128, (bytesOf128 x).length = 16 := fun x => by rw [bytesOf128_eq_range]; simp
-  have hget : ∀ x : BitVec 128, (bytesOf128 x).getD i 0 = (x.toNat / 256 ^ i) % 256 := fun x => by
-    rw [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem (by rw [hlen]; exact hi), Option.getD_some]
-    have h1 : (bytesOf128 x)[i]'(by rw [hlen]; exact hi) =
-        ((List.range 16).map (fun j => laneU 8 x j))[i]'(by simp [hi]) := by
-      simp only [bytesOf128_eq_range]
-    rw [h1, List.getElem_map, List.getElem_range]
-    unfold laneU; rw [Nat.pow_mul]
-  rw [hget (a ^^^ b), hget a, hget b]
-  apply Nat.eq_of_testBit_eq
-  intro k
-  rw [Nat.testBit_xor]
-  have hpow : (256 : Nat) = 2 ^ 8 := by decide
-  rw [hpow, ← Nat.pow_mul, Nat.testBit_mod_two_pow, Nat.testBit_mod_two_pow, Nat.testBit_mod_two_pow]
-  by_cases hk : k < 8
-  · simp only [hk, decide_true, Bool.true_and]
-    rw [Nat.testBit_div_two_pow, Nat.testBit_div_two_pow, Nat.testBit_div_two_pow]
-    rw [BitVec.toNat_xor, Nat.testBit_xor]
-  · simp [hk]
-
-private theorem bytesOf128_and_getD (a b : BitVec 128) (i : Nat) (hi : i < 16) :
-    (bytesOf128 (a &&& b)).getD i 0 = (bytesOf128 a).getD i 0 &&& (bytesOf128 b).getD i 0 := by
-  have hlen : ∀ x : BitVec 128, (bytesOf128 x).length = 16 := fun x => by rw [bytesOf128_eq_range]; simp
-  have hget : ∀ x : BitVec 128, (bytesOf128 x).getD i 0 = (x.toNat / 256 ^ i) % 256 := fun x => by
-    rw [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem (by rw [hlen]; exact hi), Option.getD_some]
-    have h1 : (bytesOf128 x)[i]'(by rw [hlen]; exact hi) =
-        ((List.range 16).map (fun j => laneU 8 x j))[i]'(by simp [hi]) := by
-      simp only [bytesOf128_eq_range]
-    rw [h1, List.getElem_map, List.getElem_range]
-    unfold laneU; rw [Nat.pow_mul]
-  rw [hget (a &&& b), hget a, hget b]
-  apply Nat.eq_of_testBit_eq
-  intro k
-  rw [Nat.testBit_and]
-  have hpow : (256 : Nat) = 2 ^ 8 := by decide
-  rw [hpow, ← Nat.pow_mul, Nat.testBit_mod_two_pow, Nat.testBit_mod_two_pow, Nat.testBit_mod_two_pow]
-  by_cases hk : k < 8
-  · simp only [hk, decide_true, Bool.true_and]
-    rw [Nat.testBit_div_two_pow, Nat.testBit_div_two_pow, Nat.testBit_div_two_pow]
-    rw [BitVec.toNat_and, Nat.testBit_and]
-  · simp [hk]
-
-private theorem testBit_add_mul_256 (u v k : Nat) (hu : u < 256) :
-    (u + 256 * v).testBit k = if k < 8 then u.testBit k else v.testBit (k - 8) := by
-  simp only [Nat.testBit, Nat.shiftRight_eq_div_pow]
-  by_cases hk : k < 8
-  · simp only [hk, ↓reduceIte]
-    have hpow : 256 = 2 ^ k * 2 ^ (8 - k) := by
-      rw [← Nat.pow_add, Nat.add_sub_of_le (by omega : k ≤ 8)]
-    have hpos : 0 < 2 ^ k := Nat.two_pow_pos k
-    have heven : 2 ∣ 2 ^ (8 - k) := by
-      obtain ⟨m, hm⟩ : ∃ m, 8 - k = m + 1 := ⟨7 - k, by omega⟩
-      rw [hm, Nat.pow_succ]; exact Nat.dvd_mul_left 2 _
-    obtain ⟨q, hq⟩ := heven
-    have hdiv : (u + 256 * v) / 2 ^ k = u / 2 ^ k + 2 * (q * v) := by
-      rw [hpow, Nat.mul_assoc, Nat.add_mul_div_left u _ hpos, hq, Nat.mul_assoc]
-    rw [hdiv]
-    have hmod : (u / 2 ^ k + 2 * (q * v)) % 2 = (u / 2 ^ k) % 2 := by omega
-    simp [Nat.and_one_is_mod, hmod]
-  · simp only [hk, ↓reduceIte]
-    have hpow : 2 ^ k = 256 * 2 ^ (k - 8) := by
-      have h8 : 256 = 2 ^ 8 := by decide
-      rw [h8, ← Nat.pow_add, Nat.add_sub_of_le (by omega : 8 ≤ k)]
-    have hdiv : (u + 256 * v) / 2 ^ k = v / 2 ^ (k - 8) := by
-      rw [hpow, ← Nat.div_div_eq_div_mul, Nat.add_mul_div_left u v (by decide : 0 < 256),
-          Nat.div_eq_of_lt hu, Nat.zero_add]
-    rw [hdiv]
-
-private theorem packBytes128_xor_list (xs ys : List Nat)
-    (hx : xs.length = 16) (hy : ys.length = 16)
-    (hxb : ∀ i (h : i < xs.length), xs[i] < 256)
-    (hyb : ∀ i (h : i < ys.length), ys[i] < 256) :
-    packBytes128 (List.zipWith (· ^^^ ·) xs ys) = packBytes128 xs ^^^ packBytes128 ys := by
-  have hdec : ∀ (l1 l2 : List Nat), l1.length = l2.length →
-      (∀ i (h : i < l1.length), l1[i] < 256) →
-      (∀ i (h : i < l2.length), l2[i] < 256) →
-      decodeLE (List.zipWith (· ^^^ ·) l1 l2) = decodeLE l1 ^^^ decodeLE l2 := by
-    intro l1
-    induction l1 with
-    | nil => intro l2 hl _ _; cases l2 with | nil => rfl | cons _ _ => simp at hl
-    | cons a as ih =>
-        intro l2 hl h1 h2
-        cases l2 with
-        | nil => simp at hl
-        | cons b bs =>
-            simp only [List.length_cons, Nat.succ.injEq] at hl
-            simp only [List.zipWith_cons_cons, decodeLE]
-            rw [ih bs hl (fun i hi => h1 (i + 1) (by simp; omega)) (fun i hi => h2 (i + 1) (by simp; omega))]
-            have ha : a < 256 := h1 0 (by simp)
-            have hb : b < 256 := h2 0 (by simp)
-            have hxor_lt : a ^^^ b < 256 := Nat.xor_lt_two_pow (n := 8) ha hb
-            apply Nat.eq_of_testBit_eq
-            intro k
-            rw [Nat.testBit_xor, testBit_add_mul_256 _ _ k hxor_lt,
-                testBit_add_mul_256 _ _ k ha, testBit_add_mul_256 _ _ k hb]
-            by_cases hk : k < 8 <;> simp [hk, Nat.testBit_xor]
-  unfold packBytes128
-  rw [hdec xs ys (by omega) hxb hyb]
-  apply BitVec.eq_of_toNat_eq
-  rw [BitVec.toNat_xor, BitVec.toNat_ofNat, BitVec.toNat_ofNat, BitVec.toNat_ofNat]
-  apply Nat.eq_of_testBit_eq; intro k
-  rw [Nat.testBit_xor, Nat.testBit_mod_two_pow, Nat.testBit_mod_two_pow, Nat.testBit_mod_two_pow, Nat.testBit_xor]
-  by_cases hk : k < 128 <;> simp [hk]
-
-private theorem packBytes128_and_list (xs ys : List Nat)
-    (hx : xs.length = 16) (hy : ys.length = 16)
-    (hxb : ∀ i (h : i < xs.length), xs[i] < 256)
-    (hyb : ∀ i (h : i < ys.length), ys[i] < 256) :
-    packBytes128 (List.zipWith (· &&& ·) xs ys) = packBytes128 xs &&& packBytes128 ys := by
-  have hdec : ∀ (l1 l2 : List Nat), l1.length = l2.length →
-      (∀ i (h : i < l1.length), l1[i] < 256) →
-      (∀ i (h : i < l2.length), l2[i] < 256) →
-      decodeLE (List.zipWith (· &&& ·) l1 l2) = decodeLE l1 &&& decodeLE l2 := by
-    intro l1
-    induction l1 with
-    | nil => intro l2 hl _ _; cases l2 with | nil => rfl | cons _ _ => simp at hl
-    | cons a as ih =>
-        intro l2 hl h1 h2
-        cases l2 with
-        | nil => simp at hl
-        | cons b bs =>
-            simp only [List.length_cons, Nat.succ.injEq] at hl
-            simp only [List.zipWith_cons_cons, decodeLE]
-            rw [ih bs hl (fun i hi => h1 (i + 1) (by simp; omega)) (fun i hi => h2 (i + 1) (by simp; omega))]
-            have ha : a < 256 := h1 0 (by simp)
-            have hb : b < 256 := h2 0 (by simp)
-            have hand_lt : a &&& b < 256 := Nat.and_lt_two_pow (n := 8) a hb
-            apply Nat.eq_of_testBit_eq
-            intro k
-            rw [Nat.testBit_and, testBit_add_mul_256 _ _ k hand_lt,
-                testBit_add_mul_256 _ _ k ha, testBit_add_mul_256 _ _ k hb]
-            by_cases hk : k < 8 <;> simp [hk, Nat.testBit_and]
-  unfold packBytes128
-  rw [hdec xs ys (by omega) hxb hyb]
-  apply BitVec.eq_of_toNat_eq
-  rw [BitVec.toNat_and, BitVec.toNat_ofNat, BitVec.toNat_ofNat, BitVec.toNat_ofNat]
-  apply Nat.eq_of_testBit_eq; intro k
-  rw [Nat.testBit_and, Nat.testBit_mod_two_pow, Nat.testBit_mod_two_pow, Nat.testBit_mod_two_pow, Nat.testBit_and]
-  by_cases hk : k < 128 <;> simp [hk]
-
-/-- 29. `i8x16.swizzle` distributes across bitwise `XOR` (`swizzle (a ^^^ b) idx = swizzle a idx ^^^ swizzle b idx`). -/
-theorem swizzle_xor_commute (a b idx : BitVec 128) :
-    laneSwizzle (a ^^^ b) idx = laneSwizzle a idx ^^^ laneSwizzle b idx := by
-  simp only [laneSwizzle]
-  have hlen : (bytesOf128 idx).length = 16 := by rw [bytesOf128_eq_range]; simp
-  have hzip : (bytesOf128 idx).map (fun i => if i < 16 then (bytesOf128 (a ^^^ b)).getD i 0 else 0) =
-      List.zipWith (· ^^^ ·)
-        ((bytesOf128 idx).map (fun i => if i < 16 then (bytesOf128 a).getD i 0 else 0))
-        ((bytesOf128 idx).map (fun i => if i < 16 then (bytesOf128 b).getD i 0 else 0)) := by
-    apply List.ext_getElem
-    · simp [hlen]
-    · intro k h1 h2
-      simp only [List.getElem_map, List.getElem_zipWith]
-      by_cases hlt : (bytesOf128 idx)[k]'(by simp at h1; exact h1) < 16
-      · simp only [hlt, ↓reduceIte, bytesOf128_xor_getD a b _ hlt]
-      · simp [hlt]
-  rw [hzip]
-  apply packBytes128_xor_list
-  · simp [hlen]
-  · simp [hlen]
-  · intro k hk
-    simp only [List.getElem_map]
-    split
-    · rename_i hlt
-      have hlenA : (bytesOf128 a).length = 16 := by rw [bytesOf128_eq_range]; simp
-      rw [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem (by rw [hlenA]; exact hlt), Option.getD_some]
-      exact bytesOf128_getElem_lt a _ _
-    · decide
-  · intro k hk
-    simp only [List.getElem_map]
-    split
-    · rename_i hlt
-      have hlenB : (bytesOf128 b).length = 16 := by rw [bytesOf128_eq_range]; simp
-      rw [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem (by rw [hlenB]; exact hlt), Option.getD_some]
-      exact bytesOf128_getElem_lt b _ _
-    · decide
-
-/-- 30. `i8x16.swizzle` distributes across bitwise `AND` (`swizzle (a &&& b) idx = swizzle a idx &&& swizzle b idx`). -/
-theorem swizzle_and_commute (a b idx : BitVec 128) :
-    laneSwizzle (a &&& b) idx = laneSwizzle a idx &&& laneSwizzle b idx := by
-  simp only [laneSwizzle]
-  have hlen : (bytesOf128 idx).length = 16 := by rw [bytesOf128_eq_range]; simp
-  have hzip : (bytesOf128 idx).map (fun i => if i < 16 then (bytesOf128 (a &&& b)).getD i 0 else 0) =
-      List.zipWith (· &&& ·)
-        ((bytesOf128 idx).map (fun i => if i < 16 then (bytesOf128 a).getD i 0 else 0))
-        ((bytesOf128 idx).map (fun i => if i < 16 then (bytesOf128 b).getD i 0 else 0)) := by
-    apply List.ext_getElem
-    · simp [hlen]
-    · intro k h1 h2
-      simp only [List.getElem_map, List.getElem_zipWith]
-      by_cases hlt : (bytesOf128 idx)[k]'(by simp at h1; exact h1) < 16
-      · simp only [hlt, ↓reduceIte, bytesOf128_and_getD a b _ hlt]
-      · simp [hlt]
-  rw [hzip]
-  apply packBytes128_and_list
-  · simp [hlen]
-  · simp [hlen]
-  · intro k hk
-    simp only [List.getElem_map]
-    split
-    · rename_i hlt
-      have hlenA : (bytesOf128 a).length = 16 := by rw [bytesOf128_eq_range]; simp
-      rw [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem (by rw [hlenA]; exact hlt), Option.getD_some]
-      exact bytesOf128_getElem_lt a _ _
-    · decide
-  · intro k hk
-    simp only [List.getElem_map]
-    split
-    · rename_i hlt
-      have hlenB : (bytesOf128 b).length = 16 := by rw [bytesOf128_eq_range]; simp
-      rw [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem (by rw [hlenB]; exact hlt), Option.getD_some]
-      exact bytesOf128_getElem_lt b _ _
-    · decide
 
 /-! ### Family D (9 theorems): Zero-skip guard hoisting & dirty-bit invariance on sparse arrays -/
 
