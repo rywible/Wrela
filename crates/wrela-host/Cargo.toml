@@ -1,0 +1,9 @@
+[package]
+name = "wrela-host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Deterministic Wasmtime host runtime for .Wrela certified WebAssembly cartridges"
+
+[dependencies]
+wasmtime.workspace = true
