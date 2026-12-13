@@ -22,6 +22,7 @@ pub mod frontier_octonion;
 pub mod frontier_synth;
 pub mod oracle;
 pub mod rvsdg;
+pub mod superopt;
 
 pub use bench::{
     format_lean_schedule_module, format_lean_schedule_snippet, tune_source, BenchMetrics,

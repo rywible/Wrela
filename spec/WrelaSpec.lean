@@ -27,5 +27,6 @@ import WrelaSpec.FrontierAlgebra
 import WrelaSpec.FrontierOctonionTans
 import WrelaSpec.FrontierGeometry
 import WrelaSpec.FrontierSynth
+import WrelaSpec.FrontierSuperopt
 import WrelaSpec.AntiVacuity
 import WrelaSpec.Cli
