@@ -47,20 +47,36 @@ def lookupKernelSchedule (schedules : TargetScheduleTable) (target : CpuTarget)
   schedules.find? (fun s => s.target == target && s.kernelName == kernelName)
 
 /-- Default built-in Lean schedule table for reference targets (Apple M4,
-    Raspberry Pi 5, generic x86_64). Populated explicitly in Lean code by
-    `wrela tune --emit-lean-schedule` with zero external YAML/config files. -/
+    Raspberry Pi 5, generic x86_64). Populated explicitly in Lean build code
+    from `wrela-tune --emit-lean-schedule` with zero external YAML/config files.
+    Notice `target_pair` carries target-specialized schedules: Apple M4 hoists
+    the independent `output` store ahead of `acc` via `seq_assoc_l` +
+    `commute_indep_assign_store`, whereas Raspberry Pi 5 / generic x86_64 keep
+    the compact assign-before-store order. -/
 def defaultTargetSchedules : TargetScheduleTable :=
-  [ { target := .appleM4
-      kernelName := "opt_test"
-      traceStr := "t2:0:-:gamma_const_true;t1:0:-:0:-:xor_self"
+  [ { target := .appleM4,
+      kernelName := "target_pair",
+      traceStr := "t2:0:seqR/seqR/seqR/seqR:seq_assoc_l;t2:0:seqR/seqR/seqR/seqR/seqL:commute_indep_assign_store;t1:0:seqR/seqR/seqR/seqL:0:binL:morton_mask_idemp;t1:0:seqR/seqR/seqR/seqL:0:binR:morton_mask_disjoint_and;t1:0:seqR/seqR/seqR/seqR/seqL/seqR:0:binL/castA/laneL/laneR:xor_self;t1:0:seqR/seqR/seqR/seqR/seqL/seqR:0:binL/castA/laneL:sat_add16_zero_r",
+      notes := "wrela-tune certified for Apple M4: store-first Tier 2 + Morton/SIMD Tier 1 (fuel 2304 -> 1856)" },
+    { target := .rpi5,
+      kernelName := "target_pair",
+      traceStr := "t1:0:seqR/seqR/seqR/seqL:0:binL:morton_mask_idemp;t1:0:seqR/seqR/seqR/seqL:0:binR:morton_mask_disjoint_and;t1:0:seqR/seqR/seqR/seqR/seqL:0:binL/castA/laneL/laneR:xor_self;t1:0:seqR/seqR/seqR/seqR/seqL:0:binL/castA/laneL:sat_add16_zero_r",
+      notes := "wrela-tune certified for Raspberry Pi 5: assign-first compact schedule + Morton/SIMD Tier 1 (fuel 2304 -> 1856)" },
+    { target := .genericX86_64,
+      kernelName := "target_pair",
+      traceStr := "t1:0:seqR/seqR/seqR/seqL:0:binL:morton_mask_idemp;t1:0:seqR/seqR/seqR/seqL:0:binR:morton_mask_disjoint_and;t1:0:seqR/seqR/seqR/seqR/seqL:0:binL/castA/laneL/laneR:xor_self;t1:0:seqR/seqR/seqR/seqR/seqL:0:binL/castA/laneL:sat_add16_zero_r",
+      notes := "wrela-tune certified for generic x86_64: low-XMM-pressure assign-first schedule (fuel 2304 -> 1856)" },
+    { target := .appleM4,
+      kernelName := "opt_test",
+      traceStr := "t2:0:-:gamma_const_true;t1:0:-:0:-:xor_self",
       notes := "Phase 4/5 smoke kernel schedule for Apple M4" },
-    { target := .rpi5
-      kernelName := "opt_test"
-      traceStr := "t2:0:-:gamma_const_true;t1:0:-:0:-:xor_self"
+    { target := .rpi5,
+      kernelName := "opt_test",
+      traceStr := "t2:0:-:gamma_const_true;t1:0:-:0:-:xor_self",
       notes := "Phase 4/5 smoke kernel schedule for Raspberry Pi 5" },
-    { target := .genericX86_64
-      kernelName := "opt_test"
-      traceStr := "t2:0:-:gamma_const_true;t1:0:-:0:-:xor_self"
+    { target := .genericX86_64,
+      kernelName := "opt_test",
+      traceStr := "t2:0:-:gamma_const_true;t1:0:-:0:-:xor_self",
       notes := "Phase 4/5 smoke kernel schedule for generic x86_64" } ]
 
 /-- Compile a post-comptime `CoreProg` using an explicit Lean `TargetScheduleTable`

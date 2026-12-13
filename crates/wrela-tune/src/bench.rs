@@ -1,7 +1,7 @@
 //! In-process `wrela-host` (Wasmtime) benchmarker, bit-exact differential
 //! verifier, deterministic winner selector, and explicit Lean 4 schedule emitter.
 
-use crate::egraph::{extract_top_k_candidates, CandidateKernel, SaturationStats};
+use crate::egraph::{extract_top_k_candidates_for_target, CandidateKernel, SaturationStats};
 use crate::oracle::{hex_decode, hex_encode, OracleClient, OracleError};
 use crate::rvsdg::RvsdgProgJson;
 use serde::{Deserialize, Serialize};
@@ -215,12 +215,22 @@ impl TraceFileJson {
             let in_raw = hex_decode(&s.input_hex).map_err(|e| {
                 TuneError::InvalidTrace(format!("sample #{idx} input_hex: {e}"))
             })?;
+            if st_raw.len() > STATE_SIZE {
+                return Err(TuneError::InvalidTrace(format!(
+                    "sample #{idx} state_hex length {} exceeds STATE_SIZE ({STATE_SIZE})",
+                    st_raw.len()
+                )));
+            }
+            if in_raw.len() > INPUT_SIZE {
+                return Err(TuneError::InvalidTrace(format!(
+                    "sample #{idx} input_hex length {} exceeds INPUT_SIZE ({INPUT_SIZE})",
+                    in_raw.len()
+                )));
+            }
             let mut state = [0u8; STATE_SIZE];
             let mut input = [0u8; INPUT_SIZE];
-            let st_len = st_raw.len().min(STATE_SIZE);
-            let in_len = in_raw.len().min(INPUT_SIZE);
-            state[..st_len].copy_from_slice(&st_raw[..st_len]);
-            input[..in_len].copy_from_slice(&in_raw[..in_len]);
+            state[..st_raw.len()].copy_from_slice(&st_raw);
+            input[..in_raw.len()].copy_from_slice(&in_raw);
             out.push(DecodedSample {
                 regime: s.regime,
                 state,
@@ -241,11 +251,14 @@ fn splitmix64(mut x: u64) -> u64 {
     z ^ (z >> 31)
 }
 
-/// Reference deterministic output captured for one trace sample.
+/// Reference deterministic output captured for one trace sample (full bit-exact
+/// state segment, full output segment, immutable table, FNV-1a hash, return val).
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct SampleOracle {
     state_hash: u64,
-    output: Vec<u8>,
+    state_bytes: Vec<u8>,
+    output_bytes: Vec<u8>,
+    table_bytes: Vec<u8>,
     return_val: Option<ReturnVal>,
 }
 
@@ -315,10 +328,12 @@ pub struct TuneReport {
     pub candidates_extracted: usize,
     pub candidates_certified: usize,
     pub candidates_rejected_by_lean: usize,
+    pub candidates_rejected_by_bench: usize,
     pub dev_baseline: BenchMetrics,
     pub winner: EvaluatedCandidate,
     pub bit_exact_verified: bool,
     pub lean_schedule_code: String,
+    pub lean_schedule_module: String,
     #[serde(skip)]
     pub winner_wasm: Vec<u8>,
     #[serde(skip)]
@@ -381,7 +396,9 @@ fn benchmark_wasm(
         let res = last_res.unwrap();
         let oracle = SampleOracle {
             state_hash: res.state_hash,
-            output: inst.output().to_vec(),
+            state_bytes: inst.state().to_vec(),
+            output_bytes: inst.output().to_vec(),
+            table_bytes: inst.table().to_vec(),
             return_val: res.return_val,
         };
         if let Some(exp_list) = expected_oracles {
@@ -391,8 +408,14 @@ fn benchmark_wasm(
                     candidate_id,
                     sample_idx: idx,
                     detail: format!(
-                        "dev(hash=0x{:016x}, ret={:?}) != cand(hash=0x{:016x}, ret={:?})",
-                        exp.state_hash, exp.return_val, oracle.state_hash, oracle.return_val
+                        "dev(hash=0x{:016x}, ret={:?}, state_eq={}, out_eq={}, table_eq={}) != cand(hash=0x{:016x}, ret={:?})",
+                        exp.state_hash,
+                        exp.return_val,
+                        exp.state_bytes == oracle.state_bytes,
+                        exp.output_bytes == oracle.output_bytes,
+                        exp.table_bytes == oracle.table_bytes,
+                        oracle.state_hash,
+                        oracle.return_val
                     ),
                 });
             }
@@ -454,8 +477,9 @@ fn benchmark_wasm(
     ))
 }
 
-/// Format an explicit Lean 4 `KernelSchedule` code snippet targeting
-/// `WrelaSpec.Schedules` (zero YAML/config files).
+/// Format an explicit, layout-independent Lean 4 `KernelSchedule` record
+/// literal (comma-separated so it elaborates cleanly at any indentation,
+/// both standalone and inside a `TargetScheduleTable` list).
 pub fn format_lean_schedule_snippet(
     target: CpuTarget,
     kernel_name: &str,
@@ -472,7 +496,7 @@ pub fn format_lean_schedule_snippet(
         1.0
     };
     format!(
-        "{{ target := {}\n  kernelName := \"{}\"\n  traceStr := \"{}\"\n  notes := \"wrela-tune certified: fuel {} -> {} ({:.2}x), wall {:.2}x\" }}",
+        "{{ target := {}, kernelName := \"{}\", traceStr := \"{}\", notes := \"wrela-tune certified: fuel {} -> {} ({:.2}x), wall {:.2}x\" }}",
         target.lean_ctor(),
         escaped_kernel,
         escaped_trace,
@@ -480,6 +504,42 @@ pub fn format_lean_schedule_snippet(
         winner_fuel,
         fuel_speedup,
         wall_speedup
+    )
+}
+
+fn sanitize_lean_ident(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
+        .collect();
+    if out.is_empty() || out.as_bytes()[0].is_ascii_digit() {
+        out.insert(0, '_');
+    }
+    out
+}
+
+/// Format a complete, standalone, directly elaboratable Lean 4 module defining
+/// the winning [`KernelSchedule`] for `target` (zero YAML or config files).
+pub fn format_lean_schedule_module(
+    target: CpuTarget,
+    kernel_name: &str,
+    trace: &str,
+    dev_fuel: u64,
+    winner_fuel: u64,
+    wall_speedup: f64,
+) -> String {
+    let snippet = format_lean_schedule_snippet(
+        target,
+        kernel_name,
+        trace,
+        dev_fuel,
+        winner_fuel,
+        wall_speedup,
+    );
+    let k_id = sanitize_lean_ident(kernel_name);
+    let t_id = sanitize_lean_ident(target.cli_name());
+    format!(
+        "import WrelaSpec.Schedules\n\nnamespace WrelaSpec\n\ndef tunedSchedule_{k_id}_{t_id} : KernelSchedule :=\n  {snippet}\n\ndef tunedSchedules_{k_id}_{t_id} : TargetScheduleTable :=\n  [tunedSchedule_{k_id}_{t_id}]\n\nend WrelaSpec\n"
     )
 }
 
@@ -508,7 +568,7 @@ pub fn tune_source(
     let samples = trace_file.decode()?;
 
     let (candidates, sat_stats): (Vec<CandidateKernel>, SaturationStats) =
-        extract_top_k_candidates(&rvsdg, &catalog, cfg.top_k);
+        extract_top_k_candidates_for_target(&rvsdg, &catalog, cfg.target, cfg.top_k);
 
     let host = WrelaHost::new(HostConfig {
         max_instances: 8,
@@ -541,6 +601,7 @@ pub fn tune_source(
 
     let mut evaluated: Vec<(EvaluatedCandidate, Vec<u8>)> = Vec::new();
     let mut rejected_by_lean = 0usize;
+    let mut rejected_by_bench = 0usize;
 
     for cand in &candidates {
         let cert = match worker.compile_prod(
@@ -556,7 +617,7 @@ pub fn tune_source(
             }
         };
 
-        let (metrics, _, _) = benchmark_wasm(
+        let metrics = match benchmark_wasm(
             &host,
             &cert.wasm_bytes,
             &export_fn,
@@ -566,7 +627,14 @@ pub fn tune_source(
             Some(inner_mult),
             Some(&dev_oracles),
             cand.id,
-        )?;
+        ) {
+            Ok((m, _, _)) => m,
+            Err(e @ TuneError::BitExactMismatch { .. }) => return Err(e),
+            Err(_) => {
+                rejected_by_bench += 1;
+                continue;
+            }
+        };
 
         let fuel_speedup = if metrics.total_fuel > 0 {
             dev_metrics.total_fuel as f64 / metrics.total_fuel as f64
@@ -621,6 +689,14 @@ pub fn tune_source(
             dev_metrics.total_fuel,
             1.0,
         );
+        let lean_mod = format_lean_schedule_module(
+            cfg.target,
+            &kernel_name,
+            "",
+            dev_metrics.total_fuel,
+            dev_metrics.total_fuel,
+            1.0,
+        );
         return Ok(TuneReport {
             target: cfg.target,
             entry_fn: export_fn,
@@ -632,25 +708,29 @@ pub fn tune_source(
             candidates_extracted: candidates.len(),
             candidates_certified: 0,
             candidates_rejected_by_lean: rejected_by_lean,
+            candidates_rejected_by_bench: rejected_by_bench,
             dev_baseline: dev_metrics,
             winner: fallback,
             bit_exact_verified: true,
             lean_schedule_code: lean_code,
+            lean_schedule_module: lean_mod,
             winner_wasm: dev_out.wasm_bytes.clone(),
             dev_wasm: dev_out.wasm_bytes,
         });
     }
 
-    // 3. Reproducible winner selection:
+    // 3. Reproducible, target-aware winner selection:
     //    Primary key: deterministic `total_fuel` (exact Wasmtime fuel).
-    //    Secondary key: `wasm_bytes` size, `analytical_cost`, then `trace` string
+    //    Secondary key: target-specific commensurable `analytical_cost` (so
+    //    Apple M4 vs RPi5 vs x86_64 select target-specialized schedules among
+    //    equal-fuel schedules), then `wasm_bytes`, `step_count`, and `trace`
     //    (ensuring 100% reproducible schedules independent of OS wall-clock jitter).
     evaluated.sort_by(|(a, _), (b, _)| {
         a.metrics
             .total_fuel
             .cmp(&b.metrics.total_fuel)
-            .then_with(|| a.metrics.wasm_bytes.cmp(&b.metrics.wasm_bytes))
             .then_with(|| a.analytical_cost.cmp(&b.analytical_cost))
+            .then_with(|| a.metrics.wasm_bytes.cmp(&b.metrics.wasm_bytes))
             .then_with(|| a.step_count.cmp(&b.step_count))
             .then_with(|| a.trace.cmp(&b.trace))
     });
@@ -676,6 +756,14 @@ pub fn tune_source(
         winner.metrics.total_fuel,
         winner.wall_speedup,
     );
+    let lean_schedule_module = format_lean_schedule_module(
+        cfg.target,
+        &kernel_name,
+        &winner.trace,
+        dev_metrics.total_fuel,
+        winner.metrics.total_fuel,
+        winner.wall_speedup,
+    );
 
     Ok(TuneReport {
         target: cfg.target,
@@ -688,11 +776,49 @@ pub fn tune_source(
         candidates_extracted: candidates.len(),
         candidates_certified: certified_count,
         candidates_rejected_by_lean: rejected_by_lean,
+        candidates_rejected_by_bench: rejected_by_bench,
         dev_baseline: dev_metrics,
         winner,
         bit_exact_verified: true,
         lean_schedule_code,
+        lean_schedule_module,
         winner_wasm: final_cert.wasm_bytes,
         dev_wasm: dev_out.wasm_bytes,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_rejects_oversized_state_or_input_hex() {
+        let oversized = "aa".repeat(STATE_SIZE + 1);
+        let tf = TraceFileJson {
+            entry_fn: None,
+            samples: vec![TraceSampleJson {
+                regime: TraceRegime::Dense,
+                state_hex: oversized,
+                input_hex: String::new(),
+                ticks: 1,
+            }],
+        };
+        let err = tf.decode().unwrap_err();
+        assert!(matches!(err, TuneError::InvalidTrace(_)));
+    }
+
+    #[test]
+    fn lean_schedule_module_contains_valid_record_and_table() {
+        let m = format_lean_schedule_module(
+            CpuTarget::Rpi5,
+            "hot-kernel",
+            "t2:0:-:gamma_const_true",
+            1000,
+            600,
+            1.25,
+        );
+        assert!(m.contains("import WrelaSpec.Schedules"));
+        assert!(m.contains("def tunedSchedule_hot_kernel_rpi5 : KernelSchedule :="));
+        assert!(m.contains("target := .rpi5, kernelName := \"hot-kernel\", traceStr := \"t2:0:-:gamma_const_true\""));
+    }
 }

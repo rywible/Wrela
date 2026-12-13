@@ -1217,6 +1217,14 @@ def compileCmd (args : List String) : IO UInt32 := do
           IO.println "{\"ok\":false,\"stage\":\"io\"}"
           IO.Process.exit 1
       | some source => do
+          -- Reject conflicting CLI flag combinations (`--target` with `--trace`/`--trace-file`,
+          -- or `--kernel` without `--target`).
+          let hasTrace := (flagVal args "--trace").isSome || (flagVal args "--trace-file").isSome
+          let hasTarget := (flagVal args "--target").isSome
+          let hasKernel := (flagVal args "--kernel").isSome
+          if (hasTarget && hasTrace) || (hasKernel && !hasTarget) then do
+            IO.println "{\"ok\":false,\"stage\":\"args\"}"
+            IO.Process.exit 1
           -- Optional explicit Lean per-target schedule lookup (`--target <cpu> --kernel <name>`).
           let targetRes ←
             match flagVal args "--target" with
