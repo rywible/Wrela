@@ -1,0 +1,818 @@
+/-
+  WrelaSpec.CompileProd — Phase 4 trusted `Prod` witness validator,
+  linear-time RVSDG rewrite-path replayer, and certified `compileProd`
+  entry point with `--strict-prod` enforcement and `compileDev` fallback.
+
+  Trusted boundary:
+  * `replayRewrites`: replays an explicit `RewriteTrace` of certified
+    `Tier1Rule` and `Tier2Rule` steps in linear time over `RvsdgProg`.
+  * `replayRewrites_sound`: kernel-checked proof that replaying any valid
+    rewrite trace produces a semantically refining `CoreProg` (`ProgRefines`).
+  * `validateWitness`: checks rewrite-trace replay against a candidate
+    `CoreProg` plus decidable post-comptime well-typedness (`runtimeProgOkBool`).
+  * `compileProd` / `compileSourceProd`: emits audited `.wasm` bytes from
+    validated optimized candidates, falling back to `compileDevBytes` unless
+    `strictProd = true` (in which case fallback is forbidden and fails).
+  * `compileProd_sound`: universal theorem composing `replayRewrites_sound`
+    with `compileDev_sound_step_mem` to guarantee bit-exact Wasm execution
+    and `passesBinaryAudit` for every emitted binary (optimized or fallback).
+  * Certified rule-catalog and trace/RVSDG wire helpers for Phase 5
+    (`crates/wrela-tune`), keeping Rust 100% syntax-blind and semantics-blind.
+-/
+import WrelaSpec.RewriteRules
+import WrelaSpec.CompileDevSound
+
+namespace WrelaSpec
+
+/-! ## 1. Decidable `RuntimeProgOk` Checker & Soundness -/
+
+/-- Decidable check for `ExportNamesOk`. -/
+def exportNamesOkBool (prog : CoreProg) : Bool :=
+  listNoDup (prog.fns.map (fun f => sanitizeExportName f.name)) &&
+  prog.fns.all (fun f => !(sanitizeExportName f.name == "memory"))
+
+theorem exportNamesOkBool_sound (prog : CoreProg) (h : exportNamesOkBool prog = true) :
+    ExportNamesOk prog := by
+  unfold exportNamesOkBool at h
+  simp only [Bool.and_eq_true] at h
+  obtain ⟨hnd, hmem⟩ := h
+  refine ⟨(listNoDup_iff_nodup _).mp hnd, ?_⟩
+  intro f hf heq
+  have h1 := List.all_eq_true.mp hmem f hf
+  simp [heq] at h1
+
+/-- Decidable well-typedness and certification precondition for post-comptime
+    `CoreProg` values (`RuntimeProgOk`). -/
+def runtimeProgOkBool (prog : CoreProg) : Bool :=
+  checkProg prog &&
+  decide (progSize prog ≤ 1000) &&
+  listNoDup (prog.fns.map CoreFn.name) &&
+  exportNamesOkBool prog &&
+  prog.fns.all (fun f =>
+    let scope := f.params ++ f.locals
+    listNoDup (scope.map Prod.fst) &&
+    scope.all (fun p => isValueTy p.2) &&
+    isValueTy f.retTy &&
+    (f.retTy == .void || definitelyReturns f.body) &&
+    runtimeStmtOk prog scope f.retTy false f.body)
+
+theorem runtimeProgOkBool_sound (prog : CoreProg) (h : runtimeProgOkBool prog = true) :
+    RuntimeProgOk prog := by
+  unfold runtimeProgOkBool at h
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+  obtain ⟨⟨⟨⟨hck, hsz⟩, hnd⟩, hexp⟩, hfns⟩ := h
+  refine ⟨hck, hsz, (listNoDup_iff_nodup _).mp hnd, exportNamesOkBool_sound prog hexp, ?_⟩
+  intro f hf
+  have hf' := List.all_eq_true.mp hfns f hf
+  simp only [Bool.and_eq_true] at hf'
+  obtain ⟨⟨⟨⟨hsnd, hsty⟩, hret⟩, hdef⟩, hst⟩ := hf'
+  refine ⟨(listNoDup_iff_nodup _).mp hsnd, ?_, hret, hdef, hst⟩
+  intro p hp
+  exact List.all_eq_true.mp hsty p hp
+
+/-! ## 2. Certified Rewrite Trace & Linear-Time Replayer -/
+
+/-- A single certified rewrite step targeting a specific AST node inside an
+    `RvsdgProg` function body. -/
+inductive RewriteStep where
+  /-- Apply a certified Tier 1 expression rule at
+      `(fnIdx, regionPath, exprSlot, exprPath)`. -/
+  | tier1 (fnIdx : Nat) (rPath : RegionPath) (slot : Nat) (ePath : ExprPath) (rule : Tier1Rule)
+  /-- Apply a certified Tier 2 structural rule at `(fnIdx, regionPath)`. -/
+  | tier2 (fnIdx : Nat) (rPath : RegionPath) (rule : Tier2Rule)
+  deriving DecidableEq, Repr
+
+/-- Ordered list of certified rewrite steps forming an optimization witness. -/
+abbrev RewriteTrace := List RewriteStep
+
+/-- Single-pass update of function `idx` in an `RvsdgFn` list. -/
+def updateFnAt : List RvsdgFn → Nat → (RvsdgFn → Option RvsdgFn) → Option (List RvsdgFn)
+  | [], _, _ => none
+  | f :: fs, 0, g => (g f).map (fun f' => f' :: fs)
+  | f :: fs, k + 1, g => (updateFnAt fs k g).map (fun fs' => f :: fs')
+
+/-- Apply a single certified `RewriteStep` to an `RvsdgProg` in linear time. -/
+def applyStep (p : RvsdgProg) (step : RewriteStep) : Option RvsdgProg :=
+  match step with
+  | .tier1 fnIdx rPath slot ePath rule =>
+      (updateFnAt p.fns fnIdx (fun f =>
+        match getRegionAt f.body rPath with
+        | none => none
+        | some subR =>
+            match getRegionExprSlot subR slot with
+            | none => none
+            | some slotE =>
+                match getExprAt slotE ePath with
+                | none => none
+                | some subE =>
+                    match applyTier1 rule subE with
+                    | none => none
+                    | some subE' =>
+                        match setExprAt slotE ePath subE' with
+                        | none => none
+                        | some slotE' =>
+                            match setRegionExprSlot subR slot slotE' with
+                            | none => none
+                            | some subR' =>
+                                match setRegionAt f.body rPath subR' with
+                                | none => none
+                                | some body' => some { f with body := body' })).map
+        (fun fns' => { p with fns := fns' })
+  | .tier2 fnIdx rPath rule =>
+      (updateFnAt p.fns fnIdx (fun f =>
+        match getRegionAt f.body rPath with
+        | none => none
+        | some subR =>
+            match applyTier2 rule subR with
+            | none => none
+            | some subR' =>
+                match setRegionAt f.body rPath subR' with
+                | none => none
+                | some body' => some { f with body := body' })).map
+        (fun fns' => { p with fns := fns' })
+
+/-- Replay an entire rewrite trace linearly over an `RvsdgProg`. -/
+def replayRewrites : RvsdgProg → RewriteTrace → Option RvsdgProg
+  | p, [] => some p
+  | p, step :: rest =>
+      match applyStep p step with
+      | none => none
+      | some p' => replayRewrites p' rest
+
+/-! ## 3. Soundness Proofs for `applyStep` and `replayRewrites` -/
+
+private theorem updateFnAt_fnsBodyRefines :
+    ∀ (fns : List RvsdgFn) (idx : Nat) (g : RvsdgFn → Option RvsdgFn) (fns' : List RvsdgFn),
+      (∀ f f', g f = some f' →
+        f'.name = f.name ∧ f'.kind = f.kind ∧ f'.isComptime = f.isComptime ∧
+        f'.params = f.params ∧ f'.locals = f.locals ∧ f'.slices = f.slices ∧
+        f'.retTy = f.retTy ∧ RegionRefines f.body f'.body) →
+      updateFnAt fns idx g = some fns' →
+      FnsBodyRefines (fns.map liftFn) (fns'.map liftFn)
+  | [], _, _, _, _, h => by simp [updateFnAt] at h
+  | f :: fs, 0, g, fns', hg, h => by
+      simp only [updateFnAt] at h
+      cases hgf : g f with
+      | none => simp [hgf] at h
+      | some f' =>
+          simp only [hgf, Option.map_some, Option.some.injEq] at h
+          subst h
+          obtain ⟨hn, hk, hct, hp, hl, hsl, hr, hbody⟩ := hg f f' hgf
+          refine ⟨?_, fnsBodyRefines_refl (fs.map liftFn)⟩
+          refine ⟨hn.symm, hk.symm, hct.symm, hp.symm, hl.symm, hsl.symm, hr.symm, ?_⟩
+          simpa [liftFn, lowerStmt_liftRegion] using hbody
+  | f :: fs, k + 1, g, fns', hg, h => by
+      simp only [updateFnAt] at h
+      cases hrec : updateFnAt fs k g with
+      | none => simp [hrec] at h
+      | some fs' =>
+          simp only [hrec, Option.map_some, Option.some.injEq] at h
+          subst h
+          exact ⟨⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, regionRefines_refl (lowerStmt (liftFn f).body)⟩,
+            updateFnAt_fnsBodyRefines fs k g fs' hg hrec⟩
+
+/-- Soundness of a single certified `RewriteStep` on an `RvsdgProg`. -/
+theorem applyStep_sound (p p' : RvsdgProg) (step : RewriteStep)
+    (h : applyStep p step = some p') :
+    ProgRefines (liftProg p) (liftProg p') := by
+  cases step with
+  | tier1 fnIdx rPath slot ePath rule =>
+      unfold applyStep at h
+      cases hu : updateFnAt p.fns fnIdx (fun f =>
+        match getRegionAt f.body rPath with
+        | none => none
+        | some subR =>
+            match getRegionExprSlot subR slot with
+            | none => none
+            | some slotE =>
+                match getExprAt slotE ePath with
+                | none => none
+                | some subE =>
+                    match applyTier1 rule subE with
+                    | none => none
+                    | some subE' =>
+                        match setExprAt slotE ePath subE' with
+                        | none => none
+                        | some slotE' =>
+                            match setRegionExprSlot subR slot slotE' with
+                            | none => none
+                            | some subR' =>
+                                match setRegionAt f.body rPath subR' with
+                                | none => none
+                                | some body' => some { f with body := body' }) with
+      | none => simp [hu] at h
+      | some fns' =>
+          simp only [hu, Option.map_some, Option.some.injEq] at h
+          subst h
+          apply progRefines_of_fnsBodyRefines (p1 := liftProg p) (p2 := liftProg { p with fns := fns' }) rfl
+          exact updateFnAt_fnsBodyRefines p.fns fnIdx _ fns' (by
+            intro f f' hg
+            cases hgr : getRegionAt f.body rPath with
+            | none => simp [hgr] at hg
+            | some subR =>
+                simp only [hgr] at hg
+                cases hgs : getRegionExprSlot subR slot with
+                | none => simp [hgs] at hg
+                | some slotE =>
+                    simp only [hgs] at hg
+                    cases hge : getExprAt slotE ePath with
+                    | none => simp [hge] at hg
+                    | some subE =>
+                        simp only [hge] at hg
+                        cases ht1 : applyTier1 rule subE with
+                        | none => simp [ht1] at hg
+                        | some subE' =>
+                            simp only [ht1] at hg
+                            cases hse : setExprAt slotE ePath subE' with
+                            | none => simp [hse] at hg
+                            | some slotE' =>
+                                simp only [hse] at hg
+                                cases hss : setRegionExprSlot subR slot slotE' with
+                                | none => simp [hss] at hg
+                                | some subR' =>
+                                    simp only [hss] at hg
+                                    cases hsr : setRegionAt f.body rPath subR' with
+                                    | none => simp [hsr] at hg
+                                    | some body' =>
+                                        simp only [hsr, Option.some.injEq] at hg
+                                        subst hg
+                                        have href1 := applyTier1_sound rule subE subE' ht1
+                                        have href2 := setExprAt_sound slotE ePath subE subE' slotE' hge hse href1
+                                        have href3 := setRegionExprSlot_sound subR slot slotE slotE' subR' hgs hss href2
+                                        have href4 := setRegionAt_sound f.body rPath subR subR' body' hgr hsr href3
+                                        exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, href4⟩) hu
+  | tier2 fnIdx rPath rule =>
+      unfold applyStep at h
+      cases hu : updateFnAt p.fns fnIdx (fun f =>
+        match getRegionAt f.body rPath with
+        | none => none
+        | some subR =>
+            match applyTier2 rule subR with
+            | none => none
+            | some subR' =>
+                match setRegionAt f.body rPath subR' with
+                | none => none
+                | some body' => some { f with body := body' }) with
+      | none => simp [hu] at h
+      | some fns' =>
+          simp only [hu, Option.map_some, Option.some.injEq] at h
+          subst h
+          apply progRefines_of_fnsBodyRefines (p1 := liftProg p) (p2 := liftProg { p with fns := fns' }) rfl
+          exact updateFnAt_fnsBodyRefines p.fns fnIdx _ fns' (by
+            intro f f' hg
+            cases hgr : getRegionAt f.body rPath with
+            | none => simp [hgr] at hg
+            | some subR =>
+                simp only [hgr] at hg
+                cases ht2 : applyTier2 rule subR with
+                | none => simp [ht2] at hg
+                | some subR' =>
+                    simp only [ht2] at hg
+                    cases hsr : setRegionAt f.body rPath subR' with
+                    | none => simp [hsr] at hg
+                    | some body' =>
+                        simp only [hsr, Option.some.injEq] at hg
+                        subst hg
+                        have href1 := applyTier2_sound rule subR subR' ht2
+                        have href2 := setRegionAt_sound f.body rPath subR subR' body' hgr hsr href1
+                        exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, href2⟩) hu
+
+/-- **Linear-Time Rewrite-Replay Soundness (`replayRewrites_sound`)**:
+    Any rewrite trace replayed successfully by `replayRewrites` preserves
+    `evalStep` semantics (exact `Mem` and `Val`) across all functions,
+    inter-function calls, and loops. -/
+theorem replayRewrites_sound : ∀ (trace : RewriteTrace) (p p' : RvsdgProg),
+    replayRewrites p trace = some p' →
+    ProgRefines (liftProg p) (liftProg p')
+  | [], p, p', h => by
+      simp only [replayRewrites, Option.some.injEq] at h
+      subst h
+      exact progRefines_refl _
+  | step :: rest, p, p', h => by
+      simp only [replayRewrites] at h
+      cases hs : applyStep p step with
+      | none => simp [hs] at h
+      | some pMid =>
+          simp only [hs] at h
+          exact progRefines_trans
+            (applyStep_sound p pMid step hs)
+            (replayRewrites_sound rest pMid p' h)
+
+/-! ## 4. Witness Validator, `compileProd`, and `--strict-prod` -/
+
+/-- Exact structural + byte-level equality check on `RvsdgProg`. -/
+def rvsdgProgEq (a b : RvsdgProg) : Bool :=
+  (a.fns == b.fns) && (byteList a.tableBytes == byteList b.tableBytes)
+
+theorem rvsdgProgEq_sound (a b : RvsdgProg) (h : rvsdgProgEq a b = true) : a = b := by
+  unfold rvsdgProgEq at h
+  simp only [Bool.and_eq_true, beq_iff_eq] at h
+  obtain ⟨hfns, htab⟩ := h
+  cases a with
+  | mk f1 t1 =>
+      cases b with
+      | mk f2 t2 =>
+          simp only at hfns htab
+          subst hfns
+          have htb : t1 = t2 := by
+            rw [← ofBytesList_byteList t1, ← ofBytesList_byteList t2, htab]
+          subst htb
+          rfl
+
+/-- Trusted witness validator: verifies that an untrusted optimized candidate
+    `cand` is reached from `orig` by replaying the explicit `trace` of
+    certified Tier 1 / Tier 2 rules AND remains post-comptime well-typed and
+    within the certified proof budget (`runtimeProgOkBool`). -/
+def validateWitness (orig cand : CoreProg) (trace : RewriteTrace) : Bool :=
+  (match replayRewrites (lowerProg orig) trace with
+   | some r' => rvsdgProgEq r' (lowerProg cand)
+   | none => false) &&
+  runtimeProgOkBool cand
+
+theorem validateWitness_sound (orig cand : CoreProg) (trace : RewriteTrace)
+    (h : validateWitness orig cand trace = true) :
+    ProgRefines orig cand ∧ RuntimeProgOk cand := by
+  unfold validateWitness at h
+  simp only [Bool.and_eq_true] at h
+  obtain ⟨hrep, hok⟩ := h
+  cases hr : replayRewrites (lowerProg orig) trace with
+  | none => simp [hr] at hrep
+  | some r' =>
+      simp only [hr] at hrep
+      have heq := rvsdgProgEq_sound r' (lowerProg cand) hrep
+      subst heq
+      have href := replayRewrites_sound trace (lowerProg orig) (lowerProg cand) hr
+      simp only [liftProg_lowerProg] at href
+      exact ⟨href, runtimeProgOkBool_sound cand hok⟩
+
+/-- Whether `compileProd` emitted the certified optimized candidate or fell
+    back to the certified baseline (`compileDev`). -/
+inductive ProdMode where
+  | optimized
+  | fallbackDev
+  deriving DecidableEq, Repr
+
+/-- Output of `compileProd`. -/
+structure ProdOutput where
+  mode : ProdMode
+  core : CoreProg
+  wasm : ByteArray
+
+/-- Trusted `Prod` compiler wrapper around an untrusted optimization witness
+    `(cand, trace)`.
+    * If `orig` fails `runtimeProgOkBool`, returns `none`.
+    * If `cand? = some (cand, trace)` passes `validateWitness orig cand trace`,
+      emits `compileDevBytes cand` with `mode = .optimized`.
+    * Otherwise, if `strictProd = true` (`--strict-prod`), FAILS (`none`) with
+      zero silent fallback to `compileDev`.
+    * Otherwise (`strictProd = false`), safely falls back to `compileDevBytes orig`
+      with `mode = .fallbackDev`. -/
+def compileProd (orig : CoreProg) (cand? : Option (CoreProg × RewriteTrace))
+    (strictProd : Bool) : Option ProdOutput :=
+  if !runtimeProgOkBool orig then
+    none
+  else
+    match cand? with
+    | some (cand, trace) =>
+        if validateWitness orig cand trace then
+          some { mode := .optimized, core := cand, wasm := compileDevBytes cand }
+        else if strictProd then
+          none
+        else
+          some { mode := .fallbackDev, core := orig, wasm := compileDevBytes orig }
+    | none =>
+        if strictProd then
+          none
+        else
+          some { mode := .fallbackDev, core := orig, wasm := compileDevBytes orig }
+
+/-- Convenience wrapper when the untrusted optimizer supplies only a
+    `RewriteTrace` (replayed directly in Lean to materialize `cand`).
+    Rejects empty traces under `strictProd = true` so `--strict-prod` cannot
+    silently accept a no-op trace as an optimization. -/
+def compileProdFromTrace (orig : CoreProg) (trace : RewriteTrace)
+    (strictProd : Bool) : Option ProdOutput :=
+  if strictProd && trace.isEmpty then
+    none
+  else
+    match replayRewrites (lowerProg orig) trace with
+    | some r' => compileProd orig (some (liftProg r', trace)) strictProd
+    | none => compileProd orig none strictProd
+
+/-- End-to-end raw-source `.Wrela` `Prod` compilation pipeline:
+    `oraclePipeline` (`lex → parse → desugar → elaborateComptime`) →
+    `compileProdFromTrace` (or `compileProd` fallback when `trace? = none`). -/
+def compileSourceProd (src : ByteArray) (trace? : Option RewriteTrace)
+    (strictProd : Bool) : Option ProdOutput :=
+  (oraclePipeline src).bind (fun (prog, tableBytes) =>
+    let prog' := { prog with tableBytes := tableBytes }
+    match trace? with
+    | some tr => compileProdFromTrace prog' tr strictProd
+    | none => compileProd prog' none strictProd)
+
+/-- `--strict-prod` NEVER silently falls back to `compileDev`. -/
+theorem compileProd_strict_no_fallback (orig : CoreProg)
+    (cand? : Option (CoreProg × RewriteTrace)) (out : ProdOutput)
+    (h : compileProd orig cand? true = some out) :
+    out.mode = .optimized := by
+  unfold compileProd at h
+  by_cases ho : runtimeProgOkBool orig = true
+  · simp only [ho, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at h
+    cases cand? with
+    | none => simp at h
+    | some p =>
+        obtain ⟨cand, trace⟩ := p
+        by_cases hv : validateWitness orig cand trace = true
+        · simp only [hv, ↓reduceIte, Option.some.injEq] at h
+          subst h; rfl
+        · simp [hv] at h
+  · have hof : runtimeProgOkBool orig = false := Bool.eq_false_iff.mpr ho
+    simp [hof] at h
+
+/-- **Universal Certified `Prod` Soundness Theorem (`compileProd_sound`)**:
+    Every `.wasm` binary emitted by `compileProd` (whether `.optimized` via
+    validated rewrite replay or `.fallbackDev`) passes the binary audit AND
+    matches `orig`'s `evalStep` semantics bit-for-bit on return value,
+    linear memory (`wasmMemOf m2`), and `stateHash` over arbitrary well-formed
+    initial memory `mem`. -/
+theorem compileProd_sound (orig : CoreProg)
+    (cand? : Option (CoreProg × RewriteTrace)) (strictProd : Bool)
+    (out : ProdOutput)
+    (hcomp : compileProd orig cand? strictProd = some out) :
+    ProgRefines orig out.core ∧
+    RuntimeProgOk out.core ∧
+    passesBinaryAudit out.wasm = true ∧
+    ∀ (fnName : String) (mem : Mem) (fuel : Nat) (m2 : Mem) (cov : CovMask) (v : Val),
+      mem.WF →
+      evalStep orig fnName mem fuel = some (m2, cov, v) →
+      ∃ (mod : AuditModule) (f : CoreFn) (wfuel : Nat),
+        lookupFn out.core fnName = some f ∧
+        wellFormedAudit mod = true ∧
+        decodeAuditWasm out.wasm = some mod ∧
+        evalWasmCallMem mod (sanitizeExportName fnName)
+          (f.params.map (fun p => WVal.zeroOf (tyToWTy p.2)))
+          (wasmMemOf mem) wfuel =
+          some ([wasmValOfTy f.retTy v], wasmMemOf m2) ∧
+        m2.WF ∧
+        stateHashBytes (ofBytesList ((wasmMemOf m2).take 1024)) = stateHash m2 := by
+  have hcore : ProgRefines orig out.core ∧ RuntimeProgOk out.core ∧
+      out.wasm = compileDevBytes out.core := by
+    unfold compileProd at hcomp
+    by_cases ho : runtimeProgOkBool orig = true
+    · simp only [ho, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hcomp
+      have hokOrig := runtimeProgOkBool_sound orig ho
+      cases cand? with
+      | none =>
+          cases strictProd with
+          | true => simp at hcomp
+          | false =>
+              simp only [Bool.false_eq_true, ↓reduceIte, Option.some.injEq] at hcomp
+              subst hcomp
+              exact ⟨progRefines_refl orig, hokOrig, rfl⟩
+      | some p =>
+          obtain ⟨cand, trace⟩ := p
+          by_cases hv : validateWitness orig cand trace = true
+          · simp only [hv, ↓reduceIte, Option.some.injEq] at hcomp
+            subst hcomp
+            obtain ⟨href, hokCand⟩ := validateWitness_sound orig cand trace hv
+            exact ⟨href, hokCand, rfl⟩
+          · have hvf : validateWitness orig cand trace = false := Bool.eq_false_iff.mpr hv
+            cases strictProd with
+            | true => simp [hvf] at hcomp
+            | false =>
+                simp only [hvf, Bool.false_eq_true, ↓reduceIte, Option.some.injEq] at hcomp
+                subst hcomp
+                exact ⟨progRefines_refl orig, hokOrig, rfl⟩
+    · have hof : runtimeProgOkBool orig = false := Bool.eq_false_iff.mpr ho
+      simp [hof] at hcomp
+  obtain ⟨href, hokOut, hwasm⟩ := hcore
+  have haudit : passesBinaryAudit out.wasm = true := by
+    rw [hwasm]
+    exact (compileDev_total out.core hokOut.2.1 hokOut.2.2.2.1).2.2
+  refine ⟨href, hokOut, haudit, ?_⟩
+  intro fnName mem fuel m2 cov v hwf hev
+  obtain ⟨fuel2, cov2, hev2⟩ := href.2 fnName mem fuel m2 cov v hev
+  rw [hwasm]
+  exact compileDev_sound_step_mem out.core fnName mem fuel2 m2 cov2 v hokOut hwf hev2
+
+/-- Corollary for `compileProdFromTrace`: inherits full universal soundness. -/
+theorem compileProdFromTrace_sound (orig : CoreProg) (trace : RewriteTrace)
+    (strictProd : Bool) (out : ProdOutput)
+    (h : compileProdFromTrace orig trace strictProd = some out) :
+    ProgRefines orig out.core ∧
+    RuntimeProgOk out.core ∧
+    passesBinaryAudit out.wasm = true := by
+  unfold compileProdFromTrace at h
+  by_cases he : (strictProd && trace.isEmpty) = true
+  · simp [he] at h
+  · have hef : (strictProd && trace.isEmpty) = false := Bool.eq_false_iff.mpr he
+    simp only [hef, Bool.false_eq_true, ↓reduceIte] at h
+    cases hrep : replayRewrites (lowerProg orig) trace with
+    | none =>
+        simp only [hrep] at h
+        have hs := compileProd_sound orig none strictProd out h
+        exact ⟨hs.1, hs.2.1, hs.2.2.1⟩
+    | some r' =>
+        simp only [hrep] at h
+        have hs := compileProd_sound orig (some (liftProg r', trace)) strictProd out h
+        exact ⟨hs.1, hs.2.1, hs.2.2.1⟩
+
+/-! ## 5. Certified Rule Catalog & Trace Wire Serialization (for Phase 5 `wrela-tune`) -/
+
+/-- Canonical `(name, rule, lhs_pattern, rhs_pattern)` catalog of all 54
+    certified Tier 1 rewrite rules exported to `crates/wrela-tune`. -/
+def tier1RuleCatalog : List (String × Tier1Rule × String × String) :=
+  [ ("xor_self", .xorSelf, "(bxor ?t ?a ?a)", "(lit ?t 0)"),
+    ("xor_zero_r", .xorZeroR, "(bxor v128 ?a (lit v128 0))", "?a"),
+    ("xor_zero_l", .xorZeroL, "(bxor v128 (lit v128 0) ?a)", "?a"),
+    ("xor_comm", .xorComm, "(bxor ?t ?a ?b)", "(bxor ?t ?b ?a)"),
+    ("xor_assoc_r", .xorAssocR, "(bxor ?t (bxor ?t ?a ?b) ?c)", "(bxor ?t ?a (bxor ?t ?b ?c))"),
+    ("xor_assoc_l", .xorAssocL, "(bxor ?t ?a (bxor ?t ?b ?c))", "(bxor ?t (bxor ?t ?a ?b) ?c)"),
+    ("xor_cancel_r", .xorCancelR, "(bxor v128 (bxor v128 ?a ?b) ?b)", "?a"),
+    ("xor_cancel_l", .xorCancelL, "(bxor v128 ?a (bxor v128 ?a ?c))", "?c"),
+    ("and_zero_r", .andZeroR, "(band ?t ?a (lit ?t 0))", "(lit ?t 0)"),
+    ("and_zero_l", .andZeroL, "(band ?t (lit ?t 0) ?a)", "(lit ?t 0)"),
+    ("and_self", .andSelf, "(band v128 ?a ?a)", "?a"),
+    ("and_comm", .andComm, "(band ?t ?a ?b)", "(band ?t ?b ?a)"),
+    ("or_zero_r", .orZeroR, "(bor v128 ?a (lit v128 0))", "?a"),
+    ("or_zero_l", .orZeroL, "(bor v128 (lit v128 0) ?a)", "?a"),
+    ("or_self", .orSelf, "(bor v128 ?a ?a)", "?a"),
+    ("or_comm", .orComm, "(bor ?t ?a ?b)", "(bor ?t ?b ?a)"),
+    ("bnot_invol", .bnotInvol, "(bnot v128 (bnot v128 ?a))", "?a"),
+    ("shl_zero", .shlZero, "(shl v128 ?a (lit v128 0))", "?a"),
+    ("shr_zero_u", .shrZeroU, "(shr v128 ?a (lit v128 0))", "?a"),
+    ("lane_shl8_zero", .laneShl8Zero, "(lane shl8 ?a (lit ?t 0))", "?a"),
+    ("lane_shr8_zero", .laneShr8Zero, "(lane shr8 ?a (lit ?t 0))", "?a"),
+    ("lane_shl16_zero", .laneShl16Zero, "(lane shl16 ?a (lit ?t 0))", "?a"),
+    ("lane_shr16_zero", .laneShr16Zero, "(lane shr16 ?a (lit ?t 0))", "?a"),
+    ("lane_shrS8_zero", .laneShrS8Zero, "(lane shrS8 ?a (lit ?t 0))", "?a"),
+    ("lane_shrS16_zero", .laneShrS16Zero, "(lane shrS16 ?a (lit ?t 0))", "?a"),
+    ("sat_add16_comm", .satAdd16Comm, "(lane satAdd16 ?a ?b)", "(lane satAdd16 ?b ?a)"),
+    ("sat_add16_zero_r", .satAdd16ZeroR, "(lane satAdd16 ?a (lit v128 0))", "?a"),
+    ("sat_add16_zero_l", .satAdd16ZeroL, "(lane satAdd16 (lit v128 0) ?a)", "?a"),
+    ("sat_sub16_zero_r", .satSub16ZeroR, "(lane satSub16 ?a (lit v128 0))", "?a"),
+    ("sat_sub16_self", .satSub16Self, "(lane satSub16 ?a ?a)", "(lit v128 0)"),
+    ("sat_add8_comm", .satAdd8Comm, "(lane satAdd8 ?a ?b)", "(lane satAdd8 ?b ?a)"),
+    ("sat_add8_zero_r", .satAdd8ZeroR, "(lane satAdd8 ?a (lit v128 0))", "?a"),
+    ("sat_sub8_zero_r", .satSub8ZeroR, "(lane satSub8 ?a (lit v128 0))", "?a"),
+    ("sat_sub8_self", .satSub8Self, "(lane satSub8 ?a ?a)", "(lit v128 0)"),
+    ("sat_uadd8_comm", .satUAdd8Comm, "(lane satUAdd8 ?a ?b)", "(lane satUAdd8 ?b ?a)"),
+    ("sat_uadd16_comm", .satUAdd16Comm, "(lane satUAdd16 ?a ?b)", "(lane satUAdd16 ?b ?a)"),
+    ("swizzle_id", .swizzleId, "(lane swizzle ?a (lit v128 id16))", "?a"),
+    ("swizzle_zero_data", .swizzleZeroData, "(lane swizzle (lit v128 0) ?idx)", "(lit v128 0)"),
+    ("swizzle_out_of_range", .swizzleOutOfRange, "(lane swizzle ?a (lit v128 oob))", "(lit v128 0)"),
+    ("dot_i16_comm", .dotI16Comm, "(lane dotI16 ?a ?b)", "(lane dotI16 ?b ?a)"),
+    ("dot_i16_zero_r", .dotI16ZeroR, "(lane dotI16 ?a (lit v128 0))", "(lit v128 0)"),
+    ("dot_i16_zero_l", .dotI16ZeroL, "(lane dotI16 (lit v128 0) ?a)", "(lit v128 0)"),
+    ("popcnt8_zero", .popcnt8Zero, "(lane popcnt8 (lit v128 0) ?b)", "(lit v128 0)"),
+    ("popcnt8_xor_self", .popcnt8XorSelf, "(lane popcnt8 (bxor v128 ?a ?a) ?b)", "(lit v128 0)"),
+    ("popcnt8_xor_comm", .popcnt8XorComm, "(lane popcnt8 (bxor v128 ?a ?b) ?c)", "(lane popcnt8 (bxor v128 ?b ?a) ?c)"),
+    ("add_comm", .addComm, "(add ?t ?a ?b)", "(add ?t ?b ?a)"),
+    ("sub_self", .subSelf, "(sub ?t ?a ?a)", "(lit ?t 0)"),
+    ("fix16_mul_comm", .fix16MulComm, "(mul fix16 ?a ?b)", "(mul fix16 ?b ?a)"),
+    ("fix16_mul_zero_r", .fix16MulZeroR, "(mul fix16 ?a (lit fix16 0))", "(lit fix16 0)"),
+    ("fix16_mul_one_r", .fix16MulOneR, "(mul fix16 ?a (lit fix16 256))", "?a"),
+    ("morton_mask_idemp", .mortonMaskIdemp, "(band ?t (band ?t ?a (lit ?t 0x09249249)) (lit ?t 0x09249249))", "(band ?t ?a (lit ?t 0x09249249))"),
+    ("morton_mask_disjoint_and", .mortonMaskDisjointAnd, "(band ?t (band ?t ?a (lit ?t 0x09249249)) (shl ?t (band ?t ?b (lit ?t 0x09249249)) (lit ?t 1)))", "(lit ?t 0)"),
+    ("const_fold_binop", .constFoldBinop, "(binop ?t ?op (lit ?t ?a) (lit ?t ?b))", "(lit ?t (eval ?t ?op ?a ?b))"),
+    ("const_fold_lane", .constFoldLane, "(lane ?op (lit v128 ?a) (lit v128 ?b))", "(lit v128 (evalLane ?op ?a ?b))") ]
+
+/-- Canonical `(name, rule, lhs_pattern, rhs_pattern)` catalog of all 17
+    executable Tier 2 structural RVSDG rewrite rules exported to `crates/wrela-tune`. -/
+def tier2RuleCatalog : List (String × Tier2Rule × String × String) :=
+  [ ("seq_noop_l", .seqNoopL, "(seq noop ?b)", "?b"),
+    ("seq_noop_r", .seqNoopR, "(seq ?a noop)", "?a"),
+    ("seq_assoc_r", .seqAssocR, "(seq (seq ?a ?b) ?c)", "(seq ?a (seq ?b ?c))"),
+    ("seq_assoc_l", .seqAssocL, "(seq ?a (seq ?b ?c))", "(seq (seq ?a ?b) ?c)"),
+    ("gamma_const_true", .gammaConstTrue, "(gamma (lit ?t ?nz) ?tbr ?ebr)", "?tbr"),
+    ("gamma_const_false", .gammaConstFalse, "(gamma (lit ?t 0) ?tbr ?ebr)", "?ebr"),
+    ("gamma_same_branch", .gammaSameBranch, "(gamma ?c ?b ?b)", "?b"),
+    ("theta_const_false", .thetaConstFalse, "(theta (lit ?t 0) ?b)", "noop"),
+    ("dead_seq_after_ret", .deadSeqAfterRet, "(seq (ret ?e) ?b)", "(ret ?e)"),
+    ("dead_seq_after_brk", .deadSeqAfterBrk, "(seq brk ?b)", "brk"),
+    ("catch_break_noop", .catchBreakNoop, "(catchBreak noop ?ob)", "noop"),
+    ("catch_break_brk", .catchBreakBrk, "(catchBreak brk ?ob)", "?ob"),
+    ("catch_break_ret", .catchBreakRet, "(catchBreak (ret ?e) ?ob)", "(ret ?e)"),
+    ("switch_const_fold", .switchConstFold, "(switch (lit ?t ?k) ?arms ?d)", "(arm ?arms ?k ?d)"),
+    ("commute_indep_assign_store", .commuteIndepAssignStore, "(seq (assign ?x ?e) (store ?sl ?i ?t ?v))", "(seq (store ?sl ?i ?t ?v) (assign ?x ?e))"),
+    ("commute_indep_store_assign", .commuteIndepStoreAssign, "(seq (store ?sl ?i ?t ?v) (assign ?x ?e))", "(seq (assign ?x ?e) (store ?sl ?i ?t ?v))"),
+    ("commute_indep_stores", .commuteIndepStores, "(seq (store ?s1 ?i1 ?t1 ?v1) (store ?s2 ?i2 ?t2 ?v2))", "(seq (store ?s2 ?i2 ?t2 ?v2) (store ?s1 ?i1 ?t1 ?v1))") ]
+
+def tier1RuleOfName (name : String) : Option Tier1Rule :=
+  (tier1RuleCatalog.find? (fun e => e.1 == name)).map (fun e => e.2.1)
+
+def tier1RuleName (r : Tier1Rule) : String :=
+  match tier1RuleCatalog.find? (fun e => e.2.1 == r) with
+  | some e => e.1
+  | none => "unknown"
+
+def tier2RuleOfName (name : String) : Option Tier2Rule :=
+  (tier2RuleCatalog.find? (fun e => e.1 == name)).map (fun e => e.2.1)
+
+def tier2RuleName (r : Tier2Rule) : String :=
+  match tier2RuleCatalog.find? (fun e => e.2.1 == r) with
+  | some e => e.1
+  | none => "unknown"
+
+/-- Render an `ExprPathStep` / `RegionPathStep` as a compact ASCII token. -/
+def renderExprPathStep : ExprPathStep → String
+  | .binL => "binL" | .binR => "binR" | .unA => "unA" | .loadIdx => "loadIdx"
+  | .laneL => "laneL" | .laneR => "laneR" | .castA => "castA" | .enumP => "enumP"
+
+def parseExprPathStep : String → Option ExprPathStep
+  | "binL" => some .binL | "binR" => some .binR | "unA" => some .unA
+  | "loadIdx" => some .loadIdx | "laneL" => some .laneL | "laneR" => some .laneR
+  | "castA" => some .castA | "enumP" => some .enumP | _ => none
+
+def renderRegionPathStep : RegionPathStep → String
+  | .seqL => "seqL" | .seqR => "seqR" | .gammaT => "gammaT" | .gammaE => "gammaE"
+  | .thetaB => "thetaB" | .switchDef => "switchDef" | .catchB => "catchB" | .catchO => "catchO"
+
+def parseRegionPathStep : String → Option RegionPathStep
+  | "seqL" => some .seqL | "seqR" => some .seqR | "gammaT" => some .gammaT
+  | "gammaE" => some .gammaE | "thetaB" => some .thetaB | "switchDef" => some .switchDef
+  | "catchB" => some .catchB | "catchO" => some .catchO | _ => none
+
+private def parsePath {α : Type} (f : String → Option α) (s : String) : Option (List α) :=
+  if s == "" || s == "-" then some []
+  else (s.splitOn "/").mapM f
+
+private def renderPath {α : Type} (f : α → String) (xs : List α) : String :=
+  if xs.isEmpty then "-" else String.intercalate "/" (xs.map f)
+
+private def parseNatSimple (s : String) : Option Nat :=
+  if s.isEmpty then none
+  else s.toList.foldlM (fun acc c =>
+    if '0' ≤ c ∧ c ≤ '9' then some (acc * 10 + (c.toNat - '0'.toNat)) else none) 0
+
+/-- Render a `RewriteStep` as one line:
+    `t1:<fnIdx>:<rPath>:<slot>:<ePath>:<rule>` or `t2:<fnIdx>:<rPath>:<rule>`. -/
+def renderRewriteStep : RewriteStep → String
+  | .tier1 fnIdx rPath slot ePath rule =>
+      "t1:" ++ toString fnIdx ++ ":" ++ renderPath renderRegionPathStep rPath ++ ":" ++
+      toString slot ++ ":" ++ renderPath renderExprPathStep ePath ++ ":" ++ tier1RuleName rule
+  | .tier2 fnIdx rPath rule =>
+      "t2:" ++ toString fnIdx ++ ":" ++ renderPath renderRegionPathStep rPath ++ ":" ++
+      tier2RuleName rule
+
+/-- Parse one rendered `RewriteStep` line. -/
+def parseRewriteStep (line : String) : Option RewriteStep :=
+  match line.splitOn ":" with
+  | ["t1", fnS, rpS, slotS, epS, ruleS] =>
+      match parseNatSimple fnS, parsePath parseRegionPathStep rpS,
+            parseNatSimple slotS, parsePath parseExprPathStep epS, tier1RuleOfName ruleS with
+      | some fnIdx, some rp, some slot, some ep, some rule =>
+          some (.tier1 fnIdx rp slot ep rule)
+      | _, _, _, _, _ => none
+  | ["t2", fnS, rpS, ruleS] =>
+      match parseNatSimple fnS, parsePath parseRegionPathStep rpS, tier2RuleOfName ruleS with
+      | some fnIdx, some rp, some rule => some (.tier2 fnIdx rp rule)
+      | _, _, _ => none
+  | _ => none
+
+/-- Render a `RewriteTrace` as semicolon-separated steps (single-line wire format). -/
+def renderRewriteTrace (tr : RewriteTrace) : String :=
+  String.intercalate ";" (tr.map renderRewriteStep)
+
+/-- Parse a semicolon-separated `RewriteTrace`. Empty string yields `some []`. -/
+def parseRewriteTrace (s : String) : Option RewriteTrace :=
+  let trimmed := s.trimAscii.toString
+  if trimmed.isEmpty then some []
+  else (trimmed.splitOn ";").mapM parseRewriteStep
+
+/-- Export the complete certified Tier 1 (54) and Tier 2 (17) rule catalog as
+    deterministic JSON for `crates/wrela-tune` (Phase 5). -/
+def exportRewriteCatalogJson : String :=
+  let mkEntry (tier : Nat) (e : String × String × String) : String :=
+    "{\"tier\":" ++ toString tier ++
+    ",\"name\":\"" ++ e.1 ++
+    "\",\"lhs\":\"" ++ e.2.1 ++
+    "\",\"rhs\":\"" ++ e.2.2 ++ "\"}"
+  let t1 := tier1RuleCatalog.map (fun e => mkEntry 1 (e.1, e.2.2.1, e.2.2.2))
+  let t2 := tier2RuleCatalog.map (fun e => mkEntry 2 (e.1, e.2.2.1, e.2.2.2))
+  "{\"tier1_count\":" ++ toString tier1RuleCatalog.length ++
+  ",\"tier2_count\":" ++ toString tier2RuleCatalog.length ++
+  ",\"rules\":[" ++ String.intercalate "," (t1 ++ t2) ++ "]}"
+
+/-! ### Syntax-blind RVSDG JSON exporter (for Phase 5 `crates/wrela-tune`) -/
+
+private def jsonStr (s : String) : String :=
+  let esc := s.toList.foldl (fun acc c =>
+    if c == '"' then acc ++ "\\\""
+    else if c == '\\' then acc ++ "\\\\"
+    else acc.push c) ""
+  "\"" ++ esc ++ "\""
+
+private def tyTag : Ty → String
+  | .i8 => "i8" | .i16 => "i16" | .u8 => "u8" | .u16 => "u16"
+  | .i32 => "i32" | .i64 => "i64" | .fix16 => "fix16" | .q15 => "q15"
+  | .q12 => "q12" | .bam16 => "bam16" | .v128 => "v128" | .void => "void"
+  | .structTy _ => "struct" | .enumTy _ _ => "enum" | .sliceTy _ _ => "slice"
+
+private def segTag : Segment → String
+  | .state => "state" | .input => "input" | .table => "table"
+  | .output => "output" | .evalSeg => "eval" | .scratch => "scratch"
+
+private def binopTag : BinOp → String
+  | .add => "add" | .sub => "sub" | .mul => "mul" | .div => "div" | .rem => "rem"
+  | .band => "band" | .bor => "bor" | .bxor => "bxor" | .shl => "shl" | .shr => "shr"
+  | .eq => "eq" | .ne => "ne" | .lt => "lt" | .gt => "gt" | .le => "le" | .ge => "ge"
+
+private def unopTag : UnOp → String
+  | .neg => "neg" | .bnot => "bnot" | .lnot => "lnot"
+
+private def laneOpTag : LaneOp → String
+  | .satAdd8 => "satAdd8" | .satSub8 => "satSub8" | .satUAdd8 => "satUAdd8"
+  | .satUSub8 => "satUSub8" | .satAdd16 => "satAdd16" | .satSub16 => "satSub16"
+  | .satUAdd16 => "satUAdd16" | .satUSub16 => "satUSub16" | .swizzle => "swizzle"
+  | .dotI16 => "dotI16" | .popcnt8 => "popcnt8" | .shl8 => "shl8" | .shr8 => "shr8"
+  | .shrS8 => "shrS8" | .shl16 => "shl16" | .shr16 => "shr16" | .shrS16 => "shrS16"
+  | .splat8 => "splat8" | .splat16 => "splat16"
+  | .extract8 i => "extract8_" ++ toString i
+  | .extract16 i => "extract16_" ++ toString i
+  | .insert8 i => "insert8_" ++ toString i
+  | .insert16 i => "insert16_" ++ toString i
+
+mutual
+def rvsdgExprToJson : RvsdgExpr → String
+  | .lit ty v => "{\"k\":\"lit\",\"ty\":" ++ jsonStr (tyTag ty) ++ ",\"v\":" ++ jsonStr (toString v.toNat) ++ "}"
+  | .var nm => "{\"k\":\"var\",\"n\":" ++ jsonStr nm ++ "}"
+  | .binop ty op a b =>
+      "{\"k\":\"binop\",\"ty\":" ++ jsonStr (tyTag ty) ++ ",\"op\":" ++ jsonStr (binopTag op) ++
+      ",\"a\":" ++ rvsdgExprToJson a ++ ",\"b\":" ++ rvsdgExprToJson b ++ "}"
+  | .unop ty op a =>
+      "{\"k\":\"unop\",\"ty\":" ++ jsonStr (tyTag ty) ++ ",\"op\":" ++ jsonStr (unopTag op) ++
+      ",\"a\":" ++ rvsdgExprToJson a ++ "}"
+  | .loadE seg idx ty =>
+      "{\"k\":\"load\",\"seg\":" ++ jsonStr (segTag seg) ++ ",\"ty\":" ++ jsonStr (tyTag ty) ++
+      ",\"idx\":" ++ rvsdgExprToJson idx ++ "}"
+  | .sizeOfE ty => "{\"k\":\"sizeOf\",\"ty\":" ++ jsonStr (tyTag ty) ++ "}"
+  | .alignOfE ty => "{\"k\":\"alignOf\",\"ty\":" ++ jsonStr (tyTag ty) ++ "}"
+  | .offsetOfE _ i => "{\"k\":\"offsetOf\",\"i\":" ++ toString i ++ "}"
+  | .laneE op a b =>
+      "{\"k\":\"lane\",\"op\":" ++ jsonStr (laneOpTag op) ++
+      ",\"a\":" ++ rvsdgExprToJson a ++ ",\"b\":" ++ rvsdgExprToJson b ++ "}"
+  | .castE ty a =>
+      "{\"k\":\"cast\",\"ty\":" ++ jsonStr (tyTag ty) ++ ",\"a\":" ++ rvsdgExprToJson a ++ "}"
+  | .enumMk ty tag p =>
+      "{\"k\":\"enumMk\",\"ty\":" ++ jsonStr (tyTag ty) ++ ",\"tag\":" ++ toString tag ++
+      ",\"p\":" ++ rvsdgExprToJson p ++ "}"
+  | .structMk ty fs =>
+      "{\"k\":\"structMk\",\"ty\":" ++ jsonStr (tyTag ty) ++ ",\"fs\":[" ++
+      rvsdgExprListToJson fs ++ "]}"
+
+def rvsdgExprListToJson : RvsdgExprList → String
+  | .nil => ""
+  | .cons hd .nil => rvsdgExprToJson hd
+  | .cons hd tl => rvsdgExprToJson hd ++ "," ++ rvsdgExprListToJson tl
+end
+
+mutual
+def rvsdgRegionToJson : RvsdgRegion → String
+  | .noop => "{\"k\":\"noop\"}"
+  | .seq a b => "{\"k\":\"seq\",\"a\":" ++ rvsdgRegionToJson a ++ ",\"b\":" ++ rvsdgRegionToJson b ++ "}"
+  | .assign nm e => "{\"k\":\"assign\",\"n\":" ++ jsonStr nm ++ ",\"e\":" ++ rvsdgExprToJson e ++ "}"
+  | .store sl idx ty e =>
+      "{\"k\":\"store\",\"seg\":" ++ jsonStr (segTag sl.seg) ++ ",\"ty\":" ++ jsonStr (tyTag ty) ++
+      ",\"idx\":" ++ rvsdgExprToJson idx ++ ",\"e\":" ++ rvsdgExprToJson e ++ "}"
+  | .call fn args res =>
+      "{\"k\":\"call\",\"fn\":" ++ jsonStr fn ++ ",\"res\":" ++ jsonStr res ++
+      ",\"args\":[" ++ rvsdgExprListToJson args ++ "]}"
+  | .assignComptime nm fn args =>
+      "{\"k\":\"assignComptime\",\"n\":" ++ jsonStr nm ++ ",\"fn\":" ++ jsonStr fn ++
+      ",\"args\":[" ++ rvsdgExprListToJson args ++ "]}"
+  | .comptimeFor v lo hi b =>
+      "{\"k\":\"comptimeFor\",\"v\":" ++ jsonStr v ++ ",\"lo\":" ++ toString lo ++
+      ",\"hi\":" ++ toString hi ++ ",\"b\":" ++ rvsdgRegionToJson b ++ "}"
+  | .bakeLut off vs =>
+      "{\"k\":\"bakeLut\",\"off\":" ++ toString off ++ ",\"vs\":[" ++ rvsdgExprListToJson vs ++ "]}"
+  | .gamma c t e =>
+      "{\"k\":\"gamma\",\"c\":" ++ rvsdgExprToJson c ++
+      ",\"t\":" ++ rvsdgRegionToJson t ++ ",\"e\":" ++ rvsdgRegionToJson e ++ "}"
+  | .theta c b =>
+      "{\"k\":\"theta\",\"c\":" ++ rvsdgExprToJson c ++ ",\"b\":" ++ rvsdgRegionToJson b ++ "}"
+  | .brk => "{\"k\":\"brk\"}"
+  | .switch sc arms d =>
+      "{\"k\":\"switch\",\"sc\":" ++ rvsdgExprToJson sc ++
+      ",\"arms\":[" ++ rvsdgArmListToJson arms ++ "],\"d\":" ++ rvsdgRegionToJson d ++ "}"
+  | .catchBreak b ob =>
+      "{\"k\":\"catchBreak\",\"b\":" ++ rvsdgRegionToJson b ++ ",\"ob\":" ++ rvsdgRegionToJson ob ++ "}"
+  | .ret e => "{\"k\":\"ret\",\"e\":" ++ rvsdgExprToJson e ++ "}"
+
+def rvsdgArmListToJson : RvsdgArmList → String
+  | .nil => ""
+  | .cons t b .nil => "{\"tag\":" ++ toString t ++ ",\"b\":" ++ rvsdgRegionToJson b ++ "}"
+  | .cons t b rest => "{\"tag\":" ++ toString t ++ ",\"b\":" ++ rvsdgRegionToJson b ++ "}," ++ rvsdgArmListToJson rest
+end
+
+/-- Export a lowered `RvsdgProg` as deterministic JSON so Rust (`wrela-tune`)
+    can run `egg` e-graph saturation without parsing `.Wrela` syntax. -/
+def exportRvsdgJson (p : RvsdgProg) : String :=
+  let fnsJ := p.fns.map (fun f =>
+    "{\"name\":" ++ jsonStr f.name ++
+    ",\"export\":" ++ jsonStr (sanitizeExportName f.name) ++
+    ",\"retTy\":" ++ jsonStr (tyTag f.retTy) ++
+    ",\"body\":" ++ rvsdgRegionToJson f.body ++ "}")
+  "{\"fns\":[" ++ String.intercalate "," fnsJ ++ "]}"
+
+end WrelaSpec

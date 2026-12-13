@@ -34,6 +34,7 @@
 -/
 import WrelaSpec.Validate
 import WrelaSpec.Render
+import WrelaSpec.CompileProd
 
 namespace WrelaSpec
 
@@ -212,7 +213,7 @@ def flagVal : List String → String → Option String
   | [], _ => none
   | [_], _ => none
   | x :: y :: rest, flag =>
-      if x == flag then some y else flagVal rest flag
+      if x == flag then some y else flagVal (y :: rest) flag
 
 /-- Trim ASCII whitespace (codes ≤ 32) from both ends. -/
 def trimSpaces (s : String) : String :=
@@ -1197,11 +1198,111 @@ def verifyCmd (args : List String) : IO UInt32 := do
           IO.Process.exit 1
   | _, _, _ => usage "verify --source F --wasm M --fn NAME"
 
+def hasFlag (args : List String) (flag : String) : Bool :=
+  args.any (fun a => a == flag)
+
+def compileCmd (args : List String) : IO UInt32 := do
+  match flagVal args "--source" with
+  | none => usage "compile --source F [--out W] [--trace T | --trace-file TF] [--strict-prod]"
+  | some sp => do
+      let strictProd := hasFlag args "--strict-prod"
+      let s ← readFileBytes sp
+      match s with
+      | none => do
+          IO.println "{\"ok\":false,\"stage\":\"io\"}"
+          IO.Process.exit 1
+      | some source => do
+          let traceOpt ←
+            match flagVal args "--trace", flagVal args "--trace-file" with
+            | some tStr, _ =>
+                match parseRewriteTrace tStr with
+                | some tr => pure (some (some tr))
+                | none => pure none
+            | none, some tf => do
+                match ← readFileBytes tf with
+                | none => pure none
+                | some bs =>
+                    let txt := String.ofList ((byteList bs).map (fun b => Char.ofNat b.toNat))
+                    match parseRewriteTrace txt with
+                    | some tr => pure (some (some tr))
+                    | none => pure none
+            | none, none => pure (some none)
+          match traceOpt with
+          | none => do
+              IO.println "{\"ok\":false,\"stage\":\"trace-parse\"}"
+              IO.Process.exit 1
+          | some tr? => do
+              match compileSourceProd source tr? strictProd with
+              | none => do
+                  IO.println ("{\"ok\":false,\"stage\":\"compile\",\"strictProd\":" ++
+                    boolStr strictProd ++ "}")
+                  IO.Process.exit 1
+              | some out => do
+                  let modeStr := match out.mode with
+                    | .optimized => "optimized"
+                    | .fallbackDev => "fallback_dev"
+                  let bs := byteList out.wasm
+                  match flagVal args "--out" with
+                  | some outPath => do
+                      IO.FS.writeBinFile outPath out.wasm
+                      IO.println ("{\"ok\":true,\"mode\":\"" ++ modeStr ++
+                        "\",\"wasmBytes\":" ++ toString bs.length ++
+                        ",\"out\":\"" ++ escapeJson outPath ++ "\"}")
+                      return 0
+                  | none => do
+                      IO.println ("{\"ok\":true,\"mode\":\"" ++ modeStr ++
+                        "\",\"wasmBytes\":" ++ toString bs.length ++
+                        ",\"wasmHex\":\"" ++ hexEncode bs ++ "\"}")
+                      return 0
+
+def exportRulesCmd : IO UInt32 := do
+  IO.println exportRewriteCatalogJson
+  return 0
+
+def exportRvsdgCmd (args : List String) : IO UInt32 := do
+  match flagVal args "--source" with
+  | none => usage "export-rvsdg --source F"
+  | some sp => do
+      match ← readFileBytes sp with
+      | none => do
+          IO.println "{\"ok\":false,\"stage\":\"io\"}"
+          IO.Process.exit 1
+      | some source => do
+          match oraclePipeline source with
+          | none => do
+              IO.println "{\"ok\":false,\"stage\":\"pipeline\"}"
+              IO.Process.exit 1
+          | some (prog, tableBytes) => do
+              let prog' := { prog with tableBytes := tableBytes }
+              IO.println (exportRvsdgJson (lowerProg prog'))
+              return 0
+
 /-- One worker command line: returns the output lines. -/
 def workerStep (tokens : List String) : Option (List String) :=
   match tokens with
   | [] => some []
   | ["quit"] => none
+  | ["export-rules"] => some [exportRewriteCatalogJson]
+  | "compile" :: hs :: strictS :: rest =>
+      match hexDecode hs with
+      | some src =>
+          let strictProd := strictS == "strict" || strictS == "true" || strictS == "1"
+          let trOpt : Option (Option RewriteTrace) :=
+            match rest.head? with
+            | none => some none
+            | some "-" => some none
+            | some trStr => (parseRewriteTrace trStr).map some
+          match trOpt with
+          | none => some ["{\"ok\":false,\"stage\":\"trace-parse\"}"]
+          | some tr? =>
+              match compileSourceProd (ofBytesList src) tr? strictProd with
+              | none => some ["{\"ok\":false,\"stage\":\"compile\",\"strictProd\":" ++ boolStr strictProd ++ "}"]
+              | some out =>
+                  let modeStr := match out.mode with | .optimized => "optimized" | .fallbackDev => "fallback_dev"
+                  let bs := byteList out.wasm
+                  some ["{\"ok\":true,\"mode\":\"" ++ modeStr ++ "\",\"wasmBytes\":" ++
+                    toString bs.length ++ ",\"wasmHex\":\"" ++ hexEncode bs ++ "\"}"]
+      | none => some ["{\"ok\":false,\"stage\":\"hex\"}"]
   | "gen" :: seedS :: countS :: depthS :: _ =>
       match parseNat seedS, parseNat countS, parseNat depthS with
       | some seed, some count, some depth =>
@@ -1268,8 +1369,11 @@ def cliMain (args : List String) : IO UInt32 :=
   | "eval" :: rest => evalCmd rest
   | "parse-check" :: rest => parseCheckCmd rest
   | "verify" :: rest => verifyCmd rest
+  | "compile" :: rest => compileCmd rest
+  | "export-rules" :: _ => exportRulesCmd
+  | "export-rvsdg" :: rest => exportRvsdgCmd rest
   | "worker" :: _ => workerLoop
-  | _ => usage "<gen|eval|parse-check|verify|worker> [options]"
+  | _ => usage "<gen|eval|parse-check|verify|compile|export-rules|export-rvsdg|worker> [options]"
 
 theorem hexEncode_example : hexEncode [171, 5] = "ab05" := by
   decide

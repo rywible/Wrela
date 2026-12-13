@@ -33,6 +33,7 @@
      to non-zero compiled Wasm output, linear-memory bytes, and `stateHash`.
 -/
 import WrelaSpec.CompileDevSound
+import WrelaSpec.CompileProd
 import WrelaSpec.Gen
 import WrelaSpec.Theorems
 import WrelaSpec.Render
@@ -2662,5 +2663,185 @@ theorem av_noninterference_observe_witness :
   · rw [hws, hm2_st]
   · rw [hws, hm2_st]
   · rw [hwo, hm2_out]
+
+/-! ## 8. Phase 4 `Prod` Optimizer Anti-Vacuity Witnesses -/
+
+/-- Concrete `v128` hot kernel with redundant saturating zero-add, self-XOR,
+    and a constant-true branch (`if 1 { ... } else { ... }`). -/
+def prodOptOrigFn : CoreFn :=
+  let slIn : SliceRef := ⟨.input, 0, 16, false⟩
+  let slSt : SliceRef := ⟨.state, 0, 16, true⟩
+  let slOut : SliceRef := ⟨.output, 0, 16, true⟩
+  { name := "v128_opt_kernel"
+    kind := .step
+    isComptime := false
+    params := []
+    locals := [("v", .v128)]
+    slices := [slIn, slSt, slOut]
+    retTy := .v128
+    body :=
+      .seq (.assign "v" (.loadE .input (.lit .i32 0) .v128))
+      (.seq (.ifStmt (.lit .i32 1)
+              (.assign "v"
+                (.binop .v128 .bxor
+                  (.laneE .satAdd16 (.var "v") (.lit .v128 0))
+                  (.binop .v128 .bxor (.var "v") (.var "v"))))
+              (.assign "v" (.lit .v128 0)))
+      (.seq (.store slSt (.lit .i32 0) .v128 (.var "v"))
+      (.seq (.store slOut (.lit .i32 0) .v128 (.var "v"))
+            (.returnStmt (.var "v"))))) }
+
+def prodOptOrig : CoreProg :=
+  { fns := [prodOptOrigFn], tableBytes := ofBytesList [] }
+
+/-- Certified multi-tier rewrite trace mixing Tier 2 (`gammaConstTrue`) and
+    Tier 1 (`xorSelf`, `xorZeroR`, `satAdd16ZeroR`). -/
+def prodOptTrace : RewriteTrace :=
+  [ .tier2 0 [.seqR, .seqL] .gammaConstTrue,
+    .tier1 0 [.seqR, .seqL] 0 [.binR] .xorSelf,
+    .tier1 0 [.seqR, .seqL] 0 [] .xorZeroR,
+    .tier1 0 [.seqR, .seqL] 0 [] .satAdd16ZeroR ]
+
+/-- Target optimized `CoreProg` produced by replaying `prodOptTrace`:
+    eliminates the dead `if`, redundant `v ^^^ v`, `xor 0`, and `satAdd16(..., 0)`. -/
+def prodOptCandFn : CoreFn :=
+  { prodOptOrigFn with
+    body :=
+      .seq (.assign "v" (.loadE .input (.lit .i32 0) .v128))
+      (.seq (.assign "v" (.var "v"))
+      (.seq (.store ⟨.state, 0, 16, true⟩ (.lit .i32 0) .v128 (.var "v"))
+      (.seq (.store ⟨.output, 0, 16, true⟩ (.lit .i32 0) .v128 (.var "v"))
+            (.returnStmt (.var "v"))))) }
+
+def prodOptCand : CoreProg :=
+  { fns := [prodOptCandFn], tableBytes := ofBytesList [] }
+
+/-- **Positive Non-Vacuity Witness (`prod_accepts_opt`)**:
+    Zero-hypothesis proof that `compileProd` under `--strict-prod` (`true`)
+    accepts a genuine multi-tier (Tier 2 + Tier 1) optimized `v128` kernel,
+    emits `mode = .optimized` (zero fallback to `compileDev`), passes the
+    binary audit, produces strictly fewer Wasm instructions than `compileDev`,
+    and semantically refines the original kernel. -/
+theorem prod_accepts_opt :
+    ∃ out : ProdOutput,
+      validateWitness prodOptOrig prodOptCand prodOptTrace = true ∧
+      compileProd prodOptOrig (some (prodOptCand, prodOptTrace)) true = some out ∧
+      out.mode = .optimized ∧
+      passesBinaryAudit out.wasm = true ∧
+      ((compileDev out.core).funcBodies.foldl (fun acc b => acc + b.length) 0) <
+        ((compileDev prodOptOrig).funcBodies.foldl (fun acc b => acc + b.length) 0) ∧
+      ProgRefines prodOptOrig out.core := by
+  have hokOrig : runtimeProgOkBool prodOptOrig = true := by decide
+  have hval : validateWitness prodOptOrig prodOptCand prodOptTrace = true := by decide
+  have hcomp : compileProd prodOptOrig (some (prodOptCand, prodOptTrace)) true =
+      some { mode := .optimized, core := prodOptCand, wasm := compileDevBytes prodOptCand } := by
+    unfold compileProd
+    simp [hokOrig, hval]
+  have hs := compileProd_sound prodOptOrig (some (prodOptCand, prodOptTrace)) true _ hcomp
+  have hsmaller : ((compileDev prodOptCand).funcBodies.foldl (fun acc b => acc + b.length) 0) <
+      ((compileDev prodOptOrig).funcBodies.foldl (fun acc b => acc + b.length) 0) := by
+    have hfb1 : (compileDev prodOptCand).funcBodies =
+        [compileFnBody (compileDevFnTab prodOptCand) prodOptCandFn] := rfl
+    have hfb2 : (compileDev prodOptOrig).funcBodies =
+        [compileFnBody (compileDevFnTab prodOptOrig) prodOptOrigFn] := rfl
+    rw [hfb1, hfb2]
+    simp [compileFnBody, compileDevFnTab, compileStmtCore, compileCoreExpr,
+      compileLaneCode, compileBinopCode, prodOptCand, prodOptOrig, prodOptCandFn, prodOptOrigFn,
+      typeOfExpr, idxToI32, condToI32Code, loadInstrFor, storeInstrFor, segBase, tyToWTy, zeroConstOfWTy]
+  exact ⟨{ mode := .optimized, core := prodOptCand, wasm := compileDevBytes prodOptCand },
+    hval, hcomp, rfl, hs.2.2.1, hsmaller, hs.1⟩
+
+/-- Concrete `v128` signed-saturating addition kernel (`i16x8.add_sat_s`) on
+    boundary operands `0x7fff` (`INT16_MAX = 32767`) and `1`. -/
+def prodSatOrigFn : CoreFn :=
+  { name := "sat_kernel"
+    kind := .pure
+    isComptime := false
+    params := []
+    locals := []
+    slices := []
+    retTy := .v128
+    body := .returnStmt (.laneE .satAdd16 (.lit .v128 0x7fff) (.lit .v128 1)) }
+
+def prodSatOrig : CoreProg :=
+  { fns := [prodSatOrigFn], tableBytes := ofBytesList [] }
+
+/-- Sabotage mutant replacing signed saturating `satAdd16` with unsigned
+    `satUAdd16` (violates signed saturation at `INT16_MAX + 1`: yields `0x8000`
+    instead of clamped `0x7fff`). -/
+def prodSatMutantFn : CoreFn :=
+  { prodSatOrigFn with
+    body := .returnStmt (.laneE .satUAdd16 (.lit .v128 0x7fff) (.lit .v128 1)) }
+
+def prodSatMutant : CoreProg :=
+  { fns := [prodSatMutantFn], tableBytes := ofBytesList [] }
+
+private theorem prodSat_eval_orig (mem : Mem) :
+    ∃ cov, evalStep prodSatOrig "sat_kernel" mem 10 = some (mem, cov, .scalar 0x7fff) := by
+  have hlane : (evalLane .satAdd16 0x7fff 1).1 = 0x7fff := by decide
+  have hm1 : Val.maskToWidth 128 0x7fff = 0x7fff := by decide
+  have hm2 : Val.maskToWidth 128 1 = 1 := by decide
+  refine ⟨0 ||| 0 ||| (evalLane .satAdd16 0x7fff 1).2, ?_⟩
+  unfold evalStep
+  have hlu : lookupFn prodSatOrig "sat_kernel" = some prodSatOrigFn := rfl
+  rw [hlu]
+  dsimp only
+  rw [show (10 : Nat) = 9 + 1 from rfl]
+  unfold evalStmt
+  dsimp only [prodSatOrigFn]
+  simp only [evalExpr, Val.ofTy, Ty.scalarWidth, show ¬(128 = 0) by decide, ↓reduceIte,
+    hm1, hm2, scalarOf]
+  rw [hlane]
+
+private theorem prodSat_eval_mutant_value (mem : Mem) (fuel : Nat) (m' : Mem) (cov : CovMask) (v : Val)
+    (h : evalStep prodSatMutant "sat_kernel" mem fuel = some (m', cov, v)) :
+    v = .scalar 0x8000 := by
+  have hlu : lookupFn prodSatMutant "sat_kernel" = some prodSatMutantFn := rfl
+  unfold evalStep at h
+  rw [hlu] at h
+  dsimp only at h
+  cases fuel with
+  | zero => simp [evalStmt] at h
+  | succ f =>
+      have hlane : (evalLane .satUAdd16 0x7fff 1).1 = 0x8000 := by decide
+      have hm1 : Val.maskToWidth 128 0x7fff = 0x7fff := by decide
+      have hm2 : Val.maskToWidth 128 1 = 1 := by decide
+      unfold evalStmt at h
+      dsimp only [prodSatMutantFn] at h
+      simp only [evalExpr, Val.ofTy, Ty.scalarWidth, show ¬(128 = 0) by decide, ↓reduceIte,
+        hm1, hm2, scalarOf] at h
+      rw [hlane] at h
+      injection h with hp
+      exact (congrArg (fun t => t.2.2) hp).symm
+
+/-- **Negative Anti-Vacuity Witness (`prod_rejects_sat_mutant`)**:
+    Zero-hypothesis UNIVERSAL proof that for **EVERY** possible `RewriteTrace`
+    of ANY length:
+    1. `validateWitness prodSatOrig prodSatMutant trace = false` (no rewrite
+       trace can ever validate a saturation-breaking mutant);
+    2. `compileProd prodSatOrig (some (prodSatMutant, trace)) true = none`
+       (`--strict-prod` rejects unconditionally);
+    3. `compileProd prodSatOrig (some (prodSatMutant, trace)) false` safely
+       falls back to `compileDevBytes prodSatOrig` (`mode = .fallbackDev`). -/
+theorem prod_rejects_sat_mutant (trace : RewriteTrace) :
+    validateWitness prodSatOrig prodSatMutant trace = false ∧
+    compileProd prodSatOrig (some (prodSatMutant, trace)) true = none ∧
+    compileProd prodSatOrig (some (prodSatMutant, trace)) false =
+      some { mode := .fallbackDev, core := prodSatOrig, wasm := compileDevBytes prodSatOrig } := by
+  have hrej : validateWitness prodSatOrig prodSatMutant trace = false := by
+    cases hv : validateWitness prodSatOrig prodSatMutant trace with
+    | false => rfl
+    | true =>
+        exfalso
+        have href := (validateWitness_sound prodSatOrig prodSatMutant trace hv).1
+        obtain ⟨cov1, hev1⟩ := prodSat_eval_orig defaultMem
+        obtain ⟨fuel2, cov2, hev2⟩ := href.2 "sat_kernel" defaultMem 10 defaultMem cov1 (.scalar 0x7fff) hev1
+        have hbad := prodSat_eval_mutant_value defaultMem fuel2 defaultMem cov2 (.scalar 0x7fff) hev2
+        have hne : (Val.scalar 0x7fff : Val) ≠ Val.scalar 0x8000 := by decide
+        exact hne hbad
+  have hokOrig : runtimeProgOkBool prodSatOrig = true := by decide
+  refine ⟨hrej, ?_, ?_⟩
+  · unfold compileProd; simp [hokOrig, hrej]
+  · unfold compileProd; simp [hokOrig, hrej]
 
 end WrelaSpec

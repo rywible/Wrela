@@ -111,4 +111,42 @@ print("ok worker quit")
 PYEOF
 echo "ok worker"
 
+# export-rules, export-rvsdg, and compile (--strict-prod + fallback)
+"$EXE" export-rules > "$TMP/rules.json" || fail "export-rules exit"
+python3 - "$TMP/rules.json" <<'PYEOF'
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d["tier1_count"] == 54, d["tier1_count"]
+assert d["tier2_count"] == 17, d["tier2_count"]
+assert len(d["rules"]) == 71, len(d["rules"])
+print("ok export-rules")
+PYEOF
+
+printf '@pure fn opt_test(x : i32) -> i32 { if (1) { return x ^ x; } else { return x + 1; } }\n' > "$TMP/opt.wrela"
+"$EXE" export-rvsdg --source "$TMP/opt.wrela" > "$TMP/rvsdg.json" || fail "export-rvsdg exit"
+grep -q '"name":"opt_test"' "$TMP/rvsdg.json" || fail "export-rvsdg body"
+echo "ok export-rvsdg"
+
+# Fallback Dev succeeds without --strict-prod
+"$EXE" compile --source "$TMP/opt.wrela" --out "$TMP/dev.wasm" > "$TMP/cdev.json" || fail "compile dev exit"
+grep -q '"mode":"fallback_dev"' "$TMP/cdev.json" || fail "compile dev mode"
+
+# --strict-prod rejects when no trace is provided
+if "$EXE" compile --source "$TMP/opt.wrela" --strict-prod > "$TMP/crej.json"; then
+  fail "compile --strict-prod without trace should exit nonzero"
+fi
+grep -q '"ok":false' "$TMP/crej.json" || fail "compile --strict-prod reject body"
+
+# --strict-prod accepts a valid multi-tier certified trace (Tier 2 gamma_const_true + Tier 1 xor_self)
+"$EXE" compile --source "$TMP/opt.wrela" --trace "t2:0:-:gamma_const_true;t1:0:-:0:-:xor_self" --strict-prod --out "$TMP/prod.wasm" > "$TMP/cprod.json" || fail "compile strict-prod valid trace exit"
+grep -q '"mode":"optimized"' "$TMP/cprod.json" || fail "compile strict-prod mode"
+python3 - "$TMP/dev.wasm" "$TMP/prod.wasm" <<'PYEOF'
+import pathlib, sys
+d = pathlib.Path(sys.argv[1]).read_bytes()
+p = pathlib.Path(sys.argv[2]).read_bytes()
+assert d[:4] == b"\x00asm" and p[:4] == b"\x00asm"
+assert len(p) < len(d), f"expected optimized wasm ({len(p)}) < dev wasm ({len(d)})"
+print(f"ok compile prod ({len(d)}B -> {len(p)}B)")
+PYEOF
+
 echo "all CLI tests passed"
