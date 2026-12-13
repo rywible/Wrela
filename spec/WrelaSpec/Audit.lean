@@ -1,7 +1,7 @@
 /-
   WrelaSpec.Audit — Phase 2 axiom audit gate.
 
-  Prints the exact Lean kernel axiom footprint of the 56 curated top-level
+  Prints the exact Lean kernel axiom footprint of the 72 curated top-level
   theorems across `AntiVacuity`, `WasmEncode`, `CompileDev`, `CompileDevSound`,
   `Rvsdg`, `RewriteRules`, `CompileProd`, `Theorems`, `Render`, and `Gen`.
   Used by `spec/check-axioms.sh` to enforce that each audited theorem depends
@@ -76,3 +76,19 @@ import WrelaSpec
 #print axioms WrelaSpec.compileProd_strict_no_fallback
 #print axioms WrelaSpec.prod_accepts_opt
 #print axioms WrelaSpec.prod_rejects_sat_mutant
+#print axioms WrelaSpec.lowerSliceMap_functional_equiv
+#print axioms WrelaSpec.lowerSliceReduce_functional_equiv
+#print axioms WrelaSpec.rvsdg_indep_stores_commute
+#print axioms WrelaSpec.rvsdg_zero_skip_guard_satAdd16
+#print axioms WrelaSpec.rvsdg_morton_scratch_store_noninterference
+#print axioms WrelaSpec.rvsdg_indep_slice_maps_commute
+#print axioms WrelaSpec.loop_indep_slice_commute
+#print axioms WrelaSpec.zero_skip_dot_step_left
+#print axioms WrelaSpec.morton_encode_injective
+#print axioms WrelaSpec.aosToSoa_soaToAos
+#print axioms WrelaSpec.dirty_bit_union_compose
+#print axioms WrelaSpec.swizzle_and_commute
+#print axioms WrelaSpec.applyStep_sound
+#print axioms WrelaSpec.runtimeProgOkBool_sound
+#print axioms WrelaSpec.exportNamesOkBool_sound
+#print axioms WrelaSpec.compileProdFromTrace_sound

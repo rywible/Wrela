@@ -1203,9 +1203,13 @@ def hasFlag (args : List String) (flag : String) : Bool :=
 
 def compileCmd (args : List String) : IO UInt32 := do
   match flagVal args "--source" with
-  | none => usage "compile --source F [--out W] [--trace T | --trace-file TF] [--strict-prod]"
+  | none => usage "compile --source F [--out W] [--trace T | --trace-file TF] [--strict-prod] [--hot-kernel K1,K2]"
   | some sp => do
       let strictProd := hasFlag args "--strict-prod"
+      let hotKernels : List String :=
+        match flagVal args "--hot-kernel" with
+        | none => []
+        | some s => (s.splitOn ",").filter (fun nm => !nm.isEmpty)
       let s ← readFileBytes sp
       match s with
       | none => do
@@ -1232,7 +1236,7 @@ def compileCmd (args : List String) : IO UInt32 := do
               IO.println "{\"ok\":false,\"stage\":\"trace-parse\"}"
               IO.Process.exit 1
           | some tr? => do
-              match compileSourceProd source tr? strictProd with
+              match compileSourceProd source tr? strictProd hotKernels with
               | none => do
                   IO.println ("{\"ok\":false,\"stage\":\"compile\",\"strictProd\":" ++
                     boolStr strictProd ++ "}")

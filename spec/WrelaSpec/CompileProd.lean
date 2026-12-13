@@ -319,11 +319,13 @@ theorem rvsdgProgEq_sound (a b : RvsdgProg) (h : rvsdgProgEq a b = true) : a = b
           subst htb
           rfl
 
-/-- Trusted witness validator: verifies that an untrusted optimized candidate
-    `cand` is reached from `orig` by replaying the explicit `trace` of
-    certified Tier 1 / Tier 2 rules AND remains post-comptime well-typed and
-    within the certified proof budget (`runtimeProgOkBool`). -/
+/-- Trusted witness validator: verifies that `trace` is non-empty, that an
+    untrusted optimized candidate `cand` is reached from `orig` by replaying
+    the explicit `trace` of certified Tier 1 / Tier 2 rules, AND that `cand`
+    remains post-comptime well-typed and within the certified proof budget
+    (`runtimeProgOkBool`). -/
 def validateWitness (orig cand : CoreProg) (trace : RewriteTrace) : Bool :=
+  !trace.isEmpty &&
   (match replayRewrites (lowerProg orig) trace with
    | some r' => rvsdgProgEq r' (lowerProg cand)
    | none => false) &&
@@ -334,7 +336,7 @@ theorem validateWitness_sound (orig cand : CoreProg) (trace : RewriteTrace)
     ProgRefines orig cand ∧ RuntimeProgOk cand := by
   unfold validateWitness at h
   simp only [Bool.and_eq_true] at h
-  obtain ⟨hrep, hok⟩ := h
+  obtain ⟨⟨_, hrep⟩, hok⟩ := h
   cases hr : replayRewrites (lowerProg orig) trace with
   | none => simp [hr] at hrep
   | some r' =>
@@ -344,6 +346,26 @@ theorem validateWitness_sound (orig cand : CoreProg) (trace : RewriteTrace)
       have href := replayRewrites_sound trace (lowerProg orig) (lowerProg cand) hr
       simp only [liftProg_lowerProg] at href
       exact ⟨href, runtimeProgOkBool_sound cand hok⟩
+
+/-- Function index targeted by a `RewriteStep`. -/
+def rewriteStepFnIdx : RewriteStep → Nat
+  | .tier1 fnIdx _ _ _ _ => fnIdx
+  | .tier2 fnIdx _ _ => fnIdx
+
+/-- Check whether `trace` applies at least one rewrite step to the named
+    function inside `prog`. -/
+def traceTouchesFn (prog : CoreProg) (trace : RewriteTrace) (fnName : String) : Bool :=
+  match prog.fns.findIdx? (fun f => f.name == fnName) with
+  | none => false
+  | some idx => trace.any (fun s => rewriteStepFnIdx s == idx)
+
+/-- Check that every marked hot kernel in `hotKernels` received at least one
+    validated optimization step in `trace` (or when `hotKernels` is empty, that
+    `trace` is non-empty). -/
+def allHotKernelsOptimized (prog : CoreProg) (trace : RewriteTrace)
+    (hotKernels : List String) : Bool :=
+  if hotKernels.isEmpty then !trace.isEmpty
+  else hotKernels.all (fun nm => traceTouchesFn prog trace nm)
 
 /-- Whether `compileProd` emitted the certified optimized candidate or fell
     back to the certified baseline (`compileDev`). -/
@@ -360,21 +382,28 @@ structure ProdOutput where
 
 /-- Trusted `Prod` compiler wrapper around an untrusted optimization witness
     `(cand, trace)`.
-    * If `orig` fails `runtimeProgOkBool`, returns `none`.
-    * If `cand? = some (cand, trace)` passes `validateWitness orig cand trace`,
-      emits `compileDevBytes cand` with `mode = .optimized`.
+    * Certification precondition: `orig` must satisfy `runtimeProgOkBool orig = true`
+      (ill-typed or over-budget programs fail compilation rather than emitting
+      uncertified Wasm).
+    * If `cand? = some (cand, trace)` passes `validateWitness orig cand trace`
+      AND satisfies `allHotKernelsOptimized orig trace hotKernels`, emits
+      `compileDevBytes cand` with `mode = .optimized`.
     * Otherwise, if `strictProd = true` (`--strict-prod`), FAILS (`none`) with
       zero silent fallback to `compileDev`.
     * Otherwise (`strictProd = false`), safely falls back to `compileDevBytes orig`
-      with `mode = .fallbackDev`. -/
+      with `mode = .fallbackDev`.
+    * Note on refinement directionality: `ProgRefines` is one-directional
+      forward behavioral refinement matching `CompileDevSound.lean`'s forward
+      simulation convention (every successful terminating `evalStep` of `orig`
+      is preserved bit-for-bit in `out.core` and `out.wasm`). -/
 def compileProd (orig : CoreProg) (cand? : Option (CoreProg × RewriteTrace))
-    (strictProd : Bool) : Option ProdOutput :=
+    (strictProd : Bool) (hotKernels : List String := []) : Option ProdOutput :=
   if !runtimeProgOkBool orig then
     none
   else
     match cand? with
     | some (cand, trace) =>
-        if validateWitness orig cand trace then
+        if validateWitness orig cand trace && allHotKernelsOptimized orig trace hotKernels then
           some { mode := .optimized, core := cand, wasm := compileDevBytes cand }
         else if strictProd then
           none
@@ -386,34 +415,48 @@ def compileProd (orig : CoreProg) (cand? : Option (CoreProg × RewriteTrace))
         else
           some { mode := .fallbackDev, core := orig, wasm := compileDevBytes orig }
 
-/-- Convenience wrapper when the untrusted optimizer supplies only a
-    `RewriteTrace` (replayed directly in Lean to materialize `cand`).
-    Rejects empty traces under `strictProd = true` so `--strict-prod` cannot
-    silently accept a no-op trace as an optimization. -/
+/-- Single-pass trace compilation when the untrusted optimizer supplies a
+    `RewriteTrace` directly: replays `trace` ONCE (no redundant second replay),
+    never labels an empty trace `.optimized`, checks `allHotKernelsOptimized`,
+    and enforces `--strict-prod` zero-fallback semantics. -/
 def compileProdFromTrace (orig : CoreProg) (trace : RewriteTrace)
-    (strictProd : Bool) : Option ProdOutput :=
-  if strictProd && trace.isEmpty then
+    (strictProd : Bool) (hotKernels : List String := []) : Option ProdOutput :=
+  if !runtimeProgOkBool orig then
+    none
+  else if !trace.isEmpty && allHotKernelsOptimized orig trace hotKernels then
+    match replayRewrites (lowerProg orig) trace with
+    | some r' =>
+        let cand := liftProg r'
+        if runtimeProgOkBool cand then
+          some { mode := .optimized, core := cand, wasm := compileDevBytes cand }
+        else if strictProd then
+          none
+        else
+          some { mode := .fallbackDev, core := orig, wasm := compileDevBytes orig }
+    | none =>
+        if strictProd then none
+        else some { mode := .fallbackDev, core := orig, wasm := compileDevBytes orig }
+  else if strictProd then
     none
   else
-    match replayRewrites (lowerProg orig) trace with
-    | some r' => compileProd orig (some (liftProg r', trace)) strictProd
-    | none => compileProd orig none strictProd
+    some { mode := .fallbackDev, core := orig, wasm := compileDevBytes orig }
 
 /-- End-to-end raw-source `.Wrela` `Prod` compilation pipeline:
     `oraclePipeline` (`lex → parse → desugar → elaborateComptime`) →
     `compileProdFromTrace` (or `compileProd` fallback when `trace? = none`). -/
 def compileSourceProd (src : ByteArray) (trace? : Option RewriteTrace)
-    (strictProd : Bool) : Option ProdOutput :=
+    (strictProd : Bool) (hotKernels : List String := []) : Option ProdOutput :=
   (oraclePipeline src).bind (fun (prog, tableBytes) =>
     let prog' := { prog with tableBytes := tableBytes }
     match trace? with
-    | some tr => compileProdFromTrace prog' tr strictProd
-    | none => compileProd prog' none strictProd)
+    | some tr => compileProdFromTrace prog' tr strictProd hotKernels
+    | none => compileProd prog' none strictProd hotKernels)
 
 /-- `--strict-prod` NEVER silently falls back to `compileDev`. -/
 theorem compileProd_strict_no_fallback (orig : CoreProg)
     (cand? : Option (CoreProg × RewriteTrace)) (out : ProdOutput)
-    (h : compileProd orig cand? true = some out) :
+    (hotKernels : List String := [])
+    (h : compileProd orig cand? true hotKernels = some out) :
     out.mode = .optimized := by
   unfold compileProd at h
   by_cases ho : runtimeProgOkBool orig = true
@@ -422,7 +465,7 @@ theorem compileProd_strict_no_fallback (orig : CoreProg)
     | none => simp at h
     | some p =>
         obtain ⟨cand, trace⟩ := p
-        by_cases hv : validateWitness orig cand trace = true
+        by_cases hv : (validateWitness orig cand trace && allHotKernelsOptimized orig trace hotKernels) = true
         · simp only [hv, ↓reduceIte, Option.some.injEq] at h
           subst h; rfl
         · simp [hv] at h
@@ -432,13 +475,13 @@ theorem compileProd_strict_no_fallback (orig : CoreProg)
 /-- **Universal Certified `Prod` Soundness Theorem (`compileProd_sound`)**:
     Every `.wasm` binary emitted by `compileProd` (whether `.optimized` via
     validated rewrite replay or `.fallbackDev`) passes the binary audit AND
-    matches `orig`'s `evalStep` semantics bit-for-bit on return value,
+    forward-simulates `orig`'s `evalStep` semantics bit-for-bit on return value,
     linear memory (`wasmMemOf m2`), and `stateHash` over arbitrary well-formed
     initial memory `mem`. -/
 theorem compileProd_sound (orig : CoreProg)
     (cand? : Option (CoreProg × RewriteTrace)) (strictProd : Bool)
-    (out : ProdOutput)
-    (hcomp : compileProd orig cand? strictProd = some out) :
+    (out : ProdOutput) (hotKernels : List String := [])
+    (hcomp : compileProd orig cand? strictProd hotKernels = some out) :
     ProgRefines orig out.core ∧
     RuntimeProgOk out.core ∧
     passesBinaryAudit out.wasm = true ∧
@@ -471,12 +514,14 @@ theorem compileProd_sound (orig : CoreProg)
               exact ⟨progRefines_refl orig, hokOrig, rfl⟩
       | some p =>
           obtain ⟨cand, trace⟩ := p
-          by_cases hv : validateWitness orig cand trace = true
+          by_cases hv : (validateWitness orig cand trace && allHotKernelsOptimized orig trace hotKernels) = true
           · simp only [hv, ↓reduceIte, Option.some.injEq] at hcomp
             subst hcomp
-            obtain ⟨href, hokCand⟩ := validateWitness_sound orig cand trace hv
+            have hv1 : validateWitness orig cand trace = true := (Bool.and_eq_true _ _).mp hv |>.1
+            obtain ⟨href, hokCand⟩ := validateWitness_sound orig cand trace hv1
             exact ⟨href, hokCand, rfl⟩
-          · have hvf : validateWitness orig cand trace = false := Bool.eq_false_iff.mpr hv
+          · have hvf : (validateWitness orig cand trace && allHotKernelsOptimized orig trace hotKernels) = false :=
+              Bool.eq_false_iff.mpr hv
             cases strictProd with
             | true => simp [hvf] at hcomp
             | false =>
@@ -495,27 +540,57 @@ theorem compileProd_sound (orig : CoreProg)
   rw [hwasm]
   exact compileDev_sound_step_mem out.core fnName mem fuel2 m2 cov2 v hokOut hwf hev2
 
-/-- Corollary for `compileProdFromTrace`: inherits full universal soundness. -/
+/-- Single-pass `compileProdFromTrace` soundness theorem: proves `ProgRefines`,
+    `RuntimeProgOk`, and `passesBinaryAudit` directly without redundant replay. -/
 theorem compileProdFromTrace_sound (orig : CoreProg) (trace : RewriteTrace)
-    (strictProd : Bool) (out : ProdOutput)
-    (h : compileProdFromTrace orig trace strictProd = some out) :
+    (strictProd : Bool) (out : ProdOutput) (hotKernels : List String := [])
+    (h : compileProdFromTrace orig trace strictProd hotKernels = some out) :
     ProgRefines orig out.core ∧
     RuntimeProgOk out.core ∧
     passesBinaryAudit out.wasm = true := by
   unfold compileProdFromTrace at h
-  by_cases he : (strictProd && trace.isEmpty) = true
-  · simp [he] at h
-  · have hef : (strictProd && trace.isEmpty) = false := Bool.eq_false_iff.mpr he
-    simp only [hef, Bool.false_eq_true, ↓reduceIte] at h
-    cases hrep : replayRewrites (lowerProg orig) trace with
-    | none =>
-        simp only [hrep] at h
-        have hs := compileProd_sound orig none strictProd out h
-        exact ⟨hs.1, hs.2.1, hs.2.2.1⟩
-    | some r' =>
-        simp only [hrep] at h
-        have hs := compileProd_sound orig (some (liftProg r', trace)) strictProd out h
-        exact ⟨hs.1, hs.2.1, hs.2.2.1⟩
+  by_cases ho : runtimeProgOkBool orig = true
+  · simp only [ho, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at h
+    have hokOrig := runtimeProgOkBool_sound orig ho
+    by_cases hopt : (!trace.isEmpty && allHotKernelsOptimized orig trace hotKernels) = true
+    · simp only [hopt, ↓reduceIte] at h
+      cases hrep : replayRewrites (lowerProg orig) trace with
+      | none =>
+          simp only [hrep] at h
+          cases strictProd with
+          | true => simp at h
+          | false =>
+              simp only [Bool.false_eq_true, ↓reduceIte, Option.some.injEq] at h
+              subst h
+              exact ⟨progRefines_refl orig, hokOrig, (compileDev_total orig hokOrig.2.1 hokOrig.2.2.2.1).2.2⟩
+      | some r' =>
+          simp only [hrep] at h
+          by_cases hc : runtimeProgOkBool (liftProg r') = true
+          · simp only [hc, ↓reduceIte, Option.some.injEq] at h
+            subst h
+            have href := replayRewrites_sound trace (lowerProg orig) r' hrep
+            simp only [liftProg_lowerProg] at href
+            have hokC := runtimeProgOkBool_sound (liftProg r') hc
+            exact ⟨href, hokC, (compileDev_total (liftProg r') hokC.2.1 hokC.2.2.2.1).2.2⟩
+          · have hcf : runtimeProgOkBool (liftProg r') = false := Bool.eq_false_iff.mpr hc
+            simp only [hcf, Bool.false_eq_true, ↓reduceIte] at h
+            cases strictProd with
+            | true => simp at h
+            | false =>
+                simp only [Bool.false_eq_true, ↓reduceIte, Option.some.injEq] at h
+                subst h
+                exact ⟨progRefines_refl orig, hokOrig, (compileDev_total orig hokOrig.2.1 hokOrig.2.2.2.1).2.2⟩
+    · have hoptf : (!trace.isEmpty && allHotKernelsOptimized orig trace hotKernels) = false :=
+        Bool.eq_false_iff.mpr hopt
+      simp only [hoptf, Bool.false_eq_true, ↓reduceIte] at h
+      cases strictProd with
+      | true => simp at h
+      | false =>
+          simp only [Bool.false_eq_true, ↓reduceIte, Option.some.injEq] at h
+          subst h
+          exact ⟨progRefines_refl orig, hokOrig, (compileDev_total orig hokOrig.2.1 hokOrig.2.2.2.1).2.2⟩
+  · have hof : runtimeProgOkBool orig = false := Bool.eq_false_iff.mpr ho
+    simp [hof] at h
 
 /-! ## 5. Certified Rule Catalog & Trace Wire Serialization (for Phase 5 `wrela-tune`) -/
 
@@ -571,7 +646,7 @@ def tier1RuleCatalog : List (String × Tier1Rule × String × String) :=
     ("sub_self", .subSelf, "(sub ?t ?a ?a)", "(lit ?t 0)"),
     ("fix16_mul_comm", .fix16MulComm, "(mul fix16 ?a ?b)", "(mul fix16 ?b ?a)"),
     ("fix16_mul_zero_r", .fix16MulZeroR, "(mul fix16 ?a (lit fix16 0))", "(lit fix16 0)"),
-    ("fix16_mul_one_r", .fix16MulOneR, "(mul fix16 ?a (lit fix16 256))", "?a"),
+    ("fix16_mul_one_r", .fix16MulOneR, "(mul fix16 (band fix16 ?a ?b) (lit fix16 256))", "(band fix16 ?a ?b)"),
     ("morton_mask_idemp", .mortonMaskIdemp, "(band ?t (band ?t ?a (lit ?t 0x09249249)) (lit ?t 0x09249249))", "(band ?t ?a (lit ?t 0x09249249))"),
     ("morton_mask_disjoint_and", .mortonMaskDisjointAnd, "(band ?t (band ?t ?a (lit ?t 0x09249249)) (shl ?t (band ?t ?b (lit ?t 0x09249249)) (lit ?t 1)))", "(lit ?t 0)"),
     ("const_fold_binop", .constFoldBinop, "(binop ?t ?op (lit ?t ?a) (lit ?t ?b))", "(lit ?t (eval ?t ?op ?a ?b))"),
@@ -680,16 +755,35 @@ def parseRewriteTrace (s : String) : Option RewriteTrace :=
   if trimmed.isEmpty then some []
   else (trimmed.splitOn ";").mapM parseRewriteStep
 
-/-- Export the complete certified Tier 1 (54) and Tier 2 (17) rule catalog as
-    deterministic JSON for `crates/wrela-tune` (Phase 5). -/
+/-- Side-condition metadata for each Tier 1 rule (exact match to `applyTier1`). -/
+def tier1RuleGuard : Tier1Rule → String
+  | .xorSelf | .andZeroR | .andZeroL | .laneShl8Zero | .laneShr8Zero
+  | .laneShl16Zero | .laneShr16Zero | .laneShrS8Zero | .laneShrS16Zero
+  | .subSelf | .mortonMaskIdemp | .mortonMaskDisjointAnd => "isScalarTy ?t"
+  | .xorAssocR | .xorAssocL => "ty == ty2"
+  | .constFoldBinop => "isScalarTy ?t && constant operands"
+  | .constFoldLane => "v128 constant operands"
+  | _ => "none"
+
+/-- Side-condition metadata for each Tier 2 rule (exact match to `applyTier2`). -/
+def tier2RuleGuard : Tier2Rule → String
+  | .gammaConstTrue => "isScalarTy ?t && maskToWidth ?v != 0"
+  | .gammaConstFalse | .thetaConstFalse => "isScalarTy ?t && maskToWidth ?v == 0"
+  | .switchConstFold => "isScalarTy ?t"
+  | .commuteIndepAssignStore | .commuteIndepStoreAssign | .commuteIndepStores => "regionsIndependent"
+  | _ => "none"
+
+/-- Export the complete certified Tier 1 (54) and Tier 2 (17) rule catalog with
+    exact side-condition guards as deterministic JSON for `crates/wrela-tune`. -/
 def exportRewriteCatalogJson : String :=
-  let mkEntry (tier : Nat) (e : String × String × String) : String :=
+  let mkEntry (tier : Nat) (name lhs rhs guard : String) : String :=
     "{\"tier\":" ++ toString tier ++
-    ",\"name\":\"" ++ e.1 ++
-    "\",\"lhs\":\"" ++ e.2.1 ++
-    "\",\"rhs\":\"" ++ e.2.2 ++ "\"}"
-  let t1 := tier1RuleCatalog.map (fun e => mkEntry 1 (e.1, e.2.2.1, e.2.2.2))
-  let t2 := tier2RuleCatalog.map (fun e => mkEntry 2 (e.1, e.2.2.1, e.2.2.2))
+    ",\"name\":\"" ++ name ++
+    "\",\"lhs\":\"" ++ lhs ++
+    "\",\"rhs\":\"" ++ rhs ++
+    "\",\"guard\":\"" ++ guard ++ "\"}"
+  let t1 := tier1RuleCatalog.map (fun e => mkEntry 1 e.1 e.2.2.1 e.2.2.2 (tier1RuleGuard e.2.1))
+  let t2 := tier2RuleCatalog.map (fun e => mkEntry 2 e.1 e.2.2.1 e.2.2.2 (tier2RuleGuard e.2.1))
   "{\"tier1_count\":" ++ toString tier1RuleCatalog.length ++
   ",\"tier2_count\":" ++ toString tier2RuleCatalog.length ++
   ",\"rules\":[" ++ String.intercalate "," (t1 ++ t2) ++ "]}"
@@ -767,13 +861,28 @@ def rvsdgExprListToJson : RvsdgExprList → String
   | .cons hd tl => rvsdgExprToJson hd ++ "," ++ rvsdgExprListToJson tl
 end
 
+private def sliceToJson (sl : SliceRef) : String :=
+  "{\"seg\":" ++ jsonStr (segTag sl.seg) ++
+  ",\"off\":" ++ toString sl.off ++
+  ",\"len\":" ++ toString sl.len ++
+  ",\"isMut\":" ++ (if sl.isMut then "true" else "false") ++ "}"
+
+private def fnKindTag : FnKind → String
+  | .pure => "pure" | .step => "step" | .observe => "observe"
+  | .evalFn => "eval" | .init => "init"
+
+private def bytesToHex (bs : List UInt8) : String :=
+  let hd (n : Nat) : Char :=
+    if n < 10 then Char.ofNat (48 + n) else Char.ofNat (87 + n)
+  String.ofList (bs.flatMap (fun b => [hd (b.toNat / 16), hd (b.toNat % 16)]))
+
 mutual
 def rvsdgRegionToJson : RvsdgRegion → String
   | .noop => "{\"k\":\"noop\"}"
   | .seq a b => "{\"k\":\"seq\",\"a\":" ++ rvsdgRegionToJson a ++ ",\"b\":" ++ rvsdgRegionToJson b ++ "}"
   | .assign nm e => "{\"k\":\"assign\",\"n\":" ++ jsonStr nm ++ ",\"e\":" ++ rvsdgExprToJson e ++ "}"
   | .store sl idx ty e =>
-      "{\"k\":\"store\",\"seg\":" ++ jsonStr (segTag sl.seg) ++ ",\"ty\":" ++ jsonStr (tyTag ty) ++
+      "{\"k\":\"store\",\"slice\":" ++ sliceToJson sl ++ ",\"ty\":" ++ jsonStr (tyTag ty) ++
       ",\"idx\":" ++ rvsdgExprToJson idx ++ ",\"e\":" ++ rvsdgExprToJson e ++ "}"
   | .call fn args res =>
       "{\"k\":\"call\",\"fn\":" ++ jsonStr fn ++ ",\"res\":" ++ jsonStr res ++
@@ -805,14 +914,24 @@ def rvsdgArmListToJson : RvsdgArmList → String
   | .cons t b rest => "{\"tag\":" ++ toString t ++ ",\"b\":" ++ rvsdgRegionToJson b ++ "}," ++ rvsdgArmListToJson rest
 end
 
-/-- Export a lowered `RvsdgProg` as deterministic JSON so Rust (`wrela-tune`)
-    can run `egg` e-graph saturation without parsing `.Wrela` syntax. -/
+/-- Export a lowered `RvsdgProg` as lossless deterministic JSON (including
+    function kind, params, locals, slices with `off`/`len`/`isMut`, and
+    `tableBytesHex`) so Rust (`wrela-tune`) can run `egg` e-graph saturation
+    without parsing `.Wrela` syntax. -/
 def exportRvsdgJson (p : RvsdgProg) : String :=
+  let bindingToJson (b : String × Ty) : String :=
+    "{\"name\":" ++ jsonStr b.1 ++ ",\"ty\":" ++ jsonStr (tyTag b.2) ++ "}"
   let fnsJ := p.fns.map (fun f =>
     "{\"name\":" ++ jsonStr f.name ++
     ",\"export\":" ++ jsonStr (sanitizeExportName f.name) ++
+    ",\"kind\":" ++ jsonStr (fnKindTag f.kind) ++
+    ",\"isComptime\":" ++ (if f.isComptime then "true" else "false") ++
+    ",\"params\":[" ++ String.intercalate "," (f.params.map bindingToJson) ++ "]" ++
+    ",\"locals\":[" ++ String.intercalate "," (f.locals.map bindingToJson) ++ "]" ++
+    ",\"slices\":[" ++ String.intercalate "," (f.slices.map sliceToJson) ++ "]" ++
     ",\"retTy\":" ++ jsonStr (tyTag f.retTy) ++
     ",\"body\":" ++ rvsdgRegionToJson f.body ++ "}")
-  "{\"fns\":[" ++ String.intercalate "," fnsJ ++ "]}"
+  "{\"tableBytesHex\":" ++ jsonStr (bytesToHex (byteList p.tableBytes)) ++
+  ",\"fns\":[" ++ String.intercalate "," fnsJ ++ "]}"
 
 end WrelaSpec

@@ -270,64 +270,66 @@ def defaultCvecBank : List InputTuple :=
 
 /-! ## 3. Depth-Bounded Well-Typed AST Enumerator (Depth 1..4) -/
 
-/-- Enumerate well-typed `v128`, `fix16`, and `bv32` templates up to `maxDepth`
-    (capped per level to prevent combinatorial explosion at depth 3–4). -/
-def enumerateV128 (maxDepth : Nat) (cap : Nat := 220) : List SearchExpr :=
+/-- Strictly expand a frontier of expressions one depth level at a time,
+    keeping `acc` (all depths `0..d`) separate from `frontier` (strictly depth `d`)
+    so depth 2 < depth 3 < depth 4 grows genuinely at every level. -/
+private def expandLevels (d0 : List SearchExpr) (maxDepth : Nat) (perLevelCap : Nat)
+    (stepFn : List SearchExpr → List SearchExpr → List SearchExpr) : List SearchExpr :=
+  let rec go : Nat → List SearchExpr → List SearchExpr → List SearchExpr
+    | 0, acc, _ => acc
+    | k + 1, acc, frontier =>
+        let raw := stepFn acc frontier
+        let fresh := raw.foldl (fun out e =>
+          if out.length ≥ perLevelCap || acc.contains e || out.contains e then out
+          else out ++ [e]) []
+        go k (acc ++ fresh) fresh
+  go maxDepth d0 d0
+
+def enumerateV128 (maxDepth : Nat) (perLevelCap : Nat := 140) : List SearchExpr :=
   let d0 : List SearchExpr := [.vVar 0, .vVar 1, .vVar 2, .vZero, .vAllOnes, .vIdSwizzle, .vOobSwizzle]
-  let step (prev : List SearchExpr) : List SearchExpr :=
-    let base := prev.take 16
+  expandLevels d0 maxDepth perLevelCap (fun acc frontier =>
+    let fUn := frontier.take 12
     let unary : List SearchExpr :=
-      base.flatMap (fun a => [
+      fUn.flatMap (fun a => [
         .vBnot a, .vPopcnt8 a,
         .vShl8 a 0, .vShr8 a 0, .vShl16 a 0, .vShr16 a 0,
         .vShrS8 a 0, .vShrS16 a 0
       ])
-    let core := prev.take 9
+    let fBin := frontier.take 8
+    let base := (d0 ++ acc.take 8).eraseDups
     let binary : List SearchExpr :=
-      core.flatMap (fun a =>
-        core.flatMap (fun b => [
+      fBin.flatMap (fun a =>
+        base.flatMap (fun b => [
           .vXor a b, .vAnd a b, .vOr a b,
           .vSatAdd16 a b, .vSatSub16 a b, .vSatAdd8 a b,
           .vSwizzle a b, .vDotI16 a b
         ]))
-    (prev ++ unary ++ binary).eraseDups.take cap
-  let rec go : Nat → List SearchExpr → List SearchExpr
-    | 0, acc => acc
-    | k + 1, acc => go k (step acc)
-  go maxDepth d0
+    unary ++ binary)
 
-def enumerateFix16 (maxDepth : Nat) (cap : Nat := 180) : List SearchExpr :=
+def enumerateFix16 (maxDepth : Nat) (perLevelCap : Nat := 110) : List SearchExpr :=
   let d0 : List SearchExpr := [.fVar 0, .fVar 1, .fVar 2, .fZero, .fOne]
-  let step (prev : List SearchExpr) : List SearchExpr :=
-    let core := prev.take 9
-    let binary : List SearchExpr :=
-      core.flatMap (fun a =>
-        core.flatMap (fun b => [
-          .fAdd a b, .fSub a b, .fMul a b,
-          .fXor a b, .fAnd a b, .fOr a b
-        ]))
-    (prev ++ binary).eraseDups.take cap
-  let rec go : Nat → List SearchExpr → List SearchExpr
-    | 0, acc => acc
-    | k + 1, acc => go k (step acc)
-  go maxDepth d0
+  expandLevels d0 maxDepth perLevelCap (fun acc frontier =>
+    let fBin := frontier.take 8
+    let base := (d0 ++ acc.take 6).eraseDups
+    fBin.flatMap (fun a =>
+      base.flatMap (fun b => [
+        .fAdd a b, .fSub a b, .fMul a b,
+        .fXor a b, .fAnd a b, .fOr a b
+      ])))
 
-def enumerateBv32 (maxDepth : Nat) (cap : Nat := 180) : List SearchExpr :=
+def enumerateBv32 (maxDepth : Nat) (perLevelCap : Nat := 110) : List SearchExpr :=
   let d0 : List SearchExpr :=
     [.mVar 0, .mVar 1, .mVar 2, .mZero, .mAllOnes] ++ mortonMasks.map .mMask
-  let step (prev : List SearchExpr) : List SearchExpr :=
-    let base := prev.take 14
+  expandLevels d0 maxDepth perLevelCap (fun acc frontier =>
+    let fUn := frontier.take 12
     let unary : List SearchExpr :=
-      base.flatMap (fun a => [.mBnot a, .mShl a 0, .mShr a 0, .mShl a 1])
-    let core := prev.take 10
+      fUn.flatMap (fun a => [.mBnot a, .mShl a 0, .mShr a 0, .mShl a 1])
+    let fBin := frontier.take 8
+    let base := (d0 ++ acc.take 8).eraseDups
     let binary : List SearchExpr :=
-      core.flatMap (fun a =>
-        core.flatMap (fun b => [.mXor a b, .mAnd a b, .mOr a b]))
-    (prev ++ unary ++ binary).eraseDups.take cap
-  let rec go : Nat → List SearchExpr → List SearchExpr
-    | 0, acc => acc
-    | k + 1, acc => go k (step acc)
-  go maxDepth d0
+      fBin.flatMap (fun a =>
+        base.flatMap (fun b => [.mXor a b, .mAnd a b, .mOr a b]))
+    unary ++ binary)
 
 def enumerateTemplates (maxDepth : Nat := 3) : List SearchExpr :=
   enumerateV128 maxDepth ++ enumerateFix16 maxDepth ++ enumerateBv32 maxDepth
@@ -390,6 +392,50 @@ def refilterWithBank (bank : List InputTuple) (cands : List CandidateRule) :
   cands.filter (fun c =>
     bank.all (fun inp => evalSearchExpr inp c.lhs == evalSearchExpr inp c.rhs))
 
+/-- Existing certified identities already present in `RewriteRules.lean`, used
+    to seed candidate deduplication so `LemmaSearch` does not re-emit already
+    certified Tier 1 identities. -/
+def existingKnownRules : List CandidateRule :=
+  [ -- v128 bitwise & SIMD identities
+    { ty := .v128, lhs := .vXor (.vVar 0) (.vVar 0), rhs := .vZero },
+    { ty := .v128, lhs := .vXor (.vVar 0) .vZero, rhs := .vVar 0 },
+    { ty := .v128, lhs := .vXor .vZero (.vVar 0), rhs := .vVar 0 },
+    { ty := .v128, lhs := .vAnd (.vVar 0) (.vVar 0), rhs := .vVar 0 },
+    { ty := .v128, lhs := .vAnd (.vVar 0) .vZero, rhs := .vZero },
+    { ty := .v128, lhs := .vAnd .vZero (.vVar 0), rhs := .vZero },
+    { ty := .v128, lhs := .vOr (.vVar 0) (.vVar 0), rhs := .vVar 0 },
+    { ty := .v128, lhs := .vOr (.vVar 0) .vZero, rhs := .vVar 0 },
+    { ty := .v128, lhs := .vOr .vZero (.vVar 0), rhs := .vVar 0 },
+    { ty := .v128, lhs := .vBnot (.vBnot (.vVar 0)), rhs := .vVar 0 },
+    { ty := .v128, lhs := .vSatAdd16 (.vVar 0) .vZero, rhs := .vVar 0 },
+    { ty := .v128, lhs := .vSatAdd16 .vZero (.vVar 0), rhs := .vVar 0 },
+    { ty := .v128, lhs := .vSatSub16 (.vVar 0) .vZero, rhs := .vVar 0 },
+    { ty := .v128, lhs := .vSatSub16 (.vVar 0) (.vVar 0), rhs := .vZero },
+    { ty := .v128, lhs := .vSatAdd8 (.vVar 0) .vZero, rhs := .vVar 0 },
+    { ty := .v128, lhs := .vSwizzle (.vVar 0) .vIdSwizzle, rhs := .vVar 0 },
+    { ty := .v128, lhs := .vSwizzle .vZero (.vVar 0), rhs := .vZero },
+    { ty := .v128, lhs := .vSwizzle (.vVar 0) .vOobSwizzle, rhs := .vZero },
+    { ty := .v128, lhs := .vDotI16 (.vVar 0) .vZero, rhs := .vZero },
+    { ty := .v128, lhs := .vDotI16 .vZero (.vVar 0), rhs := .vZero },
+    { ty := .v128, lhs := .vPopcnt8 .vZero, rhs := .vZero },
+    { ty := .v128, lhs := .vShl8 (.vVar 0) 0, rhs := .vVar 0 },
+    { ty := .v128, lhs := .vShr8 (.vVar 0) 0, rhs := .vVar 0 },
+    { ty := .v128, lhs := .vShl16 (.vVar 0) 0, rhs := .vVar 0 },
+    { ty := .v128, lhs := .vShr16 (.vVar 0) 0, rhs := .vVar 0 },
+    { ty := .v128, lhs := .vShrS8 (.vVar 0) 0, rhs := .vVar 0 },
+    { ty := .v128, lhs := .vShrS16 (.vVar 0) 0, rhs := .vVar 0 },
+    -- fix16 identities
+    { ty := .fix16, lhs := .fMul (.fVar 0) .fZero, rhs := .fZero },
+    { ty := .fix16, lhs := .fMul (.fVar 0) .fOne, rhs := .fVar 0 },
+    { ty := .fix16, lhs := .fSub (.fVar 0) (.fVar 0), rhs := .fZero },
+    { ty := .fix16, lhs := .fXor (.fVar 0) (.fVar 0), rhs := .fZero },
+    -- bv32 / Morton mask identities
+    { ty := .bv32, lhs := .mXor (.mVar 0) (.mVar 0), rhs := .mZero },
+    { ty := .bv32, lhs := .mShl (.mVar 0) 0, rhs := .mVar 0 },
+    { ty := .bv32, lhs := .mShr (.mVar 0) 0, rhs := .mVar 0 },
+    { ty := .bv32, lhs := .mAnd (.mAnd (.mVar 0) (.mMask 0x09249249)) (.mMask 0x09249249),
+      rhs := .mAnd (.mVar 0) (.mMask 0x09249249) } ]
+
 /-! ## 5. Lean 4 `bv_decide` Submission & Refutation Counterexample Feedback -/
 
 private def renderExprBv (e : SearchExpr) : Option String :=
@@ -399,10 +445,24 @@ private def renderExprBv (e : SearchExpr) : Option String :=
   | .vVar _ => some "z"
   | .vZero => some "(0#128)"
   | .vAllOnes => some "(~~~0#128)"
+  | .vIdSwizzle => some s!"(BitVec.ofNat 128 {idSwizzleConst.toNat})"
+  | .vOobSwizzle => some s!"(BitVec.ofNat 128 {oobSwizzleConst.toNat})"
   | .vXor a b => do some s!"({← renderExprBv a} ^^^ {← renderExprBv b})"
   | .vAnd a b => do some s!"({← renderExprBv a} &&& {← renderExprBv b})"
   | .vOr a b => do some s!"({← renderExprBv a} ||| {← renderExprBv b})"
   | .vBnot a => do some s!"(~~~{← renderExprBv a})"
+  | .vSatAdd16 a b => do some s!"(v128SatAdd16 {← renderExprBv a} {← renderExprBv b})"
+  | .vSatSub16 a b => do some s!"(v128SatSub16 {← renderExprBv a} {← renderExprBv b})"
+  | .vSatAdd8 a b => do some s!"(v128SatAdd8 {← renderExprBv a} {← renderExprBv b})"
+  | .vShl8 a k => do some s!"(v128Shl8 {← renderExprBv a} {k % 8})"
+  | .vShr8 a k => do some s!"(v128Shr8 {← renderExprBv a} {k % 8})"
+  | .vShl16 a k => do some s!"(v128Shl16 {← renderExprBv a} {k % 16})"
+  | .vShr16 a k => do some s!"(v128Shr16 {← renderExprBv a} {k % 16})"
+  | .vShrS8 a k => do some s!"(v128ShrS8 {← renderExprBv a} {k % 8})"
+  | .vShrS16 a k => do some s!"(v128ShrS16 {← renderExprBv a} {k % 16})"
+  | .vPopcnt8 a => do some s!"(v128Popcnt8 {← renderExprBv a})"
+  | .vSwizzle a idx => do some s!"(v128Swizzle {← renderExprBv a} {← renderExprBv idx})"
+  | .vDotI16 a b => do some s!"(v128DotI16 {← renderExprBv a} {← renderExprBv b})"
   | .mVar 0 => some "x"
   | .mVar 1 => some "y"
   | .mVar _ => some "z"
@@ -413,8 +473,9 @@ private def renderExprBv (e : SearchExpr) : Option String :=
   | .mAnd a b => do some s!"({← renderExprBv a} &&& {← renderExprBv b})"
   | .mOr a b => do some s!"({← renderExprBv a} ||| {← renderExprBv b})"
   | .mBnot a => do some s!"(~~~{← renderExprBv a})"
-  | .mShl a k => do some s!"({← renderExprBv a} <<< {k})"
-  | .mShr a k => do some s!"({← renderExprBv a} >>> {k})"
+  | .mShl a k => do some s!"({← renderExprBv a} <<< {k % 32})"
+  -- Exact signed arithmetic shift right matching `Eval.evalBinop .i32 .shr`:
+  | .mShr a k => do some s!"(({← renderExprBv a}).sshiftRight {k % 32})"
   | .fVar 0 => some "x"
   | .fVar 1 => some "y"
   | .fVar _ => some "z"
@@ -426,15 +487,21 @@ private def renderExprBv (e : SearchExpr) : Option String :=
   | .fAdd a b => do some s!"(satAdd16 {← renderExprBv a} {← renderExprBv b})"
   | .fSub a b => do some s!"(satSub16 {← renderExprBv a} {← renderExprBv b})"
   | .fMul a b => do some s!"(fix16Mul {← renderExprBv a} {← renderExprBv b})"
-  | _ => none
 
-/-- Render a standalone Lean 4 `bv_decide` verification goal for `cand`. -/
-def renderBvDecideCheck (cand : CandidateRule) : Option String := do
-  let lhsS ← renderExprBv cand.lhs
-  let rhsS ← renderExprBv cand.rhs
-  let w : Nat := match cand.ty with | .v128 => 128 | .fix16 => 16 | .bv32 => 32
-  let helpers :=
-    if cand.ty == .fix16 then
+private def exprUsesV128Helper : SearchExpr → Bool
+  | .vSatAdd16 _ _ | .vSatSub16 _ _ | .vSatAdd8 _ _ | .vShl8 _ _ | .vShr8 _ _
+  | .vShl16 _ _ | .vShr16 _ _ | .vShrS8 _ _ | .vShrS16 _ _ | .vPopcnt8 _
+  | .vSwizzle _ _ | .vDotI16 _ _ => true
+  | .vXor a b | .vAnd a b | .vOr a b => exprUsesV128Helper a || exprUsesV128Helper b
+  | .vBnot a => exprUsesV128Helper a
+  | _ => false
+
+/-- Bit-exact Lean 4 `BitVec` helper definitions matching `Eval.lean` for
+    `bv_decide` verification (including truncating `sdiv 256#32` for `fix16Mul`
+    and exact lanewise `v128` SIMD helpers). -/
+private def bvHelpersFor (ty : SearchTy) (usesV128Simd : Bool) : String :=
+  match ty with
+  | .fix16 =>
       "def satAdd16 (a b : BitVec 16) : BitVec 16 :=\n" ++
       "  let s : BitVec 32 := a.signExtend 32 + b.signExtend 32\n" ++
       "  if s.slt (-32768#32) then (-32768#16) else if (32767#32).slt s then 32767#16 else s.truncate 16\n" ++
@@ -442,16 +509,109 @@ def renderBvDecideCheck (cand : CandidateRule) : Option String := do
       "  let s : BitVec 32 := a.signExtend 32 - b.signExtend 32\n" ++
       "  if s.slt (-32768#32) then (-32768#16) else if (32767#32).slt s then 32767#16 else s.truncate 16\n" ++
       "def fix16Mul (a b : BitVec 16) : BitVec 16 :=\n" ++
-      "  let p : BitVec 32 := (a.signExtend 32 * b.signExtend 32).sshiftRight 8\n" ++
+      "  let p : BitVec 32 := (a.signExtend 32 * b.signExtend 32).sdiv 256#32\n" ++
       "  if p.slt (-32768#32) then (-32768#16) else if (32767#32).slt p then 32767#16 else p.truncate 16\n"
-    else ""
+  | .v128 =>
+      if !usesV128Simd then ""
+      else
+        "def satAdd16L (a b : BitVec 16) : BitVec 16 :=\n" ++
+        "  let s := a.signExtend 32 + b.signExtend 32\n" ++
+        "  if s.slt (-32768#32) then (-32768#16) else if (32767#32).slt s then 32767#16 else s.truncate 16\n" ++
+        "def satSub16L (a b : BitVec 16) : BitVec 16 :=\n" ++
+        "  let s := a.signExtend 32 - b.signExtend 32\n" ++
+        "  if s.slt (-32768#32) then (-32768#16) else if (32767#32).slt s then 32767#16 else s.truncate 16\n" ++
+        "def satAdd8L (a b : BitVec 8) : BitVec 8 :=\n" ++
+        "  let s := a.signExtend 16 + b.signExtend 16\n" ++
+        "  if s.slt (-128#16) then (-128#8) else if (127#16).slt s then 127#8 else s.truncate 8\n" ++
+        "def lane16 (v : BitVec 128) (i : Nat) : BitVec 16 := v.extractLsb' (16 * i) 16\n" ++
+        "def lane8 (v : BitVec 128) (i : Nat) : BitVec 8 := v.extractLsb' (8 * i) 8\n" ++
+        "def pack8x16 (f : Nat → BitVec 16) : BitVec 128 :=\n" ++
+        "  f 7 ++ f 6 ++ f 5 ++ f 4 ++ f 3 ++ f 2 ++ f 1 ++ f 0\n" ++
+        "def pack16x8 (f : Nat → BitVec 8) : BitVec 128 :=\n" ++
+        "  f 15 ++ f 14 ++ f 13 ++ f 12 ++ f 11 ++ f 10 ++ f 9 ++ f 8 ++ " ++
+        "f 7 ++ f 6 ++ f 5 ++ f 4 ++ f 3 ++ f 2 ++ f 1 ++ f 0\n" ++
+        "def v128SatAdd16 (a b : BitVec 128) : BitVec 128 := pack8x16 (fun i => satAdd16L (lane16 a i) (lane16 b i))\n" ++
+        "def v128SatSub16 (a b : BitVec 128) : BitVec 128 := pack8x16 (fun i => satSub16L (lane16 a i) (lane16 b i))\n" ++
+        "def v128SatAdd8 (a b : BitVec 128) : BitVec 128 := pack16x8 (fun i => satAdd8L (lane8 a i) (lane8 b i))\n" ++
+        "def v128Shl8 (a : BitVec 128) (k : Nat) : BitVec 128 := pack16x8 (fun i => lane8 a i <<< k)\n" ++
+        "def v128Shr8 (a : BitVec 128) (k : Nat) : BitVec 128 := pack16x8 (fun i => lane8 a i >>> k)\n" ++
+        "def v128Shl16 (a : BitVec 128) (k : Nat) : BitVec 128 := pack8x16 (fun i => lane16 a i <<< k)\n" ++
+        "def v128Shr16 (a : BitVec 128) (k : Nat) : BitVec 128 := pack8x16 (fun i => lane16 a i >>> k)\n" ++
+        "def v128ShrS8 (a : BitVec 128) (k : Nat) : BitVec 128 := pack16x8 (fun i => (lane8 a i).sshiftRight k)\n" ++
+        "def v128ShrS16 (a : BitVec 128) (k : Nat) : BitVec 128 := pack8x16 (fun i => (lane16 a i).sshiftRight k)\n" ++
+        "def pop8 (b : BitVec 8) : BitVec 8 :=\n" ++
+        "  (if b.getLsbD 0 then 1#8 else 0#8) + (if b.getLsbD 1 then 1#8 else 0#8) + " ++
+        "(if b.getLsbD 2 then 1#8 else 0#8) + (if b.getLsbD 3 then 1#8 else 0#8) + " ++
+        "(if b.getLsbD 4 then 1#8 else 0#8) + (if b.getLsbD 5 then 1#8 else 0#8) + " ++
+        "(if b.getLsbD 6 then 1#8 else 0#8) + (if b.getLsbD 7 then 1#8 else 0#8)\n" ++
+        "def v128Popcnt8 (a : BitVec 128) : BitVec 128 := pack16x8 (fun i => pop8 (lane8 a i))\n" ++
+        "def swizByte (a : BitVec 128) (idx : BitVec 8) : BitVec 8 :=\n" ++
+        "  if idx == 0#8 then lane8 a 0 else if idx == 1#8 then lane8 a 1 else " ++
+        "if idx == 2#8 then lane8 a 2 else if idx == 3#8 then lane8 a 3 else " ++
+        "if idx == 4#8 then lane8 a 4 else if idx == 5#8 then lane8 a 5 else " ++
+        "if idx == 6#8 then lane8 a 6 else if idx == 7#8 then lane8 a 7 else " ++
+        "if idx == 8#8 then lane8 a 8 else if idx == 9#8 then lane8 a 9 else " ++
+        "if idx == 10#8 then lane8 a 10 else if idx == 11#8 then lane8 a 11 else " ++
+        "if idx == 12#8 then lane8 a 12 else if idx == 13#8 then lane8 a 13 else " ++
+        "if idx == 14#8 then lane8 a 14 else if idx == 15#8 then lane8 a 15 else 0#8\n" ++
+        "def v128Swizzle (a idx : BitVec 128) : BitVec 128 := pack16x8 (fun i => swizByte a (lane8 idx i))\n" ++
+        "def dot32 (a b : BitVec 128) (j : Nat) : BitVec 32 :=\n" ++
+        "  (lane16 a (2 * j)).signExtend 32 * (lane16 b (2 * j)).signExtend 32 + " ++
+        "(lane16 a (2 * j + 1)).signExtend 32 * (lane16 b (2 * j + 1)).signExtend 32\n" ++
+        "def v128DotI16 (a b : BitVec 128) : BitVec 128 := dot32 a b 3 ++ dot32 a b 2 ++ dot32 a b 1 ++ dot32 a b 0\n"
+  | .bv32 => ""
+
+/-- Render a standalone Lean 4 `bv_decide` verification goal for `cand`. -/
+def renderBvDecideCheck (cand : CandidateRule) : Option String := do
+  let lhsS ← renderExprBv cand.lhs
+  let rhsS ← renderExprBv cand.rhs
+  let w : Nat := match cand.ty with | .v128 => 128 | .fix16 => 16 | .bv32 => 32
+  let usesV128 := exprUsesV128Helper cand.lhs || exprUsesV128Helper cand.rhs
+  let helpers := bvHelpersFor cand.ty usesV128
   let unfoldClause :=
     if cand.ty == .fix16 then
       "  try unfold satAdd16\n  try unfold satSub16\n  try unfold fix16Mul\n"
+    else if cand.ty == .v128 && usesV128 then
+      "  simp only [v128SatAdd16, v128SatSub16, v128SatAdd8, v128Shl8, v128Shr8, v128Shl16, v128Shr16, " ++
+      "v128ShrS8, v128ShrS16, v128Popcnt8, v128Swizzle, v128DotI16, pack8x16, pack16x8, " ++
+      "satAdd16L, satSub16L, satAdd8L, lane16, lane8, pop8, swizByte, dot32]\n"
     else ""
-  some ("import Std.Tactic.BVDecide\n" ++ helpers ++
+  some ("import Std.Tactic.BVDecide\nset_option maxHeartbeats 400000\n" ++ helpers ++
     s!"theorem cand_check (x y z : BitVec {w}) : {lhsS} = {rhsS} := by\n" ++
     unfoldClause ++ "  bv_decide\n")
+
+/-- Emit a self-contained Lean 4 module containing LRAT/`bv_decide`-verified
+    discovered identities ready to be compiled by `lake env lean` or merged into
+    a generated section of `RewriteRules.lean`. -/
+def emitVerifiedLeanModule (verified : List CandidateRule) : String :=
+  let header :=
+    "/-\n" ++
+    "  Auto-discovered BitVec / v128 identities verified via `bv_decide` (LRAT).\n" ++
+    "  Generated by `wrela-lemma-search`.\n" ++
+    "-/\n" ++
+    "import Std.Tactic.BVDecide\n" ++
+    "set_option linter.unusedSimpArgs false\n\n" ++
+    "namespace WrelaSpec.AutoDiscovered\n\n" ++
+    bvHelpersFor .fix16 false ++ "\n" ++
+    bvHelpersFor .v128 true ++ "\n"
+  let body := (verified.zipIdx).foldl (fun acc (c, idx) =>
+    match renderExprBv c.lhs, renderExprBv c.rhs with
+    | some lhsS, some rhsS =>
+        let w : Nat := match c.ty with | .v128 => 128 | .fix16 => 16 | .bv32 => 32
+        let usesV128 := exprUsesV128Helper c.lhs || exprUsesV128Helper c.rhs
+        let prep :=
+          if c.ty == .fix16 then
+            "  try unfold satAdd16\n  try unfold satSub16\n  try unfold fix16Mul\n"
+          else if c.ty == .v128 && usesV128 then
+            "  simp only [v128SatAdd16, v128SatSub16, v128SatAdd8, v128Shl8, v128Shr8, v128Shl16, v128Shr16, " ++
+            "v128ShrS8, v128ShrS16, v128Popcnt8, v128Swizzle, v128DotI16, pack8x16, pack16x8, " ++
+            "satAdd16L, satSub16L, satAdd8L, lane16, lane8, pop8, swizByte, dot32]\n"
+          else ""
+        acc ++ s!"/-- Auto-discovered: `{c.lhs.pretty} = {c.rhs.pretty}` -/\n" ++
+          s!"theorem discovered_{idx} (x y z : BitVec {w}) : {lhsS} = {rhsS} := by\n" ++
+          prep ++ "  bv_decide\n\n"
+    | _, _ => acc) ""
+  header ++ body ++ "end WrelaSpec.AutoDiscovered\n"
 
 inductive BvOutcome where
   | verified
@@ -521,16 +681,20 @@ def submitCandidateToBvDecide (cand : CandidateRule) : IO BvOutcome := do
         | some cex => pure (.refuted cex)
         | none => pure (.skipped (combined.take 120).toString)
 
-/-- Run the full cvec + `bv_decide` + counterexample-feedback discovery loop. -/
-def runDiscovery (maxDepth : Nat := 2) (maxBvChecks : Nat := 24) (runBv : Bool := true) :
+/-- Run the full cvec + `bv_decide` + counterexample-feedback discovery loop.
+    Deduplicates against `existing` (default `existingKnownRules`), and returns
+    `([], dedupCands, bank0.length)` when `runBv = false` (never mislabeling
+    unverified candidates as verified). -/
+def runDiscovery (maxDepth : Nat := 2) (maxBvChecks : Nat := 24) (runBv : Bool := true)
+    (existing : List CandidateRule := existingKnownRules) :
     IO (List CandidateRule × List CandidateRule × Nat) := do
   let templates := enumerateTemplates maxDepth
   let bank0 := defaultCvecBank
   let buckets := groupByCvec bank0 templates
   let rawCands := extractCandidates buckets
-  let dedupCands := deduplicateCandidates [] rawCands
+  let dedupCands := deduplicateCandidates existing rawCands
   if !runBv then
-    pure (dedupCands, [], bank0.length)
+    pure ([], dedupCands, bank0.length)
   else
     let rec loop (fuel : Nat) (bank : List InputTuple) (remaining : List CandidateRule)
         (verified : List CandidateRule) (refutedCount : Nat) :
@@ -577,6 +741,11 @@ def selfTestRefutationLoop : IO Bool := do
       pure (bank'.length == 3 && remaining.isEmpty)
   | _ => pure false
 
+private def findFlagVal : List String → String → Option String
+  | [], _ => none
+  | [_], _ => none
+  | x :: y :: rest, flag => if x == flag then some y else findFlagVal (y :: rest) flag
+
 /-- CLI entry point for `wrela-lemma-search`. -/
 def main (args : List String) : IO UInt32 := do
   let depth :=
@@ -584,15 +753,35 @@ def main (args : List String) : IO UInt32 := do
     else if args.contains "--depth3" then 3
     else 2
   let runBv := !args.contains "--no-bv"
-  let maxBv := if args.contains "--quick" then 10 else 24
+  let includeKnown := args.contains "--include-known"
+  let maxBv := if args.contains "--quick" then 8 else 24
+  let existing := if includeKnown then [] else existingKnownRules
   let templates := enumerateTemplates depth
   let buckets := groupByCvec defaultCvecBank templates
-  let cands := deduplicateCandidates [] (extractCandidates buckets)
-  IO.println s!"wrela-lemma-search: depth={depth} templates={templates.length} cvec_bank={defaultCvecBank.length} buckets={buckets.length} candidates={cands.length}"
-  let (verified, _, finalBank) ← runDiscovery depth maxBv runBv
-  IO.println s!"wrela-lemma-search: bv_verified={verified.length} final_cvec_bank={finalBank}"
-  for c in verified.take 16 do
-    IO.println s!"  [VERIFIED] {c.lhs.pretty} = {c.rhs.pretty}"
+  let rawCands := extractCandidates buckets
+  let dedupCands := deduplicateCandidates existing rawCands
+  let dedupFiltered := rawCands.length - dedupCands.length
+  IO.println s!"wrela-lemma-search: depth={depth} templates={templates.length} cvec_bank={defaultCvecBank.length} buckets={buckets.length} raw_candidates={rawCands.length} dedup_candidates={dedupCands.length} dedup_filtered={dedupFiltered}"
+  let (verified, _, finalBank) ← runDiscovery depth maxBv runBv existing
+  if runBv then
+    IO.println s!"wrela-lemma-search: bv_verified={verified.length} final_cvec_bank={finalBank}"
+    for c in verified.take 16 do
+      IO.println s!"  [VERIFIED] {c.lhs.pretty} = {c.rhs.pretty}"
+  else
+    IO.println s!"wrela-lemma-search: bv_verified=0 (skipped --no-bv) dedup_candidates={dedupCands.length} final_cvec_bank={finalBank}"
+  match findFlagVal args "--emit-to" with
+  | some outPath =>
+      let leanSrc := emitVerifiedLeanModule verified
+      IO.FS.writeFile outPath leanSrc
+      IO.println s!"wrela-lemma-search: emitted {verified.length} verified lemmas to {outPath}"
+  | none => pure ()
+  if args.contains "--test-depth" then
+    let t2 := (enumerateTemplates 2).length
+    let t3 := (enumerateTemplates 3).length
+    let t4 := (enumerateTemplates 4).length
+    let ok := t2 < t3 && t3 < t4
+    IO.println s!"wrela-lemma-search: depth_growth_test={if ok then "PASS" else "FAIL"} (d2={t2} < d3={t3} < d4={t4})"
+    if !ok then return 1
   if args.contains "--test-refutation" then
     let ok ← selfTestRefutationLoop
     IO.println s!"wrela-lemma-search: refutation_feedback_test={if ok then "PASS" else "FAIL"}"

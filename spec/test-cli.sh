@@ -138,8 +138,13 @@ fi
 grep -q '"ok":false' "$TMP/crej.json" || fail "compile --strict-prod reject body"
 
 # --strict-prod accepts a valid multi-tier certified trace (Tier 2 gamma_const_true + Tier 1 xor_self)
-"$EXE" compile --source "$TMP/opt.wrela" --trace "t2:0:-:gamma_const_true;t1:0:-:0:-:xor_self" --strict-prod --out "$TMP/prod.wasm" > "$TMP/cprod.json" || fail "compile strict-prod valid trace exit"
+"$EXE" compile --source "$TMP/opt.wrela" --trace "t2:0:-:gamma_const_true;t1:0:-:0:-:xor_self" --hot-kernel opt_test --strict-prod --out "$TMP/prod.wasm" > "$TMP/cprod.json" || fail "compile strict-prod valid trace exit"
 grep -q '"mode":"optimized"' "$TMP/cprod.json" || fail "compile strict-prod mode"
+# --strict-prod with a marked hot kernel NOT touched by the trace must fail
+if "$EXE" compile --source "$TMP/opt.wrela" --trace "t2:0:-:gamma_const_true" --hot-kernel missing_kernel --strict-prod > "$TMP/cbadhk.json"; then
+  fail "compile --strict-prod with unoptimized hot kernel should exit nonzero"
+fi
+grep -q '"ok":false' "$TMP/cbadhk.json" || fail "compile --strict-prod missing hot kernel body"
 python3 - "$TMP/dev.wasm" "$TMP/prod.wasm" <<'PYEOF'
 import pathlib, sys
 d = pathlib.Path(sys.argv[1]).read_bytes()

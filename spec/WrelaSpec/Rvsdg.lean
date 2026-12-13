@@ -2382,4 +2382,562 @@ theorem evalExpr_setSeg_unused (kind : FnKind) (slices : List SliceRef) (env : E
   have hne : seg ≠ s := fun h => hnot (h ▸ hs)
   exact getSeg_setSeg_ne hne bs
 
+/-! ## 11. Functional Equivalence & Non-Aliasing Proofs for `lowerSliceMap` / `lowerSliceReduce` -/
+
+private theorem toIntOf_i64_ofNat (n : Nat) (hn : n < 2 ^ 63) :
+    Val.toIntOf .i64 (BitVec.ofNat 128 n) = (n : Int) := by
+  have hlt128 : n < 2 ^ 128 := Nat.lt_trans hn (by decide)
+  have hlt64 : n < 2 ^ 64 := Nat.lt_trans hn (by decide)
+  unfold Val.toIntOf Val.toSigned Val.maskToWidth
+  simp only [Ty.isSigned, Ty.scalarWidth, show ¬(64 = 0) by decide, ↓reduceIte,
+    BitVec.toNat_ofNat, Nat.mod_eq_of_lt hlt128, Nat.mod_eq_of_lt hlt64]
+  have hlt : n < 2 ^ (64 - 1) := by simpa using hn
+  simp [hlt]
+
+private theorem clampPack_i64_ofNat (n : Nat) (hn : n < 2 ^ 63) :
+    (clampPack 64 true (n : Int)).toNat = n := by
+  unfold clampPack
+  have h64 : (2 ^ 64 : Nat) = 18446744073709551616 := by decide
+  have h63 : (2 ^ (64 - 1) : Int) = (2 ^ 63 : Nat) := by decide
+  have hmin : min ((2 ^ (64 - 1) : Int) - 1) (n : Int) = (n : Int) := by omega
+  have hmax : max (-(2 ^ (64 - 1) : Int)) (n : Int) = (n : Int) := by omega
+  simp only [show ¬(64 = 0) by decide, ↓reduceIte, hmin, hmax]
+  rw [BitVec.toNat_ofInt]
+  have hlt64 : n < 2 ^ 64 := Nat.lt_trans hn (by decide)
+  omega
+
+private theorem evalBinop_i64_lt (i n : Nat) (hi : i < 2 ^ 63) (hn : n < 2 ^ 63) :
+    (evalBinop .i64 .lt (BitVec.ofNat 128 i) (BitVec.ofNat 128 n)).1 =
+      if i < n then 1#128 else 0#128 := by
+  unfold evalBinop
+  simp only [toIntOf_i64_ofNat i hi, toIntOf_i64_ofNat n hn]
+  by_cases h : i < n
+  · have h' : (i : Int) < (n : Int) := Int.ofNat_lt.mpr h
+    simp [h, h']
+  · have h' : ¬((i : Int) < (n : Int)) := by omega
+    simp [h, h']
+
+private theorem evalBinop_i64_add_one (i : Nat) (hi : i + 1 < 2 ^ 63) :
+    (evalBinop .i64 .add (BitVec.ofNat 128 i) (BitVec.ofNat 128 1)).1 =
+      BitVec.ofNat 128 (i + 1) := by
+  unfold evalBinop satAdd
+  have hi0 : i < 2 ^ 63 := by omega
+  have h1 : (1 : Nat) < 2 ^ 63 := by decide
+  simp only [Ty.scalarWidth, Ty.isScalar, Ty.isSigned, show ¬(64 = 0) by decide,
+    Bool.not_true, Bool.false_eq_true, ↓reduceIte, toIntOf_i64_ofNat i hi0, toIntOf_i64_ofNat 1 h1]
+  have hsum : (i : Int) + (1 : Int) = ((i + 1 : Nat) : Int) := by omega
+  change BitVec.ofNat 128 (clampPack 64 true ((i : Int) + (1 : Int))).toNat = BitVec.ofNat 128 (i + 1)
+  rw [hsum, clampPack_i64_ofNat (i + 1) hi]
+
+private theorem evalBinop_i64_mul (i s : Nat) (hi : i < 2 ^ 63) (hs' : s < 2 ^ 63)
+    (hm : i * s < 2 ^ 63) :
+    (evalBinop .i64 .mul (BitVec.ofNat 128 i) (BitVec.ofNat 128 s)).1 =
+      BitVec.ofNat 128 (i * s) := by
+  unfold evalBinop fixMul
+  simp only [Ty.scalarWidth, Ty.isScalar, Ty.isSigned, Ty.fracBits, show ¬(64 = 0) by decide,
+    Bool.not_true, Bool.false_eq_true, ↓reduceIte, toIntOf_i64_ofNat i hi, toIntOf_i64_ofNat s hs']
+  have hprod : (i : Int) * (s : Int) / ((2 : Int) ^ (0 : Nat)) = ((i * s : Nat) : Int) := by
+    simp [Int.natCast_mul]
+  change BitVec.ofNat 128 (clampPack 64 true ((i : Int) * (s : Int) / ((2 : Int) ^ (0 : Nat)))).toNat =
+    BitVec.ofNat 128 (i * s)
+  rw [hprod, clampPack_i64_ofNat (i * s) hm]
+
+private theorem list_range_succ_shift (r : Nat) :
+    List.range (r + 1) = 0 :: (List.range r).map (fun j => j + 1) := by
+  apply List.ext_getElem
+  · simp
+  · intro i h1 h2; cases i <;> simp
+
+private theorem valOfTy_i64_ofNat (n : Nat) (hn : n < 2 ^ 63) :
+    Val.ofTy .i64 (BitVec.ofNat 128 n) = some (.scalar (BitVec.ofNat 128 n)) := by
+  have hlt128 : n < 2 ^ 128 := Nat.lt_trans hn (by decide)
+  have hlt64 : n < 2 ^ 64 := Nat.lt_trans hn (by decide)
+  simp only [Val.ofTy, Ty.scalarWidth, show ¬(64 = 0) by decide, ↓reduceIte,
+    Val.maskToWidth, BitVec.toNat_ofNat, Nat.mod_eq_of_lt hlt128, Nat.mod_eq_of_lt hlt64]
+
+/-- Pure functional specification of a non-aliasing `SliceMapKernel` over `n`
+    elements starting from `mem0`. Reads strictly from `mem0.srcSeg` and writes
+    elementwise `f (decodeScalar elemTy ...)` into `dstSlice`. -/
+def sliceMapFold (k : SliceMapKernel) (f : BitVec 128 → BitVec 128) (mem0 : Mem) : Nat → Mem
+  | 0 => mem0
+  | n + 1 =>
+      let mPrev := sliceMapFold k f mem0 n
+      let off := n * k.elemTy.sizeOf
+      let srcBs := ofBytesList (((byteList (getSeg mem0 k.srcSeg)).drop off).take k.elemTy.sizeOf)
+      let vIn := decodeScalar k.elemTy srcBs
+      let eff : SliceRef := { k.dstSlice with off := k.dstSlice.off + off, len := k.elemTy.sizeOf }
+      writeSegBytes mPrev eff (byteList (encodeScalar k.elemTy (f vIn)))
+
+theorem sliceMapFold_preserves_other_seg (k : SliceMapKernel) (f : BitVec 128 → BitVec 128)
+    (mem0 : Mem) (seg : Segment) (hne : seg ≠ k.dstSlice.seg) :
+    ∀ n, getSeg (sliceMapFold k f mem0 n) seg = getSeg mem0 seg
+  | 0 => rfl
+  | n + 1 => by
+      simp only [sliceMapFold, writeSegBytes]
+      rw [getSeg_setSeg_ne (Ne.symm hne)]
+      exact sliceMapFold_preserves_other_seg k f mem0 seg hne n
+
+theorem sliceMapFold_seg_length (k : SliceMapKernel) (f : BitVec 128 → BitVec 128)
+    (mem0 : Mem) (hbd : ∀ i < k.count, k.dstSlice.off + i * k.elemTy.sizeOf + k.elemTy.sizeOf ≤ (byteList (getSeg mem0 k.dstSlice.seg)).length) :
+    ∀ n ≤ k.count,
+      (byteList (getSeg (sliceMapFold k f mem0 n) k.dstSlice.seg)).length =
+        (byteList (getSeg mem0 k.dstSlice.seg)).length
+  | 0, _ => rfl
+  | n + 1, hle => by
+      have ih := sliceMapFold_seg_length k f mem0 hbd n (by omega)
+      have hlen_enc : (byteList (encodeScalar k.elemTy (f (decodeScalar k.elemTy
+          (ofBytesList (((byteList (getSeg mem0 k.srcSeg)).drop (n * k.elemTy.sizeOf)).take k.elemTy.sizeOf)))))).length =
+          k.elemTy.sizeOf := by
+        simp [encodeScalar, byteList_ofBytesList, encodeLE_length]
+      have hbi := hbd n (by omega)
+      simp only [sliceMapFold, writeSegBytes, getSeg_setSeg_self, byteList_ofBytesList,
+        List.length_append, List.length_take, List.length_drop, hlen_enc, ih]
+      omega
+
+/-- Elementwise functional specification of `SliceReduceKernel`: `List.foldl`
+    over the `k.count` decoded elements of `k.srcSeg`. -/
+def sliceReduceSpec (k : SliceReduceKernel) (initVal : BitVec 128)
+    (stepFn : BitVec 128 → BitVec 128 → BitVec 128) (mem0 : Mem) : BitVec 128 :=
+  let elems := (List.range k.count).map (fun i =>
+    decodeScalar k.elemTy
+      (ofBytesList (((byteList (getSeg mem0 k.srcSeg)).drop (i * k.elemTy.sizeOf)).take k.elemTy.sizeOf)))
+  elems.foldl stepFn initVal
+
+/-- Functional equivalence, bounds safety, termination, and non-aliasing theorem
+    for `lowerSliceMap`: executing the lowered RVSDG `theta` loop on a
+    non-aliasing (`k.srcSeg ≠ k.dstSlice.seg`) slice pair terminates in bounded
+    fuel and produces the exact elementwise `sliceMapFold` memory state while
+    leaving `k.srcSeg` bit-for-bit unchanged. -/
+theorem lowerSliceMap_functional_equiv (prog : CoreProg) (kind : FnKind)
+    (slices : List SliceRef) (env : Env) (mem0 : Mem) (k : SliceMapKernel)
+    (f : BitVec 128 → BitVec 128)
+    (hnoAlias : k.srcSeg ≠ k.dstSlice.seg)
+    (hvars : k.idxVar ≠ k.itemVar)
+    (hcnt : k.count < 2 ^ 63)
+    (hsz : k.elemTy.sizeOf < 2 ^ 63)
+    (hprod : k.count * k.elemTy.sizeOf < 2 ^ 63)
+    (hdstLen : k.count * k.elemTy.sizeOf ≤ k.dstSlice.len)
+    (hdstMut : k.dstSlice.isMut = true)
+    (hreadPerm : canRead kind k.srcSeg = true)
+    (hwritePerm : canWrite kind k.dstSlice.seg = true)
+    (hdstInBounds : k.dstSlice.inBounds mem0 = true)
+    (hsrcInBounds : ∀ i < k.count,
+      ({ seg := k.srcSeg, off := i * k.elemTy.sizeOf, len := k.elemTy.sizeOf, isMut := false } : SliceRef).inBounds mem0 = true)
+    (hsrcCovered : ∀ i < k.count,
+      slices.any (fun s => s.containsSlice { seg := k.srcSeg, off := i * k.elemTy.sizeOf, len := k.elemTy.sizeOf, isMut := false }) = true)
+    (hsrcDisj : ∀ i < k.count,
+      SliceRef.disjointFromLiveMut { seg := k.srcSeg, off := i * k.elemTy.sizeOf, len := k.elemTy.sizeOf, isMut := false } slices = true)
+    (hdstDisj : ∀ i < k.count,
+      (slices.filter (fun o => !(o == k.dstSlice))).all
+        (SliceRef.slicesDisjoint { k.dstSlice with off := k.dstSlice.off + i * k.elemTy.sizeOf, len := k.elemTy.sizeOf }) = true)
+    (helem : ∀ e m v, envLookup e k.itemVar = some (.scalar v) →
+      ∃ ce, evalRvsdgExpr kind slices e m k.elemExpr = some (.scalar (f v), ce)) :
+    ∃ env' cov,
+      evalRvsdgRegion (lowerProg prog) (k.count + 6) kind slices env mem0 (lowerSliceMap k) =
+        some (env', sliceMapFold k f mem0 k.count, cov, .normal) ∧
+      getSeg (sliceMapFold k f mem0 k.count) k.srcSeg = getSeg mem0 k.srcSeg := by
+  let stride : BitVec 128 := BitVec.ofNat 128 k.elemTy.sizeOf
+  let byteIdx : CoreExpr := .binop .i64 .mul (.var k.idxVar) (.lit .i64 stride)
+  let cond : CoreExpr := .binop .i64 .lt (.var k.idxVar) (.lit .i64 (BitVec.ofNat 128 k.count))
+  let body : CoreStmt :=
+    .seq (.assign k.itemVar (.loadE k.srcSeg byteIdx k.elemTy))
+      (.seq (.store k.dstSlice byteIdx k.elemTy (liftExpr k.elemExpr))
+        (.assign k.idxVar (.binop .i64 .add (.var k.idxVar) (.lit .i64 1))))
+  have hdstLenOrig : k.dstSlice.off + k.dstSlice.len ≤ (byteList (getSeg mem0 k.dstSlice.seg)).length :=
+    of_decide_eq_true hdstInBounds
+  have hbdAll : ∀ i < k.count,
+      k.dstSlice.off + i * k.elemTy.sizeOf + k.elemTy.sizeOf ≤ (byteList (getSeg mem0 k.dstSlice.seg)).length := by
+    intro i hi
+    have hmul : (i + 1) * k.elemTy.sizeOf ≤ k.count * k.elemTy.sizeOf := Nat.mul_le_mul_right _ hi
+    have h1 : i * k.elemTy.sizeOf + k.elemTy.sizeOf = (i + 1) * k.elemTy.sizeOf := by
+      rw [Nat.add_mul, Nat.one_mul]
+    omega
+  -- Inductive invariant over remaining iterations `rem = k.count - i`
+  have hloop : ∀ (rem : Nat) (i : Nat) (cnt : Nat) (eCur : Env),
+      i + rem = k.count →
+      envLookup eCur k.idxVar = some (.scalar (BitVec.ofNat 128 i)) →
+      ∃ eEnd covW,
+        evalWhile prog (rem + 4) kind slices cnt eCur (sliceMapFold k f mem0 i) cond body =
+          some (eEnd, sliceMapFold k f mem0 k.count, covW, .normal) := by
+    intro rem
+    induction rem with
+    | zero =>
+        intro i cnt eCur hsum hidx
+        have hieq : i = k.count := by omega
+        subst hieq
+        have hcond : evalExpr kind slices eCur (sliceMapFold k f mem0 k.count) cond =
+            some (.scalar 0#128, 0 ||| 0 ||| (evalBinop .i64 .lt (BitVec.ofNat 128 k.count) (BitVec.ofNat 128 k.count)).2) := by
+          simp only [cond, evalExpr, hidx, Option.map_some, valOfTy_i64_ofNat k.count hcnt, scalarOf]
+          have hlt := evalBinop_i64_lt k.count k.count hcnt hcnt
+          simp only [Nat.lt_irrefl, ↓reduceIte] at hlt
+          rw [hlt]
+        refine ⟨eCur, (0 ||| 0 ||| (evalBinop .i64 .lt (BitVec.ofNat 128 k.count) (BitVec.ofNat 128 k.count)).2) |||
+          (if cnt = 0 then covLoop0 else 0), ?_⟩
+        simp only [evalWhile, hcond, scalarOf, show (0#128 : BitVec 128) = 0 from rfl, ↓reduceIte]
+    | succ r ih =>
+        intro i cnt eCur hsum hidx
+        have hilt : i < k.count := by omega
+        have hi63 : i < 2 ^ 63 := by omega
+        have hi1_63 : i + 1 < 2 ^ 63 := by omega
+        have himul : i * k.elemTy.sizeOf < 2 ^ 63 :=
+          Nat.lt_of_le_of_lt (Nat.mul_le_mul_right _ (by omega : i ≤ k.count)) hprod
+        have himul_lt128 : i * k.elemTy.sizeOf < 2 ^ 128 := Nat.lt_trans himul (by decide)
+        let mCur := sliceMapFold k f mem0 i
+        have hsrcEq : getSeg mCur k.srcSeg = getSeg mem0 k.srcSeg :=
+          sliceMapFold_preserves_other_seg k f mem0 k.srcSeg hnoAlias i
+        have hcond : evalExpr kind slices eCur mCur cond =
+            some (.scalar 1#128, 0 ||| 0 ||| (evalBinop .i64 .lt (BitVec.ofNat 128 i) (BitVec.ofNat 128 k.count)).2) := by
+          simp only [cond, evalExpr, hidx, Option.map_some, valOfTy_i64_ofNat k.count hcnt, scalarOf]
+          have hlt := evalBinop_i64_lt i k.count hi63 hcnt
+          simp only [hilt, ↓reduceIte] at hlt
+          rw [hlt]
+        have hbi : evalExpr kind slices eCur mCur byteIdx =
+            some (.scalar (BitVec.ofNat 128 (i * k.elemTy.sizeOf)),
+              0 ||| 0 ||| (evalBinop .i64 .mul (BitVec.ofNat 128 i) stride).2) := by
+          simp only [byteIdx, stride, evalExpr, hidx, Option.map_some, valOfTy_i64_ofNat k.elemTy.sizeOf hsz, scalarOf]
+          rw [evalBinop_i64_mul i k.elemTy.sizeOf hi63 hsz himul]
+        let srcSl : SliceRef := { seg := k.srcSeg, off := i * k.elemTy.sizeOf, len := k.elemTy.sizeOf, isMut := false }
+        let srcBs := ofBytesList (((byteList (getSeg mem0 k.srcSeg)).drop (i * k.elemTy.sizeOf)).take k.elemTy.sizeOf)
+        let vIn := decodeScalar k.elemTy srcBs
+        have hld : loadBytes kind mCur srcSl slices = some srcBs := by
+          unfold loadBytes
+          have hinb : srcSl.inBounds mCur = true := by
+            simpa [SliceRef.inBounds, srcSl, hsrcEq] using hsrcInBounds i hilt
+          simp only [srcSl, hreadPerm, hinb, hsrcDisj i hilt, Bool.and_true, ↓reduceIte, hsrcEq, srcBs]
+        have hloadE : evalExpr kind slices eCur mCur (.loadE k.srcSeg byteIdx k.elemTy) =
+            some (.scalar vIn, 0 ||| 0 ||| (evalBinop .i64 .mul (BitVec.ofNat 128 i) stride).2) := by
+          simp only [evalExpr, hbi, scalarOf, Option.bind_some, BitVec.toNat_ofNat, Nat.mod_eq_of_lt himul_lt128]
+          have hcov := hsrcCovered i hilt
+          simp only [hcov, ↓reduceIte]
+          change (match loadBytes kind mCur srcSl slices with
+            | none => none
+            | some bs => some (Val.scalar (decodeScalar k.elemTy bs),
+                0 ||| 0 ||| (evalBinop .i64 .mul (BitVec.ofNat 128 i) stride).2)) = _
+          rw [hld]
+        let e1 := envSet eCur k.itemVar (.scalar vIn)
+        have hidx_e1 : envLookup e1 k.idxVar = some (.scalar (BitVec.ofNat 128 i)) := by
+          rw [envLookup_envSet_ne eCur k.itemVar k.idxVar (.scalar vIn) (Ne.symm hvars), hidx]
+        have hbi_e1 : evalExpr kind slices e1 mCur byteIdx =
+            some (.scalar (BitVec.ofNat 128 (i * k.elemTy.sizeOf)),
+              0 ||| 0 ||| (evalBinop .i64 .mul (BitVec.ofNat 128 i) stride).2) := by
+          simp only [byteIdx, stride, evalExpr, hidx_e1, Option.map_some, valOfTy_i64_ofNat k.elemTy.sizeOf hsz, scalarOf]
+          rw [evalBinop_i64_mul i k.elemTy.sizeOf hi63 hsz himul]
+        have ⟨ce, helem_e1⟩ := helem e1 mCur vIn (envLookup_envSet_self eCur k.itemVar (.scalar vIn))
+        simp only [evalRvsdgExpr] at helem_e1
+        have hdst_off_bd : i * k.elemTy.sizeOf + k.elemTy.sizeOf ≤ k.dstSlice.len := by
+          have hmul : (i + 1) * k.elemTy.sizeOf ≤ k.count * k.elemTy.sizeOf := Nat.mul_le_mul_right _ hilt
+          have h1 : i * k.elemTy.sizeOf + k.elemTy.sizeOf = (i + 1) * k.elemTy.sizeOf := by
+            rw [Nat.add_mul, Nat.one_mul]
+          omega
+        let eff : SliceRef := { k.dstSlice with off := k.dstSlice.off + i * k.elemTy.sizeOf, len := k.elemTy.sizeOf }
+        let mNext := sliceMapFold k f mem0 (i + 1)
+        have hst : storeBytes kind mCur eff (encodeScalar k.elemTy (f vIn))
+            (slices.filter (fun o => !(o == k.dstSlice))) = some mNext := by
+          unfold storeBytes storeBytesDisjoint
+          have hlen_enc : (byteList (encodeScalar k.elemTy (f vIn))).length = k.elemTy.sizeOf := by
+            simp [encodeScalar, byteList_ofBytesList, encodeLE_length]
+          have hinb_eff : eff.inBounds mCur = true := by
+            unfold SliceRef.inBounds
+            have hsegLen := sliceMapFold_seg_length k f mem0 hbdAll i (by omega)
+            have hbi' := hbdAll i hilt
+            simp only [eff, mCur, hsegLen, decide_eq_true_eq]
+            exact hbi'
+          have heff_mut : eff.isMut = true := hdstMut
+          have heff_wr : canWrite kind eff.seg = true := hwritePerm
+          have heff_len : eff.len = k.elemTy.sizeOf := rfl
+          have heff_disj : (slices.filter (fun o => !(o == k.dstSlice))).all (SliceRef.slicesDisjoint eff) = true := hdstDisj i hilt
+          simp only [heff_mut, heff_wr, hinb_eff, hlen_enc, heff_len, beq_self_eq_true,
+            heff_disj, Bool.and_true, ↓reduceIte]
+          rfl
+        let e2 := envSet e1 k.idxVar (.scalar (BitVec.ofNat 128 (i + 1)))
+        have hinc : evalExpr kind slices e1 mNext (.binop .i64 .add (.var k.idxVar) (.lit .i64 1)) =
+            some (.scalar (BitVec.ofNat 128 (i + 1)),
+              0 ||| 0 ||| (evalBinop .i64 .add (BitVec.ofNat 128 i) (BitVec.ofNat 128 1)).2) := by
+          simp only [evalExpr, hidx_e1, Option.map_some, show (1 : BitVec 128) = BitVec.ofNat 128 1 from rfl,
+            valOfTy_i64_ofNat 1 (by decide), scalarOf]
+          rw [evalBinop_i64_add_one i hi1_63]
+        have hbody : ∃ cB, evalStmt prog (r + 4) kind slices eCur mCur body = some (e2, mNext, cB, .normal) := by
+          have ha1 : evalStmt prog (r + 3) kind slices eCur mCur (.assign k.itemVar (.loadE k.srcSeg byteIdx k.elemTy)) =
+              some (e1, mCur, 0 ||| 0 ||| (evalBinop .i64 .mul (BitVec.ofNat 128 i) stride).2, .normal) := by
+            rw [show r + 3 = (r + 2) + 1 by omega]; simp only [evalStmt, hloadE]; rfl
+          have hstS : evalStmt prog (r + 2) kind slices e1 mCur (.store k.dstSlice byteIdx k.elemTy (liftExpr k.elemExpr)) =
+              some (e1, mNext,
+                (0 ||| 0 ||| (evalBinop .i64 .mul (BitVec.ofNat 128 i) stride).2) ||| ce |||
+                  (if eff.seg = .scratch || eff.seg = .evalSeg then covScratch else 0), .normal) := by
+            rw [show r + 2 = (r + 1) + 1 by omega]
+            simp only [evalStmt, hbi_e1, helem_e1, scalarOf, BitVec.toNat_ofNat, Nat.mod_eq_of_lt himul_lt128,
+              hdst_off_bd, ↓reduceIte]
+            change (match storeBytes kind mCur eff (encodeScalar k.elemTy (f vIn))
+                (slices.filter (fun o => !(o == k.dstSlice))) with
+              | none => none
+              | some m2 => some (e1, m2, _, Flow.normal)) = _
+            rw [hst]
+          have hincS : evalStmt prog (r + 2) kind slices e1 mNext (.assign k.idxVar (.binop .i64 .add (.var k.idxVar) (.lit .i64 1))) =
+              some (e2, mNext, 0 ||| 0 ||| (evalBinop .i64 .add (BitVec.ofNat 128 i) (BitVec.ofNat 128 1)).2, .normal) := by
+            rw [show r + 2 = (r + 1) + 1 by omega]; simp only [evalStmt, hinc]; rfl
+          have hseq2 : evalStmt prog (r + 3) kind slices e1 mCur
+              (.seq (.store k.dstSlice byteIdx k.elemTy (liftExpr k.elemExpr))
+                (.assign k.idxVar (.binop .i64 .add (.var k.idxVar) (.lit .i64 1)))) =
+              some (e2, mNext,
+                ((0 ||| 0 ||| (evalBinop .i64 .mul (BitVec.ofNat 128 i) stride).2) ||| ce |||
+                  (if eff.seg = .scratch || eff.seg = .evalSeg then covScratch else 0)) |||
+                (0 ||| 0 ||| (evalBinop .i64 .add (BitVec.ofNat 128 i) (BitVec.ofNat 128 1)).2), .normal) := by
+            rw [show r + 3 = (r + 2) + 1 by omega]; unfold evalStmt; dsimp only
+            rw [hstS]; dsimp only; rw [hincS]
+          refine ⟨(0 ||| 0 ||| (evalBinop .i64 .mul (BitVec.ofNat 128 i) stride).2) |||
+            (((0 ||| 0 ||| (evalBinop .i64 .mul (BitVec.ofNat 128 i) stride).2) ||| ce |||
+              (if eff.seg = .scratch || eff.seg = .evalSeg then covScratch else 0)) |||
+             (0 ||| 0 ||| (evalBinop .i64 .add (BitVec.ofNat 128 i) (BitVec.ofNat 128 1)).2)), ?_⟩
+          rw [show r + 4 = (r + 3) + 1 by omega]; unfold evalStmt; dsimp only [body]
+          rw [ha1]; dsimp only; rw [hseq2]
+        obtain ⟨cB, hbodyEq⟩ := hbody
+        obtain ⟨eEnd, covW, hrest⟩ := ih (i + 1) (cnt + 1) e2 (by omega) (envLookup_envSet_self e1 k.idxVar _)
+        have hnz : (1#128 : BitVec 128) ≠ 0 := by decide
+        refine ⟨eEnd, (0 ||| 0 ||| (evalBinop .i64 .lt (BitVec.ofNat 128 i) (BitVec.ofNat 128 k.count)).2) |||
+          cB ||| covW ||| loopCov cnt, ?_⟩
+        rw [show r + 1 + 4 = (r + 4) + 1 by omega]
+        change evalWhile prog ((r + 4) + 1) kind slices cnt eCur mCur cond body = _
+        rw [evalWhile]
+        simp only [hcond, scalarOf, hnz, ↓reduceIte, hbodyEq]
+        change (match evalWhile prog (r + 4) kind slices (cnt + 1) e2 (sliceMapFold k f mem0 (i + 1)) cond body with
+          | none => none
+          | some (e3, m3, c3, fl) => some (e3, m3, _ ||| cB ||| c3 ||| loopCov cnt, fl)) = _
+        rw [hrest]
+  -- Assemble `init ; theta`
+  have hinit0 : evalExpr kind slices env mem0 (.lit .i64 0) = some (.scalar (BitVec.ofNat 128 0), 0) := by
+    simp only [evalExpr, show (0 : BitVec 128) = BitVec.ofNat 128 0 from rfl, valOfTy_i64_ofNat 0 (by decide)]
+  let e0 := envSet env k.idxVar (.scalar (BitVec.ofNat 128 0))
+  obtain ⟨eEnd, covW, hw⟩ := hloop k.count 0 0 e0 (by omega) (envLookup_envSet_self env k.idxVar _)
+  refine ⟨eEnd, 0 ||| covW, ?_, sliceMapFold_preserves_other_seg k f mem0 k.srcSeg hnoAlias k.count⟩
+  unfold evalRvsdgRegion
+  rw [liftProg_lowerProg]
+  simp only [lowerSliceMap, liftRegion, liftExpr]
+  rw [show k.count + 6 = (k.count + 5) + 1 by omega]
+  unfold evalStmt
+  have h1 : evalStmt prog (k.count + 5) kind slices env mem0 (.assign k.idxVar (.lit .i64 0)) =
+      some (e0, mem0, 0, .normal) := by
+    rw [show k.count + 5 = (k.count + 4) + 1 by omega]
+    unfold evalStmt; simp only [hinit0]; rfl
+  change (match evalStmt prog (k.count + 5) kind slices env mem0 (.assign k.idxVar (.lit .i64 0)) with
+    | none => none
+    | some (e1, m1, c1, Flow.returnF v) => some (e1, m1, c1, Flow.returnF v)
+    | some (e1, m1, c1, Flow.breakF) => some (e1, m1, c1, Flow.breakF)
+    | some (e1, m1, c1, Flow.normal) =>
+        match evalStmt prog (k.count + 5) kind slices e1 m1 (.whileStmt cond body) with
+        | none => none
+        | some (e2, m2, c2, fl) => some (e2, m2, c1 ||| c2, fl)) = _
+  rw [h1]
+  dsimp only
+  have h2 : evalStmt prog (k.count + 5) kind slices e0 mem0 (.whileStmt cond body) =
+      some (eEnd, sliceMapFold k f mem0 k.count, covW, .normal) := by
+    rw [show k.count + 5 = (k.count + 4) + 1 by omega]
+    unfold evalStmt
+    exact hw
+  rw [h2]
+
+/-- Functional equivalence, bounds safety, and termination theorem for
+    `lowerSliceReduce`: executing the lowered RVSDG `theta` reduction loop
+    terminates in bounded fuel, leaves `mem0` untouched, and binds `k.accVar`
+    to the exact `List.foldl` specification `sliceReduceSpec`. -/
+theorem lowerSliceReduce_functional_equiv (prog : CoreProg) (kind : FnKind)
+    (slices : List SliceRef) (env : Env) (mem0 : Mem) (k : SliceReduceKernel)
+    (initVal : BitVec 128) (stepFn : BitVec 128 → BitVec 128 → BitVec 128)
+    (hvi1 : k.idxVar ≠ k.itemVar) (hvi2 : k.idxVar ≠ k.accVar) (hvi3 : k.itemVar ≠ k.accVar)
+    (hcnt : k.count < 2 ^ 63)
+    (hsz : k.elemTy.sizeOf < 2 ^ 63)
+    (hprod : k.count * k.elemTy.sizeOf < 2 ^ 63)
+    (hreadPerm : canRead kind k.srcSeg = true)
+    (hsrcInBounds : ∀ i < k.count,
+      ({ seg := k.srcSeg, off := i * k.elemTy.sizeOf, len := k.elemTy.sizeOf, isMut := false } : SliceRef).inBounds mem0 = true)
+    (hsrcCovered : ∀ i < k.count,
+      slices.any (fun s => s.containsSlice { seg := k.srcSeg, off := i * k.elemTy.sizeOf, len := k.elemTy.sizeOf, isMut := false }) = true)
+    (hsrcDisj : ∀ i < k.count,
+      SliceRef.disjointFromLiveMut { seg := k.srcSeg, off := i * k.elemTy.sizeOf, len := k.elemTy.sizeOf, isMut := false } slices = true)
+    (hinit : ∃ c0, evalRvsdgExpr kind slices env mem0 k.initExpr = some (.scalar initVal, c0))
+    (hstep : ∀ e acc item,
+      envLookup e k.accVar = some (.scalar acc) →
+      envLookup e k.itemVar = some (.scalar item) →
+      ∃ cs, evalRvsdgExpr kind slices e mem0 k.stepExpr = some (.scalar (stepFn acc item), cs)) :
+    ∃ env' cov,
+      evalRvsdgRegion (lowerProg prog) (k.count + 7) kind slices env mem0 (lowerSliceReduce k) =
+        some (env', mem0, cov, .normal) ∧
+      envLookup env' k.accVar = some (.scalar (sliceReduceSpec k initVal stepFn mem0)) := by
+  let stride : BitVec 128 := BitVec.ofNat 128 k.elemTy.sizeOf
+  let byteIdx : CoreExpr := .binop .i64 .mul (.var k.idxVar) (.lit .i64 stride)
+  let cond : CoreExpr := .binop .i64 .lt (.var k.idxVar) (.lit .i64 (BitVec.ofNat 128 k.count))
+  let body : CoreStmt :=
+    .seq (.assign k.itemVar (.loadE k.srcSeg byteIdx k.elemTy))
+      (.seq (.assign k.accVar (liftExpr k.stepExpr))
+        (.assign k.idxVar (.binop .i64 .add (.var k.idxVar) (.lit .i64 1))))
+  let elemAt : Nat → BitVec 128 := fun i =>
+    decodeScalar k.elemTy
+      (ofBytesList (((byteList (getSeg mem0 k.srcSeg)).drop (i * k.elemTy.sizeOf)).take k.elemTy.sizeOf))
+  -- Fold suffix helper: `((List.range rem).map (fun j => elemAt (i + j))).foldl stepFn acc`
+  have hloop : ∀ (rem : Nat) (i : Nat) (cnt : Nat) (eCur : Env) (acc : BitVec 128),
+      i + rem = k.count →
+      envLookup eCur k.idxVar = some (.scalar (BitVec.ofNat 128 i)) →
+      envLookup eCur k.accVar = some (.scalar acc) →
+      ∃ eEnd covW,
+        evalWhile prog (rem + 4) kind slices cnt eCur mem0 cond body =
+          some (eEnd, mem0, covW, .normal) ∧
+        envLookup eEnd k.accVar =
+          some (.scalar (((List.range rem).map (fun j => elemAt (i + j))).foldl stepFn acc)) := by
+    intro rem
+    induction rem with
+    | zero =>
+        intro i cnt eCur acc hsum hidx hacc
+        have hieq : i = k.count := by omega
+        subst hieq
+        have hcond : evalExpr kind slices eCur mem0 cond =
+            some (.scalar 0#128, 0 ||| 0 ||| (evalBinop .i64 .lt (BitVec.ofNat 128 k.count) (BitVec.ofNat 128 k.count)).2) := by
+          simp only [cond, evalExpr, hidx, Option.map_some, valOfTy_i64_ofNat k.count hcnt, scalarOf]
+          have hlt := evalBinop_i64_lt k.count k.count hcnt hcnt
+          simp only [Nat.lt_irrefl, ↓reduceIte] at hlt
+          rw [hlt]
+        refine ⟨eCur, (0 ||| 0 ||| (evalBinop .i64 .lt (BitVec.ofNat 128 k.count) (BitVec.ofNat 128 k.count)).2) |||
+          (if cnt = 0 then covLoop0 else 0), ?_, by simpa using hacc⟩
+        simp only [evalWhile, hcond, scalarOf, show (0#128 : BitVec 128) = 0 from rfl, ↓reduceIte]
+    | succ r ih =>
+        intro i cnt eCur acc hsum hidx hacc
+        have hilt : i < k.count := by omega
+        have hi63 : i < 2 ^ 63 := by omega
+        have hi1_63 : i + 1 < 2 ^ 63 := by omega
+        have himul : i * k.elemTy.sizeOf < 2 ^ 63 :=
+          Nat.lt_of_le_of_lt (Nat.mul_le_mul_right _ (by omega : i ≤ k.count)) hprod
+        have himul_lt128 : i * k.elemTy.sizeOf < 2 ^ 128 := Nat.lt_trans himul (by decide)
+        have hcond : evalExpr kind slices eCur mem0 cond =
+            some (.scalar 1#128, 0 ||| 0 ||| (evalBinop .i64 .lt (BitVec.ofNat 128 i) (BitVec.ofNat 128 k.count)).2) := by
+          simp only [cond, evalExpr, hidx, Option.map_some, valOfTy_i64_ofNat k.count hcnt, scalarOf]
+          have hlt := evalBinop_i64_lt i k.count hi63 hcnt
+          simp only [hilt, ↓reduceIte] at hlt
+          rw [hlt]
+        have hbi : evalExpr kind slices eCur mem0 byteIdx =
+            some (.scalar (BitVec.ofNat 128 (i * k.elemTy.sizeOf)),
+              0 ||| 0 ||| (evalBinop .i64 .mul (BitVec.ofNat 128 i) stride).2) := by
+          simp only [byteIdx, stride, evalExpr, hidx, Option.map_some, valOfTy_i64_ofNat k.elemTy.sizeOf hsz, scalarOf]
+          rw [evalBinop_i64_mul i k.elemTy.sizeOf hi63 hsz himul]
+        let srcSl : SliceRef := { seg := k.srcSeg, off := i * k.elemTy.sizeOf, len := k.elemTy.sizeOf, isMut := false }
+        let srcBs := ofBytesList (((byteList (getSeg mem0 k.srcSeg)).drop (i * k.elemTy.sizeOf)).take k.elemTy.sizeOf)
+        have hld : loadBytes kind mem0 srcSl slices = some srcBs := by
+          unfold loadBytes
+          simp only [srcSl, hreadPerm, hsrcInBounds i hilt, hsrcDisj i hilt, Bool.and_true, ↓reduceIte, srcBs]
+        have hloadE : evalExpr kind slices eCur mem0 (.loadE k.srcSeg byteIdx k.elemTy) =
+            some (.scalar (elemAt i), 0 ||| 0 ||| (evalBinop .i64 .mul (BitVec.ofNat 128 i) stride).2) := by
+          simp only [evalExpr, hbi, scalarOf, Option.bind_some, BitVec.toNat_ofNat, Nat.mod_eq_of_lt himul_lt128]
+          have hcov := hsrcCovered i hilt
+          simp only [hcov, ↓reduceIte]
+          change (match loadBytes kind mem0 srcSl slices with
+            | none => none
+            | some bs => some (Val.scalar (decodeScalar k.elemTy bs),
+                0 ||| 0 ||| (evalBinop .i64 .mul (BitVec.ofNat 128 i) stride).2)) = _
+          rw [hld]
+        let e1 := envSet eCur k.itemVar (.scalar (elemAt i))
+        have hacc_e1 : envLookup e1 k.accVar = some (.scalar acc) := by
+          rw [envLookup_envSet_ne eCur k.itemVar k.accVar (.scalar (elemAt i)) hvi3, hacc]
+        have ⟨cs, hstep_e1⟩ := hstep e1 acc (elemAt i) hacc_e1 (envLookup_envSet_self eCur k.itemVar _)
+        simp only [evalRvsdgExpr] at hstep_e1
+        let e2 := envSet e1 k.accVar (.scalar (stepFn acc (elemAt i)))
+        have hidx_e2 : envLookup e2 k.idxVar = some (.scalar (BitVec.ofNat 128 i)) := by
+          rw [envLookup_envSet_ne e1 k.accVar k.idxVar (.scalar (stepFn acc (elemAt i))) (Ne.symm hvi2),
+              envLookup_envSet_ne eCur k.itemVar k.idxVar (.scalar (elemAt i)) (Ne.symm hvi1), hidx]
+        have hinc : evalExpr kind slices e2 mem0 (.binop .i64 .add (.var k.idxVar) (.lit .i64 1)) =
+            some (.scalar (BitVec.ofNat 128 (i + 1)),
+              0 ||| 0 ||| (evalBinop .i64 .add (BitVec.ofNat 128 i) (BitVec.ofNat 128 1)).2) := by
+          simp only [evalExpr, hidx_e2, Option.map_some, show (1 : BitVec 128) = BitVec.ofNat 128 1 from rfl,
+            valOfTy_i64_ofNat 1 (by decide), scalarOf]
+          rw [evalBinop_i64_add_one i hi1_63]
+        let e3 := envSet e2 k.idxVar (.scalar (BitVec.ofNat 128 (i + 1)))
+        have hacc_e3 : envLookup e3 k.accVar = some (.scalar (stepFn acc (elemAt i))) := by
+          rw [envLookup_envSet_ne e2 k.idxVar k.accVar (.scalar (BitVec.ofNat 128 (i + 1))) hvi2, envLookup_envSet_self e1 k.accVar _]
+        have hbodyEq : evalStmt prog (r + 4) kind slices eCur mem0 body =
+            some (e3, mem0,
+              (0 ||| 0 ||| (evalBinop .i64 .mul (BitVec.ofNat 128 i) stride).2) |||
+              (cs ||| (0 ||| 0 ||| (evalBinop .i64 .add (BitVec.ofNat 128 i) (BitVec.ofNat 128 1)).2)), .normal) := by
+          have ha1 : evalStmt prog (r + 3) kind slices eCur mem0 (.assign k.itemVar (.loadE k.srcSeg byteIdx k.elemTy)) =
+              some (e1, mem0, 0 ||| 0 ||| (evalBinop .i64 .mul (BitVec.ofNat 128 i) stride).2, .normal) := by
+            rw [show r + 3 = (r + 2) + 1 by omega]; simp only [evalStmt, hloadE]; rfl
+          have ha2 : evalStmt prog (r + 2) kind slices e1 mem0 (.assign k.accVar (liftExpr k.stepExpr)) =
+              some (e2, mem0, cs, .normal) := by
+            rw [show r + 2 = (r + 1) + 1 by omega]; simp only [evalStmt, hstep_e1]; rfl
+          have ha3 : evalStmt prog (r + 2) kind slices e2 mem0 (.assign k.idxVar (.binop .i64 .add (.var k.idxVar) (.lit .i64 1))) =
+              some (e3, mem0, 0 ||| 0 ||| (evalBinop .i64 .add (BitVec.ofNat 128 i) (BitVec.ofNat 128 1)).2, .normal) := by
+            rw [show r + 2 = (r + 1) + 1 by omega]; simp only [evalStmt, hinc]; rfl
+          have hseq2 : evalStmt prog (r + 3) kind slices e1 mem0
+              (.seq (.assign k.accVar (liftExpr k.stepExpr))
+                (.assign k.idxVar (.binop .i64 .add (.var k.idxVar) (.lit .i64 1)))) =
+              some (e3, mem0, cs ||| (0 ||| 0 ||| (evalBinop .i64 .add (BitVec.ofNat 128 i) (BitVec.ofNat 128 1)).2), .normal) := by
+            rw [show r + 3 = (r + 2) + 1 by omega]; unfold evalStmt; dsimp only
+            rw [ha2]; dsimp only; rw [ha3]
+          rw [show r + 4 = (r + 3) + 1 by omega]; unfold evalStmt; dsimp only [body]
+          rw [ha1]; dsimp only; rw [hseq2]
+        obtain ⟨eEnd, covW, hrest, hresAcc⟩ :=
+          ih (i + 1) (cnt + 1) e3 (stepFn acc (elemAt i)) (by omega)
+            (envLookup_envSet_self e2 k.idxVar _) hacc_e3
+        have hnz : (1#128 : BitVec 128) ≠ 0 := by decide
+        have hrange_eq : ((List.range (r + 1)).map (fun j => elemAt (i + j))) =
+            elemAt i :: ((List.range r).map (fun j => elemAt ((i + 1) + j))) := by
+          rw [list_range_succ_shift r, List.map_cons, Nat.add_zero, List.map_map]
+          congr 1
+          apply List.map_congr_left
+          intro j _
+          have : i + (j + 1) = i + 1 + j := by omega
+          simp [this]
+        refine ⟨eEnd,
+          (0 ||| 0 ||| (evalBinop .i64 .lt (BitVec.ofNat 128 i) (BitVec.ofNat 128 k.count)).2) |||
+          ((0 ||| 0 ||| (evalBinop .i64 .mul (BitVec.ofNat 128 i) stride).2) |||
+            (cs ||| (0 ||| 0 ||| (evalBinop .i64 .add (BitVec.ofNat 128 i) (BitVec.ofNat 128 1)).2))) |||
+          covW ||| loopCov cnt, ?_, ?_⟩
+        · rw [show r + 1 + 4 = (r + 4) + 1 by omega]
+          unfold evalWhile
+          simp only [hcond, scalarOf, hnz, ↓reduceIte, hbodyEq, hrest]
+        · rw [hrange_eq, List.foldl_cons]
+          exact hresAcc
+  -- Assemble `init ; theta`
+  obtain ⟨c0, hinitE⟩ := hinit
+  simp only [evalRvsdgExpr] at hinitE
+  let e1 := envSet env k.accVar (.scalar initVal)
+  have hzero : evalExpr kind slices e1 mem0 (.lit .i64 0) = some (.scalar (BitVec.ofNat 128 0), 0) := by
+    simp only [evalExpr, show (0 : BitVec 128) = BitVec.ofNat 128 0 from rfl, valOfTy_i64_ofNat 0 (by decide)]
+  let e2 := envSet e1 k.idxVar (.scalar (BitVec.ofNat 128 0))
+  have hacc_e2 : envLookup e2 k.accVar = some (.scalar initVal) := by
+    rw [envLookup_envSet_ne _ _ _ _ hvi2, envLookup_envSet_self env k.accVar _]
+  obtain ⟨eEnd, covW, hw, hresAcc⟩ :=
+    hloop k.count 0 0 e2 initVal (by omega) (envLookup_envSet_self e1 k.idxVar _) hacc_e2
+  refine ⟨eEnd, (c0 ||| 0) ||| covW, ?_, ?_⟩
+  · unfold evalRvsdgRegion
+    rw [liftProg_lowerProg]
+    simp only [lowerSliceReduce, liftRegion, liftExpr]
+    rw [show k.count + 7 = (k.count + 6) + 1 by omega]
+    unfold evalStmt
+    have hinitS : evalStmt prog (k.count + 6) kind slices env mem0
+        (.seq (.assign k.accVar (liftExpr k.initExpr)) (.assign k.idxVar (.lit .i64 0))) =
+        some (e2, mem0, c0 ||| 0, .normal) := by
+      have ha1 : evalStmt prog (k.count + 5) kind slices env mem0 (.assign k.accVar (liftExpr k.initExpr)) =
+          some (e1, mem0, c0, .normal) := by
+        rw [show k.count + 5 = (k.count + 4) + 1 by omega]; simp only [evalStmt, hinitE]; rfl
+      have ha2 : evalStmt prog (k.count + 5) kind slices e1 mem0 (.assign k.idxVar (.lit .i64 0)) =
+          some (e2, mem0, 0, .normal) := by
+        rw [show k.count + 5 = (k.count + 4) + 1 by omega]; simp only [evalStmt, hzero]; rfl
+      rw [show k.count + 6 = (k.count + 5) + 1 by omega]; unfold evalStmt; dsimp only
+      rw [ha1]; dsimp only; rw [ha2]
+    change (match evalStmt prog (k.count + 6) kind slices env mem0
+        (.seq (.assign k.accVar (liftExpr k.initExpr)) (.assign k.idxVar (.lit .i64 0))) with
+      | none => none
+      | some (e1, m1, c1, Flow.returnF v) => some (e1, m1, c1, Flow.returnF v)
+      | some (e1, m1, c1, Flow.breakF) => some (e1, m1, c1, Flow.breakF)
+      | some (e1, m1, c1, Flow.normal) =>
+          match evalStmt prog (k.count + 6) kind slices e1 m1 (.whileStmt cond body) with
+          | none => none
+          | some (e3, m3, c3, fl) => some (e3, m3, c1 ||| c3, fl)) = _
+    rw [hinitS]
+    dsimp only
+    have h2 : evalStmt prog (k.count + 6) kind slices e2 mem0 (.whileStmt cond body) =
+        some (eEnd, mem0, covW, .normal) := by
+      rw [show k.count + 6 = (k.count + 5) + 1 by omega]
+      unfold evalStmt
+      exact (rvsdg_evalStmt_fuel_mono prog (k.count + 4) (k.count + 5) (by omega)).2
+        kind slices 0 e2 mem0 cond body _ hw
+    rw [h2]
+  · simpa [sliceReduceSpec, elemAt, Nat.zero_add] using hresAcc
+
 end WrelaSpec

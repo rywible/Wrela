@@ -5,17 +5,23 @@
   `{propext, Quot.sound, Classical.choice}`).
 
   Contains:
-  * **Tier 1 (Auto-discovered algebraic / BitVec / v128 rules)**:
-    54 executable `RvsdgExpr` rewrite rules (`Tier1Rule`, `applyTier1`) with
-    a single unified kernel-verified soundness theorem `applyTier1_sound`.
+  * **Tier 1 (Kernel-proved algebraic / BitVec / v128 rules)**:
+    54 executable `RvsdgExpr` rewrite rules (`Tier1Rule`, `applyTier1`) proved
+    directly in Lean's kernel (`applyTier1_sound`) with zero extra axioms,
+    complementing `LemmaSearch.lean`'s offline `bv_decide` discovery tool.
   * **Tier 2A (Executable RVSDG structural rewrite rules)**:
-    16 executable `RvsdgRegion` rewrite rules (`Tier2Rule`, `applyTier2`) with
+    17 executable `RvsdgRegion` rewrite rules (`Tier2Rule`, `applyTier2`),
+    using `regionsIndependent` for memory/variable independence checks, with
     unified soundness theorem `applyTier2_sound`.
-  * **Tier 2B (47 Domain Structural & Pass-Commutation Theorems)**:
-    Loop fusion/fission/interchange/unrolling, AoS-to-SoA & `@bitslice`
-    transpositions, 8D `XOR` sign-mask pushdown & LUT/swizzle commutations,
-    zero-skip guard hoisting & dirty-bit invariance, and `@morton` bijection
-    commutations on `table` and `scratch` buffers.
+  * **Tier 2B (RVSDG Pass-Commutation & 47 Model-Level Structural Theorems)**:
+    RVSDG-level pass-commutation theorems (`rvsdg_indep_stores_commute`,
+    `rvsdg_zero_skip_guard_satAdd16`, `rvsdg_morton_scratch_store_noninterference`,
+    `rvsdg_indep_slice_maps_commute`) plus 47 model-level algebraic and
+    memory-layout commutation theorems across Families A–E (loop fusion/fission/
+    interchange/unrolling, AoS-to-SoA & `@bitslice` transpositions, 8D `XOR`
+    sign-mask pushdown & LUT/swizzle commutations, zero-skip guard hoisting &
+    dirty-bit invariance, and `@morton` bijection commutations on `table` and
+    `scratch` buffers).
 -/
 import WrelaSpec.Rvsdg
 import WrelaSpec.Contracts
@@ -548,8 +554,9 @@ theorem mortonMask_disjoint_and (a b : BitVec 128) :
 
 /-! ## 2. Tier 1 Certified Algebraic / BitVec / v128 Rewrite Rules -/
 
-/-- The 54 certified Tier 1 expression rewrite rules discovered via `LemmaSearch`
-    and kernel-verified with zero extra axioms. -/
+/-- The 54 certified Tier 1 expression rewrite rules proved directly in Lean's
+    kernel with zero extra axioms (complementing `LemmaSearch.lean`'s offline
+    `bv_decide` candidate discovery). -/
 inductive Tier1Rule where
   -- Bitwise / XOR
   | xorSelf | xorZeroR | xorZeroL | xorComm | xorAssocR | xorAssocL
@@ -1240,7 +1247,7 @@ theorem applyTier1_sound (rule : Tier1Rule) (e e' : RvsdgExpr)
 
 /-! ## 3. Tier 2A: Executable RVSDG Structural Rewrite Rules -/
 
-/-- 15 executable Tier 2 structural RVSDG region rewrite rules used directly
+/-- 17 executable Tier 2 structural RVSDG region rewrite rules used directly
     by `CompileProd.lean` and Phase 5 `wrela-tune`. -/
 inductive Tier2Rule where
   | seqNoopL
@@ -1311,30 +1318,74 @@ def applyTier2 (rule : Tier2Rule) (r : RvsdgRegion) : Option RvsdgRegion :=
       | _ => none
   | .commuteIndepAssignStore => match r with
       | .seq (.assign x e) (.store sl idx ty v) =>
-          if !(rvsdgExprReadsVars idx).contains x &&
-             !(rvsdgExprReadsVars v).contains x &&
-             !(rvsdgExprReadsSegs e).contains sl.seg then
+          if regionsIndependent (.assign x e) (.store sl idx ty v) then
             some (.seq (.store sl idx ty v) (.assign x e))
           else none
       | _ => none
   | .commuteIndepStoreAssign => match r with
       | .seq (.store sl idx ty v) (.assign x e) =>
-          if !(rvsdgExprReadsVars idx).contains x &&
-             !(rvsdgExprReadsVars v).contains x &&
-             !(rvsdgExprReadsSegs e).contains sl.seg then
+          if regionsIndependent (.store sl idx ty v) (.assign x e) then
             some (.seq (.assign x e) (.store sl idx ty v))
           else none
       | _ => none
   | .commuteIndepStores => match r with
       | .seq (.store sl1 i1 t1 v1) (.store sl2 i2 t2 v2) =>
-          if sl1.seg != sl2.seg &&
-             !(rvsdgExprReadsSegs i2).contains sl1.seg &&
-             !(rvsdgExprReadsSegs v2).contains sl1.seg &&
-             !(rvsdgExprReadsSegs i1).contains sl2.seg &&
-             !(rvsdgExprReadsSegs v1).contains sl2.seg then
+          if regionsIndependent (.store sl1 i1 t1 v1) (.store sl2 i2 t2 v2) then
             some (.seq (.store sl2 i2 t2 v2) (.store sl1 i1 t1 v1))
           else none
       | _ => none
+
+private theorem not_mem_of_contains_false [BEq α] [LawfulBEq α] {l : List α} {x : α}
+    (h : l.contains x = false) : x ∉ l := by
+  intro hmem
+  have ht : l.contains x = true := List.elem_eq_true_of_mem hmem
+  rw [ht] at h
+  contradiction
+
+private theorem regionsIndependent_assign_store_iff (x : String) (e : RvsdgExpr)
+    (sl : SliceRef) (idx : RvsdgExpr) (ty : Ty) (v : RvsdgExpr) :
+    regionsIndependent (.assign x e) (.store sl idx ty v) = true →
+    x ∉ rvsdgExprReadsVars idx ∧ x ∉ rvsdgExprReadsVars v ∧ sl.seg ∉ rvsdgExprReadsSegs e := by
+  intro h
+  simp only [regionsIndependent, listsDisjoint, regionWritesVars, regionReadsVars,
+    regionWritesSegs, regionReadsSegs, List.all_cons, List.all_nil, Bool.and_true,
+    Bool.and_eq_true, Bool.not_eq_true'] at h
+  have hnot_app := not_mem_of_contains_false h.1.1
+  exact ⟨fun hm => hnot_app (List.mem_append_left _ hm),
+         fun hm => hnot_app (List.mem_append_right _ hm),
+         not_mem_of_contains_false h.2⟩
+
+private theorem regionsIndependent_store_assign_iff (x : String) (e : RvsdgExpr)
+    (sl : SliceRef) (idx : RvsdgExpr) (ty : Ty) (v : RvsdgExpr) :
+    regionsIndependent (.store sl idx ty v) (.assign x e) = true →
+    x ∉ rvsdgExprReadsVars idx ∧ x ∉ rvsdgExprReadsVars v ∧ sl.seg ∉ rvsdgExprReadsSegs e := by
+  intro h
+  simp only [regionsIndependent, listsDisjoint, regionWritesVars, regionReadsVars,
+    regionWritesSegs, regionReadsSegs, List.all_cons, List.all_nil, Bool.and_true, Bool.true_and,
+    Bool.and_eq_true, Bool.not_eq_true'] at h
+  have hnot_app := not_mem_of_contains_false h.1.1
+  exact ⟨fun hm => hnot_app (List.mem_append_left _ hm),
+         fun hm => hnot_app (List.mem_append_right _ hm),
+         not_mem_of_contains_false h.1.2⟩
+
+private theorem regionsIndependent_stores_iff (sl1 : SliceRef) (i1 : RvsdgExpr) (t1 : Ty) (v1 : RvsdgExpr)
+    (sl2 : SliceRef) (i2 : RvsdgExpr) (t2 : Ty) (v2 : RvsdgExpr) :
+    regionsIndependent (.store sl1 i1 t1 v1) (.store sl2 i2 t2 v2) = true →
+    sl1.seg ≠ sl2.seg ∧ sl1.seg ∉ rvsdgExprReadsSegs i2 ∧ sl1.seg ∉ rvsdgExprReadsSegs v2 ∧
+    sl2.seg ∉ rvsdgExprReadsSegs i1 ∧ sl2.seg ∉ rvsdgExprReadsSegs v1 := by
+  intro h
+  simp only [regionsIndependent, listsDisjoint, regionWritesVars, regionReadsVars,
+    regionWritesSegs, regionReadsSegs, List.all_cons, List.all_nil, Bool.and_true, Bool.true_and,
+    Bool.and_eq_true, Bool.not_eq_true'] at h
+  have hseg : [sl2.seg].contains sl1.seg = false := h.1.2
+  have hne : sl1.seg ≠ sl2.seg := fun heq => by rw [heq] at hseg; simp at hseg
+  have hnot12 := not_mem_of_contains_false h.1.1
+  have hnot21 := not_mem_of_contains_false h.2
+  exact ⟨hne,
+    fun hm => hnot12 (List.mem_append_left _ hm),
+    fun hm => hnot12 (List.mem_append_right _ hm),
+    fun hm => hnot21 (List.mem_append_left _ hm),
+    fun hm => hnot21 (List.mem_append_right _ hm)⟩
 
 private theorem storeBytes_getSeg_ne {kind : FnKind} {mem m2 : Mem} {sl : SliceRef}
     {bs : ByteArray} {others : List SliceRef} {s : Segment}
@@ -1373,13 +1424,6 @@ private theorem storeBytes_comm_seg {kind : FnKind} {mem m1 m2 : Mem}
       cases s1 <;> cases s2 <;> simp_all [setSeg]
     · simp at h2
   · simp at h1
-
-private theorem not_mem_of_contains_false [BEq α] [LawfulBEq α] {l : List α} {x : α}
-    (h : l.contains x = false) : x ∉ l := by
-  intro hmem
-  have ht : l.contains x = true := List.elem_eq_true_of_mem hmem
-  rw [ht] at h
-  contradiction
 
 /-- Unified soundness theorem for ALL 17 executable Tier 2 RVSDG structural rules. -/
 theorem applyTier2_sound (rule : Tier2Rule) (r r' : RvsdgRegion)
@@ -1837,10 +1881,7 @@ theorem applyTier2_sound (rule : Tier2Rule) (r r' : RvsdgRegion)
                   simp only [applyTier2] at h
                   split at h
                   · rename_i hcond; injection h with hr'; subst hr'
-                    simp only [Bool.and_eq_true, Bool.not_eq_true'] at hcond
-                    have hni : x ∉ rvsdgExprReadsVars idx := not_mem_of_contains_false hcond.1.1
-                    have hnv : x ∉ rvsdgExprReadsVars ve := not_mem_of_contains_false hcond.1.2
-                    have hns : sl.seg ∉ rvsdgExprReadsSegs e := not_mem_of_contains_false hcond.2
+                    obtain ⟨hni, hnv, hns⟩ := regionsIndependent_assign_store_iff x e sl idx ty ve hcond
                     cases fuel with
                     | zero => simp [evalRvsdgRegion, evalStmt] at hev
                     | succ f =>
@@ -1905,10 +1946,7 @@ theorem applyTier2_sound (rule : Tier2Rule) (r r' : RvsdgRegion)
                   simp only [applyTier2] at h
                   split at h
                   · rename_i hcond; injection h with hr'; subst hr'
-                    simp only [Bool.and_eq_true, Bool.not_eq_true'] at hcond
-                    have hni : x ∉ rvsdgExprReadsVars idx := not_mem_of_contains_false hcond.1.1
-                    have hnv : x ∉ rvsdgExprReadsVars ve := not_mem_of_contains_false hcond.1.2
-                    have hns : sl.seg ∉ rvsdgExprReadsSegs e := not_mem_of_contains_false hcond.2
+                    obtain ⟨hni, hnv, hns⟩ := regionsIndependent_store_assign_iff x e sl idx ty ve hcond
                     cases fuel with
                     | zero => simp [evalRvsdgRegion, evalStmt] at hev
                     | succ f =>
@@ -1972,12 +2010,7 @@ theorem applyTier2_sound (rule : Tier2Rule) (r r' : RvsdgRegion)
                   simp only [applyTier2] at h
                   split at h
                   · rename_i hcond; injection h with hr'; subst hr'
-                    simp only [Bool.and_eq_true, Bool.not_eq_true', bne_iff_ne] at hcond
-                    have hne : sl1.seg ≠ sl2.seg := hcond.1.1.1.1
-                    have hni2 : sl1.seg ∉ rvsdgExprReadsSegs i2 := not_mem_of_contains_false hcond.1.1.1.2
-                    have hnv2 : sl1.seg ∉ rvsdgExprReadsSegs v2 := not_mem_of_contains_false hcond.1.1.2
-                    have hni1 : sl2.seg ∉ rvsdgExprReadsSegs i1 := not_mem_of_contains_false hcond.1.2
-                    have hnv1 : sl2.seg ∉ rvsdgExprReadsSegs v1 := not_mem_of_contains_false hcond.2
+                    obtain ⟨hne, hni2, hnv2, hni1, hnv1⟩ := regionsIndependent_stores_iff sl1 i1 t1 v1 sl2 i2 t2 v2 hcond
                     cases fuel with
                     | zero => simp [evalRvsdgRegion, evalStmt] at hev
                     | succ f =>
@@ -2063,7 +2096,185 @@ theorem applyTier2_sound (rule : Tier2Rule) (r r' : RvsdgRegion)
           | _ => simp [applyTier2] at h
       | _ => simp [applyTier2] at h
 
-/-! ## 4. Tier 2B: 47 Structural & Pass-Commutation Theorems (Families A–E) -/
+/-! ## 4. RVSDG Pass-Commutation Theorems & Tier 2B Model-Level Structural Theorems -/
+
+/-! ### RVSDG-level Pass-Commutation Theorems (tied directly to `RvsdgRegion`, `RegionRefines`, `regionsIndependent`, `Mem`, and `SliceRef`) -/
+
+/-- RVSDG pass commutation: any two data-independent stores (checked via
+    `regionsIndependent`) commute under `RegionRefines`. -/
+theorem rvsdg_indep_stores_commute (sl1 sl2 : SliceRef) (i1 v1 i2 v2 : RvsdgExpr) (t1 t2 : Ty)
+    (hind : regionsIndependent (.store sl1 i1 t1 v1) (.store sl2 i2 t2 v2) = true) :
+    RegionRefines
+      (.seq (.store sl1 i1 t1 v1) (.store sl2 i2 t2 v2))
+      (.seq (.store sl2 i2 t2 v2) (.store sl1 i1 t1 v1)) :=
+  applyTier2_sound .commuteIndepStores _ _ (by simp [applyTier2, hind])
+
+/-- RVSDG pass commutation: hoisting a `gamma` zero-skip guard on an arbitrary
+    symbolic operand `a : RvsdgExpr` around a `v128` `i16x8.add_sat_s`
+    accumulation refines the unguarded `assign` region directly under
+    `RegionRefines`. -/
+theorem rvsdg_zero_skip_guard_satAdd16 (acc : String) (a : RvsdgExpr) :
+    RegionRefines
+      (.assign acc (.laneE .satAdd16 (.var acc) a))
+      (.gamma a (.assign acc (.laneE .satAdd16 (.var acc) a)) (.assign acc (.var acc))) := by
+  intro prog fuel kind slices env mem e' m' c1 fl hev
+  cases fuel with
+  | zero => simp [evalRvsdgRegion, evalStmt] at hev
+  | succ f =>
+      simp only [evalRvsdgRegion, liftRegion, liftExpr, evalStmt] at hev
+      rw [evalExpr] at hev
+      cases hacc : evalExpr kind slices env mem (.var acc) with
+      | none => simp [hacc] at hev
+      | some pa =>
+          obtain ⟨va, ca⟩ := pa
+          cases ha : evalExpr kind slices env mem (liftExpr a) with
+          | none => simp [hacc, ha] at hev
+          | some pb =>
+              obtain ⟨vb, cb⟩ := pb
+              simp only [hacc, ha] at hev
+              have hle : evalExpr kind slices env mem (.laneE .satAdd16 (.var acc) (liftExpr a)) =
+                  match scalarOf va, scalarOf vb with
+                  | some ba, some bb => some (.scalar (evalLane .satAdd16 ba bb).1, ca ||| cb ||| (evalLane .satAdd16 ba bb).2)
+                  | _, _ => none := by
+                rw [evalExpr, hacc, ha]; rfl
+              cases hsa : scalarOf va with
+              | none => simp [hsa] at hev
+              | some ba =>
+                  cases hsb : scalarOf vb with
+                  | none => simp [hsa, hsb] at hev
+                  | some bb =>
+                      simp only [hsa, hsb] at hev
+                      injection hev with hp
+                      obtain ⟨rfl, rfl, _, rfl⟩ :
+                          envSet env acc (.scalar (evalLane .satAdd16 ba bb).1) = e' ∧
+                          mem = m' ∧ (ca ||| cb ||| (evalLane .satAdd16 ba bb).2) = c1 ∧
+                          Flow.normal = fl := by simpa using hp
+                      by_cases hbz : bb = 0
+                      · subst hbz
+                        have hsat0 : (evalLane .satAdd16 ba 0).1 = ba := by
+                          simpa [evalLane] using laneOp16_zero_right false true ba
+                        have hva : va = .scalar ba := by
+                          cases va with
+                          | scalar x =>
+                              simp only [scalarOf, Option.some.injEq] at hsa
+                              subst hsa; rfl
+                          | voidVal | structVal _ | enumVal _ _ => simp [scalarOf] at hsa
+                        refine ⟨2, cb ||| ca, ?_⟩
+                        simp only [evalRvsdgRegion, liftRegion, liftExpr]
+                        rw [show (2 : Nat) = 1 + 1 from rfl, evalStmt]
+                        simp only [ha, hsb, ↓reduceIte]
+                        rw [show (1 : Nat) = 0 + 1 from rfl, evalStmt]
+                        simp only [hacc, hva, hsat0]
+                      · refine ⟨2, cb ||| (ca ||| cb ||| (evalLane .satAdd16 ba bb).2), ?_⟩
+                        simp only [evalRvsdgRegion, liftRegion, liftExpr]
+                        rw [show (2 : Nat) = 1 + 1 from rfl, evalStmt]
+                        simp only [ha, hsb, hbz, ↓reduceIte]
+                        rw [show (1 : Nat) = 0 + 1 from rfl, evalStmt]
+                        rw [hle]; simp only [hsa, hsb]
+
+/-- RVSDG pass non-interference: ANY RVSDG `.store` into `.scratch` (such as a
+    `@morton`-reindexed tile write) NEVER alters `stateHash` or `mem.output`. -/
+theorem rvsdg_morton_scratch_store_noninterference (prog : RvsdgProg) (fuel : Nat)
+    (kind : FnKind) (slices : List SliceRef) (env : Env) (mem : Mem)
+    (sl : SliceRef) (idx val : RvsdgExpr) (ty : Ty)
+    (hscr : sl.seg = .scratch)
+    (e' : Env) (m' : Mem) (cov : CovMask) (fl : Flow)
+    (hev : evalRvsdgRegion prog fuel kind slices env mem (.store sl idx ty val) = some (e', m', cov, fl)) :
+    stateHash m' = stateHash mem ∧ m'.output = mem.output := by
+  cases fuel with
+  | zero => simp [evalRvsdgRegion, evalStmt] at hev
+  | succ f =>
+      simp only [evalRvsdgRegion, liftRegion, liftExpr, evalStmt] at hev
+      cases hi : evalExpr kind slices env mem (liftExpr idx) with
+      | none => simp [hi] at hev
+      | some pi =>
+          cases hv : evalExpr kind slices env mem (liftExpr val) with
+          | none => simp [hi, hv] at hev
+          | some pv =>
+              simp only [hi, hv] at hev
+              cases hsi : scalarOf pi.1 with
+              | none => simp [hsi] at hev
+              | some bi =>
+                  cases hsv : scalarOf pv.1 with
+                  | none => simp [hsi, hsv] at hev
+                  | some bv =>
+                      simp only [hsi, hsv] at hev
+                      split at hev
+                      · cases hst : storeBytes kind mem { sl with off := sl.off + bi.toNat, len := ty.sizeOf }
+                            (encodeScalar ty bv) (slices.filter (fun o => !(o == sl))) with
+                        | none => simp [hst] at hev
+                        | some m2 =>
+                            simp only [hst, Option.some.injEq, Prod.mk.injEq] at hev
+                            obtain ⟨_, rfl, _, _⟩ := hev
+                            have hst_ne : ({ sl with off := sl.off + bi.toNat, len := ty.sizeOf } : SliceRef).seg ≠ .state := by
+                              simp [hscr]
+                            have hout_ne : ({ sl with off := sl.off + bi.toNat, len := ty.sizeOf } : SliceRef).seg ≠ .output := by
+                              simp [hscr]
+                            have h1 := storeBytes_getSeg_ne hst hst_ne
+                            have h2 := storeBytes_getSeg_ne hst hout_ne
+                            exact ⟨by unfold stateHash; rw [h1], h2⟩
+                      · simp at hev
+
+/-- RVSDG pass commutation on `Mem`: two non-aliasing `SliceMapKernel` loops
+    operating on distinct destination segments (and neither reading the other's
+    destination segment) commute to the EXACT same `Mem` state. -/
+theorem rvsdg_indep_slice_maps_commute (k1 k2 : SliceMapKernel)
+    (f1 f2 : BitVec 128 → BitVec 128) (mem0 : Mem)
+    (hdst : k1.dstSlice.seg ≠ k2.dstSlice.seg)
+    (h12 : k1.srcSeg ≠ k2.dstSlice.seg)
+    (h21 : k2.srcSeg ≠ k1.dstSlice.seg) :
+    sliceMapFold k2 f2 (sliceMapFold k1 f1 mem0 k1.count) k2.count =
+    sliceMapFold k1 f1 (sliceMapFold k2 f2 mem0 k2.count) k1.count := by
+  have hcomm : ∀ (n1 n2 : Nat),
+      sliceMapFold k2 f2 (sliceMapFold k1 f1 mem0 n1) n2 =
+      sliceMapFold k1 f1 (sliceMapFold k2 f2 mem0 n2) n1 := by
+    intro n1
+    induction n1 with
+    | zero => intro n2; rfl
+    | succ a iha =>
+        intro n2
+        induction n2 with
+        | zero => rfl
+        | succ b ihb =>
+            change writeSegBytes (sliceMapFold k2 f2 (sliceMapFold k1 f1 mem0 (a + 1)) b)
+                { k2.dstSlice with off := k2.dstSlice.off + b * k2.elemTy.sizeOf, len := k2.elemTy.sizeOf }
+                (byteList (encodeScalar k2.elemTy (f2 (decodeScalar k2.elemTy
+                  (ofBytesList (((byteList (getSeg (sliceMapFold k1 f1 mem0 (a + 1)) k2.srcSeg)).drop (b * k2.elemTy.sizeOf)).take k2.elemTy.sizeOf)))))) =
+              writeSegBytes (sliceMapFold k1 f1 (sliceMapFold k2 f2 mem0 (b + 1)) a)
+                { k1.dstSlice with off := k1.dstSlice.off + a * k1.elemTy.sizeOf, len := k1.elemTy.sizeOf }
+                (byteList (encodeScalar k1.elemTy (f1 (decodeScalar k1.elemTy
+                  (ofBytesList (((byteList (getSeg (sliceMapFold k2 f2 mem0 (b + 1)) k1.srcSeg)).drop (a * k1.elemTy.sizeOf)).take k1.elemTy.sizeOf))))))
+            rw [ihb]
+            have hsrc1 : getSeg (sliceMapFold k2 f2 mem0 (b + 1)) k1.srcSeg = getSeg mem0 k1.srcSeg :=
+              sliceMapFold_preserves_other_seg k2 f2 mem0 k1.srcSeg h12 (b + 1)
+            have hsrc2 : getSeg (sliceMapFold k1 f1 mem0 (a + 1)) k2.srcSeg = getSeg mem0 k2.srcSeg :=
+              sliceMapFold_preserves_other_seg k1 f1 mem0 k2.srcSeg h21 (a + 1)
+            have hsrc2a : getSeg (sliceMapFold k1 f1 mem0 a) k2.srcSeg = getSeg mem0 k2.srcSeg :=
+              sliceMapFold_preserves_other_seg k1 f1 mem0 k2.srcSeg h21 a
+            have hsrc1b : getSeg (sliceMapFold k2 f2 mem0 b) k1.srcSeg = getSeg mem0 k1.srcSeg :=
+              sliceMapFold_preserves_other_seg k2 f2 mem0 k1.srcSeg h12 b
+            rw [hsrc1, hsrc2]
+            have hstep2 : sliceMapFold k1 f1 (sliceMapFold k2 f2 mem0 b) (a + 1) =
+                writeSegBytes (sliceMapFold k2 f2 (sliceMapFold k1 f1 mem0 a) b)
+                  { k1.dstSlice with off := k1.dstSlice.off + a * k1.elemTy.sizeOf, len := k1.elemTy.sizeOf }
+                  (byteList (encodeScalar k1.elemTy (f1 (decodeScalar k1.elemTy
+                    (ofBytesList (((byteList (getSeg mem0 k1.srcSeg)).drop (a * k1.elemTy.sizeOf)).take k1.elemTy.sizeOf)))))) := by
+              simp only [sliceMapFold, hsrc1b, iha b]
+            rw [hstep2]
+            rw [← iha (b + 1)]
+            have hinner : sliceMapFold k2 f2 (sliceMapFold k1 f1 mem0 a) (b + 1) =
+                writeSegBytes (sliceMapFold k2 f2 (sliceMapFold k1 f1 mem0 a) b)
+                  { k2.dstSlice with off := k2.dstSlice.off + b * k2.elemTy.sizeOf, len := k2.elemTy.sizeOf }
+                  (byteList (encodeScalar k2.elemTy (f2 (decodeScalar k2.elemTy
+                    (ofBytesList (((byteList (getSeg mem0 k2.srcSeg)).drop (b * k2.elemTy.sizeOf)).take k2.elemTy.sizeOf)))))) := by
+              simp only [sliceMapFold, hsrc2a]
+            rw [hinner]
+            unfold writeSegBytes
+            simp only [getSeg_setSeg_ne hdst, getSeg_setSeg_ne (Ne.symm hdst)]
+            cases s1 : k1.dstSlice.seg <;> cases s2 : k2.dstSlice.seg <;> simp_all [setSeg]
+  exact hcomm k1.count k2.count
+
+/-! ### Tier 2B: 47 Model-Level Structural & Memory-Layout Commutation Theorems (Families A–E) -/
 
 /-! ### Family A (10 theorems): Loop fusion, fission, interchange, unrolling, range splitting -/
 
@@ -2185,11 +2396,17 @@ theorem loop_split_range {α : Type} (a b : Nat) (step : Nat → α → α) (ini
       rw [h1, List.range_succ, List.foldl_append, List.foldl_cons, List.foldl_nil,
           List.range_succ, List.foldl_append, List.foldl_cons, List.foldl_nil, ih]
 
-/-- 10. Two independent non-aliasing slice loops commute. -/
-theorem loop_indep_slice_commute {α β : Type} (m n : Nat)
-    (f : Nat → α → α) (g : Nat → β → β) (a0 : α) (b0 : β) :
-    (let a1 := boundedLoop m f a0; let b1 := boundedLoop n g b0; (a1, b1)) =
-    (let b1 := boundedLoop n g b0; let a1 := boundedLoop m f a0; (a1, b1)) := rfl
+/-- 10. Two independent non-aliasing slice update loops over disjoint segments
+    (`s1.seg ≠ s2.seg`) commute to the exact same `Mem`. -/
+theorem loop_indep_slice_commute (m n : Nat) (s1 s2 : SliceRef)
+    (hne : s1.seg ≠ s2.seg)
+    (f : Nat → ByteArray → ByteArray) (g : Nat → ByteArray → ByteArray) (mem : Mem) :
+    let run1 (m0 : Mem) := setSeg m0 s1.seg (boundedLoop m f (getSeg m0 s1.seg))
+    let run2 (m0 : Mem) := setSeg m0 s2.seg (boundedLoop n g (getSeg m0 s2.seg))
+    run2 (run1 mem) = run1 (run2 mem) := by
+  dsimp only
+  rw [getSeg_setSeg_ne hne, getSeg_setSeg_ne (Ne.symm hne)]
+  cases h1 : s1.seg <;> cases h2 : s2.seg <;> simp_all [setSeg]
 
 /-! ### Family B (11 theorems): AoS-to-SoA & `@bitslice` transposition commutations -/
 
@@ -2629,19 +2846,21 @@ theorem swizzle_and_commute (a b idx : BitVec 128) :
 
 /-! ### Family D (9 theorems): Zero-skip guard hoisting & dirty-bit invariance on sparse arrays -/
 
-/-- 31. Skipping a `laneDot` step when the left block is zero preserves the accumulator. -/
-theorem zero_skip_dot_step_left (acc b : BitVec 128) :
-    (if (0#128 : BitVec 128) = 0#128 then acc else acc + laneDot 0#128 b) =
-      acc + laneDot 0#128 b := by
-  rw [laneDot_zero_left, BitVec.add_zero]
-  simp only [ite_self]
+/-- 31. Symbolic zero-skip guard on the left operand of `laneDot` preserves
+    bit-exact accumulation for every `a, b : BitVec 128`. -/
+theorem zero_skip_dot_step_left (acc a b : BitVec 128) :
+    (if a = 0#128 then acc else acc + laneDot a b) = acc + laneDot a b := by
+  by_cases ha : a = 0#128
+  · subst ha; rw [ite_eq_left (rfl : (0#128 : BitVec 128) = 0#128), laneDot_zero_left, BitVec.add_zero]
+  · rw [ite_eq_right ha]
 
-/-- 32. Skipping a `laneDot` step when the right block is zero preserves the accumulator. -/
-theorem zero_skip_dot_step_right (acc a : BitVec 128) :
-    (if (0#128 : BitVec 128) = 0#128 then acc else acc + laneDot a 0#128) =
-      acc + laneDot a 0#128 := by
-  rw [laneDot_zero_right, BitVec.add_zero]
-  simp only [ite_self]
+/-- 32. Symbolic zero-skip guard on the right operand of `laneDot` preserves
+    bit-exact accumulation for every `a, b : BitVec 128`. -/
+theorem zero_skip_dot_step_right (acc a b : BitVec 128) :
+    (if b = 0#128 then acc else acc + laneDot a b) = acc + laneDot a b := by
+  by_cases hb : b = 0#128
+  · subst hb; rw [ite_eq_left (rfl : (0#128 : BitVec 128) = 0#128), laneDot_zero_right, BitVec.add_zero]
+  · rw [ite_eq_right hb]
 
 private theorem zero_skip_dot_step (acc a b : BitVec 128) :
     (if a = 0#128 ∨ b = 0#128 then acc else acc + laneDot a b) = acc + laneDot a b := by
