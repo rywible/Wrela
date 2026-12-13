@@ -216,3 +216,15 @@ import WrelaSpec
 #print axioms WrelaSpec.checkSpecSyndromeCert_sound
 #print axioms WrelaSpec.spec_superopt_accepts_sloppy_i8x16
 #print axioms WrelaSpec.spec_superopt_rejects_leaky_syndrome
+
+-- Phase 15: Relativistic Light-Cone Async Simulation & Exact Zero-Loss Distillation
+#print axioms WrelaSpec.mortonLcaDepth_le_iff
+#print axioms WrelaSpec.chebyshevDist_lt_of_mortonLcaDepth
+#print axioms WrelaSpec.light_cone_commutes
+#print axioms WrelaSpec.sleeping_region_o1_skip
+#print axioms WrelaSpec.checkLightConeCert_sound
+#print axioms WrelaSpec.evalAffBox_sound
+#print axioms WrelaSpec.checkPruneStep_sound
+#print axioms WrelaSpec.checkPruneSequence_sound
+#print axioms WrelaSpec.verifyDistillCert_sound
+#print axioms WrelaSpec.phase15_anti_vacuity_witnesses
