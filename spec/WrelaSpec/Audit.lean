@@ -1,10 +1,10 @@
 /-
   WrelaSpec.Audit — Phase 2 axiom audit gate.
 
-  Prints the exact Lean kernel axiom footprint of every top-level theorem
-  across `AntiVacuity`, `WasmEncode`, `CompileDev`, `CompileDevSound`,
+  Prints the exact Lean kernel axiom footprint of the 35 curated top-level
+  theorems across `AntiVacuity`, `WasmEncode`, `CompileDev`, `CompileDevSound`,
   `Theorems`, `Render`, and `Gen`. Used by `spec/check-axioms.sh` to enforce
-  that every theorem depends solely on Lean core axioms
+  that each audited theorem depends solely on Lean core axioms
   (`propext`, `Quot.sound`, `Classical.choice`).
 -/
 import WrelaSpec

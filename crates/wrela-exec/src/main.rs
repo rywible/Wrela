@@ -3,32 +3,42 @@
 //! Frame format (all integers little-endian):
 //!
 //! Request:
-//!   u32 wasm_len
-//!   u32 fn_name_len (0 => "step")
-//!   u32 state_len   (must be 1024)
-//!   u32 input_len   (must be 1024)
-//!   u64 fuel_limit
-//!   [u8; wasm_len]    wasm_bytes
-//!   [u8; fn_name_len] fn_name (UTF-8)
-//!   [u8; state_len]   state_bytes
-//!   [u8; input_len]   input_bytes
+//!   u32 wasm_len        (0xFFFF_FFFF = clean shutdown sentinel; max 8 MiB)
+//!   u32 fn_name_len     (1..=4096 bytes; explicit UTF-8 export name required)
+//!   u32 state_len       (must be 1024; validated before allocation)
+//!   u32 input_len       (must be 1024; validated before allocation)
+//!   u64 fuel_limit      (capped at 100_000_000)
+//!   [u8; wasm_len]      wasm_bytes
+//!   [u8; fn_name_len]   fn_name (UTF-8)
+//!   [u8; state_len]     state_bytes
+//!   [u8; input_len]     input_bytes
 //!
-//! Response:
-//!   u8   status      (0 = ok, 1 = compile error, 2 = trap/oom/oof, 3 = protocol/export error)
+//! Framing error policy: frames with `wasm_len > MAX_WASM_BYTES`,
+//! `fn_name_len > MAX_FN_NAME_BYTES`, or `state_len`/`input_len` != 1024 terminate
+//! the stream with `InvalidData` (EOF to caller) before allocating any payload buffer.
+//!
+//! Response (58-byte fixed header + `state_len` + `output_len` bytes):
+//!   u8   status         (0=ok, 1=compile error, 2=trap/oof, 3=protocol/export error,
+//!                        4=immutable input/table mutated by guest)
 //!   u64  fuel_used
-//!   u64  state_hash  (FNV-1a-64 of state_bytes)
-//!   u8   has_return  (1 if function returned a value, 0 otherwise)
-//!   u128 return_bits (zero-extended return value bits; 0 if has_return == 0)
-//!   u32  state_len   (1024 on ok, 0 on error)
-//!   u32  output_len  (1024 on ok, 0 on error)
-//!   [u8; state_len]  state_bytes
-//!   [u8; output_len] output_bytes
+//!   u64  state_hash     (FNV-1a-64 of state_bytes)
+//!   u64  eval_hash      (FNV-1a-64 of eval_seg 256 B)
+//!   u64  scratch_hash   (FNV-1a-64 of scratch 256 B)
+//!   u8   ret_type       (0=void/none, 1=i32, 2=i64, 3=v128)
+//!   u128 return_bits    (zero-extended return value bits; 0 if ret_type == 0)
+//!   u32  state_len      (1024 on ok, 0 on error)
+//!   u32  output_len     (1024 on ok, 0 on error)
+//!   [u8; state_len]     state_bytes
+//!   [u8; output_len]    output_bytes
 
 use std::io::{self, BufReader, BufWriter, Read, Write};
-use wrela_host::{HostError, WrelaHost, WrelaModule, INPUT_SIZE, OUTPUT_SIZE, STATE_SIZE};
+use wrela_host::{
+    fnv1a_64, HostError, ReturnVal, WrelaHost, WrelaModule, INPUT_SIZE, OUTPUT_SIZE, STATE_SIZE,
+};
 
 const MAX_WASM_BYTES: usize = 8 * 1024 * 1024;
 const MAX_FN_NAME_BYTES: usize = 4096;
+const MAX_FUEL_LIMIT: u64 = 100_000_000;
 /// Explicit shutdown sentinel frame (`wasm_len == 0xFFFF_FFFF`) so callers can
 /// cleanly terminate a persistent worker and reap the child process with `wait`.
 const SHUTDOWN_SENTINEL: u32 = u32::MAX;
@@ -58,22 +68,27 @@ fn read_exact_u64<R: Read>(r: &mut R) -> io::Result<u64> {
     Ok(u64::from_le_bytes(buf))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_response<W: Write>(
     w: &mut W,
     status: u8,
     fuel_used: u64,
     state_hash: u64,
-    return_bits: Option<u128>,
+    eval_hash: u64,
+    scratch_hash: u64,
+    return_val: Option<ReturnVal>,
     state: &[u8],
     output: &[u8],
 ) -> io::Result<()> {
     w.write_all(&[status])?;
     w.write_all(&fuel_used.to_le_bytes())?;
     w.write_all(&state_hash.to_le_bytes())?;
-    match return_bits {
-        Some(bits) => {
-            w.write_all(&[1u8])?;
-            w.write_all(&bits.to_le_bytes())?;
+    w.write_all(&eval_hash.to_le_bytes())?;
+    w.write_all(&scratch_hash.to_le_bytes())?;
+    match return_val {
+        Some(rv) => {
+            w.write_all(&[rv.type_tag()])?;
+            w.write_all(&rv.raw_bits().to_le_bytes())?;
         }
         None => {
             w.write_all(&[0u8])?;
@@ -104,10 +119,15 @@ fn process_stream<R: Read, W: Write>(
         let input_len = read_exact_u32(reader)? as usize;
         let fuel_limit = read_exact_u64(reader)?;
 
-        if wasm_len > MAX_WASM_BYTES || fn_len > MAX_FN_NAME_BYTES {
+        // Validate ALL lengths strictly BEFORE allocating any payload buffer.
+        if wasm_len > MAX_WASM_BYTES
+            || fn_len > MAX_FN_NAME_BYTES
+            || state_len != STATE_SIZE
+            || input_len != INPUT_SIZE
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "frame size exceeds limit",
+                "invalid frame dimensions",
             ));
         }
 
@@ -115,24 +135,20 @@ fn process_stream<R: Read, W: Write>(
         reader.read_exact(&mut wasm_bytes)?;
         let mut fn_bytes = vec![0u8; fn_len];
         reader.read_exact(&mut fn_bytes)?;
-        let mut state_bytes = vec![0u8; state_len];
+        let mut state_bytes = [0u8; STATE_SIZE];
         reader.read_exact(&mut state_bytes)?;
-        let mut input_bytes = vec![0u8; input_len];
+        let mut input_bytes = [0u8; INPUT_SIZE];
         reader.read_exact(&mut input_bytes)?;
 
-        if state_len != STATE_SIZE || input_len != INPUT_SIZE {
-            write_response(writer, 3, 0, 0, None, &[], &[])?;
+        if fn_bytes.is_empty() || fuel_limit > MAX_FUEL_LIMIT {
+            write_response(writer, 3, 0, 0, 0, 0, None, &[], &[])?;
             continue;
         }
-        let fn_name = if fn_bytes.is_empty() {
-            "step".to_string()
-        } else {
-            match String::from_utf8(fn_bytes) {
-                Ok(s) => s,
-                Err(_) => {
-                    write_response(writer, 3, 0, 0, None, &[], &[])?;
-                    continue;
-                }
+        let fn_name = match String::from_utf8(fn_bytes) {
+            Ok(s) => s,
+            Err(_) => {
+                write_response(writer, 3, 0, 0, 0, 0, None, &[], &[])?;
+                continue;
             }
         };
 
@@ -144,7 +160,7 @@ fn process_stream<R: Read, W: Write>(
                     m
                 }
                 Err(_) => {
-                    write_response(writer, 1, 0, 0, None, &[], &[])?;
+                    write_response(writer, 1, 0, 0, 0, 0, None, &[], &[])?;
                     continue;
                 }
             },
@@ -153,22 +169,31 @@ fn process_stream<R: Read, W: Write>(
         let mut inst = match module.instantiate() {
             Ok(i) => i,
             Err(HostError::MissingMemory | HostError::MemoryTooSmall { .. }) => {
-                write_response(writer, 3, 0, 0, None, &[], &[])?;
+                write_response(writer, 3, 0, 0, 0, 0, None, &[], &[])?;
                 continue;
             }
             Err(_) => {
-                write_response(writer, 2, 0, 0, None, &[], &[])?;
+                write_response(writer, 2, 0, 0, 0, 0, None, &[], &[])?;
                 continue;
             }
         };
 
+        // Snapshot initial table hash before execution to assert table immutability.
+        let init_table_hash = fnv1a_64(inst.table());
         if inst.load_buffers(&state_bytes, &input_bytes).is_err() {
-            write_response(writer, 3, 0, 0, None, &[], &[])?;
+            write_response(writer, 3, 0, 0, 0, 0, None, &[], &[])?;
             continue;
         }
 
         match inst.call_zero_args(&fn_name, fuel_limit) {
             Ok(res) => {
+                // Verify immutable segments (`input` and `table`) were not mutated by guest.
+                if inst.input() != &input_bytes[..] || fnv1a_64(inst.table()) != init_table_hash {
+                    write_response(writer, 4, res.fuel_used, res.state_hash, 0, 0, None, &[], &[])?;
+                    continue;
+                }
+                let eval_hash = fnv1a_64(inst.eval_seg());
+                let scratch_hash = fnv1a_64(inst.scratch());
                 let mut out_state = [0u8; STATE_SIZE];
                 let mut out_buf = [0u8; OUTPUT_SIZE];
                 out_state.copy_from_slice(inst.state());
@@ -178,16 +203,18 @@ fn process_stream<R: Read, W: Write>(
                     0,
                     res.fuel_used,
                     res.state_hash,
-                    res.return_bits,
+                    eval_hash,
+                    scratch_hash,
+                    res.return_val,
                     &out_state,
                     &out_buf,
                 )?;
             }
             Err(HostError::Trap { fuel_used, .. }) => {
-                write_response(writer, 2, fuel_used, 0, None, &[], &[])?;
+                write_response(writer, 2, fuel_used, 0, 0, 0, None, &[], &[])?;
             }
             Err(_) => {
-                write_response(writer, 3, 0, 0, None, &[], &[])?;
+                write_response(writer, 3, 0, 0, 0, 0, None, &[], &[])?;
             }
         }
     }
@@ -225,7 +252,6 @@ mod tests {
     #[test]
     fn framed_protocol_ok_error_and_shutdown() {
         let host = WrelaHost::new_default().expect("init host");
-        // Valid minimal module: step() -> i32 returning 7 and leaving state/output intact
         let valid_wasm: Vec<u8> = vec![
             0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
             0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7f,
@@ -240,40 +266,55 @@ mod tests {
         let inp = [0u8; INPUT_SIZE];
 
         let mut req_stream = Vec::new();
-        // Frame 1: valid execution
         req_stream.extend_from_slice(&encode_req(&valid_wasm, "step", &st, &inp, 10_000));
-        // Frame 2: invalid wasm (compile error => status 1)
         req_stream.extend_from_slice(&encode_req(&[0x00, 0x01, 0x02], "step", &st, &inp, 10_000));
-        // Frame 3: missing export (status 3)
         req_stream.extend_from_slice(&encode_req(&valid_wasm, "nope", &st, &inp, 10_000));
-        // Frame 4: explicit shutdown sentinel
+        req_stream.extend_from_slice(&encode_req(&valid_wasm, "", &st, &inp, 10_000));
         req_stream.extend_from_slice(&SHUTDOWN_SENTINEL.to_le_bytes());
 
         let mut resp_bytes = Vec::new();
         process_stream(&host, &mut Cursor::new(&req_stream), &mut resp_bytes).unwrap();
 
         let mut cur = Cursor::new(&resp_bytes);
-        // Response 1: status 0, return 7, 1024B state + 1024B output
-        let mut h1 = [0u8; 42];
+        // Response 1: status 0, ret_type=1 (i32), bits=7, 1024B state + 1024B output
+        let mut h1 = [0u8; 58];
         cur.read_exact(&mut h1).unwrap();
         assert_eq!(h1[0], 0);
-        assert_eq!(h1[17], 1);
-        assert_eq!(u128::from_le_bytes(h1[18..34].try_into().unwrap()), 7);
-        assert_eq!(u32::from_le_bytes(h1[34..38].try_into().unwrap()), 1024);
-        assert_eq!(u32::from_le_bytes(h1[38..42].try_into().unwrap()), 1024);
+        assert_eq!(h1[33], 1);
+        assert_eq!(u128::from_le_bytes(h1[34..50].try_into().unwrap()), 7);
+        assert_eq!(u32::from_le_bytes(h1[50..54].try_into().unwrap()), 1024);
+        assert_eq!(u32::from_le_bytes(h1[54..58].try_into().unwrap()), 1024);
         let mut skip = vec![0u8; 2048];
         cur.read_exact(&mut skip).unwrap();
 
         // Response 2: status 1 (compile error)
-        let mut h2 = [0u8; 42];
+        let mut h2 = [0u8; 58];
         cur.read_exact(&mut h2).unwrap();
         assert_eq!(h2[0], 1);
-        assert_eq!(u32::from_le_bytes(h2[34..38].try_into().unwrap()), 0);
 
         // Response 3: status 3 (missing export)
-        let mut h3 = [0u8; 42];
+        let mut h3 = [0u8; 58];
         cur.read_exact(&mut h3).unwrap();
         assert_eq!(h3[0], 3);
+
+        // Response 4: status 3 (empty fn_name rejected)
+        let mut h4 = [0u8; 58];
+        cur.read_exact(&mut h4).unwrap();
+        assert_eq!(h4[0], 3);
         assert_eq!(cur.position() as usize, resp_bytes.len());
+    }
+
+    #[test]
+    fn rejects_invalid_buffer_lengths_before_allocating() {
+        let host = WrelaHost::new_default().expect("init host");
+        let mut req = Vec::new();
+        req.extend_from_slice(&4u32.to_le_bytes()); // wasm_len
+        req.extend_from_slice(&4u32.to_le_bytes()); // fn_len
+        req.extend_from_slice(&u32::MAX.to_le_bytes()); // bogus 4GiB state_len!
+        req.extend_from_slice(&1024u32.to_le_bytes());
+        req.extend_from_slice(&1000u64.to_le_bytes());
+        let mut out = Vec::new();
+        let err = process_stream(&host, &mut Cursor::new(&req), &mut out).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 }

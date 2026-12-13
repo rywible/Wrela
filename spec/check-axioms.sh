@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Phase 2 CI Axiom Gate for WrelaSpec.
 # Verifies:
-#   1. Zero forbidden TCB constructs (sorry, admit, custom axiom, Float,
-#      native_decide, unsafe, partial, opaque, extern, implemented_by) in
-#      non-comment Lean code across spec/WrelaSpec/.
-#   2. spec/WrelaSpec/Audit.lean compiles cleanly.
+#   1. Zero forbidden TCB constructs (sorry, admit, axiom, constant, Float,
+#      Float32, FloatArray, native_decide, unsafe, partial, opaque, extern,
+#      implemented_by) in non-comment Lean code across ALL spec/WrelaSpec/*.lean.
+#   2. spec/WrelaSpec/Audit.lean compiles cleanly with zero unexpected lines.
 #   3. Every #print axioms theorem in Audit.lean depends ONLY on a subset of
 #      {propext, Quot.sound, Classical.choice}.
 set -euo pipefail
@@ -12,7 +12,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"
 
-echo "[1/3] Checking TCB hygiene across WrelaSpec/..."
+echo "[1/3] Checking TCB hygiene across all WrelaSpec/*.lean..."
 python3 - <<'PY'
 import glob, re, sys
 
@@ -66,28 +66,30 @@ def strip_lean_comments(src: str) -> str:
                 i += 1
     return "".join(out)
 
+# Match forbidden TCB keywords anywhere in non-comment code (including after
+# modifiers like `private axiom`, `@[attr] axiom`, `constant`, `Float32`, `FloatArray`).
 pat = re.compile(
-    r"(?:^|[^A-Za-z0-9_])(sorry|admit|native_decide|Float|unsafe|partial|opaque|extern|implemented_by)(?:[^A-Za-z0-9_]|$)"
-    r"|^\s*axiom\b"
+    r"(?:^|[^A-Za-z0-9_])(sorry|admit|axiom|constant|native_decide|Float|Float32|FloatArray|unsafe|partial|opaque|extern|implemented_by)(?:[^A-Za-z0-9_]|$)"
 )
 
 hits = []
 for path in sorted(glob.glob("WrelaSpec/*.lean")):
-    if path.endswith("Audit.lean"):
-        continue
     with open(path, "r", encoding="utf-8") as f:
         cleaned = strip_lean_comments(f.read())
     for lineno, line in enumerate(cleaned.splitlines(), 1):
+        # Allow `#print axioms ...` directives in Audit.lean / Theorems.lean
+        if re.match(r"^\s*#print\s+axioms\b", line):
+            continue
         m = pat.search(line)
         if m:
-            hits.append((path, lineno, m.group(0).strip(), line.strip()))
+            hits.append((path, lineno, m.group(1), line.strip()))
 
 if hits:
     for path, lineno, tok, line in hits:
         print(f"FAIL: {path}:{lineno}: forbidden TCB token {tok!r}: {line}", file=sys.stderr)
     sys.exit(1)
 
-print("  ok: TCB hygiene clean across all WrelaSpec/*.lean files")
+print("  ok: TCB hygiene clean across all WrelaSpec/*.lean files (including Audit.lean)")
 PY
 
 echo "[2/3] Running Lean axiom audit on WrelaSpec/Audit.lean..."
@@ -101,13 +103,17 @@ text = sys.argv[1]
 allowed = {"propext", "Quot.sound", "Classical.choice"}
 seen = 0
 bad = []
+unexpected = []
 
-for line in text.splitlines():
-    m_none = re.match(r"^'([^']+)' does not depend on any axioms$", line.strip())
+for raw_line in text.splitlines():
+    line = raw_line.strip()
+    if not line:
+        continue
+    m_none = re.match(r"^'([^']+)' does not depend on any axioms$", line)
     if m_none:
         seen += 1
         continue
-    m = re.match(r"^'([^']+)' depends on axioms: \[([^\]]*)\]$", line.strip())
+    m = re.match(r"^'([^']+)' depends on axioms: \[([^\]]*)\]$", line)
     if m:
         seen += 1
         thm = m.group(1)
@@ -115,10 +121,17 @@ for line in text.splitlines():
         extra = [a for a in axs if a not in allowed]
         if extra:
             bad.append((thm, extra))
+        continue
+    unexpected.append(line)
 
-if seen < 35:
-    print(f"FAIL: expected at least 35 audited theorems, saw {seen}", file=sys.stderr)
-    print(text, file=sys.stderr)
+if unexpected:
+    print("FAIL: unexpected output from Audit.lean:", file=sys.stderr)
+    for u in unexpected:
+        print("  ", u, file=sys.stderr)
+    sys.exit(1)
+
+if seen != 35:
+    print(f"FAIL: expected exactly 35 audited theorems in Audit.lean, saw {seen}", file=sys.stderr)
     sys.exit(1)
 
 if bad:
@@ -126,5 +139,5 @@ if bad:
         print(f"FAIL: {thm} uses disallowed axioms: {extra}", file=sys.stderr)
     sys.exit(1)
 
-print(f"  ok: {seen} top-level theorems verified; all axioms subset of {{propext, Quot.sound, Classical.choice}}")
+print(f"  ok: {seen} curated top-level theorems verified; all axioms subset of {{propext, Quot.sound, Classical.choice}}")
 PY
