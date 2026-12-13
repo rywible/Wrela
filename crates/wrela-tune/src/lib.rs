@@ -22,6 +22,7 @@ pub mod frontier_alg;
 pub mod frontier_geom;
 pub mod frontier_octonion;
 pub mod frontier_synth;
+pub mod leech_pga;
 pub mod lightcone;
 pub mod net_cert;
 pub mod oracle;

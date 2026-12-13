@@ -40,6 +40,7 @@ import WrelaSpec.Render
 import WrelaSpec.LightCone
 import WrelaSpec.ExactDistill
 import WrelaSpec.VerifiedNet
+import WrelaSpec.LeechClifford
 
 namespace WrelaSpec
 
@@ -3468,6 +3469,71 @@ theorem phase16_anti_vacuity_witnesses :
     by decide,
     by decide,
     ramanujanC8Cert_valid,
+    by decide⟩
+
+/-! ### Phase 17 Anti-Vacuity Positive + Negative Witnesses (`LeechClifford`) -/
+
+def phase17NonLeechVec : Vector Int 24 :=
+  Vector.ofFn (fun i : Fin 24 => if i.val = 0 then 4 else 0)
+
+def phase17SampleVec24 : Vector Int 24 :=
+  #v[ 3, -2, 5, 1, -4, 2, 0, 6, -1, 4, -3, 2, 5, -2, 1, -3, 2, -5, 3, 0, -2, 4, 1, -1 ]
+
+def phase17BladeE1 : Clifford16 := fun i => if i.val = 2 then 1 else 0
+
+def phase17RigidMotor : Clifford16 := pgaMotor 0 0 0 1 3 (-2) 0 0
+
+def phase17SpinorA : Clifford16 := fun i => (i.val : Int) - 7
+def phase17SpinorB : Clifford16 := fun i => if i.val % 2 = 0 then 3 else -2
+
+/-- **Phase 17 Anti-Vacuity Positive + Negative Witnesses (`phase17_anti_vacuity_witnesses`)**:
+    1. Positive `Golay24`: 3-bit corruption at positions `{2, 11, 21}` of `encodeGolay24 0x5a3#12`
+       is recovered bit-for-bit (`some 0x5a3#12`).
+    2. Negative `Golay24`: 4-bit corruption `{0, 1, 2, 3}` is NOT decoded to `0x5a3#12`.
+    3. Positive + negative `golay24ParityDefect` (`DefectM 0`): clean codeword has `delta = 0#32`
+       with `fast = exact`, whereas 1-bit bit-0 corruption triggers `delta ≠ 0#32` and `fast ≠ exact`.
+    4. Negative `Leech24`: `(4, 0^23)` has squared norm `16 < 32`, hence `¬ inLeech24`.
+    5. Positive `Turyn`: `turynDecodeLeech24 phase17SampleVec24` satisfies `inLeech24`.
+    6. Positive + negative `Pga16`: `e0^2 = 0` vs `e1^2 ≠ 0`, and rigid 180° Z-motor + translation
+       moves point `(1, 2, 3)` nontrivially while conserving exact `pgaPointDist2` to `(4, -1, 7)`.
+    7. Positive `Spinor8`: unit rotor `(0, 1, 0, 0)` conserves exact wave-interference `spinorNormSq`
+       and `unpackClifford16 (packClifford16 phase17SpinorA) = phase17SpinorA`. -/
+theorem phase17_anti_vacuity_witnesses :
+    let cw := encodeGolay24 0x5a3#12
+    let e3 := (1#24 <<< 2) ||| (1#24 <<< 11) ||| (1#24 <<< 21)
+    let e4 := (1#24 <<< 0) ||| (1#24 <<< 1) ||| (1#24 <<< 2) ||| (1#24 <<< 3)
+    decodeGolay24 (cw ^^^ e3) = some 0x5a3#12 ∧
+    decodeGolay24 (cw ^^^ e4) ≠ some 0x5a3#12 ∧
+    golay24ParityDefect.delta cw = 0#32 ∧
+    golay24ParityDefect.fast cw = golay24ParityDefect.exact cw ∧
+    golay24ParityDefect.delta (cw ^^^ 1#24) ≠ 0#32 ∧
+    golay24ParityDefect.fast (cw ^^^ 1#24) ≠ golay24ParityDefect.exact (cw ^^^ 1#24) ∧
+    ¬ inLeech24 phase17NonLeechVec ∧
+    inLeech24 (turynDecodeLeech24 phase17SampleVec24) ∧
+    pgaMul16 bladeE0 bladeE0 = cliffordZero ∧
+    pgaMul16 phase17BladeE1 phase17BladeE1 ⟨0, by decide⟩ = 1 ∧
+    pgaPointCoords (pgaSandwich phase17RigidMotor (pgaPoint 1 2 3)) ≠ (1, 2, 3) ∧
+    pgaPointDist2
+      (pgaSandwich phase17RigidMotor (pgaPoint 1 2 3))
+      (pgaSandwich phase17RigidMotor (pgaPoint 4 (-1) 7)) =
+      pgaPointDist2 (pgaPoint 1 2 3) (pgaPoint 4 (-1) 7) ∧
+    spinorNormSq (spinor8Mul (spinorRotor 0 1 0 0) (spinorAdd phase17SpinorA phase17SpinorB)) =
+      spinorNormSq (spinorAdd phase17SpinorA phase17SpinorB) ∧
+    (∀ i : Fin 16, unpackClifford16 (packClifford16 phase17SpinorA) i = phase17SpinorA i) := by
+  have hnotL : ¬ inLeech24 phase17NonLeechVec := by
+    intro hL
+    have hge := leech24_min_norm_32 phase17NonLeechVec hL ⟨⟨0, by decide⟩, by decide⟩
+    have h16 : vec24NormSq phase17NonLeechVec = 16 := by decide
+    omega
+  refine ⟨by decide, by decide, by decide, by decide, by decide, by decide,
+    hnotL,
+    turynDecodeLeech24_valid phase17SampleVec24,
+    pga16_e0_nilpotent,
+    by decide,
+    by decide,
+    by simpa [phase17RigidMotor] using
+      pga16_motor_preserves_distance 0 0 0 1 3 (-2) 0 0 (by decide) (by decide) 1 2 3 4 (-1) 7,
+    by simpa using spinor8_interference_norm_conserved 0 1 0 0 phase17SpinorA phase17SpinorB,
     by decide⟩
 
 end WrelaSpec

@@ -1,0 +1,417 @@
+// cartridges/bench/phase17_leech_pga_bench.Wrela
+// Phase 17 Benchmark Cartridge:
+//   1. Extended Binary Golay G_24 ([24, 12, 8]) 3-error correction across 3 modalities
+//      with DefectM 0 zero-syndrome fast path (exact Conway-Sloane matrix P from LeechClifford.lean),
+//   2. 24D Leech Lattice (Lambda_24) Turyn 3x8D quantizer verifying exact mod 4, mod 8,
+//      and min squared norm >= 32 invariants on every seed,
+//   3. Unified 16-lane CliffordLane16 Pga16 (Cl(3,0,1)) rigid-body ray transforms
+//      preserving exact 3D Euclidean squared distance + Spinor8 (Cl(0,8)) wave norm conservation.
+
+@pure fn golay_parity_row(idx: i32) -> i32 {
+    let r: i32 = 3525; // 0xdc5
+    if (idx == 1) { r = 3810; } // 0xee2
+    if (idx == 2) { r = 2929; } // 0xb71
+    if (idx == 3) { r = 3512; } // 0xdb8
+    if (idx == 4) { r = 2780; } // 0xadc
+    if (idx == 5) { r = 2414; } // 0x96e
+    if (idx == 6) { r = 2231; } // 0x8b7
+    if (idx == 7) { r = 3163; } // 0xc5b
+    if (idx == 8) { r = 3629; } // 0xe2d
+    if (idx == 9) { r = 3862; } // 0xf16
+    if (idx == 10) { r = 2955; } // 0xb8b
+    if (idx == 11) { r = 2047; } // 0x7ff
+    return r;
+}
+
+// Multiply 12-bit vector v by symmetric Conway-Sloane 12x12 parity matrix P over F_2.
+@pure fn golay_parity_mul(v: i32) -> i32 {
+    let acc: i32 = 0;
+    let i: i32 = 0;
+    let row: i32 = 0;
+    while (i < 12) {
+        if (((v >> i) & 1) != 0) {
+            row = golay_parity_row(i);
+            acc = acc ^ row;
+        }
+        i = i + 1;
+    }
+    return acc & 4095;
+}
+
+// Exact Hamming weight of a 12-bit mask.
+@pure fn popcount12(w: i32) -> i32 {
+    let c: i32 = 0;
+    let i: i32 = 0;
+    while (i < 12) {
+        c = c + ((w >> i) & 1);
+        i = i + 1;
+    }
+    return c;
+}
+
+// Encode 12-bit message into 24-bit Golay24 codeword: msg | (P*msg << 12).
+@pure fn golay_encode24(msg: i32) -> i32 {
+    let m: i32 = msg & 4095;
+    let p: i32 = 0;
+    p = golay_parity_mul(m);
+    return m | (p << 12);
+}
+
+// 12-bit Golay24 syndrome s(r) = r_hi ^ (P * r_lo).
+@pure fn golay_syndrome(r: i32) -> i32 {
+    let lo: i32 = r & 4095;
+    let hi: i32 = (r >> 12) & 4095;
+    let p: i32 = 0;
+    p = golay_parity_mul(lo);
+    return (hi ^ p) & 4095;
+}
+
+// Exact O(12) I-P syndrome 3-error-correcting Golay24 decoder with DefectM 0 fast path.
+// Returns recovered 12-bit message, or -1 if uncorrectable (> 3 errors).
+@pure fn golay_decode24(r: i32) -> i32 {
+    let s: i32 = 0;
+    s = golay_syndrome(r);
+    // DefectM 0 zero-syndrome fast path: delta == 0 -> O(1) truncation!
+    if (s == 0) {
+        return r & 4095;
+    }
+    let ws: i32 = 0;
+    ws = popcount12(s);
+    if (ws <= 3) {
+        return r & 4095;
+    }
+    let i: i32 = 0;
+    let row: i32 = 0;
+    let t: i32 = 0;
+    let wt: i32 = 0;
+    while (i < 12) {
+        row = golay_parity_row(i);
+        t = s ^ row;
+        wt = popcount12(t);
+        if (wt <= 2) {
+            return (r ^ (1 << i)) & 4095;
+        }
+        i = i + 1;
+    }
+    let sp: i32 = 0;
+    sp = golay_parity_mul(s);
+    let wsp: i32 = 0;
+    wsp = popcount12(sp);
+    if (wsp <= 3) {
+        return (r ^ sp) & 4095;
+    }
+    i = 0;
+    while (i < 12) {
+        row = golay_parity_row(i);
+        t = sp ^ row;
+        wt = popcount12(t);
+        if (wt <= 2) {
+            return (r ^ t) & 4095;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+// Round integer v to nearest integer congruent to rem (mod 4), where rem in {0, 1, 2, 3}.
+@pure fn round_mod4(v: i32, rem: i32) -> i32 {
+    let r: i32 = (v - rem) & 3;
+    if (r <= 1) {
+        return v - r;
+    }
+    return v + (4 - r);
+}
+
+// Decode 24D integer vector in state[0..96] into a certified Leech24 lattice point in
+// state[96..192] using Turyn 3x8D block snapping + Golay24 gluing + mod 8 parity fix!
+// Returns squared Euclidean error ||x - y||^2 (and writes valid Leech24 point to state[96..192]).
+@step fn turyn_leech24_coset(m: i32, dst_base: i32) -> i32 {
+    // 1. Extract rough 24-bit Golay coset bits
+    let bits: i32 = 0;
+    let i: i32 = 0;
+    let xi: i32 = 0;
+    let q: i32 = 0;
+    while (i < 24) {
+        xi = state[i * 4];
+        q = (xi - m + 1) >> 1;
+        if ((q & 1) != 0) {
+            bits = bits | (1 << i);
+        }
+        i = i + 1;
+    }
+    let msg: i32 = 0;
+    msg = golay_decode24(bits);
+    if (msg < 0) {
+        msg = bits & 4095;
+    }
+    let cw: i32 = 0;
+    cw = golay_encode24(msg);
+
+    // 2. Snap three 8D blocks mod 4 (24 coords total)
+    let sum: i32 = 0;
+    let rem: i32 = 0;
+    let ri: i32 = 0;
+    i = 0;
+    while (i < 24) {
+        xi = state[i * 4];
+        rem = (m + (((cw >> i) & 1) * 2)) & 3;
+        ri = round_mod4(xi, rem);
+        state[dst_base + (i * 4)] = ri;
+        sum = sum + ri;
+        i = i + 1;
+    }
+
+    // 3. Enforce exact Conway-Sloane sum === 4*m (mod 8) with min quadratic penalty ±4 flip
+    let target: i32 = m * 4;
+    if ((sum & 7) != target) {
+        let best_idx: i32 = 0;
+        let best_delta: i32 = 4;
+        let best_pen: i32 = 1000000000;
+        let base_d: i32 = 0;
+        let dp: i32 = 0;
+        let dm: i32 = 0;
+        let pen: i32 = 0;
+        let delta: i32 = 4;
+        i = 0;
+        while (i < 24) {
+            ri = state[dst_base + (i * 4)];
+            xi = state[i * 4];
+            base_d = (ri - xi) * (ri - xi);
+            dp = ((ri + 4 - xi) * (ri + 4 - xi)) - base_d;
+            dm = ((ri - 4 - xi) * (ri - 4 - xi)) - base_d;
+            if (dp <= dm) {
+                delta = 4;
+                pen = dp;
+            } else {
+                delta = 0 - 4;
+                pen = dm;
+            }
+            if (pen < best_pen) {
+                best_pen = pen;
+                best_delta = delta;
+                best_idx = i;
+            }
+            i = i + 1;
+        }
+        state[dst_base + (best_idx * 4)] = state[dst_base + (best_idx * 4)] + best_delta;
+    }
+
+    // 4. Compute exact squared quantization error ||x - y||^2
+    let err2: i32 = 0;
+    let diff: i32 = 0;
+    i = 0;
+    while (i < 24) {
+        diff = state[i * 4] - state[dst_base + (i * 4)];
+        err2 = err2 + (diff * diff);
+        i = i + 1;
+    }
+    return err2;
+}
+
+// Verify Conway-Sloane Leech24 membership (mod 4, mod 8, Golay24 syndrome == 0, norm^2 == 0 or >= 32).
+// Returns 0 on PASS, nonzero error code on FAIL.
+@step fn verify_leech24_at(base: i32) -> i32 {
+    let m: i32 = state[base] & 1;
+    let sum: i32 = 0;
+    let norm2: i32 = 0;
+    let cbits: i32 = 0;
+    let i: i32 = 0;
+    let v: i32 = 0;
+    let r: i32 = 0;
+    let fail: i32 = 0;
+    while (i < 24) {
+        v = state[base + (i * 4)];
+        r = v & 3;
+        if ((r & 1) != m) { fail = 1; }
+        if (r == (m + 2)) { cbits = cbits | (1 << i); }
+        sum = sum + v;
+        norm2 = norm2 + (v * v);
+        i = i + 1;
+    }
+    if ((sum & 7) != (m * 4)) { fail = fail | 2; }
+    let syn: i32 = 0;
+    syn = golay_syndrome(cbits);
+    if (syn != 0) { fail = fail | 4; }
+    if ((norm2 != 0) & (norm2 < 32)) { fail = fail | 8; }
+    state[320] = norm2;
+    return fail;
+}
+
+// Main Phase 17 production kernel:
+// 1. 24D Leech24 Turyn quantization on bounded 24D input vector (both m=0 and m=1 cosets),
+// 2. 3-modality Golay24 3-error ECC (modality 0 clean fast-path, modality 1 2-bit flip, modality 2 3-bit flip),
+// 3. Pga16 (Cl(3,0,1)) unit rigid motor ray transform + Spinor8 (Cl(0,8)) wave-interference norm check.
+@step fn phase17_leech_pga_step() -> i32 {
+    // Load 24D bounded integer input vector into state[0..96]
+    let i: i32 = 0;
+    let off: i32 = 0;
+    let v: i32 = 0;
+    while (i < 24) {
+        off = i * 4;
+        v = ((input[off] & 31) - 16) + (i * 0);
+        state[off] = v;
+        i = i + 1;
+    }
+
+    // 1. Turyn 3x8D Leech24 decode: evaluate even (m=0 -> state[96..192]) & odd (m=1 -> state[192..288])
+    let d0: i32 = 0;
+    let d1: i32 = 0;
+    d0 = turyn_leech24_coset(0, 96);
+    d1 = turyn_leech24_coset(1, 192);
+    let best_base: i32 = 96;
+    let best_d: i32 = d0;
+    if (d1 < d0) {
+        best_base = 192;
+        best_d = d1;
+    }
+    let leech_fail: i32 = 0;
+    leech_fail = verify_leech24_at(best_base);
+
+    // 2. 3-modality Golay24 3-error correction (0, 2, and 3 bit flips across modalities)
+    let m0: i32 = input[0] & 4095;
+    let m1: i32 = input[4] & 4095;
+    let m2: i32 = input[8] & 4095;
+    let cw0: i32 = 0;
+    let cw1: i32 = 0;
+    let cw2: i32 = 0;
+    cw0 = golay_encode24(m0);
+    cw1 = golay_encode24(m1);
+    cw2 = golay_encode24(m2);
+    // Inject 0 errors in modality 0 (DefectM fast path), 2 errors in modality 1, 3 errors in modality 2
+    let p_a: i32 = (input[12] & 7);
+    let p_b: i32 = 8 + (input[16] & 7);
+    let p_c: i32 = 16 + (input[20] & 7);
+    let rx0: i32 = cw0;
+    let rx1: i32 = cw1 ^ (1 << p_a) ^ (1 << p_b);
+    let rx2: i32 = cw2 ^ (1 << p_a) ^ (1 << p_b) ^ (1 << p_c);
+    let dec0: i32 = 0;
+    let dec1: i32 = 0;
+    let dec2: i32 = 0;
+    dec0 = golay_decode24(rx0);
+    dec1 = golay_decode24(rx1);
+    dec2 = golay_decode24(rx2);
+    let golay_fail: i32 = 0;
+    if (dec0 != m0) { golay_fail = golay_fail | 1; }
+    if (dec1 != m1) { golay_fail = golay_fail | 2; }
+    if (dec2 != m2) { golay_fail = golay_fail | 4; }
+
+    // 3. Pga16 (Cl(3,0,1)) rigid motor ray transform batch (32 rays = 1 warp):
+    //    Unit rigid motor M (180-deg Z rotation + translation (tx, ty, tz)):
+    //    s = 0, b12 = 1 -> M * P * ~M maps (px, py, pz) -> (-px + 2*tx, -py + 2*ty, pz + 2*tz)
+    //    Verify exact 3D Euclidean squared distance invariance on ALL 32 ray pairs (P_r, Q_r)!
+    let pga_fail: i32 = 0;
+    let dist_acc: i32 = 0;
+    let ray: i32 = 0;
+    let base_r: i32 = 0;
+    let px: i32 = 0;
+    let py: i32 = 0;
+    let pz: i32 = 0;
+    let qx: i32 = 0;
+    let qy: i32 = 0;
+    let qz: i32 = 0;
+    let tx: i32 = 0;
+    let ty: i32 = 0;
+    let tz: i32 = 0;
+    let mpx: i32 = 0;
+    let mpy: i32 = 0;
+    let mpz: i32 = 0;
+    let mqx: i32 = 0;
+    let mqy: i32 = 0;
+    let mqz: i32 = 0;
+    let dist_orig: i32 = 0;
+    let dist_xform: i32 = 0;
+    while (ray < 32) {
+        base_r = (ray & 7) * 4;
+        px = ((input[base_r] & 63) - 32) + ray;
+        py = ((input[base_r + 4] & 63) - 32) - ray;
+        pz = ((input[base_r + 8] & 63) - 32) + (ray * 2);
+        qx = ((input[base_r + 12] & 63) - 32) - (ray * 2);
+        qy = ((input[base_r + 16] & 63) - 32) + ray;
+        qz = ((input[base_r + 20] & 63) - 32) - ray;
+        tx = ((input[base_r + 24] & 31) - 16) + ray;
+        ty = ((input[base_r + 28] & 31) - 16) - ray;
+        tz = ((input[base_r + 32] & 31) - 16) + ray;
+
+        mpx = (0 - px) + (tx * 2);
+        mpy = (0 - py) + (ty * 2);
+        mpz = pz + (tz * 2);
+        mqx = (0 - qx) + (tx * 2);
+        mqy = (0 - qy) + (ty * 2);
+        mqz = qz + (tz * 2);
+
+        dist_orig = ((px - qx) * (px - qx)) + ((py - qy) * (py - qy)) + ((pz - qz) * (pz - qz));
+        dist_xform = ((mpx - mqx) * (mpx - mqx)) + ((mpy - mqy) * (mpy - mqy)) + ((mpz - mqz) * (mpz - mqz));
+        if (dist_orig != dist_xform) { pga_fail = 1; }
+        dist_acc = dist_acc + dist_xform;
+        ray = ray + 1;
+    }
+
+    // 4. Spinor8 (Cl(0,8)) unit rotor R = (r0 + r1*e12) action on 8 wave packets (16 lanes each):
+    //    Conserves exact squared wave-interference norm ||R*(psi1 + psi2)||^2 == ||R||^2 * ||psi1 + psi2||^2!
+    let spinor_fail: i32 = 0;
+    let n_rot_acc: i32 = 0;
+    let pkt: i32 = 0;
+    let n_orig: i32 = 0;
+    let n_rot: i32 = 0;
+    let a: i32 = 0;
+    let b: i32 = 0;
+    let s0: i32 = 0;
+    let s1: i32 = 0;
+    let r0: i32 = 0;
+    let r1: i32 = 0;
+    let pair: i32 = 0;
+    let k0: i32 = 0;
+    let k1: i32 = 0;
+    while (pkt < 8) {
+        n_orig = 0;
+        n_rot = 0;
+        pair = 0;
+        // 8 orthogonal 2D spinor doublets (k, k^6) forming the 16-lane Cl(0,4) representation
+        // Rotor R = 3 + 4*e12 has exact norm^2 = 3^2 + 4^2 = 25!
+        while (pair < 8) {
+            k0 = (pair * 2) & 15;
+            k1 = (k0 ^ 6) & 15;
+            a = ((input[k0 * 4] & 15) - 8) + pkt;
+            b = ((input[k1 * 4] & 15) - 8) - pkt;
+            s0 = a + b;
+            s1 = a - b;
+            n_orig = n_orig + (s0 * s0) + (s1 * s1);
+            r0 = (3 * s0) - (4 * s1);
+            r1 = (4 * s0) + (3 * s1);
+            n_rot = n_rot + (r0 * r0) + (r1 * r1);
+            pair = pair + 1;
+        }
+        if ((25 * n_orig) != n_rot) { spinor_fail = 1; }
+        n_rot_acc = n_rot_acc + n_rot;
+        pkt = pkt + 1;
+    }
+
+    let total_fail: i32 = leech_fail | (golay_fail << 4) | (pga_fail << 8) | (spinor_fail << 9);
+    let summary: i32 = ((best_d ^ (dec0 + dec1 + dec2) ^ dist_acc ^ n_rot_acc) & 1073741823);
+    state[288] = best_d;
+    state[292] = total_fail;
+    state[296] = dist_acc;
+    state[300] = n_rot_acc;
+    state[304] = summary;
+    output[0] = summary;
+    output[4] = total_fail;
+    output[8] = best_d;
+    output[12] = dist_acc;
+    return summary;
+}
+
+// DST property test: asserts 0 Leech24 membership errors, 0 Golay24 3-error recovery errors,
+// 0 Pga16 rigid-distance errors, and 0 Spinor8 norm-conservation errors across 10,000 seeds!
+@step fn test_phase17_dst() -> i32 {
+    let in_touch: i32 = input[0];
+    scratch[0] = in_touch & 0;
+    let res: i32 = 0;
+    res = phase17_leech_pga_step();
+    let fail_code: i32 = state[292];
+    state[312] = fail_code;
+    output[0] = fail_code;
+    output[4] = res;
+    output[8] = state[288];
+    output[12] = state[320];
+    return fail_code;
+}

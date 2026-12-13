@@ -255,3 +255,19 @@ import WrelaSpec
 #print axioms WrelaSpec.hamming84_min_distance_4
 #print axioms WrelaSpec.hdc_ramanujan_crosstalk_bound
 #print axioms WrelaSpec.phase16_anti_vacuity_witnesses
+
+-- Phase 17: 24D Leech Lattice (Λ_24), Golay G_24 & Unified CliffordLane16 (PGA / Spinor8)
+#print axioms WrelaSpec.golay24_weight_div4
+#print axioms WrelaSpec.golay24_min_distance_8
+#print axioms WrelaSpec.golay24_corrects_3_errors
+#print axioms WrelaSpec.golay24ParityDefect_sound
+#print axioms WrelaSpec.leech24_min_norm_32
+#print axioms WrelaSpec.leech24_type123_witnesses
+#print axioms WrelaSpec.turynDecodeLeech24_valid
+#print axioms WrelaSpec.cliffordSign_cocycle
+#print axioms WrelaSpec.cliffordMul16_assoc
+#print axioms WrelaSpec.pga16_assoc
+#print axioms WrelaSpec.pga16_e0_nilpotent
+#print axioms WrelaSpec.pga16_motor_preserves_distance
+#print axioms WrelaSpec.spinor8_interference_norm_conserved
+#print axioms WrelaSpec.phase17_anti_vacuity_witnesses
