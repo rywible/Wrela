@@ -92,14 +92,14 @@
 }
 
 @step fn test_phase14_speculative_dst() -> i32 {
-    // Run one step of the speculative RNS + i8x16 kernel and verify zero-drift
-    // RNS reconstruction invariant `q * d + r == x` (Euclidean identity) on
-    // both typical `[0, 32767]` and adversarial `INT_MIN` / `INT_MAX` / `-1` / `32768` inputs!
+    // Capture `state[0]` BEFORE stepping so our Euclidean division invariant checks
+    // validate the exact same `x` processed by `spec_rns_step`!
+    let orig_s0: i32 = state[0];
     let res: i32 = 0;
     res = spec_rns_step();
 
     let mode: i32 = input[60];
-    let x: i32 = (state[0] ^ input[0]) & 32767;
+    let x: i32 = (orig_s0 ^ input[0]) & 32767;
     if ((mode & 255) == 255) {
         x = input[0];
     }
