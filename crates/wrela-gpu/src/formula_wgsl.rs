@@ -364,13 +364,14 @@ fn main(
     let tid: u32 = lid.x;
     let base: u32 = batch_id * {n}u;
 
-    // 1. Load input vector & terms into workgroup SRAM (single coalesced pass)
+    // 1. Load input vector & all k <= 64 terms into workgroup SRAM via strided loop
+    //    (covers n < num_terms <= 64 cleanly when n = 16 or 32)
     wg_a[tid] = x_in[base + tid];
-    if (tid < params.num_terms) {{
-        let t: WhtTerm = terms[tid];
-        wg_u[tid] = t.u;
-        wg_v[tid] = t.v;
-        wg_c[tid] = t.coeff;
+    for (var m: u32 = tid; m < params.num_terms; m = m + {n}u) {{
+        let t: WhtTerm = terms[m];
+        wg_u[m] = t.u;
+        wg_v[m] = t.v;
+        wg_c[m] = t.coeff;
     }}
     workgroupBarrier();
 
@@ -654,8 +655,36 @@ pub fn gpu_eval_wht_dual(
     defect_mask: u32,
     repeats: u32,
 ) -> Result<(Vec<i32>, u64), GpuError> {
-    if x_batch.len() != (batch_size as usize) * (n as usize) {
+    if batch_size == 0 {
+        return Err(GpuError::InvalidLayout("batch_size must be > 0".into()));
+    }
+    let expected_x = (batch_size as usize)
+        .checked_mul(n as usize)
+        .ok_or_else(|| GpuError::InvalidLayout("batch_size * n overflow".into()))?;
+    if x_batch.len() != expected_x {
         return Err(GpuError::InvalidLayout("x_batch length mismatch".into()));
+    }
+    if terms.len() > 64 {
+        return Err(GpuError::InvalidLayout(format!(
+            "WHT term count {} exceeds workgroup capacity 64",
+            terms.len()
+        )));
+    }
+    for (idx, t) in terms.iter().enumerate() {
+        if t.u >= n || t.v >= n {
+            return Err(GpuError::InvalidLayout(format!(
+                "WHT term[{idx}] coordinate ({}, {}) out of bounds for n={n}",
+                t.u, t.v
+            )));
+        }
+    }
+    for (idx, r) in residuals.iter().enumerate() {
+        if r.row >= n || r.col >= n {
+            return Err(GpuError::InvalidLayout(format!(
+                "sparse residual[{idx}] coordinate ({}, {}) out of bounds for n={n}",
+                r.row, r.col
+            )));
+        }
     }
     let wgsl = emit_wht_dual_wgsl(n)?;
     let module = ctx
@@ -776,8 +805,26 @@ pub fn gpu_eval_tt_factored(
     batch_size: u32,
     repeats: u32,
 ) -> Result<(Vec<i32>, u64), GpuError> {
+    if batch_size == 0 {
+        return Err(GpuError::InvalidLayout("batch_size must be > 0".into()));
+    }
     if rank1 == 0 || rank2 == 0 || rank1 > 8 || rank2 > 8 {
         return Err(GpuError::InvalidLayout("TT ranks must be in 1..=8".into()));
+    }
+    let expected_x = (batch_size as usize)
+        .checked_mul(n as usize)
+        .ok_or_else(|| GpuError::InvalidLayout("batch_size * n overflow".into()))?;
+    if x_batch.len() != expected_x {
+        return Err(GpuError::InvalidLayout("TT x_batch length mismatch".into()));
+    }
+    if u_core.len() != (n as usize) * (rank1 as usize) {
+        return Err(GpuError::InvalidLayout("TT u_core length mismatch".into()));
+    }
+    if g_core.len() != (rank1 as usize) * (rank2 as usize) {
+        return Err(GpuError::InvalidLayout("TT g_core length mismatch".into()));
+    }
+    if v_core.len() != (rank2 as usize) * (n as usize) {
+        return Err(GpuError::InvalidLayout("TT v_core length mismatch".into()));
     }
     let wgsl = emit_tt_factored_wgsl(n)?;
     let module = ctx
@@ -891,6 +938,18 @@ pub fn gpu_eval_dense_matmul(
     batch_size: u32,
     repeats: u32,
 ) -> Result<(Vec<i32>, u64), GpuError> {
+    if batch_size == 0 {
+        return Err(GpuError::InvalidLayout("batch_size must be > 0".into()));
+    }
+    let expected_x = (batch_size as usize)
+        .checked_mul(n as usize)
+        .ok_or_else(|| GpuError::InvalidLayout("batch_size * n overflow".into()))?;
+    if x_batch.len() != expected_x {
+        return Err(GpuError::InvalidLayout("dense x_batch length mismatch".into()));
+    }
+    if w_mat.len() != (n as usize) * (n as usize) {
+        return Err(GpuError::InvalidLayout("dense w_mat length mismatch".into()));
+    }
     let wgsl = emit_dense_matmul_wgsl(n)?;
     let module = ctx
         .device
@@ -1092,5 +1151,67 @@ mod tests {
             tt_dense_us,
             tt_dense_us as f64 / tt_us.max(1) as f64,
         );
+    }
+
+    #[test]
+    fn metal_gpu_wht_small_n_strided_terms_and_bounds_rejection() {
+        let ctx = GpuContext::acquire().expect("WebGPU Metal adapter required");
+        // Verify n = 16 with 24 terms (n < num_terms <= 64) loads ALL terms via strided loop!
+        let n: u32 = 16;
+        let batch_size: u32 = 8;
+        let x_batch: Vec<i32> = (0..(batch_size * n) as usize)
+            .map(|k| ((k as i32 * 5) % 13) - 6)
+            .collect();
+        let terms: Vec<GpuWhtTerm> = (0..24u32)
+            .map(|m| GpuWhtTerm {
+                u: (m * 3) % n,
+                v: (m * 5 + 1) % n,
+                coeff: if m % 2 == 0 { 3 } else { -2 },
+                _pad: 0,
+            })
+            .collect();
+        let mut w_dense = vec![0i32; (n * n) as usize];
+        for i in 0..n {
+            for j in 0..n {
+                let mut acc = 0i32;
+                for t in &terms {
+                    let p = ((t.u & i).count_ones() ^ (t.v & j).count_ones()) & 1;
+                    acc += if p == 1 { -t.coeff } else { t.coeff };
+                }
+                w_dense[(i * n + j) as usize] = acc;
+            }
+        }
+        let (y_wht, _) = gpu_eval_wht_dual(&ctx, n, &x_batch, batch_size, &terms, &[], 0, 1).unwrap();
+        let (y_dense, _) = gpu_eval_dense_matmul(&ctx, n, &w_dense, &x_batch, batch_size, 1).unwrap();
+        assert_eq!(y_wht, y_dense, "strided term loader for n=16, k=24 MUST match dense bit-for-bit!");
+
+        // Negative bounds checks: >64 terms, OOB (u,v), OOB residual, batch_size=0, bad buffer lens
+        let too_many_terms = vec![GpuWhtTerm { u: 0, v: 0, coeff: 1, _pad: 0 }; 65];
+        assert!(matches!(
+            gpu_eval_wht_dual(&ctx, n, &x_batch, batch_size, &too_many_terms, &[], 0, 1),
+            Err(GpuError::InvalidLayout(_))
+        ));
+        let oob_term = [GpuWhtTerm { u: n, v: 0, coeff: 1, _pad: 0 }];
+        assert!(matches!(
+            gpu_eval_wht_dual(&ctx, n, &x_batch, batch_size, &oob_term, &[], 0, 1),
+            Err(GpuError::InvalidLayout(_))
+        ));
+        let oob_res = [GpuSparseEntry { row: 0, col: n, val: 1, _pad: 0 }];
+        assert!(matches!(
+            gpu_eval_wht_dual(&ctx, n, &x_batch, batch_size, &terms[..1], &oob_res, 1, 1),
+            Err(GpuError::InvalidLayout(_))
+        ));
+        assert!(matches!(
+            gpu_eval_wht_dual(&ctx, n, &[], 0, &terms[..1], &[], 0, 1),
+            Err(GpuError::InvalidLayout(_))
+        ));
+        assert!(matches!(
+            gpu_eval_tt_factored(&ctx, n, 2, 2, &[0; 10], &[0; 4], &[0; 32], &x_batch, batch_size, 1),
+            Err(GpuError::InvalidLayout(_))
+        ));
+        assert!(matches!(
+            gpu_eval_dense_matmul(&ctx, n, &[0; 10], &x_batch, batch_size, 1),
+            Err(GpuError::InvalidLayout(_))
+        ));
     }
 }
