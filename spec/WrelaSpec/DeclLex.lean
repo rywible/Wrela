@@ -1049,7 +1049,7 @@ theorem declLex_joinBytes (ts : List DeclToken) (seed : Nat)
   exact declLexListF_joinBytes ts seed hv
 
 /-- Phase 22 token-pair adjacency safety theorem: EVERY valid pair `(t1, t2)` of
-    declarative tokens (across all 39 token constructors, all identifiers, strings,
+    declarative tokens (across all 41 `DeclToken` constructors, all identifiers, strings,
     numeral bases, and hostile separator modes) lexes back to exactly `[t1, t2]`. -/
 theorem declTokenPair_safe (t1 t2 : DeclToken) (seed : Nat)
     (h1 : validDeclToken t1 = true) (h2 : validDeclToken t2 = true) :
@@ -1060,5 +1060,92 @@ theorem declTokenPair_safe (t1 t2 : DeclToken) (seed : Nat)
     intro t ht; simp only [List.mem_cons, List.not_mem_nil, or_false] at ht
     rcases ht with rfl | rfl <;> assumption)
   simpa [declJoinBytes, List.append_assoc] using h
+
+private theorem declVariantBytes_ascii (t : DeclToken) (s : Nat) (hv : validDeclToken t = true) :
+    ∀ b ∈ declVariantBytes t s, b.toNat < 128 := by
+  cases t with
+  | ident str =>
+      simp only [validDeclToken, validDeclIdent, Bool.and_eq_true, List.all_eq_true] at hv
+      intro b hb
+      simp only [declVariantBytes, declTokenBytes, List.mem_map] at hb
+      obtain ⟨c, hc, rfl⟩ := hb
+      have hlt : c.toNat < 128 := of_decide_eq_true (hv.1.2 c hc)
+      have htn : (UInt8.ofNat c.toNat).toNat = c.toNat % 256 := UInt8.toNat_ofNat
+      omega
+  | str body =>
+      simp only [validDeclToken, validDeclStr, List.all_eq_true, Bool.and_eq_true] at hv
+      intro b hb
+      simp only [declVariantBytes, declTokenBytes, List.mem_append, List.mem_cons, List.mem_map,
+        List.not_mem_nil, or_false] at hb
+      rcases hb with (rfl | ⟨c, hc, rfl⟩) | rfl
+      · decide
+      · have hlt : c.toNat < 128 := of_decide_eq_true (hv c hc).1
+        have htn : (UInt8.ofNat c.toNat).toNat = c.toNat % 256 := UInt8.toNat_ofNat
+        omega
+      · decide
+  | num n =>
+      unfold declVariantBytes
+      cases h0 : (s % 3 == 0)
+      · cases h1 : (s % 3 == 1)
+        · simp only [Bool.false_eq_true, ite_false, binBytes, List.mem_cons, List.mem_map]
+          have hdigs := genDigits_lt 2 n (by omega)
+          intro b hb
+          rcases hb with rfl | rfl | ⟨d, hd, rfl⟩
+          · decide
+          · decide
+          · have hlt := hdigs d hd
+            have htn : (UInt8.ofNat (48 + d)).toNat = (48 + d) % 256 := UInt8.toNat_ofNat
+            omega
+        · simp only [Bool.false_eq_true, ite_false, ite_true, hexBytes, List.mem_cons, List.mem_map]
+          have hdigs := genDigits_lt 16 n (by omega)
+          intro b hb
+          rcases hb with rfl | rfl | ⟨d, hd, rfl⟩
+          · decide
+          · decide
+          · have hlt := hdigs d hd
+            split
+            · have htn : (UInt8.ofNat (48 + d)).toNat = (48 + d) % 256 := UInt8.toNat_ofNat
+              omega
+            · have htn : (UInt8.ofNat (87 + d)).toNat = (87 + d) % 256 := UInt8.toNat_ofNat
+              omega
+      · simp only [ite_true, declTokenBytes, List.mem_map]
+        have hdigs := genDigits_lt 10 n (by omega)
+        intro b hb
+        obtain ⟨d, hd, rfl⟩ := hb
+        have hlt := hdigs d hd
+        have htn : (UInt8.ofNat (48 + d)).toNat = (48 + d) % 256 := UInt8.toNat_ofNat
+        omega
+  | _ =>
+      intro b hb
+      simp only [declVariantBytes, declTokenBytes, List.mem_cons, List.not_mem_nil, or_false] at hb
+      rcases hb with rfl | rfl <;> decide
+
+private theorem declSepBytes_ascii (t1 t2 : DeclToken) (s1 s2 seed : Nat) :
+    ∀ b ∈ declSepBytes t1 t2 s1 s2 seed, b.toNat < 128 := by
+  intro b hb
+  unfold declSepBytes at hb
+  simp only [List.mem_append] at hb
+  rcases hb with (h1 | h2) | h3
+  · split at h1 <;> simp at h1; subst h1; decide
+  · split at h2
+    · split at h2 <;> (simp only [List.mem_cons, List.not_mem_nil, or_false] at h2; rcases h2 with rfl | rfl | rfl | rfl | rfl <;> decide)
+    · cases h2
+  · split at h3
+    · split at h3 <;> (simp only [List.mem_cons, List.not_mem_nil, or_false] at h3; rcases h3 with rfl | rfl <;> decide)
+    · cases h3
+
+/-- Every byte emitted by `declJoinBytes` for valid declarative tokens is strictly ASCII (`< 128`). -/
+theorem declJoinBytes_ascii :
+    ∀ (ts : List DeclToken) (seed : Nat),
+      (∀ t ∈ ts, validDeclToken t = true) →
+      ∀ b ∈ declJoinBytes ts seed, b.toNat < 128
+  | [], _, _, _, hb => by cases hb
+  | [t], seed, hv, b, hb => declVariantBytes_ascii t seed (hv t (by simp)) b hb
+  | t1 :: t2 :: rest, seed, hv, b, hb => by
+      simp only [declJoinBytes, List.mem_append] at hb
+      rcases hb with (h1 | h2) | h3
+      · exact declVariantBytes_ascii t1 seed (hv t1 (by simp)) b h1
+      · exact declSepBytes_ascii t1 t2 seed (seed + 1) seed b h2
+      · exact declJoinBytes_ascii (t2 :: rest) (seed + 1) (fun x hx => hv x (by simp [hx])) b h3
 
 end WrelaSpec

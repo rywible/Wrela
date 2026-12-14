@@ -38,6 +38,7 @@ def declExprWF : DeclExpr → Prop
   | .boolLit _ => True
   | .strLit s => validDeclStr s = true
   | .var s => validUserIdent s = true
+  | .vec3Lit x y z => declExprWF x ∧ declExprWF y ∧ declExprWF z
   | .binop _ a b => declExprWF a ∧ declExprWF b
   | .unop _ a => declExprWF a
   | .call fn args => validUserIdent fn = true ∧ declExprListWF args
@@ -91,8 +92,8 @@ def plasticityRuleWF : PlasticityRule → Prop
   | .hebbian _ clk => validUserIdent clk = true
   | .homeostasis _ clk => validUserIdent clk = true
   | .neurogenesis trig _ clk => validUserIdent trig = true ∧ validUserIdent clk = true
-  | .bundleHv tgt clk => validUserIdent tgt = true ∧ validUserIdent clk = true
-  | .consolidate tgt clk => validUserIdent tgt = true ∧ validUserIdent clk = true
+  | .bundleHv tgt clk => validPlasticityTarget tgt = true ∧ validUserIdent clk = true
+  | .consolidate tgt clk => validPlasticityTarget tgt = true ∧ validUserIdent clk = true
 def cortexEntryWF : CortexEntry → Prop
   | .hotState _ => True
   | .weights k _ clk => validUserIdent k = true ∧ validUserIdent clk = true
@@ -216,6 +217,9 @@ def renderExprToks : DeclExpr → Nat → List DeclToken
   | .boolLit false, seed => wrapHostileParens seed [.ident "false"]
   | .strLit s, seed => wrapHostileParens seed [.str s]
   | .var x, seed => wrapHostileParens seed [.ident x]
+  | .vec3Lit x y z, seed =>
+      wrapHostileParens seed ([.ident "vec3", .lparen] ++ renderExprToks x (seed + 1) ++
+        [.comma] ++ renderExprToks y (seed + 2) ++ [.comma] ++ renderExprToks z (seed + 3) ++ [.rparen])
   | .binop op a b, seed =>
       wrapHostileParens seed (renderExprToks a (seed + 1) ++ [renderBinOpTok op] ++ renderExprToks b (seed + 2))
   | .unop op a, seed =>
@@ -472,6 +476,17 @@ private theorem validDeclIdent_of_user {s : String} (h : validUserIdent s = true
     validDeclIdent s = true := by
   simp only [validUserIdent, Bool.and_eq_true] at h
   exact h.1
+private theorem validDeclIdent_of_plasticityTarget {s : String} (h : validPlasticityTarget s = true) :
+    validDeclIdent s = true := by
+  unfold validPlasticityTarget at h
+  simp only [Bool.or_eq_true, beq_iff_eq] at h
+  rcases h with (((((hu | rfl) | rfl) | rfl) | rfl) | rfl)
+  · exact validDeclIdent_of_user hu
+  · decide
+  · decide
+  · decide
+  · decide
+  · decide
 private theorem valid_append {l1 l2 : List DeclToken}
     (h1 : ∀ t ∈ l1, validDeclToken t = true)
     (h2 : ∀ t ∈ l2, validDeclToken t = true) :
@@ -585,6 +600,11 @@ private theorem renderExprToks_valid :
   | .boolLit false, seed, _ => valid_wrapHostile seed (by intro t ht; simp at ht; subst ht; decide)
   | .strLit _, seed, h => valid_wrapHostile seed (by intro t ht; simp at ht; subst ht; exact h)
   | .var _, seed, h => valid_wrapHostile seed (by intro t ht; simp at ht; subst ht; exact validDeclIdent_of_user h)
+  | .vec3Lit x y z, seed, h =>
+      valid_wrapHostile seed (by
+        intro t ht; simp only [List.mem_append, List.mem_cons, List.not_mem_nil, or_false] at ht
+        rcases ht with ((((((rfl | rfl) | ht) | rfl) | ht) | rfl) | ht) | rfl
+        all_goals first | rfl | decide | exact renderExprToks_valid x (seed + 1) h.1 t ht | exact renderExprToks_valid y (seed + 2) h.2.1 t ht | exact renderExprToks_valid z (seed + 3) h.2.2 t ht)
   | .binop op a b, seed, h =>
       valid_wrapHostile seed (by
         intro t ht; simp only [List.mem_append, List.mem_cons, List.not_mem_nil, or_false] at ht
@@ -844,11 +864,11 @@ private theorem renderPlasticityRulesToks_valid :
       | bundleHv tgt clk =>
           intro t ht; simp only [renderPlasticityRulesToks, List.mem_append, List.mem_cons, List.not_mem_nil, or_false] at ht
           rcases ht with (rfl | rfl | rfl | rfl | rfl | rfl | rfl) | ht
-          all_goals first | rfl | decide | exact validDeclIdent_of_user hr.1 | exact validDeclIdent_of_user hr.2 | exact hmore t ht
+          all_goals first | rfl | decide | exact validDeclIdent_of_plasticityTarget hr.1 | exact validDeclIdent_of_user hr.2 | exact hmore t ht
       | consolidate tgt clk =>
           intro t ht; simp only [renderPlasticityRulesToks, List.mem_append, List.mem_cons, List.not_mem_nil, or_false] at ht
           rcases ht with (rfl | rfl | rfl | rfl | rfl | rfl | rfl) | ht
-          all_goals first | rfl | decide | exact validDeclIdent_of_user hr.1 | exact validDeclIdent_of_user hr.2 | exact hmore t ht
+          all_goals first | rfl | decide | exact validDeclIdent_of_plasticityTarget hr.1 | exact validDeclIdent_of_user hr.2 | exact hmore t ht
 private theorem renderCortexEntriesToks_valid :
     ∀ (es : List CortexEntry), (∀ e ∈ es, cortexEntryWF e) →
       ∀ t ∈ renderCortexEntriesToks es, validDeclToken t = true
@@ -1460,14 +1480,15 @@ private theorem renderExprToks_head_lparen (e : DeclExpr) (seed : Nat) :
 private theorem userIdent_not_atom_kw {x : String} (h : validUserIdent x = true) :
     x ≠ "true" ∧ x ≠ "false" ∧ x ≠ "prev" ∧ x ≠ "hold" ∧ x ≠ "let" ∧ x ≠ "if" ∧
     x ≠ "match" ∧ x ≠ "repeat" ∧ x ≠ "fold" ∧ x ≠ "for" ∧ x ≠ "map" ∧
-    x ≠ "reduce" ∧ x ≠ "scan" ∧ x ≠ "scatter" :=
+    x ≠ "reduce" ∧ x ≠ "scan" ∧ x ≠ "scatter" ∧ x ≠ "vec3" :=
   ⟨userIdent_ne_kw h "true" (by decide), userIdent_ne_kw h "false" (by decide),
    userIdent_ne_kw h "prev" (by decide), userIdent_ne_kw h "hold" (by decide),
    userIdent_ne_kw h "let" (by decide), userIdent_ne_kw h "if" (by decide),
    userIdent_ne_kw h "match" (by decide), userIdent_ne_kw h "repeat" (by decide),
    userIdent_ne_kw h "fold" (by decide), userIdent_ne_kw h "for" (by decide),
    userIdent_ne_kw h "map" (by decide), userIdent_ne_kw h "reduce" (by decide),
-   userIdent_ne_kw h "scan" (by decide), userIdent_ne_kw h "scatter" (by decide)⟩
+   userIdent_ne_kw h "scan" (by decide), userIdent_ne_kw h "scatter" (by decide),
+   userIdent_ne_kw h "vec3" (by decide)⟩
 
 private theorem parseAtomF_user_var (f : Nat) (x : String) (r : List DeclToken) (c : BitVec 64)
     (h : validUserIdent x = true) :
@@ -1476,7 +1497,8 @@ private theorem parseAtomF_user_var (f : Nat) (x : String) (r : List DeclToken) 
   unfold parseDeclAtomF
   simp [hk.1, hk.2.1, hk.2.2.1, hk.2.2.2.1, hk.2.2.2.2.1, hk.2.2.2.2.2.1, hk.2.2.2.2.2.2.1,
     hk.2.2.2.2.2.2.2.1, hk.2.2.2.2.2.2.2.2.1, hk.2.2.2.2.2.2.2.2.2.1, hk.2.2.2.2.2.2.2.2.2.2.1,
-    hk.2.2.2.2.2.2.2.2.2.2.2.1, hk.2.2.2.2.2.2.2.2.2.2.2.2.1, hk.2.2.2.2.2.2.2.2.2.2.2.2.2, h]
+    hk.2.2.2.2.2.2.2.2.2.2.2.1, hk.2.2.2.2.2.2.2.2.2.2.2.2.1, hk.2.2.2.2.2.2.2.2.2.2.2.2.2.1,
+    hk.2.2.2.2.2.2.2.2.2.2.2.2.2.2, h]
 
 private theorem parseAtomF_user_call (f : Nat) (x : String) (rest : List DeclToken) (c : BitVec 64)
     (h : validUserIdent x = true) :
@@ -1488,7 +1510,8 @@ private theorem parseAtomF_user_call (f : Nat) (x : String) (rest : List DeclTok
   unfold parseDeclAtomF
   simp [hk.1, hk.2.1, hk.2.2.1, hk.2.2.2.1, hk.2.2.2.2.1, hk.2.2.2.2.2.1, hk.2.2.2.2.2.2.1,
     hk.2.2.2.2.2.2.2.1, hk.2.2.2.2.2.2.2.2.1, hk.2.2.2.2.2.2.2.2.2.1, hk.2.2.2.2.2.2.2.2.2.2.1,
-    hk.2.2.2.2.2.2.2.2.2.2.2.1, hk.2.2.2.2.2.2.2.2.2.2.2.2.1, hk.2.2.2.2.2.2.2.2.2.2.2.2.2, h]
+    hk.2.2.2.2.2.2.2.2.2.2.2.1, hk.2.2.2.2.2.2.2.2.2.2.2.2.1, hk.2.2.2.2.2.2.2.2.2.2.2.2.2.1,
+    hk.2.2.2.2.2.2.2.2.2.2.2.2.2.2, h]
   rfl
 
 private theorem parseAtomF_user_sliceAll (f : Nat) (b fld : String) (r : List DeclToken) (c : BitVec 64)
@@ -1499,7 +1522,8 @@ private theorem parseAtomF_user_sliceAll (f : Nat) (b fld : String) (r : List De
   unfold parseDeclAtomF
   simp [hk.1, hk.2.1, hk.2.2.1, hk.2.2.2.1, hk.2.2.2.2.1, hk.2.2.2.2.2.1, hk.2.2.2.2.2.2.1,
     hk.2.2.2.2.2.2.2.1, hk.2.2.2.2.2.2.2.2.1, hk.2.2.2.2.2.2.2.2.2.1, hk.2.2.2.2.2.2.2.2.2.2.1,
-    hk.2.2.2.2.2.2.2.2.2.2.2.1, hk.2.2.2.2.2.2.2.2.2.2.2.2.1, hk.2.2.2.2.2.2.2.2.2.2.2.2.2, hb, hf]
+    hk.2.2.2.2.2.2.2.2.2.2.2.1, hk.2.2.2.2.2.2.2.2.2.2.2.2.1, hk.2.2.2.2.2.2.2.2.2.2.2.2.2.1,
+    hk.2.2.2.2.2.2.2.2.2.2.2.2.2.2, hb, hf]
 
 private theorem parseAtomF_user_index (f : Nat) (b : String) (t0 : DeclToken) (ts : List DeclToken)
     (c : BitVec 64) (hb : validUserIdent b = true) (ht0 : t0 = .lparen) :
@@ -1516,8 +1540,21 @@ private theorem parseAtomF_user_index (f : Nat) (b : String) (t0 : DeclToken) (t
   unfold parseDeclAtomF
   simp [hk.1, hk.2.1, hk.2.2.1, hk.2.2.2.1, hk.2.2.2.2.1, hk.2.2.2.2.2.1, hk.2.2.2.2.2.2.1,
     hk.2.2.2.2.2.2.2.1, hk.2.2.2.2.2.2.2.2.1, hk.2.2.2.2.2.2.2.2.2.1, hk.2.2.2.2.2.2.2.2.2.2.1,
-    hk.2.2.2.2.2.2.2.2.2.2.2.1, hk.2.2.2.2.2.2.2.2.2.2.2.2.1, hk.2.2.2.2.2.2.2.2.2.2.2.2.2, hb]
+    hk.2.2.2.2.2.2.2.2.2.2.2.1, hk.2.2.2.2.2.2.2.2.2.2.2.2.1, hk.2.2.2.2.2.2.2.2.2.2.2.2.2.1,
+    hk.2.2.2.2.2.2.2.2.2.2.2.2.2.2, hb]
   rfl
+
+private theorem parseAtomF_kw_vec3 (f : Nat) (rest : List DeclToken) (c : BitVec 64) :
+    parseDeclAtomF (f + 1) (.ident "vec3" :: .lparen :: rest) c =
+      match parseDeclExprF f 0 rest (c ||| covBit 55) with
+      | some (x, .comma :: r1, c1) =>
+          match parseDeclExprF f 0 r1 c1 with
+          | some (y, .comma :: r2, c2) =>
+              match parseDeclExprF f 0 r2 c2 with
+              | some (z, .rparen :: r3, c3) => some (.vec3Lit x y z, r3, c3)
+              | _ => none
+          | _ => none
+      | _ => none := rfl
 
 private theorem parseAtomF_unop (f : Nat) (op : DeclUnOp) (rest : List DeclToken) (c : BitVec 64) :
     parseDeclAtomF (f + 1) (renderUnOpTok op :: rest) c =
@@ -1674,6 +1711,44 @@ private theorem parseAtomF_render_post :
       rw [parseAtomF_user_var (f' + 1) x r c h,
           parsePostfixF_stop (f' + 1) (.var x) (.rparen :: r) c (by omega) (notDot_rparen _)]
       exact ⟨c, parsePrattLoopF_stop (f' + 2) 0 false (.var x) (.rparen :: r) c (by omega) (notExprCont_rparen _)⟩
+  | .vec3Lit x y z, seed, h, fuel, rest, cov, hf => by
+      have hlen : (renderExprToks x (seed + 1)).length + (renderExprToks y (seed + 2)).length +
+          (renderExprToks z (seed + 3)).length + 7 ≤ (renderExprToks (.vec3Lit x y z) seed).length := by
+        have hw := wrapHostile_length_ge seed ([.ident "vec3", .lparen] ++ renderExprToks x (seed + 1) ++
+          [.comma] ++ renderExprToks y (seed + 2) ++ [.comma] ++ renderExprToks z (seed + 3) ++ [.rparen])
+        simp only [renderExprToks, List.length_append, List.length_cons, List.length_nil] at hw ⊢; omega
+      unfold renderExprToks
+      apply parseAtomF_wrapHostile _ seed fuel _ rest cov (by omega)
+      intro f r c hf'
+      obtain ⟨f', rfl⟩ : ∃ f', f = f' + 5 := ⟨f - 5, by omega⟩
+      have hpx : ∃ c1, parseDeclExprF (f' + 3) 0 (renderExprToks x (seed + 1) ++ .comma :: (renderExprToks y (seed + 2) ++ .comma :: (renderExprToks z (seed + 3) ++ .rparen :: .rparen :: r))) (c ||| covBit 55) =
+          some (x, .comma :: (renderExprToks y (seed + 2) ++ .comma :: (renderExprToks z (seed + 3) ++ .rparen :: .rparen :: r)), c1) := by
+        rw [parseDeclExprF.eq_def]; dsimp only
+        obtain ⟨c1, hc1⟩ := parseAtomF_render_post x (seed + 1) h.1 (f' + 2) _ (c ||| covBit 55) (by omega)
+        rw [hc1, show (f' + 2) - 1 = f' + 1 from rfl]
+        rw [parsePostfixF_stop (f' + 1) x _ c1 (by omega) (notDot_comma _)]; dsimp only
+        exact ⟨c1, parsePrattLoopF_stop (f' + 2) 0 false x _ c1 (by omega) (notExprCont_comma _)⟩
+      obtain ⟨c1, hc1⟩ := hpx
+      have hpy : ∃ c2, parseDeclExprF (f' + 3) 0 (renderExprToks y (seed + 2) ++ .comma :: (renderExprToks z (seed + 3) ++ .rparen :: .rparen :: r)) c1 =
+          some (y, .comma :: (renderExprToks z (seed + 3) ++ .rparen :: .rparen :: r), c2) := by
+        rw [parseDeclExprF.eq_def]; dsimp only
+        obtain ⟨c2, hc2⟩ := parseAtomF_render_post y (seed + 2) h.2.1 (f' + 2) _ c1 (by omega)
+        rw [hc2, show (f' + 2) - 1 = f' + 1 from rfl]
+        rw [parsePostfixF_stop (f' + 1) y _ c2 (by omega) (notDot_comma _)]; dsimp only
+        exact ⟨c2, parsePrattLoopF_stop (f' + 2) 0 false y _ c2 (by omega) (notExprCont_comma _)⟩
+      obtain ⟨c2, hc2⟩ := hpy
+      have hpz : ∃ c3, parseDeclExprF (f' + 3) 0 (renderExprToks z (seed + 3) ++ .rparen :: .rparen :: r) c2 =
+          some (z, .rparen :: .rparen :: r, c3) := by
+        rw [parseDeclExprF.eq_def]; dsimp only
+        obtain ⟨c3, hc3⟩ := parseAtomF_render_post z (seed + 3) h.2.2 (f' + 2) _ c2 (by omega)
+        rw [hc3, show (f' + 2) - 1 = f' + 1 from rfl]
+        rw [parsePostfixF_stop (f' + 1) z _ c3 (by omega) (notDot_rparen _)]; dsimp only
+        exact ⟨c3, parsePrattLoopF_stop (f' + 2) 0 false z _ c3 (by omega) (notExprCont_rparen _)⟩
+      obtain ⟨c3, hc3⟩ := hpz
+      simp only [List.append_assoc, List.cons_append, List.nil_append]
+      rw [parseDeclExprF.eq_def]; dsimp only
+      rw [parseAtomF_kw_vec3 (f' + 3) _ c, hc1]; dsimp only; rw [hc2]; simp only [hc3]
+      exact ⟨c3, parsePrattLoopF_stop (f' + 4) 0 false (.vec3Lit x y z) (.rparen :: r) c3 (by omega) (notExprCont_rparen _)⟩
   | .binop op a b, seed, h, fuel, rest, cov, hf => by
       have hlen : (renderExprToks a (seed + 1)).length + (renderExprToks b (seed + 2)).length + 3 ≤
           (renderExprToks (.binop op a b) seed).length := by
@@ -3103,11 +3178,44 @@ theorem decl_roundtrip_sound (p : DeclProg) (seed : Nat) (h : DeclProgWF p) :
   unfold declLexAndParse declRenderBytes
   rw [declLex_joinBytes (renderDeclProgToks p seed) seed (renderDeclProgToks_valid p seed h)]
   exact declParse_renderToks p seed h
-/-- String corollary of `decl_roundtrip_sound`: `declRender p seed` converts to ASCII
-    UTF-8 bytes identical to `declRenderBytes p seed` and parses back to `p`. -/
+private theorem toByteArray_loop_eq (bs : List UInt8) (acc : ByteArray) :
+    List.toByteArray.loop bs acc = ByteArray.mk (acc.data ++ bs.toArray) := by
+  induction bs generalizing acc with
+  | nil => simp [List.toByteArray.loop]
+  | cons x xs ih =>
+      simp only [List.toByteArray.loop, ih]
+      apply ByteArray.ext
+      apply Array.toList_inj.mp
+      simp [ByteArray.push]
+
+private theorem identOfBytes_toUTF8 (bs : List UInt8) (h : ∀ b ∈ bs, b.toNat < 128) :
+    (identOfBytes bs).toUTF8 = ofBytesList bs := by
+  have h1 : ∀ b : UInt8, b.toNat < 128 → String.utf8EncodeChar (Char.ofNat b.toNat) = [b] := by
+    intro b hb
+    have hcn : (Char.ofNat b.toNat).val.toNat = b.toNat := by
+      simp [Char.ofNat, Char.ofNatAux, Nat.isValidChar, show b.toNat < 0xd800 by omega]
+    unfold String.utf8EncodeChar
+    rw [hcn]; simp [show b.toNat ≤ 127 by omega]
+  have hflat : (bs.map (fun b => Char.ofNat b.toNat)).flatMap String.utf8EncodeChar = bs := by
+    induction bs with
+    | nil => rfl
+    | cons x xs ih =>
+        simp [List.flatMap_cons, h1 x (h x (by simp)), ih (fun y hy => h y (by simp [hy]))]
+  unfold identOfBytes ofBytesList
+  simp only [String.toUTF8, String.ofList, List.utf8Encode, hflat, List.toByteArray]
+  rw [toByteArray_loop_eq]
+  apply ByteArray.ext
+  apply Array.toList_inj.mp
+  simp
+
+/-- True String corollary of `decl_roundtrip_sound`: for EVERY well-formed `p : DeclProg`
+    and EVERY hostile rendering seed `seed`, converting the hostile rendered `String`
+    `declRender p seed` to UTF-8 bytes and lexing+parsing recovers `p` losslessly. -/
 theorem decl_roundtrip_sound_string (p : DeclProg) (seed : Nat) (h : DeclProgWF p) :
-    ∃ mask, declLexAndParse (ofBytesList (declJoinBytes (renderDeclProgToks p seed) seed)) = some (p, mask) :=
-  decl_roundtrip_sound p seed h
+    ∃ mask, declLexAndParse (declRender p seed).toUTF8 = some (p, mask) := by
+  unfold declRender
+  rw [identOfBytes_toUTF8 _ (declJoinBytes_ascii _ seed (renderDeclProgToks_valid p seed h))]
+  exact decl_roundtrip_sound p seed h
 /-! ## Deterministic Declarative World Generator & 100% Grammar Coverage Proof -/
 /-- Generate a well-formed declarative `.Wrela 2.0` world exercising every grammar
     production across seeds (all 16 `WorldItem` forms, all 56 coverage bits `0..55`). -/
@@ -3148,8 +3256,8 @@ def declGenProg (seed : Nat) : DeclProg :=
                 [ .hebbian 1 "fast"
                 , .homeostasis 300 "fast"
                 , .neurogenesis "surprise" 512 "fast"
-                , .bundleHv "mind" "fast"
-                , .consolidate "mind" "fast"
+                , .bundleHv "memory" "fast"
+                , .consolidate "cold_bank" "fast"
                 ]
             ]
         }
@@ -3219,8 +3327,9 @@ def declGenProg (seed : Nat) : DeclProg :=
         }
       ] }
 set_option maxRecDepth 16384 in
-/-- Kernel-checked 100% grammar-production coverage proof: `declGenProg 0` hits
-    ALL 56 declarative grammar productions (`declAllGrammarBits = (1 <<< 56) - 1`). -/
+/-- Kernel-checked 100% grammar-bucket coverage proof: `declGenProg 0` sets all
+    56 grammar-production coverage buckets (`bits 0..55`, `declAllGrammarBits = (1 <<< 56) - 1`;
+    1,000-seed hostile batch coverage is additionally verified by `declGenBatchCov`). -/
 theorem declGen_100pct_grammar_coverage :
     (declParse (renderDeclProgToks (declGenProg 0) 0)).map (fun r => r.2 &&& declAllGrammarBits) =
       some declAllGrammarBits :=

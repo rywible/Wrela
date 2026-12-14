@@ -84,6 +84,7 @@ inductive DeclExpr where
   | boolLit (b : Bool)
   | strLit (s : String)
   | var (name : String)
+  | vec3Lit (x y z : DeclExpr)
   | binop (op : DeclBinOp) (lhs rhs : DeclExpr)
   | unop (op : DeclUnOp) (arg : DeclExpr)
   | call (fn : String) (args : List DeclExpr)
