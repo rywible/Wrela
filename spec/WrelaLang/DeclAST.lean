@@ -331,6 +331,7 @@ structure HTableDecl where
   probe : Nat
   keyTy : DeclTy
   valTy : DeclTy
+  clk : Option String := none
   blanket : BlanketKind := .implicit
   span : Span := Span.empty
   deriving Repr, DecidableEq, BEq

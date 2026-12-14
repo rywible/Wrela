@@ -94,6 +94,19 @@ def expectClose (openSpan : Span) (tok : DeclToken) (delim : String)
       else failUnclosed openSpan (t :: rest) delim
   | [] => failUnclosed openSpan [] delim
 
+/-- Close an angle-bracket generic/import argument list (`>`), splitting a lexed `>>` (`.shr`)
+    token into one consumed `>` plus a residual `>` so nested generics like `vec3<vec3<i32>>`
+    and `import "m.Wrela" as M<vec3<i32>>;` parse without requiring whitespace. -/
+def expectCloseGt (openSpan : Span) (ts : List (Spanned DeclToken)) :
+    CheckM (Span × List (Spanned DeclToken)) :=
+  match ts with
+  | ⟨.gt, sp⟩ :: rest => .ok (sp, rest)
+  | ⟨.shr, sp⟩ :: rest =>
+      let sp1 : Span := { byteStart := sp.byteStart, byteEnd := sp.byteStart + 1 }
+      let sp2 : Span := { byteStart := sp.byteStart + 1, byteEnd := sp.byteEnd }
+      .ok (sp1, ⟨.gt, sp2⟩ :: rest)
+  | _ => failUnclosed openSpan ts ">"
+
 def expectKw (kw : String) (ts : List (Spanned DeclToken)) :
     CheckM (Span × List (Spanned DeclToken)) :=
   expectTok (.ident kw) s!"keyword `{kw}`" ts
@@ -175,21 +188,21 @@ def parseDeclTy : Nat → List (Spanned DeclToken) → BitVec 64 → CheckM (POu
               match rest with
               | ⟨.lt, _⟩ :: r => do
                   let (inner, rest1, cov1) ← parseDeclTy fuel r cov
-                  let (_, rest2) ← expectClose sp .gt ">" rest1
+                  let (_, rest2) ← expectCloseGt sp rest1
                   .ok (.vec3 inner, rest2, cov1)
               | _ => failUnexpected rest "`<` after `vec3`"
           | "fiber8" =>
               match rest with
               | ⟨.lt, _⟩ :: r => do
                   let (inner, rest1, cov1) ← parseDeclTy fuel r cov
-                  let (_, rest2) ← expectClose sp .gt ">" rest1
+                  let (_, rest2) ← expectCloseGt sp rest1
                   .ok (.fiber8 inner, rest2, cov1)
               | _ => failUnexpected rest "`<` after `fiber8`"
           | "idx" =>
               match rest with
               | ⟨.lt, _⟩ :: ⟨.ident dom, domSp⟩ :: r =>
                   if validUserIdent dom then do
-                    let (_, rest2) ← expectClose sp .gt ">" r
+                    let (_, rest2) ← expectCloseGt sp r
                     .ok (.idx dom, rest2, cov)
                   else CheckM.fail "E1002" domSp s!"invalid index domain `{dom}` in `idx<...>`"
               | _ => failUnexpected rest "`<Domain>` after `idx`"
@@ -952,21 +965,32 @@ def parseTestAssertsF : Nat → Span → List (Spanned DeclToken) → BitVec 64 
           .ok (e :: more, r2, c2)
       | _ => failUnexpected ts "`assert` statement"
 
-/-- Parse optional `@sensorium` / `@mind` / `@actuator` / `@clk` suffix tags. -/
+/-- Parse optional `@sensorium` / `@mind` / `@actuator` / `@world` / `@clk` suffix tags,
+    rejecting duplicate clock or duplicate blanket tags with `E1002`. -/
 def parseStateAnnotations (ts : List (Spanned DeclToken)) :
-    (Option String × BlanketKind × List (Spanned DeclToken)) :=
+    CheckM (Option String × BlanketKind × List (Spanned DeclToken)) :=
   let rec go (clk : Option String) (bk : BlanketKind) (fuel : Nat)
-      (cur : List (Spanned DeclToken)) : (Option String × BlanketKind × List (Spanned DeclToken)) :=
+      (cur : List (Spanned DeclToken)) : CheckM (Option String × BlanketKind × List (Spanned DeclToken)) :=
     match fuel, cur with
-    | 0, _ => (clk, bk, cur)
-    | fuel + 1, ⟨.at, _⟩ :: ⟨.ident tag, _⟩ :: rest =>
-        if tag == "sensorium" then go clk .sensorium fuel rest
-        else if tag == "mind" then go clk .mind fuel rest
-        else if tag == "actuator" then go clk .actuator fuel rest
-        else if tag == "world" then go clk .world fuel rest
-        else if validUserIdent tag then go (some tag) bk fuel rest
-        else (clk, bk, cur)
-    | _, _ => (clk, bk, cur)
+    | 0, _ => .ok (clk, bk, cur)
+    | fuel + 1, ⟨.at, atSp⟩ :: ⟨.ident tag, tagSp⟩ :: rest =>
+        if tag == "sensorium" then
+          if bk != .implicit then CheckM.fail "E1002" (spanJoin atSp tagSp) "duplicate blanket annotation"
+          else go clk .sensorium fuel rest
+        else if tag == "mind" then
+          if bk != .implicit then CheckM.fail "E1002" (spanJoin atSp tagSp) "duplicate blanket annotation"
+          else go clk .mind fuel rest
+        else if tag == "actuator" then
+          if bk != .implicit then CheckM.fail "E1002" (spanJoin atSp tagSp) "duplicate blanket annotation"
+          else go clk .actuator fuel rest
+        else if tag == "world" then
+          if bk != .implicit then CheckM.fail "E1002" (spanJoin atSp tagSp) "duplicate blanket annotation"
+          else go clk .world fuel rest
+        else if validUserIdent tag then
+          if clk.isSome then CheckM.fail "E1002" (spanJoin atSp tagSp) "duplicate clock annotation"
+          else go (some tag) bk fuel rest
+        else .ok (clk, bk, cur)
+    | _, _ => .ok (clk, bk, cur)
   go none .implicit 4 ts
 
 /-- Parse optional `<ModuleArg, ...>` instantiation arguments on `import`. -/
@@ -975,6 +999,7 @@ def parseModuleArgsF : Nat → Span → List (Spanned DeclToken) → BitVec 64 �
   | fuel + 1, ltSp, ts, cov =>
       match ts with
       | ⟨.gt, _⟩ :: _ => .ok ([], ts, cov)
+      | ⟨.shr, _⟩ :: _ => .ok ([], ts, cov)
       | [] => failUnclosed ltSp [] ">"
       | ⟨.num n, _⟩ :: rest => do
           let (more, r2, c2) ← match rest with
@@ -1006,7 +1031,7 @@ def parseImportDeclF (fuel : Nat) (ts : List (Spanned DeclToken)) (cov : BitVec 
       let (args, r2, c2) ← match r1 with
         | ⟨.lt, ltSp⟩ :: r1' => do
             let (as', ra, ca) ← parseModuleArgsF fuel ltSp r1' c1
-            let (_, rb) ← expectClose ltSp .gt ">" ra
+            let (_, rb) ← expectCloseGt ltSp ra
             .ok (as', rb, ca)
         | _ => .ok ([], r1, c1)
       let (sSp, r3) ← expectTok .semi "`;`" r2
@@ -1128,7 +1153,7 @@ def parseWorldItemF (fuel : Nat) (ts : List (Spanned DeclToken)) (cov : BitVec 6
       let (_, r4') ← expectTok .assign "`=`" r4
       match r4' with
       | ⟨.num initVal, _⟩ :: r5 => do
-          let (clkOpt, bk, r5') := parseStateAnnotations r5
+          let (clkOpt, bk, r5') ← parseStateAnnotations r5
           let (sSp, r6) ← expectTok .semi "`;`" r5'
           .ok (.fieldDecl { name := nm, indexSet := dom, ty := ty, initVal := initVal,
                             clk := clkOpt, blanket := bk, span := spanJoin sp0 sSp },
@@ -1161,7 +1186,7 @@ def parseWorldItemF (fuel : Nat) (ts : List (Spanned DeclToken)) (cov : BitVec 6
       let (lSp, r1') ← expectTok .lbracket "`[`" r1
       let ((dom, _), r2, c2) ← parseUserIdent r1' c1
       let (_, r2') ← expectClose lSp .rbracket "]" r2
-      let (clkOpt, bk, r2'') := parseStateAnnotations r2'
+      let (clkOpt, bk, r2'') ← parseStateAnnotations r2'
       let (lb, r3) ← expectTok .lbrace "`{`" r2''
       let (fs, r4, c4) ← parseRecordFieldsF fuel lb r3 c2
       let (rb, r5) ← expectClose lb .rbrace "}" r4
@@ -1180,10 +1205,10 @@ def parseWorldItemF (fuel : Nat) (ts : List (Spanned DeclToken)) (cov : BitVec 6
           let (kty, r5, c5) ← parseDeclTy fuel r4 c1
           let (_, r5') ← expectTok .arrow "`->`" r5
           let (vty, r6, c6) ← parseDeclTy fuel r5' c5
-          let (_, bk, r6') := parseStateAnnotations r6
+          let (clkOpt, bk, r6') ← parseStateAnnotations r6
           let (sSp, r7) ← expectTok .semi "`;`" r6'
           .ok (.htableDecl { name := nm, cap := cap, probe := pr, keyTy := kty, valTy := vty,
-                             blanket := bk, span := spanJoin sp0 sSp },
+                             clk := clkOpt, blanket := bk, span := spanJoin sp0 sSp },
                r7, c6 ||| covBit 12)
       | _ => failUnexpected r2' "`cap: N, probe: P`"
   | ⟨.ident "shape", sp0⟩ :: rest => do
