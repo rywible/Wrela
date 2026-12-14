@@ -367,7 +367,7 @@ Implement every validated v1 mechanism in pure integer arithmetic with zero reli
    - **Evidence-Gated Bounded Restoration:** Only local occluded eyewitness/forensic evidence (`evidQ15 >= RESTORE_THRESH`) triggers bounded concrete repair, which zeroes out cleanly upon completion (zero permanent grievance ledger).
    - **Recursive Anti-Mob Symmetry:** Apply the convergent low-evidence blame detector identically to *every* crowd, including counter-mobs piling onto an accused peer (`recursive_antimob_symmetric`).
    - **Franklian Forward Agency & Universal Dignity Floor:** Clear injury states into forward empowerment commitments once the agent recovers. Keep empathy, Other-Empowerment, and the `< 95%` cap active even for offending peers.
-   - **Permanent Non-Anthropomorphic `NativeRig` Only (Zero `GuestGenome`):** Render every agent strictly as an abstract geometric kinetic rig (zero faces, zero humanoid avatars, zero canned emotional theater). Expose raw integer state (`stateHash`, `E_met`, active columns) in one click.
+   - **Permanent Non-Anthropomorphic 8-Shard `NativeRig` Only (Zero `GuestGenome`):** Render every agent strictly as an austere 8-shard basalt-and-quartz constellation orbiting an empty center. Pair 4 frosted-quartz sensory shards with 4 matte-basalt actuation/acoustic shards (zero eyes, zero bilateral arms). Expose raw integer state (`stateHash`, `E_met`, active columns) in one click.
 
 ### 4.6 Ostensive English Grounding, Voluntary Shelf Lookup, and Unscripted Socratic Teaching (`cartridges/std/socratic_tutor.Wrela`)
 
