@@ -4263,6 +4263,15 @@ theorem av_phase30_abi_par_polytile_simd :
           , .dynamicsDecl
               { name := "d", clk := "fast", locality := 0, rewind := .landauer
                 body := [.forEach "i" "N" [.shear (.fieldT "b" "i") .addEq (.lit 1)]] } ] }
+    let parSlowClkWorld : DeclProg :=
+      { name := "AvParSlow"
+        items :=
+          [ .clockDecl { name := "med", rate := .rate4x }
+          , .indexDecl { name := "N", kind := .fin 16 }
+          , .fieldDecl { name := "x", indexSet := "N", ty := .i32, initVal := 1 }
+          , .dynamicsDecl
+              { name := "d", clk := "med", locality := 0, rewind := .landauer
+                body := [.forEach "i" "N" [.shear (.fieldT "x" "i") .addEq (.lit 1)]] } ] }
     let simdBadAliasWorld : DeclProg :=
       { name := "AvSimdAlias"
         items :=
@@ -4274,6 +4283,26 @@ theorem av_phase30_abi_par_polytile_simd :
                 body := [.forEach "i" "N"
                   [ .shear (.fieldT "x" "i") .addEq (.lit 1)
                   , .shear (.fieldT "x" "i") .xorEq (.lit 2) ]] } ] }
+    let simdMutIdxWorld : DeclProg :=
+      { name := "AvSimdMutIdx"
+        items :=
+          [ .clockDecl { name := "fast", rate := .rate1x }
+          , .indexDecl { name := "N", kind := .fin 16 }
+          , .fieldDecl { name := "x", indexSet := "N", ty := .i32, initVal := 1 }
+          , .dynamicsDecl
+              { name := "d", clk := "fast", locality := 0, rewind := .landauer
+                body := [.forEach "i" "N"
+                  [ .shear (.varT "i") .addEq (.lit 1)
+                  , .shear (.fieldT "x" "i") .addEq (.lit 1) ]] } ] }
+    let simdBoolWorld : DeclProg :=
+      { name := "AvSimdBool"
+        items :=
+          [ .clockDecl { name := "fast", rate := .rate1x }
+          , .indexDecl { name := "N", kind := .fin 16 }
+          , .fieldDecl { name := "flag", indexSet := "N", ty := .bool, initVal := 0 }
+          , .dynamicsDecl
+              { name := "d", clk := "fast", locality := 0, rewind := .landauer
+                body := [.forEach "i" "N" [.shear (.fieldT "flag" "i") .addEq (.lit 1)]] } ] }
     let polyWorld : DeclProg :=
       { name := "AvPoly4"
         items :=
@@ -4351,6 +4380,8 @@ theorem av_phase30_abi_par_polytile_simd :
     wgslTextZeroFloatAudit "let x = .5;" = false ∧
     wgslTextZeroFloatAudit "let x = 1e5;" = false ∧
     wgslTextZeroFloatAudit "let x = 0x1p0;" = false ∧
+    wgslTextZeroFloatAudit "let x = 0x1.p0;" = false ∧
+    wgslTextZeroFloatAudit "let x = 0x.ap0;" = false ∧
     wgslTextZeroFloatAudit "let x = 1f;" = false ∧
     wgslTextZeroFloatAudit "let x = 0h;" = false ∧
     wgslTextZeroFloatAudit "let x = sin(y);" = false ∧
@@ -4358,6 +4389,8 @@ theorem av_phase30_abi_par_polytile_simd :
     (emitParReduceFinalWgsl .add 65536 0 0).isNone = true ∧
     ((extractParScheduleFromDecl parGoodWorld).map (fun s => s.passes.length)) = some 1 ∧
     (extractParScheduleFromDecl parBadU8World).isNone = true ∧
+    (extractParScheduleFromDecl parSlowClkWorld).isNone = true ∧
+    (extractParScheduleFromDecl polyWorld).isNone = true ∧
     (emitParPassWgsl badParShift).isNone = true ∧
     (emitParPassWgsl badParSub).isNone = true ∧
     -- 3. DeclPolyTile positive (64^3, 1x1x1, 4^3 prog-coupled) + safe i32 literal wrap + negative rejections
@@ -4373,16 +4406,20 @@ theorem av_phase30_abi_par_polytile_simd :
     checkPolyTileCert badOverlapCert = false ∧
     checkPolyTileCert badSramCert = false ∧
     checkPolyTileCert badHugeGridCert = false ∧
-    -- 4. DeclSimd positive (`wrapAddConst` `N = 5` & `detectSimdLoopsFromDecl`) + negative overlap & alias rejections
+    -- 4. DeclSimd positive (`wrapAddConst` `N = 5` & `detectSimdLoopsFromDecl`) + negative overlap, alias, idx-mut, bool & slow-clock rejections
     (emitSimdAuditPair bigL goodAddSimd).isSome = true ∧
     (emitSimdAuditPair bigL badOverlapSimd).isNone = true ∧
     ((detectSimdLoopsFromDecl parGoodWorld).map (fun p => p.2.length)) = some 1 ∧
     ((detectSimdLoopsFromDecl simdBadAliasWorld).map (fun p => p.2.length)) = some 0 ∧
+    ((detectSimdLoopsFromDecl simdMutIdxWorld).map (fun p => p.2.length)) = some 0 ∧
+    ((detectSimdLoopsFromDecl simdBoolWorld).map (fun p => p.2.length)) = some 0 ∧
+    ((detectSimdLoopsFromDecl parSlowClkWorld).map (fun p => p.2.length)) = some 0 ∧
     vecLoopIterations goodAddSimd = 2 := by
   refine ⟨by decide, by decide, by decide, by decide, by decide, by decide, by decide,
     by decide, by decide, by decide, by decide, by decide, by decide, by decide, by decide,
     by decide, by decide, by decide, by decide, by decide, by decide, by decide, by decide,
     by decide, by decide, by decide, by decide, by decide, by decide, by decide, by decide,
-    by decide, by decide, by decide, by decide, by decide, by decide⟩
+    by decide, by decide, by decide, by decide, by decide, by decide, by decide, by decide,
+    by decide, by decide, by decide, by decide, by decide⟩
 
 end WrelaSpec

@@ -56,7 +56,7 @@ private def strHasNoFloatLitGo (prevIdent inNum inHex prevZero prevDot : Bool) :
       else if prevZero && (c == 'x' || c == 'X') then
         strHasNoFloatLitGo true false true false false rest
       else if inHex then
-        if c == 'p' || c == 'P' then false
+        if c == 'p' || c == 'P' || c == '.' then false
         else if isHexDigitChar c then strHasNoFloatLitGo true false true false false rest
         else strHasNoFloatLitGo (isIdentChar c) false false false (c == '.') rest
       else if inNum then
@@ -907,6 +907,12 @@ def emitParReduceFinalWgsl (op : SoacOp) (numPartials srcWordOff outWordOff : Na
       "    }\n" ++
       "}\n")
 
+private def isRate1xClock (items : List WorldItem) (clkName : String) : Bool :=
+  items.any (fun it =>
+    match it with
+    | .clockDecl cd => cd.name == clkName && cd.rate == .rate1x
+    | _ => false)
+
 private def findParWordCol (items : List WorldItem) (abi : RichAbiMap)
     (fname dom : String) : Option SoaColumn := do
   let fd ← items.findSome? (fun it =>
@@ -914,6 +920,9 @@ private def findParWordCol (items : List WorldItem) (abi : RichAbiMap)
     | .fieldDecl fd => if fd.name == fname then some fd else none
     | _ => none)
   if fd.indexSet != dom then none
+  match fd.ty with
+  | .i32 | .u32 => pure ()
+  | _ => none
   let col ← abi.columns.find? (fun c => c.colName == "field." ++ fname && c.seg == .state)
   if col.elemBytes == 4 && col.off % 4 == 0 && col.card > 0 then some col else none
 
@@ -943,51 +952,11 @@ private def extractParForEachGo (items : List WorldItem) (abi : RichAbiMap)
           some (.forEachShear (col.off / 4) col.card op :: tail)
       | _ => none
 
-private def extractParForEdgeGo (items : List WorldItem) (abi : RichAbiMap)
-    (uVar vVar baseDom : String) (n : Nat) (edges : List (Nat × Nat)) :
-    List DynStmt → Option (List ParWgslPass)
-  | [] => some []
-  | st :: rest =>
-      match st with
-      | .flux fname u' v'
-          (.binop .shr
-            (.binop .sub
-              (.unop .prev (.indexGet fn1 (.var u1)))
-              (.unop .prev (.indexGet fn2 (.var v1))))
-            (.lit sh)) => do
-          if u' != uVar || v' != vVar || u1 != uVar || v1 != vVar then none
-          if fn1 != fname || fn2 != fname || sh ≥ 32 then none
-          let col ← findParWordCol items abi fname baseDom
-          if col.card != n then none
-          let tail ← extractParForEdgeGo items abi uVar vVar baseDom n edges rest
-          some (.forEdgeFlux (col.off / 4) col.card edges sh :: tail)
-      | _ => none
-
 private def extractParDynStmt (items : List WorldItem) (abi : RichAbiMap) :
     DynStmt → Option (List ParWgslPass)
   | .forEach idxVar dom body =>
       if body.isEmpty then none
       else extractParForEachGo items abi idxVar dom [] [] body
-  | .forEdge uVar vVar edgeDom body => do
-      if body.isEmpty then none
-      let findIdx (iname : String) : Option IndexDecl :=
-        items.findSome? (fun it =>
-          match it with
-          | .indexDecl id => if id.name == iname then some id else none
-          | _ => none)
-      let eid ← findIdx edgeDom
-      let (baseDom, n) ←
-        match eid.kind with
-        | .neighbors b 1 =>
-            match findIdx b with
-            | some bid =>
-                match bid.kind with
-                | .fin n => if n ≥ 2 then some (b, n) else none
-                | _ => none
-            | none => none
-        | _ => none
-      let edges := (List.range (n - 1)).map (fun i => (i, i + 1))
-      extractParForEdgeGo items abi uVar vVar baseDom n edges body
   | _ => none
 
 private def extractParDynStmts (items : List WorldItem) (abi : RichAbiMap) :
@@ -1004,22 +973,25 @@ private def extractParWorldItems (allItems : List WorldItem) (abi : RichAbiMap) 
   | it :: rest => do
       let p1 ←
         match it with
-        | .dynamicsDecl d => extractParDynStmts allItems abi d.body
+        | .dynamicsDecl d =>
+            if !isRate1xClock allItems d.clk then none
+            else extractParDynStmts allItems abi d.body
         | _ => some []
       let p2 ← extractParWorldItems allItems abi rest
       some (p1 ++ p2)
 
 /-- Fail-closed extraction of a checked parallel `@workgroup_size(256)` `ParWgslSchedule`
     directly from a `.Wrela 2.0` `DeclProg` via `buildRichAbi`:
-    - Strictly rejects any non-4-byte field (`col.elemBytes != 4 || col.off % 4 != 0`),
+    - Explicitly gates on `checkDeclProg p = true`,
+    - Requires every `dynamics` block to run on a `.rate1x` clock (fails closed on sub-rate/conditional clocks),
+    - Strictly rejects any non-`i32`/`u32` or non-4-byte field (`col.elemBytes != 4 || col.off % 4 != 0`),
     - Verifies exact loop index variable binding (`targetIdx == idxVar`) and exact domain
       (`fieldDecl.indexSet == dom`),
     - Rejects cross-statement aliasing within a `forEach` body,
-    - For `forEdge` / `flux`, accepts ONLY exact `(prev f[u] - prev f[v]) >> sh` (`sh < 32`)
-      over a declared `neighbors(base, radius: 1)` of a 1D `fin(n)` domain (emitting the exact
-      non-wrapping `0..n-2` neighbor pairs, NEVER fabricating a bogus ring),
-    - Fails closed (`none`) if ANY statement in ANY `dynamics` block is unsupported. -/
+    - Fails closed (`none`) on `.forEdge`/`.flux` (whose `DeclLower` signed `i32` `satSub` +
+      modulo topology differs from unsigned one-way clamped `forEdgeFlux`) or ANY unsupported statement. -/
 def extractParScheduleFromDecl (p : DeclProg) : Option ParWgslSchedule := do
+  if !checkDeclProg p then none
   let (abi, L) ← buildRichAbi p
   let passes ← extractParWorldItems p.items abi p.items
   if passes.isEmpty then none
