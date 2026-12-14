@@ -25,9 +25,18 @@ pub enum ParPassSpec {
         wgsl: String,
         edges_uv: Vec<u32>,
     },
-    /// Shared-memory `@workgroup_size(256)` tree reduction reading `seg_state` into `wg_partials`.
+    /// Single-level `@workgroup_size(256)` tree reduction reading `seg_state` into `wg_partials`.
     Reduce {
         wgsl: String,
+        card: u32,
+        out_word_off: u32,
+    },
+    /// Two-level on-GPU `@workgroup_size(256)` tree reduction: Level-1 writes workgroup partials
+    /// to `wg_partials`, and Level-2 collapses them to a single scalar at `wg_out[out_word_off]`
+    /// inside the SAME `wgpu::CommandEncoder` (zero CPU summation!).
+    ReduceTwoLevel {
+        wgsl_level1: String,
+        wgsl_level2: String,
         card: u32,
         out_word_off: u32,
     },
@@ -39,6 +48,7 @@ pub struct ParScheduleResult {
     pub device: GpuDeviceInfo,
     pub state_words: Vec<u32>,
     pub partials_words: Vec<u32>,
+    pub reduced_words: Vec<u32>,
     pub state_hash: u64,
     pub wall_us: u64,
     pub passes_executed: usize,
@@ -184,11 +194,35 @@ pub fn execute_par_schedule(
             | wgpu::BufferUsages::COPY_SRC,
         mapped_at_creation: false,
     });
-    let partials_words_len = initial_state_words.len().max(256);
+    let mut partials_words_len = initial_state_words.len().max(256);
+    let mut reduced_words_len = 256usize;
+    for pass in passes {
+        match pass {
+            ParPassSpec::Reduce { card, out_word_off, .. } => {
+                let need = (*out_word_off as usize) + (card.div_ceil(256).max(1) as usize);
+                partials_words_len = partials_words_len.max(need);
+            }
+            ParPassSpec::ReduceTwoLevel { card, out_word_off, .. } => {
+                let wgs = card.div_ceil(256).max(1) as usize;
+                partials_words_len = partials_words_len.max((*out_word_off as usize) + wgs);
+                reduced_words_len = reduced_words_len.max((*out_word_off as usize) + 1);
+            }
+            _ => {}
+        }
+    }
     let partials_bytes_len = (partials_words_len * 4) as u64;
+    let reduced_bytes_len = (reduced_words_len * 4) as u64;
     let wg_partials = ctx.device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("wrela-par-wg-partials"),
         size: partials_bytes_len,
+        usage: wgpu::BufferUsages::STORAGE
+            | wgpu::BufferUsages::COPY_DST
+            | wgpu::BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    });
+    let wg_out = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("wrela-par-wg-out"),
+        size: reduced_bytes_len,
         usage: wgpu::BufferUsages::STORAGE
             | wgpu::BufferUsages::COPY_DST
             | wgpu::BufferUsages::COPY_SRC,
@@ -214,6 +248,13 @@ pub fn execute_par_schedule(
             pipeline: wgpu::ComputePipeline,
             bind_group: wgpu::BindGroup,
             wgs: u32,
+        },
+        ReduceTwoLevel {
+            pipe1: wgpu::ComputePipeline,
+            bg1: wgpu::BindGroup,
+            wgs1: u32,
+            pipe2: wgpu::ComputePipeline,
+            bg2: wgpu::BindGroup,
         },
     }
 
@@ -356,6 +397,84 @@ pub fn execute_par_schedule(
                     wgs: card.div_ceil(256).max(1),
                 });
             }
+            ParPassSpec::ReduceTwoLevel {
+                wgsl_level1,
+                wgsl_level2,
+                card,
+                out_word_off: _,
+            } => {
+                validate_wgsl_zero_float(wgsl_level1)?;
+                validate_wgsl_zero_float(wgsl_level2)?;
+                let mod1 = ctx
+                    .device
+                    .create_shader_module(wgpu::ShaderModuleDescriptor {
+                        label: Some("wrela-par-reduce-l1-wgsl"),
+                        source: wgpu::ShaderSource::Wgsl(wgsl_level1.as_str().into()),
+                    });
+                let pipe1 =
+                    ctx.device
+                        .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                            label: Some("wrela-par-reduce-l1-pipe"),
+                            layout: None,
+                            module: &mod1,
+                            entry_point: Some("main"),
+                            compilation_options: Default::default(),
+                            cache: None,
+                        });
+                let bgl1 = pipe1.get_bind_group_layout(0);
+                let bg1 = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("wrela-par-reduce-l1-bg"),
+                    layout: &bgl1,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: seg_state.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wg_partials.as_entire_binding(),
+                        },
+                    ],
+                });
+                let mod2 = ctx
+                    .device
+                    .create_shader_module(wgpu::ShaderModuleDescriptor {
+                        label: Some("wrela-par-reduce-l2-wgsl"),
+                        source: wgpu::ShaderSource::Wgsl(wgsl_level2.as_str().into()),
+                    });
+                let pipe2 =
+                    ctx.device
+                        .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                            label: Some("wrela-par-reduce-l2-pipe"),
+                            layout: None,
+                            module: &mod2,
+                            entry_point: Some("main"),
+                            compilation_options: Default::default(),
+                            cache: None,
+                        });
+                let bgl2 = pipe2.get_bind_group_layout(0);
+                let bg2 = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("wrela-par-reduce-l2-bg"),
+                    layout: &bgl2,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wg_partials.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wg_out.as_entire_binding(),
+                        },
+                    ],
+                });
+                prepared.push(PreparedPass::ReduceTwoLevel {
+                    pipe1,
+                    bg1,
+                    wgs1: card.div_ceil(256).max(1),
+                    pipe2,
+                    bg2,
+                });
+            }
         }
     }
 
@@ -409,6 +528,32 @@ pub fn execute_par_schedule(
                 cpass.set_bind_group(0, bind_group, &[]);
                 cpass.dispatch_workgroups(*wgs, 1, 1);
             }
+            PreparedPass::ReduceTwoLevel {
+                pipe1,
+                bg1,
+                wgs1,
+                pipe2,
+                bg2,
+            } => {
+                {
+                    let mut cpass1 = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("wrela-par-reduce-l1-pass"),
+                        timestamp_writes: None,
+                    });
+                    cpass1.set_pipeline(pipe1);
+                    cpass1.set_bind_group(0, bg1, &[]);
+                    cpass1.dispatch_workgroups(*wgs1, 1, 1);
+                }
+                {
+                    let mut cpass2 = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("wrela-par-reduce-l2-pass"),
+                        timestamp_writes: None,
+                    });
+                    cpass2.set_pipeline(pipe2);
+                    cpass2.set_bind_group(0, bg2, &[]);
+                    cpass2.dispatch_workgroups(1, 1, 1);
+                }
+            }
         }
     }
 
@@ -418,14 +563,17 @@ pub fn execute_par_schedule(
 
     let state_bytes = read_storage_buffer_bytes(ctx, &seg_state, state_bytes_len)?;
     let partials_bytes = read_storage_buffer_bytes(ctx, &wg_partials, partials_bytes_len)?;
+    let reduced_bytes = read_storage_buffer_bytes(ctx, &wg_out, reduced_bytes_len)?;
     let state_words = bytes_to_u32_vec(&state_bytes);
     let partials_words = bytes_to_u32_vec(&partials_bytes);
+    let reduced_words = bytes_to_u32_vec(&reduced_bytes);
     let state_hash = fnv1a_64(&state_bytes);
 
     Ok(ParScheduleResult {
         device: ctx.info.clone(),
         state_words,
         partials_words,
+        reduced_words,
         state_hash,
         wall_us,
         passes_executed: passes.len(),
@@ -577,13 +725,15 @@ fn gidx(x: u32, y: u32, z: u32) -> u32 {{
 }
 
 /// Execute `num_dispatches` ping-pong passes of a 2-binding `(grid_in, grid_out)` pure-integer
-/// WGSL stencil shader in ONE single `wgpu::CommandEncoder` and measure median-of-3 GPU time
+/// WGSL stencil shader in ONE single `wgpu::CommandEncoder` using true 3D workgroup dispatch
+/// `(wg_x, wg_y, wg_z)` (no 65,535 packed workgroup limit) and measure median-of-3 GPU time
 /// after a P-state warmup dispatch.
-pub fn run_pingpong_stencil_wgsl(
+#[allow(clippy::too_many_arguments)]
+pub fn run_pingpong_stencil_wgsl_3d(
     ctx: &GpuContext,
     wgsl: &str,
     initial_grid: &[i32],
-    workgroups_x: u32,
+    workgroups: (u32, u32, u32),
     num_dispatches: u32,
     ticks_per_dispatch: u32,
     timed_runs: usize,
@@ -671,7 +821,7 @@ pub fn run_pingpong_stencil_wgsl(
             });
             cpass.set_pipeline(&pipeline);
             cpass.set_bind_group(0, if d % 2 == 0 { &bg_a_to_b } else { &bg_b_to_a }, &[]);
-            cpass.dispatch_workgroups(workgroups_x, 1, 1);
+            cpass.dispatch_workgroups(workgroups.0, workgroups.1, workgroups.2);
         }
         ctx.queue.submit(Some(enc.finish()));
         let _ = ctx.device.poll(wgpu::Maintain::Wait);
@@ -704,8 +854,30 @@ pub fn run_pingpong_stencil_wgsl(
     })
 }
 
+/// 1D-dispatch wrapper around `run_pingpong_stencil_wgsl_3d`.
+pub fn run_pingpong_stencil_wgsl(
+    ctx: &GpuContext,
+    wgsl: &str,
+    initial_grid: &[i32],
+    workgroups_x: u32,
+    num_dispatches: u32,
+    ticks_per_dispatch: u32,
+    timed_runs: usize,
+) -> Result<StencilRunResult, GpuError> {
+    run_pingpong_stencil_wgsl_3d(
+        ctx,
+        wgsl,
+        initial_grid,
+        (workgroups_x, 1, 1),
+        num_dispatches,
+        ticks_per_dispatch,
+        timed_runs,
+    )
+}
+
 /// Run the full 3-way real-hardware Apple Metal / WebGPU stencil benchmark + CPU parity check
-/// for a Lean-certified `emitPolyTiledWgsl` shader on a `gx × gy × gz` 3D stencil.
+/// for a Lean-certified `emitPolyTiledWgsl` shader on a `gx × gy × gz` 3D stencil using true
+/// 3D workgroup dispatch `poly_workgroups = (wgX, wgY, wgZ)`.
 #[allow(clippy::too_many_arguments)]
 pub fn benchmark_3d_stencil_gpu(
     ctx: &GpuContext,
@@ -717,7 +889,7 @@ pub fn benchmark_3d_stencil_gpu(
     weight_nbr: i32,
     shift: u32,
     temporal_depth_k: u32,
-    poly_workgroups: u32,
+    poly_workgroups: (u32, u32, u32),
     poly_tiled_wgsl: &str,
     total_ticks: u32,
     initial_grid: &[i32],
@@ -738,7 +910,7 @@ pub fn benchmark_3d_stencil_gpu(
     );
     let cpu_hash = hash_i32_grid(&cpu_grid);
 
-    // 1. `@workgroup_size(1)` 1-thread GPU baseline (run 1 timed sample after warmup for speed if huge, or 3).
+    // 1. `@workgroup_size(1)` 1-thread GPU baseline.
     let wgsl_1t = emit_untiled_stencil_wgsl(gx, gy, gz, halo_radius, weight_center, weight_nbr, shift, true);
     let res_1t = run_pingpong_stencil_wgsl(ctx, &wgsl_1t, initial_grid, 1, total_ticks, 1, 1)?;
 
@@ -755,7 +927,7 @@ pub fn benchmark_3d_stencil_gpu(
     )?;
 
     // 3. Lean-certified `K`-step polyhedral time-skewed `var<workgroup>` GPU (`total_ticks / K` dispatches!).
-    let res_poly = run_pingpong_stencil_wgsl(
+    let res_poly = run_pingpong_stencil_wgsl_3d(
         ctx,
         poly_tiled_wgsl,
         initial_grid,

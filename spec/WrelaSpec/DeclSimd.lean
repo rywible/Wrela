@@ -351,7 +351,18 @@ theorem declSimd_iter_reduction (loop : SoaVecLoop) :
     omega
   · exact hdm
 
-/-! ## 4. Executable `CoreProg` Emitter for Scalar vs `v128` SIMD `AuditWasm` Compilation -/
+/-! ## 4. Sound Disjointness Check, `AuditWasm` `v128` Emitter (ALL 4 Ops), & `DeclProg` Bridge -/
+
+/-- Exact disjointness guard for `src`-reading SIMD loops:
+    for `.xorSrc` and `.wrapAddSrc`, `[dstOff, dstOff + totalBytes)` and `[srcOff, srcOff + totalBytes)`
+    MUST be strictly byte-range disjoint so scalar iteration order cannot create loop-carried
+    dependencies that diverge from 16-byte `v128.load` vectorization! -/
+def simdLoopDisjoint (loop : SoaVecLoop) : Bool :=
+  let totalBytes := loop.card * loop.width.elemBytes
+  match loop.op with
+  | .xorConst _ | .wrapAddConst _ => true
+  | .xorSrc | .wrapAddSrc =>
+      decide (loop.dstOff + totalBytes ≤ loop.srcOff || loop.srcOff + totalBytes ≤ loop.dstOff)
 
 /-- Splat a `k`-byte constant across all 16 bytes of a `BitVec 128` literal. -/
 def splatConstToV128 (eb c : Nat) : BitVec 128 :=
@@ -370,10 +381,125 @@ def VecLaneWidth.scalarTy : VecLaneWidth → Ty
   | .i16x8 => .i16
   | .i8x16 => .i8
 
+/-- Raw builder for the `(scalarMod, v128SimdMod)` `AuditModule` pair. -/
+def buildSimdAuditPairRaw (L : MemoryLayout) (loop : SoaVecLoop) : AuditModule × AuditModule :=
+  let eb := loop.width.elemBytes
+  let lanes := loop.width.lanes
+  let totalBytes := loop.card * eb
+  let mainBytes := (loop.card / lanes) * 16
+  let sLoad : AuditInstr :=
+    match loop.width with
+    | .i32x4 => .i32Load 0 0
+    | .i16x8 => .i32Load16u 0 0
+    | .i8x16 => .i32Load8u 0 0
+  let sStore : AuditInstr :=
+    match loop.width with
+    | .i32x4 => .i32Store 0 0
+    | .i16x8 => .i32Store16 0 0
+    | .i8x16 => .i32Store8 0 0
+  let sOp : AuditInstr :=
+    match loop.op with
+    | .wrapAddConst _ | .wrapAddSrc => .i32Add
+    | .xorConst _ | .xorSrc => .i32Xor
+  let vOp : AuditInstr :=
+    match loop.op, loop.width with
+    | .wrapAddConst _, .i32x4 | .wrapAddSrc, .i32x4 => .v128Add32
+    | .wrapAddConst _, .i16x8 | .wrapAddSrc, .i16x8 => .v128Add16
+    | .wrapAddConst _, .i8x16 | .wrapAddSrc, .i8x16 => .v128Add8
+    | .xorConst _, _ | .xorSrc, _ => .v128Xor
+  let sRhs : List AuditInstr :=
+    match loop.op with
+    | .wrapAddConst c | .xorConst c => [.i32Const (BitVec.ofNat 32 c)]
+    | .wrapAddSrc | .xorSrc =>
+        [.localGet 0, .i32Const (BitVec.ofNat 32 loop.srcOff), .i32Add, sLoad]
+  let vRhs : List AuditInstr :=
+    match loop.op with
+    | .wrapAddConst c | .xorConst c => [.v128Const (splatConstToV128 eb c)]
+    | .wrapAddSrc | .xorSrc =>
+        [.localGet 0, .i32Const (BitVec.ofNat 32 loop.srcOff), .i32Add, .v128Load 0 0]
+  let dstAddrCode : List AuditInstr :=
+    [.localGet 0, .i32Const (BitVec.ofNat 32 loop.dstOff), .i32Add]
+  let scalarLoopCode : List AuditInstr :=
+    [.block [] [], .loop [] [],
+     .localGet 0, .i32Const (BitVec.ofNat 32 totalBytes), .i32GeU, .brIf 1] ++
+    dstAddrCode ++ dstAddrCode ++ [sLoad] ++ sRhs ++ [sOp, sStore] ++
+    [.localGet 0, .i32Const (BitVec.ofNat 32 eb), .i32Add, .localSet 0,
+     .br 0, .end_, .end_]
+  let vecLoopCode : List AuditInstr :=
+    [.block [] [], .loop [] [],
+     .localGet 0, .i32Const (BitVec.ofNat 32 mainBytes), .i32GeU, .brIf 1] ++
+    dstAddrCode ++ dstAddrCode ++ [.v128Load 0 0] ++ vRhs ++ [vOp, .v128Store 0 0] ++
+    [.localGet 0, .i32Const 16, .i32Add, .localSet 0,
+     .br 0, .end_, .end_]
+  let scBody : List AuditInstr :=
+    [.i32Const 0, .localSet 0] ++ scalarLoopCode ++ [.i32Const 0]
+  let smBody : List AuditInstr :=
+    [.i32Const 0, .localSet 0] ++ vecLoopCode ++ scalarLoopCode ++ [.i32Const 0]
+  let mkMod (body : List AuditInstr) : AuditModule :=
+    { types := [([], [.i32])]
+      funcTypeIdx := [0]
+      funcLocals := [[.i32]]
+      funcBodies := [body]
+      memPages := wasmPagesOf L
+      globals := []
+      exports := [("step", 0)]
+      dataSegs := [] }
+  (mkMod scBody, mkMod smBody)
+
+/-- Emit a certified `AuditModule` pair `(scalarMod, v128SimdMod)` for ALL 4 SIMD loop ops
+    (`.wrapAddConst`, `.wrapAddSrc`, `.xorConst`, `.xorSrc`) across ALL 3 lane widths
+    (`i32x4` → `v128Add32`, `i16x8` → `v128Add16`, `i8x16` → `v128Add8`, plus `v128Xor`),
+    strictly enforcing `L.valid`, in-bounds, `simdLoopDisjoint`, `wellFormedAudit`, and
+    `passesBinaryAudit` on BOTH emitted modules! -/
+def emitSimdAuditPair (L : MemoryLayout) (loop : SoaVecLoop) : Option (AuditModule × AuditModule) :=
+  let totalBytes := loop.card * loop.width.elemBytes
+  if !L.valid || !simdLoopDisjoint loop ||
+     loop.dstOff + totalBytes > L.stateBytes ||
+     loop.srcOff + totalBytes > L.stateBytes then
+    none
+  else
+    let p := buildSimdAuditPairRaw L loop
+    if wellFormedAudit p.1 && wellFormedAudit p.2 &&
+       passesBinaryAudit (encodeWasm p.1) && passesBinaryAudit (encodeWasm p.2) then
+      some p
+    else
+      none
+
+/-- **Theorem 3 (`emitSimdAuditPair_disjoint_and_audited`)**:
+    Every `(scMod, smMod)` pair accepted by `emitSimdAuditPair L loop` guarantees:
+    1. `simdLoopDisjoint loop = true` (zero overlapping `dst`/`src` loop-carried aliasing!);
+    2. Both `dst` and `src` ranges fit strictly inside `L.stateBytes`;
+    3. Both `scMod` and `smMod` pass `wellFormedAudit = true` and `passesBinaryAudit = true`! -/
+theorem emitSimdAuditPair_disjoint_and_audited (L : MemoryLayout) (loop : SoaVecLoop)
+    (scMod smMod : AuditModule)
+    (h : emitSimdAuditPair L loop = some (scMod, smMod)) :
+    simdLoopDisjoint loop = true ∧
+    loop.dstOff + loop.card * loop.width.elemBytes ≤ L.stateBytes ∧
+    loop.srcOff + loop.card * loop.width.elemBytes ≤ L.stateBytes ∧
+    wellFormedAudit scMod = true ∧
+    wellFormedAudit smMod = true ∧
+    passesBinaryAudit (encodeWasm scMod) = true ∧
+    passesBinaryAudit (encodeWasm smMod) = true := by
+  unfold emitSimdAuditPair at h
+  dsimp only at h
+  split at h
+  · cases h
+  · rename_i hbad
+    split at h
+    · rename_i haud
+      injection h with hpair
+      have hsc : (buildSimdAuditPairRaw L loop).1 = scMod := congrArg Prod.fst hpair
+      have hsm : (buildSimdAuditPairRaw L loop).2 = smMod := congrArg Prod.snd hpair
+      rw [← hsc, ← hsm]
+      simp only [Bool.or_eq_true, Bool.not_eq_true', decide_eq_true_eq, not_or] at hbad
+      simp only [Bool.and_eq_true] at haud
+      have hdisj : simdLoopDisjoint loop = true := by
+        cases hd : simdLoopDisjoint loop <;> simp [hd] at hbad ⊢
+      refine ⟨hdisj, by omega, by omega, haud.1.1.1, haud.1.1.2, haud.1.2, haud.2⟩
+    · cases h
+
 /-- Emit a `CoreProg` pair `(scalarProg, v128SimdProg)` for a contiguous SoA XOR loop
-    (`xorConst` or `xorSrc`) over `i32x4` / `i16x8` / `i8x16` with arbitrary cardinality `N`
-    (including non-multiples of 4/8/16), ready to compile through `compileProdLayout` into
-    real `AuditWasm` binaries for bit-exact Wasmtime parity & fuel benchmarking! -/
+    (`xorConst` or `xorSrc`) strictly enforcing `simdLoopDisjoint`. -/
 def emitSimdCorePair (L : MemoryLayout) (loop : SoaVecLoop) : Option (CoreProg × CoreProg) :=
   let eb := loop.width.elemBytes
   let lanes := loop.width.lanes
@@ -381,7 +507,9 @@ def emitSimdCorePair (L : MemoryLayout) (loop : SoaVecLoop) : Option (CoreProg �
   let totalBytes := loop.card * eb
   let nChunks := loop.card / lanes
   let mainBytes := nChunks * 16
-  if loop.dstOff + totalBytes > L.stateBytes || loop.srcOff + totalBytes > L.stateBytes then
+  if !simdLoopDisjoint loop ||
+     loop.dstOff + totalBytes > L.stateBytes ||
+     loop.srcOff + totalBytes > L.stateBytes then
     none
   else
     let stSlice : SliceRef := { seg := .state, off := 0, len := L.stateBytes, isMut := true }
@@ -428,5 +556,39 @@ def emitSimdCorePair (L : MemoryLayout) (loop : SoaVecLoop) : Option (CoreProg �
         some ({ fns := [mkFn scalarBody], tableBytes := ByteArray.empty },
               { fns := [mkFn simdBody], tableBytes := ByteArray.empty })
     | _, _ => none
+
+/-- Auto-detect vectorizable unit-stride `for a: Dom { shear f[a] += k / ^= k }` loops directly
+    from a checked `.Wrela 2.0` `DeclProg` via `buildRichAbi`. -/
+def detectSimdLoopsFromDecl (p : DeclProg) : Option (MemoryLayout × List SoaVecLoop) := do
+  let (abi, L) ← buildRichAbi p
+  let widthOf (eb : Nat) : Option VecLaneWidth :=
+    match eb with
+    | 4 => some .i32x4
+    | 2 => some .i16x8
+    | 1 => some .i8x16
+    | _ => none
+  let loops := p.items.flatMap (fun it =>
+    match it with
+    | .dynamicsDecl d =>
+        d.body.flatMap (fun st =>
+          match st with
+          | .forEach _ _ body =>
+              body.filterMap (fun b =>
+                match b with
+                | .shear (.fieldT fname _) sop (.lit k) =>
+                    match abi.columns.find? (fun c => c.colName == "field." ++ fname && c.seg == .state) with
+                    | some col =>
+                        (widthOf col.elemBytes).bind fun w =>
+                          let loopOp? : Option SimdLoopOp :=
+                            match sop with
+                            | .addEq => some (.wrapAddConst k)
+                            | .xorEq => some (.xorConst k)
+                          loopOp?.map fun op =>
+                            { width := w, op := op, dstOff := col.off, srcOff := col.off, card := col.card }
+                    | none => none
+                | _ => none)
+          | _ => [])
+    | _ => [])
+  some (L, loops)
 
 end WrelaSpec
