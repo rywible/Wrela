@@ -1241,11 +1241,6 @@ def decodeProg (f : Nat) (seed : Nat) : CoreProg :=
     tableBytes := ofBytesList
       ((decodeNatList f (unpairN seed).2).map UInt8.ofNat) }
 
-theorem ofBytesList_byteList (b : ByteArray) :
-    ofBytesList (byteList b) = b := by
-  cases b with
-  | mk arr => simp [ofBytesList, byteList]
-
 theorem decodeProg_encProg (f : Nat) (p : CoreProg)
     (h : depthProg p ≤ f) : decodeProg f (encProg p) = p := by
   obtain ⟨fns, tb⟩ := p

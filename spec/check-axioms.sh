@@ -12,7 +12,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"
 
-echo "[1/3] Checking TCB hygiene across all WrelaSpec/*.lean..."
+echo "[1/3] Checking TCB hygiene across all 5 libraries (WrelaCore..WrelaVerify) + WrelaSpec..."
 python3 - <<'PY'
 import glob, re, sys
 
@@ -83,8 +83,17 @@ pat = re.compile(
     r"(?:^|[^A-Za-z0-9_])(sorry|admit|axiom|constant|native_decide|Float|Float32|FloatArray|unsafe|partial|opaque|extern|implemented_by)(?:[^A-Za-z0-9_]|$)"
 )
 
+lib_globs = [
+    "WrelaCore.lean", "WrelaCore/**/*.lean",
+    "WrelaLang.lean", "WrelaLang/**/*.lean",
+    "WrelaIR.lean", "WrelaIR/**/*.lean",
+    "WrelaBackends.lean", "WrelaBackends/**/*.lean",
+    "WrelaVerify.lean", "WrelaVerify/**/*.lean",
+    "WrelaSpec.lean", "WrelaSpec/**/*.lean",
+]
+paths = sorted({p for g in lib_globs for p in glob.glob(g, recursive=True)})
 hits = []
-for path in sorted(glob.glob("WrelaSpec/*.lean")):
+for path in paths:
     with open(path, "r", encoding="utf-8") as f:
         cleaned = strip_lean_comments(f.read())
     for lineno, line in enumerate(cleaned.splitlines(), 1):
@@ -100,7 +109,7 @@ if hits:
         print(f"FAIL: {path}:{lineno}: forbidden TCB token {tok!r}: {line}", file=sys.stderr)
     sys.exit(1)
 
-print("  ok: TCB hygiene clean across all WrelaSpec/*.lean files (including Audit.lean)")
+print(f"  ok: TCB hygiene clean across all {len(paths)} Lean files in WrelaCore..WrelaVerify + WrelaSpec")
 PY
 
 echo "[2/3] Running Lean axiom audit on WrelaSpec/Audit.lean..."
@@ -143,8 +152,8 @@ if unexpected:
 
 seen = len(seen_names)
 unique_seen = len(set(seen_names))
-if seen != 374 or unique_seen != 374:
-    print(f"FAIL: expected exactly 374 unique audited theorems in Audit.lean, saw {seen} ({unique_seen} unique)", file=sys.stderr)
+if seen != 408 or unique_seen != 408:
+    print(f"FAIL: expected exactly 408 unique audited theorems in Audit.lean, saw {seen} ({unique_seen} unique)", file=sys.stderr)
     sys.exit(1)
 
 if bad:

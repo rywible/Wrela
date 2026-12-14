@@ -4,6 +4,23 @@ open Lake DSL
 
 package wrelaSpec where
 
+-- Five acyclic deep-architecture libraries (Phases 33–39)
+@[default_target]
+lean_lib WrelaCore where
+
+@[default_target]
+lean_lib WrelaLang where
+
+@[default_target]
+lean_lib WrelaIR where
+
+@[default_target]
+lean_lib WrelaBackends where
+
+@[default_target]
+lean_lib WrelaVerify where
+
+-- Legacy compatibility umbrella (migrated incrementally through Phases 34–39)
 @[default_target]
 lean_lib WrelaSpec where
 

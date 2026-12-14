@@ -4,8 +4,8 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 cd "$SCRIPT_DIR"
 
-echo "[1/3] Building WrelaSpec and WrelaFfi static archives..."
-lake build WrelaSpec:static WrelaFfi:static
+echo "[1/3] Building WrelaCore, WrelaSpec, and WrelaFfi static archives..."
+lake build WrelaCore:static WrelaSpec:static WrelaFfi:static
 
 LEAN_SYSROOT="$(lake env lean --print-prefix)"
 OUT_DIR="$SCRIPT_DIR/.lake/build/lib"
@@ -19,6 +19,7 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
     "$SCRIPT_DIR/ffi/wrela_ffi_shim.c" \
     -Wl,-force_load,"$OUT_DIR/libwrelaSpec_WrelaFfi.a" \
     "$OUT_DIR/libwrelaSpec_WrelaSpec.a" \
+    "$OUT_DIR/libwrelaSpec_WrelaCore.a" \
     -L"$LEAN_SYSROOT/lib/lean" \
     -lleanshared -lInit_shared \
     -Wl,-rpath,"$LEAN_SYSROOT/lib/lean" \
@@ -32,6 +33,7 @@ else
     "$SCRIPT_DIR/ffi/wrela_ffi_shim.c" \
     -Wl,--whole-archive "$OUT_DIR/libwrelaSpec_WrelaFfi.a" -Wl,--no-whole-archive \
     "$OUT_DIR/libwrelaSpec_WrelaSpec.a" \
+    "$OUT_DIR/libwrelaSpec_WrelaCore.a" \
     -L"$LEAN_SYSROOT/lib/lean" \
     -lleanshared -lInit_shared \
     -Wl,-rpath,"$LEAN_SYSROOT/lib/lean" \

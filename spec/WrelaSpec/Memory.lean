@@ -6,10 +6,22 @@ import WrelaSpec.Types
 
 namespace WrelaSpec
 
-/-- The six buffer segments. -/
-inductive Segment where
-  | state | input | table | output | evalSeg | scratch
-  deriving DecidableEq, Repr, Inhabited
+export WrelaCore (
+  Segment Segment.state Segment.input Segment.table Segment.output Segment.evalSeg Segment.scratch
+  segSize Mem Mem.WFSz Mem.WF Mem.readSpan Mem.writeSpan
+  zeroBytes defaultMem getSeg setSeg
+  getSeg_setSeg_ne getSeg_setSeg_self setSeg_setSeg_comm setSeg_setSeg_self
+  stateHashBytes stateHash stateHashBytes_empty stateHashBytes_zero_byte
+  stateHash_depends_only_on_state defaultMem_seg_length defaultMem_WF
+  setSeg_WFSz setSeg_WF
+  spliceSlice spliceSlice_length spliceSlice_getElem
+  list_drop_take_write_same list_drop_take_write_disj list_write_commute_disj
+  ByteSpan MemLens
+  writeSpan_preserves_seg_length writeSpan_preserves_other_seg
+  writeSpan_preserves_WFSz writeSpan_preserves_WFLayout
+  readSpan_writeSpan_same readSpan_writeSpan_disjoint
+  writeSpan_commute_disjoint writeSpan_commute_disjoint_stateHash
+)
 
 /-- The five function kinds. -/
 inductive FnKind where
@@ -47,57 +59,6 @@ def canRead (k : FnKind) (s : Segment) : Bool :=
 
 def canWrite (k : FnKind) (s : Segment) : Bool :=
   canAccess k s == .write
-
-/-- Canonical segment sizes (bytes) frozen for the ABI. -/
-def segSize : Segment → Nat
-  | .state => 1024 | .input => 1024 | .table => 4096
-  | .output => 1024 | .evalSeg => 256 | .scratch => 256
-
-/-- Whole-program memory: one byte array per segment (a structure, so
-    segment-wise equational lemmas hold by `cases`). -/
-structure Mem where
-  state : ByteArray
-  input : ByteArray
-  table : ByteArray
-  output : ByteArray
-  evalSeg : ByteArray
-  scratch : ByteArray
-  deriving DecidableEq, Inhabited
-
-def zeroBytes (n : Nat) : ByteArray :=
-  ofBytesList (List.replicate n 0)
-
-def defaultMem : Mem where
-  state := zeroBytes (segSize .state)
-  input := zeroBytes (segSize .input)
-  table := zeroBytes (segSize .table)
-  output := zeroBytes (segSize .output)
-  evalSeg := zeroBytes (segSize .evalSeg)
-  scratch := zeroBytes (segSize .scratch)
-
-def getSeg : Mem → Segment → ByteArray
-  | m, .state => m.state
-  | m, .input => m.input
-  | m, .table => m.table
-  | m, .output => m.output
-  | m, .evalSeg => m.evalSeg
-  | m, .scratch => m.scratch
-
-def setSeg : Mem → Segment → ByteArray → Mem
-  | m, .state, bs => { m with state := bs }
-  | m, .input, bs => { m with input := bs }
-  | m, .table, bs => { m with table := bs }
-  | m, .output, bs => { m with output := bs }
-  | m, .evalSeg, bs => { m with evalSeg := bs }
-  | m, .scratch, bs => { m with scratch := bs }
-
-theorem getSeg_setSeg_ne {m : Mem} {s t : Segment} (h : s ≠ t)
-    (bs : ByteArray) : getSeg (setSeg m s bs) t = getSeg m t := by
-  cases s <;> cases t <;> simp_all [getSeg, setSeg]
-
-theorem getSeg_setSeg_self (m : Mem) (s : Segment) (bs : ByteArray) :
-    getSeg (setSeg m s bs) s = bs := by
-  cases s <;> rfl
 
 /-- A typed byte slice into one segment. -/
 structure SliceRef where
@@ -357,38 +318,13 @@ theorem storeBytesDisjoint_some_disjoint {k : FnKind} {m m' : Mem}
     exact h3.2 o ho
   · rw [ite_eq_right hc] at h; cases h
 
-/-- FNV-1a 64 over the state segment: the exact byte-level hash that
-    the host recomputes after every `step`. -/
-def stateHashBytes (bs : ByteArray) : BitVec 64 :=
-  (byteList bs).foldl (fun h b =>
-    BitVec.ofNat 64 (((h ^^^ BitVec.ofNat 64 b.toNat).toNat *
-      1099511628211) % 2 ^ 64))
-    (BitVec.ofNat 64 14695981039346656037)
-
-def stateHash (m : Mem) : BitVec 64 :=
-  stateHashBytes (getSeg m .state)
-
-theorem stateHashBytes_empty :
-    stateHashBytes (ofBytesList []) = BitVec.ofNat 64 14695981039346656037 := by
-  decide
-
-theorem stateHashBytes_zero_byte :
-    stateHashBytes (ofBytesList [0]) =
-      BitVec.ofNat 64 12638153115695167455 := by
-  decide
-
-theorem stateHash_depends_only_on_state {a b : Mem}
-    (h : getSeg a .state = getSeg b .state) :
-    stateHash a = stateHash b := by
-  unfold stateHash; rw [h]
-
 theorem scratch_store_preserves_stateHash {k : FnKind} {m m' : Mem}
     {s : SliceRef} {bs : ByteArray} {others : List SliceRef}
     (hseg : s.seg = .scratch)
     (h : storeBytes k m s bs others = some m') :
     stateHash m' = stateHash m := by
   apply stateHash_depends_only_on_state
-  have hne : s.seg ≠ Segment.state := by rw [hseg]; decide
+  have hne : s.seg ≠ .state := by rw [hseg]; decide
   exact storeBytes_preserves_other_seg hne h
 
 theorem eval_store_preserves_stateHash {k : FnKind} {m m' : Mem}
@@ -397,70 +333,8 @@ theorem eval_store_preserves_stateHash {k : FnKind} {m m' : Mem}
     (h : storeBytes k m s bs others = some m') :
     stateHash m' = stateHash m := by
   apply stateHash_depends_only_on_state
-  have hne : s.seg ≠ Segment.state := by rw [hseg]; decide
+  have hne : s.seg ≠ .state := by rw [hseg]; decide
   exact storeBytes_preserves_other_seg hne h
-
-theorem defaultMem_seg_length (s : Segment) :
-    (byteList (getSeg defaultMem s)).length = segSize s := by
-  cases s with
-  | state =>
-      show (byteList (zeroBytes (segSize .state))).length = segSize .state
-      unfold zeroBytes
-      rw [byteList_ofBytesList, List.length_replicate]
-  | input =>
-      show (byteList (zeroBytes (segSize .input))).length = segSize .input
-      unfold zeroBytes
-      rw [byteList_ofBytesList, List.length_replicate]
-  | table =>
-      show (byteList (zeroBytes (segSize .table))).length = segSize .table
-      unfold zeroBytes
-      rw [byteList_ofBytesList, List.length_replicate]
-  | output =>
-      show (byteList (zeroBytes (segSize .output))).length = segSize .output
-      unfold zeroBytes
-      rw [byteList_ofBytesList, List.length_replicate]
-  | evalSeg =>
-      show (byteList (zeroBytes (segSize .evalSeg))).length = segSize .evalSeg
-      unfold zeroBytes
-      rw [byteList_ofBytesList, List.length_replicate]
-  | scratch =>
-      show (byteList (zeroBytes (segSize .scratch))).length = segSize .scratch
-      unfold zeroBytes
-      rw [byteList_ofBytesList, List.length_replicate]
-
-/-! Segment lifecycle invariant: segments have fixed canonical sizes
-    for the whole program lifetime (no segment ever grows or shrinks;
-    `memory.grow` is rejected by the audited-Wasm decoder in Phase 7). -/
-
-/-- Parameterized well-formedness of a whole-program memory under any
-    segment-size table `sz : Segment → Nat`. -/
-def Mem.WFSz (sz : Segment → Nat) (m : Mem) : Prop :=
-  ∀ s : Segment, (byteList (getSeg m s)).length = sz s
-
-/-- Well-formedness of a whole-program memory: every segment has its
-    canonical frozen size. -/
-def Mem.WF (m : Mem) : Prop :=
-  m.WFSz segSize
-
-theorem defaultMem_WF : defaultMem.WF :=
-  fun s => defaultMem_seg_length s
-
-theorem setSeg_WFSz {sz : Segment → Nat} {m : Mem} (hm : m.WFSz sz)
-    {s : Segment} {bs : ByteArray} (hbs : (byteList bs).length = sz s) :
-    (setSeg m s bs).WFSz sz := by
-  intro t
-  by_cases hts : t = s
-  · subst hts
-    rw [getSeg_setSeg_self]
-    exact hbs
-  · have hne : s ≠ t := fun h => hts h.symm
-    rw [getSeg_setSeg_ne hne]
-    exact hm t
-
-theorem setSeg_WF {m : Mem} (hm : m.WF) {s : Segment} {bs : ByteArray}
-    (hbs : (byteList bs).length = segSize s) :
-    (setSeg m s bs).WF :=
-  setSeg_WFSz hm hbs
 
 theorem writeSegBytes_WFSz {sz : Segment → Nat} {m : Mem} (hm : m.WFSz sz)
     {s : SliceRef} {bs : List UInt8}
