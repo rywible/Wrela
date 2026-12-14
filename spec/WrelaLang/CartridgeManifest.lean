@@ -3,7 +3,7 @@
 
   Emits a deterministic, self-describing ABI manifest for every elaborated `.Wrela 2.0` world:
   - `MemoryLayout` (`stateBytes`, `inputBytes`, `tableBytes`, `outputBytes`, `evalBytes`, `scratchBytes`)
-  - Named `SoaColumn`s (`colName`, `seg`, `elemTy`, `elemBytes`, `card`, `off`, `bytes`)
+  - Named `SoaColumn`s (`colName`, `seg`, `elemTy`, `elemBytes`, `elemMult`, `card`, `off`, `bytes`)
   - Named `PoolManifest` descriptors (`count`, `freeHead`, `activeMask`, `freeNext`, `gen` offsets)
   - Named `ChannelManifest` descriptors (`@input`/`@output`, `cap`, `head`, `tail`, `count`, `ringCols`)
   - Named `HTableManifest` descriptors (`cap`, `probeBound`, `occupied`, `keyCols`, `valCols`)
