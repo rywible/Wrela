@@ -1,0 +1,31 @@
+// Wrela 2.0 Port of cartridges/bench/phase18_sheaf_mera_bench.Wrela (620 LOC -> 32 LOC, 5.2%)
+world Phase18SheafMeraV2 {
+  index Node = fin(8);
+  index Edge = neighbors(Node, radius: 1);
+  clock fast = @1x;
+  clock slow = @16x;
+
+  field stalk[Node] : i32 = 10;
+  field coarse[Node] : i32 = 0;
+
+  step coboundary_mix(v: i32) -> i32 {
+    (((v + 1) & 255) + 0)
+  }
+
+  dynamics sheaf_fast @fast (locality: 1, rewind: landauer) {
+    for (u, v): Edge {
+      let q = (prev stalk[u] - prev stalk[v]) >> 2;
+      flux stalk[u -> v] = q;
+    }
+  }
+
+  dynamics mera_slow @slow (locality: 0, rewind: landauer) {
+    for n: Node {
+      let m = coboundary_mix(hold(stalk[n]));
+      shear coarse[n] ^= m;
+    }
+  }
+
+  law sheaf_total { reduce(+, 0, for n: Node => stalk[n]) == 80; }
+  probe coarse_sum { reduce(+, 0, for n: Node => coarse[n]); }
+}

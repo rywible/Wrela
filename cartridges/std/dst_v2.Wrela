@@ -1,0 +1,39 @@
+// Wrela 2.0 Standard Library - Deterministic Simulation Testing & Browser SeedBundle Template
+world StdDstV2 {
+  index Lane = fin(8);
+  clock tick = @1x;
+
+  field quota[Lane] : i32 = 10;
+  field accum[Lane] : i32 = 0;
+
+  step mix_lane(x: i32) -> i32 {
+    ((x ^ 17) & 255) + 0
+  }
+
+  dynamics step_dst @tick (locality: 0, rewind: landauer) {
+    for l: Lane {
+      let m = mix_lane(quota[l]);
+      shear accum[l] += m;
+    }
+  }
+
+  law quota_invariant {
+    reduce(+, 0, for l: Lane => quota[l]) == 80;
+  }
+
+  probe accum_checksum {
+    reduce(+, 0, for l: Lane => accum[l]);
+  }
+
+  bundle dst_seed_bundle {
+    budget: 2 MB;
+    grow: 60s @tick;
+    primer: "primers/std_dst.bin";
+    lineage_proof: ivc_hypernova(every: 100);
+    seed_url: hex16;
+  }
+
+  test dst_100k(seeds: 100000, ticks: 100) {
+    assert quota_invariant;
+  }
+}

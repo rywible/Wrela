@@ -1,0 +1,40 @@
+// Wrela 2.0 Standard Library - Geometry (Pure Integer 3D CSG SDF & Raymarch Helpers)
+world StdGeometry {
+  index Probe = fin(8);
+  clock fast = @1x;
+
+  field query_x[Probe] : fix16 = 0;
+  field dist_out[Probe] : fix16 = 0;
+
+  shape unit_room(p: vec3<fix16>) -> fix16 {
+    let outer = box(16, 16, 16);
+    let cavity = sphere(6);
+    eval(outer \ cavity, p);
+  }
+
+  shape column_grid(p: vec3<fix16>) -> fix16 {
+    let pillar = box(2, 12, 2);
+    eval(pillar @ rep(8, 8, 8) | sphere(4), p);
+  }
+
+  step clamp_sdf(d: i32) -> i32 {
+    ((d & 4095) + 0)
+  }
+
+  dynamics march_probes @fast (locality: 0, rewind: landauer) {
+    for i: Probe {
+      let d0 = unit_room(query_x[i]);
+      let d1 = column_grid(query_x[i]);
+      let c = clamp_sdf(d0 ^ d1);
+      shear dist_out[i] += c;
+    }
+  }
+
+  law query_preserved {
+    reduce(+, 0, for i: Probe => query_x[i]) == 0;
+  }
+
+  probe total_dist {
+    reduce(+, 0, for i: Probe => dist_out[i]);
+  }
+}

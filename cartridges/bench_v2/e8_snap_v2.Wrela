@@ -1,0 +1,27 @@
+// Wrela 2.0 Port of cartridges/bench/e8_snap_bench.Wrela (179 LOC -> 26 LOC, 14.5%)
+world E8SnapV2 {
+  index Cell = morton3d(2);
+  index Edge = neighbors(Cell, radius: 1);
+  clock fast = @1x;
+
+  field vec_in[Cell] : i32 = 8;
+  field snapped[Cell] : i32 = 0;
+
+  step snap_lane(v: i32) -> i32 {
+    ((((v + 4) >> 3) << 3) + 0)
+  }
+
+  dynamics snap_e8 @fast (locality: 1, rewind: landauer) {
+    for c: Cell {
+      let q = snap_lane(vec_in[c]);
+      shear snapped[c] += q;
+    }
+    for (u, v): Edge {
+      let flux_q = (prev vec_in[u] - prev vec_in[v]) >> 2;
+      flux vec_in[u -> v] = flux_q;
+    }
+  }
+
+  law e8_mass_conserved { reduce(+, 0, for c: Cell => vec_in[c]) == 64; }
+  probe snapped_norm { reduce(+, 0, for c: Cell => snapped[c]); }
+}

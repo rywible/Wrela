@@ -1,0 +1,36 @@
+// Wrela 2.0 Port of cartridges/bench/tier_l_bench.Wrela (310 LOC -> 33 LOC, 10.6%)
+world TierLV2 {
+  index Cell = fin(16);
+  index Edge = neighbors(Cell, radius: 1);
+  pool Agent = active(max: 4);
+  clock fast = @1x;
+  clock slow = @16x;
+
+  field energy[Cell] : i32 = 16;
+  field history[Cell] : i32 = 0;
+  entity walker[Agent] { pos : i32; vel : i32; }
+  channel out_pos[cap: 8] : i32 @output;
+
+  step step_vel(v: i32) -> i32 {
+    ((v & 127) + 0)
+  }
+
+  dynamics tier_l_fast @fast (locality: 1, rewind: landauer) {
+    for a: Agent {
+      let dv = step_vel(walker[a].vel);
+      shear walker[a].pos += dv;
+      push out_pos(walker[a].pos);
+    }
+    for (u, v): Edge {
+      let q = (prev energy[u] - prev energy[v]) >> 3;
+      flux energy[u -> v] = q;
+    }
+  }
+
+  dynamics tier_l_slow @slow (locality: 0, rewind: landauer) {
+    for c: Cell { shear history[c] ^= hold(energy[c]); }
+  }
+
+  law energy_closed { reduce(+, 0, for c: Cell => energy[c]) == 256; }
+  probe total_pos { reduce(+, 0, for a: Agent => walker[a].pos); }
+}

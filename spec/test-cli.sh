@@ -419,4 +419,103 @@ assert j_rvsdg["declMeta"]["tags"]["dynamics"] == ["phys"], j_rvsdg["declMeta"]
 print("ok phase25 decl-default compile --target both & tune invariance")
 PYEOF
 
+# Phase 26: Declarative SeedBundle lowering (`lower-bundle`) & Gödel Machine (`decl-godel-check`)
+cat > "$TMP/p26_cur.Wrela" <<'WRELA'
+world Phase26Cli {
+  index Cell = fin(4);
+  clock fast = @1x;
+  field heat[Cell] : i32 = 5;
+  field acc[Cell] : i32 = 0;
+  step bump(x: i32) -> i32 { (x & 255) + 0 }
+  dynamics phys @fast (locality: 0, rewind: landauer) {
+    for c: Cell {
+      let b = bump(heat[c]);
+      shear acc[c] += b;
+    }
+  }
+  law heat_total { reduce(+, 0, for c: Cell => heat[c]) == 20; }
+  tune sched0 { phys: stoke(16); }
+  bundle sim_seed {
+    budget: 2 MB;
+    grow: 60s @fast;
+    primer: "primers/base.bin";
+    lineage_proof: ivc_hypernova(every: 100);
+    seed_url: hex16;
+  }
+}
+WRELA
+cat > "$TMP/p26_cand_ok.Wrela" <<'WRELA'
+world Phase26Cli {
+  index Cell = fin(4);
+  clock fast = @1x;
+  field heat[Cell] : i32 = 5;
+  field acc[Cell] : i32 = 0;
+  step bump(x: i32) -> i32 { (x & 127) + 0 }
+  dynamics phys @fast (locality: 0, rewind: landauer) {
+    for c: Cell {
+      let b = bump(heat[c]);
+      shear acc[c] += b;
+    }
+  }
+  law heat_total { reduce(+, 0, for c: Cell => heat[c]) == 20; }
+  tune sched1 { phys: stoke(64); }
+  bundle sim_seed {
+    budget: 2 MB;
+    grow: 60s @fast;
+    primer: "primers/base.bin";
+    lineage_proof: ivc_hypernova(every: 100);
+    seed_url: hex16;
+  }
+}
+WRELA
+cat > "$TMP/p26_cand_hostile_law.Wrela" <<'WRELA'
+world Phase26Cli {
+  index Cell = fin(4);
+  clock fast = @1x;
+  field heat[Cell] : i32 = 5;
+  field acc[Cell] : i32 = 0;
+  step bump(x: i32) -> i32 { (x & 127) + 0 }
+  dynamics phys @fast (locality: 0, rewind: landauer) {
+    for c: Cell {
+      let b = bump(heat[c]);
+      shear acc[c] += b;
+    }
+  }
+  law heat_total { 1 == 1; }
+  tune sched1 { phys: stoke(64); }
+  bundle sim_seed {
+    budget: 2 MB;
+    grow: 60s @fast;
+    primer: "primers/base.bin";
+    lineage_proof: ivc_hypernova(every: 100);
+    seed_url: hex16;
+  }
+}
+WRELA
+"$EXE" lower-bundle --source "$TMP/p26_cur.Wrela" --payload-bytes 8192 --out "$TMP/p26_b.wasm" --wgsl-out "$TMP/p26_b.wgsl" > "$TMP/p26_b.json" || fail "phase26 lower-bundle ok"
+if "$EXE" lower-bundle --source "$TMP/p26_cur.Wrela" --payload-bytes 2097153 > "$TMP/p26_b_over.json"; then
+  fail "phase26 lower-bundle oversized must fail"
+fi
+"$EXE" decl-godel-check --source "$TMP/p26_cur.Wrela" --cand "$TMP/p26_cand_ok.Wrela" \
+  --trace "t1:0:seqL:0:-:add_i32_zero_r" --strict-prod \
+  --out "$TMP/p26_g.wasm" --wgsl-out "$TMP/p26_g.wgsl" > "$TMP/p26_g.json" || fail "phase26 decl-godel-check valid"
+if "$EXE" decl-godel-check --source "$TMP/p26_cur.Wrela" --cand "$TMP/p26_cand_hostile_law.Wrela" > "$TMP/p26_g_bad.json"; then
+  fail "phase26 decl-godel-check hostile law mutation must fail"
+fi
+python3 - "$TMP" <<'PYEOF'
+import json, pathlib, sys
+tmp = pathlib.Path(sys.argv[1])
+jb = json.loads((tmp / "p26_b.json").read_text())
+jbo = json.loads((tmp / "p26_b_over.json").read_text())
+jg = json.loads((tmp / "p26_g.json").read_text())
+jgb = json.loads((tmp / "p26_g_bad.json").read_text())
+assert jb["ok"] and jb["manifest"]["bundleName"] == "sim_seed" and jb["manifest"]["bundleBytes"] == 8192, jb
+assert jb["manifest"]["budgetBytes"] == 2097152 and jb["wgslZeroFloatAudit"] is True, jb
+assert jbo["ok"] is False and jbo["stage"] == "lower-bundle", jbo
+assert jg["ok"] and jg["mode"] == "optimized" and jg["layoutPreserved"] is True and jg["lawsPreserved"] is True, jg
+assert jg["wgslZeroFloatAudit"] is True and (tmp / "p26_g.wasm").read_bytes()[:4] == b"\x00asm", jg
+assert jgb["ok"] is False and jgb["stage"] == "decl-godel-check", jgb
+print("ok phase26 lower-bundle & decl-godel-check")
+PYEOF
+
 echo "all CLI tests passed"
