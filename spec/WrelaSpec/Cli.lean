@@ -39,6 +39,7 @@ import WrelaSpec.Schedules
 import WrelaSpec.LandauerGodel
 import WrelaSpec.CompileWgsl
 import WrelaSpec.DeclRender
+import WrelaSpec.DeclCheck
 
 namespace WrelaSpec
 
@@ -1620,6 +1621,43 @@ def declGenCovCmd (args : List String) : IO UInt32 := do
         "\",\"fullCoverage\":" ++ boolStr full ++ "}")
       if okCount == count && full then return 0 else IO.Process.exit 1
 
+/-- Phase 23: declarative `.Wrela 2.0` static type, index-set, clock, shear, flux,
+    SOAC, capacity, and locality checker CLI (`check-decl --source F`). -/
+def checkDeclCmd (args : List String) : IO UInt32 := do
+  match flagVal args "--source" with
+  | none => usage "check-decl --source F"
+  | some sp => do
+      match ← readFileBytes sp with
+      | none => do
+          IO.println "{\"ok\":false,\"stage\":\"io\"}"
+          IO.Process.exit 1
+      | some bs => do
+          match declLex bs with
+          | none => do
+              IO.println "{\"ok\":false,\"stage\":\"decl-lex\"}"
+              IO.Process.exit 1
+          | some toks => do
+              match declParse toks with
+              | none => do
+                  IO.println ("{\"ok\":false,\"stage\":\"decl-parse\",\"tokenCount\":" ++ toString toks.length ++ "}")
+                  IO.Process.exit 1
+              | some (prog, _) => do
+                  let rep := checkDeclProgReport prog
+                  IO.println ("{\"ok\":" ++ boolStr rep.ok ++
+                    ",\"world\":\"" ++ escapeJson prog.name ++
+                    "\",\"envOk\":" ++ boolStr rep.envOk ++
+                    ",\"indexBoundsOk\":" ++ boolStr rep.indexBoundsOk ++
+                    ",\"clocksOk\":" ++ boolStr rep.clocksOk ++
+                    ",\"shearOk\":" ++ boolStr rep.shearOk ++
+                    ",\"fluxOk\":" ++ boolStr rep.fluxOk ++
+                    ",\"soacOk\":" ++ boolStr rep.soacOk ++
+                    ",\"poolChannelOk\":" ++ boolStr rep.poolChannelOk ++
+                    ",\"plasticityOk\":" ++ boolStr rep.plasticityOk ++
+                    ",\"localityOk\":" ++ boolStr rep.localityOk ++
+                    ",\"inferredLocality\":" ++ toString rep.inferredLocality ++
+                    ",\"firstFailure\":\"" ++ escapeJson rep.firstFailure ++ "\"}")
+                  if rep.ok then return 0 else IO.Process.exit 1
+
 def cliMain (args : List String) : IO UInt32 :=
   match args with
   | "gen" :: rest => genCmd rest
@@ -1627,6 +1665,7 @@ def cliMain (args : List String) : IO UInt32 :=
   | "parse-check" :: rest => parseCheckCmd rest
   | "parse-decl" :: rest => parseDeclCmd rest
   | "decl-gen-cov" :: rest => declGenCovCmd rest
+  | "check-decl" :: rest => checkDeclCmd rest
   | "verify" :: rest => verifyCmd rest
   | "compile" :: rest => compileCmd rest
   | "compile-wgsl" :: rest => compileWgslCmd rest
@@ -1634,7 +1673,7 @@ def cliMain (args : List String) : IO UInt32 :=
   | "export-rules" :: _ => exportRulesCmd
   | "export-rvsdg" :: rest => exportRvsdgCmd rest
   | "worker" :: _ => workerLoop
-  | _ => usage "<gen|eval|parse-check|parse-decl|decl-gen-cov|verify|compile|compile-wgsl|godel-check|export-rules|export-rvsdg|worker> [options]"
+  | _ => usage "<gen|eval|parse-check|parse-decl|decl-gen-cov|check-decl|verify|compile|compile-wgsl|godel-check|export-rules|export-rvsdg|worker> [options]"
 
 theorem hexEncode_example : hexEncode [171, 5] = "ab05" := by
   decide

@@ -215,4 +215,69 @@ fi
 grep -q '"stage":"decl-lex"' "$TMP/decl_nonascii.json" || fail "parse-decl nonascii stage"
 echo "ok phase22 parse-decl & decl-gen-cov"
 
+# Phase 23: Declarative `.Wrela 2.0` static checker (`check-decl`)
+cat > "$TMP/p23_good.Wrela" <<'WRELA'
+world GoodPhys {
+  index Cell = morton3d(8);
+  index Edge = neighbors(Cell, radius: 1);
+  pool Agent = active(max: 16);
+  clock fast = @1x;
+  clock slow = @16x;
+  field heat[Cell] : i32 = 100;
+  field trace[Cell] : i32 = 0;
+  entity body[Agent] { pos : i32; vel : i32; }
+  dynamics step_fast @fast (locality: 1, rewind: landauer) {
+    for a: Agent { shear body[a].pos += body[a].vel; }
+    for (u, v): Edge {
+      let q = (prev heat[u] - prev heat[v]) >> 4;
+      flux heat[u -> v] = q;
+    }
+  }
+  dynamics step_slow @slow (locality: 0, rewind: landauer) {
+    for c: Cell { shear trace[c] ^= hold(heat[c]); }
+  }
+  law energy_closed {
+    reduce(+, 0, for c: Cell => heat[c]) == 51200;
+  }
+}
+WRELA
+"$EXE" check-decl --source "$TMP/p23_good.Wrela" > "$TMP/p23_good.json" || fail "check-decl good exit"
+grep -q '"ok":true' "$TMP/p23_good.json" || fail "check-decl good ok"
+grep -q '"inferredLocality":1' "$TMP/p23_good.json" || fail "check-decl good locality"
+
+cat > "$TMP/p23_bad_idx.Wrela" <<'WRELA'
+world BadIdx {
+  index Cell = fin(8);
+  pool Agent = active(max: 16);
+  clock fast = @1x;
+  field heat[Cell] : i32 = 0;
+  dynamics d @fast (locality: 0, rewind: landauer) {
+    for a: Agent { let x = heat[a]; }
+  }
+}
+WRELA
+if "$EXE" check-decl --source "$TMP/p23_bad_idx.Wrela" > "$TMP/p23_bad_idx.json"; then
+  fail "check-decl out-of-set index should fail"
+fi
+grep -q '"firstFailure":"index-bounds"' "$TMP/p23_bad_idx.json" || fail "check-decl bad idx stage"
+
+cat > "$TMP/p23_bad_shear.Wrela" <<'WRELA'
+world BadShear {
+  index Cell = fin(8);
+  clock fast = @1x;
+  field heat[Cell] : i32 = 1;
+  dynamics d @fast (locality: 0, rewind: landauer) {
+    for c: Cell {
+      let tmp = heat[c];
+      shear heat[c] += tmp;
+    }
+  }
+}
+WRELA
+if "$EXE" check-decl --source "$TMP/p23_bad_shear.Wrela" > "$TMP/p23_bad_shear.json"; then
+  fail "check-decl let-aliased self-referential shear should fail"
+fi
+grep -q '"firstFailure":"shear-bijective"' "$TMP/p23_bad_shear.json" || fail "check-decl bad shear stage"
+echo "ok phase23 check-decl"
+
 echo "all CLI tests passed"
