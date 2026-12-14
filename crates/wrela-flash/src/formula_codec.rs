@@ -201,6 +201,13 @@ pub fn fit_wht_topk(weights: &[i32], n: usize, max_k: usize) -> Result<WhtFormul
         return Err(FormulaError::InvalidDimensions(n, n));
     }
     let k = max_k.min(MAX_WHT_TERMS);
+    if k == 0 {
+        return Ok(WhtFormula {
+            rows: n,
+            cols: n,
+            terms: Vec::new(),
+        });
+    }
     let mut spec: Vec<i64> = weights.iter().map(|&w| w as i64).collect();
     fwht_2d_inplace(&mut spec, n);
 
@@ -262,12 +269,9 @@ pub fn fit_wht_topk(weights: &[i32], n: usize, max_k: usize) -> Result<WhtFormul
     Ok(WhtFormula { rows: n, cols: n, terms })
 }
 
-/// Expand a `WhtFormula` into its dense `rows x cols` integer matrix (`O(N^2 * k)` baseline).
-/// Used as reference ground truth and for exact residual extraction.
-pub fn expand_wht(f: &WhtFormula) -> Vec<i32> {
+/// Exact `i64` expansion of a `WhtFormula` without `i32` truncation.
+pub fn expand_wht_i64(f: &WhtFormula) -> Vec<i64> {
     if f.rows.is_power_of_two() && f.cols.is_power_of_two() && f.rows == f.cols {
-        // Fast exact 2D inverse WHT expansion: place `coeff` at `(u, v)` and run 2D FWHT!
-        // Because `W(i, j) = sum_{u,v} coeff[u,v] * (-1)^(<u,i> ^ <v,j>) = (H * C * H^T)[i, j]`!
         let n = f.rows;
         let mut buf = vec![0i64; n * n];
         for t in &f.terms {
@@ -276,19 +280,25 @@ pub fn expand_wht(f: &WhtFormula) -> Vec<i32> {
             }
         }
         fwht_2d_inplace(&mut buf, n);
-        return buf.into_iter().map(|v| v as i32).collect();
+        return buf;
     }
-    let mut out = vec![0i32; f.rows * f.cols];
+    let mut out = vec![0i64; f.rows * f.cols];
     for i in 0..f.rows {
         for j in 0..f.cols {
             let mut acc = 0i64;
             for t in &f.terms {
                 acc += (t.coeff as i64) * wht_sign(t.u, i as u32) * wht_sign(t.v, j as u32);
             }
-            out[i * f.cols + j] = acc as i32;
+            out[i * f.cols + j] = acc;
         }
     }
     out
+}
+
+/// Expand a `WhtFormula` into its dense `rows x cols` integer matrix (`O(N^2 * k)` baseline).
+/// Used as reference ground truth and for exact residual extraction.
+pub fn expand_wht(f: &WhtFormula) -> Vec<i32> {
+    expand_wht_i64(f).into_iter().map(|v| v as i32).collect()
 }
 
 /// Zero-allocation dual-space `O(N log N + k)` evaluation of `y = P_wht * x` into caller-provided
@@ -791,12 +801,51 @@ pub fn decode_lobe_meta(meta: &LobeMetaFormula, delta: &BlockFormulaDelta) -> Re
     })
 }
 
-/// Deserialize a `PackedLobe` from its compact wire bytes.
+fn push_varint_u64(out: &mut Vec<u8>, mut v: u64) {
+    loop {
+        let byte = (v & 0x7f) as u8;
+        v >>= 7;
+        if v == 0 {
+            out.push(byte);
+            break;
+        } else {
+            out.push(byte | 0x80);
+        }
+    }
+}
+
+fn read_varint_u64(src: &[u8], pos: &mut usize) -> Result<u64, FormulaError> {
+    let mut shift = 0u32;
+    let mut out = 0u64;
+    loop {
+        if *pos >= src.len() {
+            return Err(FormulaError::TruncatedPayload("varint_u64"));
+        }
+        let b = src[*pos];
+        *pos += 1;
+        out |= ((b & 0x7f) as u64) << shift;
+        if (b & 0x80) == 0 {
+            return Ok(out);
+        }
+        shift += 7;
+        if shift >= 64 {
+            return Err(FormulaError::CorruptResidual("varint_u64 overflow"));
+        }
+    }
+}
+
+/// Deserialize a `PackedLobe` from its compact wire bytes (bounds-checked, no untrusted pre-allocation).
 pub fn unpack_lobe_wire(wire: &[u8]) -> Result<(LobeMetaFormula, Vec<BlockFormulaDelta>), FormulaError> {
     let mut pos = 0usize;
     let rows = read_varint_u32(wire, &mut pos)? as usize;
     let cols = read_varint_u32(wire, &mut pos)? as usize;
+    if rows == 0 || cols == 0 || rows > u16::MAX as usize || cols > u16::MAX as usize {
+        return Err(FormulaError::InvalidDimensions(rows, cols));
+    }
     let base_len = read_varint_u32(wire, &mut pos)? as usize;
+    if base_len > MAX_WHT_TERMS || base_len.saturating_mul(3) > wire.len().saturating_sub(pos) {
+        return Err(FormulaError::TruncatedPayload("lobe base_terms"));
+    }
     let mut base_terms = Vec::with_capacity(base_len);
     for _ in 0..base_len {
         let u = read_varint_u32(wire, &mut pos)?;
@@ -805,6 +854,10 @@ pub fn unpack_lobe_wire(wire: &[u8]) -> Result<(LobeMetaFormula, Vec<BlockFormul
         base_terms.push(WhtTerm { u, v, coeff });
     }
     let num_blocks = read_varint_u32(wire, &mut pos)? as usize;
+    let min_bytes_per_block = base_len.saturating_add(1);
+    if num_blocks.saturating_mul(min_bytes_per_block) > wire.len().saturating_sub(pos) {
+        return Err(FormulaError::TruncatedPayload("lobe num_blocks"));
+    }
     let mut deltas = Vec::with_capacity(num_blocks);
     for _ in 0..num_blocks {
         let mut coeff_deltas = Vec::with_capacity(base_len);
@@ -812,6 +865,9 @@ pub fn unpack_lobe_wire(wire: &[u8]) -> Result<(LobeMetaFormula, Vec<BlockFormul
             coeff_deltas.push(zigzag_decode_u32(read_varint_u32(wire, &mut pos)?));
         }
         let extra_len = read_varint_u32(wire, &mut pos)? as usize;
+        if extra_len > MAX_WHT_TERMS || extra_len.saturating_mul(3) > wire.len().saturating_sub(pos) {
+            return Err(FormulaError::TruncatedPayload("lobe extra_terms"));
+        }
         let mut extra_terms = Vec::with_capacity(extra_len);
         for _ in 0..extra_len {
             let u = read_varint_u32(wire, &mut pos)?;
@@ -823,6 +879,9 @@ pub fn unpack_lobe_wire(wire: &[u8]) -> Result<(LobeMetaFormula, Vec<BlockFormul
             coeff_deltas,
             extra_terms,
         });
+    }
+    if pos != wire.len() {
+        return Err(FormulaError::CorruptResidual("trailing bytes in PackedLobe wire"));
     }
     Ok((LobeMetaFormula { rows, cols, base_terms }, deltas))
 }
@@ -1192,6 +1251,9 @@ pub fn tans32_decode(t: &InterleavedTans32) -> Result<Vec<i32>, FormulaError> {
             out.push(t.alphabet[s]);
         }
     }
+    if esc_cursor != t.escape_values.len() {
+        return Err(FormulaError::CorruptResidual("tANS unconsumed trailing escape values"));
+    }
     Ok(out)
 }
 
@@ -1270,6 +1332,22 @@ impl CompressedResidual {
 
     pub fn decode(&self) -> Result<Vec<SparseEntry>, FormulaError> {
         self.verify_digest()?;
+        if self.rows == 0
+            || self.cols == 0
+            || self.rows > u16::MAX as usize
+            || self.cols > u16::MAX as usize
+        {
+            return Err(FormulaError::InvalidDimensions(self.rows, self.cols));
+        }
+        let expected_universe = self
+            .rows
+            .checked_mul(self.cols)
+            .ok_or(FormulaError::InvalidDimensions(self.rows, self.cols))?;
+        if self.indices.universe as usize != expected_universe {
+            return Err(FormulaError::CorruptResidual(
+                "Elias-Fano universe does not match rows * cols",
+            ));
+        }
         let idxs = elias_fano_decode(&self.indices)?;
         let vals = tans32_decode(&self.values)?;
         if idxs.len() != vals.len() {
@@ -1362,25 +1440,40 @@ impl CompressedResidual {
             return Ok(out);
         }
         let universe = read_varint_u32(src, pos)?;
+        if rows == 0 || cols == 0 || rows > u16::MAX as usize || cols > u16::MAX as usize {
+            return Err(FormulaError::InvalidDimensions(rows, cols));
+        }
+        let expected_universe = rows
+            .checked_mul(cols)
+            .ok_or(FormulaError::InvalidDimensions(rows, cols))?;
+        if universe as usize != expected_universe {
+            return Err(FormulaError::CorruptResidual("wire universe != rows * cols"));
+        }
         if *pos >= src.len() {
             return Err(FormulaError::TruncatedPayload("elias_fano low_bits"));
         }
         let low_bits = src[*pos];
         *pos += 1;
         let low_len = read_varint_u32(src, pos)? as usize;
-        if *pos + low_len > src.len() {
+        if low_len > src.len().saturating_sub(*pos) {
             return Err(FormulaError::TruncatedPayload("elias_fano low_data"));
         }
         let low_data = src[*pos..*pos + low_len].to_vec();
         *pos += low_len;
         let high_len = read_varint_u32(src, pos)? as usize;
-        if *pos + high_len > src.len() {
+        if high_len > src.len().saturating_sub(*pos) {
             return Err(FormulaError::TruncatedPayload("elias_fano high_bits"));
         }
         let high_bits = src[*pos..*pos + high_len].to_vec();
         *pos += high_len;
 
         let alpha_len = read_varint_u32(src, pos)? as usize;
+        if alpha_len == 0
+            || alpha_len > TANS_PROB_SCALE as usize
+            || alpha_len.saturating_mul(2) > src.len().saturating_sub(*pos)
+        {
+            return Err(FormulaError::CorruptResidual("invalid wire tANS alphabet length"));
+        }
         let mut alphabet = Vec::with_capacity(alpha_len);
         for _ in 0..alpha_len {
             alphabet.push(zigzag_decode_u32(read_varint_u32(src, pos)?));
@@ -1395,29 +1488,34 @@ impl CompressedResidual {
         let mut running = 0u32;
         for lane in 0..TANS_LANES {
             if lane < active_lanes {
-                if *pos + 4 > src.len() {
+                if 4 > src.len().saturating_sub(*pos) {
                     return Err(FormulaError::TruncatedPayload("tans lane_state"));
                 }
                 lane_states[lane] = u32::from_le_bytes(src[*pos..*pos + 4].try_into().unwrap());
                 *pos += 4;
                 let len = read_varint_u32(src, pos)?;
-                running = running.saturating_add(len);
+                running = running
+                    .checked_add(len)
+                    .ok_or(FormulaError::CorruptResidual("tANS lane_offsets overflow"))?;
             }
             lane_offsets[lane + 1] = running;
         }
         let total_lane_bytes = running as usize;
-        if *pos + total_lane_bytes > src.len() {
+        if total_lane_bytes > src.len().saturating_sub(*pos) {
             return Err(FormulaError::TruncatedPayload("tans lane_bytes"));
         }
         let lane_bytes = src[*pos..*pos + total_lane_bytes].to_vec();
         *pos += total_lane_bytes;
 
         let esc_len = read_varint_u32(src, pos)? as usize;
+        if esc_len > count as usize || esc_len > src.len().saturating_sub(*pos) {
+            return Err(FormulaError::TruncatedPayload("tans escape_values"));
+        }
         let mut escape_values = Vec::with_capacity(esc_len);
         for _ in 0..esc_len {
             escape_values.push(zigzag_decode_u32(read_varint_u32(src, pos)?));
         }
-        if *pos + 8 > src.len() {
+        if 8 > src.len().saturating_sub(*pos) {
             return Err(FormulaError::TruncatedPayload("residual digest"));
         }
         let digest = u64::from_le_bytes(src[*pos..*pos + 8].try_into().unwrap());
@@ -1489,7 +1587,12 @@ impl FormulaSlab {
         max_wht_k: usize,
         max_tt_rank: usize,
     ) -> Result<Self, FormulaError> {
-        if rows == 0 || cols == 0 || weights.len() != rows * cols {
+        if rows == 0
+            || cols == 0
+            || rows > u16::MAX as usize
+            || cols > u16::MAX as usize
+            || weights.len() != rows.saturating_mul(cols)
+        {
             return Err(FormulaError::InvalidDimensions(rows, cols));
         }
         let wht = if rows == cols && rows.is_power_of_two() && max_wht_k > 0 {
@@ -1501,18 +1604,43 @@ impl FormulaSlab {
                 terms: Vec::new(),
             }
         };
-        let mut pred = expand_wht(&wht);
+        let mut pred_i64 = expand_wht_i64(&wht);
         let tt = if max_tt_rank > 0 {
-            let rem_after_wht: Vec<i32> = weights
-                .iter()
-                .zip(pred.iter())
-                .map(|(&w, &p)| w.wrapping_sub(p))
-                .collect();
+            let mut rem_after_wht = Vec::with_capacity(weights.len());
+            for (&w, &p) in weights.iter().zip(pred_i64.iter()) {
+                let diff = (w as i64) - p;
+                if diff < i32::MIN as i64 || diff > i32::MAX as i64 {
+                    return Err(FormulaError::CorruptResidual(
+                        "post-WHT residual exceeds i32 exact range",
+                    ));
+                }
+                rem_after_wht.push(diff as i32);
+            }
             let fitted = fit_tt_int(&rem_after_wht, rows, cols, max_tt_rank)?;
             if fitted.rank1 > 0 {
-                let tt_exp = expand_tt(&fitted);
-                for (p, &t) in pred.iter_mut().zip(tt_exp.iter()) {
-                    *p = p.wrapping_add(t);
+                // Exact i64 TT expansion to avoid i32 truncation relative to i64 eval_dual
+                let mut ug = vec![0i64; rows * fitted.rank2];
+                for i in 0..rows {
+                    for r1 in 0..fitted.rank1 {
+                        let u = fitted.u_core[i * fitted.rank1 + r1] as i64;
+                        if u == 0 {
+                            continue;
+                        }
+                        for r2 in 0..fitted.rank2 {
+                            ug[i * fitted.rank2 + r2] +=
+                                u * (fitted.g_core[r1 * fitted.rank2 + r2] as i64);
+                        }
+                    }
+                }
+                for i in 0..rows {
+                    for j in 0..cols {
+                        let mut acc = 0i64;
+                        for r2 in 0..fitted.rank2 {
+                            acc += ug[i * fitted.rank2 + r2]
+                                * (fitted.v_core[r2 * cols + j] as i64);
+                        }
+                        pred_i64[i * cols + j] += acc;
+                    }
                 }
                 Some(fitted)
             } else {
@@ -1526,12 +1654,17 @@ impl FormulaSlab {
         for i in 0..rows {
             let base = i * cols;
             for j in 0..cols {
-                let d = weights[base + j].wrapping_sub(pred[base + j]);
-                if d != 0 {
+                let d_i64 = (weights[base + j] as i64) - pred_i64[base + j];
+                if d_i64 != 0 {
+                    if d_i64 < i32::MIN as i64 || d_i64 > i32::MAX as i64 {
+                        return Err(FormulaError::CorruptResidual(
+                            "residual entry exceeds exact i32 range",
+                        ));
+                    }
                     entries.push(SparseEntry {
                         row: i as u16,
                         col: j as u16,
-                        val: d,
+                        val: d_i64 as i32,
                     });
                 }
             }
@@ -1587,6 +1720,46 @@ impl FormulaSlab {
     }
 
     pub fn verify_integrity(&self) -> Result<(), FormulaError> {
+        if self.rows == 0
+            || self.cols == 0
+            || self.rows > u16::MAX as usize
+            || self.cols > u16::MAX as usize
+        {
+            return Err(FormulaError::InvalidDimensions(self.rows, self.cols));
+        }
+        if self.wht.rows != self.rows || self.wht.cols != self.cols {
+            return Err(FormulaError::InvalidDimensions(self.wht.rows, self.wht.cols));
+        }
+        if self.wht.terms.len() > MAX_WHT_TERMS {
+            return Err(FormulaError::CorruptResidual("wht term count exceeds MAX_WHT_TERMS"));
+        }
+        if let Some(tt) = &self.tt {
+            if tt.rows != self.rows
+                || tt.cols != self.cols
+                || tt.rank1 > MAX_TT_RANK
+                || tt.rank2 > MAX_TT_RANK
+                || tt.u_core.len() != self.rows.saturating_mul(tt.rank1)
+                || tt.g_core.len() != tt.rank1.saturating_mul(tt.rank2)
+                || tt.v_core.len() != tt.rank2.saturating_mul(self.cols)
+            {
+                return Err(FormulaError::CorruptResidual("TT core dimensions mismatch"));
+            }
+        }
+        let expected_universe = self
+            .rows
+            .checked_mul(self.cols)
+            .ok_or(FormulaError::InvalidDimensions(self.rows, self.cols))?;
+        if self.residual.rows != self.rows
+            || self.residual.cols != self.cols
+            || self.residual.indices.universe as usize != expected_universe
+        {
+            return Err(FormulaError::CorruptResidual("residual dimensions/universe mismatch"));
+        }
+        if self.defect_mask != self.residual.indices.count as u64 {
+            return Err(FormulaError::CorruptResidual(
+                "defect_mask disagrees with sparse residual count",
+            ));
+        }
         self.residual.verify_digest()?;
         let actual = self.compute_checksum();
         if actual != self.slab_checksum {
@@ -1685,7 +1858,7 @@ impl FormulaSlab {
         push_varint_u32(&mut out, self.block_id);
         push_varint_u32(&mut out, self.rows as u32);
         push_varint_u32(&mut out, self.cols as u32);
-        push_varint_u32(&mut out, self.defect_mask as u32);
+        push_varint_u64(&mut out, self.defect_mask);
         push_varint_u32(&mut out, self.wht.terms.len() as u32);
         for t in &self.wht.terms {
             push_varint_u32(&mut out, t.u);
@@ -1727,8 +1900,14 @@ impl FormulaSlab {
         let block_id = read_varint_u32(src, &mut pos)?;
         let rows = read_varint_u32(src, &mut pos)? as usize;
         let cols = read_varint_u32(src, &mut pos)? as usize;
-        let defect_mask = read_varint_u32(src, &mut pos)? as u64;
+        if rows == 0 || cols == 0 || rows > u16::MAX as usize || cols > u16::MAX as usize {
+            return Err(FormulaError::InvalidDimensions(rows, cols));
+        }
+        let defect_mask = read_varint_u64(src, &mut pos)?;
         let wht_len = read_varint_u32(src, &mut pos)? as usize;
+        if wht_len > MAX_WHT_TERMS || wht_len.saturating_mul(3) > src.len().saturating_sub(pos) {
+            return Err(FormulaError::TruncatedPayload("slab wht_terms"));
+        }
         let mut terms = Vec::with_capacity(wht_len);
         for _ in 0..wht_len {
             let u = read_varint_u32(src, &mut pos)?;
@@ -1741,49 +1920,77 @@ impl FormulaSlab {
         }
         let has_tt = src[pos];
         pos += 1;
-        let tt = if has_tt == 1 {
-            let rank1 = read_varint_u32(src, &mut pos)? as usize;
-            let rank2 = read_varint_u32(src, &mut pos)? as usize;
-            let mut u_core = Vec::with_capacity(rows * rank1);
-            for _ in 0..(rows * rank1) {
-                u_core.push(zigzag_decode_u32(read_varint_u32(src, &mut pos)?));
+        let tt = match has_tt {
+            0 => None,
+            1 => {
+                let rank1 = read_varint_u32(src, &mut pos)? as usize;
+                let rank2 = read_varint_u32(src, &mut pos)? as usize;
+                if rank1 > MAX_TT_RANK || rank2 > MAX_TT_RANK {
+                    return Err(FormulaError::CorruptResidual("wire TT rank exceeds MAX_TT_RANK"));
+                }
+                let u_len = rows
+                    .checked_mul(rank1)
+                    .ok_or(FormulaError::InvalidDimensions(rows, rank1))?;
+                let g_len = rank1
+                    .checked_mul(rank2)
+                    .ok_or(FormulaError::InvalidDimensions(rank1, rank2))?;
+                let v_len = rank2
+                    .checked_mul(cols)
+                    .ok_or(FormulaError::InvalidDimensions(rank2, cols))?;
+                let total_tt = u_len
+                    .checked_add(g_len)
+                    .and_then(|x| x.checked_add(v_len))
+                    .ok_or(FormulaError::CorruptResidual("wire TT core size overflow"))?;
+                if total_tt > src.len().saturating_sub(pos) {
+                    return Err(FormulaError::TruncatedPayload("slab tt cores"));
+                }
+                let mut u_core = Vec::with_capacity(u_len);
+                for _ in 0..u_len {
+                    u_core.push(zigzag_decode_u32(read_varint_u32(src, &mut pos)?));
+                }
+                let mut g_core = Vec::with_capacity(g_len);
+                for _ in 0..g_len {
+                    g_core.push(zigzag_decode_u32(read_varint_u32(src, &mut pos)?));
+                }
+                let mut v_core = Vec::with_capacity(v_len);
+                for _ in 0..v_len {
+                    v_core.push(zigzag_decode_u32(read_varint_u32(src, &mut pos)?));
+                }
+                Some(TtFormula {
+                    rows,
+                    cols,
+                    rank1,
+                    rank2,
+                    u_core,
+                    g_core,
+                    v_core,
+                })
             }
-            let mut g_core = Vec::with_capacity(rank1 * rank2);
-            for _ in 0..(rank1 * rank2) {
-                g_core.push(zigzag_decode_u32(read_varint_u32(src, &mut pos)?));
-            }
-            let mut v_core = Vec::with_capacity(rank2 * cols);
-            for _ in 0..(rank2 * cols) {
-                v_core.push(zigzag_decode_u32(read_varint_u32(src, &mut pos)?));
-            }
-            Some(TtFormula {
-                rows,
-                cols,
-                rank1,
-                rank2,
-                u_core,
-                g_core,
-                v_core,
-            })
-        } else {
-            None
+            _ => return Err(FormulaError::CorruptResidual("invalid has_tt tag byte")),
         };
         let residual = if defect_mask > 0 {
             let rlen = read_varint_u32(src, &mut pos)? as usize;
-            if pos + rlen > src.len() {
+            if rlen > src.len().saturating_sub(pos) {
                 return Err(FormulaError::TruncatedPayload("slab residual"));
             }
             let mut rpos = 0usize;
             let r = CompressedResidual::from_wire_bytes(&src[pos..pos + rlen], &mut rpos)?;
+            if rpos != rlen {
+                return Err(FormulaError::CorruptResidual("trailing bytes in slab residual"));
+            }
             pos += rlen;
             r
         } else {
             CompressedResidual::encode(rows, cols, &[])?
         };
-        if pos + 8 > src.len() {
+        if 8 > src.len().saturating_sub(pos) {
             return Err(FormulaError::TruncatedPayload("slab checksum"));
         }
         let slab_checksum = u64::from_le_bytes(src[pos..pos + 8].try_into().unwrap());
+        pos += 8;
+        if pos != src.len() {
+            return Err(FormulaError::CorruptResidual("trailing bytes after slab checksum"));
+        }
         let slab = Self {
             block_id,
             rows,
@@ -1831,7 +2038,11 @@ pub fn check_sleep_distill_cert(
     Ok(())
 }
 
-/// Prune `dropped` entries from `slab` ONLY if `check_sleep_distill_cert` succeeds!
+/// Prune `dropped` entries from `slab` ONLY if:
+/// 1. `slab.verify_integrity()` passes,
+/// 2. `kept ++ dropped` is an EXACT multiset partition of `slab.residual` (matching Lean's
+///    `hSplit : orig.residual = kept ++ dropped` in `sleep_distill_preserves_decisions`), AND
+/// 3. `check_sleep_distill_cert` certifies every row L1 bound inside `margin`.
 pub fn apply_certified_sleep_pruning(
     slab: &FormulaSlab,
     kept: &[SparseEntry],
@@ -1840,9 +2051,31 @@ pub fn apply_certified_sleep_pruning(
     margin: u64,
 ) -> Result<FormulaSlab, FormulaError> {
     slab.verify_integrity()?;
+    // Enforce exact partition `orig.residual == kept ++ dropped` (ignoring zero-valued no-ops)
+    let mut orig_entries: Vec<(u16, u16, i32)> = slab
+        .residual
+        .decode()?
+        .into_iter()
+        .filter(|e| e.val != 0)
+        .map(|e| (e.row, e.col, e.val))
+        .collect();
+    let mut combined: Vec<(u16, u16, i32)> = kept
+        .iter()
+        .chain(dropped.iter())
+        .filter(|e| e.val != 0)
+        .map(|e| (e.row, e.col, e.val))
+        .collect();
+    orig_entries.sort_unstable();
+    combined.sort_unstable();
+    if orig_entries != combined {
+        return Err(FormulaError::CorruptResidual(
+            "kept ++ dropped does not partition orig.residual",
+        ));
+    }
+
     check_sleep_distill_cert(slab.rows, dropped, x_max_abs, margin)?;
     let residual = CompressedResidual::encode(slab.rows, slab.cols, kept)?;
-    let defect_mask = kept.iter().filter(|e| e.val != 0).count() as u64;
+    let defect_mask = residual.indices.count as u64;
     let mut out = FormulaSlab {
         block_id: slab.block_id,
         rows: slab.rows,
@@ -1883,6 +2116,130 @@ pub struct DistilledFormulaBank {
     pub ram_defect_masks: Vec<u64>,
     pub bank_wire_bytes: Vec<u8>,
     pub report: SleepDistillReport,
+}
+
+impl DistilledFormulaBank {
+    /// Verify the trailing FNV-1a64 checksum and decode all `FormulaSlab`s from `bank_wire_bytes`.
+    pub fn from_bank_wire_bytes(wire: &[u8]) -> Result<Vec<FormulaSlab>, FormulaError> {
+        if wire.len() < 14 {
+            return Err(FormulaError::TruncatedPayload("bank header"));
+        }
+        if wire[0..4] != FORMULA_SLAB_MAGIC {
+            return Err(FormulaError::InvalidMagic);
+        }
+        let version = u16::from_le_bytes([wire[4], wire[5]]);
+        if version != FORMULA_SLAB_VERSION {
+            return Err(FormulaError::UnsupportedVersion(version));
+        }
+        let body_len = wire.len() - 8;
+        let expected_ck = u64::from_le_bytes(wire[body_len..].try_into().unwrap());
+        let actual_ck = fnv1a64(&wire[..body_len]);
+        if actual_ck != expected_ck {
+            return Err(FormulaError::ChecksumMismatch {
+                expected: expected_ck,
+                actual: actual_ck,
+            });
+        }
+        let body = &wire[..body_len];
+        let mut pos = 6usize;
+        let lobe_len = read_varint_u32(body, &mut pos)? as usize;
+        if lobe_len > body.len().saturating_sub(pos) {
+            return Err(FormulaError::TruncatedPayload("bank lobe_wire"));
+        }
+        let (meta, deltas) = unpack_lobe_wire(&body[pos..pos + lobe_len])?;
+        pos += lobe_len;
+        let n_blocks = deltas.len();
+        let mask_bytes_len = (n_blocks + 7) / 8;
+        if mask_bytes_len > body.len().saturating_sub(pos) {
+            return Err(FormulaError::TruncatedPayload("bank defect mask"));
+        }
+        let mask_bits = &body[pos..pos + mask_bytes_len];
+        pos += mask_bytes_len;
+
+        let mut slabs = Vec::with_capacity(n_blocks);
+        for (bid, delta) in deltas.iter().enumerate() {
+            let wht = decode_lobe_meta(&meta, delta)?;
+            if pos >= body.len() {
+                return Err(FormulaError::TruncatedPayload("bank slab tt flag"));
+            }
+            let has_tt = body[pos];
+            pos += 1;
+            let tt = match has_tt {
+                0 => None,
+                1 => {
+                    let rank1 = read_varint_u32(body, &mut pos)? as usize;
+                    let rank2 = read_varint_u32(body, &mut pos)? as usize;
+                    if rank1 > MAX_TT_RANK || rank2 > MAX_TT_RANK {
+                        return Err(FormulaError::CorruptResidual("bank TT rank > MAX_TT_RANK"));
+                    }
+                    let u_len = meta.rows.checked_mul(rank1).ok_or(FormulaError::InvalidDimensions(meta.rows, rank1))?;
+                    let g_len = rank1.checked_mul(rank2).ok_or(FormulaError::InvalidDimensions(rank1, rank2))?;
+                    let v_len = rank2.checked_mul(meta.cols).ok_or(FormulaError::InvalidDimensions(rank2, meta.cols))?;
+                    let total_tt = u_len.checked_add(g_len).and_then(|x| x.checked_add(v_len))
+                        .ok_or(FormulaError::CorruptResidual("bank TT size overflow"))?;
+                    if total_tt > body.len().saturating_sub(pos) {
+                        return Err(FormulaError::TruncatedPayload("bank TT cores"));
+                    }
+                    let mut u_core = Vec::with_capacity(u_len);
+                    for _ in 0..u_len {
+                        u_core.push(zigzag_decode_u32(read_varint_u32(body, &mut pos)?));
+                    }
+                    let mut g_core = Vec::with_capacity(g_len);
+                    for _ in 0..g_len {
+                        g_core.push(zigzag_decode_u32(read_varint_u32(body, &mut pos)?));
+                    }
+                    let mut v_core = Vec::with_capacity(v_len);
+                    for _ in 0..v_len {
+                        v_core.push(zigzag_decode_u32(read_varint_u32(body, &mut pos)?));
+                    }
+                    Some(TtFormula {
+                        rows: meta.rows,
+                        cols: meta.cols,
+                        rank1,
+                        rank2,
+                        u_core,
+                        g_core,
+                        v_core,
+                    })
+                }
+                _ => return Err(FormulaError::CorruptResidual("bank invalid has_tt tag")),
+            };
+            let has_res = ((mask_bits[bid >> 3] >> (bid & 7)) & 1) != 0;
+            let residual = if has_res {
+                let rlen = read_varint_u32(body, &mut pos)? as usize;
+                if rlen > body.len().saturating_sub(pos) {
+                    return Err(FormulaError::TruncatedPayload("bank slab residual"));
+                }
+                let mut rpos = 0usize;
+                let r = CompressedResidual::from_wire_bytes(&body[pos..pos + rlen], &mut rpos)?;
+                if rpos != rlen {
+                    return Err(FormulaError::CorruptResidual("trailing bytes in bank residual"));
+                }
+                pos += rlen;
+                r
+            } else {
+                CompressedResidual::encode(meta.rows, meta.cols, &[])?
+            };
+            let defect_mask = residual.indices.count as u64;
+            let mut slab = FormulaSlab {
+                block_id: bid as u32,
+                rows: meta.rows,
+                cols: meta.cols,
+                wht,
+                tt,
+                residual,
+                defect_mask,
+                slab_checksum: 0,
+            };
+            slab.slab_checksum = slab.compute_checksum();
+            slab.verify_integrity()?;
+            slabs.push(slab);
+        }
+        if pos != body.len() {
+            return Err(FormulaError::CorruptResidual("trailing bytes in bank wire"));
+        }
+        Ok(slabs)
+    }
 }
 
 /// Unified Awake-to-Sleep Distiller (`sleep_distill_bank`):
@@ -2159,5 +2516,70 @@ mod tests {
             "expected >= 10x over 0.375 b/w E8, got {:.2}x",
             bank.report.compression_ratio_x100 as f64 / 100.0
         );
+        // Full bank wire format round-trip!
+        let decoded_slabs = DistilledFormulaBank::from_bank_wire_bytes(&bank.bank_wire_bytes).unwrap();
+        assert_eq!(decoded_slabs.len(), bank.slabs.len());
+        let x: Vec<i32> = (0..n).map(|j| ((j as i32) % 7) - 3).collect();
+        for (orig, dec) in bank.slabs.iter().zip(decoded_slabs.iter()) {
+            assert_eq!(orig.eval_dual(&x).unwrap(), dec.eval_dual(&x).unwrap());
+        }
+    }
+
+    #[test]
+    fn phase28_round2_hardening_partition_wire_bounds_and_zero_k() {
+        let n = 32;
+        let mat = synthetic_wht_block(n, 777, 10);
+
+        // 1. fit_wht_topk with max_k == 0 returns empty formula without panic
+        let empty_wht = fit_wht_topk(&mat, n, 0).unwrap();
+        assert!(empty_wht.terms.is_empty());
+
+        // 2. apply_certified_sleep_pruning rejects bogus partition (kept=[], dropped=[] on non-empty residual)
+        let slab = FormulaSlab::fit_lossless(1, &mat, n, n, 8, 0).unwrap();
+        assert!(slab.defect_mask > 0);
+        assert!(matches!(
+            apply_certified_sleep_pruning(&slab, &[], &[], 8, 64),
+            Err(FormulaError::CorruptResidual(_))
+        ));
+
+        // 3. verify_integrity rejects defect_mask != residual.count even with recomputed checksum
+        let mut fake_bypass = slab.clone();
+        fake_bypass.defect_mask = 0;
+        fake_bypass.slab_checksum = fake_bypass.compute_checksum();
+        assert!(matches!(
+            fake_bypass.verify_integrity(),
+            Err(FormulaError::CorruptResidual(_))
+        ));
+
+        // 4. Wire deserializers reject huge untrusted varints without OOM panic & reject trailing bytes
+        let mut crafted = Vec::new();
+        crafted.extend_from_slice(&FORMULA_SLAB_MAGIC);
+        crafted.extend_from_slice(&FORMULA_SLAB_VERSION.to_le_bytes());
+        push_varint_u32(&mut crafted, 0); // block_id
+        push_varint_u32(&mut crafted, 64); // rows
+        push_varint_u32(&mut crafted, 64); // cols
+        push_varint_u64(&mut crafted, 0); // defect_mask
+        push_varint_u32(&mut crafted, u32::MAX); // malicious huge wht_len
+        assert!(matches!(
+            FormulaSlab::from_wire_bytes(&crafted),
+            Err(FormulaError::TruncatedPayload(_))
+        ));
+
+        let mut with_trailing = slab.to_wire_bytes();
+        with_trailing.push(0x42);
+        assert!(matches!(
+            FormulaSlab::from_wire_bytes(&with_trailing),
+            Err(FormulaError::CorruptResidual(_))
+        ));
+
+        // 5. unpack_lobe_wire rejects huge untrusted base_len without OOM panic
+        let mut bad_lobe = Vec::new();
+        push_varint_u32(&mut bad_lobe, 64);
+        push_varint_u32(&mut bad_lobe, 64);
+        push_varint_u32(&mut bad_lobe, u32::MAX);
+        assert!(matches!(
+            unpack_lobe_wire(&bad_lobe),
+            Err(FormulaError::TruncatedPayload(_))
+        ));
     }
 }
