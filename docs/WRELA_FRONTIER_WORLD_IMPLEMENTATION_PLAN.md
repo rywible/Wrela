@@ -55,6 +55,7 @@ Fix every blocking `HIGH` or `MEDIUM` defect and re-review (up to 4 rounds) befo
 | `GeoChunk` | Sparse `morton3d` terrain volume stored cold in `cold_bank : formula_slab` until an agent wakes it. |
 | `BotanySkeleton` | Active `pool Branch` tree graph updated on `@deep` via phototropism, auxin flux, and the Pipe Model. |
 | `WaveScroll` | Unpowered physical text or diagram prop (`E_comp == 0`) readable strictly via unoccluded optical fovea scans. |
+| `WaveCanvas` | Unpowered flat 2D picture, abstract art, playing card, or drawable slate (`~2–4 KB` sparse 2D `WHT` slab, `E_comp == 0`). |
 | `AgentMindV2` | Single unified pure-integer neuro-symbolic agent module compiled through `ParIR` inside `BlanketScope`. |
 | `BackwardChainer` | Domain-agnostic planner that chains an agent's discovered `Causes(A, B)` propositions into `WorkingMemorySubgoalStack`. |
 | `PredLangStack` | Strictly online, sensory-gated 3-layer pure-integer predictive-coding hierarchy trained via `ADMode.agentInternal`. |
@@ -91,7 +92,7 @@ Keep `ParStmt` frozen at its 14 orthogonal constructors from Phase 36.
 
 | Phase | New Lean Modules (`spec/`) | New `.Wrela` Modules & Cartridges (`cartridges/`) | Rust Crate Updates (`crates/`) |
 |---|---|---|---|
-| **40** | `WrelaVerify/TimeBridge.lean`, `WrelaVerify/ConservationLaws.lean` | `std/time_bridge.Wrela`, `std/geology.Wrela`, `std/botany.Wrela`, `std/matter.Wrela`, `std/knowledge.Wrela`, `std/library_3d.Wrela`, `bench_v2/phase40_simulacrum.Wrela` | `wrela-host/src/time_bridge.rs`, `wrela-flash/src/chunk_pager.rs`, `wrela-flash/src/gutenberg_pack.rs`, `wrela-cli` (`wrela pace`) |
+| **40** | `WrelaVerify/TimeBridge.lean`, `WrelaVerify/ConservationLaws.lean` | `std/time_bridge.Wrela`, `std/geology.Wrela`, `std/botany.Wrela`, `std/matter.Wrela`, `std/knowledge.Wrela`, `std/library_3d.Wrela`, `std/museum_3d.Wrela`, `std/gallery_2d.Wrela`, `std/games_3d.Wrela`, `bench_v2/phase40_simulacrum.Wrela` | `wrela-host/src/time_bridge.rs`, `wrela-flash/src/chunk_pager.rs`, `wrela-flash/src/gutenberg_pack.rs`, `wrela-cli` (`wrela pace`) |
 | **41** | `WrelaVerify/MoralInvariants.lean`, `WrelaVerify/SsmJepaCert.lean` | `std/body_21.Wrela`, `std/sensorium_24d.Wrela`, `std/ssm_jepa.Wrela`, `std/subgoal_plan.Wrela`, `std/pred_lang.Wrela`, `std/socratic_tutor.Wrela`, `std/moral_v2.Wrela`, `std/agent_mind_v2.Wrela`, `showcase/EmbodiedFrontier.Wrela` | `scripts/check_live_wiring.py`, `wrela-tune/src/ssm_jepa_miner.rs`, `wrela-flash/src/shared_culture.rs`, `wrela-cli/tests/phase41_cognition.rs` |
 | **42** | `WrelaIR/OpticalMeraCert.lean`, extend `WrelaIR/ParObserve.lean` | `std/observe_holo.Wrela`, `bench_v2/phase42_holo_forest.Wrela` | `wrela-tune/src/optical_miner.rs`, `wrela-tune/src/photogrammetry_ingest.rs`, `wrela-gpu/src/holo_scanout.rs`, `wrela-cli/tests/phase42_scanout.rs` |
 | **43** | Register Phase 40–42 witnesses in `WrelaVerify/Audit.lean` & `AntiVacuity.lean` | `showcase/FrontierWorld.Wrela` | `wrela-web` (`NativeRig` + `predicted_sensorium` lens + `TimeBridge` UI), `wrela-cli/tests/phase43_long_horizon.rs`, `docs/WRELA_FRONTIER_WORLD_REPORT.md` |
@@ -229,7 +230,7 @@ Gate all thermal and chemical passes on a **1-bit active-tile mask** (`T_K != T_
    - On `[11] contact/strike` or `[20] vocal_chord_8d` cavity excitation, convert an exact integer fraction of kinetic `mJ` into an `8D AcousticWave` (`0 mJ` drift).
    - Shaping, hollowing, or quenching wood, clay, stone, and steel organically shifts pitch and sustain with zero music macros or music rewards.
 
-### 3.6 Physical Knowledge Artifacts and Massive 3D Project Gutenberg Library (`cartridges/std/knowledge.Wrela`, `std/library_3d.Wrela`)
+### 3.6 Physical Knowledge Artifacts, 3D Gutenberg Library, Artifact Museum, 2D Gallery, and 3D Games (`std/knowledge.Wrela`, `library_3d.Wrela`, `museum_3d.Wrela`, `gallery_2d.Wrela`, `games_3d.Wrela`)
 
 - Define unpowered `WaveScroll` and `ShelfBrick` props (`E_comp == 0` persistence across power loss).
 - Emit `8D WHT8+E8` harmonic glyphs strictly when an agent executes `optical_zoom ∈ {1, 2}` within `cheb <= 4` and `!is_occluded`.
@@ -237,6 +238,9 @@ Gate all thermal and chemical passes on a **1-bit active-tile mask** (`T_K != T_
 - Build a massive 3D physical Project Gutenberg library (`std/library_3d.Wrela` + `crates/wrela-flash/src/gutenberg_pack.rs`) stocked with `1,000+` verified copyright-open volumes (scaling to `10,000+` volumes).
 - Pack cold book pages into `cold_bank : formula_slab` on NVMe/OPFS so the entire 3D library streams lazily within `<= 128 MB` active RAM.
 - Reserve a sealed held-out evaluation wing (Zone 15) with verified `0.0000%` 8-gram overlap against all training shelves.
+- **3D Human Artifact Museum (`std/museum_3d.Wrela`):** Stock a museum wing with `CC0` Smithsonian 3D and Poly Haven human artifacts (tools, fossils, vessels, musical instruments, scientific devices). Bind each artifact to a compact integer `shape` SDF, real `MatterFiber` density/acoustics, an `OpticalTT` slot, and a physical `WaveScroll` plaque for ostensive English grounding.
+- **2D Picture, Abstract Art, and Drawable `WaveCanvas` Gallery (`std/gallery_2d.Wrela`):** Mount flat `~2–4 KB` sparse 2D `WHT` slabs (`E_comp == 0`) inside `cold_bank`. Include `CC0` photographs matched to 3D Museum artifacts, distant-world photographs (polar bears, oceans, galaxies), abstract or impossible-geometry artworks (`H¹ != 0`), and blank drawable slates. Let multi-modal `sensorium[a]` (flat depth + flat contact vs. rich 2D optics) ground `Witnessed` vs. `DepictedIn` vs. `Imagined` Theory of Mind naturally.
+- **Physical 3D Tabletop Games (`std/games_3d.Wrela`):** Place conserved 3D Chess, Go, Mancala, carved Dice, and single-sided `WaveCanvas` Playing Cards on courtyard tables beside `WaveScroll` rulebooks. Forbid hardcoded move-legality engines. Card privacy emerges purely from 3D `BlanketScope` LOS occlusion, and fair play emerges from voluntary norms and Layer C eyewitness checks.
 
 ### 3.7 Procedural Steps for Phase 40
 
@@ -244,7 +248,7 @@ Gate all thermal and chemical passes on a **1-bit active-tile mask** (`T_K != T_
 2. Register all `TimeBridge` theorems in `spec/WrelaVerify/Audit.lean`.
 3. Implement `crates/wrela-host/src/time_bridge.rs` with `CNTVCT_EL0` pacing and the integer Bresenham accumulator.
 4. Implement `crates/wrela-flash/src/chunk_pager.rs` for cold geological chunks and `gutenberg_pack.rs` for 3D library slabs.
-5. Implement `cartridges/std/geology.Wrela`, `botany.Wrela`, `matter.Wrela`, `time_bridge.Wrela`, `knowledge.Wrela`, and `library_3d.Wrela`.
+5. Implement `cartridges/std/geology.Wrela`, `botany.Wrela`, `matter.Wrela`, `time_bridge.Wrela`, `knowledge.Wrela`, `library_3d.Wrela`, `museum_3d.Wrela`, `gallery_2d.Wrela`, and `games_3d.Wrela`.
 6. Implement `spec/WrelaVerify/ConservationLaws.lean` to discharge water, mass, enthalpy (`0 mJ`), and Pipe Model laws.
 7. Build `cartridges/bench_v2/phase40_simulacrum.Wrela` testing geology, botany, and the full physical smelting/forging chain.
 8. Add negative anti-vacuity tests for backward `hwTick`, `dt` stretching, water mass leak, enthalpy leak, and invalid `ClockMapCert`.
@@ -510,7 +514,7 @@ Execute long-horizon multi-generational runs (`100k–1M+` grounded agent-ticks)
 
 ### 6.2 `cartridges/showcase/FrontierWorld.Wrela` and Browser `wrela-web` Upgrades
 
-- Assemble `FrontierWorld.Wrela` importing `std/time_bridge.Wrela`, `std/geology.Wrela`, `std/botany.Wrela`, `std/matter.Wrela`, `std/knowledge.Wrela`, `std/library_3d.Wrela`, `std/socratic_tutor.Wrela`, `std/agent_mind_v2.Wrela`, `std/moral_v2.Wrela`, and `std/observe_holo.Wrela`.
+- Assemble `FrontierWorld.Wrela` importing `std/time_bridge.Wrela`, `std/geology.Wrela`, `std/botany.Wrela`, `std/matter.Wrela`, `std/knowledge.Wrela`, `std/library_3d.Wrela`, `std/museum_3d.Wrela`, `std/gallery_2d.Wrela`, `std/games_3d.Wrela`, `std/socratic_tutor.Wrela`, `std/agent_mind_v2.Wrela`, `std/moral_v2.Wrela`, and `std/observe_holo.Wrela`.
 - Stock the 3D Project Gutenberg `ShelfBrick` wings with `1,000+` verified copyright-open `WaveScroll` volumes (expanding to `10,000+` via `cold_bank : formula_slab`). Keep Zone 15 sealed for unseen evaluation (`0.0000%` 8-gram overlap).
 - Upgrade `crates/wrela-web` with:
   1. 1-click `NativeRig` raw integer inspector (`stateHash`, `0 mJ`, `k=256` columns, `E_met`) and permanent non-anthropomorphic geometry (zero faces, zero friendship meters, zero guilt hooks).
