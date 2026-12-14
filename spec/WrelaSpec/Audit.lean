@@ -10,6 +10,7 @@
   solely on Lean core axioms (`propext`, `Quot.sound`, `Classical.choice`).
 -/
 import WrelaSpec
+import WrelaLang
 
 -- Phase 2: AntiVacuity
 #print axioms WrelaSpec.compile_end_to_end
@@ -484,3 +485,37 @@ import WrelaSpec
 #print axioms WrelaCore.codec_prod_roundtrip
 #print axioms WrelaCore.applyCertified_ok_iff
 #print axioms WrelaCore.applyCertified_sound
+
+-- Phase 34: Spanned Parser, Round-Trip, Real `Topology`, `DeclModule`, & Bidirectional `DeclElab`
+#print axioms WrelaLang.two_pow_log2Floor_eq
+#print axioms WrelaLang.isPow2_pos
+#print axioms WrelaLang.SpaceKind.card_pos
+#print axioms WrelaLang.prod_decode_encode
+#print axioms WrelaLang.prod_encode_decode
+#print axioms WrelaLang.morton2d_encode_lt
+#print axioms WrelaLang.morton2d_decode_lt
+#print axioms WrelaLang.morton2d_decode_encode
+#print axioms WrelaLang.morton2d_encode_decode
+#print axioms WrelaLang.grid2d_encode_lt
+#print axioms WrelaLang.grid2d_decode_lt
+#print axioms WrelaLang.grid2d_decode_encode
+#print axioms WrelaLang.grid2d_encode_decode
+#print axioms WrelaLang.morton3d_encode_lt
+#print axioms WrelaLang.morton3d_decode_lt
+#print axioms WrelaLang.morton3d_decode_encode
+#print axioms WrelaLang.morton3d_encode_decode
+#print axioms WrelaLang.grid3d_encode_lt
+#print axioms WrelaLang.grid3d_decode_lt
+#print axioms WrelaLang.grid3d_decode_encode
+#print axioms WrelaLang.grid3d_encode_decode
+#print axioms WrelaLang.neighborList_in_bounds
+#print axioms WrelaLang.edgeList_in_bounds
+#print axioms WrelaLang.edgeList_chebyshev_bound
+#print axioms WrelaLang.edgeList_chebyshev_bound_euclidean
+#print axioms WrelaLang.declSpanLex_joinBytes
+#print axioms WrelaLang.decl_roundtrip_sound
+#print axioms WrelaLang.monomorphizeWorld_no_remaining_imports
+#print axioms WrelaLang.monomorphizeWorld_acyclic
+#print axioms WrelaLang.monomorphizeWorld_self_cycle_err
+#print axioms WrelaLang.monomorphizeWorld_no_imports_preserves
+#print axioms WrelaLang.elabDeclProg_sound

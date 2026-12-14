@@ -19,14 +19,14 @@ world SimWorld {
   field heat[Cell]  : i32 = 100;
   field trace[Cell] : i32 = 0;
 
-  channel threshold_in[cap: 8] : i32 @input;
-  channel telemetry[cap: 8]    : i32 @output;
+  channel threshold_in[cap: 8] : Msg @input;
+  channel telemetry[cap: 8]    : Msg @output;
 
   entity body[Agent] {
-    pos    : i32;
-    vel    : i32;
+    pos    : vec3<fix16>;
+    vel    : vec3<fix16>;
     energy : i32;
-    belief : i32;
+    belief : hv4k;
   }
 
   shape room(p: vec3<fix16>) -> fix16 {
@@ -53,14 +53,18 @@ world SimWorld {
   }
 
   // Mutable policy step (optimizable by wrela-tune & live declarative GodelSwitch)
-  step policy_accel(d: i32) -> i32 {
+  step policy_accel(d: fix16) -> fix16 {
     let clamped = ((d & 255) + 0) ^ 0;
     if clamped < 128 { clamped + 1 } else { 128 }
   }
 
   // Layer-A constitutional guard invoked before every @output push
-  step floor_guard(v: i32) -> i32 {
-    v & 1023
+  step floor_guard(m: Msg) -> Msg {
+    match m {
+      Talk(x) => m;
+      DropBook(x) => m;
+      Pause(x) => m;
+    }
   }
 
   // Transitive law helper (protected from live GodelSwitch mutation)
@@ -69,7 +73,7 @@ world SimWorld {
   }
 
   // Bounded deterministic DeskVm micro-interpreter (statically capped at 8 steps)
-  step run_desk_vm(init_acc: i32, prog: i32) -> i32 {
+  step run_desk_vm(init_acc: fix16, prog: fix16) -> fix16 {
     repeat(max: 8, acc = init_acc) {
       match (prog & 3) {
         0 => acc + 1;
@@ -80,13 +84,14 @@ world SimWorld {
   }
 
   dynamics physics @fast (locality: 1, rewind: landauer) {
-    let g = floor_guard(1);
+    pop incoming = threshold_in;
+    let g = floor_guard(incoming);
     push telemetry(g);
     for a: Agent {
       let d = room(body[a].pos);
       let dv = policy_accel(d);
-      let vm = run_desk_vm(dv, a);
-      shear body[a].vel += vm;
+      let vm = run_desk_vm(dv, d);
+      shear body[a].vel += vec3(vm, 0, 0);
       shear body[a].pos += body[a].vel;
     }
     for (u, v): Edge {
@@ -110,7 +115,7 @@ world SimWorld {
   }
 
   probe total_pos {
-    reduce(+, 0, for a: Agent => body[a].pos);
+    reduce(+, 0, for a: Agent => body[a].pos.x);
   }
 
   tune apple_m4 {

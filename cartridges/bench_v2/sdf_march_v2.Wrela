@@ -12,13 +12,13 @@ world SdfMarchV2 {
     eval((room \ pillar) | sphere(3), p);
   }
 
-  step march_step(d: i32) -> i32 {
+  step march_step(d: fix16) -> fix16 {
     ((d & 4095) + 0)
   }
 
   dynamics march_rays @fast (locality: 0, rewind: landauer) {
     for r: Ray {
-      let d = arena(origin[r]);
+      let d = arena(vec3(origin[r], 0, 0));
       let step_d = march_step(d);
       shear hits[r] += step_d;
     }
