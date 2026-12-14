@@ -362,6 +362,8 @@ import WrelaSpec
 
 -- Phase 24: Certified Lowering (`DeclAST -> CoreAST/RVSDG -> AuditWasm & AuditWGSL`)
 #print axioms WrelaSpec.layoutOfDecl_valid
+#print axioms WrelaSpec.flux_wrap32_matches_atomicU32Add
+#print axioms WrelaSpec.lowerShape_sound
 #print axioms WrelaSpec.lowerDeclExpr_sound
 #print axioms WrelaSpec.declLower_preserves_semantics
 #print axioms WrelaSpec.declLower_laws_noninterfering
