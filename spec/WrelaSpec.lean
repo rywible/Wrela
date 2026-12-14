@@ -52,5 +52,9 @@ import WrelaSpec.DeclPipeline
 import WrelaSpec.DeclGodel
 import WrelaSpec.DeclAudit
 import WrelaSpec.FormulaBank
+import WrelaSpec.DeclAbi
+import WrelaSpec.DeclWgslPar
+import WrelaSpec.DeclPolyTile
+import WrelaSpec.DeclSimd
 import WrelaSpec.AntiVacuity
 import WrelaSpec.Cli

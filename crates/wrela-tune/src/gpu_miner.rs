@@ -1815,7 +1815,7 @@ mod tests {
         let (flags, _) = cpu_falsify_candidates(&cands[..1], &bank);
         assert_eq!(flags[0], 0, "widened SpecSyndrome probe must be killed by Lean-fed counterexample!");
 
-        // Verify the MCMC mutation loop ITSELF (strictly excluding the 2-element prefix!)
+        // Verify the MCMC mutation loop ITSELF (strictly excluding the 1-element prefix!)
         // genuinely discovers multiple distinct identity families BEYOND and_mask_fold (lhs_op != 8)
         // across a 4-round sweep while keeping total survivor rate strictly < 0.01%!
         let mut discovered_ops = BTreeSet::new();

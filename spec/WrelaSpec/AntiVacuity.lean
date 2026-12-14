@@ -47,6 +47,7 @@ import WrelaSpec.CompileWgsl
 import WrelaSpec.FlashBundle
 import WrelaSpec.LineageIvc
 import WrelaSpec.FormulaBank
+import WrelaSpec.DeclSimd
 
 namespace WrelaSpec
 
@@ -4209,5 +4210,45 @@ theorem av_phase29_gpu_miner :
     checkSpecSyndromeCert (SpecSyndromeCert.mk (.divMagic15 "x" 3 10922 15) .w32 (mkDivMagic15Rule "x" 3 10922 15)) = false := by
   refine ⟨by decide, by decide, by decide, by decide, by decide, by decide, by decide, by decide,
     by decide, by decide, by decide, by decide, by decide, by decide, by decide, by decide, by decide⟩
+
+/-- Phase 30 anti-vacuity & negative rejection witnesses for:
+    1. Multi-word SoA ABI (`vec3<fix16>` expands to 3 columns, `hv4k` is 512 bytes).
+    2. Parallel `@workgroup_size(256)` `AuditWGSL` (`parSoacOpAllowed .add = true`, rejects `.sub = false`).
+    3. Polyhedral time-skewed `var<workgroup>` GPU stencil tiling (`PolyTileCert`):
+       - Positive: `64×64×64` grid, `(8, 8, 4)` tile, `K = 2`, `r = 1`, `H = 2` (`9,216 B ≤ 16,384 B`) ACCEPTED and emits pure-integer WGSL.
+       - Negative 1 (under-sized halo): `H = 1 < K * r = 2` REJECTED (`checkPolyTileCert = false`).
+       - Negative 2 (overlapping output tiles): `outputTileStrideX = 4 < tileX = 8` REJECTED (`checkPolyTileCert = false`).
+       - Negative 3 (oversized `> 16 KB` SRAM): `(16, 16, 8)` tile with `H = 2` (`48,000 B > 16,384 B`) REJECTED (`checkPolyTileCert = false`).
+    4. Certified `v128` SIMD vectorization (`vecLoopIterations` strictly reduces iterations for `N = 13` non-multiple). -/
+theorem av_phase30_abi_par_polytile_simd :
+    let goodCert : PolyTileCert :=
+      { gridX := 64, gridY := 64, gridZ := 64,
+        tileX := 8, tileY := 8, tileZ := 4,
+        haloRadius := 1, temporalDepth := 2, declaredHalo := 2,
+        stencilWeightCenter := 2, stencilWeightNbr := 1, stencilShift := 3,
+        outputTileStrideX := 8, outputTileStrideY := 8, outputTileStrideZ := 4,
+        numStorageBuffers := 2 }
+    let badHaloCert : PolyTileCert := { goodCert with declaredHalo := 1 }
+    let badOverlapCert : PolyTileCert := { goodCert with outputTileStrideX := 4 }
+    let badSramCert : PolyTileCert :=
+      { goodCert with
+        tileX := 16, tileY := 16, tileZ := 8,
+        outputTileStrideX := 16, outputTileStrideY := 16, outputTileStrideZ := 8 }
+    let sampleCols := flattenDeclTyCols 8
+      [{ name := "Msg", body := .enumT [("Ping", none), ("Val", some .i32)] }]
+      (.vec3 .fix16) "pos"
+    sampleCols.length = 3 ∧
+    declScalarByteSize .hv4k = 512 ∧
+    parSoacOpAllowed .add = true ∧
+    parSoacOpAllowed .sub = false ∧
+    checkPolyTileCert goodCert = true ∧
+    polyTileSharedBytes goodCert = 9216 ∧
+    (emitPolyTiledWgsl goodCert).isSome = true ∧
+    checkPolyTileCert badHaloCert = false ∧
+    checkPolyTileCert badOverlapCert = false ∧
+    checkPolyTileCert badSramCert = false ∧
+    vecLoopIterations { width := .i32x4, op := .wrapAddConst 1, dstOff := 64, srcOff := 64, card := 13 } = 4 := by
+  refine ⟨by decide, by decide, by decide, by decide, by decide, by decide, by decide,
+    by decide, by decide, by decide, by decide⟩
 
 end WrelaSpec
