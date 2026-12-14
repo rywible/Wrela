@@ -174,6 +174,9 @@ export class DeterministicBootstrapRuntime {
     this.memory = null;
     this.exports = null;
     this.entryFn = null;
+    this.stateSize = STATE_SIZE;
+    this.inputOffset = INPUT_OFFSET;
+    this.inputSize = INPUT_SIZE;
     this.bundleLoaded = false;
     this.timelapseFrames = [];
     this.ramCapBytes = MOBILE_SAFARI_RAM_CAP_BYTES;
@@ -201,6 +204,15 @@ export class DeterministicBootstrapRuntime {
       );
     }
     this.entryFn = bundle.entry_fn;
+    this.stateSize =
+      typeof bundle.state_bytes === "number" && bundle.state_bytes > 0
+        ? bundle.state_bytes
+        : STATE_SIZE;
+    this.inputOffset = this.stateSize;
+    this.inputSize =
+      typeof bundle.input_bytes === "number" && bundle.input_bytes > 0
+        ? bundle.input_bytes
+        : INPUT_SIZE;
     if (typeof this.exports[this.entryFn] !== "function") {
       throw new Error(`Missing exported entry function: ${this.entryFn}`);
     }
@@ -218,8 +230,11 @@ export class DeterministicBootstrapRuntime {
     this.timelapseFrames = [];
 
     const memView = new Uint8Array(this.memory.buffer);
-    memView.fill(0, STATE_OFFSET, STATE_OFFSET + STATE_SIZE);
-    const inputView = memView.subarray(INPUT_OFFSET, INPUT_OFFSET + INPUT_SIZE);
+    memView.fill(0, STATE_OFFSET, STATE_OFFSET + this.stateSize);
+    if (typeof this.exports.init_world === "function") {
+      this.exports.init_world();
+    }
+    const inputView = memView.subarray(this.inputOffset, this.inputOffset + this.inputSize);
     const stepFn = this.exports[this.entryFn];
 
     for (let t = 0; t < burstTicks; t++) {
@@ -228,12 +243,12 @@ export class DeterministicBootstrapRuntime {
       stepFn();
       this.tickCount += 1;
       if (t % 16 === 15 || t === burstTicks - 1) {
-        const frame = Array.from(memView.subarray(STATE_OFFSET, STATE_OFFSET + 64));
+        const frame = Array.from(memView.subarray(STATE_OFFSET, STATE_OFFSET + Math.min(64, this.stateSize)));
         this.timelapseFrames.push(frame);
       }
     }
 
-    const stateBytes = new Uint8Array(memView.subarray(STATE_OFFSET, STATE_OFFSET + STATE_SIZE));
+    const stateBytes = new Uint8Array(memView.subarray(STATE_OFFSET, STATE_OFFSET + this.stateSize));
     const slab0Bytes = buildInflatedFlashSlab(0, this.seed, stateBytes);
     const stateHash = fnv1a64(stateBytes);
 
@@ -258,7 +273,7 @@ export class DeterministicBootstrapRuntime {
   async pauseAndArchive() {
     this.paused = true;
     const memView = new Uint8Array(this.memory.buffer);
-    const stateBytes = Array.from(memView.subarray(STATE_OFFSET, STATE_OFFSET + STATE_SIZE));
+    const stateBytes = Array.from(memView.subarray(STATE_OFFSET, STATE_OFFSET + this.stateSize));
     const stateHash = fnv1a64(Uint8Array.from(stateBytes));
     const archive = {
       schema: "wrela_archive_v1",
