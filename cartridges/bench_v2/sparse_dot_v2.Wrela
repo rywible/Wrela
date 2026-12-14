@@ -1,4 +1,4 @@
-// Wrela 2.0 Port of cartridges/bench/sparse_dot_bench.Wrela (103 LOC -> 24 LOC, 23.3%)
+// Wrela 2.0 Port of cartridges/bench/sparse_dot_bench.Wrela (103 LOC -> 28 LOC, 27.2%)
 world SparseDotV2 {
   index Lane = fin(8);
   clock fast = @1x;

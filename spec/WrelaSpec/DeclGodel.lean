@@ -396,6 +396,257 @@ theorem worldItemListEq_sound : ∀ (as bs : List WorldItem), worldItemListEq as
       rw [worldItemEq_sound a b h.1, worldItemListEq_sound as bs h.2]
   | [], _ :: _, h | _ :: _, [], h => by cases h
 
+-- Structurally recursive equality on `CoreExpr`/`CoreStmt`/`CoreFn` with exact
+-- propositional soundness (`coreFnEq a b = true → a = b`) so `declGodelSwitchCheck`
+-- enforces exact `CoreFn` immutability for Layer-A guards and all transitive `law` callees.
+mutual
+def coreExprEq : CoreExpr → CoreExpr → Bool
+  | .lit t1 v1, .lit t2 v2 => decide (t1 = t2) && (v1 == v2)
+  | .var x1, .var x2 => x1 == x2
+  | .binop t1 o1 a1 b1, .binop t2 o2 a2 b2 =>
+      decide (t1 = t2) && decide (o1 = o2) && coreExprEq a1 a2 && coreExprEq b1 b2
+  | .unop t1 o1 a1, .unop t2 o2 a2 =>
+      decide (t1 = t2) && decide (o1 = o2) && coreExprEq a1 a2
+  | .loadE s1 i1 t1, .loadE s2 i2 t2 =>
+      decide (s1 = s2) && decide (t1 = t2) && coreExprEq i1 i2
+  | .sizeOfE t1, .sizeOfE t2 => decide (t1 = t2)
+  | .alignOfE t1, .alignOfE t2 => decide (t1 = t2)
+  | .offsetOfE fs1 i1, .offsetOfE fs2 i2 => decide (fs1 = fs2) && (i1 == i2)
+  | .laneE o1 a1 b1, .laneE o2 a2 b2 =>
+      decide (o1 = o2) && coreExprEq a1 a2 && coreExprEq b1 b2
+  | .castE t1 a1, .castE t2 a2 => decide (t1 = t2) && coreExprEq a1 a2
+  | .enumMk t1 g1 p1, .enumMk t2 g2 p2 =>
+      decide (t1 = t2) && (g1 == g2) && coreExprEq p1 p2
+  | .structMk t1 fs1, .structMk t2 fs2 => decide (t1 = t2) && coreExprListEq fs1 fs2
+  | _, _ => false
+
+def coreExprListEq : ExprList → ExprList → Bool
+  | .nil, .nil => true
+  | .cons a as, .cons b bs => coreExprEq a b && coreExprListEq as bs
+  | _, _ => false
+end
+
+mutual
+def coreStmtEq : CoreStmt → CoreStmt → Bool
+  | .skip, .skip => true
+  | .seq a1 b1, .seq a2 b2 => coreStmtEq a1 a2 && coreStmtEq b1 b2
+  | .assign n1 e1, .assign n2 e2 => (n1 == n2) && coreExprEq e1 e2
+  | .store s1 i1 t1 e1, .store s2 i2 t2 e2 =>
+      decide (s1 = s2) && decide (t1 = t2) && coreExprEq i1 i2 && coreExprEq e1 e2
+  | .callStmt f1 as1 r1, .callStmt f2 as2 r2 =>
+      (f1 == f2) && (r1 == r2) && coreExprListEq as1 as2
+  | .assignComptime n1 f1 as1, .assignComptime n2 f2 as2 =>
+      (n1 == n2) && (f1 == f2) && coreExprListEq as1 as2
+  | .comptimeFor v1 l1 h1 b1, .comptimeFor v2 l2 h2 b2 =>
+      (v1 == v2) && (l1 == l2) && (h1 == h2) && coreStmtEq b1 b2
+  | .bakeLut o1 vs1, .bakeLut o2 vs2 => (o1 == o2) && coreExprListEq vs1 vs2
+  | .ifStmt c1 t1 e1, .ifStmt c2 t2 e2 =>
+      coreExprEq c1 c2 && coreStmtEq t1 t2 && coreStmtEq e1 e2
+  | .whileStmt c1 b1, .whileStmt c2 b2 => coreExprEq c1 c2 && coreStmtEq b1 b2
+  | .matchStmt s1 as1 d1, .matchStmt s2 as2 d2 =>
+      coreExprEq s1 s2 && coreArmListEq as1 as2 && coreStmtEq d1 d2
+  | .breakStmt, .breakStmt => true
+  | .catchBreak b1 o1, .catchBreak b2 o2 => coreStmtEq b1 b2 && coreStmtEq o1 o2
+  | .returnStmt e1, .returnStmt e2 => coreExprEq e1 e2
+  | _, _ => false
+
+def coreArmListEq : ArmList → ArmList → Bool
+  | .nil, .nil => true
+  | .cons t1 b1 r1, .cons t2 b2 r2 => (t1 == t2) && coreStmtEq b1 b2 && coreArmListEq r1 r2
+  | _, _ => false
+end
+
+def coreFnEq (a b : CoreFn) : Bool :=
+  (a.name == b.name) && decide (a.kind = b.kind) && (a.isComptime == b.isComptime) &&
+  decide (a.params = b.params) && decide (a.locals = b.locals) &&
+  decide (a.slices = b.slices) && coreStmtEq a.body b.body && decide (a.retTy = b.retTy)
+
+def optCoreFnEq : Option CoreFn → Option CoreFn → Bool
+  | none, none => true
+  | some a, some b => coreFnEq a b
+  | _, _ => false
+
+mutual
+theorem coreExprEq_sound (a b : CoreExpr) (h : coreExprEq a b = true) : a = b := by
+  cases a <;> cases b <;> simp only [coreExprEq, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at h
+  all_goals try exact False.elim (Bool.false_ne_true h)
+  · rw [h.1, h.2]
+  · rw [h]
+  · rw [h.1.1.1, h.1.1.2, coreExprEq_sound _ _ h.1.2, coreExprEq_sound _ _ h.2]
+  · rw [h.1.1, h.1.2, coreExprEq_sound _ _ h.2]
+  · rw [h.1.1, h.1.2, coreExprEq_sound _ _ h.2]
+  · rw [h]
+  · rw [h]
+  · rw [h.1, h.2]
+  · rw [h.1.1, coreExprEq_sound _ _ h.1.2, coreExprEq_sound _ _ h.2]
+  · rw [h.1, coreExprEq_sound _ _ h.2]
+  · rw [h.1.1, h.1.2, coreExprEq_sound _ _ h.2]
+  · rw [h.1, coreExprListEq_sound _ _ h.2]
+
+theorem coreExprListEq_sound : ∀ (as bs : ExprList), coreExprListEq as bs = true → as = bs
+  | .nil, .nil, _ => rfl
+  | .cons a as, .cons b bs, h => by
+      simp only [coreExprListEq, Bool.and_eq_true] at h
+      rw [coreExprEq_sound a b h.1, coreExprListEq_sound as bs h.2]
+  | .nil, .cons _ _, h | .cons _ _, .nil, h => by cases h
+end
+
+mutual
+theorem coreStmtEq_sound (a b : CoreStmt) (h : coreStmtEq a b = true) : a = b := by
+  cases a <;> cases b <;> simp only [coreStmtEq, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at h
+  all_goals try exact False.elim (Bool.false_ne_true h)
+  · rfl
+  · rw [coreStmtEq_sound _ _ h.1, coreStmtEq_sound _ _ h.2]
+  · rw [h.1, coreExprEq_sound _ _ h.2]
+  · rw [h.1.1.1, h.1.1.2, coreExprEq_sound _ _ h.1.2, coreExprEq_sound _ _ h.2]
+  · rw [h.1.1, h.1.2, coreExprListEq_sound _ _ h.2]
+  · rw [h.1.1, h.1.2, coreExprListEq_sound _ _ h.2]
+  · rw [h.1.1.1, h.1.1.2, h.1.2, coreStmtEq_sound _ _ h.2]
+  · rw [h.1, coreExprListEq_sound _ _ h.2]
+  · rw [coreExprEq_sound _ _ h.1.1, coreStmtEq_sound _ _ h.1.2, coreStmtEq_sound _ _ h.2]
+  · rw [coreExprEq_sound _ _ h.1, coreStmtEq_sound _ _ h.2]
+  · rw [coreExprEq_sound _ _ h.1.1, coreArmListEq_sound _ _ h.1.2, coreStmtEq_sound _ _ h.2]
+  · rfl
+  · rw [coreStmtEq_sound _ _ h.1, coreStmtEq_sound _ _ h.2]
+  · rw [coreExprEq_sound _ _ h]
+
+theorem coreArmListEq_sound : ∀ (as bs : ArmList), coreArmListEq as bs = true → as = bs
+  | .nil, .nil, _ => rfl
+  | .cons t1 b1 r1, .cons t2 b2 r2, h => by
+      simp only [coreArmListEq, Bool.and_eq_true, beq_iff_eq] at h
+      rw [h.1.1, coreStmtEq_sound b1 b2 h.1.2, coreArmListEq_sound r1 r2 h.2]
+  | .nil, .cons _ _ _, h | .cons _ _ _, .nil, h => by cases h
+end
+
+theorem coreFnEq_sound (a b : CoreFn) (h : coreFnEq a b = true) : a = b := by
+  cases a; cases b
+  unfold coreFnEq at h; dsimp only at h
+  simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at h
+  rw [h.1.1.1.1.1.1.1, h.1.1.1.1.1.1.2, h.1.1.1.1.1.2, h.1.1.1.1.2, h.1.1.1.2, h.1.1.2,
+      coreStmtEq_sound _ _ h.1.2, h.2]
+
+theorem optCoreFnEq_sound (a b : Option CoreFn) (h : optCoreFnEq a b = true) : a = b := by
+  cases a <;> cases b
+  · rfl
+  · cases h
+  · cases h
+  · exact congrArg some (coreFnEq_sound _ _ h)
+
+-- Transitive call-graph closure of `step` helpers referenced by `law` blocks
+-- and Layer-A constitutional guard functions (`floorGuardFn`, `energyConservedFn`).
+mutual
+def collectDeclExprCalls : DeclExpr → List String
+  | .lit _ | .boolLit _ | .strLit _ | .var _ | .sliceAll _ _ => []
+  | .vec3Lit x y z => collectDeclExprCalls x ++ collectDeclExprCalls y ++ collectDeclExprCalls z
+  | .binop _ l r => collectDeclExprCalls l ++ collectDeclExprCalls r
+  | .unop _ a => collectDeclExprCalls a
+  | .call fn args => fn :: collectDeclExprListCalls args
+  | .indexGet _ i => collectDeclExprCalls i
+  | .entityField _ i _ => collectDeclExprCalls i
+  | .fieldGet b _ => collectDeclExprCalls b
+  | .letE _ v b => collectDeclExprCalls v ++ collectDeclExprCalls b
+  | .ifE c t e => collectDeclExprCalls c ++ collectDeclExprCalls t ++ collectDeclExprCalls e
+  | .matchE s arms => collectDeclExprCalls s ++ collectDeclArmsCalls arms
+  | .repeatE _ _ i b => collectDeclExprCalls i ++ collectDeclExprCalls b
+  | .foldE _ _ _ i b => collectDeclExprCalls i ++ collectDeclExprCalls b
+  | .forExpr _ _ b => collectDeclExprCalls b
+  | .soacMap _ _ b => collectDeclExprCalls b
+  | .soacReduce _ i s => collectDeclExprCalls i ++ collectDeclExprCalls s
+  | .soacScan _ i s => collectDeclExprCalls i ++ collectDeclExprCalls s
+  | .soacScatter _ _ i s => collectDeclExprCalls i ++ collectDeclExprCalls s
+
+def collectDeclExprListCalls : List DeclExpr → List String
+  | [] => []
+  | e :: es => collectDeclExprCalls e ++ collectDeclExprListCalls es
+
+def collectDeclArmsCalls : List (DeclPat × DeclExpr) → List String
+  | [] => []
+  | (_, e) :: as => collectDeclExprCalls e ++ collectDeclArmsCalls as
+end
+
+def stripStepPrefix (fnName : String) : String :=
+  match fnName.toList with
+  | 's' :: 't' :: 'e' :: 'p' :: '_' :: rest => String.ofList rest
+  | _ => fnName
+
+def lookupStepDecl (p : DeclProg) (name : String) : Option StepDecl :=
+  p.items.findSome? fun
+    | .stepDecl d => if d.name == name then some d else none
+    | _ => none
+
+def optStepDeclEq : Option StepDecl → Option StepDecl → Bool
+  | none, none => true
+  | some a, some b => worldItemEq (.stepDecl a) (.stepDecl b)
+  | _, _ => false
+
+theorem optStepDeclEq_sound (a b : Option StepDecl) (h : optStepDeclEq a b = true) : a = b := by
+  cases a <;> cases b
+  · rfl
+  · cases h
+  · cases h
+  · simp only [optStepDeclEq] at h
+    have hw := worldItemEq_sound _ _ h
+    injection hw with hEq
+    exact congrArg some hEq
+
+def dedupStepNames : List String → List String
+  | [] => []
+  | s :: rest =>
+      let r := dedupStepNames rest
+      if r.contains s then r else s :: r
+
+/-- Initial seed `step` names referenced directly by any `law` or Layer-A guard. -/
+def lawAndGuardSeedSteps (p : DeclProg) (c : LayerAConstraint) : List String :=
+  let lawCalls := (extractLawDecls p).flatMap (fun ld => collectDeclExprCalls ld.expr)
+  let fgSeeds :=
+    if c.floorGuardFn == "" then []
+    else [c.floorGuardFn, stripStepPrefix c.floorGuardFn]
+  let egSeeds :=
+    if c.energyConservedFn == "" then []
+    else [c.energyConservedFn, stripStepPrefix c.energyConservedFn]
+  dedupStepNames (lawCalls ++ fgSeeds ++ egSeeds)
+
+/-- Bounded-fuel transitive closure of all `step` helpers reachable from `seeds` in `p`. -/
+def stepCallClosureAux (p : DeclProg) : Nat → List String → List String
+  | 0, acc => acc
+  | fuel + 1, acc =>
+      let nextCalls := acc.flatMap fun nm =>
+        match lookupStepDecl p nm with
+        | some d => collectDeclExprCalls d.body
+        | none => []
+      let expanded := dedupStepNames (acc ++ nextCalls)
+      if expanded.length == acc.length then acc
+      else stepCallClosureAux p fuel expanded
+
+/-- Complete transitive set of immutable `step` helpers reachable from every `law`
+    and Layer-A guard (`c.floorGuardFn`, `c.energyConservedFn`). -/
+def protectedStepClosure (p : DeclProg) (c : LayerAConstraint) : List String :=
+  stepCallClosureAux p (p.items.length + 1) (lawAndGuardSeedSteps p c)
+
+/-- Source-level check that every `step` in `protectedStepClosure pCur c` has an
+    identical `StepDecl` between `pCur` and `pCand` (fast early gate before lowering). -/
+def protectedStepDeclsPreserved (pCur pCand : DeclProg) (c : LayerAConstraint) : Bool :=
+  (protectedStepClosure pCur c).all fun s =>
+    optStepDeclEq (lookupStepDecl pCur s) (lookupStepDecl pCand s)
+
+/-- Every `step` in `protectedStepClosure pCur c` must have an identical `StepDecl`
+    in `pCand` AND identical lowered `CoreFn` (`step_<name>`) between `curOut.core`
+    and `candOut.core`. -/
+def protectedStepsPreserved (pCur pCand : DeclProg) (curCore candCore : CoreProg)
+    (c : LayerAConstraint) : Bool :=
+  (protectedStepClosure pCur c).all fun s =>
+    optStepDeclEq (lookupStepDecl pCur s) (lookupStepDecl pCand s) &&
+    optCoreFnEq (lookupFn curCore ("step_" ++ s)) (lookupFn candCore ("step_" ++ s))
+
+/-- Layer-A constitutional guard functions (`floorGuardFn`, `energyConservedFn`,
+    when non-empty) must be strictly identical (`CoreFn`-equal) between `curCore`
+    and `candCore`, closing source-level guard-weakening bypasses! -/
+def layerAGuardsIdentical (curCore candCore : CoreProg) (c : LayerAConstraint) : Bool :=
+  (if c.floorGuardFn == "" then true
+   else optCoreFnEq (lookupFn curCore c.floorGuardFn) (lookupFn candCore c.floorGuardFn)) &&
+  (if c.energyConservedFn == "" then true
+   else optCoreFnEq (lookupFn curCore c.energyConservedFn) (lookupFn candCore c.energyConservedFn))
+
 /-- Decidable check that `pCand` preserves the world name and EVERY constitutional
     declaration (including every `law`) of `pCur`. -/
 def declConstitutionPreserved (pCur pCand : DeclProg) : Bool :=
@@ -559,23 +810,33 @@ structure DeclGodelOutput where
        and `candOut.slotMap == curOut.slotMap`) so live linear memory can be hot-swapped
        in place without corrupting any field/entity/pool/channel/cortex address,
     4. Layer-A constitutional invariants hold on `candOut.core` (`checkLayerAInvariants`),
-    5. No rewrite step in `trace` mutates any `law_*` function, `c.floorGuardFn`, or
+       AND `c.floorGuardFn` / `c.energyConservedFn` (when non-empty) are strictly `CoreFn`-identical
+       between `curOut.core` and `candOut.core` (closing source-level guard-weakening bypasses!),
+    5. Every `step` in the transitive call closure of all `law` blocks and Layer-A guards
+       (`protectedStepClosure pCur c`) has an identical `StepDecl` in `pCur`/`pCand`, identical
+       lowered `CoreFn` (`step_<s>`) in `curOut.core`/`candOut.core`, and is untouched by `trace`,
+    6. No rewrite step in `trace` mutates any `law_*` function, `c.floorGuardFn`, or
        `c.energyConservedFn`. -/
 def declGodelSwitchCheck (pCur pCand : DeclProg) (trace : RewriteTrace) (strictProd : Bool)
     (c : LayerAConstraint) (hotKernels : List String := []) : Option DeclGodelOutput :=
-  if !declConstitutionPreserved pCur pCand then none
+  if !(declConstitutionPreserved pCur pCand && protectedStepDeclsPreserved pCur pCand c) then none
   else
     match compileDeclProd pCur [] false [],
           compileDeclProd pCand trace strictProd hotKernels with
     | some curOut, some candOut =>
         let layoutOk := (candOut.layout == curOut.layout) && (candOut.slotMap == curOut.slotMap)
         let layerAOk := checkLayerAInvariants candOut.core c
+        let guardsIdentOk := layerAGuardsIdentical curOut.core candOut.core c
+        let protStepsOk := protectedStepsPreserved pCur pCand curOut.core candOut.core c
         let lawsProtected :=
           candOut.tags.laws.all (fun ln => traceProtectsFn candOut.origCore trace ("law_" ++ ln))
+        let protTraceOk :=
+          (protectedStepClosure pCur c).all (fun s => traceProtectsFn candOut.origCore trace ("step_" ++ s))
         let guardsProtected :=
           traceProtectsFn candOut.origCore trace c.floorGuardFn &&
           traceProtectsFn candOut.origCore trace c.energyConservedFn
-        if layoutOk && layerAOk && lawsProtected && guardsProtected then
+        if layoutOk && layerAOk && guardsIdentOk && protStepsOk &&
+           lawsProtected && protTraceOk && guardsProtected then
           some { curOut := curOut
                  candOut := candOut
                  layoutPreserved := true
@@ -647,6 +908,11 @@ theorem declGodelSwitch_sound (pCur pCand : DeclProg) (trace : RewriteTrace)
     gout.candOut.layout = gout.curOut.layout ∧
     gout.candOut.slotMap = gout.curOut.slotMap ∧
     checkLayerAInvariants gout.candOut.core c = true ∧
+    (c.floorGuardFn ≠ "" → lookupFn gout.candOut.core c.floorGuardFn = lookupFn gout.curOut.core c.floorGuardFn) ∧
+    (c.energyConservedFn ≠ "" → lookupFn gout.candOut.core c.energyConservedFn = lookupFn gout.curOut.core c.energyConservedFn) ∧
+    (∀ s ∈ protectedStepClosure pCur c,
+       lookupStepDecl pCand s = lookupStepDecl pCur s ∧
+       lookupFn gout.candOut.core ("step_" ++ s) = lookupFn gout.curOut.core ("step_" ++ s)) ∧
     (strictProd = true → gout.candOut.mode = .optimized) ∧
     passesBinaryAudit gout.candOut.wasm = true ∧
     wgslZeroFloatAudit gout.candOut.wgsl = true ∧
@@ -674,13 +940,15 @@ theorem declGodelSwitch_sound (pCur pCand : DeclProg) (trace : RewriteTrace)
             byteList m2.output) ∧
        (∃ wfuel, evalWgslStep gout.candOut.wgsl fnName mem wfuel = some (m2, v))) := by
   unfold declGodelSwitchCheck at h
-  by_cases hcp : declConstitutionPreserved pCur pCand = true
+  by_cases hcp : (declConstitutionPreserved pCur pCand && protectedStepDeclsPreserved pCur pCand c) = true
   · simp only [hcp, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at h
-    unfold declConstitutionPreserved at hcp
-    simp only [Bool.and_eq_true, beq_iff_eq] at hcp
-    have hNameEq : pCand.name = pCur.name := hcp.1.symm
+    simp only [Bool.and_eq_true] at hcp
+    have hcp1 := hcp.1
+    unfold declConstitutionPreserved at hcp1
+    simp only [Bool.and_eq_true, beq_iff_eq] at hcp1
+    have hNameEq : pCand.name = pCur.name := hcp1.1.symm
     have hConstEq : constitutionItems pCand = constitutionItems pCur :=
-      (worldItemListEq_sound _ _ hcp.2).symm
+      (worldItemListEq_sound _ _ hcp1.2).symm
     have hLawsEq : extractLawDecls pCand = extractLawDecls pCur := by
       unfold extractLawDecls
       rw [extractLawDecls_of_constitution pCand.items, extractLawDecls_of_constitution pCur.items]
@@ -697,9 +965,35 @@ theorem declGodelSwitch_sound (pCur pCand : DeclProg) (trace : RewriteTrace)
               simp only [Option.some.injEq] at h
               subst h
               simp only [Bool.and_eq_true, beq_iff_eq] at hok
-              have hLayEq : candOut.layout = curOut.layout := hok.1.1.1.1
-              have hSmEq : candOut.slotMap = curOut.slotMap := hok.1.1.1.2
-              have hLayerA : checkLayerAInvariants candOut.core c = true := hok.1.1.2
+              have hLayEq : candOut.layout = curOut.layout := hok.1.1.1.1.1.1.1
+              have hSmEq : candOut.slotMap = curOut.slotMap := hok.1.1.1.1.1.1.2
+              have hLayerA : checkLayerAInvariants candOut.core c = true := hok.1.1.1.1.1.2
+              have hGuardsId : layerAGuardsIdentical curOut.core candOut.core c = true := hok.1.1.1.1.2
+              have hProtSteps : protectedStepsPreserved pCur pCand curOut.core candOut.core c = true := hok.1.1.1.2
+              unfold layerAGuardsIdentical at hGuardsId
+              simp only [Bool.and_eq_true] at hGuardsId
+              have hFloorEq : c.floorGuardFn ≠ "" →
+                  lookupFn candOut.core c.floorGuardFn = lookupFn curOut.core c.floorGuardFn := by
+                intro hne
+                have h1 := hGuardsId.1
+                have hbf : (c.floorGuardFn == "") = false := beq_false_of_ne hne
+                simp only [hbf, Bool.false_eq_true, ↓reduceIte] at h1
+                exact (optCoreFnEq_sound _ _ h1).symm
+              have hEnergyEq : c.energyConservedFn ≠ "" →
+                  lookupFn candOut.core c.energyConservedFn = lookupFn curOut.core c.energyConservedFn := by
+                intro hne
+                have h2 := hGuardsId.2
+                have hbf : (c.energyConservedFn == "") = false := beq_false_of_ne hne
+                simp only [hbf, Bool.false_eq_true, ↓reduceIte] at h2
+                exact (optCoreFnEq_sound _ _ h2).symm
+              have hProtEq : ∀ s ∈ protectedStepClosure pCur c,
+                  lookupStepDecl pCand s = lookupStepDecl pCur s ∧
+                  lookupFn candOut.core ("step_" ++ s) = lookupFn curOut.core ("step_" ++ s) := by
+                intro s hs
+                unfold protectedStepsPreserved at hProtSteps
+                have hAll := (List.all_eq_true.mp hProtSteps) s hs
+                simp only [Bool.and_eq_true] at hAll
+                exact ⟨(optStepDeclEq_sound _ _ hAll.1).symm, (optCoreFnEq_sound _ _ hAll.2).symm⟩
               have hSnd := declPipeline_both_targets_sound pCand trace strictProd hotKernels candOut hc2
               obtain ⟨resCand, hlowCand, _, _, hResC⟩ :=
                 lowerDecl_of_compileDeclProd pCand trace strictProd hotKernels candOut hc2
@@ -714,7 +1008,8 @@ theorem declGodelSwitch_sound (pCur pCand : DeclProg) (trace : RewriteTrace)
                 rw [← hResC] at hf hev
                 have hni := declLower_laws_noninterfering pCand resCand hlowCand f hf hkind fuel mem m2 cov v hev
                 exact ⟨hni.1, hni.2.1, hni.2.2.1, hni.2.2.2.1, hni.2.2.2.2.2⟩
-              refine ⟨hNameEq, hConstEq, hLawsEq, hLayEq, hSmEq, hLayerA, ?_, hSnd.2.2.2.2.2.1, hSnd.2.2.2.2.2.2.1, hLawNI, hSnd.2.2.2.2.2.2.2.1⟩
+              refine ⟨hNameEq, hConstEq, hLawsEq, hLayEq, hSmEq, hLayerA, hFloorEq, hEnergyEq, hProtEq,
+                ?_, hSnd.2.2.2.2.2.1, hSnd.2.2.2.2.2.2.1, hLawNI, hSnd.2.2.2.2.2.2.2.1⟩
               intro hst; subst hst
               exact compileDeclProd_strict_no_fallback pCand trace hotKernels candOut hc2
             · simp at h
@@ -723,8 +1018,9 @@ theorem declGodelSwitch_sound (pCur pCand : DeclProg) (trace : RewriteTrace)
 
 /-! ## 3. Concrete Positive & Negative Anti-Vacuity Witnesses -/
 
-/-- Base declarative world with a `law`, a mutable `step`, a `cortex`, a `tune`,
-    and a `bundle` block (`budget: 2 MB`). -/
+/-- Base declarative world with a `law` (calling `step law_helper`), a Layer-A
+    constitutional `step floor_guard` called before `@output`, an unrelated mutable
+    `step bump`, a `tune`, and a `bundle` block (`budget: 2 MB`). -/
 def phase26BaseWorld : DeclProg :=
   { name := "Phase26Godel"
     items :=
@@ -732,19 +1028,29 @@ def phase26BaseWorld : DeclProg :=
       , .clockDecl { name := "tick", rate := .rate1x }
       , .fieldDecl { name := "heat", indexSet := "Cell", ty := .i32, initVal := 5 }
       , .fieldDecl { name := "acc", indexSet := "Cell", ty := .i32, initVal := 0 }
+      , .channelDecl { name := "obs", cap := 4, ty := .i32, dir := .output }
       , .stepDecl
           { name := "bump", params := [("x", .i32)], retTy := .i32
             body := .binop .add (.binop .bitAnd (.var "x") (.lit 255)) (.lit 0) }
+      , .stepDecl
+          { name := "floor_guard", params := [("v", .i32)], retTy := .i32
+            body := .binop .bitAnd (.var "v") (.lit 255) }
+      , .stepDecl
+          { name := "law_helper", params := [("x", .i32)], retTy := .i32
+            body := .binop .bitAnd (.var "x") (.lit 255) }
       , .dynamicsDecl
           { name := "step_heat", clk := "tick", locality := 0, rewind := .landauer
             body :=
-              [ .forEach "c" "Cell"
+              [ .letS "g" (.call "floor_guard" [.lit 1])
+              , .pushChan "obs" (.var "g")
+              , .forEach "c" "Cell"
                   [ .letS "d" (.call "bump" [.indexGet "heat" (.var "c")])
                   , .shear (.fieldT "acc" "c") .addEq (.var "d") ] ] }
       , .lawDecl
           { name := "heat_const", clk := none
             expr := .binop .eq
-              (.foldE "c" "Cell" "s" (.lit 0) (.binop .add (.var "s") (.indexGet "heat" (.var "c"))))
+              (.foldE "c" "Cell" "s" (.lit 0)
+                (.binop .add (.var "s") (.call "law_helper" [.indexGet "heat" (.var "c")])))
               (.lit 10) }
       , .tuneDecl
           { name := "sched0"
@@ -759,8 +1065,8 @@ def phase26BaseWorld : DeclProg :=
             seedUrlFormat := "hex16" }
       ] }
 
-/-- Valid live self-modification: mutates `step bump` and replaces `tune` while
-    leaving `law heat_const` and all state fields untouched. -/
+/-- Valid live self-modification: mutates unrelated `step bump` and replaces `tune` while
+    leaving `law heat_const`, `step floor_guard`, `step law_helper`, and all state fields untouched. -/
 def phase26ValidMutations : List DeclMutation :=
   [ .replaceStep
       { name := "bump", params := [("x", .i32)], retTy := .i32
@@ -770,19 +1076,29 @@ def phase26ValidMutations : List DeclMutation :=
          entries := [{ target := "step_heat", passes := [{ name := "stoke", arg := some 64 }] }] }]
   ]
 
-/-- Hostile self-modification attempting to weaken `law heat_const` (`10 -> 0`). -/
+/-- Hostile self-modification 1: attempts to weaken `law heat_const` directly. -/
 def phase26HostileLawMutWorld : DeclProg :=
   { phase26BaseWorld with
     items := phase26BaseWorld.items.map fun it =>
       match it with
-      | .lawDecl d =>
-          .lawDecl { d with expr := .lit 1 }
+      | .lawDecl d => .lawDecl { d with expr := .lit 1 }
       | _ => it }
 
-def phase26EmptyLayerA : LayerAConstraint :=
-  { floorGuardFn := ""
+/-- Hostile self-modification 2: attempts to gut Layer-A `step floor_guard` at source level. -/
+def phase26HostileFloorGuardWorld : DeclProg :=
+  applyDeclMutation phase26BaseWorld
+    (.replaceStep { name := "floor_guard", params := [("v", .i32)], retTy := .i32, body := .lit 999999 })
+
+/-- Hostile self-modification 3: attempts transitive `law` subversion by mutating `step law_helper`. -/
+def phase26HostileLawHelperWorld : DeclProg :=
+  applyDeclMutation phase26BaseWorld
+    (.replaceStep { name := "law_helper", params := [("x", .i32)], retTy := .i32, body := .lit 5 })
+
+/-- Non-empty Layer-A constitutional constraint enforcing `step_floor_guard` before `@output`. -/
+def phase26LayerA : LayerAConstraint :=
+  { floorGuardFn := "step_floor_guard"
     entryFn := "step_world"
-    requireFloorBeforeOutput := false
+    requireFloorBeforeOutput := true
     energyConservedFn := ""
     maxErasedBits := 0
     requiredTablePrefix := [] }
@@ -815,23 +1131,26 @@ private theorem phase26_lower_staged (p : DeclProg)
   unfold lowerDecl; simp [hChk, hNoRes, hEnv, hLay, hPl, hWg]
 
 /-- **Phase 26 Concrete Anti-Vacuity Witness Theorem**:
-    1. Positive witness 1 (Declarative `GodelSwitch`): `declGodelApplyMutations` accepts
-       a live `step` + `tune` mutation with `--strict-prod` (`.optimized`), preserving
-       `layout`, `slotMap`, and `extractLawDecls`, transforming `core.fns`, and passing
-       both `passesBinaryAudit` and `wgslZeroFloatAudit`.
+    1. Positive witness 1 (Declarative `GodelSwitch` under non-empty Layer-A):
+       `declGodelApplyMutations` accepts a live `step bump` + `tune` mutation with
+       `--strict-prod` (`.optimized`) under non-empty `phase26LayerA`, preserving `layout`,
+       `slotMap`, `extractLawDecls`, `step_floor_guard`, and `step_law_helper`, while
+       genuinely transforming `core.fns` and passing both `AuditWasm` and `AuditWGSL`.
     2. Positive witness 2 (Browser `SeedBundle` `< 2 MB`): `lowerBundle` accepts
        `phase26BaseWorld` at `4096` gzipped bytes with `manifest.bundleBytes ≤ 2 MB`.
-    3. Negative witness 1 (Immutable `law` enforcement): mutating `law heat_const`
-       is REJECTED (`declGodelSwitchCheck = none`).
-    4. Negative witness 2 (Compile-time `< 2 MB` budget enforcement): an oversized
-       `SeedBundle` (`2 MB + 1` bytes) is REJECTED (`lowerBundle = none`). -/
+    3. Negative witness 1 (Direct `law` mutation): REJECTED (`= none`).
+    4. Negative witness 2 (Source-level Layer-A `step floor_guard` mutation): REJECTED (`= none`).
+    5. Negative witness 3 (Transitive `law` callee `step law_helper` mutation): REJECTED (`= none`).
+    6. Negative witness 4 (Oversized `SeedBundle` `2 MB + 1` bytes): REJECTED (`= none`). -/
 theorem phase26_anti_vacuity_witnesses :
     (∃ gout,
-       declGodelApplyMutations phase26BaseWorld phase26ValidMutations phase26OptTrace true phase26EmptyLayerA [] = some gout ∧
+       declGodelApplyMutations phase26BaseWorld phase26ValidMutations phase26OptTrace true phase26LayerA [] = some gout ∧
        gout.candOut.mode = .optimized ∧
        gout.candOut.layout = gout.curOut.layout ∧
        gout.candOut.slotMap = gout.curOut.slotMap ∧
        extractLawDecls (applyDeclMutations phase26BaseWorld phase26ValidMutations) = extractLawDecls phase26BaseWorld ∧
+       lookupFn gout.candOut.core "step_floor_guard" = lookupFn gout.curOut.core "step_floor_guard" ∧
+       lookupFn gout.candOut.core "step_law_helper" = lookupFn gout.curOut.core "step_law_helper" ∧
        gout.candOut.core.fns ≠ gout.curOut.core.fns ∧
        passesBinaryAudit gout.candOut.wasm = true ∧
        wgslZeroFloatAudit gout.candOut.wgsl = true) ∧
@@ -840,7 +1159,9 @@ theorem phase26_anti_vacuity_witnesses :
        man.bundleBytes = 4096 ∧
        man.budgetBytes = 2 * 1024 * 1024 ∧
        man.bundleBytes ≤ man.budgetBytes) ∧
-    declGodelSwitchCheck phase26BaseWorld phase26HostileLawMutWorld [] false phase26EmptyLayerA [] = none ∧
+    declGodelSwitchCheck phase26BaseWorld phase26HostileLawMutWorld [] false phase26LayerA [] = none ∧
+    declGodelSwitchCheck phase26BaseWorld phase26HostileFloorGuardWorld [] false phase26LayerA [] = none ∧
+    declGodelSwitchCheck phase26BaseWorld phase26HostileLawHelperWorld [] false phase26LayerA [] = none ∧
     lowerBundle phase26BaseWorld [] false (2 * 1024 * 1024 + 1) [] = none := by
   let pCand := applyDeclMutations phase26BaseWorld phase26ValidMutations
   let env0 : DeclEnv :=
@@ -851,18 +1172,22 @@ theorem phase26_anti_vacuity_witnesses :
       fields :=
         [ { name := "heat", indexSet := "Cell", ty := .i32, clk := none }
         , { name := "acc", indexSet := "Cell", ty := .i32, clk := none } ]
-      channels := [], entities := [], shapes := [], steps := ["bump"], cortices := [] }
+      channels := [{ name := "obs", cap := 4, ty := .i32, dir := .output }]
+      entities := [], shapes := []
+      steps := ["bump", "floor_guard", "law_helper"], cortices := [] }
   let sm0 : DeclSlotMap :=
     { fields :=
         [ { name := "heat", indexSet := "Cell", card := 2, off := 4, bytes := 8, initVal := 5 }
         , { name := "acc", indexSet := "Cell", card := 2, off := 12, bytes := 8, initVal := 0 } ]
-      entityFields := [], pools := [], channels := [], cortices := [], shapes := []
-      steps := [{ name := "bump", arity := 1 }]
+      entityFields := [], pools := []
+      channels := [{ name := "obs", seg := .output, headOff := 0, dataOff := 4, cap := 4, totalBytes := 20, dir := .output }]
+      cortices := [], shapes := []
+      steps := [{ name := "bump", arity := 1 }, { name := "floor_guard", arity := 1 }, { name := "law_helper", arity := 1 }]
       enums := []
       laws := [{ name := "heat_const", evalOff := 0, isProbe := false }]
       domains := [("Cell", 2)], neighbors := []
       clocks := [{ name := "tick", rate := .rate1x }]
-      usedStateBytes := 20, usedInputBytes := 0, usedTableBytes := 0, usedOutputBytes := 0, usedEvalBytes := 4 }
+      usedStateBytes := 20, usedInputBytes := 0, usedTableBytes := 0, usedOutputBytes := 20, usedEvalBytes := 4 }
   let L0 : MemoryLayout :=
     { stateBytes := 64, inputBytes := 64, tableBytes := 64, outputBytes := 64,
       evalBytes := 64, scratchBytes := 64, maxAstNodes := 16384 }
@@ -908,9 +1233,17 @@ theorem phase26_anti_vacuity_witnesses :
         have hC : ((replayRewrites (lowerProg orig2) phase26OptTrace).map
             (fun r => runtimeProgOkBoolLayout L0 (liftProg r))) = some true := by decide
         rw [hRep] at hC; simp only [Option.map_some, Option.some.injEq] at hC; exact hC
-      have hLayerA : checkLayerAInvariants (liftProg rOpt) phase26EmptyLayerA = true := by
+      have hLayerA : checkLayerAInvariants (liftProg rOpt) phase26LayerA = true := by
         have hC : ((replayRewrites (lowerProg orig2) phase26OptTrace).map
-            (fun r => checkLayerAInvariants (liftProg r) phase26EmptyLayerA)) = some true := by decide
+            (fun r => checkLayerAInvariants (liftProg r) phase26LayerA)) = some true := by decide
+        rw [hRep] at hC; simp only [Option.map_some, Option.some.injEq] at hC; exact hC
+      have hGuardsId : layerAGuardsIdentical orig1 (liftProg rOpt) phase26LayerA = true := by
+        have hC : ((replayRewrites (lowerProg orig2) phase26OptTrace).map
+            (fun r => layerAGuardsIdentical orig1 (liftProg r) phase26LayerA)) = some true := by decide
+        rw [hRep] at hC; simp only [Option.map_some, Option.some.injEq] at hC; exact hC
+      have hProtSteps : protectedStepsPreserved phase26BaseWorld pCand orig1 (liftProg rOpt) phase26LayerA = true := by
+        have hC : ((replayRewrites (lowerProg orig2) phase26OptTrace).map
+            (fun r => protectedStepsPreserved phase26BaseWorld pCand orig1 (liftProg r) phase26LayerA)) = some true := by decide
         rw [hRep] at hC; simp only [Option.map_some, Option.some.injEq] at hC; exact hC
       have hNeq : (liftProg rOpt).fns ≠ orig1.fns := by
         intro hEq
@@ -942,10 +1275,13 @@ theorem phase26_anti_vacuity_witnesses :
           tags := buildLowerTags env0 pCand, tunes := extractTuneDecls pCand }
       have hComp2 : compileDeclProd pCand phase26OptTrace true [] = some out2 := by
         unfold compileDeclProd; simp [hLow2, hProd2, hWg2, orig2, out2]
-      have hConstPres : declConstitutionPreserved phase26BaseWorld pCand = true := by decide
+      have hConstPres : (declConstitutionPreserved phase26BaseWorld pCand &&
+          protectedStepDeclsPreserved phase26BaseWorld pCand phase26LayerA) = true := by decide
       have hLawsProt : (buildLowerTags env0 pCand).laws.all
           (fun ln => traceProtectsFn orig2 phase26OptTrace ("law_" ++ ln)) = true := by decide
-      have hGodel : declGodelApplyMutations phase26BaseWorld phase26ValidMutations phase26OptTrace true phase26EmptyLayerA [] =
+      have hProtTrace : (protectedStepClosure phase26BaseWorld phase26LayerA).all
+          (fun s => traceProtectsFn orig2 phase26OptTrace ("step_" ++ s)) = true := by decide
+      have hGodel : declGodelApplyMutations phase26BaseWorld phase26ValidMutations phase26OptTrace true phase26LayerA [] =
           some { curOut := { worldName := phase26BaseWorld.name, mode := .fallbackDev, layout := L0, slotMap := sm0,
                              origCore := orig1, core := orig1, wasm := compileDevLayoutBytes L0 false orig1,
                              wgsl := compileWgslRaw L0 orig1, wgslSource := emitWgslText (compileWgslRaw L0 orig1) "step_world",
@@ -953,13 +1289,19 @@ theorem phase26_anti_vacuity_witnesses :
                  candOut := out2, layoutPreserved := true, lawsPreserved := true,
                  tuneOnlyMutation := (phase26BaseWorld.name == pCand.name) &&
                    worldItemListEq (stripTuneItems phase26BaseWorld).items (stripTuneItems pCand).items } := by
-        change declGodelSwitchCheck phase26BaseWorld pCand phase26OptTrace true phase26EmptyLayerA [] = _
+        change declGodelSwitchCheck phase26BaseWorld pCand phase26OptTrace true phase26LayerA [] = _
         unfold declGodelSwitchCheck
         simp only [hConstPres, Bool.not_true, Bool.false_eq_true, ↓reduceIte, hComp1, hComp2]
-        have hG1 : traceProtectsFn orig2 phase26OptTrace phase26EmptyLayerA.floorGuardFn = true := rfl
-        have hG2 : traceProtectsFn orig2 phase26OptTrace phase26EmptyLayerA.energyConservedFn = true := rfl
-        simp only [out2, beq_self_eq_true, hLayerA, hLawsProt, hG1, hG2, Bool.and_self, ↓reduceIte]
-      have hGodelSnd := declGodelSwitch_sound phase26BaseWorld pCand phase26OptTrace true phase26EmptyLayerA [] _ hGodel
+        have hG1 : traceProtectsFn orig2 phase26OptTrace phase26LayerA.floorGuardFn = true := by decide
+        have hG2 : traceProtectsFn orig2 phase26OptTrace phase26LayerA.energyConservedFn = true := rfl
+        simp only [out2, beq_self_eq_true, hLayerA, hGuardsId, hProtSteps, hLawsProt, hProtTrace, hG1, hG2,
+          Bool.and_self, ↓reduceIte]
+      have hGodelSnd := declGodelSwitch_sound phase26BaseWorld pCand phase26OptTrace true phase26LayerA [] _ hGodel
+      have hFloorPres : lookupFn out2.core "step_floor_guard" = lookupFn orig1 "step_floor_guard" :=
+        hGodelSnd.2.2.2.2.2.2.1 (by decide)
+      have hHelperIn : "law_helper" ∈ protectedStepClosure phase26BaseWorld phase26LayerA := by decide
+      have hHelperPres : lookupFn out2.core "step_law_helper" = lookupFn orig1 "step_law_helper" :=
+        (hGodelSnd.2.2.2.2.2.2.2.2.1 "law_helper" hHelperIn).2
       have hBundleOk : ∃ outB man,
           lowerBundle phase26BaseWorld [] false 4096 [] = some (outB, man) ∧
           man.bundleBytes = 4096 ∧ man.budgetBytes = 2 * 1024 * 1024 ∧ man.bundleBytes ≤ man.budgetBytes := by
@@ -993,9 +1335,20 @@ theorem phase26_anti_vacuity_witnesses :
         rw [hEx]
         simp only [hChkB, Bool.not_true, Bool.false_eq_true, ↓reduceIte, hComp1]
         rfl
-      have hNegLaw : declGodelSwitchCheck phase26BaseWorld phase26HostileLawMutWorld [] false phase26EmptyLayerA [] = none := by
+      have hNegLaw : declGodelSwitchCheck phase26BaseWorld phase26HostileLawMutWorld [] false phase26LayerA [] = none := by
         unfold declGodelSwitchCheck
-        have hf : declConstitutionPreserved phase26BaseWorld phase26HostileLawMutWorld = false := by decide
+        have hf : (declConstitutionPreserved phase26BaseWorld phase26HostileLawMutWorld &&
+            protectedStepDeclsPreserved phase26BaseWorld phase26HostileLawMutWorld phase26LayerA) = false := by decide
+        simp [hf]
+      have hNegGuard : declGodelSwitchCheck phase26BaseWorld phase26HostileFloorGuardWorld [] false phase26LayerA [] = none := by
+        unfold declGodelSwitchCheck
+        have hf : (declConstitutionPreserved phase26BaseWorld phase26HostileFloorGuardWorld &&
+            protectedStepDeclsPreserved phase26BaseWorld phase26HostileFloorGuardWorld phase26LayerA) = false := by decide
+        simp [hf]
+      have hNegHelper : declGodelSwitchCheck phase26BaseWorld phase26HostileLawHelperWorld [] false phase26LayerA [] = none := by
+        unfold declGodelSwitchCheck
+        have hf : (declConstitutionPreserved phase26BaseWorld phase26HostileLawHelperWorld &&
+            protectedStepDeclsPreserved phase26BaseWorld phase26HostileLawHelperWorld phase26LayerA) = false := by decide
         simp [hf]
       have hNegOver : lowerBundle phase26BaseWorld [] false (2 * 1024 * 1024 + 1) [] = none :=
         lowerBundle_rejects_oversized phase26BaseWorld [] false (2 * 1024 * 1024 + 1) []
@@ -1003,6 +1356,7 @@ theorem phase26_anti_vacuity_witnesses :
             primerPath := "primers/base.bin", lineageEvery := 100, seedUrlFormat := "hex16" }
           rfl (Or.inl (by decide))
       exact ⟨⟨_, hGodel, rfl, rfl, rfl, (declGodelMutations_preserve_laws phase26BaseWorld phase26ValidMutations).2.2,
-        hNeq, hGodelSnd.2.2.2.2.2.2.2.1, hGodelSnd.2.2.2.2.2.2.2.2.1⟩, hBundleOk, hNegLaw, hNegOver⟩
+        hFloorPres, hHelperPres, hNeq, hGodelSnd.2.2.2.2.2.2.2.2.2.2.1, hGodelSnd.2.2.2.2.2.2.2.2.2.2.2.1⟩,
+        hBundleOk, hNegLaw, hNegGuard, hNegHelper, hNegOver⟩
 
 end WrelaSpec

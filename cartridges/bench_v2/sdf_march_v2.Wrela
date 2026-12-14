@@ -1,4 +1,4 @@
-// Wrela 2.0 Port of cartridges/bench/sdf_march_bench.Wrela (182 LOC -> 27 LOC, 14.8%)
+// Wrela 2.0 Port of cartridges/bench/sdf_march_bench.Wrela (182 LOC -> 29 LOC, 15.9%)
 world SdfMarchV2 {
   index Ray = fin(8);
   clock fast = @1x;

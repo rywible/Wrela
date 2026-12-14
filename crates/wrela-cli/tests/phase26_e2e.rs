@@ -9,7 +9,8 @@
 //!    `wrela build --target both` (emitting both `AuditWasm` and zero-float `AuditWGSL`).
 //! 2. All 8 benchmark ports in `cartridges/bench_v2/` strictly use `<= 30%` of the
 //!    lines of their imperative counterparts in `cartridges/bench/`, pass automatic
-//!    `wrela tune --strict-prod` with genuine fuel reduction and ZERO manual hints,
+//!    `wrela tune --strict-prod` with genuine fuel reduction (7/8 with zero manual hints,
+//!    plus `phase19_landauer_godel_v2` carrying a mutable `tune` block for Gödel swap tests),
 //!    pass real Apple Metal WebGPU parity (`wrela bench --gpu`: `parity_exact == true`),
 //!    and pass multi-core DST (`wrela test`, including 100,000 seeds on the flagship
 //!    Phase 19 Gödel world and 10,000 seeds across every other ported benchmark with
@@ -559,6 +560,277 @@ fn phase26_live_declarative_godel_swap_accepts_certified_and_rejects_hostile_law
     inst2.call_zero_args("step_world", 1_000_000).unwrap();
     let law2_after = inst2.call_zero_args("law_energy_conserved", 1_000_000).unwrap();
     assert_eq!(law2_after.return_val, Some(wrela_host::ReturnVal::I32(1)));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn phase26_cortex_table_rom_survival_and_layer_a_guard_and_transitive_law_protection() {
+    let dir = tmp_dir("cortex_guard_law");
+    let oracle = oracle_bin();
+
+    // Part A (Major #3): Cortex mutation (`weights: int4(32)` -> `int4(64)`) updates the Wasm
+    // ROM `table` segment; verify `godel_propose_decl_swap` preserves the NEW `table` ROM bytes
+    // (NOT clobbered by old instance's stale table) while preserving live `state_hash` verbatim!
+    let cortex_cur = dir.join("cortex_cur.Wrela");
+    let cortex_cand = dir.join("cortex_cand.Wrela");
+    std::fs::write(
+        &cortex_cur,
+        r#"world CortexSwapWorld {
+  index Lane = fin(4);
+  clock fast = @1x;
+  field act[Lane] : i32 = 3;
+  field accum[Lane] : i32 = 0;
+  cortex net[active: 1 .. 4] {
+    hot_state : 64B;
+    weights : int4(32) @fast;
+    transform : wht;
+  }
+  step score(a: i32) -> i32 { (((a & 255) + 0) ^ 0) }
+  dynamics run @fast (locality: 0, rewind: landauer) {
+    for i: Lane {
+      let y = score(act[i]);
+      shear accum[i] += y;
+    }
+  }
+  law act_const { reduce(+, 0, for i: Lane => act[i]) == 12; }
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &cortex_cand,
+        r#"world CortexSwapWorld {
+  index Lane = fin(4);
+  clock fast = @1x;
+  field act[Lane] : i32 = 3;
+  field accum[Lane] : i32 = 0;
+  cortex net[active: 1 .. 4] {
+    hot_state : 64B;
+    weights : int4(64) @fast;
+    transform : wht;
+  }
+  step score(a: i32) -> i32 { (a & 255) }
+  dynamics run @fast (locality: 0, rewind: landauer) {
+    for i: Lane {
+      let y = score(act[i]);
+      shear accum[i] += y;
+    }
+  }
+  law act_const { reduce(+, 0, for i: Lane => act[i]) == 12; }
+}
+"#,
+    )
+    .unwrap();
+
+    let cur_wasm_p = dir.join("cortex_cur.wasm");
+    let cand_wasm_p = dir.join("cortex_cand.wasm");
+    let cur_b = Command::new(&oracle)
+        .args(["compile", "--source", cortex_cur.to_str().unwrap(), "--out", cur_wasm_p.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(cur_b.status.success());
+    let cur_j: serde_json::Value = serde_json::from_slice(&cur_b.stdout).unwrap();
+    let cand_b = Command::new(&oracle)
+        .args(["compile", "--source", cortex_cand.to_str().unwrap(), "--out", cand_wasm_p.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(cand_b.status.success());
+
+    let lay = MemoryLayout {
+        state_bytes: cur_j["layout"]["stateBytes"].as_u64().unwrap() as usize,
+        input_bytes: cur_j["layout"]["inputBytes"].as_u64().unwrap() as usize,
+        table_bytes: cur_j["layout"]["tableBytes"].as_u64().unwrap() as usize,
+        output_bytes: cur_j["layout"]["outputBytes"].as_u64().unwrap() as usize,
+        eval_bytes: cur_j["layout"]["evalBytes"].as_u64().unwrap() as usize,
+        scratch_bytes: cur_j["layout"]["scratchBytes"].as_u64().unwrap() as usize,
+        max_ast_nodes: 16384,
+    };
+    let host = WrelaHost::new(HostConfig {
+        max_instances: 4,
+        max_memory_bytes: (lay.wasm_pages() * WASM_PAGE_BYTES).max(WASM_PAGE_BYTES),
+        ..HostConfig::default()
+    })
+    .unwrap();
+    let cur_mod = host.compile(&std::fs::read(&cur_wasm_p).unwrap()).unwrap();
+    let cand_mod = host.compile(&std::fs::read(&cand_wasm_p).unwrap()).unwrap();
+    let cand_ref_inst = cand_mod.instantiate_with_layout(lay).unwrap();
+    let expected_new_table = cand_ref_inst.table().to_vec();
+
+    let mut inst = cur_mod.instantiate_with_layout(lay).unwrap();
+    let old_table = inst.table().to_vec();
+    assert_ne!(
+        old_table, expected_new_table,
+        "cortex weights mutation int4(32) -> int4(64) must change Wasm ROM table bytes"
+    );
+    inst.call_zero_args("init_world", 1_000_000).unwrap();
+    inst.call_zero_args("step_world", 1_000_000).unwrap();
+    let hash_before = inst.state_hash();
+
+    let empty_layer_a = LayerAConfig {
+        floor_guard_fn: String::new(),
+        entry_fn: "step_world".to_string(),
+        energy_fn: String::new(),
+        max_erased_bits: 0,
+    };
+    let bench_inputs = vec![vec![0u8; lay.input_bytes]];
+    // Also tests Minor #4: passing `&[]` for `law_fns` still enforces `law_act_const` via Lean `tags.laws`!
+    let rep = inst
+        .godel_propose_decl_swap(
+            &oracle,
+            &cortex_cur,
+            &cortex_cand,
+            None,
+            false,
+            &empty_layer_a,
+            "step_world",
+            &[],
+            &bench_inputs,
+            true,
+            1_000_000,
+        )
+        .expect("cortex + step Gödel swap must succeed");
+    assert!(rep.swapped);
+    assert_eq!(inst.state_hash(), hash_before, "live state must be preserved verbatim");
+    assert_eq!(
+        inst.table(),
+        expected_new_table.as_slice(),
+        "updated cortex ROM table bytes MUST survive atomic hot-swap intact!"
+    );
+
+    // Part B (Critical #1 & #2): Non-empty Layer-A `step_floor_guard` + transitive `step law_helper`
+    let guard_cur = dir.join("guard_cur.Wrela");
+    let guard_ok = dir.join("guard_ok.Wrela");
+    let guard_bad_floor = dir.join("guard_bad_floor.Wrela");
+    let guard_bad_helper = dir.join("guard_bad_helper.Wrela");
+    let guard_base_src = r#"world GuardedGodelWorld {
+  index Cell = fin(4);
+  clock fast = @1x;
+  field heat[Cell] : i32 = 5;
+  field acc[Cell] : i32 = 0;
+  channel obs[cap: 4] : i32 @output;
+  step bump(x: i32) -> i32 { ((x & 255) + 0) ^ 0 }
+  step floor_guard(v: i32) -> i32 { v & 255 }
+  step law_helper(x: i32) -> i32 { x & 255 }
+  dynamics phys @fast (locality: 0, rewind: landauer) {
+    let g = floor_guard(1);
+    push obs(g);
+    for c: Cell {
+      let b = bump(heat[c]);
+      shear acc[c] += b;
+    }
+  }
+  law heat_total { reduce(+, 0, for c: Cell => law_helper(heat[c])) == 20; }
+}
+"#;
+    std::fs::write(&guard_cur, guard_base_src).unwrap();
+    std::fs::write(
+        &guard_ok,
+        guard_base_src.replace("((x & 255) + 0) ^ 0", "x & 255"),
+    )
+    .unwrap();
+    std::fs::write(
+        &guard_bad_floor,
+        guard_base_src.replace("step floor_guard(v: i32) -> i32 { v & 255 }", "step floor_guard(v: i32) -> i32 { 999999 }"),
+    )
+    .unwrap();
+    std::fs::write(
+        &guard_bad_helper,
+        guard_base_src.replace("step law_helper(x: i32) -> i32 { x & 255 }", "step law_helper(x: i32) -> i32 { 5 }"),
+    )
+    .unwrap();
+
+    let g_wasm_p = dir.join("guard_cur.wasm");
+    let gb = Command::new(&oracle)
+        .args(["compile", "--source", guard_cur.to_str().unwrap(), "--out", g_wasm_p.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(gb.status.success());
+    let gj: serde_json::Value = serde_json::from_slice(&gb.stdout).unwrap();
+    let glay = MemoryLayout {
+        state_bytes: gj["layout"]["stateBytes"].as_u64().unwrap() as usize,
+        input_bytes: gj["layout"]["inputBytes"].as_u64().unwrap() as usize,
+        table_bytes: gj["layout"]["tableBytes"].as_u64().unwrap() as usize,
+        output_bytes: gj["layout"]["outputBytes"].as_u64().unwrap() as usize,
+        eval_bytes: gj["layout"]["evalBytes"].as_u64().unwrap() as usize,
+        scratch_bytes: gj["layout"]["scratchBytes"].as_u64().unwrap() as usize,
+        max_ast_nodes: 16384,
+    };
+    let g_mod = host.compile(&std::fs::read(&g_wasm_p).unwrap()).unwrap();
+    let mut g_inst = g_mod.instantiate_with_layout(glay).unwrap();
+    g_inst.call_zero_args("init_world", 1_000_000).unwrap();
+    g_inst.call_zero_args("step_world", 1_000_000).unwrap();
+    let g_hash_before = g_inst.state_hash();
+
+    let strict_layer_a = LayerAConfig {
+        floor_guard_fn: "step_floor_guard".to_string(),
+        entry_fn: "step_world".to_string(),
+        energy_fn: String::new(),
+        max_erased_bits: 0,
+    };
+    let g_inputs = vec![vec![0u8; glay.input_bytes]];
+
+    // Critical #1 negative test: mutating `step floor_guard` at source level MUST be rejected!
+    assert!(
+        g_inst
+            .godel_propose_decl_swap(
+                &oracle,
+                &guard_cur,
+                &guard_bad_floor,
+                None,
+                false,
+                &strict_layer_a,
+                "step_world",
+                &[],
+                &g_inputs,
+                false,
+                1_000_000,
+            )
+            .is_err(),
+        "source-level mutation of Layer-A step floor_guard MUST be rejected!"
+    );
+    assert_eq!(g_inst.state_hash(), g_hash_before);
+
+    // Critical #2 negative test: mutating transitive `law` callee `step law_helper` MUST be rejected!
+    assert!(
+        g_inst
+            .godel_propose_decl_swap(
+                &oracle,
+                &guard_cur,
+                &guard_bad_helper,
+                None,
+                false,
+                &strict_layer_a,
+                "step_world",
+                &[],
+                &g_inputs,
+                false,
+                1_000_000,
+            )
+            .is_err(),
+        "transitive law subversion via step law_helper MUST be rejected!"
+    );
+    assert_eq!(g_inst.state_hash(), g_hash_before);
+
+    // Positive test under non-empty Layer-A: mutating unrelated `step bump` succeeds!
+    let g_rep = g_inst
+        .godel_propose_decl_swap(
+            &oracle,
+            &guard_cur,
+            &guard_ok,
+            None,
+            false,
+            &strict_layer_a,
+            "step_world",
+            &[],
+            &g_inputs,
+            true,
+            1_000_000,
+        )
+        .expect("unrelated step bump optimization under strict Layer-A floor_guard must succeed");
+    assert!(g_rep.swapped);
+    assert!(g_rep.new_total_fuel < g_rep.old_total_fuel);
+    assert_eq!(g_inst.state_hash(), g_hash_before);
 
     let _ = std::fs::remove_dir_all(&dir);
 }

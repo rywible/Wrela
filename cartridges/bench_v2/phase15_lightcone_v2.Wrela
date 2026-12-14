@@ -1,4 +1,4 @@
-// Wrela 2.0 Port of cartridges/bench/phase15_lightcone_distill_bench.Wrela (441 LOC -> 32 LOC, 7.3%)
+// Wrela 2.0 Port of cartridges/bench/phase15_lightcone_distill_bench.Wrela (441 LOC -> 33 LOC, 7.5%)
 world Phase15LightConeV2 {
   index Cell = morton3d(2);
   index Edge = neighbors(Cell, radius: 1);

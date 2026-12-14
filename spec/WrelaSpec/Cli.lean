@@ -2258,7 +2258,7 @@ def lowerBundleCmd (args : List String) : IO UInt32 := do
                     ",\"evalBytes\":" ++ toString L.evalBytes ++
                     ",\"scratchBytes\":" ++ toString L.scratchBytes ++
                     "},\"wgslZeroFloatAudit\":" ++ boolStr (wgslZeroFloatAudit out.wgsl) ++
-                    ",\"manifest\":" ++ bundleManifestJson man ++
+                    ",\"manifest\":" ++ bundleManifestJson { man with wgslBytes := wgslText.utf8ByteSize } ++
                     ",\"tags\":" ++ lowerTagsJson out.tags ++ "}")
                   return 0
 

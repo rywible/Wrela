@@ -1,4 +1,4 @@
-// Wrela 2.0 Port of cartridges/bench/e8_snap_bench.Wrela (179 LOC -> 26 LOC, 14.5%)
+// Wrela 2.0 Port of cartridges/bench/e8_snap_bench.Wrela (179 LOC -> 27 LOC, 15.1%)
 world E8SnapV2 {
   index Cell = morton3d(2);
   index Edge = neighbors(Cell, radius: 1);

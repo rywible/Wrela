@@ -1,4 +1,4 @@
-// Wrela 2.0 Port of cartridges/bench/phase10_geometry_bench.Wrela (173 LOC -> 28 LOC, 16.2%)
+// Wrela 2.0 Port of cartridges/bench/phase10_geometry_bench.Wrela (173 LOC -> 29 LOC, 16.8%)
 world Phase10GeometryV2 {
   index Sample = fin(8);
   clock fast = @1x;

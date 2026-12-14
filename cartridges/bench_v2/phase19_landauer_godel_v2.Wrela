@@ -1,4 +1,4 @@
-// Wrela 2.0 Port of cartridges/bench/phase19_landauer_godel_bench.Wrela (183 LOC -> 35 LOC, 19.1%)
+// Wrela 2.0 Port of cartridges/bench/phase19_landauer_godel_bench.Wrela (183 LOC -> 39 LOC, 21.3%)
 world Phase19LandauerGodelV2 {
   index Cell = fin(8);
   index Edge = neighbors(Cell, radius: 1);
