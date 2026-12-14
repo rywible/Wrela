@@ -572,3 +572,254 @@ fn phase34_2d_topologies_and_dimensional_fiber_types() {
     let bad_f8 = "world BadF8 { index T = fin(4); clock fast = @1x; field f[T] : fiber8<bool> = 0; }\n";
     assert_diag(run_check_v2_src("bad_fiber8_bool", bad_f8), "E3001", bad_f8.len(), "E3001 fiber8<bool>");
 }
+
+#[test]
+fn phase34_review_round1_adversarial_bypasses() {
+    // C1: pure `step` must reject state reads (prevents blanket/clock/shear bypass)
+    let spy_step = r#"world SpyStep {
+  index Agent = fin(4);
+  clock fast = @1x;
+  field secret[Agent] : i32 = 42 @world;
+  step spy(a: idx<Agent>) -> i32 {
+    secret[a]
+  }
+}
+"#;
+    assert_diag(run_check_v2_src("c1_spy_step", spy_step), "E3005", spy_step.len(), "C1 spy step");
+
+    // C1: recursive `step` call cycle must be rejected (E3011)
+    let rec_step = r#"world RecStep {
+  clock fast = @1x;
+  step f(x: i32) -> i32 { g(x) }
+  step g(x: i32) -> i32 { f(x) }
+}
+"#;
+    assert_diag(run_check_v2_src("c1_rec_step", rec_step), "E3011", rec_step.len(), "C1 recursive step");
+
+    // C1: mutation (`ht_put`) inside `law` must be rejected (E3005)
+    let mut_law = r#"world MutLaw {
+  clock fast = @1x;
+  htable H[cap: 8, probe: 2] : i32 -> i32;
+  law bad_law { ht_put(H, 1, 2); }
+}
+"#;
+    assert_diag(run_check_v2_src("c1_mut_law", mut_law), "E3005", mut_law.len(), "C1 ht_put in law");
+
+    // C2: transitive `let`-aliased `shear` (`let alias = x[c]; shear x[c] += alias;`) -> E3008
+    let alias_shear = r#"world AliasShear {
+  index Cell = fin(4);
+  clock fast = @1x;
+  field x[Cell] : i32 = 1;
+  dynamics d @fast (locality: 0, rewind: landauer) {
+    for c: Cell {
+      let alias = x[c];
+      let alias2 = alias + 1;
+      shear x[c] += alias2;
+    }
+  }
+}
+"#;
+    assert_diag(run_check_v2_src("c2_alias_shear", alias_shear), "E3008", alias_shear.len(), "C2 let-aliased shear");
+
+    // C3: shadowing blanket agent `a` inside `blanket(a)` -> E3005
+    let shadow_blanket = r#"world ShadowBlanket {
+  index Agent = fin(4);
+  clock fast = @1x;
+  field mind_x[Agent] : i32 = 1 @mind;
+  field act_x[Agent] : i32 = 0 @actuator;
+  dynamics d @fast blanket(a) (locality: 0, rewind: landauer) {
+    for a: Agent {
+      let stolen = mind_x[a];
+      for a: Agent {
+        shear act_x[a] += stolen;
+      }
+    }
+  }
+}
+"#;
+    assert_diag(run_check_v2_src("c3_shadow_blanket", shadow_blanket), "E3005", shadow_blanket.len(), "C3 blanket shadowing");
+
+    // C3: `soacScatter` into `@world` field inside `blanket(a)` -> E3005
+    let scatter_blanket = r#"world ScatterBlanket {
+  index Agent = fin(4);
+  clock fast = @1x;
+  field world_buf[Agent] : i32 = 0 @world;
+  dynamics d @fast blanket(a) (locality: 0, rewind: landauer) {
+    for a: Agent {
+      let r = scatter(+, world_buf, a, 1);
+    }
+  }
+}
+"#;
+    assert_diag(run_check_v2_src("c3_scatter_blanket", scatter_blanket), "E3005", scatter_blanket.len(), "C3 scatter into @world");
+
+    // C3: `ht_get` on `@world` table inside `blanket(a)` -> E3005
+    let ht_blanket = r#"world HtBlanket {
+  index Agent = fin(4);
+  clock fast = @1x;
+  htable secret_tbl[cap: 8, probe: 2] : i32 -> i32 @world;
+  field act_x[Agent] : i32 = 0 @actuator;
+  dynamics d @fast blanket(a) (locality: 0, rewind: landauer) {
+    for a: Agent {
+      let leaked = ht_get(secret_tbl, 0);
+      shear act_x[a] += leaked;
+    }
+  }
+}
+"#;
+    assert_diag(run_check_v2_src("c3_ht_blanket", ht_blanket), "E3005", ht_blanket.len(), "C3 ht_get @world in blanket");
+
+    // C4: shadowing edge endpoint `u` inside `for (u, v): Edge` before `flux` -> E3009
+    let shadow_flux = r#"world ShadowFlux {
+  index Cell = fin(4);
+  index Edge = neighbors(Cell, radius: 1);
+  clock fast = @1x;
+  field heat[Cell] : i32 = 10;
+  dynamics d @fast (locality: 1, rewind: landauer) {
+    for (u, v): Edge {
+      for u: Cell {
+        flux heat[u -> v] = 1;
+      }
+    }
+  }
+}
+"#;
+    assert_diag(run_check_v2_src("c4_shadow_flux", shadow_flux), "E3009", shadow_flux.len(), "C4 shadowed flux binder");
+
+    // C4: duplicate endpoint `for (u, u): Edge` -> E3009
+    let dup_edge = r#"world DupEdge {
+  index Cell = fin(4);
+  index Edge = neighbors(Cell, radius: 1);
+  clock fast = @1x;
+  field heat[Cell] : i32 = 10;
+  dynamics d @fast (locality: 1, rewind: landauer) {
+    for (u, u): Edge {
+      flux heat[u -> u] = 1;
+    }
+  }
+}
+"#;
+    assert_diag(run_check_v2_src("c4_dup_edge", dup_edge), "E3009", dup_edge.len(), "C4 duplicate edge binder");
+
+    // C5: writing explicit `@fast` field from `@slow` dynamics -> E3006
+    let cross_clk_write = r#"world CrossClkWrite {
+  index Cell = fin(4);
+  clock fast = @1x;
+  clock slow = @16x;
+  field x[Cell] : i32 = 0 @fast;
+  dynamics d_slow @slow (locality: 0, rewind: landauer) {
+    for c: Cell {
+      shear x[c] += 1;
+    }
+  }
+}
+"#;
+    assert_diag(run_check_v2_src("c5_cross_clk_write", cross_clk_write), "E3006", cross_clk_write.len(), "C5 cross-clock write");
+
+    // C5: `@slow` law reading `@fast` field without `hold(...)` -> E3006
+    let slow_law_fast = r#"world SlowLawFast {
+  index Cell = fin(4);
+  clock fast = @1x;
+  clock slow = @16x;
+  field x[Cell] : i32 = 0 @fast;
+  law bad_clk @slow {
+    reduce(+, 0, for c: Cell => x[c]) == 0;
+  }
+}
+"#;
+    assert_diag(run_check_v2_src("c5_slow_law_fast", slow_law_fast), "E3006", slow_law_fast.len(), "C5 @slow law reading @fast");
+
+    // M1: bad `shape` body (`rep(0, 0, 0)` -> E3011, unbound var -> E3002)
+    let bad_shape_rep = r#"world BadShapeRep {
+  clock fast = @1x;
+  shape shp(p: vec3<fix16>) -> fix16 {
+    eval(sphere(4) @ rep(0, 4, 4), p);
+  }
+}
+"#;
+    assert_diag(run_check_v2_src("m1_shape_rep0", bad_shape_rep), "E3011", bad_shape_rep.len(), "M1 shape rep(0)");
+
+    let bad_shape_var = r#"world BadShapeVar {
+  clock fast = @1x;
+  shape shp(p: vec3<fix16>) -> fix16 {
+    eval(ghost, p);
+  }
+}
+"#;
+    assert_diag(run_check_v2_src("m1_shape_var", bad_shape_var), "E3002", bad_shape_var.len(), "M1 shape unbound var");
+
+    // M1: `clock c = delay(0)` -> E3011; `test (seeds: 0, ticks: 1)` -> E3011
+    let bad_delay = "world BadDelay { clock fast = @1x; clock d = delay(0); }\n";
+    assert_diag(run_check_v2_src("m1_delay0", bad_delay), "E3011", bad_delay.len(), "M1 delay(0)");
+
+    let bad_test = "world BadTest { clock fast = @1x; test t (seeds: 0, ticks: 10) { assert true; } }\n";
+    assert_diag(run_check_v2_src("m1_test0", bad_test), "E3011", bad_test.len(), "M1 test seeds=0");
+
+    // M2: `field p[A] : idx<Col> = 999;` out-of-bounds initVal -> E3004
+    let bad_idx_init = r#"world BadIdxInit {
+  index A = fin(4);
+  index Col = fin(8);
+  clock fast = @1x;
+  field p[A] : idx<Col> = 999;
+}
+"#;
+    assert_diag(run_check_v2_src("m2_idx_init", bad_idx_init), "E3004", bad_idx_init.len(), "M2 idx initVal OOB");
+
+    // M3: parent module parameter forwarding to child import (`Outer<K, T>` -> `Leaf<K, T>`)
+    let leaf_m3 = r#"module Leaf<const K, type T> {
+  step add_k(x: T) -> T { x + K }
+}
+"#;
+    let outer_m3 = r#"import "leaf.Wrela" as L<K, T>;
+module Outer<const K, type T> {
+  step run_it(x: T) -> T { L__add_k(x) }
+}
+"#;
+    let root_m3 = r#"import "outer.Wrela" as O<7, fix16>;
+world ForwardParams {
+  index Cell = fin(4);
+  clock fast = @1x;
+  field f[Cell] : fix16 = 0;
+  field out[Cell] : fix16 = 0;
+  dynamics d @fast (locality: 0, rewind: landauer) {
+    for c: Cell {
+      let y = O__run_it(f[c]);
+      shear out[c] += y;
+    }
+  }
+}
+"#;
+    let (ok_m3, v_m3) = run_check_module(
+        root_m3,
+        &[("leaf.Wrela", leaf_m3), ("outer.Wrela", outer_m3)],
+        "m3_param_fwd",
+    );
+    assert!(ok_m3 && v_m3["ok"] == Value::Bool(true), "M3 parent->child param forwarding failed: {v_m3}");
+
+    // M4: bidirectional checking propagates `fix16` into `if cond { 0 } else { 1 }` and `0 + 1`
+    let bidir_pos = r#"world BidirPos {
+  clock fast = @1x;
+  step choose_fix(b: bool) -> fix16 {
+    if b { 0 + 1 } else { -2 }
+  }
+}
+"#;
+    let (ok_m4, v_m4) = run_check_v2_src("m4_bidir_pos", bidir_pos);
+    assert!(ok_m4 && v_m4["ok"] == Value::Bool(true), "M4 bidirectional checkExpr failed: {v_m4}");
+
+    // Minor 1: explicit `@world` on `mind_secret` must NOT be overridden to `@mind`
+    let explicit_world = r#"world ExplicitWorld {
+  index Agent = fin(4);
+  clock fast = @1x;
+  field mind_secret[Agent] : i32 = 99 @world;
+  field act_out[Agent] : i32 = 0 @actuator;
+  dynamics d @fast blanket(a) (locality: 0, rewind: landauer) {
+    for a: Agent {
+      let leaked = mind_secret[a];
+      shear act_out[a] += leaked;
+    }
+  }
+}
+"#;
+    assert_diag(run_check_v2_src("minor1_explicit_world", explicit_world), "E3005", explicit_world.len(), "Minor 1 explicit @world");
+}

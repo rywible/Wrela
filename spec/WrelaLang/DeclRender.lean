@@ -390,7 +390,8 @@ end
 def renderStateAnnotToks (clk : Option String) (bk : BlanketKind) : List DeclToken :=
   (match clk with | none => [] | some c => [.at, .ident c]) ++
   (match bk with
-   | .world => []
+   | .implicit => []
+   | .world => [.at, .ident "world"]
    | .sensorium => [.at, .ident "sensorium"]
    | .mind => [.at, .ident "mind"]
    | .actuator => [.at, .ident "actuator"])
@@ -2763,9 +2764,15 @@ private theorem parseStateAnnotations_render (clk : Option String) (bk : Blanket
   cases clk with
   | none =>
       cases bk with
-      | world =>
+      | implicit =>
           have hpNil := stripTokenSpans_eq_nil hst; subst hpNil
-          exact hstop none .world 3
+          exact hstop none .implicit 3
+      | world =>
+          obtain ⟨sp1, p1, rfl, h1⟩ := stripTokenSpans_eq_cons hst
+          obtain ⟨sp2, p2, rfl, h2⟩ := stripTokenSpans_eq_cons h1
+          have hpNil := stripTokenSpans_eq_nil h2; subst hpNil
+          simp only [List.cons_append, List.nil_append, parseStateAnnotations, parseStateAnnotations.go]
+          exact hstop none .world 2
       | sensorium =>
           obtain ⟨sp1, p1, rfl, h1⟩ := stripTokenSpans_eq_cons hst
           obtain ⟨sp2, p2, rfl, h2⟩ := stripTokenSpans_eq_cons h1
@@ -2792,13 +2799,22 @@ private theorem parseStateAnnotations_render (clk : Option String) (bk : Blanket
       have hb3 : (c == "actuator") = false := beq_false_of_ne hne3
       have hb4 : (c == "world") = false := beq_false_of_ne (validUserIdent_ne_kw hc (by decide))
       cases bk with
-      | world =>
+      | implicit =>
           obtain ⟨sp1, p1, rfl, h1⟩ := stripTokenSpans_eq_cons hst
           obtain ⟨sp2, p2, rfl, h2⟩ := stripTokenSpans_eq_cons h1
           have hpNil := stripTokenSpans_eq_nil h2; subst hpNil
           simp only [List.cons_append, List.nil_append, parseStateAnnotations, parseStateAnnotations.go,
             hb1, hb2, hb3, hb4, hc, Bool.false_eq_true, ↓reduceIte]
-          exact hstop (some c) .world 2
+          exact hstop (some c) .implicit 2
+      | world =>
+          obtain ⟨sp1, p1, rfl, h1⟩ := stripTokenSpans_eq_cons hst
+          obtain ⟨sp2, p2, rfl, h2⟩ := stripTokenSpans_eq_cons h1
+          obtain ⟨sp3, p3, rfl, h3⟩ := stripTokenSpans_eq_cons h2
+          obtain ⟨sp4, p4, rfl, h4⟩ := stripTokenSpans_eq_cons h3
+          have hpNil := stripTokenSpans_eq_nil h4; subst hpNil
+          simp only [List.cons_append, List.nil_append, parseStateAnnotations, parseStateAnnotations.go,
+            hb1, hb2, hb3, hb4, hc, Bool.false_eq_true, ↓reduceIte]
+          exact hstop (some c) .world 1
       | sensorium =>
           obtain ⟨sp1, p1, rfl, h1⟩ := stripTokenSpans_eq_cons hst
           obtain ⟨sp2, p2, rfl, h2⟩ := stripTokenSpans_eq_cons h1
@@ -3931,6 +3947,7 @@ private theorem parseWorldItemF_render (it : WorldItem) (seed fuel : Nat)
       have hndAn : notDotHead (pAn ++ ⟨.semi, spS⟩ :: rem) := by
         cases hbk : d.blanket <;> simp only [renderStateAnnotToks, hbk] at hpAn
         · have h := stripTokenSpans_eq_nil hpAn; subst h; trivial
+        · obtain ⟨spA, _, rfl, _⟩ := stripTokenSpans_eq_cons hpAn; trivial
         · obtain ⟨spA, _, rfl, _⟩ := stripTokenSpans_eq_cons hpAn; trivial
         · obtain ⟨spA, _, rfl, _⟩ := stripTokenSpans_eq_cons hpAn; trivial
         · obtain ⟨spA, _, rfl, _⟩ := stripTokenSpans_eq_cons hpAn; trivial
