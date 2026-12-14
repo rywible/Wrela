@@ -73,6 +73,7 @@ Fix every blocking `HIGH` or `MEDIUM` defect and re-review (up to 4 rounds) befo
 | `HashlifeDag` | Hash-consed canonical `morton3d` space-time DAG memoizing exact `2^(k-2)`-tick integer transitions in `O(1)` lookup time. |
 | `EventSkipCert` | `CertChecker` certificate proving exact analytical skip equivalence across sleep or uncontested steady-state habit intervals. |
 | `HubConvergence` | Zero-telepathy archipelago folding via physical `WaveScroll`/tool caravans, embodied Elder Emissaries, and Sheaf `H⁰/H¹` library curation. |
+| `SparseCircuitCert` | `CertChecker` certificate proving bit-exact equivalence between sparse `ParIR` circuit execution and full `morton2d` `parEdgeFlux` conduction. |
 
 | Technical Verb | Exact Meaning |
 |---|---|
@@ -97,6 +98,7 @@ Keep `ParStmt` frozen at its 14 orthogonal constructors from Phase 36.
 | **42** | `WrelaIR/OpticalMeraCert.lean`, extend `WrelaIR/ParObserve.lean` | `std/observe_holo.Wrela`, `bench_v2/phase42_holo_forest.Wrela` | `wrela-tune/src/optical_miner.rs`, `wrela-tune/src/photogrammetry_ingest.rs`, `wrela-gpu/src/holo_scanout.rs`, `wrela-cli/tests/phase42_scanout.rs` |
 | **43** | Register Phase 40–42 witnesses in `WrelaVerify/Audit.lean` & `AntiVacuity.lean` | `showcase/FrontierWorld.Wrela` | `wrela-web` (`NativeRig` + `predicted_sensorium` lens + `TimeBridge` UI), `wrela-cli/tests/phase43_long_horizon.rs`, `docs/WRELA_FRONTIER_WORLD_REPORT.md` |
 | **44** | `WrelaVerify/TimeWarpCert.lean` (register in `Audit.lean` & `AntiVacuity.lean`) | `std/time_warp.Wrela`, `std/hub_convergence.Wrela`, `bench_v2/phase44_century_burst.Wrela` | `wrela-host/src/parareal_sched.rs`, `wrela-host/src/lightcone_sched.rs`, `wrela-host/src/hashlife_dag.rs`, `wrela-host/src/archipelago.rs`, `wrela-cli/tests/phase44_time_warp.rs` |
+| **46** *(Opt.)* | `WrelaVerify/SparseCircuitCert.lean` (optional Solid-State expansion; Phase 45 is Pi 5 OS in `WRELA_PI5_OS_ARCHITECTURE.md`) | `std/solid_state.Wrela`, `bench_v2/phase46_solid_state.Wrela` | `wrela-cli/tests/phase46_solid_state.rs` |
 
 ---
 
@@ -633,7 +635,35 @@ Combine Parallel-Replica Dynamics (Voter 1998 [32]) with strictly physical cross
 
 ---
 
-## 8. Pre-Solved Tricky Engineering Pitfalls and Risk Controls
+## 8. Phase 46 (Optional Expansion): Solid-State Micro-Fabrication and Electroluminescence
+
+*(Note: Phase 45A–45D is the standalone bare-metal Pi 5 OS in `docs/WRELA_PI5_OS_ARCHITECTURE.md`. Keep Phases 40–44 strictly unchanged until their exit gates pass; enable Phase 46 as an optional physics expansion pack.)*
+
+### 8.1 Objective
+
+Extend conserved mesoscale matter (`2 × fiber8` = `16` species) with zero-cheat semiconductor physics, optical photo-etching, electroluminescent screens, and proved sparse circuit compaction.
+Forbid special-case `SiliconWafer`, `Transistor`, `Cpu`, or `Monitor` item structs.
+
+### 8.2 Unified `morton2d` Polished Surface Layers and Four Zero-Cheat Physical Laws (`cartridges/std/solid_state.Wrela`)
+
+1. **General Polished Surface Layers:** Generalize `WaveCanvas` so any polished flat solid carries an optional `cold_bank` `morton2d` surface layer (`1024 × 1024`). Handle painted art, scroll ink, carved reliefs, and etched semiconductor films with one unified data structure.
+2. **Silica Refining and Semiconductor Switching (`2 × fiber8`):** Add `Silica`, `Silicon`, `N-Dopant`, `P-Dopant`, `Photoresist`, `Etchant`, `Phosphor`, and `Copper` (`0 mJ` mass/energy conservation). Reduce `SiO₂ + Carbon` above `1900 K` into `Silicon`. Enforce physical `N-P` diode rectification and `N-SiO₂/Gate-P-N` field-effect channel conductivity (`V_gate > V_th`) with zero hardcoded logic-gate enums.
+3. **Optical Demagnification and Photo-Etching:** Project light rays through carved masks and curved quartz lenses onto photoresist-coated surfaces to stamp demagnified masks. Let acid etchant remove exposed oxide and heated dopant diffuse into etched windows, enabling iterative miniaturization (`mm -> µm -> nm`).
+4. **Conserved Electroluminescence:** Convert an exact integer fraction of junction electrical power into `8D` optical emission bands (R, G, B) injected into `DeltaFluxGI` (`0 mJ` drift). Arrays of wired doped junctions form physical LED displays visible to both humans and agents.
+
+### 8.3 Proved Sparse Circuit Compaction and Physical `RC` Clock Limits (`WrelaVerify/SparseCircuitCert.lean`)
+
+1. **Exact Sparse Compaction (`sparseCircuit_equiv_fullGrid`):** When a patterned solid cools below diffusion temperature, compact non-zero conductive paths and `N/P/Gate` junctions into a bit-sliced `ParIR` circuit kernel. Prove in `WrelaVerify/SparseCircuitCert.lean` that sparse execution is bit-identical to full-grid `parEdgeFlux` while skipping `g_cond == 0` insulators.
+2. **Physical `RC` Timing and `I²R` Thermal Limits (Zero Free Speed):** Derive switching speed strictly from etched trace length and feature width (`RC` constant). Larger hand-etched switches run slowly (`~20 Hz–1 kHz`); only real optical demagnification lowers capacitance and raises clock rate. Route exact `I²R` Joule heat into `H_mJ` so uncooled chips physically overheat and melt.
+
+### 8.4 Phase 46 Exit Gate
+
+- `sparseCircuit_equiv_fullGrid` passes `./check-axioms.sh` within `{propext, Quot.sound, Classical.choice}`.
+- `phase46_solid_state.Wrela` physically fabricates a photo-etched `NAND` ring oscillator and a `16 × 16` electroluminescent pixel grid with `0 mJ` drift and `0` hardcoded circuit structs. Removing the heatsink triggers real thermal melt.
+
+---
+
+## 9. Pre-Solved Tricky Engineering Pitfalls and Risk Controls
 
 | Pitfall | Concrete Engineering Mitigation |
 |---|---|
@@ -654,10 +684,11 @@ Combine Parallel-Replica Dynamics (Voter 1998 [32]) with strictly physical cross
 | **15. Integer rounding drift between `A^{Δt}` squaring and `Δt` Q15 shifts** | Restrict `EventSkipCert` strictly to exact closed-form integer transitions; route quantized recurrences through bit-exact `Parareal` parallel windows instead. |
 | **16. `HashlifeDag` cache blowup during active online weight mutation** | Memoize strictly deterministic `morton3d` world tiles and frozen-weight habitual cycles with deterministic LRU eviction (`<= 128 MB` RAM cap). |
 | **17. Feature permutation collapse from naive cross-island weight averaging (`FedAvg`)** | Forbid brain-weight averaging via CI guard; fold island breakthroughs strictly through `HubConvergence` physical `WaveScroll`s, embodied Elder Emissaries, and Sheaf `H⁰/H¹` curation. |
+| **18. Implicit cheating via special-case chip structs or free GHz clock rates in Phase 46** | Unify etched circuits with `WaveCanvas` polished `morton2d` surfaces, prove `sparseCircuit_equiv_fullGrid`, and bind clock speed strictly to physical `RC` trace dimensions plus exact `I²R` Joule heat. |
 
 ---
 
-## 9. Academic and Engineering References
+## 10. Academic and Engineering References
 
 1. J. E. Bresenham, *Algorithm for Computer Control of a Digital Plotter*, IBM Systems Journal, 4(1):25–30, 1965.
 2. X. Mei, P. Decaudin, and B.-G. Hu, *Fast Hydraulic Erosion Simulation and Visualization on GPU*, Proc. 15th Pacific Conference on Computer Graphics and Applications (PG '07), pp. 47–56, 2007.
