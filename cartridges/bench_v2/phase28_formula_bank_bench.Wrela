@@ -1,0 +1,85 @@
+// Wrela 2.0 Phase 28 Benchmark: FormulaBank, Dual-Space WHT/TT, and Sleep Distillation
+// Pure integer declarative world targeting `formula_slab(basis: wht16_tt4, meta: lobe, lru: 8MB, delay: 16)`
+// with 10,000-seed DST, AuditWasm == AuditWGSL parity, and zero-SSD defect bypass.
+world FormulaBankBench {
+  index Lane = fin(16);
+  pool  Block = active(max: 8);
+
+  clock fast = @1x;
+  clock med  = @4x;
+  clock slow = @16x;
+  clock deep = @64x;
+
+  field act[Lane]      : i32 = 4;
+  field dual_out[Lane] : i32 = 0;
+
+  channel telemetry[cap: 8] : i32 @output;
+
+  entity bank[Block] {
+    coeff    : i32;
+    syndrome : i32;
+    margin   : i32;
+  }
+
+  cortex formula_mind[active: 64 .. 4096] {
+    hot_state : 64B;
+    weights   : block_sparse_e8(375) @med;
+    dendrites : ternary_and_popcnt @fast;
+    transform : fastfood_wht8;
+    memory    : wide_hv(4096) @slow;
+    cold_bank : formula_slab(basis: wht16_tt4, meta: lobe, lru: 8MB, delay: 16) @deep;
+    plasticity {
+      hebbian(rate: 1) @fast;
+      homeostasis(target_bps: 300) @med;
+      consolidate(cold_bank) @deep;
+    }
+  }
+
+  // Dual-space WHT butterfly kernel step (optimizable by wrela-tune)
+  step dual_wht_mix(a: i32, c: i32, syn: i32) -> i32 {
+    let base = ((a + c) ^ 0) + 0;
+    if syn == 0 { base } else { base + (syn & 15) }
+  }
+
+  // Layer-A guard bounding telemetry output
+  step guard_out(v: i32) -> i32 {
+    v & 4095
+  }
+
+  dynamics eval_dual @fast (locality: 0, rewind: landauer) {
+    let tag = guard_out(1);
+    push telemetry(tag);
+    for b: Block {
+      let y = dual_wht_mix(bank[b].coeff, 3, bank[b].syndrome);
+      shear bank[b].margin += y;
+    }
+    for k: Lane {
+      shear dual_out[k] ^= hold(act[k]);
+    }
+  }
+
+  law act_conserved {
+    reduce(+, 0, for k: Lane => act[k]) == 64;
+  }
+
+  probe total_margin {
+    reduce(+, 0, for b: Block => bank[b].margin);
+  }
+
+  tune apple_m4 {
+    formula_mind : weyl_fold + swizzle_lut + tans_stream;
+    eval_dual    : light_cone(1) + wgsl_workgroup(256);
+  }
+
+  bundle formula_bundle {
+    budget        : 2 MB;
+    grow          : 15s @deep;
+    primer        : "primers/formula_5k.bin";
+    lineage_proof : ivc_hypernova(every: 256);
+    seed_url      : hex16;
+  }
+
+  test formula_dst(seeds: 10000, ticks: 64) {
+    assert act_conserved;
+  }
+}

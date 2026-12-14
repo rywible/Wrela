@@ -46,6 +46,7 @@ import WrelaSpec.LandauerGodel
 import WrelaSpec.CompileWgsl
 import WrelaSpec.FlashBundle
 import WrelaSpec.LineageIvc
+import WrelaSpec.FormulaBank
 
 namespace WrelaSpec
 
@@ -4154,5 +4155,23 @@ theorem phase21_anti_vacuity_witnesses :
     phase21FlashState0 phase21FlashReqs).1
   exact ⟨hlazy, hdelay, by decide, by decide, by decide, by decide,
     by decide, by decide, by decide, by decide, by decide, by decide, by decide⟩
+
+/-- Phase 28 anti-vacuity witnesses directly inside `AntiVacuity.lean` confirming:
+    - positive WHT dual-space, TT factored, lossless residual, lobe meta-formula,
+      certified sleep pruning, and zero-SSD bypass witnesses; AND
+    - negative rejection of tampered/mismatched residuals and oversized sleep pruning. -/
+theorem av_phase28_formula_bank :
+    evalWhtDual phase28SampleWht phase28SampleInput = matmulInt (expandWht phase28SampleWht) phase28SampleInput ∧
+    evalTtFactored phase28SampleTt phase28SampleInput = matmulInt (expandTt phase28SampleTt) phase28SampleInput ∧
+    checkFormulaResidualExact (fitExactSlab phase28SampleWht none phase28SampleTarget) phase28SampleTarget phase28SampleInput = true ∧
+    (let metaF : LobeMetaFormula := { rows := 4, cols := 4, baseTerms := [{ u := 0, v := 0, coeff := 1 }, { u := 1, v := 2, coeff := 0 }] }
+     decodeLobeBlock metaF (encodeLobeBlockDelta metaF phase28SampleWht) = phase28SampleWht) ∧
+    checkSleepDistillCert 4 [{ row := 0, col := 1, val := 1 }] 3 4 = true ∧
+    (let cleanSlab : FormulaSlab := { rows := 4, cols := 4, wht := phase28SampleWht, tt := none, residual := [] }
+     evalFormulaOnly cleanSlab phase28SampleInput = evalFormulaDual cleanSlab phase28SampleInput) ∧
+    (let badSlab : FormulaSlab := { fitExactSlab phase28SampleWht none phase28SampleTarget with residual := [{ row := 0, col := 0, val := 99 }] }
+     checkFormulaResidualExact badSlab phase28SampleTarget phase28SampleInput = false) ∧
+    checkSleepDistillCert 4 [{ row := 0, col := 1, val := 10 }] 3 4 = false :=
+  phase28_anti_vacuity_witnesses
 
 end WrelaSpec

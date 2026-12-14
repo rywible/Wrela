@@ -1091,11 +1091,13 @@ private def emitWgslStmt (sh : WgslShader) (scope : List (String × Ty)) (retTy 
           pad ++ "}\n"
       | .whileStmt cond body =>
           let lbv := "w_lbrk_" ++ toString fuel ++ "_" ++ toString ind
-          pad ++ "var " ++ lbv ++ ": bool = false;\n" ++
-          pad ++ "loop {\n" ++
-          emitWgslIndent (ind + 1) ++ "if !" ++ wgslCondTruthy scope cond ++ " { break; }\n" ++
-          emitWgslStmt sh scope retTy fuel (ind + 1) (some lbv) body ++
-          emitWgslIndent (ind + 1) ++ "if (" ++ lbv ++ ") { break; }\n" ++
+          pad ++ "{\n" ++
+          emitWgslIndent (ind + 1) ++ "var " ++ lbv ++ ": bool = false;\n" ++
+          emitWgslIndent (ind + 1) ++ "loop {\n" ++
+          emitWgslIndent (ind + 2) ++ "if !" ++ wgslCondTruthy scope cond ++ " { break; }\n" ++
+          emitWgslStmt sh scope retTy fuel (ind + 2) (some lbv) body ++
+          emitWgslIndent (ind + 2) ++ "if (" ++ lbv ++ ") { break; }\n" ++
+          emitWgslIndent (ind + 1) ++ "}\n" ++
           pad ++ "}\n"
       | .matchStmt scrut arms defS =>
           let scS := wgslCoerceToU32 (wgslExprTy scope scrut) (emitWgslExpr scope scrut)

@@ -2828,7 +2828,7 @@ def cortexDeclaredSections (es : List CortexEntry) : List String :=
     | .transform _ => some "transform"
     | .memory _ _ _ => some "memory"
     | .coldBank _ _ _ _ => some "cold_bank"
-    | .formulaSlab _ _ _ _ _ => some "formula_slab"
+    | .formulaSlab _ _ _ _ _ => some "cold_bank"
     | .plasticity _ => none
 
 /-- Static bounds checker for `cortex` and online `plasticity` rules

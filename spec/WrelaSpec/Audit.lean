@@ -387,3 +387,14 @@ import WrelaSpec
 #print axioms WrelaSpec.decl_full_pipeline_closure
 #print axioms WrelaSpec.decl_godel_closure_sound
 #print axioms WrelaSpec.phase27_showcase_anti_vacuity
+
+-- Phase 28: Per-Block Programmatic Formula Compression (`FormulaBank`), Dual-Space Execution, & Sleep Distillation
+#print axioms WrelaSpec.wht_dual_eval_exact
+#print axioms WrelaSpec.tt_factored_eval_exact
+#print axioms WrelaSpec.formula_plus_residual_lossless
+#print axioms WrelaSpec.lobe_meta_decode_exact
+#print axioms WrelaSpec.sleep_distill_preserves_decisions
+#print axioms WrelaSpec.formula_zero_ssd_bypass_sound
+#print axioms WrelaSpec.formulaBypassDefectM_sound
+#print axioms WrelaSpec.phase28_anti_vacuity_witnesses
+#print axioms WrelaSpec.av_phase28_formula_bank
