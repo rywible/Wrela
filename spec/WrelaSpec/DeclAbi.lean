@@ -658,19 +658,7 @@ theorem readStateBytes_writeStateBytes_same (m : Mem) (off : Nat) (bs : List UIn
     readStateBytes (writeStateBytes m off bs) off bs.length = bs := by
   unfold readStateBytes writeStateBytes writeSegBytes
   simp only [getSeg, setSeg, byteList_ofBytesList]
-  have htake : ((byteList m.state).take off).length = off := by
-    rw [List.length_take]; omega
-  apply List.ext_getElem
-  · simp only [List.length_take, List.length_drop, List.length_append, htake]
-    omega
-  · intro i hi1 hi2
-    simp only [List.getElem_take, List.getElem_drop]
-    have hlt1 : off + i < ((byteList m.state).take off ++ bs).length := by
-      simp [htake]; omega
-    rw [List.getElem_append_left hlt1]
-    have hge : ((byteList m.state).take off).length ≤ off + i := by omega
-    rw [List.getElem_append_right hge]
-    congr 1; omega
+  exact list_drop_take_write_same (byteList m.state) bs off bs.length rfl h
 
 theorem readStateBytes_writeStateBytes_disj (m : Mem) (off1 off2 len2 : Nat) (bs1 : List UInt8)
     (h1 : off1 + bs1.length ≤ (byteList m.state).length)
@@ -679,58 +667,8 @@ theorem readStateBytes_writeStateBytes_disj (m : Mem) (off1 off2 len2 : Nat) (bs
     readStateBytes (writeStateBytes m off1 bs1) off2 len2 = readStateBytes m off2 len2 := by
   unfold readStateBytes writeStateBytes writeSegBytes
   simp only [getSeg, setSeg, byteList_ofBytesList]
-  have htake : ((byteList m.state).take off1).length = off1 := by
-    rw [List.length_take]; omega
-  have hlen : ((byteList m.state).take off1 ++ bs1 ++ (byteList m.state).drop (off1 + bs1.length)).length =
-      (byteList m.state).length := by
-    simp [htake, List.length_drop]; omega
-  apply List.ext_getElem
-  · simp only [List.length_take, List.length_drop, hlen]
-  · intro i hi1 hi2
-    simp only [List.getElem_take, List.getElem_drop]
-    rcases hdisj with hle | hge
-    · have hge_pre : ((byteList m.state).take off1 ++ bs1).length ≤ off2 + i := by
-        simp [htake]; omega
-      rw [List.getElem_append_right hge_pre, List.getElem_drop]
-      congr 1; simp [htake]; omega
-    · have hi_lt : i < len2 := by
-        simp only [List.length_take, List.length_drop, hlen] at hi1; omega
-      have hlt_pre : off2 + i < ((byteList m.state).take off1 ++ bs1).length := by
-        simp [htake]; omega
-      have hlt_t : off2 + i < ((byteList m.state).take off1).length := by omega
-      rw [List.getElem_append_left hlt_pre, List.getElem_append_left hlt_t, List.getElem_take]
-
-/-- Little-endian encode of a `Nat` value into exactly `w` bytes. -/
-def encodeLEBytes : Nat → Nat → List UInt8
-  | 0, _ => []
-  | w + 1, v => UInt8.ofNat (v % 256) :: encodeLEBytes w (v / 256)
-
-/-- Little-endian decode of a byte list into a `Nat`. -/
-def decodeLEBytes : List UInt8 → Nat
-  | [] => 0
-  | b :: rest => b.toNat + 256 * decodeLEBytes rest
-
-theorem encodeLEBytes_length (w v : Nat) : (encodeLEBytes w v).length = w := by
-  induction w generalizing v with
-  | zero => rfl
-  | succ w ih => simp [encodeLEBytes, ih]
-
-theorem decodeLEBytes_encodeLEBytes (w v : Nat) :
-    decodeLEBytes (encodeLEBytes w v) = v % (256 ^ w) := by
-  induction w generalizing v with
-  | zero => simp [encodeLEBytes, decodeLEBytes, Nat.mod_one]
-  | succ w ih =>
-      simp only [encodeLEBytes, decodeLEBytes, ih]
-      have hb : (UInt8.ofNat (v % 256)).toNat = v % 256 := by
-        have hlt : v % 256 < 256 := Nat.mod_lt _ (by decide)
-        simp [Nat.mod_eq_of_lt hlt]
-      rw [hb]
-      have hpow : 256 ^ (w + 1) = 256 * 256 ^ w := by
-        rw [Nat.pow_succ, Nat.mul_comm]
-      rw [hpow, ← Nat.mod_mul_right_div_self]
-      have hdm := Nat.div_add_mod (v % (256 * 256 ^ w)) 256
-      have hmod1 : v % (256 * 256 ^ w) % 256 = v % 256 := Nat.mod_mul_right_mod v 256 (256 ^ w)
-      omega
+  exact list_drop_take_write_disj (byteList m.state) bs1 off1 bs1.length off2 len2 rfl h1
+    (Or.inr (Or.inr hdisj))
 
 /-- Structured multi-word value for all `.Wrela 2.0` types:
     - `scalarV w v` (`u8`/`i8`/`u16`/`i16`/`fix16`/`u32`/`i32`/`u64`/`i64`, `w ∈ {1,2,4,8}` bytes)

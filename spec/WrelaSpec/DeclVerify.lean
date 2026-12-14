@@ -59,35 +59,11 @@ def vecMatMul (cols : Nat) (a : List Int) (M : List (List Int)) : List Int :=
 def isRectMat (rows cols : Nat) (M : List (List Int)) : Bool :=
   decide (M.length = rows) && M.all (fun r => decide (r.length = cols))
 
-private theorem list_getD_eq_getElem_of_lt {α : Type} (xs : List α) (j : Nat) (d : α)
-    (hj : j < xs.length) : xs.getD j d = xs[j] := by
-  induction xs generalizing j with
-  | nil => simp at hj
-  | cons x xs ih =>
-      cases j with
-      | zero => rfl
-      | succ j' =>
-          simp only [List.length_cons] at hj
-          exact ih j' (by omega)
-
 private theorem dotIntList_eq_sum_range : ∀ (as bs : List Int), as.length = bs.length →
     dotIntList as bs = ((List.range as.length).map (fun j => as.getD j 0 * bs.getD j 0)).foldl (· + ·) 0 := by
-  have hfold_add : ∀ (xs : List Int) (acc : Int),
-      xs.foldl (· + ·) acc = acc + xs.foldl (· + ·) 0 := by
-    intro xs
-    induction xs with
-    | nil => intro acc; simp
-    | cons y ys ih =>
-        intro acc
-        simp only [List.foldl_cons, Int.zero_add]
-        rw [ih (acc + y), ih y]; omega
   intro as
   induction as with
-  | nil =>
-      intro bs hlen
-      cases bs with
-      | nil => rfl
-      | cons _ _ => simp at hlen
+  | nil => intro bs hlen; cases bs with | nil => rfl | cons _ _ => simp at hlen
   | cons a as ih =>
       intro bs hlen
       cases bs with
@@ -96,59 +72,8 @@ private theorem dotIntList_eq_sum_range : ∀ (as bs : List Int), as.length = bs
           simp only [List.length_cons, Nat.add_right_cancel_iff] at hlen
           simp only [dotIntList, List.length_cons, List.range_succ_eq_map, List.map_cons,
             List.map_map, List.getD_cons_zero, List.foldl_cons, Int.zero_add]
-          rw [hfold_add _ (a * b), ih bs hlen]
+          rw [foldl_add_acc _ (a * b), ih bs hlen]
           congr 1
-
-private theorem foldl_add_comm_range (m n : Nat) (f : Nat → Nat → Int) :
-    ((List.range m).map (fun i => ((List.range n).map (fun j => f i j)).foldl (· + ·) 0)).foldl (· + ·) 0 =
-    ((List.range n).map (fun j => ((List.range m).map (fun i => f i j)).foldl (· + ·) 0)).foldl (· + ·) 0 := by
-  have hfold_add : ∀ (xs : List Int) (acc : Int),
-      xs.foldl (· + ·) acc = acc + xs.foldl (· + ·) 0 := by
-    intro xs
-    induction xs with
-    | nil => intro acc; simp
-    | cons y ys ih =>
-        intro acc
-        simp only [List.foldl_cons, Int.zero_add]
-        rw [ih (acc + y), ih y]; omega
-  have hfold_snoc : ∀ (xs : List Int) (v : Int),
-      (xs ++ [v]).foldl (· + ·) 0 = xs.foldl (· + ·) 0 + v := by
-    intro xs v; rw [List.foldl_append]; rfl
-  have hzip : ∀ (k : Nat) (g1 g2 : Nat → Int),
-      ((List.range k).map (fun j => g1 j + g2 j)).foldl (· + ·) 0 =
-      ((List.range k).map g1).foldl (· + ·) 0 + ((List.range k).map g2).foldl (· + ·) 0 := by
-    intro k g1 g2
-    induction k with
-    | zero => simp
-    | succ k' ih =>
-        rw [List.range_succ, List.map_append, List.map_append, List.map_append,
-          List.map_singleton, List.map_singleton, List.map_singleton,
-          hfold_snoc, hfold_snoc, hfold_snoc, ih]
-        omega
-  induction m with
-  | zero =>
-      simp only [List.range_zero, List.map_nil, List.foldl_nil]
-      symm
-      induction n with
-      | zero => rfl
-      | succ n' ihn =>
-          rw [List.range_succ, List.map_append, List.map_singleton, hfold_snoc, ihn]; omega
-  | succ m' ihm =>
-      have hlhs :
-          ((List.range (m' + 1)).map (fun i => ((List.range n).map (fun j => f i j)).foldl (· + ·) 0)).foldl (· + ·) 0 =
-          ((List.range m').map (fun i => ((List.range n).map (fun j => f i j)).foldl (· + ·) 0)).foldl (· + ·) 0 +
-          ((List.range n).map (fun j => f m' j)).foldl (· + ·) 0 := by
-        rw [List.range_succ, List.map_append, List.map_singleton, hfold_snoc]
-      have hrhs : ∀ j,
-          ((List.range (m' + 1)).map (fun i => f i j)).foldl (· + ·) 0 =
-          ((List.range m').map (fun i => f i j)).foldl (· + ·) 0 + f m' j := by
-        intro j
-        rw [List.range_succ, List.map_append, List.map_singleton, hfold_snoc]
-      rw [hlhs, ihm]
-      have hmap : (List.range n).map (fun j => ((List.range (m' + 1)).map (fun i => f i j)).foldl (· + ·) 0) =
-          (List.range n).map (fun j => ((List.range m').map (fun i => f i j)).foldl (· + ·) 0 + f m' j) := by
-        apply List.map_congr_left; intro j _; exact hrhs j
-      rw [hmap, hzip]
 
 /-- Fundamental duality identity: `a · (M x) = (a^T M) · x` for all `a ∈ ℤ^r`, `M ∈ ℤ^{r×c}`, `x ∈ ℤ^c`. -/
 theorem dotIntList_matVecMul (r c : Nat) (a : List Int) (M : List (List Int)) (x : List Int)
@@ -156,76 +81,52 @@ theorem dotIntList_matVecMul (r c : Nat) (a : List Int) (M : List (List Int)) (x
     dotIntList a (matVecMul M x) = dotIntList (vecMatMul c a M) x := by
   simp only [isRectMat, Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq] at hM
   rcases hM with ⟨hMr, hMc⟩
-  have hfold_mul_l : ∀ (k : Nat) (u : Int) (g : Nat → Int),
-      u * ((List.range k).map g).foldl (· + ·) 0 = ((List.range k).map (fun j => u * g j)).foldl (· + ·) 0 := by
-    intro k u g
-    induction k with
-    | zero => simp
-    | succ k' ih =>
-        have hsnoc : ∀ (xs : List Int) (v : Int), (xs ++ [v]).foldl (· + ·) 0 = xs.foldl (· + ·) 0 + v := by
-          intro xs v; rw [List.foldl_append]; rfl
-        rw [List.range_succ, List.map_append, List.map_singleton, hsnoc, Int.mul_add, ih,
-          List.map_append, List.map_singleton, hsnoc]
-  have hfold_mul_r : ∀ (k : Nat) (u : Int) (g : Nat → Int),
-      ((List.range k).map g).foldl (· + ·) 0 * u = ((List.range k).map (fun j => g j * u)).foldl (· + ·) 0 := by
-    intro k u g
-    induction k with
-    | zero => simp
-    | succ k' ih =>
-        have hsnoc : ∀ (xs : List Int) (v : Int), (xs ++ [v]).foldl (· + ·) 0 = xs.foldl (· + ·) 0 + v := by
-          intro xs v; rw [List.foldl_append]; rfl
-        rw [List.range_succ, List.map_append, List.map_singleton, hsnoc, Int.add_mul, ih,
-          List.map_append, List.map_singleton, hsnoc]
   have hmv_len : (matVecMul M x).length = r := by simp [matVecMul, hMr]
   have hvm_len : (vecMatMul c a M).length = c := by simp [vecMatMul, matTranspose]
-  rw [dotIntList_eq_sum_range a (matVecMul M x) (by omega)]
-  rw [dotIntList_eq_sum_range (vecMatMul c a M) x (by omega)]
-  rw [ha, hvm_len]
+  rw [dotIntList_eq_sum_range a (matVecMul M x) (by omega),
+      dotIntList_eq_sum_range (vecMatMul c a M) x (by omega), ha, hvm_len]
   have hgetM : ∀ i < r, (matVecMul M x).getD i 0 =
       ((List.range c).map (fun j => (M.getD i []).getD j 0 * x.getD j 0)).foldl (· + ·) 0 := by
     intro i hi
-    have hi' : i < (matVecMul M x).length := by omega
-    rw [list_getD_eq_getElem_of_lt _ i 0 hi']
+    rw [list_getD_eq_getElem_of_lt _ i 0 (by omega)]
     simp only [matVecMul, List.getElem_map]
     have hri : M[i].length = c := hMc M[i] (List.getElem_mem _)
-    have heqM : M.getD i [] = M[i] := by
-      have hiM : i < M.length := by omega
-      exact list_getD_eq_getElem_of_lt M i [] hiM
-    rw [heqM, dotIntList_eq_sum_range M[i] x (by omega), hri]
+    rw [list_getD_eq_getElem_of_lt M i [] (by omega), dotIntList_eq_sum_range M[i] x (by omega), hri]
   have hgetV : ∀ j < c, (vecMatMul c a M).getD j 0 =
       ((List.range r).map (fun i => a.getD i 0 * (M.getD i []).getD j 0)).foldl (· + ·) 0 := by
     intro j hj
-    have hj' : j < (vecMatMul c a M).length := by omega
-    rw [list_getD_eq_getElem_of_lt _ j 0 hj']
+    rw [list_getD_eq_getElem_of_lt _ j 0 (by omega)]
     simp only [vecMatMul, matTranspose, List.getElem_map, List.getElem_range]
     have hcolLen : (M.map (fun row => row.getD j 0)).length = r := by simp [hMr]
     rw [dotIntList_eq_sum_range a (M.map (fun row => row.getD j 0)) (by omega), ha]
-    congr 1
-    apply List.map_congr_left
-    intro i hi
+    congr 1; apply List.map_congr_left; intro i hi
     have hilt : i < r := List.mem_range.mp hi
-    have h1 : (M.map (fun row => row.getD j 0)).getD i 0 = (M.getD i []).getD j 0 := by
-      have hilt1 : i < (M.map (fun row => row.getD j 0)).length := by omega
-      have hilt2 : i < M.length := by omega
-      rw [list_getD_eq_getElem_of_lt _ i 0 hilt1, list_getD_eq_getElem_of_lt M i [] hilt2, List.getElem_map]
-    rw [h1]
+    rw [list_getD_eq_getElem_of_lt (M.map (fun row => row.getD j 0)) i 0 (by omega),
+        list_getD_eq_getElem_of_lt M i [] (by omega), List.getElem_map]
   have hL : ((List.range r).map (fun i => a.getD i 0 * (matVecMul M x).getD i 0)).foldl (· + ·) 0 =
       ((List.range r).map (fun i =>
         ((List.range c).map (fun j => a.getD i 0 * ((M.getD i []).getD j 0 * x.getD j 0))).foldl (· + ·) 0)).foldl (· + ·) 0 := by
-    congr 1
-    apply List.map_congr_left
-    intro i hi
-    rw [hgetM i (List.mem_range.mp hi), hfold_mul_l]
+    congr 1; apply List.map_congr_left; intro i hi
+    rw [hgetM i (List.mem_range.mp hi), foldl_mul_left_range]
   have hR : ((List.range c).map (fun j => (vecMatMul c a M).getD j 0 * x.getD j 0)).foldl (· + ·) 0 =
       ((List.range c).map (fun j =>
         ((List.range r).map (fun i => a.getD i 0 * (M.getD i []).getD j 0 * x.getD j 0)).foldl (· + ·) 0)).foldl (· + ·) 0 := by
-    congr 1
-    apply List.map_congr_left
-    intro j hj
-    rw [hgetV j (List.mem_range.mp hj), hfold_mul_r]
+    congr 1; apply List.map_congr_left; intro j hj
+    rw [hgetV j (List.mem_range.mp hj), foldl_mul_right_range]
   rw [hL, hR, foldl_add_comm_range]
   congr 1; apply List.map_congr_left; intro j _; congr 1; apply List.map_congr_left; intro i _
   exact (Int.mul_assoc _ _ _).symm
+
+private theorem dotIntList_comm (u v : List Int) (h : u.length = v.length) :
+    dotIntList u v = dotIntList v u := by
+  induction u generalizing v with
+  | nil => cases v <;> simp at h ⊢
+  | cons a as ih =>
+      cases v with
+      | nil => simp at h
+      | cons b bs =>
+          simp only [List.length_cons, Nat.add_right_cancel_iff] at h
+          simp [dotIntList, ih bs h, Int.mul_comm]
 
 /-- Quadratic form pullback identity: `(T z)^T P (T z) = z^T (T^T P T) z`. -/
 theorem quadForm_pullback (dim : Nat) (P T : List (List Int)) (z : List Int)
@@ -250,56 +151,23 @@ theorem quadForm_pullback (dim : Nat) (P T : List (List Int)) (z : List Int)
       simp only [matVecMul, matMul, List.getElem_map]
       have hri : (P[i]'hiP).length = dim := hPc (P[i]'hiP) (List.getElem_mem _)
       exact dotIntList_matVecMul dim dim (P[i]'hiP) T z hri hT0 hz
-  have hTt_rect : isRectMat dim dim (matTranspose dim T) = true := by
-    simp only [isRectMat, Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq, matTranspose,
-      List.length_map, List.length_range, true_and]
-    intro r hr
-    rcases List.mem_map.mp hr with ⟨_, _, rfl⟩
-    simp [hTr]
   have hTtPTz : vecMatMul dim (matVecMul (matMul dim P T) z) T =
       matVecMul (matMul dim (matTranspose dim T) (matMul dim P T)) z := by
-    have hmv_len : (matVecMul (matMul dim P T) z).length = dim := by
-      simp [matVecMul, matMul, hPr]
-    -- Show each entry `j` of both vectors equals `dotIntList (T^T[j]) (matVecMul (P*T) z)`
     apply List.ext_getElem
     · simp [vecMatMul, matVecMul, matMul, matTranspose]
     · intro j h1 h2
       simp only [vecMatMul, matVecMul, matMul, matTranspose, List.getElem_map, List.getElem_range]
       have hcol_len : (T.map (fun row => row.getD j 0)).length = dim := by simp [hTr]
-      have hcomm : ∀ (u v : List Int), u.length = v.length → dotIntList u v = dotIntList v u := by
-        intro u
-        induction u with
-        | nil => intro v hv; cases v <;> simp at hv ⊢
-        | cons a as ih =>
-            intro v hv
-            cases v with
-            | nil => simp at hv
-            | cons b bs =>
-                simp only [List.length_cons, Nat.add_right_cancel_iff] at hv
-                simp [dotIntList, ih bs hv, Int.mul_comm]
-      rw [hcomm _ _ (by simp [hPr, hTr])]
-      have hd := dotIntList_matVecMul dim dim (T.map (fun row => row.getD j 0)) (matMul dim P T) z
+      rw [dotIntList_comm _ _ (by simp [hPr, hTr])]
+      exact dotIntList_matVecMul dim dim (T.map (fun row => row.getD j 0)) (matMul dim P T) z
         hcol_len hPT_rect hz
-      exact hd
   unfold quadForm
   rw [hPTz]
-  have hcomm : ∀ (u v : List Int), u.length = v.length → dotIntList u v = dotIntList v u := by
-    intro u
-    induction u with
-    | nil => intro v hv; cases v <;> simp at hv ⊢
-    | cons a as ih =>
-        intro v hv
-        cases v with
-        | nil => simp at hv
-        | cons b bs =>
-            simp only [List.length_cons, Nat.add_right_cancel_iff] at hv
-            simp [dotIntList, ih bs hv, Int.mul_comm]
-  have hmv_len : (matVecMul (matMul dim P T) z).length = dim := by
-    simp [matVecMul, matMul, hPr]
-  rw [hcomm (matVecMul T z) _ (by omega)]
-  rw [dotIntList_matVecMul dim dim _ T z hmv_len hT0 hz]
+  have hmv_len : (matVecMul (matMul dim P T) z).length = dim := by simp [matVecMul, matMul, hPr]
+  rw [dotIntList_comm (matVecMul T z) _ (by omega),
+      dotIntList_matVecMul dim dim _ T z hmv_len hT0 hz]
   rw [hTtPTz]
-  exact hcomm _ z (by simp [matVecMul, matMul, matTranspose, hz])
+  exact dotIntList_comm _ z (by simp [matVecMul, matMul, matTranspose, hz])
 
 /-! ## 2. Family 1: Linear / Affine Farkas Inductive Certificate (`FarkasInductiveCert`) -/
 
@@ -1159,149 +1027,87 @@ def checkFluxConservationCert (p : DeclProg) (lawName : String) (cert : FluxCons
             progFluxBoxOk p sm fs &&
             progConservesField p cert.fieldName
 
-/-! ### Byte-Level `declWriteI32` & `fieldWrapSum32` Conservation Proofs -/
-
-private theorem byteList_setSeg_other (m : Mem) (seg : Segment) (bs : ByteArray)
-    (hne : seg ≠ .state) : (setSeg m seg bs).state = m.state := by
-  cases seg <;> simp [setSeg] at hne ⊢
-
-private theorem declWriteI32_other_seg_state (m m2 : Mem) (seg : Segment) (off : Nat) (v : BitVec 128)
-    (hne : seg ≠ .state) (hw : declWriteI32 m seg off v = some m2) : m2.state = m.state := by
-  unfold declWriteI32 at hw
-  dsimp only at hw
-  split at hw
-  · injection hw with hm; subst hm
-    exact byteList_setSeg_other m seg _ hne
-  · simp at hw
+/-! ### Byte-Level `declWriteI32` & `fieldWrapSum32` Conservation Proofs (via `WrelaCore.MemRegion`) -/
 
 theorem encodeScalar_i32_len (v : BitVec 128) :
     (byteList (encodeScalar .i32 v)).length = 4 := by
   simp [encodeScalar, Ty.sizeOf, encodeLE, byteList, ofBytesList]
 
+theorem decodeScalar_encodeScalar_i32 (v : BitVec 128) :
+    decodeScalar .i32 (encodeScalar .i32 v) = Val.maskToWidth 32 v := by
+  apply BitVec.eq_of_toNat_eq
+  have h := decode_encode_scalar .i32 (by decide) v
+  have hpow : (256 : Nat) ^ Ty.i32.sizeOf = 2 ^ 32 := by decide
+  rw [hpow] at h
+  simp only [Val.maskToWidth, BitVec.toNat_ofNat]
+  have hlt : v.toNat % 2 ^ 32 < 2 ^ 128 := Nat.lt_trans (Nat.mod_lt _ (by decide)) (by decide)
+  rw [h, Nat.mod_eq_of_lt hlt]
+
+theorem declReadI32_eq_readSpan (m : Mem) (seg : Segment) (off : Nat) :
+    declReadI32 m seg off =
+    (m.readSpan { seg := seg, off := off, len := 4 }).map (fun bs => decodeScalar .i32 (ofBytesList bs)) := by
+  unfold declReadI32 WrelaCore.Mem.readSpan
+  by_cases h : off + 4 ≤ (byteList (getSeg m seg)).length <;> simp [h]
+
+theorem declWriteI32_eq_writeSpan (m : Mem) (seg : Segment) (off : Nat) (v : BitVec 128) :
+    declWriteI32 m seg off v =
+    m.writeSpan { seg := seg, off := off, len := 4 } (byteList (encodeScalar .i32 v)) := by
+  unfold declWriteI32 WrelaCore.Mem.writeSpan WrelaCore.spliceSlice
+  have hlen : (byteList (encodeScalar .i32 v)).length = 4 := encodeScalar_i32_len v
+  by_cases h : off + 4 ≤ (byteList (getSeg m seg)).length <;> simp [h, hlen]
+
+theorem declWriteI32_other_seg (m m2 : Mem) (seg1 seg2 : Segment) (off : Nat) (v : BitVec 128)
+    (hne : seg1 ≠ seg2) (hw : declWriteI32 m seg1 off v = some m2) :
+    getSeg m2 seg2 = getSeg m seg2 := by
+  rw [declWriteI32_eq_writeSpan] at hw
+  exact writeSpan_preserves_other_seg hne hw
+
+theorem declWriteI32_preserves_WFLayout (L : MemoryLayout) (m m2 : Mem) (seg : Segment)
+    (off : Nat) (v : BitVec 128) (hwf : m.WFLayout L)
+    (hw : declWriteI32 m seg off v = some m2) : m2.WFLayout L := by
+  rw [declWriteI32_eq_writeSpan] at hw
+  exact writeSpan_preserves_WFLayout hwf hw
+
+theorem declWriteI32_seg_length (m m2 : Mem) (seg : Segment) (off : Nat) (v : BitVec 128)
+    (hw : declWriteI32 m seg off v = some m2) (s : Segment) :
+    (byteList (getSeg m2 s)).length = (byteList (getSeg m s)).length := by
+  rw [declWriteI32_eq_writeSpan] at hw
+  exact writeSpan_preserves_seg_length hw s
+
+theorem declReadI32_writeI32_seg_disj (m m2 : Mem) (seg : Segment) (offW offR : Nat) (v : BitVec 128)
+    (hw : declWriteI32 m seg offW v = some m2)
+    (hdisj : offW + 4 ≤ offR ∨ offR + 4 ≤ offW) :
+    declReadI32 m2 seg offR = declReadI32 m seg offR := by
+  rw [declWriteI32_eq_writeSpan] at hw
+  rw [declReadI32_eq_readSpan, declReadI32_eq_readSpan]
+  rw [readSpan_writeSpan_disjoint hw (WrelaCore.ByteSpan.disjoint_of_range hdisj)]
+
+theorem declReadI32_writeI32_seg_same (m m2 : Mem) (seg : Segment) (off : Nat) (v : BitVec 128)
+    (hw : declWriteI32 m seg off v = some m2) :
+    declReadI32 m2 seg off = some (Val.maskToWidth 32 v) := by
+  rw [declWriteI32_eq_writeSpan] at hw
+  rw [declReadI32_eq_readSpan, readSpan_writeSpan_same hw]
+  simp [ofBytesList_byteList, decodeScalar_encodeScalar_i32]
+
+private theorem declWriteI32_other_seg_state (m m2 : Mem) (seg : Segment) (off : Nat) (v : BitVec 128)
+    (hne : seg ≠ .state) (hw : declWriteI32 m seg off v = some m2) : m2.state = m.state :=
+  declWriteI32_other_seg m m2 seg .state off v hne hw
+
 theorem declWriteI32_state_length (m m2 : Mem) (off : Nat) (v : BitVec 128)
     (hw : declWriteI32 m .state off v = some m2) :
-    (byteList m2.state).length = (byteList m.state).length := by
-  unfold declWriteI32 at hw
-  dsimp only at hw
-  split at hw
-  · rename_i hle
-    injection hw with hm; subst hm
-    simp only [setSeg, getSeg, byteList_ofBytesList, List.length_append, List.length_take,
-      List.length_drop, encodeScalar_i32_len] at hle ⊢
-    omega
-  · simp at hw
-
-theorem list_drop_take_write_disj {α : Type} (bs enc : List α) (offW offR : Nat)
-    (henc : enc.length = 4) (hle : offW + 4 ≤ bs.length)
-    (hdisj : offW + 4 ≤ offR ∨ offR + 4 ≤ offW) :
-    (((bs.take offW ++ enc ++ bs.drop (offW + 4)).drop offR).take 4) =
-    (bs.drop offR).take 4 := by
-  let newBs := bs.take offW ++ enc ++ bs.drop (offW + 4)
-  have hlen : newBs.length = bs.length := by
-    simp only [newBs, List.length_append, List.length_take, List.length_drop, henc]; omega
-  have hget : ∀ k (hk : k < bs.length), (offW + 4 ≤ k ∨ k < offW) → newBs[k]'(by omega) = bs[k] := by
-    intro k hk hkd
-    have ht : (bs.take offW).length = offW := by simp [List.length_take]; omega
-    have hte : (bs.take offW ++ enc).length = offW + 4 := by simp [ht, henc]
-    simp only [newBs]
-    rcases hkd with hge | hlt
-    · rw [List.getElem_append_right (by omega), List.getElem_drop]
-      congr 1; omega
-    · rw [List.getElem_append_left (by omega), List.getElem_append_left (by omega), List.getElem_take]
-  apply List.ext_getElem
-  · simp only [List.length_take, List.length_drop, show (bs.take offW ++ enc ++ bs.drop (offW + 4)).length = bs.length from hlen]
-  · intro i h1 h2
-    simp only [List.getElem_take, List.getElem_drop]
-    have hlt4 : i < 4 := by simp [List.length_take] at h1; omega
-    have hkb : offR + i < bs.length := by simp [List.length_take, List.length_drop] at h2; omega
-    exact hget (offR + i) hkb (by omega)
-
-theorem list_drop_take_write_same {α : Type} (bs enc : List α) (off : Nat)
-    (henc : enc.length = 4) (hle : off + 4 ≤ bs.length) :
-    (((bs.take off ++ enc ++ bs.drop (off + 4)).drop off).take 4) = enc := by
-  let newBs := bs.take off ++ enc ++ bs.drop (off + 4)
-  have hlen : newBs.length = bs.length := by
-    simp only [newBs, List.length_append, List.length_take, List.length_drop, henc]; omega
-  have ht : (bs.take off).length = off := by simp [List.length_take]; omega
-  apply List.ext_getElem
-  · simp only [List.length_take, List.length_drop, show (bs.take off ++ enc ++ bs.drop (off + 4)).length = bs.length from hlen, henc]
-    omega
-  · intro i h1 h2
-    simp only [List.getElem_take, List.getElem_drop]
-    rw [List.getElem_append_left (by simp [ht, henc]; omega),
-        List.getElem_append_right (by omega)]
-    congr 1; omega
+    (byteList m2.state).length = (byteList m.state).length :=
+  declWriteI32_seg_length m m2 .state off v hw .state
 
 theorem declReadI32_writeI32_disj (m m2 : Mem) (offW offR : Nat) (v : BitVec 128)
     (hw : declWriteI32 m .state offW v = some m2)
     (hdisj : offW + 4 ≤ offR ∨ offR + 4 ≤ offW) :
-    declReadI32 m2 .state offR = declReadI32 m .state offR := by
-  have hlen := declWriteI32_state_length m m2 offW v hw
-  unfold declWriteI32 at hw
-  dsimp only at hw
-  split at hw
-  · rename_i hle
-    injection hw with hm; subst hm
-    unfold declReadI32
-    dsimp only [setSeg, getSeg] at hle hlen ⊢
-    rw [byteList_ofBytesList] at hlen ⊢
-    have hslice := list_drop_take_write_disj (byteList m.state) (byteList (encodeScalar .i32 v))
-      offW offR (encodeScalar_i32_len v) hle hdisj
-    rw [hslice]
-    by_cases hr : offR + 4 ≤ (byteList m.state).length
-    · have hr2 : offR + 4 ≤ ((byteList m.state).take offW ++ byteList (encodeScalar .i32 v) ++ (byteList m.state).drop (offW + 4)).length := by omega
-      simp only [hr, hr2, ↓reduceIte]
-    · have hr2 : ¬(offR + 4 ≤ ((byteList m.state).take offW ++ byteList (encodeScalar .i32 v) ++ (byteList m.state).drop (offW + 4)).length) := by omega
-      simp only [hr, hr2, ↓reduceIte]
-  · simp at hw
+    declReadI32 m2 .state offR = declReadI32 m .state offR :=
+  declReadI32_writeI32_seg_disj m m2 .state offW offR v hw hdisj
 
 theorem declReadI32_writeI32_same (m m2 : Mem) (off : Nat) (v : BitVec 128)
     (hw : declWriteI32 m .state off v = some m2) :
-    declReadI32 m2 .state off = some (Val.maskToWidth 32 v) := by
-  have hlen := declWriteI32_state_length m m2 off v hw
-  unfold declWriteI32 at hw
-  dsimp only at hw
-  split at hw
-  · rename_i hle
-    injection hw with hm; subst hm
-    unfold declReadI32
-    dsimp only [setSeg, getSeg] at hle hlen ⊢
-    rw [byteList_ofBytesList] at hlen ⊢
-    have hr2 : off + 4 ≤ ((byteList m.state).take off ++ byteList (encodeScalar .i32 v) ++ (byteList m.state).drop (off + 4)).length := by omega
-    simp only [hr2, ↓reduceIte, Option.some.injEq]
-    rw [list_drop_take_write_same (byteList m.state) (byteList (encodeScalar .i32 v)) off (encodeScalar_i32_len v) hle,
-        ofBytesList_byteList]
-    have hdec_enc : decodeScalar .i32 (encodeScalar .i32 v) = Val.maskToWidth 32 v := by
-      unfold decodeScalar encodeScalar
-      simp only [Ty.sizeOf, byteList_ofBytesList]
-      have hlenE : (List.map UInt8.ofNat (encodeLE 4 v.toNat)).length = 4 := by
-        simp [encodeLE]
-      rw [List.take_of_length_le (by omega : (List.map UInt8.ofNat (encodeLE 4 v.toNat)).length ≤ 4)]
-      have hmap : List.map UInt8.toNat (List.map UInt8.ofNat (encodeLE 4 v.toNat)) = encodeLE 4 v.toNat := by
-        have hlt256 : ∀ n x, ∀ b ∈ encodeLE n x, b < 256 := by
-          intro n; induction n with
-          | zero => intro _ _ hb; cases hb
-          | succ k ih =>
-              intro x b hb
-              simp only [encodeLE, List.mem_cons] at hb
-              rcases hb with rfl | hrest
-              · exact Nat.mod_lt _ (by decide)
-              · exact ih _ b hrest
-        rw [List.map_map]
-        have hcongr : List.map (UInt8.toNat ∘ UInt8.ofNat) (encodeLE 4 v.toNat) = List.map id (encodeLE 4 v.toNat) := by
-          apply List.map_congr_left
-          intro b hb
-          simp only [Function.comp_apply, id_eq]
-          exact Nat.mod_eq_of_lt (hlt256 4 v.toNat b hb)
-        rw [hcongr, List.map_id]
-      rw [hmap, decodeLE_encodeLE]
-      simp only [Val.maskToWidth, BitVec.toNat_ofNat]
-      have hpow : (256 : Nat) ^ 4 = 2 ^ 32 := by decide
-      rw [hpow]
-      have hlt1 : v.toNat % 2 ^ 32 < 2 ^ 128 := Nat.lt_trans (Nat.mod_lt _ (by decide)) (by decide)
-      rw [Nat.mod_eq_of_lt hlt1, Nat.mod_mod]
-    exact hdec_enc
-  · simp at hw
+    declReadI32 m2 .state off = some (Val.maskToWidth 32 v) :=
+  declReadI32_writeI32_seg_same m m2 .state off v hw
 
 private theorem fieldWrapSum32Go_disj_write (m m2 : Mem) (baseOff offW : Nat) (v : BitVec 128)
     (hw : declWriteI32 m .state offW v = some m2) :
@@ -2823,44 +2629,13 @@ private theorem evalDeclBinOp_sub_shr_in_box (a b hi k : Nat)
 
 private theorem declReadI32_scratch_write_disj (m m2 : Mem) (offW offR : Nat) (v : BitVec 128)
     (hw : declWriteI32 m .scratch offW v = some m2) (hdisj : offW + 4 ≤ offR ∨ offR + 4 ≤ offW) :
-    declReadI32 m2 .scratch offR = declReadI32 m .scratch offR := by
-  unfold declWriteI32 at hw; dsimp only [getSeg] at hw
-  split at hw
-  · rename_i hle
-    injection hw with hm; subst hm
-    unfold declReadI32
-    dsimp only [setSeg, getSeg] at hle ⊢
-    rw [byteList_ofBytesList]
-    have hlen : (byteList (encodeScalar .i32 v)).length = 4 := encodeScalar_i32_len v
-    have hlen2 : ((byteList m.scratch).take offW ++ byteList (encodeScalar .i32 v) ++ (byteList m.scratch).drop (offW + 4)).length =
-        (byteList m.scratch).length := by
-      simp only [List.length_append, List.length_take, List.length_drop, hlen]; omega
-    have hslice := list_drop_take_write_disj (byteList m.scratch) (byteList (encodeScalar .i32 v))
-      offW offR hlen hle hdisj
-    rw [hslice]
-    by_cases hr : offR + 4 ≤ (byteList m.scratch).length
-    · have hr2 : offR + 4 ≤ ((byteList m.scratch).take offW ++ byteList (encodeScalar .i32 v) ++ (byteList m.scratch).drop (offW + 4)).length := by omega
-      simp only [hr, hr2, ↓reduceIte]
-    · have hr2 : ¬(offR + 4 ≤ ((byteList m.scratch).take offW ++ byteList (encodeScalar .i32 v) ++ (byteList m.scratch).drop (offW + 4)).length) := by omega
-      simp only [hr, hr2, ↓reduceIte]
-  · simp at hw
+    declReadI32 m2 .scratch offR = declReadI32 m .scratch offR :=
+  declReadI32_writeI32_seg_disj m m2 .scratch offW offR v hw hdisj
 
 private theorem declReadI32_scratch_write_same (m m2 : Mem) (off : Nat) (v : BitVec 128)
     (hw : declWriteI32 m .scratch off v = some m2) :
-    declReadI32 m2 .scratch off = some (Val.maskToWidth 32 v) := by
-  let mSwap : Mem := { m with state := m.scratch }
-  have hle : off + 4 ≤ (byteList m.scratch).length := by
-    unfold declWriteI32 at hw; dsimp only [getSeg] at hw
-    split at hw
-    · assumption
-    · simp at hw
-  have hwSwap : declWriteI32 mSwap .state off v = some { mSwap with state := ofBytesList ((byteList m.scratch).take off ++ byteList (encodeScalar .i32 v) ++ (byteList m.scratch).drop (off + 4)) } := by
-    unfold declWriteI32; dsimp only [mSwap, getSeg, setSeg]; simp [hle]
-  have hsame := declReadI32_writeI32_same mSwap _ off v hwSwap
-  unfold declWriteI32 at hw; dsimp only [getSeg] at hw
-  simp only [hle, ↓reduceIte, Option.some.injEq] at hw
-  subst hw
-  simpa [declReadI32, getSeg, setSeg, mSwap] using hsame
+    declReadI32 m2 .scratch off = some (Val.maskToWidth 32 v) :=
+  declReadI32_writeI32_seg_same m m2 .scratch off v hw
 
 private theorem mul_four_toNat (n : Nat) (hlim : 4 * n < 2147483648) :
     ((evalBinop .i32 .mul (Val.maskToWidth 32 (BitVec.ofNat 128 n))
@@ -2951,18 +2726,12 @@ private theorem evalDeclCopyStateToScratch_reads_eq (rem cur : Nat) (m mSnap : M
                 rfl
 
 private theorem declWriteI32_state_preserves_scratch (m m2 : Mem) (off : Nat) (v : BitVec 128)
-    (hw : declWriteI32 m .state off v = some m2) : m2.scratch = m.scratch := by
-  unfold declWriteI32 at hw; dsimp only at hw
-  split at hw
-  · injection hw with hm; subst hm; rfl
-  · simp at hw
+    (hw : declWriteI32 m .state off v = some m2) : m2.scratch = m.scratch :=
+  declWriteI32_other_seg m m2 .state .scratch off v (by decide) hw
 
 private theorem declWriteI32_other_preserves_scratch (m m2 : Mem) (seg : Segment) (off : Nat) (v : BitVec 128)
-    (hne : seg ≠ .scratch) (hw : declWriteI32 m seg off v = some m2) : m2.scratch = m.scratch := by
-  unfold declWriteI32 at hw; dsimp only at hw
-  split at hw
-  · injection hw with hm; subst hm; cases seg <;> simp [setSeg] at hne ⊢
-  · simp at hw
+    (hne : seg ≠ .scratch) (hw : declWriteI32 m seg off v = some m2) : m2.scratch = m.scratch :=
+  declWriteI32_other_seg m m2 seg .scratch off v hne hw
 
 private theorem evalDeclCountLoop_preserves {P : Mem → Mem → Prop}
     (hRefl : ∀ m, P m m) (hTrans : ∀ a b c, P a b → P b c → P a c)
@@ -2989,11 +2758,11 @@ private theorem evalDeclDynStmt_preserves_scratch (p : DeclProg) (sm : DeclSlotM
   | .letS _ _, env, m, env', m', h => by
       unfold evalDeclDynStmt at h
       rcases Option.map_eq_some_iff.mp h with ⟨_, _, hp⟩
-      injection hp with _ hm; exact congrArg Mem.scratch hm.symm
+      injection hp with _ hm; exact congrArg (fun x => x.scratch) hm.symm
   | .shear (.varT _) _ _, env, m, env', m', h => by
       unfold evalDeclDynStmt at h; try dsimp at h
       split at h
-      · injection h with hp; injection hp with _ hm; exact congrArg Mem.scratch hm.symm
+      · injection h with hp; injection hp with _ hm; exact congrArg (fun x => x.scratch) hm.symm
       · simp at h
   | .shear (.fieldT _ _) _ _, env, m, env', m', h => by
       unfold evalDeclDynStmt at h; try dsimp at h
@@ -3086,7 +2855,7 @@ private theorem evalDeclDynStmt_preserves_scratch (p : DeclProg) (sm : DeclSlotM
                 declWriteI32_other_preserves_scratch m1 m2 .output _ _ (by decide) hw2,
                 declWriteI32_other_preserves_scratch m m1 .output _ _ (by decide) hw1]
           · simp at h
-        · injection h with hp; injection hp with _ hm; exact congrArg Mem.scratch hm.symm
+        · injection h with hp; injection hp with _ hm; exact congrArg (fun x => x.scratch) hm.symm
       · simp at h
   | .popChan _ _, env, m, env', m', h => by
       unfold evalDeclDynStmt at h; try dsimp at h
@@ -3094,7 +2863,7 @@ private theorem evalDeclDynStmt_preserves_scratch (p : DeclProg) (sm : DeclSlotM
       · split at h
         · simp at h
         · rcases Option.map_eq_some_iff.mp h with ⟨_, _, hp⟩
-          injection hp with _ hm; exact congrArg Mem.scratch hm.symm
+          injection hp with _ hm; exact congrArg (fun x => x.scratch) hm.symm
       · simp at h
 
 private theorem evalDeclDynStmts_preserves_scratch (p : DeclProg) (sm : DeclSlotMap) (exprFuel : Nat) :
@@ -3320,41 +3089,6 @@ private theorem dynStmtsNoWriteField_preserves_cells (p : DeclProg) (sm : DeclSl
               intro i hi
               rw [hrest i hi, hcell1 i hi]
 
-private theorem nat_is_pow2_of_and_sub_one : ∀ (n : Nat), 0 < n → (n &&& (n - 1)) = 0 → ∃ k, n = 2 ^ k := by
-  intro n
-  induction n using Nat.strongRecOn with
-  | ind n ih =>
-      intro hpos hand
-      by_cases h1 : n = 1
-      · exact ⟨0, h1⟩
-      · have hodd_or_even : n % 2 = 0 ∨ n % 2 = 1 := by omega
-        rcases hodd_or_even with hev | hodd
-        · have hmpos : 0 < n / 2 := by omega
-          have hsub : n - 1 = 2 * (n / 2 - 1) + 1 := by omega
-          have hn2 : n = 2 * (n / 2) := by omega
-          have hand2 : (n / 2 &&& (n / 2 - 1)) = 0 := by
-            have hbit : ((2 * (n / 2)) &&& (2 * (n / 2 - 1) + 1)) / 2 = (n / 2 &&& (n / 2 - 1)) := by
-              rw [← Nat.shiftRight_eq_div_pow _ 1, Nat.shiftRight_and_distrib,
-                  Nat.shiftRight_eq_div_pow, Nat.shiftRight_eq_div_pow]
-              have hA : 2 * (n / 2) / 2 ^ 1 = n / 2 := by omega
-              have hB : (2 * (n / 2 - 1) + 1) / 2 ^ 1 = n / 2 - 1 := by omega
-              rw [hA, hB]
-            rw [← hn2, ← hsub, hand] at hbit
-            simpa using hbit.symm
-          rcases ih (n / 2) (by omega) hmpos hand2 with ⟨k, hk⟩
-          exact ⟨k + 1, by rw [Nat.pow_succ, ← hk]; omega⟩
-        · exfalso
-          have hsub : n - 1 = 2 * (n / 2) := by omega
-          have hn2 : n = 2 * (n / 2) + 1 := by omega
-          have hbit : ((2 * (n / 2) + 1) &&& (2 * (n / 2))) / 2 = (n / 2 &&& n / 2) := by
-            rw [← Nat.shiftRight_eq_div_pow _ 1, Nat.shiftRight_and_distrib,
-                Nat.shiftRight_eq_div_pow, Nat.shiftRight_eq_div_pow]
-            have hA : (2 * (n / 2) + 1) / 2 ^ 1 = n / 2 := by omega
-            have hB : (2 * (n / 2)) / 2 ^ 1 = n / 2 := by omega
-            rw [hA, hB]
-          rw [← hn2, ← hsub, hand, Nat.and_self] at hbit
-          omega
-
 theorem declClampIdx_nonneg_eq_mod (card x : Nat)
     (hpos : 0 < card) (hcardLt : card < 2147483648) (hxLt : x < 2147483648) :
     (declClampIdx card (Val.maskToWidth 32 (BitVec.ofNat 128 x))).toNat = x % card := by
@@ -3479,6 +3213,30 @@ theorem evalBinop_add_nonneg_exact (a b : Nat) (hsum : a + b < 2147483648) :
   rw [Nat.mod_eq_of_lt (by omega : a + b < 2 ^ 128), Nat.mod_eq_of_lt (by omega : a + b < 2 ^ 32),
       Nat.mod_eq_of_lt (by omega : a + b < 2 ^ 128)]
   omega
+
+private theorem declWrapAdd32_mask_sub_cancel (a q : BitVec 128)
+    (ha : a.toNat < 4294967296) (hq : q.toNat < 4294967296) :
+    (Val.maskToWidth 32 (declWrapAdd32 (Val.maskToWidth 32 (declWrapSub32 a q)) q)).toNat = a.toNat := by
+  have hsub := declWrapSub32_toNat a q ha hq
+  have hsubLt : (declWrapSub32 a q).toNat < 4294967296 := by rw [hsub]; exact Nat.mod_lt _ (by decide)
+  have hm32 : (Val.maskToWidth 32 (declWrapSub32 a q)).toNat = (declWrapSub32 a q).toNat := by
+    simp only [Val.maskToWidth, BitVec.toNat_ofNat]
+    rw [Nat.mod_eq_of_lt hsubLt, Nat.mod_eq_of_lt (by omega : (declWrapSub32 a q).toNat < 2 ^ 128)]
+  have hadd := declWrapAdd32_toNat (Val.maskToWidth 32 (declWrapSub32 a q)) q (by rw [hm32]; exact hsubLt) hq
+  have hbv : BitVec.ofNat 32 (declWrapAdd32 (Val.maskToWidth 32 (declWrapSub32 a q)) q).toNat =
+      (BitVec.ofNat 32 a.toNat - BitVec.ofNat 32 q.toNat) + BitVec.ofNat 32 q.toNat := by
+    apply BitVec.eq_of_toNat_eq
+    rw [hadd, hm32, hsub]
+    simp only [BitVec.toNat_ofNat, BitVec.toNat_add, BitVec.toNat_sub,
+      Nat.mod_eq_of_lt ha, Nat.mod_eq_of_lt hq]
+    omega
+  rw [bv32_sub_add_cancel] at hbv
+  have hnat := congrArg BitVec.toNat hbv
+  simp only [BitVec.toNat_ofNat, Nat.mod_eq_of_lt ha] at hnat
+  simp only [Val.maskToWidth, BitVec.toNat_ofNat]
+  rw [show (declWrapAdd32 (BitVec.ofNat 128 ((declWrapSub32 a q).toNat % 2 ^ 32)) q).toNat % 2 ^ 32 = a.toNat by
+    simpa [Val.maskToWidth] using hnat]
+  exact Nat.mod_eq_of_lt (by omega)
 
 private theorem declWriteI32_preserves_box_on_update (m m2 : Mem) (fs : FieldSlot) (hi k : Nat) (v : BitVec 128)
     (hk : k < fs.card) (hv : v.toNat ≤ hi) (hhi : hi < 1073741824)
@@ -3623,16 +3381,7 @@ private theorem directDiffusiveFlux_preserves_box (p : DeclProg) (sm : DeclSlotM
                                                 rw [← hevA]
                                                 exact evalBinop_i32_lt_u32 .shr va vb
                                             | _ => simp [isDirectDiffusiveFlux] at hamt
-                                          have holdULt32 : oldU.toNat < 4294967296 := by omega
-                                          have hsubLt : (declWrapSub32 oldU qv).toNat < 4294967296 := by
-                                            rw [declWrapSub32_toNat oldU qv holdULt32 hqvLt]; exact Nat.mod_lt _ (by decide)
-                                          have hcancel : (declWrapAdd32 (Val.maskToWidth 32 (declWrapSub32 oldU qv)) qv).toNat = oldU.toNat := by
-                                            have hm32 : (Val.maskToWidth 32 (declWrapSub32 oldU qv)).toNat = (declWrapSub32 oldU qv).toNat := by
-                                              simp only [Val.maskToWidth, BitVec.toNat_ofNat]
-                                              rw [Nat.mod_eq_of_lt hsubLt, Nat.mod_eq_of_lt (by omega : (declWrapSub32 oldU qv).toNat < 2 ^ 128)]
-                                            rw [declWrapAdd32_toNat _ qv (by rw [hm32]; exact hsubLt) hqvLt, hm32,
-                                                declWrapSub32_toNat oldU qv holdULt32 hqvLt]
-                                            omega
+                                          have hval := declWrapAdd32_mask_sub_cancel oldU qv (by omega) hqvLt
                                           have hbox1 : ∀ i < fs.card, i ≠ ku → ∃ w, declReadI32 ma .state (fs.off + 4 * i) = some w ∧ w.toNat ≤ hi := by
                                             intro i hi' hne
                                             rw [declReadI32_writeI32_disj m ma (fs.off + 4 * ku) (fs.off + 4 * i) _ hw1 (by omega)]
@@ -3640,15 +3389,8 @@ private theorem directDiffusiveFlux_preserves_box (p : DeclProg) (sm : DeclSlotM
                                           intro i hi'
                                           by_cases hik : i = ku
                                           · subst hik
-                                            refine ⟨Val.maskToWidth 32 (declWrapAdd32 (Val.maskToWidth 32 (declWrapSub32 oldU qv)) qv),
-                                              declReadI32_writeI32_same ma mb (fs.off + 4 * i) _ hw2, ?_⟩
-                                            have hval : (Val.maskToWidth 32 (declWrapAdd32 (Val.maskToWidth 32 (declWrapSub32 oldU qv)) qv)).toNat = oldU.toNat := by
-                                              simp only [Val.maskToWidth, BitVec.toNat_ofNat]
-                                              have : (declWrapAdd32 (BitVec.ofNat 128 ((declWrapSub32 oldU qv).toNat % 2 ^ 32)) qv).toNat = oldU.toNat := by
-                                                simpa [Val.maskToWidth] using hcancel
-                                              rw [this, Nat.mod_eq_of_lt (by omega : oldU.toNat < 2 ^ 32), Nat.mod_eq_of_lt (by omega : oldU.toNat < 2 ^ 128)]
-                                            rw [hval]
-                                            exact holdULt
+                                            refine ⟨_, declReadI32_writeI32_same ma mb (fs.off + 4 * i) _ hw2, ?_⟩
+                                            rw [hval]; exact holdULt
                                           · rw [declReadI32_writeI32_disj ma mb (fs.off + 4 * ku) (fs.off + 4 * i) _ hw2 (by omega)]
                                             exact hbox1 i hi' hik
                                         · -- Case 2: ku ≠ kv
@@ -3734,45 +3476,36 @@ private theorem directDiffusiveFlux_preserves_box (p : DeclProg) (sm : DeclSlotM
                                               exact declWriteI32_preserves_box_on_update ma mb fs hi kv _ hkv hnewVLt hhi hb1 hw2
                                           | _ => simp [isDirectDiffusiveFlux] at hamt
                   · -- flux on a DIFFERENT field: preserves all cells of fs!
-                    have hnw1 : dynStmtsNoWriteField fs.name 2 [.flux fn u v amt] = true := by
-                      simp [dynStmtsNoWriteField, bne_iff_ne, hfn]
-                    have hev1 : evalDeclDynStmts p sm exprFuel env m [.flux fn u v amt] = some (e1, m1) := by
-                      unfold evalDeclDynStmts; rw [hs]; simp [evalDeclDynStmts]
-                    have hpres := dynStmtsNoWriteField_preserves_cells p sm fs hfs hiso exprFuel 2 [.flux fn u v amt] env m e1 m1 hnw1 hev1
+                    have hpres := dynStmtsNoWriteField_preserves_cells p sm fs hfs hiso exprFuel 2 [.flux fn u v amt] env m e1 m1
+                      (by simp [dynStmtsNoWriteField, bne_iff_ne, hfn]) (by unfold evalDeclDynStmts; rw [hs]; simp [evalDeclDynStmts])
                     intro i hi'; rw [hpres i hi']; exact hbox i hi'
               | letS nm val =>
-                  have hnw1 : dynStmtsNoWriteField fs.name 2 [.letS nm val] = true := rfl
-                  have hev1 : evalDeclDynStmts p sm exprFuel env m [.letS nm val] = some (e1, m1) := by unfold evalDeclDynStmts; rw [hs]; simp [evalDeclDynStmts]
-                  have hpres := dynStmtsNoWriteField_preserves_cells p sm fs hfs hiso exprFuel 2 [.letS nm val] env m e1 m1 hnw1 hev1
+                  have hpres := dynStmtsNoWriteField_preserves_cells p sm fs hfs hiso exprFuel 2 [.letS nm val] env m e1 m1 rfl
+                    (by unfold evalDeclDynStmts; rw [hs]; simp [evalDeclDynStmts])
+                  intro i hi'; rw [hpres i hi']; exact hbox i hi'
+              | spawn pn ini =>
+                  have hpres := dynStmtsNoWriteField_preserves_cells p sm fs hfs hiso exprFuel 2 [.spawn pn ini] env m e1 m1 rfl
+                    (by unfold evalDeclDynStmts; rw [hs]; simp [evalDeclDynStmts])
+                  intro i hi'; rw [hpres i hi']; exact hbox i hi'
+              | retire pn iv =>
+                  have hpres := dynStmtsNoWriteField_preserves_cells p sm fs hfs hiso exprFuel 2 [.retire pn iv] env m e1 m1 rfl
+                    (by unfold evalDeclDynStmts; rw [hs]; simp [evalDeclDynStmts])
+                  intro i hi'; rw [hpres i hi']; exact hbox i hi'
+              | pushChan cn val =>
+                  have hpres := dynStmtsNoWriteField_preserves_cells p sm fs hfs hiso exprFuel 2 [.pushChan cn val] env m e1 m1 rfl
+                    (by unfold evalDeclDynStmts; rw [hs]; simp [evalDeclDynStmts])
+                  intro i hi'; rw [hpres i hi']; exact hbox i hi'
+              | popChan bn cn =>
+                  have hpres := dynStmtsNoWriteField_preserves_cells p sm fs hfs hiso exprFuel 2 [.popChan bn cn] env m e1 m1 rfl
+                    (by unfold evalDeclDynStmts; rw [hs]; simp [evalDeclDynStmts])
                   intro i hi'; rw [hpres i hi']; exact hbox i hi'
               | shear tgt op rhs =>
                   have hnw1 : dynStmtsNoWriteField fs.name 2 [.shear tgt op rhs] = true := by
                     cases tgt with
-                    | varT _ => rfl
-                    | entityT _ _ _ => rfl
+                    | varT _ | entityT _ _ _ => rfl
                     | fieldT fn iv => simp only [dynStmtsNoWriteField, Bool.and_true]; exact hok.1
-                  have hev1 : evalDeclDynStmts p sm exprFuel env m [.shear tgt op rhs] = some (e1, m1) := by unfold evalDeclDynStmts; rw [hs]; simp [evalDeclDynStmts]
-                  have hpres := dynStmtsNoWriteField_preserves_cells p sm fs hfs hiso exprFuel 2 [.shear tgt op rhs] env m e1 m1 hnw1 hev1
-                  intro i hi'; rw [hpres i hi']; exact hbox i hi'
-              | spawn pn ini =>
-                  have hnw1 : dynStmtsNoWriteField fs.name 2 [.spawn pn ini] = true := rfl
-                  have hev1 : evalDeclDynStmts p sm exprFuel env m [.spawn pn ini] = some (e1, m1) := by unfold evalDeclDynStmts; rw [hs]; simp [evalDeclDynStmts]
-                  have hpres := dynStmtsNoWriteField_preserves_cells p sm fs hfs hiso exprFuel 2 [.spawn pn ini] env m e1 m1 hnw1 hev1
-                  intro i hi'; rw [hpres i hi']; exact hbox i hi'
-              | retire pn iv =>
-                  have hnw1 : dynStmtsNoWriteField fs.name 2 [.retire pn iv] = true := rfl
-                  have hev1 : evalDeclDynStmts p sm exprFuel env m [.retire pn iv] = some (e1, m1) := by unfold evalDeclDynStmts; rw [hs]; simp [evalDeclDynStmts]
-                  have hpres := dynStmtsNoWriteField_preserves_cells p sm fs hfs hiso exprFuel 2 [.retire pn iv] env m e1 m1 hnw1 hev1
-                  intro i hi'; rw [hpres i hi']; exact hbox i hi'
-              | pushChan cn val =>
-                  have hnw1 : dynStmtsNoWriteField fs.name 2 [.pushChan cn val] = true := rfl
-                  have hev1 : evalDeclDynStmts p sm exprFuel env m [.pushChan cn val] = some (e1, m1) := by unfold evalDeclDynStmts; rw [hs]; simp [evalDeclDynStmts]
-                  have hpres := dynStmtsNoWriteField_preserves_cells p sm fs hfs hiso exprFuel 2 [.pushChan cn val] env m e1 m1 hnw1 hev1
-                  intro i hi'; rw [hpres i hi']; exact hbox i hi'
-              | popChan bn cn =>
-                  have hnw1 : dynStmtsNoWriteField fs.name 2 [.popChan bn cn] = true := rfl
-                  have hev1 : evalDeclDynStmts p sm exprFuel env m [.popChan bn cn] = some (e1, m1) := by unfold evalDeclDynStmts; rw [hs]; simp [evalDeclDynStmts]
-                  have hpres := dynStmtsNoWriteField_preserves_cells p sm fs hfs hiso exprFuel 2 [.popChan bn cn] env m e1 m1 hnw1 hev1
+                  have hpres := dynStmtsNoWriteField_preserves_cells p sm fs hfs hiso exprFuel 2 [.shear tgt op rhs] env m e1 m1 hnw1
+                    (by unfold evalDeclDynStmts; rw [hs]; simp [evalDeclDynStmts])
                   intro i hi'; rw [hpres i hi']; exact hbox i hi'
 
 private theorem prevDiffusiveEdge_preserves_box (p : DeclProg) (sm : DeclSlotMap) (fs : FieldSlot) (hi : Nat)
@@ -3891,32 +3624,9 @@ private theorem prevDiffusiveEdge_preserves_box (p : DeclProg) (sm : DeclSlotMap
                   rw [hrc] at hru; injection hru with heqU; subst oldU
                   have hqvLt : qv.toNat < 4294967296 := by
                     rw [hqv]; have := (clampPack_32_true_exact qInt hqBnd.1 hqBnd.2).2; omega
-                  have hsubLt : (declWrapSub32 oldC qv).toNat < 4294967296 := by
-                    rw [declWrapSub32_toNat oldC qv (by omega) hqvLt]; exact Nat.mod_lt _ (by decide)
                   congr 1; apply BitVec.eq_of_toNat_eq
-                  have hm32 : (Val.maskToWidth 32 (declWrapSub32 oldC qv)).toNat = (declWrapSub32 oldC qv).toNat := by
-                    simp only [Val.maskToWidth, BitVec.toNat_ofNat]
-                    rw [Nat.mod_eq_of_lt hsubLt, Nat.mod_eq_of_lt (by omega : (declWrapSub32 oldC qv).toNat < 2 ^ 128)]
-                  have hadd := declWrapAdd32_toNat (Val.maskToWidth 32 (declWrapSub32 oldC qv)) qv (by rw [hm32]; exact hsubLt) hqvLt
-                  have hsub := declWrapSub32_toNat oldC qv (by omega) hqvLt
-                  have hcancel : ((oldC.toNat + (4294967296 - qv.toNat)) % 4294967296 + qv.toNat) % 4294967296 = oldC.toNat := by
-                    by_cases hq : qv.toNat ≤ oldC.toNat
-                    · have h1 : (oldC.toNat + (4294967296 - qv.toNat)) % 4294967296 = oldC.toNat - qv.toNat := by
-                        rw [show oldC.toNat + (4294967296 - qv.toNat) = (oldC.toNat - qv.toNat) + 4294967296 by omega,
-                            Nat.add_mod_right, Nat.mod_eq_of_lt (by omega)]
-                      rw [h1, show oldC.toNat - qv.toNat + qv.toNat = oldC.toNat by omega, Nat.mod_eq_of_lt (by omega)]
-                    · have h1 : (oldC.toNat + (4294967296 - qv.toNat)) % 4294967296 = oldC.toNat + (4294967296 - qv.toNat) :=
-                        Nat.mod_eq_of_lt (by omega)
-                      rw [h1, show oldC.toNat + (4294967296 - qv.toNat) + qv.toNat = oldC.toNat + 4294967296 by omega,
-                          Nat.add_mod_right, Nat.mod_eq_of_lt (by omega)]
-                  have hlhs : (Val.maskToWidth 32 (declWrapAdd32 (Val.maskToWidth 32 (declWrapSub32 oldC qv)) qv)).toNat = oldC.toNat := by
-                    have h1 : (declWrapAdd32 (Val.maskToWidth 32 (declWrapSub32 oldC qv)) qv).toNat = oldC.toNat := by
-                      rw [hadd, hm32, hsub]; exact hcancel
-                    simp only [Val.maskToWidth, BitVec.toNat_ofNat]
-                    have h2 : (declWrapAdd32 (BitVec.ofNat 128 ((declWrapSub32 oldC qv).toNat % 2 ^ 32)) qv).toNat = oldC.toNat := by
-                      simpa [Val.maskToWidth] using h1
-                    rw [h2, Nat.mod_eq_of_lt (by omega : oldC.toNat < 2 ^ 32), Nat.mod_eq_of_lt (by omega : oldC.toNat < 2 ^ 128)]
-                  rw [hlhs, (clampPack_32_true_exact (oldC.toNat : Int) (by omega) (by omega)).2]; omega
+                  rw [declWrapAdd32_mask_sub_cancel oldC qv (by omega) hqvLt,
+                      (clampPack_32_true_exact (oldC.toNat : Int) (by omega) (by omega)).2]; omega
                 · rw [declReadI32_writeI32_disj m1 m2 (fs.off + 4 * viNat) (fs.off + 4 * c) _ hw2 (by omega),
                       declReadI32_writeI32_disj ma m1 (fs.off + 4 * ui) (fs.off + 4 * c) _ hw1 (by rw [hsame]; omega), hrc]
                   congr 1; rw [i32Bv_of_nonneg oldC.toNat (by omega)]
@@ -5065,16 +4775,6 @@ def declLawSideToQuad (slots : List DeclStateSlot) (sm : DeclSlotMap) (boxB : Na
             else none
         | none => none
   | e => declExprToQuad slots sm [] boxB e
-
-/-- Replace element `k` of a list with `v`. -/
-def listSetAt {α : Type} : List α → Nat → α → List α
-  | [], _, _ => []
-  | _ :: xs, 0, v => v :: xs
-  | x :: xs, k + 1, v => x :: listSetAt xs k v
-
-/-- Maximum element of a `List Nat`. -/
-def listMaxNat (xs : List Nat) : Nat :=
-  xs.foldl max 0
 
 /-- Structural loop helper for `stepAffineStmts` (100% kernel-reducible, zero `WellFounded.fix`). -/
 def stepAffineLoop (stepBody : Nat → List (List Int) × List Int × List Nat →
@@ -6481,49 +6181,6 @@ private theorem declLawSideToQuad_sound (p : DeclProg) (sm : DeclSlotMap) (hiso 
   | _ =>
       unfold declLawSideToQuad at hcomp
       exact declExprToQuad_sound p sm hiso [] boxB _ Q absBnd hcomp [] m x hmem hbox (fun _ _ h => by simp at h) (f0 + 1) (by omega)
-
-private theorem listSetAt_length {α : Type} (xs : List α) (k : Nat) (v : α) :
-    (listSetAt xs k v).length = xs.length := by
-  induction xs generalizing k with
-  | nil => simp [listSetAt]
-  | cons x rest ih => cases k with | zero => simp [listSetAt] | succ k' => simp [listSetAt, ih]
-
-private theorem listSetAt_getD {α : Type} (xs : List α) (k j : Nat) (v d : α) (hk : k < xs.length) :
-    (listSetAt xs k v).getD j d = if j = k then v else xs.getD j d := by
-  induction xs generalizing k j with
-  | nil => simp at hk
-  | cons x rest ih =>
-      cases k with
-      | zero =>
-          cases j with
-          | zero => simp [listSetAt]
-          | succ j' => simp [listSetAt]
-      | succ k' =>
-          cases j with
-          | zero => simp [listSetAt]
-          | succ j' =>
-              simp only [listSetAt, List.getD_cons_succ, Nat.succ.injEq]
-              exact ih k' j' (by simp at hk; omega)
-
-private theorem listMaxNat_ge (xs : List Nat) (k : Nat) : xs.getD k 0 ≤ listMaxNat xs := by
-  have hfold : ∀ (ys : List Nat) (acc : Nat), acc ≤ ys.foldl max acc ∧ ∀ y ∈ ys, y ≤ ys.foldl max acc := by
-    intro ys
-    induction ys with
-    | nil => intro acc; exact ⟨Nat.le_refl _, fun _ h => by cases h⟩
-    | cons y rest ih =>
-        intro acc
-        simp only [List.foldl_cons]
-        have h1 := ih (max acc y)
-        refine ⟨Nat.le_trans (Nat.le_max_left _ _) h1.1, ?_⟩
-        intro z hz
-        rcases List.mem_cons.mp hz with rfl | hrest
-        · exact Nat.le_trans (Nat.le_max_right _ _) h1.1
-        · exact h1.2 z hrest
-  by_cases hk : k < xs.length
-  · rw [list_getD_eq_getElem_of_lt xs k 0 hk]
-    exact (hfold xs 0).2 (xs[k]'hk) (List.getElem_mem hk)
-  · simp only [List.getD_eq_getElem?_getD, List.getElem?_eq_none (by omega : xs.length ≤ k), Option.getD_none]
-    exact Nat.zero_le _
 
 private theorem addVecInt_getD (u v : List Int) (idx : Nat) (huv : u.length = v.length) (hi : idx < u.length) :
     (addVecInt u v).getD idx 0 = u.getD idx 0 + v.getD idx 0 := by
@@ -8003,6 +7660,16 @@ theorem inductiveLawCert_sound (p : DeclProg) (lawName : String) (cert : Inducti
         exact sosDecl_evalDeclLaw_sound p lawName sc hchk.1 hchk.2 m0 hinit
     | fluxConservation cc =>
         exact fluxConservation_evalDeclLaw_sound p lawName cc hchk m0 hinit
+
+/-- Unified `WrelaCore.CertChecker` instance for `InductiveLawCert`. -/
+instance : CertChecker (DeclProg × String) InductiveLawCert where
+  check := fun g c => checkInductiveLawCert g.1 g.2 c
+  Valid := fun g =>
+    ∀ (m0 : Mem), memMatchesDeclInit g.1 m0 →
+      ∀ (t : Nat) (mt : Mem) (ret : BitVec 128),
+        evalDeclSteps g.1 m0 t = some (mt, ret) →
+        evalDeclLaw g.1 g.2 mt = some true
+  sound := fun g c h => inductiveLawCert_sound g.1 g.2 c h
 
 /-- Elide a statically proved `lawDecl` from `p` (ONLY when `checkInductiveLawCert p lawName cert = true`). -/
 def elideProvedLaw (p : DeclProg) (lawName : String) (cert : InductiveLawCert) : DeclProg :=

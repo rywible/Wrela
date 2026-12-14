@@ -4,7 +4,35 @@
   spec/README.md, including the E8/Hamming/Morton sources used by the
   later Contracts module.
 -/
+import WrelaCore
+
 namespace WrelaSpec
+
+export WrelaCore (
+  ofBytesList byteList byteList_ofBytesList ofBytesList_byteList byteList_length size_ofBytesList
+  encodeLE decodeLE encodeLE_length encodeLE_mem_lt decodeLE_encodeLE
+  encodeLE_decodeLE_bytes encodeLE_getD_eq
+  encodeLEBytes decodeLEBytes encodeLEBytes_length decodeLEBytes_encodeLEBytes
+  encodeLEBytes_decodeLEBytes encodeLEBytes_eq_encodeLE_map decodeLEBytes_eq_decodeLE_map
+  ArithMode
+  bv32_add_zero bv32_zero_add bv32_add_sub_cancel bv32_sub_add_cancel bv32_add_cancel_left
+  bv32_mul_add_dist bv32_add_mul_dist bv32_mul_sub_dist bv32_ring_add_left
+  bv32_add_mid bv32_add_comm_r bv32_ring_rearr bv32_sub_eq_add_neg
+  bv32_add_sub_pair bv32_sub_add_pair bv32_flux_adj
+  bv64_add_zero bv64_zero_add bv64_add_sub_cancel bv64_sub_add_cancel
+  bv64_add_mid bv64_ring_rearr bv64_mul_sub_dist
+  bv32_sshiftRight_msb bv64_sshiftRight_msb bv32_sshiftRight_nonneg bv32_sshiftRight_neg bv64_sshiftRight_nonneg
+  list_getD_eq_getElem_of_lt list_getD_set_self list_getD_set_ne list_set_set_self
+  list_set_getD_self list_getD_append_left list_getD_append_right
+  listSetAt listSetAt_length listSetAt_getD listMaxNat listMaxNat_ge
+  foldl_add_acc foldl_add_snoc foldl_add_zip_range foldl_mul_left_range
+  foldl_mul_right_range foldl_add_comm_range
+  dotBv32 vecAddBv32 vecSubBv32
+  dotBv32_set_right dotBv32_set_right_sub dotBv32_set_left dotBv32_zero_left
+  vecAddBv32_length vecSubBv32_length vecAddBv32_getD vecAddBv32_set vecSubBv32_vecAddBv32_cancel
+  nat_is_pow2_of_and_sub_one
+  Span Diag CheckM Codec CertChecker applyCertified applyCertifiedWithDiag
+)
 
 /- List of types as an explicit mutual inductive so that
     `DecidableEq` deriving works in Lean core (no Mathlib/Batteries). -/
@@ -491,70 +519,6 @@ theorem safeDiv_q15_half : safeDiv .q15 16384 16384 = 32767 := by decide
 theorem safeDiv_euclidean_example :
     safeDiv .i8 (BitVec.ofInt 128 (-3)) 2 = 254 ∧
     safeRem .i8 (BitVec.ofInt 128 (-3)) 2 = 1 := by decide
-
-/-- Little-endian byte encoding of the low `len` bytes of `v`. -/
-def encodeLE : Nat → Nat → List Nat
-  | 0, _ => []
-  | n + 1, v => (v % 256) :: encodeLE n (v / 256)
-
-def decodeLE : List Nat → Nat
-  | [] => 0
-  | b :: bs => b + 256 * decodeLE bs
-
-theorem decodeLE_encodeLE (n : Nat) (v : Nat) :
-    decodeLE (encodeLE n v) = v % 256 ^ n := by
-  induction n generalizing v with
-  | zero =>
-      show (0 : Nat) = v % 1
-      rw [Nat.mod_one]
-  | succ k ih =>
-      simp only [encodeLE, decodeLE, ih]
-      have h1 : (256 : Nat) ^ (k + 1) = 256 * 256 ^ k := by
-        rw [Nat.pow_succ]; exact Nat.mul_comm _ _
-      rw [h1]
-      -- div/mod decomposition identity with m := 256 ^ k
-      have hm : 0 < 256 ^ k := Nat.pow_pos (by decide)
-      have hv : v % 256 + 256 * (v / 256) = v := Nat.mod_add_div v 256
-      have hb : v / 256 % 256 ^ k + 256 ^ k * (v / 256 / 256 ^ k) = v / 256 :=
-        Nat.mod_add_div _ _
-      have h2 : 256 * (v / 256 % 256 ^ k) + (256 * 256 ^ k) * (v / 256 / 256 ^ k)
-          = 256 * (v / 256) := by
-        have h3 := congrArg (fun t => 256 * t) hb
-        rw [Nat.mul_add, ← Nat.mul_assoc] at h3
-        exact h3
-      have hdecomp : v = (v % 256 + 256 * (v / 256 % 256 ^ k))
-          + (256 * 256 ^ k) * (v / 256 / 256 ^ k) := by omega
-      have hlt : v % 256 + 256 * (v / 256 % 256 ^ k) < 256 * 256 ^ k := by
-        have ha : v % 256 < 256 := Nat.mod_lt _ (by decide)
-        have hr : v / 256 % 256 ^ k < 256 ^ k := Nat.mod_lt _ hm
-        omega
-      have hmod := congrArg (fun t => t % (256 * 256 ^ k)) hdecomp
-      rw [Nat.add_mul_mod_self_left, Nat.mod_eq_of_lt hlt] at hmod
-      exact hmod.symm
-
-theorem encodeLE_mem_lt (n : Nat) (v x : Nat) (h : x ∈ encodeLE n v) :
-    x < 256 := by
-  induction n generalizing v with
-  | zero => simp [encodeLE] at h
-  | succ k ih =>
-      simp only [encodeLE, List.mem_cons] at h
-      rcases h with rfl | h
-      · exact Nat.mod_lt _ (by decide)
-      · exact ih _ h
-
-theorem encodeLE_length (n v : Nat) : (encodeLE n v).length = n := by
-  induction n generalizing v with
-  | zero => rfl
-  | succ k ih => simp [encodeLE, ih]
-
-/-- Construct a ByteArray from a list of bytes. -/
-def ofBytesList (l : List UInt8) : ByteArray := ⟨l.toArray⟩
-
-/-- The byte list of a ByteArray (via its underlying Array data). -/
-def byteList (b : ByteArray) : List UInt8 := b.data.toList
-
-theorem byteList_ofBytesList (l : List UInt8) :
-    byteList (ofBytesList l) = l := rfl
 
 /-- Encode a scalar value to its canonical little-endian bytes. -/
 def encodeScalar (ty : Ty) (b : BitVec 128) : ByteArray :=

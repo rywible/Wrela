@@ -76,25 +76,7 @@ def checkRevAdProg (prog : RevAdProg) : Bool :=
   decide (prog.lossWeights.length == prog.nState) &&
   prog.lossWeights.all coeffInRange
 
-/-! ## 2. Exact `BitVec 32` Vector Algebra & Inner Product -/
-
-/-- Exact mod-`2^32` inner product of two `List (BitVec 32)` vectors. -/
-def dotBv32 : List (BitVec 32) → List (BitVec 32) → BitVec 32
-  | [], _ => 0
-  | _, [] => 0
-  | a :: as, b :: bs => a * b + dotBv32 as bs
-
-/-- Componentwise mod-`2^32` vector addition. -/
-def vecAddBv32 : List (BitVec 32) → List (BitVec 32) → List (BitVec 32)
-  | [], _ => []
-  | _, [] => []
-  | a :: as, b :: bs => (a + b) :: vecAddBv32 as bs
-
-/-- Componentwise mod-`2^32` vector subtraction. -/
-def vecSubBv32 : List (BitVec 32) → List (BitVec 32) → List (BitVec 32)
-  | [], _ => []
-  | _, [] => []
-  | a :: as, b :: bs => (a - b) :: vecSubBv32 as bs
+/-! ## 2. Exact `BitVec 32` State Serialization (Algebra imported from `WrelaCore.WordRing`) -/
 
 /-- Serialize a `List (BitVec 32)` to little-endian bytes for `fnv1a` `stateHash`. -/
 def stateBytesOfBv32 : List (BitVec 32) → List UInt8
@@ -104,214 +86,6 @@ def stateBytesOfBv32 : List (BitVec 32) → List UInt8
 /-- Exact `stateHashBytes` hash of a `List (BitVec 32)` state vector (matching `Memory.stateHash`). -/
 def stateHashOfBv32 (xs : List (BitVec 32)) : BitVec 64 :=
   stateHashBytes (ofBytesList (stateBytesOfBv32 xs))
-
-/-! ### Helper Lemmas on `List.set`, `List.getD`, `BitVec 32`, and `dotBv32` -/
-
-private theorem bv32_add_zero (a : BitVec 32) : a + 0 = a := BitVec.add_zero a
-private theorem bv32_zero_add (a : BitVec 32) : 0 + a = a := BitVec.zero_add a
-private theorem bv32_add_sub_cancel (a b : BitVec 32) : (a + b) - b = a := by bv_omega
-private theorem bv32_sub_add_cancel (a b : BitVec 32) : (a - b) + b = a := by bv_omega
-private theorem bv32_add_cancel_left (a b : BitVec 32) : a + b - a = b := by
-  rw [BitVec.add_comm a b, bv32_add_sub_cancel]
-
-private theorem bv32_mul_add_dist (c a b : BitVec 32) : c * (a + b) = c * a + c * b :=
-  BitVec.mul_add
-
-private theorem bv32_add_mul_dist (a b c : BitVec 32) : (a + b) * c = a * c + b * c :=
-  BitVec.add_mul
-
-private theorem bv32_mul_sub_dist (c a b : BitVec 32) : c * (a - b) = c * a - c * b := by
-  have h1 : c * (a - b) + c * b = c * ((a - b) + b) := (@BitVec.mul_add 32 c (a - b) b).symm
-  rw [bv32_sub_add_cancel] at h1
-  have h2 := congrArg (fun z => z - c * b) h1
-  simpa [bv32_add_sub_cancel] using h2
-
-private theorem bv32_ring_add_left (x y z : BitVec 32) : x + (y + z) = (x + y) + z :=
-  (BitVec.add_assoc x y z).symm
-
-private theorem bv32_add_mid (a b c : BitVec 32) : (a + b) + c = (a + c) + b := by
-  rw [BitVec.add_assoc, BitVec.add_comm b c, ← BitVec.add_assoc]
-
-private theorem bv32_add_comm_r (a b c : BitVec 32) : a + (b + c) = (a + c) + b := by
-  rw [BitVec.add_comm b c, ← BitVec.add_assoc]
-
-private theorem bv32_ring_rearr (a b c d : BitVec 32) :
-    (a + b) + (c + d) = (a + c) + (b + d) := by
-  rw [BitVec.add_assoc, ← BitVec.add_assoc b c d, BitVec.add_comm b c, BitVec.add_assoc c b d, ← BitVec.add_assoc]
-
-private theorem bv32_sub_eq_add_neg (a b : BitVec 32) : a - b = a + (0 - b) := by bv_omega
-
-private theorem bv32_add_sub_pair (a b _ : BitVec 32) : a + (0 - b) = a - b :=
-  (bv32_sub_eq_add_neg a b).symm
-
-private theorem bv32_sub_add_pair (a b c d : BitVec 32) : (a + b) - (c + d) = (a - c) + (b - d) := by
-  have h : (a - c) + (b - d) + (c + d) = a + b := by
-    rw [bv32_ring_rearr, bv32_sub_add_cancel, bv32_sub_add_cancel]
-  have h2 := congrArg (fun z => z - (c + d)) h
-  simpa [bv32_add_sub_cancel] using h2.symm
-
-private theorem bv32_flux_adj (a b c d : BitVec 32) : (a - b + c) + d = a + (d + (c - b)) := by
-  rw [BitVec.sub_eq_add_neg a b, BitVec.sub_eq_add_neg c b]
-  rw [BitVec.add_assoc a (-b) c, BitVec.add_comm (-b) c, BitVec.add_assoc a (c + -b) d, BitVec.add_comm (c + -b) d]
-
-private theorem list_getD_set_self {α : Type} (xs : List α) (i : Nat) (v d : α)
-    (hi : i < xs.length) : (xs.set i v).getD i d = v := by
-  induction xs generalizing i with
-  | nil => simp at hi
-  | cons x rest ih =>
-      cases i with
-      | zero => rfl
-      | succ k =>
-          simp only [List.set_cons_succ, List.getD_cons_succ]
-          exact ih k (by simp at hi; omega)
-
-private theorem list_getD_set_ne {α : Type} (xs : List α) (i j : Nat) (v d : α)
-    (hne : i ≠ j) : (xs.set i v).getD j d = xs.getD j d := by
-  induction xs generalizing i j with
-  | nil => rfl
-  | cons x rest ih =>
-      cases i with
-      | zero =>
-          cases j with
-          | zero => exact absurd rfl hne
-          | succ k => rfl
-      | succ k =>
-          cases j with
-          | zero => rfl
-          | succ m =>
-              simp only [List.set_cons_succ, List.getD_cons_succ]
-              exact ih k m (by omega)
-
-private theorem list_set_set_self {α : Type} (xs : List α) (i : Nat) (v1 v2 : α) :
-    (xs.set i v1).set i v2 = xs.set i v2 := by
-  induction xs generalizing i with
-  | nil => rfl
-  | cons x rest ih =>
-      cases i with
-      | zero => rfl
-      | succ k => simp only [List.set_cons_succ, ih]
-
-private theorem list_set_getD_self {α : Type} (xs : List α) (i : Nat) (d : α)
-    (hi : i < xs.length) : xs.set i (xs.getD i d) = xs := by
-  induction xs generalizing i with
-  | nil => simp at hi
-  | cons x rest ih =>
-      cases i with
-      | zero => rfl
-      | succ k =>
-          simp only [List.getD_cons_succ, List.set_cons_succ]
-          rw [ih k (by simp at hi; omega)]
-
-private theorem dotBv32_set_right (ys xs : List (BitVec 32)) (i : Nat) (delta : BitVec 32)
-    (hlen : ys.length = xs.length) (hi : i < xs.length) :
-    dotBv32 ys (xs.set i (xs.getD i 0 + delta)) = dotBv32 ys xs + ys.getD i 0 * delta := by
-  induction ys generalizing xs i with
-  | nil => cases xs <;> simp at hlen hi
-  | cons y yr ih =>
-      cases xs with
-      | nil => simp at hlen
-      | cons x xr =>
-          simp only [List.length_cons, Nat.add_right_cancel_iff] at hlen
-          cases i with
-          | zero =>
-              simp only [List.getD_cons_zero, List.set_cons_zero, dotBv32]
-              rw [BitVec.mul_add]
-              exact bv32_add_mid _ _ _
-          | succ k =>
-              simp only [List.getD_cons_succ, List.set_cons_succ, dotBv32]
-              rw [ih xr k hlen (by simp at hi; omega)]
-              exact bv32_ring_add_left _ _ _
-
-private theorem dotBv32_set_right_sub (ys xs : List (BitVec 32)) (i : Nat) (delta : BitVec 32)
-    (hlen : ys.length = xs.length) (hi : i < xs.length) :
-    dotBv32 ys (xs.set i (xs.getD i 0 - delta)) = dotBv32 ys xs - ys.getD i 0 * delta := by
-  rw [bv32_sub_eq_add_neg (xs.getD i 0) delta, dotBv32_set_right ys xs i (0 - delta) hlen hi]
-  rw [bv32_mul_sub_dist]
-  have hz : ys.getD i 0 * (0 : BitVec 32) = 0 := BitVec.mul_zero
-  rw [hz]; exact bv32_add_sub_pair _ _ 0
-
-private theorem dotBv32_set_left (ys xs : List (BitVec 32)) (i : Nat) (delta : BitVec 32)
-    (hlen : ys.length = xs.length) (hi : i < ys.length) :
-    dotBv32 (ys.set i (ys.getD i 0 + delta)) xs = dotBv32 ys xs + delta * xs.getD i 0 := by
-  induction ys generalizing xs i with
-  | nil => simp at hi
-  | cons y yr ih =>
-      cases xs with
-      | nil => simp at hlen
-      | cons x xr =>
-          simp only [List.length_cons, Nat.add_right_cancel_iff] at hlen
-          cases i with
-          | zero =>
-              simp only [List.getD_cons_zero, List.set_cons_zero, dotBv32]
-              rw [BitVec.add_mul]
-              exact bv32_add_mid _ _ _
-          | succ k =>
-              simp only [List.getD_cons_succ, List.set_cons_succ, dotBv32]
-              rw [ih xr k hlen (by simp at hi; omega)]
-              exact bv32_ring_add_left _ _ _
-
-private theorem vecAddBv32_length (a b : List (BitVec 32)) (h : a.length = b.length) :
-    (vecAddBv32 a b).length = a.length := by
-  induction a generalizing b with
-  | nil => cases b <;> rfl
-  | cons x xs ih =>
-      cases b with
-      | nil => simp at h
-      | cons y ys =>
-          simp only [vecAddBv32, List.length_cons]
-          exact congrArg Nat.succ (ih ys (by simp at h; omega))
-
-private theorem vecSubBv32_length (a b : List (BitVec 32)) (h : a.length = b.length) :
-    (vecSubBv32 a b).length = a.length := by
-  induction a generalizing b with
-  | nil => cases b <;> rfl
-  | cons x xs ih =>
-      cases b with
-      | nil => simp at h
-      | cons y ys =>
-          simp only [vecSubBv32, List.length_cons]
-          exact congrArg Nat.succ (ih ys (by simp at h; omega))
-
-private theorem vecAddBv32_getD (a b : List (BitVec 32)) (h : a.length = b.length) (i : Nat)
-    (hi : i < a.length) :
-    (vecAddBv32 a b).getD i 0 = a.getD i 0 + b.getD i 0 := by
-  induction a generalizing b i with
-  | nil => simp at hi
-  | cons x xs ih =>
-      cases b with
-      | nil => simp at h
-      | cons y ys =>
-          cases i with
-          | zero => rfl
-          | succ k =>
-              simp only [vecAddBv32, List.getD_cons_succ]
-              exact ih ys (by simp at h; omega) k (by simp at hi; omega)
-
-private theorem vecAddBv32_set (a b : List (BitVec 32)) (h : a.length = b.length)
-    (i : Nat) (va vb : BitVec 32) :
-    vecAddBv32 (a.set i va) (b.set i vb) = (vecAddBv32 a b).set i (va + vb) := by
-  induction a generalizing b i with
-  | nil => cases b <;> rfl
-  | cons x xs ih =>
-      cases b with
-      | nil => simp at h
-      | cons y ys =>
-          cases i with
-          | zero => rfl
-          | succ k =>
-              simp only [List.set_cons_succ, vecAddBv32]
-              rw [ih ys (by simp at h; omega) k]
-
-private theorem vecSubBv32_vecAddBv32_cancel (a b : List (BitVec 32)) (h : a.length = b.length) :
-    vecSubBv32 (vecAddBv32 a b) a = b := by
-  induction a generalizing b with
-  | nil => cases b with | nil => rfl | cons _ _ => simp at h
-  | cons x xs ih =>
-      cases b with
-      | nil => simp at h
-      | cons y ys =>
-          simp only [vecAddBv32, vecSubBv32, List.cons.injEq]
-          exact ⟨bv32_add_cancel_left x y, ih ys (by simp at h; omega)⟩
 
 /-! ## 3. Primal Forward, Exact Inverse, Forward-Mode Tangent, & $O(1)$-Memory Reverse Adjoint -/
 
@@ -633,17 +407,6 @@ private theorem evalDeclForwardAD_eq_pair (prog : RevAdProg) (T : Nat)
     (x0 dx0 θ dθ : List (BitVec 32)) :
     evalDeclForwardAD prog T x0 dx0 θ dθ =
     (evalRevRolloutFwd prog.ops θ T x0, evalRevRolloutTangent prog.ops dθ T dx0) := rfl
-
-private theorem dotBv32_zero_left (n : Nat) (v : List (BitVec 32)) :
-    dotBv32 (List.replicate n (0 : BitVec 32)) v = 0 := by
-  induction n generalizing v with
-  | zero => rfl
-  | succ k ih =>
-      cases v with
-      | nil => rfl
-      | cons b bs =>
-          simp only [List.replicate_succ, dotBv32, ih]
-          simp
 
 /-- Multi-tick joint rewind + adjoint induction theorem. -/
 private theorem evalRevRolloutBwdJoint_sound (nState nParam : Nat) (ops : List RevAdOp)
@@ -1343,50 +1106,61 @@ private theorem readCellsAtOffs_getD (mem : Mem) (seg : Segment) (offs : List Na
                   simp only [List.getD_cons_succ]
                   exact ih vs htail m (by simp at hk; omega)
 
-private theorem readCellsAtOffs_write_disj (m m2 : Mem) (offW : Nat) (v : BitVec 128)
-    (offs : List Nat) (hw : declWriteI32 m .state offW v = some m2)
+private theorem readCellsAtOffs_congr (m1 m2 : Mem) (seg : Segment) (offs : List Nat)
+    (ha : ∀ o ∈ offs, declReadI32 m2 seg o = declReadI32 m1 seg o) :
+    readCellsAtOffs m2 seg offs = readCellsAtOffs m1 seg offs := by
+  induction offs with
+  | nil => rfl
+  | cons o rest ih => simp only [readCellsAtOffs, ha o (by simp), ih (fun o' ho' => ha o' (by simp [ho']))]
+
+private theorem readCellsAtOffs_other_seg (m1 m2 : Mem) (seg : Segment) (offs : List Nat)
+    (heq : getSeg m2 seg = getSeg m1 seg) :
+    readCellsAtOffs m2 seg offs = readCellsAtOffs m1 seg offs :=
+  readCellsAtOffs_congr m1 m2 seg offs (fun _ _ => by simp only [declReadI32, heq])
+
+private theorem readCellsAtOffs_write_seg_disj (m m2 : Mem) (seg : Segment) (offW : Nat) (v : BitVec 128)
+    (offs : List Nat) (hw : declWriteI32 m seg offW v = some m2)
     (hdisj : ∀ o ∈ offs, offW + 4 ≤ o ∨ o + 4 ≤ offW) :
-    readCellsAtOffs m2 .state offs = readCellsAtOffs m .state offs := by
+    readCellsAtOffs m2 seg offs = readCellsAtOffs m seg offs := by
   induction offs with
   | nil => rfl
   | cons o rest ih =>
       simp only [readCellsAtOffs]
-      rw [declReadI32_writeI32_disj m m2 offW o v hw (hdisj o (by simp))]
+      rw [declReadI32_writeI32_seg_disj m m2 seg offW o v hw (hdisj o (by simp))]
       rw [ih (fun o' ho' => hdisj o' (by simp [ho']))]
 
-private theorem readCellsAtOffs_write_at (m m2 : Mem) (offW : Nat) (v : BitVec 128)
+private theorem readCellsAtOffs_write_seg_at (m m2 : Mem) (seg : Segment) (offW : Nat) (v : BitVec 128)
     (offs : List Nat) (xs : List (BitVec 32)) (k : Nat)
-    (hw : declWriteI32 m .state offW v = some m2)
-    (hxs : readCellsAtOffs m .state offs = some xs)
+    (hw : declWriteI32 m seg offW v = some m2)
+    (hxs : readCellsAtOffs m seg offs = some xs)
     (hk : k < offs.length)
     (hoff : offs.getD k 0 = offW)
     (hdisj : ∀ j, j < offs.length → j ≠ k →
       offW + 4 ≤ offs.getD j 0 ∨ offs.getD j 0 + 4 ≤ offW) :
-    readCellsAtOffs m2 .state offs = some (xs.set k (BitVec.ofNat 32 v.toNat)) := by
+    readCellsAtOffs m2 seg offs = some (xs.set k (BitVec.ofNat 32 v.toNat)) := by
   induction offs generalizing xs k with
   | nil => simp at hk
   | cons o rest ih =>
       simp only [readCellsAtOffs] at hxs ⊢
-      cases hr : declReadI32 m .state o with
+      cases hr : declReadI32 m seg o with
       | none => simp [hr] at hxs
       | some v0 =>
           rw [hr] at hxs
-          cases htail : readCellsAtOffs m .state rest with
+          cases htail : readCellsAtOffs m seg rest with
           | none => simp [htail] at hxs
           | some vs =>
               rw [htail] at hxs
               injection hxs with hxeq; subst hxeq
               cases k with
               | zero =>
-                  simp only [List.getD_cons_zero] at hoff
-                  subst hoff
-                  rw [declReadI32_writeI32_same m m2 o v hw]
+                  simp only [List.getD_cons_zero] at hoff; subst hoff
+                  rw [declReadI32_writeI32_seg_same m m2 seg o v hw]
                   have hrestDisj : ∀ o' ∈ rest, o + 4 ≤ o' ∨ o' + 4 ≤ o := by
                     intro o' ho'
                     rcases List.getElem_of_mem ho' with ⟨j, hj, rfl⟩
                     have hd := hdisj (j + 1) (by simp; omega) (by omega)
                     simpa [List.getD_cons_succ, List.getD_eq_getElem?_getD, List.getElem?_eq_getElem hj] using hd
-                  rw [readCellsAtOffs_write_disj m m2 o v rest hw hrestDisj, htail]
+                  rw [readCellsAtOffs_write_seg_disj m m2 seg o v rest hw hrestDisj, htail]
                   simp only [List.set_cons_zero, Option.some.injEq, List.cons.injEq, and_true]
                   apply BitVec.eq_of_toNat_eq
                   simp only [Val.maskToWidth, BitVec.toNat_ofNat]
@@ -1394,13 +1168,28 @@ private theorem readCellsAtOffs_write_at (m m2 : Mem) (offW : Nat) (v : BitVec 1
               | succ m' =>
                   have hd0 : offW + 4 ≤ o ∨ o + 4 ≤ offW := by
                     simpa [List.getD_cons_zero] using hdisj 0 (by simp) (by omega)
-                  rw [declReadI32_writeI32_disj m m2 offW o v hw hd0, hr]
+                  rw [declReadI32_writeI32_seg_disj m m2 seg offW o v hw hd0, hr]
                   have htail2 := ih vs m' htail (by simp at hk; omega)
                     (by simpa [List.getD_cons_succ] using hoff)
                     (fun j hj hne => by
                       simpa [List.getD_cons_succ] using hdisj (j + 1) (by simp; omega) (by omega))
-                  rw [htail2]
-                  rfl
+                  rw [htail2]; rfl
+
+private theorem readCellsAtOffs_write_disj (m m2 : Mem) (offW : Nat) (v : BitVec 128)
+    (offs : List Nat) (hw : declWriteI32 m .state offW v = some m2)
+    (hdisj : ∀ o ∈ offs, offW + 4 ≤ o ∨ o + 4 ≤ offW) :
+    readCellsAtOffs m2 .state offs = readCellsAtOffs m .state offs :=
+  readCellsAtOffs_write_seg_disj m m2 .state offW v offs hw hdisj
+
+private theorem readCellsAtOffs_write_at (m m2 : Mem) (offW : Nat) (v : BitVec 128)
+    (offs : List Nat) (xs : List (BitVec 32)) (k : Nat)
+    (hw : declWriteI32 m .state offW v = some m2)
+    (hxs : readCellsAtOffs m .state offs = some xs)
+    (hk : k < offs.length) (hoff : offs.getD k 0 = offW)
+    (hdisj : ∀ j, j < offs.length → j ≠ k →
+      offW + 4 ≤ offs.getD j 0 ∨ offs.getD j 0 + 4 ≤ offW) :
+    readCellsAtOffs m2 .state offs = some (xs.set k (BitVec.ofNat 32 v.toNat)) :=
+  readCellsAtOffs_write_seg_at m m2 .state offW v offs xs k hw hxs hk hoff hdisj
 
 private theorem evalRevOpsFwd_append (θ : List (BitVec 32)) (a b : List RevAdOp) (x : List (BitVec 32)) :
     evalRevOpsFwd θ (a ++ b) x = evalRevOpsFwd θ b (evalRevOpsFwd θ a x) := by
@@ -1548,14 +1337,6 @@ private theorem adSlotOffsOk_bounds (sm : DeclSlotMap) (info : AdSlotInfo) (stat
     have hbeq : (i == j) = false := by cases hb : (i == j) <;> simp_all
     simp only [hbeq, Bool.false_eq_true, ↓reduceIte, decide_eq_true_eq] at h2
     exact h2
-
-private theorem list_getD_append_left {α : Type} (a b : List α) (i : Nat) (d : α) (hi : i < a.length) :
-    (a ++ b).getD i d = a.getD i d := by
-  rw [List.getD_eq_getElem?_getD, List.getD_eq_getElem?_getD, List.getElem?_append_left hi]
-
-private theorem list_getD_append_right {α : Type} (a b : List α) (i : Nat) (d : α) (hi : a.length ≤ i) :
-    (a ++ b).getD i d = b.getD (i - a.length) d := by
-  rw [List.getD_eq_getElem?_getD, List.getD_eq_getElem?_getD, List.getElem?_append_right hi]
 
 private theorem bv32_ofNat_mask32 (v : BitVec 128) :
     BitVec.ofNat 32 (Val.maskToWidth 32 v).toNat = BitVec.ofNat 32 v.toNat := by
@@ -2934,158 +2715,10 @@ private theorem ad_storeBytes_eq_declWriteI32 (L : MemoryLayout) (mem : Mem) (hw
   · have hoff' : ¬(off + 4 ≤ (byteList (getSeg mem seg)).length) := fun h => hoff (hlen ▸ h)
     simp [hoff, hoff']
 
-private theorem ad_declWriteI32_preserves_WF (L : MemoryLayout) (mem m2 : Mem) (seg : Segment)
-    (off : Nat) (v : BitVec 128) (hwf : mem.WFLayout L)
-    (hwr : declWriteI32 mem seg off v = some m2) : m2.WFLayout L := by
-  unfold declWriteI32 at hwr
-  by_cases hoff : off + 4 ≤ (byteList (getSeg mem seg)).length
-  · simp only [hoff, ↓reduceIte, Option.some.injEq] at hwr; subst hwr
-    intro s
-    by_cases hs : s = seg
-    · subst hs
-      have hlen : (byteList (getSeg mem s)).length = segSizeOf L s := hwf s
-      have henc := encodeScalar_i32_len v
-      cases s <;> simp [getSeg, setSeg, byteList_ofBytesList, List.length_append, List.length_take,
-        List.length_drop, henc] at hoff hlen ⊢ <;> omega
-    · have hsWF := hwf s
-      cases s <;> cases seg <;> first | exact absurd rfl hs | simpa [getSeg, setSeg] using hsWF
-  · simp [hoff] at hwr
-
-private theorem ad_declWriteI32_other_seg (m m2 : Mem) (seg1 seg2 : Segment) (off : Nat) (v : BitVec 128)
-    (hne : seg1 ≠ seg2) (hw : declWriteI32 m seg1 off v = some m2) :
-    getSeg m2 seg2 = getSeg m seg2 := by
-  unfold declWriteI32 at hw
-  dsimp only at hw
-  split at hw
-  · injection hw with hm; subst hm
-    cases seg1 <;> cases seg2 <;> first | exact absurd rfl hne | rfl
-  · simp at hw
-
-private theorem ad_declReadI32_writeI32_seg_same (m m2 : Mem) (seg : Segment) (off : Nat) (v : BitVec 128)
-    (hw : declWriteI32 m seg off v = some m2) :
-    declReadI32 m2 seg off = some (Val.maskToWidth 32 v) := by
-  have hgetSet : ∀ (bs : ByteArray), getSeg (setSeg m seg bs) seg = bs := by
-    intro bs; cases seg <;> rfl
-  unfold declWriteI32 at hw
-  dsimp only at hw
-  split at hw
-  · rename_i hle
-    injection hw with hm; subst hm
-    unfold declReadI32
-    dsimp only
-    rw [hgetSet, byteList_ofBytesList]
-    have henc := encodeScalar_i32_len v
-    have hr2 : off + 4 ≤ ((byteList (getSeg m seg)).take off ++ byteList (encodeScalar .i32 v) ++
-        (byteList (getSeg m seg)).drop (off + 4)).length := by
-      simp only [List.length_append, List.length_take, List.length_drop, henc]; omega
-    simp only [hr2, ↓reduceIte, Option.some.injEq]
-    rw [list_drop_take_write_same (byteList (getSeg m seg)) (byteList (encodeScalar .i32 v)) off henc hle,
-        ofBytesList_byteList]
-    have hdec : decodeScalar .i32 (encodeScalar .i32 v) = Val.maskToWidth 32 v := by
-      let m0 : Mem := ⟨ofBytesList [0, 0, 0, 0], ByteArray.empty, ByteArray.empty, ByteArray.empty, ByteArray.empty, ByteArray.empty⟩
-      have hm0Len : 0 + 4 ≤ (byteList (getSeg m0 .state)).length := by decide
-      obtain ⟨m0', hm0'⟩ := declWriteI32_exists m0 .state 0 v hm0Len
-      have hsame := declReadI32_writeI32_same m0 m0' 0 v hm0'
-      unfold declWriteI32 at hm0'; dsimp only at hm0'; simp only [hm0Len, ↓reduceIte, Option.some.injEq] at hm0'
-      subst hm0'
-      unfold declReadI32 at hsame
-      dsimp only [setSeg, getSeg, m0] at hsame
-      rw [byteList_ofBytesList] at hsame
-      have hl4 : 0 + 4 ≤ ((byteList (ofBytesList [0, 0, 0, 0])).take 0 ++ byteList (encodeScalar .i32 v) ++
-          (byteList (ofBytesList [0, 0, 0, 0])).drop (0 + 4)).length := by
-        simp only [List.length_append, List.length_take, List.length_drop, henc]; omega
-      simp only [hl4, ↓reduceIte, Option.some.injEq] at hsame
-      rw [list_drop_take_write_same (byteList (ofBytesList [0, 0, 0, 0])) (byteList (encodeScalar .i32 v)) 0 henc (by decide),
-          ofBytesList_byteList] at hsame
-      exact hsame
-    exact hdec
-  · simp at hw
-
-private theorem ad_declReadI32_writeI32_seg_disj (m m2 : Mem) (seg : Segment) (offW offR : Nat) (v : BitVec 128)
-    (hw : declWriteI32 m seg offW v = some m2)
-    (hdisj : offW + 4 ≤ offR ∨ offR + 4 ≤ offW) :
-    declReadI32 m2 seg offR = declReadI32 m seg offR := by
-  have hgetSet : ∀ (bs : ByteArray), getSeg (setSeg m seg bs) seg = bs := by
-    intro bs; cases seg <;> rfl
-  unfold declWriteI32 at hw
-  dsimp only at hw
-  split at hw
-  · rename_i hle
-    injection hw with hm; subst hm
-    unfold declReadI32
-    dsimp only
-    rw [hgetSet, byteList_ofBytesList]
-    have henc := encodeScalar_i32_len v
-    have hlenEq : ((byteList (getSeg m seg)).take offW ++ byteList (encodeScalar .i32 v) ++
-        (byteList (getSeg m seg)).drop (offW + 4)).length = (byteList (getSeg m seg)).length := by
-      simp only [List.length_append, List.length_take, List.length_drop, henc]; omega
-    rw [list_drop_take_write_disj (byteList (getSeg m seg)) (byteList (encodeScalar .i32 v)) offW offR henc hle hdisj,
-        hlenEq]
-  · simp at hw
-
-private theorem readCellsAtOffs_other_seg (m1 m2 : Mem) (seg : Segment) (offs : List Nat)
-    (heq : getSeg m2 seg = getSeg m1 seg) :
-    readCellsAtOffs m2 seg offs = readCellsAtOffs m1 seg offs := by
-  induction offs with
-  | nil => rfl
-  | cons o rest ih => simp only [readCellsAtOffs, declReadI32, heq, ih]
-
-private theorem readCellsAtOffs_write_seg_disj (m m2 : Mem) (seg : Segment) (offW : Nat) (v : BitVec 128)
-    (offs : List Nat) (hw : declWriteI32 m seg offW v = some m2)
-    (hdisj : ∀ o ∈ offs, offW + 4 ≤ o ∨ o + 4 ≤ offW) :
-    readCellsAtOffs m2 seg offs = readCellsAtOffs m seg offs := by
-  induction offs with
-  | nil => rfl
-  | cons o rest ih =>
-      simp only [readCellsAtOffs]
-      rw [ad_declReadI32_writeI32_seg_disj m m2 seg offW o v hw (hdisj o (by simp))]
-      rw [ih (fun o' ho' => hdisj o' (by simp [ho']))]
-
-private theorem readCellsAtOffs_write_seg_at (m m2 : Mem) (seg : Segment) (offW : Nat) (v : BitVec 128)
-    (offs : List Nat) (xs : List (BitVec 32)) (k : Nat)
-    (hw : declWriteI32 m seg offW v = some m2)
-    (hxs : readCellsAtOffs m seg offs = some xs)
-    (hk : k < offs.length)
-    (hoff : offs.getD k 0 = offW)
-    (hdisj : ∀ j, j < offs.length → j ≠ k →
-      offW + 4 ≤ offs.getD j 0 ∨ offs.getD j 0 + 4 ≤ offW) :
-    readCellsAtOffs m2 seg offs = some (xs.set k (BitVec.ofNat 32 v.toNat)) := by
-  induction offs generalizing xs k with
-  | nil => simp at hk
-  | cons o rest ih =>
-      simp only [readCellsAtOffs] at hxs ⊢
-      cases hr : declReadI32 m seg o with
-      | none => simp [hr] at hxs
-      | some v0 =>
-          rw [hr] at hxs
-          cases htail : readCellsAtOffs m seg rest with
-          | none => simp [htail] at hxs
-          | some vs =>
-              rw [htail] at hxs
-              injection hxs with hxeq; subst hxeq
-              cases k with
-              | zero =>
-                  simp only [List.getD_cons_zero] at hoff; subst hoff
-                  rw [ad_declReadI32_writeI32_seg_same m m2 seg o v hw]
-                  have hrestDisj : ∀ o' ∈ rest, o + 4 ≤ o' ∨ o' + 4 ≤ o := by
-                    intro o' ho'
-                    rcases List.getElem_of_mem ho' with ⟨j, hj, rfl⟩
-                    have hd := hdisj (j + 1) (by simp; omega) (by omega)
-                    simpa [List.getD_cons_succ, List.getD_eq_getElem?_getD, List.getElem?_eq_getElem hj] using hd
-                  rw [readCellsAtOffs_write_seg_disj m m2 seg o v rest hw hrestDisj, htail]
-                  simp only [List.set_cons_zero, Option.some.injEq, List.cons.injEq, and_true]
-                  apply BitVec.eq_of_toNat_eq
-                  simp only [Val.maskToWidth, BitVec.toNat_ofNat]
-                  rw [Nat.mod_eq_of_lt (by omega : v.toNat % 2 ^ 32 < 2 ^ 128), Nat.mod_mod]
-              | succ m' =>
-                  have hd0 : offW + 4 ≤ o ∨ o + 4 ≤ offW := by
-                    simpa [List.getD_cons_zero] using hdisj 0 (by simp) (by omega)
-                  rw [ad_declReadI32_writeI32_seg_disj m m2 seg offW o v hw hd0, hr]
-                  have htail2 := ih vs m' htail (by simp at hk; omega)
-                    (by simpa [List.getD_cons_succ] using hoff)
-                    (fun j hj hne => by
-                      simpa [List.getD_cons_succ] using hdisj (j + 1) (by simp; omega) (by omega))
-                  rw [htail2]; rfl
+private abbrev ad_declWriteI32_preserves_WF := declWriteI32_preserves_WFLayout
+private abbrev ad_declWriteI32_other_seg := declWriteI32_other_seg
+private abbrev ad_declReadI32_writeI32_seg_same := declReadI32_writeI32_seg_same
+private abbrev ad_declReadI32_writeI32_seg_disj := declReadI32_writeI32_seg_disj
 
 private theorem readCellsAtOffs_exists (mem : Mem) (seg : Segment) (offs : List Nat)
     (h : ∀ o ∈ offs, o + 4 ≤ (byteList (getSeg mem seg)).length) :
@@ -3356,6 +2989,51 @@ private theorem ad_evalExpr_wrapMulConst32 (L : MemoryLayout) (env : Env) (mem :
               omega
             rw [hprodEq, hcNeg, BitVec.neg_mul]; bv_omega
 
+private theorem ad_evalStmt_storeLinear (cp : CoreProg) (L : MemoryLayout)
+    (env : Env) (mem : Mem) (hwf : mem.WFLayout L)
+    (seg : Segment) (hseg : seg = .state ∨ seg = .scratch ∨ seg = .output ∨ seg = .evalSeg)
+    (base n k : Nat) (xs : List (BitVec 32)) (valE : CoreExpr) (val : BitVec 128) (cval : CovMask)
+    (hk : k < n) (hsz : base + 4 * n ≤ segSizeOf L seg) (hu32 : segSizeOf L seg < 4294967296)
+    (hval : evalExpr .step (stepSlicesOf L) env mem valE = some (.scalar val, cval))
+    (hxs : readCellsAtOffs mem seg (adLinearOffs base n) = some xs) :
+    ∃ cov m',
+      evalStmt cp 1 .step (stepSlicesOf L) env mem
+        (.store { seg := seg, off := 0, len := segSizeOf L seg, isMut := true }
+          (.lit .i32 (BitVec.ofNat 128 (base + 4 * k))) .i32 valE) =
+        some (env, m', cov, .normal) ∧
+      m'.WFLayout L ∧
+      (∀ s, s ≠ seg → getSeg m' s = getSeg mem s) ∧
+      (∀ offR, (base + 4 * k) + 4 ≤ offR ∨ offR + 4 ≤ base + 4 * k →
+        declReadI32 m' seg offR = declReadI32 mem seg offR) ∧
+      readCellsAtOffs m' seg (adLinearOffs base n) = some (xs.set k (BitVec.ofNat 32 val.toNat)) := by
+  have hsegLen : (byteList (getSeg mem seg)).length = segSizeOf L seg := hwf seg
+  obtain ⟨m', hm'⟩ := declWriteI32_exists mem seg (base + 4 * k) val (by omega)
+  obtain ⟨cov, hst⟩ := ad_evalStmt_storeI32_const cp L env mem m' hwf seg hseg
+    (base + 4 * k) valE val cval (by omega) hval hm'
+  have hxs' := readCellsAtOffs_write_seg_at mem m' seg (base + 4 * k) val
+    (adLinearOffs base n) xs k hm' hxs (by rw [adLinearOffs_length]; exact hk)
+    (adLinearOffs_getD base n k hk)
+    (fun j hj hne => by
+      rw [adLinearOffs_length] at hj
+      have hd := adLinearOffs_disj base n k j hk hj (Ne.symm hne)
+      rwa [adLinearOffs_getD base n k hk] at hd)
+  exact ⟨cov, m', hst, declWriteI32_preserves_WFLayout L mem m' seg _ _ hwf hm',
+    fun s hs => declWriteI32_other_seg mem m' seg s _ _ (Ne.symm hs) hm',
+    fun offR hd => declReadI32_writeI32_seg_disj mem m' seg (base + 4 * k) offR val hm' hd,
+    hxs'⟩
+
+private theorem bv32_ofInt_mask32 (k : Int) :
+    BitVec.ofNat 32 (Val.maskToWidth 32 (Val.maskToWidth 32 (BitVec.ofInt 128 k))).toNat =
+    BitVec.ofInt 32 k := by
+  apply BitVec.eq_of_toNat_eq
+  simp only [Val.maskToWidth, BitVec.toNat_ofNat, BitVec.toNat_ofInt]
+  have hlt1 : (k % ((2 ^ 128 : Nat) : Int)).toNat % 2 ^ 32 < 2 ^ 32 := Nat.mod_lt _ (by decide)
+  rw [Nat.mod_eq_of_lt (by omega : (k % ((2 ^ 128 : Nat) : Int)).toNat % 2 ^ 32 < 2 ^ 128),
+      Nat.mod_mod,
+      Nat.mod_eq_of_lt (by omega : (k % ((2 ^ 128 : Nat) : Int)).toNat % 2 ^ 32 < 2 ^ 128),
+      Nat.mod_mod]
+  omega
+
 private theorem ad_evalStmt_lowerRevOpFwd (cp : CoreProg) (L : MemoryLayout) (prog : RevAdProg)
     (hfit : adjointLayoutFits L prog = true) (op : RevAdOp)
     (hop : checkRevAdOp prog.nState prog.nParam op = true)
@@ -3373,13 +3051,9 @@ private theorem ad_evalStmt_lowerRevOpFwd (cp : CoreProg) (L : MemoryLayout) (pr
   have hstSz : 4 + 4 * prog.nState ≤ L.stateBytes := hfit.1.1.1.2
   have hinSz : 8 + 4 * prog.nParam + 4 * prog.nState ≤ L.inputBytes := hfit.1.1.2
   have hLval : L.valid = true := hfit.1.1.1.1
-  have hStU32 : L.stateBytes < 4294967296 := by
+  have hU32 : L.stateBytes < 4294967296 ∧ L.inputBytes < 4294967296 := by
     unfold MemoryLayout.valid MemoryLayout.totalBytes at hLval
     simp only [Bool.and_eq_true, decide_eq_true_eq] at hLval; omega
-  have hInU32 : L.inputBytes < 4294967296 := by
-    unfold MemoryLayout.valid MemoryLayout.totalBytes at hLval
-    simp only [Bool.and_eq_true, decide_eq_true_eq] at hLval; omega
-  have hstWF : (byteList (getSeg mem .state)).length = L.stateBytes := hwf .state
   cases op with
   | addShear dst src c =>
       simp only [checkRevAdOp, Bool.and_eq_true, decide_eq_true_eq] at hop
@@ -3392,28 +3066,12 @@ private theorem ad_evalStmt_lowerRevOpFwd (cp : CoreProg) (L : MemoryLayout) (pr
       have hvsLt := declReadI32_toNat_lt mem .state _ vs hvsR
       have hloadD := ad_evalExpr_loadI32_const L env mem hwf .state (4 + 4 * dst) vd (by omega) hvdR
       have hloadS := ad_evalExpr_loadI32_const L env mem hwf .state (4 + 4 * src) vs (by omega) hvsR
-      obtain ⟨term, cterm, htermE, htermLt, htermEq⟩ :=
-        ad_evalExpr_wrapMulConst32 L env mem c hc _ vs 0 hvsLt hloadS
+      obtain ⟨term, cterm, htermE, htermLt, htermEq⟩ := ad_evalExpr_wrapMulConst32 L env mem c hc _ vs 0 hvsLt hloadS
       obtain ⟨cadd, haddE⟩ := ad_evalExpr_wrapAdd32 L env mem _ _ vd term 0 cterm hloadD htermE
-      obtain ⟨m', hm'⟩ := declWriteI32_exists mem .state (4 + 4 * dst) (declWrapAdd32 vd term) (by omega)
-      obtain ⟨cov, hst⟩ := ad_evalStmt_storeI32_const cp L env mem m' hwf .state (Or.inl rfl)
-        (4 + 4 * dst) _ (declWrapAdd32 vd term) cadd (by omega) haddE hm'
-      have hxs' := readCellsAtOffs_write_seg_at mem m' .state (4 + 4 * dst) (declWrapAdd32 vd term)
-        (adLinearOffs 4 prog.nState) x dst hm' hx (by rw [adLinearOffs_length]; exact hdst)
-        (adLinearOffs_getD 4 prog.nState dst hdst)
-        (fun j hj hne => by
-          rw [adLinearOffs_length] at hj
-          have hd := adLinearOffs_disj 4 prog.nState dst j hdst hj (Ne.symm hne)
-          rwa [adLinearOffs_getD 4 prog.nState dst hdst] at hd)
-      have hvalEq : BitVec.ofNat 32 (declWrapAdd32 vd term).toNat =
-          x.getD dst 0 + BitVec.ofInt 32 c * x.getD src 0 := by
-        rw [bv32_ofNat_declWrapAdd32 vd term hvdLt htermLt, ← hvdEq, htermEq, ← hvsEq]
-      rw [hvalEq] at hxs'
-      exact ⟨1, cov, env, m', hst, ad_declWriteI32_preserves_WF L mem m' .state _ _ hwf hm',
-        fun _ _ => rfl,
-        ad_declWriteI32_other_seg mem m' .state .input _ _ (by decide) hm',
-        ad_declWriteI32_other_seg mem m' .state .scratch _ _ (by decide) hm',
-        ad_declWriteI32_other_seg mem m' .state .output _ _ (by decide) hm', hxs'⟩
+      obtain ⟨cov, m', hst, hwf', hoth, _, hxs'⟩ :=
+        ad_evalStmt_storeLinear cp L env mem hwf .state (Or.inl rfl) 4 prog.nState dst x _ _ cadd hdst hstSz hU32.1 haddE hx
+      rw [bv32_ofNat_declWrapAdd32 vd term hvdLt htermLt, ← hvdEq, htermEq, ← hvsEq] at hxs'
+      exact ⟨1, cov, env, m', hst, hwf', fun _ _ => rfl, hoth .input (by decide), hoth .scratch (by decide), hoth .output (by decide), hxs'⟩
   | addParam dst pIdx c =>
       simp only [checkRevAdOp, Bool.and_eq_true, decide_eq_true_eq] at hop
       obtain ⟨⟨hdst, hp⟩, hc⟩ := hop
@@ -3425,31 +3083,15 @@ private theorem ad_evalStmt_lowerRevOpFwd (cp : CoreProg) (L : MemoryLayout) (pr
       have hvpLt := declReadI32_toNat_lt mem .input _ vp hvpR
       have hloadD := ad_evalExpr_loadI32_const L env mem hwf .state (4 + 4 * dst) vd (by omega) hvdR
       have hloadP := ad_evalExpr_loadI32_const L env mem hwf .input (8 + 4 * pIdx) vp (by omega) hvpR
-      obtain ⟨term, cterm, htermE, htermLt, htermEq⟩ :=
-        ad_evalExpr_wrapMulConst32 L env mem c hc _ vp 0 hvpLt hloadP
+      obtain ⟨term, cterm, htermE, htermLt, htermEq⟩ := ad_evalExpr_wrapMulConst32 L env mem c hc _ vp 0 hvpLt hloadP
       obtain ⟨cadd, haddE⟩ := ad_evalExpr_wrapAdd32 L env mem _ _ vd term 0 cterm hloadD htermE
-      obtain ⟨m', hm'⟩ := declWriteI32_exists mem .state (4 + 4 * dst) (declWrapAdd32 vd term) (by omega)
-      obtain ⟨cov, hst⟩ := ad_evalStmt_storeI32_const cp L env mem m' hwf .state (Or.inl rfl)
-        (4 + 4 * dst) _ (declWrapAdd32 vd term) cadd (by omega) haddE hm'
-      have hxs' := readCellsAtOffs_write_seg_at mem m' .state (4 + 4 * dst) (declWrapAdd32 vd term)
-        (adLinearOffs 4 prog.nState) x dst hm' hx (by rw [adLinearOffs_length]; exact hdst)
-        (adLinearOffs_getD 4 prog.nState dst hdst)
-        (fun j hj hne => by
-          rw [adLinearOffs_length] at hj
-          have hd := adLinearOffs_disj 4 prog.nState dst j hdst hj (Ne.symm hne)
-          rwa [adLinearOffs_getD 4 prog.nState dst hdst] at hd)
-      have hvalEq : BitVec.ofNat 32 (declWrapAdd32 vd term).toNat =
-          x.getD dst 0 + BitVec.ofInt 32 c * θ.getD pIdx 0 := by
-        rw [bv32_ofNat_declWrapAdd32 vd term hvdLt htermLt, ← hvdEq, htermEq, ← hvpEq]
-      rw [hvalEq] at hxs'
-      exact ⟨1, cov, env, m', hst, ad_declWriteI32_preserves_WF L mem m' .state _ _ hwf hm',
-        fun _ _ => rfl,
-        ad_declWriteI32_other_seg mem m' .state .input _ _ (by decide) hm',
-        ad_declWriteI32_other_seg mem m' .state .scratch _ _ (by decide) hm',
-        ad_declWriteI32_other_seg mem m' .state .output _ _ (by decide) hm', hxs'⟩
+      obtain ⟨cov, m', hst, hwf', hoth, _, hxs'⟩ :=
+        ad_evalStmt_storeLinear cp L env mem hwf .state (Or.inl rfl) 4 prog.nState dst x _ _ cadd hdst hstSz hU32.1 haddE hx
+      rw [bv32_ofNat_declWrapAdd32 vd term hvdLt htermLt, ← hvdEq, htermEq, ← hvpEq] at hxs'
+      exact ⟨1, cov, env, m', hst, hwf', fun _ _ => rfl, hoth .input (by decide), hoth .scratch (by decide), hoth .output (by decide), hxs'⟩
   | addConst dst k =>
       simp only [checkRevAdOp, Bool.and_eq_true, decide_eq_true_eq] at hop
-      obtain ⟨hdst, hk⟩ := hop
+      obtain ⟨hdst, _⟩ := hop
       obtain ⟨vd, hvdR, hvdEq⟩ := readCellsAtOffs_getD mem .state _ x hx dst (by rw [adLinearOffs_length]; exact hdst)
       rw [adLinearOffs_getD 4 prog.nState dst hdst] at hvdR
       have hvdLt := declReadI32_toNat_lt mem .state _ vd hvdR
@@ -3462,33 +3104,10 @@ private theorem ad_evalStmt_lowerRevOpFwd (cp : CoreProg) (L : MemoryLayout) (pr
         have h1 : kBv.toNat % 2 ^ 32 < 2 ^ 32 := Nat.mod_lt _ (by decide)
         rw [Nat.mod_eq_of_lt (by omega : kBv.toNat % 2 ^ 32 < 2 ^ 128)]; omega
       obtain ⟨cadd, haddE⟩ := ad_evalExpr_wrapAdd32 L env mem _ _ vd (Val.maskToWidth 32 kBv) 0 0 hloadD hkLit
-      obtain ⟨m', hm'⟩ := declWriteI32_exists mem .state (4 + 4 * dst) (declWrapAdd32 vd (Val.maskToWidth 32 kBv)) (by omega)
-      obtain ⟨cov, hst⟩ := ad_evalStmt_storeI32_const cp L env mem m' hwf .state (Or.inl rfl)
-        (4 + 4 * dst) _ (declWrapAdd32 vd (Val.maskToWidth 32 kBv)) cadd (by omega) haddE hm'
-      have hxs' := readCellsAtOffs_write_seg_at mem m' .state (4 + 4 * dst) (declWrapAdd32 vd (Val.maskToWidth 32 kBv))
-        (adLinearOffs 4 prog.nState) x dst hm' hx (by rw [adLinearOffs_length]; exact hdst)
-        (adLinearOffs_getD 4 prog.nState dst hdst)
-        (fun j hj hne => by
-          rw [adLinearOffs_length] at hj
-          have hd := adLinearOffs_disj 4 prog.nState dst j hdst hj (Ne.symm hne)
-          rwa [adLinearOffs_getD 4 prog.nState dst hdst] at hd)
-      have hkEq : BitVec.ofNat 32 (Val.maskToWidth 32 kBv).toNat = BitVec.ofInt 32 k := by
-        apply BitVec.eq_of_toNat_eq
-        simp only [kBv, Val.maskToWidth, BitVec.toNat_ofNat, BitVec.toNat_ofInt]
-        have hlt1 : (k % ((2 ^ 128 : Nat) : Int)).toNat % 2 ^ 32 < 2 ^ 32 := Nat.mod_lt _ (by decide)
-        rw [Nat.mod_eq_of_lt (by omega : (k % ((2 ^ 128 : Nat) : Int)).toNat % 2 ^ 32 < 2 ^ 128),
-            Nat.mod_mod, Nat.mod_eq_of_lt (by omega : (k % ((2 ^ 128 : Nat) : Int)).toNat % 2 ^ 32 < 2 ^ 128),
-            Nat.mod_mod]
-        omega
-      have hvalEq : BitVec.ofNat 32 (declWrapAdd32 vd (Val.maskToWidth 32 kBv)).toNat =
-          x.getD dst 0 + BitVec.ofInt 32 k := by
-        rw [bv32_ofNat_declWrapAdd32 vd _ hvdLt hkLt, ← hvdEq, hkEq]
-      rw [hvalEq] at hxs'
-      exact ⟨1, cov, env, m', hst, ad_declWriteI32_preserves_WF L mem m' .state _ _ hwf hm',
-        fun _ _ => rfl,
-        ad_declWriteI32_other_seg mem m' .state .input _ _ (by decide) hm',
-        ad_declWriteI32_other_seg mem m' .state .scratch _ _ (by decide) hm',
-        ad_declWriteI32_other_seg mem m' .state .output _ _ (by decide) hm', hxs'⟩
+      obtain ⟨cov, m', hst, hwf', hoth, _, hxs'⟩ :=
+        ad_evalStmt_storeLinear cp L env mem hwf .state (Or.inl rfl) 4 prog.nState dst x _ _ cadd hdst hstSz hU32.1 haddE hx
+      rw [bv32_ofNat_declWrapAdd32 vd _ hvdLt hkLt, ← hvdEq, bv32_ofInt_mask32 k] at hxs'
+      exact ⟨1, cov, env, m', hst, hwf', fun _ _ => rfl, hoth .input (by decide), hoth .scratch (by decide), hoth .output (by decide), hxs'⟩
   | fluxParam u v pIdx c =>
       simp only [checkRevAdOp, Bool.and_eq_true, decide_eq_true_eq] at hop
       obtain ⟨⟨hu, hv, hp⟩, hc⟩ := hop
@@ -3500,61 +3119,34 @@ private theorem ad_evalStmt_lowerRevOpFwd (cp : CoreProg) (L : MemoryLayout) (pr
       let env1 := envSet env "__ad_q" (.scalar qv)
       have hAssign : evalStmt cp 1 .step (stepSlicesOf L) env mem
           (.assign "__ad_q" (wrapMulConst32Expr c (.loadE .input (.lit .i32 (BitVec.ofNat 128 (8 + 4 * pIdx))) .i32))) =
-          some (env1, mem, cqv, .normal) := by
-        simp only [evalStmt, hqE, env1]
-      have hvarQ : evalExpr .step (stepSlicesOf L) env1 mem (.var "__ad_q") = some (.scalar qv, 0) := by
-        simp [evalExpr, env1, envLookup, envSet]
+          some (env1, mem, cqv, .normal) := by simp only [evalStmt, hqE, env1]
+      have hvarQ : ∀ m0, evalExpr .step (stepSlicesOf L) env1 m0 (.var "__ad_q") = some (.scalar qv, 0) :=
+        fun _ => by simp [evalExpr, env1, envLookup, envSet]
       obtain ⟨vu, hvuR, hvuEq⟩ := readCellsAtOffs_getD mem .state _ x hx u (by rw [adLinearOffs_length]; exact hu)
       rw [adLinearOffs_getD 4 prog.nState u hu] at hvuR
       have hvuLt := declReadI32_toNat_lt mem .state _ vu hvuR
-      have hloadU := ad_evalExpr_loadI32_const L env1 mem hwf .state (4 + 4 * u) vu (by omega) hvuR
-      obtain ⟨csub, hsubE⟩ := ad_evalExpr_wrapSub32 L env1 mem _ _ vu qv 0 0 hloadU hvarQ
-      obtain ⟨m1, hm1⟩ := declWriteI32_exists mem .state (4 + 4 * u) (declWrapSub32 vu qv) (by omega)
-      obtain ⟨cov1, hst1⟩ := ad_evalStmt_storeI32_const cp L env1 mem m1 hwf .state (Or.inl rfl)
-        (4 + 4 * u) _ (declWrapSub32 vu qv) csub (by omega) hsubE hm1
-      have hwf1 := ad_declWriteI32_preserves_WF L mem m1 .state _ _ hwf hm1
-      have hxs1 := readCellsAtOffs_write_seg_at mem m1 .state (4 + 4 * u) (declWrapSub32 vu qv)
-        (adLinearOffs 4 prog.nState) x u hm1 hx (by rw [adLinearOffs_length]; exact hu)
-        (adLinearOffs_getD 4 prog.nState u hu)
-        (fun j hj hne => by
-          rw [adLinearOffs_length] at hj
-          have hd := adLinearOffs_disj 4 prog.nState u j hu hj (Ne.symm hne)
-          rwa [adLinearOffs_getD 4 prog.nState u hu] at hd)
+      obtain ⟨csub, hsubE⟩ := ad_evalExpr_wrapSub32 L env1 mem _ _ vu qv 0 0
+        (ad_evalExpr_loadI32_const L env1 mem hwf .state (4 + 4 * u) vu (by omega) hvuR) (hvarQ mem)
+      obtain ⟨cov1, m1, hst1, hwf1, hoth1, _, hxs1⟩ :=
+        ad_evalStmt_storeLinear cp L env1 mem hwf .state (Or.inl rfl) 4 prog.nState u x _ _ csub hu hstSz hU32.1 hsubE hx
       let x1 := x.set u (x.getD u 0 - BitVec.ofInt 32 c * θ.getD pIdx 0)
-      have hx1Eq : x.set u (BitVec.ofNat 32 (declWrapSub32 vu qv).toNat) = x1 := by
-        simp only [x1, bv32_ofNat_declWrapSub32 vu qv hvuLt hqLt, ← hvuEq, hqEq, ← hvpEq]
-      rw [hx1Eq] at hxs1
+      rw [show x.set u (BitVec.ofNat 32 (declWrapSub32 vu qv).toNat) = x1 by
+        simp only [x1, bv32_ofNat_declWrapSub32 vu qv hvuLt hqLt, ← hvuEq, hqEq, ← hvpEq]] at hxs1
       obtain ⟨vv, hvvR, hvvEq⟩ := readCellsAtOffs_getD m1 .state _ x1 hxs1 v (by rw [adLinearOffs_length]; exact hv)
       rw [adLinearOffs_getD 4 prog.nState v hv] at hvvR
       have hvvLt := declReadI32_toNat_lt m1 .state _ vv hvvR
-      have hloadV := ad_evalExpr_loadI32_const L env1 m1 hwf1 .state (4 + 4 * v) vv (by omega) hvvR
-      have hvarQ1 : evalExpr .step (stepSlicesOf L) env1 m1 (.var "__ad_q") = some (.scalar qv, 0) := by
-        simp [evalExpr, env1, envLookup, envSet]
-      obtain ⟨cadd, haddE⟩ := ad_evalExpr_wrapAdd32 L env1 m1 _ _ vv qv 0 0 hloadV hvarQ1
-      have hstWF1 : (byteList (getSeg m1 .state)).length = L.stateBytes := hwf1 .state
-      obtain ⟨m2, hm2⟩ := declWriteI32_exists m1 .state (4 + 4 * v) (declWrapAdd32 vv qv) (by omega)
-      obtain ⟨cov2, hst2⟩ := ad_evalStmt_storeI32_const cp L env1 m1 m2 hwf1 .state (Or.inl rfl)
-        (4 + 4 * v) _ (declWrapAdd32 vv qv) cadd (by omega) haddE hm2
-      have hxs2 := readCellsAtOffs_write_seg_at m1 m2 .state (4 + 4 * v) (declWrapAdd32 vv qv)
-        (adLinearOffs 4 prog.nState) x1 v hm2 hxs1 (by rw [adLinearOffs_length]; exact hv)
-        (adLinearOffs_getD 4 prog.nState v hv)
-        (fun j hj hne => by
-          rw [adLinearOffs_length] at hj
-          have hd := adLinearOffs_disj 4 prog.nState v j hv hj (Ne.symm hne)
-          rwa [adLinearOffs_getD 4 prog.nState v hv] at hd)
-      have hx2Eq : x1.set v (BitVec.ofNat 32 (declWrapAdd32 vv qv).toNat) = evalRevOpFwd θ x (.fluxParam u v pIdx c) := by
-        simp only [evalRevOpFwd, x1, bv32_ofNat_declWrapAdd32 vv qv hvvLt hqLt, ← hvvEq, hqEq, ← hvpEq]
-      rw [hx2Eq] at hxs2
+      obtain ⟨cadd, haddE⟩ := ad_evalExpr_wrapAdd32 L env1 m1 _ _ vv qv 0 0
+        (ad_evalExpr_loadI32_const L env1 m1 hwf1 .state (4 + 4 * v) vv (by omega) hvvR) (hvarQ m1)
+      obtain ⟨cov2, m2, hst2, hwf2, hoth2, _, hxs2⟩ :=
+        ad_evalStmt_storeLinear cp L env1 m1 hwf1 .state (Or.inl rfl) 4 prog.nState v x1 _ _ cadd hv hstSz hU32.1 haddE hxs1
+      rw [show x1.set v (BitVec.ofNat 32 (declWrapAdd32 vv qv).toNat) = evalRevOpFwd θ x (.fluxParam u v pIdx c) by
+        simp only [evalRevOpFwd, x1, bv32_ofNat_declWrapAdd32 vv qv hvvLt hqLt, ← hvvEq, hqEq, ← hvpEq]] at hxs2
       obtain ⟨f23, c23, h23⟩ := ad_evalStmt_seq_combine cp .step (stepSlicesOf L) env1 env1 env1 mem m1 m2 1 1 cov1 cov2 _ _ .normal hst1 hst2
       obtain ⟨fall, call, hall⟩ := ad_evalStmt_seq_combine cp .step (stepSlicesOf L) env env1 env1 mem mem m2 1 f23 cqv c23 _ _ .normal hAssign h23
-      have hIn1 := ad_declWriteI32_other_seg mem m1 .state .input _ _ (by decide) hm1
-      have hSc1 := ad_declWriteI32_other_seg mem m1 .state .scratch _ _ (by decide) hm1
-      have hOut1 := ad_declWriteI32_other_seg mem m1 .state .output _ _ (by decide) hm1
-      have hIn2 := ad_declWriteI32_other_seg m1 m2 .state .input _ _ (by decide) hm2
-      have hSc2 := ad_declWriteI32_other_seg m1 m2 .state .scratch _ _ (by decide) hm2
-      have hOut2 := ad_declWriteI32_other_seg m1 m2 .state .output _ _ (by decide) hm2
-      refine ⟨fall, call, env1, m2, hall, ad_declWriteI32_preserves_WF L m1 m2 .state _ _ hwf1 hm2, ?_,
-        hIn2.trans hIn1, hSc2.trans hSc1, hOut2.trans hOut1, hxs2⟩
+      refine ⟨fall, call, env1, m2, hall, hwf2, ?_,
+        (hoth2 .input (by decide)).trans (hoth1 .input (by decide)),
+        (hoth2 .scratch (by decide)).trans (hoth1 .scratch (by decide)),
+        (hoth2 .output (by decide)).trans (hoth1 .output (by decide)), hxs2⟩
       intro k hk
       have hne : ("__ad_q" == k) = false := by
         cases hb : ("__ad_q" == k) with
@@ -3622,86 +3214,48 @@ private theorem ad_evalStmt_lowerRevOpBwdJoint (cp : CoreProg) (L : MemoryLayout
   have hU32 : L.stateBytes < 4294967296 ∧ L.inputBytes < 4294967296 ∧ L.scratchBytes < 4294967296 := by
     unfold MemoryLayout.valid MemoryLayout.totalBytes at hLval
     simp only [Bool.and_eq_true, decide_eq_true_eq] at hLval; omega
-  have hstWF : (byteList (getSeg mem .state)).length = L.stateBytes := hwf .state
-  have hscWF : (byteList (getSeg mem .scratch)).length = L.scratchBytes := hwf .scratch
   cases op with
   | addShear dst src c =>
       simp only [checkRevAdOp, Bool.and_eq_true, decide_eq_true_eq] at hop
       obtain ⟨⟨hdst, hsrc, _⟩, hc⟩ := hop
-      -- Part 1: rewind state[4 + 4*dst] -= c * state[4 + 4*src]
       obtain ⟨vd, hvdR, hvdEq⟩ := readCellsAtOffs_getD mem .state _ x hx dst (by rw [adLinearOffs_length]; exact hdst)
       rw [adLinearOffs_getD 4 prog.nState dst hdst] at hvdR
       obtain ⟨vs, hvsR, hvsEq⟩ := readCellsAtOffs_getD mem .state _ x hx src (by rw [adLinearOffs_length]; exact hsrc)
       rw [adLinearOffs_getD 4 prog.nState src hsrc] at hvsR
       have hvdLt := declReadI32_toNat_lt mem .state _ vd hvdR
       have hvsLt := declReadI32_toNat_lt mem .state _ vs hvsR
-      have hloadD := ad_evalExpr_loadI32_const L env mem hwf .state (4 + 4 * dst) vd (by omega) hvdR
-      have hloadS := ad_evalExpr_loadI32_const L env mem hwf .state (4 + 4 * src) vs (by omega) hvsR
-      obtain ⟨term, cterm, htermE, htermLt, htermEq⟩ :=
-        ad_evalExpr_wrapMulConst32 L env mem c hc _ vs 0 hvsLt hloadS
-      obtain ⟨csub, hsubE⟩ := ad_evalExpr_wrapSub32 L env mem _ _ vd term 0 cterm hloadD htermE
-      obtain ⟨m1, hm1⟩ := declWriteI32_exists mem .state (4 + 4 * dst) (declWrapSub32 vd term) (by omega)
-      obtain ⟨cov1, hst1⟩ := ad_evalStmt_storeI32_const cp L env mem m1 hwf .state (Or.inl rfl)
-        (4 + 4 * dst) _ (declWrapSub32 vd term) csub (by omega) hsubE hm1
-      have hwf1 := ad_declWriteI32_preserves_WF L mem m1 .state _ _ hwf hm1
-      have hxs1 := readCellsAtOffs_write_seg_at mem m1 .state (4 + 4 * dst) (declWrapSub32 vd term)
-        (adLinearOffs 4 prog.nState) x dst hm1 hx (by rw [adLinearOffs_length]; exact hdst)
-        (adLinearOffs_getD 4 prog.nState dst hdst)
-        (fun j hj hne => by
-          rw [adLinearOffs_length] at hj
-          have hd := adLinearOffs_disj 4 prog.nState dst j hdst hj (Ne.symm hne)
-          rwa [adLinearOffs_getD 4 prog.nState dst hdst] at hd)
-      have hval1 : BitVec.ofNat 32 (declWrapSub32 vd term).toNat =
-          x.getD dst 0 - BitVec.ofInt 32 c * x.getD src 0 := by
-        rw [bv32_ofNat_declWrapSub32 vd term hvdLt htermLt, ← hvdEq, htermEq, ← hvsEq]
-      rw [hval1] at hxs1
-      have hscEq1 := ad_declWriteI32_other_seg mem m1 .state .scratch _ _ (by decide) hm1
+      obtain ⟨term, cterm, htermE, htermLt, htermEq⟩ := ad_evalExpr_wrapMulConst32 L env mem c hc _ vs 0 hvsLt
+        (ad_evalExpr_loadI32_const L env mem hwf .state (4 + 4 * src) vs (by omega) hvsR)
+      obtain ⟨csub, hsubE⟩ := ad_evalExpr_wrapSub32 L env mem _ _ vd term 0 cterm
+        (ad_evalExpr_loadI32_const L env mem hwf .state (4 + 4 * dst) vd (by omega) hvdR) htermE
+      obtain ⟨cov1, m1, hst1, hwf1, hoth1, _, hxs1⟩ :=
+        ad_evalStmt_storeLinear cp L env mem hwf .state (Or.inl rfl) 4 prog.nState dst x _ _ csub hdst hstSz hU32.1 hsubE hx
+      rw [bv32_ofNat_declWrapSub32 vd term hvdLt htermLt, ← hvdEq, htermEq, ← hvsEq] at hxs1
       have hxb1 : readCellsAtOffs m1 .scratch (adLinearOffs 0 prog.nState) = some xBar := by
-        rw [readCellsAtOffs_other_seg mem m1 .scratch _ hscEq1, hxb]
+        rw [readCellsAtOffs_other_seg mem m1 .scratch _ (hoth1 .scratch (by decide)), hxb]
       have hθb1 : readCellsAtOffs m1 .scratch (adLinearOffs (4 * prog.nState) prog.nParam) = some θBar := by
-        rw [readCellsAtOffs_other_seg mem m1 .scratch _ hscEq1, hθb]
-      -- Part 2: adjoint scratch[4*src] += c * scratch[4*dst]
+        rw [readCellsAtOffs_other_seg mem m1 .scratch _ (hoth1 .scratch (by decide)), hθb]
       obtain ⟨vxs, hvxsR, hvxsEq⟩ := readCellsAtOffs_getD m1 .scratch _ xBar hxb1 src (by rw [adLinearOffs_length]; exact hsrc)
       rw [adLinearOffs_getD 0 prog.nState src hsrc, Nat.zero_add] at hvxsR
       obtain ⟨vxd, hvxdR, hvxdEq⟩ := readCellsAtOffs_getD m1 .scratch _ xBar hxb1 dst (by rw [adLinearOffs_length]; exact hdst)
       rw [adLinearOffs_getD 0 prog.nState dst hdst, Nat.zero_add] at hvxdR
       have hvxsLt := declReadI32_toNat_lt m1 .scratch _ vxs hvxsR
       have hvxdLt := declReadI32_toNat_lt m1 .scratch _ vxd hvxdR
-      have hloadXS := ad_evalExpr_loadI32_const L env m1 hwf1 .scratch (4 * src) vxs (by omega) hvxsR
-      have hloadXD := ad_evalExpr_loadI32_const L env m1 hwf1 .scratch (4 * dst) vxd (by omega) hvxdR
-      obtain ⟨aterm, caterm, hatermE, hatermLt, hatermEq⟩ :=
-        ad_evalExpr_wrapMulConst32 L env m1 c hc _ vxd 0 hvxdLt hloadXD
-      obtain ⟨cadd, haddE⟩ := ad_evalExpr_wrapAdd32 L env m1 _ _ vxs aterm 0 caterm hloadXS hatermE
-      have hscWF1 : (byteList (getSeg m1 .scratch)).length = L.scratchBytes := hwf1 .scratch
-      obtain ⟨m2, hm2⟩ := declWriteI32_exists m1 .scratch (4 * src) (declWrapAdd32 vxs aterm) (by omega)
-      obtain ⟨cov2, hst2⟩ := ad_evalStmt_storeI32_const cp L env m1 m2 hwf1 .scratch (Or.inr (Or.inl rfl))
-        (4 * src) _ (declWrapAdd32 vxs aterm) cadd (by omega) haddE hm2
-      have hxb2 := readCellsAtOffs_write_seg_at m1 m2 .scratch (4 * src) (declWrapAdd32 vxs aterm)
-        (adLinearOffs 0 prog.nState) xBar src hm2 hxb1 (by rw [adLinearOffs_length]; exact hsrc)
-        (by rw [adLinearOffs_getD 0 prog.nState src hsrc]; omega)
-        (fun j hj hne => by
-          rw [adLinearOffs_length] at hj
-          have hd := adLinearOffs_disj 0 prog.nState src j hsrc hj (Ne.symm hne)
-          rw [adLinearOffs_getD 0 prog.nState src hsrc, Nat.zero_add] at hd; exact hd)
-      have hval2 : BitVec.ofNat 32 (declWrapAdd32 vxs aterm).toNat =
-          xBar.getD src 0 + BitVec.ofInt 32 c * xBar.getD dst 0 := by
-        rw [bv32_ofNat_declWrapAdd32 vxs aterm hvxsLt hatermLt, ← hvxsEq, hatermEq, ← hvxdEq]
-      rw [hval2] at hxb2
+      obtain ⟨aterm, caterm, hatermE, hatermLt, hatermEq⟩ := ad_evalExpr_wrapMulConst32 L env m1 c hc _ vxd 0 hvxdLt
+        (ad_evalExpr_loadI32_const L env m1 hwf1 .scratch (4 * dst) vxd (by omega) hvxdR)
+      obtain ⟨cadd, haddE⟩ := ad_evalExpr_wrapAdd32 L env m1 _ _ vxs aterm 0 caterm
+        (ad_evalExpr_loadI32_const L env m1 hwf1 .scratch (4 * src) vxs (by omega) hvxsR) hatermE
+      obtain ⟨cov2, m2, hst2, hwf2, hoth2, hdisj2, hxb2⟩ :=
+        ad_evalStmt_storeLinear cp L env m1 hwf1 .scratch (Or.inr (Or.inl rfl)) 0 prog.nState src xBar _ _ cadd hsrc (by simp [segSizeOf]; omega) hU32.2.2 haddE hxb1
+      rw [bv32_ofNat_declWrapAdd32 vxs aterm hvxsLt hatermLt, ← hvxsEq, hatermEq, ← hvxdEq] at hxb2
       have hθb2 : readCellsAtOffs m2 .scratch (adLinearOffs (4 * prog.nState) prog.nParam) = some θBar := by
-        rw [readCellsAtOffs_write_seg_disj m1 m2 .scratch (4 * src) _ _ hm2 (fun o ho => by
-          have hbnd := adLinearOffs_mem_bounds (4 * prog.nState) prog.nParam o ho; omega), hθb1]
-      have hstEq2 := ad_declWriteI32_other_seg m1 m2 .scratch .state _ _ (by decide) hm2
-      have hxs2 : readCellsAtOffs m2 .state (adLinearOffs 4 prog.nState) = some (evalRevOpBwd θ x (.addShear dst src c)) := by
-        rw [readCellsAtOffs_other_seg m1 m2 .state _ hstEq2, hxs1]; rfl
+        rw [readCellsAtOffs_congr m1 m2 .scratch _ (fun o ho => hdisj2 o (by have := adLinearOffs_mem_bounds (4 * prog.nState) prog.nParam o ho; omega)), hθb1]
       obtain ⟨fall, call, hall⟩ :=
-        ad_evalStmt_seq_combine cp .step (stepSlicesOf L) env env env mem m1 m2 1 1 cov1 cov2 _ _ .normal hst1 hst2
-      exact ⟨fall, call, env, m2, hall, ad_declWriteI32_preserves_WF L m1 m2 .scratch _ _ hwf1 hm2,
-        fun _ _ => rfl,
-        (ad_declWriteI32_other_seg m1 m2 .scratch .input _ _ (by decide) hm2).trans
-          (ad_declWriteI32_other_seg mem m1 .state .input _ _ (by decide) hm1),
-        (ad_declWriteI32_other_seg m1 m2 .scratch .output _ _ (by decide) hm2).trans
-          (ad_declWriteI32_other_seg mem m1 .state .output _ _ (by decide) hm1),
-        hxs2, hxb2, hθb2⟩
+        ad_evalStmt_seq_combine cp .step (stepSlicesOf L) env env env mem m1 m2 1 1 cov1 cov2 _ _ .normal hst1 (by simpa using hst2)
+      exact ⟨fall, call, env, m2, hall, hwf2, fun _ _ => rfl,
+        (hoth2 .input (by decide)).trans (hoth1 .input (by decide)),
+        (hoth2 .output (by decide)).trans (hoth1 .output (by decide)),
+        by rw [readCellsAtOffs_other_seg m1 m2 .state _ (hoth2 .state (by decide)), hxs1]; rfl, hxb2, hθb2⟩
   | addParam dst pIdx c =>
       simp only [checkRevAdOp, Bool.and_eq_true, decide_eq_true_eq] at hop
       obtain ⟨⟨hdst, hp⟩, hc⟩ := hop
@@ -3711,81 +3265,45 @@ private theorem ad_evalStmt_lowerRevOpBwdJoint (cp : CoreProg) (L : MemoryLayout
       rw [adLinearOffs_getD 8 prog.nParam pIdx hp] at hvpR
       have hvdLt := declReadI32_toNat_lt mem .state _ vd hvdR
       have hvpLt := declReadI32_toNat_lt mem .input _ vp hvpR
-      have hloadD := ad_evalExpr_loadI32_const L env mem hwf .state (4 + 4 * dst) vd (by omega) hvdR
-      have hloadP := ad_evalExpr_loadI32_const L env mem hwf .input (8 + 4 * pIdx) vp (by omega) hvpR
-      obtain ⟨term, cterm, htermE, htermLt, htermEq⟩ :=
-        ad_evalExpr_wrapMulConst32 L env mem c hc _ vp 0 hvpLt hloadP
-      obtain ⟨csub, hsubE⟩ := ad_evalExpr_wrapSub32 L env mem _ _ vd term 0 cterm hloadD htermE
-      obtain ⟨m1, hm1⟩ := declWriteI32_exists mem .state (4 + 4 * dst) (declWrapSub32 vd term) (by omega)
-      obtain ⟨cov1, hst1⟩ := ad_evalStmt_storeI32_const cp L env mem m1 hwf .state (Or.inl rfl)
-        (4 + 4 * dst) _ (declWrapSub32 vd term) csub (by omega) hsubE hm1
-      have hwf1 := ad_declWriteI32_preserves_WF L mem m1 .state _ _ hwf hm1
-      have hxs1 := readCellsAtOffs_write_seg_at mem m1 .state (4 + 4 * dst) (declWrapSub32 vd term)
-        (adLinearOffs 4 prog.nState) x dst hm1 hx (by rw [adLinearOffs_length]; exact hdst)
-        (adLinearOffs_getD 4 prog.nState dst hdst)
-        (fun j hj hne => by
-          rw [adLinearOffs_length] at hj
-          have hd := adLinearOffs_disj 4 prog.nState dst j hdst hj (Ne.symm hne)
-          rwa [adLinearOffs_getD 4 prog.nState dst hdst] at hd)
-      have hval1 : BitVec.ofNat 32 (declWrapSub32 vd term).toNat =
-          x.getD dst 0 - BitVec.ofInt 32 c * θ.getD pIdx 0 := by
-        rw [bv32_ofNat_declWrapSub32 vd term hvdLt htermLt, ← hvdEq, htermEq, ← hvpEq]
-      rw [hval1] at hxs1
-      have hscEq1 := ad_declWriteI32_other_seg mem m1 .state .scratch _ _ (by decide) hm1
+      obtain ⟨term, cterm, htermE, htermLt, htermEq⟩ := ad_evalExpr_wrapMulConst32 L env mem c hc _ vp 0 hvpLt
+        (ad_evalExpr_loadI32_const L env mem hwf .input (8 + 4 * pIdx) vp (by omega) hvpR)
+      obtain ⟨csub, hsubE⟩ := ad_evalExpr_wrapSub32 L env mem _ _ vd term 0 cterm
+        (ad_evalExpr_loadI32_const L env mem hwf .state (4 + 4 * dst) vd (by omega) hvdR) htermE
+      obtain ⟨cov1, m1, hst1, hwf1, hoth1, _, hxs1⟩ :=
+        ad_evalStmt_storeLinear cp L env mem hwf .state (Or.inl rfl) 4 prog.nState dst x _ _ csub hdst hstSz hU32.1 hsubE hx
+      rw [bv32_ofNat_declWrapSub32 vd term hvdLt htermLt, ← hvdEq, htermEq, ← hvpEq] at hxs1
       have hxb1 : readCellsAtOffs m1 .scratch (adLinearOffs 0 prog.nState) = some xBar := by
-        rw [readCellsAtOffs_other_seg mem m1 .scratch _ hscEq1, hxb]
+        rw [readCellsAtOffs_other_seg mem m1 .scratch _ (hoth1 .scratch (by decide)), hxb]
       have hθb1 : readCellsAtOffs m1 .scratch (adLinearOffs (4 * prog.nState) prog.nParam) = some θBar := by
-        rw [readCellsAtOffs_other_seg mem m1 .scratch _ hscEq1, hθb]
-      -- Part 2: scratch[4*(nState + pIdx)] += c * scratch[4*dst]
+        rw [readCellsAtOffs_other_seg mem m1 .scratch _ (hoth1 .scratch (by decide)), hθb]
       obtain ⟨vtb, hvtbR, hvtbEq⟩ := readCellsAtOffs_getD m1 .scratch _ θBar hθb1 pIdx (by rw [adLinearOffs_length]; exact hp)
       rw [adLinearOffs_getD (4 * prog.nState) prog.nParam pIdx hp, show 4 * prog.nState + 4 * pIdx = 4 * (prog.nState + pIdx) by omega] at hvtbR
       obtain ⟨vxd, hvxdR, hvxdEq⟩ := readCellsAtOffs_getD m1 .scratch _ xBar hxb1 dst (by rw [adLinearOffs_length]; exact hdst)
       rw [adLinearOffs_getD 0 prog.nState dst hdst, Nat.zero_add] at hvxdR
       have hvtbLt := declReadI32_toNat_lt m1 .scratch _ vtb hvtbR
       have hvxdLt := declReadI32_toNat_lt m1 .scratch _ vxd hvxdR
-      have hloadTB := ad_evalExpr_loadI32_const L env m1 hwf1 .scratch (4 * (prog.nState + pIdx)) vtb (by omega) hvtbR
-      have hloadXD := ad_evalExpr_loadI32_const L env m1 hwf1 .scratch (4 * dst) vxd (by omega) hvxdR
-      obtain ⟨aterm, caterm, hatermE, hatermLt, hatermEq⟩ :=
-        ad_evalExpr_wrapMulConst32 L env m1 c hc _ vxd 0 hvxdLt hloadXD
-      obtain ⟨cadd, haddE⟩ := ad_evalExpr_wrapAdd32 L env m1 _ _ vtb aterm 0 caterm hloadTB hatermE
-      have hscWF1 : (byteList (getSeg m1 .scratch)).length = L.scratchBytes := hwf1 .scratch
-      obtain ⟨m2, hm2⟩ := declWriteI32_exists m1 .scratch (4 * (prog.nState + pIdx)) (declWrapAdd32 vtb aterm) (by omega)
-      obtain ⟨cov2, hst2⟩ := ad_evalStmt_storeI32_const cp L env m1 m2 hwf1 .scratch (Or.inr (Or.inl rfl))
-        (4 * (prog.nState + pIdx)) _ (declWrapAdd32 vtb aterm) cadd (by omega) haddE hm2
-      have hθb2 := readCellsAtOffs_write_seg_at m1 m2 .scratch (4 * (prog.nState + pIdx)) (declWrapAdd32 vtb aterm)
-        (adLinearOffs (4 * prog.nState) prog.nParam) θBar pIdx hm2 hθb1 (by rw [adLinearOffs_length]; exact hp)
-        (by rw [adLinearOffs_getD (4 * prog.nState) prog.nParam pIdx hp]; omega)
-        (fun j hj hne => by
-          rw [adLinearOffs_length] at hj
-          have hd := adLinearOffs_disj (4 * prog.nState) prog.nParam pIdx j hp hj (Ne.symm hne)
-          rw [adLinearOffs_getD (4 * prog.nState) prog.nParam pIdx hp] at hd
-          rw [show 4 * (prog.nState + pIdx) = 4 * prog.nState + 4 * pIdx by omega]; exact hd)
-      have hval2 : BitVec.ofNat 32 (declWrapAdd32 vtb aterm).toNat =
-          θBar.getD pIdx 0 + BitVec.ofInt 32 c * xBar.getD dst 0 := by
-        rw [bv32_ofNat_declWrapAdd32 vtb aterm hvtbLt hatermLt, ← hvtbEq, hatermEq, ← hvxdEq]
-      rw [hval2] at hθb2
+      obtain ⟨aterm, caterm, hatermE, hatermLt, hatermEq⟩ := ad_evalExpr_wrapMulConst32 L env m1 c hc _ vxd 0 hvxdLt
+        (ad_evalExpr_loadI32_const L env m1 hwf1 .scratch (4 * dst) vxd (by omega) hvxdR)
+      obtain ⟨cadd, haddE⟩ := ad_evalExpr_wrapAdd32 L env m1 _ _ vtb aterm 0 caterm
+        (ad_evalExpr_loadI32_const L env m1 hwf1 .scratch (4 * (prog.nState + pIdx)) vtb (by omega) hvtbR) hatermE
+      obtain ⟨cov2, m2, hst2, hwf2, hoth2, hdisj2, hθb2⟩ :=
+        ad_evalStmt_storeLinear cp L env m1 hwf1 .scratch (Or.inr (Or.inl rfl)) (4 * prog.nState) prog.nParam pIdx θBar _ _ cadd hp (by simp [segSizeOf]; omega) hU32.2.2 haddE hθb1
+      rw [bv32_ofNat_declWrapAdd32 vtb aterm hvtbLt hatermLt, ← hvtbEq, hatermEq, ← hvxdEq] at hθb2
       have hxb2 : readCellsAtOffs m2 .scratch (adLinearOffs 0 prog.nState) = some xBar := by
-        rw [readCellsAtOffs_write_seg_disj m1 m2 .scratch (4 * (prog.nState + pIdx)) _ _ hm2 (fun o ho => by
-          have hbnd := adLinearOffs_mem_bounds 0 prog.nState o ho; omega), hxb1]
-      have hstEq2 := ad_declWriteI32_other_seg m1 m2 .scratch .state _ _ (by decide) hm2
-      have hxs2 : readCellsAtOffs m2 .state (adLinearOffs 4 prog.nState) = some (evalRevOpBwd θ x (.addParam dst pIdx c)) := by
-        rw [readCellsAtOffs_other_seg m1 m2 .state _ hstEq2, hxs1]; rfl
+        rw [readCellsAtOffs_congr m1 m2 .scratch _ (fun o ho => hdisj2 o (by have := adLinearOffs_mem_bounds 0 prog.nState o ho; omega)), hxb1]
       obtain ⟨fall, call, hall⟩ :=
-        ad_evalStmt_seq_combine cp .step (stepSlicesOf L) env env env mem m1 m2 1 1 cov1 cov2 _ _ .normal hst1 hst2
-      exact ⟨fall, call, env, m2, hall, ad_declWriteI32_preserves_WF L m1 m2 .scratch _ _ hwf1 hm2,
-        fun _ _ => rfl,
-        (ad_declWriteI32_other_seg m1 m2 .scratch .input _ _ (by decide) hm2).trans
-          (ad_declWriteI32_other_seg mem m1 .state .input _ _ (by decide) hm1),
-        (ad_declWriteI32_other_seg m1 m2 .scratch .output _ _ (by decide) hm2).trans
-          (ad_declWriteI32_other_seg mem m1 .state .output _ _ (by decide) hm1),
-        hxs2, hxb2, hθb2⟩
+        ad_evalStmt_seq_combine cp .step (stepSlicesOf L) env env env mem m1 m2 1 1 cov1 cov2 _ _ .normal hst1
+          (by simpa [show 4 * prog.nState + 4 * pIdx = 4 * (prog.nState + pIdx) by omega] using hst2)
+      exact ⟨fall, call, env, m2, hall, hwf2, fun _ _ => rfl,
+        (hoth2 .input (by decide)).trans (hoth1 .input (by decide)),
+        (hoth2 .output (by decide)).trans (hoth1 .output (by decide)),
+        by rw [readCellsAtOffs_other_seg m1 m2 .state _ (hoth2 .state (by decide)), hxs1]; rfl, hxb2, hθb2⟩
   | addConst dst k =>
       simp only [checkRevAdOp, Bool.and_eq_true, decide_eq_true_eq] at hop
       obtain ⟨hdst, _⟩ := hop
       obtain ⟨vd, hvdR, hvdEq⟩ := readCellsAtOffs_getD mem .state _ x hx dst (by rw [adLinearOffs_length]; exact hdst)
       rw [adLinearOffs_getD 4 prog.nState dst hdst] at hvdR
       have hvdLt := declReadI32_toNat_lt mem .state _ vd hvdR
-      have hloadD := ad_evalExpr_loadI32_const L env mem hwf .state (4 + 4 * dst) vd (by omega) hvdR
       let kBv := Val.maskToWidth 32 (BitVec.ofInt 128 k)
       have hkLit : evalExpr .step (stepSlicesOf L) env mem (.lit .i32 kBv) = some (.scalar (Val.maskToWidth 32 kBv), 0) := by
         simp [evalExpr, Val.ofTy, Ty.scalarWidth]
@@ -3793,101 +3311,53 @@ private theorem ad_evalStmt_lowerRevOpBwdJoint (cp : CoreProg) (L : MemoryLayout
         simp only [Val.maskToWidth, BitVec.toNat_ofNat]
         have h1 : kBv.toNat % 2 ^ 32 < 2 ^ 32 := Nat.mod_lt _ (by decide)
         rw [Nat.mod_eq_of_lt (by omega : kBv.toNat % 2 ^ 32 < 2 ^ 128)]; omega
-      obtain ⟨csub, hsubE⟩ := ad_evalExpr_wrapSub32 L env mem _ _ vd (Val.maskToWidth 32 kBv) 0 0 hloadD hkLit
-      obtain ⟨m', hm'⟩ := declWriteI32_exists mem .state (4 + 4 * dst) (declWrapSub32 vd (Val.maskToWidth 32 kBv)) (by omega)
-      obtain ⟨cov, hst⟩ := ad_evalStmt_storeI32_const cp L env mem m' hwf .state (Or.inl rfl)
-        (4 + 4 * dst) _ (declWrapSub32 vd (Val.maskToWidth 32 kBv)) csub (by omega) hsubE hm'
-      have hxs' := readCellsAtOffs_write_seg_at mem m' .state (4 + 4 * dst) (declWrapSub32 vd (Val.maskToWidth 32 kBv))
-        (adLinearOffs 4 prog.nState) x dst hm' hx (by rw [adLinearOffs_length]; exact hdst)
-        (adLinearOffs_getD 4 prog.nState dst hdst)
-        (fun j hj hne => by
-          rw [adLinearOffs_length] at hj
-          have hd := adLinearOffs_disj 4 prog.nState dst j hdst hj (Ne.symm hne)
-          rwa [adLinearOffs_getD 4 prog.nState dst hdst] at hd)
-      have hkEq : BitVec.ofNat 32 (Val.maskToWidth 32 kBv).toNat = BitVec.ofInt 32 k := by
-        apply BitVec.eq_of_toNat_eq
-        simp only [kBv, Val.maskToWidth, BitVec.toNat_ofNat, BitVec.toNat_ofInt]
-        have hlt1 : (k % ((2 ^ 128 : Nat) : Int)).toNat % 2 ^ 32 < 2 ^ 32 := Nat.mod_lt _ (by decide)
-        rw [Nat.mod_eq_of_lt (by omega : (k % ((2 ^ 128 : Nat) : Int)).toNat % 2 ^ 32 < 2 ^ 128),
-            Nat.mod_mod, Nat.mod_eq_of_lt (by omega : (k % ((2 ^ 128 : Nat) : Int)).toNat % 2 ^ 32 < 2 ^ 128),
-            Nat.mod_mod]
-        omega
-      have hvalEq : BitVec.ofNat 32 (declWrapSub32 vd (Val.maskToWidth 32 kBv)).toNat =
-          x.getD dst 0 - BitVec.ofInt 32 k := by
-        rw [bv32_ofNat_declWrapSub32 vd _ hvdLt hkLt, ← hvdEq, hkEq]
-      rw [hvalEq] at hxs'
-      have hscEq := ad_declWriteI32_other_seg mem m' .state .scratch _ _ (by decide) hm'
-      exact ⟨1, cov, env, m', hst, ad_declWriteI32_preserves_WF L mem m' .state _ _ hwf hm',
-        fun _ _ => rfl,
-        ad_declWriteI32_other_seg mem m' .state .input _ _ (by decide) hm',
-        ad_declWriteI32_other_seg mem m' .state .output _ _ (by decide) hm', hxs',
-        by rw [readCellsAtOffs_other_seg mem m' .scratch _ hscEq, hxb]; rfl,
-        by rw [readCellsAtOffs_other_seg mem m' .scratch _ hscEq, hθb]; rfl⟩
+      obtain ⟨csub, hsubE⟩ := ad_evalExpr_wrapSub32 L env mem _ _ vd (Val.maskToWidth 32 kBv) 0 0
+        (ad_evalExpr_loadI32_const L env mem hwf .state (4 + 4 * dst) vd (by omega) hvdR) hkLit
+      obtain ⟨cov, m', hst, hwf', hoth, _, hxs'⟩ :=
+        ad_evalStmt_storeLinear cp L env mem hwf .state (Or.inl rfl) 4 prog.nState dst x _ _ csub hdst hstSz hU32.1 hsubE hx
+      rw [bv32_ofNat_declWrapSub32 vd _ hvdLt hkLt, ← hvdEq, bv32_ofInt_mask32 k] at hxs'
+      exact ⟨1, cov, env, m', hst, hwf', fun _ _ => rfl, hoth .input (by decide), hoth .output (by decide), hxs',
+        by rw [readCellsAtOffs_other_seg mem m' .scratch _ (hoth .scratch (by decide)), hxb]; rfl,
+        by rw [readCellsAtOffs_other_seg mem m' .scratch _ (hoth .scratch (by decide)), hθb]; rfl⟩
   | fluxParam u v pIdx c =>
       simp only [checkRevAdOp, Bool.and_eq_true, decide_eq_true_eq] at hop
       obtain ⟨⟨hu, hv, hp⟩, hc⟩ := hop
-      -- Part 1: rewind state[v] -= q, state[u] += q
       obtain ⟨vp, hvpR, hvpEq⟩ := readCellsAtOffs_getD mem .input _ θ hθ pIdx (by rw [adLinearOffs_length]; exact hp)
       rw [adLinearOffs_getD 8 prog.nParam pIdx hp] at hvpR
       have hvpLt := declReadI32_toNat_lt mem .input _ vp hvpR
-      have hloadP := ad_evalExpr_loadI32_const L env mem hwf .input (8 + 4 * pIdx) vp (by omega) hvpR
-      obtain ⟨qv, cqv, hqE, hqLt, hqEq⟩ := ad_evalExpr_wrapMulConst32 L env mem c hc _ vp 0 hvpLt hloadP
+      obtain ⟨qv, cqv, hqE, hqLt, hqEq⟩ := ad_evalExpr_wrapMulConst32 L env mem c hc _ vp 0 hvpLt
+        (ad_evalExpr_loadI32_const L env mem hwf .input (8 + 4 * pIdx) vp (by omega) hvpR)
       let env1 := envSet env "__ad_q" (.scalar qv)
       have hAssign : evalStmt cp 1 .step (stepSlicesOf L) env mem
           (.assign "__ad_q" (wrapMulConst32Expr c (.loadE .input (.lit .i32 (BitVec.ofNat 128 (8 + 4 * pIdx))) .i32))) =
           some (env1, mem, cqv, .normal) := by simp only [evalStmt, hqE, env1]
-      have hvarQ : evalExpr .step (stepSlicesOf L) env1 mem (.var "__ad_q") = some (.scalar qv, 0) := by
-        simp [evalExpr, env1, envLookup, envSet]
+      have hvarQ : ∀ m0, evalExpr .step (stepSlicesOf L) env1 m0 (.var "__ad_q") = some (.scalar qv, 0) :=
+        fun _ => by simp [evalExpr, env1, envLookup, envSet]
       obtain ⟨vv, hvvR, hvvEq⟩ := readCellsAtOffs_getD mem .state _ x hx v (by rw [adLinearOffs_length]; exact hv)
       rw [adLinearOffs_getD 4 prog.nState v hv] at hvvR
       have hvvLt := declReadI32_toNat_lt mem .state _ vv hvvR
-      have hloadV := ad_evalExpr_loadI32_const L env1 mem hwf .state (4 + 4 * v) vv (by omega) hvvR
-      obtain ⟨csubV, hsubVE⟩ := ad_evalExpr_wrapSub32 L env1 mem _ _ vv qv 0 0 hloadV hvarQ
-      obtain ⟨m1, hm1⟩ := declWriteI32_exists mem .state (4 + 4 * v) (declWrapSub32 vv qv) (by omega)
-      obtain ⟨cov1, hst1⟩ := ad_evalStmt_storeI32_const cp L env1 mem m1 hwf .state (Or.inl rfl)
-        (4 + 4 * v) _ (declWrapSub32 vv qv) csubV (by omega) hsubVE hm1
-      have hwf1 := ad_declWriteI32_preserves_WF L mem m1 .state _ _ hwf hm1
-      have hxs1 := readCellsAtOffs_write_seg_at mem m1 .state (4 + 4 * v) (declWrapSub32 vv qv)
-        (adLinearOffs 4 prog.nState) x v hm1 hx (by rw [adLinearOffs_length]; exact hv)
-        (adLinearOffs_getD 4 prog.nState v hv)
-        (fun j hj hne => by
-          rw [adLinearOffs_length] at hj
-          have hd := adLinearOffs_disj 4 prog.nState v j hv hj (Ne.symm hne)
-          rwa [adLinearOffs_getD 4 prog.nState v hv] at hd)
+      obtain ⟨csubV, hsubVE⟩ := ad_evalExpr_wrapSub32 L env1 mem _ _ vv qv 0 0
+        (ad_evalExpr_loadI32_const L env1 mem hwf .state (4 + 4 * v) vv (by omega) hvvR) (hvarQ mem)
+      obtain ⟨cov1, m1, hst1, hwf1, hoth1, _, hxs1⟩ :=
+        ad_evalStmt_storeLinear cp L env1 mem hwf .state (Or.inl rfl) 4 prog.nState v x _ _ csubV hv hstSz hU32.1 hsubVE hx
       let x1 := x.set v (x.getD v 0 - BitVec.ofInt 32 c * θ.getD pIdx 0)
-      have hx1Eq : x.set v (BitVec.ofNat 32 (declWrapSub32 vv qv).toNat) = x1 := by
-        simp only [x1, bv32_ofNat_declWrapSub32 vv qv hvvLt hqLt, ← hvvEq, hqEq, ← hvpEq]
-      rw [hx1Eq] at hxs1
+      rw [show x.set v (BitVec.ofNat 32 (declWrapSub32 vv qv).toNat) = x1 by
+        simp only [x1, bv32_ofNat_declWrapSub32 vv qv hvvLt hqLt, ← hvvEq, hqEq, ← hvpEq]] at hxs1
       obtain ⟨vu, hvuR, hvuEq⟩ := readCellsAtOffs_getD m1 .state _ x1 hxs1 u (by rw [adLinearOffs_length]; exact hu)
       rw [adLinearOffs_getD 4 prog.nState u hu] at hvuR
       have hvuLt := declReadI32_toNat_lt m1 .state _ vu hvuR
-      have hloadU := ad_evalExpr_loadI32_const L env1 m1 hwf1 .state (4 + 4 * u) vu (by omega) hvuR
-      have hvarQ1 : evalExpr .step (stepSlicesOf L) env1 m1 (.var "__ad_q") = some (.scalar qv, 0) := by
-        simp [evalExpr, env1, envLookup, envSet]
-      obtain ⟨caddU, haddUE⟩ := ad_evalExpr_wrapAdd32 L env1 m1 _ _ vu qv 0 0 hloadU hvarQ1
-      have hstWF1 : (byteList (getSeg m1 .state)).length = L.stateBytes := hwf1 .state
-      obtain ⟨m2, hm2⟩ := declWriteI32_exists m1 .state (4 + 4 * u) (declWrapAdd32 vu qv) (by omega)
-      obtain ⟨cov2, hst2⟩ := ad_evalStmt_storeI32_const cp L env1 m1 m2 hwf1 .state (Or.inl rfl)
-        (4 + 4 * u) _ (declWrapAdd32 vu qv) caddU (by omega) haddUE hm2
-      have hwf2 := ad_declWriteI32_preserves_WF L m1 m2 .state _ _ hwf1 hm2
-      have hxs2 := readCellsAtOffs_write_seg_at m1 m2 .state (4 + 4 * u) (declWrapAdd32 vu qv)
-        (adLinearOffs 4 prog.nState) x1 u hm2 hxs1 (by rw [adLinearOffs_length]; exact hu)
-        (adLinearOffs_getD 4 prog.nState u hu)
-        (fun j hj hne => by
-          rw [adLinearOffs_length] at hj
-          have hd := adLinearOffs_disj 4 prog.nState u j hu hj (Ne.symm hne)
-          rwa [adLinearOffs_getD 4 prog.nState u hu] at hd)
-      have hx2Eq : x1.set u (BitVec.ofNat 32 (declWrapAdd32 vu qv).toNat) = evalRevOpBwd θ x (.fluxParam u v pIdx c) := by
-        simp only [evalRevOpBwd, x1, bv32_ofNat_declWrapAdd32 vu qv hvuLt hqLt, ← hvuEq, hqEq, ← hvpEq]
-      rw [hx2Eq] at hxs2
+      obtain ⟨caddU, haddUE⟩ := ad_evalExpr_wrapAdd32 L env1 m1 _ _ vu qv 0 0
+        (ad_evalExpr_loadI32_const L env1 m1 hwf1 .state (4 + 4 * u) vu (by omega) hvuR) (hvarQ m1)
+      obtain ⟨cov2, m2, hst2, hwf2, hoth2, _, hxs2⟩ :=
+        ad_evalStmt_storeLinear cp L env1 m1 hwf1 .state (Or.inl rfl) 4 prog.nState u x1 _ _ caddU hu hstSz hU32.1 haddUE hxs1
+      rw [show x1.set u (BitVec.ofNat 32 (declWrapAdd32 vu qv).toNat) = evalRevOpBwd θ x (.fluxParam u v pIdx c) by
+        simp only [evalRevOpBwd, x1, bv32_ofNat_declWrapAdd32 vu qv hvuLt hqLt, ← hvuEq, hqEq, ← hvpEq]] at hxs2
       have hscEq2 : getSeg m2 .scratch = getSeg mem .scratch :=
-        (ad_declWriteI32_other_seg m1 m2 .state .scratch _ _ (by decide) hm2).trans
-          (ad_declWriteI32_other_seg mem m1 .state .scratch _ _ (by decide) hm1)
+        (hoth2 .scratch (by decide)).trans (hoth1 .scratch (by decide))
       have hxb2 : readCellsAtOffs m2 .scratch (adLinearOffs 0 prog.nState) = some xBar := by
         rw [readCellsAtOffs_other_seg mem m2 .scratch _ hscEq2, hxb]
       have hθb2 : readCellsAtOffs m2 .scratch (adLinearOffs (4 * prog.nState) prog.nParam) = some θBar := by
         rw [readCellsAtOffs_other_seg mem m2 .scratch _ hscEq2, hθb]
-      -- Part 2: adjoint scratch[4*(nState + pIdx)] += c * (xBar[v] - xBar[u])
       obtain ⟨vtb, hvtbR, hvtbEq⟩ := readCellsAtOffs_getD m2 .scratch _ θBar hθb2 pIdx (by rw [adLinearOffs_length]; exact hp)
       rw [adLinearOffs_getD (4 * prog.nState) prog.nParam pIdx hp, show 4 * prog.nState + 4 * pIdx = 4 * (prog.nState + pIdx) by omega] at hvtbR
       obtain ⟨vxv, hvxvR, hvxvEq⟩ := readCellsAtOffs_getD m2 .scratch _ xBar hxb2 v (by rw [adLinearOffs_length]; exact hv)
@@ -3897,50 +3367,28 @@ private theorem ad_evalStmt_lowerRevOpBwdJoint (cp : CoreProg) (L : MemoryLayout
       have hvtbLt := declReadI32_toNat_lt m2 .scratch _ vtb hvtbR
       have hvxvLt := declReadI32_toNat_lt m2 .scratch _ vxv hvxvR
       have hvxuLt := declReadI32_toNat_lt m2 .scratch _ vxu hvxuR
-      have hloadTB := ad_evalExpr_loadI32_const L env1 m2 hwf2 .scratch (4 * (prog.nState + pIdx)) vtb (by omega) hvtbR
-      have hloadXV := ad_evalExpr_loadI32_const L env1 m2 hwf2 .scratch (4 * v) vxv (by omega) hvxvR
-      have hloadXU := ad_evalExpr_loadI32_const L env1 m2 hwf2 .scratch (4 * u) vxu (by omega) hvxuR
-      obtain ⟨cdiff, hdiffE⟩ := ad_evalExpr_wrapSub32 L env1 m2 _ _ vxv vxu 0 0 hloadXV hloadXU
+      obtain ⟨cdiff, hdiffE⟩ := ad_evalExpr_wrapSub32 L env1 m2 _ _ vxv vxu 0 0
+        (ad_evalExpr_loadI32_const L env1 m2 hwf2 .scratch (4 * v) vxv (by omega) hvxvR)
+        (ad_evalExpr_loadI32_const L env1 m2 hwf2 .scratch (4 * u) vxu (by omega) hvxuR)
       have hdiffLt : (declWrapSub32 vxv vxu).toNat < 4294967296 := by rw [declWrapSub32_toNat vxv vxu hvxvLt hvxuLt]; omega
       obtain ⟨aterm, caterm, hatermE, hatermLt, hatermEq⟩ :=
         ad_evalExpr_wrapMulConst32 L env1 m2 c hc _ (declWrapSub32 vxv vxu) cdiff hdiffLt hdiffE
-      obtain ⟨cadd, haddE⟩ := ad_evalExpr_wrapAdd32 L env1 m2 _ _ vtb aterm 0 caterm hloadTB hatermE
-      have hscWF2 : (byteList (getSeg m2 .scratch)).length = L.scratchBytes := hwf2 .scratch
-      obtain ⟨m3, hm3⟩ := declWriteI32_exists m2 .scratch (4 * (prog.nState + pIdx)) (declWrapAdd32 vtb aterm) (by omega)
-      obtain ⟨cov3, hst3⟩ := ad_evalStmt_storeI32_const cp L env1 m2 m3 hwf2 .scratch (Or.inr (Or.inl rfl))
-        (4 * (prog.nState + pIdx)) _ (declWrapAdd32 vtb aterm) cadd (by omega) haddE hm3
-      have hθb3 := readCellsAtOffs_write_seg_at m2 m3 .scratch (4 * (prog.nState + pIdx)) (declWrapAdd32 vtb aterm)
-        (adLinearOffs (4 * prog.nState) prog.nParam) θBar pIdx hm3 hθb2 (by rw [adLinearOffs_length]; exact hp)
-        (by rw [adLinearOffs_getD (4 * prog.nState) prog.nParam pIdx hp]; omega)
-        (fun j hj hne => by
-          rw [adLinearOffs_length] at hj
-          have hd := adLinearOffs_disj (4 * prog.nState) prog.nParam pIdx j hp hj (Ne.symm hne)
-          rw [adLinearOffs_getD (4 * prog.nState) prog.nParam pIdx hp] at hd
-          rw [show 4 * (prog.nState + pIdx) = 4 * prog.nState + 4 * pIdx by omega]; exact hd)
-      have hval3 : BitVec.ofNat 32 (declWrapAdd32 vtb aterm).toNat =
-          θBar.getD pIdx 0 + BitVec.ofInt 32 c * (xBar.getD v 0 - xBar.getD u 0) := by
-        rw [bv32_ofNat_declWrapAdd32 vtb aterm hvtbLt hatermLt, ← hvtbEq, hatermEq,
-            bv32_ofNat_declWrapSub32 vxv vxu hvxvLt hvxuLt, ← hvxvEq, ← hvxuEq]
-      rw [hval3] at hθb3
+      obtain ⟨cadd, haddE⟩ := ad_evalExpr_wrapAdd32 L env1 m2 _ _ vtb aterm 0 caterm
+        (ad_evalExpr_loadI32_const L env1 m2 hwf2 .scratch (4 * (prog.nState + pIdx)) vtb (by omega) hvtbR) hatermE
+      obtain ⟨cov3, m3, hst3, hwf3, hoth3, hdisj3, hθb3⟩ :=
+        ad_evalStmt_storeLinear cp L env1 m2 hwf2 .scratch (Or.inr (Or.inl rfl)) (4 * prog.nState) prog.nParam pIdx θBar _ _ cadd hp (by simp [segSizeOf]; omega) hU32.2.2 haddE hθb2
+      rw [bv32_ofNat_declWrapAdd32 vtb aterm hvtbLt hatermLt, ← hvtbEq, hatermEq,
+          bv32_ofNat_declWrapSub32 vxv vxu hvxvLt hvxuLt, ← hvxvEq, ← hvxuEq] at hθb3
       have hxb3 : readCellsAtOffs m3 .scratch (adLinearOffs 0 prog.nState) = some xBar := by
-        rw [readCellsAtOffs_write_seg_disj m2 m3 .scratch (4 * (prog.nState + pIdx)) _ _ hm3 (fun o ho => by
-          have hbnd := adLinearOffs_mem_bounds 0 prog.nState o ho; omega), hxb2]
-      have hstEq3 := ad_declWriteI32_other_seg m2 m3 .scratch .state _ _ (by decide) hm3
-      have hxs3 : readCellsAtOffs m3 .state (adLinearOffs 4 prog.nState) = some (evalRevOpBwd θ x (.fluxParam u v pIdx c)) := by
-        rw [readCellsAtOffs_other_seg m2 m3 .state _ hstEq3, hxs2]
+        rw [readCellsAtOffs_congr m2 m3 .scratch _ (fun o ho => hdisj3 o (by have := adLinearOffs_mem_bounds 0 prog.nState o ho; omega)), hxb2]
       obtain ⟨f12, c12, h12⟩ := ad_evalStmt_seq_combine cp .step (stepSlicesOf L) env1 env1 env1 mem m1 m2 1 1 cov1 cov2 _ _ .normal hst1 hst2
       obtain ⟨frew, crew, hrew⟩ := ad_evalStmt_seq_combine cp .step (stepSlicesOf L) env env1 env1 mem mem m2 1 f12 cqv c12 _ _ .normal hAssign h12
-      obtain ⟨fall, call, hall⟩ := ad_evalStmt_seq_combine cp .step (stepSlicesOf L) env env1 env1 mem m2 m3 frew 1 crew cov3 _ _ .normal hrew hst3
-      have hInAll : m3.input = mem.input :=
-        (ad_declWriteI32_other_seg m2 m3 .scratch .input _ _ (by decide) hm3).trans
-          ((ad_declWriteI32_other_seg m1 m2 .state .input _ _ (by decide) hm2).trans
-            (ad_declWriteI32_other_seg mem m1 .state .input _ _ (by decide) hm1))
-      have hOutAll : m3.output = mem.output :=
-        (ad_declWriteI32_other_seg m2 m3 .scratch .output _ _ (by decide) hm3).trans
-          ((ad_declWriteI32_other_seg m1 m2 .state .output _ _ (by decide) hm2).trans
-            (ad_declWriteI32_other_seg mem m1 .state .output _ _ (by decide) hm1))
-      refine ⟨fall, call, env1, m3, hall, ad_declWriteI32_preserves_WF L m2 m3 .scratch _ _ hwf2 hm3, ?_,
-        hInAll, hOutAll, hxs3, hxb3, hθb3⟩
+      obtain ⟨fall, call, hall⟩ := ad_evalStmt_seq_combine cp .step (stepSlicesOf L) env env1 env1 mem m2 m3 frew 1 crew cov3 _ _ .normal hrew
+        (by simpa [show 4 * prog.nState + 4 * pIdx = 4 * (prog.nState + pIdx) by omega] using hst3)
+      refine ⟨fall, call, env1, m3, hall, hwf3, ?_,
+        (hoth3 .input (by decide)).trans ((hoth2 .input (by decide)).trans (hoth1 .input (by decide))),
+        (hoth3 .output (by decide)).trans ((hoth2 .output (by decide)).trans (hoth1 .output (by decide))),
+        by rw [readCellsAtOffs_other_seg m2 m3 .state _ (hoth3 .state (by decide)), hxs2], hxb3, hθb3⟩
       intro k hk
       have hne : ("__ad_q" == k) = false := by
         cases hb : ("__ad_q" == k) with
@@ -4497,9 +3945,10 @@ private theorem ad_evalStmt_writeRange (cp : CoreProg) (L : MemoryLayout) (seg :
     (hseg : seg = .scratch ∨ seg = .output) (baseOff : Nat) (n : Nat)
     (hbounds : baseOff + 4 * n ≤ segSizeOf L seg ∧ segSizeOf L seg < 4294967296)
     (stmtOf : Nat → CoreStmt) (vals : List (BitVec 32)) (hvals : vals.length = n)
-    (hStep : ∀ (i : Nat) (hi : i < n) (env : Env) (m : Mem),
+    (env : Env) (mem : Mem) (hwf : mem.WFLayout L)
+    (hStep : ∀ (i : Nat) (hi : i < n) (m : Mem),
       m.WFLayout L →
-      (∀ s, s ≠ seg → getSeg m s = getSeg m s) →
+      (∀ s, s ≠ seg → getSeg m s = getSeg mem s) →
       (∀ j, j < i → declReadI32 m seg (baseOff + 4 * j) = some (BitVec.ofNat 128 (vals.getD j 0).toNat)) →
       ∃ f c m',
         evalStmt cp f .step (stepSlicesOf L) env m (stmtOf i) = some (env, m', c, .normal) ∧
@@ -4508,8 +3957,7 @@ private theorem ad_evalStmt_writeRange (cp : CoreProg) (L : MemoryLayout) (seg :
         (∀ offR, (baseOff + 4 * i) + 4 ≤ offR ∨ offR + 4 ≤ baseOff + 4 * i →
           declReadI32 m' seg offR = declReadI32 m seg offR) ∧
         declReadI32 m' seg (baseOff + 4 * i) = some (BitVec.ofNat 128 (vals.getD i 0).toNat)) :
-    ∀ (k : Nat) (hk : k ≤ n) (env : Env) (mem : Mem),
-      mem.WFLayout L →
+    ∀ (k : Nat) (hk : k ≤ n),
       ∃ f c m',
         evalStmt cp f .step (stepSlicesOf L) env mem (seqStmts ((List.range k).map stmtOf)) =
           some (env, m', c, .normal) ∧
@@ -4521,12 +3969,12 @@ private theorem ad_evalStmt_writeRange (cp : CoreProg) (L : MemoryLayout) (seg :
   intro k
   induction k with
   | zero =>
-      intro _ env mem hwf
+      intro _
       exact ⟨1, 0, mem, rfl, hwf, fun _ _ => rfl, fun _ _ => rfl, fun j hj => by omega⟩
   | succ m ih =>
-      intro hle env mem hwf
-      obtain ⟨f1, c1, m1, h1, hwf1, hoth1, hout1, hin1⟩ := ih (by omega) env mem hwf
-      obtain ⟨f2, c2, m2, h2, hwf2, hoth2, hdisj2, hset2⟩ := hStep m (by omega) env m1 hwf1 (fun _ _ => rfl) hin1
+      intro hle
+      obtain ⟨f1, c1, m1, h1, hwf1, hoth1, hout1, hin1⟩ := ih (by omega)
+      obtain ⟨f2, c2, m2, h2, hwf2, hoth2, hdisj2, hset2⟩ := hStep m (by omega) m1 hwf1 hoth1 hin1
       rw [List.range_succ, List.map_append, List.map_cons, List.map_nil]
       obtain ⟨fall, call, hall⟩ :=
         ad_evalStmt_seqStmts_append cp .step (stepSlicesOf L) ((List.range m).map stmtOf) [stmtOf m]
@@ -4725,6 +4173,78 @@ private theorem ad_evalWhile_lossLoop (cp : CoreProg) (L : MemoryLayout) (prog :
     3. writes `loss` to `output[0..4)`, exact parameter gradient `θBar` to `output[4 .. 4 + 4*nParam)`,
        and exact state adjoint `xBar0` to `output[4 + 4*nParam .. 4 + 4*(nParam + nState))`,
        matching `evalDeclReverseAD prog T x0 θ yBar` BIT-FOR-BIT! -/
+private theorem ad_evalStmt_copyScratchToOutput (cp : CoreProg) (L : MemoryLayout)
+    (env : Env) (mem : Mem) (hwf : mem.WFLayout L)
+    (srcBase dstBase n : Nat) (srcOffFn : Nat → Nat) (vals : List (BitVec 32))
+    (hsrcOff : ∀ j < n, srcOffFn j = srcBase + 4 * j)
+    (hsrcSz : srcBase + 4 * n ≤ L.scratchBytes)
+    (hdstSz : dstBase + 4 * n ≤ L.outputBytes)
+    (hScU32 : L.scratchBytes < 4294967296) (hOutU32 : L.outputBytes < 4294967296)
+    (hvals : readCellsAtOffs mem .scratch (adLinearOffs srcBase n) = some vals) :
+    ∃ f c m',
+      evalStmt cp f .step (stepSlicesOf L) env mem
+        (seqStmts ((List.range n).map fun j =>
+          CoreStmt.store (outputSliceOf L) (.lit .i32 (BitVec.ofNat 128 (dstBase + 4 * j))) .i32
+            (.loadE .scratch (.lit .i32 (BitVec.ofNat 128 (srcOffFn j))) .i32))) =
+        some (env, m', c, .normal) ∧
+      m'.WFLayout L ∧
+      (∀ s, s ≠ .output → getSeg m' s = getSeg mem s) ∧
+      (∀ offR, dstBase + 4 * n ≤ offR ∨ offR + 4 ≤ dstBase →
+        declReadI32 m' .output offR = declReadI32 mem .output offR) ∧
+      readCellsAtOffs m' .output (adLinearOffs dstBase n) = some vals := by
+  have hvalsLen : vals.length = n := by rw [readCellsAtOffs_length mem .scratch _ vals hvals, adLinearOffs_length]
+  have hloop : ∀ (k : Nat), k ≤ n →
+      ∃ f c m',
+        evalStmt cp f .step (stepSlicesOf L) env mem
+          (seqStmts ((List.range k).map fun j =>
+            CoreStmt.store (outputSliceOf L) (.lit .i32 (BitVec.ofNat 128 (dstBase + 4 * j))) .i32
+              (.loadE .scratch (.lit .i32 (BitVec.ofNat 128 (srcOffFn j))) .i32))) =
+          some (env, m', c, .normal) ∧
+        m'.WFLayout L ∧
+        (∀ s, s ≠ .output → getSeg m' s = getSeg mem s) ∧
+        (∀ offR, dstBase + 4 * k ≤ offR ∨ offR + 4 ≤ dstBase →
+          declReadI32 m' .output offR = declReadI32 mem .output offR) ∧
+        (∀ j, j < k → declReadI32 m' .output (dstBase + 4 * j) = some (BitVec.ofNat 128 (vals.getD j 0).toNat)) := by
+    intro k
+    induction k with
+    | zero => intro _; exact ⟨1, 0, mem, rfl, hwf, fun _ _ => rfl, fun _ _ => rfl, fun j hj => by omega⟩
+    | succ m ih =>
+        intro hle
+        obtain ⟨f1, c1, m1, h1, hwf1, hoth1, hout1, hin1⟩ := ih (by omega)
+        have hv1 : readCellsAtOffs m1 .scratch (adLinearOffs srcBase n) = some vals := by
+          rw [readCellsAtOffs_other_seg mem m1 .scratch _ (hoth1 .scratch (by decide)), hvals]
+        obtain ⟨vt, hvtR, hvtEq⟩ := readCellsAtOffs_getD m1 .scratch _ vals hv1 m (by rw [adLinearOffs_length]; omega)
+        rw [adLinearOffs_getD srcBase n m (by omega), ← hsrcOff m (by omega)] at hvtR
+        have hloadT := ad_evalExpr_loadI32_const L env m1 hwf1 .scratch (srcOffFn m) vt
+          (by have := hsrcOff m (by omega); omega) hvtR
+        have houtWF1 : (byteList (getSeg m1 .output)).length = L.outputBytes := hwf1 .output
+        obtain ⟨m2, hm2⟩ := declWriteI32_exists m1 .output (dstBase + 4 * m) vt (by omega)
+        obtain ⟨cov2, hst2⟩ := ad_evalStmt_storeI32_const cp L env m1 m2 hwf1 .output (Or.inr (Or.inr (Or.inl rfl)))
+          (dstBase + 4 * m) _ vt 0 (by omega) hloadT hm2
+        have hsame := declReadI32_writeI32_seg_same m1 m2 .output (dstBase + 4 * m) vt hm2
+        rw [show Val.maskToWidth 32 vt = BitVec.ofNat 128 (vals.getD m 0).toNat by
+          rw [hvtEq]; apply BitVec.eq_of_toNat_eq; simp only [Val.maskToWidth, BitVec.toNat_ofNat]] at hsame
+        rw [List.range_succ, List.map_append, List.map_cons, List.map_nil]
+        obtain ⟨fall, call, hall⟩ :=
+          ad_evalStmt_seqStmts_append cp .step (stepSlicesOf L)
+            ((List.range m).map fun j =>
+              CoreStmt.store (outputSliceOf L) (.lit .i32 (BitVec.ofNat 128 (dstBase + 4 * j))) .i32
+                (.loadE .scratch (.lit .i32 (BitVec.ofNat 128 (srcOffFn j))) .i32))
+            [CoreStmt.store (outputSliceOf L) (.lit .i32 (BitVec.ofNat 128 (dstBase + 4 * m))) .i32
+              (.loadE .scratch (.lit .i32 (BitVec.ofNat 128 (srcOffFn m))) .i32)]
+            env env env mem m1 m2 f1 1 c1 cov2 .normal h1
+            (by simpa [seqStmts, outputSliceOf, segSizeOf] using hst2)
+        refine ⟨fall, call, m2, hall, declWriteI32_preserves_WFLayout L m1 m2 .output _ _ hwf1 hm2,
+          fun s hs => (declWriteI32_other_seg m1 m2 .output s _ _ (Ne.symm hs) hm2).trans (hoth1 s hs),
+          fun offR hd => by rw [declReadI32_writeI32_seg_disj m1 m2 .output (dstBase + 4 * m) offR _ hm2 (by omega), hout1 offR (by omega)],
+          fun j hj => by
+            by_cases hjm : j = m
+            · subst hjm; exact hsame
+            · rw [declReadI32_writeI32_seg_disj m1 m2 .output (dstBase + 4 * m) (dstBase + 4 * j) _ hm2 (by omega)]; exact hin1 j (by omega)⟩
+  obtain ⟨f, c, m', hev, hwf', hoth, hout, hpt⟩ := hloop n (Nat.le_refl _)
+  have hrb := readCellsAtOffs_of_pointwise m' .output dstBase vals 0 n (by omega) (fun j _ hj => hpt j (by omega))
+  exact ⟨f, c, m', hev, hwf', hoth, hout, by simpa [adLinearOffs] using hrb⟩
+
 theorem lowerReversibleAdjoint_matches_evalDeclReverseAD
     (L : MemoryLayout) (prog : RevAdProg)
     (hprog : checkRevAdProg prog = true)
@@ -4808,169 +4328,86 @@ theorem lowerReversibleAdjoint_matches_evalDeclReverseAD
     simp only [evalStmt, hS4]
   have hcy4 : envLookup e4 "__ad_custom_y" = some (.scalar flg) :=
     (henv4 "__ad_custom_y" (by decide) (by decide)).trans hcy3
-  -- Step 3: initXBarStmts (writes yBar into scratch[0 .. 4*nState))
-  let initXBarStmts := (List.range prog.nState).map fun i =>
+  -- Step 3: initXBarStmts (writes yBar into scratch[0 .. 4*nState)) via `ad_evalStmt_writeRange`
+  let initXBarStmtFn : Nat → CoreStmt := fun i =>
     let w := prog.lossWeights.getD i 1
     let wBv := Val.maskToWidth 32 (BitVec.ofInt 128 w)
-    let scOff := CoreExpr.lit .i32 (BitVec.ofNat 128 (4 * i))
-    let inOff := CoreExpr.lit .i32 (BitVec.ofNat 128 (8 + 4 * prog.nParam + 4 * i))
     CoreStmt.ifStmt (.binop .i32 .ne (.var "__ad_custom_y") (.lit .i32 0))
-      (.store (scratchSliceOf L) scOff .i32 (.loadE .input inOff .i32))
-      (.store (scratchSliceOf L) scOff .i32 (.lit .i32 wBv))
-  have hInitXStep : ∀ (i : Nat) (hi : i < prog.nState) (env : Env) (m : Mem),
-      m.WFLayout L → (∀ s, s ≠ .scratch → getSeg m s = getSeg m s) →
-      (∀ j, j < i → declReadI32 m .scratch (0 + 4 * j) = some (BitVec.ofNat 128 (yBar.getD j 0).toNat)) →
-      m.input = mem.input → envLookup env "__ad_custom_y" = some (.scalar flg) →
-      ∃ f c m',
-        evalStmt cp f .step (stepSlicesOf L) env m
-          (let w := prog.lossWeights.getD i 1
-           let wBv := Val.maskToWidth 32 (BitVec.ofInt 128 w)
-           CoreStmt.ifStmt (.binop .i32 .ne (.var "__ad_custom_y") (.lit .i32 0))
-             (.store (scratchSliceOf L) (.lit .i32 (BitVec.ofNat 128 (4 * i))) .i32
-               (.loadE .input (.lit .i32 (BitVec.ofNat 128 (8 + 4 * prog.nParam + 4 * i))) .i32))
-             (.store (scratchSliceOf L) (.lit .i32 (BitVec.ofNat 128 (4 * i))) .i32 (.lit .i32 wBv))) =
-          some (env, m', c, .normal) ∧
-        m'.WFLayout L ∧
-        (∀ s, s ≠ .scratch → getSeg m' s = getSeg m s) ∧
-        (∀ offR, (0 + 4 * i) + 4 ≤ offR ∨ offR + 4 ≤ 0 + 4 * i →
-          declReadI32 m' .scratch offR = declReadI32 m .scratch offR) ∧
-        declReadI32 m' .scratch (0 + 4 * i) = some (BitVec.ofNat 128 (yBar.getD i 0).toNat) := by
-    intro i hi env m hwfM _ _ hmIn hcyE
-    have hscWFM : (byteList (getSeg m .scratch)).length = L.scratchBytes := hwfM .scratch
-    rcases hyBar with ⟨hflg0, hyDef⟩ | ⟨flg', hflg', hflgNe, hyIn⟩
-    · have hfeq : flg = 0 := by rw [hflgR] at hflg0; injection hflg0
-      subst hfeq
-      have hcond : evalExpr .step (stepSlicesOf L) env m (.binop .i32 .ne (.var "__ad_custom_y") (.lit .i32 0)) =
-          some (.scalar 0, 0) := by
-        simp only [evalExpr, hcyE, Option.map_some, ad_val_ofTy_i32, scalarOf, evalBinop,
-          show Val.toIntOf .i32 0 = Val.toIntOf .i32 (Val.maskToWidth 32 0) by decide, ne_eq, not_true_eq_false, ↓reduceIte]
-        rfl
-      let w := prog.lossWeights.getD i 1
-      let wBv := Val.maskToWidth 32 (BitVec.ofInt 128 w)
-      have hwLit : evalExpr .step (stepSlicesOf L) env m (.lit .i32 wBv) = some (.scalar (Val.maskToWidth 32 wBv), 0) := by
-        simp [evalExpr, ad_val_ofTy_i32]
-      obtain ⟨m', hm'⟩ := declWriteI32_exists m .scratch (4 * i) (Val.maskToWidth 32 wBv) (by omega)
-      obtain ⟨cov, hst⟩ := ad_evalStmt_storeI32_const cp L env m m' hwfM .scratch (Or.inr (Or.inl rfl))
-        (4 * i) _ _ 0 (by omega) hwLit hm'
-      have hreadSame := ad_declReadI32_writeI32_seg_same m m' .scratch (4 * i) (Val.maskToWidth 32 wBv) hm'
-      have hyi : Val.maskToWidth 32 (Val.maskToWidth 32 wBv) = BitVec.ofNat 128 (yBar.getD i 0).toNat := by
-        subst hyDef
-        have hg : ((List.range prog.nState).map (fun j => BitVec.ofInt 32 (prog.lossWeights.getD j 1))).getD i 0 =
-            BitVec.ofInt 32 w := by
-          rw [List.getD_eq_getElem?_getD, List.getElem?_map, List.getElem?_range hi]; rfl
-        rw [hg]
-        apply BitVec.eq_of_toNat_eq
-        simp only [wBv, Val.maskToWidth, BitVec.toNat_ofNat, BitVec.toNat_ofInt]
-        have hlt1 : (w % ((2 ^ 128 : Nat) : Int)).toNat % 2 ^ 32 < 2 ^ 32 := Nat.mod_lt _ (by decide)
-        rw [Nat.mod_eq_of_lt (by omega : (w % ((2 ^ 128 : Nat) : Int)).toNat % 2 ^ 32 < 2 ^ 128),
-            Nat.mod_mod, Nat.mod_eq_of_lt (by omega : (w % ((2 ^ 128 : Nat) : Int)).toNat % 2 ^ 32 < 2 ^ 128),
-            Nat.mod_mod, Nat.mod_eq_of_lt (by omega : (w % ((2 ^ 32 : Nat) : Int)).toNat < 2 ^ 128)]
-        have hnn : 0 ≤ w % ((2 ^ 128 : Nat) : Int) := Int.emod_nonneg w (by decide)
-        have hdvd : (w % ((2 ^ 128 : Nat) : Int)) % ((2 ^ 32 : Nat) : Int) = w % ((2 ^ 32 : Nat) : Int) :=
-          Int.emod_emod_of_dvd w (by decide)
-        omega
-      rw [hyi] at hreadSame
-      refine ⟨2, 0 ||| cov, m', ad_evalStmt_if_false cp 1 (stepSlicesOf L) env env m m' _ _ _ 0 cov .normal hcond
-          (by simpa [scratchSliceOf, segSizeOf, wBv, w] using hst),
-        ad_declWriteI32_preserves_WF L m m' .scratch _ _ hwfM hm',
-        fun s hs => ad_declWriteI32_other_seg m m' .scratch s _ _ (Ne.symm hs) hm',
-        fun offR hd => ad_declReadI32_writeI32_seg_disj m m' .scratch (4 * i) offR _ hm' (by omega),
-        by simpa using hreadSame⟩
-    · have hfeq : flg = flg' := by rw [hflgR] at hflg'; injection hflg'
-      subst hfeq
-      have hflgLt := declReadI32_toNat_lt mem .input 4 flg hflgR
-      have hne0 : (evalBinop .i32 .ne flg (Val.maskToWidth 32 0)).1 = 1 := by
-        unfold evalBinop
-        have hneI : Val.toIntOf .i32 flg ≠ Val.toIntOf .i32 (Val.maskToWidth 32 0) := by
-          rw [show Val.toIntOf .i32 (Val.maskToWidth 32 0) = 0 by decide]
-          intro h0
-          unfold Val.toIntOf Val.toSigned Val.maskToWidth Ty.scalarWidth Ty.isSigned at h0
-          simp only [show (32 : Nat) ≠ 0 by decide, ↓reduceIte, BitVec.toNat_ofNat] at h0
-          rw [Nat.mod_eq_of_lt hflgLt, Nat.mod_eq_of_lt (by omega : flg.toNat < 2 ^ 128)] at h0
-          split at h0
-          · have : flg.toNat = 0 := by omega
-            exact hflgNe (BitVec.eq_of_toNat_eq (by simpa using this))
-          · omega
-        simp only [hneI, ne_eq, not_false_eq_true, ↓reduceIte]
-      have hcond : ∃ cc, evalExpr .step (stepSlicesOf L) env m (.binop .i32 .ne (.var "__ad_custom_y") (.lit .i32 0)) =
-          some (.scalar 1, cc) :=
-        ⟨_, by simp only [evalExpr, hcyE, Option.map_some, ad_val_ofTy_i32, scalarOf, hne0]; rfl⟩
-      obtain ⟨cc, hcond⟩ := hcond
-      have hyInM : readCellsAtOffs m .input (adLinearOffs (8 + 4 * prog.nParam) prog.nState) = some yBar := by
-        rw [readCellsAtOffs_other_seg mem m .input _ hmIn, hyIn]
-      obtain ⟨vy, hvyR, hvyEq⟩ := readCellsAtOffs_getD m .input _ yBar hyInM i (by rw [adLinearOffs_length]; exact hi)
-      rw [adLinearOffs_getD (8 + 4 * prog.nParam) prog.nState i hi] at hvyR
-      have hvyLt := declReadI32_toNat_lt m .input _ vy hvyR
-      have hloadY := ad_evalExpr_loadI32_const L env m hwfM .input (8 + 4 * prog.nParam + 4 * i) vy (by omega) hvyR
-      obtain ⟨m', hm'⟩ := declWriteI32_exists m .scratch (4 * i) vy (by omega)
-      obtain ⟨cov, hst⟩ := ad_evalStmt_storeI32_const cp L env m m' hwfM .scratch (Or.inr (Or.inl rfl))
-        (4 * i) _ vy 0 (by omega) hloadY hm'
-      have hreadSame := ad_declReadI32_writeI32_seg_same m m' .scratch (4 * i) vy hm'
-      have hyi : Val.maskToWidth 32 vy = BitVec.ofNat 128 (yBar.getD i 0).toNat := by
-        rw [hvyEq]; apply BitVec.eq_of_toNat_eq
-        simp only [Val.maskToWidth, BitVec.toNat_ofNat]
-      rw [hyi] at hreadSame
-      exact ⟨2, cc ||| cov, m', ad_evalStmt_if_true cp 1 (stepSlicesOf L) env env m m' _ _ _ 1 cc cov .normal
-          (by decide) hcond (by simpa [scratchSliceOf, segSizeOf] using hst),
-        ad_declWriteI32_preserves_WF L m m' .scratch _ _ hwfM hm',
-        fun s hs => ad_declWriteI32_other_seg m m' .scratch s _ _ (Ne.symm hs) hm',
-        fun offR hd => ad_declReadI32_writeI32_seg_disj m m' .scratch (4 * i) offR _ hm' (by omega),
-        by simpa using hreadSame⟩
-  -- Run initXBarStmts via induction using hInitXStep
-  have hS5Ex : ∃ f5 c5 m5,
-      evalStmt cp f5 .step (stepSlicesOf L) e4 m4 (seqStmts initXBarStmts) = some (e4, m5, c5, .normal) ∧
-      m5.WFLayout L ∧
-      (∀ s, s ≠ .scratch → getSeg m5 s = getSeg m4 s) ∧
-      readCellsAtOffs m5 .scratch (adLinearOffs 0 prog.nState) = some yBar := by
-    have hloop : ∀ (k : Nat) (hk : k ≤ prog.nState),
-        ∃ f c m',
-          evalStmt cp f .step (stepSlicesOf L) e4 m4 (seqStmts ((List.range k).map fun i =>
-            let w := prog.lossWeights.getD i 1
-            let wBv := Val.maskToWidth 32 (BitVec.ofInt 128 w)
-            CoreStmt.ifStmt (.binop .i32 .ne (.var "__ad_custom_y") (.lit .i32 0))
-              (.store (scratchSliceOf L) (.lit .i32 (BitVec.ofNat 128 (4 * i))) .i32
-                (.loadE .input (.lit .i32 (BitVec.ofNat 128 (8 + 4 * prog.nParam + 4 * i))) .i32))
-              (.store (scratchSliceOf L) (.lit .i32 (BitVec.ofNat 128 (4 * i))) .i32 (.lit .i32 wBv)))) =
-            some (e4, m', c, .normal) ∧
-          m'.WFLayout L ∧
-          (∀ s, s ≠ .scratch → getSeg m' s = getSeg m4 s) ∧
-          (∀ j, j < k → declReadI32 m' .scratch (0 + 4 * j) = some (BitVec.ofNat 128 (yBar.getD j 0).toNat)) := by
-      intro k
-      induction k with
-      | zero => intro _; exact ⟨1, 0, m4, rfl, hwf4, fun _ _ => rfl, fun j hj => by omega⟩
-      | succ m ih =>
-          intro hle
-          obtain ⟨f1, c1, m1, h1, hwf1, hoth1, hin1⟩ := ih (by omega)
-          have hm1In : m1.input = mem.input := (hoth1 .input (by decide)).trans hin4
-          obtain ⟨f2, c2, m2, h2, hwf2, hoth2, hdisj2, hset2⟩ :=
-            hInitXStep m (by omega) e4 m1 hwf1 (fun _ _ => rfl) hin1 hm1In hcy4
-          rw [List.range_succ, List.map_append, List.map_cons, List.map_nil]
-          obtain ⟨fall, call, hall⟩ :=
-            ad_evalStmt_seqStmts_append cp .step (stepSlicesOf L)
-              ((List.range m).map fun i =>
-                let w := prog.lossWeights.getD i 1
-                let wBv := Val.maskToWidth 32 (BitVec.ofInt 128 w)
-                CoreStmt.ifStmt (.binop .i32 .ne (.var "__ad_custom_y") (.lit .i32 0))
-                  (.store (scratchSliceOf L) (.lit .i32 (BitVec.ofNat 128 (4 * i))) .i32
-                    (.loadE .input (.lit .i32 (BitVec.ofNat 128 (8 + 4 * prog.nParam + 4 * i))) .i32))
-                  (.store (scratchSliceOf L) (.lit .i32 (BitVec.ofNat 128 (4 * i))) .i32 (.lit .i32 wBv)))
-              [let w := prog.lossWeights.getD m 1
-               let wBv := Val.maskToWidth 32 (BitVec.ofInt 128 w)
-               CoreStmt.ifStmt (.binop .i32 .ne (.var "__ad_custom_y") (.lit .i32 0))
-                 (.store (scratchSliceOf L) (.lit .i32 (BitVec.ofNat 128 (4 * m))) .i32
-                   (.loadE .input (.lit .i32 (BitVec.ofNat 128 (8 + 4 * prog.nParam + 4 * m))) .i32))
-                 (.store (scratchSliceOf L) (.lit .i32 (BitVec.ofNat 128 (4 * m))) .i32 (.lit .i32 wBv))]
-              e4 e4 e4 m4 m1 m2 f1 f2 c1 c2 .normal h1 (by simpa [seqStmts] using h2)
-          refine ⟨fall, call, m2, hall, hwf2, fun s hs => (hoth2 s hs).trans (hoth1 s hs), ?_⟩
-          intro j hj
-          by_cases hjm : j = m
-          · subst hjm; exact hset2
-          · rw [hdisj2 (0 + 4 * j) (by omega)]; exact hin1 j (by omega)
-    obtain ⟨f5, c5, m5, h5, hwf5, hoth5, hpt5⟩ := hloop prog.nState (Nat.le_refl _)
-    have hrb := readCellsAtOffs_of_pointwise m5 .scratch 0 yBar 0 prog.nState (by omega)
-      (fun j _ hj => hpt5 j (by omega))
-    simpa [adLinearOffs] using ⟨f5, c5, m5, h5, hwf5, hoth5, hrb⟩
-  obtain ⟨f5, c5, m5, hS5, hwf5, hoth5, hyB5⟩ := hS5Ex
+      (.store (scratchSliceOf L) (.lit .i32 (BitVec.ofNat 128 (4 * i))) .i32
+        (.loadE .input (.lit .i32 (BitVec.ofNat 128 (8 + 4 * prog.nParam + 4 * i))) .i32))
+      (.store (scratchSliceOf L) (.lit .i32 (BitVec.ofNat 128 (4 * i))) .i32 (.lit .i32 wBv))
+  obtain ⟨f5, c5, m5, hS5, hwf5, hoth5, _, hpt5⟩ :=
+    ad_evalStmt_writeRange cp L .scratch (Or.inl rfl) 0 prog.nState
+      (by simp [segSizeOf]; omega) initXBarStmtFn yBar hyBarLen e4 m4 hwf4
+      (fun i hi m hwfM hothM _ => by
+        have hscWFM : (byteList (getSeg m .scratch)).length = L.scratchBytes := hwfM .scratch
+        have hmIn : m.input = mem.input := (hothM .input (by decide)).trans hin4
+        rcases hyBar with ⟨hflg0, hyDef⟩ | ⟨flg', hflg', hflgNe, hyIn⟩
+        · have hfeq : flg = 0 := by rw [hflgR] at hflg0; injection hflg0
+          subst hfeq
+          have hcond : evalExpr .step (stepSlicesOf L) e4 m (.binop .i32 .ne (.var "__ad_custom_y") (.lit .i32 0)) =
+              some (.scalar 0, 0) := by
+            simp only [evalExpr, hcy4, Option.map_some, ad_val_ofTy_i32, scalarOf, evalBinop,
+              show Val.toIntOf .i32 0 = Val.toIntOf .i32 (Val.maskToWidth 32 0) by decide, ne_eq, not_true_eq_false, ↓reduceIte]; rfl
+          let w := prog.lossWeights.getD i 1
+          let wBv := Val.maskToWidth 32 (BitVec.ofInt 128 w)
+          have hwLit : evalExpr .step (stepSlicesOf L) e4 m (.lit .i32 wBv) = some (.scalar (Val.maskToWidth 32 wBv), 0) := by
+            simp [evalExpr, ad_val_ofTy_i32]
+          obtain ⟨m', hm'⟩ := declWriteI32_exists m .scratch (4 * i) (Val.maskToWidth 32 wBv) (by omega)
+          obtain ⟨cov, hst⟩ := ad_evalStmt_storeI32_const cp L e4 m m' hwfM .scratch (Or.inr (Or.inl rfl))
+            (4 * i) _ _ 0 (by omega) hwLit hm'
+          have hreadSame := declReadI32_writeI32_seg_same m m' .scratch (4 * i) (Val.maskToWidth 32 wBv) hm'
+          have hyi : Val.maskToWidth 32 (Val.maskToWidth 32 wBv) = BitVec.ofNat 128 (yBar.getD i 0).toNat := by
+            subst hyDef
+            have hg : ((List.range prog.nState).map (fun j => BitVec.ofInt 32 (prog.lossWeights.getD j 1))).getD i 0 = BitVec.ofInt 32 w := by
+              rw [List.getD_eq_getElem?_getD, List.getElem?_map, List.getElem?_range hi]; rfl
+            rw [hg, ← bv32_ofInt_mask32 w]
+            apply BitVec.eq_of_toNat_eq; simp only [wBv, Val.maskToWidth, BitVec.toNat_ofNat]
+          rw [hyi] at hreadSame
+          refine ⟨2, 0 ||| cov, m', ad_evalStmt_if_false cp 1 (stepSlicesOf L) e4 e4 m m' _ _ _ 0 cov .normal hcond
+              (by simpa [scratchSliceOf, segSizeOf, wBv, w] using hst),
+            declWriteI32_preserves_WFLayout L m m' .scratch _ _ hwfM hm',
+            fun s hs => declWriteI32_other_seg m m' .scratch s _ _ (Ne.symm hs) hm',
+            fun offR hd => declReadI32_writeI32_seg_disj m m' .scratch (4 * i) offR _ hm' (by omega),
+            by simpa using hreadSame⟩
+        · have hfeq : flg = flg' := by rw [hflgR] at hflg'; injection hflg'
+          subst hfeq
+          have hflgLt := declReadI32_toNat_lt mem .input 4 flg hflgR
+          have hne0 : (evalBinop .i32 .ne flg (Val.maskToWidth 32 0)).1 = 1 := by
+            unfold evalBinop
+            have hneI : Val.toIntOf .i32 flg ≠ Val.toIntOf .i32 (Val.maskToWidth 32 0) := by
+              rw [show Val.toIntOf .i32 (Val.maskToWidth 32 0) = 0 by decide]
+              intro h0; unfold Val.toIntOf Val.toSigned Val.maskToWidth Ty.scalarWidth Ty.isSigned at h0
+              simp only [show (32 : Nat) ≠ 0 by decide, ↓reduceIte, BitVec.toNat_ofNat] at h0
+              rw [Nat.mod_eq_of_lt hflgLt, Nat.mod_eq_of_lt (by omega : flg.toNat < 2 ^ 128)] at h0
+              split at h0
+              · have : flg.toNat = 0 := by omega
+                exact hflgNe (BitVec.eq_of_toNat_eq (by simpa using this))
+              · omega
+            simp only [hneI, ne_eq, not_false_eq_true, ↓reduceIte]
+          have hcond : ∃ cc, evalExpr .step (stepSlicesOf L) e4 m (.binop .i32 .ne (.var "__ad_custom_y") (.lit .i32 0)) = some (.scalar 1, cc) :=
+            ⟨_, by simp only [evalExpr, hcy4, Option.map_some, ad_val_ofTy_i32, scalarOf, hne0]; rfl⟩
+          obtain ⟨cc, hcond⟩ := hcond
+          have hyInM : readCellsAtOffs m .input (adLinearOffs (8 + 4 * prog.nParam) prog.nState) = some yBar := by
+            rw [readCellsAtOffs_other_seg mem m .input _ hmIn, hyIn]
+          obtain ⟨vy, hvyR, hvyEq⟩ := readCellsAtOffs_getD m .input _ yBar hyInM i (by rw [adLinearOffs_length]; exact hi)
+          rw [adLinearOffs_getD (8 + 4 * prog.nParam) prog.nState i hi] at hvyR
+          have hloadY := ad_evalExpr_loadI32_const L e4 m hwfM .input (8 + 4 * prog.nParam + 4 * i) vy (by omega) hvyR
+          obtain ⟨m', hm'⟩ := declWriteI32_exists m .scratch (4 * i) vy (by omega)
+          obtain ⟨cov, hst⟩ := ad_evalStmt_storeI32_const cp L e4 m m' hwfM .scratch (Or.inr (Or.inl rfl))
+            (4 * i) _ vy 0 (by omega) hloadY hm'
+          have hreadSame := declReadI32_writeI32_seg_same m m' .scratch (4 * i) vy hm'
+          rw [show Val.maskToWidth 32 vy = BitVec.ofNat 128 (yBar.getD i 0).toNat by
+            rw [hvyEq]; apply BitVec.eq_of_toNat_eq; simp only [Val.maskToWidth, BitVec.toNat_ofNat]] at hreadSame
+          exact ⟨2, cc ||| cov, m', ad_evalStmt_if_true cp 1 (stepSlicesOf L) e4 e4 m m' _ _ _ 1 cc cov .normal
+              (by decide) hcond (by simpa [scratchSliceOf, segSizeOf] using hst),
+            declWriteI32_preserves_WFLayout L m m' .scratch _ _ hwfM hm',
+            fun s hs => declWriteI32_other_seg m m' .scratch s _ _ (Ne.symm hs) hm',
+            fun offR hd => declReadI32_writeI32_seg_disj m m' .scratch (4 * i) offR _ hm' (by omega),
+            by simpa using hreadSame⟩)
+      prog.nState (Nat.le_refl _)
+  have hyB5 : readCellsAtOffs m5 .scratch (adLinearOffs 0 prog.nState) = some yBar := by
+    simpa [adLinearOffs] using readCellsAtOffs_of_pointwise m5 .scratch 0 yBar 0 prog.nState (by omega) (fun j _ hj => hpt5 j (by omega))
   -- Step 4: zeroThetaBarStmts (writes 0s into scratch[4*nState .. 4*(nState + nParam)))
   let zeroThetaBarStmts := (List.range prog.nParam).map fun j =>
     CoreStmt.store (scratchSliceOf L) (.lit .i32 (BitVec.ofNat 128 (4 * (prog.nState + j)))) .i32 (.lit .i32 0)
@@ -4978,41 +4415,31 @@ theorem lowerReversibleAdjoint_matches_evalDeclReverseAD
     ad_evalStmt_writeRange cp L .scratch (Or.inl rfl) (4 * prog.nState) prog.nParam
       (by simp [segSizeOf]; omega)
       (fun j => .store (scratchSliceOf L) (.lit .i32 (BitVec.ofNat 128 (4 * (prog.nState + j)))) .i32 (.lit .i32 0))
-      (List.replicate prog.nParam 0) (by simp)
-      (fun j hj env m hwfM _ _ => by
+      (List.replicate prog.nParam 0) (by simp) e4 m5 hwf5
+      (fun j hj m hwfM _ _ => by
         have hscWFM : (byteList (getSeg m .scratch)).length = L.scratchBytes := hwfM .scratch
-        have h0Lit : evalExpr .step (stepSlicesOf L) env m (.lit .i32 0) = some (.scalar (Val.maskToWidth 32 0), 0) := by
+        have h0Lit : evalExpr .step (stepSlicesOf L) e4 m (.lit .i32 0) = some (.scalar (Val.maskToWidth 32 0), 0) := by
           simp [evalExpr, Val.ofTy, Ty.scalarWidth]
         obtain ⟨m', hm'⟩ := declWriteI32_exists m .scratch (4 * (prog.nState + j)) (Val.maskToWidth 32 0) (by omega)
-        obtain ⟨cov, hst⟩ := ad_evalStmt_storeI32_const cp L env m m' hwfM .scratch (Or.inr (Or.inl rfl))
+        obtain ⟨cov, hst⟩ := ad_evalStmt_storeI32_const cp L e4 m m' hwfM .scratch (Or.inr (Or.inl rfl))
           (4 * (prog.nState + j)) _ _ 0 (by omega) h0Lit hm'
-        have hsame := ad_declReadI32_writeI32_seg_same m m' .scratch (4 * (prog.nState + j)) (Val.maskToWidth 32 0) hm'
+        have hsame := declReadI32_writeI32_seg_same m m' .scratch (4 * (prog.nState + j)) (Val.maskToWidth 32 0) hm'
         have hrep0 : (List.replicate prog.nParam (0 : BitVec 32)).getD j 0 = 0 := by
           rw [List.getD_eq_getElem?_getD, List.getElem?_replicate]; simp [hj]
         rw [hrep0]
         refine ⟨1, cov, m', by simpa [scratchSliceOf, segSizeOf] using hst,
-          ad_declWriteI32_preserves_WF L m m' .scratch _ _ hwfM hm',
-          fun s hs => ad_declWriteI32_other_seg m m' .scratch s _ _ (Ne.symm hs) hm',
-          fun offR hd => ad_declReadI32_writeI32_seg_disj m m' .scratch (4 * (prog.nState + j)) offR _ hm' (by omega),
+          declWriteI32_preserves_WFLayout L m m' .scratch _ _ hwfM hm',
+          fun s hs => declWriteI32_other_seg m m' .scratch s _ _ (Ne.symm hs) hm',
+          fun offR hd => declReadI32_writeI32_seg_disj m m' .scratch (4 * (prog.nState + j)) offR _ hm' (by omega),
           by rw [show 4 * prog.nState + 4 * j = 4 * (prog.nState + j) by omega]; simpa [Val.maskToWidth] using hsame⟩)
-      prog.nParam (Nat.le_refl _) e4 m5 hwf5
+      prog.nParam (Nat.le_refl _)
   have hθB6 : readCellsAtOffs m6 .scratch (adLinearOffs (4 * prog.nState) prog.nParam) =
       some (List.replicate prog.nParam 0) := by
     have hrb := readCellsAtOffs_of_pointwise m6 .scratch (4 * prog.nState) (List.replicate prog.nParam 0) 0 prog.nParam
       (by simp) (fun j _ hj => by simp at hj; exact hpt6 j hj)
     simpa [adLinearOffs] using hrb
   have hyB6 : readCellsAtOffs m6 .scratch (adLinearOffs 0 prog.nState) = some yBar := by
-    have hagree : ∀ o ∈ adLinearOffs 0 prog.nState, declReadI32 m6 .scratch o = declReadI32 m5 .scratch o := by
-      intro o ho
-      have hb := adLinearOffs_mem_bounds 0 prog.nState o ho
-      exact hout6 o (Or.inr (by omega))
-    have hEq : ∀ offs, (∀ o ∈ offs, declReadI32 m6 .scratch o = declReadI32 m5 .scratch o) →
-        readCellsAtOffs m6 .scratch offs = readCellsAtOffs m5 .scratch offs := by
-      intro offs ha
-      induction offs with
-      | nil => rfl
-      | cons o r ih => simp only [readCellsAtOffs, ha o (by simp), ih (fun o' ho' => ha o' (by simp [ho']))]
-    rw [hEq _ hagree, hyB5]
+    rw [readCellsAtOffs_congr m5 m6 .scratch _ (fun o ho => hout6 o (Or.inr (by have := adLinearOffs_mem_bounds 0 prog.nState o ho; omega))), hyB5]
   have hx6 : readCellsAtOffs m6 .state (adLinearOffs 4 prog.nState) = some (evalRevRolloutFwd prog.ops θ T x0) := by
     rw [readCellsAtOffs_other_seg m4 m6 .state _ ((hoth6 .state (by decide)).trans (hoth5 .state (by decide))), hx4]
   -- Step 5: lossLoop & store output[0] := __ad_loss
@@ -5096,135 +4523,18 @@ theorem lowerReversibleAdjoint_matches_evalDeclReverseAD
     rw [readCellsAtOffs_length m8 .scratch _ θBar hθb8, adLinearOffs_length]
   have hxBar0Len : xBar0.length = prog.nState := by
     rw [readCellsAtOffs_length m8 .scratch _ xBar0 hxb8, adLinearOffs_length]
-  -- Step 7: copyThetaOut (scratch[4*(nState+j)] -> output[4+4*j])
-  let copyThetaOut := (List.range prog.nParam).map fun j =>
-    CoreStmt.store (outputSliceOf L) (.lit .i32 (BitVec.ofNat 128 (4 + 4 * j))) .i32
-      (.loadE .scratch (.lit .i32 (BitVec.ofNat 128 (4 * (prog.nState + j)))) .i32)
-  have hCopyThetaEx : ∃ f10 c10 m9,
-      evalStmt cp f10 .step (stepSlicesOf L) e8 m8 (seqStmts copyThetaOut) = some (e8, m9, c10, .normal) ∧
-      m9.WFLayout L ∧
-      (∀ s, s ≠ .output → getSeg m9 s = getSeg m8 s) ∧
-      declReadI32 m9 .output 0 = declReadI32 m8 .output 0 ∧
-      readCellsAtOffs m9 .output (adLinearOffs 4 prog.nParam) = some θBar := by
-    have hloop : ∀ (k : Nat) (hk : k ≤ prog.nParam),
-        ∃ f c m',
-          evalStmt cp f .step (stepSlicesOf L) e8 m8 (seqStmts ((List.range k).map fun j =>
-            CoreStmt.store (outputSliceOf L) (.lit .i32 (BitVec.ofNat 128 (4 + 4 * j))) .i32
-              (.loadE .scratch (.lit .i32 (BitVec.ofNat 128 (4 * (prog.nState + j)))) .i32))) =
-            some (e8, m', c, .normal) ∧
-          m'.WFLayout L ∧
-          (∀ s, s ≠ .output → getSeg m' s = getSeg m8 s) ∧
-          (∀ offR, 4 + 4 * k ≤ offR ∨ offR + 4 ≤ 4 → declReadI32 m' .output offR = declReadI32 m8 .output offR) ∧
-          (∀ j, j < k → declReadI32 m' .output (4 + 4 * j) = some (BitVec.ofNat 128 (θBar.getD j 0).toNat)) := by
-      intro k
-      induction k with
-      | zero => intro _; exact ⟨1, 0, m8, rfl, hwf8, fun _ _ => rfl, fun _ _ => rfl, fun j hj => by omega⟩
-      | succ m ih =>
-          intro hle
-          obtain ⟨f1, c1, m1, h1, hwf1, hoth1, hout1, hin1⟩ := ih (by omega)
-          have hθb1 : readCellsAtOffs m1 .scratch (adLinearOffs (4 * prog.nState) prog.nParam) = some θBar := by
-            rw [readCellsAtOffs_other_seg m8 m1 .scratch _ (hoth1 .scratch (by decide)), hθb8]
-          obtain ⟨vt, hvtR, hvtEq⟩ := readCellsAtOffs_getD m1 .scratch _ θBar hθb1 m (by rw [adLinearOffs_length]; omega)
-          rw [adLinearOffs_getD (4 * prog.nState) prog.nParam m (by omega),
-              show 4 * prog.nState + 4 * m = 4 * (prog.nState + m) by omega] at hvtR
-          have hvtLt := declReadI32_toNat_lt m1 .scratch _ vt hvtR
-          have hloadT := ad_evalExpr_loadI32_const L e8 m1 hwf1 .scratch (4 * (prog.nState + m)) vt (by omega) hvtR
-          have houtWF1 : (byteList (getSeg m1 .output)).length = L.outputBytes := hwf1 .output
-          obtain ⟨m2, hm2⟩ := declWriteI32_exists m1 .output (4 + 4 * m) vt (by omega)
-          obtain ⟨cov2, hst2⟩ := ad_evalStmt_storeI32_const cp L e8 m1 m2 hwf1 .output (Or.inr (Or.inr (Or.inl rfl)))
-            (4 + 4 * m) _ vt 0 (by omega) hloadT hm2
-          have hsame := ad_declReadI32_writeI32_seg_same m1 m2 .output (4 + 4 * m) vt hm2
-          have hveq : Val.maskToWidth 32 vt = BitVec.ofNat 128 (θBar.getD m 0).toNat := by
-            rw [hvtEq]; apply BitVec.eq_of_toNat_eq
-            simp only [Val.maskToWidth, BitVec.toNat_ofNat]
-          rw [hveq] at hsame
-          rw [List.range_succ, List.map_append, List.map_cons, List.map_nil]
-          obtain ⟨fall, call, hall⟩ :=
-            ad_evalStmt_seqStmts_append cp .step (stepSlicesOf L)
-              ((List.range m).map fun j =>
-                CoreStmt.store (outputSliceOf L) (.lit .i32 (BitVec.ofNat 128 (4 + 4 * j))) .i32
-                  (.loadE .scratch (.lit .i32 (BitVec.ofNat 128 (4 * (prog.nState + j)))) .i32))
-              [CoreStmt.store (outputSliceOf L) (.lit .i32 (BitVec.ofNat 128 (4 + 4 * m))) .i32
-                (.loadE .scratch (.lit .i32 (BitVec.ofNat 128 (4 * (prog.nState + m)))) .i32)]
-              e8 e8 e8 m8 m1 m2 f1 1 c1 cov2 .normal h1
-              (by simpa [seqStmts, outputSliceOf, segSizeOf] using hst2)
-          refine ⟨fall, call, m2, hall, ad_declWriteI32_preserves_WF L m1 m2 .output _ _ hwf1 hm2,
-            fun s hs => (ad_declWriteI32_other_seg m1 m2 .output s _ _ (Ne.symm hs) hm2).trans (hoth1 s hs),
-            fun offR hd => by rw [ad_declReadI32_writeI32_seg_disj m1 m2 .output (4 + 4 * m) offR _ hm2 (by omega), hout1 offR (by omega)],
-            fun j hj => by
-              by_cases hjm : j = m
-              · subst hjm; exact hsame
-              · rw [ad_declReadI32_writeI32_seg_disj m1 m2 .output (4 + 4 * m) (4 + 4 * j) _ hm2 (by omega)]; exact hin1 j (by omega)⟩
-    obtain ⟨f10, c10, m9, h10, hwf9, hoth9, hout9, hpt9⟩ := hloop prog.nParam (Nat.le_refl _)
-    have hrb := readCellsAtOffs_of_pointwise m9 .output 4 θBar 0 prog.nParam (by omega)
-      (fun j _ hj => hpt9 j (by omega))
-    exact ⟨f10, c10, m9, h10, hwf9, hoth9, hout9 0 (Or.inr (by decide)), by simpa [adLinearOffs] using hrb⟩
-  obtain ⟨f10, c10, m9, hS10, hwf9, hoth9, hout0_9, hθOut9⟩ := hCopyThetaEx
-  -- Step 8: copyXBarOut (scratch[4*i] -> output[4 + 4*nParam + 4*i])
-  let copyXBarOut := (List.range prog.nState).map fun i =>
-    CoreStmt.store (outputSliceOf L) (.lit .i32 (BitVec.ofNat 128 (4 + 4 * prog.nParam + 4 * i))) .i32
-      (.loadE .scratch (.lit .i32 (BitVec.ofNat 128 (4 * i))) .i32)
+  -- Step 7 & 8: copyThetaOut + copyXBarOut (via `ad_evalStmt_copyScratchToOutput`)
+  obtain ⟨f10, c10, m9, hS10, hwf9, hoth9, hout9, hθOut9⟩ :=
+    ad_evalStmt_copyScratchToOutput cp L e8 m8 hwf8 (4 * prog.nState) 4 prog.nParam
+      (fun j => 4 * (prog.nState + j)) θBar (fun j _ => by omega) (by omega) (by omega) hU32.2.2.2 hU32.2.2.1 hθb8
+  have hout0_9 : declReadI32 m9 .output 0 = declReadI32 m8 .output 0 := hout9 0 (Or.inr (by decide))
   have hxb9 : readCellsAtOffs m9 .scratch (adLinearOffs 0 prog.nState) = some xBar0 := by
     rw [readCellsAtOffs_other_seg m8 m9 .scratch _ (hoth9 .scratch (by decide)), hxb8]
-  have hCopyXBarEx : ∃ f11 c11 m10,
-      evalStmt cp f11 .step (stepSlicesOf L) e8 m9 (seqStmts copyXBarOut) = some (e8, m10, c11, .normal) ∧
-      m10.WFLayout L ∧
-      (∀ s, s ≠ .output → getSeg m10 s = getSeg m9 s) ∧
-      (∀ offR, offR + 4 ≤ 4 + 4 * prog.nParam → declReadI32 m10 .output offR = declReadI32 m9 .output offR) ∧
-      readCellsAtOffs m10 .output (adLinearOffs (4 + 4 * prog.nParam) prog.nState) = some xBar0 := by
-    have hloop : ∀ (k : Nat) (hk : k ≤ prog.nState),
-        ∃ f c m',
-          evalStmt cp f .step (stepSlicesOf L) e8 m9 (seqStmts ((List.range k).map fun i =>
-            CoreStmt.store (outputSliceOf L) (.lit .i32 (BitVec.ofNat 128 (4 + 4 * prog.nParam + 4 * i))) .i32
-              (.loadE .scratch (.lit .i32 (BitVec.ofNat 128 (4 * i))) .i32))) =
-            some (e8, m', c, .normal) ∧
-          m'.WFLayout L ∧
-          (∀ s, s ≠ .output → getSeg m' s = getSeg m9 s) ∧
-          (∀ offR, offR + 4 ≤ 4 + 4 * prog.nParam → declReadI32 m' .output offR = declReadI32 m9 .output offR) ∧
-          (∀ i, i < k → declReadI32 m' .output (4 + 4 * prog.nParam + 4 * i) = some (BitVec.ofNat 128 (xBar0.getD i 0).toNat)) := by
-      intro k
-      induction k with
-      | zero => intro _; exact ⟨1, 0, m9, rfl, hwf9, fun _ _ => rfl, fun _ _ => rfl, fun i hi => by omega⟩
-      | succ m ih =>
-          intro hle
-          obtain ⟨f1, c1, m1, h1, hwf1, hoth1, hout1, hin1⟩ := ih (by omega)
-          have hxb1 : readCellsAtOffs m1 .scratch (adLinearOffs 0 prog.nState) = some xBar0 := by
-            rw [readCellsAtOffs_other_seg m9 m1 .scratch _ (hoth1 .scratch (by decide)), hxb9]
-          obtain ⟨vx, hvxR, hvxEq⟩ := readCellsAtOffs_getD m1 .scratch _ xBar0 hxb1 m (by rw [adLinearOffs_length]; omega)
-          rw [adLinearOffs_getD 0 prog.nState m (by omega), Nat.zero_add] at hvxR
-          have hvxLt := declReadI32_toNat_lt m1 .scratch _ vx hvxR
-          have hloadX := ad_evalExpr_loadI32_const L e8 m1 hwf1 .scratch (4 * m) vx (by omega) hvxR
-          have houtWF1 : (byteList (getSeg m1 .output)).length = L.outputBytes := hwf1 .output
-          obtain ⟨m2, hm2⟩ := declWriteI32_exists m1 .output (4 + 4 * prog.nParam + 4 * m) vx (by omega)
-          obtain ⟨cov2, hst2⟩ := ad_evalStmt_storeI32_const cp L e8 m1 m2 hwf1 .output (Or.inr (Or.inr (Or.inl rfl)))
-            (4 + 4 * prog.nParam + 4 * m) _ vx 0 (by omega) hloadX hm2
-          have hsame := ad_declReadI32_writeI32_seg_same m1 m2 .output (4 + 4 * prog.nParam + 4 * m) vx hm2
-          have hveq : Val.maskToWidth 32 vx = BitVec.ofNat 128 (xBar0.getD m 0).toNat := by
-            rw [hvxEq]; apply BitVec.eq_of_toNat_eq
-            simp only [Val.maskToWidth, BitVec.toNat_ofNat]
-          rw [hveq] at hsame
-          rw [List.range_succ, List.map_append, List.map_cons, List.map_nil]
-          obtain ⟨fall, call, hall⟩ :=
-            ad_evalStmt_seqStmts_append cp .step (stepSlicesOf L)
-              ((List.range m).map fun i =>
-                CoreStmt.store (outputSliceOf L) (.lit .i32 (BitVec.ofNat 128 (4 + 4 * prog.nParam + 4 * i))) .i32
-                  (.loadE .scratch (.lit .i32 (BitVec.ofNat 128 (4 * i))) .i32))
-              [CoreStmt.store (outputSliceOf L) (.lit .i32 (BitVec.ofNat 128 (4 + 4 * prog.nParam + 4 * m))) .i32
-                (.loadE .scratch (.lit .i32 (BitVec.ofNat 128 (4 * m))) .i32)]
-              e8 e8 e8 m9 m1 m2 f1 1 c1 cov2 .normal h1
-              (by simpa [seqStmts, outputSliceOf, segSizeOf] using hst2)
-          refine ⟨fall, call, m2, hall, ad_declWriteI32_preserves_WF L m1 m2 .output _ _ hwf1 hm2,
-            fun s hs => (ad_declWriteI32_other_seg m1 m2 .output s _ _ (Ne.symm hs) hm2).trans (hoth1 s hs),
-            fun offR hd => by rw [ad_declReadI32_writeI32_seg_disj m1 m2 .output (4 + 4 * prog.nParam + 4 * m) offR _ hm2 (by omega), hout1 offR hd],
-            fun i hi => by
-              by_cases him : i = m
-              · subst him; exact hsame
-              · rw [ad_declReadI32_writeI32_seg_disj m1 m2 .output (4 + 4 * prog.nParam + 4 * m) (4 + 4 * prog.nParam + 4 * i) _ hm2 (by omega)]; exact hin1 i (by omega)⟩
-    obtain ⟨f11, c11, m10, h11, hwf10, hoth10, hout10, hpt10⟩ := hloop prog.nState (Nat.le_refl _)
-    have hrb := readCellsAtOffs_of_pointwise m10 .output (4 + 4 * prog.nParam) xBar0 0 prog.nState (by omega)
-      (fun i _ hi => hpt10 i (by omega))
-    exact ⟨f11, c11, m10, h11, hwf10, hoth10, hout10, by simpa [adLinearOffs] using hrb⟩
-  obtain ⟨f11, c11, m10, hS11, hwf10, hoth10, hout10, hxBarOut10⟩ := hCopyXBarEx
+  obtain ⟨f11, c11, m10, hS11, hwf10, hoth10, hout10All, hxBarOut10⟩ :=
+    ad_evalStmt_copyScratchToOutput cp L e8 m9 hwf9 0 (4 + 4 * prog.nParam) prog.nState
+      (fun i => 4 * i) xBar0 (fun i _ => by omega) (by omega) (by omega) hU32.2.2.2 hU32.2.2.1 hxb9
+  have hout10 : ∀ offR, offR + 4 ≤ 4 + 4 * prog.nParam → declReadI32 m10 .output offR = declReadI32 m9 .output offR :=
+    fun offR h => hout10All offR (Or.inr h)
   -- Step 9: returnStmt (.var "__ad_loss")
   have hLoss8 : envLookup e8 "__ad_loss" = some (.scalar (BitVec.ofNat 128 (dotBv32 yBar (evalRevRolloutFwd prog.ops θ T x0)).toNat)) := by
     rw [henv8 "__ad_loss" (by decide) (by decide), hLossLu, hLossV_eq]
@@ -5253,13 +4563,7 @@ theorem lowerReversibleAdjoint_matches_evalDeclReverseAD
     rw [hout10 0 (by omega), hout0_9, show declReadI32 m8 .output 0 = declReadI32 m7 .output 0 from by
       simp only [declReadI32, getSeg, hout8]; rfl, hout0_7]
   have hθOut10 : readCellsAtOffs m10 .output (adLinearOffs 4 prog.nParam) = some θBar := by
-    have hEq : ∀ offs, (∀ o ∈ offs, declReadI32 m10 .output o = declReadI32 m9 .output o) →
-        readCellsAtOffs m10 .output offs = readCellsAtOffs m9 .output offs := by
-      intro offs ha
-      induction offs with
-      | nil => rfl
-      | cons o r ih => simp only [readCellsAtOffs, ha o (by simp), ih (fun o' ho' => ha o' (by simp [ho']))]
-    rw [hEq _ (fun o ho => hout10 o (by have := adLinearOffs_mem_bounds 4 prog.nParam o ho; omega)), hθOut9]
+    rw [readCellsAtOffs_congr m9 m10 .output _ (fun o ho => hout10 o (by have := adLinearOffs_mem_bounds 4 prog.nParam o ho; omega)), hθOut9]
   refine ⟨g1, m10, d1, ?_, hwf10, hx10, hx0Eq, hout0_10, hθOut10, hxBarOut10⟩
   unfold evalStep
   have hlu : lookupFn cp "step_adjoint" = some fn := rfl

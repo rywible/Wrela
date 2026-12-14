@@ -373,21 +373,6 @@ theorem withTable_WF (prog : CoreProg) (m : Mem) (hwf : m.WF) :
   | evalSeg => exact hwf .evalSeg
   | scratch => exact hwf .scratch
 
-theorem encodeLE_decodeLE_bytes : ∀ (bs : List UInt8),
-    (encodeLE bs.length (decodeLE (bs.map UInt8.toNat))).map UInt8.ofNat = bs
-  | [] => rfl
-  | b :: bs => by
-      simp only [List.length_cons, List.map_cons, decodeLE, encodeLE]
-      have hmod : (b.toNat + 256 * decodeLE (bs.map UInt8.toNat)) % 256 = b.toNat := by
-        rw [Nat.add_mul_mod_self_left, Nat.mod_eq_of_lt b.toNat_lt]
-      have hdiv : (b.toNat + 256 * decodeLE (bs.map UInt8.toNat)) / 256 =
-          decodeLE (bs.map UInt8.toNat) := by
-        rw [Nat.add_mul_div_left _ _ (by decide), Nat.div_eq_of_lt b.toNat_lt,
-          Nat.zero_add]
-      rw [hmod, hdiv, encodeLE_decodeLE_bytes bs]
-      congr 1
-      exact UInt8.ofNat_toNat
-
 theorem initialMem_withTable_dataSeg (bs : ByteArray) :
     WVal.writeLE (List.replicate 65536 0) 2048 4096
       (WVal.readLE (byteList (paddedTable bs)) 0 4096) =
@@ -1403,19 +1388,6 @@ theorem fixMul_i32_eq_clamp (a b : BitVec 32) :
   simp [Nat.mod_eq_of_lt hlt128]
 
 /-! ## 5. v128 lane equivalences (`Eval.evalLane` ≡ `WasmAudit`) -/
-
-theorem encodeLE_getD_eq : ∀ (n v i : Nat), i < n →
-    (encodeLE n v).getD i 0 = (v / 2 ^ (8 * i)) % 256
-  | 0, _, _, hi => by omega
-  | n + 1, v, 0, _ => by simp [encodeLE]
-  | n + 1, v, i + 1, hi => by
-      simp only [encodeLE, List.getD_eq_getElem?_getD, List.getElem?_cons_succ]
-      have ih := encodeLE_getD_eq n (v / 256) i (by omega)
-      simp only [List.getD_eq_getElem?_getD] at ih
-      rw [ih]
-      have hpow : 2 ^ (8 * (i + 1)) = 256 * 2 ^ (8 * i) := by
-        rw [Nat.mul_add, Nat.pow_add, Nat.mul_comm (2 ^ (8 * i))]
-      rw [hpow, Nat.div_div_eq_div_mul]
 
 theorem bytesOf128_eq_range (a : BitVec 128) :
     bytesOf128 a = (List.range 16).map (fun i => laneU 8 a i) := by

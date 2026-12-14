@@ -448,3 +448,39 @@ import WrelaSpec
 -- Phase 32: Single Zero-Gap End-to-End Compiler Correctness Theorem (`EndToEndSound`)
 #print axioms WrelaSpec.wrela_end_to_end_sound
 #print axioms WrelaSpec.phase32_end_to_end_witness
+
+-- Phase 33: Multi-Library Lake Split & `WrelaCore` Proof Kernel
+#print axioms WrelaCore.readSpan_writeSpan_same
+#print axioms WrelaCore.readSpan_writeSpan_disjoint
+#print axioms WrelaCore.writeSpan_commute_disjoint
+#print axioms WrelaCore.writeSpan_commute_disjoint_stateHash
+#print axioms WrelaCore.writeSpan_preserves_WFLayout
+#print axioms WrelaCore.MemLens.read_write_same
+#print axioms WrelaCore.MemLens.read_write_disjoint
+#print axioms WrelaCore.MemLens.write_preserves_WFLayout
+#print axioms WrelaCore.decodeLE_encodeLE
+#print axioms WrelaCore.encodeLE_decodeLE_bytes
+#print axioms WrelaCore.decodeLEBytes_encodeLEBytes
+#print axioms WrelaCore.encodeLEBytes_decodeLEBytes
+#print axioms WrelaCore.ArithMode.evalAdd_comm
+#print axioms WrelaCore.ArithMode.evalMul_comm
+#print axioms WrelaCore.ArithMode.wrap_add_sub_cancel
+#print axioms WrelaCore.bv32_sshiftRight_nonneg
+#print axioms WrelaCore.bv32_sshiftRight_neg
+#print axioms WrelaCore.bv64_sshiftRight_nonneg
+#print axioms WrelaCore.foldl_add_comm_range
+#print axioms WrelaCore.dotBv32_set_right
+#print axioms WrelaCore.vecSubBv32_vecAddBv32_cancel
+#print axioms WrelaCore.CheckM.ok_iff
+#print axioms WrelaCore.CheckM.bind_ok_iff
+#print axioms WrelaCore.Span.merge_comm
+#print axioms WrelaCore.codec_nat_roundtrip
+#print axioms WrelaCore.codec_int_roundtrip
+#print axioms WrelaCore.codec_uint32_roundtrip
+#print axioms WrelaCore.codec_uint64_roundtrip
+#print axioms WrelaCore.codec_string_roundtrip
+#print axioms WrelaCore.codec_list_roundtrip
+#print axioms WrelaCore.codec_option_roundtrip
+#print axioms WrelaCore.codec_prod_roundtrip
+#print axioms WrelaCore.applyCertified_ok_iff
+#print axioms WrelaCore.applyCertified_sound
