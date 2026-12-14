@@ -38,6 +38,7 @@ import WrelaSpec.CompileProd
 import WrelaSpec.Schedules
 import WrelaSpec.LandauerGodel
 import WrelaSpec.CompileWgsl
+import WrelaSpec.DeclRender
 
 namespace WrelaSpec
 
@@ -1557,11 +1558,75 @@ def compileWgslCmd (args : List String) : IO UInt32 := do
                         ",\"wgsl\":\"" ++ escapeJson wgslText ++ "\"}")
                       return 0
 
+/-- Format a 64-bit unsigned integer as 16 lowercase hex digits. -/
+def hexU64 (n : Nat) : String :=
+  let rec go (k : Nat) (v : Nat) (acc : List Char) : List Char :=
+    match k with
+    | 0 => acc
+    | k' + 1 => go k' (v / 16) (hexDigit (v % 16) :: acc)
+  String.ofList (go 16 n [])
+
+/-- Phase 22: declarative `.Wrela 2.0` front-end parser CLI (`parse-decl --source F`). -/
+def parseDeclCmd (args : List String) : IO UInt32 := do
+  match flagVal args "--source" with
+  | none => usage "parse-decl --source F"
+  | some sp => do
+      match ← readFileBytes sp with
+      | none => do
+          IO.println "{\"ok\":false,\"stage\":\"io\"}"
+          IO.Process.exit 1
+      | some bs => do
+          match declLex bs with
+          | none => do
+              IO.println "{\"ok\":false,\"stage\":\"decl-lex\"}"
+              IO.Process.exit 1
+          | some toks => do
+              match declParse toks with
+              | none => do
+                  IO.println ("{\"ok\":false,\"stage\":\"decl-parse\",\"tokenCount\":" ++ toString toks.length ++ "}")
+                  IO.Process.exit 1
+              | some (prog, mask) => do
+                  let cov := mask &&& declAllGrammarBits
+                  let full := cov == declAllGrammarBits
+                  IO.println ("{\"ok\":true,\"world\":\"" ++ escapeJson prog.name ++
+                    "\",\"items\":" ++ toString prog.items.length ++
+                    ",\"tokens\":" ++ toString toks.length ++
+                    ",\"covMask\":\"0x" ++ hexU64 cov.toNat ++
+                    "\",\"fullCoverage\":" ++ boolStr full ++ "}")
+                  return 0
+
+/-- Phase 22: hostile-rendering round-trip & grammar-coverage batch verifier
+    (`decl-gen-cov --seed N --count K [--emit-source P]`). -/
+def declGenCovCmd (args : List String) : IO UInt32 := do
+  let startSeed := (flagVal args "--seed").bind parseNat |>.getD 0
+  let count := (flagVal args "--count").bind parseNat |>.getD 1
+  match flagVal args "--emit-source" with
+  | some outPath => do
+      let bs := declRenderBytes (declGenProg startSeed) startSeed
+      IO.FS.writeBinFile outPath bs
+  | none => pure ()
+  match declGenBatchCov startSeed count with
+  | none => do
+      IO.println "{\"ok\":false,\"stage\":\"decl-gen-roundtrip\"}"
+      IO.Process.exit 1
+  | some (mask, okCount) => do
+      let cov := mask &&& declAllGrammarBits
+      let full := cov == declAllGrammarBits
+      IO.println ("{\"ok\":" ++ boolStr (okCount == count) ++
+        ",\"startSeed\":" ++ toString startSeed ++
+        ",\"count\":" ++ toString okCount ++
+        ",\"covMask\":\"0x" ++ hexU64 cov.toNat ++
+        "\",\"expectedMask\":\"0x" ++ hexU64 declAllGrammarBits.toNat ++
+        "\",\"fullCoverage\":" ++ boolStr full ++ "}")
+      if okCount == count && full then return 0 else IO.Process.exit 1
+
 def cliMain (args : List String) : IO UInt32 :=
   match args with
   | "gen" :: rest => genCmd rest
   | "eval" :: rest => evalCmd rest
   | "parse-check" :: rest => parseCheckCmd rest
+  | "parse-decl" :: rest => parseDeclCmd rest
+  | "decl-gen-cov" :: rest => declGenCovCmd rest
   | "verify" :: rest => verifyCmd rest
   | "compile" :: rest => compileCmd rest
   | "compile-wgsl" :: rest => compileWgslCmd rest
@@ -1569,7 +1634,7 @@ def cliMain (args : List String) : IO UInt32 :=
   | "export-rules" :: _ => exportRulesCmd
   | "export-rvsdg" :: rest => exportRvsdgCmd rest
   | "worker" :: _ => workerLoop
-  | _ => usage "<gen|eval|parse-check|verify|compile|compile-wgsl|godel-check|export-rules|export-rvsdg|worker> [options]"
+  | _ => usage "<gen|eval|parse-check|parse-decl|decl-gen-cov|verify|compile|compile-wgsl|godel-check|export-rules|export-rvsdg|worker> [options]"
 
 theorem hexEncode_example : hexEncode [171, 5] = "ab05" := by
   decide

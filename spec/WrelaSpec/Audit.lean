@@ -334,3 +334,16 @@ import WrelaSpec
 #print axioms WrelaSpec.ivc_fold_preserves_satisfaction
 #print axioms WrelaSpec.ivc_lineage_chain_sound
 #print axioms WrelaSpec.phase21_anti_vacuity_witnesses
+
+-- Phase 22: Declarative `.Wrela 2.0` Surface Language — AST, Lexer, LL(1)+Pratt Parser, & Hostile Round-Trip
+#print axioms WrelaSpec.declTokenPair_safe
+#print axioms WrelaSpec.declLex_joinBytes
+#print axioms WrelaSpec.pratt_mul_binds_tighter_than_add
+#print axioms WrelaSpec.pratt_cmp_non_assoc_rejects_chain
+#print axioms WrelaSpec.pratt_cmp_parens_accepted
+#print axioms WrelaSpec.pratt_prefix_prev_binds_tighter_than_sub
+#print axioms WrelaSpec.pratt_shape_prec_move_diff_union
+#print axioms WrelaSpec.decl_roundtrip_sound
+#print axioms WrelaSpec.decl_roundtrip_sound_string
+#print axioms WrelaSpec.declGen_100pct_grammar_coverage
+#print axioms WrelaSpec.phase22_anti_vacuity_witnesses
