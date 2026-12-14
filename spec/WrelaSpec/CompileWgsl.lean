@@ -1165,7 +1165,7 @@ private def emitWgslFn (sh : WgslShader) (f : WgslFn) : String :=
     * Complete `vec4<u32>` `v128` 23-op SIMD128 library + `w_dot4_i8_packed`
     * Exact on-GPU FNV-1a64 `stateHash` computation. -/
 def wgslRuntimePreamble : String :=
-"// AuditWGSL — Certified Pure-Integer W3C WGSL (ZERO f16/f32/f64)\n" ++
+"// AuditWGSL — Certified Pure-Integer W3C WGSL (ZERO floats)\n" ++
 "@group(0) @binding(0) var<storage, read_write> seg_state: array<u32>;\n" ++
 "@group(0) @binding(1) var<storage, read> seg_input: array<u32>;\n" ++
 "@group(0) @binding(2) var<storage, read> seg_table: array<u32>;\n" ++

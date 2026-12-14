@@ -44,6 +44,8 @@ import WrelaSpec.DeclLower
 import WrelaSpec.DeclPipeline
 import WrelaSpec.DeclGodel
 import WrelaSpec.DeclSimd
+import WrelaSpec.DeclVerify
+import WrelaSpec.DeclAD
 
 namespace WrelaSpec
 
@@ -2801,6 +2803,296 @@ def compileSimdLoopCmd (args : List String) : IO UInt32 := do
   | _, _, _, _, _, _, _ =>
       usage "compile-simd-loop --width i32x4|i16x8|i8x16 --op add-const|add-src|xor-const|xor-src --card N --dst-off B --src-off B [--const N] --scalar-out F --simd-out F"
 
+/-- Simple total JSON value AST for `check-law-cert` certificate parsing (zero `partial`). -/
+private inductive MiniJson where
+  | str (s : String)
+  | num (n : Int)
+  | arr (xs : List MiniJson)
+  | obj (kvs : List (String × MiniJson))
+  deriving Repr
+
+private def skipWsChars : List Char → List Char
+  | ' ' :: cs | '\n' :: cs | '\r' :: cs | '\t' :: cs => skipWsChars cs
+  | cs => cs
+
+private def parseJsonStringChars : Nat → List Char → List Char → Option (String × List Char)
+  | 0, _, _ => none
+  | _ + 1, [], _ => none
+  | _ + 1, '"' :: rest, acc => some (String.ofList acc.reverse, rest)
+  | f + 1, '\\' :: c :: rest, acc => parseJsonStringChars f rest (c :: acc)
+  | f + 1, c :: rest, acc => parseJsonStringChars f rest (c :: acc)
+
+private def parseJsonNumChars : List Char → List Char → String × List Char
+  | c :: rest, acc =>
+      if c == '-' || (c ≥ '0' && c ≤ '9') then parseJsonNumChars rest (c :: acc)
+      else (String.ofList acc.reverse, c :: rest)
+  | [], acc => (String.ofList acc.reverse, [])
+
+private def parseMiniJson : Nat → List Char → Option (MiniJson × List Char)
+  | 0, _ => none
+  | f + 1, cs =>
+      match skipWsChars cs with
+      | '"' :: rest =>
+          (parseJsonStringChars (f + 1) rest []).map fun (s, r) => (.str s, r)
+      | '[' :: rest =>
+          let rec goArr : Nat → List Char → List MiniJson → Option (List MiniJson × List Char)
+            | 0, _, _ => none
+            | k + 1, cs1, acc =>
+                match skipWsChars cs1 with
+                | ']' :: r => some (acc.reverse, r)
+                | cs2 =>
+                    match parseMiniJson f cs2 with
+                    | none => none
+                    | some (v, r1) =>
+                        match skipWsChars r1 with
+                        | ',' :: r2 => goArr k r2 (v :: acc)
+                        | ']' :: r2 => some ((v :: acc).reverse, r2)
+                        | _ => none
+          (goArr (f + 1) rest []).map fun (xs, r) => (.arr xs, r)
+      | '{' :: rest =>
+          let rec goObj : Nat → List Char → List (String × MiniJson) → Option (List (String × MiniJson) × List Char)
+            | 0, _, _ => none
+            | k + 1, cs1, acc =>
+                match skipWsChars cs1 with
+                | '}' :: r => some (acc.reverse, r)
+                | '"' :: r0 =>
+                    match parseJsonStringChars (f + 1) r0 [] with
+                    | none => none
+                    | some (key, r1) =>
+                        match skipWsChars r1 with
+                        | ':' :: r2 =>
+                            match parseMiniJson f r2 with
+                            | none => none
+                            | some (v, r3) =>
+                                match skipWsChars r3 with
+                                | ',' :: r4 => goObj k r4 ((key, v) :: acc)
+                                | '}' :: r4 => some (((key, v) :: acc).reverse, r4)
+                                | _ => none
+                        | _ => none
+                | _ => none
+          (goObj (f + 1) rest []).map fun (kvs, r) => (.obj kvs, r)
+      | cs1 =>
+          let (numS, r) := parseJsonNumChars cs1 []
+          if numS.isEmpty then none
+          else (parseIntCli numS).map fun n => (.num n, r)
+
+private def mjField (j : MiniJson) (k : String) : Option MiniJson :=
+  match j with
+  | .obj kvs => (kvs.find? (fun pr => pr.1 == k)).map Prod.snd
+  | _ => none
+
+private def mjStr : MiniJson → Option String | .str s => some s | _ => none
+private def mjInt : MiniJson → Option Int | .num n => some n | _ => none
+private def mjNat (j : MiniJson) : Option Nat :=
+  (mjInt j).bind fun z => if z ≥ 0 then some z.toNat else none
+
+private def mjIntList : MiniJson → Option (List Int)
+  | .arr xs => xs.mapM mjInt
+  | _ => none
+
+private def mjIntMat : MiniJson → Option (List (List Int))
+  | .arr rows => rows.mapM mjIntList
+  | _ => none
+
+private def mjAffTerm (j : MiniJson) : Option AffTerm := do
+  let cs ← (mjField j "coeffs").bind mjIntList
+  let b ← (mjField j "bias").bind mjInt
+  return (cs, b)
+
+private def mjStepCert (j : MiniJson) : Option (List Int × Int) := do
+  let ws ← (mjField j "weights").bind mjIntList
+  let d ← (mjField j "denom").bind mjInt
+  return (ws, d)
+
+private def parseLawCertJson (s : String) : Option (String × InductiveLawCert) := do
+  let (j, rest) ← parseMiniJson (s.length + 64) s.toList
+  if !(skipWsChars rest).isEmpty then none
+  let fam ← (mjField j "family").bind mjStr
+  match fam with
+  | "flux_conservation" =>
+      let fn ← (mjField j "fieldName").bind mjStr
+      let es ← (mjField j "expectedSum").bind mjNat
+      return (fam, .fluxConservation { fieldName := fn, expectedSum := es })
+  | "farkas" =>
+      let dim ← (mjField j "dim").bind mjNat
+      let invArr ← match mjField j "invs" with | some (.arr xs) => some xs | _ => none
+      let invs ← invArr.mapM mjAffTerm
+      let stepMat ← (mjField j "stepMat").bind mjIntMat
+      let stepBias ← (mjField j "stepBias").bind mjIntList
+      let law ← (mjField j "law").bind mjAffTerm
+      let initState ← (mjField j "initState").bind mjIntList
+      let scArr ← match mjField j "stepCerts" with | some (.arr xs) => some xs | _ => none
+      let stepCerts ← scArr.mapM mjStepCert
+      let lawWeights ← (mjField j "lawWeights").bind mjIntList
+      let lawDenom ← (mjField j "lawDenom").bind mjInt
+      return (fam, .farkasAffine
+        { dim, invs, stepMat, stepBias, law, initState, stepCerts, lawWeights, lawDenom })
+  | "sos" =>
+      let dim ← (mjField j "dim").bind mjNat
+      let P ← (mjField j "P").bind mjIntMat
+      let boundV ← (mjField j "boundV").bind mjInt
+      let T ← (mjField j "T").bind mjIntMat
+      let Q ← (mjField j "Q").bind mjIntMat
+      let boundL ← (mjField j "boundL").bind mjInt
+      let z0 ← (mjField j "z0").bind mjIntList
+      let stepDenom ← (mjField j "stepDenom").bind mjInt
+      let stepDiag ← (mjField j "stepDiag").bind mjIntList
+      let stepCols ← (mjField j "stepCols").bind mjIntMat
+      let lawDenom ← (mjField j "lawDenom").bind mjInt
+      let lawScale ← (mjField j "lawScale").bind mjInt
+      let lawDiag ← (mjField j "lawDiag").bind mjIntList
+      let lawCols ← (mjField j "lawCols").bind mjIntMat
+      return (fam, .sosLyapunov
+        { dim, P, boundV, T, Q, boundL, z0,
+          stepDenom, stepDiag, stepCols, lawDenom, lawScale, lawDiag, lawCols })
+  | _ => none
+
+/-- Phase 31 compile-time inductive `law` certificate checker:
+    `wrela-oracle check-law-cert --source F --law L (--cert-json J | --cert-file P)` -/
+def checkLawCertCmd (args : List String) : IO UInt32 := do
+  match flagVal args "--source", flagVal args "--law" with
+  | some srcPath, some lawName =>
+      let certStr? : Option String ← match flagVal args "--cert-json", flagVal args "--cert-file" with
+        | some s, _ => pure (some s)
+        | none, some p =>
+            let s ← IO.FS.readFile p
+            pure (some s)
+        | none, none => pure none
+      match certStr? with
+      | none => usage "check-law-cert --source F --law L (--cert-json J | --cert-file P)"
+      | some certStr =>
+          let bs ← IO.FS.readBinFile srcPath
+          match declLex bs with
+          | none =>
+              IO.println "{\"ok\":false,\"stage\":\"decl-lex\"}"
+              return 1
+          | some toks =>
+              match declParse toks with
+              | none =>
+                  IO.println "{\"ok\":false,\"stage\":\"decl-parse\"}"
+                  return 1
+              | some (prog, _) =>
+                  match parseLawCertJson certStr with
+                  | none =>
+                      IO.println "{\"ok\":false,\"accepted\":false,\"stage\":\"cert-parse\"}"
+                      return 1
+                  | some (fam, cert) =>
+                      let accepted := checkInductiveLawCert prog lawName cert
+                      let elidedCount :=
+                        if accepted then (elideProvedLaw prog lawName cert).items.length
+                        else prog.items.length
+                      IO.println ("{\"ok\":true,\"accepted\":" ++ boolStr accepted ++
+                        ",\"world\":\"" ++ escapeJson prog.name ++
+                        "\",\"law\":\"" ++ escapeJson lawName ++
+                        "\",\"family\":\"" ++ escapeJson fam ++
+                        "\",\"origItems\":" ++ toString prog.items.length ++
+                        ",\"elidedItems\":" ++ toString elidedCount ++ "}")
+                      return (if accepted then 0 else 2)
+  | _, _ =>
+      usage "check-law-cert --source F --law L (--cert-json J | --cert-file P)"
+
+/-- Phase 31 automatic static `law` prover for `.Wrela 2.0` worlds:
+    `wrela-oracle prove-laws --source F` -/
+def proveLawsCmd (args : List String) : IO UInt32 := do
+  match flagVal args "--source" with
+  | some srcPath =>
+      let bs ← IO.FS.readBinFile srcPath
+      match declLex bs with
+      | none =>
+          IO.println "{\"ok\":false,\"stage\":\"decl-lex\"}"
+          return 1
+      | some toks =>
+          match declParse toks with
+          | none =>
+              IO.println "{\"ok\":false,\"stage\":\"decl-parse\"}"
+              return 1
+          | some (prog, _) =>
+              if !checkDeclProg prog then
+                IO.println "{\"ok\":false,\"stage\":\"check-decl\"}"
+                return 1
+              else
+                let results := autoProveFluxLaws prog
+                let lawObjs := results.map fun (nm, cert?) =>
+                  match cert? with
+                  | some c =>
+                      "{\"law\":\"" ++ escapeJson nm ++
+                      "\",\"proved\":true,\"status\":\"PROVED ∀ t ∈ ℕ\",\"family\":\"flux_conservation\"" ++
+                      ",\"fieldName\":\"" ++ escapeJson c.fieldName ++
+                      "\",\"expectedSum\":" ++ toString c.expectedSum ++ "}"
+                  | none =>
+                      "{\"law\":\"" ++ escapeJson nm ++
+                      "\",\"proved\":false,\"status\":\"RUNTIME-DST\"}"
+                let provedCnt := (results.filter (fun r => r.2.isSome)).length
+                IO.println ("{\"ok\":true,\"world\":\"" ++ escapeJson prog.name ++
+                  "\",\"totalLaws\":" ++ toString results.length ++
+                  ",\"provedLaws\":" ++ toString provedCnt ++
+                  ",\"laws\":[" ++ String.intercalate "," lawObjs ++ "]}")
+                return 0
+  | none =>
+      usage "prove-laws --source F"
+
+/-- Phase 31 certified $O(1)$-memory reversible adjoint compiler:
+    `wrela-oracle lower-adjoint --source F [--out W] [--wgsl-out G]` -/
+def lowerAdjointCmd (args : List String) : IO UInt32 := do
+  match flagVal args "--source" with
+  | some srcPath =>
+      let bs ← IO.FS.readBinFile srcPath
+      match declLex bs with
+      | none =>
+          IO.println "{\"ok\":false,\"stage\":\"decl-lex\"}"
+          return 1
+      | some toks =>
+          match declParse toks with
+          | none =>
+              IO.println "{\"ok\":false,\"stage\":\"decl-parse\"}"
+              return 1
+          | some (prog, _) =>
+              match lowerReversibleAdjointAuto prog with
+              | none =>
+                  IO.println "{\"ok\":true,\"accepted\":false,\"stage\":\"lower-adjoint\",\"reason\":\"world is not in certified reversible linear/affine AD fragment\"}"
+                  return 2
+              | some (L, adProg, cp) =>
+                  let wasmBytes := compileDevLayoutBytes L false cp
+                  match compileWgslLayout L cp with
+                  | some wgslShader =>
+                      let wasmAudit := passesBinaryAudit wasmBytes
+                      let wgslText := emitWgslText wgslShader "step_adjoint"
+                      let wgslAudit := wgslZeroFloatAudit wgslShader && wgslTextZeroFloatAudit wgslText
+                      if !wasmAudit || !wgslAudit then
+                        IO.println "{\"ok\":false,\"accepted\":false,\"stage\":\"audit-adjoint\"}"
+                        return 1
+                      else
+                        match flagVal args "--out" with
+                        | some outP => IO.FS.writeBinFile outP wasmBytes
+                        | none => pure ()
+                        match flagVal args "--wgsl-out" with
+                        | some wgslP => IO.FS.writeFile wgslP wgslText
+                        | none => pure ()
+                        let intArrJson (xs : List Int) : String :=
+                          "[" ++ String.intercalate "," (xs.map toString) ++ "]"
+                        IO.println ("{\"ok\":true,\"accepted\":true,\"world\":\"" ++ escapeJson prog.name ++
+                          "\",\"nState\":" ++ toString adProg.nState ++
+                          ",\"nParam\":" ++ toString adProg.nParam ++
+                          ",\"opsCount\":" ++ toString adProg.ops.length ++
+                          ",\"initState\":" ++ intArrJson adProg.initState ++
+                          ",\"initParams\":" ++ intArrJson adProg.initParams ++
+                          ",\"lossWeights\":" ++ intArrJson adProg.lossWeights ++
+                          ",\"stateBytes\":" ++ toString L.stateBytes ++
+                          ",\"inputBytes\":" ++ toString L.inputBytes ++
+                          ",\"tableBytes\":" ++ toString L.tableBytes ++
+                          ",\"outputBytes\":" ++ toString L.outputBytes ++
+                          ",\"evalBytes\":" ++ toString L.evalBytes ++
+                          ",\"scratchBytes\":" ++ toString L.scratchBytes ++
+                          ",\"wasmBytes\":" ++ toString wasmBytes.size ++
+                          ",\"wgslBytes\":" ++ toString wgslText.utf8ByteSize ++
+                          ",\"passesBinaryAudit\":true,\"wgslZeroFloatAudit\":true}")
+                        return 0
+                  | none =>
+                      IO.println "{\"ok\":false,\"accepted\":false,\"stage\":\"compile-adjoint\"}"
+                      return 1
+  | none =>
+      usage "lower-adjoint --source F [--out W] [--wgsl-out G]"
+
 def cliMain (args : List String) : IO UInt32 :=
   match args with
   | "gen" :: rest => genCmd rest
@@ -2824,8 +3116,11 @@ def cliMain (args : List String) : IO UInt32 :=
   | "promote-combinator" :: rest => promoteCombinatorCmd rest
   | "check-poly-tile" :: rest => checkPolyTileCmd rest
   | "check-decl-abi" :: rest => checkDeclAbiCmd rest
+  | "check-law-cert" :: rest => checkLawCertCmd rest
+  | "prove-laws" :: rest => proveLawsCmd rest
+  | "lower-adjoint" :: rest => lowerAdjointCmd rest
   | "worker" :: _ => workerLoop
-  | _ => usage "<gen|eval|parse-check|parse-decl|decl-gen-cov|check-decl|lower-decl|lower-bundle|decl-godel-check|verify|compile|compile-wgsl|compile-par-wgsl|compile-simd-loop|godel-check|export-rules|export-rvsdg|certify-candidate|promote-combinator|check-poly-tile|check-decl-abi|worker> [options]"
+  | _ => usage "<gen|eval|parse-check|parse-decl|decl-gen-cov|check-decl|lower-decl|lower-bundle|decl-godel-check|verify|compile|compile-wgsl|compile-par-wgsl|compile-simd-loop|godel-check|export-rules|export-rvsdg|certify-candidate|promote-combinator|check-poly-tile|check-decl-abi|check-law-cert|prove-laws|lower-adjoint|worker> [options]"
 
 theorem hexEncode_example : hexEncode [171, 5] = "ab05" := by
   decide
