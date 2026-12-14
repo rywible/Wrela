@@ -12,6 +12,7 @@ use std::fmt;
 use std::path::Path;
 use wrela_host::{
     HostConfig, HostError, MemoryLayout, ReturnVal, WrelaHost, INPUT_SIZE, STATE_SIZE,
+    WASM_PAGE_BYTES,
 };
 
 #[derive(Debug)]
@@ -597,7 +598,7 @@ pub fn tune_source(
     let decl_dispatch = rvsdg
         .decl_meta
         .as_ref()
-        .map(|meta| dispatch_from_lower_tags(&rvsdg, &meta.tags, &meta.tunes));
+        .map(|meta| dispatch_from_lower_tags(&rvsdg, &meta.tags, &meta.tunes, cfg.target));
     let layout = rvsdg
         .decl_meta
         .as_ref()
@@ -642,15 +643,16 @@ pub fn tune_source(
         }
     }
 
-    let host = WrelaHost::new(HostConfig {
-        max_instances: 8,
-        ..HostConfig::default()
-    })?;
     let mut worker = oracle.spawn_worker()?;
 
     // 1. Compile and benchmark `compileDev` baseline.
     let dev_out = worker.compile_dev_with_mode(&source_bytes, cfg.internal_core_ir)?;
     let layout = dev_out.layout.unwrap_or(layout);
+    let host = WrelaHost::new(HostConfig {
+        max_instances: 8,
+        max_memory_bytes: (layout.wasm_pages() * WASM_PAGE_BYTES).max(WASM_PAGE_BYTES),
+        ..HostConfig::default()
+    })?;
     let (dev_metrics, dev_oracles, inner_mult) = benchmark_wasm(
         &host,
         layout,
