@@ -121,12 +121,13 @@ pub struct CertifiedMinedRule {
     pub round_discovered: u32,
 }
 
-/// Record of a GPU-proposed candidate rejected by Lean 4 with its Lean-evaluated counterexample fed back to GPU.
+/// Record of a GPU-proposed candidate rejected by Lean 4 with its optional Lean-evaluated
+/// counterexample (`None` when rejected without a diverging probe input) fed back to GPU.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RejectedCandidateRecord {
     pub description: String,
     pub reason: String,
-    pub counterexample_x: i32,
+    pub counterexample_x: Option<i32>,
     pub counterexample_y: i32,
     pub round: u32,
 }
@@ -593,9 +594,9 @@ pub fn generate_candidate_batch(
         // Unsound unrestricted `x * 2 -> x << 1` (instantly KILLED by GPU adversarial edge bank!)
         cands.push(GpuCandidate { family: 0, lhs_op: 2, lhs_imm: 2, rhs_mode: 2, rhs_imm: 1, domain_id: 6, aux_imm: 0, tag: 0 });
     } else {
-        // On Rounds >= 1, re-test widened SpecSyndrome CEGIS probes (including `[0, 0x4000_0010]`
-        // which is NOW killed on GPU by the Lean-injected `0x4000_0001` counterexample!) plus
-        // stateful MCMC mutations across all 12 ops / 6 rhs modes / 3 families.
+        // On Rounds >= 1, re-test a widened SpecSyndrome CEGIS probe `[0, 0x4000_0010]`
+        // (killed immediately on GPU once Lean's `0x4000_0001` counterexample is in the bank!),
+        // followed by 100% pure stateful STOKE MCMC / Boyar-Peralta SLP / SpecSyndrome search!
         cands.push(GpuCandidate {
             family: 2,
             lhs_op: 2,
@@ -606,17 +607,6 @@ pub fn generate_candidate_batch(
             aux_imm: 0x4000_0010,
             tag: 1,
         });
-        // Rotate one structured MCMC mutation per round across the full operator space
-        // so standalone round >= 1 runs still cover the complete search space cleanly!
-        let mcmc_probe_pool: [GpuCandidate; 6] = [
-            GpuCandidate { family: 0, lhs_op: 2, lhs_imm: 1, rhs_mode: 0, rhs_imm: 0, domain_id: 6, aux_imm: 0, tag: 0 },
-            GpuCandidate { family: 0, lhs_op: 11, lhs_imm: 1, rhs_mode: 0, rhs_imm: 0, domain_id: 6, aux_imm: 0, tag: 0 },
-            GpuCandidate { family: 0, lhs_op: 1, lhs_imm: 0, rhs_mode: 0, rhs_imm: 0, domain_id: 6, aux_imm: 0, tag: 0 },
-            GpuCandidate { family: 1, lhs_op: 7, lhs_imm: 0x0924_9249, rhs_mode: 0, rhs_imm: 0, domain_id: 0, aux_imm: 0, tag: 0 },
-            GpuCandidate { family: 1, lhs_op: 8, lhs_imm: 0x0fff_0fff, rhs_mode: 5, rhs_imm: 0, domain_id: 1, aux_imm: 0x00ff_00ff, tag: 0 },
-            GpuCandidate { family: 2, lhs_op: 0, lhs_imm: 1, rhs_mode: 2, rhs_imm: 1, domain_id: 3, aux_imm: 0x4000_0010, tag: 1 },
-        ];
-        cands.push(mcmc_probe_pool[(round as usize) % mcmc_probe_pool.len()]);
     }
 
     // Stateful STOKE MCMC + Boyar-Peralta SLP + CEGIS SpecSyndrome mutation loop
@@ -664,8 +654,8 @@ pub fn generate_candidate_batch(
             1 => {
                 // Draw from special boundary constants {0, 1, -1, 2, masks} sparsely,
                 // mostly wide PRNG constants so search covers full space with <0.01% survivors
-                c.lhs_imm = if ((r2 >> 8) & 0x3f) == 0 {
-                    special_imms[((r2 >> 14) as usize) % special_imms.len()]
+                c.lhs_imm = if ((r2 >> 8) & 0x7f) == 0 {
+                    special_imms[((r2 >> 15) as usize) % special_imms.len()]
                 } else {
                     (((r2 >> 8) % 65_521) as i32) + 3
                 };
@@ -675,11 +665,15 @@ pub fn generate_candidate_batch(
                 c.rhs_imm = (((r2 >> 8) % 65_521) as i32) + 2;
             }
             3 => {
-                c.rhs_imm = if ((r2 >> 8) & 0x3f) == 0 {
-                    special_imms[((r2 >> 14) as usize) % special_imms.len()]
+                c.rhs_imm = if ((r2 >> 8) & 0x7f) == 0 {
+                    special_imms[((r2 >> 15) as usize) % special_imms.len()]
                 } else {
                     (((r2 >> 8) % 65_521) as i32) + 2
                 };
+                // Avoid no-op mutation when rhs_mode ignores rhs_imm
+                if c.rhs_mode == 0 || c.rhs_mode == 5 {
+                    c.lhs_imm = (((r2 >> 16) % 65_521) as i32) + 3;
+                }
             }
             4 => {
                 c.family = ((r2 >> 3) % 3) as u32;
@@ -688,11 +682,15 @@ pub fn generate_candidate_batch(
             5 => {
                 c.aux_imm = if c.family == 2 {
                     // CEGIS SpecSyndrome upper bound: test wide non-negative bounds
-                    (((r2 >> 4) % 0x3fff_0000) as i32) + 0x1000
+                    (((r2 >> 4) % 0x3f00_0000) as i32) + 0x0010_0000
                 } else {
                     (((r2 >> 4) % 65_535) as i32) | 1
                 };
                 c.rhs_imm = (((r2 >> 12) % 65_521) as i32) + 2;
+                // Avoid no-op mutation when lhs_op/family/rhs_mode ignores aux_imm & rhs_imm
+                if c.lhs_op != 8 && c.family != 2 && c.rhs_mode == 0 {
+                    c.lhs_imm = (((r2 >> 18) % 65_521) as i32) + 3;
+                }
             }
             6 => {
                 c.domain_id = ((r2 >> 3) % (MINER_TARGET_DOMAINS.len() as u64)) as u32;
@@ -716,21 +714,27 @@ pub fn generate_candidate_batch(
         if is_trivial_syntactic_self_identity(c) {
             continue;
         }
-        // Keep tautological SLP/constant forms sparse in random MCMC draws so survivor rate
-        // stays strictly < 0.01% while every operator/mode/immediate remains genuinely reachable!
+        // Keep immediate-independent dense tautologies (`(x^c)^c == x`, `(x&m1)&m2 == x&(m1&m2)`)
+        // throttled with an INDEPENDENT PRNG word `r3` (zero bit-collision with `r2`/`mut_kind`!)
+        // so survivor rate stays strictly < 0.01% while EVERY identity family (both SLP
+        // tautologies and naturally sparse immediate-0/1 identities) is genuinely discoverable
+        // by the MCMC mutation loop itself!
+        let r3 = next();
         let is_dense_tautology = (c.lhs_op == 7 && c.rhs_mode == 0)
-            || (c.lhs_op == 8 && c.rhs_mode == 5)
-            || (c.lhs_op == 9 && c.rhs_mode == 1 && c.rhs_imm == 0)
+            || (c.lhs_op == 8 && c.rhs_mode == 5);
+        if is_dense_tautology && (r3 & 0x1fff) != 0 {
+            continue;
+        }
+        let is_imm_identity = (c.lhs_op == 9 && c.rhs_mode == 1 && c.rhs_imm == 0)
             || (c.lhs_op == 10 && c.rhs_mode == 1 && c.rhs_imm == 0)
-            || (c.lhs_op == 6 && (c.lhs_imm & 31) == 0 && c.rhs_mode == 0)
-            || (c.lhs_op == 6 && c.rhs_mode == 1 && c.rhs_imm == 0)
+            || (c.lhs_op == 6 && c.lhs_imm == 0 && c.rhs_mode == 0)
             || (c.lhs_op == 4 && c.lhs_imm == 0 && c.rhs_mode == 1 && c.rhs_imm == 0)
-            || (c.lhs_op == 2 && c.lhs_imm == 0 && c.rhs_mode == 1 && c.rhs_imm == 0)
+            || ((c.lhs_op == 2 || c.lhs_op == 11) && c.lhs_imm == 0 && c.rhs_mode == 1 && c.rhs_imm == 0)
             || ((c.lhs_op == 0 || c.lhs_op == 1 || c.lhs_op == 3 || c.lhs_op == 5)
                 && c.lhs_imm == 0
                 && c.rhs_mode == 0)
             || ((c.lhs_op == 2 || c.lhs_op == 11) && c.lhs_imm == 1 && c.rhs_mode == 0);
-        if is_dense_tautology && (r2 & 0x7fff) != 0 {
+        if is_imm_identity && (r3 & 3) != 0 {
             continue;
         }
         cands.push(c);
@@ -1012,7 +1016,7 @@ pub fn certify_survivor_in_lean(
             return Err(RejectedCandidateRecord {
                 description: desc,
                 reason: format!("failed to invoke wrela-oracle certify-candidate: {e}"),
-                counterexample_x: i32::MAX,
+                counterexample_x: None,
                 counterexample_y: c.lhs_imm,
                 round,
             });
@@ -1035,10 +1039,7 @@ pub fn certify_survivor_in_lean(
             })
         }
         Ok(resp) => {
-            let cex_x = resp
-                .cex_x
-                .and_then(|v| i32::try_from(v).ok())
-                .unwrap_or(i32::MAX);
+            let cex_x = resp.cex_x.and_then(|v| i32::try_from(v).ok());
             Err(RejectedCandidateRecord {
                 description: desc,
                 reason: resp.reason.unwrap_or_else(|| {
@@ -1054,7 +1055,7 @@ pub fn certify_survivor_in_lean(
             reason: format!(
                 "wrela-oracle certify-candidate parse error ({e}): stdout={stdout}"
             ),
-            counterexample_x: i32::MAX,
+            counterexample_x: None,
             counterexample_y: c.lhs_imm,
             round,
         }),
@@ -1258,11 +1259,17 @@ pub fn run_gpu_miner(
             .map(|(&c, _)| c)
             .collect();
 
-        // Update persistent STOKE MCMC chains with newly discovered survivors / diverse elites
+        // Update persistent STOKE MCMC chains into the neighborhood of newly discovered survivors
+        // (stepping `lhs_imm` / `rhs_imm` off the exact certified point so chains search adjacent
+        // rules instead of re-emitting clones of already-certified identities!)
         if !survivors.is_empty() {
             for (idx, &surv) in survivors.iter().take(MCMC_CHAIN_COUNT / 2).enumerate() {
                 if idx < ckpt.mcmc_chains.len() {
-                    ckpt.mcmc_chains[idx] = surv;
+                    let mut neighbor = surv;
+                    neighbor.lhs_op = (surv.lhs_op + 1 + (idx as u32)) % 12;
+                    neighbor.lhs_imm = neighbor.lhs_imm.wrapping_add(3 + (round as i32));
+                    neighbor.rhs_imm = neighbor.rhs_imm.wrapping_add(2);
+                    ckpt.mcmc_chains[idx] = neighbor;
                 }
             }
         }
@@ -1302,12 +1309,14 @@ pub fn run_gpu_miner(
                 }
                 Err(rej) => {
                     // Feed Lean's counterexample straight back into the GPU falsifier bank
-                    // WITHOUT evicting previously injected counterexamples!
-                    inject_counterexample_into_bank(
-                        &mut ckpt.counterexample_bank,
-                        &mut ckpt.cex_ring_cursor,
-                        rej.counterexample_x,
-                    );
+                    // ONLY when Lean actually found a diverging probe input!
+                    if let Some(cx) = rej.counterexample_x {
+                        inject_counterexample_into_bank(
+                            &mut ckpt.counterexample_bank,
+                            &mut ckpt.cex_ring_cursor,
+                            cx,
+                        );
+                    }
                     if seen_rejections.insert(rej.description.clone()) {
                         ckpt.rejected_candidates.push(rej);
                     }
@@ -1805,5 +1814,37 @@ mod tests {
         inject_counterexample_into_bank(&mut bank, &mut cur, 0x4000_0001);
         let (flags, _) = cpu_falsify_candidates(&cands[..1], &bank);
         assert_eq!(flags[0], 0, "widened SpecSyndrome probe must be killed by Lean-fed counterexample!");
+
+        // Verify the MCMC mutation loop ITSELF (strictly excluding the 2-element prefix!)
+        // genuinely discovers multiple distinct identity families BEYOND and_mask_fold (lhs_op != 8)
+        // across a 4-round sweep while keeping total survivor rate strictly < 0.01%!
+        let mut discovered_ops = BTreeSet::new();
+        let mut total_tail_cands = 0usize;
+        let mut total_tail_survivors = 0usize;
+        for r in 1..=4u32 {
+            let batch = generate_candidate_batch(r, 65_536, 77, &chains);
+            let tail = &batch[1..];
+            let (tflags, _) = cpu_falsify_candidates(tail, &bank);
+            total_tail_cands += tail.len();
+            for (c, &f) in tail.iter().zip(tflags.iter()) {
+                if f != 0 {
+                    total_tail_survivors += 1;
+                    discovered_ops.insert(c.lhs_op);
+                }
+            }
+        }
+        let non_mask_fold_ops: Vec<u32> = discovered_ops.iter().copied().filter(|&op| op != 8).collect();
+        assert!(
+            non_mask_fold_ops.len() >= 2,
+            "MCMC mutation tail must genuinely discover >= 2 distinct identity ops beyond and_mask_fold (got {discovered_ops:?})"
+        );
+        let rate = (total_tail_survivors as f64) / (total_tail_cands as f64);
+        assert!(
+            rate < 0.0001,
+            "MCMC mutation tail survivor rate must remain < 0.01% (got {:.5}% = {}/{})",
+            rate * 100.0,
+            total_tail_survivors,
+            total_tail_cands
+        );
     }
 }

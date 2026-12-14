@@ -66,9 +66,10 @@ fn phase29_wrela_mine_gpu_checkpoint_resume_and_cegis_feedback() {
             .args(&bad_args)
             .output()
             .expect("spawn wrela mine bad args");
-        assert!(
-            !out.status.success(),
-            "wrela mine must reject invalid args {bad_args:?}"
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "wrela mine must exit with code 2 on invalid args {bad_args:?}"
         );
     }
 
@@ -187,7 +188,7 @@ fn phase29_wrela_mine_gpu_checkpoint_resume_and_cegis_feedback() {
         .iter()
         .find(|r| r.description == "mul_i32_two_to_shl_unrestricted")
         .expect("expected Lean rejection of unsound mul_i32_two_to_shl_unrestricted");
-    assert_eq!(rej.counterexample_x, 0x4000_0001);
+    assert_eq!(rej.counterexample_x, Some(0x4000_0001));
     assert!(
         ckpt1.counterexample_bank.contains(&0x4000_0001),
         "Lean counterexample 0x40000001 must be fed back into GPU counterexample_bank!"
