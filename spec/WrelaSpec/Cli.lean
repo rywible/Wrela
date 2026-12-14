@@ -1756,7 +1756,7 @@ def compileWgslCmd (args : List String) : IO UInt32 := do
               match flagVal args "--trace-file" with
               | some tfp => do
                   match ← readFileBytes tfp with
-                  | some bs => pure (some (String.fromUTF8! bs))
+                  | some bs => pure (some (String.ofList ((byteList bs).map (fun b => Char.ofNat b.toNat))))
                   | none => do
                       IO.println "{\"ok\":false,\"stage\":\"trace-io\"}"
                       IO.Process.exit 1
@@ -1863,7 +1863,7 @@ def compileWgslCmd (args : List String) : IO UInt32 := do
                   match flagVal args "--out" with
                   | some outPath => do
                       IO.FS.writeFile outPath wgslText
-                      IO.println ("{\"ok\":true,\"wgslZeroFloatAudit\":" ++ boolStr audited ++
+                      IO.println ("{\"ok\":true,\"surface\":\"internal_core_ir\",\"wgslZeroFloatAudit\":" ++ boolStr audited ++
                         ",\"entryFn\":\"" ++ escapeJson resolvedEntry ++
                         "\",\"wgslBytes\":" ++ toString wgslText.utf8ByteSize ++
                         ",\"fnCount\":" ++ toString sh.fns.length ++
@@ -1871,7 +1871,7 @@ def compileWgslCmd (args : List String) : IO UInt32 := do
                         ",\"out\":\"" ++ escapeJson outPath ++ "\"}")
                       return 0
                   | none => do
-                      IO.println ("{\"ok\":true,\"wgslZeroFloatAudit\":" ++ boolStr audited ++
+                      IO.println ("{\"ok\":true,\"surface\":\"internal_core_ir\",\"wgslZeroFloatAudit\":" ++ boolStr audited ++
                         ",\"entryFn\":\"" ++ escapeJson resolvedEntry ++
                         "\",\"wgslBytes\":" ++ toString wgslText.utf8ByteSize ++
                         ",\"fnCount\":" ++ toString sh.fns.length ++

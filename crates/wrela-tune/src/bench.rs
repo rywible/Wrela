@@ -597,7 +597,7 @@ pub fn tune_source(
     let decl_dispatch = rvsdg
         .decl_meta
         .as_ref()
-        .map(|meta| dispatch_from_lower_tags(&meta.tags, &meta.tunes));
+        .map(|meta| dispatch_from_lower_tags(&rvsdg, &meta.tags, &meta.tunes));
     let layout = rvsdg
         .decl_meta
         .as_ref()
@@ -611,8 +611,12 @@ pub fn tune_source(
     let (kernel_name, export_fn) = pick_entry_fn(&rvsdg, preferred_fn)?;
     let samples = trace_file.decode()?;
 
+    let effective_top_k = decl_dispatch
+        .as_ref()
+        .and_then(|d| d.explicit_egg_top_k)
+        .unwrap_or(cfg.top_k);
     let (mut candidates, sat_stats): (Vec<CandidateKernel>, SaturationStats) =
-        extract_top_k_candidates_for_target(&rvsdg, &catalog, cfg.target, cfg.top_k);
+        extract_top_k_candidates_for_target(&rvsdg, &catalog, cfg.target, effective_top_k);
 
     // Phase 25: When tuning declarative `.Wrela 2.0` worlds with `dynamics` blocks,
     // automatically run STOKE MCMC superoptimization using the dispatched budget

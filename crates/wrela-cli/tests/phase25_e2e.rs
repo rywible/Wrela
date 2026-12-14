@@ -27,10 +27,7 @@ use wrela_gpu::WrelaGpuHost;
 use wrela_host::{MemoryLayout, WrelaHost};
 
 fn tmp_dir(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "wrela_phase25_{tag}_{}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("wrela_phase25_{tag}_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
@@ -138,11 +135,25 @@ fn phase25_imperative_gate_enforced_across_all_cli_commands() {
         ("tune", vec!["tune", raw_src.to_str().unwrap()]),
         (
             "test",
-            vec!["test", raw_src.to_str().unwrap(), "--seeds", "2", "--ticks", "1"],
+            vec![
+                "test",
+                raw_src.to_str().unwrap(),
+                "--seeds",
+                "2",
+                "--ticks",
+                "1",
+            ],
         ),
         (
             "bench",
-            vec!["bench", raw_src.to_str().unwrap(), "--iters", "4", "--warmup", "1"],
+            vec![
+                "bench",
+                raw_src.to_str().unwrap(),
+                "--iters",
+                "4",
+                "--warmup",
+                "1",
+            ],
         ),
     ] {
         let out = Command::new(wrela_bin())
@@ -242,9 +253,7 @@ fn phase25_build_target_both_and_tune_invariance_wasm_metal_parity() {
 
     std::fs::write(
         &src_tuned,
-        declarative_world_source(
-            "  tune fast_sched {\n    phys: light_cone(2) + stoke(32);\n  }",
-        ),
+        declarative_world_source("  tune fast_sched {\n    phys: light_cone(2) + stoke(32);\n  }"),
     )
     .unwrap();
     std::fs::write(&src_stripped, declarative_world_source("")).unwrap();
@@ -338,7 +347,10 @@ fn phase25_build_target_both_and_tune_invariance_wasm_metal_parity() {
     );
     let tune_js: serde_json::Value = serde_json::from_slice(&tune_out.stdout).unwrap();
     let opt_trace = tune_js["winner"]["trace"].as_str().unwrap().to_string();
-    assert!(!opt_trace.is_empty(), "strict-prod winner trace must be non-empty");
+    assert!(
+        !opt_trace.is_empty(),
+        "strict-prod winner trace must be non-empty"
+    );
 
     let wasm_opt = dir.join("replaced_opt.wasm");
     let wgsl_opt = dir.join("replaced_opt.wgsl");
@@ -402,10 +414,7 @@ fn phase25_build_target_both_and_tune_invariance_wasm_metal_parity() {
             inst.output().to_vec(),
             last_ret,
             total_fuel,
-            init_state
-                .into_iter()
-                .chain(table.into_iter())
-                .collect(),
+            init_state.into_iter().chain(table.into_iter()).collect(),
         )
     };
 
@@ -424,7 +433,10 @@ fn phase25_build_target_both_and_tune_invariance_wasm_metal_parity() {
 
     assert_eq!(h_t, h_o, "tune replace + strict-prod stateHash mismatch");
     assert_eq!(st_t, st_o, "tune replace + strict-prod state mismatch");
-    assert_eq!(out_b_t, out_b_o, "tune replace + strict-prod output mismatch");
+    assert_eq!(
+        out_b_t, out_b_o,
+        "tune replace + strict-prod output mismatch"
+    );
     assert_eq!(ret_t, ret_o, "tune replace + strict-prod return mismatch");
     assert!(
         fuel_o < fuel_t,
@@ -506,16 +518,36 @@ fn phase25_automatic_declarative_tuning_zero_manual_hints_and_cli_test_bench() {
     assert_eq!(disp["zero_manual_hints"], true);
     assert_eq!(disp["shapes"].as_array().unwrap().len(), 1);
     assert_eq!(disp["shapes"][0]["shape_name"], "room");
+    assert!(disp["shapes"][0]["lowered_fn_cost"].as_u64().unwrap() > 0);
     assert_eq!(disp["shapes"][0]["sos_curvature_certified"], true);
     assert!(disp["shapes"][0]["tropical_farkas_certs"].as_u64().unwrap() >= 1);
     assert_eq!(disp["cortices"].as_array().unwrap().len(), 1);
     assert_eq!(disp["cortices"][0]["cortex_name"], "ctrl");
-    assert!(disp["cortices"][0]["weyl_chambers_folded"].as_u64().unwrap() >= 1);
-    assert!(disp["cortices"][0]["clifford16_xor_gates"].as_u64().unwrap() > 0);
+    assert!(disp["cortices"][0]["lowered_fn_cost"].as_u64().unwrap() > 0);
+    assert!(
+        disp["cortices"][0]["weyl_chambers_folded"]
+            .as_u64()
+            .unwrap()
+            >= 1
+    );
+    assert!(
+        disp["cortices"][0]["clifford16_xor_gates"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
     assert_eq!(disp["cortices"][0]["tans_table_size"], 64);
     assert_eq!(disp["dynamics"].as_array().unwrap().len(), 1);
     assert_eq!(disp["dynamics"][0]["dynamics_name"], "phys");
+    assert!(disp["dynamics"][0]["lowered_step_cost"].as_u64().unwrap() > 0);
     assert_eq!(disp["dynamics"][0]["inferred_locality_radius"], 1);
+    assert!(
+        disp["dynamics"][0]["light_cone_certs_verified"]
+            .as_u64()
+            .unwrap()
+            >= 1,
+        "Light-Cone scheduler must verify >= 1 pairwise separation cert"
+    );
     assert_eq!(disp["dynamics"][0]["landauer_rewind_enabled"], true);
     assert_eq!(disp["dynamics"][0]["parallel_commutative"], true);
     assert!(disp["total_passes_dispatched"].as_u64().unwrap() >= 13);
@@ -566,6 +598,68 @@ fn phase25_automatic_declarative_tuning_zero_manual_hints_and_cli_test_bench() {
     assert_eq!(bench_js["ok"], true);
     assert_eq!(bench_js["fn_name"], "step_world");
     assert!(bench_js["fuel_per_call"].as_u64().unwrap() > 0);
+
+    // 4. `wrela test --replay` on declarative `.Wrela 2.0` world
+    let replay_out = Command::new(wrela_bin())
+        .args([
+            "test",
+            src_no_hints.to_str().unwrap(),
+            "--replay",
+            "0",
+            "--dump-tick",
+            "2",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        replay_out.status.success(),
+        "wrela test --replay on declarative world failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&replay_out.stdout),
+        String::from_utf8_lossy(&replay_out.stderr)
+    );
+    let replay_js: serde_json::Value = serde_json::from_slice(&replay_out.stdout).unwrap();
+    assert_eq!(replay_js["ok"], true);
+    assert_eq!(replay_js["results"][0]["snapshot_rewind_verified"], true);
+    assert_eq!(replay_js["results"][0]["eval_state_hash_mutations"], 0);
+
+    // 5. `wrela bench --gpu` on declarative `.Wrela 2.0` world (exact Wasmtime == Metal parity!)
+    let gpu_out = Command::new(wrela_bin())
+        .args(["bench", src_no_hints.to_str().unwrap(), "--gpu"])
+        .output()
+        .unwrap();
+    assert!(
+        gpu_out.status.success(),
+        "wrela bench --gpu on declarative world failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&gpu_out.stdout),
+        String::from_utf8_lossy(&gpu_out.stderr)
+    );
+    let gpu_js: serde_json::Value = serde_json::from_slice(&gpu_out.stdout).unwrap();
+    assert_eq!(gpu_js["ok"], true);
+    assert_eq!(gpu_js["parity_exact"], true);
+    assert_eq!(gpu_js["burst_parity_exact"], true);
+
+    // 6. `wrela bench --scaling` on declarative `.Wrela 2.0` world
+    let scale_out = Command::new(wrela_bin())
+        .args([
+            "bench",
+            src_no_hints.to_str().unwrap(),
+            "--scaling",
+            "--iters",
+            "16",
+            "--clone-iters",
+            "32",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        scale_out.status.success(),
+        "wrela bench --scaling on declarative world failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&scale_out.stdout),
+        String::from_utf8_lossy(&scale_out.stderr)
+    );
+    let scale_js: serde_json::Value = serde_json::from_slice(&scale_out.stdout).unwrap();
+    assert_eq!(scale_js["ok"], true);
+    assert_eq!(scale_js["fn_name"], "step_world");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

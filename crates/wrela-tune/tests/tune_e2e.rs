@@ -19,26 +19,38 @@ use wrela_tune::{
 };
 
 fn tmp_dir(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "wrela_tune_test_{}_{}",
-        tag,
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("wrela_tune_test_{}_{}", tag, std::process::id()));
     let _ = std::fs::create_dir_all(&dir);
     dir
 }
 
 #[test]
 fn export_rules_and_ac_backoff_bounded() {
-    let oracle = OracleClient::discover(None).expect("wrela-oracle must be built (`cd spec && lake build`)");
+    let oracle =
+        OracleClient::discover(None).expect("wrela-oracle must be built (`cd spec && lake build`)");
     let catalog = oracle.export_rules().expect("export-rules");
-    assert!(catalog.tier1_count >= 57, "expected >= 57 Tier 1 rules, got {}", catalog.tier1_count);
-    assert!(catalog.tier2_count >= 19, "expected >= 19 Tier 2 rules, got {}", catalog.tier2_count);
-    assert_eq!(catalog.rules.len(), catalog.tier1_count + catalog.tier2_count);
+    assert!(
+        catalog.tier1_count >= 57,
+        "expected >= 57 Tier 1 rules, got {}",
+        catalog.tier1_count
+    );
+    assert!(
+        catalog.tier2_count >= 19,
+        "expected >= 19 Tier 2 rules, got {}",
+        catalog.tier2_count
+    );
+    assert_eq!(
+        catalog.rules.len(),
+        catalog.tier1_count + catalog.tier2_count
+    );
 
     // Build an 8-term AC XOR chain with cancellation opportunities that would
     // suffer factorial explosion without `BackoffScheduler`.
-    let var = |name: &str| Box::new(RvsdgExprJson::Var { n: name.to_string() });
+    let var = |name: &str| {
+        Box::new(RvsdgExprJson::Var {
+            n: name.to_string(),
+        })
+    };
     let bxor = |a: Box<RvsdgExprJson>, b: Box<RvsdgExprJson>| {
         Box::new(RvsdgExprJson::Binop {
             ty: "v128".to_string(),
@@ -134,14 +146,17 @@ fn end_to_end_certified_tune_speedup_and_reproducibility() {
         fuel_limit: 50_000_000,
         strict_prod: true,
         internal_core_ir: true,
-};
+    };
 
     let rep1 = tune_source(&oracle, &src_path, &trace_file, &cfg).expect("tune run 1");
     let rep2 = tune_source(&oracle, &src_path, &trace_file, &cfg).expect("tune run 2");
 
     // 1. Certified winner exists and matches `compileDev` bit-for-bit across dense & sparse traces
     assert!(rep1.bit_exact_verified);
-    assert!(rep1.candidates_certified >= 1, "expected >=1 certified candidate");
+    assert!(
+        rep1.candidates_certified >= 1,
+        "expected >=1 certified candidate"
+    );
     assert!(
         rep1.candidates_extracted >= 2,
         "expected structurally diverse candidate pool (got {})",
@@ -170,7 +185,10 @@ fn end_to_end_certified_tune_speedup_and_reproducibility() {
     // 3. 100% reproducible schedule across independent runs
     assert_eq!(rep1.winner.trace, rep2.winner.trace);
     assert_eq!(rep1.winner_wasm, rep2.winner_wasm);
-    assert_eq!(rep1.winner.metrics.total_fuel, rep2.winner.metrics.total_fuel);
+    assert_eq!(
+        rep1.winner.metrics.total_fuel,
+        rep2.winner.metrics.total_fuel
+    );
 
     // 4. Explicit Lean schedule output (no YAML)
     assert!(rep1.lean_schedule_code.contains(".appleM4"));
@@ -303,12 +321,16 @@ fn tune_from_external_dense_sparse_trace_file() {
         fuel_limit: 50_000_000,
         strict_prod: true,
         internal_core_ir: true,
-};
+    };
     let rep = tune_source(&oracle, &src_path, &loaded, &cfg).expect("tune from trace file");
     assert!(rep.bit_exact_verified);
     assert!(rep.candidates_certified >= 1);
     assert!(rep.winner.metrics.total_fuel < rep.dev_baseline.total_fuel);
-    assert!(rep.winner.fuel_speedup > 1.3, "expected >1.3x fuel speedup, got {:.2}x", rep.winner.fuel_speedup);
+    assert!(
+        rep.winner.fuel_speedup > 1.3,
+        "expected >1.3x fuel speedup, got {:.2}x",
+        rep.winner.fuel_speedup
+    );
     assert!(rep.lean_schedule_code.contains(".rpi5"));
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -347,7 +369,7 @@ fn per_target_schedules_diverge_and_emitted_lean_module_elaborates() {
             fuel_limit: 50_000_000,
             strict_prod: true,
             internal_core_ir: true,
-},
+        },
     )
     .expect("tune AppleM4");
 
@@ -364,7 +386,7 @@ fn per_target_schedules_diverge_and_emitted_lean_module_elaborates() {
             fuel_limit: 50_000_000,
             strict_prod: true,
             internal_core_ir: true,
-},
+        },
     )
     .expect("tune Rpi5");
 
