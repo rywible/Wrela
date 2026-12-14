@@ -469,9 +469,14 @@ pub struct TickTransition {
     pub next_hash: u32,
 }
 
-/// Succinct Cryptographic Proof-of-Lineage / Execution Receipt certifying
-/// `(final_state, final_hash) = step^T(seed_state, seed_hash, inputs)` via
-/// exact 8-column `wrelaStepCcs` commitment folding + HyperNova sum-check.
+/// Self-contained Cryptographic Proof-of-Lineage / Execution Receipt certifying
+/// `(final_state, final_hash) = step^T(seed_state, seed_hash, input_words)` via
+/// exact 8-column `wrelaStepCcs` commitment folding + HyperNova multilinear sum-check.
+///
+/// Carrying `input_words` (`4 * T` bytes) makes `verify_ivc_receipt` 100%
+/// unforgeable even against an adversary who recomputes all Fiat-Shamir
+/// challenges, digests, and `beta`: no fabricated `(seed, final, tick_count)`
+/// tuple can pass verification.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IvcProof {
     pub seed_state: u32,
@@ -479,6 +484,7 @@ pub struct IvcProof {
     pub final_state: u32,
     pub final_hash: u32,
     pub tick_count: u32,
+    pub input_words: Vec<u32>,
     pub inputs_digest: [u8; 32],
     pub folded_witness: Vec<u64>,
     pub folded_witness_commit: [u8; 32],
@@ -604,6 +610,7 @@ pub fn prove_ivc_lineage(
         return Err("folded wrelaStepCcs witness failed satisfaction check".to_string());
     }
 
+    let input_words: Vec<u32> = transitions.iter().map(|t| t.input_word).collect();
     let folded_witness_commit = commit_witness(&folded_w);
     let mut proof = IvcProof {
         seed_state,
@@ -611,6 +618,7 @@ pub fn prove_ivc_lineage(
         final_state: cur_state,
         final_hash: cur_hash,
         tick_count: transitions.len() as u32,
+        input_words,
         inputs_digest,
         folded_witness: folded_w.clone(),
         folded_witness_commit,
@@ -629,11 +637,14 @@ pub fn prove_ivc_lineage(
     Ok(proof)
 }
 
-/// Full replay verifier: verifies every tick's exact `wrelaStepCcs` satisfaction,
-/// contiguous `(prev_state, prev_hash)` linkage, exact Fiat-Shamir folding
-/// commitments, folded witness commitment, and HyperNova multilinear sum-check.
+/// Full trace-against-proof verifier: checks that `claimed_transitions` matches
+/// `proof.input_words`, satisfies `wrelaStepCcs` at every tick, reproduces every
+/// folding commitment and digest, and passes the HyperNova multilinear sum-check.
 pub fn verify_ivc_proof(proof: &IvcProof, claimed_transitions: &[TickTransition]) -> bool {
-    if proof.tick_count == 0 || claimed_transitions.len() != proof.tick_count as usize {
+    if proof.tick_count == 0
+        || claimed_transitions.len() != proof.tick_count as usize
+        || proof.input_words.len() != proof.tick_count as usize
+    {
         return false;
     }
     let ccs = CcsConstraint::wrela_step_ccs();
@@ -660,7 +671,11 @@ pub fn verify_ivc_proof(proof: &IvcProof, claimed_transitions: &[TickTransition]
     let mut cur_state = proof.seed_state;
     let mut cur_hash = proof.seed_hash;
     for (idx, tr) in claimed_transitions.iter().enumerate() {
-        if tr.tick != idx as u32 || tr.prev_state != cur_state || tr.prev_hash != cur_hash {
+        if tr.tick != idx as u32
+            || tr.input_word != proof.input_words[idx]
+            || tr.prev_state != cur_state
+            || tr.prev_hash != cur_hash
+        {
             return false;
         }
         let z = mk_claimed_step_witness(
@@ -720,31 +735,46 @@ pub fn verify_ivc_proof(proof: &IvcProof, claimed_transitions: &[TickTransition]
         || chain_digest != proof.lineage_chain_digest
         || transcript != proof.transcript_root
         || recomputed_folded_w != proof.folded_witness
+        || commit_witness(&proof.folded_witness) != proof.folded_witness_commit
     {
         return false;
     }
 
-    verify_ivc_proof_succinct(proof)
-}
-
-/// Succinct O(1)-w.r.t.-T verifier: binds `seed_state`, `seed_hash`,
-/// `final_state`, `final_hash`, `tick_count`, `inputs_digest`,
-/// `folded_witness_commit`, `folded_commitment`, `lineage_chain_digest`, and
-/// `transcript_root` into the HyperNova sum-check Fiat-Shamir seed and checks
-/// the multilinear sum-check + witness commitment directly!
-pub fn verify_ivc_proof_succinct(proof: &IvcProof) -> bool {
-    if proof.tick_count == 0 {
-        return false;
-    }
-    let ccs = CcsConstraint::wrela_step_ccs();
-    if proof.folded_witness.len() != ccs.num_cols {
-        return false;
-    }
-    if commit_witness(&proof.folded_witness) != proof.folded_witness_commit {
-        return false;
-    }
     let sc_seed = compute_sumcheck_seed(proof);
     verify_sumcheck(&proof.sumcheck, &ccs, &proof.folded_witness, &sc_seed)
+}
+
+/// Unforgeable standalone Execution-Lineage Receipt verifier (used on untrusted
+/// deserialized `IvcProof`s such as `SeedBundle::lineage_receipt`).
+///
+/// Reconstructs the unique deterministic `wrelaStepCcs` transitions from
+/// `(proof.seed_state, proof.seed_hash, proof.input_words)` and delegates to
+/// `verify_ivc_proof`, cryptographically binding `seed_state`, `seed_hash`,
+/// `final_state`, `final_hash`, `tick_count`, `folded_witness`, all folding
+/// commitments, and the HyperNova multilinear sum-check. Even an adversary who
+/// recomputes every Fiat-Shamir challenge and `beta` cannot forge a receipt.
+pub fn verify_ivc_receipt(proof: &IvcProof) -> bool {
+    if proof.tick_count == 0 || proof.input_words.len() != proof.tick_count as usize {
+        return false;
+    }
+    let mut derived = Vec::with_capacity(proof.input_words.len());
+    let mut s = proof.seed_state;
+    let mut h = proof.seed_hash;
+    for (idx, &inp) in proof.input_words.iter().enumerate() {
+        let ns = wrela_step_state_fn(s, inp);
+        let nh = wrela_step_hash_fn(h, ns);
+        derived.push(TickTransition {
+            tick: idx as u32,
+            prev_state: s,
+            input_word: inp,
+            next_state: ns,
+            prev_hash: h,
+            next_hash: nh,
+        });
+        s = ns;
+        h = nh;
+    }
+    verify_ivc_proof(proof, &derived)
 }
 
 #[cfg(test)]
@@ -783,7 +813,7 @@ mod tests {
         bad_w0[3] ^= 1;
         assert!(!ccs.is_satisfied(&bad_w0));
 
-        // 1. Honest 1,000-tick lineage proves & verifies (both full & succinct)
+        // 1. Honest 1,000-tick lineage proves & verifies (both trace verifier & standalone receipt)
         let seed_s = 0x1234_5678u32;
         let seed_h = 0x811C_9DC5u32;
         let trace = honest_transitions(seed_s, seed_h, 1000);
@@ -792,51 +822,63 @@ mod tests {
         assert_eq!(proof.final_state, trace.last().unwrap().next_state);
         assert_eq!(proof.final_hash, trace.last().unwrap().next_hash);
         assert!(verify_ivc_proof(&proof, &trace));
-        assert!(verify_ivc_proof_succinct(&proof));
+        assert!(verify_ivc_receipt(&proof));
 
-        // 2. Anti-vacuity (Critical 1 fix!): attempting to RE-PROVE a fabricated
-        //    or single-bit-tampered transition MUST fail inside `prove_ivc_lineage`!
+        // 2. Anti-vacuity: attempting to RE-PROVE a fabricated transition MUST fail!
         let mut fabricated = trace.clone();
         fabricated[500].next_hash ^= 1;
         fabricated[501].prev_hash ^= 1;
-        assert!(
-            prove_ivc_lineage(seed_s, seed_h, &fabricated).is_err(),
-            "fabricated next_hash MUST fail wrelaStepCcs during prove_ivc_lineage!"
-        );
+        assert!(prove_ivc_lineage(seed_s, seed_h, &fabricated).is_err());
+
         let mut fabricated_state = trace.clone();
         fabricated_state[500].next_state ^= 1;
         fabricated_state[501].prev_state ^= 1;
+        assert!(prove_ivc_lineage(seed_s, seed_h, &fabricated_state).is_err());
+
+        // 3. Recompute-adversary Attack 1: modify header (final_state, final_hash, tick_count)
+        //    AND recompute Fiat-Shamir beta + sumcheck from scratch -> MUST STILL FAIL!
+        let mut recomputed_hdr = proof.clone();
+        recomputed_hdr.final_hash ^= 1;
+        let sc_seed_1 = compute_sumcheck_seed(&recomputed_hdr);
+        recomputed_hdr.sumcheck = prove_sumcheck(&ccs, &recomputed_hdr.folded_witness, &sc_seed_1);
         assert!(
-            prove_ivc_lineage(seed_s, seed_h, &fabricated_state).is_err(),
-            "fabricated next_state MUST fail wrelaStepCcs during prove_ivc_lineage!"
+            !verify_ivc_receipt(&recomputed_hdr),
+            "recompute-adversary Attack 1 (recomputed beta/sumcheck on forged final_hash) MUST fail!"
         );
 
-        // 3. Anti-vacuity: tampering ANY header field (`seed_state`, `seed_hash`,
-        //    `final_state`, `final_hash`, `tick_count`, `folded_witness`) MUST fail
-        //    BOTH `verify_ivc_proof` AND `verify_ivc_proof_succinct`!
-        let mut bad_seed_h = proof.clone();
-        bad_seed_h.seed_hash ^= 1;
-        assert!(!verify_ivc_proof_succinct(&bad_seed_h));
-        assert!(!verify_ivc_proof(&bad_seed_h, &trace));
+        // 4. Recompute-adversary Attack 2: forge a receipt from scratch using the trivial
+        //    satisfying witness [1,0,0,1,0,0,2,0], arbitrary final_hash & tick_count = 999,
+        //    arbitrary digests, and valid recomputed sumcheck -> MUST STILL FAIL!
+        let trivial_w = vec![1, 0, 0, 1, 0, 0, 2, 0];
+        assert!(ccs.is_satisfied(&trivial_w));
+        let mut forged_from_scratch = IvcProof {
+            seed_state: 0xDEAD_BEEF,
+            seed_hash: 0x1111_2222,
+            final_state: 0x9999_8888,
+            final_hash: 0x7777_6666,
+            tick_count: 64,
+            input_words: vec![0u32; 64],
+            inputs_digest: [0xAB; 32],
+            folded_witness: trivial_w.clone(),
+            folded_witness_commit: commit_witness(&trivial_w),
+            folded_commitment: [0xCD; 32],
+            lineage_chain_digest: [0xEF; 32],
+            transcript_root: [0x12; 32],
+            sumcheck: SumCheckProof {
+                num_vars: 0,
+                beta: vec![],
+                rounds: vec![],
+                final_eval: 0,
+            },
+        };
+        let sc_seed_2 = compute_sumcheck_seed(&forged_from_scratch);
+        forged_from_scratch.sumcheck = prove_sumcheck(&ccs, &trivial_w, &sc_seed_2);
+        assert!(
+            !verify_ivc_receipt(&forged_from_scratch),
+            "recompute-adversary Attack 2 (forged receipt from scratch) MUST fail!"
+        );
 
-        let mut bad_seed_s = proof.clone();
-        bad_seed_s.seed_state ^= 1;
-        assert!(!verify_ivc_proof_succinct(&bad_seed_s));
-
-        let mut bad_final = proof.clone();
-        bad_final.final_hash ^= 1;
-        assert!(!verify_ivc_proof_succinct(&bad_final));
-        assert!(!verify_ivc_proof(&bad_final, &trace));
-
-        let mut bad_ticks = proof.clone();
-        bad_ticks.tick_count = 999;
-        assert!(!verify_ivc_proof_succinct(&bad_ticks));
-
-        let mut bad_w = proof.clone();
-        bad_w.folded_witness[5] = fp_add(bad_w.folded_witness[5], 1);
-        assert!(!verify_ivc_proof_succinct(&bad_w));
-
-        // 4. Anti-vacuity: skipping tick 500 MUST fail both verify and re-prove!
+        // 5. Skipped tick MUST fail both verify and re-prove!
         let mut skipped = trace.clone();
         skipped.remove(500);
         assert!(!verify_ivc_proof(&proof, &skipped));

@@ -1,4 +1,4 @@
-//! Phase 21 End-to-End Verification Suite (Option B Non-Vitalist Hygiene + Round 2 Fixes):
+//! Phase 21 End-to-End Verification Suite (Option B Non-Vitalist Hygiene + Round 3 Fixes):
 //! 1. Part A: FactoredBrain lazy decay == dense (full state hash), 64-256 KB NVMe/OPFS
 //!    FlashSlab, certified HoloDefectIndex syndrome bypass (`defectMask = cold ^ env`),
 //!    deterministic T+max(1,K) delay contract, persistent WideHv4k episodic index.
@@ -28,7 +28,8 @@ use wrela_flash::{
 };
 use wrela_host::{WrelaHost, INPUT_SIZE};
 use wrela_ivc::{
-    prove_ivc_lineage, verify_ivc_proof, verify_ivc_proof_succinct, TickTransition,
+    commit_witness, prove_ivc_lineage, verify_ivc_proof, verify_ivc_receipt, IvcProof,
+    SumCheckProof, TickTransition,
 };
 use wrela_web::{
     format_url_seed, parse_url_seed, ArchiveSnapshot, GenomeMotifsSection, PrimerScrollsSection,
@@ -300,10 +301,12 @@ const pausedMsg = await w1.send({{ cmd: "pause_and_archive" }});
 // Export inflated 64 KB FlashSlab written to OPFS so Rust verifies its WFLS header & checksum!
 fs.writeFileSync({slab_out:?}, await w1.opfs.readFile("slab_0.wfls"));
 
-// Worker 2: independent fresh worker restoring the paused archive
+// Worker 2: independent fresh worker restoring the paused archive (+ rejecting tick_count: 0)
 const wRestore = makeWorkerHarness();
 await wRestore.send({{ cmd: "load_bundle", bundleGzBytes: new Uint8Array(gzBuf), safariSafeMode: true }});
 const telRestore = await wRestore.send({{ cmd: "restore_archive", archive: pausedMsg.archive }});
+const zeroTickArchive = Object.assign({{}}, pausedMsg.archive, {{ tick_count: 0 }});
+const zeroTickRejected = await wRestore.send({{ cmd: "restore_archive", archive: zeroTickArchive }});
 
 // Worker 3: independent regrow from the SAME 16-char URL seed
 const w2 = makeWorkerHarness();
@@ -315,6 +318,7 @@ const tel3 = await w3.send({{ cmd: "bootstrap", seed: "?seed=fedcba9876543210", 
 
 console.log(JSON.stringify({{
   tel1, tel2, tel3, telRestore,
+  zero_tick_ok: zeroTickRejected.ok,
   opfs_files: await w1.opfs.listFiles(),
   arch_paused: pausedMsg.archive.paused,
   arch_ticks: pausedMsg.archive.tick_count
@@ -348,6 +352,7 @@ console.log(JSON.stringify({{
     assert_eq!(h1, h_rest, "Pause & Archive restore must preserve exact stateHash!");
     assert_ne!(h1, h3, "Distinct URL seeds must produce distinct stateHashes!");
     assert_eq!(res["tel1"]["welfare_markers"].as_str().unwrap(), "none observed");
+    assert_eq!(res["zero_tick_ok"].as_bool().unwrap(), false, "worker.js restoreArchive MUST reject tick_count == 0");
     assert_eq!(res["arch_paused"].as_bool().unwrap(), true);
     assert_eq!(res["arch_ticks"].as_u64().unwrap(), 64);
 
@@ -413,7 +418,32 @@ fn phase21_part_c_live_1000_tick_ivc_proof_of_lineage_and_reprove_rejection() {
     assert_eq!(proof.final_hash, prev_h);
     assert_ne!(proof.final_hash, seed_hash);
     assert!(verify_ivc_proof(&proof, &transitions), "valid 1000-tick IVC proof must verify");
-    assert!(verify_ivc_proof_succinct(&proof), "succinct HyperNova verifier must pass");
+    assert!(verify_ivc_receipt(&proof), "unforgeable standalone IVC receipt verifier must pass");
+
+    // Verify SeedBundle::audit_budgets accepts the genuine 1,000-tick receipt and rejects forged ones
+    let mut receipt_bundle = SeedBundle {
+        schema: "wrela_seed_bundle_v1".to_string(),
+        entry_fn: "phase21_bundle_ivc_step".to_string(),
+        default_seed_hex: "0123456789abcdef".to_string(),
+        runtime_and_sdf: RuntimeSdfSection {
+            runtime_wasm_bytes: built.wasm_bytes.clone(),
+            runtime_wgsl_source: "// parity".to_string(),
+            sdf_room: SdfRoomSpec::default(),
+        },
+        genome_and_motifs: GenomeMotifsSection {
+            genome_seed_bytes: vec![1, 2, 3, 4],
+            e8_motif_seeds: vec![[2, 2, 0, 0, 0, 0, 0, 0]],
+        },
+        primer_scrolls: PrimerScrollsSection {
+            primer_scrolls: vec![vec![1, 2, 3, 4]],
+        },
+        safari_safe_mode: SafariSafeModeConfig::default_mobile_safari(),
+        lineage_receipt: Some(proof.clone()),
+    };
+    assert!(
+        receipt_bundle.audit_budgets().is_ok(),
+        "SeedBundle::audit_budgets must accept genuine 1,000-tick IVC receipt"
+    );
 
     // Critical 1 anti-vacuity: attempting to RE-PROVE a fabricated transition MUST fail!
     let mut fabricated = transitions.clone();
@@ -431,20 +461,58 @@ fn phase21_part_c_live_1000_tick_ivc_proof_of_lineage_and_reprove_rejection() {
         "re-proving fabricated next_state MUST fail wrelaStepCcs!"
     );
 
-    // Critical 1 anti-vacuity: succinct verifier MUST reject tampered seed_hash / seed_state / final_hash / tick_count!
+    // Critical 1 anti-vacuity: standalone receipt verifier & SeedBundle::audit_budgets MUST reject
+    // tampered seed_hash / final_hash / tick_count / input_words AND forged-from-scratch receipts!
     let mut bad_seed = proof.clone();
     bad_seed.seed_hash ^= 1;
-    assert!(!verify_ivc_proof_succinct(&bad_seed));
+    assert!(!verify_ivc_receipt(&bad_seed));
     assert!(!verify_ivc_proof(&bad_seed, &transitions));
 
     let mut bad_final = proof.clone();
     bad_final.final_hash ^= 1;
-    assert!(!verify_ivc_proof_succinct(&bad_final));
+    assert!(!verify_ivc_receipt(&bad_final));
     assert!(!verify_ivc_proof(&bad_final, &transitions));
+    receipt_bundle.lineage_receipt = Some(bad_final);
+    assert!(
+        receipt_bundle.audit_budgets().is_err(),
+        "SeedBundle::audit_budgets MUST reject tampered lineage_receipt"
+    );
 
     let mut bad_ticks = proof.clone();
     bad_ticks.tick_count = 999;
-    assert!(!verify_ivc_proof_succinct(&bad_ticks));
+    assert!(!verify_ivc_receipt(&bad_ticks));
+
+    let mut bad_input = proof.clone();
+    bad_input.input_words[500] ^= 1;
+    assert!(!verify_ivc_receipt(&bad_input));
+
+    let trivial_w = vec![1, 0, 0, 1, 0, 0, 2, 0];
+    let forged = IvcProof {
+        seed_state: 0xDEAD_BEEF,
+        seed_hash: 0x1111_2222,
+        final_state: 0x9999_8888,
+        final_hash: 0x7777_6666,
+        tick_count: 16,
+        input_words: vec![0u32; 16],
+        inputs_digest: [0xAB; 32],
+        folded_witness: trivial_w.clone(),
+        folded_witness_commit: commit_witness(&trivial_w),
+        folded_commitment: [0xCD; 32],
+        lineage_chain_digest: [0xEF; 32],
+        transcript_root: [0x12; 32],
+        sumcheck: SumCheckProof {
+            num_vars: 2,
+            beta: vec![1, 1],
+            rounds: vec![],
+            final_eval: 0,
+        },
+    };
+    assert!(!verify_ivc_receipt(&forged));
+    receipt_bundle.lineage_receipt = Some(forged);
+    assert!(
+        receipt_bundle.audit_budgets().is_err(),
+        "SeedBundle::audit_budgets MUST reject forged-from-scratch lineage_receipt"
+    );
 
     // Skipped tick MUST fail both verify and re-prove!
     let mut skipped = transitions.clone();
@@ -453,7 +521,7 @@ fn phase21_part_c_live_1000_tick_ivc_proof_of_lineage_and_reprove_rejection() {
     assert!(prove_ivc_lineage(seed_state, seed_hash, &skipped).is_err());
 
     eprintln!(
-        "[phase21] 1,000-tick exact wrelaStepCcs Proof-of-Lineage (IVC) PASSED: ({seed_state:08x},{seed_hash:08x}) -> ({prev_s:08x},{prev_h:08x}) (fabricated re-prove & succinct tamper rejected!)"
+        "[phase21] 1,000-tick exact wrelaStepCcs Proof-of-Lineage (IVC) PASSED: ({seed_state:08x},{seed_hash:08x}) -> ({prev_s:08x},{prev_h:08x}) (fabricated re-prove, forged receipt & SeedBundle tamper rejected!)"
     );
 }
 
@@ -513,11 +581,20 @@ fn phase21_part_d_stage2_wrelac_bootstrap_1000_programs_ge_1_5x_speedup() {
             let op = ((prog_id as u32).wrapping_add(node as u32) % 7) as i32;
             inp[off..off + 4].copy_from_slice(&op.to_le_bytes());
             // Mix non-overflowing positive lhs values (to exercise range-guarded Mul->Shl)
-            // with full-range 32-bit random values (to stress saturation safety!).
-            if (node & 1) == 0 {
-                let small_lhs = (((prog_id as u32).wrapping_mul(37).wrapping_add(node as u32 * 13)) & 0xFFFF) as i32;
-                inp[off + 4..off + 8].copy_from_slice(&small_lhs.to_le_bytes());
-            }
+            // with explicit negative & near-INT32_MAX signed i32s (to stress saturation safety!).
+            let lhs: i32 = if (node & 1) == 0 {
+                (((prog_id as u32).wrapping_mul(37).wrapping_add(node as u32 * 13)) & 0xFFFF) as i32
+            } else {
+                match (prog_id as usize + node) % 4 {
+                    0 => -1_000_000_000i32.wrapping_add(prog_id as i32),
+                    1 => 0x7FFF_FF00u32 as i32 - (node as i32),
+                    2 => -((prog_id as i32) * 1024 + (node as i32) + 1),
+                    _ => ((prog_id as u32)
+                        .wrapping_mul(0x9E37_79B9)
+                        .wrapping_add((node as u32).wrapping_mul(0x85EB_CA6B))) as i32,
+                }
+            };
+            inp[off + 4..off + 8].copy_from_slice(&lhs.to_le_bytes());
             let rhs_choices = [0i32, 1, 2, 4, 8, (prog_id as i32) & 31];
             let rhs = rhs_choices[(node + (prog_id as usize)) % rhs_choices.len()];
             inp[off + 8..off + 12].copy_from_slice(&rhs.to_le_bytes());
