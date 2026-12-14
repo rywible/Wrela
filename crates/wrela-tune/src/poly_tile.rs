@@ -58,12 +58,19 @@ impl PolyTileCert {
             .saturating_mul(4)
     }
 
+    /// Exact 3D workgroup grid `(ceil(gx/tx), ceil(gy/ty), ceil(gz/tz))` for true 3D GPU dispatch.
+    pub fn workgroup_grid(&self) -> (u32, u32, u32) {
+        (
+            self.grid_x.div_ceil(self.tile_x.max(1)),
+            self.grid_y.div_ceil(self.tile_y.max(1)),
+            self.grid_z.div_ceil(self.tile_z.max(1)),
+        )
+    }
+
     /// Exact total 3D workgroup count `ceil(gx/tx) * ceil(gy/ty) * ceil(gz/tz)`.
     pub fn total_workgroups(&self) -> u64 {
-        let wx = self.grid_x.div_ceil(self.tile_x.max(1)) as u64;
-        let wy = self.grid_y.div_ceil(self.tile_y.max(1)) as u64;
-        let wz = self.grid_z.div_ceil(self.tile_z.max(1)) as u64;
-        wx.saturating_mul(wy).saturating_mul(wz)
+        let (wx, wy, wz) = self.workgroup_grid();
+        (wx as u64).saturating_mul(wy as u64).saturating_mul(wz as u64)
     }
 }
 
@@ -223,7 +230,7 @@ pub fn search_best_poly_tile_cert(
                         output_tile_stride_x: tx,
                         output_tile_stride_y: ty,
                         output_tile_stride_z: tz,
-                        num_storage_buffers: cfg.num_storage_buffers.min(8),
+                        num_storage_buffers: cfg.num_storage_buffers,
                     };
                     if cert.shared_bytes() > sram_cap {
                         continue;
@@ -255,11 +262,12 @@ pub fn search_best_poly_tile_cert(
     }
 }
 
-/// Submit a `PolyTileCert` to the trusted Lean kernel (`wrela-oracle check-poly-tile`).
-/// When accepted and `emit_wgsl = true`, returns the Lean-emitted pure-integer `AuditWGSL` shader.
-pub fn verify_poly_tile_cert(
+/// Submit a `PolyTileCert` (with optional `.Wrela 2.0` `--source` world) to the trusted
+/// Lean kernel (`wrela-oracle check-poly-tile`).
+pub fn verify_poly_tile_cert_with_source(
     oracle_bin: &Path,
     cert: &PolyTileCert,
+    source_path: Option<&Path>,
     emit_wgsl: bool,
 ) -> Result<PolyTileOracleVerdict, String> {
     let wgsl_tmp = if emit_wgsl {
@@ -312,6 +320,9 @@ pub fn verify_poly_tile_cert(
         .arg("--bufs")
         .arg(cert.num_storage_buffers.to_string());
 
+    if let Some(sp) = source_path {
+        cmd.arg("--source").arg(sp);
+    }
     if let Some(ref p) = wgsl_tmp {
         cmd.arg("--wgsl-out").arg(p);
     }
@@ -353,6 +364,16 @@ pub fn verify_poly_tile_cert(
         wgsl_source,
         raw_json: stdout,
     })
+}
+
+/// Submit a `PolyTileCert` to the trusted Lean kernel (`wrela-oracle check-poly-tile`).
+/// When accepted and `emit_wgsl = true`, returns the Lean-emitted pure-integer `AuditWGSL` shader.
+pub fn verify_poly_tile_cert(
+    oracle_bin: &Path,
+    cert: &PolyTileCert,
+    emit_wgsl: bool,
+) -> Result<PolyTileOracleVerdict, String> {
+    verify_poly_tile_cert_with_source(oracle_bin, cert, None, emit_wgsl)
 }
 
 /// Full untrusted-search → Lean-certification pipeline for a polyhedral stencil schedule.

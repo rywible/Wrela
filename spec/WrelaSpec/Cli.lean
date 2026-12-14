@@ -2561,31 +2561,52 @@ def checkPolyTileCmd (args : List String) : IO UInt32 := do
           stencilWeightCenter := wc, stencilWeightNbr := wn, stencilShift := sh,
           outputTileStrideX := sx, outputTileStrideY := sy, outputTileStrideZ := sz,
           numStorageBuffers := bufs }
-      let ok := checkPolyTileCert cert
       let sram := polyTileSharedBytes cert
       let wgs := polyTotalWorkgroups cert
+      let wgX := polyGridWgs cert.gridX cert.tileX
+      let wgY := polyGridWgs cert.gridY cert.tileY
+      let wgZ := polyGridWgs cert.gridZ cert.tileZ
+      let progOk ←
+        match flagVal args "--source" with
+        | none => pure true
+        | some sp => do
+            match ← readFileBytes sp with
+            | none => pure false
+            | some bs =>
+                match declLex bs with
+                | none => pure false
+                | some toks =>
+                    match declParse toks with
+                    | none => pure false
+                    | some (p, _) => pure (checkPolyTileCertForProg p cert)
+      let ok := progOk && checkPolyTileCert cert
       if ok then
-        match emitPolyTiledWgsl cert with
-        | some wgsl =>
+        match compilePolyTiledWgslShader MemoryLayout.defaultMicro cert, emitPolyTiledWgsl cert with
+        | some sh, some wgsl =>
+            let zf := wgslZeroFloatAudit sh && wgslTextZeroFloatAudit wgsl
+            if !zf then
+              IO.println "{\"ok\":false,\"accepted\":false,\"reason\":\"zero-float audit failed\"}"
+              return 1
             match flagVal args "--wgsl-out" with
             | some outP => IO.FS.writeFile outP wgsl
             | none => pure ()
-            IO.println ("{\"ok\":true,\"accepted\":true,\"sharedBytes\":" ++ toString sram ++
+            IO.println ("{\"ok\":true,\"accepted\":true,\"zeroFloat\":true,\"sharedBytes\":" ++ toString sram ++
               ",\"totalWorkgroups\":" ++ toString wgs ++
+              ",\"wgX\":" ++ toString wgX ++ ",\"wgY\":" ++ toString wgY ++ ",\"wgZ\":" ++ toString wgZ ++
               ",\"wgslBytes\":" ++ toString wgsl.utf8ByteSize ++ "}")
             return 0
-        | none =>
+        | _, _ =>
             IO.println "{\"ok\":false,\"accepted\":false,\"reason\":\"emitPolyTiledWgsl failed\"}"
             return 1
       else
         IO.println ("{\"ok\":true,\"accepted\":false,\"sharedBytes\":" ++ toString sram ++
           ",\"totalWorkgroups\":" ++ toString wgs ++
-          ",\"reason\":\"checkPolyTileCert rejected certificate (halo/stride/SRAM/budget violation)\"}")
+          ",\"reason\":\"checkPolyTileCert rejected certificate (halo/stride/SRAM/program/budget violation)\"}")
         return 1
   | _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _ =>
-      usage "check-poly-tile --gx N --gy N --gz N --tx N --ty N --tz N --r N --k N --halo N --sx N --sy N --sz N [--wc Z] [--wn Z] [--shift N] [--bufs N] [--wgsl-out F]"
+      usage "check-poly-tile --gx N --gy N --gz N --tx N --ty N --tz N --r N --k N --halo N --sx N --sy N --sz N [--wc Z] [--wn Z] [--shift N] [--bufs N] [--source F] [--wgsl-out F]"
 
-/-- Phase 30 rich-type SoA ABI inspector:
+/-- Phase 30 rich-type SoA ABI inspector (runs `checkDeclProg` via `buildRichAbi`):
     `wrela-oracle check-decl-abi --source F` -/
 def checkDeclAbiCmd (args : List String) : IO UInt32 := do
   match flagVal args "--source" with
@@ -2611,21 +2632,33 @@ def checkDeclAbiCmd (args : List String) : IO UInt32 := do
                       IO.println "{\"ok\":false,\"stage\":\"abi-layout\"}"
                       return 1
                   | some (abi, L) =>
+                      let segName : Segment → String
+                        | .state => "state"
+                        | .input => "input"
+                        | .table => "table"
+                        | .output => "output"
+                        | .evalSeg => "eval"
+                        | .scratch => "scratch"
                       let colsJson := abi.columns.map (fun c =>
                         "{\"name\":\"" ++ escapeJson c.colName ++
+                        "\",\"seg\":\"" ++ segName c.seg ++
                         "\",\"elemBytes\":" ++ toString c.elemBytes ++
                         ",\"card\":" ++ toString c.card ++
                         ",\"off\":" ++ toString c.off ++
                         ",\"bytes\":" ++ toString c.bytes ++ "}")
                       IO.println ("{\"ok\":true,\"validLayout\":" ++ boolStr L.valid ++
                         ",\"stateBytes\":" ++ toString L.stateBytes ++
+                        ",\"inputBytes\":" ++ toString L.inputBytes ++
+                        ",\"outputBytes\":" ++ toString L.outputBytes ++
                         ",\"usedStateBytes\":" ++ toString abi.usedStateBytes ++
+                        ",\"usedInputBytes\":" ++ toString abi.usedInputBytes ++
+                        ",\"usedOutputBytes\":" ++ toString abi.usedOutputBytes ++
                         ",\"columnCount\":" ++ toString abi.columns.length ++
                         ",\"columns\":[" ++ String.intercalate "," colsJson ++ "]}")
                       return 0
 
 /-- Phase 30 parallel `@workgroup_size(256)` WGSL emitter:
-    `wrela-oracle compile-par-wgsl --kind shear|flux|reduce --card N --dst-word W [--src-word W] [--op add|xor|and|or|min|max|sub] [--const N] [--shift N] [--wgsl-out F]` -/
+    `wrela-oracle compile-par-wgsl --kind shear|flux|reduce|reduce-final --card N --dst-word W [--src-word W] [--edges M] [--op add|xor|add-src|xor-src|and|or|min|max|sub] [--const N] [--shift N] [--wgsl-out F]` -/
 def compileParWgslCmd (args : List String) : IO UInt32 := do
   let kindStr := (flagVal args "--kind").getD ""
   let card := (flagVal args "--card").bind parseNat
@@ -2634,7 +2667,7 @@ def compileParWgslCmd (args : List String) : IO UInt32 := do
   let constVal := ((flagVal args "--const").bind parseNat).getD 1
   let shiftVal := ((flagVal args "--shift").bind parseNat).getD 4
   let opStr := (flagVal args "--op").getD "add"
-  let parseOp : String → Option SoacOp
+  let parseSoac : String → Option SoacOp
     | "add" => some .add
     | "xor" => some .xor
     | "and" => some .bitAnd
@@ -2643,49 +2676,80 @@ def compileParWgslCmd (args : List String) : IO UInt32 := do
     | "max" => some .max
     | "sub" => some .sub
     | _ => none
-  match card, dstWord, parseOp opStr with
-  | some n, some dWord, some op =>
-      let pass? : Option ParWgslPass :=
-        match kindStr with
-        | "shear" =>
-            match opStr with
-            | "add" => some (.forEachShear dWord n (.addConst (UInt32.ofNat constVal)))
-            | "xor" => some (.forEachShear dWord n (.xorConst (UInt32.ofNat constVal)))
-            | "add-src" => some (.forEachShear dWord n (.addFromSrc srcWord))
-            | "xor-src" => some (.forEachShear dWord n (.xorFromSrc srcWord))
-            | _ => none
-        | "flux" =>
-            let edges := (List.range n).map (fun i => (i, (i + 1) % (if n == 0 then 1 else n)))
-            some (.forEdgeFlux dWord n edges shiftVal)
-        | "reduce" =>
-            some (.treeReduce op (UInt32.ofNat constVal) srcWord n dWord)
-        | _ => none
-      match pass? with
-      | none =>
-          IO.println "{\"ok\":false,\"reason\":\"invalid --kind or --op\"}"
-          return 1
-      | some pass =>
-          match emitParPassWgsl pass with
-          | none =>
-              IO.println "{\"ok\":true,\"accepted\":false,\"reason\":\"emitParPassWgsl rejected non-AC or invalid pass\"}"
-              return 2
-          | some wgsl =>
-              let sched : ParWgslSchedule :=
-                { layout := MemoryLayout.defaultMicro, passes := [pass] }
-              let zf := match parScheduleToWgslShader sched with
-                | some sh => wgslZeroFloatAudit sh
-                | none => true
-              match flagVal args "--wgsl-out" with
-              | some outP => IO.FS.writeFile outP wgsl
-              | none => pure ()
-              IO.println ("{\"ok\":true,\"accepted\":true,\"zeroFloat\":" ++ boolStr zf ++
-                ",\"wgslBytes\":" ++ toString wgsl.utf8ByteSize ++ "}")
-              return 0
-  | _, _, _ =>
-      usage "compile-par-wgsl --kind shear|flux|reduce --card N --dst-word W [--src-word W] [--op add|xor|and|or|min|max|sub] [--const N] [--shift N] [--wgsl-out F]"
+  match card, dstWord with
+  | some n, some dWord =>
+      if kindStr == "reduce-final" then
+        match parseSoac opStr with
+        | none =>
+            IO.println "{\"ok\":false,\"reason\":\"invalid --op for reduce-final\"}"
+            return 1
+        | some op =>
+            match emitParReduceFinalWgsl op n srcWord dWord with
+            | none =>
+                IO.println "{\"ok\":true,\"accepted\":false,\"reason\":\"emitParReduceFinalWgsl rejected op or numPartials\"}"
+                return 2
+            | some wgsl =>
+                if !wgslTextZeroFloatAudit wgsl then
+                  IO.println "{\"ok\":false,\"accepted\":false,\"reason\":\"zero-float text audit failed\"}"
+                  return 1
+                match flagVal args "--wgsl-out" with
+                | some outP => IO.FS.writeFile outP wgsl
+                | none => pure ()
+                IO.println ("{\"ok\":true,\"accepted\":true,\"zeroFloat\":true,\"wgslBytes\":" ++
+                  toString wgsl.utf8ByteSize ++ "}")
+                return 0
+      else
+        let pass? : Option ParWgslPass :=
+          match kindStr with
+          | "shear" =>
+              match opStr with
+              | "add" => some (.forEachShear dWord n (.addConst (UInt32.ofNat constVal)))
+              | "xor" => some (.forEachShear dWord n (.xorConst (UInt32.ofNat constVal)))
+              | "add-src" => some (.forEachShear dWord n (.addFromSrc srcWord))
+              | "xor-src" => some (.forEachShear dWord n (.xorFromSrc srcWord))
+              | _ => none
+          | "flux" =>
+              let edgeCount := ((flagVal args "--edges").bind parseNat).getD n
+              let modN := if n == 0 then 1 else n
+              let edges := (List.range edgeCount).map (fun i => (i % modN, (i + 1) % modN))
+              some (.forEdgeFlux dWord n edges shiftVal)
+          | "reduce" =>
+              (parseSoac opStr).map (fun op => .treeReduce op (UInt32.ofNat constVal) srcWord n dWord)
+          | _ => none
+        match pass? with
+        | none =>
+            IO.println "{\"ok\":false,\"reason\":\"invalid --kind or --op\"}"
+            return 1
+        | some pass =>
+            let numPartials := (n + 255) / 256
+            let needWords := max (max (dWord + n) (srcWord + n)) (dWord + numPartials)
+            let stateBytes := alignUpPageAbi (max (needWords * 4 + 64) 65536)
+            let L : MemoryLayout :=
+              { stateBytes := stateBytes, inputBytes := 65536, tableBytes := 65536,
+                outputBytes := 65536, evalBytes := 65536, scratchBytes := stateBytes }
+            let sched : ParWgslSchedule := { layout := L, passes := [pass] }
+            match parScheduleToWgslShader sched, emitParPassWgsl pass with
+            | some sh, some wgsl =>
+                let zf := wgslZeroFloatAudit sh && wgslTextZeroFloatAudit wgsl
+                if !zf then
+                  IO.println "{\"ok\":false,\"accepted\":false,\"reason\":\"zero-float audit failed\"}"
+                  return 1
+                match flagVal args "--wgsl-out" with
+                | some outP => IO.FS.writeFile outP wgsl
+                | none => pure ()
+                IO.println ("{\"ok\":true,\"accepted\":true,\"zeroFloat\":true,\"fnCount\":" ++
+                  toString sh.fns.length ++ ",\"wgslBytes\":" ++ toString wgsl.utf8ByteSize ++ "}")
+                return 0
+            | _, _ =>
+                IO.println "{\"ok\":true,\"accepted\":false,\"reason\":\"checkParWgslSchedule or emitParPassWgsl rejected pass\"}"
+                return 2
+  | _, _ =>
+      usage "compile-par-wgsl --kind shear|flux|reduce|reduce-final --card N --dst-word W [--src-word W] [--edges M] [--op add|xor|add-src|xor-src|and|or|min|max|sub] [--const N] [--shift N] [--wgsl-out F]"
 
-/-- Phase 30 certified `v128` SIMD vs scalar `AuditWasm` compiler:
-    `wrela-oracle compile-simd-loop --width i32x4|i16x8|i8x16 --op xor-const|xor-src --card N --dst-off B --src-off B [--const N] --scalar-out F --simd-out F` -/
+/-- Phase 30 certified `v128` SIMD vs scalar `AuditWasm` compiler (ALL 4 ops: `add-const`,
+    `add-src`, `xor-const`, `xor-src` across `i32x4`, `i16x8`, `i8x16`; strictly rejects
+    overlapping `dstOff`/`srcOff` on `src`-reading ops):
+    `wrela-oracle compile-simd-loop --width i32x4|i16x8|i8x16 --op add-const|add-src|xor-const|xor-src --card N --dst-off B --src-off B [--const N] --scalar-out F --simd-out F` -/
 def compileSimdLoopCmd (args : List String) : IO UInt32 := do
   let wStr := (flagVal args "--width").getD "i32x4"
   let opStr := (flagVal args "--op").getD "xor-const"
@@ -2703,6 +2767,8 @@ def compileSimdLoopCmd (args : List String) : IO UInt32 := do
     | _ => none
   let op? : Option SimdLoopOp :=
     match opStr with
+    | "add-const" => some (.wrapAddConst cVal)
+    | "add-src" => some .wrapAddSrc
     | "xor-const" => some (.xorConst cVal)
     | "xor-src" => some .xorSrc
     | _ => none
@@ -2714,28 +2780,26 @@ def compileSimdLoopCmd (args : List String) : IO UInt32 := do
       let L : MemoryLayout :=
         { stateBytes := stateBytes, inputBytes := 65536, tableBytes := 65536,
           outputBytes := 65536, evalBytes := 65536, scratchBytes := stateBytes }
-      match emitSimdCorePair L loop with
+      match emitSimdAuditPair L loop with
       | none =>
-          IO.println "{\"ok\":false,\"stage\":\"emit-simd-core\"}"
-          return 1
-      | some (scProg, smProg) =>
-          match compileProdLayout L scProg none false [], compileProdLayout L smProg none false [] with
-          | some scOut, some smOut =>
-              IO.FS.writeBinFile scP scOut.wasm
-              IO.FS.writeBinFile smP smOut.wasm
-              IO.println ("{\"ok\":true,\"width\":\"" ++ wStr ++
-                "\",\"card\":" ++ toString n ++
-                ",\"scalarIters\":" ++ toString n ++
-                ",\"simdIters\":" ++ toString (vecLoopIterations loop) ++
-                ",\"stateBytes\":" ++ toString L.stateBytes ++
-                ",\"scalarWasmBytes\":" ++ toString scOut.wasm.size ++
-                ",\"simdWasmBytes\":" ++ toString smOut.wasm.size ++ "}")
-              return 0
-          | _, _ =>
-              IO.println "{\"ok\":false,\"stage\":\"compile-prod\"}"
-              return 1
+          IO.println "{\"ok\":true,\"accepted\":false,\"stage\":\"emit-simd-audit\",\"reason\":\"overlapping dst/src or out-of-bounds loop rejected\"}"
+          return 2
+      | some (scMod, smMod) =>
+          let scBytes := encodeWasm scMod
+          let smBytes := encodeWasm smMod
+          IO.FS.writeBinFile scP scBytes
+          IO.FS.writeBinFile smP smBytes
+          IO.println ("{\"ok\":true,\"accepted\":true,\"width\":\"" ++ wStr ++
+            "\",\"op\":\"" ++ opStr ++
+            "\",\"card\":" ++ toString n ++
+            ",\"scalarIters\":" ++ toString n ++
+            ",\"simdIters\":" ++ toString (vecLoopIterations loop) ++
+            ",\"stateBytes\":" ++ toString L.stateBytes ++
+            ",\"scalarWasmBytes\":" ++ toString scBytes.size ++
+            ",\"simdWasmBytes\":" ++ toString smBytes.size ++ "}")
+          return 0
   | _, _, _, _, _, _, _ =>
-      usage "compile-simd-loop --width i32x4|i16x8|i8x16 --op xor-const|xor-src --card N --dst-off B --src-off B [--const N] --scalar-out F --simd-out F"
+      usage "compile-simd-loop --width i32x4|i16x8|i8x16 --op add-const|add-src|xor-const|xor-src --card N --dst-off B --src-off B [--const N] --scalar-out F --simd-out F"
 
 def cliMain (args : List String) : IO UInt32 :=
   match args with
@@ -2761,7 +2825,7 @@ def cliMain (args : List String) : IO UInt32 :=
   | "check-poly-tile" :: rest => checkPolyTileCmd rest
   | "check-decl-abi" :: rest => checkDeclAbiCmd rest
   | "worker" :: _ => workerLoop
-  | _ => usage "<gen|eval|parse-check|parse-decl|decl-gen-cov|check-decl|lower-decl|lower-bundle|decl-godel-check|verify|compile|compile-wgsl|godel-check|export-rules|export-rvsdg|certify-candidate|promote-combinator|check-poly-tile|check-decl-abi|worker> [options]"
+  | _ => usage "<gen|eval|parse-check|parse-decl|decl-gen-cov|check-decl|lower-decl|lower-bundle|decl-godel-check|verify|compile|compile-wgsl|compile-par-wgsl|compile-simd-loop|godel-check|export-rules|export-rvsdg|certify-candidate|promote-combinator|check-poly-tile|check-decl-abi|worker> [options]"
 
 theorem hexEncode_example : hexEncode [171, 5] = "ab05" := by
   decide

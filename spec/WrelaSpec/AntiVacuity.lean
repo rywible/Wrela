@@ -4211,16 +4211,50 @@ theorem av_phase29_gpu_miner :
   refine ⟨by decide, by decide, by decide, by decide, by decide, by decide, by decide, by decide,
     by decide, by decide, by decide, by decide, by decide, by decide, by decide, by decide, by decide⟩
 
-/-- Phase 30 anti-vacuity & negative rejection witnesses for:
-    1. Multi-word SoA ABI (`vec3<fix16>` expands to 3 columns, `hv4k` is 512 bytes).
-    2. Parallel `@workgroup_size(256)` `AuditWGSL` (`parSoacOpAllowed .add = true`, rejects `.sub = false`).
-    3. Polyhedral time-skewed `var<workgroup>` GPU stencil tiling (`PolyTileCert`):
-       - Positive: `64×64×64` grid, `(8, 8, 4)` tile, `K = 2`, `r = 1`, `H = 2` (`9,216 B ≤ 16,384 B`) ACCEPTED and emits pure-integer WGSL.
-       - Negative 1 (under-sized halo): `H = 1 < K * r = 2` REJECTED (`checkPolyTileCert = false`).
-       - Negative 2 (overlapping output tiles): `outputTileStrideX = 4 < tileX = 8` REJECTED (`checkPolyTileCert = false`).
-       - Negative 3 (oversized `> 16 KB` SRAM): `(16, 16, 8)` tile with `H = 2` (`48,000 B > 16,384 B`) REJECTED (`checkPolyTileCert = false`).
-    4. Certified `v128` SIMD vectorization (`vecLoopIterations` strictly reduces iterations for `N = 13` non-multiple). -/
+set_option maxRecDepth 4096 in
+/-- Phase 30 comprehensive anti-vacuity & negative rejection witnesses across ALL 4 modules:
+    1. `DeclAbi.lean`: `buildRichAbi` positive (with `vec3<fix16>`, `record`, compound
+       `enum { Va(vec3<i32>), Vb(Pair) }` having exact `12 B` payload NOT truncated to `4 B`,
+       `hv4k` = `512 B`, `@input` in `Segment.input`, `@output` in `Segment.output`), plus
+       negative rejection of unknown domain and deep recursive types.
+    2. `DeclWgslPar.lean`: `parScheduleToWgslShader` non-empty (`fns.length = 3`,
+       `wgslZeroFloatAudit = true`), `wgslTextZeroFloatAudit` positive & negative (`f32`/`f16`/`1.5`),
+       `extractParScheduleFromDecl` on a `DeclProg`, plus negative rejection of `.sub` reduction
+       and `shift = 40 ≥ 32`.
+    3. `DeclPolyTile.lean`: `checkPolyTileCert` + `compilePolyTiledWgslShader` (`fns.length = 1`,
+       `wgslZeroFloatAudit = true`) for both `64×64×64` (`9,216 B`) AND degenerate `1×1×1` (`8 B`),
+       plus negative rejection of under-sized halo (`H = 1`), overlapping tiles (`sx = 4`), and
+       `> 16 KB` SRAM (`16×16×8`).
+    4. `DeclSimd.lean`: `emitSimdAuditPair` positive for `wrapAddConst` (`card = 5`, non-multiple)
+       + `detectSimdLoopsFromDecl`, plus negative rejection of overlapping `dstOff = 68, srcOff = 64, card = 8`! -/
 theorem av_phase30_abi_par_polytile_simd :
+    let richWorld : DeclProg :=
+      { name := "AvRich"
+        items :=
+          [ .typeDecl { name := "Pair", body := .recordT [("lo", .i16), ("hi", .i32)] }
+          , .typeDecl { name := "BigMsg", body := .enumT [("Va", some (.vec3 .i32)), ("Vb", some (.named "Pair"))] }
+          , .indexDecl { name := "Cell", kind := .morton3d 4 }
+          , .poolDecl { name := "Agent", maxCap := 8 }
+          , .fieldDecl { name := "heat", indexSet := "Cell", ty := .i32, initVal := 100 }
+          , .channelDecl { name := "cin", cap := 4, ty := .named "BigMsg", dir := .input }
+          , .channelDecl { name := "cout", cap := 4, ty := .i32, dir := .output }
+          , .entityDecl { name := "body", indexSet := "Agent", fields := [("pos", .vec3 .fix16), ("belief", .hv4k)] } ] }
+    let badDomWorld : DeclProg :=
+      { name := "AvBadDom"
+        items := [.fieldDecl { name := "x", indexSet := "Missing", ty := .i32, initVal := 0 }] }
+    let recTypes : List TypeDecl :=
+      [{ name := "Loop", body := .recordT [("self", .named "Loop")] }]
+    let bigL : MemoryLayout :=
+      { stateBytes := 65536, inputBytes := 65536, tableBytes := 65536,
+        outputBytes := 65536, evalBytes := 65536, scratchBytes := 65536 }
+    let parSched : ParWgslSchedule :=
+      { layout := bigL
+        passes :=
+          [ .forEachShear 16 1024 (.addFromSrc 2048)
+          , .forEdgeFlux 16 1024 [(0, 1), (1, 2)] 4
+          , .treeReduce .add 7 16 1024 4096 ] }
+    let badParShift : ParWgslPass := .forEdgeFlux 16 1024 [(0, 1)] 40
+    let badParSub : ParWgslPass := .treeReduce .sub 0 16 1024 4096
     let goodCert : PolyTileCert :=
       { gridX := 64, gridY := 64, gridZ := 64,
         tileX := 8, tileY := 8, tileZ := 4,
@@ -4228,27 +4262,52 @@ theorem av_phase30_abi_par_polytile_simd :
         stencilWeightCenter := 2, stencilWeightNbr := 1, stencilShift := 3,
         outputTileStrideX := 8, outputTileStrideY := 8, outputTileStrideZ := 4,
         numStorageBuffers := 2 }
+    let deg111Cert : PolyTileCert :=
+      { gridX := 1, gridY := 1, gridZ := 1,
+        tileX := 1, tileY := 1, tileZ := 1,
+        haloRadius := 1, temporalDepth := 2, declaredHalo := 2,
+        stencilWeightCenter := 2, stencilWeightNbr := 1, stencilShift := 3,
+        outputTileStrideX := 1, outputTileStrideY := 1, outputTileStrideZ := 1,
+        numStorageBuffers := 2 }
     let badHaloCert : PolyTileCert := { goodCert with declaredHalo := 1 }
     let badOverlapCert : PolyTileCert := { goodCert with outputTileStrideX := 4 }
     let badSramCert : PolyTileCert :=
       { goodCert with
         tileX := 16, tileY := 16, tileZ := 8,
         outputTileStrideX := 16, outputTileStrideY := 16, outputTileStrideZ := 8 }
-    let sampleCols := flattenDeclTyCols 8
-      [{ name := "Msg", body := .enumT [("Ping", none), ("Val", some .i32)] }]
-      (.vec3 .fix16) "pos"
-    sampleCols.length = 3 ∧
-    declScalarByteSize .hv4k = 512 ∧
-    parSoacOpAllowed .add = true ∧
-    parSoacOpAllowed .sub = false ∧
+    let goodAddSimd : SoaVecLoop :=
+      { width := .i32x4, op := .wrapAddConst 5, dstOff := 64, srcOff := 64, card := 5 }
+    let badOverlapSimd : SoaVecLoop :=
+      { width := .i32x4, op := .xorSrc, dstOff := 68, srcOff := 64, card := 8 }
+    -- 1. DeclAbi positive + compound enum 12B payload + segment placement + negative rejections
+    (buildRichAbi richWorld).isSome = true ∧
+    declTyByteSize 16 [{ name := "Pair", body := .recordT [("lo", .i16), ("hi", .i32)] },
+                       { name := "BigMsg", body := .enumT [("Va", some (.vec3 .i32)), ("Vb", some (.named "Pair"))] }]
+      (.named "BigMsg") = some 16 ∧
+    (buildRichAbi badDomWorld).isNone = true ∧
+    (flattenDeclTyCols 8 recTypes (.named "Loop") "x").isNone = true ∧
+    -- 2. DeclWgslPar non-empty shader + text zero-float audit (pos & neg) + negative rejections
+    ((parScheduleToWgslShader parSched).map (fun s => (s.fns.length, wgslZeroFloatAudit s))) = some (3, true) ∧
+    wgslTextZeroFloatAudit "@compute @workgroup_size(256) fn main() { let x: u32 = 1u; }" = true ∧
+    wgslTextZeroFloatAudit "let x: f32 = 1.0;" = false ∧
+    wgslTextZeroFloatAudit "let x = 1.5;" = false ∧
+    wgslTextZeroFloatAudit "let x: f16 = 0;" = false ∧
+    (emitParPassWgsl badParShift).isNone = true ∧
+    (emitParPassWgsl badParSub).isNone = true ∧
+    -- 3. DeclPolyTile positive (64^3 and 1x1x1) + non-empty AST shader + negative rejections
     checkPolyTileCert goodCert = true ∧
     polyTileSharedBytes goodCert = 9216 ∧
-    (emitPolyTiledWgsl goodCert).isSome = true ∧
+    ((compilePolyTiledWgslShader bigL goodCert).map (fun s => (s.fns.length, wgslZeroFloatAudit s))) = some (1, true) ∧
+    ((compilePolyTiledWgslShader bigL deg111Cert).map (fun s => (s.fns.length, wgslZeroFloatAudit s))) = some (1, true) ∧
     checkPolyTileCert badHaloCert = false ∧
     checkPolyTileCert badOverlapCert = false ∧
     checkPolyTileCert badSramCert = false ∧
-    vecLoopIterations { width := .i32x4, op := .wrapAddConst 1, dstOff := 64, srcOff := 64, card := 13 } = 4 := by
+    -- 4. DeclSimd positive (`wrapAddConst` `N = 5`) + negative overlapping `xorSrc` rejection
+    (emitSimdAuditPair bigL goodAddSimd).isSome = true ∧
+    (emitSimdAuditPair bigL badOverlapSimd).isNone = true ∧
+    vecLoopIterations goodAddSimd = 2 := by
   refine ⟨by decide, by decide, by decide, by decide, by decide, by decide, by decide,
-    by decide, by decide, by decide, by decide⟩
+    by decide, by decide, by decide, by decide, by decide, by decide, by decide, by decide,
+    by decide, by decide, by decide, by decide, by decide, by decide⟩
 
 end WrelaSpec

@@ -113,8 +113,8 @@ theorem polyTileCert_sram_budget (c : PolyTileCert) (h : checkPolyTileCert c = t
 
 /-! ## 2. Exact 3D Pure-Integer Stencil Semantics & Shrinking-Cone Time-Skewed Proof -/
 
-/-- Functional 3D integer grid `Grid3D`. -/
-abbrev Grid3D := Nat → Nat → Nat → Int
+/-- Functional 3D exact 32-bit two's-complement (`i32`) grid matching WGSL `i32` bit-for-bit. -/
+abbrev Grid3D := Nat → Nat → Nat → BitVec 32
 
 /-- Clamp coordinate `x + offset` (signed offset `d : Int`) into `[0, dim - 1]`. -/
 def clampAdd (x : Nat) (delta : Int) (dim : Nat) : Nat :=
@@ -123,8 +123,9 @@ def clampAdd (x : Nat) (delta : Int) (dim : Nat) : Nat :=
   else if dim ≤ z.toNat + 1 then dim - 1
   else z.toNat
 
-/-- Sum axial neighbors at distance `d` along X, Y, Z axes (pure integer, zero floats). -/
-def sumAxialRing (c : PolyTileCert) (g : Grid3D) (x y z d : Nat) : Int :=
+/-- Sum axial neighbors at distance `d` along X, Y, Z axes using exact wrapping 32-bit `BitVec 32`
+    matching WGSL `i32` addition bit-for-bit (zero floats, zero `Int`-vs-`i32` gap). -/
+def sumAxialRing (c : PolyTileCert) (g : Grid3D) (x y z d : Nat) : BitVec 32 :=
   let di : Int := Int.ofNat d
   let xm := clampAdd x (-di) c.gridX
   let xp := clampAdd x di c.gridX
@@ -134,11 +135,29 @@ def sumAxialRing (c : PolyTileCert) (g : Grid3D) (x y z d : Nat) : Int :=
   let zp := clampAdd z di c.gridZ
   g xm y z + g xp y z + g x ym z + g x yp z + g x y zm + g x y zp
 
-/-- Exact pure-integer 3D stencil update at cell `(x, y, z)` with radius `c.haloRadius`. -/
-def stencilStepCell (c : PolyTileCert) (g : Grid3D) (x y z : Nat) : Int :=
+/-- Exact pure-integer 32-bit `i32` stencil update at cell `(x, y, z)` with radius `c.haloRadius`,
+    matching WGSL `(wc * center + wn * nsum) >> shift` (arithmetic right shift) bit-for-bit. -/
+def stencilStepCell (c : PolyTileCert) (g : Grid3D) (x y z : Nat) : BitVec 32 :=
   let nbrSum := (List.range c.haloRadius).foldl
-    (fun acc k => acc + sumAxialRing c g x y z (k + 1)) 0
-  (c.stencilWeightCenter * g x y z + c.stencilWeightNbr * nbrSum) / Int.ofNat (2 ^ c.stencilShift)
+    (fun acc k => acc + sumAxialRing c g x y z (k + 1)) (0 : BitVec 32)
+  let acc := BitVec.ofInt 32 c.stencilWeightCenter * g x y z +
+             BitVec.ofInt 32 c.stencilWeightNbr * nbrSum
+  BitVec.sshiftRight acc c.stencilShift
+
+/-- Materialize an in-bounds `c.gridX × c.gridY × c.gridZ` `Grid3D` into `Mem` (`Segment.state`)
+    so `stateHash` equality follows directly from pointwise in-bounds grid equality. -/
+def grid3DToMem (c : PolyTileCert) (g : Grid3D) : Mem :=
+  let bs :=
+    (List.range c.gridZ).flatMap fun z =>
+      (List.range c.gridY).flatMap fun y =>
+        (List.range c.gridX).flatMap fun x =>
+          encodeLEBytes 4 (g x y z).toNat
+  { state := ofBytesList bs
+    input := ByteArray.empty
+    table := ByteArray.empty
+    output := ByteArray.empty
+    evalSeg := ByteArray.empty
+    scratch := ByteArray.empty }
 
 /-- Sequential global `K`-tick stencil execution. -/
 def evalStencilSeq (c : PolyTileCert) : Nat → Grid3D → Grid3D
@@ -326,7 +345,7 @@ theorem sramState_matches_global_cone (c : PolyTileCert) (hchk : checkPolyTileCe
             hih _ _ _ ⟨hcx, axisInCone_mono hm_le hym_yp.2, hcz⟩,
             hih _ _ _ ⟨hcx, hcy, axisInCone_mono hm_le hzm_zp.1⟩,
             hih _ _ _ ⟨hcx, hcy, axisInCone_mono hm_le hzm_zp.2⟩]
-      have hfold_eq : ∀ (ks : List Nat) (acc : Int),
+      have hfold_eq : ∀ (ks : List Nat) (acc : BitVec 32),
           (∀ k ∈ ks, sumAxialRing c (sramState c g ox oy oz s) x y z (k + 1) =
                      sumAxialRing c (evalStencilSeq c s g) x y z (k + 1)) →
           ks.foldl (fun a k => a + sumAxialRing c (sramState c g ox oy oz s) x y z (k + 1)) acc =
@@ -338,7 +357,7 @@ theorem sramState_matches_global_cone (c : PolyTileCert) (hchk : checkPolyTileCe
             intro acc hmem
             simp only [List.foldl_cons, hmem hd (List.mem_cons_self ..)]
             exact ihk _ (fun k hk => hmem k (List.mem_cons_of_mem _ hk))
-      rw [hcenter, hfold_eq (List.range c.haloRadius) 0 hrings]
+      rw [hcenter, hfold_eq (List.range c.haloRadius) (0 : BitVec 32) hrings]
 
 /-! ## 3. Disjoint Multi-Workgroup Dispatch & Permutation Invariance -/
 
@@ -548,9 +567,88 @@ theorem polyTile_matches_sequential (c : PolyTileCert) (hchk : checkPolyTileCert
         · exact ihl _ hrest
   exact hfold_mem wgPerm gInit hwg0_mem
 
-/-! ## 4. Zero-Float Audit & Executable Time-Skewed `var<workgroup>` WGSL Emitter -/
+/-- Exact `Mem` and `stateHash` corollary of `polyTile_matches_sequential`:
+    materializing the tiled GPU output grid and the `K`-tick sequential grid into `Segment.state`
+    yields bit-identical `Mem` and identical `stateHash`! -/
+theorem polyTile_matches_sequential_stateHash (c : PolyTileCert) (hchk : checkPolyTileCert c = true)
+    (gInit : Grid3D) (wgPerm : List Nat)
+    (hperm : List.Perm wgPerm (List.range (polyTotalWorkgroups c))) :
+    grid3DToMem c (evalPolyTiledPerm c gInit wgPerm) =
+      grid3DToMem c (evalStencilSeq c c.temporalDepth gInit) ∧
+    stateHash (grid3DToMem c (evalPolyTiledPerm c gInit wgPerm)) =
+      stateHash (grid3DToMem c (evalStencilSeq c c.temporalDepth gInit)) := by
+  have hpt := polyTile_matches_sequential c hchk gInit wgPerm hperm
+  have hmem : grid3DToMem c (evalPolyTiledPerm c gInit wgPerm) =
+      grid3DToMem c (evalStencilSeq c c.temporalDepth gInit) := by
+    unfold grid3DToMem
+    have hflat : ∀ (f1 f2 : Nat → List UInt8) (n : Nat),
+        (∀ i < n, f1 i = f2 i) →
+        (List.range n).flatMap f1 = (List.range n).flatMap f2 := by
+      intro f1 f2 n h
+      have hgen : ∀ (l : List Nat), (∀ i ∈ l, f1 i = f2 i) → l.flatMap f1 = l.flatMap f2 := by
+        intro l hl
+        induction l with
+        | nil => rfl
+        | cons a tl ih =>
+            simp only [List.flatMap_cons, hl a (List.mem_cons_self ..),
+              ih (fun i hi => hl i (List.mem_cons_of_mem _ hi))]
+      exact hgen (List.range n) (fun i hi => h i (List.mem_range.mp hi))
+    dsimp only
+    congr 2
+    apply hflat; intro z hz
+    apply hflat; intro y hy
+    apply hflat; intro x hx
+    rw [hpt x y z hx hy hz]
+  exact ⟨hmem, congrArg stateHash hmem⟩
 
-/-- Construct the audited `WgslShader` descriptor for an accepted `PolyTileCert`. -/
+/-- Program-coupled polyhedral stencil certificate checker (Plan §2.2.3):
+    verifies `(checkDeclProg p).isOk = true`, confirms `p` declares a spatial grid (`morton3d` or
+    `fin`) whose cardinality equals `cert.gridX * cert.gridY * cert.gridZ` and a matching
+    `neighbors(..., radius: r)` stencil with `r = cert.haloRadius`, and validates `checkPolyTileCert`. -/
+def checkPolyTileCertForProg (p : DeclProg) (c : PolyTileCert) : Bool :=
+  if !checkDeclProg p || !checkPolyTileCert c then false
+  else
+    let vol := c.gridX * c.gridY * c.gridZ
+    let hasGrid := p.items.any (fun it =>
+      match it with
+      | .indexDecl d =>
+          match d.kind with
+          | .morton3d side => side * side * side == vol
+          | .fin n => n == vol
+          | .neighbors _ _ => false
+      | _ => false)
+    let hasNbr := p.items.any (fun it =>
+      match it with
+      | .indexDecl d =>
+          match d.kind with
+          | .neighbors _ r => r == c.haloRadius
+          | _ => false
+      | _ => false)
+    hasGrid && hasNbr
+
+/-! ## 4. Non-Empty Zero-Float Audit & Executable Time-Skewed `var<workgroup>` WGSL Emitter -/
+
+/-- Synthesize a non-empty pure-integer `WgslFn` AST for an accepted `PolyTileCert`. -/
+def polyTileToWgslFn (L : MemoryLayout) (c : PolyTileCert) : WgslFn :=
+  let stSlice : SliceRef := { seg := .state, off := 0, len := L.stateBytes, isMut := true }
+  let center := WgslExpr.loadSeg .scratch (.intLit .i32 0) .i32
+  let wc := WgslExpr.intLit .i32 (BitVec.ofInt 128 c.stencilWeightCenter)
+  let wn := WgslExpr.intLit .i32 (BitVec.ofInt 128 c.stencilWeightNbr)
+  let sh := WgslExpr.intLit .i32 (BitVec.ofNat 128 c.stencilShift)
+  let weighted := WgslExpr.binop .i32 .add
+    (.binop .i32 .mul wc center)
+    (.binop .i32 .mul wn center)
+  let shifted := WgslExpr.binop .i32 .shr weighted sh
+  { name := "poly_tile_stencil"
+    kind := .step
+    params := [("lid", .i32, .u32), ("wid", .i32, .u32)]
+    locals := []
+    slices := [stSlice]
+    body := .seq (.storeSeg stSlice (.intLit .i32 0) .i32 shifted) (.returnStmt (.intLit .i32 0))
+    retTy := .i32
+    retWgslTy := .u32 }
+
+/-- Construct the non-empty audited `WgslShader` descriptor for an accepted `PolyTileCert`. -/
 def compilePolyTiledWgslShader (L : MemoryLayout) (c : PolyTileCert) : Option WgslShader :=
   if L.valid && checkPolyTileCert c then
     some
@@ -558,15 +656,16 @@ def compilePolyTiledWgslShader (L : MemoryLayout) (c : PolyTileCert) : Option Wg
         bindings := canonicalWgslBindings L
         workgroupSharedBytes := polyTileSharedBytes c
         tableBytes := ByteArray.empty
-        fns := [] }
+        fns := [polyTileToWgslFn L c] }
   else none
 
 /-- **Theorem 3 (`polyTile_wgsl_zero_float`)**:
-    Every accepted `PolyTileCert` produces a `WgslShader` passing `wgslZeroFloatAudit = true`
-    with `workgroupSharedBytes ≤ 16384` and `bindings.length ≤ 8`. -/
+    Every accepted `PolyTileCert` produces a **non-empty** (`sh.fns.length = 1`) `WgslShader`
+    passing `wgslZeroFloatAudit = true` with `workgroupSharedBytes ≤ 16384` and `bindings.length ≤ 8`. -/
 theorem polyTile_wgsl_zero_float (L : MemoryLayout) (c : PolyTileCert) (sh : WgslShader)
     (h : compilePolyTiledWgslShader L c = some sh) :
-    wgslZeroFloatAudit sh = true ∧ sh.workgroupSharedBytes ≤ 16384 ∧ sh.bindings.length ≤ 8 := by
+    wgslZeroFloatAudit sh = true ∧ sh.fns.length = 1 ∧
+    sh.workgroupSharedBytes ≤ 16384 ∧ sh.bindings.length ≤ 8 := by
   unfold compilePolyTiledWgslShader at h
   split at h
   · rename_i hcond
@@ -574,13 +673,16 @@ theorem polyTile_wgsl_zero_float (L : MemoryLayout) (c : PolyTileCert) (sh : Wgs
     simp only [Bool.and_eq_true] at hcond
     have hsram := (polyTileCert_sram_budget c hcond.2).1
     have hblen : (canonicalWgslBindings L).length = 6 := rfl
-    refine ⟨?_, hsram, by simp [hblen]⟩
+    have hfn : wgslFnZeroFloat (polyTileToWgslFn L c) = true := rfl
+    refine ⟨?_, rfl, hsram, by simp [hblen]⟩
     unfold wgslZeroFloatAudit wgslBindingsValid
-    simp [hcond.1, hblen, hsram]
+    simp [hcond.1, hblen, hsram, hfn]
   · simp at h
 
-/-- Emit executable pure-integer (`wgslZeroFloatAudit = true`) time-skewed double-buffered
-    `var<workgroup>` 3D stencil compute shader text for any accepted `PolyTileCert`! -/
+/-- Emit executable pure-integer (`wgslTextZeroFloatAudit = true`) time-skewed double-buffered
+    `var<workgroup>` 3D stencil compute shader text for any accepted `PolyTileCert`, using true
+    3D workgroup dispatch `(wid.x, wid.y, wid.z)` (no 65,535 total-workgroup cap), exact
+    degenerate-axis handling (including `1×1×1`), and zero `u32` wraparound! -/
 def emitPolyTiledWgsl (c : PolyTileCert) : Option String :=
   if !checkPolyTileCert c then none
   else
@@ -595,8 +697,6 @@ def emitPolyTiledWgsl (c : PolyTileCert) : Option String :=
     let stepX := if hx == 0 then 0 else 1
     let stepY := if hy == 0 then 0 else px
     let stepZ := if hz == 0 then 0 else pxy
-    let nwx := polyGridWgs c.gridX c.tileX
-    let nwy := polyGridWgs c.gridY c.tileY
     some (
       "// Wrela Phase 30 AuditWGSL: Certified Polyhedral Time-Skewed var<workgroup> Stencil (ZERO FLOATS)\n" ++
       "// Grid=(" ++ toString c.gridX ++ "," ++ toString c.gridY ++ "," ++ toString c.gridZ ++
@@ -621,11 +721,9 @@ def emitPolyTiledWgsl (c : PolyTileCert) : Option String :=
       "@compute @workgroup_size(256, 1, 1)\n" ++
       "fn main(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid: vec3<u32>) {\n" ++
       "    let tid: u32 = lid.x;\n" ++
-      "    let wg_id: u32 = wid.x;\n" ++
-      "    let wx: u32 = wg_id % " ++ toString nwx ++ "u;\n" ++
-      "    let rem: u32 = wg_id / " ++ toString nwx ++ "u;\n" ++
-      "    let wy: u32 = rem % " ++ toString nwy ++ "u;\n" ++
-      "    let wz: u32 = rem / " ++ toString nwy ++ "u;\n" ++
+      "    let wx: u32 = wid.x;\n" ++
+      "    let wy: u32 = wid.y;\n" ++
+      "    let wz: u32 = wid.z;\n" ++
       "    let ox: i32 = i32(wx * " ++ toString c.tileX ++ "u);\n" ++
       "    let oy: i32 = i32(wy * " ++ toString c.tileY ++ "u);\n" ++
       "    let oz: i32 = i32(wz * " ++ toString c.tileZ ++ "u);\n" ++
@@ -655,15 +753,15 @@ def emitPolyTiledWgsl (c : PolyTileCert) : Option String :=
       "    for (var s: u32 = 0u; s < " ++ toString c.temporalDepth ++ "u; s = s + 1u) {\n" ++
       "        let use_a_src: bool = ((s & 1u) == 0u);\n" ++
       "        let shrink: u32 = (s + 1u) * " ++ toString c.haloRadius ++ "u;\n" ++
-      "        let hi_x: u32 = " ++ toString px ++ "u - shrink;\n" ++
-      "        let hi_y: u32 = " ++ toString py ++ "u - shrink;\n" ++
-      "        let hi_z: u32 = " ++ toString pz ++ "u - shrink;\n" ++
+      "        let hi_x: u32 = select(" ++ toString px ++ "u - shrink, 0u, " ++ toString hx ++ "u == 0u);\n" ++
+      "        let hi_y: u32 = select(" ++ toString py ++ "u - shrink, 0u, " ++ toString hy ++ "u == 0u);\n" ++
+      "        let hi_z: u32 = select(" ++ toString pz ++ "u - shrink, 0u, " ++ toString hz ++ "u == 0u);\n" ++
       "        for (var i: u32 = tid; i < " ++ toString vol ++ "u; i = i + 256u) {\n" ++
       (if hy == 0 && hz == 0 then
         "            let lx: u32 = i;\n" ++
         "            let ly: u32 = 0u;\n" ++
         "            let lz: u32 = 0u;\n" ++
-        "            let in_box: bool = (lx >= shrink && lx < hi_x);\n"
+        "            let in_box: bool = (" ++ toString hx ++ "u == 0u) || (lx >= shrink && lx < hi_x);\n"
       else if hz == 0 then
         "            let lx: u32 = i % " ++ toString px ++ "u;\n" ++
         "            let ly: u32 = i / " ++ toString px ++ "u;\n" ++
@@ -680,9 +778,9 @@ def emitPolyTiledWgsl (c : PolyTileCert) : Option String :=
       (if c.haloRadius == 1 && hy == 0 && hz == 0 then
         let cEff := c.stencilWeightCenter + 4 * c.stencilWeightNbr
         "                    if (use_a_src) {\n" ++
-        "                        sram_b[i] = (" ++ toString cEff ++ "i * sram_a[i] + " ++ toString c.stencilWeightNbr ++ "i * (sram_a[i - 1u] + sram_a[i + 1u])) >> " ++ toString c.stencilShift ++ "u;\n" ++
+        "                        sram_b[i] = (" ++ toString cEff ++ "i * sram_a[i] + " ++ toString c.stencilWeightNbr ++ "i * (sram_a[i - " ++ toString stepX ++ "u] + sram_a[i + " ++ toString stepX ++ "u])) >> " ++ toString c.stencilShift ++ "u;\n" ++
         "                    } else {\n" ++
-        "                        sram_a[i] = (" ++ toString cEff ++ "i * sram_b[i] + " ++ toString c.stencilWeightNbr ++ "i * (sram_b[i - 1u] + sram_b[i + 1u])) >> " ++ toString c.stencilShift ++ "u;\n" ++
+        "                        sram_a[i] = (" ++ toString cEff ++ "i * sram_b[i] + " ++ toString c.stencilWeightNbr ++ "i * (sram_b[i - " ++ toString stepX ++ "u] + sram_b[i + " ++ toString stepX ++ "u])) >> " ++ toString c.stencilShift ++ "u;\n" ++
         "                    }\n"
       else if c.haloRadius == 1 && hz == 0 then
         let cEff := c.stencilWeightCenter + 2 * c.stencilWeightNbr

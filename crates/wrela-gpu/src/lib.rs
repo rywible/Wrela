@@ -22,8 +22,9 @@ pub use host::{
 };
 pub use par_dispatch::{
     benchmark_3d_stencil_gpu, emit_untiled_stencil_wgsl, eval_stencil_seq_cpu,
-    execute_par_schedule, hash_i32_grid, hash_u32_words, run_pingpong_stencil_wgsl, ParPassSpec,
-    ParScheduleResult, StencilBenchReport, StencilRunResult,
+    execute_par_schedule, hash_i32_grid, hash_u32_words, run_pingpong_stencil_wgsl,
+    run_pingpong_stencil_wgsl_3d, ParPassSpec, ParScheduleResult, StencilBenchReport,
+    StencilRunResult,
 };
 pub use sdf_observe::{
     PerceptualSdfConfig, PerceptualSdfPipeline, PerceptualSdfReport, UPSCALER_MAX_WEIGHT_BYTES,

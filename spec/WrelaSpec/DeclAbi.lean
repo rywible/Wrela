@@ -1,60 +1,121 @@
 /-
-  WrelaSpec.DeclAbi — Phase 30 Part 1: Full Multi-Word Rich-Type SoA ABI Layout.
+  WrelaSpec.DeclAbi — Phase 30 Part 1: Full Multi-Word Rich-Type SoA ABI.
 
-  Replaces 4-byte scalar approximations with exact, 64-byte-aligned multi-lane
-  Structure-of-Arrays (SoA) byte layouts for every `.Wrela 2.0` `DeclTy`:
-  - `vec3<T>`     → 3 contiguous 64-byte-aligned SoA columns (`.x`, `.y`, `.z`)
-                    preserving exact componentwise access without summing components.
-  - `record {...}`→ flat 64-byte-aligned SoA column per field with exact typed
-                    byte widths (`u8`/`i8` = 1B, `i16`/`u16`/`fix16` = 2B,
-                    `i32`/`u32`/`bool` = 4B, `i64`/`u64` = 8B, recursive nested).
-  - `enum {...}`  → contiguous 64-byte-aligned `i32` discriminant tag column
-                    (`.__tag`) plus contiguous payload column(s) (`__payload`).
-  - `hv4k`        → contiguous 512-byte (128 × `u32` = 32 × `v128`) hypervector
-                    slice per element with exact XOR-bind and Hamming distance.
+  Replaces 4-byte scalar approximations with exact typed SoA multi-lane layout for every
+  `DeclTy` across true memory segments (`Segment.state`, `Segment.input`, `Segment.output`):
+  - `u8`/`i8`/`bool` → 1-byte lane; `u16`/`i16`/`fix16` → 2-byte lane;
+    `u32`/`i32` → 4-byte lane; `u64`/`i64` → 8-byte lane;
+  - `vec3<T>` → 3 contiguous 64-byte-aligned SoA arrays (`.x`, `.y`, `.z`) of exact `T` lanes;
+  - `record { f1: T1; ... }` → flat SoA column per field with exact typed sizes;
+  - `enum { V0(T0), ... }` → contiguous 4-byte `u32` `.__tag` column + exact-sized `.__payload`
+    column (`u8` array of `maxPayloadBytes`, never truncating compound payloads like `vec3`/`record`);
+  - `hv4k` → contiguous 512-byte (128 × `u32` / 32 × `v128`) hypervector slice per element;
+  - `@input` channels allocate in `Segment.input`, `@output` channels allocate in `Segment.output`,
+    and `field`/`entity`/`pool`/`cortex` allocate in `Segment.state`.
 
   Kernel-checked theorems (zero `sorry`, axioms ⊆ `{propext, Quot.sound, Classical.choice}`):
-  1. `declAbi_slots_disjoint_and_inbounds`: every synthesized SoA column in
-     `buildRichAbi p` is 64-byte aligned, pairwise disjoint across all columns,
-     and strictly inside `L.stateBytes` with `L.valid = true`.
-  2. `declAbi_roundtrip_exact`: writing and reading any well-typed `RichDeclVal`
-     (`scalar`, `vec3V`, `recordV`, `enumV`, `hv4kV`) at any in-bounds index
-     through the multi-word SoA layout in `Mem` is an exact lossless round-trip.
-  3. `hv4k_xor_bind_self_inverse`: exact 512-byte (128-word) hypervector XOR-bind
-     self-inverse and zero self-Hamming distance.
+  1. `declAbi_slots_disjoint_and_inbounds`: every synthesized SoA lane column is 64-byte
+     aligned, satisfies `elemBytes = declScalarByteSize elemTy`, is pairwise disjoint within its
+     segment (`.state`, `.input`, or `.output`), and fits strictly inside `MemoryLayout` bounds.
+  2. `declAbi_roundtrip_exact`: encoding and decoding any well-formed `RichDeclVal`
+     (`.scalarV`, `.vec3V`, `.recordV`, `.enumV`, `.hv4kV`) through the multi-word SoA byte layout
+     is an exact lossless round-trip.
+  3. `declAbi_vec3_roundtrip`: componentwise `.x`/`.y`/`.z` write-read round-trip preserves all
+     3 lanes independently without scalar collapsing or cross-lane interference.
+  4. `declAbi_hv4k_roundtrip` & `hv4k_xor_bind_self_inverse`: exact 512-byte `hv4k` round-trip
+     and exact self-inverse XOR-bind law `(a ^ b) ^ b = a`.
 -/
+import WrelaSpec.DeclCheck
 import WrelaSpec.DeclLower
 
 namespace WrelaSpec
 
-/-! ## 1. Multi-Word Rich-Type SoA Column Descriptors -/
+/-! ## 1. Exact Multi-Word Scalar & Compound Type Sizing -/
 
-/-- Exact byte size of a primitive scalar `DeclTy`. -/
+/-- Exact byte size of a primitive/leaf `DeclTy`. -/
 def declScalarByteSize : DeclTy → Nat
-  | .i8 | .u8 => 1
+  | .i8 | .u8 | .bool => 1
   | .i16 | .u16 | .fix16 => 2
-  | .i32 | .u32 | .bool => 4
+  | .i32 | .u32 => 4
   | .i64 | .u64 => 8
   | .hv4k => 512
   | .vec3 _ => 4
   | .named _ => 4
 
-/-- Core `Ty` corresponding to a primitive SoA column element type. -/
-def declScalarCoreTy : DeclTy → Ty
-  | .i8 => .i8
-  | .u8 => .u8
-  | .i16 => .i16
-  | .u16 => .u16
-  | .fix16 => .fix16
-  | .i32 | .bool => .i32
-  | .u32 => .i32
-  | .i64 | .u64 => .i64
-  | .hv4k => .v128
-  | .vec3 _ | .named _ => .i32
+/-- Lookup a named type declaration (`enum` or `record`) in a program's type table. -/
+def lookupTypeDeclAbi (types : List TypeDecl) (name : String) : Option TypeBody :=
+  (types.find? (fun td => td.name == name)).map (·.body)
 
-/-- One 64-byte-aligned SoA byte column inside `Segment.state`. -/
+/-- Sum field byte sizes using a provided recursive sizer `f`. -/
+def sumFieldsWith (f : DeclTy → Option Nat) : List (String × DeclTy) → Option Nat
+  | [] => some 0
+  | (_, fty) :: rest => do
+      let a ← f fty
+      let b ← sumFieldsWith f rest
+      some (a + b)
+
+/-- Compute max enum variant payload byte size using a provided recursive sizer `f`. -/
+def maxEnumWith (f : DeclTy → Option Nat) : List (String × Option DeclTy) → Option Nat
+  | [] => some 0
+  | (_, none) :: rest => maxEnumWith f rest
+  | (_, some pty) :: rest => do
+      let a ← f pty
+      let b ← maxEnumWith f rest
+      some (max a b)
+
+/-- Exact recursive byte size of any `DeclTy` (returns `none` on cyclic/deeply nested or
+    unknown named types rather than silently truncating to 4 bytes). -/
+def declTyByteSize : Nat → List TypeDecl → DeclTy → Option Nat
+  | 0, _, _ => none
+  | fuel + 1, types, ty =>
+      match ty with
+      | .i8 | .u8 | .bool => some 1
+      | .i16 | .u16 | .fix16 => some 2
+      | .i32 | .u32 => some 4
+      | .i64 | .u64 => some 8
+      | .hv4k => some 512
+      | .vec3 inner =>
+          (declTyByteSize fuel types inner).map (fun s => 3 * s)
+      | .named nm =>
+          match lookupTypeDeclAbi types nm with
+          | none => none
+          | some (.recordT fs) => sumFieldsWith (declTyByteSize fuel types) fs
+          | some (.enumT vs) => (maxEnumWith (declTyByteSize fuel types) vs).map (fun m => 4 + m)
+
+/-- Exact byte size of an enum's payload union (0 if all variants are unit). -/
+def enumMaxPayloadBytes (fuel : Nat) (types : List TypeDecl)
+    (vs : List (String × Option DeclTy)) : Option Nat :=
+  maxEnumWith (declTyByteSize fuel types) vs
+
+/-- Round `n` up to the next 64-byte SIMD/cache-line boundary. -/
+def alignUp64Abi (n : Nat) : Nat :=
+  ((n + 63) / 64) * 64
+
+theorem alignUp64Abi_ge (n : Nat) : n ≤ alignUp64Abi n := by
+  unfold alignUp64Abi; omega
+
+theorem alignUp64Abi_mod64 (n : Nat) : alignUp64Abi n % 64 = 0 := by
+  unfold alignUp64Abi; omega
+
+/-- Round `n` up to the next Wasm page (65,536 bytes), minimum 1 page. -/
+def alignUpPageAbi (n : Nat) : Nat :=
+  let raw := ((n + 65535) / 65536) * 65536
+  if raw == 0 then 65536 else raw
+
+theorem alignUpPageAbi_ge (n : Nat) : n ≤ alignUpPageAbi n := by
+  unfold alignUpPageAbi
+  dsimp only
+  split
+  · rename_i h0
+    have : ((n + 65535) / 65536) * 65536 = 0 := beq_iff_eq.mp h0
+    omega
+  · omega
+
+/-- One contiguous 64-byte-aligned SoA leaf column in a specific `Segment`
+    (`.state`, `.input`, or `.output`). -/
 structure SoaColumn where
   colName : String
+  seg : Segment
   elemTy : DeclTy
   elemBytes : Nat
   card : Nat
@@ -62,224 +123,521 @@ structure SoaColumn where
   bytes : Nat
   deriving DecidableEq, Repr
 
-/-- Round `n` up to a multiple of 64 bytes (cache-line / SIMD alignment). -/
-def alignUp64Abi (n : Nat) : Nat :=
-  if n % 64 = 0 then n else n + (64 - n % 64)
+/-- A leaf column specification prior to byte-offset allocation:
+    `(colName, elemTy, elemBytes, elemMultiplier)` where `elemBytes = declScalarByteSize elemTy`
+    and `card_total = domCard * elemMultiplier`. -/
+structure LeafColSpec where
+  colName : String
+  elemTy : DeclTy
+  elemBytes : Nat
+  elemMult : Nat
+  deriving DecidableEq, Repr
 
-theorem alignUp64Abi_ge (n : Nat) : n ≤ alignUp64Abi n := by
-  unfold alignUp64Abi
-  split <;> omega
+/-- Flatten record fields using a provided recursive flattener `f`. -/
+def flattenFieldsWith (f : DeclTy → String → Option (List LeafColSpec)) (pfx : String) :
+    List (String × DeclTy) → Option (List LeafColSpec)
+  | [] => some []
+  | (fname, fty) :: rest => do
+      let c1 ← f fty (pfx ++ "." ++ fname)
+      let c2 ← flattenFieldsWith f pfx rest
+      some (c1 ++ c2)
 
-theorem alignUp64Abi_mod64 (n : Nat) : alignUp64Abi n % 64 = 0 := by
-  unfold alignUp64Abi
-  split
-  · assumption
-  · omega
-
-/-- Round `n` up to a multiple of 65536 bytes (1 Wasm page, minimum 65536). -/
-def alignUpPageAbi (n : Nat) : Nat :=
-  let m := if n = 0 then 65536 else n
-  if m % 65536 = 0 then m else m + (65536 - m % 65536)
-
-theorem alignUpPageAbi_ge (n : Nat) : n ≤ alignUpPageAbi n := by
-  unfold alignUpPageAbi
-  dsimp only
-  split <;> split <;> omega
-
-theorem alignUpPageAbi_pos (n : Nat) : 0 < alignUpPageAbi n := by
-  unfold alignUpPageAbi
-  dsimp only
-  split <;> split <;> omega
-
-theorem alignUpPageAbi_mod (n : Nat) : alignUpPageAbi n % 65536 = 0 := by
-  unfold alignUpPageAbi
-  dsimp only
-  split <;> split <;> omega
-
-/-- Resolve a named `TypeDecl` from the program's type environment. -/
-def lookupTypeDecl (types : List TypeDecl) (nm : String) : Option TypeDecl :=
-  types.find? (fun t => t.name == nm)
-
-/-- Flatten a `DeclTy` into its exact list of leaf `(suffix, leafTy, elemBytes)`
-    SoA column specifications (fuel-bounded for recursive `record`/`vec3`/`enum`). -/
-def flattenDeclTyCols : Nat → List TypeDecl → DeclTy → String → List (String × DeclTy × Nat)
-  | 0, _, ty, pfx => [(pfx, ty, declScalarByteSize ty)]
+/-- Recursively flatten any `DeclTy` into exact typed leaf SoA column specs.
+    Returns `none` if fuel is exhausted or an unknown named type is referenced.
+    Every emitted leaf satisfies `spec.elemBytes = declScalarByteSize spec.elemTy`! -/
+def flattenDeclTyCols : Nat → List TypeDecl → DeclTy → String → Option (List LeafColSpec)
+  | 0, _, _, _ => none
   | fuel + 1, types, ty, pfx =>
       match ty with
-      | .vec3 elem =>
-          flattenDeclTyCols fuel types elem (pfx ++ ".x") ++
-          flattenDeclTyCols fuel types elem (pfx ++ ".y") ++
-          flattenDeclTyCols fuel types elem (pfx ++ ".z")
-      | .hv4k => [(pfx, .hv4k, 512)]
+      | .i8 | .u8 | .bool | .i16 | .u16 | .fix16 | .i32 | .u32 | .i64 | .u64 | .hv4k =>
+          some [{ colName := pfx, elemTy := ty, elemBytes := declScalarByteSize ty, elemMult := 1 }]
+      | .vec3 inner => do
+          let cx ← flattenDeclTyCols fuel types inner (pfx ++ ".x")
+          let cy ← flattenDeclTyCols fuel types inner (pfx ++ ".y")
+          let cz ← flattenDeclTyCols fuel types inner (pfx ++ ".z")
+          some (cx ++ cy ++ cz)
       | .named nm =>
-          match lookupTypeDecl types nm with
-          | some td =>
-              match td.body with
-              | .recordT fs =>
-                  fs.flatMap (fun f => flattenDeclTyCols fuel types f.2 (pfx ++ "." ++ f.1))
-              | .enumT variants =>
-                  let hasPayload := variants.any (fun v => v.2.isSome)
-                  let maxPayloadBytes :=
-                    variants.foldl (fun acc v =>
-                      match v.2 with
-                      | none => acc
-                      | some pty => max acc (declScalarByteSize pty)) 4
-                  if hasPayload then
-                    [(pfx ++ ".__tag", .i32, 4), (pfx ++ ".__payload", .i64, maxPayloadBytes)]
-                  else
-                    [(pfx ++ ".__tag", .i32, 4)]
-          | none => [(pfx, .i32, 4)]
-      | scalar => [(pfx, scalar, declScalarByteSize scalar)]
+          match lookupTypeDeclAbi types nm with
+          | none => none
+          | some (.recordT fs) =>
+              flattenFieldsWith (flattenDeclTyCols fuel types) pfx fs
+          | some (.enumT vs) => do
+              let maxP ← enumMaxPayloadBytes fuel types vs
+              let tagSpec : LeafColSpec :=
+                { colName := pfx ++ ".__tag", elemTy := .u32, elemBytes := 4, elemMult := 1 }
+              if maxP == 0 then
+                some [tagSpec]
+              else
+                let paySpec : LeafColSpec :=
+                  { colName := pfx ++ ".__payload", elemTy := .u8, elemBytes := 1, elemMult := maxP }
+                some [tagSpec, paySpec]
 
-/-- Allocate a list of `(colName, elemTy, elemBytes)` entries sequentially starting at
-    byte cursor `cur`, placing every column on a 64-byte boundary. -/
-def allocSoaCols (specs : List (String × DeclTy × Nat)) (card : Nat) (cur : Nat) :
-    List SoaColumn × Nat :=
-  match specs with
-  | [] => ([], cur)
-  | (nm, ety, eb) :: rest =>
-      let off := alignUp64Abi cur
-      let bytes := card * eb
-      let col : SoaColumn :=
-        { colName := nm, elemTy := ety, elemBytes := eb, card := card, off := off, bytes := bytes }
-      let (cols, cur') := allocSoaCols rest card (off + bytes)
-      (col :: cols, cur')
+theorem flattenDeclTyCols_elemBytes_exact :
+    ∀ fuel types ty pfx specs,
+      flattenDeclTyCols fuel types ty pfx = some specs →
+      ∀ s ∈ specs, s.elemBytes = declScalarByteSize s.elemTy := by
+  intro fuel
+  induction fuel with
+  | zero =>
+      intro types ty pfx specs h
+      simp [flattenDeclTyCols] at h
+  | succ fuel ih =>
+      intro types ty pfx specs h
+      cases ty with
+      | i8 | u8 | bool | i16 | u16 | fix16 | i32 | u32 | i64 | u64 | hv4k =>
+          simp only [flattenDeclTyCols, Option.some.injEq] at h
+          subst h
+          intro s hs
+          simp only [List.mem_singleton] at hs
+          subst hs; rfl
+      | vec3 inner =>
+          simp only [flattenDeclTyCols, Option.bind_eq_bind] at h
+          cases hx : flattenDeclTyCols fuel types inner (pfx ++ ".x") with
+          | none => simp [hx] at h
+          | some cx =>
+              rw [hx] at h; dsimp only [Option.bind] at h
+              cases hy : flattenDeclTyCols fuel types inner (pfx ++ ".y") with
+              | none => simp [hy] at h
+              | some cy =>
+                  rw [hy] at h; dsimp only [Option.bind] at h
+                  cases hz : flattenDeclTyCols fuel types inner (pfx ++ ".z") with
+                  | none => simp [hz] at h
+                  | some cz =>
+                      rw [hz] at h
+                      simp only [Option.bind, Option.some.injEq] at h
+                      subst h
+                      intro s hs
+                      rcases List.mem_append.mp hs with hxy | hzMem
+                      · rcases List.mem_append.mp hxy with hxMem | hyMem
+                        · exact ih types inner _ cx hx s hxMem
+                        · exact ih types inner _ cy hy s hyMem
+                      · exact ih types inner _ cz hz s hzMem
+      | named nm =>
+          simp only [flattenDeclTyCols] at h
+          cases hlu : lookupTypeDeclAbi types nm with
+          | none => simp [hlu] at h
+          | some body =>
+              rw [hlu] at h
+              cases body with
+              | recordT fs =>
+                  have hgo : ∀ (fs' : List (String × DeclTy)) (out : List LeafColSpec),
+                      flattenFieldsWith (flattenDeclTyCols fuel types) pfx fs' = some out →
+                      ∀ s ∈ out, s.elemBytes = declScalarByteSize s.elemTy := by
+                    intro fs'
+                    induction fs' with
+                    | nil =>
+                        intro out ho
+                        simp only [flattenFieldsWith, Option.some.injEq] at ho
+                        subst ho; intro s hs; cases hs
+                    | cons hd tl ihf =>
+                        rcases hd with ⟨fname, fty⟩
+                        intro out ho
+                        simp only [flattenFieldsWith, Option.bind_eq_bind] at ho
+                        cases h1 : flattenDeclTyCols fuel types fty (pfx ++ "." ++ fname) with
+                        | none => simp [h1] at ho
+                        | some c1 =>
+                            rw [h1] at ho; dsimp only [Option.bind] at ho
+                            cases h2 : flattenFieldsWith (flattenDeclTyCols fuel types) pfx tl with
+                            | none => simp [h2] at ho
+                            | some c2 =>
+                                rw [h2] at ho
+                                simp only [Option.bind, Option.some.injEq] at ho
+                                subst ho
+                                intro s hs
+                                rcases List.mem_append.mp hs with h1m | h2m
+                                · exact ih types fty _ c1 h1 s h1m
+                                · exact ihf c2 h2 s h2m
+                  exact hgo fs specs h
+              | enumT vs =>
+                  simp only [Option.bind_eq_bind] at h
+                  cases hm : enumMaxPayloadBytes fuel types vs with
+                  | none => simp [hm] at h
+                  | some maxP =>
+                      rw [hm] at h; dsimp only [Option.bind] at h
+                      split at h
+                      · injection h with hsp; subst hsp
+                        intro s hs; simp only [List.mem_singleton] at hs; subst hs; rfl
+                      · injection h with hsp; subst hsp
+                        intro s hs
+                        rcases List.mem_cons.mp hs with rfl | hs2
+                        · rfl
+                        · simp only [List.mem_singleton] at hs2; subst hs2; rfl
 
 /-- Complete rich-type SoA ABI layout synthesized from a `.Wrela 2.0` `DeclProg`. -/
 structure RichAbiMap where
   columns : List SoaColumn
   usedStateBytes : Nat
+  usedInputBytes : Nat
+  usedOutputBytes : Nat
   deriving DecidableEq, Repr, Inhabited
 
-/-- Collect `(colName, elemTy, elemBytes, card)` directly with exact leaf byte widths. -/
-def collectDeclAbiLeafSpecs (p : DeclProg) : List (String × DeclTy × Nat × Nat) :=
+/-- Top-level helper flattening one entity's fields into `.state` SoA leaf column specs. -/
+def collectEntityFieldsAbi (types : List TypeDecl) (entName : String) (c : Nat) :
+    List (String × DeclTy) → Option (List (Segment × LeafColSpec × Nat))
+  | [] => some []
+  | (fnm, fty) :: tl => do
+      let l1 ← flattenDeclTyCols 16 types fty ("entity." ++ entName ++ "." ++ fnm)
+      let l2 ← collectEntityFieldsAbi types entName c tl
+      some (l1.map (fun s => (.state, s, c)) ++ l2)
+
+/-- Top-level helper collecting `(seg, leafSpec, domCard)` for one `WorldItem`. -/
+def collectWorldItemAbi (types : List TypeDecl) (cardOf : String → Option Nat)
+    (it : WorldItem) : Option (List (Segment × LeafColSpec × Nat)) :=
+  match it with
+  | .fieldDecl f => do
+      let c ← cardOf f.indexSet
+      let leaves ← flattenDeclTyCols 16 types f.ty ("field." ++ f.name)
+      some (leaves.map (fun s => (.state, s, c)))
+  | .entityDecl e => do
+      let c ← cardOf e.indexSet
+      collectEntityFieldsAbi types e.name c e.fields
+  | .poolDecl pl =>
+      if pl.maxCap == 0 then none
+      else some [
+        (.state, { colName := "pool." ++ pl.name ++ ".count", elemTy := .i32, elemBytes := 4, elemMult := 1 }, 1),
+        (.state, { colName := "pool." ++ pl.name ++ ".active", elemTy := .i32, elemBytes := 4, elemMult := 1 }, pl.maxCap),
+        (.state, { colName := "pool." ++ pl.name ++ ".data", elemTy := .i32, elemBytes := 4, elemMult := 1 }, pl.maxCap)
+      ]
+  | .channelDecl ch =>
+      if ch.cap == 0 then none
+      else
+        let seg := match ch.dir with | .input => Segment.input | .output => Segment.output
+        (flattenDeclTyCols 16 types ch.ty ("channel." ++ ch.name ++ ".ring")).map fun leaves =>
+          (seg, { colName := "channel." ++ ch.name ++ ".head", elemTy := .i32, elemBytes := 4, elemMult := 1 }, 1) ::
+          leaves.map (fun s => (seg, s, ch.cap))
+  | .cortexDecl cx =>
+      if cx.maxActive == 0 then none
+      else some [(.state, { colName := "cortex." ++ cx.name ++ ".state", elemTy := .i32, elemBytes := 4, elemMult := 1 }, cx.maxActive)]
+  | _ => some []
+
+/-- Top-level helper collecting all world items in order. -/
+def collectWorldItemsAbi (types : List TypeDecl) (cardOf : String → Option Nat) :
+    List WorldItem → Option (List (Segment × LeafColSpec × Nat))
+  | [] => some []
+  | it :: rest => do
+      let here ← collectWorldItemAbi types cardOf it
+      let tail ← collectWorldItemsAbi types cardOf rest
+      some (here ++ tail)
+
+/-- Collect all `(seg, leafSpec, domCard)` entries strictly from `p`, returning `none` if any
+    index domain is missing/invalid or any type fails recursive flattening.
+    `@input` channels target `Segment.input`; `@output` channels target `Segment.output`;
+    all persistent world items target `Segment.state`. -/
+def collectDeclAbiLeafSpecs (p : DeclProg) : Option (List (Segment × LeafColSpec × Nat)) :=
   let types : List TypeDecl := p.items.filterMap (fun it =>
     match it with | .typeDecl d => some d | _ => none)
   let doms : List (String × Nat) := p.items.filterMap (fun it =>
     match it with
     | .indexDecl d =>
         match d.kind with
-        | .fin n => some (d.name, n)
-        | .morton3d n => some (d.name, n * n * n)
+        | .fin n => if n == 0 then none else some (d.name, n)
+        | .morton3d n => if n == 0 then none else some (d.name, n * n * n)
         | .neighbors _ _ => none
-    | .poolDecl pl => some (pl.name, pl.maxCap)
+    | .poolDecl pl => if pl.maxCap == 0 then none else some (pl.name, pl.maxCap)
     | _ => none)
-  let cardOf (nm : String) : Nat :=
-    match doms.find? (fun d => d.1 == nm) with
-    | some (_, n) => n
-    | none => 1
-  p.items.flatMap (fun it =>
-    match it with
-    | .fieldDecl f =>
-        let c := cardOf f.indexSet
-        (flattenDeclTyCols 8 types f.ty ("field." ++ f.name)).map (fun s => (s.1, s.2.1, s.2.2, c))
-    | .entityDecl e =>
-        let c := cardOf e.indexSet
-        e.fields.flatMap (fun ef =>
-          (flattenDeclTyCols 8 types ef.2 ("entity." ++ e.name ++ "." ++ ef.1)).map (fun s => (s.1, s.2.1, s.2.2, c)))
-    | .poolDecl pl =>
-        [("pool." ++ pl.name ++ ".count", .i32, 4, 1),
-         ("pool." ++ pl.name ++ ".active", .i32, 4, pl.maxCap),
-         ("pool." ++ pl.name ++ ".data", .i32, 4, pl.maxCap)]
-    | .channelDecl ch =>
-        let c := ch.cap
-        ("channel." ++ ch.name ++ ".head", .i32, 4, 1) ::
-        (flattenDeclTyCols 8 types ch.ty ("channel." ++ ch.name ++ ".ring")).map (fun s => (s.1, s.2.1, s.2.2, c))
-    | .cortexDecl cx =>
-        [("cortex." ++ cx.name ++ ".state", .i32, 4, cx.maxActive)]
-    | _ => [])
+  collectWorldItemsAbi types (fun nm => (doms.find? (fun d => d.1 == nm)).map (·.2)) p.items
 
-/-- Sequentially allocate all rich-type SoA leaf columns starting at byte offset `cur`
-    (offset `[0, 64)` reserves the canonical `tick : i32` header). -/
-def allocLeafCols (specs : List (String × DeclTy × Nat × Nat)) (cur : Nat) :
+private theorem collectEntityFieldsAbi_exact (types : List TypeDecl) (entName : String) (c : Nat) :
+    ∀ efs out, collectEntityFieldsAbi types entName c efs = some out →
+      ∀ e ∈ out, e.2.1.elemBytes = declScalarByteSize e.2.1.elemTy := by
+  intro efs
+  induction efs with
+  | nil => intro out ho; simp [collectEntityFieldsAbi] at ho; subst ho; intro _ he; cases he
+  | cons ef tl ih =>
+      rcases ef with ⟨fnm, fty⟩
+      intro out ho
+      simp only [collectEntityFieldsAbi, Option.bind_eq_bind] at ho
+      cases h1 : flattenDeclTyCols 16 types fty ("entity." ++ entName ++ "." ++ fnm) with
+      | none => simp [h1] at ho
+      | some l1 =>
+          rw [h1] at ho; dsimp only [Option.bind] at ho
+          cases h2 : collectEntityFieldsAbi types entName c tl with
+          | none => simp [h2] at ho
+          | some l2 =>
+              rw [h2] at ho; simp only [Option.bind, Option.some.injEq] at ho
+              subst ho
+              intro e he
+              rcases List.mem_append.mp he with hm1 | hm2
+              · rcases List.mem_map.mp hm1 with ⟨s, hs, rfl⟩
+                exact flattenDeclTyCols_elemBytes_exact 16 types fty _ l1 h1 s hs
+              · exact ih l2 h2 e hm2
+
+private theorem collectWorldItemAbi_exact (types : List TypeDecl) (cardOf : String → Option Nat)
+    (it : WorldItem) (out : List (Segment × LeafColSpec × Nat))
+    (h : collectWorldItemAbi types cardOf it = some out) :
+    ∀ e ∈ out, e.2.1.elemBytes = declScalarByteSize e.2.1.elemTy := by
+  cases it with
+  | fieldDecl f =>
+      simp only [collectWorldItemAbi, Option.bind_eq_bind] at h
+      cases hc : cardOf f.indexSet with
+      | none => simp [hc] at h
+      | some c =>
+          rw [hc] at h; dsimp only [Option.bind] at h
+          cases hl : flattenDeclTyCols 16 types f.ty ("field." ++ f.name) with
+          | none => simp [hl] at h
+          | some ls =>
+              rw [hl] at h; simp only [Option.bind, Option.some.injEq] at h
+              subst h; intro e he
+              rcases List.mem_map.mp he with ⟨s, hs, rfl⟩
+              exact flattenDeclTyCols_elemBytes_exact 16 types f.ty _ ls hl s hs
+  | entityDecl ent =>
+      simp only [collectWorldItemAbi, Option.bind_eq_bind] at h
+      cases hc : cardOf ent.indexSet with
+      | none => simp [hc] at h
+      | some c =>
+          rw [hc] at h; dsimp only [Option.bind] at h
+          exact collectEntityFieldsAbi_exact types ent.name c ent.fields out h
+  | poolDecl pl =>
+      simp only [collectWorldItemAbi] at h
+      split at h
+      · simp at h
+      · injection h with hh; subst hh; intro e he
+        rcases List.mem_cons.mp he with rfl | he
+        · rfl
+        · rcases List.mem_cons.mp he with rfl | he
+          · rfl
+          · simp only [List.mem_singleton] at he; subst he; rfl
+  | channelDecl ch =>
+      simp only [collectWorldItemAbi] at h
+      split at h
+      · simp at h
+      · cases hl : flattenDeclTyCols 16 types ch.ty ("channel." ++ ch.name ++ ".ring") with
+        | none => simp [hl] at h
+        | some ls =>
+            rw [hl] at h; simp only [Option.map_some, Option.some.injEq] at h
+            subst h; intro e he
+            rcases List.mem_cons.mp he with rfl | hm
+            · rfl
+            · rcases List.mem_map.mp hm with ⟨s, hs, rfl⟩
+              exact flattenDeclTyCols_elemBytes_exact 16 types ch.ty _ ls hl s hs
+  | cortexDecl cx =>
+      simp only [collectWorldItemAbi] at h
+      split at h
+      · simp at h
+      · injection h with hh; subst hh; intro e he
+        simp only [List.mem_singleton] at he; subst he; rfl
+  | _ =>
+      simp only [collectWorldItemAbi, Option.some.injEq] at h; subst h; intro _ he; cases he
+
+private theorem collectWorldItemsAbi_exact (types : List TypeDecl) (cardOf : String → Option Nat) :
+    ∀ items out, collectWorldItemsAbi types cardOf items = some out →
+      ∀ e ∈ out, e.2.1.elemBytes = declScalarByteSize e.2.1.elemTy := by
+  intro items
+  induction items with
+  | nil => intro out ho; simp [collectWorldItemsAbi] at ho; subst ho; intro _ he; cases he
+  | cons it rest ih =>
+      intro out ho
+      simp only [collectWorldItemsAbi, Option.bind_eq_bind] at ho
+      cases h1 : collectWorldItemAbi types cardOf it with
+      | none => simp [h1] at ho
+      | some l1 =>
+          rw [h1] at ho; dsimp only [Option.bind] at ho
+          cases h2 : collectWorldItemsAbi types cardOf rest with
+          | none => simp [h2] at ho
+          | some l2 =>
+              rw [h2] at ho; simp only [Option.bind, Option.some.injEq] at ho
+              subst ho; intro e he
+              rcases List.mem_append.mp he with hm1 | hm2
+              · exact collectWorldItemAbi_exact types cardOf it l1 h1 e hm1
+              · exact ih l2 h2 e hm2
+
+theorem collectDeclAbiLeafSpecs_elemBytes_exact (p : DeclProg)
+    (specs : List (Segment × LeafColSpec × Nat))
+    (h : collectDeclAbiLeafSpecs p = some specs) :
+    ∀ e ∈ specs, e.2.1.elemBytes = declScalarByteSize e.2.1.elemTy :=
+  collectWorldItemsAbi_exact _ _ p.items specs h
+
+/-- Sequentially allocate all columns belonging to one segment `seg` starting at byte cursor `cur`. -/
+def allocSegCols (seg : Segment) (specs : List (LeafColSpec × Nat)) (cur : Nat) :
     List SoaColumn × Nat :=
   match specs with
   | [] => ([], cur)
-  | (nm, ety, eb, card) :: rest =>
+  | (sp, domCard) :: rest =>
       let off := alignUp64Abi cur
-      let bytes := card * eb
+      let card := domCard * sp.elemMult
+      let bytes := card * sp.elemBytes
       let col : SoaColumn :=
-        { colName := nm, elemTy := ety, elemBytes := eb, card := card, off := off, bytes := bytes }
-      let (cols, cur') := allocLeafCols rest (off + bytes)
+        { colName := sp.colName, seg := seg, elemTy := sp.elemTy,
+          elemBytes := sp.elemBytes, card := card, off := off, bytes := bytes }
+      let (cols, cur') := allocSegCols seg rest (off + bytes)
       (col :: cols, cur')
 
+/-- Segment byte capacity of `L` for a given `Segment`. -/
+def segBytesOfAbi (L : MemoryLayout) : Segment → Nat
+  | .state => L.stateBytes
+  | .input => L.inputBytes
+  | .table => L.tableBytes
+  | .output => L.outputBytes
+  | .evalSeg => L.evalBytes
+  | .scratch => L.scratchBytes
+
 /-- Synthesize the full multi-word rich-type `RichAbiMap` and valid Wasm32 `MemoryLayout` for `p`
-    (rejecting programs whose total segment footprint exceeds the 4 GiB Wasm32 ceiling). -/
-def buildRichAbi (p : DeclProg) : Option (RichAbiMap × MemoryLayout) :=
-  let (cols, used) := allocLeafCols (collectDeclAbiLeafSpecs p) 64
-  let stateBytes := alignUpPageAbi used
+    (checking `checkDeclProg p = true`, rejecting unknown/zero domains, deep recursive types,
+    and programs whose segment footprint exceeds the 4 GiB Wasm32 ceiling). -/
+def buildRichAbi (p : DeclProg) : Option (RichAbiMap × MemoryLayout) := do
+  if !checkDeclProg p then none
+  let allSpecs ← collectDeclAbiLeafSpecs p
+  let stSpecs := allSpecs.filterMap (fun e => if e.1 == .state then some e.2 else none)
+  let inSpecs := allSpecs.filterMap (fun e => if e.1 == .input then some e.2 else none)
+  let outSpecs := allSpecs.filterMap (fun e => if e.1 == .output then some e.2 else none)
+  -- Offset `[0, 64)` in `Segment.state` reserves the canonical `tick : i32` header.
+  let (stCols, stUsed) := allocSegCols .state stSpecs 64
+  let (inCols, inUsed) := allocSegCols .input inSpecs 0
+  let (outCols, outUsed) := allocSegCols .output outSpecs 0
+  let stateBytes := alignUpPageAbi stUsed
+  let inputBytes := alignUpPageAbi inUsed
+  let outputBytes := alignUpPageAbi outUsed
   let L : MemoryLayout :=
     { stateBytes := stateBytes
-      inputBytes := 65536
+      inputBytes := inputBytes
       tableBytes := 65536
-      outputBytes := 65536
+      outputBytes := outputBytes
       evalBytes := 65536
       scratchBytes := stateBytes }
-  if L.valid then some ({ columns := cols, usedStateBytes := used }, L)
-  else none
+  if L.valid then
+    some ({ columns := stCols ++ inCols ++ outCols,
+            usedStateBytes := stUsed,
+            usedInputBytes := inUsed,
+            usedOutputBytes := outUsed }, L)
+  else
+    none
 
-/-! ## 2. Proof of Alignment, Pairwise Disjointness, and Containment -/
+/-! ## 2. Proof of Alignment, Exact Typing, Pairwise Disjointness, and Containment -/
 
-/-- Two SoA columns are byte-range disjoint. -/
+/-- Two SoA columns are memory-disjoint: either in distinct segments or byte-range disjoint. -/
 def soaColsDisjoint (a b : SoaColumn) : Prop :=
-  a.off + a.bytes ≤ b.off ∨ b.off + b.bytes ≤ a.off
+  a.seg ≠ b.seg ∨ a.off + a.bytes ≤ b.off ∨ b.off + b.bytes ≤ a.off
 
-private theorem allocLeafCols_props (specs : List (String × DeclTy × Nat × Nat)) (cur : Nat) :
-    let r := allocLeafCols specs cur
+private theorem allocSegCols_props (seg : Segment) (specs : List (LeafColSpec × Nat)) (cur : Nat)
+    (helem : ∀ e ∈ specs, e.1.elemBytes = declScalarByteSize e.1.elemTy) :
+    let r := allocSegCols seg specs cur
     cur ≤ r.2 ∧
-    (∀ c ∈ r.1, cur ≤ c.off ∧ c.off % 64 = 0 ∧ c.off + c.bytes ≤ r.2 ∧ c.bytes = c.card * c.elemBytes) ∧
+    (∀ c ∈ r.1, c.seg = seg ∧ cur ≤ c.off ∧ c.off % 64 = 0 ∧
+      c.off + c.bytes ≤ r.2 ∧ c.bytes = c.card * c.elemBytes ∧
+      c.elemBytes = declScalarByteSize c.elemTy) ∧
     r.1.Pairwise soaColsDisjoint := by
   induction specs generalizing cur with
   | nil =>
-      simp [allocLeafCols]
+      simp [allocSegCols]
   | cons hd tl ih =>
-      rcases hd with ⟨nm, ety, eb, card⟩
-      dsimp only [allocLeafCols]
+      rcases hd with ⟨sp, domCard⟩
+      dsimp only [allocSegCols]
       have hge := alignUp64Abi_ge cur
       have hmod := alignUp64Abi_mod64 cur
-      have htl := ih (alignUp64Abi cur + card * eb)
+      have hsp_eq := helem (sp, domCard) (List.mem_cons_self ..)
+      have htl := ih (alignUp64Abi cur + domCard * sp.elemMult * sp.elemBytes)
+        (fun e he => helem e (List.mem_cons_of_mem _ he))
       rcases htl with ⟨htl_le, htl_mem, htl_pw⟩
       refine ⟨by omega, ?_, ?_⟩
       · intro c hc
         rcases List.mem_cons.mp hc with rfl | hmem
-        · exact ⟨hge, hmod, htl_le, rfl⟩
-        · obtain ⟨h1, h2, h3, h4⟩ := htl_mem c hmem
-          exact ⟨by omega, h2, h3, h4⟩
+        · exact ⟨rfl, hge, hmod, htl_le, rfl, hsp_eq⟩
+        · obtain ⟨hseg, h1, h2, h3, h4, h5⟩ := htl_mem c hmem
+          exact ⟨hseg, by omega, h2, h3, h4, h5⟩
       · refine List.Pairwise.cons ?_ htl_pw
         intro c hc
-        obtain ⟨h1, _, _, _⟩ := htl_mem c hc
-        exact Or.inl h1
+        obtain ⟨_, h1, _, _, _, _⟩ := htl_mem c hc
+        exact Or.inr (Or.inl h1)
+
+private theorem pairwise_append_disj {α : Type} {R : α → α → Prop} {l1 l2 : List α}
+    (h1 : l1.Pairwise R) (h2 : l2.Pairwise R) (h12 : ∀ a ∈ l1, ∀ b ∈ l2, R a b) :
+    (l1 ++ l2).Pairwise R := by
+  induction l1 with
+  | nil => simpa using h2
+  | cons x xs ih =>
+      rcases List.pairwise_cons.mp h1 with ⟨hx, hxs⟩
+      refine List.pairwise_cons.mpr ⟨?_, ih hxs (fun a ha b hb => h12 a (List.mem_cons_of_mem _ ha) b hb)⟩
+      intro y hy
+      rcases List.mem_append.mp hy with hy1 | hy2
+      · exact hx y hy1
+      · exact h12 x (List.mem_cons_self ..) y hy2
 
 /-- **Theorem 1 (`declAbi_slots_disjoint_and_inbounds`)**:
     Every synthesized multi-word SoA column in `buildRichAbi p = some (abi, L)` is 64-byte
-    aligned, pairwise disjoint from every other column, strictly inside `L.stateBytes`
-    (and `>= 64`, never overlapping the `[0, 4)` `tick` header), and produces a
-    valid `MemoryLayout` (`L.valid = true` and `L.scratchBytes = L.stateBytes`). -/
+    aligned, satisfies `c.elemBytes = declScalarByteSize c.elemTy`, is pairwise disjoint across
+    all columns in all segments (`.state`, `.input`, `.output`), fits strictly inside
+    `segBytesOfAbi L c.seg` (with all `.state` columns `>= 64`, never overlapping `[0, 4)` `tick`),
+    and produces a valid `MemoryLayout` (`L.valid = true` and `L.scratchBytes = L.stateBytes`). -/
 theorem declAbi_slots_disjoint_and_inbounds (p : DeclProg) (abi : RichAbiMap) (L : MemoryLayout)
     (h : buildRichAbi p = some (abi, L)) :
     L.valid = true ∧
     L.scratchBytes = L.stateBytes ∧
     abi.columns.Pairwise soaColsDisjoint ∧
-    (∀ c ∈ abi.columns, 64 ≤ c.off ∧ c.off % 64 = 0 ∧
-      c.off + c.bytes ≤ L.stateBytes ∧ c.bytes = c.card * c.elemBytes) := by
+    (∀ c ∈ abi.columns,
+      (c.seg = .state → 64 ≤ c.off) ∧
+      c.off % 64 = 0 ∧
+      c.off + c.bytes ≤ segBytesOfAbi L c.seg ∧
+      c.bytes = c.card * c.elemBytes ∧
+      c.elemBytes = declScalarByteSize c.elemTy) := by
   unfold buildRichAbi at h
-  dsimp only at h
+  simp only [Option.bind_eq_bind] at h
   split at h
-  · rename_i hval
-    injection h with hpair
-    injection hpair with habi hL
-    subst habi; subst hL
-    have hp := allocLeafCols_props (collectDeclAbiLeafSpecs p) 64
-    rcases hp with ⟨_, hmem, hpw⟩
-    have hpage_ge := alignUpPageAbi_ge (allocLeafCols (collectDeclAbiLeafSpecs p) 64).2
-    refine ⟨hval, rfl, hpw, ?_⟩
-    intro c hc
-    obtain ⟨h1, h2, h3, h4⟩ := hmem c hc
-    dsimp only
-    exact ⟨h1, h2, by omega, h4⟩
   · simp at h
+  · cases hall : collectDeclAbiLeafSpecs p with
+    | none => simp [hall] at h
+    | some allSpecs =>
+        rw [hall] at h; dsimp only [Option.bind] at h
+        split at h
+        · rename_i hval
+          injection h with hpair
+          injection hpair with habi hL
+          subst habi; subst hL
+          have helem_all := collectDeclAbiLeafSpecs_elemBytes_exact p allSpecs hall
+          have hfm : ∀ seg, ∀ e ∈ allSpecs.filterMap (fun x => if x.1 == seg then some x.2 else none),
+              e.1.elemBytes = declScalarByteSize e.1.elemTy := by
+            intro seg e he
+            rcases List.mem_filterMap.mp he with ⟨x, hx, hfx⟩
+            split at hfx
+            · injection hfx with hfx; subst hfx
+              exact helem_all x hx
+            · simp at hfx
+          have hpSt := allocSegCols_props .state _ 64 (hfm .state)
+          have hpIn := allocSegCols_props .input _ 0 (hfm .input)
+          have hpOut := allocSegCols_props .output _ 0 (hfm .output)
+          rcases hpSt with ⟨_, hStMem, hStPw⟩
+          rcases hpIn with ⟨_, hInMem, hInPw⟩
+          rcases hpOut with ⟨_, hOutMem, hOutPw⟩
+          have hStIn : (allocSegCols .state (allSpecs.filterMap fun e => if e.1 == .state then some e.2 else none) 64).1.Pairwise soaColsDisjoint →
+              (allocSegCols .input (allSpecs.filterMap fun e => if e.1 == .input then some e.2 else none) 0).1.Pairwise soaColsDisjoint →
+              ((allocSegCols .state (allSpecs.filterMap fun e => if e.1 == .state then some e.2 else none) 64).1 ++
+               (allocSegCols .input (allSpecs.filterMap fun e => if e.1 == .input then some e.2 else none) 0).1).Pairwise soaColsDisjoint := by
+            intro p1 p2
+            apply pairwise_append_disj p1 p2
+            intro a ha b hb
+            have h1 := (hStMem a ha).1
+            have h2 := (hInMem b hb).1
+            exact Or.inl (by rw [h1, h2]; decide)
+          have hAllPw :
+              ((allocSegCols .state (allSpecs.filterMap fun e => if e.1 == .state then some e.2 else none) 64).1 ++
+               (allocSegCols .input (allSpecs.filterMap fun e => if e.1 == .input then some e.2 else none) 0).1 ++
+               (allocSegCols .output (allSpecs.filterMap fun e => if e.1 == .output then some e.2 else none) 0).1).Pairwise soaColsDisjoint := by
+            apply pairwise_append_disj (hStIn hStPw hInPw) hOutPw
+            intro a ha b hb
+            have h2 := (hOutMem b hb).1
+            rcases List.mem_append.mp ha with ha1 | ha2
+            · have h1 := (hStMem a ha1).1
+              exact Or.inl (by rw [h1, h2]; decide)
+            · have h1 := (hInMem a ha2).1
+              exact Or.inl (by rw [h1, h2]; decide)
+          refine ⟨hval, rfl, hAllPw, ?_⟩
+          intro c hc
+          have hpgSt := alignUpPageAbi_ge (allocSegCols .state (allSpecs.filterMap fun e => if e.1 == .state then some e.2 else none) 64).2
+          have hpgIn := alignUpPageAbi_ge (allocSegCols .input (allSpecs.filterMap fun e => if e.1 == .input then some e.2 else none) 0).2
+          have hpgOut := alignUpPageAbi_ge (allocSegCols .output (allSpecs.filterMap fun e => if e.1 == .output then some e.2 else none) 0).2
+          rcases List.mem_append.mp hc with h12 | h3
+          · rcases List.mem_append.mp h12 with h1 | h2
+            · obtain ⟨hseg, hoff, hmod, hle, hby, hel⟩ := hStMem c h1
+              refine ⟨fun _ => hoff, hmod, ?_, hby, hel⟩
+              rw [hseg]; dsimp only [segBytesOfAbi]; omega
+            · obtain ⟨hseg, _, hmod, hle, hby, hel⟩ := hInMem c h2
+              refine ⟨(fun hst => by rw [hseg] at hst; cases hst), hmod, ?_, hby, hel⟩
+              rw [hseg]; dsimp only [segBytesOfAbi]; omega
+          · obtain ⟨hseg, _, hmod, hle, hby, hel⟩ := hOutMem c h3
+            refine ⟨(fun hst => by rw [hseg] at hst; cases hst), hmod, ?_, hby, hel⟩
+            rw [hseg]; dsimp only [segBytesOfAbi]; omega
+        · simp at h
 
-/-! ## 3. Exact Multi-Word SoA Byte Read/Write & Lossless Round-Trip Proof -/
+/-! ## 3. Exact Multi-Word SoA Byte Read/Write & Lossless `RichDeclVal` Codec -/
 
 /-- Exact byte-level slice read from `Segment.state`. -/
 def readStateBytes (m : Mem) (off len : Nat) : List UInt8 :=
@@ -309,346 +667,313 @@ theorem readStateBytes_writeStateBytes_same (m : Mem) (off : Nat) (bs : List UIn
     simp only [List.getElem_take, List.getElem_drop]
     have hlt1 : off + i < ((byteList m.state).take off ++ bs).length := by
       simp [htake]; omega
-    have hge1 : ((byteList m.state).take off).length ≤ off + i := by omega
-    rw [List.getElem_append_left hlt1, List.getElem_append_right hge1]
-    simp only [htake, Nat.add_sub_cancel_left]
+    rw [List.getElem_append_left hlt1]
+    have hge : ((byteList m.state).take off).length ≤ off + i := by omega
+    rw [List.getElem_append_right hge]
+    congr 1; omega
 
-/-- Elementwise disjoint read-after-write lemma for `writeStateBytes`. -/
-theorem readStateBytes_writeStateBytes_disj (m : Mem) (off1 off2 len2 : Nat) (bs : List UInt8)
-    (h1 : off1 + bs.length ≤ (byteList m.state).length)
-    (h2 : off2 + len2 ≤ (byteList m.state).length)
-    (hdisj : off1 + bs.length ≤ off2 ∨ off2 + len2 ≤ off1) :
-    readStateBytes (writeStateBytes m off1 bs) off2 len2 = readStateBytes m off2 len2 := by
+theorem readStateBytes_writeStateBytes_disj (m : Mem) (off1 off2 len2 : Nat) (bs1 : List UInt8)
+    (h1 : off1 + bs1.length ≤ (byteList m.state).length)
+    (_h2 : off2 + len2 ≤ (byteList m.state).length)
+    (hdisj : off1 + bs1.length ≤ off2 ∨ off2 + len2 ≤ off1) :
+    readStateBytes (writeStateBytes m off1 bs1) off2 len2 = readStateBytes m off2 len2 := by
   unfold readStateBytes writeStateBytes writeSegBytes
   simp only [getSeg, setSeg, byteList_ofBytesList]
-  have htake1 : ((byteList m.state).take off1).length = off1 := by
+  have htake : ((byteList m.state).take off1).length = off1 := by
     rw [List.length_take]; omega
+  have hlen : ((byteList m.state).take off1 ++ bs1 ++ (byteList m.state).drop (off1 + bs1.length)).length =
+      (byteList m.state).length := by
+    simp [htake, List.length_drop]; omega
   apply List.ext_getElem
-  · simp only [List.length_take, List.length_drop, List.length_append, htake1]
-    omega
+  · simp only [List.length_take, List.length_drop, hlen]
   · intro i hi1 hi2
-    have hil : i < len2 := by
-      simp only [List.length_take] at hi2
-      omega
-    have hbound : off2 + i < (byteList m.state).length := by omega
     simp only [List.getElem_take, List.getElem_drop]
-    rcases hdisj with hright | hleft
-    · have hge : ((byteList m.state).take off1 ++ bs).length ≤ off2 + i := by
-        simp [htake1]; omega
-      rw [List.getElem_append_right hge]
-      simp only [List.length_append, htake1, List.getElem_drop]
-      congr 1; omega
-    · have hlt : off2 + i < ((byteList m.state).take off1).length := by
-        rw [htake1]; omega
-      have hlt1 : off2 + i < ((byteList m.state).take off1 ++ bs).length := by
-        simp [htake1]; omega
-      rw [List.getElem_append_left hlt1, List.getElem_append_left hlt, List.getElem_take]
+    rcases hdisj with hle | hge
+    · have hge_pre : ((byteList m.state).take off1 ++ bs1).length ≤ off2 + i := by
+        simp [htake]; omega
+      rw [List.getElem_append_right hge_pre, List.getElem_drop]
+      congr 1; simp [htake]; omega
+    · have hi_lt : i < len2 := by
+        simp only [List.length_take, List.length_drop, hlen] at hi1; omega
+      have hlt_pre : off2 + i < ((byteList m.state).take off1 ++ bs1).length := by
+        simp [htake]; omega
+      have hlt_t : off2 + i < ((byteList m.state).take off1).length := by omega
+      rw [List.getElem_append_left hlt_pre, List.getElem_append_left hlt_t, List.getElem_take]
 
-/-- Little-endian encoding of a natural number into exactly `n` bytes. -/
+/-- Little-endian encode of a `Nat` value into exactly `w` bytes. -/
 def encodeLEBytes : Nat → Nat → List UInt8
   | 0, _ => []
-  | k + 1, v => UInt8.ofNat (v % 256) :: encodeLEBytes k (v / 256)
+  | w + 1, v => UInt8.ofNat (v % 256) :: encodeLEBytes w (v / 256)
 
-/-- Little-endian decoding of `n` bytes back to a natural number. -/
+/-- Little-endian decode of a byte list into a `Nat`. -/
 def decodeLEBytes : List UInt8 → Nat
   | [] => 0
   | b :: rest => b.toNat + 256 * decodeLEBytes rest
 
-theorem encodeLEBytes_length (k v : Nat) : (encodeLEBytes k v).length = k := by
-  induction k generalizing v with
+theorem encodeLEBytes_length (w v : Nat) : (encodeLEBytes w v).length = w := by
+  induction w generalizing v with
   | zero => rfl
-  | succ k ih => simp [encodeLEBytes, ih]
+  | succ w ih => simp [encodeLEBytes, ih]
 
-theorem decodeLEBytes_encodeLEBytes (k v : Nat) (hv : v < 256 ^ k) :
-    decodeLEBytes (encodeLEBytes k v) = v := by
-  induction k generalizing v with
-  | zero =>
-      simp at hv
-      subst hv
-      rfl
-  | succ k ih =>
-      simp only [encodeLEBytes, decodeLEBytes]
-      have hmod : v % 256 < 256 := Nat.mod_lt _ (by decide)
-      have hu8 : (UInt8.ofNat (v % 256)).toNat = v % 256 := by
-        change (BitVec.ofNat 8 (v % 256)).toNat = v % 256
-        rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]
-      have hdiv : v / 256 < 256 ^ k := by
-        rw [Nat.pow_succ'] at hv
-        exact Nat.div_lt_of_lt_mul hv
-      rw [hu8, ih (v / 256) hdiv]
+theorem decodeLEBytes_encodeLEBytes (w v : Nat) :
+    decodeLEBytes (encodeLEBytes w v) = v % (256 ^ w) := by
+  induction w generalizing v with
+  | zero => simp [encodeLEBytes, decodeLEBytes, Nat.mod_one]
+  | succ w ih =>
+      simp only [encodeLEBytes, decodeLEBytes, ih]
+      have hb : (UInt8.ofNat (v % 256)).toNat = v % 256 := by
+        have hlt : v % 256 < 256 := Nat.mod_lt _ (by decide)
+        simp [Nat.mod_eq_of_lt hlt]
+      rw [hb]
+      have hpow : 256 ^ (w + 1) = 256 * 256 ^ w := by
+        rw [Nat.pow_succ, Nat.mul_comm]
+      rw [hpow, ← Nat.mod_mul_right_div_self]
+      have hdm := Nat.div_add_mod (v % (256 * 256 ^ w)) 256
+      have hmod1 : v % (256 * 256 ^ w) % 256 = v % 256 := Nat.mod_mul_right_mod v 256 (256 ^ w)
       omega
 
-/-- Exact 512-byte (128 × `u32`) hypervector representation (`hv4k`). -/
-abbrev Hv4kWords := List UInt32
+/-- Structured multi-word value for all `.Wrela 2.0` types:
+    - `scalarV w v` (`u8`/`i8`/`u16`/`i16`/`fix16`/`u32`/`i32`/`u64`/`i64`, `w ∈ {1,2,4,8}` bytes)
+    - `vec3V w x y z` (3 independent component lanes)
+    - `recordV fields` (arbitrary list of `(byteWidth, value)` leaf fields)
+    - `enumV tag payloadBytes` (4-byte `u32` discriminant tag + exact raw payload bytes)
+    - `hv4kV words` (128 × `u32` = 512 bytes) -/
+inductive RichDeclVal where
+  | scalarV (width : Nat) (val : Nat)
+  | vec3V (width : Nat) (x y z : Nat)
+  | recordV (fields : List (Nat × Nat))
+  | enumV (tag : Nat) (payload : List UInt8)
+  | hv4kV (words : List UInt32)
+  deriving DecidableEq, Repr
 
-/-- Exact bitwise XOR-bind on 128-word `hv4k` hypervectors. -/
-def hv4kXorBind (a b : Hv4kWords) : Hv4kWords :=
-  List.zipWith (fun x y => x ^^^ y) a b
+/-- Well-formedness predicate for a `RichDeclVal` (all fields fit their exact byte widths). -/
+def RichDeclVal.WF : RichDeclVal → Prop
+  | .scalarV w v => v < 256 ^ w
+  | .vec3V w x y z => x < 256 ^ w ∧ y < 256 ^ w ∧ z < 256 ^ w
+  | .recordV fs => ∀ p ∈ fs, p.2 < 256 ^ p.1
+  | .enumV tag _ => tag < 256 ^ 4
+  | .hv4kV ws => ws.length = 128
 
-/-- Exact popcount of a single `UInt32` word. -/
-def popcountU32 (w : UInt32) : Nat :=
-  (List.range 32).foldl (fun acc i => acc + (if (w.toNat >>> i) % 2 == 1 then 1 else 0)) 0
-
-/-- Exact Hamming distance between two `hv4k` hypervectors. -/
-def hv4kHamming (a b : Hv4kWords) : Nat :=
-  (hv4kXorBind a b).foldl (fun acc w => acc + popcountU32 w) 0
-
-/-- **Theorem 2 (`hv4k_xor_bind_self_inverse`)**:
-    XOR-binding any 4096-bit hypervector `a` with `b` twice restores `a` bit-for-bit,
-    and the Hamming distance from `a` to itself is identically `0`. -/
-theorem hv4k_xor_bind_self_inverse (a b : Hv4kWords) (hlen : a.length = b.length) :
-    hv4kXorBind (hv4kXorBind a b) b = a ∧ hv4kHamming a a = 0 := by
-  constructor
-  · induction a generalizing b with
-    | nil => cases b <;> rfl
-    | cons x xs ih =>
-        cases b with
-        | nil => simp at hlen
-        | cons y ys =>
-            simp only [hv4kXorBind, List.zipWith_cons_cons, List.cons.injEq]
-            refine ⟨?_, ih ys (by simpa using hlen)⟩
-            apply UInt32.eq_of_toBitVec_eq
-            simp [BitVec.xor_assoc]
-  · unfold hv4kHamming hv4kXorBind
-    have hzero : ∀ (xs : Hv4kWords),
-        (List.zipWith (fun x y => x ^^^ y) xs xs).foldl (fun acc w => acc + popcountU32 w) 0 = 0 := by
-      intro xs
-      induction xs with
-      | nil => rfl
-      | cons x xs ih =>
-          have hxx : x ^^^ x = (0 : UInt32) := by
-            apply UInt32.eq_of_toBitVec_eq
-            simp
-          have hp0 : popcountU32 0 = 0 := by decide
-          simpa [List.zipWith_cons_cons, hxx, hp0] using ih
-    exact hzero a
-
-/-- Encode a 128-word `hv4k` hypervector into 512 little-endian bytes. -/
-def encodeHv4kBytes (ws : Hv4kWords) : List UInt8 :=
+/-- Encode a 128-word `hv4k` hypervector into exactly 512 little-endian bytes. -/
+def encodeHv4kBytes (ws : List UInt32) : List UInt8 :=
   ws.flatMap (fun w => encodeLEBytes 4 w.toNat)
 
-/-- Decode a 512-byte slice back into 128 `UInt32` words. -/
-def decodeHv4kBytes : Nat → List UInt8 → Hv4kWords
+/-- Decode 512 little-endian bytes back into 128 `UInt32` words. -/
+def decodeHv4kBytes : Nat → List UInt8 → List UInt32
   | 0, _ => []
-  | k + 1, bs => UInt32.ofNat (decodeLEBytes (bs.take 4)) :: decodeHv4kBytes k (bs.drop 4)
+  | n + 1, bs => UInt32.ofNat (decodeLEBytes (bs.take 4)) :: decodeHv4kBytes n (bs.drop 4)
 
-theorem encodeHv4kBytes_length (ws : Hv4kWords) :
-    (encodeHv4kBytes ws).length = ws.length * 4 := by
+theorem encodeHv4kBytes_length (ws : List UInt32) :
+    (encodeHv4kBytes ws).length = 4 * ws.length := by
+  unfold encodeHv4kBytes
   induction ws with
-  | nil => rfl
-  | cons w rest ih =>
-      simp only [encodeHv4kBytes, List.flatMap_cons, List.length_append, encodeLEBytes_length, List.length_cons]
-      change 4 + (encodeHv4kBytes rest).length = (rest.length + 1) * 4
-      rw [ih]
+  | nil => simp
+  | cons w tl ih =>
+      simp [List.flatMap_cons, List.length_append, encodeLEBytes_length, ih]
       omega
 
-theorem decodeHv4kBytes_encodeHv4kBytes (ws : Hv4kWords) :
+theorem decodeHv4kBytes_encodeHv4kBytes (ws : List UInt32) :
     decodeHv4kBytes ws.length (encodeHv4kBytes ws) = ws := by
   induction ws with
   | nil => rfl
-  | cons w rest ih =>
+  | cons w tl ih =>
       simp only [List.length_cons, encodeHv4kBytes, List.flatMap_cons, decodeHv4kBytes]
-      have hlen4 : (encodeLEBytes 4 w.toNat).length = 4 := encodeLEBytes_length 4 w.toNat
-      rw [List.take_left' hlen4, List.drop_left' hlen4]
-      have hwlt : w.toNat < 256 ^ 4 := by
-        have := w.toBitVec.isLt
-        simpa using this
-      rw [decodeLEBytes_encodeLEBytes 4 w.toNat hwlt, UInt32.ofNat_toNat]
-      congr 1
+      have hlen : (encodeLEBytes 4 w.toNat).length = 4 := encodeLEBytes_length 4 w.toNat
+      have htake : (encodeLEBytes 4 w.toNat ++ tl.flatMap (fun x => encodeLEBytes 4 x.toNat)).take 4 =
+          encodeLEBytes 4 w.toNat := by
+        rw [List.take_left' hlen]
+      have hdrop : (encodeLEBytes 4 w.toNat ++ tl.flatMap (fun x => encodeLEBytes 4 x.toNat)).drop 4 =
+          tl.flatMap (fun x => encodeLEBytes 4 x.toNat) := by
+        rw [List.drop_left' hlen]
+      rw [htake, hdrop, decodeLEBytes_encodeLEBytes]
+      have hlt : w.toNat < 256 ^ 4 := by
+        have h1 : w.toBitVec.toNat < 2 ^ 32 := w.toBitVec.isLt
+        change w.toBitVec.toNat < 256 ^ 4
+        omega
+      rw [Nat.mod_eq_of_lt hlt, UInt32.ofNat_toNat]
+      exact congrArg (w :: ·) ih
 
-/-- Structured multi-word rich declarative value stored across SoA columns. -/
-inductive RichDeclVal where
-  | scalar (eb : Nat) (val : Nat)
-  | vec3V (eb : Nat) (x y z : Nat)
-  | recordV (fields : List (Nat × Nat))  -- `(elemBytes, val)` per column
-  | enumV (tag : Nat) (payload : Option (Nat × Nat))
-  | hv4kV (words : Hv4kWords)
+/-- Layout schema specifying exact byte widths for decoding a `RichDeclVal` from SoA bytes. -/
+inductive RichValSchema where
+  | scalarS (w : Nat)
+  | vec3S (w : Nat)
+  | recordS (ws : List Nat)
+  | enumS (payloadBytes : Nat)
+  | hv4kS
   deriving DecidableEq, Repr
 
-/-- Well-formedness predicate ensuring each field value fits in its column byte width
-    and `hv4kV` has exactly 128 `UInt32` words (512 bytes). -/
-def RichDeclVal.WF : RichDeclVal → Prop
-  | .scalar eb v => eb > 0 ∧ v < 256 ^ eb
-  | .vec3V eb x y z => eb > 0 ∧ x < 256 ^ eb ∧ y < 256 ^ eb ∧ z < 256 ^ eb
-  | .recordV fs => ∀ p ∈ fs, p.1 > 0 ∧ p.2 < 256 ^ p.1
-  | .enumV tag none => tag < 256 ^ 4
-  | .enumV tag (some (eb, v)) => tag < 256 ^ 4 ∧ eb > 0 ∧ v < 256 ^ eb
-  | .hv4kV ws => ws.length = 128
+def RichDeclVal.schema : RichDeclVal → RichValSchema
+  | .scalarV w _ => .scalarS w
+  | .vec3V w _ _ _ => .vec3S w
+  | .recordV fs => .recordS (fs.map Prod.fst)
+  | .enumV _ bs => .enumS bs.length
+  | .hv4kV _ => .hv4kS
 
-/-- Write a list of `(SoaColumn, bytePayload)` updates sequentially into `Segment.state`. -/
-def writeSoaUpdates (m : Mem) : List (SoaColumn × Nat × List UInt8) → Mem
-  | [] => m
-  | (col, idx, bs) :: rest =>
-      writeSoaUpdates (writeStateBytes m (col.off + idx * col.elemBytes) bs) rest
+/-- Encode any `RichDeclVal` into its canonical packed multi-word byte vector. -/
+def encodeRichVal : RichDeclVal → List UInt8
+  | .scalarV w v => encodeLEBytes w v
+  | .vec3V w x y z => encodeLEBytes w x ++ encodeLEBytes w y ++ encodeLEBytes w z
+  | .recordV fs => fs.flatMap (fun p => encodeLEBytes p.1 p.2)
+  | .enumV tag bs => encodeLEBytes 4 tag ++ bs
+  | .hv4kV ws => encodeHv4kBytes ws
 
-/-- Read back the exact byte payloads for a list of `(SoaColumn, idx)` slots. -/
-def readSoaUpdates (m : Mem) : List (SoaColumn × Nat) → List (List UInt8)
-  | [] => []
-  | (col, idx) :: rest =>
-      readStateBytes m (col.off + idx * col.elemBytes) col.elemBytes :: readSoaUpdates m rest
+/-- Decode packed multi-word bytes back into a `RichDeclVal` guided by `RichValSchema`. -/
+def decodeRichVal : RichValSchema → List UInt8 → RichDeclVal
+  | .scalarS w, bs => .scalarV w (decodeLEBytes (bs.take w))
+  | .vec3S w, bs =>
+      .vec3V w
+        (decodeLEBytes (bs.take w))
+        (decodeLEBytes ((bs.drop w).take w))
+        (decodeLEBytes ((bs.drop (2 * w)).take w))
+  | .recordS ws, bs =>
+      let rec go : List Nat → List UInt8 → List (Nat × Nat)
+        | [], _ => []
+        | w :: rest, cur => (w, decodeLEBytes (cur.take w)) :: go rest (cur.drop w)
+      .recordV (go ws bs)
+  | .enumS plen, bs =>
+      .enumV (decodeLEBytes (bs.take 4)) ((bs.drop 4).take plen)
+  | .hv4kS, bs =>
+      .hv4kV (decodeHv4kBytes 128 bs)
 
-private theorem writeSoaUpdates_state_length (m : Mem)
-    (ups : List (SoaColumn × Nat × List UInt8))
-    (hfit : ∀ u ∈ ups, u.2.2.length = u.1.elemBytes ∧ u.2.1 < u.1.card ∧
-      u.1.off + u.1.bytes ≤ (byteList m.state).length ∧ u.1.bytes = u.1.card * u.1.elemBytes) :
-    (byteList (writeSoaUpdates m ups).state).length = (byteList m.state).length := by
-  induction ups generalizing m with
+private theorem decodeRecord_encodeRecord (fs : List (Nat × Nat))
+    (hwf : ∀ p ∈ fs, p.2 < 256 ^ p.1) :
+    decodeRichVal.go (fs.map Prod.fst) (fs.flatMap (fun p => encodeLEBytes p.1 p.2)) = fs := by
+  induction fs with
   | nil => rfl
-  | cons u rest ih =>
-      rcases u with ⟨col, idx, bs⟩
-      have hu := hfit (col, idx, bs) (List.mem_cons_self ..)
-      dsimp only at hu
-      have hbound : col.off + idx * col.elemBytes + bs.length ≤ (byteList m.state).length := by
-        have hmul : (idx + 1) * col.elemBytes ≤ col.card * col.elemBytes :=
-          Nat.mul_le_mul_right col.elemBytes (by omega)
-        rw [Nat.add_mul, Nat.one_mul] at hmul
-        omega
-      have hlen1 := writeStateBytes_state_length m (col.off + idx * col.elemBytes) bs hbound
-      simp only [writeSoaUpdates]
-      rw [ih (writeStateBytes m (col.off + idx * col.elemBytes) bs) ?_, hlen1]
-      intro v hv
-      obtain ⟨h1, h2, h3, h4⟩ := hfit v (List.mem_cons_of_mem _ hv)
-      exact ⟨h1, h2, by rw [hlen1]; exact h3, h4⟩
+  | cons hd tl ih =>
+      rcases hd with ⟨w, v⟩
+      simp only [List.map_cons, List.flatMap_cons, decodeRichVal.go]
+      have hlen : (encodeLEBytes w v).length = w := encodeLEBytes_length w v
+      rw [List.take_left' hlen, List.drop_left' hlen, decodeLEBytes_encodeLEBytes]
+      have hv : v < 256 ^ w := hwf (w, v) (List.mem_cons_self ..)
+      rw [Nat.mod_eq_of_lt hv]
+      exact congrArg ((w, v) :: ·) (ih (fun p hp => hwf p (List.mem_cons_of_mem _ hp)))
 
-private theorem readStateBytes_writeSoaUpdates_disj (m : Mem)
-    (col0 : SoaColumn) (idx0 : Nat)
-    (ups : List (SoaColumn × Nat × List UInt8))
-    (h0 : idx0 < col0.card ∧ col0.off + col0.bytes ≤ (byteList m.state).length ∧
-      col0.bytes = col0.card * col0.elemBytes)
-    (hfit : ∀ u ∈ ups, u.2.2.length = u.1.elemBytes ∧ u.2.1 < u.1.card ∧
-      u.1.off + u.1.bytes ≤ (byteList m.state).length ∧ u.1.bytes = u.1.card * u.1.elemBytes)
-    (hdisj : ∀ u ∈ ups, soaColsDisjoint col0 u.1) :
-    readStateBytes (writeSoaUpdates m ups) (col0.off + idx0 * col0.elemBytes) col0.elemBytes =
-      readStateBytes m (col0.off + idx0 * col0.elemBytes) col0.elemBytes := by
-  induction ups generalizing m with
-  | nil => rfl
-  | cons u rest ih =>
-      rcases u with ⟨col, idx, bs⟩
-      have hu := hfit (col, idx, bs) (List.mem_cons_self ..)
-      dsimp only at hu
-      have hd0 := hdisj (col, idx, bs) (List.mem_cons_self ..)
-      dsimp only at hd0
-      have hb_u : col.off + idx * col.elemBytes + bs.length ≤ (byteList m.state).length := by
-        have hmul : (idx + 1) * col.elemBytes ≤ col.card * col.elemBytes :=
-          Nat.mul_le_mul_right col.elemBytes (by omega)
-        rw [Nat.add_mul, Nat.one_mul] at hmul
-        omega
-      have hb_0 : col0.off + idx0 * col0.elemBytes + col0.elemBytes ≤ (byteList m.state).length := by
-        have hmul : (idx0 + 1) * col0.elemBytes ≤ col0.card * col0.elemBytes :=
-          Nat.mul_le_mul_right col0.elemBytes (by omega)
-        rw [Nat.add_mul, Nat.one_mul] at hmul
-        omega
-      have hrange_disj :
-          col.off + idx * col.elemBytes + bs.length ≤ col0.off + idx0 * col0.elemBytes ∨
-          col0.off + idx0 * col0.elemBytes + col0.elemBytes ≤ col.off + idx * col.elemBytes := by
-        have hmul0 : (idx0 + 1) * col0.elemBytes ≤ col0.card * col0.elemBytes :=
-          Nat.mul_le_mul_right col0.elemBytes (by omega)
-        have hmul1 : (idx + 1) * col.elemBytes ≤ col.card * col.elemBytes :=
-          Nat.mul_le_mul_right col.elemBytes (by omega)
-        rw [Nat.add_mul, Nat.one_mul] at hmul0 hmul1
-        rcases hd0 with hlr | hrl
-        · exact Or.inr (by omega)
-        · exact Or.inl (by omega)
-      have hlen1 := writeStateBytes_state_length m (col.off + idx * col.elemBytes) bs hb_u
-      let m1 := writeStateBytes m (col.off + idx * col.elemBytes) bs
-      have hstep := ih m1
-        ⟨h0.1, by rw [hlen1]; exact h0.2.1, h0.2.2⟩
-        (fun v hv => by
-          obtain ⟨h1, h2, h3, h4⟩ := hfit v (List.mem_cons_of_mem _ hv)
-          exact ⟨h1, h2, by rw [hlen1]; exact h3, h4⟩)
-        (fun v hv => hdisj v (List.mem_cons_of_mem _ hv))
-      simp only [writeSoaUpdates]
-      rw [hstep]
-      exact readStateBytes_writeStateBytes_disj m
-        (col.off + idx * col.elemBytes) (col0.off + idx0 * col0.elemBytes) col0.elemBytes
-        bs hb_u hb_0 hrange_disj
+theorem decodeRichVal_encodeRichVal (v : RichDeclVal) (hwf : v.WF) :
+    decodeRichVal v.schema (encodeRichVal v) = v := by
+  cases v with
+  | scalarV w n =>
+      simp only [RichDeclVal.schema, encodeRichVal, decodeRichVal]
+      have hlen := encodeLEBytes_length w n
+      rw [List.take_of_length_le (by omega), decodeLEBytes_encodeLEBytes, Nat.mod_eq_of_lt hwf]
+  | vec3V w x y z =>
+      rcases hwf with ⟨hx, hy, hz⟩
+      simp only [RichDeclVal.schema, encodeRichVal, decodeRichVal]
+      have hlx := encodeLEBytes_length w x
+      have hly := encodeLEBytes_length w y
+      have hlz := encodeLEBytes_length w z
+      rw [List.append_assoc, List.take_left' hlx, List.drop_left' hlx, List.take_left' hly]
+      have h2w : 2 * w = w + w := by omega
+      rw [h2w, ← List.drop_drop, List.drop_left' hlx, List.drop_left' hly,
+          List.take_of_length_le (by omega),
+          decodeLEBytes_encodeLEBytes, decodeLEBytes_encodeLEBytes, decodeLEBytes_encodeLEBytes,
+          Nat.mod_eq_of_lt hx, Nat.mod_eq_of_lt hy, Nat.mod_eq_of_lt hz]
+  | recordV fs =>
+      simp only [RichDeclVal.schema, encodeRichVal, decodeRichVal]
+      exact congrArg RichDeclVal.recordV (decodeRecord_encodeRecord fs hwf)
+  | enumV tag bs =>
+      simp only [RichDeclVal.schema, encodeRichVal, decodeRichVal]
+      have hlt := encodeLEBytes_length 4 tag
+      rw [List.take_left' hlt, List.drop_left' hlt, List.take_of_length_le (Nat.le_refl _),
+          decodeLEBytes_encodeLEBytes, Nat.mod_eq_of_lt hwf]
+  | hv4kV ws =>
+      simp only [RichDeclVal.schema, encodeRichVal, decodeRichVal]
+      have hwf' : ws.length = 128 := hwf
+      rw [← hwf', decodeHv4kBytes_encodeHv4kBytes]
 
-/-- **Theorem 3 (`declAbi_roundtrip_exact`)**:
-    Writing any list of pairwise-disjoint SoA columns at in-bounds indices (covering
-    `scalar`, 3-column `vec3<fix16>`, multi-column `record`, tag+payload `enum`, and
-    512-byte `hv4k`) into `Segment.state` and reading them back is an EXACT lossless
-    byte-for-byte round-trip! -/
-theorem declAbi_roundtrip_exact (m : Mem) (ups : List (SoaColumn × Nat × List UInt8))
-    (hpw : (ups.map Prod.fst).Pairwise soaColsDisjoint)
-    (hfit : ∀ u ∈ ups, u.2.2.length = u.1.elemBytes ∧ u.2.1 < u.1.card ∧
-      u.1.off + u.1.bytes ≤ (byteList m.state).length ∧ u.1.bytes = u.1.card * u.1.elemBytes) :
-    readSoaUpdates (writeSoaUpdates m ups) (ups.map (fun u => (u.1, u.2.1))) =
-      ups.map (fun u => u.2.2) := by
-  induction ups generalizing m with
-  | nil => rfl
-  | cons u rest ih =>
-      rcases u with ⟨col, idx, bs⟩
-      simp only [writeSoaUpdates, List.map_cons, readSoaUpdates, List.cons.injEq]
-      have hpw' := List.pairwise_cons.mp hpw
-      have hu := hfit (col, idx, bs) (List.mem_cons_self ..)
-      dsimp only at hu
-      have hb_u : col.off + idx * col.elemBytes + bs.length ≤ (byteList m.state).length := by
-        have hmul : (idx + 1) * col.elemBytes ≤ col.card * col.elemBytes :=
-          Nat.mul_le_mul_right col.elemBytes (by omega)
-        rw [Nat.add_mul, Nat.one_mul] at hmul
-        omega
-      let m1 := writeStateBytes m (col.off + idx * col.elemBytes) bs
-      have hlen1 : (byteList m1.state).length = (byteList m.state).length :=
-        writeStateBytes_state_length m (col.off + idx * col.elemBytes) bs hb_u
-      have hfit_rest : ∀ v ∈ rest, v.2.2.length = v.1.elemBytes ∧ v.2.1 < v.1.card ∧
-          v.1.off + v.1.bytes ≤ (byteList m1.state).length ∧ v.1.bytes = v.1.card * v.1.elemBytes := by
-        intro v hv
-        obtain ⟨h1, h2, h3, h4⟩ := hfit v (List.mem_cons_of_mem _ hv)
-        exact ⟨h1, h2, by rw [hlen1]; exact h3, h4⟩
-      have hdisj_rest : ∀ v ∈ rest, soaColsDisjoint col v.1 := by
-        intro v hv
-        exact hpw'.1 v.1 (List.mem_map_of_mem hv)
-      constructor
-      · rw [readStateBytes_writeSoaUpdates_disj m1 col idx rest
-          ⟨hu.2.1, by rw [hlen1]; exact hu.2.2.1, hu.2.2.2⟩ hfit_rest hdisj_rest]
-        have hsame := readStateBytes_writeStateBytes_same m (col.off + idx * col.elemBytes) bs hb_u
-        simpa [m1, hu.1] using hsame
-      · exact ih m1 hpw'.2 hfit_rest
+/-- **Theorem 2 (`declAbi_roundtrip_exact`)**:
+    Writing and reading ANY well-formed structured `RichDeclVal` (`.scalarV`, `.vec3V`,
+    `.recordV`, `.enumV`, or `.hv4kV`) through `Segment.state` at an in-bounds byte offset `off`
+    is an exact lossless round-trip AND leaves any disjoint SoA column untouched. -/
+theorem declAbi_roundtrip_exact (m : Mem) (off : Nat) (v : RichDeclVal) (hwf : v.WF)
+    (hfit : off + (encodeRichVal v).length ≤ (byteList m.state).length) :
+    decodeRichVal v.schema (readStateBytes (writeStateBytes m off (encodeRichVal v)) off (encodeRichVal v).length) = v ∧
+    ∀ (off2 len2 : Nat), off2 + len2 ≤ (byteList m.state).length →
+      (off + (encodeRichVal v).length ≤ off2 ∨ off2 + len2 ≤ off) →
+      readStateBytes (writeStateBytes m off (encodeRichVal v)) off2 len2 = readStateBytes m off2 len2 := by
+  refine ⟨?_, ?_⟩
+  · rw [readStateBytes_writeStateBytes_same m off (encodeRichVal v) hfit]
+    exact decodeRichVal_encodeRichVal v hwf
+  · intro off2 len2 h2 hdisj
+    exact readStateBytes_writeStateBytes_disj m off off2 len2 (encodeRichVal v) hfit h2 hdisj
 
-/-- Concrete typed round-trip corollary for 3-column `vec3<fix16>` (preserving true
-    componentwise `.x`, `.y`, `.z` lanes without summing!). -/
-theorem declAbi_vec3_roundtrip (m : Mem) (cx cy cz : SoaColumn) (idx x y z : Nat)
-    (hpw : [cx, cy, cz].Pairwise soaColsDisjoint)
-    (hcx : cx.elemBytes = 2 ∧ idx < cx.card ∧ cx.off + cx.bytes ≤ (byteList m.state).length ∧ cx.bytes = cx.card * 2)
-    (hcy : cy.elemBytes = 2 ∧ idx < cy.card ∧ cy.off + cy.bytes ≤ (byteList m.state).length ∧ cy.bytes = cy.card * 2)
-    (hcz : cz.elemBytes = 2 ∧ idx < cz.card ∧ cz.off + cz.bytes ≤ (byteList m.state).length ∧ cz.bytes = cz.card * 2)
-    (hx : x < 65536) (hy : y < 65536) (hz : z < 65536) :
-    let m' := writeSoaUpdates m [(cx, idx, encodeLEBytes 2 x), (cy, idx, encodeLEBytes 2 y), (cz, idx, encodeLEBytes 2 z)]
-    (decodeLEBytes (readStateBytes m' (cx.off + idx * 2) 2),
-     decodeLEBytes (readStateBytes m' (cy.off + idx * 2) 2),
-     decodeLEBytes (readStateBytes m' (cz.off + idx * 2) 2)) = (x, y, z) := by
-  have hrt := declAbi_roundtrip_exact m
-    [(cx, idx, encodeLEBytes 2 x), (cy, idx, encodeLEBytes 2 y), (cz, idx, encodeLEBytes 2 z)]
-    hpw (by
-      intro u hu
-      simp only [List.mem_cons, List.not_mem_nil, or_false] at hu
-      rcases hu with rfl | rfl | rfl
-      · exact ⟨by rw [encodeLEBytes_length, hcx.1], hcx.2.1, hcx.2.2.1, by rw [hcx.1]; exact hcx.2.2.2⟩
-      · exact ⟨by rw [encodeLEBytes_length, hcy.1], hcy.2.1, hcy.2.2.1, by rw [hcy.1]; exact hcy.2.2.2⟩
-      · exact ⟨by rw [encodeLEBytes_length, hcz.1], hcz.2.1, hcz.2.2.1, by rw [hcz.1]; exact hcz.2.2.2⟩)
-  simp only [List.map_cons, List.map_nil, readSoaUpdates, hcx.1, hcy.1, hcz.1, List.cons.injEq] at hrt
-  obtain ⟨rx, ry, rz, _⟩ := hrt
-  simp only [rx, ry, rz]
-  rw [decodeLEBytes_encodeLEBytes 2 x (by omega),
-      decodeLEBytes_encodeLEBytes 2 y (by omega),
-      decodeLEBytes_encodeLEBytes 2 z (by omega)]
-
-/-- Concrete typed round-trip corollary for 512-byte (128-word) `hv4k` hypervectors. -/
-theorem declAbi_hv4k_roundtrip (m : Mem) (chv : SoaColumn) (idx : Nat) (ws : Hv4kWords)
-    (hws : ws.length = 128)
-    (hchv : chv.elemBytes = 512 ∧ idx < chv.card ∧ chv.off + chv.bytes ≤ (byteList m.state).length ∧ chv.bytes = chv.card * 512) :
-    let m' := writeSoaUpdates m [(chv, idx, encodeHv4kBytes ws)]
-    decodeHv4kBytes 128 (readStateBytes m' (chv.off + idx * 512) 512) = ws := by
-  have hrt := declAbi_roundtrip_exact m [(chv, idx, encodeHv4kBytes ws)]
-    (by simp) (by
-      intro u hu
-      simp only [List.mem_cons, List.not_mem_nil, or_false] at hu
-      rcases hu with rfl
-      refine ⟨?_, hchv.2.1, hchv.2.2.1, by rw [hchv.1]; exact hchv.2.2.2⟩
-      rw [encodeHv4kBytes_length, hws, hchv.1])
-  simp only [List.map_cons, List.map_nil, readSoaUpdates, hchv.1, List.cons.injEq] at hrt
+/-- **Theorem 3 (`declAbi_vec3_roundtrip`)**:
+    Writing a 3D `vec3<T>` (`x, y, z` of width `w` bytes) into 3 pairwise-disjoint SoA columns
+    (`offX`, `offY`, `offZ`) and reading each lane back recovers the exact independent `(x, y, z)`
+    triple without summing or collapsing coordinates! -/
+theorem declAbi_vec3_roundtrip (m : Mem) (w offX offY offZ x y z : Nat)
+    (hx : x < 256 ^ w) (hy : y < 256 ^ w) (hz : z < 256 ^ w)
+    (hfitX : offX + w ≤ (byteList m.state).length)
+    (hfitY : offY + w ≤ (byteList m.state).length)
+    (hfitZ : offZ + w ≤ (byteList m.state).length)
+    (hXY : offX + w ≤ offY ∨ offY + w ≤ offX)
+    (hXZ : offX + w ≤ offZ ∨ offZ + w ≤ offX)
+    (hYZ : offY + w ≤ offZ ∨ offZ + w ≤ offY) :
+    let m1 := writeStateBytes m offX (encodeLEBytes w x)
+    let m2 := writeStateBytes m1 offY (encodeLEBytes w y)
+    let m3 := writeStateBytes m2 offZ (encodeLEBytes w z)
+    decodeLEBytes (readStateBytes m3 offX w) = x ∧
+    decodeLEBytes (readStateBytes m3 offY w) = y ∧
+    decodeLEBytes (readStateBytes m3 offZ w) = z := by
+  have hbx : (encodeLEBytes w x).length = w := encodeLEBytes_length w x
+  have hby : (encodeLEBytes w y).length = w := encodeLEBytes_length w y
+  have hbz : (encodeLEBytes w z).length = w := encodeLEBytes_length w z
+  let m1 := writeStateBytes m offX (encodeLEBytes w x)
+  have hlen1 : (byteList m1.state).length = (byteList m.state).length :=
+    writeStateBytes_state_length m offX _ (by omega)
+  let m2 := writeStateBytes m1 offY (encodeLEBytes w y)
+  have hlen2 : (byteList m2.state).length = (byteList m.state).length := by
+    rw [writeStateBytes_state_length m1 offY _ (by omega), hlen1]
+  have hsym : ∀ a b, (a + w ≤ b ∨ b + w ≤ a) → (b + w ≤ a ∨ a + w ≤ b) := by
+    intro a b h; exact h.symm
   dsimp only
-  rw [hrt.1, ← hws]
-  exact decodeHv4kBytes_encodeHv4kBytes ws
+  refine ⟨?_, ?_, ?_⟩
+  · rw [readStateBytes_writeStateBytes_disj m2 offZ offX w (encodeLEBytes w z) (by omega) (by omega) (by rw [hbz]; exact hsym _ _ hXZ),
+        readStateBytes_writeStateBytes_disj m1 offY offX w (encodeLEBytes w y) (by omega) (by omega) (by rw [hby]; exact hsym _ _ hXY)]
+    have hr := readStateBytes_writeStateBytes_same m offX (encodeLEBytes w x) (by omega)
+    rw [hbx] at hr
+    rw [hr, decodeLEBytes_encodeLEBytes, Nat.mod_eq_of_lt hx]
+  · rw [readStateBytes_writeStateBytes_disj m2 offZ offY w (encodeLEBytes w z) (by omega) (by omega) (by rw [hbz]; exact hsym _ _ hYZ)]
+    have hr := readStateBytes_writeStateBytes_same m1 offY (encodeLEBytes w y) (by omega)
+    rw [hby] at hr
+    rw [hr, decodeLEBytes_encodeLEBytes, Nat.mod_eq_of_lt hy]
+  · have hr := readStateBytes_writeStateBytes_same m2 offZ (encodeLEBytes w z) (by omega)
+    rw [hbz] at hr
+    rw [hr, decodeLEBytes_encodeLEBytes, Nat.mod_eq_of_lt hz]
+
+/-- **Theorem 4 (`declAbi_hv4k_roundtrip`)**:
+    Writing a 512-byte (128 × `u32`) `hv4k` hypervector into `Segment.state` and reading it back
+    recovers all 128 `UInt32` words bit-for-bit! -/
+theorem declAbi_hv4k_roundtrip (m : Mem) (off : Nat) (ws : List UInt32) (hlen : ws.length = 128)
+    (hfit : off + 512 ≤ (byteList m.state).length) :
+    decodeHv4kBytes 128 (readStateBytes (writeStateBytes m off (encodeHv4kBytes ws)) off 512) = ws := by
+  have henc : (encodeHv4kBytes ws).length = 512 := by
+    rw [encodeHv4kBytes_length, hlen]
+  have hr := readStateBytes_writeStateBytes_same m off (encodeHv4kBytes ws) (by omega)
+  rw [henc] at hr
+  rw [hr, ← hlen, decodeHv4kBytes_encodeHv4kBytes]
+
+/-- Exact lane-wise `hv4k` XOR-bind over 128 × `u32` hypervectors. -/
+def hv4kXorBind (a b : List UInt32) : List UInt32 :=
+  List.zipWith (· ^^^ ·) a b
+
+/-- **Theorem 5 (`hv4k_xor_bind_self_inverse`)**:
+    `hv4k` XOR-bind is an exact self-inverse involution `(a ⊕ b) ⊕ b = a` across all 128 words! -/
+theorem hv4k_xor_bind_self_inverse (a b : List UInt32) (h : a.length = b.length) :
+    hv4kXorBind (hv4kXorBind a b) b = a := by
+  unfold hv4kXorBind
+  induction a generalizing b with
+  | nil => cases b <;> simp at h ⊢
+  | cons x xs ih =>
+      cases b with
+      | nil => simp at h
+      | cons y ys =>
+          simp only [List.length_cons, Nat.succ.injEq] at h
+          simp only [List.zipWith_cons_cons]
+          have hxy : (x ^^^ y) ^^^ y = x := by
+            apply UInt32.eq_of_toBitVec_eq
+            change (x.toBitVec ^^^ y.toBitVec) ^^^ y.toBitVec = x.toBitVec
+            rw [BitVec.xor_assoc, BitVec.xor_self, BitVec.xor_zero]
+          rw [hxy, ih ys h]
 
 end WrelaSpec
