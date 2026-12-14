@@ -10,14 +10,16 @@ Formalizes:
    `sharedMotifs` via E8/tANS/DAG, and sparse `plasticDeltas`) with lazy
    active-neuron decay `decayLazy (v, nowTick - lastTick)`.
 2. `lazy_decay_equiv_dense`: updating idle neuron state lazily on wake produces
-   bit-identical neuron values, serialized state bytes, and `stateHashBytes` as
-   dense per-tick decay across arbitrary sequences of sparse tick updates.
+   bit-identical materialized `FactoredBrain`, full canonical serialized bytes
+   (covering `proceduralGen`, `sharedMotifs`, `decayShift`, `curTick`, and all
+   `plasticDeltas`), and `stateHashBytes` as dense per-tick decay.
 3. `FlashSlab`, `HoloDefectEntry`, bounded RAM LRU `FlashCache`, and the
-   deterministic `T + K` tick-delay contract (`flash_delay_contract_deterministic`):
+   deterministic `T + max 1 K` tick-delay contract (`flash_delay_contract_deterministic`):
    physical NVMe/OPFS latency variations never alter `stateHashBytes`.
-4. `zero_ssd_defect_bypass_sound`: instantiates `DefectM 0` over RAM-resident
-   `HoloTree` `defectMask` entries so cold slab I/O is bypassed whenever
-   `defectMask = 0` with bit-exact preservation of output and `stateHashBytes`.
+4. `mkVerifiedHoloDefectEntry` + `zero_ssd_defect_bypass_sound`: instantiates
+   `DefectM 0` over RAM-resident `HoloTree` syndrome `defectMask := envelopeWord ^^^ coldWord`
+   so `defectMask = 0` holds iff `envelopeWord = coldWord`, bypassing cold slab
+   I/O with bit-exact preservation of output and `stateHashBytes`.
 
 Strict TCB hygiene: zero `sorry`, `admit`, `axiom`, `native_decide`, `Float`,
 `partial`, `unsafe`, `opaque`, `extern`.
@@ -27,10 +29,8 @@ namespace WrelaSpec
 
 /-! ## 1. Lazy Active-Neuron Decay & `FactoredBrain` -/
 
-/-- One tick of deterministic integer decay on a 32-bit plastic weight/activity.
-    Uses logical right-shift by `decayShift` (`v >>> s`, equivalent to floor
-    division by `2^s` on unsigned `BitVec 32`), or exact subtraction-with-shift
-    exponential retention `v - (v >>> s)`. Both are pure total integer functions. -/
+/-- One tick of deterministic integer decay on a 32-bit plastic weight/activity:
+    `v - (v >>> decayShift)`. Pure total integer function. -/
 def decayStep (decayShift : Nat) (v : BitVec 32) : BitVec 32 :=
   v - (v >>> decayShift)
 
@@ -63,7 +63,7 @@ structure PlasticNeuron where
   lastTick : Nat
   deriving DecidableEq, Repr
 
-/-- Three-tier Kolmogorov factored deterministic brain state:
+/-- Three-tier Kolmogorov factored deterministic model state:
     - Tier 1 (`proceduralGen`): 64-bit deterministic procedural law seed
     - Tier 2 (`sharedMotifs`): E8 + tANS + DAG shared motif dictionary
     - Tier 3 (`plasticDeltas`): sparse active neuron deltas with lazy timestamps -/
@@ -92,7 +92,7 @@ def denseStepNeuron (s : Nat) (ev : SparseTickEvent) (nowTick : Nat)
 
 /-- Apply a sparse update to a single neuron lazily: ONLY wakes and catches up
     `decayLazy s n.value (nowTick - n.lastTick)` when the neuron is actually
-    targeted by `ev`; idle neurons are left untouched (`O(1)` idle work!). -/
+    targeted by `ev`; idle neurons are left untouched (`O(1)` idle work). -/
 def lazyStepNeuron (s : Nat) (ev : SparseTickEvent) (nowTick : Nat)
     (n : PlasticNeuron) : PlasticNeuron :=
   match ev with
@@ -149,15 +149,22 @@ def flashU64LE (w : BitVec 64) : List UInt8 :=
 
 /-- Canonical little-endian byte serialization of a `PlasticNeuron` value. -/
 def encodePlasticNeuron (n : PlasticNeuron) : List UInt8 :=
-  flashU32LE n.value
+  flashU32LE (BitVec.ofNat 32 n.neuronId) ++ flashU32LE n.value
 
-/-- Canonical byte serialization of a `FactoredBrain` (Tier 1 seed + materialized
-    Tier 3 plastic values) used for `stateHashBytes`. -/
+/-- Complete canonical byte serialization of a `FactoredBrain`, committing to
+    ALL fields: Tier-1 `proceduralGen`, `decayShift`, `curTick`, Tier-2
+    `sharedMotifs` (length-delimited), and materialized Tier-3 `plasticDeltas`. -/
 def encodeFactoredBrain (b : FactoredBrain) : ByteArray :=
   let mat := materializeBrain b
   let seedBytes := flashU64LE mat.proceduralGen
-  let deltaBytes := mat.plasticDeltas.flatMap encodePlasticNeuron
-  ofBytesList (seedBytes ++ deltaBytes)
+  let metaBytes := flashU32LE (BitVec.ofNat 32 mat.decayShift) ++
+                   flashU64LE (BitVec.ofNat 64 mat.curTick)
+  let motifBytes := flashU32LE (BitVec.ofNat 32 mat.sharedMotifs.length) ++
+    mat.sharedMotifs.flatMap (fun m =>
+      flashU32LE (BitVec.ofNat 32 m.length) ++ m.map (fun x => UInt8.ofNat x.toNat))
+  let deltaBytes := flashU32LE (BitVec.ofNat 32 mat.plasticDeltas.length) ++
+    mat.plasticDeltas.flatMap encodePlasticNeuron
+  ofBytesList (seedBytes ++ metaBytes ++ motifBytes ++ deltaBytes)
 
 /-- Canonical `stateHash` of a `FactoredBrain`. -/
 def factoredBrainHash (b : FactoredBrain) : BitVec 64 :=
@@ -225,24 +232,9 @@ theorem lazyAdvanceBrain_timestampsLe (b : FactoredBrain) (ev : SparseTickEvent)
   rcases hn with ⟨m, hm, rfl⟩
   exact lazyStepNeuron_lastTick_le b.decayShift ev b.curTick m (hle m hm)
 
-theorem denseAdvanceBrain_materialize_id (b : FactoredBrain) (ev : SparseTickEvent) :
-    materializeBrain (denseAdvanceBrain b ev) = denseAdvanceBrain b ev := by
-  unfold materializeBrain denseAdvanceBrain
-  simp only [List.map_map]
-  have hfn : ∀ n : PlasticNeuron,
-      materializeNeuron b.decayShift (b.curTick + 1)
-        (denseStepNeuron b.decayShift ev (b.curTick + 1) n) =
-      denseStepNeuron b.decayShift ev (b.curTick + 1) n := by
-    intro n
-    simp only [materializeNeuron, denseStepNeuron, Nat.sub_self, decayLazy_zero]
-  congr 1
-  apply List.map_congr_left
-  intro n _
-  exact hfn n
-
 /-- Multi-tick brain commuting lemma: materializing after running ANY sequence
     of sparse events lazily equals running those events densely from the
-    materialized starting brain! -/
+    materialized starting brain. -/
 theorem materialize_lazyRunEvents (b : FactoredBrain) (evs : List SparseTickEvent)
     (hle : brainTimestampsLe b) :
     materializeBrain (lazyRunEvents b evs) =
@@ -257,8 +249,9 @@ theorem materialize_lazyRunEvents (b : FactoredBrain) (evs : List SparseTickEven
 
 /-- **Phase 21 Theorem 1 (`lazy_decay_equiv_dense`)**:
     Updating idle neurons lazily on wake via `decayLazy (v, nowTick - lastTick)`
-    produces the EXACT same materialized `FactoredBrain`, canonical serialized
-    bytes, and `stateHashBytes` as dense per-tick decay over any event sequence! -/
+    produces the EXACT same materialized `FactoredBrain`, full canonical
+    serialized bytes, and `stateHashBytes` as dense per-tick decay over any
+    event sequence. -/
 theorem lazy_decay_equiv_dense (b : FactoredBrain) (evs : List SparseTickEvent)
     (hinit : brainTimestampsEq b) :
     materializeBrain (lazyRunEvents b evs) = denseRunEvents b evs ∧
@@ -305,7 +298,7 @@ theorem lazy_decay_equiv_dense (b : FactoredBrain) (evs : List SparseTickEvent)
     rw [hmain, hdense_mat]
   exact ⟨hmain, henc, congrArg stateHashBytes henc⟩
 
-/-! ## 2. `FlashSlab`, Bounded RAM LRU, & Deterministic `T + K` Tick-Delay Contract -/
+/-! ## 2. `FlashSlab`, Bounded RAM LRU, & Deterministic `T + max 1 K` Tick-Delay Contract -/
 
 /-- Row-column-bundled cold weight block stored on NVMe or browser OPFS
     (size strictly in `[65536, 262144]` bytes, i.e. 64 KB to 256 KB). -/
@@ -338,11 +331,9 @@ theorem flashCacheInsert_bounded (c : FlashCache) (s : FlashSlab) :
   exact Nat.min_le_left _ _
 
 /-- An in-flight asynchronous NVMe/OPFS fetch issued at `reqTick` under the
-    deterministic tick-delay contract `K`: the slab payload becomes visible to
-    the simulation at EXACT tick `reqTick + K` regardless of physical arrival
-    latency `physLatency` (if `physLatency ≤ K`, it is buffered until `reqTick + K`;
-    if `physLatency > K`, the runtime stalls wall-clock time before advancing
-    tick `reqTick + K` so logical visibility is ALWAYS exact tick `reqTick + K`). -/
+    deterministic tick-delay contract `effK := max 1 contractK`: the slab
+    payload becomes visible at EXACT tick `reqTick + effK` regardless of
+    physical arrival latency `physLatency`. -/
 structure InflightFetch where
   slab        : FlashSlab
   reqTick     : Nat
@@ -350,7 +341,8 @@ structure InflightFetch where
   physLatency : Nat
   deriving DecidableEq, Repr
 
-/-- Deterministic state machine for Flash offloading with fixed tick-delay `K`. -/
+/-- Deterministic state machine for Flash offloading with contract delay
+    `effK = max 1 contractK` (matching `crates/wrela-flash` `contract_k.max(1)`). -/
 structure FlashDelayState where
   curTick     : Nat
   contractK   : Nat
@@ -365,21 +357,20 @@ def mixSlabWord (h : BitVec 64) (w : BitVec 32) : BitVec 64 :=
   (h ^^^ (BitVec.zeroExtend 64 w)) * 0x00000100000001b3#64
 
 /-- Step the deterministic Flash offloading engine by one tick.
-    Notice `physLatency` is recorded on `InflightFetch` ONLY as physical
-    telemetry — logical visibility depends SOLELY on `f.readyTick == nextTick`! -/
+    Uses `effK := max 1 st.contractK` so even `contractK = 0` delivers cleanly
+    on `curTick + 1`, matching `crates/wrela-flash` identically. -/
 def flashDelayStep (latFn : Nat → Nat) (st : FlashDelayState)
     (reqSlab : Option FlashSlab) : FlashDelayState :=
   let nextTick := st.curTick + 1
-  -- Enqueue any new request issued at `st.curTick` for exact visibility at `st.curTick + contractK`
+  let effK := max 1 st.contractK
   let withReq : List InflightFetch :=
     match reqSlab with
     | some sl =>
         st.inflight ++ [{ slab := sl
                         , reqTick := st.curTick
-                        , readyTick := st.curTick + st.contractK
+                        , readyTick := st.curTick + effK
                         , physLatency := latFn st.curTick }]
     | none => st.inflight
-  -- Deliver ONLY fetches whose deterministic `readyTick == nextTick`
   let ready := withReq.filter (fun f => f.readyTick == nextTick)
   let stillPending := withReq.filter (fun f => !(f.readyTick == nextTick))
   let cache' := ready.foldl (fun c f => flashCacheInsert c f.slab) st.cache
@@ -478,19 +469,21 @@ theorem flashDelayStep_equiv (lat1 lat2 : Nat → Nat) (a b : FlashDelayState)
     flashStateEquiv (flashDelayStep lat1 a req) (flashDelayStep lat2 b req) := by
   rcases heq with ⟨ht, hk, hh, hc, hinf⟩
   unfold flashDelayStep
+  let effKA := max 1 a.contractK
+  let effKB := max 1 b.contractK
   let withReqA : List InflightFetch :=
     match req with
-    | some sl => a.inflight ++ [{ slab := sl, reqTick := a.curTick, readyTick := a.curTick + a.contractK, physLatency := lat1 a.curTick }]
+    | some sl => a.inflight ++ [{ slab := sl, reqTick := a.curTick, readyTick := a.curTick + effKA, physLatency := lat1 a.curTick }]
     | none => a.inflight
   let withReqB : List InflightFetch :=
     match req with
-    | some sl => b.inflight ++ [{ slab := sl, reqTick := b.curTick, readyTick := b.curTick + b.contractK, physLatency := lat2 b.curTick }]
+    | some sl => b.inflight ++ [{ slab := sl, reqTick := b.curTick, readyTick := b.curTick + effKB, physLatency := lat2 b.curTick }]
     | none => b.inflight
   have hwith : withReqA.map eraseLatency = withReqB.map eraseLatency := by
     cases req with
     | none => exact hinf
     | some sl =>
-        dsimp only [withReqA, withReqB]
+        dsimp only [withReqA, withReqB, effKA, effKB]
         simp only [List.map_append, List.map_cons, List.map_nil, eraseLatency, hinf, ht, hk]
   have hready := filter_map_eraseLatency withReqA withReqB hwith (fun r => r == b.curTick + 1)
   have hpend := filter_map_eraseLatency withReqA withReqB hwith (fun r => !(r == b.curTick + 1))
@@ -513,9 +506,9 @@ theorem flashDelayStep_equiv (lat1 lat2 : Nat → Nat) (a b : FlashDelayState)
 
 /-- **Phase 21 Theorem 2 (`flash_delay_contract_deterministic`)**:
     For ANY two physical disk/OPFS latency schedules `lat1` and `lat2`, running
-    any sequence of cold-slab requests under the `T + K` tick-delay contract
+    any sequence of cold-slab requests under the `T + max 1 K` tick-delay contract
     produces bit-identical `accumHash`, bit-identical RAM `FlashCache` contents,
-    and bit-identical serialized state hash `stateHashBytes`! -/
+    and bit-identical serialized state hash `stateHashBytes`. -/
 theorem flash_delay_contract_deterministic (lat1 lat2 : Nat → Nat)
     (st : FlashDelayState) (reqs : List (Option FlashSlab)) :
     (flashDelayRun lat1 st reqs).accumHash = (flashDelayRun lat2 st reqs).accumHash ∧
@@ -533,11 +526,9 @@ theorem flash_delay_contract_deterministic (lat1 lat2 : Nat → Nat)
   | cons r rest ih =>
       exact ih _ _ (flashDelayStep_equiv lat1 lat2 a b r hab)
 
-/-! ## 3. Zero-SSD `HoloTree` `defectMask` Bypass (`DefectM 0`) -/
+/-! ## 3. Certified Zero-SSD `HoloTree` `defectMask` Bypass (`DefectM 0`) -/
 
-/-- RAM-resident `HoloTree` summary header for a cold `FlashSlab`:
-    `defectMask = 0` certifies that `envelopeWord` equals the exact cold slab
-    payload for the current query key, permitting 0-byte SSD/OPFS bypass! -/
+/-- RAM-resident `HoloTree` summary header for a cold `FlashSlab`. -/
 structure HoloDefectEntry where
   slabId       : Nat
   defectMask   : BitVec 32
@@ -550,8 +541,24 @@ structure HoloDefectEntry where
 def holoDefectValid (e : HoloDefectEntry) : Prop :=
   e.defectMask = 0#32 → e.envelopeWord = e.coldWord
 
+/-- Construct a `HoloDefectEntry` whose syndrome `defectMask` is computed
+    directly as `envelopeWord ^^^ coldWord`, certifying `holoDefectValid` by
+    construction (matching `HoloDefectIndex::register_verified` in Rust). -/
+def mkVerifiedHoloDefectEntry (slabId : Nat) (envelopeWord coldWord : BitVec 32) :
+    HoloDefectEntry :=
+  { slabId := slabId
+    defectMask := envelopeWord ^^^ coldWord
+    envelopeWord := envelopeWord
+    coldWord := coldWord }
+
+theorem mkVerifiedHoloDefectEntry_valid (slabId : Nat) (env cold : BitVec 32) :
+    holoDefectValid (mkVerifiedHoloDefectEntry slabId env cold) := by
+  intro h
+  simp only [mkVerifiedHoloDefectEntry] at h
+  exact BitVec.xor_eq_zero_iff.mp h
+
 /-- Construct a `DefectM 0` morphism from a `HoloTree` defect index:
-    - `fast`: O(1) RAM-resident envelope read (zero SSD/OPFS I/O!)
+    - `fast`: O(1) RAM-resident envelope read (zero SSD/OPFS I/O)
     - `delta`: `e.defectMask`
     - `exact`: unconditional cold SSD/OPFS slab read (`e.coldWord`) -/
 def holoFlashBypassDefect : DefectM HoloDefectEntry (BitVec 32) 0 where
@@ -561,10 +568,11 @@ def holoFlashBypassDefect : DefectM HoloDefectEntry (BitVec 32) 0 where
   dist  := discreteDist
 
 /-- **Phase 21 Theorem 3 (`zero_ssd_defect_bypass_sound`)**:
-    Whenever a RAM-resident `HoloTree` entry satisfies `holoDefectValid e`,
-    skipping cold SSD/OPFS I/O on `e.defectMask = 0` via `holoFlashBypassDefect.run`
-    produces the EXACT same 32-bit result word AND bit-identical `mixSlabWord`
-    `stateHash` update as unconditionally reading the cold slab from SSD/OPFS! -/
+    Whenever a RAM-resident `HoloTree` entry satisfies `holoDefectValid e`
+    (guaranteed for any `mkVerifiedHoloDefectEntry`), skipping cold SSD/OPFS I/O
+    on `e.defectMask = 0` via `holoFlashBypassDefect.run` produces the EXACT same
+    32-bit result word AND bit-identical `mixSlabWord` `stateHash` update as
+    unconditionally reading the cold slab from SSD/OPFS. -/
 theorem zero_ssd_defect_bypass_sound (e : HoloDefectEntry) (prevHash : BitVec 64)
     (hvalid : holoDefectValid e) :
     holoFlashBypassDefect.run e = e.coldWord ∧

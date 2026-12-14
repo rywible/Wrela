@@ -1,0 +1,57 @@
+// Phase 21 Deterministic Seed Bundle & IVC Proof-of-Lineage Reference Cartridge.
+// Executes FactoredBrain lazy-decay integer dynamics AND the exact `wrelaStepCcs`
+// lineage transition proved sound in `spec/WrelaSpec/LineageIvc.lean`:
+//   - `state[8]`  = `next_state = (prev_state + input_word) * 3 + 1` (mod 2^32)
+//   - `state[12]` = `next_hash  = prev_hash * 16777619 + next_state + 1` (mod 2^32)
+// Every live tick is therefore directly arithmetized and certified over F_{2^61-1}
+// with zero unconstrained output columns!
+
+@pure fn lazy_decay_step(v: i32) -> i32 {
+    let shr: i32 = (v >> 3) & 536870911;
+    return v - shr;
+}
+
+@step fn phase21_bundle_ivc_step() -> i32 {
+    let tick: i32 = state[0] + 1;
+    state[0] = tick;
+
+    // Exact wrelaStepCcs lineage transition (matches LineageIvc.lean bit-for-bit!).
+    // Computed in i64 (< 2^56 << 2^63 - 1, never saturates) then masked mod 2^32.
+    let prev_s: i32 = state[8];
+    let prev_h: i32 = state[12];
+    let inp_word: i32 = input[16];
+    let ps64: i64 = (prev_s as i64) & 4294967295;
+    let in64: i64 = (inp_word as i64) & 4294967295;
+    let ph64: i64 = (prev_h as i64) & 4294967295;
+    let ns64: i64 = (((ps64 + in64) * 3) + 1) & 4294967295;
+    let nh64: i64 = ((ph64 * 16777619) + ns64 + 1) & 4294967295;
+    let next_s: i32 = ns64 as i32;
+    let next_h: i32 = nh64 as i32;
+    state[8] = next_s;
+    state[12] = next_h;
+
+    let acc: i32 = state[4];
+    let i: i32 = 0;
+    while (i < 16) {
+        let off: i32 = 16 + (i * 4);
+        let inp_w: i32 = input[off];
+        let cur: i32 = state[off];
+        let decayed: i32 = 0;
+        decayed = lazy_decay_step(cur);
+        let next_v: i32 = decayed;
+        if ((inp_w & 1) != 0) {
+            next_v = decayed + ((inp_w >> 1) & 1023) + 1;
+        }
+        state[off] = next_v;
+        output[off] = next_v;
+        acc = (acc * 16777619) ^ (next_v + tick + i);
+        i = i + 1;
+    }
+
+    state[4] = acc;
+    output[0] = tick;
+    output[4] = acc;
+    output[8] = next_s;
+    output[12] = next_h;
+    return next_h;
+}

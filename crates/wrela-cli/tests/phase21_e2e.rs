@@ -1,18 +1,19 @@
-//! Phase 21 End-to-End Verification Suite:
-//! 1. Part A: FactoredBrain lazy decay == dense, 64-256 KB NVMe/OPFS FlashSlab,
-//!    RAM-resident HoloTree defectMask zero-SSD bypass, deterministic T+K tick
-//!    delay contract, persistent WideHv4k episodic index.
-//! 2. Part B: <= 2.0 MB gzipped Deterministic Seed Bundle (`EggBundle`), headless
-//!    Node 25 worker execution with WebAssembly + DecompressionStream('gzip') +
-//!    OPFS persistence + ?seed=<hex16> bit-exact regrow + Safari <= 128 MB safe
-//!    mode + Pause & Archive snapshot export + §1.7 anti-delusion copy check.
+//! Phase 21 End-to-End Verification Suite (Option B Non-Vitalist Hygiene + Round 2 Fixes):
+//! 1. Part A: FactoredBrain lazy decay == dense (full state hash), 64-256 KB NVMe/OPFS
+//!    FlashSlab, certified HoloDefectIndex syndrome bypass (`defectMask = cold ^ env`),
+//!    deterministic T+max(1,K) delay contract, persistent WideHv4k episodic index.
+//! 2. Part B: <= 2.0 MB gzipped Deterministic Seed Bundle (`SeedBundle`), runnable
+//!    browser worker (`attachWorkerMessageHandler` via `onmessage`/`postMessage` + mock
+//!    `fetch("./bundle.wrela.gz")`) executing WebAssembly + DecompressionStream('gzip') +
+//!    OPFS inflated 64 KB FlashSlab persistence + ?seed=<hex16> bit-exact regrow +
+//!    Safari <= 128 MB safe mode + Pause & Archive + §1.7/Option B anti-delusion audit.
 //! 3. Part C: Live 1,000-tick Cryptographic Proof-of-Lineage / Execution Receipt
-//!    (`IvcProof` via HyperNova CCS + multilinear sum-check) + single-bit tamper
-//!    and skipped-tick rejection.
+//!    (`IvcProof` via exact Lean 8-column `wrelaStepCcs` + HyperNova multilinear sum-check),
+//!    strictly rejecting fabricated re-proves, single-bit header/witness tampers, and skipped ticks.
 //! 4. Part D: Stage-2 self-certifying supercompiler (`cartridges/std/wrelac.Wrela`):
-//!    Gen-0 `compileDev` (`wrelac_gen0.wasm`) vs Lean-certified `--strict-prod`
-//!    (`wrelac_gen1.wasm`) byte-identical across 1,000 RVSDG test programs with
-//!    `>= 1.5x` lower fuel!
+//!    Gen-0 `compileDev` vs Lean-certified `--strict-prod` Gen-1 byte-identical across
+//!    1,000 RVSDG test programs, zero rewrite mismatches (`mismatch_count == 0`), active
+//!    rewrites (`rewrite_count > 0`), and `>= 1.5x` lower fuel!
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -22,7 +23,7 @@ use wrela_cli::{
 };
 use wrela_flash::{
     BoundedLruSlabCache, DeterministicDelayEngine, EpisodicHvIndex, EpisodicRecord,
-    FactoredBrain, FlashSlab, HoloDefectHeader, HoloDefectIndex, NvmeSlabStore, PlasticNeuron,
+    FactoredBrain, FlashSlab, HoloDefectIndex, NvmeSlabStore, PlasticNeuron,
     SlabStorageBackend, WideHv4k,
 };
 use wrela_host::{WrelaHost, INPUT_SIZE};
@@ -30,8 +31,9 @@ use wrela_ivc::{
     prove_ivc_lineage, verify_ivc_proof, verify_ivc_proof_succinct, TickTransition,
 };
 use wrela_web::{
-    format_url_seed, parse_url_seed, ArchiveSnapshot, EggBundle, SafariSafeModeConfig,
-    SdfRoomSpec, BOOTSTRAP_INDEX_HTML, BOOTSTRAP_WORKER_JS, EGG_MAX_TOTAL_GZ_BYTES,
+    format_url_seed, parse_url_seed, ArchiveSnapshot, GenomeMotifsSection, PrimerScrollsSection,
+    RuntimeSdfSection, SafariSafeModeConfig, SdfRoomSpec, SeedBundle, WelfareMarkerMonitor,
+    BOOTSTRAP_INDEX_HTML, BOOTSTRAP_WORKER_JS, SEED_BUNDLE_MAX_TOTAL_GZ_BYTES,
 };
 use wrela_tune::OracleClient;
 
@@ -44,8 +46,8 @@ fn repo_root() -> PathBuf {
         .to_path_buf()
 }
 
-fn phase21_egg_bench_source() -> PathBuf {
-    repo_root().join("cartridges/bench/phase21_egg_ivc_bench.Wrela")
+fn phase21_bundle_bench_source() -> PathBuf {
+    repo_root().join("cartridges/bench/phase21_bundle_ivc_bench.Wrela")
 }
 
 fn wrelac_source() -> PathBuf {
@@ -53,8 +55,8 @@ fn wrelac_source() -> PathBuf {
 }
 
 #[test]
-fn phase21_part_a_flash_offloading_lazy_decay_and_delay_contract() {
-    // 1. Lazy decay == dense per-tick decay across 500 ticks
+fn phase21_part_a_flash_offloading_lazy_decay_and_certified_bypass() {
+    // 1. Lazy decay == dense per-tick decay across 500 ticks (full canonical hash)
     let init = FactoredBrain {
         procedural_gen: 0x0123_4567_89AB_CDEF,
         shared_motifs: vec![vec![2, 0, 0, 0, 0, 0, 0, 0], vec![1, 1, 1, 1, 1, 1, 1, 1]],
@@ -81,7 +83,7 @@ fn phase21_part_a_flash_offloading_lazy_decay_and_delay_contract() {
         assert_eq!(lazy.state_hash(), dense.state_hash(), "lazy vs dense mismatch at tick {tick}");
     }
 
-    // 2. NVMe 64-256 KB FlashSlab + zero-SSD HoloTree defectMask bypass + T+K delay contract
+    // 2. NVMe 64-256 KB FlashSlab + certified HoloDefectIndex syndrome bypass + T+K delay
     let dir = std::env::temp_dir().join(format!("phase21_flash_e2e_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let mut nvme = NvmeSlabStore::open(&dir).expect("NvmeSlabStore open");
@@ -99,17 +101,15 @@ fn phase21_part_a_flash_offloading_lazy_decay_and_delay_contract() {
     nvme.write_slab(&slab0).unwrap();
     nvme.write_slab(&slab1).unwrap();
 
-    let mut defect_idx = HoloDefectIndex::default();
-    defect_idx.register(HoloDefectHeader {
-        slab_id: 0,
-        defect_mask: 0,
-        envelope_word: slab0.payload_word(),
-    });
-    defect_idx.register(HoloDefectHeader {
-        slab_id: 1,
-        defect_mask: 0x0000_0004,
-        envelope_word: 0,
-    });
+    // Certified construction directly from backing store (Major 4 fix)
+    let mut defect_idx = HoloDefectIndex::build_from_store(&nvme, &[0, 1], |id| {
+        if id == 0 { slab0.payload_word() } else { 0 }
+    })
+    .unwrap();
+    assert_eq!(defect_idx.header(0).unwrap().defect_mask(), 0);
+    assert_ne!(defect_idx.header(1).unwrap().defect_mask(), 0);
+    assert!(defect_idx.audit_header_against_store(0, &nvme).unwrap());
+
     let mut lru = BoundedLruSlabCache::new(262_144);
     for _ in 0..20 {
         assert_eq!(
@@ -160,32 +160,41 @@ fn phase21_part_a_flash_offloading_lazy_decay_and_delay_contract() {
 }
 
 #[test]
-fn phase21_part_b_egg_bundle_under_2mb_and_headless_worker_regrow() {
-    // §1.7 Anti-Delusion Honesty audit on browser UI & worker copy
+fn phase21_part_b_seed_bundle_under_2mb_and_runnable_worker_onmessage() {
+    // §1.7 + Option B Anti-Delusion Honesty audit on browser UI & worker copy
     for (name, text) in [
         ("index.html", BOOTSTRAP_INDEX_HTML),
         ("worker.js", BOOTSTRAP_WORKER_JS),
     ] {
         let low = text.to_ascii_lowercase();
-        for banned in ["alive", "sentient", "conscious", "living", "grow your alien"] {
-            assert!(!low.contains(banned), "§1.7 violation in {name}: '{banned}'");
+        for banned in [
+            "alive",
+            "sentient",
+            "conscious",
+            "living",
+            "fertilized",
+            "grow your alien",
+            "proof-of-life",
+            "proof of life",
+            "egg",
+        ] {
+            assert!(!low.contains(banned), "§1.7/Option B violation in {name}: '{banned}'");
         }
     }
 
     let oracle = OracleClient::discover(None).expect("wrela-oracle required");
-    let src = phase21_egg_bench_source();
+    let src = phase21_bundle_bench_source();
     let built_wasm =
         compile_via_oracle(&oracle, &src, &BuildOptions::default()).expect("Wasm compile failed");
     let built_wgsl = compile_wgsl_via_oracle(
         &oracle,
         &src,
-        Some("phase21_egg_ivc_step"),
+        Some("phase21_bundle_ivc_step"),
         &BuildOptions::default(),
     )
     .expect("WGSL compile failed");
     assert!(built_wgsl.audit_report.zero_float_certified);
 
-    // Build realistic EggBundle with compiled AuditWasm, AuditWGSL, E8 motif seeds, and primer scrolls
     let e8_motifs: Vec<[i8; 8]> = (0..240)
         .map(|i| {
             let mut v = [0i8; 8];
@@ -197,23 +206,28 @@ fn phase21_part_b_egg_bundle_under_2mb_and_headless_worker_regrow() {
     let primer_scrolls: Vec<Vec<u32>> = (0..16)
         .map(|s| (0..1024u32).map(|k| (s * 131 + k * 17) & 0xFFFF).collect())
         .collect();
-    let bundle = EggBundle {
-        schema: "wrela_egg_bundle_v1".to_string(),
-        entry_fn: "phase21_egg_ivc_step".to_string(),
+    let bundle = SeedBundle {
+        schema: "wrela_seed_bundle_v1".to_string(),
+        entry_fn: "phase21_bundle_ivc_step".to_string(),
         default_seed_hex: "0123456789abcdef".to_string(),
-        runtime_wasm_bytes: built_wasm.wasm_bytes.clone(),
-        runtime_wgsl_source: built_wgsl.wgsl_source.clone(),
-        sdf_room: SdfRoomSpec::default(),
-        genome_seed_bytes: (0..8192u32).map(|i| ((i * 7 + 3) & 255) as u8).collect(),
-        e8_motif_seeds: e8_motifs,
-        primer_scrolls,
+        runtime_and_sdf: RuntimeSdfSection {
+            runtime_wasm_bytes: built_wasm.wasm_bytes.clone(),
+            runtime_wgsl_source: built_wgsl.wgsl_source.clone(),
+            sdf_room: SdfRoomSpec::default(),
+        },
+        genome_and_motifs: GenomeMotifsSection {
+            genome_seed_bytes: (0..8192u32).map(|i| ((i * 7 + 3) & 255) as u8).collect(),
+            e8_motif_seeds: e8_motifs,
+        },
+        primer_scrolls: PrimerScrollsSection { primer_scrolls },
         safari_safe_mode: SafariSafeModeConfig::default_mobile_safari(),
+        lineage_receipt: None,
     };
 
-    let size_rep = bundle.audit_budgets().expect("EggBundle budgets must pass");
+    let size_rep = bundle.audit_budgets().expect("SeedBundle budgets must pass");
     assert!(size_rep.within_all_budgets);
-    assert!(size_rep.total_bundle_gz_bytes <= EGG_MAX_TOTAL_GZ_BYTES);
-    let gz_bytes = bundle.to_gzip_bytes().expect("gzip EggBundle");
+    assert!(size_rep.total_bundle_gz_bytes <= SEED_BUNDLE_MAX_TOTAL_GZ_BYTES);
+    let gz_bytes = bundle.to_gzip_bytes().expect("gzip SeedBundle");
 
     // Compute exact Wasmtime reference stateHash for 64 ticks with seed 0x0123456789abcdef
     let seed_u64 = parse_url_seed("?seed=0123456789abcdef").unwrap();
@@ -226,66 +240,89 @@ fn phase21_part_b_egg_bundle_under_2mb_and_headless_worker_regrow() {
         let mut inp = [0u8; INPUT_SIZE];
         fill_seed_input(&mut inp, seed_u64, tick);
         inst.input_mut().copy_from_slice(&inp);
-        let _ = inst.call_zero_args("phase21_egg_ivc_step", 50_000_000).unwrap();
+        let _ = inst.call_zero_args("phase21_bundle_ivc_step", 50_000_000).unwrap();
     }
     let expected_hash_hex = format!("{:016x}", inst.state_hash());
 
-    // Pause & Archive integrity check in Rust
     let archive = ArchiveSnapshot::create_paused(seed_u64, 64, 65_536, inst.state().to_vec());
     assert_eq!(archive.state_hash_hex, expected_hash_hex);
     assert_eq!(archive.verify_integrity().unwrap(), inst.state_hash());
+    let monitor = WelfareMarkerMonitor::default();
+    assert_eq!(monitor.report_line(), "none observed");
 
-    // Execute REAL `crates/wrela-web/web/worker.js` headlessly in Node 25:
-    // DecompressionStream('gzip') + WebAssembly.instantiate + OPFS persistence + ?seed=<hex16> regrow + Pause & Archive!
+    // Exercise the ACTUAL browser worker `onmessage` / `postMessage` + `fetch("./bundle.wrela.gz")`
+    // protocol inside Node 25 (Major 2 fix!), verifying OPFS state + 64 KB FlashSlab + regrow!
     let tmp_dir = std::env::temp_dir().join(format!("phase21_web_e2e_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp_dir);
     std::fs::create_dir_all(&tmp_dir).unwrap();
-    let gz_path = tmp_dir.join("bundle.egg.gz");
+    let gz_path = tmp_dir.join("bundle.wrela.gz");
+    let slab_out_path = tmp_dir.join("opfs_slab_0.wfls");
     std::fs::write(&gz_path, &gz_bytes).unwrap();
 
     let worker_path = repo_root().join("crates/wrela-web/web/worker.js");
-    let runner_mjs = tmp_dir.join("headless_check.mjs");
+    let runner_mjs = tmp_dir.join("headless_worker_check.mjs");
     let script = format!(
         r#"
 import fs from "node:fs";
 import {{ pathToFileURL }} from "node:url";
 const mod = await import(pathToFileURL({worker:?}).href);
-const gz = fs.readFileSync({gz:?});
+const gzBuf = fs.readFileSync({gz:?});
 
-// Run 1: Bootstrap with ?seed=0123456789abcdef + OPFS persistence
-const opfs1 = new mod.MockOpfsDirectory();
-const rt1 = new mod.DeterministicBootstrapRuntime(opfs1);
-await rt1.loadGzippedBundle(gz, true);
-const tel1 = await rt1.runDeepTimeBootstrap("?seed=0123456789abcdef", 64);
+function makeWorkerHarness() {{
+  const opfs = new mod.MockOpfsDirectory();
+  const responses = [];
+  let resolver = null;
+  const scope = {{
+    onmessage: null,
+    postMessage(msg) {{
+      responses.push(msg);
+      if (resolver) {{ const r = resolver; resolver = null; r(msg); }}
+    }}
+  }};
+  const mockFetch = async (url) => ({{
+    ok: url === "./bundle.wrela.gz",
+    status: url === "./bundle.wrela.gz" ? 200 : 404,
+    async arrayBuffer() {{ return gzBuf.buffer.slice(gzBuf.byteOffset, gzBuf.byteOffset + gzBuf.byteLength); }}
+  }});
+  mod.attachWorkerMessageHandler(scope, opfs, mockFetch);
+  const send = (data) => new Promise((resolve) => {{
+    resolver = resolve;
+    scope.onmessage({{ data }});
+  }});
+  return {{ send, opfs }};
+}}
 
-// Pause & Archive + Restore verification
-const arch = await rt1.pauseAndArchive();
-const opfsRestore = new mod.MockOpfsDirectory();
-const rtRestore = new mod.DeterministicBootstrapRuntime(opfsRestore);
-await rtRestore.loadGzippedBundle(gz, true);
-const telRestore = rtRestore.restoreArchive(arch);
+// Worker 1: exact browser index.html message sequence (fetch bundleUrl -> bootstrap -> pause_and_archive)
+const w1 = makeWorkerHarness();
+const tel1 = await w1.send({{ cmd: "bootstrap", seed: "?seed=0123456789abcdef", bundleUrl: "./bundle.wrela.gz", burstTicks: 64, safariSafeMode: true }});
+const pausedMsg = await w1.send({{ cmd: "pause_and_archive" }});
 
-// Run 2: Independent fresh regrow from the SAME 16-char URL seed
-const opfs2 = new mod.MockOpfsDirectory();
-const rt2 = new mod.DeterministicBootstrapRuntime(opfs2);
-await rt2.loadGzippedBundle(gz, true);
-const tel2 = await rt2.runDeepTimeBootstrap("?seed=0123456789abcdef", 64);
+// Export inflated 64 KB FlashSlab written to OPFS so Rust verifies its WFLS header & checksum!
+fs.writeFileSync({slab_out:?}, await w1.opfs.readFile("slab_0.wfls"));
 
-// Run 3: Different 16-char URL seed must yield distinct stateHash
-const opfs3 = new mod.MockOpfsDirectory();
-const rt3 = new mod.DeterministicBootstrapRuntime(opfs3);
-await rt3.loadGzippedBundle(gz, true);
-const tel3 = await rt3.runDeepTimeBootstrap("?seed=fedcba9876543210", 64);
+// Worker 2: independent fresh worker restoring the paused archive
+const wRestore = makeWorkerHarness();
+await wRestore.send({{ cmd: "load_bundle", bundleGzBytes: new Uint8Array(gzBuf), safariSafeMode: true }});
+const telRestore = await wRestore.send({{ cmd: "restore_archive", archive: pausedMsg.archive }});
+
+// Worker 3: independent regrow from the SAME 16-char URL seed
+const w2 = makeWorkerHarness();
+const tel2 = await w2.send({{ cmd: "bootstrap", seed: "?seed=0123456789abcdef", bundleUrl: "./bundle.wrela.gz", burstTicks: 64, safariSafeMode: true }});
+
+// Worker 4: distinct 16-char URL seed
+const w3 = makeWorkerHarness();
+const tel3 = await w3.send({{ cmd: "bootstrap", seed: "?seed=fedcba9876543210", bundleUrl: "./bundle.wrela.gz", burstTicks: 64, safariSafeMode: true }});
 
 console.log(JSON.stringify({{
   tel1, tel2, tel3, telRestore,
-  opfs_state_len: (await opfs1.readFile("wrela_state.bin")).length,
-  arch_paused: arch.paused,
-  arch_ticks: arch.tick_count
+  opfs_files: await w1.opfs.listFiles(),
+  arch_paused: pausedMsg.archive.paused,
+  arch_ticks: pausedMsg.archive.tick_count
 }}));
 "#,
         worker = worker_path.to_str().unwrap(),
         gz = gz_path.to_str().unwrap(),
+        slab_out = slab_out_path.to_str().unwrap(),
     );
     std::fs::write(&runner_mjs, script).unwrap();
 
@@ -300,6 +337,7 @@ console.log(JSON.stringify({{
         String::from_utf8_lossy(&node_out.stderr)
     );
     let res: serde_json::Value = serde_json::from_slice(&node_out.stdout).unwrap();
+    assert_eq!(res["tel1"]["ok"], true);
     let h1 = res["tel1"]["state_hash_hex"].as_str().unwrap();
     let h2 = res["tel2"]["state_hash_hex"].as_str().unwrap();
     let h3 = res["tel3"]["state_hash_hex"].as_str().unwrap();
@@ -309,12 +347,17 @@ console.log(JSON.stringify({{
     assert_eq!(h1, h2, "16-char URL seed regrow must be bit-identical!");
     assert_eq!(h1, h_rest, "Pause & Archive restore must preserve exact stateHash!");
     assert_ne!(h1, h3, "Distinct URL seeds must produce distinct stateHashes!");
-    assert_eq!(res["opfs_state_len"].as_u64().unwrap(), 1024);
+    assert_eq!(res["tel1"]["welfare_markers"].as_str().unwrap(), "none observed");
     assert_eq!(res["arch_paused"].as_bool().unwrap(), true);
     assert_eq!(res["arch_ticks"].as_u64().unwrap(), 64);
 
+    // Verify the 64 KB FlashSlab persisted by worker.js into OPFS passes Rust's FlashSlab checksum & header validation!
+    let slab_raw = std::fs::read(&slab_out_path).expect("read opfs slab_0.wfls");
+    let parsed_slab = FlashSlab::from_bytes(&slab_raw).expect("OPFS slab_0.wfls must be a valid 64KB FlashSlab");
+    assert_eq!(parsed_slab.byte_len(), 65_536);
+
     eprintln!(
-        "[phase21] EggBundle total_gz={} B (rt={} B, gm={} B, primer={} B) <= 2 MB, headless worker == Wasmtime bit-exact stateHash={h1}",
+        "[phase21] SeedBundle total_gz={} B (rt={} B, gm={} B, primer={} B) <= 2 MB, runnable worker onmessage == Wasmtime bit-exact stateHash={h1}, OPFS slab_0.wfls=65536 B verified",
         size_rep.total_bundle_gz_bytes,
         size_rep.runtime_and_sdf_gz_bytes,
         size_rep.genome_and_motifs_gz_bytes,
@@ -325,66 +368,92 @@ console.log(JSON.stringify({{
 }
 
 #[test]
-fn phase21_part_c_live_1000_tick_ivc_proof_of_lineage_and_tamper_rejection() {
+fn phase21_part_c_live_1000_tick_ivc_proof_of_lineage_and_reprove_rejection() {
     let oracle = OracleClient::discover(None).expect("wrela-oracle required");
-    let src = phase21_egg_bench_source();
+    let src = phase21_bundle_bench_source();
     let built = compile_via_oracle(&oracle, &src, &BuildOptions::default()).expect("compile");
     let host = WrelaHost::new_default().expect("WrelaHost");
     let module = host.compile(&built.wasm_bytes).expect("compile");
     let mut inst = module.instantiate().expect("instantiate");
 
-    let seed_hash = inst.state_hash();
+    // Initialize deterministic non-zero seedState (state[8]) & seedHash (state[12])
+    let seed_state: u32 = 0x1357_2468;
+    let seed_hash: u32 = 0x811C_9DC5;
+    inst.state_mut()[8..12].copy_from_slice(&seed_state.to_le_bytes());
+    inst.state_mut()[12..16].copy_from_slice(&seed_hash.to_le_bytes());
+
     let mut transitions = Vec::with_capacity(1000);
+    let mut prev_s = seed_state;
     let mut prev_h = seed_hash;
 
     for tick in 0..1000u32 {
         let mut inp = [0u8; INPUT_SIZE];
         fill_seed_input(&mut inp, 0xCAFE_BABE_0000_0021, tick);
+        let input_word = u32::from_le_bytes(inp[16..20].try_into().unwrap());
         inst.input_mut().copy_from_slice(&inp);
-        let res = inst.call_zero_args("phase21_egg_ivc_step", 50_000_000).unwrap();
-        let next_h = inst.state_hash();
-        let ret_u32 = match res.return_val {
-            Some(wrela_host::ReturnVal::I32(v)) => v as u32,
-            Some(wrela_host::ReturnVal::I64(v)) => v as u32,
-            _ => 0,
-        };
-        let mix_word = ret_u32 ^ u32::from_le_bytes(inp[16..20].try_into().unwrap());
+        let _ = inst.call_zero_args("phase21_bundle_ivc_step", 50_000_000).unwrap();
+        let next_s = u32::from_le_bytes(inst.state()[8..12].try_into().unwrap());
+        let next_h = u32::from_le_bytes(inst.state()[12..16].try_into().unwrap());
         transitions.push(TickTransition {
             tick,
-            prev_state_hash: prev_h,
-            next_state_hash: next_h,
-            mix_word,
+            prev_state: prev_s,
+            input_word,
+            next_state: next_s,
+            prev_hash: prev_h,
+            next_hash: next_h,
         });
+        prev_s = next_s;
         prev_h = next_h;
     }
 
-    let proof = prove_ivc_lineage(seed_hash, &transitions).expect("prove 1000-tick lineage");
+    let proof =
+        prove_ivc_lineage(seed_state, seed_hash, &transitions).expect("prove 1000-tick lineage");
     assert_eq!(proof.tick_count, 1000);
+    assert_eq!(proof.final_state, prev_s);
     assert_eq!(proof.final_hash, prev_h);
     assert_ne!(proof.final_hash, seed_hash);
     assert!(verify_ivc_proof(&proof, &transitions), "valid 1000-tick IVC proof must verify");
     assert!(verify_ivc_proof_succinct(&proof), "succinct HyperNova verifier must pass");
 
-    // Negative mutant 1: single-bit weight/transition tamper at tick 500
-    let mut tampered_trace = transitions.clone();
-    tampered_trace[500].mix_word ^= 1;
-    assert!(!verify_ivc_proof(&proof, &tampered_trace), "single-bit trace tamper MUST fail");
+    // Critical 1 anti-vacuity: attempting to RE-PROVE a fabricated transition MUST fail!
+    let mut fabricated = transitions.clone();
+    fabricated[500].next_hash ^= 1;
+    fabricated[501].prev_hash ^= 1;
+    assert!(
+        prove_ivc_lineage(seed_state, seed_hash, &fabricated).is_err(),
+        "re-proving fabricated next_hash MUST fail wrelaStepCcs!"
+    );
+    let mut fabricated_state = transitions.clone();
+    fabricated_state[500].next_state ^= 1;
+    fabricated_state[501].prev_state ^= 1;
+    assert!(
+        prove_ivc_lineage(seed_state, seed_hash, &fabricated_state).is_err(),
+        "re-proving fabricated next_state MUST fail wrelaStepCcs!"
+    );
 
-    // Negative mutant 2: single-bit final_hash tamper
-    let mut tampered_proof = proof.clone();
-    tampered_proof.final_hash ^= 1;
-    assert!(!verify_ivc_proof(&tampered_proof, &transitions));
-    assert!(!verify_ivc_proof_succinct(&tampered_proof));
+    // Critical 1 anti-vacuity: succinct verifier MUST reject tampered seed_hash / seed_state / final_hash / tick_count!
+    let mut bad_seed = proof.clone();
+    bad_seed.seed_hash ^= 1;
+    assert!(!verify_ivc_proof_succinct(&bad_seed));
+    assert!(!verify_ivc_proof(&bad_seed, &transitions));
 
-    // Negative mutant 3: skipped tick (tick 500 dropped)
+    let mut bad_final = proof.clone();
+    bad_final.final_hash ^= 1;
+    assert!(!verify_ivc_proof_succinct(&bad_final));
+    assert!(!verify_ivc_proof(&bad_final, &transitions));
+
+    let mut bad_ticks = proof.clone();
+    bad_ticks.tick_count = 999;
+    assert!(!verify_ivc_proof_succinct(&bad_ticks));
+
+    // Skipped tick MUST fail both verify and re-prove!
     let mut skipped = transitions.clone();
     skipped.remove(500);
-    assert!(!verify_ivc_proof(&proof, &skipped), "skipped tick MUST fail");
+    assert!(!verify_ivc_proof(&proof, &skipped));
+    assert!(prove_ivc_lineage(seed_state, seed_hash, &skipped).is_err());
 
     eprintln!(
-        "[phase21] 1,000-tick Cryptographic Proof-of-Lineage (IVC) PASSED: seed={seed_hash:016x} -> final={:016x} (sumcheck rounds={})",
-        proof.final_hash,
-        proof.sumcheck.rounds.len()
+        "[phase21] 1,000-tick exact wrelaStepCcs Proof-of-Lineage (IVC) PASSED: ({seed_state:08x},{seed_hash:08x}) -> ({prev_s:08x},{prev_h:08x}) (fabricated re-prove & succinct tamper rejected!)"
     );
 }
 
@@ -397,7 +466,7 @@ fn phase21_part_d_stage2_wrelac_bootstrap_1000_programs_ge_1_5x_speedup() {
     let gen0 = compile_via_oracle(&oracle, &src, &BuildOptions::default())
         .expect("wrelac_gen0.wasm compileDev failed");
 
-    // 2. Run `wrela tune --strict-prod` on wrelac.Wrela -> certify trace with Lean's 3-axiom kernel -> `wrelac_gen1.wasm`
+    // 2. Run `wrela tune --strict-prod` on wrelac.Wrela -> Lean-certified `wrelac_gen1.wasm`
     let wrela_bin = env!("CARGO_BIN_EXE_wrela");
     let gen1_path = std::env::temp_dir().join(format!("wrelac_gen1_{}.wasm", std::process::id()));
     let tune_out = Command::new(wrela_bin)
@@ -425,19 +494,30 @@ fn phase21_part_d_stage2_wrelac_bootstrap_1000_programs_ge_1_5x_speedup() {
     let mut inst0 = m0.instantiate().expect("inst gen0");
     let mut inst1 = m1.instantiate().expect("inst gen1");
 
-    // 3. Verify bit-exact fixed-point output across 1,000 diverse RVSDG test programs + >= 1.5x fuel reduction!
+    // 3. Verify bit-exact fixed-point output AND semantic preservation (`mismatch_count == 0`,
+    //    `rewrite_count > 0`) across 1,000 diverse RVSDG test programs + >= 1.5x fuel reduction!
     let mut total_fuel_gen0: u64 = 0;
     let mut total_fuel_gen1: u64 = 0;
+    let mut total_rewrites: u64 = 0;
     let mut distinct_hashes: HashSet<u64> = HashSet::with_capacity(1000);
 
     for prog_id in 0..1000u64 {
         let mut inp = [0u8; INPUT_SIZE];
-        fill_seed_input(&mut inp, prog_id.wrapping_mul(0x517C_C1B7_2722_0A95).wrapping_add(7), (prog_id & 0xFF) as u32);
-        // Ensure valid opcodes 0..7 and active rewrite flags so matchers genuinely fire
+        fill_seed_input(
+            &mut inp,
+            prog_id.wrapping_mul(0x517C_C1B7_2722_0A95).wrapping_add(7),
+            (prog_id & 0xFF) as u32,
+        );
         for node in 0..32usize {
             let off = node * 16;
             let op = ((prog_id as u32).wrapping_add(node as u32) % 7) as i32;
             inp[off..off + 4].copy_from_slice(&op.to_le_bytes());
+            // Mix non-overflowing positive lhs values (to exercise range-guarded Mul->Shl)
+            // with full-range 32-bit random values (to stress saturation safety!).
+            if (node & 1) == 0 {
+                let small_lhs = (((prog_id as u32).wrapping_mul(37).wrapping_add(node as u32 * 13)) & 0xFFFF) as i32;
+                inp[off + 4..off + 8].copy_from_slice(&small_lhs.to_le_bytes());
+            }
             let rhs_choices = [0i32, 1, 2, 4, 8, (prog_id as i32) & 31];
             let rhs = rhs_choices[(node + (prog_id as usize)) % rhs_choices.len()];
             inp[off + 8..off + 12].copy_from_slice(&rhs.to_le_bytes());
@@ -473,11 +553,22 @@ fn phase21_part_d_stage2_wrelac_bootstrap_1000_programs_ge_1_5x_speedup() {
             inst1.output(),
             "wrelac_gen1 vs gen0 output bytes mismatch on test program {prog_id}"
         );
+        let rewrite_count = i32::from_le_bytes(inst1.output()[516..520].try_into().unwrap());
+        let mismatch_count = i32::from_le_bytes(inst1.output()[520..524].try_into().unwrap());
+        assert_eq!(
+            mismatch_count, 0,
+            "Major 3 check: wrelac.Wrela rewrites MUST preserve canonical semantics on program {prog_id}"
+        );
+        total_rewrites += rewrite_count as u64;
         distinct_hashes.insert(inst1.state_hash());
         total_fuel_gen0 += r0.fuel_used;
         total_fuel_gen1 += r1.fuel_used;
     }
 
+    assert!(
+        total_rewrites > 5_000,
+        "expected > 5,000 certified RVSDG rewrites fired across 1,000 programs, got {total_rewrites}"
+    );
     assert!(
         distinct_hashes.len() > 900,
         "expected > 900 distinct outputs across 1,000 test programs, got {}",
@@ -485,10 +576,11 @@ fn phase21_part_d_stage2_wrelac_bootstrap_1000_programs_ge_1_5x_speedup() {
     );
     let speedup = (total_fuel_gen0 as f64) / (total_fuel_gen1.max(1) as f64);
     eprintln!(
-        "[phase21] Stage-2 wrelac.Wrela bootstrap: gen0_fuel={} gen1_fuel={} speedup={:.2}x (1,000/1,000 byte-identical, {} distinct hashes)",
+        "[phase21] Stage-2 wrelac.Wrela bootstrap: gen0_fuel={} gen1_fuel={} speedup={:.2}x (1,000/1,000 byte-identical, {} rewrites, 0 semantic mismatches, {} distinct hashes)",
         total_fuel_gen0,
         total_fuel_gen1,
         speedup,
+        total_rewrites,
         distinct_hashes.len()
     );
     assert!(

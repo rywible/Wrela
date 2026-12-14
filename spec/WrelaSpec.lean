@@ -40,7 +40,7 @@ import WrelaSpec.SheafMera
 import WrelaSpec.LandauerGodel
 import WrelaSpec.WgslAudit
 import WrelaSpec.CompileWgsl
-import WrelaSpec.FlashEgg
-import WrelaSpec.ProofOfLife
+import WrelaSpec.FlashBundle
+import WrelaSpec.LineageIvc
 import WrelaSpec.AntiVacuity
 import WrelaSpec.Cli

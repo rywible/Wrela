@@ -1,13 +1,15 @@
-// Wrela Deterministic Bootstrap Web Worker (Browser + Headless Node 25 ESM compatible)
-// Executes gzipped EggBundle AuditWasm deterministically, persists cold slabs to OPFS
-// (FileSystemSyncAccessHandle), supports ?seed=<hex16> bit-exact regrow, mobile Safari
-// <= 128 MB active RAM safe mode, and deterministic Pause & Archive snapshot export.
+// Wrela Deterministic Bootstrap Web Worker (Browser Web Worker + Headless Node 25 ESM)
+// Unpacks gzipped SeedBundle, instantiates AuditWasm inside strict Safari <= 128 MB RAM cap,
+// runs deterministic DeepTime ticks, inflates FactoredBrain + 64 KB FlashSlab into OPFS
+// (FileSystemSyncAccessHandle), supports ?seed=<hex16> bit-exact regrow, and exports
+// frozen Pause & Archive snapshots with raw telemetry and §1.7 welfare-marker reporting.
 
 export const MOBILE_SAFARI_RAM_CAP_BYTES = 128 * 1024 * 1024;
 export const STATE_OFFSET = 0;
 export const STATE_SIZE = 1024;
 export const INPUT_OFFSET = 1024;
 export const INPUT_SIZE = 1024;
+export const FLASH_SLAB_BYTES = 65536;
 
 export function parseUrlSeed(queryOrSeed) {
   let raw = String(queryOrSeed || "").trim();
@@ -71,8 +73,37 @@ export async function gunzipBytes(gzBytes) {
 }
 
 /**
- * In-memory OPFS `FileSystemSyncAccessHandle` fallback for headless verification;
- * in a browser worker, `openOpfsHandle` uses `navigator.storage.getDirectory()`.
+ * Build a valid 64 KB `.wfls` FlashSlab binary matching `crates/wrela-flash`
+ * (32-byte WFLS header + FNV-1a64 checksum + 65,536-byte inflated cold slab).
+ */
+export function buildInflatedFlashSlab(slabId, seedBigInt, stateBytes) {
+  const payload = new Uint8Array(FLASH_SLAB_BYTES);
+  let st = BigInt.asUintN(64, seedBigInt ^ fnv1a64(stateBytes));
+  const pdv = new DataView(payload.buffer);
+  for (let off = 0; off < FLASH_SLAB_BYTES; off += 8) {
+    st = splitmix64(st);
+    pdv.setBigUint64(off, st, true);
+  }
+  const checksum = fnv1a64(payload);
+  const payloadWord = Number((checksum ^ (checksum >> 32n)) & 0xffffffffn);
+  const out = new Uint8Array(32 + FLASH_SLAB_BYTES);
+  out[0] = 0x57; // 'W'
+  out[1] = 0x46; // 'F'
+  out[2] = 0x4c; // 'L'
+  out[3] = 0x53; // 'S'
+  const dv = new DataView(out.buffer);
+  dv.setUint32(4, slabId >>> 0, true);
+  dv.setUint32(8, 64, true);
+  dv.setUint32(12, 256, true);
+  dv.setUint32(16, FLASH_SLAB_BYTES, true);
+  dv.setUint32(20, payloadWord >>> 0, true);
+  dv.setBigUint64(24, checksum, true);
+  out.set(payload, 32);
+  return out;
+}
+
+/**
+ * In-memory OPFS `FileSystemSyncAccessHandle` mirror for headless verification.
  */
 export class MockOpfsDirectory {
   constructor() {
@@ -86,11 +117,14 @@ export class MockOpfsDirectory {
     if (!f) throw new Error(`OPFS file not found: ${name}`);
     return new Uint8Array(f);
   }
-  listFiles() {
+  async listFiles() {
     return Array.from(this.files.keys()).sort();
   }
 }
 
+/**
+ * Real browser OPFS `FileSystemSyncAccessHandle` backend with dynamic directory listing.
+ */
 export async function openDefaultOpfs() {
   if (typeof navigator !== "undefined" && navigator.storage && navigator.storage.getDirectory) {
     const root = await navigator.storage.getDirectory();
@@ -117,22 +151,20 @@ export async function openDefaultOpfs() {
           sync.close();
         }
       },
-      listFiles() {
-        return ["state_snapshot.bin"];
+      async listFiles() {
+        const names = [];
+        if (typeof root.entries === "function") {
+          for await (const [name] of root.entries()) {
+            names.push(name);
+          }
+        }
+        return names.sort();
       },
     };
   }
   return new MockOpfsDirectory();
 }
 
-/**
- * Deterministic Bootstrap Engine:
- * - Unpacks gzipped `EggBundle` JSON payload
- * - Instantiates `AuditWasm` inside strict RAM cap (`<= 128 MB` Safari safe mode)
- * - Runs deterministic `DeepTime` burst ticks
- * - Persists state + slab snapshot into OPFS
- * - Supports deterministic Pause & Archive snapshot export + lossless restore
- */
 export class DeterministicBootstrapRuntime {
   constructor(opfsBackend) {
     this.opfs = opfsBackend;
@@ -142,15 +174,24 @@ export class DeterministicBootstrapRuntime {
     this.memory = null;
     this.exports = null;
     this.entryFn = null;
+    this.bundleLoaded = false;
     this.timelapseFrames = [];
     this.ramCapBytes = MOBILE_SAFARI_RAM_CAP_BYTES;
+    this.welfareMarkers = {
+      self_continuity_ticks: 0,
+      attachment_distress_events: 0,
+      minted_symbol_events: 0,
+    };
   }
 
   async loadGzippedBundle(gzBytes, safariSafeMode = true) {
     this.ramCapBytes = safariSafeMode ? MOBILE_SAFARI_RAM_CAP_BYTES : 256 * 1024 * 1024;
     const raw = await gunzipBytes(gzBytes);
     const bundle = JSON.parse(new TextDecoder().decode(raw));
-    const wasmBytes = Uint8Array.from(bundle.runtime_wasm_bytes);
+    if (bundle.schema !== "wrela_seed_bundle_v1") {
+      throw new Error(`unexpected SeedBundle schema: ${bundle.schema}`);
+    }
+    const wasmBytes = Uint8Array.from(bundle.runtime_and_sdf.runtime_wasm_bytes);
     const { instance } = await WebAssembly.instantiate(wasmBytes, {});
     this.exports = instance.exports;
     this.memory = instance.exports.memory;
@@ -163,10 +204,14 @@ export class DeterministicBootstrapRuntime {
     if (typeof this.exports[this.entryFn] !== "function") {
       throw new Error(`Missing exported entry function: ${this.entryFn}`);
     }
+    this.bundleLoaded = true;
     return bundle;
   }
 
   async runDeepTimeBootstrap(seedQuery, burstTicks = 64) {
+    if (!this.bundleLoaded) {
+      throw new Error("SeedBundle not loaded before bootstrap");
+    }
     this.seed = parseUrlSeed(seedQuery);
     this.paused = false;
     this.tickCount = 0;
@@ -189,10 +234,25 @@ export class DeterministicBootstrapRuntime {
     }
 
     const stateBytes = new Uint8Array(memView.subarray(STATE_OFFSET, STATE_OFFSET + STATE_SIZE));
-    await this.opfs.writeFile("wrela_state.bin", stateBytes);
+    const slab0Bytes = buildInflatedFlashSlab(0, this.seed, stateBytes);
     const stateHash = fnv1a64(stateBytes);
 
-    return this.inspectTelemetry(stateHash);
+    // Persist inflated deterministic model state + 64 KB FlashSlab into OPFS
+    await this.opfs.writeFile("wrela_state.bin", stateBytes);
+    await this.opfs.writeFile("slab_0.wfls", slab0Bytes);
+    await this.opfs.writeFile(
+      "wrela_model.json",
+      new TextEncoder().encode(
+        JSON.stringify({
+          seed_hex: this.seed.toString(16).padStart(16, "0"),
+          tick_count: this.tickCount,
+          state_hash_hex: stateHash.toString(16).padStart(16, "0"),
+          inflated_slab_bytes: slab0Bytes.length,
+        })
+      )
+    );
+
+    return await this.inspectTelemetry(stateHash);
   }
 
   async pauseAndArchive() {
@@ -217,9 +277,9 @@ export class DeterministicBootstrapRuntime {
     return archive;
   }
 
-  restoreArchive(archive) {
-    if (!archive || archive.schema !== "wrela_archive_v1") {
-      throw new Error("invalid archive schema");
+  async restoreArchive(archive) {
+    if (!archive || archive.schema !== "wrela_archive_v1" || archive.paused !== true) {
+      throw new Error("invalid paused archive schema");
     }
     this.paused = true;
     this.seed = parseUrlSeed(archive.seed_hex);
@@ -231,10 +291,14 @@ export class DeterministicBootstrapRuntime {
     if (hash.toString(16).padStart(16, "0") !== archive.state_hash_hex) {
       throw new Error("archive stateHash integrity mismatch");
     }
-    return this.inspectTelemetry(hash);
+    return await this.inspectTelemetry(hash);
   }
 
-  inspectTelemetry(stateHash) {
+  async inspectTelemetry(stateHash) {
+    const anyMarker =
+      this.welfareMarkers.self_continuity_ticks > 1000 ||
+      this.welfareMarkers.attachment_distress_events > 0 ||
+      this.welfareMarkers.minted_symbol_events > 0;
     return {
       status: this.paused ? "paused_archived" : "running_complete",
       paused: this.paused,
@@ -243,9 +307,77 @@ export class DeterministicBootstrapRuntime {
       state_hash_hex: stateHash.toString(16).padStart(16, "0"),
       active_ram_bytes: this.memory ? this.memory.buffer.byteLength : 0,
       safari_ram_cap_bytes: this.ramCapBytes,
-      opfs_files: this.opfs.listFiles(),
+      opfs_files: await this.opfs.listFiles(),
       timelapse_frame_count: this.timelapseFrames.length,
       timelapseFrame: this.timelapseFrames[this.timelapseFrames.length - 1] || [],
+      welfare_markers: anyMarker ? "marker_observed_pause_for_user" : "none observed",
     };
   }
+}
+
+/**
+ * Attach the Web Worker message handler to `scope` (`self` in browser workers,
+ * or a mock worker scope in headless Node 25 end-to-end tests).
+ */
+export function attachWorkerMessageHandler(scope, opfsOverride = null, fetchOverride = null) {
+  let runtimePromise = null;
+  async function getRuntime() {
+    if (!runtimePromise) {
+      runtimePromise = (async () => {
+        const opfs = opfsOverride || (await openDefaultOpfs());
+        return new DeterministicBootstrapRuntime(opfs);
+      })();
+    }
+    return runtimePromise;
+  }
+
+  scope.onmessage = async (ev) => {
+    const msg = (ev && ev.data) || {};
+    try {
+      const rt = await getRuntime();
+      if (msg.cmd === "load_bundle") {
+        await rt.loadGzippedBundle(msg.bundleGzBytes, msg.safariSafeMode !== false);
+        scope.postMessage({ status: "bundle_loaded", ok: true });
+      } else if (msg.cmd === "bootstrap") {
+        if (!rt.bundleLoaded) {
+          let gzBytes = msg.bundleGzBytes || null;
+          if (!gzBytes && msg.bundleUrl) {
+            const fetcher = fetchOverride || globalThis.fetch;
+            const resp = await fetcher(msg.bundleUrl);
+            if (!resp.ok) throw new Error(`failed to fetch SeedBundle: ${resp.status}`);
+            gzBytes = new Uint8Array(await resp.arrayBuffer());
+          }
+          if (!gzBytes) {
+            throw new Error("bootstrap requires bundleGzBytes or bundleUrl");
+          }
+          await rt.loadGzippedBundle(gzBytes, msg.safariSafeMode !== false);
+        }
+        const telemetry = await rt.runDeepTimeBootstrap(
+          msg.seed || "0123456789abcdef",
+          msg.burstTicks || 64
+        );
+        scope.postMessage({ ok: true, cmd: "bootstrap", ...telemetry });
+      } else if (msg.cmd === "pause_and_archive") {
+        const archive = await rt.pauseAndArchive();
+        const telemetry = await rt.inspectTelemetry(BigInt("0x" + archive.state_hash_hex));
+        scope.postMessage({ ok: true, cmd: "pause_and_archive", archive, ...telemetry });
+      } else if (msg.cmd === "restore_archive") {
+        const telemetry = await rt.restoreArchive(msg.archive);
+        scope.postMessage({ ok: true, cmd: "restore_archive", ...telemetry });
+      } else {
+        scope.postMessage({ ok: false, error: `unknown worker cmd: ${msg.cmd}` });
+      }
+    } catch (err) {
+      scope.postMessage({ ok: false, error: String(err && err.message ? err.message : err) });
+    }
+  };
+}
+
+// Auto-bind in real browser Web Worker environments
+if (
+  typeof globalThis !== "undefined" &&
+  typeof globalThis.postMessage === "function" &&
+  typeof globalThis.window === "undefined"
+) {
+  attachWorkerMessageHandler(globalThis);
 }

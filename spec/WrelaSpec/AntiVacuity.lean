@@ -44,8 +44,8 @@ import WrelaSpec.LeechClifford
 import WrelaSpec.SheafMera
 import WrelaSpec.LandauerGodel
 import WrelaSpec.CompileWgsl
-import WrelaSpec.FlashEgg
-import WrelaSpec.ProofOfLife
+import WrelaSpec.FlashBundle
+import WrelaSpec.LineageIvc
 
 namespace WrelaSpec
 
@@ -4055,7 +4055,7 @@ theorem phase20_anti_vacuity_witnesses :
   exact ⟨hcomp, u64PairMul_exact _ _, by decide, by decide, hord.1, hord.2,
     by decide, by decide, by decide, by decide, by decide, by decide, by decide, by decide, by decide, by decide⟩
 
-/-! ## Phase 21 Anti-Vacuity Witnesses (`FlashEgg` & `ProofOfLife` IVC Lineage) -/
+/-! ## Phase 21 Anti-Vacuity Witnesses (`FlashBundle` & `LineageIvc`) -/
 
 private def phase21Brain0 : FactoredBrain :=
   { proceduralGen := 0x0123456789ABCDEF#64
@@ -4134,8 +4134,11 @@ theorem phase21_anti_vacuity_witnesses :
       factoredBrainHash (denseRunEvents phase21Brain0 phase21Events) ∧
     (flashDelayRun (fun _ => 1) phase21FlashState0 phase21FlashReqs).accumHash =
       (flashDelayRun (fun _ => 999) phase21FlashState0 phase21FlashReqs).accumHash ∧
-    holoFlashBypassDefect.run ⟨7, 0#32, 0x13572468#32, 0x13572468#32⟩ = 0x13572468#32 ∧
-    holoFlashBypassDefect.run ⟨7, 1#32, 0x00000000#32, 0x13572468#32⟩ = 0x13572468#32 ∧
+    holoFlashBypassDefect.run (mkVerifiedHoloDefectEntry 7 0x13572468#32 0x13572468#32) = 0x13572468#32 ∧
+    holoFlashBypassDefect.run (mkVerifiedHoloDefectEntry 7 0x00000000#32 0x13572468#32) = 0x13572468#32 ∧
+    (mkVerifiedHoloDefectEntry 7 0x00000000#32 0x13572468#32).defectMask ≠ 0#32 ∧
+    (flashDelayRun (fun _ => 1) { phase21FlashState0 with contractK := 0 } [some phase21SlabA]).accumHash ≠
+      phase21FlashState0.accumHash ∧
     flashSlabSizeValid phase21SlabA = true ∧
     flashSlabSizeValid phase21OversizedSlab = false ∧
     ccsSatisfied wrelaStepCcs phase21Step0W = true ∧
@@ -4150,6 +4153,6 @@ theorem phase21_anti_vacuity_witnesses :
   have hdelay := (flash_delay_contract_deterministic (fun _ => 1) (fun _ => 999)
     phase21FlashState0 phase21FlashReqs).1
   exact ⟨hlazy, hdelay, by decide, by decide, by decide, by decide,
-    by decide, by decide, by decide, by decide, by decide⟩
+    by decide, by decide, by decide, by decide, by decide, by decide, by decide⟩
 
 end WrelaSpec

@@ -18,21 +18,26 @@
   <h1>Wrela Deterministic Bootstrap</h1>
   <p class="notice">
     Deterministic mathematical simulation running inside a closed WebAssembly/WebGPU sandbox with local OPFS storage.
-    All telemetry is raw deterministic state; cryptographic lineage receipts verify <code>stateHash(T) = step^T(seed)</code>.
+    All telemetry displays raw deterministic state; cryptographic lineage receipts verify <code>stateHash(T) = step^T(seed)</code>.
   </p>
 
   <div class="panel">
     <label for="seed-input">16-Char Hex Seed (<code>?seed=&lt;hex16&gt;</code>):</label>
     <input id="seed-input" type="text" value="0123456789abcdef" maxlength="16" />
-    <button id="btn-bootstrap">Run Deterministic Bootstrap</button>
-    <button id="btn-pause-archive" class="secondary">Pause &amp; Archive Snapshot</button>
-    <button id="btn-toggle-inspector" class="secondary">Toggle Raw State/Hash Inspector</button>
+    <label for="bundle-file" style="margin-left:12px;">Optional local <code>.wrela.gz</code>:</label>
+    <input id="bundle-file" type="file" accept=".gz" />
+    <div style="margin-top:10px;">
+      <button id="btn-bootstrap">Run Deterministic Bootstrap</button>
+      <button id="btn-pause-archive" class="secondary">Pause &amp; Archive Snapshot</button>
+      <button id="btn-restore-archive" class="secondary">Restore Last Archive</button>
+      <button id="btn-toggle-inspector" class="secondary">Toggle Raw State/Hash Inspector</button>
+    </div>
     <canvas id="timelapse-canvas" width="256" height="144"></canvas>
   </div>
 
   <div id="raw-inspector" class="panel" style="display:block;">
     <h2>Raw State / Hash / Telemetry Inspector</h2>
-    <pre id="telemetry-json">{ "status": "idle", "paused": false }</pre>
+    <pre id="telemetry-json">{ "status": "idle", "paused": false, "welfare_markers": "none observed" }</pre>
   </div>
 
   <script type="module">
@@ -42,18 +47,32 @@
 
     const inspector = document.getElementById("raw-inspector");
     const telemetryPre = document.getElementById("telemetry-json");
+    let lastArchive = null;
+    let selectedBundleBytes = null;
+
+    document.getElementById("bundle-file").addEventListener("change", async (ev) => {
+      const file = ev.target.files && ev.target.files[0];
+      if (file) {
+        selectedBundleBytes = new Uint8Array(await file.arrayBuffer());
+      }
+    });
+
     document.getElementById("btn-toggle-inspector").addEventListener("click", () => {
       inspector.style.display = inspector.style.display === "none" ? "block" : "none";
     });
 
     const worker = new Worker("./worker.js", { type: "module" });
     worker.onmessage = (ev) => {
-      telemetryPre.textContent = JSON.stringify(ev.data, null, 2);
-      if (ev.data && ev.data.timelapseFrame && ev.data.timelapseFrame.length) {
+      const msg = ev.data || {};
+      if (msg.archive) {
+        lastArchive = msg.archive;
+      }
+      telemetryPre.textContent = JSON.stringify(msg, null, 2);
+      if (msg.timelapseFrame && msg.timelapseFrame.length) {
         const canvas = document.getElementById("timelapse-canvas");
         const ctx = canvas.getContext("2d");
         const img = ctx.createImageData(canvas.width, canvas.height);
-        const frame = ev.data.timelapseFrame;
+        const frame = msg.timelapseFrame;
         for (let i = 0; i < img.data.length; i += 4) {
           const v = frame[(i >> 2) % frame.length] & 255;
           img.data[i] = v;
@@ -70,11 +89,24 @@
       const url = new URL(window.location.href);
       url.searchParams.set("seed", seed);
       window.history.replaceState({}, "", url.toString());
-      worker.postMessage({ cmd: "bootstrap", seed, safariSafeMode: true });
+      worker.postMessage({
+        cmd: "bootstrap",
+        seed,
+        bundleUrl: "./bundle.wrela.gz",
+        bundleGzBytes: selectedBundleBytes,
+        burstTicks: 256,
+        safariSafeMode: true,
+      });
     });
 
     document.getElementById("btn-pause-archive").addEventListener("click", () => {
       worker.postMessage({ cmd: "pause_and_archive" });
+    });
+
+    document.getElementById("btn-restore-archive").addEventListener("click", () => {
+      if (lastArchive) {
+        worker.postMessage({ cmd: "restore_archive", archive: lastArchive });
+      }
     });
   </script>
 </body>

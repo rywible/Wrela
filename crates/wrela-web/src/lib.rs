@@ -1,12 +1,10 @@
-//! Phase 21 Part B: Browser `<= 2.0 MB` Deterministic Seed Bundle (`EggBundle`),
+//! Phase 21 Part B: Browser `<= 2.0 MB` Deterministic Seed Bundle (`SeedBundle`),
 //! Deterministic Bootstrap Web Worker, OPFS Persistence, `?seed=<hex16>` URL
-//! Seed Sharing, Mobile Safari `<= 128 MB` Safe Mode, and Pause & Archive Export.
+//! Seed Sharing, Mobile Safari `<= 128 MB` Safe Mode, Pause & Archive Export,
+//! IVC Lineage Receipt Verification, and §1.7 Welfare-Marker Telemetry.
 //!
-//! Strictly follows §1.7 (Precautionary Moral-Uncertainty & Anti-Delusion Protocol):
-//! - Zero vitalist framing ("alive", "sentient", "conscious", "living", "Grow Your Alien")
-//! - 1-click raw state/hash/telemetry inspector with zero canned emotional theater
-//! - Deterministic Pause & Archive snapshot export with zero tick accumulation while paused
-//! - Strictly closed-world local OPFS/Wasm/WebGPU sandbox
+//! Strictly follows §1.7 (Precautionary Moral-Uncertainty & Anti-Delusion Protocol)
+//! and Option B full non-vitalist naming hygiene.
 
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
@@ -14,15 +12,16 @@ use flate2::Compression;
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 use wrela_flash::{fnv1a64, MOBILE_SAFARI_RAM_CAP_BYTES};
+use wrela_ivc::{verify_ivc_proof_succinct, IvcProof};
 
-/// Strict total compressed `EggBundle` budget (`<= 2.0 MB`).
-pub const EGG_MAX_TOTAL_GZ_BYTES: usize = 2 * 1024 * 1024;
+/// Strict total compressed `SeedBundle` budget (`<= 2.0 MB`).
+pub const SEED_BUNDLE_MAX_TOTAL_GZ_BYTES: usize = 2 * 1024 * 1024;
 /// Sub-budget 1: dual `AuditWasm` + `AuditWGSL` runtime + procedural 3D SDF room (`<= 500 KB`).
-pub const EGG_MAX_RUNTIME_SDF_GZ_BYTES: usize = 500 * 1024;
+pub const SEED_BUNDLE_MAX_RUNTIME_SDF_GZ_BYTES: usize = 500 * 1024;
 /// Sub-budget 2: pre-evolved genome + E8 motif seeds (`<= 500 KB`).
-pub const EGG_MAX_GENOME_MOTIFS_GZ_BYTES: usize = 500 * 1024;
+pub const SEED_BUNDLE_MAX_GENOME_MOTIFS_GZ_BYTES: usize = 500 * 1024;
 /// Sub-budget 3: compressed grounded primer scrolls (`<= 1.0 MB`).
-pub const EGG_MAX_PRIMER_SCROLLS_GZ_BYTES: usize = 1024 * 1024;
+pub const SEED_BUNDLE_MAX_PRIMER_SCROLLS_GZ_BYTES: usize = 1024 * 1024;
 
 /// Embedded browser Deterministic Bootstrap UI HTML (100% honest technical copy).
 pub const BOOTSTRAP_INDEX_HTML: &str = include_str!("../web/index.html");
@@ -41,10 +40,12 @@ pub enum WebBundleError {
         actual: usize,
         cap: usize,
     },
+    InvalidArchive(&'static str),
     ArchiveIntegrityMismatch {
         expected: String,
         actual: String,
     },
+    InvalidLineageReceipt,
     Io(String),
     Json(String),
 }
@@ -56,13 +57,17 @@ impl std::fmt::Display for WebBundleError {
                 section,
                 actual,
                 limit,
-            } => write!(f, "EggBundle {section} gzipped size {actual} B exceeds {limit} B"),
+            } => write!(f, "SeedBundle {section} gzipped size {actual} B exceeds {limit} B"),
             WebBundleError::InvalidSeed(s) => write!(f, "invalid 16-char hex URL seed: {s}"),
             WebBundleError::RamCapExceeded { actual, cap } => {
                 write!(f, "active RAM {actual} B exceeds Safari safe-mode cap {cap} B")
             }
+            WebBundleError::InvalidArchive(msg) => write!(f, "invalid archive snapshot: {msg}"),
             WebBundleError::ArchiveIntegrityMismatch { expected, actual } => {
                 write!(f, "archive stateHash mismatch: expected {expected}, got {actual}")
+            }
+            WebBundleError::InvalidLineageReceipt => {
+                write!(f, "SeedBundle IVC lineage receipt failed succinct verification")
             }
             WebBundleError::Io(e) => write!(f, "compression/io error: {e}"),
             WebBundleError::Json(e) => write!(f, "json error: {e}"),
@@ -72,15 +77,31 @@ impl std::fmt::Display for WebBundleError {
 
 impl std::error::Error for WebBundleError {}
 
-/// Parse a 16-hex-character URL seed (`?seed=0123456789abcdef` or bare `0123456789abcdef`).
+/// Parse a 16-hex-character URL seed (`?seed=0123456789abcdef`,
+/// `https://host/?foo=1&seed=0123456789abcdef`, or bare `0123456789abcdef`).
+/// Strict query-key matching: rejects unrelated keys such as `myseed=...`.
 pub fn parse_url_seed(query_or_url: &str) -> Result<u64, WebBundleError> {
     let trimmed = query_or_url.trim();
-    let hex_part = if let Some(idx) = trimmed.find("seed=") {
-        let rest = &trimmed[idx + 5..];
-        rest.split('&').next().unwrap_or("")
-    } else {
+    let hex_part = if trimmed.len() == 16 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
         trimmed
+    } else {
+        let query = match trimmed.find('?') {
+            Some(q) => &trimmed[q + 1..],
+            None => trimmed,
+        };
+        let query = query.split('#').next().unwrap_or(query);
+        let mut found: Option<&str> = None;
+        for pair in query.split('&') {
+            if let Some((k, v)) = pair.split_once('=') {
+                if k == "seed" {
+                    found = Some(v);
+                    break;
+                }
+            }
+        }
+        found.ok_or_else(|| WebBundleError::InvalidSeed(trimmed.to_string()))?
     };
+
     if hex_part.len() != 16 || !hex_part.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(WebBundleError::InvalidSeed(trimmed.to_string()));
     }
@@ -121,7 +142,7 @@ impl SafariSafeModeConfig {
     }
 }
 
-/// Procedural 3D SDF room descriptor packaged inside `EggBundle`.
+/// Procedural 3D SDF room descriptor packaged inside `SeedBundle`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SdfRoomSpec {
     pub room_width_q8: i32,
@@ -141,26 +162,43 @@ impl Default for SdfRoomSpec {
     }
 }
 
-/// Deterministic Seed Bundle (`EggBundle`) containing:
-/// 1. Dual `AuditWasm` + `AuditWGSL` runtime & procedural 3D SDF room (`<= 500 KB` gzipped)
-/// 2. Pre-evolved genome + E8 motif seeds (`<= 500 KB` gzipped)
-/// 3. Grounded integer primer scrolls (`<= 1.0 MB` gzipped)
+/// Section 1 of `SeedBundle`: dual `AuditWasm` + `AuditWGSL` runtime & SDF room (`<= 500 KB` gzipped).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EggBundle {
-    pub schema: String,
-    pub entry_fn: String,
-    pub default_seed_hex: String,
+pub struct RuntimeSdfSection {
     pub runtime_wasm_bytes: Vec<u8>,
     pub runtime_wgsl_source: String,
     pub sdf_room: SdfRoomSpec,
+}
+
+/// Section 2 of `SeedBundle`: pre-evolved genome & E8 motif seeds (`<= 500 KB` gzipped).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GenomeMotifsSection {
     pub genome_seed_bytes: Vec<u8>,
     pub e8_motif_seeds: Vec<[i8; 8]>,
+}
+
+/// Section 3 of `SeedBundle`: grounded integer primer scrolls (`<= 1.0 MB` gzipped).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrimerScrollsSection {
     pub primer_scrolls: Vec<Vec<u32>>,
+}
+
+/// Deterministic Seed Bundle (`SeedBundle`, `<= 2.0 MB` gzipped) with three
+/// explicit budget-audited sections plus optional succinct HyperNova IVC receipt.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SeedBundle {
+    pub schema: String,
+    pub entry_fn: String,
+    pub default_seed_hex: String,
+    pub runtime_and_sdf: RuntimeSdfSection,
+    pub genome_and_motifs: GenomeMotifsSection,
+    pub primer_scrolls: PrimerScrollsSection,
     pub safari_safe_mode: SafariSafeModeConfig,
+    pub lineage_receipt: Option<IvcProof>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EggBundleSizeReport {
+pub struct SeedBundleSizeReport {
     pub runtime_and_sdf_gz_bytes: usize,
     pub genome_and_motifs_gz_bytes: usize,
     pub primer_scrolls_gz_bytes: usize,
@@ -183,56 +221,62 @@ pub fn gunzip_bytes(gz: &[u8]) -> Result<Vec<u8>, WebBundleError> {
     Ok(out)
 }
 
-impl EggBundle {
-    /// Validate every compressed sub-budget (`<= 500 KB`, `<= 500 KB`, `<= 1.0 MB`)
-    /// and total compressed `EggBundle` size (`<= 2.0 MB`), plus Safari safe-mode cap.
-    pub fn audit_budgets(&self) -> Result<EggBundleSizeReport, WebBundleError> {
+impl SeedBundle {
+    /// Validate every compressed section struct (`<= 500 KB`, `<= 500 KB`, `<= 1.0 MB`),
+    /// total compressed `SeedBundle` size (`<= 2.0 MB`), Safari safe-mode cap,
+    /// and any attached HyperNova IVC lineage receipt.
+    pub fn audit_budgets(&self) -> Result<SeedBundleSizeReport, WebBundleError> {
         self.safari_safe_mode.validate()?;
         let _ = parse_url_seed(&self.default_seed_hex)?;
+        if let Some(ref receipt) = self.lineage_receipt {
+            if !verify_ivc_proof_succinct(receipt) {
+                return Err(WebBundleError::InvalidLineageReceipt);
+            }
+        }
 
-        let rt_raw = serde_json::to_vec(&(&self.runtime_wasm_bytes, &self.runtime_wgsl_source, &self.sdf_room))
+        let rt_raw = serde_json::to_vec(&self.runtime_and_sdf)
             .map_err(|e| WebBundleError::Json(e.to_string()))?;
         let rt_gz = gzip_bytes(&rt_raw)?.len();
-        if rt_gz > EGG_MAX_RUNTIME_SDF_GZ_BYTES {
+        if rt_gz > SEED_BUNDLE_MAX_RUNTIME_SDF_GZ_BYTES {
             return Err(WebBundleError::BudgetExceeded {
                 section: "runtime_and_sdf",
                 actual: rt_gz,
-                limit: EGG_MAX_RUNTIME_SDF_GZ_BYTES,
+                limit: SEED_BUNDLE_MAX_RUNTIME_SDF_GZ_BYTES,
             });
         }
 
-        let gm_raw = serde_json::to_vec(&(&self.genome_seed_bytes, &self.e8_motif_seeds))
+        let gm_raw = serde_json::to_vec(&self.genome_and_motifs)
             .map_err(|e| WebBundleError::Json(e.to_string()))?;
         let gm_gz = gzip_bytes(&gm_raw)?.len();
-        if gm_gz > EGG_MAX_GENOME_MOTIFS_GZ_BYTES {
+        if gm_gz > SEED_BUNDLE_MAX_GENOME_MOTIFS_GZ_BYTES {
             return Err(WebBundleError::BudgetExceeded {
                 section: "genome_and_motifs",
                 actual: gm_gz,
-                limit: EGG_MAX_GENOME_MOTIFS_GZ_BYTES,
+                limit: SEED_BUNDLE_MAX_GENOME_MOTIFS_GZ_BYTES,
             });
         }
 
         let pr_raw = serde_json::to_vec(&self.primer_scrolls)
             .map_err(|e| WebBundleError::Json(e.to_string()))?;
         let pr_gz = gzip_bytes(&pr_raw)?.len();
-        if pr_gz > EGG_MAX_PRIMER_SCROLLS_GZ_BYTES {
+        if pr_gz > SEED_BUNDLE_MAX_PRIMER_SCROLLS_GZ_BYTES {
             return Err(WebBundleError::BudgetExceeded {
                 section: "primer_scrolls",
                 actual: pr_gz,
-                limit: EGG_MAX_PRIMER_SCROLLS_GZ_BYTES,
+                limit: SEED_BUNDLE_MAX_PRIMER_SCROLLS_GZ_BYTES,
             });
         }
 
         let total_gz = self.to_gzip_bytes()?.len();
-        if total_gz > EGG_MAX_TOTAL_GZ_BYTES {
+        if total_gz > SEED_BUNDLE_MAX_TOTAL_GZ_BYTES {
             return Err(WebBundleError::BudgetExceeded {
                 section: "total_bundle",
                 actual: total_gz,
-                limit: EGG_MAX_TOTAL_GZ_BYTES,
+                limit: SEED_BUNDLE_MAX_TOTAL_GZ_BYTES,
             });
         }
 
-        Ok(EggBundleSizeReport {
+        Ok(SeedBundleSizeReport {
             runtime_and_sdf_gz_bytes: rt_gz,
             genome_and_motifs_gz_bytes: gm_gz,
             primer_scrolls_gz_bytes: pr_gz,
@@ -253,7 +297,8 @@ impl EggBundle {
 }
 
 /// Deterministic Pause & Archive snapshot (§1.7.3): frozen state with zero
-/// tick accumulation while paused, verifiable by exact `state_hash_hex`.
+/// tick accumulation while paused, verifiable by schema, `paused == true`,
+/// `tick_count > 0`, and exact `state_hash_hex`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArchiveSnapshot {
     pub schema: String,
@@ -266,7 +311,12 @@ pub struct ArchiveSnapshot {
 }
 
 impl ArchiveSnapshot {
-    pub fn create_paused(seed: u64, tick_count: u64, active_ram_bytes: usize, state_bytes: Vec<u8>) -> Self {
+    pub fn create_paused(
+        seed: u64,
+        tick_count: u64,
+        active_ram_bytes: usize,
+        state_bytes: Vec<u8>,
+    ) -> Self {
         let h = fnv1a64(&state_bytes);
         Self {
             schema: "wrela_archive_v1".to_string(),
@@ -280,6 +330,15 @@ impl ArchiveSnapshot {
     }
 
     pub fn verify_integrity(&self) -> Result<u64, WebBundleError> {
+        if self.schema != "wrela_archive_v1" {
+            return Err(WebBundleError::InvalidArchive("unexpected schema"));
+        }
+        if !self.paused {
+            return Err(WebBundleError::InvalidArchive("archive snapshot must be paused"));
+        }
+        if self.tick_count == 0 {
+            return Err(WebBundleError::InvalidArchive("archive tick_count must be > 0"));
+        }
         let _ = parse_url_seed(&self.seed_hex)?;
         let actual_h = fnv1a64(&self.state_bytes);
         let actual_hex = format!("{actual_h:016x}");
@@ -293,60 +352,111 @@ impl ArchiveSnapshot {
     }
 }
 
+/// §1.7.4 Falsifiable Welfare-Marker Telemetry Monitor: tracks the three
+/// unscripted behavioral markers across deterministic runs and reports
+/// `"none observed"` or triggers pause-and-ask-user if any marker fires.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WelfareMarkerMonitor {
+    pub self_continuity_ticks: u64,
+    pub attachment_distress_events: u64,
+    pub minted_symbol_events: u64,
+}
+
+impl WelfareMarkerMonitor {
+    pub fn any_marker_triggered(&self) -> bool {
+        self.self_continuity_ticks > 1000
+            || self.attachment_distress_events > 0
+            || self.minted_symbol_events > 0
+    }
+
+    pub fn report_line(&self) -> &'static str {
+        if self.any_marker_triggered() {
+            "marker observed — pause and ask user"
+        } else {
+            "none observed"
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn url_seed_roundtrip_and_validation() {
+    fn url_seed_strict_query_parsing() {
         let s = parse_url_seed("https://example.invalid/?foo=1&seed=0123456789ABCDEF&bar=2").unwrap();
         assert_eq!(s, 0x0123_4567_89ab_cdef);
         assert_eq!(format_url_seed(s), "?seed=0123456789abcdef");
+        // Reject substring match on unrelated query key (m7)
+        assert!(parse_url_seed("https://example.invalid/?myseed=0123456789abcdef").is_err());
         assert!(parse_url_seed("?seed=short").is_err());
         assert!(parse_url_seed("?seed=zzzzzzzzzzzzzzzz").is_err());
     }
 
     #[test]
-    fn egg_bundle_budgets_archive_and_anti_delusion_copy_check() {
-        let bundle = EggBundle {
-            schema: "wrela_egg_bundle_v1".to_string(),
+    fn seed_bundle_budgets_archive_welfare_and_anti_delusion_copy_check() {
+        let bundle = SeedBundle {
+            schema: "wrela_seed_bundle_v1".to_string(),
             entry_fn: "step".to_string(),
             default_seed_hex: "0123456789abcdef".to_string(),
-            runtime_wasm_bytes: vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00],
-            runtime_wgsl_source: "@compute @workgroup_size(1) fn main() {}".to_string(),
-            sdf_room: SdfRoomSpec::default(),
-            genome_seed_bytes: (0..4096u32).map(|i| (i & 255) as u8).collect(),
-            e8_motif_seeds: vec![[2, 0, 0, 0, 0, 0, 0, 0], [1, 1, 1, 1, 1, 1, 1, 1]],
-            primer_scrolls: vec![(0..4096u32).map(|i| i % 256).collect()],
+            runtime_and_sdf: RuntimeSdfSection {
+                runtime_wasm_bytes: vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00],
+                runtime_wgsl_source: "@compute @workgroup_size(1) fn main() {}".to_string(),
+                sdf_room: SdfRoomSpec::default(),
+            },
+            genome_and_motifs: GenomeMotifsSection {
+                genome_seed_bytes: (0..4096u32).map(|i| (i & 255) as u8).collect(),
+                e8_motif_seeds: vec![[2, 0, 0, 0, 0, 0, 0, 0], [1, 1, 1, 1, 1, 1, 1, 1]],
+            },
+            primer_scrolls: PrimerScrollsSection {
+                primer_scrolls: vec![(0..4096u32).map(|i| i % 256).collect()],
+            },
             safari_safe_mode: SafariSafeModeConfig::default_mobile_safari(),
+            lineage_receipt: None,
         };
         let rep = bundle.audit_budgets().expect("budgets must pass");
         assert!(rep.within_all_budgets);
-        assert!(rep.total_bundle_gz_bytes <= EGG_MAX_TOTAL_GZ_BYTES);
+        assert!(rep.total_bundle_gz_bytes <= SEED_BUNDLE_MAX_TOTAL_GZ_BYTES);
 
         let gz = bundle.to_gzip_bytes().unwrap();
-        let dec = EggBundle::from_gzip_bytes(&gz).unwrap();
+        let dec = SeedBundle::from_gzip_bytes(&gz).unwrap();
         assert_eq!(dec, bundle);
 
-        // Pause & Archive integrity check
+        // Pause & Archive integrity check (including paused & tick_count checks, m7)
         let snap = ArchiveSnapshot::create_paused(0x0123_4567_89ab_cdef, 500, 65536, vec![7u8; 1024]);
-        assert!(snap.paused);
         assert!(snap.verify_integrity().is_ok());
-        let mut bad_snap = snap.clone();
-        bad_snap.state_bytes[0] ^= 1;
-        assert!(bad_snap.verify_integrity().is_err());
+        let mut unpaused = snap.clone();
+        unpaused.paused = false;
+        assert!(unpaused.verify_integrity().is_err());
+        let mut zero_ticks = snap.clone();
+        zero_ticks.tick_count = 0;
+        assert!(zero_ticks.verify_integrity().is_err());
 
-        // §1.7 Anti-Delusion Honesty audit on browser UI & worker assets:
-        // Zero vitalist terms ("alive", "sentient", "conscious", "living", "grow your alien")
+        // Welfare marker monitor (§1.7.4)
+        let mon = WelfareMarkerMonitor::default();
+        assert_eq!(mon.report_line(), "none observed");
+
+        // §1.7 + Option B Anti-Delusion Honesty audit on browser UI & worker assets:
+        // Zero vitalist or biological framing terms!
         for (name, text) in [
             ("index.html", BOOTSTRAP_INDEX_HTML),
             ("worker.js", BOOTSTRAP_WORKER_JS),
         ] {
             let low = text.to_ascii_lowercase();
-            for banned in ["alive", "sentient", "conscious", "living", "grow your alien"] {
+            for banned in [
+                "alive",
+                "sentient",
+                "conscious",
+                "living",
+                "fertilized",
+                "grow your alien",
+                "proof-of-life",
+                "proof of life",
+                "egg",
+            ] {
                 assert!(
                     !low.contains(banned),
-                    "§1.7 violation in {name}: forbidden vitalist phrase '{banned}'"
+                    "§1.7 / Option B violation in {name}: forbidden term '{banned}'"
                 );
             }
         }

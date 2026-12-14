@@ -1,10 +1,10 @@
 //! Phase 21 Part A: Three-Tier Kolmogorov Factorization (`FactoredBrain`),
-//! Row-Column-Bundled `FlashSlab` NVMe/OPFS Offloading, RAM-Resident `HoloTree`
-//! `defectMask` Zero-SSD Bypass, Bounded RAM LRU Cache, Deterministic `T + K`
-//! Tick-Delay Contract, and Persistent Local `WideHv4k` Episodic Index.
+//! Row-Column-Bundled `FlashSlab` NVMe/OPFS Offloading, Certified RAM-Resident
+//! `HoloTree` `defectMask` Zero-SSD Bypass, Bounded RAM LRU Cache, Deterministic
+//! `T + max(1, K)` Tick-Delay Contract, and Persistent Local `WideHv4k` Episodic Index.
 //!
 //! 100% syntax-blind and semantics-blind on `.Wrela` source; operates strictly
-//! on certified integer/byte payloads matching `spec/WrelaSpec/FlashEgg.lean`.
+//! on certified integer/byte payloads matching `spec/WrelaSpec/FlashBundle.lean`.
 
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
@@ -33,7 +33,7 @@ pub fn fnv1a64(bytes: &[u8]) -> u64 {
 }
 
 /// Mix a 32-bit slab payload word into a running FNV-1a64 accumulator,
-/// matching `spec/WrelaSpec/FlashEgg.lean`'s `mixSlabWord`.
+/// matching `spec/WrelaSpec/FlashBundle.lean`'s `mixSlabWord`.
 pub fn mix_slab_word(h: u64, w: u32) -> u64 {
     (h ^ (w as u64)).wrapping_mul(0x0000_0100_0000_01b3)
 }
@@ -43,6 +43,8 @@ pub enum FlashError {
     InvalidSlabSize(usize),
     CorruptSlabHeader(&'static str),
     ChecksumMismatch { expected: u64, actual: u64 },
+    PayloadWordMismatch { expected: u32, actual: u32 },
+    CorruptEpisodicLog(usize),
     SlabNotFound(u32),
     Io(io::Error),
 }
@@ -59,6 +61,13 @@ impl std::fmt::Display for FlashError {
                 f,
                 "FlashSlab checksum mismatch: expected {expected:016x}, got {actual:016x}"
             ),
+            FlashError::PayloadWordMismatch { expected, actual } => write!(
+                f,
+                "FlashSlab header payload_word mismatch: expected {expected:08x}, got {actual:08x}"
+            ),
+            FlashError::CorruptEpisodicLog(rem) => {
+                write!(f, "corrupt episodic HV log: {rem} trailing partial bytes")
+            }
             FlashError::SlabNotFound(id) => write!(f, "FlashSlab {id} not found"),
             FlashError::Io(e) => write!(f, "flash I/O error: {e}"),
         }
@@ -77,7 +86,7 @@ impl From<io::Error> for FlashError {
 // 1. Three-Tier Kolmogorov `FactoredBrain` & Lazy Active-Neuron Decay
 // ============================================================================
 
-/// Exact integer exponential decay step matching `FlashEgg.lean`'s `decayStep`.
+/// Exact integer exponential decay step matching `FlashBundle.lean`'s `decayStep`.
 #[inline]
 pub fn decay_step(decay_shift: u32, v: u32) -> u32 {
     if decay_shift >= 32 {
@@ -87,7 +96,7 @@ pub fn decay_step(decay_shift: u32, v: u32) -> u32 {
     }
 }
 
-/// Lazy `dt`-tick catch-up decay matching `FlashEgg.lean`'s `decayLazy`.
+/// Lazy `dt`-tick catch-up decay matching `FlashBundle.lean`'s `decayLazy`.
 pub fn decay_lazy(decay_shift: u32, mut v: u32, dt: u64) -> u32 {
     if decay_shift >= 32 {
         return v;
@@ -95,7 +104,6 @@ pub fn decay_lazy(decay_shift: u32, mut v: u32, dt: u64) -> u32 {
     for _ in 0..dt {
         let next = v.wrapping_sub(v >> decay_shift);
         if next == v {
-            // Fixed point reached (e.g. `v < (1 << decay_shift)` so `v >> s == 0`).
             break;
         }
         v = next;
@@ -140,7 +148,7 @@ impl FactoredBrain {
         }
     }
 
-    /// Advance 1 tick LAZILY (O(1) idle work: skips all untouched neurons!).
+    /// Advance 1 tick LAZILY (O(1) idle work: skips all untouched neurons).
     pub fn lazy_advance(&mut self, event: Option<(u32, u32)>) {
         self.cur_tick += 1;
         let now = self.cur_tick;
@@ -179,18 +187,29 @@ impl FactoredBrain {
         }
     }
 
-    /// Canonical little-endian byte encoding matching `encodeFactoredBrain`.
+    /// Complete canonical little-endian byte encoding matching `FlashBundle.lean`'s
+    /// `encodeFactoredBrain` (commits to `procedural_gen`, `decay_shift`, `cur_tick`,
+    /// all `shared_motifs`, and all materialized `(neuron_id, value)` pairs).
     pub fn encode_canonical_bytes(&self) -> Vec<u8> {
         let mat = self.materialize();
-        let mut out = Vec::with_capacity(8 + mat.plastic_deltas.len() * 4);
+        let mut out = Vec::new();
         out.extend_from_slice(&mat.procedural_gen.to_le_bytes());
+        out.extend_from_slice(&mat.decay_shift.to_le_bytes());
+        out.extend_from_slice(&mat.cur_tick.to_le_bytes());
+        out.extend_from_slice(&(mat.shared_motifs.len() as u32).to_le_bytes());
+        for motif in &mat.shared_motifs {
+            out.extend_from_slice(&(motif.len() as u32).to_le_bytes());
+            out.extend_from_slice(motif);
+        }
+        out.extend_from_slice(&(mat.plastic_deltas.len() as u32).to_le_bytes());
         for n in &mat.plastic_deltas {
+            out.extend_from_slice(&n.neuron_id.to_le_bytes());
             out.extend_from_slice(&n.value.to_le_bytes());
         }
         out
     }
 
-    /// Canonical `stateHash` matching `factoredBrainHash` in `FlashEgg.lean`.
+    /// Canonical `stateHash` matching `factoredBrainHash` in `FlashBundle.lean`.
     pub fn state_hash(&self) -> u64 {
         fnv1a64(&self.encode_canonical_bytes())
     }
@@ -200,13 +219,11 @@ impl FactoredBrain {
 // 2. Row-Column-Bundled `FlashSlab` (64 KB - 256 KB) & NVMe / OPFS Storage
 // ============================================================================
 
-/// Contiguous 64 KB to 256 KB row-column-bundled cold expert weight slab.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FlashSlab {
     pub slab_id: u32,
     pub row_count: u32,
     pub col_count: u32,
-    /// Packed row-column-bundled payload (exact length in `[65536, 262144]`).
     pub payload: Vec<u8>,
 }
 
@@ -228,8 +245,6 @@ impl FlashSlab {
         })
     }
 
-    /// Deterministic 32-bit summary word of this slab (first little-endian u32
-    /// XOR folded checksum) used in `FlashDelayEngine` & `HoloDefectIndex`.
     pub fn payload_word(&self) -> u32 {
         let h = fnv1a64(&self.payload);
         (h as u32) ^ ((h >> 32) as u32)
@@ -239,7 +254,6 @@ impl FlashSlab {
         self.payload.len()
     }
 
-    /// Serialize into `.wfls` binary format with 32-byte header and FNV-1a64 checksum.
     pub fn to_bytes(&self) -> Vec<u8> {
         let checksum = fnv1a64(&self.payload);
         let mut out = Vec::with_capacity(SLAB_HEADER_BYTES + self.payload.len());
@@ -254,7 +268,6 @@ impl FlashSlab {
         out
     }
 
-    /// Deserialize and verify integrity of a `.wfls` binary slab.
     pub fn from_bytes(raw: &[u8]) -> Result<Self, FlashError> {
         if raw.len() < SLAB_HEADER_BYTES {
             return Err(FlashError::CorruptSlabHeader("truncated header"));
@@ -266,6 +279,7 @@ impl FlashSlab {
         let row_count = u32::from_le_bytes(raw[8..12].try_into().unwrap());
         let col_count = u32::from_le_bytes(raw[12..16].try_into().unwrap());
         let payload_len = u32::from_le_bytes(raw[16..20].try_into().unwrap()) as usize;
+        let expected_word = u32::from_le_bytes(raw[20..24].try_into().unwrap());
         let expected_checksum = u64::from_le_bytes(raw[24..32].try_into().unwrap());
         if raw.len() != SLAB_HEADER_BYTES + payload_len {
             return Err(FlashError::CorruptSlabHeader("payload length mismatch"));
@@ -278,19 +292,24 @@ impl FlashSlab {
                 actual: actual_checksum,
             });
         }
-        Self::new(slab_id, row_count, col_count, payload)
+        let slab = Self::new(slab_id, row_count, col_count, payload)?;
+        let actual_word = slab.payload_word();
+        if actual_word != expected_word {
+            return Err(FlashError::PayloadWordMismatch {
+                expected: expected_word,
+                actual: actual_word,
+            });
+        }
+        Ok(slab)
     }
 }
 
-/// Deterministic local slab storage backend (implemented by NVMe filesystem on
-/// desktop and OPFS `FileSystemSyncAccessHandle` mirror in browser workers).
 pub trait SlabStorageBackend {
     fn write_slab(&mut self, slab: &FlashSlab) -> Result<(), FlashError>;
     fn read_slab(&self, slab_id: u32) -> Result<FlashSlab, FlashError>;
     fn slab_count(&self) -> usize;
 }
 
-/// Real NVMe / local filesystem slab store (`slab_<id>.wfls`).
 pub struct NvmeSlabStore {
     root_dir: PathBuf,
     written_ids: HashMap<u32, PathBuf>,
@@ -350,8 +369,6 @@ impl SlabStorageBackend for NvmeSlabStore {
     }
 }
 
-/// In-memory OPFS `FileSystemSyncAccessHandle` mirror for deterministic tests
-/// and browser worker parity.
 #[derive(Default)]
 pub struct OpfsMemorySlabStore {
     files: HashMap<u32, Vec<u8>>,
@@ -377,10 +394,9 @@ impl SlabStorageBackend for OpfsMemorySlabStore {
 }
 
 // ============================================================================
-// 3. Bounded RAM LRU Windowing Cache & RAM-Resident `HoloTree` `defectMask`
+// 3. Bounded RAM LRU Cache & Certified `HoloTree` `defectMask` Syndrome Index
 // ============================================================================
 
-/// Bounded RAM LRU cache capping resident cold-slab memory (e.g. `<= 128 MB`).
 #[derive(Clone, Debug)]
 pub struct BoundedLruSlabCache {
     max_bytes: usize,
@@ -415,6 +431,13 @@ impl BoundedLruSlabCache {
         self.slabs.is_empty()
     }
 
+    pub fn invalidate(&mut self, slab_id: u32) {
+        if let Some(old) = self.slabs.remove(&slab_id) {
+            self.cur_bytes -= old.byte_len();
+            self.order.retain(|&x| x != slab_id);
+        }
+    }
+
     pub fn get(&mut self, slab_id: u32) -> Option<&FlashSlab> {
         if self.slabs.contains_key(&slab_id) {
             self.order.retain(|&id| id != slab_id);
@@ -428,10 +451,7 @@ impl BoundedLruSlabCache {
     pub fn insert(&mut self, slab: FlashSlab) {
         let id = slab.slab_id;
         let sz = slab.byte_len();
-        if let Some(old) = self.slabs.remove(&id) {
-            self.cur_bytes -= old.byte_len();
-            self.order.retain(|&x| x != id);
-        }
+        self.invalidate(id);
         while self.cur_bytes + sz > self.max_bytes {
             if let Some(evict_id) = self.order.pop_back() {
                 if let Some(evicted) = self.slabs.remove(&evict_id) {
@@ -449,15 +469,53 @@ impl BoundedLruSlabCache {
     }
 }
 
-/// RAM-resident `HoloTree` Bloom/syndrome `defectMask` entry (`DefectM 0`).
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// Certified RAM-resident `HoloTree` Bloom/syndrome `defectMask` entry.
+/// Fields are private to prevent callers from forging an unvalidated
+/// `defect_mask == 0` header: every entry MUST be constructed by computing
+/// `defect_mask = slab.payload_word() ^ predicted_envelope` against the real
+/// cold slab (matching `mkVerifiedHoloDefectEntry` in `FlashBundle.lean`)!
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HoloDefectHeader {
-    pub slab_id: u32,
-    pub defect_mask: u32,
-    pub envelope_word: u32,
+    slab_id: u32,
+    defect_mask: u32,
+    envelope_word: u32,
+    slab_checksum: u64,
 }
 
-/// RAM-resident `HoloTree` defect index enabling zero-SSD bypass on `defect_mask == 0`.
+impl HoloDefectHeader {
+    /// Certify a `HoloDefectHeader` directly from the cold `FlashSlab` and the
+    /// RAM-resident envelope predictor. Guarantees `holoDefectValid`:
+    /// `defect_mask == 0` iff `predicted_envelope == slab.payload_word()`!
+    pub fn from_verified_slab(slab: &FlashSlab, predicted_envelope: u32) -> Self {
+        let cold_word = slab.payload_word();
+        Self {
+            slab_id: slab.slab_id,
+            defect_mask: cold_word ^ predicted_envelope,
+            envelope_word: predicted_envelope,
+            slab_checksum: fnv1a64(&slab.payload),
+        }
+    }
+
+    pub fn slab_id(&self) -> u32 {
+        self.slab_id
+    }
+
+    pub fn defect_mask(&self) -> u32 {
+        self.defect_mask
+    }
+
+    pub fn envelope_word(&self) -> u32 {
+        self.envelope_word
+    }
+
+    pub fn slab_checksum(&self) -> u64 {
+        self.slab_checksum
+    }
+}
+
+/// Certified RAM-resident `HoloTree` defect index enabling zero-SSD bypass on
+/// `defect_mask == 0` (Major 4 fix: syndrome is always derived from the cold
+/// slab rather than blindly trusted from callers!).
 #[derive(Clone, Debug, Default)]
 pub struct HoloDefectIndex {
     headers: HashMap<u32, HoloDefectHeader>,
@@ -467,11 +525,69 @@ pub struct HoloDefectIndex {
 }
 
 impl HoloDefectIndex {
-    pub fn register(&mut self, header: HoloDefectHeader) {
-        self.headers.insert(header.slab_id, header);
+    /// Build a certified index directly from a `SlabStorageBackend` and a
+    /// RAM-resident envelope predictor function `predict_envelope(slab_id)`.
+    pub fn build_from_store<B, F>(
+        store: &B,
+        slab_ids: &[u32],
+        mut predict_envelope: F,
+    ) -> Result<Self, FlashError>
+    where
+        B: SlabStorageBackend,
+        F: FnMut(u32) -> u32,
+    {
+        let mut idx = Self::default();
+        for &id in slab_ids {
+            let slab = store.read_slab(id)?;
+            let pred = predict_envelope(id);
+            idx.register_verified(&slab, pred);
+        }
+        Ok(idx)
     }
 
-    /// Resolve a slab word via `DefectM 0`:
+    /// Certify and register a single slab's `defectMask` syndrome directly from
+    /// the slab payload (`defect_mask = slab.payload_word() ^ predicted_envelope`).
+    pub fn register_verified(&mut self, slab: &FlashSlab, predicted_envelope: u32) -> HoloDefectHeader {
+        let hdr = HoloDefectHeader::from_verified_slab(slab, predicted_envelope);
+        self.headers.insert(slab.slab_id, hdr.clone());
+        hdr
+    }
+
+    /// Write an updated slab to storage AND atomically recompute its `HoloDefectHeader`
+    /// syndrome (plus invalidate stale LRU cache entry) so `holoDefectValid` can never go stale.
+    pub fn write_slab_and_reindex<B: SlabStorageBackend>(
+        &mut self,
+        store: &mut B,
+        cache: &mut BoundedLruSlabCache,
+        slab: &FlashSlab,
+        predicted_envelope: u32,
+    ) -> Result<HoloDefectHeader, FlashError> {
+        store.write_slab(slab)?;
+        cache.invalidate(slab.slab_id);
+        Ok(self.register_verified(slab, predicted_envelope))
+    }
+
+    /// Audit that a registered header still matches the backing cold slab checksum
+    /// and `holoDefectValid` invariant.
+    pub fn audit_header_against_store<B: SlabStorageBackend>(
+        &self,
+        slab_id: u32,
+        store: &B,
+    ) -> Result<bool, FlashError> {
+        let Some(hdr) = self.headers.get(&slab_id) else {
+            return Ok(false);
+        };
+        let slab = store.read_slab(slab_id)?;
+        let actual_csum = fnv1a64(&slab.payload);
+        let valid_syndrome = (slab.payload_word() ^ hdr.envelope_word) == hdr.defect_mask;
+        Ok(actual_csum == hdr.slab_checksum && valid_syndrome)
+    }
+
+    pub fn header(&self, slab_id: u32) -> Option<&HoloDefectHeader> {
+        self.headers.get(&slab_id)
+    }
+
+    /// Resolve a slab word via certified `DefectM 0`:
     /// - If `defect_mask == 0`, return `envelope_word` with ZERO SSD/OPFS I/O!
     /// - Otherwise, check `BoundedLruSlabCache`, and on miss read from `store`.
     pub fn resolve_word<B: SlabStorageBackend>(
@@ -499,7 +615,7 @@ impl HoloDefectIndex {
 }
 
 // ============================================================================
-// 4. Deterministic `T + K` Tick-Delay Contract Engine
+// 4. Deterministic `T + max(1, K)` Tick-Delay Contract Engine
 // ============================================================================
 
 #[derive(Clone, Debug)]
@@ -510,8 +626,6 @@ struct InflightSlabFetch {
     observed_latency_us: u64,
 }
 
-/// Deterministic Flash offloading state machine enforcing exact `T + K`
-/// tick-delay visibility regardless of physical NVMe/OPFS latency.
 #[derive(Clone, Debug)]
 pub struct DeterministicDelayEngine {
     pub cur_tick: u64,
@@ -532,9 +646,6 @@ impl DeterministicDelayEngine {
         }
     }
 
-    /// Advance one tick. If `req_slab_id` is `Some(id)`, reads from `store`
-    /// (recording physical/simulated latency telemetry) and schedules logical
-    /// visibility for exact tick `self.cur_tick + self.contract_k`.
     pub fn step_tick<B: SlabStorageBackend>(
         &mut self,
         store: &B,
@@ -573,7 +684,6 @@ impl DeterministicDelayEngine {
 // 5. Persistent Local `WideHv4k` Episodic Index (512-byte 4096-bit HV store)
 // ============================================================================
 
-/// 4096-bit (64 × `u64` = 512 bytes) packed binary hypervector (`WideHv4k`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WideHv4k {
     pub words: [u64; 64],
@@ -593,7 +703,6 @@ impl WideHv4k {
         Self { words }
     }
 
-    /// Exact Hamming distance in `[0, 4096]` using integer `count_ones()`.
     pub fn hamming_distance(&self, other: &Self) -> u32 {
         let mut d = 0u32;
         for i in 0..64 {
@@ -613,8 +722,6 @@ pub struct EpisodicRecord {
 
 const EPISODE_RECORD_BYTES: usize = 8 + 8 + 4 + 4 + 512 + 8; // 544 bytes
 
-/// Deterministic local persistent `WideHv4k` episodic index stored in an
-/// append-only checksummed binary file (zero external C dependencies).
 pub struct EpisodicHvIndex {
     path: PathBuf,
     records: Vec<EpisodicRecord>,
@@ -626,6 +733,10 @@ impl EpisodicHvIndex {
         let mut records = Vec::new();
         if path.exists() {
             let raw = fs::read(&path)?;
+            let rem = raw.len() % EPISODE_RECORD_BYTES;
+            if rem != 0 {
+                return Err(FlashError::CorruptEpisodicLog(rem));
+            }
             for chunk in raw.chunks_exact(EPISODE_RECORD_BYTES) {
                 let expected = u64::from_le_bytes(chunk[536..544].try_into().unwrap());
                 let actual = fnv1a64(&chunk[0..536]);
@@ -684,8 +795,6 @@ impl EpisodicHvIndex {
         self.records.is_empty()
     }
 
-    /// Exact deterministic top-K nearest-neighbor `WideHv4k` Hamming recall
-    /// (ties broken deterministically by `episode_id`).
     pub fn query_top_k(&self, query: &WideHv4k, k: usize) -> Vec<(u64, u32)> {
         let mut scored: Vec<(u32, u64)> = self
             .records
@@ -706,7 +815,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn lazy_decay_matches_dense_bit_for_bit() {
+    fn lazy_decay_matches_dense_bit_for_bit_including_full_state_hash() {
         let init = FactoredBrain {
             procedural_gen: 0x0123_4567_89AB_CDEF,
             shared_motifs: vec![vec![1, 2, 3], vec![4, 5, 6]],
@@ -734,10 +843,14 @@ mod tests {
             assert_eq!(lazy.state_hash(), dense.state_hash(), "mismatch at tick {tick}");
         }
         assert_eq!(lazy.materialize(), dense);
+        // Verify motifs & decay_shift & cur_tick actually affect state_hash (m6)
+        let mut mutated_motif = dense.clone();
+        mutated_motif.shared_motifs[0][0] ^= 1;
+        assert_ne!(mutated_motif.state_hash(), dense.state_hash());
     }
 
     #[test]
-    fn flash_slab_nvme_roundtrip_defect_bypass_and_delay_determinism() {
+    fn certified_holo_defect_bypass_header_validation_and_corrupt_log_rejection() {
         let dir = std::env::temp_dir().join(format!("wrela_flash_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let mut nvme = NvmeSlabStore::open(&dir).unwrap();
@@ -747,59 +860,64 @@ mod tests {
         assert!(FlashSlab::new(2, 16, 16, vec![0u8; 1024]).is_err());
         assert!(FlashSlab::new(3, 512, 512, vec![0u8; 524_288]).is_err());
 
+        // Header payload_word mismatch rejection (m7)
+        let mut bad_bytes = slab0.to_bytes();
+        bad_bytes[20] ^= 1;
+        assert!(matches!(
+            FlashSlab::from_bytes(&bad_bytes),
+            Err(FlashError::PayloadWordMismatch { .. })
+        ));
+
         nvme.write_slab(&slab0).unwrap();
         nvme.write_slab(&slab1).unwrap();
         assert_eq!(nvme.read_slab(0).unwrap(), slab0);
 
-        // Zero-SSD defect bypass
-        let mut idx = HoloDefectIndex::default();
-        idx.register(HoloDefectHeader {
-            slab_id: 0,
-            defect_mask: 0,
-            envelope_word: slab0.payload_word(),
-        });
-        idx.register(HoloDefectHeader {
-            slab_id: 1,
-            defect_mask: 1,
-            envelope_word: 0,
-        });
+        // Certified HoloDefectIndex derived from cold slabs (Major 4 fix)
+        let mut idx = HoloDefectIndex::build_from_store(&nvme, &[0, 1], |id| {
+            if id == 0 { slab0.payload_word() } else { 0 }
+        })
+        .unwrap();
+        assert_eq!(idx.header(0).unwrap().defect_mask(), 0);
+        assert_ne!(idx.header(1).unwrap().defect_mask(), 0);
+        assert!(idx.audit_header_against_store(0, &nvme).unwrap());
+
         let mut cache = BoundedLruSlabCache::new(131_072);
         assert_eq!(idx.resolve_word(0, &nvme, &mut cache).unwrap(), slab0.payload_word());
         assert_eq!(idx.io_reads_bypassed, 1);
         assert_eq!(idx.io_reads_performed, 0);
         assert_eq!(idx.resolve_word(1, &nvme, &mut cache).unwrap(), slab1.payload_word());
         assert_eq!(idx.io_reads_performed, 1);
-        assert!(cache.resident_bytes() <= cache.max_bytes());
 
-        // Deterministic T + K delay contract across wildly different disk latencies
-        let mut fast_eng = DeterministicDelayEngine::new(3, 262_144, 0xcbf2_9ce4_8422_2325);
-        let mut slow_eng = DeterministicDelayEngine::new(3, 262_144, 0xcbf2_9ce4_8422_2325);
-        let reqs = [Some(0), None, Some(1), None, None, None, Some(0), None, None, None];
-        for (t, &req) in reqs.iter().enumerate() {
-            fast_eng.step_tick(&nvme, req, 5).unwrap();
-            slow_eng.step_tick(&nvme, req, 50_000 + (t as u64) * 1337).unwrap();
-            assert_eq!(fast_eng.accum_hash, slow_eng.accum_hash, "hash drift at tick {t}");
-        }
+        // Mutating slab0 on disk without reindexing is caught by audit_header_against_store
+        let slab0_new = FlashSlab::new(0, 64, 256, vec![0x5A; 65_536]).unwrap();
+        nvme.write_slab(&slab0_new).unwrap();
+        assert!(!idx.audit_header_against_store(0, &nvme).unwrap());
 
-        // Episodic WideHv4k persistence + Hamming recall
-        let hv_path = dir.join("episodes.whv");
-        let target = WideHv4k::from_seed(42);
+        // Atomic write_slab_and_reindex updates defect_mask automatically!
+        let hdr = idx
+            .write_slab_and_reindex(&mut nvme, &mut cache, &slab0_new, slab0.payload_word())
+            .unwrap();
+        assert_ne!(hdr.defect_mask(), 0);
+        assert_eq!(idx.resolve_word(0, &nvme, &mut cache).unwrap(), slab0_new.payload_word());
+
+        // Trailing partial episodic bytes MUST fail open (m7)
+        let ep_path = dir.join("episodes.whv");
         {
-            let mut ep = EpisodicHvIndex::open(&hv_path).unwrap();
-            for i in 0..16u64 {
-                ep.append(EpisodicRecord {
-                    episode_id: i,
-                    tick: i * 10,
-                    tag: i as u32,
-                    hv: WideHv4k::from_seed(if i == 7 { 42 } else { 100 + i }),
-                })
-                .unwrap();
-            }
+            let mut ep = EpisodicHvIndex::open(&ep_path).unwrap();
+            ep.append(EpisodicRecord {
+                episode_id: 1,
+                tick: 10,
+                tag: 1,
+                hv: WideHv4k::from_seed(42),
+            })
+            .unwrap();
         }
-        let reopened = EpisodicHvIndex::open(&hv_path).unwrap();
-        assert_eq!(reopened.len(), 16);
-        let top = reopened.query_top_k(&target, 1);
-        assert_eq!(top, vec![(7, 0)]);
+        let mut f = fs::OpenOptions::new().append(true).open(&ep_path).unwrap();
+        f.write_all(&[1, 2, 3]).unwrap();
+        assert!(matches!(
+            EpisodicHvIndex::open(&ep_path),
+            Err(FlashError::CorruptEpisodicLog(3))
+        ));
 
         let _ = fs::remove_dir_all(&dir);
     }
