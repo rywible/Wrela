@@ -29,6 +29,7 @@
      `compileDeclSource`, empty/tampered trace rejected by `--strict-prod`) witnesses.
 -/
 import WrelaSpec.DeclParse
+import WrelaSpec.DeclRender
 import WrelaSpec.DeclLower
 import WrelaSpec.CompileProd
 
@@ -569,6 +570,16 @@ theorem lowerDecl_replaceTuneItems (p : DeclProg) (ts : List TuneDecl) :
     lowerDecl (replaceTuneItems p ts) = lowerDecl p :=
   lowerDecl_eq_of_tuneFiltered (replaceTuneItems p ts) p rfl (tuneFiltered_replace p.items ts)
 
+theorem extractDeclWgslTaskPhases_stripTuneItems (sm : DeclSlotMap) (p : DeclProg) :
+    extractDeclWgslTaskPhases sm (stripTuneItems p) = extractDeclWgslTaskPhases sm p := by
+  unfold extractDeclWgslTaskPhases stripTuneItems
+  exact (list_flatMap_tuneFiltered _ (fun _ => rfl) p.items).symm
+
+theorem extractDeclWgslTaskPhases_replaceTuneItems (sm : DeclSlotMap) (p : DeclProg) (ts : List TuneDecl) :
+    extractDeclWgslTaskPhases sm (replaceTuneItems p ts) = extractDeclWgslTaskPhases sm p := by
+  unfold extractDeclWgslTaskPhases replaceTuneItems
+  rw [list_flatMap_tuneFiltered _ (fun _ => rfl), tuneFiltered_replace, ← list_flatMap_tuneFiltered _ (fun _ => rfl)]
+
 theorem evalDeclStep_stripTuneItems (p : DeclProg) (mem : Mem) :
     evalDeclStep (stripTuneItems p) mem = evalDeclStep p mem := by
   have heq : tuneFiltered (stripTuneItems p).items = tuneFiltered p.items :=
@@ -827,9 +838,7 @@ theorem declPipeline_both_targets_sound (p : DeclProg) (trace : RewriteTrace)
           stateHashBytes (ofBytesList ((wasmMemOfLayout out.layout m2).take out.layout.stateBytes)) = stateHash m2 ∧
           ((wasmMemOfLayout out.layout m2).drop (segBaseOf out.layout .output)).take out.layout.outputBytes =
             byteList m2.output) ∧
-       (∃ wfuel,
-          evalWgslStep out.wgsl fnName mem wfuel = some (m2, v) ∧
-          stateHash m2 = stateHash m2)) ∧
+       (∃ wfuel, evalWgslStep out.wgsl fnName mem wfuel = some (m2, v))) ∧
     (progDirectLowerable out.slotMap p = true →
      ∀ (mem m2 : Mem) (ret : BitVec 128),
        mem.WFLayout out.layout →
@@ -869,9 +878,7 @@ theorem declPipeline_both_targets_sound (p : DeclProg) (trace : RewriteTrace)
            stateHashBytes (ofBytesList ((wasmMemOfLayout out.layout m2).take out.layout.stateBytes)) = stateHash m2 ∧
            ((wasmMemOfLayout out.layout m2).drop (segBaseOf out.layout .output)).take out.layout.outputBytes =
              byteList m2.output) ∧
-        (∃ wfuel,
-           evalWgslStep out.wgsl fnName mem wfuel = some (m2, v) ∧
-           stateHash m2 = stateHash m2) := by
+        (∃ wfuel, evalWgslStep out.wgsl fnName mem wfuel = some (m2, v)) := by
     intro fnName mem fuel m2 cov v hwf hev
     rw [hLayEq] at hwf
     rw [hOrigEq] at hev
@@ -886,7 +893,7 @@ theorem declPipeline_both_targets_sound (p : DeclProg) (trace : RewriteTrace)
     · rw [hLayEq]; exact hwf2
     · rw [hLayEq]; exact hhash
     · rw [hLayEq]; exact houtSlice
-    · exact ⟨fuel2, hwgEq.2.1, rfl⟩
+    · exact ⟨fuel2, hwgEq.2.1⟩
   refine ⟨?_, ?_, ?_, ?_, ?_, ?_, hzf, hFnSim, ?_⟩
   · rw [hLayEq]; exact hLv
   · rw [hSmEq, hLayEq]; exact hSmVal
@@ -899,14 +906,14 @@ theorem declPipeline_both_targets_sound (p : DeclProg) (trace : RewriteTrace)
     rw [hLayEq] at hwf
     obtain ⟨fuel, cov, hevC, _⟩ := declLower_preserves_semantics p res hlow hdir mem m2 ret hwf hevD
     have hSim := hFnSim "step_world" mem fuel m2 cov (.scalar ret) (by rw [hLayEq]; exact hwf) (by rw [hOrigEq]; exact hevC)
-    obtain ⟨⟨mod, f, wfuel, hlu, hwfM, hdec, hcall, hwf2, hhash, _⟩, ⟨wfG, hwgStep, _⟩⟩ := hSim
+    obtain ⟨⟨mod, f, wfuel, hlu, hwfM, hdec, hcall, hwf2, hhash, _⟩, ⟨wfG, hwgStep⟩⟩ := hSim
     exact ⟨⟨mod, f, wfuel, hlu, hwfM, hdec, hcall, hwf2, hhash⟩, ⟨wfG, hwgStep⟩⟩
 
 private theorem updateFnAt_preserves_meta : ∀ (fns fns' : List RvsdgFn) (idx : Nat)
     (g : RvsdgFn → Option RvsdgFn),
-    (∀ f f', g f = some f' → f'.name = f.name ∧ f'.retTy = f.retTy) →
+    (∀ f f', g f = some f' → f'.name = f.name ∧ f'.params = f.params ∧ f'.retTy = f.retTy) →
     updateFnAt fns idx g = some fns' →
-    fns'.map (fun f => (f.name, f.retTy)) = fns.map (fun f => (f.name, f.retTy))
+    fns'.map (fun f => (f.name, f.params, f.retTy)) = fns.map (fun f => (f.name, f.params, f.retTy))
   | [], _, _, _, _, h => by simp [updateFnAt] at h
   | f :: rest, fns', 0, g, hg, h => by
       simp only [updateFnAt] at h
@@ -915,8 +922,8 @@ private theorem updateFnAt_preserves_meta : ∀ (fns fns' : List RvsdgFn) (idx :
       | some f' =>
           simp only [hgf, Option.map_some, Option.some.injEq] at h
           subst h
-          obtain ⟨hn, hr⟩ := hg f f' hgf
-          simp [hn, hr]
+          obtain ⟨hn, hp, hr⟩ := hg f f' hgf
+          simp [hn, hp, hr]
   | f :: rest, fns', idx + 1, g, hg, h => by
       simp only [updateFnAt] at h
       cases hu : updateFnAt rest idx g with
@@ -928,7 +935,7 @@ private theorem updateFnAt_preserves_meta : ∀ (fns fns' : List RvsdgFn) (idx :
 
 private theorem applyStep_preserves_meta (p p' : RvsdgProg) (st : RewriteStep)
     (h : applyStep p st = some p') :
-    p'.fns.map (fun f => (f.name, f.retTy)) = p.fns.map (fun f => (f.name, f.retTy)) := by
+    p'.fns.map (fun f => (f.name, f.params, f.retTy)) = p.fns.map (fun f => (f.name, f.params, f.retTy)) := by
   cases st with
   | tier1 fnIdx rPath slot ePath rule =>
       simp only [applyStep] at h
@@ -963,7 +970,7 @@ private theorem applyStep_preserves_meta (p p' : RvsdgProg) (st : RewriteStep)
                                 | none => simp [h7] at hg
                                 | some body' =>
                                     simp only [h7, Option.some.injEq] at hg
-                                    subst hg; exact ⟨rfl, rfl⟩) hu
+                                    subst hg; exact ⟨rfl, rfl, rfl⟩) hu
   | tier2 fnIdx rPath rule =>
       simp only [applyStep] at h
       rcases Option.map_eq_some_iff.mp h with ⟨fns', hu, hEq⟩
@@ -981,11 +988,11 @@ private theorem applyStep_preserves_meta (p p' : RvsdgProg) (st : RewriteStep)
                 | none => simp [h3] at hg
                 | some body' =>
                     simp only [h3, Option.some.injEq] at hg
-                    subst hg; exact ⟨rfl, rfl⟩) hu
+                    subst hg; exact ⟨rfl, rfl, rfl⟩) hu
 
 private theorem replayRewrites_preserves_meta : ∀ (tr : RewriteTrace) (p p' : RvsdgProg),
     replayRewrites p tr = some p' →
-    p'.fns.map (fun f => (f.name, f.retTy)) = p.fns.map (fun f => (f.name, f.retTy))
+    p'.fns.map (fun f => (f.name, f.params, f.retTy)) = p.fns.map (fun f => (f.name, f.params, f.retTy))
   | [], p, p', h => by simp [replayRewrites] at h; subst h; rfl
   | st :: rest, p, p', h => by
       simp only [replayRewrites] at h
@@ -995,30 +1002,30 @@ private theorem replayRewrites_preserves_meta : ∀ (tr : RewriteTrace) (p p' : 
           simp only [hs] at h
           rw [replayRewrites_preserves_meta rest pMid p' h, applyStep_preserves_meta p pMid st hs]
 
-private theorem lookupFn_retTy_of_same_meta : ∀ (fns1 fns2 : List CoreFn) (nm : String) (f1 f2 : CoreFn),
-    fns1.map (fun f => (f.name, f.retTy)) = fns2.map (fun f => (f.name, f.retTy)) →
+private theorem lookupFn_sig_of_same_meta : ∀ (fns1 fns2 : List CoreFn) (nm : String) (f1 f2 : CoreFn),
+    fns1.map (fun f => (f.name, f.params, f.retTy)) = fns2.map (fun f => (f.name, f.params, f.retTy)) →
     fns1.find? (fun f => f.name == nm) = some f1 →
     fns2.find? (fun f => f.name == nm) = some f2 →
-    f2.retTy = f1.retTy
+    f2.params = f1.params ∧ f2.retTy = f1.retTy
   | [], [], _, _, _, _, h1, _ => by simp at h1
   | _ :: _, [], _, _, _, hm, _, _ => by simp at hm
   | [], _ :: _, _, _, _, hm, _, _ => by simp at hm
   | a :: as, b :: bs, nm, f1, f2, hm, h1, h2 => by
       simp only [List.map_cons, List.cons.injEq, Prod.mk.injEq] at hm
-      obtain ⟨⟨hnm, hrt⟩, hrest⟩ := hm
+      obtain ⟨⟨hnm, hpr, hrt⟩, hrest⟩ := hm
       simp only [List.find?] at h1 h2
       rw [hnm] at h1
       by_cases hb : (b.name == nm) = true
       · simp only [hb, Option.some.injEq] at h1 h2
-        subst h1; subst h2; exact hrt.symm
+        subst h1; subst h2; exact ⟨hpr.symm, hrt.symm⟩
       · have hbf := Bool.eq_false_iff.mpr hb
         simp only [hbf] at h1 h2
-        exact lookupFn_retTy_of_same_meta as bs nm f1 f2 hrest h1 h2
+        exact lookupFn_sig_of_same_meta as bs nm f1 f2 hrest h1 h2
 
 private theorem compileProdFromTraceLayout_preserves_meta (L : MemoryLayout) (orig : CoreProg)
     (trace : RewriteTrace) (strictProd : Bool) (hk : List String) (out : ProdOutput)
     (h : compileProdFromTraceLayout L orig trace strictProd hk = some out) :
-    out.core.fns.map (fun f => (f.name, f.retTy)) = orig.fns.map (fun f => (f.name, f.retTy)) := by
+    out.core.fns.map (fun f => (f.name, f.params, f.retTy)) = orig.fns.map (fun f => (f.name, f.params, f.retTy)) := by
   unfold compileProdFromTraceLayout at h
   by_cases h1 : (!L.valid || !runtimeProgOkBoolLayout L orig) = true
   · simp [h1] at h
@@ -1070,6 +1077,7 @@ theorem tune_semantics_invariant (p : DeclProg) (newTunes : List TuneDecl)
        (∃ (mod1 mod2 : AuditModule) (f1 f2 : CoreFn) (wf1 wf2 : Nat),
           lookupFn out1.core fnName = some f1 ∧
           lookupFn out2.core fnName = some f2 ∧
+          f2.params = f1.params ∧
           f2.retTy = f1.retTy ∧
           passesBinaryAudit out1.wasm = true ∧
           passesBinaryAudit out2.wasm = true ∧
@@ -1080,7 +1088,7 @@ theorem tune_semantics_invariant (p : DeclProg) (newTunes : List TuneDecl)
             (wasmMemOfLayout out1.layout mem) wf1 =
             some ([wasmValOfTy f1.retTy v], wasmMemOfLayout out1.layout m2) ∧
           evalWasmCallMem mod2 (sanitizeExportName fnName)
-            (f2.params.map (fun pr => WVal.zeroOf (tyToWTy pr.2)))
+            (f1.params.map (fun pr => WVal.zeroOf (tyToWTy pr.2)))
             (wasmMemOfLayout out1.layout mem) wf2 =
             some ([wasmValOfTy f1.retTy v], wasmMemOfLayout out1.layout m2) ∧
           stateHashBytes (ofBytesList ((wasmMemOfLayout out1.layout m2).take out1.layout.stateBytes)) = stateHash m2 ∧
@@ -1110,9 +1118,9 @@ theorem tune_semantics_invariant (p : DeclProg) (newTunes : List TuneDecl)
   intro fnName mem fuel m2 cov v hwf hev
   have hSim1 := hSnd1.2.2.2.2.2.2.2.1 fnName mem fuel m2 cov v hwf hev
   have hSim2 := hSnd2.2.2.2.2.2.2.2.1 fnName mem fuel m2 cov v (by rw [hLayEq]; exact hwf) (by rw [hOrigEq]; exact hev)
-  obtain ⟨⟨mod1, f1, wf1, hlu1, _, hdec1, hcall1, _, hhash1, hout1⟩, ⟨wg1, hwg1, _⟩⟩ := hSim1
-  obtain ⟨⟨mod2, f2, wf2, hlu2, _, hdec2, hcall2, _, _, _⟩, ⟨wg2, hwg2, _⟩⟩ := hSim2
-  have hfRet : f2.retTy = f1.retTy := by
+  obtain ⟨⟨mod1, f1, wf1, hlu1, _, hdec1, hcall1, _, hhash1, hout1⟩, ⟨wg1, hwg1⟩⟩ := hSim1
+  obtain ⟨⟨mod2, f2, wf2, hlu2, _, hdec2, hcall2, _, _, _⟩, ⟨wg2, hwg2⟩⟩ := hSim2
+  have hfSig : f2.params = f1.params ∧ f2.retTy = f1.retTy := by
     obtain ⟨_, prod1, _, hprod1, _, _, _, hO1', hC1', _, _, _⟩ :=
       compileDeclProd_parts p trace1 strict1 hk1 out1 h1
     obtain ⟨_, prod2, _, hprod2, _, _, _, hO2', hC2', _, _, _⟩ :=
@@ -1121,9 +1129,9 @@ theorem tune_semantics_invariant (p : DeclProg) (newTunes : List TuneDecl)
     have hm2 := compileProdFromTraceLayout_preserves_meta _ _ _ _ _ _ hprod2
     rw [← hC1', ← hO1'] at hm1
     rw [← hC2', ← hO2', hOrigEq] at hm2
-    exact lookupFn_retTy_of_same_meta out1.core.fns out2.core.fns fnName f1 f2 (by rw [hm1, hm2]) hlu1 hlu2
-  rw [hLayEq, hfRet] at hcall2
-  exact ⟨⟨mod1, mod2, f1, f2, wf1, wf2, hlu1, hlu2, hfRet,
+    exact lookupFn_sig_of_same_meta out1.core.fns out2.core.fns fnName f1 f2 (by rw [hm1, hm2]) hlu1 hlu2
+  rw [hLayEq, hfSig.1, hfSig.2] at hcall2
+  exact ⟨⟨mod1, mod2, f1, f2, wf1, wf2, hlu1, hlu2, hfSig.1, hfSig.2,
       hSnd1.2.2.2.2.2.1, hSnd2.2.2.2.2.2.1, hdec1, hdec2, hcall1, hcall2, hhash1, hout1⟩,
     ⟨wg1, wg2, hSnd1.2.2.2.2.2.2.1, hSnd2.2.2.2.2.2.2.1, hwg1, hwg2⟩⟩
 
@@ -1234,9 +1242,25 @@ private def firstAssignTopBinOp : CoreStmt → Option BinOp
   | .seq (.assign _ (.binop _ op _ _)) _ => some op
   | _ => none
 
+/-- Round-trip bridge: compiling rendered declarative `.Wrela 2.0` source bytes
+    through `compileDeclSource` agrees identically with `compileDeclProd`. -/
+theorem compileDeclSource_declRenderBytes (p : DeclProg) (seed : Nat) (h : DeclProgWF p)
+    (trace : RewriteTrace) (strictProd : Bool) (hotKernels : List String := []) :
+    compileDeclSource (declRenderBytes p seed) trace strictProd hotKernels =
+      compileDeclProd p trace strictProd hotKernels := by
+  obtain ⟨mask, hrt⟩ := decl_roundtrip_sound p seed h
+  unfold compileDeclSource
+  unfold declLexAndParse at hrt
+  cases hlx : declLex (declRenderBytes p seed) with
+  | none => simp [hlx] at hrt
+  | some toks =>
+      simp only [hlx, Option.bind_some] at hrt ⊢
+      rw [hrt]
+
 theorem phase25_anti_vacuity_witnesses :
     (∃ outBase outStrip outOpt,
        compileDeclProd phase25TunedWorld [] false = some outBase ∧
+       compileDeclSource (declRenderBytes phase25TunedWorld 0) [] false = some outBase ∧
        compileDeclProd (stripTuneItems phase25TunedWorld) [] false = some outStrip ∧
        compileDeclProd (replaceTuneItems phase25TunedWorld [phase25AltTune]) phase25CertifiedOptTrace true = some outOpt ∧
        outBase.mode = .fallbackDev ∧
@@ -1337,7 +1361,32 @@ theorem phase25_anti_vacuity_witnesses :
             hNonEmptyT, Bool.not_false, hHotT, Bool.and_self]
           rw [hRepNone]
         rw [hP]
-      exact ⟨⟨_, _, outOpt, hBase, hStrip, hOpt, rfl, rfl, rfl, rfl, rfl, rfl, hNeq,
+      have hWf : DeclProgWF phase25TunedWorld := by
+        refine ⟨by decide, ?_⟩
+        intro it hit
+        simp only [phase25TunedWorld, List.mem_cons, List.not_mem_nil, or_false] at hit
+        rcases hit with rfl | rfl | rfl | rfl | rfl | rfl
+        · exact ⟨by decide, trivial⟩
+        · exact ⟨by decide, trivial⟩
+        · exact ⟨by decide, by decide, trivial⟩
+        · refine ⟨by decide, ?_, trivial, ?_⟩
+          · intro pr hpr; simp at hpr; rcases hpr with rfl; exact ⟨by decide, trivial⟩
+          · exact ⟨⟨by unfold declExprWF; decide, trivial⟩, trivial⟩
+        · refine ⟨by decide, by decide, ?_⟩
+          exact ⟨⟨by decide, by decide, ⟨⟨by decide, by decide, ⟨⟨by decide, by unfold declExprWF; decide⟩, trivial⟩⟩, ⟨⟨⟨by decide, by decide⟩, trivial⟩, trivial⟩⟩⟩, trivial⟩
+        · refine ⟨by decide, ?_⟩
+          intro e he; simp at he; rcases he with rfl
+          refine ⟨by decide, by decide, ?_⟩
+          intro p hp; simp at hp; rcases hp with rfl | rfl <;> decide
+      have hSrcBase : compileDeclSource (declRenderBytes phase25TunedWorld 0) [] false =
+          some { worldName := phase25TunedWorld.name, mode := .fallbackDev, layout := phase25L0,
+                 slotMap := phase25Sm0, origCore := orig, core := orig,
+                 wasm := compileDevLayoutBytes phase25L0 false orig,
+                 wgsl := compileWgslRaw phase25L0 orig, wgslSource := emitWgslText (compileWgslRaw phase25L0 orig) "step_world",
+                 tags := buildLowerTags env0 phase25TunedWorld, tunes := extractTuneDecls phase25TunedWorld } := by
+        rw [compileDeclSource_declRenderBytes phase25TunedWorld 0 hWf [] false []]
+        exact hBase
+      exact ⟨⟨_, _, outOpt, hBase, hSrcBase, hStrip, hOpt, rfl, rfl, rfl, rfl, rfl, rfl, hNeq,
         hOptSnd.2.2.2.2.2.1, hOptSnd.2.2.2.2.2.2.1⟩, hNegImp, hNegEmpty, hNegTamp⟩
 
 end WrelaSpec

@@ -6,8 +6,9 @@ pub use runner::{
     build_minimal_sized_wasm, compile_both_via_oracle, compile_via_oracle,
     compile_wgsl_via_oracle, discover_exports, discover_wrela_dst, discover_wrela_exec,
     fill_seed_input, run_bench, run_bench_with_layout, run_gpu_bench, run_scaling_bench,
-    run_state_clone_sweep, run_test_replay, run_test_spray, run_test_spray_with_layout,
-    BenchReport, BuildOptions, BuildOutput, CliError, DiscoveredExports, DstReport,
-    DualBuildOutput, GpuBenchReport, ReplayReport, ReplayTestResult, ScalingBenchReport,
-    ScalingPoint, StateClonePoint, TestFailure, TestSprayOptions, TestSprayReport, WgslBuildOutput,
+    run_scaling_bench_with_layout, run_state_clone_sweep, run_test_replay,
+    run_test_replay_with_layout, run_test_spray, run_test_spray_with_layout, BenchReport,
+    BuildOptions, BuildOutput, CliError, DiscoveredExports, DstReport, DualBuildOutput,
+    GpuBenchReport, ReplayReport, ReplayTestResult, ScalingBenchReport, ScalingPoint,
+    StateClonePoint, TestFailure, TestSprayOptions, TestSprayReport, WgslBuildOutput,
 };

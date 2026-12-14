@@ -31,7 +31,7 @@ fn wrela_build_compiles_std_math_and_dst_cartridges() {
         let out = Command::new(wrela_bin())
             .args([
                 "build",
-            "--internal-core-ir",
+                "--internal-core-ir",
                 root.join(rel).to_str().unwrap(),
                 "--out",
                 out_wasm.to_str().unwrap(),
@@ -128,7 +128,10 @@ fn wrela_test_replay_snapshot_and_reversible_rewind() {
     assert_eq!(rev["snapshot_rewind_verified"], true);
     assert_eq!(rev["reversible_inv_fn"], "test_dst_reversible_step_inv");
     assert_eq!(rev["reversible_rewind_verified"], true);
-    assert_eq!(rev["reversible_rewound_hash"], rev["snapshot_hash_at_rewind"]);
+    assert_eq!(
+        rev["reversible_rewound_hash"],
+        rev["snapshot_hash_at_rewind"]
+    );
     assert_eq!(rev["eval_state_hash_mutations"], 0);
 }
 
@@ -174,7 +177,10 @@ fn wrela_test_detects_dst_report_failure_non_vacuously() {
         .current_dir(&root)
         .output()
         .expect("run wrela test on failing cartridge");
-    assert!(!out.status.success(), "expected non-zero exit on DST failure");
+    assert!(
+        !out.status.success(),
+        "expected non-zero exit on DST failure"
+    );
     let js: serde_json::Value = serde_json::from_slice(&out.stdout).expect("parse failure json");
     assert_eq!(js["ok"], false);
     let fails = js["failures"].as_array().unwrap();
@@ -289,8 +295,14 @@ fn wrela_dst_subcommand_invokes_lean_compiler_dst() {
         String::from_utf8_lossy(&dst.stderr)
     );
     let stdout = String::from_utf8_lossy(&dst.stdout);
-    assert!(stdout.contains("sabotage=25/25"), "expected sabotage=25/25 in stdout: {stdout}");
-    assert!(stdout.contains("DST PASS:"), "expected DST PASS in stdout: {stdout}");
+    assert!(
+        stdout.contains("sabotage=25/25"),
+        "expected sabotage=25/25 in stdout: {stdout}"
+    );
+    assert!(
+        stdout.contains("DST PASS:"),
+        "expected DST PASS in stdout: {stdout}"
+    );
 }
 
 #[test]
@@ -331,7 +343,12 @@ fn std_math_functions_verified_semantically_in_wasmtime() {
             .unwrap();
         assert_eq!(c, wrela_host::ReturnVal::I32(n));
     }
-    for (x, y, z) in [(0u32, 0u32, 0u32), (13, 27, 41), (1023, 512, 1), (777, 333, 999)] {
+    for (x, y, z) in [
+        (0u32, 0u32, 0u32),
+        (13, 27, 41),
+        (1023, 512, 1),
+        (777, 333, 999),
+    ] {
         let enc = inst
             .call_args(
                 "morton3d_encode",
@@ -367,10 +384,15 @@ fn std_math_functions_verified_semantically_in_wasmtime() {
 
     // 2. fix16 (Q8.8: 1.0 = 256): test non-trivial fractional points AND extreme saturation endpoints
     for (a, b, t, expected) in [
-        (256u32, 768u32, 128u32, 512u32),      // 1.0 -> 3.0 @ 0.5 = 2.0
-        (64, 192, 128, 128),                   // 0.25 -> 0.75 @ 0.5 = 0.5
-        (100, 300, 64, 150),                   // 100 + 200 * 0.25 = 150
-        ((-32768i32) as u32 & 0xffff, 32767, 128, ((-1i32) as u32) & 0xffff), // extreme range: zero overflow!
+        (256u32, 768u32, 128u32, 512u32), // 1.0 -> 3.0 @ 0.5 = 2.0
+        (64, 192, 128, 128),              // 0.25 -> 0.75 @ 0.5 = 0.5
+        (100, 300, 64, 150),              // 100 + 200 * 0.25 = 150
+        (
+            (-32768i32) as u32 & 0xffff,
+            32767,
+            128,
+            ((-1i32) as u32) & 0xffff,
+        ), // extreme range: zero overflow!
     ] {
         let lerp = inst
             .call_args(
@@ -435,7 +457,11 @@ fn std_math_functions_verified_semantically_in_wasmtime() {
     assert_eq!(q12_res, wrela_host::ReturnVal::I32(1024));
 
     // 5. bam16_wrap_delta: exact unsigned 16-bit wrapping angular difference in BOTH directions
-    for (a, b, expected) in [(100u32, 300u32, 200u32), (60000, 100, 5636), (65000, 100, 636)] {
+    for (a, b, expected) in [
+        (100u32, 300u32, 200u32),
+        (60000, 100, 5636),
+        (65000, 100, 636),
+    ] {
         let bam_res = inst
             .call_args(
                 "bam16_wrap_delta",
@@ -485,7 +511,10 @@ fn std_math_functions_verified_semantically_in_wasmtime() {
     let dot_res = inst
         .call_args(
             "v128_dot_lane0",
-            &[wrela_host::ReturnVal::V128(v200), wrela_host::ReturnVal::V128(v200)],
+            &[
+                wrela_host::ReturnVal::V128(v200),
+                wrela_host::ReturnVal::V128(v200),
+            ],
             100_000,
         )
         .unwrap()
@@ -499,7 +528,10 @@ fn std_math_functions_verified_semantically_in_wasmtime() {
     let swiz = inst
         .call_args(
             "v128_swizzle_lut",
-            &[wrela_host::ReturnVal::V128(lut), wrela_host::ReturnVal::V128(idx)],
+            &[
+                wrela_host::ReturnVal::V128(lut),
+                wrela_host::ReturnVal::V128(idx),
+            ],
             100_000,
         )
         .unwrap()
@@ -557,23 +589,40 @@ fn std_dst_prng_helpers_are_bit_exact_and_non_degenerate() {
         z ^ (z >> 31)
     };
     let ref_pcg64 = |st: u64| -> u64 {
-        st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        st.wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407)
     };
 
     for seed in [0u64, 1, 42, 12345, 0xdead_beef_cafe_babe, u64::MAX] {
         let sm = inst
-            .call_args("splitmix64_mix", &[wrela_host::ReturnVal::I64(seed)], 500_000)
+            .call_args(
+                "splitmix64_mix",
+                &[wrela_host::ReturnVal::I64(seed)],
+                500_000,
+            )
             .unwrap()
             .return_val
             .unwrap();
-        assert_eq!(sm, wrela_host::ReturnVal::I64(ref_sm64(seed)), "splitmix64_mix({seed})");
+        assert_eq!(
+            sm,
+            wrela_host::ReturnVal::I64(ref_sm64(seed)),
+            "splitmix64_mix({seed})"
+        );
 
         let pcg = inst
-            .call_args("pcg64_advance", &[wrela_host::ReturnVal::I64(seed)], 500_000)
+            .call_args(
+                "pcg64_advance",
+                &[wrela_host::ReturnVal::I64(seed)],
+                500_000,
+            )
             .unwrap()
             .return_val
             .unwrap();
-        assert_eq!(pcg, wrela_host::ReturnVal::I64(ref_pcg64(seed)), "pcg64_advance({seed})");
+        assert_eq!(
+            pcg,
+            wrela_host::ReturnVal::I64(ref_pcg64(seed)),
+            "pcg64_advance({seed})"
+        );
     }
     // Canonical vector check: SplitMix64(0) == 0xe220a8397b1dcdaf
     assert_eq!(ref_sm64(0), 0xe220_a839_7b1d_cdaf);
@@ -638,12 +687,19 @@ fn std_dst_prng_helpers_are_bit_exact_and_non_degenerate() {
     for seed in 0u64..16 {
         let mut inp = [0u8; wrela_host::INPUT_SIZE];
         wrela_cli::fill_seed_input(&mut inp, seed, 0);
-        inst.load_buffers(&[0u8; wrela_host::STATE_SIZE], &inp).unwrap();
-        let res = inst.call_zero_args("test_dst_prng_and_morton", 200_000).unwrap();
+        inst.load_buffers(&[0u8; wrela_host::STATE_SIZE], &inp)
+            .unwrap();
+        let res = inst
+            .call_zero_args("test_dst_prng_and_morton", 200_000)
+            .unwrap();
         assert_eq!(res.return_val, Some(wrela_host::ReturnVal::I32(0)));
         hashes.insert(res.state_hash);
     }
-    assert!(hashes.len() >= 14, "PRNG state hashes collapsed: {}", hashes.len());
+    assert!(
+        hashes.len() >= 14,
+        "PRNG state hashes collapsed: {}",
+        hashes.len()
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -671,8 +727,15 @@ fn wrela_test_negative_eval_mutation_and_broken_rewind_and_default_bench() {
     )
     .unwrap();
     let out1 = Command::new(wrela_bin())
-        .args(["test",
-            "--internal-core-ir", mut_src.to_str().unwrap(), "--seeds", "4", "--ticks", "2"])
+        .args([
+            "test",
+            "--internal-core-ir",
+            mut_src.to_str().unwrap(),
+            "--seeds",
+            "4",
+            "--ticks",
+            "2",
+        ])
         .current_dir(&root)
         .output()
         .expect("run bad eval test");
@@ -734,7 +797,11 @@ fn wrela_test_negative_eval_mutation_and_broken_rewind_and_default_bench() {
         .current_dir(&root)
         .output()
         .expect("run default bench");
-    assert!(out3.status.success(), "default bench failed: {}", String::from_utf8_lossy(&out3.stderr));
+    assert!(
+        out3.status.success(),
+        "default bench failed: {}",
+        String::from_utf8_lossy(&out3.stderr)
+    );
     let j3: serde_json::Value = serde_json::from_slice(&out3.stdout).unwrap();
     assert_eq!(j3["ok"], true);
     assert!(j3["fuel_per_call"].as_u64().unwrap() > 0);
@@ -747,8 +814,15 @@ fn wrela_test_negative_eval_mutation_and_broken_rewind_and_default_bench() {
     )
     .unwrap();
     let out4 = Command::new(wrela_bin())
-        .args(["test",
-            "--internal-core-ir", nz_src.to_str().unwrap(), "--seeds", "2", "--ticks", "1"])
+        .args([
+            "test",
+            "--internal-core-ir",
+            nz_src.to_str().unwrap(),
+            "--seeds",
+            "2",
+            "--ticks",
+            "1",
+        ])
         .current_dir(&root)
         .output()
         .expect("run nonzero return test");

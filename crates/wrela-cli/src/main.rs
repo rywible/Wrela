@@ -12,8 +12,8 @@ use std::path::PathBuf;
 use std::process::{Command, ExitCode};
 use wrela_cli::{
     compile_both_via_oracle, compile_via_oracle, compile_wgsl_via_oracle, discover_wrela_dst,
-    discover_wrela_exec, run_bench_with_layout, run_gpu_bench, run_scaling_bench, run_test_replay,
-    run_test_spray_with_layout, BuildOptions, TestSprayOptions,
+    discover_wrela_exec, run_bench_with_layout, run_gpu_bench, run_scaling_bench_with_layout,
+    run_test_replay_with_layout, run_test_spray_with_layout, BuildOptions, TestSprayOptions,
 };
 use wrela_tune::{tune_source, CpuTarget, OracleClient, TraceFileJson, TuneConfig};
 
@@ -624,9 +624,10 @@ fn cmd_test(args: &[String]) -> ExitCode {
             eprintln!("error: --rewind-to ({rt}) must be <= --dump-tick ({dt})");
             return ExitCode::from(2);
         }
-        match run_test_replay(
+        match run_test_replay_with_layout(
             &built.wasm_bytes,
             &built.mode,
+            built.host_layout(),
             seed,
             dt,
             rt,
@@ -806,9 +807,10 @@ fn cmd_bench(args: &[String]) -> ExitCode {
         }
     };
     if scaling_mode {
-        return match run_scaling_bench(
+        return match run_scaling_bench_with_layout(
             &built.wasm_bytes,
             &built.mode,
+            built.host_layout(),
             fn_name.as_deref(),
             iters,
             clone_iters,

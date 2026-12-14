@@ -9,7 +9,7 @@ fn usage() {
         "usage: wrela-tune --source <file.Wrela> [--trace-file <trace.json>] [--out <winner.wasm>]\n\
          \x20                 [--target <apple-m4|rpi5|generic-x86_64>] [--fn <name>]\n\
          \x20                 [--hot-kernel <k1,k2>] [--top-k <1..100>] [--repeats <N>]\n\
-         \x20                 [--strict-prod] [--emit-lean-schedule <file.lean>] [--oracle <bin>]"
+         \x20                 [--strict-prod] [--emit-lean-schedule <file.lean>] [--internal-core-ir] [--oracle <bin>]"
     );
 }
 
@@ -102,6 +102,9 @@ fn main() -> ExitCode {
             }
             "--strict-prod" => {
                 cfg.strict_prod = true;
+            }
+            "--internal-core-ir" => {
+                cfg.internal_core_ir = true;
             }
             other => {
                 eprintln!("error: unknown argument {other:?}");
