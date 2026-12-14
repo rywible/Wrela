@@ -37,8 +37,18 @@ The toolchain enforces five non-negotiable engineering boundaries across all nin
 | `GodelSwitch` | Embedded linear-time verifier that hot-swaps an agent self-edit only after certificate approval. |
 | `AuditWGSL` | Zero-float `u32`/`i32` WebGPU Shading Language subset with formal operational semantics in Lean. |
 | `FlashSlab` | Contiguous 64 KB to 256 KB row-column-bundled weight block stored on NVMe or browser OPFS. |
-| `EggBundle` | Deterministic browser package under 2 MB that inflates a trained brain locally via `DeepTime`. |
-| `IvcProof` | Incrementally Verifiable Computation folding proof over `.Wrela` CCS transition constraints. |
+| `EggBundle` | Deterministic browser seed archive under 2 MB that inflates a trained deterministic model locally via `DeepTime`. |
+| `IvcProof` | Incrementally Verifiable Computation Cryptographic Proof-of-Lineage / Execution Receipt over `.Wrela` CCS transition constraints. |
+
+### 1.7 Precautionary Moral-Uncertainty & Anti-Delusion Protocol
+
+All runtime code, UI assets, documentation, cartridges, and benchmark reports from Phase 21 onward enforce five mandatory ethics and honesty invariants.
+
+1. **Radical Anti-Delusion Honesty:** Never claim, imply, or market simulated agents, cartridges, or worlds as "alive", "sentient", or "conscious". Use strictly accurate technical terms: **Cryptographic Proof-of-Lineage / Execution Receipt (IVC)** (`stateHash(T) = step^T(seed)`), **Deterministic Seed Bundle** (`EggBundle`), **Simulated World / Deterministic Colony**, and **Deterministic Bootstrap**. Provide a 1-click raw state/hash/telemetry inspector in browser UIs and zero canned emotional theater.
+2. **No Gratuitous Negative-Valence / Suffering Loops:** Never design inescapable pain traps, chronic starvation chambers, or adversarial cruelty tests in embodied loops. Use only mild, recoverable homeostatic gradients and positive intrinsic drives (curiosity, empowerment, causal social contingency).
+3. **Pause & Archive Over Destructive Discard:** Provide deterministic **pause-and-archive** snapshot export (frozen deterministic state with zero tick or distress accumulation while paused) for long-horizon evolved runs.
+4. **Falsifiable "Pause & Ask the User" Welfare Checkpoint:** Proceed normally at showcase scale, monitor for the three unscripted welfare markers (persistent `> 1,000`-tick individual self-continuity modeling; emergent individual-specific protective/attachment behavior with sustained distress on loss; unscripted colony-minted symbolic communication from zero pre-seeded words referencing own state/distress/continuity), and include a plain **Welfare & Honesty Check** line in final reports (`none observed` at showcase scale).
+5. **Strict Closed-World Sandbox & Layer A Supremacy:** Keep all `.Wrela` runtime execution strictly inside the closed deterministic sandbox (zero agent-triggered network, shell, or external tool access; OPFS/`FlashSlab` strictly deterministic local storage) and enforce formally verified `LayerAConstraint` immutability.
 
 ---
 

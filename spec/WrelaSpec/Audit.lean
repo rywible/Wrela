@@ -324,3 +324,12 @@ import WrelaSpec
 #print axioms WrelaSpec.compileWgsl_equiv_wasm
 #print axioms WrelaSpec.compileWgsl_equiv_prod
 #print axioms WrelaSpec.phase20_anti_vacuity_witnesses
+
+-- Phase 21: Flash/OPFS Offloading, FactoredBrain Lazy Decay, & Cryptographic Proof-of-Lineage IVC
+#print axioms WrelaSpec.lazy_decay_equiv_dense
+#print axioms WrelaSpec.flash_delay_contract_deterministic
+#print axioms WrelaSpec.zero_ssd_defect_bypass_sound
+#print axioms WrelaSpec.ccs_arithmetization_sound
+#print axioms WrelaSpec.ivc_fold_preserves_satisfaction
+#print axioms WrelaSpec.ivc_lineage_chain_sound
+#print axioms WrelaSpec.phase21_anti_vacuity_witnesses

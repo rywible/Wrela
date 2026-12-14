@@ -406,7 +406,7 @@ pub fn run_gpu_bench(
     // Parallel tier-l + 3D SDF burst benchmark on GPU vs single-threaded CPU
     let burst_cfg = wrela_gpu::ParallelBurstConfig {
         num_lanes: 32768,
-        burst_steps: 96,
+        burst_steps: 192,
         seed: 42,
     };
     let cpu_t0 = Instant::now();
