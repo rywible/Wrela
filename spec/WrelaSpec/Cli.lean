@@ -2819,7 +2819,15 @@ private def parseJsonStringChars : Nat → List Char → List Char → Option (S
   | 0, _, _ => none
   | _ + 1, [], _ => none
   | _ + 1, '"' :: rest, acc => some (String.ofList acc.reverse, rest)
-  | f + 1, '\\' :: c :: rest, acc => parseJsonStringChars f rest (c :: acc)
+  | f + 1, '\\' :: '"' :: rest, acc => parseJsonStringChars f rest ('"' :: acc)
+  | f + 1, '\\' :: '\\' :: rest, acc => parseJsonStringChars f rest ('\\' :: acc)
+  | f + 1, '\\' :: '/' :: rest, acc => parseJsonStringChars f rest ('/' :: acc)
+  | f + 1, '\\' :: 'b' :: rest, acc => parseJsonStringChars f rest (Char.ofNat 8 :: acc)
+  | f + 1, '\\' :: 'f' :: rest, acc => parseJsonStringChars f rest (Char.ofNat 12 :: acc)
+  | f + 1, '\\' :: 'n' :: rest, acc => parseJsonStringChars f rest ('\n' :: acc)
+  | f + 1, '\\' :: 'r' :: rest, acc => parseJsonStringChars f rest ('\r' :: acc)
+  | f + 1, '\\' :: 't' :: rest, acc => parseJsonStringChars f rest ('\t' :: acc)
+  | _ + 1, '\\' :: _, _ => none
   | f + 1, c :: rest, acc => parseJsonStringChars f rest (c :: acc)
 
 private def parseJsonNumChars : List Char → List Char → String × List Char
@@ -2835,42 +2843,44 @@ private def parseMiniJson : Nat → List Char → Option (MiniJson × List Char)
       | '"' :: rest =>
           (parseJsonStringChars (f + 1) rest []).map fun (s, r) => (.str s, r)
       | '[' :: rest =>
-          let rec goArr : Nat → List Char → List MiniJson → Option (List MiniJson × List Char)
-            | 0, _, _ => none
-            | k + 1, cs1, acc =>
-                match skipWsChars cs1 with
-                | ']' :: r => some (acc.reverse, r)
-                | cs2 =>
-                    match parseMiniJson f cs2 with
+          match skipWsChars rest with
+          | ']' :: r => some (.arr [], r)
+          | cs0 =>
+              let rec goArr : Nat → List Char → List MiniJson → Option (List MiniJson × List Char)
+                | 0, _, _ => none
+                | k + 1, cs1, acc =>
+                    match parseMiniJson f cs1 with
                     | none => none
                     | some (v, r1) =>
                         match skipWsChars r1 with
-                        | ',' :: r2 => goArr k r2 (v :: acc)
+                        | ',' :: r2 => goArr k (skipWsChars r2) (v :: acc)
                         | ']' :: r2 => some ((v :: acc).reverse, r2)
                         | _ => none
-          (goArr (f + 1) rest []).map fun (xs, r) => (.arr xs, r)
+              (goArr (f + 1) cs0 []).map fun (xs, r) => (.arr xs, r)
       | '{' :: rest =>
-          let rec goObj : Nat → List Char → List (String × MiniJson) → Option (List (String × MiniJson) × List Char)
-            | 0, _, _ => none
-            | k + 1, cs1, acc =>
-                match skipWsChars cs1 with
-                | '}' :: r => some (acc.reverse, r)
-                | '"' :: r0 =>
-                    match parseJsonStringChars (f + 1) r0 [] with
-                    | none => none
-                    | some (key, r1) =>
-                        match skipWsChars r1 with
-                        | ':' :: r2 =>
-                            match parseMiniJson f r2 with
-                            | none => none
-                            | some (v, r3) =>
-                                match skipWsChars r3 with
-                                | ',' :: r4 => goObj k r4 ((key, v) :: acc)
-                                | '}' :: r4 => some (((key, v) :: acc).reverse, r4)
-                                | _ => none
-                        | _ => none
-                | _ => none
-          (goObj (f + 1) rest []).map fun (kvs, r) => (.obj kvs, r)
+          match skipWsChars rest with
+          | '}' :: r => some (.obj [], r)
+          | cs0 =>
+              let rec goObj : Nat → List Char → List (String × MiniJson) → Option (List (String × MiniJson) × List Char)
+                | 0, _, _ => none
+                | k + 1, cs1, acc =>
+                    match skipWsChars cs1 with
+                    | '"' :: r0 =>
+                        match parseJsonStringChars (f + 1) r0 [] with
+                        | none => none
+                        | some (key, r1) =>
+                            match skipWsChars r1 with
+                            | ':' :: r2 =>
+                                match parseMiniJson f r2 with
+                                | none => none
+                                | some (v, r3) =>
+                                    match skipWsChars r3 with
+                                    | ',' :: r4 => goObj k r4 ((key, v) :: acc)
+                                    | '}' :: r4 => some (((key, v) :: acc).reverse, r4)
+                                    | _ => none
+                            | _ => none
+                    | _ => none
+              (goObj (f + 1) cs0 []).map fun (kvs, r) => (.obj kvs, r)
       | cs1 =>
           let (numS, r) := parseJsonNumChars cs1 []
           if numS.isEmpty then none
@@ -2991,6 +3001,29 @@ def checkLawCertCmd (args : List String) : IO UInt32 := do
   | _, _ =>
       usage "check-law-cert --source F --law L (--cert-json J | --cert-file P)"
 
+private def intListJsonCli (xs : List Int) : String :=
+  "[" ++ String.intercalate "," (xs.map toString) ++ "]"
+
+private def intMatJsonCli (m : List (List Int)) : String :=
+  "[" ++ String.intercalate "," (m.map intListJsonCli) ++ "]"
+
+private def declLawProblemJson : DeclLawProblem → String
+  | .farkas lawName dim stepMat stepBias initState (lawCoeffs, lawBias) =>
+      "{\"kind\":\"farkas\",\"law\":\"" ++ escapeJson lawName ++
+      "\",\"dim\":" ++ toString dim ++
+      ",\"stepMat\":" ++ intMatJsonCli stepMat ++
+      ",\"stepBias\":" ++ intListJsonCli stepBias ++
+      ",\"initState\":" ++ intListJsonCli initState ++
+      ",\"lawCoeffs\":" ++ intListJsonCli lawCoeffs ++
+      ",\"lawBias\":" ++ toString lawBias ++ "}"
+  | .sos lawName dim T z0 Q boundL =>
+      "{\"kind\":\"sos\",\"law\":\"" ++ escapeJson lawName ++
+      "\",\"dim\":" ++ toString dim ++
+      ",\"T\":" ++ intMatJsonCli T ++
+      ",\"z0\":" ++ intListJsonCli z0 ++
+      ",\"Q\":" ++ intMatJsonCli Q ++
+      ",\"boundL\":" ++ toString boundL ++ "}"
+
 /-- Phase 31 automatic static `law` prover for `.Wrela 2.0` worlds:
     `wrela-oracle prove-laws --source F` -/
 def proveLawsCmd (args : List String) : IO UInt32 := do
@@ -3012,6 +3045,11 @@ def proveLawsCmd (args : List String) : IO UInt32 := do
                 return 1
               else
                 let results := autoProveFluxLaws prog
+                let provedNames := results.filterMap fun (nm, c?) =>
+                  if c?.isSome then some nm else none
+                let problems := (extractLawProblems prog).filter fun pr =>
+                  let nm := match pr with | .farkas n .. => n | .sos n .. => n
+                  !provedNames.contains nm
                 let lawObjs := results.map fun (nm, cert?) =>
                   match cert? with
                   | some c =>
@@ -3026,16 +3064,18 @@ def proveLawsCmd (args : List String) : IO UInt32 := do
                 IO.println ("{\"ok\":true,\"world\":\"" ++ escapeJson prog.name ++
                   "\",\"totalLaws\":" ++ toString results.length ++
                   ",\"provedLaws\":" ++ toString provedCnt ++
-                  ",\"laws\":[" ++ String.intercalate "," lawObjs ++ "]}")
+                  ",\"laws\":[" ++ String.intercalate "," lawObjs ++
+                  "],\"lawProblems\":[" ++ String.intercalate "," (problems.map declLawProblemJson) ++ "]}")
                 return 0
   | none =>
       usage "prove-laws --source F"
 
 /-- Phase 31 certified $O(1)$-memory reversible adjoint compiler:
-    `wrela-oracle lower-adjoint --source F [--out W] [--wgsl-out G]` -/
+    `wrela-oracle lower-adjoint --source F [--loss P] [--out W] [--wgsl-out G]` -/
 def lowerAdjointCmd (args : List String) : IO UInt32 := do
   match flagVal args "--source" with
   | some srcPath =>
+      let lossProbe? := flagVal args "--loss"
       let bs ← IO.FS.readBinFile srcPath
       match declLex bs with
       | none =>
@@ -3047,9 +3087,9 @@ def lowerAdjointCmd (args : List String) : IO UInt32 := do
               IO.println "{\"ok\":false,\"stage\":\"decl-parse\"}"
               return 1
           | some (prog, _) =>
-              match lowerReversibleAdjointAuto prog with
+              match lowerReversibleAdjointAuto prog lossProbe? with
               | none =>
-                  IO.println "{\"ok\":true,\"accepted\":false,\"stage\":\"lower-adjoint\",\"reason\":\"world is not in certified reversible linear/affine AD fragment\"}"
+                  IO.println "{\"ok\":true,\"accepted\":false,\"stage\":\"lower-adjoint\",\"reason\":\"world or requested loss probe is not in certified reversible linear/affine AD fragment\"}"
                   return 2
               | some (L, adProg, cp) =>
                   let wasmBytes := compileDevLayoutBytes L false cp
@@ -3091,7 +3131,7 @@ def lowerAdjointCmd (args : List String) : IO UInt32 := do
                       IO.println "{\"ok\":false,\"accepted\":false,\"stage\":\"compile-adjoint\"}"
                       return 1
   | none =>
-      usage "lower-adjoint --source F [--out W] [--wgsl-out G]"
+      usage "lower-adjoint --source F [--loss P] [--out W] [--wgsl-out G]"
 
 def cliMain (args : List String) : IO UInt32 :=
   match args with

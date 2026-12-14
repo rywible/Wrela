@@ -21,7 +21,8 @@ use wrela_tune::gpu_miner::{
     run_gpu_miner, run_recursive_wrelac_bootstrap, save_checkpoint_atomic, MinerConfig,
 };
 use wrela_tune::invariant_solver::{
-    lower_adjoint_via_oracle, prove_world_laws_via_oracle, verify_law_cert_via_oracle,
+    auto_solve_farkas_problem, auto_solve_sos_problem, lower_adjoint_via_oracle,
+    prove_world_laws_via_oracle, verify_law_cert_via_oracle, LawProblemJson,
 };
 use wrela_tune::{tune_source, CpuTarget, OracleClient, TraceFileJson, TuneConfig};
 
@@ -39,6 +40,29 @@ fn usage() {
          \x20 prove <file.Wrela> [--cert-law L --cert-file P] [--oracle BIN]\n\
          \x20 grad  <file.Wrela> --ticks T [--loss <probe>] [--gpu] [--oracle BIN]"
     );
+}
+
+struct TempDirGuard {
+    path: PathBuf,
+}
+
+impl TempDirGuard {
+    fn new(prefix: &str) -> Result<Self, String> {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let path = std::env::temp_dir().join(format!("{prefix}_{}_{}", std::process::id(), nanos));
+        std::fs::create_dir_all(&path)
+            .map_err(|e| format!("create temp dir {}: {e}", path.display()))?;
+        Ok(Self { path })
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
 }
 
 fn next_val<'a>(args: &'a [String], i: &mut usize, flag: &str) -> Result<&'a str, String> {
@@ -1095,39 +1119,98 @@ fn cmd_prove(args: &[String]) -> ExitCode {
         }
     };
 
-    if let (Some(law), Some(cf)) = (cert_law, cert_file) {
-        let cert_json = match std::fs::read_to_string(&cf) {
-            Ok(s) => s,
-            Err(e) => {
-                eprintln!("error: read cert file {}: {e}", cf.display());
-                return ExitCode::from(1);
-            }
-        };
-        match verify_law_cert_via_oracle(oracle.bin_path(), &src, &law, &cert_json) {
-            Ok(rep) => {
-                println!(
-                    "world={} law={} family={} accepted={} items={}->{}",
-                    rep.world, rep.law, rep.family, rep.accepted, rep.orig_items, rep.elided_items
-                );
-                return if rep.ok && rep.accepted {
-                    ExitCode::SUCCESS
-                } else {
-                    ExitCode::from(2)
-                };
-            }
-            Err(e) => {
-                eprintln!("error: {e}");
-                return ExitCode::from(1);
+    match (cert_law, cert_file) {
+        (Some(_), None) | (None, Some(_)) => {
+            eprintln!("error: --cert-law and --cert-file must be provided together");
+            return ExitCode::from(2);
+        }
+        (Some(law), Some(cf)) => {
+            let cert_json = match std::fs::read_to_string(&cf) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("error: read cert file {}: {e}", cf.display());
+                    return ExitCode::from(1);
+                }
+            };
+            match verify_law_cert_via_oracle(oracle.bin_path(), &src, &law, &cert_json) {
+                Ok(rep) => {
+                    println!(
+                        "world={} law={} family={} accepted={} items={}->{}",
+                        rep.world,
+                        rep.law,
+                        rep.family,
+                        rep.accepted,
+                        rep.orig_items,
+                        rep.elided_items
+                    );
+                    return if rep.ok && rep.accepted {
+                        ExitCode::SUCCESS
+                    } else {
+                        ExitCode::from(2)
+                    };
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::from(1);
+                }
             }
         }
+        (None, None) => {}
     }
 
     match prove_world_laws_via_oracle(oracle.bin_path(), &src) {
-        Ok(rep) => {
+        Ok(mut rep) => {
             if !rep.ok {
                 eprintln!("error: wrela-oracle prove-laws failed");
                 return ExitCode::from(1);
             }
+            // Synthesize Farkas / SOS certificates in untrusted Rust for any extracted pure-numeric
+            // law problems and submit them back to Lean's kernel checker (`check-law-cert`).
+            for prob in &rep.law_problems {
+                let (law_name, fam_label, cert_json_opt) = match prob {
+                    LawProblemJson::Farkas {
+                        law,
+                        dim,
+                        step_mat,
+                        step_bias,
+                        init_state,
+                        law_coeffs,
+                        law_bias,
+                    } => {
+                        let c = auto_solve_farkas_problem(
+                            *dim, step_mat, step_bias, init_state, law_coeffs, *law_bias,
+                        )
+                        .and_then(|cert| serde_json::to_string(&cert).ok());
+                        (law.as_str(), "farkas", c)
+                    }
+                    LawProblemJson::Sos {
+                        law,
+                        dim,
+                        t,
+                        z0,
+                        q,
+                        bound_l,
+                    } => {
+                        let c = auto_solve_sos_problem(*dim, t, z0, q, *bound_l)
+                            .and_then(|cert| serde_json::to_string(&cert).ok());
+                        (law.as_str(), "sos", c)
+                    }
+                };
+                if let Some(cert_json) = cert_json_opt {
+                    if let Ok(chk) =
+                        verify_law_cert_via_oracle(oracle.bin_path(), &src, law_name, &cert_json)
+                    {
+                        if chk.ok && chk.accepted {
+                            if let Some(entry) = rep.laws.iter_mut().find(|l| l.law == law_name) {
+                                entry.proved = true;
+                                entry.status = "PROVED ∀ t ∈ ℕ".to_string();
+                                entry.family = Some(fam_label.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            rep.proved_laws = rep.laws.iter().filter(|l| l.proved).count();
             println!(
                 "world={} proved={}/{}",
                 rep.world, rep.proved_laws, rep.total_laws
@@ -1136,6 +1219,8 @@ fn cmd_prove(args: &[String]) -> ExitCode {
                 if let (Some(fam), Some(fld), Some(es)) = (&l.family, &l.field_name, l.expected_sum)
                 {
                     println!("  law {:<24} {} ({fam}: {fld} == {es})", l.law, l.status);
+                } else if let Some(fam) = &l.family {
+                    println!("  law {:<24} {} ({fam})", l.law, l.status);
                 } else {
                     println!("  law {:<24} {}", l.law, l.status);
                 }
@@ -1181,7 +1266,14 @@ fn cmd_grad(args: &[String]) -> ExitCode {
                 v.parse::<u32>()
                     .map_err(|_| format!("invalid --ticks value {v:?}"))
             }) {
-                Ok(v) => ticks = v,
+                Ok(v) if v <= i32::MAX as u32 => ticks = v,
+                Ok(v) => {
+                    eprintln!(
+                        "error: --ticks ({v}) exceeds signed i32::MAX ({}); must be < 2^31",
+                        i32::MAX
+                    );
+                    return ExitCode::from(2);
+                }
                 Err(e) => {
                     eprintln!("error: {e}");
                     return ExitCode::from(2);
@@ -1218,14 +1310,20 @@ fn cmd_grad(args: &[String]) -> ExitCode {
         }
     };
 
-    let tmp_dir = std::env::temp_dir().join(format!("wrela_grad_{}", std::process::id()));
-    let _ = std::fs::create_dir_all(&tmp_dir);
-    let wasm_path = tmp_dir.join("adjoint.wasm");
-    let wgsl_path = tmp_dir.join("adjoint.wgsl");
+    let tmp_guard = match TempDirGuard::new("wrela_grad") {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let wasm_path = tmp_guard.path.join("adjoint.wasm");
+    let wgsl_path = tmp_guard.path.join("adjoint.wgsl");
 
     let rep = match lower_adjoint_via_oracle(
         oracle.bin_path(),
         &src,
+        loss_probe.as_deref(),
         Some(&wasm_path),
         Some(&wgsl_path),
     ) {
@@ -1236,7 +1334,10 @@ fn cmd_grad(args: &[String]) -> ExitCode {
         }
     };
     if !rep.ok || !rep.accepted {
-        eprintln!("error: world is not in the certified reversible AD fragment");
+        eprintln!(
+            "error: world or requested loss probe ({}) is not in the certified reversible AD fragment",
+            loss_probe.as_deref().unwrap_or("default")
+        );
         return ExitCode::from(2);
     }
 
@@ -1366,7 +1467,6 @@ fn cmd_grad(args: &[String]) -> ExitCode {
         gpu_parity = format!("bit-exact ({})", gpu.device_info().name);
     }
 
-    let _ = std::fs::remove_dir_all(&tmp_dir);
     println!(
         "world={} ticks={} loss_probe={} loss={} scratchBytes={} (O(1)) stateHashBefore={:#018x} stateHashAfter={:#018x} rewindExact=true gpu={}",
         rep.world,

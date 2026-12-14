@@ -110,6 +110,38 @@ pub struct LawProofEntry {
     pub expected_sum: Option<u64>,
 }
 
+/// Pure numeric Farkas / SOS synthesis problem extracted by Lean (`wrela-oracle prove-laws`)
+/// so Rust stays 100% syntax-blind on `.Wrela 2.0` source.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum LawProblemJson {
+    Farkas {
+        law: String,
+        dim: usize,
+        #[serde(rename = "stepMat")]
+        step_mat: Vec<Vec<i64>>,
+        #[serde(rename = "stepBias")]
+        step_bias: Vec<i64>,
+        #[serde(rename = "initState")]
+        init_state: Vec<i64>,
+        #[serde(rename = "lawCoeffs")]
+        law_coeffs: Vec<i64>,
+        #[serde(rename = "lawBias")]
+        law_bias: i64,
+    },
+    Sos {
+        law: String,
+        dim: usize,
+        #[serde(rename = "T")]
+        t: Vec<Vec<i64>>,
+        z0: Vec<i64>,
+        #[serde(rename = "Q")]
+        q: Vec<Vec<i64>>,
+        #[serde(rename = "boundL")]
+        bound_l: i64,
+    },
+}
+
 /// Response from `wrela-oracle prove-laws`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -123,6 +155,8 @@ pub struct ProveLawsReport {
     pub proved_laws: usize,
     #[serde(default)]
     pub laws: Vec<LawProofEntry>,
+    #[serde(default)]
+    pub law_problems: Vec<LawProblemJson>,
 }
 
 /// Response from `wrela-oracle lower-adjoint`.
@@ -168,64 +202,131 @@ pub struct LowerAdjointReport {
     pub wgsl_zero_float_audit: bool,
 }
 
-fn gcd_i128(mut a: i128, mut b: i128) -> i128 {
-    a = a.abs();
-    b = b.abs();
+fn gcd_i128(mut a: i128, mut b: i128) -> Option<i128> {
+    a = a.checked_abs()?;
+    b = b.checked_abs()?;
     while b != 0 {
         let t = a % b;
         a = b;
         b = t;
     }
-    if a == 0 {
-        1
-    } else {
-        a
-    }
+    Some(if a == 0 { 1 } else { a })
 }
 
-fn lcm_i128(a: i128, b: i128) -> i128 {
+fn lcm_i128(a: i128, b: i128) -> Option<i128> {
     if a == 0 || b == 0 {
-        return 1;
+        return Some(1);
     }
-    (a.abs() / gcd_i128(a, b)) * b.abs()
+    let aa = a.checked_abs()?;
+    let bb = b.checked_abs()?;
+    let g = gcd_i128(aa, bb)?;
+    (aa / g).checked_mul(bb)
 }
 
-fn dot_i128(a: &[i64], b: &[i64]) -> i128 {
-    a.iter()
-        .zip(b.iter())
-        .map(|(&x, &y)| x as i128 * y as i128)
-        .sum()
+fn dot_i128(a: &[i64], b: &[i64]) -> Option<i128> {
+    if a.len() != b.len() {
+        return None;
+    }
+    let mut s = 0i128;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        let prod = (x as i128).checked_mul(y as i128)?;
+        s = s.checked_add(prod)?;
+    }
+    Some(s)
+}
+
+fn is_rect_i64(rows: usize, cols: usize, m: &[Vec<i64>]) -> bool {
+    m.len() == rows && m.iter().all(|r| r.len() == cols)
 }
 
 /// Pullback `target(M x + d) = (M^T target.coeffs) · x + (target.coeffs · d + target.bias)`.
-fn pullback_aff(step_mat: &[Vec<i64>], step_bias: &[i64], target: &AffTermJson) -> AffTermJson {
+fn pullback_aff(step_mat: &[Vec<i64>], step_bias: &[i64], target: &AffTermJson) -> Option<AffTermJson> {
     let dim = step_bias.len();
+    if !is_rect_i64(dim, dim, step_mat) || target.coeffs.len() != dim {
+        return None;
+    }
     let mut coeffs = vec![0i64; dim];
     for col in 0..dim {
         let mut s: i128 = 0;
         for row in 0..dim {
-            s += target.coeffs[row] as i128 * step_mat[row][col] as i128;
+            let prod = (target.coeffs[row] as i128).checked_mul(step_mat[row][col] as i128)?;
+            s = s.checked_add(prod)?;
         }
-        coeffs[col] = s as i64;
+        coeffs[col] = i64::try_from(s).ok()?;
     }
-    let bias = (dot_i128(&target.coeffs, step_bias) + target.bias as i128) as i64;
-    AffTermJson { coeffs, bias }
+    let dot = dot_i128(&target.coeffs, step_bias)?;
+    let bias = i64::try_from(dot.checked_add(target.bias as i128)?).ok()?;
+    Some(AffTermJson { coeffs, bias })
 }
 
-/// Solve `sum_i w_i * invs[i].coeffs = denom * target.coeffs` with `w_i >= 0`, `denom > 0`,
-/// and `sum_i w_i * invs[i].bias <= denom * target.bias`.
-///
-/// Uses exact rational Gaussian elimination (when square/full-rank) with fallback to
-/// bounded exact integer multiplier search (`denom in 1..=16`). Zero floats!
-fn solve_farkas_implication(
+/// Exact closed-form Farkas solver when `invs` contains signed coordinate-axis bounds
+/// `e_k · x + u_k >= 0` and `-e_k · x + v_k >= 0` for each coordinate `k` where `target.coeffs[k] != 0`.
+fn solve_farkas_axis_bounds(
     dim: usize,
     invs: &[AffTermJson],
     target: &AffTermJson,
 ) -> Option<(Vec<i64>, i64)> {
     let m = invs.len();
-    // 1. Exact rational elimination when `m == dim` (common non-degenerate basis case).
+    let mut weights = vec![0i64; m];
+    let mut w_const = 0i128;
+    for d in 0..dim {
+        let c = target.coeffs[d];
+        if c == 0 {
+            continue;
+        }
+        let want_sign: i64 = if c > 0 { 1 } else { -1 };
+        let mag: i64 = c.checked_abs()?;
+        // Find the sharpest unit-axis invariant with `coeffs == want_sign * e_d` (smallest bias).
+        let mut best: Option<(usize, i64)> = None;
+        for (idx, inv) in invs.iter().enumerate() {
+            if inv.coeffs.len() != dim {
+                return None;
+            }
+            let is_unit = inv.coeffs[d] == want_sign
+                && inv
+                    .coeffs
+                    .iter()
+                    .enumerate()
+                    .all(|(k, &v)| k == d || v == 0);
+            if is_unit {
+                match best {
+                    None => best = Some((idx, inv.bias)),
+                    Some((_, b_cur)) if inv.bias < b_cur => best = Some((idx, inv.bias)),
+                    _ => {}
+                }
+            }
+        }
+        let (idx, b) = best?;
+        weights[idx] = weights[idx].checked_add(mag)?;
+        let term = (mag as i128).checked_mul(b as i128)?;
+        w_const = w_const.checked_add(term)?;
+    }
+    if w_const <= target.bias as i128 {
+        Some((weights, 1))
+    } else {
+        None
+    }
+}
+
+/// Solve `sum_i w_i * invs[i].coeffs = denom * target.coeffs` with `w_i >= 0`, `denom > 0`,
+/// and `sum_i w_i * invs[i].bias <= denom * target.bias`.
+///
+/// Uses:
+/// 1. Exact closed-form coordinate-axis bound decomposition (arbitrary dimension `dim`, O(n)),
+/// 2. Exact rational Gaussian elimination when `m == dim` (checked `i128`),
+/// 3. Bounded exact integer multiplier search (`m <= 4`, `denom in 1..=8`). Zero floats!
+fn solve_farkas_implication(
+    dim: usize,
+    invs: &[AffTermJson],
+    target: &AffTermJson,
+) -> Option<(Vec<i64>, i64)> {
+    if let Some(res) = solve_farkas_axis_bounds(dim, invs, target) {
+        return Some(res);
+    }
+
+    let m = invs.len();
+    // 2. Exact rational elimination when `m == dim` (common non-degenerate basis case).
     if m == dim && dim > 0 {
-        // Solve A * w = target.coeffs where column j of A is invs[j].coeffs
         let mut num = vec![vec![0i128; dim + 1]; dim];
         let mut den = vec![vec![1i128; dim + 1]; dim];
         for r in 0..dim {
@@ -235,7 +336,8 @@ fn solve_farkas_implication(
             num[r][dim] = target.coeffs[r] as i128;
         }
         let mut singular = false;
-        for col in 0..dim {
+        let mut overflow = false;
+        'elim: for col in 0..dim {
             let Some(piv) = (col..dim).find(|&r| num[r][col] != 0) else {
                 singular = true;
                 break;
@@ -250,72 +352,145 @@ fn solve_farkas_implication(
                 }
                 let fn_ = num[r][col];
                 let fd_ = den[r][col];
-                // factor = (fn_/fd_) / (pn/pd) = (fn_*pd) / (fd_*pn)
-                let mut fac_n = fn_ * pd;
-                let mut fac_d = fd_ * pn;
+                let (Some(mut fac_n), Some(mut fac_d)) = (fn_.checked_mul(pd), fd_.checked_mul(pn))
+                else {
+                    overflow = true;
+                    break 'elim;
+                };
                 if fac_d < 0 {
-                    fac_n = -fac_n;
-                    fac_d = -fac_d;
+                    let (Some(n2), Some(d2)) = (fac_n.checked_neg(), fac_d.checked_neg()) else {
+                        overflow = true;
+                        break 'elim;
+                    };
+                    fac_n = n2;
+                    fac_d = d2;
                 }
-                let g = gcd_i128(fac_n, fac_d);
+                let Some(g) = gcd_i128(fac_n, fac_d) else {
+                    overflow = true;
+                    break 'elim;
+                };
                 fac_n /= g;
                 fac_d /= g;
                 for c in col..=dim {
-                    // row[r][c] -= (fac_n/fac_d) * (num[col][c]/den[col][c])
-                    let sub_n = fac_n * num[col][c];
-                    let sub_d = fac_d * den[col][c];
-                    let mut rn = num[r][c] * sub_d - sub_n * den[r][c];
-                    let mut rd = den[r][c] * sub_d;
+                    let (Some(sub_n), Some(sub_d)) =
+                        (fac_n.checked_mul(num[col][c]), fac_d.checked_mul(den[col][c]))
+                    else {
+                        overflow = true;
+                        break 'elim;
+                    };
+                    let (Some(lhs), Some(rhs), Some(mut rd)) = (
+                        num[r][c].checked_mul(sub_d),
+                        sub_n.checked_mul(den[r][c]),
+                        den[r][c].checked_mul(sub_d),
+                    ) else {
+                        overflow = true;
+                        break 'elim;
+                    };
+                    let Some(mut rn) = lhs.checked_sub(rhs) else {
+                        overflow = true;
+                        break 'elim;
+                    };
                     if rd < 0 {
-                        rn = -rn;
-                        rd = -rd;
+                        let (Some(n2), Some(d2)) = (rn.checked_neg(), rd.checked_neg()) else {
+                            overflow = true;
+                            break 'elim;
+                        };
+                        rn = n2;
+                        rd = d2;
                     }
-                    let gr = gcd_i128(rn, rd);
+                    let Some(gr) = gcd_i128(rn, rd) else {
+                        overflow = true;
+                        break 'elim;
+                    };
                     num[r][c] = rn / gr;
                     den[r][c] = rd / gr;
                 }
             }
         }
-        if !singular {
+        if !singular && !overflow {
             let mut w_num = vec![0i128; dim];
             let mut w_den = vec![1i128; dim];
             let mut common_den = 1i128;
-            let mut all_nonneg = true;
+            let mut ok = true;
             for r in 0..dim {
-                let mut rn = num[r][dim] * den[r][r];
-                let mut rd = den[r][dim] * num[r][r];
-                if rd < 0 {
-                    rn = -rn;
-                    rd = -rd;
+                let (Some(mut rn), Some(mut rd)) =
+                    (num[r][dim].checked_mul(den[r][r]), den[r][dim].checked_mul(num[r][r]))
+                else {
+                    ok = false;
+                    break;
+                };
+                if rd == 0 {
+                    ok = false;
+                    break;
                 }
-                let g = gcd_i128(rn, rd);
+                if rd < 0 {
+                    let (Some(n2), Some(d2)) = (rn.checked_neg(), rd.checked_neg()) else {
+                        ok = false;
+                        break;
+                    };
+                    rn = n2;
+                    rd = d2;
+                }
+                let Some(g) = gcd_i128(rn, rd) else {
+                    ok = false;
+                    break;
+                };
                 rn /= g;
                 rd /= g;
                 if rn < 0 {
-                    all_nonneg = false;
+                    ok = false;
                     break;
                 }
                 w_num[r] = rn;
                 w_den[r] = rd;
-                common_den = lcm_i128(common_den, rd);
+                let Some(cd2) = lcm_i128(common_den, rd) else {
+                    ok = false;
+                    break;
+                };
+                common_den = cd2;
             }
-            if all_nonneg && common_den > 0 {
-                let weights: Vec<i64> = (0..dim)
-                    .map(|r| (w_num[r] * (common_den / w_den[r])) as i64)
-                    .collect();
-                let w_const: i128 = weights
-                    .iter()
-                    .zip(invs.iter())
-                    .map(|(&w, t)| w as i128 * t.bias as i128)
-                    .sum();
-                if w_const <= common_den * target.bias as i128 {
-                    return Some((weights, common_den as i64));
+            if ok && common_den > 0 {
+                if let Ok(cd_i64) = i64::try_from(common_den) {
+                    let mut weights = Vec::with_capacity(dim);
+                    let mut conv_ok = true;
+                    for r in 0..dim {
+                        let Some(val) = w_num[r].checked_mul(common_den / w_den[r]) else {
+                            conv_ok = false;
+                            break;
+                        };
+                        let Ok(w_i64) = i64::try_from(val) else {
+                            conv_ok = false;
+                            break;
+                        };
+                        weights.push(w_i64);
+                    }
+                    if conv_ok {
+                        let mut w_const = 0i128;
+                        let mut sum_ok = true;
+                        for (&w, t) in weights.iter().zip(invs.iter()) {
+                            if let Some(p) = (w as i128).checked_mul(t.bias as i128) {
+                                if let Some(s2) = w_const.checked_add(p) {
+                                    w_const = s2;
+                                    continue;
+                                }
+                            }
+                            sum_ok = false;
+                            break;
+                        }
+                        if sum_ok {
+                            if let Some(rhs) = common_den.checked_mul(target.bias as i128) {
+                                if w_const <= rhs {
+                                    return Some((weights, cd_i64));
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
     }
 
-    // 2. Fallback: exact non-negative integer search for small invariant sets (`m <= 4`).
+    // 3. Fallback: exact non-negative integer search for small invariant sets (`m <= 4`).
     if m <= 4 {
         let mut weights = vec![0i64; m];
         fn dfs(
@@ -328,21 +503,37 @@ fn solve_farkas_implication(
         ) -> bool {
             if idx == invs.len() {
                 for d in 0..dim {
-                    let lhs: i128 = weights
-                        .iter()
-                        .zip(invs.iter())
-                        .map(|(&w, t)| w as i128 * t.coeffs[d] as i128)
-                        .sum();
-                    if lhs != denom as i128 * target.coeffs[d] as i128 {
+                    let mut lhs = 0i128;
+                    for (&w, t) in weights.iter().zip(invs.iter()) {
+                        let Some(p) = (w as i128).checked_mul(t.coeffs[d] as i128) else {
+                            return false;
+                        };
+                        let Some(s) = lhs.checked_add(p) else {
+                            return false;
+                        };
+                        lhs = s;
+                    }
+                    let Some(rhs) = (denom as i128).checked_mul(target.coeffs[d] as i128) else {
+                        return false;
+                    };
+                    if lhs != rhs {
                         return false;
                     }
                 }
-                let w_const: i128 = weights
-                    .iter()
-                    .zip(invs.iter())
-                    .map(|(&w, t)| w as i128 * t.bias as i128)
-                    .sum();
-                return w_const <= denom as i128 * target.bias as i128;
+                let mut w_const = 0i128;
+                for (&w, t) in weights.iter().zip(invs.iter()) {
+                    let Some(p) = (w as i128).checked_mul(t.bias as i128) else {
+                        return false;
+                    };
+                    let Some(s) = w_const.checked_add(p) else {
+                        return false;
+                    };
+                    w_const = s;
+                }
+                let Some(rhs) = (denom as i128).checked_mul(target.bias as i128) else {
+                    return false;
+                };
+                return w_const <= rhs;
             }
             for w in 0..=8 {
                 weights[idx] = w;
@@ -377,7 +568,7 @@ pub fn solve_farkas_inductive(
 ) -> Option<FarkasCertJson> {
     if dim == 0
         || init_state.len() != dim
-        || step_mat.len() != dim
+        || !is_rect_i64(dim, dim, step_mat)
         || step_bias.len() != dim
         || law.coeffs.len() != dim
     {
@@ -387,13 +578,14 @@ pub fn solve_farkas_inductive(
         if inv.coeffs.len() != dim {
             return None;
         }
-        if dot_i128(&inv.coeffs, init_state) + (inv.bias as i128) < 0 {
+        let v = dot_i128(&inv.coeffs, init_state)?.checked_add(inv.bias as i128)?;
+        if v < 0 {
             return None;
         }
     }
     let mut step_certs = Vec::with_capacity(invs.len());
     for inv in invs {
-        let pulled = pullback_aff(step_mat, step_bias, inv);
+        let pulled = pullback_aff(step_mat, step_bias, inv)?;
         let (weights, denom) = solve_farkas_implication(dim, invs, &pulled)?;
         step_certs.push(StepCertJson { weights, denom });
     }
@@ -412,41 +604,47 @@ pub fn solve_farkas_inductive(
     })
 }
 
-fn mat_mul_i128(a: &[Vec<i128>], b: &[Vec<i128>]) -> Vec<Vec<i128>> {
+fn mat_mul_i128(a: &[Vec<i128>], b: &[Vec<i128>]) -> Option<Vec<Vec<i128>>> {
     let n = a.len();
+    if b.len() != n || a.iter().any(|r| r.len() != n) || b.iter().any(|r| r.len() != n) {
+        return None;
+    }
     let mut out = vec![vec![0i128; n]; n];
     for i in 0..n {
         for j in 0..n {
             let mut s = 0i128;
             for k in 0..n {
-                s += a[i][k] * b[k][j];
+                let p = a[i][k].checked_mul(b[k][j])?;
+                s = s.checked_add(p)?;
             }
             out[i][j] = s;
         }
     }
-    out
+    Some(out)
 }
 
-fn mat_transpose_i128(a: &[Vec<i128>]) -> Vec<Vec<i128>> {
+fn mat_transpose_i128(a: &[Vec<i128>]) -> Option<Vec<Vec<i128>>> {
     let n = a.len();
+    if a.iter().any(|r| r.len() != n) {
+        return None;
+    }
     let mut out = vec![vec![0i128; n]; n];
     for i in 0..n {
         for j in 0..n {
             out[j][i] = a[i][j];
         }
     }
-    out
+    Some(out)
 }
 
 /// Exact integer PSD factorization `denom * M = sum_k diag[k] * cols[k] * cols[k]^T`
 /// (matching Lean `FrontierGeometry.ldltGramCols`), with `denom > 0`, `diag[k] >= 0`.
-/// Uses exact rational symmetric Gaussian elimination (zero floats!).
+/// Uses exact checked rational symmetric Gaussian elimination (zero floats, zero silent overflow!).
 pub fn factor_psd_ldlt(mat: &[Vec<i128>]) -> Option<(i64, Vec<i64>, Vec<Vec<i64>>)> {
     let n = mat.len();
     if n == 0 {
         return None;
     }
-    // Check symmetry
     for i in 0..n {
         if mat[i].len() != n {
             return None;
@@ -457,7 +655,6 @@ pub fn factor_psd_ldlt(mat: &[Vec<i128>]) -> Option<(i64, Vec<i64>, Vec<Vec<i64>
             }
         }
     }
-    // Rational working copy r_num / r_den
     let mut r_num = mat.to_vec();
     let mut r_den = vec![vec![1i128; n]; n];
     let mut d_num = vec![0i128; n];
@@ -472,7 +669,6 @@ pub fn factor_psd_ldlt(mat: &[Vec<i128>]) -> Option<(i64, Vec<i64>, Vec<Vec<i64>
             return None; // Not PSD!
         }
         if piv_n == 0 {
-            // PSD zero pivot requires entire remaining row/col k to be 0
             for i in k..n {
                 if r_num[i][k] != 0 || r_num[k][i] != 0 {
                     return None;
@@ -487,38 +683,45 @@ pub fn factor_psd_ldlt(mat: &[Vec<i128>]) -> Option<(i64, Vec<i64>, Vec<Vec<i64>
         d_num[k] = piv_n;
         d_den[k] = piv_d;
         for i in k..n {
-            // col[k][i] = r[i][k] / r[k][k]
-            let mut cn = r_num[i][k] * piv_d;
-            let mut cd = r_den[i][k] * piv_n;
-            if cd < 0 {
-                cn = -cn;
-                cd = -cd;
+            let mut cn = r_num[i][k].checked_mul(piv_d)?;
+            let mut cd = r_den[i][k].checked_mul(piv_n)?;
+            if cd == 0 {
+                return None;
             }
-            let g = gcd_i128(cn, cd);
+            if cd < 0 {
+                cn = cn.checked_neg()?;
+                cd = cd.checked_neg()?;
+            }
+            let g = gcd_i128(cn, cd)?;
             cols_num[k][i] = cn / g;
             cols_den[k][i] = cd / g;
         }
-        // Schur complement update: r[i][j] -= d[k] * col[k][i] * col[k][j]
         for i in (k + 1)..n {
             for j in (k + 1)..n {
-                let sub_n = d_num[k] * cols_num[k][i] * cols_num[k][j];
-                let sub_d = d_den[k] * cols_den[k][i] * cols_den[k][j];
-                let mut nn = r_num[i][j] * sub_d - sub_n * r_den[i][j];
-                let mut nd = r_den[i][j] * sub_d;
-                if nd < 0 {
-                    nn = -nn;
-                    nd = -nd;
+                let sub_n = d_num[k]
+                    .checked_mul(cols_num[k][i])?
+                    .checked_mul(cols_num[k][j])?;
+                let sub_d = d_den[k]
+                    .checked_mul(cols_den[k][i])?
+                    .checked_mul(cols_den[k][j])?;
+                let lhs = r_num[i][j].checked_mul(sub_d)?;
+                let rhs = sub_n.checked_mul(r_den[i][j])?;
+                let mut nn = lhs.checked_sub(rhs)?;
+                let mut nd = r_den[i][j].checked_mul(sub_d)?;
+                if nd == 0 {
+                    return None;
                 }
-                let g = gcd_i128(nn, nd);
+                if nd < 0 {
+                    nn = nn.checked_neg()?;
+                    nd = nd.checked_neg()?;
+                }
+                let g = gcd_i128(nn, nd)?;
                 r_num[i][j] = nn / g;
                 r_den[i][j] = nd / g;
             }
         }
     }
 
-    // Clear column denominators: let s_k = lcm_i(cols_den[k][i]),
-    // col_int[k][i] = cols_num[k][i] * (s_k / cols_den[k][i]),
-    // so term k contributes (d_num[k] / (d_den[k] * s_k^2)) * col_int[k] col_int[k]^T.
     let mut cols_int = vec![vec![0i64; n]; n];
     let mut eff_d_num = vec![0i128; n];
     let mut eff_d_den = vec![1i128; n];
@@ -526,24 +729,28 @@ pub fn factor_psd_ldlt(mat: &[Vec<i128>]) -> Option<(i64, Vec<i64>, Vec<Vec<i64>
     for k in 0..n {
         let mut sk = 1i128;
         for i in 0..n {
-            sk = lcm_i128(sk, cols_den[k][i]);
+            sk = lcm_i128(sk, cols_den[k][i])?;
         }
         for i in 0..n {
-            cols_int[k][i] = (cols_num[k][i] * (sk / cols_den[k][i])) as i64;
+            let val = cols_num[k][i].checked_mul(sk / cols_den[k][i])?;
+            cols_int[k][i] = i64::try_from(val).ok()?;
         }
         let mut dn = d_num[k];
-        let mut dd = d_den[k] * sk * sk;
-        let g = gcd_i128(dn, dd);
+        let mut dd = d_den[k].checked_mul(sk)?.checked_mul(sk)?;
+        let g = gcd_i128(dn, dd)?;
         dn /= g;
         dd /= g;
         eff_d_num[k] = dn;
         eff_d_den[k] = dd;
-        common_den = lcm_i128(common_den, dd);
+        common_den = lcm_i128(common_den, dd)?;
     }
-    let diag_int: Vec<i64> = (0..n)
-        .map(|k| (eff_d_num[k] * (common_den / eff_d_den[k])) as i64)
-        .collect();
-    Some((common_den as i64, diag_int, cols_int))
+    let cd_i64 = i64::try_from(common_den).ok()?;
+    let mut diag_int = Vec::with_capacity(n);
+    for k in 0..n {
+        let val = eff_d_num[k].checked_mul(common_den / eff_d_den[k])?;
+        diag_int.push(i64::try_from(val).ok()?);
+    }
+    Some((cd_i64, diag_int, cols_int))
 }
 
 /// Offline exact SOS `L D L^T` Lyapunov certificate solver over a lifted homogeneous
@@ -563,13 +770,18 @@ pub fn solve_sos_lyapunov(
     bound_l: i64,
     z0: &[i64],
 ) -> Option<SosCertJson> {
-    if dim == 0 || z0.len() != dim || p.len() != dim || t.len() != dim || q.len() != dim {
+    if dim == 0
+        || z0.len() != dim
+        || !is_rect_i64(dim, dim, p)
+        || !is_rect_i64(dim, dim, t)
+        || !is_rect_i64(dim, dim, q)
+    {
         return None;
     }
     if z0[0] != 1 {
         return None;
     }
-    if t[0].len() != dim || t[0][0] != 1 || t[0][1..].iter().any(|&v| v != 0) {
+    if t[0][0] != 1 || t[0][1..].iter().any(|&v| v != 0) {
         return None;
     }
     let to_i128 = |m: &[Vec<i64>]| -> Vec<Vec<i128>> {
@@ -585,7 +797,10 @@ pub fn solve_sos_lyapunov(
     let mut v0 = 0i128;
     for i in 0..dim {
         for j in 0..dim {
-            v0 += z0[i] as i128 * p128[i][j] * z0[j] as i128;
+            let term = (z0[i] as i128)
+                .checked_mul(p128[i][j])?
+                .checked_mul(z0[j] as i128)?;
+            v0 = v0.checked_add(term)?;
         }
     }
     if v0 > bound_v as i128 {
@@ -593,42 +808,60 @@ pub fn solve_sos_lyapunov(
     }
 
     // M_step = P - T^T P T
-    let tt = mat_transpose_i128(&t128);
-    let tpt = mat_mul_i128(&mat_mul_i128(&tt, &p128), &t128);
+    let tt = mat_transpose_i128(&t128)?;
+    let tpt = mat_mul_i128(&mat_mul_i128(&tt, &p128)?, &t128)?;
     let mut m_step = vec![vec![0i128; dim]; dim];
     for i in 0..dim {
         for j in 0..dim {
-            m_step[i][j] = p128[i][j] - tpt[i][j];
+            m_step[i][j] = p128[i][j].checked_sub(tpt[i][j])?;
         }
     }
     let (step_denom, step_diag, step_cols) = factor_psd_ldlt(&m_step)?;
 
     // Build A = bound_l * e0 e0^T - Q and B = bound_v * e0 e0^T - P.
-    // Search exact rational S-procedure multiplier s = p_s / q_s >= 0 such that
-    // q_s * A - p_s * B is PSD -> d * (q_s * A - p_s * B) = L D L^T with
-    // law_denom = d * q_s, law_scale = d * p_s!
     let mut a_mat = vec![vec![0i128; dim]; dim];
     let mut b_mat = vec![vec![0i128; dim]; dim];
     for i in 0..dim {
         for j in 0..dim {
-            a_mat[i][j] = -q128[i][j];
-            b_mat[i][j] = -p128[i][j];
+            a_mat[i][j] = q128[i][j].checked_neg()?;
+            b_mat[i][j] = p128[i][j].checked_neg()?;
         }
     }
-    a_mat[0][0] += bound_l as i128;
-    b_mat[0][0] += bound_v as i128;
+    a_mat[0][0] = a_mat[0][0].checked_add(bound_l as i128)?;
+    b_mat[0][0] = b_mat[0][0].checked_add(bound_v as i128)?;
 
     for q_s in 1..=4i128 {
         for p_s in 0..=16i128 {
             let mut m_law = vec![vec![0i128; dim]; dim];
-            for i in 0..dim {
+            let mut ok_mat = true;
+            'fill: for i in 0..dim {
                 for j in 0..dim {
-                    m_law[i][j] = q_s * a_mat[i][j] - p_s * b_mat[i][j];
+                    let (Some(qa), Some(pb)) =
+                        (q_s.checked_mul(a_mat[i][j]), p_s.checked_mul(b_mat[i][j]))
+                    else {
+                        ok_mat = false;
+                        break 'fill;
+                    };
+                    let Some(diff) = qa.checked_sub(pb) else {
+                        ok_mat = false;
+                        break 'fill;
+                    };
+                    m_law[i][j] = diff;
                 }
             }
+            if !ok_mat {
+                continue;
+            }
             if let Some((d_fac, law_diag, law_cols)) = factor_psd_ldlt(&m_law) {
-                let law_denom = (d_fac as i128 * q_s) as i64;
-                let law_scale = (d_fac as i128 * p_s) as i64;
+                let (Some(ld), Some(ls)) = (
+                    (d_fac as i128).checked_mul(q_s),
+                    (d_fac as i128).checked_mul(p_s),
+                ) else {
+                    continue;
+                };
+                let (Ok(law_denom), Ok(law_scale)) = (i64::try_from(ld), i64::try_from(ls)) else {
+                    continue;
+                };
                 return Some(SosCertJson {
                     family: "sos".to_string(),
                     dim,
@@ -646,6 +879,207 @@ pub fn solve_sos_lyapunov(
                     law_diag,
                     law_cols,
                 });
+            }
+        }
+    }
+    None
+}
+
+/// Automatically synthesize a world-bound `FarkasCertJson` from a pure numeric `LawProblemJson::Farkas`
+/// emitted by Lean (`wrela-oracle prove-laws`). Uses bounded rollout to discover an invariant box
+/// `[-B, B]^n` (ensuring `checkFarkasBoxBound` passes) and solves exact Farkas multipliers.
+pub fn auto_solve_farkas_problem(
+    dim: usize,
+    step_mat: &[Vec<i64>],
+    step_bias: &[i64],
+    init_state: &[i64],
+    law_coeffs: &[i64],
+    law_bias: i64,
+) -> Option<FarkasCertJson> {
+    if dim == 0
+        || !is_rect_i64(dim, dim, step_mat)
+        || step_bias.len() != dim
+        || init_state.len() != dim
+        || law_coeffs.len() != dim
+    {
+        return None;
+    }
+    let law = AffTermJson {
+        coeffs: law_coeffs.to_vec(),
+        bias: law_bias,
+    };
+    // Roll out up to 64 steps to infer candidate invariant box radius `max_abs`.
+    let mut x: Vec<i128> = init_state.iter().map(|&v| v as i128).collect();
+    let mut max_abs: i128 = x.iter().map(|v| v.abs()).max().unwrap_or(0);
+    let mut all_nonneg = x.iter().all(|&v| v >= 0);
+    for _ in 0..64 {
+        let mut nxt = vec![0i128; dim];
+        for r in 0..dim {
+            let mut s = step_bias[r] as i128;
+            for c in 0..dim {
+                let p = (step_mat[r][c] as i128).checked_mul(x[c])?;
+                s = s.checked_add(p)?;
+            }
+            if s.abs() > 2_147_483_647 {
+                return None;
+            }
+            nxt[r] = s;
+            if s.abs() > max_abs {
+                max_abs = s.abs();
+            }
+            if s < 0 {
+                all_nonneg = false;
+            }
+        }
+        x = nxt;
+    }
+    let b_base = i64::try_from(max_abs.max(1)).ok()?;
+    let candidates: Vec<i64> = [b_base, b_base.saturating_add(1), b_base.saturating_mul(2)]
+        .into_iter()
+        .filter(|&b| b > 0 && b <= 2_147_483_647)
+        .collect();
+
+    for b in candidates {
+        // Symmetric box `[-b, b]^dim` (`x_k + b >= 0` and `-x_k + b >= 0`).
+        let mut sym_invs = Vec::with_capacity(2 * dim);
+        for k in 0..dim {
+            let mut pos = vec![0i64; dim];
+            pos[k] = 1;
+            let mut neg = vec![0i64; dim];
+            neg[k] = -1;
+            sym_invs.push(AffTermJson { coeffs: pos, bias: b });
+            sym_invs.push(AffTermJson { coeffs: neg, bias: b });
+        }
+        if let Some(cert) =
+            solve_farkas_inductive(dim, &sym_invs, step_mat, step_bias, &law, init_state)
+        {
+            return Some(cert);
+        }
+        // Non-negative box `[0, b]^dim` if orbit stayed >= 0 (`x_k >= 0` and `-x_k + b >= 0`).
+        if all_nonneg {
+            let mut nn_invs = Vec::with_capacity(2 * dim);
+            for k in 0..dim {
+                let mut pos = vec![0i64; dim];
+                pos[k] = 1;
+                let mut neg = vec![0i64; dim];
+                neg[k] = -1;
+                nn_invs.push(AffTermJson { coeffs: pos, bias: 0 });
+                nn_invs.push(AffTermJson { coeffs: neg, bias: b });
+            }
+            if let Some(cert) =
+                solve_farkas_inductive(dim, &nn_invs, step_mat, step_bias, &law, init_state)
+            {
+                return Some(cert);
+            }
+        }
+    }
+    None
+}
+
+fn check_sos_diag_dom_rust(dim: usize, p: &[Vec<i64>]) -> bool {
+    if dim < 2 || !is_rect_i64(dim, dim, p) || p[0][0] < 0 {
+        return false;
+    }
+    for i in 0..dim {
+        for j in 0..dim {
+            if p[i][j] != p[j][i] {
+                return false;
+            }
+        }
+    }
+    for idx in 1..dim {
+        if p[0][idx] != 0 || p[idx][0] != 0 {
+            return false;
+        }
+        let diag = p[idx][idx] as i128;
+        let off: i128 = (1..dim)
+            .filter(|&j| j != idx)
+            .map(|j| (p[idx][j] as i128).abs())
+            .sum();
+        if diag - off < 1 {
+            return false;
+        }
+    }
+    true
+}
+
+fn eval_quad_i64(dim: usize, p: &[Vec<i64>], z: &[i64]) -> Option<i64> {
+    let mut s = 0i128;
+    for i in 0..dim {
+        for j in 0..dim {
+            let term = (z[i] as i128)
+                .checked_mul(p[i][j] as i128)?
+                .checked_mul(z[j] as i128)?;
+            s = s.checked_add(term)?;
+        }
+    }
+    i64::try_from(s).ok()
+}
+
+/// Automatically synthesize a world-bound `SosCertJson` from a pure numeric `LawProblemJson::Sos`
+/// emitted by Lean (`wrela-oracle prove-laws`). Searches symmetric diagonally dominant Lyapunov
+/// forms `P` (`checkSosDiagDom`) so Lean's `checkDeclMatchesSos` certifies exact non-overflow.
+pub fn auto_solve_sos_problem(
+    dim: usize,
+    t: &[Vec<i64>],
+    z0: &[i64],
+    q: &[Vec<i64>],
+    bound_l: i64,
+) -> Option<SosCertJson> {
+    if dim < 2
+        || z0.len() != dim
+        || !is_rect_i64(dim, dim, t)
+        || !is_rect_i64(dim, dim, q)
+    {
+        return None;
+    }
+    let mut candidates: Vec<Vec<Vec<i64>>> = Vec::new();
+    // 1. Standard Euclidean Lyapunov energy P = diag(0, 1, ..., 1).
+    let mut p_id = vec![vec![0i64; dim]; dim];
+    for i in 1..dim {
+        p_id[i][i] = 1;
+    }
+    candidates.push(p_id);
+    // 2. Directly use Q if it is already symmetric diagonally dominant on 1..dim.
+    if check_sos_diag_dom_rust(dim, q) {
+        candidates.push(q.to_vec());
+    }
+    // 3. Scaled identity multiples P = diag(0, c, ..., c) for c in 2..=6.
+    for c in 2..=6i64 {
+        let mut pc = vec![vec![0i64; dim]; dim];
+        for i in 1..dim {
+            pc[i][i] = c;
+        }
+        candidates.push(pc);
+    }
+    // 4. Diagonal weight search for small dimensions (dim <= 4).
+    if dim == 3 {
+        for w1 in 1..=4i64 {
+            for w2 in 1..=4i64 {
+                if w1 == w2 {
+                    continue;
+                }
+                candidates.push(vec![vec![0, 0, 0], vec![0, w1, 0], vec![0, 0, w2]]);
+            }
+        }
+    }
+
+    for p in candidates {
+        if !check_sos_diag_dom_rust(dim, &p) {
+            continue;
+        }
+        let Some(v0) = eval_quad_i64(dim, &p, z0) else {
+            continue;
+        };
+        if v0 < 0 {
+            continue;
+        }
+        if let Some(cert) = solve_sos_lyapunov(dim, &p, v0, t, q, bound_l, z0) {
+            return Some(cert);
+        }
+        if bound_l >= v0 {
+            if let Some(cert) = solve_sos_lyapunov(dim, &p, bound_l, t, q, bound_l, z0) {
+                return Some(cert);
             }
         }
     }
@@ -741,11 +1175,15 @@ pub fn prove_world_laws_via_oracle(
 pub fn lower_adjoint_via_oracle(
     oracle_bin: &Path,
     source_path: &Path,
+    loss_probe: Option<&str>,
     wasm_out: Option<&Path>,
     wgsl_out: Option<&Path>,
 ) -> Result<LowerAdjointReport, String> {
     let mut cmd = Command::new(oracle_bin);
     cmd.args(["lower-adjoint", "--source", &source_path.to_string_lossy()]);
+    if let Some(lp) = loss_probe {
+        cmd.args(["--loss", lp]);
+    }
     if let Some(w) = wasm_out {
         cmd.args(["--out", &w.to_string_lossy()]);
     }
@@ -822,5 +1260,39 @@ mod tests {
     fn factor_psd_ldlt_rejects_indefinite_matrix() {
         let indef = vec![vec![1i128, 2], vec![2, 1]]; // det = -3 < 0
         assert!(factor_psd_ldlt(&indef).is_none());
+    }
+
+    #[test]
+    fn solvers_reject_ragged_and_overflowing_inputs() {
+        let invs = vec![AffTermJson {
+            coeffs: vec![1, 0],
+            bias: 0,
+        }];
+        // Ragged step_mat row (row 1 has length 1 instead of 2) -> None (no panic!)
+        let ragged = vec![vec![1, 0], vec![1]];
+        let law = AffTermJson {
+            coeffs: vec![1, 0],
+            bias: 0,
+        };
+        assert!(solve_farkas_inductive(2, &invs, &ragged, &[0, 0], &law, &[1, 1]).is_none());
+
+        // Ragged P/T/Q rows -> None (no panic!)
+        let p_ragged = vec![vec![0, 0], vec![1]];
+        let t_ok = vec![vec![1, 0], vec![0, 1]];
+        assert!(solve_sos_lyapunov(2, &p_ragged, 10, &t_ok, &t_ok, 10, &[1, 1]).is_none());
+
+        // Overflowing i64 multiplication in pullback -> None (no silent truncation!)
+        let big_mat = vec![vec![i64::MAX, 0], vec![0, 1]];
+        let big_invs = vec![
+            AffTermJson {
+                coeffs: vec![2, 0],
+                bias: 0,
+            },
+            AffTermJson {
+                coeffs: vec![0, 1],
+                bias: 0,
+            },
+        ];
+        assert!(solve_farkas_inductive(2, &big_invs, &big_mat, &[0, 0], &law, &[1, 1]).is_none());
     }
 }
