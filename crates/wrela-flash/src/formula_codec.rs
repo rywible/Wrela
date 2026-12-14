@@ -670,6 +670,9 @@ fn read_varint_u32(src: &[u8], pos: &mut usize) -> Result<u32, FormulaError> {
         }
         let b = src[*pos];
         *pos += 1;
+        if shift == 28 && (b & 0xf0) != 0 {
+            return Err(FormulaError::CorruptResidual("varint_u32 final-byte overflow"));
+        }
         out |= ((b & 0x7f) as u32) << shift;
         if (b & 0x80) == 0 {
             return Ok(out);
@@ -823,6 +826,9 @@ fn read_varint_u64(src: &[u8], pos: &mut usize) -> Result<u64, FormulaError> {
         }
         let b = src[*pos];
         *pos += 1;
+        if shift == 63 && (b & 0xfe) != 0 {
+            return Err(FormulaError::CorruptResidual("varint_u64 final-byte overflow"));
+        }
         out |= ((b & 0x7f) as u64) << shift;
         if (b & 0x80) == 0 {
             return Ok(out);
@@ -982,17 +988,31 @@ pub fn elias_fano_decode(ef: &EliasFanoIndices) -> Result<Vec<u32>, FormulaError
     if ef.low_bits > 24 {
         return Err(FormulaError::CorruptResidual("invalid Elias-Fano low_bits"));
     }
-    let expected_low_bytes = (count * (ef.low_bits as usize) + 7) / 8;
+    if count > ef.universe as usize {
+        return Err(FormulaError::CorruptResidual("Elias-Fano count > universe"));
+    }
+    // Every encoded element contributes one `1`-bit to `high_bits`, so `count <= 8 * high_bits.len()`.
+    let total_hbits = ef.high_bits.len().saturating_mul(8);
+    if count > total_hbits {
+        return Err(FormulaError::CorruptResidual("Elias-Fano count exceeds high_bits capacity"));
+    }
+    let total_low_bits = count
+        .checked_mul(ef.low_bits as usize)
+        .ok_or(FormulaError::CorruptResidual("Elias-Fano low_bits size overflow"))?;
+    let expected_low_bytes = total_low_bits.saturating_add(7) / 8;
     if ef.low_data.len() < expected_low_bytes {
         return Err(FormulaError::TruncatedPayload("elias_fano low_data"));
     }
 
     let mut highs = Vec::with_capacity(count);
-    let total_hbits = ef.high_bits.len() * 8;
     let mut seen = 0usize;
     for pos in 0..total_hbits {
         if ((ef.high_bits[pos >> 3] >> (pos & 7)) & 1) != 0 {
-            highs.push((pos - seen) as u32);
+            let hi = pos - seen;
+            if hi > u32::MAX as usize {
+                return Err(FormulaError::CorruptResidual("Elias-Fano high value overflow"));
+            }
+            highs.push(hi as u32);
             seen += 1;
             if seen == count {
                 break;
@@ -1005,6 +1025,7 @@ pub fn elias_fano_decode(ef: &EliasFanoIndices) -> Result<Vec<u32>, FormulaError
 
     let mut out = Vec::with_capacity(count);
     let mut bit_pos = 0usize;
+    let mut prev: Option<u32> = None;
     for k in 0..count {
         let mut lo = 0u32;
         for b in 0..(ef.low_bits as usize) {
@@ -1013,10 +1034,20 @@ pub fn elias_fano_decode(ef: &EliasFanoIndices) -> Result<Vec<u32>, FormulaError
             }
             bit_pos += 1;
         }
-        let idx = (highs[k] << ef.low_bits) | lo;
-        if idx >= ef.universe {
+        // Compute in u64 to prevent silent u32 left-shift wraparound on crafted streams!
+        let idx_u64 = ((highs[k] as u64) << (ef.low_bits as u64)) | (lo as u64);
+        if idx_u64 >= ef.universe as u64 {
             return Err(FormulaError::CorruptResidual("decoded Elias-Fano index >= universe"));
         }
+        let idx = idx_u64 as u32;
+        if let Some(p) = prev {
+            if idx <= p {
+                return Err(FormulaError::CorruptResidual(
+                    "decoded Elias-Fano indices are not strictly increasing",
+                ));
+            }
+        }
+        prev = Some(idx);
         out.push(idx);
     }
     Ok(out)
@@ -1168,6 +1199,10 @@ pub fn tans32_decode(t: &InterleavedTans32) -> Result<Vec<i32>, FormulaError> {
     if count == 0 {
         return Ok(Vec::new());
     }
+    // Cap direct standalone calls at 16M entries (far above any cortical block) to prevent OOM DoS
+    if count > 16_777_216 {
+        return Err(FormulaError::CorruptResidual("tANS count exceeds safe maximum"));
+    }
     if t.alphabet.len() != t.freqs.len() || t.alphabet.is_empty() {
         return Err(FormulaError::CorruptResidual("invalid tANS alphabet/freq table"));
     }
@@ -1270,14 +1305,31 @@ pub struct CompressedResidual {
 
 impl CompressedResidual {
     pub fn encode(rows: usize, cols: usize, entries: &[SparseEntry]) -> Result<Self, FormulaError> {
-        let mut sorted: Vec<SparseEntry> = entries.iter().copied().filter(|e| e.val != 0).collect();
+        if rows == 0 || cols == 0 || rows > u16::MAX as usize || cols > u16::MAX as usize {
+            return Err(FormulaError::InvalidDimensions(rows, cols));
+        }
+        let universe = rows
+            .checked_mul(cols)
+            .ok_or(FormulaError::InvalidDimensions(rows, cols))?;
+        let mut sorted: Vec<SparseEntry> = Vec::new();
+        for &e in entries {
+            if e.val == 0 {
+                continue;
+            }
+            if (e.row as usize) >= rows || (e.col as usize) >= cols {
+                return Err(FormulaError::CorruptResidual(
+                    "SparseEntry coordinate out of matrix bounds",
+                ));
+            }
+            sorted.push(e);
+        }
         sorted.sort_unstable_by_key(|e| (e.row as u32) * (cols as u32) + (e.col as u32));
         let indices_raw: Vec<u32> = sorted
             .iter()
             .map(|e| (e.row as u32) * (cols as u32) + (e.col as u32))
             .collect();
         let vals_raw: Vec<i32> = sorted.iter().map(|e| e.val).collect();
-        let indices = elias_fano_encode(&indices_raw, (rows * cols) as u32)?;
+        let indices = elias_fano_encode(&indices_raw, universe as u32)?;
         let values = tans32_encode(&vals_raw);
         let mut out = Self {
             rows,
@@ -1297,22 +1349,29 @@ impl CompressedResidual {
         buf.extend_from_slice(&self.indices.count.to_le_bytes());
         buf.extend_from_slice(&self.indices.universe.to_le_bytes());
         buf.push(self.indices.low_bits);
+        buf.extend_from_slice(&(self.indices.low_data.len() as u32).to_le_bytes());
         buf.extend_from_slice(&self.indices.low_data);
+        buf.extend_from_slice(&(self.indices.high_bits.len() as u32).to_le_bytes());
         buf.extend_from_slice(&self.indices.high_bits);
         buf.extend_from_slice(&self.values.count.to_le_bytes());
+        buf.extend_from_slice(&(self.values.alphabet.len() as u32).to_le_bytes());
         for &a in &self.values.alphabet {
             buf.extend_from_slice(&a.to_le_bytes());
         }
+        buf.extend_from_slice(&(self.values.freqs.len() as u32).to_le_bytes());
         for &f in &self.values.freqs {
             buf.extend_from_slice(&f.to_le_bytes());
         }
         for &s in &self.values.lane_states {
             buf.extend_from_slice(&s.to_le_bytes());
         }
+        buf.extend_from_slice(&(self.values.lane_offsets.len() as u32).to_le_bytes());
         for &o in &self.values.lane_offsets {
             buf.extend_from_slice(&o.to_le_bytes());
         }
+        buf.extend_from_slice(&(self.values.lane_bytes.len() as u32).to_le_bytes());
         buf.extend_from_slice(&self.values.lane_bytes);
+        buf.extend_from_slice(&(self.values.escape_values.len() as u32).to_le_bytes());
         for &ev in &self.values.escape_values {
             buf.extend_from_slice(&ev.to_le_bytes());
         }
@@ -1330,8 +1389,8 @@ impl CompressedResidual {
         Ok(())
     }
 
-    pub fn decode(&self) -> Result<Vec<SparseEntry>, FormulaError> {
-        self.verify_digest()?;
+    /// Validate structural bounds of the Elias-Fano + tANS container before decoding or allocating.
+    pub fn validate_structure(&self) -> Result<(), FormulaError> {
         if self.rows == 0
             || self.cols == 0
             || self.rows > u16::MAX as usize
@@ -1348,6 +1407,41 @@ impl CompressedResidual {
                 "Elias-Fano universe does not match rows * cols",
             ));
         }
+        if self.indices.count != self.values.count {
+            return Err(FormulaError::CorruptResidual(
+                "Elias-Fano count disagrees with tANS count",
+            ));
+        }
+        let count = self.indices.count as usize;
+        if count > expected_universe {
+            return Err(FormulaError::CorruptResidual(
+                "residual count exceeds rows * cols",
+            ));
+        }
+        if count > 0 {
+            if self.indices.low_bits > 24 {
+                return Err(FormulaError::CorruptResidual("invalid Elias-Fano low_bits"));
+            }
+            if count > self.indices.high_bits.len().saturating_mul(8) {
+                return Err(FormulaError::CorruptResidual(
+                    "residual count exceeds Elias-Fano high_bits capacity",
+                ));
+            }
+            let expected_low_bytes = count
+                .checked_mul(self.indices.low_bits as usize)
+                .ok_or(FormulaError::CorruptResidual("Elias-Fano low_bits overflow"))?
+                .saturating_add(7)
+                / 8;
+            if self.indices.low_data.len() < expected_low_bytes {
+                return Err(FormulaError::TruncatedPayload("elias_fano low_data"));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn decode(&self) -> Result<Vec<SparseEntry>, FormulaError> {
+        self.verify_digest()?;
+        self.validate_structure()?;
         let idxs = elias_fano_decode(&self.indices)?;
         let vals = tans32_decode(&self.values)?;
         if idxs.len() != vals.len() {
@@ -1408,9 +1502,18 @@ impl CompressedResidual {
     pub fn from_wire_bytes(src: &[u8], pos: &mut usize) -> Result<Self, FormulaError> {
         let rows = read_varint_u32(src, pos)? as usize;
         let cols = read_varint_u32(src, pos)? as usize;
+        if rows == 0 || cols == 0 || rows > u16::MAX as usize || cols > u16::MAX as usize {
+            return Err(FormulaError::InvalidDimensions(rows, cols));
+        }
+        let expected_universe = rows
+            .checked_mul(cols)
+            .ok_or(FormulaError::InvalidDimensions(rows, cols))?;
         let count = read_varint_u32(src, pos)?;
+        if count as usize > expected_universe {
+            return Err(FormulaError::CorruptResidual("wire residual count > rows * cols"));
+        }
         if count == 0 {
-            if *pos + 8 > src.len() {
+            if 8 > src.len().saturating_sub(*pos) {
                 return Err(FormulaError::TruncatedPayload("residual empty digest"));
             }
             let digest = u64::from_le_bytes(src[*pos..*pos + 8].try_into().unwrap());
@@ -1420,7 +1523,7 @@ impl CompressedResidual {
                 cols,
                 indices: EliasFanoIndices {
                     count: 0,
-                    universe: (rows * cols) as u32,
+                    universe: expected_universe as u32,
                     low_bits: 0,
                     low_data: Vec::new(),
                     high_bits: Vec::new(),
@@ -1440,12 +1543,6 @@ impl CompressedResidual {
             return Ok(out);
         }
         let universe = read_varint_u32(src, pos)?;
-        if rows == 0 || cols == 0 || rows > u16::MAX as usize || cols > u16::MAX as usize {
-            return Err(FormulaError::InvalidDimensions(rows, cols));
-        }
-        let expected_universe = rows
-            .checked_mul(cols)
-            .ok_or(FormulaError::InvalidDimensions(rows, cols))?;
         if universe as usize != expected_universe {
             return Err(FormulaError::CorruptResidual("wire universe != rows * cols"));
         }
@@ -1454,14 +1551,22 @@ impl CompressedResidual {
         }
         let low_bits = src[*pos];
         *pos += 1;
+        if low_bits > 24 {
+            return Err(FormulaError::CorruptResidual("wire Elias-Fano low_bits > 24"));
+        }
         let low_len = read_varint_u32(src, pos)? as usize;
-        if low_len > src.len().saturating_sub(*pos) {
+        let expected_low_bytes = (count as usize)
+            .checked_mul(low_bits as usize)
+            .ok_or(FormulaError::CorruptResidual("wire Elias-Fano low_bits overflow"))?
+            .saturating_add(7)
+            / 8;
+        if low_len < expected_low_bytes || low_len > src.len().saturating_sub(*pos) {
             return Err(FormulaError::TruncatedPayload("elias_fano low_data"));
         }
         let low_data = src[*pos..*pos + low_len].to_vec();
         *pos += low_len;
         let high_len = read_varint_u32(src, pos)? as usize;
-        if high_len > src.len().saturating_sub(*pos) {
+        if (count as usize) > high_len.saturating_mul(8) || high_len > src.len().saturating_sub(*pos) {
             return Err(FormulaError::TruncatedPayload("elias_fano high_bits"));
         }
         let high_bits = src[*pos..*pos + high_len].to_vec();
@@ -1733,6 +1838,13 @@ impl FormulaSlab {
         if self.wht.terms.len() > MAX_WHT_TERMS {
             return Err(FormulaError::CorruptResidual("wht term count exceeds MAX_WHT_TERMS"));
         }
+        for t in &self.wht.terms {
+            if (t.u as usize) >= self.rows || (t.v as usize) >= self.cols {
+                return Err(FormulaError::CorruptResidual(
+                    "wht term coordinate out of matrix bounds",
+                ));
+            }
+        }
         if let Some(tt) = &self.tt {
             if tt.rows != self.rows
                 || tt.cols != self.cols
@@ -1745,16 +1857,10 @@ impl FormulaSlab {
                 return Err(FormulaError::CorruptResidual("TT core dimensions mismatch"));
             }
         }
-        let expected_universe = self
-            .rows
-            .checked_mul(self.cols)
-            .ok_or(FormulaError::InvalidDimensions(self.rows, self.cols))?;
-        if self.residual.rows != self.rows
-            || self.residual.cols != self.cols
-            || self.residual.indices.universe as usize != expected_universe
-        {
-            return Err(FormulaError::CorruptResidual("residual dimensions/universe mismatch"));
+        if self.residual.rows != self.rows || self.residual.cols != self.cols {
+            return Err(FormulaError::CorruptResidual("residual dimensions mismatch"));
         }
+        self.residual.validate_structure()?;
         if self.defect_mask != self.residual.indices.count as u64 {
             return Err(FormulaError::CorruptResidual(
                 "defect_mask disagrees with sparse residual count",
@@ -2026,7 +2132,7 @@ pub fn check_sleep_distill_cert(
         }
     }
     for (r, &l1) in row_l1.iter().enumerate() {
-        if l1.saturating_mul(x_max_abs) > margin {
+        if (l1 as u128) * (x_max_abs as u128) > (margin as u128) {
             return Err(FormulaError::SleepPruningMarginExceeded {
                 row: r,
                 row_l1: l1,
@@ -2292,7 +2398,7 @@ pub fn sleep_distill_bank(
             let mut row_l1 = 0u64;
             for &e in r_entries.iter() {
                 let cand_l1 = row_l1.saturating_add((e.val as i64).unsigned_abs());
-                if cand_l1.saturating_mul(x_max_abs) <= robustness_margin {
+                if (cand_l1 as u128) * (x_max_abs as u128) <= (robustness_margin as u128) {
                     row_l1 = cand_l1;
                     dropped.push(e);
                 } else {
@@ -2580,6 +2686,81 @@ mod tests {
         assert!(matches!(
             unpack_lobe_wire(&bad_lobe),
             Err(FormulaError::TruncatedPayload(_))
+        ));
+
+        // 6. Round 3 hardening: crafted count=u32::MAX with valid checksums is rejected BEFORE any allocation!
+        let mut oom_res = CompressedResidual {
+            rows: 16,
+            cols: 16,
+            indices: EliasFanoIndices {
+                count: u32::MAX,
+                universe: 256,
+                low_bits: 0,
+                low_data: Vec::new(),
+                high_bits: Vec::new(),
+            },
+            values: InterleavedTans32 {
+                count: u32::MAX,
+                alphabet: vec![1],
+                freqs: vec![256],
+                lane_states: [TANS_STATE_LOWER; TANS_LANES],
+                lane_offsets: vec![0u32; TANS_LANES + 1],
+                lane_bytes: Vec::new(),
+                escape_values: Vec::new(),
+            },
+            digest: 0,
+        };
+        oom_res.digest = oom_res.compute_digest();
+        assert!(matches!(
+            oom_res.decode(),
+            Err(FormulaError::CorruptResidual(_))
+        ));
+        let oom_wire = oom_res.to_wire_bytes();
+        let mut rpos = 0usize;
+        assert!(matches!(
+            CompressedResidual::from_wire_bytes(&oom_wire, &mut rpos),
+            Err(FormulaError::CorruptResidual(_))
+        ));
+
+        // 7. Elias-Fano u32 left-shift wraparound attack (highs[0]=256, low_bits=24 -> 256u32 << 24 == 0)
+        //    AND duplicate-index monotonicity attack MUST both be rejected!
+        let mut wrap_high = vec![0u8; 33];
+        wrap_high[32] = 0x01; // bit at pos 256 => highs[0] = 256
+        let wrap_ef = EliasFanoIndices {
+            count: 1,
+            universe: 256,
+            low_bits: 24,
+            low_data: vec![0u8; 3],
+            high_bits: wrap_high,
+        };
+        assert!(matches!(
+            elias_fano_decode(&wrap_ef),
+            Err(FormulaError::CorruptResidual(_))
+        ));
+        let dup_ef = EliasFanoIndices {
+            count: 2,
+            universe: 256,
+            low_bits: 0,
+            low_data: Vec::new(),
+            high_bits: vec![0b0000_0011], // two adjacent 1-bits => highs=[0, 0] => duplicate idx 0
+        };
+        assert!(matches!(
+            elias_fano_decode(&dup_ef),
+            Err(FormulaError::CorruptResidual(_))
+        ));
+
+        // 8. Non-canonical overflowing varint final byte and OOB WHT term rejected
+        let mut vpos = 0usize;
+        assert!(matches!(
+            read_varint_u32(&[0x80, 0x80, 0x80, 0x80, 0x10], &mut vpos),
+            Err(FormulaError::CorruptResidual(_))
+        ));
+        let mut oob_wht_slab = slab.clone();
+        oob_wht_slab.wht.terms.push(WhtTerm { u: 999, v: 0, coeff: 1 });
+        oob_wht_slab.slab_checksum = oob_wht_slab.compute_checksum();
+        assert!(matches!(
+            oob_wht_slab.verify_integrity(),
+            Err(FormulaError::CorruptResidual(_))
         ));
     }
 }

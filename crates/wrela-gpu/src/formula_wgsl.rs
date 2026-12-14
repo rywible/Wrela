@@ -655,8 +655,15 @@ pub fn gpu_eval_wht_dual(
     defect_mask: u32,
     repeats: u32,
 ) -> Result<(Vec<i32>, u64), GpuError> {
-    if batch_size == 0 {
-        return Err(GpuError::InvalidLayout("batch_size must be > 0".into()));
+    if batch_size == 0 || batch_size > ctx.device.limits().max_compute_workgroups_per_dimension {
+        return Err(GpuError::InvalidLayout(
+            "batch_size must be in 1..=max_compute_workgroups_per_dimension".into(),
+        ));
+    }
+    if defect_mask == 0 && !residuals.is_empty() {
+        return Err(GpuError::InvalidLayout(
+            "defect_mask == 0 is inconsistent with non-empty sparse residuals".into(),
+        ));
     }
     let expected_x = (batch_size as usize)
         .checked_mul(n as usize)
@@ -805,8 +812,10 @@ pub fn gpu_eval_tt_factored(
     batch_size: u32,
     repeats: u32,
 ) -> Result<(Vec<i32>, u64), GpuError> {
-    if batch_size == 0 {
-        return Err(GpuError::InvalidLayout("batch_size must be > 0".into()));
+    if batch_size == 0 || batch_size > ctx.device.limits().max_compute_workgroups_per_dimension {
+        return Err(GpuError::InvalidLayout(
+            "TT batch_size must be in 1..=max_compute_workgroups_per_dimension".into(),
+        ));
     }
     if rank1 == 0 || rank2 == 0 || rank1 > 8 || rank2 > 8 {
         return Err(GpuError::InvalidLayout("TT ranks must be in 1..=8".into()));
@@ -938,8 +947,10 @@ pub fn gpu_eval_dense_matmul(
     batch_size: u32,
     repeats: u32,
 ) -> Result<(Vec<i32>, u64), GpuError> {
-    if batch_size == 0 {
-        return Err(GpuError::InvalidLayout("batch_size must be > 0".into()));
+    if batch_size == 0 || batch_size > ctx.device.limits().max_compute_workgroups_per_dimension {
+        return Err(GpuError::InvalidLayout(
+            "dense batch_size must be in 1..=max_compute_workgroups_per_dimension".into(),
+        ));
     }
     let expected_x = (batch_size as usize)
         .checked_mul(n as usize)
@@ -1203,6 +1214,11 @@ mod tests {
         ));
         assert!(matches!(
             gpu_eval_wht_dual(&ctx, n, &[], 0, &terms[..1], &[], 0, 1),
+            Err(GpuError::InvalidLayout(_))
+        ));
+        let valid_res = [GpuSparseEntry { row: 0, col: 1, val: 2, _pad: 0 }];
+        assert!(matches!(
+            gpu_eval_wht_dual(&ctx, n, &x_batch, batch_size, &terms[..1], &valid_res, 0, 1),
             Err(GpuError::InvalidLayout(_))
         ));
         assert!(matches!(
