@@ -584,6 +584,26 @@ fn extract_json_layout(json: &str, max_ast_nodes: usize) -> Option<MemoryLayout>
     })
 }
 
+fn extract_json_str_array(json: &str, key: &str) -> Option<Vec<String>> {
+    let needle = format!("\"{key}\":[");
+    let start = json.find(&needle)? + needle.len();
+    let rest = &json[start..];
+    let end = rest.find(']')?;
+    let body = rest[..end].trim();
+    if body.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut out = Vec::new();
+    let mut cur = body;
+    while let Some(q1) = cur.find('"') {
+        let after = &cur[q1 + 1..];
+        let q2 = after.find('"')?;
+        out.push(after[..q2].to_string());
+        cur = &after[q2 + 1..];
+    }
+    Some(out)
+}
+
 fn hex_nibble(b: u8) -> Option<u8> {
     match b {
         b'0'..=b'9' => Some(b - b'0'),
@@ -940,11 +960,39 @@ impl WrelaInstance {
             )));
         }
 
+        // Merge all Lean-authoritative `tags.laws` (`law_<name>`) with any caller-supplied
+        // `law_fns` so no declared law can be skipped during live Gödel evaluation.
+        let mut effective_law_fns: Vec<String> = Vec::new();
+        if let Some(tags_pos) = stdout.find("\"tags\":{") {
+            if let Some(tag_laws) = extract_json_str_array(&stdout[tags_pos..], "laws") {
+                for ln in tag_laws {
+                    let full = if ln.starts_with("law_") {
+                        ln
+                    } else {
+                        format!("law_{ln}")
+                    };
+                    if !effective_law_fns.contains(&full) {
+                        effective_law_fns.push(full);
+                    }
+                }
+            }
+        }
+        for &lf in law_fns {
+            let s = lf.to_string();
+            if !effective_law_fns.contains(&s) {
+                effective_law_fns.push(s);
+            }
+        }
+
         let cand_mod = Module::new(&self.engine, &cand_wasm)
             .map_err(|e| HostError::Compile(e.to_string()))?;
 
         let live_mem_backup = self.linear_memory()[..self.layout.total_bytes()].to_vec();
         let live_state_backup = self.state().to_vec();
+        let live_input_backup = self.input().to_vec();
+        let live_output_backup = self.output().to_vec();
+        let live_eval_backup = self.eval_seg().to_vec();
+        let live_scratch_backup = self.scratch().to_vec();
         let live_state_hash = self.state_hash();
 
         let mut cand_store = Store::new(&self.engine, ());
@@ -1018,10 +1066,12 @@ impl WrelaInstance {
                 break;
             }
 
-            // Verify every declared `law_*` holds (returns nonzero) and is non-interfering!
+            // Verify every declared `law_*` holds (returns nonzero) and mutates neither
+            // `state_hash` nor `output`!
             let hash_before_laws = cand_runner.state_hash();
+            let output_before_laws = cand_runner.output().to_vec();
             let mut law_failed = false;
-            for &law_fn in law_fns {
+            for law_fn in &effective_law_fns {
                 match cand_runner.call_zero_args(law_fn, fuel_limit) {
                     Ok(lr) => {
                         let passed = match lr.return_val {
@@ -1029,7 +1079,10 @@ impl WrelaInstance {
                             Some(ReturnVal::I64(v)) => v != 0,
                             _ => false,
                         };
-                        if !passed || cand_runner.state_hash() != hash_before_laws {
+                        if !passed
+                            || cand_runner.state_hash() != hash_before_laws
+                            || cand_runner.output() != output_before_laws.as_slice()
+                        {
                             bench_err = Some(HostError::GodelRejected(format!(
                                 "law '{law_fn}' failed or interfered on bench input #{i}: ret={:?}",
                                 lr.return_val
@@ -1076,8 +1129,14 @@ impl WrelaInstance {
             });
         }
 
-        // Atomic hot-swap preserving live linear memory verbatim!
-        cand_runner.linear_memory_mut()[..live_mem_backup.len()].copy_from_slice(&live_mem_backup);
+        // Atomic hot-swap: copy ONLY mutable runtime segments (`state`, `input`, `output`,
+        // `eval`, `scratch`) from the live instance into `cand_runner`, leaving `cand_runner`'s
+        // newly certified `table` ROM segment (including updated `cortex` parameters!) intact!
+        cand_runner.state_mut().copy_from_slice(&live_state_backup);
+        cand_runner.input_mut().copy_from_slice(&live_input_backup);
+        cand_runner.output_mut().copy_from_slice(&live_output_backup);
+        cand_runner.eval_seg_mut().copy_from_slice(&live_eval_backup);
+        cand_runner.scratch_mut().copy_from_slice(&live_scratch_backup);
         debug_assert_eq!(cand_runner.state_hash(), live_state_hash);
         self.store = cand_runner.store;
         self.instance = cand_runner.instance;

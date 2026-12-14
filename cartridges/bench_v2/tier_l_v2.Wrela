@@ -1,4 +1,4 @@
-// Wrela 2.0 Port of cartridges/bench/tier_l_bench.Wrela (310 LOC -> 33 LOC, 10.6%)
+// Wrela 2.0 Port of cartridges/bench/tier_l_bench.Wrela (310 LOC -> 36 LOC, 11.6%)
 world TierLV2 {
   index Cell = fin(16);
   index Edge = neighbors(Cell, radius: 1);

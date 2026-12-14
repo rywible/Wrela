@@ -518,4 +518,40 @@ assert jgb["ok"] is False and jgb["stage"] == "decl-godel-check", jgb
 print("ok phase26 lower-bundle & decl-godel-check")
 PYEOF
 
+# Phase 26 Round 2 regression: Layer-A floor_guard source immutability & transitive law callee protection
+cat > "$TMP/p26_guard_cur.Wrela" <<'WRELA'
+world Phase26GuardCli {
+  index Cell = fin(4);
+  clock fast = @1x;
+  field heat[Cell] : i32 = 5;
+  field acc[Cell] : i32 = 0;
+  channel obs[cap: 4] : i32 @output;
+  step bump(x: i32) -> i32 { (x & 255) + 0 }
+  step floor_guard(v: i32) -> i32 { v & 255 }
+  step law_helper(x: i32) -> i32 { x & 255 }
+  dynamics phys @fast (locality: 0, rewind: landauer) {
+    let g = floor_guard(1);
+    push obs(g);
+    for c: Cell {
+      let b = bump(heat[c]);
+      shear acc[c] += b;
+    }
+  }
+  law heat_total { reduce(+, 0, for c: Cell => law_helper(heat[c])) == 20; }
+}
+WRELA
+sed 's/step floor_guard(v: i32) -> i32 { v & 255 }/step floor_guard(v: i32) -> i32 { 999999 }/' "$TMP/p26_guard_cur.Wrela" > "$TMP/p26_guard_bad_floor.Wrela"
+sed 's/step law_helper(x: i32) -> i32 { x & 255 }/step law_helper(x: i32) -> i32 { 5 }/' "$TMP/p26_guard_cur.Wrela" > "$TMP/p26_guard_bad_helper.Wrela"
+sed 's/step bump(x: i32) -> i32 { (x & 255) + 0 }/step bump(x: i32) -> i32 { (x \& 127) + 0 }/' "$TMP/p26_guard_cur.Wrela" > "$TMP/p26_guard_ok_bump.Wrela"
+"$EXE" decl-godel-check --source "$TMP/p26_guard_cur.Wrela" --cand "$TMP/p26_guard_ok_bump.Wrela" \
+  --floor-guard step_floor_guard --entry step_world --trace "t1:0:seqL:0:-:add_i32_zero_r" --strict-prod > "$TMP/p26_g_ok2.json" || fail "phase26 valid bump under floor_guard"
+grep -q '"ok":true' "$TMP/p26_g_ok2.json" || fail "phase26 valid bump under floor_guard ok"
+if "$EXE" decl-godel-check --source "$TMP/p26_guard_cur.Wrela" --cand "$TMP/p26_guard_bad_floor.Wrela" --floor-guard step_floor_guard --entry step_world > "$TMP/p26_g_bf.json"; then
+  fail "phase26 source-level floor_guard mutation MUST be rejected"
+fi
+if "$EXE" decl-godel-check --source "$TMP/p26_guard_cur.Wrela" --cand "$TMP/p26_guard_bad_helper.Wrela" --floor-guard step_floor_guard --entry step_world > "$TMP/p26_g_bh.json"; then
+  fail "phase26 transitive law_helper mutation MUST be rejected"
+fi
+echo "ok phase26 floor_guard & transitive law_helper immutability"
+
 echo "all CLI tests passed"

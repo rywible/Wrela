@@ -1,4 +1,4 @@
-// Wrela 2.0 Port of cartridges/bench/phase18_sheaf_mera_bench.Wrela (620 LOC -> 32 LOC, 5.2%)
+// Wrela 2.0 Port of cartridges/bench/phase18_sheaf_mera_bench.Wrela (620 LOC -> 31 LOC, 5.0%)
 world Phase18SheafMeraV2 {
   index Node = fin(8);
   index Edge = neighbors(Node, radius: 1);
