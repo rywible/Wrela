@@ -1,5 +1,6 @@
 /-
-  WrelaBackends — WasmAudit, WasmEncode, CompileWasm, WgslAudit, WgslCodec,
-  and CompileWgsl (populated in Phases 36–37).
+  WrelaBackends — Parallel @workgroup_size(256) pure-integer WGSL backend on ParIR
+  and certified WGSL text codec (Phases 36–37).
 -/
 import WrelaIR
+import WrelaBackends.ParToWgsl

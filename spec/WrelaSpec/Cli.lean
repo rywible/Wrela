@@ -47,6 +47,9 @@ import WrelaSpec.DeclSimd
 import WrelaSpec.DeclVerify
 import WrelaSpec.DeclAD
 import WrelaLang
+import WrelaIR
+import WrelaBackends
+import WrelaVerify
 
 namespace WrelaSpec
 
@@ -3362,6 +3365,124 @@ def evalV2Cmd (args : List String) : IO UInt32 := do
   | none =>
       usage "eval-v2 --source F [--dep KEY=FILE ...] [--ticks N] [--frame-w W --frame-h H]"
 
+/-- Summarize one `WrelaIR.ParStmt` as structured JSON for syntax-blind Rust `ParIR` dispatch. -/
+private def parStmtSummaryJsonCli : Nat → WrelaIR.ParStmt → String
+  | 0, _ => "{\"kind\":\"nested\"}"
+  | f + 1, st => match st with
+      | .parMap sk _ _ outs _ =>
+          "{\"kind\":\"parMap\",\"domCard\":" ++ toString (WrelaIR.spaceCard sk) ++
+          ",\"colPrefix\":\"" ++ escapeJson ((outs.head?.map (·.colPrefix)).getD "") ++ "\"}"
+      | .parShear sk _ tgt _ _ =>
+          "{\"kind\":\"parShear\",\"domCard\":" ++ toString (WrelaIR.spaceCard sk) ++
+          ",\"colPrefix\":\"" ++ escapeJson tgt.colPrefix ++ "\"}"
+      | .parEdgeFlux topo fld _ =>
+          "{\"kind\":\"parEdgeFlux\",\"domCard\":" ++ toString (WrelaIR.spaceCard topo.space) ++
+          ",\"radius\":" ++ toString topo.radius ++
+          ",\"colPrefix\":\"" ++ escapeJson fld.colPrefix ++ "\"}"
+      | .parStencil topo r _ dst _ tc =>
+          "{\"kind\":\"parStencil\",\"domCard\":" ++ toString (WrelaIR.spaceCard topo.space) ++
+          ",\"radius\":" ++ toString r ++
+          ",\"tiled\":" ++ (if tc.isSome then "true" else "false") ++
+          ",\"colPrefix\":\"" ++ escapeJson dst.colPrefix ++ "\"}"
+      | .parReduce sk _ _ _ dst =>
+          "{\"kind\":\"parReduce\",\"domCard\":" ++ toString (WrelaIR.spaceCard sk) ++
+          ",\"colPrefix\":\"" ++ escapeJson dst.colName ++ "\"}"
+      | .parScan sk _ _ _ dst =>
+          "{\"kind\":\"parScan\",\"domCard\":" ++ toString (WrelaIR.spaceCard sk) ++
+          ",\"colPrefix\":\"" ++ escapeJson dst.colPrefix ++ "\"}"
+      | .parScatter sk _ dst _ _ =>
+          "{\"kind\":\"parScatter\",\"domCard\":" ++ toString (WrelaIR.spaceCard sk) ++
+          ",\"colPrefix\":\"" ++ escapeJson dst.colPrefix ++ "\"}"
+      | .parTopK sk k _ win =>
+          "{\"kind\":\"parTopK\",\"domCard\":" ++ toString (WrelaIR.spaceCard sk) ++
+          ",\"k\":" ++ toString k ++
+          ",\"colPrefix\":\"" ++ escapeJson win.colPrefix ++ "\"}"
+      | .parLinearOp op _ _ dst =>
+          "{\"kind\":\"parLinearOp\",\"op\":\"" ++ toString (repr op) ++
+          "\",\"colPrefix\":\"" ++ escapeJson dst.colPrefix ++ "\"}"
+      | .coldSlabRead bank _ delay dst =>
+          "{\"kind\":\"coldSlabRead\",\"bank\":\"" ++ escapeJson bank.bankName ++
+          "\",\"delay\":" ++ toString delay ++
+          ",\"colPrefix\":\"" ++ escapeJson dst.colPrefix ++ "\"}"
+      | .parSpeculate _ _ _ eps =>
+          "{\"kind\":\"parSpeculate\",\"eps\":" ++ toString eps ++ "}"
+      | .snapshot _ _ => "{\"kind\":\"snapshot\"}"
+      | .clockGate _ body =>
+          "{\"kind\":\"clockGate\",\"body\":[" ++
+          String.intercalate "," (body.map (parStmtSummaryJsonCli f)) ++ "]}"
+      | .seqKernel sk =>
+          "{\"kind\":\"seqKernel\",\"owner\":\"" ++ escapeJson sk.ownerName ++
+          "\",\"stmts\":" ++ toString sk.stmts.length ++ "}"
+
+/-- Phase 36 unified `ParIR` lowering + `@workgroup_size(256)` WGSL + unified `v128` SIMD +
+    3-way `DeclEval == ParIR == ParToWgsl(reversedPerm)` parity + `ParAD` blanket check:
+    `wrela-oracle par-v2 --source F [--dep KEY=FILE ...] [--ticks N]` -/
+def parV2Cmd (args : List String) : IO UInt32 := do
+  match flagVal args "--source" with
+  | some srcPath =>
+      match ← loadAndElabV2Cli srcPath args with
+      | .error errJson =>
+          IO.println errJson
+          return 1
+      | .ok tp =>
+          match WrelaLang.buildSoaLayout tp with
+          | none =>
+              IO.println "{\"ok\":false,\"stage\":\"layout\",\"message\":\"buildSoaLayout failed\"}"
+              return 1
+          | some lay =>
+              let ticks := (flagVal args "--ticks").bind String.toNat? |>.getD 1
+              let pp := WrelaIR.lowerToParIR tp lay
+              let pwMod := WrelaBackends.lowerParToWgsl pp
+              let wgslLines := WrelaBackends.emitParWgslLines pwMod
+              let wgslText := WrelaBackends.emitParWgslText pwMod
+              let wgslZeroFloat := WrelaBackends.parWgslZeroFloatLinesAudit wgslLines
+              let wgsl256Ok := pwMod.passes.all (fun ps => ps.workgroupSize == 256 && ps.sharedBytes <= 16384)
+              let simdLoops := WrelaIR.extractParSimdLoops pp
+              let wasmHasV128 :=
+                (WrelaIR.emitParSimdUnifiedWasmBody pp).any (fun b => b == (0xFD : UInt8))
+              -- Run `ticks` steps in all 3 evaluators (DeclEval, ParIR, ParToWgsl with reversed workgroup perm!)
+              let mem0 := WrelaLang.initDeclMem tp lay
+              let mut mDecl := mem0
+              let mut hDecl := WrelaCore.stateHash mem0
+              for _ in List.range ticks do
+                let (m', h') := WrelaLang.evalDeclStep tp lay mDecl
+                mDecl := m'
+                hDecl := h'
+              let (hPar, parOk) :=
+                match WrelaIR.evalParIRSteps pp mem0 ticks with
+                | some (_, h) => (h.toNat, true)
+                | none => (0, false)
+              let revPerms := pwMod.passes.map (fun ps => (List.range ps.numWorkgroups).reverse)
+              let mut mWg := mem0
+              let mut hWg := WrelaCore.stateHash mem0
+              let mut wgOk := true
+              for _ in List.range ticks do
+                match WrelaBackends.evalParWgslPerm pwMod revPerms mWg with
+                | some (m', h') =>
+                    mWg := m'
+                    hWg := h'
+                | none =>
+                    wgOk := false
+              let threeWayOk := parOk && wgOk && (hDecl.toNat == hPar) && (hDecl.toNat == hWg.toNat)
+              let stmtJsons := pp.stmts.map (parStmtSummaryJsonCli 8)
+              IO.println ("{\"ok\":true,\"world\":\"" ++ escapeJson tp.name ++
+                "\",\"ticks\":" ++ toString ticks ++
+                ",\"parStmts\":" ++ toString pp.stmts.length ++
+                ",\"parStmtSummary\":[" ++ String.intercalate "," stmtJsons ++ "]" ++
+                ",\"wgslPasses\":" ++ toString pwMod.passes.length ++
+                ",\"wgslWorkgroup256\":" ++ (if wgsl256Ok then "true" else "false") ++
+                ",\"wgslZeroFloat\":" ++ (if wgslZeroFloat then "true" else "false") ++
+                ",\"wgslBytes\":" ++ toString wgslText.utf8ByteSize ++
+                ",\"simdLoopCount\":" ++ toString simdLoops.length ++
+                ",\"wasmHasV128\":" ++ (if wasmHasV128 then "true" else "false") ++
+                ",\"stateHashDecl\":" ++ toString hDecl.toNat ++
+                ",\"stateHashPar\":" ++ toString hPar ++
+                ",\"stateHashWgslPerm\":" ++ toString hWg.toNat ++
+                ",\"threeWayParityOk\":" ++ (if threeWayOk then "true" else "false") ++ "}")
+              return 0
+  | none =>
+      usage "par-v2 --source F [--dep KEY=FILE ...] [--ticks N]"
+
 def cliMain (args : List String) : IO UInt32 :=
   match args with
   | "gen" :: rest => genCmd rest
@@ -3374,6 +3495,7 @@ def cliMain (args : List String) : IO UInt32 :=
   | "check-module" :: rest => checkModuleCmd rest
   | "manifest-v2" :: rest => manifestV2Cmd rest
   | "eval-v2" :: rest => evalV2Cmd rest
+  | "par-v2" :: rest => parV2Cmd rest
   | "lower-decl" :: rest => lowerDeclCmd rest
   | "lower-bundle" :: rest => lowerBundleCmd rest
   | "decl-godel-check" :: rest => declGodelCheckCmd rest

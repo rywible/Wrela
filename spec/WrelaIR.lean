@@ -1,4 +1,11 @@
 /-
-  WrelaIR — ParIR, ScalarIR, rewrite rules, and schedules (populated in Phases 36–37).
+  WrelaIR — Frozen 14-constructor ParIR, verified lowering, polyhedral SRAM tiling,
+  ObservePipe/ScanoutCert, v128 SIMD lowering, and schedules (Phases 36–37).
 -/
 import WrelaLang
+import WrelaIR.ParIR
+import WrelaIR.ParLower
+import WrelaIR.ParPolyTile
+import WrelaIR.ParObserve
+import WrelaIR.ParToScalar
+import WrelaIR.ParSchedules

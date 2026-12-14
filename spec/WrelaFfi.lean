@@ -395,7 +395,6 @@ def ffiCompileEndToEndRaw (source : ByteArray) (strictProdU8 : UInt8)
   | none => errTriple "{\"ok\":false,\"stage\":\"end-to-end\"}"
   | some art =>
       let wgslText := emitWgslText art.wgslShader "step_world"
-      let parPassCount := match art.parWgsl? with | some (ps, _) => ps.passes.length | none => 0
       let metaJson :=
         "{\"ok\":true,\"world\":\"" ++ escapeJson art.sourceProg.name ++
         "\",\"mode\":\"" ++ modeToStr art.mode ++
@@ -404,9 +403,10 @@ def ffiCompileEndToEndRaw (source : ByteArray) (strictProdU8 : UInt8)
         ",\"wgslBytes\":" ++ toString wgslText.utf8ByteSize ++
         ",\"passesBinaryAudit\":" ++ boolStr (passesBinaryAudit art.wasmBytes) ++
         ",\"wgslZeroFloatAudit\":" ++ boolStr (wgslZeroFloatAudit art.wgslShader) ++
-        ",\"hasParWgsl\":" ++ boolStr art.parWgsl?.isSome ++
-        ",\"parPassCount\":" ++ toString parPassCount ++
-        ",\"simdLoopCount\":" ++ toString art.simdLoops.length ++ "}"
+        ",\"hasParWgsl\":" ++ boolStr (art.parPassCount > 0) ++
+        ",\"parPassCount\":" ++ toString art.parPassCount ++
+        ",\"simdLoopCount\":" ++ toString art.simdLoopCount ++
+        ",\"wasmHasV128\":" ++ boolStr (bytesContainV128Prefix art.wasmBytes) ++ "}"
       (metaJson, art.wasmBytes, wgslText)
 
 end WrelaFfi
