@@ -2,6 +2,10 @@
 module StdHTable<type K, type V> {
   htable store[cap: 64, probe: 8] : K -> V;
 
+  step key_mix_u32(k: u32, salt: u32) -> u32 {
+    (k ^ salt) * 2654435761
+  }
+
   step default_lookup_ok(found: bool) -> bool {
     found
   }

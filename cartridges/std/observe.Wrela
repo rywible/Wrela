@@ -10,8 +10,16 @@ module StdObserve {
     sdf_raymarch(canonical_scene, orig, dir, 32)
   }
 
-  step wht_quantize_fiber(f: fiber8<i16>, mask: fiber8<i16>) -> fiber8<i16> {
-    f ^ mask
+  step wht_butterfly_sum(a: i32, b: i32) -> i32 {
+    (a + b) >> 1
+  }
+
+  step wht_butterfly_diff(a: i32, b: i32) -> i32 {
+    (a - b) >> 1
+  }
+
+  step wht_quantize_fiber(f: fiber8<i16>, bias: fiber8<i16>) -> fiber8<i16> {
+    f + bias
   }
 
   step pack_sensory_leech(a: leech24, b: leech24) -> leech24 {

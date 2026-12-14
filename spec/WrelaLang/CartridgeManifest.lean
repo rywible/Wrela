@@ -323,8 +323,10 @@ def computeManifestAbiHash (cm : CartridgeManifest) : UInt64 :=
   let bytes := (cartridgeManifestCodec.encode { cm with abiHash := 0 }).data.toList
   fnv1a64 bytes
 
-theorem cartridgeManifest_abiHash_deterministic (cm : CartridgeManifest) :
-    computeManifestAbiHash cm = computeManifestAbiHash cm := rfl
+theorem cartridgeManifest_abiHash_ignores_existing_field (cm : CartridgeManifest) (h1 h2 : UInt64) :
+    computeManifestAbiHash { cm with abiHash := h1 } = computeManifestAbiHash { cm with abiHash := h2 } := by
+  unfold computeManifestAbiHash
+  rfl
 
 private def colOffOrZero (lay : SoaLayout) (nm : String) : Nat :=
   (lay.findCol nm).map (·.off) |>.getD 0

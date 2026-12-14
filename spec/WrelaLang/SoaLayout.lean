@@ -323,6 +323,7 @@ structure SoaColumn where
   seg : Segment
   elemTy : DeclTy
   elemBytes : Nat
+  elemMult : Nat := 1
   card : Nat
   off : Nat
   bytes : Nat
@@ -335,6 +336,11 @@ def SoaColumn.toByteSpan (c : SoaColumn) : ByteSpan :=
 /-- Single-element `ByteSpan` at index `idx` within column `c`. -/
 def SoaColumn.elemSpan (c : SoaColumn) (idx : Nat) : ByteSpan :=
   { seg := c.seg, off := c.off + idx * c.elemBytes, len := c.elemBytes }
+
+/-- Multi-unit item `ByteSpan` (`elemMult * elemBytes` bytes) for packed columns (`enum.__payload`, `cortex.hotState`). -/
+def SoaColumn.itemSpan (c : SoaColumn) (idx : Nat) : ByteSpan :=
+  let stride := c.elemBytes * c.elemMult
+  { seg := c.seg, off := c.off + idx * stride, len := stride }
 
 /-- Raw exact-length byte-list `MemLens` for element `idx` of column `c`. -/
 def SoaColumn.rawElemLens (c : SoaColumn) (idx : Nat) :
@@ -483,9 +489,12 @@ structure HTableLayoutDesc where
   valPrefix : String
   deriving DecidableEq, Repr
 
-/-- Metadata descriptor for a `hold` clock-crossing shadow slot in `Segment.state`. -/
+/-- Metadata descriptor for a `hold` clock-crossing shadow slot in `Segment.state`.
+    Keyed statically by source `span` so untaken branches, skipped clocks, and sequential loops
+    can NEVER alias or drift across shadow slots. -/
 structure HoldSlotDesc where
   slotId : Nat
+  span : Span
   colPrefix : String
   ty : DeclTy
   card : Nat
@@ -511,6 +520,10 @@ structure SoaLayout where
 def SoaLayout.findCol (lay : SoaLayout) (nm : String) : Option SoaColumn :=
   lay.columns.find? (fun c => c.colName == nm)
 
+/-- Lookup a static `hold` shadow slot by its exact AST `Span`. -/
+def SoaLayout.findHoldSlot (lay : SoaLayout) (sp : Span) : Option HoldSlotDesc :=
+  lay.holdSlots.find? (fun hs => hs.span == sp)
+
 /-- Compute domain cardinality from an `ElabEnv` (handles `fin`, `morton2d`, `grid2d`,
     `morton3d`, `grid3d`, `prod`, and `pool`). -/
 def domainCardOf (env : ElabEnv) (dom : String) : Option Nat :=
@@ -518,68 +531,95 @@ def domainCardOf (env : ElabEnv) (dom : String) : Option Nat :=
   | some c => if c == 0 then none else some c
   | none => none
 
-/- Collect all `(hold_expr_ty, domCard)` occurrences in a `TypedExpr` tree. -/
+/-- Compute exact `Topology` for an edge domain (preserving `boundary`!). -/
+def edgeTopologyOf (env : ElabEnv) (edgeDom : String) : Option Topology :=
+  match env.findEdgeDom edgeDom with
+  | some ei =>
+      match env.findTopo ei.baseDom with
+      | some baseTopo => some { name := edgeDom, space := baseTopo.space, radius := ei.radius, boundary := ei.boundary }
+      | none =>
+          match env.findPool ei.baseDom with
+          | some cap => some { name := edgeDom, space := .fin cap, radius := ei.radius, boundary := ei.boundary }
+          | none => none
+  | none => none
+
+/-- Exact cardinality of an edge domain (`max 1 edgeList.length`). -/
+def edgeCardOf (env : ElabEnv) (edgeDom : String) : Nat :=
+  match edgeTopologyOf env edgeDom with
+  | some topo => max 1 (edgeList topo.space topo.radius topo.boundary).length
+  | none => 1
+
+/- Collect all `(span, hold_expr_ty, domCard)` occurrences in a `TypedExpr` tree. -/
 mutual
-def collectHoldInExpr (domCard : Nat) : TypedExpr → List (DeclTy × Nat)
+def collectHoldInExpr (env : ElabEnv) (domCard : Nat) : TypedExpr → List (Span × DeclTy × Nat)
   | .lit _ _ _ _ _ | .boolLit _ _ _ _ | .strLit _ _ _ _ | .var _ _ _ _ _ | .sliceAll _ _ _ _ _ _ _ => []
   | .vec3Lit _ _ _ _ x y z =>
-      collectHoldInExpr domCard x ++ collectHoldInExpr domCard y ++ collectHoldInExpr domCard z
-  | .binop _ _ _ _ _ a b => collectHoldInExpr domCard a ++ collectHoldInExpr domCard b
-  | .unop _ t _ _ .hold a => (t, domCard) :: collectHoldInExpr domCard a
-  | .unop _ _ _ _ _ a => collectHoldInExpr domCard a
-  | .call _ _ _ _ _ args => collectHoldInExprList domCard args
-  | .indexGet _ _ _ _ _ _ i => collectHoldInExpr domCard i
-  | .indexGet2 _ _ _ _ _ _ _ i1 i2 => collectHoldInExpr domCard i1 ++ collectHoldInExpr domCard i2
-  | .entityField _ _ _ _ _ _ i _ => collectHoldInExpr domCard i
-  | .entityField2 _ _ _ _ _ _ _ i1 i2 _ => collectHoldInExpr domCard i1 ++ collectHoldInExpr domCard i2
-  | .fieldGet _ _ _ _ b _ => collectHoldInExpr domCard b
-  | .letE _ _ _ _ _ v b => collectHoldInExpr domCard v ++ collectHoldInExpr domCard b
-  | .ifE _ _ _ _ c t e => collectHoldInExpr domCard c ++ collectHoldInExpr domCard t ++ collectHoldInExpr domCard e
-  | .matchE _ _ _ _ s arms => collectHoldInExpr domCard s ++ collectHoldInArms domCard arms
-  | .repeatE _ _ _ _ _ _ i b => collectHoldInExpr domCard i ++ collectHoldInExpr domCard b
-  | .foldE _ _ _ _ _ _ _ i b => collectHoldInExpr domCard i ++ collectHoldInExpr domCard b
-  | .forExpr _ _ _ _ _ _ b => collectHoldInExpr domCard b
-  | .soacMap _ _ _ _ _ _ b => collectHoldInExpr domCard b
-  | .soacReduce _ _ _ _ _ i s => collectHoldInExpr domCard i ++ collectHoldInExpr domCard s
-  | .soacScan _ _ _ _ _ i s => collectHoldInExpr domCard i ++ collectHoldInExpr domCard s
-  | .soacScatter _ _ _ _ _ _ i s => collectHoldInExpr domCard i ++ collectHoldInExpr domCard s
+      collectHoldInExpr env domCard x ++ collectHoldInExpr env domCard y ++ collectHoldInExpr env domCard z
+  | .binop _ _ _ _ _ a b => collectHoldInExpr env domCard a ++ collectHoldInExpr env domCard b
+  | .unop sp t _ _ .hold a => (sp, t, domCard) :: collectHoldInExpr env domCard a
+  | .unop _ _ _ _ _ a => collectHoldInExpr env domCard a
+  | .call _ _ _ _ _ args => collectHoldInExprList env domCard args
+  | .indexGet _ _ _ _ _ _ i => collectHoldInExpr env domCard i
+  | .indexGet2 _ _ _ _ _ _ _ i1 i2 => collectHoldInExpr env domCard i1 ++ collectHoldInExpr env domCard i2
+  | .entityField _ _ _ _ _ _ i _ => collectHoldInExpr env domCard i
+  | .entityField2 _ _ _ _ _ _ _ i1 i2 _ => collectHoldInExpr env domCard i1 ++ collectHoldInExpr env domCard i2
+  | .fieldGet _ _ _ _ b _ => collectHoldInExpr env domCard b
+  | .letE _ _ _ _ _ v b => collectHoldInExpr env domCard v ++ collectHoldInExpr env domCard b
+  | .ifE _ _ _ _ c t e => collectHoldInExpr env domCard c ++ collectHoldInExpr env domCard t ++ collectHoldInExpr env domCard e
+  | .matchE _ _ _ _ s arms => collectHoldInExpr env domCard s ++ collectHoldInArms env domCard arms
+  | .repeatE _ _ _ _ _ _ i b => collectHoldInExpr env domCard i ++ collectHoldInExpr env domCard b
+  | .foldE _ _ _ _ _ dom _ i b =>
+      let c := (domainCardOf env dom).getD 1
+      collectHoldInExpr env domCard i ++ collectHoldInExpr env (domCard * c) b
+  | .forExpr _ _ _ _ _ dom b | .soacMap _ _ _ _ _ dom b =>
+      let c := (domainCardOf env dom).getD 1
+      collectHoldInExpr env (domCard * c) b
+  | .soacReduce _ _ _ _ _ i s => collectHoldInExpr env domCard i ++ collectHoldInExpr env domCard s
+  | .soacScan _ _ _ _ _ i s => collectHoldInExpr env domCard i ++ collectHoldInExpr env domCard s
+  | .soacScatter _ _ _ _ _ _ i s => collectHoldInExpr env domCard i ++ collectHoldInExpr env domCard s
 
-def collectHoldInExprList (domCard : Nat) : List TypedExpr → List (DeclTy × Nat)
+def collectHoldInExprList (env : ElabEnv) (domCard : Nat) : List TypedExpr → List (Span × DeclTy × Nat)
   | [] => []
-  | e :: es => collectHoldInExpr domCard e ++ collectHoldInExprList domCard es
+  | e :: es => collectHoldInExpr env domCard e ++ collectHoldInExprList env domCard es
 
-def collectHoldInArms (domCard : Nat) : List (DeclPat × TypedExpr) → List (DeclTy × Nat)
+def collectHoldInArms (env : ElabEnv) (domCard : Nat) : List (DeclPat × TypedExpr) → List (Span × DeclTy × Nat)
   | [] => []
-  | (_, e) :: rest => collectHoldInExpr domCard e ++ collectHoldInArms domCard rest
+  | (_, e) :: rest => collectHoldInExpr env domCard e ++ collectHoldInArms env domCard rest
 end
 
-/- Collect all `hold` occurrences in a statement list, multiplying `domCard` across `for` loops. -/
+/- Collect all `hold` occurrences in a statement list, scaling `domCard` across both `forEach` and `forEdge`. -/
 mutual
-def collectHoldInStmt (env : ElabEnv) (domCard : Nat) : TypedDynStmt → List (DeclTy × Nat)
-  | .letS _ _ _ _ rhs => collectHoldInExpr domCard rhs
-  | .shear _ _ _ _ _ _ rhs => collectHoldInExpr domCard rhs
-  | .flux _ _ _ _ _ _ _ _ amt => collectHoldInExpr domCard amt
+def collectHoldInStmt (env : ElabEnv) (domCard : Nat) : TypedDynStmt → List (Span × DeclTy × Nat)
+  | .letS _ _ _ _ rhs => collectHoldInExpr env domCard rhs
+  | .shear _ _ _ _ _ _ rhs => collectHoldInExpr env domCard rhs
+  | .flux _ _ _ _ _ _ _ _ amt => collectHoldInExpr env domCard amt
   | .forEach _ _ _ _ dom body =>
       let c := (domainCardOf env dom).getD 1
       collectHoldInStmts env (domCard * c) body
-  | .forEdge _ _ _ _ _ _ _ _ body => collectHoldInStmts env domCard body
-  | .pushChan _ _ _ _ val => collectHoldInExpr domCard val
+  | .forEdge _ _ _ _ _ edgeDom _ _ body =>
+      let ec := edgeCardOf env edgeDom
+      collectHoldInStmts env (domCard * ec) body
+  | .pushChan _ _ _ _ val => collectHoldInExpr env domCard val
   | .popChan _ _ _ _ _ _ => []
-  | .spawn _ _ _ _ init => collectHoldInExpr domCard init
+  | .spawn _ _ _ _ init => collectHoldInExpr env domCard init
   | .retire _ _ _ _ _ => []
 
-def collectHoldInStmts (env : ElabEnv) (domCard : Nat) : List TypedDynStmt → List (DeclTy × Nat)
+def collectHoldInStmts (env : ElabEnv) (domCard : Nat) : List TypedDynStmt → List (Span × DeclTy × Nat)
   | [] => []
   | s :: ss => collectHoldInStmt env domCard s ++ collectHoldInStmts env domCard ss
 end
 
-/-- Collect all `(holdIdx, ty, card)` slots across all `dynamics` blocks in `p`. -/
+/-- Collect all `(holdIdx, span, ty, card)` slots across `dynamics`, `laws`, and `probes` in `p`. -/
 def collectProgramHolds (p : TypedDeclProg) : List HoldSlotDesc :=
-  let raw := p.dynamics.flatMap (fun d => collectHoldInStmts p.env 1 d.body)
-  let rec go (idx : Nat) : List (DeclTy × Nat) → List HoldSlotDesc
+  let rawDyn := p.dynamics.flatMap (fun d => collectHoldInStmts p.env 1 d.body)
+  let rawLaws := p.laws.flatMap (fun lw => collectHoldInExpr p.env 1 lw.expr)
+  let rawProbes := p.probes.flatMap (fun pr => collectHoldInExpr p.env 1 pr.expr)
+  let raw := rawDyn ++ rawLaws ++ rawProbes
+  let rec go (idx : Nat) : List (Span × DeclTy × Nat) → List HoldSlotDesc
     | [] => []
-    | (ty, card) :: rest =>
+    | (sp, ty, card) :: rest =>
         { slotId := idx
+          span := sp
           colPrefix := s!"hold.{idx}"
           ty := ty
           card := if card == 0 then 1 else card } :: go (idx + 1) rest
@@ -637,11 +677,14 @@ def collectWorldItemSoa (types : List TypeDecl) (cardOf : String → Option Nat)
       else
         let hotB := cx.entries.foldl (fun acc e => match e with | .hotState b => b | _ => acc) 64
         let hotB' := if hotB == 0 then 64 else hotB
-        some [
+        let wParam := cx.entries.foldl (fun acc e => match e with | .weights _ p _ => p | _ => acc) 0
+        let base := [
           (.state, { colName := "cortex." ++ cx.name ++ ".activeMask", elemTy := .u32, elemBytes := 4, elemMult := 1 }, bitsetWords cx.maxActive),
           (.state, { colName := "cortex." ++ cx.name ++ ".hotState", elemTy := .u8, elemBytes := 1, elemMult := hotB' }, cx.maxActive),
           (.state, { colName := "cortex." ++ cx.name ++ ".memory", elemTy := .hv4k, elemBytes := 512, elemMult := 1 }, cx.maxActive)
         ]
+        if wParam == 0 then some base
+        else some (base ++ [(.state, { colName := "cortex." ++ cx.name ++ ".weights", elemTy := .u8, elemBytes := 1, elemMult := wParam }, cx.maxActive)])
   | _ => some []
 
 def collectWorldItemsSoa (types : List TypeDecl) (cardOf : String → Option Nat) :
@@ -671,7 +714,7 @@ def allocSegCols (seg : Segment) (specs : List (LeafColSpec × Nat)) (cur : Nat)
       let bytes := card * sp.elemBytes
       let col : SoaColumn :=
         { colName := sp.colName, seg := seg, elemTy := sp.elemTy,
-          elemBytes := sp.elemBytes, card := card, off := off, bytes := bytes }
+          elemBytes := sp.elemBytes, elemMult := sp.elemMult, card := card, off := off, bytes := bytes }
       let (cols, cur') := allocSegCols seg rest (off + bytes)
       (col :: cols, cur')
 
@@ -725,6 +768,9 @@ def extractColdBankDescs (items : List WorldItem) : List ColdBankDesc :=
           | .coldBank slabB lruB delay _ =>
               some { cortexName := cx.name, bankName := cx.name ++ ".cold_bank",
                      slabBytes := slabB, lruBytes := lruB, delayTicks := delay }
+          | .formulaSlab basis metaKind lruB delay _ =>
+              some { cortexName := cx.name, bankName := s!"{cx.name}.formula_slab({basis},{metaKind})",
+                     slabBytes := lruB, lruBytes := lruB, delayTicks := delay }
           | _ => none
     | _ => []
 
@@ -874,10 +920,17 @@ private theorem collectWorldItemSoa_exact (types : List TypeDecl) (cardOf : Stri
       simp only [collectWorldItemSoa] at h
       split at h
       · cases h
-      · injection h with hh; subst hh; intro e he
-        rcases List.mem_cons.mp he with rfl | he; · rfl
-        rcases List.mem_cons.mp he with rfl | he; · rfl
-        simp only [List.mem_singleton] at he; subst he; rfl
+      · split at h
+        · injection h with hh; subst hh; intro e he
+          rcases List.mem_cons.mp he with rfl | he; · rfl
+          rcases List.mem_cons.mp he with rfl | he; · rfl
+          simp only [List.mem_singleton] at he; subst he; rfl
+        · injection h with hh; subst hh; intro e he
+          rcases List.mem_append.mp he with hb | hw
+          · rcases List.mem_cons.mp hb with rfl | hb; · rfl
+            rcases List.mem_cons.mp hb with rfl | hb; · rfl
+            simp only [List.mem_singleton] at hb; subst hb; rfl
+          · simp only [List.mem_singleton] at hw; subst hw; rfl
   | _ =>
       simp only [collectWorldItemSoa, Option.some.injEq] at h; subst h; intro _ he; cases he
 
