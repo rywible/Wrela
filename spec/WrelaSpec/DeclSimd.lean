@@ -606,11 +606,28 @@ private def dynStmtMentionsField (fname : String) : Nat → DynStmt → Bool
       | .pushChan _ v => declExprMentionsField fname fuel v
       | .popChan _ _ => false
 
-private def widthOfElemBytes : Nat → Option VecLaneWidth
-  | 4 => some .i32x4
-  | 2 => some .i16x8
-  | 1 => some .i8x16
-  | _ => none
+private def dynStmtModifiesVar (v : String) : Nat → DynStmt → Bool
+  | 0, _ => true  -- conservative fail-closed on deep nesting
+  | fuel + 1, st =>
+      match st with
+      | .letS nm _ => nm == v
+      | .popChan nm _ => nm == v
+      | .shear (.varT nm) _ _ => nm == v
+      | .forEach iv _ body => iv == v || body.any (dynStmtModifiesVar v fuel)
+      | .forEdge uv vv _ body => uv == v || vv == v || body.any (dynStmtModifiesVar v fuel)
+      | _ => false
+
+private def isSimdRate1xClock (items : List WorldItem) (clkName : String) : Bool :=
+  items.any (fun it =>
+    match it with
+    | .clockDecl cd => cd.name == clkName && cd.rate == .rate1x
+    | _ => false)
+
+private def widthOfSimdDeclTy : DeclTy → Option VecLaneWidth
+  | .i32 | .u32 => some .i32x4
+  | .i16 | .u16 | .fix16 => some .i16x8
+  | .i8 | .u8 => some .i8x16
+  | _ => none  -- excludes `.bool`, `.i64`, `.u64`, `.hv4k`, compound types
 
 private def findSimdFieldCol (items : List WorldItem) (abi : RichAbiMap)
     (fname dom : String) : Option (SoaColumn × VecLaneWidth) := do
@@ -619,9 +636,9 @@ private def findSimdFieldCol (items : List WorldItem) (abi : RichAbiMap)
     | .fieldDecl fd => if fd.name == fname then some fd else none
     | _ => none)
   if fd.indexSet != dom then none
+  let w ← widthOfSimdDeclTy fd.ty
   let col ← abi.columns.find? (fun c => c.colName == "field." ++ fname && c.seg == .state)
-  if col.card == 0 then none
-  let w ← widthOfElemBytes col.elemBytes
+  if col.card == 0 || col.elemBytes != w.elemBytes then none
   some (col, w)
 
 private def dropAtPos (pos cur : Nat) : List DynStmt → List DynStmt
@@ -637,6 +654,7 @@ private def extractSimdFromBody (items : List WorldItem) (abi : RichAbiMap)
         match st with
         | .shear (.fieldT fname targetIdx) sop rhs => do
             if targetIdx != idxVar then none
+            if siblings.any (dynStmtModifiesVar idxVar 64) then none
             if siblings.any (dynStmtMentionsField fname 64) then none
             let (col, w) ← findSimdFieldCol items abi fname dom
             match sop, rhs with
@@ -669,19 +687,24 @@ private def extractSimdFromBody (items : List WorldItem) (abi : RichAbiMap)
 
 /-- Auto-detect vectorizable unit-stride `for a: Dom { shear f[a] += k / ^= k / += g[a] / ^= g[a] }`
     loops directly from a checked `.Wrela 2.0` `DeclProg` via `buildRichAbi`:
-    - Verifies exact index variable binding (`targetIdx == idxVar`),
-    - Verifies exact declared domain (`fd.indexSet == dom`),
-    - Rejects any sibling statement in the same loop body that reads or writes `f` (or `g`),
+    - Explicitly gates on `checkDeclProg p = true` and `.rate1x` clocks,
+    - Excludes `.bool` fields (only integer/fixed-point `i8`/`u8`/`i16`/`u16`/`fix16`/`i32`/`u32`),
+    - Verifies exact index variable binding (`targetIdx == idxVar`) and exact domain (`fd.indexSet == dom`),
+    - Rejects any sibling statement that mutates/rebinds `idxVar` (`shear i += 1`, `let i = ...`, etc.)
+      or reads/writes `f` (or `g`),
     - Enforces `simdLoopDisjoint` on every two-operand loop. -/
 def detectSimdLoopsFromDecl (p : DeclProg) : Option (MemoryLayout × List SoaVecLoop) := do
+  if !checkDeclProg p then none
   let (abi, L) ← buildRichAbi p
   let loops := p.items.flatMap (fun it =>
     match it with
     | .dynamicsDecl d =>
-        d.body.flatMap (fun st =>
-          match st with
-          | .forEach idxVar dom body => extractSimdFromBody p.items abi idxVar dom body 0 body
-          | _ => [])
+        if !isSimdRate1xClock p.items d.clk then []
+        else
+          d.body.flatMap (fun st =>
+            match st with
+            | .forEach idxVar dom body => extractSimdFromBody p.items abi idxVar dom body 0 body
+            | _ => [])
     | _ => [])
   some (L, loops)
 
