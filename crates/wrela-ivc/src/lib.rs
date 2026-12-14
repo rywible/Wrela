@@ -1,19 +1,22 @@
 //! Phase 21 Part C: Cryptographic Proof-of-Lineage / Execution Receipt IVC
 //! (HyperNova CCS Arithmetization + Multilinear Sum-Check + Commitment Folding).
 //!
-//! Certifies `stateHash(T) = step^T(seed)` over the Mersenne prime field
-//! `F_p` (`p = 2^61 - 1`), matching `spec/WrelaSpec/ProofOfLife.lean`.
+//! Enforces the EXACT 8-column `wrelaStepCcs` constraint system proved sound
+//! in `spec/WrelaSpec/LineageIvc.lean` (`ccs_arithmetization_sound`,
+//! `ivc_fold_preserves_satisfaction`, `ivc_lineage_chain_sound`) over the
+//! Mersenne prime field `F_p` (`p = 2^61 - 1`), certifying:
 //!
-//! Per §1.7 (Precautionary Moral-Uncertainty & Anti-Delusion Protocol), this
-//! crate strictly implements cryptographic execution-lineage verification for
-//! deterministic state machines.
+//!   `(state(T), hash(T)) = step^T(seedState, seedHash, inputs)`
+//!
+//! Zero unconstrained output columns: any fabricated `(next_state, next_hash)`
+//! fails `wrelaStepCcs` satisfaction even if an attacker attempts to re-prove it.
 //!
 //! 100% syntax-blind and semantics-blind on `.Wrela` source; zero floats.
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-/// Mersenne prime modulus `p = 2^61 - 1 = 2305843009213693951` (matches `ProofOfLife.lean`).
+/// Mersenne prime modulus `p = 2^61 - 1 = 2305843009213693951` (matches `LineageIvc.lean`).
 pub const CCS_PRIME: u64 = 2_305_843_009_213_693_951;
 
 #[inline]
@@ -57,8 +60,6 @@ pub fn fp_inv(a: u64) -> u64 {
 
 /// Evaluate univariate degree-2 polynomial given `(y0, y1, y2)` at `(0, 1, 2)` at point `x` in `F_p`.
 fn eval_deg2_poly(y0: u64, y1: u64, y2: u64, x: u64) -> u64 {
-    // Lagrange basis over {0, 1, 2}:
-    // L0(x) = (x-1)(x-2)/2, L1(x) = -x(x-2), L2(x) = x(x-1)/2
     let inv2 = fp_inv(2);
     let xm1 = fp_sub(x, 1);
     let xm2 = fp_sub(x, 2);
@@ -71,7 +72,7 @@ fn eval_deg2_poly(y0: u64, y1: u64, y2: u64, x: u64) -> u64 {
 }
 
 // ============================================================================
-// 1. Customizable Constraint System (CCS, Kothapalli & Setty 2023)
+// 1. Exact 8-Column `wrelaStepCcs` (Matches `spec/WrelaSpec/LineageIvc.lean`)
 // ============================================================================
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -91,7 +92,9 @@ pub struct CcsConstraint {
 }
 
 impl CcsConstraint {
-    /// Exact 2-row `.Wrela` step CCS matching `spec/WrelaSpec/ProofOfLife.lean`'s `wrelaStepCcs`.
+    /// Exact 2-row, 8-column `.Wrela` step CCS proved sound in `LineageIvc.lean`:
+    /// - Row 0: `(3*prevState + 3*inputWord + 1) - (nextState + 2^32 * qState) ≡ 0 (mod p)`
+    /// - Row 1: `(16777619*prevHash + nextState + 1) - (nextHash + 2^32 * qHash) ≡ 0 (mod p)`
     pub fn wrela_step_ccs() -> Self {
         let m0 = vec![
             CcsEntry { row: 0, col: 1, coeff: 3 },
@@ -116,58 +119,6 @@ impl CcsConstraint {
         }
     }
 
-    /// 4-row Cartridge Lineage CCS binding a full 64-bit `stateHash` transition
-    /// (`prev_lo, prev_hi, next_lo, next_hi, tick, mix_word`) over `F_{2^61-1}`:
-    /// - Row 0: `(3*prev_lo + 3*mix_word + 1) - (next_step_s + 2^32 * q_s) = 0`
-    /// - Row 1: `(16777619*prev_hi + next_step_s + 1) - (next_step_h + 2^32 * q_h) = 0`
-    /// - Row 2: `(prev_lo + next_lo + tick + 1) - (bind_lo + 2^32 * q_blo) = 0`
-    /// - Row 3: `(prev_hi + next_hi + bind_lo + 1) - (bind_hi + 2^32 * q_bhi) = 0`
-    pub fn cartridge_lineage_ccs() -> Self {
-        let two32 = 4_294_967_296u64;
-        // Columns (16 total):
-        // 0: 1 (const)
-        // 1: prev_lo, 2: prev_hi, 3: mix_word, 4: tick
-        // 5: next_lo, 6: next_hi
-        // 7: next_step_s, 8: q_s
-        // 9: next_step_h, 10: q_h
-        // 11: bind_lo, 12: q_blo
-        // 13: bind_hi, 14: q_bhi
-        // 15: reserved (0)
-        let m0 = vec![
-            CcsEntry { row: 0, col: 1, coeff: 3 },
-            CcsEntry { row: 0, col: 3, coeff: 3 },
-            CcsEntry { row: 0, col: 0, coeff: 1 },
-            CcsEntry { row: 1, col: 2, coeff: 16_777_619 },
-            CcsEntry { row: 1, col: 7, coeff: 1 },
-            CcsEntry { row: 1, col: 0, coeff: 1 },
-            CcsEntry { row: 2, col: 1, coeff: 1 },
-            CcsEntry { row: 2, col: 5, coeff: 1 },
-            CcsEntry { row: 2, col: 4, coeff: 1 },
-            CcsEntry { row: 2, col: 0, coeff: 1 },
-            CcsEntry { row: 3, col: 2, coeff: 1 },
-            CcsEntry { row: 3, col: 6, coeff: 1 },
-            CcsEntry { row: 3, col: 11, coeff: 1 },
-            CcsEntry { row: 3, col: 0, coeff: 1 },
-        ];
-        let m1 = vec![
-            CcsEntry { row: 0, col: 7, coeff: 1 },
-            CcsEntry { row: 0, col: 8, coeff: two32 },
-            CcsEntry { row: 1, col: 9, coeff: 1 },
-            CcsEntry { row: 1, col: 10, coeff: two32 },
-            CcsEntry { row: 2, col: 11, coeff: 1 },
-            CcsEntry { row: 2, col: 12, coeff: two32 },
-            CcsEntry { row: 3, col: 13, coeff: 1 },
-            CcsEntry { row: 3, col: 14, coeff: two32 },
-        ];
-        Self {
-            num_rows: 4,
-            num_cols: 16,
-            matrices: vec![m0, m1],
-            multisets: vec![vec![0], vec![1]],
-            constants: vec![1, CCS_PRIME - 1],
-        }
-    }
-
     pub fn mat_vec_row(&self, mat_idx: usize, z: &[u64], row: usize) -> u64 {
         let mut acc = 0u64;
         if let Some(m) = self.matrices.get(mat_idx) {
@@ -177,6 +128,25 @@ impl CcsConstraint {
                     acc = fp_add(acc, fp_mul(e.coeff, zv));
                 }
             }
+        }
+        acc
+    }
+
+    /// Evaluate the multilinear extension `tilde(M_j · z)(alpha)` directly at
+    /// random field point `alpha in F_p^v` without pre-checking all rows.
+    pub fn eval_mle_at_point(&self, z: &[u64], alpha: &[u64]) -> u64 {
+        let n = self.num_rows.next_power_of_two().max(2);
+        let mut acc = 0u64;
+        for (&c, ms) in self.constants.iter().zip(self.multisets.iter()) {
+            let mut prod = 1u64;
+            for &j in ms {
+                let mut col_vals = vec![0u64; n];
+                for r in 0..self.num_rows {
+                    col_vals[r] = self.mat_vec_row(j, z, r);
+                }
+                prod = fp_mul(prod, mle_eval(&col_vals, alpha));
+            }
+            acc = fp_add(acc, fp_mul(c, prod));
         }
         acc
     }
@@ -201,17 +171,30 @@ impl CcsConstraint {
     }
 }
 
-/// Exact `.Wrela` step transition matching `ProofOfLife.lean`.
+/// Exact `.Wrela` step transition matching `LineageIvc.lean`'s `wrelaStepStateFn`.
 pub fn wrela_step_state_fn(prev_state: u32, input_word: u32) -> u32 {
     prev_state.wrapping_add(input_word).wrapping_mul(3).wrapping_add(1)
 }
 
-/// Exact `.Wrela` chained step hash matching `ProofOfLife.lean`.
+/// Exact `.Wrela` chained step hash matching `LineageIvc.lean`'s `wrelaStepHashFn`.
 pub fn wrela_step_hash_fn(prev_hash: u32, next_state: u32) -> u32 {
     prev_hash.wrapping_mul(16_777_619).wrapping_add(next_state).wrapping_add(1)
 }
 
-/// Build the 8-column CCS witness matching `ProofOfLife.lean`'s `mkWrelaStepWitness`.
+/// Check exact Lean range bounds (`wrelaStepWitnessBoundedBool` in `LineageIvc.lean`).
+pub fn witness_bounded(z: &[u64]) -> bool {
+    z.len() == 8
+        && z[0] == 1
+        && z[1] < (1u64 << 32)
+        && z[2] < (1u64 << 32)
+        && z[3] < (1u64 << 32)
+        && z[4] < 8
+        && z[5] < (1u64 << 32)
+        && z[6] < (1u64 << 32)
+        && z[7] < 16_777_621
+}
+
+/// Construct the canonical honest 8-column witness for `(prev_state, input_word, prev_hash)`.
 pub fn mk_wrela_step_witness(prev_state: u32, input_word: u32, prev_hash: u32) -> Vec<u64> {
     let raw_s = ((prev_state as u64) + (input_word as u64)) * 3 + 1;
     let next_s = raw_s & 0xFFFF_FFFF;
@@ -231,52 +214,32 @@ pub fn mk_wrela_step_witness(prev_state: u32, input_word: u32, prev_hash: u32) -
     ]
 }
 
-/// Build a 16-column Cartridge Lineage CCS witness for a single tick transition
-/// from `prev_hash` to `next_hash` with tick index `tick` and input/state digest `mix_word`.
-pub fn mk_cartridge_step_witness(
-    prev_hash: u64,
-    next_hash: u64,
-    tick: u32,
-    mix_word: u32,
+/// Build an 8-column CCS witness binding a CLAIMED `(next_state, next_hash)` from an
+/// executed cartridge transition. Because `z[3]` and `z[6]` are set strictly to the
+/// claimed outputs (NOT recomputed), any fabricated transition where
+/// `next_state != wrela_step_state_fn(prev_state, input_word)` or
+/// `next_hash != wrela_step_hash_fn(prev_hash, next_state)` strictly FAILS
+/// `wrelaStepCcs.is_satisfied(&z)`!
+pub fn mk_claimed_step_witness(
+    prev_state: u32,
+    input_word: u32,
+    claimed_next_state: u32,
+    prev_hash: u32,
+    claimed_next_hash: u32,
 ) -> Vec<u64> {
-    let prev_lo = prev_hash & 0xFFFF_FFFF;
-    let prev_hi = prev_hash >> 32;
-    let next_lo = next_hash & 0xFFFF_FFFF;
-    let next_hi = next_hash >> 32;
-
-    let raw_s = (prev_lo + (mix_word as u64)) * 3 + 1;
-    let next_step_s = raw_s & 0xFFFF_FFFF;
+    let raw_s = ((prev_state as u64) + (input_word as u64)) * 3 + 1;
     let q_s = raw_s >> 32;
-
-    let raw_h = prev_hi * 16_777_619 + next_step_s + 1;
-    let next_step_h = raw_h & 0xFFFF_FFFF;
+    let raw_h = (prev_hash as u64) * 16_777_619 + (claimed_next_state as u64) + 1;
     let q_h = raw_h >> 32;
-
-    let raw_blo = prev_lo + next_lo + (tick as u64) + 1;
-    let bind_lo = raw_blo & 0xFFFF_FFFF;
-    let q_blo = raw_blo >> 32;
-
-    let raw_bhi = prev_hi + next_hi + bind_lo + 1;
-    let bind_hi = raw_bhi & 0xFFFF_FFFF;
-    let q_bhi = raw_bhi >> 32;
-
     vec![
         1,
-        prev_lo,
-        prev_hi,
-        mix_word as u64,
-        tick as u64,
-        next_lo,
-        next_hi,
-        next_step_s,
+        prev_state as u64,
+        input_word as u64,
+        claimed_next_state as u64,
         q_s,
-        next_step_h,
+        prev_hash as u64,
+        claimed_next_hash as u64,
         q_h,
-        bind_lo,
-        q_blo,
-        bind_hi,
-        q_bhi,
-        0,
     ]
 }
 
@@ -298,13 +261,13 @@ fn sha256_bytes(domain: &[u8], parts: &[&[u8]]) -> [u8; 32] {
 
 fn hash_to_fp(digest: &[u8; 32]) -> u64 {
     let v = u64::from_le_bytes(digest[0..8].try_into().unwrap());
-    (v % (CCS_PRIME - 1)) + 1 // strictly non-zero in F_p
+    (v % (CCS_PRIME - 1)) + 1
 }
 
 /// Commit to a field vector `z` via domain-separated SHA-256.
 pub fn commit_witness(z: &[u64]) -> [u8; 32] {
     let mut h = Sha256::new();
-    h.update(b"WRELA_IVC_WITNESS_COMMIT_V1");
+    h.update(b"WRELA_IVC_WITNESS_COMMIT_V2");
     h.update((z.len() as u64).to_le_bytes());
     for &x in z {
         h.update((x % CCS_PRIME).to_le_bytes());
@@ -315,7 +278,6 @@ pub fn commit_witness(z: &[u64]) -> [u8; 32] {
     res
 }
 
-/// HyperNova multilinear sum-check round polynomial `g_k(X)` evaluated at `{0, 1, 2}`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SumCheckRoundPoly {
     pub y0: u64,
@@ -331,7 +293,6 @@ pub struct SumCheckProof {
     pub final_eval: u64,
 }
 
-/// Compute `eq(beta, x)` for boolean hypercube point `x` in `0..(1 << v)`.
 fn eq_eval_bool(beta: &[u64], x: usize) -> u64 {
     let mut acc = 1u64;
     for (i, &b) in beta.iter().enumerate() {
@@ -342,7 +303,6 @@ fn eq_eval_bool(beta: &[u64], x: usize) -> u64 {
     acc
 }
 
-/// Compute `eq(beta, alpha)` for arbitrary field points `beta, alpha in F_p^v`.
 fn eq_eval_field(beta: &[u64], alpha: &[u64]) -> u64 {
     let mut acc = 1u64;
     for (&b, &a) in beta.iter().zip(alpha.iter()) {
@@ -352,7 +312,6 @@ fn eq_eval_field(beta: &[u64], alpha: &[u64]) -> u64 {
     acc
 }
 
-/// Evaluate MLE of vector `vals` (length `2^v`) at arbitrary point `alpha in F_p^v`.
 fn mle_eval(vals: &[u64], alpha: &[u64]) -> u64 {
     let mut cur = vals.to_vec();
     for &a in alpha {
@@ -369,18 +328,18 @@ fn mle_eval(vals: &[u64], alpha: &[u64]) -> u64 {
     cur[0]
 }
 
-/// Prove `sum_{x in {0,1}^v} eq(beta, x) * C(x) = 0` via HyperNova multilinear sum-check.
-fn prove_sumcheck(row_evals: &[u64], transcript_seed: &[u8; 32]) -> SumCheckProof {
-    let n = row_evals.len().next_power_of_two().max(2);
+fn prove_sumcheck(ccs: &CcsConstraint, z: &[u64], transcript_seed: &[u8; 32]) -> SumCheckProof {
+    let n = ccs.num_rows.next_power_of_two().max(2);
     let num_vars = n.trailing_zeros() as usize;
     let mut c_vals = vec![0u64; n];
-    c_vals[..row_evals.len()].copy_from_slice(row_evals);
+    for r in 0..ccs.num_rows {
+        c_vals[r] = ccs.eval_row(z, r);
+    }
 
-    // Derive random evaluation point `beta` via Fiat-Shamir
     let mut beta = Vec::with_capacity(num_vars);
     let mut tr = *transcript_seed;
     for i in 0..num_vars {
-        tr = sha256_bytes(b"WRELA_SC_BETA", &[&tr, &(i as u64).to_le_bytes()]);
+        tr = sha256_bytes(b"WRELA_SC_BETA_V2", &[&tr, &(i as u64).to_le_bytes()]);
         beta.push(hash_to_fp(&tr));
     }
 
@@ -398,7 +357,6 @@ fn prove_sumcheck(row_evals: &[u64], transcript_seed: &[u8; 32]) -> SumCheckProo
             let c0 = c_vals[2 * i];
             let c1 = c_vals[2 * i + 1];
 
-            // Linear extension at X = 2: 2*v1 - v0
             let e2 = fp_sub(fp_add(e1, e1), e0);
             let c2 = fp_sub(fp_add(c1, c1), c0);
 
@@ -409,7 +367,7 @@ fn prove_sumcheck(row_evals: &[u64], transcript_seed: &[u8; 32]) -> SumCheckProo
         rounds.push(SumCheckRoundPoly { y0, y1, y2 });
 
         tr = sha256_bytes(
-            b"WRELA_SC_ROUND",
+            b"WRELA_SC_ROUND_V2",
             &[
                 &tr,
                 &(k as u64).to_le_bytes(),
@@ -443,12 +401,15 @@ fn prove_sumcheck(row_evals: &[u64], transcript_seed: &[u8; 32]) -> SumCheckProo
     }
 }
 
+/// Verify the HyperNova multilinear sum-check by evaluating the CCS multilinear
+/// extension directly at the random Fiat-Shamir point `alpha` (no pre-scan of all rows).
 fn verify_sumcheck(
     proof: &SumCheckProof,
-    row_evals: &[u64],
+    ccs: &CcsConstraint,
+    z: &[u64],
     transcript_seed: &[u8; 32],
 ) -> bool {
-    let n = row_evals.len().next_power_of_two().max(2);
+    let n = ccs.num_rows.next_power_of_two().max(2);
     let num_vars = n.trailing_zeros() as usize;
     if proof.num_vars != num_vars || proof.rounds.len() != num_vars || proof.beta.len() != num_vars
     {
@@ -457,20 +418,20 @@ fn verify_sumcheck(
 
     let mut tr = *transcript_seed;
     for i in 0..num_vars {
-        tr = sha256_bytes(b"WRELA_SC_BETA", &[&tr, &(i as u64).to_le_bytes()]);
+        tr = sha256_bytes(b"WRELA_SC_BETA_V2", &[&tr, &(i as u64).to_le_bytes()]);
         if proof.beta[i] != hash_to_fp(&tr) {
             return false;
         }
     }
 
-    let mut claimed = 0u64; // All CCS rows must evaluate to 0
+    let mut claimed = 0u64;
     let mut alphas = Vec::with_capacity(num_vars);
     for (k, r) in proof.rounds.iter().enumerate() {
         if fp_add(r.y0, r.y1) != claimed {
             return false;
         }
         tr = sha256_bytes(
-            b"WRELA_SC_ROUND",
+            b"WRELA_SC_ROUND_V2",
             &[
                 &tr,
                 &(k as u64).to_le_bytes(),
@@ -484,9 +445,10 @@ fn verify_sumcheck(
         alphas.push(alpha);
     }
 
-    let mut padded = vec![0u64; n];
-    padded[..row_evals.len()].copy_from_slice(row_evals);
-    let expected_final = fp_mul(eq_eval_field(&proof.beta, &alphas), mle_eval(&padded, &alphas));
+    let expected_final = fp_mul(
+        eq_eval_field(&proof.beta, &alphas),
+        ccs.eval_mle_at_point(z, &alphas),
+    );
     claimed == proof.final_eval && proof.final_eval == expected_final
 }
 
@@ -494,49 +456,83 @@ fn verify_sumcheck(
 // 3. Multi-Tick Cryptographic Proof-of-Lineage / Execution Receipt (`IvcProof`)
 // ============================================================================
 
-/// Recorded transition of a single executed `.Wrela` tick (`stateHash(t) -> stateHash(t+1)`).
+/// Recorded transition of a single executed `.Wrela` tick obeying `wrelaStepCcs`:
+/// - `next_state == (prev_state + input_word) * 3 + 1 (mod 2^32)`
+/// - `next_hash  == prev_hash * 16777619 + next_state + 1 (mod 2^32)`
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TickTransition {
     pub tick: u32,
-    pub prev_state_hash: u64,
-    pub next_state_hash: u64,
-    /// Deterministic digest of tick input/state payload mixed into the CCS row.
-    pub mix_word: u32,
+    pub prev_state: u32,
+    pub input_word: u32,
+    pub next_state: u32,
+    pub prev_hash: u32,
+    pub next_hash: u32,
 }
 
 /// Succinct Cryptographic Proof-of-Lineage / Execution Receipt certifying
-/// `stateHash(T) = step^T(seed)` via HyperNova CCS commitment folding + sum-check.
+/// `(final_state, final_hash) = step^T(seed_state, seed_hash, inputs)` via
+/// exact 8-column `wrelaStepCcs` commitment folding + HyperNova sum-check.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IvcProof {
-    pub seed_hash: u64,
-    pub final_hash: u64,
+    pub seed_state: u32,
+    pub seed_hash: u32,
+    pub final_state: u32,
+    pub final_hash: u32,
     pub tick_count: u32,
-    /// Folded CCS witness over `F_{2^61-1}` accumulating all `T` tick witnesses.
+    pub inputs_digest: [u8; 32],
     pub folded_witness: Vec<u64>,
-    /// Folded SHA-256 polynomial/witness accumulator commitment.
+    pub folded_witness_commit: [u8; 32],
     pub folded_commitment: [u8; 32],
-    /// Rolling SHA-256 lineage chain digest binding every `(tick, prev_hash, next_hash, mix_word)`.
     pub lineage_chain_digest: [u8; 32],
-    /// Final Fiat-Shamir folding transcript root.
     pub transcript_root: [u8; 32],
-    /// HyperNova multilinear sum-check proof over the folded CCS instance.
     pub sumcheck: SumCheckProof,
 }
 
+fn compute_sumcheck_seed(proof: &IvcProof) -> [u8; 32] {
+    sha256_bytes(
+        b"WRELA_IVC_SC_SEED_V2",
+        &[
+            &proof.seed_state.to_le_bytes(),
+            &proof.seed_hash.to_le_bytes(),
+            &proof.final_state.to_le_bytes(),
+            &proof.final_hash.to_le_bytes(),
+            &proof.tick_count.to_le_bytes(),
+            &proof.inputs_digest,
+            &proof.folded_witness_commit,
+            &proof.folded_commitment,
+            &proof.lineage_chain_digest,
+            &proof.transcript_root,
+        ],
+    )
+}
+
 /// Fold a trace of `T` real `.Wrela` tick transitions into a succinct `IvcProof`.
+/// Rejects ANY fabricated transition that fails the exact Lean `wrelaStepCcs` equations!
 pub fn prove_ivc_lineage(
-    seed_hash: u64,
+    seed_state: u32,
+    seed_hash: u32,
     transitions: &[TickTransition],
 ) -> Result<IvcProof, String> {
     if transitions.is_empty() {
         return Err("cannot prove empty execution lineage".to_string());
     }
-    let ccs = CcsConstraint::cartridge_lineage_ccs();
+    let ccs = CcsConstraint::wrela_step_ccs();
     let mut folded_w = vec![0u64; ccs.num_cols];
-    let mut folded_commit = sha256_bytes(b"WRELA_IVC_INIT_COMMIT", &[&seed_hash.to_le_bytes()]);
-    let mut chain_digest = sha256_bytes(b"WRELA_IVC_INIT_CHAIN", &[&seed_hash.to_le_bytes()]);
-    let mut transcript = sha256_bytes(b"WRELA_IVC_INIT_TRANSCRIPT", &[&seed_hash.to_le_bytes()]);
+    let mut folded_commit = sha256_bytes(
+        b"WRELA_IVC_INIT_COMMIT_V2",
+        &[&seed_state.to_le_bytes(), &seed_hash.to_le_bytes()],
+    );
+    let mut chain_digest = sha256_bytes(
+        b"WRELA_IVC_INIT_CHAIN_V2",
+        &[&seed_state.to_le_bytes(), &seed_hash.to_le_bytes()],
+    );
+    let mut inputs_digest = sha256_bytes(b"WRELA_IVC_INIT_INPUTS_V2", &[&seed_state.to_le_bytes()]);
+    let mut transcript = sha256_bytes(
+        b"WRELA_IVC_INIT_TRANSCRIPT_V2",
+        &[&seed_state.to_le_bytes(), &seed_hash.to_le_bytes()],
+    );
 
+    let mut cur_state = seed_state;
     let mut cur_hash = seed_hash;
     for (idx, tr) in transitions.iter().enumerate() {
         if tr.tick != idx as u32 {
@@ -545,36 +541,51 @@ pub fn prove_ivc_lineage(
                 tr.tick
             ));
         }
-        if tr.prev_state_hash != cur_hash {
+        if tr.prev_state != cur_state || tr.prev_hash != cur_hash {
             return Err(format!(
-                "broken hash chain at tick {idx}: expected prev {:016x}, got {:016x}",
-                cur_hash, tr.prev_state_hash
+                "broken lineage chain at tick {idx}: expected ({cur_state:08x},{cur_hash:08x}), got ({:08x},{:08x})",
+                tr.prev_state, tr.prev_hash
             ));
         }
-        let z = mk_cartridge_step_witness(
-            tr.prev_state_hash,
-            tr.next_state_hash,
-            tr.tick,
-            tr.mix_word,
+        let z = mk_claimed_step_witness(
+            tr.prev_state,
+            tr.input_word,
+            tr.next_state,
+            tr.prev_hash,
+            tr.next_hash,
         );
-        if !ccs.is_satisfied(&z) {
-            return Err(format!("CCS constraint unsatisfied at tick {idx}"));
+        if !witness_bounded(&z) || !ccs.is_satisfied(&z) {
+            return Err(format!(
+                "wrelaStepCcs constraint unsatisfied at tick {idx}: claimed transition violates exact BitVec32 step/hash semantics"
+            ));
         }
         let step_commit = commit_witness(&z);
+        inputs_digest = sha256_bytes(
+            b"WRELA_IVC_INPUT_V2",
+            &[&inputs_digest, &tr.tick.to_le_bytes(), &tr.input_word.to_le_bytes()],
+        );
         chain_digest = sha256_bytes(
-            b"WRELA_IVC_CHAIN_STEP",
+            b"WRELA_IVC_CHAIN_STEP_V2",
             &[
                 &chain_digest,
                 &tr.tick.to_le_bytes(),
-                &tr.prev_state_hash.to_le_bytes(),
-                &tr.next_state_hash.to_le_bytes(),
-                &tr.mix_word.to_le_bytes(),
+                &tr.prev_state.to_le_bytes(),
+                &tr.input_word.to_le_bytes(),
+                &tr.next_state.to_le_bytes(),
+                &tr.prev_hash.to_le_bytes(),
+                &tr.next_hash.to_le_bytes(),
                 &step_commit,
             ],
         );
         transcript = sha256_bytes(
-            b"WRELA_IVC_CHALLENGE",
-            &[&transcript, &folded_commit, &step_commit, &chain_digest],
+            b"WRELA_IVC_CHALLENGE_V2",
+            &[
+                &transcript,
+                &folded_commit,
+                &step_commit,
+                &chain_digest,
+                &inputs_digest,
+            ],
         );
         let r = hash_to_fp(&transcript);
 
@@ -582,107 +593,129 @@ pub fn prove_ivc_lineage(
             *acc = fp_add(*acc, fp_mul(r, zv));
         }
         folded_commit = sha256_bytes(
-            b"WRELA_IVC_FOLD_COMMIT",
+            b"WRELA_IVC_FOLD_COMMIT_V2",
             &[&folded_commit, &step_commit, &r.to_le_bytes()],
         );
-        cur_hash = tr.next_state_hash;
+        cur_state = tr.next_state;
+        cur_hash = tr.next_hash;
     }
 
-    let row_evals: Vec<u64> = (0..ccs.num_rows)
-        .map(|r| ccs.eval_row(&folded_w, r))
-        .collect();
-    if !row_evals.iter().all(|&v| v == 0) {
-        return Err("folded CCS instance failed satisfaction check".to_string());
+    if !ccs.is_satisfied(&folded_w) {
+        return Err("folded wrelaStepCcs witness failed satisfaction check".to_string());
     }
 
-    let sc_seed = sha256_bytes(
-        b"WRELA_IVC_SC_SEED",
-        &[
-            &transcript,
-            &folded_commit,
-            &chain_digest,
-            &cur_hash.to_le_bytes(),
-        ],
-    );
-    let sumcheck = prove_sumcheck(&row_evals, &sc_seed);
-
-    Ok(IvcProof {
+    let folded_witness_commit = commit_witness(&folded_w);
+    let mut proof = IvcProof {
+        seed_state,
         seed_hash,
+        final_state: cur_state,
         final_hash: cur_hash,
         tick_count: transitions.len() as u32,
-        folded_witness: folded_w,
+        inputs_digest,
+        folded_witness: folded_w.clone(),
+        folded_witness_commit,
         folded_commitment: folded_commit,
         lineage_chain_digest: chain_digest,
         transcript_root: transcript,
-        sumcheck,
-    })
+        sumcheck: SumCheckProof {
+            num_vars: 0,
+            beta: vec![],
+            rounds: vec![],
+            final_eval: 0,
+        },
+    };
+    let sc_seed = compute_sumcheck_seed(&proof);
+    proof.sumcheck = prove_sumcheck(&ccs, &folded_w, &sc_seed);
+    Ok(proof)
 }
 
-/// Verify an `IvcProof` execution-lineage receipt against an observed or claimed
-/// transition sequence (or verify internal cryptographic consistency + exact
-/// lineage chain linkage, CCS satisfaction, and HyperNova sum-check!).
+/// Full replay verifier: verifies every tick's exact `wrelaStepCcs` satisfaction,
+/// contiguous `(prev_state, prev_hash)` linkage, exact Fiat-Shamir folding
+/// commitments, folded witness commitment, and HyperNova multilinear sum-check.
 pub fn verify_ivc_proof(proof: &IvcProof, claimed_transitions: &[TickTransition]) -> bool {
     if proof.tick_count == 0 || claimed_transitions.len() != proof.tick_count as usize {
         return false;
     }
-    let ccs = CcsConstraint::cartridge_lineage_ccs();
+    let ccs = CcsConstraint::wrela_step_ccs();
     if proof.folded_witness.len() != ccs.num_cols {
         return false;
     }
 
-    // 1. Verify exact folding commitment & contiguous tick chain from seed_hash to final_hash
-    let mut folded_commit =
-        sha256_bytes(b"WRELA_IVC_INIT_COMMIT", &[&proof.seed_hash.to_le_bytes()]);
-    let mut chain_digest =
-        sha256_bytes(b"WRELA_IVC_INIT_CHAIN", &[&proof.seed_hash.to_le_bytes()]);
+    let mut folded_commit = sha256_bytes(
+        b"WRELA_IVC_INIT_COMMIT_V2",
+        &[&proof.seed_state.to_le_bytes(), &proof.seed_hash.to_le_bytes()],
+    );
+    let mut chain_digest = sha256_bytes(
+        b"WRELA_IVC_INIT_CHAIN_V2",
+        &[&proof.seed_state.to_le_bytes(), &proof.seed_hash.to_le_bytes()],
+    );
+    let mut inputs_digest =
+        sha256_bytes(b"WRELA_IVC_INIT_INPUTS_V2", &[&proof.seed_state.to_le_bytes()]);
     let mut transcript = sha256_bytes(
-        b"WRELA_IVC_INIT_TRANSCRIPT",
-        &[&proof.seed_hash.to_le_bytes()],
+        b"WRELA_IVC_INIT_TRANSCRIPT_V2",
+        &[&proof.seed_state.to_le_bytes(), &proof.seed_hash.to_le_bytes()],
     );
     let mut recomputed_folded_w = vec![0u64; ccs.num_cols];
 
+    let mut cur_state = proof.seed_state;
     let mut cur_hash = proof.seed_hash;
     for (idx, tr) in claimed_transitions.iter().enumerate() {
-        if tr.tick != idx as u32 || tr.prev_state_hash != cur_hash {
+        if tr.tick != idx as u32 || tr.prev_state != cur_state || tr.prev_hash != cur_hash {
             return false;
         }
-        let z = mk_cartridge_step_witness(
-            tr.prev_state_hash,
-            tr.next_state_hash,
-            tr.tick,
-            tr.mix_word,
+        let z = mk_claimed_step_witness(
+            tr.prev_state,
+            tr.input_word,
+            tr.next_state,
+            tr.prev_hash,
+            tr.next_hash,
         );
-        if !ccs.is_satisfied(&z) {
+        if !witness_bounded(&z) || !ccs.is_satisfied(&z) {
             return false;
         }
         let step_commit = commit_witness(&z);
+        inputs_digest = sha256_bytes(
+            b"WRELA_IVC_INPUT_V2",
+            &[&inputs_digest, &tr.tick.to_le_bytes(), &tr.input_word.to_le_bytes()],
+        );
         chain_digest = sha256_bytes(
-            b"WRELA_IVC_CHAIN_STEP",
+            b"WRELA_IVC_CHAIN_STEP_V2",
             &[
                 &chain_digest,
                 &tr.tick.to_le_bytes(),
-                &tr.prev_state_hash.to_le_bytes(),
-                &tr.next_state_hash.to_le_bytes(),
-                &tr.mix_word.to_le_bytes(),
+                &tr.prev_state.to_le_bytes(),
+                &tr.input_word.to_le_bytes(),
+                &tr.next_state.to_le_bytes(),
+                &tr.prev_hash.to_le_bytes(),
+                &tr.next_hash.to_le_bytes(),
                 &step_commit,
             ],
         );
         transcript = sha256_bytes(
-            b"WRELA_IVC_CHALLENGE",
-            &[&transcript, &folded_commit, &step_commit, &chain_digest],
+            b"WRELA_IVC_CHALLENGE_V2",
+            &[
+                &transcript,
+                &folded_commit,
+                &step_commit,
+                &chain_digest,
+                &inputs_digest,
+            ],
         );
         let r = hash_to_fp(&transcript);
         for (acc, &zv) in recomputed_folded_w.iter_mut().zip(z.iter()) {
             *acc = fp_add(*acc, fp_mul(r, zv));
         }
         folded_commit = sha256_bytes(
-            b"WRELA_IVC_FOLD_COMMIT",
+            b"WRELA_IVC_FOLD_COMMIT_V2",
             &[&folded_commit, &step_commit, &r.to_le_bytes()],
         );
-        cur_hash = tr.next_state_hash;
+        cur_state = tr.next_state;
+        cur_hash = tr.next_hash;
     }
 
-    if cur_hash != proof.final_hash
+    if cur_state != proof.final_state
+        || cur_hash != proof.final_hash
+        || inputs_digest != proof.inputs_digest
         || folded_commit != proof.folded_commitment
         || chain_digest != proof.lineage_chain_digest
         || transcript != proof.transcript_root
@@ -691,115 +724,122 @@ pub fn verify_ivc_proof(proof: &IvcProof, claimed_transitions: &[TickTransition]
         return false;
     }
 
-    // 2. Verify folded CCS witness satisfaction over F_{2^61-1}
-    let row_evals: Vec<u64> = (0..ccs.num_rows)
-        .map(|r| ccs.eval_row(&proof.folded_witness, r))
-        .collect();
-    if !row_evals.iter().all(|&v| v == 0) {
-        return false;
-    }
-
-    // 3. Verify HyperNova multilinear sum-check proof
-    let sc_seed = sha256_bytes(
-        b"WRELA_IVC_SC_SEED",
-        &[
-            &proof.transcript_root,
-            &proof.folded_commitment,
-            &proof.lineage_chain_digest,
-            &proof.final_hash.to_le_bytes(),
-        ],
-    );
-    verify_sumcheck(&proof.sumcheck, &row_evals, &sc_seed)
+    verify_ivc_proof_succinct(proof)
 }
 
-/// Succinct standalone verifier (verifies folded CCS + HyperNova sum-check +
-/// proof self-consistency in O(1) w.r.t. `T`, without replaying `T` transitions).
+/// Succinct O(1)-w.r.t.-T verifier: binds `seed_state`, `seed_hash`,
+/// `final_state`, `final_hash`, `tick_count`, `inputs_digest`,
+/// `folded_witness_commit`, `folded_commitment`, `lineage_chain_digest`, and
+/// `transcript_root` into the HyperNova sum-check Fiat-Shamir seed and checks
+/// the multilinear sum-check + witness commitment directly!
 pub fn verify_ivc_proof_succinct(proof: &IvcProof) -> bool {
     if proof.tick_count == 0 {
         return false;
     }
-    let ccs = CcsConstraint::cartridge_lineage_ccs();
+    let ccs = CcsConstraint::wrela_step_ccs();
     if proof.folded_witness.len() != ccs.num_cols {
         return false;
     }
-    let row_evals: Vec<u64> = (0..ccs.num_rows)
-        .map(|r| ccs.eval_row(&proof.folded_witness, r))
-        .collect();
-    if !row_evals.iter().all(|&v| v == 0) {
+    if commit_witness(&proof.folded_witness) != proof.folded_witness_commit {
         return false;
     }
-    let sc_seed = sha256_bytes(
-        b"WRELA_IVC_SC_SEED",
-        &[
-            &proof.transcript_root,
-            &proof.folded_commitment,
-            &proof.lineage_chain_digest,
-            &proof.final_hash.to_le_bytes(),
-        ],
-    );
-    verify_sumcheck(&proof.sumcheck, &row_evals, &sc_seed)
+    let sc_seed = compute_sumcheck_seed(proof);
+    verify_sumcheck(&proof.sumcheck, &ccs, &proof.folded_witness, &sc_seed)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn sample_transitions(seed_hash: u64, ticks: u32) -> Vec<TickTransition> {
+    fn honest_transitions(seed_state: u32, seed_hash: u32, ticks: u32) -> Vec<TickTransition> {
         let mut out = Vec::with_capacity(ticks as usize);
+        let mut s = seed_state;
         let mut h = seed_hash;
         for t in 0..ticks {
-            let mix = t.wrapping_mul(0x9E37_79B9) ^ (h as u32);
-            let next = (h ^ (mix as u64)).wrapping_mul(0x0000_0100_0000_01b3) ^ ((t as u64) << 17);
+            let inp = t.wrapping_mul(0x9E37_79B9).wrapping_add(17);
+            let ns = wrela_step_state_fn(s, inp);
+            let nh = wrela_step_hash_fn(h, ns);
             out.push(TickTransition {
                 tick: t,
-                prev_state_hash: h,
-                next_state_hash: next,
-                mix_word: mix,
+                prev_state: s,
+                input_word: inp,
+                next_state: ns,
+                prev_hash: h,
+                next_hash: nh,
             });
-            h = next;
+            s = ns;
+            h = nh;
         }
         out
     }
 
     #[test]
-    fn lean_matching_wrela_step_ccs_and_1000_tick_ivc_lineage() {
-        // 1. Exact match with ProofOfLife.lean's wrelaStepCcs
+    fn lean_matching_wrela_step_ccs_1000_tick_ivc_and_fabricated_reprove_rejection() {
         let ccs = CcsConstraint::wrela_step_ccs();
         let w0 = mk_wrela_step_witness(10, 5, 100);
+        assert!(witness_bounded(&w0));
         assert!(ccs.is_satisfied(&w0));
         let mut bad_w0 = w0.clone();
-        bad_w0[3] ^= 1; // 1-bit flip in nextState
+        bad_w0[3] ^= 1;
         assert!(!ccs.is_satisfied(&bad_w0));
 
-        // 2. Full 1,000-tick HyperNova CCS + sum-check Cryptographic Proof-of-Lineage
-        let seed_hash = 0xcbf2_9ce4_8422_2325u64;
-        let trace = sample_transitions(seed_hash, 1000);
-        let proof = prove_ivc_lineage(seed_hash, &trace).expect("prove 1000 ticks");
+        // 1. Honest 1,000-tick lineage proves & verifies (both full & succinct)
+        let seed_s = 0x1234_5678u32;
+        let seed_h = 0x811C_9DC5u32;
+        let trace = honest_transitions(seed_s, seed_h, 1000);
+        let proof = prove_ivc_lineage(seed_s, seed_h, &trace).expect("prove 1000 ticks");
         assert_eq!(proof.tick_count, 1000);
-        assert_eq!(proof.final_hash, trace.last().unwrap().next_state_hash);
+        assert_eq!(proof.final_state, trace.last().unwrap().next_state);
+        assert_eq!(proof.final_hash, trace.last().unwrap().next_hash);
         assert!(verify_ivc_proof(&proof, &trace));
         assert!(verify_ivc_proof_succinct(&proof));
 
-        // 3. Anti-vacuity: mutate 1 bit in a single weight/state transition -> MUST reject!
-        let mut tampered_trace = trace.clone();
-        tampered_trace[500].mix_word ^= 1;
-        assert!(!verify_ivc_proof(&proof, &tampered_trace));
+        // 2. Anti-vacuity (Critical 1 fix!): attempting to RE-PROVE a fabricated
+        //    or single-bit-tampered transition MUST fail inside `prove_ivc_lineage`!
+        let mut fabricated = trace.clone();
+        fabricated[500].next_hash ^= 1;
+        fabricated[501].prev_hash ^= 1;
+        assert!(
+            prove_ivc_lineage(seed_s, seed_h, &fabricated).is_err(),
+            "fabricated next_hash MUST fail wrelaStepCcs during prove_ivc_lineage!"
+        );
+        let mut fabricated_state = trace.clone();
+        fabricated_state[500].next_state ^= 1;
+        fabricated_state[501].prev_state ^= 1;
+        assert!(
+            prove_ivc_lineage(seed_s, seed_h, &fabricated_state).is_err(),
+            "fabricated next_state MUST fail wrelaStepCcs during prove_ivc_lineage!"
+        );
 
-        // 4. Anti-vacuity: flip 1 bit in proof final_hash -> MUST reject (both full & succinct)!
-        let mut tampered_proof = proof.clone();
-        tampered_proof.final_hash ^= 1;
-        assert!(!verify_ivc_proof(&tampered_proof, &trace));
-        assert!(!verify_ivc_proof_succinct(&tampered_proof));
+        // 3. Anti-vacuity: tampering ANY header field (`seed_state`, `seed_hash`,
+        //    `final_state`, `final_hash`, `tick_count`, `folded_witness`) MUST fail
+        //    BOTH `verify_ivc_proof` AND `verify_ivc_proof_succinct`!
+        let mut bad_seed_h = proof.clone();
+        bad_seed_h.seed_hash ^= 1;
+        assert!(!verify_ivc_proof_succinct(&bad_seed_h));
+        assert!(!verify_ivc_proof(&bad_seed_h, &trace));
 
-        // 5. Anti-vacuity: flip 1 bit in folded_witness -> MUST reject!
-        let mut bad_w_proof = proof.clone();
-        bad_w_proof.folded_witness[5] = fp_add(bad_w_proof.folded_witness[5], 1);
-        assert!(!verify_ivc_proof(&bad_w_proof, &trace));
-        assert!(!verify_ivc_proof_succinct(&bad_w_proof));
+        let mut bad_seed_s = proof.clone();
+        bad_seed_s.seed_state ^= 1;
+        assert!(!verify_ivc_proof_succinct(&bad_seed_s));
 
-        // 6. Anti-vacuity: skip 1 tick -> MUST reject!
-        let mut skipped_trace = trace.clone();
-        skipped_trace.remove(500);
-        assert!(!verify_ivc_proof(&proof, &skipped_trace));
+        let mut bad_final = proof.clone();
+        bad_final.final_hash ^= 1;
+        assert!(!verify_ivc_proof_succinct(&bad_final));
+        assert!(!verify_ivc_proof(&bad_final, &trace));
+
+        let mut bad_ticks = proof.clone();
+        bad_ticks.tick_count = 999;
+        assert!(!verify_ivc_proof_succinct(&bad_ticks));
+
+        let mut bad_w = proof.clone();
+        bad_w.folded_witness[5] = fp_add(bad_w.folded_witness[5], 1);
+        assert!(!verify_ivc_proof_succinct(&bad_w));
+
+        // 4. Anti-vacuity: skipping tick 500 MUST fail both verify and re-prove!
+        let mut skipped = trace.clone();
+        skipped.remove(500);
+        assert!(!verify_ivc_proof(&proof, &skipped));
+        assert!(prove_ivc_lineage(seed_s, seed_h, &skipped).is_err());
     }
 }

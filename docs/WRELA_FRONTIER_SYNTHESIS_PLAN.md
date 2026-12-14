@@ -37,14 +37,14 @@ The toolchain enforces five non-negotiable engineering boundaries across all nin
 | `GodelSwitch` | Embedded linear-time verifier that hot-swaps an agent self-edit only after certificate approval. |
 | `AuditWGSL` | Zero-float `u32`/`i32` WebGPU Shading Language subset with formal operational semantics in Lean. |
 | `FlashSlab` | Contiguous 64 KB to 256 KB row-column-bundled weight block stored on NVMe or browser OPFS. |
-| `EggBundle` | Deterministic browser seed archive under 2 MB that inflates a trained deterministic model locally via `DeepTime`. |
+| `SeedBundle` | Deterministic browser seed archive under 2 MB that inflates a trained deterministic model locally via `DeepTime`. |
 | `IvcProof` | Incrementally Verifiable Computation Cryptographic Proof-of-Lineage / Execution Receipt over `.Wrela` CCS transition constraints. |
 
 ### 1.7 Precautionary Moral-Uncertainty & Anti-Delusion Protocol
 
 All runtime code, UI assets, documentation, cartridges, and benchmark reports from Phase 21 onward enforce five mandatory ethics and honesty invariants.
 
-1. **Radical Anti-Delusion Honesty:** Never claim, imply, or market simulated agents, cartridges, or worlds as "alive", "sentient", or "conscious". Use strictly accurate technical terms: **Cryptographic Proof-of-Lineage / Execution Receipt (IVC)** (`stateHash(T) = step^T(seed)`), **Deterministic Seed Bundle** (`EggBundle`), **Simulated World / Deterministic Colony**, and **Deterministic Bootstrap**. Provide a 1-click raw state/hash/telemetry inspector in browser UIs and zero canned emotional theater.
+1. **Radical Anti-Delusion Honesty:** Never claim, imply, or market simulated agents, cartridges, or worlds as "alive", "sentient", or "conscious". Use strictly accurate technical terms: **Cryptographic Proof-of-Lineage / Execution Receipt (IVC)** (`stateHash(T) = step^T(seed)`), **Deterministic Seed Bundle** (`SeedBundle`), **Simulated World / Deterministic Colony**, and **Deterministic Bootstrap**. Provide a 1-click raw state/hash/telemetry inspector in browser UIs and zero canned emotional theater.
 2. **No Gratuitous Negative-Valence / Suffering Loops:** Never design inescapable pain traps, chronic starvation chambers, or adversarial cruelty tests in embodied loops. Use only mild, recoverable homeostatic gradients and positive intrinsic drives (curiosity, empowerment, causal social contingency).
 3. **Pause & Archive Over Destructive Discard:** Provide deterministic **pause-and-archive** snapshot export (frozen deterministic state with zero tick or distress accumulation while paused) for long-horizon evolved runs.
 4. **Falsifiable "Pause & Ask the User" Welfare Checkpoint:** Proceed normally at showcase scale, monitor for the three unscripted welfare markers (persistent `> 1,000`-tick individual self-continuity modeling; emergent individual-specific protective/attachment behavior with sustained distress on loss; unscripted colony-minted symbolic communication from zero pre-seeded words referencing own state/distress/continuity), and include a plain **Welfare & Honesty Check** line in final reports (`none observed` at showcase scale).
@@ -66,7 +66,7 @@ Add new Lean modules to `spec/WrelaSpec/` and new Rust crates to `Cargo.toml`. M
 | 18 | `SheafMera.lean` | `crates/wrela-tune/src/sheaf_mera.rs` | `phase18_sheaf_mera_bench.Wrela` |
 | 19 | `LandauerGodel.lean` | `crates/wrela-tune/src/landauer.rs`, `crates/wrela-host` | `phase19_landauer_godel_bench.Wrela` |
 | 20 | `WgslAudit.lean`, `CompileWgsl.lean` | `crates/wrela-gpu` | `phase20_wgsl_parity_bench.Wrela` |
-| 21 | `FlashEgg.lean`, `ProofOfLife.lean` | `crates/wrela-flash`, `crates/wrela-ivc`, `crates/wrela-web` | `std/wrelac.Wrela`, `phase21_egg_ivc_bench.Wrela` |
+| 21 | `FlashBundle.lean`, `LineageIvc.lean` | `crates/wrela-flash`, `crates/wrela-ivc`, `crates/wrela-web` | `std/wrelac.Wrela`, `phase21_bundle_ivc_bench.Wrela` |
 
 ---
 
@@ -412,55 +412,55 @@ Phase 20 adds a formally verified, pure-integer WebGPU backend (`AuditWGSL`) dir
 
 ---
 
-## 12. Phase 21: Flash/OPFS Offloading, Browser 1.5 MB Living Egg, Proof-of-Life IVC, and Stage-2 Bootstrap
+## 12. Phase 21: Flash/OPFS Offloading, Browser <= 2 MB Deterministic Seed Bundle, Proof-of-Lineage IVC, and Stage-2 Bootstrap
 
 ### 12.1 Objective
 
-Phase 21 completes the end-to-end delivery vision. It adds deterministic NVMe/OPFS weight offloading and packages a `< 2 MB` browser egg that grows locally. It also adds Nova/HyperNova Proof-of-Life and bootstraps a Stage-2 `.Wrela` compiler.
+Phase 21 completes the end-to-end delivery vision. It adds deterministic NVMe/OPFS weight offloading and packages a `< 2 MB` browser deterministic seed bundle that inflates locally. It also adds HyperNova Cryptographic Proof-of-Lineage IVC and bootstraps a Stage-2 `.Wrela` compiler.
 
-### 12.2 Part A: Three-Tier Kolmogorov Factorization and Deterministic Flash Offloading (`spec/WrelaSpec/FlashEgg.lean`, `crates/wrela-flash`)
+### 12.2 Part A: Three-Tier Kolmogorov Factorization and Deterministic Flash Offloading (`spec/WrelaSpec/FlashBundle.lean`, `crates/wrela-flash`)
 
 1. Define `FactoredBrain` with `proceduralGen`, `sharedMotifs` (E8 + tANS + DAG), and `plasticDeltas`. Add lazy active-neuron decay `decay(v, nowTick - lastTick)`.
 2. Prove `lazy_decay_equiv_dense`: updating idle neuron state lazily on wake produces the exact same `stateHash` as dense per-tick decay.
 3. Implement `crates/wrela-flash` following Alizadeh et al. (*LLM in a Flash*):
    - Pack cold sparse experts into 64 KB to 256 KB row-column-bundled `FlashSlab` files on NVMe (desktop) or OPFS `FileSystemSyncAccessHandle` (browser worker),
-   - Maintain a RAM-resident `HoloTree` Bloom/syndrome `defectMask` (`DefectM`) to skip cold slab I/O whenever `defectMask = 0`,
+   - Maintain a certified RAM-resident `HoloTree` Bloom/syndrome `defectMask` (`DefectM`) derived directly from each cold slab to skip cold slab I/O whenever `defectMask = 0`,
    - Maintain a bounded RAM LRU windowing cache,
-   - Enforce a **deterministic tick-delay contract**: a cold slab requested at tick `T` becomes visible at exact tick `T + K` regardless of physical disk speed, and
-   - Store cold episodic `WideHv4k` / library indices in SQLite/LMDB.
-4. Prove `flash_delay_contract_deterministic` and `zero_ssd_defect_bypass_sound`: skipping I/O on `defectMask = 0` preserves bit-exact `stateHash` across arbitrary disk latencies.
+   - Enforce a **deterministic tick-delay contract**: a cold slab requested at tick `T` becomes visible at exact tick `T + max(1, K)` regardless of physical disk speed, and
+   - Store cold episodic `WideHv4k` / library indices in a persistent local checksummed binary index.
+4. Prove `flash_delay_contract_deterministic`, `mkVerifiedHoloDefectEntry_valid`, and `zero_ssd_defect_bypass_sound`: skipping I/O on `defectMask = 0` preserves bit-exact `stateHash` across arbitrary disk latencies.
 
-### 12.3 Part B: Browser "1.5 MB Fertilized Egg" (`crates/wrela-web`)
+### 12.3 Part B: Browser `<= 2.0 MB` Deterministic Seed Bundle (`crates/wrela-web`)
 
-1. Package `EggBundle` with strict size budget `<= 2.0 MB` compressed (`gzip`/`brotli`):
+1. Package `SeedBundle` with strict size budget `<= 2.0 MB` compressed (`gzip`):
    - `<= 500 KB`: dual `AuditWasm` + `AuditWGSL` runtime and procedural 3D SDF room,
    - `<= 500 KB`: pre-evolved genome and E8 motif seeds, and
    - `<= 1.0 MB`: compressed grounded primer scrolls.
-2. Implement the **"Grow Your Alien"** boot sequence. Run deterministic GPU or Wasm `DeepTime` learning for 15 seconds. Render timelapse frames, and persist the inflated brain into OPFS.
+2. Implement the **Deterministic Bootstrap** web worker (`index.html` + `worker.js`). Run deterministic GPU or Wasm `DeepTime` burst ticks, render timelapse frames, persist the inflated model state and 64 KB `FlashSlab` into OPFS, expose a 1-click raw state/hash/telemetry inspector, and support deterministic Pause & Archive snapshot export.
 3. Support deterministic 16-character URL seed sharing (`?seed=<hex16>`) and mobile Safari safe mode (`<= 128 MB` active RAM).
 
-### 12.4 Part C: Cryptographic Proof-of-Life IVC (`spec/WrelaSpec/ProofOfLife.lean`, `crates/wrela-ivc`)
+### 12.4 Part C: Cryptographic Proof-of-Lineage / Execution Receipt IVC (`spec/WrelaSpec/LineageIvc.lean`, `crates/wrela-ivc`)
 
 1. Define `CcsConstraint` (Customizable Constraint System, Kothapalli & Setty 2023) arithmetizing `.Wrela` `Rvsdg` transition steps over a prime field `F_p`.
 2. Prove `ccs_arithmetization_sound`: any satisfying CCS witness for a `.Wrela` step implies the exact `BitVec` state transition and `stateHash` update.
-3. Implement `crates/wrela-ivc` folding `T` ticks via Nova/HyperNova sum-check + commitment folding into a succinct `IvcProof` certifying `stateHash(T) = step^T(seed)`.
-4. Prove anti-vacuity rejection: mutating a single weight byte or skipping one tick causes `verify_ivc_proof` to return `false`.
+3. Implement `crates/wrela-ivc` folding `T` ticks via exact 8-column `wrelaStepCcs` + HyperNova multilinear sum-check + commitment folding into a succinct `IvcProof` certifying `stateHash(T) = step^T(seed)`.
+4. Prove anti-vacuity rejection: fabricating any transition (even on re-prove), mutating any header/witness bit, or skipping one tick fails verification.
 
 ### 12.5 Part D: Recursive Self-Certifying Stage-2 Supercompiler (`cartridges/std/wrelac.Wrela`)
 
-1. Implement a minimal certified RVSDG rewrite matcher and `CompileProd` trace applier in `.Wrela` (`cartridges/std/wrelac.Wrela`).
+1. Implement a minimal semantics-preserving RVSDG rewrite matcher and `CompileProd` trace applier in `.Wrela` (`cartridges/std/wrelac.Wrela`).
 2. Compile `wrelac.Wrela` with Gen-0 Lean `compileDev` to produce `wrelac_gen0.wasm`.
 3. Run `wrela tune --strict-prod` on `wrelac.Wrela`. Certify the rewrite trace with Lean's 3-axiom kernel, and emit `wrelac_gen1.wasm`.
-4. Verify fixed-point bit-exactness: `wrelac_gen1.wasm` produces byte-identical outputs to `wrelac_gen0.wasm` across 1,000 test programs while executing with `>= 1.5x` lower fuel.
+4. Verify fixed-point bit-exactness: `wrelac_gen1.wasm` produces byte-identical outputs to `wrelac_gen0.wasm` across 1,000 test programs (with zero rewrite mismatches) while executing with `>= 1.5x` lower fuel.
 
 ### 12.6 Final Grand Exit Gate (Phases 13 to 21 Complete)
 
 - `cd spec && lake build && ./check-axioms.sh` passes with zero `sorry` and clean axiom footprints across all modules.
 - `bash spec/test-cli.sh` and `cargo test --offline --workspace --release` pass with zero failures.
 - `wrela-gpu` matches `wrela-host` and Lean `evalStep` bit-for-bit on all benchmarks.
-- `EggBundle` builds under `2.0 MB` gzipped, passes headless browser growth + OPFS persistence + 16-char URL seed bit-exact regrow check.
-- `wrela-ivc` generates and verifies a live 1,000-tick Proof-of-Life certificate and rejects a 1-bit tampered trace.
-- `wrelac_gen1.wasm` matches `wrelac_gen0.wasm` bit-for-bit with `>= 1.5x` self-certified speedup.
+- `SeedBundle` builds under `2.0 MB` gzipped, passes headless worker bootstrap (`onmessage`/`postMessage`) + OPFS persistence + 16-char URL seed bit-exact regrow check.
+- `wrela-ivc` generates and verifies a live 1,000-tick Cryptographic Proof-of-Lineage receipt and rejects fabricated re-proves, single-bit tampers, and skipped ticks.
+- `wrelac_gen1.wasm` produces byte-identical outputs to `wrelac_gen0.wasm` with `>= 1.5x` self-certified speedup.
 - Publish the final reproducible benchmark table comparing `Dev Wasm`, `Prod Wasm`, and `Prod WebGPU` across all cartridges in `docs/FRONTIER_SYNTHESIS_BENCHMARK_REPORT.md`.
 
 ---

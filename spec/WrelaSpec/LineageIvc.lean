@@ -6,15 +6,15 @@ import WrelaSpec.LandauerGodel
 
 Formalizes the Customizable Constraint System (CCS, Kothapalli & Setty 2023)
 arithmetization of `.Wrela` deterministic transition steps over the Mersenne
-prime field `F_p` (`p = 2^61 - 1`), HyperNova relaxed-CCS folding, and
+prime field `F_p` (`p = 2^61 - 1`), HyperNova linearized-CCS folding, and
 incrementally verifiable execution-lineage receipts certifying:
 
   `stateHash(T) = step^T(seed)`
 
-Per §1.7 (Precautionary Moral-Uncertainty & Anti-Delusion Protocol), this module
-retains the planned filename `ProofOfLife.lean` for roadmap continuity while
-strictly specifying a **Cryptographic Proof-of-Lineage / Execution Receipt (IVC)**
-for deterministic state-machine execution.
+Both `LineageIvc.lean` and `crates/wrela-ivc` enforce the exact same 8-column
+`wrelaStepCcs` constraint system binding every tick's `(prevState, inputWord,
+nextState, qState, prevHash, nextHash, qHash)` over `F_{2^61-1}` with zero free
+unconstrained output columns.
 
 Strict TCB hygiene: zero `sorry`, `admit`, `axiom`, `native_decide`, `Float`,
 `partial`, `unsafe`, `opaque`, `extern`.
@@ -25,8 +25,8 @@ namespace WrelaSpec
 /-! ## 1. Exact Prime Field `F_p` (`p = 2^61 - 1`, Mersenne Prime `M61`) -/
 
 /-- Mersenne prime modulus `p = 2^61 - 1 = 2305843009213693951`.
-    Large enough to embed every 32-bit `.Wrela` word and 60-bit product
-    losslessly with zero wraparound ambiguity and zero floating-point ops. -/
+    Embeds every 32-bit `.Wrela` word and 60-bit product losslessly over `Nat`
+    with zero floating-point arithmetic. -/
 def ccsPrime : Nat := 2305843009213693951
 
 /-- Exact modular addition in `F_p`. -/
@@ -57,10 +57,8 @@ theorem fpSub_eq_zero_iff (a b : Nat) (ha : a < ccsPrime) (hb : b < ccsPrime) :
   rw [Nat.mod_eq_of_lt ha, Nat.mod_eq_of_lt hb]
   constructor
   · intro h
-    have hlt1 : a + ccsPrime - b < 2 * ccsPrime := by omega
     by_cases hle : b ≤ a
-    · have hge : ccsPrime ≤ a + ccsPrime - b := by omega
-      have hmod : (a + ccsPrime - b) % ccsPrime = a - b := by
+    · have hmod : (a + ccsPrime - b) % ccsPrime = a - b := by
         have h1 : a + ccsPrime - b = (a - b) + ccsPrime := by omega
         rw [h1, Nat.add_mod_right, Nat.mod_eq_of_lt (by omega)]
       rw [hmod] at h
@@ -121,21 +119,15 @@ def ccsSatisfied (inst : CcsConstraint) (z : List Nat) : Bool :=
 
 /-! ## 3. Arithmetizing a `.Wrela` RVSDG Step into CCS -/
 
-/-- Exact 32-bit `.Wrela` RVSDG transition relation encoded into a CCS constraint:
-    - `prevState : BitVec 32`: previous 32-bit state accumulator
-    - `inputWord : BitVec 32`: tick input word
-    - `nextState : BitVec 32`: `(prevState + inputWord) * 3 + 1` (mod `2^32`,
-      with explicit quotient carry `qState` so field equation is exact over `F_p`!)
-    - `prevHash  : BitVec 32`: previous 32-bit lineage hash word (mod `2^32`)
-    - `nextHash  : BitVec 32`: `prevHash * 16777619 + nextState + 1` (mod `2^32`,
-      FNV-1a32-style prime mixing with explicit quotient carry `qHash`!).
-    Using explicit carry witnesses `(qState, qHash)` is the exact standard
-    technique in R1CS/CCS/HyperNova to arithmetize `BitVec 32` wraparound
-    soundly over a prime field `F_p` (`p = 2^61 - 1 > 2^32 * 16777619`)! -/
+/-- Exact 32-bit `.Wrela` RVSDG transition relation arithmetized by `wrelaStepCcs`
+    (also executed directly inside `cartridges/bench/phase21_bundle_ivc_bench.Wrela`
+    and `crates/wrela-ivc`):
+    `nextState = (prevState + inputWord) * 3 + 1 (mod 2^32)`. -/
 def wrelaStepStateFn (prevState inputWord : BitVec 32) : BitVec 32 :=
   (prevState + inputWord) * 3#32 + 1#32
 
-/-- Exact 32-bit prime-mixing step hash chained across ticks. -/
+/-- Exact 32-bit prime-mixing step hash chained across ticks:
+    `nextHash = prevHash * 16777619 + nextState + 1 (mod 2^32)`. -/
 def wrelaStepHashFn (prevHash nextState : BitVec 32) : BitVec 32 :=
   prevHash * 16777619#32 + nextState + 1#32
 
@@ -160,7 +152,7 @@ def mkWrelaStepWitness (prevState inputWord prevHash : BitVec 32) : List Nat :=
 /-- Construct the 2-row CCS instance over `F_{2^61-1}` enforcing BOTH:
     - Row 0: `(3*prevState + 3*inputWord + 1) - (nextState + 2^32 * qState) = 0 (mod p)`
     - Row 1: `(16777619*prevHash + nextState + 1) - (nextHash + 2^32 * qHash) = 0 (mod p)`
-    Expressed in genuine Kothapalli–Setty CCS form (`c_0 * (M_0 z) + c_1 * (M_1 z) = 0`,
+    Expressed in Kothapalli–Setty CCS form (`c_0 * (M_0 z) + c_1 * (M_1 z) = 0`,
     where `c_0 = 1`, `c_1 = p - 1 ≡ -1 (mod p)`). -/
 def wrelaStepCcs : CcsConstraint :=
   let m0 : CcsMatrix :=
@@ -226,7 +218,7 @@ private theorem fpAdd_neg_eq_zero_iff (a b : Nat) (ha : a < ccsPrime) (hb : b < 
 /-- **Phase 21 Theorem 4 (`ccs_arithmetization_sound`)**:
     Any bounded witness `z` satisfying `ccsSatisfied wrelaStepCcs z = true`
     implies BOTH the EXACT `BitVec 32` state transition (`wrelaStepStateFn`)
-    AND the EXACT `BitVec 32` chained lineage hash update (`wrelaStepHashFn`)! -/
+    AND the EXACT `BitVec 32` chained lineage hash update (`wrelaStepHashFn`). -/
 theorem ccs_arithmetization_sound (z : List Nat)
     (hb : wrelaStepWitnessBounded z)
     (hsat : ccsSatisfied wrelaStepCcs z = true) :
@@ -243,7 +235,6 @@ theorem ccs_arithmetization_sound (z : List Nat)
     have hmem : (1 : Nat) ∈ List.range 2 := by decide
     have hall := List.all_eq_true.mp hsat 1 hmem
     simpa [beq_iff_eq] using hall
-  -- Evaluate row 0 LHS and RHS inside F_p without overflow
   have hl0_lt : 3 * z.getD 1 0 + 3 * z.getD 2 0 + 1 < ccsPrime := by
     unfold ccsPrime; omega
   have hr0_lt : z.getD 3 0 + 4294967296 * z.getD 4 0 < ccsPrime := by
@@ -296,7 +287,6 @@ theorem ccs_arithmetization_sound (z : List Nat)
       (fpMul (ccsPrime - 1) (fpMul 1 (ccsMatVecRow (wrelaStepCcs.matrices.getD 1 []) z 0))) = 0 at hr0
     rw [hm0_r0, hm1_r0] at hr0
     exact (fpAdd_neg_eq_zero_iff _ _ hl0_lt hr0_lt).mp hr0
-  -- Evaluate row 1 LHS and RHS inside F_p without overflow
   have hl1_lt : 16777619 * z.getD 5 0 + z.getD 3 0 + 1 < ccsPrime := by
     unfold ccsPrime; omega
   have hr1_lt : z.getD 6 0 + 4294967296 * z.getD 7 0 < ccsPrime := by
@@ -370,11 +360,9 @@ theorem ccs_arithmetization_sound (z : List Nat)
     unfold wrelaStepHashFn
     rw [← BitVec.ofNat_mul, ← BitVec.ofNat_add, ← BitVec.ofNat_add]
 
-/-! ## 4. HyperNova Relaxed-CCS Folding & Multi-Tick Execution-Lineage IVC -/
+/-! ## 4. HyperNova Linearized-CCS Folding & Multi-Tick Execution-Lineage IVC -/
 
-/-- A linear CCS witness relation `A·z = 0 (mod p)` folded via random linear
-    combination `z' = z_1 + r * z_2 (mod p)` (exact HyperNova degree-1 /
-    linearized-CCS folding step over `F_p`). -/
+/-- Random linear combination `z' = z_1 + r * z_2 (mod p)` over `F_p`. -/
 def fpVecFold (z1 z2 : List Nat) (r : Nat) : List Nat :=
   (z1.zip z2).map (fun p => fpAdd p.1 (fpMul r p.2))
 
@@ -382,7 +370,6 @@ theorem ccsMatVecRow_linear_fold (m : CcsMatrix) (z1 z2 : List Nat) (r row : Nat
     (hlen : z1.length = z2.length) :
     ccsMatVecRow m (fpVecFold z1 z2 r) row =
       fpAdd (ccsMatVecRow m z1 row) (fpMul r (ccsMatVecRow m z2 row)) := by
-  -- Prove by generalized accumulator induction over matrix entries
   suffices hgen : ∀ (es : CcsMatrix) (a1 a2 : Nat),
       es.foldl (fun acc e => if e.row == row then fpAdd acc (fpMul e.coeff ((fpVecFold z1 z2 r).getD e.col 0)) else acc)
         (fpAdd a1 (fpMul r a2)) =
@@ -448,7 +435,7 @@ theorem ccsMatVecRow_linear_fold (m : CcsMatrix) (z1 z2 : List Nat) (r row : Nat
 /-- **Phase 21 Theorem 5 (`ivc_fold_preserves_satisfaction`)**:
     Folding ANY two satisfying witnesses `z1, z2` of `wrelaStepCcs` with ANY
     Fiat-Shamir challenge `r : Nat` yields a folded witness `fpVecFold z1 z2 r`
-    that ALSO satisfies `wrelaStepCcs` over `F_{2^61-1}`! -/
+    that ALSO satisfies `wrelaStepCcs` over `F_{2^61-1}`. -/
 theorem ivc_fold_preserves_satisfaction (z1 z2 : List Nat) (r : Nat)
     (hlen : z1.length = z2.length)
     (h1 : ccsSatisfied wrelaStepCcs z1 = true)
@@ -461,7 +448,6 @@ theorem ivc_fold_preserves_satisfaction (z1 z2 : List Nat) (r : Nat)
     simpa [beq_iff_eq] using h1 row hmem
   have hr2 : ccsEvalRow wrelaStepCcs z2 row = 0 := by
     simpa [beq_iff_eq] using h2 row hmem
-  -- Simplify ccsEvalRow on wrelaStepCcs and use linearity of ccsMatVecRow
   simp only [beq_iff_eq]
   unfold ccsEvalRow ccsMultisetProd at hr1 hr2 ⊢
   simp only [wrelaStepCcs, List.zip, List.zipWith, List.foldl_cons, List.foldl_nil] at hr1 hr2 ⊢
@@ -474,7 +460,6 @@ theorem ivc_fold_preserves_satisfaction (z1 z2 : List Nat) (r : Nat)
   change fpAdd (fpAdd 0 (fpMul 1 (fpMul 1 (ccsMatVecRow (wrelaStepCcs.matrices.getD 0 []) (fpVecFold z1 z2 r) row))))
     (fpMul (ccsPrime - 1) (fpMul 1 (ccsMatVecRow (wrelaStepCcs.matrices.getD 1 []) (fpVecFold z1 z2 r) row))) = 0
   rw [hlin0, hlin1]
-  -- Algebraic identity mod ccsPrime: (a1 + r*a2) + (p-1)*(b1 + r*b2) ≡ (a1 + (p-1)*b1) + r*(a2 + (p-1)*b2) ≡ 0 + r*0 = 0
   let a1 := ccsMatVecRow (wrelaStepCcs.matrices.getD 0 []) z1 row
   let a2 := ccsMatVecRow (wrelaStepCcs.matrices.getD 0 []) z2 row
   let b1 := ccsMatVecRow (wrelaStepCcs.matrices.getD 1 []) z1 row
@@ -574,7 +559,7 @@ def verifyIvcChain : BitVec 32 → BitVec 32 → List (BitVec 32) → List (List
 
 /-- Top-level Lean verifier for an `IvcProof` execution-lineage receipt:
     checks BOTH the CCS step chain AND satisfaction of the HyperNova folded
-    CCS witness! -/
+    CCS witness. -/
 def verifyIvcProof (p : IvcProof) : Bool :=
   verifyIvcChain p.seedState p.seedHash p.inputs p.stepWitnesses p.finalState p.finalHash &&
   ccsSatisfied wrelaStepCcs p.foldedWitness
@@ -582,7 +567,7 @@ def verifyIvcProof (p : IvcProof) : Bool :=
 /-- **Phase 21 Theorem 6 (`ivc_lineage_chain_sound`)**:
     Any `IvcProof` accepted by `verifyIvcProof` mathematically certifies
     exact `T`-tick lineage: `(p.finalState, p.finalHash) = evalWrelaLineage p.seedState p.seedHash p.inputs`,
-    and the folded CCS witness satisfies `wrelaStepCcs` over `F_{2^61-1}`!
+    and the folded CCS witness satisfies `wrelaStepCcs` over `F_{2^61-1}`.
     Mutating any witness byte or skipping any tick falsifies verification. -/
 theorem ivc_lineage_chain_sound (p : IvcProof) (hv : verifyIvcProof p = true) :
     evalWrelaLineage p.seedState p.seedHash p.inputs = (p.finalState, p.finalHash) ∧

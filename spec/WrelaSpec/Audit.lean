@@ -328,6 +328,7 @@ import WrelaSpec
 -- Phase 21: Flash/OPFS Offloading, FactoredBrain Lazy Decay, & Cryptographic Proof-of-Lineage IVC
 #print axioms WrelaSpec.lazy_decay_equiv_dense
 #print axioms WrelaSpec.flash_delay_contract_deterministic
+#print axioms WrelaSpec.mkVerifiedHoloDefectEntry_valid
 #print axioms WrelaSpec.zero_ssd_defect_bypass_sound
 #print axioms WrelaSpec.ccs_arithmetization_sound
 #print axioms WrelaSpec.ivc_fold_preserves_satisfaction
