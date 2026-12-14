@@ -112,7 +112,7 @@ import re, sys
 
 text = sys.argv[1]
 allowed = {"propext", "Quot.sound", "Classical.choice"}
-seen = 0
+seen_names = []
 bad = []
 unexpected = []
 
@@ -122,12 +122,12 @@ for raw_line in text.splitlines():
         continue
     m_none = re.match(r"^'([^']+)' does not depend on any axioms$", line)
     if m_none:
-        seen += 1
+        seen_names.append(m_none.group(1))
         continue
     m = re.match(r"^'([^']+)' depends on axioms: \[([^\]]*)\]$", line)
     if m:
-        seen += 1
         thm = m.group(1)
+        seen_names.append(thm)
         axs = [a.strip() for a in m.group(2).split(",") if a.strip()]
         extra = [a for a in axs if a not in allowed]
         if extra:
@@ -141,8 +141,10 @@ if unexpected:
         print("  ", u, file=sys.stderr)
     sys.exit(1)
 
-if seen != 293:
-    print(f"FAIL: expected exactly 293 audited theorems in Audit.lean, saw {seen}", file=sys.stderr)
+seen = len(seen_names)
+unique_seen = len(set(seen_names))
+if seen != 293 or unique_seen != 293:
+    print(f"FAIL: expected exactly 293 unique audited theorems in Audit.lean, saw {seen} ({unique_seen} unique)", file=sys.stderr)
     sys.exit(1)
 
 if bad:

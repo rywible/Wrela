@@ -338,6 +338,16 @@ def parseDeclAtomF : Nat → List DeclToken → BitVec 64 → PRes DeclExpr
                     | _ => none
                 | _ => none
           | _ => none
+      | .ident "vec3" :: .lparen :: rest =>
+          match parseDeclExprF fuel 0 rest (cov ||| covBit 55) with
+          | some (x, .comma :: r1, c1) =>
+              match parseDeclExprF fuel 0 r1 c1 with
+              | some (y, .comma :: r2, c2) =>
+                  match parseDeclExprF fuel 0 r2 c2 with
+                  | some (z, .rparen :: r3, c3) => some (.vec3Lit x y z, r3, c3)
+                  | _ => none
+              | _ => none
+          | _ => none
       | .ident x :: .lparen :: rest =>
           if !validUserIdent x then none
           else
@@ -484,6 +494,12 @@ def parseShapeLetsF : Nat → List DeclToken → BitVec 64 → PRes (List (Strin
             | _ => none
       | _ => some ([], ts, cov)
 
+/-- Valid plasticity rule target: either a user identifier or a built-in cortex
+    section keyword (`memory`, `cold_bank`, `hot_state`, `weights`, `dendrites`). -/
+def validPlasticityTarget (s : String) : Bool :=
+  validUserIdent s || s == "memory" || s == "cold_bank" ||
+    s == "hot_state" || s == "weights" || s == "dendrites"
+
 def parsePlasticityRulesF : Nat → List DeclToken → BitVec 64 → PRes (List PlasticityRule)
   | 0, _, _ => none
   | fuel + 1, ts, cov =>
@@ -508,13 +524,13 @@ def parsePlasticityRulesF : Nat → List DeclToken → BitVec 64 → PRes (List 
             | some (more, r1, c1) => some (.neurogenesis trig thr clk :: more, r1, c1)
             | none => none
       | .ident "bundle_hv" :: .lparen :: .ident tgt :: .rparen :: .at :: .ident clk :: .semi :: rest =>
-          if !(validUserIdent tgt && validUserIdent clk) then none
+          if !(validPlasticityTarget tgt && validUserIdent clk) then none
           else
             match parsePlasticityRulesF fuel rest cov with
             | some (more, r1, c1) => some (.bundleHv tgt clk :: more, r1, c1)
             | none => none
       | .ident "consolidate" :: .lparen :: .ident tgt :: .rparen :: .at :: .ident clk :: .semi :: rest =>
-          if !(validUserIdent tgt && validUserIdent clk) then none
+          if !(validPlasticityTarget tgt && validUserIdent clk) then none
           else
             match parsePlasticityRulesF fuel rest cov with
             | some (more, r1, c1) => some (.consolidate tgt clk :: more, r1, c1)

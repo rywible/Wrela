@@ -221,6 +221,42 @@ world SimWorld {
 }
 
 #[test]
+fn phase22_canonical_plan_simworld_parses_verbatim() {
+    let plan_path = repo_root().join("docs/WRELA_DECLARATIVE_DSL_PLAN.md");
+    let plan = std::fs::read_to_string(&plan_path).expect("read WRELA_DECLARATIVE_DSL_PLAN.md");
+    let start_marker = "```wrela\n";
+    let start = plan
+        .find(start_marker)
+        .expect("find ```wrela block in §2.1")
+        + start_marker.len();
+    let end = plan[start..]
+        .find("\n```")
+        .expect("find closing fence for §2.1 block")
+        + start;
+    let simworld_src = &plan[start..end];
+    assert!(simworld_src.starts_with("world SimWorld {"));
+
+    let p = temp_file("plan_section_2_1_simworld.Wrela");
+    std::fs::write(&p, simworld_src.as_bytes()).unwrap();
+    let out = Command::new(oracle_bin())
+        .args(["parse-decl", "--source", p.to_str().unwrap()])
+        .output()
+        .expect("run parse-decl on canonical §2.1 SimWorld");
+    assert!(
+        out.status.success(),
+        "canonical §2.1 SimWorld failed to parse: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v: serde_json::Value =
+        serde_json::from_str(String::from_utf8(out.stdout).unwrap().trim()).unwrap();
+    assert_eq!(v["ok"], true, "{v}");
+    assert_eq!(v["world"], "SimWorld", "{v}");
+    assert_eq!(v["items"], 23, "{v}");
+    let _ = std::fs::remove_file(&p);
+}
+
+#[test]
 fn phase22_negative_rejection_and_mutated_byte_fuzzing() {
     let bad_cases: &[(&str, &[u8], &str)] = &[
         (
@@ -344,6 +380,36 @@ fn phase22_negative_rejection_and_mutated_byte_fuzzing() {
             serde_json::from_str(String::from_utf8(out.stdout).unwrap().trim()).unwrap();
         assert_eq!(v["ok"], false);
         assert_eq!(v["stage"], "decl-lex");
+        let _ = std::fs::remove_file(&p);
+    }
+
+    // Valid-ASCII structural corruptions must be rejected by `decl-parse` (not just `decl-lex`).
+    let clean_valid = "world MutTest { index Cell = fin(8); field heat[Cell] : i32 = 1; step f(a: i32) -> i32 { a + 1 * 2 } }";
+    let ascii_mutants: &[(&str, String)] = &[
+        ("delete_first_semi", clean_valid.replacen(';', "", 1)),
+        ("delete_closing_brace", clean_valid[..clean_valid.len() - 1].to_string()),
+        ("swap_colon_to_semi", clean_valid.replacen(':', ";", 1)),
+        ("extra_rparen", clean_valid.replacen("1 * 2", "1 * 2)", 1)),
+        ("extra_lbrace", clean_valid.replacen("{ a", "{{ a", 1)),
+        ("double_plus_op", clean_valid.replacen("a + 1", "a + + 1", 1)),
+        ("stray_keyword_in_expr", clean_valid.replacen("1 * 2", "1 * world", 1)),
+        ("missing_arrow_type", clean_valid.replacen("-> i32", "->", 1)),
+    ];
+    for (label, msrc) in ascii_mutants {
+        let p = temp_file(&format!("ascii_mut_{label}.Wrela"));
+        std::fs::write(&p, msrc.as_bytes()).unwrap();
+        let out = Command::new(oracle_bin())
+            .args(["parse-decl", "--source", p.to_str().unwrap()])
+            .output()
+            .expect("run parse-decl on ASCII structural mutant");
+        assert!(
+            !out.status.success(),
+            "ASCII structural mutant {label} unexpectedly parsed!"
+        );
+        let v: serde_json::Value =
+            serde_json::from_str(String::from_utf8(out.stdout).unwrap().trim()).unwrap();
+        assert_eq!(v["ok"], false, "mutant {label}: {v}");
+        assert_eq!(v["stage"], "decl-parse", "mutant {label}: {v}");
         let _ = std::fs::remove_file(&p);
     }
 
