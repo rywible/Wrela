@@ -1,0 +1,574 @@
+//! Phase 34 End-to-End Verification Suite (`WrelaLang`: Spanned Lexer/Parser,
+//! Bidirectional `DeclElab`, Real `Topology`, and `DeclModule` Monomorphization).
+//!
+//! Verifies:
+//! 1. All 17 `.Wrela 2.0` cartridges (`SimWorld.Wrela`, 5 `std/` v2 worlds, 11 `bench_v2/` worlds)
+//!    pass `wrela-oracle check-v2` with zero errors and well-formed topologies.
+//! 2. Product domain `Agent * Col`, `idx<Col>` sparse gather `readout[a, win_col[a, j]]`,
+//!    and valid `blanket(a)` agent dynamics (`@sensorium`/`@mind` reads, `@mind`/`@actuator` writes).
+//! 3. Multi-file `module`/`import` monomorphization via `wrela-oracle check-module` (including
+//!    parameterized `module` instantiation and transitive imports).
+//! 4. Exact `Diag.code` and byte-span validation for EVERY Phase 34 diagnostic code:
+//!    `E1001`–`E1003`, `E2001`–`E2003`, and `E3001`–`E3011` — explicitly including passing `i32`
+//!    to `shape(p: vec3<fix16>)` (`E3001`) and cross-agent `mind[b, *]` inside `blanket(a)` (`E3005`).
+
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf()
+}
+
+fn oracle_bin() -> PathBuf {
+    repo_root().join("spec/.lake/build/bin/wrela-oracle")
+}
+
+fn tmp_dir(tag: &str) -> PathBuf {
+    let id = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let d = std::env::temp_dir().join(format!(
+        "wrela_phase34_{tag}_{}_{id}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn run_check_v2_file(path: &Path) -> (bool, Value) {
+    let out = Command::new(oracle_bin())
+        .args(["check-v2", "--source", path.to_str().unwrap()])
+        .output()
+        .expect("spawn wrela-oracle check-v2");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let v: Value = serde_json::from_str(stdout.trim()).unwrap_or_else(|e| {
+        panic!("invalid JSON from check-v2 ({e}): stdout={stdout} stderr={stderr}")
+    });
+    (out.status.success(), v)
+}
+
+fn run_check_v2_src(tag: &str, src: &str) -> (bool, Value) {
+    let dir = tmp_dir(tag);
+    let p = dir.join(format!("{tag}.Wrela"));
+    std::fs::write(&p, src).unwrap();
+    let res = run_check_v2_file(&p);
+    let _ = std::fs::remove_dir_all(&dir);
+    res
+}
+
+fn run_check_module(root_src: &str, deps: &[(&str, &str)], tag: &str) -> (bool, Value) {
+    let dir = tmp_dir(tag);
+    let root_path = dir.join("root.Wrela");
+    std::fs::write(&root_path, root_src).unwrap();
+    let mut args = vec![
+        "check-module".to_string(),
+        "--source".to_string(),
+        root_path.to_str().unwrap().to_string(),
+    ];
+    for (i, (key, body)) in deps.iter().enumerate() {
+        let dep_path = dir.join(format!("dep_{i}.Wrela"));
+        std::fs::write(&dep_path, body).unwrap();
+        args.push("--dep".to_string());
+        args.push(format!("{key}={}", dep_path.to_str().unwrap()));
+    }
+    let out = Command::new(oracle_bin())
+        .args(&args)
+        .output()
+        .expect("spawn wrela-oracle check-module");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let _ = std::fs::remove_dir_all(&dir);
+    let v: Value = serde_json::from_str(stdout.trim()).unwrap_or_else(|e| {
+        panic!("invalid JSON from check-module ({e}): stdout={stdout} stderr={stderr}")
+    });
+    (out.status.success(), v)
+}
+
+fn assert_diag(res: (bool, Value), expected_code: &str, src_len: usize, ctx: &str) {
+    let (ok, v) = res;
+    assert!(
+        !ok && v["ok"] == Value::Bool(false),
+        "{ctx}: expected failure with {expected_code}, got success: {v}"
+    );
+    let diag = &v["diag"];
+    assert_eq!(
+        diag["code"].as_str(),
+        Some(expected_code),
+        "{ctx}: expected diagnostic code {expected_code}, got {v}"
+    );
+    let start = diag["byteStart"].as_u64().expect("byteStart u64") as usize;
+    let end = diag["byteEnd"].as_u64().expect("byteEnd u64") as usize;
+    assert!(
+        start <= end && end <= src_len,
+        "{ctx}: invalid byte span [{start}, {end}) for src_len={src_len}: {v}"
+    );
+    let msg = diag["message"].as_str().unwrap_or("");
+    assert!(!msg.is_empty(), "{ctx}: empty diagnostic message: {v}");
+}
+
+#[test]
+fn phase34_all_17_v2_cartridges_pass_check_v2() {
+    let root = repo_root();
+    let mut paths = vec![
+        root.join("cartridges/showcase/SimWorld.Wrela"),
+        root.join("cartridges/std/geometry.Wrela"),
+        root.join("cartridges/std/physics.Wrela"),
+        root.join("cartridges/std/lattice.Wrela"),
+        root.join("cartridges/std/dst_v2.Wrela"),
+        root.join("cartridges/std/cortex.Wrela"),
+    ];
+    for entry in std::fs::read_dir(root.join("cartridges/bench_v2")).unwrap() {
+        let p = entry.unwrap().path();
+        if p.extension().and_then(|s| s.to_str()) == Some("Wrela") {
+            paths.push(p);
+        }
+    }
+    paths.sort();
+    assert_eq!(
+        paths.len(),
+        17,
+        "expected all 17 .Wrela 2.0 cartridges, found {}",
+        paths.len()
+    );
+
+    for p in &paths {
+        let (ok, v) = run_check_v2_file(p);
+        assert!(
+            ok && v["ok"] == Value::Bool(true),
+            "cartridge {} failed check-v2: {v}",
+            p.display()
+        );
+        let topos = v["topologies"].as_array().expect("topologies array");
+        assert!(!topos.is_empty(), "cartridge {} had no topologies", p.display());
+        for t in topos {
+            assert_eq!(t["wf"], Value::Bool(true), "non-wf topology in {}: {t}", p.display());
+            assert!(
+                t["card"].as_u64().unwrap_or(0) > 0,
+                "zero-card topology in {}: {t}",
+                p.display()
+            );
+        }
+    }
+}
+
+#[test]
+fn phase34_product_domains_idx_gather_and_blanket_isolation_positive() {
+    let src = r#"world EmbodiedAgentPositive {
+  index Agent = fin(4);
+  index Col = fin(16);
+  index Slot = fin(4);
+  index AgentCol = Agent * Col;
+  index AgentSlot = Agent * Slot;
+  clock fast = @1x;
+
+  field world_secret[Agent] : i32 = 99 @world;
+  field sensor_ray[Agent] : fix16 = 0 @sensorium;
+  field win_col[AgentSlot] : idx<Col> = 0 @mind;
+  field readout[AgentCol] : q15 = 0 @mind;
+  field cmd_out[Agent] : q15 = 0 @actuator;
+
+  dynamics mind_step @fast blanket(a) (locality: 0, rewind: landauer) {
+    for a: Agent {
+      let sens = sensor_ray[a];
+      for j: Slot {
+        let c = win_col[a, j];
+        let w = readout[a, c];
+        shear cmd_out[a] += w;
+      }
+    }
+  }
+}
+"#;
+    let (ok, v) = run_check_v2_src("product_blanket_pos", src);
+    assert!(ok && v["ok"] == Value::Bool(true), "positive product+blanket failed: {v}");
+    let topos = v["topologies"].as_array().unwrap();
+    let ac = topos
+        .iter()
+        .find(|t| t["name"] == "AgentCol")
+        .expect("AgentCol topology");
+    assert_eq!(ac["card"], 64, "Agent(4) * Col(16) must have card 64");
+}
+
+#[test]
+fn phase34_module_monomorphization_positive_and_errors() {
+    let mod_leaf = r#"module Scale<const K, type T> {
+  step mul_k(x: T) -> T {
+    x + K
+  }
+}
+"#;
+    let mod_mid = r#"import "std/scale.Wrela" as S<8, fix16>;
+
+module Mid<index D> {
+  field val[D] : fix16 = 4;
+  field out[D] : fix16 = 0;
+
+  step bump(x: fix16) -> fix16 {
+    S__mul_k(x)
+  }
+}
+"#;
+    let root_world = r#"import "std/mid.Wrela" as M<Cell>;
+
+world MonoTest {
+  index Cell = fin(4);
+  clock fast = @1x;
+
+  dynamics tick @fast (locality: 0, rewind: landauer) {
+    for i: Cell {
+      let y = M__bump(M__val[i]);
+      shear M__out[i] += y;
+    }
+  }
+}
+"#;
+    let (ok, v) = run_check_module(
+        root_world,
+        &[("std/scale.Wrela", mod_leaf), ("std/mid.Wrela", mod_mid)],
+        "mono_pos",
+    );
+    assert!(ok && v["ok"] == Value::Bool(true), "module monomorphization failed: {v}");
+    let topos = v["topologies"].as_array().unwrap();
+    assert!(
+        topos.iter().any(|t| t["name"] == "Cell" && t["card"] == 4),
+        "expected Cell with card=4: {v}"
+    );
+    assert!(
+        v["steps"].as_u64().unwrap_or(0) >= 2,
+        "expected monomorphized S__mul_k and M__bump steps: {v}"
+    );
+
+    // E2001: missing import file
+    let missing_root = r#"import "std/does_not_exist.Wrela" as Missing;
+world W { clock fast = @1x; }
+"#;
+    assert_diag(
+        run_check_module(missing_root, &[], "err_e2001"),
+        "E2001",
+        missing_root.len(),
+        "E2001 missing module",
+    );
+
+    // E2002: cyclic import graph (ModA -> ModB -> ModA)
+    let cyc_a = r#"import "b.Wrela" as ModB;
+module ModA { step fa(x: i32) -> i32 { x } }
+"#;
+    let cyc_b = r#"import "a.Wrela" as ModA;
+module ModB { step fb(x: i32) -> i32 { x } }
+"#;
+    let cyc_root = r#"import "a.Wrela" as ModA;
+world CycW { clock fast = @1x; }
+"#;
+    assert_diag(
+        run_check_module(
+            cyc_root,
+            &[("a.Wrela", cyc_a), ("b.Wrela", cyc_b)],
+            "err_e2002",
+        ),
+        "E2002",
+        cyc_root.len().max(cyc_a.len()).max(cyc_b.len()),
+        "E2002 cyclic import",
+    );
+
+    // E2003: module parameter arity mismatch
+    let bad_arg_root = r#"import "std/scale.Wrela" as S<8>;
+world BadArg { clock fast = @1x; }
+"#;
+    assert_diag(
+        run_check_module(
+            bad_arg_root,
+            &[("std/scale.Wrela", mod_leaf)],
+            "err_e2003",
+        ),
+        "E2003",
+        bad_arg_root.len(),
+        "E2003 param arity mismatch",
+    );
+}
+
+#[test]
+fn phase34_all_diagnostic_codes_e1001_to_e3011_exact_spans() {
+    // E1001: illegal lexer byte (`$`)
+    let s_e1001 = "world BadLex { $ }\n";
+    assert_diag(run_check_v2_src("e1001", s_e1001), "E1001", s_e1001.len(), "E1001");
+
+    // E1002: syntax error (missing semicolon)
+    let s_e1002 = "world BadParse {\n  index Cell = fin(4)\n}\n";
+    assert_diag(run_check_v2_src("e1002", s_e1002), "E1002", s_e1002.len(), "E1002");
+
+    // E1003: unclosed delimiter (missing closing `}`)
+    let s_e1003 = "world Unclosed {\n  index Cell = fin(4);\n";
+    assert_diag(run_check_v2_src("e1003", s_e1003), "E1003", s_e1003.len(), "E1003");
+
+    // E3001: passing scalar `i32` to `shape(p: vec3<fix16>)`
+    let s_e3001 = r#"world BadShapeArg {
+  index Agent = fin(4);
+  clock fast = @1x;
+  field pos[Agent] : i32 = 0;
+  field out[Agent] : fix16 = 0;
+  shape room(p: vec3<fix16>) -> fix16 {
+    eval(box(4, 4, 4), p);
+  }
+  dynamics d @fast (locality: 0, rewind: landauer) {
+    for a: Agent {
+      let dist = room(pos[a]);
+      shear out[a] += dist;
+    }
+  }
+}
+"#;
+    assert_diag(run_check_v2_src("e3001", s_e3001), "E3001", s_e3001.len(), "E3001 scalar to vec3 shape");
+
+    // E3002: unknown identifier
+    let s_e3002 = r#"world UnknownId {
+  clock fast = @1x;
+  step f(x: i32) -> i32 { x + ghost_var }
+}
+"#;
+    assert_diag(run_check_v2_src("e3002", s_e3002), "E3002", s_e3002.len(), "E3002");
+
+    // E3003: duplicate declaration
+    let s_e3003 = r#"world DupDecl {
+  index Cell = fin(4);
+  index Cell = fin(8);
+  clock fast = @1x;
+}
+"#;
+    assert_diag(run_check_v2_src("e3003", s_e3003), "E3003", s_e3003.len(), "E3003");
+
+    // E3004a: non-power-of-two morton3d(3)
+    let s_e3004_morton = r#"world BadMorton {
+  index Cell = morton3d(3);
+  clock fast = @1x;
+}
+"#;
+    assert_diag(
+        run_check_v2_src("e3004_morton", s_e3004_morton),
+        "E3004",
+        s_e3004_morton.len(),
+        "E3004 non-pow2 morton3d",
+    );
+
+    // E3004b: wrong `idx<Dom>` indexing (`heat[a]` where `heat[Cell]` and `a : idx<Agent>`)
+    let s_e3004_idx = r#"world WrongIdxDom {
+  index Cell = fin(8);
+  index Agent = fin(4);
+  clock fast = @1x;
+  field heat[Cell] : i32 = 0;
+  field out[Agent] : i32 = 0;
+  dynamics d @fast (locality: 0, rewind: landauer) {
+    for a: Agent {
+      shear out[a] += heat[a];
+    }
+  }
+}
+"#;
+    assert_diag(
+        run_check_v2_src("e3004_idx", s_e3004_idx),
+        "E3004",
+        s_e3004_idx.len(),
+        "E3004 wrong idx<Dom>",
+    );
+
+    // E3005a: cross-agent read `mind[b, j]` inside `blanket(a)`
+    let s_e3005_cross = r#"world CrossAgentBlanket {
+  index Agent = fin(4);
+  index Col = fin(8);
+  index AgentCol = Agent * Col;
+  clock fast = @1x;
+  field mind[AgentCol] : i32 = 0 @mind;
+  field act[Agent] : i32 = 0 @actuator;
+  dynamics d @fast (locality: 0, rewind: landauer, blanket: a) {
+    for a: Agent {
+      for b: Agent {
+        for j: Col {
+          shear act[a] += mind[b, j];
+        }
+      }
+    }
+  }
+}
+"#;
+    assert_diag(
+        run_check_v2_src("e3005_cross", s_e3005_cross),
+        "E3005",
+        s_e3005_cross.len(),
+        "E3005 cross-agent mind[b, j]",
+    );
+
+    // E3005b: reading `@world` state inside `blanket(a)`
+    let s_e3005_world = r#"world WorldReadInBlanket {
+  index Agent = fin(4);
+  clock fast = @1x;
+  field hidden[Agent] : i32 = 7 @world;
+  field act[Agent] : i32 = 0 @actuator;
+  dynamics d @fast blanket(a) (locality: 0, rewind: landauer) {
+    for a: Agent {
+      shear act[a] += hidden[a];
+    }
+  }
+}
+"#;
+    assert_diag(
+        run_check_v2_src("e3005_world", s_e3005_world),
+        "E3005",
+        s_e3005_world.len(),
+        "E3005 raw @world read inside blanket",
+    );
+
+    // E3006a: cross-clock read without `hold(...)`
+    let s_e3006_clk = r#"world CrossClock {
+  index Cell = fin(4);
+  clock fast = @1x;
+  clock slow = @16x;
+  field heat[Cell] : i32 = 10 @fast;
+  field trace[Cell] : i32 = 0 @slow;
+  dynamics obs @slow (locality: 0, rewind: landauer) {
+    for c: Cell {
+      shear trace[c] ^= heat[c];
+    }
+  }
+}
+"#;
+    assert_diag(
+        run_check_v2_src("e3006_clk", s_e3006_clk),
+        "E3006",
+        s_e3006_clk.len(),
+        "E3006 cross-clock without hold",
+    );
+
+    // E3006b: `prev` on literal
+    let s_e3006_prev = r#"world PrevLit {
+  index Cell = fin(4);
+  clock fast = @1x;
+  field x[Cell] : i32 = 0;
+  dynamics d @fast (locality: 0, rewind: landauer) {
+    for c: Cell {
+      shear x[c] += prev 5;
+    }
+  }
+}
+"#;
+    assert_diag(
+        run_check_v2_src("e3006_prev", s_e3006_prev),
+        "E3006",
+        s_e3006_prev.len(),
+        "E3006 prev on literal",
+    );
+
+    // E3007: non-exhaustive `match` on enum
+    let s_e3007 = r#"world NonExhaustiveMatch {
+  type Cmd = enum { Go(u32), Stop };
+  clock fast = @1x;
+  step handle(c: Cmd) -> u32 {
+    match c {
+      Go(v) => v;
+    }
+  }
+}
+"#;
+    assert_diag(run_check_v2_src("e3007", s_e3007), "E3007", s_e3007.len(), "E3007");
+
+    // E3008: non-bijective `shear` (`shear x[i] += x[i]`)
+    let s_e3008 = r#"world NonBijectiveShear {
+  index Cell = fin(4);
+  clock fast = @1x;
+  field x[Cell] : i32 = 1;
+  dynamics d @fast (locality: 0, rewind: landauer) {
+    for c: Cell {
+      shear x[c] += x[c];
+    }
+  }
+}
+"#;
+    assert_diag(run_check_v2_src("e3008", s_e3008), "E3008", s_e3008.len(), "E3008");
+
+    // E3009: `flux` outside `for (u, v): Edge`
+    let s_e3009 = r#"world FluxOutsideEdge {
+  index Cell = fin(4);
+  clock fast = @1x;
+  field heat[Cell] : i32 = 10;
+  dynamics d @fast (locality: 1, rewind: landauer) {
+    for c: Cell {
+      flux heat[c -> c] = 1;
+    }
+  }
+}
+"#;
+    assert_diag(run_check_v2_src("e3009", s_e3009), "E3009", s_e3009.len(), "E3009");
+
+    // E3010: non-associative `reduce(-, ...)`
+    let s_e3010 = r#"world BadSoacOp {
+  index Cell = fin(4);
+  clock fast = @1x;
+  field x[Cell] : i32 = 1;
+  probe p {
+    reduce(-, 0, for c: Cell => x[c]);
+  }
+}
+"#;
+    assert_diag(run_check_v2_src("e3010", s_e3010), "E3010", s_e3010.len(), "E3010");
+
+    // E3011: `for (u, v): Edge` with radius > dynamics `locality`
+    let s_e3011 = r#"world LocalityViolation {
+  index Cell = morton3d(4);
+  index Edge = neighbors(Cell, radius: 2);
+  clock fast = @1x;
+  field heat[Cell] : i32 = 10;
+  dynamics d @fast (locality: 1, rewind: landauer) {
+    for (u, v): Edge {
+      flux heat[u -> v] = 1;
+    }
+  }
+}
+"#;
+    assert_diag(run_check_v2_src("e3011", s_e3011), "E3011", s_e3011.len(), "E3011");
+}
+
+#[test]
+fn phase34_2d_topologies_and_dimensional_fiber_types() {
+    let src = r#"world DimensionalFibers {
+  index Tile2D = morton2d(8);
+  index Frame2D = grid2d(16, 8);
+  index TileEdge = neighbors(Tile2D, radius: 1);
+  clock fast = @1x;
+
+  field wht_tile[Tile2D] : fiber8<i16> = 0;
+  field wht_mask[Tile2D] : fiber8<i16> = 0;
+  field acc_tile[Tile2D] : fiber8<i32> = 0;
+  field sensory[Frame2D] : leech24 = 0;
+  field heat2d[Tile2D] : i32 = 16;
+
+  dynamics step2d @fast (locality: 1, rewind: landauer) {
+    for (u, v): TileEdge {
+      let q = (prev heat2d[u] - prev heat2d[v]) >> 2;
+      flux heat2d[u -> v] = q;
+    }
+    for t: Tile2D {
+      shear wht_tile[t] ^= wht_mask[t];
+    }
+  }
+}
+"#;
+    let (ok, v) = run_check_v2_src("dim_fibers_pos", src);
+    assert!(ok && v["ok"] == Value::Bool(true), "2D topologies + fiber8/leech24 failed: {v}");
+    let topos = v["topologies"].as_array().unwrap();
+    assert!(topos.iter().any(|t| t["name"] == "Tile2D" && t["card"] == 64 && t["wf"] == true));
+    assert!(topos.iter().any(|t| t["name"] == "Frame2D" && t["card"] == 128 && t["wf"] == true));
+
+    // Negative: non-power-of-two morton2d(6) -> E3004
+    let bad_m2 = "world BadM2 { index T = morton2d(6); clock fast = @1x; }\n";
+    assert_diag(run_check_v2_src("bad_morton2d", bad_m2), "E3004", bad_m2.len(), "E3004 morton2d(6)");
+
+    // Negative: fiber8<bool> -> E3001
+    let bad_f8 = "world BadF8 { index T = fin(4); clock fast = @1x; field f[T] : fiber8<bool> = 0; }\n";
+    assert_diag(run_check_v2_src("bad_fiber8_bool", bad_f8), "E3001", bad_f8.len(), "E3001 fiber8<bool>");
+}

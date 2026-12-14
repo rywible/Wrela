@@ -547,7 +547,10 @@ fn phase27_simworld_1000_tick_ivc_receipt_and_live_godel_swap() {
     .unwrap();
     std::fs::write(
         &cand_bad_guard,
-        src_text.replace("v & 1023", "999999"),
+        src_text.replace(
+            "match m {\n      Talk(x) => m;\n      DropBook(x) => m;\n      Pause(x) => m;\n    }",
+            "m",
+        ),
     )
     .unwrap();
     std::fs::write(

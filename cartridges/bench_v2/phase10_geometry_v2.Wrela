@@ -12,13 +12,13 @@ world Phase10GeometryV2 {
     eval((hull \ sphere(4)) | (col @ rep(6, 6, 6)), p);
   }
 
-  step bound_dist(d: i32) -> i32 {
+  step bound_dist(d: fix16) -> fix16 {
     ((d & 2047) + 0)
   }
 
   dynamics eval_csg @fast (locality: 0, rewind: landauer) {
     for k: Sample {
-      let d = csg_hall(pt[k]);
+      let d = csg_hall(vec3(pt[k], 0, 0));
       let b = bound_dist(d);
       shear sdf_acc[k] += b;
     }

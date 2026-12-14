@@ -17,14 +17,14 @@ world StdGeometry {
     eval(pillar @ rep(8, 8, 8) | sphere(4), p);
   }
 
-  step clamp_sdf(d: i32) -> i32 {
+  step clamp_sdf(d: fix16) -> fix16 {
     ((d & 4095) + 0)
   }
 
   dynamics march_probes @fast (locality: 0, rewind: landauer) {
     for i: Probe {
-      let d0 = unit_room(query_x[i]);
-      let d1 = column_grid(query_x[i]);
+      let d0 = unit_room(vec3(query_x[i], 0, 0));
+      let d1 = column_grid(vec3(query_x[i], 0, 0));
       let c = clamp_sdf(d0 ^ d1);
       shear dist_out[i] += c;
     }

@@ -46,6 +46,7 @@ import WrelaSpec.DeclGodel
 import WrelaSpec.DeclSimd
 import WrelaSpec.DeclVerify
 import WrelaSpec.DeclAD
+import WrelaLang
 
 namespace WrelaSpec
 
@@ -3133,6 +3134,104 @@ def lowerAdjointCmd (args : List String) : IO UInt32 := do
   | none =>
       usage "lower-adjoint --source F [--loss P] [--out W] [--wgsl-out G]"
 
+/-- Format a `WrelaCore.Diag` as JSON (`code`, `byteStart`, `byteEnd`, `message`). -/
+def diagJsonCli (d : WrelaCore.Diag) : String :=
+  "{\"code\":\"" ++ escapeJson d.code ++
+  "\",\"byteStart\":" ++ toString d.span.byteStart ++
+  ",\"byteEnd\":" ++ toString d.span.byteEnd ++
+  ",\"message\":\"" ++ escapeJson d.message ++ "\"}"
+
+/-- Format a resolved `WrelaLang.Topology` entry as JSON. -/
+def topoEntryJsonCli (entry : String × WrelaLang.Topology) : String :=
+  "{\"name\":\"" ++ escapeJson entry.1 ++
+  "\",\"card\":" ++ toString entry.2.space.card ++
+  ",\"wf\":" ++ (if entry.2.space.wf then "true" else "false") ++ "}"
+
+/-- Parse all repeatable `--dep KEY=PATH` pairs from CLI arguments. -/
+def collectDepFlags : List String → List (String × String)
+  | [] => []
+  | "--dep" :: spec :: rest =>
+      match spec.splitOn "=" with
+      | [k, v] => (k, v) :: collectDepFlags rest
+      | _ => collectDepFlags rest
+  | _ :: rest => collectDepFlags rest
+
+/-- Phase 34 spanned parser + bidirectional elaborator CLI command:
+    `wrela-oracle check-v2 --source F` -/
+def checkV2Cmd (args : List String) : IO UInt32 := do
+  match flagVal args "--source" with
+  | some srcPath =>
+      let bs ← IO.FS.readBinFile srcPath
+      match WrelaLang.declSpanParse bs with
+      | .error d =>
+          IO.println ("{\"ok\":false,\"stage\":\"parse\",\"diag\":" ++ diagJsonCli d ++ "}")
+          return 1
+      | .ok (prog, cov) =>
+          match WrelaLang.elabDeclProg prog with
+          | .error d =>
+              IO.println ("{\"ok\":false,\"stage\":\"elab\",\"diag\":" ++ diagJsonCli d ++ "}")
+              return 1
+          | .ok tp =>
+              let topoJsons := tp.env.topologies.map topoEntryJsonCli
+              IO.println ("{\"ok\":true,\"world\":\"" ++ escapeJson tp.name ++
+                "\",\"covMask\":" ++ toString cov.toNat ++
+                ",\"topologies\":[" ++ String.intercalate "," topoJsons ++ "]" ++
+                ",\"steps\":" ++ toString tp.steps.length ++
+                ",\"dynamics\":" ++ toString tp.dynamics.length ++
+                ",\"laws\":" ++ toString tp.laws.length ++
+                ",\"probes\":" ++ toString tp.probes.length ++
+                ",\"tests\":" ++ toString tp.tests.length ++ "}")
+              return 0
+  | none =>
+      usage "check-v2 --source F"
+
+/-- Phase 34 multi-file module monomorphization + bidirectional elaboration command:
+    `wrela-oracle check-module --source F [--dep PATH=FILE ...]` -/
+def checkModuleCmd (args : List String) : IO UInt32 := do
+  match flagVal args "--source" with
+  | some srcPath =>
+      let rootBs ← IO.FS.readBinFile srcPath
+      match WrelaLang.declSpanParseUnit srcPath rootBs with
+      | .error d =>
+          IO.println ("{\"ok\":false,\"stage\":\"parse\",\"diag\":" ++ diagJsonCli d ++ "}")
+          return 1
+      | .ok (rootUnit, cov) =>
+          let deps := collectDepFlags args
+          let mut units : List WrelaLang.SourceUnit := [rootUnit]
+          for (depKey, depPath) in deps do
+            let depBs ← IO.FS.readBinFile depPath
+            match WrelaLang.declSpanParseUnit depKey depBs with
+            | .error d =>
+                IO.println ("{\"ok\":false,\"stage\":\"parse\",\"dep\":\"" ++ escapeJson depKey ++
+                  "\",\"diag\":" ++ diagJsonCli d ++ "}")
+                return 1
+            | .ok (depUnit, _) =>
+                units := units ++ [depUnit]
+          let graph : WrelaLang.ModuleGraph := { entryPath := srcPath, units := units }
+          match WrelaLang.monomorphizeWorld graph with
+          | .error d =>
+              IO.println ("{\"ok\":false,\"stage\":\"module\",\"diag\":" ++ diagJsonCli d ++ "}")
+              return 1
+          | .ok closedProg =>
+              match WrelaLang.elabDeclProg closedProg with
+              | .error d =>
+                  IO.println ("{\"ok\":false,\"stage\":\"elab\",\"diag\":" ++ diagJsonCli d ++ "}")
+                  return 1
+              | .ok tp =>
+                  let topoJsons := tp.env.topologies.map topoEntryJsonCli
+                  IO.println ("{\"ok\":true,\"world\":\"" ++ escapeJson tp.name ++
+                    "\",\"covMask\":" ++ toString cov.toNat ++
+                    ",\"items\":" ++ toString closedProg.items.length ++
+                    ",\"topologies\":[" ++ String.intercalate "," topoJsons ++ "]" ++
+                    ",\"steps\":" ++ toString tp.steps.length ++
+                    ",\"dynamics\":" ++ toString tp.dynamics.length ++
+                    ",\"laws\":" ++ toString tp.laws.length ++
+                    ",\"probes\":" ++ toString tp.probes.length ++
+                    ",\"tests\":" ++ toString tp.tests.length ++ "}")
+                  return 0
+  | none =>
+      usage "check-module --source F [--dep KEY=FILE ...]"
+
 def cliMain (args : List String) : IO UInt32 :=
   match args with
   | "gen" :: rest => genCmd rest
@@ -3141,6 +3240,8 @@ def cliMain (args : List String) : IO UInt32 :=
   | "parse-decl" :: rest => parseDeclCmd rest
   | "decl-gen-cov" :: rest => declGenCovCmd rest
   | "check-decl" :: rest => checkDeclCmd rest
+  | "check-v2" :: rest => checkV2Cmd rest
+  | "check-module" :: rest => checkModuleCmd rest
   | "lower-decl" :: rest => lowerDeclCmd rest
   | "lower-bundle" :: rest => lowerBundleCmd rest
   | "decl-godel-check" :: rest => declGodelCheckCmd rest

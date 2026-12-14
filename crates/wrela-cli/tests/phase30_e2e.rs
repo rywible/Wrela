@@ -150,12 +150,18 @@ fn phase30_rich_abi_simworld_bench_v2_and_250_random_worlds() {
     let heat_col = sim_cols.iter().find(|c| c["name"] == "field.heat").unwrap();
     assert_eq!(heat_col["card"], 64);
     assert_eq!(heat_col["seg"], "state");
-    let pos_col = sim_cols.iter().find(|c| c["name"] == "entity.body.pos").unwrap();
+    let pos_col = sim_cols.iter().find(|c| c["name"] == "entity.body.pos.x").unwrap();
     assert_eq!(pos_col["card"], 8);
     assert_eq!(pos_col["seg"], "state");
-    let tin_col = sim_cols.iter().find(|c| c["name"] == "channel.threshold_in.ring").unwrap();
+    let tin_col = sim_cols
+        .iter()
+        .find(|c| c["name"] == "channel.threshold_in.ring.__tag")
+        .unwrap();
     assert_eq!(tin_col["seg"], "input", "@input channel must live in Segment.input");
-    let tout_col = sim_cols.iter().find(|c| c["name"] == "channel.telemetry.ring").unwrap();
+    let tout_col = sim_cols
+        .iter()
+        .find(|c| c["name"] == "channel.telemetry.ring.__tag")
+        .unwrap();
     assert_eq!(tout_col["seg"], "output", "@output channel must live in Segment.output");
 
     // 2. Verify all cartridges/bench_v2/*.Wrela worlds.
