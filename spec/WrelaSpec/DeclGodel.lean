@@ -1049,8 +1049,8 @@ def phase26BaseWorld : DeclProg :=
       , .lawDecl
           { name := "heat_const", clk := none
             expr := .binop .eq
-              (.foldE "c" "Cell" "s" (.lit 0)
-                (.binop .add (.var "s") (.call "law_helper" [.indexGet "heat" (.var "c")])))
+              (.foldE "c" "Cell" "sum" (.lit 0)
+                (.binop .add (.var "sum") (.call "law_helper" [.indexGet "heat" (.var "c")])))
               (.lit 10) }
       , .tuneDecl
           { name := "sched0"

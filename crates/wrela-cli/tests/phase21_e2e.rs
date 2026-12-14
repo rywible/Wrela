@@ -211,6 +211,8 @@ fn phase21_part_b_seed_bundle_under_2mb_and_runnable_worker_onmessage() {
         schema: "wrela_seed_bundle_v1".to_string(),
         entry_fn: "phase21_bundle_ivc_step".to_string(),
         default_seed_hex: "0123456789abcdef".to_string(),
+        state_bytes: None,
+        input_bytes: None,
         runtime_and_sdf: RuntimeSdfSection {
             runtime_wasm_bytes: built_wasm.wasm_bytes.clone(),
             runtime_wgsl_source: built_wgsl.wgsl_source.clone(),
@@ -425,6 +427,8 @@ fn phase21_part_c_live_1000_tick_ivc_proof_of_lineage_and_reprove_rejection() {
         schema: "wrela_seed_bundle_v1".to_string(),
         entry_fn: "phase21_bundle_ivc_step".to_string(),
         default_seed_hex: "0123456789abcdef".to_string(),
+        state_bytes: None,
+        input_bytes: None,
         runtime_and_sdf: RuntimeSdfSection {
             runtime_wasm_bytes: built.wasm_bytes.clone(),
             runtime_wgsl_source: "// parity".to_string(),

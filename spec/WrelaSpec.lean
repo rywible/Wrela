@@ -50,5 +50,6 @@ import WrelaSpec.DeclCheck
 import WrelaSpec.DeclLower
 import WrelaSpec.DeclPipeline
 import WrelaSpec.DeclGodel
+import WrelaSpec.DeclAudit
 import WrelaSpec.AntiVacuity
 import WrelaSpec.Cli

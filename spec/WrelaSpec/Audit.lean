@@ -382,3 +382,8 @@ import WrelaSpec
 #print axioms WrelaSpec.declGodelMutations_preserve_laws
 #print axioms WrelaSpec.declGodelSwitch_sound
 #print axioms WrelaSpec.phase26_anti_vacuity_witnesses
+
+-- Phase 27: Grand End-to-End Declarative Closure (`DeclAudit`)
+#print axioms WrelaSpec.decl_full_pipeline_closure
+#print axioms WrelaSpec.decl_godel_closure_sound
+#print axioms WrelaSpec.phase27_showcase_anti_vacuity

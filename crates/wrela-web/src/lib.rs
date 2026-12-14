@@ -197,6 +197,10 @@ pub struct SeedBundle {
     pub schema: String,
     pub entry_fn: String,
     pub default_seed_hex: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_bytes: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_bytes: Option<usize>,
     pub runtime_and_sdf: RuntimeSdfSection,
     pub genome_and_motifs: GenomeMotifsSection,
     pub primer_scrolls: PrimerScrollsSection,
@@ -334,8 +338,16 @@ pub struct DeclBundleManifest {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct LowerBundleLayoutJson {
+    state_bytes: usize,
+    input_bytes: usize,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct LowerBundleOracleReply {
     ok: bool,
+    layout: Option<LowerBundleLayoutJson>,
     manifest: Option<DeclBundleManifest>,
     wgsl_zero_float_audit: Option<bool>,
 }
@@ -416,12 +428,18 @@ pub fn build_declarative_seed_bundle(
     };
     let _ = std::fs::remove_file(&tmp_wasm);
     let _ = std::fs::remove_file(&tmp_wgsl);
-    first?;
+    let first_reply = first?;
+    let (layout_state_bytes, layout_input_bytes) = match first_reply.layout {
+        Some(l) => (Some(l.state_bytes), Some(l.input_bytes)),
+        None => (None, None),
+    };
 
     let bundle = SeedBundle {
         schema: "wrela_seed_bundle_v1".to_string(),
         entry_fn: "step_world".to_string(),
         default_seed_hex: default_seed_hex.to_string(),
+        state_bytes: layout_state_bytes,
+        input_bytes: layout_input_bytes,
         runtime_and_sdf: RuntimeSdfSection {
             runtime_wasm_bytes: wasm_bytes?,
             runtime_wgsl_source: wgsl_text?,
@@ -548,6 +566,8 @@ mod tests {
             schema: "wrela_seed_bundle_v1".to_string(),
             entry_fn: "step".to_string(),
             default_seed_hex: "0123456789abcdef".to_string(),
+            state_bytes: None,
+            input_bytes: None,
             runtime_and_sdf: RuntimeSdfSection {
                 runtime_wasm_bytes: vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00],
                 runtime_wgsl_source: "@compute @workgroup_size(1) fn main() {}".to_string(),

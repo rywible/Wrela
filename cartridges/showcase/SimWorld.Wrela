@@ -1,0 +1,134 @@
+// Wrela 2.0 Showcase Cartridge: SimWorld.Wrela (Phase 27)
+// Pure integer deterministic simulation world with 3D CSG SDF geometry, 8D sparse
+// cortex + bounded plasticity, 4-rate synchronous clocks, Landauer-reversible
+// energy-conserving dynamics, Layer-A floor guard, sheaf H1 law, < 2 MB browser
+// SeedBundle, and HyperNova IVC execution receipts.
+world SimWorld {
+  type Msg = enum { Talk(u32), DropBook(u32), Pause(u8) };
+
+  index Cell  = morton3d(4);
+  index Edge  = neighbors(Cell, radius: 1);
+  pool  Agent = active(max: 8);
+  pool  Book  = active(max: 16);
+
+  clock fast  = @1x;
+  clock med   = @4x;
+  clock slow  = @16x;
+  clock deep  = @64x;
+
+  field heat[Cell]  : i32 = 100;
+  field trace[Cell] : i32 = 0;
+
+  channel threshold_in[cap: 8] : i32 @input;
+  channel telemetry[cap: 8]    : i32 @output;
+
+  entity body[Agent] {
+    pos    : i32;
+    vel    : i32;
+    energy : i32;
+    belief : i32;
+  }
+
+  shape room(p: vec3<fix16>) -> fix16 {
+    let hall  = box(16, 8, 16);
+    let altar = sphere(1) @ move(0, 2, 0);
+    let desk  = box(2, 2, 2) @ move(4, 1, 0);
+    eval(hall \ (altar | desk), p);
+  }
+
+  cortex mind[active: 64 .. 4096] {
+    hot_state : 64B;
+    weights   : block_sparse_e8(375) @med;
+    dendrites : ternary_and_popcnt @fast;
+    transform : fastfood_wht8;
+    memory    : wide_hv(4096) @slow;
+    cold_bank : flash_slab(64KB, lru: 128KB, delay: 16) @deep;
+    plasticity {
+      hebbian(rate: 1) @fast;
+      homeostasis(target_bps: 300) @med;
+      neurogenesis(on: surprise > 512) @slow;
+      bundle_hv(memory) @slow;
+      consolidate(cold_bank) @deep;
+    }
+  }
+
+  // Mutable policy step (optimizable by wrela-tune & live declarative GodelSwitch)
+  step policy_accel(d: i32) -> i32 {
+    let clamped = ((d & 255) + 0) ^ 0;
+    if clamped < 128 { clamped + 1 } else { 128 }
+  }
+
+  // Layer-A constitutional guard invoked before every @output push
+  step floor_guard(v: i32) -> i32 {
+    v & 1023
+  }
+
+  // Transitive law helper (protected from live GodelSwitch mutation)
+  step energy_norm(x: i32) -> i32 {
+    x
+  }
+
+  // Bounded deterministic DeskVm micro-interpreter (statically capped at 8 steps)
+  step run_desk_vm(init_acc: i32, prog: i32) -> i32 {
+    repeat(max: 8, acc = init_acc) {
+      match (prog & 3) {
+        0 => acc + 1;
+        1 => acc ^ 90;
+        _ => acc;
+      }
+    }
+  }
+
+  dynamics physics @fast (locality: 1, rewind: landauer) {
+    let g = floor_guard(1);
+    push telemetry(g);
+    for a: Agent {
+      let d = room(body[a].pos);
+      let dv = policy_accel(d);
+      let vm = run_desk_vm(dv, a);
+      shear body[a].vel += vm;
+      shear body[a].pos += body[a].vel;
+    }
+    for (u, v): Edge {
+      let q = (prev heat[u] - prev heat[v]) >> 4;
+      flux heat[u -> v] = q;
+    }
+  }
+
+  dynamics observe_slow @slow (locality: 0, rewind: landauer) {
+    for c: Cell {
+      shear trace[c] ^= hold(heat[c]);
+    }
+  }
+
+  law energy_closed {
+    reduce(+, 0, for c: Cell => energy_norm(heat[c])) == 6400;
+  }
+
+  law colony_truth @slow {
+    sheaf_h1(body[*].belief, Edge) == 0;
+  }
+
+  probe total_pos {
+    reduce(+, 0, for a: Agent => body[a].pos);
+  }
+
+  tune apple_m4 {
+    room    : tropical_farkas + sos_bounds + morton_cone(8);
+    mind    : weyl_fold + swizzle_lut + tans_stream;
+    physics : light_cone(1) + wgsl_workgroup(256);
+  }
+
+  bundle browser_bundle {
+    budget        : 2 MB;
+    grow          : 15s @deep;
+    primer        : "primers/core_5k.bin";
+    lineage_proof : ivc_hypernova(every: 256);
+    seed_url      : hex16;
+  }
+
+  test core_dst(seeds: 100000, ticks: 1000) {
+    assert energy_closed;
+    assert colony_truth;
+  }
+}
