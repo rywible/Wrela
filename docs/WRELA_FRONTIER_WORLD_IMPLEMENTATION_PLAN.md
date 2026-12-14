@@ -229,6 +229,10 @@ Gate all thermal and chemical passes on a **1-bit active-tile mask** (`T_K != T_
    - Derive fundamental pitch `f0_q8` and sustain `modalQ8` from `(hardnessQ8, density, span, cavity)` via an integer square-root LUT.
    - On `[11] contact/strike` or `[20] vocal_chord_8d` cavity excitation, convert an exact integer fraction of kinetic `mJ` into an `8D AcousticWave` (`0 mJ` drift).
    - Shaping, hollowing, or quenching wood, clay, stone, and steel organically shifts pitch and sustain with zero music macros or music rewards.
+7. **Precision Tool-Bootstrapping Laws (Joints, Sub-Millimeter Workpieces, and Conserved Relays):**
+   - **Geometric Contact Joints (`Pga16`):** Pin-in-hole forms a 1-DOF revolute axle, bar-in-groove forms a 1-DOF linear slide/vise, and hot hammer-welding (`T_K > 1300 K`) or kiln-fired clay fuses parts into one compound rigid body.
+   - **Local `0.25 mm` Workpiece Precision:** Keep terrain on coarse `morton3d` voxels while `pool Item` workpieces hold local `fix16` tolerances (`toleranceQ8`). Clamping parts into physical vises, jigs, or waterwheel lathes refines fit and cuts joint friction.
+   - **Conserved Electrical and Magnetic Relay Coupling (`parEdgeFlux`):** An iron/carbon + mineral-water galvanic cell converts chemical enthalpy into integer voltage `V_mV`. Charge flows along conductive metals with exact Joule heating (`I²R -> H_mJ`, `0 mJ` drift), and current near iron pulls adjacent hinged iron switches (zero hardcoded logic blocks).
 
 ### 3.6 Physical Knowledge Artifacts, 3D Gutenberg Library, Artifact Museum, 2D Gallery, and 3D Games (`std/knowledge.Wrela`, `library_3d.Wrela`, `museum_3d.Wrela`, `gallery_2d.Wrela`, `games_3d.Wrela`)
 
@@ -241,6 +245,7 @@ Gate all thermal and chemical passes on a **1-bit active-tile mask** (`T_K != T_
 - **3D Human Artifact Museum (`std/museum_3d.Wrela`):** Stock a museum wing with `CC0` Smithsonian 3D and Poly Haven human artifacts (tools, fossils, vessels, musical instruments, scientific devices). Bind each artifact to a compact integer `shape` SDF, real `MatterFiber` density/acoustics, an `OpticalTT` slot, and a physical `WaveScroll` plaque for ostensive English grounding.
 - **2D Picture, Abstract Art, and Drawable `WaveCanvas` Gallery (`std/gallery_2d.Wrela`):** Mount flat `~2–4 KB` sparse 2D `WHT` slabs (`E_comp == 0`) inside `cold_bank`. Include `CC0` photographs matched to 3D Museum artifacts, distant-world photographs (polar bears, oceans, galaxies), abstract or impossible-geometry artworks (`H¹ != 0`), and blank drawable slates. Let multi-modal `sensorium[a]` (flat depth + flat contact vs. rich 2D optics) ground `Witnessed` vs. `DepictedIn` vs. `Imagined` Theory of Mind naturally.
 - **Physical 3D Tabletop Games (`std/games_3d.Wrela`):** Place conserved 3D Chess, Go, Scrabble, Mancala, Dice, and single-sided `WaveCanvas` Playing Cards on courtyard tables beside `WaveScroll` rulebooks. Forbid hardcoded move-legality engines. Tile and card privacy emerge purely from 3D `BlanketScope` LOS occlusion. Fair play and Scrabble word challenges rely on voluntary norms, Layer C eyewitness checks, and dictionary `VoluntaryShelfLookup`.
+- **Physical Math/Science Lab and Mechanical Proof-Checker Desk:** Equip the study wing with conserved lab instruments (abacus, balance scale, ruler, compass, pendulum, thermoscope, prism, monochord, inclined planes). Stock classical math and engineering treatises (Euclid, Agricola, Vitruvius). Place an `mJ`-powered mechanical proof-checker desk in the Library Wing that checks written `WaveScroll` proofs and chimes `VALID` or thuds `MISMATCH`.
 
 ### 3.7 Procedural Steps for Phase 40
 
@@ -318,6 +323,7 @@ To cross v1's L5 engineering discovery cliff without domain macros, pair wide pa
    - Expand backward until `P` matches the agent's current `hv4k` state within Hamming threshold `H_MATCH` or `MAX_DEPTH` ends.
    - Push the reversed subgoal sequence `[S_1, S_2, ..., G]` onto `WorkingMemorySubgoalStack` (`cap = 8`).
 5. **Anti-Obsession Guard:** Assign each pushed subgoal a strict `TTL = 128` ticks. Award a small bounded internal curiosity credit strictly when the agent's own sensory encoder matches `S_k` (`hamming(sdr_now, S_k) <= H_MATCH`). Pop expired subgoals cleanly to prevent deadlock loops.
+6. **`Sheaf H¹` Optimal Experimental Design and Blueprint Engineering:** When `HTable` holds competing `Causes` hypotheses or conflicting `H¹ != 0` Disputed Scrolls, score `N_dream` experiments by maximal hypothesis divergence. Run active physical tests to falsify wrong claims. Abstract working assemblies (kilns, vises, arches, waterwheels, relays) onto blueprint `WaveCanvas`es via `CombinatorLibrary`, and debug failed prototypes from sensed thermal or stress defects.
 
 #### 4.4.4 Breakthrough Loop B: Scalable `parScan` Ternary/E8 `PredLangStack` with Circadian Sleep `ParAD` BPTT (`cartridges/std/pred_lang.Wrela`)
 
