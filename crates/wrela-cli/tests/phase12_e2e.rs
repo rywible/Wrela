@@ -50,7 +50,7 @@ fn phase12_strict_prod_schedules_bit_exact_and_speedup_with_distinct_targets() {
     let kernel = "phase12_superopt_step";
     let inputs = diverse_inputs();
 
-    let dev = compile_via_oracle(&client, &path, &BuildOptions::default())
+    let dev = compile_via_oracle(&client, &path, &BuildOptions::internal_core_ir())
         .expect("Dev compile must succeed");
     let host = WrelaHost::new_default().unwrap();
     let dev_mod = host.compile(&dev.wasm_bytes).unwrap();
@@ -85,7 +85,7 @@ fn phase12_strict_prod_schedules_bit_exact_and_speedup_with_distinct_targets() {
                 strict_prod: true,
                 target: Some(target.to_string()),
                 kernel: Some(kernel.to_string()),
-                ..BuildOptions::default()
+                ..BuildOptions::internal_core_ir()
             },
         )
         .unwrap_or_else(|e| panic!("strict-prod compile failed for {target}: {e}"));
@@ -153,7 +153,7 @@ fn phase12_end_to_end_symplectic_stencil_ramanujan_and_stoke_mcmc_certification(
             strict_prod: true,
             target: Some("apple-m4".to_string()),
             kernel: Some(kernel.to_string()),
-            ..BuildOptions::default()
+            ..BuildOptions::internal_core_ir()
         },
     )
     .expect("strict-prod compile must succeed");
@@ -230,7 +230,7 @@ fn phase12_end_to_end_symplectic_stencil_ramanujan_and_stoke_mcmc_certification(
     // 2. Live STOKE-style Stochastic MCMC Superoptimization -> Lean Proof Certification -> Wasmtime!
     let catalog = client.export_rules().expect("export-rules must succeed");
     let rvsdg = client
-        .export_rvsdg(&path)
+        .export_rvsdg_with_mode(&path, true)
         .expect("export-rvsdg must succeed");
     let stoke_cands = stoke_mcmc_superoptimize(
         &rvsdg,
@@ -247,7 +247,7 @@ fn phase12_end_to_end_symplectic_stencil_ramanujan_and_stoke_mcmc_certification(
         !stoke_cands.is_empty(),
         "STOKE MCMC superoptimizer must propose certified candidates"
     );
-    let dev = compile_via_oracle(&client, &path, &BuildOptions::default()).unwrap();
+    let dev = compile_via_oracle(&client, &path, &BuildOptions::internal_core_ir()).unwrap();
     let dev_mod = host.compile(&dev.wasm_bytes).unwrap();
     let mut dev_inst = dev_mod.instantiate().unwrap();
     dev_inst.load_buffers(&[0u8; STATE_SIZE], &inp).unwrap();
@@ -258,11 +258,12 @@ fn phase12_end_to_end_symplectic_stencil_ramanujan_and_stoke_mcmc_certification(
     let mut worker = client.spawn_worker().expect("oracle worker must spawn");
     let src_bytes = std::fs::read(&path).unwrap();
     let stoke_cert = worker
-        .compile_prod(
+        .compile_prod_with_mode(
             &src_bytes,
             Some(&best_stoke.trace),
             true,
             &[kernel.to_string()],
+            true,
         )
         .unwrap_or_else(|e| panic!("Lean rejected STOKE MCMC trace '{}': {e}", best_stoke.trace));
     assert_eq!(stoke_cert.mode, "optimized");
@@ -294,7 +295,7 @@ fn phase12_dst_symplectic_reversible_rewind_and_anti_vacuity_sabotage() {
             strict_prod: true,
             target: Some("apple-m4".to_string()),
             kernel: Some("phase12_superopt_step".to_string()),
-            ..BuildOptions::default()
+            ..BuildOptions::internal_core_ir()
         },
     )
     .expect("strict-prod compile must succeed");
@@ -367,7 +368,7 @@ fn phase12_dst_symplectic_reversible_rewind_and_anti_vacuity_sabotage() {
         std::process::id()
     ));
     std::fs::write(&tmp, &sabotaged).unwrap();
-    let sab_built = compile_via_oracle(&client, &tmp, &BuildOptions::default())
+    let sab_built = compile_via_oracle(&client, &tmp, &BuildOptions::internal_core_ir())
         .expect("sabotaged kernel compiles in dev");
     let _ = std::fs::remove_file(&tmp);
     let sab_res = run_test_spray(

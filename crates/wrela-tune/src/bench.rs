@@ -1,13 +1,18 @@
 //! In-process `wrela-host` (Wasmtime) benchmarker, bit-exact differential
 //! verifier, deterministic winner selector, and explicit Lean 4 schedule emitter.
 
+use crate::decl_dispatch::{dispatch_from_lower_tags, DeclDispatchReport};
 use crate::egraph::{extract_top_k_candidates_for_target, CandidateKernel, SaturationStats};
 use crate::oracle::{hex_decode, hex_encode, OracleClient, OracleError};
 use crate::rvsdg::RvsdgProgJson;
+use crate::superopt::{stoke_mcmc_superoptimize, StokeConfig};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::fmt;
 use std::path::Path;
-use wrela_host::{HostConfig, HostError, ReturnVal, WrelaHost, INPUT_SIZE, STATE_SIZE};
+use wrela_host::{
+    HostConfig, HostError, MemoryLayout, ReturnVal, WrelaHost, INPUT_SIZE, STATE_SIZE,
+};
 
 #[derive(Debug)]
 pub enum TuneError {
@@ -299,6 +304,20 @@ pub struct TuneConfig {
     pub bench_repeats: usize,
     pub fuel_limit: u64,
     pub strict_prod: bool,
+    /// Opt-in flag for Phase 1–21 imperative CoreAST regressions (`--internal-core-ir`).
+    /// Defaults to `false` (declarative `.Wrela 2.0` surface only).
+    pub internal_core_ir: bool,
+}
+
+impl TuneConfig {
+    /// Explicit `--internal-core-ir` opt-in for compiler self-tests and Phase 1–21
+    /// imperative CoreAST regression suites.
+    pub fn internal_core_ir() -> Self {
+        Self {
+            internal_core_ir: true,
+            ..Self::default()
+        }
+    }
 }
 
 impl Default for TuneConfig {
@@ -311,6 +330,7 @@ impl Default for TuneConfig {
             bench_repeats: 7,
             fuel_limit: 50_000_000,
             strict_prod: false,
+            internal_core_ir: false,
         }
     }
 }
@@ -334,6 +354,8 @@ pub struct TuneReport {
     pub bit_exact_verified: bool,
     pub lean_schedule_code: String,
     pub lean_schedule_module: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decl_dispatch: Option<DeclDispatchReport>,
     #[serde(skip)]
     pub winner_wasm: Vec<u8>,
     #[serde(skip)]
@@ -361,8 +383,16 @@ fn pick_entry_fn(prog: &RvsdgProgJson, explicit: Option<&str>) -> Result<(String
     Err(TuneError::NoExportedFunction)
 }
 
+fn fit_buffer(src: &[u8], target_len: usize) -> Vec<u8> {
+    let mut out = vec![0u8; target_len];
+    let n = src.len().min(target_len);
+    out[..n].copy_from_slice(&src[..n]);
+    out
+}
+
 fn benchmark_wasm(
     host: &WrelaHost,
+    layout: MemoryLayout,
     wasm_bytes: &[u8],
     export_fn: &str,
     samples: &[DecodedSample],
@@ -373,7 +403,7 @@ fn benchmark_wasm(
     candidate_id: usize,
 ) -> Result<(BenchMetrics, Vec<SampleOracle>, u32), TuneError> {
     let module = host.compile(wasm_bytes)?;
-    let mut inst = module.instantiate()?;
+    let mut inst = module.instantiate_with_layout(layout)?;
 
     // Pass 1: warmup + exact fuel + bit-exact oracle check
     let mut total_fuel = 0u64;
@@ -382,7 +412,9 @@ fn benchmark_wasm(
     let mut oracles = Vec::with_capacity(samples.len());
 
     for (idx, sample) in samples.iter().enumerate() {
-        inst.load_buffers(&sample.state, &sample.input)?;
+        let st_buf = fit_buffer(&sample.state, layout.state_bytes);
+        let in_buf = fit_buffer(&sample.input, layout.input_bytes);
+        inst.load_buffers(&st_buf, &in_buf)?;
         let mut last_res = None;
         for _ in 0..sample.ticks {
             let res = inst.call_zero_args(export_fn, fuel_limit)?;
@@ -445,7 +477,9 @@ fn benchmark_wasm(
         let mut d_ns = 0u64;
         let mut s_ns = 0u64;
         for sample in samples {
-            inst.load_buffers(&sample.state, &sample.input)?;
+            let st_buf = fit_buffer(&sample.state, layout.state_bytes);
+            let in_buf = fit_buffer(&sample.input, layout.input_bytes);
+            inst.load_buffers(&st_buf, &in_buf)?;
             let iters = sample.ticks.saturating_mul(inner_mult);
             let (elapsed, _) = inst.bench_zero_args(export_fn, fuel_limit, iters)?;
             match sample.regime {
@@ -558,7 +592,17 @@ pub fn tune_source(
 ) -> Result<TuneReport, TuneError> {
     let source_bytes = std::fs::read(source_path).map_err(|e| TuneError::Io(e.to_string()))?;
     let catalog = oracle.export_rules()?;
-    let rvsdg = oracle.export_rvsdg(source_path)?;
+    let rvsdg = oracle.export_rvsdg_with_mode(source_path, cfg.internal_core_ir)?;
+
+    let decl_dispatch = rvsdg
+        .decl_meta
+        .as_ref()
+        .map(|meta| dispatch_from_lower_tags(&meta.tags, &meta.tunes));
+    let layout = rvsdg
+        .decl_meta
+        .as_ref()
+        .map(|meta| meta.layout.to_host_layout())
+        .unwrap_or_else(MemoryLayout::default_micro);
 
     let preferred_fn = cfg
         .entry_fn
@@ -567,8 +611,32 @@ pub fn tune_source(
     let (kernel_name, export_fn) = pick_entry_fn(&rvsdg, preferred_fn)?;
     let samples = trace_file.decode()?;
 
-    let (candidates, sat_stats): (Vec<CandidateKernel>, SaturationStats) =
+    let (mut candidates, sat_stats): (Vec<CandidateKernel>, SaturationStats) =
         extract_top_k_candidates_for_target(&rvsdg, &catalog, cfg.target, cfg.top_k);
+
+    // Phase 25: When tuning declarative `.Wrela 2.0` worlds with `dynamics` blocks,
+    // automatically run STOKE MCMC superoptimization using the dispatched budget
+    // and merge unique certified candidate traces into the search pool.
+    if let Some(ref disp) = decl_dispatch {
+        if disp.stoke_budget_total > 0 {
+            let stoke_cfg = StokeConfig {
+                target: cfg.target,
+                iterations: disp.stoke_budget_total.clamp(16, 128),
+                max_candidates: 8,
+                ..StokeConfig::default()
+            };
+            let stoke_cands = stoke_mcmc_superoptimize(&rvsdg, &catalog, &stoke_cfg);
+            let mut seen: HashSet<String> = candidates.iter().map(|c| c.trace.clone()).collect();
+            let mut next_id = candidates.len();
+            for mut sc in stoke_cands {
+                if !sc.trace.is_empty() && seen.insert(sc.trace.clone()) {
+                    sc.id = next_id;
+                    next_id += 1;
+                    candidates.push(sc);
+                }
+            }
+        }
+    }
 
     let host = WrelaHost::new(HostConfig {
         max_instances: 8,
@@ -577,9 +645,11 @@ pub fn tune_source(
     let mut worker = oracle.spawn_worker()?;
 
     // 1. Compile and benchmark `compileDev` baseline.
-    let dev_out = worker.compile_dev(&source_bytes)?;
+    let dev_out = worker.compile_dev_with_mode(&source_bytes, cfg.internal_core_ir)?;
+    let layout = dev_out.layout.unwrap_or(layout);
     let (dev_metrics, dev_oracles, inner_mult) = benchmark_wasm(
         &host,
+        layout,
         &dev_out.wasm_bytes,
         &export_fn,
         &samples,
@@ -593,7 +663,7 @@ pub fn tune_source(
     // 2. Certify and benchmark every Top-K candidate in-process in `wrela-host`.
     let hot_kernels: Vec<String> = if !cfg.hot_kernels.is_empty() {
         cfg.hot_kernels.clone()
-    } else if cfg.strict_prod {
+    } else if cfg.strict_prod && cfg.internal_core_ir {
         vec![kernel_name.clone()]
     } else {
         Vec::new()
@@ -604,11 +674,12 @@ pub fn tune_source(
     let mut rejected_by_bench = 0usize;
 
     for cand in &candidates {
-        let cert = match worker.compile_prod(
+        let cert = match worker.compile_prod_with_mode(
             &source_bytes,
             Some(&cand.trace),
             true, // Every candidate MUST be strictly certified as `.optimized`!
             &hot_kernels,
+            cfg.internal_core_ir,
         ) {
             Ok(c) if c.mode == "optimized" => c,
             _ => {
@@ -619,6 +690,7 @@ pub fn tune_source(
 
         let metrics = match benchmark_wasm(
             &host,
+            layout,
             &cert.wasm_bytes,
             &export_fn,
             &samples,
@@ -714,6 +786,7 @@ pub fn tune_source(
             bit_exact_verified: true,
             lean_schedule_code: lean_code,
             lean_schedule_module: lean_mod,
+            decl_dispatch,
             winner_wasm: dev_out.wasm_bytes.clone(),
             dev_wasm: dev_out.wasm_bytes,
         });
@@ -739,12 +812,13 @@ pub fn tune_source(
     let (winner, winner_wasm) = evaluated.remove(0);
 
     // 4. Final Lean certification re-check of the winning trace (guarantees the
-    //    emitted binary is freshly certified by `CompileProd.lean`).
-    let final_cert = worker.compile_prod(
+    //    emitted binary is freshly certified by `CompileProd.lean` / `DeclPipeline.lean`).
+    let final_cert = worker.compile_prod_with_mode(
         &source_bytes,
         Some(&winner.trace),
         true,
         &hot_kernels,
+        cfg.internal_core_ir,
     )?;
     debug_assert_eq!(final_cert.wasm_bytes, winner_wasm);
 
@@ -782,6 +856,7 @@ pub fn tune_source(
         bit_exact_verified: true,
         lean_schedule_code,
         lean_schedule_module,
+        decl_dispatch,
         winner_wasm: final_cert.wasm_bytes,
         dev_wasm: dev_out.wasm_bytes,
     })

@@ -41,6 +41,7 @@ import WrelaSpec.CompileWgsl
 import WrelaSpec.DeclRender
 import WrelaSpec.DeclCheck
 import WrelaSpec.DeclLower
+import WrelaSpec.DeclPipeline
 
 namespace WrelaSpec
 
@@ -1207,11 +1208,51 @@ def verifyCmd (args : List String) : IO UInt32 := do
 def hasFlag (args : List String) (flag : String) : Bool :=
   args.any (fun a => a == flag)
 
+def layoutJson (L : MemoryLayout) : String :=
+  "{\"stateBytes\":" ++ toString L.stateBytes ++
+  ",\"inputBytes\":" ++ toString L.inputBytes ++
+  ",\"tableBytes\":" ++ toString L.tableBytes ++
+  ",\"outputBytes\":" ++ toString L.outputBytes ++
+  ",\"evalBytes\":" ++ toString L.evalBytes ++
+  ",\"scratchBytes\":" ++ toString L.scratchBytes ++ "}"
+
+def tunePassJson (p : TunePass) : String :=
+  match p.arg with
+  | none => "{\"name\":\"" ++ escapeJson p.name ++ "\"}"
+  | some n => "{\"name\":\"" ++ escapeJson p.name ++ "\",\"arg\":" ++ toString n ++ "}"
+
+def tuneEntryJson (e : TuneEntry) : String :=
+  "{\"target\":\"" ++ escapeJson e.target ++
+  "\",\"passes\":[" ++ String.intercalate "," (e.passes.map tunePassJson) ++ "]}"
+
+def tuneDeclsJson (ts : List TuneDecl) : String :=
+  "[" ++ String.intercalate "," (ts.map fun td =>
+    "{\"name\":\"" ++ escapeJson td.name ++
+    "\",\"entries\":[" ++ String.intercalate "," (td.entries.map tuneEntryJson) ++ "]}") ++ "]"
+
+/-- Render a list of strings as a JSON string array. -/
+def jsonStrArray (xs : List String) : String :=
+  "[" ++ String.intercalate "," (xs.map (fun s => "\"" ++ escapeJson s ++ "\"")) ++ "]"
+
+/-- Render `LowerTags` metadata as JSON for Phase 25 automatic `wrela-tune` dispatch. -/
+def lowerTagsJson (t : LowerTags) : String :=
+  "{\"worldName\":\"" ++ escapeJson t.worldName ++
+  "\",\"shapes\":" ++ jsonStrArray t.shapes ++
+  ",\"cortices\":" ++ jsonStrArray t.cortices ++
+  ",\"dynamics\":" ++ jsonStrArray t.dynamics ++
+  ",\"laws\":" ++ jsonStrArray t.laws ++
+  ",\"probes\":" ++ jsonStrArray t.probes ++
+  ",\"steps\":" ++ jsonStrArray t.steps ++
+  ",\"localityRadius\":" ++ toString t.localityRadius ++
+  ",\"landauerRewind\":" ++ boolStr t.landauerRewind ++
+  ",\"parallelCommutative\":" ++ boolStr t.parallelCommutative ++ "}"
+
 def compileCmd (args : List String) : IO UInt32 := do
   match flagVal args "--source" with
-  | none => usage "compile --source F [--out W] [--trace T | --trace-file TF | --target T --kernel K] [--strict-prod] [--hot-kernel K1,K2]"
+  | none => usage "compile --source F [--out W] [--wgsl-out G] [--trace T | --trace-file TF | --target wasm|wgsl|both|CPU [--kernel K]] [--entry E] [--strict-prod] [--hot-kernel K1,K2] [--internal-core-ir]"
   | some sp => do
       let strictProd := hasFlag args "--strict-prod"
+      let internalCoreIr := hasFlag args "--internal-core-ir"
       let hotKernels : List String :=
         match flagVal args "--hot-kernel" with
         | none => []
@@ -1222,8 +1263,94 @@ def compileCmd (args : List String) : IO UInt32 := do
           IO.println "{\"ok\":false,\"stage\":\"io\"}"
           IO.Process.exit 1
       | some source => do
-          -- Reject conflicting CLI flag combinations (`--target` with `--trace`/`--trace-file`,
-          -- or `--kernel` without `--target`).
+          let targetFlag := flagVal args "--target"
+          let isBackendTarget := match targetFlag with
+            | none | some "wasm" | some "wgsl" | some "both" => true
+            | _ => false
+          if !internalCoreIr then do
+            -- Phase 25 default: strictly declarative `.Wrela 2.0` surface only.
+            if !isBackendTarget || (flagVal args "--kernel").isSome then do
+              IO.println "{\"ok\":false,\"stage\":\"args\",\"hint\":\"CPU --target/--kernel schedules require --internal-core-ir\"}"
+              IO.Process.exit 1
+            let traceOpt ←
+              match flagVal args "--trace", flagVal args "--trace-file" with
+              | some tStr, _ =>
+                  match parseRewriteTrace tStr with
+                  | some tr => pure (some tr)
+                  | none => pure none
+              | none, some tf => do
+                  match ← readFileBytes tf with
+                  | none => pure none
+                  | some bs =>
+                      let txt := String.ofList ((byteList bs).map (fun b => Char.ofNat b.toNat))
+                      pure (parseRewriteTrace txt)
+              | none, none => pure (some [])
+            match traceOpt with
+            | none => do
+                IO.println "{\"ok\":false,\"stage\":\"trace-parse\"}"
+                IO.Process.exit 1
+            | some tr => do
+                match compileDeclSource source tr strictProd hotKernels with
+                | none => do
+                    IO.println ("{\"ok\":false,\"stage\":\"decl-compile\",\"strictProd\":" ++
+                      boolStr strictProd ++
+                      ",\"hint\":\"declarative .Wrela 2.0 required by default; pass --internal-core-ir for raw CoreAST\"}")
+                    IO.Process.exit 1
+                | some out => do
+                    let tgtStr := targetFlag.getD "wasm"
+                    let modeStr := match out.mode with
+                      | .optimized => "optimized"
+                      | .fallbackDev => "fallback_dev"
+                    let entryFn := (flagVal args "--entry").getD "step_world"
+                    let wgslText := emitWgslText out.wgsl entryFn
+                    let bs := byteList out.wasm
+                    let wgslAudited := wgslZeroFloatAudit out.wgsl
+                    let mut extra := ""
+                    if tgtStr == "wgsl" then do
+                      match flagVal args "--wgsl-out", flagVal args "--out" with
+                      | some gp, _ =>
+                          IO.FS.writeFile gp wgslText
+                          extra := ",\"out\":\"" ++ escapeJson gp ++ "\",\"wgslOut\":\"" ++ escapeJson gp ++ "\""
+                      | none, some op =>
+                          IO.FS.writeFile op wgslText
+                          extra := ",\"out\":\"" ++ escapeJson op ++ "\",\"wgslOut\":\"" ++ escapeJson op ++ "\""
+                      | none, none =>
+                          extra := ",\"wgsl\":\"" ++ escapeJson wgslText ++ "\""
+                    else if tgtStr == "both" then do
+                      let wasmField ← match flagVal args "--out" with
+                        | some op => do
+                            IO.FS.writeBinFile op out.wasm
+                            pure (",\"out\":\"" ++ escapeJson op ++ "\"")
+                        | none => pure (",\"wasmHex\":\"" ++ hexEncode bs ++ "\"")
+                      let wgslField ← match flagVal args "--wgsl-out" with
+                        | some gp => do
+                            IO.FS.writeFile gp wgslText
+                            pure (",\"wgslOut\":\"" ++ escapeJson gp ++ "\"")
+                        | none => pure (",\"wgsl\":\"" ++ escapeJson wgslText ++ "\"")
+                      extra := wasmField ++ wgslField
+                    else do
+                      let wasmField ← match flagVal args "--out" with
+                        | some op => do
+                            IO.FS.writeBinFile op out.wasm
+                            pure (",\"out\":\"" ++ escapeJson op ++ "\"")
+                        | none => pure (",\"wasmHex\":\"" ++ hexEncode bs ++ "\"")
+                      let wgslField ← match flagVal args "--wgsl-out" with
+                        | some gp => do
+                            IO.FS.writeFile gp wgslText
+                            pure (",\"wgslOut\":\"" ++ escapeJson gp ++ "\"")
+                        | none => pure ""
+                      extra := wasmField ++ wgslField
+                    IO.println ("{\"ok\":true,\"surface\":\"declarative\",\"world\":\"" ++
+                      escapeJson out.worldName ++ "\",\"target\":\"" ++ escapeJson tgtStr ++
+                      "\",\"mode\":\"" ++ modeStr ++ "\",\"entryFn\":\"" ++ escapeJson entryFn ++
+                      "\",\"layout\":" ++ layoutJson out.layout ++
+                      ",\"wasmBytes\":" ++ toString bs.length ++
+                      ",\"wgslBytes\":" ++ toString wgslText.utf8ByteSize ++
+                      ",\"wgslZeroFloatAudit\":" ++ boolStr wgslAudited ++
+                      ",\"tags\":" ++ lowerTagsJson out.tags ++
+                      ",\"tunes\":" ++ tuneDeclsJson out.tunes ++ extra ++ "}")
+                    return 0
+          -- Explicit `--internal-core-ir` opt-in: Phase 1–21 imperative CoreAST path.
           let hasTrace := (flagVal args "--trace").isSome || (flagVal args "--trace-file").isSome
           let hasTarget := (flagVal args "--target").isSome
           let hasKernel := (flagVal args "--kernel").isSome
@@ -1263,14 +1390,14 @@ def compileCmd (args : List String) : IO UInt32 := do
                   match flagVal args "--out" with
                   | some outPath => do
                       IO.FS.writeBinFile outPath out.wasm
-                      IO.println ("{\"ok\":true,\"mode\":\"" ++ modeStr ++
+                      IO.println ("{\"ok\":true,\"surface\":\"internal_core_ir\",\"mode\":\"" ++ modeStr ++
                         "\",\"target\":\"" ++ escapeJson tgt.name ++
                         "\",\"kernel\":\"" ++ escapeJson kn ++
                         "\",\"wasmBytes\":" ++ toString bs.length ++
                         ",\"out\":\"" ++ escapeJson outPath ++ "\"}")
                       return 0
                   | none => do
-                      IO.println ("{\"ok\":true,\"mode\":\"" ++ modeStr ++
+                      IO.println ("{\"ok\":true,\"surface\":\"internal_core_ir\",\"mode\":\"" ++ modeStr ++
                         "\",\"target\":\"" ++ escapeJson tgt.name ++
                         "\",\"kernel\":\"" ++ escapeJson kn ++
                         "\",\"wasmBytes\":" ++ toString bs.length ++
@@ -1310,12 +1437,12 @@ def compileCmd (args : List String) : IO UInt32 := do
                       match flagVal args "--out" with
                       | some outPath => do
                           IO.FS.writeBinFile outPath out.wasm
-                          IO.println ("{\"ok\":true,\"mode\":\"" ++ modeStr ++
+                          IO.println ("{\"ok\":true,\"surface\":\"internal_core_ir\",\"mode\":\"" ++ modeStr ++
                             "\",\"wasmBytes\":" ++ toString bs.length ++
                             ",\"out\":\"" ++ escapeJson outPath ++ "\"}")
                           return 0
                       | none => do
-                          IO.println ("{\"ok\":true,\"mode\":\"" ++ modeStr ++
+                          IO.println ("{\"ok\":true,\"surface\":\"internal_core_ir\",\"mode\":\"" ++ modeStr ++
                             "\",\"wasmBytes\":" ++ toString bs.length ++
                             ",\"wasmHex\":\"" ++ hexEncode bs ++ "\"}")
                           return 0
@@ -1326,21 +1453,49 @@ def exportRulesCmd : IO UInt32 := do
 
 def exportRvsdgCmd (args : List String) : IO UInt32 := do
   match flagVal args "--source" with
-  | none => usage "export-rvsdg --source F"
+  | none => usage "export-rvsdg --source F [--internal-core-ir]"
   | some sp => do
+      let internalCoreIr := hasFlag args "--internal-core-ir"
       match ← readFileBytes sp with
       | none => do
           IO.println "{\"ok\":false,\"stage\":\"io\"}"
           IO.Process.exit 1
       | some source => do
-          match oraclePipeline source with
-          | none => do
-              IO.println "{\"ok\":false,\"stage\":\"pipeline\"}"
-              IO.Process.exit 1
-          | some (prog, tableBytes) => do
-              let prog' := { prog with tableBytes := tableBytes }
-              IO.println (exportRvsdgJson (lowerProg prog'))
-              return 0
+          if !internalCoreIr then do
+            match declLex source with
+            | none => do
+                IO.println "{\"ok\":false,\"stage\":\"decl-lex\"}"
+                IO.Process.exit 1
+            | some toks => do
+                match declParse toks with
+                | none => do
+                    IO.println "{\"ok\":false,\"stage\":\"decl-parse\"}"
+                    IO.Process.exit 1
+                | some (prog, _) => do
+                    match lowerDecl prog with
+                    | none => do
+                        IO.println "{\"ok\":false,\"stage\":\"lower-decl\"}"
+                        IO.Process.exit 1
+                    | some res => do
+                        let baseJson := exportRvsdgJson (lowerProg res.core)
+                        let metaJson :=
+                          ",\"declMeta\":{\"world\":\"" ++ escapeJson prog.name ++
+                          "\",\"layout\":" ++ layoutJson res.layout ++
+                          ",\"tags\":" ++ lowerTagsJson res.tags ++
+                          ",\"tunes\":" ++ tuneDeclsJson (extractTuneDecls prog) ++ "}}"
+                        let cs := baseJson.toList
+                        let trimmed := if baseJson.endsWith "}" then String.ofList cs.dropLast else baseJson
+                        IO.println (trimmed ++ metaJson)
+                        return 0
+          else do
+            match oraclePipeline source with
+            | none => do
+                IO.println "{\"ok\":false,\"stage\":\"pipeline\"}"
+                IO.Process.exit 1
+            | some (prog, tableBytes) => do
+                let prog' := { prog with tableBytes := tableBytes }
+                IO.println (exportRvsdgJson (lowerProg prog'))
+                return 0
 
 /-- Format a 64-bit unsigned integer as 16 lowercase hex digits. -/
 def hexU64 (n : Nat) : String :=
@@ -1370,16 +1525,30 @@ def workerStep (tokens : List String) : Option (List String) :=
             | none => []
             | some "-" => []
             | some hkStr => (hkStr.splitOn ",").filter (fun nm => !nm.isEmpty)
+          let internalCoreIr := match rest[2]? with
+            | some "core" | some "--internal-core-ir" => true
+            | _ => false
           match trOpt with
           | none => some ["{\"ok\":false,\"stage\":\"trace-parse\"}"]
           | some tr? =>
-              match compileSourceProd (ofBytesList src) tr? strictProd hotKernels with
-              | none => some ["{\"ok\":false,\"stage\":\"compile\",\"strictProd\":" ++ boolStr strictProd ++ "}"]
-              | some out =>
-                  let modeStr := match out.mode with | .optimized => "optimized" | .fallbackDev => "fallback_dev"
-                  let bs := byteList out.wasm
-                  some ["{\"ok\":true,\"mode\":\"" ++ modeStr ++ "\",\"wasmBytes\":" ++
-                    toString bs.length ++ ",\"wasmHex\":\"" ++ hexEncode bs ++ "\"}"]
+              if internalCoreIr then
+                match compileSourceProd (ofBytesList src) tr? strictProd hotKernels with
+                | none => some ["{\"ok\":false,\"stage\":\"compile\",\"strictProd\":" ++ boolStr strictProd ++ "}"]
+                | some out =>
+                    let modeStr := match out.mode with | .optimized => "optimized" | .fallbackDev => "fallback_dev"
+                    let bs := byteList out.wasm
+                    some ["{\"ok\":true,\"surface\":\"internal_core_ir\",\"mode\":\"" ++ modeStr ++ "\",\"wasmBytes\":" ++
+                      toString bs.length ++ ",\"wasmHex\":\"" ++ hexEncode bs ++ "\"}"]
+              else
+                match compileDeclSource (ofBytesList src) (tr?.getD []) strictProd hotKernels with
+                | none => some ["{\"ok\":false,\"stage\":\"decl-compile\",\"strictProd\":" ++ boolStr strictProd ++ "}"]
+                | some out =>
+                    let modeStr := match out.mode with | .optimized => "optimized" | .fallbackDev => "fallback_dev"
+                    let bs := byteList out.wasm
+                    some ["{\"ok\":true,\"surface\":\"declarative\",\"world\":\"" ++ escapeJson out.worldName ++
+                      "\",\"mode\":\"" ++ modeStr ++ "\",\"layout\":" ++ layoutJson out.layout ++
+                      ",\"wasmBytes\":" ++ toString bs.length ++ ",\"wasmHex\":\"" ++ hexEncode bs ++
+                      "\",\"wgslZeroFloatAudit\":" ++ boolStr (wgslZeroFloatAudit out.wgsl) ++ "}"]
       | none => some ["{\"ok\":false,\"stage\":\"hex\"}"]
   | "gen" :: seedS :: countS :: depthS :: _ =>
       match parseNat seedS, parseNat countS, parseNat depthS with
@@ -1569,13 +1738,78 @@ def godelCheckCmd (args : List String) : IO UInt32 := do
 
 def compileWgslCmd (args : List String) : IO UInt32 := do
   match flagVal args "--source" with
-  | none => usage "compile-wgsl --source F [--entry E] [--trace TR | --trace-file TF] [--out W]"
+  | none => usage "compile-wgsl --source F [--entry E] [--trace TR | --trace-file TF] [--strict-prod] [--hot-kernel K1,K2] [--out W] [--internal-core-ir]"
   | some sp => do
+      let internalCoreIr := hasFlag args "--internal-core-ir"
+      let strictProd := hasFlag args "--strict-prod"
+      let hotKernels : List String :=
+        match flagVal args "--hot-kernel" with
+        | none => []
+        | some s => (s.splitOn ",").filter (fun nm => !nm.isEmpty)
       match ← readFileBytes sp with
       | none => do
           IO.println "{\"ok\":false,\"stage\":\"io\"}"
           IO.Process.exit 1
       | some source => do
+          if !internalCoreIr then do
+            let traceStrOpt ←
+              match flagVal args "--trace-file" with
+              | some tfp => do
+                  match ← readFileBytes tfp with
+                  | some bs => pure (some (String.fromUTF8! bs))
+                  | none => do
+                      IO.println "{\"ok\":false,\"stage\":\"trace-io\"}"
+                      IO.Process.exit 1
+              | none => pure (flagVal args "--trace")
+            let tr ← match traceStrOpt with
+              | none => pure []
+              | some trStr =>
+                  match parseRewriteTrace trStr with
+                  | some t => pure t
+                  | none => do
+                      IO.println "{\"ok\":false,\"stage\":\"trace-parse\"}"
+                      IO.Process.exit 1
+            match compileDeclSource source tr strictProd hotKernels with
+            | none => do
+                IO.println ("{\"ok\":false,\"stage\":\"decl-compile-wgsl\",\"strictProd\":" ++
+                  boolStr strictProd ++
+                  ",\"hint\":\"declarative .Wrela 2.0 required by default; pass --internal-core-ir for raw CoreAST\"}")
+                IO.Process.exit 1
+            | some out => do
+                let sh := out.wgsl
+                let entryFnReq := (flagVal args "--entry").getD ""
+                let resolvedEntry := if !entryFnReq.isEmpty then entryFnReq else "step_world"
+                let wgslText := emitWgslText sh resolvedEntry
+                let audited := wgslZeroFloatAudit sh
+                let modeStr := match out.mode with | .optimized => "optimized" | .fallbackDev => "fallback_dev"
+                match flagVal args "--out" with
+                | some outPath => do
+                    IO.FS.writeFile outPath wgslText
+                    IO.println ("{\"ok\":true,\"surface\":\"declarative\",\"world\":\"" ++
+                      escapeJson out.worldName ++ "\",\"mode\":\"" ++ modeStr ++
+                      "\",\"layout\":" ++ layoutJson out.layout ++
+                      ",\"wgslZeroFloatAudit\":" ++ boolStr audited ++
+                      ",\"entryFn\":\"" ++ escapeJson resolvedEntry ++
+                      "\",\"wgslBytes\":" ++ toString wgslText.utf8ByteSize ++
+                      ",\"fnCount\":" ++ toString sh.fns.length ++
+                      ",\"bindings\":" ++ toString sh.bindings.length ++
+                      ",\"tags\":" ++ lowerTagsJson out.tags ++
+                      ",\"tunes\":" ++ tuneDeclsJson out.tunes ++
+                      ",\"out\":\"" ++ escapeJson outPath ++ "\"}")
+                    return 0
+                | none => do
+                    IO.println ("{\"ok\":true,\"surface\":\"declarative\",\"world\":\"" ++
+                      escapeJson out.worldName ++ "\",\"mode\":\"" ++ modeStr ++
+                      "\",\"layout\":" ++ layoutJson out.layout ++
+                      ",\"wgslZeroFloatAudit\":" ++ boolStr audited ++
+                      ",\"entryFn\":\"" ++ escapeJson resolvedEntry ++
+                      "\",\"wgslBytes\":" ++ toString wgslText.utf8ByteSize ++
+                      ",\"fnCount\":" ++ toString sh.fns.length ++
+                      ",\"bindings\":" ++ toString sh.bindings.length ++
+                      ",\"tags\":" ++ lowerTagsJson out.tags ++
+                      ",\"tunes\":" ++ tuneDeclsJson out.tunes ++
+                      ",\"wgsl\":\"" ++ escapeJson wgslText ++ "\"}")
+                    return 0
           match oraclePipeline source with
           | none => do
               IO.println "{\"ok\":false,\"stage\":\"pipeline\"}"
@@ -1736,23 +1970,6 @@ def checkDeclCmd (args : List String) : IO UInt32 := do
                     ",\"inferredLocality\":" ++ toString rep.inferredLocality ++
                     ",\"firstFailure\":\"" ++ escapeJson rep.firstFailure ++ "\"}")
                   if rep.ok then return 0 else IO.Process.exit 1
-
-/-- Render a list of strings as a JSON string array. -/
-def jsonStrArray (xs : List String) : String :=
-  "[" ++ String.intercalate "," (xs.map (fun s => "\"" ++ escapeJson s ++ "\"")) ++ "]"
-
-/-- Render `LowerTags` metadata as JSON for Phase 25 automatic `wrela-tune` dispatch. -/
-def lowerTagsJson (t : LowerTags) : String :=
-  "{\"worldName\":\"" ++ escapeJson t.worldName ++
-  "\",\"shapes\":" ++ jsonStrArray t.shapes ++
-  ",\"cortices\":" ++ jsonStrArray t.cortices ++
-  ",\"dynamics\":" ++ jsonStrArray t.dynamics ++
-  ",\"laws\":" ++ jsonStrArray t.laws ++
-  ",\"probes\":" ++ jsonStrArray t.probes ++
-  ",\"steps\":" ++ jsonStrArray t.steps ++
-  ",\"localityRadius\":" ++ toString t.localityRadius ++
-  ",\"landauerRewind\":" ++ boolStr t.landauerRewind ++
-  ",\"parallelCommutative\":" ++ boolStr t.parallelCommutative ++ "}"
 
 /-- Render `DeclSlotMap` allocated segment byte offsets as JSON so callers never hardcode offsets. -/
 def slotMapJson (sm : DeclSlotMap) : String :=

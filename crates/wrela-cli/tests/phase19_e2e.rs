@@ -51,7 +51,7 @@ fn phase19_1000_tick_landauer_rewind_and_live_godel_swap() {
     let oracle_bin = client.bin_path().to_path_buf();
     let path = root.join("cartridges/bench/phase19_landauer_godel_bench.Wrela");
 
-    let dev = compile_via_oracle(&client, &path, &BuildOptions::default()).unwrap();
+    let dev = compile_via_oracle(&client, &path, &BuildOptions::internal_core_ir()).unwrap();
     let host = WrelaHost::new(HostConfig {
         max_instances: 8,
         ..HostConfig::default()
@@ -294,6 +294,7 @@ fn phase19_strict_prod_10k_dst_and_landauer_rvsdg_cost() {
                 strict_prod: true,
                 target: Some(tgt.to_string()),
                 kernel: Some("phase19_godel_agent_step".to_string()),
+                internal_core_ir: true,
                 ..Default::default()
             },
         )
@@ -336,7 +337,7 @@ fn phase19_strict_prod_10k_dst_and_landauer_rvsdg_cost() {
     assert!(spray.failures.is_empty());
 
     // Verify Landauer bit-erasure cost analyzer & Pareto ranking over Lean-exported RVSDG JSON (syntax-blind!)
-    let rvsdg = client.export_rvsdg(&path).unwrap();
+    let rvsdg = client.export_rvsdg_with_mode(&path, true).unwrap();
     let metrics = analyze_fn_landauer_cost(&rvsdg, "phase19_godel_agent_step").unwrap();
     // phase19_godel_agent_step includes a 3-step bijective XOR-swap (`bijective_assigns >= 3`)
     assert!(

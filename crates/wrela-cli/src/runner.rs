@@ -15,10 +15,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
 use wrela_host::{
-    fnv1a_64, HostConfig, HostError, StateSnapshot, WrelaHost, WrelaModule, INPUT_SIZE,
-    STATE_SIZE,
+    fnv1a_64, HostConfig, HostError, MemoryLayout, StateSnapshot, WrelaHost, WrelaModule,
+    INPUT_SIZE, STATE_SIZE,
 };
-use wrela_tune::{OracleClient, OracleError};
+use wrela_tune::{DeclLayoutJson, LowerTagsJson, OracleClient, OracleError, TuneDeclJson};
 
 #[derive(Debug)]
 pub enum CliError {
@@ -198,8 +198,44 @@ pub struct BuildOutput {
     pub mode: String,
     pub wasm_bytes_len: usize,
     pub state_table_hash: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub world_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub layout: Option<DeclLayoutJson>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tags: Option<LowerTagsJson>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tunes: Vec<TuneDeclJson>,
     #[serde(skip)]
     pub wasm_bytes: Vec<u8>,
+}
+
+impl BuildOutput {
+    pub fn host_layout(&self) -> MemoryLayout {
+        self.layout
+            .map(|l| l.to_host_layout())
+            .unwrap_or_else(MemoryLayout::default_micro)
+    }
+}
+
+/// Output from Phase 25 dual-target build (`wrela build --target both`) emitting
+/// BOTH Lean-certified `.wasm` (`AuditWasm`) and `naga`-audited `.wgsl` (`AuditWGSL`).
+#[derive(Clone, Debug, Serialize)]
+pub struct DualBuildOutput {
+    pub world_name: String,
+    pub mode: String,
+    pub entry_fn: String,
+    pub layout: DeclLayoutJson,
+    pub wasm_bytes_len: usize,
+    pub wgsl_bytes_len: usize,
+    pub state_table_hash: u64,
+    pub audit_report: wrela_gpu::WgslAuditReport,
+    pub tags: LowerTagsJson,
+    pub tunes: Vec<TuneDeclJson>,
+    #[serde(skip)]
+    pub wasm_bytes: Vec<u8>,
+    #[serde(skip_serializing)]
+    pub wgsl_source: String,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -210,6 +246,20 @@ pub struct BuildOptions {
     pub kernel: Option<String>,
     pub hot_kernels: Vec<String>,
     pub strict_prod: bool,
+    /// Opt-in flag for Phase 1–21 imperative CoreAST regressions (`--internal-core-ir`).
+    /// Defaults to `false` (declarative `.Wrela 2.0` surface only).
+    pub internal_core_ir: bool,
+}
+
+impl BuildOptions {
+    /// Explicit `--internal-core-ir` opt-in for compiler self-tests and Phase 1–21
+    /// imperative CoreAST regression suites.
+    pub fn internal_core_ir() -> Self {
+        Self {
+            internal_core_ir: true,
+            ..Self::default()
+        }
+    }
 }
 
 pub fn compile_via_oracle(
@@ -237,6 +287,9 @@ pub fn compile_via_oracle(
     if opts.strict_prod {
         cmd.arg("--strict-prod");
     }
+    if opts.internal_core_ir {
+        cmd.arg("--internal-core-ir");
+    }
     let out = cmd.output().map_err(|e| CliError::Io(e.to_string()))?;
     if !out.status.success() {
         let stdout = String::from_utf8_lossy(&out.stdout);
@@ -255,11 +308,137 @@ pub fn compile_via_oracle(
     let wasm_bytes = wrela_tune::oracle::hex_decode(wasm_hex)
         .map_err(|e| CliError::Oracle(OracleError::Json(e)))?;
     let hash = fnv1a_64(&wasm_bytes);
+    let world_name = js["world"].as_str().map(|s| s.to_string());
+    let layout: Option<DeclLayoutJson> = js
+        .get("layout")
+        .and_then(|v| serde_json::from_value(v.clone()).ok());
+    let tags: Option<LowerTagsJson> = js
+        .get("tags")
+        .and_then(|v| serde_json::from_value(v.clone()).ok());
+    let tunes: Vec<TuneDeclJson> = js
+        .get("tunes")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default();
     Ok(BuildOutput {
         mode,
         wasm_bytes_len: wasm_bytes.len(),
         state_table_hash: hash,
+        world_name,
+        layout,
+        tags,
+        tunes,
         wasm_bytes,
+    })
+}
+
+/// Phase 25: Compile one declarative `.Wrela 2.0` source file to BOTH certified
+/// `.wasm` (`AuditWasm`) and certified `.wgsl` (`AuditWGSL`, validated with `naga`
+/// zero-float audit) in a single Lean `wrela-oracle compile --target both` call.
+pub fn compile_both_via_oracle(
+    oracle: &OracleClient,
+    source_path: &Path,
+    entry_fn: Option<&str>,
+    opts: &BuildOptions,
+) -> Result<DualBuildOutput, CliError> {
+    if opts.internal_core_ir {
+        return Err(CliError::InvalidArg(
+            "--target both is supported for declarative .Wrela 2.0 sources (omit --internal-core-ir)"
+                .to_string(),
+        ));
+    }
+    static NEXT_BOTH_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = NEXT_BOTH_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tag = fnv1a_64(source_path.to_string_lossy().as_bytes());
+    let tmp_wasm = std::env::temp_dir().join(format!(
+        "wrela_both_{}_{}_{}.wasm",
+        std::process::id(),
+        seq,
+        tag
+    ));
+    let tmp_wgsl = std::env::temp_dir().join(format!(
+        "wrela_both_{}_{}_{}.wgsl",
+        std::process::id(),
+        seq,
+        tag
+    ));
+
+    let mut cmd = Command::new(oracle.bin_path());
+    cmd.arg("compile")
+        .arg("--source")
+        .arg(source_path)
+        .arg("--target")
+        .arg("both")
+        .arg("--out")
+        .arg(&tmp_wasm)
+        .arg("--wgsl-out")
+        .arg(&tmp_wgsl);
+    if let Some(en) = entry_fn {
+        cmd.arg("--entry").arg(en);
+    }
+    if let Some(ref tr) = opts.trace {
+        cmd.arg("--trace").arg(tr);
+    }
+    if let Some(ref tf) = opts.trace_file {
+        cmd.arg("--trace-file").arg(tf);
+    }
+    if !opts.hot_kernels.is_empty() {
+        cmd.arg("--hot-kernel").arg(opts.hot_kernels.join(","));
+    }
+    if opts.strict_prod {
+        cmd.arg("--strict-prod");
+    }
+
+    let out = cmd.output().map_err(|e| CliError::Io(e.to_string()))?;
+    if !out.status.success() {
+        let _ = std::fs::remove_file(&tmp_wasm);
+        let _ = std::fs::remove_file(&tmp_wgsl);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(CliError::Oracle(OracleError::CommandFailed(format!(
+            "wrela-oracle compile --target both failed (exit {:?}): stdout={stdout} stderr={stderr}",
+            out.status.code()
+        ))));
+    }
+    let js: serde_json::Value = serde_json::from_slice(&out.stdout)
+        .map_err(|e| CliError::Oracle(OracleError::Json(e.to_string())))?;
+    let wasm_bytes = std::fs::read(&tmp_wasm).map_err(|e| CliError::Io(e.to_string()))?;
+    let wgsl_source =
+        std::fs::read_to_string(&tmp_wgsl).map_err(|e| CliError::Io(e.to_string()))?;
+    let _ = std::fs::remove_file(&tmp_wasm);
+    let _ = std::fs::remove_file(&tmp_wgsl);
+
+    let audit_report = wrela_gpu::validate_wgsl_zero_float(&wgsl_source)
+        .map_err(|e| CliError::Gpu(format!("naga zero-float audit failed: {e}")))?;
+
+    let world_name = js["world"].as_str().unwrap_or("").to_string();
+    let mode = js["mode"].as_str().unwrap_or("unknown").to_string();
+    let resolved_entry = js["entryFn"]
+        .as_str()
+        .unwrap_or("step_world")
+        .to_string();
+    let layout: DeclLayoutJson = serde_json::from_value(js["layout"].clone())
+        .map_err(|e| CliError::Oracle(OracleError::Json(format!("layout: {e}"))))?;
+    let tags: LowerTagsJson = serde_json::from_value(js["tags"].clone())
+        .map_err(|e| CliError::Oracle(OracleError::Json(format!("tags: {e}"))))?;
+    let tunes: Vec<TuneDeclJson> = js
+        .get("tunes")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default();
+    let hash = fnv1a_64(&wasm_bytes);
+
+    Ok(DualBuildOutput {
+        world_name,
+        mode,
+        entry_fn: resolved_entry,
+        layout,
+        wasm_bytes_len: wasm_bytes.len(),
+        wgsl_bytes_len: wgsl_source.len(),
+        state_table_hash: hash,
+        audit_report,
+        tags,
+        tunes,
+        wasm_bytes,
+        wgsl_source,
     })
 }
 
@@ -304,6 +483,15 @@ pub fn compile_wgsl_via_oracle(
     }
     if let Some(ref tf) = opts.trace_file {
         cmd.arg("--trace-file").arg(tf);
+    }
+    if !opts.hot_kernels.is_empty() {
+        cmd.arg("--hot-kernel").arg(opts.hot_kernels.join(","));
+    }
+    if opts.strict_prod {
+        cmd.arg("--strict-prod");
+    }
+    if opts.internal_core_ir {
+        cmd.arg("--internal-core-ir");
     }
     let out = cmd.output().map_err(|e| CliError::Io(e.to_string()))?;
     if !out.status.success() {
@@ -469,9 +657,13 @@ pub fn discover_exports(module: &WrelaModule) -> DiscoveredExports {
             if all_set.contains(inv_name.as_str()) {
                 reversible_pairs.push((name.clone(), inv_name));
             }
-        } else if name.starts_with("eval_") {
+        } else if name.starts_with("eval_") || name.starts_with("law_") {
             eval_fns.push(name.clone());
         }
+    }
+    // Declarative `.Wrela 2.0` worlds export `init_world` + `step_world` (plus optional `law_*`).
+    if test_fns.is_empty() && all_set.contains("step_world") && all_set.contains("init_world") {
+        test_fns.push("step_world".to_string());
     }
 
     DiscoveredExports {
@@ -546,6 +738,22 @@ pub fn run_test_spray(
     compile_mode: &str,
     opts: &TestSprayOptions,
 ) -> Result<TestSprayReport, CliError> {
+    run_test_spray_with_layout(
+        wasm_bytes,
+        compile_mode,
+        MemoryLayout::default_micro(),
+        opts,
+    )
+}
+
+/// Execute multi-core application DST seed spray with an explicit `MemoryLayout`
+/// (supporting both declarative `.Wrela 2.0` synthesized layouts and `default_micro`).
+pub fn run_test_spray_with_layout(
+    wasm_bytes: &[u8],
+    compile_mode: &str,
+    layout: MemoryLayout,
+    opts: &TestSprayOptions,
+) -> Result<TestSprayReport, CliError> {
     let threads = opts.threads.max(1);
     let host = WrelaHost::new(HostConfig {
         max_instances: (threads as u32).saturating_add(4),
@@ -602,12 +810,15 @@ pub fn run_test_spray(
         failures: Vec<TestFailure>,
     }
 
+    let has_init_world = module
+        .exported_functions()
+        .iter()
+        .any(|f| f == "init_world");
     let worker_results: Result<Vec<WorkerAcc>, CliError> = pool.install(|| {
         chunks
             .into_par_iter()
             .map(|(lo, hi)| -> Result<WorkerAcc, CliError> {
-                let mut inst = module.instantiate()?;
-                let zero_state = [0u8; STATE_SIZE];
+                let mut inst = module.instantiate_with_layout(layout)?;
                 let mut inp = [0u8; INPUT_SIZE];
                 let mut acc = WorkerAcc {
                     runs: 0,
@@ -621,14 +832,21 @@ pub fn run_test_spray(
                 for seed in lo..hi {
                     for test_fn in &active_tests {
                         acc.runs += 1;
-                        inst.state_mut().copy_from_slice(&zero_state);
+                        inst.state_mut().fill(0);
                         inst.output_mut().fill(0);
                         inst.eval_seg_mut().fill(0);
                         inst.scratch_mut().fill(0);
+                        let is_decl_world = test_fn == "step_world" && has_init_world;
+                        if is_decl_world {
+                            let _ = inst.call_zero_args("init_world", fuel_limit)?;
+                        }
 
                         for tick in 0..ticks {
                             fill_seed_input(&mut inp, seed, tick);
-                            inst.input_mut().copy_from_slice(&inp);
+                            let in_slice = inst.input_mut();
+                            in_slice.fill(0);
+                            let copy_len = in_slice.len().min(inp.len());
+                            in_slice[..copy_len].copy_from_slice(&inp[..copy_len]);
                             inst.output_mut().fill(0);
                             inst.scratch_mut().fill(0);
 
@@ -637,18 +855,28 @@ pub fn run_test_spray(
                                     acc.ticks_exec += 1;
                                     acc.fuel = acc.fuel.saturating_add(res.fuel_used);
                                     let report = DstReport::decode_from_output(inst.output());
-                                    let ret_nonzero = match res.return_val {
-                                        Some(wrela_host::ReturnVal::I32(v)) => v != 0,
-                                        Some(wrela_host::ReturnVal::I64(v)) => v != 0,
-                                        _ => false,
+                                    let ret_failed = if is_decl_world {
+                                        match res.return_val {
+                                            Some(wrela_host::ReturnVal::I32(v)) => {
+                                                v != tick.wrapping_add(1)
+                                            }
+                                            _ => true,
+                                        }
+                                    } else {
+                                        let ret_nonzero = match res.return_val {
+                                            Some(wrela_host::ReturnVal::I32(v)) => v != 0,
+                                            Some(wrela_host::ReturnVal::I64(v)) => v != 0,
+                                            _ => false,
+                                        };
+                                        report.fail_code != 0 || ret_nonzero
                                     };
-                                    if report.fail_code != 0 || ret_nonzero {
+                                    if ret_failed {
                                         if acc.failures.len() < 16 {
                                             acc.failures.push(TestFailure {
                                                 test_fn: test_fn.clone(),
                                                 seed,
                                                 tick,
-                                                kind: if report.fail_code != 0 {
+                                                kind: if !is_decl_world && report.fail_code != 0 {
                                                     "dst_report_fail".to_string()
                                                 } else {
                                                     "nonzero_return".to_string()
@@ -666,7 +894,7 @@ pub fn run_test_spray(
                                         break;
                                     }
 
-                                    // Verify EVERY `@eval` probe leaves `state` & `state_hash()` 100% untouched.
+                                    // Verify EVERY `@eval` / `law_*` probe leaves `state` & `state_hash()` 100% untouched.
                                     for ev_fn in eval_fns {
                                         let h_before = inst.state_hash();
                                         let snap_before = inst.snapshot_state();
@@ -686,6 +914,24 @@ pub fn run_test_spray(
                                                             kind: "eval_mutated_state".to_string(),
                                                             detail: format!(
                                                                 "state_hash 0x{h_before:016x} -> 0x{h_after:016x}"
+                                                            ),
+                                                            report: None,
+                                                        });
+                                                    }
+                                                } else if ev_fn.starts_with("law_") {
+                                                    let law_ok = matches!(
+                                                        ev_res.return_val,
+                                                        Some(wrela_host::ReturnVal::I32(v)) if v != 0
+                                                    );
+                                                    if !law_ok && acc.failures.len() < 16 {
+                                                        acc.failures.push(TestFailure {
+                                                            test_fn: ev_fn.clone(),
+                                                            seed,
+                                                            tick,
+                                                            kind: "law_violated".to_string(),
+                                                            detail: format!(
+                                                                "law returned {:?}",
+                                                                ev_res.return_val
                                                             ),
                                                             report: None,
                                                         });
@@ -1003,22 +1249,54 @@ pub fn run_bench(
     clone_iters: u32,
     fuel_limit: u64,
 ) -> Result<BenchReport, CliError> {
+    run_bench_with_layout(
+        wasm_bytes,
+        compile_mode,
+        MemoryLayout::default_micro(),
+        explicit_fn,
+        iters,
+        warmup,
+        clone_iters,
+        fuel_limit,
+    )
+}
+
+pub fn run_bench_with_layout(
+    wasm_bytes: &[u8],
+    compile_mode: &str,
+    layout: MemoryLayout,
+    explicit_fn: Option<&str>,
+    iters: u32,
+    warmup: u32,
+    clone_iters: u32,
+    fuel_limit: u64,
+) -> Result<BenchReport, CliError> {
     let host = WrelaHost::new_default()?;
     let module = host.compile(wasm_bytes)?;
     let zero_arg_exports = module.exported_zero_arg_functions();
     let fn_name = match explicit_fn {
         Some(f) => f.to_string(),
-        None => zero_arg_exports
-            .first()
-            .cloned()
-            .or_else(|| module.exported_functions().into_iter().next())
-            .ok_or(CliError::NoBenchmarkExport)?,
+        None => {
+            if zero_arg_exports.iter().any(|f| f == "step_world") {
+                "step_world".to_string()
+            } else {
+                zero_arg_exports
+                    .first()
+                    .cloned()
+                    .or_else(|| module.exported_functions().into_iter().next())
+                    .ok_or(CliError::NoBenchmarkExport)?
+            }
+        }
     };
 
-    let mut inst = module.instantiate()?;
+    let mut inst = module.instantiate_with_layout(layout)?;
     let mut inp = [0u8; INPUT_SIZE];
     fill_seed_input(&mut inp, 0x1234_5678, 0);
-    inst.load_buffers(&[0u8; STATE_SIZE], &inp)?;
+    let st_zero = vec![0u8; layout.state_bytes];
+    let mut in_buf = vec![0u8; layout.input_bytes];
+    let n_copy = layout.input_bytes.min(inp.len());
+    in_buf[..n_copy].copy_from_slice(&inp[..n_copy]);
+    inst.load_buffers(&st_zero, &in_buf)?;
 
     // Measure exact 1-call deterministic fuel
     let first = inst.call_zero_args(&fn_name, fuel_limit)?;
@@ -1030,7 +1308,7 @@ pub fn run_bench(
     }
 
     // Reset state & time `iters` calls
-    inst.load_buffers(&[0u8; STATE_SIZE], &inp)?;
+    inst.load_buffers(&st_zero, &in_buf)?;
     let iters = iters.max(1);
     let (elapsed_ns, total_fuel) = inst.bench_zero_args(&fn_name, fuel_limit, iters)?;
     let final_hash = inst.state_hash();

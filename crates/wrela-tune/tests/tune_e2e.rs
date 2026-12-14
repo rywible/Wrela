@@ -53,6 +53,7 @@ fn export_rules_and_ac_backoff_bounded() {
     );
     let prog = RvsdgProgJson {
         table_bytes_hex: String::new(),
+        decl_meta: None,
         fns: vec![RvsdgFnJson {
             name: "ac_chain".to_string(),
             export: "ac_chain".to_string(),
@@ -132,7 +133,8 @@ fn end_to_end_certified_tune_speedup_and_reproducibility() {
         bench_repeats: 5,
         fuel_limit: 50_000_000,
         strict_prod: true,
-    };
+        internal_core_ir: true,
+};
 
     let rep1 = tune_source(&oracle, &src_path, &trace_file, &cfg).expect("tune run 1");
     let rep2 = tune_source(&oracle, &src_path, &trace_file, &cfg).expect("tune run 2");
@@ -192,7 +194,7 @@ fn strict_prod_forbids_fallback_on_irreducible_kernel() {
         entry_fn: Some("id".to_string()),
         top_k: 20,
         bench_repeats: 3,
-        ..TuneConfig::default()
+        ..TuneConfig::internal_core_ir()
     };
     let err = tune_source(&oracle, &src_path, &trace_file, &strict_cfg).unwrap_err();
     assert!(
@@ -228,6 +230,7 @@ fn lean_explicit_per_target_schedules_compile() {
         let out = Command::new(oracle.bin_path())
             .args([
                 "compile",
+                "--internal-core-ir",
                 "--source",
                 src_path.to_str().unwrap(),
                 "--target",
@@ -299,7 +302,8 @@ fn tune_from_external_dense_sparse_trace_file() {
         bench_repeats: 5,
         fuel_limit: 50_000_000,
         strict_prod: true,
-    };
+        internal_core_ir: true,
+};
     let rep = tune_source(&oracle, &src_path, &loaded, &cfg).expect("tune from trace file");
     assert!(rep.bit_exact_verified);
     assert!(rep.candidates_certified >= 1);
@@ -342,7 +346,8 @@ fn per_target_schedules_diverge_and_emitted_lean_module_elaborates() {
             bench_repeats: 3,
             fuel_limit: 50_000_000,
             strict_prod: true,
-        },
+            internal_core_ir: true,
+},
     )
     .expect("tune AppleM4");
 
@@ -358,7 +363,8 @@ fn per_target_schedules_diverge_and_emitted_lean_module_elaborates() {
             bench_repeats: 3,
             fuel_limit: 50_000_000,
             strict_prod: true,
-        },
+            internal_core_ir: true,
+},
     )
     .expect("tune Rpi5");
 
@@ -389,6 +395,7 @@ fn per_target_schedules_diverge_and_emitted_lean_module_elaborates() {
     let m4_cli = Command::new(oracle.bin_path())
         .args([
             "compile",
+            "--internal-core-ir",
             "--source",
             src_path.to_str().unwrap(),
             "--target",
@@ -402,6 +409,7 @@ fn per_target_schedules_diverge_and_emitted_lean_module_elaborates() {
     let pi_cli = Command::new(oracle.bin_path())
         .args([
             "compile",
+            "--internal-core-ir",
             "--source",
             src_path.to_str().unwrap(),
             "--target",

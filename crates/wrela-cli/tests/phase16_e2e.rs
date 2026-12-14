@@ -41,7 +41,7 @@ fn phase16_16layer_reversible_o1_credit_10k_dst_and_ball_invariance() {
     let client = oracle();
     let path = root.join("cartridges/bench/phase16_verified_net_bench.Wrela");
 
-    let dev = compile_via_oracle(&client, &path, &BuildOptions::default()).unwrap();
+    let dev = compile_via_oracle(&client, &path, &BuildOptions::internal_core_ir()).unwrap();
     let prod = compile_via_oracle(
         &client,
         &path,
@@ -49,7 +49,8 @@ fn phase16_16layer_reversible_o1_credit_10k_dst_and_ball_invariance() {
             strict_prod: true,
             target: Some("apple-m4".to_string()),
             kernel: Some("phase16_verified_net_step".to_string()),
-            ..Default::default()
+            internal_core_ir: true,
+                ..Default::default()
         },
     )
     .expect("strict-prod compile of phase16_verified_net_bench must succeed");

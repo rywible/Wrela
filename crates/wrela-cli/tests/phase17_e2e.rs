@@ -40,7 +40,7 @@ fn phase17_leech_golay_pga_10k_dst_and_2x_strict_prod_speedup() {
     let client = oracle();
     let path = root.join("cartridges/bench/phase17_leech_pga_bench.Wrela");
 
-    let dev = compile_via_oracle(&client, &path, &BuildOptions::default()).unwrap();
+    let dev = compile_via_oracle(&client, &path, &BuildOptions::internal_core_ir()).unwrap();
     let prod = compile_via_oracle(
         &client,
         &path,
@@ -48,7 +48,8 @@ fn phase17_leech_golay_pga_10k_dst_and_2x_strict_prod_speedup() {
             strict_prod: true,
             target: Some("apple-m4".to_string()),
             kernel: Some("phase17_leech_pga_step".to_string()),
-            ..Default::default()
+            internal_core_ir: true,
+                ..Default::default()
         },
     )
     .expect("strict-prod compile of phase17_leech_pga_bench must succeed");
@@ -63,6 +64,7 @@ fn phase17_leech_golay_pga_10k_dst_and_2x_strict_prod_speedup() {
                 strict_prod: true,
                 target: Some(tgt.to_string()),
                 kernel: Some("phase17_leech_pga_step".to_string()),
+                internal_core_ir: true,
                 ..Default::default()
             },
         )

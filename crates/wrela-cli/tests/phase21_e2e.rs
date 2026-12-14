@@ -186,12 +186,12 @@ fn phase21_part_b_seed_bundle_under_2mb_and_runnable_worker_onmessage() {
     let oracle = OracleClient::discover(None).expect("wrela-oracle required");
     let src = phase21_bundle_bench_source();
     let built_wasm =
-        compile_via_oracle(&oracle, &src, &BuildOptions::default()).expect("Wasm compile failed");
+        compile_via_oracle(&oracle, &src, &BuildOptions::internal_core_ir()).expect("Wasm compile failed");
     let built_wgsl = compile_wgsl_via_oracle(
         &oracle,
         &src,
         Some("phase21_bundle_ivc_step"),
-        &BuildOptions::default(),
+        &BuildOptions::internal_core_ir(),
     )
     .expect("WGSL compile failed");
     assert!(built_wgsl.audit_report.zero_float_certified);
@@ -376,7 +376,7 @@ console.log(JSON.stringify({{
 fn phase21_part_c_live_1000_tick_ivc_proof_of_lineage_and_reprove_rejection() {
     let oracle = OracleClient::discover(None).expect("wrela-oracle required");
     let src = phase21_bundle_bench_source();
-    let built = compile_via_oracle(&oracle, &src, &BuildOptions::default()).expect("compile");
+    let built = compile_via_oracle(&oracle, &src, &BuildOptions::internal_core_ir()).expect("compile");
     let host = WrelaHost::new_default().expect("WrelaHost");
     let module = host.compile(&built.wasm_bytes).expect("compile");
     let mut inst = module.instantiate().expect("instantiate");
@@ -531,7 +531,7 @@ fn phase21_part_d_stage2_wrelac_bootstrap_1000_programs_ge_1_5x_speedup() {
     let src = wrelac_source();
 
     // 1. Compile wrelac.Wrela with Gen-0 Lean `compileDev` -> `wrelac_gen0.wasm`
-    let gen0 = compile_via_oracle(&oracle, &src, &BuildOptions::default())
+    let gen0 = compile_via_oracle(&oracle, &src, &BuildOptions::internal_core_ir())
         .expect("wrelac_gen0.wasm compileDev failed");
 
     // 2. Run `wrela tune --strict-prod` on wrelac.Wrela -> Lean-certified `wrelac_gen1.wasm`
@@ -541,6 +541,7 @@ fn phase21_part_d_stage2_wrelac_bootstrap_1000_programs_ge_1_5x_speedup() {
         .args([
             "tune",
             src.to_str().unwrap(),
+            "--internal-core-ir",
             "--strict-prod",
             "--out",
             gen1_path.to_str().unwrap(),

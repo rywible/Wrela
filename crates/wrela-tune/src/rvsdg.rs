@@ -43,12 +43,101 @@ impl RuleCatalog {
     }
 }
 
+/// Synthesized `MemoryLayout` exported by Lean's `DeclLower` / `DeclPipeline`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeclLayoutJson {
+    #[serde(rename = "stateBytes")]
+    pub state_bytes: usize,
+    #[serde(rename = "inputBytes")]
+    pub input_bytes: usize,
+    #[serde(rename = "tableBytes")]
+    pub table_bytes: usize,
+    #[serde(rename = "outputBytes")]
+    pub output_bytes: usize,
+    #[serde(rename = "evalBytes")]
+    pub eval_bytes: usize,
+    #[serde(rename = "scratchBytes")]
+    pub scratch_bytes: usize,
+}
+
+impl DeclLayoutJson {
+    pub fn to_host_layout(self) -> wrela_host::MemoryLayout {
+        wrela_host::MemoryLayout {
+            state_bytes: self.state_bytes,
+            input_bytes: self.input_bytes,
+            table_bytes: self.table_bytes,
+            output_bytes: self.output_bytes,
+            eval_bytes: self.eval_bytes,
+            scratch_bytes: self.scratch_bytes,
+            max_ast_nodes: wrela_host::MemoryLayout::default_micro().max_ast_nodes,
+        }
+    }
+}
+
+/// Declarative lowering tags emitted by Lean (`WrelaSpec.LowerTags`) for
+/// syntax-blind automatic frontier pass dispatch in `crates/wrela-tune`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LowerTagsJson {
+    #[serde(rename = "worldName")]
+    pub world_name: String,
+    #[serde(default)]
+    pub shapes: Vec<String>,
+    #[serde(default)]
+    pub cortices: Vec<String>,
+    #[serde(default)]
+    pub dynamics: Vec<String>,
+    #[serde(default)]
+    pub laws: Vec<String>,
+    #[serde(default)]
+    pub probes: Vec<String>,
+    #[serde(default)]
+    pub steps: Vec<String>,
+    #[serde(rename = "localityRadius", default)]
+    pub locality_radius: u32,
+    #[serde(rename = "landauerRewind", default)]
+    pub landauer_rewind: bool,
+    #[serde(rename = "parallelCommutative", default)]
+    pub parallel_commutative: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TunePassJson {
+    pub name: String,
+    #[serde(default)]
+    pub arg: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TuneEntryJson {
+    pub target: String,
+    #[serde(default)]
+    pub passes: Vec<TunePassJson>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TuneDeclJson {
+    pub name: String,
+    #[serde(default)]
+    pub entries: Vec<TuneEntryJson>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeclMetaJson {
+    pub world: String,
+    pub layout: DeclLayoutJson,
+    pub tags: LowerTagsJson,
+    #[serde(default)]
+    pub tunes: Vec<TuneDeclJson>,
+}
+
 /// Exported top-level RVSDG program (`exportRvsdgJson`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RvsdgProgJson {
     #[serde(rename = "tableBytesHex")]
     pub table_bytes_hex: String,
     pub fns: Vec<RvsdgFnJson>,
+    #[serde(default, rename = "declMeta")]
+    pub decl_meta: Option<DeclMetaJson>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

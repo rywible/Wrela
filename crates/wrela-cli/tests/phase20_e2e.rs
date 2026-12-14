@@ -53,7 +53,7 @@ fn phase20_naga_zero_float_and_negative_mutant_rejection() {
         &oracle,
         &src,
         Some("phase20_wgsl_parity_step"),
-        &BuildOptions::default(),
+        &BuildOptions::internal_core_ir(),
     )
     .expect("compile_wgsl_via_oracle must succeed");
 
@@ -89,7 +89,7 @@ fn phase20_naga_zero_float_and_negative_mutant_rejection() {
 fn phase20_1000_seed_parity_gpu_wasm_and_lean() {
     let oracle = OracleClient::discover(None).expect("wrela-oracle required");
     let src = bench_source();
-    let opts = BuildOptions::default();
+    let opts = BuildOptions::internal_core_ir();
 
     let built_wasm = compile_via_oracle(&oracle, &src, &opts).expect("Wasm compile failed");
     let built_wgsl = compile_wgsl_via_oracle(
@@ -253,7 +253,7 @@ fn phase20_parallel_tier_l_sdf_gpu_speedup_ge_10x() {
     let oracle = OracleClient::discover(None).expect("wrela-oracle required");
     let src = bench_source();
     let built_wasm =
-        compile_via_oracle(&oracle, &src, &BuildOptions::default()).expect("Wasm compile failed");
+        compile_via_oracle(&oracle, &src, &BuildOptions::internal_core_ir()).expect("Wasm compile failed");
     let host = WrelaHost::new_default().expect("WrelaHost init failed");
     let module = host.compile(&built_wasm.wasm_bytes).expect("Wasmtime compile failed");
     let mut wasm_inst = module.instantiate().expect("Wasmtime instantiate failed");
@@ -342,7 +342,7 @@ fn phase20_perceptual_4k_sdf_observe_zero_state_hash_drift() {
         &oracle,
         &src,
         Some("phase20_wgsl_parity_step"),
-        &BuildOptions::default(),
+        &BuildOptions::internal_core_ir(),
     )
     .expect("WGSL compile failed");
 
@@ -462,6 +462,7 @@ fn phase20_cli_build_wgsl_and_bench_gpu() {
         .args([
             "build",
             src.to_str().unwrap(),
+            "--internal-core-ir",
             "--target",
             "wgsl",
             "--out",
@@ -482,7 +483,7 @@ fn phase20_cli_build_wgsl_and_bench_gpu() {
     let _ = std::fs::remove_file(&out_wgsl);
 
     let bench_out = Command::new(wrela_bin)
-        .args(["bench", src.to_str().unwrap(), "--gpu"])
+        .args(["bench", src.to_str().unwrap(), "--internal-core-ir", "--gpu"])
         .output()
         .expect("wrela bench --gpu failed to spawn");
     assert!(

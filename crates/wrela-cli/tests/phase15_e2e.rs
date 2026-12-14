@@ -53,7 +53,8 @@ fn phase15_lightcone_and_distill_fuel_speedups_and_bit_exact_hash() {
             strict_prod: true,
             target: Some("apple-m4".to_string()),
             kernel: Some("phase15_lightcone_distill_step".to_string()),
-            ..Default::default()
+            internal_core_ir: true,
+                ..Default::default()
         },
     )
     .expect("strict-prod compile of phase15_lightcone_distill_bench must succeed");
@@ -194,7 +195,7 @@ fn phase15_strict_prod_10k_dst_and_dev_parity() {
     let client = oracle();
     let path = root.join("cartridges/bench/phase15_lightcone_distill_bench.Wrela");
 
-    let dev = compile_via_oracle(&client, &path, &BuildOptions::default()).unwrap();
+    let dev = compile_via_oracle(&client, &path, &BuildOptions::internal_core_ir()).unwrap();
     let prod = compile_via_oracle(
         &client,
         &path,
@@ -202,7 +203,8 @@ fn phase15_strict_prod_10k_dst_and_dev_parity() {
             strict_prod: true,
             target: Some("apple-m4".to_string()),
             kernel: Some("phase15_lightcone_distill_step".to_string()),
-            ..Default::default()
+            internal_core_ir: true,
+                ..Default::default()
         },
     )
     .unwrap();
