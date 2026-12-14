@@ -44,6 +44,8 @@ import WrelaSpec.LeechClifford
 import WrelaSpec.SheafMera
 import WrelaSpec.LandauerGodel
 import WrelaSpec.CompileWgsl
+import WrelaSpec.FlashEgg
+import WrelaSpec.ProofOfLife
 
 namespace WrelaSpec
 
@@ -4052,5 +4054,102 @@ theorem phase20_anti_vacuity_witnesses :
   have hord := wgsl_order_independent phase20CompatTasks (by decide) [0, 1, 2] [2, 0, 1] hperm phase20TinyMem
   exact ⟨hcomp, u64PairMul_exact _ _, by decide, by decide, hord.1, hord.2,
     by decide, by decide, by decide, by decide, by decide, by decide, by decide, by decide, by decide, by decide⟩
+
+/-! ## Phase 21 Anti-Vacuity Witnesses (`FlashEgg` & `ProofOfLife` IVC Lineage) -/
+
+private def phase21Brain0 : FactoredBrain :=
+  { proceduralGen := 0x0123456789ABCDEF#64
+    sharedMotifs  := [[1#8, 2#8, 3#8], [4#8, 5#8, 6#8]]
+    plasticDeltas := [⟨0, 1000#32, 0⟩, ⟨1, 2000#32, 0⟩, ⟨2, 500#32, 0⟩]
+    decayShift    := 3
+    curTick       := 0 }
+
+private def phase21Events : List SparseTickEvent :=
+  [none, some (0, 120#32), none, none, some (2, 77#32), none]
+
+private def phase21SlabA : FlashSlab :=
+  { slabId := 7, rowCount := 64, colCount := 256, slabBytes := 65536, payloadWord := 0x13572468#32 }
+
+private def phase21SlabB : FlashSlab :=
+  { slabId := 9, rowCount := 128, colCount := 256, slabBytes := 131072, payloadWord := 0xCAFEBABE#32 }
+
+private def phase21OversizedSlab : FlashSlab :=
+  { slabId := 99, rowCount := 512, colCount := 512, slabBytes := 524288, payloadWord := 0#32 }
+
+private def phase21FlashState0 : FlashDelayState :=
+  { curTick := 0
+    contractK := 2
+    accumHash := 0xcbf29ce484222325#64
+    cache := { maxSlabs := 2, entries := [] }
+    inflight := [] }
+
+private def phase21FlashReqs : List (Option FlashSlab) :=
+  [some phase21SlabA, none, some phase21SlabB, none, none]
+
+private def phase21Step0W : List Nat :=
+  mkWrelaStepWitness 10#32 5#32 100#32
+
+private def phase21Step1W : List Nat :=
+  let s1 := wrelaStepStateFn 10#32 5#32
+  let h1 := wrelaStepHashFn 100#32 s1
+  mkWrelaStepWitness s1 9#32 h1
+
+private def phase21GoodIvcProof : IvcProof :=
+  let s1 := wrelaStepStateFn 10#32 5#32
+  let h1 := wrelaStepHashFn 100#32 s1
+  let s2 := wrelaStepStateFn s1 9#32
+  let h2 := wrelaStepHashFn h1 s2
+  { seedState := 10#32
+    seedHash := 100#32
+    finalState := s2
+    finalHash := h2
+    inputs := [5#32, 9#32]
+    stepWitnesses := [phase21Step0W, phase21Step1W]
+    foldedWitness := fpVecFold phase21Step0W phase21Step1W 17
+    challenges := [17] }
+
+private def phase21TamperedIvcProof : IvcProof :=
+  -- Flip a single bit in finalHash -> MUST be rejected!
+  { phase21GoodIvcProof with finalHash := phase21GoodIvcProof.finalHash ^^^ 1#32 }
+
+private def phase21SkippedTickIvcProof : IvcProof :=
+  -- Drop tick 1 witness while claiming 2 inputs -> MUST be rejected!
+  { phase21GoodIvcProof with stepWitnesses := [phase21Step0W] }
+
+/-- **Phase 21 Anti-Vacuity Witnesses**:
+    1. Positive witnesses:
+       - `lazyRunEvents` and `denseRunEvents` produce bit-identical materialized
+         `FactoredBrain` and `factoredBrainHash` (non-trivial decay across idle ticks),
+       - `flashDelayRun` produces bit-identical `accumHash` under fast (`lat = 1`)
+         vs slow (`lat = 999`) physical latency schedules,
+       - `holoFlashBypassDefect.run` skips SSD I/O on `defectMask = 0` and falls back
+         to exact cold slab read on `defectMask != 0`,
+       - `phase21GoodIvcProof` passes `verifyIvcProof = true` with folded CCS witness
+         satisfied over `F_{2^61-1}`!
+    2. Negative mutant rejection witnesses:
+       - `flashSlabSizeValid` rejects oversized 512 KB slab,
+       - `verifyIvcProof` REJECTS single-bit tampered hash AND skipped-tick trace! -/
+theorem phase21_anti_vacuity_witnesses :
+    factoredBrainHash (lazyRunEvents phase21Brain0 phase21Events) =
+      factoredBrainHash (denseRunEvents phase21Brain0 phase21Events) ∧
+    (flashDelayRun (fun _ => 1) phase21FlashState0 phase21FlashReqs).accumHash =
+      (flashDelayRun (fun _ => 999) phase21FlashState0 phase21FlashReqs).accumHash ∧
+    holoFlashBypassDefect.run ⟨7, 0#32, 0x13572468#32, 0x13572468#32⟩ = 0x13572468#32 ∧
+    holoFlashBypassDefect.run ⟨7, 1#32, 0x00000000#32, 0x13572468#32⟩ = 0x13572468#32 ∧
+    flashSlabSizeValid phase21SlabA = true ∧
+    flashSlabSizeValid phase21OversizedSlab = false ∧
+    ccsSatisfied wrelaStepCcs phase21Step0W = true ∧
+    ccsSatisfied wrelaStepCcs (fpVecFold phase21Step0W phase21Step1W 17) = true ∧
+    verifyIvcProof phase21GoodIvcProof = true ∧
+    verifyIvcProof phase21TamperedIvcProof = false ∧
+    verifyIvcProof phase21SkippedTickIvcProof = false := by
+  have hlazy := (lazy_decay_equiv_dense phase21Brain0 phase21Events (by
+    intro n hn
+    simp only [phase21Brain0, List.mem_cons, List.not_mem_nil, or_false] at hn
+    rcases hn with rfl | rfl | rfl <;> rfl)).2.2
+  have hdelay := (flash_delay_contract_deterministic (fun _ => 1) (fun _ => 999)
+    phase21FlashState0 phase21FlashReqs).1
+  exact ⟨hlazy, hdelay, by decide, by decide, by decide, by decide,
+    by decide, by decide, by decide, by decide, by decide⟩
 
 end WrelaSpec

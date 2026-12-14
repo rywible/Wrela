@@ -1,0 +1,37 @@
+// Phase 21 Deterministic Seed Bundle & IVC Proof-of-Lineage Reference Cartridge.
+// Exercises FactoredBrain lazy-decay integer dynamics, HoloTree defectMask bypass,
+// and deterministic stateHash evolution across AuditWasm and AuditWGSL.
+
+@pure fn lazy_decay_step(v: i32) -> i32 {
+    let shr: i32 = (v >> 3) & 536870911;
+    return v - shr;
+}
+
+@step fn phase21_egg_ivc_step() -> i32 {
+    let tick: i32 = state[0] + 1;
+    state[0] = tick;
+
+    let acc: i32 = state[4];
+    let i: i32 = 0;
+    while (i < 16) {
+        let off: i32 = 16 + (i * 4);
+        let inp_w: i32 = input[off];
+        let cur: i32 = state[off];
+        let decayed: i32 = 0;
+        decayed = lazy_decay_step(cur);
+        // Sparse wake condition: update neuron when input bit 0 is set, else preserve decayed value
+        let next_v: i32 = decayed;
+        if ((inp_w & 1) != 0) {
+            next_v = decayed + ((inp_w >> 1) & 1023) + 1;
+        }
+        state[off] = next_v;
+        output[off] = next_v;
+        acc = (acc * 16777619) ^ (next_v + tick + i);
+        i = i + 1;
+    }
+
+    state[4] = acc;
+    output[0] = tick;
+    output[4] = acc;
+    return acc;
+}
