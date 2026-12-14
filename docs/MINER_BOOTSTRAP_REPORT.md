@@ -27,12 +27,12 @@ Measured locally on **Apple M4 (`Metal`, `used_gpu = true`)** via `wrela mine --
 | Hardware Adapter | `Apple M4 (Metal)` | `Apple M4 (Metal)` | Local `wgpu` GPU |
 | Candidates Evaluated | `262,144` (4 × 65,536) | `262,144` (3 + 1 resumed) | — |
 | Total GPU Input Evals (incl. grew bank `64 -> 65`) | `16,973,824` | `16,973,824` | — |
-| Total GPU Compute Wall Time | `8,209 µs` | `9,838 µs` | — |
-| **Candidate Falsification Throughput** | **`31,933,731` cands/sec** | **`26,646,066` cands/sec** | Millions/sec |
-| **Input Evaluation Throughput** | **`2,067,709,099` evals/sec** | **`1,725,332,791` evals/sec** | > 1.7 B evals/sec |
-| **GPU Survivor Rate** | **`18 / 262,144` (`0.0069%`)** | **`18 / 262,144` (`0.0069%`)** | **`< 0.01%`** (PASS) |
-| **Lean 4 Certified Unique Rules** | **`13 / 14` unique proposals (`92.86%`)** | **`13 / 14` unique proposals (`92.86%`)** | 3-axiom kernel (`applyTier1`) |
-| **Lean Rejection + CEGIS Feedback** | `1 / 14` (`x * 2 -> x << 1`, Lean `evalRvsdgExpr` cex `0x40000001`) | `1 / 14` (`x * 2 -> x << 1`, cex `0x40000001`) | Appended to GPU bank (`64 -> 65`) |
+| Total GPU Compute Wall Time | `8,209 µs` | `7,995 µs` | — |
+| **Candidate Falsification Throughput** | **`31,933,731` cands/sec** | **`32,788,492` cands/sec** | Millions/sec |
+| **Input Evaluation Throughput** | **`2,067,709,099` evals/sec** | **`2,123,054,909` evals/sec** | > 2.0 B evals/sec |
+| **GPU Survivor Rate** | **`17 / 262,144` (`0.0065%`)** | **`17 / 262,144` (`0.0065%`)** | **`< 0.01%`** (PASS) |
+| **Lean 4 Certified Unique Rules** | **`13` unique certified rules** | **`13` unique certified rules** | 3-axiom kernel (`applyTier1`) |
+| **Lean Rejection + CEGIS Feedback** | `2` rejected (incl. `x * 2 -> x << 1`, Lean cex `0x40000001`; unproved identities return `cexX: null`) | `2` rejected (`0x40000001` appended to GPU bank `64 -> 65`) | Appended without eviction |
 | GPU vs CPU Differential Parity | `2,049 / 2,049` bit-exact (incl. empty-range rejection) | `2,049 / 2,049` bit-exact | Zero drift |
 
 ### 3.1 Certified Mined `i32` / Scalar Rules Across All 7 Target Domains

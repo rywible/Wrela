@@ -2453,7 +2453,7 @@ def certifyCandidateCmd (args : List String) : IO UInt32 := do
                       return 0
                   | none =>
                       let reason := "Lean kernel applyTier1 rejected candidate: no certified Tier1Rule proves lhs -> rhs"
-                      IO.println ("{\"ok\":true,\"certified\":false,\"cexX\":2147483647,\"lhsVal\":0,\"rhsVal\":0,\"reason\":\"" ++
+                      IO.println ("{\"ok\":true,\"certified\":false,\"cexX\":null,\"lhsVal\":null,\"rhsVal\":null,\"reason\":\"" ++
                         escapeJson reason ++ "\"}")
                       return 0
       | _, _, _, _, _ => usage "certify-candidate --lhs-op N --lhs-imm Z --rhs-mode N --rhs-imm Z --aux-imm Z"
