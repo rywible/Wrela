@@ -295,7 +295,9 @@ world Phase24Cli {
   step bump(x: i32) -> i32 { x + 1 }
   dynamics physics @fast (locality: 1, rewind: landauer) {
     for a: Agent {
-      shear body[a].vel += 3;
+      let d = box1(body[a].pos);
+      let b = bump(d);
+      shear body[a].vel += b;
       shear body[a].pos += body[a].vel;
       push obs(body[a].pos);
     }
@@ -310,16 +312,22 @@ world Phase24Cli {
 WRELA
 "$EXE" lower-decl --source "$TMP/p24_world.Wrela" \
   --emit-wasm "$TMP/p24.wasm" --emit-wgsl "$TMP/p24.wgsl" --emit-tags "$TMP/p24.tags.json" \
-  --eval-state "000000001000000000000000" --ticks 3 > "$TMP/p24_low.json" || fail "lower-decl good exit"
+  --eval-state "000000001000000000000000" --ticks 3 --fuel 32768 > "$TMP/p24_low.json" || fail "lower-decl good exit"
 grep -q '"ok":true' "$TMP/p24_low.json" || fail "lower-decl good ok"
 grep -q '"wgslZeroFloatAudit":true' "$TMP/p24_low.json" || fail "lower-decl wgsl audit"
 grep -q '"declMatchesCore":true' "$TMP/p24_low.json" || fail "lower-decl decl==core parity"
 grep -q '"coreMatchesWgsl":true' "$TMP/p24_low.json" || fail "lower-decl core==wgsl parity"
+grep -q '"slotMap":{' "$TMP/p24_low.json" || fail "lower-decl slotMap json"
+grep -q '"wgslTaskPhases":' "$TMP/p24_low.json" || fail "lower-decl wgslTaskPhases json"
 grep -q '"landauerRewind":true' "$TMP/p24.tags.json" || fail "lower-decl tags landauer"
 "$EXE" lower-decl --source "$TMP/p24_world.Wrela" --eval-fn law_heat_total > "$TMP/p24_law.json" || fail "lower-decl eval law"
 grep -q '"nonInterfering":true' "$TMP/p24_law.json" || fail "lower-decl law noninterference"
 "$EXE" lower-decl --source "$TMP/p24_world.Wrela" --eval-fn probe_pos_sum > "$TMP/p24_probe.json" || fail "lower-decl eval probe"
 grep -q '"nonInterfering":true' "$TMP/p24_probe.json" || fail "lower-decl probe noninterference"
+if "$EXE" lower-decl --source "$TMP/p24_world.Wrela" --eval-state "ZZZZ" > "$TMP/p24_badhex.json"; then
+  fail "lower-decl malformed hex should fail"
+fi
+grep -q '"stage":"hex"' "$TMP/p24_badhex.json" || fail "lower-decl bad hex stage"
 if "$EXE" lower-decl --source "$TMP/p23_bad_shear.Wrela" > "$TMP/p24_bad.json"; then
   fail "lower-decl invalid world should fail"
 fi

@@ -94,8 +94,9 @@ impl SplitMix64 {
 }
 
 /// Deterministically synthesize a diverse valid `.Wrela 2.0` world exercising
-/// indices (`fin`, `morton3d`, `neighbors`), pools, multi-rate clocks, fields,
-/// entities, channels, shapes, cortices, steps, reversible `shear`, conserving
+/// indices (`fin`, `morton3d`, `neighbors`), pools, ALL multi-rate clocks
+/// (`@1x`, `@4x`, `@16x`, `@64x`, `delay`, `when`), fields, entities, channels,
+/// shapes + steps CALLED from dynamics, cortices, reversible `shear`, conserving
 /// `flux` with `prev`, `hold`, `law`, and `probe`.
 fn generate_random_decl_world(seed: u64) -> (String, Vec<u8>, Vec<u8>, u32) {
     let mut rng = SplitMix64::new(seed);
@@ -107,14 +108,21 @@ fn generate_random_decl_world(seed: u64) -> (String, Vec<u8>, Vec<u8>, u32) {
     };
     let agent_n = rng.range(1, 4);
     let pool_cap = rng.range(2, 4);
-    let use_slow = rng.next_u64() % 2 == 0;
+    let slow_rate = match rng.next_u64() % 4 {
+        0 => Some("@4x"),
+        1 => Some("@16x"),
+        2 => Some("@64x"),
+        _ => None,
+    };
     let use_delay = rng.next_u64() % 3 == 0;
+    let use_when = rng.next_u64() % 3 == 0;
     let use_flux = rng.next_u64() % 5 != 0;
     let use_channels = rng.next_u64() % 2 == 0;
     let use_pool_ops = rng.next_u64() % 3 == 0;
     let use_shape = rng.next_u64() % 2 == 0;
     let use_cortex = rng.next_u64() % 2 == 0;
     let use_xor_shear = rng.next_u64() % 2 == 0;
+    let call_step_in_dyn = rng.next_u64() % 2 == 0;
 
     let mut s = String::new();
     s.push_str(&format!("world RandWorld{seed} {{\n"));
@@ -123,18 +131,24 @@ fn generate_random_decl_world(seed: u64) -> (String, Vec<u8>, Vec<u8>, u32) {
     s.push_str(&format!("  index Agent = fin({agent_n});\n"));
     s.push_str(&format!("  pool Items = active(max: {pool_cap});\n"));
     s.push_str("  clock fast = @1x;\n");
-    if use_slow {
-        s.push_str("  clock slow = @4x;\n");
+    if let Some(rate) = slow_rate {
+        s.push_str(&format!("  clock slow = {rate};\n"));
     }
     if use_delay {
         s.push_str(&format!("  clock late = delay {};\n", rng.range(1, 3)));
     }
+    if use_when {
+        s.push_str("  clock on_heat = when heat;\n");
+    }
     s.push_str("  field heat[Cell] : i32 = 0;\n");
-    if use_slow {
+    if slow_rate.is_some() {
         s.push_str("  field trace[Cell] : i32 = 0;\n");
     }
     if use_delay {
         s.push_str("  field bonus[Cell] : i32 = 0;\n");
+    }
+    if use_when {
+        s.push_str("  field triggered[Cell] : i32 = 0;\n");
     }
     s.push_str("  entity body[Agent] { pos : i32; vel : i32; }\n");
     if use_channels {
@@ -156,7 +170,7 @@ fn generate_random_decl_world(seed: u64) -> (String, Vec<u8>, Vec<u8>, u32) {
         rng.range(1, 9)
     ));
 
-    // Fast dynamics block
+    // Fast dynamics block (actively calls `shape room` and `step helper`!)
     let dv = rng.range(1, 15);
     let mask_k = rng.range(1, 31);
     let shift_k = rng.range(1, 3);
@@ -165,7 +179,22 @@ fn generate_random_decl_world(seed: u64) -> (String, Vec<u8>, Vec<u8>, u32) {
         s.push_str("    pop inp = cmd;\n");
     }
     s.push_str("    for a: Agent {\n");
-    if use_xor_shear {
+    if use_shape && call_step_in_dyn {
+        s.push_str("      let d_room = room(body[a].pos);\n");
+        s.push_str("      let h_step = helper(d_room);\n");
+        if use_xor_shear {
+            s.push_str("      shear body[a].vel ^= h_step;\n");
+        } else {
+            s.push_str("      shear body[a].vel += h_step;\n");
+        }
+    } else if call_step_in_dyn {
+        s.push_str("      let h_step = helper(body[a].pos);\n");
+        if use_xor_shear {
+            s.push_str("      shear body[a].vel ^= h_step;\n");
+        } else {
+            s.push_str("      shear body[a].vel += h_step;\n");
+        }
+    } else if use_xor_shear {
         s.push_str(&format!("      shear body[a].vel ^= {mask_k};\n"));
     } else {
         s.push_str(&format!("      shear body[a].vel += {dv};\n"));
@@ -199,7 +228,7 @@ fn generate_random_decl_world(seed: u64) -> (String, Vec<u8>, Vec<u8>, u32) {
     }
     s.push_str("  }\n");
 
-    if use_slow {
+    if slow_rate.is_some() {
         s.push_str("  dynamics slow_trace @slow (locality: 0, rewind: landauer) {\n");
         s.push_str("    for c: Cell { shear trace[c] ^= hold(heat[c]); }\n");
         s.push_str("  }\n");
@@ -209,6 +238,14 @@ fn generate_random_decl_world(seed: u64) -> (String, Vec<u8>, Vec<u8>, u32) {
         s.push_str("  dynamics delayed_step @late (locality: 0, rewind: landauer) {\n");
         s.push_str(&format!(
             "    for c: Cell {{ shear bonus[c] += {db}; }}\n"
+        ));
+        s.push_str("  }\n");
+    }
+    if use_when {
+        let dw = rng.range(1, 5);
+        s.push_str("  dynamics when_step @on_heat (locality: 0, rewind: landauer) {\n");
+        s.push_str(&format!(
+            "    for c: Cell {{ shear triggered[c] += {dw}; }}\n"
         ));
         s.push_str("  }\n");
     }
@@ -297,6 +334,33 @@ fn phase24_verbatim_simworld_lowers_and_matches_wasm_and_metal_gpu() {
 
     let layout = layout_from_json(&meta["layout"]);
     assert!(layout.valid(), "SimWorld layout must be valid: {layout:?}");
+    assert!(
+        meta["wgslTaskPhases"].as_u64().unwrap() >= 3,
+        "SimWorld must extract >= 3 parallel WGSL task phases (2 shears + 1 flux): {meta}"
+    );
+
+    // Extract ACTUAL allocated offsets from Lean's slotMap (zero guessed offsets!)
+    let heat_off = meta["slotMap"]["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["name"] == "heat")
+        .expect("heat field in slotMap")["off"]
+        .as_u64()
+        .unwrap() as usize;
+    let entity_off = |fld: &str| -> usize {
+        meta["slotMap"]["entityFields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["entity"] == "body" && e["field"] == fld)
+            .unwrap_or_else(|| panic!("body.{fld} in slotMap"))["off"]
+            .as_u64()
+            .unwrap() as usize
+    };
+    let pos_off = entity_off("pos");
+    let vel_off = entity_off("vel");
+    let belief_off = entity_off("belief");
 
     let wasm_bytes = std::fs::read(&wasm_path).unwrap();
     let wgsl_text = std::fs::read_to_string(&wgsl_path).unwrap();
@@ -306,20 +370,63 @@ fn phase24_verbatim_simworld_lowers_and_matches_wasm_and_metal_gpu() {
     let audit = validate_wgsl_zero_float(&wgsl_text).expect("naga zero-float audit on SimWorld");
     assert!(audit.zero_float_certified);
 
-    // 2. Execute SimWorld on Wasmtime (wrela-host) for 2 ticks
+    // 2. Execute SimWorld on Wasmtime (wrela-host): init_world -> law checks -> 2 ticks -> law checks
     let host = WrelaHost::with_layout(layout).expect("init WrelaHost with SimWorld layout");
     let module = host.compile(&wasm_bytes).expect("compile SimWorld AuditWasm");
     let mut inst = module
         .instantiate_with_layout(layout)
         .expect("instantiate SimWorld");
 
-    let mut init_state = vec![0u8; layout.state_bytes];
-    // Seed initial heat[0] = 1000, heat[1] = 200 (tick = 0 at offset 0..4)
-    init_state[4..8].copy_from_slice(&1000i32.to_le_bytes());
-    init_state[8..12].copy_from_slice(&200i32.to_le_bytes());
     let init_input = vec![0u8; layout.input_bytes];
     let initial_table = inst.table().to_vec();
+    inst.load_buffers(&vec![0u8; layout.state_bytes], &init_input)
+        .unwrap();
 
+    // Run lowered `init_world()` so all 262,144 cells of `heat` start at declared `initVal = 1000`
+    let r_init = inst.call_zero_args("init_world", 500_000_000).unwrap();
+    assert_eq!(r_init.return_val, Some(wrela_host::ReturnVal::I32(1)));
+    let mut init_state = inst.state().to_vec();
+    let heat0_init = i32::from_le_bytes(init_state[heat_off..heat_off + 4].try_into().unwrap());
+    assert_eq!(heat0_init, 1000, "init_world must initialize heat[0] = 1000");
+
+    // Verify `law_energy_closed` returns 1 when conserved and 0 when perturbed by 1!
+    let r_ec_ok = inst.call_zero_args("law_energy_closed", 500_000_000).unwrap();
+    assert_eq!(
+        r_ec_ok.return_val,
+        Some(wrela_host::ReturnVal::I32(1)),
+        "law_energy_closed must return 1 immediately after init_world"
+    );
+    let mut perturbed = init_state.clone();
+    perturbed[heat_off..heat_off + 4].copy_from_slice(&1001i32.to_le_bytes());
+    inst.load_buffers(&perturbed, &init_input).unwrap();
+    let r_ec_bad = inst.call_zero_args("law_energy_closed", 500_000_000).unwrap();
+    assert_eq!(
+        r_ec_bad.return_val,
+        Some(wrela_host::ReturnVal::I32(0)),
+        "law_energy_closed must detect +1 heat conservation violation"
+    );
+
+    // Verify `law_colony_truth` (`sheaf_h1(body[*].belief, Edge) == 0`) returns 1 uniform, 0 disagreeing!
+    inst.load_buffers(&init_state, &init_input).unwrap();
+    let r_ct_ok = inst.call_zero_args("law_colony_truth", 500_000_000).unwrap();
+    assert_eq!(
+        r_ct_ok.return_val,
+        Some(wrela_host::ReturnVal::I32(1)),
+        "law_colony_truth must return 1 when all agent beliefs agree"
+    );
+    let mut disagree = init_state.clone();
+    disagree[belief_off..belief_off + 4].copy_from_slice(&7i32.to_le_bytes());
+    inst.load_buffers(&disagree, &init_input).unwrap();
+    let r_ct_bad = inst.call_zero_args("law_colony_truth", 500_000_000).unwrap();
+    assert_eq!(
+        r_ct_bad.return_val,
+        Some(wrela_host::ReturnVal::I32(0)),
+        "law_colony_truth must return 0 when neighbor beliefs disagree"
+    );
+
+    // Seed a zero-sum thermal gradient at the REAL heat_off (heat[0]=1400, heat[1]=600; total unchanged!)
+    init_state[heat_off..heat_off + 4].copy_from_slice(&1400i32.to_le_bytes());
+    init_state[heat_off + 4..heat_off + 8].copy_from_slice(&600i32.to_le_bytes());
     inst.load_buffers(&init_state, &init_input).unwrap();
     let hash_before = inst.state_hash();
 
@@ -330,26 +437,53 @@ fn phase24_verbatim_simworld_lowers_and_matches_wasm_and_metal_gpu() {
     }
     let wasm_hash = inst.state_hash();
     let wasm_output = inst.output().to_vec();
+    let post_state = inst.state().to_vec();
     assert_eq!(wasm_ret, 2, "SimWorld tick counter must advance to 2");
     assert_ne!(wasm_hash, hash_before, "SimWorld stateHash must change");
 
-    // 3. Verify lowered `law_energy_closed` and `law_colony_truth` are strictly non-interfering
+    // Verify genuine physics evolution:
+    // - Tick 1: pos=0, room(0)=1 > 0 -> accel(0,1)=-32 -> vel=-32
+    // - Tick 2: pos=-32, room(-32)=-8 <= 0 -> accel(-32,-8)=+256 -> vel=+224
+    // - Heat diffused from cell 0 (1400 -> 1325 -> ...) while total energy stayed EXACTLY conserved!
+    let pos0_after = i32::from_le_bytes(post_state[pos_off..pos_off + 4].try_into().unwrap());
+    let vel0_after = i32::from_le_bytes(post_state[vel_off..vel_off + 4].try_into().unwrap());
+    let heat0_after = i32::from_le_bytes(post_state[heat_off..heat_off + 4].try_into().unwrap());
+    assert_eq!(pos0_after, -32, "SimWorld body[0].pos must advance via real shape_room + step_accel");
+    assert_eq!(vel0_after, 224, "SimWorld body[0].vel must bounce from -32 to +224 via real CSG room SDF");
+    assert_ne!(heat0_after, 1400, "SimWorld heat[0] must diffuse via antisymmetric flux");
+
+    // 3. Verify lowered `law_energy_closed` and `law_colony_truth` return 1 AND are strictly non-interfering
     for law_fn in ["law_energy_closed", "law_colony_truth"] {
         let h0 = inst.state_hash();
         let o0 = inst.output().to_vec();
-        inst.call_zero_args(law_fn, 500_000_000)
+        let r_law = inst
+            .call_zero_args(law_fn, 500_000_000)
             .unwrap_or_else(|e| panic!("call {law_fn} failed: {e}"));
         assert_eq!(
-            inst.state_hash(),
-            h0,
-            "{law_fn} must not modify stateHash"
+            r_law.return_val,
+            Some(wrela_host::ReturnVal::I32(1)),
+            "{law_fn} must still hold (return 1) after 2 ticks of flux + physics"
         );
+        assert_eq!(inst.state_hash(), h0, "{law_fn} must not modify stateHash");
         assert_eq!(inst.output(), o0.as_slice(), "{law_fn} must not modify output");
     }
-    // Verify auxiliary lowered functions exist and run cleanly
-    inst.call_zero_args("shape_room", 1_000_000).unwrap();
-    inst.call_zero_args("step_accel", 1_000_000).unwrap();
-    inst.call_zero_args("step_run_desk_vm", 1_000_000).unwrap();
+
+    // Verify concrete return values of auxiliary lowered functions (never discarded!)
+    let r_room = inst.call_zero_args("shape_room", 1_000_000).unwrap();
+    assert_eq!(r_room.return_val, Some(wrela_host::ReturnVal::I32(1)), "shape_room(0) == 1");
+    let r_accel = inst.call_zero_args("step_accel", 1_000_000).unwrap();
+    assert_eq!(r_accel.return_val, Some(wrela_host::ReturnVal::I32(256)), "step_accel(0, 0) == 256");
+    let r_vm = inst.call_zero_args("step_run_desk_vm", 1_000_000).unwrap();
+    assert_eq!(r_vm.return_val, Some(wrela_host::ReturnVal::I32(64)), "step_run_desk_vm(0, 0) == 64");
+    let r_mind = inst.call_zero_args("cortex_mind", 1_000_000).unwrap();
+    let mind_act = match r_mind.return_val {
+        Some(wrela_host::ReturnVal::I32(v)) => v,
+        other => panic!("unexpected cortex_mind return: {other:?}"),
+    };
+    assert!(
+        (65_536..=1_048_576).contains(&mind_act),
+        "cortex_mind active count {mind_act} must be clamped inside [65536, 1048576]"
+    );
 
     // 4. Execute the SAME SimWorld AuditWGSL shader on real Apple Metal WebGPU (`wrela-gpu`)
     let mut gpu =
@@ -369,6 +503,69 @@ fn phase24_verbatim_simworld_lowers_and_matches_wasm_and_metal_gpu() {
         gpu_output, wasm_output,
         "SimWorld GPU vs Wasmtime output bytes mismatch"
     );
+
+    // 5. Full 5-way parity (`evalDeclStep == evalStep == evalWgslStep == Wasmtime == Metal GPU`)
+    // on a scaled SimWorld twin preserving ALL SimWorld constructs (`morton3d(2)`, `room`, `mind`,
+    // `run_desk_vm`, `accel`, `physics` calling `room`/`accel`, `flux`, `energy_closed`, `colony_truth`)!
+    let scaled_sim = simworld_src
+        .replace("morton3d(64)", "morton3d(2)")
+        .replace("active(max: 128)", "active(max: 4)")
+        .replace("active(max: 256)", "active(max: 8)");
+    let scaled_src_path = dir.join("SimWorldScaled.Wrela");
+    let scaled_wasm_path = dir.join("SimWorldScaled.wasm");
+    let scaled_wgsl_path = dir.join("SimWorldScaled.wgsl");
+    std::fs::write(&scaled_src_path, &scaled_sim).unwrap();
+    let scaled_out = Command::new(oracle_bin())
+        .args([
+            "lower-decl",
+            "--source",
+            scaled_src_path.to_str().unwrap(),
+            "--emit-wasm",
+            scaled_wasm_path.to_str().unwrap(),
+            "--emit-wgsl",
+            scaled_wgsl_path.to_str().unwrap(),
+            "--ticks",
+            "3",
+            "--fuel",
+            "65536",
+        ])
+        .output()
+        .expect("run 5-way parity on scaled SimWorld");
+    assert!(
+        scaled_out.status.success(),
+        "scaled SimWorld lower-decl failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&scaled_out.stdout),
+        String::from_utf8_lossy(&scaled_out.stderr)
+    );
+    let smeta: serde_json::Value =
+        serde_json::from_str(String::from_utf8(scaled_out.stdout).unwrap().trim()).unwrap();
+    assert_eq!(smeta["ok"], true);
+    assert_eq!(smeta["declMatchesCore"], true, "SimWorldScaled evalDeclStep != evalStep: {smeta}");
+    assert_eq!(smeta["coreMatchesWgsl"], true, "SimWorldScaled evalStep != evalWgslStep: {smeta}");
+    assert_eq!(smeta["declRet"], 3);
+    let slayout = layout_from_json(&smeta["layout"]);
+    let swasm = std::fs::read(&scaled_wasm_path).unwrap();
+    let swgsl = std::fs::read_to_string(&scaled_wgsl_path).unwrap();
+    let shost = WrelaHost::with_layout(slayout).unwrap();
+    let smod = shost.compile(&swasm).unwrap();
+    let mut sinst = smod.instantiate_with_layout(slayout).unwrap();
+    let stbl = sinst.table().to_vec();
+    let sinit_st = vec![0u8; slayout.state_bytes];
+    let sinit_in = vec![0u8; slayout.input_bytes];
+    sinst.load_buffers(&sinit_st, &sinit_in).unwrap();
+    let mut swasm_ret = 0u32;
+    for _ in 0..3 {
+        let r = sinst.call_zero_args("step_world", 10_000_000).unwrap();
+        swasm_ret = r.return_val.unwrap().raw_bits() as u32;
+    }
+    let sdecl_hash = u64::from_str_radix(smeta["declStateHash"].as_str().unwrap(), 16).unwrap();
+    assert_eq!(swasm_ret, 3);
+    assert_eq!(sinst.state_hash(), sdecl_hash, "SimWorldScaled Wasmtime != evalDeclStep");
+    let mut sgpu = WrelaGpuHost::new(&swgsl, slayout, &stbl).unwrap();
+    sgpu.write_state(&sinit_st);
+    let sgpu_res = sgpu.step_ticks(&sinit_in, 3).unwrap();
+    assert_eq!(sgpu_res.ret_lo, 3);
+    assert_eq!(sgpu_res.state_hash, sdecl_hash, "SimWorldScaled Metal GPU != evalDeclStep");
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -494,6 +691,20 @@ fn phase24_1000_random_worlds_5way_differential_parity() {
             wasm_out, decl_out,
             "seed {seed}: Wasmtime output != evalDeclStep output"
         );
+
+        // Also verify law_* and probe_* non-interference across 50 sampled random worlds!
+        if seed % 20 == 0 {
+            let lh0 = inst.state_hash();
+            let lo0 = inst.output().to_vec();
+            inst.call_zero_args("law_heat_sum", 1_000_000)
+                .unwrap_or_else(|e| panic!("seed {seed}: law_heat_sum failed: {e}"));
+            assert_eq!(inst.state_hash(), lh0, "seed {seed}: law_heat_sum mutated state");
+            assert_eq!(inst.output(), lo0.as_slice(), "seed {seed}: law_heat_sum mutated output");
+            inst.call_zero_args("probe_pos_total", 1_000_000)
+                .unwrap_or_else(|e| panic!("seed {seed}: probe_pos_total failed: {e}"));
+            assert_eq!(inst.state_hash(), lh0, "seed {seed}: probe_pos_total mutated state");
+            assert_eq!(inst.output(), lo0.as_slice(), "seed {seed}: probe_pos_total mutated output");
+        }
 
         // Backend 5a: `naga` strict zero-float WGSL AST validation on ALL 1,000 worlds
         let audit = validate_wgsl_zero_float(&wgsl_text)
@@ -690,7 +901,7 @@ world BadIdx {
   }
 }
 "#,
-            "index-bounds",
+            Some("index-bounds"),
         ),
         (
             "bad_shear",
@@ -704,7 +915,7 @@ world BadShear {
   }
 }
 "#,
-            "shear-bijective",
+            Some("shear-bijective"),
         ),
         (
             "bad_flux_live",
@@ -721,7 +932,7 @@ world BadFlux {
   }
 }
 "#,
-            "flux-conserving",
+            Some("flux-conserving"),
         ),
         (
             "bad_clock",
@@ -740,7 +951,49 @@ world BadClk {
   }
 }
 "#,
-            "clocks",
+            Some("clocks"),
+        ),
+        (
+            "unresolved_call",
+            r#"
+world BadCall {
+  index Cell = fin(4);
+  clock fast = @1x;
+  field heat[Cell] : i32 = 0;
+  dynamics d @fast (locality: 0, rewind: landauer) {
+    for c: Cell { let x = missing_fn(heat[c]); }
+  }
+}
+"#,
+            None,
+        ),
+        (
+            "undeclared_free_var",
+            r#"
+world BadFree {
+  index Cell = fin(4);
+  clock fast = @1x;
+  field heat[Cell] : i32 = 0;
+  dynamics d @fast (locality: 0, rewind: landauer) {
+    for c: Cell { let x = ghost_var + 1; }
+  }
+}
+"#,
+            None,
+        ),
+        (
+            "reserved_temp_name",
+            r#"
+world BadReserved {
+  index Cell = fin(4);
+  clock fast = @1x;
+  field heat[Cell] : i32 = 0;
+  dynamics d @fast (locality: 0, rewind: landauer) {
+    let __tick = 7;
+  }
+}
+"#,
+            None,
         ),
     ];
 
@@ -760,10 +1013,52 @@ world BadClk {
         let v: serde_json::Value =
             serde_json::from_str(String::from_utf8(out.stdout).unwrap().trim()).unwrap();
         assert_eq!(v["ok"], false, "case {name}: {v}");
-        assert_eq!(
-            v["firstFailure"], expected_fail,
-            "case {name}: wrong failure reason: {v}"
-        );
+        if let Some(exp) = expected_fail {
+            assert_eq!(
+                v["firstFailure"], exp,
+                "case {name}: wrong failure reason: {v}"
+            );
+        }
     }
+
+    // Also verify CLI strictly rejects malformed --eval-state hex and --fuel (no silent fallback!)
+    let valid_p = dir.join("ValidHexTest.Wrela");
+    std::fs::write(
+        &valid_p,
+        "world OkW { index Cell = fin(2); clock fast = @1x; field heat[Cell] : i32 = 0; dynamics d @fast (locality: 0, rewind: landauer) { for c: Cell { shear heat[c] += 1; } } }\n",
+    )
+    .unwrap();
+    let bad_hex = Command::new(oracle_bin())
+        .args([
+            "lower-decl",
+            "--source",
+            valid_p.to_str().unwrap(),
+            "--eval-state",
+            "ZZZZ",
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad_hex.status.success(), "malformed --eval-state hex must fail");
+    let v_hex: serde_json::Value =
+        serde_json::from_str(String::from_utf8(bad_hex.stdout).unwrap().trim()).unwrap();
+    assert_eq!(v_hex["ok"], false);
+    assert_eq!(v_hex["stage"], "hex");
+
+    let bad_fuel = Command::new(oracle_bin())
+        .args([
+            "lower-decl",
+            "--source",
+            valid_p.to_str().unwrap(),
+            "--fuel",
+            "not_a_number",
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad_fuel.status.success(), "malformed --fuel must fail");
+    let v_fuel: serde_json::Value =
+        serde_json::from_str(String::from_utf8(bad_fuel.stdout).unwrap().trim()).unwrap();
+    assert_eq!(v_fuel["ok"], false);
+    assert_eq!(v_fuel["stage"], "fuel");
+
     let _ = std::fs::remove_dir_all(&dir);
 }

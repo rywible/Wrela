@@ -1431,16 +1431,17 @@ def workerStep (tokens : List String) : Option (List String) :=
                         { base with
                           state := ofBytesList stPadded
                           input := ofBytesList inPadded }
+                      let fuel := Nat.max 16384 (L.stateBytes * 2)
                       let rec runTicks (k : Nat) (mD mC mW : Mem) (vD vC vW : Val) :
                           Option (Mem × Mem × Mem × Val × Val × Val) :=
                         match k with
                         | 0 => some (mD, mC, mW, vD, vC, vW)
                         | k' + 1 =>
                             match evalDeclStep prog mD,
-                                  evalStep res.core "step_world" mC 4096,
-                                  evalWgslStep res.wgsl "step_world" mW 4096 with
+                                  evalStep res.core "step_world" mC fuel,
+                                  evalWgslStep res.wgsl "step_world" mW fuel with
                             | some (mD', vD'), some (mC', _, vC'), some (mW', vW') =>
-                                runTicks k' mD' mC' mW' vD' vC' vW'
+                                runTicks k' mD' mC' mW' (.scalar vD') vC' vW'
                             | _, _, _ => none
                       let wasmBytes := compileDevLayoutBytes L false res.core
                       let wgslText := emitWgslText res.wgsl "step_world"
@@ -1469,7 +1470,7 @@ def workerStep (tokens : List String) : Option (List String) :=
                             "\",\"wasmHex\":\"" ++ hexEncode (byteList wasmBytes) ++
                             "\",\"wgsl\":\"" ++ escapeJson wgslText ++
                             "\",\"wgslZeroFloatAudit\":" ++ boolStr (wgslZeroFloatAudit res.wgsl) ++
-                            ",\"directLowerable\":" ++ boolStr (declProgDirectLowerable res.slotMap prog) ++
+                            ",\"directLowerable\":" ++ boolStr (progDirectLowerable res.slotMap prog) ++
                             ",\"ticks\":" ++ toString ticks ++
                             ",\"declStateHash\":\"" ++ hexU64 hD ++
                             "\",\"coreStateHash\":\"" ++ hexU64 hC ++
@@ -1753,12 +1754,43 @@ def lowerTagsJson (t : LowerTags) : String :=
   ",\"landauerRewind\":" ++ boolStr t.landauerRewind ++
   ",\"parallelCommutative\":" ++ boolStr t.parallelCommutative ++ "}"
 
+/-- Render `DeclSlotMap` allocated segment byte offsets as JSON so callers never hardcode offsets. -/
+def slotMapJson (sm : DeclSlotMap) : String :=
+  let fieldsJ := "[" ++ String.intercalate "," (sm.fields.map fun fs =>
+    "{\"name\":\"" ++ escapeJson fs.name ++ "\",\"off\":" ++ toString fs.off ++
+    ",\"card\":" ++ toString fs.card ++ ",\"bytes\":" ++ toString fs.bytes ++
+    ",\"initVal\":" ++ toString fs.initVal ++ "}") ++ "]"
+  let entJ := "[" ++ String.intercalate "," (sm.entityFields.map fun efs =>
+    "{\"entity\":\"" ++ escapeJson efs.entityName ++ "\",\"field\":\"" ++ escapeJson efs.fieldName ++
+    "\",\"off\":" ++ toString efs.off ++ ",\"card\":" ++ toString efs.card ++
+    ",\"bytes\":" ++ toString efs.bytes ++ "}") ++ "]"
+  let poolsJ := "[" ++ String.intercalate "," (sm.pools.map fun ps =>
+    "{\"name\":\"" ++ escapeJson ps.name ++ "\",\"countOff\":" ++ toString ps.countOff ++
+    ",\"activeOff\":" ++ toString ps.activeOff ++ ",\"dataOff\":" ++ toString ps.dataOff ++
+    ",\"maxCap\":" ++ toString ps.maxCap ++ "}") ++ "]"
+  let chansJ := "[" ++ String.intercalate "," (sm.channels.map fun cs =>
+    "{\"name\":\"" ++ escapeJson cs.name ++ "\",\"headOff\":" ++ toString cs.headOff ++
+    ",\"dataOff\":" ++ toString cs.dataOff ++ ",\"cap\":" ++ toString cs.cap ++
+    ",\"isOutput\":" ++ boolStr (cs.dir == .output) ++ "}") ++ "]"
+  let corticesJ := "[" ++ String.intercalate "," (sm.cortices.map fun cs =>
+    "{\"name\":\"" ++ escapeJson cs.name ++ "\",\"stateOff\":" ++ toString cs.stateOff ++
+    ",\"tableOff\":" ++ toString cs.tableOff ++ "}") ++ "]"
+  let shapesJ := "[" ++ String.intercalate "," (sm.shapes.map fun ss =>
+    "{\"name\":\"" ++ escapeJson ss.name ++ "\",\"tableOff\":" ++ toString ss.tableOff ++ "}") ++ "]"
+  "{\"usedStateBytes\":" ++ toString sm.usedStateBytes ++
+  ",\"fields\":" ++ fieldsJ ++
+  ",\"entityFields\":" ++ entJ ++
+  ",\"pools\":" ++ poolsJ ++
+  ",\"channels\":" ++ chansJ ++
+  ",\"cortices\":" ++ corticesJ ++
+  ",\"shapes\":" ++ shapesJ ++ "}"
+
 /-- Phase 24: certified declarative lowering CLI
     (`lower-decl --source F [--emit-wasm P] [--emit-wgsl P] [--emit-tags P]
-      [--eval-state HEX] [--eval-input HEX] [--ticks N] [--eval-fn NAME]`). -/
+      [--eval-state HEX] [--eval-input HEX] [--ticks N] [--fuel N] [--eval-fn NAME]`). -/
 def lowerDeclCmd (args : List String) : IO UInt32 := do
   match flagVal args "--source" with
-  | none => usage "lower-decl --source F [--emit-wasm P] [--emit-wgsl P] [--emit-tags P] [--eval-state HEX] [--eval-input HEX] [--ticks N] [--eval-fn NAME]"
+  | none => usage "lower-decl --source F [--emit-wasm P] [--emit-wgsl P] [--emit-tags P] [--eval-state HEX] [--eval-input HEX] [--ticks N] [--fuel N] [--eval-fn NAME]"
   | some sp => do
       match ← readFileBytes sp with
       | none => do
@@ -1787,6 +1819,7 @@ def lowerDeclCmd (args : List String) : IO UInt32 := do
                       let wasmBytes := compileDevLayoutBytes L false res.core
                       let wgslText := emitWgslText res.wgsl "step_world"
                       let tagsStr := lowerTagsJson res.tags
+                      let smStr := slotMapJson res.slotMap
                       match flagVal args "--emit-wasm" with
                       | some wp => IO.FS.writeBinFile wp wasmBytes
                       | none => pure ()
@@ -1800,17 +1833,42 @@ def lowerDeclCmd (args : List String) : IO UInt32 := do
                       let wantEval := (flagVal args "--eval-state").isSome ||
                         (flagVal args "--eval-input").isSome ||
                         (flagVal args "--ticks").isSome ||
+                        (flagVal args "--fuel").isSome ||
                         (flagVal args "--eval-fn").isSome
                       let mut evalExtra := ""
                       if wantEval then
-                        let stBs := match (flagVal args "--eval-state").bind hexDecode with
-                          | some xs => xs
-                          | none => []
-                        let inBs := match (flagVal args "--eval-input").bind hexDecode with
-                          | some xs => xs
-                          | none => []
-                        let nTicks := ((flagVal args "--ticks").bind parseNat).getD 1
-                        let ticks := if nTicks == 0 then 1 else nTicks
+                        let stBs ← match flagVal args "--eval-state" with
+                          | none => pure []
+                          | some hx =>
+                              match hexDecode hx with
+                              | some xs => pure xs
+                              | none => do
+                                  IO.println "{\"ok\":false,\"stage\":\"hex\",\"flag\":\"--eval-state\"}"
+                                  IO.Process.exit 1
+                        let inBs ← match flagVal args "--eval-input" with
+                          | none => pure []
+                          | some hx =>
+                              match hexDecode hx with
+                              | some xs => pure xs
+                              | none => do
+                                  IO.println "{\"ok\":false,\"stage\":\"hex\",\"flag\":\"--eval-input\"}"
+                                  IO.Process.exit 1
+                        let fuel ← match flagVal args "--fuel" with
+                          | none => pure (Nat.max 16384 (L.stateBytes * 2))
+                          | some fs =>
+                              match parseNat fs with
+                              | some n => pure (if n == 0 then 1 else n)
+                              | none => do
+                                  IO.println "{\"ok\":false,\"stage\":\"fuel\"}"
+                                  IO.Process.exit 1
+                        let nTicks ← match flagVal args "--ticks" with
+                          | none => pure 1
+                          | some ts =>
+                              match parseNat ts with
+                              | some n => pure (if n == 0 then 1 else n)
+                              | none => do
+                                  IO.println "{\"ok\":false,\"stage\":\"ticks\"}"
+                                  IO.Process.exit 1
                         let base := withTableLayout L res.core (defaultMemLayout L)
                         let stPadded := (stBs ++ List.replicate L.stateBytes 0).take L.stateBytes
                         let inPadded := (inBs ++ List.replicate L.inputBytes 0).take L.inputBytes
@@ -1820,7 +1878,7 @@ def lowerDeclCmd (args : List String) : IO UInt32 := do
                             input := ofBytesList inPadded }
                         match flagVal args "--eval-fn" with
                         | some fnName =>
-                            match evalStep res.core fnName m0 4096 with
+                            match evalStep res.core fnName m0 fuel with
                             | none => do
                                 IO.println ("{\"ok\":false,\"stage\":\"eval-fn\",\"fn\":\"" ++ escapeJson fnName ++ "\"}")
                                 IO.Process.exit 1
@@ -1831,7 +1889,8 @@ def lowerDeclCmd (args : List String) : IO UInt32 := do
                                 let o1 := hexEncode (byteList m1.output)
                                 let rNat := match rv with | .scalar b => b.toNat | _ => 0
                                 evalExtra := ",\"evalFn\":\"" ++ escapeJson fnName ++
-                                  "\",\"stateHashBefore\":\"" ++ hexU64 h0 ++
+                                  "\",\"fuel\":" ++ toString fuel ++
+                                  ",\"stateHashBefore\":\"" ++ hexU64 h0 ++
                                   "\",\"stateHashAfter\":\"" ++ hexU64 h1 ++
                                   "\",\"outputBefore\":\"" ++ o0 ++
                                   "\",\"outputAfter\":\"" ++ o1 ++
@@ -1844,12 +1903,12 @@ def lowerDeclCmd (args : List String) : IO UInt32 := do
                               | 0 => some (mD, mC, mW, vD, vC, vW)
                               | k' + 1 =>
                                   match evalDeclStep prog mD,
-                                        evalStep res.core "step_world" mC 4096,
-                                        evalWgslStep res.wgsl "step_world" mW 4096 with
+                                        evalStep res.core "step_world" mC fuel,
+                                        evalWgslStep res.wgsl "step_world" mW fuel with
                                   | some (mD', vD'), some (mC', _, vC'), some (mW', vW') =>
-                                      runTicks k' mD' mC' mW' vD' vC' vW'
+                                      runTicks k' mD' mC' mW' (.scalar vD') vC' vW'
                                   | _, _, _ => none
-                            match runTicks ticks m0 m0 m0 .voidVal .voidVal .voidVal with
+                            match runTicks nTicks m0 m0 m0 .voidVal .voidVal .voidVal with
                             | none => do
                                 IO.println "{\"ok\":false,\"stage\":\"eval-ticks\"}"
                                 IO.Process.exit 1
@@ -1863,7 +1922,8 @@ def lowerDeclCmd (args : List String) : IO UInt32 := do
                                 let rD := match vD with | .scalar b => b.toNat | _ => 0
                                 let rC := match vC with | .scalar b => b.toNat | _ => 0
                                 let rW := match vW with | .scalar b => b.toNat | _ => 0
-                                evalExtra := ",\"ticks\":" ++ toString ticks ++
+                                evalExtra := ",\"ticks\":" ++ toString nTicks ++
+                                  ",\"fuel\":" ++ toString fuel ++
                                   ",\"declStateHash\":\"" ++ hexU64 hD ++
                                   "\",\"coreStateHash\":\"" ++ hexU64 hC ++
                                   "\",\"wgslStateHash\":\"" ++ hexU64 hW ++
@@ -1885,8 +1945,10 @@ def lowerDeclCmd (args : List String) : IO UInt32 := do
                         "},\"wasmBytes\":" ++ toString (byteList wasmBytes).length ++
                         ",\"wgslBytes\":" ++ toString wgslText.utf8ByteSize ++
                         ",\"wgslZeroFloatAudit\":" ++ boolStr (wgslZeroFloatAudit res.wgsl) ++
-                        ",\"directLowerable\":" ++ boolStr (declProgDirectLowerable res.slotMap prog) ++
+                        ",\"directLowerable\":" ++ boolStr (progDirectLowerable res.slotMap prog) ++
+                        ",\"wgslTaskPhases\":" ++ toString (extractDeclWgslTaskPhases res.slotMap prog).length ++
                         ",\"fns\":" ++ jsonStrArray fnNames ++
+                        ",\"slotMap\":" ++ smStr ++
                         ",\"tags\":" ++ tagsStr ++ evalExtra ++ "}")
                       return 0
 
