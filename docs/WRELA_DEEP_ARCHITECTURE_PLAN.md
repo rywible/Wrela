@@ -7,6 +7,7 @@
 This plan defines Phases 33 to 39 of the Wrela compiler and toolchain.
 The plan replaces disconnected sidecar modules with five deep, unified abstractions.
 Each phase keeps the build green and keeps the axiom audit green at every commit.
+For the unified dimensional, `ObservePipe`, and Phase 40+ holographic operator design, see `docs/WRELA_UNIFIED_DIMENSIONAL_ARCHITECTURE.md`.
 
 This document follows the ASD-STE100 writing rules:
 - Use active voice.
@@ -47,6 +48,8 @@ All work in Phases 33 to 39 obeys five mandatory rules:
 | `BlanketScope` | Compile-time Markov-blanket capability scope that restricts agent dynamics to `sensorium[a]` and `mind[a, *]`. |
 | `IdxVal` | Typed in-bounds index value (`idx<Dom>`) that enables bounds-free indirect gather and scatter. |
 | `HTable` | Deterministic fixed-capacity open-addressed SoA hash table with bounded probe length `P`. |
+| `ObservePipe` | Read-only resolution-polymorphic `ParIR` observer that compiles to both agent `sensorium[a]` WHT tiles and human `RGBA8` scanout buffers. |
+| `ScanoutCert` | Compact `CertChecker` certificate that verifies resolution pyramid tiling, `DefectM` RGB bounds, and LOS occlusion invariance. |
 
 | Technical Verb | Exact Meaning |
 |---|---|
@@ -70,7 +73,7 @@ Direct code inspection identifies six root architectural defects across 164,011 
 | Repeated low-level proofs | `DeclAD.lean:110-220`, `DeclVerify.lean:62-250`, `DeclVerify.lean:1177-1258`, `CompileDevCore.lean:156-376`, and `DeclAbi.lean:713-718` re-prove `BitVec 32`, `List.getD`, `encodeLE`, and byte-slice frame lemmas. | Proof size grows linearly with each new pass. |
 | Missing expression type checker and 4B erasure | `DeclCheck.lean:2946-2986` omits value typing; `DeclLower.lean:284-300` allocates 4B `i32` for every field; `SimWorld.Wrela:86` passes `i32` to `shape room(p: vec3<fix16>)`. | Rich types in `DeclAbi.lean` remain unused in real lowering. |
 | Stubbed domain semantics | `DeclLower.lean:1136-1141` lowers `forEdge` to 1D `(u + rad) % card`; `:1750-1760` lowers `vec3Lit` to `x + y + z`; `:1943-2092` lowers `shape` to 1D `abs(p) - sum` and `cortex` to a 12-line counter; `:1142-1201` skips pool active masks and channel head updates. | `.Wrela 2.0` programs do not execute true 3D geometry, 3D stencils, or typed pools. |
-| Sidecar backends and synthetic dispatch | `EndToEndSound.lean:111-150` emits detached `parWgsl?`, `polyTile?`, and `simdLoops` beside scalar `wasmBytes`; `crates/wrela-tune/src/decl_dispatch.rs:157-360` runs solvers on hardcoded toy matrices and discards results. | Theorems do not connect parallel GPU, tiling, or SIMD code to `evalDeclStep`. |
+| Sidecar backends and synthetic dispatch | `EndToEndSound.lean:111-150` emits detached `parWgsl?`, `polyTile?`, and `simdLoops` beside scalar `wasmBytes`; `crates/wrela-tune/src/decl_dispatch.rs:157-360` runs solvers on hardcoded toy matrices and discards results; `crates/wrela-gpu/src/sdf_observe.rs:74-483` embeds a hand-written WGSL string outside Lean proofs. | Theorems do not connect parallel GPU, tiling, SIMD, or multi-resolution RGB scanout code to `evalDeclStep`. |
 | Fake RVSDG, unproved WGSL text, and slow CLI loop | `Rvsdg.lean:34-78` mirrors `CoreAST` 1-to-1; `CompileWgsl.lean:35-94` renames `CoreAST` without proving `emitWgslText`; `Cli.lean` (3,175 LOC) uses string JSON over subprocesses; `DeclParse.lean:1006` returns `Option` with zero spans. | E-graph rules only strip planted `+ 0` noise (`wrelac.Wrela:20-230`), and `.Wrela` debugging lacks diagnostics. |
 
 ### 2.2 External Research Foundations
@@ -101,10 +104,13 @@ Each target abstraction follows proven formal-methods and compiler literature:
        ╱ │ ╲
       ╱  │  ╲──▶ [WrelaVerify]  Inductive laws + Blanket-safe O(1) Nonlinear AD + DeclGodel Layer-A
      ╱   │
-    │    ▼  [Certified ParIR -> ParIR schedules: tune, PolyTileCert, LightCone, fusion]
+    │    ▼  [Certified ParIR -> ParIR schedules: tune, PolyTileCert, LightCone, ScanoutCert, fusion]
     │    │
     │    ├──▶ [WrelaBackends.Wgsl]  ParIR -> WgslIR -> emitWgslText  (decode_emit round-trip!)
-    │    │                          (@workgroup_size(256) + K-step var<workgroup> SRAM)
+    │    │                          ├─ Simulation: @workgroup_size(256) + K-step var<workgroup> SRAM
+    │    │                          └─ ObservePipe (read-only seg_state):
+    │    │                               ├─ Agent sensorium[a] (foveated LOS + WHT pyramid in SRAM)
+    │    │                               └─ Human scanout (multi-res SRAM upscale -> packed u32 RGBA8 -> copyBufferToTexture)
     │    ▼
     │  ScalarIR  (true SSA RVSDG: value IDs, memory token, v128 vector loops, egg rewrite trace)
     │    │
@@ -121,11 +127,11 @@ Each target abstraction follows proven formal-methods and compiler literature:
 |---|---|---|---|
 | 33 | `WrelaCore` (`MemRegion`, `WordRing`, `Diag`, `Codec`, `Cert`); split `lakefile.lean` into 5 libraries | None (zero CLI break) | All 374+ theorems pass; duplicate low-level lemmas removed from `DeclAD`/`DeclVerify` |
 | 34 | `WrelaLang` (`DeclSpanLex`, `DeclSpanParse`, `Topology`, `DeclModule`, `DeclElab`) | Update `SimWorld.Wrela` and `cartridges/std/*.Wrela` to pass strict typing | Bidirectional type + clock + `Topology.prod` + `IdxVal` + `BlanketScope` soundness |
-| 35 | `WrelaLang.SoaLayout` (promote `DeclAbi`), `HTable`, `WrelaLang.DeclEval`, `CartridgeManifest` | Rewrite `cartridges/std/` as real importable modules (`geometry`, `cortex`, `htable`, `vsa`) | True SoA, `HTable`, `hv4k` VSA, `q15` phasors, 3D SDF LOS, `sheaf_h1`, pools, ring channels |
-| 36 | `WrelaIR.ParIR`, `ParLower`, `ParSchedule`; rebase `DeclWgslPar`, `DeclPolyTile`, `DeclSimd`, `DeclVerify`, `DeclAD`, `DeclGodel`, `LightCone` | Delete synthetic solvers in `decl_dispatch.rs`; wire `PolyTileCert`, `parTopK`, `parLinearOp`, and `parSpeculate` | Zero sidecars: GPU, tiling, SIMD, `FormulaBank`, `DefectM`, laws, nonlinear AD, and `GodelSwitch` unify on `ParIR` |
-| 37 | `WrelaIR.ScalarIR`, `WrelaIR.ScalarRewrites`, `WrelaBackends.Wasm`, `WrelaBackends.WgslCodec`, `WrelaVerify.EndToEndV2` | Generate Rust `egg` rule table from Lean; update `crates/wrela-tune/src/egraph.rs` | Single zero-gap `wrela_v2_end_to_end_sound` theorem covering Wasm bytes and WGSL text |
-| 38 | Thin `Cli.lean` binary-framed `OracleFrame` worker over `WrelaCore.Codec` | Persistent `OracleWorker` client; manifest-driven `wrela-host`/`wrela-gpu`/`wrela-web`; `wrela check` & `wrela inspect` | `< 0.1 ms` warm pipe latency; `Cli.lean < 400` LOC; zero hardcoded segment offsets |
-| 39 | Prune retired 1.0 surface-only code paths; update `Audit.lean` and `check-axioms.sh` | Remove all planted dead math; add 5 core benchmarks + `EmbodiedWorld.Wrela` / `AgentMindV2.Wrela` | 6-way hardware parity; blind-control verification; report in `docs/WRELA_DEEP_ARCHITECTURE_REPORT.md` |
+| 35 | `WrelaLang.SoaLayout` (promote `DeclAbi`), `HTable`, `WrelaLang.DeclEval`, `CartridgeManifest` | Rewrite `cartridges/std/` as real importable modules (`geometry`, `cortex`, `htable`, `vsa`, `observe`) | True SoA, `HTable`, `hv4k` VSA, `q15` phasors, 3D SDF LOS, `ObservePipe` reference frame spec, `sheaf_h1`, pools, ring channels |
+| 36 | `WrelaIR.ParIR`, `ParLower`, `ParSchedule`; rebase `DeclWgslPar`, `DeclPolyTile`, `DeclSimd`, `DeclVerify`, `DeclAD`, `DeclGodel`, `LightCone`, `ScanoutCert` | Delete synthetic solvers in `decl_dispatch.rs`; wire `PolyTileCert`, `ScanoutCert`, `parTopK`, `parLinearOp`, and `parSpeculate` | Zero sidecars: GPU, tiling, multi-res `ObservePipe`, SIMD, `FormulaBank`, `DefectM`, laws, nonlinear AD, and `GodelSwitch` unify on `ParIR` |
+| 37 | `WrelaIR.ScalarIR`, `WrelaIR.ScalarRewrites`, `WrelaBackends.Wasm`, `WrelaBackends.WgslCodec`, `WrelaVerify.EndToEndV2` | Generate Rust `egg` rule table from Lean; update `crates/wrela-tune/src/egraph.rs` | Single zero-gap `wrela_v2_end_to_end_sound` theorem covering Wasm bytes, WGSL text, and multi-res `ObservePipe` scanout/occlusion |
+| 38 | Thin `Cli.lean` binary-framed `OracleFrame` worker over `WrelaCore.Codec` | Persistent `OracleWorker` client; manifest-driven `wrela-host`/`wrela-gpu`/`wrela-web`; replace hand-written `sdf_observe.rs` WGSL with compiled `ObservePipe` | `< 0.1 ms` warm pipe latency; `Cli.lean < 400` LOC; zero hardcoded segment offsets; zero-float `copyBufferToTexture` scanout |
+| 39 | Prune retired 1.0 surface-only code paths; update `Audit.lean` and `check-axioms.sh` | Remove all planted dead math; add 5 core benchmarks + `EmbodiedWorld.Wrela` / `AgentMindV2.Wrela` unified on `std/observe.Wrela` | 6-way hardware parity; bit-exact `frameHash` parity; compile-time blind-control proofs; report in `docs/WRELA_DEEP_ARCHITECTURE_REPORT.md` |
 
 ---
 
@@ -222,12 +228,12 @@ Stop all silent type erasure before lowering.
      - Fixed-point types (`fix16`, `q15`, `q12`, `bam16`) use explicit fixed-point shift rules.
 2. **`WrelaLang/Topology.lean` (Unified Spatial and Product Index Abstraction):**
    - Define `inductive BoundaryMode | clamp | wrap | zero`.
-   - Define `inductive SpaceKind | fin (n : Nat) | morton3d (side : Nat) | grid3d (nx ny nz : Nat) | prod (a b : SpaceKind)`.
+   - Define `inductive SpaceKind | fin (n : Nat) | morton2d (side : Nat) | grid2d (nx ny : Nat) | morton3d (side : Nat) | grid3d (nx ny nz : Nat) | prod (a b : SpaceKind)`.
    - Support product domains (`index AgentCol = Agent * Col;`) with a proved bijection `Fin (card a) × Fin (card b) ↔ Fin (card a * card b)`.
-   - Implement exact 3D Morton encode/decode (`morton3dEncode` and `morton3dDecode`) for power-of-two `side` with proved bijection theorems (`morton3d_decode_encode`, `morton3d_encode_decode`).
+   - Implement exact 2D and 3D Morton encode/decode (`morton2dEncode`/`morton2dDecode` and `morton3dEncode`/`morton3dDecode`) for power-of-two `side` with proved bijection theorems (`morton2d_decode_encode`, `morton2d_encode_decode`, `morton3d_decode_encode`, `morton3d_encode_decode`).
    - Implement `neighborList (sp : SpaceKind) (r : Nat) (b : BoundaryMode) (u : Nat) : List Nat` and `edgeList (sp : SpaceKind) (r : Nat) (b : BoundaryMode) : List (Nat × Nat)`.
    - Prove `edgeList_in_bounds`: every `(u, v) ∈ edgeList sp r b` satisfies `u < card sp ∧ v < card sp`.
-   - Prove `edgeList_chebyshev_bound`: for `morton3d`/`grid3d`, every `(u, v) ∈ edgeList sp r b` has 3D Chebyshev distance `≤ r`.
+   - Prove `edgeList_chebyshev_bound`: for `morton2d`/`grid2d`/`morton3d`/`grid3d`, every `(u, v) ∈ edgeList sp r b` has Chebyshev distance `≤ r`.
 3. **`WrelaLang/DeclModule.lean` (Parametric Modules and Imports):**
    - Support `module Name<type/index/const params> { ... }` and `import "std/geometry.Wrela" as Geom;`.
    - Implement deterministic acyclic `monomorphizeWorld : ModuleGraph → CheckM DeclProg` that expands imports and checks cycle freedom.
@@ -275,6 +281,8 @@ Replace every stubbed 1D/counter lowering in `DeclLower` with true 3D, multi-wor
 1. **`WrelaLang/SoaLayout.lean` (Single Authoritative Layout Engine):**
    - Allocate every `field`, `entity` column, `pool`, `channel`, and baked `table` directly via `flattenDeclTyCols` from `DeclAbi.lean`:
      - `vec3<T>` allocates three 64-byte-aligned SoA columns (`.x`, `.y`, `.z`) of exact `T` width.
+     - `fiber8<T>` allocates a contiguous 8-lane vector per element (`fiber8<i16>` = 16 B = `1 × v128`; `fiber8<i32>` = 32 B = `2 × vec4<u32>`) for register-native `WHT-8`, `Octonion`, and `E8` operations.
+     - `leech24` allocates three contiguous `fiber8<i16>` blocks (`48 B`) for Turyn/Golay `3 × 8D` storage and multi-modal sensory fibers.
      - `record { f1: T1; ... }` allocates one 64-byte-aligned column per leaf field.
      - `enum` allocates `.tag` (`u32`) plus exact-sized `.payload` byte column.
      - `hv4k` allocates 512-byte (32 × `v128`) contiguous slices per index.
@@ -300,17 +308,18 @@ Replace every stubbed 1D/counter lowering in `DeclLower` with true 3D, multi-wor
    - Evaluate `pushChan` (bounded drop-on-full or saturated count) and `popChan` (advancing `head` and returning `Option<T>`).
    - Evaluate `soacMap` (produces typed array), `soacReduce` (folds associative-commutative op), `soacScan` (exclusive/inclusive prefix array), and `soacScatter` (associative-commutative indexed accumulation).
    - Evaluate `hold(e)` by reading the last cached tick value from a dedicated clock-crossing shadow slot in `Segment.state`.
-   - Replace hardcoded `cortex` stub with importable stdlib modules (`std/cortex.Wrela`, `std/e8.Wrela`, `std/wht.Wrela`, `std/htable.Wrela`, `std/vsa.Wrela`) built from typed fields, `HTable`, `hv4k`, `idx<Dom>`, and multi-rate `dynamics`.
+   - Replace hardcoded `cortex` stub with importable stdlib modules (`std/cortex.Wrela`, `std/e8.Wrela`, `std/wht.Wrela`, `std/htable.Wrela`, `std/vsa.Wrela`, `std/observe.Wrela`) built from typed fields, `HTable`, `hv4k`, `idx<Dom>`, and multi-rate `dynamics`.
+   - Define a pure-integer reference pixel evaluator `evalExactFrame (p : TypedDeclProg) (m : Mem) (pose : Pga16Motor) (w h : Nat)` over 3D `sdf_raymarch` and `shape` shading, yielding deterministic `RGB8` bytes and a canonical `frameHash`.
 3. **`WrelaLang/CartridgeManifest.lean`:**
    - Emit a deterministic `CartridgeManifest` through `WrelaCore.Codec` and JSON.
-   - Include `MemoryLayout`, each named `SoaColumn`, each `channel`, each `probe`, each `law` status, and a 64-bit `abiHash`.
+   - Include `MemoryLayout`, each named `SoaColumn`, each `channel`, each `probe`, each `cold_bank` (`formula_slab`) descriptor, each `ObservePipe` resolution descriptor (packed `RGBA8` and WHT pyramid buffers), each `law` status, and a 64-bit `abiHash`.
 
 #### 5.3.3 Procedural Steps for Phase 35
 
 1. Promote `DeclAbi.lean` into `WrelaLang/SoaLayout.lean` using `WrelaCore.MemRegion` lenses.
-2. Implement `WrelaLang/DeclEval.lean` for true 3D `vec3`, 3D `shape`, 3D `Topology`, active pools, ring channels, SOACs, and `hold`.
+2. Implement `WrelaLang/DeclEval.lean` for true 3D `vec3`, 3D `shape`, `evalExactFrame`, 3D `Topology`, active pools, ring channels, SOACs, and `hold`.
 3. Implement `WrelaLang/CartridgeManifest.lean` with `Codec` round-trip proof.
-4. Rewrite `cartridges/std/` (`geometry`, `lattice`, `physics`, `cortex`, `htable`, `vsa`) as real importable `module` files.
+4. Rewrite `cartridges/std/` (`geometry`, `lattice`, `physics`, `cortex`, `htable`, `vsa`, `observe`) as real importable `module` files.
 5. Verify anti-vacuity witnesses for 3D SDF LOS, `HTable` probes, active pools, ring channels, `q15` phasors, and 512-byte `hv4k` VSA ops.
 6. Run `cd spec && lake build && ./check-axioms.sh`.
 
@@ -338,12 +347,12 @@ inductive ParStmt where
   | parMap       (dom : SpaceKind) (activePool? : Option PoolSlot) (inputs : List ColRef) (outputs : List ColRef) (kernel : PureKernel)
   | parShear     (dom : SpaceKind) (activePool? : Option PoolSlot) (target : ColRef) (op : ShearOp) (rhs : PureKernel)
   | parEdgeFlux  (topo : Topology) (field : ColRef) (amount : PureKernel)
-  | parStencil   (topo : Topology) (radius : Nat) (src dst : ColRef) (kernel : StencilKernel)
+  | parStencil   (topo : Topology) (radius : Nat) (src dst : ColRef) (kernel : StencilKernel) (tileCert? : Option PolyTileCert := none)
   | parReduce    (dom : SpaceKind) (op : ACBinOp) (init : Val) (src : PureKernel) (dst : ScalarSlot)
   | parScan      (dom : SpaceKind) (op : ACBinOp) (init : Val) (src : PureKernel) (dst : ColRef)
   | parScatter   (dom : SpaceKind) (op : ACBinOp) (dst : ColRef) (idxKernel valKernel : PureKernel)
   | parTopK      (dom : SpaceKind) (k : Nat) (scores : ColRef) (winners : ColRef)
-  | parLinearOp  (op : LinearOpKind) (table : TableRef) (src dst : ColRef)  -- fwht | blockSparseE8 | ttContract
+  | parLinearOp  (op : LinearOpKind) (table : TableRef) (src dst : ColRef)  -- fwht | blockSparseE8 | ttContract | turynLeech24 | octSpin8
   | coldSlabRead (bank : SlabBank) (blockIdx : PureKernel) (delayTicks : Nat) (dst : ColRef)
   | parSpeculate (fast : ParStmt) (syndrome : PureKernel) (exact : ParStmt) (eps : Nat)
   | snapshot     (srcCols : List ColRef) (scratchCols : List ColRef)
@@ -365,7 +374,7 @@ Prove `lowerToParIR_sound`: for every elaborated `TypedDeclProg`, `evalParIR (lo
 2. **Certified Polyhedral Time-Skewed SRAM Tiling (`WrelaIR/ParPolyTile.lean`):**
    - Instantiate `CertChecker (ParProg × Nat) PolyTileCert` directly on a `parStencil` (or `parEdgeFlux` on a `grid3d`/`morton3d` stencil) node inside `ParProg`!
    - Verify that `cert.grid*`, `cert.haloRadius`, and stencil weights match the actual `ParStmt` in `p` (closing the Phase 30 gap where `PolyTileCert` ignored `p`).
-   - Emit a `ParStmt.parTiledStencil` node executing `K` ticks in `≤ 16,384` B `var<workgroup>` SRAM.
+   - Attach the verified `PolyTileCert` (`tileCert? := some cert`) onto the `parStencil` node to execute `K` ticks in `≤ 16,384` B `var<workgroup>` SRAM while keeping `ParStmt` frozen at 14 constructors.
    - Prove `parPolyTile_sound`: one `K`-step tiled dispatch equals `K` sequential `evalParIR` ticks!
 3. **Certified `v128` SIMD Vectorization (`WrelaIR/ParToScalar.lean`):**
    - Lower contiguous `parMap`, `parShear`, `parReduce`, `parLinearOp`, and `hv4k` nodes into vectorized `v128` main loops (`i8x16`, `i16x8`, `i32x4`).
@@ -377,7 +386,7 @@ Prove `lowerToParIR_sound`: for every elaborated `TypedDeclProg`, `evalParIR (lo
 5. **Certified $O(1)$-Memory Nonlinear & Blanket-Safe Reversible AD (`WrelaVerify/ParAD.lean`):**
    - Implement `adTransformParIR : ParProg → ProbeName → CheckM ParProg` over nonlinear symplectic shears (`q += f(p)`), `parEdgeFlux`, and `parLinearOp` (self-adjoint `fwht`, `ttContract`, `blockSparseE8`).
    - Support piecewise-linear `clamp`/ReLU adjoints by recording 1-bit sign masks onto `LandauerTape`.
-   - Enforce `BlanketScope`: `adTransformParIR` accepts ONLY agent-internal models and rejects differentiation through external world physics (`§1.6`).
+   - Enforce `BlanketScope` via explicit `ADMode`: `ADMode.agentInternal` accepts ONLY agent-internal models and rejects differentiation through external world physics (`§1.6`); `ADMode.offlineDistill` is strictly forbidden inside runtime `dynamics` and reserved for offline `FormulaBank` operator distillation.
    - Preserve loop structure instead of unrolling scalar indices so `65,536+`-column cortical models keep `O(1)` state memory.
    - Prove `parAD_reconstructs_state`, `parAD_exact_jacobian`, `parAD_blanket_safe`, and `parAD_memory_constant`.
 6. **Rebasing `DeclGodel` (`GodelSwitch`), `LightCone`, and Real `tune` Schedules:**
@@ -385,14 +394,26 @@ Prove `lowerToParIR_sound`: for every elaborated `TypedDeclProg`, `evalParIR (lo
    - Rebase `LightCone` async region ticking (`dist(A, B) > 2 * r_step * k`) as a certified `ParIR → ParIR` schedule over `Topology`.
    - Compile `tune` directives (`poly_tile`, `light_cone`, `simd_width`, `wgsl_workgroup`, `fuse`) into certified `ParIR → ParIR` passes.
    - Delete synthetic toy solvers in `crates/wrela-tune/src/decl_dispatch.rs:157-360` and replace them with real `ParIR` certificate searchers.
+7. **Unified Multi-Resolution `ObservePipe` and `ScanoutCert` (`WrelaIR/ParObserve.lean`):**
+   - Express `ObservePipe` strictly through the frozen 14 `ParStmt` nodes (`parMap`, `parSpeculate`, `parLinearOp(fwht)`, `parTiledStencil`) with zero new IR primitives and zero sidecars.
+   - Instantiate `CertChecker (ParProg × ObserveTarget) ScanoutCert` to verify four guarantees:
+     1. **Read-Only Non-Interference:** `ObservePipe` binds `seg_state` strictly read-only and leaves `stateHash` bit-identical.
+     2. **Spatial-Resolution SRAM Fusion:** Coarse-to-fine tiling, `dot4I8Packed` upscaling, and integer sRGB LUT packing execute inside `≤ 16,384 B` `var<workgroup>` SRAM without intermediate 4K VRAM round-trips.
+     3. **Multi-Resolution `DefectM` Soundness:** Exact cone/interval tile collapse proves `ε = 0` bit-identical RGB bytes, while perceptual upscaling proves `L∞ ≤ δ` RGB LSBs against `evalExactFrame` whenever `delta == 0#32`, falling back to native resolution where `delta != 0#32`.
+     4. **Observational and Blanket Occlusion Equivalence (`State / ~_obs`):** Perturbing any object outside the raymarch LOS causal cone leaves `ObservePipe` output bit-identical. Combined with `BlanketScope`, this certifies blind controls (*Stone-Wall Occluded*, *Out-of-Range*) at compile time.
+   - Unify agent vision and human scanout through one resolution-polymorphic pipeline:
+     - **Agent `sensorium[a]`** runs foveated multi-resolution LOS and 2D WHT tiles (`parLinearOp fwht`) directly into `TierLCortexLive` SRAM without RGB materialization.
+     - **Human scanout** runs the same `ObservePipe` at display resolution (`720p/1080p → 4K`), decoding WHT tiles into a packed `u32` `RGBA8` storage buffer for float-free `copyBufferToTexture` presentation.
+     - **Multi-rate predictive coding and inspection:** `AgentMindV2` aligns `@slow` coarse WHT predictions and `@fast` residual defect predictions with internal `ParAD`, and human scanout renders `mind[a].predicted_sensorium` through the same verified WHT-to-RGB decoder.
 
 #### 5.4.4 Procedural Steps for Phase 36
 
 1. Implement `WrelaIR/ParIR.lean` and `WrelaIR/ParLower.lean` with `lowerToParIR_sound`.
 2. Rebase `DeclWgslPar`, `DeclPolyTile`, and `DeclSimd` onto `ParIR` as real passes.
-3. Rebase `DeclVerify` and `DeclAD` onto `ParIR` using `WrelaCore.Cert` and `WrelaCore.MemRegion`.
-4. Replace synthetic pass logic in `crates/wrela-tune/src/decl_dispatch.rs` with real `ParIR` certificate dispatch.
-5. Run `cd spec && lake build && ./check-axioms.sh && cargo test --offline`.
+3. Implement `WrelaIR/ParObserve.lean` and `ScanoutCert` over the frozen 14 `ParStmt` nodes.
+4. Rebase `DeclVerify` and `DeclAD` onto `ParIR` using `WrelaCore.Cert` and `WrelaCore.MemRegion`.
+5. Replace synthetic pass logic in `crates/wrela-tune/src/decl_dispatch.rs` with real `ParIR` certificate dispatch.
+6. Run `cd spec && lake build && ./check-axioms.sh && cargo test --offline`.
 
 #### 5.4.5 Phase 36 Exit Gate
 
@@ -428,7 +449,7 @@ Close the WGSL text round-trip gap so the top-level theorem covers raw `.wasm` b
      5. Strength reduction (magic division, power-of-two shifts, multiply-add/sub canonicalization, `v128` swizzle/XOR fusion).
    - Export the complete certified rule catalog and wire schema directly from Lean (`wrela-codegen`) to generate `crates/wrela-tune/src/generated_rules.rs` (eliminating manual drift with 3,333-line `egraph.rs`).
 3. **`WrelaBackends/WgslCodec.lean` (Closing the WGSL Text Gap):**
-   - Replace the 1-to-1 `CoreAST` rename in `CompileWgsl.lean` with a concrete `WgslIR` representing actual pure-integer W3C WGSL (`@group(0) @binding(i) var<storage>`, `@workgroup_size(256)`, `var<workgroup>`, `workgroupBarrier()`, `atomicAdd`, `u32`/`i32`/`vec4<u32>`).
+   - Replace the 1-to-1 `CoreAST` rename in `CompileWgsl.lean` with a concrete `WgslIR` representing actual pure-integer W3C WGSL: multi-entry `@compute` modules, 3D `@workgroup_size(wx, wy, wz)`, `@group(0) @binding(i) var<storage, read|read_write>`, `var<workgroup>`, `workgroupBarrier()`, `atomicAdd`/`atomicOr`, `countLeadingZeros`, `countOneBits`, `select`, and `u32`/`i32`/`vec4<u32>`.
    - Implement `emitWgslText : WgslIR → String` and `decodeWgslText : String → Option WgslIR`.
    - Prove **`decode_emit_wgsl`**: `wellFormedWgsl sh = true → decodeWgslText (emitWgslText sh) = some sh`!
    - Prove **`wgsl_text_zero_float`**: `wellFormedWgsl sh = true → wgslTextZeroFloatAudit (emitWgslText sh) = true`!
@@ -440,6 +461,7 @@ Close the WGSL text round-trip gap so the top-level theorem covers raw `.wasm` b
      3. `evalDeclSteps cart.typedProg m0 T`, `evalParIRSteps cart.parProg m0 T`, `evalWasmStepTicks wmod ... T`, and `evalWgslParTicks gmod ... T` (under ANY `List.Perm` GPU workgroup schedule) produce **bit-identical** `state`, `output`, `stateHash`, and return values.
      4. Every `law` and `probe` is strictly non-interfering, and every discharged `law` holds unconditionally for all `t : Nat`.
      5. Replacing `tune` blocks leaves all observable semantics bit-identical.
+     6. For every certified `ObservePipe` target `(pose, W, H, ScanoutCert)` and every `List.Perm` GPU workgroup schedule, executing the compiled observe WGSL leaves `stateHash` unchanged, matches `evalExactFrame` within its certified `DefectM` bound (`ε = 0` or `L∞ ≤ δ` RGB LSBs), yields bit-identical `frameHash` across Wasm and WebGPU, and preserves `BlanketScope` occlusion invariance (perturbations outside the LOS causal cone leave `sensorium[a]` and `AgentMindV2` bit-identical).
 
 #### 5.5.3 Procedural Steps for Phase 37
 
@@ -480,9 +502,10 @@ Remove hardcoded segment offsets in Rust runtimes, and ship fast `wrela check` a
      - `instance.push_channel("threshold_in", &msg_bytes)`
      - `instance.read_probe("total_pos")`
    - Verify `manifest.abi_hash` against the compiled module before execution.
+   - Replace the hand-written `PERCEPTUAL_4K_SDF_WGSL` string in `crates/wrela-gpu/src/sdf_observe.rs` with the Lean-compiled `ObservePipe` WGSL artifact. Present the packed `u32` `RGBA8` output buffer to the swapchain via raw `copyBufferToTexture` so zero float shaders run anywhere in the pipeline.
 3. **Interactive Devloop (`wrela check` and `wrela inspect`):**
    - `wrela check <file.Wrela>`: print ANSI spanned diagnostics with source lines, carets, error codes, and fix hints in `< 5 ms`.
-   - `wrela inspect <file.Wrela> --stage <elab|abi|par|ssa|wasm|wgsl|laws>`: print the `SoaLayout` table, `ParIR` passes, `v128` vectorization status, `var<workgroup>` SRAM bytes, and `PROVED ∀t` vs `RUNTIME-DST` badges.
+   - `wrela inspect <file.Wrela> --stage <elab|abi|par|observe|ssa|wasm|wgsl|laws>`: print the `SoaLayout` table, `ParIR` passes, `ObservePipe` resolution pyramids and `DefectM` bounds, `v128` vectorization status, `var<workgroup>` SRAM bytes, and `PROVED ∀t` vs `RUNTIME-DST` badges.
 
 #### 5.6.3 Procedural Steps for Phase 38
 
@@ -491,8 +514,9 @@ Remove hardcoded segment offsets in Rust runtimes, and ship fast `wrela check` a
 3. Update `crates/wrela-tune/src/oracle.rs` to decode `OracleFrame` directly and pool persistent `OracleWorker` sessions.
 4. Remove hand-rolled JSON parsing and ad-hoc subprocess spawns from `crates/wrela-cli` and `crates/wrela-tune`.
 5. Add `CartridgeManifest` typed accessors to `wrela-host`, `wrela-gpu`, and `wrela-web`.
-6. Implement `wrela check` and `wrela inspect` in `crates/wrela-cli`.
-7. Add E2E tests for `OracleFrame` round-trips, worker-vs-oneshot bit parity, manifest accessors, and spanned diagnostic formatting.
+6. Replace the hand-written WGSL string in `crates/wrela-gpu/src/sdf_observe.rs` with the compiled `ObservePipe` artifact and `copyBufferToTexture` scanout path.
+7. Implement `wrela check` and `wrela inspect` in `crates/wrela-cli`.
+8. Add E2E tests for `OracleFrame` round-trips, worker-vs-oneshot bit parity, `ObservePipe` `frameHash` parity, manifest accessors, and spanned diagnostic formatting.
 
 #### 5.6.4 Phase 38 Exit Gate
 
@@ -526,8 +550,9 @@ Publish an honest hardware-verified report.
 3. **Clean-Slate Cognitive Showcase (`cartridges/showcase/EmbodiedWorld.Wrela` + `AgentMindV2.Wrela`):**
    - Build a continuous 3D SDF multi-biome world with conserved `morton3d` light, heat, acoustic, and scent fields plus raymarched LOS occlusion.
    - Port unified `AgentMind v2` using only `21` raw body+sense commands and compile-time `BlanketScope` isolation.
-   - Wire `TierLCortexLive` (`parTopK` + `parLinearOp`), `DirectColReadout` (`idx<Col>`), `EmbodiedNeuroSymbolicCore` (`HTable` + `hv4k` + `q15` phasors), `WorkingMemorySubgoalStack`, internal `ParAD`, `MoralMindState`, and Layer-A `floor_guard`.
-   - Run all blind controls (Empty Room, Stone-Wall Occluded, Out-of-Range) on one unified CPU+GPU engine with `0 mJ` compile-time proof (`wrela prove`).
+   - Unify agent foveated vision (`16×16 → 64×64` WHT/LOS into `sensorium[a]`) and human 4K scanout (`1080p → 4K` packed `RGBA8`) on `std/observe.Wrela` (`ObservePipe`). Support rendering `mind[a].predicted_sensorium` through the same verified WHT-to-RGB decoder.
+   - Wire `TierLCortexLive` (`parTopK` + `parLinearOp` consuming WHT tiles directly in SRAM), `DirectColReadout` (`idx<Col>`), `EmbodiedNeuroSymbolicCore` (`HTable` + `hv4k` + `q15` phasors), `WorkingMemorySubgoalStack`, internal `ParAD`, `MoralMindState`, and Layer-A `floor_guard`.
+   - Verify all blind controls (Empty Room, Stone-Wall Occluded, Out-of-Range) on one unified CPU+GPU engine with `0 mJ` compile-time proofs (`wrela prove` + `ScanoutCert` LOS observational equivalence) and bit-exact `frameHash` parity across Wasmtime and Apple M4 Metal.
 4. **Legacy Pruning & Hygiene:**
    - Remove deprecated 1.0 imperative surface parser and renderer bloat. Move any required legacy tests into an `archive` library outside the default build.
    - Remove synthetic `wrelac.Wrela` `+ 0 * 1 ^ 0` loops and replace them with a real `.Wrela 2.0` SSA peephole pass cartridge.
@@ -559,7 +584,8 @@ Publish an honest hardware-verified report.
 | Binary `OracleFrame` protocol drift between Lean and Rust | Generate the Rust `OracleFrame` codec types directly from Lean (`wrela-codegen`) and test round-trips in CI. |
 | Large proof regressions while swapping `DeclLower` to `SoaLayout` and `ParIR` | Keep Phase 32 tests running behind a feature flag during Phases 34–36; switch the default pipeline only when `ParIR` passes 100% of E2E tests. |
 | WGSL text parser (`decodeWgslText`) complexity | Restrict `emitWgslText` to one canonical, deterministic, parenthesis-explicit grammar so `decodeWgslText` stays LL(1) and `< 500` lines. |
-| `ParIR` explosion from too many ad-hoc combinators | Freeze `ParStmt` to the 14 orthogonal nodes in Section 5.4.2; express domain libraries (`cortex`, `e8`, `wht`, `vsa`, `htable`, `physics`) as `.Wrela` `module`s instead of new compiler primitives. |
+| `ParIR` explosion from too many ad-hoc combinators | Freeze `ParStmt` to the 14 orthogonal nodes in Section 5.4.2; express domain libraries (`cortex`, `e8`, `wht`, `vsa`, `htable`, `physics`, `observe`) as `.Wrela` `module`s instead of new compiler primitives. |
+| Interval over-approximation in deep SDF raymarching loops | Use `HoloTree` Lipschitz cone bounds and tile-level `DefectM` fallback in `ScanoutCert` instead of pushing raw `[lo, hi]` interval arithmetic through unbounded `while` loops. |
 
 ---
 
