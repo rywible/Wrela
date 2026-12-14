@@ -419,7 +419,7 @@ Achieve certified, bit-exact pure-integer `4K @ 120–240 Hz` (and `8K @ 60–12
 Keep runtime `ObservePipe` strictly invariant to the offline asset source.
 Expose one `OfflineOracle` trait in `crates/wrela-tune/src/optical_miner.rs` supporting three offline inputs:
 1. **Procedural SDF Oracle:** Sample exact `.Wrela` procedural shapes and botanical skeletons directly.
-2. **Photogrammetry Ingest (`crates/wrela-tune/src/photogrammetry_ingest.rs`):** Import real-world PBR meshes (Apple Object Capture, COLMAP, OpenMVS, or CC0 `.obj`/`.glb` scans) and delighted 3D Gaussian splats (`.ply`). Remove baked lighting into albedo, roughness, and normal maps so `TT-Cross` distills full dynamic `(θ_l, φ_l)` relighting. Fit a compact integer `shape` SDF collision hull alongside the `10.5 KB` `OpticalTT` and sparse `DefectM` residual.
+2. **Photogrammetry Ingest (`crates/wrela-tune/src/photogrammetry_ingest.rs`):** Batch-fetch a SHA-256-pinned manifest of open `CC0` delighted PBR photogrammetry scans from Poly Haven, AmbientCG, and Smithsonian 3D. Support optional `.glb`, `.obj`, and `.ply` imports. Feed albedo, roughness, and normal maps into `TT-Cross` for dynamic `(θ_l, φ_l)` relighting. Fit a compact integer `shape` SDF collision hull alongside the `10.5 KB` `OpticalTT` and sparse `DefectM` residual.
 3. **AI-Authored 3D Oracle (Optional Future Bridge):** Ingest procedural SDF or Blender PBR assets authored by multimodal coding agents through the identical `TT-Cross` + `OpticalMeraCert` pipeline.
 
 Keep all photogrammetry parsing strictly inside untrusted offline `wrela-tune`. Lean certifies only the final pure-integer `OpticalTT`, `DefectM` bounds, and `shape` SDF collision hull via `OpticalMeraCert`.
