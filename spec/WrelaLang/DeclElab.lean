@@ -387,6 +387,7 @@ structure LocalVar where
   boundInBlanket : Bool := false
   isCollection : Bool := false
   isLoopVar : Bool := false
+  isExprLocal : Bool := false
   deriving Repr, BEq
 
 structure LocalCtx where
@@ -410,12 +411,12 @@ def LocalCtx.findLocal (ctx : LocalCtx) (nm : String) : Option LocalVar :=
 def LocalCtx.pushLocal (ctx : LocalCtx) (nm : String) (ty : DeclTy)
     (clk : ClockId := .always) (stateBacked : Bool := false)
     (deps : List StateDep := []) (isCollection : Bool := false)
-    (isLoopVar : Bool := false) : LocalCtx :=
+    (isLoopVar : Bool := false) (isExprLocal : Bool := false) : LocalCtx :=
   { ctx with
     locals := {
       name := nm, ty := ty, clk := clk, stateBacked := stateBacked, deps := deps,
       bindDepth := ctx.loopDepth, boundInBlanket := ctx.blanketBound,
-      isCollection := isCollection, isLoopVar := isLoopVar } :: ctx.locals,
+      isCollection := isCollection, isLoopVar := isLoopVar, isExprLocal := isExprLocal } :: ctx.locals,
     edgeBindings := ctx.edgeBindings.filter (fun (eu, ev, _) => eu != nm && ev != nm) }
 
 /-- Push a local variable for `forEach`, incrementing `loopDepth` and marking `blanketBound := true`
@@ -433,15 +434,17 @@ def LocalCtx.pushEdgePair (ctx : LocalCtx) (u v baseDom : String) : LocalCtx :=
   let c1 := (ctx0.pushLocal u (.idx baseDom) .always false [] false true).pushLocal v (.idx baseDom) .always false [] false true
   { c1 with edgeBindings := (u, v, baseDom) :: c1.edgeBindings }
 
-/-- Update transitive state dependencies of an existing mutable local variable after `shear varT`. -/
-def updateVarDeps : List LocalVar → String → List StateDep → List LocalVar
-  | [], _, _ => []
-  | lv :: rest, v, extra =>
-      if lv.name == v then { lv with deps := lv.deps ++ extra } :: rest
-      else lv :: updateVarDeps rest v extra
+/-- Update transitive state dependencies, clock, and `stateBacked := false` of an existing mutable local variable after `shear varT`. -/
+def updateVarAfterShear : List LocalVar → String → ClockId → List StateDep → List LocalVar
+  | [], _, _, _ => []
+  | lv :: rest, v, rhsClk, extra =>
+      if lv.name == v then
+        let newClk := match ClockId.join lv.clk rhsClk with | some c => c | none => lv.clk
+        { lv with deps := lv.deps ++ extra, stateBacked := false, clk := newClk } :: rest
+      else lv :: updateVarAfterShear rest v rhsClk extra
 
-def LocalCtx.addVarDeps (ctx : LocalCtx) (v : String) (extra : List StateDep) : LocalCtx :=
-  { ctx with locals := updateVarDeps ctx.locals v extra }
+def LocalCtx.onShearVar (ctx : LocalCtx) (v : String) (rhsClk : ClockId) (extra : List StateDep) : LocalCtx :=
+  { ctx with locals := updateVarAfterShear ctx.locals v rhsClk extra }
 
 /-- Bind a variable while enforcing blanket anti-shadowing (`E3005`): inside `blanket(a)`,
     `a` may be bound at most once by an enclosing `for a : Dom` and NEVER shadowed by any
@@ -465,10 +468,13 @@ def bindLocalChecked (ctx : LocalCtx) (sp : Span) (nm : String) (ty : DeclTy)
         if isForEach then .ok (ctx.pushLocalForEach nm ty)
         else .ok (ctx.pushLocal nm ty clk stateBacked deps isCollection false)
 
-/-- True iff `te` denotes a collection/stream (`sliceAll`, `forExpr`, `soacMap`, `soacScan`, or a local bound to one). -/
+/-- True iff `te` denotes a collection/stream (`sliceAll`, `forExpr`, `soacMap`, `soacScan`, `letE` returning one, or a local bound to one). -/
 def typedExprIsCollection (ctx : LocalCtx) : TypedExpr → Bool
   | .sliceAll _ _ _ _ _ _ _ | .forExpr _ _ _ _ _ _ _
   | .soacMap _ _ _ _ _ _ _ | .soacScan _ _ _ _ _ _ _ => true
+  | .letE _ _ _ _ x v b =>
+      let ctx' := ctx.pushLocal x v.ty v.clk false [] (typedExprIsCollection ctx v) false
+      typedExprIsCollection ctx' b
   | .var _ _ _ _ x =>
       match ctx.findLocal x with
       | some lv => lv.isCollection
@@ -511,13 +517,15 @@ def isStateBackedTypedExpr (ctx : LocalCtx) : TypedExpr → Bool
   | _ => false
 
 /- Transitive state-dependency collector over `TypedExpr`: expands local aliases via `ctx.findLocal`
-    so `let alias = x[c]; shear x[c] += alias;` is caught as non-bijective (`E3008`). -/
+    so `let alias = x[c]; shear x[c] += alias;` is caught as non-bijective (`E3008`).
+    Expression-local binders (`isExprLocal = true`) emit only their own `deps` (never `.varDep x`)
+    so shadowing an outer variable name never strips outer `.varDep` entries carried by aliases. -/
 mutual
 def exprStateDeps (ctx : LocalCtx) : TypedExpr → List StateDep
   | .lit _ _ _ _ _ | .boolLit _ _ _ _ | .strLit _ _ _ _ => []
   | .var _ _ _ _ x =>
       match ctx.findLocal x with
-      | some lv => .varDep x :: lv.deps
+      | some lv => if lv.isExprLocal then lv.deps else .varDep x :: lv.deps
       | none => [.varDep x]
   | .vec3Lit _ _ _ _ x y z =>
       exprStateDeps ctx x ++ exprStateDeps ctx y ++ exprStateDeps ctx z
@@ -534,8 +542,8 @@ def exprStateDeps (ctx : LocalCtx) : TypedExpr → List StateDep
   | .sliceAll _ _ _ _ ent _ fld => [.entityDep ent fld]
   | .letE _ _ _ _ x v b =>
       let vDeps := exprStateDeps ctx v
-      let ctx' := ctx.pushLocal x v.ty v.clk false vDeps
-      vDeps ++ (exprStateDeps ctx' b).filter (fun d => d != .varDep x)
+      let ctx' := ctx.pushLocal x v.ty v.clk false vDeps false false true
+      vDeps ++ exprStateDeps ctx' b
   | .ifE _ _ _ _ c t e =>
       exprStateDeps ctx c ++ exprStateDeps ctx t ++ exprStateDeps ctx e
   | .matchE _ _ _ _ s arms =>
@@ -543,18 +551,18 @@ def exprStateDeps (ctx : LocalCtx) : TypedExpr → List StateDep
       sDeps ++ armListStateDeps ctx sDeps arms
   | .repeatE _ _ _ _ _ acc i b =>
       let iDeps := exprStateDeps ctx i
-      let ctx' := ctx.pushLocal acc i.ty i.clk false iDeps
-      iDeps ++ (exprStateDeps ctx' b).filter (fun d => d != .varDep acc)
+      let ctx' := ctx.pushLocal acc i.ty i.clk false iDeps false false true
+      iDeps ++ exprStateDeps ctx' b
   | .foldE _ _ _ _ v dom acc i b =>
       let iDeps := exprStateDeps ctx i
-      let ctx' := (ctx.pushLocal v (.idx dom) .always false []).pushLocal acc i.ty i.clk false iDeps
-      iDeps ++ (exprStateDeps ctx' b).filter (fun d => d != .varDep v && d != .varDep acc)
+      let ctx' := (ctx.pushLocal v (.idx dom) .always false [] false false true).pushLocal acc i.ty i.clk false iDeps false false true
+      iDeps ++ exprStateDeps ctx' b
   | .forExpr _ _ _ _ v dom b =>
-      let ctx' := ctx.pushLocal v (.idx dom) .always false []
-      (exprStateDeps ctx' b).filter (fun d => d != .varDep v)
+      let ctx' := ctx.pushLocal v (.idx dom) .always false [] false false true
+      exprStateDeps ctx' b
   | .soacMap _ _ _ _ v dom b =>
-      let ctx' := ctx.pushLocal v (.idx dom) .always false []
-      (exprStateDeps ctx' b).filter (fun d => d != .varDep v)
+      let ctx' := ctx.pushLocal v (.idx dom) .always false [] false false true
+      exprStateDeps ctx' b
   | .soacReduce _ _ _ _ _ i s => exprStateDeps ctx i ++ exprStateDeps ctx s
   | .soacScan _ _ _ _ _ i s => exprStateDeps ctx i ++ exprStateDeps ctx s
   | .soacScatter _ _ _ _ _ dst i s =>
@@ -569,8 +577,8 @@ def armListStateDeps (ctx : LocalCtx) (scrutDeps : List StateDep) : List (DeclPa
   | (p, e) :: rest =>
       let armDeps := match p with
         | .variant _ (some x) =>
-            let ctx' := ctx.pushLocal x .i32 .always false scrutDeps
-            (exprStateDeps ctx' e).filter (fun d => d != .varDep x)
+            let ctx' := ctx.pushLocal x .i32 .always false scrutDeps false false true
+            exprStateDeps ctx' e
         | _ => exprStateDeps ctx e
       armDeps ++ armListStateDeps ctx scrutDeps rest
 end
@@ -2249,6 +2257,7 @@ def inferMatchArm (env : ElabEnv) (ctx : LocalCtx) (scrutTy : DeclTy) (scrutClk 
   let tbody ← match expectedTy with
     | none => inferExpr env ctx' body
     | some ty => checkExpr env ctx' ty body
+  requireScalar ctx' tbody
   .ok ((pat, tbody), tbody.ty, tbody.clk)
 termination_by sizeOf arm * 4
 
@@ -2383,7 +2392,7 @@ def nextCtxAfterStmt (ctx : LocalCtx) : TypedDynStmt → LocalCtx
   | .letS _ _ _ x v =>
       ctx.pushLocal x v.ty v.clk (isStateBackedTypedExpr ctx v) (exprStateDeps ctx v) (typedExprIsCollection ctx v) false
   | .shear _ _ _ (.varT v) _ _ rhs =>
-      ctx.addVarDeps v (exprStateDeps ctx rhs)
+      ctx.onShearVar v rhs.clk (exprStateDeps ctx rhs)
   | .popChan _ c _ b _ valTy =>
       ctx.pushLocal b valTy c false [] false false
   | _ => ctx
@@ -2660,7 +2669,8 @@ def CallSound (env : ElabEnv) (ctx : LocalCtx) (fn : String) (args : List TypedE
     typedExprIsCollection ctx a = false) ∨
   (fn = "hamming" ∧ ∃ a b, args = [a, b] ∧ a.ty = .hv4k ∧ b.ty = .hv4k ∧ resTy = .u32 ∧
     typedExprIsCollection ctx a = false ∧ typedExprIsCollection ctx b = false) ∨
-  ((fn = "to_fix16" ∨ fn = "to_i32" ∨ fn = "to_u32") ∧ ∃ a, args = [a] ∧
+  (((fn = "to_fix16" ∧ resTy = .fix16) ∨ (fn = "to_i32" ∧ resTy = .i32) ∨ (fn = "to_u32" ∧ resTy = .u32)) ∧
+    ∃ a, args = [a] ∧
     (a.ty.isNumeric = true ∨ ∃ d, a.ty = .idx d) ∧
     typedExprIsCollection ctx a = false) ∨
   (fn = "ht_get" ∧ ctx.pureOnly = false ∧
@@ -2674,7 +2684,8 @@ def CallSound (env : ElabEnv) (ctx : LocalCtx) (fn : String) (args : List TypedE
       env.findHTable tNm = some ht ∧ tk.ty = ht.keyTy ∧ tv.ty = ht.valTy ∧ resTy = .bool ∧
       typedExprIsCollection ctx tk = false ∧ typedExprIsCollection ctx tv = false ∧
       blanketHTableWriteOk ctx.curScope ht.blanket tk = true ∧
-      ClockId.compat ctx.curClk ht.clk = true) ∨
+      ClockId.compat ctx.curClk ht.clk = true ∧ ClockId.compat tk.clk tv.clk = true ∧
+      ClockId.compat tk.clk ht.clk = true ∧ ClockId.compat tv.clk ht.clk = true) ∨
   (fn = "sdf_raymarch" ∧
     ∃ spS sNm to td ts pTy, args = [.var spS (.named sNm) .always ctx.curScope sNm, to, td, ts] ∧
       env.findShape sNm = some (pTy, resTy) ∧ to.ty = pTy ∧ td.ty = pTy ∧ ts.ty.isNumeric = true ∧
@@ -2847,7 +2858,8 @@ def ArmListSound (env : ElabEnv) (ctx : LocalCtx) (scrutTy : DeclTy) (scrutClk :
   | (pat, e) :: rest =>
       e.ty = resTy ∧
       (∀ vnm b a, pat = .variant vnm (some b) → ctx.curScope = .agent a → b ≠ a) ∧
-      (∃ sp ctx', bindMatchPat env ctx scrutTy scrutClk scrutDeps sp pat = .ok ctx' ∧ ExprSound env ctx' e) ∧
+      (∃ sp ctx', bindMatchPat env ctx scrutTy scrutClk scrutDeps sp pat = .ok ctx' ∧
+        typedExprIsCollection ctx' e = false ∧ ExprSound env ctx' e) ∧
       ArmListSound env ctx scrutTy scrutClk scrutDeps resTy rest
 end
 
@@ -5022,7 +5034,7 @@ private theorem inferBuiltinCall_sound (env : ElabEnv) (ctx : LocalCtx) (sp : Sp
               | _ => rw [ht] at h2; cases h2
           refine ⟨⟨rfl, checkClockCompat_compat hc, ?_, ⟨sa, trivial⟩⟩, rfl, checkClockCompat_compat hc⟩
           unfold CallSound
-          exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl ⟨Or.inl rfl, ta, rfl, hok, requireScalar_eq hra⟩))))))))))))
+          exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl ⟨Or.inl ⟨rfl, rfl⟩, ta, rfl, hok, requireScalar_eq hra⟩))))))))))))
   next a =>
       obtain ⟨ta, ha, h⟩ := bind_ok h
       obtain ⟨_, hra, h⟩ := bind_ok h
@@ -5041,7 +5053,7 @@ private theorem inferBuiltinCall_sound (env : ElabEnv) (ctx : LocalCtx) (sp : Sp
               | _ => rw [ht] at h2; cases h2
           refine ⟨⟨rfl, checkClockCompat_compat hc, ?_, ⟨sa, trivial⟩⟩, rfl, checkClockCompat_compat hc⟩
           unfold CallSound
-          exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl ⟨Or.inr (Or.inl rfl), ta, rfl, hok, requireScalar_eq hra⟩))))))))))))
+          exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl ⟨Or.inr (Or.inl ⟨rfl, rfl⟩), ta, rfl, hok, requireScalar_eq hra⟩))))))))))))
   next a =>
       obtain ⟨ta, ha, h⟩ := bind_ok h
       obtain ⟨_, hra, h⟩ := bind_ok h
@@ -5060,7 +5072,7 @@ private theorem inferBuiltinCall_sound (env : ElabEnv) (ctx : LocalCtx) (sp : Sp
               | _ => rw [ht] at h2; cases h2
           refine ⟨⟨rfl, checkClockCompat_compat hc, ?_, ⟨sa, trivial⟩⟩, rfl, checkClockCompat_compat hc⟩
           unfold CallSound
-          exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl ⟨Or.inr (Or.inr rfl), ta, rfl, hok, requireScalar_eq hra⟩))))))))))))
+          exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl ⟨Or.inr (Or.inr ⟨rfl, rfl⟩), ta, rfl, hok, requireScalar_eq hra⟩))))))))))))
   next tSp tNm keyE =>
       cases hpure : ctx.pureOnly with
       | true => rw [hpure] at h; simp [CheckM.fail] at h
@@ -5118,12 +5130,13 @@ private theorem inferBuiltinCall_sound (env : ElabEnv) (ctx : LocalCtx) (sp : Sp
                           injection h with hEq; subst hEq
                           have ⟨sk, htk, _, _⟩ := checkExpr_sound env ctx ht.keyTy keyE tk hk
                           have ⟨sv, htv, _, _⟩ := checkExpr_sound env ctx ht.valTy valE tv hv
+                          have ⟨hkv, hkh, hvh⟩ := checkClockCompat_join3 hc1 hc2
                           refine ⟨⟨rfl, checkClockCompat_compat hc4, ?_, ⟨sk, sv, trivial⟩⟩, rfl, checkClockCompat_compat hc4⟩
                           unfold CallSound
                           exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl
                             ⟨rfl, hpure, ham, hneLand, tSp, tNm, tk, tv, ht, rfl, hht, htk, htv, rfl,
                              requireScalar_eq hrk, requireScalar_eq hrv, hbk,
-                             checkClockCompat_compat hc3⟩))))))))))))))
+                             checkClockCompat_compat hc3, hkv, hkh, hvh⟩))))))))))))))
   next sSp sNm origE dirE stepsE =>
       cases hsh : env.findShape sNm with
       | none => rw [hsh] at h; simp [CheckM.fail] at h
@@ -5161,7 +5174,7 @@ private theorem inferMatchArm_sound (env : ElabEnv) (ctx : LocalCtx) (scrutTy : 
     tarm.2.ty = ty ∧ (∀ et, expectedTy = some et → ty = et) ∧
     (∀ vnm b a, tarm.1 = .variant vnm (some b) → ctx.curScope = .agent a → b ≠ a) ∧
     (∃ ctx', bindMatchPat env ctx scrutTy scrutClk scrutDeps sp tarm.1 = .ok ctx' ∧
-      ExprSound env ctx' tarm.2) := by
+      typedExprIsCollection ctx' tarm.2 = false ∧ ExprSound env ctx' tarm.2) := by
   cases arm with
   | mk pat body =>
       unfold inferMatchArm at h
@@ -5171,17 +5184,19 @@ private theorem inferMatchArm_sound (env : ElabEnv) (ctx : LocalCtx) (scrutTy : 
       | none =>
           dsimp only at h
           obtain ⟨tbody, hb, h⟩ := bind_ok h
+          obtain ⟨_, hrb, h⟩ := bind_ok h
           injection h with hEq; injection hEq with h1 h2; injection h2 with hty _
           subst h1; subst hty
           have ⟨sb, _, _⟩ := inferExpr_sound env ctx' body tbody hb
-          exact ⟨rfl, (fun _ hnone => by cases hnone), hne, ⟨ctx', hbd, sb⟩⟩
+          exact ⟨rfl, (fun _ hnone => by cases hnone), hne, ⟨ctx', hbd, requireScalar_eq hrb, sb⟩⟩
       | some et =>
           dsimp only at h
           obtain ⟨tbody, hb, h⟩ := bind_ok h
+          obtain ⟨_, hrb, h⟩ := bind_ok h
           injection h with hEq; injection hEq with h1 h2; injection h2 with hty _
           subst h1; subst hty
           have ⟨sb, htb, _, _⟩ := checkExpr_sound env ctx' et body tbody hb
-          exact ⟨rfl, fun et' heq => by injection heq with heq'; subst heq'; exact htb, hne, ⟨ctx', hbd, sb⟩⟩
+          exact ⟨rfl, fun et' heq => by injection heq with heq'; subst heq'; exact htb, hne, ⟨ctx', hbd, requireScalar_eq hrb, sb⟩⟩
 termination_by sizeOf arm * 4
 
 private theorem inferMatchArms_sound (env : ElabEnv) (ctx : LocalCtx) (scrutTy : DeclTy)

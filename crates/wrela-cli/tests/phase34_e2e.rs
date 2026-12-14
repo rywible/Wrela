@@ -1047,4 +1047,97 @@ world NestedGt {
 "#;
     let (ok_f, v_f) = run_check_v2_src("r2_minor5_fiber_ops", fiber_ops);
     assert!(ok_f && v_f["ok"] == Value::Bool(true), "R2 Minor 5 fiber8/leech24 ops failed: {v_f}");
+
+    // --- Round 3 regression tests (Major 1, Major 2, Minor 1, Minor 3) ---
+
+    // R3 Major 1a: `match` arm returning collection -> E3001
+    let match_col = r#"world MatchCol {
+  clock fast = @1x;
+  index Cell = fin(4);
+  step bad(b: bool) -> i32 {
+    match b {
+      true => map(c: Cell => 1);
+      false => 0;
+    }
+  }
+}
+"#;
+    assert_diag(run_check_v2_src("r3_m1_match_col", match_col), "E3001", match_col.len(), "R3 Major 1a match arm collection");
+
+    // R3 Major 1b: `letE` returning collection as scalar -> E3001
+    let let_col_ret = r#"world LetColRet {
+  clock fast = @1x;
+  index Cell = fin(4);
+  step bad() -> i32 {
+    let arr = map(c: Cell => 1);
+    arr
+  }
+}
+"#;
+    assert_diag(run_check_v2_src("r3_m1_let_col_ret", let_col_ret), "E3001", let_col_ret.len(), "R3 Major 1b letE collection return");
+
+    // R3 Major 1c: `letE` returning collection IS still accepted in `reduce`!
+    let let_col_reduce = r#"world LetColReduce {
+  clock fast = @1x;
+  index Cell = fin(4);
+  probe ok {
+    reduce(+, 0, let arr = map(c: Cell => 1); arr);
+  }
+}
+"#;
+    let (ok_lcr, v_lcr) = run_check_v2_src("r3_m1_let_col_reduce", let_col_reduce);
+    assert!(ok_lcr && v_lcr["ok"] == Value::Bool(true), "R3 Major 1c letE collection in reduce should pass: {v_lcr}");
+
+    // R3 Major 2: expression-local shadowing `shear x += (let x = 0; y)` where `let y = x` -> E3008
+    let shadow_shear = r#"world ShadowShear {
+  clock fast = @1x;
+  index Cell = fin(4);
+  field out[Cell] : i32 = 0;
+  dynamics d @fast (locality: 0, rewind: landauer) {
+    for c: Cell {
+      let x = 10;
+      let y = x;
+      shear x += (let x = 0; y);
+      shear out[c] += x;
+    }
+  }
+}
+"#;
+    assert_diag(run_check_v2_src("r3_m2_shadow_shear", shadow_shear), "E3008", shadow_shear.len(), "R3 Major 2 shadowed varT self-dep");
+
+    // R3 Minor 1a: `shear v += 1; prev v` rejected because `stateBacked` cleared -> E3011
+    let mutated_prev = r#"world MutatedPrev {
+  clock fast = @1x;
+  index Cell = fin(4);
+  field x[Cell] : i32 = 1;
+  field out[Cell] : i32 = 0;
+  dynamics d @fast (locality: 0, rewind: none) {
+    for c: Cell {
+      let v = x[c];
+      shear v += 1;
+      shear out[c] += prev v;
+    }
+  }
+}
+"#;
+    assert_diag(run_check_v2_src("r3_min1_mut_prev", mutated_prev), "E3006", mutated_prev.len(), "R3 Minor 1a prev on sheared local");
+
+    // R3 Minor 1b: `shear v += f_fast[c]; hold(v + f_slow[c])` rejected because `v.clk` joined `.clk "fast"` -> E3006
+    let mutated_clk = r#"world MutatedClk {
+  clock fast = @1x;
+  clock slow = @16x;
+  index Cell = fin(4);
+  field f_fast[Cell] : i32 = 1 @fast;
+  field f_slow[Cell] : i32 = 2 @slow;
+  field out[Cell] : i32 = 0 @fast;
+  dynamics d @fast (locality: 0, rewind: none) {
+    for c: Cell {
+      let v = 0;
+      shear v += f_fast[c];
+      shear out[c] += hold(v + f_slow[c]);
+    }
+  }
+}
+"#;
+    assert_diag(run_check_v2_src("r3_min1_mut_clk", mutated_clk), "E3006", mutated_clk.len(), "R3 Minor 1b clock join on sheared local");
 }

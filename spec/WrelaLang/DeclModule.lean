@@ -174,7 +174,10 @@ def substDeclExpr (env : SubstEnv) (bound : List String) : DeclExpr → DeclExpr
       if bound.contains x then .var sp x
       else match env.lookupConst x with
       | some n => .lit sp n
-      | none => .var sp (env.renameRef bound x)
+      | none =>
+          match env.lookupIdx x with
+          | some d => .var sp d
+          | none => .var sp (env.renameRef bound x)
   | .vec3Lit sp x y z =>
       .vec3Lit sp (substDeclExpr env bound x) (substDeclExpr env bound y) (substDeclExpr env bound z)
   | .binop sp op a b =>
