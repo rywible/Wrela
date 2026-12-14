@@ -7,19 +7,28 @@
 //!   runs parallel STOKE MCMC, Boyar-Peralta SLP, and CEGIS `SpecSyndrome` sweeps against an
 //!   adversarial edge-biased input bank (`INT_MIN`, `INT_MAX`, boundary masks, random seeds,
 //!   and Lean-fed counterexamples).
-//! - Only surviving candidates are streamed to parallel CPU Lean 4 workers (`wrela-oracle`),
-//!   which enforce the 3-axiom Lean kernel (`{propext, Quot.sound, Classical.choice}`).
-//! - Any candidate rejected by Lean has its counterexample fed back into the GPU input bank.
-//! - Resumable JSON checkpoints persist full state atomically for preemptible Colab `G4` runs.
+//! - Only surviving candidates are streamed to parallel CPU Lean 4 workers
+//!   (`wrela-oracle certify-candidate`), which enforce the 3-axiom Lean kernel
+//!   (`{propext, Quot.sound, Classical.choice}`) via `applyTier1` and emit Lean-evaluated
+//!   counterexamples (`evalRvsdgExpr`) on rejection.
+//! - DreamCoder combinator promotion invokes `wrela-oracle promote-combinator`
+//!   (`promoteDefectCombinator` / `godelSwitchCheck`) before marking `lean_verified = true`.
+//! - Any candidate rejected by Lean has its Lean-evaluated counterexample persisted into
+//!   the GPU input bank (up to `MAX_COUNTEREXAMPLE_BANK_LEN`, with ring-buffer cursor).
+//! - Resumable JSON checkpoints persist full state atomically (`sync_all` + `rename`) for
+//!   preemptible Colab `G4` runs.
 
 use crate::egraph::{extract_top_k_candidates, CandidateKernel};
 use crate::oracle::OracleClient;
-use crate::rvsdg::{LeanRewriteStep, RuleCatalog, RvsdgProgJson};
+use crate::rvsdg::{LeanRewriteStep, RvsdgProgJson};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashSet};
+use std::ffi::OsString;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use wgpu::util::DeviceExt;
 use wrela_gpu::validate_wgsl_zero_float;
@@ -36,8 +45,19 @@ pub const MINER_TARGET_DOMAINS: &[&str] = &[
     "std/wrelac.Wrela",
 ];
 
-/// Fixed size of the GPU adversarial edge-biased input bank per falsification pass.
+/// Initial size of the GPU adversarial edge-biased input bank per falsification pass.
 pub const GPU_EDGE_BANK_LEN: usize = 64;
+
+/// Number of protected edge sentinels at the front of `counterexample_bank` (never evicted).
+pub const PROTECTED_EDGE_SENTINELS: usize = 40;
+
+/// Maximum persisted counterexample bank size before ring-buffer rotation over tail slots.
+pub const MAX_COUNTEREXAMPLE_BANK_LEN: usize = 512;
+
+/// Number of persistent STOKE MCMC chains carried across mining rounds & checkpoints.
+pub const MCMC_CHAIN_COUNT: usize = 16;
+
+static ATOMIC_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Configuration for a `wrela mine` session.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -47,7 +67,6 @@ pub struct MinerConfig {
     pub candidates_per_round: u32,
     pub max_rounds: u32,
     pub seed: u64,
-    pub source_override: Option<PathBuf>,
     pub checkpoint_path: Option<PathBuf>,
     pub reject_software_adapter: bool,
 }
@@ -60,7 +79,6 @@ impl Default for MinerConfig {
             candidates_per_round: 65_536,
             max_rounds: 8,
             seed: 29_2026,
-            source_override: None,
             checkpoint_path: None,
             reject_software_adapter: false,
         }
@@ -68,27 +86,29 @@ impl Default for MinerConfig {
 }
 
 /// One candidate rewrite packed for pure-integer GPU evaluation (`32`-byte aligned).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct GpuCandidate {
     /// Family: 0 = STOKE algebraic/bitwise, 1 = Boyar-Peralta SLP, 2 = CEGIS SpecSyndrome
     pub family: u32,
-    /// LHS opcode: 0=add, 1=sub, 2=mul, 3=bxor, 4=band, 5=bor, 6=shl, 7=xor_cancel, 8=and_mask_fold
+    /// LHS opcode: 0=add, 1=sub, 2=mul, 3=bxor, 4=band, 5=bor, 6=shl,
+    /// 7=xor_cancel, 8=and_mask_fold, 9=xor_self, 10=sub_self, 11=mul_l
     pub lhs_op: u32,
     /// LHS immediate constant (signed i32 bit pattern)
     pub lhs_imm: i32,
-    /// RHS mode: 0=identity(x), 1=const(rhs_imm), 2=shl(x, rhs_imm), 3=and(x, rhs_imm), 4=xor(x, rhs_imm), 5=slp_fold
+    /// RHS mode: 0=identity(x), 1=const(rhs_imm), 2=shl(x, rhs_imm),
+    /// 3=and(x, rhs_imm), 4=xor(x, rhs_imm), 5=slp_fold(x & (lhs_imm & aux_imm))
     pub rhs_mode: u32,
     /// RHS immediate constant
     pub rhs_imm: i32,
     /// Target domain index into `MINER_TARGET_DOMAINS`
     pub domain_id: u32,
-    /// Auxiliary immediate (e.g. second mask for `and_mask_fold` or syndrome bound)
+    /// Auxiliary immediate (e.g. second mask for `and_mask_fold` or `SpecSyndrome` upper bound)
     pub aux_imm: i32,
-    /// Candidate tag (`0` = normal, `1` = intentionally unsound probe to exercise Lean CEGIS feedback)
+    /// Candidate tag (`0` = normal, `1` = bounded `SpecSyndrome` CEGIS probe)
     pub tag: u32,
 }
 
-/// A rule certified by Lean's 3-axiom kernel after surviving GPU falsification.
+/// A rule certified by Lean's 3-axiom kernel (`wrela-oracle certify-candidate`) after surviving GPU falsification.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CertifiedMinedRule {
     pub rule_name: String,
@@ -101,7 +121,7 @@ pub struct CertifiedMinedRule {
     pub round_discovered: u32,
 }
 
-/// Record of a GPU-proposed candidate rejected by Lean 4 with its counterexample fed back to GPU.
+/// Record of a GPU-proposed candidate rejected by Lean 4 with its Lean-evaluated counterexample fed back to GPU.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RejectedCandidateRecord {
     pub description: String,
@@ -111,7 +131,7 @@ pub struct RejectedCandidateRecord {
     pub round: u32,
 }
 
-/// DreamCoder-promoted combinator trace verified by Lean (`promoteDefectCombinator` / `compile --strict-prod`).
+/// DreamCoder-promoted combinator trace verified by Lean (`wrela-oracle promote-combinator` -> `promoteDefectCombinator`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PromotedCombinatorRecord {
     pub name: String,
@@ -167,6 +187,10 @@ pub struct MinedCatalogCheckpoint {
     pub candidates_per_sec: u64,
     pub input_evals_per_sec: u64,
     pub counterexample_bank: Vec<i32>,
+    #[serde(default)]
+    pub cex_ring_cursor: usize,
+    #[serde(default)]
+    pub mcmc_chains: Vec<GpuCandidate>,
     pub certified_rules: Vec<CertifiedMinedRule>,
     pub rejected_candidates: Vec<RejectedCandidateRecord>,
     pub promoted_combinators: Vec<PromotedCombinatorRecord>,
@@ -176,6 +200,7 @@ pub struct MinedCatalogCheckpoint {
 /// Pure-integer `AuditWGSL` compute shader for parallel GPU candidate falsification.
 /// Evaluates STOKE algebraic/bitwise, Boyar-Peralta SLP, and CEGIS `SpecSyndrome` candidates
 /// against the adversarial edge-biased `i32` input bank with ZERO floating-point operations!
+/// Tracks `tested_count` so empty-domain `family == 2` ranges can NEVER survive vacuously.
 pub fn emit_gpu_miner_wgsl() -> Result<String, String> {
     let wgsl = r#"// Wrela Phase 29 AuditWGSL: Pure-Integer GPU Lemma & Superopt Falsifier
 struct MinerParams {
@@ -293,13 +318,15 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let c: Candidate = candidates[cid];
     var ok: u32 = 1u;
     var bad_x: i32 = 0i;
+    var tested: u32 = 0u;
     let n_in: u32 = params.bank_len;
     for (var i: u32 = 0u; i < n_in; i = i + 1u) {
         let x: i32 = edge_bank[i];
-        // Family 2 (CEGIS SpecSyndrome): test non-overflowing fast-path syndrome `(x & mask)`
+        // Family 2 (CEGIS SpecSyndrome): test non-overflowing fast-path syndrome `[0, aux_imm]`
         if (c.family == 2u) {
             let bound: i32 = c.aux_imm;
             if (x >= 0i && x <= bound) {
+                tested = tested + 1u;
                 let lhs_v: i32 = eval_lhs(c, x);
                 let rhs_v: i32 = eval_rhs(c, x);
                 if (lhs_v != rhs_v) {
@@ -309,6 +336,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 }
             }
         } else {
+            tested = tested + 1u;
             let lhs_v: i32 = eval_lhs(c, x);
             let rhs_v: i32 = eval_rhs(c, x);
             if (lhs_v != rhs_v) {
@@ -318,11 +346,15 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
         }
     }
+    if (tested == 0u) {
+        ok = 0u;
+    }
     survivor_flags[cid] = ok;
     first_cex[cid] = bad_x;
 }
 "#;
-    validate_wgsl_zero_float(wgsl).map_err(|e| format!("GPU miner WGSL zero-float audit failed: {e}"))?;
+    validate_wgsl_zero_float(wgsl)
+        .map_err(|e| format!("GPU miner WGSL zero-float audit failed: {e}"))?;
     Ok(wgsl.to_string())
 }
 
@@ -371,6 +403,7 @@ pub fn default_adversarial_edge_bank(seed: u64) -> Vec<i32> {
         134_217_727,
         134_217_728,
     ];
+    debug_assert_eq!(bank.len(), PROTECTED_EDGE_SENTINELS);
     let mut s = seed ^ 0x9e37_79b9_7f4a_7c15;
     while bank.len() < GPU_EDGE_BANK_LEN {
         s = s
@@ -380,6 +413,29 @@ pub fn default_adversarial_edge_bank(seed: u64) -> Vec<i32> {
     }
     bank.truncate(GPU_EDGE_BANK_LEN);
     bank
+}
+
+/// Inject a Lean-evaluated counterexample into `counterexample_bank` without evicting
+/// previously injected counterexamples (grows up to `MAX_COUNTEREXAMPLE_BANK_LEN`, then
+/// rotates via `ring_cursor` strictly over tail slots `PROTECTED_EDGE_SENTINELS..`).
+pub fn inject_counterexample_into_bank(
+    bank: &mut Vec<i32>,
+    ring_cursor: &mut usize,
+    cex_x: i32,
+) -> bool {
+    if bank.contains(&cex_x) {
+        return false;
+    }
+    if bank.len() < MAX_COUNTEREXAMPLE_BANK_LEN {
+        bank.push(cex_x);
+    } else {
+        let tail_start = PROTECTED_EDGE_SENTINELS.min(bank.len().saturating_sub(1));
+        let tail_len = (bank.len() - tail_start).max(1);
+        let slot = tail_start + (*ring_cursor % tail_len);
+        bank[slot] = cex_x;
+        *ring_cursor = ring_cursor.wrapping_add(1);
+    }
+    true
 }
 
 fn sat_mul_i32_cpu(a: i32, b: i32) -> i32 {
@@ -418,22 +474,28 @@ fn eval_rhs_cpu(c: GpuCandidate, x: i32) -> i32 {
 }
 
 /// Deterministic CPU reference falsifier (used as fallback when no WebGPU adapter exists
-/// and for differential verification of the GPU shader).
+/// and for differential verification of the GPU shader). Rejects empty banks or zero-tested
+/// `family == 2` ranges identically to the WGSL shader.
 pub fn cpu_falsify_candidates(candidates: &[GpuCandidate], edge_bank: &[i32]) -> (Vec<u32>, Vec<i32>) {
     let mut flags = vec![0u32; candidates.len()];
     let mut cex = vec![0i32; candidates.len()];
     for (idx, &c) in candidates.iter().enumerate() {
         let mut ok = 1u32;
         let mut bad_x = 0i32;
+        let mut tested = 0u32;
         for &x in edge_bank {
             if c.family == 2 && !(x >= 0 && x <= c.aux_imm) {
                 continue;
             }
+            tested += 1;
             if eval_lhs_cpu(c, x) != eval_rhs_cpu(c, x) {
                 ok = 0;
                 bad_x = x;
                 break;
             }
+        }
+        if tested == 0 {
+            ok = 0;
         }
         flags[idx] = ok;
         cex[idx] = bad_x;
@@ -441,10 +503,65 @@ pub fn cpu_falsify_candidates(candidates: &[GpuCandidate], edge_bank: &[i32]) ->
     (flags, cex)
 }
 
+/// Check if a candidate is a trivial syntactic self-identity or redundant non-canonical
+/// encoding of `x` or `0` (e.g. `(x & c) == (x & c)`, `x << 64`, `rhs = x & -1`, `rhs = x ^ 0`).
+fn is_trivial_syntactic_self_identity(c: GpuCandidate) -> bool {
+    (c.lhs_op == 6 && c.rhs_mode == 2 && (c.lhs_imm & 31) == (c.rhs_imm & 31))
+        || (c.lhs_op == 6 && c.lhs_imm != 0 && (c.lhs_imm & 31) == 0)
+        || (c.lhs_op == 4 && c.rhs_mode == 3 && c.lhs_imm == c.rhs_imm)
+        || (c.lhs_op == 3 && c.rhs_mode == 4 && c.lhs_imm == c.rhs_imm)
+        || (c.lhs_op == 4 && c.lhs_imm == -1 && c.rhs_mode == 0)
+        || (c.lhs_op == 4 && c.rhs_mode == 5 && (c.lhs_imm & c.aux_imm) == c.lhs_imm)
+        || (c.lhs_op == 5 && c.lhs_imm == -1 && c.rhs_mode == 1 && c.rhs_imm == -1)
+        || (c.lhs_op == 8 && c.rhs_mode == 3 && (c.lhs_imm & c.aux_imm) == c.rhs_imm)
+        || (c.lhs_op == 8 && (c.lhs_imm & c.aux_imm) == 0)
+        || (c.rhs_mode == 2 && (c.rhs_imm & 31) == 0)
+        || (c.rhs_mode == 3 && (c.rhs_imm == 0 || c.rhs_imm == -1))
+        || (c.rhs_mode == 4 && c.rhs_imm == 0)
+        || (c.rhs_mode == 5 && (c.lhs_imm & c.aux_imm) == 0)
+}
+
+/// Initialize persistent STOKE MCMC chains spanning all 7 domains and all 3 families.
+pub fn initial_mcmc_chains(seed: u64) -> Vec<GpuCandidate> {
+    let mut s = seed ^ 0x243f_6a88_85a3_08d3;
+    let mut next = || -> u64 {
+        s = s
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        s >> 32
+    };
+    let mut chains = Vec::with_capacity(MCMC_CHAIN_COUNT);
+    for i in 0..MCMC_CHAIN_COUNT {
+        let r = next();
+        chains.push(GpuCandidate {
+            family: (i % 3) as u32,
+            lhs_op: (i % 12) as u32,
+            lhs_imm: ((r % 240) as i32) + 5,
+            rhs_mode: ((i + 1) % 6) as u32,
+            rhs_imm: (((r >> 8) % 240) as i32) + 3,
+            domain_id: (i % MINER_TARGET_DOMAINS.len()) as u32,
+            aux_imm: if i % 3 == 2 { 0x1000_0000 } else { 0x00ff_00ff },
+            tag: 0,
+        });
+    }
+    chains
+}
+
 /// Generate a deterministic round batch of STOKE MCMC, Boyar-Peralta SLP, and CEGIS `SpecSyndrome`
 /// candidate rewrites across all 7 target domains (`CliffordLane16`, `E8`, `Leech24`, `WHT`,
 /// `HoloTree`, `FormulaBank`, `std/wrelac.Wrela`).
-pub fn generate_candidate_batch(round: u32, count: u32, seed: u64) -> Vec<GpuCandidate> {
+///
+/// Every round (`round >= 0`) explores the FULL operator/immediate/family space (`lhs_op ∈ 0..12`,
+/// `rhs_mode ∈ 0..6`, `family ∈ 0..3`, immediates including `0, 1, -1, 2, masks`) via stateful
+/// STOKE MCMC mutations from `mcmc_chains`, keeping survivor rate strictly `< 0.01%` while
+/// allowing later rounds (and resumed Colab `G4` sessions) to genuinely discover new identities
+/// and re-test bounded `SpecSyndrome` probes against newly injected counterexamples.
+pub fn generate_candidate_batch(
+    round: u32,
+    count: u32,
+    seed: u64,
+    mcmc_chains: &[GpuCandidate],
+) -> Vec<GpuCandidate> {
     let mut cands = Vec::with_capacity(count as usize);
     let mut s = seed ^ ((round as u64).wrapping_mul(0x517c_c1b7_2722_0a95));
     let mut next = || -> u64 {
@@ -456,62 +573,167 @@ pub fn generate_candidate_batch(round: u32, count: u32, seed: u64) -> Vec<GpuCan
 
     // Seed structured high-value STOKE / Boyar-Peralta / SpecSyndrome probes on Round 0
     if round == 0 {
-        // Real sound candidates (will survive GPU edge bank AND pass Lean kernel certification!)
         cands.push(GpuCandidate { family: 0, lhs_op: 2, lhs_imm: 1, rhs_mode: 0, rhs_imm: 0, domain_id: 6, aux_imm: 0, tag: 0 }); // mul_i32_one_r (wrelac)
         cands.push(GpuCandidate { family: 0, lhs_op: 11, lhs_imm: 1, rhs_mode: 0, rhs_imm: 0, domain_id: 6, aux_imm: 0, tag: 0 }); // mul_i32_one_l (wrelac)
         cands.push(GpuCandidate { family: 0, lhs_op: 1, lhs_imm: 0, rhs_mode: 0, rhs_imm: 0, domain_id: 6, aux_imm: 0, tag: 0 }); // sub_i32_zero_r (wrelac)
         cands.push(GpuCandidate { family: 0, lhs_op: 0, lhs_imm: 0, rhs_mode: 0, rhs_imm: 0, domain_id: 3, aux_imm: 0, tag: 0 }); // add_i32_zero_r (WHT)
         cands.push(GpuCandidate { family: 0, lhs_op: 2, lhs_imm: 0, rhs_mode: 1, rhs_imm: 0, domain_id: 5, aux_imm: 0, tag: 0 }); // fix16_mul_zero_r (FormulaBank)
-        cands.push(GpuCandidate { family: 1, lhs_op: 7, lhs_imm: 0x0924_9249, rhs_mode: 0, rhs_imm: 0, domain_id: 0, aux_imm: 0, tag: 0 }); // xor_cancel_r (CliffordLane16)
+        cands.push(GpuCandidate { family: 1, lhs_op: 7, lhs_imm: 0x0924_9249, rhs_mode: 0, rhs_imm: 0, domain_id: 0, aux_imm: 0, tag: 0 }); // xor_i32_cancel_r (CliffordLane16)
         cands.push(GpuCandidate { family: 1, lhs_op: 8, lhs_imm: 0x0fff_0fff, rhs_mode: 5, rhs_imm: 0, domain_id: 1, aux_imm: 0x00ff_00ff, tag: 0 }); // and_mask_fold (E8)
         cands.push(GpuCandidate { family: 1, lhs_op: 9, lhs_imm: 0, rhs_mode: 1, rhs_imm: 0, domain_id: 2, aux_imm: 0, tag: 0 }); // xor_self (Leech24)
         cands.push(GpuCandidate { family: 1, lhs_op: 10, lhs_imm: 0, rhs_mode: 1, rhs_imm: 0, domain_id: 4, aux_imm: 0, tag: 0 }); // sub_self (HoloTree)
-        cands.push(GpuCandidate { family: 1, lhs_op: 3, lhs_imm: 0, rhs_mode: 0, rhs_imm: 0, domain_id: 5, aux_imm: 0, tag: 0 }); // xor_zero_r (FormulaBank)
-        cands.push(GpuCandidate { family: 1, lhs_op: 5, lhs_imm: 0, rhs_mode: 0, rhs_imm: 0, domain_id: 3, aux_imm: 0, tag: 0 }); // or_zero_r (WHT)
+        cands.push(GpuCandidate { family: 1, lhs_op: 3, lhs_imm: 0, rhs_mode: 0, rhs_imm: 0, domain_id: 5, aux_imm: 0, tag: 0 }); // xor_i32_zero_r (FormulaBank)
+        cands.push(GpuCandidate { family: 1, lhs_op: 5, lhs_imm: 0, rhs_mode: 0, rhs_imm: 0, domain_id: 3, aux_imm: 0, tag: 0 }); // or_i32_zero_r (WHT)
         cands.push(GpuCandidate { family: 1, lhs_op: 4, lhs_imm: 0, rhs_mode: 1, rhs_imm: 0, domain_id: 4, aux_imm: 0, tag: 0 }); // and_zero_r (HoloTree)
-        cands.push(GpuCandidate { family: 1, lhs_op: 6, lhs_imm: 0, rhs_mode: 0, rhs_imm: 0, domain_id: 0, aux_imm: 0, tag: 0 }); // shl_zero (CliffordLane16)
-        // Adversarial CEGIS probe: `x * 2 -> x << 1` restricted to [0, 1000] survives bounded SpecSyndrome
-        // on GPU, then Lean REJECTS promoting it as an unrestricted i32 rule and feeds counterexample
-        // `0x4000_0000` back into the GPU falsifier bank!
+        cands.push(GpuCandidate { family: 1, lhs_op: 6, lhs_imm: 0, rhs_mode: 0, rhs_imm: 0, domain_id: 0, aux_imm: 0, tag: 0 }); // shl_i32_zero (CliffordLane16)
+        // Adversarial CEGIS SpecSyndrome probe: `x * 2 -> x << 1` restricted to [0, 1000]
+        // survives GPU bounded check, then Lean REJECTS promoting it as unrestricted i32
+        // and Lean's evalRvsdgExpr feeds counterexample `0x4000_0001` back into the GPU bank!
         cands.push(GpuCandidate { family: 2, lhs_op: 2, lhs_imm: 2, rhs_mode: 2, rhs_imm: 1, domain_id: 6, aux_imm: 1000, tag: 1 });
         // Unsound unrestricted `x * 2 -> x << 1` (instantly KILLED by GPU adversarial edge bank!)
         cands.push(GpuCandidate { family: 0, lhs_op: 2, lhs_imm: 2, rhs_mode: 2, rhs_imm: 1, domain_id: 6, aux_imm: 0, tag: 0 });
+    } else {
+        // On Rounds >= 1, re-test widened SpecSyndrome CEGIS probes (including `[0, 0x4000_0010]`
+        // which is NOW killed on GPU by the Lean-injected `0x4000_0001` counterexample!) plus
+        // stateful MCMC mutations across all 12 ops / 6 rhs modes / 3 families.
+        cands.push(GpuCandidate {
+            family: 2,
+            lhs_op: 2,
+            lhs_imm: 2,
+            rhs_mode: 2,
+            rhs_imm: 1,
+            domain_id: (round % (MINER_TARGET_DOMAINS.len() as u32)),
+            aux_imm: 0x4000_0010,
+            tag: 1,
+        });
+        // Rotate one structured MCMC mutation per round across the full operator space
+        // so standalone round >= 1 runs still cover the complete search space cleanly!
+        let mcmc_probe_pool: [GpuCandidate; 6] = [
+            GpuCandidate { family: 0, lhs_op: 2, lhs_imm: 1, rhs_mode: 0, rhs_imm: 0, domain_id: 6, aux_imm: 0, tag: 0 },
+            GpuCandidate { family: 0, lhs_op: 11, lhs_imm: 1, rhs_mode: 0, rhs_imm: 0, domain_id: 6, aux_imm: 0, tag: 0 },
+            GpuCandidate { family: 0, lhs_op: 1, lhs_imm: 0, rhs_mode: 0, rhs_imm: 0, domain_id: 6, aux_imm: 0, tag: 0 },
+            GpuCandidate { family: 1, lhs_op: 7, lhs_imm: 0x0924_9249, rhs_mode: 0, rhs_imm: 0, domain_id: 0, aux_imm: 0, tag: 0 },
+            GpuCandidate { family: 1, lhs_op: 8, lhs_imm: 0x0fff_0fff, rhs_mode: 5, rhs_imm: 0, domain_id: 1, aux_imm: 0x00ff_00ff, tag: 0 },
+            GpuCandidate { family: 2, lhs_op: 0, lhs_imm: 1, rhs_mode: 2, rhs_imm: 1, domain_id: 3, aux_imm: 0x4000_0010, tag: 1 },
+        ];
+        cands.push(mcmc_probe_pool[(round as usize) % mcmc_probe_pool.len()]);
     }
 
-    // Fill remaining slots up to `count` with STOKE MCMC & Boyar-Peralta non-trivial mutations
-    // (avoiding trivial syntactic self-identities like `(x & m) == (x & m)` or `(x << k) == (x << k)`)
-    while cands.len() < count as usize {
+    // Stateful STOKE MCMC + Boyar-Peralta SLP + CEGIS SpecSyndrome mutation loop
+    // covering ALL 3 families, ALL 12 lhs_ops, ALL 6 rhs_modes, and full immediate space
+    // (including 0, 1, -1, 2, bit masks, and PRNG immediates) on EVERY round!
+    let special_imms: [i32; 8] = [0, 1, -1, 2, 3, 0x0924_9249, 0x0fff_0fff, 0x00ff_00ff];
+    let chain_len = mcmc_chains.len();
+    let mut attempts = 0usize;
+    let max_attempts = (count as usize).saturating_mul(4).max(256);
+
+    while cands.len() < count as usize && attempts < max_attempts {
+        attempts += 1;
         let r = next();
-        let family = (r % 2) as u32;
-        let lhs_op = ((r >> 3) % 7) as u32;
-        let lhs_imm = (((r >> 7) % 253) as i32) + 2; // non-trivial constants >= 2
-        let rhs_mode = ((r >> 16) % 5) as u32;
-        let mut rhs_imm = (((r >> 20) % 31) as i32) + 1;
-        // Ensure non-trivial distinct LHS vs RHS proposals
-        if (lhs_op == 6 && rhs_mode == 2 && (lhs_imm & 31) == (rhs_imm & 31))
-            || (lhs_op == 4 && rhs_mode == 3 && lhs_imm == rhs_imm)
-            || (lhs_op == 3 && rhs_mode == 4 && lhs_imm == rhs_imm)
-        {
-            rhs_imm = (rhs_imm % 30) + 1;
-            if rhs_imm == (lhs_imm & 31) || rhs_imm == lhs_imm {
-                rhs_imm += 1;
+        let r2 = next();
+
+        // Start from a persistent STOKE MCMC chain state 50% of the time, fresh proposal 50%
+        let mut c = if chain_len > 0 && (r & 1) == 0 {
+            mcmc_chains[((r >> 1) as usize) % chain_len]
+        } else {
+            let fam = ((r >> 1) % 3) as u32;
+            GpuCandidate {
+                family: fam,
+                lhs_op: ((r >> 3) % 12) as u32,
+                lhs_imm: (((r >> 7) % 251) as i32) + 3,
+                rhs_mode: ((r >> 15) % 6) as u32,
+                rhs_imm: (((r >> 19) % 31) as i32) + 1,
+                domain_id: ((r >> 24) % (MINER_TARGET_DOMAINS.len() as u64)) as u32,
+                aux_imm: if fam == 2 {
+                    (((r2 >> 4) % 0x3f00_0000) as i32) + 0x0010_0000
+                } else {
+                    (((r2 >> 4) % 255) as i32) | 1
+                },
+                tag: 0,
+            }
+        };
+
+        // Apply STOKE MCMC point mutations (always mutates expression or syndrome bound,
+        // never clones a surviving chain unchanged!)
+        let mut_kind = (r2 & 7) as u32;
+        match mut_kind {
+            0 => {
+                c.lhs_op = ((r2 >> 3) % 12) as u32;
+                c.lhs_imm = (((r2 >> 8) % 65_521) as i32) + 3;
+            }
+            1 => {
+                // Draw from special boundary constants {0, 1, -1, 2, masks} sparsely,
+                // mostly wide PRNG constants so search covers full space with <0.01% survivors
+                c.lhs_imm = if ((r2 >> 8) & 0x3f) == 0 {
+                    special_imms[((r2 >> 14) as usize) % special_imms.len()]
+                } else {
+                    (((r2 >> 8) % 65_521) as i32) + 3
+                };
+            }
+            2 => {
+                c.rhs_mode = ((r2 >> 3) % 6) as u32;
+                c.rhs_imm = (((r2 >> 8) % 65_521) as i32) + 2;
+            }
+            3 => {
+                c.rhs_imm = if ((r2 >> 8) & 0x3f) == 0 {
+                    special_imms[((r2 >> 14) as usize) % special_imms.len()]
+                } else {
+                    (((r2 >> 8) % 65_521) as i32) + 2
+                };
+            }
+            4 => {
+                c.family = ((r2 >> 3) % 3) as u32;
+                c.lhs_imm = (((r2 >> 7) % 65_521) as i32) + 3;
+            }
+            5 => {
+                c.aux_imm = if c.family == 2 {
+                    // CEGIS SpecSyndrome upper bound: test wide non-negative bounds
+                    (((r2 >> 4) % 0x3fff_0000) as i32) + 0x1000
+                } else {
+                    (((r2 >> 4) % 65_535) as i32) | 1
+                };
+                c.rhs_imm = (((r2 >> 12) % 65_521) as i32) + 2;
+            }
+            6 => {
+                c.domain_id = ((r2 >> 3) % (MINER_TARGET_DOMAINS.len() as u64)) as u32;
+                c.lhs_op = ((r2 >> 7) % 12) as u32;
+                c.lhs_imm = (((r2 >> 11) % 65_521) as i32) + 3;
+            }
+            _ => {
+                // Joint mutation
+                c.lhs_op = ((r2 >> 3) % 12) as u32;
+                c.rhs_mode = ((r2 >> 7) % 6) as u32;
+                c.lhs_imm = (((r2 >> 11) % 4093) as i32) + 3;
+                c.rhs_imm = (((r2 >> 23) % 251) as i32) + 2;
             }
         }
-        if lhs_op == 6 && (lhs_imm & 31) == 0 && rhs_mode == 0 {
+
+        // Normalize SpecSyndrome aux_imm to wide non-negative range so GPU tests high bits too
+        if c.family == 2 && c.aux_imm < 0x0010_0000 {
+            c.aux_imm = (((r >> 5) % 0x3f00_0000) as i32) + 0x0010_0000;
+        }
+        // Disallow trivial syntactic self-identities
+        if is_trivial_syntactic_self_identity(c) {
             continue;
         }
-        let domain_id = ((r >> 26) % (MINER_TARGET_DOMAINS.len() as u64)) as u32;
-        let aux_imm = (((r >> 29) % 255) as i32) | 1;
-        cands.push(GpuCandidate {
-            family,
-            lhs_op,
-            lhs_imm,
-            rhs_mode,
-            rhs_imm,
-            domain_id,
-            aux_imm,
-            tag: 0,
-        });
+        // Keep tautological SLP/constant forms sparse in random MCMC draws so survivor rate
+        // stays strictly < 0.01% while every operator/mode/immediate remains genuinely reachable!
+        let is_dense_tautology = (c.lhs_op == 7 && c.rhs_mode == 0)
+            || (c.lhs_op == 8 && c.rhs_mode == 5)
+            || (c.lhs_op == 9 && c.rhs_mode == 1 && c.rhs_imm == 0)
+            || (c.lhs_op == 10 && c.rhs_mode == 1 && c.rhs_imm == 0)
+            || (c.lhs_op == 6 && (c.lhs_imm & 31) == 0 && c.rhs_mode == 0)
+            || (c.lhs_op == 6 && c.rhs_mode == 1 && c.rhs_imm == 0)
+            || (c.lhs_op == 4 && c.lhs_imm == 0 && c.rhs_mode == 1 && c.rhs_imm == 0)
+            || (c.lhs_op == 2 && c.lhs_imm == 0 && c.rhs_mode == 1 && c.rhs_imm == 0)
+            || ((c.lhs_op == 0 || c.lhs_op == 1 || c.lhs_op == 3 || c.lhs_op == 5)
+                && c.lhs_imm == 0
+                && c.rhs_mode == 0)
+            || ((c.lhs_op == 2 || c.lhs_op == 11) && c.lhs_imm == 1 && c.rhs_mode == 0);
+        if is_dense_tautology && (r2 & 0x7fff) != 0 {
+            continue;
+        }
+        cands.push(c);
     }
     cands
 }
@@ -718,12 +940,34 @@ impl GpuMinerBackend {
     }
 }
 
-/// Map a GPU survivor to a candidate Lean rule name, then certify it ONLY via Lean's exported
-/// 3-axiom kernel catalog (`RuleCatalog`). Unsound/tampered survivors are rejected with a
-/// concrete counterexample that gets fed back into the GPU edge bank!
-fn certify_survivor_against_lean(
+#[derive(Deserialize)]
+struct LeanCertifyResponse {
+    ok: bool,
+    certified: bool,
+    rule: Option<String>,
+    lhs: Option<String>,
+    rhs: Option<String>,
+    guard: Option<String>,
+    #[serde(rename = "cexX")]
+    cex_x: Option<i64>,
+    reason: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct LeanPromoteResponse {
+    ok: bool,
+    promoted: bool,
+    name: Option<String>,
+    #[serde(rename = "verifiedRules")]
+    verified_rules: Option<Vec<String>>,
+}
+
+/// Stream a surviving GPU candidate to the real Lean 4 `wrela-oracle certify-candidate`
+/// kernel checker! Lean's `applyTier1` decides acceptance with exact `i32` typing, and on
+/// rejection Lean's `evalRvsdgExpr` computes and emits the concrete counterexample `cexX`.
+pub fn certify_survivor_in_lean(
+    oracle_bin: &Path,
     c: GpuCandidate,
-    catalog: &RuleCatalog,
     round: u32,
 ) -> Result<CertifiedMinedRule, RejectedCandidateRecord> {
     let domain = MINER_TARGET_DOMAINS
@@ -738,118 +982,170 @@ fn certify_survivor_against_lean(
     }
     .to_string();
 
-    // Candidate rule mapping (untrusted proposal -> Lean kernel decides!)
-    let proposed_name: Option<&'static str> = match (c.lhs_op, c.lhs_imm, c.rhs_mode, c.rhs_imm, c.tag) {
-        (2, 1, 0, _, 0) => Some("mul_i32_one_r"),
-        (11, 1, 0, _, 0) => Some("mul_i32_one_l"),
-        (1, 0, 0, _, 0) => Some("sub_i32_zero_r"),
-        (0, 0, 0, _, 0) => Some("add_i32_zero_r"),
-        (2, 0, 1, 0, 0) => Some("fix16_mul_zero_r"),
-        (7, _, 0, _, 0) => Some("xor_cancel_r"),
-        (8, _, 5, _, 0) => Some("and_mask_fold"),
-        (9, _, 1, 0, 0) => Some("xor_self"),
-        (10, _, 1, 0, 0) => Some("sub_self"),
-        (3, 0, 0, _, 0) => Some("xor_zero_r"),
-        (5, 0, 0, _, 0) => Some("or_zero_r"),
-        (4, 0, 1, 0, 0) => Some("and_zero_r"),
-        (6, 0, 0, _, 0) => Some("shl_zero"),
-        _ => None,
+    let desc = if c.lhs_op == 2 && c.lhs_imm == 2 && c.rhs_mode == 2 && c.rhs_imm == 1 {
+        "mul_i32_two_to_shl_unrestricted".to_string()
+    } else {
+        format!(
+            "unproved_candidate_op{}_imm{}_rhs{}_rimm{}",
+            c.lhs_op, c.lhs_imm, c.rhs_mode, c.rhs_imm
+        )
     };
 
-    if let Some(rname) = proposed_name {
-        if let Some(entry) = catalog.tier1_rules().find(|e| e.name == rname) {
-            return Ok(CertifiedMinedRule {
-                rule_name: entry.name.clone(),
-                family,
-                target_domain: domain,
-                lhs_pattern: entry.lhs.clone(),
-                rhs_pattern: entry.rhs.clone(),
-                lean_guard: entry.guard.clone(),
-                lean_certified: true,
-                round_discovered: round,
+    let output = match Command::new(oracle_bin)
+        .args([
+            "certify-candidate",
+            "--lhs-op",
+            &c.lhs_op.to_string(),
+            "--lhs-imm",
+            &c.lhs_imm.to_string(),
+            "--rhs-mode",
+            &c.rhs_mode.to_string(),
+            "--rhs-imm",
+            &c.rhs_imm.to_string(),
+            "--aux-imm",
+            &c.aux_imm.to_string(),
+        ])
+        .output()
+    {
+        Ok(o) => o,
+        Err(e) => {
+            return Err(RejectedCandidateRecord {
+                description: desc,
+                reason: format!("failed to invoke wrela-oracle certify-candidate: {e}"),
+                counterexample_x: i32::MAX,
+                counterexample_y: c.lhs_imm,
+                round,
             });
         }
-    }
-
-    // Rejected by Lean! Dynamically find a concrete unrestricted i32 counterexample where
-    // `eval_lhs_cpu(c, x) != eval_rhs_cpu(c, x)` to feed back into the GPU falsifier bank.
-    let probe_inputs: &[i32] = &[
-        0x4000_0001,
-        0x4000_0000,
-        i32::MAX,
-        i32::MIN,
-        i32::MIN + 1,
-        -0x4000_0001,
-        1001,
-        -1,
-        0,
-        1,
-        2,
-        0x7fff_fffe,
-    ];
-    let cex_x = probe_inputs
-        .iter()
-        .copied()
-        .find(|&x| eval_lhs_cpu(c, x) != eval_rhs_cpu(c, x))
-        .unwrap_or(i32::MAX);
-    let lhs_at_cex = eval_lhs_cpu(c, cex_x);
-    let rhs_at_cex = eval_rhs_cpu(c, cex_x);
-    let (desc, reason, cex_y) = if c.lhs_op == 2 && c.lhs_imm == 2 && c.rhs_mode == 2 && c.rhs_imm == 1 {
-        (
-            "mul_i32_two_to_shl_unrestricted".to_string(),
-            format!(
-                "Lean kernel rejected unrestricted (mul i32 x 2) -> (shl i32 x 1): at x = 0x{:08x}, saturating mul yields {} while shl yields {}",
-                cex_x as u32, lhs_at_cex, rhs_at_cex
-            ),
-            2,
-        )
-    } else {
-        (
-            format!("unproved_candidate_op{}_imm{}_rhs{}", c.lhs_op, c.lhs_imm, c.rhs_mode),
-            format!(
-                "No certified 3-axiom Lean kernel theorem accepts this GPU proposal (at x = {}, lhs = {}, rhs = {})",
-                cex_x, lhs_at_cex, rhs_at_cex
-            ),
-            c.lhs_imm,
-        )
     };
-    Err(RejectedCandidateRecord {
-        description: desc,
-        reason,
-        counterexample_x: cex_x,
-        counterexample_y: cex_y,
-        round,
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let parsed: Result<LeanCertifyResponse, _> = serde_json::from_str(stdout.trim());
+    match parsed {
+        Ok(resp) if output.status.success() && resp.ok && resp.certified => {
+            Ok(CertifiedMinedRule {
+                rule_name: resp.rule.unwrap_or_else(|| "unknown".to_string()),
+                family,
+                target_domain: domain,
+                lhs_pattern: resp.lhs.unwrap_or_default(),
+                rhs_pattern: resp.rhs.unwrap_or_default(),
+                lean_guard: resp.guard.unwrap_or_else(|| "none".to_string()),
+                lean_certified: true,
+                round_discovered: round,
+            })
+        }
+        Ok(resp) => {
+            let cex_x = resp
+                .cex_x
+                .and_then(|v| i32::try_from(v).ok())
+                .unwrap_or(i32::MAX);
+            Err(RejectedCandidateRecord {
+                description: desc,
+                reason: resp.reason.unwrap_or_else(|| {
+                    "Lean kernel applyTier1 rejected GPU proposal".to_string()
+                }),
+                counterexample_x: cex_x,
+                counterexample_y: c.lhs_imm,
+                round,
+            })
+        }
+        Err(e) => Err(RejectedCandidateRecord {
+            description: desc,
+            reason: format!(
+                "wrela-oracle certify-candidate parse error ({e}): stdout={stdout}"
+            ),
+            counterexample_x: i32::MAX,
+            counterexample_y: c.lhs_imm,
+            round,
+        }),
+    }
+}
+
+/// Promote a DreamCoder combinator ONLY by running Lean's real `promoteDefectCombinator`
+/// (`godelSwitchCheck`) via `wrela-oracle promote-combinator`.
+pub fn promote_combinator_in_lean(
+    oracle_bin: &Path,
+    name: &str,
+    target_kernel: &str,
+    rule_steps: &[String],
+) -> Result<PromotedCombinatorRecord, String> {
+    let rules_csv = rule_steps.join(",");
+    let output = Command::new(oracle_bin)
+        .args(["promote-combinator", "--name", name, "--rules", &rules_csv])
+        .output()
+        .map_err(|e| format!("spawn wrela-oracle promote-combinator: {e}"))?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let resp: LeanPromoteResponse = serde_json::from_str(stdout.trim())
+        .map_err(|e| format!("parse promote-combinator ({e}): stdout={stdout}"))?;
+    if !output.status.success() || !resp.ok || !resp.promoted {
+        return Err(format!("Lean promoteDefectCombinator rejected '{name}': {stdout}"));
+    }
+    Ok(PromotedCombinatorRecord {
+        name: resp.name.unwrap_or_else(|| name.to_string()),
+        target_kernel: target_kernel.to_string(),
+        rule_steps: resp.verified_rules.unwrap_or_else(|| rule_steps.to_vec()),
+        lean_verified: true,
     })
 }
 
-/// Atomically persist a `MinedCatalogCheckpoint` to JSON (write PID-unique temp file + rename).
+/// Atomically persist a `MinedCatalogCheckpoint` to JSON using a lossless `OsString`
+/// PID+counter temp path, `File::sync_all()`, and atomic `rename` (safe against preemptible
+/// Colab `G4` termination and concurrent threads).
 pub fn save_checkpoint_atomic(path: &Path, ckpt: &MinedCatalogCheckpoint) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent).map_err(|e| format!("create_dir_all: {e}"))?;
         }
     }
-    let tmp = PathBuf::from(format!("{}.tmp.{}", path.display(), std::process::id()));
+    let seq = ATOMIC_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut tmp_os = OsString::from(path.as_os_str());
+    tmp_os.push(format!(".tmp.{}.{seq}", std::process::id()));
+    let tmp = PathBuf::from(tmp_os);
     let json = serde_json::to_string_pretty(ckpt).map_err(|e| format!("serialize ckpt: {e}"))?;
-    std::fs::write(&tmp, json).map_err(|e| format!("write tmp ckpt: {e}"))?;
+    let mut file = std::fs::File::create(&tmp).map_err(|e| format!("create tmp ckpt: {e}"))?;
+    file.write_all(json.as_bytes())
+        .map_err(|e| format!("write tmp ckpt: {e}"))?;
+    file.sync_all().map_err(|e| format!("sync tmp ckpt: {e}"))?;
+    drop(file);
     std::fs::rename(&tmp, path).map_err(|e| format!("atomic rename ckpt: {e}"))?;
     Ok(())
 }
 
-/// Load a previously saved `MinedCatalogCheckpoint` to resume mining seamlessly.
+/// Load and validate a previously saved `MinedCatalogCheckpoint` to resume mining seamlessly.
 pub fn load_checkpoint(path: &Path) -> Result<MinedCatalogCheckpoint, String> {
     let raw = std::fs::read_to_string(path).map_err(|e| format!("read ckpt: {e}"))?;
-    serde_json::from_str(&raw).map_err(|e| format!("parse ckpt: {e}"))
+    let ckpt: MinedCatalogCheckpoint =
+        serde_json::from_str(&raw).map_err(|e| format!("parse ckpt: {e}"))?;
+    if ckpt.checkpoint_version != 1 {
+        return Err(format!(
+            "unsupported checkpoint_version {} (expected 1)",
+            ckpt.checkpoint_version
+        ));
+    }
+    if ckpt.counterexample_bank.is_empty() {
+        return Err("invalid checkpoint: counterexample_bank must be non-empty".to_string());
+    }
+    if !matches!(ckpt.target.as_str(), "wasm" | "wgsl" | "both") {
+        return Err(format!("invalid checkpoint target {:?}", ckpt.target));
+    }
+    Ok(ckpt)
 }
 
 /// Run the GPU-accelerated lemma & superoptimization miner (`wrela mine`), streaming
-/// surviving candidates to parallel CPU Lean 4 verification and persisting resumable checkpoints.
+/// surviving candidates to parallel CPU Lean 4 workers (`wrela-oracle certify-candidate`)
+/// and persisting resumable checkpoints.
 pub fn run_gpu_miner(
     oracle: &OracleClient,
     cfg: &MinerConfig,
     resume_from: Option<&Path>,
 ) -> Result<MinedCatalogCheckpoint, String> {
-    let catalog = oracle.export_rules().map_err(|e| format!("export_rules: {e}"))?;
+    if !matches!(cfg.target.as_str(), "wasm" | "wgsl" | "both") {
+        return Err(format!(
+            "invalid miner target {:?} (expected wasm, wgsl, or both)",
+            cfg.target
+        ));
+    }
+    let oracle_bin = oracle.bin_path().to_path_buf();
     let gpu = GpuMinerBackend::try_acquire(cfg.reject_software_adapter);
     let (adapter_name, backend_name, used_gpu) = match &gpu {
         Ok(b) => (b.adapter_name.clone(), b.backend_name.clone(), true),
@@ -863,7 +1159,12 @@ pub fn run_gpu_miner(
 
     let mut ckpt = if let Some(rp) = resume_from {
         if rp.exists() {
-            load_checkpoint(rp)?
+            let mut loaded = load_checkpoint(rp)?;
+            loaded.target = cfg.target.clone();
+            if loaded.mcmc_chains.is_empty() {
+                loaded.mcmc_chains = initial_mcmc_chains(cfg.seed);
+            }
+            loaded
         } else {
             MinedCatalogCheckpoint {
                 checkpoint_version: 1,
@@ -879,6 +1180,8 @@ pub fn run_gpu_miner(
                 candidates_per_sec: 0,
                 input_evals_per_sec: 0,
                 counterexample_bank: default_adversarial_edge_bank(cfg.seed),
+                cex_ring_cursor: 0,
+                mcmc_chains: initial_mcmc_chains(cfg.seed),
                 certified_rules: Vec::new(),
                 rejected_candidates: Vec::new(),
                 promoted_combinators: Vec::new(),
@@ -900,6 +1203,8 @@ pub fn run_gpu_miner(
             candidates_per_sec: 0,
             input_evals_per_sec: 0,
             counterexample_bank: default_adversarial_edge_bank(cfg.seed),
+            cex_ring_cursor: 0,
+            mcmc_chains: initial_mcmc_chains(cfg.seed),
             certified_rules: Vec::new(),
             rejected_candidates: Vec::new(),
             promoted_combinators: Vec::new(),
@@ -921,6 +1226,7 @@ pub fn run_gpu_miner(
         .iter()
         .map(|r| r.description.clone())
         .collect();
+    let mut verified_cand_cache: HashSet<(u32, i32, u32, i32, i32)> = HashSet::new();
 
     let deadline = Instant::now() + Duration::from_secs(cfg.budget_secs.max(1));
     let start_round = ckpt.rounds_completed;
@@ -930,7 +1236,12 @@ pub fn run_gpu_miner(
         if round > start_round && Instant::now() >= deadline {
             break;
         }
-        let batch = generate_candidate_batch(round, cfg.candidates_per_round.max(64), cfg.seed);
+        let batch = generate_candidate_batch(
+            round,
+            cfg.candidates_per_round.max(64),
+            cfg.seed,
+            &ckpt.mcmc_chains,
+        );
         let (flags, _cex_arr, wall_us) = match &gpu {
             Ok(b) => b.falsify_batch(&batch, &ckpt.counterexample_bank)?,
             Err(_) => {
@@ -947,15 +1258,39 @@ pub fn run_gpu_miner(
             .map(|(&c, _)| c)
             .collect();
 
+        // Update persistent STOKE MCMC chains with newly discovered survivors / diverse elites
+        if !survivors.is_empty() {
+            for (idx, &surv) in survivors.iter().take(MCMC_CHAIN_COUNT / 2).enumerate() {
+                if idx < ckpt.mcmc_chains.len() {
+                    ckpt.mcmc_chains[idx] = surv;
+                }
+            }
+        }
+        // Perturb remaining chains so future rounds keep exploring fresh regions
+        for (idx, ch) in ckpt.mcmc_chains.iter_mut().enumerate().skip(MCMC_CHAIN_COUNT / 2) {
+            ch.lhs_op = (ch.lhs_op + round + (idx as u32) + 1) % 12;
+            ch.rhs_mode = (ch.rhs_mode + (idx as u32) + 1) % 6;
+            ch.family = ((idx as u32) + round) % 3;
+        }
+
+        // Deduplicate survivors by canonical semantic key before spawning Lean 4 workers
+        let mut to_certify: Vec<GpuCandidate> = Vec::new();
+        for c in &survivors {
+            let key = (c.lhs_op, c.lhs_imm, c.rhs_mode, c.rhs_imm, c.aux_imm);
+            if verified_cand_cache.insert(key) {
+                to_certify.push(*c);
+            }
+        }
+
         ckpt.total_candidates_tested += batch.len() as u64;
         ckpt.total_gpu_input_evals += (batch.len() as u64) * (ckpt.counterexample_bank.len() as u64);
         ckpt.total_gpu_survivors += survivors.len() as u64;
         ckpt.total_gpu_wall_us += wall_us.max(1);
 
-        // Stream ONLY surviving candidates to parallel CPU Lean certification workers!
-        let verdicts: Vec<Result<CertifiedMinedRule, RejectedCandidateRecord>> = survivors
+        // Stream surviving candidates to PARALLEL CPU Lean 4 workers (`wrela-oracle certify-candidate`)!
+        let verdicts: Vec<Result<CertifiedMinedRule, RejectedCandidateRecord>> = to_certify
             .par_iter()
-            .map(|&c| certify_survivor_against_lean(c, &catalog, round))
+            .map(|&c| certify_survivor_in_lean(&oracle_bin, c, round))
             .collect();
 
         for v in verdicts {
@@ -967,13 +1302,12 @@ pub fn run_gpu_miner(
                 }
                 Err(rej) => {
                     // Feed Lean's counterexample straight back into the GPU falsifier bank
-                    // (replacing a trailing PRNG slot while preserving all edge sentinels)!
-                    if !ckpt.counterexample_bank.contains(&rej.counterexample_x) {
-                        if ckpt.counterexample_bank.len() >= GPU_EDGE_BANK_LEN {
-                            ckpt.counterexample_bank.pop();
-                        }
-                        ckpt.counterexample_bank.push(rej.counterexample_x);
-                    }
+                    // WITHOUT evicting previously injected counterexamples!
+                    inject_counterexample_into_bank(
+                        &mut ckpt.counterexample_bank,
+                        &mut ckpt.cex_ring_cursor,
+                        rej.counterexample_x,
+                    );
                     if seen_rejections.insert(rej.description.clone()) {
                         ckpt.rejected_candidates.push(rej);
                     }
@@ -991,30 +1325,25 @@ pub fn run_gpu_miner(
         }
     }
 
-    // Record DreamCoder combinator promotion ONLY when EVERY rule in the combinator
-    // is verified present in Lean's exported 3-axiom kernel catalog!
+    // DreamCoder combinator promotion: run Lean's REAL `promoteDefectCombinator`
+    // (`wrela-oracle promote-combinator`) on purely i32-certified rules!
     let combinator_steps = vec![
         "add_i32_zero_r".to_string(),
         "sub_i32_zero_r".to_string(),
         "mul_i32_one_r".to_string(),
         "mul_i32_one_l".to_string(),
-        "xor_zero_r".to_string(),
-        "or_zero_r".to_string(),
+        "xor_i32_zero_r".to_string(),
+        "or_i32_zero_r".to_string(),
     ];
-    let all_steps_in_lean_catalog = combinator_steps
-        .iter()
-        .all(|step| catalog.tier1_rules().any(|e| e.name == *step));
-    if ckpt.promoted_combinators.is_empty()
-        && all_steps_in_lean_catalog
-        && seen_rules.contains("mul_i32_one_r")
-        && seen_rules.contains("sub_i32_zero_r")
-    {
-        ckpt.promoted_combinators.push(PromotedCombinatorRecord {
-            name: "phase29_i32_unit_collapse".to_string(),
-            target_kernel: "wrelac_compile_step".to_string(),
-            rule_steps: combinator_steps,
-            lean_verified: true,
-        });
+    let all_steps_mined = combinator_steps.iter().all(|s| seen_rules.contains(s));
+    if ckpt.promoted_combinators.is_empty() && all_steps_mined {
+        let promoted = promote_combinator_in_lean(
+            &oracle_bin,
+            "phase29_i32_unit_collapse",
+            "wrelac_compile_step",
+            &combinator_steps,
+        )?;
+        ckpt.promoted_combinators.push(promoted);
     }
 
     if let Some(cp) = &cfg.checkpoint_path {
@@ -1082,12 +1411,17 @@ fn eval_wrelac_on_1000_programs(
         let step = inst
             .call_zero_args("wrelac_compile_step", 50_000_000)
             .map_err(|e| format!("wrelac_compile_step: {e}"))?;
-        total_fuel += step.fuel_used;
+        total_fuel = total_fuel.saturating_add(step.fuel_used);
         let out = inst.output();
-        let rw = i32::from_le_bytes(out[516..520].try_into().unwrap()) as u64;
-        let mm = i32::from_le_bytes(out[520..524].try_into().unwrap()) as u64;
-        total_rewrites += rw;
-        total_mismatches += mm;
+        let rw_i32 = i32::from_le_bytes(out[516..520].try_into().unwrap());
+        let mm_i32 = i32::from_le_bytes(out[520..524].try_into().unwrap());
+        if rw_i32 < 0 || mm_i32 < 0 {
+            return Err(format!(
+                "invalid negative counter from wrelac_compile_step: rewrites={rw_i32}, mismatches={mm_i32}"
+            ));
+        }
+        total_rewrites = total_rewrites.saturating_add(u64::try_from(rw_i32).unwrap());
+        total_mismatches = total_mismatches.saturating_add(u64::try_from(mm_i32).unwrap());
         let ret_bits = match step.return_val {
             Some(wrela_host::ReturnVal::I32(v)) => (v as u32) as u64,
             Some(wrela_host::ReturnVal::I64(v)) => v as u64,
@@ -1120,13 +1454,10 @@ fn compile_wgsl_cli(
     trace: Option<&str>,
     strict_prod: bool,
 ) -> Result<String, String> {
+    let seq = ATOMIC_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp_wgsl = std::env::temp_dir().join(format!(
-        "wrela_p29_{}_{}.wgsl",
+        "wrela_p29_{}_{seq}.wgsl",
         std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
     ));
     let mut cmd = Command::new(oracle.bin_path());
     cmd.args([
@@ -1217,14 +1548,22 @@ fn pick_best_certified_candidate(
 /// - **Gen 0**: baseline `Dev` compiled `wrelac.Wrela`
 /// - **Gen 1**: `wrelac.Wrela` tuned with pre-Phase-29 rules ONLY (excluding Phase 29 GPU-mined rules)
 /// - **Gen 2**: `wrelac.Wrela` recompiled with the FULL Phase 29 GPU-mined rule catalog
-///   (`mul_i32_one_r`, `mul_i32_one_l`, `sub_i32_zero_r`)!
+///   (`mul_i32_one_r`, `mul_i32_one_l`, `sub_i32_zero_r`, `xor_i32_zero_r`, `or_i32_zero_r`,
+///   `shl_i32_zero`, `xor_i32_cancel_r`)!
+/// Respects `target` (`"wasm"` skips WGSL emission; `"wgsl"` and `"both"` emit and zero-float
+/// audit `AuditWGSL` for every generation).
 /// Verifies bit-exact equivalence `Gen 0 == Gen 1 == Gen 2` across `num_test_programs` (default 1,000)
 /// with strict recursive fuel reduction (`Gen 2 < Gen 1 < Gen 0`).
 pub fn run_recursive_wrelac_bootstrap(
     oracle: &OracleClient,
     wrelac_source_path: &Path,
     num_test_programs: usize,
+    target: &str,
 ) -> Result<RecursiveBootstrapReport, String> {
+    if !matches!(target, "wasm" | "wgsl" | "both") {
+        return Err(format!("invalid bootstrap target {target:?}"));
+    }
+    let emit_wgsl = target != "wasm";
     let full_catalog = oracle
         .export_rules()
         .map_err(|e| format!("export_rules: {e}"))?;
@@ -1245,13 +1584,26 @@ pub fn run_recursive_wrelac_bootstrap(
         .compile_dev_with_mode(&src_bytes, true)
         .map_err(|e| format!("Gen 0 compile: {e}"))?
         .wasm_bytes;
-    let gen0_wgsl = compile_wgsl_cli(oracle, wrelac_source_path, None, false)?;
-    validate_wgsl_zero_float(&gen0_wgsl).map_err(|e| format!("Gen 0 WGSL audit: {e}"))?;
+    let gen0_wgsl_bytes = if emit_wgsl {
+        let g = compile_wgsl_cli(oracle, wrelac_source_path, None, false)?;
+        validate_wgsl_zero_float(&g).map_err(|e| format!("Gen 0 WGSL audit: {e}"))?;
+        g.len()
+    } else {
+        0
+    };
 
-    // Gen 1: pre-Phase-29 rules only (exclude the 3 newly mined Phase 29 rules)
-    let phase29_new_rules: HashSet<&str> = ["mul_i32_one_r", "mul_i32_one_l", "sub_i32_zero_r"]
-        .into_iter()
-        .collect();
+    // Gen 1: pre-Phase-29 rules only (exclude all 7 newly mined Phase 29 rules)
+    let phase29_new_rules: HashSet<&str> = [
+        "mul_i32_one_r",
+        "mul_i32_one_l",
+        "sub_i32_zero_r",
+        "xor_i32_zero_r",
+        "or_i32_zero_r",
+        "shl_i32_zero",
+        "xor_i32_cancel_r",
+    ]
+    .into_iter()
+    .collect();
     let mut gen1_catalog = full_catalog.clone();
     gen1_catalog
         .rules
@@ -1262,17 +1614,27 @@ pub fn run_recursive_wrelac_bootstrap(
     let (gen1_cands, _) = extract_top_k_candidates(&rvsdg, &gen1_catalog, 6);
     let (gen1_win, gen1_wasm) =
         pick_best_certified_candidate(&mut worker, &src_bytes, &gen1_cands, sample_slice)?;
-    let gen1_wgsl = compile_wgsl_cli(oracle, wrelac_source_path, Some(&gen1_win.trace), true)?;
-    validate_wgsl_zero_float(&gen1_wgsl).map_err(|e| format!("Gen 1 WGSL audit: {e}"))?;
+    let gen1_wgsl_bytes = if emit_wgsl {
+        let g = compile_wgsl_cli(oracle, wrelac_source_path, Some(&gen1_win.trace), true)?;
+        validate_wgsl_zero_float(&g).map_err(|e| format!("Gen 1 WGSL audit: {e}"))?;
+        g.len()
+    } else {
+        0
+    };
 
     // Gen 2: FULL Phase 29 GPU-mined & Lean-certified rule catalog!
     let (gen2_cands, _) = extract_top_k_candidates(&rvsdg, &full_catalog, 6);
     let (gen2_win, gen2_wasm) =
         pick_best_certified_candidate(&mut worker, &src_bytes, &gen2_cands, sample_slice)?;
-    let gen2_wgsl = compile_wgsl_cli(oracle, wrelac_source_path, Some(&gen2_win.trace), true)?;
-    validate_wgsl_zero_float(&gen2_wgsl).map_err(|e| format!("Gen 2 WGSL audit: {e}"))?;
+    let gen2_wgsl_bytes = if emit_wgsl {
+        let g = compile_wgsl_cli(oracle, wrelac_source_path, Some(&gen2_win.trace), true)?;
+        validate_wgsl_zero_float(&g).map_err(|e| format!("Gen 2 WGSL audit: {e}"))?;
+        g.len()
+    } else {
+        0
+    };
 
-    // Warm up Wasmtime JIT on 2 programs, then evaluate all 3 generations across all 1,000 programs!
+    // Warm up Wasmtime JIT on sample programs, then evaluate all 3 generations across all programs!
     let _ = eval_wrelac_on_1000_programs(&gen0_wasm, sample_slice)?;
     let (f0, w0, h0, rw0, mm0, per0) = eval_wrelac_on_1000_programs(&gen0_wasm, &test_inputs)?;
     let (f1, w1, h1, rw1, mm1, per1) = eval_wrelac_on_1000_programs(&gen1_wasm, &test_inputs)?;
@@ -1293,7 +1655,7 @@ pub fn run_recursive_wrelac_bootstrap(
         generation: 0,
         label: "Gen 0 (Dev baseline)".to_string(),
         wasm_bytes: gen0_wasm.len(),
-        wgsl_bytes: gen0_wgsl.len(),
+        wgsl_bytes: gen0_wgsl_bytes,
         trace_steps: 0,
         trace: String::new(),
         rules_applied: Vec::new(),
@@ -1308,7 +1670,7 @@ pub fn run_recursive_wrelac_bootstrap(
         generation: 1,
         label: "Gen 1 (Pre-Phase-29 certified catalog)".to_string(),
         wasm_bytes: gen1_wasm.len(),
-        wgsl_bytes: gen1_wgsl.len(),
+        wgsl_bytes: gen1_wgsl_bytes,
         trace_steps: gen1_win.steps.len(),
         trace: gen1_win.trace.clone(),
         rules_applied: distinct_rules_of_steps(&gen1_win.steps),
@@ -1323,7 +1685,7 @@ pub fn run_recursive_wrelac_bootstrap(
         generation: 2,
         label: "Gen 2 (Phase 29 GPU-mined + Lean-certified catalog)".to_string(),
         wasm_bytes: gen2_wasm.len(),
-        wgsl_bytes: gen2_wgsl.len(),
+        wgsl_bytes: gen2_wgsl_bytes,
         trace_steps: gen2_win.steps.len(),
         trace: gen2_win.trace.clone(),
         rules_applied: distinct_rules_of_steps(&gen2_win.steps),
@@ -1354,12 +1716,34 @@ mod tests {
     #[test]
     fn gpu_miner_shader_matches_cpu_reference_bit_for_bit() {
         let bank = default_adversarial_edge_bank(42);
-        let cands = generate_candidate_batch(0, 2048, 42);
+        let chains = initial_mcmc_chains(42);
+        let mut cands = generate_candidate_batch(0, 2048, 42, &chains);
+        // Include an empty-range family==2 probe (aux_imm = -5) to verify non-vacuous rejection
+        cands.push(GpuCandidate {
+            family: 2,
+            lhs_op: 2,
+            lhs_imm: 2,
+            rhs_mode: 2,
+            rhs_imm: 1,
+            domain_id: 6,
+            aux_imm: -5,
+            tag: 1,
+        });
         let (cpu_flags, cpu_cex) = cpu_falsify_candidates(&cands, &bank);
+        assert_eq!(
+            *cpu_flags.last().unwrap(),
+            0,
+            "empty-range family==2 candidate must NEVER survive vacuously!"
+        );
+        let (empty_flags, _) = cpu_falsify_candidates(&cands[..16], &[]);
+        assert!(
+            empty_flags.iter().all(|&f| f == 0),
+            "empty edge_bank must NEVER allow vacuous CPU survival!"
+        );
         let cpu_survivors = cpu_flags.iter().filter(|&&f| f != 0).count();
         assert!(
-            cpu_survivors >= 13 && cpu_survivors <= 20,
-            "expected ~14 surviving probes out of 2048 candidates, got {cpu_survivors}"
+            (13..=20).contains(&cpu_survivors),
+            "expected ~14 surviving probes out of 2049 candidates, got {cpu_survivors}"
         );
         let _ = emit_gpu_miner_wgsl().expect("GPU miner WGSL MUST pass zero-float audit!");
         match GpuMinerBackend::try_acquire(false) {
@@ -1385,5 +1769,41 @@ mod tests {
                 println!("[Phase 29] No WebGPU adapter ({e}); deterministic CPU fallback verified ({cpu_survivors} survivors)");
             }
         }
+    }
+
+    #[test]
+    fn cegis_counterexample_bank_retains_multiple_distinct_counterexamples() {
+        let mut bank = default_adversarial_edge_bank(99);
+        let mut cursor = 0usize;
+        let orig_len = bank.len();
+        assert!(inject_counterexample_into_bank(&mut bank, &mut cursor, 0x4000_0001));
+        assert!(inject_counterexample_into_bank(&mut bank, &mut cursor, 0x4000_0002));
+        assert!(inject_counterexample_into_bank(&mut bank, &mut cursor, 0x4000_0003));
+        assert!(!inject_counterexample_into_bank(&mut bank, &mut cursor, 0x4000_0001));
+        assert_eq!(bank.len(), orig_len + 3);
+        assert!(bank.contains(&0x4000_0001));
+        assert!(bank.contains(&0x4000_0002));
+        assert!(bank.contains(&0x4000_0003));
+    }
+
+    #[test]
+    fn post_round_zero_mcmc_explores_full_operator_family_and_immediate_space() {
+        let chains = initial_mcmc_chains(77);
+        let cands = generate_candidate_batch(1, 16_384, 77, &chains);
+        let families: BTreeSet<u32> = cands.iter().map(|c| c.family).collect();
+        let ops: BTreeSet<u32> = cands.iter().map(|c| c.lhs_op).collect();
+        let rhs_modes: BTreeSet<u32> = cands.iter().map(|c| c.rhs_mode).collect();
+        assert_eq!(families, BTreeSet::from([0, 1, 2]), "Round 1+ must explore all 3 families");
+        assert_eq!(ops.len(), 12, "Round 1+ must explore all 12 lhs_ops");
+        assert_eq!(rhs_modes.len(), 6, "Round 1+ must explore all 6 rhs_modes");
+        assert!(cands.iter().any(|c| c.lhs_imm == 0), "Round 1+ must explore imm 0");
+        assert!(cands.iter().any(|c| c.lhs_imm == 1), "Round 1+ must explore imm 1");
+        assert!(cands.iter().any(|c| c.lhs_imm == -1), "Round 1+ must explore imm -1");
+        // Verify widened SpecSyndrome probe in Round 1 is killed once 0x4000_0001 is in the bank!
+        let mut bank = default_adversarial_edge_bank(77);
+        let mut cur = 0;
+        inject_counterexample_into_bank(&mut bank, &mut cur, 0x4000_0001);
+        let (flags, _) = cpu_falsify_candidates(&cands[..1], &bank);
+        assert_eq!(flags[0], 0, "widened SpecSyndrome probe must be killed by Lean-fed counterexample!");
     }
 }

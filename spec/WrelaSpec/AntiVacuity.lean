@@ -4175,28 +4175,39 @@ theorem av_phase28_formula_bank :
   phase28_anti_vacuity_witnesses
 
 /-- Phase 29 anti-vacuity & tampered GPU-mined rewrite rejection witnesses:
-    1. Positive witnesses: the 3 newly GPU-mined, Lean-certified `Tier1Rule`s
-       (`mulI32OneR`, `mulI32OneL`, `subI32ZeroR`) rewrite masked `i32` expressions
-       cleanly and DreamCoder `promoteDefectCombinator` accepts a mined combinator.
-    2. Negative witnesses (tampered GPU-mined candidates REJECTED by Lean):
-       - Unproved GPU-proposed rule name (`mul_i32_two_to_shl_tampered`) fails `parseRewriteTrace = none`,
+    1. Positive witnesses: all 7 newly GPU-mined, Lean-certified `i32` masked `Tier1Rule`s
+       (`mulI32OneR`, `mulI32OneL`, `subI32ZeroR`, `xorI32ZeroR`, `orI32ZeroR`, `shlI32Zero`,
+       `xorI32CancelR`) rewrite masked `i32` expressions cleanly, DreamCoder
+       `promoteDefectCombinator` accepts a mined combinator, and `checkSpecSyndromeCert`
+       accepts valid `divMagic15` multiplier `10923`.
+    2. Negative witnesses (tampered / unsound GPU-mined candidates REJECTED by Lean):
+       - Unproved GPU-proposed rule name (`mul_i32_two_to_shl_tampered`) fails `tier1RuleOfName = none`,
+       - Unmasked `i32` variable (`var "x"`) fails `applyTier1 .mulI32OneR = none` and `applyTier1 .subI32ZeroR = none`,
        - Tampered constant (`x * 2` masquerading as `mulI32OneR`) fails `applyTier1 = none`,
        - Tampered non-zero subtract (`x - 1` masquerading as `subI32ZeroR`) fails `applyTier1 = none`,
        - Tampered DreamCoder combinator with empty name fails `promoteDefectCombinator = none`,
-       - Tampered `SpecSyndromeCert` (over-claiming `i32` half-range without saturation) fails `checkSpecSyndromeCert = false`. -/
+       - Tampered `SpecSyndromeCert` (corrupted `divMagic15` magic multiplier `10922` vs `10923`) fails `checkSpecSyndromeCert = false`. -/
 theorem av_phase29_gpu_miner :
     let maskedX : RvsdgExpr := .binop .i32 .bxor (.var "x") (.lit .i32 0)
+    let maskK : RvsdgExpr := .lit .i32 (BitVec.ofNat 128 0x09249249)
     applyTier1 .mulI32OneR (.binop .i32 .mul maskedX (.lit .i32 1)) = some maskedX ∧
     applyTier1 .mulI32OneL (.binop .i32 .mul (.lit .i32 1) maskedX) = some maskedX ∧
     applyTier1 .subI32ZeroR (.binop .i32 .sub maskedX (.lit .i32 0)) = some maskedX ∧
+    applyTier1 .xorI32ZeroR (.binop .i32 .bxor maskedX (.lit .i32 0)) = some maskedX ∧
+    applyTier1 .orI32ZeroR (.binop .i32 .bor maskedX (.lit .i32 0)) = some maskedX ∧
+    applyTier1 .shlI32Zero (.binop .i32 .shl maskedX (.lit .i32 0)) = some maskedX ∧
+    applyTier1 .xorI32CancelR (.binop .i32 .bxor (.binop .i32 .bxor maskedX maskK) maskK) = some maskedX ∧
     (promoteDefectCombinator phase19GodelProg phase19SleepComb phase19LayerA).isSome = true ∧
     tier1RuleOfName "mul_i32_one_r" = some .mulI32OneR ∧
     tier1RuleOfName "mul_i32_two_to_shl_tampered" = none ∧
+    applyTier1 .mulI32OneR (.binop .i32 .mul (.var "x") (.lit .i32 1)) = none ∧
+    applyTier1 .subI32ZeroR (.binop .i32 .sub (.var "x") (.lit .i32 0)) = none ∧
     applyTier1 .mulI32OneR (.binop .i32 .mul maskedX (.lit .i32 2)) = none ∧
     applyTier1 .subI32ZeroR (.binop .i32 .sub maskedX (.lit .i32 1)) = none ∧
     promoteDefectCombinator phase19GodelProg { phase19SleepComb with name := "" } phase19LayerA = none ∧
     checkSpecSyndromeCert (SpecSyndromeCert.mk (.divMagic15 "x" 3 10923 15) .w32 (mkDivMagic15Rule "x" 3 10923 15)) = true ∧
     checkSpecSyndromeCert (SpecSyndromeCert.mk (.divMagic15 "x" 3 10922 15) .w32 (mkDivMagic15Rule "x" 3 10922 15)) = false := by
-  refine ⟨by decide, by decide, by decide, by decide, by decide, by decide, by decide, by decide, by decide, by decide, by decide⟩
+  refine ⟨by decide, by decide, by decide, by decide, by decide, by decide, by decide, by decide,
+    by decide, by decide, by decide, by decide, by decide, by decide, by decide, by decide, by decide⟩
 
 end WrelaSpec

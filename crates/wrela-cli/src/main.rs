@@ -887,7 +887,11 @@ fn cmd_mine(args: &[String]) -> ExitCode {
             "--budget-secs" => match next_val(args, &mut i, "--budget-secs")
                 .and_then(|s| s.parse::<u64>().map_err(|e| format!("bad --budget-secs: {e}")))
             {
-                Ok(v) => cfg.budget_secs = v.max(1),
+                Ok(v) if v > 0 => cfg.budget_secs = v,
+                Ok(_) => {
+                    eprintln!("error: --budget-secs must be a positive integer (> 0)");
+                    return ExitCode::from(2);
+                }
                 Err(e) => {
                     eprintln!("error: {e}");
                     return ExitCode::from(2);
@@ -896,7 +900,11 @@ fn cmd_mine(args: &[String]) -> ExitCode {
             "--rounds" => match next_val(args, &mut i, "--rounds")
                 .and_then(|s| s.parse::<u32>().map_err(|e| format!("bad --rounds: {e}")))
             {
-                Ok(v) => cfg.max_rounds = v.max(1),
+                Ok(v) if v > 0 => cfg.max_rounds = v,
+                Ok(_) => {
+                    eprintln!("error: --rounds must be a positive integer (> 0)");
+                    return ExitCode::from(2);
+                }
                 Err(e) => {
                     eprintln!("error: {e}");
                     return ExitCode::from(2);
@@ -905,7 +913,11 @@ fn cmd_mine(args: &[String]) -> ExitCode {
             "--batch" => match next_val(args, &mut i, "--batch")
                 .and_then(|s| s.parse::<u32>().map_err(|e| format!("bad --batch: {e}")))
             {
-                Ok(v) => cfg.candidates_per_round = v.max(64),
+                Ok(v) if v >= 64 => cfg.candidates_per_round = v,
+                Ok(_) => {
+                    eprintln!("error: --batch must be an integer >= 64");
+                    return ExitCode::from(2);
+                }
                 Err(e) => {
                     eprintln!("error: {e}");
                     return ExitCode::from(2);
@@ -929,9 +941,13 @@ fn cmd_mine(args: &[String]) -> ExitCode {
             "--bootstrap-progs" => match next_val(args, &mut i, "--bootstrap-progs")
                 .and_then(|s| s.parse::<usize>().map_err(|e| format!("bad --bootstrap-progs: {e}")))
             {
-                Ok(v) => {
+                Ok(v) if v > 0 => {
                     do_bootstrap = true;
-                    bootstrap_progs = v.max(1);
+                    bootstrap_progs = v;
+                }
+                Ok(_) => {
+                    eprintln!("error: --bootstrap-progs must be a positive integer (> 0)");
+                    return ExitCode::from(2);
                 }
                 Err(e) => {
                     eprintln!("error: {e}");
@@ -979,7 +995,7 @@ fn cmd_mine(args: &[String]) -> ExitCode {
     };
 
     if do_bootstrap {
-        match run_recursive_wrelac_bootstrap(&oracle, &wrelac_path, bootstrap_progs) {
+        match run_recursive_wrelac_bootstrap(&oracle, &wrelac_path, bootstrap_progs, &cfg.target) {
             Ok(boot) => {
                 ckpt.bootstrap = Some(boot);
                 if let Some(cp) = &out_path {

@@ -632,6 +632,74 @@ pub fn build_tier1_rewrites(catalog: &RuleCatalog) -> Vec<Rewrite<ExprLang, Expr
                     rules.push(rw);
                 }
             }
+            "xor_i32_zero_r" => {
+                let lhs: Pattern<ExprLang> = "(bxor i32 ?a (lit i32 0))".parse().unwrap();
+                let rhs: Pattern<ExprLang> = "?a".parse().unwrap();
+                let cond = IsMaskedI32Cond {
+                    var: "?a".parse().unwrap(),
+                };
+                if let Ok(rw) = Rewrite::new(
+                    entry.name.as_str(),
+                    lhs,
+                    egg::ConditionalApplier {
+                        condition: cond,
+                        applier: rhs,
+                    },
+                ) {
+                    rules.push(rw);
+                }
+            }
+            "or_i32_zero_r" => {
+                let lhs: Pattern<ExprLang> = "(bor i32 ?a (lit i32 0))".parse().unwrap();
+                let rhs: Pattern<ExprLang> = "?a".parse().unwrap();
+                let cond = IsMaskedI32Cond {
+                    var: "?a".parse().unwrap(),
+                };
+                if let Ok(rw) = Rewrite::new(
+                    entry.name.as_str(),
+                    lhs,
+                    egg::ConditionalApplier {
+                        condition: cond,
+                        applier: rhs,
+                    },
+                ) {
+                    rules.push(rw);
+                }
+            }
+            "shl_i32_zero" => {
+                let lhs: Pattern<ExprLang> = "(shl i32 ?a (lit i32 0))".parse().unwrap();
+                let rhs: Pattern<ExprLang> = "?a".parse().unwrap();
+                let cond = IsMaskedI32Cond {
+                    var: "?a".parse().unwrap(),
+                };
+                if let Ok(rw) = Rewrite::new(
+                    entry.name.as_str(),
+                    lhs,
+                    egg::ConditionalApplier {
+                        condition: cond,
+                        applier: rhs,
+                    },
+                ) {
+                    rules.push(rw);
+                }
+            }
+            "xor_i32_cancel_r" => {
+                let lhs: Pattern<ExprLang> = "(bxor i32 (bxor i32 ?a ?b) ?b)".parse().unwrap();
+                let rhs: Pattern<ExprLang> = "?a".parse().unwrap();
+                let cond = IsMaskedI32Cond {
+                    var: "?a".parse().unwrap(),
+                };
+                if let Ok(rw) = Rewrite::new(
+                    entry.name.as_str(),
+                    lhs,
+                    egg::ConditionalApplier {
+                        condition: cond,
+                        applier: rhs,
+                    },
+                ) {
+                    rules.push(rw);
+                }
+            }
             "const_fold_cast" => {
                 let lhs: Pattern<ExprLang> = "(cast ?t (lit ?s ?a))".parse().unwrap();
                 let applier = ConstFoldCastApplier {

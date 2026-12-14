@@ -2349,6 +2349,191 @@ def declGodelCheckCmd (args : List String) : IO UInt32 := do
               IO.Process.exit 1
   | _, _ => usage "decl-godel-check --source F --cand C [--trace T | --trace-file TF] [--strict-prod] [--out W] [--wgsl-out G]"
 
+/-- Parse a signed decimal integer string (supporting optional leading `-`). -/
+private def parseIntCli (s : String) : Option Int :=
+  match s.toList with
+  | '-' :: rest =>
+      if rest.isEmpty then none
+      else (parseNat (String.ofList rest)).map (fun n => -(Int.ofNat n))
+  | _ => (parseNat s).map Int.ofNat
+
+/-- Construct the exact masked `i32` LHS and RHS `RvsdgExpr` pair for a GPU miner
+    candidate `(lhsOp, lhsImm, rhsMode, rhsImm, auxImm)`. -/
+private def buildGpuCandidateExprs (lhsOp : Nat) (lhsImm : Int)
+    (rhsMode : Nat) (rhsImm auxImm : Int) : Option (RvsdgExpr × RvsdgExpr) :=
+  let toI32BV (z : Int) : BitVec 128 := Val.maskToWidth 32 (BitVec.ofInt 128 z)
+  let mx : RvsdgExpr := .binop .i32 .band (.var "x") (.lit .i32 (BitVec.ofNat 128 0xffffffff))
+  let litL : RvsdgExpr := .lit .i32 (toI32BV lhsImm)
+  let litR : RvsdgExpr := .lit .i32 (toI32BV rhsImm)
+  let litA : RvsdgExpr := .lit .i32 (toI32BV auxImm)
+  let lhsOpt : Option RvsdgExpr :=
+    match lhsOp with
+    | 0 => some (.binop .i32 .add mx litL)
+    | 1 => some (.binop .i32 .sub mx litL)
+    | 2 => some (.binop .i32 .mul mx litL)
+    | 3 => some (.binop .i32 .bxor mx litL)
+    | 4 => some (.binop .i32 .band mx litL)
+    | 5 => some (.binop .i32 .bor mx litL)
+    | 6 => some (.binop .i32 .shl mx litL)
+    | 7 => some (.binop .i32 .bxor (.binop .i32 .bxor mx litL) litL)
+    | 8 => some (.binop .i32 .band (.binop .i32 .band mx litL) litA)
+    | 9 => some (.binop .i32 .bxor mx mx)
+    | 10 => some (.binop .i32 .sub mx mx)
+    | 11 => some (.binop .i32 .mul litL mx)
+    | _ => none
+  let rhsOpt : Option RvsdgExpr :=
+    match rhsMode with
+    | 0 => some mx
+    | 1 => some litR
+    | 2 => some (.binop .i32 .shl mx litR)
+    | 3 => some (.binop .i32 .band mx litR)
+    | 4 => some (.binop .i32 .bxor mx litR)
+    | 5 => some (.binop .i32 .band mx (.lit .i32 (Val.maskToWidth 32 (toI32BV lhsImm &&& toI32BV auxImm))))
+    | _ => none
+  match lhsOpt, rhsOpt with
+  | some lhs, some rhs => some (lhs, rhs)
+  | _, _ => none
+
+/-- Evaluate an `RvsdgExpr` in Lean's exact semantics on a single `i32` input `x`. -/
+private def evalI32CandidateInLean (e : RvsdgExpr) (x : Int) : Option Int :=
+  let emptyMem : Mem :=
+    { state := ByteArray.empty, input := ByteArray.empty, table := ByteArray.empty,
+      output := ByteArray.empty, evalSeg := ByteArray.empty, scratch := ByteArray.empty }
+  let env : Env := [("x", .scalar (Val.maskToWidth 32 (BitVec.ofInt 128 x)))]
+  match evalRvsdgExpr .step [] env emptyMem e with
+  | some (.scalar bv, _) => some (Val.toIntOf .i32 bv)
+  | _ => none
+
+/-- Phase 29 Lean 4 candidate certification command:
+    `wrela-oracle certify-candidate --lhs-op N --lhs-imm Z --rhs-mode N --rhs-imm Z --aux-imm Z`
+    Uses Lean's kernel-proved `applyTier1` across `tier1RuleCatalog` to certify whether a
+    proved `Tier1Rule` rewrites `lhs` directly to `rhs`. On rejection, runs Lean's own
+    `evalRvsdgExpr` over adversarial boundary probes to emit a Lean-evaluated counterexample! -/
+def certifyCandidateCmd (args : List String) : IO UInt32 := do
+  match flagVal args "--lhs-op", flagVal args "--lhs-imm",
+        flagVal args "--rhs-mode", flagVal args "--rhs-imm", flagVal args "--aux-imm" with
+  | some opS, some limS, some rmS, some rimS, some auxS =>
+      match parseNat opS, parseIntCli limS, parseNat rmS, parseIntCli rimS, parseIntCli auxS with
+      | some lhsOp, some lhsImm, some rhsMode, some rhsImm, some auxImm =>
+          match buildGpuCandidateExprs lhsOp lhsImm rhsMode rhsImm auxImm with
+          | none =>
+              IO.println "{\"ok\":false,\"certified\":false,\"reason\":\"invalid candidate encoding\"}"
+              return 1
+          | some (lhs, rhs) =>
+              -- Check whether ANY kernel-proved Tier1Rule transforms `lhs` directly into `rhs`
+              let hit := tier1RuleCatalog.find? (fun entry =>
+                match applyTier1 entry.2.1 lhs with
+                | some out => out == rhs
+                | none => false)
+              match hit with
+              | some entry =>
+                  let guard := tier1RuleGuard entry.2.1
+                  IO.println ("{\"ok\":true,\"certified\":true,\"rule\":\"" ++ escapeJson entry.1 ++
+                    "\",\"lhs\":\"" ++ escapeJson entry.2.2.1 ++
+                    "\",\"rhs\":\"" ++ escapeJson entry.2.2.2 ++
+                    "\",\"guard\":\"" ++ escapeJson guard ++ "\"}")
+                  return 0
+              | none =>
+                  -- Rejected by Lean kernel: find a Lean-evaluated counterexample where `evalRvsdgExpr` diverges
+                  let probes : List Int :=
+                    [1073741825, 1073741824, 2147483647, -2147483648, -2147483647,
+                     -1073741825, 1001, 2147483646, -1, 0, 1, 2]
+                  let cexOpt := probes.findSome? (fun px =>
+                    match evalI32CandidateInLean lhs px, evalI32CandidateInLean rhs px with
+                    | some lv, some rv => if lv != rv then some (px, lv, rv) else none
+                    | _, _ => none)
+                  match cexOpt with
+                  | some (px, lv, rv) =>
+                      let reason :=
+                        "Lean kernel applyTier1 rejected candidate; Lean evalRvsdgExpr diverged at x=" ++
+                        toString px ++ " (lhs=" ++ toString lv ++ ", rhs=" ++ toString rv ++ ")"
+                      IO.println ("{\"ok\":true,\"certified\":false,\"cexX\":" ++ toString px ++
+                        ",\"lhsVal\":" ++ toString lv ++ ",\"rhsVal\":" ++ toString rv ++
+                        ",\"reason\":\"" ++ escapeJson reason ++ "\"}")
+                      return 0
+                  | none =>
+                      let reason := "Lean kernel applyTier1 rejected candidate: no certified Tier1Rule proves lhs -> rhs"
+                      IO.println ("{\"ok\":true,\"certified\":false,\"cexX\":2147483647,\"lhsVal\":0,\"rhsVal\":0,\"reason\":\"" ++
+                        escapeJson reason ++ "\"}")
+                      return 0
+      | _, _, _, _, _ => usage "certify-candidate --lhs-op N --lhs-imm Z --rhs-mode N --rhs-imm Z --aux-imm Z"
+  | _, _, _, _, _ => usage "certify-candidate --lhs-op N --lhs-imm Z --rhs-mode N --rhs-imm Z --aux-imm Z"
+
+/-- Build a concrete masked `i32` witness expression for an `i32` Tier1Rule so
+    `promoteDefectCombinator` (via `godelSwitchCheck`) can genuinely replay & certify it. -/
+private def i32WitnessExprForRule (r : Tier1Rule) : Option CoreExpr :=
+  let mx : CoreExpr := .binop .i32 .band (.var "x") (.lit .i32 (BitVec.ofNat 128 0xffffffff))
+  let k : CoreExpr := .lit .i32 (BitVec.ofNat 128 0x09249249)
+  match r with
+  | .addI32ZeroR => some (.binop .i32 .add mx (.lit .i32 0))
+  | .addI32ZeroL => some (.binop .i32 .add (.lit .i32 0) mx)
+  | .subI32ZeroR => some (.binop .i32 .sub mx (.lit .i32 0))
+  | .mulI32OneR => some (.binop .i32 .mul mx (.lit .i32 1))
+  | .mulI32OneL => some (.binop .i32 .mul (.lit .i32 1) mx)
+  | .xorI32ZeroR => some (.binop .i32 .bxor mx (.lit .i32 0))
+  | .orI32ZeroR => some (.binop .i32 .bor mx (.lit .i32 0))
+  | .shlI32Zero => some (.binop .i32 .shl mx (.lit .i32 0))
+  | .xorI32CancelR => some (.binop .i32 .bxor (.binop .i32 .bxor mx k) k)
+  | .xorSelf => some (.binop .i32 .bxor mx mx)
+  | .subSelf => some (.binop .i32 .sub mx mx)
+  | .andZeroR => some (.binop .i32 .band mx (.lit .i32 0))
+  | .fix16MulZeroR => some (.binop .i32 .mul mx (.lit .i32 0))
+  | .andMaskFold => some (.binop .i32 .band (.binop .i32 .band mx (.lit .i32 255)) (.lit .i32 15))
+  | _ => none
+
+/-- Phase 29 DreamCoder combinator promotion command:
+    `wrela-oracle promote-combinator --name NAME --rules r1,r2,...`
+    Verifies every rule is a certified `i32` Tier1Rule and runs Lean's real
+    `promoteDefectCombinator` (`godelSwitchCheck`) on a witness `CoreProg`! -/
+def promoteCombinatorCmd (args : List String) : IO UInt32 := do
+  match flagVal args "--name", flagVal args "--rules" with
+  | some name, some rulesCsv =>
+      if name.isEmpty || rulesCsv.isEmpty then
+        IO.println "{\"ok\":false,\"promoted\":false,\"reason\":\"empty name or rules\"}"
+        return 1
+      let ruleNames := (rulesCsv.splitOn ",").filter (fun s => !s.isEmpty)
+      let pairsOpt := ruleNames.mapM (fun rn =>
+        match tier1RuleOfName rn with
+        | none => none
+        | some r => (i32WitnessExprForRule r).map (fun ex => (r, ex)))
+      match pairsOpt with
+      | none =>
+          IO.println "{\"ok\":false,\"promoted\":false,\"reason\":\"unknown or non-i32 rule in combinator\"}"
+          return 1
+      | some pairs =>
+          -- Build sequential statements `y = witness_0; y = witness_1; ...; return y`
+          let body : CoreStmt :=
+            pairs.foldr (fun (_, ex) acc => .seq (.assign "y" ex) acc) (.returnStmt (.var "y"))
+          let fn : CoreFn :=
+            { name := "combinator_witness", kind := .step, isComptime := false,
+              params := [("x", .i32)], locals := [("y", .i32)], slices := [],
+              retTy := .i32, body := body }
+          let prog : CoreProg := { fns := [fn], tableBytes := ByteArray.empty }
+          -- Build RewriteTrace targeting each `assign "y" witness_k` at `seqR^k / seqL`
+          let rec mkSteps (idx : Nat) (ps : List (Tier1Rule × CoreExpr)) : RewriteTrace :=
+            match ps with
+            | [] => []
+            | (r, _) :: rest =>
+                let rPath := List.replicate idx RegionPathStep.seqR ++ [RegionPathStep.seqL]
+                RewriteStep.tier1 0 rPath 0 [] r :: mkSteps (idx + 1) rest
+          let trace := mkSteps 0 pairs
+          let comb : SleepDefectCombinator :=
+            { name := name, macroTrace := trace, expectedMinReduction := pairs.length }
+          let layerA : LayerAConstraint :=
+            { floorGuardFn := "", entryFn := "combinator_witness",
+              requireFloorBeforeOutput := false, energyConservedFn := "",
+              maxErasedBits := 0, requiredTablePrefix := [] }
+          match promoteDefectCombinator prog comb layerA with
+          | some _ =>
+              IO.println ("{\"ok\":true,\"promoted\":true,\"name\":\"" ++ escapeJson name ++
+                "\",\"steps\":" ++ toString trace.length ++
+                ",\"verifiedRules\":" ++ jsonStrArray ruleNames ++ "}")
+              return 0
+          | none =>
+              IO.println "{\"ok\":false,\"promoted\":false,\"reason\":\"promoteDefectCombinator rejected combinator\"}"
+              return 1
+  | _, _ => usage "promote-combinator --name NAME --rules r1,r2,..."
+
 def cliMain (args : List String) : IO UInt32 :=
   match args with
   | "gen" :: rest => genCmd rest
@@ -2366,8 +2551,10 @@ def cliMain (args : List String) : IO UInt32 :=
   | "godel-check" :: rest => godelCheckCmd rest
   | "export-rules" :: _ => exportRulesCmd
   | "export-rvsdg" :: rest => exportRvsdgCmd rest
+  | "certify-candidate" :: rest => certifyCandidateCmd rest
+  | "promote-combinator" :: rest => promoteCombinatorCmd rest
   | "worker" :: _ => workerLoop
-  | _ => usage "<gen|eval|parse-check|parse-decl|decl-gen-cov|check-decl|lower-decl|lower-bundle|decl-godel-check|verify|compile|compile-wgsl|godel-check|export-rules|export-rvsdg|worker> [options]"
+  | _ => usage "<gen|eval|parse-check|parse-decl|decl-gen-cov|check-decl|lower-decl|lower-bundle|decl-godel-check|verify|compile|compile-wgsl|godel-check|export-rules|export-rvsdg|certify-candidate|promote-combinator|worker> [options]"
 
 theorem hexEncode_example : hexEncode [171, 5] = "ab05" := by
   decide

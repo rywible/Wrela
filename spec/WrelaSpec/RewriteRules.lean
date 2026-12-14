@@ -797,6 +797,7 @@ inductive Tier1Rule where
   -- Scalar, fix16 & Morton & constant folding & Phase 8/29 algebraic rules
   | addComm | subSelf | addI32ZeroR | addI32ZeroL
   | subI32ZeroR | mulI32OneR | mulI32OneL
+  | xorI32ZeroR | orI32ZeroR | shlI32Zero | xorI32CancelR
   | fix16MulComm | fix16MulZeroR | fix16MulOneR
   | mortonMaskIdemp | mortonMaskDisjointAnd
   | andMaskFold | magicDivConst
@@ -968,6 +969,14 @@ def applyTier1 (rule : Tier1Rule) (e : RvsdgExpr) : Option RvsdgExpr :=
       if Val.maskToWidth 32 b == 1#128 && isMaskedI32Expr a then some a else none
   | .mulI32OneL, .binop .i32 .mul (.lit .i32 a) b =>
       if Val.maskToWidth 32 a == 1#128 && isMaskedI32Expr b then some b else none
+  | .xorI32ZeroR, .binop .i32 .bxor a (.lit .i32 b) =>
+      if Val.maskToWidth 32 b == 0#128 && isMaskedI32Expr a then some a else none
+  | .orI32ZeroR, .binop .i32 .bor a (.lit .i32 b) =>
+      if Val.maskToWidth 32 b == 0#128 && isMaskedI32Expr a then some a else none
+  | .shlI32Zero, .binop .i32 .shl a (.lit .i32 b) =>
+      if Val.maskToWidth 32 b == 0#128 && isMaskedI32Expr a then some a else none
+  | .xorI32CancelR, .binop .i32 .bxor (.binop .i32 .bxor a b) c =>
+      if b == c && isMaskedI32Expr a then some a else none
   | .fix16MulComm, .binop ty .mul a b => some (.binop ty .mul b a)
   | .fix16MulZeroR, .binop ty .mul _ (.lit ty2 0) =>
       if ty == ty2 && isScalarTy ty then some (.lit ty 0) else none
@@ -1704,6 +1713,64 @@ theorem applyTier1_sound (rule : Tier1Rule) (e e' : RvsdgExpr)
       have hbb_m := isMaskedI32Expr_eval hm hb
       rw [hv]; simp only [evalBinop, fixMul_i32_one_l, hbb_m]
       exact ⟨cb, hb⟩
+    · simp at h
+  · -- xorI32ZeroR (Phase 29 GPU-mined & Lean-certified)
+    rename_i a vb
+    split at h
+    · rename_i hcond; injection h with he'; subst he'
+      simp only [Bool.and_eq_true, beq_iff_eq] at hcond; obtain ⟨hz, hm⟩ := hcond
+      obtain ⟨ba, ca, bb, cb, ha, hb, hv⟩ := evalBinop_inv hev
+      have hbb := evalLit_scalar_inv hb (ty := .i32) rfl
+      simp only [Ty.scalarWidth] at hbb
+      rw [hz] at hbb; subst hbb
+      have hba_m := isMaskedI32Expr_eval hm ha
+      rw [hv]; simp only [evalBinop, Ty.scalarWidth, BitVec.xor_zero, hba_m]
+      exact ⟨ca, ha⟩
+    · simp at h
+  · -- orI32ZeroR (Phase 29 GPU-mined & Lean-certified)
+    rename_i a vb
+    split at h
+    · rename_i hcond; injection h with he'; subst he'
+      simp only [Bool.and_eq_true, beq_iff_eq] at hcond; obtain ⟨hz, hm⟩ := hcond
+      obtain ⟨ba, ca, bb, cb, ha, hb, hv⟩ := evalBinop_inv hev
+      have hbb := evalLit_scalar_inv hb (ty := .i32) rfl
+      simp only [Ty.scalarWidth] at hbb
+      rw [hz] at hbb; subst hbb
+      have hba_m := isMaskedI32Expr_eval hm ha
+      rw [hv]; simp only [evalBinop, Ty.scalarWidth, BitVec.or_zero, hba_m]
+      exact ⟨ca, ha⟩
+    · simp at h
+  · -- shlI32Zero (Phase 29 GPU-mined & Lean-certified)
+    rename_i a vb
+    split at h
+    · rename_i hcond; injection h with he'; subst he'
+      simp only [Bool.and_eq_true, beq_iff_eq] at hcond; obtain ⟨hz, hm⟩ := hcond
+      obtain ⟨ba, ca, bb, cb, ha, hb, hv⟩ := evalBinop_inv hev
+      have hbb := evalLit_scalar_inv hb (ty := .i32) rfl
+      simp only [Ty.scalarWidth] at hbb
+      rw [hz] at hbb; subst hbb
+      have hba_m := isMaskedI32Expr_eval hm ha
+      rw [hv]; simp only [evalBinop, Ty.scalarWidth, BitVec.toNat_zero, Nat.zero_mod,
+        BitVec.shiftLeft_zero, hba_m]
+      exact ⟨ca, ha⟩
+    · simp at h
+  · -- xorI32CancelR (Phase 29 GPU-mined & Lean-certified)
+    rename_i a b c
+    split at h
+    · rename_i hcond; injection h with he'; subst he'
+      simp only [Bool.and_eq_true, beq_iff_eq] at hcond; obtain ⟨rfl, hm⟩ := hcond
+      obtain ⟨bab, cab, bc, cc, hab, hc, hv⟩ := evalBinop_inv hev
+      obtain ⟨ba, ca, bb, cb, ha, hb, hvab⟩ := evalBinop_inv hab
+      injection hvab with hbab
+      have hbc : bb = bc := by
+        rw [hb] at hc; injection hc with hp
+        have := congrArg Prod.fst hp; injection this
+      subst hbc; subst hbab
+      have hba_m := isMaskedI32Expr_eval hm ha
+      rw [hv]
+      simp only [evalBinop, Ty.scalarWidth]
+      rw [maskToWidth_bxor_dist_left, BitVec.xor_assoc, BitVec.xor_self, BitVec.xor_zero, hba_m]
+      exact ⟨ca, ha⟩
     · simp at h
   · -- fix16MulComm
     rename_i ty a b; injection h with he'; subst he'
