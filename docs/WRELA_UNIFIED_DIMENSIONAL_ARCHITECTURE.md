@@ -23,7 +23,7 @@ The retired v1 repo proved that zero-float, `0 mJ`-conserved, zero-macro embodie
 
 1. **Eliminate the Two-Engine Split Forever:** v1 ran its richest symbolic/museum world on CPU (`2.7k` ag-ticks/s) and a stripped physics mirror on CUDA (`150k` ag-ticks/s), leaving rich-world individuals at `< 0.3%` brain occupancy. In Wrela 2.0, **one `.Wrela 2.0` source compiles through `ParIR` to bit-identical `AuditWasm` and `AuditWGSL`**—the full geological/botanical/metallurgical world, `ObservePipe` rendering, `HTable` (`65k–262k`), `hv4k`, `PhasorState`, and `TierLCortexLive` all run on GPU as one engine.
 2. **Close the Symbolic → Motor Loop (The L5 Engineering Cliff):** v1 proved flat TD(λ) + habits master `36`-tick foraging/writing routines but stay at `0` on 40–60 step tool/craft chains. `AgentMindV2` feeds the agent's *own* discovered `Causes(A, B)` propositions back down via domain-agnostic backward-chaining onto `WorkingMemorySubgoalStack`—turning multi-step tool-making and metallurgy into discoverable causal chains with zero hardcoded macros.
-3. **Close the `F2–F3 → F4–F5` Compositional Language Wall:** v1 proved flat `16k` n-grams saturate (`97.8%`) and 1-pass construction mining stalls at single grounded clauses. `AgentMindV2` replaces flat n-grams with a **strictly online, sensory-gated, blanket-safe `ParAD` predictive-coding hierarchy** (`ADMode.agentInternal`), trained exclusively from live acoustic waves and physical `WaveScroll` fovea reads while remaining locked to `PropositionGraph` (`Hard Grounding Lock`) for zero hallucination.
+3. **Close the `F2–F3 → F4–F5` Compositional Language Wall:** v1 proved flat `16k` n-grams saturate (`97.8%`) and 1-pass construction mining stalls at single grounded clauses. `AgentMindV2` replaces flat n-grams with a **scalable pure-integer ternary/E8 `parScan` SSM/RWKV language cortex (`128D` dev → `768D` `50M–150M` params, `~20 MB`)** trained strictly via awake optical reading + **Circadian Sleep `ParAD` chunked BPTT** (`ADMode.agentInternal`, zero offline LLM pretraining), online `CombinatorLibrary` morphemes, and `4–16`-draft inner-editor rehearsal locked to `PropositionGraph` (`Hard Grounding Lock`, `0` hallucinations).
 
 ---
 
@@ -129,10 +129,10 @@ Every agent is a topologically isolated sub-graph of the same 8D/24D `ParIR` sub
     │ • 3-tier recursive MotorChunks         │ │    chi=32 Q15 PhasorState, hv4k   │
     │   (honest sleep-earned energy discount)│ │    Kanerva analogy, 2-hop chains) │
     │ • Online-calibrated BodySchema (unknown│ │ • Hard Grounding Lock (0 hallu.)  │
-    │   kinematics) + PeripheralGanglia      │ │ • [NEW #2] Online ParAD Predictive│
-    │ • [NEW #1] WorkingMemorySubgoalStack ◄─┼─┼── Coding Hierarchy (ADMode.agent  │
-    │   driven by backward-chaining over     │ │   Internal, 128D–256D WHT/Leech,  │
-    │   discovered Causes(A, B) chains!      │ │   strictly live sensory-gated!)   │
+    │   kinematics) + PeripheralGanglia      │ │ • [NEW #2] Scalable parScan       │
+    │ • [NEW #1] WorkingMemorySubgoalStack ◄─┼─┼── Ternary/E8 PredLangStack (128D  │
+    │   driven by backward-chaining over     │ │   -> 768D, ~20 MB, Sleep ParAD    │
+    │   discovered Causes(A, B) chains!      │ │   BPTT + Inner-Editor Rehearsal)  │
     └───────────────────────┬────────────────┘ └──────────────────┬────────────────┘
                             └──────────────────┬──────────────────┘
                                                ▼
