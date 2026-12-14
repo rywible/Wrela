@@ -319,16 +319,15 @@ To cross v1's L5 engineering discovery cliff without domain macros, pair wide pa
    - Push the reversed subgoal sequence `[S_1, S_2, ..., G]` onto `WorkingMemorySubgoalStack` (`cap = 8`).
 5. **Anti-Obsession Guard:** Assign each pushed subgoal a strict `TTL = 128` ticks. Award a small bounded internal curiosity credit strictly when the agent's own sensory encoder matches `S_k` (`hamming(sdr_now, S_k) <= H_MATCH`). Pop expired subgoals cleanly to prevent deadlock loops.
 
-#### 4.4.4 Breakthrough Loop B: `parScan`-Associative Online `ParAD` Predictive-Coding Language Hierarchy (`cartridges/std/pred_lang.Wrela`)
+#### 4.4.4 Breakthrough Loop B: Scalable `parScan` Ternary/E8 `PredLangStack` with Circadian Sleep `ParAD` BPTT (`cartridges/std/pred_lang.Wrela`)
 
-To break past v1's `F2–F3` flat n-gram saturation (`97.8%` full at `16k` slots, `79.0` perplexity wall) without offline pretraining:
-1. Build a 3-layer pure-integer (`i16` Q12) predictive-coding / e-prop sequence hierarchy (Whittington & Bogacz 2017 [6]; Millidge et al. 2022 [7]; Bellec et al. 2020 [8]) with `128D` hidden state factored as `16 × fiber8<i16>` (`WHT-8` mixing + sparse E8 projections) across `@fast`, `@med`, and `@slow` clocks.
-2. **Parallel-in-Time `parScan` Recurrence (Blelloch 1990 [22]):** Parameterize the temporal state recurrence as a diagonal associative operator `h_t = A_t · h_{t-1} + B_t · x_t`. During `WaveScroll` reading and `Sleep Episodic Replay`, process `N` buffered tokens in `O(log N)` parallel GPU stages via `parScan`.
-3. **Online Local Update (Zero Offline Pretraining):** On each tick where the agent physically hears an `AcousticWave` or reads an unoccluded `WaveScroll` glyph:
-   - Run `K = 4` bounded integer inference steps minimizing local layer prediction errors `e_l = x_l - f_l(x_{l+1})` inside `16 KB` SRAM.
-   - Accumulate local e-prop eligibility traces `z_ij` (decayed by integer right-shift `>> 3`) and update weights strictly through `ParAD` (`ADMode.agentInternal`, strictly inside `BlanketScope`, zero external world gradients!).
-   - Clamp weight deltas with `sat16` to prevent integer gradient explosion.
-4. **Hard Grounding Lock:** Before emitting any vocalization on actuator `[20]`, verify every asserted proposition against `EmbodiedNeuroSymbolicCore`'s `HTable` `PropositionGraph` and `chi = 32` Q15 `PhasorState`. If evidence is missing or `epistemic_contradiction_q15` exceeds threshold, emit only learned uncertainty/refusal or Socratic question tokens (`0` hallucinations).
+To break past v1's `F2–F3` flat n-gram saturation (`97.8%` full at `16k` slots, `79.0` perplexity wall) and reach articulate seminar-level fluency without offline pretraining:
+1. **Scalable Pure-Integer Backbone (`128D` Dev → `768D` Frontier):** Build a 12-to-16-layer pure-integer `WHT-8` + `parScan` selective SSM / RWKV delta-rule hierarchy (`50M–150M` params; Whittington & Bogacz 2017 [6]; Millidge et al. 2022 [7]; Bellec et al. 2020 [8]). Pack weights as `1.58`-bit ternary `{-1, 0, +1}` or `E8` (`~20 MB` at `100M` params, fitting inside `1 GB` Pi 5 RAM).
+2. **Online `CombinatorLibrary` Morpheme Discovery and Graduated Library Wings:** Let `CombinatorLibrary` mine subword morphemes (`forge`, `-ed`, `-ing`) from live optical reads to cut sequence length `3×`. Organize the 10,000-book Gutenberg Library in graduated wings (primers/fables → natural history/craft/museum plaques → dialogues, essays, and philosophy).
+3. **Awake Local Updates + Circadian Sleep `ParAD` Chunked BPTT (Blelloch 1990 [22]):**
+   - While awake, buffer strictly what the agent's own quartz shards physically read (`WaveScroll`) or heard (`AcousticWave`) into its private episodic `cold_bank` journal. Run fast `K = 4` local e-prop updates (`>> 3` trace decay) on live ticks.
+   - During circadian sleep, run exact pure-integer chunked BPTT via `parScan` (`O(log N)` stages, `ADMode.agentInternal`, `sat16`-clamped signSGD/AdaFactor). Replay the agent's own lived reading journal interleaved with older chapters.
+4. **Inner-Editor Counterfactual Rehearsal and Hard Grounding Lock:** Before voicing on actuator `[20]` or writing onto a `WaveScroll`, evaluate `4–16` parallel `mJ`-metered internal drafts through `PredLangStack`. Verify every asserted proposition against `HTable` and `PhasorState`, and score listener clarity via `MoralMindState` role-swap. Emit only learned uncertainty or Socratic questions if evidence is missing (`0` hallucinations).
 
 #### 4.4.5 Optional A/B Arm: Zero-Text `SsmJepaPrior` Evolutionary Sensory World Model (`cartridges/std/ssm_jepa.Wrela`, `WrelaVerify/SsmJepaCert.lean`, `wrela-tune/src/ssm_jepa_miner.rs`)
 
