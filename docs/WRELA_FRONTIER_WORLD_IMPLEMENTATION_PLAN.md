@@ -650,6 +650,7 @@ Forbid special-case `SiliconWafer`, `Transistor`, `Cpu`, or `Monitor` item struc
 2. **Silica Refining and Semiconductor Switching (`2 × fiber8`):** Add `Silica`, `Silicon`, `N-Dopant`, `P-Dopant`, `Photoresist`, `Etchant`, `Phosphor`, and `Copper` (`0 mJ` mass/energy conservation). Reduce `SiO₂ + Carbon` above `1900 K` into `Silicon`. Enforce physical `N-P` diode rectification and `N-SiO₂/Gate-P-N` field-effect channel conductivity (`V_gate > V_th`) with zero hardcoded logic-gate enums.
 3. **Optical Demagnification and Photo-Etching:** Project light rays through carved masks and curved quartz lenses onto photoresist-coated surfaces to stamp demagnified masks. Let acid etchant remove exposed oxide and heated dopant diffuse into etched windows, enabling iterative miniaturization (`mm -> µm -> nm`).
 4. **Conserved Electroluminescence:** Convert an exact integer fraction of junction electrical power into `8D` optical emission bands (R, G, B) injected into `DeltaFluxGI` (`0 mJ` drift). Arrays of wired doped junctions form physical LED displays visible to both humans and agents.
+5. **Nonlinear Optical Crystals:** When light intensity in doped quartz exceeds `I_sat`, shift its integer absorption or refractive index to deflect a probe beam. Convert all absorbed photon energy strictly into `H_mJ` heat (`0 mJ` drift) so sunlight, mirrors, and doped prisms enable zero-wire photonic logic.
 
 ### 8.3 Proved Sparse Circuit Compaction and Physical `RC` Clock Limits (`WrelaVerify/SparseCircuitCert.lean`)
 
@@ -659,7 +660,7 @@ Forbid special-case `SiliconWafer`, `Transistor`, `Cpu`, or `Monitor` item struc
 ### 8.4 Phase 46 Exit Gate
 
 - `sparseCircuit_equiv_fullGrid` passes `./check-axioms.sh` within `{propext, Quot.sound, Classical.choice}`.
-- `phase46_solid_state.Wrela` physically fabricates a photo-etched `NAND` ring oscillator and a `16 × 16` electroluminescent pixel grid with `0 mJ` drift and `0` hardcoded circuit structs. Removing the heatsink triggers real thermal melt.
+- `phase46_solid_state.Wrela` fabricates a photo-etched `NAND` oscillator, an all-optical doped-quartz `NOR` gate, and a `16 × 16` LED grid (`0 mJ` drift, `0` hardcoded circuit structs). Removing the heatsink triggers real thermal melt.
 
 ---
 
