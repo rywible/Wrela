@@ -794,8 +794,9 @@ inductive Tier1Rule where
   | swizzleXorFuse | swizzleAndFuse
   | dotI16Comm | dotI16ZeroR | dotI16ZeroL
   | popcnt8Zero | popcnt8XorSelf | popcnt8XorComm
-  -- Scalar, fix16 & Morton & constant folding & Phase 8 algebraic rules
+  -- Scalar, fix16 & Morton & constant folding & Phase 8/29 algebraic rules
   | addComm | subSelf | addI32ZeroR | addI32ZeroL
+  | subI32ZeroR | mulI32OneR | mulI32OneL
   | fix16MulComm | fix16MulZeroR | fix16MulOneR
   | mortonMaskIdemp | mortonMaskDisjointAnd
   | andMaskFold | magicDivConst
@@ -961,6 +962,12 @@ def applyTier1 (rule : Tier1Rule) (e : RvsdgExpr) : Option RvsdgExpr :=
       if Val.maskToWidth 32 b == 0#128 && isMaskedI32Expr a then some a else none
   | .addI32ZeroL, .binop .i32 .add (.lit .i32 a) b =>
       if Val.maskToWidth 32 a == 0#128 && isMaskedI32Expr b then some b else none
+  | .subI32ZeroR, .binop .i32 .sub a (.lit .i32 b) =>
+      if Val.maskToWidth 32 b == 0#128 && isMaskedI32Expr a then some a else none
+  | .mulI32OneR, .binop .i32 .mul a (.lit .i32 b) =>
+      if Val.maskToWidth 32 b == 1#128 && isMaskedI32Expr a then some a else none
+  | .mulI32OneL, .binop .i32 .mul (.lit .i32 a) b =>
+      if Val.maskToWidth 32 a == 1#128 && isMaskedI32Expr b then some b else none
   | .fix16MulComm, .binop ty .mul a b => some (.binop ty .mul b a)
   | .fix16MulZeroR, .binop ty .mul _ (.lit ty2 0) =>
       if ty == ty2 && isScalarTy ty then some (.lit ty 0) else none
@@ -1080,6 +1087,25 @@ private theorem satAdd_i32_zero_r (ba : BitVec 128) :
 private theorem satAdd_i32_zero_l (ba : BitVec 128) :
     satAdd .i32 0#128 ba = Val.maskToWidth 32 ba := by
   rw [satAdd_comm, satAdd_i32_zero_r]
+
+private theorem satSub_i32_zero_r (ba : BitVec 128) :
+    satSub .i32 ba 0#128 = Val.maskToWidth 32 ba := by
+  unfold satSub
+  have hz : Val.toIntOf .i32 0#128 = 0 := by decide
+  simp only [Ty.scalarWidth, Ty.isScalar, Ty.isSigned, hz, Int.sub_zero]
+  simpa using clampPack_i32_toIntOf ba
+
+private theorem fixMul_i32_one_r (ba : BitVec 128) :
+    fixMul .i32 ba 1#128 = Val.maskToWidth 32 ba := by
+  unfold fixMul
+  have h1 : Val.toIntOf .i32 1#128 = 1 := by decide
+  simp only [Ty.scalarWidth, Ty.isScalar, Ty.isSigned, Ty.fracBits, h1, Int.mul_one,
+    Nat.pow_zero, Int.ediv_one]
+  simpa using clampPack_i32_toIntOf ba
+
+private theorem fixMul_i32_one_l (ba : BitVec 128) :
+    fixMul .i32 1#128 ba = Val.maskToWidth 32 ba := by
+  rw [fixMul_comm, fixMul_i32_one_r]
 
 private theorem evalBinop_i32_masked (op : BinOp) (ba bb : BitVec 128)
     (hop : op = .band ∨ op = .bor ∨ op = .bxor ∨ op = .shl ∨ op = .add ∨ op = .sub ∨ op = .mul) :
@@ -1638,6 +1664,45 @@ theorem applyTier1_sound (rule : Tier1Rule) (e e' : RvsdgExpr)
       rw [hz] at hba; subst hba
       have hbb_m := isMaskedI32Expr_eval hm hb
       rw [hv]; simp only [evalBinop, satAdd_i32_zero_l, hbb_m]
+      exact ⟨cb, hb⟩
+    · simp at h
+  · -- subI32ZeroR (Phase 29 GPU-mined & Lean-certified)
+    rename_i a vb
+    split at h
+    · rename_i hcond; injection h with he'; subst he'
+      simp only [Bool.and_eq_true, beq_iff_eq] at hcond; obtain ⟨hz, hm⟩ := hcond
+      obtain ⟨ba, ca, bb, cb, ha, hb, hv⟩ := evalBinop_inv hev
+      have hbb := evalLit_scalar_inv hb (ty := .i32) rfl
+      simp only [Ty.scalarWidth] at hbb
+      rw [hz] at hbb; subst hbb
+      have hba_m := isMaskedI32Expr_eval hm ha
+      rw [hv]; simp only [evalBinop, satSub_i32_zero_r, hba_m]
+      exact ⟨ca, ha⟩
+    · simp at h
+  · -- mulI32OneR (Phase 29 GPU-mined & Lean-certified)
+    rename_i a vb
+    split at h
+    · rename_i hcond; injection h with he'; subst he'
+      simp only [Bool.and_eq_true, beq_iff_eq] at hcond; obtain ⟨h1, hm⟩ := hcond
+      obtain ⟨ba, ca, bb, cb, ha, hb, hv⟩ := evalBinop_inv hev
+      have hbb := evalLit_scalar_inv hb (ty := .i32) rfl
+      simp only [Ty.scalarWidth] at hbb
+      rw [h1] at hbb; subst hbb
+      have hba_m := isMaskedI32Expr_eval hm ha
+      rw [hv]; simp only [evalBinop, fixMul_i32_one_r, hba_m]
+      exact ⟨ca, ha⟩
+    · simp at h
+  · -- mulI32OneL (Phase 29 GPU-mined & Lean-certified)
+    rename_i va b
+    split at h
+    · rename_i hcond; injection h with he'; subst he'
+      simp only [Bool.and_eq_true, beq_iff_eq] at hcond; obtain ⟨h1, hm⟩ := hcond
+      obtain ⟨ba, ca, bb, cb, ha, hb, hv⟩ := evalBinop_inv hev
+      have hba := evalLit_scalar_inv ha (ty := .i32) rfl
+      simp only [Ty.scalarWidth] at hba
+      rw [h1] at hba; subst hba
+      have hbb_m := isMaskedI32Expr_eval hm hb
+      rw [hv]; simp only [evalBinop, fixMul_i32_one_l, hbb_m]
       exact ⟨cb, hb⟩
     · simp at h
   · -- fix16MulComm

@@ -4174,4 +4174,29 @@ theorem av_phase28_formula_bank :
     checkSleepDistillCert 4 [{ row := 0, col := 1, val := 10 }] 3 4 = false :=
   phase28_anti_vacuity_witnesses
 
+/-- Phase 29 anti-vacuity & tampered GPU-mined rewrite rejection witnesses:
+    1. Positive witnesses: the 3 newly GPU-mined, Lean-certified `Tier1Rule`s
+       (`mulI32OneR`, `mulI32OneL`, `subI32ZeroR`) rewrite masked `i32` expressions
+       cleanly and DreamCoder `promoteDefectCombinator` accepts a mined combinator.
+    2. Negative witnesses (tampered GPU-mined candidates REJECTED by Lean):
+       - Unproved GPU-proposed rule name (`mul_i32_two_to_shl_tampered`) fails `parseRewriteTrace = none`,
+       - Tampered constant (`x * 2` masquerading as `mulI32OneR`) fails `applyTier1 = none`,
+       - Tampered non-zero subtract (`x - 1` masquerading as `subI32ZeroR`) fails `applyTier1 = none`,
+       - Tampered DreamCoder combinator with empty name fails `promoteDefectCombinator = none`,
+       - Tampered `SpecSyndromeCert` (over-claiming `i32` half-range without saturation) fails `checkSpecSyndromeCert = false`. -/
+theorem av_phase29_gpu_miner :
+    let maskedX : RvsdgExpr := .binop .i32 .bxor (.var "x") (.lit .i32 0)
+    applyTier1 .mulI32OneR (.binop .i32 .mul maskedX (.lit .i32 1)) = some maskedX ∧
+    applyTier1 .mulI32OneL (.binop .i32 .mul (.lit .i32 1) maskedX) = some maskedX ∧
+    applyTier1 .subI32ZeroR (.binop .i32 .sub maskedX (.lit .i32 0)) = some maskedX ∧
+    (promoteDefectCombinator phase19GodelProg phase19SleepComb phase19LayerA).isSome = true ∧
+    tier1RuleOfName "mul_i32_one_r" = some .mulI32OneR ∧
+    tier1RuleOfName "mul_i32_two_to_shl_tampered" = none ∧
+    applyTier1 .mulI32OneR (.binop .i32 .mul maskedX (.lit .i32 2)) = none ∧
+    applyTier1 .subI32ZeroR (.binop .i32 .sub maskedX (.lit .i32 1)) = none ∧
+    promoteDefectCombinator phase19GodelProg { phase19SleepComb with name := "" } phase19LayerA = none ∧
+    checkSpecSyndromeCert (SpecSyndromeCert.mk (.divMagic15 "x" 3 10923 15) .w32 (mkDivMagic15Rule "x" 3 10923 15)) = true ∧
+    checkSpecSyndromeCert (SpecSyndromeCert.mk (.divMagic15 "x" 3 10922 15) .w32 (mkDivMagic15Rule "x" 3 10922 15)) = false := by
+  refine ⟨by decide, by decide, by decide, by decide, by decide, by decide, by decide, by decide, by decide, by decide, by decide⟩
+
 end WrelaSpec

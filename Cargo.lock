@@ -2659,8 +2659,12 @@ name = "wrela-tune"
 version = "0.1.0"
 dependencies = [
  "egg",
+ "pollster",
+ "rayon",
  "serde",
  "serde_json",
+ "wgpu",
+ "wrela-gpu",
  "wrela-host",
 ]
 

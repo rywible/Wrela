@@ -15,6 +15,9 @@ use wrela_cli::{
     discover_wrela_exec, run_bench_with_layout, run_gpu_bench, run_scaling_bench_with_layout,
     run_test_replay_with_layout, run_test_spray_with_layout, BuildOptions, TestSprayOptions,
 };
+use wrela_tune::gpu_miner::{
+    run_gpu_miner, run_recursive_wrelac_bootstrap, save_checkpoint_atomic, MinerConfig,
+};
 use wrela_tune::{tune_source, CpuTarget, OracleClient, TraceFileJson, TuneConfig};
 
 fn usage() {
@@ -26,7 +29,8 @@ fn usage() {
          \x20 dst   [--seeds N] [--workers W] [--seed-start S] [--sabotage-budget B] [--no-sabotage] [--no-shrink-test] [--dst-bin P] [--exec-bin P]\n\
          \x20 tune  <file.Wrela> [--trace-file TF] [--out W] [--target apple-m4|rpi5|generic-x86_64] [--fn F] [--hot-kernel K1,K2] [--top-k N] [--repeats N] [--strict-prod] [--emit-lean-schedule F.lean] [--internal-core-ir] [--oracle BIN]\n\
          \x20 test  <file.Wrela> [--seeds N] [--seed-start S] [--ticks T] [--threads W] [--fn F] [--strict-prod] [--trace T | --target T --kernel K] [--replay SEED [--dump-tick T] [--rewind-to R]] [--internal-core-ir] [--oracle BIN]\n\
-         \x20 bench <file.Wrela> [--fn F] [--iters N] [--warmup W] [--clone-iters C] [--scaling] [--gpu] [--strict-prod] [--trace T | --target T --kernel K] [--internal-core-ir] [--oracle BIN]"
+         \x20 bench <file.Wrela> [--fn F] [--iters N] [--warmup W] [--clone-iters C] [--scaling] [--gpu] [--strict-prod] [--trace T | --target T --kernel K] [--internal-core-ir] [--oracle BIN]\n\
+         \x20 mine  [--target wasm|wgsl|both] [--budget-secs N] [--out catalog.json] [--resume catalog.json] [--rounds N] [--batch N] [--bootstrap-wrelac] [--bootstrap-progs N] [--require-gpu] [--oracle BIN]"
     );
 }
 
@@ -851,6 +855,159 @@ fn cmd_bench(args: &[String]) -> ExitCode {
     }
 }
 
+fn cmd_mine(args: &[String]) -> ExitCode {
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        usage();
+        return ExitCode::SUCCESS;
+    }
+    let mut cfg = MinerConfig::default();
+    let mut out_path: Option<PathBuf> = None;
+    let mut resume_path: Option<PathBuf> = None;
+    let mut oracle_bin: Option<PathBuf> = None;
+    let mut do_bootstrap = false;
+    let mut bootstrap_progs: usize = 1000;
+    let mut wrelac_path = PathBuf::from("cartridges/std/wrelac.Wrela");
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--target" => match next_val(args, &mut i, "--target") {
+                Ok(v) => {
+                    if !matches!(v, "wasm" | "wgsl" | "both") {
+                        eprintln!("error: --target must be wasm, wgsl, or both (got {v:?})");
+                        return ExitCode::from(2);
+                    }
+                    cfg.target = v.to_string();
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--budget-secs" => match next_val(args, &mut i, "--budget-secs")
+                .and_then(|s| s.parse::<u64>().map_err(|e| format!("bad --budget-secs: {e}")))
+            {
+                Ok(v) => cfg.budget_secs = v.max(1),
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--rounds" => match next_val(args, &mut i, "--rounds")
+                .and_then(|s| s.parse::<u32>().map_err(|e| format!("bad --rounds: {e}")))
+            {
+                Ok(v) => cfg.max_rounds = v.max(1),
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--batch" => match next_val(args, &mut i, "--batch")
+                .and_then(|s| s.parse::<u32>().map_err(|e| format!("bad --batch: {e}")))
+            {
+                Ok(v) => cfg.candidates_per_round = v.max(64),
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--out" | "-o" => match next_val(args, &mut i, "--out") {
+                Ok(v) => out_path = Some(PathBuf::from(v)),
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--resume" => match next_val(args, &mut i, "--resume") {
+                Ok(v) => resume_path = Some(PathBuf::from(v)),
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--bootstrap-wrelac" => do_bootstrap = true,
+            "--bootstrap-progs" => match next_val(args, &mut i, "--bootstrap-progs")
+                .and_then(|s| s.parse::<usize>().map_err(|e| format!("bad --bootstrap-progs: {e}")))
+            {
+                Ok(v) => {
+                    do_bootstrap = true;
+                    bootstrap_progs = v.max(1);
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--wrelac-source" => match next_val(args, &mut i, "--wrelac-source") {
+                Ok(v) => wrelac_path = PathBuf::from(v),
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--require-gpu" => cfg.reject_software_adapter = true,
+            "--oracle" => match next_val(args, &mut i, "--oracle") {
+                Ok(v) => oracle_bin = Some(PathBuf::from(v)),
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            other => {
+                eprintln!("error: unknown argument for `wrela mine`: {other:?}");
+                return ExitCode::from(2);
+            }
+        }
+        i += 1;
+    }
+
+    cfg.checkpoint_path = out_path.clone();
+    let oracle = match OracleClient::discover(oracle_bin.as_deref()) {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(1);
+        }
+    };
+
+    let mut ckpt = match run_gpu_miner(&oracle, &cfg, resume_path.as_deref()) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(1);
+        }
+    };
+
+    if do_bootstrap {
+        match run_recursive_wrelac_bootstrap(&oracle, &wrelac_path, bootstrap_progs) {
+            Ok(boot) => {
+                ckpt.bootstrap = Some(boot);
+                if let Some(cp) = &out_path {
+                    if let Err(e) = save_checkpoint_atomic(cp, &ckpt) {
+                        eprintln!("error: {e}");
+                        return ExitCode::from(1);
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!("error: recursive wrelac bootstrap failed: {e}");
+                return ExitCode::from(1);
+            }
+        }
+    }
+
+    match serde_json::to_string_pretty(&ckpt) {
+        Ok(json) => {
+            println!("{json}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("error: serialize miner report: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(sub) = args.first() else {
@@ -867,6 +1024,7 @@ fn main() -> ExitCode {
         "tune" => cmd_tune(&args[1..]),
         "test" => cmd_test(&args[1..]),
         "bench" => cmd_bench(&args[1..]),
+        "mine" => cmd_mine(&args[1..]),
         other => {
             eprintln!("error: unknown subcommand {other:?}");
             usage();

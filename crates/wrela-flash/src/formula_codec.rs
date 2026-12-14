@@ -1203,11 +1203,14 @@ pub fn tans32_decode(t: &InterleavedTans32) -> Result<Vec<i32>, FormulaError> {
     if count > 16_777_216 {
         return Err(FormulaError::CorruptResidual("tANS count exceeds safe maximum"));
     }
-    if t.alphabet.len() != t.freqs.len() || t.alphabet.is_empty() {
+    if t.alphabet.len() != t.freqs.len()
+        || t.alphabet.is_empty()
+        || t.alphabet.len() > TANS_PROB_SCALE as usize
+    {
         return Err(FormulaError::CorruptResidual("invalid tANS alphabet/freq table"));
     }
-    let freq_sum: u32 = t.freqs.iter().map(|&f| f as u32).sum();
-    if freq_sum != TANS_PROB_SCALE {
+    let freq_sum: u64 = t.freqs.iter().map(|&f| f as u64).sum();
+    if freq_sum != TANS_PROB_SCALE as u64 {
         return Err(FormulaError::CorruptResidual("tANS frequencies do not sum to 256"));
     }
     if t.lane_offsets.len() != TANS_LANES + 1
@@ -1585,7 +1588,11 @@ impl CompressedResidual {
         }
         let mut freqs = Vec::with_capacity(alpha_len);
         for _ in 0..alpha_len {
-            freqs.push(read_varint_u32(src, pos)? as u16);
+            let fv = read_varint_u32(src, pos)?;
+            if fv == 0 || fv > TANS_PROB_SCALE {
+                return Err(FormulaError::CorruptResidual("wire tANS frequency out of 1..=256"));
+            }
+            freqs.push(fv as u16);
         }
         let active_lanes = (count as usize).min(TANS_LANES);
         let mut lane_states = [TANS_STATE_LOWER; TANS_LANES];

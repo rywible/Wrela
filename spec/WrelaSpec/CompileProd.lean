@@ -748,6 +748,9 @@ def tier1RuleCatalog : List (String × Tier1Rule × String × String) :=
     ("sub_self", .subSelf, "(sub ?t ?a ?a)", "(lit ?t 0)"),
     ("add_i32_zero_r", .addI32ZeroR, "(add i32 ?a (lit i32 0))", "?a"),
     ("add_i32_zero_l", .addI32ZeroL, "(add i32 (lit i32 0) ?a)", "?a"),
+    ("sub_i32_zero_r", .subI32ZeroR, "(sub i32 ?a (lit i32 0))", "?a"),
+    ("mul_i32_one_r", .mulI32OneR, "(mul i32 ?a (lit i32 1))", "?a"),
+    ("mul_i32_one_l", .mulI32OneL, "(mul i32 (lit i32 1) ?a)", "?a"),
     ("fix16_mul_comm", .fix16MulComm, "(mul ?t ?a ?b)", "(mul ?t ?b ?a)"),
     ("fix16_mul_zero_r", .fix16MulZeroR, "(mul ?t ?a (lit ?t 0))", "(lit ?t 0)"),
     ("fix16_mul_one_r", .fix16MulOneR, "(mul fix16 (band fix16 ?a ?b) (lit fix16 256))", "(band fix16 ?a ?b)"),
@@ -870,7 +873,7 @@ def tier1RuleGuard : Tier1Rule → String
   | .xorSelf | .andZeroR | .andZeroL | .laneShl8Zero | .laneShr8Zero
   | .laneShl16Zero | .laneShr16Zero | .laneShrS8Zero | .laneShrS16Zero
   | .subSelf | .fix16MulZeroR | .andMaskFold => "isScalarTy ?t"
-  | .addI32ZeroR | .addI32ZeroL => "isMaskedI32Expr"
+  | .addI32ZeroR | .addI32ZeroL | .subI32ZeroR | .mulI32OneR | .mulI32OneL => "isMaskedI32Expr"
   | .xorAssocR | .xorAssocL => "ty == ty2"
   | .magicDivConst => "synthMagicDivI32 ?mask ?d = some (?m, ?s)"
   | .constFoldBinop => "ty == ty1 && ty == ty2 && isScalarTy ty && Val.maskToWidth ty.scalarWidth r == r"

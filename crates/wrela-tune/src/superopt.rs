@@ -673,6 +673,54 @@ fn collect_expr_moves(
                     }
                 }
             }
+            if ty == "i32" && op == "sub" && catalog.has_tier1("sub_i32_zero_r") {
+                if let RvsdgExprJson::Lit { ty: lt, v } = b.as_ref() {
+                    if lt == "i32" && v == "0" {
+                        out.push(LocalMove {
+                            step: LeanRewriteStep::Tier1 {
+                                fn_idx,
+                                r_path: r_path.to_vec(),
+                                slot,
+                                e_path: e_path.clone(),
+                                rule: "sub_i32_zero_r".to_string(),
+                            },
+                            is_reducing: true,
+                        });
+                    }
+                }
+            }
+            if ty == "i32" && op == "mul" && catalog.has_tier1("mul_i32_one_r") {
+                if let RvsdgExprJson::Lit { ty: lt, v } = b.as_ref() {
+                    if lt == "i32" && v == "1" {
+                        out.push(LocalMove {
+                            step: LeanRewriteStep::Tier1 {
+                                fn_idx,
+                                r_path: r_path.to_vec(),
+                                slot,
+                                e_path: e_path.clone(),
+                                rule: "mul_i32_one_r".to_string(),
+                            },
+                            is_reducing: true,
+                        });
+                    }
+                }
+            }
+            if ty == "i32" && op == "mul" && catalog.has_tier1("mul_i32_one_l") {
+                if let RvsdgExprJson::Lit { ty: lt, v } = a.as_ref() {
+                    if lt == "i32" && v == "1" {
+                        out.push(LocalMove {
+                            step: LeanRewriteStep::Tier1 {
+                                fn_idx,
+                                r_path: r_path.to_vec(),
+                                slot,
+                                e_path: e_path.clone(),
+                                rule: "mul_i32_one_l".to_string(),
+                            },
+                            is_reducing: true,
+                        });
+                    }
+                }
+            }
             // Commutative exploration moves (let MCMC escape local syntactic forms).
             let comm_rule = match (ty.as_str(), op.as_str()) {
                 (_, "add") if a != b => Some("add_comm"),
@@ -870,6 +918,45 @@ fn apply_t1_rule_at_expr(e: &mut RvsdgExprJson, path: &[&'static str], rule: &st
                     if let RvsdgExprJson::Lit { ty: lt, v } = b.as_ref() {
                         if lt == "i32" && v == "0" {
                             *e = (**a).clone();
+                            return true;
+                        }
+                    }
+                }
+            }
+            false
+        }
+        "sub_i32_zero_r" => {
+            if let RvsdgExprJson::Binop { ty, op, a, b } = e {
+                if ty == "i32" && op == "sub" {
+                    if let RvsdgExprJson::Lit { ty: lt, v } = b.as_ref() {
+                        if lt == "i32" && v == "0" {
+                            *e = (**a).clone();
+                            return true;
+                        }
+                    }
+                }
+            }
+            false
+        }
+        "mul_i32_one_r" => {
+            if let RvsdgExprJson::Binop { ty, op, a, b } = e {
+                if ty == "i32" && op == "mul" {
+                    if let RvsdgExprJson::Lit { ty: lt, v } = b.as_ref() {
+                        if lt == "i32" && v == "1" {
+                            *e = (**a).clone();
+                            return true;
+                        }
+                    }
+                }
+            }
+            false
+        }
+        "mul_i32_one_l" => {
+            if let RvsdgExprJson::Binop { ty, op, a, b } = e {
+                if ty == "i32" && op == "mul" {
+                    if let RvsdgExprJson::Lit { ty: lt, v } = a.as_ref() {
+                        if lt == "i32" && v == "1" {
+                            *e = (**b).clone();
                             return true;
                         }
                     }
