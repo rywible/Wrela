@@ -278,8 +278,14 @@ export class DeterministicBootstrapRuntime {
   }
 
   async restoreArchive(archive) {
-    if (!archive || archive.schema !== "wrela_archive_v1" || archive.paused !== true) {
-      throw new Error("invalid paused archive schema");
+    if (
+      !archive ||
+      archive.schema !== "wrela_archive_v1" ||
+      archive.paused !== true ||
+      typeof archive.tick_count !== "number" ||
+      archive.tick_count <= 0
+    ) {
+      throw new Error("invalid paused archive schema or tick_count");
     }
     this.paused = true;
     this.seed = parseUrlSeed(archive.seed_hex);

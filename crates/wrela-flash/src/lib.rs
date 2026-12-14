@@ -470,11 +470,10 @@ impl BoundedLruSlabCache {
 }
 
 /// Certified RAM-resident `HoloTree` Bloom/syndrome `defectMask` entry.
-/// Fields are private to prevent callers from forging an unvalidated
-/// `defect_mask == 0` header: every entry MUST be constructed by computing
-/// `defect_mask = slab.payload_word() ^ predicted_envelope` against the real
-/// cold slab (matching `mkVerifiedHoloDefectEntry` in `FlashBundle.lean`)!
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// Fields are private and `Deserialize` is intentionally NOT derived so callers
+/// can NEVER forge an unvalidated `defect_mask == 0` header from bytes: every
+/// entry MUST be constructed from a verified `FlashSlab`!
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct HoloDefectHeader {
     slab_id: u32,
     defect_mask: u32,

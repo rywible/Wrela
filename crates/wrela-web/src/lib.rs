@@ -12,7 +12,7 @@ use flate2::Compression;
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 use wrela_flash::{fnv1a64, MOBILE_SAFARI_RAM_CAP_BYTES};
-use wrela_ivc::{verify_ivc_proof_succinct, IvcProof};
+use wrela_ivc::{verify_ivc_receipt, IvcProof};
 
 /// Strict total compressed `SeedBundle` budget (`<= 2.0 MB`).
 pub const SEED_BUNDLE_MAX_TOTAL_GZ_BYTES: usize = 2 * 1024 * 1024;
@@ -67,7 +67,7 @@ impl std::fmt::Display for WebBundleError {
                 write!(f, "archive stateHash mismatch: expected {expected}, got {actual}")
             }
             WebBundleError::InvalidLineageReceipt => {
-                write!(f, "SeedBundle IVC lineage receipt failed succinct verification")
+                write!(f, "SeedBundle IVC lineage receipt failed full verification")
             }
             WebBundleError::Io(e) => write!(f, "compression/io error: {e}"),
             WebBundleError::Json(e) => write!(f, "json error: {e}"),
@@ -229,7 +229,7 @@ impl SeedBundle {
         self.safari_safe_mode.validate()?;
         let _ = parse_url_seed(&self.default_seed_hex)?;
         if let Some(ref receipt) = self.lineage_receipt {
-            if !verify_ivc_proof_succinct(receipt) {
+            if !verify_ivc_receipt(receipt) {
                 return Err(WebBundleError::InvalidLineageReceipt);
             }
         }
