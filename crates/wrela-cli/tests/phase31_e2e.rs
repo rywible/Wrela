@@ -214,42 +214,86 @@ fn phase31_prove_simworld_and_negative_sabotage() {
 fn phase31_farkas_and_sos_solver_and_tamper_rejection() {
     let oracle = OracleClient::discover(None).expect("discover wrela-oracle");
     let simworld = repo_root().join("cartridges/showcase/SimWorld.Wrela");
+    let rotor_world = repo_root().join("cartridges/bench_v2/phase31_rotor_invariants.Wrela");
 
-    // 1. 3D affine Farkas inductive certificate solved in Rust & Lean-kernel certified
+    // 1. Real world-bound Farkas & SOS certificates on `phase31_rotor_invariants.Wrela`!
+    //    `wrela prove` must synthesize AND Lean-kernel-certify BOTH `sum_bound` (Farkas)
+    //    AND `energy_bound` (SOS `L D L^T`) automatically!
+    let cli_rotor = Command::new(wrela_bin())
+        .args([
+            "prove",
+            &rotor_world.to_string_lossy(),
+            "--oracle",
+            &oracle.bin_path().to_string_lossy(),
+        ])
+        .output()
+        .expect("run wrela prove on rotor world");
+    assert!(
+        cli_rotor.status.success(),
+        "wrela prove on rotor world failed: {}",
+        String::from_utf8_lossy(&cli_rotor.stderr)
+    );
+    let rotor_stdout = String::from_utf8_lossy(&cli_rotor.stdout);
+    assert!(
+        rotor_stdout.contains("proved=2/2"),
+        "expected both Farkas & SOS laws proved on rotor world, got:\n{rotor_stdout}"
+    );
+    assert!(rotor_stdout.contains("sum_bound") && rotor_stdout.contains("(farkas)"));
+    assert!(rotor_stdout.contains("energy_bound") && rotor_stdout.contains("(sos)"));
+
+    // 2. Direct Farkas certificate on `phase31_rotor_invariants.Wrela::sum_bound`
     let invs = vec![
         AffTermJson {
-            coeffs: vec![1, 0, 0],
-            bias: 0,
+            coeffs: vec![1, 0],
+            bias: 10,
         },
         AffTermJson {
-            coeffs: vec![0, 1, 0],
-            bias: 0,
+            coeffs: vec![-1, 0],
+            bias: 10,
         },
         AffTermJson {
-            coeffs: vec![0, 0, 1],
-            bias: 0,
+            coeffs: vec![0, 1],
+            bias: 10,
+        },
+        AffTermJson {
+            coeffs: vec![0, -1],
+            bias: 10,
         },
     ];
-    let step_mat = vec![vec![1, 1, 0], vec![0, 1, 1], vec![0, 0, 1]];
-    let step_bias = vec![1, 2, 0];
+    let step_mat = vec![vec![0, -1], vec![1, 0]];
+    let step_bias = vec![0, 0];
     let law = AffTermJson {
-        coeffs: vec![2, 3, 1],
-        bias: 0,
+        coeffs: vec![-1, -1],
+        bias: 20,
     };
-    let farkas = solve_farkas_inductive(3, &invs, &step_mat, &step_bias, &law, &[5, 3, 2])
-        .expect("Rust Farkas solver must succeed");
+    let farkas = solve_farkas_inductive(2, &invs, &step_mat, &step_bias, &law, &[10, 0])
+        .expect("Rust Farkas solver must succeed on 90-degree rotor");
     let farkas_json = serde_json::to_string(&farkas).unwrap();
     let f_rep =
-        verify_law_cert_via_oracle(oracle.bin_path(), &simworld, "energy_closed", &farkas_json)
-            .expect("Lean verify Farkas cert");
-    assert!(f_rep.ok && f_rep.accepted, "valid Farkas cert must be accepted by Lean");
+        verify_law_cert_via_oracle(oracle.bin_path(), &rotor_world, "sum_bound", &farkas_json)
+            .expect("Lean verify world-bound Farkas cert");
+    assert!(
+        f_rep.ok && f_rep.accepted,
+        "valid world-bound Farkas cert must be accepted by Lean"
+    );
+    assert_eq!(f_rep.elided_items + 1, f_rep.orig_items);
+
+    // Cross-world / wrong-law forgery: submitting the SAME valid Farkas cert against
+    // `SimWorld.Wrela::colony_truth` or `SimWorld.Wrela::energy_closed` MUST be rejected!
+    let f_cross =
+        verify_law_cert_via_oracle(oracle.bin_path(), &simworld, "colony_truth", &farkas_json)
+            .expect("Lean verify cross-world Farkas cert");
+    assert!(
+        f_cross.ok && !f_cross.accepted,
+        "Farkas cert from RotorWorld MUST be rejected on SimWorld::colony_truth!"
+    );
 
     // Tampered Farkas (negative multiplier) MUST be rejected
     let bad_farkas_json = serde_json::to_string(&tamper_farkas_neg_mult(&farkas)).unwrap();
     let f_bad = verify_law_cert_via_oracle(
         oracle.bin_path(),
-        &simworld,
-        "energy_closed",
+        &rotor_world,
+        "sum_bound",
         &bad_farkas_json,
     )
     .expect("Lean verify tampered Farkas cert");
@@ -258,24 +302,36 @@ fn phase31_farkas_and_sos_solver_and_tamper_rejection() {
         "negative Farkas multiplier MUST be rejected"
     );
 
-    // 2. Non-diagonal homogeneous SOS L D L^T Lyapunov certificate solved in Rust & Lean-kernel certified
-    let p = vec![vec![0, 0, 0], vec![0, 5, 0], vec![0, 0, 5]];
-    let t = vec![vec![1, 0, 0], vec![0, 1, 0], vec![0, 0, -1]];
-    let q = vec![vec![0, 0, 0], vec![0, 3, 1], vec![0, 1, 3]];
-    let sos = solve_sos_lyapunov(3, &p, 50, &t, &q, 50, &[1, 2, -1])
-        .expect("Rust SOS LDL^T solver must succeed");
+    // 3. Direct homogeneous SOS L D L^T Lyapunov certificate on `phase31_rotor_invariants.Wrela::energy_bound`
+    let p = vec![vec![0, 0, 0], vec![0, 1, 0], vec![0, 0, 1]];
+    let t = vec![vec![1, 0, 0], vec![0, 0, -1], vec![0, 1, 0]];
+    let q = vec![vec![0, 0, 0], vec![0, 1, 0], vec![0, 0, 1]];
+    let sos = solve_sos_lyapunov(3, &p, 100, &t, &q, 100, &[1, 10, 0])
+        .expect("Rust SOS LDL^T solver must succeed on 90-degree rotor");
     let sos_json = serde_json::to_string(&sos).unwrap();
     let s_rep =
-        verify_law_cert_via_oracle(oracle.bin_path(), &simworld, "energy_closed", &sos_json)
-            .expect("Lean verify SOS cert");
-    assert!(s_rep.ok && s_rep.accepted, "valid SOS LDL^T cert must be accepted by Lean");
+        verify_law_cert_via_oracle(oracle.bin_path(), &rotor_world, "energy_bound", &sos_json)
+            .expect("Lean verify world-bound SOS cert");
+    assert!(
+        s_rep.ok && s_rep.accepted,
+        "valid world-bound SOS LDL^T cert must be accepted by Lean"
+    );
+
+    // Cross-world forgery: SOS cert from RotorWorld MUST be rejected on SimWorld::colony_truth!
+    let s_cross =
+        verify_law_cert_via_oracle(oracle.bin_path(), &simworld, "colony_truth", &sos_json)
+            .expect("Lean verify cross-world SOS cert");
+    assert!(
+        s_cross.ok && !s_cross.accepted,
+        "SOS cert from RotorWorld MUST be rejected on SimWorld::colony_truth!"
+    );
 
     // Tampered SOS (negative LDL^T diagonal) MUST be rejected
     let bad_sos_json = serde_json::to_string(&tamper_sos_neg_diag(&sos)).unwrap();
     let s_bad = verify_law_cert_via_oracle(
         oracle.bin_path(),
-        &simworld,
-        "energy_closed",
+        &rotor_world,
+        "energy_bound",
         &bad_sos_json,
     )
     .expect("Lean verify tampered SOS cert");
@@ -283,6 +339,146 @@ fn phase31_farkas_and_sos_solver_and_tamper_rejection() {
         s_bad.ok && !s_bad.accepted,
         "non-PSD SOS diagonal MUST be rejected"
     );
+
+    // 4. Negative security/hardening tests covering Round 1 findings:
+    //    - Saturating flux world, duplicate law name, `initial_*` shadowing,
+    //    - Half-specified `--cert-law` / `--cert-file`,
+    //    - Trailing-comma JSON rejection in `check-law-cert`,
+    //    - Invalid `--loss` probe and `--ticks > i32::MAX` rejection in `wrela grad`.
+    let tmp_dir = std::env::temp_dir().join(format!("phase31_neg_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&tmp_dir);
+
+    // 4a. Saturating / DMP-violating flux world MUST be rejected by `prove-laws` & `check-law-cert`
+    let sat_path = tmp_dir.join("sat_flux.Wrela");
+    std::fs::write(
+        &sat_path,
+        r#"world SatFluxNeg {
+  index Cell = fin(4);
+  index Edge = neighbors(Cell, radius: 1);
+  clock fast = @1x;
+  field heat[Cell] : i32 = 100;
+  dynamics sat @fast (locality: 1, rewind: landauer) {
+    for (u, v): Edge {
+      flux heat[u -> v] = 1000;
+    }
+  }
+  law energy_closed {
+    reduce(+, 0, for c: Cell => heat[c]) == 400;
+  }
+}
+"#,
+    )
+    .unwrap();
+    let sat_prove = prove_world_laws_via_oracle(oracle.bin_path(), &sat_path).unwrap();
+    assert!(sat_prove.ok && sat_prove.proved_laws == 0, "DMP-violating flux MUST NOT be proved");
+
+    // 4b. Duplicate law name MUST be rejected
+    let dup_path = tmp_dir.join("dup_law.Wrela");
+    std::fs::write(
+        &dup_path,
+        r#"world DupLawNeg {
+  index Cell = fin(4);
+  clock fast = @1x;
+  field heat[Cell] : i32 = 100;
+  law energy_closed {
+    reduce(+, 0, for c: Cell => heat[c]) == 400;
+  }
+  law energy_closed {
+    0 == 1;
+  }
+}
+"#,
+    )
+    .unwrap();
+    let dup_prove = prove_world_laws_via_oracle(oracle.bin_path(), &dup_path).unwrap();
+    assert!(dup_prove.ok && dup_prove.proved_laws == 0, "duplicate law name MUST NOT be proved");
+
+    // 4c. `initial_*` loop-variable shadowing MUST be rejected
+    let shadow_path = tmp_dir.join("shadow_law.Wrela");
+    std::fs::write(
+        &shadow_path,
+        r#"world ShadowLawNeg {
+  index Cell = fin(4);
+  clock fast = @1x;
+  field heat[Cell] : i32 = 100;
+  law energy_closed {
+    reduce(+, 0, for initial_heat: Cell => heat[initial_heat]) == 400;
+  }
+}
+"#,
+    )
+    .unwrap();
+    let shadow_prove = prove_world_laws_via_oracle(oracle.bin_path(), &shadow_path).unwrap();
+    assert!(shadow_prove.ok && shadow_prove.proved_laws == 0, "initial_* shadowing MUST NOT be proved");
+
+    // 4d. Half-specified `--cert-law` without `--cert-file` MUST fail closed (exit 2)
+    let half_cert = Command::new(wrela_bin())
+        .args([
+            "prove",
+            &simworld.to_string_lossy(),
+            "--cert-law",
+            "energy_closed",
+            "--oracle",
+            &oracle.bin_path().to_string_lossy(),
+        ])
+        .output()
+        .expect("run wrela prove half-specified cert");
+    assert!(
+        !half_cert.status.success(),
+        "half-specified --cert-law without --cert-file MUST fail closed"
+    );
+
+    // 4e. Trailing-comma JSON MUST be rejected by Lean `parseMiniJson`
+    let trailing_json = r#"{"family":"flux_conservation","fieldName":"heat","expectedSum":6400,}"#;
+    let trailing_rep = verify_law_cert_via_oracle(
+        oracle.bin_path(),
+        &simworld,
+        "energy_closed",
+        trailing_json,
+    )
+    .expect("check-law-cert trailing comma");
+    assert!(
+        !trailing_rep.ok && !trailing_rep.accepted,
+        "trailing comma JSON MUST fail cert-parse"
+    );
+
+    // 4f. Bogus `--loss` probe and `--ticks > i32::MAX` MUST be rejected by `wrela grad`
+    let rev_world = repo_root().join("cartridges/bench_v2/phase31_rev_physics.Wrela");
+    let bad_loss_out = Command::new(wrela_bin())
+        .args([
+            "grad",
+            &rev_world.to_string_lossy(),
+            "--ticks",
+            "10",
+            "--loss",
+            "nonexistent_probe",
+            "--oracle",
+            &oracle.bin_path().to_string_lossy(),
+        ])
+        .output()
+        .expect("run wrela grad with bogus --loss");
+    assert!(
+        !bad_loss_out.status.success(),
+        "bogus --loss probe MUST be rejected by wrela grad"
+    );
+
+    let huge_ticks_out = Command::new(wrela_bin())
+        .args([
+            "grad",
+            &rev_world.to_string_lossy(),
+            "--ticks",
+            "3000000000",
+            "--oracle",
+            &oracle.bin_path().to_string_lossy(),
+        ])
+        .output()
+        .expect("run wrela grad with ticks > i32::MAX");
+    assert!(
+        !huge_ticks_out.status.success(),
+        "--ticks > i32::MAX MUST be rejected by wrela grad"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 
 #[test]
@@ -297,6 +493,7 @@ fn phase31_reversible_ad_wasm_and_metal_parity_and_o1_memory() {
     let rep = lower_adjoint_via_oracle(
         oracle.bin_path(),
         &world_path,
+        Some("total_pos"),
         Some(&wasm_path),
         Some(&wgsl_path),
     )
@@ -466,8 +663,14 @@ fn phase31_gradient_descent_optimization_curve() {
     let _ = std::fs::create_dir_all(&tmp_dir);
     let wasm_path = tmp_dir.join("rev_opt.wasm");
 
-    let rep = lower_adjoint_via_oracle(oracle.bin_path(), &world_path, Some(&wasm_path), None)
-        .expect("lower-adjoint");
+    let rep = lower_adjoint_via_oracle(
+        oracle.bin_path(),
+        &world_path,
+        Some("total_pos"),
+        Some(&wasm_path),
+        None,
+    )
+    .expect("lower-adjoint");
     assert!(rep.ok && rep.accepted);
     let wasm_bytes = std::fs::read(&wasm_path).unwrap();
     let layout = MemoryLayout {

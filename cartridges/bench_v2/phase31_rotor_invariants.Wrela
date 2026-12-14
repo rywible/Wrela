@@ -1,0 +1,30 @@
+// Phase 31 Benchmark Cartridge: 3-Shear 90-Degree Reversible Integer Rotor
+//
+// Demonstrates compile-time inductive `law` discharge via BOTH:
+//   1. `sum_bound`    -> linear Farkas inductive certificate (`[-10, 10]^2` invariant box)
+//   2. `energy_bound` -> quadratic SOS `L D L^T` Lyapunov certificate (`x^2 + y^2 <= 100`)
+// Both laws are synthesized in untrusted Rust (`wrela prove`) from Lean-extracted numeric
+// matrices and independently verified by Lean's kernel checker `checkInductiveLawCert`.
+world Phase31RotorInvariants {
+  index Cell = fin(1);
+  clock fast = @1x;
+
+  field x[Cell] : i32 = 10;
+  field y[Cell] : i32 = 0;
+
+  dynamics rot90 @fast (locality: 0, rewind: landauer) {
+    for c: Cell {
+      shear x[c] += -y[c];
+      shear y[c] += x[c];
+      shear x[c] += -y[c];
+    }
+  }
+
+  law sum_bound {
+    reduce(+, 0, for c: Cell => x[c] + y[c]) <= 20;
+  }
+
+  law energy_bound {
+    reduce(+, 0, for c: Cell => x[c] * x[c] + y[c] * y[c]) <= 100;
+  }
+}
