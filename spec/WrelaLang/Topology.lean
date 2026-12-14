@@ -829,8 +829,25 @@ theorem signedOffsets_bound {r : Nat} {d : Int} (h : d ∈ signedOffsets r) :
   obtain ⟨i, hi, rfl⟩ := h
   omega
 
-/-- Compute the list of neighbor indices of `u` in `sp` within radius `r` under `BoundaryMode`. -/
-def neighborList (sp : SpaceKind) (r : Nat) (b : BoundaryMode) (u : Nat) : List Nat :=
+/-- Remove duplicate indices from a neighbor list while preserving first-seen order. -/
+def dedupNatList : List Nat → List Nat
+  | [] => []
+  | x :: xs =>
+      let rest := dedupNatList xs
+      if rest.contains x then rest else x :: rest
+
+private theorem mem_dedupNatList {v : Nat} : ∀ {xs : List Nat}, v ∈ dedupNatList xs → v ∈ xs
+  | [], h => by cases h
+  | x :: xs, h => by
+      simp only [dedupNatList] at h
+      split at h
+      · exact List.mem_cons_of_mem x (mem_dedupNatList h)
+      · rcases List.mem_cons.mp h with rfl | hrest
+        · exact List.mem_cons_self
+        · exact List.mem_cons_of_mem x (mem_dedupNatList hrest)
+
+/-- Raw stencil neighbor generator (may contain clamped self-loops or duplicates). -/
+def neighborListRaw (sp : SpaceKind) (r : Nat) (b : BoundaryMode) (u : Nat) : List Nat :=
   match sp with
   | .fin n =>
       (signedOffsets r).filterMap fun d =>
@@ -890,23 +907,43 @@ def neighborList (sp : SpaceKind) (r : Nat) (b : BoundaryMode) (u : Nat) : List 
       if cb == 0 then []
       else
         let (ua, ub) := prodDecodeNat cb u
-        let fromA := (neighborList spA r b ua).map (fun va => prodEncodeNat cb va ub)
-        let fromB := (neighborList spB r b ub).map (fun vb => prodEncodeNat cb ua vb)
+        let fromA := (neighborListRaw spA r b ua).map (fun va => prodEncodeNat cb va ub)
+        let fromB := (neighborListRaw spB r b ub).map (fun vb => prodEncodeNat cb ua vb)
         fromA ++ fromB
+
+/-- Compute the deduplicated, self-loop-free list of neighbor indices of `u` in `sp`
+    within radius `r` under `BoundaryMode`. -/
+def neighborList (sp : SpaceKind) (r : Nat) (b : BoundaryMode) (u : Nat) : List Nat :=
+  dedupNatList ((neighborListRaw sp r b u).filter (fun v => v != u))
+
+private theorem neighborList_mem_raw_and_ne {sp : SpaceKind} {r : Nat} {b : BoundaryMode}
+    {u v : Nat} (hv : v ∈ neighborList sp r b u) :
+    v ∈ neighborListRaw sp r b u ∧ v ≠ u := by
+  have h1 := mem_dedupNatList hv
+  have h2 := List.mem_filter.mp h1
+  refine ⟨h2.1, ?_⟩
+  have hne := h2.2
+  simp only [bne_iff_ne, ne_eq] at hne
+  exact hne
+
+/-- `neighborList` never emits a self-loop `(u, u)`, even under `BoundaryMode.clamp`. -/
+theorem neighborList_no_self_loop (sp : SpaceKind) (r : Nat) (b : BoundaryMode) (u : Nat) :
+    u ∉ neighborList sp r b u := by
+  intro hmem
+  exact (neighborList_mem_raw_and_ne hmem).2 rfl
 
 /-- Complete directed neighbor edge list `(u, v)` over `sp` for stencil radius `r` and mode `b`. -/
 def edgeList (sp : SpaceKind) (r : Nat) (b : BoundaryMode) : List (Nat × Nat) :=
   (List.range sp.card).flatMap fun u =>
     (neighborList sp r b u).map fun v => (u, v)
 
-/-- Every neighbor returned by `neighborList` is strictly in bounds `< sp.card`. -/
-theorem neighborList_in_bounds : ∀ (sp : SpaceKind) (r : Nat) (b : BoundaryMode) (u v : Nat),
-    sp.wf = true → u < sp.card → v ∈ neighborList sp r b u → v < sp.card := by
+private theorem neighborListRaw_in_bounds : ∀ (sp : SpaceKind) (r : Nat) (b : BoundaryMode) (u v : Nat),
+    sp.wf = true → u < sp.card → v ∈ neighborListRaw sp r b u → v < sp.card := by
   intro sp
   induction sp with
   | fin n =>
       intro r b u v _ _ hv
-      simp only [neighborList, List.mem_filterMap] at hv
+      simp only [neighborListRaw, List.mem_filterMap] at hv
       obtain ⟨d, _, hstep⟩ := hv
       split at hstep
       · cases hstep
@@ -914,7 +951,7 @@ theorem neighborList_in_bounds : ∀ (sp : SpaceKind) (r : Nat) (b : BoundaryMod
   | morton2d side =>
       intro r b u v hwf _ hv
       simp only [SpaceKind.wf] at hwf
-      simp only [neighborList, hwf, Bool.not_true, Bool.false_eq_true, ↓reduceIte,
+      simp only [neighborListRaw, hwf, Bool.not_true, Bool.false_eq_true, ↓reduceIte,
         List.mem_flatMap, List.mem_filterMap] at hv
       obtain ⟨dx, _, dy, _, hstep⟩ := hv
       split at hstep
@@ -930,7 +967,7 @@ theorem neighborList_in_bounds : ∀ (sp : SpaceKind) (r : Nat) (b : BoundaryMod
         have h1 : (nx == 0) = false := by simp; omega
         have h2 : (ny == 0) = false := by simp; omega
         simp [h1, h2]
-      simp only [neighborList, hnz, Bool.false_eq_true, ↓reduceIte,
+      simp only [neighborListRaw, hnz, Bool.false_eq_true, ↓reduceIte,
         List.mem_flatMap, List.mem_filterMap] at hv
       obtain ⟨dx, _, dy, _, hstep⟩ := hv
       split at hstep
@@ -943,7 +980,7 @@ theorem neighborList_in_bounds : ∀ (sp : SpaceKind) (r : Nat) (b : BoundaryMod
   | morton3d side =>
       intro r b u v hwf _ hv
       simp only [SpaceKind.wf] at hwf
-      simp only [neighborList, hwf, Bool.not_true, Bool.false_eq_true, ↓reduceIte,
+      simp only [neighborListRaw, hwf, Bool.not_true, Bool.false_eq_true, ↓reduceIte,
         List.mem_flatMap, List.mem_filterMap] at hv
       obtain ⟨dx, _, dy, _, dz, _, hstep⟩ := hv
       split at hstep
@@ -960,7 +997,7 @@ theorem neighborList_in_bounds : ∀ (sp : SpaceKind) (r : Nat) (b : BoundaryMod
         have h2 : (ny == 0) = false := by simp; omega
         have h3 : (nz == 0) = false := by simp; omega
         simp [h1, h2, h3]
-      simp only [neighborList, hnz, Bool.false_eq_true, ↓reduceIte,
+      simp only [neighborListRaw, hnz, Bool.false_eq_true, ↓reduceIte,
         List.mem_flatMap, List.mem_filterMap] at hv
       obtain ⟨dx, _, dy, _, dz, _, hstep⟩ := hv
       split at hstep
@@ -975,13 +1012,18 @@ theorem neighborList_in_bounds : ∀ (sp : SpaceKind) (r : Nat) (b : BoundaryMod
       simp only [SpaceKind.wf, Bool.and_eq_true] at hwf
       have hcb_pos : 0 < spB.card := SpaceKind.card_pos spB hwf.2
       have hcb_ne : (spB.card == 0) = false := by simp; omega
-      simp only [neighborList, hcb_ne, Bool.false_eq_true, ↓reduceIte,
+      simp only [neighborListRaw, hcb_ne, Bool.false_eq_true, ↓reduceIte,
         List.mem_append, List.mem_map] at hv
       simp only [SpaceKind.card] at hu ⊢
       have hdec := prodDecodeNat_lt hcb_pos hu
       rcases hv with ⟨va, hva, rfl⟩ | ⟨vb, hvb, rfl⟩
       · exact prodEncodeNat_lt (iha r b _ va hwf.1 hdec.1 hva) hdec.2
       · exact prodEncodeNat_lt hdec.1 (ihb r b _ vb hwf.2 hdec.2 hvb)
+
+/-- Every neighbor returned by `neighborList` is strictly in bounds `< sp.card`. -/
+theorem neighborList_in_bounds (sp : SpaceKind) (r : Nat) (b : BoundaryMode) (u v : Nat)
+    (hwf : sp.wf = true) (hu : u < sp.card) (hv : v ∈ neighborList sp r b u) : v < sp.card :=
+  neighborListRaw_in_bounds sp r b u v hwf hu (neighborList_mem_raw_and_ne hv).1
 
 /-- Every `(u, v) ∈ edgeList sp r b` satisfies `u < sp.card ∧ v < sp.card`. -/
 theorem edgeList_in_bounds (sp : SpaceKind) (r : Nat) (b : BoundaryMode)
@@ -1031,11 +1073,12 @@ theorem edgeList_chebyshev_bound (sp : SpaceKind) (r : Nat) (b : BoundaryMode)
   intro u v hmem
   simp only [edgeList, List.mem_flatMap, List.mem_range, List.mem_map, Prod.mk.injEq] at hmem
   obtain ⟨u', hu', v', hv', rfl, rfl⟩ := hmem
+  have hvRaw := (neighborList_mem_raw_and_ne hv').1
   rcases hsp with ⟨side, rfl⟩ | ⟨nx, ny, rfl⟩ | ⟨side, rfl⟩ | ⟨nx, ny, nz, rfl⟩
   · simp only [SpaceKind.wf] at hwf
-    simp only [neighborList, hwf, Bool.not_true, Bool.false_eq_true, ↓reduceIte,
-      List.mem_flatMap, List.mem_filterMap] at hv'
-    obtain ⟨dx, hdx, dy, hdy, hstep⟩ := hv'
+    simp only [neighborListRaw, hwf, Bool.not_true, Bool.false_eq_true, ↓reduceIte,
+      List.mem_flatMap, List.mem_filterMap] at hvRaw
+    obtain ⟨dx, hdx, dy, hdy, hstep⟩ := hvRaw
     split at hstep
     · cases hstep
     · split at hstep
@@ -1056,9 +1099,9 @@ theorem edgeList_chebyshev_bound (sp : SpaceKind) (r : Nat) (b : BoundaryMode)
       have h1 : (nx == 0) = false := by simp; omega
       have h2 : (ny == 0) = false := by simp; omega
       simp [h1, h2]
-    simp only [neighborList, hnz, Bool.false_eq_true, ↓reduceIte,
-      List.mem_flatMap, List.mem_filterMap] at hv'
-    obtain ⟨dx, hdx, dy, hdy, hstep⟩ := hv'
+    simp only [neighborListRaw, hnz, Bool.false_eq_true, ↓reduceIte,
+      List.mem_flatMap, List.mem_filterMap] at hvRaw
+    obtain ⟨dx, hdx, dy, hdy, hstep⟩ := hvRaw
     split at hstep
     · cases hstep
     · split at hstep
@@ -1074,9 +1117,9 @@ theorem edgeList_chebyshev_bound (sp : SpaceKind) (r : Nat) (b : BoundaryMode)
         exact Nat.max_le.mpr ⟨hbx, Nat.max_le.mpr ⟨hby, hbz⟩⟩
       · cases hstep
   · simp only [SpaceKind.wf] at hwf
-    simp only [neighborList, hwf, Bool.not_true, Bool.false_eq_true, ↓reduceIte,
-      List.mem_flatMap, List.mem_filterMap] at hv'
-    obtain ⟨dx, hdx, dy, hdy, dz, hdz, hstep⟩ := hv'
+    simp only [neighborListRaw, hwf, Bool.not_true, Bool.false_eq_true, ↓reduceIte,
+      List.mem_flatMap, List.mem_filterMap] at hvRaw
+    obtain ⟨dx, hdx, dy, hdy, dz, hdz, hstep⟩ := hvRaw
     split at hstep
     · cases hstep
     · split at hstep
@@ -1099,9 +1142,9 @@ theorem edgeList_chebyshev_bound (sp : SpaceKind) (r : Nat) (b : BoundaryMode)
       have h2 : (ny == 0) = false := by simp; omega
       have h3 : (nz == 0) = false := by simp; omega
       simp [h1, h2, h3]
-    simp only [neighborList, hnz, Bool.false_eq_true, ↓reduceIte,
-      List.mem_flatMap, List.mem_filterMap] at hv'
-    obtain ⟨dx, hdx, dy, hdy, dz, hdz, hstep⟩ := hv'
+    simp only [neighborListRaw, hnz, Bool.false_eq_true, ↓reduceIte,
+      List.mem_flatMap, List.mem_filterMap] at hvRaw
+    obtain ⟨dx, hdx, dy, hdy, dz, hdz, hstep⟩ := hvRaw
     split at hstep
     · cases hstep
     · split at hstep

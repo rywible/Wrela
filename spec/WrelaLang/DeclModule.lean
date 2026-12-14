@@ -261,6 +261,39 @@ def substDynStmtList (env : SubstEnv) (bound : List String) : List DynStmt → L
       substDynStmt env bound s :: substDynStmtList env bound' ss
 end
 
+def substPlasticityRule (env : SubstEnv) : PlasticityRule → PlasticityRule
+  | .hebbian r clk => .hebbian r (env.renameRef [] clk)
+  | .homeostasis bps clk => .homeostasis bps (env.renameRef [] clk)
+  | .neurogenesis tv th clk => .neurogenesis (env.renameRef [] tv) th (env.renameRef [] clk)
+  | .bundleHv tgt clk => .bundleHv tgt (env.renameRef [] clk)
+  | .consolidate tgt clk => .consolidate tgt (env.renameRef [] clk)
+
+def substCortexEntry (env : SubstEnv) : CortexEntry → CortexEntry
+  | .hotState b => .hotState b
+  | .weights k p clk => .weights k p (env.renameRef [] clk)
+  | .dendrites k clk => .dendrites k (env.renameRef [] clk)
+  | .transform k => .transform k
+  | .memory k b clk => .memory k b (env.renameRef [] clk)
+  | .coldBank sb lb d clk => .coldBank sb lb d (env.renameRef [] clk)
+  | .formulaSlab b mk lb d clk => .formulaSlab b mk lb d (env.renameRef [] clk)
+  | .plasticity rs => .plasticity (rs.map (substPlasticityRule env))
+
+/-- Substitute a parent module's `SubstEnv` into a child `import`'s `ModuleArg`s so
+    `module Outer<type T, index D, const K> { import "leaf.Wrela" as L<K, T, D>; }` forwards cleanly. -/
+def substModuleArg (env : SubstEnv) : ModuleArg → ModuleArg
+  | .tyArg ty => .tyArg (substDeclTy env ty)
+  | .natArg n => .natArg n
+  | .identArg nm =>
+      match env.lookupConst nm with
+      | some n => .natArg n
+      | none =>
+          match env.lookupTy nm with
+          | some ty => .tyArg ty
+          | none => .identArg (env.renameDom nm)
+
+def substImportDecl (env : SubstEnv) (d : ImportDecl) : ImportDecl :=
+  { d with args := d.args.map (substModuleArg env) }
+
 def substWorldItem (env : SubstEnv) : WorldItem → WorldItem
   | .importDecl d => .importDecl d
   | .typeDecl d =>
@@ -312,7 +345,10 @@ def substWorldItem (env : SubstEnv) : WorldItem → WorldItem
         retTy := substDeclTy env d.retTy,
         lets := lets'.1,
         body := substShapeExpr env lets'.2 d.body }
-  | .cortexDecl d => .cortexDecl { d with name := env.qualify d.name }
+  | .cortexDecl d =>
+      .cortexDecl { d with
+        name := env.qualify d.name,
+        entries := d.entries.map (substCortexEntry env) }
   | .stepDecl d =>
       let pNames := d.params.map Prod.fst
       .stepDecl { d with
@@ -374,17 +410,19 @@ def expandImportF : Nat → ModuleGraph → List String → String → ImportDec
             | [modDecl] => do
                 let nestedPrefix :=
                   if outerPrefix == "" then imp.alias else outerPrefix ++ "__" ++ imp.alias
-                let childImps := unit.imports ++
-                  modDecl.items.filterMap (fun it => match it with | .importDecl d => some d | _ => none)
-                let childItems ← expandImportListF fuel g (imp.path :: visiting) nestedPrefix childImps
                 let nonImpItems := modDecl.items.filter (fun it => !isImportItem it)
+                let ownDecls := nonImpItems.filterMap WorldItem.declName? ++ collectVariantNames nonImpItems
+                -- Bind parent parameters FIRST so child imports receive substituted type/index/const args
+                let parentEnv ← bindModuleParams modDecl.params imp.args imp.span nestedPrefix ownDecls
+                let rawChildImps := unit.imports ++
+                  modDecl.items.filterMap (fun it => match it with | .importDecl d => some d | _ => none)
+                let childImps := rawChildImps.map (substImportDecl parentEnv)
+                let childItems ← expandImportListF fuel g (imp.path :: visiting) nestedPrefix childImps
                 let childPfx := nestedPrefix ++ "__"
                 let childLocalNames :=
                   (childItems.filterMap WorldItem.declName? ++ collectVariantNames childItems).filterMap fun nm =>
                     if nm.startsWith childPfx then some ((nm.drop childPfx.length).toString) else none
-                let localDecls :=
-                  nonImpItems.filterMap WorldItem.declName? ++ collectVariantNames nonImpItems ++ childLocalNames
-                let env ← bindModuleParams modDecl.params imp.args imp.span nestedPrefix localDecls
+                let env : SubstEnv := { parentEnv with localDecls := ownDecls ++ childLocalNames }
                 let instItems := nonImpItems.map (substWorldItem env)
                 .ok (childItems ++ instItems)
             | _ :: _ :: _ =>
@@ -417,6 +455,9 @@ def monomorphizeWorld (g : ModuleGraph) : CheckM DeclProg :=
 
 /-! ## 3. Non-Vacuous Correctness & Acyclicity Theorems -/
 
+private theorem substImportDecl_path (env : SubstEnv) (imp : ImportDecl) :
+    (substImportDecl env imp).path = imp.path := rfl
+
 private theorem substWorldItem_not_import (env : SubstEnv) (it : WorldItem) (h : isImportItem it = false) :
     isImportItem (substWorldItem env it) = false := by
   cases it with
@@ -445,15 +486,16 @@ private theorem expandImportF_no_imports : ∀ (fuel : Nat) (g : ModuleGraph)
                 | nil =>
                     rw [hmods] at h; dsimp only at h
                     simp only [Bind.bind, Except.bind] at h
-                    cases hch : expandImportListF fuel g (imp.path :: visiting)
-                        (if pfx == "" then imp.alias else pfx ++ "__" ++ imp.alias)
-                        (unit.imports ++ modDecl.items.filterMap (fun it => match it with | .importDecl d => some d | _ => none)) with
-                    | error e => rw [hch] at h; simp at h
-                    | ok childItems =>
-                        rw [hch] at h; dsimp only at h
-                        split at h
-                        · simp at h
-                        · rename_i env hb
+                    split at h
+                    · simp at h
+                    · rename_i parentEnv hbind
+                      cases hch : expandImportListF fuel g (imp.path :: visiting)
+                          (if pfx == "" then imp.alias else pfx ++ "__" ++ imp.alias)
+                          ((unit.imports ++ modDecl.items.filterMap (fun it => match it with | .importDecl d => some d | _ => none)).map
+                            (substImportDecl parentEnv)) with
+                      | error e => rw [hch] at h; simp at h
+                      | ok childItems =>
+                          rw [hch] at h; dsimp only at h
                           injection h with hEq; subst hEq
                           intro it hmem
                           rcases List.mem_append.mp hmem with hm1 | hm2
@@ -461,7 +503,7 @@ private theorem expandImportF_no_imports : ∀ (fuel : Nat) (g : ModuleGraph)
                           · rcases List.mem_map.mp hm2 with ⟨orig, horig, rfl⟩
                             have hfilt := (List.mem_filter.mp horig).2
                             simp only [Bool.not_eq_true'] at hfilt
-                            exact substWorldItem_not_import env orig hfilt
+                            exact substWorldItem_not_import _ orig hfilt
 
 private theorem expandImportListF_no_imports : ∀ (fuel : Nat) (g : ModuleGraph)
     (visiting : List String) (pfx : String) (imps : List ImportDecl) (its : List WorldItem),
@@ -579,26 +621,39 @@ private theorem expandImportF_no_path_to_visiting :
                   | nil =>
                       rw [hmods] at h; dsimp only at h
                       simp only [Bind.bind, Except.bind] at h
-                      cases hch : expandImportListF fuel g (imp.path :: visiting)
-                          (if pfx == "" then imp.alias else pfx ++ "__" ++ imp.alias)
-                          (unit.imports ++ modDecl.items.filterMap (fun it => match it with | .importDecl d => some d | _ => none)) with
-                      | error e => rw [hch] at h; simp at h
-                      | ok childItems =>
-                          refine ⟨hnotIn, ?_⟩
-                          intro v hpath
-                          cases hpath with
-                          | single hedge =>
-                              obtain ⟨u', m', hfu', hmu', imp', himp', rfl⟩ := hedge
-                              rw [hfind] at hfu'; injection hfu' with hu; subst hu
-                              rw [hmods] at hmu'; injection hmu' with hm; subst hm
-                              exact (expandImportListF_no_path_to_visiting fuel g (imp.path :: visiting) _ _ childItems hch imp' himp').1
-                          | step hedge hrest =>
-                              obtain ⟨u', m', hfu', hmu', imp', himp', rfl⟩ := hedge
-                              rw [hfind] at hfu'; injection hfu' with hu; subst hu
-                              rw [hmods] at hmu'; injection hmu' with hm; subst hm
-                              have hsub := (expandImportListF_no_path_to_visiting fuel g (imp.path :: visiting) _ _ childItems hch imp' himp').2 v hrest
-                              intro hv
-                              exact hsub (List.mem_cons_of_mem _ hv)
+                      split at h
+                      · simp at h
+                      · rename_i parentEnv hbind
+                        cases hch : expandImportListF fuel g (imp.path :: visiting)
+                            (if pfx == "" then imp.alias else pfx ++ "__" ++ imp.alias)
+                            ((unit.imports ++ modDecl.items.filterMap (fun it => match it with | .importDecl d => some d | _ => none)).map
+                              (substImportDecl parentEnv)) with
+                        | error e => rw [hch] at h; simp at h
+                        | ok childItems =>
+                            refine ⟨hnotIn, ?_⟩
+                            intro v hpath
+                            cases hpath with
+                            | single hedge =>
+                                obtain ⟨u', m', hfu', hmu', imp', himp', rfl⟩ := hedge
+                                rw [hfind] at hfu'; injection hfu' with hu; subst hu
+                                rw [hmods] at hmu'; injection hmu' with hm; subst hm
+                                have hmemSub : substImportDecl parentEnv imp' ∈
+                                    (unit.imports ++ modDecl.items.filterMap (fun it => match it with | .importDecl d => some d | _ => none)).map
+                                      (substImportDecl parentEnv) := List.mem_map_of_mem himp'
+                                have hres := (expandImportListF_no_path_to_visiting fuel g (imp.path :: visiting) _ _ childItems hch (substImportDecl parentEnv imp') hmemSub).1
+                                rw [substImportDecl_path] at hres
+                                exact hres
+                            | step hedge hrest =>
+                                obtain ⟨u', m', hfu', hmu', imp', himp', rfl⟩ := hedge
+                                rw [hfind] at hfu'; injection hfu' with hu; subst hu
+                                rw [hmods] at hmu'; injection hmu' with hm; subst hm
+                                have hmemSub : substImportDecl parentEnv imp' ∈
+                                    (unit.imports ++ modDecl.items.filterMap (fun it => match it with | .importDecl d => some d | _ => none)).map
+                                      (substImportDecl parentEnv) := List.mem_map_of_mem himp'
+                                have hsub := (expandImportListF_no_path_to_visiting fuel g (imp.path :: visiting) _ _ childItems hch (substImportDecl parentEnv imp') hmemSub).2 v
+                                rw [substImportDecl_path] at hsub
+                                intro hv
+                                exact hsub hrest (List.mem_cons_of_mem _ hv)
 
 private theorem expandImportListF_no_path_to_visiting :
     ∀ (fuel : Nat) (g : ModuleGraph) (visiting : List String) (pfx : String)
@@ -652,25 +707,39 @@ private theorem expandImportF_subtree_acyclic :
                   | nil =>
                       rw [hmods] at h; dsimp only at h
                       simp only [Bind.bind, Except.bind] at h
-                      cases hch : expandImportListF fuel g (imp.path :: visiting)
-                          (if pfx == "" then imp.alias else pfx ++ "__" ++ imp.alias)
-                          (unit.imports ++ modDecl.items.filterMap (fun it => match it with | .importDecl d => some d | _ => none)) with
-                      | error e => rw [hch] at h; simp at h
-                      | ok childItems =>
-                          intro u hu hcyc
-                          rcases hu with rfl | hreach
-                          · exact hnv.2 imp.path hcyc (List.mem_cons_self)
-                          · cases hreach with
-                            | single hedge =>
-                                obtain ⟨u', m', hfu', hmu', imp', himp', rfl⟩ := hedge
-                                rw [hfind] at hfu'; injection hfu' with hu'; subst hu'
-                                rw [hmods] at hmu'; injection hmu' with hm'; subst hm'
-                                exact expandImportListF_subtree_acyclic fuel g (imp.path :: visiting) _ _ childItems hch imp' himp' imp'.path (Or.inl rfl) hcyc
-                            | step hedge hrest =>
-                                obtain ⟨u', m', hfu', hmu', imp', himp', rfl⟩ := hedge
-                                rw [hfind] at hfu'; injection hfu' with hu'; subst hu'
-                                rw [hmods] at hmu'; injection hmu' with hm'; subst hm'
-                                exact expandImportListF_subtree_acyclic fuel g (imp.path :: visiting) _ _ childItems hch imp' himp' u (Or.inr hrest) hcyc
+                      split at h
+                      · simp at h
+                      · rename_i parentEnv hbind
+                        cases hch : expandImportListF fuel g (imp.path :: visiting)
+                            (if pfx == "" then imp.alias else pfx ++ "__" ++ imp.alias)
+                            ((unit.imports ++ modDecl.items.filterMap (fun it => match it with | .importDecl d => some d | _ => none)).map
+                              (substImportDecl parentEnv)) with
+                        | error e => rw [hch] at h; simp at h
+                        | ok childItems =>
+                            intro u hu hcyc
+                            rcases hu with rfl | hreach
+                            · exact hnv.2 imp.path hcyc (List.mem_cons_self)
+                            · cases hreach with
+                              | single hedge =>
+                                  obtain ⟨u', m', hfu', hmu', imp', himp', rfl⟩ := hedge
+                                  rw [hfind] at hfu'; injection hfu' with hu'; subst hu'
+                                  rw [hmods] at hmu'; injection hmu' with hm'; subst hm'
+                                  have hmemSub : substImportDecl parentEnv imp' ∈
+                                      (unit.imports ++ modDecl.items.filterMap (fun it => match it with | .importDecl d => some d | _ => none)).map
+                                        (substImportDecl parentEnv) := List.mem_map_of_mem himp'
+                                  have hsub := expandImportListF_subtree_acyclic fuel g (imp.path :: visiting) _ _ childItems hch (substImportDecl parentEnv imp') hmemSub imp'.path
+                                  rw [substImportDecl_path] at hsub
+                                  exact hsub (Or.inl rfl) hcyc
+                              | step hedge hrest =>
+                                  obtain ⟨u', m', hfu', hmu', imp', himp', rfl⟩ := hedge
+                                  rw [hfind] at hfu'; injection hfu' with hu'; subst hu'
+                                  rw [hmods] at hmu'; injection hmu' with hm'; subst hm'
+                                  have hmemSub : substImportDecl parentEnv imp' ∈
+                                      (unit.imports ++ modDecl.items.filterMap (fun it => match it with | .importDecl d => some d | _ => none)).map
+                                        (substImportDecl parentEnv) := List.mem_map_of_mem himp'
+                                  have hsub := expandImportListF_subtree_acyclic fuel g (imp.path :: visiting) _ _ childItems hch (substImportDecl parentEnv imp') hmemSub u
+                                  rw [substImportDecl_path] at hsub
+                                  exact hsub (Or.inr hrest) hcyc
 
 private theorem expandImportListF_subtree_acyclic :
     ∀ (fuel : Nat) (g : ModuleGraph) (visiting : List String) (pfx : String)
@@ -773,5 +842,25 @@ theorem monomorphizeWorld_no_imports_preserves (g : ModuleGraph) (u : SourceUnit
   have hflt := hfltAux w.items hnoWorld
   unfold monomorphizeWorld
   simp only [hfind, hw, hnoTop, hfm, hflt, List.nil_append, expandImportListF, Bind.bind, Except.bind]
+
+/-- **Termination & Determinism Theorem (`monomorphizeWorld_terminates_and_deterministic`):**
+    Because `monomorphizeWorld` is a structurally terminating total function over fuel `g.units.length + 1`,
+    every `ModuleGraph` yields a unique deterministic result (either `.ok prog` with zero remaining imports
+    and an acyclic import DAG, or `.error diag`). -/
+theorem monomorphizeWorld_terminates_and_deterministic (g : ModuleGraph) :
+    ∃ r : CheckM DeclProg,
+      monomorphizeWorld g = r ∧
+      (∀ r', monomorphizeWorld g = r' → r' = r) ∧
+      (∀ prog, r = .ok prog →
+        (∀ it ∈ prog.items, isImportItem it = false) ∧
+        (∃ entryUnit w, g.findUnit g.entryPath = some entryUnit ∧ entryUnit.world = some w ∧
+          ∀ imp ∈ entryUnit.imports ++ w.items.filterMap (fun it => match it with | .importDecl d => some d | _ => none),
+            imp.path ≠ g.entryPath ∧
+            (∀ v, ModImportPath g imp.path v → v ≠ g.entryPath) ∧
+            (∀ u, (u = imp.path ∨ ModImportPath g imp.path u) → ¬ ModImportPath g u u))) := by
+  refine ⟨monomorphizeWorld g, rfl, ?_, ?_⟩
+  · intro r' h'; exact h'.symm
+  · intro prog hok
+    exact ⟨monomorphizeWorld_no_remaining_imports g prog hok, monomorphizeWorld_acyclic g prog hok⟩
 
 end WrelaLang

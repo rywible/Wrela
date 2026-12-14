@@ -967,7 +967,7 @@ def parseStateAnnotations (ts : List (Spanned DeclToken)) :
         else if validUserIdent tag then go (some tag) bk fuel rest
         else (clk, bk, cur)
     | _, _ => (clk, bk, cur)
-  go none .world 4 ts
+  go none .implicit 4 ts
 
 /-- Parse optional `<ModuleArg, ...>` instantiation arguments on `import`. -/
 def parseModuleArgsF : Nat → Span → List (Spanned DeclToken) → BitVec 64 → CheckM (POut (List ModuleArg))

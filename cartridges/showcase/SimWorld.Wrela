@@ -111,7 +111,7 @@ world SimWorld {
   }
 
   law colony_truth @slow {
-    sheaf_h1(body[*].belief, Edge) == 0;
+    hold(sheaf_h1(body[*].belief, Edge)) == 0;
   }
 
   probe total_pos {

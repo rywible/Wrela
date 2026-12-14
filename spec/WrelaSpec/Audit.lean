@@ -508,6 +508,7 @@ import WrelaLang
 #print axioms WrelaLang.grid3d_decode_lt
 #print axioms WrelaLang.grid3d_decode_encode
 #print axioms WrelaLang.grid3d_encode_decode
+#print axioms WrelaLang.neighborList_no_self_loop
 #print axioms WrelaLang.neighborList_in_bounds
 #print axioms WrelaLang.edgeList_in_bounds
 #print axioms WrelaLang.edgeList_chebyshev_bound
@@ -518,4 +519,5 @@ import WrelaLang
 #print axioms WrelaLang.monomorphizeWorld_acyclic
 #print axioms WrelaLang.monomorphizeWorld_self_cycle_err
 #print axioms WrelaLang.monomorphizeWorld_no_imports_preserves
+#print axioms WrelaLang.monomorphizeWorld_terminates_and_deterministic
 #print axioms WrelaLang.elabDeclProg_sound

@@ -7,19 +7,21 @@
   - `E3001`: Type mismatch (operands, calls, `vec3`, `if`/`match`, `step` return, `law`/`test` bool).
   - `E3002`: Unknown identifier (var, step, shape, builtin, domain, pool, clock, field, entity, channel, htable, type).
   - `E3003`: Duplicate declaration or unknown entity/record field.
-  - `E3004`: Index domain mismatch, non-pow2 `morton3d`, zero-size domain/pool/channel/htable, or invalid `idx<Dom>`.
-  - `E3005`: Blanket isolation violation (`blanket(a)` accessing raw `@world`, `@actuator` reads, `@sensorium` writes, or cross-agent `b ≠ a`).
-  - `E3006`: Lustre clock mismatch without `hold`, or `prev` on non-state-backed expression.
+  - `E3004`: Index domain mismatch, non-pow2 `morton2d`/`morton3d`, zero-size domain/pool/channel/htable, or invalid `idx<Dom>`.
+  - `E3005`: Blanket isolation violation (`blanket(a)` accessing raw `@world`, `@actuator` reads, `@sensorium` writes,
+             shadowing `a`, cross-agent `b ≠ a`, state/mutation inside pure `step`, or mutation in `law`/`probe`/`test`).
+  - `E3006`: Lustre clock mismatch without `hold`, write from mismatched clock, or `prev` on non-state-backed expression.
   - `E3007`: Non-exhaustive `match` or invalid variant/payload pattern.
-  - `E3008`: Non-bijective `shear` (target appears in RHS) or incompatible `+=`/`^=` type.
-  - `E3009`: Non-conserving `flux` (outside matching `for (u, v) : Edge` or domain/type mismatch).
+  - `E3008`: Non-bijective `shear` (direct or transitive `let`-aliased target appears in RHS) or incompatible `+=`/`^=` type.
+  - `E3009`: Non-conserving `flux` (outside matching `for (u, v) : Edge`, duplicate/shadowed endpoints, or domain/type mismatch).
   - `E3010`: Non-associative/non-commutative SOAC operator (`sub` rejected in `reduce`/`scan`/`scatter`).
-  - `E3011`: Locality radius exceeded (`forEdge` radius `> dynamics.locality`) or invalid capacity/bound.
+  - `E3011`: Locality radius exceeded, recursive `step` call cycle, invalid `shape` `rep(0,...)`, invalid `delay(0)`, or zero capacity/seeds/ticks.
 
   Proves `elabDeclProg_sound`: every accepted `TypedDeclProg` satisfies `TypedProgSound`
-  (topologies well-formed, every expression well-typed, every `match` exhaustive, every
-  `shear` bijective, every `flux` conserving, every `blanket(a)` isolated, clocks
-  consistent, SOACs associative, and locality bounded).
+  (topologies well-formed, shapes well-formed, `step` call graph acyclic & pure, every
+  expression well-typed and clock-consistent, every `match` exhaustive, every `shear`
+  bijective even across `let`-aliases, every `flux` conserving with live edge binders,
+  every `blanket(a)` isolated without shadowing, SOACs associative, and locality bounded).
 
   Strict 3-axiom TCB hygiene: zero `sorry`, `admit`, `axiom`, `native_decide`, `Float`,
   `unsafe`, `partial`, `opaque`, `extern`.
@@ -32,7 +34,7 @@ namespace WrelaLang
 
 open WrelaCore
 
-/-! ## 1. Clocks, Blanket Scopes & Typed AST -/
+/-! ## 1. Clocks, Blanket Scopes, State Dependencies & Typed AST -/
 
 inductive ClockId where
   | always
@@ -56,16 +58,28 @@ inductive BlanketScope where
   | agent (agentVar : String)
   deriving Repr, DecidableEq, BEq, Inhabited
 
-/-- Resolve effective blanket role: explicit `@sensorium`/`@mind`/`@actuator` takes precedence;
-    otherwise naming convention (`sensorium*`, `mind*`, `actuator*`) is recognized. -/
+/-- Resolve effective blanket role: any explicit tag (`@world`, `@sensorium`, `@mind`, `@actuator`)
+    is respected verbatim; only `.implicit` (no tag written) falls back to the naming convention. -/
 def effectiveBlanket (name : String) (explicit : BlanketKind) : BlanketKind :=
   match explicit with
-  | .world =>
+  | .implicit =>
       if name.startsWith "sensorium" then .sensorium
       else if name.startsWith "mind" then .mind
       else if name.startsWith "actuator" then .actuator
       else .world
   | bk => bk
+
+/-- State dependency atom tracked transitively through `let` bindings for shear bijectivity (`E3008`). -/
+inductive StateDep where
+  | varDep (name : String)
+  | fieldDep (name : String)
+  | entityDep (ent : String) (fld : String)
+  deriving Repr, DecidableEq, BEq
+
+def shearTargetDep : ShearTarget → StateDep
+  | .varT v => .varDep v
+  | .fieldT f _ | .field2T f _ _ => .fieldDep f
+  | .entityT e _ fld | .entity2T e _ _ fld => .entityDep e fld
 
 /-- Fully typed `.Wrela 2.0` expression carrying its inferred/checked type, clock, blanket scope, and span. -/
 inductive TypedExpr where
@@ -257,6 +271,11 @@ def ElabEnv.findPool (env : ElabEnv) (nm : String) : Option Nat :=
 def ElabEnv.hasDom (env : ElabEnv) (nm : String) : Bool :=
   (env.findTopo nm).isSome || (env.findPool nm).isSome
 
+def ElabEnv.domCard? (env : ElabEnv) (nm : String) : Option Nat :=
+  match env.findTopo nm with
+  | some t => some t.space.card
+  | none => env.findPool nm
+
 def ElabEnv.findProdDom (env : ElabEnv) (nm : String) : Option (String × String) :=
   (env.prodDoms.find? (fun p => p.1 == nm)).map Prod.snd
 
@@ -352,13 +371,14 @@ structure TypedDeclProg where
   span : Span
   deriving Repr, BEq
 
-/-! ## 3. Local Context & Static Helpers -/
+/-! ## 3. Local Context, Transitive Alias Tracking, & Static Helpers -/
 
 structure LocalVar where
   name : String
   ty : DeclTy
   clk : ClockId
   stateBacked : Bool
+  deps : List StateDep := []
   deriving Repr, BEq
 
 structure LocalCtx where
@@ -367,15 +387,52 @@ structure LocalCtx where
   curClk : ClockId := .always
   curScope : BlanketScope := .world
   curLocality : Nat := 0
+  blanketBound : Bool := false
+  pureOnly : Bool := false
+  allowMutate : Bool := false
   allowLaws : Bool := false
   deriving Repr, BEq
 
 def LocalCtx.findLocal (ctx : LocalCtx) (nm : String) : Option LocalVar :=
   ctx.locals.find? (fun v => v.name == nm)
 
+/-- Push a local variable, invalidating any `edgeBindings` shadowed by `nm` (prevents `flux` bypass). -/
 def LocalCtx.pushLocal (ctx : LocalCtx) (nm : String) (ty : DeclTy)
-    (clk : ClockId := .always) (stateBacked : Bool := false) : LocalCtx :=
-  { ctx with locals := { name := nm, ty := ty, clk := clk, stateBacked := stateBacked } :: ctx.locals }
+    (clk : ClockId := .always) (stateBacked : Bool := false)
+    (deps : List StateDep := []) : LocalCtx :=
+  { ctx with
+    locals := { name := nm, ty := ty, clk := clk, stateBacked := stateBacked, deps := deps } :: ctx.locals,
+    edgeBindings := ctx.edgeBindings.filter (fun (eu, ev, _) => eu != nm && ev != nm) }
+
+/-- Push a local variable for `forEach`, also marking `blanketBound := true` when binding the blanket agent `a`. -/
+def LocalCtx.pushLocalForEach (ctx : LocalCtx) (nm : String) (ty : DeclTy) : LocalCtx :=
+  let bb := match ctx.curScope with
+    | .agent a => ctx.blanketBound || (nm == a)
+    | .world => ctx.blanketBound
+  { (ctx.pushLocal nm ty .always false []) with blanketBound := bb }
+
+/-- Push a `for (u, v) : Edge` pair, replacing any shadowed edges before recording `(u, v, baseDom)`. -/
+def LocalCtx.pushEdgePair (ctx : LocalCtx) (u v baseDom : String) : LocalCtx :=
+  let c1 := (ctx.pushLocal u (.idx baseDom) .always false []).pushLocal v (.idx baseDom) .always false []
+  { c1 with edgeBindings := (u, v, baseDom) :: c1.edgeBindings }
+
+/-- Bind a variable while enforcing blanket anti-shadowing (`E3005`): inside `blanket(a)`,
+    `a` may be bound at most once by an enclosing `for a : Dom` and NEVER shadowed by any
+    other binder (`let`, inner `for`, `forEdge`, `match`, `fold`, `repeat`, `map`, `pop`). -/
+def bindLocalChecked (ctx : LocalCtx) (sp : Span) (nm : String) (ty : DeclTy)
+    (clk : ClockId := .always) (stateBacked : Bool := false)
+    (deps : List StateDep := []) (isForEach : Bool := false) : CheckM LocalCtx :=
+  match ctx.curScope with
+  | .world => .ok (ctx.pushLocal nm ty clk stateBacked deps)
+  | .agent a =>
+      if nm == a then
+        if isForEach && !ctx.blanketBound then
+          .ok (ctx.pushLocalForEach nm ty)
+        else
+          CheckM.fail "E3005" sp
+            s!"blanket isolation violation: cannot shadow blanket agent variable `{a}` inside `blanket({a})`"
+      else
+        .ok (ctx.pushLocal nm ty clk stateBacked deps)
 
 def LocalCtx.hasEdgePair (ctx : LocalCtx) (u v baseDom : String) : Bool :=
   ctx.edgeBindings.any fun (eu, ev, ed) =>
@@ -391,62 +448,83 @@ def isStateBackedExpr (ctx : LocalCtx) : DeclExpr → Bool
       | none => false
   | _ => false
 
-/-- Check whether a `ShearTarget` name appears free in a `TypedExpr` (for shear bijectivity `E3008`). -/
-def shearTargetName : ShearTarget → String
-  | .varT v => v
-  | .fieldT f _ => f
-  | .field2T f _ _ => f
-  | .entityT e _ _ => e
-  | .entity2T e _ _ _ => e
+/-- Same predicate over `TypedExpr` (agrees with `isStateBackedExpr` for `nextCtxAfterStmt`). -/
+def isStateBackedTypedExpr (ctx : LocalCtx) : TypedExpr → Bool
+  | .indexGet _ _ _ _ _ _ _ | .indexGet2 _ _ _ _ _ _ _ _ _
+  | .entityField _ _ _ _ _ _ _ _ | .entityField2 _ _ _ _ _ _ _ _ _ _ => true
+  | .fieldGet _ _ _ _ base _ => isStateBackedTypedExpr ctx base
+  | .var _ _ _ _ x =>
+      match ctx.findLocal x with
+      | some lv => lv.stateBacked
+      | none => false
+  | _ => false
 
+/- Transitive state-dependency collector over `TypedExpr`: expands local aliases via `ctx.findLocal`
+    so `let alias = x[c]; shear x[c] += alias;` is caught as non-bijective (`E3008`). -/
 mutual
-def typedExprMentionsName (nm : String) : TypedExpr → Bool
-  | .lit _ _ _ _ _ | .boolLit _ _ _ _ | .strLit _ _ _ _ => false
-  | .var _ _ _ _ x => x == nm
+def exprStateDeps (ctx : LocalCtx) : TypedExpr → List StateDep
+  | .lit _ _ _ _ _ | .boolLit _ _ _ _ | .strLit _ _ _ _ => []
+  | .var _ _ _ _ x =>
+      match ctx.findLocal x with
+      | some lv => .varDep x :: lv.deps
+      | none => [.varDep x]
   | .vec3Lit _ _ _ _ x y z =>
-      typedExprMentionsName nm x || typedExprMentionsName nm y || typedExprMentionsName nm z
-  | .binop _ _ _ _ _ a b => typedExprMentionsName nm a || typedExprMentionsName nm b
-  | .unop _ _ _ _ _ a => typedExprMentionsName nm a
-  | .call _ _ _ _ _ args => typedExprListMentionsName nm args
-  | .indexGet _ _ _ _ base _ i => base == nm || typedExprMentionsName nm i
+      exprStateDeps ctx x ++ exprStateDeps ctx y ++ exprStateDeps ctx z
+  | .binop _ _ _ _ _ a b => exprStateDeps ctx a ++ exprStateDeps ctx b
+  | .unop _ _ _ _ _ a => exprStateDeps ctx a
+  | .call _ _ _ _ _ args => exprListStateDeps ctx args
+  | .indexGet _ _ _ _ base _ i => .fieldDep base :: exprStateDeps ctx i
   | .indexGet2 _ _ _ _ base _ _ i1 i2 =>
-      base == nm || typedExprMentionsName nm i1 || typedExprMentionsName nm i2
-  | .entityField _ _ _ _ ent _ i _ => ent == nm || typedExprMentionsName nm i
-  | .entityField2 _ _ _ _ ent _ _ i1 i2 _ =>
-      ent == nm || typedExprMentionsName nm i1 || typedExprMentionsName nm i2
-  | .fieldGet _ _ _ _ base _ => typedExprMentionsName nm base
-  | .sliceAll _ _ _ _ ent _ _ => ent == nm
+      .fieldDep base :: (exprStateDeps ctx i1 ++ exprStateDeps ctx i2)
+  | .entityField _ _ _ _ ent _ i fld => .entityDep ent fld :: exprStateDeps ctx i
+  | .entityField2 _ _ _ _ ent _ _ i1 i2 fld =>
+      .entityDep ent fld :: (exprStateDeps ctx i1 ++ exprStateDeps ctx i2)
+  | .fieldGet _ _ _ _ base _ => exprStateDeps ctx base
+  | .sliceAll _ _ _ _ ent _ fld => [.entityDep ent fld]
   | .letE _ _ _ _ x v b =>
-      typedExprMentionsName nm v || (if x == nm then false else typedExprMentionsName nm b)
+      let vDeps := exprStateDeps ctx v
+      let ctx' := ctx.pushLocal x v.ty v.clk false vDeps
+      vDeps ++ (exprStateDeps ctx' b).filter (fun d => d != .varDep x)
   | .ifE _ _ _ _ c t e =>
-      typedExprMentionsName nm c || typedExprMentionsName nm t || typedExprMentionsName nm e
+      exprStateDeps ctx c ++ exprStateDeps ctx t ++ exprStateDeps ctx e
   | .matchE _ _ _ _ s arms =>
-      typedExprMentionsName nm s || typedArmListMentionsName nm arms
+      let sDeps := exprStateDeps ctx s
+      sDeps ++ armListStateDeps ctx sDeps arms
   | .repeatE _ _ _ _ _ acc i b =>
-      typedExprMentionsName nm i || (if acc == nm then false else typedExprMentionsName nm b)
-  | .foldE _ _ _ _ v _ acc i b =>
-      typedExprMentionsName nm i || (if v == nm || acc == nm then false else typedExprMentionsName nm b)
-  | .forExpr _ _ _ _ v _ b => if v == nm then false else typedExprMentionsName nm b
-  | .soacMap _ _ _ _ v _ b => if v == nm then false else typedExprMentionsName nm b
-  | .soacReduce _ _ _ _ _ i s => typedExprMentionsName nm i || typedExprMentionsName nm s
-  | .soacScan _ _ _ _ _ i s => typedExprMentionsName nm i || typedExprMentionsName nm s
+      let iDeps := exprStateDeps ctx i
+      let ctx' := ctx.pushLocal acc i.ty i.clk false iDeps
+      iDeps ++ (exprStateDeps ctx' b).filter (fun d => d != .varDep acc)
+  | .foldE _ _ _ _ v dom acc i b =>
+      let iDeps := exprStateDeps ctx i
+      let ctx' := (ctx.pushLocal v (.idx dom) .always false []).pushLocal acc i.ty i.clk false iDeps
+      iDeps ++ (exprStateDeps ctx' b).filter (fun d => d != .varDep v && d != .varDep acc)
+  | .forExpr _ _ _ _ v dom b =>
+      let ctx' := ctx.pushLocal v (.idx dom) .always false []
+      (exprStateDeps ctx' b).filter (fun d => d != .varDep v)
+  | .soacMap _ _ _ _ v dom b =>
+      let ctx' := ctx.pushLocal v (.idx dom) .always false []
+      (exprStateDeps ctx' b).filter (fun d => d != .varDep v)
+  | .soacReduce _ _ _ _ _ i s => exprStateDeps ctx i ++ exprStateDeps ctx s
+  | .soacScan _ _ _ _ _ i s => exprStateDeps ctx i ++ exprStateDeps ctx s
   | .soacScatter _ _ _ _ _ dst i s =>
-      dst == nm || typedExprMentionsName nm i || typedExprMentionsName nm s
+      .fieldDep dst :: (exprStateDeps ctx i ++ exprStateDeps ctx s)
 
-def typedExprListMentionsName (nm : String) : List TypedExpr → Bool
-  | [] => false
-  | e :: es => typedExprMentionsName nm e || typedExprListMentionsName nm es
+def exprListStateDeps (ctx : LocalCtx) : List TypedExpr → List StateDep
+  | [] => []
+  | e :: es => exprStateDeps ctx e ++ exprListStateDeps ctx es
 
-def typedArmListMentionsName (nm : String) : List (DeclPat × TypedExpr) → Bool
-  | [] => false
+def armListStateDeps (ctx : LocalCtx) (scrutDeps : List StateDep) : List (DeclPat × TypedExpr) → List StateDep
+  | [] => []
   | (p, e) :: rest =>
-      let shadowed := match p with | .variant _ (some x) => x == nm | _ => false
-      (if shadowed then false else typedExprMentionsName nm e) || typedArmListMentionsName nm rest
+      let armDeps := match p with
+        | .variant _ (some x) =>
+            let ctx' := ctx.pushLocal x .i32 .always false scrutDeps
+            (exprStateDeps ctx' e).filter (fun d => d != .varDep x)
+        | _ => exprStateDeps ctx e
+      armDeps ++ armListStateDeps ctx scrutDeps rest
 end
 
-/- More precise shear self-dependence check for entity fields:
-    `shear body[a].pos += body[a].vel` is bijective because `.pos` and `.vel` are disjoint
-    SoA columns! Only accessing the SAME `(ent, fld)` (or same field/var name) violates bijectivity. -/
+/- Direct syntactic target mention check (kept alongside transitive `exprStateDeps` for belt-and-suspenders clarity). -/
 mutual
 def typedExprMentionsTarget (tgt : ShearTarget) : TypedExpr → Bool
   | .lit _ _ _ _ _ | .boolLit _ _ _ _ | .strLit _ _ _ _ => false
@@ -527,7 +605,7 @@ def blanketReadOk (scope : BlanketScope) (bk : BlanketKind) (agentIdx : TypedExp
           match agentIdx with
           | .var _ _ _ _ v => v == a
           | _ => false
-      | .world | .actuator => false
+      | .implicit | .world | .actuator => false
 
 /-- Check blanket write isolation (`E3005`): inside `BlanketScope.agent a`, only `@mind`
     and `@actuator` state indexed by `a` may be written. -/
@@ -537,7 +615,37 @@ def blanketWriteOk (scope : BlanketScope) (bk : BlanketKind) (agentIdxVar : Stri
   | .agent a =>
       match bk with
       | .mind | .actuator => agentIdxVar == a
-      | .world | .sensorium => false
+      | .implicit | .world | .sensorium => false
+
+/-- Expression-indexed blanket write isolation (used for `soacScatter`). -/
+def blanketWriteOkExpr (scope : BlanketScope) (bk : BlanketKind) (agentIdx : TypedExpr) : Bool :=
+  match scope with
+  | .world => true
+  | .agent a =>
+      match bk with
+      | .mind | .actuator =>
+          match agentIdx with
+          | .var _ _ _ _ v => v == a
+          | _ => false
+      | .implicit | .world | .sensorium => false
+
+/-- HTable blanket read isolation (`@sensorium` / `@mind` allowed in `blanket(a)`). -/
+def blanketHTableReadOk (scope : BlanketScope) (bk : BlanketKind) : Bool :=
+  match scope with
+  | .world => true
+  | .agent _ =>
+      match bk with
+      | .sensorium | .mind => true
+      | .implicit | .world | .actuator => false
+
+/-- HTable blanket write isolation (`@mind` / `@actuator` allowed in `blanket(a)`). -/
+def blanketHTableWriteOk (scope : BlanketScope) (bk : BlanketKind) : Bool :=
+  match scope with
+  | .world => true
+  | .agent _ =>
+      match bk with
+      | .mind | .actuator => true
+      | .implicit | .world | .sensorium => false
 
 /-- Check whether `match` patterns are exhaustive for scrutinee type `scrutTy`. -/
 def patsExhaustive (env : ElabEnv) (scrutTy : DeclTy) (pats : List DeclPat) : Bool :=
@@ -552,6 +660,17 @@ def patsExhaustive (env : ElabEnv) (scrutTy : DeclTy) (pats : List DeclPat) : Bo
           vs.all fun (vnm, _) =>
             pats.any fun p => match p with | .variant pn _ => pn == vnm | _ => false
       | _ => false
+  | _ => false
+
+/-- True iff `op` is a shift operator (`<<` or `>>`), whose RHS shift count may be any numeric scalar. -/
+def DeclBinOp.isShift : DeclBinOp → Bool
+  | .shl | .shr => true
+  | _ => false
+
+/-- True iff `op` preserves its operand type as its result type (`T op T -> T`), enabling bidirectional checking. -/
+def DeclBinOp.preservesTy : DeclBinOp → Bool
+  | .add | .sub | .addSat | .subSat | .mulSat | .mul | .div | .mod
+  | .bitOr | .bitXor | .bitAnd => true
   | _ => false
 
 /-- Check whether `op` is a valid binary operator on operands of type `ty`, returning result type. -/
@@ -576,13 +695,21 @@ def binopResultTy (op : DeclBinOp) (ty : DeclTy) : Option DeclTy :=
       | _ => none
   | .mul | .div | .mod =>
       if ty.isNumeric then some ty else none
-  | .bitOr | .bitXor | .bitAnd | .shl | .shr =>
+  | .bitOr | .bitXor | .bitAnd =>
       if ty.isBitwiseInt || ty == .hv4k || ty == .leech24 then some ty
       else match ty with
       | .fiber8 inner => if inner.isBitwiseInt then some (.fiber8 inner) else none
       | _ => none
-  | .diff | .at =>
-      if ty.isNumeric then some ty else none
+  | .shl | .shr =>
+      if ty.isBitwiseInt then some ty
+      else match ty with
+      | .fiber8 inner => if inner.isBitwiseInt then some (.fiber8 inner) else none
+      | _ => none
+  | .diff | .at => none
+
+def negValidForTy : DeclTy → Bool
+  | .vec3 inner => inner.isNumeric
+  | t => t.isNumeric
 
 /-- Check whether a `ShearOp` is legal for target type `ty`. -/
 def shearOpValidForTy (op : ShearOp) (ty : DeclTy) : Bool :=
@@ -614,7 +741,231 @@ def soacOpValidForTy (op : SoacOp) (ty : DeclTy) : Bool :=
       | _ => false
   | .min | .max => ty.isNumeric
 
-/-! ## 4. Pass 1: Build Static `ElabEnv` & Validate Declarations -/
+/-! ## 4. Writer-Clock Inference, Shape Validation, & Step Call-Graph Acyclicity -/
+
+private def addUniqueStr (xs : List String) (s : String) : List String :=
+  if xs.contains s then xs else s :: xs
+
+private def recordWriterClk (m : List (String × List String)) (tgt clk : String) :
+    List (String × List String) :=
+  match m with
+  | [] => [(tgt, [clk])]
+  | (k, cs) :: rest =>
+      if k == tgt then (k, addUniqueStr cs clk) :: rest
+      else (k, cs) :: recordWriterClk rest tgt clk
+
+private def lookupWriterClks (m : List (String × List String)) (tgt : String) : List String :=
+  match m.find? (fun p => p.1 == tgt) with
+  | some (_, cs) => cs
+  | none => []
+
+mutual
+private def collectExprScatterTargets : DeclExpr → List String
+  | .lit _ _ | .boolLit _ _ | .strLit _ _ | .var _ _ | .sliceAll _ _ _ => []
+  | .vec3Lit _ x y z =>
+      collectExprScatterTargets x ++ collectExprScatterTargets y ++ collectExprScatterTargets z
+  | .binop _ _ a b => collectExprScatterTargets a ++ collectExprScatterTargets b
+  | .unop _ _ a => collectExprScatterTargets a
+  | .call _ _ args => collectExprListScatterTargets args
+  | .indexGet _ _ i => collectExprScatterTargets i
+  | .indexGet2 _ _ i1 i2 => collectExprScatterTargets i1 ++ collectExprScatterTargets i2
+  | .entityField _ _ i _ => collectExprScatterTargets i
+  | .entityField2 _ _ i1 i2 _ => collectExprScatterTargets i1 ++ collectExprScatterTargets i2
+  | .fieldGet _ b _ => collectExprScatterTargets b
+  | .letE _ _ v b => collectExprScatterTargets v ++ collectExprScatterTargets b
+  | .ifE _ c t e => collectExprScatterTargets c ++ collectExprScatterTargets t ++ collectExprScatterTargets e
+  | .matchE _ s arms => collectExprScatterTargets s ++ collectArmListScatterTargets arms
+  | .repeatE _ _ _ i b => collectExprScatterTargets i ++ collectExprScatterTargets b
+  | .foldE _ _ _ _ i b => collectExprScatterTargets i ++ collectExprScatterTargets b
+  | .forExpr _ _ _ b => collectExprScatterTargets b
+  | .soacMap _ _ _ b => collectExprScatterTargets b
+  | .soacReduce _ _ i s => collectExprScatterTargets i ++ collectExprScatterTargets s
+  | .soacScan _ _ i s => collectExprScatterTargets i ++ collectExprScatterTargets s
+  | .soacScatter _ _ dst i s => dst :: (collectExprScatterTargets i ++ collectExprScatterTargets s)
+
+private def collectExprListScatterTargets : List DeclExpr → List String
+  | [] => []
+  | e :: es => collectExprScatterTargets e ++ collectExprListScatterTargets es
+
+private def collectArmListScatterTargets : List (DeclPat × DeclExpr) → List String
+  | [] => []
+  | (_, e) :: rest => collectExprScatterTargets e ++ collectArmListScatterTargets rest
+end
+
+mutual
+private def collectStmtWriteTargets : DynStmt → List String
+  | .letS _ _ e => collectExprScatterTargets e
+  | .shear _ tgt _ rhs =>
+      let t := match tgt with
+        | .varT _ => []
+        | .fieldT f _ | .field2T f _ _ => [f]
+        | .entityT e _ _ | .entity2T e _ _ _ => [e]
+      t ++ collectExprScatterTargets rhs
+  | .flux _ f _ _ q => f :: collectExprScatterTargets q
+  | .forEach _ _ _ body => collectStmtListWriteTargets body
+  | .forEdge _ _ _ _ body => collectStmtListWriteTargets body
+  | .spawn _ _ init => collectExprScatterTargets init
+  | .retire _ _ _ => []
+  | .pushChan _ _ v => collectExprScatterTargets v
+  | .popChan _ _ _ => []
+
+private def collectStmtListWriteTargets : List DynStmt → List String
+  | [] => []
+  | s :: ss => collectStmtWriteTargets s ++ collectStmtListWriteTargets ss
+end
+
+/-- Collect, for every field/entity written in any `dynamics`, the distinct dynamics clocks writing it.
+    Allows unannotated (`clk = none`) state declarations to infer their single writer's Lustre clock,
+    while still rejecting cross-clock writes and explicit `@clk` mismatches (`E3006`). -/
+def collectWriterClocks (items : List WorldItem) : List (String × List String) :=
+  items.foldl (fun acc it =>
+    match it with
+    | .dynamicsDecl d =>
+        (collectStmtListWriteTargets d.body).foldl (fun m tgt => recordWriterClk m tgt d.clk) acc
+    | _ => acc) []
+
+/-- Validate a `ShapeExpr` body: every variable must be bound by an earlier `let`,
+    and every `rep(rx, ry, rz)` must have strictly positive repetition periods (`E3011`). -/
+def checkShapeExpr (bound : List String) : ShapeExpr → CheckM Unit
+  | .boxS _ _ _ _ | .sphereS _ _ => .ok ()
+  | .varS sp nm =>
+      if bound.contains nm then .ok ()
+      else CheckM.fail "E3002" sp s!"unbound shape variable `{nm}`"
+  | .unionS _ a b | .interS _ a b | .diffS _ a b => do
+      checkShapeExpr bound a
+      checkShapeExpr bound b
+  | .moveS _ a _ _ _ | .rotorS _ a _ _ _ _ => checkShapeExpr bound a
+  | .repS sp a rx ry rz =>
+      if rx == 0 || ry == 0 || rz == 0 then
+        CheckM.fail "E3011" sp s!"`rep({rx}, {ry}, {rz})` requires strictly positive repetition periods"
+      else checkShapeExpr bound a
+
+def checkShapeLets (paramName : String) (sp : Span) (bound : List String) :
+    List (String × ShapeExpr) → CheckM (List String)
+  | [] => .ok bound
+  | (nm, s) :: rest =>
+      if nm == paramName || bound.contains nm then
+        CheckM.fail "E3003" sp s!"duplicate or shadowing shape let binding `{nm}`"
+      else do
+        checkShapeExpr bound s
+        checkShapeLets paramName sp (nm :: bound) rest
+
+/-- Semantic well-formedness predicate for a `ShapeExpr`. -/
+def ShapeExprWF (bound : List String) : ShapeExpr → Prop
+  | .boxS _ _ _ _ | .sphereS _ _ => True
+  | .varS _ nm => bound.contains nm = true
+  | .unionS _ a b | .interS _ a b | .diffS _ a b => ShapeExprWF bound a ∧ ShapeExprWF bound b
+  | .moveS _ a _ _ _ | .rotorS _ a _ _ _ _ => ShapeExprWF bound a
+  | .repS _ a rx ry rz => 0 < rx ∧ 0 < ry ∧ 0 < rz ∧ ShapeExprWF bound a
+
+def ShapeLetsWF (paramName : String) (bound : List String) : List (String × ShapeExpr) → Prop
+  | [] => True
+  | (nm, s) :: rest =>
+      nm ≠ paramName ∧ bound.contains nm = false ∧ ShapeExprWF bound s ∧
+      ShapeLetsWF paramName (nm :: bound) rest
+
+def ShapeDeclSound (d : ShapeDecl) : Prop :=
+  (∃ inner, d.paramTy = .vec3 inner ∧ inner.isNumeric = true) ∧
+  d.retTy.isNumeric = true ∧
+  d.evalArg = d.paramName ∧
+  ShapeLetsWF d.paramName [] d.lets ∧
+  ShapeExprWF (d.lets.foldl (fun b p => p.1 :: b) []) d.body
+
+def elabShapeDecl (d : ShapeDecl) : CheckM Unit := do
+  match d.paramTy with
+  | .vec3 inner =>
+      if !inner.isNumeric then
+        CheckM.fail "E3001" d.span s!"shape `{d.name}` parameter must be `vec3<numeric>`, got `{repr d.paramTy}`"
+      else if !d.retTy.isNumeric then
+        CheckM.fail "E3001" d.span s!"shape `{d.name}` return type must be numeric, got `{repr d.retTy}`"
+      else if d.evalArg != d.paramName then
+        CheckM.fail "E3002" d.span s!"shape `{d.name}` `eval(..., {d.evalArg})` must evaluate at parameter `{d.paramName}`"
+      else do
+        let bound ← checkShapeLets d.paramName d.span [] d.lets
+        checkShapeExpr bound d.body
+  | other =>
+      CheckM.fail "E3001" d.span s!"shape `{d.name}` parameter must be `vec3<numeric>`, got `{repr other}`"
+
+/- Collect direct callee names from a `DeclExpr` for `step` call-graph acyclicity (`E3011`). -/
+mutual
+def collectExprCalls : DeclExpr → List String
+  | .lit _ _ | .boolLit _ _ | .strLit _ _ | .var _ _ | .sliceAll _ _ _ => []
+  | .vec3Lit _ x y z => collectExprCalls x ++ collectExprCalls y ++ collectExprCalls z
+  | .binop _ _ a b => collectExprCalls a ++ collectExprCalls b
+  | .unop _ _ a => collectExprCalls a
+  | .call _ fn args => fn :: collectExprListCalls args
+  | .indexGet _ _ i => collectExprCalls i
+  | .indexGet2 _ _ i1 i2 => collectExprCalls i1 ++ collectExprCalls i2
+  | .entityField _ _ i _ => collectExprCalls i
+  | .entityField2 _ _ i1 i2 _ => collectExprCalls i1 ++ collectExprCalls i2
+  | .fieldGet _ b _ => collectExprCalls b
+  | .letE _ _ v b => collectExprCalls v ++ collectExprCalls b
+  | .ifE _ c t e => collectExprCalls c ++ collectExprCalls t ++ collectExprCalls e
+  | .matchE _ s arms => collectExprCalls s ++ collectArmListCalls arms
+  | .repeatE _ _ _ i b => collectExprCalls i ++ collectExprCalls b
+  | .foldE _ _ _ _ i b => collectExprCalls i ++ collectExprCalls b
+  | .forExpr _ _ _ b => collectExprCalls b
+  | .soacMap _ _ _ b => collectExprCalls b
+  | .soacReduce _ _ i s => collectExprCalls i ++ collectExprCalls s
+  | .soacScan _ _ i s => collectExprCalls i ++ collectExprCalls s
+  | .soacScatter _ _ _ i s => collectExprCalls i ++ collectExprCalls s
+
+def collectExprListCalls : List DeclExpr → List String
+  | [] => []
+  | e :: es => collectExprCalls e ++ collectExprListCalls es
+
+def collectArmListCalls : List (DeclPat × DeclExpr) → List String
+  | [] => []
+  | (_, e) :: rest => collectExprCalls e ++ collectArmListCalls rest
+end
+
+def stepGraphFromItems (items : List WorldItem) : List (String × Span × List String) :=
+  items.filterMap fun it =>
+    match it with
+    | .stepDecl d => some (d.name, d.span, collectExprCalls d.body)
+    | _ => none
+
+def stepDirectCalls (graph : List (String × Span × List String)) (u v : String) : Prop :=
+  ∃ sp callees, graph.find? (fun e => e.1 == u) = some (u, sp, callees) ∧ v ∈ callees
+
+inductive StepCallPath (graph : List (String × Span × List String)) : String → String → Prop where
+  | single {u v} : stepDirectCalls graph u v → StepCallPath graph u v
+  | step {u v w} : stepDirectCalls graph u v → StepCallPath graph v w → StepCallPath graph u w
+
+mutual
+def checkStepNodeAcyclicF : Nat → List (String × Span × List String) → List String → String → Span → CheckM Unit
+  | 0, _, _, nm, sp => CheckM.fail "E3011" sp s!"recursive or excessively deep `step` call chain involving `{nm}`"
+  | fuel + 1, graph, visiting, nm, sp =>
+      if visiting.contains nm then
+        CheckM.fail "E3011" sp s!"recursive `step` call cycle detected involving `{nm}`"
+      else
+        match graph.find? (fun e => e.1 == nm) with
+        | none => .ok ()
+        | some (_, _, callees) => checkStepCallListF fuel graph (nm :: visiting) sp callees
+
+def checkStepCallListF : Nat → List (String × Span × List String) → List String → Span → List String → CheckM Unit
+  | _, _, _, _, [] => .ok ()
+  | fuel, graph, visiting, sp, c :: rest => do
+      checkStepNodeAcyclicF fuel graph visiting c sp
+      checkStepCallListF fuel graph visiting sp rest
+end
+
+def checkAllStepsAcyclic (graph : List (String × Span × List String)) :
+    List (String × Span × List String) → CheckM Unit
+  | [] => .ok ()
+  | (nm, sp, _) :: rest => do
+      checkStepNodeAcyclicF (graph.length + 1) graph [] nm sp
+      checkAllStepsAcyclic graph rest
+
+def checkStepGraphAcyclic (items : List WorldItem) : CheckM Unit :=
+  let g := stepGraphFromItems items
+  checkAllStepsAcyclic g g
+
+def StepGraphAcyclic (items : List WorldItem) : Prop :=
+  let g := stepGraphFromItems items
+  ∀ nm sp cs, (nm, sp, cs) ∈ g → ¬ StepCallPath g nm nm
+
+/-! ## 5. Pass 1: Build Static `ElabEnv` & Validate Declarations -/
 
 def addDeclName (env : ElabEnv) (nm : String) (sp : Span) : CheckM ElabEnv :=
   if env.hasDecl nm then
@@ -750,7 +1101,6 @@ def collectDeclPass1Step (env : ElabEnv) (it : WorldItem) : CheckM ElabEnv :=
   | .testDecl d => addDeclName env d.name d.span
   | _ => .ok env
 
-/-- Pass 1a: collect types, domains, pools, clocks, shapes, steps, and cortices. -/
 def collectDeclsPass1Aux (acc : ElabEnv) : List WorldItem → CheckM ElabEnv
   | [] => .ok acc
   | it :: rest => do
@@ -760,13 +1110,33 @@ def collectDeclsPass1Aux (acc : ElabEnv) : List WorldItem → CheckM ElabEnv
 def collectDeclsPass1 (items : List WorldItem) : CheckM ElabEnv :=
   collectDeclsPass1Aux {} items
 
-/-- Resolve an optional state clock annotation against `env.clocks`. -/
-def resolveStateClk (env : ElabEnv) (clkOpt : Option String) (sp : Span) : CheckM ClockId :=
+/-- Resolve state clock: explicit `@clk` is checked against `env.clocks`;
+    unannotated state inherits its unique writer dynamics clock if there is exactly one,
+    else `env.defaultClk`. -/
+def resolveStateClk (env : ElabEnv) (writerClks : List (String × List String))
+    (stateName : String) (clkOpt : Option String) (sp : Span) : CheckM ClockId :=
   match clkOpt with
-  | none => .ok env.defaultClk
   | some c =>
       if (env.findClock c).isSome then .ok (.clk c)
       else CheckM.fail "E3002" sp s!"unknown clock `{c}`"
+  | none =>
+      match lookupWriterClks writerClks stateName with
+      | [c] =>
+          if (env.findClock c).isSome then .ok (.clk c) else .ok env.defaultClk
+      | _ => .ok env.defaultClk
+
+def checkFieldInitVal (env : ElabEnv) (ty : DeclTy) (initVal : Nat) (sp : Span) : CheckM Unit :=
+  match ty with
+  | .idx colDom =>
+      match env.domCard? colDom with
+      | some card =>
+          if initVal < card then .ok ()
+          else CheckM.fail "E3004" sp s!"initial value {initVal} out of bounds for `idx<{colDom}>` (cardinality {card})"
+      | none => CheckM.fail "E3004" sp s!"unknown index domain `{colDom}`"
+  | .bool =>
+      if initVal ≤ 1 then .ok ()
+      else CheckM.fail "E3001" sp s!"boolean field initializer must be `0` or `1`, got `{initVal}`"
+  | _ => .ok ()
 
 def checkOptTysValid (env : ElabEnv) (sp : Span) : List (String × Option DeclTy) → CheckM Unit
   | [] => .ok ()
@@ -784,8 +1154,43 @@ def checkTuneEntriesValid (env : ElabEnv) (sp : Span) : List TuneEntry → Check
         CheckM.fail "E3002" sp s!"unknown tune target `{e.target}`"
       else checkTuneEntriesValid env sp rest
 
-/-- Single-item step of Pass 1b state registration & type validation. -/
-def collectDeclPass2Step (env : ElabEnv) (it : WorldItem) : CheckM ElabEnv :=
+def checkPlasticityRules (env : ElabEnv) (sp : Span) : List PlasticityRule → CheckM Unit
+  | [] => .ok ()
+  | r :: rest =>
+      let clk := match r with
+        | .hebbian _ c | .homeostasis _ c | .neurogenesis _ _ c
+        | .bundleHv _ c | .consolidate _ c => c
+      if (env.findClock clk).isNone then
+        CheckM.fail "E3002" sp s!"unknown clock `{clk}` in plasticity rule"
+      else checkPlasticityRules env sp rest
+
+def checkCortexEntries (env : ElabEnv) (sp : Span) : List CortexEntry → CheckM Unit
+  | [] => .ok ()
+  | e :: rest => do
+      match e with
+      | .hotState sz =>
+          if sz == 0 then CheckM.fail "E3011" sp "`hot_state` must be positive" else .ok ()
+      | .weights _ _ clk | .dendrites _ clk =>
+          if (env.findClock clk).isNone then CheckM.fail "E3002" sp s!"unknown clock `{clk}` in cortex" else .ok ()
+      | .transform _ => .ok ()
+      | .memory _ bits clk =>
+          if bits == 0 then CheckM.fail "E3011" sp "`memory` bit width must be positive"
+          else if (env.findClock clk).isNone then CheckM.fail "E3002" sp s!"unknown clock `{clk}` in cortex memory"
+          else .ok ()
+      | .coldBank slab lru _ clk =>
+          if slab == 0 || lru == 0 then CheckM.fail "E3011" sp "`cold_bank` slab and lru sizes must be positive"
+          else if (env.findClock clk).isNone then CheckM.fail "E3002" sp s!"unknown clock `{clk}` in cortex cold_bank"
+          else .ok ()
+      | .formulaSlab _ _ lru _ clk =>
+          if lru == 0 then CheckM.fail "E3011" sp "`formula_slab` lru size must be positive"
+          else if (env.findClock clk).isNone then CheckM.fail "E3002" sp s!"unknown clock `{clk}` in cortex formula_slab"
+          else .ok ()
+      | .plasticity rules => checkPlasticityRules env sp rules
+      checkCortexEntries env sp rest
+
+/-- Single-item step of Pass 1b state registration & type/init/cortex validation. -/
+def collectDeclPass2Step (writerClks : List (String × List String)) (env : ElabEnv) (it : WorldItem) :
+    CheckM ElabEnv :=
   match it with
   | .typeDecl d =>
       match d.body with
@@ -797,7 +1202,8 @@ def collectDeclPass2Step (env : ElabEnv) (it : WorldItem) : CheckM ElabEnv :=
         CheckM.fail "E3002" d.span s!"unknown index domain `{d.indexSet}` for field `{d.name}`"
       else do
         checkDeclTyValid env d.span d.ty
-        let clk ← resolveStateClk env d.clk d.span
+        checkFieldInitVal env d.ty d.initVal d.span
+        let clk ← resolveStateClk env writerClks d.name d.clk d.span
         let info : FieldInfo := {
           name := d.name, dom := d.indexSet, ty := d.ty,
           clk := clk, blanket := effectiveBlanket d.name d.blanket }
@@ -809,7 +1215,7 @@ def collectDeclPass2Step (env : ElabEnv) (it : WorldItem) : CheckM ElabEnv :=
       else do
         checkUniqueNames (d.fields.map Prod.fst) d.span "entity field"
         checkNamedTysValid env d.span d.fields
-        let clk ← resolveStateClk env d.clk d.span
+        let clk ← resolveStateClk env writerClks d.name d.clk d.span
         let info : EntityInfo := {
           name := d.name, dom := d.indexSet, fields := d.fields,
           clk := clk, blanket := effectiveBlanket d.name d.blanket }
@@ -842,6 +1248,9 @@ def collectDeclPass2Step (env : ElabEnv) (it : WorldItem) : CheckM ElabEnv :=
       checkNamedTysValid env d.span d.params
       checkDeclTyValid env d.span d.retTy
       .ok env
+  | .cortexDecl d => do
+      checkCortexEntries env d.span d.entries
+      .ok env
   | .bundleDecl d =>
       if d.budgetBytes == 0 || d.lineageEvery == 0 then
         CheckM.fail "E3011" d.span s!"bundle `{d.name}` requires positive `budget` and `lineage_proof` interval"
@@ -853,22 +1262,40 @@ def collectDeclPass2Step (env : ElabEnv) (it : WorldItem) : CheckM ElabEnv :=
       .ok env
   | _ => .ok env
 
-/-- Pass 1b: validate and register state declarations (`field`, `entity`, `htable`, `channel`)
-    and validate all type references in `type`, `shape`, `step`, `tune`, `bundle`. -/
-def collectDeclsPass2 (env : ElabEnv) : List WorldItem → CheckM ElabEnv
+def collectDeclsPass2 (writerClks : List (String × List String)) (env : ElabEnv) :
+    List WorldItem → CheckM ElabEnv
   | [] => .ok env
   | it :: rest => do
-      let env' ← collectDeclPass2Step env it
-      collectDeclsPass2 env' rest
+      let env' ← collectDeclPass2Step writerClks env it
+      collectDeclsPass2 writerClks env' rest
 
-/-! ## 5. Bidirectional Expression Elaboration (`inferExpr` / `checkExpr`) -/
+/-- Pass 1c: validate `clock when(...)` triggers (after fields/entities/channels are registered)
+    and `clock delay(k)` positive ticks (`k > 0`). -/
+def validateClocksPass (env : ElabEnv) : List WorldItem → CheckM Unit
+  | [] => .ok ()
+  | .clockDecl d :: rest =>
+      match d.rate with
+      | .delayClock k =>
+          if k == 0 then
+            CheckM.fail "E3011" d.span s!"clock `{d.name} = delay(0)` requires positive tick delay"
+          else validateClocksPass env rest
+      | .whenClock condVar =>
+          if (env.findField condVar).isSome || (env.findEntity condVar).isSome ||
+             (env.findChannel condVar).isSome || (env.findClock condVar).isSome then
+            validateClocksPass env rest
+          else
+            CheckM.fail "E3002" d.span s!"unknown condition trigger `{condVar}` in `clock {d.name} = when({condVar})`"
+      | _ => validateClocksPass env rest
+  | _ :: rest => validateClocksPass env rest
+
+/-! ## 6. Bidirectional Expression Elaboration (`checkExpr` / `inferExpr`) -/
 
 def checkClockCompat (curClk exprClk : ClockId) (sp : Span) : CheckM ClockId :=
   match ClockId.join curClk exprClk with
   | some c => .ok c
   | none =>
       CheckM.fail "E3006" sp
-        s!"clock mismatch between `{repr curClk}` and `{repr exprClk}`; wrap slower/faster state read in `hold(...)`"
+        s!"clock mismatch between `{repr curClk}` and `{repr exprClk}`; wrap cross-clock state read in `hold(...)`"
 
 def checkIndexArg (_env : ElabEnv) (expectedDom : String) (idx : TypedExpr) (sp : Span) : CheckM Unit :=
   match idx.ty with
@@ -879,7 +1306,7 @@ def checkIndexArg (_env : ElabEnv) (expectedDom : String) (idx : TypedExpr) (sp 
       CheckM.fail "E3004" sp s!"index expression must have type `idx<{expectedDom}>`, got `{repr other}`"
 
 def bindMatchPat (env : ElabEnv) (ctx : LocalCtx) (scrutTy : DeclTy) (scrutClk : ClockId)
-    (sp : Span) (pat : DeclPat) : CheckM LocalCtx :=
+    (scrutDeps : List StateDep) (sp : Span) (pat : DeclPat) : CheckM LocalCtx :=
   match pat with
   | .wild => .ok ctx
   | .lit _ =>
@@ -897,13 +1324,14 @@ def bindMatchPat (env : ElabEnv) (ctx : LocalCtx) (scrutTy : DeclTy) (scrutClk :
                 CheckM.fail "E3007" sp s!"variant `{vnm}` belongs to enum `{vEnum}`, not `{enm}`"
               else match mPayload, mb with
               | none, none => .ok ctx
-              | some pty, some b => .ok (ctx.pushLocal b pty scrutClk false)
+              | some pty, some b => bindLocalChecked ctx sp b pty scrutClk false scrutDeps false
               | some _, none => CheckM.fail "E3007" sp s!"variant `{vnm}` requires a payload binding"
               | none, some _ => CheckM.fail "E3007" sp s!"nullary variant `{vnm}` does not carry a payload"
           | none => CheckM.fail "E3007" sp s!"unknown enum variant `{vnm}`"
       | _ => CheckM.fail "E3007" sp s!"variant pattern `{vnm}` is invalid for non-enum type `{repr scrutTy}`"
 
-/- Check that `e` matches `expectedTy`, allowing integer literals (`.lit`) to adopt any numeric scalar type. -/
+/- Bidirectional checking & inference: `checkExpr` propagates `expectedTy` through literals,
+   `vec3`, `if`, `let`, `match`, `repeat`, `fold`, unary `-`/`~`/`hold`, and type-preserving binary ops. -/
 mutual
 def checkExpr (env : ElabEnv) (ctx : LocalCtx) (expectedTy : DeclTy) (e : DeclExpr) : CheckM TypedExpr :=
   match e with
@@ -925,6 +1353,111 @@ def checkExpr (env : ElabEnv) (ctx : LocalCtx) (expectedTy : DeclTy) (e : DeclEx
             .ok (.vec3Lit sp inner c2 ctx.curScope tx ty' tz)
           else CheckM.fail "E3001" sp s!"`vec3` element type `{repr inner}` must be numeric"
       | _ => CheckM.fail "E3001" sp s!"type mismatch: expected `{repr expectedTy}`, got `vec3(...)`"
+  | .ifE sp cond thn els => do
+      let tc ← checkExpr env ctx .bool cond
+      let tt ← checkExpr env ctx expectedTy thn
+      let te ← checkExpr env ctx expectedTy els
+      let c1 ← checkClockCompat tc.clk tt.clk sp
+      let c2 ← checkClockCompat c1 te.clk sp
+      let _ ← checkClockCompat ctx.curClk c2 sp
+      .ok (.ifE sp expectedTy c2 ctx.curScope tc tt te)
+  | .letE sp x v b => do
+      let tv ← inferExpr env ctx v
+      let ctx' ← bindLocalChecked ctx sp x tv.ty tv.clk (isStateBackedExpr ctx v) (exprStateDeps ctx tv) false
+      let tb ← checkExpr env ctx' expectedTy b
+      let c ← checkClockCompat tv.clk tb.clk sp
+      let _ ← checkClockCompat ctx.curClk c sp
+      .ok (.letE sp expectedTy c ctx.curScope x tv tb)
+  | .matchE sp scrut arms =>
+      match arms with
+      | [] => CheckM.fail "E3007" sp "empty `match` expression is not exhaustive"
+      | a0 :: arest => do
+          let ts ← inferExpr env ctx scrut
+          let sDeps := exprStateDeps ctx ts
+          let (tarms, armsClk) ← checkMatchArmsRest env ctx ts.ty ts.clk sDeps sp expectedTy (a0 :: arest)
+          if !patsExhaustive env ts.ty (tarms.map Prod.fst) then
+            CheckM.fail "E3007" sp s!"non-exhaustive `match` on type `{repr ts.ty}`"
+          else do
+            let c ← checkClockCompat ts.clk armsClk sp
+            let _ ← checkClockCompat ctx.curClk c sp
+            .ok (.matchE sp expectedTy c ctx.curScope ts tarms)
+  | .repeatE sp k acc init body =>
+      if k == 0 then
+        CheckM.fail "E3011" sp "`repeat` requires `max >= 1`"
+      else do
+        let ti ← checkExpr env ctx expectedTy init
+        let ctx' ← bindLocalChecked ctx sp acc expectedTy ti.clk false (exprStateDeps ctx ti) false
+        let tb ← checkExpr env ctx' expectedTy body
+        let c ← checkClockCompat ti.clk tb.clk sp
+        let _ ← checkClockCompat ctx.curClk c sp
+        .ok (.repeatE sp expectedTy c ctx.curScope k acc ti tb)
+  | .foldE sp v dom acc init body =>
+      if !env.hasDom dom then
+        CheckM.fail "E3002" sp s!"unknown index domain `{dom}` in `fold`"
+      else do
+        let ti ← checkExpr env ctx expectedTy init
+        let ctx1 ← bindLocalChecked ctx sp v (.idx dom) .always false [] false
+        let ctx' ← bindLocalChecked ctx1 sp acc expectedTy ti.clk false (exprStateDeps ctx ti) false
+        let tb ← checkExpr env ctx' expectedTy body
+        let c ← checkClockCompat ti.clk tb.clk sp
+        let _ ← checkClockCompat ctx.curClk c sp
+        .ok (.foldE sp expectedTy c ctx.curScope v dom acc ti tb)
+  | .unop sp op a =>
+      match op with
+      | .neg =>
+          if negValidForTy expectedTy then do
+            let ta ← checkExpr env ctx expectedTy a
+            let _ ← checkClockCompat ctx.curClk ta.clk sp
+            .ok (.unop sp expectedTy ta.clk ctx.curScope .neg ta)
+          else CheckM.fail "E3001" sp s!"unary `-` is not valid for expected type `{repr expectedTy}`"
+      | .bitNot =>
+          if expectedTy.isBitwiseInt || expectedTy == .hv4k then do
+            let ta ← checkExpr env ctx expectedTy a
+            let _ ← checkClockCompat ctx.curClk ta.clk sp
+            .ok (.unop sp expectedTy ta.clk ctx.curScope .bitNot ta)
+          else CheckM.fail "E3001" sp s!"bitwise `~` is not valid for expected type `{repr expectedTy}`"
+      | .hold =>
+          if ctx.pureOnly then
+            CheckM.fail "E3006" sp "`hold` is forbidden inside pure `step`"
+          else do
+            let ta ← checkExpr env { ctx with curClk := .always } expectedTy a
+            .ok (.unop sp expectedTy .always ctx.curScope .hold ta)
+      | .not => do
+          if expectedTy != .bool then
+            CheckM.fail "E3001" sp s!"type mismatch: expected `{repr expectedTy}`, got `bool` from `!`"
+          else do
+            let ta ← checkExpr env ctx .bool a
+            let _ ← checkClockCompat ctx.curClk ta.clk sp
+            .ok (.unop sp .bool ta.clk ctx.curScope .not ta)
+      | .prev =>
+          if ctx.pureOnly then
+            CheckM.fail "E3006" sp "`prev` is forbidden inside pure `step`"
+          else if !isStateBackedExpr ctx a then
+            CheckM.fail "E3006" sp "`prev` may only be applied to state-backed field/entity reads"
+          else do
+            let ta ← checkExpr env ctx expectedTy a
+            let _ ← checkClockCompat ctx.curClk ta.clk sp
+            .ok (.unop sp expectedTy ta.clk ctx.curScope .prev ta)
+  | .binop sp op a b =>
+      if op.preservesTy && binopResultTy op expectedTy == some expectedTy then do
+        let ta ← checkExpr env ctx expectedTy a
+        let tb ← checkExpr env ctx expectedTy b
+        let c ← checkClockCompat ta.clk tb.clk sp
+        let _ ← checkClockCompat ctx.curClk c sp
+        .ok (.binop sp expectedTy c ctx.curScope op ta tb)
+      else if op.isShift && binopResultTy op expectedTy == some expectedTy then do
+        let ta ← checkExpr env ctx expectedTy a
+        let tb ← inferExpr env ctx b
+        if !tb.ty.isNumeric then
+          CheckM.fail "E3001" b.span s!"shift count must be numeric, got `{repr tb.ty}`"
+        else do
+          let c ← checkClockCompat ta.clk tb.clk sp
+          let _ ← checkClockCompat ctx.curClk c sp
+          .ok (.binop sp expectedTy c ctx.curScope op ta tb)
+      else do
+        let te ← inferExpr env ctx (.binop sp op a b)
+        if te.ty == expectedTy then .ok te
+        else CheckM.fail "E3001" sp s!"type mismatch: expected `{repr expectedTy}`, got `{repr te.ty}`"
   | other => do
       let te ← inferExpr env ctx other
       if te.ty == expectedTy then .ok te
@@ -942,7 +1475,6 @@ def inferExpr (env : ElabEnv) (ctx : LocalCtx) (e : DeclExpr) : CheckM TypedExpr
           let _ ← checkClockCompat ctx.curClk lv.clk sp
           .ok (.var sp lv.ty lv.clk ctx.curScope x)
       | none =>
-          -- Nullary enum variant constructor?
           match env.findVariant x with
           | some (enumNm, none) => .ok (.var sp (.named enumNm) .always ctx.curScope x)
           | some (_, some _) =>
@@ -966,41 +1498,62 @@ def inferExpr (env : ElabEnv) (ctx : LocalCtx) (e : DeclExpr) : CheckM TypedExpr
         .ok (.vec3Lit sp elemTy c2 ctx.curScope tx ty' tz)
   | .unop sp op a =>
       match op with
-      | .hold => do
-          -- `hold(e)` samples a cross-clock expression and produces `.always` clock.
-          let ta ← inferExpr env { ctx with curClk := .always } a
-          .ok (.unop sp ta.ty .always ctx.curScope .hold ta)
+      | .hold =>
+          if ctx.pureOnly then
+            CheckM.fail "E3006" sp "`hold` is forbidden inside pure `step`"
+          else do
+            let ta ← inferExpr env { ctx with curClk := .always } a
+            .ok (.unop sp ta.ty .always ctx.curScope .hold ta)
       | .prev =>
-          if !isStateBackedExpr ctx a then
+          if ctx.pureOnly then
+            CheckM.fail "E3006" sp "`prev` is forbidden inside pure `step`"
+          else if !isStateBackedExpr ctx a then
             CheckM.fail "E3006" sp "`prev` may only be applied to state-backed field/entity reads"
           else do
             let ta ← inferExpr env ctx a
+            let _ ← checkClockCompat ctx.curClk ta.clk sp
             .ok (.unop sp ta.ty ta.clk ctx.curScope .prev ta)
       | .not => do
           let ta ← checkExpr env ctx .bool a
+          let _ ← checkClockCompat ctx.curClk ta.clk sp
           .ok (.unop sp .bool ta.clk ctx.curScope .not ta)
       | .neg => do
           let ta ← inferExpr env ctx a
-          if ta.ty.isNumeric || (match ta.ty with | .vec3 inner => inner.isNumeric | _ => false) then
+          if ta.ty.isNumeric || (match ta.ty with | .vec3 inner => inner.isNumeric | _ => false) then do
+            let _ ← checkClockCompat ctx.curClk ta.clk sp
             .ok (.unop sp ta.ty ta.clk ctx.curScope .neg ta)
           else
             CheckM.fail "E3001" sp s!"unary `-` requires numeric or `vec3` operand, got `{repr ta.ty}`"
       | .bitNot => do
           let ta ← inferExpr env ctx a
-          if ta.ty.isBitwiseInt || ta.ty == .hv4k then
+          if ta.ty.isBitwiseInt || ta.ty == .hv4k then do
+            let _ ← checkClockCompat ctx.curClk ta.clk sp
             .ok (.unop sp ta.ty ta.clk ctx.curScope .bitNot ta)
           else
             CheckM.fail "E3001" sp s!"bitwise `~` requires integer or `hv4k` operand, got `{repr ta.ty}`"
-  | .binop sp op a b => do
-      let (ta, tb) ← inferLitPair env ctx a b
-      let c ← checkClockCompat ta.clk tb.clk sp
-      let _ ← checkClockCompat ctx.curClk c sp
-      match binopResultTy op ta.ty with
-      | some resTy => .ok (.binop sp resTy c ctx.curScope op ta tb)
-      | none =>
-          CheckM.fail "E3001" sp s!"operator `{repr op}` is not valid for type `{repr ta.ty}`"
+  | .binop sp op a b =>
+      if op.isShift then do
+        let ta ← inferExpr env ctx a
+        let tb ← inferExpr env ctx b
+        if !tb.ty.isNumeric then
+          CheckM.fail "E3001" b.span s!"shift count must be numeric, got `{repr tb.ty}`"
+        else do
+          let c ← checkClockCompat ta.clk tb.clk sp
+          let _ ← checkClockCompat ctx.curClk c sp
+          match binopResultTy op ta.ty with
+          | some resTy => .ok (.binop sp resTy c ctx.curScope op ta tb)
+          | none => CheckM.fail "E3001" sp s!"shift `{repr op}` is not valid for type `{repr ta.ty}`"
+      else do
+        let (ta, tb) ← inferLitPair env ctx a b
+        let c ← checkClockCompat ta.clk tb.clk sp
+        let _ ← checkClockCompat ctx.curClk c sp
+        match binopResultTy op ta.ty with
+        | some resTy => .ok (.binop sp resTy c ctx.curScope op ta tb)
+        | none =>
+            CheckM.fail "E3001" sp s!"operator `{repr op}` is not valid for type `{repr ta.ty}`"
   | .fieldGet sp base fld => do
       let tb ← inferExpr env ctx base
+      let _ ← checkClockCompat ctx.curClk tb.clk sp
       match tb.ty with
       | .vec3 inner =>
           if fld == "x" || fld == "y" || fld == "z" then
@@ -1017,7 +1570,9 @@ def inferExpr (env : ElabEnv) (ctx : LocalCtx) (e : DeclExpr) : CheckM TypedExpr
       | other =>
           CheckM.fail "E3001" sp s!"cannot project field `.{fld}` from type `{repr other}`"
   | .indexGet sp arr idx =>
-      match env.findField arr with
+      if ctx.pureOnly then
+        CheckM.fail "E3005" sp s!"state read `{arr}[...]` is forbidden inside pure `step`"
+      else match env.findField arr with
       | none => CheckM.fail "E3002" sp s!"unknown field `{arr}`"
       | some fi =>
           if (env.findProdDom fi.dom).isSome then
@@ -1032,7 +1587,9 @@ def inferExpr (env : ElabEnv) (ctx : LocalCtx) (e : DeclExpr) : CheckM TypedExpr
               let _ ← checkClockCompat ctx.curClk c sp
               .ok (.indexGet sp fi.ty c ctx.curScope arr fi.dom ti)
   | .indexGet2 sp arr i1 i2 =>
-      match env.findField arr with
+      if ctx.pureOnly then
+        CheckM.fail "E3005" sp s!"state read `{arr}[..., ...]` is forbidden inside pure `step`"
+      else match env.findField arr with
       | none => CheckM.fail "E3002" sp s!"unknown field `{arr}`"
       | some fi =>
           match env.findProdDom fi.dom with
@@ -1051,7 +1608,9 @@ def inferExpr (env : ElabEnv) (ctx : LocalCtx) (e : DeclExpr) : CheckM TypedExpr
                 let _ ← checkClockCompat ctx.curClk c2 sp
                 .ok (.indexGet2 sp fi.ty c2 ctx.curScope arr d1 d2 t1 t2)
   | .entityField sp ent idx fld =>
-      match env.findEntity ent with
+      if ctx.pureOnly then
+        CheckM.fail "E3005" sp s!"state read `{ent}[...].{fld}` is forbidden inside pure `step`"
+      else match env.findEntity ent with
       | none => CheckM.fail "E3002" sp s!"unknown entity `{ent}`"
       | some ei =>
           if (env.findProdDom ei.dom).isSome then
@@ -1069,7 +1628,9 @@ def inferExpr (env : ElabEnv) (ctx : LocalCtx) (e : DeclExpr) : CheckM TypedExpr
                   let _ ← checkClockCompat ctx.curClk c sp
                   .ok (.entityField sp fty c ctx.curScope ent ei.dom ti fld)
   | .entityField2 sp ent i1 i2 fld =>
-      match env.findEntity ent with
+      if ctx.pureOnly then
+        CheckM.fail "E3005" sp s!"state read `{ent}[..., ...].{fld}` is forbidden inside pure `step`"
+      else match env.findEntity ent with
       | none => CheckM.fail "E3002" sp s!"unknown entity `{ent}`"
       | some ei =>
           match env.findProdDom ei.dom with
@@ -1090,7 +1651,9 @@ def inferExpr (env : ElabEnv) (ctx : LocalCtx) (e : DeclExpr) : CheckM TypedExpr
                     let _ ← checkClockCompat ctx.curClk c2 sp
                     .ok (.entityField2 sp fty c2 ctx.curScope ent d1 d2 t1 t2 fld)
   | .sliceAll sp ent fld =>
-      match env.findEntity ent with
+      if ctx.pureOnly then
+        CheckM.fail "E3005" sp s!"state slice `{ent}[*].{fld}` is forbidden inside pure `step`"
+      else match env.findEntity ent with
       | none => CheckM.fail "E3002" sp s!"unknown entity `{ent}` in slice `{ent}[*].{fld}`"
       | some ei =>
           match ei.fields.find? (fun p => p.1 == fld) with
@@ -1098,12 +1661,15 @@ def inferExpr (env : ElabEnv) (ctx : LocalCtx) (e : DeclExpr) : CheckM TypedExpr
           | some (_, fty) =>
               match ctx.curScope with
               | .agent _ => CheckM.fail "E3005" sp s!"blanket isolation violation: whole-entity slice `{ent}[*].{fld}` forbidden inside `blanket`"
-              | .world => .ok (.sliceAll sp fty ei.clk ctx.curScope ent ei.dom fld)
+              | .world => do
+                  let _ ← checkClockCompat ctx.curClk ei.clk sp
+                  .ok (.sliceAll sp fty ei.clk ctx.curScope ent ei.dom fld)
   | .letE sp x v b => do
       let tv ← inferExpr env ctx v
-      let ctx' := ctx.pushLocal x tv.ty tv.clk (isStateBackedExpr ctx v)
+      let ctx' ← bindLocalChecked ctx sp x tv.ty tv.clk (isStateBackedExpr ctx v) (exprStateDeps ctx tv) false
       let tb ← inferExpr env ctx' b
       let c ← checkClockCompat tv.clk tb.clk sp
+      let _ ← checkClockCompat ctx.curClk c sp
       .ok (.letE sp tb.ty c ctx.curScope x tv tb)
   | .ifE sp cond thn els => do
       let tc ← checkExpr env ctx .bool cond
@@ -1117,7 +1683,8 @@ def inferExpr (env : ElabEnv) (ctx : LocalCtx) (e : DeclExpr) : CheckM TypedExpr
       | [] => CheckM.fail "E3007" sp "empty `match` expression is not exhaustive"
       | a0 :: arest => do
           let ts ← inferExpr env ctx scrut
-          let (tarms, resTy, armsClk) ← inferMatchArms env ctx ts.ty ts.clk sp (a0 :: arest)
+          let sDeps := exprStateDeps ctx ts
+          let (tarms, resTy, armsClk) ← inferMatchArms env ctx ts.ty ts.clk sDeps sp (a0 :: arest)
           if !patsExhaustive env ts.ty (tarms.map Prod.fst) then
             CheckM.fail "E3007" sp s!"non-exhaustive `match` on type `{repr ts.ty}`"
           else do
@@ -1129,32 +1696,37 @@ def inferExpr (env : ElabEnv) (ctx : LocalCtx) (e : DeclExpr) : CheckM TypedExpr
         CheckM.fail "E3011" sp "`repeat` requires `max >= 1`"
       else do
         let ti ← inferExpr env ctx init
-        let ctx' := ctx.pushLocal acc ti.ty ti.clk false
+        let ctx' ← bindLocalChecked ctx sp acc ti.ty ti.clk false (exprStateDeps ctx ti) false
         let tb ← checkExpr env ctx' ti.ty body
         let c ← checkClockCompat ti.clk tb.clk sp
+        let _ ← checkClockCompat ctx.curClk c sp
         .ok (.repeatE sp ti.ty c ctx.curScope k acc ti tb)
   | .foldE sp v dom acc init body =>
       if !env.hasDom dom then
         CheckM.fail "E3002" sp s!"unknown index domain `{dom}` in `fold`"
       else do
         let ti ← inferExpr env ctx init
-        let ctx' := (ctx.pushLocal v (.idx dom) .always false).pushLocal acc ti.ty ti.clk false
+        let ctx1 ← bindLocalChecked ctx sp v (.idx dom) .always false [] false
+        let ctx' ← bindLocalChecked ctx1 sp acc ti.ty ti.clk false (exprStateDeps ctx ti) false
         let tb ← checkExpr env ctx' ti.ty body
         let c ← checkClockCompat ti.clk tb.clk sp
+        let _ ← checkClockCompat ctx.curClk c sp
         .ok (.foldE sp ti.ty c ctx.curScope v dom acc ti tb)
   | .forExpr sp v dom body =>
       if !env.hasDom dom then
         CheckM.fail "E3002" sp s!"unknown index domain `{dom}` in `for` comprehension"
       else do
-        let ctx' := ctx.pushLocal v (.idx dom) .always false
+        let ctx' ← bindLocalChecked ctx sp v (.idx dom) .always false [] false
         let tb ← inferExpr env ctx' body
+        let _ ← checkClockCompat ctx.curClk tb.clk sp
         .ok (.forExpr sp tb.ty tb.clk ctx.curScope v dom tb)
   | .soacMap sp v dom body =>
       if !env.hasDom dom then
         CheckM.fail "E3002" sp s!"unknown index domain `{dom}` in `map`"
       else do
-        let ctx' := ctx.pushLocal v (.idx dom) .always false
+        let ctx' ← bindLocalChecked ctx sp v (.idx dom) .always false [] false
         let tb ← inferExpr env ctx' body
+        let _ ← checkClockCompat ctx.curClk tb.clk sp
         .ok (.soacMap sp tb.ty tb.clk ctx.curScope v dom tb)
   | .soacReduce sp op init src =>
       if op == .sub then
@@ -1181,7 +1753,9 @@ def inferExpr (env : ElabEnv) (ctx : LocalCtx) (e : DeclExpr) : CheckM TypedExpr
           let _ ← checkClockCompat ctx.curClk c sp
           .ok (.soacScan sp ts.ty c ctx.curScope op ti ts)
   | .soacScatter sp op dst idx src =>
-      if op == .sub then
+      if ctx.pureOnly || !ctx.allowMutate then
+        CheckM.fail "E3005" sp "`scatter` state mutation is only allowed inside `dynamics`"
+      else if op == .sub then
         CheckM.fail "E3010" sp "non-associative operator `-` is forbidden in `scatter`"
       else match env.findField dst with
       | none => CheckM.fail "E3002" sp s!"unknown scatter destination field `{dst}`"
@@ -1191,11 +1765,15 @@ def inferExpr (env : ElabEnv) (ctx : LocalCtx) (e : DeclExpr) : CheckM TypedExpr
           else do
             let ti ← inferExpr env ctx idx
             checkIndexArg env fi.dom ti idx.span
-            let ts ← checkExpr env ctx fi.ty src
-            let c1 ← checkClockCompat ti.clk ts.clk sp
-            let c2 ← checkClockCompat c1 fi.clk sp
-            let _ ← checkClockCompat ctx.curClk c2 sp
-            .ok (.soacScatter sp fi.ty c2 ctx.curScope op dst ti ts)
+            if !blanketWriteOkExpr ctx.curScope fi.blanket ti then
+              CheckM.fail "E3005" sp s!"blanket isolation violation: cannot `scatter` into field `{dst}` in `{repr ctx.curScope}`"
+            else do
+              let ts ← checkExpr env ctx fi.ty src
+              let c1 ← checkClockCompat ti.clk ts.clk sp
+              let c2 ← checkClockCompat c1 fi.clk sp
+              let _ ← checkClockCompat ctx.curClk fi.clk sp
+              let _ ← checkClockCompat ctx.curClk c2 sp
+              .ok (.soacScatter sp fi.ty c2 ctx.curScope op dst ti ts)
   | .call sp fn args => inferCallExpr env ctx sp fn args
 termination_by sizeOf e * 4 + 2
 
@@ -1229,14 +1807,14 @@ termination_by sizeOf es * 4
 
 def inferCallExpr (env : ElabEnv) (ctx : LocalCtx) (sp : Span) (fn : String)
     (args : List DeclExpr) : CheckM TypedExpr :=
-  -- 1. User-defined `step`
+  -- 1. User-defined `step` (pure, non-recursive)
   match env.findStep fn with
   | some (paramTys, retTy) => do
       let (targs, c) ← checkArgList env ctx sp fn paramTys args
       let _ ← checkClockCompat ctx.curClk c sp
       .ok (.call sp retTy c ctx.curScope fn targs)
   | none =>
-      -- 2. User-defined `shape`
+      -- 2. User-defined `shape` (pure SDF)
       match env.findShape fn with
       | some (paramTy, retTy) =>
           match args with
@@ -1260,7 +1838,7 @@ def inferCallExpr (env : ElabEnv) (ctx : LocalCtx) (sp : Span) (fn : String)
               | [] => .ok (.call sp (.named enumNm) .always ctx.curScope fn [])
               | _ => CheckM.fail "E3001" sp s!"nullary enum variant `{fn}` takes no arguments"
           | none =>
-              -- 4. Built-in pure functions
+              -- 4. Built-in functions
               inferBuiltinCall env ctx sp fn args
 termination_by sizeOf args * 4 + 1
 
@@ -1268,15 +1846,20 @@ def inferBuiltinCall (env : ElabEnv) (ctx : LocalCtx) (sp : Span) (fn : String)
     (args : List DeclExpr) : CheckM TypedExpr :=
   match fn, args with
   | "sheaf_h1", [sliceE, .var domSp edgeNm] =>
-      if (env.findEdgeDom edgeNm).isNone && !env.hasDom edgeNm then
+      if ctx.pureOnly then
+        CheckM.fail "E3005" sp "`sheaf_h1` is forbidden inside pure `step`"
+      else if (env.findEdgeDom edgeNm).isNone && !env.hasDom edgeNm then
         CheckM.fail "E3002" domSp s!"unknown edge domain `{edgeNm}` in `sheaf_h1`"
       else do
         let ts ← inferExpr env ctx sliceE
+        let _ ← checkClockCompat ctx.curClk ts.clk sp
         let tDom : TypedExpr := .var domSp (.idx edgeNm) .always ctx.curScope edgeNm
         .ok (.call sp .i32 ts.clk ctx.curScope fn [ts, tDom])
   | "abs", [a] | "isqrt", [a] => do
       let ta ← inferExpr env ctx a
-      if ta.ty.isNumeric then .ok (.call sp ta.ty ta.clk ctx.curScope fn [ta])
+      if ta.ty.isNumeric then do
+        let _ ← checkClockCompat ctx.curClk ta.clk sp
+        .ok (.call sp ta.ty ta.clk ctx.curScope fn [ta])
       else CheckM.fail "E3001" sp s!"`{fn}` requires a numeric argument, got `{repr ta.ty}`"
   | "min", [a, b] | "max", [a, b] => do
       let ta ← inferExpr env ctx a
@@ -1285,6 +1868,7 @@ def inferBuiltinCall (env : ElabEnv) (ctx : LocalCtx) (sp : Span) (fn : String)
       else do
         let tb ← checkExpr env ctx ta.ty b
         let c ← checkClockCompat ta.clk tb.clk sp
+        let _ ← checkClockCompat ctx.curClk c sp
         .ok (.call sp ta.ty c ctx.curScope fn [ta, tb])
   | "clamp", [x, lo, hi] => do
       let tx ← inferExpr env ctx x
@@ -1295,11 +1879,13 @@ def inferBuiltinCall (env : ElabEnv) (ctx : LocalCtx) (sp : Span) (fn : String)
         let thi ← checkExpr env ctx tx.ty hi
         let c1 ← checkClockCompat tx.clk tlo.clk sp
         let c2 ← checkClockCompat c1 thi.clk sp
+        let _ ← checkClockCompat ctx.curClk c2 sp
         .ok (.call sp tx.ty c2 ctx.curScope fn [tx, tlo, thi])
   | "xor_bind", [a, b] => do
       let ta ← checkExpr env ctx .hv4k a
       let tb ← checkExpr env ctx .hv4k b
       let c ← checkClockCompat ta.clk tb.clk sp
+      let _ ← checkClockCompat ctx.curClk c sp
       .ok (.call sp .hv4k c ctx.curScope fn [ta, tb])
   | "permute", [a, k] => do
       let ta ← checkExpr env ctx .hv4k a
@@ -1308,6 +1894,7 @@ def inferBuiltinCall (env : ElabEnv) (ctx : LocalCtx) (sp : Span) (fn : String)
         CheckM.fail "E3001" sp "`permute` shift amount must be numeric"
       else do
         let c ← checkClockCompat ta.clk tk.clk sp
+        let _ ← checkClockCompat ctx.curClk c sp
         .ok (.call sp .hv4k c ctx.curScope fn [ta, tk])
   | "bundle_maj", [a, b, c] => do
       let ta ← checkExpr env ctx .hv4k a
@@ -1315,48 +1902,66 @@ def inferBuiltinCall (env : ElabEnv) (ctx : LocalCtx) (sp : Span) (fn : String)
       let tc ← checkExpr env ctx .hv4k c
       let c1 ← checkClockCompat ta.clk tb.clk sp
       let c2 ← checkClockCompat c1 tc.clk sp
+      let _ ← checkClockCompat ctx.curClk c2 sp
       .ok (.call sp .hv4k c2 ctx.curScope fn [ta, tb, tc])
   | "popcnt", [a] => do
       let ta ← inferExpr env ctx a
-      if ta.ty == .hv4k || ta.ty.isBitwiseInt then
+      if ta.ty == .hv4k || ta.ty.isBitwiseInt then do
+        let _ ← checkClockCompat ctx.curClk ta.clk sp
         .ok (.call sp .u32 ta.clk ctx.curScope fn [ta])
       else CheckM.fail "E3001" sp s!"`popcnt` requires `hv4k` or integer, got `{repr ta.ty}`"
   | "hamming", [a, b] => do
       let ta ← checkExpr env ctx .hv4k a
       let tb ← checkExpr env ctx .hv4k b
       let c ← checkClockCompat ta.clk tb.clk sp
+      let _ ← checkClockCompat ctx.curClk c sp
       .ok (.call sp .u32 c ctx.curScope fn [ta, tb])
   | "to_fix16", [a] => do
       let ta ← inferExpr env ctx a
-      if ta.ty.isNumeric || (match ta.ty with | .idx _ => true | _ => false) then
+      if ta.ty.isNumeric || (match ta.ty with | .idx _ => true | _ => false) then do
+        let _ ← checkClockCompat ctx.curClk ta.clk sp
         .ok (.call sp .fix16 ta.clk ctx.curScope fn [ta])
       else CheckM.fail "E3001" sp s!"`to_fix16` requires numeric or `idx` argument, got `{repr ta.ty}`"
   | "to_i32", [a] => do
       let ta ← inferExpr env ctx a
-      if ta.ty.isNumeric || (match ta.ty with | .idx _ => true | _ => false) then
+      if ta.ty.isNumeric || (match ta.ty with | .idx _ => true | _ => false) then do
+        let _ ← checkClockCompat ctx.curClk ta.clk sp
         .ok (.call sp .i32 ta.clk ctx.curScope fn [ta])
       else CheckM.fail "E3001" sp s!"`to_i32` requires numeric or `idx` argument, got `{repr ta.ty}`"
   | "to_u32", [a] => do
       let ta ← inferExpr env ctx a
-      if ta.ty.isNumeric || (match ta.ty with | .idx _ => true | _ => false) then
+      if ta.ty.isNumeric || (match ta.ty with | .idx _ => true | _ => false) then do
+        let _ ← checkClockCompat ctx.curClk ta.clk sp
         .ok (.call sp .u32 ta.clk ctx.curScope fn [ta])
       else CheckM.fail "E3001" sp s!"`to_u32` requires numeric or `idx` argument, got `{repr ta.ty}`"
   | "ht_get", [.var tSp tNm, keyE] =>
-      match env.findHTable tNm with
+      if ctx.pureOnly then
+        CheckM.fail "E3005" sp s!"`ht_get({tNm}, ...)` is forbidden inside pure `step`"
+      else match env.findHTable tNm with
       | none => CheckM.fail "E3002" tSp s!"unknown htable `{tNm}`"
-      | some ht => do
-          let tk ← checkExpr env ctx ht.keyTy keyE
-          let tTbl : TypedExpr := .var tSp (.named tNm) .always ctx.curScope tNm
-          .ok (.call sp ht.valTy tk.clk ctx.curScope fn [tTbl, tk])
+      | some ht =>
+          if !blanketHTableReadOk ctx.curScope ht.blanket then
+            CheckM.fail "E3005" sp s!"blanket isolation violation: cannot `ht_get` table `{tNm}` in `{repr ctx.curScope}`"
+          else do
+            let tk ← checkExpr env ctx ht.keyTy keyE
+            let _ ← checkClockCompat ctx.curClk tk.clk sp
+            let tTbl : TypedExpr := .var tSp (.named tNm) .always ctx.curScope tNm
+            .ok (.call sp ht.valTy tk.clk ctx.curScope fn [tTbl, tk])
   | "ht_put", [.var tSp tNm, keyE, valE] =>
-      match env.findHTable tNm with
+      if ctx.pureOnly || !ctx.allowMutate then
+        CheckM.fail "E3005" sp s!"`ht_put({tNm}, ...)` mutation is only allowed inside `dynamics`"
+      else match env.findHTable tNm with
       | none => CheckM.fail "E3002" tSp s!"unknown htable `{tNm}`"
-      | some ht => do
-          let tk ← checkExpr env ctx ht.keyTy keyE
-          let tv ← checkExpr env ctx ht.valTy valE
-          let c ← checkClockCompat tk.clk tv.clk sp
-          let tTbl : TypedExpr := .var tSp (.named tNm) .always ctx.curScope tNm
-          .ok (.call sp .bool c ctx.curScope fn [tTbl, tk, tv])
+      | some ht =>
+          if !blanketHTableWriteOk ctx.curScope ht.blanket then
+            CheckM.fail "E3005" sp s!"blanket isolation violation: cannot `ht_put` table `{tNm}` in `{repr ctx.curScope}`"
+          else do
+            let tk ← checkExpr env ctx ht.keyTy keyE
+            let tv ← checkExpr env ctx ht.valTy valE
+            let c ← checkClockCompat tk.clk tv.clk sp
+            let _ ← checkClockCompat ctx.curClk c sp
+            let tTbl : TypedExpr := .var tSp (.named tNm) .always ctx.curScope tNm
+            .ok (.call sp .bool c ctx.curScope fn [tTbl, tk, tv])
   | "sdf_raymarch", [.var sSp sNm, origE, dirE, stepsE] =>
       match env.findShape sNm with
       | none => CheckM.fail "E3002" sSp s!"unknown shape `{sNm}` in `sdf_raymarch`"
@@ -1369,16 +1974,17 @@ def inferBuiltinCall (env : ElabEnv) (ctx : LocalCtx) (sp : Span) (fn : String)
           else do
             let c1 ← checkClockCompat to.clk td.clk sp
             let c2 ← checkClockCompat c1 ts.clk sp
+            let _ ← checkClockCompat ctx.curClk c2 sp
             let tShp : TypedExpr := .var sSp (.named sNm) .always ctx.curScope sNm
             .ok (.call sp rTy c2 ctx.curScope fn [tShp, to, td, ts])
   | _, _ => CheckM.fail "E3002" sp s!"unknown function `{fn}`"
 termination_by sizeOf args * 4
 
 def inferMatchArm (env : ElabEnv) (ctx : LocalCtx) (scrutTy : DeclTy) (scrutClk : ClockId)
-    (sp : Span) (expectedTy : Option DeclTy) (arm : DeclPat × DeclExpr) :
+    (scrutDeps : List StateDep) (sp : Span) (expectedTy : Option DeclTy) (arm : DeclPat × DeclExpr) :
     CheckM ((DeclPat × TypedExpr) × DeclTy × ClockId) := do
   let (pat, body) := arm
-  let ctx' ← bindMatchPat env ctx scrutTy scrutClk sp pat
+  let ctx' ← bindMatchPat env ctx scrutTy scrutClk scrutDeps sp pat
   let tbody ← match expectedTy with
     | none => inferExpr env ctx' body
     | some ty => checkExpr env ctx' ty body
@@ -1386,41 +1992,44 @@ def inferMatchArm (env : ElabEnv) (ctx : LocalCtx) (scrutTy : DeclTy) (scrutClk 
 termination_by sizeOf arm * 4
 
 def inferMatchArms (env : ElabEnv) (ctx : LocalCtx) (scrutTy : DeclTy) (scrutClk : ClockId)
-    (sp : Span) (arms : List (DeclPat × DeclExpr)) :
+    (scrutDeps : List StateDep) (sp : Span) (arms : List (DeclPat × DeclExpr)) :
     CheckM (List (DeclPat × TypedExpr) × DeclTy × ClockId) :=
   match arms with
   | [] => CheckM.fail "E3007" sp "empty `match`"
   | [arm] => do
-      let (ta, ty, c) ← inferMatchArm env ctx scrutTy scrutClk sp none arm
+      let (ta, ty, c) ← inferMatchArm env ctx scrutTy scrutClk scrutDeps sp none arm
       .ok ([ta], ty, c)
   | arm :: rest => do
-      let (ta, ty, c1) ← inferMatchArm env ctx scrutTy scrutClk sp none arm
-      let (more, c2) ← checkMatchArmsRest env ctx scrutTy scrutClk sp ty rest
+      let (ta, ty, c1) ← inferMatchArm env ctx scrutTy scrutClk scrutDeps sp none arm
+      let (more, c2) ← checkMatchArmsRest env ctx scrutTy scrutClk scrutDeps sp ty rest
       let c ← checkClockCompat c1 c2 sp
       .ok (ta :: more, ty, c)
 termination_by sizeOf arms * 4 + 1
 
 def checkMatchArmsRest (env : ElabEnv) (ctx : LocalCtx) (scrutTy : DeclTy) (scrutClk : ClockId)
-    (sp : Span) (expectedTy : DeclTy) (arms : List (DeclPat × DeclExpr)) :
+    (scrutDeps : List StateDep) (sp : Span) (expectedTy : DeclTy) (arms : List (DeclPat × DeclExpr)) :
     CheckM (List (DeclPat × TypedExpr) × ClockId) :=
   match arms with
   | [] => .ok ([], .always)
   | arm :: rest => do
-      let (ta, _, c1) ← inferMatchArm env ctx scrutTy scrutClk sp (some expectedTy) arm
-      let (more, c2) ← checkMatchArmsRest env ctx scrutTy scrutClk sp expectedTy rest
+      let (ta, _, c1) ← inferMatchArm env ctx scrutTy scrutClk scrutDeps sp (some expectedTy) arm
+      let (more, c2) ← checkMatchArmsRest env ctx scrutTy scrutClk scrutDeps sp expectedTy rest
       let c ← checkClockCompat c1 c2 sp
       .ok (ta :: more, c)
 termination_by sizeOf arms * 4 + 1
 end
 
-/-! ## 6. Dynamics Statement Elaboration (`elabDynStmt`) -/
+/-! ## 7. Dynamics Statement Elaboration (`elabDynStmt`) -/
 
-/-- Resolve and validate a `ShearTarget`: checks existence, index domains, clock, and blanket write isolation. -/
+/-- Resolve and validate a `ShearTarget`: checks existence, index domains, target clock (`E3006`),
+    and blanket write isolation (`E3005`). -/
 def checkShearTarget (env : ElabEnv) (ctx : LocalCtx) (sp : Span) :
     ShearTarget → CheckM DeclTy
   | .varT v =>
       match ctx.findLocal v with
-      | some lv => .ok lv.ty
+      | some lv => do
+          let _ ← checkClockCompat ctx.curClk lv.clk sp
+          .ok lv.ty
       | none => CheckM.fail "E3002" sp s!"unknown shear target variable `{v}`"
   | .fieldT f i =>
       match env.findField f with
@@ -1435,7 +2044,9 @@ def checkShearTarget (env : ElabEnv) (ctx : LocalCtx) (sp : Span) :
                 CheckM.fail "E3004" sp s!"index variable `{i}` has type `{repr lv.ty}`, expected `idx<{fi.dom}>`"
               else if !blanketWriteOk ctx.curScope fi.blanket i then
                 CheckM.fail "E3005" sp s!"blanket isolation violation: cannot write field `{f}[{i}]` in `{repr ctx.curScope}`"
-              else .ok fi.ty
+              else do
+                let _ ← checkClockCompat ctx.curClk fi.clk sp
+                .ok fi.ty
   | .field2T f i j =>
       match env.findField f with
       | none => CheckM.fail "E3002" sp s!"unknown field `{f}` in `shear`"
@@ -1453,7 +2064,9 @@ def checkShearTarget (env : ElabEnv) (ctx : LocalCtx) (sp : Span) :
                     CheckM.fail "E3004" sp s!"second index `{j}` has type `{repr lj.ty}`, expected `idx<{d2}>`"
                   else if !blanketWriteOk ctx.curScope fi.blanket i then
                     CheckM.fail "E3005" sp s!"blanket isolation violation: cannot write `{f}[{i}, {j}]` in `{repr ctx.curScope}`"
-                  else .ok fi.ty
+                  else do
+                    let _ ← checkClockCompat ctx.curClk fi.clk sp
+                    .ok fi.ty
   | .entityT e i fld =>
       match env.findEntity e with
       | none => CheckM.fail "E3002" sp s!"unknown entity `{e}` in `shear`"
@@ -1470,7 +2083,9 @@ def checkShearTarget (env : ElabEnv) (ctx : LocalCtx) (sp : Span) :
                     CheckM.fail "E3004" sp s!"index variable `{i}` has type `{repr li.ty}`, expected `idx<{ei.dom}>`"
                   else if !blanketWriteOk ctx.curScope ei.blanket i then
                     CheckM.fail "E3005" sp s!"blanket isolation violation: cannot write `{e}[{i}].{fld}` in `{repr ctx.curScope}`"
-                  else .ok fty
+                  else do
+                    let _ ← checkClockCompat ctx.curClk ei.clk sp
+                    .ok fty
   | .entity2T e i j fld =>
       match env.findEntity e with
       | none => CheckM.fail "E3002" sp s!"unknown entity `{e}` in `shear`"
@@ -1491,14 +2106,24 @@ def checkShearTarget (env : ElabEnv) (ctx : LocalCtx) (sp : Span) :
                         CheckM.fail "E3004" sp s!"second index `{j}` has type `{repr lj.ty}`, expected `idx<{d2}>`"
                       else if !blanketWriteOk ctx.curScope ei.blanket i then
                         CheckM.fail "E3005" sp s!"blanket isolation violation: cannot write `{e}[{i}, {j}].{fld}` in `{repr ctx.curScope}`"
-                      else .ok fty
+                      else do
+                        let _ ← checkClockCompat ctx.curClk ei.clk sp
+                        .ok fty
+
+/-- Deterministic context transition after executing a `TypedDynStmt` (used by both `elabDynStmt` and `StmtListSound`). -/
+def nextCtxAfterStmt (ctx : LocalCtx) : TypedDynStmt → LocalCtx
+  | .letS _ _ _ x v =>
+      ctx.pushLocal x v.ty v.clk (isStateBackedTypedExpr ctx v) (exprStateDeps ctx v)
+  | .popChan _ c _ b _ valTy =>
+      ctx.pushLocal b valTy c false []
+  | _ => ctx
 
 mutual
 def elabDynStmt (env : ElabEnv) (ctx : LocalCtx) : DynStmt → CheckM (TypedDynStmt × LocalCtx)
   | .letS sp x e => do
       let te ← inferExpr env ctx e
       let _ ← checkClockCompat ctx.curClk te.clk sp
-      let ctx' := ctx.pushLocal x te.ty te.clk (isStateBackedExpr ctx e)
+      let ctx' ← bindLocalChecked ctx sp x te.ty te.clk (isStateBackedTypedExpr ctx te) (exprStateDeps ctx te) false
       .ok (.letS sp ctx.curClk ctx.curScope x te, ctx')
   | .shear sp tgt op rhs => do
       let tgtTy ← checkShearTarget env ctx sp tgt
@@ -1507,8 +2132,8 @@ def elabDynStmt (env : ElabEnv) (ctx : LocalCtx) : DynStmt → CheckM (TypedDynS
       else do
         let trhs ← checkExpr env ctx tgtTy rhs
         let _ ← checkClockCompat ctx.curClk trhs.clk sp
-        if typedExprMentionsTarget tgt trhs then
-          CheckM.fail "E3008" sp s!"non-bijective `shear`: target `{repr tgt}` appears on RHS"
+        if typedExprMentionsTarget tgt trhs || (exprStateDeps ctx trhs).contains (shearTargetDep tgt) then
+          CheckM.fail "E3008" sp s!"non-bijective `shear`: target `{repr tgt}` (or an alias of it) appears on RHS"
         else
           .ok (.shear sp ctx.curClk ctx.curScope tgt tgtTy op trhs, ctx)
   | .flux sp fn u v q =>
@@ -1518,31 +2143,39 @@ def elabDynStmt (env : ElabEnv) (ctx : LocalCtx) : DynStmt → CheckM (TypedDynS
           if !fi.ty.isNumeric then
             CheckM.fail "E3009" sp s!"`flux` field `{fn}` must have a numeric type, got `{repr fi.ty}`"
           else if !ctx.hasEdgePair u v fi.dom then
-            CheckM.fail "E3009" sp s!"`flux {fn}[{u} -> {v}]` must occur inside `for ({u}, {v}) : Edge` over `{fi.dom}`"
-          else if !blanketWriteOk ctx.curScope fi.blanket u || !blanketWriteOk ctx.curScope fi.blanket v then
-            CheckM.fail "E3005" sp s!"blanket isolation violation: cannot apply `flux` to `{fn}` in `{repr ctx.curScope}`"
-          else do
-            let tq ← checkExpr env ctx fi.ty q
-            let _ ← checkClockCompat ctx.curClk tq.clk sp
-            .ok (.flux sp ctx.curClk ctx.curScope fn u v fi.dom fi.ty tq, ctx)
+            CheckM.fail "E3009" sp s!"`flux {fn}[{u} -> {v}]` must occur inside active `for ({u}, {v}) : Edge` over `{fi.dom}`"
+          else match ctx.findLocal u, ctx.findLocal v with
+          | some lu, some lv =>
+              if lu.ty != .idx fi.dom || lv.ty != .idx fi.dom then
+                CheckM.fail "E3009" sp s!"`flux {fn}[{u} -> {v}]` endpoint variables must have type `idx<{fi.dom}>`"
+              else if !blanketWriteOk ctx.curScope fi.blanket u || !blanketWriteOk ctx.curScope fi.blanket v then
+                CheckM.fail "E3005" sp s!"blanket isolation violation: cannot apply `flux` to `{fn}` in `{repr ctx.curScope}`"
+              else do
+                let _ ← checkClockCompat ctx.curClk fi.clk sp
+                let tq ← checkExpr env ctx fi.ty q
+                let _ ← checkClockCompat ctx.curClk tq.clk sp
+                .ok (.flux sp ctx.curClk ctx.curScope fn u v fi.dom fi.ty tq, ctx)
+          | _, _ => CheckM.fail "E3009" sp s!"`flux {fn}[{u} -> {v}]` references unbound endpoint variable"
   | .forEach sp v dom body =>
       if !env.hasDom dom then
         CheckM.fail "E3002" sp s!"unknown index domain `{dom}` in `for {v}: {dom}`"
       else do
-        let ctx' := ctx.pushLocal v (.idx dom) .always false
+        let ctx' ← bindLocalChecked ctx sp v (.idx dom) .always false [] true
         let tbody ← elabDynStmtList env ctx' body
         .ok (.forEach sp ctx.curClk ctx.curScope v dom tbody, ctx)
   | .forEdge sp u v edgeDom body =>
-      match env.findEdgeDom edgeDom with
+      if u == v then
+        CheckM.fail "E3009" sp s!"`for ({u}, {v})` requires distinct endpoint variable names"
+      else match env.findEdgeDom edgeDom with
       | none => CheckM.fail "E3002" sp s!"unknown neighbor edge domain `{edgeDom}` in `for ({u}, {v}): {edgeDom}`"
       | some edi =>
           if edi.radius > ctx.curLocality then
             CheckM.fail "E3011" sp
               s!"edge domain `{edgeDom}` has radius {edi.radius} exceeding dynamics locality bound {ctx.curLocality}"
           else do
-            let ctx' := {
-              (ctx.pushLocal u (.idx edi.baseDom) .always false).pushLocal v (.idx edi.baseDom) .always false with
-              edgeBindings := (u, v, edi.baseDom) :: ctx.edgeBindings }
+            let ctx1 ← bindLocalChecked ctx sp u (.idx edi.baseDom) .always false [] false
+            let ctx2 ← bindLocalChecked ctx1 sp v (.idx edi.baseDom) .always false [] false
+            let ctx' := { ctx2 with edgeBindings := (u, v, edi.baseDom) :: ctx2.edgeBindings }
             let tbody ← elabDynStmtList env ctx' body
             .ok (.forEdge sp ctx.curClk ctx.curScope u v edgeDom edi.baseDom edi.radius tbody, ctx)
   | .spawn sp p init =>
@@ -1590,8 +2223,8 @@ def elabDynStmt (env : ElabEnv) (ctx : LocalCtx) : DynStmt → CheckM (TypedDynS
           | some ci =>
               if ci.dir != .input then
                 CheckM.fail "E3001" sp s!"cannot `pop` from `@output` channel `{ch}`"
-              else
-                let ctx' := ctx.pushLocal b ci.ty ctx.curClk false
+              else do
+                let ctx' ← bindLocalChecked ctx sp b ci.ty ctx.curClk false [] false
                 .ok (.popChan sp ctx.curClk ctx.curScope b ch ci.ty, ctx')
 
 def elabDynStmtList (env : ElabEnv) (ctx : LocalCtx) : List DynStmt → CheckM (List TypedDynStmt)
@@ -1602,11 +2235,11 @@ def elabDynStmtList (env : ElabEnv) (ctx : LocalCtx) : List DynStmt → CheckM (
       .ok (ts :: more)
 end
 
-/-! ## 7. Top-Level Program Elaborator (`elabDeclProg`) -/
+/-! ## 8. Top-Level Program Elaborator (`elabDeclProg`) -/
 
 def elabStepDecl (env : ElabEnv) (d : StepDecl) : CheckM TypedStepDecl := do
-  let ctx0 : LocalCtx := d.params.foldl (fun c (pn, pty) => c.pushLocal pn pty .always false)
-    { curClk := .always, curScope := .world, curLocality := 0 }
+  let ctx0 : LocalCtx := d.params.foldl (fun c (pn, pty) => c.pushLocal pn pty .always false [])
+    { curClk := .always, curScope := .world, curLocality := 0, pureOnly := true, allowMutate := false }
   let tbody ← checkExpr env ctx0 d.retTy d.body
   .ok { name := d.name, params := d.params, retTy := d.retTy, body := tbody, span := d.span }
 
@@ -1620,7 +2253,10 @@ def elabDynamicsDecl (env : ElabEnv) (d : DynamicsDecl) : CheckM TypedDynamicsDe
     let ctx0 : LocalCtx := {
       curClk := .clk d.clk,
       curScope := scope,
-      curLocality := d.locality }
+      curLocality := d.locality,
+      blanketBound := false,
+      pureOnly := false,
+      allowMutate := true }
     let tbody ← elabDynStmtList env ctx0 d.body
     .ok { name := d.name, clk := d.clk, locality := d.locality, rewind := d.rewind,
           scope := scope, body := tbody, span := d.span }
@@ -1631,7 +2267,7 @@ def elabLawDecl (env : ElabEnv) (d : LawDecl) : CheckM TypedLawDecl := do
     | some c =>
         if (env.findClock c).isSome then .ok (.clk c)
         else CheckM.fail "E3002" d.span s!"unknown clock `{c}` on law `{d.name}`"
-  let ctx0 : LocalCtx := { curClk := .always, curScope := .world }
+  let ctx0 : LocalCtx := { curClk := clk, curScope := .world, pureOnly := false, allowMutate := false }
   let texpr ← checkExpr env ctx0 .bool d.expr
   .ok { name := d.name, clk := clk, expr := texpr, span := d.span }
 
@@ -1641,14 +2277,17 @@ def elabProbeDecl (env : ElabEnv) (d : ProbeDecl) : CheckM TypedProbeDecl := do
     | some c =>
         if (env.findClock c).isSome then .ok (.clk c)
         else CheckM.fail "E3002" d.span s!"unknown clock `{c}` on probe `{d.name}`"
-  let ctx0 : LocalCtx := { curClk := .always, curScope := .world }
+  let ctx0 : LocalCtx := { curClk := clk, curScope := .world, pureOnly := false, allowMutate := false }
   let texpr ← inferExpr env ctx0 d.expr
   .ok { name := d.name, clk := clk, expr := texpr, span := d.span }
 
 def elabTestDecl (env : ElabEnv) (d : TestDecl) : CheckM TypedTestDecl := do
-  let ctx0 : LocalCtx := { curClk := .always, curScope := .world, allowLaws := true }
-  let tasserts ← d.assertions.mapM (checkExpr env ctx0 .bool)
-  .ok { name := d.name, seeds := d.seeds, ticks := d.ticks, assertions := tasserts, span := d.span }
+  if d.seeds == 0 || d.ticks == 0 then
+    CheckM.fail "E3011" d.span s!"test `{d.name}` requires strictly positive `seeds` and `ticks`"
+  else do
+    let ctx0 : LocalCtx := { curClk := .always, curScope := .world, pureOnly := false, allowMutate := false, allowLaws := true }
+    let tasserts ← d.assertions.mapM (checkExpr env ctx0 .bool)
+    .ok { name := d.name, seeds := d.seeds, ticks := d.ticks, assertions := tasserts, span := d.span }
 
 structure ElabItemsAcc where
   steps : List TypedStepDecl := []
@@ -1661,6 +2300,9 @@ def elabWorldItems (env : ElabEnv) (acc : ElabItemsAcc) : List WorldItem → Che
   | [] => .ok acc
   | it :: rest => do
       let acc' ← match it with
+        | .shapeDecl d => do
+            elabShapeDecl d
+            .ok acc
         | .stepDecl d => do
             let ts ← elabStepDecl env d
             .ok { acc with steps := acc.steps ++ [ts] }
@@ -1682,147 +2324,294 @@ def elabWorldItems (env : ElabEnv) (acc : ElabItemsAcc) : List WorldItem → Che
 /-- Elaborate a closed (monomorphized) `DeclProg` into a fully checked `TypedDeclProg`. -/
 def elabDeclProg (p : DeclProg) : CheckM TypedDeclProg := do
   let env1 ← collectDeclsPass1 p.items
-  let env ← collectDeclsPass2 env1 p.items
+  let writerClks := collectWriterClocks p.items
+  let env ← collectDeclsPass2 writerClks env1 p.items
+  validateClocksPass env p.items
+  checkStepGraphAcyclic p.items
   let acc ← elabWorldItems env {} p.items
   .ok {
     name := p.name, env := env, raw := p,
     steps := acc.steps, dynamics := acc.dynamics, laws := acc.laws,
     probes := acc.probes, tests := acc.tests, span := p.span }
 
-/-! ## 8. Non-Vacuous Semantic Soundness Invariants & `elabDeclProg_sound` -/
+/-! ## 9. Non-Vacuous Semantic Soundness Invariants & `elabDeclProg_sound` -/
 
 /-- Every resolved topology in `env` satisfies `SpaceKind.wf = true` (strictly positive cardinality & pow2 Morton). -/
 def TopologiesWF (env : ElabEnv) : Prop :=
   ∀ entry ∈ env.topologies, entry.2.space.wf = true
 
-/- Independent semantic invariant on elaborated `TypedExpr` trees:
-    checks type soundness, `idx<Dom>` domain safety, blanket read isolation, `match` exhaustiveness,
-    and SOAC associativity (`op ≠ .sub`). -/
+/-- Semantic validity of a `TypedExpr.call` target (user `step`, user `shape`, enum variant, or builtin). -/
+def CallSound (env : ElabEnv) (scope : BlanketScope) (pureOnly allowMutate : Bool)
+    (fn : String) (args : List TypedExpr) (resTy : DeclTy) : Prop :=
+  (∃ ptys, env.findStep fn = some (ptys, resTy) ∧ args.map TypedExpr.ty = ptys) ∨
+  (∃ pty, env.findShape fn = some (pty, resTy) ∧ args.map TypedExpr.ty = [pty]) ∨
+  (∃ enm mpty, env.findVariant fn = some (enm, mpty) ∧ resTy = .named enm ∧
+    match mpty with | none => args = [] | some pty => args.map TypedExpr.ty = [pty]) ∨
+  (fn = "sheaf_h1" ∧ pureOnly = false ∧ resTy = .i32 ∧ args.length = 2) ∨
+  ((fn = "abs" ∨ fn = "isqrt") ∧ ∃ a, args = [a] ∧ a.ty.isNumeric = true ∧ resTy = a.ty) ∨
+  ((fn = "min" ∨ fn = "max") ∧ ∃ a b, args = [a, b] ∧ a.ty.isNumeric = true ∧ b.ty = a.ty ∧ resTy = a.ty) ∨
+  (fn = "clamp" ∧ ∃ x lo hi, args = [x, lo, hi] ∧ x.ty.isNumeric = true ∧ lo.ty = x.ty ∧ hi.ty = x.ty ∧ resTy = x.ty) ∨
+  (fn = "xor_bind" ∧ ∃ a b, args = [a, b] ∧ a.ty = .hv4k ∧ b.ty = .hv4k ∧ resTy = .hv4k) ∨
+  (fn = "permute" ∧ ∃ a k, args = [a, k] ∧ a.ty = .hv4k ∧ k.ty.isNumeric = true ∧ resTy = .hv4k) ∨
+  (fn = "bundle_maj" ∧ ∃ a b c, args = [a, b, c] ∧ a.ty = .hv4k ∧ b.ty = .hv4k ∧ c.ty = .hv4k ∧ resTy = .hv4k) ∨
+  (fn = "popcnt" ∧ ∃ a, args = [a] ∧ (a.ty = .hv4k ∨ a.ty.isBitwiseInt = true) ∧ resTy = .u32) ∨
+  (fn = "hamming" ∧ ∃ a b, args = [a, b] ∧ a.ty = .hv4k ∧ b.ty = .hv4k ∧ resTy = .u32) ∨
+  ((fn = "to_fix16" ∨ fn = "to_i32" ∨ fn = "to_u32") ∧ ∃ a, args = [a] ∧
+    (a.ty.isNumeric = true ∨ ∃ d, a.ty = .idx d)) ∨
+  (fn = "ht_get" ∧ pureOnly = false ∧
+    ∃ spT tNm tk ht, args = [.var spT (.named tNm) .always scope tNm, tk] ∧
+      env.findHTable tNm = some ht ∧ tk.ty = ht.keyTy ∧ resTy = ht.valTy ∧
+      blanketHTableReadOk scope ht.blanket = true) ∨
+  (fn = "ht_put" ∧ pureOnly = false ∧ allowMutate = true ∧
+    ∃ spT tNm tk tv ht, args = [.var spT (.named tNm) .always scope tNm, tk, tv] ∧
+      env.findHTable tNm = some ht ∧ tk.ty = ht.keyTy ∧ tv.ty = ht.valTy ∧ resTy = .bool ∧
+      blanketHTableWriteOk scope ht.blanket = true) ∨
+  (fn = "sdf_raymarch" ∧
+    ∃ spS sNm to td ts pTy, args = [.var spS (.named sNm) .always scope sNm, to, td, ts] ∧
+      env.findShape sNm = some (pTy, resTy) ∧ to.ty = pTy ∧ td.ty = pTy ∧ ts.ty.isNumeric = true)
+
+/- Full semantic soundness invariant on elaborated `TypedExpr` trees:
+   checks type soundness, clock compatibility, purity/mutation discipline, `idx<Dom>` domain
+   safety, blanket read/write isolation, `match` exhaustiveness, and SOAC associativity. -/
 mutual
-def ExprSound (env : ElabEnv) : TypedExpr → Prop
-  | .lit _ t _ _ _ => t.isNumeric = true
-  | .boolLit _ _ _ _ | .strLit _ _ _ _ | .var _ _ _ _ _ => True
-  | .vec3Lit _ et _ _ x y z =>
+def ExprSound (env : ElabEnv) (clk : ClockId) (scope : BlanketScope)
+    (pureOnly allowMutate : Bool) : TypedExpr → Prop
+  | .lit _ t c sc _ => t.isNumeric = true ∧ c = .always ∧ sc = scope
+  | .boolLit _ c sc _ | .strLit _ c sc _ => c = .always ∧ sc = scope
+  | .var _ _ c sc _ => ClockId.compat clk c = true ∧ sc = scope
+  | .vec3Lit _ et c sc x y z =>
       et.isNumeric = true ∧ x.ty = et ∧ y.ty = et ∧ z.ty = et ∧
-      ExprSound env x ∧ ExprSound env y ∧ ExprSound env z
-  | .binop _ t _ _ op a b =>
-      a.ty = b.ty ∧ binopResultTy op a.ty = some t ∧ ExprSound env a ∧ ExprSound env b
-  | .unop _ t _ _ op a =>
-      ExprSound env a ∧
+      sc = scope ∧ ClockId.compat clk c = true ∧ ClockId.compat x.clk y.clk = true ∧
+      ExprSound env clk scope pureOnly allowMutate x ∧
+      ExprSound env clk scope pureOnly allowMutate y ∧
+      ExprSound env clk scope pureOnly allowMutate z
+  | .binop _ t c sc op a b =>
+      sc = scope ∧ ClockId.compat clk c = true ∧ ClockId.compat a.clk b.clk = true ∧
+      binopResultTy op a.ty = some t ∧
+      (if op.isShift then b.ty.isNumeric = true else a.ty = b.ty) ∧
+      ExprSound env clk scope pureOnly allowMutate a ∧
+      ExprSound env clk scope pureOnly allowMutate b
+  | .unop _ t c sc op a =>
+      sc = scope ∧ ClockId.compat clk c = true ∧
       match op with
-      | .hold | .prev => t = a.ty
-      | .not => a.ty = .bool ∧ t = .bool
-      | .neg => t = a.ty
-      | .bitNot => t = a.ty
-  | .call _ _ _ _ _ args => ExprListSound env args
-  | .indexGet _ t _ sc arr dom i =>
-      ExprSound env i ∧ i.ty = .idx dom ∧
+      | .hold =>
+          pureOnly = false ∧ c = .always ∧ t = a.ty ∧
+          ExprSound env .always scope false allowMutate a
+      | .prev =>
+          pureOnly = false ∧ t = a.ty ∧
+          ExprSound env clk scope false allowMutate a
+      | .not =>
+          a.ty = .bool ∧ t = .bool ∧
+          ExprSound env clk scope pureOnly allowMutate a
+      | .neg =>
+          t = a.ty ∧ (a.ty.isNumeric = true ∨ ∃ inner, a.ty = .vec3 inner ∧ inner.isNumeric = true) ∧
+          ExprSound env clk scope pureOnly allowMutate a
+      | .bitNot =>
+          t = a.ty ∧ (a.ty.isBitwiseInt = true ∨ a.ty = .hv4k) ∧
+          ExprSound env clk scope pureOnly allowMutate a
+  | .call _ t c sc fn args =>
+      sc = scope ∧ ClockId.compat clk c = true ∧
+      ExprListSound env clk scope pureOnly allowMutate args ∧
+      CallSound env scope pureOnly allowMutate fn args t
+  | .indexGet _ t c sc arr dom i =>
+      pureOnly = false ∧ sc = scope ∧ ClockId.compat clk c = true ∧
+      ExprSound env clk scope false allowMutate i ∧ i.ty = .idx dom ∧
       ∃ fi, env.findField arr = some fi ∧ fi.dom = dom ∧ fi.ty = t ∧
-        blanketReadOk sc fi.blanket i = true
-  | .indexGet2 _ t _ sc arr d1 d2 i1 i2 =>
-      ExprSound env i1 ∧ ExprSound env i2 ∧ i1.ty = .idx d1 ∧ i2.ty = .idx d2 ∧
+        ClockId.compat fi.clk i.clk = true ∧ blanketReadOk scope fi.blanket i = true
+  | .indexGet2 _ t c sc arr d1 d2 i1 i2 =>
+      pureOnly = false ∧ sc = scope ∧ ClockId.compat clk c = true ∧
+      ExprSound env clk scope false allowMutate i1 ∧
+      ExprSound env clk scope false allowMutate i2 ∧
+      i1.ty = .idx d1 ∧ i2.ty = .idx d2 ∧
       ∃ fi, env.findField arr = some fi ∧ env.findProdDom fi.dom = some (d1, d2) ∧ fi.ty = t ∧
-        blanketReadOk sc fi.blanket i1 = true
-  | .entityField _ t _ sc ent dom i fld =>
-      ExprSound env i ∧ i.ty = .idx dom ∧
-      ∃ ei, env.findEntity ent = some ei ∧ ei.dom = dom ∧
-        (ei.fields.find? (fun p => p.1 == fld) = some (fld, t) ∨
-         ∃ p, ei.fields.find? (fun p => p.1 == fld) = some p ∧ p.2 = t) ∧
-        blanketReadOk sc ei.blanket i = true
-  | .entityField2 _ t _ sc ent d1 d2 i1 i2 fld =>
-      ExprSound env i1 ∧ ExprSound env i2 ∧ i1.ty = .idx d1 ∧ i2.ty = .idx d2 ∧
-      ∃ ei, env.findEntity ent = some ei ∧ env.findProdDom ei.dom = some (d1, d2) ∧
-        (∃ p, ei.fields.find? (fun p => p.1 == fld) = some p ∧ p.2 = t) ∧
-        blanketReadOk sc ei.blanket i1 = true
-  | .fieldGet _ _ _ _ b _ => ExprSound env b
-  | .sliceAll _ _ _ sc _ _ _ => sc = .world
-  | .letE _ t _ _ _ v b => b.ty = t ∧ ExprSound env v ∧ ExprSound env b
-  | .ifE _ t _ _ c th el =>
-      c.ty = .bool ∧ th.ty = t ∧ el.ty = t ∧
-      ExprSound env c ∧ ExprSound env th ∧ ExprSound env el
-  | .matchE _ t _ _ s arms =>
-      ExprSound env s ∧ patsExhaustive env s.ty (arms.map Prod.fst) = true ∧
-      ArmListSound env t arms
-  | .repeatE _ t _ _ k _ i b =>
-      0 < k ∧ i.ty = t ∧ b.ty = t ∧ ExprSound env i ∧ ExprSound env b
-  | .foldE _ t _ _ _ dom _ i b =>
-      env.hasDom dom = true ∧ i.ty = t ∧ b.ty = t ∧ ExprSound env i ∧ ExprSound env b
-  | .forExpr _ et _ _ _ dom b =>
-      env.hasDom dom = true ∧ b.ty = et ∧ ExprSound env b
-  | .soacMap _ et _ _ _ dom b =>
-      env.hasDom dom = true ∧ b.ty = et ∧ ExprSound env b
-  | .soacReduce _ t _ _ op i s =>
+        blanketReadOk scope fi.blanket i1 = true
+  | .entityField _ t c sc ent dom i fld =>
+      pureOnly = false ∧ sc = scope ∧ ClockId.compat clk c = true ∧
+      ExprSound env clk scope false allowMutate i ∧ i.ty = .idx dom ∧
+      ∃ ei p, env.findEntity ent = some ei ∧ ei.dom = dom ∧
+        ei.fields.find? (fun q => q.1 == fld) = some p ∧ p.2 = t ∧
+        ClockId.compat ei.clk i.clk = true ∧ blanketReadOk scope ei.blanket i = true
+  | .entityField2 _ t c sc ent d1 d2 i1 i2 fld =>
+      pureOnly = false ∧ sc = scope ∧ ClockId.compat clk c = true ∧
+      ExprSound env clk scope false allowMutate i1 ∧
+      ExprSound env clk scope false allowMutate i2 ∧
+      i1.ty = .idx d1 ∧ i2.ty = .idx d2 ∧
+      ∃ ei p, env.findEntity ent = some ei ∧ env.findProdDom ei.dom = some (d1, d2) ∧
+        ei.fields.find? (fun q => q.1 == fld) = some p ∧ p.2 = t ∧
+        blanketReadOk scope ei.blanket i1 = true
+  | .fieldGet _ t c sc b fld =>
+      sc = scope ∧ ClockId.compat clk c = true ∧
+      ExprSound env clk scope pureOnly allowMutate b ∧
+      ((∃ inner, b.ty = .vec3 inner ∧ (fld = "x" ∨ fld = "y" ∨ fld = "z") ∧ t = inner) ∨
+       (∃ rnm fs p, b.ty = .named rnm ∧ env.findType rnm = some (.recordT fs) ∧
+         fs.find? (fun q => q.1 == fld) = some p ∧ p.2 = t))
+  | .sliceAll _ t c sc ent dom fld =>
+      pureOnly = false ∧ sc = .world ∧ scope = .world ∧ ClockId.compat clk c = true ∧
+      ∃ ei p, env.findEntity ent = some ei ∧ ei.dom = dom ∧ ei.clk = c ∧
+        ei.fields.find? (fun q => q.1 == fld) = some p ∧ p.2 = t
+  | .letE _ t c sc _ v b =>
+      sc = scope ∧ ClockId.compat clk c = true ∧ b.ty = t ∧
+      ExprSound env clk scope pureOnly allowMutate v ∧
+      ExprSound env clk scope pureOnly allowMutate b
+  | .ifE _ t c sc cond th el =>
+      sc = scope ∧ ClockId.compat clk c = true ∧
+      cond.ty = .bool ∧ th.ty = t ∧ el.ty = t ∧
+      ExprSound env clk scope pureOnly allowMutate cond ∧
+      ExprSound env clk scope pureOnly allowMutate th ∧
+      ExprSound env clk scope pureOnly allowMutate el
+  | .matchE _ t c sc s arms =>
+      sc = scope ∧ ClockId.compat clk c = true ∧
+      ExprSound env clk scope pureOnly allowMutate s ∧
+      patsExhaustive env s.ty (arms.map Prod.fst) = true ∧
+      ArmListSound env clk scope pureOnly allowMutate t arms
+  | .repeatE _ t c sc k _ i b =>
+      sc = scope ∧ ClockId.compat clk c = true ∧
+      0 < k ∧ i.ty = t ∧ b.ty = t ∧
+      ExprSound env clk scope pureOnly allowMutate i ∧
+      ExprSound env clk scope pureOnly allowMutate b
+  | .foldE _ t c sc _ dom _ i b =>
+      sc = scope ∧ ClockId.compat clk c = true ∧
+      env.hasDom dom = true ∧ i.ty = t ∧ b.ty = t ∧
+      ExprSound env clk scope pureOnly allowMutate i ∧
+      ExprSound env clk scope pureOnly allowMutate b
+  | .forExpr _ et c sc _ dom b =>
+      sc = scope ∧ ClockId.compat clk c = true ∧
+      env.hasDom dom = true ∧ b.ty = et ∧
+      ExprSound env clk scope pureOnly allowMutate b
+  | .soacMap _ et c sc _ dom b =>
+      sc = scope ∧ ClockId.compat clk c = true ∧
+      env.hasDom dom = true ∧ b.ty = et ∧
+      ExprSound env clk scope pureOnly allowMutate b
+  | .soacReduce _ t c sc op i s =>
+      sc = scope ∧ ClockId.compat clk c = true ∧
       op ≠ .sub ∧ soacOpValidForTy op t = true ∧ i.ty = t ∧ s.ty = t ∧
-      ExprSound env i ∧ ExprSound env s
-  | .soacScan _ t _ _ op i s =>
+      ExprSound env clk scope pureOnly allowMutate i ∧
+      ExprSound env clk scope pureOnly allowMutate s
+  | .soacScan _ t c sc op i s =>
+      sc = scope ∧ ClockId.compat clk c = true ∧
       op ≠ .sub ∧ soacOpValidForTy op t = true ∧ i.ty = t ∧ s.ty = t ∧
-      ExprSound env i ∧ ExprSound env s
-  | .soacScatter _ t _ _ op dst i s =>
+      ExprSound env clk scope pureOnly allowMutate i ∧
+      ExprSound env clk scope pureOnly allowMutate s
+  | .soacScatter _ t c sc op dst i s =>
+      pureOnly = false ∧ allowMutate = true ∧ sc = scope ∧ ClockId.compat clk c = true ∧
       op ≠ .sub ∧ soacOpValidForTy op t = true ∧ s.ty = t ∧
-      ExprSound env i ∧ ExprSound env s ∧
-      ∃ fi, env.findField dst = some fi ∧ fi.ty = t ∧ i.ty = .idx fi.dom
+      ExprSound env clk scope false true i ∧
+      ExprSound env clk scope false true s ∧
+      ∃ fi, env.findField dst = some fi ∧ fi.ty = t ∧ i.ty = .idx fi.dom ∧
+        ClockId.compat clk fi.clk = true ∧ blanketWriteOkExpr scope fi.blanket i = true
 
-def ExprListSound (env : ElabEnv) : List TypedExpr → Prop
+def ExprListSound (env : ElabEnv) (clk : ClockId) (scope : BlanketScope)
+    (pureOnly allowMutate : Bool) : List TypedExpr → Prop
   | [] => True
-  | e :: es => ExprSound env e ∧ ExprListSound env es
+  | e :: es =>
+      ExprSound env clk scope pureOnly allowMutate e ∧
+      ExprListSound env clk scope pureOnly allowMutate es
 
-def ArmListSound (env : ElabEnv) (resTy : DeclTy) : List (DeclPat × TypedExpr) → Prop
+def ArmListSound (env : ElabEnv) (clk : ClockId) (scope : BlanketScope)
+    (pureOnly allowMutate : Bool) (resTy : DeclTy) : List (DeclPat × TypedExpr) → Prop
   | [] => True
-  | (_, e) :: rest => e.ty = resTy ∧ ExprSound env e ∧ ArmListSound env resTy rest
+  | (_, e) :: rest =>
+      e.ty = resTy ∧ ExprSound env clk scope pureOnly allowMutate e ∧
+      ArmListSound env clk scope pureOnly allowMutate resTy rest
 end
 
-/- Independent semantic invariant on elaborated `TypedDynStmt` trees:
-    verifies `ExprSound`, shear bijectivity (`typedExprMentionsTarget = false`),
-    flux conservation (`edgeDom` + numeric field), blanket write isolation,
-    clock compatibility, and locality radius bounds (`radius ≤ loc`). -/
+/-- Explicit target validity for `shear` (existence, `idx<Dom>`, target clock, blanket write isolation). -/
+def ShearTargetSound (env : ElabEnv) (ctx : LocalCtx) : ShearTarget → DeclTy → Prop
+  | .varT v, t =>
+      ∃ lv, ctx.findLocal v = some lv ∧ lv.ty = t ∧ ClockId.compat ctx.curClk lv.clk = true
+  | .fieldT f i, t =>
+      ∃ fi li, env.findField f = some fi ∧ env.findProdDom fi.dom = none ∧
+        ctx.findLocal i = some li ∧ li.ty = .idx fi.dom ∧ fi.ty = t ∧
+        ClockId.compat ctx.curClk fi.clk = true ∧ blanketWriteOk ctx.curScope fi.blanket i = true
+  | .field2T f i j, t =>
+      ∃ fi d1 d2 li lj, env.findField f = some fi ∧ env.findProdDom fi.dom = some (d1, d2) ∧
+        ctx.findLocal i = some li ∧ ctx.findLocal j = some lj ∧
+        li.ty = .idx d1 ∧ lj.ty = .idx d2 ∧ fi.ty = t ∧
+        ClockId.compat ctx.curClk fi.clk = true ∧ blanketWriteOk ctx.curScope fi.blanket i = true
+  | .entityT e i fld, t =>
+      ∃ ei p li, env.findEntity e = some ei ∧ env.findProdDom ei.dom = none ∧
+        ei.fields.find? (fun q => q.1 == fld) = some p ∧ p.2 = t ∧
+        ctx.findLocal i = some li ∧ li.ty = .idx ei.dom ∧
+        ClockId.compat ctx.curClk ei.clk = true ∧ blanketWriteOk ctx.curScope ei.blanket i = true
+  | .entity2T e i j fld, t =>
+      ∃ ei d1 d2 p li lj, env.findEntity e = some ei ∧ env.findProdDom ei.dom = some (d1, d2) ∧
+        ei.fields.find? (fun q => q.1 == fld) = some p ∧ p.2 = t ∧
+        ctx.findLocal i = some li ∧ ctx.findLocal j = some lj ∧
+        li.ty = .idx d1 ∧ lj.ty = .idx d2 ∧
+        ClockId.compat ctx.curClk ei.clk = true ∧ blanketWriteOk ctx.curScope ei.blanket i = true
+
+/- Full semantic soundness invariant on elaborated `TypedDynStmt` trees (threading `LocalCtx`
+   through `nextCtxAfterStmt` so every `shear` alias, `flux` edge binder, `retire` index,
+   and `blanket(a)` anti-shadowing check is non-vacuously verified). -/
 mutual
-def StmtSound (env : ElabEnv) (clk : ClockId) (scope : BlanketScope) (loc : Nat) :
-    TypedDynStmt → Prop
-  | .letS _ c s _ v =>
-      c = clk ∧ s = scope ∧ ClockId.compat clk v.clk = true ∧ ExprSound env v
+def StmtSound (env : ElabEnv) (ctx : LocalCtx) : TypedDynStmt → Prop
+  | .letS _ c s x v =>
+      c = ctx.curClk ∧ s = ctx.curScope ∧ ClockId.compat ctx.curClk v.clk = true ∧
+      ExprSound env ctx.curClk ctx.curScope ctx.pureOnly ctx.allowMutate v ∧
+      (∀ a, ctx.curScope = .agent a → x ≠ a)
   | .shear _ c s tgt tgtTy op rhs =>
-      c = clk ∧ s = scope ∧ ClockId.compat clk rhs.clk = true ∧
+      c = ctx.curClk ∧ s = ctx.curScope ∧ ClockId.compat ctx.curClk rhs.clk = true ∧
+      ShearTargetSound env ctx tgt tgtTy ∧
       shearOpValidForTy op tgtTy = true ∧ rhs.ty = tgtTy ∧
-      typedExprMentionsTarget tgt rhs = false ∧ ExprSound env rhs
+      typedExprMentionsTarget tgt rhs = false ∧
+      (exprStateDeps ctx rhs).contains (shearTargetDep tgt) = false ∧
+      ExprSound env ctx.curClk ctx.curScope ctx.pureOnly ctx.allowMutate rhs
   | .flux _ c s fn u v baseDom fTy q =>
-      c = clk ∧ s = scope ∧ ClockId.compat clk q.clk = true ∧
-      q.ty = fTy ∧ ExprSound env q ∧
-      ∃ fi, env.findField fn = some fi ∧ fi.dom = baseDom ∧ fi.ty = fTy ∧
-        fi.ty.isNumeric = true ∧
-        blanketWriteOk scope fi.blanket u = true ∧ blanketWriteOk scope fi.blanket v = true
-  | .forEach _ c s _ dom body =>
-      c = clk ∧ s = scope ∧ env.hasDom dom = true ∧ StmtListSound env clk scope loc body
-  | .forEdge _ c s _ _ edgeDom baseDom rad body =>
-      c = clk ∧ s = scope ∧ rad ≤ loc ∧
+      c = ctx.curClk ∧ s = ctx.curScope ∧ ClockId.compat ctx.curClk q.clk = true ∧
+      q.ty = fTy ∧ ExprSound env ctx.curClk ctx.curScope ctx.pureOnly ctx.allowMutate q ∧
+      ∃ fi lu lv, env.findField fn = some fi ∧ fi.dom = baseDom ∧ fi.ty = fTy ∧
+        fi.ty.isNumeric = true ∧ ClockId.compat ctx.curClk fi.clk = true ∧
+        ctx.hasEdgePair u v baseDom = true ∧
+        ctx.findLocal u = some lu ∧ lu.ty = .idx baseDom ∧
+        ctx.findLocal v = some lv ∧ lv.ty = .idx baseDom ∧
+        blanketWriteOk ctx.curScope fi.blanket u = true ∧
+        blanketWriteOk ctx.curScope fi.blanket v = true
+  | .forEach _ c s v dom body =>
+      c = ctx.curClk ∧ s = ctx.curScope ∧ env.hasDom dom = true ∧
+      (∀ a, ctx.curScope = .agent a → v = a → ctx.blanketBound = false) ∧
+      StmtListSound env (ctx.pushLocalForEach v (.idx dom)) body
+  | .forEdge _ c s u v edgeDom baseDom rad body =>
+      c = ctx.curClk ∧ s = ctx.curScope ∧ u ≠ v ∧ rad ≤ ctx.curLocality ∧
+      (∀ a, ctx.curScope = .agent a → u ≠ a ∧ v ≠ a) ∧
       (∃ edi, env.findEdgeDom edgeDom = some edi ∧ edi.baseDom = baseDom ∧ edi.radius = rad) ∧
-      StmtListSound env clk scope loc body
+      StmtListSound env (ctx.pushEdgePair u v baseDom) body
   | .spawn _ c s p init =>
-      c = clk ∧ s = scope ∧ scope = .world ∧ ClockId.compat clk init.clk = true ∧
-      (env.findPool p).isSome ∧ ExprSound env init
-  | .retire _ c s p _ =>
-      c = clk ∧ s = scope ∧ scope = .world ∧ (env.findPool p).isSome
+      c = ctx.curClk ∧ s = ctx.curScope ∧ ctx.curScope = .world ∧
+      ClockId.compat ctx.curClk init.clk = true ∧
+      (env.findPool p).isSome ∧
+      ExprSound env ctx.curClk ctx.curScope ctx.pureOnly ctx.allowMutate init
+  | .retire _ c s p idx =>
+      c = ctx.curClk ∧ s = ctx.curScope ∧ ctx.curScope = .world ∧
+      (env.findPool p).isSome ∧
+      ∃ li, ctx.findLocal idx = some li ∧ li.ty = .idx p
   | .pushChan _ c s ch val =>
-      c = clk ∧ s = scope ∧ scope = .world ∧ ClockId.compat clk val.clk = true ∧
-      ExprSound env val ∧
+      c = ctx.curClk ∧ s = ctx.curScope ∧ ctx.curScope = .world ∧
+      ClockId.compat ctx.curClk val.clk = true ∧
+      ExprSound env ctx.curClk ctx.curScope ctx.pureOnly ctx.allowMutate val ∧
       ∃ ci, env.findChannel ch = some ci ∧ ci.dir = .output ∧ val.ty = ci.ty
   | .popChan _ c s _ ch valTy =>
-      c = clk ∧ s = scope ∧ scope = .world ∧
+      c = ctx.curClk ∧ s = ctx.curScope ∧ ctx.curScope = .world ∧
       ∃ ci, env.findChannel ch = some ci ∧ ci.dir = .input ∧ valTy = ci.ty
 
-def StmtListSound (env : ElabEnv) (clk : ClockId) (scope : BlanketScope) (loc : Nat) :
-    List TypedDynStmt → Prop
+def StmtListSound (env : ElabEnv) (ctx : LocalCtx) : List TypedDynStmt → Prop
   | [] => True
-  | st :: rest => StmtSound env clk scope loc st ∧ StmtListSound env clk scope loc rest
+  | st :: rest => StmtSound env ctx st ∧ StmtListSound env (nextCtxAfterStmt ctx st) rest
 end
 
 /-- End-to-end semantic soundness predicate for an elaborated `.Wrela 2.0` world program. -/
 def TypedProgSound (tp : TypedDeclProg) : Prop :=
   TopologiesWF tp.env ∧
-  (∀ st ∈ tp.steps, ExprSound tp.env st.body ∧ st.body.ty = st.retTy) ∧
-  (∀ d ∈ tp.dynamics, StmtListSound tp.env (.clk d.clk) d.scope d.locality d.body) ∧
-  (∀ l ∈ tp.laws, ExprSound tp.env l.expr ∧ l.expr.ty = .bool) ∧
-  (∀ pr ∈ tp.probes, ExprSound tp.env pr.expr) ∧
-  (∀ t ∈ tp.tests, ∀ a ∈ t.assertions, ExprSound tp.env a ∧ a.ty = .bool)
+  (∀ d, .shapeDecl d ∈ tp.raw.items → ShapeDeclSound d) ∧
+  StepGraphAcyclic tp.raw.items ∧
+  (∀ st ∈ tp.steps, ExprSound tp.env .always .world true false st.body ∧ st.body.ty = st.retTy) ∧
+  (∀ d ∈ tp.dynamics, (tp.env.findClock d.clk).isSome ∧
+    StmtListSound tp.env
+      { curClk := .clk d.clk, curScope := d.scope, curLocality := d.locality,
+        blanketBound := false, pureOnly := false, allowMutate := true } d.body) ∧
+  (∀ l ∈ tp.laws, ExprSound tp.env l.clk .world false false l.expr ∧ l.expr.ty = .bool) ∧
+  (∀ pr ∈ tp.probes, ExprSound tp.env pr.clk .world false false pr.expr) ∧
+  (∀ t ∈ tp.tests, 0 < t.seeds ∧ 0 < t.ticks ∧
+    ∀ a ∈ t.assertions, ExprSound tp.env .always .world false false a ∧ a.ty = .bool)
 
 /-! ### Soundness Proof Helpers -/
 
@@ -1846,10 +2635,277 @@ private theorem checkIndexArg_eq {env : ElabEnv} {dom : String} {idx : TypedExpr
       | true => rw [beq_iff_eq.mp heq]
   | _ => rw [ht] at h; simp [CheckM.fail] at h
 
+private theorem declTy_beq_eq : ∀ {a b : DeclTy}, (a == b) = true → a = b
+  | .vec3 a, .vec3 b, h => by have h' : (a == b) = true := h; rw [declTy_beq_eq h']
+  | .fiber8 a, .fiber8 b, h => by have h' : (a == b) = true := h; rw [declTy_beq_eq h']
+  | .idx a, .idx b, h => by have h' : (a == b) = true := h; rw [beq_iff_eq.mp h']
+  | .named a, .named b, h => by have h' : (a == b) = true := h; rw [beq_iff_eq.mp h']
+  | .i8, .i8, _ | .i16, .i16, _ | .i32, .i32, _ | .i64, .i64, _
+  | .u8, .u8, _ | .u16, .u16, _ | .u32, .u32, _ | .u64, .u64, _
+  | .sat8, .sat8, _ | .sat16, .sat16, _ | .sat32, .sat32, _ | .sat64, .sat64, _
+  | .fix16, .fix16, _ | .q15, .q15, _ | .q12, .q12, _ | .bam16, .bam16, _
+  | .bool, .bool, _ | .hv4k, .hv4k, _ | .leech24, .leech24, _ => rfl
+
+private theorem option_declTy_beq_eq {a b : Option DeclTy} (h : (a == b) = true) : a = b := by
+  cases a <;> cases b
+  · rfl
+  · simp at h
+  · simp at h
+  · rename_i x y
+    have h' : (x == y) = true := h
+    rw [declTy_beq_eq h']
+
+private theorem bindLocalChecked_preserves {ctx ctx' : LocalCtx} {sp : Span} {nm : String}
+    {ty : DeclTy} {clk : ClockId} {sb : Bool} {deps : List StateDep} {isFE : Bool}
+    (h : bindLocalChecked ctx sp nm ty clk sb deps isFE = .ok ctx') :
+    ctx'.curClk = ctx.curClk ∧ ctx'.curScope = ctx.curScope ∧
+    ctx'.curLocality = ctx.curLocality ∧ ctx'.pureOnly = ctx.pureOnly ∧
+    ctx'.allowMutate = ctx.allowMutate ∧
+    (isFE = false → ctx' = ctx.pushLocal nm ty clk sb deps ∧ (∀ a, ctx.curScope = .agent a → nm ≠ a)) ∧
+    (isFE = true → clk = .always → sb = false → deps = [] →
+      ctx' = ctx.pushLocalForEach nm ty ∧ (∀ a, ctx.curScope = .agent a → nm = a → ctx.blanketBound = false)) := by
+  unfold bindLocalChecked at h
+  cases hsc : ctx.curScope with
+  | world =>
+      rw [hsc] at h; injection h with hEq; subst hEq
+      refine ⟨rfl, hsc, rfl, rfl, rfl, ?_, ?_⟩
+      · intro _; exact ⟨rfl, fun _ h2 => by cases h2⟩
+      · intro _ hclk hsb hdeps; subst hclk; subst hsb; subst hdeps
+        refine ⟨?_, fun _ h2 _ => by cases h2⟩
+        simp [LocalCtx.pushLocalForEach, LocalCtx.pushLocal, hsc]
+  | agent a =>
+      rw [hsc] at h; dsimp only at h
+      cases hnm : (nm == a) with
+      | false =>
+          rw [hnm] at h; simp only [Bool.false_eq_true, ↓reduceIte] at h
+          injection h with hEq; subst hEq
+          have hne : nm ≠ a := fun heq => by rw [heq] at hnm; simp at hnm
+          refine ⟨rfl, hsc, rfl, rfl, rfl, ?_, ?_⟩
+          · intro _; exact ⟨rfl, fun a' ha => by injection ha with ha'; subst ha'; exact hne⟩
+          · intro _ hclk hsb hdeps; subst hclk; subst hsb; subst hdeps
+            refine ⟨?_, fun a' ha hEq => by injection ha with ha'; subst ha'; exact absurd hEq hne⟩
+            simp [LocalCtx.pushLocalForEach, LocalCtx.pushLocal, hsc, hnm]
+      | true =>
+          rw [hnm] at h; simp only [↓reduceIte] at h
+          have heq : nm = a := beq_iff_eq.mp hnm
+          cases isFE with
+          | false => simp [CheckM.fail] at h
+          | true =>
+              cases hbb : ctx.blanketBound with
+              | true => rw [hbb] at h; simp [CheckM.fail] at h
+              | false =>
+                  rw [hbb] at h; simp only [Bool.true_and, Bool.not_false, ↓reduceIte] at h
+                  injection h with hEq; subst hEq
+                  refine ⟨rfl, hsc, rfl, rfl, rfl, ?_, ?_⟩
+                  · intro hfalse; cases hfalse
+                  · intro _ _ _ _
+                    exact ⟨rfl, fun _ _ _ => rfl⟩
+
+private theorem bindMatchPat_preserves {env : ElabEnv} {ctx ctx' : LocalCtx} {scrutTy : DeclTy}
+    {scrutClk : ClockId} {scrutDeps : List StateDep} {sp : Span} {pat : DeclPat}
+    (h : bindMatchPat env ctx scrutTy scrutClk scrutDeps sp pat = .ok ctx') :
+    ctx'.curClk = ctx.curClk ∧ ctx'.curScope = ctx.curScope ∧
+    ctx'.pureOnly = ctx.pureOnly ∧ ctx'.allowMutate = ctx.allowMutate := by
+  unfold bindMatchPat at h
+  cases pat with
+  | wild => injection h with hEq; subst hEq; exact ⟨rfl, rfl, rfl, rfl⟩
+  | lit _ | boolLit _ =>
+      dsimp only at h; split at h
+      · injection h with hEq; subst hEq; exact ⟨rfl, rfl, rfl, rfl⟩
+      · simp [CheckM.fail] at h
+  | variant vnm mb =>
+      cases scrutTy with
+      | named enm =>
+          dsimp only at h
+          cases hv : env.findVariant vnm with
+          | none => rw [hv] at h; simp [CheckM.fail] at h
+          | some pr =>
+              rcases pr with ⟨vEnum, mPayload⟩
+              rw [hv] at h; dsimp only at h
+              split at h
+              · simp [CheckM.fail] at h
+              · cases mPayload <;> cases mb
+                · injection h with hEq; subst hEq; exact ⟨rfl, rfl, rfl, rfl⟩
+                · simp [CheckM.fail] at h
+                · simp [CheckM.fail] at h
+                · have hp := bindLocalChecked_preserves h
+                  exact ⟨hp.1, hp.2.1, hp.2.2.2.1, hp.2.2.2.2.1⟩
+      | _ => simp [CheckM.fail] at h
+
+private theorem checkShapeExpr_sound (bound : List String) (s : ShapeExpr)
+    (h : checkShapeExpr bound s = .ok ()) : ShapeExprWF bound s := by
+  induction s with
+  | boxS _ _ _ _ | sphereS _ _ => trivial
+  | varS sp nm =>
+      unfold checkShapeExpr at h; split at h
+      · assumption
+      · simp [CheckM.fail] at h
+  | unionS _ a b iha ihb | interS _ a b iha ihb | diffS _ a b iha ihb =>
+      unfold checkShapeExpr at h; simp only [Bind.bind, Except.bind] at h
+      cases ha : checkShapeExpr bound a with
+      | error _ => rw [ha] at h; simp at h
+      | ok _ => rw [ha] at h; exact ⟨iha ha, ihb h⟩
+  | moveS _ a _ _ _ iha | rotorS _ a _ _ _ _ iha =>
+      unfold checkShapeExpr at h; exact iha h
+  | repS sp a rx ry rz iha =>
+      unfold checkShapeExpr at h; split at h
+      · simp [CheckM.fail] at h
+      · rename_i hcond
+        simp only [Bool.or_eq_true, beq_iff_eq] at hcond
+        have h1 : rx ≠ 0 := fun h0 => hcond (Or.inl (Or.inl h0))
+        have h2 : ry ≠ 0 := fun h0 => hcond (Or.inl (Or.inr h0))
+        have h3 : rz ≠ 0 := fun h0 => hcond (Or.inr h0)
+        exact ⟨by omega, by omega, by omega, iha h⟩
+
+private theorem checkShapeLets_sound (paramName : String) (sp : Span)
+    (lets : List (String × ShapeExpr)) (bound bound' : List String)
+    (h : checkShapeLets paramName sp bound lets = .ok bound') :
+    ShapeLetsWF paramName bound lets ∧ bound' = lets.foldl (fun b p => p.1 :: b) bound := by
+  induction lets generalizing bound with
+  | nil =>
+      unfold checkShapeLets at h; injection h with hEq; subst hEq
+      exact ⟨trivial, rfl⟩
+  | cons p rest ih =>
+      rcases p with ⟨nm, s⟩
+      unfold checkShapeLets at h
+      split at h
+      · simp [CheckM.fail] at h
+      · rename_i hcond
+        simp only [Bool.or_eq_true, beq_iff_eq] at hcond
+        have hne : nm ≠ paramName := fun h0 => hcond (Or.inl h0)
+        have hnc : bound.contains nm = false := by
+          cases hc : bound.contains nm with
+          | false => rfl
+          | true => exact absurd (Or.inr hc) hcond
+        simp only [Bind.bind, Except.bind] at h
+        cases hs : checkShapeExpr bound s with
+        | error _ => rw [hs] at h; simp at h
+        | ok _ =>
+            rw [hs] at h
+            have ⟨hrest, hfold⟩ := ih (nm :: bound) h
+            exact ⟨⟨hne, hnc, checkShapeExpr_sound bound s hs, hrest⟩, hfold⟩
+
+private theorem elabShapeDecl_sound (d : ShapeDecl) (h : elabShapeDecl d = .ok ()) :
+    ShapeDeclSound d := by
+  unfold elabShapeDecl at h
+  cases hp : d.paramTy with
+  | vec3 inner =>
+      rw [hp] at h; dsimp only at h
+      cases hnum : inner.isNumeric with
+      | false => rw [hnum] at h; simp [CheckM.fail] at h
+      | true =>
+          rw [hnum] at h; simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte] at h
+          cases hret : d.retTy.isNumeric with
+          | false => rw [hret] at h; simp [CheckM.fail] at h
+          | true =>
+              rw [hret] at h; simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte] at h
+              cases hev : (d.evalArg != d.paramName) with
+              | true => rw [hev] at h; simp [CheckM.fail] at h
+              | false =>
+                  rw [hev] at h; simp only [Bool.false_eq_true, ↓reduceIte, Bind.bind, Except.bind] at h
+                  have hevEq : d.evalArg = d.paramName := by
+                    cases hb : (d.evalArg == d.paramName) with
+                    | true => exact beq_iff_eq.mp hb
+                    | false => simp [bne, hb] at hev
+                  cases hl : checkShapeLets d.paramName d.span [] d.lets with
+                  | error _ => rw [hl] at h; simp at h
+                  | ok bound =>
+                      rw [hl] at h
+                      have ⟨hlwf, hbeq⟩ := checkShapeLets_sound d.paramName d.span d.lets [] bound hl
+                      subst hbeq
+                      exact ⟨⟨inner, hp, hnum⟩, hret, hevEq, hlwf, checkShapeExpr_sound _ d.body h⟩
+  | _ => rw [hp] at h; simp [CheckM.fail] at h
+
+-- Step call-graph acyclicity proof (same DFS invariant as DeclModule.expandImportF_no_path_to_visiting)
+mutual
+private theorem checkStepNodeAcyclicF_no_path :
+    ∀ (fuel : Nat) (g : List (String × Span × List String)) (visiting : List String)
+      (nm : String) (sp : Span),
+      checkStepNodeAcyclicF fuel g visiting nm sp = .ok () →
+      nm ∉ visiting ∧ (∀ v, StepCallPath g nm v → v ∉ (nm :: visiting))
+  | 0, _, _, _, _, h => by simp [checkStepNodeAcyclicF, CheckM.fail] at h
+  | fuel + 1, g, visiting, nm, sp, h => by
+      rw [checkStepNodeAcyclicF] at h
+      cases hmem : visiting.contains nm with
+      | true => rw [hmem] at h; simp [CheckM.fail] at h
+      | false =>
+          rw [hmem] at h; simp only [Bool.false_eq_true, ↓reduceIte] at h
+          have hnotIn : nm ∉ visiting := by
+            intro hm; have := List.contains_iff_mem.mpr hm; rw [this] at hmem; cases hmem
+          cases hfind : g.find? (fun e => e.1 == nm) with
+          | none =>
+              refine ⟨hnotIn, ?_⟩
+              intro v hpath
+              cases hpath with
+              | single hedge | step hedge _ =>
+                  obtain ⟨_, _, hfg, _⟩ := hedge
+                  rw [hfind] at hfg; cases hfg
+          | some entry =>
+              rcases entry with ⟨nm', sp', callees⟩
+              rw [hfind] at h; dsimp only at h
+              refine ⟨hnotIn, ?_⟩
+              intro v hpath
+              cases hpath with
+              | single hedge =>
+                  obtain ⟨sp0, cs0, hfg, hcal0⟩ := hedge
+                  rw [hfind] at hfg; injection hfg with hEq
+                  injection hEq with _ hEq2; injection hEq2 with _ hcsEq; subst hcsEq
+                  exact (checkStepCallListF_no_path fuel g (nm :: visiting) sp callees h v hcal0).1
+              | step hedge hrest =>
+                  obtain ⟨sp0, cs0, hfg, hcal0⟩ := hedge
+                  rw [hfind] at hfg; injection hfg with hEq
+                  injection hEq with _ hEq2; injection hEq2 with _ hcsEq; subst hcsEq
+                  have hsub := (checkStepCallListF_no_path fuel g (nm :: visiting) sp callees h _ hcal0).2 v hrest
+                  intro hv; exact hsub (List.mem_cons_of_mem _ hv)
+
+private theorem checkStepCallListF_no_path :
+    ∀ (fuel : Nat) (g : List (String × Span × List String)) (visiting : List String)
+      (sp : Span) (callees : List String),
+      checkStepCallListF fuel g visiting sp callees = .ok () →
+      ∀ c ∈ callees, c ∉ visiting ∧ (∀ v, StepCallPath g c v → v ∉ (c :: visiting))
+  | _, _, _, _, [], _ => by intro _ hm; cases hm
+  | fuel, g, visiting, sp, c :: rest, h => by
+      simp only [checkStepCallListF, Bind.bind, Except.bind] at h
+      cases h1 : checkStepNodeAcyclicF fuel g visiting c sp with
+      | error _ => rw [h1] at h; simp at h
+      | ok _ =>
+          rw [h1] at h
+          have p1 := checkStepNodeAcyclicF_no_path fuel g visiting c sp h1
+          have p2 := checkStepCallListF_no_path fuel g visiting sp rest h
+          intro x hm; rcases List.mem_cons.mp hm with rfl | hr
+          · exact p1
+          · exact p2 x hr
+end
+
+private theorem checkAllStepsAcyclic_sound (g : List (String × Span × List String))
+    (nodes : List (String × Span × List String))
+    (h : checkAllStepsAcyclic g nodes = .ok ()) :
+    ∀ nm sp cs, (nm, sp, cs) ∈ nodes → ¬ StepCallPath g nm nm := by
+  induction nodes with
+  | nil => intro _ _ _ hm; cases hm
+  | cons nd rest ih =>
+      rcases nd with ⟨nm0, sp0, cs0⟩
+      unfold checkAllStepsAcyclic at h; simp only [Bind.bind, Except.bind] at h
+      cases h1 : checkStepNodeAcyclicF (g.length + 1) g [] nm0 sp0 with
+      | error _ => rw [h1] at h; simp at h
+      | ok _ =>
+          rw [h1] at h
+          intro nm sp cs hm
+          rcases List.mem_cons.mp hm with hEq | hr
+          · injection hEq with hnm _; subst hnm
+            intro hcyc
+            exact (checkStepNodeAcyclicF_no_path (g.length + 1) g [] nm sp0 h1).2 nm hcyc List.mem_cons_self
+          · exact ih h nm sp cs hr
+
+private theorem checkStepGraphAcyclic_sound (items : List WorldItem)
+    (h : checkStepGraphAcyclic items = .ok ()) : StepGraphAcyclic items :=
+  checkAllStepsAcyclic_sound (stepGraphFromItems items) (stepGraphFromItems items) h
+
+/-! ### Pass 1 / Pass 2 Topology Preservation -/
+
 private theorem addDeclName_topologies {env env' : ElabEnv} {nm : String} {sp : Span}
     (h : addDeclName env nm sp = .ok env') : env'.topologies = env.topologies := by
-  unfold addDeclName at h
-  split at h
+  unfold addDeclName at h; split at h
   · simp [CheckM.fail] at h
   · injection h with hEq; subst hEq; rfl
 
@@ -1858,13 +2914,10 @@ private theorem registerEnumVariants_topologies (enumNm : String) (sp : Span)
     (h : registerEnumVariants enumNm sp vs env = .ok env') :
     env'.topologies = env.topologies := by
   induction vs generalizing env with
-  | nil =>
-      unfold registerEnumVariants at h
-      injection h with hEq; subst hEq; rfl
+  | nil => unfold registerEnumVariants at h; injection h with hEq; subst hEq; rfl
   | cons x rest ih =>
       rcases x with ⟨vnm, mty⟩
-      unfold registerEnumVariants at h
-      split at h
+      unfold registerEnumVariants at h; split at h
       · simp [CheckM.fail] at h
       · exact ih { env with variants := (vnm, enumNm, mty) :: env.variants } h
 
@@ -1877,7 +2930,6 @@ private theorem findTopo_wf {env : ElabEnv} {dom : String} {t : Topology}
       rw [hf] at h; simp only [Option.map_some, Option.some.injEq] at h; subst h
       exact hwf entry (List.mem_of_find?_eq_some hf)
 
-/-- Every pool in `env.pools` has a corresponding `.fin cap` topology with `0 < cap`. -/
 def PoolsPos (env : ElabEnv) : Prop :=
   ∀ p ∈ env.pools, 0 < p.2
 
@@ -1894,8 +2946,7 @@ private theorem registerIndexDecl_wf {env env' : ElabEnv} {d : IndexDecl}
     (hwf : TopologiesWF env) (hpos : PoolsPos env)
     (h : registerIndexDecl env d = .ok env') :
     TopologiesWF env' ∧ PoolsPos env' := by
-  unfold registerIndexDecl at h
-  simp only [Bind.bind, Except.bind] at h
+  unfold registerIndexDecl at h; simp only [Bind.bind, Except.bind] at h
   cases ha : addDeclName env d.name d.span with
   | error e => rw [ha] at h; simp at h
   | ok env1 =>
@@ -1923,68 +2974,49 @@ private theorem registerIndexDecl_wf {env env' : ElabEnv} {d : IndexDecl}
                 omega
               · exact hwf1 entry hrest
       | morton2d n =>
-          rw [hk] at h; dsimp only at h
-          split at h
+          rw [hk] at h; dsimp only at h; split at h
           · simp [CheckM.fail] at h
-          · rename_i hcond
-            injection h with hEq; subst hEq
-            refine ⟨?_, hpos1⟩
-            intro entry hmem
+          · rename_i hcond; injection h with hEq; subst hEq
+            refine ⟨?_, hpos1⟩; intro entry hmem
             rcases List.mem_cons.mp hmem with rfl | hrest
             · simp only [Bool.or_eq_true, beq_iff_eq, Bool.not_eq_true'] at hcond
               have hp2 : isPow2 n = true := by
-                cases hp : isPow2 n with
-                | true => rfl
-                | false => exact absurd (Or.inr hp) hcond
+                cases hp : isPow2 n with | true => rfl | false => exact absurd (Or.inr hp) hcond
               simp [SpaceKind.wf, hp2]
             · exact hwf1 entry hrest
       | grid2d nx ny =>
-          rw [hk] at h; dsimp only at h
-          split at h
+          rw [hk] at h; dsimp only at h; split at h
           · simp [CheckM.fail] at h
-          · rename_i hcond
-            injection h with hEq; subst hEq
-            refine ⟨?_, hpos1⟩
-            intro entry hmem
+          · rename_i hcond; injection h with hEq; subst hEq
+            refine ⟨?_, hpos1⟩; intro entry hmem
             rcases List.mem_cons.mp hmem with rfl | hrest
             · simp only [Bool.or_eq_true, beq_iff_eq] at hcond
               have h1 : nx ≠ 0 := fun h0 => hcond (Or.inl h0)
               have h2 : ny ≠ 0 := fun h0 => hcond (Or.inr h0)
-              simp only [SpaceKind.wf, Bool.and_eq_true, decide_eq_true_eq]
-              omega
+              simp only [SpaceKind.wf, Bool.and_eq_true, decide_eq_true_eq]; omega
             · exact hwf1 entry hrest
       | morton3d n =>
-          rw [hk] at h; dsimp only at h
-          split at h
+          rw [hk] at h; dsimp only at h; split at h
           · simp [CheckM.fail] at h
-          · rename_i hcond
-            injection h with hEq; subst hEq
-            refine ⟨?_, hpos1⟩
-            intro entry hmem
+          · rename_i hcond; injection h with hEq; subst hEq
+            refine ⟨?_, hpos1⟩; intro entry hmem
             rcases List.mem_cons.mp hmem with rfl | hrest
             · simp only [Bool.or_eq_true, beq_iff_eq, Bool.not_eq_true'] at hcond
-              have hne : n ≠ 0 := fun h0 => hcond (Or.inl h0)
               have hp2 : isPow2 n = true := by
-                cases hp : isPow2 n with
-                | true => rfl
-                | false => exact absurd (Or.inr hp) hcond
+                cases hp : isPow2 n with | true => rfl | false => exact absurd (Or.inr hp) hcond
               simp [SpaceKind.wf, hp2]
             · exact hwf1 entry hrest
       | grid3d nx ny nz =>
-          rw [hk] at h; dsimp only at h
-          split at h
+          rw [hk] at h; dsimp only at h; split at h
           · simp [CheckM.fail] at h
-          · rename_i hcond
-            injection h with hEq; subst hEq
-            refine ⟨?_, hpos1⟩
-            intro entry hmem
+          · rename_i hcond; injection h with hEq; subst hEq
+            refine ⟨?_, hpos1⟩; intro entry hmem
             rcases List.mem_cons.mp hmem with rfl | hrest
             · simp only [Bool.or_eq_true, beq_iff_eq] at hcond
               have h1 : nx ≠ 0 := fun h0 => hcond (Or.inl (Or.inl h0))
               have h2 : ny ≠ 0 := fun h0 => hcond (Or.inl (Or.inr h0))
               have h3 : nz ≠ 0 := fun h0 => hcond (Or.inr h0)
-              simp only [SpaceKind.wf, Bool.and_eq_true, decide_eq_true_eq]
-              omega
+              simp only [SpaceKind.wf, Bool.and_eq_true, decide_eq_true_eq]; omega
             · exact hwf1 entry hrest
       | prod l r =>
           rw [hk] at h; dsimp only at h
@@ -1994,9 +3026,7 @@ private theorem registerIndexDecl_wf {env env' : ElabEnv} {d : IndexDecl}
                | none => (env1.findPool dom).map SpaceKind.fin) = some sp → sp.wf = true := by
             intro dom sp hs
             cases ht : env1.findTopo dom with
-            | some t =>
-                rw [ht] at hs; injection hs with hEq; subst hEq
-                exact findTopo_wf hwf1 ht
+            | some t => rw [ht] at hs; injection hs with hEq; subst hEq; exact findTopo_wf hwf1 ht
             | none =>
                 rw [ht] at hs
                 cases hp : env1.findPool dom with
@@ -2016,17 +3046,14 @@ private theorem registerIndexDecl_wf {env env' : ElabEnv} {d : IndexDecl}
                 | none => (env1.findPool r).map SpaceKind.fin) with
               | none => rw [hr] at h; simp [CheckM.fail] at h
               | some spR =>
-                  rw [hr] at h; dsimp only at h
-                  injection h with hEq; subst hEq
-                  refine ⟨?_, hpos1⟩
-                  intro entry hmem
+                  rw [hr] at h; dsimp only at h; injection h with hEq; subst hEq
+                  refine ⟨?_, hpos1⟩; intro entry hmem
                   rcases List.mem_cons.mp hmem with rfl | hrest
                   · simp only [SpaceKind.wf, Bool.and_eq_true]
                     exact ⟨hSpaceWF l spL hl, hSpaceWF r spR hr⟩
                   · exact hwf1 entry hrest
       | neighbors b rad bm =>
-          rw [hk] at h; dsimp only at h
-          split at h
+          rw [hk] at h; dsimp only at h; split at h
           · simp [CheckM.fail] at h
           · injection h with hEq; subst hEq; exact ⟨hwf1, hpos1⟩
 
@@ -2036,8 +3063,7 @@ private theorem collectDeclPass1Step_wf {env env' : ElabEnv} {it : WorldItem}
     TopologiesWF env' ∧ PoolsPos env' := by
   have addPreserve : ∀ {e1 e2 : ElabEnv} {nm sp},
       addDeclName e1 nm sp = .ok e2 → e2.topologies = e1.topologies ∧ e2.pools = e1.pools := by
-    intro e1 e2 nm sp ha
-    unfold addDeclName at ha; split at ha
+    intro e1 e2 nm sp ha; unfold addDeclName at ha; split at ha
     · simp [CheckM.fail] at ha
     · injection ha with hEq; subst hEq; exact ⟨rfl, rfl⟩
   unfold collectDeclPass1Step at h
@@ -2049,8 +3075,7 @@ private theorem collectDeclPass1Step_wf {env env' : ElabEnv} {it : WorldItem}
       cases ha : addDeclName env d.name d.span with
       | error e => rw [ha] at h; simp at h
       | ok env1 =>
-          rw [ha] at h; dsimp only at h
-          have ⟨ht1, hp1⟩ := addPreserve ha
+          rw [ha] at h; dsimp only at h; have ⟨ht1, hp1⟩ := addPreserve ha
           cases hz : (d.maxCap == 0) with
           | true => rw [hz] at h; simp [CheckM.fail] at h
           | false =>
@@ -2069,8 +3094,7 @@ private theorem collectDeclPass1Step_wf {env env' : ElabEnv} {it : WorldItem}
       cases ha : addDeclName env d.name d.span with
       | error e => rw [ha] at h; simp at h
       | ok env1 =>
-          rw [ha] at h; dsimp only at h
-          have ⟨ht1, hp1⟩ := addPreserve ha
+          rw [ha] at h; dsimp only at h; have ⟨ht1, hp1⟩ := addPreserve ha
           have hwf1 : TopologiesWF env1 := fun e hm => hwf e (ht1 ▸ hm)
           have hpos1 : PoolsPos env1 := fun e hm => hpos e (hp1 ▸ hm)
           cases hb : d.body with
@@ -2095,8 +3119,7 @@ private theorem collectDeclPass1Step_wf {env env' : ElabEnv} {it : WorldItem}
                         unfold registerEnumVariants at hr; split at hr
                         · simp [CheckM.fail] at hr
                         · exact ih { a with variants := (vnm, d.name, mty) :: a.variants } b hr
-                  have hpEq := hpoolEq vs _ env' h
-                  exact ⟨fun e hm => hwf1 e (htopEq ▸ hm), fun e hm => hpos1 e (hpEq ▸ hm)⟩
+                  exact ⟨fun e hm => hwf1 e (htopEq ▸ hm), fun e hm => hpos1 e (hpoolEq vs _ env' h ▸ hm)⟩
   | clockDecl d | shapeDecl d | dynamicsDecl d | lawDecl d =>
       simp only [Bind.bind, Except.bind] at h
       cases ha : addDeclName env d.name d.span with
@@ -2122,8 +3145,7 @@ private theorem collectDeclPass1Step_wf {env env' : ElabEnv} {it : WorldItem}
       cases ha : addDeclName env d.name d.span with
       | error e => rw [ha] at h; simp at h
       | ok env1 =>
-          rw [ha] at h; dsimp only at h
-          split at h
+          rw [ha] at h; dsimp only at h; split at h
           · simp [CheckM.fail] at h
           · injection h with hEq; subst hEq
             have ⟨ht1, hp1⟩ := addPreserve ha
@@ -2138,8 +3160,7 @@ private theorem collectDeclsPass1Aux_wf (items : List WorldItem) (acc env : Elab
     (hwf : TopologiesWF acc) (hpos : PoolsPos acc)
     (h : collectDeclsPass1Aux acc items = .ok env) : TopologiesWF env := by
   induction items generalizing acc with
-  | nil =>
-      unfold collectDeclsPass1Aux at h; injection h with hEq; subst hEq; exact hwf
+  | nil => unfold collectDeclsPass1Aux at h; injection h with hEq; subst hEq; exact hwf
   | cons it rest ih =>
       unfold collectDeclsPass1Aux at h; simp only [Bind.bind, Except.bind] at h
       cases hs : collectDeclPass1Step acc it with
@@ -2153,8 +3174,9 @@ private theorem collectDeclsPass1_wf (items : List WorldItem) (env : ElabEnv)
     (h : collectDeclsPass1 items = .ok env) : TopologiesWF env :=
   collectDeclsPass1Aux_wf items {} env (fun _ hm => by cases hm) (fun _ hm => by cases hm) h
 
-private theorem collectDeclPass2Step_preserves_topologies (env env' : ElabEnv) (it : WorldItem)
-    (h : collectDeclPass2Step env it = .ok env') : env'.topologies = env.topologies := by
+private theorem collectDeclPass2Step_preserves_topologies (wc : List (String × List String))
+    (env env' : ElabEnv) (it : WorldItem)
+    (h : collectDeclPass2Step wc env it = .ok env') : env'.topologies = env.topologies := by
   unfold collectDeclPass2Step at h
   cases it with
   | typeDecl d =>
@@ -2175,23 +3197,25 @@ private theorem collectDeclPass2Step_preserves_topologies (env env' : ElabEnv) (
       cases ha : addDeclName env d.name d.span with
       | error e => rw [ha] at h; simp at h
       | ok env1 =>
-          rw [ha] at h; dsimp only at h
-          split at h
+          rw [ha] at h; dsimp only at h; split at h
           · simp [CheckM.fail] at h
           · cases ht : checkDeclTyValid env1 d.span d.ty with
             | error e => rw [ht] at h; simp at h
             | ok _ =>
                 rw [ht] at h; dsimp only at h
-                cases hc : resolveStateClk env1 d.clk d.span with
-                | error e => rw [hc] at h; simp at h
-                | ok _ => rw [hc] at h; injection h with hEq; subst hEq; dsimp only; exact addDeclName_topologies ha
+                cases hi : checkFieldInitVal env1 d.ty d.initVal d.span with
+                | error e => rw [hi] at h; simp at h
+                | ok _ =>
+                    rw [hi] at h; dsimp only at h
+                    cases hc : resolveStateClk env1 wc d.name d.clk d.span with
+                    | error e => rw [hc] at h; simp at h
+                    | ok _ => rw [hc] at h; injection h with hEq; subst hEq; dsimp only; exact addDeclName_topologies ha
   | entityDecl d =>
       dsimp only at h; simp only [Bind.bind, Except.bind] at h
       cases ha : addDeclName env d.name d.span with
       | error e => rw [ha] at h; simp at h
       | ok env1 =>
-          rw [ha] at h; dsimp only at h
-          split at h
+          rw [ha] at h; dsimp only at h; split at h
           · simp [CheckM.fail] at h
           · cases hu : checkUniqueNames (d.fields.map Prod.fst) d.span "entity field" with
             | error e => rw [hu] at h; simp at h
@@ -2201,7 +3225,7 @@ private theorem collectDeclPass2Step_preserves_topologies (env env' : ElabEnv) (
                 | error e => rw [hfs] at h; simp at h
                 | ok _ =>
                     rw [hfs] at h; dsimp only at h
-                    cases hc : resolveStateClk env1 d.clk d.span with
+                    cases hc : resolveStateClk env1 wc d.name d.clk d.span with
                     | error e => rw [hc] at h; simp at h
                     | ok _ => rw [hc] at h; injection h with hEq; subst hEq; dsimp only; exact addDeclName_topologies ha
   | htableDecl d =>
@@ -2209,8 +3233,7 @@ private theorem collectDeclPass2Step_preserves_topologies (env env' : ElabEnv) (
       cases ha : addDeclName env d.name d.span with
       | error e => rw [ha] at h; simp at h
       | ok env1 =>
-          rw [ha] at h; dsimp only at h
-          split at h
+          rw [ha] at h; dsimp only at h; split at h
           · simp [CheckM.fail] at h
           · cases hk : checkDeclTyValid env1 d.span d.keyTy with
             | error e => rw [hk] at h; simp at h
@@ -2224,8 +3247,7 @@ private theorem collectDeclPass2Step_preserves_topologies (env env' : ElabEnv) (
       cases ha : addDeclName env d.name d.span with
       | error e => rw [ha] at h; simp at h
       | ok env1 =>
-          rw [ha] at h; dsimp only at h
-          split at h
+          rw [ha] at h; dsimp only at h; split at h
           · simp [CheckM.fail] at h
           · cases ht : checkDeclTyValid env1 d.span d.ty with
             | error e => rw [ht] at h; simp at h
@@ -2248,9 +3270,13 @@ private theorem collectDeclPass2Step_preserves_topologies (env env' : ElabEnv) (
           cases h2 : checkDeclTyValid env d.span d.retTy with
           | error e => rw [h2] at h; simp at h
           | ok _ => rw [h2] at h; injection h with hEq; subst hEq; rfl
+  | cortexDecl d =>
+      dsimp only at h; simp only [Bind.bind, Except.bind] at h
+      cases h1 : checkCortexEntries env d.span d.entries with
+      | error e => rw [h1] at h; simp at h
+      | ok _ => rw [h1] at h; injection h with hEq; subst hEq; rfl
   | bundleDecl d =>
-      dsimp only at h
-      split at h
+      dsimp only at h; split at h
       · simp [CheckM.fail] at h
       · split at h
         · simp [CheckM.fail] at h
@@ -2262,46 +3288,29 @@ private theorem collectDeclPass2Step_preserves_topologies (env env' : ElabEnv) (
       | ok _ => rw [h1] at h; injection h with hEq; subst hEq; rfl
   | _ => dsimp only at h; injection h with hEq; subst hEq; rfl
 
-private theorem collectDeclsPass2_preserves_topologies (env0 : ElabEnv) (items : List WorldItem)
-    (env : ElabEnv) (h : collectDeclsPass2 env0 items = .ok env) :
+private theorem collectDeclsPass2_preserves_topologies (wc : List (String × List String))
+    (env0 : ElabEnv) (items : List WorldItem) (env : ElabEnv)
+    (h : collectDeclsPass2 wc env0 items = .ok env) :
     env.topologies = env0.topologies := by
   induction items generalizing env0 with
-  | nil =>
-      unfold collectDeclsPass2 at h; injection h with hEq; subst hEq; rfl
+  | nil => unfold collectDeclsPass2 at h; injection h with hEq; subst hEq; rfl
   | cons it rest ih =>
       unfold collectDeclsPass2 at h; simp only [Bind.bind, Except.bind] at h
-      cases hs : collectDeclPass2Step env0 it with
+      cases hs : collectDeclPass2Step wc env0 it with
       | error e => rw [hs] at h; simp at h
       | ok env1 =>
           rw [hs] at h; dsimp only at h
-          rw [ih env1 h, collectDeclPass2Step_preserves_topologies env0 env1 it hs]
+          rw [ih env1 h, collectDeclPass2Step_preserves_topologies wc env0 env1 it hs]
 
-private theorem declTy_beq_eq : ∀ {a b : DeclTy}, (a == b) = true → a = b
-  | .vec3 a, .vec3 b, h => by
-      have h' : (a == b) = true := h
-      rw [declTy_beq_eq h']
-  | .fiber8 a, .fiber8 b, h => by
-      have h' : (a == b) = true := h
-      rw [declTy_beq_eq h']
-  | .idx a, .idx b, h => by
-      have h' : (a == b) = true := h
-      rw [beq_iff_eq.mp h']
-  | .named a, .named b, h => by
-      have h' : (a == b) = true := h
-      rw [beq_iff_eq.mp h']
-  | .i8, .i8, _ | .i16, .i16, _ | .i32, .i32, _ | .i64, .i64, _
-  | .u8, .u8, _ | .u16, .u16, _ | .u32, .u32, _ | .u64, .u64, _
-  | .sat8, .sat8, _ | .sat16, .sat16, _ | .sat32, .sat32, _ | .sat64, .sat64, _
-  | .fix16, .fix16, _ | .q15, .q15, _ | .q12, .q12, _ | .bam16, .bam16, _
-  | .bool, .bool, _ | .hv4k, .hv4k, _ | .leech24, .leech24, _ => rfl
+/-! ### Expression Elaboration Soundness (Zero Sorry, Full Strength) -/
 
-/- Expression elaboration soundness (mutual over checkExpr / inferExpr / calls / match arms). -/
-set_option maxHeartbeats 800000 in
+set_option maxHeartbeats 1200000 in
 mutual
 private theorem checkExpr_sound (env : ElabEnv) (ctx : LocalCtx) (expectedTy : DeclTy)
     (e : DeclExpr) (te : TypedExpr)
     (h : checkExpr env ctx expectedTy e = .ok te) :
-    ExprSound env te ∧ te.ty = expectedTy ∧ te.scope = ctx.curScope := by
+    ExprSound env ctx.curClk ctx.curScope ctx.pureOnly ctx.allowMutate te ∧
+    te.ty = expectedTy ∧ te.scope = ctx.curScope ∧ ClockId.compat ctx.curClk te.clk = true := by
   unfold checkExpr at h
   cases e with
   | lit sp n =>
@@ -2311,7 +3320,7 @@ private theorem checkExpr_sound (env : ElabEnv) (ctx : LocalCtx) (expectedTy : D
       | true =>
           rw [hnum] at h; simp only [↓reduceIte] at h
           injection h with hEq; subst hEq
-          exact ⟨hnum, rfl, rfl⟩
+          exact ⟨⟨hnum, rfl, rfl⟩, rfl, rfl, by cases ctx.curClk <;> rfl⟩
   | vec3Lit sp x y z =>
       dsimp only at h
       cases expectedTy with
@@ -2344,13 +3353,360 @@ private theorem checkExpr_sound (env : ElabEnv) (ctx : LocalCtx) (expectedTy : D
                                   cases hc3 : checkClockCompat ctx.curClk c2 sp with
                                   | error _ => rw [hc3] at h; simp at h
                                   | ok _ =>
-                                      rw [hc3] at h; dsimp only at h
-                                      injection h with hEq; subst hEq
-                                      have ⟨sx, txEq, _⟩ := checkExpr_sound env ctx inner x tx hx
-                                      have ⟨sy, tyEq, _⟩ := checkExpr_sound env ctx inner y ty' hy
-                                      have ⟨sz, tzEq, _⟩ := checkExpr_sound env ctx inner z tz hz
-                                      exact ⟨⟨hnum, txEq, tyEq, tzEq, sx, sy, sz⟩, rfl, rfl⟩
+                                      rw [hc3] at h; injection h with hEq; subst hEq
+                                      have ⟨sx, txEq, _, _⟩ := checkExpr_sound env ctx inner x tx hx
+                                      have ⟨sy, tyEq, _, _⟩ := checkExpr_sound env ctx inner y ty' hy
+                                      have ⟨sz, tzEq, _, _⟩ := checkExpr_sound env ctx inner z tz hz
+                                      exact ⟨⟨hnum, txEq, tyEq, tzEq, rfl, checkClockCompat_compat hc3,
+                                              checkClockCompat_compat hc1, sx, sy, sz⟩,
+                                             rfl, rfl, checkClockCompat_compat hc3⟩
       | _ => simp [CheckM.fail] at h
+  | ifE sp cond thn els =>
+      dsimp only at h; simp only [Bind.bind, Except.bind] at h
+      cases hc0 : checkExpr env ctx .bool cond with
+      | error _ => rw [hc0] at h; simp at h
+      | ok tc =>
+          rw [hc0] at h; dsimp only at h
+          cases ht : checkExpr env ctx expectedTy thn with
+          | error _ => rw [ht] at h; simp at h
+          | ok tt =>
+              rw [ht] at h; dsimp only at h
+              cases he : checkExpr env ctx expectedTy els with
+              | error _ => rw [he] at h; simp at h
+              | ok te' =>
+                  rw [he] at h; dsimp only at h
+                  cases hc1 : checkClockCompat tc.clk tt.clk sp with
+                  | error _ => rw [hc1] at h; simp at h
+                  | ok c1 =>
+                      rw [hc1] at h; dsimp only at h
+                      cases hc2 : checkClockCompat c1 te'.clk sp with
+                      | error _ => rw [hc2] at h; simp at h
+                      | ok c2 =>
+                          rw [hc2] at h; dsimp only at h
+                          cases hc3 : checkClockCompat ctx.curClk c2 sp with
+                          | error _ => rw [hc3] at h; simp at h
+                          | ok _ =>
+                              rw [hc3] at h; injection h with hEq; subst hEq
+                              have ⟨sc, hct, _, _⟩ := checkExpr_sound env ctx .bool cond tc hc0
+                              have ⟨st, htt, _, _⟩ := checkExpr_sound env ctx expectedTy thn tt ht
+                              have ⟨se, het, _, _⟩ := checkExpr_sound env ctx expectedTy els te' he
+                              exact ⟨⟨rfl, checkClockCompat_compat hc3, hct, htt, het, sc, st, se⟩,
+                                     rfl, rfl, checkClockCompat_compat hc3⟩
+  | letE sp x v b =>
+      dsimp only at h; simp only [Bind.bind, Except.bind] at h
+      cases hv : inferExpr env ctx v with
+      | error _ => rw [hv] at h; simp at h
+      | ok tv =>
+          rw [hv] at h; dsimp only at h
+          cases hbd : bindLocalChecked ctx sp x tv.ty tv.clk (isStateBackedExpr ctx v) (exprStateDeps ctx tv) false with
+          | error _ => rw [hbd] at h; simp at h
+          | ok ctx' =>
+              rw [hbd] at h; dsimp only at h
+              cases hb : checkExpr env ctx' expectedTy b with
+              | error _ => rw [hb] at h; simp at h
+              | ok tb =>
+                  rw [hb] at h; dsimp only at h
+                  cases hc1 : checkClockCompat tv.clk tb.clk sp with
+                  | error _ => rw [hc1] at h; simp at h
+                  | ok c =>
+                      rw [hc1] at h; dsimp only at h
+                      cases hc2 : checkClockCompat ctx.curClk c sp with
+                      | error _ => rw [hc2] at h; simp at h
+                      | ok _ =>
+                          rw [hc2] at h; injection h with hEq; subst hEq
+                          have ⟨sv, _, _⟩ := inferExpr_sound env ctx v tv hv
+                          have ⟨sb, hbt, _, _⟩ := checkExpr_sound env ctx' expectedTy b tb hb
+                          have hp := bindLocalChecked_preserves hbd
+                          rw [hp.1, hp.2.1, hp.2.2.2.1, hp.2.2.2.2.1] at sb
+                          exact ⟨⟨rfl, checkClockCompat_compat hc2, hbt, sv, sb⟩,
+                                 rfl, rfl, checkClockCompat_compat hc2⟩
+  | matchE sp scrut arms =>
+      dsimp only at h
+      cases arms with
+      | nil => simp [CheckM.fail] at h
+      | cons a0 arest =>
+          simp only [Bind.bind, Except.bind] at h
+          cases hs : inferExpr env ctx scrut with
+          | error _ => rw [hs] at h; simp at h
+          | ok ts =>
+              rw [hs] at h; dsimp only at h
+              cases ha : checkMatchArmsRest env ctx ts.ty ts.clk (exprStateDeps ctx ts) sp expectedTy (a0 :: arest) with
+              | error _ => rw [ha] at h; simp at h
+              | ok res =>
+                  rcases res with ⟨tarms, armsClk⟩
+                  rw [ha] at h; dsimp only at h
+                  cases hexh : patsExhaustive env ts.ty (tarms.map Prod.fst) with
+                  | false => rw [hexh] at h; simp [CheckM.fail] at h
+                  | true =>
+                      rw [hexh] at h; simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte] at h
+                      cases hc1 : checkClockCompat ts.clk armsClk sp with
+                      | error _ => rw [hc1] at h; simp at h
+                      | ok c =>
+                          rw [hc1] at h; dsimp only at h
+                          cases hc2 : checkClockCompat ctx.curClk c sp with
+                          | error _ => rw [hc2] at h; simp at h
+                          | ok _ =>
+                              rw [hc2] at h; injection h with hEq; subst hEq
+                              have ⟨ss, _, _⟩ := inferExpr_sound env ctx scrut ts hs
+                              have har := checkMatchArmsRest_sound env ctx ts.ty ts.clk (exprStateDeps ctx ts) sp expectedTy (a0 :: arest) tarms armsClk ha
+                              exact ⟨⟨rfl, checkClockCompat_compat hc2, ss, hexh, har⟩,
+                                     rfl, rfl, checkClockCompat_compat hc2⟩
+  | repeatE sp k acc init body =>
+      dsimp only at h
+      cases hk : (k == 0) with
+      | true => rw [hk] at h; simp [CheckM.fail] at h
+      | false =>
+          rw [hk] at h; simp only [Bool.false_eq_true, ↓reduceIte, Bind.bind, Except.bind] at h
+          cases hi : checkExpr env ctx expectedTy init with
+          | error _ => rw [hi] at h; simp at h
+          | ok ti =>
+              rw [hi] at h; dsimp only at h
+              cases hbd : bindLocalChecked ctx sp acc expectedTy ti.clk false (exprStateDeps ctx ti) false with
+              | error _ => rw [hbd] at h; simp at h
+              | ok ctx' =>
+                  rw [hbd] at h; dsimp only at h
+                  cases hb : checkExpr env ctx' expectedTy body with
+                  | error _ => rw [hb] at h; simp at h
+                  | ok tb =>
+                      rw [hb] at h; dsimp only at h
+                      cases hc1 : checkClockCompat ti.clk tb.clk sp with
+                      | error _ => rw [hc1] at h; simp at h
+                      | ok c =>
+                          rw [hc1] at h; dsimp only at h
+                          cases hc2 : checkClockCompat ctx.curClk c sp with
+                          | error _ => rw [hc2] at h; simp at h
+                          | ok _ =>
+                              rw [hc2] at h; injection h with hEq; subst hEq
+                              have ⟨si, hit, _, _⟩ := checkExpr_sound env ctx expectedTy init ti hi
+                              have ⟨sb, hbt, _, _⟩ := checkExpr_sound env ctx' expectedTy body tb hb
+                              have hp := bindLocalChecked_preserves hbd
+                              rw [hp.1, hp.2.1, hp.2.2.2.1, hp.2.2.2.2.1] at sb
+                              have hpos : 0 < k := by
+                                have hne : k ≠ 0 := fun h0 => by rw [h0] at hk; simp at hk
+                                omega
+                              exact ⟨⟨rfl, checkClockCompat_compat hc2, hpos, hit, hbt, si, sb⟩,
+                                     rfl, rfl, checkClockCompat_compat hc2⟩
+  | foldE sp v dom acc init body =>
+      dsimp only at h
+      cases hd : env.hasDom dom with
+      | false => rw [hd] at h; simp [CheckM.fail] at h
+      | true =>
+          rw [hd] at h; simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, Bind.bind, Except.bind] at h
+          cases hi : checkExpr env ctx expectedTy init with
+          | error _ => rw [hi] at h; simp at h
+          | ok ti =>
+              rw [hi] at h; dsimp only at h
+              cases hb1 : bindLocalChecked ctx sp v (.idx dom) .always false [] false with
+              | error _ => rw [hb1] at h; simp at h
+              | ok ctx1 =>
+                  rw [hb1] at h; dsimp only at h
+                  cases hb2 : bindLocalChecked ctx1 sp acc expectedTy ti.clk false (exprStateDeps ctx ti) false with
+                  | error _ => rw [hb2] at h; simp at h
+                  | ok ctx' =>
+                      rw [hb2] at h; dsimp only at h
+                      cases hb : checkExpr env ctx' expectedTy body with
+                      | error _ => rw [hb] at h; simp at h
+                      | ok tb =>
+                          rw [hb] at h; dsimp only at h
+                          cases hc1 : checkClockCompat ti.clk tb.clk sp with
+                          | error _ => rw [hc1] at h; simp at h
+                          | ok c =>
+                              rw [hc1] at h; dsimp only at h
+                              cases hc2 : checkClockCompat ctx.curClk c sp with
+                              | error _ => rw [hc2] at h; simp at h
+                              | ok _ =>
+                                  rw [hc2] at h; injection h with hEq; subst hEq
+                                  have ⟨si, hit, _, _⟩ := checkExpr_sound env ctx expectedTy init ti hi
+                                  have ⟨sb, hbt, _, _⟩ := checkExpr_sound env ctx' expectedTy body tb hb
+                                  have hp1 := bindLocalChecked_preserves hb1
+                                  have hp2 := bindLocalChecked_preserves hb2
+                                  rw [hp2.1, hp2.2.1, hp2.2.2.2.1, hp2.2.2.2.2.1,
+                                      hp1.1, hp1.2.1, hp1.2.2.2.1, hp1.2.2.2.2.1] at sb
+                                  exact ⟨⟨rfl, checkClockCompat_compat hc2, hd, hit, hbt, si, sb⟩,
+                                         rfl, rfl, checkClockCompat_compat hc2⟩
+  | unop sp op a =>
+      dsimp only at h
+      cases op with
+      | neg =>
+          dsimp only at h
+          cases hcond : negValidForTy expectedTy with
+          | false => rw [hcond] at h; simp [CheckM.fail] at h
+          | true =>
+              rw [hcond] at h; simp only [↓reduceIte, Bind.bind, Except.bind] at h
+              cases ha : checkExpr env ctx expectedTy a with
+              | error _ => rw [ha] at h; simp at h
+              | ok ta =>
+                  rw [ha] at h; dsimp only at h
+                  cases hc : checkClockCompat ctx.curClk ta.clk sp with
+                  | error _ => rw [hc] at h; simp at h
+                  | ok _ =>
+                      rw [hc] at h; injection h with hEq; subst hEq
+                      have ⟨sa, hta, _, _⟩ := checkExpr_sound env ctx expectedTy a ta ha
+                      have hok : ta.ty.isNumeric = true ∨ ∃ inner, ta.ty = .vec3 inner ∧ inner.isNumeric = true := by
+                        rw [hta]
+                        cases expectedTy with
+                        | vec3 inner => exact Or.inr ⟨inner, rfl, hcond⟩
+                        | _ => exact Or.inl hcond
+                      exact ⟨⟨rfl, checkClockCompat_compat hc, hta.symm, hok, sa⟩,
+                             rfl, rfl, checkClockCompat_compat hc⟩
+      | bitNot =>
+          dsimp only at h
+          cases hcond : (expectedTy.isBitwiseInt || expectedTy == .hv4k) with
+          | false => rw [hcond] at h; simp [CheckM.fail] at h
+          | true =>
+              rw [hcond] at h; simp only [↓reduceIte, Bind.bind, Except.bind] at h
+              cases ha : checkExpr env ctx expectedTy a with
+              | error _ => rw [ha] at h; simp at h
+              | ok ta =>
+                  rw [ha] at h; dsimp only at h
+                  cases hc : checkClockCompat ctx.curClk ta.clk sp with
+                  | error _ => rw [hc] at h; simp at h
+                  | ok _ =>
+                      rw [hc] at h; injection h with hEq; subst hEq
+                      have ⟨sa, hta, _, _⟩ := checkExpr_sound env ctx expectedTy a ta ha
+                      have hok : ta.ty.isBitwiseInt = true ∨ ta.ty = .hv4k := by
+                        rw [hta]
+                        cases h1 : expectedTy.isBitwiseInt with
+                        | true => exact Or.inl rfl
+                        | false =>
+                            rw [h1] at hcond; simp only [Bool.false_or] at hcond
+                            exact Or.inr (declTy_beq_eq hcond)
+                      exact ⟨⟨rfl, checkClockCompat_compat hc, hta.symm, hok, sa⟩,
+                             rfl, rfl, checkClockCompat_compat hc⟩
+      | hold =>
+          dsimp only at h
+          cases hpure : ctx.pureOnly with
+          | true => rw [hpure] at h; simp [CheckM.fail] at h
+          | false =>
+              rw [hpure] at h; simp only [Bool.false_eq_true, ↓reduceIte, Bind.bind, Except.bind] at h
+              split at h
+              · simp at h
+              · rename_i ta ha
+                injection h with hEq; subst hEq
+                have ⟨sa, hta, _, _⟩ := checkExpr_sound env { ctx with curClk := .always, pureOnly := false } expectedTy a ta ha
+                exact ⟨⟨rfl, by cases ctx.curClk <;> rfl, rfl, rfl, hta.symm, sa⟩,
+                       rfl, rfl, by cases ctx.curClk <;> rfl⟩
+      | not =>
+          dsimp only at h
+          cases hne : (expectedTy != .bool) with
+          | true => rw [hne] at h; simp [CheckM.fail] at h
+          | false =>
+              rw [hne] at h; simp only [Bool.false_eq_true, ↓reduceIte, Bind.bind, Except.bind] at h
+              have htyBool : expectedTy = .bool := by
+                cases hb : (expectedTy == .bool) with
+                | true => exact declTy_beq_eq hb
+                | false => simp [bne, hb] at hne
+              cases ha : checkExpr env ctx .bool a with
+              | error _ => rw [ha] at h; simp at h
+              | ok ta =>
+                  rw [ha] at h; dsimp only at h
+                  cases hc : checkClockCompat ctx.curClk ta.clk sp with
+                  | error _ => rw [hc] at h; simp at h
+                  | ok _ =>
+                      rw [hc] at h; injection h with hEq; subst hEq
+                      have ⟨sa, hta, _, _⟩ := checkExpr_sound env ctx .bool a ta ha
+                      exact ⟨⟨rfl, checkClockCompat_compat hc, hta, rfl, sa⟩,
+                             htyBool.symm, rfl, checkClockCompat_compat hc⟩
+      | prev =>
+          dsimp only at h
+          cases hpure : ctx.pureOnly with
+          | true => rw [hpure] at h; simp [CheckM.fail] at h
+          | false =>
+              rw [hpure] at h; simp only [Bool.false_eq_true, ↓reduceIte] at h
+              cases hsb : isStateBackedExpr ctx a with
+              | false => rw [hsb] at h; simp [CheckM.fail] at h
+              | true =>
+                  rw [hsb] at h; simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, Bind.bind, Except.bind] at h
+                  cases ha : checkExpr env ctx expectedTy a with
+                  | error _ => rw [ha] at h; simp at h
+                  | ok ta =>
+                      rw [ha] at h; dsimp only at h
+                      cases hc : checkClockCompat ctx.curClk ta.clk sp with
+                      | error _ => rw [hc] at h; simp at h
+                      | ok _ =>
+                          rw [hc] at h; injection h with hEq; subst hEq
+                          have ⟨sa, hta, _, _⟩ := checkExpr_sound env ctx expectedTy a ta ha
+                          rw [hpure] at sa
+                          exact ⟨⟨rfl, checkClockCompat_compat hc, rfl, hta.symm, sa⟩,
+                                 rfl, rfl, checkClockCompat_compat hc⟩
+  | binop sp op a b =>
+      dsimp only at h
+      cases hpres : (op.preservesTy && (binopResultTy op expectedTy == some expectedTy)) with
+      | true =>
+          rw [hpres] at h; simp only [↓reduceIte, Bind.bind, Except.bind] at h
+          have hpres1 : op.preservesTy = true := (Bool.and_eq_true _ _ |>.mp hpres).1
+          have hresEq : binopResultTy op expectedTy = some expectedTy :=
+            option_declTy_beq_eq (Bool.and_eq_true _ _ |>.mp hpres).2
+          have hnotSh : op.isShift = false := by cases op <;> simp_all [DeclBinOp.preservesTy, DeclBinOp.isShift]
+          cases ha : checkExpr env ctx expectedTy a with
+          | error _ => rw [ha] at h; simp at h
+          | ok ta =>
+              rw [ha] at h; dsimp only at h
+              cases hb : checkExpr env ctx expectedTy b with
+              | error _ => rw [hb] at h; simp at h
+              | ok tb =>
+                  rw [hb] at h; dsimp only at h
+                  cases hc1 : checkClockCompat ta.clk tb.clk sp with
+                  | error _ => rw [hc1] at h; simp at h
+                  | ok c =>
+                      rw [hc1] at h; dsimp only at h
+                      cases hc2 : checkClockCompat ctx.curClk c sp with
+                      | error _ => rw [hc2] at h; simp at h
+                      | ok _ =>
+                          rw [hc2] at h; injection h with hEq; subst hEq
+                          have ⟨sa, hta, _, _⟩ := checkExpr_sound env ctx expectedTy a ta ha
+                          have ⟨sb, htb, _, _⟩ := checkExpr_sound env ctx expectedTy b tb hb
+                          exact ⟨⟨rfl, checkClockCompat_compat hc2, checkClockCompat_compat hc1,
+                                  by rw [hta]; exact hresEq,
+                                  by simp [hnotSh, hta, htb], sa, sb⟩,
+                                 rfl, rfl, checkClockCompat_compat hc2⟩
+      | false =>
+          rw [hpres] at h; simp only [Bool.false_eq_true, ↓reduceIte] at h
+          cases hsh : (op.isShift && (binopResultTy op expectedTy == some expectedTy)) with
+          | true =>
+              rw [hsh] at h; simp only [↓reduceIte, Bind.bind, Except.bind] at h
+              have hsh1 : op.isShift = true := (Bool.and_eq_true _ _ |>.mp hsh).1
+              have hresEq : binopResultTy op expectedTy = some expectedTy :=
+                option_declTy_beq_eq (Bool.and_eq_true _ _ |>.mp hsh).2
+              cases ha : checkExpr env ctx expectedTy a with
+              | error _ => rw [ha] at h; simp at h
+              | ok ta =>
+                  rw [ha] at h; dsimp only at h
+                  cases hb : inferExpr env ctx b with
+                  | error _ => rw [hb] at h; simp at h
+                  | ok tb =>
+                      rw [hb] at h; dsimp only at h
+                      cases hnum : tb.ty.isNumeric with
+                      | false => rw [hnum] at h; simp [CheckM.fail] at h
+                      | true =>
+                          rw [hnum] at h; simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte] at h
+                          cases hc1 : checkClockCompat ta.clk tb.clk sp with
+                          | error _ => rw [hc1] at h; simp at h
+                          | ok c =>
+                              rw [hc1] at h; dsimp only at h
+                              cases hc2 : checkClockCompat ctx.curClk c sp with
+                              | error _ => rw [hc2] at h; simp at h
+                              | ok _ =>
+                                  rw [hc2] at h; injection h with hEq; subst hEq
+                                  have ⟨sa, hta, _, _⟩ := checkExpr_sound env ctx expectedTy a ta ha
+                                  have ⟨sb, _, _⟩ := inferExpr_sound env ctx b tb hb
+                                  exact ⟨⟨rfl, checkClockCompat_compat hc2, checkClockCompat_compat hc1,
+                                          by rw [hta]; exact hresEq,
+                                          by simp [hsh1, hnum], sa, sb⟩,
+                                         rfl, rfl, checkClockCompat_compat hc2⟩
+          | false =>
+              rw [hsh] at h; simp only [Bool.false_eq_true, ↓reduceIte, Bind.bind, Except.bind] at h
+              cases hi : inferExpr env ctx (.binop sp op a b) with
+              | error _ => rw [hi] at h; simp at h
+              | ok te' =>
+                  rw [hi] at h; dsimp only at h
+                  cases heq : (te'.ty == expectedTy) with
+                  | false => rw [heq] at h; simp [CheckM.fail] at h
+                  | true =>
+                      rw [heq] at h; simp only [↓reduceIte] at h
+                      injection h with hEq; subst hEq
+                      have ⟨hs, hsc, hclk⟩ := inferExpr_sound env ctx (.binop sp op a b) te' hi
+                      exact ⟨hs, declTy_beq_eq heq, hsc, hclk⟩
   | _ =>
       simp only [Bind.bind, Except.bind] at h
       cases hi : inferExpr env ctx _ with
@@ -2362,21 +3718,23 @@ private theorem checkExpr_sound (env : ElabEnv) (ctx : LocalCtx) (expectedTy : D
           | true =>
               rw [heq] at h; simp only [↓reduceIte] at h
               injection h with hEq; subst hEq
-              have ⟨hs, hsc⟩ := inferExpr_sound env ctx _ te' hi
-              exact ⟨hs, declTy_beq_eq heq, hsc⟩
+              have ⟨hs, hsc, hclk⟩ := inferExpr_sound env ctx _ te' hi
+              exact ⟨hs, declTy_beq_eq heq, hsc, hclk⟩
 termination_by sizeOf e * 4 + 3
 
 private theorem inferExpr_sound (env : ElabEnv) (ctx : LocalCtx)
     (e : DeclExpr) (te : TypedExpr)
     (h : inferExpr env ctx e = .ok te) :
-    ExprSound env te ∧ te.scope = ctx.curScope := by
+    ExprSound env ctx.curClk ctx.curScope ctx.pureOnly ctx.allowMutate te ∧
+    te.scope = ctx.curScope ∧ ClockId.compat ctx.curClk te.clk = true := by
+  have hAlw : ClockId.compat ctx.curClk .always = true := by cases ctx.curClk <;> rfl
   cases e with
   | lit sp n =>
-      unfold inferExpr at h; injection h with hEq; subst hEq; exact ⟨rfl, rfl⟩
+      unfold inferExpr at h; injection h with hEq; subst hEq; exact ⟨⟨rfl, rfl, rfl⟩, rfl, hAlw⟩
   | boolLit sp b =>
-      unfold inferExpr at h; injection h with hEq; subst hEq; exact ⟨trivial, rfl⟩
+      unfold inferExpr at h; injection h with hEq; subst hEq; exact ⟨⟨rfl, rfl⟩, rfl, hAlw⟩
   | strLit sp s =>
-      unfold inferExpr at h; injection h with hEq; subst hEq; exact ⟨trivial, rfl⟩
+      unfold inferExpr at h; injection h with hEq; subst hEq; exact ⟨⟨rfl, rfl⟩, rfl, hAlw⟩
   | var sp x =>
       unfold inferExpr at h
       cases hl : ctx.findLocal x with
@@ -2384,18 +3742,19 @@ private theorem inferExpr_sound (env : ElabEnv) (ctx : LocalCtx)
           rw [hl] at h; simp only [Bind.bind, Except.bind] at h
           cases hc : checkClockCompat ctx.curClk lv.clk sp with
           | error _ => rw [hc] at h; simp at h
-          | ok _ => rw [hc] at h; injection h with hEq; subst hEq; exact ⟨trivial, rfl⟩
+          | ok _ =>
+              rw [hc] at h; injection h with hEq; subst hEq
+              exact ⟨⟨checkClockCompat_compat hc, rfl⟩, rfl, checkClockCompat_compat hc⟩
       | none =>
           rw [hl] at h; dsimp only at h
           cases hv : env.findVariant x with
           | some p =>
               rw [hv] at h; rcases p with ⟨enm, mp⟩; cases mp with
-              | none => injection h with hEq; subst hEq; exact ⟨trivial, rfl⟩
+              | none => injection h with hEq; subst hEq; exact ⟨⟨hAlw, rfl⟩, rfl, hAlw⟩
               | some _ => simp [CheckM.fail] at h
           | none =>
-              rw [hv] at h; dsimp only at h
-              split at h
-              · injection h with hEq; subst hEq; exact ⟨trivial, rfl⟩
+              rw [hv] at h; dsimp only at h; split at h
+              · injection h with hEq; subst hEq; exact ⟨⟨hAlw, rfl⟩, rfl, hAlw⟩
               · simp [CheckM.fail] at h
   | vec3Lit sp x y z =>
       unfold inferExpr at h; simp only [Bind.bind, Except.bind] at h
@@ -2427,38 +3786,59 @@ private theorem inferExpr_sound (env : ElabEnv) (ctx : LocalCtx)
                               | error _ => rw [hc3] at h; simp at h
                               | ok _ =>
                                   rw [hc3] at h; injection h with hEq; subst hEq
-                                  have ⟨sx, _⟩ := inferExpr_sound env ctx x tx hx
-                                  have ⟨sy, tyEq, _⟩ := checkExpr_sound env ctx tx.ty y ty' hy
-                                  have ⟨sz, tzEq, _⟩ := checkExpr_sound env ctx tx.ty z tz hz
-                                  exact ⟨⟨hnum, rfl, tyEq, tzEq, sx, sy, sz⟩, rfl⟩
+                                  have ⟨sx, _, _⟩ := inferExpr_sound env ctx x tx hx
+                                  have ⟨sy, tyEq, _, _⟩ := checkExpr_sound env ctx tx.ty y ty' hy
+                                  have ⟨sz, tzEq, _, _⟩ := checkExpr_sound env ctx tx.ty z tz hz
+                                  exact ⟨⟨hnum, rfl, tyEq, tzEq, rfl, checkClockCompat_compat hc3,
+                                          checkClockCompat_compat hc1, sx, sy, sz⟩,
+                                         rfl, checkClockCompat_compat hc3⟩
   | unop sp op a =>
       unfold inferExpr at h; simp only [Bind.bind, Except.bind] at h
       cases op with
       | hold =>
-          cases ha : inferExpr env { ctx with curClk := .always } a with
-          | error _ => rw [ha] at h; simp at h
-          | ok ta =>
-              rw [ha] at h; injection h with hEq; subst hEq
-              have ⟨sa, _⟩ := inferExpr_sound env { ctx with curClk := .always } a ta ha
-              exact ⟨⟨sa, rfl⟩, rfl⟩
+          cases hpure : ctx.pureOnly with
+          | true => rw [hpure] at h; simp [CheckM.fail] at h
+          | false =>
+              rw [hpure] at h; simp only [Bool.false_eq_true, ↓reduceIte] at h
+              split at h
+              · simp at h
+              · rename_i ta ha
+                injection h with hEq; subst hEq
+                have ⟨sa, _, _⟩ := inferExpr_sound env { ctx with curClk := .always, pureOnly := false } a ta ha
+                exact ⟨⟨rfl, hAlw, rfl, rfl, rfl, sa⟩, rfl, hAlw⟩
       | prev =>
-          cases hsb : isStateBackedExpr ctx a with
-          | false => rw [hsb] at h; simp [CheckM.fail] at h
-          | true =>
-              rw [hsb] at h; simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte] at h
-              cases ha : inferExpr env ctx a with
-              | error _ => rw [ha] at h; simp at h
-              | ok ta =>
-                  rw [ha] at h; injection h with hEq; subst hEq
-                  have ⟨sa, _⟩ := inferExpr_sound env ctx a ta ha
-                  exact ⟨⟨sa, rfl⟩, rfl⟩
+          cases hpure : ctx.pureOnly with
+          | true => rw [hpure] at h; simp [CheckM.fail] at h
+          | false =>
+              rw [hpure] at h; simp only [Bool.false_eq_true, ↓reduceIte] at h
+              cases hsb : isStateBackedExpr ctx a with
+              | false => rw [hsb] at h; simp [CheckM.fail] at h
+              | true =>
+                  rw [hsb] at h; simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte] at h
+                  cases ha : inferExpr env ctx a with
+                  | error _ => rw [ha] at h; simp at h
+                  | ok ta =>
+                      rw [ha] at h; dsimp only at h
+                      cases hc : checkClockCompat ctx.curClk ta.clk sp with
+                      | error _ => rw [hc] at h; simp at h
+                      | ok _ =>
+                          rw [hc] at h; injection h with hEq; subst hEq
+                          have ⟨sa, _, _⟩ := inferExpr_sound env ctx a ta ha
+                          rw [hpure] at sa
+                          exact ⟨⟨rfl, checkClockCompat_compat hc, rfl, rfl, sa⟩,
+                                 rfl, checkClockCompat_compat hc⟩
       | not =>
           cases ha : checkExpr env ctx .bool a with
           | error _ => rw [ha] at h; simp at h
           | ok ta =>
-              rw [ha] at h; injection h with hEq; subst hEq
-              have ⟨sa, hty, _⟩ := checkExpr_sound env ctx .bool a ta ha
-              exact ⟨⟨sa, hty, rfl⟩, rfl⟩
+              rw [ha] at h; dsimp only at h
+              cases hc : checkClockCompat ctx.curClk ta.clk sp with
+              | error _ => rw [hc] at h; simp at h
+              | ok _ =>
+                  rw [hc] at h; injection h with hEq; subst hEq
+                  have ⟨sa, hty, _, _⟩ := checkExpr_sound env ctx .bool a ta ha
+                  exact ⟨⟨rfl, checkClockCompat_compat hc, hty, rfl, sa⟩,
+                         rfl, checkClockCompat_compat hc⟩
       | neg =>
           cases ha : inferExpr env ctx a with
           | error _ => rw [ha] at h; simp at h
@@ -2468,9 +3848,21 @@ private theorem inferExpr_sound (env : ElabEnv) (ctx : LocalCtx)
               | false => rw [hcond] at h; simp [CheckM.fail] at h
               | true =>
                   rw [hcond] at h; simp only [↓reduceIte] at h
-                  injection h with hEq; subst hEq
-                  have ⟨sa, _⟩ := inferExpr_sound env ctx a ta ha
-                  exact ⟨⟨sa, rfl⟩, rfl⟩
+                  cases hc : checkClockCompat ctx.curClk ta.clk sp with
+                  | error _ => rw [hc] at h; simp at h
+                  | ok _ =>
+                      rw [hc] at h; injection h with hEq; subst hEq
+                      have ⟨sa, _, _⟩ := inferExpr_sound env ctx a ta ha
+                      have hok : ta.ty.isNumeric = true ∨ ∃ inner, ta.ty = .vec3 inner ∧ inner.isNumeric = true := by
+                        cases h1 : ta.ty.isNumeric with
+                        | true => exact Or.inl rfl
+                        | false =>
+                            rw [h1] at hcond; simp only [Bool.false_or] at hcond
+                            cases ht : ta.ty with
+                            | vec3 inner => rw [ht] at hcond; exact Or.inr ⟨inner, rfl, hcond⟩
+                            | _ => rw [ht] at hcond; simp at hcond
+                      exact ⟨⟨rfl, checkClockCompat_compat hc, rfl, hok, sa⟩,
+                             rfl, checkClockCompat_compat hc⟩
       | bitNot =>
           cases ha : inferExpr env ctx a with
           | error _ => rw [ha] at h; simp at h
@@ -2480,158 +3872,144 @@ private theorem inferExpr_sound (env : ElabEnv) (ctx : LocalCtx)
               | false => rw [hcond] at h; simp [CheckM.fail] at h
               | true =>
                   rw [hcond] at h; simp only [↓reduceIte] at h
-                  injection h with hEq; subst hEq
-                  have ⟨sa, _⟩ := inferExpr_sound env ctx a ta ha
-                  exact ⟨⟨sa, rfl⟩, rfl⟩
+                  cases hc : checkClockCompat ctx.curClk ta.clk sp with
+                  | error _ => rw [hc] at h; simp at h
+                  | ok _ =>
+                      rw [hc] at h; injection h with hEq; subst hEq
+                      have ⟨sa, _, _⟩ := inferExpr_sound env ctx a ta ha
+                      have hok : ta.ty.isBitwiseInt = true ∨ ta.ty = .hv4k := by
+                        cases h1 : ta.ty.isBitwiseInt with
+                        | true => exact Or.inl rfl
+                        | false =>
+                            rw [h1] at hcond; simp only [Bool.false_or] at hcond
+                            exact Or.inr (declTy_beq_eq hcond)
+                      exact ⟨⟨rfl, checkClockCompat_compat hc, rfl, hok, sa⟩,
+                             rfl, checkClockCompat_compat hc⟩
   | binop sp op a b =>
-      unfold inferExpr at h; simp only [Bind.bind, Except.bind] at h
-      cases hp : inferLitPair env ctx a b with
-      | error _ => rw [hp] at h; simp at h
-      | ok p =>
-          rw [hp] at h; dsimp only at h
-          have ⟨htyEq, sa, sb⟩ := inferLitPair_sound env ctx a b p hp
-          cases hc1 : checkClockCompat p.1.clk p.2.clk sp with
-          | error _ => rw [hc1] at h; simp at h
-          | ok c =>
-              rw [hc1] at h; dsimp only at h
-              cases hc2 : checkClockCompat ctx.curClk c sp with
-              | error _ => rw [hc2] at h; simp at h
-              | ok _ =>
-                  rw [hc2] at h; dsimp only at h
-                  cases hres : binopResultTy op p.1.ty with
-                  | none => rw [hres] at h; simp [CheckM.fail] at h
-                  | some resTy =>
-                      rw [hres] at h; injection h with hEq; subst hEq
-                      exact ⟨⟨htyEq, hres, sa, sb⟩, rfl⟩
+      unfold inferExpr at h
+      cases hsh : op.isShift with
+      | true =>
+          rw [hsh] at h; simp only [↓reduceIte, Bind.bind, Except.bind] at h
+          cases ha : inferExpr env ctx a with
+          | error _ => rw [ha] at h; simp at h
+          | ok ta =>
+              rw [ha] at h; dsimp only at h
+              cases hb : inferExpr env ctx b with
+              | error _ => rw [hb] at h; simp at h
+              | ok tb =>
+                  rw [hb] at h; dsimp only at h
+                  cases hnum : tb.ty.isNumeric with
+                  | false => rw [hnum] at h; simp [CheckM.fail] at h
+                  | true =>
+                      rw [hnum] at h; simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte] at h
+                      cases hc1 : checkClockCompat ta.clk tb.clk sp with
+                      | error _ => rw [hc1] at h; simp at h
+                      | ok c =>
+                          rw [hc1] at h; dsimp only at h
+                          cases hc2 : checkClockCompat ctx.curClk c sp with
+                          | error _ => rw [hc2] at h; simp at h
+                          | ok _ =>
+                              rw [hc2] at h; dsimp only at h
+                              cases hres : binopResultTy op ta.ty with
+                              | none => rw [hres] at h; simp [CheckM.fail] at h
+                              | some resTy =>
+                                  rw [hres] at h; injection h with hEq; subst hEq
+                                  have ⟨sa, _, _⟩ := inferExpr_sound env ctx a ta ha
+                                  have ⟨sb, _, _⟩ := inferExpr_sound env ctx b tb hb
+                                  exact ⟨⟨rfl, checkClockCompat_compat hc2, checkClockCompat_compat hc1,
+                                          hres, by simp [hsh, hnum], sa, sb⟩,
+                                         rfl, checkClockCompat_compat hc2⟩
+      | false =>
+          rw [hsh] at h; simp only [Bool.false_eq_true, ↓reduceIte, Bind.bind, Except.bind] at h
+          cases hp : inferLitPair env ctx a b with
+          | error _ => rw [hp] at h; simp at h
+          | ok p =>
+              rw [hp] at h; dsimp only at h
+              have ⟨htyEq, sa, sb⟩ := inferLitPair_sound env ctx a b p hp
+              cases hc1 : checkClockCompat p.1.clk p.2.clk sp with
+              | error _ => rw [hc1] at h; simp at h
+              | ok c =>
+                  rw [hc1] at h; dsimp only at h
+                  cases hc2 : checkClockCompat ctx.curClk c sp with
+                  | error _ => rw [hc2] at h; simp at h
+                  | ok _ =>
+                      rw [hc2] at h; dsimp only at h
+                      cases hres : binopResultTy op p.1.ty with
+                      | none => rw [hres] at h; simp [CheckM.fail] at h
+                      | some resTy =>
+                          rw [hres] at h; injection h with hEq; subst hEq
+                          exact ⟨⟨rfl, checkClockCompat_compat hc2, checkClockCompat_compat hc1,
+                                  hres, by simp [hsh, htyEq], sa, sb⟩,
+                                 rfl, checkClockCompat_compat hc2⟩
   | fieldGet sp b fld =>
       unfold inferExpr at h; simp only [Bind.bind, Except.bind] at h
       cases hb : inferExpr env ctx b with
       | error _ => rw [hb] at h; simp at h
       | ok tb =>
           rw [hb] at h; dsimp only at h
-          have ⟨sb, _⟩ := inferExpr_sound env ctx b tb hb
-          cases ht : tb.ty with
-          | vec3 inner =>
-              rw [ht] at h; dsimp only at h
-              cases hxyz : (fld == "x" || fld == "y" || fld == "z") with
-              | true => rw [hxyz] at h; simp only [↓reduceIte] at h; injection h with hEq; subst hEq; exact ⟨sb, rfl⟩
-              | false => rw [hxyz] at h; simp [CheckM.fail] at h
-          | named rnm =>
-              rw [ht] at h; dsimp only at h
-              cases hty : env.findType rnm with
-              | some tbody =>
-                  rw [hty] at h
-                  cases tbody with
-                  | recordT fs =>
-                      dsimp only at h
-                      cases hfl : fs.find? (fun p => p.1 == fld) with
-                      | some pr => rw [hfl] at h; injection h with hEq; subst hEq; exact ⟨sb, rfl⟩
-                      | none => rw [hfl] at h; simp [CheckM.fail] at h
-                  | enumT _ => simp [CheckM.fail] at h
-              | none => rw [hty] at h; simp [CheckM.fail] at h
-          | _ => rw [ht] at h; simp [CheckM.fail] at h
+          cases hc : checkClockCompat ctx.curClk tb.clk sp with
+          | error _ => rw [hc] at h; simp at h
+          | ok _ =>
+              rw [hc] at h; dsimp only at h
+              have ⟨sb, _, _⟩ := inferExpr_sound env ctx b tb hb
+              cases ht : tb.ty with
+              | vec3 inner =>
+                  rw [ht] at h; dsimp only at h
+                  cases hxyz : (fld == "x" || fld == "y" || fld == "z") with
+                  | false => rw [hxyz] at h; simp [CheckM.fail] at h
+                  | true =>
+                      rw [hxyz] at h; simp only [↓reduceIte] at h
+                      injection h with hEq; subst hEq
+                      have hdisj : fld = "x" ∨ fld = "y" ∨ fld = "z" := by
+                        simp only [Bool.or_eq_true, beq_iff_eq] at hxyz
+                        rcases hxyz with (h1 | h2) | h3
+                        · exact Or.inl h1
+                        · exact Or.inr (Or.inl h2)
+                        · exact Or.inr (Or.inr h3)
+                      exact ⟨⟨rfl, checkClockCompat_compat hc, sb, Or.inl ⟨inner, ht, hdisj, rfl⟩⟩,
+                             rfl, checkClockCompat_compat hc⟩
+              | named rnm =>
+                  rw [ht] at h; dsimp only at h
+                  cases hty : env.findType rnm with
+                  | none => rw [hty] at h; simp [CheckM.fail] at h
+                  | some tbody =>
+                      rw [hty] at h
+                      cases tbody with
+                      | enumT _ => simp [CheckM.fail] at h
+                      | recordT fs =>
+                          dsimp only at h
+                          cases hfl : fs.find? (fun p => p.1 == fld) with
+                          | none => rw [hfl] at h; simp [CheckM.fail] at h
+                          | some pr =>
+                              rw [hfl] at h; injection h with hEq; subst hEq
+                              exact ⟨⟨rfl, checkClockCompat_compat hc, sb, Or.inr ⟨rnm, fs, pr, ht, hty, hfl, rfl⟩⟩,
+                                     rfl, checkClockCompat_compat hc⟩
+              | _ => rw [ht] at h; simp [CheckM.fail] at h
   | indexGet sp arr idx =>
       unfold inferExpr at h
-      cases hf : env.findField arr with
-      | none => rw [hf] at h; simp [CheckM.fail] at h
-      | some fi =>
-          rw [hf] at h; dsimp only at h
-          split at h
-          · simp [CheckM.fail] at h
-          · simp only [Bind.bind, Except.bind] at h
-            cases hi : inferExpr env ctx idx with
-            | error _ => rw [hi] at h; simp at h
-            | ok ti =>
-                rw [hi] at h; dsimp only at h
-                cases hidx : checkIndexArg env fi.dom ti idx.span with
-                | error _ => rw [hidx] at h; simp at h
-                | ok _ =>
-                    rw [hidx] at h; dsimp only at h
-                    cases hbk : blanketReadOk ctx.curScope fi.blanket ti with
-                    | false => rw [hbk] at h; simp [CheckM.fail] at h
-                    | true =>
-                        rw [hbk] at h; simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte] at h
-                        cases hc1 : checkClockCompat fi.clk ti.clk sp with
-                        | error _ => rw [hc1] at h; simp at h
-                        | ok c =>
-                            rw [hc1] at h; dsimp only at h
-                            cases hc2 : checkClockCompat ctx.curClk c sp with
-                            | error _ => rw [hc2] at h; simp at h
-                            | ok _ =>
-                                rw [hc2] at h; injection h with hEq; subst hEq
-                                have ⟨si, _⟩ := inferExpr_sound env ctx idx ti hi
-                                exact ⟨⟨si, checkIndexArg_eq hidx, fi, hf, rfl, rfl, hbk⟩, rfl⟩
-  | indexGet2 sp arr i1 i2 =>
-      unfold inferExpr at h
-      cases hf : env.findField arr with
-      | none => rw [hf] at h; simp [CheckM.fail] at h
-      | some fi =>
-          rw [hf] at h; dsimp only at h
-          cases hp : env.findProdDom fi.dom with
-          | none => rw [hp] at h; simp [CheckM.fail] at h
-          | some pr =>
-              rcases pr with ⟨d1, d2⟩
-              rw [hp] at h; simp only [Bind.bind, Except.bind] at h
-              cases hi1 : inferExpr env ctx i1 with
-              | error _ => rw [hi1] at h; simp at h
-              | ok t1 =>
-                  rw [hi1] at h; dsimp only at h
-                  cases hi2 : inferExpr env ctx i2 with
-                  | error _ => rw [hi2] at h; simp at h
-                  | ok t2 =>
-                      rw [hi2] at h; dsimp only at h
-                      cases h1 : checkIndexArg env d1 t1 i1.span with
-                      | error _ => rw [h1] at h; simp at h
-                      | ok _ =>
-                          rw [h1] at h; dsimp only at h
-                          cases h2 : checkIndexArg env d2 t2 i2.span with
-                          | error _ => rw [h2] at h; simp at h
-                          | ok _ =>
-                              rw [h2] at h; dsimp only at h
-                              cases hbk : blanketReadOk ctx.curScope fi.blanket t1 with
-                              | false => rw [hbk] at h; simp [CheckM.fail] at h
-                              | true =>
-                                  rw [hbk] at h; simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte] at h
-                                  cases hc1 : checkClockCompat fi.clk t1.clk sp with
-                                  | error _ => rw [hc1] at h; simp at h
-                                  | ok c1 =>
-                                      rw [hc1] at h; dsimp only at h
-                                      cases hc2 : checkClockCompat c1 t2.clk sp with
-                                      | error _ => rw [hc2] at h; simp at h
-                                      | ok c2 =>
-                                          rw [hc2] at h; dsimp only at h
-                                          cases hc3 : checkClockCompat ctx.curClk c2 sp with
-                                          | error _ => rw [hc3] at h; simp at h
-                                          | ok _ =>
-                                              rw [hc3] at h; injection h with hEq; subst hEq
-                                              have ⟨s1, _⟩ := inferExpr_sound env ctx i1 t1 hi1
-                                              have ⟨s2, _⟩ := inferExpr_sound env ctx i2 t2 hi2
-                                              exact ⟨⟨s1, s2, checkIndexArg_eq h1, checkIndexArg_eq h2, fi, hf, hp, rfl, hbk⟩, rfl⟩
-  | entityField sp ent idx fld =>
-      unfold inferExpr at h
-      cases he : env.findEntity ent with
-      | none => rw [he] at h; simp [CheckM.fail] at h
-      | some ei =>
-          rw [he] at h; dsimp only at h
-          split at h
-          · simp [CheckM.fail] at h
-          · cases hfl : ei.fields.find? (fun p => p.1 == fld) with
-            | none => rw [hfl] at h; simp [CheckM.fail] at h
-            | some pr =>
-                rw [hfl] at h; simp only [Bind.bind, Except.bind] at h
+      cases hpure : ctx.pureOnly with
+      | true => rw [hpure] at h; simp [CheckM.fail] at h
+      | false =>
+          rw [hpure] at h; simp only [Bool.false_eq_true, ↓reduceIte] at h
+          cases hf : env.findField arr with
+          | none => rw [hf] at h; simp [CheckM.fail] at h
+          | some fi =>
+              rw [hf] at h; dsimp only at h; split at h
+              · simp [CheckM.fail] at h
+              · simp only [Bind.bind, Except.bind] at h
                 cases hi : inferExpr env ctx idx with
                 | error _ => rw [hi] at h; simp at h
                 | ok ti =>
                     rw [hi] at h; dsimp only at h
-                    cases hidx : checkIndexArg env ei.dom ti idx.span with
+                    cases hidx : checkIndexArg env fi.dom ti idx.span with
                     | error _ => rw [hidx] at h; simp at h
                     | ok _ =>
                         rw [hidx] at h; dsimp only at h
-                        cases hbk : blanketReadOk ctx.curScope ei.blanket ti with
+                        cases hbk : blanketReadOk ctx.curScope fi.blanket ti with
                         | false => rw [hbk] at h; simp [CheckM.fail] at h
                         | true =>
                             rw [hbk] at h; simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte] at h
-                            cases hc1 : checkClockCompat ei.clk ti.clk sp with
+                            cases hc1 : checkClockCompat fi.clk ti.clk sp with
                             | error _ => rw [hc1] at h; simp at h
                             | ok c =>
                                 rw [hc1] at h; dsimp only at h
@@ -2639,23 +4017,26 @@ private theorem inferExpr_sound (env : ElabEnv) (ctx : LocalCtx)
                                 | error _ => rw [hc2] at h; simp at h
                                 | ok _ =>
                                     rw [hc2] at h; injection h with hEq; subst hEq
-                                    have ⟨si, _⟩ := inferExpr_sound env ctx idx ti hi
-                                    exact ⟨⟨si, checkIndexArg_eq hidx, ei, he, rfl, Or.inr ⟨pr, hfl, rfl⟩, hbk⟩, rfl⟩
-  | entityField2 sp ent i1 i2 fld =>
+                                    have ⟨si, _, _⟩ := inferExpr_sound env ctx idx ti hi
+                                    rw [hpure] at si
+                                    exact ⟨⟨rfl, rfl, checkClockCompat_compat hc2, si, checkIndexArg_eq hidx,
+                                            fi, hf, rfl, rfl, checkClockCompat_compat hc1, hbk⟩,
+                                           rfl, checkClockCompat_compat hc2⟩
+  | indexGet2 sp arr i1 i2 =>
       unfold inferExpr at h
-      cases he : env.findEntity ent with
-      | none => rw [he] at h; simp [CheckM.fail] at h
-      | some ei =>
-          rw [he] at h; dsimp only at h
-          cases hp : env.findProdDom ei.dom with
-          | none => rw [hp] at h; simp [CheckM.fail] at h
-          | some pd =>
-              rcases pd with ⟨d1, d2⟩
-              rw [hp] at h; dsimp only at h
-              cases hfl : ei.fields.find? (fun p => p.1 == fld) with
-              | none => rw [hfl] at h; simp [CheckM.fail] at h
+      cases hpure : ctx.pureOnly with
+      | true => rw [hpure] at h; simp [CheckM.fail] at h
+      | false =>
+          rw [hpure] at h; simp only [Bool.false_eq_true, ↓reduceIte] at h
+          cases hf : env.findField arr with
+          | none => rw [hf] at h; simp [CheckM.fail] at h
+          | some fi =>
+              rw [hf] at h; dsimp only at h
+              cases hp : env.findProdDom fi.dom with
+              | none => rw [hp] at h; simp [CheckM.fail] at h
               | some pr =>
-                  rw [hfl] at h; simp only [Bind.bind, Except.bind] at h
+                  rcases pr with ⟨d1, d2⟩
+                  rw [hp] at h; simp only [Bind.bind, Except.bind] at h
                   cases hi1 : inferExpr env ctx i1 with
                   | error _ => rw [hi1] at h; simp at h
                   | ok t1 =>
@@ -2672,11 +4053,11 @@ private theorem inferExpr_sound (env : ElabEnv) (ctx : LocalCtx)
                               | error _ => rw [h2] at h; simp at h
                               | ok _ =>
                                   rw [h2] at h; dsimp only at h
-                                  cases hbk : blanketReadOk ctx.curScope ei.blanket t1 with
+                                  cases hbk : blanketReadOk ctx.curScope fi.blanket t1 with
                                   | false => rw [hbk] at h; simp [CheckM.fail] at h
                                   | true =>
                                       rw [hbk] at h; simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte] at h
-                                      cases hc1 : checkClockCompat ei.clk t1.clk sp with
+                                      cases hc1 : checkClockCompat fi.clk t1.clk sp with
                                       | error _ => rw [hc1] at h; simp at h
                                       | ok c1 =>
                                           rw [hc1] at h; dsimp only at h
@@ -2688,48 +4069,170 @@ private theorem inferExpr_sound (env : ElabEnv) (ctx : LocalCtx)
                                               | error _ => rw [hc3] at h; simp at h
                                               | ok _ =>
                                                   rw [hc3] at h; injection h with hEq; subst hEq
-                                                  have ⟨s1, _⟩ := inferExpr_sound env ctx i1 t1 hi1
-                                                  have ⟨s2, _⟩ := inferExpr_sound env ctx i2 t2 hi2
-                                                  exact ⟨⟨s1, s2, checkIndexArg_eq h1, checkIndexArg_eq h2, ei, he, hp, ⟨pr, hfl, rfl⟩, hbk⟩, rfl⟩
+                                                  have ⟨s1, _, _⟩ := inferExpr_sound env ctx i1 t1 hi1
+                                                  have ⟨s2, _, _⟩ := inferExpr_sound env ctx i2 t2 hi2
+                                                  rw [hpure] at s1 s2
+                                                  exact ⟨⟨rfl, rfl, checkClockCompat_compat hc3, s1, s2,
+                                                          checkIndexArg_eq h1, checkIndexArg_eq h2,
+                                                          fi, hf, hp, rfl, hbk⟩,
+                                                         rfl, checkClockCompat_compat hc3⟩
+  | entityField sp ent idx fld =>
+      unfold inferExpr at h
+      cases hpure : ctx.pureOnly with
+      | true => rw [hpure] at h; simp [CheckM.fail] at h
+      | false =>
+          rw [hpure] at h; simp only [Bool.false_eq_true, ↓reduceIte] at h
+          cases he : env.findEntity ent with
+          | none => rw [he] at h; simp [CheckM.fail] at h
+          | some ei =>
+              rw [he] at h; dsimp only at h; split at h
+              · simp [CheckM.fail] at h
+              · cases hfl : ei.fields.find? (fun p => p.1 == fld) with
+                | none => rw [hfl] at h; simp [CheckM.fail] at h
+                | some pr =>
+                    rw [hfl] at h; simp only [Bind.bind, Except.bind] at h
+                    cases hi : inferExpr env ctx idx with
+                    | error _ => rw [hi] at h; simp at h
+                    | ok ti =>
+                        rw [hi] at h; dsimp only at h
+                        cases hidx : checkIndexArg env ei.dom ti idx.span with
+                        | error _ => rw [hidx] at h; simp at h
+                        | ok _ =>
+                            rw [hidx] at h; dsimp only at h
+                            cases hbk : blanketReadOk ctx.curScope ei.blanket ti with
+                            | false => rw [hbk] at h; simp [CheckM.fail] at h
+                            | true =>
+                                rw [hbk] at h; simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte] at h
+                                cases hc1 : checkClockCompat ei.clk ti.clk sp with
+                                | error _ => rw [hc1] at h; simp at h
+                                | ok c =>
+                                    rw [hc1] at h; dsimp only at h
+                                    cases hc2 : checkClockCompat ctx.curClk c sp with
+                                    | error _ => rw [hc2] at h; simp at h
+                                    | ok _ =>
+                                        rw [hc2] at h; injection h with hEq; subst hEq
+                                        have ⟨si, _, _⟩ := inferExpr_sound env ctx idx ti hi
+                                        rw [hpure] at si
+                                        exact ⟨⟨rfl, rfl, checkClockCompat_compat hc2, si, checkIndexArg_eq hidx,
+                                                ei, pr, he, rfl, hfl, rfl, checkClockCompat_compat hc1, hbk⟩,
+                                               rfl, checkClockCompat_compat hc2⟩
+  | entityField2 sp ent i1 i2 fld =>
+      unfold inferExpr at h
+      cases hpure : ctx.pureOnly with
+      | true => rw [hpure] at h; simp [CheckM.fail] at h
+      | false =>
+          rw [hpure] at h; simp only [Bool.false_eq_true, ↓reduceIte] at h
+          cases he : env.findEntity ent with
+          | none => rw [he] at h; simp [CheckM.fail] at h
+          | some ei =>
+              rw [he] at h; dsimp only at h
+              cases hp : env.findProdDom ei.dom with
+              | none => rw [hp] at h; simp [CheckM.fail] at h
+              | some pd =>
+                  rcases pd with ⟨d1, d2⟩
+                  rw [hp] at h; dsimp only at h
+                  cases hfl : ei.fields.find? (fun p => p.1 == fld) with
+                  | none => rw [hfl] at h; simp [CheckM.fail] at h
+                  | some pr =>
+                      rw [hfl] at h; simp only [Bind.bind, Except.bind] at h
+                      cases hi1 : inferExpr env ctx i1 with
+                      | error _ => rw [hi1] at h; simp at h
+                      | ok t1 =>
+                          rw [hi1] at h; dsimp only at h
+                          cases hi2 : inferExpr env ctx i2 with
+                          | error _ => rw [hi2] at h; simp at h
+                          | ok t2 =>
+                              rw [hi2] at h; dsimp only at h
+                              cases h1 : checkIndexArg env d1 t1 i1.span with
+                              | error _ => rw [h1] at h; simp at h
+                              | ok _ =>
+                                  rw [h1] at h; dsimp only at h
+                                  cases h2 : checkIndexArg env d2 t2 i2.span with
+                                  | error _ => rw [h2] at h; simp at h
+                                  | ok _ =>
+                                      rw [h2] at h; dsimp only at h
+                                      cases hbk : blanketReadOk ctx.curScope ei.blanket t1 with
+                                      | false => rw [hbk] at h; simp [CheckM.fail] at h
+                                      | true =>
+                                          rw [hbk] at h; simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte] at h
+                                          cases hc1 : checkClockCompat ei.clk t1.clk sp with
+                                          | error _ => rw [hc1] at h; simp at h
+                                          | ok c1 =>
+                                              rw [hc1] at h; dsimp only at h
+                                              cases hc2 : checkClockCompat c1 t2.clk sp with
+                                              | error _ => rw [hc2] at h; simp at h
+                                              | ok c2 =>
+                                                  rw [hc2] at h; dsimp only at h
+                                                  cases hc3 : checkClockCompat ctx.curClk c2 sp with
+                                                  | error _ => rw [hc3] at h; simp at h
+                                                  | ok _ =>
+                                                      rw [hc3] at h; injection h with hEq; subst hEq
+                                                      have ⟨s1, _, _⟩ := inferExpr_sound env ctx i1 t1 hi1
+                                                      have ⟨s2, _, _⟩ := inferExpr_sound env ctx i2 t2 hi2
+                                                      rw [hpure] at s1 s2
+                                                      exact ⟨⟨rfl, rfl, checkClockCompat_compat hc3, s1, s2,
+                                                              checkIndexArg_eq h1, checkIndexArg_eq h2,
+                                                              ei, pr, he, hp, hfl, rfl, hbk⟩,
+                                                             rfl, checkClockCompat_compat hc3⟩
   | sliceAll sp ent fld =>
       unfold inferExpr at h
-      cases he : env.findEntity ent with
-      | none => rw [he] at h; simp [CheckM.fail] at h
-      | some ei =>
-          rw [he] at h; dsimp only at h
-          cases hfl : ei.fields.find? (fun p => p.1 == fld) with
-          | none => rw [hfl] at h; simp [CheckM.fail] at h
-          | some pr =>
-              rw [hfl] at h; dsimp only at h
-              cases hsc : ctx.curScope with
-              | agent _ => rw [hsc] at h; simp [CheckM.fail] at h
-              | world =>
-                  rw [hsc] at h; injection h with hEq; subst hEq
-                  exact ⟨rfl, rfl⟩
+      cases hpure : ctx.pureOnly with
+      | true => rw [hpure] at h; simp [CheckM.fail] at h
+      | false =>
+          rw [hpure] at h; simp only [Bool.false_eq_true, ↓reduceIte] at h
+          cases he : env.findEntity ent with
+          | none => rw [he] at h; simp [CheckM.fail] at h
+          | some ei =>
+              rw [he] at h; dsimp only at h
+              cases hfl : ei.fields.find? (fun p => p.1 == fld) with
+              | none => rw [hfl] at h; simp [CheckM.fail] at h
+              | some pr =>
+                  rw [hfl] at h; dsimp only at h
+                  cases hsc : ctx.curScope with
+                  | agent _ => rw [hsc] at h; simp [CheckM.fail] at h
+                  | world =>
+                      rw [hsc] at h; simp only [Bind.bind, Except.bind] at h
+                      cases hc : checkClockCompat ctx.curClk ei.clk sp with
+                      | error _ => rw [hc] at h; simp at h
+                      | ok _ =>
+                          rw [hc] at h; injection h with hEq; subst hEq
+                          exact ⟨⟨rfl, rfl, rfl, checkClockCompat_compat hc, ei, pr, he, rfl, rfl, hfl, rfl⟩,
+                                 rfl, checkClockCompat_compat hc⟩
   | letE sp x v b =>
       unfold inferExpr at h; simp only [Bind.bind, Except.bind] at h
       cases hv : inferExpr env ctx v with
       | error _ => rw [hv] at h; simp at h
       | ok tv =>
           rw [hv] at h; dsimp only at h
-          cases hb : inferExpr env (ctx.pushLocal x tv.ty tv.clk (isStateBackedExpr ctx v)) b with
-          | error _ => rw [hb] at h; simp at h
-          | ok tb =>
-              rw [hb] at h; dsimp only at h
-              cases hc : checkClockCompat tv.clk tb.clk sp with
-              | error _ => rw [hc] at h; simp at h
-              | ok c =>
-                  rw [hc] at h; injection h with hEq; subst hEq
-                  have ⟨sv, _⟩ := inferExpr_sound env ctx v tv hv
-                  have ⟨sb, _⟩ := inferExpr_sound env _ b tb hb
-                  exact ⟨⟨rfl, sv, sb⟩, rfl⟩
+          cases hbd : bindLocalChecked ctx sp x tv.ty tv.clk (isStateBackedExpr ctx v) (exprStateDeps ctx tv) false with
+          | error _ => rw [hbd] at h; simp at h
+          | ok ctx' =>
+              rw [hbd] at h; dsimp only at h
+              cases hb : inferExpr env ctx' b with
+              | error _ => rw [hb] at h; simp at h
+              | ok tb =>
+                  rw [hb] at h; dsimp only at h
+                  cases hc1 : checkClockCompat tv.clk tb.clk sp with
+                  | error _ => rw [hc1] at h; simp at h
+                  | ok c =>
+                      rw [hc1] at h; dsimp only at h
+                      cases hc2 : checkClockCompat ctx.curClk c sp with
+                      | error _ => rw [hc2] at h; simp at h
+                      | ok _ =>
+                          rw [hc2] at h; injection h with hEq; subst hEq
+                          have ⟨sv, _, _⟩ := inferExpr_sound env ctx v tv hv
+                          have ⟨sb, _, _⟩ := inferExpr_sound env ctx' b tb hb
+                          have hp := bindLocalChecked_preserves hbd
+                          rw [hp.1, hp.2.1, hp.2.2.2.1, hp.2.2.2.2.1] at sb
+                          exact ⟨⟨rfl, checkClockCompat_compat hc2, rfl, sv, sb⟩,
+                                 rfl, checkClockCompat_compat hc2⟩
   | ifE sp cond thn els =>
       unfold inferExpr at h; simp only [Bind.bind, Except.bind] at h
       cases hc0 : checkExpr env ctx .bool cond with
       | error _ => rw [hc0] at h; simp at h
       | ok tc =>
           rw [hc0] at h; dsimp only at h
-          have ⟨sc, hcty, _⟩ := checkExpr_sound env ctx .bool cond tc hc0
+          have ⟨sc, hcty, _, _⟩ := checkExpr_sound env ctx .bool cond tc hc0
           cases hp : inferLitPair env ctx thn els with
           | error _ => rw [hp] at h; simp at h
           | ok p =>
@@ -2747,7 +4250,8 @@ private theorem inferExpr_sound (env : ElabEnv) (ctx : LocalCtx)
                       | error _ => rw [hc3] at h; simp at h
                       | ok _ =>
                           rw [hc3] at h; injection h with hEq; subst hEq
-                          exact ⟨⟨hcty, rfl, hteq.symm, sc, st, se⟩, rfl⟩
+                          exact ⟨⟨rfl, checkClockCompat_compat hc3, hcty, rfl, hteq.symm, sc, st, se⟩,
+                                 rfl, checkClockCompat_compat hc3⟩
   | matchE sp scrut arms =>
       unfold inferExpr at h
       cases arms with
@@ -2758,7 +4262,7 @@ private theorem inferExpr_sound (env : ElabEnv) (ctx : LocalCtx)
           | error _ => rw [hs] at h; simp at h
           | ok ts =>
               rw [hs] at h; dsimp only at h
-              cases ha : inferMatchArms env ctx ts.ty ts.clk sp (a0 :: arest) with
+              cases ha : inferMatchArms env ctx ts.ty ts.clk (exprStateDeps ctx ts) sp (a0 :: arest) with
               | error _ => rw [ha] at h; simp at h
               | ok res =>
                   rcases res with ⟨tarms, resTy, armsClk⟩
@@ -2775,9 +4279,10 @@ private theorem inferExpr_sound (env : ElabEnv) (ctx : LocalCtx)
                           | error _ => rw [hc2] at h; simp at h
                           | ok _ =>
                               rw [hc2] at h; injection h with hEq; subst hEq
-                              have ⟨ss, _⟩ := inferExpr_sound env ctx scrut ts hs
-                              have har := inferMatchArms_sound env ctx ts.ty ts.clk sp (a0 :: arest) tarms resTy armsClk ha
-                              exact ⟨⟨ss, hexh, har⟩, rfl⟩
+                              have ⟨ss, _, _⟩ := inferExpr_sound env ctx scrut ts hs
+                              have har := inferMatchArms_sound env ctx ts.ty ts.clk (exprStateDeps ctx ts) sp (a0 :: arest) tarms resTy armsClk ha
+                              exact ⟨⟨rfl, checkClockCompat_compat hc2, ss, hexh, har⟩,
+                                     rfl, checkClockCompat_compat hc2⟩
   | repeatE sp k acc init body =>
       unfold inferExpr at h
       cases hk : (k == 0) with
@@ -2788,20 +4293,31 @@ private theorem inferExpr_sound (env : ElabEnv) (ctx : LocalCtx)
           | error _ => rw [hi] at h; simp at h
           | ok ti =>
               rw [hi] at h; dsimp only at h
-              cases hb : checkExpr env (ctx.pushLocal acc ti.ty ti.clk false) ti.ty body with
-              | error _ => rw [hb] at h; simp at h
-              | ok tb =>
-                  rw [hb] at h; dsimp only at h
-                  cases hc : checkClockCompat ti.clk tb.clk sp with
-                  | error _ => rw [hc] at h; simp at h
-                  | ok c =>
-                      rw [hc] at h; injection h with hEq; subst hEq
-                      have ⟨si, _⟩ := inferExpr_sound env ctx init ti hi
-                      have ⟨sb, hbt, _⟩ := checkExpr_sound env _ ti.ty body tb hb
-                      have hpos : 0 < k := by
-                        have hne : k ≠ 0 := fun h0 => by rw [h0] at hk; simp at hk
-                        omega
-                      exact ⟨⟨hpos, rfl, hbt, si, sb⟩, rfl⟩
+              cases hbd : bindLocalChecked ctx sp acc ti.ty ti.clk false (exprStateDeps ctx ti) false with
+              | error _ => rw [hbd] at h; simp at h
+              | ok ctx' =>
+                  rw [hbd] at h; dsimp only at h
+                  cases hb : checkExpr env ctx' ti.ty body with
+                  | error _ => rw [hb] at h; simp at h
+                  | ok tb =>
+                      rw [hb] at h; dsimp only at h
+                      cases hc1 : checkClockCompat ti.clk tb.clk sp with
+                      | error _ => rw [hc1] at h; simp at h
+                      | ok c =>
+                          rw [hc1] at h; dsimp only at h
+                          cases hc2 : checkClockCompat ctx.curClk c sp with
+                          | error _ => rw [hc2] at h; simp at h
+                          | ok _ =>
+                              rw [hc2] at h; injection h with hEq; subst hEq
+                              have ⟨si, _, _⟩ := inferExpr_sound env ctx init ti hi
+                              have ⟨sb, hbt, _, _⟩ := checkExpr_sound env ctx' ti.ty body tb hb
+                              have hp := bindLocalChecked_preserves hbd
+                              rw [hp.1, hp.2.1, hp.2.2.2.1, hp.2.2.2.2.1] at sb
+                              have hpos : 0 < k := by
+                                have hne : k ≠ 0 := fun h0 => by rw [h0] at hk; simp at hk
+                                omega
+                              exact ⟨⟨rfl, checkClockCompat_compat hc2, hpos, rfl, hbt, si, sb⟩,
+                                     rfl, checkClockCompat_compat hc2⟩
   | foldE sp v dom acc init body =>
       unfold inferExpr at h
       cases hd : env.hasDom dom with
@@ -2812,41 +4328,80 @@ private theorem inferExpr_sound (env : ElabEnv) (ctx : LocalCtx)
           | error _ => rw [hi] at h; simp at h
           | ok ti =>
               rw [hi] at h; dsimp only at h
-              cases hb : checkExpr env ((ctx.pushLocal v (.idx dom) .always false).pushLocal acc ti.ty ti.clk false) ti.ty body with
-              | error _ => rw [hb] at h; simp at h
-              | ok tb =>
-                  rw [hb] at h; dsimp only at h
-                  cases hc : checkClockCompat ti.clk tb.clk sp with
-                  | error _ => rw [hc] at h; simp at h
-                  | ok c =>
-                      rw [hc] at h; injection h with hEq; subst hEq
-                      have ⟨si, _⟩ := inferExpr_sound env ctx init ti hi
-                      have ⟨sb, hbt, _⟩ := checkExpr_sound env _ ti.ty body tb hb
-                      exact ⟨⟨hd, rfl, hbt, si, sb⟩, rfl⟩
+              cases hb1 : bindLocalChecked ctx sp v (.idx dom) .always false [] false with
+              | error _ => rw [hb1] at h; simp at h
+              | ok ctx1 =>
+                  rw [hb1] at h; dsimp only at h
+                  cases hb2 : bindLocalChecked ctx1 sp acc ti.ty ti.clk false (exprStateDeps ctx ti) false with
+                  | error _ => rw [hb2] at h; simp at h
+                  | ok ctx' =>
+                      rw [hb2] at h; dsimp only at h
+                      cases hb : checkExpr env ctx' ti.ty body with
+                      | error _ => rw [hb] at h; simp at h
+                      | ok tb =>
+                          rw [hb] at h; dsimp only at h
+                          cases hc1 : checkClockCompat ti.clk tb.clk sp with
+                          | error _ => rw [hc1] at h; simp at h
+                          | ok c =>
+                              rw [hc1] at h; dsimp only at h
+                              cases hc2 : checkClockCompat ctx.curClk c sp with
+                              | error _ => rw [hc2] at h; simp at h
+                              | ok _ =>
+                                  rw [hc2] at h; injection h with hEq; subst hEq
+                                  have ⟨si, _, _⟩ := inferExpr_sound env ctx init ti hi
+                                  have ⟨sb, hbt, _, _⟩ := checkExpr_sound env ctx' ti.ty body tb hb
+                                  have hp1 := bindLocalChecked_preserves hb1
+                                  have hp2 := bindLocalChecked_preserves hb2
+                                  rw [hp2.1, hp2.2.1, hp2.2.2.2.1, hp2.2.2.2.2.1,
+                                      hp1.1, hp1.2.1, hp1.2.2.2.1, hp1.2.2.2.2.1] at sb
+                                  exact ⟨⟨rfl, checkClockCompat_compat hc2, hd, rfl, hbt, si, sb⟩,
+                                         rfl, checkClockCompat_compat hc2⟩
   | forExpr sp v dom body =>
       unfold inferExpr at h
       cases hd : env.hasDom dom with
       | false => rw [hd] at h; simp [CheckM.fail] at h
       | true =>
           rw [hd] at h; simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, Bind.bind, Except.bind] at h
-          cases hb : inferExpr env (ctx.pushLocal v (.idx dom) .always false) body with
-          | error _ => rw [hb] at h; simp at h
-          | ok tb =>
-              rw [hb] at h; injection h with hEq; subst hEq
-              have ⟨sb, _⟩ := inferExpr_sound env _ body tb hb
-              exact ⟨⟨hd, rfl, sb⟩, rfl⟩
+          cases hbd : bindLocalChecked ctx sp v (.idx dom) .always false [] false with
+          | error _ => rw [hbd] at h; simp at h
+          | ok ctx' =>
+              rw [hbd] at h; dsimp only at h
+              cases hb : inferExpr env ctx' body with
+              | error _ => rw [hb] at h; simp at h
+              | ok tb =>
+                  rw [hb] at h; dsimp only at h
+                  cases hc : checkClockCompat ctx.curClk tb.clk sp with
+                  | error _ => rw [hc] at h; simp at h
+                  | ok _ =>
+                      rw [hc] at h; injection h with hEq; subst hEq
+                      have ⟨sb, _, _⟩ := inferExpr_sound env ctx' body tb hb
+                      have hp := bindLocalChecked_preserves hbd
+                      rw [hp.1, hp.2.1, hp.2.2.2.1, hp.2.2.2.2.1] at sb
+                      exact ⟨⟨rfl, checkClockCompat_compat hc, hd, rfl, sb⟩,
+                             rfl, checkClockCompat_compat hc⟩
   | soacMap sp v dom body =>
       unfold inferExpr at h
       cases hd : env.hasDom dom with
       | false => rw [hd] at h; simp [CheckM.fail] at h
       | true =>
           rw [hd] at h; simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, Bind.bind, Except.bind] at h
-          cases hb : inferExpr env (ctx.pushLocal v (.idx dom) .always false) body with
-          | error _ => rw [hb] at h; simp at h
-          | ok tb =>
-              rw [hb] at h; injection h with hEq; subst hEq
-              have ⟨sb, _⟩ := inferExpr_sound env _ body tb hb
-              exact ⟨⟨hd, rfl, sb⟩, rfl⟩
+          cases hbd : bindLocalChecked ctx sp v (.idx dom) .always false [] false with
+          | error _ => rw [hbd] at h; simp at h
+          | ok ctx' =>
+              rw [hbd] at h; dsimp only at h
+              cases hb : inferExpr env ctx' body with
+              | error _ => rw [hb] at h; simp at h
+              | ok tb =>
+                  rw [hb] at h; dsimp only at h
+                  cases hc : checkClockCompat ctx.curClk tb.clk sp with
+                  | error _ => rw [hc] at h; simp at h
+                  | ok _ =>
+                      rw [hc] at h; injection h with hEq; subst hEq
+                      have ⟨sb, _, _⟩ := inferExpr_sound env ctx' body tb hb
+                      have hp := bindLocalChecked_preserves hbd
+                      rw [hp.1, hp.2.1, hp.2.2.2.1, hp.2.2.2.2.1] at sb
+                      exact ⟨⟨rfl, checkClockCompat_compat hc, hd, rfl, sb⟩,
+                             rfl, checkClockCompat_compat hc⟩
   | soacReduce sp op init src =>
       unfold inferExpr at h
       cases hsub : (op == .sub) with
@@ -2874,9 +4429,10 @@ private theorem inferExpr_sound (env : ElabEnv) (ctx : LocalCtx)
                           | error _ => rw [hc2] at h; simp at h
                           | ok _ =>
                               rw [hc2] at h; injection h with hEq; subst hEq
-                              have ⟨ss, _⟩ := inferExpr_sound env ctx src ts hs
-                              have ⟨si, hit, _⟩ := checkExpr_sound env ctx ts.ty init ti hi
-                              exact ⟨⟨hneSub, hop, hit, rfl, si, ss⟩, rfl⟩
+                              have ⟨ss, _, _⟩ := inferExpr_sound env ctx src ts hs
+                              have ⟨si, hit, _, _⟩ := checkExpr_sound env ctx ts.ty init ti hi
+                              exact ⟨⟨rfl, checkClockCompat_compat hc2, hneSub, hop, hit, rfl, si, ss⟩,
+                                     rfl, checkClockCompat_compat hc2⟩
   | soacScan sp op init src =>
       unfold inferExpr at h
       cases hsub : (op == .sub) with
@@ -2904,51 +4460,73 @@ private theorem inferExpr_sound (env : ElabEnv) (ctx : LocalCtx)
                           | error _ => rw [hc2] at h; simp at h
                           | ok _ =>
                               rw [hc2] at h; injection h with hEq; subst hEq
-                              have ⟨ss, _⟩ := inferExpr_sound env ctx src ts hs
-                              have ⟨si, hit, _⟩ := checkExpr_sound env ctx ts.ty init ti hi
-                              exact ⟨⟨hneSub, hop, hit, rfl, si, ss⟩, rfl⟩
+                              have ⟨ss, _, _⟩ := inferExpr_sound env ctx src ts hs
+                              have ⟨si, hit, _, _⟩ := checkExpr_sound env ctx ts.ty init ti hi
+                              exact ⟨⟨rfl, checkClockCompat_compat hc2, hneSub, hop, hit, rfl, si, ss⟩,
+                                     rfl, checkClockCompat_compat hc2⟩
   | soacScatter sp op dst idx src =>
       unfold inferExpr at h
-      cases hsub : (op == .sub) with
-      | true => rw [hsub] at h; simp [CheckM.fail] at h
+      cases hpure : ctx.pureOnly with
+      | true => rw [hpure] at h; simp [CheckM.fail] at h
       | false =>
-          rw [hsub] at h; simp only [Bool.false_eq_true, ↓reduceIte] at h
-          have hneSub : op ≠ .sub := by intro h0; subst h0; cases hsub
-          cases hf : env.findField dst with
-          | none => rw [hf] at h; simp [CheckM.fail] at h
-          | some fi =>
-              rw [hf] at h; dsimp only at h
-              cases hop : soacOpValidForTy op fi.ty with
-              | false => rw [hop] at h; simp [CheckM.fail] at h
-              | true =>
-                  rw [hop] at h; simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, Bind.bind, Except.bind] at h
-                  cases hi : inferExpr env ctx idx with
-                  | error _ => rw [hi] at h; simp at h
-                  | ok ti =>
-                      rw [hi] at h; dsimp only at h
-                      cases hidx : checkIndexArg env fi.dom ti idx.span with
-                      | error _ => rw [hidx] at h; simp at h
-                      | ok _ =>
-                          rw [hidx] at h; dsimp only at h
-                          cases hs : checkExpr env ctx fi.ty src with
-                          | error _ => rw [hs] at h; simp at h
-                          | ok ts =>
-                              rw [hs] at h; dsimp only at h
-                              cases hc1 : checkClockCompat ti.clk ts.clk sp with
-                              | error _ => rw [hc1] at h; simp at h
-                              | ok c1 =>
-                                  rw [hc1] at h; dsimp only at h
-                                  cases hc2 : checkClockCompat c1 fi.clk sp with
-                                  | error _ => rw [hc2] at h; simp at h
-                                  | ok c2 =>
-                                      rw [hc2] at h; dsimp only at h
-                                      cases hc3 : checkClockCompat ctx.curClk c2 sp with
-                                      | error _ => rw [hc3] at h; simp at h
-                                      | ok _ =>
-                                          rw [hc3] at h; injection h with hEq; subst hEq
-                                          have ⟨si, _⟩ := inferExpr_sound env ctx idx ti hi
-                                          have ⟨ss, hst, _⟩ := checkExpr_sound env ctx fi.ty src ts hs
-                                          exact ⟨⟨hneSub, hop, hst, si, ss, fi, hf, rfl, checkIndexArg_eq hidx⟩, rfl⟩
+          cases hmut : ctx.allowMutate with
+          | false => rw [hpure, hmut] at h; simp [CheckM.fail] at h
+          | true =>
+              rw [hpure, hmut] at h
+              simp only [Bool.not_true, Bool.or_self, Bool.false_eq_true, ↓reduceIte] at h
+              cases hsub : (op == .sub) with
+              | true => rw [hsub] at h; simp [CheckM.fail] at h
+              | false =>
+                  rw [hsub] at h; simp only [Bool.false_eq_true, ↓reduceIte] at h
+                  have hneSub : op ≠ .sub := by intro h0; subst h0; cases hsub
+                  cases hf : env.findField dst with
+                  | none => rw [hf] at h; simp [CheckM.fail] at h
+                  | some fi =>
+                      rw [hf] at h; dsimp only at h
+                      cases hop : soacOpValidForTy op fi.ty with
+                      | false => rw [hop] at h; simp [CheckM.fail] at h
+                      | true =>
+                          rw [hop] at h; simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, Bind.bind, Except.bind] at h
+                          cases hi : inferExpr env ctx idx with
+                          | error _ => rw [hi] at h; simp at h
+                          | ok ti =>
+                              rw [hi] at h; dsimp only at h
+                              cases hidx : checkIndexArg env fi.dom ti idx.span with
+                              | error _ => rw [hidx] at h; simp at h
+                              | ok _ =>
+                                  rw [hidx] at h; dsimp only at h
+                                  cases hbk : blanketWriteOkExpr ctx.curScope fi.blanket ti with
+                                  | false => rw [hbk] at h; simp [CheckM.fail] at h
+                                  | true =>
+                                      rw [hbk] at h; simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte] at h
+                                      cases hs : checkExpr env ctx fi.ty src with
+                                      | error _ => rw [hs] at h; simp at h
+                                      | ok ts =>
+                                          rw [hs] at h; dsimp only at h
+                                          cases hc1 : checkClockCompat ti.clk ts.clk sp with
+                                          | error _ => rw [hc1] at h; simp at h
+                                          | ok c1 =>
+                                              rw [hc1] at h; dsimp only at h
+                                              cases hc2 : checkClockCompat c1 fi.clk sp with
+                                              | error _ => rw [hc2] at h; simp at h
+                                              | ok c2 =>
+                                                  rw [hc2] at h; dsimp only at h
+                                                  cases hc3 : checkClockCompat ctx.curClk fi.clk sp with
+                                                  | error _ => rw [hc3] at h; simp at h
+                                                  | ok _ =>
+                                                      rw [hc3] at h; dsimp only at h
+                                                      cases hc4 : checkClockCompat ctx.curClk c2 sp with
+                                                      | error _ => rw [hc4] at h; simp at h
+                                                      | ok _ =>
+                                                          rw [hc4] at h; injection h with hEq; subst hEq
+                                                          have ⟨si, _, _⟩ := inferExpr_sound env ctx idx ti hi
+                                                          have ⟨ss, hst, _, _⟩ := checkExpr_sound env ctx fi.ty src ts hs
+                                                          rw [hpure, hmut] at si ss
+                                                          exact ⟨⟨rfl, rfl, rfl, checkClockCompat_compat hc4,
+                                                                  hneSub, hop, hst, si, ss,
+                                                                  fi, hf, rfl, checkIndexArg_eq hidx,
+                                                                  checkClockCompat_compat hc3, hbk⟩,
+                                                                 rfl, checkClockCompat_compat hc4⟩
   | call sp fn args =>
       unfold inferExpr at h
       exact inferCallExpr_sound env ctx sp fn args te h
@@ -2957,13 +4535,16 @@ termination_by sizeOf e * 4 + 2
 private theorem inferLitPair_sound (env : ElabEnv) (ctx : LocalCtx)
     (a b : DeclExpr) (p : TypedExpr × TypedExpr)
     (h : inferLitPair env ctx a b = .ok p) :
-    p.1.ty = p.2.ty ∧ ExprSound env p.1 ∧ ExprSound env p.2 := by
+    p.1.ty = p.2.ty ∧
+    ExprSound env ctx.curClk ctx.curScope ctx.pureOnly ctx.allowMutate p.1 ∧
+    ExprSound env ctx.curClk ctx.curScope ctx.pureOnly ctx.allowMutate p.2 := by
   unfold inferLitPair at h
   cases a with
   | lit spa na =>
       cases b with
       | lit spb nb =>
-          dsimp only at h; injection h with hEq; subst hEq; exact ⟨rfl, rfl, rfl⟩
+          dsimp only at h; injection h with hEq; subst hEq
+          exact ⟨rfl, ⟨rfl, rfl, rfl⟩, ⟨rfl, rfl, rfl⟩⟩
       | _ =>
           simp only [Bind.bind, Except.bind] at h
           cases h1 : inferExpr env ctx _ with
@@ -2974,8 +4555,8 @@ private theorem inferLitPair_sound (env : ElabEnv) (ctx : LocalCtx)
               | error _ => rw [h2] at h; simp at h
               | ok ta =>
                   rw [h2] at h; injection h with hEq; subst hEq
-                  have ⟨sb, _⟩ := inferExpr_sound env ctx _ tb h1
-                  have ⟨sa, hta, _⟩ := checkExpr_sound env ctx tb.ty (.lit spa na) ta h2
+                  have ⟨sb, _, _⟩ := inferExpr_sound env ctx _ tb h1
+                  have ⟨sa, hta, _, _⟩ := checkExpr_sound env ctx tb.ty (.lit spa na) ta h2
                   exact ⟨hta, sa, sb⟩
   | _ =>
       simp only [Bind.bind, Except.bind] at h
@@ -2987,19 +4568,22 @@ private theorem inferLitPair_sound (env : ElabEnv) (ctx : LocalCtx)
           | error _ => rw [h2] at h; simp at h
           | ok tb =>
               rw [h2] at h; injection h with hEq; subst hEq
-              have ⟨sa, _⟩ := inferExpr_sound env ctx _ ta h1
-              have ⟨sb, htb, _⟩ := checkExpr_sound env ctx ta.ty b tb h2
+              have ⟨sa, _, _⟩ := inferExpr_sound env ctx _ ta h1
+              have ⟨sb, htb, _, _⟩ := checkExpr_sound env ctx ta.ty b tb h2
               exact ⟨htb.symm, sa, sb⟩
 termination_by (sizeOf a + sizeOf b) * 4 + 4
 
 private theorem checkArgList_sound (env : ElabEnv) (ctx : LocalCtx) (sp : Span) (fn : String)
     (tys : List DeclTy) (es : List DeclExpr) (tes : List TypedExpr) (c : ClockId)
     (h : checkArgList env ctx sp fn tys es = .ok (tes, c)) :
-    ExprListSound env tes := by
+    ExprListSound env ctx.curClk ctx.curScope ctx.pureOnly ctx.allowMutate tes ∧
+    tes.map TypedExpr.ty = tys := by
   cases tys with
   | nil =>
       cases es with
-      | nil => unfold checkArgList at h; injection h with hEq; injection hEq with h1 _; subst h1; trivial
+      | nil =>
+          unfold checkArgList at h; injection h with hEq; injection hEq with h1 _; subst h1
+          exact ⟨trivial, rfl⟩
       | cons _ _ => unfold checkArgList at h; simp [CheckM.fail] at h
   | cons ty restT =>
       cases es with
@@ -3019,13 +4603,17 @@ private theorem checkArgList_sound (env : ElabEnv) (ctx : LocalCtx) (sp : Span) 
                   | error _ => rw [hc] at h; simp at h
                   | ok _ =>
                       rw [hc] at h; injection h with hEq; injection hEq with h1 _; subst h1
-                      exact ⟨(checkExpr_sound env ctx ty e te he).1, checkArgList_sound env ctx sp fn restT restE restTes crest hr⟩
+                      have ⟨se, hty, _, _⟩ := checkExpr_sound env ctx ty e te he
+                      have ⟨sr, hmap⟩ := checkArgList_sound env ctx sp fn restT restE restTes crest hr
+                      exact ⟨⟨se, sr⟩, by simp [hty, hmap]⟩
 termination_by sizeOf es * 4 + 1
 
 private theorem inferCallExpr_sound (env : ElabEnv) (ctx : LocalCtx) (sp : Span) (fn : String)
     (args : List DeclExpr) (te : TypedExpr)
     (h : inferCallExpr env ctx sp fn args = .ok te) :
-    ExprSound env te ∧ te.scope = ctx.curScope := by
+    ExprSound env ctx.curClk ctx.curScope ctx.pureOnly ctx.allowMutate te ∧
+    te.scope = ctx.curScope ∧ ClockId.compat ctx.curClk te.clk = true := by
+  have hAlw : ClockId.compat ctx.curClk .always = true := by cases ctx.curClk <;> rfl
   unfold inferCallExpr at h
   cases hs : env.findStep fn with
   | some p =>
@@ -3040,7 +4628,9 @@ private theorem inferCallExpr_sound (env : ElabEnv) (ctx : LocalCtx) (sp : Span)
           | error _ => rw [hc] at h; simp at h
           | ok _ =>
               rw [hc] at h; injection h with hEq; subst hEq
-              exact ⟨checkArgList_sound env ctx sp fn ptys args targs c ha, rfl⟩
+              have ⟨sargs, hmap⟩ := checkArgList_sound env ctx sp fn ptys args targs c ha
+              exact ⟨⟨rfl, checkClockCompat_compat hc, sargs, Or.inl ⟨ptys, hs, hmap⟩⟩,
+                     rfl, checkClockCompat_compat hc⟩
   | none =>
       rw [hs] at h; dsimp only at h
       cases hsh : env.findShape fn with
@@ -3048,8 +4638,10 @@ private theorem inferCallExpr_sound (env : ElabEnv) (ctx : LocalCtx) (sp : Span)
           rcases p with ⟨pty, rty⟩
           rw [hsh] at h; dsimp only at h
           cases args with
+          | nil => simp [CheckM.fail] at h
           | cons a0 rest =>
               cases rest with
+              | cons _ _ => simp [CheckM.fail] at h
               | nil =>
                   simp only [Bind.bind, Except.bind] at h
                   cases ha : checkExpr env ctx pty a0 with
@@ -3060,9 +4652,10 @@ private theorem inferCallExpr_sound (env : ElabEnv) (ctx : LocalCtx) (sp : Span)
                       | error _ => rw [hc] at h; simp at h
                       | ok _ =>
                           rw [hc] at h; injection h with hEq; subst hEq
-                          exact ⟨⟨(checkExpr_sound env ctx pty a0 ta ha).1, trivial⟩, rfl⟩
-              | cons _ _ => simp [CheckM.fail] at h
-          | nil => simp [CheckM.fail] at h
+                          have ⟨sa, hty, _, _⟩ := checkExpr_sound env ctx pty a0 ta ha
+                          exact ⟨⟨rfl, checkClockCompat_compat hc, ⟨sa, trivial⟩,
+                                  Or.inr (Or.inl ⟨pty, hsh, by simp [hty]⟩)⟩,
+                                 rfl, checkClockCompat_compat hc⟩
       | none =>
           rw [hsh] at h; dsimp only at h
           cases hv : env.findVariant fn with
@@ -3072,12 +4665,18 @@ private theorem inferCallExpr_sound (env : ElabEnv) (ctx : LocalCtx) (sp : Span)
               cases mp with
               | none =>
                   cases args with
-                  | nil => injection h with hEq; subst hEq; exact ⟨trivial, rfl⟩
                   | cons _ _ => simp [CheckM.fail] at h
+                  | nil =>
+                      injection h with hEq; subst hEq
+                      exact ⟨⟨rfl, hAlw, trivial,
+                              Or.inr (Or.inr (Or.inl ⟨enm, none, hv, rfl, rfl⟩))⟩,
+                             rfl, hAlw⟩
               | some pty =>
                   cases args with
+                  | nil => simp [CheckM.fail] at h
                   | cons a0 rest =>
                       cases rest with
+                      | cons _ _ => simp [CheckM.fail] at h
                       | nil =>
                           simp only [Bind.bind, Except.bind] at h
                           cases ha : checkExpr env ctx pty a0 with
@@ -3088,9 +4687,10 @@ private theorem inferCallExpr_sound (env : ElabEnv) (ctx : LocalCtx) (sp : Span)
                               | error _ => rw [hc] at h; simp at h
                               | ok _ =>
                                   rw [hc] at h; injection h with hEq; subst hEq
-                                  exact ⟨⟨(checkExpr_sound env ctx pty a0 ta ha).1, trivial⟩, rfl⟩
-                      | cons _ _ => simp [CheckM.fail] at h
-                  | nil => simp [CheckM.fail] at h
+                                  have ⟨sa, hty, _, _⟩ := checkExpr_sound env ctx pty a0 ta ha
+                                  exact ⟨⟨rfl, checkClockCompat_compat hc, ⟨sa, trivial⟩,
+                                          Or.inr (Or.inr (Or.inl ⟨enm, some pty, hv, rfl, by simp [hty]⟩))⟩,
+                                         rfl, checkClockCompat_compat hc⟩
           | none =>
               rw [hv] at h; dsimp only at h
               exact inferBuiltinCall_sound env ctx sp fn args te h
@@ -3099,98 +4699,164 @@ termination_by sizeOf args * 4 + 3
 private theorem inferBuiltinCall_sound (env : ElabEnv) (ctx : LocalCtx) (sp : Span) (fn : String)
     (args : List DeclExpr) (te : TypedExpr)
     (h : inferBuiltinCall env ctx sp fn args = .ok te) :
-    ExprSound env te ∧ te.scope = ctx.curScope := by
+    ExprSound env ctx.curClk ctx.curScope ctx.pureOnly ctx.allowMutate te ∧
+    te.scope = ctx.curScope ∧ ClockId.compat ctx.curClk te.clk = true := by
+  have hAlw : ClockId.compat ctx.curClk .always = true := by cases ctx.curClk <;> rfl
   unfold inferBuiltinCall at h
   split at h
   · -- sheaf_h1
     rename_i sliceE domSp edgeNm
-    split at h
-    · simp [CheckM.fail] at h
-    · simp only [Bind.bind, Except.bind] at h
-      cases hs : inferExpr env ctx sliceE with
-      | error _ => rw [hs] at h; simp at h
-      | ok ts =>
-          rw [hs] at h; injection h with hEq; subst hEq
-          exact ⟨⟨(inferExpr_sound env ctx sliceE ts hs).1, trivial, trivial⟩, rfl⟩
+    cases hpure : ctx.pureOnly with
+    | true => rw [hpure] at h; simp [CheckM.fail] at h
+    | false =>
+        rw [hpure] at h; simp only [Bool.false_eq_true, ↓reduceIte] at h
+        split at h
+        · simp [CheckM.fail] at h
+        · simp only [Bind.bind, Except.bind] at h
+          cases hs : inferExpr env ctx sliceE with
+          | error _ => rw [hs] at h; simp at h
+          | ok ts =>
+              rw [hs] at h; dsimp only at h
+              cases hc : checkClockCompat ctx.curClk ts.clk sp with
+              | error _ => rw [hc] at h; simp at h
+              | ok _ =>
+                  rw [hc] at h; injection h with hEq; subst hEq
+                  have ⟨ss, _, _⟩ := inferExpr_sound env ctx sliceE ts hs
+                  rw [hpure] at ss
+                  exact ⟨⟨rfl, checkClockCompat_compat hc, ⟨ss, ⟨hAlw, rfl⟩, trivial⟩,
+                          by simp [CallSound]⟩,
+                         rfl, checkClockCompat_compat hc⟩
   · -- abs
     rename_i a
     simp only [Bind.bind, Except.bind] at h
     cases ha : inferExpr env ctx a with
     | error _ => rw [ha] at h; simp at h
     | ok ta =>
-        rw [ha] at h; dsimp only at h; split at h
-        · injection h with hEq; subst hEq
-          exact ⟨⟨(inferExpr_sound env ctx a ta ha).1, trivial⟩, rfl⟩
-        · simp [CheckM.fail] at h
+        rw [ha] at h; dsimp only at h
+        cases hnum : ta.ty.isNumeric with
+        | false => rw [hnum] at h; simp [CheckM.fail] at h
+        | true =>
+            rw [hnum] at h; simp only [↓reduceIte] at h
+            cases hc : checkClockCompat ctx.curClk ta.clk sp with
+            | error _ => rw [hc] at h; simp at h
+            | ok _ =>
+                rw [hc] at h; injection h with hEq; subst hEq
+                have ⟨sa, _, _⟩ := inferExpr_sound env ctx a ta ha
+                exact ⟨⟨rfl, checkClockCompat_compat hc, ⟨sa, trivial⟩,
+                        by simp [CallSound, hnum]⟩,
+                       rfl, checkClockCompat_compat hc⟩
   · -- isqrt
     rename_i a
     simp only [Bind.bind, Except.bind] at h
     cases ha : inferExpr env ctx a with
     | error _ => rw [ha] at h; simp at h
     | ok ta =>
-        rw [ha] at h; dsimp only at h; split at h
-        · injection h with hEq; subst hEq
-          exact ⟨⟨(inferExpr_sound env ctx a ta ha).1, trivial⟩, rfl⟩
-        · simp [CheckM.fail] at h
+        rw [ha] at h; dsimp only at h
+        cases hnum : ta.ty.isNumeric with
+        | false => rw [hnum] at h; simp [CheckM.fail] at h
+        | true =>
+            rw [hnum] at h; simp only [↓reduceIte] at h
+            cases hc : checkClockCompat ctx.curClk ta.clk sp with
+            | error _ => rw [hc] at h; simp at h
+            | ok _ =>
+                rw [hc] at h; injection h with hEq; subst hEq
+                have ⟨sa, _, _⟩ := inferExpr_sound env ctx a ta ha
+                exact ⟨⟨rfl, checkClockCompat_compat hc, ⟨sa, trivial⟩,
+                        by simp [CallSound, hnum]⟩,
+                       rfl, checkClockCompat_compat hc⟩
   · -- min
     rename_i a b
     simp only [Bind.bind, Except.bind] at h
     cases ha : inferExpr env ctx a with
     | error _ => rw [ha] at h; simp at h
     | ok ta =>
-        rw [ha] at h; dsimp only at h; split at h
-        · simp [CheckM.fail] at h
-        · cases hb : checkExpr env ctx ta.ty b with
-          | error _ => rw [hb] at h; simp at h
-          | ok tb =>
-              rw [hb] at h; dsimp only at h
-              cases hc : checkClockCompat ta.clk tb.clk sp with
-              | error _ => rw [hc] at h; simp at h
-              | ok _ =>
-                  rw [hc] at h; injection h with hEq; subst hEq
-                  exact ⟨⟨(inferExpr_sound env ctx a ta ha).1, (checkExpr_sound env ctx ta.ty b tb hb).1, trivial⟩, rfl⟩
+        rw [ha] at h; dsimp only at h
+        cases hnum : ta.ty.isNumeric with
+        | false => rw [hnum] at h; simp [CheckM.fail] at h
+        | true =>
+            rw [hnum] at h; simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte] at h
+            cases hb : checkExpr env ctx ta.ty b with
+            | error _ => rw [hb] at h; simp at h
+            | ok tb =>
+                rw [hb] at h; dsimp only at h
+                cases hc1 : checkClockCompat ta.clk tb.clk sp with
+                | error _ => rw [hc1] at h; simp at h
+                | ok c =>
+                    rw [hc1] at h; dsimp only at h
+                    cases hc2 : checkClockCompat ctx.curClk c sp with
+                    | error _ => rw [hc2] at h; simp at h
+                    | ok _ =>
+                        rw [hc2] at h; injection h with hEq; subst hEq
+                        have ⟨sa, _, _⟩ := inferExpr_sound env ctx a ta ha
+                        have ⟨sb, hbt, _, _⟩ := checkExpr_sound env ctx ta.ty b tb hb
+                        exact ⟨⟨rfl, checkClockCompat_compat hc2, ⟨sa, sb, trivial⟩,
+                                by unfold CallSound; exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl ⟨Or.inl rfl, ta, tb, rfl, hnum, hbt, rfl⟩)))))⟩,
+                               rfl, checkClockCompat_compat hc2⟩
   · -- max
     rename_i a b
     simp only [Bind.bind, Except.bind] at h
     cases ha : inferExpr env ctx a with
     | error _ => rw [ha] at h; simp at h
     | ok ta =>
-        rw [ha] at h; dsimp only at h; split at h
-        · simp [CheckM.fail] at h
-        · cases hb : checkExpr env ctx ta.ty b with
-          | error _ => rw [hb] at h; simp at h
-          | ok tb =>
-              rw [hb] at h; dsimp only at h
-              cases hc : checkClockCompat ta.clk tb.clk sp with
-              | error _ => rw [hc] at h; simp at h
-              | ok _ =>
-                  rw [hc] at h; injection h with hEq; subst hEq
-                  exact ⟨⟨(inferExpr_sound env ctx a ta ha).1, (checkExpr_sound env ctx ta.ty b tb hb).1, trivial⟩, rfl⟩
+        rw [ha] at h; dsimp only at h
+        cases hnum : ta.ty.isNumeric with
+        | false => rw [hnum] at h; simp [CheckM.fail] at h
+        | true =>
+            rw [hnum] at h; simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte] at h
+            cases hb : checkExpr env ctx ta.ty b with
+            | error _ => rw [hb] at h; simp at h
+            | ok tb =>
+                rw [hb] at h; dsimp only at h
+                cases hc1 : checkClockCompat ta.clk tb.clk sp with
+                | error _ => rw [hc1] at h; simp at h
+                | ok c =>
+                    rw [hc1] at h; dsimp only at h
+                    cases hc2 : checkClockCompat ctx.curClk c sp with
+                    | error _ => rw [hc2] at h; simp at h
+                    | ok _ =>
+                        rw [hc2] at h; injection h with hEq; subst hEq
+                        have ⟨sa, _, _⟩ := inferExpr_sound env ctx a ta ha
+                        have ⟨sb, hbt, _, _⟩ := checkExpr_sound env ctx ta.ty b tb hb
+                        exact ⟨⟨rfl, checkClockCompat_compat hc2, ⟨sa, sb, trivial⟩,
+                                by unfold CallSound; exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl ⟨Or.inr rfl, ta, tb, rfl, hnum, hbt, rfl⟩)))))⟩,
+                               rfl, checkClockCompat_compat hc2⟩
   · -- clamp
     rename_i x lo hi
     simp only [Bind.bind, Except.bind] at h
     cases hx : inferExpr env ctx x with
     | error _ => rw [hx] at h; simp at h
     | ok tx =>
-        rw [hx] at h; dsimp only at h; split at h
-        · simp [CheckM.fail] at h
-        · cases hlo : checkExpr env ctx tx.ty lo with
-          | error _ => rw [hlo] at h; simp at h
-          | ok tlo =>
-              rw [hlo] at h; dsimp only at h
-              cases hhi : checkExpr env ctx tx.ty hi with
-              | error _ => rw [hhi] at h; simp at h
-              | ok thi =>
-                  rw [hhi] at h; dsimp only at h
-                  cases hc1 : checkClockCompat tx.clk tlo.clk sp with
-                  | error _ => rw [hc1] at h; simp at h
-                  | ok c1 =>
-                      rw [hc1] at h; dsimp only at h
-                      cases hc2 : checkClockCompat c1 thi.clk sp with
-                      | error _ => rw [hc2] at h; simp at h
-                      | ok _ =>
-                          rw [hc2] at h; injection h with hEq; subst hEq
-                          exact ⟨⟨(inferExpr_sound env ctx x tx hx).1, (checkExpr_sound env ctx tx.ty lo tlo hlo).1, (checkExpr_sound env ctx tx.ty hi thi hhi).1, trivial⟩, rfl⟩
+        rw [hx] at h; dsimp only at h
+        cases hnum : tx.ty.isNumeric with
+        | false => rw [hnum] at h; simp [CheckM.fail] at h
+        | true =>
+            rw [hnum] at h; simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte] at h
+            cases hlo : checkExpr env ctx tx.ty lo with
+            | error _ => rw [hlo] at h; simp at h
+            | ok tlo =>
+                rw [hlo] at h; dsimp only at h
+                cases hhi : checkExpr env ctx tx.ty hi with
+                | error _ => rw [hhi] at h; simp at h
+                | ok thi =>
+                    rw [hhi] at h; dsimp only at h
+                    cases hc1 : checkClockCompat tx.clk tlo.clk sp with
+                    | error _ => rw [hc1] at h; simp at h
+                    | ok c1 =>
+                        rw [hc1] at h; dsimp only at h
+                        cases hc2 : checkClockCompat c1 thi.clk sp with
+                        | error _ => rw [hc2] at h; simp at h
+                        | ok c2 =>
+                            rw [hc2] at h; dsimp only at h
+                            cases hc3 : checkClockCompat ctx.curClk c2 sp with
+                            | error _ => rw [hc3] at h; simp at h
+                            | ok _ =>
+                                rw [hc3] at h; injection h with hEq; subst hEq
+                                have ⟨sx, _, _⟩ := inferExpr_sound env ctx x tx hx
+                                have ⟨slo, hlot, _, _⟩ := checkExpr_sound env ctx tx.ty lo tlo hlo
+                                have ⟨shi, hhit, _, _⟩ := checkExpr_sound env ctx tx.ty hi thi hhi
+                                exact ⟨⟨rfl, checkClockCompat_compat hc3, ⟨sx, slo, shi, trivial⟩,
+                                        by unfold CallSound; exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl ⟨rfl, tx, tlo, thi, rfl, hnum, hlot, hhit, rfl⟩))))))⟩,
+                                       rfl, checkClockCompat_compat hc3⟩
   · -- xor_bind
     rename_i a b
     simp only [Bind.bind, Except.bind] at h
@@ -3202,11 +4868,19 @@ private theorem inferBuiltinCall_sound (env : ElabEnv) (ctx : LocalCtx) (sp : Sp
         | error _ => rw [hb] at h; simp at h
         | ok tb =>
             rw [hb] at h; dsimp only at h
-            cases hc : checkClockCompat ta.clk tb.clk sp with
-            | error _ => rw [hc] at h; simp at h
-            | ok _ =>
-                rw [hc] at h; injection h with hEq; subst hEq
-                exact ⟨⟨(checkExpr_sound env ctx .hv4k a ta ha).1, (checkExpr_sound env ctx .hv4k b tb hb).1, trivial⟩, rfl⟩
+            cases hc1 : checkClockCompat ta.clk tb.clk sp with
+            | error _ => rw [hc1] at h; simp at h
+            | ok c =>
+                rw [hc1] at h; dsimp only at h
+                cases hc2 : checkClockCompat ctx.curClk c sp with
+                | error _ => rw [hc2] at h; simp at h
+                | ok _ =>
+                    rw [hc2] at h; injection h with hEq; subst hEq
+                    have ⟨sa, hat, _, _⟩ := checkExpr_sound env ctx .hv4k a ta ha
+                    have ⟨sb, hbt, _, _⟩ := checkExpr_sound env ctx .hv4k b tb hb
+                    exact ⟨⟨rfl, checkClockCompat_compat hc2, ⟨sa, sb, trivial⟩,
+                            by unfold CallSound; exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl ⟨rfl, ta, tb, rfl, hat, hbt, rfl⟩)))))))⟩,
+                           rfl, checkClockCompat_compat hc2⟩
   · -- permute
     rename_i a k
     simp only [Bind.bind, Except.bind] at h
@@ -3217,13 +4891,24 @@ private theorem inferBuiltinCall_sound (env : ElabEnv) (ctx : LocalCtx) (sp : Sp
         cases hk : inferExpr env ctx k with
         | error _ => rw [hk] at h; simp at h
         | ok tk =>
-            rw [hk] at h; dsimp only at h; split at h
-            · simp [CheckM.fail] at h
-            · cases hc : checkClockCompat ta.clk tk.clk sp with
-              | error _ => rw [hc] at h; simp at h
-              | ok _ =>
-                  rw [hc] at h; injection h with hEq; subst hEq
-                  exact ⟨⟨(checkExpr_sound env ctx .hv4k a ta ha).1, (inferExpr_sound env ctx k tk hk).1, trivial⟩, rfl⟩
+            rw [hk] at h; dsimp only at h
+            cases hnum : tk.ty.isNumeric with
+            | false => rw [hnum] at h; simp [CheckM.fail] at h
+            | true =>
+                rw [hnum] at h; simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte] at h
+                cases hc1 : checkClockCompat ta.clk tk.clk sp with
+                | error _ => rw [hc1] at h; simp at h
+                | ok c =>
+                    rw [hc1] at h; dsimp only at h
+                    cases hc2 : checkClockCompat ctx.curClk c sp with
+                    | error _ => rw [hc2] at h; simp at h
+                    | ok _ =>
+                        rw [hc2] at h; injection h with hEq; subst hEq
+                        have ⟨sa, hat, _, _⟩ := checkExpr_sound env ctx .hv4k a ta ha
+                        have ⟨sk, _, _⟩ := inferExpr_sound env ctx k tk hk
+                        exact ⟨⟨rfl, checkClockCompat_compat hc2, ⟨sa, sk, trivial⟩,
+                                by unfold CallSound; exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl ⟨rfl, ta, tk, rfl, hat, hnum, rfl⟩))))))))⟩,
+                               rfl, checkClockCompat_compat hc2⟩
   · -- bundle_maj
     rename_i a b c
     simp only [Bind.bind, Except.bind] at h
@@ -3245,19 +4930,41 @@ private theorem inferBuiltinCall_sound (env : ElabEnv) (ctx : LocalCtx) (sp : Sp
                     rw [hc1] at h; dsimp only at h
                     cases hc2 : checkClockCompat c1 tc.clk sp with
                     | error _ => rw [hc2] at h; simp at h
-                    | ok _ =>
-                        rw [hc2] at h; injection h with hEq; subst hEq
-                        exact ⟨⟨(checkExpr_sound env ctx .hv4k a ta ha).1, (checkExpr_sound env ctx .hv4k b tb hb).1, (checkExpr_sound env ctx .hv4k c tc hc0).1, trivial⟩, rfl⟩
+                    | ok c2 =>
+                        rw [hc2] at h; dsimp only at h
+                        cases hc3 : checkClockCompat ctx.curClk c2 sp with
+                        | error _ => rw [hc3] at h; simp at h
+                        | ok _ =>
+                            rw [hc3] at h; injection h with hEq; subst hEq
+                            have ⟨sa, hat, _, _⟩ := checkExpr_sound env ctx .hv4k a ta ha
+                            have ⟨sb, hbt, _, _⟩ := checkExpr_sound env ctx .hv4k b tb hb
+                            have ⟨sc, hct, _, _⟩ := checkExpr_sound env ctx .hv4k c tc hc0
+                            exact ⟨⟨rfl, checkClockCompat_compat hc3, ⟨sa, sb, sc, trivial⟩,
+                                    by unfold CallSound; exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl ⟨rfl, ta, tb, tc, rfl, hat, hbt, hct, rfl⟩)))))))))⟩,
+                                   rfl, checkClockCompat_compat hc3⟩
   · -- popcnt
     rename_i a
     simp only [Bind.bind, Except.bind] at h
     cases ha : inferExpr env ctx a with
     | error _ => rw [ha] at h; simp at h
     | ok ta =>
-        rw [ha] at h; dsimp only at h; split at h
-        · injection h with hEq; subst hEq
-          exact ⟨⟨(inferExpr_sound env ctx a ta ha).1, trivial⟩, rfl⟩
-        · simp [CheckM.fail] at h
+        rw [ha] at h; dsimp only at h
+        cases hcond : (ta.ty == .hv4k || ta.ty.isBitwiseInt) with
+        | false => rw [hcond] at h; simp [CheckM.fail] at h
+        | true =>
+            rw [hcond] at h; simp only [↓reduceIte] at h
+            cases hc : checkClockCompat ctx.curClk ta.clk sp with
+            | error _ => rw [hc] at h; simp at h
+            | ok _ =>
+                rw [hc] at h; injection h with hEq; subst hEq
+                have ⟨sa, _, _⟩ := inferExpr_sound env ctx a ta ha
+                have hok : ta.ty = .hv4k ∨ ta.ty.isBitwiseInt = true := by
+                  cases h1 : (ta.ty == .hv4k) with
+                  | true => exact Or.inl (declTy_beq_eq h1)
+                  | false => rw [h1] at hcond; simp only [Bool.false_or] at hcond; exact Or.inr hcond
+                exact ⟨⟨rfl, checkClockCompat_compat hc, ⟨sa, trivial⟩,
+                        by simp [CallSound, hok]⟩,
+                       rfl, checkClockCompat_compat hc⟩
   · -- hamming
     rename_i a b
     simp only [Bind.bind, Except.bind] at h
@@ -3269,11 +4976,19 @@ private theorem inferBuiltinCall_sound (env : ElabEnv) (ctx : LocalCtx) (sp : Sp
         | error _ => rw [hb] at h; simp at h
         | ok tb =>
             rw [hb] at h; dsimp only at h
-            cases hc : checkClockCompat ta.clk tb.clk sp with
-            | error _ => rw [hc] at h; simp at h
-            | ok _ =>
-                rw [hc] at h; injection h with hEq; subst hEq
-                exact ⟨⟨(checkExpr_sound env ctx .hv4k a ta ha).1, (checkExpr_sound env ctx .hv4k b tb hb).1, trivial⟩, rfl⟩
+            cases hc1 : checkClockCompat ta.clk tb.clk sp with
+            | error _ => rw [hc1] at h; simp at h
+            | ok c =>
+                rw [hc1] at h; dsimp only at h
+                cases hc2 : checkClockCompat ctx.curClk c sp with
+                | error _ => rw [hc2] at h; simp at h
+                | ok _ =>
+                    rw [hc2] at h; injection h with hEq; subst hEq
+                    have ⟨sa, hat, _, _⟩ := checkExpr_sound env ctx .hv4k a ta ha
+                    have ⟨sb, hbt, _, _⟩ := checkExpr_sound env ctx .hv4k b tb hb
+                    exact ⟨⟨rfl, checkClockCompat_compat hc2, ⟨sa, sb, trivial⟩,
+                            by unfold CallSound; exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl ⟨rfl, ta, tb, rfl, hat, hbt, rfl⟩)))))))))))⟩,
+                           rfl, checkClockCompat_compat hc2⟩
   · -- to_fix16
     rename_i a
     simp only [Bind.bind, Except.bind] at h
@@ -3285,8 +5000,20 @@ private theorem inferBuiltinCall_sound (env : ElabEnv) (ctx : LocalCtx) (sp : Sp
         | false => rw [hcond] at h; simp [CheckM.fail] at h
         | true =>
             rw [hcond] at h; simp only [↓reduceIte] at h
-            injection h with hEq; subst hEq
-            exact ⟨⟨(inferExpr_sound env ctx a ta ha).1, trivial⟩, rfl⟩
+            cases hc : checkClockCompat ctx.curClk ta.clk sp with
+            | error _ => rw [hc] at h; simp at h
+            | ok _ =>
+                rw [hc] at h; injection h with hEq; subst hEq
+                have ⟨sa, _, _⟩ := inferExpr_sound env ctx a ta ha
+                have hok : ta.ty.isNumeric = true ∨ ∃ d, ta.ty = .idx d := by
+                  cases h1 : ta.ty.isNumeric with
+                  | true => exact Or.inl rfl
+                  | false =>
+                      rw [h1] at hcond; simp only [Bool.false_or] at hcond
+                      cases ht : ta.ty with | idx d => exact Or.inr ⟨d, rfl⟩ | _ => rw [ht] at hcond; simp at hcond
+                exact ⟨⟨rfl, checkClockCompat_compat hc, ⟨sa, trivial⟩,
+                        by simp [CallSound, hok]⟩,
+                       rfl, checkClockCompat_compat hc⟩
   · -- to_i32
     rename_i a
     simp only [Bind.bind, Except.bind] at h
@@ -3298,8 +5025,20 @@ private theorem inferBuiltinCall_sound (env : ElabEnv) (ctx : LocalCtx) (sp : Sp
         | false => rw [hcond] at h; simp [CheckM.fail] at h
         | true =>
             rw [hcond] at h; simp only [↓reduceIte] at h
-            injection h with hEq; subst hEq
-            exact ⟨⟨(inferExpr_sound env ctx a ta ha).1, trivial⟩, rfl⟩
+            cases hc : checkClockCompat ctx.curClk ta.clk sp with
+            | error _ => rw [hc] at h; simp at h
+            | ok _ =>
+                rw [hc] at h; injection h with hEq; subst hEq
+                have ⟨sa, _, _⟩ := inferExpr_sound env ctx a ta ha
+                have hok : ta.ty.isNumeric = true ∨ ∃ d, ta.ty = .idx d := by
+                  cases h1 : ta.ty.isNumeric with
+                  | true => exact Or.inl rfl
+                  | false =>
+                      rw [h1] at hcond; simp only [Bool.false_or] at hcond
+                      cases ht : ta.ty with | idx d => exact Or.inr ⟨d, rfl⟩ | _ => rw [ht] at hcond; simp at hcond
+                exact ⟨⟨rfl, checkClockCompat_compat hc, ⟨sa, trivial⟩,
+                        by simp [CallSound, hok]⟩,
+                       rfl, checkClockCompat_compat hc⟩
   · -- to_u32
     rename_i a
     simp only [Bind.bind, Except.bind] at h
@@ -3311,38 +5050,86 @@ private theorem inferBuiltinCall_sound (env : ElabEnv) (ctx : LocalCtx) (sp : Sp
         | false => rw [hcond] at h; simp [CheckM.fail] at h
         | true =>
             rw [hcond] at h; simp only [↓reduceIte] at h
-            injection h with hEq; subst hEq
-            exact ⟨⟨(inferExpr_sound env ctx a ta ha).1, trivial⟩, rfl⟩
+            cases hc : checkClockCompat ctx.curClk ta.clk sp with
+            | error _ => rw [hc] at h; simp at h
+            | ok _ =>
+                rw [hc] at h; injection h with hEq; subst hEq
+                have ⟨sa, _, _⟩ := inferExpr_sound env ctx a ta ha
+                have hok : ta.ty.isNumeric = true ∨ ∃ d, ta.ty = .idx d := by
+                  cases h1 : ta.ty.isNumeric with
+                  | true => exact Or.inl rfl
+                  | false =>
+                      rw [h1] at hcond; simp only [Bool.false_or] at hcond
+                      cases ht : ta.ty with | idx d => exact Or.inr ⟨d, rfl⟩ | _ => rw [ht] at hcond; simp at hcond
+                exact ⟨⟨rfl, checkClockCompat_compat hc, ⟨sa, trivial⟩,
+                        by simp [CallSound, hok]⟩,
+                       rfl, checkClockCompat_compat hc⟩
   · -- ht_get
     rename_i tSp tNm keyE
-    cases hht : env.findHTable tNm with
-    | none => rw [hht] at h; simp [CheckM.fail] at h
-    | some ht =>
-        rw [hht] at h; simp only [Bind.bind, Except.bind] at h
-        cases hk : checkExpr env ctx ht.keyTy keyE with
-        | error _ => rw [hk] at h; simp at h
-        | ok tk =>
-            rw [hk] at h; injection h with hEq; subst hEq
-            exact ⟨⟨trivial, (checkExpr_sound env ctx ht.keyTy keyE tk hk).1, trivial⟩, rfl⟩
+    cases hpure : ctx.pureOnly with
+    | true => rw [hpure] at h; simp [CheckM.fail] at h
+    | false =>
+        rw [hpure] at h; simp only [Bool.false_eq_true, ↓reduceIte] at h
+        cases hht : env.findHTable tNm with
+        | none => rw [hht] at h; simp [CheckM.fail] at h
+        | some ht =>
+            rw [hht] at h; dsimp only at h
+            cases hbk : blanketHTableReadOk ctx.curScope ht.blanket with
+            | false => rw [hbk] at h; simp [CheckM.fail] at h
+            | true =>
+                rw [hbk] at h; simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, Bind.bind, Except.bind] at h
+                cases hk : checkExpr env ctx ht.keyTy keyE with
+                | error _ => rw [hk] at h; simp at h
+                | ok tk =>
+                    rw [hk] at h; dsimp only at h
+                    cases hc : checkClockCompat ctx.curClk tk.clk sp with
+                    | error _ => rw [hc] at h; simp at h
+                    | ok _ =>
+                        rw [hc] at h; injection h with hEq; subst hEq
+                        have ⟨sk, hkt, _, _⟩ := checkExpr_sound env ctx ht.keyTy keyE tk hk
+                        rw [hpure] at sk
+                        exact ⟨⟨rfl, checkClockCompat_compat hc, ⟨⟨hAlw, rfl⟩, sk, trivial⟩,
+                                by unfold CallSound; exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl ⟨rfl, rfl, tSp, tNm, tk, ht, rfl, hht, hkt, rfl, hbk⟩)))))))))))))⟩,
+                               rfl, checkClockCompat_compat hc⟩
   · -- ht_put
     rename_i tSp tNm keyE valE
-    cases hht : env.findHTable tNm with
-    | none => rw [hht] at h; simp [CheckM.fail] at h
-    | some ht =>
-        rw [hht] at h; simp only [Bind.bind, Except.bind] at h
-        cases hk : checkExpr env ctx ht.keyTy keyE with
-        | error _ => rw [hk] at h; simp at h
-        | ok tk =>
-            rw [hk] at h; dsimp only at h
-            cases hv : checkExpr env ctx ht.valTy valE with
-            | error _ => rw [hv] at h; simp at h
-            | ok tv =>
-                rw [hv] at h; dsimp only at h
-                cases hc : checkClockCompat tk.clk tv.clk sp with
-                | error _ => rw [hc] at h; simp at h
-                | ok _ =>
-                    rw [hc] at h; injection h with hEq; subst hEq
-                    exact ⟨⟨trivial, (checkExpr_sound env ctx ht.keyTy keyE tk hk).1, (checkExpr_sound env ctx ht.valTy valE tv hv).1, trivial⟩, rfl⟩
+    cases hpure : ctx.pureOnly with
+    | true => rw [hpure] at h; simp [CheckM.fail] at h
+    | false =>
+        cases hmut : ctx.allowMutate with
+        | false => rw [hpure, hmut] at h; simp [CheckM.fail] at h
+        | true =>
+            rw [hpure, hmut] at h; simp only [Bool.not_true, Bool.or_self, Bool.false_eq_true, ↓reduceIte] at h
+            cases hht : env.findHTable tNm with
+            | none => rw [hht] at h; simp [CheckM.fail] at h
+            | some ht =>
+                rw [hht] at h; dsimp only at h
+                cases hbk : blanketHTableWriteOk ctx.curScope ht.blanket with
+                | false => rw [hbk] at h; simp [CheckM.fail] at h
+                | true =>
+                    rw [hbk] at h; simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, Bind.bind, Except.bind] at h
+                    cases hk : checkExpr env ctx ht.keyTy keyE with
+                    | error _ => rw [hk] at h; simp at h
+                    | ok tk =>
+                        rw [hk] at h; dsimp only at h
+                        cases hv : checkExpr env ctx ht.valTy valE with
+                        | error _ => rw [hv] at h; simp at h
+                        | ok tv =>
+                            rw [hv] at h; dsimp only at h
+                            cases hc1 : checkClockCompat tk.clk tv.clk sp with
+                            | error _ => rw [hc1] at h; simp at h
+                            | ok c =>
+                                rw [hc1] at h; dsimp only at h
+                                cases hc2 : checkClockCompat ctx.curClk c sp with
+                                | error _ => rw [hc2] at h; simp at h
+                                | ok _ =>
+                                    rw [hc2] at h; injection h with hEq; subst hEq
+                                    have ⟨sk, hkt, _, _⟩ := checkExpr_sound env ctx ht.keyTy keyE tk hk
+                                    have ⟨sv, hvt, _, _⟩ := checkExpr_sound env ctx ht.valTy valE tv hv
+                                    rw [hpure, hmut] at sk sv
+                                    exact ⟨⟨rfl, checkClockCompat_compat hc2, ⟨⟨hAlw, rfl⟩, sk, sv, trivial⟩,
+                                            by unfold CallSound; exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl ⟨rfl, rfl, rfl, tSp, tNm, tk, tv, ht, rfl, hht, hkt, hvt, rfl, hbk⟩))))))))))))))⟩,
+                                           rfl, checkClockCompat_compat hc2⟩
   · -- sdf_raymarch
     rename_i sSp sNm origE dirE stepsE
     cases hsh : env.findShape sNm with
@@ -3361,31 +5148,45 @@ private theorem inferBuiltinCall_sound (env : ElabEnv) (ctx : LocalCtx) (sp : Sp
                 cases hs : inferExpr env ctx stepsE with
                 | error _ => rw [hs] at h; simp at h
                 | ok ts =>
-                    rw [hs] at h; dsimp only at h; split at h
-                    · simp [CheckM.fail] at h
-                    · cases hc1 : checkClockCompat to.clk td.clk sp with
-                      | error _ => rw [hc1] at h; simp at h
-                      | ok c1 =>
-                          rw [hc1] at h; dsimp only at h
-                          cases hc2 : checkClockCompat c1 ts.clk sp with
-                          | error _ => rw [hc2] at h; simp at h
-                          | ok _ =>
-                              rw [hc2] at h; injection h with hEq; subst hEq
-                              exact ⟨⟨trivial, (checkExpr_sound env ctx pTy origE to ho).1, (checkExpr_sound env ctx pTy dirE td hd).1, (inferExpr_sound env ctx stepsE ts hs).1, trivial⟩, rfl⟩
+                    rw [hs] at h; dsimp only at h
+                    cases hnum : ts.ty.isNumeric with
+                    | false => rw [hnum] at h; simp [CheckM.fail] at h
+                    | true =>
+                        rw [hnum] at h; simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte] at h
+                        cases hc1 : checkClockCompat to.clk td.clk sp with
+                        | error _ => rw [hc1] at h; simp at h
+                        | ok c1 =>
+                            rw [hc1] at h; dsimp only at h
+                            cases hc2 : checkClockCompat c1 ts.clk sp with
+                            | error _ => rw [hc2] at h; simp at h
+                            | ok c2 =>
+                                rw [hc2] at h; dsimp only at h
+                                cases hc3 : checkClockCompat ctx.curClk c2 sp with
+                                | error _ => rw [hc3] at h; simp at h
+                                | ok _ =>
+                                    rw [hc3] at h; injection h with hEq; subst hEq
+                                    have ⟨so, hot, _, _⟩ := checkExpr_sound env ctx pTy origE to ho
+                                    have ⟨sd, hdt, _, _⟩ := checkExpr_sound env ctx pTy dirE td hd
+                                    have ⟨ss, _, _⟩ := inferExpr_sound env ctx stepsE ts hs
+                                    exact ⟨⟨rfl, checkClockCompat_compat hc3, ⟨⟨hAlw, rfl⟩, so, sd, ss, trivial⟩,
+                                            by unfold CallSound; exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr ⟨rfl, sSp, sNm, to, td, ts, pTy, rfl, hsh, hot, hdt, hnum⟩))))))))))))))⟩,
+                                           rfl, checkClockCompat_compat hc3⟩
   · simp [CheckM.fail] at h
 termination_by sizeOf args * 4 + 2
 
 private theorem inferMatchArm_sound (env : ElabEnv) (ctx : LocalCtx) (scrutTy : DeclTy)
-    (scrutClk : ClockId) (sp : Span) (expectedTy : Option DeclTy) :
+    (scrutClk : ClockId) (scrutDeps : List StateDep) (sp : Span) (expectedTy : Option DeclTy) :
     (arm : DeclPat × DeclExpr) → (ta : DeclPat × TypedExpr) → (ty : DeclTy) → (c : ClockId) →
-    inferMatchArm env ctx scrutTy scrutClk sp expectedTy arm = .ok (ta, ty, c) →
-    ta.2.ty = ty ∧ (match expectedTy with | none => True | some et => ty = et) ∧ ExprSound env ta.2
+    inferMatchArm env ctx scrutTy scrutClk scrutDeps sp expectedTy arm = .ok (ta, ty, c) →
+    ta.2.ty = ty ∧ (match expectedTy with | none => True | some et => ty = et) ∧
+    ExprSound env ctx.curClk ctx.curScope ctx.pureOnly ctx.allowMutate ta.2
   | (pat, body), ta, ty, c, h => by
       unfold inferMatchArm at h; simp only [Bind.bind, Except.bind] at h
-      cases hctx : bindMatchPat env ctx scrutTy scrutClk sp pat with
+      cases hctx : bindMatchPat env ctx scrutTy scrutClk scrutDeps sp pat with
       | error _ => rw [hctx] at h; simp at h
       | ok ctx' =>
           rw [hctx] at h; dsimp only at h
+          have hp := bindMatchPat_preserves hctx
           cases expectedTy with
           | none =>
               dsimp only at h
@@ -3393,44 +5194,47 @@ private theorem inferMatchArm_sound (env : ElabEnv) (ctx : LocalCtx) (scrutTy : 
               | error _ => rw [hb] at h; simp at h
               | ok tb =>
                   rw [hb] at h; injection h with hEq; injection hEq with h1 h2; injection h2 with h2 _; subst h1; subst h2
-                  exact ⟨rfl, trivial, (inferExpr_sound env ctx' body tb hb).1⟩
+                  have ⟨sb, _, _⟩ := inferExpr_sound env ctx' body tb hb
+                  rw [hp.1, hp.2.1, hp.2.2.1, hp.2.2.2] at sb
+                  exact ⟨rfl, trivial, sb⟩
           | some et =>
               dsimp only at h
               cases hb : checkExpr env ctx' et body with
               | error _ => rw [hb] at h; simp at h
               | ok tb =>
                   rw [hb] at h; injection h with hEq; injection hEq with h1 h2; injection h2 with h2 _; subst h1; subst h2
-                  have ⟨sb, hty, _⟩ := checkExpr_sound env ctx' et body tb hb
+                  have ⟨sb, hty, _, _⟩ := checkExpr_sound env ctx' et body tb hb
+                  rw [hp.1, hp.2.1, hp.2.2.1, hp.2.2.2] at sb
                   exact ⟨rfl, hty, sb⟩
 termination_by arm => sizeOf arm * 4 + 1
 
 private theorem inferMatchArms_sound (env : ElabEnv) (ctx : LocalCtx) (scrutTy : DeclTy)
-    (scrutClk : ClockId) (sp : Span) (arms : List (DeclPat × DeclExpr))
+    (scrutClk : ClockId) (scrutDeps : List StateDep) (sp : Span) (arms : List (DeclPat × DeclExpr))
     (tarms : List (DeclPat × TypedExpr)) (ty : DeclTy) (c : ClockId)
-    (h : inferMatchArms env ctx scrutTy scrutClk sp arms = .ok (tarms, ty, c)) :
-    ArmListSound env ty tarms := by
+    (h : inferMatchArms env ctx scrutTy scrutClk scrutDeps sp arms = .ok (tarms, ty, c)) :
+    ArmListSound env ctx.curClk ctx.curScope ctx.pureOnly ctx.allowMutate ty tarms := by
   cases arms with
   | nil => unfold inferMatchArms at h; simp [CheckM.fail] at h
   | cons a0 rest =>
       cases rest with
       | nil =>
           unfold inferMatchArms at h; simp only [Bind.bind, Except.bind] at h
-          cases h1 : inferMatchArm env ctx scrutTy scrutClk sp none a0 with
+          cases h1 : inferMatchArm env ctx scrutTy scrutClk scrutDeps sp none a0 with
           | error _ => rw [h1] at h; simp at h
           | ok res =>
               rcases res with ⟨ta, t1, c1⟩
               rw [h1] at h; injection h with hEq; injection hEq with h1' h2'; injection h2' with h2' _
               subst h1'; subst h2'
-              have ⟨hty, _, sa⟩ := inferMatchArm_sound env ctx scrutTy scrutClk sp none a0 ta t1 c1 h1
+              have ⟨hty, _, sa⟩ := inferMatchArm_sound env ctx scrutTy scrutClk scrutDeps sp none a0 ta t1 c1 h1
               exact ⟨hty, sa, trivial⟩
       | cons a1 rest' =>
           unfold inferMatchArms at h; simp only [Bind.bind, Except.bind] at h
-          cases h1 : inferMatchArm env ctx scrutTy scrutClk sp none a0 with
+          cases h1 : inferMatchArm env ctx scrutTy scrutClk scrutDeps sp none a0 with
           | error _ => rw [h1] at h; simp at h
           | ok res =>
               rcases res with ⟨ta, t1, c1⟩
               rw [h1] at h; dsimp only at h
-              cases hr : checkMatchArmsRest env ctx scrutTy scrutClk sp t1 (a1 :: rest') with
+              cases hr : checkMatchArmsRest env ctx scrutTy scrutClk scrutDeps sp t1 (a1 :: rest') with
               | error _ => rw [hr] at h; simp at h
               | ok res2 =>
                   rcases res2 with ⟨more, c2⟩
@@ -3440,27 +5244,27 @@ private theorem inferMatchArms_sound (env : ElabEnv) (ctx : LocalCtx) (scrutTy :
                   | ok _ =>
                       rw [hc] at h; injection h with hEq; injection hEq with h1' h2'; injection h2' with h2' _
                       subst h1'; subst h2'
-                      have ⟨hty, _, sa⟩ := inferMatchArm_sound env ctx scrutTy scrutClk sp none a0 ta t1 c1 h1
-                      have hmr := checkMatchArmsRest_sound env ctx scrutTy scrutClk sp t1 (a1 :: rest') more c2 hr
+                      have ⟨hty, _, sa⟩ := inferMatchArm_sound env ctx scrutTy scrutClk scrutDeps sp none a0 ta t1 c1 h1
+                      have hmr := checkMatchArmsRest_sound env ctx scrutTy scrutClk scrutDeps sp t1 (a1 :: rest') more c2 hr
                       exact ⟨hty, sa, hmr⟩
 termination_by sizeOf arms * 4 + 3
 
 private theorem checkMatchArmsRest_sound (env : ElabEnv) (ctx : LocalCtx) (scrutTy : DeclTy)
-    (scrutClk : ClockId) (sp : Span) (expectedTy : DeclTy) (arms : List (DeclPat × DeclExpr))
-    (tarms : List (DeclPat × TypedExpr)) (c : ClockId)
-    (h : checkMatchArmsRest env ctx scrutTy scrutClk sp expectedTy arms = .ok (tarms, c)) :
-    ArmListSound env expectedTy tarms := by
+    (scrutClk : ClockId) (scrutDeps : List StateDep) (sp : Span) (expectedTy : DeclTy)
+    (arms : List (DeclPat × DeclExpr)) (tarms : List (DeclPat × TypedExpr)) (c : ClockId)
+    (h : checkMatchArmsRest env ctx scrutTy scrutClk scrutDeps sp expectedTy arms = .ok (tarms, c)) :
+    ArmListSound env ctx.curClk ctx.curScope ctx.pureOnly ctx.allowMutate expectedTy tarms := by
   cases arms with
   | nil =>
       unfold checkMatchArmsRest at h; injection h with hEq; injection hEq with h1 _; subst h1; trivial
   | cons a0 rest =>
       unfold checkMatchArmsRest at h; simp only [Bind.bind, Except.bind] at h
-      cases h1 : inferMatchArm env ctx scrutTy scrutClk sp (some expectedTy) a0 with
+      cases h1 : inferMatchArm env ctx scrutTy scrutClk scrutDeps sp (some expectedTy) a0 with
       | error _ => rw [h1] at h; simp at h
       | ok res =>
           rcases res with ⟨ta, t1, c1⟩
           rw [h1] at h; dsimp only at h
-          cases hr : checkMatchArmsRest env ctx scrutTy scrutClk sp expectedTy rest with
+          cases hr : checkMatchArmsRest env ctx scrutTy scrutClk scrutDeps sp expectedTy rest with
           | error _ => rw [hr] at h; simp at h
           | ok res2 =>
               rcases res2 with ⟨more, c2⟩
@@ -3469,19 +5273,180 @@ private theorem checkMatchArmsRest_sound (env : ElabEnv) (ctx : LocalCtx) (scrut
               | error _ => rw [hc] at h; simp at h
               | ok _ =>
                   rw [hc] at h; injection h with hEq; injection hEq with h1' _; subst h1'
-                  have ⟨hty, het, sa⟩ := inferMatchArm_sound env ctx scrutTy scrutClk sp (some expectedTy) a0 ta t1 c1 h1
-                  have hmr := checkMatchArmsRest_sound env ctx scrutTy scrutClk sp expectedTy rest more c2 hr
+                  have ⟨hty, het, sa⟩ := inferMatchArm_sound env ctx scrutTy scrutClk scrutDeps sp (some expectedTy) a0 ta t1 c1 h1
+                  have hmr := checkMatchArmsRest_sound env ctx scrutTy scrutClk scrutDeps sp expectedTy rest more c2 hr
                   exact ⟨by rw [hty, het], sa, hmr⟩
 termination_by sizeOf arms * 4 + 2
 end
 
-/- Statement elaboration soundness (mutual over elabDynStmt / elabDynStmtList). -/
+/-! ### Statement Elaboration Soundness -/
+
+private theorem checkShearTarget_sound (env : ElabEnv) (ctx : LocalCtx) (sp : Span)
+    (tgt : ShearTarget) (tgtTy : DeclTy)
+    (h : checkShearTarget env ctx sp tgt = .ok tgtTy) :
+    ShearTargetSound env ctx tgt tgtTy := by
+  cases tgt with
+  | varT v =>
+      simp only [checkShearTarget] at h
+      cases hl : ctx.findLocal v with
+      | none => rw [hl] at h; simp [CheckM.fail] at h
+      | some lv =>
+          rw [hl] at h; simp only [Bind.bind, Except.bind] at h
+          cases hc : checkClockCompat ctx.curClk lv.clk sp with
+          | error _ => rw [hc] at h; simp at h
+          | ok _ => rw [hc] at h; injection h with hEq; subst hEq; exact ⟨lv, hl, rfl, checkClockCompat_compat hc⟩
+  | fieldT f i =>
+      simp only [checkShearTarget] at h
+      cases hf : env.findField f with
+      | none => rw [hf] at h; simp [CheckM.fail] at h
+      | some fi =>
+          rw [hf] at h; dsimp only at h
+          cases hp : env.findProdDom fi.dom with
+          | some _ => rw [hp] at h; simp [CheckM.fail] at h
+          | none =>
+              rw [hp] at h; simp only [Option.isSome_none, Bool.false_eq_true, ↓reduceIte] at h
+              cases hl : ctx.findLocal i with
+              | none => rw [hl] at h; simp [CheckM.fail] at h
+              | some li =>
+                  rw [hl] at h; dsimp only at h
+                  cases hty : (li.ty != .idx fi.dom) with
+                  | true => rw [hty] at h; simp [CheckM.fail] at h
+                  | false =>
+                      rw [hty] at h; simp only [Bool.false_eq_true, ↓reduceIte] at h
+                      have htyEq : li.ty = .idx fi.dom := by
+                        cases hb : (li.ty == .idx fi.dom) with
+                        | true => exact declTy_beq_eq hb
+                        | false => simp [bne, hb] at hty
+                      cases hbk : blanketWriteOk ctx.curScope fi.blanket i with
+                      | false => rw [hbk] at h; simp [CheckM.fail] at h
+                      | true =>
+                          rw [hbk] at h; simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, Bind.bind, Except.bind] at h
+                          cases hc : checkClockCompat ctx.curClk fi.clk sp with
+                          | error _ => rw [hc] at h; simp at h
+                          | ok _ =>
+                              rw [hc] at h; injection h with hEq; subst hEq
+                              exact ⟨fi, li, hf, hp, hl, htyEq, rfl, checkClockCompat_compat hc, hbk⟩
+  | field2T f i j =>
+      simp only [checkShearTarget] at h
+      cases hf : env.findField f with
+      | none => rw [hf] at h; simp [CheckM.fail] at h
+      | some fi =>
+          rw [hf] at h; dsimp only at h
+          cases hp : env.findProdDom fi.dom with
+          | none => rw [hp] at h; simp [CheckM.fail] at h
+          | some pr =>
+              rcases pr with ⟨d1, d2⟩
+              rw [hp] at h; dsimp only at h
+              cases hli : ctx.findLocal i with
+              | none => rw [hli] at h; simp [CheckM.fail] at h
+              | some li =>
+                  cases hlj : ctx.findLocal j with
+                  | none => rw [hli, hlj] at h; simp [CheckM.fail] at h
+                  | some lj =>
+                      rw [hli, hlj] at h; dsimp only at h
+                      cases ht1 : (li.ty != .idx d1) with
+                      | true => rw [ht1] at h; simp [CheckM.fail] at h
+                      | false =>
+                          rw [ht1] at h; simp only [Bool.false_eq_true, ↓reduceIte] at h
+                          cases ht2 : (lj.ty != .idx d2) with
+                          | true => rw [ht2] at h; simp [CheckM.fail] at h
+                          | false =>
+                              rw [ht2] at h; simp only [Bool.false_eq_true, ↓reduceIte] at h
+                              have h1 : li.ty = .idx d1 := by
+                                cases hb : (li.ty == .idx d1) with | true => exact declTy_beq_eq hb | false => simp [bne, hb] at ht1
+                              have h2 : lj.ty = .idx d2 := by
+                                cases hb : (lj.ty == .idx d2) with | true => exact declTy_beq_eq hb | false => simp [bne, hb] at ht2
+                              cases hbk : blanketWriteOk ctx.curScope fi.blanket i with
+                              | false => rw [hbk] at h; simp [CheckM.fail] at h
+                              | true =>
+                                  rw [hbk] at h; simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, Bind.bind, Except.bind] at h
+                                  cases hc : checkClockCompat ctx.curClk fi.clk sp with
+                                  | error _ => rw [hc] at h; simp at h
+                                  | ok _ =>
+                                      rw [hc] at h; injection h with hEq; subst hEq
+                                      exact ⟨fi, d1, d2, li, lj, hf, hp, hli, hlj, h1, h2, rfl, checkClockCompat_compat hc, hbk⟩
+  | entityT e i fld =>
+      simp only [checkShearTarget] at h
+      cases he : env.findEntity e with
+      | none => rw [he] at h; simp [CheckM.fail] at h
+      | some ei =>
+          rw [he] at h; dsimp only at h
+          cases hp : env.findProdDom ei.dom with
+          | some _ => rw [hp] at h; simp [CheckM.fail] at h
+          | none =>
+              rw [hp] at h; simp only [Option.isSome_none, Bool.false_eq_true, ↓reduceIte] at h
+              cases hfl : ei.fields.find? (fun q => q.1 == fld) with
+              | none => rw [hfl] at h; simp [CheckM.fail] at h
+              | some pr =>
+                  rw [hfl] at h; dsimp only at h
+                  cases hl : ctx.findLocal i with
+                  | none => rw [hl] at h; simp [CheckM.fail] at h
+                  | some li =>
+                      rw [hl] at h; dsimp only at h
+                      cases hty : (li.ty != .idx ei.dom) with
+                      | true => rw [hty] at h; simp [CheckM.fail] at h
+                      | false =>
+                          rw [hty] at h; simp only [Bool.false_eq_true, ↓reduceIte] at h
+                          have htyEq : li.ty = .idx ei.dom := by
+                            cases hb : (li.ty == .idx ei.dom) with | true => exact declTy_beq_eq hb | false => simp [bne, hb] at hty
+                          cases hbk : blanketWriteOk ctx.curScope ei.blanket i with
+                          | false => rw [hbk] at h; simp [CheckM.fail] at h
+                          | true =>
+                              rw [hbk] at h; simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, Bind.bind, Except.bind] at h
+                              cases hc : checkClockCompat ctx.curClk ei.clk sp with
+                              | error _ => rw [hc] at h; simp at h
+                              | ok _ =>
+                                  rw [hc] at h; injection h with hEq; subst hEq
+                                  exact ⟨ei, pr, li, he, hp, hfl, rfl, hl, htyEq, checkClockCompat_compat hc, hbk⟩
+  | entity2T e i j fld =>
+      simp only [checkShearTarget] at h
+      cases he : env.findEntity e with
+      | none => rw [he] at h; simp [CheckM.fail] at h
+      | some ei =>
+          rw [he] at h; dsimp only at h
+          cases hp : env.findProdDom ei.dom with
+          | none => rw [hp] at h; simp [CheckM.fail] at h
+          | some pd =>
+              rcases pd with ⟨d1, d2⟩
+              rw [hp] at h; dsimp only at h
+              cases hfl : ei.fields.find? (fun q => q.1 == fld) with
+              | none => rw [hfl] at h; simp [CheckM.fail] at h
+              | some pr =>
+                  rw [hfl] at h; dsimp only at h
+                  cases hli : ctx.findLocal i with
+                  | none => rw [hli] at h; simp [CheckM.fail] at h
+                  | some li =>
+                      cases hlj : ctx.findLocal j with
+                      | none => rw [hli, hlj] at h; simp [CheckM.fail] at h
+                      | some lj =>
+                          rw [hli, hlj] at h; dsimp only at h
+                          cases ht1 : (li.ty != .idx d1) with
+                          | true => rw [ht1] at h; simp [CheckM.fail] at h
+                          | false =>
+                              rw [ht1] at h; simp only [Bool.false_eq_true, ↓reduceIte] at h
+                              cases ht2 : (lj.ty != .idx d2) with
+                              | true => rw [ht2] at h; simp [CheckM.fail] at h
+                              | false =>
+                                  rw [ht2] at h; simp only [Bool.false_eq_true, ↓reduceIte] at h
+                                  have h1 : li.ty = .idx d1 := by
+                                    cases hb : (li.ty == .idx d1) with | true => exact declTy_beq_eq hb | false => simp [bne, hb] at ht1
+                                  have h2 : lj.ty = .idx d2 := by
+                                    cases hb : (lj.ty == .idx d2) with | true => exact declTy_beq_eq hb | false => simp [bne, hb] at ht2
+                                  cases hbk : blanketWriteOk ctx.curScope ei.blanket i with
+                                  | false => rw [hbk] at h; simp [CheckM.fail] at h
+                                  | true =>
+                                      rw [hbk] at h; simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, Bind.bind, Except.bind] at h
+                                      cases hc : checkClockCompat ctx.curClk ei.clk sp with
+                                      | error _ => rw [hc] at h; simp at h
+                                      | ok _ =>
+                                          rw [hc] at h; injection h with hEq; subst hEq
+                                          exact ⟨ei, d1, d2, pr, li, lj, he, hp, hfl, rfl, hli, hlj, h1, h2, checkClockCompat_compat hc, hbk⟩
+
 mutual
 private theorem elabDynStmt_sound (env : ElabEnv) (ctx : LocalCtx) (s : DynStmt)
     (ts : TypedDynStmt) (ctx' : LocalCtx)
     (h : elabDynStmt env ctx s = .ok (ts, ctx')) :
-    StmtSound env ctx.curClk ctx.curScope ctx.curLocality ts ∧
-    ctx'.curClk = ctx.curClk ∧ ctx'.curScope = ctx.curScope ∧ ctx'.curLocality = ctx.curLocality := by
+    StmtSound env ctx ts ∧ ctx' = nextCtxAfterStmt ctx ts := by
   cases s with
   | letS sp x e =>
       unfold elabDynStmt at h; simp only [Bind.bind, Except.bind] at h
@@ -3492,8 +5457,13 @@ private theorem elabDynStmt_sound (env : ElabEnv) (ctx : LocalCtx) (s : DynStmt)
           cases hc : checkClockCompat ctx.curClk te.clk sp with
           | error _ => rw [hc] at h; simp at h
           | ok _ =>
-              rw [hc] at h; injection h with hEq; injection hEq with h1 h2; subst h1; subst h2
-              exact ⟨⟨rfl, rfl, checkClockCompat_compat hc, (inferExpr_sound env ctx e te he).1⟩, rfl, rfl, rfl⟩
+              rw [hc] at h; dsimp only at h
+              cases hbd : bindLocalChecked ctx sp x te.ty te.clk (isStateBackedTypedExpr ctx te) (exprStateDeps ctx te) false with
+              | error _ => rw [hbd] at h; simp at h
+              | ok ctx1 =>
+                  rw [hbd] at h; injection h with hEq; injection hEq with h1 h2; subst h1; subst h2
+                  have ⟨hctxEq, hnoShad⟩ := (bindLocalChecked_preserves hbd).2.2.2.2.2.1 rfl
+                  exact ⟨⟨rfl, rfl, checkClockCompat_compat hc, (inferExpr_sound env ctx e te he).1, hnoShad⟩, hctxEq⟩
   | shear sp tgt op rhs =>
       unfold elabDynStmt at h; simp only [Bind.bind, Except.bind] at h
       cases ht : checkShearTarget env ctx sp tgt with
@@ -3512,13 +5482,17 @@ private theorem elabDynStmt_sound (env : ElabEnv) (ctx : LocalCtx) (s : DynStmt)
                   | error _ => rw [hc] at h; simp at h
                   | ok _ =>
                       rw [hc] at h; dsimp only at h
-                      cases hdep : typedExprMentionsTarget tgt trhs with
-                      | true => rw [hdep] at h; simp [CheckM.fail] at h
+                      cases hdep1 : typedExprMentionsTarget tgt trhs with
+                      | true => rw [hdep1] at h; simp [CheckM.fail] at h
                       | false =>
-                          rw [hdep] at h; simp only [Bool.false_eq_true, ↓reduceIte] at h
-                          injection h with hEq; injection hEq with h1 h2; subst h1; subst h2
-                          have ⟨sr, hty, _⟩ := checkExpr_sound env ctx tgtTy rhs trhs hr
-                          exact ⟨⟨rfl, rfl, checkClockCompat_compat hc, hop, hty, hdep, sr⟩, rfl, rfl, rfl⟩
+                          cases hdep2 : (exprStateDeps ctx trhs).contains (shearTargetDep tgt) with
+                          | true => rw [hdep1, hdep2] at h; simp [CheckM.fail] at h
+                          | false =>
+                              rw [hdep1, hdep2] at h; simp only [Bool.or_self, Bool.false_eq_true, ↓reduceIte] at h
+                              injection h with hEq; injection hEq with h1 h2; subst h1; subst h2
+                              have ⟨sr, hty, _, _⟩ := checkExpr_sound env ctx tgtTy rhs trhs hr
+                              exact ⟨⟨rfl, rfl, checkClockCompat_compat hc, checkShearTarget_sound env ctx sp tgt tgtTy ht,
+                                      hop, hty, hdep1, hdep2, sr⟩, rfl⟩
   | flux sp fn u v q =>
       unfold elabDynStmt at h
       cases hf : env.findField fn with
@@ -3529,53 +5503,106 @@ private theorem elabDynStmt_sound (env : ElabEnv) (ctx : LocalCtx) (s : DynStmt)
           | false => rw [hnum] at h; simp [CheckM.fail] at h
           | true =>
               rw [hnum] at h; simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte] at h
-              split at h
-              · simp [CheckM.fail] at h
-              · cases hbu : blanketWriteOk ctx.curScope fi.blanket u with
-                | false => rw [hbu] at h; simp [CheckM.fail] at h
-                | true =>
-                    cases hbv : blanketWriteOk ctx.curScope fi.blanket v with
-                    | false => rw [hbu, hbv] at h; simp [CheckM.fail] at h
-                    | true =>
-                        rw [hbu, hbv] at h; simp only [Bool.not_true, Bool.or_self, Bool.false_eq_true, ↓reduceIte, Bind.bind, Except.bind] at h
-                        cases hq : checkExpr env ctx fi.ty q with
-                        | error _ => rw [hq] at h; simp at h
-                        | ok tq =>
-                            rw [hq] at h; dsimp only at h
-                            cases hc : checkClockCompat ctx.curClk tq.clk sp with
-                            | error _ => rw [hc] at h; simp at h
-                            | ok _ =>
-                                rw [hc] at h; injection h with hEq; injection hEq with h1 h2; subst h1; subst h2
-                                have ⟨sq, hqty, _⟩ := checkExpr_sound env ctx fi.ty q tq hq
-                                exact ⟨⟨rfl, rfl, checkClockCompat_compat hc, hqty, sq, fi, hf, rfl, rfl, hnum, hbu, hbv⟩, rfl, rfl, rfl⟩
+              cases hep : ctx.hasEdgePair u v fi.dom with
+              | false => rw [hep] at h; simp [CheckM.fail] at h
+              | true =>
+                  rw [hep] at h; simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte] at h
+                  cases hlu : ctx.findLocal u with
+                  | none => rw [hlu] at h; simp [CheckM.fail] at h
+                  | some lu =>
+                      cases hlv : ctx.findLocal v with
+                      | none => rw [hlu, hlv] at h; simp [CheckM.fail] at h
+                      | some lv =>
+                          rw [hlu, hlv] at h; dsimp only at h
+                          cases hty : (lu.ty != .idx fi.dom || lv.ty != .idx fi.dom) with
+                          | true => rw [hty] at h; simp [CheckM.fail] at h
+                          | false =>
+                              rw [hty] at h; simp only [Bool.false_eq_true, ↓reduceIte] at h
+                              have hluTy : lu.ty = .idx fi.dom := by
+                                simp only [Bool.or_eq_false_iff] at hty
+                                cases hb : (lu.ty == .idx fi.dom) with | true => exact declTy_beq_eq hb | false => simp [bne, hb] at hty
+                              have hlvTy : lv.ty = .idx fi.dom := by
+                                simp only [Bool.or_eq_false_iff] at hty
+                                cases hb : (lv.ty == .idx fi.dom) with | true => exact declTy_beq_eq hb | false => simp [bne, hb] at hty
+                              cases hbu : blanketWriteOk ctx.curScope fi.blanket u with
+                              | false => rw [hbu] at h; simp [CheckM.fail] at h
+                              | true =>
+                                  cases hbv : blanketWriteOk ctx.curScope fi.blanket v with
+                                  | false => rw [hbu, hbv] at h; simp [CheckM.fail] at h
+                                  | true =>
+                                      rw [hbu, hbv] at h; simp only [Bool.not_true, Bool.or_self, Bool.false_eq_true, ↓reduceIte, Bind.bind, Except.bind] at h
+                                      cases hcf : checkClockCompat ctx.curClk fi.clk sp with
+                                      | error _ => rw [hcf] at h; simp at h
+                                      | ok _ =>
+                                          rw [hcf] at h; dsimp only at h
+                                          cases hq : checkExpr env ctx fi.ty q with
+                                          | error _ => rw [hq] at h; simp at h
+                                          | ok tq =>
+                                              rw [hq] at h; dsimp only at h
+                                              cases hc : checkClockCompat ctx.curClk tq.clk sp with
+                                              | error _ => rw [hc] at h; simp at h
+                                              | ok _ =>
+                                                  rw [hc] at h; injection h with hEq; injection hEq with h1 h2; subst h1; subst h2
+                                                  have ⟨sq, hqty, _, _⟩ := checkExpr_sound env ctx fi.ty q tq hq
+                                                  exact ⟨⟨rfl, rfl, checkClockCompat_compat hc, hqty, sq,
+                                                          fi, lu, lv, hf, rfl, rfl, hnum, checkClockCompat_compat hcf,
+                                                          hep, hlu, hluTy, hlv, hlvTy, hbu, hbv⟩, rfl⟩
   | forEach sp v dom body =>
       unfold elabDynStmt at h
       cases hd : env.hasDom dom with
       | false => rw [hd] at h; simp [CheckM.fail] at h
       | true =>
           rw [hd] at h; simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, Bind.bind, Except.bind] at h
-          cases hb : elabDynStmtList env (ctx.pushLocal v (.idx dom) .always false) body with
-          | error _ => rw [hb] at h; simp at h
-          | ok tbody =>
-              rw [hb] at h; injection h with hEq; injection hEq with h1 h2; subst h1; subst h2
-              have hsb := elabDynStmtList_sound env (ctx.pushLocal v (.idx dom) .always false) body tbody hb
-              exact ⟨⟨rfl, rfl, hd, hsb⟩, rfl, rfl, rfl⟩
+          cases hbd : bindLocalChecked ctx sp v (.idx dom) .always false [] true with
+          | error _ => rw [hbd] at h; simp at h
+          | ok ctx1 =>
+              rw [hbd] at h; dsimp only at h
+              cases hb : elabDynStmtList env ctx1 body with
+              | error _ => rw [hb] at h; simp at h
+              | ok tbody =>
+                  rw [hb] at h; injection h with hEq; injection hEq with h1 h2; subst h1; subst h2
+                  have ⟨hctxEq, hbb⟩ := (bindLocalChecked_preserves hbd).2.2.2.2.2.2 rfl rfl rfl rfl
+                  have hsb := elabDynStmtList_sound env ctx1 body tbody hb
+                  rw [hctxEq] at hsb
+                  exact ⟨⟨rfl, rfl, hd, hbb, hsb⟩, rfl⟩
   | forEdge sp u v edgeDom body =>
       unfold elabDynStmt at h
-      cases hed : env.findEdgeDom edgeDom with
-      | none => rw [hed] at h; simp [CheckM.fail] at h
-      | some edi =>
-          rw [hed] at h; dsimp only at h
-          split at h
-          · simp [CheckM.fail] at h
-          · rename_i hrad
-            simp only [Bind.bind, Except.bind] at h
-            cases hb : elabDynStmtList env _ body with
-            | error _ => rw [hb] at h; simp at h
-            | ok tbody =>
-                rw [hb] at h; injection h with hEq; injection hEq with h1 h2; subst h1; subst h2
-                have hsb := elabDynStmtList_sound env _ body tbody hb
-                exact ⟨⟨rfl, rfl, by omega, ⟨edi, hed, rfl, rfl⟩, hsb⟩, rfl, rfl, rfl⟩
+      cases huv : (u == v) with
+      | true => rw [huv] at h; simp [CheckM.fail] at h
+      | false =>
+          rw [huv] at h; simp only [Bool.false_eq_true, ↓reduceIte] at h
+          have hneUV : u ≠ v := fun heq => by rw [heq] at huv; simp at huv
+          cases hed : env.findEdgeDom edgeDom with
+          | none => rw [hed] at h; simp [CheckM.fail] at h
+          | some edi =>
+              rw [hed] at h; dsimp only at h; split at h
+              · simp [CheckM.fail] at h
+              · rename_i hrad
+                simp only [Bind.bind, Except.bind] at h
+                cases hb1 : bindLocalChecked ctx sp u (.idx edi.baseDom) .always false [] false with
+                | error _ => rw [hb1] at h; simp at h
+                | ok ctx1 =>
+                    rw [hb1] at h; dsimp only at h
+                    cases hb2 : bindLocalChecked ctx1 sp v (.idx edi.baseDom) .always false [] false with
+                    | error _ => rw [hb2] at h; simp at h
+                    | ok ctx2 =>
+                        rw [hb2] at h; dsimp only at h
+                        cases hb : elabDynStmtList env { ctx2 with edgeBindings := (u, v, edi.baseDom) :: ctx2.edgeBindings } body with
+                        | error _ => rw [hb] at h; simp at h
+                        | ok tbody =>
+                            rw [hb] at h; injection h with hEq; injection hEq with h1 h2; subst h1; subst h2
+                            have hp1 := bindLocalChecked_preserves hb1
+                            have hp2 := bindLocalChecked_preserves hb2
+                            have ⟨hc1, hnu⟩ := hp1.2.2.2.2.2.1 rfl
+                            have ⟨hc2, hnv⟩ := hp2.2.2.2.2.2.1 rfl
+                            have hsb := elabDynStmtList_sound env _ body tbody hb
+                            have hctxEq : { ctx2 with edgeBindings := (u, v, edi.baseDom) :: ctx2.edgeBindings } =
+                                ctx.pushEdgePair u v edi.baseDom := by
+                              rw [hc2, hc1]; rfl
+                            rw [hctxEq] at hsb
+                            exact ⟨⟨rfl, rfl, hneUV, by omega,
+                                    fun a ha => ⟨hnu a ha, hnv a (by rw [hp1.2.1]; exact ha)⟩,
+                                    ⟨edi, hed, rfl, rfl⟩, hsb⟩, rfl⟩
   | spawn sp p init =>
       unfold elabDynStmt at h
       cases hsc : ctx.curScope with
@@ -3594,7 +5621,7 @@ private theorem elabDynStmt_sound (env : ElabEnv) (ctx : LocalCtx) (s : DynStmt)
                   | error _ => rw [hc] at h; simp at h
                   | ok _ =>
                       rw [hc] at h; injection h with hEq; injection hEq with h1 h2; subst h1; subst h2
-                      exact ⟨⟨rfl, rfl, rfl, checkClockCompat_compat hc, by simp [hp], (inferExpr_sound env ctx init ti hi).1⟩, rfl, hsc, rfl⟩
+                      exact ⟨⟨rfl, hsc.symm, hsc, checkClockCompat_compat hc, by simp [hp], (inferExpr_sound env ctx init ti hi).1⟩, rfl⟩
   | retire sp p idx =>
       unfold elabDynStmt at h
       cases hsc : ctx.curScope with
@@ -3608,10 +5635,15 @@ private theorem elabDynStmt_sound (env : ElabEnv) (ctx : LocalCtx) (s : DynStmt)
               cases hl : ctx.findLocal idx with
               | none => rw [hl] at h; simp [CheckM.fail] at h
               | some li =>
-                  rw [hl] at h; dsimp only at h; split at h
-                  · simp [CheckM.fail] at h
-                  · injection h with hEq; injection hEq with h1 h2; subst h1; subst h2
-                    exact ⟨⟨rfl, rfl, rfl, by simp [hp]⟩, rfl, hsc, rfl⟩
+                  rw [hl] at h; dsimp only at h
+                  cases hty : (li.ty != .idx p) with
+                  | true => rw [hty] at h; simp [CheckM.fail] at h
+                  | false =>
+                      rw [hty] at h; simp only [Bool.false_eq_true, ↓reduceIte] at h
+                      injection h with hEq; injection hEq with h1 h2; subst h1; subst h2
+                      have htyEq : li.ty = .idx p := by
+                        cases hb : (li.ty == .idx p) with | true => exact declTy_beq_eq hb | false => simp [bne, hb] at hty
+                      exact ⟨⟨rfl, hsc.symm, hsc, by simp [hp], ⟨li, hl, htyEq⟩⟩, rfl⟩
   | pushChan sp ch val =>
       unfold elabDynStmt at h
       cases hsc : ctx.curScope with
@@ -3639,8 +5671,8 @@ private theorem elabDynStmt_sound (env : ElabEnv) (ctx : LocalCtx) (s : DynStmt)
                       | error _ => rw [hc] at h; simp at h
                       | ok _ =>
                           rw [hc] at h; injection h with hEq; injection hEq with h1 h2; subst h1; subst h2
-                          have ⟨sv, hvty, _⟩ := checkExpr_sound env ctx ci.ty val tv hv
-                          exact ⟨⟨rfl, rfl, rfl, checkClockCompat_compat hc, sv, ci, hch, hdir, hvty⟩, rfl, hsc, rfl⟩
+                          have ⟨sv, hvty, _, _⟩ := checkExpr_sound env ctx ci.ty val tv hv
+                          exact ⟨⟨rfl, hsc.symm, hsc, checkClockCompat_compat hc, sv, ci, hch, hdir, hvty⟩, rfl⟩
   | popChan sp b ch =>
       unfold elabDynStmt at h
       cases hsc : ctx.curScope with
@@ -3659,15 +5691,19 @@ private theorem elabDynStmt_sound (env : ElabEnv) (ctx : LocalCtx) (s : DynStmt)
               | input =>
                   rw [hdir] at h
                   have hne : (ChannelDir.input != ChannelDir.input) = false := by decide
-                  rw [hne] at h; simp only [Bool.false_eq_true, ↓reduceIte] at h
-                  injection h with hEq; injection hEq with h1 h2; subst h1; subst h2
-                  exact ⟨⟨rfl, rfl, rfl, ci, hch, hdir, rfl⟩, rfl, hsc, rfl⟩
+                  rw [hne] at h; simp only [Bool.false_eq_true, ↓reduceIte, Bind.bind, Except.bind] at h
+                  cases hbd : bindLocalChecked ctx sp b ci.ty ctx.curClk false [] false with
+                  | error _ => rw [hbd] at h; simp at h
+                  | ok ctx1 =>
+                      rw [hbd] at h; injection h with hEq; injection hEq with h1 h2; subst h1; subst h2
+                      have ⟨hctxEq, _⟩ := (bindLocalChecked_preserves hbd).2.2.2.2.2.1 rfl
+                      exact ⟨⟨rfl, hsc.symm, hsc, ci, hch, hdir, rfl⟩, hctxEq⟩
 termination_by sizeOf s * 2
 
 private theorem elabDynStmtList_sound (env : ElabEnv) (ctx : LocalCtx)
     (ss : List DynStmt) (tss : List TypedDynStmt)
     (h : elabDynStmtList env ctx ss = .ok tss) :
-    StmtListSound env ctx.curClk ctx.curScope ctx.curLocality tss := by
+    StmtListSound env ctx tss := by
   cases ss with
   | nil => unfold elabDynStmtList at h; injection h with hEq; subst hEq; trivial
   | cons s rest =>
@@ -3681,17 +5717,27 @@ private theorem elabDynStmtList_sound (env : ElabEnv) (ctx : LocalCtx)
           | error _ => rw [hr] at h; simp at h
           | ok more =>
               rw [hr] at h; injection h with hEq; subst hEq
-              have ⟨hs1, hcEq, hscEq, hlocEq⟩ := elabDynStmt_sound env ctx s ts ctx' hs
+              have ⟨hs1, hctxEq⟩ := elabDynStmt_sound env ctx s ts ctx' hs
               have hsr := elabDynStmtList_sound env ctx' rest more hr
-              rw [hcEq, hscEq, hlocEq] at hsr
+              rw [hctxEq] at hsr
               exact ⟨hs1, hsr⟩
 termination_by sizeOf ss * 2 + 1
 end
 
+private theorem foldl_pushLocal_preserves (ps : List (String × DeclTy)) (c0 : LocalCtx) :
+    let c := ps.foldl (fun c (pn, pty) => c.pushLocal pn pty .always false []) c0
+    c.curClk = c0.curClk ∧ c.curScope = c0.curScope ∧
+    c.pureOnly = c0.pureOnly ∧ c.allowMutate = c0.allowMutate := by
+  induction ps generalizing c0 with
+  | nil => exact ⟨rfl, rfl, rfl, rfl⟩
+  | cons p rest ih =>
+      rcases p with ⟨pn, pty⟩
+      exact ih (c0.pushLocal pn pty .always false [])
+
 private theorem mapM_checkExpr_sound (env : ElabEnv) (ctx : LocalCtx) (ty : DeclTy)
     (es : List DeclExpr) (tes : List TypedExpr)
     (h : es.mapM (checkExpr env ctx ty) = .ok tes) :
-    ∀ a ∈ tes, ExprSound env a ∧ a.ty = ty := by
+    ∀ a ∈ tes, ExprSound env ctx.curClk ctx.curScope ctx.pureOnly ctx.allowMutate a ∧ a.ty = ty := by
   induction es generalizing tes with
   | nil =>
       simp only [List.mapM_nil, Pure.pure, Except.pure] at h
@@ -3709,75 +5755,111 @@ private theorem mapM_checkExpr_sound (env : ElabEnv) (ctx : LocalCtx) (ty : Decl
               injection h with hEq; subst hEq
               intro a hm
               rcases List.mem_cons.mp hm with rfl | hrest
-              · have ⟨sa, hty, _⟩ := checkExpr_sound env ctx ty e a h1
+              · have ⟨sa, hty, _, _⟩ := checkExpr_sound env ctx ty e a h1
                 exact ⟨sa, hty⟩
               · exact ih more h2 a hrest
 
 private theorem elabWorldItems_sound (env : ElabEnv) (its : List WorldItem)
     (acc acc' : ElabItemsAcc)
-    (h1 : ∀ s ∈ acc.steps, ExprSound env s.body ∧ s.body.ty = s.retTy)
-    (h2 : ∀ d ∈ acc.dynamics, StmtListSound env (.clk d.clk) d.scope d.locality d.body)
-    (h3 : ∀ l ∈ acc.laws, ExprSound env l.expr ∧ l.expr.ty = .bool)
-    (h4 : ∀ pr ∈ acc.probes, ExprSound env pr.expr)
-    (h5 : ∀ t ∈ acc.tests, ∀ a ∈ t.assertions, ExprSound env a ∧ a.ty = .bool)
+    (h1 : ∀ s ∈ acc.steps, ExprSound env .always .world true false s.body ∧ s.body.ty = s.retTy)
+    (h2 : ∀ d ∈ acc.dynamics, (env.findClock d.clk).isSome ∧
+      StmtListSound env { curClk := .clk d.clk, curScope := d.scope, curLocality := d.locality,
+                          blanketBound := false, pureOnly := false, allowMutate := true } d.body)
+    (h3 : ∀ l ∈ acc.laws, ExprSound env l.clk .world false false l.expr ∧ l.expr.ty = .bool)
+    (h4 : ∀ pr ∈ acc.probes, ExprSound env pr.clk .world false false pr.expr)
+    (h5 : ∀ t ∈ acc.tests, 0 < t.seeds ∧ 0 < t.ticks ∧
+      ∀ a ∈ t.assertions, ExprSound env .always .world false false a ∧ a.ty = .bool)
     (h : elabWorldItems env acc its = .ok acc') :
-    (∀ s ∈ acc'.steps, ExprSound env s.body ∧ s.body.ty = s.retTy) ∧
-    (∀ d ∈ acc'.dynamics, StmtListSound env (.clk d.clk) d.scope d.locality d.body) ∧
-    (∀ l ∈ acc'.laws, ExprSound env l.expr ∧ l.expr.ty = .bool) ∧
-    (∀ pr ∈ acc'.probes, ExprSound env pr.expr) ∧
-    (∀ t ∈ acc'.tests, ∀ a ∈ t.assertions, ExprSound env a ∧ a.ty = .bool) := by
+    (∀ d, .shapeDecl d ∈ its → ShapeDeclSound d) ∧
+    (∀ s ∈ acc'.steps, ExprSound env .always .world true false s.body ∧ s.body.ty = s.retTy) ∧
+    (∀ d ∈ acc'.dynamics, (env.findClock d.clk).isSome ∧
+      StmtListSound env { curClk := .clk d.clk, curScope := d.scope, curLocality := d.locality,
+                          blanketBound := false, pureOnly := false, allowMutate := true } d.body) ∧
+    (∀ l ∈ acc'.laws, ExprSound env l.clk .world false false l.expr ∧ l.expr.ty = .bool) ∧
+    (∀ pr ∈ acc'.probes, ExprSound env pr.clk .world false false pr.expr) ∧
+    (∀ t ∈ acc'.tests, 0 < t.seeds ∧ 0 < t.ticks ∧
+      ∀ a ∈ t.assertions, ExprSound env .always .world false false a ∧ a.ty = .bool) := by
   induction its generalizing acc with
   | nil =>
       unfold elabWorldItems at h; injection h with hEq; subst hEq
-      exact ⟨h1, h2, h3, h4, h5⟩
+      exact ⟨(fun _ hm => by cases hm), h1, h2, h3, h4, h5⟩
   | cons it rest ih =>
       unfold elabWorldItems at h; simp only [Bind.bind, Except.bind] at h
       cases it with
+      | shapeDecl d =>
+          dsimp only at h
+          cases hs : elabShapeDecl d with
+          | error _ => rw [hs] at h; simp at h
+          | ok _ =>
+              rw [hs] at h; dsimp only at h
+              have ⟨hshRest, r1, r2, r3, r4, r5⟩ := ih acc h1 h2 h3 h4 h5 h
+              refine ⟨?_, r1, r2, r3, r4, r5⟩
+              intro d' hm; rcases List.mem_cons.mp hm with hEq | hr
+              · injection hEq with hdEq; subst hdEq; exact elabShapeDecl_sound d' hs
+              · exact hshRest d' hr
       | stepDecl d =>
           dsimp only at h
           cases hs : elabStepDecl env d with
           | error _ => rw [hs] at h; simp at h
           | ok ts =>
               rw [hs] at h; dsimp only at h
-              have hts : ExprSound env ts.body ∧ ts.body.ty = ts.retTy := by
+              have hts : ExprSound env .always .world true false ts.body ∧ ts.body.ty = ts.retTy := by
                 unfold elabStepDecl at hs; simp only [Bind.bind, Except.bind] at hs
                 cases hb : checkExpr env _ d.retTy d.body with
                 | error _ => rw [hb] at hs; simp at hs
                 | ok tb =>
                     rw [hb] at hs; injection hs with hEq; subst hEq
-                    have ⟨sb, hty, _⟩ := checkExpr_sound env _ d.retTy d.body tb hb
+                    have ⟨sb, hty, _, _⟩ := checkExpr_sound env _ d.retTy d.body tb hb
+                    have hp := foldl_pushLocal_preserves d.params
+                      { curClk := .always, curScope := .world, curLocality := 0, pureOnly := true, allowMutate := false }
+                    rw [hp.1, hp.2.1, hp.2.2.1, hp.2.2.2] at sb
                     exact ⟨sb, hty⟩
-              refine ih { acc with steps := acc.steps ++ [ts] } ?_ h2 h3 h4 h5 h
-              intro s hm; rcases List.mem_append.mp hm with ha | hb
-              · exact h1 s ha
-              · simp only [List.mem_singleton] at hb; subst hb; exact hts
+              have ⟨hshRest, r1, r2, r3, r4, r5⟩ := ih { acc with steps := acc.steps ++ [ts] }
+                (fun s hm => by
+                  rcases List.mem_append.mp hm with ha | hb
+                  · exact h1 s ha
+                  · simp only [List.mem_singleton] at hb; subst hb; exact hts)
+                h2 h3 h4 h5 h
+              refine ⟨?_, r1, r2, r3, r4, r5⟩
+              intro d' hm; rcases List.mem_cons.mp hm with hEq | hr
+              · cases hEq
+              · exact hshRest d' hr
       | dynamicsDecl d =>
           dsimp only at h
           cases hd : elabDynamicsDecl env d with
           | error _ => rw [hd] at h; simp at h
           | ok td =>
               rw [hd] at h; dsimp only at h
-              have htd : StmtListSound env (.clk td.clk) td.scope td.locality td.body := by
+              have htd : (env.findClock td.clk).isSome ∧
+                  StmtListSound env { curClk := .clk td.clk, curScope := td.scope, curLocality := td.locality,
+                                      blanketBound := false, pureOnly := false, allowMutate := true } td.body := by
                 unfold elabDynamicsDecl at hd
-                split at hd
-                · simp [CheckM.fail] at hd
-                · simp only [Bind.bind, Except.bind] at hd
-                  cases hb : elabDynStmtList env _ d.body with
-                  | error _ => rw [hb] at hd; simp at hd
-                  | ok tbody =>
-                      rw [hb] at hd; injection hd with hEq; subst hEq
-                      exact elabDynStmtList_sound env _ d.body tbody hb
-              refine ih { acc with dynamics := acc.dynamics ++ [td] } h1 ?_ h3 h4 h5 h
-              intro x hm; rcases List.mem_append.mp hm with ha | hb
-              · exact h2 x ha
-              · simp only [List.mem_singleton] at hb; subst hb; exact htd
+                cases hfc : env.findClock d.clk with
+                | none => rw [hfc] at hd; simp [CheckM.fail] at hd
+                | some rate =>
+                    rw [hfc] at hd; simp only [Option.isNone_some, Bool.false_eq_true, ↓reduceIte, Bind.bind, Except.bind] at hd
+                    cases hb : elabDynStmtList env _ d.body with
+                    | error _ => rw [hb] at hd; simp at hd
+                    | ok tbody =>
+                        rw [hb] at hd; injection hd with hEq; subst hEq
+                        exact ⟨by simp [hfc], elabDynStmtList_sound env _ d.body tbody hb⟩
+              have ⟨hshRest, r1, r2, r3, r4, r5⟩ := ih { acc with dynamics := acc.dynamics ++ [td] } h1
+                (fun x hm => by
+                  rcases List.mem_append.mp hm with ha | hb
+                  · exact h2 x ha
+                  · simp only [List.mem_singleton] at hb; subst hb; exact htd)
+                h3 h4 h5 h
+              refine ⟨?_, r1, r2, r3, r4, r5⟩
+              intro d' hm; rcases List.mem_cons.mp hm with hEq | hr
+              · cases hEq
+              · exact hshRest d' hr
       | lawDecl d =>
           dsimp only at h
           cases hl : elabLawDecl env d with
           | error _ => rw [hl] at h; simp at h
           | ok tl =>
               rw [hl] at h; dsimp only at h
-              have htl : ExprSound env tl.expr ∧ tl.expr.ty = .bool := by
+              have htl : ExprSound env tl.clk .world false false tl.expr ∧ tl.expr.ty = .bool := by
                 unfold elabLawDecl at hl; simp only [Bind.bind, Except.bind] at hl
                 cases hc : d.clk with
                 | none =>
@@ -3786,29 +5868,34 @@ private theorem elabWorldItems_sound (env : ElabEnv) (its : List WorldItem)
                     | error _ => rw [hb] at hl; simp at hl
                     | ok tb =>
                         rw [hb] at hl; injection hl with hEq; subst hEq
-                        have ⟨sb, hty, _⟩ := checkExpr_sound env _ .bool d.expr tb hb
+                        have ⟨sb, hty, _, _⟩ := checkExpr_sound env _ .bool d.expr tb hb
                         exact ⟨sb, hty⟩
                 | some cnm =>
-                    rw [hc] at hl; dsimp only at hl
-                    split at hl
+                    rw [hc] at hl; dsimp only at hl; split at hl
                     · cases hb : checkExpr env _ .bool d.expr with
                       | error _ => rw [hb] at hl; simp at hl
                       | ok tb =>
                           rw [hb] at hl; injection hl with hEq; subst hEq
-                          have ⟨sb, hty, _⟩ := checkExpr_sound env _ .bool d.expr tb hb
+                          have ⟨sb, hty, _, _⟩ := checkExpr_sound env _ .bool d.expr tb hb
                           exact ⟨sb, hty⟩
                     · simp [CheckM.fail] at hl
-              refine ih { acc with laws := acc.laws ++ [tl] } h1 h2 ?_ h4 h5 h
-              intro x hm; rcases List.mem_append.mp hm with ha | hb
-              · exact h3 x ha
-              · simp only [List.mem_singleton] at hb; subst hb; exact htl
+              have ⟨hshRest, r1, r2, r3, r4, r5⟩ := ih { acc with laws := acc.laws ++ [tl] } h1 h2
+                (fun x hm => by
+                  rcases List.mem_append.mp hm with ha | hb
+                  · exact h3 x ha
+                  · simp only [List.mem_singleton] at hb; subst hb; exact htl)
+                h4 h5 h
+              refine ⟨?_, r1, r2, r3, r4, r5⟩
+              intro d' hm; rcases List.mem_cons.mp hm with hEq | hr
+              · cases hEq
+              · exact hshRest d' hr
       | probeDecl d =>
           dsimp only at h
           cases hpr : elabProbeDecl env d with
           | error _ => rw [hpr] at h; simp at h
           | ok tpr =>
               rw [hpr] at h; dsimp only at h
-              have htpr : ExprSound env tpr.expr := by
+              have htpr : ExprSound env tpr.clk .world false false tpr.expr := by
                 unfold elabProbeDecl at hpr; simp only [Bind.bind, Except.bind] at hpr
                 cases hc : d.clk with
                 | none =>
@@ -3819,71 +5906,104 @@ private theorem elabWorldItems_sound (env : ElabEnv) (its : List WorldItem)
                         rw [hb] at hpr; injection hpr with hEq; subst hEq
                         exact (inferExpr_sound env _ d.expr tb hb).1
                 | some cnm =>
-                    rw [hc] at hpr; dsimp only at hpr
-                    split at hpr
+                    rw [hc] at hpr; dsimp only at hpr; split at hpr
                     · cases hb : inferExpr env _ d.expr with
                       | error _ => rw [hb] at hpr; simp at hpr
                       | ok tb =>
                           rw [hb] at hpr; injection hpr with hEq; subst hEq
                           exact (inferExpr_sound env _ d.expr tb hb).1
                     · simp [CheckM.fail] at hpr
-              refine ih { acc with probes := acc.probes ++ [tpr] } h1 h2 h3 ?_ h5 h
-              intro x hm; rcases List.mem_append.mp hm with ha | hb
-              · exact h4 x ha
-              · simp only [List.mem_singleton] at hb; subst hb; exact htpr
+              have ⟨hshRest, r1, r2, r3, r4, r5⟩ := ih { acc with probes := acc.probes ++ [tpr] } h1 h2 h3
+                (fun x hm => by
+                  rcases List.mem_append.mp hm with ha | hb
+                  · exact h4 x ha
+                  · simp only [List.mem_singleton] at hb; subst hb; exact htpr)
+                h5 h
+              refine ⟨?_, r1, r2, r3, r4, r5⟩
+              intro d' hm; rcases List.mem_cons.mp hm with hEq | hr
+              · cases hEq
+              · exact hshRest d' hr
       | testDecl d =>
           dsimp only at h
           cases ht : elabTestDecl env d with
           | error _ => rw [ht] at h; simp at h
           | ok tt =>
               rw [ht] at h; dsimp only at h
-              have htt : ∀ a ∈ tt.assertions, ExprSound env a ∧ a.ty = .bool := by
-                unfold elabTestDecl at ht; simp only [Bind.bind, Except.bind] at ht
-                cases hm : d.assertions.mapM (checkExpr env _ .bool) with
-                | error _ => rw [hm] at ht; simp at ht
-                | ok tas =>
-                    rw [hm] at ht; injection ht with hEq; subst hEq
-                    exact mapM_checkExpr_sound env _ .bool d.assertions tas hm
-              refine ih { acc with tests := acc.tests ++ [tt] } h1 h2 h3 h4 ?_ h
-              intro x hm; rcases List.mem_append.mp hm with ha | hb
-              · exact h5 x ha
-              · simp only [List.mem_singleton] at hb; subst hb; exact htt
-      | _ => dsimp only at h; exact ih acc h1 h2 h3 h4 h5 h
+              have htt : 0 < tt.seeds ∧ 0 < tt.ticks ∧
+                  ∀ a ∈ tt.assertions, ExprSound env .always .world false false a ∧ a.ty = .bool := by
+                unfold elabTestDecl at ht; split at ht
+                · simp [CheckM.fail] at ht
+                · rename_i hcond
+                  simp only [Bool.or_eq_true, beq_iff_eq] at hcond
+                  have hsPos : 0 < d.seeds := by have hne : d.seeds ≠ 0 := fun h0 => hcond (Or.inl h0); omega
+                  have htPos : 0 < d.ticks := by have hne : d.ticks ≠ 0 := fun h0 => hcond (Or.inr h0); omega
+                  simp only [Bind.bind, Except.bind] at ht
+                  cases hm : d.assertions.mapM (checkExpr env _ .bool) with
+                  | error _ => rw [hm] at ht; simp at ht
+                  | ok tas =>
+                      rw [hm] at ht; injection ht with hEq; subst hEq
+                      exact ⟨hsPos, htPos, mapM_checkExpr_sound env _ .bool d.assertions tas hm⟩
+              have ⟨hshRest, r1, r2, r3, r4, r5⟩ := ih { acc with tests := acc.tests ++ [tt] } h1 h2 h3 h4
+                (fun x hm => by
+                  rcases List.mem_append.mp hm with ha | hb
+                  · exact h5 x ha
+                  · simp only [List.mem_singleton] at hb; subst hb; exact htt)
+                h
+              refine ⟨?_, r1, r2, r3, r4, r5⟩
+              intro d' hm; rcases List.mem_cons.mp hm with hEq | hr
+              · cases hEq
+              · exact hshRest d' hr
+      | _ =>
+          dsimp only at h
+          have ⟨hshRest, r1, r2, r3, r4, r5⟩ := ih acc h1 h2 h3 h4 h5 h
+          refine ⟨?_, r1, r2, r3, r4, r5⟩
+          intro d' hm; rcases List.mem_cons.mp hm with hEq | hr
+          · cases hEq
+          · exact hshRest d' hr
 
 /-- **Main Phase 34 Elaboration Soundness Theorem (`elabDeclProg_sound`):**
     Every `.Wrela 2.0` program accepted by `elabDeclProg` satisfies `TypedProgSound`:
     1. Every resolved `Topology` satisfies `SpaceKind.wf` (positive cardinality & power-of-two Morton),
-    2. Every `step` body is well-typed with exact return type,
-    3. Every `dynamics` statement satisfies type soundness, shear bijectivity, flux conservation,
-       Markov-blanket read/write isolation, clock compatibility, and locality radius bounds,
-    4. Every `law` expression is well-typed of type `bool`,
-    5. Every `probe` expression is well-typed, and
-    6. Every `test` assertion is well-typed of type `bool`. -/
+    2. Every `shape` body is well-formed (`vec3<numeric>` param, numeric return, bound vars, positive `rep`),
+    3. The `step` call graph is acyclic (no direct or mutual recursion),
+    4. Every `step` body is pure, non-mutating, well-typed, and clock-consistent with exact return type,
+    5. Every `dynamics` block references a declared clock and every statement satisfies type soundness,
+       transitive `let`-alias-aware shear bijectivity, live-edge-binder flux conservation,
+       anti-shadowing Markov-blanket read/write isolation, target+RHS clock compatibility, and locality bounds,
+    6. Every `law` expression is non-mutating, clock-consistent with its `@clk`, and typed `bool`,
+    7. Every `probe` expression is non-mutating and clock-consistent with its `@clk`, and
+    8. Every `test` has positive `seeds` and `ticks` and all assertions are non-mutating and typed `bool`. -/
 theorem elabDeclProg_sound (p : DeclProg) (tp : TypedDeclProg)
     (h : elabDeclProg p = .ok tp) :
     TypedProgSound tp := by
-  unfold elabDeclProg at h
-  simp only [Bind.bind, Except.bind] at h
+  unfold elabDeclProg at h; simp only [Bind.bind, Except.bind] at h
   cases hp1 : collectDeclsPass1 p.items with
   | error _ => rw [hp1] at h; simp at h
   | ok env1 =>
       rw [hp1] at h; dsimp only at h
-      cases hp2 : collectDeclsPass2 env1 p.items with
+      cases hp2 : collectDeclsPass2 (collectWriterClocks p.items) env1 p.items with
       | error _ => rw [hp2] at h; simp at h
       | ok env =>
           rw [hp2] at h; dsimp only at h
           have htopWF : TopologiesWF env := by
             have h1 := collectDeclsPass1_wf p.items env1 hp1
-            have h2 := collectDeclsPass2_preserves_topologies env1 p.items env hp2
+            have h2 := collectDeclsPass2_preserves_topologies (collectWriterClocks p.items) env1 p.items env hp2
             intro entry hm; rw [h2] at hm; exact h1 entry hm
-          cases hres : elabWorldItems env {} p.items with
-          | error _ => rw [hres] at h; simp at h
-          | ok acc =>
-              rw [hres] at h; dsimp only at h
-              injection h with hEq; subst hEq
-              have ⟨h1, h2, h3, h4, h5⟩ := elabWorldItems_sound env p.items {} acc
-                (fun _ hm => by cases hm) (fun _ hm => by cases hm) (fun _ hm => by cases hm)
-                (fun _ hm => by cases hm) (fun _ hm => by cases hm) hres
-              exact ⟨htopWF, h1, h2, h3, h4, h5⟩
+          cases hvc : validateClocksPass env p.items with
+          | error _ => rw [hvc] at h; simp at h
+          | ok _ =>
+              rw [hvc] at h; dsimp only at h
+              cases hsa : checkStepGraphAcyclic p.items with
+              | error _ => rw [hsa] at h; simp at h
+              | ok _ =>
+                  rw [hsa] at h; dsimp only at h
+                  cases hres : elabWorldItems env {} p.items with
+                  | error _ => rw [hres] at h; simp at h
+                  | ok acc =>
+                      rw [hres] at h; injection h with hEq; subst hEq
+                      have ⟨hsh, h1, h2, h3, h4, h5⟩ := elabWorldItems_sound env p.items {} acc
+                        (fun _ hm => by cases hm) (fun _ hm => by cases hm) (fun _ hm => by cases hm)
+                        (fun _ hm => by cases hm) (fun _ hm => by cases hm) hres
+                      exact ⟨htopWF, hsh, checkStepGraphAcyclic_sound p.items hsa, h1, h2, h3, h4, h5⟩
 
 end WrelaLang

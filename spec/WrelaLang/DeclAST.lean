@@ -230,8 +230,11 @@ def ShapeExpr.span : ShapeExpr → Span
   | .unionS s _ _ | .interS s _ _ | .diffS s _ _
   | .moveS s _ _ _ _ | .rotorS s _ _ _ _ _ | .repS s _ _ _ _ => s
 
-/-- Markov-blanket ownership classification for state declarations. -/
+/-- Markov-blanket ownership classification for state declarations.
+    `.implicit` means no explicit `@world`/`@sensorium`/`@mind`/`@actuator` tag was written
+    in source (allowing name-based defaults in `DeclElab`), whereas `.world` is an explicit `@world`. -/
 inductive BlanketKind where
+  | implicit
   | world
   | sensorium
   | mind
@@ -295,7 +298,7 @@ structure FieldDecl where
   ty : DeclTy
   initVal : Nat
   clk : Option String := none
-  blanket : BlanketKind := .world
+  blanket : BlanketKind := .implicit
   span : Span := Span.empty
   deriving Repr, DecidableEq, BEq
 
@@ -317,7 +320,7 @@ structure EntityDecl where
   indexSet : String
   fields : List (String × DeclTy)
   clk : Option String := none
-  blanket : BlanketKind := .world
+  blanket : BlanketKind := .implicit
   span : Span := Span.empty
   deriving Repr, DecidableEq, BEq
 
@@ -328,7 +331,7 @@ structure HTableDecl where
   probe : Nat
   keyTy : DeclTy
   valTy : DeclTy
-  blanket : BlanketKind := .world
+  blanket : BlanketKind := .implicit
   span : Span := Span.empty
   deriving Repr, DecidableEq, BEq
 
