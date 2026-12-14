@@ -280,4 +280,62 @@ fi
 grep -q '"firstFailure":"shear-bijective"' "$TMP/p23_bad_shear.json" || fail "check-decl bad shear stage"
 echo "ok phase23 check-decl"
 
+# Phase 24: Certified declarative lowering (`lower-decl` & worker `lower-decl`)
+cat > "$TMP/p24_world.Wrela" <<'WRELA'
+world Phase24Cli {
+  index Cell = fin(4);
+  index Edge = neighbors(Cell, radius: 1);
+  pool Agent = active(max: 2);
+  clock fast = @1x;
+  field heat[Cell] : i32 = 0;
+  entity body[Agent] { pos : i32; vel : i32; }
+  channel obs[cap: 4] : i32 @output;
+  shape box1(p: vec3<fix16>) -> fix16 { eval(box(4, 4, 4), p); }
+  cortex ctrl[active: 1 .. 2] { hot_state : 64B; }
+  step bump(x: i32) -> i32 { x + 1 }
+  dynamics physics @fast (locality: 1, rewind: landauer) {
+    for a: Agent {
+      shear body[a].vel += 3;
+      shear body[a].pos += body[a].vel;
+      push obs(body[a].pos);
+    }
+    for (u, v): Edge {
+      let q = (prev heat[u] - prev heat[v]) >> 1;
+      flux heat[u -> v] = q;
+    }
+  }
+  law heat_total { reduce(+, 0, for c: Cell => heat[c]) == 16; }
+  probe pos_sum { reduce(+, 0, for a: Agent => body[a].pos); }
+}
+WRELA
+"$EXE" lower-decl --source "$TMP/p24_world.Wrela" \
+  --emit-wasm "$TMP/p24.wasm" --emit-wgsl "$TMP/p24.wgsl" --emit-tags "$TMP/p24.tags.json" \
+  --eval-state "000000001000000000000000" --ticks 3 > "$TMP/p24_low.json" || fail "lower-decl good exit"
+grep -q '"ok":true' "$TMP/p24_low.json" || fail "lower-decl good ok"
+grep -q '"wgslZeroFloatAudit":true' "$TMP/p24_low.json" || fail "lower-decl wgsl audit"
+grep -q '"declMatchesCore":true' "$TMP/p24_low.json" || fail "lower-decl decl==core parity"
+grep -q '"coreMatchesWgsl":true' "$TMP/p24_low.json" || fail "lower-decl core==wgsl parity"
+grep -q '"landauerRewind":true' "$TMP/p24.tags.json" || fail "lower-decl tags landauer"
+"$EXE" lower-decl --source "$TMP/p24_world.Wrela" --eval-fn law_heat_total > "$TMP/p24_law.json" || fail "lower-decl eval law"
+grep -q '"nonInterfering":true' "$TMP/p24_law.json" || fail "lower-decl law noninterference"
+"$EXE" lower-decl --source "$TMP/p24_world.Wrela" --eval-fn probe_pos_sum > "$TMP/p24_probe.json" || fail "lower-decl eval probe"
+grep -q '"nonInterfering":true' "$TMP/p24_probe.json" || fail "lower-decl probe noninterference"
+if "$EXE" lower-decl --source "$TMP/p23_bad_shear.Wrela" > "$TMP/p24_bad.json"; then
+  fail "lower-decl invalid world should fail"
+fi
+grep -q '"ok":false' "$TMP/p24_bad.json" || fail "lower-decl reject body"
+python3 - "$TMP" "$EXE" <<'PYEOF'
+import json, pathlib, subprocess, sys
+tmp = pathlib.Path(sys.argv[1])
+exe = sys.argv[2]
+assert (tmp / "p24.wasm").read_bytes()[:4] == b"\x00asm"
+assert len((tmp / "p24.wgsl").read_text()) > 500
+src_hex = (tmp / "p24_world.Wrela").read_bytes().hex()
+cmd = f"lower-decl {src_hex} 0000000010000000 00 2\nquit\n"
+out = subprocess.check_output([exe, "worker"], input=cmd, text=True)
+row = json.loads(out.splitlines()[0])
+assert row["ok"] is True and row["declMatchesCore"] is True and row["coreMatchesWgsl"] is True, row
+print("ok phase24 lower-decl & worker parity")
+PYEOF
+
 echo "all CLI tests passed"
