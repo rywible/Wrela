@@ -347,3 +347,14 @@ import WrelaSpec
 #print axioms WrelaSpec.decl_roundtrip_sound_string
 #print axioms WrelaSpec.declGen_100pct_grammar_coverage
 #print axioms WrelaSpec.phase22_anti_vacuity_witnesses
+
+-- Phase 23: Declarative Static Type, Index-Set, Clock, Shear, Flux, SOAC, Capacity, & Locality Checker
+#print axioms WrelaSpec.checkIndexBounds_sound
+#print axioms WrelaSpec.checkFieldLookup_inBounds
+#print axioms WrelaSpec.checkEntityLookup_inBounds
+#print axioms WrelaSpec.checkClocks_deterministic
+#print axioms WrelaSpec.checkShearBijective_exact
+#print axioms WrelaSpec.checkFluxConserving_zero_drift
+#print axioms WrelaSpec.checkSoacDeterministic_sound
+#print axioms WrelaSpec.inferLocalityRadius_le_declared
+#print axioms WrelaSpec.phase23_anti_vacuity_witnesses

@@ -46,5 +46,6 @@ import WrelaSpec.DeclAST
 import WrelaSpec.DeclLex
 import WrelaSpec.DeclParse
 import WrelaSpec.DeclRender
+import WrelaSpec.DeclCheck
 import WrelaSpec.AntiVacuity
 import WrelaSpec.Cli
