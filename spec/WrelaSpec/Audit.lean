@@ -444,3 +444,7 @@ import WrelaSpec
 #print axioms WrelaSpec.lowerReversibleAdjoint_matches_evalDeclReverseAD
 #print axioms WrelaSpec.reversibleAD_memory_constant
 #print axioms WrelaSpec.av_phase31_verify_and_ad
+
+-- Phase 32: Single Zero-Gap End-to-End Compiler Correctness Theorem (`EndToEndSound`)
+#print axioms WrelaSpec.wrela_end_to_end_sound
+#print axioms WrelaSpec.phase32_end_to_end_witness
