@@ -24,6 +24,7 @@ pub mod frontier_geom;
 pub mod frontier_octonion;
 pub mod frontier_synth;
 pub mod gpu_miner;
+pub mod inprocess;
 pub mod invariant_solver;
 pub mod landauer;
 pub mod leech_pga;
@@ -53,6 +54,7 @@ pub use egraph::{
     extract_top_k_candidates, extract_top_k_candidates_for_target, CandidateKernel,
     SaturationStats,
 };
+pub use inprocess::{InProcessAdjointOutput, InProcessCompileOutput, InProcessCompiler};
 pub use oracle::{CertifiedWasm, OracleClient, OracleError, OracleWorker};
 pub use rvsdg::{
     CertifiedRuleEntry, DeclLayoutJson, DeclMetaJson, LeanRewriteStep, LowerTagsJson, RuleCatalog,

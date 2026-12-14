@@ -2914,7 +2914,7 @@ private def mjStepCert (j : MiniJson) : Option (List Int × Int) := do
   let d ← (mjField j "denom").bind mjInt
   return (ws, d)
 
-private def parseLawCertJson (s : String) : Option (String × InductiveLawCert) := do
+def parseLawCertJson (s : String) : Option (String × InductiveLawCert) := do
   let (j, rest) ← parseMiniJson (s.length + 64) s.toList
   if !(skipWsChars rest).isEmpty then none
   let fam ← (mjField j "family").bind mjStr
@@ -3007,7 +3007,7 @@ private def intListJsonCli (xs : List Int) : String :=
 private def intMatJsonCli (m : List (List Int)) : String :=
   "[" ++ String.intercalate "," (m.map intListJsonCli) ++ "]"
 
-private def declLawProblemJson : DeclLawProblem → String
+def declLawProblemJson : DeclLawProblem → String
   | .farkas lawName dim stepMat stepBias initState (lawCoeffs, lawBias) =>
       "{\"kind\":\"farkas\",\"law\":\"" ++ escapeJson lawName ++
       "\",\"dim\":" ++ toString dim ++

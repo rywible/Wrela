@@ -58,5 +58,6 @@ import WrelaSpec.DeclPolyTile
 import WrelaSpec.DeclSimd
 import WrelaSpec.DeclVerify
 import WrelaSpec.DeclAD
+import WrelaSpec.EndToEndSound
 import WrelaSpec.AntiVacuity
 import WrelaSpec.Cli

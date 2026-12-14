@@ -27,7 +27,9 @@ fn host_for_layout(layout: MemoryLayout, max_instances: u32) -> Result<WrelaHost
         ..HostConfig::default()
     })
 }
-use wrela_tune::{DeclLayoutJson, LowerTagsJson, OracleClient, OracleError, TuneDeclJson};
+use wrela_tune::{
+    DeclLayoutJson, InProcessCompiler, LowerTagsJson, OracleClient, OracleError, TuneDeclJson,
+};
 
 #[derive(Debug)]
 pub enum CliError {
@@ -531,6 +533,210 @@ pub fn compile_wgsl_via_oracle(
         audit_report,
         wgsl_source,
     })
+}
+
+fn load_trace_opt(opts: &BuildOptions) -> Result<Option<String>, CliError> {
+    if let Some(ref tr) = opts.trace {
+        return Ok(Some(tr.clone()));
+    }
+    if let Some(ref tf) = opts.trace_file {
+        let s = std::fs::read_to_string(tf).map_err(|e| CliError::Io(e.to_string()))?;
+        return Ok(Some(s));
+    }
+    Ok(None)
+}
+
+/// Phase 32: Zero-subprocess in-process compilation via `libwrela_oracle_ffi`,
+/// producing bit-identical `.wasm` bytes to `compile_via_oracle`.
+pub fn compile_in_process(
+    compiler: &InProcessCompiler,
+    source_path: &Path,
+    opts: &BuildOptions,
+) -> Result<BuildOutput, CliError> {
+    let src_bytes = std::fs::read(source_path).map_err(|e| CliError::Io(e.to_string()))?;
+    let trace = load_trace_opt(opts)?;
+    let out = compiler
+        .compile_bytes(
+            &src_bytes,
+            trace.as_deref(),
+            opts.strict_prod,
+            &opts.hot_kernels,
+            None,
+            opts.target.as_deref(),
+            opts.kernel.as_deref(),
+            opts.internal_core_ir,
+        )
+        .map_err(|e| CliError::Oracle(OracleError::CommandFailed(e)))?;
+    let js = &out.meta;
+    let mode = js["mode"].as_str().unwrap_or("unknown").to_string();
+    let hash = fnv1a_64(&out.wasm_bytes);
+    let world_name = js["world"].as_str().map(|s| s.to_string());
+    let layout: Option<DeclLayoutJson> = js
+        .get("layout")
+        .and_then(|v| serde_json::from_value(v.clone()).ok());
+    let tags: Option<LowerTagsJson> = js
+        .get("tags")
+        .and_then(|v| serde_json::from_value(v.clone()).ok());
+    let tunes: Vec<TuneDeclJson> = js
+        .get("tunes")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default();
+    Ok(BuildOutput {
+        mode,
+        wasm_bytes_len: out.wasm_bytes.len(),
+        state_table_hash: hash,
+        world_name,
+        layout,
+        tags,
+        tunes,
+        wasm_bytes: out.wasm_bytes,
+    })
+}
+
+/// Phase 32: Zero-subprocess in-process dual-target (`AuditWasm` + `AuditWGSL`)
+/// compilation via `libwrela_oracle_ffi` with `naga` zero-float audit.
+pub fn compile_both_in_process(
+    compiler: &InProcessCompiler,
+    source_path: &Path,
+    entry_fn: Option<&str>,
+    opts: &BuildOptions,
+) -> Result<DualBuildOutput, CliError> {
+    if opts.internal_core_ir {
+        return Err(CliError::InvalidArg(
+            "--target both is supported for declarative .Wrela 2.0 sources (omit --internal-core-ir)"
+                .to_string(),
+        ));
+    }
+    let src_bytes = std::fs::read(source_path).map_err(|e| CliError::Io(e.to_string()))?;
+    let trace = load_trace_opt(opts)?;
+    let out = compiler
+        .compile_bytes(
+            &src_bytes,
+            trace.as_deref(),
+            opts.strict_prod,
+            &opts.hot_kernels,
+            entry_fn,
+            Some("both"),
+            None,
+            false,
+        )
+        .map_err(|e| CliError::Oracle(OracleError::CommandFailed(e)))?;
+    let audit_report = wrela_gpu::validate_wgsl_zero_float(&out.wgsl_source)
+        .map_err(|e| CliError::Gpu(format!("naga zero-float audit failed: {e}")))?;
+    let js = &out.meta;
+    let world_name = js["world"].as_str().unwrap_or("").to_string();
+    let mode = js["mode"].as_str().unwrap_or("unknown").to_string();
+    let resolved_entry = js["entryFn"]
+        .as_str()
+        .unwrap_or("step_world")
+        .to_string();
+    let layout: DeclLayoutJson = serde_json::from_value(js["layout"].clone())
+        .map_err(|e| CliError::Oracle(OracleError::Json(format!("layout: {e}"))))?;
+    let tags: LowerTagsJson = serde_json::from_value(js["tags"].clone())
+        .map_err(|e| CliError::Oracle(OracleError::Json(format!("tags: {e}"))))?;
+    let tunes: Vec<TuneDeclJson> = js
+        .get("tunes")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default();
+    let hash = fnv1a_64(&out.wasm_bytes);
+    Ok(DualBuildOutput {
+        world_name,
+        mode,
+        entry_fn: resolved_entry,
+        layout,
+        wasm_bytes_len: out.wasm_bytes.len(),
+        wgsl_bytes_len: out.wgsl_source.len(),
+        state_table_hash: hash,
+        audit_report,
+        tags,
+        tunes,
+        wasm_bytes: out.wasm_bytes,
+        wgsl_source: out.wgsl_source,
+    })
+}
+
+/// Phase 32: Zero-subprocess in-process `AuditWGSL` compilation via `libwrela_oracle_ffi`
+/// with `naga` zero-float audit.
+pub fn compile_wgsl_in_process(
+    compiler: &InProcessCompiler,
+    source_path: &Path,
+    entry_fn: Option<&str>,
+    opts: &BuildOptions,
+) -> Result<WgslBuildOutput, CliError> {
+    let src_bytes = std::fs::read(source_path).map_err(|e| CliError::Io(e.to_string()))?;
+    let trace = load_trace_opt(opts)?;
+    let out = compiler
+        .compile_bytes(
+            &src_bytes,
+            trace.as_deref(),
+            opts.strict_prod,
+            &opts.hot_kernels,
+            entry_fn,
+            Some("wgsl"),
+            None,
+            opts.internal_core_ir,
+        )
+        .map_err(|e| CliError::Oracle(OracleError::CommandFailed(e)))?;
+    let resolved_entry = out.meta["entryFn"]
+        .as_str()
+        .unwrap_or_else(|| entry_fn.unwrap_or(""))
+        .to_string();
+    let audit_report = wrela_gpu::validate_wgsl_zero_float(&out.wgsl_source)
+        .map_err(|e| CliError::Gpu(format!("naga zero-float audit failed: {e}")))?;
+    Ok(WgslBuildOutput {
+        mode: "audit_wgsl".to_string(),
+        entry_fn: resolved_entry,
+        wgsl_bytes_len: out.wgsl_source.len(),
+        audit_report,
+        wgsl_source: out.wgsl_source,
+    })
+}
+
+/// Default Phase 32 compiler entrypoint: uses zero-subprocess in-process Lean FFI when
+/// `--oracle` is not explicitly overridden and `libwrela_oracle_ffi` is available,
+/// falling back cleanly to `wrela-oracle` subprocess otherwise.
+pub fn compile_auto(
+    oracle_bin: Option<&Path>,
+    source_path: &Path,
+    opts: &BuildOptions,
+) -> Result<BuildOutput, CliError> {
+    if oracle_bin.is_none() {
+        if let Ok(compiler) = InProcessCompiler::global() {
+            return compile_in_process(compiler, source_path, opts);
+        }
+    }
+    let oracle = OracleClient::discover(oracle_bin)?;
+    compile_via_oracle(&oracle, source_path, opts)
+}
+
+pub fn compile_both_auto(
+    oracle_bin: Option<&Path>,
+    source_path: &Path,
+    entry_fn: Option<&str>,
+    opts: &BuildOptions,
+) -> Result<DualBuildOutput, CliError> {
+    if oracle_bin.is_none() {
+        if let Ok(compiler) = InProcessCompiler::global() {
+            return compile_both_in_process(compiler, source_path, entry_fn, opts);
+        }
+    }
+    let oracle = OracleClient::discover(oracle_bin)?;
+    compile_both_via_oracle(&oracle, source_path, entry_fn, opts)
+}
+
+pub fn compile_wgsl_auto(
+    oracle_bin: Option<&Path>,
+    source_path: &Path,
+    entry_fn: Option<&str>,
+    opts: &BuildOptions,
+) -> Result<WgslBuildOutput, CliError> {
+    if oracle_bin.is_none() {
+        if let Ok(compiler) = InProcessCompiler::global() {
+            return compile_wgsl_in_process(compiler, source_path, entry_fn, opts);
+        }
+    }
+    let oracle = OracleClient::discover(oracle_bin)?;
+    compile_wgsl_via_oracle(&oracle, source_path, entry_fn, opts)
 }
 
 /// GPU dual-backend benchmark report (`wrela bench <file> --gpu`).

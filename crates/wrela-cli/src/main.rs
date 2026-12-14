@@ -11,8 +11,8 @@
 use std::path::PathBuf;
 use std::process::{Command, ExitCode};
 use wrela_cli::{
-    compile_both_via_oracle, compile_via_oracle, compile_wgsl_via_oracle, discover_wrela_dst,
-    discover_wrela_exec, run_bench_with_layout, run_gpu_bench, run_scaling_bench_with_layout,
+    compile_auto, compile_both_auto, compile_wgsl_auto, discover_wrela_dst, discover_wrela_exec,
+    run_bench_with_layout, run_gpu_bench, run_scaling_bench_with_layout,
     run_test_replay_with_layout, run_test_spray_with_layout, BuildOptions, TestSprayOptions,
 };
 use wrela_gpu::WrelaGpuHost;
@@ -24,7 +24,9 @@ use wrela_tune::invariant_solver::{
     auto_solve_farkas_problem, auto_solve_sos_problem, lower_adjoint_via_oracle,
     prove_world_laws_via_oracle, verify_law_cert_via_oracle, LawProblemJson,
 };
-use wrela_tune::{tune_source, CpuTarget, OracleClient, TraceFileJson, TuneConfig};
+use wrela_tune::{
+    tune_source, CpuTarget, InProcessCompiler, OracleClient, TraceFileJson, TuneConfig,
+};
 
 fn usage() {
     eprintln!(
@@ -180,21 +182,15 @@ fn cmd_build(args: &[String]) -> ExitCode {
         eprintln!("error: source `.Wrela` path is required");
         return ExitCode::from(2);
     };
-    let oracle = match OracleClient::discover(oracle_bin.as_deref()) {
-        Ok(o) => o,
-        Err(e) => {
-            eprintln!("error: {e}");
-            return ExitCode::from(1);
-        }
-    };
     if opts.target.as_deref() == Some("both") {
-        let built = match compile_both_via_oracle(&oracle, &src, entry_fn.as_deref(), &opts) {
-            Ok(b) => b,
-            Err(e) => {
-                eprintln!("error: {e}");
-                return ExitCode::from(1);
-            }
-        };
+        let built =
+            match compile_both_auto(oracle_bin.as_deref(), &src, entry_fn.as_deref(), &opts) {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::from(1);
+                }
+            };
         let wasm_path = out_wasm.unwrap_or_else(|| src.with_extension("wasm"));
         let wgsl_path = out_wgsl.unwrap_or_else(|| wasm_path.with_extension("wgsl"));
         if let Err(e) = std::fs::write(&wasm_path, &built.wasm_bytes) {
@@ -224,13 +220,14 @@ fn cmd_build(args: &[String]) -> ExitCode {
         return ExitCode::SUCCESS;
     }
     if opts.target.as_deref() == Some("wgsl") {
-        let built = match compile_wgsl_via_oracle(&oracle, &src, entry_fn.as_deref(), &opts) {
-            Ok(b) => b,
-            Err(e) => {
-                eprintln!("error: {e}");
-                return ExitCode::from(1);
-            }
-        };
+        let built =
+            match compile_wgsl_auto(oracle_bin.as_deref(), &src, entry_fn.as_deref(), &opts) {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::from(1);
+                }
+            };
         let out_path = out_wgsl
             .or(out_wasm)
             .unwrap_or_else(|| src.with_extension("wgsl"));
@@ -250,7 +247,7 @@ fn cmd_build(args: &[String]) -> ExitCode {
         println!("{}", serde_json::to_string_pretty(&summary).unwrap());
         return ExitCode::SUCCESS;
     }
-    let built = match compile_via_oracle(&oracle, &src, &opts) {
+    let built = match compile_auto(oracle_bin.as_deref(), &src, &opts) {
         Ok(b) => b,
         Err(e) => {
             eprintln!("error: {e}");
@@ -637,14 +634,7 @@ fn cmd_test(args: &[String]) -> ExitCode {
         eprintln!("error: --dump-tick and --rewind-to require --replay <seed>");
         return ExitCode::from(2);
     }
-    let oracle = match OracleClient::discover(oracle_bin.as_deref()) {
-        Ok(o) => o,
-        Err(e) => {
-            eprintln!("error: {e}");
-            return ExitCode::from(1);
-        }
-    };
-    let built = match compile_via_oracle(&oracle, &src, &build_opts) {
+    let built = match compile_auto(oracle_bin.as_deref(), &src, &build_opts) {
         Ok(b) => b,
         Err(e) => {
             eprintln!("error: {e}");
@@ -811,14 +801,14 @@ fn cmd_bench(args: &[String]) -> ExitCode {
         eprintln!("error: source `.Wrela` path is required");
         return ExitCode::from(2);
     };
-    let oracle = match OracleClient::discover(oracle_bin.as_deref()) {
-        Ok(o) => o,
-        Err(e) => {
-            eprintln!("error: {e}");
-            return ExitCode::from(1);
-        }
-    };
     if gpu_mode {
+        let oracle = match OracleClient::discover(oracle_bin.as_deref()) {
+            Ok(o) => o,
+            Err(e) => {
+                eprintln!("error: {e}");
+                return ExitCode::from(1);
+            }
+        };
         return match run_gpu_bench(&oracle, &src, fn_name.as_deref(), &build_opts) {
             Ok(rep) => {
                 println!("{}", serde_json::to_string_pretty(&rep).unwrap());
@@ -834,7 +824,7 @@ fn cmd_bench(args: &[String]) -> ExitCode {
             }
         };
     }
-    let built = match compile_via_oracle(&oracle, &src, &build_opts) {
+    let built = match compile_auto(oracle_bin.as_deref(), &src, &build_opts) {
         Ok(b) => b,
         Err(e) => {
             eprintln!("error: {e}");
@@ -1111,12 +1101,32 @@ fn cmd_prove(args: &[String]) -> ExitCode {
         eprintln!("error: source `.Wrela` path is required");
         return ExitCode::from(2);
     };
-    let oracle = match OracleClient::discover(oracle_bin.as_deref()) {
-        Ok(o) => o,
-        Err(e) => {
-            eprintln!("error: {e}");
-            return ExitCode::from(1);
+    let inproc = if oracle_bin.is_none() {
+        InProcessCompiler::global().ok()
+    } else {
+        None
+    };
+    let oracle_opt = if inproc.is_none() {
+        match OracleClient::discover(oracle_bin.as_deref()) {
+            Ok(o) => Some(o),
+            Err(e) => {
+                eprintln!("error: {e}");
+                return ExitCode::from(1);
+            }
         }
+    } else {
+        None
+    };
+    let src_bytes = if inproc.is_some() {
+        match std::fs::read(&src) {
+            Ok(b) => Some(b),
+            Err(e) => {
+                eprintln!("error: read {}: {e}", src.display());
+                return ExitCode::from(1);
+            }
+        }
+    } else {
+        None
     };
 
     match (cert_law, cert_file) {
@@ -1132,7 +1142,17 @@ fn cmd_prove(args: &[String]) -> ExitCode {
                     return ExitCode::from(1);
                 }
             };
-            match verify_law_cert_via_oracle(oracle.bin_path(), &src, &law, &cert_json) {
+            let chk_res = if let (Some(c), Some(bs)) = (inproc, src_bytes.as_deref()) {
+                c.check_law_cert_bytes(bs, &law, &cert_json)
+            } else {
+                verify_law_cert_via_oracle(
+                    oracle_opt.as_ref().unwrap().bin_path(),
+                    &src,
+                    &law,
+                    &cert_json,
+                )
+            };
+            match chk_res {
                 Ok(rep) => {
                     println!(
                         "world={} law={} family={} accepted={} items={}->{}",
@@ -1158,10 +1178,16 @@ fn cmd_prove(args: &[String]) -> ExitCode {
         (None, None) => {}
     }
 
-    match prove_world_laws_via_oracle(oracle.bin_path(), &src) {
+    let prove_res = if let (Some(c), Some(bs)) = (inproc, src_bytes.as_deref()) {
+        c.prove_laws_bytes(bs)
+    } else {
+        prove_world_laws_via_oracle(oracle_opt.as_ref().unwrap().bin_path(), &src)
+    };
+
+    match prove_res {
         Ok(mut rep) => {
             if !rep.ok {
-                eprintln!("error: wrela-oracle prove-laws failed");
+                eprintln!("error: prove-laws failed");
                 return ExitCode::from(1);
             }
             // Synthesize Farkas / SOS certificates in untrusted Rust for any extracted pure-numeric
@@ -1197,9 +1223,17 @@ fn cmd_prove(args: &[String]) -> ExitCode {
                     }
                 };
                 if let Some(cert_json) = cert_json_opt {
-                    if let Ok(chk) =
-                        verify_law_cert_via_oracle(oracle.bin_path(), &src, law_name, &cert_json)
-                    {
+                    let chk_res = if let (Some(c), Some(bs)) = (inproc, src_bytes.as_deref()) {
+                        c.check_law_cert_bytes(bs, law_name, &cert_json)
+                    } else {
+                        verify_law_cert_via_oracle(
+                            oracle_opt.as_ref().unwrap().bin_path(),
+                            &src,
+                            law_name,
+                            &cert_json,
+                        )
+                    };
+                    if let Ok(chk) = chk_res {
                         if chk.ok && chk.accepted {
                             if let Some(entry) = rep.laws.iter_mut().find(|l| l.law == law_name) {
                                 entry.proved = true;
@@ -1302,36 +1336,129 @@ fn cmd_grad(args: &[String]) -> ExitCode {
         eprintln!("error: source `.Wrela` path is required");
         return ExitCode::from(2);
     };
-    let oracle = match OracleClient::discover(oracle_bin.as_deref()) {
-        Ok(o) => o,
-        Err(e) => {
-            eprintln!("error: {e}");
-            return ExitCode::from(1);
+    let (rep, wasm_bytes, wgsl_src_opt) = if oracle_bin.is_none() {
+        if let Ok(compiler) = InProcessCompiler::global() {
+            let src_bytes = match std::fs::read(&src) {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!("error: read {}: {e}", src.display());
+                    return ExitCode::from(1);
+                }
+            };
+            match compiler.lower_adjoint_bytes(&src_bytes, loss_probe.as_deref()) {
+                Ok(out) => (out.report, out.wasm_bytes, Some(out.wgsl_source)),
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::from(1);
+                }
+            }
+        } else {
+            let oracle = match OracleClient::discover(None) {
+                Ok(o) => o,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::from(1);
+                }
+            };
+            let tmp_guard = match TempDirGuard::new("wrela_grad") {
+                Ok(g) => g,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::from(1);
+                }
+            };
+            let wasm_path = tmp_guard.path.join("adjoint.wasm");
+            let wgsl_path = tmp_guard.path.join("adjoint.wgsl");
+            let rep = match lower_adjoint_via_oracle(
+                oracle.bin_path(),
+                &src,
+                loss_probe.as_deref(),
+                Some(&wasm_path),
+                Some(&wgsl_path),
+            ) {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::from(1);
+                }
+            };
+            let wasm_bytes = if rep.ok && rep.accepted {
+                match std::fs::read(&wasm_path) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        eprintln!("error: read adjoint wasm: {e}");
+                        return ExitCode::from(1);
+                    }
+                }
+            } else {
+                Vec::new()
+            };
+            let wgsl_src = if rep.ok && rep.accepted && run_gpu {
+                match std::fs::read_to_string(&wgsl_path) {
+                    Ok(s) => Some(s),
+                    Err(e) => {
+                        eprintln!("error: read adjoint wgsl: {e}");
+                        return ExitCode::from(1);
+                    }
+                }
+            } else {
+                None
+            };
+            (rep, wasm_bytes, wgsl_src)
         }
-    };
-
-    let tmp_guard = match TempDirGuard::new("wrela_grad") {
-        Ok(g) => g,
-        Err(e) => {
-            eprintln!("error: {e}");
-            return ExitCode::from(1);
-        }
-    };
-    let wasm_path = tmp_guard.path.join("adjoint.wasm");
-    let wgsl_path = tmp_guard.path.join("adjoint.wgsl");
-
-    let rep = match lower_adjoint_via_oracle(
-        oracle.bin_path(),
-        &src,
-        loss_probe.as_deref(),
-        Some(&wasm_path),
-        Some(&wgsl_path),
-    ) {
-        Ok(r) => r,
-        Err(e) => {
-            eprintln!("error: {e}");
-            return ExitCode::from(1);
-        }
+    } else {
+        let oracle = match OracleClient::discover(oracle_bin.as_deref()) {
+            Ok(o) => o,
+            Err(e) => {
+                eprintln!("error: {e}");
+                return ExitCode::from(1);
+            }
+        };
+        let tmp_guard = match TempDirGuard::new("wrela_grad") {
+            Ok(g) => g,
+            Err(e) => {
+                eprintln!("error: {e}");
+                return ExitCode::from(1);
+            }
+        };
+        let wasm_path = tmp_guard.path.join("adjoint.wasm");
+        let wgsl_path = tmp_guard.path.join("adjoint.wgsl");
+        let rep = match lower_adjoint_via_oracle(
+            oracle.bin_path(),
+            &src,
+            loss_probe.as_deref(),
+            Some(&wasm_path),
+            Some(&wgsl_path),
+        ) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("error: {e}");
+                return ExitCode::from(1);
+            }
+        };
+        let wasm_bytes = if rep.ok && rep.accepted {
+            match std::fs::read(&wasm_path) {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!("error: read adjoint wasm: {e}");
+                    return ExitCode::from(1);
+                }
+            }
+        } else {
+            Vec::new()
+        };
+        let wgsl_src = if rep.ok && rep.accepted && run_gpu {
+            match std::fs::read_to_string(&wgsl_path) {
+                Ok(s) => Some(s),
+                Err(e) => {
+                    eprintln!("error: read adjoint wgsl: {e}");
+                    return ExitCode::from(1);
+                }
+            }
+        } else {
+            None
+        };
+        (rep, wasm_bytes, wgsl_src)
     };
     if !rep.ok || !rep.accepted {
         eprintln!(
@@ -1340,14 +1467,6 @@ fn cmd_grad(args: &[String]) -> ExitCode {
         );
         return ExitCode::from(2);
     }
-
-    let wasm_bytes = match std::fs::read(&wasm_path) {
-        Ok(b) => b,
-        Err(e) => {
-            eprintln!("error: read adjoint wasm: {e}");
-            return ExitCode::from(1);
-        }
-    };
     let layout = HostMemoryLayout {
         state_bytes: rep.state_bytes,
         input_bytes: rep.input_bytes,
@@ -1395,7 +1514,11 @@ fn cmd_grad(args: &[String]) -> ExitCode {
         input_buf[off..off + 4].copy_from_slice(&(pv as i32).to_le_bytes());
     }
     inst.input_mut()[..layout.input_bytes].copy_from_slice(&input_buf);
-    let fuel_budget = 2_000_000u64.saturating_add((ticks as u64) * (rep.ops_count as u64 + 16) * 200);
+    let fuel_budget = 2_000_000u64.saturating_add(
+        (ticks as u64)
+            .saturating_mul((rep.ops_count as u64).saturating_add(16))
+            .saturating_mul(200),
+    );
     if let Err(e) = inst.call_zero_args("step_adjoint", fuel_budget) {
         eprintln!("error: step_adjoint: {e}");
         return ExitCode::from(1);
@@ -1425,12 +1548,9 @@ fn cmd_grad(args: &[String]) -> ExitCode {
 
     let mut gpu_parity = "skipped".to_string();
     if run_gpu {
-        let wgsl_src = match std::fs::read_to_string(&wgsl_path) {
-            Ok(s) => s,
-            Err(e) => {
-                eprintln!("error: read adjoint wgsl: {e}");
-                return ExitCode::from(1);
-            }
+        let Some(wgsl_src) = wgsl_src_opt else {
+            eprintln!("error: missing adjoint WGSL source for --gpu execution");
+            return ExitCode::from(1);
         };
         let mut gpu = match WrelaGpuHost::new(&wgsl_src, layout, &[]) {
             Ok(g) => g,
