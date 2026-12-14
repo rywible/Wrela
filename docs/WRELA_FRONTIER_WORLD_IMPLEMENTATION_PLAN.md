@@ -93,7 +93,7 @@ Keep `ParStmt` frozen at its 14 orthogonal constructors from Phase 36.
 |---|---|---|---|
 | **40** | `WrelaVerify/TimeBridge.lean`, `WrelaVerify/ConservationLaws.lean` | `std/time_bridge.Wrela`, `std/geology.Wrela`, `std/botany.Wrela`, `std/matter.Wrela`, `std/knowledge.Wrela`, `std/library_3d.Wrela`, `bench_v2/phase40_simulacrum.Wrela` | `wrela-host/src/time_bridge.rs`, `wrela-flash/src/chunk_pager.rs`, `wrela-flash/src/gutenberg_pack.rs`, `wrela-cli` (`wrela pace`) |
 | **41** | `WrelaVerify/MoralInvariants.lean`, `WrelaVerify/SsmJepaCert.lean` | `std/body_21.Wrela`, `std/sensorium_24d.Wrela`, `std/ssm_jepa.Wrela`, `std/subgoal_plan.Wrela`, `std/pred_lang.Wrela`, `std/socratic_tutor.Wrela`, `std/moral_v2.Wrela`, `std/agent_mind_v2.Wrela`, `showcase/EmbodiedFrontier.Wrela` | `scripts/check_live_wiring.py`, `wrela-tune/src/ssm_jepa_miner.rs`, `wrela-flash/src/shared_culture.rs`, `wrela-cli/tests/phase41_cognition.rs` |
-| **42** | `WrelaIR/OpticalMeraCert.lean`, extend `WrelaIR/ParObserve.lean` | `std/observe_holo.Wrela`, `bench_v2/phase42_holo_forest.Wrela` | `wrela-tune/src/optical_miner.rs`, `wrela-gpu/src/holo_scanout.rs`, `wrela-cli/tests/phase42_scanout.rs` |
+| **42** | `WrelaIR/OpticalMeraCert.lean`, extend `WrelaIR/ParObserve.lean` | `std/observe_holo.Wrela`, `bench_v2/phase42_holo_forest.Wrela` | `wrela-tune/src/optical_miner.rs`, `wrela-tune/src/photogrammetry_ingest.rs`, `wrela-gpu/src/holo_scanout.rs`, `wrela-cli/tests/phase42_scanout.rs` |
 | **43** | Register Phase 40–42 witnesses in `WrelaVerify/Audit.lean` & `AntiVacuity.lean` | `showcase/FrontierWorld.Wrela` | `wrela-web` (`NativeRig` + `predicted_sensorium` lens + `TimeBridge` UI), `wrela-cli/tests/phase43_long_horizon.rs`, `docs/WRELA_FRONTIER_WORLD_REPORT.md` |
 | **44** | `WrelaVerify/TimeWarpCert.lean` (register in `Audit.lean` & `AntiVacuity.lean`) | `std/time_warp.Wrela`, `std/hub_convergence.Wrela`, `bench_v2/phase44_century_burst.Wrela` | `wrela-host/src/parareal_sched.rs`, `wrela-host/src/lightcone_sched.rs`, `wrela-host/src/hashlife_dag.rs`, `wrela-host/src/archipelago.rs`, `wrela-cli/tests/phase44_time_warp.rs` |
 
@@ -412,7 +412,17 @@ Carry forward v1's exact pure-embodied language and Socratic pedagogy with zero 
 Replace per-pixel SDF raymarching with factorized `OpticalTT` scattering operators on `Pga16` Plücker rays and sparse `WHT` dual-space synthesis. Add persistent `DeltaFluxGI` and `OpticalMera` + Sheaf $H^1$ refinement.
 Achieve certified, bit-exact pure-integer `4K @ 120–240 Hz` (and `8K @ 60–120 Hz`) human scanout alongside batched multi-agent WHT vision in SRAM.
 
-### 5.2 Offline Optical FormulaBank Miner (`crates/wrela-tune/src/optical_miner.rs`)
+### 5.2 Offline Optical FormulaBank Miner and Photogrammetry Ingest (`crates/wrela-tune/src/optical_miner.rs`, `photogrammetry_ingest.rs`)
+
+#### 5.2.0 Pluggable Offline Reference Oracles (Procedural SDF, Photogrammetry, and AI-Authored 3D)
+
+Keep runtime `ObservePipe` strictly invariant to the offline asset source.
+Expose one `OfflineOracle` trait in `crates/wrela-tune/src/optical_miner.rs` supporting three offline inputs:
+1. **Procedural SDF Oracle:** Sample exact `.Wrela` procedural shapes and botanical skeletons directly.
+2. **Photogrammetry Ingest (`crates/wrela-tune/src/photogrammetry_ingest.rs`):** Import real-world PBR meshes (Apple Object Capture, COLMAP, OpenMVS, or CC0 `.obj`/`.glb` scans) and delighted 3D Gaussian splats (`.ply`). Remove baked lighting into albedo, roughness, and normal maps so `TT-Cross` distills full dynamic `(θ_l, φ_l)` relighting. Fit a compact integer `shape` SDF collision hull alongside the `10.5 KB` `OpticalTT` and sparse `DefectM` residual.
+3. **AI-Authored 3D Oracle (Optional Future Bridge):** Ingest procedural SDF or Blender PBR assets authored by multimodal coding agents through the identical `TT-Cross` + `OpticalMeraCert` pipeline.
+
+Keep all photogrammetry parsing strictly inside untrusted offline `wrela-tune`. Lean certifies only the final pure-integer `OpticalTT`, `DefectM` bounds, and `shape` SDF collision hull via `OpticalMeraCert`.
 
 #### 5.2.1 Tricky Math: 6D Plücker Light-Field TT-Cross + Integer `ParAD` Distillation
 
@@ -471,7 +481,7 @@ Compile the entire 5-stage runtime pipeline through the frozen 14-node `ParIR` a
 
 1. Implement `spec/WrelaIR/OpticalMeraCert.lean` verifying `OpticalTT` core bounds, SRAM `≤ 16,384 B`, and `DefectM` residual soundness.
 2. Extend `WrelaIR/ParObserve.lean` and `ScanoutCert` to accept `OpticalMeraCert` schedules.
-3. Implement `crates/wrela-tune/src/optical_miner.rs` with TT-Cross (`maxvol`), offline path-traced reference sampler, and `ADMode.offlineDistill` integer refinement.
+3. Implement `crates/wrela-tune/src/optical_miner.rs` (`OfflineOracle`, TT-Cross `maxvol`, `ADMode.offlineDistill`) and `photogrammetry_ingest.rs` (PBR/delighted-3DGS ingest + SDF collision hull fitter).
 4. Implement `cartridges/std/observe_holo.Wrela` and `cartridges/bench_v2/phase42_holo_forest.Wrela` (10,000-tree swaying forest + dynamic sun/torch light).
 5. Implement `crates/wrela-gpu/src/holo_scanout.rs` with `copyBufferToTexture` scanout and dirty-tile tracking.
 6. Write `crates/wrela-cli/tests/phase42_scanout.rs` verifying bit-exact `frameHash` parity (`Wasm == Metal`), `DefectM` accuracy vs. offline reference, and negative rejections (`> 16 KB` SRAM, unverified `OpticalTT` overflow, float contamination).
@@ -482,7 +492,7 @@ Compile the entire 5-stage runtime pipeline through the frozen 14-node `ParIR` a
 ### 5.5 Phase 42 Exit Gate
 
 - `wgslTextZeroFloatAudit = true` and `var<workgroup> ≤ 16,384 B` hold for every emitted `ObservePipe` shader.
-- `OpticalTT` evaluates a 200,000-leaf distilled tree in `O(1)` (`≤ 96` `dot4I8Packed` ops/ray) with certified `DefectM` error `L∞ ≤ 2` RGB LSBs vs. the offline path-traced reference.
+- `OpticalTT` evaluates both a 200,000-leaf procedural tree and a photogrammetry stone/wood scan in `O(1)` (`≤ 96` `dot4I8Packed` ops/ray) with `DefectM` error `L∞ ≤ 2` RGB LSBs.
 - `frameHash` and `audioHash` match bit-for-bit across Lean `evalExactFrame` (within certified `ε`), `AuditWasm`, and Apple M4 Metal WebGPU under arbitrary workgroup schedules.
 - Batched 64-agent foveated `64×64` WHT vision runs directly into `TierLCortexLive` SRAM without RGB materialization.
 
