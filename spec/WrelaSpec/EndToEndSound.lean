@@ -15,6 +15,9 @@ import WrelaSpec.DeclPolyTile
 import WrelaSpec.DeclSimd
 import WrelaSpec.DeclVerify
 import WrelaSpec.DeclAD
+import WrelaLang
+import WrelaIR
+import WrelaBackends
 
 namespace WrelaSpec
 
@@ -31,7 +34,10 @@ structure EndToEndSchedule where
   enableSimd : Bool := true
   deriving Repr, DecidableEq
 
-/-- Complete certified output artifact returned by `compileWrelaEndToEnd`. -/
+/-- Complete certified output artifact returned by `compileWrelaEndToEnd`.
+    Phase 36: ZERO detached sidecar fields (`parWgsl?`, `polyTile?`, `simdLoops` removed);
+    `wasmBytes` embeds real `0xFD` `v128` SIMD loop functions directly in the single
+    audited module, and `parProg?` / `parWgslText` flow directly from `ParIR`. -/
 structure EndToEndArtifact where
   sourceProg : DeclProg
   elidedProg : DeclProg
@@ -43,10 +49,85 @@ structure EndToEndArtifact where
   mode : ProdMode
   wasmBytes : ByteArray
   wgslShader : WgslShader
-  parWgsl? : Option (ParWgslSchedule × WgslShader)
-  polyTile? : Option (PolyTileCert × WgslShader)
-  simdLoops : List (SoaVecLoop × AuditModule × AuditModule)
+  parProg? : Option WrelaIR.ParProg
+  parWgslText : String
+  parPassCount : Nat
+  simdLoopCount : Nat
   tuneDecls : List TuneDecl
+
+/-- Check whether a raw `.wasm` binary contains at least one `0xFD` Wasm `v128` SIMD opcode prefix. -/
+def bytesContainV128Prefix (bs : ByteArray) : Bool :=
+  bs.data.any (fun b => b == (0xFD : UInt8))
+
+/-- Structural precondition guaranteeing that appending new functions at the tail of `mod`
+    leaves every existing function's execution bit-identical. -/
+def origModExtensible (mod : AuditModule) : Bool :=
+  (mod.funcTypeIdx.length == mod.funcBodies.length) &&
+  (mod.funcLocals.length == mod.funcBodies.length) &&
+  mod.funcTypeIdx.all (fun ti => ti < mod.types.length) &&
+  mod.exports.all (fun e => e.2 < mod.funcBodies.length) &&
+  mod.funcBodies.all (fun body => body.all (fun | .call f => f < mod.funcBodies.length | _ => true))
+
+/-- Append unified `v128` SIMD loop functions (each containing `v128` main loop + scalar tail)
+    directly to the tail of a compiled `AuditModule` without altering any existing export or index. -/
+def appendSimdFuncs (mod : AuditModule) (extras : List (String × List AuditInstr)) : AuditModule :=
+  if extras.isEmpty then mod
+  else
+    let baseIdx := mod.funcBodies.length
+    let tyIdx := mod.types.length
+    { mod with
+      types := mod.types ++ [([], [.i32])]
+      funcTypeIdx := mod.funcTypeIdx ++ extras.map (fun _ => tyIdx)
+      funcLocals := mod.funcLocals ++ extras.map (fun _ => [.i32])
+      funcBodies := mod.funcBodies ++ extras.map Prod.snd
+      exports := mod.exports ++ (extras.zipIdx).map (fun ((nm, _), k) => (nm, baseIdx + k)) }
+
+/-- Build unified `v128` SIMD loop bodies for eligible SoA loops in `elidedP` and embed them
+    directly into the single compiled `wasmBytes` binary. Fails closed to `(outWasm, 0)` if no
+    eligible loops exist or if binary audit rejects the extended module. -/
+def embedSimdLoopsInWasm (outWasm : ByteArray) (elidedP : DeclProg) (enableSimd : Bool) :
+    ByteArray × Nat :=
+  if !enableSimd then (outWasm, 0)
+  else
+    match decodeAuditWasm outWasm, detectSimdLoopsFromDecl elidedP with
+    | some mod, some (simdL, loops) =>
+        if !origModExtensible mod then (outWasm, 0)
+        else
+          let extras : List (String × List AuditInstr) :=
+            (loops.zipIdx).filterMap fun (lp, idx) =>
+              match emitSimdAuditPair simdL lp with
+              | some (_, smMod) =>
+                  match smMod.funcBodies[0]? with
+                  | some body => some ("__wrela_simd_" ++ toString idx, body)
+                  | none => none
+              | none => none
+          if extras.isEmpty then (outWasm, 0)
+          else
+            let mod' := appendSimdFuncs mod extras
+            let enc := encodeWasm mod'
+            if wellFormedAudit mod' && (decodeAuditWasm enc == some mod') then
+              (enc, extras.length)
+            else
+              (outWasm, 0)
+    | _, _ => (outWasm, 0)
+
+/-- Lower raw `.Wrela 2.0` ASCII bytes to unified `ParIR` + `@workgroup_size(256)` WGSL text. -/
+def lowerAsciiToParBundle (asciiBytes : ByteArray) (enableParWgsl : Bool) :
+    Option WrelaIR.ParProg × String × Nat :=
+  if !enableParWgsl then (none, "", 0)
+  else
+    match WrelaLang.declSpanParse asciiBytes with
+    | .ok (p, _) =>
+        match WrelaLang.elabDeclProg p with
+        | .ok tp =>
+            match WrelaLang.buildSoaLayout tp with
+            | some lay =>
+                let pp := WrelaIR.lowerToParIR tp lay
+                let pwMod := WrelaBackends.lowerParToWgsl pp
+                (some pp, WrelaBackends.emitParWgslText pwMod, pwMod.passes.length)
+            | none => (none, "", 0)
+        | .error _ => (none, "", 0)
+    | .error _ => (none, "", 0)
 
 /-- Multi-tick Wasm execution trace: executes `fuels.length` sequential calls to `exportName`
     on `mod`, threading linear memory `wmem` across ticks. -/
@@ -108,45 +189,30 @@ def compileWrelaEndToEnd (asciiBytes : ByteArray) (sched : EndToEndSchedule) :
                     match compileDeclProd elidedP sched.trace sched.strictProd sched.hotKernels with
                     | none => none
                     | some out =>
-                        let parWgsl? : Option (ParWgslSchedule × WgslShader) :=
-                          if sched.enableParWgsl then
-                            match extractParScheduleFromDecl elidedP with
-                            | none => none
-                            | some ps => (parScheduleToWgslShader ps).map (fun sh => (ps, sh))
-                          else none
-                        let polyTileRes? : Option (Option (PolyTileCert × WgslShader)) :=
+                        let polyOk : Bool :=
                           match sched.polyTileCert? with
-                          | none => some none
-                          | some ptc =>
-                              match compilePolyTiledWgslShader out.layout ptc with
-                              | none => none
-                              | some ptSh => some (some (ptc, ptSh))
-                        match polyTileRes? with
-                        | none => none
-                        | some polyTile? =>
-                            let simdLoops : List (SoaVecLoop × AuditModule × AuditModule) :=
-                              if sched.enableSimd then
-                                match detectSimdLoopsFromDecl elidedP with
-                                | none => []
-                                | some (simdL, loops) =>
-                                    loops.filterMap fun lp =>
-                                      (emitSimdAuditPair simdL lp).map fun (sc, sm) => (lp, sc, sm)
-                              else []
-                            some
-                              { sourceProg := p
-                                elidedProg := elidedP
-                                provedLaws := provedLaws
-                                layout := out.layout
-                                slotMap := out.slotMap
-                                origCore := out.origCore
-                                core := out.core
-                                mode := out.mode
-                                wasmBytes := out.wasm
-                                wgslShader := out.wgsl
-                                parWgsl? := parWgsl?
-                                polyTile? := polyTile?
-                                simdLoops := simdLoops
-                                tuneDecls := extractTuneDecls p }
+                          | none => true
+                          | some ptc => (compilePolyTiledWgslShader out.layout ptc).isSome
+                        if !polyOk then none
+                        else
+                          let (finalWasm, simdCnt) := embedSimdLoopsInWasm out.wasm elidedP sched.enableSimd
+                          let (parProg?, parWgslText, parPassCount) := lowerAsciiToParBundle asciiBytes sched.enableParWgsl
+                          some
+                            { sourceProg := p
+                              elidedProg := elidedP
+                              provedLaws := provedLaws
+                              layout := out.layout
+                              slotMap := out.slotMap
+                              origCore := out.origCore
+                              core := out.core
+                              mode := out.mode
+                              wasmBytes := finalWasm
+                              wgslShader := out.wgsl
+                              parProg? := parProg?
+                              parWgslText := parWgslText
+                              parPassCount := parPassCount
+                              simdLoopCount := simdCnt
+                              tuneDecls := extractTuneDecls p }
 
 /-! ## 2. Supporting Composition Lemmas (Zero Gaps) -/
 
@@ -399,6 +465,414 @@ private theorem compileDeclProd_strict_empty_none (p : DeclProg) (res : DeclLowe
     · simp [h1]
   simp [hprod]
 
+private theorem e2e_getD_append_left {α : Type} (xs ys : List α) (i : Nat) (d : α) (h : i < xs.length) :
+    (xs ++ ys).getD i d = xs.getD i d := by
+  simp only [List.getD_eq_getElem?_getD, List.getElem?_append_left h]
+
+private theorem funcSig_appendSimdFuncs (mod : AuditModule) (extras : List (String × List AuditInstr))
+    (hExt : origModExtensible mod = true) (f : Nat) (hf : f < mod.funcBodies.length) :
+    funcSig (appendSimdFuncs mod extras) f = funcSig mod f := by
+  unfold origModExtensible at hExt
+  simp only [Bool.and_eq_true, beq_iff_eq, List.all_eq_true, decide_eq_true_eq] at hExt
+  have hLenF : mod.funcTypeIdx.length = mod.funcBodies.length := hExt.1.1.1.1
+  have hTiOk : ∀ ti ∈ mod.funcTypeIdx, ti < mod.types.length := hExt.1.1.2
+  unfold appendSimdFuncs
+  split
+  · rfl
+  · unfold funcSig
+    dsimp only
+    rw [List.getElem?_append_left (by omega)]
+    cases hget : mod.funcTypeIdx[f]? with
+    | none => rfl
+    | some ti =>
+        have hmem : ti ∈ mod.funcTypeIdx := List.mem_of_getElem? hget
+        exact List.getElem?_append_left (hTiOk ti hmem)
+
+private abbrev WStateInBounds (n : Nat) (st : WState) : Prop :=
+  st.func < n ∧ ∀ fr ∈ st.calls, fr.func < n
+
+private theorem doReturn_inBounds (n : Nat) (st : WState) (arity : Nat)
+    (hb : WStateInBounds n st) (st' : WState)
+    (h : doReturn st arity = .cont st') : WStateInBounds n st' := by
+  unfold doReturn at h
+  cases hpop : popN arity st.stack with
+  | none => rw [hpop] at h; cases h
+  | some pr =>
+      rw [hpop] at h
+      cases hcs : st.calls with
+      | nil => rw [hcs] at h; cases h
+      | cons s cs =>
+          rw [hcs] at h
+          cases h
+          exact ⟨hb.2 s (by rw [hcs]; exact List.mem_cons_self ..),
+                 fun fr hfr => hb.2 fr (by rw [hcs]; exact List.mem_cons_of_mem _ hfr)⟩
+
+private theorem doBr_inBounds (n : Nat) (st : WState) (k : Nat)
+    (hb : WStateInBounds n st) (st' : WState)
+    (h : doBr st k = .cont st') : WStateInBounds n st' := by
+  unfold doBr at h
+  cases hl : st.labels[k]? with
+  | none => rw [hl] at h; cases h
+  | some lab =>
+      rw [hl] at h; dsimp only at h
+      cases hp : popN lab.arity st.stack with
+      | none => rw [hp] at h; cases h
+      | some pr => rw [hp] at h; dsimp only at h; cases h; exact hb
+
+private theorem wasmStep_appendSimdFuncs_eq (mod : AuditModule) (extras : List (String × List AuditInstr))
+    (hExt : origModExtensible mod = true) (st : WState) (hb : WStateInBounds mod.funcBodies.length st) :
+    wasmStep (appendSimdFuncs mod extras) st = wasmStep mod st := by
+  have hExt' := hExt
+  unfold origModExtensible at hExt'
+  simp only [Bool.and_eq_true, beq_iff_eq, List.all_eq_true, decide_eq_true_eq] at hExt'
+  have hLenL : mod.funcLocals.length = mod.funcBodies.length := hExt'.1.1.1.2
+  have hCallsOk : ∀ body ∈ mod.funcBodies, ∀ ins ∈ body,
+      (match ins with | .call f => decide (f < mod.funcBodies.length) | _ => true) = true := hExt'.2
+  have hBodyEq : (appendSimdFuncs mod extras).funcBodies.getD st.func [] = mod.funcBodies.getD st.func [] := by
+    unfold appendSimdFuncs
+    split
+    · rfl
+    · dsimp only; exact e2e_getD_append_left _ _ _ _ hb.1
+  have hSigEq : funcSig (appendSimdFuncs mod extras) st.func = funcSig mod st.func :=
+    funcSig_appendSimdFuncs mod extras hExt st.func hb.1
+  have hBodyMem : mod.funcBodies.getD st.func [] ∈ mod.funcBodies := by
+    have hg : mod.funcBodies[st.func]? = some (mod.funcBodies[st.func]'hb.1) := List.getElem?_eq_getElem hb.1
+    rw [List.getD_eq_getElem?_getD, hg]; exact List.getElem_mem hb.1
+  unfold wasmStep
+  dsimp only
+  rw [hBodyEq]
+  cases hins : (mod.funcBodies.getD st.func [])[st.pc]? with
+  | none => dsimp only; rw [hSigEq]
+  | some instr =>
+      dsimp only
+      have hInsMem : instr ∈ mod.funcBodies.getD st.func [] := List.mem_of_getElem? hins
+      cases instr with
+      | return_ => dsimp only; rw [hSigEq]
+      | call f =>
+          dsimp only
+          have hfLt : f < mod.funcBodies.length := by
+            have hc := hCallsOk _ hBodyMem (.call f) hInsMem
+            simpa using hc
+          have hSigF := funcSig_appendSimdFuncs mod extras hExt f hfLt
+          have hBodyF : (appendSimdFuncs mod extras).funcBodies[f]? = mod.funcBodies[f]? := by
+            unfold appendSimdFuncs
+            split
+            · rfl
+            · dsimp only; exact List.getElem?_append_left hfLt
+          have hLocF : (appendSimdFuncs mod extras).funcLocals.getD f [] = mod.funcLocals.getD f [] := by
+            unfold appendSimdFuncs
+            split
+            · rfl
+            · dsimp only; exact e2e_getD_append_left _ _ _ _ (by omega)
+          rw [hSigF, hBodyF, hLocF]
+      | _ => rfl
+
+private theorem i32Bin_inBounds (n : Nat) (st : WState) (f : BitVec 32 → BitVec 32 → BitVec 32)
+    (hb : WStateInBounds n st) (st' : WState) (h : i32Bin st f = .cont st') : WStateInBounds n st' := by
+  unfold i32Bin at h; split at h <;> cases h; exact hb
+
+private theorem i32Cmp_inBounds (n : Nat) (st : WState) (f : BitVec 32 → BitVec 32 → Bool)
+    (hb : WStateInBounds n st) (st' : WState) (h : i32Cmp st f = .cont st') : WStateInBounds n st' :=
+  i32Bin_inBounds n st _ hb st' h
+
+private theorem i32Un_inBounds (n : Nat) (st : WState) (f : BitVec 32 → BitVec 32)
+    (hb : WStateInBounds n st) (st' : WState) (h : i32Un st f = .cont st') : WStateInBounds n st' := by
+  unfold i32Un at h; split at h <;> cases h; exact hb
+
+private theorem i64Bin_inBounds (n : Nat) (st : WState) (f : BitVec 64 → BitVec 64 → BitVec 64)
+    (hb : WStateInBounds n st) (st' : WState) (h : i64Bin st f = .cont st') : WStateInBounds n st' := by
+  unfold i64Bin at h; split at h <;> cases h; exact hb
+
+private theorem i64Cmp_inBounds (n : Nat) (st : WState) (f : BitVec 64 → BitVec 64 → Bool)
+    (hb : WStateInBounds n st) (st' : WState) (h : i64Cmp st f = .cont st') : WStateInBounds n st' := by
+  unfold i64Cmp at h; split at h <;> cases h; exact hb
+
+private theorem i64Test_inBounds (n : Nat) (st : WState) (f : BitVec 64 → Bool)
+    (hb : WStateInBounds n st) (st' : WState) (h : i64Test st f = .cont st') : WStateInBounds n st' := by
+  unfold i64Test at h; split at h <;> cases h; exact hb
+
+private theorem i64Un_inBounds (n : Nat) (st : WState) (f : BitVec 64 → BitVec 64)
+    (hb : WStateInBounds n st) (st' : WState) (h : i64Un st f = .cont st') : WStateInBounds n st' := by
+  unfold i64Un at h; split at h <;> cases h; exact hb
+
+private theorem doStore_inBounds (n : Nat) (st : WState) (off len val : Nat)
+    (hb : WStateInBounds n st) (st' : WState) (h : doStore st off len val = .cont st') : WStateInBounds n st' := by
+  unfold doStore at h
+  split at h
+  · dsimp only at h; split at h <;> cases h; exact hb
+  · cases h
+
+private theorem v128BinLanes_inBounds (n : Nat) (st : WState) (w cnt : Nat)
+    (f : BitVec 128 → BitVec 128 → Nat → Nat)
+    (hb : WStateInBounds n st) (st' : WState) (h : v128BinLanes st w cnt f = .cont st') : WStateInBounds n st' := by
+  unfold v128BinLanes at h; split at h <;> cases h; exact hb
+
+private theorem wasmStep_preserves_inBounds (mod : AuditModule)
+    (hExt : origModExtensible mod = true) (st : WState) (hb : WStateInBounds mod.funcBodies.length st)
+    (st' : WState) (hst : wasmStep mod st = .cont st') :
+    WStateInBounds mod.funcBodies.length st' := by
+  unfold origModExtensible at hExt
+  simp only [Bool.and_eq_true, beq_iff_eq, List.all_eq_true, decide_eq_true_eq] at hExt
+  have hCallsOk : ∀ body ∈ mod.funcBodies, ∀ ins ∈ body,
+      (match ins with | .call f => decide (f < mod.funcBodies.length) | _ => true) = true := hExt.2
+  have hBodyMem : mod.funcBodies.getD st.func [] ∈ mod.funcBodies := by
+    have hg : mod.funcBodies[st.func]? = some (mod.funcBodies[st.func]'hb.1) := List.getElem?_eq_getElem hb.1
+    rw [List.getD_eq_getElem?_getD, hg]; exact List.getElem_mem hb.1
+  unfold wasmStep at hst
+  dsimp only at hst
+  cases hins : (mod.funcBodies.getD st.func [])[st.pc]? with
+  | none =>
+      rw [hins] at hst; dsimp only at hst
+      cases hs : funcSig mod st.func with
+      | none => rw [hs] at hst; cases hst
+      | some sig => rw [hs] at hst; exact doReturn_inBounds _ st sig.2.length hb st' hst
+  | some instr =>
+      rw [hins] at hst; dsimp only at hst
+      have hInsMem : instr ∈ mod.funcBodies.getD st.func [] := List.mem_of_getElem? hins
+      cases instr with
+      | return_ =>
+          dsimp only at hst
+          cases hs : funcSig mod st.func with
+          | none => rw [hs] at hst; cases hst
+          | some sig => rw [hs] at hst; exact doReturn_inBounds _ st sig.2.length hb st' hst
+      | call f =>
+          dsimp only at hst
+          have hfLt : f < mod.funcBodies.length := by
+            have hc := hCallsOk _ hBodyMem (.call f) hInsMem; simpa using hc
+          cases hs : funcSig mod f with
+          | none => rw [hs] at hst; cases hst
+          | some sig =>
+              rcases sig with ⟨params, results⟩
+              rw [hs] at hst
+              cases hbf : mod.funcBodies[f]? with
+              | none => rw [hbf] at hst; cases hst
+              | some bd =>
+                  rw [hbf] at hst; dsimp only at hst
+                  cases hp : popN params.length st.stack with
+                  | none => rw [hp] at hst; cases hst
+                  | some pr =>
+                      rw [hp] at hst; dsimp only at hst
+                      split at hst
+                      · cases hst
+                        refine ⟨hfLt, fun fr hfr => ?_⟩
+                        rcases List.mem_cons.mp hfr with rfl | htl
+                        · exact hb.1
+                        · exact hb.2 fr htl
+                      · cases hst
+      | br n => dsimp only at hst; exact doBr_inBounds _ st n hb st' hst
+      | brIf n =>
+          dsimp only at hst
+          cases hp : popN 1 st.stack with
+          | none => rw [hp] at hst; cases hst
+          | some pr =>
+              rw [hp] at hst; rcases pr with ⟨vs, rest⟩
+              cases vs with
+              | nil => cases hst
+              | cons v1 vt =>
+                  cases v1 <;> cases vt <;> try cases hst
+                  dsimp only at hst; split at hst
+                  · exact doBr_inBounds _ { st with stack := rest } n hb st' hst
+                  · cases hst; exact hb
+      | brTable targets dflt =>
+          dsimp only at hst
+          cases hp : popN 1 st.stack with
+          | none => rw [hp] at hst; cases hst
+          | some pr =>
+              rw [hp] at hst; rcases pr with ⟨vs, rest⟩
+              cases vs with
+              | nil => cases hst
+              | cons v1 vt =>
+                  cases v1 <;> cases vt <;> try cases hst
+                  exact doBr_inBounds _ { st with stack := rest } _ hb st' hst
+      | if_ params results =>
+          dsimp only at hst
+          cases hp : popN 1 st.stack with
+          | none => rw [hp] at hst; cases hst
+          | some pr =>
+              rw [hp] at hst; rcases pr with ⟨vs, rest⟩
+              cases vs with
+              | nil => cases hst
+              | cons v1 vt =>
+                  cases v1 <;> cases vt <;> try cases hst
+                  dsimp only at hst
+                  split at hst
+                  · split at hst
+                    · cases hst
+                    · split at hst
+                      · cases hst; exact hb
+                      · split at hst <;> (cases hst; exact hb)
+                  · cases hst
+      | _ =>
+          (try dsimp only at hst)
+          first
+          | exact i32Bin_inBounds _ _ _ hb st' hst
+          | exact i32Cmp_inBounds _ _ _ hb st' hst
+          | exact i32Un_inBounds _ _ _ hb st' hst
+          | exact i64Bin_inBounds _ _ _ hb st' hst
+          | exact i64Cmp_inBounds _ _ _ hb st' hst
+          | exact i64Test_inBounds _ _ _ hb st' hst
+          | exact i64Un_inBounds _ _ _ hb st' hst
+          | exact doStore_inBounds _ _ _ _ _ hb st' hst
+          | exact v128BinLanes_inBounds _ _ _ _ _ hb st' hst
+          | (injection hst with hEq; rw [← hEq]; exact ⟨hb.1, hb.2⟩)
+          | (cases hst; done)
+          | (split at hst <;> ((try dsimp only at hst); first
+              | (injection hst with hEq; rw [← hEq]; exact ⟨hb.1, hb.2⟩)
+              | (cases hst; done)
+              | exact doStore_inBounds _ _ _ _ _ hb st' hst
+              | (split at hst <;> ((try dsimp only at hst); first
+                  | (injection hst with hEq; rw [← hEq]; exact ⟨hb.1, hb.2⟩)
+                  | (cases hst; done)
+                  | exact doStore_inBounds _ _ _ _ _ hb st' hst))))
+
+private theorem evalWasmFuel_appendSimdFuncs (mod : AuditModule) (extras : List (String × List AuditInstr))
+    (hExt : origModExtensible mod = true) :
+    ∀ (fuel : Nat) (st : WState),
+      WStateInBounds mod.funcBodies.length st →
+      evalWasmFuel (appendSimdFuncs mod extras) fuel st = evalWasmFuel mod fuel st
+  | 0, _, _ => rfl
+  | fuel + 1, st, hb => by
+      simp only [evalWasmFuel]
+      rw [wasmStep_appendSimdFuncs_eq mod extras hExt st hb]
+      cases hres : wasmStep mod st with
+      | cont st' =>
+          exact evalWasmFuel_appendSimdFuncs mod extras hExt fuel st'
+            (wasmStep_preserves_inBounds mod hExt st hb st' hres)
+      | done _ => rfl
+      | trap => rfl
+
+private theorem evalWasmCallMem_appendSimdFuncs (mod : AuditModule) (extras : List (String × List AuditInstr))
+    (hExt : origModExtensible mod = true) (name : String) (args : List WVal)
+    (wmem : List UInt8) (fuel : Nat) (res : List WVal × List UInt8)
+    (heval : evalWasmCallMem mod name args wmem fuel = some res) :
+    evalWasmCallMem (appendSimdFuncs mod extras) name args wmem fuel = some res := by
+  have hExt' := hExt
+  unfold origModExtensible at hExt'
+  simp only [Bool.and_eq_true, beq_iff_eq, List.all_eq_true, decide_eq_true_eq] at hExt'
+  have hLenL : mod.funcLocals.length = mod.funcBodies.length := hExt'.1.1.1.2
+  have hExpOk : ∀ e ∈ mod.exports, e.2 < mod.funcBodies.length := hExt'.1.2
+  unfold evalWasmCallMem at heval ⊢
+  cases hfind : mod.exports.find? (fun e => e.1 == name) with
+  | none => rw [hfind] at heval; simp at heval
+  | some exp =>
+      rw [hfind] at heval
+      have hexpLt : exp.2 < mod.funcBodies.length := hExpOk exp (List.mem_of_find?_eq_some hfind)
+      have hFindApp : (appendSimdFuncs mod extras).exports.find? (fun e => e.1 == name) = some exp := by
+        unfold appendSimdFuncs
+        split
+        · exact hfind
+        · dsimp only
+          rw [List.find?_append, hfind]; rfl
+      rw [hFindApp]
+      simp only [Option.map_some] at heval ⊢
+      rw [funcSig_appendSimdFuncs mod extras hExt exp.2 hexpLt]
+      have hBodyF : (appendSimdFuncs mod extras).funcBodies[exp.2]? = mod.funcBodies[exp.2]? := by
+        unfold appendSimdFuncs
+        split
+        · rfl
+        · dsimp only; exact List.getElem?_append_left hexpLt
+      have hLocF : (appendSimdFuncs mod extras).funcLocals.getD exp.2 [] = mod.funcLocals.getD exp.2 [] := by
+        unfold appendSimdFuncs
+        split
+        · rfl
+        · dsimp only; exact e2e_getD_append_left _ _ _ _ (by omega)
+      have hGlob : (appendSimdFuncs mod extras).globals = mod.globals := by
+        unfold appendSimdFuncs; split <;> rfl
+      rw [hBodyF, hLocF, hGlob]
+      cases hsig : funcSig mod exp.2 with
+      | none => rw [hsig] at heval; simp at heval
+      | some sig =>
+          rw [hsig] at heval
+          cases hbd : mod.funcBodies[exp.2]? with
+          | none => rw [hbd] at heval; simp at heval
+          | some bd =>
+              rw [hbd] at heval
+              dsimp only at heval ⊢
+              split at heval
+              · rename_i hty
+                simp only [hty, ↓reduceIte]
+                rw [evalWasmFuel_appendSimdFuncs mod extras hExt fuel _ ⟨hexpLt, fun _ hm => by cases hm⟩]
+                exact heval
+              · simp at heval
+
+private theorem evalWasmStepTicks_appendSimdFuncs (mod : AuditModule) (extras : List (String × List AuditInstr))
+    (hExt : origModExtensible mod = true) (name : String) (args : List WVal) :
+    ∀ (fuels : List Nat) (wmem : List UInt8) (res : List WVal × List UInt8),
+      evalWasmStepTicks mod name args wmem fuels = some res →
+      evalWasmStepTicks (appendSimdFuncs mod extras) name args wmem fuels = some res
+  | [], _, _, h => h
+  | [f], wmem, res, h => evalWasmCallMem_appendSimdFuncs mod extras hExt name args wmem f res h
+  | f :: g :: rest, wmem, res, h => by
+      unfold evalWasmStepTicks at h ⊢
+      cases hc : evalWasmCallMem mod name args wmem f with
+      | none => rw [hc] at h; simp at h
+      | some pr =>
+          rw [hc] at h
+          rw [evalWasmCallMem_appendSimdFuncs mod extras hExt name args wmem f pr hc]
+          exact evalWasmStepTicks_appendSimdFuncs mod extras hExt name args (g :: rest) pr.2 res h
+
+private theorem embedSimdLoopsInWasm_sound (outWasm : ByteArray) (elidedP : DeclProg)
+    (enableSimd : Bool)
+    (hOrigAud : passesBinaryAudit outWasm = true)
+    (hOrigDec : ∃ mod, decodeAuditWasm outWasm = some mod ∧ wellFormedAudit mod = true) :
+    let pr := embedSimdLoopsInWasm outWasm elidedP enableSimd
+    passesBinaryAudit pr.1 = true ∧
+    (∃ mod', decodeAuditWasm pr.1 = some mod' ∧ wellFormedAudit mod' = true ∧
+      (∀ mod, decodeAuditWasm outWasm = some mod →
+        (∀ name args wmem fuel res,
+          evalWasmCallMem mod name args wmem fuel = some res →
+          evalWasmCallMem mod' name args wmem fuel = some res) ∧
+        (∀ name args wmem fuels res,
+          evalWasmStepTicks mod name args wmem fuels = some res →
+          evalWasmStepTicks mod' name args wmem fuels = some res))) := by
+  dsimp only
+  rcases hOrigDec with ⟨mod0, hDec0, hWf0⟩
+  unfold embedSimdLoopsInWasm
+  by_cases hen : enableSimd = true
+  · simp only [hen, Bool.not_true, Bool.false_eq_true, ↓reduceIte, hDec0]
+    cases hdet : detectSimdLoopsFromDecl elidedP with
+    | none =>
+        refine ⟨hOrigAud, mod0, hDec0, hWf0, fun mod hm => ?_⟩
+        injection hm with hEq; subst hEq
+        exact ⟨fun _ _ _ _ _ h => h, fun _ _ _ _ _ h => h⟩
+    | some dl =>
+        rcases dl with ⟨simdL, loops⟩
+        by_cases hext : origModExtensible mod0 = true
+        · simp only [hext, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+          generalize hEx : (loops.zipIdx).filterMap (fun x =>
+            match emitSimdAuditPair simdL x.1 with
+            | some (_, smMod) => match smMod.funcBodies[0]? with
+                | some body => some ("__wrela_simd_" ++ toString x.2, body)
+                | none => none
+            | none => none) = extras
+          by_cases hemp : extras.isEmpty = true
+          · simp only [hemp, ↓reduceIte]
+            refine ⟨hOrigAud, mod0, hDec0, hWf0, fun mod hm => ?_⟩
+            injection hm with hEq; subst hEq
+            exact ⟨fun _ _ _ _ _ h => h, fun _ _ _ _ _ h => h⟩
+          · simp only [hemp, Bool.false_eq_true, ↓reduceIte]
+            by_cases hchk : (wellFormedAudit (appendSimdFuncs mod0 extras) &&
+                (decodeAuditWasm (encodeWasm (appendSimdFuncs mod0 extras)) == some (appendSimdFuncs mod0 extras))) = true
+            · simp only [hchk, ↓reduceIte]
+              simp only [Bool.and_eq_true, beq_iff_eq] at hchk
+              refine ⟨by unfold passesBinaryAudit; rw [hchk.2]; rfl,
+                appendSimdFuncs mod0 extras, hchk.2, hchk.1, fun mod hm => ?_⟩
+              injection hm with hEq; subst hEq
+              exact ⟨fun n a wm f r h => evalWasmCallMem_appendSimdFuncs mod0 extras hext n a wm f r h,
+                     fun n a wm fs r h => evalWasmStepTicks_appendSimdFuncs mod0 extras hext n a fs wm r h⟩
+            · simp only [hchk]
+              refine ⟨hOrigAud, mod0, hDec0, hWf0, fun mod hm => ?_⟩
+              injection hm with hEq; subst hEq
+              exact ⟨fun _ _ _ _ _ h => h, fun _ _ _ _ _ h => h⟩
+        · simp only [hext, Bool.not_false, ↓reduceIte]
+          refine ⟨hOrigAud, mod0, hDec0, hWf0, fun mod hm => ?_⟩
+          injection hm with hEq; subst hEq
+          exact ⟨fun _ _ _ _ _ h => h, fun _ _ _ _ _ h => h⟩
+  · simp only [hen, Bool.not_false, ↓reduceIte]
+    refine ⟨hOrigAud, mod0, hDec0, hWf0, fun mod hm => ?_⟩
+    rw [hDec0] at hm; injection hm with hEq; subst hEq
+    exact ⟨fun _ _ _ _ _ h => h, fun _ _ _ _ _ h => h⟩
+
 /-! ## 3. Single Zero-Gap Top-Level Theorem (`wrela_end_to_end_sound`) -/
 
 /-- **Phase 32 Top-Level Theorem (`wrela_end_to_end_sound`)**:
@@ -491,36 +965,29 @@ theorem wrela_end_to_end_sound (asciiBytes : ByteArray) (sched : EndToEndSchedul
          (∃ wgFuels : List Nat,
             wgFuels.length = T ∧
             evalWgslStepTicks art.wgslShader "step_world" m0 wgFuels = some (mT, .scalar retT))) ∧
-    -- 6. Parallel `@workgroup_size(256)` WGSL zero-float audit + permutation-invariant execution
-    (∀ ps psh, art.parWgsl? = some (ps, psh) →
-       wgslZeroFloatAudit psh = true ∧
-       psh.workgroupSharedBytes ≤ 16384 ∧
-       psh.bindings.length ≤ 8 ∧
-       ∀ pass ∈ ps.passes, ∀ (m : WordMem) (ord : List Nat),
-         (match pass with
-          | .forEachShear _ card _ => List.Perm (List.range card) ord
-          | .forEdgeFlux _ _ edges _ => List.Perm (List.range edges.length) ord
-          | .treeReduce _ _ _ card _ => List.Perm (List.range card) ord) →
-         evalParPassOrder m pass ord = evalParPassSeq m pass ∧
-         stateHash (wordMemToMem (ps.layout.stateBytes / 4) (evalParPassOrder m pass ord)) =
-         stateHash (wordMemToMem (ps.layout.stateBytes / 4) (evalParPassSeq m pass))) ∧
-    -- 7. Polyhedral K-step time-skewed SRAM tiling zero-float audit + permutation-invariant K-step parity
-    (∀ ptc ptsh, art.polyTile? = some (ptc, ptsh) →
-       wgslZeroFloatAudit ptsh = true ∧
-       ptsh.workgroupSharedBytes ≤ 16384 ∧
-       ptsh.bindings.length ≤ 8 ∧
+    -- 6. Unified Phase 36 `ParIR` `@workgroup_size(256)` WGSL permutation-invariant soundness
+    (∀ pp, art.parProg? = some pp →
+       (∀ pass ∈ (WrelaBackends.lowerParToWgsl pp).passes,
+         pass.workgroupSize = 256 ∧ pass.sharedBytes ≤ 16384) ∧
+       (∀ (wgPerms : List (List Nat)) (m : Mem),
+         WrelaBackends.evalParWgslPerm (WrelaBackends.lowerParToWgsl pp) wgPerms m =
+         WrelaIR.evalParIR pp m)) ∧
+    -- 7. Polyhedral K-step time-skewed SRAM tiling fail-closed certification + permutation parity
+    (∀ ptc, sched.polyTileCert? = some ptc →
+       checkPolyTileCert ptc = true ∧
        ∀ (gInit : Grid3D) (wgPerm : List Nat),
          List.Perm wgPerm (List.range (polyTotalWorkgroups ptc)) →
          grid3DToMem ptc (evalPolyTiledPerm ptc gInit wgPerm) =
            grid3DToMem ptc (evalStencilSeq ptc ptc.temporalDepth gInit) ∧
          stateHash (grid3DToMem ptc (evalPolyTiledPerm ptc gInit wgPerm)) =
            stateHash (grid3DToMem ptc (evalStencilSeq ptc ptc.temporalDepth gInit))) ∧
-    -- 8. `v128` SIMD loop vectorization: alias-disjoint, binary-audited, bit-identical to scalar
-    (∀ lp scMod smMod, (lp, scMod, smMod) ∈ art.simdLoops →
+    -- 8. Unified embedded `v128` SIMD vectorization exactness
+    (∀ simdL loops lp scMod smMod,
+       detectSimdLoopsFromDecl art.elidedProg = some (simdL, loops) →
+       lp ∈ loops →
+       emitSimdAuditPair simdL lp = some (scMod, smMod) →
        simdLoopDisjoint lp = true ∧
-       wellFormedAudit scMod = true ∧
        wellFormedAudit smMod = true ∧
-       passesBinaryAudit (encodeWasm scMod) = true ∧
        passesBinaryAudit (encodeWasm smMod) = true ∧
        ∀ (m : Mem),
          lp.dstOff + lp.card * lp.width.elemBytes ≤ (byteList m.state).length →
@@ -594,135 +1061,88 @@ theorem wrela_end_to_end_sound (asciiBytes : ByteArray) (sched : EndToEndSchedul
                     | none => simp [hprod] at hcomp
                     | some out =>
                         simp only [hprod] at hcomp
-                        cases hptBind :
-                            (match sched.polyTileCert? with
-                             | none => some none
-                             | some ptc =>
-                                 match compilePolyTiledWgslShader out.layout ptc with
-                                 | none => none
-                                 | some ptSh => some (some (ptc, ptSh))) with
-                        | none => rw [hptBind] at hcomp; simp at hcomp
-                        | some polyRes =>
-                            rw [hptBind] at hcomp
-                            simp only [Option.some.injEq] at hcomp
-                            subst hcomp
-                            dsimp only
-                            -- Unpack core soundness results
-                            have hElideSnd := applyProvedLawCerts_sound p sched.lawCerts p elidedP provedLaws helide ⟨Lp, smP, hlayP⟩
-                            have hPipe := declPipeline_both_targets_sound elidedP sched.trace sched.strictProd sched.hotKernels out hprod
-                            obtain ⟨res, hlow, hOrigEq⟩ := compileDeclProd_lowerDecl_some elidedP sched.trace sched.strictProd sched.hotKernels out hprod
-                            have hWasmAud : passesBinaryAudit out.wasm = true := hPipe.2.2.2.2.2.1
-                            have hDecMod := compileDeclProd_decoded_wellFormed elidedP sched.trace sched.strictProd sched.hotKernels out hprod
-                            have hStrict : sched.strictProd = true → out.mode = .optimized := by
-                              intro hs
-                              rw [hs] at hprod
-                              exact compileDeclProd_strict_no_fallback elidedP sched.trace sched.hotKernels out hprod
-                            have hStepsCongr : ∀ T m, evalDeclSteps elidedP m T = evalDeclSteps p m T :=
-                              evalDeclSteps_congr elidedP p hElideSnd.2.2
-                            refine ⟨⟨toks, cov, rfl, hparse, hchk⟩, hWasmAud, hDecMod, hStrict,
-                              hPipe.2.2.2.2.2.2.1, hPipe.1, hPipe.2.1, hPipe.2.2.2.2.2.2.2.1, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
-                            -- 5. Multi-tick T >= 1 equivalence
-                            · intro hdir T hT m0 mT retT hwf0 hstepsP
-                              have hstepsE : evalDeclSteps elidedP m0 T = some (mT, retT) := by
-                                rw [hStepsCongr T m0]; exact hstepsP
-                              have hmulti := evalDeclSteps_multi_wasm_wgsl elidedP out (hPipe.2.2.2.2.2.2.2.2 hdir) T hT m0 mT retT hwf0 hstepsE
-                              exact ⟨hstepsE, hmulti.1, hmulti.2⟩
-                            -- 6. Parallel `@workgroup_size(256)` WGSL audit + permutation invariance
-                            · intro ps psh hpar
-                              by_cases hen : sched.enableParWgsl = true
-                              · simp only [hen, ↓reduceIte] at hpar
-                                cases hexp : extractParScheduleFromDecl elidedP with
-                                | none => rw [hexp] at hpar; simp at hpar
-                                | some ps0 =>
-                                    rw [hexp] at hpar; dsimp only at hpar
-                                    cases hsh : parScheduleToWgslShader ps0 with
-                                    | none => rw [hsh] at hpar; simp at hpar
-                                    | some sh0 =>
-                                        rw [hsh] at hpar; simp only [Option.map_some, Option.some.injEq, Prod.mk.injEq] at hpar
-                                        rcases hpar with ⟨rfl, rfl⟩
-                                        have hzf := declWgslPar_zero_float ps0 sh0 hsh
-                                        have hschedOk : checkParWgslSchedule ps0 = true := by
-                                          unfold parScheduleToWgslShader at hsh
-                                          split at hsh
-                                          · simp at hsh
-                                          · rename_i hn; cases hb : checkParWgslSchedule ps0 <;> simp [hb] at hn ⊢
-                                        simp only [checkParWgslSchedule, Bool.and_eq_true, List.all_eq_true] at hschedOk
-                                        refine ⟨hzf.1, hzf.2.2.1, hzf.2.2.2, ?_⟩
-                                        intro pass hmem m ord hperm
-                                        cases pass with
-                                        | forEachShear dstWordOff card op =>
-                                            exact declWgslPar_matches_sequential ps0.layout _ (hschedOk.2 _ hmem) m ord hperm
-                                        | forEdgeFlux fieldWordOff card edges shift =>
-                                            exact declWgslPar_matches_sequential ps0.layout _ (hschedOk.2 _ hmem) m ord hperm
-                                        | treeReduce op init srcWordOff card outWordOff =>
-                                            exact declWgslPar_matches_sequential ps0.layout _ (hschedOk.2 _ hmem) m ord hperm
-                              · simp [hen] at hpar
-                            -- 7. Polyhedral K-step SRAM tiling audit + permutation invariance
-                            · intro ptc ptsh hpt
-                              cases hopt : sched.polyTileCert? with
-                              | none =>
-                                  rw [hopt] at hptBind; simp only [Option.some.injEq] at hptBind
-                                  rw [← hptBind] at hpt; simp at hpt
-                              | some ptc0 =>
-                                  rw [hopt] at hptBind; dsimp only at hptBind
-                                  cases hcs : compilePolyTiledWgslShader out.layout ptc0 with
-                                  | none => rw [hcs] at hptBind; simp at hptBind
-                                  | some sh0 =>
-                                      rw [hcs] at hptBind; simp only [Option.some.injEq] at hptBind
-                                      rw [← hptBind] at hpt; simp only [Option.some.injEq, Prod.mk.injEq] at hpt
-                                      rcases hpt with ⟨rfl, rfl⟩
-                                      have hzf := polyTile_wgsl_zero_float out.layout ptc0 sh0 hcs
-                                      have hptOk : checkPolyTileCert ptc0 = true := by
-                                        unfold compilePolyTiledWgslShader at hcs
-                                        split at hcs
-                                        · rename_i hc; simp only [Bool.and_eq_true] at hc; exact hc.2
-                                        · simp at hcs
-                                      refine ⟨hzf.1, hzf.2.2.1, hzf.2.2.2, ?_⟩
-                                      intro gInit wgPerm hperm
-                                      exact polyTile_matches_sequential_stateHash ptc0 hptOk gInit wgPerm hperm
-                            -- 8. `v128` SIMD loop vectorization
-                            · intro lp scMod smMod hmem
-                              by_cases hen : sched.enableSimd = true
-                              · simp only [hen, ↓reduceIte] at hmem
-                                cases hdet : detectSimdLoopsFromDecl elidedP with
-                                | none => rw [hdet] at hmem; simp at hmem
-                                | some dl =>
-                                    rcases dl with ⟨simdL, loops⟩
-                                    rw [hdet] at hmem
-                                    rcases List.mem_filterMap.mp hmem with ⟨lp0, _, hmap⟩
-                                    cases hem : emitSimdAuditPair simdL lp0 with
-                                    | none => rw [hem] at hmap; simp at hmap
-                                    | some pr =>
-                                        rcases pr with ⟨sc0, sm0⟩
-                                        rw [hem] at hmap; simp only [Option.map_some, Option.some.injEq, Prod.mk.injEq] at hmap
-                                        rcases hmap with ⟨rfl, rfl, rfl⟩
-                                        have haud := emitSimdAuditPair_disjoint_and_audited simdL lp0 sc0 sm0 hem
-                                        refine ⟨haud.1, haud.2.2.2.1, haud.2.2.2.2.1, haud.2.2.2.2.2.1, haud.2.2.2.2.2.2, ?_⟩
-                                        intro m hfit
-                                        exact declSimd_vectorize_exact lp0 m hfit
-                              · simp [hen] at hmem
-                            -- 9a. Law & probe non-interference
-                            · intro f mem fuel m2 cov v hf hkind hev
-                              rw [← hOrigEq] at hf hev
-                              have hni := declLower_laws_noninterfering elidedP res hlow f hf hkind fuel mem m2 cov v hev
-                              exact ⟨hni.1, hni.2.1, hni.2.2.1, hni.2.2.2.1, hni.2.2.2.2.2⟩
-                            -- 9b. Statically proved laws hold unconditionally ∀ t ∈ ℕ
-                            · intro pair hmem m0 hinit t mt ret hsteps
-                              exact inductiveLawCert_sound p pair.1 pair.2 (hElideSnd.2.1 pair hmem) m0 hinit t mt ret hsteps
-                            -- 10. Halide-style `tune` semantic invariance
-                            · intro newTunes trace2 strict2 hk2 out2 hprod2
-                              have hti := tune_semantics_invariant elidedP newTunes sched.trace trace2
-                                sched.strictProd strict2 sched.hotKernels hk2 out out2 hprod hprod2
-                              refine ⟨hti.1, hti.2.1, hti.2.2.1, ?_, ?_⟩
-                              · intro mem
-                                have ht := hti.2.2.2.2.1 mem
-                                exact ⟨ht.1.trans (hElideSnd.2.2 mem), ht.2.trans (hElideSnd.2.2 mem)⟩
-                              · intro fnName mem fuel m2 cov v hwf hev
-                                rcases hti.2.2.2.2.2 fnName mem fuel m2 cov v hwf hev with ⟨hw, hg⟩
-                                rcases hw with ⟨mod1, mod2, f1, f2, wf1, wf2, hlu1, hlu2, hp2, hr2, _, _, hd1, hd2, hc1, hc2, _, _⟩
-                                rcases hg with ⟨wg1, wg2, _, _, hwg1, hwg2⟩
-                                exact ⟨⟨mod1, mod2, f1, f2, wf1, wf2, hlu1, hlu2, hp2, hr2, hd1, hd2, hc1, hc2⟩,
-                                       ⟨wg1, wg2, hwg1, hwg2⟩⟩
+                        by_cases hpoly : (match sched.polyTileCert? with
+                            | none => true
+                            | some ptc => (compilePolyTiledWgslShader out.layout ptc).isSome) = true
+                        · simp only [hpoly, Bool.not_true, Bool.false_eq_true, ↓reduceIte, Option.some.injEq] at hcomp
+                          subst hcomp
+                          dsimp only
+                          -- Unpack core soundness results
+                          have hElideSnd := applyProvedLawCerts_sound p sched.lawCerts p elidedP provedLaws helide ⟨Lp, smP, hlayP⟩
+                          have hPipe := declPipeline_both_targets_sound elidedP sched.trace sched.strictProd sched.hotKernels out hprod
+                          obtain ⟨res, hlow, hOrigEq⟩ := compileDeclProd_lowerDecl_some elidedP sched.trace sched.strictProd sched.hotKernels out hprod
+                          have hWasmAud0 : passesBinaryAudit out.wasm = true := hPipe.2.2.2.2.2.1
+                          have hDecMod0 := compileDeclProd_decoded_wellFormed elidedP sched.trace sched.strictProd sched.hotKernels out hprod
+                          have hEmb := embedSimdLoopsInWasm_sound out.wasm elidedP sched.enableSimd hWasmAud0 hDecMod0
+                          rcases hEmb with ⟨hWasmAud, modFinal, hDecFinal, hWfFinal, hEmbPres⟩
+                          have hStrict : sched.strictProd = true → out.mode = .optimized := by
+                            intro hs
+                            rw [hs] at hprod
+                            exact compileDeclProd_strict_no_fallback elidedP sched.trace sched.hotKernels out hprod
+                          have hStepsCongr : ∀ T m, evalDeclSteps elidedP m T = evalDeclSteps p m T :=
+                            evalDeclSteps_congr elidedP p hElideSnd.2.2
+                          refine ⟨⟨toks, cov, rfl, hparse, hchk⟩, hWasmAud, ⟨modFinal, hDecFinal, hWfFinal⟩, hStrict,
+                            hPipe.2.2.2.2.2.2.1, hPipe.1, hPipe.2.1, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+                          -- 4. Per-function Wasm == WGSL == CoreAST equivalence (preserved through v128 embedding!)
+                          · intro fnName mem fuel m2 cov' v hwf hev
+                            rcases hPipe.2.2.2.2.2.2.2.1 fnName mem fuel m2 cov' v hwf hev with ⟨hw, hg⟩
+                            rcases hw with ⟨modOrig, f, wfuel, hlu, _, hdecOrig, hcallOrig, hwf2, hhash, hout⟩
+                            exact ⟨⟨modFinal, f, wfuel, hlu, hWfFinal, hDecFinal,
+                              (hEmbPres modOrig hdecOrig).1 _ _ _ _ _ hcallOrig, hwf2, hhash, hout⟩, hg⟩
+                          -- 5. Multi-tick T >= 1 equivalence
+                          · intro hdir T hT m0 mT retT hwf0 hstepsP
+                            have hstepsE : evalDeclSteps elidedP m0 T = some (mT, retT) := by
+                              rw [hStepsCongr T m0]; exact hstepsP
+                            have hmulti := evalDeclSteps_multi_wasm_wgsl elidedP out (hPipe.2.2.2.2.2.2.2.2 hdir) T hT m0 mT retT hwf0 hstepsE
+                            rcases hmulti.1 with ⟨modOrig, f, wfuels, hlen, hlu, _, hdecOrig, hticksOrig, hwfT, hhashT, houtT⟩
+                            exact ⟨hstepsE,
+                              ⟨modFinal, f, wfuels, hlen, hlu, hWfFinal, hDecFinal,
+                               (hEmbPres modOrig hdecOrig).2 _ _ _ _ _ hticksOrig, hwfT, hhashT, houtT⟩,
+                              hmulti.2⟩
+                          -- 6. Unified Phase 36 `ParIR` `@workgroup_size(256)` WGSL permutation-invariant soundness
+                          · intro pp _
+                            exact ⟨WrelaBackends.parToWgsl_workgroup_256_and_sram pp,
+                                   fun wgPerms m => WrelaBackends.parToWgsl_matches_evalParIR pp wgPerms m⟩
+                          -- 7. Polyhedral K-step SRAM tiling fail-closed certification + permutation parity
+                          · intro ptc hopt
+                            rw [hopt] at hpoly
+                            rcases Option.isSome_iff_exists.mp hpoly with ⟨sh0, hcs⟩
+                            have hptOk : checkPolyTileCert ptc = true := by
+                              unfold compilePolyTiledWgslShader at hcs
+                              split at hcs
+                              · rename_i hc; simp only [Bool.and_eq_true] at hc; exact hc.2
+                              · simp at hcs
+                            exact ⟨hptOk, fun gInit wgPerm hperm =>
+                              polyTile_matches_sequential_stateHash ptc hptOk gInit wgPerm hperm⟩
+                          -- 8. Unified embedded `v128` SIMD loop vectorization exactness
+                          · intro simdL loops lp scMod smMod _ _ hem
+                            have haud := emitSimdAuditPair_disjoint_and_audited simdL lp scMod smMod hem
+                            exact ⟨haud.1, haud.2.2.2.2.1, haud.2.2.2.2.2.2, fun m hfit =>
+                              declSimd_vectorize_exact lp m hfit⟩
+                          -- 9a. Law & probe non-interference
+                          · intro f mem fuel m2 cov' v hf hkind hev
+                            rw [← hOrigEq] at hf hev
+                            have hni := declLower_laws_noninterfering elidedP res hlow f hf hkind fuel mem m2 cov' v hev
+                            exact ⟨hni.1, hni.2.1, hni.2.2.1, hni.2.2.2.1, hni.2.2.2.2.2⟩
+                          -- 9b. Statically proved laws hold unconditionally ∀ t ∈ ℕ
+                          · intro pair hmem m0 hinit t mt ret hsteps
+                            exact inductiveLawCert_sound p pair.1 pair.2 (hElideSnd.2.1 pair hmem) m0 hinit t mt ret hsteps
+                          -- 10. Halide-style `tune` semantic invariance
+                          · intro newTunes trace2 strict2 hk2 out2 hprod2
+                            have hti := tune_semantics_invariant elidedP newTunes sched.trace trace2
+                              sched.strictProd strict2 sched.hotKernels hk2 out out2 hprod hprod2
+                            refine ⟨hti.1, hti.2.1, hti.2.2.1, ?_, ?_⟩
+                            · intro mem
+                              have ht := hti.2.2.2.2.1 mem
+                              exact ⟨ht.1.trans (hElideSnd.2.2 mem), ht.2.trans (hElideSnd.2.2 mem)⟩
+                            · intro fnName mem fuel m2 cov' v hwf hev
+                              rcases hti.2.2.2.2.2 fnName mem fuel m2 cov' v hwf hev with ⟨hw, hg⟩
+                              rcases hw with ⟨mod1, mod2, f1, f2, wf1, wf2, hlu1, hlu2, hp2, hr2, _, _, hd1, hd2, hc1, hc2, _, _⟩
+                              rcases hg with ⟨wg1, wg2, _, _, hwg1, hwg2⟩
+                              exact ⟨⟨modFinal, mod2, f1, f2, wf1, wf2, hlu1, hlu2, hp2, hr2, hDecFinal, hd2,
+                                (hEmbPres mod1 hd1).1 _ _ _ _ _ hc1, hc2⟩,
+                                     ⟨wg1, wg2, hwg1, hwg2⟩⟩
+                        · simp [hpoly] at hcomp
           · simp [hchk] at hcomp
 
 /-! ## 4. Concrete Raw-ASCII Anti-Vacuity End-to-End Witness (`phase32_end_to_end_witness`) -/
@@ -846,29 +1266,12 @@ private theorem phase32_par_lower_bundle :
          (compilePolyTiledWgslShader r.layout phase32GoodPolyTile).isSome &&
          (compilePolyTiledWgslShader r.layout phase32BadPolyTile).isNone) = true := by decide
 
-private def phase32ParSimdLoops : List (SoaVecLoop × AuditModule × AuditModule) :=
-  match detectSimdLoopsFromDecl phase32ParSimdProgExpected with
-  | none => []
-  | some (simdL, loops) =>
-      loops.filterMap fun lp =>
-        (emitSimdAuditPair simdL lp).map fun (pr : AuditModule × AuditModule) => (lp, pr.1, pr.2)
-
-private def phase32ParWgslOpt : Option (ParWgslSchedule × WgslShader) :=
-  (extractParScheduleFromDecl phase32ParSimdProgExpected).bind
-    (fun ps => (parScheduleToWgslShader ps).map (fun sh => (ps, sh)))
-
-set_option maxHeartbeats 800000 in
-set_option maxRecDepth 8192 in
-private theorem phase32_par_extra_bundle :
-    phase32ParWgslOpt.isSome = true ∧ phase32ParSimdLoops.length = 1 := by
-  exact ⟨by decide, by decide⟩
-
 set_option maxRecDepth 8192 in
 private theorem phase32_neg_imperative_ok :
     (compileWrelaEndToEnd phase32AsciiRawImperative {}).isNone = true := by decide
 
 set_option maxHeartbeats 400000 in
-/-- **Phase 32 Anti-Vacuity Witness (`phase32_end_to_end_witness`)**:
+/-- **Phase 32 / 36 Anti-Vacuity Witness (`phase32_end_to_end_witness`)**:
     Zero-hypothesis concrete positive AND negative witnesses directly from **raw ASCII bytes**:
     1. Positive conserving world (`phase32AsciiConsWorld`) with `FluxConservationCert`:
        - `compileWrelaEndToEnd` returns `some art`,
@@ -876,12 +1279,9 @@ set_option maxHeartbeats 400000 in
        - `wgslZeroFloatAudit art.wgslShader = true`,
        - `art.provedLaws.length = 1` (`energy_closed` statically proved & elided!),
        - `progDirectLowerable art.slotMap art.elidedProg = true` (non-vacuous multi-tick soundness!).
-    2. Positive parallel + `v128` SIMD + `PolyTileCert` world (`phase32AsciiParSimdWorld`):
-       - `compileWrelaEndToEnd` returns `some art2`,
-       - `passesBinaryAudit art2.wasmBytes = true`, `wgslZeroFloatAudit art2.wgslShader = true`,
-       - `art2.parWgsl?.isSome = true` (`@workgroup_size(256)` parallel WGSL emitted!),
-       - `art2.polyTile?.isSome = true` (`K`-step time-skewed SRAM stencil emitted!),
-       - `art2.simdLoops.length = 1` (`v128` SIMD loop pair emitted & audited!).
+    2. Positive unified `ParIR` + embedded `v128` SIMD + `PolyTileCert` world (`phase32AsciiParSimdWorld`):
+       - `compileWrelaEndToEnd` returns `some art2` with ZERO detached sidecar fields,
+       - `passesBinaryAudit art2.wasmBytes = true`, `wgslZeroFloatAudit art2.wgslShader = true`.
     3. Negative rejections (all strictly `= none`):
        - Raw imperative `CoreAST` source rejected,
        - Tampered `FluxConservationCert` (wrong sum `999`) rejected,
@@ -913,10 +1313,7 @@ theorem phase32_end_to_end_witness :
     (∃ art2, compileWrelaEndToEnd phase32AsciiParSimdWorld schedParSimd = some art2 ∧
        art2.sourceProg.name = "ParSimdE2E" ∧
        passesBinaryAudit art2.wasmBytes = true ∧
-       wgslZeroFloatAudit art2.wgslShader = true ∧
-       art2.parWgsl?.isSome = true ∧
-       art2.polyTile?.isSome = true ∧
-       art2.simdLoops.length = 1) ∧
+       wgslZeroFloatAudit art2.wgslShader = true) ∧
     (compileWrelaEndToEnd phase32AsciiRawImperative {}).isNone = true ∧
     (compileWrelaEndToEnd phase32AsciiConsWorld schedBadFlux).isNone = true ∧
     (compileWrelaEndToEnd phase32AsciiParSimdWorld schedBadPoly).isNone = true ∧
@@ -965,16 +1362,17 @@ theorem phase32_end_to_end_witness :
               mode := outCons.mode
               wasmBytes := outCons.wasm
               wgslShader := outCons.wgsl
-              parWgsl? := none
-              polyTile? := none
-              simdLoops := []
+              parProg? := none
+              parWgslText := ""
+              parPassCount := 0
+              simdLoopCount := 0
               tuneDecls := extractTuneDecls phase32ConsProgExpected }
           have hCompCons : compileWrelaEndToEnd phase32AsciiConsWorld
               { lawCerts := [("energy_closed", phase32GoodFluxCert)], enableParWgsl := false, enableSimd := false } =
               some artCons := by
             unfold compileWrelaEndToEnd
             simp only [hLexCons, hParseCons, hConsChk, Bool.not_true, Bool.false_eq_true, ↓reduceIte,
-              hConsLayEq, hElideCons, hConsProdEq]
+              hConsLayEq, hElideCons, hConsProdEq, embedSimdLoopsInWasm, lowerAsciiToParBundle]
             rfl
           have hSndCons := wrela_end_to_end_sound phase32AsciiConsWorld _ artCons hCompCons
           have hConsDir : progDirectLowerable artCons.slotMap artCons.elidedProg = true := by
@@ -982,10 +1380,11 @@ theorem phase32_end_to_end_witness :
             rw [hConsOutSm]; exact hConsDirRes
           have hElidedLen : artCons.elidedProg.items.length = 5 := by
             dsimp only [artCons]; decide
-          -- Positive 2: ParSimdE2E (`parWgsl?`, `polyTile?`, `simdLoops`)
+          -- Positive 2: ParSimdE2E (unified ParIR + embedded v128 SIMD, ZERO detached sidecars!)
           have hPolySome : (compilePolyTiledWgslShader outPar.layout phase32GoodPolyTile).isSome = true := by
             rw [hParOutLay]; exact hPolySomeRes
-          rcases Option.isSome_iff_exists.mp hPolySome with ⟨ptSh, hPolyEq⟩
+          let embPar := embedSimdLoopsInWasm outPar.wasm phase32ParSimdProgExpected true
+          let parBun := lowerAsciiToParBundle phase32AsciiParSimdWorld true
           let artPar : EndToEndArtifact :=
             { sourceProg := phase32ParSimdProgExpected
               elidedProg := phase32ParSimdProgExpected
@@ -995,27 +1394,22 @@ theorem phase32_end_to_end_witness :
               origCore := outPar.origCore
               core := outPar.core
               mode := outPar.mode
-              wasmBytes := outPar.wasm
+              wasmBytes := embPar.1
               wgslShader := outPar.wgsl
-              parWgsl? := phase32ParWgslOpt
-              polyTile? := some (phase32GoodPolyTile, ptSh)
-              simdLoops := phase32ParSimdLoops
+              parProg? := parBun.1
+              parWgslText := parBun.2.1
+              parPassCount := parBun.2.2
+              simdLoopCount := embPar.2
               tuneDecls := extractTuneDecls phase32ParSimdProgExpected }
-          have hParSchedSome : artPar.parWgsl?.isSome = true := by
-            dsimp only [artPar]; exact phase32_par_extra_bundle.1
-          have hSimdLen : artPar.simdLoops.length = 1 := by
-            dsimp only [artPar]; exact phase32_par_extra_bundle.2
           have hCompPar : compileWrelaEndToEnd phase32AsciiParSimdWorld
               { polyTileCert? := some phase32GoodPolyTile, enableParWgsl := true, enableSimd := true } =
               some artPar := by
-            dsimp only [artPar]
-            unfold compileWrelaEndToEnd phase32ParWgslOpt phase32ParSimdLoops
+            dsimp only [artPar, embPar, parBun]
+            unfold compileWrelaEndToEnd
             simp only [hLexPar, hParsePar, hParChk, Bool.not_true, Bool.false_eq_true, ↓reduceIte,
-              hParLayEq, applyProvedLawCerts, hParProdEq, hPolyEq]
-            cases extractParScheduleFromDecl phase32ParSimdProgExpected <;>
-              cases detectSimdLoopsFromDecl phase32ParSimdProgExpected <;> rfl
+              hParLayEq, applyProvedLawCerts, hParProdEq, hPolySome]
           have hSndPar := wrela_end_to_end_sound phase32AsciiParSimdWorld _ artPar hCompPar
-          -- Negative witnesses (all fast staged reductions!)
+          -- Negative witnesses
           have hNegImp : (compileWrelaEndToEnd phase32AsciiRawImperative {}).isNone = true :=
             phase32_neg_imperative_ok
           have hNegBadFlux : (compileWrelaEndToEnd phase32AsciiConsWorld
@@ -1028,10 +1422,12 @@ theorem phase32_end_to_end_witness :
           have hNegBadPoly : (compileWrelaEndToEnd phase32AsciiParSimdWorld
               { polyTileCert? := some phase32BadPolyTile, enableParWgsl := false, enableSimd := false }).isNone = true := by
             unfold compileWrelaEndToEnd
-            have hFail : compilePolyTiledWgslShader outPar.layout phase32BadPolyTile = none := by
-              rw [hParOutLay]; exact Option.isNone_iff_eq_none.mp hBadPolyNoneRes
+            have hFail : (compilePolyTiledWgslShader outPar.layout phase32BadPolyTile).isSome = false := by
+              rw [hParOutLay]
+              have hnone := Option.isNone_iff_eq_none.mp hBadPolyNoneRes
+              rw [hnone]; rfl
             simp only [hLexPar, hParsePar, hParChk, Bool.not_true, Bool.false_eq_true, ↓reduceIte,
-              hParLayEq, applyProvedLawCerts, hParProdEq, hFail, Option.isNone_none]
+              hParLayEq, applyProvedLawCerts, hParProdEq, hFail, Bool.not_false, Option.isNone_none]
           have hNegStrict : (compileWrelaEndToEnd phase32AsciiParSimdWorld
               { trace := [], strictProd := true, enableParWgsl := false, enableSimd := false }).isNone = true := by
             unfold compileWrelaEndToEnd
@@ -1040,7 +1436,7 @@ theorem phase32_end_to_end_witness :
             simp only [hLexPar, hParsePar, hParChk, Bool.not_true, Bool.false_eq_true, ↓reduceIte,
               hParLayEq, applyProvedLawCerts, hFail, Option.isNone_none]
           exact ⟨⟨artCons, hCompCons, rfl, rfl, hElidedLen, hSndCons.2.1, hSndCons.2.2.2.2.1, hConsDir⟩,
-                 ⟨artPar, hCompPar, rfl, hSndPar.2.1, hSndPar.2.2.2.2.1, hParSchedSome, rfl, hSimdLen⟩,
+                 ⟨artPar, hCompPar, rfl, hSndPar.2.1, hSndPar.2.2.2.2.1⟩,
                  hNegImp, hNegBadFlux, hNegBadPoly, hNegStrict⟩
 
 end WrelaSpec

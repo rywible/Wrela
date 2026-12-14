@@ -11,6 +11,9 @@
 -/
 import WrelaSpec
 import WrelaLang
+import WrelaIR
+import WrelaBackends
+import WrelaVerify
 
 -- Phase 2: AntiVacuity
 #print axioms WrelaSpec.compile_end_to_end
@@ -559,3 +562,49 @@ import WrelaLang
 #print axioms WrelaLang.witness_channel_push_pop_wrap
 #print axioms WrelaLang.cartridgeManifest_codec_roundtrip
 #print axioms WrelaLang.cartridgeManifest_codec_preserves_abiHash
+
+-- Phase 36: Frozen 14-Node `ParIR`, `ParLower`, `ParPolyTile`, `ParObserve`/`ScanoutCert`,
+--           `ParToScalar`, `ParSchedules`, `ParToWgsl`, `ParLawVerify`, & `ParAD`
+#print axioms WrelaIR.fwht8_involutive_scaled
+#print axioms WrelaIR.fwht8_self_adjoint
+#print axioms WrelaIR.octMul8_unit_left_id
+#print axioms WrelaIR.selectTopK_length_le
+#print axioms WrelaIR.witness_parIR_linear_and_topk
+#print axioms WrelaIR.evalTypedExpr_pure_mem
+#print axioms WrelaIR.lowerToParIR_sound
+#print axioms WrelaIR.lowerToParIR_steps_sound
+#print axioms WrelaIR.parPolyTile_sram_budget
+#print axioms WrelaIR.parPolyTile_sound
+#print axioms WrelaIR.parPolyTile_rejects_mismatched_stencil
+#print axioms WrelaIR.observePipe_readOnly_stateHash
+#print axioms WrelaIR.writeSpan_nonState_preserves_stateHash
+#print axioms WrelaIR.observePipe_sram_budget
+#print axioms WrelaIR.defectMSelectByte_bound
+#print axioms WrelaIR.observePipe_defectM_exact_matches_evalExactFrame
+#print axioms WrelaIR.observePipe_occlusion_blanket_invariant
+#print axioms WrelaIR.observePipe_stone_wall_blind_control
+#print axioms WrelaIR.witness_scanoutCert_checks
+#print axioms WrelaIR.parToScalar_simd_exact
+#print axioms WrelaIR.parToScalar_iter_reduction
+#print axioms WrelaIR.parToScalar_emits_v128_prefix
+#print axioms WrelaIR.witness_parToScalar_non_multiple_card
+#print axioms WrelaIR.parGodelSwitch_sound
+#print axioms WrelaIR.parLightCone_disjoint_regions
+#print axioms WrelaIR.parLightCone_matches_lockstep
+#print axioms WrelaIR.applyTuneSchedule_sem_invariant
+#print axioms WrelaIR.witness_parLightCone_separation
+#print axioms WrelaBackends.parToWgsl_matches_evalParIR
+#print axioms WrelaBackends.parToWgsl_matches_evalDeclStep
+#print axioms WrelaBackends.parToWgsl_workgroup_256_and_sram
+#print axioms WrelaBackends.witness_parToWgsl_zero_float_and_passes
+#print axioms WrelaVerify.parEdgeFlux_conserves_sum_int
+#print axioms WrelaVerify.parEdgeFlux_list_conserves_sum_int
+#print axioms WrelaVerify.parFarkas_linear_comb_nonneg
+#print axioms WrelaVerify.parSosLyapunov_nonneg
+#print axioms WrelaVerify.parLawCert_sound
+#print axioms WrelaVerify.witness_parLawVerify_accept_and_reject
+#print axioms WrelaVerify.parAD_reconstructs_state
+#print axioms WrelaVerify.parAD_exact_jacobian
+#print axioms WrelaVerify.parAD_blanket_safe
+#print axioms WrelaVerify.parAD_memory_constant
+#print axioms WrelaVerify.witness_parAD_blanket_and_65k_constant_mem

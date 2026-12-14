@@ -47,8 +47,9 @@ pub use cost::{
     AnalyticalMetrics, CostProfile, TargetArchModel,
 };
 pub use decl_dispatch::{
-    dispatch_from_lower_tags, CortexDispatchReport, DeclDispatchReport, DynamicsDispatchReport,
-    ShapeDispatchReport,
+    dispatch_from_lower_tags, dispatch_from_par_ir, CortexDispatchReport, DeclDispatchReport,
+    DynamicsDispatchReport, ParIRDispatchReport, ParIRProgDesc, ParIRStmtDesc,
+    ParPolyTileProposal, ScanoutCertProposal, ShapeDispatchReport,
 };
 pub use egraph::{
     extract_top_k_candidates, extract_top_k_candidates_for_target, CandidateKernel,
