@@ -1820,7 +1820,7 @@ def compileWgslCmd (args : List String) : IO UInt32 := do
                 match flagVal args "--trace-file" with
                 | some tfp => do
                     match ← readFileBytes tfp with
-                    | some bs => pure (some (String.fromUTF8! bs))
+                    | some bs => pure (some (String.ofList ((byteList bs).map (fun b => Char.ofNat b.toNat))))
                     | none => do
                         IO.println "{\"ok\":false,\"stage\":\"trace-io\"}"
                         IO.Process.exit 1

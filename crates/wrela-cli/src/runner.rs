@@ -15,9 +15,18 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
 use wrela_host::{
-    fnv1a_64, HostConfig, HostError, MemoryLayout, StateSnapshot, WrelaHost, WrelaModule,
-    INPUT_SIZE,
+    fnv1a_64, HostConfig, HostError, MemoryLayout, WrelaHost, WrelaModule, INPUT_SIZE,
+    WASM_PAGE_BYTES,
 };
+
+fn host_for_layout(layout: MemoryLayout, max_instances: u32) -> Result<WrelaHost, HostError> {
+    let min_mem = (layout.wasm_pages() * WASM_PAGE_BYTES).max(WASM_PAGE_BYTES);
+    WrelaHost::new(HostConfig {
+        max_instances: max_instances.max(4),
+        max_memory_bytes: min_mem,
+        ..HostConfig::default()
+    })
+}
 use wrela_tune::{DeclLayoutJson, LowerTagsJson, OracleClient, OracleError, TuneDeclJson};
 
 #[derive(Debug)]
@@ -558,7 +567,7 @@ pub fn run_gpu_bench(
     let built_wgsl = compile_wgsl_via_oracle(oracle, source_path, entry_fn, &wasm_opts)?;
 
     let layout = built_wasm.host_layout();
-    let host = WrelaHost::new_default()?;
+    let host = host_for_layout(layout, 4)?;
     let module = host.compile(&built_wasm.wasm_bytes)?;
     let has_init_world = module
         .exported_functions()
@@ -768,10 +777,7 @@ pub fn run_test_spray_with_layout(
     opts: &TestSprayOptions,
 ) -> Result<TestSprayReport, CliError> {
     let threads = opts.threads.max(1);
-    let host = WrelaHost::new(HostConfig {
-        max_instances: (threads as u32).saturating_add(4),
-        ..HostConfig::default()
-    })?;
+    let host = host_for_layout(layout, (threads as u32).saturating_add(4))?;
     let module = host.compile(wasm_bytes)?;
     let discovered = discover_exports(&module);
     let active_tests: Vec<String> = match &opts.filter_fn {
@@ -910,14 +916,13 @@ pub fn run_test_spray_with_layout(
                                     // Verify EVERY `@eval` / `law_*` probe leaves `state` & `state_hash()` 100% untouched.
                                     for ev_fn in eval_fns {
                                         let h_before = inst.state_hash();
-                                        let snap_before = inst.snapshot_state();
+                                        let snap_before = inst.state().to_vec();
                                         match inst.call_zero_args(ev_fn, fuel_limit) {
                                             Ok(ev_res) => {
                                                 acc.eval_probes += 1;
                                                 acc.fuel = acc.fuel.saturating_add(ev_res.fuel_used);
                                                 let h_after = inst.state_hash();
-                                                let snap_after = inst.snapshot_state();
-                                                if h_before != h_after || snap_before != snap_after {
+                                                if h_before != h_after || inst.state() != snap_before.as_slice() {
                                                     acc.eval_mutations += 1;
                                                     if acc.failures.len() < 16 {
                                                         acc.failures.push(TestFailure {
@@ -1109,7 +1114,7 @@ pub fn run_test_replay_with_layout(
             "--rewind-to ({rewind_to}) must be <= --dump-tick ({dump_tick})"
         )));
     }
-    let host = WrelaHost::new_default()?;
+    let host = host_for_layout(layout, 4)?;
     let module = host.compile(wasm_bytes)?;
     let discovered = discover_exports(&module);
     let has_init_world = module
@@ -1143,8 +1148,10 @@ pub fn run_test_replay_with_layout(
             let _ = inst.call_zero_args("init_world", fuel_limit)?;
         }
 
-        let mut snapshots: Vec<StateSnapshot> = Vec::with_capacity((dump_tick + 2) as usize);
-        snapshots.push(inst.snapshot_state()); // state before tick 0
+        // Full `layout.state_bytes` snapshots so replay/rewind works on arbitrary-sized
+        // worlds (both `< 1024 B` and multi-page `> 64 KiB`) and hashes match `inst.state_hash()`.
+        let mut snapshots: Vec<Vec<u8>> = Vec::with_capacity((dump_tick + 2) as usize);
+        snapshots.push(inst.state().to_vec()); // state before tick 0
 
         let mut inp = [0u8; INPUT_SIZE];
         let mut dump_fuel = 0u64;
@@ -1188,10 +1195,10 @@ pub fn run_test_replay_with_layout(
             }
             for ev_fn in &discovered.eval_fns {
                 let h0 = inst.state_hash();
-                let s0 = inst.snapshot_state();
+                let s0 = inst.state().to_vec();
                 let ev_res = inst.call_zero_args(ev_fn, fuel_limit)?;
                 eval_checked += 1;
-                if inst.state_hash() != h0 || inst.snapshot_state() != s0 {
+                if inst.state_hash() != h0 || inst.state() != s0.as_slice() {
                     eval_mutations += 1;
                     all_ok = false;
                 } else if ev_fn.starts_with("law_") {
@@ -1204,7 +1211,7 @@ pub fn run_test_replay_with_layout(
                     }
                 }
             }
-            snapshots.push(inst.snapshot_state()); // state after `tick`
+            snapshots.push(inst.state().to_vec()); // state after `tick`
             if tick == dump_tick {
                 dump_fuel = res.fuel_used;
                 dump_report = rep;
@@ -1215,8 +1222,10 @@ pub fn run_test_replay_with_layout(
             }
         }
 
-        let post_dump_snap = *snapshots.last().unwrap();
-        let target_snap = snapshots[rewind_to as usize];
+        let post_dump_snap = snapshots.last().unwrap().clone();
+        let target_snap = snapshots[rewind_to as usize].clone();
+        let post_dump_hash = fnv1a_64(&post_dump_snap);
+        let target_hash = fnv1a_64(&target_snap);
 
         // 1. `@reversible` inverse rewind verification (if `<test_fn>_inv` exists)
         let inv_fn = discovered
@@ -1225,8 +1234,6 @@ pub fn run_test_replay_with_layout(
             .find(|(fwd, _)| fwd == test_fn)
             .map(|(_, inv)| inv.clone());
         let (rev_verified, rev_hash) = if let Some(ref inv) = inv_fn {
-            // Rewind from post-`dump_tick` back to pre-`rewind_to` by invoking `inv`
-            // on ticks `dump_tick, dump_tick - 1, ..., rewind_to` in reverse order.
             for tick in (rewind_to..=dump_tick).rev() {
                 fill_seed_input(&mut inp, seed, tick);
                 let in_slice = inst.input_mut();
@@ -1237,18 +1244,19 @@ pub fn run_test_replay_with_layout(
                 inst.scratch_mut().fill(0);
                 let _ = inst.call_zero_args(inv, fuel_limit)?;
             }
-            let rewound = inst.snapshot_state();
-            let ok = rewound == target_snap && rewound.state_hash() == target_snap.state_hash();
+            let rewound = inst.state().to_vec();
+            let rewound_hash = fnv1a_64(&rewound);
+            let ok = rewound == target_snap && rewound_hash == target_hash;
             if !ok {
                 all_ok = false;
             }
-            (Some(ok), Some(format!("0x{:016x}", rewound.state_hash())))
+            (Some(ok), Some(format!("0x{rewound_hash:016x}")))
         } else {
             (None, None)
         };
 
-        // 2. Wasmtime `StateSnapshot` restore + deterministic forward re-execution check
-        inst.restore_state(&target_snap);
+        // 2. Full-state restore + deterministic forward re-execution check
+        inst.state_mut().copy_from_slice(&target_snap);
         for tick in rewind_to..=dump_tick {
             fill_seed_input(&mut inp, seed, tick);
             let in_slice = inst.input_mut();
@@ -1259,7 +1267,7 @@ pub fn run_test_replay_with_layout(
             inst.scratch_mut().fill(0);
             let _ = inst.call_zero_args(test_fn, fuel_limit)?;
         }
-        let replayed_snap = inst.snapshot_state();
+        let replayed_snap = inst.state().to_vec();
         let snap_ok = replayed_snap == post_dump_snap;
         if !snap_ok {
             all_ok = false;
@@ -1270,7 +1278,7 @@ pub fn run_test_replay_with_layout(
             seed,
             dump_tick,
             rewind_to,
-            state_hash_at_dump: format!("0x{:016x}", post_dump_snap.state_hash()),
+            state_hash_at_dump: format!("0x{post_dump_hash:016x}"),
             fuel_at_dump: dump_fuel,
             report_at_dump: dump_report,
             state_head_hex: dump_state_head,
@@ -1281,7 +1289,7 @@ pub fn run_test_replay_with_layout(
             reversible_inv_fn: inv_fn,
             reversible_rewind_verified: rev_verified,
             reversible_rewound_hash: rev_hash,
-            snapshot_hash_at_rewind: format!("0x{:016x}", target_snap.state_hash()),
+            snapshot_hash_at_rewind: format!("0x{target_hash:016x}"),
         });
     }
 
@@ -1345,8 +1353,12 @@ pub fn run_bench_with_layout(
     clone_iters: u32,
     fuel_limit: u64,
 ) -> Result<BenchReport, CliError> {
-    let host = WrelaHost::new_default()?;
+    let host = host_for_layout(layout, 4)?;
     let module = host.compile(wasm_bytes)?;
+    let has_init_world = module
+        .exported_functions()
+        .iter()
+        .any(|f| f == "init_world");
     let zero_arg_exports = module.exported_zero_arg_functions();
     let fn_name = match explicit_fn {
         Some(f) => f.to_string(),
@@ -1371,6 +1383,9 @@ pub fn run_bench_with_layout(
     let n_copy = layout.input_bytes.min(inp.len());
     in_buf[..n_copy].copy_from_slice(&inp[..n_copy]);
     inst.load_buffers(&st_zero, &in_buf)?;
+    if has_init_world && fn_name == "step_world" {
+        let _ = inst.call_zero_args("init_world", fuel_limit)?;
+    }
 
     // Measure exact 1-call deterministic fuel
     let first = inst.call_zero_args(&fn_name, fuel_limit)?;
@@ -1383,23 +1398,26 @@ pub fn run_bench_with_layout(
 
     // Reset state & time `iters` calls
     inst.load_buffers(&st_zero, &in_buf)?;
+    if has_init_world && fn_name == "step_world" {
+        let _ = inst.call_zero_args("init_world", fuel_limit)?;
+    }
     let iters = iters.max(1);
     let (elapsed_ns, total_fuel) = inst.bench_zero_args(&fn_name, fuel_limit, iters)?;
     let final_hash = inst.state_hash();
 
-    // Measure `state` buffer snapshot/clone and restore latency
+    // Measure full `layout.state_bytes` snapshot/clone and restore latency
     let c_iters = clone_iters.max(1);
     let t_clone = Instant::now();
-    let mut last_snap = StateSnapshot::zeroed();
+    let mut last_snap = vec![0u8; layout.state_bytes];
     for _ in 0..c_iters {
-        last_snap = inst.snapshot_state();
+        last_snap.copy_from_slice(inst.state());
         std::hint::black_box(&last_snap);
     }
     let clone_ns = t_clone.elapsed().as_nanos() as f64 / f64::from(c_iters);
 
     let t_rest = Instant::now();
     for _ in 0..c_iters {
-        inst.restore_state(&last_snap);
+        inst.state_mut().copy_from_slice(&last_snap);
     }
     let restore_ns = t_rest.elapsed().as_nanos() as f64 / f64::from(c_iters);
 
@@ -1619,8 +1637,12 @@ pub fn run_scaling_bench_with_layout(
     clone_iters: u32,
     fuel_limit: u64,
 ) -> Result<ScalingBenchReport, CliError> {
-    let probe_host = WrelaHost::new_default()?;
+    let probe_host = host_for_layout(layout, 4)?;
     let probe_mod = probe_host.compile(wasm_bytes)?;
+    let has_init_world = probe_mod
+        .exported_functions()
+        .iter()
+        .any(|f| f == "init_world");
     let zero_arg_exports = probe_mod.exported_zero_arg_functions();
     let fn_name = match explicit_fn {
         Some(f) => f.to_string(),
@@ -1644,6 +1666,9 @@ pub fn run_scaling_bench_with_layout(
     let n_copy = layout.input_bytes.min(inp.len());
     in_buf[..n_copy].copy_from_slice(&inp[..n_copy]);
     probe_inst.load_buffers(&st_zero, &in_buf)?;
+    if has_init_world && fn_name == "step_world" {
+        let _ = probe_inst.call_zero_args("init_world", fuel_limit)?;
+    }
     let fuel_per_call = probe_inst.call_zero_args(&fn_name, fuel_limit)?.fuel_used;
 
     let max_threads = std::thread::available_parallelism()
@@ -1667,10 +1692,7 @@ pub fn run_scaling_bench_with_layout(
     for &threads in &thread_counts {
         // Pre-compile one module per worker thread via a single shared Engine so
         // the timed window measures pure parallel Wasm execution across cores.
-        let host = WrelaHost::new(HostConfig {
-            max_instances: (threads as u32).max(4),
-            ..HostConfig::default()
-        })?;
+        let host = host_for_layout(layout, (threads as u32).max(4))?;
         let module = host.compile(wasm_bytes)?;
         let mut instances: Vec<wrela_host::WrelaInstance> = Vec::with_capacity(threads);
         for tid in 0..threads {
@@ -1680,8 +1702,14 @@ pub fn run_scaling_bench_with_layout(
             let mut t_in_buf = vec![0u8; layout.input_bytes];
             t_in_buf[..n_copy].copy_from_slice(&t_inp[..n_copy]);
             inst.load_buffers(&st_zero, &t_in_buf)?;
+            if has_init_world && fn_name == "step_world" {
+                let _ = inst.call_zero_args("init_world", fuel_limit)?;
+            }
             let _ = inst.bench_zero_args(&fn_name, fuel_limit, 16)?;
             inst.load_buffers(&st_zero, &t_in_buf)?;
+            if has_init_world && fn_name == "step_world" {
+                let _ = inst.call_zero_args("init_world", fuel_limit)?;
+            }
             instances.push(inst);
         }
 

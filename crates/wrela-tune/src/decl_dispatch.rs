@@ -119,8 +119,9 @@ fn find_tune_pass_arg(tunes: &[TuneDeclJson], target: &str, pass_name: &str) -> 
 fn fn_analytical_cost(
     rvsdg: &RvsdgProgJson,
     candidate_names: &[String],
+    target: CpuTarget,
 ) -> (u64, AnalyticalMetrics) {
-    let arch = TargetArchModel::for_target(CpuTarget::AppleM4);
+    let arch = TargetArchModel::for_target(target);
     for cand in candidate_names {
         if let Some(f) = rvsdg
             .fns
@@ -144,10 +145,12 @@ fn dispatch_shape(
     rvsdg: &RvsdgProgJson,
     shape_name: &str,
     tunes: &[TuneDeclJson],
+    target: CpuTarget,
 ) -> ShapeDispatchReport {
     let (fn_cost, metrics) = fn_analytical_cost(
         rvsdg,
         &[format!("shape_{shape_name}"), shape_name.to_string()],
+        target,
     );
     let table_bytes = rvsdg.table_bytes_hex.len() / 2;
 
@@ -216,10 +219,12 @@ fn dispatch_cortex(
     rvsdg: &RvsdgProgJson,
     cortex_name: &str,
     tunes: &[TuneDeclJson],
+    target: CpuTarget,
 ) -> CortexDispatchReport {
     let (fn_cost, metrics) = fn_analytical_cost(
         rvsdg,
         &[format!("cortex_{cortex_name}"), cortex_name.to_string()],
+        target,
     );
     let table_bytes = rvsdg.table_bytes_hex.len() / 2;
 
@@ -305,9 +310,13 @@ fn dispatch_dynamics(
     dyn_name: &str,
     tags: &LowerTagsJson,
     tunes: &[TuneDeclJson],
+    target: CpuTarget,
 ) -> (DynamicsDispatchReport, Option<usize>) {
-    let (step_cost, _metrics) =
-        fn_analytical_cost(rvsdg, &["step_world".to_string(), dyn_name.to_string()]);
+    let (step_cost, _metrics) = fn_analytical_cost(
+        rvsdg,
+        &["step_world".to_string(), dyn_name.to_string()],
+        target,
+    );
 
     // 1. Relativistic Light-Cone async schedule parameterized by Lean's inferred `localityRadius`.
     //    Use two causally separated active Morton clusters scaled with `r_step * hint_horizon`
@@ -402,21 +411,22 @@ pub fn dispatch_from_lower_tags(
     rvsdg: &RvsdgProgJson,
     tags: &LowerTagsJson,
     tunes: &[TuneDeclJson],
+    target: CpuTarget,
 ) -> DeclDispatchReport {
     let shapes: Vec<ShapeDispatchReport> = tags
         .shapes
         .iter()
-        .map(|s| dispatch_shape(rvsdg, s, tunes))
+        .map(|s| dispatch_shape(rvsdg, s, tunes, target))
         .collect();
     let cortices: Vec<CortexDispatchReport> = tags
         .cortices
         .iter()
-        .map(|c| dispatch_cortex(rvsdg, c, tunes))
+        .map(|c| dispatch_cortex(rvsdg, c, tunes, target))
         .collect();
     let mut dynamics = Vec::with_capacity(tags.dynamics.len());
     let mut explicit_egg_top_k: Option<usize> = None;
     for d in &tags.dynamics {
-        let (rep, egg_hint) = dispatch_dynamics(rvsdg, d, tags, tunes);
+        let (rep, egg_hint) = dispatch_dynamics(rvsdg, d, tags, tunes, target);
         if let Some(k) = egg_hint {
             explicit_egg_top_k = Some(explicit_egg_top_k.map_or(k, |cur| cur.max(k)));
         }
@@ -516,8 +526,8 @@ mod tests {
         };
         let rvsdg_small = sample_rvsdg(4);
         let rvsdg_large = sample_rvsdg(24);
-        let rep = dispatch_from_lower_tags(&rvsdg_small, &tags, &[]);
-        let rep_large = dispatch_from_lower_tags(&rvsdg_large, &tags, &[]);
+        let rep = dispatch_from_lower_tags(&rvsdg_small, &tags, &[], CpuTarget::AppleM4);
+        let rep_large = dispatch_from_lower_tags(&rvsdg_large, &tags, &[], CpuTarget::AppleM4);
 
         assert!(rep.zero_manual_hints);
         assert_eq!(rep.explicit_egg_top_k, None);
@@ -569,7 +579,7 @@ mod tests {
                 ],
             }],
         }];
-        let rep2 = dispatch_from_lower_tags(&rvsdg_small, &tags, &tunes);
+        let rep2 = dispatch_from_lower_tags(&rvsdg_small, &tags, &tunes, CpuTarget::Rpi5);
         assert!(!rep2.zero_manual_hints);
         assert_eq!(rep2.dynamics[0].stoke_iterations, 64);
         assert_eq!(rep2.explicit_egg_top_k, Some(24));

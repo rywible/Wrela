@@ -663,3 +663,222 @@ fn phase25_automatic_declarative_tuning_zero_manual_hints_and_cli_test_bench() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn phase25_multipage_declarative_world_replay_hash_gpu_scaling_and_tune() {
+    let dir = tmp_dir("multipage");
+    let src_big = dir.join("multipage_world.Wrela");
+    // 4096 cells x 3 i32 fields (~49 KiB state + ~49 KiB scratch > 64 KiB = 2 Wasm pages!)
+    // Also exercises state_bytes > 1024 B where a reduction over all 4096 cells feeds `acc`,
+    // proving full-state snapshot rewind (not truncated to 1024 B) and exact hash parity!
+    std::fs::write(
+        &src_big,
+        r#"world Phase25MultiPage {
+  index Cell = fin(4096);
+  clock fast = @1x;
+  field heat[Cell] : i32 = 3;
+  field acc[Cell] : i32 = 0;
+  field aux[Cell] : i32 = 1;
+  step bump(x: i32) -> i32 {
+    (x & 255) + 0
+  }
+  dynamics phys @fast (locality: 0, rewind: landauer) {
+    for c: Cell {
+      let b = bump(heat[c]);
+      shear acc[c] += b;
+      shear aux[c] ^= 1;
+    }
+  }
+  law heat_const {
+    reduce(+, 0, for c: Cell => heat[c]) == 12288;
+  }
+}
+"#,
+    )
+    .unwrap();
+
+    // 1. `wrela build --target both` verifies multi-page layout (> 64 KiB total)
+    let wasm_p = dir.join("big.wasm");
+    let wgsl_p = dir.join("big.wgsl");
+    let b_out = Command::new(wrela_bin())
+        .args([
+            "build",
+            src_big.to_str().unwrap(),
+            "--target",
+            "both",
+            "--out",
+            wasm_p.to_str().unwrap(),
+            "--wgsl-out",
+            wgsl_p.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        b_out.status.success(),
+        "multipage build failed: {}",
+        String::from_utf8_lossy(&b_out.stderr)
+    );
+    let b_js: serde_json::Value = serde_json::from_slice(&b_out.stdout).unwrap();
+    let lay = layout_from_json(&b_js["layout"]);
+    assert!(lay.state_bytes > 1024, "expected state_bytes > 1024, got {}", lay.state_bytes);
+    assert!(
+        lay.wasm_pages() >= 2,
+        "expected multi-page layout (>= 2 Wasm pages), got {} ({} bytes)",
+        lay.wasm_pages(),
+        lay.total_bytes()
+    );
+
+    // 2. `wrela test` seed spray on multi-page world
+    let t_out = Command::new(wrela_bin())
+        .args([
+            "test",
+            src_big.to_str().unwrap(),
+            "--seeds",
+            "4",
+            "--ticks",
+            "2",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        t_out.status.success(),
+        "multipage wrela test failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&t_out.stdout),
+        String::from_utf8_lossy(&t_out.stderr)
+    );
+
+    // 3. `wrela test --replay 42 --dump-tick 0` and `wrela bench --gpu` MUST report
+    //    the EXACT SAME `state_hash` (proving no 1024 B hash truncation)!
+    let r_out = Command::new(wrela_bin())
+        .args([
+            "test",
+            src_big.to_str().unwrap(),
+            "--replay",
+            "42",
+            "--dump-tick",
+            "0",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        r_out.status.success(),
+        "multipage wrela test --replay (tick 0) failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&r_out.stdout),
+        String::from_utf8_lossy(&r_out.stderr)
+    );
+    let r_js: serde_json::Value = serde_json::from_slice(&r_out.stdout).unwrap();
+    assert_eq!(r_js["ok"], true);
+    assert_eq!(r_js["results"][0]["snapshot_rewind_verified"], true);
+    let replay_hash = r_js["results"][0]["state_hash_at_dump"]
+        .as_str()
+        .unwrap()
+        .trim_start_matches("0x")
+        .to_string();
+
+    // Multi-tick replay rewind across bytes > 1024
+    let r2_out = Command::new(wrela_bin())
+        .args([
+            "test",
+            src_big.to_str().unwrap(),
+            "--replay",
+            "0",
+            "--dump-tick",
+            "2",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        r2_out.status.success(),
+        "multipage wrela test --replay (tick 2) failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&r2_out.stdout),
+        String::from_utf8_lossy(&r2_out.stderr)
+    );
+    let r2_js: serde_json::Value = serde_json::from_slice(&r2_out.stdout).unwrap();
+    assert_eq!(r2_js["ok"], true);
+    assert_eq!(r2_js["results"][0]["snapshot_rewind_verified"], true);
+
+    // 4. `wrela bench --gpu` on multi-page world: exact Wasmtime == Metal GPU == Replay hash!
+    let g_out = Command::new(wrela_bin())
+        .args(["bench", src_big.to_str().unwrap(), "--gpu"])
+        .output()
+        .unwrap();
+    assert!(
+        g_out.status.success(),
+        "multipage wrela bench --gpu failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&g_out.stdout),
+        String::from_utf8_lossy(&g_out.stderr)
+    );
+    let g_js: serde_json::Value = serde_json::from_slice(&g_out.stdout).unwrap();
+    assert_eq!(g_js["ok"], true);
+    assert_eq!(g_js["parity_exact"], true);
+    assert_eq!(
+        g_js["wasm_state_hash"].as_str().unwrap(),
+        replay_hash,
+        "wrela test --replay state_hash_at_dump must exactly match wrela bench --gpu wasm_state_hash"
+    );
+
+    // 5. `wrela bench` & `wrela bench --scaling` on multi-page world
+    let bn_out = Command::new(wrela_bin())
+        .args([
+            "bench",
+            src_big.to_str().unwrap(),
+            "--iters",
+            "4",
+            "--warmup",
+            "1",
+            "--clone-iters",
+            "16",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        bn_out.status.success(),
+        "multipage wrela bench failed: {}",
+        String::from_utf8_lossy(&bn_out.stderr)
+    );
+    let sc_out = Command::new(wrela_bin())
+        .args([
+            "bench",
+            src_big.to_str().unwrap(),
+            "--scaling",
+            "--iters",
+            "4",
+            "--clone-iters",
+            "16",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        sc_out.status.success(),
+        "multipage wrela bench --scaling failed: {}",
+        String::from_utf8_lossy(&sc_out.stderr)
+    );
+
+    // 6. `wrela tune --strict-prod` on multi-page world
+    let tu_out = Command::new(wrela_bin())
+        .args([
+            "tune",
+            src_big.to_str().unwrap(),
+            "--strict-prod",
+            "--top-k",
+            "8",
+            "--repeats",
+            "1",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        tu_out.status.success(),
+        "multipage wrela tune --strict-prod failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&tu_out.stdout),
+        String::from_utf8_lossy(&tu_out.stderr)
+    );
+    let tu_js: serde_json::Value = serde_json::from_slice(&tu_out.stdout).unwrap();
+    assert_eq!(tu_js["bit_exact_verified"], true);
+    assert!(
+        tu_js["winner"]["metrics"]["total_fuel"].as_u64().unwrap()
+            < tu_js["dev_baseline"]["total_fuel"].as_u64().unwrap()
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
