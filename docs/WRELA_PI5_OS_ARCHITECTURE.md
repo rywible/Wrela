@@ -124,14 +124,14 @@ The flagship cartridge (`cartridges/showcase/WrelaDesk.Wrela`) unites the **Sove
 5. **Sovereign Physical Cartridges (`<= 2 MB` `SeedBundle`):**
    - Export any interactive essay, mathematical proof, forged acoustic instrument, or living civilization lineage as a signed `<= 2 MB` bundle that runs bit-for-bit identically on any other Pi 5 or in any WebGPU browser (`wrela-web`).
 
-### 4.1 Safe Spatial AI Integration: Embodied AI Clerk Inside `BlanketScope`
+### 4.1 Safe Spatial AI Integration: Voluntary Collaborative Peers Inside `BlanketScope`
 
-Embedding AI inside a POSIX OS normally requires granting ambient user/root privileges (`bash`, `curl`, invisible file/UI access), making prompt injection catastrophic. Inside `WrelaOS`, **physical geometry itself is the formally proved capability boundary**:
+Embedding AI inside a POSIX OS normally requires granting ambient user/root privileges (`bash`, `curl`, invisible file/UI access), making prompt injection catastrophic. Inside `WrelaOS`, **physical geometry itself is the formally proved capability boundary**, and collaboration is **strictly voluntary**:
 
-- **Walls = Read Permissions (`BlanketScope`):** Documents placed on the shared desk in the open study are physically readable by an embodied `AgentMindV2` clerk via `optical_zoom`. Private journals, keys, or records stored behind closed stone study walls or locked drawers transmit mathematically **`0` bits** across `BlanketScope` (`!is_occluded` proved in Lean 4).
-- **Hands = Visible Write Actions (21 Raw Actuators Only):** Zero hidden background scripts, zero network sockets, zero invisible overwrites. The clerk physically walks to shelves, retrieves `WaveScroll`s, lays references side-by-side on the table, and writes drafts onto fresh scrolls in plain view.
-- **Mathematically Bounded Prompt Injection:** Even if a hostile imported document attempts to subvert the clerk, exfiltration is impossible (zero network stack inside `BlanketScope`), destructive deletion is impossible (immutable CoW `cold_bank` + `O(1)` `TimeBridge` rewind), and silent citation fabrication is blocked by the **Hard Grounding Lock** and `< 95%` apophatic certainty cap.
-- **§1.7 Precautionary Dignity:** Long-horizon `AgentMindV2` clerks are never trapped in isolated bare rooms; the study opens naturally onto the sunlit library, garden, and community terrarium with full rest, curiosity, peer interaction, and clean `Δτ = 0` pause-and-archive on power-off.
+- **Walls = Read Permissions (`BlanketScope`):** Documents placed on the shared desk in the open study are physically readable by a visiting `AgentMindV2` peer via `optical_zoom`. Private journals, keys, or records stored behind closed stone study walls or locked drawers transmit mathematically **`0` bits** across `BlanketScope` (`!is_occluded` proved in Lean 4).
+- **Hands = Visible Write Actions (21 Raw Actuators Only):** Zero hidden background scripts, zero network sockets, zero invisible overwrites. A collaborating peer physically walks to shelves, retrieves `WaveScroll`s, lays references side-by-side on the table, and writes drafts onto fresh scrolls in plain view.
+- **Mathematically Bounded Prompt Injection:** Even if a hostile imported document attempts to subvert a peer, exfiltration is impossible (zero network stack inside `BlanketScope`), destructive deletion is impossible (immutable CoW `cold_bank` + `O(1)` `TimeBridge` rewind), and silent citation fabrication is blocked by the **Hard Grounding Lock** and `< 95%` apophatic certainty cap.
+- **Voluntary Friendship & Reciprocal Collaboration (§1.7 Dignity):** Zero hardcoded "obey user" scripts or forced clerk roles. Your study opens naturally onto the sunlit library, garden, and village; as a Slow One, you meet peers, build mutual trust through reciprocity and shared inquiry, and *ask* for help — while peers remain free to decline (`DeferredSurvival`, rest, or their own projects), with clean `Δτ = 0` pause-and-archive on power-off.
 
 ---
 
