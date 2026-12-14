@@ -8,13 +8,14 @@
 //! 3. Strict rejection (`exit != 0`, `"ok":false`, exact `"firstFailure"`) of:
 //!    - `"env"` (duplicate / zero-capacity index or undeclared domain),
 //!    - `"index-bounds"` (out-of-set Dex index `heat[a]` where `a : Agent` vs `Cell`),
-//!    - `"clocks"` (unlifted cross-clock read in `dynamics` AND clocked `law` AND conflicting write clocks),
+//!    - `"step-purity"` (impure `step` reading global `field`/`entity`/`sliceAll` in `shear`/`flux`/cross-clock call),
+//!    - `"clocks"` (unlifted cross-clock read in `dynamics`, clocked `law`, unclocked mixed `law`, undeclared `when`, and conflicting write clocks),
 //!    - `"shear-bijective"` (direct `shear heat[c] += heat[c]` AND transitive `let`-aliased shear),
 //!    - `"flux-conserving"` (live non-`prev` read, transitive `let`-aliased live read, AND overflowing literal),
 //!    - `"soac-deterministic"` (non-associative `reduce(-)`, `scan(-)`, `scatter(-)`),
 //!    - `"pool-channel-bounds"` (`repeat(max: 0)` and `repeat(max: 70000)`),
-//!    - `"plasticity-bounds"` (`homeostasis(target_bps: 20000)` > 10000 bps and `hebbian(rate: 0)`),
-//!    - `"locality-radius"` (under-declared `locality: 1` for `neighbors(Cell, radius: 2)`).
+//!    - `"plasticity-bounds"` (`homeostasis(target_bps: 20000)`, `hebbian(rate: 0)`, and unresolved `bundle_hv(nonexistent_section)`),
+//!    - `"locality-radius"` (under-declared radius, nested `forEdge` loop composition, and sequential 2-pass `forEdge`).
 //!
 //! Rust remains 100% syntax-blind and semantics-blind on `.Wrela` source.
 
@@ -69,6 +70,7 @@ fn phase23_verbatim_section_2_1_simworld_passes_all_static_checks() {
     assert_eq!(v["world"], "SimWorld");
     assert_eq!(v["envOk"], true);
     assert_eq!(v["indexBoundsOk"], true);
+    assert_eq!(v["stepPurityOk"], true);
     assert_eq!(v["clocksOk"], true);
     assert_eq!(v["shearOk"], true);
     assert_eq!(v["fluxOk"], true);
@@ -162,6 +164,51 @@ fn phase23_rejects_all_8_static_failure_classes_with_exact_stage() {
             "index-bounds",
         ),
         (
+            "bad_step_impure_shear_call",
+            r#"world ShearCall {
+              index Cell = fin(8);
+              pool Agent = active(max: 16);
+              clock fast = @1x;
+              entity body[Agent] { pos: i32; vel: i32; }
+              step peek() -> i32 { body[*].pos }
+              dynamics d @fast (locality: 0, rewind: landauer) {
+                for a: Agent { shear body[a].pos += peek(); }
+              }
+            }"#,
+            "step-purity",
+        ),
+        (
+            "bad_step_impure_flux_call",
+            r#"world FluxCall {
+              index Cell = morton3d(4);
+              index Edge = neighbors(Cell, radius: 1);
+              clock fast = @1x;
+              field heat[Cell] : i32 = 10;
+              step live_heat() -> i32 { reduce(+, 0, for c: Cell => heat[c]) }
+              dynamics d @fast (locality: 1, rewind: landauer) {
+                for (u, v): Edge { flux heat[u -> v] = live_heat() >> 4; }
+              }
+            }"#,
+            "step-purity",
+        ),
+        (
+            "bad_step_impure_clock_call",
+            r#"world ClockCall {
+              pool Agent = active(max: 16);
+              clock fast = @1x;
+              clock slow = @16x;
+              entity body[Agent] { pos: i32; vel: i32; }
+              step peek() -> i32 { body[*].pos }
+              dynamics df @fast (locality: 0, rewind: landauer) {
+                for a: Agent { shear body[a].pos += 1; }
+              }
+              dynamics ds @slow (locality: 0, rewind: landauer) {
+                for a: Agent { shear body[a].vel += peek(); }
+              }
+            }"#,
+            "step-purity",
+        ),
+        (
             "bad_clock_unlifted_dynamics",
             r#"world C1 {
               index Cell = fin(8);
@@ -207,6 +254,33 @@ fn phase23_rejects_all_8_static_failure_classes_with_exact_stage() {
               dynamics ds @slow (locality: 0, rewind: landauer) {
                 for c: Cell { shear heat[c] += 2; }
               }
+            }"#,
+            "clocks",
+        ),
+        (
+            "bad_clock_unclocked_mixed_law",
+            r#"world C4 {
+              index Cell = fin(8);
+              clock fast = @1x;
+              clock slow = @16x;
+              field heat[Cell] : i32 = 0;
+              field trace[Cell] : i32 = 0;
+              dynamics df @fast (locality: 0, rewind: landauer) {
+                for c: Cell { shear heat[c] += 1; }
+              }
+              dynamics ds @slow (locality: 0, rewind: landauer) {
+                for c: Cell { shear trace[c] += 1; }
+              }
+              law mixed {
+                reduce(+, 0, for c: Cell => heat[c] + trace[c]) >= 0;
+              }
+            }"#,
+            "clocks",
+        ),
+        (
+            "bad_clock_undeclared_when",
+            r#"world C5 {
+              clock gated = when undeclared;
             }"#,
             "clocks",
         ),
@@ -308,10 +382,30 @@ fn phase23_rejects_all_8_static_failure_classes_with_exact_stage() {
             "soac-deterministic",
         ),
         (
+            "bad_soac_scatter_sub",
+            r#"world O3 {
+              index Cell = fin(8);
+              field heat[Cell] : i32 = 1;
+              law bad {
+                scatter(-, heat, 0, 1) == 0;
+              }
+            }"#,
+            "soac-deterministic",
+        ),
+        (
             "bad_repeat_zero_bound",
             r#"world R1 {
               step bad(x: i32) -> i32 {
                 repeat(max: 0, acc = x) { acc + 1 }
+              }
+            }"#,
+            "pool-channel-bounds",
+        ),
+        (
+            "bad_repeat_oversized_bound",
+            r#"world R2 {
+              step bad(x: i32) -> i32 {
+                repeat(max: 70000, acc = x) { acc + 1 }
               }
             }"#,
             "pool-channel-bounds",
@@ -329,6 +423,30 @@ fn phase23_rejects_all_8_static_failure_classes_with_exact_stage() {
             "plasticity-bounds",
         ),
         (
+            "bad_plasticity_hebbian_zero",
+            r#"world P2 {
+              clock fast = @1x;
+              cortex mind[active: 64 .. 256] {
+                plasticity {
+                  hebbian(rate: 0) @fast;
+                }
+              }
+            }"#,
+            "plasticity-bounds",
+        ),
+        (
+            "bad_plasticity_unresolved_target",
+            r#"world P3 {
+              clock slow = @16x;
+              cortex mind[active: 64 .. 256] {
+                plasticity {
+                  bundle_hv(nonexistent_section) @slow;
+                }
+              }
+            }"#,
+            "plasticity-bounds",
+        ),
+        (
             "bad_locality_under_declared",
             r#"world L1 {
               index Cell = morton3d(4);
@@ -339,6 +457,38 @@ fn phase23_rejects_all_8_static_failure_classes_with_exact_stage() {
                 for (u, v): Edge2 {
                   flux heat[u -> v] = 1;
                 }
+              }
+            }"#,
+            "locality-radius",
+        ),
+        (
+            "bad_locality_nested_edge_loops",
+            r#"world L2 {
+              index Cell = morton3d(4);
+              index Edge = neighbors(Cell, radius: 1);
+              clock fast = @1x;
+              field heat[Cell] : i32 = 1;
+              field trace[Cell] : i32 = 0;
+              dynamics d @fast (locality: 1, rewind: landauer) {
+                for (u, v): Edge {
+                  for (u2, v2): Edge {
+                    shear trace[u2] += prev heat[u];
+                  }
+                }
+              }
+            }"#,
+            "locality-radius",
+        ),
+        (
+            "bad_locality_sequential_two_pass",
+            r#"world L3 {
+              index Cell = morton3d(4);
+              index Edge = neighbors(Cell, radius: 1);
+              clock fast = @1x;
+              field heat[Cell] : i32 = 1;
+              dynamics d @fast (locality: 1, rewind: landauer) {
+                for (u, v): Edge { flux heat[u -> v] = 1; }
+                for (u, v): Edge { flux heat[u -> v] = 1; }
               }
             }"#,
             "locality-radius",

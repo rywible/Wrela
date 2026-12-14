@@ -143,8 +143,8 @@ if unexpected:
 
 seen = len(seen_names)
 unique_seen = len(set(seen_names))
-if seen != 302 or unique_seen != 302:
-    print(f"FAIL: expected exactly 302 unique audited theorems in Audit.lean, saw {seen} ({unique_seen} unique)", file=sys.stderr)
+if seen != 303 or unique_seen != 303:
+    print(f"FAIL: expected exactly 303 unique audited theorems in Audit.lean, saw {seen} ({unique_seen} unique)", file=sys.stderr)
     sys.exit(1)
 
 if bad:

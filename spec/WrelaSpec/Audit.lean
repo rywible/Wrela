@@ -354,6 +354,7 @@ import WrelaSpec
 #print axioms WrelaSpec.checkEntityLookup_inBounds
 #print axioms WrelaSpec.checkClocks_deterministic
 #print axioms WrelaSpec.checkShearBijective_exact
+#print axioms WrelaSpec.checkShearBijectiveWithLets_exact
 #print axioms WrelaSpec.checkFluxConserving_zero_drift
 #print axioms WrelaSpec.checkSoacDeterministic_sound
 #print axioms WrelaSpec.inferLocalityRadius_le_declared
