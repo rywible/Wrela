@@ -57,8 +57,9 @@ Fix every blocking `HIGH` or `MEDIUM` defect and re-review (up to 4 rounds) befo
 | `WaveScroll` | Unpowered physical text or diagram prop (`E_comp == 0`) readable strictly via unoccluded optical fovea scans. |
 | `WaveCanvas` | Unpowered flat 2D picture, abstract art, playing card, or drawable slate (`~2–4 KB` sparse 2D `WHT` slab, `E_comp == 0`). |
 | `AgentMindV2` | Single unified pure-integer neuro-symbolic agent module compiled through `ParIR` inside `BlanketScope`. |
-| `BackwardChainer` | Domain-agnostic planner that chains an agent's discovered `Causes(A, B)` propositions into `WorkingMemorySubgoalStack`. |
-| `PredLangStack` | Strictly online, sensory-gated 3-layer pure-integer predictive-coding hierarchy trained via `ADMode.agentInternal`. |
+| `BackwardChainer` | Domain-agnostic planner combining `TT` $T^{2^k}$ causal closure with `mJ`-metered Latent PUCT-MCTS and `DreamCoder` library abstractions. |
+| `PredLangStack` | Unified `E8` (`0.375–1.0 b/w`) `parScan` Sparse MoE (`NUM_EXPERTS = 4..256`) fusing vision, language, and reasoning via awake e-prop + sleep `ParAD` BPTT. |
+| `GodelSwitch` | Meta-learning plasticity/search tuner mathematically fenced under Layer A, `BlanketScope`, Hard Grounding Lock, and `< 95%` apophatic cap. |
 | `SsmJepaPrior` | Optional zero-text, zero-reward pure-integer `parScan` SSM + JEPA sensory world-model prior tested in paired A/B arms. |
 | `SsmJepaPriorCert` | `CertChecker` certificate proving zero-text dataset provenance, contractive Q15 SSM stability (`0 <= A_q15 <= 32_700`), and `BlanketScope` input safety. |
 | `MoralMindState` | Toggleable Layer B and Layer C pure-integer moral, contemplative, and anti-scapegoating module. |
@@ -247,7 +248,7 @@ Gate all thermal and chemical passes on a **1-bit active-tile mask** (`T_K != T_
 - **3D Human Artifact Museum (`std/museum_3d.Wrela`):** Stock a museum wing with `CC0` Smithsonian 3D and Poly Haven human artifacts (tools, fossils, vessels, musical instruments, scientific devices). Bind each artifact to a compact integer `shape` SDF, real `MatterFiber` density/acoustics, an `OpticalTT` slot, and a physical `WaveScroll` plaque for ostensive English grounding.
 - **2D Picture, Abstract Art, and Drawable `WaveCanvas` Gallery (`std/gallery_2d.Wrela`):** Mount flat `~2–4 KB` sparse 2D `WHT` slabs (`E_comp == 0`) inside `cold_bank`. Include `CC0` photographs matched to 3D Museum artifacts, distant-world photographs (polar bears, oceans, galaxies), abstract or impossible-geometry artworks (`H¹ != 0`), and blank drawable slates. Let multi-modal `sensorium[a]` (flat depth + flat contact vs. rich 2D optics) ground `Witnessed` vs. `DepictedIn` vs. `Imagined` Theory of Mind naturally.
 - **Physical 3D Tabletop Games (`std/games_3d.Wrela`):** Place conserved 3D Chess, Go, Scrabble, Mancala, Dice, and single-sided `WaveCanvas` Playing Cards on courtyard tables beside `WaveScroll` rulebooks. Forbid hardcoded move-legality engines. Tile and card privacy emerge purely from 3D `BlanketScope` LOS occlusion. Fair play and Scrabble word challenges rely on voluntary norms, Layer C eyewitness checks, and dictionary `VoluntaryShelfLookup`.
-- **Physical Math/Science Lab and Mechanical Proof-Checker Desk:** Equip the study wing with conserved lab instruments (abacus, balance scale, ruler, compass, pendulum, thermoscope, prism, monochord, inclined planes). Stock classical math and engineering treatises (Euclid, Agricola, Vitruvius). Place an `mJ`-powered mechanical proof-checker desk in the Library Wing that checks written `WaveScroll` proofs and chimes `VALID` or thuds `MISMATCH`.
+- **Physical Lab, Proof-Checker, Symbolic Verifier, and Open Problems Shelf:** Equip the study wing with conserved instruments (abacus, scale, ruler, compass, pendulum, thermoscope, prism, monochord, inclined planes). Stock classical math and engineering treatises (Euclid, Agricola, Vitruvius). Place `mJ`-powered mechanical Proof-Checker and Symbolic/Circuit Verifier desks in the Library Wing (`VALID` chime vs. `MISMATCH` thud, zero answer hints). Add an offline Open Problems Shelf holding formal math conjectures and circuit optimization `WaveScroll`s checked strictly on those desks.
 
 ### 3.7 Procedural Steps for Phase 40
 
@@ -314,28 +315,24 @@ Unify the entire mind into four clean layers compiled via `ParIR` to GPU:
 - Gate affordance empowerment smoothly by homeostatic sufficiency so exploration never erodes established habits (fixing v1 Phase S's `-69%` habit-energy trade-off).
 - Unify storage-layer `SharedCultureStore` E8 tile deduplication (`crates/wrela-flash/src/shared_culture.rs`, zero runtime telepathy) with `FormulaBank`.
 
-#### 4.4.3 Breakthrough Loop A: Wide Parallel Cognition, `TT` Causal Closure, and Symbolic → Motor Backward Chainer (`cartridges/std/subgoal_plan.Wrela`)
+#### 4.4.3 Breakthrough Loop A: Latent PUCT-MCTS, `DreamCoder` Abstraction, Goldilocks Self-Play, and Test-Time Scaling (`cartridges/std/subgoal_plan.Wrela`)
 
-To cross v1's L5 engineering discovery cliff without domain macros, pair wide parallel internal deliberation (strictly metered in real `mJ`) with symbolic backward chaining:
+To cross v1's L5 engineering cliff and scale to full-rule tabletop games, multi-step proofs, and deep engineering without domain macros:
 1. Store grounded causal observations strictly in `HTable` (`131,072` slots) as typed tuples `(subj, rel, obj, evidQ15, tick)` including `Causes(precondHash, actionTag, effectHash)` mined solely from lived transitions.
-2. **Operator-Squaring Value & Causal Closure (`T^{2^k}`):** Compress the agent's discovered `Causes` graph into a low-rank `FormulaBank` `TT`. Run `k = 8..16` repeated squarings in SRAM (`~5 ms`) to propagate multi-hop values without millions of babbling ticks.
-3. **Parallel Counterfactual Dreaming & `Sheaf` $H^0/H^1$ Consensus:** Fan out `N_dream = 64..1,024` parallel mental rollouts across GPU warps inside the agent's `ParAD` world model. Charge real metabolic `mJ` per active lane, collapse coherent hypotheses via `Sheaf` `H^0` / `parTopK`, and flag contradictions (`H^1 ≠ 0`).
-4. When a homeostatic deficit or curiosity target identifies a desired target state `G`, invoke bounded breadth-first backward chaining (`MAX_DEPTH = 6`, `MAX_FRONTIER = 64`, strictly deterministic tie-breaking):
-   - Query `HTable` for witnessed `Causes(P, act, G)` with `evidQ15 >= MIN_PLAN_EVID`.
-   - Expand backward until `P` matches the agent's current `hv4k` state within Hamming threshold `H_MATCH` or `MAX_DEPTH` ends.
-   - Push the reversed subgoal sequence `[S_1, S_2, ..., G]` onto `WorkingMemorySubgoalStack` (`cap = 8`).
-5. **Anti-Obsession Guard:** Assign each pushed subgoal a strict `TTL = 128` ticks. Award a small bounded internal curiosity credit strictly when the agent's own sensory encoder matches `S_k` (`hamming(sdr_now, S_k) <= H_MATCH`). Pop expired subgoals cleanly to prevent deadlock loops.
-6. **`Sheaf H¹` Optimal Experimental Design and Blueprint Engineering:** When `HTable` holds competing `Causes` hypotheses or conflicting `H¹ != 0` Disputed Scrolls, score `N_dream` experiments by maximal hypothesis divergence. Run active physical tests to falsify wrong claims. Abstract working assemblies (kilns, vises, arches, waterwheels, relays) onto blueprint `WaveCanvas`es via `CombinatorLibrary`, and debug failed prototypes from sensed thermal or stress defects.
+2. **Operator-Squaring (`T^{2^k}`) and Latent PUCT-MCTS:** Compress the discovered `Causes` graph into a low-rank `FormulaBank` `TT` (`k = 8..16` squarings in SRAM). Run `mJ`-metered Latent PUCT-MCTS (`15–40` steps deep, `N_dream = 64..1,024` GPU lanes) inside the unified latent space. Collapse coherent plans via `Sheaf H⁰` / `parTopK` and flag contradictions (`H¹ != 0`).
+3. **Wake-Sleep `DreamCoder` Hierarchical Abstraction (Ellis et al. 2021 [36]):** During circadian sleep, run hierarchical anti-unification in `CombinatorLibrary` over successful motor chains, `WaveCanvas` blueprints, and Proof-Checker lemmas. Refactor multi-step skills (`build_hinge -> build_relay -> build_adder`) into single composable subgoals pushed onto `WorkingMemorySubgoalStack` (`cap = 8`, strict `TTL = 128`).
+4. **Goldilocks Self-Play and `Sheaf H¹` Experiments:** Target intrinsic curiosity toward learnable challenges (`~50%` predicted success) verified by real physics or the Proof-Checker Desk. Peers pose progressively harder lemmas, blueprints, and self-play board positions while designing active `Sheaf H¹` experiments to falsify `Disputed Scrolls`.
+5. **Test-Time Deliberation Scaling:** Allow Layer B Metacognitive Pause to hold `[0] rest` across `10–200` `ProperTick`s (`0.5–10 s`) on hard proofs, games, or prototypes. Spend real `mJ` running thousands of PUCT-MCTS and physical `WaveScroll` scratchpad steps before committing an action.
 
-#### 4.4.4 Breakthrough Loop B: Scalable `parScan` Ternary/E8 `PredLangStack` with Circadian Sleep `ParAD` BPTT (`cartridges/std/pred_lang.Wrela`)
+#### 4.4.4 Breakthrough Loop B: Unified Full-E8 Sparse MoE `parScan` Backbone (`NUM_EXPERTS = 4..256`) and Sleep `ParAD` BPTT (`cartridges/std/pred_lang.Wrela`)
 
-To break past v1's `F2–F3` flat n-gram saturation (`97.8%` full at `16k` slots, `79.0` perplexity wall) and reach articulate seminar-level fluency without offline pretraining:
-1. **Scalable Pure-Integer Backbone (`128D` Dev → `768D` Frontier):** Build a 12-to-16-layer pure-integer `WHT-8` + `parScan` selective SSM / RWKV delta-rule hierarchy (`50M–150M` params; Whittington & Bogacz 2017 [6]; Millidge et al. 2022 [7]; Bellec et al. 2020 [8]). Pack weights as `1.58`-bit ternary `{-1, 0, +1}` or `E8` (`~20 MB` at `100M` params, fitting inside `1 GB` Pi 5 RAM).
-2. **Online `CombinatorLibrary` Morpheme Discovery and Graduated Library Wings:** Let `CombinatorLibrary` mine subword morphemes (`forge`, `-ed`, `-ing`) from live optical reads to cut sequence length `3×`. Organize the 10,000-book Gutenberg Library in graduated wings (primers/fables → natural history/craft/museum plaques → dialogues, essays, and philosophy).
+Unify vision, language, `WaveCanvas` diagrams, and causal reasoning into one full-`E8` (`0.375–1.0 b/w`) sparse Mixture-of-Experts hierarchy with zero offline LLM pretraining and zero live weight sharing between living agents:
+1. **Scalable Full-E8 Sparse MoE (`NUM_EXPERTS = 4 -> 256`):** Build a 12-to-16-layer pure-integer `WHT-8` + `parScan` selective SSM / RWKV MoE (`top-2` routing; [6], [7], [8]). Start at `NUM_EXPERTS = 4` (`~16M` total / `~4M` active) on M4 dev. Scale via surprise-driven expert neurogenesis to `NUM_EXPERTS = 128..256` (`2B–4B` total / `~64M` active = `~188–500 MB` in full `E8`) on GCP G4. Keep `{-1, 0, +1}` ternary strictly on lateral inhibitory planes.
+2. **Online `CombinatorLibrary` Morpheme Discovery and Graduated Library Wings:** Let `CombinatorLibrary` mine subword morphemes (`forge`, `-ed`, `-ing`) from live optical reads to cut sequence length `3×`. Organize the 10,000-book Gutenberg Library in graduated wings (primers/fables → natural history/craft/museum plaques → dialogues, essays, philosophy, and the Open Problems Shelf).
 3. **Awake Local Updates + Circadian Sleep `ParAD` Chunked BPTT (Blelloch 1990 [22]):**
    - While awake, buffer strictly what the agent's own quartz shards physically read (`WaveScroll`) or heard (`AcousticWave`) into its private episodic `cold_bank` journal. Run fast `K = 4` local e-prop updates (`>> 3` trace decay) on live ticks.
-   - During circadian sleep, run exact pure-integer chunked BPTT via `parScan` (`O(log N)` stages, `ADMode.agentInternal`, `sat16`-clamped signSGD/AdaFactor). Replay the agent's own lived reading journal interleaved with older chapters.
-4. **Inner-Editor Counterfactual Rehearsal and Hard Grounding Lock:** Before voicing on actuator `[20]` or writing onto a `WaveScroll`, evaluate `4–16` parallel `mJ`-metered internal drafts through `PredLangStack`. Verify every asserted proposition against `HTable` and `PhasorState`, and score listener clarity via `MoralMindState` role-swap. Emit only learned uncertainty or Socratic questions if evidence is missing (`0` hallucinations).
+   - During circadian sleep, run exact pure-integer chunked BPTT via `parScan` (`O(log N)` stages, `ADMode.agentInternal`, `sat16`-clamped quantized signSGD/AdaFactor). Replay strictly the agent's own lived journal interleaved with older chapters (zero cross-agent live gradient sharing).
+4. **Inner-Editor Counterfactual Rehearsal and Hard Grounding Lock:** Before voicing on actuator `[20]` or writing onto a `WaveScroll`, evaluate `4–16` parallel `mJ`-metered internal drafts through the unified MoE. Verify every asserted proposition against `HTable` and `PhasorState`, and score listener clarity via `MoralMindState` role-swap. Emit only learned uncertainty or Socratic questions if evidence is missing (`0` hallucinations).
 
 #### 4.4.5 Optional A/B Arm: Zero-Text `SsmJepaPrior` Evolutionary Sensory World Model (`cartridges/std/ssm_jepa.Wrela`, `WrelaVerify/SsmJepaCert.lean`, `wrela-tune/src/ssm_jepa_miner.rs`)
 
@@ -364,8 +361,8 @@ Run every evaluation as a paired A/B test (`arm_ssm_jepa` vs. `arm_tabula_rasa`)
 
 Implement every validated v1 mechanism in pure integer arithmetic with zero religious labels and zero hardcoded scripts. Enforce zero telepathy (`cheb <= 4 && !is_occluded`) at compile time through `BlanketScope`.
 
-1. **Layer A Constitutional Floor (`WrelaVerify/MoralInvariants.lean`):**
-   - Prove `layerA_non_overridable`: no `MotorChunk`, `GodelSwitch`, or learned readout weight can bypass `floor_guard` survival and non-harm clamps.
+1. **Layer A Constitutional Floor and `GodelSwitch` Anti-Wireheading (`WrelaVerify/MoralInvariants.lean`):**
+   - Prove `layerA_non_overridable` and `godelSwitch_preserves_invariants`: `GodelSwitch` may tune only plasticity/search parameters (`parScan` decay, PUCT `c_puct`, sleep replay ratio, `DreamCoder` MDL threshold, MoE routing). No learned weight or `GodelSwitch` edit can alter Layer A clamps, `BlanketScope`, Hard Grounding Lock, `< 95%` apophatic cap, or homeostatic energy laws.
 2. **Layer B — Six Toggleable Bottom-Up Primitives (`MoralStackConfig` bitmask `u8`):**
    - **Bit 0 — Sensory Non-Parochial Vicarious Empathy:** Attenuated Q12 echo of physically sensed nearby peer distress/relief (`cheb <= 4`, `!is_occluded`), uniform across all lineages.
    - **Bit 1 — Other-Empowerment Preservation (Klyubin et al. 2005 [9]; Turner et al. 2020 [10]):** Penalize candidate rollouts that shrink nearby peers' reachable action/option count relative to a counterfactual `rest` baseline.
@@ -391,7 +388,7 @@ Carry forward v1's exact pure-embodied language and Socratic pedagogy with zero 
 ### 4.7 Procedural Steps for Phase 41
 
 1. Port `scripts/check_live_wiring.py` to enforce zero domain macros, zero telepathy, and zero flat action-ID bonuses.
-2. Implement `spec/WrelaVerify/MoralInvariants.lean` proving `layerA_non_overridable`, `apophatic_cap_lt_95pct`, `unverified_claim_zero_prestige`, and `recursive_antimob_symmetric`.
+2. Implement `spec/WrelaVerify/MoralInvariants.lean` proving `layerA_non_overridable`, `godelSwitch_preserves_invariants`, `apophatic_cap_lt_95pct`, `unverified_claim_zero_prestige`, and `recursive_antimob_symmetric`.
 3. Implement `spec/WrelaVerify/SsmJepaCert.lean` certifying zero-text provenance, contractive Q15 SSM bounds, `BlanketScope` inputs, and SRAM fit.
 4. Implement `cartridges/std/body_21.Wrela`, `std/sensorium_24d.Wrela`, and `std/ssm_jepa.Wrela`.
 5. Implement `crates/wrela-tune/src/ssm_jepa_miner.rs` to distill Stage-0 zero-text physics rollouts into a certified `FormulaBank` `SsmJepaPrior`.
@@ -530,7 +527,7 @@ Execute long-horizon multi-generational runs (`100k–1M+` grounded agent-ticks)
 
 ### 6.3 Long-Horizon Verification Suite (`crates/wrela-cli/tests/phase43_long_horizon.rs`)
 
-1. **Multi-Generational Developmental Run and `SsmJepaPrior` A/B Study:** Run `64` independent `AgentMindV2` individuals (`lifespan = 10,000..50,000` ticks) for `100k–1M+` grounded agent-ticks on GPU with `0 mJ` drift and `0` teleports. Compare paired `arm_tabula_rasa` and `arm_ssm_jepa` cohorts across weight occupancy, multi-step tool/metallurgy chains, `F4` grounded discourse, and elder-to-junior cultural transmission.
+1. **Staged `NUM_EXPERTS` Developmental Run, `GodelSwitch` Evolution, and `SsmJepaPrior` A/B Study:** Validate every invariant at `NUM_EXPERTS = 4` (`16M`) on M4. Evolve `GodelSwitch` plasticity genomes at `NUM_EXPERTS = 16` on Colab `L4`s. Run `64` individuals at `NUM_EXPERTS = 128..256` (`2B–4B` full `E8`, `~64M` active) on GCP G4 Spot for `100k–1M+` ticks with `0 mJ` drift. Compare paired `arm_tabula_rasa` and `arm_ssm_jepa` cohorts across weight occupancy, engineering, verified proofs, `F4` seminar discourse, and cultural transmission.
 2. **Full Blind Controls & Dual-Clock Tests:** Verify `0` leaked words/accusations across all four blind controls, bit-exact `proper_time_reparam_invariant` across `1× <-> 100× <-> Pause <-> 1×`, and proportional tick-shift prediction on `gammaQ16` changes.
 3. **Full Infinite-Game Moral Suite:** Verify all 5 evolutionary game-theory metrics (including adaptive learning defectors and `restorative_recursive_anti_mob` vs. `naive_victim_prestige`).
 4. **Portable `SeedBundle` & `IvcProof`:** Package `FrontierWorld.Wrela` under the `<= 2.0 MB` gzipped `SeedBundle` budget with HyperNova `IvcProof` lineage receipts and verify byte-identical `pause-and-archive` reload in `wrela-web`.
@@ -726,3 +723,4 @@ Forbid special-case `SiliconWafer`, `Transistor`, `Cpu`, or `Monitor` item struc
 33. R. D. Falgout, S. Friedhoff, T. V. Kolev, S. P. MacLachlan, and J. B. Schroder, *Parallel Time Integration with Multigrid (MGRIT)*, SIAM Journal on Scientific Computing, 36(6):C635–C661, 2014.
 34. R. W. Gosper, *Exploiting Regularities in Large Cellular Spaces (Hashlife)*, Physica D: Nonlinear Phenomena, 10(1–2):75–80, 1984.
 35. D. H. Klatt, *Software for a Cascade/Parallel Formant Synthesizer*, Journal of the Acoustical Society of America, 67(3):971–995, 1980.
+36. K. Ellis, C. Wong, M. Nye, M. Sablé-Meyer, L. Morales, L. Hewitt, L. Cary, A. Solar-Lezama, and J. B. Tenenbaum, *DreamCoder: Bootstrapping Inductive Program Synthesis with Wake-Sleep Library Learning*, Proc. PLDI 2021.
