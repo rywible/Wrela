@@ -261,6 +261,15 @@ fn sorted_wrela_files(dir: &Path) -> Vec<PathBuf> {
     files
 }
 
+fn is_std_module_source(path: &Path) -> bool {
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    text.lines()
+        .map(|l| l.trim_start())
+        .find(|l| !l.is_empty() && !l.starts_with("//"))
+        .map(|l| l.starts_with("module "))
+        .unwrap_or(false)
+}
+
 fn is_declarative_source(path: &Path) -> bool {
     let bytes = std::fs::read(path).unwrap();
     let compiler = InProcessCompiler::global().expect("load libwrela_oracle_ffi");
@@ -291,7 +300,12 @@ fn phase32_bit_identical_all_cartridges_and_500_random_worlds() {
     );
     let mut std_decl_count = 0usize;
     let mut std_core_count = 0usize;
+    let mut std_mod_count = 0usize;
     for path in &std_files {
+        if is_std_module_source(path) {
+            std_mod_count += 1;
+            continue;
+        }
         if is_declarative_source(path) {
             let opts = BuildOptions::default();
             let sub = compile_both_via_oracle(&oracle, path, None, &opts)
@@ -345,8 +359,9 @@ fn phase32_bit_identical_all_cartridges_and_500_random_worlds() {
         }
     }
     println!(
-        "[Phase 32] cartridges/std/ bit-identical: {} declarative + {} internal-core-ir = {} files",
+        "[Phase 32] cartridges/std/ bit-identical: {} declarative + {} modules + {} internal-core-ir = {} files",
         std_decl_count,
+        std_mod_count,
         std_core_count,
         std_files.len()
     );

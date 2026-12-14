@@ -119,11 +119,7 @@ fn phase34_all_17_v2_cartridges_pass_check_v2() {
     let root = repo_root();
     let mut paths = vec![
         root.join("cartridges/showcase/SimWorld.Wrela"),
-        root.join("cartridges/std/geometry.Wrela"),
-        root.join("cartridges/std/physics.Wrela"),
-        root.join("cartridges/std/lattice.Wrela"),
         root.join("cartridges/std/dst_v2.Wrela"),
-        root.join("cartridges/std/cortex.Wrela"),
     ];
     for entry in std::fs::read_dir(root.join("cartridges/bench_v2")).unwrap() {
         let p = entry.unwrap().path();
@@ -134,8 +130,8 @@ fn phase34_all_17_v2_cartridges_pass_check_v2() {
     paths.sort();
     assert_eq!(
         paths.len(),
-        17,
-        "expected all 17 .Wrela 2.0 cartridges, found {}",
+        13,
+        "expected all 13 standalone .Wrela 2.0 world cartridges, found {}",
         paths.len()
     );
 

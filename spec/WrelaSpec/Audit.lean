@@ -521,3 +521,36 @@ import WrelaLang
 #print axioms WrelaLang.monomorphizeWorld_no_imports_preserves
 #print axioms WrelaLang.monomorphizeWorld_terminates_and_deterministic
 #print axioms WrelaLang.elabDeclProg_sound
+
+-- Phase 35: Unified Multi-Word `SoaLayout`, Honest `DeclEval` + `evalExactFrame`, & `CartridgeManifest`
+#print axioms WrelaLang.declLeafByteSize_pos
+#print axioms WrelaLang.flattenDeclTyCols_elemBytes_exact
+#print axioms WrelaLang.soaLayout_all_lenses_disjoint_and_inbounds
+#print axioms WrelaLang.soaLayout_elemSpan_disjoint
+#print axioms WrelaLang.soaLayout_scalar_roundtrip
+#print axioms WrelaLang.soaLayout_vec3_roundtrip
+#print axioms WrelaLang.soaLayout_fiber8_roundtrip
+#print axioms WrelaLang.soaLayout_leech24_roundtrip
+#print axioms WrelaLang.soaLayout_hv4k_roundtrip
+#print axioms WrelaLang.soaLayout_record_roundtrip
+#print axioms WrelaLang.soaLayout_enum_roundtrip
+#print axioms WrelaLang.isqrt_spec
+#print axioms WrelaLang.isqrt_mono
+#print axioms WrelaLang.cauchy_schwarz_3d_int
+#print axioms WrelaLang.sdf_step_safe_3d
+#print axioms WrelaLang.boxSdf3D_step_safe_3d
+#print axioms WrelaLang.hv4k_xor_bind_self_inverse
+#print axioms WrelaLang.hv4k_xor_bind_comm
+#print axioms WrelaLang.hv4k_bundle_maj_idemp
+#print axioms WrelaLang.hv4k_hamming_symm
+#print axioms WrelaLang.hv4k_hamming_self
+#print axioms WrelaLang.evalExactFrame_len
+#print axioms WrelaLang.evalExactFrame_deterministic
+#print axioms WrelaLang.witness_vec3_component_y
+#print axioms WrelaLang.witness_3d_sdf_los_occlusion
+#print axioms WrelaLang.witness_morton3d_4_neighbors
+#print axioms WrelaLang.witness_hv4k_vsa_ops
+#print axioms WrelaLang.witness_q15_complex_phasor
+#print axioms WrelaLang.witness_sheaf_h1_obstruction
+#print axioms WrelaLang.cartridgeManifest_codec_roundtrip
+#print axioms WrelaLang.cartridgeManifest_abiHash_deterministic

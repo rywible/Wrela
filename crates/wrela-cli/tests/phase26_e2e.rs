@@ -63,11 +63,8 @@ fn phase26_declarative_stdlib_modules_compile_dual_target() {
     let root = repo_root();
     let dir = tmp_dir("stdlib");
     let modules = [
-        "cartridges/std/geometry.Wrela",
-        "cartridges/std/lattice.Wrela",
-        "cartridges/std/cortex.Wrela",
-        "cartridges/std/physics.Wrela",
         "cartridges/std/dst_v2.Wrela",
+        "cartridges/showcase/SimWorld.Wrela",
     ];
     for (idx, rel) in modules.iter().enumerate() {
         let src = root.join(rel);

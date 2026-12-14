@@ -10,3 +10,6 @@ import WrelaLang.DeclSpanParse
 import WrelaLang.DeclRender
 import WrelaLang.DeclModule
 import WrelaLang.DeclElab
+import WrelaLang.SoaLayout
+import WrelaLang.DeclEval
+import WrelaLang.CartridgeManifest

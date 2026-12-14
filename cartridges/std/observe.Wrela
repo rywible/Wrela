@@ -1,0 +1,20 @@
+// Wrela 2.0 Standard Library - Observe (Unified Multi-Resolution Pure-Integer ObservePipe Helpers)
+module StdObserve {
+  shape canonical_scene(p: vec3<fix16>) -> fix16 {
+    let pedestal = box(192, 64, 192);
+    let orb = sphere(96);
+    eval(pedestal | orb @ move(0, 128, 0), p);
+  }
+
+  step ray_depth(orig: vec3<fix16>, dir: vec3<fix16>) -> fix16 {
+    sdf_raymarch(canonical_scene, orig, dir, 32)
+  }
+
+  step wht_quantize_fiber(f: fiber8<i16>, mask: fiber8<i16>) -> fiber8<i16> {
+    f ^ mask
+  }
+
+  step pack_sensory_leech(a: leech24, b: leech24) -> leech24 {
+    a + b
+  }
+}
