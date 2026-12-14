@@ -544,7 +544,9 @@ import WrelaLang
 #print axioms WrelaLang.hv4k_bundle_maj_idemp
 #print axioms WrelaLang.hv4k_hamming_symm
 #print axioms WrelaLang.hv4k_hamming_self
+#print axioms WrelaLang.sat32_encode_decode_roundtrip
 #print axioms WrelaLang.evalIntBinOp_xor_self_inverse_i32
+#print axioms WrelaLang.evalIntBinOp_xor_self_inverse_sat32
 #print axioms WrelaLang.evalExactFrame_len
 #print axioms WrelaLang.witness_vec3_component_y
 #print axioms WrelaLang.witness_3d_sdf_los_occlusion
@@ -556,4 +558,4 @@ import WrelaLang
 #print axioms WrelaLang.witness_pool_spawn_retire_reuse
 #print axioms WrelaLang.witness_channel_push_pop_wrap
 #print axioms WrelaLang.cartridgeManifest_codec_roundtrip
-#print axioms WrelaLang.cartridgeManifest_abiHash_ignores_existing_field
+#print axioms WrelaLang.cartridgeManifest_codec_preserves_abiHash

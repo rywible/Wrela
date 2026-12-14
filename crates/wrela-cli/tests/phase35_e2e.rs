@@ -655,3 +655,208 @@ fn phase35_review_round1_regressions() {
     // Popped empty `@input` (0) + 1 across 4 ticks = 4 (and `witness_channel_push_pop_wrap` proves full FIFO push+pop+wrap)!
     assert_eq!(vpc["probes"]["p_popped"], 4, "M8 channel pop on @input must execute cleanly: {vpc}");
 }
+
+#[test]
+fn phase35_review_round2_regressions() {
+    let tmp = TempDir::new("r2_regressions");
+
+    // CRITICAL #1 + MAJOR #4 + MINOR #5:
+    // - Negative `sat8`/`sat16`/`sat32`/`sat64` memory readback and bitwise ops (`^`, `~`, `&`, `|`)
+    // - Bit-width-aware `popcnt` (`i8`=-1 -> 8, `i16`=-1 -> 16, `i64`=-1 -> 64, `u64` 1<<40 -> 1)
+    // - Negative `permute(permute(v, 1), -1) == v`
+    // - `fix16` / `q12` saturating add & truncating-toward-zero multiply (`ArithMode.fix`)
+    let sat_src = r#"world SatBitRegress {
+  index One = fin(1);
+  index Two = fin(2);
+  clock fast = @1x;
+
+  field s8[One]  : sat8  = 0;
+  field s16[One] : sat16 = 0;
+  field s32[One] : sat32 = 0;
+  field s64[One] : sat64 = 0;
+  entity ef8[Two] { v: fiber8<sat16>; }
+  field f8_d[One] : fiber8<sat16> = 5;
+  field hv[One]  : hv4k = 77;
+  field hv_rt[One] : hv4k = 0;
+
+  dynamics d_step @fast (locality: 0, rewind: none) {
+    for o: One {
+      shear s8[o]  += -1;
+      shear s16[o] += -5;
+      shear s32[o] += -5;
+      shear s64[o] += -1;
+      shear hv_rt[o] ^= permute(permute(hv[o], 1), -1);
+    }
+    for t: Two {
+      for o: One {
+        shear ef8[t].v += if to_i32(t) == 0 { -f8_d[o] } else { f8_d[o] - f8_d[o] };
+      }
+    }
+  }
+
+  step sat32_xor_zero(x: sat32) -> sat32 { x ^ 0 }
+  step sat32_not_zero() -> sat32 { ~0 }
+  step pop_i8_neg1(x: i8) -> u32 { popcnt(x) }
+  step pop_i16_neg1(x: i16) -> u32 { popcnt(x) }
+  step pop_i64_neg1(x: i64) -> u32 { popcnt(x) }
+  step pop_u64_hi(x: u64) -> u32 { popcnt(x << 40) }
+  step fix16_sat_add(a: fix16, b: fix16) -> fix16 { a + b }
+  step fix16_neg_mul(a: fix16, b: fix16) -> fix16 { a * b }
+
+  probe p_s8   { reduce(+, 0, for o: One => s8[o]); }
+  probe p_s16  { reduce(+, 0, for o: One => s16[o]); }
+  probe p_s32  { reduce(+, 0, for o: One => s32[o]); }
+  probe p_s64  { reduce(+, 0, for o: One => s64[o]); }
+  probe p_f8_h1 { sheaf_h1(ef8[*].v, Two); }
+  probe p_sxor { sat32_xor_zero(-5); }
+  probe p_snot { sat32_not_zero(); }
+  probe p_pi8  { pop_i8_neg1(-1); }
+  probe p_pi16 { pop_i16_neg1(-1); }
+  probe p_pi64 { pop_i64_neg1(-1); }
+  probe p_pu64 { pop_u64_hi(1); }
+  probe p_fadd { fix16_sat_add(30000, 10000); }
+  probe p_fmul { fix16_neg_mul(-1, 1); }
+  probe p_perm_hamm { reduce(+, 0, for o: One => hamming(hv[o], hv_rt[o])); }
+}
+"#;
+    let sat_file = tmp.path.join("sat_bit_regress.Wrela");
+    std::fs::write(&sat_file, sat_src).unwrap();
+    let (ok_s, vs) = run_oracle_json("eval-v2", &sat_file, &["--ticks", "1"]);
+    assert!(ok_s && vs["ok"] == true, "C1/M4/M5 sat_bit regress failed: {vs}");
+    assert_eq!(vs["probes"]["p_s8"], -1, "sat8 negative readback corrupted: {vs}");
+    assert_eq!(vs["probes"]["p_s16"], -5, "sat16 negative readback corrupted: {vs}");
+    assert_eq!(vs["probes"]["p_s32"], -5, "sat32 negative readback corrupted: {vs}");
+    assert_eq!(vs["probes"]["p_s64"], -1, "sat64 negative readback corrupted: {vs}");
+    assert_eq!(vs["probes"]["p_f8_h1"], 80, "fiber8<sat16> negative readback corrupted (expected 2*8*5=80): {vs}");
+    assert_eq!(vs["probes"]["p_sxor"], -5, "sat32 XOR corrupted negative: {vs}");
+    assert_eq!(vs["probes"]["p_snot"], -1, "sat32 ~0 corrupted: {vs}");
+    assert_eq!(vs["probes"]["p_pi8"], 8, "popcnt(i8 -1) must be 8: {vs}");
+    assert_eq!(vs["probes"]["p_pi16"], 16, "popcnt(i16 -1) must be 16: {vs}");
+    assert_eq!(vs["probes"]["p_pi64"], 64, "popcnt(i64 -1) must be 64: {vs}");
+    assert_eq!(vs["probes"]["p_pu64"], 1, "popcnt(1u64 << 40) must be 1: {vs}");
+    assert_eq!(vs["probes"]["p_fadd"], 32767, "fix16 + must saturate: {vs}");
+    assert_eq!(vs["probes"]["p_fmul"], -1, "fix16 (-1)*1 must match ArithMode.fix floor-shift (>>> 8): {vs}");
+    assert_eq!(vs["probes"]["p_perm_hamm"], 0, "permute(permute(v,1),-1) must equal v: {vs}");
+
+    // MAJOR #2a + #2b:
+    // - Multi-instantiated module with `hold(...)` must NEVER alias slots across instances A and B!
+    // - `let k = c; let off = 100; shear out[c] += hold(fa[k] + off);` must propagate locals into hold refresh!
+    let mod_src = r#"module HoldMod<index D> {
+  clock fast = @1x;
+  clock slow = @4x;
+
+  field src[D] : i32 = 10 @fast;
+  field dst[D] : i32 = 0 @slow;
+
+  dynamics d_inc @fast (locality: 0, rewind: none) {
+    for c: D {
+      shear src[c] += to_i32(c) + 1;
+    }
+  }
+
+  dynamics d_sample @slow (locality: 0, rewind: none) {
+    for c: D {
+      let k = c;
+      let off = 100;
+      shear dst[c] += hold(src[k] + off);
+    }
+  }
+
+  probe sum_dst { reduce(+, 0, for c: D => dst[c]); }
+}
+"#;
+    let mod_file = tmp.path.join("hold_mod.Wrela");
+    std::fs::write(&mod_file, mod_src).unwrap();
+    let multi_src = r#"import "hold_mod.Wrela" as InstA<DomA>;
+import "hold_mod.Wrela" as InstB<DomB>;
+
+world MultiHoldRegress {
+  index DomA = fin(2);
+  index DomB = fin(4);
+}
+"#;
+    let multi_file = tmp.path.join("multi_hold.Wrela");
+    std::fs::write(&multi_file, multi_src).unwrap();
+    let inc_arg = format!("hold_mod.Wrela={}", mod_file.display());
+    let (ok_m, vm) = run_oracle_json("eval-v2", &multi_file, &["--dep", &inc_arg, "--ticks", "5"]);
+    assert!(ok_m && vm["ok"] == true, "M2 multi-hold regress failed: {vm}");
+    // For DomA = fin(2):
+    //   tick 0: hold seeded with src_init + off = 10 + 100 = 110 per cell -> sum = 220
+    //   after tick 3 (4 fast ticks): src[c] = 10 + 4*(c+1) = [14, 18]
+    //   hold refreshed with src[c] + 100 = [114, 118] -> sum = 232
+    //   tick 4: dst sum = 220 + 232 = 452!
+    // For DomB = fin(4):
+    //   tick 0: hold seeded with 110 per cell -> sum = 440
+    //   after tick 3: src[c] = [14, 18, 22, 26]
+    //   hold refreshed with src[c] + 100 = [114, 118, 122, 126] -> sum = 480
+    //   tick 4: dst sum = 440 + 480 = 920! (If InstB aliased InstA's card=2 slot, cells 2,3 would wrap to 114,118 -> 904!)
+    assert_eq!(vm["probes"]["InstA__sum_dst"], 452, "InstA hold aliased or dropped let bindings: {vm}");
+    assert_eq!(vm["probes"]["InstB__sum_dst"], 920, "InstB hold aliased with InstA or dropped let bindings: {vm}");
+
+    // MAJOR #3 + MINOR #6 + MINOR #7:
+    // - `sheaf_h1` on a pool (with only 2 of 4 slots spawned -> inactive slots 2,3 ignored!)
+    // - `sheaf_h1` on a base topology domain `Base` (non-edge!)
+    // - `when(slow)` clock firing identically to `@4x`
+    // - `ColManifest.elemMult` emitted in manifest JSON for packed `enum.__payload`!
+    let sheaf_src = r#"world SheafPoolRegress {
+  type Msg = enum { None, Big(vec3<i32>) };
+  pool Unit = active(max: 4);
+  index Edge = neighbors(Unit, radius: 1);
+  index Base = fin(3);
+  index One = fin(1);
+  clock fast = @1x;
+  clock slow = @4x;
+  clock mirror_slow = when(slow);
+
+  entity body[Unit] { belief: i32; }
+  entity node[Base] { belief: i32; }
+  field payload_f[One] : Msg = 0;
+  field mirror_hits[One] : i32 = 0 @mirror_slow;
+
+  dynamics d_setup @fast (locality: 0, rewind: none) {
+    spawn Unit(0);
+    spawn Unit(0);
+    for u: Unit {
+      shear body[u].belief += (to_i32(u) + 1) * 10;
+    }
+    for b: Base {
+      shear node[b].belief += to_i32(b) * 5;
+    }
+  }
+
+  dynamics d_mirror @mirror_slow (locality: 0, rewind: none) {
+    for o: One { shear mirror_hits[o] += 1; }
+  }
+
+  probe p_pool_h1 { sheaf_h1(body[*].belief, Edge); }
+  probe p_base_h1 { sheaf_h1(node[*].belief, Base); }
+  probe p_mirror  { reduce(+, 0, for o: One => mirror_hits[o]); }
+}
+"#;
+    let sheaf_file = tmp.path.join("sheaf_pool.Wrela");
+    std::fs::write(&sheaf_file, sheaf_src).unwrap();
+    let (ok_sh, vsh) = run_oracle_json("eval-v2", &sheaf_file, &["--ticks", "1"]);
+    assert!(ok_sh && vsh["ok"] == true, "M3/M6 sheaf/when regress failed: {vsh}");
+    // Only slots 0 (belief=10) and 1 (belief=20) are active -> edges (0,1) and (1,0) each contribute 10 -> total 20!
+    // (If inactive slot 2 with belief=0 were included, edge (1,2)+(2,1) would add 40 -> 60!)
+    assert_eq!(vsh["probes"]["p_pool_h1"], 20, "M3 pool sheaf_h1 must ignore inactive slots: {vsh}");
+    // Base topology `fin(3)` with node beliefs [0, 5, 10]: radius-1 edges (0,1),(1,0),(1,2),(2,1) -> 5+5+5+5 = 20!
+    assert_eq!(vsh["probes"]["p_base_h1"], 20, "M3 base topology sheaf_h1 must not silently return 0: {vsh}");
+    // Tick 0: `@4x` fires once -> `when(slow)` fires once!
+    assert_eq!(vsh["probes"]["p_mirror"], 1, "M6 when(clock) must follow referenced clock: {vsh}");
+    // Run 5 ticks: `@4x` fires on ticks 0 and 4 -> `when(slow)` fires 2 times!
+    let (ok_sh5, vsh5) = run_oracle_json("eval-v2", &sheaf_file, &["--ticks", "5"]);
+    assert!(ok_sh5 && vsh5["ok"] == true);
+    assert_eq!(vsh5["probes"]["p_mirror"], 2, "M6 when(clock) over 5 ticks must be 2: {vsh5}");
+
+    // Minor #7: `manifest-v2` emits `elemMult = 12` for `field.payload_f.__payload` (`vec3<i32>` = 12 B)!
+    let (ok_mf, vmf) = run_oracle_json("manifest-v2", &sheaf_file, &[]);
+    assert!(ok_mf && vmf["ok"] == true, "M7 manifest failed: {vmf}");
+    let pay_col = vmf["manifest"]["columns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "field.payload_f.__payload")
+        .expect("expected field.payload_f.__payload column");
+    assert_eq!(pay_col["elemMult"], 12, "Minor 7 expected elemMult=12 on enum.__payload: {pay_col}");
+}

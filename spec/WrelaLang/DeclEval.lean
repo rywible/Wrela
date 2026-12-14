@@ -356,6 +356,11 @@ def popcntU32 (w : UInt32) : Nat :=
       | f + 1 => go f (x / 2) (acc + x % 2)
   go 32 w.toNat 0
 
+/-- Exact bit-width-aware popcount of the low `bits` bits of `x` (8, 16, 32, or 64 bits). -/
+def popcntNat : Nat → Nat → Nat
+  | 0, _ => 0
+  | b + 1, x => (x % 2) + popcntNat b (x / 2)
+
 def hv4kPopcnt (a : Hv4kWords) : Nat :=
   a.foldl (fun acc w => acc + popcntU32 w) 0
 
@@ -497,27 +502,49 @@ def isSignedDeclTy : DeclTy → Bool
   | .i8 | .i16 | .i32 | .i64 | .sat8 | .sat16 | .sat32 | .sat64 | .fix16 | .q15 | .q12 => true
   | _ => false
 
-/-- Exact two's-complement unsigned bit-pattern in `[0, 2^(8*bytes))` for bitwise ops (`&`, `|`, `^`, `~`). -/
+/-- Exact two's-complement unsigned bit-pattern in `[0, 2^(8*bytes))` for memory & bitwise ops. -/
 def toTwosComp (ty : DeclTy) (x : Int) : Nat :=
   let mod : Int := (2 ^ (8 * declLeafByteSize ty) : Nat)
   (x.emod mod).toNat
 
-/-- Exact saturating Q15 fixed-point multiply `(a * b) >>> 15` (`WrelaCore.ArithMode.fix`). -/
+/-- Exact two's-complement decoding from an unsigned bit-pattern `u` to signed/unsigned `Int`
+    (always sign-extends `sat8`/`sat16`/`sat32`/`sat64` as well as `i8..i64` and `fix16`/`q12`/`q15`!). -/
+def fromTwosComp (ty : DeclTy) (u : Nat) : Int :=
+  match ty with
+  | .i8 | .sat8 =>
+      let v := u % 256
+      if v ≥ 128 then (v : Int) - 256 else (v : Int)
+  | .u8 => Int.ofNat (u % 256)
+  | .i16 | .sat16 | .fix16 | .q15 | .q12 =>
+      let v := u % 65536
+      if v ≥ 32768 then (v : Int) - 65536 else (v : Int)
+  | .u16 | .bam16 => Int.ofNat (u % 65536)
+  | .i32 | .sat32 =>
+      let v : Nat := u % (2 ^ 32)
+      if v ≥ 2 ^ 31 then (v : Int) - (2 ^ 32 : Int) else (v : Int)
+  | .u32 | .idx _ => Int.ofNat (u % (2 ^ 32))
+  | .i64 | .sat64 =>
+      let v : Nat := u % (2 ^ 64)
+      if v ≥ 2 ^ 63 then (v : Int) - (2 ^ 64 : Int) else (v : Int)
+  | .u64 => Int.ofNat (u % (2 ^ 64))
+  | _ => Int.ofNat u
+
+/-- Exact saturating Q15 fixed-point multiply `(a * b) / 32768` (matches `WrelaCore.ArithMode.fix`). -/
 def q15Mul (a b : Int) : Int :=
-  clampForSat .q15 ((a * b).ediv 32768)
+  clampForSat .q15 ((a * b) / 32768)
 
-/-- Exact saturating Q8.8 `fix16` multiply `(a * b) >>> 8`. -/
+/-- Exact saturating Q8.8 `fix16` multiply `(a * b) / 256` (matches `WrelaCore.ArithMode.fix`). -/
 def fix16Mul (a b : Int) : Int :=
-  clampForSat .fix16 ((a * b).ediv 256)
+  clampForSat .fix16 ((a * b) / 256)
 
-/-- Exact saturating Q4.12 `q12` multiply `(a * b) >>> 12`. -/
+/-- Exact saturating Q4.12 `q12` multiply `(a * b) / 4096` (matches `WrelaCore.ArithMode.fix`). -/
 def q12Mul (a b : Int) : Int :=
-  clampForSat .q12 ((a * b).ediv 4096)
+  clampForSat .q12 ((a * b) / 4096)
 
 /-- Complex Q15 saturating phasor multiply `(ar + i·ai) * (br + i·bi)`. -/
 def q15ComplexMul (ar ai br bi : Int) : Int × Int :=
-  (clampForSat .q15 ((ar * br - ai * bi).ediv 32768),
-   clampForSat .q15 ((ar * bi + ai * br).ediv 32768))
+  (clampForSat .q15 ((ar * br - ai * bi) / 32768),
+   clampForSat .q15 ((ar * bi + ai * br) / 32768))
 
 /-- Honest typed runtime value for `WrelaLang.DeclEval` (zero 4-byte collapsing). -/
 inductive DeclVal where
@@ -628,24 +655,56 @@ def encodeLeafVal (ty : DeclTy) (v : DeclVal) : List UInt8 :=
   | _, _ =>
       List.replicate (declLeafByteSize ty) 0
 
-/-- Decode a single leaf `DeclVal` from `declLeafByteSize ty` bytes. -/
+/-- Decode a single leaf `DeclVal` from `declLeafByteSize ty` bytes (uses two's-complement
+    sign-extension via `fromTwosComp` so negative `sat8..sat64` values round-trip identically!). -/
 def decodeLeafVal (ty : DeclTy) (bs : List UInt8) : DeclVal :=
   match ty with
   | .bool => .boolV (decodeLEBytes bs != 0)
   | .fiber8 inner =>
       let k := declLeafByteSize inner
       match decodeLaneWords k 8 bs with
-      | some ws => .fiber8V (ws.map fun (u : Nat) => maskDeclInt inner (Int.ofNat u))
+      | some ws => .fiber8V (ws.map fun (u : Nat) => fromTwosComp inner u)
       | none => .fiber8V (List.replicate 8 0)
   | .leech24 =>
       match decodeLaneWords 2 24 bs with
-      | some ws => .leech24V (ws.map fun (u : Nat) => maskDeclInt .i16 (Int.ofNat u))
+      | some ws => .leech24V (ws.map fun (u : Nat) => fromTwosComp .i16 u)
       | none => .leech24V (List.replicate 24 0)
   | .hv4k =>
       match decodeLaneWords 4 128 bs with
       | some ws => .hv4kV (ws.map UInt32.ofNat)
       | none => .hv4kV hv4kZero
-  | _ => .intV (maskDeclInt ty (decodeLEBytes bs : Int))
+  | _ => .intV (fromTwosComp ty (decodeLEBytes bs))
+
+/-- **Theorem (`sat32_encode_decode_roundtrip`)**:
+    Encoding and decoding ANY in-range signed 32-bit saturating integer (`sat32`, including
+    negatives like `-5` and `-2^31`) via `encodeLeafVal`/`decodeLeafVal` recovers the EXACT value! -/
+theorem sat32_encode_decode_roundtrip (x : Int)
+    (hlo : -(2 ^ 31 : Int) ≤ x) (hhi : x ≤ (2 ^ 31 : Int) - 1) :
+    decodeLeafVal .sat32 (encodeLeafVal .sat32 (.intV x)) = .intV x := by
+  simp only [encodeLeafVal, decodeLeafVal, declLeafByteSize, fromTwosComp]
+  congr 1
+  have h256 : (256 ^ 4 : Nat) = 2 ^ 32 := by decide
+  have h256i : ((256 ^ 4 : Nat) : Int) = (2 ^ 32 : Int) := by decide
+  have hmod_lt32 : (x.emod (2 ^ 32 : Int)).toNat < 2 ^ 32 := by
+    have hnn : (0 : Int) ≤ x.emod (2 ^ 32 : Int) := Int.emod_nonneg x (by decide)
+    have hlt : x.emod (2 ^ 32 : Int) < (2 ^ 32 : Int) := Int.emod_lt_of_pos x (by decide)
+    omega
+  simp only [decodeLEBytes_encodeLEBytes, h256, h256i, Nat.mod_eq_of_lt hmod_lt32]
+  by_cases hneg : x < 0
+  · have hsum : (0 : Int) ≤ x + (2 ^ 32 : Int) ∧ x + (2 ^ 32 : Int) < (2 ^ 32 : Int) := by omega
+    have heq : x.emod (2 ^ 32 : Int) = x + (2 ^ 32 : Int) := by
+      have h1 : x.emod (2 ^ 32 : Int) = ((x + (2 ^ 32 : Int)) + (2 ^ 32 : Int) * (-1)).emod (2 ^ 32 : Int) :=
+        congrArg (fun (z : Int) => z.emod (2 ^ 32 : Int)) (by omega)
+      rw [h1]
+      change ((x + (2 ^ 32 : Int)) + (2 ^ 32 : Int) * (-1)) % (2 ^ 32 : Int) = x + (2 ^ 32 : Int)
+      rw [Int.add_mul_emod_self_left]
+      exact Int.emod_eq_of_lt hsum.1 hsum.2
+    simp only [heq]
+    split <;> omega
+  · have heq : x.emod (2 ^ 32 : Int) = x :=
+      Int.emod_eq_of_lt (by omega) (by omega)
+    simp only [heq]
+    split <;> omega
 
 /-- Read a `u32` scalar from a named column at index `idx`. -/
 def readColU32 (lay : SoaLayout) (m : Mem) (colName : String) (idx : Nat) : Nat :=
@@ -881,6 +940,15 @@ def channelPop (types : List TypeDecl) (lay : SoaLayout) (m : Mem)
     let m2 := writeColU32 lay m1 cd.countCol 0 (cnt - 1)
     some (v, m2)
 
+/-- Non-destructive peek at the front item of a ring `channel` (used by `refreshHoldStmt` for `popChan`). -/
+def channelPeek (types : List TypeDecl) (lay : SoaLayout) (m : Mem)
+    (cd : ChannelLayoutDesc) : DeclVal :=
+  let cnt := readColU32 lay m cd.countCol 0
+  if cnt == 0 || cd.cap == 0 then defaultDeclVal 8 types cd.ty
+  else
+    let head := readColU32 lay m cd.headCol 0 % cd.cap
+    readSoaVal 16 types lay m cd.ringPrefix cd.ty head
+
 /-- Bounded `HTable` probe `ht_get` (`≤ probeBound` steps, deterministic linear probing). -/
 def htableGet (types : List TypeDecl) (lay : SoaLayout) (m : Mem)
     (hd : HTableLayoutDesc) (key : DeclVal) : DeclVal :=
@@ -1008,6 +1076,7 @@ structure EvalCtx where
   locals : List (String × DeclVal) := []
   inPrev : Bool := false -- true inside `prev(...)`
   loopFlatIdx : Nat := 0 -- flattened enclosing loop iteration index for per-cell `hold` shadow slots
+  holdPath : String := "" -- unique structural AST path matching `HoldSlotDesc.structKey`
 
 def EvalCtx.findLocal (ctx : EvalCtx) (nm : String) : Option DeclVal :=
   (ctx.locals.find? (fun p => p.1 == nm)).map (·.2)
@@ -1015,16 +1084,25 @@ def EvalCtx.findLocal (ctx : EvalCtx) (nm : String) : Option DeclVal :=
 def EvalCtx.pushLocal (ctx : EvalCtx) (nm : String) (v : DeclVal) : EvalCtx :=
   { ctx with locals := (nm, v) :: ctx.locals }
 
-/-- Resolve a `Topology` for an edge domain `Edge` (preserving exact `boundary`!). -/
-def topologyOfDom (env : ElabEnv) (edgeDom : String) : Option Topology :=
-  edgeTopologyOf env edgeDom
+def EvalCtx.childHold (ctx : EvalCtx) (tag : String) : EvalCtx :=
+  { ctx with holdPath := holdPathChild ctx.holdPath tag }
 
-/-- Compute exact local `sheaf_h1` 1-cocycle disagreement energy over witnessed `Topology.edgeList`. -/
-def computeSheafH1 (vals : List DeclVal) (topo : Topology) : Int :=
+/-- Resolve a `Topology` for an edge domain OR a base topology domain (preserving exact `boundary`!). -/
+def topologyOfDom (env : ElabEnv) (edgeDom : String) : Option Topology :=
+  match edgeTopologyOf env edgeDom with
+  | some t => some t
+  | none => env.findTopo edgeDom
+
+/-- Compute exact local `sheaf_h1` 1-cocycle disagreement energy over witnessed `Topology.edgeList`.
+    When `active? = some act`, skips any edge whose endpoint is an inactive pool slot! -/
+def computeSheafH1 (vals : List DeclVal) (topo : Topology) (active? : Option (Array Bool) := none) : Int :=
   let arr := vals.toArray
   let edges := edgeList topo.space topo.radius topo.boundary
   edges.foldl (fun acc (u, v) =>
-    if u < arr.size && v < arr.size then
+    let activeOk := match active? with
+      | none => true
+      | some act => act.getD u false && act.getD v false
+    if activeOk && u < arr.size && v < arr.size then
       let duv := match arr[u]!, arr[v]! with
         | .hv4kV a, .hv4kV b => (hv4kHamming a b : Int)
         | .intV a, .intV b => ((a - b).natAbs : Int)
@@ -1039,20 +1117,21 @@ def computeSheafH1 (vals : List DeclVal) (topo : Topology) : Int :=
     else acc) 0
 
 /-- Apply a scalar integer binary operator at exact type `ty` (non-recursive).
-    - Bitwise `&`, `|`, `^` use exact two's-complement bit-width representation (`toTwosComp`),
-      preserving bijectivity (`(x ^ y) ^ y = x`) for both signed and unsigned types.
-    - `>>` uses arithmetic floor-shift (`Int.ediv`) on signed types and logical shift on unsigned.
-    - `+|`, `-|`, `*|` saturate cleanly for BOTH signed and unsigned types (`clampForSat`).
-    - `*` on `fix16`, `q12`, `q15` applies saturating fixed-point scaling (`>>> 8`, `>>> 12`, `>>> 15`). -/
+    - Bitwise `&`, `|`, `^` use exact two's-complement bit-width representation (`toTwosComp`/`fromTwosComp`),
+      preserving bijectivity (`(x ^ y) ^ y = x`) for ALL signed, saturating (`sat8..sat64`), and unsigned types!
+    - `<<` / `>>` mask shift counts modulo operand bit-width (`8 * declLeafByteSize ty`), using arithmetic
+      floor-shift (`Int.ediv`) on signed types and logical shift on unsigned.
+    - `+`, `-`, `*` on `fix16`, `q12`, `q15` saturate and scale cleanly matching `WrelaCore.ArithMode.fix`.
+    - `+|`, `-|`, `*|` saturate cleanly for BOTH signed and unsigned types (`clampForSat`). -/
 def evalIntBinOp (op : DeclBinOp) (ty : DeclTy) (x y : Int) : Int :=
   match op with
   | .add =>
       match ty with
-      | .q15 => clampForSat .q15 (x + y)
+      | .fix16 | .q12 | .q15 => clampForSat ty (x + y)
       | _ => maskDeclInt ty (x + y)
   | .sub =>
       match ty with
-      | .q15 => clampForSat .q15 (x - y)
+      | .fix16 | .q12 | .q15 => clampForSat ty (x - y)
       | _ => maskDeclInt ty (x - y)
   | .addSat => clampForSat ty (x + y)
   | .subSat => clampForSat ty (x - y)
@@ -1070,66 +1149,92 @@ def evalIntBinOp (op : DeclBinOp) (ty : DeclTy) (x y : Int) : Int :=
       | _ => clampForSat ty (x * y)
   | .div => if y == 0 then 0 else maskDeclInt ty (x / y)
   | .mod => if y == 0 then 0 else maskDeclInt ty (x % y)
-  | .bitAnd => maskDeclInt ty (Int.ofNat (toTwosComp ty x &&& toTwosComp ty y))
-  | .bitOr  => maskDeclInt ty (Int.ofNat (toTwosComp ty x ||| toTwosComp ty y))
-  | .bitXor => maskDeclInt ty (Int.ofNat (toTwosComp ty x ^^^ toTwosComp ty y))
-  | .shl => maskDeclInt ty (x * (2 ^ (y.natAbs % 64) : Int))
+  | .bitAnd => fromTwosComp ty (toTwosComp ty x &&& toTwosComp ty y)
+  | .bitOr  => fromTwosComp ty (toTwosComp ty x ||| toTwosComp ty y)
+  | .bitXor => fromTwosComp ty (toTwosComp ty x ^^^ toTwosComp ty y)
+  | .shl =>
+      let bits := max 1 (8 * declLeafByteSize ty)
+      let sh := y.natAbs % bits
+      maskDeclInt ty (x * (2 ^ sh : Int))
   | .shr =>
-      let sh := y.natAbs % 64
+      let bits := max 1 (8 * declLeafByteSize ty)
+      let sh := y.natAbs % bits
       if isSignedDeclTy ty then
         maskDeclInt ty (x.ediv ((2 ^ sh : Nat) : Int))
       else
-        maskDeclInt ty (Int.ofNat (toTwosComp ty x / (2 ^ sh)))
+        fromTwosComp ty (toTwosComp ty x / (2 ^ sh))
   | _ => 0
+
+private theorem toTwosComp_fromTwosComp_32 (u : Nat) (hu : u < 2 ^ 32) :
+    toTwosComp .i32 (fromTwosComp .i32 u) = u := by
+  have hmod_nat : ((u : Int).emod (2 ^ 32 : Int)) = (u : Int) :=
+    Int.emod_eq_of_lt (Int.natCast_nonneg u) (by omega)
+  simp only [toTwosComp, fromTwosComp, declLeafByteSize]
+  have hpow : (((2 ^ (8 * 4) : Nat) : Int)) = (2 ^ 32 : Int) := rfl
+  rw [hpow, Nat.mod_eq_of_lt hu]
+  split
+  · have hsub : ((u : Int) - (2 ^ 32 : Int)).emod (2 ^ 32 : Int) = (u : Int) := by
+      have h1 : (u : Int) - (2 ^ 32 : Int) = (u : Int) + (2 ^ 32 : Int) * (-1) := by omega
+      rw [h1]
+      change ((u : Int) + (2 ^ 32 : Int) * (-1)) % (2 ^ 32 : Int) = (u : Int)
+      rw [Int.add_mul_emod_self_left]
+      exact hmod_nat
+    rw [hsub, Int.toNat_natCast]
+  · rw [hmod_nat, Int.toNat_natCast]
+
+private theorem toTwosComp_i32_lt (z : Int) : toTwosComp .i32 z < 2 ^ 32 := by
+  simp only [toTwosComp, declLeafByteSize]
+  have hpow : (2 ^ (8 * 4) : Nat) = 2 ^ 32 := rfl
+  rw [hpow]
+  have hnn : (0 : Int) ≤ z.emod ((2 ^ 32 : Nat) : Int) := Int.emod_nonneg z (by decide)
+  have hlt : z.emod ((2 ^ 32 : Nat) : Int) < ((2 ^ 32 : Nat) : Int) := Int.emod_lt_of_pos z (by decide)
+  omega
 
 /-- **Theorem (`evalIntBinOp_xor_self_inverse_i32`)**:
     Two's-complement `^` on `i32` is strictly self-inverse for ALL signed 32-bit integers
     (including negatives like `-5`), preserving `shear x ^= y` Landauer bijectivity! -/
 theorem evalIntBinOp_xor_self_inverse_i32 (x y : Int) (hx : maskDeclInt .i32 x = x) :
     evalIntBinOp .bitXor .i32 (evalIntBinOp .bitXor .i32 x y) y = x := by
-  have htwo32_ne : ((2 ^ 32 : Nat) : Int) ≠ 0 := by decide
-  have htwo32_pos : (0 : Int) < ((2 ^ 32 : Nat) : Int) := by decide
-  have hmod_nat : ∀ u : Nat, u < 2 ^ 32 → ((u : Int).emod (2 ^ 32 : Int)) = (u : Int) := by
-    intro u hu
-    exact Int.emod_eq_of_lt (Int.natCast_nonneg u) (by omega)
-  have hmod_mask : ∀ u : Nat, u < 2 ^ 32 →
-      toTwosComp .i32 (maskDeclInt .i32 (Int.ofNat u)) = u := by
-    intro u hu
-    simp only [toTwosComp, maskDeclInt, declLeafByteSize]
-    have hpow : (((2 ^ (8 * 4) : Nat) : Int)) = (2 ^ 32 : Int) := rfl
-    rw [hpow, Int.ofNat_eq_natCast, hmod_nat u hu, Int.toNat_natCast]
-    split
-    · have hsub : ((u : Int) - (2 ^ 32 : Int)).emod (2 ^ 32 : Int) = (u : Int) := by
-        have h1 : (u : Int) - (2 ^ 32 : Int) = (u : Int) + (2 ^ 32 : Int) * (-1) := by omega
-        rw [h1]
-        change ((u : Int) + (2 ^ 32 : Int) * (-1)) % (2 ^ 32 : Int) = (u : Int)
-        rw [Int.add_mul_emod_self_left]
-        exact hmod_nat u hu
-      rw [hsub, Int.toNat_natCast]
-    · rw [hmod_nat u hu, Int.toNat_natCast]
-  have hlt_of : ∀ z : Int, toTwosComp .i32 z < 2 ^ 32 := by
-    intro z
-    simp only [toTwosComp, declLeafByteSize]
-    have hpow : (2 ^ (8 * 4) : Nat) = 2 ^ 32 := rfl
-    rw [hpow]
-    have hnn : (0 : Int) ≤ z.emod ((2 ^ 32 : Nat) : Int) := Int.emod_nonneg z htwo32_ne
-    have hlt : z.emod ((2 ^ 32 : Nat) : Int) < ((2 ^ 32 : Nat) : Int) := Int.emod_lt_of_pos z htwo32_pos
-    omega
   have hxor_lt : (toTwosComp .i32 x ^^^ toTwosComp .i32 y) < 2 ^ 32 :=
-    Nat.xor_lt_two_pow (hlt_of x) (hlt_of y)
+    Nat.xor_lt_two_pow (toTwosComp_i32_lt x) (toTwosComp_i32_lt y)
   simp only [evalIntBinOp]
-  rw [hmod_mask _ hxor_lt]
+  rw [toTwosComp_fromTwosComp_32 _ hxor_lt]
   have hcancel : (toTwosComp .i32 x ^^^ toTwosComp .i32 y) ^^^ toTwosComp .i32 y = toTwosComp .i32 x := by
     rw [Nat.xor_assoc, Nat.xor_self, Nat.xor_zero]
   rw [hcancel]
-  have hux : toTwosComp .i32 x < 2 ^ 32 := hlt_of x
-  have heq_mask : maskDeclInt .i32 (Int.ofNat (toTwosComp .i32 x)) = maskDeclInt .i32 x := by
-    simp only [maskDeclInt, Int.ofNat_eq_natCast]
-    rw [hmod_nat _ hux, Int.toNat_natCast]
+  have hux : toTwosComp .i32 x < 2 ^ 32 := toTwosComp_i32_lt x
+  have heq_mask : fromTwosComp .i32 (toTwosComp .i32 x) = maskDeclInt .i32 x := by
+    simp only [fromTwosComp, maskDeclInt, Nat.mod_eq_of_lt hux]
     simp only [toTwosComp, declLeafByteSize]
     have hpow : (((2 ^ (8 * 4) : Nat) : Int)) = (2 ^ 32 : Int) := rfl
     simp only [hpow]
   rw [heq_mask, hx]
+
+/-- **Theorem (`evalIntBinOp_xor_self_inverse_sat32`)**:
+    Two's-complement `^` on `sat32` is strictly self-inverse for ALL in-range signed 32-bit
+    saturating integers (including negatives like `-5`), NEVER corrupting negatives to `+MAX_INT`! -/
+theorem evalIntBinOp_xor_self_inverse_sat32 (x y : Int) (hx : clampForSat .sat32 x = x) :
+    evalIntBinOp .bitXor .sat32 (evalIntBinOp .bitXor .sat32 x y) y = x := by
+  have hrange : -(2 ^ 31 : Int) ≤ x ∧ x ≤ (2 ^ 31 : Int) - 1 := by
+    simp only [clampForSat] at hx; omega
+  have hmask : maskDeclInt .i32 x = x := by
+    simp only [maskDeclInt]
+    by_cases hneg : x < 0
+    · have hsum : (0 : Int) ≤ x + (2 ^ 32 : Int) ∧ x + (2 ^ 32 : Int) < (2 ^ 32 : Int) := by omega
+      have heq : x.emod (2 ^ 32 : Int) = x + (2 ^ 32 : Int) := by
+        have h1 : x.emod (2 ^ 32 : Int) = ((x + (2 ^ 32 : Int)) + (2 ^ 32 : Int) * (-1)).emod (2 ^ 32 : Int) :=
+          congrArg (fun (z : Int) => z.emod (2 ^ 32 : Int)) (by omega)
+        rw [h1]
+        change ((x + (2 ^ 32 : Int)) + (2 ^ 32 : Int) * (-1)) % (2 ^ 32 : Int) = x + (2 ^ 32 : Int)
+        rw [Int.add_mul_emod_self_left]
+        exact Int.emod_eq_of_lt hsum.1 hsum.2
+      rw [heq]; split <;> omega
+    · have heq : x.emod (2 ^ 32 : Int) = x := Int.emod_eq_of_lt (by omega) (by omega)
+      rw [heq]; split <;> omega
+  have hsame : evalIntBinOp .bitXor .sat32 (evalIntBinOp .bitXor .sat32 x y) y =
+      evalIntBinOp .bitXor .i32 (evalIntBinOp .bitXor .i32 x y) y := rfl
+  rw [hsame]
+  exact evalIntBinOp_xor_self_inverse_i32 x y hmask
 
 /-- Apply a binary operator on two `DeclVal`s (handling scalars, componentwise `vec3`, `fiber8`,
     `leech24`, `bool`, and `q15`). -/
@@ -1217,29 +1322,29 @@ def evalTypedExpr (fuel : Nat) (ctx : EvalCtx) (m : Mem) (e : TypedExpr) : DeclV
                   | _ => (.intV 0, m)
               | _ => (.intV 0, m)
       | .vec3Lit _ et _ _ ex ey ez =>
-          let (vx, m1) := evalTypedExpr fuel' ctx m ex
-          let (vy, m2) := evalTypedExpr fuel' ctx m1 ey
-          let (vz, m3) := evalTypedExpr fuel' ctx m2 ez
+          let (vx, m1) := evalTypedExpr fuel' (ctx.childHold "x") m ex
+          let (vy, m2) := evalTypedExpr fuel' (ctx.childHold "y") m1 ey
+          let (vz, m3) := evalTypedExpr fuel' (ctx.childHold "z") m2 ez
           (.vec3V (maskDeclInt et vx.asInt) (maskDeclInt et vy.asInt) (maskDeclInt et vz.asInt), m3)
       | .binop _ ty _ _ op a b =>
-          let (va, m1) := evalTypedExpr fuel' ctx m a
-          let (vb, m2) := evalTypedExpr fuel' ctx m1 b
+          let (va, m1) := evalTypedExpr fuel' (ctx.childHold "l") m a
+          let (vb, m2) := evalTypedExpr fuel' (ctx.childHold "r") m1 b
           (evalBinOp op ty va vb, m2)
-      | .unop sp ty _ _ op a =>
+      | .unop _ ty _ _ op a =>
           match op with
           | .prev =>
-              let (va, _) := evalTypedExpr fuel' { ctx with inPrev := true } m a
+              let (va, _) := evalTypedExpr fuel' { ctx.childHold "a" with inPrev := true } m a
               (va, m)
           | .hold =>
-              match ctx.lay.findHoldSlot sp with
+              match ctx.lay.findHoldSlotByKey ctx.holdPath with
               | some slot =>
                   let idx := ctx.loopFlatIdx % max 1 slot.card
                   (readSoaVal 16 ctx.types ctx.lay m slot.colPrefix ty idx, m)
               | none =>
-                  let (va, _) := evalTypedExpr fuel' ctx m a
+                  let (va, _) := evalTypedExpr fuel' (ctx.childHold "a") m a
                   (va, m)
           | .neg =>
-              let (va, m1) := evalTypedExpr fuel' ctx m a
+              let (va, m1) := evalTypedExpr fuel' (ctx.childHold "a") m a
               let res := match va with
                 | .vec3V x y z =>
                     let inner := match ty with | .vec3 t => t | _ => .i32
@@ -1251,13 +1356,13 @@ def evalTypedExpr (fuel : Nat) (ctx : EvalCtx) (m : Mem) (e : TypedExpr) : DeclV
                 | _ => .intV (maskDeclInt ty (-va.asInt))
               (res, m1)
           | .not =>
-              let (va, m1) := evalTypedExpr fuel' ctx m a
+              let (va, m1) := evalTypedExpr fuel' (ctx.childHold "a") m a
               (.boolV (!va.asBool), m1)
           | .bitNot =>
-              let (va, m1) := evalTypedExpr fuel' ctx m a
+              let (va, m1) := evalTypedExpr fuel' (ctx.childHold "a") m a
               let notInt (t : DeclTy) (z : Int) : Int :=
                 let maskAll := 2 ^ (8 * declLeafByteSize t) - 1
-                maskDeclInt t (Int.ofNat (toTwosComp t z ^^^ maskAll))
+                fromTwosComp t (toTwosComp t z ^^^ maskAll)
               let res := match va with
                 | .fiber8V ls =>
                     let inner := match ty with | .fiber8 t => t | _ => .i16
@@ -1267,31 +1372,31 @@ def evalTypedExpr (fuel : Nat) (ctx : EvalCtx) (m : Mem) (e : TypedExpr) : DeclV
                 | _ => .intV (notInt ty va.asInt)
               (res, m1)
       | .indexGet _ ty _ _ base _ idxE =>
-          let (vi, m1) := evalTypedExpr fuel' ctx m idxE
+          let (vi, m1) := evalTypedExpr fuel' (ctx.childHold "i") m idxE
           let idx := vi.asInt.natAbs
           let v := readSoaVal 16 ctx.types ctx.lay (if ctx.inPrev then ctx.mPrev else m1) ("field." ++ base) ty idx
           (v, m1)
       | .indexGet2 _ ty _ _ base _ d2 i1E i2E =>
-          let (v1, m1) := evalTypedExpr fuel' ctx m i1E
-          let (v2, m2) := evalTypedExpr fuel' ctx m1 i2E
+          let (v1, m1) := evalTypedExpr fuel' (ctx.childHold "i1") m i1E
+          let (v2, m2) := evalTypedExpr fuel' (ctx.childHold "i2") m1 i2E
           let idx := flatProdIdx ctx.prog.env d2 v1.asInt.natAbs v2.asInt.natAbs
           let v := readSoaVal 16 ctx.types ctx.lay (if ctx.inPrev then ctx.mPrev else m2) ("field." ++ base) ty idx
           (v, m2)
       | .entityField _ ty _ _ ent _ idxE fld =>
-          let (vi, m1) := evalTypedExpr fuel' ctx m idxE
+          let (vi, m1) := evalTypedExpr fuel' (ctx.childHold "i") m idxE
           let idx := vi.asInt.natAbs
           let v := readSoaVal 16 ctx.types ctx.lay (if ctx.inPrev then ctx.mPrev else m1)
             ("entity." ++ ent ++ "." ++ fld) ty idx
           (v, m1)
       | .entityField2 _ ty _ _ ent _ d2 i1E i2E fld =>
-          let (v1, m1) := evalTypedExpr fuel' ctx m i1E
-          let (v2, m2) := evalTypedExpr fuel' ctx m1 i2E
+          let (v1, m1) := evalTypedExpr fuel' (ctx.childHold "i1") m i1E
+          let (v2, m2) := evalTypedExpr fuel' (ctx.childHold "i2") m1 i2E
           let idx := flatProdIdx ctx.prog.env d2 v1.asInt.natAbs v2.asInt.natAbs
           let v := readSoaVal 16 ctx.types ctx.lay (if ctx.inPrev then ctx.mPrev else m2)
             ("entity." ++ ent ++ "." ++ fld) ty idx
           (v, m2)
       | .fieldGet _ ty _ _ base fld =>
-          let (vb, m1) := evalTypedExpr fuel' ctx m base
+          let (vb, m1) := evalTypedExpr fuel' (ctx.childHold "i") m base
           let res := match vb with
             | .vec3V x y z =>
                 if fld == "x" then .intV x
@@ -1310,80 +1415,86 @@ def evalTypedExpr (fuel : Nat) (ctx : EvalCtx) (m : Mem) (e : TypedExpr) : DeclV
           let elems := idxs.map fun i => readSoaVal 16 ctx.types ctx.lay curMem pfx ty i
           (.arrayV elems, m)
       | .letE _ _ _ _ x vE bE =>
-          let (vv, m1) := evalTypedExpr fuel' ctx m vE
-          evalTypedExpr fuel' (ctx.pushLocal x vv) m1 bE
+          let (vv, m1) := evalTypedExpr fuel' (ctx.childHold "v") m vE
+          evalTypedExpr fuel' ((ctx.childHold "b").pushLocal x vv) m1 bE
       | .ifE _ _ _ _ cE tE eE =>
-          let (vc, m1) := evalTypedExpr fuel' ctx m cE
-          if vc.asBool then evalTypedExpr fuel' ctx m1 tE
-          else evalTypedExpr fuel' ctx m1 eE
+          let (vc, m1) := evalTypedExpr fuel' (ctx.childHold "c") m cE
+          if vc.asBool then evalTypedExpr fuel' (ctx.childHold "t") m1 tE
+          else evalTypedExpr fuel' (ctx.childHold "e") m1 eE
       | .matchE _ ty _ _ sE arms =>
-          let (vs, m1) := evalTypedExpr fuel' ctx m sE
-          let matched := arms.findSome? fun (pat, body) =>
-            match pat with
-            | .wild => some (ctx, body)
-            | .lit n => if vs.asInt == (n : Int) then some (ctx, body) else none
-            | .boolLit b => if vs.asBool == b then some (ctx, body) else none
-            | .variant vnm bind? =>
-                match vs with
-                | .enumV tag pay? =>
-                    let matchesTag : Bool := match ctx.prog.env.findVariant vnm with
-                      | some (enm, _) =>
-                          match lookupTypeDeclSoa ctx.types enm with
-                          | some (.enumT evs) => evs.findIdx (fun p => p.1 == vnm) == tag
-                          | _ => false
-                      | none => false
-                    if matchesTag then
-                      let ctx2 := match bind?, pay? with
-                        | some b, some pv => ctx.pushLocal b pv
-                        | _, _ => ctx
-                      some (ctx2, body)
-                    else none
-                | _ => none
-          match matched with
+          let (vs, m1) := evalTypedExpr fuel' (ctx.childHold "s") m sE
+          let rec findArm (ai : Nat) : List (DeclPat × TypedExpr) → Option (EvalCtx × TypedExpr)
+            | [] => none
+            | (pat, body) :: rest =>
+                let armBase := ctx.childHold ("arm" ++ toString ai)
+                match pat with
+                | .wild => some (armBase, body)
+                | .lit n => if vs.asInt == (n : Int) then some (armBase, body) else findArm (ai + 1) rest
+                | .boolLit b => if vs.asBool == b then some (armBase, body) else findArm (ai + 1) rest
+                | .variant vnm bind? =>
+                    match vs with
+                    | .enumV tag pay? =>
+                        let matchesTag : Bool := match ctx.prog.env.findVariant vnm with
+                          | some (enm, _) =>
+                              match lookupTypeDeclSoa ctx.types enm with
+                              | some (.enumT evs) => evs.findIdx (fun p => p.1 == vnm) == tag
+                              | _ => false
+                          | none => false
+                        if matchesTag then
+                          let ctx2 := match bind?, pay? with
+                            | some b, some pv => armBase.pushLocal b pv
+                            | _, _ => armBase
+                          some (ctx2, body)
+                        else findArm (ai + 1) rest
+                    | _ => findArm (ai + 1) rest
+          match findArm 0 arms with
           | some (ctxArm, bodyArm) => evalTypedExpr fuel' ctxArm m1 bodyArm
           | none => (defaultDeclVal 8 ctx.types ty, m1)
       | .repeatE _ _ _ _ maxK acc iE bE =>
-          let (vi, m1) := evalTypedExpr fuel' ctx m iE
+          let (vi, m1) := evalTypedExpr fuel' (ctx.childHold "i") m iE
+          let bCtx := ctx.childHold "b"
           (List.range maxK).foldl (fun (av, cm) _ =>
-            evalTypedExpr fuel' (ctx.pushLocal acc av) cm bE) (vi, m1)
+            evalTypedExpr fuel' (bCtx.pushLocal acc av) cm bE) (vi, m1)
       | .foldE _ _ _ _ v dom acc iE bE =>
-          let (vi, m1) := evalTypedExpr fuel' ctx m iE
+          let (vi, m1) := evalTypedExpr fuel' (ctx.childHold "i") m iE
+          let bCtx := ctx.childHold "b"
           let c := max 1 ((domainCardOf ctx.prog.env dom).getD 1)
           let idxs := match ctx.lay.pools.find? (fun pd => pd.poolName == dom) with
             | some pd => poolActiveIndices ctx.lay m1 pd
             | none => List.range ((domainCardOf ctx.prog.env dom).getD 0)
           idxs.foldl (fun (av, cm) (idx : Nat) =>
-            let ctx' := { (ctx.pushLocal v (.intV (Int.ofNat idx))).pushLocal acc av with
+            let ctx' := { (bCtx.pushLocal v (.intV (Int.ofNat idx))).pushLocal acc av with
                           loopFlatIdx := ctx.loopFlatIdx * c + idx }
             evalTypedExpr fuel' ctx' cm bE) (vi, m1)
       | .forExpr _ _ _ _ v dom bE | .soacMap _ _ _ _ v dom bE =>
+          let bCtx := ctx.childHold "b"
           let c := max 1 ((domainCardOf ctx.prog.env dom).getD 1)
           let idxs := match ctx.lay.pools.find? (fun pd => pd.poolName == dom) with
             | some pd => poolActiveIndices ctx.lay m pd
             | none => List.range ((domainCardOf ctx.prog.env dom).getD 0)
           let (revVals, mFinal) := idxs.foldl (fun (acc, cm) (idx : Nat) =>
-            let ctx' := { ctx.pushLocal v (.intV (Int.ofNat idx)) with
+            let ctx' := { bCtx.pushLocal v (.intV (Int.ofNat idx)) with
                           loopFlatIdx := ctx.loopFlatIdx * c + idx }
             let (bv, cm') := evalTypedExpr fuel' ctx' cm bE
             (bv :: acc, cm')) ([], m)
           (.arrayV revVals.reverse, mFinal)
       | .soacReduce _ ty _ _ op iE sE =>
-          let (vi, m1) := evalTypedExpr fuel' ctx m iE
-          let (vs, m2) := evalTypedExpr fuel' ctx m1 sE
+          let (vi, m1) := evalTypedExpr fuel' (ctx.childHold "i") m iE
+          let (vs, m2) := evalTypedExpr fuel' (ctx.childHold "s") m1 sE
           let elems := match vs with | .arrayV xs => xs | x => [x]
           let res := elems.foldl (fun acc x => evalSoacOp op ty acc x) vi
           (res, m2)
       | .soacScan _ ty _ _ op iE sE =>
-          let (vi, m1) := evalTypedExpr fuel' ctx m iE
-          let (vs, m2) := evalTypedExpr fuel' ctx m1 sE
+          let (vi, m1) := evalTypedExpr fuel' (ctx.childHold "i") m iE
+          let (vs, m2) := evalTypedExpr fuel' (ctx.childHold "s") m1 sE
           let elems := match vs with | .arrayV xs => xs | x => [x]
           let (_, revOut) := elems.foldl (fun (acc, out) x =>
             let nxt := evalSoacOp op ty acc x
             (nxt, nxt :: out)) (vi, [])
           (.arrayV revOut.reverse, m2)
       | .soacScatter _ ty _ _ op dst iE sE =>
-          let (vi, m1) := evalTypedExpr fuel' ctx m iE
-          let (vs, m2) := evalTypedExpr fuel' ctx m1 sE
+          let (vi, m1) := evalTypedExpr fuel' (ctx.childHold "i") m iE
+          let (vs, m2) := evalTypedExpr fuel' (ctx.childHold "s") m1 sE
           let idx := vi.asInt.natAbs
           let pfx := "field." ++ dst
           let oldV := readSoaVal 16 ctx.types ctx.lay m2 pfx ty idx
@@ -1394,17 +1505,33 @@ def evalTypedExpr (fuel : Nat) (ctx : EvalCtx) (m : Mem) (e : TypedExpr) : DeclV
           if fn == "sheaf_h1" then
             match args with
             | [sliceE, .var _ _ _ _ edgeDom] =>
-                let (vs, m1) := evalTypedExpr fuel' ctx m sliceE
-                let elems := match vs with | .arrayV xs => xs | x => [x]
+                let (elems, active?, m1) := match sliceE with
+                  | .sliceAll _ sty _ _ ent dom fld =>
+                      match ctx.lay.pools.find? (fun pd => pd.poolName == dom) with
+                      | some pd =>
+                          let pfx := "entity." ++ ent ++ "." ++ fld
+                          let rawVals := (List.range pd.maxCap).map fun i =>
+                            readSoaVal 16 ctx.types ctx.lay curMem pfx sty i
+                          let actArr := ((List.range pd.maxCap).map fun i =>
+                            readBitset ctx.lay curMem pd.activeMaskCol i).toArray
+                          (rawVals, some actArr, m)
+                      | none =>
+                          let (vs, m1) := evalTypedExpr fuel' (ctx.childHold "arg0") m sliceE
+                          let xs := match vs with | .arrayV ys => ys | y => [y]
+                          (xs, none, m1)
+                  | _ =>
+                      let (vs, m1) := evalTypedExpr fuel' (ctx.childHold "arg0") m sliceE
+                      let xs := match vs with | .arrayV ys => ys | y => [y]
+                      (xs, none, m1)
                 let energy := match topologyOfDom ctx.prog.env edgeDom with
-                  | some topo => computeSheafH1 elems topo
+                  | some topo => computeSheafH1 elems topo active?
                   | none => 0
                 (.intV (maskDeclInt ty energy), m1)
             | _ => (.intV 0, m)
           else if fn == "ht_get" then
             match args with
             | [.var _ _ _ _ tNm, keyE] =>
-                let (vk, m1) := evalTypedExpr fuel' ctx m keyE
+                let (vk, m1) := evalTypedExpr fuel' (ctx.childHold "arg1") m keyE
                 let res := match ctx.lay.htables.find? (fun hd => hd.tableName == tNm) with
                   | some hd => htableGet ctx.types ctx.lay (if ctx.inPrev then ctx.mPrev else m1) hd vk
                   | none => defaultDeclVal 8 ctx.types ty
@@ -1413,8 +1540,8 @@ def evalTypedExpr (fuel : Nat) (ctx : EvalCtx) (m : Mem) (e : TypedExpr) : DeclV
           else if fn == "ht_put" then
             match args with
             | [.var _ _ _ _ tNm, keyE, valE] =>
-                let (vk, m1) := evalTypedExpr fuel' ctx m keyE
-                let (vv, m2) := evalTypedExpr fuel' ctx m1 valE
+                let (vk, m1) := evalTypedExpr fuel' (ctx.childHold "arg1") m keyE
+                let (vv, m2) := evalTypedExpr fuel' (ctx.childHold "arg2") m1 valE
                 match ctx.lay.htables.find? (fun hd => hd.tableName == tNm) with
                 | some hd =>
                     let (ok, m3) := htablePut ctx.types ctx.lay m2 hd vk vv
@@ -1424,9 +1551,9 @@ def evalTypedExpr (fuel : Nat) (ctx : EvalCtx) (m : Mem) (e : TypedExpr) : DeclV
           else if fn == "sdf_raymarch" then
             match args with
             | [.var _ _ _ _ sNm, origE, dirE, stepsE] =>
-                let (vo, m1) := evalTypedExpr fuel' ctx m origE
-                let (vd, m2) := evalTypedExpr fuel' ctx m1 dirE
-                let (vs, m3) := evalTypedExpr fuel' ctx m2 stepsE
+                let (vo, m1) := evalTypedExpr fuel' (ctx.childHold "arg1") m origE
+                let (vd, m2) := evalTypedExpr fuel' (ctx.childHold "arg2") m1 dirE
+                let (vs, m3) := evalTypedExpr fuel' (ctx.childHold "arg3") m2 stepsE
                 let (ox, oy, oz) := vo.asVec3
                 let (dx, dy, dz) := vd.asVec3
                 let maxS := vs.asInt.natAbs
@@ -1440,9 +1567,9 @@ def evalTypedExpr (fuel : Nat) (ctx : EvalCtx) (m : Mem) (e : TypedExpr) : DeclV
                 (.intV (maskDeclInt ty dist), m3)
             | _ => (.intV (-1), m)
           else
-            let (revArgs, mA) := args.foldl (fun (acc, cm) ae =>
-              let (av, cm') := evalTypedExpr fuel' ctx cm ae
-              (av :: acc, cm')) ([], m)
+            let (revArgs, mA, _) := args.foldl (fun (acc, cm, ai) ae =>
+              let (av, cm') := evalTypedExpr fuel' (ctx.childHold ("arg" ++ toString ai)) cm ae
+              (av :: acc, cm', ai + 1)) ([], m, 0)
             let vals := revArgs.reverse
             if fn == "min" then
               match vals with | [a, b] => (evalSoacOp .min ty a b, mA) | _ => (.intV 0, mA)
@@ -1461,14 +1588,19 @@ def evalTypedExpr (fuel : Nat) (ctx : EvalCtx) (m : Mem) (e : TypedExpr) : DeclV
             else if fn == "xor_bind" then
               match vals with | [a, b] => (.hv4kV (hv4kXorBind a.asHv4k b.asHv4k), mA) | _ => (.hv4kV hv4kZero, mA)
             else if fn == "permute" then
-              match vals with | [a, k] => (.hv4kV (hv4kPermute a.asHv4k k.asInt.natAbs), mA) | _ => (.hv4kV hv4kZero, mA)
+              match vals with
+              | [a, k] => (.hv4kV (hv4kPermute a.asHv4k (k.asInt.emod 4096).toNat), mA)
+              | _ => (.hv4kV hv4kZero, mA)
             else if fn == "bundle_maj" then
               match vals with | [a, b, c] => (.hv4kV (hv4kBundleMaj a.asHv4k b.asHv4k c.asHv4k), mA) | _ => (.hv4kV hv4kZero, mA)
             else if fn == "popcnt" then
-              match vals with
-              | [.hv4kV ws] => (.intV (hv4kPopcnt ws : Int), mA)
-              | [a] => (.intV (popcntU32 (UInt32.ofNat (toTwosComp .u32 a.asInt)) : Int), mA)
-              | _ => (.intV 0, mA)
+              match vals, args with
+              | [.hv4kV ws], _ => (.intV (hv4kPopcnt ws : Int), mA)
+              | [a], [argE] =>
+                  let bits := 8 * declLeafByteSize argE.ty
+                  (.intV (popcntNat bits (toTwosComp argE.ty a.asInt) : Int), mA)
+              | [a], _ => (.intV (popcntNat 32 (toTwosComp .u32 a.asInt) : Int), mA)
+              | _, _ => (.intV 0, mA)
             else if fn == "hamming" then
               match vals with | [a, b] => (.intV (hv4kHamming a.asHv4k b.asHv4k : Int), mA) | _ => (.intV 0, mA)
             else if fn == "to_fix16" then
@@ -1508,10 +1640,10 @@ def evalTypedStmt (fuel : Nat) (ctx : EvalCtx) (m : Mem) (s : TypedDynStmt) : Ev
   | fuel' + 1 =>
       match s with
       | .letS _ _ _ x rhs =>
-          let (v, m1) := evalTypedExpr fuel' ctx m rhs
+          let (v, m1) := evalTypedExpr fuel' (ctx.childHold "rhs") m rhs
           (ctx.pushLocal x v, m1)
       | .shear _ _ _ tgt ty op rhs =>
-          let (vr, m1) := evalTypedExpr fuel' ctx m rhs
+          let (vr, m1) := evalTypedExpr fuel' (ctx.childHold "rhs") m rhs
           match tgt with
           | .varT v =>
               let old := (ctx.findLocal v).getD (defaultDeclVal 8 ctx.types ty)
@@ -1552,7 +1684,7 @@ def evalTypedStmt (fuel : Nat) (ctx : EvalCtx) (m : Mem) (s : TypedDynStmt) : Ev
               let nw := evalShearOp op ty old vr
               (ctx, writeSoaVal 16 ctx.types ctx.lay m1 pfx ty idx nw)
       | .flux _ _ _ field u v _ fty amt =>
-          let (va, m1) := evalTypedExpr fuel' ctx m amt
+          let (va, m1) := evalTypedExpr fuel' (ctx.childHold "rhs") m amt
           let iu := ((ctx.findLocal u).getD (.intV 0)).asInt.natAbs
           let iv := ((ctx.findLocal v).getD (.intV 0)).asInt.natAbs
           let pfx := "field." ++ field
@@ -1571,7 +1703,9 @@ def evalTypedStmt (fuel : Nat) (ctx : EvalCtx) (m : Mem) (s : TypedDynStmt) : Ev
           let mFinal := idxs.foldl (fun cm (idx : Nat) =>
             let bodyCtx := { ctx.pushLocal var (.intV (Int.ofNat idx)) with
                              loopFlatIdx := ctx.loopFlatIdx * c + idx }
-            let (_, cm') := body.foldl (fun (c0, mm) st => evalTypedStmt fuel' c0 mm st) (bodyCtx, cm)
+            let (_, cm', _) := body.foldl (fun (c0, mm, si) st =>
+              let (c1, mm1) := evalTypedStmt fuel' (c0.childHold ("s" ++ toString si)) mm st
+              ({ c1 with holdPath := c0.holdPath }, mm1, si + 1)) (bodyCtx, cm, 0)
             cm') m
           (ctx, mFinal)
       | .forEdge _ _ _ u v edgeDom baseDom _ body =>
@@ -1587,13 +1721,15 @@ def evalTypedStmt (fuel : Nat) (ctx : EvalCtx) (m : Mem) (s : TypedDynStmt) : Ev
             if activeOk then
               let bodyCtx := { (ctx.pushLocal u (.intV (Int.ofNat iu))).pushLocal v (.intV (Int.ofNat iv)) with
                                loopFlatIdx := ctx.loopFlatIdx * eCard + eIdx }
-              let (_, cm') := body.foldl (fun (c0, mm) st => evalTypedStmt fuel' c0 mm st) (bodyCtx, cm)
+              let (_, cm', _) := body.foldl (fun (c0, mm, si) st =>
+                let (c1, mm1) := evalTypedStmt fuel' (c0.childHold ("s" ++ toString si)) mm st
+                ({ c1 with holdPath := c0.holdPath }, mm1, si + 1)) (bodyCtx, cm, 0)
               (cm', eIdx + 1)
             else
               (cm, eIdx + 1)) (m, 0)
           (ctx, mFinal)
       | .pushChan _ _ _ ch val =>
-          let (vv, m1) := evalTypedExpr fuel' ctx m val
+          let (vv, m1) := evalTypedExpr fuel' (ctx.childHold "rhs") m val
           let m2 := match ctx.lay.channels.find? (fun cd => cd.chanName == ch) with
             | some cd => channelPush ctx.types ctx.lay m1 cd vv
             | none => m1
@@ -1606,7 +1742,7 @@ def evalTypedStmt (fuel : Nat) (ctx : EvalCtx) (m : Mem) (s : TypedDynStmt) : Ev
               | none => (ctx.pushLocal bind (defaultDeclVal 8 ctx.types cd.ty), m)
           | none => (ctx, m)
       | .spawn _ _ _ pl initE =>
-          let (_, m0) := evalTypedExpr fuel' ctx m initE
+          let (_, m0) := evalTypedExpr fuel' (ctx.childHold "rhs") m initE
           let m1 := match ctx.lay.pools.find? (fun pd => pd.poolName == pl) with
             | some pd => match poolSpawn ctx.lay m0 pd with | some (_, m') => m' | none => m0
             | none => m0
@@ -1618,11 +1754,13 @@ def evalTypedStmt (fuel : Nat) (ctx : EvalCtx) (m : Mem) (s : TypedDynStmt) : Ev
             | none => m
           (ctx, m2)
 
-/-- Evaluate whether a declared clock fires on `tick` (`@1x/@4x/@16x/@64x`, `delay(d)`, `when(cond)`). -/
-def clockFiresAt (env : ElabEnv) (types : List TypeDecl) (lay : SoaLayout) (m : Mem) (tick : Nat) :
-    ClockId → Bool
-  | .always => true
-  | .clk nm =>
+/-- Evaluate whether a declared clock fires on `tick` (`@1x/@4x/@16x/@64x`, `delay(d)`,
+    and `when(cond)` over `field`, `channel`, `clock`, or `entity`!). -/
+def clockFiresAtFuel (env : ElabEnv) (types : List TypeDecl) (lay : SoaLayout) (m : Mem) (tick : Nat) :
+    Nat → ClockId → Bool
+  | 0, _ => false
+  | _, .always => true
+  | fuel' + 1, .clk nm =>
       match env.findClock nm with
       | some .rate1x => true
       | some .rate4x => tick % 4 == 0
@@ -1632,93 +1770,168 @@ def clockFiresAt (env : ElabEnv) (types : List TypeDecl) (lay : SoaLayout) (m : 
       | some (.whenClock condVar) =>
           match env.findField condVar with
           | some fi => (readSoaVal 16 types lay m ("field." ++ condVar) fi.ty 0).asBool
-          | none => false
+          | none =>
+              match lay.channels.find? (fun cd => cd.chanName == condVar) with
+              | some cd => readColU32 lay m cd.countCol 0 > 0
+              | none =>
+                  match env.findClock condVar with
+                  | some _ => clockFiresAtFuel env types lay m tick fuel' (.clk condVar)
+                  | none =>
+                      match env.findEntity condVar with
+                      | some ei =>
+                          match lay.pools.find? (fun pd => pd.poolName == ei.dom) with
+                          | some pd => readColU32 lay m pd.countCol 0 > 0
+                          | none =>
+                              match ei.fields.head? with
+                              | some (fnm, fty) =>
+                                  (readSoaVal 16 types lay m ("entity." ++ condVar ++ "." ++ fnm) fty 0).asBool
+                              | none => false
+                      | none => false
       | none => true
 
+def clockFiresAt (env : ElabEnv) (types : List TypeDecl) (lay : SoaLayout) (m : Mem) (tick : Nat)
+    (cid : ClockId) : Bool :=
+  clockFiresAtFuel env types lay m tick 16 cid
+
 /-- Traverse an expression tree and refresh EVERY statically-allocated `hold` shadow slot
-    (including nested `hold`s and `hold` inside `call`, `indexGet*`, `entityField*`, `match`,
-    `repeat`, `fold`, `forExpr`, and all `soac*` nodes!) using the current bound loop locals
-    and `ctx.loopFlatIdx`. -/
+    keyed by `ctx.holdPath` (`HoldSlotDesc.structKey`), preserving local bindings across
+    `letE`, `matchE` (variant payload), `repeatE` (running acc), and `foldE` (running acc + var)! -/
 def refreshHoldExpr (fuel : Nat) (ctx : EvalCtx) (tick : Nat) (forceAll : Bool) :
     Nat → Mem → TypedExpr → Mem
   | 0, cm, _ => cm
   | d + 1, cm, e =>
       match e with
       | .lit _ _ _ _ _ | .boolLit _ _ _ _ | .strLit _ _ _ _ | .var _ _ _ _ _ | .sliceAll _ _ _ _ _ _ _ => cm
-      | .unop sp ty _ _ .hold inner =>
+      | .unop _ ty _ _ .hold inner =>
           -- Refresh any nested `hold`s inside `inner` first, then refresh this slot!
-          let cm0 := refreshHoldExpr fuel ctx tick forceAll d cm inner
+          let cm0 := refreshHoldExpr fuel (ctx.childHold "a") tick forceAll d cm inner
           if forceAll || clockFiresAt ctx.prog.env ctx.types ctx.lay cm0 tick inner.clk then
-            match ctx.lay.findHoldSlot sp with
+            match ctx.lay.findHoldSlotByKey ctx.holdPath with
             | some slot =>
                 let idx := ctx.loopFlatIdx % max 1 slot.card
-                let (v, _) := evalTypedExpr fuel ctx cm0 inner
+                let (v, _) := evalTypedExpr fuel (ctx.childHold "a") cm0 inner
                 writeSoaVal 16 ctx.types ctx.lay cm0 slot.colPrefix ty idx v
             | none => cm0
           else cm0
-      | .unop _ _ _ _ _ a => refreshHoldExpr fuel ctx tick forceAll d cm a
+      | .unop _ _ _ _ _ a => refreshHoldExpr fuel (ctx.childHold "a") tick forceAll d cm a
       | .vec3Lit _ _ _ _ x y z =>
-          let m1 := refreshHoldExpr fuel ctx tick forceAll d cm x
-          let m2 := refreshHoldExpr fuel ctx tick forceAll d m1 y
-          refreshHoldExpr fuel ctx tick forceAll d m2 z
+          let m1 := refreshHoldExpr fuel (ctx.childHold "x") tick forceAll d cm x
+          let m2 := refreshHoldExpr fuel (ctx.childHold "y") tick forceAll d m1 y
+          refreshHoldExpr fuel (ctx.childHold "z") tick forceAll d m2 z
       | .binop _ _ _ _ _ a b =>
-          let m1 := refreshHoldExpr fuel ctx tick forceAll d cm a
-          refreshHoldExpr fuel ctx tick forceAll d m1 b
+          let m1 := refreshHoldExpr fuel (ctx.childHold "l") tick forceAll d cm a
+          refreshHoldExpr fuel (ctx.childHold "r") tick forceAll d m1 b
       | .call _ _ _ _ _ args =>
-          args.foldl (fun acc a => refreshHoldExpr fuel ctx tick forceAll d acc a) cm
+          let (mFinal, _) := args.foldl (fun (acc, ai) a =>
+            (refreshHoldExpr fuel (ctx.childHold ("arg" ++ toString ai)) tick forceAll d acc a, ai + 1)) (cm, 0)
+          mFinal
       | .indexGet _ _ _ _ _ _ i | .entityField _ _ _ _ _ _ i _ | .fieldGet _ _ _ _ i _ =>
-          refreshHoldExpr fuel ctx tick forceAll d cm i
+          refreshHoldExpr fuel (ctx.childHold "i") tick forceAll d cm i
       | .indexGet2 _ _ _ _ _ _ _ i1 i2 | .entityField2 _ _ _ _ _ _ _ i1 i2 _ =>
-          let m1 := refreshHoldExpr fuel ctx tick forceAll d cm i1
-          refreshHoldExpr fuel ctx tick forceAll d m1 i2
+          let m1 := refreshHoldExpr fuel (ctx.childHold "i1") tick forceAll d cm i1
+          refreshHoldExpr fuel (ctx.childHold "i2") tick forceAll d m1 i2
       | .letE _ _ _ _ x v b =>
-          let m1 := refreshHoldExpr fuel ctx tick forceAll d cm v
-          let (vv, _) := evalTypedExpr fuel ctx m1 v
-          refreshHoldExpr fuel (ctx.pushLocal x vv) tick forceAll d m1 b
+          let m1 := refreshHoldExpr fuel (ctx.childHold "v") tick forceAll d cm v
+          let (vv, _) := evalTypedExpr fuel (ctx.childHold "v") m1 v
+          refreshHoldExpr fuel ((ctx.childHold "b").pushLocal x vv) tick forceAll d m1 b
       | .ifE _ _ _ _ c t f =>
-          let m1 := refreshHoldExpr fuel ctx tick forceAll d cm c
-          let m2 := refreshHoldExpr fuel ctx tick forceAll d m1 t
-          refreshHoldExpr fuel ctx tick forceAll d m2 f
+          let m1 := refreshHoldExpr fuel (ctx.childHold "c") tick forceAll d cm c
+          let m2 := refreshHoldExpr fuel (ctx.childHold "t") tick forceAll d m1 t
+          refreshHoldExpr fuel (ctx.childHold "e") tick forceAll d m2 f
       | .matchE _ _ _ _ s arms =>
-          let m1 := refreshHoldExpr fuel ctx tick forceAll d cm s
-          arms.foldl (fun acc (_, ae) => refreshHoldExpr fuel ctx tick forceAll d acc ae) m1
-      | .repeatE _ _ _ _ _ _ i b =>
-          let m1 := refreshHoldExpr fuel ctx tick forceAll d cm i
-          refreshHoldExpr fuel ctx tick forceAll d m1 b
+          let m1 := refreshHoldExpr fuel (ctx.childHold "s") tick forceAll d cm s
+          let (vs, _) := evalTypedExpr fuel (ctx.childHold "s") m1 s
+          let (mFinal, _) := arms.foldl (fun (acc, ai) (pat, ae) =>
+            let armBase := ctx.childHold ("arm" ++ toString ai)
+            let armCtx := match pat with
+              | .variant vnm (some bnm) =>
+                  match vs with
+                  | .enumV tag (some pv) =>
+                      let matchesTag : Bool := match ctx.prog.env.findVariant vnm with
+                        | some (enm, _) =>
+                            match lookupTypeDeclSoa ctx.types enm with
+                            | some (.enumT evs) => evs.findIdx (fun p => p.1 == vnm) == tag
+                            | _ => false
+                        | none => false
+                      if matchesTag then armBase.pushLocal bnm pv
+                      else
+                        let dty := match ctx.prog.env.findVariant vnm with
+                          | some (_, some pty) => pty | _ => .i32
+                        armBase.pushLocal bnm (defaultDeclVal 8 ctx.types dty)
+                  | _ =>
+                      let dty := match ctx.prog.env.findVariant vnm with
+                        | some (_, some pty) => pty | _ => .i32
+                      armBase.pushLocal bnm (defaultDeclVal 8 ctx.types dty)
+              | _ => armBase
+            (refreshHoldExpr fuel armCtx tick forceAll d acc ae, ai + 1)) (m1, 0)
+          mFinal
+      | .repeatE _ _ _ _ maxK acc i b =>
+          let m1 := refreshHoldExpr fuel (ctx.childHold "i") tick forceAll d cm i
+          let (vi, _) := evalTypedExpr fuel (ctx.childHold "i") m1 i
+          let bCtx := ctx.childHold "b"
+          let (_, mFinal) := (List.range (max 1 maxK)).foldl (fun (curAcc, mm) _ =>
+            let iterCtx := bCtx.pushLocal acc curAcc
+            let mm1 := refreshHoldExpr fuel iterCtx tick forceAll d mm b
+            let (nextAcc, _) := evalTypedExpr fuel iterCtx mm1 b
+            (nextAcc, mm1)) (vi, m1)
+          mFinal
       | .foldE _ _ _ _ v dom acc i b =>
-          let m1 := refreshHoldExpr fuel ctx tick forceAll d cm i
+          let m1 := refreshHoldExpr fuel (ctx.childHold "i") tick forceAll d cm i
           let c := max 1 ((domainCardOf ctx.prog.env dom).getD 1)
-          let (vi, _) := evalTypedExpr fuel ctx m1 i
-          (List.range c).foldl (fun mm idx =>
-            let ctx' := { (ctx.pushLocal v (.intV (Int.ofNat idx))).pushLocal acc vi with
+          let (vi, _) := evalTypedExpr fuel (ctx.childHold "i") m1 i
+          let bCtx := ctx.childHold "b"
+          let (_, mFinal) := (List.range c).foldl (fun (curAcc, mm) idx =>
+            let ctx' := { (bCtx.pushLocal v (.intV (Int.ofNat idx))).pushLocal acc curAcc with
                           loopFlatIdx := ctx.loopFlatIdx * c + idx }
-            refreshHoldExpr fuel ctx' tick forceAll d mm b) m1
+            let mm1 := refreshHoldExpr fuel ctx' tick forceAll d mm b
+            let (nextAcc, _) := evalTypedExpr fuel ctx' mm1 b
+            (nextAcc, mm1)) (vi, m1)
+          mFinal
       | .forExpr _ _ _ _ v dom b | .soacMap _ _ _ _ v dom b =>
           let c := max 1 ((domainCardOf ctx.prog.env dom).getD 1)
+          let bCtx := ctx.childHold "b"
           (List.range c).foldl (fun mm idx =>
-            let ctx' := { ctx.pushLocal v (.intV (Int.ofNat idx)) with
+            let ctx' := { bCtx.pushLocal v (.intV (Int.ofNat idx)) with
                           loopFlatIdx := ctx.loopFlatIdx * c + idx }
             refreshHoldExpr fuel ctx' tick forceAll d mm b) cm
       | .soacReduce _ _ _ _ _ i s | .soacScan _ _ _ _ _ i s | .soacScatter _ _ _ _ _ _ i s =>
-          let m1 := refreshHoldExpr fuel ctx tick forceAll d cm i
-          refreshHoldExpr fuel ctx tick forceAll d m1 s
+          let m1 := refreshHoldExpr fuel (ctx.childHold "i") tick forceAll d cm i
+          refreshHoldExpr fuel (ctx.childHold "s") tick forceAll d m1 s
 
-/-- Traverse statements (iterating EVERY cell of `forEach` and EVERY edge of `forEdge`) to refresh
-    per-cell `hold` shadow slots in `Segment.state`. -/
+/-- Traverse statements (iterating EVERY cell of `forEach` and EVERY edge of `forEdge`, AND
+    threading `EvalCtx` across `letS` and `popChan`!) to refresh per-cell `hold` shadow slots. -/
 def refreshHoldStmt (fuel : Nat) (ctx : EvalCtx) (tick : Nat) (forceAll : Bool) :
-    Nat → Mem → TypedDynStmt → Mem
-  | 0, cm, _ => cm
+    Nat → Mem → TypedDynStmt → EvalCtx × Mem
+  | 0, cm, _ => (ctx, cm)
   | d + 1, cm, st =>
       match st with
-      | .letS _ _ _ _ rhs | .shear _ _ _ _ _ _ rhs | .flux _ _ _ _ _ _ _ _ rhs
-      | .pushChan _ _ _ _ rhs | .spawn _ _ _ _ rhs =>
-          refreshHoldExpr fuel ctx tick forceAll 64 cm rhs
+      | .letS _ _ _ x rhs =>
+          let rCtx := ctx.childHold "rhs"
+          let m1 := refreshHoldExpr fuel rCtx tick forceAll 64 cm rhs
+          let (vv, _) := evalTypedExpr fuel rCtx m1 rhs
+          (ctx.pushLocal x vv, m1)
+      | .shear _ _ _ tgt ty op rhs =>
+          let rCtx := ctx.childHold "rhs"
+          let m1 := refreshHoldExpr fuel rCtx tick forceAll 64 cm rhs
+          match tgt with
+          | .varT v =>
+              let (vr, _) := evalTypedExpr fuel rCtx m1 rhs
+              let old := (ctx.findLocal v).getD (defaultDeclVal 8 ctx.types ty)
+              let nw := evalShearOp op ty old vr
+              (ctx.pushLocal v nw, m1)
+          | _ => (ctx, m1)
+      | .flux _ _ _ _ _ _ _ _ rhs | .pushChan _ _ _ _ rhs | .spawn _ _ _ _ rhs =>
+          (ctx, refreshHoldExpr fuel (ctx.childHold "rhs") tick forceAll 64 cm rhs)
       | .forEach _ _ _ var dom body =>
           let c := max 1 ((domainCardOf ctx.prog.env dom).getD 1)
-          (List.range c).foldl (fun mm idx =>
+          let mFinal := (List.range c).foldl (fun mm idx =>
             let bodyCtx := { ctx.pushLocal var (.intV (Int.ofNat idx)) with
                              loopFlatIdx := ctx.loopFlatIdx * c + idx }
-            body.foldl (fun m0 s => refreshHoldStmt fuel bodyCtx tick forceAll d m0 s) mm) cm
+            let (_, mm', _) := body.foldl (fun (c0, m0, si) s =>
+              let (c1, m1) := refreshHoldStmt fuel (c0.childHold ("s" ++ toString si)) tick forceAll d m0 s
+              ({ c1 with holdPath := c0.holdPath }, m1, si + 1)) (bodyCtx, mm, 0)
+            mm') cm
+          (ctx, mFinal)
       | .forEdge _ _ _ u v edgeDom _ _ body =>
           let edges := match topologyOfDom ctx.prog.env edgeDom with
             | some topo => edgeList topo.space topo.radius topo.boundary
@@ -1727,19 +1940,40 @@ def refreshHoldStmt (fuel : Nat) (ctx : EvalCtx) (tick : Nat) (forceAll : Bool) 
           let (mFinal, _) := edges.foldl (fun (mm, eIdx) (iu, iv) =>
             let bodyCtx := { (ctx.pushLocal u (.intV (Int.ofNat iu))).pushLocal v (.intV (Int.ofNat iv)) with
                              loopFlatIdx := ctx.loopFlatIdx * eCard + eIdx }
-            let mm' := body.foldl (fun m0 s => refreshHoldStmt fuel bodyCtx tick forceAll d m0 s) mm
+            let (_, mm', _) := body.foldl (fun (c0, m0, si) s =>
+              let (c1, m1) := refreshHoldStmt fuel (c0.childHold ("s" ++ toString si)) tick forceAll d m0 s
+              ({ c1 with holdPath := c0.holdPath }, m1, si + 1)) (bodyCtx, mm, 0)
             (mm', eIdx + 1)) (cm, 0)
-          mFinal
-      | .popChan _ _ _ _ _ _ | .retire _ _ _ _ _ => cm
+          (ctx, mFinal)
+      | .popChan _ _ _ bind ch _ =>
+          let v := match ctx.lay.channels.find? (fun cd => cd.chanName == ch) with
+            | some cd => channelPeek ctx.types ctx.lay cm cd
+            | none => .intV 0
+          (ctx.pushLocal bind v, cm)
+      | .retire _ _ _ _ _ => (ctx, cm)
 
 /-- Refresh all `hold` shadow slots across `dynamics`, `laws`, and `probes` in `Segment.state`. -/
 def refreshHoldSlots (fuel : Nat) (p : TypedDeclProg) (types : List TypeDecl) (lay : SoaLayout)
     (m : Mem) (tick : Nat) (forceAll : Bool := false) : Mem :=
-  let initCtx : EvalCtx := { prog := p, types := types, lay := lay, mPrev := m }
-  let m1 := p.dynamics.foldl (fun cm d =>
-    d.body.foldl (fun mm st => refreshHoldStmt fuel initCtx tick forceAll 32 mm st) cm) m
-  let m2 := p.laws.foldl (fun cm lw => refreshHoldExpr fuel initCtx tick forceAll 64 cm lw.expr) m1
-  p.probes.foldl (fun cm pr => refreshHoldExpr fuel initCtx tick forceAll 64 cm pr.expr) m2
+  let (m1, _) := p.dynamics.foldl (fun (cm, di) d =>
+    let rootCtx : EvalCtx :=
+      { prog := p, types := types, lay := lay, mPrev := cm,
+        holdPath := "dyn:" ++ d.name ++ "#" ++ toString di }
+    let (_, cm', _) := d.body.foldl (fun (c0, mm, si) st =>
+      let (c1, mm1) := refreshHoldStmt fuel (c0.childHold ("s" ++ toString si)) tick forceAll 32 mm st
+      ({ c1 with holdPath := c0.holdPath }, mm1, si + 1)) (rootCtx, cm, 0)
+    (cm', di + 1)) (m, 0)
+  let (m2, _) := p.laws.foldl (fun (cm, li) lw =>
+    let rootCtx : EvalCtx :=
+      { prog := p, types := types, lay := lay, mPrev := cm,
+        holdPath := "law:" ++ lw.name ++ "#" ++ toString li }
+    (refreshHoldExpr fuel rootCtx tick forceAll 64 cm lw.expr, li + 1)) (m1, 0)
+  let (m3, _) := p.probes.foldl (fun (cm, pi) pr =>
+    let rootCtx : EvalCtx :=
+      { prog := p, types := types, lay := lay, mPrev := cm,
+        holdPath := "probe:" ++ pr.name ++ "#" ++ toString pi }
+    (refreshHoldExpr fuel rootCtx tick forceAll 64 cm pr.expr, pi + 1)) (m2, 0)
+  m3
 
 /-- Allocate a zero-initialized `WrelaCore.Mem` matching `L : MemoryLayout`. -/
 def zeroMemForLayout (L : MemoryLayout) : Mem where
@@ -1785,13 +2019,17 @@ def evalDeclStep (p : TypedDeclProg) (lay : SoaLayout) (m : Mem) (fuel : Nat := 
     Mem × BitVec 64 :=
   let types : List TypeDecl := p.raw.items.filterMap fun | .typeDecl d => some d | _ => none
   let tick := (tickLens.read m).map BitVec.toNat |>.getD 0
-  let mAfterDyn := p.dynamics.foldl (fun cm d =>
+  let (mAfterDyn, _) := p.dynamics.foldl (fun (cm, di) d =>
     if clockFiresAt p.env types lay cm tick (.clk d.clk) then
-      let ctx : EvalCtx := { prog := p, types := types, lay := lay, mPrev := cm }
-      let (_, cm') := d.body.foldl (fun (c, mm) st => evalTypedStmt fuel c mm st) (ctx, cm)
-      cm'
+      let ctx : EvalCtx :=
+        { prog := p, types := types, lay := lay, mPrev := cm,
+          holdPath := "dyn:" ++ d.name ++ "#" ++ toString di }
+      let (_, cm', _) := d.body.foldl (fun (c, mm, si) st =>
+        let (c1, mm1) := evalTypedStmt fuel (c.childHold ("s" ++ toString si)) mm st
+        ({ c1 with holdPath := c.holdPath }, mm1, si + 1)) (ctx, cm, 0)
+      (cm', di + 1)
     else
-      cm) m
+      (cm, di + 1)) (m, 0)
   let mAfterHold := refreshHoldSlots fuel p types lay mAfterDyn tick false
   let mNext := (tickLens.write mAfterHold (BitVec.ofNat 32 (tick + 1))).getD mAfterHold
   (mNext, stateHash mNext)
@@ -1800,15 +2038,23 @@ def evalDeclStep (p : TypedDeclProg) (lay : SoaLayout) (m : Mem) (fuel : Nat := 
 def evalProbes (p : TypedDeclProg) (lay : SoaLayout) (m : Mem) (fuel : Nat := 1024) :
     List (String × DeclVal) :=
   let types : List TypeDecl := p.raw.items.filterMap fun | .typeDecl d => some d | _ => none
-  let ctx : EvalCtx := { prog := p, types := types, lay := lay, mPrev := m }
-  p.probes.map fun pr => (pr.name, (evalTypedExpr fuel ctx m pr.expr).1)
+  let (revOut, _) := p.probes.foldl (fun (acc, pi) pr =>
+    let ctx : EvalCtx :=
+      { prog := p, types := types, lay := lay, mPrev := m,
+        holdPath := "probe:" ++ pr.name ++ "#" ++ toString pi }
+    ((pr.name, (evalTypedExpr fuel ctx m pr.expr).1) :: acc, pi + 1)) ([], 0)
+  revOut.reverse
 
 /-- Evaluate all named `law` declarations on a given memory state. -/
 def evalLaws (p : TypedDeclProg) (lay : SoaLayout) (m : Mem) (fuel : Nat := 1024) :
     List (String × Bool) :=
   let types : List TypeDecl := p.raw.items.filterMap fun | .typeDecl d => some d | _ => none
-  let ctx : EvalCtx := { prog := p, types := types, lay := lay, mPrev := m }
-  p.laws.map fun lw => (lw.name, (evalTypedExpr fuel ctx m lw.expr).1.asBool)
+  let (revOut, _) := p.laws.foldl (fun (acc, li) lw =>
+    let ctx : EvalCtx :=
+      { prog := p, types := types, lay := lay, mPrev := m,
+        holdPath := "law:" ++ lw.name ++ "#" ++ toString li }
+    ((lw.name, (evalTypedExpr fuel ctx m lw.expr).1.asBool) :: acc, li + 1)) ([], 0)
+  revOut.reverse
 
 /-! ## 9. Pure-Integer Reference Pixel Evaluator (`evalExactFrame`) -/
 
@@ -2025,23 +2271,42 @@ theorem witness_hv4k_vsa_ops :
     omega
 
 /-- Anti-vacuity witness 5: `q15` complex phasor multiply preserves unit magnitude (`i * i = -1`),
-    `fix16` Q8.8 (`1.0 * 1.0 = 1.0`), `q12` Q4.12 (`1.0 * 1.0 = 1.0`), and unsigned `u8` saturating ops. -/
+    `fix16`/`q12` saturating add & multiply, negative `sat8..sat64` two's-complement encode/decode
+    and bitwise XOR, bit-width-aware `popcntNat`, and signed `>>`. -/
 theorem witness_q15_complex_phasor :
     let (re, im) := q15ComplexMul 0 32767 0 32767
     re < -32760 ∧ im = 0 ∧
     evalIntBinOp .mul .fix16 256 256 = 256 ∧
+    evalIntBinOp .mul .fix16 (-1) 1 = -1 ∧
+    evalIntBinOp .add .fix16 30000 10000 = 32767 ∧
     evalIntBinOp .mul .q12 4096 4096 = 4096 ∧
     evalIntBinOp .addSat .u8 250 20 = 255 ∧
     evalIntBinOp .subSat .u8 250 255 = 0 ∧
     evalIntBinOp .bitXor .i32 (-5) 0 = -5 ∧
+    evalIntBinOp .bitXor .sat32 (-5) 0 = -5 ∧
+    decodeLeafVal .sat8 (encodeLeafVal .sat8 (.intV (-1))) == .intV (-1) ∧
+    decodeLeafVal .sat16 (encodeLeafVal .sat16 (.intV (-5))) == .intV (-5) ∧
+    decodeLeafVal .sat32 (encodeLeafVal .sat32 (.intV (-5))) == .intV (-5) ∧
+    decodeLeafVal .sat64 (encodeLeafVal .sat64 (.intV (-1))) == .intV (-1) ∧
+    popcntNat 8 (toTwosComp .i8 (-1)) = 8 ∧
+    popcntNat 16 (toTwosComp .i16 (-1)) = 16 ∧
+    popcntNat 64 (toTwosComp .i64 (-1)) = 64 ∧
+    popcntNat 64 (toTwosComp .u64 ((1 : Int) * (2 ^ 40 : Int))) = 1 ∧
     evalIntBinOp .shr .i32 (-1) 1 = -1 := by decide
 
-/-- Anti-vacuity witness 6: `sheaf_h1` is `0` on globally consistent beliefs and `> 0` on cyclic disagreement. -/
+/-- Anti-vacuity witness 6: `sheaf_h1` is `0` on globally consistent beliefs, `> 0` on disagreement,
+    AND strictly respects raw pool slot active masks (ignoring retired slot `0` with value `1000`
+    while measuring active edge `(1, 2)` + `(2, 1)` = `20`!). -/
 theorem witness_sheaf_h1_obstruction :
     let topo : Topology := { name := "E", space := .fin 3, radius := 1 }
     let consistent : List DeclVal := [.intV 7, .intV 7, .intV 7]
     let obstructed : List DeclVal := [.intV 1, .intV 5, .intV 9]
-    computeSheafH1 consistent topo = 0 ∧ computeSheafH1 obstructed topo > 0 := by decide
+    let poolTopo : Topology := { name := "PE", space := .fin 4, radius := 1 }
+    let poolVals : List DeclVal := [.intV 1000, .intV 10, .intV 20, .intV 999]
+    let poolActive : Array Bool := #[false, true, true, false]
+    computeSheafH1 consistent topo = 0 ∧
+    computeSheafH1 obstructed topo > 0 ∧
+    computeSheafH1 poolVals poolTopo (some poolActive) = 20 := by decide
 
 /-- Anti-vacuity witness 7: bounded `HTable` `htablePut` / `htableGet` (hit, update, miss, AND probe-bound overflow). -/
 theorem witness_htable_put_get_and_overflow :

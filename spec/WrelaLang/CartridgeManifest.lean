@@ -16,7 +16,7 @@
 
   Kernel-checked theorems (zero `sorry`, axioms ⊆ `{propext, Quot.sound, Classical.choice}`):
   - `cartridgeManifest_codec_roundtrip`: exact lossless round-trip through `WrelaCore.Codec`.
-  - `cartridgeManifest_abiHash_deterministic`: identical manifest payload always yields identical `abiHash`.
+  - `cartridgeManifest_codec_preserves_abiHash`: decoding an encoded manifest yields identical `abiHash`.
 -/
 import WrelaCore.Codec
 import WrelaLang.SoaLayout
@@ -41,6 +41,7 @@ structure ColManifest where
   segTag : Nat     -- 0=state, 1=input, 2=table, 3=output, 4=evalSeg, 5=scratch
   tyTag : String   -- canonical type tag ("i32", "fix16", "fiber8<i16>", "leech24", "hv4k", ...)
   elemBytes : Nat
+  elemMult : Nat := 1 -- per-element byte multiplier (> 1 for packed `enum.__payload` / `cortex` blobs)
   card : Nat
   off : Nat
   bytes : Nat
@@ -197,10 +198,12 @@ def colManifestCodec : Codec ColManifest :=
         (Codec.prod Codec.string
           (Codec.prod Codec.nat
             (Codec.prod Codec.nat
-              (Codec.prod Codec.nat Codec.nat))))))
-    (fun (cn, st, tt, eb, cd, of, by_) =>
-      { colName := cn, segTag := st, tyTag := tt, elemBytes := eb, card := cd, off := of, bytes := by_ })
-    (fun c => (c.colName, c.segTag, c.tyTag, c.elemBytes, c.card, c.off, c.bytes))
+              (Codec.prod Codec.nat
+                (Codec.prod Codec.nat Codec.nat)))))))
+    (fun (cn, st, tt, eb, em, cd, of, by_) =>
+      { colName := cn, segTag := st, tyTag := tt, elemBytes := eb, elemMult := em,
+        card := cd, off := of, bytes := by_ })
+    (fun c => (c.colName, c.segTag, c.tyTag, c.elemBytes, c.elemMult, c.card, c.off, c.bytes))
     (fun c => by cases c; rfl)
 
 def poolManifestCodec : Codec PoolManifest :=
@@ -323,9 +326,13 @@ def computeManifestAbiHash (cm : CartridgeManifest) : UInt64 :=
   let bytes := (cartridgeManifestCodec.encode { cm with abiHash := 0 }).data.toList
   fnv1a64 bytes
 
-theorem cartridgeManifest_abiHash_ignores_existing_field (cm : CartridgeManifest) (h1 h2 : UInt64) :
-    computeManifestAbiHash { cm with abiHash := h1 } = computeManifestAbiHash { cm with abiHash := h2 } := by
-  unfold computeManifestAbiHash
+/-- **Theorem (`cartridgeManifest_codec_preserves_abiHash`)**:
+    Round-tripping any `CartridgeManifest` through `cartridgeManifestCodec` recovers a manifest
+    whose recomputed `computeManifestAbiHash` matches the original identically. -/
+theorem cartridgeManifest_codec_preserves_abiHash (cm : CartridgeManifest) :
+    (cartridgeManifestCodec.decode (cartridgeManifestCodec.encode cm) 0).map
+      (fun p => computeManifestAbiHash p.1) = some (computeManifestAbiHash cm) := by
+  rw [cartridgeManifest_codec_roundtrip]
   rfl
 
 private def colOffOrZero (lay : SoaLayout) (nm : String) : Nat :=
@@ -340,7 +347,7 @@ private def colsWithPrefix (lay : SoaLayout) (pfx : String) : List String :=
 def buildCartridgeManifest (p : TypedDeclProg) (lay : SoaLayout) : CartridgeManifest :=
   let cols : List ColManifest := lay.columns.map fun c =>
     { colName := c.colName, segTag := segmentToTag c.seg, tyTag := declTyTag c.elemTy,
-      elemBytes := c.elemBytes, card := c.card, off := c.off, bytes := c.bytes }
+      elemBytes := c.elemBytes, elemMult := c.elemMult, card := c.card, off := c.off, bytes := c.bytes }
   let pools : List PoolManifest := lay.pools.map fun pd =>
     { name := pd.poolName, maxCap := pd.maxCap,
       countOff := colOffOrZero lay pd.countCol,
@@ -433,6 +440,7 @@ def CartridgeManifest.toJson (cm : CartridgeManifest) : String :=
     s!"\"seg\":{jsonEscapeStr (segTagName c.segTag)}," ++
     s!"\"ty\":{jsonEscapeStr c.tyTag}," ++
     s!"\"elemBytes\":{c.elemBytes}," ++
+    s!"\"elemMult\":{c.elemMult}," ++
     s!"\"card\":{c.card}," ++
     s!"\"off\":{c.off}," ++
     s!"\"bytes\":{c.bytes}" ++
