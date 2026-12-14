@@ -1647,6 +1647,7 @@ def checkDeclCmd (args : List String) : IO UInt32 := do
                     ",\"world\":\"" ++ escapeJson prog.name ++
                     "\",\"envOk\":" ++ boolStr rep.envOk ++
                     ",\"indexBoundsOk\":" ++ boolStr rep.indexBoundsOk ++
+                    ",\"stepPurityOk\":" ++ boolStr rep.stepPurityOk ++
                     ",\"clocksOk\":" ++ boolStr rep.clocksOk ++
                     ",\"shearOk\":" ++ boolStr rep.shearOk ++
                     ",\"fluxOk\":" ++ boolStr rep.fluxOk ++
