@@ -546,171 +546,200 @@ def buildClockCtx (p : DeclProg) : ClockCtx :=
     | .dynamicsDecl d => collectWrittenClocks d.body d.clk
     | _ => []
 
--- Check whether every identifier/field/entity access inside `e` matches `curClk`
--- unless explicitly lifted via `hold (...)` (Lustre multi-rate clock rule).
+-- Check whether every state/variable access inside `e` matches `curClk` unless explicitly
+-- lifted via `hold (...)` (Lustre multi-rate clock rule).
+-- `stateClk` holds the IMMUTABLE field / entity-field clocks from `buildClockCtx` (never shadowed
+-- by local `let`/`for`/`match` binders); `varClk` tracks local variable clocks only.
 mutual
-def checkExprClock (cctx : ClockCtx) (curClk : String) : DeclExpr → Bool
+def checkExprClock (stateClk varClk : ClockCtx) (curClk : String) : DeclExpr → Bool
   | .lit _ | .boolLit _ | .strLit _ => true
   | .var x =>
-      match cctx.lookup x with
-      | none => true
-      | some c => c == curClk
+      match varClk.lookup x with
+      | some c => c == "" || c == curClk
+      | none =>
+          match stateClk.lookup x with
+          | none => true
+          | some c => c == curClk
   | .vec3Lit x y z =>
-      checkExprClock cctx curClk x && checkExprClock cctx curClk y && checkExprClock cctx curClk z
-  | .binop _ a b => checkExprClock cctx curClk a && checkExprClock cctx curClk b
+      checkExprClock stateClk varClk curClk x &&
+      checkExprClock stateClk varClk curClk y &&
+      checkExprClock stateClk varClk curClk z
+  | .binop _ a b => checkExprClock stateClk varClk curClk a && checkExprClock stateClk varClk curClk b
   | .unop .hold a =>
       -- Explicit Lustre `hold` clock-domain crossing: allows reading a sub-expression on
       -- ANY single consistent source clock and holding its latest value into `curClk`.
-      match exprClockOf cctx a with
-      | some srcClk => checkExprClock cctx srcClk a
-      | none => checkExprClock cctx curClk a
-  | .unop _ a => checkExprClock cctx curClk a
-  | .call _ args => checkExprListClock cctx curClk args
+      match exprClockOf stateClk varClk a with
+      | some srcClk => checkExprClock stateClk varClk srcClk a
+      | none => checkExprClock stateClk varClk curClk a
+  | .unop _ a => checkExprClock stateClk varClk curClk a
+  | .call _ args => checkExprListClock stateClk varClk curClk args
   | .indexGet base idx =>
-      let baseOk := match cctx.lookup base with
+      let baseOk := match stateClk.lookup base with
         | none => true
         | some c => c == curClk
-      baseOk && checkExprClock cctx curClk idx
+      baseOk && checkExprClock stateClk varClk curClk idx
   | .entityField base idx fld =>
-      let baseOk := match cctx.lookup (base ++ "." ++ fld) with
+      let baseOk := match stateClk.lookup (base ++ "." ++ fld) with
         | none => true
         | some c => c == curClk
-      baseOk && checkExprClock cctx curClk idx
-  | .fieldGet b _ => checkExprClock cctx curClk b
+      baseOk && checkExprClock stateClk varClk curClk idx
+  | .fieldGet b _ => checkExprClock stateClk varClk curClk b
   | .sliceAll base fld =>
-      match cctx.lookup (base ++ "." ++ fld) with
+      match stateClk.lookup (base ++ "." ++ fld) with
       | none => true
       | some c => c == curClk
   | .letE x v b =>
-      checkExprClock cctx curClk v && checkExprClock ((x, curClk) :: cctx) curClk b
+      checkExprClock stateClk varClk curClk v &&
+      checkExprClock stateClk ((x, curClk) :: varClk) curClk b
   | .ifE c t e =>
-      checkExprClock cctx curClk c && checkExprClock cctx curClk t && checkExprClock cctx curClk e
+      checkExprClock stateClk varClk curClk c &&
+      checkExprClock stateClk varClk curClk t &&
+      checkExprClock stateClk varClk curClk e
   | .matchE s arms =>
-      checkExprClock cctx curClk s && checkArmsClock cctx curClk arms
+      checkExprClock stateClk varClk curClk s && checkArmsClock stateClk varClk curClk arms
   | .repeatE _ acc init body =>
-      checkExprClock cctx curClk init && checkExprClock ((acc, curClk) :: cctx) curClk body
+      checkExprClock stateClk varClk curClk init &&
+      checkExprClock stateClk ((acc, curClk) :: varClk) curClk body
   | .foldE v _ acc init body =>
-      checkExprClock cctx curClk init &&
-      checkExprClock ((v, curClk) :: (acc, curClk) :: cctx) curClk body
+      checkExprClock stateClk varClk curClk init &&
+      checkExprClock stateClk ((v, "") :: (acc, curClk) :: varClk) curClk body
   | .forExpr v _ body =>
-      checkExprClock (cctx.filter (fun p => p.1 != v)) curClk body
+      checkExprClock stateClk ((v, "") :: varClk) curClk body
   | .soacMap v _ body =>
-      checkExprClock (cctx.filter (fun p => p.1 != v)) curClk body
+      checkExprClock stateClk ((v, "") :: varClk) curClk body
   | .soacReduce _ init src =>
-      checkExprClock cctx curClk init && checkExprClock cctx curClk src
+      checkExprClock stateClk varClk curClk init && checkExprClock stateClk varClk curClk src
   | .soacScan _ init src =>
-      checkExprClock cctx curClk init && checkExprClock cctx curClk src
+      checkExprClock stateClk varClk curClk init && checkExprClock stateClk varClk curClk src
   | .soacScatter _ dst idx src =>
-      let dstOk := match cctx.lookup dst with
+      let dstOk := match stateClk.lookup dst with
         | none => true
         | some c => c == curClk
-      dstOk && checkExprClock cctx curClk idx && checkExprClock cctx curClk src
+      dstOk && checkExprClock stateClk varClk curClk idx && checkExprClock stateClk varClk curClk src
 
-def exprClockOf (cctx : ClockCtx) : DeclExpr → Option String
-  | .var x => cctx.lookup x
-  | .indexGet b _ => cctx.lookup b
-  | .entityField b _ fld => cctx.lookup (b ++ "." ++ fld)
-  | .sliceAll b fld => cctx.lookup (b ++ "." ++ fld)
+def exprClockOf (stateClk varClk : ClockCtx) : DeclExpr → Option String
+  | .var x =>
+      match varClk.lookup x with
+      | some "" => none
+      | some c => some c
+      | none => stateClk.lookup x
+  | .indexGet b _ => stateClk.lookup b
+  | .entityField b _ fld => stateClk.lookup (b ++ "." ++ fld)
+  | .sliceAll b fld => stateClk.lookup (b ++ "." ++ fld)
   | .unop .hold _ => none
-  | .unop _ a => exprClockOf cctx a
-  | .fieldGet b _ => exprClockOf cctx b
+  | .unop _ a => exprClockOf stateClk varClk a
+  | .fieldGet b _ => exprClockOf stateClk varClk b
   | .vec3Lit x y z =>
-      match exprClockOf cctx x with
+      match exprClockOf stateClk varClk x with
       | some c => some c
-      | none => match exprClockOf cctx y with | some c => some c | none => exprClockOf cctx z
+      | none => match exprClockOf stateClk varClk y with
+                | some c => some c
+                | none => exprClockOf stateClk varClk z
   | .binop _ a b =>
-      match exprClockOf cctx a with
+      match exprClockOf stateClk varClk a with
       | some c => some c
-      | none => exprClockOf cctx b
-  | .call _ args => exprListClockOf cctx args
+      | none => exprClockOf stateClk varClk b
+  | .call _ args => exprListClockOf stateClk varClk args
   | .letE x v b =>
-      match exprClockOf cctx v with
+      match exprClockOf stateClk varClk v with
       | some c => some c
-      | none => exprClockOf (cctx.filter (fun p => p.1 != x)) b
+      | none => exprClockOf stateClk ((x, "") :: varClk) b
   | .ifE c t e =>
-      match exprClockOf cctx c with
+      match exprClockOf stateClk varClk c with
       | some cl => some cl
-      | none => match exprClockOf cctx t with | some cl => some cl | none => exprClockOf cctx e
+      | none => match exprClockOf stateClk varClk t with
+                | some cl => some cl
+                | none => exprClockOf stateClk varClk e
   | .matchE s arms =>
-      match exprClockOf cctx s with
+      match exprClockOf stateClk varClk s with
       | some cl => some cl
-      | none => armsClockOf cctx arms
+      | none => armsClockOf stateClk varClk arms
   | .repeatE _ acc init body =>
-      match exprClockOf cctx init with
+      match exprClockOf stateClk varClk init with
       | some cl => some cl
-      | none => exprClockOf (cctx.filter (fun p => p.1 != acc)) body
+      | none => exprClockOf stateClk ((acc, "") :: varClk) body
   | .foldE v _ acc init body =>
-      match exprClockOf cctx init with
+      match exprClockOf stateClk varClk init with
       | some cl => some cl
-      | none => exprClockOf (cctx.filter (fun p => p.1 != v && p.1 != acc)) body
-  | .forExpr v _ body => exprClockOf (cctx.filter (fun p => p.1 != v)) body
-  | .soacMap v _ body => exprClockOf (cctx.filter (fun p => p.1 != v)) body
+      | none => exprClockOf stateClk ((v, "") :: (acc, "") :: varClk) body
+  | .forExpr v _ body => exprClockOf stateClk ((v, "") :: varClk) body
+  | .soacMap v _ body => exprClockOf stateClk ((v, "") :: varClk) body
   | .soacReduce _ init src =>
-      match exprClockOf cctx init with
+      match exprClockOf stateClk varClk init with
       | some cl => some cl
-      | none => exprClockOf cctx src
+      | none => exprClockOf stateClk varClk src
   | .soacScan _ init src =>
-      match exprClockOf cctx init with
+      match exprClockOf stateClk varClk init with
       | some cl => some cl
-      | none => exprClockOf cctx src
+      | none => exprClockOf stateClk varClk src
   | .soacScatter _ dst idx src =>
-      match cctx.lookup dst with
+      match stateClk.lookup dst with
       | some cl => some cl
-      | none => match exprClockOf cctx idx with | some cl => some cl | none => exprClockOf cctx src
+      | none => match exprClockOf stateClk varClk idx with
+                | some cl => some cl
+                | none => exprClockOf stateClk varClk src
   | _ => none
 
-def exprListClockOf (cctx : ClockCtx) : List DeclExpr → Option String
+def exprListClockOf (stateClk varClk : ClockCtx) : List DeclExpr → Option String
   | [] => none
   | e :: es =>
-      match exprClockOf cctx e with
+      match exprClockOf stateClk varClk e with
       | some c => some c
-      | none => exprListClockOf cctx es
+      | none => exprListClockOf stateClk varClk es
 
-def armsClockOf (cctx : ClockCtx) : List (DeclPat × DeclExpr) → Option String
+def armsClockOf (stateClk varClk : ClockCtx) : List (DeclPat × DeclExpr) → Option String
   | [] => none
   | (pat, e) :: rest =>
-      let cctx' := match pat with
-        | .variant _ (some b) => cctx.filter (fun p => p.1 != b)
-        | _ => cctx
-      match exprClockOf cctx' e with
+      let varClk' := match pat with
+        | .variant _ (some b) => (b, "") :: varClk
+        | _ => varClk
+      match exprClockOf stateClk varClk' e with
       | some c => some c
-      | none => armsClockOf cctx rest
+      | none => armsClockOf stateClk varClk rest
 
-def checkExprListClock (cctx : ClockCtx) (curClk : String) : List DeclExpr → Bool
+def checkExprListClock (stateClk varClk : ClockCtx) (curClk : String) : List DeclExpr → Bool
   | [] => true
-  | e :: es => checkExprClock cctx curClk e && checkExprListClock cctx curClk es
+  | e :: es => checkExprClock stateClk varClk curClk e && checkExprListClock stateClk varClk curClk es
 
-def checkArmsClock (cctx : ClockCtx) (curClk : String) : List (DeclPat × DeclExpr) → Bool
+def checkArmsClock (stateClk varClk : ClockCtx) (curClk : String) : List (DeclPat × DeclExpr) → Bool
   | [] => true
-  | (_, e) :: rest => checkExprClock cctx curClk e && checkArmsClock cctx curClk rest
+  | (pat, e) :: rest =>
+      let varClk' := match pat with
+        | .variant _ (some b) => (b, curClk) :: varClk
+        | _ => varClk
+      checkExprClock stateClk varClk' curClk e && checkArmsClock stateClk varClk curClk rest
 end
 
 mutual
-def checkDynStmtClock (cctx : ClockCtx) (curClk : String) : DynStmt → Bool
-  | .letS _ e => checkExprClock cctx curClk e
+def checkDynStmtClock (stateClk varClk : ClockCtx) (curClk : String) : DynStmt → Bool
+  | .letS _ e => checkExprClock stateClk varClk curClk e
   | .shear tgt _ rhs =>
       let tgtOk := match tgt with
-        | .varT v => match cctx.lookup v with | none => true | some c => c == curClk
-        | .fieldT f _ => match cctx.lookup f with | none => true | some c => c == curClk
-        | .entityT e _ fld => match cctx.lookup (e ++ "." ++ fld) with | none => true | some c => c == curClk
-      tgtOk && checkExprClock cctx curClk rhs
+        | .varT v =>
+            match varClk.lookup v with
+            | some c => c == "" || c == curClk
+            | none => match stateClk.lookup v with | none => true | some c => c == curClk
+        | .fieldT f _ => match stateClk.lookup f with | none => true | some c => c == curClk
+        | .entityT e _ fld => match stateClk.lookup (e ++ "." ++ fld) with | none => true | some c => c == curClk
+      tgtOk && checkExprClock stateClk varClk curClk rhs
   | .flux f _ _ q =>
-      let fOk := match cctx.lookup f with | none => true | some c => c == curClk
-      fOk && checkExprClock cctx curClk q
-  | .forEach v _ body => checkDynStmtsClock (cctx.filter (fun p => p.1 != v)) curClk body
-  | .forEdge u v _ body => checkDynStmtsClock (cctx.filter (fun p => p.1 != u && p.1 != v)) curClk body
-  | .spawn _ init => checkExprClock cctx curClk init
+      let fOk := match stateClk.lookup f with | none => true | some c => c == curClk
+      fOk && checkExprClock stateClk varClk curClk q
+  | .forEach v _ body => checkDynStmtsClock stateClk ((v, "") :: varClk) curClk body
+  | .forEdge u v _ body => checkDynStmtsClock stateClk ((u, "") :: (v, "") :: varClk) curClk body
+  | .spawn _ init => checkExprClock stateClk varClk curClk init
   | .retire _ _ => true
-  | .pushChan _ v => checkExprClock cctx curClk v
+  | .pushChan _ v => checkExprClock stateClk varClk curClk v
   | .popChan _ _ => true
 
-def checkDynStmtsClock (cctx : ClockCtx) (curClk : String) : List DynStmt → Bool
+def checkDynStmtsClock (stateClk varClk : ClockCtx) (curClk : String) : List DynStmt → Bool
   | [] => true
   | .letS x e :: rest =>
-      checkExprClock cctx curClk e && checkDynStmtsClock ((x, curClk) :: cctx) curClk rest
+      checkExprClock stateClk varClk curClk e &&
+      checkDynStmtsClock stateClk ((x, curClk) :: varClk) curClk rest
   | .popChan b _ :: rest =>
-      checkDynStmtsClock ((b, curClk) :: cctx) curClk rest
-  | s :: rest => checkDynStmtClock cctx curClk s && checkDynStmtsClock cctx curClk rest
+      checkDynStmtsClock stateClk ((b, curClk) :: varClk) curClk rest
+  | s :: rest => checkDynStmtClock stateClk varClk curClk s && checkDynStmtsClock stateClk varClk curClk rest
 end
 
 def checkCortexClocks (env : DeclEnv) (es : List CortexEntry) : Bool :=
@@ -736,39 +765,42 @@ def checkWhenClockConds (env : DeclEnv) : Bool :=
         (env.lookupChannel cond).isSome || (env.lookupField cond).isSome || env.steps.contains cond
     | _ => true
 
-/-- Check an unclocked `law` / `probe` expression: all un-held signals must share a single
-    consistent clock (rejects unlifted cross-clock mixes like `heat[c] + trace[c]`). -/
-def checkUnclockedExprClock (cctx : ClockCtx) (e : DeclExpr) : Bool :=
-  match exprClockOf cctx e with
+/-- Check an unclocked `law` / `probe` / `test` expression: all un-held signals must share
+    a single consistent clock (rejects unlifted cross-clock mixes like `heat[c] + trace[c]`). -/
+def checkUnclockedExprClock (stateClk : ClockCtx) (e : DeclExpr) : Bool :=
+  match exprClockOf stateClk [] e with
   | none => true
-  | some c0 => checkExprClock cctx c0 e
+  | some c0 => checkExprClock stateClk [] c0 e
 
 /-- Program-wide Lustre multi-rate clock checker.
     Enforces:
     - every referenced clock is declared and every `when` condition is declared,
     - every `step` body is pure (cannot smuggle cross-clock mutable state reads),
     - no single field/entity-field is written on two conflicting clocks,
-    - every expression inside `dynamics`/`law`/`probe` (clocked OR unclocked) combines
-      only values on matching clocks unless explicitly lifted with `hold`. -/
+    - every expression inside `dynamics`/`law`/`probe`/`test` (clocked OR unclocked) combines
+      only values on matching clocks unless explicitly lifted with `hold`, and local `let`/loop
+      binders NEVER shadow immutable field/entity clocks. -/
 def checkClocks (env : DeclEnv) (p : DeclProg) : Bool :=
-  let cctx := buildClockCtx p
-  let noConflict := cctx.all fun (nm, clk) =>
-    match cctx.lookup nm with
+  let stateClk := buildClockCtx p
+  let noConflict := stateClk.all fun (nm, clk) =>
+    match stateClk.lookup nm with
     | some c0 => c0 == clk
     | none => false
   checkStepPurity env p && checkWhenClockConds env && noConflict && p.items.all fun it =>
     match it with
     | .cortexDecl d => checkCortexClocks env d.entries
     | .dynamicsDecl d =>
-        (env.lookupClock d.clk).isSome && checkDynStmtsClock cctx d.clk d.body
+        (env.lookupClock d.clk).isSome && checkDynStmtsClock stateClk [] d.clk d.body
     | .lawDecl d =>
         match d.clk with
-        | none => checkUnclockedExprClock cctx d.expr
-        | some cl => (env.lookupClock cl).isSome && checkExprClock cctx cl d.expr
+        | none => checkUnclockedExprClock stateClk d.expr
+        | some cl => (env.lookupClock cl).isSome && checkExprClock stateClk [] cl d.expr
     | .probeDecl d =>
         match d.clk with
-        | none => checkUnclockedExprClock cctx d.expr
-        | some cl => (env.lookupClock cl).isSome && checkExprClock cctx cl d.expr
+        | none => checkUnclockedExprClock stateClk d.expr
+        | some cl => (env.lookupClock cl).isSome && checkExprClock stateClk [] cl d.expr
+    | .testDecl d =>
+        d.assertions.all (checkUnclockedExprClock stateClk)
     | .bundleDecl d => (env.lookupClock d.growClock).isSome
     | _ => true
 
@@ -1806,18 +1838,23 @@ def execShearWithLetsInv (fnOracle : String → List (BitVec 32) → BitVec 32) 
 
 private theorem execLets_preserves_agrees
     (fnOracle : String → List (BitVec 32) → BitVec 32) (domCard : String → Nat)
-    (tgt : ShearTarget) (htgt : match tgt with | .varT _ => False | _ => True)
-    (idxVal : Nat) (val : BitVec 32) (st : ShearStore) :
+    (tgt : ShearTarget) (idxVal : Nat) (val : BitVec 32) (st : ShearStore) :
     ∀ letDefs : List (String × DeclExpr),
       storeAgrees
-        (fun k => k ∉ shearTaintVars tgt letDefs)
+        (fun k => (match tgt with | .varT tv => k ≠ tv | _ => True) ∧ k ∉ shearTaintVars tgt letDefs)
         (fun f => match tgt with | .fieldT tf _ => f ≠ tf | _ => True)
         (fun en fl => match tgt with | .entityT te _ tfld => ¬(en = te ∧ fl = tfld) | _ => True)
         (execLetsNewestFirst fnOracle domCard letDefs (st.writeTarget idxVal val tgt))
         (execLetsNewestFirst fnOracle domCard letDefs st)
   | [] => by
       cases tgt with
-      | varT _ => exact False.elim htgt
+      | varT tv =>
+          refine ⟨?_, fun _ _ _ => rfl, fun _ _ _ _ => rfl⟩
+          intro k hk
+          simp only [execLetsNewestFirst, ShearStore.writeTarget]
+          have hne : (k == tv) = false := by
+            cases h : (k == tv) with | false => rfl | true => exact absurd (beq_iff_eq.mp h) hk.1
+          simp [hne]
       | fieldT tf _ =>
           refine ⟨fun _ _ => rfl, ?_, fun _ _ _ _ => rfl⟩
           intro f i hf
@@ -1837,18 +1874,19 @@ private theorem execLets_preserves_agrees
             simp [h1, h2]
           · simp [Bool.eq_false_iff.mpr h1]
   | (x, e) :: rest => by
-      have ih := execLets_preserves_agrees fnOracle domCard tgt htgt idxVal val st rest
+      have ih := execLets_preserves_agrees fnOracle domCard tgt idxVal val st rest
       simp only [execLetsNewestFirst, shearTaintVars]
       by_cases htaint : (exprMentionsTarget tgt e || (shearTaintVars tgt rest).any (fun v => exprMentionsTarget (.varT v) e)) = true
       · simp only [htaint, ite_true]
         refine ⟨?_, ih.2.1, ih.2.2⟩
         intro k hk
-        simp only [List.mem_cons, not_or] at hk
+        have hmem := hk.2
+        simp only [List.mem_cons, not_or] at hmem
         simp only [ShearStore.setVar]
         have hne : (k == x) = false := by
-          cases h : (k == x) with | false => rfl | true => exact absurd (beq_iff_eq.mp h) hk.1
+          cases h : (k == x) with | false => rfl | true => exact absurd (beq_iff_eq.mp h) hmem.1
         simp only [hne, Bool.false_eq_true, ite_false]
-        exact ih.1 k hk.2
+        exact ih.1 k ⟨hk.1, hmem.2⟩
       · have hnot : (exprMentionsTarget tgt e || (shearTaintVars tgt rest).any (fun v => exprMentionsTarget (.varT v) e)) = false :=
           Bool.eq_false_iff.mpr htaint
         simp only [hnot, Bool.false_eq_true, ite_false]
@@ -1857,20 +1895,26 @@ private theorem execLets_preserves_agrees
             (execLetsNewestFirst fnOracle domCard rest (st.writeTarget idxVal val tgt)) e =
             evalShearExpr fnOracle domCard (execLetsNewestFirst fnOracle domCard rest st) e := by
           apply evalShearExpr_congr_agrees fnOracle domCard e _ _ _ _ _ ih
-          · intro v hv hmem
-            have hany : (shearTaintVars tgt rest).any (fun w => exprMentionsTarget (.varT w) e) = true :=
-              List.any_eq_true.mpr ⟨v, hmem, hv⟩
-            rw [hnot.2] at hany; cases hany
+          · intro v hv
+            constructor
+            · cases tgt with
+              | varT tv =>
+                  intro heqv; subst heqv; rw [hnot.1] at hv; cases hv
+              | _ => trivial
+            · intro hmem
+              have hany : (shearTaintVars tgt rest).any (fun w => exprMentionsTarget (.varT w) e) = true :=
+                List.any_eq_true.mpr ⟨v, hmem, hv⟩
+              rw [hnot.2] at hany; cases hany
           · intro f hf
             cases tgt with
-            | varT _ => exact False.elim htgt
+            | varT _ => trivial
             | fieldT tf ti =>
                 intro heqf; subst heqf
                 rw [exprMentionsTarget_field_idx_irrel f "" ti e, hnot.1] at hf; cases hf
             | entityT _ _ _ => trivial
           · intro en fl hef
             cases tgt with
-            | varT _ => exact False.elim htgt
+            | varT _ => trivial
             | fieldT _ _ => trivial
             | entityT te ti tfld =>
                 intro ⟨h1, h2⟩; subst h1; subst h2
@@ -1887,11 +1931,11 @@ private theorem execLets_preserves_agrees
 /-- **Phase 23 Theorem 3b (`checkShearBijectiveWithLets_exact`)**:
     Connects `checkShearBijectiveWithLets` (the transitive `let`-alias checker actually used
     by `checkAllShears`) directly to exact bijectivity (`execShearWithLetsInv ∘ execShearWithLets = id`
-    and `execShearWithLets ∘ execShearWithLetsInv = id`) on field/entity targets. -/
+    and `execShearWithLets ∘ execShearWithLetsInv = id`) for ALL `ShearTarget` forms
+    (`varT`, `fieldT`, and `entityT`) with zero target restrictions. -/
 theorem checkShearBijectiveWithLets_exact
     (fnOracle : String → List (BitVec 32) → BitVec 32) (domCard : String → Nat)
     (letDefs : List (String × DeclExpr)) (tgt : ShearTarget)
-    (htgt : match tgt with | .varT _ => False | _ => True)
     (op : ShearOp) (rhs : DeclExpr) (idxVal : Nat) (st : ShearStore)
     (hchk : checkShearBijectiveWithLets letDefs tgt op rhs = true) :
     execShearWithLetsInv fnOracle domCard letDefs tgt op rhs idxVal
@@ -1904,22 +1948,28 @@ theorem checkShearBijectiveWithLets_exact
       (execLetsNewestFirst fnOracle domCard letDefs (st.writeTarget idxVal val tgt)) rhs =
       evalShearExpr fnOracle domCard (execLetsNewestFirst fnOracle domCard letDefs st) rhs := by
     intro val
-    have hag := execLets_preserves_agrees fnOracle domCard tgt htgt idxVal val st letDefs
+    have hag := execLets_preserves_agrees fnOracle domCard tgt idxVal val st letDefs
     apply evalShearExpr_congr_agrees fnOracle domCard rhs _ _ _ _ _ hag
-    · intro v hv hmem
-      have hany : (shearTaintVars tgt letDefs).any (fun w => exprMentionsTarget (.varT w) rhs) = true :=
-        List.any_eq_true.mpr ⟨v, hmem, hv⟩
-      rw [hchk.2] at hany; cases hany
+    · intro v hv
+      constructor
+      · cases tgt with
+        | varT tv =>
+            intro heqv; subst heqv; rw [hchk.1] at hv; cases hv
+        | _ => trivial
+      · intro hmem
+        have hany : (shearTaintVars tgt letDefs).any (fun w => exprMentionsTarget (.varT w) rhs) = true :=
+          List.any_eq_true.mpr ⟨v, hmem, hv⟩
+        rw [hchk.2] at hany; cases hany
     · intro f hf
       cases tgt with
-      | varT _ => exact False.elim htgt
+      | varT _ => trivial
       | fieldT tf ti =>
           intro heqf; subst heqf
           rw [exprMentionsTarget_field_idx_irrel f "" ti rhs, hchk.1] at hf; cases hf
       | entityT _ _ _ => trivial
     · intro en fl hef
       cases tgt with
-      | varT _ => exact False.elim htgt
+      | varT _ => trivial
       | fieldT _ _ => trivial
       | entityT te ti tfld =>
           intro ⟨h1, h2⟩; subst h1; subst h2
@@ -1968,7 +2018,7 @@ mutual
 def exprReadsFieldOnlyPrev (fieldNm : String) (liveVars : List (String × String)) (inPrev : Bool) : DeclExpr → Bool
   | .lit _ | .boolLit _ | .strLit _ => true
   | .var x =>
-      inPrev || (x != fieldNm && !(liveVars.any (fun p => p.1 == x && p.2 == fieldNm)))
+      !(liveVars.any (fun p => p.1 == x && p.2 == fieldNm)) && (inPrev || x != fieldNm)
   | .vec3Lit x y z =>
       exprReadsFieldOnlyPrev fieldNm liveVars inPrev x &&
       exprReadsFieldOnlyPrev fieldNm liveVars inPrev y &&
@@ -2789,18 +2839,19 @@ def checkPlasticityBounds (env : DeclEnv) (p : DeclProg) : Bool :=
     match it with
     | .cortexDecl d =>
         let sections := cortexDeclaredSections d.entries
-        (0 < d.minActive) && (d.minActive ≤ d.maxActive) &&
+        (0 < d.minActive) && (d.minActive ≤ d.maxActive) && (d.maxActive ≤ 16777216) &&
         d.entries.all fun e =>
           match e with
-          | .hotState sz => 0 < sz
+          | .hotState sz => 0 < sz && sz ≤ 4096
           | .weights _ bps clk => 0 < bps && bps ≤ 10000 && (env.lookupClock clk).isSome
           | .dendrites _ clk => (env.lookupClock clk).isSome
           | .transform _ => true
-          | .memory _ bits clk => 0 < bits && (env.lookupClock clk).isSome
+          | .memory _ bits clk => 0 < bits && bits ≤ 65536 && (env.lookupClock clk).isSome
           | .coldBank slabSz lruSz del clk =>
-              65536 ≤ slabSz && slabSz ≤ 262144 && slabSz ≤ lruSz && 0 < del && (env.lookupClock clk).isSome
+              65536 ≤ slabSz && slabSz ≤ 262144 && slabSz ≤ lruSz && lruSz ≤ 268435456 &&
+              0 < del && del ≤ 4096 && (env.lookupClock clk).isSome
           | .formulaSlab _ _ lruSz del clk =>
-              65536 ≤ lruSz && 0 < del && (env.lookupClock clk).isSome
+              65536 ≤ lruSz && lruSz ≤ 268435456 && 0 < del && del ≤ 4096 && (env.lookupClock clk).isSome
           | .plasticity rs =>
               rs.all fun r =>
                 match r with
@@ -3203,6 +3254,45 @@ private def phase23BadWhenClockWorld : DeclProg :=
     items :=
       [ .clockDecl { name := "c", rate := .whenClock "undeclared" } ] }
 
+private def phase23BadClockShadowWorld : DeclProg :=
+  -- Round 2 Major A repro: `let heat = 1; shear trace[c] += heat[c];` must NOT shadow field `heat`'s clock!
+  { name := "BadClkShadow"
+    items :=
+      [ .indexDecl { name := "Cell", kind := .fin 8 }
+      , .clockDecl { name := "fast", rate := .rate1x }
+      , .clockDecl { name := "slow", rate := .rate16x }
+      , .fieldDecl { name := "heat", indexSet := "Cell", ty := .i32, initVal := 0 }
+      , .fieldDecl { name := "trace", indexSet := "Cell", ty := .i32, initVal := 0 }
+      , .dynamicsDecl {
+          name := "ds", clk := "slow", locality := 0, rewind := .landauer,
+          body := [ .forEach "c" "Cell" [ .shear (.fieldT "heat" "c") .addEq (.lit 1) ] ]
+        }
+      , .dynamicsDecl {
+          name := "df", clk := "fast", locality := 0, rewind := .landauer,
+          body :=
+            [ .letS "heat" (.lit 1)
+            , .forEach "c" "Cell" [ .shear (.fieldT "trace" "c") .addEq (.indexGet "heat" (.var "c")) ] ]
+        }
+      ] }
+
+private def phase23BadFluxPrevAliasWorld : DeclProg :=
+  -- Round 2 Major B repro: `prev`-wrapping a live `let` alias must STILL be rejected at `"flux-conserving"`!
+  { name := "BadFluxPrevAlias"
+    items :=
+      [ .indexDecl { name := "Cell", kind := .morton3d 4 }
+      , .indexDecl { name := "Edge", kind := .neighbors "Cell" 1 }
+      , .clockDecl { name := "fast", rate := .rate1x }
+      , .fieldDecl { name := "heat", indexSet := "Cell", ty := .i32, initVal := 10 }
+      , .dynamicsDecl {
+          name := "d", clk := "fast", locality := 1, rewind := .landauer,
+          body :=
+            [ .forEdge "u" "v" "Edge"
+                [ .letS "live" (.indexGet "heat" (.var "u"))
+                , .letS "q" (.binop .shr (.var "live") (.lit 4))
+                , .flux "heat" "u" "v" (.binop .shr (.unop .prev (.var "q")) (.lit 4)) ] ]
+        }
+      ] }
+
 private theorem checkDeclProgReport_of_env {p : DeclProg} {env : DeclEnv}
     (h : buildDeclEnv p = some env) :
     checkDeclProgReport p = checkDeclProgWithEnv env p := by
@@ -3213,12 +3303,12 @@ private theorem checkDeclProgReport_of_env {p : DeclProg} {env : DeclEnv}
        (index bounds, pure `step`, multi-rate clocks with `hold`, bijective `shear`,
        conserving `prev`-guarded `flux`, AC `reduce(+)`, capacity bounds, resolved
        plasticity, and compositional `locality = 1`),
-    2. Negative rejection witnesses covering ALL 9 failure stages + Round 1 audit exploits:
+    2. Negative rejection witnesses covering ALL 9 failure stages + Round 1 & Round 2 audit exploits:
        - Out-of-set index `heat[a]` fails at `"index-bounds"`,
        - Impure `step peek()` reading `body[*].pos` fails at `"step-purity"`,
-       - Unlifted cross-clock read, unclocked mixed-clock `law`, and undeclared `when` clock fail at `"clocks"`,
+       - Unlifted cross-clock read, `let`-shadowed field clock, unclocked mixed-clock `law`, and undeclared `when` clock fail at `"clocks"`,
        - Direct & `let`-aliased self-referential `shear` fail at `"shear-bijective"`,
-       - Direct live, `let`-aliased live, and overflowing `flux` all fail at `"flux-conserving"`,
+       - Direct live, `let`-aliased live, `prev`-wrapped live alias, and overflowing `flux` all fail at `"flux-conserving"`,
        - Non-associative `reduce(-)` fails at `"soac-deterministic"`,
        - Zero-bound `repeat(max: 0)` fails at `"pool-channel-bounds"`,
        - Out-of-range `homeostasis(20000)` and unresolved `bundle_hv(nonexistent_section)` fail at `"plasticity-bounds"`,
@@ -3232,6 +3322,8 @@ theorem phase23_anti_vacuity_witnesses :
     (checkDeclProgReport phase23BadImpureStepWorld).firstFailure = "step-purity" ∧
     (checkDeclProgReport phase23BadClockWorld).ok = false ∧
     (checkDeclProgReport phase23BadClockWorld).firstFailure = "clocks" ∧
+    (checkDeclProgReport phase23BadClockShadowWorld).ok = false ∧
+    (checkDeclProgReport phase23BadClockShadowWorld).firstFailure = "clocks" ∧
     (checkDeclProgReport phase23BadUnclockedLawWorld).ok = false ∧
     (checkDeclProgReport phase23BadUnclockedLawWorld).firstFailure = "clocks" ∧
     (checkDeclProgReport phase23BadWhenClockWorld).ok = false ∧
@@ -3244,6 +3336,8 @@ theorem phase23_anti_vacuity_witnesses :
     (checkDeclProgReport phase23BadFluxLiveReadWorld).firstFailure = "flux-conserving" ∧
     (checkDeclProgReport phase23BadFluxLetAliasWorld).ok = false ∧
     (checkDeclProgReport phase23BadFluxLetAliasWorld).firstFailure = "flux-conserving" ∧
+    (checkDeclProgReport phase23BadFluxPrevAliasWorld).ok = false ∧
+    (checkDeclProgReport phase23BadFluxPrevAliasWorld).firstFailure = "flux-conserving" ∧
     (checkDeclProgReport phase23BadFluxOverflowWorld).ok = false ∧
     (checkDeclProgReport phase23BadFluxOverflowWorld).firstFailure = "flux-conserving" ∧
     (checkDeclProgReport phase23BadSoacWorld).ok = false ∧
@@ -3288,6 +3382,14 @@ theorem phase23_anti_vacuity_witnesses :
         fields :=
           [ { name := "heat", indexSet := "Cell", ty := .i32 }
           , { name := "trace", indexSet := "Cell", ty := .i32 } ] } := by decide
+  have hClkShEnv : buildDeclEnv phase23BadClockShadowWorld = some
+      { indices := [{ name := "Cell", card := 8, diameter := 8 }]
+        clocks :=
+          [ { name := "fast", rate := .rate1x }
+          , { name := "slow", rate := .rate16x } ]
+        fields :=
+          [ { name := "heat", indexSet := "Cell", ty := .i32 }
+          , { name := "trace", indexSet := "Cell", ty := .i32 } ] } := by decide
   have hUnclkEnv : buildDeclEnv phase23BadUnclockedLawWorld = some
       { indices := [{ name := "Cell", card := 8, diameter := 8 }]
         clocks :=
@@ -3313,6 +3415,12 @@ theorem phase23_anti_vacuity_witnesses :
         clocks := [{ name := "fast", rate := .rate1x }]
         fields := [{ name := "heat", indexSet := "Cell", ty := .i32 }] } := by decide
   have hFlLetEnv : buildDeclEnv phase23BadFluxLetAliasWorld = some
+      { indices :=
+          [ { name := "Cell", card := 64, diameter := 4 }
+          , { name := "Edge", card := 1728, diameter := 4, neighborBase := some "Cell", neighborRadius := 1 } ]
+        clocks := [{ name := "fast", rate := .rate1x }]
+        fields := [{ name := "heat", indexSet := "Cell", ty := .i32 }] } := by decide
+  have hFlPrevAliasEnv : buildDeclEnv phase23BadFluxPrevAliasWorld = some
       { indices :=
           [ { name := "Cell", card := 64, diameter := 4 }
           , { name := "Edge", card := 1728, diameter := 4, neighborBase := some "Cell", neighborRadius := 1 } ]
@@ -3355,12 +3463,14 @@ theorem phase23_anti_vacuity_witnesses :
       checkDeclProgReport_of_env hIdxEnv,
       checkDeclProgReport_of_env hImpEnv,
       checkDeclProgReport_of_env hClkEnv,
+      checkDeclProgReport_of_env hClkShEnv,
       checkDeclProgReport_of_env hUnclkEnv,
       checkDeclProgReport_of_env hWhenEnv,
       checkDeclProgReport_of_env hShEnv,
       checkDeclProgReport_of_env hShLetEnv,
       checkDeclProgReport_of_env hFlEnv,
       checkDeclProgReport_of_env hFlLetEnv,
+      checkDeclProgReport_of_env hFlPrevAliasEnv,
       checkDeclProgReport_of_env hFoEnv,
       checkDeclProgReport_of_env hSoEnv,
       checkDeclProgReport_of_env hRepEnv,

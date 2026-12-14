@@ -131,10 +131,13 @@ world GoodMultiRate {
   law heat_sum {
     reduce(+, 0, for c: Cell => heat[c]) == 51200;
   }
-  law trace_check @slow {
-    reduce(^, 0, for c: Cell => trace[c]) >= 0;
+    law trace_check @slow {
+      reduce(^, 0, for c: Cell => trace[c]) >= 0;
+    }
+    law match_arm_shadow_safe {
+      reduce(+, 0, for c: Cell => match (1) { Some(heat) => heat + trace[c]; _ => 0; }) >= 0;
+    }
   }
-}
 "#;
     let (ok, v) = run_check_decl("good_multirate", src);
     assert!(ok, "valid multi-rate world must pass: {v}");
@@ -143,7 +146,7 @@ world GoodMultiRate {
 }
 
 #[test]
-fn phase23_rejects_all_8_static_failure_classes_with_exact_stage() {
+fn phase23_rejects_all_10_static_failure_classes_with_exact_stage() {
     let cases: &[(&str, &str, &str)] = &[
         (
             "bad_env_zero_fin",
@@ -285,6 +288,82 @@ fn phase23_rejects_all_8_static_failure_classes_with_exact_stage() {
             "clocks",
         ),
         (
+            "bad_clock_let_shadow_field_in_dynamics",
+            r#"world C6 {
+              index Cell = fin(8);
+              clock fast = @1x;
+              clock slow = @16x;
+              field heat[Cell] : i32 = 0;
+              field trace[Cell] : i32 = 0;
+              dynamics ds @slow (locality: 0, rewind: landauer) {
+                for c: Cell { shear heat[c] += 1; }
+              }
+              dynamics df @fast (locality: 0, rewind: landauer) {
+                let heat = 1;
+                for c: Cell { shear trace[c] += heat[c]; }
+              }
+            }"#,
+            "clocks",
+        ),
+        (
+            "bad_clock_loop_binder_shadow_field",
+            r#"world C7 {
+              index Cell = fin(8);
+              clock fast = @1x;
+              clock slow = @16x;
+              field heat[Cell] : i32 = 0;
+              field trace[Cell] : i32 = 0;
+              dynamics ds @slow (locality: 0, rewind: landauer) {
+                for c: Cell { shear heat[c] += 1; }
+              }
+              dynamics df @fast (locality: 0, rewind: landauer) {
+                for heat: Cell { shear trace[heat] += heat[heat]; }
+              }
+            }"#,
+            "clocks",
+        ),
+        (
+            "bad_clock_unclocked_law_let_shadow",
+            r#"world C8 {
+              index Cell = fin(8);
+              clock fast = @1x;
+              clock slow = @16x;
+              field heat[Cell] : i32 = 0;
+              field trace[Cell] : i32 = 0;
+              dynamics ds @slow (locality: 0, rewind: landauer) {
+                for c: Cell { shear heat[c] += 1; }
+              }
+              dynamics df @fast (locality: 0, rewind: landauer) {
+                for c: Cell { shear trace[c] += 1; }
+              }
+              law mixed {
+                let heat = 0;
+                reduce(+, 0, for c: Cell => heat[c] + trace[c]) >= 0;
+              }
+            }"#,
+            "clocks",
+        ),
+        (
+            "bad_clock_test_assertion_mix",
+            r#"world C9 {
+              index Cell = fin(8);
+              clock fast = @1x;
+              clock slow = @16x;
+              field heat[Cell] : i32 = 0;
+              field trace[Cell] : i32 = 0;
+              dynamics ds @slow (locality: 0, rewind: landauer) {
+                for c: Cell { shear heat[c] += 1; }
+              }
+              dynamics df @fast (locality: 0, rewind: landauer) {
+                for c: Cell { shear trace[c] += 1; }
+              }
+              test mixed_test (seeds: 10, ticks: 10) {
+                assert reduce(+, 0, for c: Cell => heat[c] + trace[c]) >= 0;
+              }
+            }"#,
+            "clocks",
+        ),
+        (
             "bad_shear_direct_self",
             r#"world S1 {
               index Cell = fin(8);
@@ -339,6 +418,39 @@ fn phase23_rejects_all_8_static_failure_classes_with_exact_stage() {
                   let live = heat[u];
                   let q = live >> 4;
                   flux heat[u -> v] = q;
+                }
+              }
+            }"#,
+            "flux-conserving",
+        ),
+        (
+            "bad_flux_prev_wrapped_live_alias_shr",
+            r#"world F2b {
+              index Cell = morton3d(4);
+              index Edge = neighbors(Cell, radius: 1);
+              clock fast = @1x;
+              field heat[Cell] : i32 = 10;
+              dynamics d @fast (locality: 1, rewind: landauer) {
+                for (u, v): Edge {
+                  let live = heat[u];
+                  let q = live >> 4;
+                  flux heat[u -> v] = prev q >> 4;
+                }
+              }
+            }"#,
+            "flux-conserving",
+        ),
+        (
+            "bad_flux_prev_wrapped_live_alias_mask",
+            r#"world F2c {
+              index Cell = morton3d(4);
+              index Edge = neighbors(Cell, radius: 1);
+              clock fast = @1x;
+              field heat[Cell] : i32 = 10;
+              dynamics d @fast (locality: 1, rewind: landauer) {
+                for (u, v): Edge {
+                  let live = heat[u];
+                  flux heat[u -> v] = prev live & 0xFFFF;
                 }
               }
             }"#,
@@ -442,6 +554,17 @@ fn phase23_rejects_all_8_static_failure_classes_with_exact_stage() {
                 plasticity {
                   bundle_hv(nonexistent_section) @slow;
                 }
+              }
+            }"#,
+            "plasticity-bounds",
+        ),
+        (
+            "bad_plasticity_oversized_memory_and_hot_state",
+            r#"world P4 {
+              clock deep = @64x;
+              cortex mind[active: 64 .. 256] {
+                hot_state : 1000000000B;
+                memory : wide_hv(1000000000) @deep;
               }
             }"#,
             "plasticity-bounds",
