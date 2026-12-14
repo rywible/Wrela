@@ -247,19 +247,36 @@ fn phase28_formula_bank_compression_speed_and_metal_parity() {
         })
         .collect();
 
-    let (y_wht_gpu, gpu_wht_us) = gpu_eval_wht_dual(
-        &ctx,
-        n as u32,
-        &x_batch,
-        batch_size,
-        &gpu_terms,
-        &gpu_res,
-        1,
-        repeats,
-    )
-    .unwrap();
-    let (y_dense_gpu, gpu_dense_us) =
-        gpu_eval_dense_matmul(&ctx, n as u32, &blocks[1], &x_batch, batch_size, repeats).unwrap();
+    // Warm up GPU P-state, then take median of 3 runs so WHT dual and dense are compared at matched GPU clocks
+    let _ = gpu_eval_dense_matmul(&ctx, n as u32, &blocks[1], &x_batch, batch_size, repeats).unwrap();
+    let mut wht_times = [0u64; 3];
+    let mut dense_times = [0u64; 3];
+    let mut y_wht_gpu = Vec::new();
+    let mut y_dense_gpu = Vec::new();
+    for trial in 0..3 {
+        let (yw, tw) = gpu_eval_wht_dual(
+            &ctx,
+            n as u32,
+            &x_batch,
+            batch_size,
+            &gpu_terms,
+            &gpu_res,
+            1,
+            repeats,
+        )
+        .unwrap();
+        let (yd, td) =
+            gpu_eval_dense_matmul(&ctx, n as u32, &blocks[1], &x_batch, batch_size, repeats)
+                .unwrap();
+        y_wht_gpu = yw;
+        y_dense_gpu = yd;
+        wht_times[trial] = tw;
+        dense_times[trial] = td;
+    }
+    wht_times.sort_unstable();
+    dense_times.sort_unstable();
+    let gpu_wht_us = wht_times[1];
+    let gpu_dense_us = dense_times[1];
 
     // Verify 3-way bit-exact parity: Metal WHT dual == Metal dense == CPU dual-space!
     assert_eq!(y_wht_gpu, y_dense_gpu);
