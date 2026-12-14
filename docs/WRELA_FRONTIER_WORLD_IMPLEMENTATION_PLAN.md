@@ -197,7 +197,7 @@ Represent each tree skeleton in `pool Branch = active(max: 2048)`:
   5. **Self-Pruning (`retire`):** Retire interior shaded branches when `sugar` stays negative for `PRUNE_TICKS`, spawning fallen wood items into `pool Item`.
 - At `@fast` (`20 Hz`), each terminal bud cluster exports `(pos, dir, age, leaf_density, hydration, season)`. These parameters drive `Pga16` wind sway and Phase 42 `OpticalTT` foliage clusters.
 
-### 3.5 Conserved Mesoscale Matter, Thermodynamics, and Metallurgy (`cartridges/std/matter.Wrela`)
+### 3.5 Conserved Mesoscale Matter, Thermodynamics, Metallurgy, and Modal Acoustics (`cartridges/std/matter.Wrela`)
 
 #### 3.5.1 Tricky Math: Enthalpy-Form Stefan Phase Change & Stoichiometric Conservation
 
@@ -224,6 +224,10 @@ Gate all thermal and chemical passes on a **1-bit active-tile mask** (`T_K != T_
    - Hammer impact deforms an item's `edgeRadiusQ8` proportionally to `impactImpulse * malleability(T_K)`.
    - Rapid cooling into `Water` (`ΔT_K > QUENCH_RATE` in `1` `@med` tick) increments integer `hardnessQ8` (martensitic quenching).
    - Mining or chopping evaluates pure physical contact stress: `stress = (impactImpulse << 8) / max(1, edgeRadiusQ8)`. Fracture succeeds strictly when `stress > target.fractureToughness` (zero hardcoded tool IDs!).
+6. **Conserved Physical Modal Acoustics (Zero Hardcoded Instruments):**
+   - Derive fundamental pitch `f0_q8` and sustain `modalQ8` from `(hardnessQ8, density, span, cavity)` via an integer square-root LUT.
+   - On `[11] contact/strike` or `[20] vocal_chord_8d` cavity excitation, convert an exact integer fraction of kinetic `mJ` into an `8D AcousticWave` (`0 mJ` drift).
+   - Shaping, hollowing, or quenching wood, clay, stone, and steel organically shifts pitch and sustain with zero music macros or music rewards.
 
 ### 3.6 Physical Knowledge Artifacts and Massive 3D Project Gutenberg Library (`cartridges/std/knowledge.Wrela`, `std/library_3d.Wrela`)
 
@@ -448,6 +452,10 @@ Compile the entire 5-stage runtime pipeline through the frozen 14-node `ParIR` a
 5. **Stage 5 — Single-Pass `≤ 16 KB` `PolyTileCert` SRAM Megakernel & Zero-Float Scanout:**
    - Composite sparse top-$K$ 2D WHT coefficients (`parLinearOp fwht` + `parTopK`) and apply `Pga16` geodesic interpolation between `20 Hz` keyframes for arbitrary `60 / 120 / 240 Hz` scanout or slow-motion. Run `dot4I8Packed` `2×/4×` upscale and the 256-entry integer AgX/sRGB LUT in SRAM. Skip unchanged `32×32` dirty-rect tiles and write packed `u32` `RGBA8` once to VRAM.
    - Present to the swapchain via raw `copyBufferToTexture` (`crates/wrela-gpu/src/holo_scanout.rs`, zero float shaders!).
+6. **Stage 6 — Read-Only Pure-Integer `48 kHz` Modal Audio Scanout (`ObserveAudio`):**
+   - Drive a zero-float Q15 coupled-form modal resonator bank from `20 Hz` `8D AcousticWave` modes inside the listener `LightCone`.
+   - Emit bit-exact stereo `i16` `48 kHz` PCM (`audioHash` parity across `AuditWasm` and host audio) with zero world mutation.
+   - Render wind, fire, anvil strikes, ringing steel, spoken `8D` voices, and emergent colony instruments directly from conserved physics.
    - Keep total `var<workgroup>` SRAM strictly within WebGPU's portable `16,384 B` limit:
 
 | SRAM Allocation (`16×16` Base Tile + `1`-Cell Halo) | Exact Size (Bytes) |
@@ -475,7 +483,7 @@ Compile the entire 5-stage runtime pipeline through the frozen 14-node `ParIR` a
 
 - `wgslTextZeroFloatAudit = true` and `var<workgroup> ≤ 16,384 B` hold for every emitted `ObservePipe` shader.
 - `OpticalTT` evaluates a 200,000-leaf distilled tree in `O(1)` (`≤ 96` `dot4I8Packed` ops/ray) with certified `DefectM` error `L∞ ≤ 2` RGB LSBs vs. the offline path-traced reference.
-- `frameHash` matches bit-for-bit across Lean `evalExactFrame` (within certified `ε`), `AuditWasm`, and Apple M4 Metal WebGPU under arbitrary workgroup schedules.
+- `frameHash` and `audioHash` match bit-for-bit across Lean `evalExactFrame` (within certified `ε`), `AuditWasm`, and Apple M4 Metal WebGPU under arbitrary workgroup schedules.
 - Batched 64-agent foveated `64×64` WHT vision runs directly into `TierLCortexLive` SRAM without RGB materialization.
 
 ---
