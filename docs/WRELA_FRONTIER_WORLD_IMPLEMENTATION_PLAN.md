@@ -36,7 +36,7 @@ Every commit in Phases 40 to 44 obeys six mandatory rules:
 3. **Syntax-Blind Rust:** Keep all Rust crates free of `.Wrela` source parsing and semantic lowering. Untrusted Rust miners emit compact certificates that Lean checks in deterministic linear time.
 4. **Strict Body-and-Senses-Only (§1.5):** Restrict every agent to the 21 raw body and sense actuators. Forbid all domain macros (`MineRock`, `SmeltSteel`, `Forage`, `AgentGoal`) through an automated CI guard.
 5. **Zero Soft-Cheating and Zero Memory Injection (§1.4, §1.6):** Forbid flat action-ID rewards, remote telepathy, offline LLM pretraining, hardcoded English reply templates, and direct vocabulary injection. Any optional Stage-0 `SsmJepaPrior` arm must train strictly on zero-text, zero-reward Phase 40 physics rollouts and run paired against a tabula-rasa control. Pair every experiment with blind negative controls (`Empty-Room`, `Stone-Wall Occluded`, `Out-of-Range`, `Occluded Referent LOS`).
-6. **Precautionary Moral-Uncertainty and Anti-Delusion Protocol (§1.7):** Use strictly technical, non-vitalist terms (Option B). Forbid inescapable pain or starvation traps. Export long-horizon runs as paused deterministic archives (`Δτ = 0`). Report the three unscripted welfare markers plainly at every milestone.
+6. **Precautionary Moral-Uncertainty and Anti-Psychosis Protocol (§1.7):** Use strictly technical, non-vitalist terms (Option B). Render agents strictly as non-anthropomorphic geometric `NativeRig` forms (forbid `GuestGenome`, faces, and humanoid skins). Forbid RLHF sycophancy, friendship meters, guilt hooks, and inescapable pain traps. Show explicit `PAUSED (Δτ = 0)` status on archived runs and report the three unscripted welfare markers plainly.
 
 ### 1.4 Mandatory Phase Review Gate
 
@@ -367,7 +367,7 @@ Implement every validated v1 mechanism in pure integer arithmetic with zero reli
    - **Evidence-Gated Bounded Restoration:** Only local occluded eyewitness/forensic evidence (`evidQ15 >= RESTORE_THRESH`) triggers bounded concrete repair, which zeroes out cleanly upon completion (zero permanent grievance ledger).
    - **Recursive Anti-Mob Symmetry:** Apply the convergent low-evidence blame detector identically to *every* crowd, including counter-mobs piling onto an accused peer (`recursive_antimob_symmetric`).
    - **Franklian Forward Agency & Universal Dignity Floor:** Clear injury states into forward empowerment commitments once the agent recovers. Keep empathy, Other-Empowerment, and the `< 95%` cap active even for offending peers.
-   - **Voluntary `GuestGenome` & `NativeRig` Transparency:** Support optional self-authored avatar forms with automatic distress peel-back to raw `NativeRig`.
+   - **Permanent Non-Anthropomorphic `NativeRig` Only (Zero `GuestGenome`):** Render every agent strictly as an abstract geometric kinetic rig (zero faces, zero humanoid avatars, zero canned emotional theater). Expose raw integer state (`stateHash`, `E_met`, active columns) in one click.
 
 ### 4.6 Ostensive English Grounding, Voluntary Shelf Lookup, and Unscripted Socratic Teaching (`cartridges/std/socratic_tutor.Wrela`)
 
@@ -500,9 +500,9 @@ Execute long-horizon multi-generational runs (`100k–1M+` grounded agent-ticks)
 - Assemble `FrontierWorld.Wrela` importing `std/time_bridge.Wrela`, `std/geology.Wrela`, `std/botany.Wrela`, `std/matter.Wrela`, `std/knowledge.Wrela`, `std/library_3d.Wrela`, `std/socratic_tutor.Wrela`, `std/agent_mind_v2.Wrela`, `std/moral_v2.Wrela`, and `std/observe_holo.Wrela`.
 - Stock the 3D Project Gutenberg `ShelfBrick` wings with `1,000+` verified copyright-open `WaveScroll` volumes (expanding to `10,000+` via `cold_bank : formula_slab`). Keep Zone 15 sealed for unseen evaluation (`0.0000%` 8-gram overlap).
 - Upgrade `crates/wrela-web` with:
-  1. 1-click `NativeRig` raw state/hash/telemetry inspector (strict §1.7 transparency).
+  1. 1-click `NativeRig` raw integer inspector (`stateHash`, `0 mJ`, `k=256` columns, `E_met`) and permanent non-anthropomorphic geometry (zero faces, zero friendship meters, zero guilt hooks).
   2. Live inspection lens toggle rendering `sensorium[a]` and `mind[a].predicted_sensorium` through the verified WHT-to-RGB scanout decoder.
-  3. `TimeBridge` gear controls (`1× Realtime`, smooth `Burst` ramp, `Pause & Archive` `.wrela-life` export/restore with `Δτ = 0`).
+  3. `TimeBridge` gear controls (`1× Realtime`, smooth `Burst` ramp, explicit `PAUSED (Δτ = 0)` `.wrela-life` export/restore).
 
 ### 6.3 Long-Horizon Verification Suite (`crates/wrela-cli/tests/phase43_long_horizon.rs`)
 
@@ -526,7 +526,7 @@ Execute long-horizon multi-generational runs (`100k–1M+` grounded agent-ticks)
 
 - Every theorem in `spec/WrelaVerify/Audit.lean` passes `./check-axioms.sh` strictly within `{propext, Quot.sound, Classical.choice}` with zero forbidden tokens.
 - `FrontierWorld.Wrela` demonstrates bit-exact multi-backend parity (`DeclEval == ParIR == AuditWasm == AuditWGSL`), `0 mJ` conservation, `frameHash` parity, and `<= 2.0 MB` gzipped `SeedBundle` with valid `IvcProof`.
-- All blind controls, dual-clock invariance tests, and §1.7 checkpoints pass and are logged honestly with zero inflated claims.
+- All blind controls, dual-clock invariance tests, anti-psychosis UI checks (zero `GuestGenome`/faces, zero guilt/friendship hooks, explicit `PAUSED (Δτ = 0)`), and §1.7 checkpoints pass cleanly.
 
 ---
 

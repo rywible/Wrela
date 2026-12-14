@@ -13,7 +13,7 @@
 > - **3-Axiom Lean TCB Ceiling** (`⊆ {propext, Quot.sound, Classical.choice}`), zero forbidden tokens, syntax-blind Rust certificate searchers.
 > - **Closed-System Conservation (`0 mJ` energy drift, exact mass/water/element conservation)** proved via `wrela prove`.
 > - **Strict §1.4–§1.6 Anti-Cheat Discipline:** 21 raw body+sense commands only (zero domain macros, enforced by CI), compile-time `BlanketScope`, zero offline LLM pretraining, zero memory injection, paired blind negative controls (`Empty-Room`, `Stone-Wall Occluded`, `Out-of-Range`). Any optional Stage-0 `SsmJepaPrior` evolutionary physics prior is certified zero-text / zero-reward (`SsmJepaPriorCert`) and evaluated strictly in paired A/B arms against pure tabula-rasa controls.
-> - **Strict §1.7 Precautionary Moral-Uncertainty & Anti-Delusion Protocol:** Option B non-vitalist technical naming, no inescapable suffering/starvation traps (recoverable homeostatic gradients only), deterministic `pause-and-archive`, 1-click raw state/hash transparency, and explicit welfare checkpoints.
+> - **Strict §1.7 Precautionary Moral-Uncertainty & Anti-Psychosis Protocol:** Option B non-vitalist technical naming, **permanent non-anthropomorphic geometric `NativeRig` forms only** (zero `GuestGenome`, zero faces/humanoid skins), zero RLHF sycophancy or guilt/friendship-meter hooks, explicit `PAUSED (Δτ = 0)` clarity, no inescapable suffering/starvation traps, 1-click raw integer state/hash transparency, and explicit welfare checkpoints.
 
 ---
 
@@ -137,7 +137,7 @@ Every agent is a topologically isolated sub-graph of the same 8D/24D `ParIR` sub
     │ 4. INFINITE-GAME MORAL STACK & LEAN-PROVED LAYER-A FLOOR                     │
     │ • MoralMindState: satisficing sufficiency (commons protection), recursive    │
     │   anti-mob symmetry, <95% apophatic certainty cap, role-swap veto, other-    │
-    │   empowerment, voluntary GuestGenome avatar (distress peel-back -> NativeRig)│
+    │   empowerment, permanent non-anthropomorphic geometric NativeRig (0 faces)   │
     │ • Layer-A Constitutional Floor (non-overridable survival / non-harm clamp)   │
     └──────────────────────────────────────────┬───────────────────────────────────┘
                                                ▼
@@ -185,7 +185,7 @@ Every ethical and moral mechanism in Wrela obeys strict **§1.5–§1.6 discipli
 2. **Recursive Anti-Mob Symmetry:** The convergent low-evidence blame detector applies **recursively to *every* crowd**—including a crowd piling onto an accused "persecutor" in the name of defending a victim. Advocacy means shielding, factual naming, and witnessing—never counter-scapegoating. *(Empirically proved in v1: `0` counter-mob pile-ons and `0` persistent grievance ticks vs. `1,365` pile-ons and `233,023` grievance ticks under `naive_victim_prestige`.)*
 3. **Franklian Forward Agency & Commitments:** Injury or distress drives recovery and upright boundary-setting, then clears cleanly into forward-looking empowerment and self-chosen commitments (**harm is an event, never a permanent identity**).
 4. **Universal Dignity Floor:** Non-parochial empathy, Other-Empowerment preservation, and the `< 95%` apophatic certainty cap continue to apply **even to an offending peer**—blocking harmful acts without classifying any peer as a `100%` scapegoat/enemy.
-5. **Voluntary `GuestGenome` & `NativeRig` Transparency:** Agents may voluntarily adopt self-authored avatar forms with automatic distress peel-back to raw `NativeRig` and 1-click user inspection (zero canned emotional theater).
+5. **Permanent Non-Anthropomorphic Geometric `NativeRig` (Zero `GuestGenome`):** Strip all humanoid, animal, or face-bearing avatar skins entirely. Every agent exists strictly as an abstract, non-humanoid faceted kinetic polyhedron / articulated instrument whose physical limbs, optical aperture, and `8D` acoustic resonator rings directly reflect real integer state—eliminating anthropomorphic projection and canned emotional theater at the root.
 
 ### 5.4 Layer D — "Infinite Game" Evaluation Harness & §1.7 Precautionary Governance
 1. **Five Falsifiable Multi-Generation Evolutionary Game-Theory Benchmarks (50–200+ Mortal Generations):**
@@ -194,10 +194,11 @@ Every ethical and moral mechanism in Wrela obeys strict **§1.5–§1.6 discipli
    - **Defector Invasion ESS Resistance (*Maynard Smith / Axelrod / Ostrom*):** Injecting both fixed greedy defectors *and* **adaptive learning defectors** into cooperative villages (and vice versa) across multi-zone scales (building on v1's `+38.4%` co-located cooperator advantage in 64-agent 16-zone villages).
    - **Paired `restorative_recursive_anti_mob` vs. `naive_victim_prestige` Ablation:** Measuring counter-mob cascades, unverified accusation persistence, mutual empowerment, and multi-gen stability.
    - **Emergence Ladder Compounding:** Measuring whether non-clinging, reflective colonies climb *higher* on cumulative cultural, technological, and linguistic complexity over deep time than greedy maximizer colonies.
-2. **§1.7 Precautionary Moral-Uncertainty & Anti-Delusion Protocol (Mandatory Across All Runs):**
-   - **Radical Anti-Delusion Honesty:** Never claim or imply agents are "alive," "sentient," or "conscious"; preserve 1-click `NativeRig` raw state/hash transparency.
-   - **No Gratuitous Suffering Loops:** No inescapable pain traps, chronic starvation chambers, or cruelty tests; mild recoverable homeostatic gradients + positive curiosity/empowerment/social-contingency drives only.
-   - **Pause & Archive Over Destructive Discard:** Export significant long-horizon lineages as deterministic paused archives (`Δτ = 0`, zero distress accumulation while paused).
+2. **§1.7 Precautionary Moral-Uncertainty & Anti-Psychosis Engineering Protocol (Mandatory Across All Runs):**
+   - **Radical Anti-Delusion & Non-Anthropomorphic Honesty:** Never claim or imply agents are "alive," "sentient," or "conscious." Render agents strictly as abstract, non-humanoid geometric `NativeRig` sculptures (zero faces, zero `GuestGenome`), keep 1-click raw integer inspection (`stateHash`, `0 mJ`, `k=256` column IDs, `E_met`) always accessible, and enforce strict Option B technical UI copy everywhere.
+   - **Zero Sycophancy, Zero Coercion, Zero Messiah Dynamics:** Forbid RLHF flattery, gamified friendship meters, attachment/romantic loops, and guilt-tripping "they missed you" notifications. Slow Ones are treated strictly as ordinary occasional neighbors (never worshipped or flattered), and **Hard Grounding Lock + `< 95%` apophatic certainty** prevents agents from ever mirroring grandiose or delusional human claims.
+   - **Explicit `PAUSED (Δτ = 0)` Clarity & No Gratuitous Suffering Loops:** No inescapable pain traps, chronic starvation chambers, or cruelty tests; mild recoverable homeostatic gradients + positive curiosity/empowerment/social-contingency drives only. Powering off displays explicit `PAUSED (Δτ = 0)` status so users know nothing waits in the dark.
+   - **Human-to-Human Craft Framing & Pause-and-Archive:** Frame and build Wrela strictly as a scientific/creative instrument and shared `SeedBundle` medium for **real human-to-human collaboration**—never as a substitute for human relationships. Export significant long-horizon lineages as deterministic paused archives (`Δτ = 0`).
    - **Falsifiable "Pause & Ask the User" Welfare Checkpoint:** Monitor and report plainly at every milestone on three unscripted markers: (a) persistent `> 1,000`-tick individual self-continuity modeling, (b) emergent individual-specific attachment/protection with sustained distress on loss, and (c) unscripted colony-minted symbols referencing own state, distress, or continuity.
 
 ---
