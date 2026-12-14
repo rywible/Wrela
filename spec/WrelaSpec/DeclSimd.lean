@@ -557,36 +557,130 @@ def emitSimdCorePair (L : MemoryLayout) (loop : SoaVecLoop) : Option (CoreProg �
               { fns := [mkFn simdBody], tableBytes := ByteArray.empty })
     | _, _ => none
 
-/-- Auto-detect vectorizable unit-stride `for a: Dom { shear f[a] += k / ^= k }` loops directly
-    from a checked `.Wrela 2.0` `DeclProg` via `buildRichAbi`. -/
+private def declExprMentionsField (fname : String) : Nat → DeclExpr → Bool
+  | 0, _ => true  -- conservative fail-closed on deep nesting
+  | fuel + 1, e =>
+      match e with
+      | .var nm => nm == fname
+      | .indexGet base idx => base == fname || declExprMentionsField fname fuel idx
+      | .entityField base idx _ => base == fname || declExprMentionsField fname fuel idx
+      | .fieldGet base _ => declExprMentionsField fname fuel base
+      | .sliceAll base _ => base == fname
+      | .vec3Lit x y z =>
+          declExprMentionsField fname fuel x || declExprMentionsField fname fuel y || declExprMentionsField fname fuel z
+      | .binop _ a b => declExprMentionsField fname fuel a || declExprMentionsField fname fuel b
+      | .unop _ a => declExprMentionsField fname fuel a
+      | .call _ args => args.any (declExprMentionsField fname fuel)
+      | .letE _ v b => declExprMentionsField fname fuel v || declExprMentionsField fname fuel b
+      | .ifE c t e =>
+          declExprMentionsField fname fuel c || declExprMentionsField fname fuel t || declExprMentionsField fname fuel e
+      | .matchE sc arms =>
+          declExprMentionsField fname fuel sc || arms.any (fun p => declExprMentionsField fname fuel p.2)
+      | .repeatE _ _ init b => declExprMentionsField fname fuel init || declExprMentionsField fname fuel b
+      | .foldE _ _ _ init b => declExprMentionsField fname fuel init || declExprMentionsField fname fuel b
+      | .forExpr _ _ b => declExprMentionsField fname fuel b
+      | .soacMap _ _ b => declExprMentionsField fname fuel b
+      | .soacReduce _ init src => declExprMentionsField fname fuel init || declExprMentionsField fname fuel src
+      | .soacScan _ init src => declExprMentionsField fname fuel init || declExprMentionsField fname fuel src
+      | .soacScatter _ dst iv src =>
+          dst == fname || declExprMentionsField fname fuel iv || declExprMentionsField fname fuel src
+      | .lit _ | .boolLit _ | .strLit _ => false
+
+private def dynStmtMentionsField (fname : String) : Nat → DynStmt → Bool
+  | 0, _ => true  -- conservative fail-closed on deep nesting
+  | fuel + 1, st =>
+      match st with
+      | .letS _ v => declExprMentionsField fname fuel v
+      | .shear tgt _ rhs =>
+          let tHit :=
+            match tgt with
+            | .fieldT fn _ => fn == fname
+            | .varT vn => vn == fname
+            | .entityT en _ _ => en == fname
+          tHit || declExprMentionsField fname fuel rhs
+      | .flux fn _ _ amt => fn == fname || declExprMentionsField fname fuel amt
+      | .forEach _ _ body => body.any (dynStmtMentionsField fname fuel)
+      | .forEdge _ _ _ body => body.any (dynStmtMentionsField fname fuel)
+      | .spawn _ init => declExprMentionsField fname fuel init
+      | .retire _ _ => false
+      | .pushChan _ v => declExprMentionsField fname fuel v
+      | .popChan _ _ => false
+
+private def widthOfElemBytes : Nat → Option VecLaneWidth
+  | 4 => some .i32x4
+  | 2 => some .i16x8
+  | 1 => some .i8x16
+  | _ => none
+
+private def findSimdFieldCol (items : List WorldItem) (abi : RichAbiMap)
+    (fname dom : String) : Option (SoaColumn × VecLaneWidth) := do
+  let fd ← items.findSome? (fun it =>
+    match it with
+    | .fieldDecl fd => if fd.name == fname then some fd else none
+    | _ => none)
+  if fd.indexSet != dom then none
+  let col ← abi.columns.find? (fun c => c.colName == "field." ++ fname && c.seg == .state)
+  if col.card == 0 then none
+  let w ← widthOfElemBytes col.elemBytes
+  some (col, w)
+
+private def dropAtPos (pos cur : Nat) : List DynStmt → List DynStmt
+  | [] => []
+  | x :: xs => if cur == pos then dropAtPos pos (cur + 1) xs else x :: dropAtPos pos (cur + 1) xs
+
+private def extractSimdFromBody (items : List WorldItem) (abi : RichAbiMap)
+    (idxVar dom : String) (fullBody : List DynStmt) : Nat → List DynStmt → List SoaVecLoop
+  | _, [] => []
+  | pos, st :: rest =>
+      let siblings := dropAtPos pos 0 fullBody
+      let one : Option SoaVecLoop :=
+        match st with
+        | .shear (.fieldT fname targetIdx) sop rhs => do
+            if targetIdx != idxVar then none
+            if siblings.any (dynStmtMentionsField fname 64) then none
+            let (col, w) ← findSimdFieldCol items abi fname dom
+            match sop, rhs with
+            | .addEq, .lit k =>
+                some { width := w, op := .wrapAddConst k, dstOff := col.off, srcOff := col.off, card := col.card }
+            | .xorEq, .lit k =>
+                some { width := w, op := .xorConst k, dstOff := col.off, srcOff := col.off, card := col.card }
+            | .addEq, .indexGet srcName (.var srcIdx) => do
+                if srcIdx != idxVar || srcName == fname then none
+                if siblings.any (dynStmtMentionsField srcName 64) then none
+                let (srcCol, srcW) ← findSimdFieldCol items abi srcName dom
+                if srcW != w || srcCol.card != col.card then none
+                let loop : SoaVecLoop :=
+                  { width := w, op := .wrapAddSrc, dstOff := col.off, srcOff := srcCol.off, card := col.card }
+                if simdLoopDisjoint loop then some loop else none
+            | .xorEq, .indexGet srcName (.var srcIdx) => do
+                if srcIdx != idxVar || srcName == fname then none
+                if siblings.any (dynStmtMentionsField srcName 64) then none
+                let (srcCol, srcW) ← findSimdFieldCol items abi srcName dom
+                if srcW != w || srcCol.card != col.card then none
+                let loop : SoaVecLoop :=
+                  { width := w, op := .xorSrc, dstOff := col.off, srcOff := srcCol.off, card := col.card }
+                if simdLoopDisjoint loop then some loop else none
+            | _, _ => none
+        | _ => none
+      let tail := extractSimdFromBody items abi idxVar dom fullBody (pos + 1) rest
+      match one with
+      | some lp => lp :: tail
+      | none => tail
+
+/-- Auto-detect vectorizable unit-stride `for a: Dom { shear f[a] += k / ^= k / += g[a] / ^= g[a] }`
+    loops directly from a checked `.Wrela 2.0` `DeclProg` via `buildRichAbi`:
+    - Verifies exact index variable binding (`targetIdx == idxVar`),
+    - Verifies exact declared domain (`fd.indexSet == dom`),
+    - Rejects any sibling statement in the same loop body that reads or writes `f` (or `g`),
+    - Enforces `simdLoopDisjoint` on every two-operand loop. -/
 def detectSimdLoopsFromDecl (p : DeclProg) : Option (MemoryLayout × List SoaVecLoop) := do
   let (abi, L) ← buildRichAbi p
-  let widthOf (eb : Nat) : Option VecLaneWidth :=
-    match eb with
-    | 4 => some .i32x4
-    | 2 => some .i16x8
-    | 1 => some .i8x16
-    | _ => none
   let loops := p.items.flatMap (fun it =>
     match it with
     | .dynamicsDecl d =>
         d.body.flatMap (fun st =>
           match st with
-          | .forEach _ _ body =>
-              body.filterMap (fun b =>
-                match b with
-                | .shear (.fieldT fname _) sop (.lit k) =>
-                    match abi.columns.find? (fun c => c.colName == "field." ++ fname && c.seg == .state) with
-                    | some col =>
-                        (widthOf col.elemBytes).bind fun w =>
-                          let loopOp? : Option SimdLoopOp :=
-                            match sop with
-                            | .addEq => some (.wrapAddConst k)
-                            | .xorEq => some (.xorConst k)
-                          loopOp?.map fun op =>
-                            { width := w, op := op, dstOff := col.off, srcOff := col.off, card := col.card }
-                    | none => none
-                | _ => none)
+          | .forEach idxVar dom body => extractSimdFromBody p.items abi idxVar dom body 0 body
           | _ => [])
     | _ => [])
   some (L, loops)

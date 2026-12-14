@@ -404,6 +404,7 @@ fn phase30_parallel_wgsl_256_multi_dispatch_metal_parity_and_conservation() {
         (10u32, "min", 5000u32),
         (256u32, "add", 100u32),
         (300u32, "min", 99999u32),
+        (100_000u32, "add", 777u32),
     ] {
         let p1 = dir.join(format!("r1_{rop}_{rcard}.wgsl"));
         let p2 = dir.join(format!("r2_{rop}_{rcard}.wgsl"));
@@ -524,6 +525,42 @@ fn phase30_polyhedral_time_skewed_3d_stencil_metal_benchmark_and_negative_reject
     assert!(v_prog_ok.accepted, "SimWorld 4x4x4 r=1 cert must pass checkPolyTileCertForProg");
     let v_prog_bad = verify_poly_tile_cert_with_source(&oracle, &good_cert, Some(&simworld), false).unwrap();
     assert!(!v_prog_bad.accepted, "64x64x64 cert must be rejected against SimWorld morton3d(4)");
+    let wrong_shape_64x1x1 = PolyTileCert {
+        grid_x: 64, grid_y: 1, grid_z: 1,
+        tile_x: 8, tile_y: 1, tile_z: 1,
+        halo_radius: 1, temporal_depth: 2, declared_halo: 2,
+        stencil_weight_center: 2, stencil_weight_nbr: 1, stencil_shift: 3,
+        output_tile_stride_x: 8, output_tile_stride_y: 1, output_tile_stride_z: 1,
+        num_storage_buffers: 2,
+    };
+    let v_prog_wrong_shape =
+        verify_poly_tile_cert_with_source(&oracle, &wrong_shape_64x1x1, Some(&simworld), false).unwrap();
+    assert!(
+        !v_prog_wrong_shape.accepted,
+        "1D 64x1x1 cert MUST be rejected against 3D morton3d(4) SimWorld"
+    );
+
+    // 2b. Adversarial i32 literal overflow (`cEff = 3_000_000_000`) & `i32::MIN` (`-2147483648`)
+    //     validated by naga AND bit-exact on Apple M4 Metal (regression for Round 2 Critical 1)!
+    for &(wc, wn) in &[(1_000_000_000i32, 500_000_000i32), (i32::MIN, 1i32)] {
+        let adv_cert = PolyTileCert {
+            grid_x: 64, grid_y: 1, grid_z: 1,
+            tile_x: 8, tile_y: 1, tile_z: 1,
+            halo_radius: 1, temporal_depth: 2, declared_halo: 2,
+            stencil_weight_center: wc, stencil_weight_nbr: wn, stencil_shift: 3,
+            output_tile_stride_x: 8, output_tile_stride_y: 1, output_tile_stride_z: 1,
+            num_storage_buffers: 2,
+        };
+        let v_adv = verify_poly_tile_cert(&oracle, &adv_cert, true).expect("verify extreme weights");
+        assert!(v_adv.accepted);
+        let w_adv = v_adv.wgsl_source.unwrap();
+        validate_wgsl_zero_float(&w_adv).expect("extreme-weight WGSL must pass naga + zero-float");
+        let init64: Vec<i32> = (0..64).map(|i| (i as i32 * 17) - 500).collect();
+        let cpu64 = eval_stencil_seq_cpu(64, 1, 1, 1, wc, wn, 3, 2, &init64);
+        let gpu64 = run_pingpong_stencil_wgsl_3d(&ctx, &w_adv, &init64, (8, 1, 1), 1, 2, 1)
+            .expect("extreme-weight GPU run");
+        assert_eq!(gpu64.grid, cpu64, "extreme-weight Metal != CPU for wc={wc}, wn={wn}");
+    }
 
     // 3. Adversarial degenerate `1×1×1` stencil parity on real Apple Metal WebGPU (regression for Critical 4)!
     let cert_111 = PolyTileCert {
