@@ -398,3 +398,6 @@ import WrelaSpec
 #print axioms WrelaSpec.formulaBypassDefectM_sound
 #print axioms WrelaSpec.phase28_anti_vacuity_witnesses
 #print axioms WrelaSpec.av_phase28_formula_bank
+
+-- Phase 29: GPU-Accelerated Lemma & Superopt Miner (`wrela mine`) & Recursive `wrelac` Bootstrap
+#print axioms WrelaSpec.av_phase29_gpu_miner

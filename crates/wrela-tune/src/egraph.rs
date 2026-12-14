@@ -581,6 +581,57 @@ pub fn build_tier1_rewrites(catalog: &RuleCatalog) -> Vec<Rewrite<ExprLang, Expr
                     rules.push(rw);
                 }
             }
+            "sub_i32_zero_r" => {
+                let lhs: Pattern<ExprLang> = "(sub i32 ?a (lit i32 0))".parse().unwrap();
+                let rhs: Pattern<ExprLang> = "?a".parse().unwrap();
+                let cond = IsMaskedI32Cond {
+                    var: "?a".parse().unwrap(),
+                };
+                if let Ok(rw) = Rewrite::new(
+                    entry.name.as_str(),
+                    lhs,
+                    egg::ConditionalApplier {
+                        condition: cond,
+                        applier: rhs,
+                    },
+                ) {
+                    rules.push(rw);
+                }
+            }
+            "mul_i32_one_r" => {
+                let lhs: Pattern<ExprLang> = "(mul i32 ?a (lit i32 1))".parse().unwrap();
+                let rhs: Pattern<ExprLang> = "?a".parse().unwrap();
+                let cond = IsMaskedI32Cond {
+                    var: "?a".parse().unwrap(),
+                };
+                if let Ok(rw) = Rewrite::new(
+                    entry.name.as_str(),
+                    lhs,
+                    egg::ConditionalApplier {
+                        condition: cond,
+                        applier: rhs,
+                    },
+                ) {
+                    rules.push(rw);
+                }
+            }
+            "mul_i32_one_l" => {
+                let lhs: Pattern<ExprLang> = "(mul i32 (lit i32 1) ?b)".parse().unwrap();
+                let rhs: Pattern<ExprLang> = "?b".parse().unwrap();
+                let cond = IsMaskedI32Cond {
+                    var: "?b".parse().unwrap(),
+                };
+                if let Ok(rw) = Rewrite::new(
+                    entry.name.as_str(),
+                    lhs,
+                    egg::ConditionalApplier {
+                        condition: cond,
+                        applier: rhs,
+                    },
+                ) {
+                    rules.push(rw);
+                }
+            }
             "const_fold_cast" => {
                 let lhs: Pattern<ExprLang> = "(cast ?t (lit ?s ?a))".parse().unwrap();
                 let applier = ConstFoldCastApplier {

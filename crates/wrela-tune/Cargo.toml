@@ -7,8 +7,12 @@ description = "Syntax-blind, semantics-blind egg e-graph auto-tuner and in-proce
 
 [dependencies]
 egg.workspace = true
+pollster.workspace = true
+rayon.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+wgpu.workspace = true
+wrela-gpu = { path = "../wrela-gpu" }
 wrela-host = { path = "../wrela-host" }
 
 [[bin]]
