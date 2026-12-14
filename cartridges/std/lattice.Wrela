@@ -1,38 +1,19 @@
-// Wrela 2.0 Standard Library - Lattice (E8/Leech Quantization & Morton-3D Spatial Indexing)
-world StdLattice {
-  index Cell = morton3d(2);
-  index Edge = neighbors(Cell, radius: 1);
-  clock fast = @1x;
-
-  field coord[Cell] : i32 = 4;
-  field snapped[Cell] : i32 = 0;
-
+// Wrela 2.0 Standard Library - Lattice (E8/Leech Quantization & 2D/3D Spatial Indexing)
+module StdLattice {
   step e8_round_lane(v: i32) -> i32 {
     let q = (v + 8) >> 4;
-    ((q << 4) + 0)
+    q << 4
   }
 
   step leech_parity(a: i32, b: i32) -> i32 {
-    ((a ^ b) & 255) + 0
+    (a ^ b) & 255
   }
 
-  dynamics lattice_snap @fast (locality: 1, rewind: landauer) {
-    for c: Cell {
-      let r = e8_round_lane(coord[c]);
-      let p = leech_parity(r, coord[c]);
-      shear snapped[c] += p;
-    }
-    for (u, v): Edge {
-      let q = (prev coord[u] - prev coord[v]) >> 2;
-      flux coord[u -> v] = q;
-    }
+  step fiber8_mix(a: fiber8<i16>, b: fiber8<i16>) -> fiber8<i16> {
+    a ^ b
   }
 
-  law coord_conserved {
-    reduce(+, 0, for c: Cell => coord[c]) == 32;
-  }
-
-  probe snapped_sum {
-    reduce(+, 0, for c: Cell => snapped[c]);
+  step leech24_delta(a: leech24, b: leech24) -> leech24 {
+    a - b
   }
 }

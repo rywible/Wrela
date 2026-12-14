@@ -1,0 +1,8 @@
+// Wrela 2.0 Standard Library - HTable (Bounded O(P) Probing Hash Table)
+module StdHTable<type K, type V> {
+  htable store[cap: 64, probe: 8] : K -> V;
+
+  step default_lookup_ok(found: bool) -> bool {
+    found
+  }
+}

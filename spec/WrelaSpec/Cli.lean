@@ -3232,6 +3232,136 @@ def checkModuleCmd (args : List String) : IO UInt32 := do
   | none =>
       usage "check-module --source F [--dep KEY=FILE ...]"
 
+/-- Format a `WrelaLang.DeclVal` as deterministic JSON. -/
+private def declValToJsonCli : Nat → WrelaLang.DeclVal → String
+  | 0, _ => "null"
+  | f + 1, v => match v with
+      | .intV z => toString z
+      | .boolV b => if b then "true" else "false"
+      | .vec3V x y z => s!"[{x},{y},{z}]"
+      | .fiber8V ls => "[" ++ String.intercalate "," (ls.map toString) ++ "]"
+      | .leech24V ls => "[" ++ String.intercalate "," (ls.map toString) ++ "]"
+      | .hv4kV ws => "{\"hv4k_words\":" ++ toString ws.length ++ ",\"popcnt\":" ++ toString (WrelaLang.hv4kPopcnt ws) ++ "}"
+      | .recordV fs => "{" ++ String.intercalate "," (fs.map fun (k, fv) => "\"" ++ escapeJson k ++ "\":" ++ declValToJsonCli f fv) ++ "}"
+      | .enumV tag pay? =>
+          match pay? with
+          | none => "{\"tag\":" ++ toString tag ++ "}"
+          | some p => "{\"tag\":" ++ toString tag ++ ",\"payload\":" ++ declValToJsonCli f p ++ "}"
+      | .arrayV xs => "[" ++ String.intercalate "," (xs.map (declValToJsonCli f)) ++ "]"
+
+/-- Parse, monomorphize (if `--dep` flags are present), and elaborate a `.Wrela 2.0` world. -/
+private def loadAndElabV2Cli (srcPath : String) (args : List String) :
+    IO (Except String WrelaLang.TypedDeclProg) := do
+  let rootBs ← IO.FS.readBinFile srcPath
+  let deps := collectDepFlags args
+  let progRes : Except String WrelaLang.DeclProg ←
+    if deps.isEmpty then
+      match WrelaLang.declSpanParse rootBs with
+      | .error d => pure (.error ("{\"ok\":false,\"stage\":\"parse\",\"diag\":" ++ diagJsonCli d ++ "}"))
+      | .ok (p, _) => pure (.ok p)
+    else
+      match WrelaLang.declSpanParseUnit srcPath rootBs with
+      | .error d => pure (.error ("{\"ok\":false,\"stage\":\"parse\",\"diag\":" ++ diagJsonCli d ++ "}"))
+      | .ok (rootUnit, _) => do
+          let mut units : List WrelaLang.SourceUnit := [rootUnit]
+          let mut err? : Option String := none
+          for (depKey, depPath) in deps do
+            if err?.isNone then
+              let depBs ← IO.FS.readBinFile depPath
+              match WrelaLang.declSpanParseUnit depKey depBs with
+              | .error d =>
+                  err? := some ("{\"ok\":false,\"stage\":\"parse\",\"dep\":\"" ++ escapeJson depKey ++
+                    "\",\"diag\":" ++ diagJsonCli d ++ "}")
+              | .ok (depUnit, _) =>
+                  units := units ++ [depUnit]
+          match err? with
+          | some e => pure (.error e)
+          | none =>
+              let graph : WrelaLang.ModuleGraph := { entryPath := srcPath, units := units }
+              match WrelaLang.monomorphizeWorld graph with
+              | .error d => pure (.error ("{\"ok\":false,\"stage\":\"module\",\"diag\":" ++ diagJsonCli d ++ "}"))
+              | .ok closedProg => pure (.ok closedProg)
+  match progRes with
+  | .error e => return .error e
+  | .ok prog =>
+      match WrelaLang.elabDeclProg prog with
+      | .error d => return .error ("{\"ok\":false,\"stage\":\"elab\",\"diag\":" ++ diagJsonCli d ++ "}")
+      | .ok tp => return .ok tp
+
+/-- Phase 35 `SoaLayout` + `CartridgeManifest` (with live `WrelaCore.Codec` round-trip check):
+    `wrela-oracle manifest-v2 --source F [--dep KEY=FILE ...]` -/
+def manifestV2Cmd (args : List String) : IO UInt32 := do
+  match flagVal args "--source" with
+  | some srcPath =>
+      match ← loadAndElabV2Cli srcPath args with
+      | .error errJson =>
+          IO.println errJson
+          return 1
+      | .ok tp =>
+          match WrelaLang.buildSoaLayout tp with
+          | none =>
+              IO.println "{\"ok\":false,\"stage\":\"layout\",\"message\":\"buildSoaLayout failed\"}"
+              return 1
+          | some lay =>
+              let cm := WrelaLang.buildCartridgeManifest tp lay
+              let encoded := WrelaLang.cartridgeManifestCodec.encode cm
+              let rtOk := match WrelaLang.cartridgeManifestCodec.decode encoded 0 with
+                | some (cm', consumed) => cm' == cm && consumed == encoded.size
+                | none => false
+              IO.println ("{\"ok\":true,\"codecBytes\":" ++ toString encoded.size ++
+                ",\"codecRoundtrip\":" ++ (if rtOk then "true" else "false") ++
+                ",\"manifest\":" ++ cm.toJson ++ "}")
+              return 0
+  | none =>
+      usage "manifest-v2 --source F [--dep KEY=FILE ...]"
+
+/-- Phase 35 honest reference evaluator `DeclEval` + `evalExactFrame`:
+    `wrela-oracle eval-v2 --source F [--dep KEY=FILE ...] [--ticks N] [--frame-w W --frame-h H]` -/
+def evalV2Cmd (args : List String) : IO UInt32 := do
+  match flagVal args "--source" with
+  | some srcPath =>
+      match ← loadAndElabV2Cli srcPath args with
+      | .error errJson =>
+          IO.println errJson
+          return 1
+      | .ok tp =>
+          match WrelaLang.buildSoaLayout tp with
+          | none =>
+              IO.println "{\"ok\":false,\"stage\":\"layout\",\"message\":\"buildSoaLayout failed\"}"
+              return 1
+          | some lay =>
+              let ticks := (flagVal args "--ticks").bind String.toNat? |>.getD 1
+              let mut mem := WrelaLang.initDeclMem tp lay
+              let mut lastHash := WrelaCore.stateHash mem
+              for _ in List.range ticks do
+                let (m', h') := WrelaLang.evalDeclStep tp lay mem
+                mem := m'
+                lastHash := h'
+              let probes := WrelaLang.evalProbes tp lay mem
+              let laws := WrelaLang.evalLaws tp lay mem
+              let probesJson := "{" ++ String.intercalate "," (probes.map fun (k, v) =>
+                "\"" ++ escapeJson k ++ "\":" ++ declValToJsonCli 32 v) ++ "}"
+              let lawsJson := "{" ++ String.intercalate "," (laws.map fun (k, b) =>
+                "\"" ++ escapeJson k ++ "\":" ++ (if b then "true" else "false")) ++ "}"
+              let fw := (flagVal args "--frame-w").bind String.toNat? |>.getD 0
+              let fh := (flagVal args "--frame-h").bind String.toNat? |>.getD 0
+              let frameJson :=
+                if fw > 0 && fh > 0 then
+                  let fr := WrelaLang.evalExactFrame tp mem WrelaLang.Pga16Motor.identity fw fh
+                  ",\"frame\":{\"width\":" ++ toString fr.width ++
+                  ",\"height\":" ++ toString fr.height ++
+                  ",\"rgbBytes\":" ++ toString fr.rgb.length ++
+                  ",\"frameHash\":" ++ toString fr.frameHash.toNat ++ "}"
+                else ""
+              IO.println ("{\"ok\":true,\"world\":\"" ++ escapeJson tp.name ++
+                "\",\"ticks\":" ++ toString ticks ++
+                ",\"stateHash\":" ++ toString lastHash.toNat ++
+                ",\"probes\":" ++ probesJson ++
+                ",\"laws\":" ++ lawsJson ++ frameJson ++ "}")
+              return 0
+  | none =>
+      usage "eval-v2 --source F [--dep KEY=FILE ...] [--ticks N] [--frame-w W --frame-h H]"
+
 def cliMain (args : List String) : IO UInt32 :=
   match args with
   | "gen" :: rest => genCmd rest
@@ -3242,6 +3372,8 @@ def cliMain (args : List String) : IO UInt32 :=
   | "check-decl" :: rest => checkDeclCmd rest
   | "check-v2" :: rest => checkV2Cmd rest
   | "check-module" :: rest => checkModuleCmd rest
+  | "manifest-v2" :: rest => manifestV2Cmd rest
+  | "eval-v2" :: rest => evalV2Cmd rest
   | "lower-decl" :: rest => lowerDeclCmd rest
   | "lower-bundle" :: rest => lowerBundleCmd rest
   | "decl-godel-check" :: rest => declGodelCheckCmd rest

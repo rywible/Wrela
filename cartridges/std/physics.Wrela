@@ -1,43 +1,14 @@
-// Wrela 2.0 Standard Library - Physics (Synchronous Clocks, Bijective Shear & Conserving Flux)
-world StdPhysics {
-  index Cell = fin(8);
-  index Edge = neighbors(Cell, radius: 1);
-  pool Body = active(max: 4);
-  clock fast = @1x;
-  clock slow = @16x;
-
-  field heat[Cell] : i32 = 16;
-  field trace[Cell] : i32 = 0;
-  entity mover[Body] { pos : i32; vel : i32; }
-  channel telemetry[cap: 8] : i32 @output;
-
-  step impulse(v: i32) -> i32 {
-    ((v & 63) + 0)
+// Wrela 2.0 Standard Library - Physics (3D Kinematics, Bijective Shear & Conserving Flux)
+module StdPhysics {
+  step clamp_impulse(v: fix16, limit: fix16) -> fix16 {
+    clamp(v, -limit, limit)
   }
 
-  dynamics fast_step @fast (locality: 1, rewind: landauer) {
-    for b: Body {
-      let dv = impulse(mover[b].vel);
-      shear mover[b].pos += dv;
-      push telemetry(mover[b].pos);
-    }
-    for (u, v): Edge {
-      let q = (prev heat[u] - prev heat[v]) >> 2;
-      flux heat[u -> v] = q;
-    }
+  step integrate_vec3(pos: vec3<fix16>, vel: vec3<fix16>) -> vec3<fix16> {
+    pos + vel
   }
 
-  dynamics slow_trace @slow (locality: 0, rewind: landauer) {
-    for c: Cell {
-      shear trace[c] ^= hold(heat[c]);
-    }
-  }
-
-  law heat_conserved {
-    reduce(+, 0, for c: Cell => heat[c]) == 128;
-  }
-
-  probe total_pos {
-    reduce(+, 0, for b: Body => mover[b].pos);
+  step diffuse_flux(u_val: i32, v_val: i32) -> i32 {
+    (u_val - v_val) >> 2
   }
 }

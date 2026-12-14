@@ -1,0 +1,22 @@
+// Wrela 2.0 Standard Library - VSA (Exact 512-Byte 4096-Bit `hv4k` Hyperdimensional Algebra)
+module StdVSA {
+  step role_bind(role: hv4k, filler: hv4k) -> hv4k {
+    xor_bind(role, filler)
+  }
+
+  step role_unbind(bound: hv4k, role: hv4k) -> hv4k {
+    xor_bind(bound, role)
+  }
+
+  step seq_shift(v: hv4k, steps: i32) -> hv4k {
+    permute(v, steps)
+  }
+
+  step majority3(a: hv4k, b: hv4k, c: hv4k) -> hv4k {
+    bundle_maj(a, b, c)
+  }
+
+  step similarity_dist(a: hv4k, b: hv4k) -> u32 {
+    hamming(a, b)
+  }
+}

@@ -1,40 +1,22 @@
-// Wrela 2.0 Standard Library - Geometry (Pure Integer 3D CSG SDF & Raymarch Helpers)
-world StdGeometry {
-  index Probe = fin(8);
-  clock fast = @1x;
-
-  field query_x[Probe] : fix16 = 0;
-  field dist_out[Probe] : fix16 = 0;
-
+// Wrela 2.0 Standard Library - Geometry (Pure-Integer 3D CSG SDF & Raymarch Helpers)
+module StdGeometry {
   shape unit_room(p: vec3<fix16>) -> fix16 {
-    let outer = box(16, 16, 16);
-    let cavity = sphere(6);
+    let outer = box(256, 256, 256);
+    let cavity = sphere(128);
     eval(outer \ cavity, p);
   }
 
   shape column_grid(p: vec3<fix16>) -> fix16 {
-    let pillar = box(2, 12, 2);
-    eval(pillar @ rep(8, 8, 8) | sphere(4), p);
+    let pillar = box(32, 192, 32);
+    eval(pillar @ rep(128, 128, 128) | sphere(64), p);
   }
 
   step clamp_sdf(d: fix16) -> fix16 {
-    ((d & 4095) + 0)
+    clamp(d, -4096, 4096)
   }
 
-  dynamics march_probes @fast (locality: 0, rewind: landauer) {
-    for i: Probe {
-      let d0 = unit_room(vec3(query_x[i], 0, 0));
-      let d1 = column_grid(vec3(query_x[i], 0, 0));
-      let c = clamp_sdf(d0 ^ d1);
-      shear dist_out[i] += c;
-    }
-  }
-
-  law query_preserved {
-    reduce(+, 0, for i: Probe => query_x[i]) == 0;
-  }
-
-  probe total_dist {
-    reduce(+, 0, for i: Probe => dist_out[i]);
+  step los_occluded(orig: vec3<fix16>, dir: vec3<fix16>, max_dist: fix16) -> bool {
+    let hit = sdf_raymarch(unit_room, orig, dir, 32);
+    (hit >= 0) && (hit <= max_dist)
   }
 }
