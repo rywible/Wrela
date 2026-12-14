@@ -42,5 +42,9 @@ import WrelaSpec.WgslAudit
 import WrelaSpec.CompileWgsl
 import WrelaSpec.FlashBundle
 import WrelaSpec.LineageIvc
+import WrelaSpec.DeclAST
+import WrelaSpec.DeclLex
+import WrelaSpec.DeclParse
+import WrelaSpec.DeclRender
 import WrelaSpec.AntiVacuity
 import WrelaSpec.Cli

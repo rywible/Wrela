@@ -190,4 +190,29 @@ fi
 grep -q '"stage":"args"' "$TMP/cconf2.json" || fail "compile conflict2 stage"
 echo "ok compile per-target schedules"
 
+# Phase 22: Declarative `.Wrela 2.0` front-end (`parse-decl` & `decl-gen-cov`)
+"$EXE" decl-gen-cov --seed 0 --count 100 --emit-source "$TMP/gen0.Wrela" > "$TMP/decl_cov.json" || fail "decl-gen-cov exit"
+grep -q '"ok":true' "$TMP/decl_cov.json" || fail "decl-gen-cov ok"
+grep -q '"fullCoverage":true' "$TMP/decl_cov.json" || fail "decl-gen-cov fullCoverage"
+grep -q '"covMask":"0x00ffffffffffffff"' "$TMP/decl_cov.json" || fail "decl-gen-cov mask"
+"$EXE" parse-decl --source "$TMP/gen0.Wrela" > "$TMP/decl_ok.json" || fail "parse-decl valid exit"
+grep -q '"ok":true' "$TMP/decl_ok.json" || fail "parse-decl valid ok"
+grep -q '"fullCoverage":true' "$TMP/decl_ok.json" || fail "parse-decl valid fullCoverage"
+printf 'world Bad { step cmp_bad(x: i32) -> bool { 1 == 2 == 3 } }\n' > "$TMP/decl_cmp.Wrela"
+if "$EXE" parse-decl --source "$TMP/decl_cmp.Wrela" > "$TMP/decl_cmp.json"; then
+  fail "parse-decl chained comparison should fail"
+fi
+grep -q '"stage":"decl-parse"' "$TMP/decl_cmp.json" || fail "parse-decl chained cmp stage"
+printf 'world Bad { egg b { budget: 2 MB; } }\n' > "$TMP/decl_egg.Wrela"
+if "$EXE" parse-decl --source "$TMP/decl_egg.Wrela" > "$TMP/decl_egg.json"; then
+  fail "parse-decl deprecated egg keyword should fail"
+fi
+grep -q '"stage":"decl-parse"' "$TMP/decl_egg.json" || fail "parse-decl egg stage"
+printf 'world Bad \x80 {}\n' > "$TMP/decl_nonascii.Wrela"
+if "$EXE" parse-decl --source "$TMP/decl_nonascii.Wrela" > "$TMP/decl_nonascii.json"; then
+  fail "parse-decl non-ASCII byte should fail"
+fi
+grep -q '"stage":"decl-lex"' "$TMP/decl_nonascii.json" || fail "parse-decl nonascii stage"
+echo "ok phase22 parse-decl & decl-gen-cov"
+
 echo "all CLI tests passed"
