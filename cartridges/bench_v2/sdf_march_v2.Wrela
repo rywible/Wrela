@@ -1,0 +1,29 @@
+// Wrela 2.0 Port of cartridges/bench/sdf_march_bench.Wrela (182 LOC -> 27 LOC, 14.8%)
+world SdfMarchV2 {
+  index Ray = fin(8);
+  clock fast = @1x;
+
+  field origin[Ray] : fix16 = 2;
+  field hits[Ray] : fix16 = 0;
+
+  shape arena(p: vec3<fix16>) -> fix16 {
+    let room = box(16, 16, 16);
+    let pillar = sphere(5);
+    eval((room \ pillar) | sphere(3), p);
+  }
+
+  step march_step(d: i32) -> i32 {
+    ((d & 4095) + 0)
+  }
+
+  dynamics march_rays @fast (locality: 0, rewind: landauer) {
+    for r: Ray {
+      let d = arena(origin[r]);
+      let step_d = march_step(d);
+      shear hits[r] += step_d;
+    }
+  }
+
+  law origin_stable { reduce(+, 0, for r: Ray => origin[r]) == 16; }
+  probe total_hits { reduce(+, 0, for r: Ray => hits[r]); }
+}

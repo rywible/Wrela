@@ -1,0 +1,28 @@
+// Wrela 2.0 Port of cartridges/bench/sparse_dot_bench.Wrela (103 LOC -> 24 LOC, 23.3%)
+world SparseDotV2 {
+  index Lane = fin(8);
+  clock fast = @1x;
+
+  field act[Lane] : i32 = 3;
+  field accum[Lane] : i32 = 0;
+
+  cortex dot_bank[active: 2 .. 8] {
+    hot_state : 128B;
+    weights : int4(32) @fast;
+    transform : wht;
+  }
+
+  step ternary_mac(a: i32) -> i32 {
+    (((a * 3) & 1023) + 0)
+  }
+
+  dynamics run_sparse_dot @fast (locality: 0, rewind: landauer) {
+    for i: Lane {
+      let y = ternary_mac(act[i]);
+      shear accum[i] += y;
+    }
+  }
+
+  law act_conserved { reduce(+, 0, for i: Lane => act[i]) == 24; }
+  probe dot_sum { reduce(+, 0, for i: Lane => accum[i]); }
+}

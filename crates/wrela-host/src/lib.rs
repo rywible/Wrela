@@ -19,8 +19,8 @@ use wasmtime::{
 
 pub mod landauer_godel;
 pub use landauer_godel::{
-    CheckpointPebble, GodelSwapReport, LandauerRewindLog, LayerAConfig, LevineShermanPebbler,
-    TansNibbleCodec,
+    CheckpointPebble, DeclGodelSwapReport, GodelSwapReport, LandauerRewindLog, LayerAConfig,
+    LevineShermanPebbler, TansNibbleCodec,
 };
 
 /// Canonical segment offsets and sizes matching `spec/WrelaSpec/Memory.lean`

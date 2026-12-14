@@ -1,0 +1,29 @@
+// Wrela 2.0 Port of cartridges/bench/phase10_geometry_bench.Wrela (173 LOC -> 28 LOC, 16.2%)
+world Phase10GeometryV2 {
+  index Sample = fin(8);
+  clock fast = @1x;
+
+  field pt[Sample] : fix16 = 4;
+  field sdf_acc[Sample] : fix16 = 0;
+
+  shape csg_hall(p: vec3<fix16>) -> fix16 {
+    let hull = box(12, 12, 12);
+    let col = box(2, 12, 2);
+    eval((hull \ sphere(4)) | (col @ rep(6, 6, 6)), p);
+  }
+
+  step bound_dist(d: i32) -> i32 {
+    ((d & 2047) + 0)
+  }
+
+  dynamics eval_csg @fast (locality: 0, rewind: landauer) {
+    for k: Sample {
+      let d = csg_hall(pt[k]);
+      let b = bound_dist(d);
+      shear sdf_acc[k] += b;
+    }
+  }
+
+  law pt_conserved { reduce(+, 0, for k: Sample => pt[k]) == 32; }
+  probe csg_sum { reduce(+, 0, for k: Sample => sdf_acc[k]); }
+}

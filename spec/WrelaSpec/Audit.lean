@@ -375,3 +375,10 @@ import WrelaSpec
 #print axioms WrelaSpec.declPipeline_both_targets_sound
 #print axioms WrelaSpec.tune_semantics_invariant
 #print axioms WrelaSpec.phase25_anti_vacuity_witnesses
+
+-- Phase 26: Declarative Browser `SeedBundle` Lowering (`lowerBundle`) & Declarative `GodelSwitch`
+#print axioms WrelaSpec.lowerBundle_budget_sound
+#print axioms WrelaSpec.lowerBundle_rejects_oversized
+#print axioms WrelaSpec.declGodelMutations_preserve_laws
+#print axioms WrelaSpec.declGodelSwitch_sound
+#print axioms WrelaSpec.phase26_anti_vacuity_witnesses

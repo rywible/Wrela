@@ -10,10 +10,11 @@
 
 use std::path::Path;
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use wasmtime::{Instance, Module, Store};
 
-use crate::{fnv1a_64, ExecResult, HostError, ReturnVal, WrelaInstance, INPUT_SIZE};
+use crate::{fnv1a_64, ExecResult, HostError, MemoryLayout, ReturnVal, WrelaInstance, INPUT_SIZE};
 
 /* -------------------------------------------------------------------------- */
 /* 1. Online Nibble tANS Codec (L = 64, 16-symbol exact bijective tANS)       */
@@ -525,6 +526,64 @@ pub struct GodelSwapReport {
     pub live_state_hash: u64,
 }
 
+/// Telemetry returned by `WrelaInstance::godel_propose_decl_swap` (Phase 26).
+#[derive(Clone, Debug)]
+pub struct DeclGodelSwapReport {
+    pub swapped: bool,
+    pub mode: String,
+    pub layout_preserved: bool,
+    pub laws_preserved: bool,
+    pub tune_only_mutation: bool,
+    pub wgsl_zero_float_audit: bool,
+    pub old_total_fuel: u64,
+    pub new_total_fuel: u64,
+    pub fuel_speedup: f64,
+    pub wasm_bytes: usize,
+    pub wgsl_bytes: usize,
+    pub live_state_hash: u64,
+}
+
+static TMP_DECL_GODEL_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn extract_json_bool_field(json: &str, key: &str) -> Option<bool> {
+    let needle = format!("\"{key}\":");
+    let start = json.find(&needle)? + needle.len();
+    let rest = &json[start..];
+    if rest.starts_with("true") {
+        Some(true)
+    } else if rest.starts_with("false") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn extract_json_usize_field(json: &str, key: &str) -> Option<usize> {
+    let needle = format!("\"{key}\":");
+    let start = json.find(&needle)? + needle.len();
+    let rest = &json[start..];
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        None
+    } else {
+        digits.parse().ok()
+    }
+}
+
+fn extract_json_layout(json: &str, max_ast_nodes: usize) -> Option<MemoryLayout> {
+    let start = json.find("\"layout\":{")?;
+    let sub = &json[start..];
+    Some(MemoryLayout {
+        state_bytes: extract_json_usize_field(sub, "stateBytes")?,
+        input_bytes: extract_json_usize_field(sub, "inputBytes")?,
+        table_bytes: extract_json_usize_field(sub, "tableBytes")?,
+        output_bytes: extract_json_usize_field(sub, "outputBytes")?,
+        eval_bytes: extract_json_usize_field(sub, "evalBytes")?,
+        scratch_bytes: extract_json_usize_field(sub, "scratchBytes")?,
+        max_ast_nodes,
+    })
+}
+
 fn hex_nibble(b: u8) -> Option<u8> {
     match b {
         b'0'..=b'9' => Some(b - b'0'),
@@ -751,6 +810,291 @@ impl WrelaInstance {
             new_total_fuel,
             fuel_speedup: (old_total_fuel as f64) / (new_total_fuel.max(1) as f64),
             wasm_bytes: cand_wasm.len(),
+            live_state_hash: self.state_hash(),
+        })
+    }
+
+    /// **Phase 26 Declarative Proof-Carrying Gödel Machine (`godel_propose_decl_swap`)**:
+    /// Validates a live self-modification from `cur_source_path` to `cand_source_path`
+    /// (plus optional certified RVSDG `trace` and `strict_prod`), gated by Lean's
+    /// `wrela-oracle decl-godel-check` (`WrelaSpec.DeclGodel.declGodelSwitchCheck`):
+    /// 1. Proves constitutional & `law` preservation, exact `MemoryLayout`/`DeclSlotMap`
+    ///    compatibility, Layer-A supremacy, `AuditWasm` binary audit, and zero-float `AuditWGSL`.
+    /// 2. Differential benchmarks candidate vs. live instance across `bench_inputs` (sized to
+    ///    `self.layout.input_bytes`), enforcing every declared `law_fn` returns nonzero (`1`)
+    ///    with zero state mutation (and full bit-exact parity when `require_bit_exact` is true).
+    /// 3. Commits atomic hot-swap into `self` ONLY when `new_total_fuel < old_total_fuel`,
+    ///    preserving live linear memory (`state`/`input`/`output`/`eval`/`scratch`) verbatim.
+    #[allow(clippy::too_many_arguments)]
+    pub fn godel_propose_decl_swap(
+        &mut self,
+        oracle_bin: &Path,
+        cur_source_path: &Path,
+        cand_source_path: &Path,
+        trace: Option<&str>,
+        strict_prod: bool,
+        layer_a: &LayerAConfig,
+        fn_name: &str,
+        law_fns: &[&str],
+        bench_inputs: &[Vec<u8>],
+        require_bit_exact: bool,
+        fuel_limit: u64,
+    ) -> Result<DeclGodelSwapReport, HostError> {
+        if bench_inputs.is_empty() {
+            return Err(HostError::GodelRejected(
+                "bench_inputs must be non-empty".to_string(),
+            ));
+        }
+
+        let seq = TMP_DECL_GODEL_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let tmp_dir = std::env::temp_dir();
+        let tmp_wasm = tmp_dir.join(format!("wrela_decl_godel_{pid}_{seq}.wasm"));
+        let tmp_wgsl = tmp_dir.join(format!("wrela_decl_godel_{pid}_{seq}.wgsl"));
+
+        let mut cmd = Command::new(oracle_bin);
+        cmd.arg("decl-godel-check")
+            .arg("--source")
+            .arg(cur_source_path)
+            .arg("--cand")
+            .arg(cand_source_path)
+            .arg("--out")
+            .arg(&tmp_wasm)
+            .arg("--wgsl-out")
+            .arg(&tmp_wgsl);
+        if let Some(tr) = trace {
+            if !tr.is_empty() {
+                cmd.arg("--trace").arg(tr);
+            }
+        }
+        if strict_prod {
+            cmd.arg("--strict-prod");
+        }
+        if !layer_a.floor_guard_fn.is_empty() {
+            cmd.arg("--floor-guard").arg(&layer_a.floor_guard_fn);
+        }
+        if !layer_a.entry_fn.is_empty() {
+            cmd.arg("--entry").arg(&layer_a.entry_fn);
+        }
+        if !layer_a.energy_fn.is_empty() {
+            cmd.arg("--energy-fn").arg(&layer_a.energy_fn);
+        }
+        if layer_a.max_erased_bits > 0 {
+            cmd.arg("--max-erased")
+                .arg(layer_a.max_erased_bits.to_string());
+        }
+
+        let output = cmd.output().map_err(|e| {
+            HostError::GodelRejected(format!(
+                "failed to execute wrela-oracle decl-godel-check: {e}"
+            ))
+        })?;
+        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+        let cand_wasm = if output.status.success() {
+            std::fs::read(&tmp_wasm).ok()
+        } else {
+            None
+        };
+        let wgsl_bytes = if output.status.success() {
+            std::fs::metadata(&tmp_wgsl)
+                .map(|m| m.len() as usize)
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let _ = std::fs::remove_file(&tmp_wasm);
+        let _ = std::fs::remove_file(&tmp_wgsl);
+
+        if !output.status.success() || !stdout.contains("\"ok\":true") {
+            return Err(HostError::GodelRejected(format!(
+                "Lean declGodelSwitchCheck rejected declarative self-modification: {}",
+                stdout.trim()
+            )));
+        }
+
+        let cand_wasm = cand_wasm.ok_or_else(|| {
+            HostError::GodelRejected("oracle did not emit candidate .wasm".to_string())
+        })?;
+        let cand_layout = extract_json_layout(&stdout, self.layout.max_ast_nodes).ok_or_else(|| {
+            HostError::GodelRejected(format!("missing layout in oracle response: {stdout}"))
+        })?;
+        if cand_layout != self.layout {
+            return Err(HostError::GodelRejected(format!(
+                "candidate layout {:?} != live layout {:?}",
+                cand_layout, self.layout
+            )));
+        }
+
+        let mode = extract_json_str_field(&stdout, "mode")
+            .unwrap_or("unknown")
+            .to_string();
+        let layout_preserved = extract_json_bool_field(&stdout, "layoutPreserved").unwrap_or(false);
+        let laws_preserved = extract_json_bool_field(&stdout, "lawsPreserved").unwrap_or(false);
+        let tune_only_mutation =
+            extract_json_bool_field(&stdout, "tuneOnlyMutation").unwrap_or(false);
+        let wgsl_zero_float_audit =
+            extract_json_bool_field(&stdout, "wgslZeroFloatAudit").unwrap_or(false);
+        if !layout_preserved || !laws_preserved || !wgsl_zero_float_audit {
+            return Err(HostError::GodelRejected(format!(
+                "candidate failed required declarative invariants: {stdout}"
+            )));
+        }
+
+        let cand_mod = Module::new(&self.engine, &cand_wasm)
+            .map_err(|e| HostError::Compile(e.to_string()))?;
+
+        let live_mem_backup = self.linear_memory()[..self.layout.total_bytes()].to_vec();
+        let live_state_backup = self.state().to_vec();
+        let live_state_hash = self.state_hash();
+
+        let mut cand_store = Store::new(&self.engine, ());
+        cand_store
+            .set_fuel(1_000_000)
+            .map_err(|e| HostError::Instantiate(e.to_string()))?;
+        let cand_inst = Instance::new(&mut cand_store, &cand_mod, &[])
+            .map_err(|e| HostError::Instantiate(e.to_string()))?;
+        let cand_mem = cand_inst
+            .get_memory(&mut cand_store, "memory")
+            .ok_or(HostError::MissingMemory)?;
+        let actual_mem = cand_mem.data_size(&cand_store);
+        let needed_mem = self.layout.total_bytes();
+        if actual_mem < needed_mem {
+            return Err(HostError::MemoryTooSmall {
+                actual: actual_mem,
+                needed: needed_mem,
+            });
+        }
+        let mut cand_runner = WrelaInstance {
+            engine: self.engine.clone(),
+            store: cand_store,
+            instance: cand_inst,
+            memory: cand_mem,
+            layout: self.layout,
+        };
+
+        let mut old_total_fuel = 0u64;
+        let mut new_total_fuel = 0u64;
+        let mut bench_err: Option<HostError> = None;
+
+        for (i, inp) in bench_inputs.iter().enumerate() {
+            let mut padded_in = vec![0u8; self.layout.input_bytes];
+            let copy_len = inp.len().min(padded_in.len());
+            padded_in[..copy_len].copy_from_slice(&inp[..copy_len]);
+
+            self.state_mut().copy_from_slice(&live_state_backup);
+            self.input_mut().copy_from_slice(&padded_in);
+            self.output_mut().fill(0);
+            self.scratch_mut().fill(0);
+
+            cand_runner.state_mut().copy_from_slice(&live_state_backup);
+            cand_runner.input_mut().copy_from_slice(&padded_in);
+            cand_runner.output_mut().fill(0);
+            cand_runner.scratch_mut().fill(0);
+
+            let r_old = match self.call_zero_args(fn_name, fuel_limit) {
+                Ok(r) => r,
+                Err(e) => {
+                    bench_err = Some(e);
+                    break;
+                }
+            };
+            let r_new = match cand_runner.call_zero_args(fn_name, fuel_limit) {
+                Ok(r) => r,
+                Err(e) => {
+                    bench_err = Some(e);
+                    break;
+                }
+            };
+
+            if require_bit_exact
+                && (r_new.return_val != r_old.return_val
+                    || r_new.state_hash != r_old.state_hash
+                    || cand_runner.output() != self.output())
+            {
+                bench_err = Some(HostError::GodelRejected(format!(
+                    "differential mismatch on bench input #{i}: old={:?}/0x{:x}, new={:?}/0x{:x}",
+                    r_old.return_val, r_old.state_hash, r_new.return_val, r_new.state_hash
+                )));
+                break;
+            }
+
+            // Verify every declared `law_*` holds (returns nonzero) and is non-interfering!
+            let hash_before_laws = cand_runner.state_hash();
+            let mut law_failed = false;
+            for &law_fn in law_fns {
+                match cand_runner.call_zero_args(law_fn, fuel_limit) {
+                    Ok(lr) => {
+                        let passed = match lr.return_val {
+                            Some(ReturnVal::I32(v)) => v != 0,
+                            Some(ReturnVal::I64(v)) => v != 0,
+                            _ => false,
+                        };
+                        if !passed || cand_runner.state_hash() != hash_before_laws {
+                            bench_err = Some(HostError::GodelRejected(format!(
+                                "law '{law_fn}' failed or interfered on bench input #{i}: ret={:?}",
+                                lr.return_val
+                            )));
+                            law_failed = true;
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        bench_err = Some(e);
+                        law_failed = true;
+                        break;
+                    }
+                }
+            }
+            if law_failed {
+                break;
+            }
+
+            old_total_fuel += r_old.fuel_used;
+            new_total_fuel += r_new.fuel_used;
+        }
+
+        // Always restore live memory before deciding whether to commit.
+        self.linear_memory_mut()[..live_mem_backup.len()].copy_from_slice(&live_mem_backup);
+        if let Some(e) = bench_err {
+            return Err(e);
+        }
+
+        if new_total_fuel >= old_total_fuel {
+            return Ok(DeclGodelSwapReport {
+                swapped: false,
+                mode,
+                layout_preserved,
+                laws_preserved,
+                tune_only_mutation,
+                wgsl_zero_float_audit,
+                old_total_fuel,
+                new_total_fuel,
+                fuel_speedup: (old_total_fuel as f64) / (new_total_fuel.max(1) as f64),
+                wasm_bytes: cand_wasm.len(),
+                wgsl_bytes,
+                live_state_hash,
+            });
+        }
+
+        // Atomic hot-swap preserving live linear memory verbatim!
+        cand_runner.linear_memory_mut()[..live_mem_backup.len()].copy_from_slice(&live_mem_backup);
+        debug_assert_eq!(cand_runner.state_hash(), live_state_hash);
+        self.store = cand_runner.store;
+        self.instance = cand_runner.instance;
+        self.memory = cand_runner.memory;
+
+        Ok(DeclGodelSwapReport {
+            swapped: true,
+            mode,
+            layout_preserved,
+            laws_preserved,
+            tune_only_mutation,
+            wgsl_zero_float_audit,
+            old_total_fuel,
+            new_total_fuel,
+            fuel_speedup: (old_total_fuel as f64) / (new_total_fuel.max(1) as f64),
+            wasm_bytes: cand_wasm.len(),
+            wgsl_bytes,
             live_state_hash: self.state_hash(),
         })
     }

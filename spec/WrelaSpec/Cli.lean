@@ -42,6 +42,7 @@ import WrelaSpec.DeclRender
 import WrelaSpec.DeclCheck
 import WrelaSpec.DeclLower
 import WrelaSpec.DeclPipeline
+import WrelaSpec.DeclGodel
 
 namespace WrelaSpec
 
@@ -2169,6 +2170,185 @@ def lowerDeclCmd (args : List String) : IO UInt32 := do
                         ",\"tags\":" ++ tagsStr ++ evalExtra ++ "}")
                       return 0
 
+/-- Render `BundleManifest` as JSON for `crates/wrela-web`. -/
+def bundleManifestJson (m : BundleManifest) : String :=
+  let streamsJ := "[" ++ String.intercalate "," (m.opfsStreams.map fun s =>
+    "{\"name\":\"" ++ escapeJson s.name ++ "\",\"maxBytes\":" ++ toString s.maxBytes ++
+    ",\"persistent\":" ++ boolStr s.persistent ++ "}") ++ "]"
+  "{\"bundleName\":\"" ++ escapeJson m.bundleName ++
+  "\",\"worldName\":\"" ++ escapeJson m.worldName ++
+  "\",\"budgetBytes\":" ++ toString m.budgetBytes ++
+  ",\"bundleBytes\":" ++ toString m.bundleBytes ++
+  ",\"growSecs\":" ++ toString m.growSecs ++
+  ",\"growClock\":\"" ++ escapeJson m.growClock ++
+  "\",\"primerPath\":\"" ++ escapeJson m.primerPath ++
+  "\",\"lineageEvery\":" ++ toString m.lineageEvery ++
+  ",\"seedUrlFormat\":\"" ++ escapeJson m.seedUrlFormat ++
+  "\",\"wasmBytes\":" ++ toString m.wasmBytes ++
+  ",\"wgslBytes\":" ++ toString m.wgslBytes ++
+  ",\"safariRamCapBytes\":" ++ toString m.safariRamCapBytes ++
+  ",\"opfsStreams\":" ++ streamsJ ++ "}"
+
+/-- Phase 26: browser `SeedBundle` lowering & compile-time `< 2 MB` budget enforcement
+    (`lower-bundle --source F [--payload-bytes N] [--trace T | --trace-file TF]
+      [--strict-prod] [--hot-kernel K1,K2] [--out W] [--wgsl-out G] [--entry E]`). -/
+def lowerBundleCmd (args : List String) : IO UInt32 := do
+  match flagVal args "--source" with
+  | none => usage "lower-bundle --source F [--payload-bytes N] [--trace T | --trace-file TF] [--strict-prod] [--out W] [--wgsl-out G]"
+  | some sp => do
+      let strictProd := hasFlag args "--strict-prod"
+      let hotKernels : List String :=
+        match flagVal args "--hot-kernel" with
+        | none => []
+        | some s => (s.splitOn ",").filter (fun nm => !nm.isEmpty)
+      let payloadBytes ←
+        match flagVal args "--payload-bytes" with
+        | none => pure 0
+        | some ps =>
+            match parseNat ps with
+            | some n => pure n
+            | none => do
+                IO.println "{\"ok\":false,\"stage\":\"args\",\"flag\":\"--payload-bytes\"}"
+                IO.Process.exit 1
+      let traceOpt ←
+        match flagVal args "--trace", flagVal args "--trace-file" with
+        | some tStr, _ => pure (parseRewriteTrace tStr)
+        | none, some tf => do
+            match ← readFileBytes tf with
+            | none => pure none
+            | some bs =>
+                let txt := String.ofList ((byteList bs).map (fun b => Char.ofNat b.toNat))
+                pure (parseRewriteTrace txt)
+        | none, none => pure (some [])
+      match traceOpt with
+      | none => do
+          IO.println "{\"ok\":false,\"stage\":\"trace-parse\"}"
+          IO.Process.exit 1
+      | some tr => do
+          match ← readFileBytes sp with
+          | none => do
+              IO.println "{\"ok\":false,\"stage\":\"io\"}"
+              IO.Process.exit 1
+          | some bs => do
+              match lowerBundleSource bs tr strictProd payloadBytes hotKernels with
+              | none => do
+                  IO.println ("{\"ok\":false,\"stage\":\"lower-bundle\",\"payloadBytes\":" ++
+                    toString payloadBytes ++ ",\"maxBudgetBytes\":" ++
+                    toString maxSeedBundleBudgetBytes ++ "}")
+                  IO.Process.exit 1
+              | some (out, man) => do
+                  let entryFn := (flagVal args "--entry").getD "step_world"
+                  let wgslText := emitWgslText out.wgsl entryFn
+                  match flagVal args "--out" with
+                  | some wp => IO.FS.writeBinFile wp out.wasm
+                  | none => pure ()
+                  match flagVal args "--wgsl-out" with
+                  | some gp => IO.FS.writeFile gp wgslText
+                  | none => pure ()
+                  let modeStr := match out.mode with
+                    | .optimized => "optimized"
+                    | .fallbackDev => "fallback_dev"
+                  let L := out.layout
+                  IO.println ("{\"ok\":true,\"mode\":\"" ++ modeStr ++
+                    "\",\"world\":\"" ++ escapeJson out.worldName ++
+                    "\",\"layout\":{\"stateBytes\":" ++ toString L.stateBytes ++
+                    ",\"inputBytes\":" ++ toString L.inputBytes ++
+                    ",\"tableBytes\":" ++ toString L.tableBytes ++
+                    ",\"outputBytes\":" ++ toString L.outputBytes ++
+                    ",\"evalBytes\":" ++ toString L.evalBytes ++
+                    ",\"scratchBytes\":" ++ toString L.scratchBytes ++
+                    "},\"wgslZeroFloatAudit\":" ++ boolStr (wgslZeroFloatAudit out.wgsl) ++
+                    ",\"manifest\":" ++ bundleManifestJson man ++
+                    ",\"tags\":" ++ lowerTagsJson out.tags ++ "}")
+                  return 0
+
+/-- Phase 26: declarative proof-carrying Gödel Machine check
+    (`decl-godel-check --source F --cand C [--trace T | --trace-file TF]
+      [--strict-prod] [--hot-kernel K1,K2] [--floor-guard G] [--energy-fn E]
+      [--max-erased N] [--out W] [--wgsl-out G] [--entry E]`). -/
+def declGodelCheckCmd (args : List String) : IO UInt32 := do
+  match flagVal args "--source", flagVal args "--cand" with
+  | some curPath, some candPath => do
+      let strictProd := hasFlag args "--strict-prod"
+      let hotKernels : List String :=
+        match flagVal args "--hot-kernel" with
+        | none => []
+        | some s => (s.splitOn ",").filter (fun nm => !nm.isEmpty)
+      let floorGuard := (flagVal args "--floor-guard").getD ""
+      let energyFn := (flagVal args "--energy-fn").getD ""
+      let entryFn := (flagVal args "--entry").getD "step_world"
+      let maxErased ←
+        match flagVal args "--max-erased" with
+        | none => pure 0
+        | some ns =>
+            match parseNat ns with
+            | some n => pure n
+            | none => do
+                IO.println "{\"ok\":false,\"stage\":\"args\",\"flag\":\"--max-erased\"}"
+                IO.Process.exit 1
+      let traceOpt ←
+        match flagVal args "--trace", flagVal args "--trace-file" with
+        | some tStr, _ => pure (parseRewriteTrace tStr)
+        | none, some tf => do
+            match ← readFileBytes tf with
+            | none => pure none
+            | some bs =>
+                let txt := String.ofList ((byteList bs).map (fun b => Char.ofNat b.toNat))
+                pure (parseRewriteTrace txt)
+        | none, none => pure (some [])
+      match traceOpt with
+      | none => do
+          IO.println "{\"ok\":false,\"stage\":\"trace-parse\"}"
+          IO.Process.exit 1
+      | some tr => do
+          match ← readFileBytes curPath, ← readFileBytes candPath with
+          | some curBs, some candBs => do
+              let layerA : LayerAConstraint :=
+                { floorGuardFn := floorGuard
+                  entryFn := entryFn
+                  requireFloorBeforeOutput := !floorGuard.isEmpty
+                  energyConservedFn := energyFn
+                  maxErasedBits := maxErased
+                  requiredTablePrefix := [] }
+              match declGodelSwitchSource curBs candBs tr strictProd layerA hotKernels with
+              | none => do
+                  IO.println "{\"ok\":false,\"stage\":\"decl-godel-check\"}"
+                  IO.Process.exit 1
+              | some gout => do
+                  let wgslText := emitWgslText gout.candOut.wgsl entryFn
+                  match flagVal args "--out" with
+                  | some wp => IO.FS.writeBinFile wp gout.candOut.wasm
+                  | none => pure ()
+                  match flagVal args "--wgsl-out" with
+                  | some gp => IO.FS.writeFile gp wgslText
+                  | none => pure ()
+                  let modeStr := match gout.candOut.mode with
+                    | .optimized => "optimized"
+                    | .fallbackDev => "fallback_dev"
+                  let L := gout.candOut.layout
+                  let fnNames := gout.candOut.core.fns.map CoreFn.name
+                  IO.println ("{\"ok\":true,\"mode\":\"" ++ modeStr ++
+                    "\",\"world\":\"" ++ escapeJson gout.candOut.worldName ++
+                    "\",\"layoutPreserved\":" ++ boolStr gout.layoutPreserved ++
+                    ",\"lawsPreserved\":" ++ boolStr gout.lawsPreserved ++
+                    ",\"tuneOnlyMutation\":" ++ boolStr gout.tuneOnlyMutation ++
+                    ",\"layout\":{\"stateBytes\":" ++ toString L.stateBytes ++
+                    ",\"inputBytes\":" ++ toString L.inputBytes ++
+                    ",\"tableBytes\":" ++ toString L.tableBytes ++
+                    ",\"outputBytes\":" ++ toString L.outputBytes ++
+                    ",\"evalBytes\":" ++ toString L.evalBytes ++
+                    ",\"scratchBytes\":" ++ toString L.scratchBytes ++
+                    "},\"wasmBytes\":" ++ toString (byteList gout.candOut.wasm).length ++
+                    ",\"wgslBytes\":" ++ toString wgslText.utf8ByteSize ++
+                    ",\"wgslZeroFloatAudit\":" ++ boolStr (wgslZeroFloatAudit gout.candOut.wgsl) ++
+                    ",\"fns\":" ++ jsonStrArray fnNames ++
+                    ",\"tags\":" ++ lowerTagsJson gout.candOut.tags ++ "}")
+                  return 0
+          | _, _ => do
+              IO.println "{\"ok\":false,\"stage\":\"io\"}"
+              IO.Process.exit 1
+  | _, _ => usage "decl-godel-check --source F --cand C [--trace T | --trace-file TF] [--strict-prod] [--out W] [--wgsl-out G]"
+
 def cliMain (args : List String) : IO UInt32 :=
   match args with
   | "gen" :: rest => genCmd rest
@@ -2178,6 +2358,8 @@ def cliMain (args : List String) : IO UInt32 :=
   | "decl-gen-cov" :: rest => declGenCovCmd rest
   | "check-decl" :: rest => checkDeclCmd rest
   | "lower-decl" :: rest => lowerDeclCmd rest
+  | "lower-bundle" :: rest => lowerBundleCmd rest
+  | "decl-godel-check" :: rest => declGodelCheckCmd rest
   | "verify" :: rest => verifyCmd rest
   | "compile" :: rest => compileCmd rest
   | "compile-wgsl" :: rest => compileWgslCmd rest
@@ -2185,7 +2367,7 @@ def cliMain (args : List String) : IO UInt32 :=
   | "export-rules" :: _ => exportRulesCmd
   | "export-rvsdg" :: rest => exportRvsdgCmd rest
   | "worker" :: _ => workerLoop
-  | _ => usage "<gen|eval|parse-check|parse-decl|decl-gen-cov|check-decl|lower-decl|verify|compile|compile-wgsl|godel-check|export-rules|export-rvsdg|worker> [options]"
+  | _ => usage "<gen|eval|parse-check|parse-decl|decl-gen-cov|check-decl|lower-decl|lower-bundle|decl-godel-check|verify|compile|compile-wgsl|godel-check|export-rules|export-rvsdg|worker> [options]"
 
 theorem hexEncode_example : hexEncode [171, 5] = "ab05" := by
   decide

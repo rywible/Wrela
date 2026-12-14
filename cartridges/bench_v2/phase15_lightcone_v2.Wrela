@@ -1,0 +1,33 @@
+// Wrela 2.0 Port of cartridges/bench/phase15_lightcone_distill_bench.Wrela (441 LOC -> 32 LOC, 7.3%)
+world Phase15LightConeV2 {
+  index Cell = morton3d(2);
+  index Edge = neighbors(Cell, radius: 1);
+  clock fast = @1x;
+
+  field density[Cell] : i32 = 12;
+  field residual[Cell] : i32 = 0;
+
+  cortex distill_net[active: 2 .. 8] {
+    hot_state : 128B;
+    weights : int4(32) @fast;
+    transform : wht;
+  }
+
+  step distill_gate(x: i32) -> i32 {
+    (((x ^ 3) & 511) + 0)
+  }
+
+  dynamics lightcone_step @fast (locality: 1, rewind: landauer) {
+    for c: Cell {
+      let r = distill_gate(density[c]);
+      shear residual[c] += r;
+    }
+    for (u, v): Edge {
+      let q = (prev density[u] - prev density[v]) >> 2;
+      flux density[u -> v] = q;
+    }
+  }
+
+  law density_conserved { reduce(+, 0, for c: Cell => density[c]) == 96; }
+  probe residual_sum { reduce(+, 0, for c: Cell => residual[c]); }
+}

@@ -1,0 +1,43 @@
+// Wrela 2.0 Standard Library - Cortex (Hybrid Sparse Integer Cortex & Bounded Plasticity)
+world StdCortex {
+  index Slot = fin(8);
+  clock fast = @1x;
+  clock slow = @16x;
+
+  field sensory[Slot] : i32 = 3;
+  field activation[Slot] : i32 = 0;
+
+  cortex core[active: 2 .. 8] {
+    hot_state : 256B;
+    weights : int4(64) @fast;
+    dendrites : octonion @fast;
+    transform : wht;
+    memory : hdc_bundle(4096) @slow;
+    cold_bank : flash_slab(64KB, lru: 128KB, delay: 4) @slow;
+    plasticity {
+      hebbian(rate: 4) @fast;
+      homeostasis(target_bps: 2500) @slow;
+      consolidate(cold_bank) @slow;
+    }
+  }
+
+  step relu_clamp(x: i32) -> i32 {
+    let m = (x & 1023) + 0;
+    if m < 512 { m } else { 512 }
+  }
+
+  dynamics cortex_tick @fast (locality: 0, rewind: landauer) {
+    for k: Slot {
+      let y = relu_clamp(sensory[k]);
+      shear activation[k] += y;
+    }
+  }
+
+  law sensory_constant {
+    reduce(+, 0, for k: Slot => sensory[k]) == 24;
+  }
+
+  probe total_activation {
+    reduce(+, 0, for k: Slot => activation[k]);
+  }
+}

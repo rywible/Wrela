@@ -1,0 +1,39 @@
+// Wrela 2.0 Port of cartridges/bench/phase19_landauer_godel_bench.Wrela (183 LOC -> 35 LOC, 19.1%)
+world Phase19LandauerGodelV2 {
+  index Cell = fin(8);
+  index Edge = neighbors(Cell, radius: 1);
+  clock tick = @1x;
+
+  field energy[Cell] : i32 = 8;
+  field score[Cell] : i32 = 0;
+
+  step policy_score(x: i32) -> i32 {
+    (((x & 255) + 0) ^ 0)
+  }
+
+  dynamics agent_step @tick (locality: 1, rewind: landauer) {
+    for c: Cell {
+      let v = policy_score(energy[c]);
+      shear score[c] += v;
+    }
+    for (u, v): Edge {
+      let q = (prev energy[u] - prev energy[v]) >> 2;
+      flux energy[u -> v] = q;
+    }
+  }
+
+  law energy_conserved { reduce(+, 0, for c: Cell => energy[c]) == 64; }
+  probe total_score { reduce(+, 0, for c: Cell => score[c]); }
+
+  tune default_sched {
+    agent_step: stoke(32);
+  }
+
+  bundle godel_seed {
+    budget: 2 MB;
+    grow: 60s @tick;
+    primer: "primers/phase19_godel.bin";
+    lineage_proof: ivc_hypernova(every: 100);
+    seed_url: hex16;
+  }
+}

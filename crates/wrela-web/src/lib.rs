@@ -11,6 +11,9 @@ use flate2::write::GzEncoder;
 use flate2::Compression;
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
+use std::path::Path;
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use wrela_flash::{fnv1a64, MOBILE_SAFARI_RAM_CAP_BYTES};
 use wrela_ivc::{verify_ivc_receipt, IvcProof};
 
@@ -46,6 +49,7 @@ pub enum WebBundleError {
         actual: String,
     },
     InvalidLineageReceipt,
+    OracleRejected(String),
     Io(String),
     Json(String),
 }
@@ -68,6 +72,9 @@ impl std::fmt::Display for WebBundleError {
             }
             WebBundleError::InvalidLineageReceipt => {
                 write!(f, "SeedBundle IVC lineage receipt failed full verification")
+            }
+            WebBundleError::OracleRejected(msg) => {
+                write!(f, "Lean lowerBundle rejected SeedBundle: {msg}")
             }
             WebBundleError::Io(e) => write!(f, "compression/io error: {e}"),
             WebBundleError::Json(e) => write!(f, "json error: {e}"),
@@ -294,6 +301,148 @@ impl SeedBundle {
         let raw = gunzip_bytes(gz)?;
         serde_json::from_slice(&raw).map_err(|e| WebBundleError::Json(e.to_string()))
     }
+}
+
+/// OPFS persistent storage stream descriptor emitted by Lean `lowerBundle`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpfsStreamDescriptor {
+    pub name: String,
+    pub max_bytes: usize,
+    pub persistent: bool,
+}
+
+/// Authoritative browser `SeedBundle` manifest emitted by Lean's certified
+/// `wrela-oracle lower-bundle` (`WrelaSpec.DeclGodel.lowerBundle`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeclBundleManifest {
+    pub bundle_name: String,
+    pub world_name: String,
+    pub budget_bytes: usize,
+    pub bundle_bytes: usize,
+    pub grow_secs: usize,
+    pub grow_clock: String,
+    pub primer_path: String,
+    pub lineage_every: usize,
+    pub seed_url_format: String,
+    pub wasm_bytes: usize,
+    pub wgsl_bytes: usize,
+    pub safari_ram_cap_bytes: usize,
+    pub opfs_streams: Vec<OpfsStreamDescriptor>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LowerBundleOracleReply {
+    ok: bool,
+    manifest: Option<DeclBundleManifest>,
+    wgsl_zero_float_audit: Option<bool>,
+}
+
+static TMP_BUNDLE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Phase 26: Build a certified `< 2 MB` gzipped browser `SeedBundle` directly from a
+/// declarative `.Wrela 2.0` world containing a `bundle` block, without inspecting or
+/// parsing `.Wrela` source in Rust:
+/// 1. Invokes Lean's `wrela-oracle lower-bundle` to compile certified `AuditWasm` +
+///    zero-float `AuditWGSL`.
+/// 2. Assembles and gzips the `SeedBundle` with its real compiled binaries, SDF room,
+///    genome/motifs, primer scrolls, and optional HyperNova IVC receipt.
+/// 3. Passes the exact measured gzipped archive byte count back to Lean's
+///    `wrela-oracle lower-bundle --payload-bytes <total_gz>` so Lean's certified
+///    `lowerBundle` enforces `total_gz <= declared budget <= 2 MB` at compile time.
+/// 4. Runs `SeedBundle::audit_budgets()` for all 3 section sub-budgets & Safari cap.
+#[allow(clippy::too_many_arguments)]
+pub fn build_declarative_seed_bundle(
+    oracle_bin: &Path,
+    source_path: &Path,
+    trace: Option<&str>,
+    strict_prod: bool,
+    sdf_room: SdfRoomSpec,
+    genome_and_motifs: GenomeMotifsSection,
+    primer_scrolls: PrimerScrollsSection,
+    default_seed_hex: &str,
+    lineage_receipt: Option<IvcProof>,
+) -> Result<(SeedBundle, DeclBundleManifest, SeedBundleSizeReport), WebBundleError> {
+    let seq = TMP_BUNDLE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let tmp_dir = std::env::temp_dir();
+    let tmp_wasm = tmp_dir.join(format!("wrela_bundle_{pid}_{seq}.wasm"));
+    let tmp_wgsl = tmp_dir.join(format!("wrela_bundle_{pid}_{seq}.wgsl"));
+
+    let run_oracle = |payload_bytes: usize, write_outputs: bool| -> Result<LowerBundleOracleReply, WebBundleError> {
+        let mut cmd = Command::new(oracle_bin);
+        cmd.arg("lower-bundle")
+            .arg("--source")
+            .arg(source_path)
+            .arg("--payload-bytes")
+            .arg(payload_bytes.to_string());
+        if let Some(tr) = trace {
+            if !tr.is_empty() {
+                cmd.arg("--trace").arg(tr);
+            }
+        }
+        if strict_prod {
+            cmd.arg("--strict-prod");
+        }
+        if write_outputs {
+            cmd.arg("--out").arg(&tmp_wasm).arg("--wgsl-out").arg(&tmp_wgsl);
+        }
+        let out = cmd.output().map_err(|e| {
+            WebBundleError::Io(format!("failed to invoke wrela-oracle lower-bundle: {e}"))
+        })?;
+        let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+        if !out.status.success() {
+            return Err(WebBundleError::OracleRejected(stdout.trim().to_string()));
+        }
+        let reply: LowerBundleOracleReply = serde_json::from_str(stdout.trim())
+            .map_err(|e| WebBundleError::Json(format!("oracle reply parse error: {e} ({stdout})")))?;
+        if !reply.ok || reply.wgsl_zero_float_audit != Some(true) {
+            return Err(WebBundleError::OracleRejected(stdout.trim().to_string()));
+        }
+        Ok(reply)
+    };
+
+    // Pass 1: compile certified AuditWasm + zero-float AuditWGSL from declarative source.
+    let first = run_oracle(0, true);
+    let wasm_bytes = match &first {
+        Ok(_) => std::fs::read(&tmp_wasm).map_err(|e| WebBundleError::Io(e.to_string())),
+        Err(_) => Ok(Vec::new()),
+    };
+    let wgsl_text = match &first {
+        Ok(_) => std::fs::read_to_string(&tmp_wgsl).map_err(|e| WebBundleError::Io(e.to_string())),
+        Err(_) => Ok(String::new()),
+    };
+    let _ = std::fs::remove_file(&tmp_wasm);
+    let _ = std::fs::remove_file(&tmp_wgsl);
+    first?;
+
+    let bundle = SeedBundle {
+        schema: "wrela_seed_bundle_v1".to_string(),
+        entry_fn: "step_world".to_string(),
+        default_seed_hex: default_seed_hex.to_string(),
+        runtime_and_sdf: RuntimeSdfSection {
+            runtime_wasm_bytes: wasm_bytes?,
+            runtime_wgsl_source: wgsl_text?,
+            sdf_room,
+        },
+        genome_and_motifs,
+        primer_scrolls,
+        safari_safe_mode: SafariSafeModeConfig::default_mobile_safari(),
+        lineage_receipt,
+    };
+
+    // Pass 2: measure exact gzipped SeedBundle bytes & enforce compile-time Lean budget check.
+    let total_gz = bundle.to_gzip_bytes()?.len();
+    let verified = run_oracle(total_gz, false)?;
+    let manifest = verified
+        .manifest
+        .ok_or_else(|| WebBundleError::OracleRejected("missing manifest in lower-bundle reply".to_string()))?;
+
+    // Pass 3: validate all 3 section sub-budgets, Safari safe mode, and optional IVC receipt.
+    let report = bundle.audit_budgets()?;
+    Ok((bundle, manifest, report))
 }
 
 /// Deterministic Pause & Archive snapshot (§1.7.3): frozen state with zero
