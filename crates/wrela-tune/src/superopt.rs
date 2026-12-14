@@ -587,6 +587,22 @@ fn is_masked_u15_i32(e: &RvsdgExprJson) -> bool {
     }
 }
 
+/// Mirror of Lean's `WrelaSpec.isMaskedI32Expr`: ensures STOKE MCMC only proposes
+/// `*_i32_*` identity moves that Lean's `applyTier1` will accept.
+fn is_masked_i32_expr_json(e: &RvsdgExprJson) -> bool {
+    match e {
+        RvsdgExprJson::Lit { ty, v } if ty == "i32" => {
+            v.parse::<u128>().map_or(false, |n| n <= u32::MAX as u128)
+        }
+        RvsdgExprJson::Cast { ty, .. } if ty == "i32" => true,
+        RvsdgExprJson::Binop { ty, op, .. } if ty == "i32" => matches!(
+            op.as_str(),
+            "band" | "bor" | "bxor" | "shl" | "add" | "sub" | "mul"
+        ),
+        _ => false,
+    }
+}
+
 fn collect_expr_moves(
     fn_idx: usize,
     r_path: &[&'static str],
@@ -657,7 +673,11 @@ fn collect_expr_moves(
                     is_reducing: true,
                 });
             }
-            if ty == "i32" && op == "add" && catalog.has_tier1("add_i32_zero_r") {
+            if ty == "i32"
+                && op == "add"
+                && is_masked_i32_expr_json(a)
+                && catalog.has_tier1("add_i32_zero_r")
+            {
                 if let RvsdgExprJson::Lit { ty: lt, v } = b.as_ref() {
                     if lt == "i32" && v == "0" {
                         out.push(LocalMove {
@@ -673,7 +693,11 @@ fn collect_expr_moves(
                     }
                 }
             }
-            if ty == "i32" && op == "sub" && catalog.has_tier1("sub_i32_zero_r") {
+            if ty == "i32"
+                && op == "sub"
+                && is_masked_i32_expr_json(a)
+                && catalog.has_tier1("sub_i32_zero_r")
+            {
                 if let RvsdgExprJson::Lit { ty: lt, v } = b.as_ref() {
                     if lt == "i32" && v == "0" {
                         out.push(LocalMove {
@@ -689,7 +713,11 @@ fn collect_expr_moves(
                     }
                 }
             }
-            if ty == "i32" && op == "mul" && catalog.has_tier1("mul_i32_one_r") {
+            if ty == "i32"
+                && op == "mul"
+                && is_masked_i32_expr_json(a)
+                && catalog.has_tier1("mul_i32_one_r")
+            {
                 if let RvsdgExprJson::Lit { ty: lt, v } = b.as_ref() {
                     if lt == "i32" && v == "1" {
                         out.push(LocalMove {
@@ -705,7 +733,11 @@ fn collect_expr_moves(
                     }
                 }
             }
-            if ty == "i32" && op == "mul" && catalog.has_tier1("mul_i32_one_l") {
+            if ty == "i32"
+                && op == "mul"
+                && is_masked_i32_expr_json(b)
+                && catalog.has_tier1("mul_i32_one_l")
+            {
                 if let RvsdgExprJson::Lit { ty: lt, v } = a.as_ref() {
                     if lt == "i32" && v == "1" {
                         out.push(LocalMove {
@@ -715,6 +747,50 @@ fn collect_expr_moves(
                                 slot,
                                 e_path: e_path.clone(),
                                 rule: "mul_i32_one_l".to_string(),
+                            },
+                            is_reducing: true,
+                        });
+                    }
+                }
+            }
+            if ty == "i32" && is_masked_i32_expr_json(a) {
+                let maybe_rule = match op.as_str() {
+                    "bxor" if catalog.has_tier1("xor_i32_zero_r") => Some("xor_i32_zero_r"),
+                    "bor" if catalog.has_tier1("or_i32_zero_r") => Some("or_i32_zero_r"),
+                    "shl" if catalog.has_tier1("shl_i32_zero") => Some("shl_i32_zero"),
+                    _ => None,
+                };
+                if let (Some(rname), RvsdgExprJson::Lit { ty: lt, v }) = (maybe_rule, b.as_ref()) {
+                    if lt == "i32" && v == "0" {
+                        out.push(LocalMove {
+                            step: LeanRewriteStep::Tier1 {
+                                fn_idx,
+                                r_path: r_path.to_vec(),
+                                slot,
+                                e_path: e_path.clone(),
+                                rule: rname.to_string(),
+                            },
+                            is_reducing: true,
+                        });
+                    }
+                }
+            }
+            if ty == "i32" && op == "bxor" && catalog.has_tier1("xor_i32_cancel_r") {
+                if let RvsdgExprJson::Binop {
+                    ty: it,
+                    op: iop,
+                    a: ia,
+                    b: ib,
+                } = a.as_ref()
+                {
+                    if it == "i32" && iop == "bxor" && ib == b && is_masked_i32_expr_json(ia) {
+                        out.push(LocalMove {
+                            step: LeanRewriteStep::Tier1 {
+                                fn_idx,
+                                r_path: r_path.to_vec(),
+                                slot,
+                                e_path: e_path.clone(),
+                                rule: "xor_i32_cancel_r".to_string(),
                             },
                             is_reducing: true,
                         });
@@ -914,7 +990,7 @@ fn apply_t1_rule_at_expr(e: &mut RvsdgExprJson, path: &[&'static str], rule: &st
         }
         "add_i32_zero_r" => {
             if let RvsdgExprJson::Binop { ty, op, a, b } = e {
-                if ty == "i32" && op == "add" {
+                if ty == "i32" && op == "add" && is_masked_i32_expr_json(a) {
                     if let RvsdgExprJson::Lit { ty: lt, v } = b.as_ref() {
                         if lt == "i32" && v == "0" {
                             *e = (**a).clone();
@@ -927,7 +1003,7 @@ fn apply_t1_rule_at_expr(e: &mut RvsdgExprJson, path: &[&'static str], rule: &st
         }
         "sub_i32_zero_r" => {
             if let RvsdgExprJson::Binop { ty, op, a, b } = e {
-                if ty == "i32" && op == "sub" {
+                if ty == "i32" && op == "sub" && is_masked_i32_expr_json(a) {
                     if let RvsdgExprJson::Lit { ty: lt, v } = b.as_ref() {
                         if lt == "i32" && v == "0" {
                             *e = (**a).clone();
@@ -940,7 +1016,7 @@ fn apply_t1_rule_at_expr(e: &mut RvsdgExprJson, path: &[&'static str], rule: &st
         }
         "mul_i32_one_r" => {
             if let RvsdgExprJson::Binop { ty, op, a, b } = e {
-                if ty == "i32" && op == "mul" {
+                if ty == "i32" && op == "mul" && is_masked_i32_expr_json(a) {
                     if let RvsdgExprJson::Lit { ty: lt, v } = b.as_ref() {
                         if lt == "i32" && v == "1" {
                             *e = (**a).clone();
@@ -953,10 +1029,47 @@ fn apply_t1_rule_at_expr(e: &mut RvsdgExprJson, path: &[&'static str], rule: &st
         }
         "mul_i32_one_l" => {
             if let RvsdgExprJson::Binop { ty, op, a, b } = e {
-                if ty == "i32" && op == "mul" {
+                if ty == "i32" && op == "mul" && is_masked_i32_expr_json(b) {
                     if let RvsdgExprJson::Lit { ty: lt, v } = a.as_ref() {
                         if lt == "i32" && v == "1" {
                             *e = (**b).clone();
+                            return true;
+                        }
+                    }
+                }
+            }
+            false
+        }
+        "xor_i32_zero_r" | "or_i32_zero_r" | "shl_i32_zero" => {
+            let expected_op = match rule {
+                "xor_i32_zero_r" => "bxor",
+                "or_i32_zero_r" => "bor",
+                _ => "shl",
+            };
+            if let RvsdgExprJson::Binop { ty, op, a, b } = e {
+                if ty == "i32" && op == expected_op && is_masked_i32_expr_json(a) {
+                    if let RvsdgExprJson::Lit { ty: lt, v } = b.as_ref() {
+                        if lt == "i32" && v == "0" {
+                            *e = (**a).clone();
+                            return true;
+                        }
+                    }
+                }
+            }
+            false
+        }
+        "xor_i32_cancel_r" => {
+            if let RvsdgExprJson::Binop { ty, op, a, b } = e {
+                if ty == "i32" && op == "bxor" {
+                    if let RvsdgExprJson::Binop {
+                        ty: it,
+                        op: iop,
+                        a: ia,
+                        b: ib,
+                    } = a.as_ref()
+                    {
+                        if it == "i32" && iop == "bxor" && ib == b && is_masked_i32_expr_json(ia) {
+                            *e = (**ia).clone();
                             return true;
                         }
                     }

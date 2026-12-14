@@ -16,14 +16,21 @@ ROUNDS=64
 BATCH=65536
 INSTANCE_NAME="wrela-mine-g4"
 
+require_arg() {
+  if [[ "$2" -lt 2 ]]; then
+    echo "error: flag $1 requires a value" >&2
+    exit 2
+  fi
+}
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --budget-secs) BUDGET_SECS="$2"; shift 2 ;;
-    --out) OUT_LOCAL="$2"; shift 2 ;;
-    --target) TARGET="$2"; shift 2 ;;
-    --rounds) ROUNDS="$2"; shift 2 ;;
-    --batch) BATCH="$2"; shift 2 ;;
-    --name) INSTANCE_NAME="$2"; shift 2 ;;
+    --budget-secs) require_arg "$1" "$#"; BUDGET_SECS="$2"; shift 2 ;;
+    --out) require_arg "$1" "$#"; OUT_LOCAL="$2"; shift 2 ;;
+    --target) require_arg "$1" "$#"; TARGET="$2"; shift 2 ;;
+    --rounds) require_arg "$1" "$#"; ROUNDS="$2"; shift 2 ;;
+    --batch) require_arg "$1" "$#"; BATCH="$2"; shift 2 ;;
+    --name) require_arg "$1" "$#"; INSTANCE_NAME="$2"; shift 2 ;;
     -h|--help)
       echo "usage: $0 [--budget-secs N] [--out catalog.json] [--target wasm|wgsl|both] [--rounds N] [--batch N]"
       exit 0
@@ -56,13 +63,14 @@ colab exec --name "$INSTANCE_NAME" -- bash -euo pipefail -c '
     echo "Installing vulkan-tools..."
     sudo apt-get update -qq && sudo apt-get install -y -qq vulkan-tools mesa-vulkan-drivers >/dev/null
   fi
-  VINFO="$(vulkaninfo --summary 2>&1 || true)"
+  VINFO="$(vulkaninfo --summary 2>/dev/null || true)"
+  VTYPES="$(echo "$VINFO" | grep -E "^[[:space:]]*deviceType[[:space:]]*=" || true)"
   echo "$VINFO" | grep -E "deviceName|deviceType" || true
-  if ! echo "$VINFO" | grep -qiE "PHYSICAL_DEVICE_TYPE_DISCRETE_GPU|NVIDIA|RTX|Blackwell"; then
+  if ! echo "$VTYPES" | grep -q "PHYSICAL_DEVICE_TYPE_DISCRETE_GPU"; then
     if echo "$VINFO" | grep -qiE "llvmpipe|swiftshader|PHYSICAL_DEVICE_TYPE_CPU"; then
       echo "FATAL: Only software Vulkan adapter (llvmpipe/SwiftShader) detected — refusing to mine on CPU!" >&2
     else
-      echo "FATAL: No discrete NVIDIA/Blackwell Vulkan GPU detected — refusing to mine without hardware GPU!" >&2
+      echo "FATAL: No discrete NVIDIA/Blackwell Vulkan GPU (PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) detected — refusing to mine without hardware GPU!" >&2
     fi
     exit 1
   fi

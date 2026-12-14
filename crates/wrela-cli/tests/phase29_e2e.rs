@@ -53,16 +53,48 @@ fn phase29_wrela_mine_gpu_checkpoint_resume_and_cegis_feedback() {
     let wgsl = emit_gpu_miner_wgsl().expect("emit_gpu_miner_wgsl failed");
     validate_wgsl_zero_float(&wgsl).expect("GPU miner WGSL must be zero-float AuditWGSL");
 
-    // Negative CLI check: invalid --target must be rejected cleanly
-    let bad_target = Command::new(wrela_bin())
-        .current_dir(&root)
-        .args(["mine", "--target", "native-c"])
+    // Negative CLI checks: invalid --target and zero numeric flags must exit cleanly with code 2
+    for bad_args in [
+        vec!["mine", "--target", "native-c"],
+        vec!["mine", "--budget-secs", "0"],
+        vec!["mine", "--rounds", "0"],
+        vec!["mine", "--batch", "0"],
+        vec!["mine", "--bootstrap-progs", "0"],
+    ] {
+        let out = Command::new(wrela_bin())
+            .current_dir(&root)
+            .args(&bad_args)
+            .output()
+            .expect("spawn wrela mine bad args");
+        assert!(
+            !out.status.success(),
+            "wrela mine must reject invalid args {bad_args:?}"
+        );
+    }
+
+    // Negative Lean oracle check: promote-combinator MUST reject v128-only xor_zero_r on i32
+    let oracle_bin = root.join("spec/.lake/build/bin/wrela-oracle");
+    let bad_promo = Command::new(&oracle_bin)
+        .args(["promote-combinator", "--name", "bad_v128_combo", "--rules", "xor_zero_r"])
         .output()
-        .expect("spawn wrela mine bad target");
+        .expect("spawn promote-combinator negative test");
     assert!(
-        !bad_target.status.success(),
-        "wrela mine must reject unsupported target"
+        !bad_promo.status.success(),
+        "Lean promote-combinator must reject v128-only xor_zero_r for i32 combinator!"
     );
+
+    // Negative checkpoint validation: empty counterexample_bank must be rejected by load_checkpoint
+    let bad_ckpt = unique_tmp_path("bad_empty_bank.json");
+    std::fs::write(
+        &bad_ckpt,
+        r#"{"checkpoint_version":1,"target":"both","adapter_name":"x","backend":"CPU","used_gpu":false,"rounds_completed":0,"total_candidates_tested":0,"total_gpu_input_evals":0,"total_gpu_survivors":0,"total_gpu_wall_us":0,"candidates_per_sec":0,"input_evals_per_sec":0,"counterexample_bank":[],"certified_rules":[],"rejected_candidates":[],"promoted_combinators":[],"bootstrap":null}"#,
+    )
+    .unwrap();
+    assert!(
+        load_checkpoint(&bad_ckpt).is_err(),
+        "load_checkpoint must reject empty counterexample_bank!"
+    );
+    let _ = std::fs::remove_file(&bad_ckpt);
 
     // Run 1: 3 rounds x 65,536 candidates = 196,608 candidates
     let run1 = Command::new(wrela_bin())
@@ -106,17 +138,32 @@ fn phase29_wrela_mine_gpu_checkpoint_resume_and_cegis_feedback() {
         ckpt1.total_candidates_tested
     );
 
-    // Check newly GPU-mined Phase 29 rules are certified by Lean 4
+    // Check ALL 7 newly GPU-mined Phase 29 i32 rules are certified by real Lean 4 applyTier1
     let rule_names: BTreeSet<&str> = ckpt1
         .certified_rules
         .iter()
         .filter(|r| r.lean_certified)
         .map(|r| r.rule_name.as_str())
         .collect();
-    for expected in ["mul_i32_one_r", "mul_i32_one_l", "sub_i32_zero_r"] {
+    for expected in [
+        "mul_i32_one_r",
+        "mul_i32_one_l",
+        "sub_i32_zero_r",
+        "xor_i32_zero_r",
+        "or_i32_zero_r",
+        "shl_i32_zero",
+        "xor_i32_cancel_r",
+    ] {
         assert!(
             rule_names.contains(expected),
-            "expected newly mined Lean-certified rule '{expected}', got {rule_names:?}"
+            "expected newly mined Lean-certified i32 rule '{expected}', got {rule_names:?}"
+        );
+    }
+    // Verify zero v128-only rules are falsely mapped from i32 GPU candidates
+    for v128_only in ["xor_zero_r", "or_zero_r", "shl_zero", "xor_cancel_r"] {
+        assert!(
+            !rule_names.contains(v128_only),
+            "v128-only rule '{v128_only}' must NOT be mapped from i32 GPU candidates!"
         );
     }
 
@@ -146,7 +193,7 @@ fn phase29_wrela_mine_gpu_checkpoint_resume_and_cegis_feedback() {
         "Lean counterexample 0x40000001 must be fed back into GPU counterexample_bank!"
     );
 
-    // Verify DreamCoder combinator promotion
+    // Verify DreamCoder combinator promotion (real Lean promoteDefectCombinator)
     let combo = ckpt1
         .promoted_combinators
         .iter()
@@ -155,6 +202,14 @@ fn phase29_wrela_mine_gpu_checkpoint_resume_and_cegis_feedback() {
     assert!(combo.lean_verified);
     assert!(combo.rule_steps.iter().any(|s| s == "mul_i32_one_r"));
     assert!(combo.rule_steps.iter().any(|s| s == "sub_i32_zero_r"));
+    assert!(combo.rule_steps.iter().any(|s| s == "xor_i32_zero_r"));
+    assert!(combo.rule_steps.iter().any(|s| s == "or_i32_zero_r"));
+    assert!(!combo.rule_steps.iter().any(|s| s == "xor_zero_r" || s == "or_zero_r"));
+    assert!(
+        ckpt1.counterexample_bank.len() > 64,
+        "CEGIS counterexample injection must append without evicting bank entries (len={})",
+        ckpt1.counterexample_bank.len()
+    );
 
     // Run 2: Resume seamlessly from JSON checkpoint (+1 round -> 4 rounds total = 262,144 cands)
     let run2 = Command::new(wrela_bin())
@@ -405,6 +460,13 @@ fn phase29_colab_g4_runbook_is_valid_and_rejects_llvmpipe() {
         .output()
         .expect("colab_mine_g4.sh bad target");
     assert!(!bad.status.success());
+
+    // Reject missing flag value cleanly (exit code 2, not unbound variable)
+    let missing_val = Command::new("bash")
+        .args([script.to_str().unwrap(), "--budget-secs"])
+        .output()
+        .expect("colab_mine_g4.sh missing flag value");
+    assert_eq!(missing_val.status.code(), Some(2));
 
     let text = std::fs::read_to_string(&script).unwrap();
     for needle in [

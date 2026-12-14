@@ -751,6 +751,10 @@ def tier1RuleCatalog : List (String × Tier1Rule × String × String) :=
     ("sub_i32_zero_r", .subI32ZeroR, "(sub i32 ?a (lit i32 0))", "?a"),
     ("mul_i32_one_r", .mulI32OneR, "(mul i32 ?a (lit i32 1))", "?a"),
     ("mul_i32_one_l", .mulI32OneL, "(mul i32 (lit i32 1) ?a)", "?a"),
+    ("xor_i32_zero_r", .xorI32ZeroR, "(bxor i32 ?a (lit i32 0))", "?a"),
+    ("or_i32_zero_r", .orI32ZeroR, "(bor i32 ?a (lit i32 0))", "?a"),
+    ("shl_i32_zero", .shlI32Zero, "(shl i32 ?a (lit i32 0))", "?a"),
+    ("xor_i32_cancel_r", .xorI32CancelR, "(bxor i32 (bxor i32 ?a ?b) ?b)", "?a"),
     ("fix16_mul_comm", .fix16MulComm, "(mul ?t ?a ?b)", "(mul ?t ?b ?a)"),
     ("fix16_mul_zero_r", .fix16MulZeroR, "(mul ?t ?a (lit ?t 0))", "(lit ?t 0)"),
     ("fix16_mul_one_r", .fix16MulOneR, "(mul fix16 (band fix16 ?a ?b) (lit fix16 256))", "(band fix16 ?a ?b)"),
@@ -873,7 +877,8 @@ def tier1RuleGuard : Tier1Rule → String
   | .xorSelf | .andZeroR | .andZeroL | .laneShl8Zero | .laneShr8Zero
   | .laneShl16Zero | .laneShr16Zero | .laneShrS8Zero | .laneShrS16Zero
   | .subSelf | .fix16MulZeroR | .andMaskFold => "isScalarTy ?t"
-  | .addI32ZeroR | .addI32ZeroL | .subI32ZeroR | .mulI32OneR | .mulI32OneL => "isMaskedI32Expr"
+  | .addI32ZeroR | .addI32ZeroL | .subI32ZeroR | .mulI32OneR | .mulI32OneL
+  | .xorI32ZeroR | .orI32ZeroR | .shlI32Zero | .xorI32CancelR => "isMaskedI32Expr"
   | .xorAssocR | .xorAssocL => "ty == ty2"
   | .magicDivConst => "synthMagicDivI32 ?mask ?d = some (?m, ?s)"
   | .constFoldBinop => "ty == ty1 && ty == ty2 && isScalarTy ty && Val.maskToWidth ty.scalarWidth r == r"
