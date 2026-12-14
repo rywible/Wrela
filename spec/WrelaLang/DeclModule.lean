@@ -265,8 +265,8 @@ def substPlasticityRule (env : SubstEnv) : PlasticityRule → PlasticityRule
   | .hebbian r clk => .hebbian r (env.renameRef [] clk)
   | .homeostasis bps clk => .homeostasis bps (env.renameRef [] clk)
   | .neurogenesis tv th clk => .neurogenesis (env.renameRef [] tv) th (env.renameRef [] clk)
-  | .bundleHv tgt clk => .bundleHv tgt (env.renameRef [] clk)
-  | .consolidate tgt clk => .consolidate tgt (env.renameRef [] clk)
+  | .bundleHv tgt clk => .bundleHv (env.renameRef [] tgt) (env.renameRef [] clk)
+  | .consolidate tgt clk => .consolidate (env.renameRef [] tgt) (env.renameRef [] clk)
 
 def substCortexEntry (env : SubstEnv) : CortexEntry → CortexEntry
   | .hotState b => .hotState b
@@ -335,7 +335,8 @@ def substWorldItem (env : SubstEnv) : WorldItem → WorldItem
       .htableDecl { d with
         name := env.qualify d.name,
         keyTy := substDeclTy env d.keyTy,
-        valTy := substDeclTy env d.valTy }
+        valTy := substDeclTy env d.valTy,
+        clk := d.clk.map (env.renameRef []) }
   | .shapeDecl d =>
       let lets' := d.lets.foldl (fun (acc, bnd) (ln, se) =>
         (acc ++ [(ln, substShapeExpr env bnd se)], ln :: bnd)) ([], [d.paramName])

@@ -823,3 +823,228 @@ world ForwardParams {
 "#;
     assert_diag(run_check_v2_src("minor1_explicit_world", explicit_world), "E3005", explicit_world.len(), "Minor 1 explicit @world");
 }
+
+#[test]
+fn phase34_review_round2_adversarial_bypasses() {
+    // C1a: `hold(scatter(...))` must not smuggle a cross-clock mutation -> E3005
+    let hold_scatter = r#"world HoldScatterBypass {
+  clock fast = @4x;
+  clock slow = @1x;
+  index Cell = fin(4);
+  field slow_f[Cell] : i32 = 0 @slow;
+  dynamics sneak @fast (locality: 0, rewind: none) {
+    for c: Cell {
+      let r = hold scatter(+, slow_f, c, 1);
+    }
+  }
+}
+"#;
+    assert_diag(run_check_v2_src("r2_c1_hold_scatter", hold_scatter), "E3005", hold_scatter.len(), "R2 C1 hold(scatter)");
+
+    // C1b: mutation (`ht_put`) inside `prev` index expression -> E3005
+    let prev_mut = r#"world PrevMutates {
+  clock fast = @1x;
+  index Cell = fin(4);
+  htable H[cap: 8, probe: 2] : i32 -> i32;
+  field x[Cell] : i32 = 1;
+  field out[Cell] : i32 = 0;
+  dynamics d @fast (locality: 0, rewind: none) {
+    for c: Cell {
+      shear out[c] += prev x[if ht_put(H, 1, 2) { c } else { c }];
+    }
+  }
+}
+"#;
+    assert_diag(run_check_v2_src("r2_c1_prev_mut", prev_mut), "E3005", prev_mut.len(), "R2 C1 prev mutation");
+
+    // C2: local `varT` shear aliasing (`shear tmp ^= x[c]; shear x[c] ^= tmp;`) -> E3008
+    let shear_vart = r#"world ShearVarTBypass {
+  clock tick = @1x;
+  index Cell = fin(4);
+  field x[Cell] : i32 = 42;
+  dynamics wipe @tick (locality: 0, rewind: landauer) {
+    for c: Cell {
+      let tmp = 0;
+      shear tmp ^= x[c];
+      shear x[c] ^= tmp;
+    }
+  }
+}
+"#;
+    assert_diag(run_check_v2_src("r2_c2_shear_vart", shear_vart), "E3008", shear_vart.len(), "R2 C2 shear varT alias");
+
+    // C3: outer mutable `let` + `shear varT` cross-agent blanket leak -> E3005
+    let blanket_outer_var = r#"world BlanketOuterVarLeak {
+  clock fast = @1x;
+  index Agent = fin(4);
+  field mind_secret[Agent] : i32 = 0 @mind;
+  field act_out[Agent] : i32 = 0 @actuator;
+  dynamics think @fast blanket(a) (locality: 0, rewind: none) {
+    let shared_bus = 0;
+    for a: Agent {
+      shear act_out[a] += shared_bus;
+      shear shared_bus += mind_secret[a];
+    }
+  }
+}
+"#;
+    assert_diag(run_check_v2_src("r2_c3_blanket_outer_var", blanket_outer_var), "E3005", blanket_outer_var.len(), "R2 C3 blanket outer var leak");
+
+    // C4: multi-clock unannotated field with no @1x clock -> E3006
+    let multi_clk_no1x = r#"world MultiClkNo1x {
+  clock c4 = @4x;
+  clock c16 = @16x;
+  index Cell = fin(4);
+  field x[Cell] : i32 = 0;
+  dynamics d1 @c4 (locality: 0, rewind: none) { for c: Cell { shear x[c] += 1; } }
+  dynamics d2 @c16 (locality: 0, rewind: none) { for c: Cell { shear x[c] += 2; } }
+}
+"#;
+    assert_diag(run_check_v2_src("r2_c4_multi_clk_no1x", multi_clk_no1x), "E3006", multi_clk_no1x.len(), "R2 C4 multi-clock no 1x");
+
+    // C5a: unpartitioned `@mind` htable keyed by `0` inside `blanket(a)` -> E3005
+    let htable_mind_leak = r#"world HTableMindLeak {
+  clock fast = @1x;
+  index Agent = fin(4);
+  htable mind_bus[cap: 8, probe: 2] : i32 -> i32 @mind;
+  field act[Agent] : i32 = 0 @actuator;
+  dynamics think @fast blanket(a) (locality: 0, rewind: none) {
+    for a: Agent {
+      let prev_agent = ht_get(mind_bus, 0);
+      let w = ht_put(mind_bus, 0, to_i32(a));
+      shear act[a] += prev_agent;
+    }
+  }
+}
+"#;
+    assert_diag(run_check_v2_src("r2_c5_htable_mind_leak", htable_mind_leak), "E3005", htable_mind_leak.len(), "R2 C5 htable mind leak");
+
+    // C5b: cross-clock `ht_put` / `ht_get` without `hold` -> E3006
+    let htable_cross_clk = r#"world HTableCrossClk {
+  clock fast = @1x;
+  clock slow = @16x;
+  index Cell = fin(4);
+  htable H[cap: 8, probe: 2] : i32 -> i32;
+  field out[Cell] : i32 = 0 @slow;
+  dynamics d_fast @fast (locality: 0, rewind: none) { let ok = ht_put(H, 1, 99); }
+  dynamics d_slow @slow (locality: 0, rewind: none) { for c: Cell { shear out[c] += ht_get(H, 1); } }
+}
+"#;
+    assert_diag(run_check_v2_src("r2_c5_htable_cross_clk", htable_cross_clk), "E3006", htable_cross_clk.len(), "R2 C5 htable cross-clock");
+
+    // M1: non-bijective `scatter(^, x, c, x[c])` in `rewind: landauer` -> E3008
+    let landauer_scatter = r#"world LandauerScatter {
+  clock fast = @1x;
+  index Cell = fin(4);
+  field x[Cell] : i32 = 5;
+  dynamics wipe @fast (locality: 0, rewind: landauer) {
+    for c: Cell {
+      let r = scatter(^, x, c, x[c]);
+    }
+  }
+}
+"#;
+    assert_diag(run_check_v2_src("r2_m1_landauer_scatter", landauer_scatter), "E3008", landauer_scatter.len(), "R2 M1 landauer scatter");
+
+    // M3a: `vec3<bool>` rejected -> E3001
+    let bad_vec3 = r#"world BadVec3 {
+  clock fast = @1x;
+  index Cell = fin(4);
+  field bad[Cell] : vec3<bool> = 0;
+}
+"#;
+    assert_diag(run_check_v2_src("r2_m3_vec3_bool", bad_vec3), "E3001", bad_vec3.len(), "R2 M3 vec3<bool>");
+
+    // M3b: mutually recursive record types -> E3011
+    let rec_types = r#"world RecTypes {
+  clock fast = @1x;
+  type RecA = record { b: RecB; };
+  type RecB = record { a: RecA; };
+}
+"#;
+    assert_diag(run_check_v2_src("r2_m3_rec_types", rec_types), "E3011", rec_types.len(), "R2 M3 recursive types");
+
+    // M4a: `map(...) + 1` collection-rank mismatch -> E3001
+    let col_as_scalar = r#"world ColAsScalar {
+  clock fast = @1x;
+  index Cell = fin(4);
+  field x[Cell] : i32 = 1;
+  probe bad { let arr = map(c: Cell => x[c]); arr + 1; }
+}
+"#;
+    assert_diag(run_check_v2_src("r2_m4_col_as_scalar", col_as_scalar), "E3001", col_as_scalar.len(), "R2 M4 collection used as scalar");
+
+    // M4b: `reduce(+, 0, 42)` scalar passed where collection expected -> E3001
+    let scalar_in_reduce = r#"world ScalarInReduce {
+  clock fast = @1x;
+  probe bad { reduce(+, 0, 42); }
+}
+"#;
+    assert_diag(run_check_v2_src("r2_m4_scalar_reduce", scalar_in_reduce), "E3001", scalar_in_reduce.len(), "R2 M4 scalar in reduce");
+
+    // M4c: `sheaf_h1` inside `blanket(a)` -> E3005
+    let sheaf_in_blanket = r#"world SheafInBlanket {
+  clock fast = @1x;
+  index Agent = fin(4);
+  index Edge = neighbors(Agent, radius: 1);
+  entity body[Agent] { belief: hv4k; }
+  field act[Agent] : i32 = 0 @actuator;
+  dynamics think @fast blanket(a) (locality: 0, rewind: none) {
+    for a: Agent {
+      shear act[a] += sheaf_h1(body[*].belief, Edge);
+    }
+  }
+}
+"#;
+    assert_diag(run_check_v2_src("r2_m4_sheaf_blanket", sheaf_in_blanket), "E3005", sheaf_in_blanket.len(), "R2 M4 sheaf_h1 in blanket");
+
+    // Minor 1: adjacent `>>` in parameterized import `import "m.Wrela" as M<vec3<i32>>;` parses & elaborates cleanly
+    let leaf_r2 = r#"module Boxed<type T> {
+  step id_t(x: T) -> T { x }
+}
+"#;
+    let root_r2 = r#"import "boxed.Wrela" as Bx<vec3<i32>>;
+world NestedGt {
+  clock fast = @1x;
+  index Cell = fin(4);
+  field pos[Cell] : vec3<i32> = 0;
+  field out[Cell] : vec3<i32> = 0;
+  dynamics d @fast (locality: 0, rewind: landauer) {
+    for c: Cell {
+      shear out[c] += Bx__id_t(pos[c]);
+    }
+  }
+}
+"#;
+    let (ok_gt, v_gt) = run_check_module(root_r2, &[("boxed.Wrela", leaf_r2)], "r2_minor1_gt");
+    assert!(ok_gt && v_gt["ok"] == Value::Bool(true), "R2 Minor 1 nested `>>` failed: {v_gt}");
+
+    // Minor 3: duplicate clock annotation `@fast @slow` -> E1002
+    let dup_clk_annot = r#"world DupAnnot {
+  clock fast = @1x;
+  clock slow = @16x;
+  index Cell = fin(4);
+  field x[Cell] : i32 = 0 @fast @slow;
+}
+"#;
+    assert_diag(run_check_v2_src("r2_minor3_dup_annot", dup_clk_annot), "E1002", dup_clk_annot.len(), "R2 Minor 3 duplicate annotation");
+
+    // Minor 4: self-referential `clock c = when(c);` -> E3011
+    let self_when = "world SelfWhen { clock c = when(c); }\n";
+    assert_diag(run_check_v2_src("r2_minor4_self_when", self_when), "E3011", self_when.len(), "R2 Minor 4 self-ref when clock");
+
+    // Minor 5: `fiber8<i16>` and `leech24` support unary `-`, `~`, `==`, `!=`
+    let fiber_ops = r#"world FiberOps {
+  clock fast = @1x;
+  step fops(a: fiber8<i16>, b: leech24) -> bool {
+    let na = -a;
+    let ba = ~a;
+    let nb = -b;
+    let bb = ~b;
+    (na == ba) && (nb != bb)
+  }
+}
+"#;
+    let (ok_f, v_f) = run_check_v2_src("r2_minor5_fiber_ops", fiber_ops);
+    assert!(ok_f && v_f["ok"] == Value::Bool(true), "R2 Minor 5 fiber8/leech24 ops failed: {v_f}");
+}

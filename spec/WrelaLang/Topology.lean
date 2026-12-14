@@ -3,14 +3,15 @@
 
   Implements:
   - `BoundaryMode` (`clamp | wrap | zero`)
-  - `SpaceKind` (`fin n | morton3d side | grid3d nx ny nz | prod a b`)
+  - `SpaceKind` (`fin n | morton2d side | grid2d nx ny | morton3d side | grid3d nx ny nz | prod a b`)
   - Exact product bijection `Fin (card a) × Fin (card b) ↔ Fin (card a * card b)`
-  - Exact 3D Morton Z-order encode/decode for power-of-two `side` with proved bijections
-    (`morton3d_decode_encode`, `morton3d_encode_decode`), following
-    G. M. Morton (1966) and H. S. Warren Jr., *Hacker's Delight* (Ch. 7).
-  - Exact 3D row-major grid encode/decode (`grid3dEncode`, `grid3dDecode`) with bijections
-  - `neighborList` and `edgeList` with proved bounds (`edgeList_in_bounds`) and
-    3D Chebyshev distance bounds (`edgeList_chebyshev_bound`, `edgeList_chebyshev_bound_euclidean`).
+  - Exact 2D and 3D Morton Z-order encode/decode for power-of-two `side` with proved bijections
+    (`morton2d_decode_encode`, `morton2d_encode_decode`, `morton3d_decode_encode`, `morton3d_encode_decode`),
+    following G. M. Morton (1966) and H. S. Warren Jr., *Hacker's Delight* (Ch. 7).
+  - Exact 2D and 3D row-major grid encode/decode (`grid2dEncode`/`Decode`, `grid3dEncode`/`Decode`) with bijections
+  - `neighborList` and `edgeList` with proved bounds (`edgeList_in_bounds`), irreflexivity
+    (`neighborList_no_self_loop`), and 2D/3D Chebyshev distance bounds
+    (`edgeList_chebyshev_bound`, `edgeList_chebyshev_bound_euclidean`).
 
   Strict 3-axiom TCB hygiene: zero `sorry`, `admit`, `axiom`, `native_decide`,
   `Float`, `unsafe`, `partial`, `opaque`, `extern`.

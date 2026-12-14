@@ -169,7 +169,7 @@ def worldItemWF : WorldItem → Prop
       stateClkWF d.clk ∧
       ∀ f ∈ d.fields, validUserIdent f.1 = true ∧ declTyWF f.2
   | .htableDecl d =>
-      validUserIdent d.name = true ∧ declTyWF d.keyTy ∧ declTyWF d.valTy
+      validUserIdent d.name = true ∧ declTyWF d.keyTy ∧ declTyWF d.valTy ∧ stateClkWF d.clk
   | .shapeDecl d =>
       validUserIdent d.name = true ∧ validUserIdent d.paramName = true ∧
       declTyWF d.paramTy ∧ declTyWF d.retTy ∧
@@ -518,7 +518,7 @@ def renderWorldItemToks (it : WorldItem) (seed : Nat) : List DeclToken :=
       [.ident "htable", .ident d.name, .lbracket, .ident "cap", .colon, .num d.cap,
        .comma, .ident "probe", .colon, .num d.probe, .rbracket, .colon] ++
       renderDeclTyToks d.keyTy ++ [.arrow] ++ renderDeclTyToks d.valTy ++
-      renderStateAnnotToks none d.blanket ++ [.semi]
+      renderStateAnnotToks d.clk d.blanket ++ [.semi]
   | .shapeDecl d =>
       [.ident "shape", .ident d.name, .lparen, .ident d.paramName, .colon] ++
       renderDeclTyToks d.paramTy ++ [.rparen, .arrow] ++ renderDeclTyToks d.retTy ++ [.lbrace] ++
@@ -886,8 +886,8 @@ private theorem renderWorldItemToks_valid (it : WorldItem) (seed : Nat) (h : wor
         validDeclToken, validDeclIdent_of_user h.1, validDeclIdent_of_user h.2.1]; decide
   | htableDecl d =>
       simp only [renderWorldItemToks, worldItemWF] at h ⊢
-      simp [renderDeclTyToks_valid d.keyTy h.2.1, renderDeclTyToks_valid d.valTy h.2.2,
-        renderStateAnnotToks_valid none d.blanket trivial, validDeclToken, validDeclIdent_of_user h.1]; decide
+      simp [renderDeclTyToks_valid d.keyTy h.2.1, renderDeclTyToks_valid d.valTy h.2.2.1,
+        renderStateAnnotToks_valid d.clk d.blanket h.2.2.2, validDeclToken, validDeclIdent_of_user h.1]; decide
   | shapeDecl d =>
       simp only [renderWorldItemToks, worldItemWF] at h ⊢
       obtain ⟨hn, hp, hpt, hrt, hlets, hbody, hev⟩ := h
@@ -1097,6 +1097,9 @@ private theorem expectClose_self (openSp sp : Span) (tok : DeclToken) (delim : S
     expectClose openSp tok delim (⟨tok, sp⟩ :: rest) = .ok (sp, rest) := by
   simp only [expectClose, declToken_beq_refl, ↓reduceIte]
 
+private theorem expectCloseGt_self (openSp sp : Span) (rest : List (Spanned DeclToken)) :
+    expectCloseGt openSp (⟨.gt, sp⟩ :: rest) = .ok (sp, rest) := rfl
+
 private theorem expectTok_self (tok : DeclToken) (sp : Span) (expected : String)
     (rest : List (Spanned DeclToken)) :
     expectTok tok expected (⟨tok, sp⟩ :: rest) = .ok (sp, rest) := by
@@ -1136,7 +1139,7 @@ private theorem parseDeclTy_render : ∀ (ty : DeclTy) (fuel : Nat)
       have hnd : notDotHead (⟨.gt, sp3⟩ :: rem) := trivial
       obtain ⟨cov1, hrec⟩ := ih f pIn (⟨.gt, sp3⟩ :: rem) cov hwf hnd hflIn hpIn
       refine ⟨cov1, ?_⟩
-      simp only [parseDeclTy, hrec, Bind.bind, Except.bind, expectClose_self]
+      simp only [parseDeclTy, hrec, Bind.bind, Except.bind, expectCloseGt_self]
   | fiber8 inner ih =>
       intro fuel pre rem cov hwf _ hfl hst
       simp only [renderDeclTyToks, List.cons_append, List.nil_append] at hfl hst
@@ -1151,7 +1154,7 @@ private theorem parseDeclTy_render : ∀ (ty : DeclTy) (fuel : Nat)
       have hnd : notDotHead (⟨.gt, sp3⟩ :: rem) := trivial
       obtain ⟨cov1, hrec⟩ := ih f pIn (⟨.gt, sp3⟩ :: rem) cov hwf hnd hflIn hpIn
       refine ⟨cov1, ?_⟩
-      simp only [parseDeclTy, hrec, Bind.bind, Except.bind, expectClose_self]
+      simp only [parseDeclTy, hrec, Bind.bind, Except.bind, expectCloseGt_self]
   | idx dom =>
       intro fuel pre rem cov hwf _ hfl hst
       obtain ⟨f, rfl⟩ : ∃ f, fuel = f + 1 := ⟨fuel - 1, by simp [renderDeclTyToks] at hfl; omega⟩
@@ -1163,7 +1166,7 @@ private theorem parseDeclTy_render : ∀ (ty : DeclTy) (fuel : Nat)
       simp only [declTyWF] at hwf
       refine ⟨cov, ?_⟩
       simp only [List.cons_append, List.nil_append, parseDeclTy, hwf, ↓reduceIte,
-        Bind.bind, Except.bind, expectClose_self]
+        Bind.bind, Except.bind, expectCloseGt_self]
   | named s =>
       intro fuel pre rem cov hwf hnd hfl hst
       obtain ⟨f, rfl⟩ : ∃ f, fuel = f + 1 := ⟨fuel - 1, by simp [renderDeclTyToks] at hfl; omega⟩
@@ -2752,8 +2755,8 @@ private theorem parseStateAnnotations_render (clk : Option String) (bk : Blanket
     (hwf : stateClkWF clk)
     (hrem : match rem with | ⟨.at, _⟩ :: _ => False | _ => True)
     (hst : stripTokenSpans pre = renderStateAnnotToks clk bk) :
-    parseStateAnnotations (pre ++ rem) = (clk, bk, rem) := by
-  have hstop : ∀ c0 b0 f, parseStateAnnotations.go c0 b0 (f + 1) rem = (c0, b0, rem) := by
+    parseStateAnnotations (pre ++ rem) = .ok (clk, bk, rem) := by
+  have hstop : ∀ c0 b0 f, parseStateAnnotations.go c0 b0 (f + 1) rem = .ok (c0, b0, rem) := by
     intro c0 b0 f; cases rem with
     | nil => rfl
     | cons r0 rs =>
@@ -3580,7 +3583,7 @@ private theorem parseWorldItemF_render (it : WorldItem) (seed fuel : Nat)
           obtain ⟨ca, ha⟩ := parseModuleArgsF_render (a :: rest) fuel spLT pAs spGT (⟨.semi, spS⟩ :: rem) cov hwfA hflA hpAs
           refine ⟨.importDecl { d with span := spanJoin sp0 spS }, ca, ?_, by simp [WorldItem.eraseSpans]⟩
           simp only [List.append_assoc, List.cons_append, List.nil_append] at ha ⊢
-          rw [parseWorldItemF]; simp only [parseImportDeclF, parseUserIdent, hwf.2.1, ↓reduceIte, ha, Bind.bind, Except.bind, expectClose_self, expectTok_self]
+          rw [parseWorldItemF]; simp only [parseImportDeclF, parseUserIdent, hwf.2.1, ↓reduceIte, ha, Bind.bind, Except.bind, expectCloseGt_self, expectTok_self]
           cases d; simp only at hargs; subst hargs; rfl
   | typeDecl d =>
       cases hb : d.body with
@@ -3936,24 +3939,29 @@ private theorem parseWorldItemF_render (it : WorldItem) (seed fuel : Nat)
       obtain ⟨sp9, q10, rfl, e10⟩ := stripTokenSpans_eq_cons e9
       obtain ⟨sp10, q11, rfl, e11⟩ := stripTokenSpans_eq_cons e10
       obtain ⟨sp11, q12, rfl, e12⟩ := stripTokenSpans_eq_cons e11
-      obtain ⟨pK, q13, rfl, hpK, e13⟩ := stripTokenSpans_eq_append q12 (renderDeclTyToks d.keyTy) (.arrow :: renderDeclTyToks d.valTy ++ renderStateAnnotToks none d.blanket ++ [.semi]) (by simpa [List.append_assoc] using e12)
+      obtain ⟨pK, q13, rfl, hpK, e13⟩ := stripTokenSpans_eq_append q12 (renderDeclTyToks d.keyTy) (.arrow :: renderDeclTyToks d.valTy ++ renderStateAnnotToks d.clk d.blanket ++ [.semi]) (by simpa [List.append_assoc] using e12)
       obtain ⟨spAr, q14, rfl, e14⟩ := stripTokenSpans_eq_cons e13
-      obtain ⟨pV, q15, rfl, hpV, e15⟩ := stripTokenSpans_eq_append q14 (renderDeclTyToks d.valTy) (renderStateAnnotToks none d.blanket ++ [.semi]) (by simpa [List.append_assoc] using e14)
-      obtain ⟨pAn, q16, rfl, hpAn, e16⟩ := stripTokenSpans_eq_append q15 (renderStateAnnotToks none d.blanket) [.semi] (by simpa [List.append_assoc] using e15)
+      obtain ⟨pV, q15, rfl, hpV, e15⟩ := stripTokenSpans_eq_append q14 (renderDeclTyToks d.valTy) (renderStateAnnotToks d.clk d.blanket ++ [.semi]) (by simpa [List.append_assoc] using e14)
+      obtain ⟨pAn, q16, rfl, hpAn, e16⟩ := stripTokenSpans_eq_append q15 (renderStateAnnotToks d.clk d.blanket) [.semi] (by simpa [List.append_assoc] using e15)
       obtain ⟨spS, pEnd, rfl, hpEnd⟩ := stripTokenSpans_eq_cons e16
       have hpNil := stripTokenSpans_eq_nil hpEnd; subst hpNil
       have hflK : (renderDeclTyToks d.keyTy).length + 1 ≤ fuel := by simp only [List.length_append, List.length_cons, List.length_nil] at hfl; omega
       have hflV : (renderDeclTyToks d.valTy).length + 1 ≤ fuel := by simp only [List.length_append, List.length_cons, List.length_nil] at hfl; omega
       have hndAn : notDotHead (pAn ++ ⟨.semi, spS⟩ :: rem) := by
-        cases hbk : d.blanket <;> simp only [renderStateAnnotToks, hbk] at hpAn
-        · have h := stripTokenSpans_eq_nil hpAn; subst h; trivial
-        · obtain ⟨spA, _, rfl, _⟩ := stripTokenSpans_eq_cons hpAn; trivial
-        · obtain ⟨spA, _, rfl, _⟩ := stripTokenSpans_eq_cons hpAn; trivial
-        · obtain ⟨spA, _, rfl, _⟩ := stripTokenSpans_eq_cons hpAn; trivial
-        · obtain ⟨spA, _, rfl, _⟩ := stripTokenSpans_eq_cons hpAn; trivial
+        cases hc : d.clk with
+        | some c =>
+            simp only [renderStateAnnotToks, hc, List.cons_append] at hpAn
+            obtain ⟨spA, _, rfl, _⟩ := stripTokenSpans_eq_cons hpAn; trivial
+        | none =>
+            cases hbk : d.blanket <;> simp only [renderStateAnnotToks, hc, hbk, List.nil_append] at hpAn
+            · have h := stripTokenSpans_eq_nil hpAn; subst h; trivial
+            · obtain ⟨spA, _, rfl, _⟩ := stripTokenSpans_eq_cons hpAn; trivial
+            · obtain ⟨spA, _, rfl, _⟩ := stripTokenSpans_eq_cons hpAn; trivial
+            · obtain ⟨spA, _, rfl, _⟩ := stripTokenSpans_eq_cons hpAn; trivial
+            · obtain ⟨spA, _, rfl, _⟩ := stripTokenSpans_eq_cons hpAn; trivial
       obtain ⟨ck, hk'⟩ := parseDeclTy_render d.keyTy fuel pK (⟨.arrow, spAr⟩ :: pV ++ pAn ++ ⟨.semi, spS⟩ :: rem) cov hwf.2.1 trivial hflK hpK
-      obtain ⟨cv, hv'⟩ := parseDeclTy_render d.valTy fuel pV (pAn ++ ⟨.semi, spS⟩ :: rem) ck hwf.2.2 hndAn hflV hpV
-      have han := parseStateAnnotations_render none d.blanket pAn (⟨.semi, spS⟩ :: rem) trivial trivial hpAn
+      obtain ⟨cv, hv'⟩ := parseDeclTy_render d.valTy fuel pV (pAn ++ ⟨.semi, spS⟩ :: rem) ck hwf.2.2.1 hndAn hflV hpV
+      have han := parseStateAnnotations_render d.clk d.blanket pAn (⟨.semi, spS⟩ :: rem) hwf.2.2.2 trivial hpAn
       refine ⟨.htableDecl { d with span := spanJoin sp0 spS }, cv ||| covBit 12, ?_, by simp [WorldItem.eraseSpans]⟩
       simp only [List.append_assoc, List.cons_append, List.nil_append] at hk' hv' han ⊢
       rw [parseWorldItemF]; simp only [parseUserIdent, hwf.1, ↓reduceIte, hk', hv', han, Bind.bind, Except.bind, expectTok_self, expectKw_self, expectClose_self]
