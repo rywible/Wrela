@@ -1,0 +1,25 @@
+// Phase 31 Benchmark Cartridge: Reversible Coupled Symplectic Physics (O(1)-Memory AD)
+//
+// `pos[Node]` and `vel[Node]` evolve via strictly bijective wrapping shears
+// driven by read-only parameter field `accel[Node]`. Compiles to a single
+// O(1)-memory reversible adjoint cartridge (`step_adjoint` + `init_adjoint`)
+// targeting both AuditWasm (Wasmtime) and AuditWGSL (Apple M4 Metal WebGPU).
+world Phase31RevPhysics {
+  index Node = fin(4);
+  clock fast = @1x;
+
+  field pos[Node]   : i32 = 10;
+  field vel[Node]   : i32 = 2;
+  field accel[Node] : i32 = 3;
+
+  dynamics integrate @fast (locality: 0, rewind: landauer) {
+    for i: Node {
+      shear vel[i] += accel[i];
+      shear pos[i] += vel[i];
+    }
+  }
+
+  probe total_pos {
+    reduce(+, 0, for i: Node => pos[i]);
+  }
+}

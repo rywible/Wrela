@@ -48,6 +48,8 @@ import WrelaSpec.FlashBundle
 import WrelaSpec.LineageIvc
 import WrelaSpec.FormulaBank
 import WrelaSpec.DeclSimd
+import WrelaSpec.DeclVerify
+import WrelaSpec.DeclAD
 
 namespace WrelaSpec
 
@@ -4421,5 +4423,237 @@ theorem av_phase30_abi_par_polytile_simd :
     by decide, by decide, by decide, by decide, by decide, by decide, by decide, by decide,
     by decide, by decide, by decide, by decide, by decide, by decide, by decide, by decide,
     by decide, by decide, by decide, by decide, by decide⟩
+
+private def av31AffWorld : DeclProg :=
+  { name := "AffWorld"
+    items :=
+      [ .indexDecl { name := "Cell", kind := .fin 2 }
+      , .clockDecl { name := "fast", rate := .rate1x }
+      , .fieldDecl { name := "x", indexSet := "Cell", ty := .i32, initVal := 10 }
+      , .lawDecl { name := "pos_inv", clk := none, expr := .lit 1 } ] }
+
+private def av31ConsWorld : DeclProg :=
+  { name := "ConsWorld"
+    items :=
+      [ .indexDecl { name := "Cell", kind := .fin 4 }
+      , .indexDecl { name := "Edge", kind := .neighbors "Cell" 1 }
+      , .clockDecl { name := "fast", rate := .rate1x }
+      , .fieldDecl { name := "heat", indexSet := "Cell", ty := .i32, initVal := 100 }
+      , .stepDecl { name := "energy_norm", params := [("x", .i32)], retTy := .i32, body := .var "x" }
+      , .stepDecl { name := "bad_norm", params := [("x", .i32)], retTy := .i32,
+                    body := .binop .add (.var "x") (.lit 1) }
+      , .dynamicsDecl
+          { name := "diffuse", clk := "fast", locality := 1, rewind := .landauer
+            body := [.forEdge "u" "v" "Edge"
+              [.flux "heat" "u" "v" (.binop .shr (.binop .sub (.unop .prev (.indexGet "heat" (.var "u")))
+                (.unop .prev (.indexGet "heat" (.var "v")))) (.lit 2))]] }
+      , .lawDecl
+          { name := "energy_closed", clk := none
+            expr := .binop .eq (.soacReduce .add (.lit 0)
+              (.forExpr "c" "Cell" (.call "energy_norm" [.indexGet "heat" (.var "c")]))) (.lit 400) }
+      , .lawDecl
+          { name := "bad_sum", clk := none
+            expr := .binop .eq (.soacReduce .add (.lit 0)
+              (.forExpr "c" "Cell" (.indexGet "heat" (.var "c")))) (.lit 999) }
+      , .lawDecl
+          { name := "bad_helper", clk := none
+            expr := .binop .eq (.soacReduce .add (.lit 0)
+              (.forExpr "c" "Cell" (.call "bad_norm" [.indexGet "heat" (.var "c")]))) (.lit 400) } ] }
+
+private def av31SabotagedWorld : DeclProg :=
+  { name := "SabotagedCons"
+    items :=
+      [ .indexDecl { name := "Cell", kind := .fin 4 }
+      , .clockDecl { name := "fast", rate := .rate1x }
+      , .fieldDecl { name := "heat", indexSet := "Cell", ty := .i32, initVal := 100 }
+      , .dynamicsDecl
+          { name := "leak", clk := "fast", locality := 0, rewind := .landauer
+            body := [.forEach "c" "Cell" [.shear (.fieldT "heat" "c") .addEq (.lit 1)]] }
+      , .lawDecl
+          { name := "energy_closed", clk := none
+            expr := .binop .eq (.soacReduce .add (.lit 0)
+              (.forExpr "c" "Cell" (.indexGet "heat" (.var "c")))) (.lit 400) } ] }
+
+private def av31RevPhysWorld : DeclProg :=
+  { name := "RevPhys"
+    items :=
+      [ .indexDecl { name := "Node", kind := .fin 1 }
+      , .clockDecl { name := "fast", rate := .rate1x }
+      , .fieldDecl { name := "pos", indexSet := "Node", ty := .i32, initVal := 10 }
+      , .fieldDecl { name := "vel", indexSet := "Node", ty := .i32, initVal := 2 }
+      , .fieldDecl { name := "accel", indexSet := "Node", ty := .i32, initVal := 3 }
+      , .dynamicsDecl
+          { name := "phys", clk := "fast", locality := 0, rewind := .landauer
+            body := [.forEach "i" "Node"
+              [ .shear (.fieldT "vel" "i") .addEq (.indexGet "accel" (.var "i"))
+              , .shear (.fieldT "pos" "i") .addEq (.indexGet "vel" (.var "i")) ]] }
+      , .probeDecl
+          { name := "total_pos", clk := none
+            expr := .soacReduce .add (.lit 0) (.forExpr "i" "Node" (.indexGet "pos" (.var "i"))) } ] }
+
+private def av31BadSelfShearWorld : DeclProg :=
+  { name := "BadSelfShear"
+    items :=
+      [ .indexDecl { name := "Node", kind := .fin 2 }
+      , .clockDecl { name := "fast", rate := .rate1x }
+      , .fieldDecl { name := "pos", indexSet := "Node", ty := .i32, initVal := 1 }
+      , .dynamicsDecl
+          { name := "bad", clk := "fast", locality := 0, rewind := .landauer
+            body := [.forEach "i" "Node"
+              [.shear (.fieldT "pos" "i") .addEq (.indexGet "pos" (.var "i"))]] } ] }
+
+private def av31BadSlowAdWorld : DeclProg :=
+  { name := "BadSlowAd"
+    items :=
+      [ .indexDecl { name := "Node", kind := .fin 2 }
+      , .clockDecl { name := "slow", rate := .rate4x }
+      , .fieldDecl { name := "pos", indexSet := "Node", ty := .i32, initVal := 1 }
+      , .fieldDecl { name := "vel", indexSet := "Node", ty := .i32, initVal := 1 }
+      , .dynamicsDecl
+          { name := "bad", clk := "slow", locality := 0, rewind := .landauer
+            body := [.forEach "i" "Node"
+              [.shear (.fieldT "pos" "i") .addEq (.indexGet "vel" (.var "i"))]] } ] }
+
+set_option maxRecDepth 4096 in
+/-- **Phase 31 Anti-Vacuity Witness (`av_phase31_verify_and_ad`)**:
+    Zero-hypothesis concrete positive AND negative witnesses proving:
+    1. `DeclVerify` (`InductiveLawCert`):
+       - Positive & negative Farkas inductive certificates (rejecting negative multipliers),
+       - Positive & negative SOS `L D L^T` Lyapunov certificates (rejecting non-PSD `d_k < 0`),
+       - Positive `FluxConservationCert` on a `SimWorld`-style world with `energy_norm` identity
+         helper (`autoProveFluxLaws` statically discharges `energy_closed`), plus `elideProvedLaw`
+         strictly removing the proved `lawDecl`,
+       - Negative rejections on sabotaged `shear` dynamics, wrong conservation sum, and
+         non-identity step helper;
+    2. `DeclAD` ($O(1)$-memory reversible AD):
+       - Positive `extractRevAdFromDecl` & `lowerReversibleAdjointAuto` on a reversible physics
+         `.Wrela 2.0` world producing a verified `CoreProg` with constant scratch budget `64 B`
+         independent of horizon `T`,
+       - Concrete bit-exact rewind & Jacobian-transpose parity over `T = 5` ticks,
+       - Negative rejections on self-shear (`dst == src`) and non-`@1x` clock. -/
+theorem av_phase31_verify_and_ad :
+    let goodFarkas : FarkasInductiveCert :=
+      { dim := 2
+        invs := [([1, 0], 0), ([0, 1], 0)]
+        stepMat := [[1, 0], [0, 1]]
+        stepBias := [1, 2]
+        law := ([1, 1], 0)
+        initState := [10, 20]
+        stepCerts := [([1, 0], 1), ([0, 1], 1)]
+        lawWeights := [1, 1]
+        lawDenom := 1 }
+    let badFarkasNegMult : FarkasInductiveCert :=
+      { goodFarkas with lawWeights := [-1, 1] }
+    let goodSos : SosLyapunovCert :=
+      { dim := 2
+        P := [[1, 0], [0, 1]]
+        boundV := 4
+        T := [[1, 0], [0, 1]]
+        Q := [[1, 0], [0, 1]]
+        boundL := 4
+        z0 := [1, 0]
+        stepDenom := 1
+        stepDiag := [0, 0]
+        stepCols := [[1, 0], [0, 1]]
+        lawDenom := 1
+        lawScale := 1
+        lawDiag := [0, 0]
+        lawCols := [[1, 0], [0, 1]] }
+    let badSosNonPsd : SosLyapunovCert :=
+      { goodSos with stepDiag := [-1, 0] }
+    let goodFluxCert : FluxConservationCert := { fieldName := "heat", expectedSum := 400 }
+    let badFluxCert : FluxConservationCert := { fieldName := "heat", expectedSum := 999 }
+    let sampleAdProg : RevAdProg :=
+      { nState := 2, nParam := 1
+        ops := [.addParam 1 0 1, .addShear 0 1 1]
+        initState := [10, 2], initParams := [3], lossWeights := [1, 0] }
+    let x0 : List (BitVec 32) := [10#32, 2#32]
+    let dx0 : List (BitVec 32) := [1#32, 0#32]
+    let th : List (BitVec 32) := [3#32]
+    let dth : List (BitVec 32) := [1#32]
+    let yb : List (BitVec 32) := [1#32, 0#32]
+    let (_, dxT) := evalDeclForwardAD sampleAdProg 5 x0 dx0 th dth
+    let (xRew, xBar0, thBar) := evalDeclReverseAD sampleAdProg 5 x0 th yb
+    -- 1. DeclVerify positive + negative witnesses
+    checkInductiveLawCert av31AffWorld "pos_inv" (.farkasAffine goodFarkas) = true ∧
+    checkInductiveLawCert av31AffWorld "pos_inv" (.farkasAffine badFarkasNegMult) = false ∧
+    checkInductiveLawCert av31AffWorld "pos_inv" (.sosLyapunov goodSos) = true ∧
+    checkInductiveLawCert av31AffWorld "pos_inv" (.sosLyapunov badSosNonPsd) = false ∧
+    checkInductiveLawCert av31ConsWorld "energy_closed" (.fluxConservation goodFluxCert) = true ∧
+    checkInductiveLawCert av31ConsWorld "bad_sum" (.fluxConservation badFluxCert) = false ∧
+    checkInductiveLawCert av31ConsWorld "bad_helper" (.fluxConservation goodFluxCert) = false ∧
+    checkInductiveLawCert av31SabotagedWorld "energy_closed" (.fluxConservation goodFluxCert) = false ∧
+    (autoProveFluxLaws av31ConsWorld).length = 3 ∧
+    (elideProvedLaw av31ConsWorld "energy_closed" (.fluxConservation goodFluxCert)).items.length = 9 ∧
+    -- 2. DeclAD positive + negative witnesses (AuditWasm + AuditWGSL + exact rewind + exact Jacobian)
+    checkRevAdProg sampleAdProg = true ∧
+    checkRevAdOp 2 1 (.addShear 0 0 1) = false ∧
+    xRew = x0 ∧
+    dotBv32 yb dxT = dotBv32 xBar0 dx0 + dotBv32 thBar dth ∧
+    ((lowerReversibleAdjointAuto av31RevPhysWorld).map (fun (L, pr, cp) =>
+      (pr.nState, pr.nParam, L.scratchBytes, cp.fns.length, runtimeProgOkBoolLayout L cp))) =
+      some (2, 1, 64, 2, true) ∧
+    (extractRevAdFromDecl av31BadSelfShearWorld).isNone = true ∧
+    (extractRevAdFromDecl av31BadSlowAdWorld).isNone = true := by
+  dsimp only
+  have hConsEnv : buildDeclEnv av31ConsWorld =
+      some
+        { indices :=
+            [ { name := "Cell", card := 4, diameter := 4 }
+            , { name := "Edge", card := 108, diameter := 4, neighborBase := some "Cell", neighborRadius := 1 } ]
+          clocks := [{ name := "fast", rate := .rate1x }]
+          fields := [{ name := "heat", indexSet := "Cell", ty := .i32 }]
+          steps := ["energy_norm", "bad_norm"] } := by decide
+  have hSabEnv : buildDeclEnv av31SabotagedWorld =
+      some
+        { indices := [{ name := "Cell", card := 4, diameter := 4 }]
+          clocks := [{ name := "fast", rate := .rate1x }]
+          fields := [{ name := "heat", indexSet := "Cell", ty := .i32 }] } := by decide
+  have hRevEnv : buildDeclEnv av31RevPhysWorld =
+      some
+        { indices := [{ name := "Node", card := 1, diameter := 1 }]
+          clocks := [{ name := "fast", rate := .rate1x }]
+          fields :=
+            [ { name := "pos", indexSet := "Node", ty := .i32 }
+            , { name := "vel", indexSet := "Node", ty := .i32 }
+            , { name := "accel", indexSet := "Node", ty := .i32 } ] } := by decide
+  have hConsChk : checkDeclProg av31ConsWorld = true := by
+    unfold checkDeclProg checkDeclProgReport; rw [hConsEnv]; decide
+  have hSabChk : checkDeclProg av31SabotagedWorld = true := by
+    unfold checkDeclProg checkDeclProgReport; rw [hSabEnv]; decide
+  have hRevChk : checkDeclProg av31RevPhysWorld = true := by
+    unfold checkDeclProg checkDeclProgReport; rw [hRevEnv]; decide
+  have hConsLay : layoutOfDecl av31ConsWorld =
+      some ({ stateBytes := 64, inputBytes := 64, tableBytes := 64, outputBytes := 64,
+              evalBytes := 64, scratchBytes := 64, maxAstNodes := 16384 },
+            buildSlotMap
+              { indices :=
+                  [ { name := "Cell", card := 4, diameter := 4 }
+                  , { name := "Edge", card := 108, diameter := 4, neighborBase := some "Cell", neighborRadius := 1 } ]
+                clocks := [{ name := "fast", rate := .rate1x }]
+                fields := [{ name := "heat", indexSet := "Cell", ty := .i32 }]
+                steps := ["energy_norm", "bad_norm"] } av31ConsWorld) := by
+    unfold layoutOfDecl; rw [hConsEnv]; decide
+  have hRevLay : layoutOfDecl av31RevPhysWorld =
+      some ({ stateBytes := 64, inputBytes := 64, tableBytes := 64, outputBytes := 64,
+              evalBytes := 64, scratchBytes := 64, maxAstNodes := 16384 },
+            buildSlotMap
+              { indices := [{ name := "Node", card := 1, diameter := 1 }]
+                clocks := [{ name := "fast", rate := .rate1x }]
+                fields :=
+                  [ { name := "pos", indexSet := "Node", ty := .i32 }
+                  , { name := "vel", indexSet := "Node", ty := .i32 }
+                  , { name := "accel", indexSet := "Node", ty := .i32 } ] } av31RevPhysWorld) := by
+    unfold layoutOfDecl; rw [hRevEnv]; decide
+  refine ⟨by decide, by decide, by decide, by decide,
+    by unfold checkInductiveLawCert checkFluxConservationCert; rw [hConsChk, hConsLay]; decide,
+    by unfold checkInductiveLawCert checkFluxConservationCert; rw [hConsChk, hConsLay]; decide,
+    by unfold checkInductiveLawCert checkFluxConservationCert; rw [hConsChk, hConsLay]; decide,
+    by unfold checkInductiveLawCert checkFluxConservationCert; rw [hSabChk]; unfold layoutOfDecl; rw [hSabEnv]; decide,
+    by unfold autoProveFluxLaws; rw [hConsChk, hConsLay]; dsimp only; unfold checkInductiveLawCert checkFluxConservationCert; rw [hConsChk, hConsLay]; decide,
+    by unfold elideProvedLaw checkInductiveLawCert checkFluxConservationCert; rw [hConsChk, hConsLay]; decide,
+    by decide, by decide, by decide, by decide,
+    by unfold lowerReversibleAdjointAuto extractRevAdFromDecl; rw [hRevChk, hRevLay]; decide,
+    by decide, by decide⟩
 
 end WrelaSpec

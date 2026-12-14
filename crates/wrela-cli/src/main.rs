@@ -15,8 +15,13 @@ use wrela_cli::{
     discover_wrela_exec, run_bench_with_layout, run_gpu_bench, run_scaling_bench_with_layout,
     run_test_replay_with_layout, run_test_spray_with_layout, BuildOptions, TestSprayOptions,
 };
+use wrela_gpu::WrelaGpuHost;
+use wrela_host::{MemoryLayout as HostMemoryLayout, WrelaHost};
 use wrela_tune::gpu_miner::{
     run_gpu_miner, run_recursive_wrelac_bootstrap, save_checkpoint_atomic, MinerConfig,
+};
+use wrela_tune::invariant_solver::{
+    lower_adjoint_via_oracle, prove_world_laws_via_oracle, verify_law_cert_via_oracle,
 };
 use wrela_tune::{tune_source, CpuTarget, OracleClient, TraceFileJson, TuneConfig};
 
@@ -30,7 +35,9 @@ fn usage() {
          \x20 tune  <file.Wrela> [--trace-file TF] [--out W] [--target apple-m4|rpi5|generic-x86_64] [--fn F] [--hot-kernel K1,K2] [--top-k N] [--repeats N] [--strict-prod] [--emit-lean-schedule F.lean] [--internal-core-ir] [--oracle BIN]\n\
          \x20 test  <file.Wrela> [--seeds N] [--seed-start S] [--ticks T] [--threads W] [--fn F] [--strict-prod] [--trace T | --target T --kernel K] [--replay SEED [--dump-tick T] [--rewind-to R]] [--internal-core-ir] [--oracle BIN]\n\
          \x20 bench <file.Wrela> [--fn F] [--iters N] [--warmup W] [--clone-iters C] [--scaling] [--gpu] [--strict-prod] [--trace T | --target T --kernel K] [--internal-core-ir] [--oracle BIN]\n\
-         \x20 mine  [--target wasm|wgsl|both] [--budget-secs N] [--out catalog.json] [--resume catalog.json] [--rounds N] [--batch N] [--bootstrap-wrelac] [--bootstrap-progs N] [--require-gpu] [--oracle BIN]"
+         \x20 mine  [--target wasm|wgsl|both] [--budget-secs N] [--out catalog.json] [--resume catalog.json] [--rounds N] [--batch N] [--bootstrap-wrelac] [--bootstrap-progs N] [--require-gpu] [--oracle BIN]\n\
+         \x20 prove <file.Wrela> [--cert-law L --cert-file P] [--oracle BIN]\n\
+         \x20 grad  <file.Wrela> --ticks T [--loss <probe>] [--gpu] [--oracle BIN]"
     );
 }
 
@@ -1024,6 +1031,358 @@ fn cmd_mine(args: &[String]) -> ExitCode {
     }
 }
 
+fn cmd_prove(args: &[String]) -> ExitCode {
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        usage();
+        return ExitCode::SUCCESS;
+    }
+    let mut source: Option<PathBuf> = None;
+    let mut oracle_bin: Option<PathBuf> = None;
+    let mut cert_law: Option<String> = None;
+    let mut cert_file: Option<PathBuf> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--source" => match next_val(args, &mut i, "--source") {
+                Ok(v) => source = Some(PathBuf::from(v)),
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--oracle" => match next_val(args, &mut i, "--oracle") {
+                Ok(v) => oracle_bin = Some(PathBuf::from(v)),
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--cert-law" => match next_val(args, &mut i, "--cert-law") {
+                Ok(v) => cert_law = Some(v.to_string()),
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--cert-file" => match next_val(args, &mut i, "--cert-file") {
+                Ok(v) => cert_file = Some(PathBuf::from(v)),
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            other if !other.starts_with('-') && source.is_none() => {
+                source = Some(PathBuf::from(other));
+            }
+            other => {
+                eprintln!("error: unknown argument for `wrela prove`: {other:?}");
+                return ExitCode::from(2);
+            }
+        }
+        i += 1;
+    }
+
+    let Some(src) = source else {
+        eprintln!("error: source `.Wrela` path is required");
+        return ExitCode::from(2);
+    };
+    let oracle = match OracleClient::discover(oracle_bin.as_deref()) {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(1);
+        }
+    };
+
+    if let (Some(law), Some(cf)) = (cert_law, cert_file) {
+        let cert_json = match std::fs::read_to_string(&cf) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("error: read cert file {}: {e}", cf.display());
+                return ExitCode::from(1);
+            }
+        };
+        match verify_law_cert_via_oracle(oracle.bin_path(), &src, &law, &cert_json) {
+            Ok(rep) => {
+                println!(
+                    "world={} law={} family={} accepted={} items={}->{}",
+                    rep.world, rep.law, rep.family, rep.accepted, rep.orig_items, rep.elided_items
+                );
+                return if rep.ok && rep.accepted {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::from(2)
+                };
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                return ExitCode::from(1);
+            }
+        }
+    }
+
+    match prove_world_laws_via_oracle(oracle.bin_path(), &src) {
+        Ok(rep) => {
+            if !rep.ok {
+                eprintln!("error: wrela-oracle prove-laws failed");
+                return ExitCode::from(1);
+            }
+            println!(
+                "world={} proved={}/{}",
+                rep.world, rep.proved_laws, rep.total_laws
+            );
+            for l in &rep.laws {
+                if let (Some(fam), Some(fld), Some(es)) = (&l.family, &l.field_name, l.expected_sum)
+                {
+                    println!("  law {:<24} {} ({fam}: {fld} == {es})", l.law, l.status);
+                } else {
+                    println!("  law {:<24} {}", l.law, l.status);
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn cmd_grad(args: &[String]) -> ExitCode {
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        usage();
+        return ExitCode::SUCCESS;
+    }
+    let mut source: Option<PathBuf> = None;
+    let mut oracle_bin: Option<PathBuf> = None;
+    let mut ticks: u32 = 10;
+    let mut loss_probe: Option<String> = None;
+    let mut run_gpu = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--source" => match next_val(args, &mut i, "--source") {
+                Ok(v) => source = Some(PathBuf::from(v)),
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--oracle" => match next_val(args, &mut i, "--oracle") {
+                Ok(v) => oracle_bin = Some(PathBuf::from(v)),
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--ticks" => match next_val(args, &mut i, "--ticks").and_then(|v| {
+                v.parse::<u32>()
+                    .map_err(|_| format!("invalid --ticks value {v:?}"))
+            }) {
+                Ok(v) => ticks = v,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--loss" => match next_val(args, &mut i, "--loss") {
+                Ok(v) => loss_probe = Some(v.to_string()),
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--gpu" => run_gpu = true,
+            other if !other.starts_with('-') && source.is_none() => {
+                source = Some(PathBuf::from(other));
+            }
+            other => {
+                eprintln!("error: unknown argument for `wrela grad`: {other:?}");
+                return ExitCode::from(2);
+            }
+        }
+        i += 1;
+    }
+
+    let Some(src) = source else {
+        eprintln!("error: source `.Wrela` path is required");
+        return ExitCode::from(2);
+    };
+    let oracle = match OracleClient::discover(oracle_bin.as_deref()) {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(1);
+        }
+    };
+
+    let tmp_dir = std::env::temp_dir().join(format!("wrela_grad_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&tmp_dir);
+    let wasm_path = tmp_dir.join("adjoint.wasm");
+    let wgsl_path = tmp_dir.join("adjoint.wgsl");
+
+    let rep = match lower_adjoint_via_oracle(
+        oracle.bin_path(),
+        &src,
+        Some(&wasm_path),
+        Some(&wgsl_path),
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    if !rep.ok || !rep.accepted {
+        eprintln!("error: world is not in the certified reversible AD fragment");
+        return ExitCode::from(2);
+    }
+
+    let wasm_bytes = match std::fs::read(&wasm_path) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("error: read adjoint wasm: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let layout = HostMemoryLayout {
+        state_bytes: rep.state_bytes,
+        input_bytes: rep.input_bytes,
+        table_bytes: rep.table_bytes,
+        output_bytes: rep.output_bytes,
+        eval_bytes: rep.eval_bytes,
+        scratch_bytes: rep.scratch_bytes,
+        max_ast_nodes: 16_384,
+    };
+
+    let engine = match WrelaHost::with_layout(layout) {
+        Ok(e) => e,
+        Err(e) => {
+            eprintln!("error: init WrelaHost: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let module = match engine.compile(&wasm_bytes) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("error: compile adjoint wasm: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let mut inst = match module.instantiate_with_layout(layout) {
+        Ok(i) => i,
+        Err(e) => {
+            eprintln!("error: instantiate adjoint wasm: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    if let Err(e) = inst.call_zero_args("init_adjoint", 1_000_000) {
+        eprintln!("error: init_adjoint: {e}");
+        return ExitCode::from(1);
+    }
+    let hash_before = inst.state_hash();
+    let init_state_bytes = inst.state().to_vec();
+
+    // Pack input: [0..4)=T, [4..8)=custom_y=0, [8..)=init_params
+    let mut input_buf = vec![0u8; layout.input_bytes];
+    input_buf[0..4].copy_from_slice(&ticks.to_le_bytes());
+    input_buf[4..8].copy_from_slice(&0u32.to_le_bytes());
+    for (j, &pv) in rep.init_params.iter().enumerate() {
+        let off = 8 + 4 * j;
+        input_buf[off..off + 4].copy_from_slice(&(pv as i32).to_le_bytes());
+    }
+    inst.input_mut()[..layout.input_bytes].copy_from_slice(&input_buf);
+    let fuel_budget = 2_000_000u64.saturating_add((ticks as u64) * (rep.ops_count as u64 + 16) * 200);
+    if let Err(e) = inst.call_zero_args("step_adjoint", fuel_budget) {
+        eprintln!("error: step_adjoint: {e}");
+        return ExitCode::from(1);
+    }
+    let hash_after = inst.state_hash();
+    let out_bytes = inst.output().to_vec();
+    let loss = i32::from_le_bytes(out_bytes[0..4].try_into().unwrap());
+    let theta_bar: Vec<i32> = (0..rep.n_param)
+        .map(|j| {
+            let off = 4 + 4 * j;
+            i32::from_le_bytes(out_bytes[off..off + 4].try_into().unwrap())
+        })
+        .collect();
+    let x_bar0: Vec<i32> = (0..rep.n_state)
+        .map(|j| {
+            let off = 4 + 4 * rep.n_param + 4 * j;
+            i32::from_le_bytes(out_bytes[off..off + 4].try_into().unwrap())
+        })
+        .collect();
+
+    if hash_before != hash_after {
+        eprintln!(
+            "error: reversible rewind stateHash mismatch: before={hash_before:#018x} after={hash_after:#018x}"
+        );
+        return ExitCode::from(1);
+    }
+
+    let mut gpu_parity = "skipped".to_string();
+    if run_gpu {
+        let wgsl_src = match std::fs::read_to_string(&wgsl_path) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("error: read adjoint wgsl: {e}");
+                return ExitCode::from(1);
+            }
+        };
+        let mut gpu = match WrelaGpuHost::new(&wgsl_src, layout, &[]) {
+            Ok(g) => g,
+            Err(e) => {
+                eprintln!("error: init WrelaGpuHost: {e}");
+                return ExitCode::from(1);
+            }
+        };
+        gpu.write_state(&init_state_bytes);
+        if let Err(e) = gpu.step_ticks(&input_buf, 1) {
+            eprintln!("error: gpu step_ticks: {e}");
+            return ExitCode::from(1);
+        }
+        let gpu_hash = match gpu.compute_state_hash_gpu() {
+            Ok(h) => h,
+            Err(e) => {
+                eprintln!("error: gpu compute_state_hash_gpu: {e}");
+                return ExitCode::from(1);
+            }
+        };
+        let gpu_out = match gpu.read_output_bytes() {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("error: gpu read_output_bytes: {e}");
+                return ExitCode::from(1);
+            }
+        };
+        if gpu_hash != hash_before || gpu_out != out_bytes {
+            eprintln!(
+                "error: Metal GPU vs Wasmtime adjoint mismatch (gpu_hash={gpu_hash:#018x} vs wasm={hash_before:#018x})"
+            );
+            return ExitCode::from(1);
+        }
+        gpu_parity = format!("bit-exact ({})", gpu.device_info().name);
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    println!(
+        "world={} ticks={} loss_probe={} loss={} scratchBytes={} (O(1)) stateHashBefore={:#018x} stateHashAfter={:#018x} rewindExact=true gpu={}",
+        rep.world,
+        ticks,
+        loss_probe.as_deref().unwrap_or("default"),
+        loss,
+        rep.scratch_bytes,
+        hash_before,
+        hash_after,
+        gpu_parity,
+    );
+    println!("  theta_bar={theta_bar:?}");
+    println!("  x_bar0={x_bar0:?}");
+    ExitCode::SUCCESS
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(sub) = args.first() else {
@@ -1041,6 +1400,8 @@ fn main() -> ExitCode {
         "test" => cmd_test(&args[1..]),
         "bench" => cmd_bench(&args[1..]),
         "mine" => cmd_mine(&args[1..]),
+        "prove" => cmd_prove(&args[1..]),
+        "grad" => cmd_grad(&args[1..]),
         other => {
             eprintln!("error: unknown subcommand {other:?}");
             usage();

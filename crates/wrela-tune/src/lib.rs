@@ -24,6 +24,7 @@ pub mod frontier_geom;
 pub mod frontier_octonion;
 pub mod frontier_synth;
 pub mod gpu_miner;
+pub mod invariant_solver;
 pub mod landauer;
 pub mod leech_pga;
 pub mod lightcone;

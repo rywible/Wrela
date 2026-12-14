@@ -424,3 +424,16 @@ import WrelaSpec
 #print axioms WrelaSpec.declSimd_iter_reduction
 #print axioms WrelaSpec.emitSimdAuditPair_disjoint_and_audited
 #print axioms WrelaSpec.av_phase30_abi_par_polytile_simd
+
+-- Phase 31: Compile-Time Inductive `law` Proof Checker (`DeclVerify`) & Certified O(1)-Memory Reversible AD (`DeclAD`)
+#print axioms WrelaSpec.farkasInductiveCert_sound
+#print axioms WrelaSpec.sosLyapunovCert_sound
+#print axioms WrelaSpec.fluxConservation_wrapSum32_invariant
+#print axioms WrelaSpec.inductiveLawCert_sound
+#print axioms WrelaSpec.staticallyProvedLaw_elision_sound
+#print axioms WrelaSpec.reversibleAD_reconstructs_initial_state
+#print axioms WrelaSpec.reversibleAD_exact_jacobian
+#print axioms WrelaSpec.reversibleAD_matches_finite_diff
+#print axioms WrelaSpec.landauerTape_reconstructs_initial_state
+#print axioms WrelaSpec.reversibleAD_memory_constant
+#print axioms WrelaSpec.av_phase31_verify_and_ad
