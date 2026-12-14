@@ -401,3 +401,19 @@ import WrelaSpec
 
 -- Phase 29: GPU-Accelerated Lemma & Superopt Miner (`wrela mine`) & Recursive `wrelac` Bootstrap
 #print axioms WrelaSpec.av_phase29_gpu_miner
+
+-- Phase 30: Rich-Type SoA ABI, Parallel `@workgroup_size(256)` AuditWGSL, Polyhedral Time-Skewed Tiling, & `v128` SIMD
+#print axioms WrelaSpec.declAbi_slots_disjoint_and_inbounds
+#print axioms WrelaSpec.declAbi_roundtrip_exact
+#print axioms WrelaSpec.declAbi_vec3_roundtrip
+#print axioms WrelaSpec.declAbi_hv4k_roundtrip
+#print axioms WrelaSpec.hv4k_xor_bind_self_inverse
+#print axioms WrelaSpec.declWgslPar_zero_float
+#print axioms WrelaSpec.declWgslPar_matches_sequential
+#print axioms WrelaSpec.declWgslPar_flux_conserves_sum
+#print axioms WrelaSpec.polyTileCert_sram_budget
+#print axioms WrelaSpec.polyTile_matches_sequential
+#print axioms WrelaSpec.polyTile_wgsl_zero_float
+#print axioms WrelaSpec.declSimd_vectorize_exact
+#print axioms WrelaSpec.declSimd_iter_reduction
+#print axioms WrelaSpec.av_phase30_abi_par_polytile_simd

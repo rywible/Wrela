@@ -29,6 +29,7 @@ pub mod leech_pga;
 pub mod lightcone;
 pub mod net_cert;
 pub mod oracle;
+pub mod poly_tile;
 pub mod rvsdg;
 pub mod sheaf_mera;
 pub mod speculative;

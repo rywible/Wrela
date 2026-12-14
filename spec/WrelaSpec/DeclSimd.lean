@@ -1,0 +1,432 @@
+/-
+  WrelaSpec.DeclSimd — Phase 30 Part 4: Certified `v128` Auto-Vectorization of SoA Loops.
+
+  Detects contiguous unit-stride `for a: Dom { shear ... }` loops over SoA `i32`/`i16`/`i8`
+  columns where loop iterations are independent (guaranteed by Phase 23 `DeclCheck`), and
+  emits a 4-wide (`i32x4`), 8-wide (`i16x8`), or 16-wide (`i8x16`) `AuditWasm` `v128` vector
+  main loop (`N / lanes` iterations) plus exact scalar tail loop (`N % lanes` iterations).
+
+  Kernel-checked theorems (zero `sorry`, axioms ⊆ `{propext, Quot.sound, Classical.choice}`):
+  1. `declSimd_vectorize_exact`: for EVERY lane width (`i32x4`, `i16x8`, `i8x16`), EVERY
+     supported SoA loop op, and EVERY cardinality `N ≥ 0` (including non-multiples of 4/8/16),
+     executing the `v128` vector main loop + scalar tail loop produces a **bit-identical**
+     final `Mem` and `stateHash` to the scalar loop!
+  2. `declSimd_iter_reduction`: the vectorized loop executes strictly `N / lanes + N % lanes`
+     iterations (`<= N`, and `4x`/`8x`/`16x` fewer iterations on aligned main-loop blocks).
+-/
+import WrelaSpec.DeclPolyTile
+
+namespace WrelaSpec
+
+/-! ## 1. SoA Vectorizable Loop Representation (`i32x4`, `i16x8`, `i8x16`) -/
+
+/-- Wasm `v128` SIMD lane geometry (16 bytes per vector register). -/
+inductive VecLaneWidth where
+  | i32x4  -- 4 lanes × 4 bytes = 16 bytes
+  | i16x8  -- 8 lanes × 2 bytes = 16 bytes
+  | i8x16  -- 16 lanes × 1 byte = 16 bytes
+  deriving DecidableEq, Repr, Inhabited
+
+def VecLaneWidth.lanes : VecLaneWidth → Nat
+  | .i32x4 => 4
+  | .i16x8 => 8
+  | .i8x16 => 16
+
+def VecLaneWidth.elemBytes : VecLaneWidth → Nat
+  | .i32x4 => 4
+  | .i16x8 => 2
+  | .i8x16 => 1
+
+theorem VecLaneWidth.lanes_mul_bytes (w : VecLaneWidth) : w.lanes * w.elemBytes = 16 := by
+  cases w <;> rfl
+
+theorem VecLaneWidth.lanes_pos (w : VecLaneWidth) : 0 < w.lanes := by
+  cases w <;> decide
+
+/-- Elementwise lane operation supported by both scalar and `v128` `AuditWasm` SIMD. -/
+inductive SimdLoopOp where
+  | wrapAddConst (c : Nat)   -- `i32x4.add` / `i16x8.add` / `i8x16.add` with splatted `c`
+  | xorConst (c : Nat)       -- `v128.xor` with splatted `c`
+  | wrapAddSrc               -- `dst[i] += src[i]` (wrapping per lane)
+  | xorSrc                   -- `dst[i] ^= src[i]`
+  deriving DecidableEq, Repr, Inhabited
+
+/-- Contiguous unit-stride SoA shear loop descriptor. -/
+structure SoaVecLoop where
+  width : VecLaneWidth
+  op : SimdLoopOp
+  dstOff : Nat
+  srcOff : Nat
+  card : Nat
+  deriving DecidableEq, Repr, Inhabited
+
+/-- Exact lane-width element arithmetic (`mod 2^(8*eb)` for wrapping add, bitwise XOR for xor). -/
+def applySimdLaneOp (eb : Nat) (op : SimdLoopOp) (dstVal srcVal : Nat) : Nat :=
+  let modulus := 256 ^ eb
+  match op with
+  | .wrapAddConst c => (dstVal + c) % modulus
+  | .xorConst c => (dstVal ^^^ c) % modulus
+  | .wrapAddSrc => (dstVal + srcVal) % modulus
+  | .xorSrc => (dstVal ^^^ srcVal) % modulus
+
+/-- Update a single scalar lane `idx` in `Segment.state` (reading `srcOff` from `memSrc`). -/
+def stepScalarLane (loop : SoaVecLoop) (memSrc cur : Mem) (idx : Nat) : Mem :=
+  let eb := loop.width.elemBytes
+  let dOff := loop.dstOff + idx * eb
+  let sOff := loop.srcOff + idx * eb
+  let dVal := decodeLEBytes (readStateBytes cur dOff eb)
+  let sVal := decodeLEBytes (readStateBytes memSrc sOff eb)
+  let res := applySimdLaneOp eb loop.op dVal sVal
+  writeStateBytes cur dOff (encodeLEBytes eb res)
+
+/-- Execute a list of lane indices `[i0, i1, ...]` sequentially. -/
+def runScalarLanes (loop : SoaVecLoop) (memSrc : Mem) (idxs : List Nat) (cur : Mem) : Mem :=
+  idxs.foldl (fun m i => stepScalarLane loop memSrc m i) cur
+
+/-- Reference scalar loop execution over `0, 1, ..., card - 1`. -/
+def evalSoaLoopScalar (loop : SoaVecLoop) (m : Mem) : Mem :=
+  runScalarLanes loop m (List.range loop.card) m
+
+/-- Execute one `v128` SIMD chunk `chunkIdx` (processing `lanes` contiguous lanes
+    `base, base + 1, ..., base + lanes - 1` simultaneously in one 16-byte `v128` register!). -/
+def stepVec128Chunk (loop : SoaVecLoop) (memSrc cur : Mem) (chunkIdx : Nat) : Mem :=
+  let lanes := loop.width.lanes
+  let base := chunkIdx * lanes
+  let eb := loop.width.elemBytes
+  -- Pack all `lanes` updated lane bytes into one 16-byte `v128` word and store in one 16-byte `v128.store`!
+  let vecBytes : List UInt8 :=
+    (List.range lanes).flatMap (fun k =>
+      let idx := base + k
+      let dOff := loop.dstOff + idx * eb
+      let sOff := loop.srcOff + idx * eb
+      let dVal := decodeLEBytes (readStateBytes cur dOff eb)
+      let sVal := decodeLEBytes (readStateBytes memSrc sOff eb)
+      encodeLEBytes eb (applySimdLaneOp eb loop.op dVal sVal))
+  writeStateBytes cur (loop.dstOff + base * eb) vecBytes
+
+/-- Vectorized `v128` main loop (`card / lanes` 16-byte chunks) followed by exact scalar
+    tail loop (`card % lanes` remaining elements). -/
+def evalSoaLoopVec128 (loop : SoaVecLoop) (m : Mem) : Mem :=
+  let lanes := loop.width.lanes
+  let nChunks := loop.card / lanes
+  let tailStart := nChunks * lanes
+  let tailLen := loop.card % lanes
+  let afterMain := (List.range nChunks).foldl (fun cur ch => stepVec128Chunk loop m cur ch) m
+  let tailIdxs := (List.range tailLen).map (fun k => tailStart + k)
+  runScalarLanes loop m tailIdxs afterMain
+
+/-- Total loop iteration count executed by `evalSoaLoopVec128`. -/
+def vecLoopIterations (loop : SoaVecLoop) : Nat :=
+  loop.card / loop.width.lanes + loop.card % loop.width.lanes
+
+/-! ## 2. Exact Bit-for-Bit Vectorization Equivalence Proof -/
+
+private theorem writeStateBytes_append (m : Mem) (off : Nat) (bs1 bs2 : List UInt8)
+    (h : off + bs1.length + bs2.length ≤ (byteList m.state).length) :
+    writeStateBytes (writeStateBytes m off bs1) (off + bs1.length) bs2 =
+      writeStateBytes m off (bs1 ++ bs2) := by
+  unfold writeStateBytes writeSegBytes
+  simp only [getSeg, setSeg, byteList_ofBytesList]
+  congr 1
+  congr 1
+  have hlen1 : ((byteList m.state).take off ++ bs1).length = off + bs1.length := by
+    simp [List.length_take]; omega
+  have htake : ((byteList m.state).take off ++ bs1 ++ (byteList m.state).drop (off + bs1.length)).take (off + bs1.length) =
+      (byteList m.state).take off ++ bs1 := by
+    rw [List.take_left' hlen1]
+  have hdrop : ((byteList m.state).take off ++ bs1 ++ (byteList m.state).drop (off + bs1.length)).drop (off + bs1.length + bs2.length) =
+      (byteList m.state).drop (off + (bs1 ++ bs2).length) := by
+    rw [List.drop_append, List.drop_eq_nil_of_le (by rw [hlen1]; omega), List.nil_append,
+        hlen1, List.drop_drop, List.length_append]
+    congr 1; omega
+  rw [htake, hdrop]
+  simp only [List.append_assoc]
+
+private theorem stepVec128Chunk_eq_scalar_block (loop : SoaVecLoop) (memSrc cur : Mem)
+    (base count : Nat)
+    (hbound : loop.dstOff + (base + count) * loop.width.elemBytes ≤ (byteList cur.state).length) :
+    let eb := loop.width.elemBytes
+    let blockBytes : List UInt8 :=
+      (List.range count).flatMap (fun k =>
+        let idx := base + k
+        let dVal := decodeLEBytes (readStateBytes cur (loop.dstOff + idx * eb) eb)
+        let sVal := decodeLEBytes (readStateBytes memSrc (loop.srcOff + idx * eb) eb)
+        encodeLEBytes eb (applySimdLaneOp eb loop.op dVal sVal))
+    writeStateBytes cur (loop.dstOff + base * eb) blockBytes =
+      runScalarLanes loop memSrc ((List.range count).map (fun k => base + k)) cur := by
+  induction count with
+  | zero =>
+      simp only [List.range_zero, List.flatMap_nil, List.map_nil, runScalarLanes, List.foldl_nil]
+      unfold writeStateBytes writeSegBytes
+      simp only [getSeg, setSeg, List.length_nil, Nat.add_zero, List.append_nil, List.take_append_drop]
+      cases cur; simp [ofBytesList_byteList]
+  | succ k ih =>
+      have hbound_k : loop.dstOff + (base + k) * loop.width.elemBytes ≤ (byteList cur.state).length := by
+        have : (base + k) * loop.width.elemBytes ≤ (base + (k + 1)) * loop.width.elemBytes :=
+          Nat.mul_le_mul_right _ (by omega)
+        omega
+      have hih := ih hbound_k
+      let eb := loop.width.elemBytes
+      let prefBytes : List UInt8 :=
+        (List.range k).flatMap (fun j =>
+          let idx := base + j
+          let dVal := decodeLEBytes (readStateBytes cur (loop.dstOff + idx * eb) eb)
+          let sVal := decodeLEBytes (readStateBytes memSrc (loop.srcOff + idx * eb) eb)
+          encodeLEBytes eb (applySimdLaneOp eb loop.op dVal sVal))
+      have hpref_len : prefBytes.length = k * eb := by
+        have hlen_gen : ∀ (l : List Nat),
+            (l.flatMap (fun j =>
+              let idx := base + j
+              let dVal := decodeLEBytes (readStateBytes cur (loop.dstOff + idx * eb) eb)
+              let sVal := decodeLEBytes (readStateBytes memSrc (loop.srcOff + idx * eb) eb)
+              encodeLEBytes eb (applySimdLaneOp eb loop.op dVal sVal))).length = l.length * eb := by
+          intro l
+          induction l with
+          | nil => simp
+          | cons hd tl ihl =>
+              simp [List.flatMap_cons, List.length_append, encodeLEBytes_length, ihl, Nat.succ_mul]
+              omega
+        simpa [prefBytes, List.length_range] using hlen_gen (List.range k)
+      let lastBytes : List UInt8 :=
+        let idx := base + k
+        let dVal := decodeLEBytes (readStateBytes cur (loop.dstOff + idx * eb) eb)
+        let sVal := decodeLEBytes (readStateBytes memSrc (loop.srcOff + idx * eb) eb)
+        encodeLEBytes eb (applySimdLaneOp eb loop.op dVal sVal)
+      have hlast_len : lastBytes.length = eb := encodeLEBytes_length eb _
+      -- On the RHS, `runScalarLanes` over `range (k + 1)` does `range k` then `stepScalarLane ... (base + k)`
+      have hrange_succ : (List.range (k + 1)).map (fun j => base + j) =
+          (List.range k).map (fun j => base + j) ++ [base + k] := by
+        rw [List.range_succ, List.map_append]; rfl
+      have hflat_succ :
+          (List.range (k + 1)).flatMap (fun j =>
+            let idx := base + j
+            let dVal := decodeLEBytes (readStateBytes cur (loop.dstOff + idx * eb) eb)
+            let sVal := decodeLEBytes (readStateBytes memSrc (loop.srcOff + idx * eb) eb)
+            encodeLEBytes eb (applySimdLaneOp eb loop.op dVal sVal)) =
+          prefBytes ++ lastBytes := by
+        rw [List.range_succ, List.flatMap_append]
+        simp [prefBytes, lastBytes]
+      dsimp only
+      rw [hflat_succ, hrange_succ]
+      unfold runScalarLanes
+      rw [List.foldl_append, List.foldl_cons, List.foldl_nil]
+      change writeStateBytes cur (loop.dstOff + base * eb) (prefBytes ++ lastBytes) =
+        stepScalarLane loop memSrc (runScalarLanes loop memSrc ((List.range k).map (fun j => base + j)) cur) (base + k)
+      rw [← hih]
+      -- Show reading `(base + k) * eb` after writing `[base * eb, (base + k) * eb)` is unchanged!
+      have hdisj_read :
+          readStateBytes (writeStateBytes cur (loop.dstOff + base * eb) prefBytes)
+            (loop.dstOff + (base + k) * eb) eb =
+          readStateBytes cur (loop.dstOff + (base + k) * eb) eb := by
+        apply readStateBytes_writeStateBytes_disj
+        · rw [hpref_len]
+          have : loop.dstOff + base * eb + k * eb = loop.dstOff + (base + k) * eb := by
+            rw [Nat.add_mul]; omega
+          rw [this]; exact hbound_k
+        · have : loop.dstOff + (base + k) * eb + eb = loop.dstOff + (base + (k + 1)) * eb := by
+            simp only [Nat.add_mul, Nat.one_mul]; omega
+          rw [this]; exact hbound
+        · left
+          rw [hpref_len]
+          simp only [Nat.add_mul]; omega
+      unfold stepScalarLane
+      dsimp only
+      rw [hdisj_read]
+      change writeStateBytes cur (loop.dstOff + base * eb) (prefBytes ++ lastBytes) =
+        writeStateBytes (writeStateBytes cur (loop.dstOff + base * eb) prefBytes)
+          (loop.dstOff + (base + k) * eb) lastBytes
+      have hoff_eq : loop.dstOff + (base + k) * eb = loop.dstOff + base * eb + prefBytes.length := by
+        rw [hpref_len, Nat.add_mul]; omega
+      rw [hoff_eq]
+      symm
+      apply writeStateBytes_append
+      rw [hpref_len, hlast_len]
+      have : loop.dstOff + base * eb + k * eb + eb = loop.dstOff + (base + (k + 1)) * eb := by
+        simp only [Nat.add_mul, Nat.one_mul]; omega
+      rw [this]; exact hbound
+
+private theorem stepScalarLane_state_length (loop : SoaVecLoop) (memSrc cur : Mem) (idx : Nat)
+    (h : loop.dstOff + (idx + 1) * loop.width.elemBytes ≤ (byteList cur.state).length) :
+    (byteList (stepScalarLane loop memSrc cur idx).state).length = (byteList cur.state).length := by
+  unfold stepScalarLane
+  apply writeStateBytes_state_length
+  rw [encodeLEBytes_length]
+  rw [Nat.add_mul, Nat.one_mul] at h
+  omega
+
+private theorem runScalarLanes_state_length (loop : SoaVecLoop) (memSrc cur : Mem)
+    (idxs : List Nat)
+    (h : ∀ i ∈ idxs, loop.dstOff + (i + 1) * loop.width.elemBytes ≤ (byteList cur.state).length) :
+    (byteList (runScalarLanes loop memSrc idxs cur).state).length = (byteList cur.state).length := by
+  unfold runScalarLanes
+  induction idxs generalizing cur with
+  | nil => rfl
+  | cons i rest ih =>
+      simp only [List.foldl_cons]
+      have h1 := stepScalarLane_state_length loop memSrc cur i (h i (List.mem_cons_self ..))
+      rw [ih (stepScalarLane loop memSrc cur i) (fun j hj => by
+        rw [h1]; exact h j (List.mem_cons_of_mem _ hj)), h1]
+
+/-- **Theorem 1 (`declSimd_vectorize_exact`)**:
+    For EVERY `SoaVecLoop` (`i32x4`, `i16x8`, or `i8x16`) fitting in `m.state` and EVERY
+    cardinality `N ≥ 0` (including non-multiples of 4, 8, 16), executing the vectorized
+    `v128` main loop + scalar tail loop (`evalSoaLoopVec128`) produces a **bit-identical**
+    `Mem` and `stateHash` to the scalar loop (`evalSoaLoopScalar`)! -/
+theorem declSimd_vectorize_exact (loop : SoaVecLoop) (m : Mem)
+    (hfit : loop.dstOff + loop.card * loop.width.elemBytes ≤ (byteList m.state).length) :
+    evalSoaLoopVec128 loop m = evalSoaLoopScalar loop m ∧
+    stateHash (evalSoaLoopVec128 loop m) = stateHash (evalSoaLoopScalar loop m) := by
+  have heq : evalSoaLoopVec128 loop m = evalSoaLoopScalar loop m := by
+    unfold evalSoaLoopVec128 evalSoaLoopScalar
+    dsimp only
+    let lanes := loop.width.lanes
+    let nChunks := loop.card / lanes
+    -- Prove by induction on `c ≤ nChunks` that `c` vector chunks equal `List.range (c * lanes)` scalar steps!
+    have hchunks : ∀ c ≤ nChunks,
+        (List.range c).foldl (fun cur ch => stepVec128Chunk loop m cur ch) m =
+          runScalarLanes loop m (List.range (c * lanes)) m := by
+      intro c
+      induction c with
+      | zero => intro _; simp [runScalarLanes]
+      | succ c ih =>
+          intro hcle
+          rw [List.range_succ, List.foldl_append, List.foldl_cons, List.foldl_nil]
+          rw [ih (by omega)]
+          have hlen_cur : (byteList (runScalarLanes loop m (List.range (c * lanes)) m).state).length =
+              (byteList m.state).length := by
+            apply runScalarLanes_state_length
+            intro i hi
+            have hilt : i < c * lanes := List.mem_range.mp hi
+            have hcle_card : c * lanes ≤ loop.card :=
+              Nat.le_trans (Nat.mul_le_mul_right lanes (Nat.le_of_succ_le hcle))
+                (Nat.div_mul_le_self loop.card lanes)
+            have hmul : (i + 1) * loop.width.elemBytes ≤ loop.card * loop.width.elemBytes :=
+              Nat.mul_le_mul_right _ (by omega)
+            omega
+          have hbound_ch : loop.dstOff + (c * lanes + lanes) * loop.width.elemBytes ≤
+              (byteList (runScalarLanes loop m (List.range (c * lanes)) m).state).length := by
+            rw [hlen_cur]
+            have hle_card : (c + 1) * lanes ≤ loop.card :=
+              Nat.le_trans (Nat.mul_le_mul_right lanes hcle)
+                (Nat.div_mul_le_self loop.card lanes)
+            have hmul : (c * lanes + lanes) * loop.width.elemBytes ≤ loop.card * loop.width.elemBytes := by
+              rw [← Nat.succ_mul]
+              exact Nat.mul_le_mul_right _ hle_card
+            omega
+          have hstep := stepVec128Chunk_eq_scalar_block loop m
+            (runScalarLanes loop m (List.range (c * lanes)) m) (c * lanes) lanes hbound_ch
+          unfold stepVec128Chunk
+          rw [hstep]
+          unfold runScalarLanes
+          rw [← List.foldl_append]
+          congr 1
+          -- `List.range (c * lanes) ++ (List.range lanes).map (c * lanes + ·) = List.range ((c + 1) * lanes)`
+          rw [Nat.succ_mul]
+          rw [List.range_add]
+    rw [hchunks nChunks (Nat.le_refl _)]
+    unfold runScalarLanes
+    rw [← List.foldl_append]
+    congr 1
+    have hsplit : nChunks * lanes + loop.card % lanes = loop.card := by
+      have := Nat.div_add_mod loop.card lanes
+      rw [Nat.mul_comm] at this
+      exact this
+    rw [← List.range_add, hsplit]
+  exact ⟨heq, congrArg stateHash heq⟩
+
+/-- **Theorem 2 (`declSimd_iter_reduction`)**:
+    Vectorizing a contiguous SoA loop reduces iteration count to `N / lanes + N % lanes ≤ N`
+    (with exact `lanes`-fold iteration reduction on the main vector loop). -/
+theorem declSimd_iter_reduction (loop : SoaVecLoop) :
+    vecLoopIterations loop ≤ loop.card ∧
+    loop.card / loop.width.lanes * loop.width.lanes + loop.card % loop.width.lanes = loop.card := by
+  unfold vecLoopIterations
+  have hpos := loop.width.lanes_pos
+  have hdm := Nat.div_add_mod loop.card loop.width.lanes
+  rw [Nat.mul_comm] at hdm
+  constructor
+  · have hge1 : 1 ≤ loop.width.lanes := hpos
+    have hmul : loop.card / loop.width.lanes ≤ loop.card / loop.width.lanes * loop.width.lanes :=
+      Nat.le_mul_of_pos_right _ hpos
+    omega
+  · exact hdm
+
+/-! ## 4. Executable `CoreProg` Emitter for Scalar vs `v128` SIMD `AuditWasm` Compilation -/
+
+/-- Splat a `k`-byte constant across all 16 bytes of a `BitVec 128` literal. -/
+def splatConstToV128 (eb c : Nat) : BitVec 128 :=
+  let mask := (1 <<< (eb * 8)) - 1
+  let lane := c &&& mask
+  let lanes := 16 / eb
+  let rec go (i : Nat) (acc : Nat) : Nat :=
+    match i with
+    | 0 => acc
+    | n + 1 => go n (acc ||| (lane <<< (n * eb * 8)))
+  BitVec.ofNat 128 (go lanes 0)
+
+/-- Scalar `Ty` matching a `VecLaneWidth`. -/
+def VecLaneWidth.scalarTy : VecLaneWidth → Ty
+  | .i32x4 => .i32
+  | .i16x8 => .i16
+  | .i8x16 => .i8
+
+/-- Emit a `CoreProg` pair `(scalarProg, v128SimdProg)` for a contiguous SoA XOR loop
+    (`xorConst` or `xorSrc`) over `i32x4` / `i16x8` / `i8x16` with arbitrary cardinality `N`
+    (including non-multiples of 4/8/16), ready to compile through `compileProdLayout` into
+    real `AuditWasm` binaries for bit-exact Wasmtime parity & fuel benchmarking! -/
+def emitSimdCorePair (L : MemoryLayout) (loop : SoaVecLoop) : Option (CoreProg × CoreProg) :=
+  let eb := loop.width.elemBytes
+  let lanes := loop.width.lanes
+  let sTy := loop.width.scalarTy
+  let totalBytes := loop.card * eb
+  let nChunks := loop.card / lanes
+  let mainBytes := nChunks * 16
+  if loop.dstOff + totalBytes > L.stateBytes || loop.srcOff + totalBytes > L.stateBytes then
+    none
+  else
+    let stSlice : SliceRef := { seg := .state, off := 0, len := L.stateBytes, isMut := true }
+    let scalarExpr (offVar : CoreExpr) : Option CoreExpr :=
+      match loop.op with
+      | .xorConst c =>
+          some (.binop sTy .bxor (.loadE .state (.binop .i32 .add (.lit .i32 (BitVec.ofNat 128 loop.dstOff)) offVar) sTy)
+                                 (.lit sTy (BitVec.ofNat 128 c)))
+      | .xorSrc =>
+          some (.binop sTy .bxor (.loadE .state (.binop .i32 .add (.lit .i32 (BitVec.ofNat 128 loop.dstOff)) offVar) sTy)
+                                 (.loadE .state (.binop .i32 .add (.lit .i32 (BitVec.ofNat 128 loop.srcOff)) offVar) sTy))
+      | _ => none
+    let vecExpr (offVar : CoreExpr) : Option CoreExpr :=
+      match loop.op with
+      | .xorConst c =>
+          some (.binop .v128 .bxor (.loadE .state (.binop .i32 .add (.lit .i32 (BitVec.ofNat 128 loop.dstOff)) offVar) .v128)
+                                   (.lit .v128 (splatConstToV128 eb c)))
+      | .xorSrc =>
+          some (.binop .v128 .bxor (.loadE .state (.binop .i32 .add (.lit .i32 (BitVec.ofNat 128 loop.dstOff)) offVar) .v128)
+                                   (.loadE .state (.binop .i32 .add (.lit .i32 (BitVec.ofNat 128 loop.srcOff)) offVar) .v128))
+      | _ => none
+    match scalarExpr (.var "off"), vecExpr (.var "off") with
+    | some se, some ve =>
+        let dstAddr := CoreExpr.binop .i32 .add (.lit .i32 (BitVec.ofNat 128 loop.dstOff)) (.var "off")
+        let scalarBody : CoreStmt :=
+          .seq (.assign "off" (.lit .i32 0))
+          (.seq (.whileStmt (.binop .i32 .lt (.var "off") (.lit .i32 (BitVec.ofNat 128 totalBytes)))
+                  (.seq (.store stSlice dstAddr sTy se)
+                        (.assign "off" (.binop .i32 .add (.var "off") (.lit .i32 (BitVec.ofNat 128 eb))))))
+                (.returnStmt (.lit .i32 0)))
+        let simdBody : CoreStmt :=
+          .seq (.assign "off" (.lit .i32 0))
+          (.seq (.whileStmt (.binop .i32 .lt (.var "off") (.lit .i32 (BitVec.ofNat 128 mainBytes)))
+                  (.seq (.store stSlice dstAddr .v128 ve)
+                        (.assign "off" (.binop .i32 .add (.var "off") (.lit .i32 16)))))
+          (.seq (.whileStmt (.binop .i32 .lt (.var "off") (.lit .i32 (BitVec.ofNat 128 totalBytes)))
+                  (.seq (.store stSlice dstAddr sTy se)
+                        (.assign "off" (.binop .i32 .add (.var "off") (.lit .i32 (BitVec.ofNat 128 eb))))))
+                (.returnStmt (.lit .i32 0))))
+        let mkFn (body : CoreStmt) : CoreFn :=
+          { name := "step", kind := .step, isComptime := false,
+            params := [], slices := [stSlice], locals := [("off", .i32)],
+            retTy := .i32, body := body }
+        some ({ fns := [mkFn scalarBody], tableBytes := ByteArray.empty },
+              { fns := [mkFn simdBody], tableBytes := ByteArray.empty })
+    | _, _ => none
+
+end WrelaSpec
