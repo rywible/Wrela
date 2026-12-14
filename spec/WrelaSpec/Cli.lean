@@ -40,6 +40,7 @@ import WrelaSpec.LandauerGodel
 import WrelaSpec.CompileWgsl
 import WrelaSpec.DeclRender
 import WrelaSpec.DeclCheck
+import WrelaSpec.DeclLower
 
 namespace WrelaSpec
 
@@ -1341,6 +1342,14 @@ def exportRvsdgCmd (args : List String) : IO UInt32 := do
               IO.println (exportRvsdgJson (lowerProg prog'))
               return 0
 
+/-- Format a 64-bit unsigned integer as 16 lowercase hex digits. -/
+def hexU64 (n : Nat) : String :=
+  let rec go (k : Nat) (v : Nat) (acc : List Char) : List Char :=
+    match k with
+    | 0 => acc
+    | k' + 1 => go k' (v / 16) (hexDigit (v % 16) :: acc)
+  String.ofList (go 16 n [])
+
 /-- One worker command line: returns the output lines. -/
 def workerStep (tokens : List String) : Option (List String) :=
   match tokens with
@@ -1398,6 +1407,82 @@ def workerStep (tokens : List String) : Option (List String) :=
           some ["{\"ok\":" ++
             boolStr (parseCheck (ofBytesList bs)) ++ "}"]
       | none => some ["{\"ok\":false,\"stage\":\"hex\"}"]
+  | "lower-decl" :: hs :: hst :: hin :: ticksS :: _ =>
+      match hexDecode hs, hexDecode hst, hexDecode hin, parseNat ticksS with
+      | some srcBs, some stBs, some inBs, some nTicks =>
+          let ticks := if nTicks == 0 then 1 else nTicks
+          match declLex (ofBytesList srcBs) with
+          | none => some ["{\"ok\":false,\"stage\":\"decl-lex\"}"]
+          | some toks =>
+              match declParse toks with
+              | none => some ["{\"ok\":false,\"stage\":\"decl-parse\"}"]
+              | some (prog, _) =>
+                  match lowerDecl prog with
+                  | none =>
+                      let rep := checkDeclProgReport prog
+                      some ["{\"ok\":false,\"stage\":\"lower-decl\",\"firstFailure\":\"" ++
+                        escapeJson rep.firstFailure ++ "\"}"]
+                  | some res =>
+                      let L := res.layout
+                      let base := withTableLayout L res.core (defaultMemLayout L)
+                      let stPadded := (stBs ++ List.replicate L.stateBytes 0).take L.stateBytes
+                      let inPadded := (inBs ++ List.replicate L.inputBytes 0).take L.inputBytes
+                      let m0 : Mem :=
+                        { base with
+                          state := ofBytesList stPadded
+                          input := ofBytesList inPadded }
+                      let rec runTicks (k : Nat) (mD mC mW : Mem) (vD vC vW : Val) :
+                          Option (Mem × Mem × Mem × Val × Val × Val) :=
+                        match k with
+                        | 0 => some (mD, mC, mW, vD, vC, vW)
+                        | k' + 1 =>
+                            match evalDeclStep prog mD,
+                                  evalStep res.core "step_world" mC 4096,
+                                  evalWgslStep res.wgsl "step_world" mW 4096 with
+                            | some (mD', vD'), some (mC', _, vC'), some (mW', vW') =>
+                                runTicks k' mD' mC' mW' vD' vC' vW'
+                            | _, _, _ => none
+                      let wasmBytes := compileDevLayoutBytes L false res.core
+                      let wgslText := emitWgslText res.wgsl "step_world"
+                      match runTicks ticks m0 m0 m0 .voidVal .voidVal .voidVal with
+                      | none => some ["{\"ok\":false,\"stage\":\"eval-ticks\"}"]
+                      | some (mD, mC, mW, vD, vC, vW) =>
+                          let hD := (stateHash mD).toNat
+                          let hC := (stateHash mC).toNat
+                          let hW := (stateHash mW).toNat
+                          let oD := hexEncode (byteList mD.output)
+                          let oC := hexEncode (byteList mC.output)
+                          let oW := hexEncode (byteList mW.output)
+                          let rD := match vD with | .scalar b => b.toNat | _ => 0
+                          let rC := match vC with | .scalar b => b.toNat | _ => 0
+                          let rW := match vW with | .scalar b => b.toNat | _ => 0
+                          let matchDC := (hD == hC) && (oD == oC) && (rD == rC)
+                          let matchCW := (hC == hW) && (oC == oW) && (rC == rW)
+                          some ["{\"ok\":true,\"world\":\"" ++ escapeJson prog.name ++
+                            "\",\"layout\":{\"stateBytes\":" ++ toString L.stateBytes ++
+                            ",\"inputBytes\":" ++ toString L.inputBytes ++
+                            ",\"tableBytes\":" ++ toString L.tableBytes ++
+                            ",\"outputBytes\":" ++ toString L.outputBytes ++
+                            ",\"evalBytes\":" ++ toString L.evalBytes ++
+                            ",\"scratchBytes\":" ++ toString L.scratchBytes ++
+                            "},\"tableHex\":\"" ++ hexEncode (byteList m0.table) ++
+                            "\",\"wasmHex\":\"" ++ hexEncode (byteList wasmBytes) ++
+                            "\",\"wgsl\":\"" ++ escapeJson wgslText ++
+                            "\",\"wgslZeroFloatAudit\":" ++ boolStr (wgslZeroFloatAudit res.wgsl) ++
+                            ",\"directLowerable\":" ++ boolStr (declProgDirectLowerable res.slotMap prog) ++
+                            ",\"ticks\":" ++ toString ticks ++
+                            ",\"declStateHash\":\"" ++ hexU64 hD ++
+                            "\",\"coreStateHash\":\"" ++ hexU64 hC ++
+                            "\",\"wgslStateHash\":\"" ++ hexU64 hW ++
+                            "\",\"declOutputHex\":\"" ++ oD ++
+                            "\",\"coreOutputHex\":\"" ++ oC ++
+                            "\",\"wgslOutputHex\":\"" ++ oW ++
+                            "\",\"declRet\":" ++ toString rD ++
+                            ",\"coreRet\":" ++ toString rC ++
+                            ",\"wgslRet\":" ++ toString rW ++
+                            ",\"declMatchesCore\":" ++ boolStr matchDC ++
+                            ",\"coreMatchesWgsl\":" ++ boolStr matchCW ++ "}"]
+      | _, _, _, _ => some ["{\"ok\":false,\"stage\":\"hex\"}"]
   | "verify" :: hs :: hw :: fn :: _ =>
       match hexDecode hs, hexDecode hw with
       | some src, some wasm =>
@@ -1559,14 +1644,6 @@ def compileWgslCmd (args : List String) : IO UInt32 := do
                         ",\"wgsl\":\"" ++ escapeJson wgslText ++ "\"}")
                       return 0
 
-/-- Format a 64-bit unsigned integer as 16 lowercase hex digits. -/
-def hexU64 (n : Nat) : String :=
-  let rec go (k : Nat) (v : Nat) (acc : List Char) : List Char :=
-    match k with
-    | 0 => acc
-    | k' + 1 => go k' (v / 16) (hexDigit (v % 16) :: acc)
-  String.ofList (go 16 n [])
-
 /-- Phase 22: declarative `.Wrela 2.0` front-end parser CLI (`parse-decl --source F`). -/
 def parseDeclCmd (args : List String) : IO UInt32 := do
   match flagVal args "--source" with
@@ -1659,6 +1736,160 @@ def checkDeclCmd (args : List String) : IO UInt32 := do
                     ",\"firstFailure\":\"" ++ escapeJson rep.firstFailure ++ "\"}")
                   if rep.ok then return 0 else IO.Process.exit 1
 
+/-- Render a list of strings as a JSON string array. -/
+def jsonStrArray (xs : List String) : String :=
+  "[" ++ String.intercalate "," (xs.map (fun s => "\"" ++ escapeJson s ++ "\"")) ++ "]"
+
+/-- Render `LowerTags` metadata as JSON for Phase 25 automatic `wrela-tune` dispatch. -/
+def lowerTagsJson (t : LowerTags) : String :=
+  "{\"worldName\":\"" ++ escapeJson t.worldName ++
+  "\",\"shapes\":" ++ jsonStrArray t.shapes ++
+  ",\"cortices\":" ++ jsonStrArray t.cortices ++
+  ",\"dynamics\":" ++ jsonStrArray t.dynamics ++
+  ",\"laws\":" ++ jsonStrArray t.laws ++
+  ",\"probes\":" ++ jsonStrArray t.probes ++
+  ",\"steps\":" ++ jsonStrArray t.steps ++
+  ",\"localityRadius\":" ++ toString t.localityRadius ++
+  ",\"landauerRewind\":" ++ boolStr t.landauerRewind ++
+  ",\"parallelCommutative\":" ++ boolStr t.parallelCommutative ++ "}"
+
+/-- Phase 24: certified declarative lowering CLI
+    (`lower-decl --source F [--emit-wasm P] [--emit-wgsl P] [--emit-tags P]
+      [--eval-state HEX] [--eval-input HEX] [--ticks N] [--eval-fn NAME]`). -/
+def lowerDeclCmd (args : List String) : IO UInt32 := do
+  match flagVal args "--source" with
+  | none => usage "lower-decl --source F [--emit-wasm P] [--emit-wgsl P] [--emit-tags P] [--eval-state HEX] [--eval-input HEX] [--ticks N] [--eval-fn NAME]"
+  | some sp => do
+      match ← readFileBytes sp with
+      | none => do
+          IO.println "{\"ok\":false,\"stage\":\"io\"}"
+          IO.Process.exit 1
+      | some bs => do
+          match declLex bs with
+          | none => do
+              IO.println "{\"ok\":false,\"stage\":\"decl-lex\"}"
+              IO.Process.exit 1
+          | some toks => do
+              match declParse toks with
+              | none => do
+                  IO.println ("{\"ok\":false,\"stage\":\"decl-parse\",\"tokenCount\":" ++ toString toks.length ++ "}")
+                  IO.Process.exit 1
+              | some (prog, _) => do
+                  match lowerDecl prog with
+                  | none => do
+                      let rep := checkDeclProgReport prog
+                      IO.println ("{\"ok\":false,\"stage\":\"lower-decl\",\"world\":\"" ++
+                        escapeJson prog.name ++ "\",\"firstFailure\":\"" ++
+                        escapeJson rep.firstFailure ++ "\"}")
+                      IO.Process.exit 1
+                  | some res => do
+                      let L := res.layout
+                      let wasmBytes := compileDevLayoutBytes L false res.core
+                      let wgslText := emitWgslText res.wgsl "step_world"
+                      let tagsStr := lowerTagsJson res.tags
+                      match flagVal args "--emit-wasm" with
+                      | some wp => IO.FS.writeBinFile wp wasmBytes
+                      | none => pure ()
+                      match flagVal args "--emit-wgsl" with
+                      | some gp => IO.FS.writeFile gp wgslText
+                      | none => pure ()
+                      match flagVal args "--emit-tags" with
+                      | some tp => IO.FS.writeFile tp tagsStr
+                      | none => pure ()
+                      let fnNames := res.core.fns.map CoreFn.name
+                      let wantEval := (flagVal args "--eval-state").isSome ||
+                        (flagVal args "--eval-input").isSome ||
+                        (flagVal args "--ticks").isSome ||
+                        (flagVal args "--eval-fn").isSome
+                      let mut evalExtra := ""
+                      if wantEval then
+                        let stBs := match (flagVal args "--eval-state").bind hexDecode with
+                          | some xs => xs
+                          | none => []
+                        let inBs := match (flagVal args "--eval-input").bind hexDecode with
+                          | some xs => xs
+                          | none => []
+                        let nTicks := ((flagVal args "--ticks").bind parseNat).getD 1
+                        let ticks := if nTicks == 0 then 1 else nTicks
+                        let base := withTableLayout L res.core (defaultMemLayout L)
+                        let stPadded := (stBs ++ List.replicate L.stateBytes 0).take L.stateBytes
+                        let inPadded := (inBs ++ List.replicate L.inputBytes 0).take L.inputBytes
+                        let m0 : Mem :=
+                          { base with
+                            state := ofBytesList stPadded
+                            input := ofBytesList inPadded }
+                        match flagVal args "--eval-fn" with
+                        | some fnName =>
+                            match evalStep res.core fnName m0 4096 with
+                            | none => do
+                                IO.println ("{\"ok\":false,\"stage\":\"eval-fn\",\"fn\":\"" ++ escapeJson fnName ++ "\"}")
+                                IO.Process.exit 1
+                            | some (m1, _, rv) =>
+                                let h0 := (stateHash m0).toNat
+                                let h1 := (stateHash m1).toNat
+                                let o0 := hexEncode (byteList m0.output)
+                                let o1 := hexEncode (byteList m1.output)
+                                let rNat := match rv with | .scalar b => b.toNat | _ => 0
+                                evalExtra := ",\"evalFn\":\"" ++ escapeJson fnName ++
+                                  "\",\"stateHashBefore\":\"" ++ hexU64 h0 ++
+                                  "\",\"stateHashAfter\":\"" ++ hexU64 h1 ++
+                                  "\",\"outputBefore\":\"" ++ o0 ++
+                                  "\",\"outputAfter\":\"" ++ o1 ++
+                                  "\",\"nonInterfering\":" ++ boolStr ((h0 == h1) && (o0 == o1)) ++
+                                  ",\"ret\":" ++ toString rNat
+                        | none =>
+                            let rec runTicks (k : Nat) (mD mC mW : Mem) (vD vC vW : Val) :
+                                Option (Mem × Mem × Mem × Val × Val × Val) :=
+                              match k with
+                              | 0 => some (mD, mC, mW, vD, vC, vW)
+                              | k' + 1 =>
+                                  match evalDeclStep prog mD,
+                                        evalStep res.core "step_world" mC 4096,
+                                        evalWgslStep res.wgsl "step_world" mW 4096 with
+                                  | some (mD', vD'), some (mC', _, vC'), some (mW', vW') =>
+                                      runTicks k' mD' mC' mW' vD' vC' vW'
+                                  | _, _, _ => none
+                            match runTicks ticks m0 m0 m0 .voidVal .voidVal .voidVal with
+                            | none => do
+                                IO.println "{\"ok\":false,\"stage\":\"eval-ticks\"}"
+                                IO.Process.exit 1
+                            | some (mD, mC, mW, vD, vC, vW) =>
+                                let hD := (stateHash mD).toNat
+                                let hC := (stateHash mC).toNat
+                                let hW := (stateHash mW).toNat
+                                let oD := hexEncode (byteList mD.output)
+                                let oC := hexEncode (byteList mC.output)
+                                let oW := hexEncode (byteList mW.output)
+                                let rD := match vD with | .scalar b => b.toNat | _ => 0
+                                let rC := match vC with | .scalar b => b.toNat | _ => 0
+                                let rW := match vW with | .scalar b => b.toNat | _ => 0
+                                evalExtra := ",\"ticks\":" ++ toString ticks ++
+                                  ",\"declStateHash\":\"" ++ hexU64 hD ++
+                                  "\",\"coreStateHash\":\"" ++ hexU64 hC ++
+                                  "\",\"wgslStateHash\":\"" ++ hexU64 hW ++
+                                  "\",\"declOutputHex\":\"" ++ oD ++
+                                  "\",\"coreOutputHex\":\"" ++ oC ++
+                                  "\",\"wgslOutputHex\":\"" ++ oW ++
+                                  "\",\"declRet\":" ++ toString rD ++
+                                  ",\"coreRet\":" ++ toString rC ++
+                                  ",\"wgslRet\":" ++ toString rW ++
+                                  ",\"declMatchesCore\":" ++ boolStr ((hD == hC) && (oD == oC) && (rD == rC)) ++
+                                  ",\"coreMatchesWgsl\":" ++ boolStr ((hC == hW) && (oC == oW) && (rC == rW))
+                      IO.println ("{\"ok\":true,\"world\":\"" ++ escapeJson prog.name ++
+                        "\",\"layout\":{\"stateBytes\":" ++ toString L.stateBytes ++
+                        ",\"inputBytes\":" ++ toString L.inputBytes ++
+                        ",\"tableBytes\":" ++ toString L.tableBytes ++
+                        ",\"outputBytes\":" ++ toString L.outputBytes ++
+                        ",\"evalBytes\":" ++ toString L.evalBytes ++
+                        ",\"scratchBytes\":" ++ toString L.scratchBytes ++
+                        "},\"wasmBytes\":" ++ toString (byteList wasmBytes).length ++
+                        ",\"wgslBytes\":" ++ toString wgslText.utf8ByteSize ++
+                        ",\"wgslZeroFloatAudit\":" ++ boolStr (wgslZeroFloatAudit res.wgsl) ++
+                        ",\"directLowerable\":" ++ boolStr (declProgDirectLowerable res.slotMap prog) ++
+                        ",\"fns\":" ++ jsonStrArray fnNames ++
+                        ",\"tags\":" ++ tagsStr ++ evalExtra ++ "}")
+                      return 0
+
 def cliMain (args : List String) : IO UInt32 :=
   match args with
   | "gen" :: rest => genCmd rest
@@ -1667,6 +1898,7 @@ def cliMain (args : List String) : IO UInt32 :=
   | "parse-decl" :: rest => parseDeclCmd rest
   | "decl-gen-cov" :: rest => declGenCovCmd rest
   | "check-decl" :: rest => checkDeclCmd rest
+  | "lower-decl" :: rest => lowerDeclCmd rest
   | "verify" :: rest => verifyCmd rest
   | "compile" :: rest => compileCmd rest
   | "compile-wgsl" :: rest => compileWgslCmd rest
@@ -1674,7 +1906,7 @@ def cliMain (args : List String) : IO UInt32 :=
   | "export-rules" :: _ => exportRulesCmd
   | "export-rvsdg" :: rest => exportRvsdgCmd rest
   | "worker" :: _ => workerLoop
-  | _ => usage "<gen|eval|parse-check|parse-decl|decl-gen-cov|check-decl|verify|compile|compile-wgsl|godel-check|export-rules|export-rvsdg|worker> [options]"
+  | _ => usage "<gen|eval|parse-check|parse-decl|decl-gen-cov|check-decl|lower-decl|verify|compile|compile-wgsl|godel-check|export-rules|export-rvsdg|worker> [options]"
 
 theorem hexEncode_example : hexEncode [171, 5] = "ab05" := by
   decide

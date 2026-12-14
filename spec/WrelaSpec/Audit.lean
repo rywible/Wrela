@@ -359,3 +359,11 @@ import WrelaSpec
 #print axioms WrelaSpec.checkSoacDeterministic_sound
 #print axioms WrelaSpec.inferLocalityRadius_le_declared
 #print axioms WrelaSpec.phase23_anti_vacuity_witnesses
+
+-- Phase 24: Certified Lowering (`DeclAST -> CoreAST/RVSDG -> AuditWasm & AuditWGSL`)
+#print axioms WrelaSpec.layoutOfDecl_valid
+#print axioms WrelaSpec.lowerDeclExpr_sound
+#print axioms WrelaSpec.declLower_preserves_semantics
+#print axioms WrelaSpec.declLower_laws_noninterfering
+#print axioms WrelaSpec.declLower_wgsl_parity
+#print axioms WrelaSpec.phase24_anti_vacuity_witnesses
