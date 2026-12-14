@@ -31,6 +31,7 @@ fn wrela_build_compiles_std_math_and_dst_cartridges() {
         let out = Command::new(wrela_bin())
             .args([
                 "build",
+            "--internal-core-ir",
                 root.join(rel).to_str().unwrap(),
                 "--out",
                 out_wasm.to_str().unwrap(),
@@ -61,6 +62,7 @@ fn wrela_test_10000_seeds_and_zero_eval_state_mutation() {
     let out = Command::new(wrela_bin())
         .args([
             "test",
+            "--internal-core-ir",
             dst_src.to_str().unwrap(),
             "--seeds",
             "10000",
@@ -93,6 +95,7 @@ fn wrela_test_replay_snapshot_and_reversible_rewind() {
     let out = Command::new(wrela_bin())
         .args([
             "test",
+            "--internal-core-ir",
             dst_src.to_str().unwrap(),
             "--replay",
             "4242",
@@ -161,6 +164,7 @@ fn wrela_test_detects_dst_report_failure_non_vacuously() {
     let out = Command::new(wrela_bin())
         .args([
             "test",
+            "--internal-core-ir",
             bad_src.to_str().unwrap(),
             "--seeds",
             "20",
@@ -197,6 +201,7 @@ fn wrela_bench_and_tune_and_help_subcommands() {
     let bench = Command::new(wrela_bin())
         .args([
             "bench",
+            "--internal-core-ir",
             dst_src.to_str().unwrap(),
             "--fn",
             "test_dst_prng_and_morton",
@@ -232,6 +237,7 @@ fn wrela_bench_and_tune_and_help_subcommands() {
     let tune = Command::new(wrela_bin())
         .args([
             "tune",
+            "--internal-core-ir",
             src_path.to_str().unwrap(),
             "--target",
             "apple-m4",
@@ -296,6 +302,7 @@ fn std_math_functions_verified_semantically_in_wasmtime() {
     let build = Command::new(wrela_bin())
         .args([
             "build",
+            "--internal-core-ir",
             root.join("cartridges/std/math.Wrela").to_str().unwrap(),
             "--out",
             out_wasm.to_str().unwrap(),
@@ -527,6 +534,7 @@ fn std_dst_prng_helpers_are_bit_exact_and_non_degenerate() {
     let build = Command::new(wrela_bin())
         .args([
             "build",
+            "--internal-core-ir",
             root.join("cartridges/std/dst.Wrela").to_str().unwrap(),
             "--out",
             out_wasm.to_str().unwrap(),
@@ -663,7 +671,8 @@ fn wrela_test_negative_eval_mutation_and_broken_rewind_and_default_bench() {
     )
     .unwrap();
     let out1 = Command::new(wrela_bin())
-        .args(["test", mut_src.to_str().unwrap(), "--seeds", "4", "--ticks", "2"])
+        .args(["test",
+            "--internal-core-ir", mut_src.to_str().unwrap(), "--seeds", "4", "--ticks", "2"])
         .current_dir(&root)
         .output()
         .expect("run bad eval test");
@@ -693,6 +702,7 @@ fn wrela_test_negative_eval_mutation_and_broken_rewind_and_default_bench() {
     let out2 = Command::new(wrela_bin())
         .args([
             "test",
+            "--internal-core-ir",
             rev_src.to_str().unwrap(),
             "--replay",
             "1",
@@ -714,6 +724,7 @@ fn wrela_test_negative_eval_mutation_and_broken_rewind_and_default_bench() {
     let out3 = Command::new(wrela_bin())
         .args([
             "bench",
+            "--internal-core-ir",
             root.join("cartridges/std/dst.Wrela").to_str().unwrap(),
             "--iters",
             "50",
@@ -736,7 +747,8 @@ fn wrela_test_negative_eval_mutation_and_broken_rewind_and_default_bench() {
     )
     .unwrap();
     let out4 = Command::new(wrela_bin())
-        .args(["test", nz_src.to_str().unwrap(), "--seeds", "2", "--ticks", "1"])
+        .args(["test",
+            "--internal-core-ir", nz_src.to_str().unwrap(), "--seeds", "2", "--ticks", "1"])
         .current_dir(&root)
         .output()
         .expect("run nonzero return test");
@@ -749,6 +761,7 @@ fn wrela_test_negative_eval_mutation_and_broken_rewind_and_default_bench() {
     let out5 = Command::new(wrela_bin())
         .args([
             "test",
+            "--internal-core-ir",
             root.join("cartridges/std/dst.Wrela").to_str().unwrap(),
             "--replay",
             "1",

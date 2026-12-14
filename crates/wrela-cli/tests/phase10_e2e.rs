@@ -53,7 +53,7 @@ fn phase10_strict_prod_schedules_bit_exact_and_speedup_with_distinct_targets() {
     let kernel = "phase10_geometry_step";
     let inputs = diverse_inputs();
 
-    let dev = compile_via_oracle(&client, &path, &BuildOptions::default())
+    let dev = compile_via_oracle(&client, &path, &BuildOptions::internal_core_ir())
         .expect("Dev compile must succeed");
     let host = WrelaHost::new_default().unwrap();
     let dev_mod = host.compile(&dev.wasm_bytes).unwrap();
@@ -88,7 +88,7 @@ fn phase10_strict_prod_schedules_bit_exact_and_speedup_with_distinct_targets() {
                 strict_prod: true,
                 target: Some(target.to_string()),
                 kernel: Some(kernel.to_string()),
-                ..BuildOptions::default()
+                ..BuildOptions::internal_core_ir()
             },
         )
         .unwrap_or_else(|e| panic!("strict-prod compile failed for {target}: {e}"));
@@ -152,7 +152,7 @@ fn phase10_end_to_end_morton_lca_farkas_and_sos_exact_output_in_wasm() {
             strict_prod: true,
             target: Some("apple-m4".to_string()),
             kernel: Some("phase10_geometry_step".to_string()),
-            ..BuildOptions::default()
+            ..BuildOptions::internal_core_ir()
         },
     )
     .expect("strict-prod compile must succeed");
@@ -220,7 +220,7 @@ fn phase10_dst_reversible_rewind_and_anti_vacuity_sabotage() {
             strict_prod: true,
             target: Some("apple-m4".to_string()),
             kernel: Some("phase10_geometry_step".to_string()),
-            ..BuildOptions::default()
+            ..BuildOptions::internal_core_ir()
         },
     )
     .expect("strict-prod compile must succeed");
@@ -298,7 +298,7 @@ fn phase10_dst_reversible_rewind_and_anti_vacuity_sabotage() {
     assert_ne!(src, sabotaged);
     let tmp = std::env::temp_dir().join("phase10_sabotaged_test.Wrela");
     std::fs::write(&tmp, &sabotaged).unwrap();
-    let sab_built = compile_via_oracle(&client, &tmp, &BuildOptions::default())
+    let sab_built = compile_via_oracle(&client, &tmp, &BuildOptions::internal_core_ir())
         .expect("sabotaged kernel compiles in dev");
     let _ = std::fs::remove_file(&tmp);
     let sab_res = run_test_spray(

@@ -75,7 +75,7 @@ fn phase7_all_three_microkernels_compile_strict_prod_from_lean_schedules() {
 
     for (rel, kernel) in kernels {
         let path = root.join(rel);
-        let dev = compile_via_oracle(&client, &path, &BuildOptions::default())
+        let dev = compile_via_oracle(&client, &path, &BuildOptions::internal_core_ir())
             .expect("Dev compile must succeed");
 
         let host = WrelaHost::new_default().unwrap();
@@ -94,7 +94,7 @@ fn phase7_all_three_microkernels_compile_strict_prod_from_lean_schedules() {
                 strict_prod: true,
                 target: Some(target.to_string()),
                 kernel: Some(kernel.to_string()),
-                ..BuildOptions::default()
+                ..BuildOptions::internal_core_ir()
             };
             let prod = compile_via_oracle(&client, &path, &opts)
                 .unwrap_or_else(|e| panic!("strict-prod schedule failed for {kernel}/{target}: {e}"));
@@ -156,7 +156,7 @@ fn phase7_e8_snap_has_valid_2kb_e8_codebook_and_passes_strict_prod_dst() {
             strict_prod: true,
             target: Some("apple-m4".to_string()),
             kernel: Some("e8_snap_step".to_string()),
-            ..BuildOptions::default()
+            ..BuildOptions::internal_core_ir()
         },
     )
     .unwrap();
@@ -224,7 +224,7 @@ fn phase7_sparse_dot_skips_zeros_and_passes_strict_prod_dst() {
             strict_prod: true,
             target: Some("apple-m4".to_string()),
             kernel: Some("sparse_dot_step".to_string()),
-            ..BuildOptions::default()
+            ..BuildOptions::internal_core_ir()
         },
     )
     .unwrap();
@@ -286,7 +286,7 @@ fn phase7_sdf_march_bounds_fn_exhaustive_morton_lut_and_reversible_rewind() {
             strict_prod: true,
             target: Some("apple-m4".to_string()),
             kernel: Some("sdf_march_step".to_string()),
-            ..BuildOptions::default()
+            ..BuildOptions::internal_core_ir()
         },
     )
     .unwrap();
@@ -401,7 +401,7 @@ fn phase7_anti_vacuity_sabotaged_kernels_fail_dst() {
         let sab_path = tmp_dir.join(format!("sabotaged_{idx}.Wrela"));
         std::fs::write(&sab_path, sabotaged).unwrap();
 
-        let built = compile_via_oracle(&client, &sab_path, &BuildOptions::default())
+        let built = compile_via_oracle(&client, &sab_path, &BuildOptions::internal_core_ir())
             .unwrap_or_else(|err| panic!("sabotaged {rel} should still compile: {err}"));
         let spray = run_test_spray(
             &built.wasm_bytes,
@@ -437,7 +437,7 @@ fn phase7_live_tune_strict_prod_and_scaling_and_256kb_to_2mb_state_clones() {
         top_k: 4,
         bench_repeats: 5,
         strict_prod: true,
-        ..TuneConfig::default()
+        ..TuneConfig::internal_core_ir()
     };
     let traces = TraceFileJson::default_dense_sparse(Some("sparse_dot_step".to_string()));
     let tuned = tune_source(&client, &src, &traces, &cfg).expect("live tune must succeed");

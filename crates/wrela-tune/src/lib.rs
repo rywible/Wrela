@@ -15,6 +15,7 @@
 
 pub mod bench;
 pub mod cost;
+pub mod decl_dispatch;
 pub mod defect_cascade;
 pub mod distill;
 pub mod egraph;
@@ -41,12 +42,17 @@ pub use cost::{
     analyze_expr_metrics, diverse_cost_profiles, diverse_cost_profiles_for_target,
     AnalyticalMetrics, CostProfile, TargetArchModel,
 };
+pub use decl_dispatch::{
+    dispatch_from_lower_tags, CortexDispatchReport, DeclDispatchReport, DynamicsDispatchReport,
+    ShapeDispatchReport,
+};
 pub use egraph::{
     extract_top_k_candidates, extract_top_k_candidates_for_target, CandidateKernel,
     SaturationStats,
 };
 pub use oracle::{CertifiedWasm, OracleClient, OracleError, OracleWorker};
 pub use rvsdg::{
-    CertifiedRuleEntry, LeanRewriteStep, RuleCatalog, RvsdgExprJson, RvsdgFnJson, RvsdgProgJson,
-    RvsdgRegionJson,
+    CertifiedRuleEntry, DeclLayoutJson, DeclMetaJson, LeanRewriteStep, LowerTagsJson, RuleCatalog,
+    RvsdgExprJson, RvsdgFnJson, RvsdgProgJson, RvsdgRegionJson, TuneDeclJson, TuneEntryJson,
+    TunePassJson,
 };

@@ -48,5 +48,6 @@ import WrelaSpec.DeclParse
 import WrelaSpec.DeclRender
 import WrelaSpec.DeclCheck
 import WrelaSpec.DeclLower
+import WrelaSpec.DeclPipeline
 import WrelaSpec.AntiVacuity
 import WrelaSpec.Cli

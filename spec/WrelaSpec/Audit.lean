@@ -369,3 +369,9 @@ import WrelaSpec
 #print axioms WrelaSpec.declLower_laws_noninterfering
 #print axioms WrelaSpec.declLower_wgsl_parity
 #print axioms WrelaSpec.phase24_anti_vacuity_witnesses
+
+-- Phase 25: Automatic Frontier Dispatch, `tune` Soundness Invariance, & Declarative-by-Default CLI
+#print axioms WrelaSpec.compileDeclProd_strict_no_fallback
+#print axioms WrelaSpec.declPipeline_both_targets_sound
+#print axioms WrelaSpec.tune_semantics_invariant
+#print axioms WrelaSpec.phase25_anti_vacuity_witnesses

@@ -3,7 +3,7 @@
 //! All `.Wrela` lexing, parsing, desugaring, comptime elaboration, RVSDG
 //! lowering, rewrite trace replay, and `.wasm` emission stay inside Lean.
 
-use crate::rvsdg::{RuleCatalog, RvsdgProgJson};
+use crate::rvsdg::{DeclLayoutJson, RuleCatalog, RvsdgProgJson};
 use serde::Deserialize;
 use std::fmt;
 use std::io::{BufRead, BufReader, Write};
@@ -41,6 +41,7 @@ impl std::error::Error for OracleError {}
 pub struct CertifiedWasm {
     pub mode: String,
     pub wasm_bytes: Vec<u8>,
+    pub layout: Option<wrela_host::MemoryLayout>,
 }
 
 /// Handle to the Lean `wrela-oracle` executable.
@@ -101,14 +102,25 @@ impl OracleClient {
         serde_json::from_slice(&out.stdout).map_err(|e| OracleError::Json(e.to_string()))
     }
 
-    /// Lower a `.Wrela` source file inside Lean and export its lossless RVSDG JSON.
+    /// Lower a declarative `.Wrela 2.0` source file inside Lean and export its
+    /// lossless RVSDG JSON plus `declMeta`. Rejects raw imperative `CoreAST`
+    /// unless [`Self::export_rvsdg_with_mode`] is called with `internal_core_ir = true`.
     pub fn export_rvsdg(&self, source_path: &Path) -> Result<RvsdgProgJson, OracleError> {
-        let out = Command::new(&self.bin_path)
-            .arg("export-rvsdg")
-            .arg("--source")
-            .arg(source_path)
-            .output()
-            .map_err(|e| OracleError::Io(e.to_string()))?;
+        self.export_rvsdg_with_mode(source_path, false)
+    }
+
+    /// Lower a `.Wrela` source file inside Lean and export its lossless RVSDG JSON.
+    pub fn export_rvsdg_with_mode(
+        &self,
+        source_path: &Path,
+        internal_core_ir: bool,
+    ) -> Result<RvsdgProgJson, OracleError> {
+        let mut cmd = Command::new(&self.bin_path);
+        cmd.arg("export-rvsdg").arg("--source").arg(source_path);
+        if internal_core_ir {
+            cmd.arg("--internal-core-ir");
+        }
+        let out = cmd.output().map_err(|e| OracleError::Io(e.to_string()))?;
         if !out.status.success() {
             let msg = format!(
                 "stdout={} stderr={}",
@@ -158,24 +170,49 @@ struct WorkerCompileResp {
     mode: Option<String>,
     #[serde(rename = "wasmHex")]
     wasm_hex: Option<String>,
+    layout: Option<DeclLayoutJson>,
     stage: Option<String>,
     #[serde(rename = "strictProd")]
     strict_prod: Option<bool>,
 }
 
 impl OracleWorker {
-    /// Compile source bytes with `compileDev` (baseline).
+    /// Compile declarative `.Wrela 2.0` source bytes with `compileDev` (baseline).
     pub fn compile_dev(&mut self, source_bytes: &[u8]) -> Result<CertifiedWasm, OracleError> {
-        self.compile_prod(source_bytes, None, false, &[])
+        self.compile_dev_with_mode(source_bytes, false)
     }
 
-    /// Certify an optional rewrite trace via Lean `CompileProd.lean` and emit `.wasm`.
+    /// Compile source bytes with `compileDev` (baseline), optionally opting into
+    /// `--internal-core-ir` for Phase 1–21 imperative regression tests.
+    pub fn compile_dev_with_mode(
+        &mut self,
+        source_bytes: &[u8],
+        internal_core_ir: bool,
+    ) -> Result<CertifiedWasm, OracleError> {
+        self.compile_prod_with_mode(source_bytes, None, false, &[], internal_core_ir)
+    }
+
+    /// Certify an optional rewrite trace on declarative `.Wrela 2.0` source via
+    /// Lean `DeclPipeline.lean` and emit `.wasm`.
     pub fn compile_prod(
         &mut self,
         source_bytes: &[u8],
         trace: Option<&str>,
         strict_prod: bool,
         hot_kernels: &[String],
+    ) -> Result<CertifiedWasm, OracleError> {
+        self.compile_prod_with_mode(source_bytes, trace, strict_prod, hot_kernels, false)
+    }
+
+    /// Certify an optional rewrite trace via Lean (`DeclPipeline.lean` by default,
+    /// or `CompileProd.lean` when `internal_core_ir = true`) and emit `.wasm`.
+    pub fn compile_prod_with_mode(
+        &mut self,
+        source_bytes: &[u8],
+        trace: Option<&str>,
+        strict_prod: bool,
+        hot_kernels: &[String],
+        internal_core_ir: bool,
     ) -> Result<CertifiedWasm, OracleError> {
         let src_hex = hex_encode(source_bytes);
         let mode_tok = if strict_prod { "strict" } else { "dev" };
@@ -188,9 +225,10 @@ impl OracleWorker {
         } else {
             hot_kernels.join(",")
         };
+        let surface_tok = if internal_core_ir { "core" } else { "decl" };
         writeln!(
             self.stdin,
-            "compile {src_hex} {mode_tok} {trace_tok} {hk_tok}"
+            "compile {src_hex} {mode_tok} {trace_tok} {hk_tok} {surface_tok}"
         )
         .map_err(|e| OracleError::Io(e.to_string()))?;
         self.stdin
@@ -220,6 +258,7 @@ impl OracleWorker {
         Ok(CertifiedWasm {
             mode: resp.mode.unwrap_or_else(|| "unknown".to_string()),
             wasm_bytes,
+            layout: resp.layout.map(|l| l.to_host_layout()),
         })
     }
 }

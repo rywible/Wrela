@@ -11,9 +11,9 @@
 use std::path::PathBuf;
 use std::process::{Command, ExitCode};
 use wrela_cli::{
-    compile_via_oracle, compile_wgsl_via_oracle, discover_wrela_dst, discover_wrela_exec,
-    run_bench, run_gpu_bench, run_scaling_bench, run_test_replay, run_test_spray, BuildOptions,
-    TestSprayOptions,
+    compile_both_via_oracle, compile_via_oracle, compile_wgsl_via_oracle, discover_wrela_dst,
+    discover_wrela_exec, run_bench_with_layout, run_gpu_bench, run_scaling_bench, run_test_replay,
+    run_test_spray_with_layout, BuildOptions, TestSprayOptions,
 };
 use wrela_tune::{tune_source, CpuTarget, OracleClient, TraceFileJson, TuneConfig};
 
@@ -22,11 +22,11 @@ fn usage() {
         "usage: wrela <command> [options]\n\
          \n\
          commands:\n\
-         \x20 build <file.Wrela> [--out W] [--strict-prod] [--trace T | --trace-file TF | --target wgsl|T [--kernel K]] [--entry E] [--hot-kernel K1,K2] [--oracle BIN]\n\
+         \x20 build <file.Wrela> [--out W] [--wgsl-out G] [--strict-prod] [--trace T | --trace-file TF | --target wasm|wgsl|both|CPU [--kernel K]] [--entry E] [--hot-kernel K1,K2] [--internal-core-ir] [--oracle BIN]\n\
          \x20 dst   [--seeds N] [--workers W] [--seed-start S] [--sabotage-budget B] [--no-sabotage] [--no-shrink-test] [--dst-bin P] [--exec-bin P]\n\
-         \x20 tune  <file.Wrela> [--trace-file TF] [--out W] [--target apple-m4|rpi5|generic-x86_64] [--fn F] [--hot-kernel K1,K2] [--top-k N] [--repeats N] [--strict-prod] [--emit-lean-schedule F.lean] [--oracle BIN]\n\
-         \x20 test  <file.Wrela> [--seeds N] [--seed-start S] [--ticks T] [--threads W] [--fn F] [--strict-prod] [--trace T | --target T --kernel K] [--replay SEED [--dump-tick T] [--rewind-to R]] [--oracle BIN]\n\
-         \x20 bench <file.Wrela> [--fn F] [--iters N] [--warmup W] [--clone-iters C] [--scaling] [--gpu] [--strict-prod] [--trace T | --target T --kernel K] [--oracle BIN]"
+         \x20 tune  <file.Wrela> [--trace-file TF] [--out W] [--target apple-m4|rpi5|generic-x86_64] [--fn F] [--hot-kernel K1,K2] [--top-k N] [--repeats N] [--strict-prod] [--emit-lean-schedule F.lean] [--internal-core-ir] [--oracle BIN]\n\
+         \x20 test  <file.Wrela> [--seeds N] [--seed-start S] [--ticks T] [--threads W] [--fn F] [--strict-prod] [--trace T | --target T --kernel K] [--replay SEED [--dump-tick T] [--rewind-to R]] [--internal-core-ir] [--oracle BIN]\n\
+         \x20 bench <file.Wrela> [--fn F] [--iters N] [--warmup W] [--clone-iters C] [--scaling] [--gpu] [--strict-prod] [--trace T | --target T --kernel K] [--internal-core-ir] [--oracle BIN]"
     );
 }
 
@@ -44,6 +44,7 @@ fn cmd_build(args: &[String]) -> ExitCode {
     }
     let mut source: Option<PathBuf> = None;
     let mut out_wasm: Option<PathBuf> = None;
+    let mut out_wgsl: Option<PathBuf> = None;
     let mut oracle_bin: Option<PathBuf> = None;
     let mut entry_fn: Option<String> = None;
     let mut opts = BuildOptions::default();
@@ -60,6 +61,13 @@ fn cmd_build(args: &[String]) -> ExitCode {
             },
             "--out" | "-o" => match next_val(args, &mut i, "--out") {
                 Ok(v) => out_wasm = Some(PathBuf::from(v)),
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--wgsl-out" => match next_val(args, &mut i, "--wgsl-out") {
+                Ok(v) => out_wgsl = Some(PathBuf::from(v)),
                 Err(e) => {
                     eprintln!("error: {e}");
                     return ExitCode::from(2);
@@ -121,6 +129,7 @@ fn cmd_build(args: &[String]) -> ExitCode {
                 }
             },
             "--strict-prod" => opts.strict_prod = true,
+            "--internal-core-ir" => opts.internal_core_ir = true,
             other if !other.starts_with('-') && source.is_none() => {
                 source = Some(PathBuf::from(other));
             }
@@ -143,6 +152,42 @@ fn cmd_build(args: &[String]) -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    if opts.target.as_deref() == Some("both") {
+        let built = match compile_both_via_oracle(&oracle, &src, entry_fn.as_deref(), &opts) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("error: {e}");
+                return ExitCode::from(1);
+            }
+        };
+        let wasm_path = out_wasm.unwrap_or_else(|| src.with_extension("wasm"));
+        let wgsl_path = out_wgsl.unwrap_or_else(|| wasm_path.with_extension("wgsl"));
+        if let Err(e) = std::fs::write(&wasm_path, &built.wasm_bytes) {
+            eprintln!("error writing {}: {e}", wasm_path.display());
+            return ExitCode::from(1);
+        }
+        if let Err(e) = std::fs::write(&wgsl_path, &built.wgsl_source) {
+            eprintln!("error writing {}: {e}", wgsl_path.display());
+            return ExitCode::from(1);
+        }
+        let summary = serde_json::json!({
+            "ok": true,
+            "world": built.world_name,
+            "mode": built.mode,
+            "target": "both",
+            "entry_fn": built.entry_fn,
+            "wasm_bytes": built.wasm_bytes_len,
+            "wgsl_bytes": built.wgsl_bytes_len,
+            "zero_float_certified": built.audit_report.zero_float_certified,
+            "layout": built.layout,
+            "tags": built.tags,
+            "tunes": built.tunes,
+            "out": wasm_path.display().to_string(),
+            "wgsl_out": wgsl_path.display().to_string(),
+        });
+        println!("{}", serde_json::to_string_pretty(&summary).unwrap());
+        return ExitCode::SUCCESS;
+    }
     if opts.target.as_deref() == Some("wgsl") {
         let built = match compile_wgsl_via_oracle(&oracle, &src, entry_fn.as_deref(), &opts) {
             Ok(b) => b,
@@ -151,7 +196,9 @@ fn cmd_build(args: &[String]) -> ExitCode {
                 return ExitCode::from(1);
             }
         };
-        let out_path = out_wasm.unwrap_or_else(|| src.with_extension("wgsl"));
+        let out_path = out_wgsl
+            .or(out_wasm)
+            .unwrap_or_else(|| src.with_extension("wgsl"));
         if let Err(e) = std::fs::write(&out_path, &built.wgsl_source) {
             eprintln!("error writing {}: {e}", out_path.display());
             return ExitCode::from(1);
@@ -357,6 +404,7 @@ fn cmd_tune(args: &[String]) -> ExitCode {
                 }
             },
             "--strict-prod" => cfg.strict_prod = true,
+            "--internal-core-ir" => cfg.internal_core_ir = true,
             other if !other.starts_with('-') && source.is_none() => {
                 source = Some(PathBuf::from(other));
             }
@@ -534,6 +582,7 @@ fn cmd_test(args: &[String]) -> ExitCode {
                 }
             },
             "--strict-prod" => build_opts.strict_prod = true,
+            "--internal-core-ir" => build_opts.internal_core_ir = true,
             other if !other.starts_with('-') && source.is_none() => {
                 source = Some(PathBuf::from(other));
             }
@@ -599,7 +648,12 @@ fn cmd_test(args: &[String]) -> ExitCode {
         }
     }
 
-    match run_test_spray(&built.wasm_bytes, &built.mode, &spray_opts) {
+    match run_test_spray_with_layout(
+        &built.wasm_bytes,
+        &built.mode,
+        built.host_layout(),
+        &spray_opts,
+    ) {
         Ok(rep) => {
             println!("{}", serde_json::to_string_pretty(&rep).unwrap());
             if rep.ok {
@@ -705,6 +759,7 @@ fn cmd_bench(args: &[String]) -> ExitCode {
             "--scaling" => scaling_mode = true,
             "--gpu" => gpu_mode = true,
             "--strict-prod" => build_opts.strict_prod = true,
+            "--internal-core-ir" => build_opts.internal_core_ir = true,
             other if !other.starts_with('-') && source.is_none() => {
                 source = Some(PathBuf::from(other));
             }
@@ -773,9 +828,10 @@ fn cmd_bench(args: &[String]) -> ExitCode {
             }
         };
     }
-    match run_bench(
+    match run_bench_with_layout(
         &built.wasm_bytes,
         &built.mode,
+        built.host_layout(),
         fn_name.as_deref(),
         iters,
         warmup,

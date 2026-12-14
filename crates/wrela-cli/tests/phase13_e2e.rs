@@ -88,7 +88,7 @@ fn phase13_memory_layout_descriptors_and_host_slices() {
     let root = repo_root();
     let client = oracle();
     let path = root.join("cartridges/bench/tier_l_bench.Wrela");
-    let dev = compile_via_oracle(&client, &path, &BuildOptions::default()).unwrap();
+    let dev = compile_via_oracle(&client, &path, &BuildOptions::internal_core_ir()).unwrap();
     let host = WrelaHost::with_layout(micro).unwrap();
     let module = host.compile(&dev.wasm_bytes).unwrap();
     let inst = module.instantiate_with_layout(micro).unwrap();
@@ -115,7 +115,7 @@ fn phase13_retuned_phase7_kernels_ge_1_5x_fuel_and_bit_exact() {
 
     for (rel_path, kernel) in kernels {
         let path = root.join(rel_path);
-        let dev = compile_via_oracle(&client, &path, &BuildOptions::default())
+        let dev = compile_via_oracle(&client, &path, &BuildOptions::internal_core_ir())
             .unwrap_or_else(|e| panic!("Dev compile failed for {kernel}: {e}"));
         let dev_mod = host.compile(&dev.wasm_bytes).unwrap();
         let mut dev_inst = dev_mod.instantiate().unwrap();
@@ -137,7 +137,7 @@ fn phase13_retuned_phase7_kernels_ge_1_5x_fuel_and_bit_exact() {
                     strict_prod: true,
                     target: Some(target.to_string()),
                     kernel: Some(kernel.to_string()),
-                    ..BuildOptions::default()
+                    ..BuildOptions::internal_core_ir()
                 },
             )
             .unwrap_or_else(|e| panic!("strict-prod compile failed for {kernel}/{target}: {e}"));
@@ -184,7 +184,7 @@ fn phase13_tier_l_cartridge_strict_prod_ge_2x_fuel_and_10k_dst() {
     let kernel = "tier_l_step";
     let inputs = diverse_inputs();
 
-    let dev = compile_via_oracle(&client, &path, &BuildOptions::default())
+    let dev = compile_via_oracle(&client, &path, &BuildOptions::internal_core_ir())
         .expect("Dev compile of tier_l_bench must succeed");
     let dev_mod = host.compile(&dev.wasm_bytes).unwrap();
     let mut dev_inst = dev_mod.instantiate().unwrap();
@@ -214,7 +214,7 @@ fn phase13_tier_l_cartridge_strict_prod_ge_2x_fuel_and_10k_dst() {
                 strict_prod: true,
                 target: Some(target.to_string()),
                 kernel: Some(kernel.to_string()),
-                ..BuildOptions::default()
+                ..BuildOptions::internal_core_ir()
             },
         )
         .unwrap_or_else(|e| panic!("strict-prod compile failed for tier_l/{target}: {e}"));

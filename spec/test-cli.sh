@@ -123,25 +123,40 @@ print("ok export-rules")
 PYEOF
 
 printf '@pure fn opt_test(x : i32) -> i32 { if (1) { return x ^ x; } else { return x + 1; } }\n' > "$TMP/opt.wrela"
-"$EXE" export-rvsdg --source "$TMP/opt.wrela" > "$TMP/rvsdg.json" || fail "export-rvsdg exit"
+# Phase 25 default gate: raw imperative source is REJECTED without --internal-core-ir
+if "$EXE" export-rvsdg --source "$TMP/opt.wrela" > "$TMP/rvsdg_rej.json"; then
+  fail "export-rvsdg on raw imperative source without --internal-core-ir should exit nonzero"
+fi
+grep -q '"ok":false' "$TMP/rvsdg_rej.json" || fail "export-rvsdg default reject body"
+if "$EXE" compile --source "$TMP/opt.wrela" > "$TMP/compile_rej.json"; then
+  fail "compile on raw imperative source without --internal-core-ir should exit nonzero"
+fi
+grep -q '"stage":"decl-compile"' "$TMP/compile_rej.json" || fail "compile default reject stage"
+if "$EXE" compile-wgsl --source "$TMP/opt.wrela" > "$TMP/wgsl_rej.json"; then
+  fail "compile-wgsl on raw imperative source without --internal-core-ir should exit nonzero"
+fi
+grep -q '"stage":"decl-compile-wgsl"' "$TMP/wgsl_rej.json" || fail "compile-wgsl default reject stage"
+
+# With explicit --internal-core-ir, Phase 1-21 imperative regression path works
+"$EXE" export-rvsdg --source "$TMP/opt.wrela" --internal-core-ir > "$TMP/rvsdg.json" || fail "export-rvsdg exit"
 grep -q '"name":"opt_test"' "$TMP/rvsdg.json" || fail "export-rvsdg body"
 echo "ok export-rvsdg"
 
-# Fallback Dev succeeds without --strict-prod
-"$EXE" compile --source "$TMP/opt.wrela" --out "$TMP/dev.wasm" > "$TMP/cdev.json" || fail "compile dev exit"
+# Fallback Dev succeeds without --strict-prod (under --internal-core-ir)
+"$EXE" compile --source "$TMP/opt.wrela" --internal-core-ir --out "$TMP/dev.wasm" > "$TMP/cdev.json" || fail "compile dev exit"
 grep -q '"mode":"fallback_dev"' "$TMP/cdev.json" || fail "compile dev mode"
 
 # --strict-prod rejects when no trace is provided
-if "$EXE" compile --source "$TMP/opt.wrela" --strict-prod > "$TMP/crej.json"; then
+if "$EXE" compile --source "$TMP/opt.wrela" --internal-core-ir --strict-prod > "$TMP/crej.json"; then
   fail "compile --strict-prod without trace should exit nonzero"
 fi
 grep -q '"ok":false' "$TMP/crej.json" || fail "compile --strict-prod reject body"
 
 # --strict-prod accepts a valid multi-tier certified trace (Tier 2 gamma_const_true + Tier 1 xor_self)
-"$EXE" compile --source "$TMP/opt.wrela" --trace "t2:0:-:gamma_const_true;t1:0:-:0:-:xor_self" --hot-kernel opt_test --strict-prod --out "$TMP/prod.wasm" > "$TMP/cprod.json" || fail "compile strict-prod valid trace exit"
+"$EXE" compile --source "$TMP/opt.wrela" --internal-core-ir --trace "t2:0:-:gamma_const_true;t1:0:-:0:-:xor_self" --hot-kernel opt_test --strict-prod --out "$TMP/prod.wasm" > "$TMP/cprod.json" || fail "compile strict-prod valid trace exit"
 grep -q '"mode":"optimized"' "$TMP/cprod.json" || fail "compile strict-prod mode"
 # --strict-prod with a marked hot kernel NOT touched by the trace must fail
-if "$EXE" compile --source "$TMP/opt.wrela" --trace "t2:0:-:gamma_const_true" --hot-kernel missing_kernel --strict-prod > "$TMP/cbadhk.json"; then
+if "$EXE" compile --source "$TMP/opt.wrela" --internal-core-ir --trace "t2:0:-:gamma_const_true" --hot-kernel missing_kernel --strict-prod > "$TMP/cbadhk.json"; then
   fail "compile --strict-prod with unoptimized hot kernel should exit nonzero"
 fi
 grep -q '"ok":false' "$TMP/cbadhk.json" || fail "compile --strict-prod missing hot kernel body"
@@ -154,37 +169,39 @@ assert len(p) < len(d), f"expected optimized wasm ({len(p)}) < dev wasm ({len(d)
 print(f"ok compile prod ({len(d)}B -> {len(p)}B)")
 PYEOF
 
-# worker compile with --hot-kernel enforcement
+# worker compile with --hot-kernel enforcement (and declarative default gate)
 python3 - "$TMP" "$EXE" <<'PYEOF'
 import json, pathlib, subprocess, sys
 tmp = pathlib.Path(sys.argv[1])
 exe = sys.argv[2]
 src_hex = (tmp / "opt.wrela").read_bytes().hex()
 cmd = (
-    f"compile {src_hex} strict t2:0:-:gamma_const_true;t1:0:-:0:-:xor_self opt_test\n"
-    f"compile {src_hex} strict t2:0:-:gamma_const_true missing_kernel\n"
+    f"compile {src_hex} dev - -\n"
+    f"compile {src_hex} strict t2:0:-:gamma_const_true;t1:0:-:0:-:xor_self opt_test core\n"
+    f"compile {src_hex} strict t2:0:-:gamma_const_true missing_kernel core\n"
     "quit\n"
 )
 out = subprocess.check_output([exe, "worker"], input=cmd, text=True)
 lines = [json.loads(l) for l in out.splitlines() if l.strip()]
-assert len(lines) == 2, lines
-assert lines[0]["ok"] is True and lines[0]["mode"] == "optimized", lines[0]
-assert lines[1]["ok"] is False and lines[1]["strictProd"] is True, lines[1]
-print("ok worker compile hot-kernel")
+assert len(lines) == 3, lines
+assert lines[0]["ok"] is False and lines[0]["stage"] == "decl-compile", lines[0]
+assert lines[1]["ok"] is True and lines[1]["mode"] == "optimized", lines[1]
+assert lines[2]["ok"] is False and lines[2]["strictProd"] is True, lines[2]
+print("ok worker compile hot-kernel & decl default gate")
 PYEOF
 
-# Explicit Lean per-target schedule compilation (`--target apple-m4|rpi5|generic-x86_64 --kernel opt_test --strict-prod`)
+# Explicit Lean per-target schedule compilation (`--target apple-m4|rpi5|generic-x86_64 --kernel opt_test --strict-prod --internal-core-ir`)
 for tgt in apple-m4 rpi5 generic-x86_64; do
-  "$EXE" compile --source "$TMP/opt.wrela" --target "$tgt" --kernel opt_test --strict-prod > "$TMP/ctgt_${tgt}.json" || fail "compile target $tgt exit"
+  "$EXE" compile --source "$TMP/opt.wrela" --internal-core-ir --target "$tgt" --kernel opt_test --strict-prod > "$TMP/ctgt_${tgt}.json" || fail "compile target $tgt exit"
   grep -q '"mode":"optimized"' "$TMP/ctgt_${tgt}.json" || fail "compile target $tgt mode"
   grep -q "\"target\":\"${tgt}\"" "$TMP/ctgt_${tgt}.json" || fail "compile target $tgt field"
 done
 # Reject conflicting `--target` + `--trace` and `--kernel` without `--target`
-if "$EXE" compile --source "$TMP/opt.wrela" --target apple-m4 --kernel opt_test --trace "bogus" --strict-prod > "$TMP/cconf1.json"; then
+if "$EXE" compile --source "$TMP/opt.wrela" --internal-core-ir --target apple-m4 --kernel opt_test --trace "bogus" --strict-prod > "$TMP/cconf1.json"; then
   fail "compile --target + --trace should fail"
 fi
 grep -q '"stage":"args"' "$TMP/cconf1.json" || fail "compile conflict1 stage"
-if "$EXE" compile --source "$TMP/opt.wrela" --kernel opt_test > "$TMP/cconf2.json"; then
+if "$EXE" compile --source "$TMP/opt.wrela" --internal-core-ir --kernel opt_test > "$TMP/cconf2.json"; then
   fail "compile --kernel without --target should fail"
 fi
 grep -q '"stage":"args"' "$TMP/cconf2.json" || fail "compile conflict2 stage"
@@ -344,6 +361,62 @@ out = subprocess.check_output([exe, "worker"], input=cmd, text=True)
 row = json.loads(out.splitlines()[0])
 assert row["ok"] is True and row["declMatchesCore"] is True and row["coreMatchesWgsl"] is True, row
 print("ok phase24 lower-decl & worker parity")
+PYEOF
+
+# Phase 25: Declarative-by-default compile (--target both), export-rvsdg declMeta, and tune invariance
+cat > "$TMP/p25_tuned.Wrela" <<'WRELA'
+world Phase25Cli {
+  index Cell = fin(4);
+  clock fast = @1x;
+  field heat[Cell] : i32 = 0;
+  field acc[Cell] : i32 = 0;
+  step bump(x: i32) -> i32 { (x & 255) + 0 }
+  dynamics phys @fast (locality: 0, rewind: landauer) {
+    for c: Cell {
+      let b = bump(heat[c]);
+      shear acc[c] += b;
+    }
+  }
+  tune fast_sched {
+    phys: light_cone(2) + stoke(16);
+  }
+}
+WRELA
+cat > "$TMP/p25_notune.Wrela" <<'WRELA'
+world Phase25Cli {
+  index Cell = fin(4);
+  clock fast = @1x;
+  field heat[Cell] : i32 = 0;
+  field acc[Cell] : i32 = 0;
+  step bump(x: i32) -> i32 { (x & 255) + 0 }
+  dynamics phys @fast (locality: 0, rewind: landauer) {
+    for c: Cell {
+      let b = bump(heat[c]);
+      shear acc[c] += b;
+    }
+  }
+}
+WRELA
+"$EXE" compile --source "$TMP/p25_tuned.Wrela" --target both --out "$TMP/p25_both.wasm" --wgsl-out "$TMP/p25_both.wgsl" > "$TMP/p25_both.json" || fail "phase25 compile --target both"
+"$EXE" compile --source "$TMP/p25_notune.Wrela" --target both --out "$TMP/p25_notune.wasm" --wgsl-out "$TMP/p25_notune.wgsl" > "$TMP/p25_notune.json" || fail "phase25 compile notune"
+"$EXE" compile --source "$TMP/p25_tuned.Wrela" --target both --trace "t1:0:seqL:0:-:add_i32_zero_r" --strict-prod --out "$TMP/p25_opt.wasm" --wgsl-out "$TMP/p25_opt.wgsl" > "$TMP/p25_opt.json" || fail "phase25 compile strict-prod opt"
+"$EXE" export-rvsdg --source "$TMP/p25_tuned.Wrela" > "$TMP/p25_rvsdg.json" || fail "phase25 export-rvsdg decl"
+python3 - "$TMP" <<'PYEOF'
+import json, pathlib, sys
+tmp = pathlib.Path(sys.argv[1])
+j_both = json.loads((tmp / "p25_both.json").read_text())
+j_nt = json.loads((tmp / "p25_notune.json").read_text())
+j_opt = json.loads((tmp / "p25_opt.json").read_text())
+j_rvsdg = json.loads((tmp / "p25_rvsdg.json").read_text())
+assert j_both["ok"] and j_both["surface"] == "declarative" and j_both["wgslZeroFloatAudit"] is True, j_both
+assert len(j_both["tunes"]) == 1 and len(j_nt["tunes"]) == 0
+assert (tmp / "p25_both.wasm").read_bytes() == (tmp / "p25_notune.wasm").read_bytes(), "tune removal must not change dev wasm"
+assert (tmp / "p25_both.wgsl").read_text() == (tmp / "p25_notune.wgsl").read_text(), "tune removal must not change dev wgsl"
+assert j_opt["ok"] and j_opt["mode"] == "optimized" and j_opt["wgslZeroFloatAudit"] is True, j_opt
+assert (tmp / "p25_opt.wasm").read_bytes() != (tmp / "p25_both.wasm").read_bytes(), "strict-prod opt must transform wasm"
+assert "declMeta" in j_rvsdg and j_rvsdg["declMeta"]["world"] == "Phase25Cli", j_rvsdg.keys()
+assert j_rvsdg["declMeta"]["tags"]["dynamics"] == ["phys"], j_rvsdg["declMeta"]
+print("ok phase25 decl-default compile --target both & tune invariance")
 PYEOF
 
 echo "all CLI tests passed"

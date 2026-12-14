@@ -46,7 +46,7 @@ fn phase18_sheaf_mera_10k_dst_and_5x_causal_cone_speedup() {
     let client = oracle();
     let path = root.join("cartridges/bench/phase18_sheaf_mera_bench.Wrela");
 
-    let dev = compile_via_oracle(&client, &path, &BuildOptions::default()).unwrap();
+    let dev = compile_via_oracle(&client, &path, &BuildOptions::internal_core_ir()).unwrap();
     let prod = compile_via_oracle(
         &client,
         &path,
@@ -54,7 +54,8 @@ fn phase18_sheaf_mera_10k_dst_and_5x_causal_cone_speedup() {
             strict_prod: true,
             target: Some("apple-m4".to_string()),
             kernel: Some("phase18_sheaf_mera_step".to_string()),
-            ..Default::default()
+            internal_core_ir: true,
+                ..Default::default()
         },
     )
     .expect("strict-prod compile of phase18_sheaf_mera_bench must succeed");
@@ -69,6 +70,7 @@ fn phase18_sheaf_mera_10k_dst_and_5x_causal_cone_speedup() {
                 strict_prod: true,
                 target: Some(tgt.to_string()),
                 kernel: Some("phase18_sheaf_mera_step".to_string()),
+                internal_core_ir: true,
                 ..Default::default()
             },
         )

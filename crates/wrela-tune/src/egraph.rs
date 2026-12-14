@@ -3156,6 +3156,7 @@ mod tests {
             .expect("rules");
         let prog = RvsdgProgJson {
             table_bytes_hex: String::new(),
+            decl_meta: None,
             fns: vec![crate::rvsdg::RvsdgFnJson {
                 name: "sched_pair".to_string(),
                 export: "sched_pair".to_string(),

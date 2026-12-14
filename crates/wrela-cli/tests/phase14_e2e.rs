@@ -52,7 +52,7 @@ fn phase14_speculative_tune_and_strict_prod_speedup() {
         bench_repeats: 3,
         strict_prod: true,
         hot_kernels: vec!["spec_rns_step".to_string()],
-        ..TuneConfig::default()
+        ..TuneConfig::internal_core_ir()
     };
     let report = tune_source(&client, &path, &trace_file, &cfg).expect("tune_source must succeed");
     assert!(report.bit_exact_verified, "winner must be bit-exact verified");
@@ -79,7 +79,7 @@ fn phase14_100k_seed_dst_and_adversarial_overflow_parity() {
     let client = oracle();
     let path = root.join("cartridges/bench/phase14_speculative_bench.Wrela");
 
-    let dev = compile_via_oracle(&client, &path, &BuildOptions::default()).unwrap();
+    let dev = compile_via_oracle(&client, &path, &BuildOptions::internal_core_ir()).unwrap();
     let prod = compile_via_oracle(
         &client,
         &path,
@@ -87,7 +87,8 @@ fn phase14_100k_seed_dst_and_adversarial_overflow_parity() {
             strict_prod: true,
             target: Some("apple-m4".to_string()),
             kernel: Some("spec_rns_step".to_string()),
-            ..Default::default()
+            internal_core_ir: true,
+                ..Default::default()
         },
     )
     .unwrap();
@@ -269,7 +270,7 @@ fn phase14_stoke_speculative_mcmc_certifies_in_lean() {
     let catalog = client.export_rules().unwrap();
     assert!(catalog.has_tier2("speculative_fast_path"));
 
-    let rvsdg = client.export_rvsdg(&path).unwrap();
+    let rvsdg = client.export_rvsdg_with_mode(&path, true).unwrap();
     let cands = stoke_mcmc_superoptimize(
         &rvsdg,
         &catalog,
@@ -288,11 +289,12 @@ fn phase14_stoke_speculative_mcmc_certifies_in_lean() {
 
     let mut worker = client.spawn_worker().unwrap();
     let out = worker
-        .compile_prod(
+        .compile_prod_with_mode(
             &source,
             Some(&spec_cand.trace),
             true,
             &["spec_rns_step".to_string()],
+            true,
         )
         .expect("Lean CompileProd must certify STOKE speculative trace");
     assert_eq!(out.mode, "optimized");
