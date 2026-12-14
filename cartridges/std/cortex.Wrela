@@ -1,7 +1,9 @@
-// Wrela 2.0 Standard Library - Cortex (Hybrid Sparse Integer Cortex & Q15 Phasor Primitives)
+// Wrela 2.0 Standard Library - Cortex (Hybrid Sparse Integer Cortex: Q15, hv4k, HTable & Multi-Rate)
 module StdCortex<index Slot> {
   field sensory[Slot] : q15 = 0;
   field activation[Slot] : q15 = 0;
+  field episodic_hv[Slot] : hv4k = 0;
+  htable synapse_idx[cap: 64, probe: 8] : u32 -> q15;
 
   step relu_q15(x: q15) -> q15 {
     clamp(x, 0, 16384)
@@ -9,5 +11,9 @@ module StdCortex<index Slot> {
 
   step hebbian_delta(pre: q15, post: q15, shift: i32) -> q15 {
     (pre * post) >> shift
+  }
+
+  step consolidate_hv(cur: hv4k, cue: hv4k, trace: hv4k) -> hv4k {
+    bundle_maj(cur, cue, trace)
   }
 }

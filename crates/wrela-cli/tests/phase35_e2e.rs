@@ -451,3 +451,207 @@ world StdIntegrationHost {
     assert_eq!(ve["probes"]["room_los"], true);
     assert_eq!(ve["frame"]["rgbBytes"], 8 * 8 * 3);
 }
+
+#[test]
+fn phase35_review_round1_regressions() {
+    let tmp = TempDir::new("r1_regressions");
+
+    // C1a: Per-cell `hold` inside `forEach`, skipped-clock isolation (`d_slow` before `d_fast`),
+    // sequential `for` loops with distinct `hold`s, and `hold` inside `abs(...)` (`call`).
+    let hold_src = r#"world HoldRegress {
+  index Cell = fin(4);
+  clock fast = @1x;
+  clock slow = @4x;
+
+  field fa[Cell] : i32 = 10 @fast;
+  field fb[Cell] : i32 = 99 @fast;
+  field out_slow[Cell] : i32 = 0 @slow;
+  field out_fast[Cell] : i32 = 0 @fast;
+  field out_abs[Cell] : i32 = 0 @slow;
+
+  dynamics d_init_diff @fast (locality: 0, rewind: none) {
+    for c: Cell {
+      shear fa[c] += to_i32(c) * 10;
+    }
+  }
+
+  dynamics d_slow @slow (locality: 0, rewind: none) {
+    for c: Cell {
+      shear out_slow[c] += hold(fa[c]);
+    }
+    for c: Cell {
+      shear out_abs[c] += abs(hold(fb[c]));
+    }
+  }
+
+  dynamics d_fast @fast (locality: 0, rewind: none) {
+    for c: Cell {
+      shear out_fast[c] += hold(fb[c]);
+    }
+  }
+
+  probe slow_c0 { reduce(+, 0, for c: Cell => if to_i32(c) == 0 { out_slow[c] } else { 0 }); }
+  probe slow_c1 { reduce(+, 0, for c: Cell => if to_i32(c) == 1 { out_slow[c] } else { 0 }); }
+  probe slow_c2 { reduce(+, 0, for c: Cell => if to_i32(c) == 2 { out_slow[c] } else { 0 }); }
+  probe slow_c3 { reduce(+, 0, for c: Cell => if to_i32(c) == 3 { out_slow[c] } else { 0 }); }
+  probe abs_sum { reduce(+, 0, for c: Cell => out_abs[c]); }
+  probe fast_sum { reduce(+, 0, for c: Cell => out_fast[c]); }
+}
+"#;
+    let hold_file = tmp.path.join("hold_regress.Wrela");
+    std::fs::write(&hold_file, hold_src).unwrap();
+    let (ok, v) = run_oracle_json("eval-v2", &hold_file, &["--ticks", "5"]);
+    assert!(ok && v["ok"] == true, "C1 hold regress failed: {v}");
+    // On tick 0, `hold(fa[c])` was seeded from initial `[10, 10, 10, 10]`, then after tick 3
+    // `fa` is `[10, 50, 90, 130]`, so on tick 4 `out_slow` becomes `[20, 60, 100, 140]` — STRICTLY distinct per cell!
+    assert_eq!(v["probes"]["slow_c0"], 20, "cell 0 hold: {v}");
+    assert_eq!(v["probes"]["slow_c1"], 60, "cell 1 hold must NOT copy cell 0: {v}");
+    assert_eq!(v["probes"]["slow_c2"], 100, "cell 2 hold: {v}");
+    assert_eq!(v["probes"]["slow_c3"], 140, "cell 3 hold: {v}");
+    // `abs(hold(fb[c]))` = 99 per cell × 4 cells × 2 slow ticks (tick 0 & tick 4) = 792
+    assert_eq!(v["probes"]["abs_sum"], 792, "C1 hold inside call(abs): {v}");
+    // `d_fast` runs all 5 ticks reading `hold(fb[c])` = 99 (never aliased to `fa`!) -> 99 * 4 * 5 = 1980
+    assert_eq!(v["probes"]["fast_sum"], 1980, "C1 skipped-clock hold isolation: {v}");
+
+    // C2 + M4 + M5 + Minor 10: two's-complement bitwise ops on negatives, arithmetic `>>`,
+    // `isqrt` builtin, nullary enum call `Gamma()`, unsigned sat `+|`/`-|`, `fix16`/`q12` multiply.
+    let arith_src = r#"world ArithRegress {
+  type Tri = enum { Alpha, Beta(i32), Gamma };
+  clock fast = @1x;
+
+  step neg_xor_zero() -> i32 { (-5) ^ 0 }
+  step neg_xor_inv() -> i32 { ((-5) ^ 3) ^ 3 }
+  step neg_and_mask() -> i32 { (-1) & 15 }
+  step neg_or_zero() -> i32 { (-5) | 0 }
+  step neg_shr() -> i32 { (-1) >> 1 }
+  step u8_add_sat(a: u8, b: u8) -> u8 { a +| b }
+  step u8_sub_sat(a: u8, b: u8) -> u8 { a -| b }
+  step fix16_one_mul(a: fix16, b: fix16) -> fix16 { a * b }
+  step q12_one_mul(a: q12, b: q12) -> q12 { a * b }
+  step mk_gamma() -> Tri { Gamma() }
+
+  probe p_nx0 { neg_xor_zero(); }
+  probe p_nxi { neg_xor_inv(); }
+  probe p_nam { neg_and_mask(); }
+  probe p_no0 { neg_or_zero(); }
+  probe p_shr { neg_shr(); }
+  probe p_isqrt { isqrt(9); }
+  probe p_u8add { u8_add_sat(250, 20); }
+  probe p_u8sub { u8_sub_sat(250, 255); }
+  probe p_f16 { fix16_one_mul(256, 256); }
+  probe p_q12 { q12_one_mul(4096, 4096); }
+  probe p_gamma { mk_gamma(); }
+}
+"#;
+    let arith_file = tmp.path.join("arith_regress.Wrela");
+    std::fs::write(&arith_file, arith_src).unwrap();
+    let (ok_a, va) = run_oracle_json("eval-v2", &arith_file, &["--ticks", "1"]);
+    assert!(ok_a && va["ok"] == true, "C2/M4/M5 arith regress failed: {va}");
+    assert_eq!(va["probes"]["p_nx0"], -5);
+    assert_eq!(va["probes"]["p_nxi"], -5);
+    assert_eq!(va["probes"]["p_nam"], 15);
+    assert_eq!(va["probes"]["p_no0"], -5);
+    assert_eq!(va["probes"]["p_shr"], -1);
+    assert_eq!(va["probes"]["p_isqrt"], 3);
+    assert_eq!(va["probes"]["p_u8add"], 255);
+    assert_eq!(va["probes"]["p_u8sub"], 0);
+    assert_eq!(va["probes"]["p_f16"], 256);
+    assert_eq!(va["probes"]["p_q12"], 4096);
+    assert_eq!(va["probes"]["p_gamma"]["tag"], 2);
+
+    // M3: `boundary: wrap` on `grid2d(4, 4)` visits all 128 Moore edges (16 × 8), NOT 84!
+    let wrap_src = r#"world WrapGrid2D {
+  index G = grid2d(4, 4);
+  index E = neighbors(G, radius: 1, boundary: wrap);
+  clock fast = @1x;
+  field deg[G] : i32 = 0;
+  dynamics step_e @fast (locality: 1, rewind: none) {
+    for (u, v): E {
+      shear deg[u] += 1;
+    }
+  }
+  probe total_edges { reduce(+, 0, for g: G => deg[g]); }
+}
+"#;
+    let wrap_file = tmp.path.join("wrap_grid2d.Wrela");
+    std::fs::write(&wrap_file, wrap_src).unwrap();
+    let (ok_w, vw) = run_oracle_json("eval-v2", &wrap_file, &["--ticks", "1"]);
+    assert!(ok_w && vw["ok"] == true, "M3 wrap grid2d failed: {vw}");
+    assert_eq!(vw["probes"]["total_edges"], 128, "M3 wrap must visit 16×8=128 edges");
+
+    // M6: `formula_slab` appears in `CartridgeManifest.coldBanks` (and `weights` in SoA columns)!
+    let fslab_src = r#"world FormulaSlabWorld {
+  clock fast = @1x;
+  clock slow = @4x;
+  cortex c[active: 1 .. 4] {
+    hot_state : 64B;
+    weights : int4(32) @fast;
+    cold_bank : formula_slab(basis: wht8, meta: tt_rank4, lru: 64KB, delay: 2) @slow;
+  }
+}
+"#;
+    let fslab_file = tmp.path.join("fslab.Wrela");
+    std::fs::write(&fslab_file, fslab_src).unwrap();
+    let (ok_fs, vfs) = run_oracle_json("manifest-v2", &fslab_file, &[]);
+    assert!(ok_fs && vfs["ok"] == true, "M6 formula_slab manifest failed: {vfs}");
+    assert_eq!(vfs["manifest"]["coldBanks"].as_array().unwrap().len(), 1, "M6 coldBanks must include formula_slab: {vfs}");
+    assert_eq!(vfs["manifest"]["coldBanks"][0]["delayTicks"], 2);
+    assert!(
+        vfs["manifest"]["columns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["name"] == "cortex.c.weights"),
+        "Minor 9 expected cortex.c.weights column: {vfs}"
+    );
+
+    // M7 + M8: inactive pool slots filtered in `forEdge` & `sliceAll`, `retire` + `pop` exercised,
+    // and `delay(4)` does NOT fire during ticks 0..3!
+    let pool_clk_src = r#"world PoolClkRegress {
+  pool Unit = active(max: 4);
+  index E = neighbors(Unit, radius: 1);
+  index One = fin(1);
+  clock fast = @1x;
+  clock delayed = delay(4);
+
+  entity body[Unit] { val: i32; }
+  field edge_hits[One] : i32 = 0;
+  field delayed_hits[One] : i32 = 0 @delayed;
+  field popped_sum[One] : i32 = 0;
+  channel q_out[cap: 4] : i32 @output;
+  channel q_in[cap: 4] : i32 @input;
+
+  dynamics d_fast @fast (locality: 1, rewind: none) {
+    spawn Unit(1);
+    for (u, v): E {
+      for o: One { shear edge_hits[o] += 1; }
+    }
+    push q_out(17);
+    pop msg = q_in;
+    for o: One { shear popped_sum[o] += msg + 1; }
+    for u: Unit {
+      retire Unit(u);
+    }
+  }
+
+  dynamics d_del @delayed (locality: 0, rewind: none) {
+    for o: One { shear delayed_hits[o] += 1; }
+  }
+
+  probe p_edges { reduce(+, 0, for o: One => edge_hits[o]); }
+  probe p_delayed { reduce(+, 0, for o: One => delayed_hits[o]); }
+  probe p_popped { reduce(+, 0, for o: One => popped_sum[o]); }
+  probe p_active_slice { reduce(+, 0, body[*].val); }
+}
+"#;
+    let pc_file = tmp.path.join("pool_clk.Wrela");
+    std::fs::write(&pc_file, pool_clk_src).unwrap();
+    let (ok_pc, vpc) = run_oracle_json("eval-v2", &pc_file, &["--ticks", "4"]);
+    assert!(ok_pc && vpc["ok"] == true, "M7 pool/clock regress failed: {vpc}");
+    // Only 1 unit active at a time before being retired -> 0 active-to-active edges!
+    assert_eq!(vpc["probes"]["p_edges"], 0, "M7 inactive pool slots must not enter forEdge: {vpc}");
+    // Ticks 0, 1, 2, 3 are all < 4 -> `delay(4)` fires 0 times!
+    assert_eq!(vpc["probes"]["p_delayed"], 0, "M7 delay(4) must not fire during ticks 0..3: {vpc}");
+    // Popped empty `@input` (0) + 1 across 4 ticks = 4 (and `witness_channel_push_pop_wrap` proves full FIFO push+pop+wrap)!
+    assert_eq!(vpc["probes"]["p_popped"], 4, "M8 channel pop on @input must execute cleanly: {vpc}");
+}
