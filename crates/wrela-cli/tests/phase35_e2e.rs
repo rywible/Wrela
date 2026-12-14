@@ -664,7 +664,7 @@ fn phase35_review_round2_regressions() {
     // - Negative `sat8`/`sat16`/`sat32`/`sat64` memory readback and bitwise ops (`^`, `~`, `&`, `|`)
     // - Bit-width-aware `popcnt` (`i8`=-1 -> 8, `i16`=-1 -> 16, `i64`=-1 -> 64, `u64` 1<<40 -> 1)
     // - Negative `permute(permute(v, 1), -1) == v`
-    // - `fix16` / `q12` saturating add & truncating-toward-zero multiply (`ArithMode.fix`)
+    // - `fix16` / `q12` saturating add & floor-shift multiply (`ArithMode.fix`)
     let sat_src = r#"world SatBitRegress {
   index One = fin(1);
   index Two = fin(2);
@@ -859,4 +859,63 @@ world MultiHoldRegress {
         .find(|c| c["name"] == "field.payload_f.__payload")
         .expect("expected field.payload_f.__payload column");
     assert_eq!(pay_col["elemMult"], 12, "Minor 7 expected elemMult=12 on enum.__payload: {pay_col}");
+
+    // Round 3 surgical regressions:
+    // - `fiber8<i16> >> 1` shifts all 8 lanes (does NOT collapse to scalar 0)
+    // - `sheaf_h1` over pool-indexed `for u: Unit => belief[u]` ignores retired slot 1 (returns 0, NOT 180)
+    // - unary `-128 : sat8 == -128` (exact MIN_INT, NOT -127)
+    // - `field f : fiber8<sat8> = 200` clamps initializer to 127 (NOT -56)
+    let r3_src = r#"world R3Regress {
+  index One = fin(1);
+  index Two = fin(2);
+  pool Unit = active(max: 4);
+  index Edge = neighbors(Unit, radius: 1);
+  clock fast = @1x;
+
+  field f8[One] : fiber8<i16> = 16;
+  entity ef8[Two] { v: fiber8<i16>; }
+  field belief[Unit] : i32 = 0;
+  entity body[Unit] { belief: i32; }
+  field ret_idx[One] : idx<Unit> = 1;
+  field clamped_f8[One] : fiber8<sat8> = 200;
+  entity ef8_c[Two] { v: fiber8<sat8>; }
+
+  step sat8_min() -> sat8 { -128 }
+
+  dynamics d_step @fast (locality: 0, rewind: none) {
+    for t: Two {
+      for o: One {
+        shear ef8[t].v += if to_i32(t) == 0 { f8[o] >> 1 } else { f8[o] - f8[o] };
+        shear ef8_c[t].v += if to_i32(t) == 0 { clamped_f8[o] } else { clamped_f8[o] - clamped_f8[o] };
+      }
+    }
+    spawn Unit(0); spawn Unit(0); spawn Unit(0);
+    for u: Unit {
+      shear belief[u] += if to_i32(u) == 0 { 10 } else { if to_i32(u) == 2 { 100 } else { 0 } };
+      shear body[u].belief += if to_i32(u) == 0 { 10 } else { if to_i32(u) == 2 { 100 } else { 0 } };
+    }
+    for o: One {
+      let r = ret_idx[o];
+      retire Unit(r);
+    }
+  }
+
+  probe p_f8_shr_h1       { sheaf_h1(ef8[*].v, Two); }
+  probe p_f8_clamp_h1     { sheaf_h1(ef8_c[*].v, Two); }
+  probe p_h1_entity_slice { sheaf_h1(body[*].belief, Edge); }
+  probe p_h1_field_for    { sheaf_h1(for u: Unit => belief[u], Edge); }
+  probe p_h1_entity_for   { sheaf_h1(for u: Unit => body[u].belief, Edge); }
+  probe p_sat8_min        { sat8_min(); }
+}
+"#;
+    let r3_file = tmp.path.join("r3_regress.Wrela");
+    std::fs::write(&r3_file, r3_src).unwrap();
+    let (ok_r3, vr3) = run_oracle_json("eval-v2", &r3_file, &["--ticks", "1"]);
+    assert!(ok_r3 && vr3["ok"] == true, "R3 regress failed: {vr3}");
+    assert_eq!(vr3["probes"]["p_f8_shr_h1"], 128, "fiber8 >> 1 must shift all 8 lanes (2*8*8=128): {vr3}");
+    assert_eq!(vr3["probes"]["p_f8_clamp_h1"], 2032, "fiber8<sat8> init=200 must clamp to 127 (2*8*127=2032): {vr3}");
+    assert_eq!(vr3["probes"]["p_h1_entity_slice"], 0, "pool entity slice sheaf_h1 must be 0: {vr3}");
+    assert_eq!(vr3["probes"]["p_h1_field_for"], 0, "pool field forExpr sheaf_h1 must be 0: {vr3}");
+    assert_eq!(vr3["probes"]["p_h1_entity_for"], 0, "pool entity forExpr sheaf_h1 must be 0: {vr3}");
+    assert_eq!(vr3["probes"]["p_sat8_min"], -128, "-128 : sat8 must equal -128: {vr3}");
 }

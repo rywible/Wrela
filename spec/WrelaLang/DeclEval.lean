@@ -1259,8 +1259,13 @@ def evalBinOp (op : DeclBinOp) (ty : DeclTy) (a b : DeclVal) : DeclVal :=
       | .fiber8V l1, .fiber8V l2 =>
           let inner := match ty with | .fiber8 t => t | _ => .i16
           .fiber8V (List.zipWith (evalIntBinOp op inner) l1 l2)
+      | .fiber8V l1, .intV s =>
+          let inner := match ty with | .fiber8 t => t | _ => .i16
+          .fiber8V (l1.map fun lane => evalIntBinOp op inner lane s)
       | .leech24V l1, .leech24V l2 =>
           .leech24V (List.zipWith (evalIntBinOp op .i16) l1 l2)
+      | .leech24V l1, .intV s =>
+          .leech24V (l1.map fun lane => evalIntBinOp op .i16 lane s)
       | .hv4kV w1, .hv4kV w2 =>
           match op with
           | .bitXor => .hv4kV (hv4kXorBind w1 w2)
@@ -1344,17 +1349,21 @@ def evalTypedExpr (fuel : Nat) (ctx : EvalCtx) (m : Mem) (e : TypedExpr) : DeclV
                   let (va, _) := evalTypedExpr fuel' (ctx.childHold "a") m a
                   (va, m)
           | .neg =>
-              let (va, m1) := evalTypedExpr fuel' (ctx.childHold "a") m a
-              let res := match va with
-                | .vec3V x y z =>
-                    let inner := match ty with | .vec3 t => t | _ => .i32
-                    .vec3V (maskDeclInt inner (-x)) (maskDeclInt inner (-y)) (maskDeclInt inner (-z))
-                | .fiber8V ls =>
-                    let inner := match ty with | .fiber8 t => t | _ => .i16
-                    .fiber8V (ls.map fun z => maskDeclInt inner (-z))
-                | .leech24V ls => .leech24V (ls.map fun z => maskDeclInt .i16 (-z))
-                | _ => .intV (maskDeclInt ty (-va.asInt))
-              (res, m1)
+              match a with
+              | .lit _ _ _ _ n =>
+                  (.intV (maskDeclInt ty (-(n : Int))), m)
+              | _ =>
+                  let (va, m1) := evalTypedExpr fuel' (ctx.childHold "a") m a
+                  let res := match va with
+                    | .vec3V x y z =>
+                        let inner := match ty with | .vec3 t => t | _ => .i32
+                        .vec3V (maskDeclInt inner (-x)) (maskDeclInt inner (-y)) (maskDeclInt inner (-z))
+                    | .fiber8V ls =>
+                        let inner := match ty with | .fiber8 t => t | _ => .i16
+                        .fiber8V (ls.map fun z => maskDeclInt inner (-z))
+                    | .leech24V ls => .leech24V (ls.map fun z => maskDeclInt .i16 (-z))
+                    | _ => .intV (maskDeclInt ty (-va.asInt))
+                  (res, m1)
           | .not =>
               let (va, m1) := evalTypedExpr fuel' (ctx.childHold "a") m a
               (.boolV (!va.asBool), m1)
@@ -1515,6 +1524,26 @@ def evalTypedExpr (fuel : Nat) (ctx : EvalCtx) (m : Mem) (e : TypedExpr) : DeclV
                           let actArr := ((List.range pd.maxCap).map fun i =>
                             readBitset ctx.lay curMem pd.activeMaskCol i).toArray
                           (rawVals, some actArr, m)
+                      | none =>
+                          let (vs, m1) := evalTypedExpr fuel' (ctx.childHold "arg0") m sliceE
+                          let xs := match vs with | .arrayV ys => ys | y => [y]
+                          (xs, none, m1)
+                  | .forExpr _ _ _ _ v dom bE | .soacMap _ _ _ _ v dom bE =>
+                      match ctx.lay.pools.find? (fun pd => pd.poolName == dom) with
+                      | some pd =>
+                          let c := max 1 pd.maxCap
+                          let bCtx := (ctx.childHold "arg0").childHold "b"
+                          let actList := (List.range pd.maxCap).map fun i =>
+                            readBitset ctx.lay curMem pd.activeMaskCol i
+                          let (revVals, mFinal) := (List.range pd.maxCap).foldl (fun (acc, cm) idx =>
+                            if readBitset ctx.lay curMem pd.activeMaskCol idx then
+                              let ctx' := { bCtx.pushLocal v (.intV (Int.ofNat idx)) with
+                                            loopFlatIdx := ctx.loopFlatIdx * c + idx }
+                              let (bv, cm') := evalTypedExpr fuel' ctx' cm bE
+                              (bv :: acc, cm')
+                            else
+                              (defaultDeclVal 8 ctx.types bE.ty :: acc, cm)) ([], m)
+                          (revVals.reverse, some actList.toArray, mFinal)
                       | none =>
                           let (vs, m1) := evalTypedExpr fuel' (ctx.childHold "arg0") m sliceE
                           let xs := match vs with | .arrayV ys => ys | y => [y]
@@ -1998,9 +2027,11 @@ def initDeclMem (p : TypedDeclProg) (lay : SoaLayout) : Mem :=
         | some card =>
             let iv : Int := (f.initVal : Int)
             let initV : DeclVal := match f.ty with
-              | .vec3 _ => .vec3V iv iv iv
-              | .fiber8 _ => .fiber8V (List.replicate 8 iv)
-              | .leech24 => .leech24V (List.replicate 24 iv)
+              | .vec3 inner =>
+                  let mv := maskDeclInt inner iv
+                  .vec3V mv mv mv
+              | .fiber8 inner => .fiber8V (List.replicate 8 (maskDeclInt inner iv))
+              | .leech24 => .leech24V (List.replicate 24 (maskDeclInt .i16 iv))
               | .hv4k => .hv4kV (if f.initVal == 0 then hv4kZero else hv4kFromSeed f.initVal)
               | .bool => .boolV (f.initVal != 0)
               | _ => .intV (maskDeclInt f.ty iv)
@@ -2292,6 +2323,7 @@ theorem witness_q15_complex_phasor :
     popcntNat 16 (toTwosComp .i16 (-1)) = 16 ∧
     popcntNat 64 (toTwosComp .i64 (-1)) = 64 ∧
     popcntNat 64 (toTwosComp .u64 ((1 : Int) * (2 ^ 40 : Int))) = 1 ∧
+    evalBinOp .shr (.fiber8 .i16) (.fiber8V (List.replicate 8 16)) (.intV 1) == .fiber8V (List.replicate 8 8) ∧
     evalIntBinOp .shr .i32 (-1) 1 = -1 := by decide
 
 /-- Anti-vacuity witness 6: `sheaf_h1` is `0` on globally consistent beliefs, `> 0` on disagreement,
