@@ -408,6 +408,8 @@ import WrelaSpec
 #print axioms WrelaSpec.decodeRichVal_encodeRichVal
 #print axioms WrelaSpec.declAbi_roundtrip_exact
 #print axioms WrelaSpec.declAbi_vec3_roundtrip
+#print axioms WrelaSpec.declAbi_record_soa_roundtrip
+#print axioms WrelaSpec.declAbi_enum_soa_roundtrip
 #print axioms WrelaSpec.declAbi_hv4k_roundtrip
 #print axioms WrelaSpec.hv4k_xor_bind_self_inverse
 #print axioms WrelaSpec.evalParSoacU32_neutral_right

@@ -4213,20 +4213,23 @@ theorem av_phase29_gpu_miner :
 
 set_option maxRecDepth 4096 in
 /-- Phase 30 comprehensive anti-vacuity & negative rejection witnesses across ALL 4 modules:
-    1. `DeclAbi.lean`: `buildRichAbi` positive (with `vec3<fix16>`, `record`, compound
-       `enum { Va(vec3<i32>), Vb(Pair) }` having exact `12 B` payload NOT truncated to `4 B`,
-       `hv4k` = `512 B`, `@input` in `Segment.input`, `@output` in `Segment.output`), plus
-       negative rejection of unknown domain and deep recursive types.
-    2. `DeclWgslPar.lean`: `parScheduleToWgslShader` non-empty (`fns.length = 3`,
-       `wgslZeroFloatAudit = true`), `wgslTextZeroFloatAudit` positive & negative (`f32`/`f16`/`1.5`),
-       `extractParScheduleFromDecl` on a `DeclProg`, plus negative rejection of `.sub` reduction
-       and `shift = 40 ≥ 32`.
-    3. `DeclPolyTile.lean`: `checkPolyTileCert` + `compilePolyTiledWgslShader` (`fns.length = 1`,
-       `wgslZeroFloatAudit = true`) for both `64×64×64` (`9,216 B`) AND degenerate `1×1×1` (`8 B`),
-       plus negative rejection of under-sized halo (`H = 1`), overlapping tiles (`sx = 4`), and
-       `> 16 KB` SRAM (`16×16×8`).
-    4. `DeclSimd.lean`: `emitSimdAuditPair` positive for `wrapAddConst` (`card = 5`, non-multiple)
-       + `detectSimdLoopsFromDecl`, plus negative rejection of overlapping `dstOff = 68, srcOff = 64, card = 8`! -/
+    1. `DeclAbi.lean`: `buildRichAbi` positive (`vec3<fix16>`, `record`, compound `enum` with
+       12 B payload NOT truncated to 4 B, `hv4k` = 512 B, `@input` / `@output` segments),
+       plus negative rejection of unknown domain and cyclic recursive types.
+    2. `DeclWgslPar.lean`: `parScheduleToWgslShader` (`fns.length = 3`, `wgslZeroFloatAudit = true`),
+       hardened `wgslTextZeroFloatAudit` (accepting `bitcast<i32>(2147483648u)` and rejecting
+       `f32`, `1.5`, `1.`, `.5`, `1e5`, `0x1p0`, `1f`, `0h`, `sin(x)`), Level-2
+       `emitParReduceFinalWgsl` accepting `numPartials = 391 > 256` and rejecting `65536`,
+       fail-closed `extractParScheduleFromDecl` (positive on 4B `forEach`, negative on `u8`
+       field and wrong domain), plus rejection of `shift = 40` and `.sub`.
+    3. `DeclPolyTile.lean`: `checkPolyTileCert`, `compilePolyTiledWgslShader` (`64^3` & `1×1×1`),
+       `wgslI32Lit` wrapping `i32::MIN` & `3000000000` safely, `checkPolyTileCertForProg`
+       (accepting `4×4×4` on `morton3d(4)` + matching `neighbors` + `flux`, rejecting `64×1×1`
+       on `morton3d(4)`), plus rejection of under-sized halo, overlapping tiles, `> 16 KB` SRAM,
+       and `gridX ≥ 2^31`.
+    4. `DeclSimd.lean`: `emitSimdAuditPair` positive (`card = 5`) and negative overlapping
+       `dstOff = 68, srcOff = 64, card = 8`, plus `detectSimdLoopsFromDecl` positive on
+       unit-stride `forEach` and negative on mismatched index / sibling-aliased body. -/
 theorem av_phase30_abi_par_polytile_simd :
     let richWorld : DeclProg :=
       { name := "AvRich"
@@ -4242,6 +4245,45 @@ theorem av_phase30_abi_par_polytile_simd :
     let badDomWorld : DeclProg :=
       { name := "AvBadDom"
         items := [.fieldDecl { name := "x", indexSet := "Missing", ty := .i32, initVal := 0 }] }
+    let parGoodWorld : DeclProg :=
+      { name := "AvParGood"
+        items :=
+          [ .clockDecl { name := "fast", rate := .rate1x }
+          , .indexDecl { name := "N", kind := .fin 16 }
+          , .fieldDecl { name := "x", indexSet := "N", ty := .i32, initVal := 1 }
+          , .dynamicsDecl
+              { name := "d", clk := "fast", locality := 0, rewind := .landauer
+                body := [.forEach "i" "N" [.shear (.fieldT "x" "i") .addEq (.lit 3)]] } ] }
+    let parBadU8World : DeclProg :=
+      { name := "AvParU8"
+        items :=
+          [ .clockDecl { name := "fast", rate := .rate1x }
+          , .indexDecl { name := "N", kind := .fin 16 }
+          , .fieldDecl { name := "b", indexSet := "N", ty := .u8, initVal := 1 }
+          , .dynamicsDecl
+              { name := "d", clk := "fast", locality := 0, rewind := .landauer
+                body := [.forEach "i" "N" [.shear (.fieldT "b" "i") .addEq (.lit 1)]] } ] }
+    let simdBadAliasWorld : DeclProg :=
+      { name := "AvSimdAlias"
+        items :=
+          [ .clockDecl { name := "fast", rate := .rate1x }
+          , .indexDecl { name := "N", kind := .fin 16 }
+          , .fieldDecl { name := "x", indexSet := "N", ty := .i32, initVal := 1 }
+          , .dynamicsDecl
+              { name := "d", clk := "fast", locality := 0, rewind := .landauer
+                body := [.forEach "i" "N"
+                  [ .shear (.fieldT "x" "i") .addEq (.lit 1)
+                  , .shear (.fieldT "x" "i") .xorEq (.lit 2) ]] } ] }
+    let polyWorld : DeclProg :=
+      { name := "AvPoly4"
+        items :=
+          [ .clockDecl { name := "fast", rate := .rate1x }
+          , .indexDecl { name := "Cell", kind := .morton3d 4 }
+          , .indexDecl { name := "Edge", kind := .neighbors "Cell" 1 }
+          , .fieldDecl { name := "heat", indexSet := "Cell", ty := .i32, initVal := 100 }
+          , .dynamicsDecl
+              { name := "phys", clk := "fast", locality := 1, rewind := .landauer
+                body := [.forEdge "u" "v" "Edge" [.flux "heat" "u" "v" (.lit 1)]] } ] }
     let recTypes : List TypeDecl :=
       [{ name := "Loop", body := .recordT [("self", .named "Loop")] }]
     let bigL : MemoryLayout :=
@@ -4262,6 +4304,20 @@ theorem av_phase30_abi_par_polytile_simd :
         stencilWeightCenter := 2, stencilWeightNbr := 1, stencilShift := 3,
         outputTileStrideX := 8, outputTileStrideY := 8, outputTileStrideZ := 4,
         numStorageBuffers := 2 }
+    let cert4x4x4 : PolyTileCert :=
+      { gridX := 4, gridY := 4, gridZ := 4,
+        tileX := 4, tileY := 4, tileZ := 4,
+        haloRadius := 1, temporalDepth := 2, declaredHalo := 2,
+        stencilWeightCenter := 2, stencilWeightNbr := 1, stencilShift := 3,
+        outputTileStrideX := 4, outputTileStrideY := 4, outputTileStrideZ := 4,
+        numStorageBuffers := 2 }
+    let cert64x1x1 : PolyTileCert :=
+      { gridX := 64, gridY := 1, gridZ := 1,
+        tileX := 8, tileY := 1, tileZ := 1,
+        haloRadius := 1, temporalDepth := 2, declaredHalo := 2,
+        stencilWeightCenter := 2, stencilWeightNbr := 1, stencilShift := 3,
+        outputTileStrideX := 8, outputTileStrideY := 1, outputTileStrideZ := 1,
+        numStorageBuffers := 2 }
     let deg111Cert : PolyTileCert :=
       { gridX := 1, gridY := 1, gridZ := 1,
         tileX := 1, tileY := 1, tileZ := 1,
@@ -4275,6 +4331,7 @@ theorem av_phase30_abi_par_polytile_simd :
       { goodCert with
         tileX := 16, tileY := 16, tileZ := 8,
         outputTileStrideX := 16, outputTileStrideY := 16, outputTileStrideZ := 8 }
+    let badHugeGridCert : PolyTileCert := { goodCert with gridX := 2147483648 }
     let goodAddSimd : SoaVecLoop :=
       { width := .i32x4, op := .wrapAddConst 5, dstOff := 64, srcOff := 64, card := 5 }
     let badOverlapSimd : SoaVecLoop :=
@@ -4286,27 +4343,45 @@ theorem av_phase30_abi_par_polytile_simd :
       (.named "BigMsg") = some 16 ∧
     (buildRichAbi badDomWorld).isNone = true ∧
     (flattenDeclTyCols 8 recTypes (.named "Loop") "x").isNone = true ∧
-    -- 2. DeclWgslPar non-empty shader + text zero-float audit (pos & neg) + negative rejections
+    -- 2. DeclWgslPar non-empty shader + hardened text zero-float audit + Level-2 391 partials + extractParScheduleFromDecl
     ((parScheduleToWgslShader parSched).map (fun s => (s.fns.length, wgslZeroFloatAudit s))) = some (3, true) ∧
-    wgslTextZeroFloatAudit "@compute @workgroup_size(256) fn main() { let x: u32 = 1u; }" = true ∧
+    wgslTextZeroFloatAudit "@compute @workgroup_size(256) fn main() { let x: i32 = bitcast<i32>(2147483648u); }" = true ∧
     wgslTextZeroFloatAudit "let x: f32 = 1.0;" = false ∧
-    wgslTextZeroFloatAudit "let x = 1.5;" = false ∧
-    wgslTextZeroFloatAudit "let x: f16 = 0;" = false ∧
+    wgslTextZeroFloatAudit "let x = 1.;" = false ∧
+    wgslTextZeroFloatAudit "let x = .5;" = false ∧
+    wgslTextZeroFloatAudit "let x = 1e5;" = false ∧
+    wgslTextZeroFloatAudit "let x = 0x1p0;" = false ∧
+    wgslTextZeroFloatAudit "let x = 1f;" = false ∧
+    wgslTextZeroFloatAudit "let x = 0h;" = false ∧
+    wgslTextZeroFloatAudit "let x = sin(y);" = false ∧
+    (emitParReduceFinalWgsl .add 391 0 0).isSome = true ∧
+    (emitParReduceFinalWgsl .add 65536 0 0).isNone = true ∧
+    ((extractParScheduleFromDecl parGoodWorld).map (fun s => s.passes.length)) = some 1 ∧
+    (extractParScheduleFromDecl parBadU8World).isNone = true ∧
     (emitParPassWgsl badParShift).isNone = true ∧
     (emitParPassWgsl badParSub).isNone = true ∧
-    -- 3. DeclPolyTile positive (64^3 and 1x1x1) + non-empty AST shader + negative rejections
+    -- 3. DeclPolyTile positive (64^3, 1x1x1, 4^3 prog-coupled) + safe i32 literal wrap + negative rejections
     checkPolyTileCert goodCert = true ∧
     polyTileSharedBytes goodCert = 9216 ∧
+    wgslI32Lit (-2147483648) = "bitcast<i32>(2147483648u)" ∧
+    wgslI32Lit 3000000000 = "bitcast<i32>(3000000000u)" ∧
+    checkPolyTileCertForProg polyWorld cert4x4x4 = true ∧
+    checkPolyTileCertForProg polyWorld cert64x1x1 = false ∧
     ((compilePolyTiledWgslShader bigL goodCert).map (fun s => (s.fns.length, wgslZeroFloatAudit s))) = some (1, true) ∧
     ((compilePolyTiledWgslShader bigL deg111Cert).map (fun s => (s.fns.length, wgslZeroFloatAudit s))) = some (1, true) ∧
     checkPolyTileCert badHaloCert = false ∧
     checkPolyTileCert badOverlapCert = false ∧
     checkPolyTileCert badSramCert = false ∧
-    -- 4. DeclSimd positive (`wrapAddConst` `N = 5`) + negative overlapping `xorSrc` rejection
+    checkPolyTileCert badHugeGridCert = false ∧
+    -- 4. DeclSimd positive (`wrapAddConst` `N = 5` & `detectSimdLoopsFromDecl`) + negative overlap & alias rejections
     (emitSimdAuditPair bigL goodAddSimd).isSome = true ∧
     (emitSimdAuditPair bigL badOverlapSimd).isNone = true ∧
+    ((detectSimdLoopsFromDecl parGoodWorld).map (fun p => p.2.length)) = some 1 ∧
+    ((detectSimdLoopsFromDecl simdBadAliasWorld).map (fun p => p.2.length)) = some 0 ∧
     vecLoopIterations goodAddSimd = 2 := by
   refine ⟨by decide, by decide, by decide, by decide, by decide, by decide, by decide,
+    by decide, by decide, by decide, by decide, by decide, by decide, by decide, by decide,
+    by decide, by decide, by decide, by decide, by decide, by decide, by decide, by decide,
     by decide, by decide, by decide, by decide, by decide, by decide, by decide, by decide,
     by decide, by decide, by decide, by decide, by decide, by decide⟩
 

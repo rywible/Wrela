@@ -941,7 +941,60 @@ theorem declAbi_vec3_roundtrip (m : Mem) (w offX offY offZ x y z : Nat)
     rw [hbz] at hr
     rw [hr, decodeLEBytes_encodeLEBytes, Nat.mod_eq_of_lt hz]
 
-/-- **Theorem 4 (`declAbi_hv4k_roundtrip`)**:
+/-- **Theorem 4 (`declAbi_record_soa_roundtrip`)**:
+    Writing a multi-field `record` across its separate pairwise-disjoint SoA columns
+    (`off1` of width `w1`, `off2` of width `w2`) in `Segment.state` and reading each column
+    back recovers both field values losslessly without cross-column interference. -/
+theorem declAbi_record_soa_roundtrip (m : Mem) (w1 w2 off1 off2 v1 v2 : Nat)
+    (hv1 : v1 < 256 ^ w1) (hv2 : v2 < 256 ^ w2)
+    (hfit1 : off1 + w1 ≤ (byteList m.state).length)
+    (hfit2 : off2 + w2 ≤ (byteList m.state).length)
+    (hdisj : off1 + w1 ≤ off2 ∨ off2 + w2 ≤ off1) :
+    let m1 := writeStateBytes m off1 (encodeLEBytes w1 v1)
+    let m2 := writeStateBytes m1 off2 (encodeLEBytes w2 v2)
+    decodeLEBytes (readStateBytes m2 off1 w1) = v1 ∧
+    decodeLEBytes (readStateBytes m2 off2 w2) = v2 := by
+  have hb1 : (encodeLEBytes w1 v1).length = w1 := encodeLEBytes_length w1 v1
+  have hb2 : (encodeLEBytes w2 v2).length = w2 := encodeLEBytes_length w2 v2
+  let m1 := writeStateBytes m off1 (encodeLEBytes w1 v1)
+  have hlen1 : (byteList m1.state).length = (byteList m.state).length :=
+    writeStateBytes_state_length m off1 _ (by omega)
+  dsimp only
+  refine ⟨?_, ?_⟩
+  · rw [readStateBytes_writeStateBytes_disj m1 off2 off1 w1 (encodeLEBytes w2 v2) (by omega) (by omega) (by rw [hb2]; exact hdisj.symm)]
+    have hr := readStateBytes_writeStateBytes_same m off1 (encodeLEBytes w1 v1) (by omega)
+    rw [hb1] at hr
+    rw [hr, decodeLEBytes_encodeLEBytes, Nat.mod_eq_of_lt hv1]
+  · have hr := readStateBytes_writeStateBytes_same m1 off2 (encodeLEBytes w2 v2) (by omega)
+    rw [hb2] at hr
+    rw [hr, decodeLEBytes_encodeLEBytes, Nat.mod_eq_of_lt hv2]
+
+/-- **Theorem 5 (`declAbi_enum_soa_roundtrip`)**:
+    Writing a tagged `enum` across its separate `.__tag` (`4`-byte `u32` column at `offTag`) and
+    `.__payload` (`maxP`-byte compound payload column at `offPay`, never truncated to 4 bytes)
+    recovers both `tag` and the full compound `payload` bytes losslessly! -/
+theorem declAbi_enum_soa_roundtrip (m : Mem) (offTag offPay tag : Nat) (payload : List UInt8)
+    (htag : tag < 256 ^ 4)
+    (hfitTag : offTag + 4 ≤ (byteList m.state).length)
+    (hfitPay : offPay + payload.length ≤ (byteList m.state).length)
+    (hdisj : offTag + 4 ≤ offPay ∨ offPay + payload.length ≤ offTag) :
+    let m1 := writeStateBytes m offTag (encodeLEBytes 4 tag)
+    let m2 := writeStateBytes m1 offPay payload
+    decodeLEBytes (readStateBytes m2 offTag 4) = tag ∧
+    readStateBytes m2 offPay payload.length = payload := by
+  have hbt : (encodeLEBytes 4 tag).length = 4 := encodeLEBytes_length 4 tag
+  let m1 := writeStateBytes m offTag (encodeLEBytes 4 tag)
+  have hlen1 : (byteList m1.state).length = (byteList m.state).length :=
+    writeStateBytes_state_length m offTag _ (by omega)
+  dsimp only
+  refine ⟨?_, ?_⟩
+  · rw [readStateBytes_writeStateBytes_disj m1 offPay offTag 4 payload (by omega) (by omega) hdisj.symm]
+    have hr := readStateBytes_writeStateBytes_same m offTag (encodeLEBytes 4 tag) (by omega)
+    rw [hbt] at hr
+    rw [hr, decodeLEBytes_encodeLEBytes, Nat.mod_eq_of_lt htag]
+  · exact readStateBytes_writeStateBytes_same m1 offPay payload (by omega)
+
+/-- **Theorem 6 (`declAbi_hv4k_roundtrip`)**:
     Writing a 512-byte (128 × `u32`) `hv4k` hypervector into `Segment.state` and reading it back
     recovers all 128 `UInt32` words bit-for-bit! -/
 theorem declAbi_hv4k_roundtrip (m : Mem) (off : Nat) (ws : List UInt32) (hlen : ws.length = 128)

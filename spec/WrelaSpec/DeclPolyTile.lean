@@ -89,9 +89,15 @@ def checkPolyTileCert (c : PolyTileCert) : Bool :=
   decide (0 < c.gridX) &&
   decide (0 < c.gridY) &&
   decide (0 < c.gridZ) &&
+  decide (c.gridX < 2147483648) &&
+  decide (c.gridY < 2147483648) &&
+  decide (c.gridZ < 2147483648) &&
   decide (0 < c.tileX) &&
   decide (0 < c.tileY) &&
   decide (0 < c.tileZ) &&
+  decide (polyGridWgs c.gridX c.tileX ≤ 65535) &&
+  decide (polyGridWgs c.gridY c.tileY ≤ 65535) &&
+  decide (polyGridWgs c.gridZ c.tileZ ≤ 65535) &&
   decide (0 < c.haloRadius) &&
   decide (2 ≤ c.temporalDepth) &&
   decide (c.temporalDepth * c.haloRadius ≤ c.declaredHalo) &&
@@ -109,7 +115,7 @@ theorem polyTileCert_sram_budget (c : PolyTileCert) (h : checkPolyTileCert c = t
     polyTileSharedBytes c ≤ 16384 ∧ c.numStorageBuffers ≤ 8 := by
   unfold checkPolyTileCert at h
   simp only [Bool.and_eq_true, decide_eq_true_eq] at h
-  exact ⟨h.1.1.2, h.1.2⟩
+  omega
 
 /-! ## 2. Exact 3D Pure-Integer Stencil Semantics & Shrinking-Cone Time-Skewed Proof -/
 
@@ -260,10 +266,10 @@ theorem sramState_matches_global_cone (c : PolyTileCert) (hchk : checkPolyTileCe
       sramState c g ox oy oz s x y z = evalStencilSeq c s g x y z := by
   unfold checkPolyTileCert at hchk
   simp only [Bool.and_eq_true, decide_eq_true_eq] at hchk
-  have hgx : 0 < c.gridX := hchk.1.1.1.1.1.1.1.1.1.1.1.1.1.1
-  have hgy : 0 < c.gridY := hchk.1.1.1.1.1.1.1.1.1.1.1.1.1.2
-  have hgz : 0 < c.gridZ := hchk.1.1.1.1.1.1.1.1.1.1.1.1.2
-  have hhalo : c.temporalDepth * c.haloRadius ≤ c.declaredHalo := hchk.1.1.1.1.1.1.2
+  have hgx : 0 < c.gridX := by omega
+  have hgy : 0 < c.gridY := by omega
+  have hgz : 0 < c.gridZ := by omega
+  have hhalo : c.temporalDepth * c.haloRadius ≤ c.declaredHalo := by omega
   intro s
   induction s with
   | zero =>
@@ -405,13 +411,13 @@ theorem polyTile_matches_sequential (c : PolyTileCert) (hchk : checkPolyTileCert
       evalPolyTiledPerm c gInit wgPerm x y z = evalStencilSeq c c.temporalDepth gInit x y z := by
   have hchk0 := hchk
   unfold checkPolyTileCert at hchk
-  simp only [Bool.and_eq_true, decide_eq_true_eq] at hchk
-  have htx : 0 < c.tileX := hchk.1.1.1.1.1.1.1.1.1.1.1.2
-  have hty : 0 < c.tileY := hchk.1.1.1.1.1.1.1.1.1.1.2
-  have htz : 0 < c.tileZ := hchk.1.1.1.1.1.1.1.1.1.2
-  have hsx : c.outputTileStrideX = c.tileX := by simpa using hchk.1.1.1.1.1.2
-  have hsy : c.outputTileStrideY = c.tileY := by simpa using hchk.1.1.1.1.2
-  have hsz : c.outputTileStrideZ = c.tileZ := by simpa using hchk.1.1.1.2
+  simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at hchk
+  have htx : 0 < c.tileX := by omega
+  have hty : 0 < c.tileY := by omega
+  have htz : 0 < c.tileZ := by omega
+  have hsx : c.outputTileStrideX = c.tileX := by omega
+  have hsy : c.outputTileStrideY = c.tileY := by omega
+  have hsz : c.outputTileStrideZ = c.tileZ := by omega
   intro x y z hx hy hz
   -- Every workgroup that writes `(x, y, z)` writes the exact value `evalStencilSeq c K gInit x y z`!
   have hwrite_exact : ∀ (wg : Nat) (cur : Grid3D),
@@ -601,37 +607,80 @@ theorem polyTile_matches_sequential_stateHash (c : PolyTileCert) (hchk : checkPo
     rw [hpt x y z hx hy hz]
   exact ⟨hmem, congrArg stateHash hmem⟩
 
+/-- Helper: structurally recursive check whether a `DynStmt` list performs a stencil/flux pass
+    over `nbrIdx` on one of the fields declared on `gridIdx`. -/
+def dynStmtsHasStencilOn (fieldNames : List String) (nbrIdx : String) : Nat → List DynStmt → Bool
+  | 0, _ => false
+  | _, [] => false
+  | fuel + 1, st :: rest =>
+      let hit :=
+        match st with
+        | .forEdge _ _ dom body =>
+            dom == nbrIdx &&
+            body.any (fun b =>
+              match b with
+              | .flux fname _ _ _ => fieldNames.contains fname
+              | _ => false)
+        | .forEach _ _ body => dynStmtsHasStencilOn fieldNames nbrIdx fuel body
+        | _ => false
+      hit || dynStmtsHasStencilOn fieldNames nbrIdx fuel rest
+
 /-- Program-coupled polyhedral stencil certificate checker (Plan §2.2.3):
-    verifies `(checkDeclProg p).isOk = true`, confirms `p` declares a spatial grid (`morton3d` or
-    `fin`) whose cardinality equals `cert.gridX * cert.gridY * cert.gridZ` and a matching
-    `neighbors(..., radius: r)` stencil with `r = cert.haloRadius`, and validates `checkPolyTileCert`. -/
+    verifies `checkDeclProg p = true` and `checkPolyTileCert c = true`, confirms `p` declares
+    a spatial grid matching the EXACT 3D dimensions (`morton3d(side)` ↔ `(side, side, side)`,
+    `fin(n)` ↔ `(n, 1, 1)`), confirms a `neighbors(base, radius: r)` index bound to THAT SAME
+    grid index (`base == gridIdx && r == c.haloRadius`), and verifies `p` declares a field on
+    `gridIdx` plus a `dynamics` stencil/flux loop over that `neighbors` index! -/
 def checkPolyTileCertForProg (p : DeclProg) (c : PolyTileCert) : Bool :=
   if !checkDeclProg p || !checkPolyTileCert c then false
   else
-    let vol := c.gridX * c.gridY * c.gridZ
-    let hasGrid := p.items.any (fun it =>
+    let matchingGrids : List String := p.items.filterMap (fun it =>
       match it with
       | .indexDecl d =>
           match d.kind with
-          | .morton3d side => side * side * side == vol
-          | .fin n => n == vol
-          | .neighbors _ _ => false
-      | _ => false)
-    let hasNbr := p.items.any (fun it =>
-      match it with
-      | .indexDecl d =>
-          match d.kind with
-          | .neighbors _ r => r == c.haloRadius
-          | _ => false
-      | _ => false)
-    hasGrid && hasNbr
+          | .morton3d side =>
+              if c.gridX == side && c.gridY == side && c.gridZ == side then some d.name else none
+          | .fin n =>
+              if c.gridX == n && c.gridY == 1 && c.gridZ == 1 then some d.name else none
+          | .neighbors _ _ => none
+      | _ => none)
+    matchingGrids.any (fun gridIdx =>
+      let gridFields : List String := p.items.filterMap (fun it =>
+        match it with
+        | .fieldDecl fd => if fd.indexSet == gridIdx then some fd.name else none
+        | _ => none)
+      let matchingNbrs : List String := p.items.filterMap (fun it =>
+        match it with
+        | .indexDecl d =>
+            match d.kind with
+            | .neighbors base r =>
+                if base == gridIdx && r == c.haloRadius then some d.name else none
+            | _ => none
+        | _ => none)
+      !gridFields.isEmpty &&
+      matchingNbrs.any (fun nbrIdx =>
+        p.items.any (fun it =>
+          match it with
+          | .dynamicsDecl dyn => dynStmtsHasStencilOn gridFields nbrIdx 64 dyn.body
+          | _ => false)))
 
 /-! ## 4. Non-Empty Zero-Float Audit & Executable Time-Skewed `var<workgroup>` WGSL Emitter -/
 
-/-- Synthesize a non-empty pure-integer `WgslFn` AST for an accepted `PolyTileCert`. -/
+/-- Emit any Lean `Int` as a 100% legal wrapping 32-bit WGSL `i32` expression via
+    `bitcast<i32>(<u32>u)` — handles `i32::MIN` (`-2147483648`) and arbitrary folded weights
+    (e.g. `cEff = wc + 4*wn`) without ever overflowing WGSL signed literal bounds, matching
+    `BitVec.ofInt 32` in `stencilStepCell` bit-for-bit! -/
+def wgslI32Lit (z : Int) : String :=
+  "bitcast<i32>(" ++ toString (BitVec.ofInt 32 z).toNat ++ "u)"
+
+/-- Synthesize a non-empty pure-integer `WgslFn` AST for an accepted `PolyTileCert`
+    including `workgroupBarrier` synchronization and `lid`/`wid`-indexed tile stencil update. -/
 def polyTileToWgslFn (L : MemoryLayout) (c : PolyTileCert) : WgslFn :=
   let stSlice : SliceRef := { seg := .state, off := 0, len := L.stateBytes, isMut := true }
-  let center := WgslExpr.loadSeg .scratch (.intLit .i32 0) .i32
+  let tileIdx := WgslExpr.binop .i32 .add (.var "lid")
+    (.binop .i32 .mul (.var "wid") (.intLit .i32 (BitVec.ofNat 128 (c.tileX * c.tileY * c.tileZ))))
+  let byteIdx := WgslExpr.binop .i32 .mul tileIdx (.intLit .i32 4)
+  let center := WgslExpr.loadSeg .scratch byteIdx .i32
   let wc := WgslExpr.intLit .i32 (BitVec.ofInt 128 c.stencilWeightCenter)
   let wn := WgslExpr.intLit .i32 (BitVec.ofInt 128 c.stencilWeightNbr)
   let sh := WgslExpr.intLit .i32 (BitVec.ofNat 128 c.stencilShift)
@@ -644,7 +693,9 @@ def polyTileToWgslFn (L : MemoryLayout) (c : PolyTileCert) : WgslFn :=
     params := [("lid", .i32, .u32), ("wid", .i32, .u32)]
     locals := []
     slices := [stSlice]
-    body := .seq (.storeSeg stSlice (.intLit .i32 0) .i32 shifted) (.returnStmt (.intLit .i32 0))
+    body := .seq (.builtinStmt .workgroupBarrier)
+      (.seq (.storeSeg stSlice byteIdx .i32 shifted)
+        (.seq (.builtinStmt .workgroupBarrier) (.returnStmt (.intLit .i32 0))))
     retTy := .i32
     retWgslTy := .u32 }
 
@@ -730,7 +781,7 @@ def emitPolyTiledWgsl (c : PolyTileCert) : Option String :=
       "    let is_interior: bool = (" ++ toString hx ++ "u == 0u || (ox >= " ++ toString hx ++ "i && ox + " ++ toString (c.tileX + hx) ++ "i <= " ++ toString c.gridX ++ "i)) && (" ++
       toString hy ++ "u == 0u || (oy >= " ++ toString hy ++ "i && oy + " ++ toString (c.tileY + hy) ++ "i <= " ++ toString c.gridY ++ "i)) && (" ++
       toString hz ++ "u == 0u || (oz >= " ++ toString hz ++ "i && oz + " ++ toString (c.tileZ + hz) ++ "i <= " ++ toString c.gridZ ++ "i));\n" ++
-      "    // Stage 1: Cooperative load of padded (tx+2H)*(ty+2H)*(tz+2H) tile into sram_a\n" ++
+      "    // Stage 1: Cooperative load of padded (tx+2*H)*(ty+2*H)*(tz+2*H) tile into sram_a\n" ++
       "    for (var i: u32 = tid; i < " ++ toString vol ++ "u; i = i + 256u) {\n" ++
       "        let lx: u32 = i % " ++ toString px ++ "u;\n" ++
       "        let r1: u32 = i / " ++ toString px ++ "u;\n" ++
@@ -778,26 +829,26 @@ def emitPolyTiledWgsl (c : PolyTileCert) : Option String :=
       (if c.haloRadius == 1 && hy == 0 && hz == 0 then
         let cEff := c.stencilWeightCenter + 4 * c.stencilWeightNbr
         "                    if (use_a_src) {\n" ++
-        "                        sram_b[i] = (" ++ toString cEff ++ "i * sram_a[i] + " ++ toString c.stencilWeightNbr ++ "i * (sram_a[i - " ++ toString stepX ++ "u] + sram_a[i + " ++ toString stepX ++ "u])) >> " ++ toString c.stencilShift ++ "u;\n" ++
+        "                        sram_b[i] = (" ++ wgslI32Lit cEff ++ " * sram_a[i] + " ++ wgslI32Lit c.stencilWeightNbr ++ " * (sram_a[i - " ++ toString stepX ++ "u] + sram_a[i + " ++ toString stepX ++ "u])) >> " ++ toString c.stencilShift ++ "u;\n" ++
         "                    } else {\n" ++
-        "                        sram_a[i] = (" ++ toString cEff ++ "i * sram_b[i] + " ++ toString c.stencilWeightNbr ++ "i * (sram_b[i - " ++ toString stepX ++ "u] + sram_b[i + " ++ toString stepX ++ "u])) >> " ++ toString c.stencilShift ++ "u;\n" ++
+        "                        sram_a[i] = (" ++ wgslI32Lit cEff ++ " * sram_b[i] + " ++ wgslI32Lit c.stencilWeightNbr ++ " * (sram_b[i - " ++ toString stepX ++ "u] + sram_b[i + " ++ toString stepX ++ "u])) >> " ++ toString c.stencilShift ++ "u;\n" ++
         "                    }\n"
       else if c.haloRadius == 1 && hz == 0 then
         let cEff := c.stencilWeightCenter + 2 * c.stencilWeightNbr
         "                    if (use_a_src) {\n" ++
         "                        let nsum: i32 = sram_a[i - " ++ toString stepX ++ "u] + sram_a[i + " ++ toString stepX ++ "u] + sram_a[i - " ++ toString stepY ++ "u] + sram_a[i + " ++ toString stepY ++ "u];\n" ++
-        "                        sram_b[i] = (" ++ toString cEff ++ "i * sram_a[i] + " ++ toString c.stencilWeightNbr ++ "i * nsum) >> " ++ toString c.stencilShift ++ "u;\n" ++
+        "                        sram_b[i] = (" ++ wgslI32Lit cEff ++ " * sram_a[i] + " ++ wgslI32Lit c.stencilWeightNbr ++ " * nsum) >> " ++ toString c.stencilShift ++ "u;\n" ++
         "                    } else {\n" ++
         "                        let nsum: i32 = sram_b[i - " ++ toString stepX ++ "u] + sram_b[i + " ++ toString stepX ++ "u] + sram_b[i - " ++ toString stepY ++ "u] + sram_b[i + " ++ toString stepY ++ "u];\n" ++
-        "                        sram_a[i] = (" ++ toString cEff ++ "i * sram_b[i] + " ++ toString c.stencilWeightNbr ++ "i * nsum) >> " ++ toString c.stencilShift ++ "u;\n" ++
+        "                        sram_a[i] = (" ++ wgslI32Lit cEff ++ " * sram_b[i] + " ++ wgslI32Lit c.stencilWeightNbr ++ " * nsum) >> " ++ toString c.stencilShift ++ "u;\n" ++
         "                    }\n"
       else if c.haloRadius == 1 then
         "                    if (use_a_src) {\n" ++
         "                        let nsum: i32 = sram_a[i - " ++ toString stepX ++ "u] + sram_a[i + " ++ toString stepX ++ "u] + sram_a[i - " ++ toString stepY ++ "u] + sram_a[i + " ++ toString stepY ++ "u] + sram_a[i - " ++ toString stepZ ++ "u] + sram_a[i + " ++ toString stepZ ++ "u];\n" ++
-        "                        sram_b[i] = (" ++ toString c.stencilWeightCenter ++ "i * sram_a[i] + " ++ toString c.stencilWeightNbr ++ "i * nsum) >> " ++ toString c.stencilShift ++ "u;\n" ++
+        "                        sram_b[i] = (" ++ wgslI32Lit c.stencilWeightCenter ++ " * sram_a[i] + " ++ wgslI32Lit c.stencilWeightNbr ++ " * nsum) >> " ++ toString c.stencilShift ++ "u;\n" ++
         "                    } else {\n" ++
         "                        let nsum: i32 = sram_b[i - " ++ toString stepX ++ "u] + sram_b[i + " ++ toString stepX ++ "u] + sram_b[i - " ++ toString stepY ++ "u] + sram_b[i + " ++ toString stepY ++ "u] + sram_b[i - " ++ toString stepZ ++ "u] + sram_b[i + " ++ toString stepZ ++ "u];\n" ++
-        "                        sram_a[i] = (" ++ toString c.stencilWeightCenter ++ "i * sram_b[i] + " ++ toString c.stencilWeightNbr ++ "i * nsum) >> " ++ toString c.stencilShift ++ "u;\n" ++
+        "                        sram_a[i] = (" ++ wgslI32Lit c.stencilWeightCenter ++ " * sram_b[i] + " ++ wgslI32Lit c.stencilWeightNbr ++ " * nsum) >> " ++ toString c.stencilShift ++ "u;\n" ++
         "                    }\n"
       else
         "                    var nsum: i32 = 0i;\n" ++
@@ -808,7 +859,7 @@ def emitPolyTiledWgsl (c : PolyTileCert) : Option String :=
         "                            let dz: u32 = d * " ++ toString stepZ ++ "u;\n" ++
         "                            nsum = nsum + sram_a[i - dx] + sram_a[i + dx] + sram_a[i - dy] + sram_a[i + dy] + sram_a[i - dz] + sram_a[i + dz];\n" ++
         "                        }\n" ++
-        "                        sram_b[i] = (" ++ toString c.stencilWeightCenter ++ "i * sram_a[i] + " ++ toString c.stencilWeightNbr ++ "i * nsum) >> " ++ toString c.stencilShift ++ "u;\n" ++
+        "                        sram_b[i] = (" ++ wgslI32Lit c.stencilWeightCenter ++ " * sram_a[i] + " ++ wgslI32Lit c.stencilWeightNbr ++ " * nsum) >> " ++ toString c.stencilShift ++ "u;\n" ++
         "                    } else {\n" ++
         "                        for (var d: u32 = 1u; d <= " ++ toString c.haloRadius ++ "u; d = d + 1u) {\n" ++
         "                            let dx: u32 = d * " ++ toString stepX ++ "u;\n" ++
@@ -816,7 +867,7 @@ def emitPolyTiledWgsl (c : PolyTileCert) : Option String :=
         "                            let dz: u32 = d * " ++ toString stepZ ++ "u;\n" ++
         "                            nsum = nsum + sram_b[i - dx] + sram_b[i + dx] + sram_b[i - dy] + sram_b[i + dy] + sram_b[i - dz] + sram_b[i + dz];\n" ++
         "                        }\n" ++
-        "                        sram_a[i] = (" ++ toString c.stencilWeightCenter ++ "i * sram_b[i] + " ++ toString c.stencilWeightNbr ++ "i * nsum) >> " ++ toString c.stencilShift ++ "u;\n" ++
+        "                        sram_a[i] = (" ++ wgslI32Lit c.stencilWeightCenter ++ " * sram_b[i] + " ++ wgslI32Lit c.stencilWeightNbr ++ " * nsum) >> " ++ toString c.stencilShift ++ "u;\n" ++
         "                    }\n") ++
       "                } else {\n" ++
       "                    let gx_raw: i32 = ox + i32(lx) - " ++ toString hx ++ "i;\n" ++
@@ -840,7 +891,7 @@ def emitPolyTiledWgsl (c : PolyTileCert) : Option String :=
       "                                nsum = nsum + sram_b[lidx(lxm, ly, lz)] + sram_b[lidx(lxp, ly, lz)] + sram_b[lidx(lx, lym, lz)] + sram_b[lidx(lx, lyp, lz)] + sram_b[lidx(lx, ly, lzm)] + sram_b[lidx(lx, ly, lzp)];\n" ++
       "                            }\n" ++
       "                        }\n" ++
-      "                        let res: i32 = (" ++ toString c.stencilWeightCenter ++ "i * center + " ++ toString c.stencilWeightNbr ++ "i * nsum) >> " ++ toString c.stencilShift ++ "u;\n" ++
+      "                        let res: i32 = (" ++ wgslI32Lit c.stencilWeightCenter ++ " * center + " ++ wgslI32Lit c.stencilWeightNbr ++ " * nsum) >> " ++ toString c.stencilShift ++ "u;\n" ++
       "                        if (use_a_src) { sram_b[i] = res; } else { sram_a[i] = res; }\n" ++
       "                    }\n" ++
       "                }\n" ++

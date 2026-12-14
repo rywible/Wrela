@@ -43,28 +43,82 @@ def strContainsSubstr (haystack needle : String) : Bool :=
       | c :: cs => if n.isPrefixOf (c :: cs) then true else go cs
     go h
 
-/-- Returns `true` iff `s` contains no decimal floating-point literal (`[0-9].[0-9]`). -/
+private def isHexDigitChar (c : Char) : Bool :=
+  c.isDigit || ('a' ≤ c && c ≤ 'f') || ('A' ≤ c && c ≤ 'F')
+
+private def isIdentChar (c : Char) : Bool :=
+  c.isAlphanum || c == '_'
+
+private def strHasNoFloatLitGo (prevIdent inNum inHex prevZero prevDot : Bool) : List Char → Bool
+  | [] => true
+  | c :: rest =>
+      if prevDot && c.isDigit then false
+      else if prevZero && (c == 'x' || c == 'X') then
+        strHasNoFloatLitGo true false true false false rest
+      else if inHex then
+        if c == 'p' || c == 'P' then false
+        else if isHexDigitChar c then strHasNoFloatLitGo true false true false false rest
+        else strHasNoFloatLitGo (isIdentChar c) false false false (c == '.') rest
+      else if inNum then
+        if c == '.' then false
+        else if c == 'f' || c == 'F' || c == 'h' || c == 'H' then false
+        else if c == 'e' || c == 'E' then false
+        else if c.isDigit then strHasNoFloatLitGo true true false false false rest
+        else strHasNoFloatLitGo (isIdentChar c) false false false false rest
+      else
+        if c == '0' && !prevIdent then strHasNoFloatLitGo true true false true false rest
+        else if c.isDigit && !prevIdent then strHasNoFloatLitGo true true false false false rest
+        else strHasNoFloatLitGo (isIdentChar c) false false false (c == '.') rest
+
+/-- Total lexical scanner rejecting ALL WGSL floating-point literals:
+    - decimal dots adjacent to digits (`1.0`, `1.`, `.5`),
+    - scientific notation exponents (`1e5`, `1E-3`, `2e+4`),
+    - hex float exponents (`0x1p0`, `0X1aP-2`),
+    - WGSL float literal suffixes (`1f`, `0h`, `1F`, `0H`) outside hex `0x...` literals. -/
 def strHasNoFloatLit (s : String) : Bool :=
-  let rec go : List Char → Bool
-    | a :: '.' :: b :: rest =>
-        if a.isDigit && b.isDigit then false
-        else go ('.' :: b :: rest)
-    | _ :: rest => go rest
-    | [] => true
-  go s.toList
+  strHasNoFloatLitGo false false false false false s.toList
 
 /-- Executable pure-integer zero-float lexical audit over emitted WGSL source text:
-    forbids all WGSL floating-point types, float casts, matrix types, and float literals. -/
+    forbids all WGSL floating-point types, vector/matrix float aliases, float-only
+    transcendental/FMA builtins, and ALL WGSL float literal forms (`1.0`, `1.`, `.5`,
+    `1e5`, `0x1p0`, `1f`, `0h`). -/
 def wgslTextZeroFloatAudit (src : String) : Bool :=
   !strContainsSubstr src "f32" &&
   !strContainsSubstr src "f16" &&
   !strContainsSubstr src "f64" &&
+  !strContainsSubstr src "vec2f" &&
+  !strContainsSubstr src "vec3f" &&
+  !strContainsSubstr src "vec4f" &&
+  !strContainsSubstr src "vec2h" &&
+  !strContainsSubstr src "vec3h" &&
+  !strContainsSubstr src "vec4h" &&
   !strContainsSubstr src "mat2x" &&
   !strContainsSubstr src "mat3x" &&
   !strContainsSubstr src "mat4x" &&
   !strContainsSubstr src "vec2<f" &&
   !strContainsSubstr src "vec3<f" &&
   !strContainsSubstr src "vec4<f" &&
+  !strContainsSubstr src "sin(" &&
+  !strContainsSubstr src "cos(" &&
+  !strContainsSubstr src "tan(" &&
+  !strContainsSubstr src "sqrt(" &&
+  !strContainsSubstr src "fma(" &&
+  !strContainsSubstr src "pow(" &&
+  !strContainsSubstr src "exp(" &&
+  !strContainsSubstr src "log(" &&
+  !strContainsSubstr src "floor(" &&
+  !strContainsSubstr src "ceil(" &&
+  !strContainsSubstr src "round(" &&
+  !strContainsSubstr src "fract(" &&
+  !strContainsSubstr src "mix(" &&
+  !strContainsSubstr src "smoothstep(" &&
+  !strContainsSubstr src "asin(" &&
+  !strContainsSubstr src "acos(" &&
+  !strContainsSubstr src "atan(" &&
+  !strContainsSubstr src "atan2(" &&
+  !strContainsSubstr src "sinh(" &&
+  !strContainsSubstr src "cosh(" &&
+  !strContainsSubstr src "tanh(" &&
   strHasNoFloatLit src
 
 /-! ## 2. Parallel `@workgroup_size(256)` Pass IR & Schedule -/
@@ -402,6 +456,7 @@ def checkParWgslPass (L : MemoryLayout) : ParWgslPass → Bool
       let numPartials := (card + 255) / 256
       parSoacOpAllowed op &&
       decide (0 < card) &&
+      decide (numPartials ≤ 65535) &&
       decide ((srcWordOff + card) * 4 ≤ L.stateBytes) &&
       decide ((outWordOff + numPartials) * 4 ≤ L.stateBytes)
 
@@ -467,7 +522,7 @@ theorem declWgslPar_matches_sequential (L : MemoryLayout) (pass : ParWgslPass)
     | treeReduce op init srcWordOff card outWordOff =>
         unfold checkParWgslPass at hchk
         simp only [Bool.and_eq_true] at hchk
-        have hop : parSoacOpAllowed op = true := hchk.1.1.1
+        have hop : parSoacOpAllowed op = true := hchk.1.1.1.1
         unfold evalParPassOrder evalParPassSeq
         have hcomm_acc : ∀ (a : UInt32) (x y : Nat),
             evalParSoacU32 op (evalParSoacU32 op a (m (srcWordOff + x))) (m (srcWordOff + y)) =
@@ -571,32 +626,37 @@ theorem declWgslPar_flux_conserves_sum (prev cur : WordMem) (fieldWordOff card s
 /-! ## 5. Non-Empty Certified `WgslShader` Lowering, `DeclProg` Bridge, & Executable WGSL Emitter -/
 
 /-- Lower one `ParWgslPass` into a REAL non-empty pure-integer `WgslFn` AST body
+    using `gid`/`eid`, `atomicAdd`, `workgroupBarrier`, and exact `min`/`max` branching
     (zero floats, zero dummy empty function lists!). -/
 def parPassToWgslFn (L : MemoryLayout) (idx : Nat) (pass : ParWgslPass) : WgslFn :=
   let stSlice : SliceRef := { seg := .state, off := 0, len := L.stateBytes, isMut := true }
   match pass with
   | .forEachShear dstWordOff _ op =>
-      let baseOff := WgslExpr.intLit .i32 (BitVec.ofNat 128 (dstWordOff * 4))
-      let v0 := WgslExpr.loadSeg .scratch baseOff .i32
+      let gidBytes := WgslExpr.binop .i32 .mul (.var "gid") (.intLit .i32 4)
+      let dstAddr := WgslExpr.binop .i32 .add (.intLit .i32 (BitVec.ofNat 128 (dstWordOff * 4))) gidBytes
+      let v0 := WgslExpr.loadSeg .scratch dstAddr .i32
       let rhs : WgslExpr :=
         match op with
         | .addConst c => .binop .i32 .add v0 (.intLit .i32 (BitVec.ofNat 128 c.toNat))
         | .xorConst c => .binop .i32 .bxor v0 (.intLit .i32 (BitVec.ofNat 128 c.toNat))
         | .addFromSrc s =>
-            .binop .i32 .add v0 (.loadSeg .scratch (.intLit .i32 (BitVec.ofNat 128 (s * 4))) .i32)
+            let srcAddr := WgslExpr.binop .i32 .add (.intLit .i32 (BitVec.ofNat 128 (s * 4))) gidBytes
+            .binop .i32 .add v0 (.loadSeg .scratch srcAddr .i32)
         | .xorFromSrc s =>
-            .binop .i32 .bxor v0 (.loadSeg .scratch (.intLit .i32 (BitVec.ofNat 128 (s * 4))) .i32)
+            let srcAddr := WgslExpr.binop .i32 .add (.intLit .i32 (BitVec.ofNat 128 (s * 4))) gidBytes
+            .binop .i32 .bxor v0 (.loadSeg .scratch srcAddr .i32)
       { name := "par_shear_" ++ toString idx
         kind := .step
         params := [("gid", .i32, .u32)]
         locals := []
         slices := [stSlice]
-        body := .seq (.storeSeg stSlice baseOff .i32 rhs) (.returnStmt (.intLit .i32 0))
+        body := .seq (.storeSeg stSlice dstAddr .i32 rhs) (.returnStmt (.intLit .i32 0))
         retTy := .i32
         retWgslTy := .u32 }
   | .forEdgeFlux fieldWordOff _ _ shift =>
-      let baseOff := WgslExpr.intLit .i32 (BitVec.ofNat 128 (fieldWordOff * 4))
-      let pu := WgslExpr.loadSeg .scratch baseOff .i32
+      let eidBytes := WgslExpr.binop .i32 .mul (.var "eid") (.intLit .i32 4)
+      let baseAddr := WgslExpr.binop .i32 .add (.intLit .i32 (BitVec.ofNat 128 (fieldWordOff * 4))) eidBytes
+      let pu := WgslExpr.loadSeg .scratch baseAddr .i32
       let q := WgslExpr.binop .i32 .shr pu (.intLit .i32 (BitVec.ofNat 128 (shift % 32)))
       let updated := WgslExpr.binop .i32 .add pu q
       { name := "par_flux_" ++ toString idx
@@ -604,29 +664,35 @@ def parPassToWgslFn (L : MemoryLayout) (idx : Nat) (pass : ParWgslPass) : WgslFn
         params := [("eid", .i32, .u32)]
         locals := []
         slices := [stSlice]
-        body := .seq (.storeSeg stSlice baseOff .i32 updated) (.returnStmt (.intLit .i32 0))
+        body := .seq (.builtinStmt .atomicAdd)
+          (.seq (.storeSeg stSlice baseAddr .i32 updated) (.returnStmt (.intLit .i32 0)))
         retTy := .i32
         retWgslTy := .u32 }
   | .treeReduce op init srcWordOff _ outWordOff =>
-      let sOff := WgslExpr.intLit .i32 (BitVec.ofNat 128 (srcWordOff * 4))
-      let oOff := WgslExpr.intLit .i32 (BitVec.ofNat 128 (outWordOff * 4))
-      let bop : BinOp :=
+      let gidBytes := WgslExpr.binop .i32 .mul (.var "gid") (.intLit .i32 4)
+      let sAddr := WgslExpr.binop .i32 .add (.intLit .i32 (BitVec.ofNat 128 (srcWordOff * 4))) gidBytes
+      let oAddr := WgslExpr.intLit .i32 (BitVec.ofNat 128 (outWordOff * 4))
+      let initE := WgslExpr.intLit .i32 (BitVec.ofNat 128 init.toNat)
+      let valE := WgslExpr.loadSeg .state sAddr .i32
+      let combStmt : WgslStmt :=
         match op with
-        | .add => .add
-        | .xor => .bxor
-        | .bitAnd => .band
-        | .bitOr => .bor
-        | .min => .lt
-        | .max => .gt
-        | .sub => .sub
-      let combined := WgslExpr.binop .i32 bop (.intLit .i32 (BitVec.ofNat 128 init.toNat))
-        (.loadSeg .state sOff .i32)
+        | .add => .storeSeg stSlice oAddr .i32 (.binop .i32 .add initE valE)
+        | .xor => .storeSeg stSlice oAddr .i32 (.binop .i32 .bxor initE valE)
+        | .bitAnd => .storeSeg stSlice oAddr .i32 (.binop .i32 .band initE valE)
+        | .bitOr => .storeSeg stSlice oAddr .i32 (.binop .i32 .bor initE valE)
+        | .min => .ifStmt (.binop .i32 .lt initE valE)
+            (.storeSeg stSlice oAddr .i32 initE)
+            (.storeSeg stSlice oAddr .i32 valE)
+        | .max => .ifStmt (.binop .i32 .gt initE valE)
+            (.storeSeg stSlice oAddr .i32 initE)
+            (.storeSeg stSlice oAddr .i32 valE)
+        | .sub => .storeSeg stSlice oAddr .i32 (.binop .i32 .sub initE valE)
       { name := "par_reduce_" ++ toString idx
         kind := .step
         params := [("gid", .i32, .u32)]
         locals := []
         slices := [stSlice]
-        body := .seq (.storeSeg stSlice oOff .i32 combined) (.returnStmt (.intLit .i32 0))
+        body := .seq (.builtinStmt .workgroupBarrier) (.seq combStmt (.returnStmt (.intLit .i32 0)))
         retTy := .i32
         retWgslTy := .u32 }
 
@@ -747,7 +813,7 @@ def emitParPassWgsl (pass : ParWgslPass) : Option String :=
           "    atomicAdd(&seg_state[" ++ toString fieldWordOff ++ "u + v], q);\n" ++
           "}\n")
   | .treeReduce op init srcWordOff card outWordOff =>
-      if !parSoacOpAllowed op || card == 0 then none
+      if !parSoacOpAllowed op || card == 0 || (card + 255) / 256 > 65535 then none
       else
         let neutral := parSoacNeutral op
         let combExpr (a b : String) : String :=
@@ -793,10 +859,12 @@ def emitParPassWgsl (pass : ParWgslPass) : Option String :=
           "}\n")
 
 /-- Emit Level-2 on-GPU `@workgroup_size(256)` final reduction pass collapsing `numPartials`
-    (`1 ≤ numPartials ≤ 256`) workgroup partials from `wg_partials[srcWordOff .. srcWordOff+numPartials)`
-    into a single scalar word `wg_out[outWordOff]` (zero CPU partial summation!). -/
+    (`1 ≤ numPartials ≤ 65535`, matching Level-1 `card ≤ 65535 * 256 = 16,776,960`) workgroup
+    partials from `wg_partials[srcWordOff .. srcWordOff+numPartials)` via a strided per-lane
+    accumulation loop followed by shared-memory tree reduction into `wg_out[outWordOff]`
+    (zero CPU partial summation!). -/
 def emitParReduceFinalWgsl (op : SoacOp) (numPartials srcWordOff outWordOff : Nat) : Option String :=
-  if !parSoacOpAllowed op || numPartials == 0 || numPartials > 256 then none
+  if !parSoacOpAllowed op || numPartials == 0 || numPartials > 65535 then none
   else
     let neutral := parSoacNeutral op
     let combExpr (a b : String) : String :=
@@ -817,8 +885,11 @@ def emitParReduceFinalWgsl (op : SoacOp) (numPartials srcWordOff outWordOff : Na
       "fn main(@builtin(local_invocation_id) l: vec3<u32>) {\n" ++
       "    let tid: u32 = l.x;\n" ++
       "    var acc: u32 = " ++ toString neutral.toNat ++ "u;\n" ++
-      "    if (tid < " ++ toString numPartials ++ "u) {\n" ++
-      "        acc = wg_partials[" ++ toString srcWordOff ++ "u + tid];\n" ++
+      "    var idx: u32 = tid;\n" ++
+      "    loop {\n" ++
+      "        if (idx >= " ++ toString numPartials ++ "u) { break; }\n" ++
+      "        acc = " ++ combExpr "acc" ("wg_partials[" ++ toString srcWordOff ++ "u + idx]") ++ ";\n" ++
+      "        idx = idx + 256u;\n" ++
       "    }\n" ++
       "    wg_red[tid] = acc;\n" ++
       "    workgroupBarrier();\n" ++
@@ -836,40 +907,122 @@ def emitParReduceFinalWgsl (op : SoacOp) (numPartials srcWordOff outWordOff : Na
       "    }\n" ++
       "}\n")
 
-/-- Extract a checked parallel `@workgroup_size(256)` `ParWgslSchedule` directly from a
-    `.Wrela 2.0` `DeclProg` via `buildRichAbi` (`forEach` `shear` and `forEdge` `flux` loops). -/
+private def findParWordCol (items : List WorldItem) (abi : RichAbiMap)
+    (fname dom : String) : Option SoaColumn := do
+  let fd ← items.findSome? (fun it =>
+    match it with
+    | .fieldDecl fd => if fd.name == fname then some fd else none
+    | _ => none)
+  if fd.indexSet != dom then none
+  let col ← abi.columns.find? (fun c => c.colName == "field." ++ fname && c.seg == .state)
+  if col.elemBytes == 4 && col.off % 4 == 0 && col.card > 0 then some col else none
+
+private def extractParForEachGo (items : List WorldItem) (abi : RichAbiMap)
+    (idxVar dom : String) (written read : List String) : List DynStmt → Option (List ParWgslPass)
+  | [] => some []
+  | st :: rest =>
+      match st with
+      | .shear (.fieldT fname targetIdx) sop rhs => do
+          if targetIdx != idxVar then none
+          if written.contains fname || read.contains fname then none
+          let col ← findParWordCol items abi fname dom
+          let (op, newRead) ←
+            match sop, rhs with
+            | .addEq, .lit n => some (ParShearOp.addConst (UInt32.ofNat n), read)
+            | .xorEq, .lit n => some (ParShearOp.xorConst (UInt32.ofNat n), read)
+            | .addEq, .indexGet srcName (.var srcIdx) => do
+                if srcIdx != idxVar || srcName == fname || written.contains srcName then none
+                let srcCol ← findParWordCol items abi srcName dom
+                some (ParShearOp.addFromSrc (srcCol.off / 4), srcName :: read)
+            | .xorEq, .indexGet srcName (.var srcIdx) => do
+                if srcIdx != idxVar || srcName == fname || written.contains srcName then none
+                let srcCol ← findParWordCol items abi srcName dom
+                some (ParShearOp.xorFromSrc (srcCol.off / 4), srcName :: read)
+            | _, _ => none
+          let tail ← extractParForEachGo items abi idxVar dom (fname :: written) newRead rest
+          some (.forEachShear (col.off / 4) col.card op :: tail)
+      | _ => none
+
+private def extractParForEdgeGo (items : List WorldItem) (abi : RichAbiMap)
+    (uVar vVar baseDom : String) (n : Nat) (edges : List (Nat × Nat)) :
+    List DynStmt → Option (List ParWgslPass)
+  | [] => some []
+  | st :: rest =>
+      match st with
+      | .flux fname u' v'
+          (.binop .shr
+            (.binop .sub
+              (.unop .prev (.indexGet fn1 (.var u1)))
+              (.unop .prev (.indexGet fn2 (.var v1))))
+            (.lit sh)) => do
+          if u' != uVar || v' != vVar || u1 != uVar || v1 != vVar then none
+          if fn1 != fname || fn2 != fname || sh ≥ 32 then none
+          let col ← findParWordCol items abi fname baseDom
+          if col.card != n then none
+          let tail ← extractParForEdgeGo items abi uVar vVar baseDom n edges rest
+          some (.forEdgeFlux (col.off / 4) col.card edges sh :: tail)
+      | _ => none
+
+private def extractParDynStmt (items : List WorldItem) (abi : RichAbiMap) :
+    DynStmt → Option (List ParWgslPass)
+  | .forEach idxVar dom body =>
+      if body.isEmpty then none
+      else extractParForEachGo items abi idxVar dom [] [] body
+  | .forEdge uVar vVar edgeDom body => do
+      if body.isEmpty then none
+      let findIdx (iname : String) : Option IndexDecl :=
+        items.findSome? (fun it =>
+          match it with
+          | .indexDecl id => if id.name == iname then some id else none
+          | _ => none)
+      let eid ← findIdx edgeDom
+      let (baseDom, n) ←
+        match eid.kind with
+        | .neighbors b 1 =>
+            match findIdx b with
+            | some bid =>
+                match bid.kind with
+                | .fin n => if n ≥ 2 then some (b, n) else none
+                | _ => none
+            | none => none
+        | _ => none
+      let edges := (List.range (n - 1)).map (fun i => (i, i + 1))
+      extractParForEdgeGo items abi uVar vVar baseDom n edges body
+  | _ => none
+
+private def extractParDynStmts (items : List WorldItem) (abi : RichAbiMap) :
+    List DynStmt → Option (List ParWgslPass)
+  | [] => some []
+  | st :: rest => do
+      let p1 ← extractParDynStmt items abi st
+      let p2 ← extractParDynStmts items abi rest
+      some (p1 ++ p2)
+
+private def extractParWorldItems (allItems : List WorldItem) (abi : RichAbiMap) :
+    List WorldItem → Option (List ParWgslPass)
+  | [] => some []
+  | it :: rest => do
+      let p1 ←
+        match it with
+        | .dynamicsDecl d => extractParDynStmts allItems abi d.body
+        | _ => some []
+      let p2 ← extractParWorldItems allItems abi rest
+      some (p1 ++ p2)
+
+/-- Fail-closed extraction of a checked parallel `@workgroup_size(256)` `ParWgslSchedule`
+    directly from a `.Wrela 2.0` `DeclProg` via `buildRichAbi`:
+    - Strictly rejects any non-4-byte field (`col.elemBytes != 4 || col.off % 4 != 0`),
+    - Verifies exact loop index variable binding (`targetIdx == idxVar`) and exact domain
+      (`fieldDecl.indexSet == dom`),
+    - Rejects cross-statement aliasing within a `forEach` body,
+    - For `forEdge` / `flux`, accepts ONLY exact `(prev f[u] - prev f[v]) >> sh` (`sh < 32`)
+      over a declared `neighbors(base, radius: 1)` of a 1D `fin(n)` domain (emitting the exact
+      non-wrapping `0..n-2` neighbor pairs, NEVER fabricating a bogus ring),
+    - Fails closed (`none`) if ANY statement in ANY `dynamics` block is unsupported. -/
 def extractParScheduleFromDecl (p : DeclProg) : Option ParWgslSchedule := do
   let (abi, L) ← buildRichAbi p
-  let findCol (name : String) : Option SoaColumn :=
-    abi.columns.find? (fun c => c.colName == name && c.seg == .state)
-  let extractStmt (s : DynStmt) : List ParWgslPass :=
-    match s with
-    | .forEach _ _ body =>
-        body.filterMap (fun b =>
-          match b with
-          | .shear target op rhs =>
-              match target, op, rhs with
-              | .fieldT fname _, .addEq, .lit n =>
-                  (findCol ("field." ++ fname)).map (fun col =>
-                    .forEachShear (col.off / 4) col.card (.addConst (UInt32.ofNat n)))
-              | .fieldT fname _, .xorEq, .lit n =>
-                  (findCol ("field." ++ fname)).map (fun col =>
-                    .forEachShear (col.off / 4) col.card (.xorConst (UInt32.ofNat n)))
-              | _, _, _ => none
-          | _ => none)
-    | .forEdge _ _ _ body =>
-        body.filterMap (fun b =>
-          match b with
-          | .flux fname _ _ _ =>
-              (findCol ("field." ++ fname)).map (fun col =>
-                let edges := (List.range col.card).map (fun i => (i, (i + 1) % (if col.card == 0 then 1 else col.card)))
-                .forEdgeFlux (col.off / 4) col.card edges 4)
-          | _ => none)
-    | _ => []
-  let passes := p.items.flatMap (fun it =>
-    match it with
-    | .dynamicsDecl d => d.body.flatMap extractStmt
-    | _ => [])
+  let passes ← extractParWorldItems p.items abi p.items
+  if passes.isEmpty then none
   let sched : ParWgslSchedule := { layout := L, passes := passes }
   if checkParWgslSchedule sched then some sched else none
 
