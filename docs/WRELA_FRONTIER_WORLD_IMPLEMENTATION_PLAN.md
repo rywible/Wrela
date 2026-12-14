@@ -462,10 +462,13 @@ Compile the entire 5-stage runtime pipeline through the frozen 14-node `ParIR` a
 5. **Stage 5 — Single-Pass `≤ 16 KB` `PolyTileCert` SRAM Megakernel & Zero-Float Scanout:**
    - Composite sparse top-$K$ 2D WHT coefficients (`parLinearOp fwht` + `parTopK`) and apply `Pga16` geodesic interpolation between `20 Hz` keyframes for arbitrary `60 / 120 / 240 Hz` scanout or slow-motion. Run `dot4I8Packed` `2×/4×` upscale and the 256-entry integer AgX/sRGB LUT in SRAM. Skip unchanged `32×32` dirty-rect tiles and write packed `u32` `RGBA8` once to VRAM.
    - Present to the swapchain via raw `copyBufferToTexture` (`crates/wrela-gpu/src/holo_scanout.rs`, zero float shaders!).
-6. **Stage 6 — Read-Only Pure-Integer `48 kHz` Modal Audio Scanout (`ObserveAudio`):**
+6. **Stage 6 — Read-Only Pure-Integer `48 kHz` Modal Audio and Spoken-English Scanout (`ObserveAudio`):**
    - Drive a zero-float Q15 coupled-form modal resonator bank from `20 Hz` `8D AcousticWave` modes inside the listener `LightCone`.
-   - Emit bit-exact stereo `i16` `48 kHz` PCM (`audioHash` parity across `AuditWasm` and host audio) with zero world mutation.
-   - Render wind, fire, anvil strikes, ringing steel, spoken `8D` voices, and emergent colony instruments directly from conserved physics.
+   - Support three read-only spoken-output modes (zero `stateHash` effect, zero human-voice deepfakes):
+     - **Raw Lithophone:** Direct 8-shard basalt-and-quartz chords plus crisp grounded transcripts.
+     - **Klatt Formant Vocoder (Default Spoken Mode, Klatt 1980 [35]):** Map emitted grounded words via a `~120 KB` integer CMUdict table into 4 parallel Q15 bandpass formants. Excite those formants with each agent's unique 8-shard resonance (`~150 KB` total, `0` floats).
+     - **CC0 Diphone + 8-Shard Mineral Convolution:** Stream a `~2 MB` `CC0` `i16` diphone bank from `cold_bank`. Convolve each utterance with the rig's unique 8-shard impulse response for clear long-form Socratic speech (`0` floats).
+   - Emit bit-exact stereo `i16` `48 kHz` PCM (`audioHash` parity across `AuditWasm`, host audio, and bare-metal Pi 5) with zero world mutation.
    - Keep total `var<workgroup>` SRAM strictly within WebGPU's portable `16,384 B` limit:
 
 | SRAM Allocation (`16×16` Base Tile + `1`-Cell Halo) | Exact Size (Bytes) |
@@ -681,3 +684,4 @@ Combine Parallel-Replica Dynamics (Voter 1998 [32]) with strictly physical cross
 32. A. F. Voter, *Parallel Replica Method for Dynamics of Infrequent Events: Deriving the Activation-Relaxation Technique*, Physical Review B, 57(22):R13985–R13988, 1998.
 33. R. D. Falgout, S. Friedhoff, T. V. Kolev, S. P. MacLachlan, and J. B. Schroder, *Parallel Time Integration with Multigrid (MGRIT)*, SIAM Journal on Scientific Computing, 36(6):C635–C661, 2014.
 34. R. W. Gosper, *Exploiting Regularities in Large Cellular Spaces (Hashlife)*, Physica D: Nonlinear Phenomena, 10(1–2):75–80, 1984.
+35. D. H. Klatt, *Software for a Cascade/Parallel Formant Synthesizer*, Journal of the Acoustical Society of America, 67(3):971–995, 1980.

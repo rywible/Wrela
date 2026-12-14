@@ -40,7 +40,7 @@ Targeting **one single fixed computer** (`Raspberry Pi 5`, 1 GB LPDDR4X, `4× Co
 |---|---:|---|
 | Bare-metal `WrelaOS` kernel + MMU page tables + driver rings | `~4–8 MB` | Zero Linux, zero libc, zero desktop daemons (`~90 MB` during Stage 45A Linux appliance mode). |
 | Double-buffered `4K` `RGBA8` HDMI scanout (`2 × 33.2 MB`) | `66.4 MB` | Written once per frame directly by `ObservePipe` (`ScanoutCert`). |
-| `48 kHz` stereo `ObserveAudio` ring + Q15 modal bank | `2.0 MB` | Zero-jitter hardware DMA ring. |
+| `48 kHz` stereo `ObserveAudio` ring + Q15 modal/Klatt bank + diphone cache | `4.0 MB` | Zero-jitter hardware DMA ring; supports raw 8-shard lithophone, Q15 Klatt formant vocoder (`~150 KB`), and `cold_bank` CC0 diphone + 8-shard mineral convolution (`~2 MB`, `0` floats). |
 | Active `WrelaDesk` ZUI state + SDF/WHT vector font atlas + `hv4k`/`HTable` recall index | `~64 MB` | `< 2 ms` offline associative search across all notes & books. |
 | Active `FrontierWorld` terrarium bubble (`1–8` `AgentMindV2` minds + `OpticalTT` LRU + `WaveScroll` page cache) | `~64–128 MB` | Matches Wrela's `<= 128 MB` Mobile Safari discipline; cold chunks/pages stream from flash. |
 | **Total Active RAM Used (`700+ MB` Free Headroom)** | **`~200–270 MB`** | Leaves `> 700 MB` free for `HashlifeDag` LRU & forked timelines. |
