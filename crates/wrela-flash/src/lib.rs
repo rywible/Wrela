@@ -6,6 +6,8 @@
 //! 100% syntax-blind and semantics-blind on `.Wrela` source; operates strictly
 //! on certified integer/byte payloads matching `spec/WrelaSpec/FlashBundle.lean`.
 
+pub mod formula_codec;
+
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::fs;

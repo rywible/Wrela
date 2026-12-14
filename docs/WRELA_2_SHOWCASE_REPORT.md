@@ -1,10 +1,10 @@
-# `.Wrela 2.0` Declarative Surface Showcase & End-to-End Verification Report (Phases 22 to 27)
+# `.Wrela 2.0` Declarative Surface Showcase & End-to-End Verification Report (Phases 22 to 28)
 
 ## 1. Executive Summary
 
-Phases 22 through 27 establish `.Wrela 2.0` as the sole default user-facing language for the certified Wrela toolchain, compiling purely declarative world descriptions (`type`, `index`, `pool`, `clock`, `field`, `channel`, `entity`, `shape`, `cortex`, `step`, `dynamics`, `law`, `probe`, `tune`, `bundle`, `test`) through a single formally verified Lean 4 kernel pipeline into BOTH certified `AuditWasm` and pure-integer, zero-float `AuditWGSL`.
+Phases 22 through 28 establish `.Wrela 2.0` as the sole default user-facing language for the certified Wrela toolchain, compiling purely declarative world descriptions (`type`, `index`, `pool`, `clock`, `field`, `channel`, `entity`, `shape`, `cortex`, `step`, `dynamics`, `law`, `probe`, `tune`, `bundle`, `test`, including `formula_slab` dual-space compression) through a single formally verified Lean 4 kernel pipeline into BOTH certified `AuditWasm` and pure-integer, zero-float `AuditWGSL`.
 
-- **Trusted Computing Base & Axiom Audit:** `bash spec/check-axioms.sh` verifies **323 curated top-level theorems** across `spec/WrelaSpec/*.lean` with **zero `sorry`**, zero forbidden TCB keywords (`admit`, `axiom`, `constant`, `native_decide`, `Float`, `Float32`, `FloatArray`, `unsafe`, `partial`, `opaque`, `extern`, `implemented_by`), and every theorem depending exclusively on `{propext, Quot.sound, Classical.choice}`.
+- **Trusted Computing Base & Axiom Audit:** `bash spec/check-axioms.sh` verifies **332 curated top-level theorems** across `spec/WrelaSpec/*.lean` with **zero `sorry`**, zero forbidden TCB keywords (`admit`, `axiom`, `constant`, `native_decide`, `Float`, `Float32`, `FloatArray`, `unsafe`, `partial`, `opaque`, `extern`, `implemented_by`), and every theorem depending exclusively on `{propext, Quot.sound, Classical.choice}`.
 - **Showcase Cartridge (`cartridges/showcase/SimWorld.Wrela`):** **134 lines** (`<= 180` line cap), 100% pure ASCII, exercising all 16 declarative world-item classes in one compiled world.
 - **Four-Way Bit-Exact Parity (`4739da89af62a441`):** Lean 4 formal oracle (`wrela-oracle lower-decl`), Wasmtime (`wrela-host`), Apple M4 Metal WebGPU (`wrela-gpu`), and headless Node 25 V8 WebAssembly Deterministic Bootstrap Worker (`crates/wrela-web/web/worker.js`) agree bit-for-bit on `stateHash` and output segments.
 - **Measured Performance (`SimWorld.Wrela`):** `wrela tune --strict-prod` reduces deterministic fuel from **1,561,106** (`Dev`) to **659,802** (`Prod Optimized`, **2.37x** fuel speedup); real Apple M4 Metal WebGPU achieves **13.73x** burst speedup (`>= 10x` exit gate) with `zero_float_certified: true` and `parity_exact: true`.
@@ -36,8 +36,8 @@ All 8 declarative benchmark ports in `cartridges/bench_v2/` strictly satisfy the
 
 | Artifact / Gate | Measured Value | Limit / Requirement | Status |
 |---|---|---|---|
-| `SimWorld.Wrela` `AuditWasm` (`--strict-prod`) | 7,801 B (dev) / certified prod binary | `passesBinaryAudit = true` | PASS |
-| `SimWorld.Wrela` `AuditWGSL` (`--strict-prod`) | 30,452 B (0 floats, 63 pure-int fns) | `wgslZeroFloatAudit = true` | PASS |
+| `SimWorld.Wrela` `AuditWasm` (`--strict-prod`) | 7,801 B (dev) / 4,078 B (prod optimized) | `passesBinaryAudit = true` | PASS |
+| `SimWorld.Wrela` `AuditWGSL` (`--strict-prod`) | 30,452 B (dev) / 30,415 B (prod `flash_slab`) / 30,681 B (prod `formula_slab`) | `wgslZeroFloatAudit = true` | PASS |
 | Total gzipped `SeedBundle` (`SimWorld.Wrela`) | 8,662 B | `<= 2,097,152 B` (2 MB) | PASS |
 | Mobile Safari safe-mode active RAM cap | 48 MB configured (`<= 128 MB` cap) | `<= 128 MB` | PASS |
 | OPFS cold slab persistence (`slab_0.wfls`) | 65,536 B payload + valid WFLS header & FNV-1a64 | Valid `FlashSlab::from_bytes` | PASS |
@@ -47,23 +47,41 @@ All 8 declarative benchmark ports in `cartridges/bench_v2/` strictly satisfy the
 
 ---
 
-## 4. Formal Verification & Axiom Audit Summary (Phases 22 to 27)
+## 3B. Phase 28: Per-Block Programmatic Formula Compression (`FormulaBank`), Dual-Space `O(N log N)` Execution, & Sleep Distillation
 
-Every new declarative module (`DeclAST`, `DeclLex`, `DeclParse`, `DeclRender`, `DeclCheck`, `DeclLower`, `DeclPipeline`, `DeclGodel`, `DeclAudit`) is registered in `spec/WrelaSpec/Audit.lean` and verified by `bash spec/check-axioms.sh`:
+Phase 28 compresses cold cortical weight blocks into compact executable integer formulas (`WhtFormula` + exact integer `TtFormula`) plus 32-way GPU-parallel interleaved tANS + Elias-Fano `SparseResidual`s, with RAM-resident `defect_mask` zero-SSD bypass (`formulaBypassDefectM`) and `RobustnessCert`-certified L1-margin awake-to-sleep distillation:
 
-- **Phase 22 (`DeclAST`, `DeclLex`, `DeclParse`, `DeclRender`):** `declTokenPair_safe`, `decl_lex_render`, `decl_roundtrip_sound`, `declGen_100pct_grammar_coverage`, `phase22_anti_vacuity_witnesses`.
+| Metric / Gate | Measured Value | Target / Gate | Status |
+|---|---|---|---|
+| 2D WHT `fit_wht_topk` (`256x256` = 64 KB block) | **118 µs/block** (`0.118 ms`) | `< 500 µs` (`< 0.5 ms`) | PASS |
+| Live `FormulaBank` lobe compression (16 blocks, 1,048,576 weights, 8/16 bypass + 8/16 active residuals) | **49,152 B** (`0.375 b/w` E8) → **737 B** wire (**66.69x**) | `>= 10x` over raw `0.375 b/w` E8 | PASS |
+| CPU zero-alloc dual-space WHT vs. dense (`256x256 × 2,000`) | **665 µs** vs. **6,998 µs** (**10.52x**) | `>= 5x`, bit-exact | PASS |
+| Apple M4 Metal `AuditWGSL` dual-space WHT vs. dense (`256x256`, batch `1024×16`) | **4,579 µs** vs. **33,626 µs** (**7.34x**) | `>= 5x`, 3-way bit-exact | PASS |
+| Apple M4 Metal `AuditWGSL` factored TT (`rank=4`) vs. dense | **6,084 µs** vs. **30,397 µs** (**5.00x**) | `>= 5x`, 3-way bit-exact | PASS |
+| `cartridges/bench_v2/phase28_formula_bank_bench.Wrela` (`--strict-prod --target both`) | `dev_fuel=148,392 → prod_fuel=53,200` (**2.79x**), `wasm=1,844 B`, `wgsl=23,864 B`, `stateHash=99ebdedef0c07621` | `AuditWasm == AuditWGSL` exact | PASS |
+| `phase28_formula_bank_bench.Wrela` 10,000-seed `wrela test` DST | **31,869 seeds/sec**, 160,000 ticks, **0 failures**, **0 eval mutations** | 0 failures / 0 mutations | PASS |
+| `SimWorld.Wrela` targeting `formula_slab(basis: wht16_tt4, meta: lobe, lru: 8MB, delay: 16)` | `dev_fuel=1,561,106 → prod_fuel=659,802` (**2.37x**), `wasm=4,078 B`, `wgsl=30,681 B`, `stateHash=4739da89af62a441` | Bit-exact `flash_slab` parity | PASS |
+
+---
+
+## 4. Formal Verification & Axiom Audit Summary (Phases 22 to 28)
+
+Every new declarative module (`DeclAST`, `DeclLex`, `DeclParse`, `DeclRender`, `DeclCheck`, `DeclLower`, `DeclPipeline`, `DeclGodel`, `DeclAudit`, `FormulaBank`) is registered in `spec/WrelaSpec/Audit.lean` and verified by `bash spec/check-axioms.sh`:
+
+- **Phase 22 (`DeclAST`, `DeclLex`, `DeclParse`, `DeclRender`):** `declTokenPair_safe`, `declLex_joinBytes`, `decl_roundtrip_sound`, `declGen_100pct_grammar_coverage`, `phase22_anti_vacuity_witnesses`.
 - **Phase 23 (`DeclCheck`):** `checkIndexBounds_sound`, `checkFieldLookup_inBounds`, `checkEntityLookup_inBounds`, `checkClocks_deterministic`, `checkShearBijective_exact`, `checkShearBijectiveWithLets_exact`, `checkFluxConserving_zero_drift`, `checkSoacDeterministic_sound`, `inferLocalityRadius_le_declared`, `phase23_anti_vacuity_witnesses`.
 - **Phase 24 (`DeclLower`):** `layoutOfDecl_valid`, `flux_wrap32_matches_atomicU32Add`, `lowerShape_sound`, `lowerDeclExpr_sound`, `declLower_preserves_semantics`, `declLower_laws_noninterfering`, `declLower_wgsl_parity`, `phase24_anti_vacuity_witnesses`.
 - **Phase 25 (`DeclPipeline`):** `compileDeclProd_strict_no_fallback`, `declPipeline_both_targets_sound`, `tune_semantics_invariant`, `phase25_anti_vacuity_witnesses`.
 - **Phase 26 (`DeclGodel`):** `lowerBundle_budget_sound`, `lowerBundle_rejects_oversized`, `declGodelMutations_preserve_laws`, `declGodelSwitch_sound`, `phase26_anti_vacuity_witnesses`.
 - **Phase 27 (`DeclAudit`):** `decl_full_pipeline_closure`, `decl_godel_closure_sound`, `phase27_showcase_anti_vacuity`.
+- **Phase 28 (`FormulaBank`, `AntiVacuity`):** `wht_dual_eval_exact`, `tt_factored_eval_exact`, `formula_plus_residual_lossless`, `lobe_meta_decode_exact`, `sleep_distill_preserves_decisions`, `formula_zero_ssd_bypass_sound`, `formulaBypassDefectM_sound`, `phase28_anti_vacuity_witnesses`, `av_phase28_formula_bank`.
 
 ```text
 [1/3] Checking TCB hygiene across all WrelaSpec/*.lean...
   ok: TCB hygiene clean across all WrelaSpec/*.lean files (including Audit.lean)
 [2/3] Running Lean axiom audit on WrelaSpec/Audit.lean...
 [3/3] Checking axiom footprints against {propext, Quot.sound, Classical.choice}...
-  ok: 323 curated top-level theorems verified; all axioms subset of {propext, Quot.sound, Classical.choice}
+  ok: 332 curated top-level theorems verified; all axioms subset of {propext, Quot.sound, Classical.choice}
 ```
 
 ---
