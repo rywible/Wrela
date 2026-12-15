@@ -157,6 +157,11 @@ world Phase36ShearSimd {
     assert_eq!(par_js["threeWayParityOk"], true);
     assert_eq!(par_js["wgslWorkgroup256"], true);
     assert_eq!(par_js["wgslZeroFloat"], true);
+    assert!(
+        par_js["wgslBytes"].as_u64().unwrap() > 650,
+        "ParToWgsl must emit real non-empty compute body inside clockGate (got {} bytes)",
+        par_js["wgslBytes"]
+    );
     assert!(par_js["simdLoopCount"].as_u64().unwrap() >= 1);
     assert_eq!(par_js["wasmHasV128"], true);
 

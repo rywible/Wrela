@@ -178,46 +178,57 @@ def pureKernelWithinAgentBlanket (env : ElabEnv) (agentDom : String) : PureKerne
       typedExprWithinAgentBlanket env agentDom 64 e
   | .observePixel sdfCol _ _ _ =>
       colPrefixWithinAgentBlanket env sdfCol
+  | .negKernel inner =>
+      pureKernelWithinAgentBlanket env agentDom inner
 
-/-- Check that EVERY `ColRef`, EVERY `SoaColumn` target, AND EVERY `PureKernel` RHS inside a
-    `ParStmt` stays strictly inside `BlanketScope.agent agentDom` (zero bypasses!). -/
+/-- Cross-check BOTH `ColRef.blanket` AND `ElabEnv` declaration so a forged `ColRef` claiming
+    `.agent` on a `.world` column is rejected! -/
+def colRefWithinAgentBlanket (env : ElabEnv) (agentDom : String) (c : ColRef) : Bool :=
+  c.blanket == .agent agentDom && colPrefixWithinAgentBlanket env c.colPrefix
+
+/-- Check that EVERY `ColRef`, EVERY `SoaColumn` target, AND EVERY `PureKernel` RHS (including
+    `.coldSlabRead` `blockIdx`!) inside a `ParStmt` stays strictly inside `BlanketScope.agent agentDom`! -/
 def parStmtWithinAgentBlanketFuel (env : ElabEnv) (agentDom : String) : Nat → ParStmt → Bool
   | 0, _ => false
   | _ + 1, .parMap _ _ ins outs body =>
-      ins.all (fun c => c.blanket == .agent agentDom) &&
-      outs.all (fun c => c.blanket == .agent agentDom) &&
+      ins.all (colRefWithinAgentBlanket env agentDom) &&
+      outs.all (colRefWithinAgentBlanket env agentDom) &&
       pureKernelWithinAgentBlanket env agentDom body
   | _ + 1, .parShear _ _ tgt _ rhs =>
-      tgt.blanket == .agent agentDom &&
+      colRefWithinAgentBlanket env agentDom tgt &&
       pureKernelWithinAgentBlanket env agentDom rhs
   | _ + 1, .parEdgeFlux _ fld amt =>
-      fld.blanket == .agent agentDom &&
+      colRefWithinAgentBlanket env agentDom fld &&
       pureKernelWithinAgentBlanket env agentDom amt
   | _ + 1, .parStencil _ _ src dst _ _ =>
-      src.blanket == .agent agentDom && dst.blanket == .agent agentDom
+      colRefWithinAgentBlanket env agentDom src &&
+      colRefWithinAgentBlanket env agentDom dst
   | _ + 1, .parReduce _ _ _ src dst =>
       pureKernelWithinAgentBlanket env agentDom src &&
       colPrefixWithinAgentBlanket env dst.colName
   | _ + 1, .parScan _ _ _ src dst =>
       pureKernelWithinAgentBlanket env agentDom src &&
-      dst.blanket == .agent agentDom
+      colRefWithinAgentBlanket env agentDom dst
   | _ + 1, .parScatter _ _ dst idxK valK =>
-      dst.blanket == .agent agentDom &&
+      colRefWithinAgentBlanket env agentDom dst &&
       pureKernelWithinAgentBlanket env agentDom idxK &&
       pureKernelWithinAgentBlanket env agentDom valK
   | _ + 1, .parTopK _ _ sc win =>
-      sc.blanket == .agent agentDom && win.blanket == .agent agentDom
+      colRefWithinAgentBlanket env agentDom sc &&
+      colRefWithinAgentBlanket env agentDom win
   | _ + 1, .parLinearOp _ _ src dst =>
-      src.blanket == .agent agentDom && dst.blanket == .agent agentDom
-  | _ + 1, .coldSlabRead _ _ _ dst =>
-      dst.blanket == .agent agentDom
+      colRefWithinAgentBlanket env agentDom src &&
+      colRefWithinAgentBlanket env agentDom dst
+  | _ + 1, .coldSlabRead _ blockIdx _ dst =>
+      pureKernelWithinAgentBlanket env agentDom blockIdx &&
+      colRefWithinAgentBlanket env agentDom dst
   | f + 1, .parSpeculate fst chk els _ =>
       parStmtWithinAgentBlanketFuel env agentDom f fst &&
       pureKernelWithinAgentBlanket env agentDom chk &&
       parStmtWithinAgentBlanketFuel env agentDom f els
   | _ + 1, .snapshot scs dcs =>
-      scs.all (fun c => c.blanket == .agent agentDom) &&
-      dcs.all (fun c => c.blanket == .agent agentDom)
+      scs.all (colRefWithinAgentBlanket env agentDom) &&
+      dcs.all (colRefWithinAgentBlanket env agentDom)
   | f + 1, .clockGate _ body =>
       body.all (parStmtWithinAgentBlanketFuel env agentDom f)
   | _ + 1, .seqKernel _ => false
@@ -227,18 +238,36 @@ def parStmtWithinAgentBlanket (env : ElabEnv) (agentDom : String) (st : ParStmt)
 
 /-! ## 3. True Reverse-Mode `ParIR` Transformation (`reverseParStmt`) & Wired `LandauerTape` -/
 
-/-- Exact arithmetic negation of a `PureKernel` for inverting additive symplectic shears and edge fluxes. -/
+/-- Exact arithmetic negation of a `PureKernel` for inverting additive symplectic shears and edge fluxes:
+    - `.addCol pfx ty` → `.negKernel (.addCol pfx ty)` (so coupled shear `q += p` reverses as `q += -p`!)
+    - `.reluClamp pfx lo hi ty` → `.negKernel (.reluClamp pfx lo hi ty)` (exact `-clamp(x, lo, hi)`!) -/
 def negatePureKernel : PureKernel → PureKernel
   | .constInt c => .constInt (-c)
   | .addConst c ty => .addConst (-c) ty
   | .xorConst c ty => .xorConst c ty
-  | .addCol pfx ty => .addCol pfx ty
+  | .addCol pfx ty => .negKernel (.addCol pfx ty)
   | .xorCol pfx ty => .xorCol pfx ty
-  | .reluClamp pfx lo hi ty => .reluClamp pfx (-hi) (-lo) ty
+  | .reluClamp pfx lo hi ty => .negKernel (.reluClamp pfx lo hi ty)
   | .varExpr v e p => .varExpr v (.unop e.span e.ty e.clk e.scope .neg e) p
   | .edgeExpr u v e p => .edgeExpr u v (.unop e.span e.ty e.clk e.scope .neg e) p
   | .defectZero eps => .defectZero eps
   | .observePixel sdfCol motor w h => .observePixel sdfCol motor w h
+  | .negKernel inner => inner
+
+/-- **Theorem (`negatePureKernel_exact_neg`)**:
+    For coupled column reads (`.addCol`) and piecewise-linear clamps (`.reluClamp`),
+    `evalPureKernel` on `negatePureKernel k` produces the **EXACT arithmetic negation `-z`**! -/
+theorem negatePureKernel_exact_neg (fuel : Nat) (p : ParProg) (mPrev m : Mem)
+    (idx idx2 flatIdx : Nat) :
+    (∀ pfx lo hi ty,
+      evalPureKernel fuel p mPrev m idx idx2 flatIdx (negatePureKernel (.reluClamp pfx lo hi ty)) =
+      .intV (-(evalPureKernel fuel p mPrev m idx idx2 flatIdx (.reluClamp pfx lo hi ty)).asInt)) ∧
+    (∀ pfx ty z,
+      evalPureKernel fuel p mPrev m idx idx2 flatIdx (.addCol pfx ty) = .intV z →
+      evalPureKernel fuel p mPrev m idx idx2 flatIdx (negatePureKernel (.addCol pfx ty)) = .intV (-z)) := by
+  refine ⟨fun pfx lo hi ty => rfl, fun pfx ty z h => ?_⟩
+  simp only [negatePureKernel, evalPureKernel, evalPureKernelAux] at h ⊢
+  rw [h]
 
 /-- Build genuine loop-preserving reverse-mode adjoint `ParStmt`s for a `ParStmt` (zero index unrolling!):
     - `.parShear _ _ tgt .addEq rhs` → `.parShear _ _ tgt .addEq (negatePureKernel rhs)` (exact inverse!)
@@ -757,6 +786,16 @@ private def witnessAdSneakyReduceP : ParProg :=
   { witnessAdMindP with
     stmts := [.parReduce (.fin 65536) .add (.intV 0) (.constInt 1) wSlot] }
 
+/-- Adversarial sneaky `coldSlabRead` whose `blockIdx` reads `.world` field `field.world_x`! MUST be rejected with `E8001`! -/
+private def witnessAdSneakyColdSlabP : ParProg :=
+  { witnessAdMindP with
+    stmts := [.coldSlabRead { cortexName := "c", bankName := "b", slabBytes := 64, lruBytes := 64 } (.addCol "field.world_x" .i32) 1 witnessAdAgentCol] }
+
+/-- Adversarial forged `ColRef` claiming `.agent "Agent"` on `.world` column `field.world_x`! MUST be rejected with `E8001`! -/
+private def witnessAdForgedColRefP : ParProg :=
+  let forged : ColRef := { colPrefix := "field.world_x", ty := .i32, dom := "Col65k", card := 65536, blanket := .agent "Agent" }
+  { witnessAdMindP with stmts := [.parShear (.fin 65536) none forged .addEq (.addConst 1 .i32)] }
+
 private def witnessAdWorldP : ParProg :=
   { witnessAdMindP with stmts := [.parShear (.fin 65536) none witnessAdWorldCol .addEq (.addConst 1 .i32)] }
 
@@ -764,13 +803,18 @@ private def checkRevStmtsNeg7 : List ParStmt → Bool
   | [.parLinearOp .fwht _ _ _, .parShear _ _ _ .addEq (.addConst c .i32)] => c == -7
   | _ => false
 
+private def checkRevCoupledAddCol : List ParStmt → Bool
+  | [.parShear _ _ _ .addEq (.negKernel (.addCol pfx .i32))] => pfx == "field.mind_p"
+  | _ => false
+
 /-- Anti-vacuity witness:
     1. Accepts 65,536-column agent-internal cortical model with negated reverse shear (`-7`),
        self-adjoint FWHT descriptor, and identical `adAuxMemoryBytes` at `T = 1` vs `T = 10000`!
-    2. REJECTS direct `.world` target with `E8001`.
-    3. REJECTS sneaky agent-target `parShear` whose RHS reads `.world` field `field.world_x` (`E8001`)!
-    4. REJECTS sneaky `parReduce` targeting `.world` column `field.world_x` (`E8001`)!
-    5. REJECTS `offlineDistill` in runtime `dynamics` (`E8002`)! -/
+    2. Reverses coupled shear `q += p` (`addCol "field.mind_p"`) to `q += negKernel (addCol "field.mind_p")`!
+    3. REJECTS direct `.world` target (`E8001`), sneaky world-reading RHS (`E8001`),
+       sneaky `.parReduce` (`E8001`), sneaky `.coldSlabRead` world `blockIdx` (`E8001`),
+       AND forged `ColRef` claiming `.agent` on a `.world` field (`E8001`)!
+    4. REJECTS `offlineDistill` in runtime `dynamics` (`E8002`)! -/
 theorem witness_parAD_blanket_and_65k_constant_mem :
     (match adTransformParIR witnessAdMindP "loss" (.agentInternal "Agent") true 1,
            adTransformParIR witnessAdMindP "loss" (.agentInternal "Agent") true 10000 with
@@ -780,11 +824,16 @@ theorem witness_parAD_blanket_and_65k_constant_mem :
          ad1.linearAdjoints == [(.selfAdjointFwht, "field.mind_q", "field.mind_q")] &&
          checkRevStmtsNeg7 ad1.adjointStmts
      | _, _ => false) = true ∧
+    checkRevCoupledAddCol (reverseParStmt (.parShear (.fin 65536) none witnessAdAgentCol .addEq (.addCol "field.mind_p" .i32))) = true ∧
     (match adTransformParIR witnessAdWorldP "loss" (.agentInternal "Agent") true 1 with
      | .error d => d.code == "E8001" | .ok _ => false) = true ∧
     (match adTransformParIR witnessAdSneakyWorldRhsP "loss" (.agentInternal "Agent") true 1 with
      | .error d => d.code == "E8001" | .ok _ => false) = true ∧
     (match adTransformParIR witnessAdSneakyReduceP "loss" (.agentInternal "Agent") true 1 with
+     | .error d => d.code == "E8001" | .ok _ => false) = true ∧
+    (match adTransformParIR witnessAdSneakyColdSlabP "loss" (.agentInternal "Agent") true 1 with
+     | .error d => d.code == "E8001" | .ok _ => false) = true ∧
+    (match adTransformParIR witnessAdForgedColRefP "loss" (.agentInternal "Agent") true 1 with
      | .error d => d.code == "E8001" | .ok _ => false) = true ∧
     (match adTransformParIR witnessAdMindP "loss" .offlineDistill true 1 with
      | .error d => d.code == "E8002" | .ok _ => false) = true ∧

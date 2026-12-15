@@ -57,6 +57,7 @@ inductive ParSimdOp where
   | xorConst (c : Nat)
   | wrapAddSrc
   | xorSrc
+  | copySrc
   deriving DecidableEq, Repr, Inhabited
 
 /-- Contiguous unit-stride SoA vector loop extracted from `ParProg`, preserving its `ClockCond`. -/
@@ -73,9 +74,34 @@ structure ParSimdLoop where
 def parSimdLoopDisjoint (lp : ParSimdLoop) : Bool :=
   match lp.op with
   | .wrapAddConst _ | .xorConst _ => true
-  | .wrapAddSrc | .xorSrc =>
+  | .wrapAddSrc | .xorSrc | .copySrc =>
       let bytes := lp.card * lp.width.elemBytes
       (lp.dstOff + bytes ≤ lp.srcOff) || (lp.srcOff + bytes ≤ lp.dstOff)
+
+/-- True iff `clk` fires unconditionally on every tick (`.always` or `@1x` clock),
+    guaranteeing unconditional SIMD execution never violates sub-rate/event clock gates! -/
+def clockIsUnconditional (env : ElabEnv) : ClockCond → Bool
+  | .always => true
+  | .clk nm =>
+      match env.findClock nm with
+      | some .rate1x => true
+      | _ => false
+
+/-- **Theorem (`clockIsUnconditional_fires`)**:
+    Every `ClockCond` passing `clockIsUnconditional` fires unconditionally (`evalClockCond = true`)
+    for EVERY `Mem` and EVERY `tick`! -/
+theorem clockIsUnconditional_fires (p : ParProg) (m : Mem) (tick : Nat) (c : ClockCond)
+    (h : clockIsUnconditional p.prog.env c = true) :
+    evalClockCond p m tick c = true := by
+  cases c with
+  | always => rfl
+  | clk nm =>
+      unfold clockIsUnconditional at h
+      unfold evalClockCond clockFiresAt clockFiresAtFuel
+      dsimp only at h ⊢
+      cases hf : p.prog.env.findClock nm with
+      | none => rfl
+      | some r => rw [hf] at h; cases r <;> simp at h ⊢
 
 /-- Map leaf `DeclTy` to its natural `v128` SIMD lane geometry. -/
 def vecWidthOfDeclTy : DeclTy → Option ParVecWidth
@@ -96,12 +122,16 @@ def elemLaneMult : DeclTy → Nat
   | .leech24 => 24
   | _ => 1
 
-/-- Extract all contiguous unit-stride vectorizable loops directly from a `ParProg`,
-    strictly preserving enclosing `ClockCond` and rejecting overlapping `src`/`dst` aliases! -/
+/-- Extract all contiguous unit-stride vectorizable loops directly from a `ParProg`:
+    - ONLY descends into `.clockGate c body` when `clockIsUnconditional p.prog.env c = true`
+      (sub-rate/event-gated loops are NEVER silently executed unconditionally!).
+    - Lowers `.parMap` source copies to `.copySrc` (`dst[i] := src[i]`, matching `ParIR` semantics!).
+    - Rejects overlapping `src`/`dst` aliases! -/
 def extractParSimdLoops (p : ParProg) : List ParSimdLoop :=
   let rec go (clk : ClockCond) : List ParStmt → List ParSimdLoop
     | [] => []
-    | .clockGate c body :: rest => go c body ++ go clk rest
+    | .clockGate c body :: rest =>
+        (if clockIsUnconditional p.prog.env c then go c body else []) ++ go clk rest
     | .parShear _ none target op rhs :: rest =>
         let cur : List ParSimdLoop :=
           match vecWidthOfDeclTy target.ty, p.layout.findCol target.colPrefix with
@@ -154,19 +184,11 @@ def extractParSimdLoops (p : ParProg) : List ParSimdLoop :=
                 let totalCard := dst.card * elemLaneMult dst.ty
                 let cand? : Option ParSimdLoop :=
                   match kernel with
-                  | .addCol spfx _ =>
+                  | .addCol spfx _ | .xorCol spfx _ =>
                       match p.layout.findCol spfx with
                       | some srcCol =>
                           if srcCol.seg == .state then
-                            some { width := w, op := .wrapAddSrc,
-                                   dstOff := dstCol.off, srcOff := srcCol.off, card := totalCard, clk := clk }
-                          else none
-                      | none => none
-                  | .xorCol spfx _ =>
-                      match p.layout.findCol spfx with
-                      | some srcCol =>
-                          if srcCol.seg == .state then
-                            some { width := w, op := .xorSrc,
+                            some { width := w, op := .copySrc,
                                    dstOff := dstCol.off, srcOff := srcCol.off, card := totalCard, clk := clk }
                           else none
                       | none => none
@@ -189,6 +211,7 @@ def applyParSimdLane (eb : Nat) (op : ParSimdOp) (dstVal srcVal : Nat) : Nat :=
   | .xorConst c => (dstVal ^^^ c) % modulus
   | .wrapAddSrc => (dstVal + srcVal) % modulus
   | .xorSrc => (dstVal ^^^ srcVal) % modulus
+  | .copySrc => srcVal % modulus
 
 /-- Update a single scalar lane `idx` in `Segment.state` using `ByteSpan`. -/
 def stepParScalarLane (lp : ParSimdLoop) (memSrc cur : Mem) (idx : Nat) : Mem :=
@@ -333,9 +356,15 @@ theorem parToScalar_iter_reduction (lp : ParSimdLoop) :
 
 /-! ## 3. Unified Single-Function Wasm `v128` Loop + Scalar Tail Bytecode Emission -/
 
+/-- Normalize any 32-bit unsigned bit-pattern `u : Nat` into signed `s32` range `[-2^31, 2^31 - 1]`
+    as required by W3C WebAssembly Core Spec §5.2.2 for `i32.const` (`0x41`) SLEB128 immediates! -/
+def toSignedI32 (u : Nat) : Int :=
+  let m := u % 4294967296
+  if m < 2147483648 then Int.ofNat m else Int.ofNat m - 4294967296
+
 /-- Exact signed 32-bit LEB128 encoder for Wasm `i32.const` (`0x41`) immediates
-    (W3C WebAssembly Core Spec §5.2.2: emits a continuation byte `0x00` whenever bit 6 = 1
-    for a non-negative integer, e.g. `90 ↦ [0xDA, 0x00]`, NEVER corrupted as negative `-38`!). -/
+    (W3C WebAssembly Core Spec §5.2.2: `90 ↦ [0xDA, 0x00]`, `-1 (0xFFFFFFFF) ↦ [0x7F]`,
+    `-2^31 (0x80000000) ↦ [0x80, 0x80, 0x80, 0x80, 0x78]`, NEVER out-of-range `s32`!). -/
 def encodeSleb32 (n : Int) : List UInt8 :=
   let rec go (fuel : Nat) (v : Int) : List UInt8 :=
     match fuel with
@@ -354,7 +383,7 @@ def encodeSleb32 (n : Int) : List UInt8 :=
     `ParSimdLoop` inside a single function body using `local 0` (`byteIdx : i32`):
     1. `v128` main `block`/`loop` (`0x02 0x40 0x03 0x40 ... 0x0C 0x00 0x0B 0x0B`):
        iterates `local 0` from `0` by `+16` up to `mainBytes = (card / lanes) * 16`, executing
-       `v128.load` (`0xFD 0x00`), SIMD ALU, and `v128.store` (`0xFD 0x0B`) for EVERY chunk!
+       `v128.load` (`0xFD 0x00`), SIMD ALU (or direct copy), and `v128.store` (`0xFD 0x0B`) for EVERY chunk!
     2. Scalar tail `block`/`loop`:
        iterates `local 0` from `mainBytes` by `+eb` up to `totalBytes = card * eb`, executing
        scalar load/ALU/store for EVERY remaining tail element! -/
@@ -372,22 +401,32 @@ def emitUnifiedSimdLoopBody (lp : ParSimdLoop) : List UInt8 :=
     | .i32x4 => [0xFD, 0x11]       -- `i32x4.splat`
     | .i16x8 => [0xFD, 0x10]       -- `i16x8.splat`
     | .i8x16 => [0xFD, 0x0F]       -- `i8x16.splat`
-  let dstAddr : List UInt8 := [0x20, 0x00, 0x41] ++ encodeSleb32 (Int.ofNat lp.dstOff) ++ [0x6A]
-  let srcAddr : List UInt8 := [0x20, 0x00, 0x41] ++ encodeSleb32 (Int.ofNat lp.srcOff) ++ [0x6A]
+  let dstAddr : List UInt8 := [0x20, 0x00, 0x41] ++ encodeSleb32 (toSignedI32 lp.dstOff) ++ [0x6A]
+  let srcAddr : List UInt8 := [0x20, 0x00, 0x41] ++ encodeSleb32 (toSignedI32 lp.srcOff) ++ [0x6A]
   -- `local.set 0 (i32.const 0)`
   let initIdx : List UInt8 := [0x41, 0x00, 0x21, 0x00]
   -- 1. Real `v128` SIMD main loop (`block; loop; if byteIdx >=u mainBytes br 1; ...; byteIdx += 16; br 0; end; end`)
   let vecLoop : List UInt8 :=
     if fullChunks == 0 then []
     else
-      let rhsVec : List UInt8 := match lp.op with
-        | .wrapAddConst c => [0x41] ++ encodeSleb32 (Int.ofNat c) ++ vecSplatOp ++ vecAddOp
-        | .xorConst c     => [0x41] ++ encodeSleb32 (Int.ofNat c) ++ vecSplatOp ++ [0xFD, 0x51]
-        | .wrapAddSrc     => srcAddr ++ [0xFD, 0x00, 0x00, 0x00] ++ vecAddOp
-        | .xorSrc         => srcAddr ++ [0xFD, 0x00, 0x00, 0x00] ++ [0xFD, 0x51]
+      let vecBody : List UInt8 := match lp.op with
+        | .wrapAddConst c =>
+            dstAddr ++ dstAddr ++ [0xFD, 0x00, 0x00, 0x00, 0x41] ++ encodeSleb32 (toSignedI32 c) ++
+            vecSplatOp ++ vecAddOp ++ [0xFD, 0x0B, 0x00, 0x00]
+        | .xorConst c =>
+            dstAddr ++ dstAddr ++ [0xFD, 0x00, 0x00, 0x00, 0x41] ++ encodeSleb32 (toSignedI32 c) ++
+            vecSplatOp ++ [0xFD, 0x51, 0xFD, 0x0B, 0x00, 0x00]
+        | .wrapAddSrc =>
+            dstAddr ++ dstAddr ++ [0xFD, 0x00, 0x00, 0x00] ++ srcAddr ++ [0xFD, 0x00, 0x00, 0x00] ++
+            vecAddOp ++ [0xFD, 0x0B, 0x00, 0x00]
+        | .xorSrc =>
+            dstAddr ++ dstAddr ++ [0xFD, 0x00, 0x00, 0x00] ++ srcAddr ++ [0xFD, 0x00, 0x00, 0x00] ++
+            [0xFD, 0x51, 0xFD, 0x0B, 0x00, 0x00]
+        | .copySrc =>
+            dstAddr ++ srcAddr ++ [0xFD, 0x00, 0x00, 0x00, 0xFD, 0x0B, 0x00, 0x00]
       [0x02, 0x40, 0x03, 0x40] ++
-      [0x20, 0x00, 0x41] ++ encodeSleb32 (Int.ofNat mainBytes) ++ [0x4F, 0x0D, 0x01] ++
-      dstAddr ++ dstAddr ++ [0xFD, 0x00, 0x00, 0x00] ++ rhsVec ++ [0xFD, 0x0B, 0x00, 0x00] ++
+      [0x20, 0x00, 0x41] ++ encodeSleb32 (toSignedI32 mainBytes) ++ [0x4F, 0x0D, 0x01] ++
+      vecBody ++
       [0x20, 0x00, 0x41] ++ encodeSleb32 16 ++ [0x6A, 0x21, 0x00, 0x0C, 0x00, 0x0B, 0x0B]
   -- 2. Real scalar tail loop (`block; loop; if byteIdx >=u totalBytes br 1; ...; byteIdx += eb; br 0; end; end`)
   let tailLoop : List UInt8 :=
@@ -395,15 +434,21 @@ def emitUnifiedSimdLoopBody (lp : ParSimdLoop) : List UInt8 :=
     else
       let loadOp : UInt8 := if eb == 1 then 0x2D else if eb == 2 then 0x2F else 0x28
       let storeOp : UInt8 := if eb == 1 then 0x3A else if eb == 2 then 0x3B else 0x36
-      let rhsSc : List UInt8 := match lp.op with
-        | .wrapAddConst c => [0x41] ++ encodeSleb32 (Int.ofNat c) ++ [0x6A]
-        | .xorConst c     => [0x41] ++ encodeSleb32 (Int.ofNat c) ++ [0x73]
-        | .wrapAddSrc     => srcAddr ++ [loadOp, 0x00, 0x00, 0x6A]
-        | .xorSrc         => srcAddr ++ [loadOp, 0x00, 0x00, 0x73]
+      let tailBody : List UInt8 := match lp.op with
+        | .wrapAddConst c =>
+            dstAddr ++ dstAddr ++ [loadOp, 0x00, 0x00, 0x41] ++ encodeSleb32 (toSignedI32 c) ++ [0x6A, storeOp, 0x00, 0x00]
+        | .xorConst c =>
+            dstAddr ++ dstAddr ++ [loadOp, 0x00, 0x00, 0x41] ++ encodeSleb32 (toSignedI32 c) ++ [0x73, storeOp, 0x00, 0x00]
+        | .wrapAddSrc =>
+            dstAddr ++ dstAddr ++ [loadOp, 0x00, 0x00] ++ srcAddr ++ [loadOp, 0x00, 0x00, 0x6A, storeOp, 0x00, 0x00]
+        | .xorSrc =>
+            dstAddr ++ dstAddr ++ [loadOp, 0x00, 0x00] ++ srcAddr ++ [loadOp, 0x00, 0x00, 0x73, storeOp, 0x00, 0x00]
+        | .copySrc =>
+            dstAddr ++ srcAddr ++ [loadOp, 0x00, 0x00, storeOp, 0x00, 0x00]
       [0x02, 0x40, 0x03, 0x40] ++
-      [0x20, 0x00, 0x41] ++ encodeSleb32 (Int.ofNat totalBytes) ++ [0x4F, 0x0D, 0x01] ++
-      dstAddr ++ dstAddr ++ [loadOp, 0x00, 0x00] ++ rhsSc ++ [storeOp, 0x00, 0x00] ++
-      [0x20, 0x00, 0x41] ++ encodeSleb32 (Int.ofNat eb) ++ [0x6A, 0x21, 0x00, 0x0C, 0x00, 0x0B, 0x0B]
+      [0x20, 0x00, 0x41] ++ encodeSleb32 (toSignedI32 totalBytes) ++ [0x4F, 0x0D, 0x01] ++
+      tailBody ++
+      [0x20, 0x00, 0x41] ++ encodeSleb32 (toSignedI32 eb) ++ [0x6A, 0x21, 0x00, 0x0C, 0x00, 0x0B, 0x0B]
   initIdx ++ vecLoop ++ tailLoop
 
 /-- Emit one unified Wasm function body combining all vectorizable `ParSimdLoop`s in `p`. -/
@@ -420,18 +465,21 @@ theorem parToScalar_emits_v128_prefix (lp : ParSimdLoop) (hcard : lp.width.lanes
     simp only [beq_eq_false_iff_ne]; omega
   unfold emitUnifiedSimdLoopBody
   simp only [hne, Bool.false_eq_true, ↓reduceIte]
-  constructor <;> simp
+  constructor
+  · cases lp.op <;> simp
+  · simp
 
 /-- Anti-vacuity witness: non-multiple cardinalities (`N = 7, 13, 17`) across `i32x4`, `i16x8`,
-    and `i8x16` emit real `0x03` loop + `0xFD` `v128` bytes AND exact signed LEB128
-    (`encodeSleb32 0x5A = [0xDA, 0x00]`, positive `+90`, NOT corrupted negative `-38`!)! -/
+    and `i8x16` emit real `0x03` loop + `0xFD` `v128` bytes AND valid W3C Wasm `s32` SLEB128
+    including negative / high-bit 32-bit constants (`0xFFFFFFFF ↦ [0x7F]`, `0x80000000 ↦ [0x80, 0x80, 0x80, 0x80, 0x78]`)! -/
 theorem witness_parToScalar_non_multiple_card :
     let lp32 : ParSimdLoop := { width := .i32x4, op := .wrapAddConst 7, dstOff := 64, srcOff := 64, card := 7 }
     let lp16 : ParSimdLoop := { width := .i16x8, op := .xorConst 0x5A, dstOff := 0, srcOff := 0, card := 13 }
-    let lp8  : ParSimdLoop := { width := .i8x16, op := .wrapAddConst 3, dstOff := 0, srcOff := 0, card := 17 }
+    let lp8  : ParSimdLoop := { width := .i8x16, op := .copySrc, dstOff := 0, srcOff := 64, card := 17 }
     encodeSleb32 0x5A = [0xDA, 0x00] ∧
     encodeSleb32 64 = [0xC0, 0x00] ∧
-    encodeSleb32 (-1) = [0x7F] ∧
+    encodeSleb32 (toSignedI32 4294967295) = [0x7F] ∧
+    encodeSleb32 (toSignedI32 2147483648) = [0x80, 0x80, 0x80, 0x80, 0x78] ∧
     (0xFD : UInt8) ∈ emitUnifiedSimdLoopBody lp32 ∧
     (0x03 : UInt8) ∈ emitUnifiedSimdLoopBody lp32 ∧
     (0xFD : UInt8) ∈ emitUnifiedSimdLoopBody lp16 ∧

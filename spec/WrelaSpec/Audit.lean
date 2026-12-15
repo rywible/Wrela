@@ -593,6 +593,7 @@ import WrelaVerify
 #print axioms WrelaIR.parToScalar_matches_parShear
 #print axioms WrelaIR.parToScalar_iter_reduction
 #print axioms WrelaIR.parToScalar_emits_v128_prefix
+#print axioms WrelaIR.clockIsUnconditional_fires
 #print axioms WrelaIR.witness_parToScalar_non_multiple_card
 #print axioms WrelaIR.parGodelSwitch_sound
 #print axioms WrelaIR.parLightCone_disjoint_regions
@@ -618,4 +619,5 @@ import WrelaVerify
 #print axioms WrelaVerify.parAD_exact_jacobian
 #print axioms WrelaVerify.parAD_blanket_safe
 #print axioms WrelaVerify.parAD_memory_constant
+#print axioms WrelaVerify.negatePureKernel_exact_neg
 #print axioms WrelaVerify.witness_parAD_blanket_and_65k_constant_mem
