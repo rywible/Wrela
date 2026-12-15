@@ -1,0 +1,59 @@
+// W9 development guilds. Each score is a recruitment propensity per
+// available unit, conditioned on current resources and existing cover.
+// Codes 1..7: moss, grass, fern, sedge, shrub, alder, fir. Zero abstains.
+module Ecology {
+  step contest(weight: i32, existing: i32, kind: i32, rotation: i32) -> i32 {
+    if weight > 0 {
+      ((weight * 256 / (existing + 1)) << 6) + (((kind+rotation)&7) << 3) + kind
+    } else { 0 }
+  }
+  step best(a: i32, b: i32) -> i32 { if a > b { a } else { b } }
+
+  step recruit(light: i32, moisture: i32, standing: i32, substrate: i32,
+               sun: i32, lineage: i32, occupied: bool, rotation: i32,
+               bryo: i32, herb: i32, frond: i32, rush: i32, bush: i32,
+               hardwood: i32, conifer: i32) -> i32 {
+    let wet = moisture >= 23;
+    let flood = standing > 32;
+    let open_sky = light > 70;
+    let low = if !flood && wet { 5 + ((sun-light)>>3) } else { 0 };
+    let turf = if !flood && light > 38 { (light-35)>>2 } else { 0 };
+    let broad = if !flood && wet && light > 13 { 4 + clamp(85-light,0,80)/4 } else { 0 };
+    let bank = if standing > 2 || moisture >= 62 { 12 + (standing>>2) } else { 0 };
+    let scrub = if light > 22 && !flood && substrate > 48 { 5 + ((lineage>>2)&15) } else { 0 };
+    // A fixed, heterogeneous seed bank. No free seed mass is added.
+    let mature = hardwood + conifer > 0;
+    let woody = !occupied && lineage >= 375 && substrate > 32 && (mature || open_sky);
+    let broadleaf = conifer == 0 && (hardwood > 0 || wet || lineage < 680);
+    let alder_score = if woody && broadleaf && standing <= 68 { 88 + (lineage & 31) } else { 0 };
+    let fir_score = if woody && !broadleaf && standing < 9 { 84 + (lineage & 63) } else { 0 };
+    let ground = best(contest(low,bryo,1,rotation),contest(turf,herb,2,rotation));
+    let shade = best(contest(broad,frond,3,rotation),contest(bank,rush,4,rotation));
+    let wood = best(contest(alder_score,hardwood,6,rotation),contest(fir_score,conifer,7,rotation));
+    let under = best(best(ground,shade),contest(scrub,bush,5,rotation));
+    best(under,wood) & 7
+  }
+
+  // A single lost tissue unit becomes litter in this activation. Return
+  // mineral, carbon and bound water only when that litter decomposes.
+  step loss_score(population: i32, stress: bool, age: bool, kind: i32) -> i32 {
+    if population > 0 && (stress || age) { population * 8 + kind } else { 0 }
+  }
+  step dieback(light: i32, moisture: i32, standing: i32, temp: i32, age: bool,
+               bryo: i32, herb: i32, frond: i32, rush: i32, bush: i32,
+               hardwood: i32, conifer: i32) -> i32 {
+    let dry = moisture == 0;
+    let flood = standing > 96;
+    let hard = temp < -10 || temp > 45;
+    let basal = best(loss_score(bryo,dry || flood,age || hard,1),
+                     loss_score(herb,dry || flood || light < 22,age || hard,2));
+    let low = best(loss_score(frond,moisture < 6 || flood,age || hard,3),
+                   loss_score(rush,dry || standing > 240,age || hard,4));
+    let canopy = best(loss_score(hardwood,dry || flood,age || hard,6),
+                      loss_score(conifer,dry || standing > 48,age || hard,7));
+    best(best(basal,low),best(canopy,loss_score(bush,dry || flood,age || hard,5))) & 7
+  }
+  step change(kind: i32, birth: i32, loss: i32) -> i32 {
+    (if birth == kind { 1 } else { 0 }) - (if loss == kind { 1 } else { 0 })
+  }
+}

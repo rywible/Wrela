@@ -20,6 +20,88 @@ shasum -a 256 docs/evidence/v2-sources.sha256 target/debug/wrela spec/.lake/buil
 
 <!-- handoff -->
 
+## Current Frontier checks
+
+The handoff manifest and the measurements below describe an earlier snapshot.
+See the [execution record](WRELA_FRONTIER_WORLD_REPORT.md) for later changes,
+counterexamples and pending qualification. For a focused edit run one of these
+from the repository root after building the worker and CLI.
+
+```sh
+python3 -B scripts/v2_leaf_test.py
+python3 -B scripts/v2_watch_test.py --case conduction --samples 1
+target/debug/wrela watch cartridges/examples/Conduction.Wrela --verify proof --require-integer closed
+target/debug/wrela prove cartridges/showcase/SimWorld.Wrela --require-integer energy_closed
+target/debug/wrela prove cartridges/showcase/EmbodiedWorld.Wrela \
+  --require-integer heat_closed --require-integer light_closed \
+  --require-integer sound_closed --require-integer scent_closed \
+  --require-integer body_energy_closed
+```
+
+`--require-integer LAW` is repeatable. On `prove` it implies `--v2 --require-all`.
+The named laws must also pass the [integer checker](../spec/WrelaVerify/SourceLedger.lean).
+It checks nonnegative inventories, representable intermediate balances and an
+exact sum through every committed source tick. The checker recognizes ordered
+matched transfers and [diffusion](../spec/WrelaVerify/SourceConduction.lean)
+with checked previous-state reads, arithmetic and source reservations.
+Change both shifts in `diffuse_3d` from five to four in a test copy. A modular
+sum can still be proved even when the first step overdraws the interior site.
+The watcher reports `missingIntegerProofs` and fails that generation. The
+Python check makes and restores this edit in a temporary linked world.
+Device comparisons and thermal stability have separate obligations.
+
+### Delayed input, first stop and cold replay
+
+Run the short continuation check with the worker and CLI built from the same tree.
+The [smallest seam](../crates/wrela-cli/tests/fixtures/regions/Interval.Wrela)
+has 257 cells. The [integration world](../cartridges/examples/Seam.Wrela)
+also observes an editable object, issues paid gaze commands and relays an input.
+The scripts use temporary files. Select one size for a local check.
+
+```sh
+target/debug/wrela run crates/wrela-cli/tests/fixtures/regions/Interval.Wrela --ticks 2 --verify tiled
+python3 -B scripts/v2_seam.py --cells 35
+python3 -B scripts/v2_seam_faults.py --cells 35
+python3 -B scripts/v2_seam_watch.py --cells 4097 --samples 1
+cargo test --offline --locked -p wrela-cli --lib inspect::replicas -- --test-threads=1
+```
+
+The [driver](../scripts/v2_seam.py) generates ordinary and paired tapes, the stop
+configuration and a cold restart. For your own tape, use the same linked world
+and the same complete list of messages on both invocations.
+
+```sh
+world=cartridges/examples/Seam.Wrela
+target/debug/wrela advance "$world" --verify hardware --tape events.json \
+  --until 1 --archive first.pages --trace-out prefix.bin
+target/debug/wrela advance "$world" --verify hardware --tape events.json \
+  --at 1 --from first.pages --trace-out suffix.bin
+```
+
+Each event has a zero-based `at`, channel name and payload bytes. `--until`
+and `--at` count attempted transitions. The trace includes the shared boundary.
+`--stops` takes a JSON array such as
+`[{"probe":"sink","min":30,"run":2}]`. Crossing the threshold for the requested
+number of consecutive commits seals the run with all coincident reasons. To
+resume a detector stop use `--acknowledge` with its exact one-based event ID.
+For later restores give `--controls` the JSON array of already consumed IDs.
+A false law rejects the candidate, retains the prior state and cannot be
+acknowledged. Diagnostic `run` can continue beyond that boundary.
+
+`advance` checks each candidate on TypedDecl, ParIR, AuditWasm, Wasmtime and the
+ordinary GPU shader before advancing. Restore reconstructs the prefix from zero
+on the first three paths, compares the archive byte for byte, then initializes
+fresh hardware replicas. Cost grows with history. Paired GPU comparisons use
+`run --verify tiled` separately. Queue both messages before each pair. A new
+input between the two substeps is rejected. The seam checks compare each input
+ring against its own queue schedule, including the extra unread message.
+
+Use `wrela watch WORLD --verify advance --events --at 1 --tape events.json`
+for the save, reload and suffix comparison. A warm worker may reuse exact
+artifacts on the same device. Each edit starts with fresh mutable storage.
+`--record DIR` on the seam driver with an explicit size saves the linked
+sources, compiler decisions, observations, traces and exact page image.
+
 ## Reproduce
 
 Use the repository root, pinned Lean toolchain, locked offline Cargo dependencies,
@@ -355,3 +437,11 @@ suppresses the stale verdict. It does not interrupt a dispatched GPU command.
 
 **Welfare & Honesty Check** — No welfare inference, zero-energy conclusion,
 blind-control equivalence or general hardware speedup follows from these runs.
+
+### Compiled readouts
+
+Use `target/debug/wrela inspect cartridges/bench_v2/phase40_watershed.Wrela --stage readout --out /tmp/measurement.wasm` to emit a diagnostic observer. The result names the clock period, state length, law targets, probe names, signed 64-bit output offsets and hashes. Copy a committed state into the beginning of the observer's own memory. At a firing boundary call `measure` with the entering tick and require a zero return code. Each row occupies eight bytes in little-endian order beginning after the aligned state. The observer has no reference to transition memory.
+
+For instance, `probe total_water @deep { reduce(+, 0, for c: Cell => water[c]); }` is a valid sum over a public dense i32 column. The affine path accepts addition, subtraction and bounded nonnegative literal coefficients on the left. It widens before multiplication and accumulation. A second path counts lanes with a local Wrela predicate returning zero or one. The declared Wrela law is still checked separately during native execution. The additional wide monitor can detect a discrepancy of exactly 2³². It does not prove the transition or bound every intermediate expression in the source.
+
+Changing a public field to `@mind`, multiplying two fields inside an affine sum or indexing a neighbor in a predicate rejects observer emission with E9116. Run `cargo test --offline --locked -p wrela-cli --test phase40_regions compiled_readout` for the positive and negative boundary cases. Use `python3 -B scripts/v2_watershed_test.py --verify` to exercise the observer on an isolated headless browser with an actual cartridge, including integer overflow and negative-state controls.

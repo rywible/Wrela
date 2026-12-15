@@ -385,7 +385,7 @@ world StdIntegrationHost {
   field hv[Slot] : hv4k = 7;
 
   dynamics step_all @fast (locality: 1, rewind: none) {
-    let ok = ht_put(HT__store, 42, 777);
+    let ok = ht_put(HT__entries, 42, 777);
     for k: Slot {
       let next_p = Phys__integrate_vec3(pos[k], vel[k]);
       shear pos[k] += vel[k];
@@ -403,7 +403,7 @@ world StdIntegrationHost {
   }
 
   probe pos_sum_y { reduce(+, 0, for k: Slot => let p = pos[k]; p.y); }
-  probe ht_val { ht_get(HT__store, 42); }
+  probe ht_val { ht_get(HT__entries, 42); }
   probe hv_self_hamming { reduce(+, 0, for k: Slot => Vsa__similarity_dist(hv[k], hv[k])); }
   probe room_los { Geom__los_occluded(vec3(0, 0, 0), vec3(0, 0, 256), 512); }
 }

@@ -25,7 +25,7 @@
 import WrelaCore.MemRegion
 import WrelaCore.WordRing
 import WrelaCore.Cert
-import WrelaLang.DeclEval
+import WrelaIR.FilmPlan
 import WrelaLang.CartridgeManifest
 
 namespace WrelaIR
@@ -126,7 +126,7 @@ inductive PureKernel where
   | addCol (srcPrefix : String) (ty : DeclTy)
   | xorCol (srcPrefix : String) (ty : DeclTy)
   | reluClamp (srcPrefix : String) (lo hi : Int) (ty : DeclTy)
-  | observePixel (shapeName : String) (pose : Pga16Motor) (width height : Nat)
+  | observePixel (job : PixelJob)
   | defectZero (eps : Nat)
   | negKernel (inner : PureKernel)
   deriving Repr
@@ -198,27 +198,6 @@ def ParStmt.ctorTag : ParStmt → Fin 14
 
 /-! ## 3. Exact Pure-Integer Linear Operators (`FWHT`, `E8`, `TT`, `Turyn-Leech24`, `OctSpin8`) -/
 
-/-- Exact 8-point pure-integer Fast Walsh-Hadamard Transform (`H_8 x`, 3 butterfly stages,
-    Fino & Algazi 1976). Self-adjoint and orthogonal: `fwht8 (fwht8 x) = 8 • x`. -/
-def fwht8 (xs : List Int) : List Int :=
-  let v := (xs ++ List.replicate 8 0).take 8
-  match v with
-  | [x0, x1, x2, x3, x4, x5, x6, x7] =>
-      -- Stage 1 (stride 1)
-      let a0 := x0 + x1; let a1 := x0 - x1
-      let a2 := x2 + x3; let a3 := x2 - x3
-      let a4 := x4 + x5; let a5 := x4 - x5
-      let a6 := x6 + x7; let a7 := x6 - x7
-      -- Stage 2 (stride 2)
-      let b0 := a0 + a2; let b1 := a1 + a3
-      let b2 := a0 - a2; let b3 := a1 - a3
-      let b4 := a4 + a6; let b5 := a5 + a7
-      let b6 := a4 - a6; let b7 := a5 - a7
-      -- Stage 3 (stride 4)
-      [ b0 + b4, b1 + b5, b2 + b6, b3 + b7,
-        b0 - b4, b1 - b5, b2 - b6, b3 - b7 ]
-  | _ => List.replicate 8 0
-
 /-- **Theorem (`fwht8_involutive_scaled`)**: `fwht8 (fwht8 xs) = xs.map (8 * ·)` for EVERY 8-tuple of integers! -/
 theorem fwht8_involutive_scaled (x0 x1 x2 x3 x4 x5 x6 x7 : Int) :
     fwht8 (fwht8 [x0, x1, x2, x3, x4, x5, x6, x7]) =
@@ -253,6 +232,45 @@ def evalFwhtVec : List Int → List Int
               if r.length ≥ 8 then fwht8 (r.take 8) ++ chunk8 f (r.drop 8)
               else r
         chunk8 (xs.length / 8 + 1) xs
+
+-- Testing the length of every remaining suffix made a full frame
+-- quadratic. Look ahead by just one block, append to a private buffer
+-- and preserve any short tail verbatim, as in the model above.
+def fwhtInto : Nat → List Int → Array Int → Array Int
+  | 0, xs, buf => buf ++ xs.toArray
+  | k+1, xs, buf =>
+    if xs[7]?.isSome then
+      fwhtInto k (xs.drop 8) (buf ++ (fwht8 (xs.take 8)).toArray)
+    else buf ++ xs.toArray
+
+theorem fwhtInto_eq (k : Nat) (xs : List Int) (buf : Array Int) :
+    (fwhtInto k xs buf).toList = buf.toList ++ evalFwhtVec.chunk8 k xs := by
+  induction k generalizing xs buf with
+  | zero => simp [fwhtInto,evalFwhtVec.chunk8]
+  | succ k ih =>
+    cases xs with
+    | nil => simp [fwhtInto,evalFwhtVec.chunk8]
+    | cons x xs =>
+      rw [fwhtInto,evalFwhtVec.chunk8] <;> try exact List.cons_ne_nil _ _
+      by_cases full : 7 < (x :: xs).length
+      · have h : (x :: xs).length ≥ 8 := by omega
+        rw [List.getElem?_eq_getElem full, ite_eq_left h]
+        simp [ih,List.append_assoc]
+      · have h : ¬ (x :: xs).length ≥ 8 := by omega
+        rw [List.getElem?_eq_none (Nat.le_of_not_gt full), ite_eq_right h]
+        simp
+
+def linearFwht (xs : List Int) : List Int :=
+  if xs.length == 8 then fwht8 xs
+  else (fwhtInto (xs.length / 8 + 1) xs (Array.mkEmpty xs.length)).toList
+
+@[csimp] theorem linearFwht_eq : evalFwhtVec = linearFwht := by
+  funext xs
+  cases xs with
+  | nil => rfl
+  | cons x xs =>
+    simp only [evalFwhtVec,linearFwht,fwhtInto_eq]
+    rfl
 
 /-- Nearest even integer to `z` (for Conway-Sloane `2·E_8` `D_8` coset). -/
 private def roundNearestEven (z : Int) : Int :=
@@ -350,7 +368,7 @@ def evalLinearOpKind (op : LinearOpKind) (xs ws : List Int) : List Int :=
       let rot := if ws.length ≥ 8 then ws.take 8 else [1, 0, 0, 0, 0, 0, 0, 0]
       octMul8 rot xs
 
-/-! ## 4. Deterministic Tie-Broken `parTopK` (`k`-WTA) & AC Operator Semantics -/
+/-! ## 4. AC operator semantics. Stable `parTopK` is shared with source packets in Ranking. -/
 
 /-- Apply an `ACBinOp` on two `DeclVal`s at type `ty`. -/
 def evalACBinOp (op : ACBinOp) (ty : DeclTy) (a b : DeclVal) : DeclVal :=
@@ -361,39 +379,6 @@ def evalACBinOp (op : ACBinOp) (ty : DeclTy) (a b : DeclVal) : DeclVal :=
   | .bitOr  => evalBinOp .bitOr ty a b
   | .min    => evalSoacOp .min ty a b
   | .max    => evalSoacOp .max ty a b
-
-private def topKBetter (a b : Nat × Int) : Bool :=
-  if a.2 != b.2 then a.2 > b.2 else a.1 < b.1
-
-private def topKInsert (k : Nat) (acc : List (Nat × Int)) (p : Nat × Int) : List (Nat × Int) :=
-  let rec go : List (Nat × Int) → List (Nat × Int)
-    | [] => [p]
-    | h :: tl => if topKBetter p h then p :: h :: tl else h :: go tl
-  (go acc).take k
-
-/-- Deterministic tie-broken top-`k` selection over `(index, score)` pairs:
-    higher score wins; exact tie broken strictly by **smaller index** (`i1 < i2`). -/
-def selectTopK (k : Nat) (scores : List Int) : List Nat :=
-  let indexed : List (Nat × Int) := (List.range scores.length).zip scores
-  (indexed.foldl (topKInsert k) []).map Prod.fst
-
-/-- **Theorem (`selectTopK_length_le`)**: `selectTopK k scores` always returns `≤ k` winner indices. -/
-theorem selectTopK_length_le (k : Nat) (scores : List Int) :
-    (selectTopK k scores).length ≤ k := by
-  unfold selectTopK
-  simp only [List.length_map]
-  have hfold : ∀ (ps acc : List (Nat × Int)), acc.length ≤ k →
-      (ps.foldl (topKInsert k) acc).length ≤ k := by
-    intro ps
-    induction ps with
-    | nil => intro acc hacc; exact hacc
-    | cons p rest ih =>
-        intro acc _
-        simp only [List.foldl_cons]
-        apply ih
-        unfold topKInsert
-        exact List.length_take_le k _
-  exact hfold _ [] (Nat.zero_le k)
 
 /-! ## 5. Exact Deterministic Operational Semantics (`evalParIR`) -/
 
@@ -431,20 +416,7 @@ def evalPureKernelAux (fuel : Nat) (prog : TypedDeclProg) (types : List TypeDecl
       let cur := (readSoaVal 16 types layout mPrev srcPrefix ty idx).asInt
       let v := max lo (min hi cur)
       .intV (maskDeclInt ty v)
-  | .observePixel shapeName pose w h =>
-      let shapeOpt := prog.raw.items.findSome? fun
-        | .shapeDecl sd => if sd.name == shapeName then some sd else none
-        | _ => none
-      let sdf (px py pz : Int) : Int :=
-        match shapeOpt with
-        | some sd => evalShapeDecl3D sd px py pz
-        | none => min (py + 256) (sphereSdf3D 128 px py pz)
-      let (ox, oy, oz) := pose.applyPoint 0 0 (-1024)
-      let pxIdx := idx % max 1 w
-      let pyIdx := idx / max 1 w
-      let (r, g, b) := shadePixelExactRGB sdf pose ox oy oz w h pxIdx pyIdx
-      let packed : Nat := r.toNat + g.toNat * 256 + b.toNat * 65536 + 255 * 16777216
-      .intV (Int.ofNat packed)
+  | .observePixel job => .intV (sampleJob prog layout m idx job)
   | .defectZero eps => .intV (Int.ofNat eps)
   | .negKernel inner =>
       match evalPureKernelAux fuel prog types layout mPrev m idx idx2 flatIdx inner with
@@ -485,6 +457,169 @@ def evalParStencilOnce (p : ParProg) (topo : Topology) (radius : Nat)
       ((kernel.weightCenter * centerV + kernel.weightNbr * nbrSum).ediv shiftDiv)
     writeSoaVal 16 p.types p.layout cm dst.colPrefix dst.ty i (.intV outVal)) m
 
+/-- Memoize one finite chart as data. Construct this table outside the
+    fold, so closure lifting cannot reallocate it per channel. -/
+private structure Chart where
+  samples : Array (Array (Thunk Nat))
+
+@[noinline] private def cacheChart (w h : Nat) (f : Nat → Nat → Nat) : Chart :=
+  ⟨Array.ofFn fun y : Fin h => Array.ofFn fun x : Fin w =>
+    Thunk.mk fun _ => f x.val y.val⟩
+
+private def fetchChart (c : Chart) (f : Nat → Nat → Nat) (x y : Nat) : Nat :=
+  if hy : y < c.samples.size then
+    if hx : x < c.samples[y].size then c.samples[y][x].get else f x y
+  else f x y
+
+private theorem fetchChart_eq (w h : Nat) (f : Nat → Nat → Nat) :
+    fetchChart (cacheChart w h f) f = f := by
+  funext x y
+  unfold fetchChart cacheChart
+  split
+  · split
+    · simp only [Array.getElem_ofFn] <;> rfl
+    · rfl
+  · rfl
+
+/-- A dense reference still computes the complete integer sample
+    function of one immutable memory. Launch each row once, then
+    traverse channels and stores in their original order. Keep the
+    lazy strategy for small or sparse requests and cap task count. -/
+-- Build private closures on the worker that consumes them. Passing
+-- one shared closure instead makes every reference count atomic.
+@[noinline] private def rowValues (w y : Nat) (make : Unit → FilmPlan) : Array Nat :=
+  let sheet := make ()
+  Array.ofFn fun x : Fin w => sheet.read x.val y
+
+@[noinline] private def launchRows (w h : Nat) (make : Unit → FilmPlan) : Array (Task (Array Nat)) :=
+  Array.ofFn fun y : Fin h => Task.spawn fun _ => rowValues w y.val make
+
+private def fetchRow (a : Array (Task (Array Nat))) (f : Nat → Nat → Nat) (x y : Nat) : Nat :=
+  if hy : y < a.size then
+    let row := a[y].get
+    if hx : x < row.size then row[x] else f x y
+  else f x y
+
+-- Return data, never a partially applied function. Lean eta-expands
+-- function-valued definitions and can rebuild a whole plane per byte.
+private inductive ChartPlan where
+  | dense (rows : Array (Task (Array Nat)))
+  | sparse (chart : Chart)
+
+@[noinline] private def preparedChart (w h n : Nat) (make : Unit → FilmPlan) : ChartPlan :=
+  if w*h ≤ n && 4 ≤ h && h ≤ 128 then .dense (launchRows w h make)
+  else .sparse (cacheChart w h (make ()).read)
+
+private def planChart (w h n : Nat) (f : Nat → Nat → Nat) : ChartPlan :=
+  preparedChart w h n (fun _ => ⟨f,false⟩)
+
+private def ChartPlan.read (plan : ChartPlan) (f : Nat → Nat → Nat) : Nat → Nat → Nat :=
+  match plan with
+  | .dense rows => fetchRow rows f
+  | .sparse chart => fetchChart chart f
+
+private theorem preparedChart_eq (w h n : Nat) (make : Unit → FilmPlan) (f : Nat → Nat → Nat)
+    (same : (make ()).read = f) :
+    (preparedChart w h n make).read f = f := by
+  unfold preparedChart
+  split
+  · funext x y
+    change fetchRow (launchRows w h make) f x y = f x y
+    unfold fetchRow launchRows
+    split
+    · dsimp only
+      split
+      · simp only [Array.getElem_ofFn, Task.spawn, rowValues, same] <;> rfl
+      · rfl
+    · rfl
+  · simp only [same]
+    exact fetchChart_eq w h f
+
+theorem plannedChart_eq (w h n : Nat) (f : Nat → Nat → Nat) :
+    (planChart w h n f).read f = f :=
+  preparedChart_eq w h n (fun _ => ⟨f,false⟩) f rfl
+
+@[simp] def mapWith (p : ParProg) (outputs : List ColRef) (idxs : List Nat) (m : Mem)
+    (kernel : Mem → Nat → DeclVal) : Mem :=
+  idxs.foldl (fun cm i =>
+    let v := kernel cm i
+    outputs.foldl (fun mm outCol =>
+      writeSoaVal 16 p.types p.layout mm outCol.colPrefix outCol.ty i v) cm) m
+
+@[simp] def mapParValues (p : ParProg) (mp m : Mem) (outputs : List ColRef) (idxs : List Nat)
+    (kernel : PureKernel) : Mem :=
+  mapWith p outputs idxs m (fun cm i => evalPureKernel 256 p mp cm i 0 i kernel)
+
+private def channelWord (p : ParProg) (m : Mem) (s : String) (pose : Pga16Motor) (w h x y : Nat) :=
+  match filmStep p.prog s with
+  | some st => filmWord p.prog p.layout m st pose w h x y
+  | none => 0
+
+private def channels (p : ParProg) (m : Mem) (s : String) (pose : Pga16Motor) (w h : Nat)
+    (words : Nat → Nat → Nat) :
+    Mem → Nat → DeclVal :=
+  fun cm i =>
+    -- Do not rely on the caller having passed an observation certificate.
+    -- Even a map writing into canonical state has its original semantics.
+    if cm.state = m.state then
+      let (x,y,c) := channelAddress w i
+      if x ≥ w then .intV 0 else .intV ((words x y / (256^c)) % 256 : Nat)
+    else .intV (filmSample p.prog p.layout cm s pose w h i false)
+
+private theorem channels_eq (p : ParProg) (m : Mem) (s : String) (pose : Pga16Motor) (w h n : Nat) :
+    channels p m s pose w h ((planChart w h n (channelWord p m s pose w h)).read (channelWord p m s pose w h)) =
+      fun cm i => DeclVal.intV (filmSample p.prog p.layout cm s pose w h i false) := by
+  funext cm i
+  simp only [channels,plannedChart_eq,channelWord]
+  split
+  · rename_i eq
+    simp only [filmSample, Bool.false_eq_true, ↓reduceIte]
+    split
+    · rfl
+    · cases st : filmStep p.prog s with
+      | none => simp
+      | some entry =>
+        simp only [filmWord,eq]
+  · rfl
+
+@[noinline] private def channelPlan (p : ParProg) (m : Mem) (s : String)
+    (pose : Pga16Motor) (w h : Nat) : FilmPlan :=
+  match filmStep p.prog s with
+  | some st => prepareFilm p.prog p.layout m st pose w h
+  | none => ⟨fun _ _ => 0,false⟩
+
+private theorem channelPlan_exact (p : ParProg) (m : Mem) (s : String)
+    (pose : Pga16Motor) (w h : Nat) :
+    (channelPlan p m s pose w h).read = channelWord p m s pose w h := by
+  funext x y
+  unfold channelPlan channelWord
+  split <;> first | rfl | rw [prepareFilm_exact]
+
+private def mapParFast (p : ParProg) (mp m : Mem) (outputs : List ColRef) (idxs : List Nat)
+    (kernel : PureKernel) : Mem :=
+  let normal := fun cm i => evalPureKernel 256 p mp cm i 0 i kernel
+  match kernel with
+  | .observePixel (.film s pose w h false) =>
+    if w ≤ 8192 && h ≤ 8192 && w*h ≤ 65536 then
+      let plane := preparedChart w h idxs.length (fun _ => channelPlan p m s pose w h)
+      mapWith p outputs idxs m (channels p m s pose w h (plane.read (channelWord p m s pose w h)))
+    else mapWith p outputs idxs m normal
+  | _ => mapWith p outputs idxs m normal
+
+@[csimp] theorem mapParFast_eq : mapParValues = mapParFast := by
+  funext p mp m outputs idxs kernel
+  unfold mapParValues mapParFast
+  dsimp only
+  split
+  · split
+    · rename_i s pose w h _
+      rw [preparedChart_eq w h idxs.length _ _ (channelPlan_exact p m s pose w h)]
+      have eq := channels_eq p m s pose w h idxs.length
+      rw [plannedChart_eq] at eq
+      rw [eq]; rfl
+    · rfl
+  · rfl
+
 /-- Execute a single `ParStmt` deterministically over `(mPrev, m)` with bounded structural `fuel`. -/
 def evalParStmt (fuel : Nat) (p : ParProg) (tick : Nat) (mPrev m : Mem) (st : ParStmt) : Mem × Mem :=
   match fuel with
@@ -500,10 +635,7 @@ def evalParStmt (fuel : Nat) (p : ParProg) (tick : Nat) (mPrev m : Mem) (st : Pa
           (m, mCopied)
       | .parMap dom activePool? _ outputs kernel =>
           let idxs := parActiveIndices p m dom activePool?
-          let mNext := idxs.foldl (fun cm i =>
-            let v := evalPureKernel 256 p mPrev cm i 0 i kernel
-            outputs.foldl (fun mm outCol =>
-              writeSoaVal 16 p.types p.layout mm outCol.colPrefix outCol.ty i v) cm) m
+          let mNext := mapParValues p mPrev m outputs idxs kernel
           (mPrev, mNext)
       | .parShear dom activePool? target op rhs =>
           let idxs := parActiveIndices p m dom activePool?

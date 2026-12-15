@@ -1,0 +1,25 @@
+// Two slots are enough to disprove agreement. Change the role initializer
+// to at(0, 47). The first sample fails even though XOR recovers at tick 2.
+world Cohort {
+  index Slot = fin(2);
+  index Edge = neighbors(Slot, radius: 1);
+  pool Member = active(max: 2);
+  clock fast = @1x;
+  clock slow = @16x;
+  field role[Member] : hv4k = 47;
+  entity body[Member] { belief : hv4k; }
+
+  step consolidate_hv(cur: hv4k, cue: hv4k, trace: hv4k) -> hv4k {
+    bundle_maj(cur, cue, trace)
+  }
+  dynamics update @fast (locality: 0, rewind: landauer) {
+    for slot: Slot { spawn Member(1); }
+    for a: Member {
+      let cue = consolidate_hv(role[a], permute(role[a], 1), permute(role[a], 2));
+      shear body[a].belief ^= cue;
+    }
+  }
+  law shared @slow {
+    hold(sheaf_h1(body[*].belief, Edge)) == 0;
+  }
+}

@@ -1,0 +1,39 @@
+// Offline map reduction. A file decoder transfers four adjacent source
+// words into the four lanes in raster order. Transfer 1 denotes sRGB in
+// the first three bytes. All other channels carry linear unsigned data.
+// RMS is a gamma-two approximation, not the calibrated sRGB transfer.
+world ScanMip {
+  clock fast = @1x;
+  index Quad = fin(4096);
+  field transfer[Quad] : i32 = 0 @world;
+  field nw[Quad] : i32 = 0 @world;
+  field ne[Quad] : i32 = 0 @world;
+  field sw[Quad] : i32 = 0 @world;
+  field se[Quad] : i32 = 0 @world;
+  field reduced[Quad] : i32 = 0 @world;
+
+  step root(n:i32)->i32 {
+    let bits=repeat(max: 8, word=32768) {
+      let q=word&255;
+      let bit=word>>8;
+      let x=q+bit;
+      ((bit>>1)<<8) | (if x*x<=n { x } else { q })
+    };
+    bits&255
+  }
+  step mean(a:i32,b:i32,c:i32,d:i32,gamma:bool)->i32 {
+    if gamma { root((a*a+b*b+c*c+d*d+2)>>2) } else { (a+b+c+d+2)>>2 }
+  }
+  step filter4(a:i32,b:i32,c:i32,d:i32,nonlinear:bool)->i32 {
+    let r=mean(a&255,b&255,c&255,d&255,nonlinear);
+    let g=mean((a>>8)&255,(b>>8)&255,(c>>8)&255,(d>>8)&255,nonlinear);
+    let blue=mean((a>>16)&255,(b>>16)&255,(c>>16)&255,(d>>16)&255,nonlinear);
+    let extra=mean((a>>24)&255,(b>>24)&255,(c>>24)&255,(d>>24)&255,false);
+    r | (g<<8) | (blue<<16) | (extra<<24)
+  }
+  dynamics integrate @fast (locality: 0, rewind: none) {
+    for i: Quad {
+      store reduced[i] = filter4(nw[i],ne[i],sw[i],se[i],transfer[i]==1);
+    }
+  }
+}

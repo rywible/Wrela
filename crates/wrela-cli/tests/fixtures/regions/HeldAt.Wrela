@@ -1,0 +1,28 @@
+// A held array retains all lanes while its consumer changes address.
+// At tick zero the consumer still sees the initial value 7. The first
+// refresh stores 15, 16, 17, 18, 19, visible on the next activation.
+world HeldAt {
+  index Cell = fin(5);
+  index Reader = fin(1);
+  clock source = @4x;
+  clock reader = @1x;
+  field signal[Cell] : i32 = 7 @world;
+  field address[Reader] : idx<Cell> = 0 @world;
+  field kept[Reader] : i32 = 0 @world;
+  field sampled[Reader] : i32 = 0 @world;
+  field phase[Reader] : i32 = 0 @world;
+  dynamics emit_signal @source (locality: 0, rewind: none) {
+    for i: Cell { store signal[i] = signal[i]+8+to_i32(i); }
+  }
+  dynamics listen @reader (locality: 0, rewind: none) {
+    for r: Reader {
+      let cell = index_at(address[r],phase[r]%5);
+      let held = held_at(for j: Cell => hold(signal[j]),cell);
+      store sampled[r] = held;
+      store kept[r] = if phase[r] < 5 { -1 } else {
+        held_at(for j: Cell => hold(signal[j]),cell)
+      };
+      store phase[r] = phase[r]+1;
+    }
+  }
+}

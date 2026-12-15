@@ -415,6 +415,16 @@ structure ByteSpan where
   len : Nat
   deriving DecidableEq, Repr, Inhabited
 
+/-- Segment extent in the list model. The executable check must not
+    materialize an entire segment to check the address of a single word. -/
+def segmentLength (m : Mem) (s : Segment) := (byteList (getSeg m s)).length
+
+@[inline] def segmentSize (m : Mem) (s : Segment) := (getSeg m s).size
+
+@[csimp] theorem segmentLength_eq_size : @segmentLength = @segmentSize := by
+  funext m s
+  simp [segmentLength,segmentSize,byteList]
+
 namespace ByteSpan
 
 /-- Two spans are disjoint if they lie in different segments, either has zero length,
@@ -427,6 +437,11 @@ def disjoint (a b : ByteSpan) : Bool :=
 
 def inBounds (m : Mem) (sp : ByteSpan) : Bool :=
   decide (sp.off + sp.len ≤ (byteList (getSeg m sp.seg)).length)
+
+@[inline] def inBoundsBytes (m : Mem) (sp : ByteSpan) : Bool :=
+  decide (sp.off + sp.len ≤ segmentLength m sp.seg)
+
+@[csimp] theorem inBounds_eq_bytes : @inBounds = @inBoundsBytes := rfl
 
 theorem disjoint_symm (a b : ByteSpan) : a.disjoint b = b.disjoint a := by
   unfold disjoint

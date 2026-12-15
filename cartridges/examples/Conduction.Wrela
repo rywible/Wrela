@@ -1,0 +1,18 @@
+import "std/physics.Wrela" as Physics;
+
+// Interior site (1,1,1). Its 26 neighbors see the same old heat.
+// The reported remainder distinguishes a closed inventory from a
+// modular sum in which the center went negative during the pass.
+world Conduction {
+  index Cell = morton3d(4);
+  index Edge = neighbors(Cell, radius: 1);
+  clock fast = @1x;
+  field heat[Cell] : i32 = at(7, 1024) @world;
+  dynamics transport @fast (locality: 1, rewind: landauer) {
+    for (u, v): Edge {
+      flux heat[u -> v] = Physics__diffuse_3d(prev heat[u], prev heat[v]);
+    }
+  }
+  law closed { reduce(+, 0, for c: Cell => heat[c]) == 1024; }
+  probe center { reduce(+, 0, for c: Cell => if to_i32(c) == 7 { heat[c] } else { 0 }); }
+}

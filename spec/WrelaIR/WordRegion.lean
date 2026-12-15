@@ -52,7 +52,7 @@ private def contribution (env : Env) (u v : String) (body : List TypedDynStmt) :
         | none => emit (.literal 0)
       let next ← binary (if a == u then .sub else .add) old amount
       out := (off,next) :: out.filter (·.1 != off)
-    | _ => unsupported env.p.prog.span "Parallel neighborhoods require pure bindings and additive transfers"
+    | _ => unsupported (Site.statement st).1 "Parallel neighborhoods require pure bindings and additive transfers"
   return out
 
 /-- Row-major gathers enumerate coordinates at runtime. Clamped duplicates
@@ -78,9 +78,27 @@ private def gridAt (dims : List Nat) (radius : Nat) (wrap : Bool) (lane : Nat) :
       else do
         let inside ← binary .lt raw size
         valid ← binary .band valid inside
-        emit (.choose inside raw z)
+        -- Keep masked coordinates at the owner. Eager reads on a clipped
+        -- face must stay inside the same dependency cone as active taps.
+        emit (.choose inside raw coord)
     dest ← binary .add dest (← binary .mul next (← literal stride))
   return (lane,dest,← binary .band valid (← binary .ne lane dest))
+
+/-- Reconstruct the address graph independently of the flux body. A folded
+    index, remote read or extra axis cannot be admitted merely because the
+    declared radius would fit in workgroup memory. -/
+def lineAddresses (r : WordRegion) : Bool := Id.run do
+  let some t := r.topology | return false
+  unless t.space == .fin r.card && t.boundary != .wrap && t.radius > 0 &&
+      t.radius ≤ 3 && r.card > 1 && r.card < 2^28 && r.axes == 1 do return false
+  let addressGraph : Build (Nat × Nat × Nat) := do
+    gridAt [r.card] t.radius false (← emit .lane)
+  let .ok ((center,other,_),g) := addressGraph.run {} | return false
+  return r.ops.take g.ops.length == g.ops && r.ops.all fun
+    | .axis d => d == 0
+    | .gather _ i => i == center || i == other
+    | .carry .. | .ordinal | .finish .. | .port .. => false
+    | _ => true
 
 private def lowerGather (p : ParProg) (d : TypedDynamicsDecl) (period : Nat)
     (sp : Span) (u v dom : String) (topo : Topology) (body : List TypedDynStmt) : CheckM WordRegion := do
@@ -120,7 +138,7 @@ private def lowerGather (p : ParProg) (d : TypedDynamicsDecl) (period : Nat)
     if wrap then n * min n (2*topo.radius+1) else n*(2*k+1) - k*(k+1)
   let directed := (dims.map extent).prod - card
   return {name := d.name, span := sp, card, period, ops := g.ops, writes := g.writes,
-          requested := g.requested, edges := directed, axes, topology := some topo}
+          requested := g.requested, edges := directed, axes, topology := some topo, blocks := g.blocksRev.reverse}
 
 private def maskAddress (p : ParProg) (sp : Span) (pool : PoolLayoutDesc) (idx : Nat) :
     Build (Nat × Nat × Nat × Nat) := do
@@ -169,10 +187,18 @@ private def poolRegion (p : ParProg) (name : String) (sp : Span) (period card : 
   unless pool.maxCap > 0 && (alloc || card == pool.maxCap) do
     CheckM.fail "E9110" sp "Invalid pool capacity or iteration domain"
   let (_,g) ← (changePool p sp pool alloc).run {}
-  return {name,span := sp,period,card,ops := g.ops,writes := [],requested := g.requested,effect := g.effect}
+  return {name,span := sp,period,card,ops := g.ops,writes := [],requested := g.requested,effect := g.effect,blocks := g.blocksRev.reverse}
 
-def lower (p : ParProg) (d : TypedDynamicsDecl) (si : Nat := 0) : CheckM WordRegion := do
-  let period ← clockPeriod p d.span (.clk d.clk)
+/-- A delayed dynamics fires on every entering tick from its first
+    activation. Held subexpressions still require their own clock check. -/
+def dynamicsClock (p : ParProg) (d : TypedDynamicsDecl) : CheckM (Nat × Nat) := do
+  if let some (.delayClock n) := p.prog.env.findClock d.clk then
+    unless 0 < n && n < 4294967296 do
+      CheckM.fail "E9110" d.span "Delay must fit the positive u32 clock range"
+    return (1,n)
+  return (← clockPeriod p d.span (.clk d.clk),0)
+
+private def lowerAt (p : ParProg) (d : TypedDynamicsDecl) (si period : Nat) : CheckM WordRegion := do
   let di := p.prog.dynamics.findIdx (·.name == d.name)
   let path := s!"dyn:{d.name}#{di}/s{si}"
   match d.body with
@@ -189,11 +215,16 @@ def lower (p : ParProg) (d : TypedDynamicsDecl) (si : Nat := 0) : CheckM WordReg
       return ← poolRegion p d.name sp period card name true
     let compile : Build Unit := do
       if let some pd := pool then activeGuard p sp pd
-      lowerBody { p, dom, card, lane, path } body
+      lowerBody { p, dom, card, lane, path, scope := d.scope } body
+      let g ← get
+      for (off,origin) in g.sharedReads do
+        if g.writes.any (·.1 == off) || g.effect.stores.any (·.1 == off) ||
+            g.effect.stream.any (fun (_,dst,_,_) => dst == off) then
+          unsupported origin "Fold reads a column written by this loop. Separate the passes."
       finishHalves
     let (_,g) ← compile.run {}
     if g.writes.isEmpty && g.effect.stores.isEmpty && g.effect.stream.isNone then CheckM.fail "E9110" sp s!"{d.name} produces no writes"
-    return ⟨d.name, d.span, card, period, g.ops, g.writes, g.requested, 0, g.holds.reverse,0,false,g.effect,none⟩
+    return ⟨d.name, d.span, card, period, g.ops, g.writes, g.requested, 0, g.holds.reverse,0,false,g.effect,none,0,g.blocksRev.reverse⟩
   | [.forEdge sp _ _ u v edges dom _ body] =>
     let some topo := topologyOfDom p.prog.env edges | CheckM.fail "E9110" sp s!"Unknown topology {edges}"
     let card := spaceCard topo.space
@@ -216,9 +247,14 @@ def lower (p : ParProg) (d : TypedDynamicsDecl) (si : Nat := 0) : CheckM WordReg
       g := next
       if g.ops.length > 1024 then CheckM.fail "E9110" sp s!"{d.name} exceeds the static word budget"
     if g.writes.isEmpty && g.effect.stores.isEmpty && g.effect.stream.isNone then CheckM.fail "E9110" sp s!"{d.name} produces no writes"
-    return ⟨d.name, d.span, 1, period, g.ops, g.writes, g.requested, pairs.length, [],0,false,{},none⟩
+    return ⟨d.name, d.span, 1, period, g.ops, g.writes, g.requested, pairs.length, [],0,false,{},none,0,g.blocksRev.reverse⟩
   | _ => CheckM.fail "E9110" d.span s!"{d.name} needs one dense loop or one bounded edge traversal"
 
+
+def lower (p : ParProg) (d : TypedDynamicsDecl) (si : Nat := 0) : CheckM WordRegion := do
+  let (period,startTick) ← dynamicsClock p d
+  let r ← lowerAt p d si period
+  return {r with startTick}
 
 /-- Ring state is part of the observable frame. Never conflate an empty pop
     with skipping a push, or a full output with rollback of the input. -/
@@ -242,6 +278,75 @@ private def identityStep (p : ParProg) (name : String) (ty : DeclTy) : Bool := I
       | _ => false)
   | _ => return false
 
+/-- Reserve one pop. The payload and commit registers are evaluated even
+    for an empty ring, in which case the payload is zero and both header
+    words retain their entering values. -/
+private structure Pop where
+  count : Nat
+  index : Nat
+  changes : List (PortAddress × Nat × Nat)
+
+private def reservePop (p : ParProg) (sp : Span) (src : ChannelLayoutDesc) : Build Pop := do
+  unless src.seg == .input && src.cap > 0 && isPow2 src.cap do
+    unsupported sp "Input needs a nonempty power-of-two ring"
+  let z ← literal 0
+  let unit ← literal 1
+  let ci ← portOffset p sp src src.countCol 1
+  let hi ← portOffset p sp src src.headCol 1
+  let count ← emit (.port ci z)
+  let head ← emit (.port hi z)
+  let mask ← literal (src.cap-1)
+  let index ← binary .band head mask
+  let h ← binary .band (← binary .add index unit) mask
+  let changes := [(ci,z,← emit (.choose count (← binary .sub count unit) count)),
+                  (hi,z,← emit (.choose count h head))]
+  return {count,index,changes}
+
+private def readPop (p : ParProg) (sp : Span) (src : ChannelLayoutDesc) (pop : Pop)
+    (field : String) : Build Nat := do
+  let col ← portOffset p sp src (src.ringPrefix ++ field) src.cap
+  emit (.choose pop.count (← emit (.port col pop.index)) (← literal 0))
+
+/-- One dense owner can consume several independent input rings, then
+    use the messages as ordinary locals. A guarded or multiple-consumer
+    lowering would not preserve the pop count and is rejected here. -/
+private def intake (p : ParProg) (d : TypedDynamicsDecl) : CheckM WordRegion := do
+  let pops := d.body.takeWhile (fun | .popChan .. => true | _ => false)
+  let [.forEach sp _ _ lane dom body] := d.body.drop pops.length |
+    CheckM.fail "E9110" d.span "Expected one input consumer loop after the pops"
+  unless domainCardOf p.prog.env dom == some 1 && (p.prog.env.findPool dom).isNone do
+    CheckM.fail "E9110" sp "Consuming input requires one dense owner"
+  let (period,startTick) ← dynamicsClock p d
+  let di := p.prog.dynamics.findIdx (·.name == d.name)
+  let path := s!"dyn:{d.name}#{di}/s{pops.length}"
+  let compile : Build Unit := do
+    let mut locals := []
+    let mut consumed := []
+    let mut changes := []
+    for st in pops do
+      let .popChan loc _ _ bind channel _ := st | unsupported sp "Expected an input"
+      if consumed.contains channel || bind == lane then
+        unsupported loc "Repeated input or shadowed lane requires a separate pass"
+      let some src := p.layout.channels.find? (·.chanName == channel) |
+        unsupported loc "Missing input channel"
+      unless word src.ty do unsupported loc "Input consumer expects an i32 or u32 ring"
+      let pop ← reservePop p loc src
+      let value ← readPop p loc src pop ""
+      changes := pop.changes ++ changes
+      consumed := channel :: consumed
+      locals := (bind,value) :: locals
+    lowerBody {p,dom,card := 1,lane,path,locals} body
+    let g ← get
+    unless g.effect.guardReg.isNone && g.effect.ports.isEmpty &&
+        g.effect.stream.isNone && g.effect.stores.isEmpty && g.holds.isEmpty &&
+        g.sharedReads.isEmpty && !g.writes.isEmpty do
+      unsupported sp "Input owner needs unguarded same-lane writes"
+    finishHalves
+    modify fun g => {g with effect := {g.effect with ports := changes}}
+  let (_,g) ← compile.run {}
+  return {name := d.name,span := d.span,card := 1,period,startTick,ops := g.ops,
+          writes := g.writes,requested := g.requested,effect := g.effect,blocks := g.blocksRev.reverse}
+
 private def relay (p : ParProg) (sp : Span) (input output : String) (step : Option String) :
     Build Unit := do
   let some src := p.layout.channels.find? (·.chanName == input) | unsupported sp "Missing input ring"
@@ -251,28 +356,19 @@ private def relay (p : ParProg) (sp : Span) (input output : String) (step : Opti
     unsupported sp "Relay requires identical message types, word or identity payloads and power-of-two rings"
   let z ← literal 0
   let unit ← literal 1
-  let ci ← portOffset p sp src src.countCol 1
-  let hi ← portOffset p sp src src.headCol 1
+  let pop ← reservePop p sp src
   let co ← portOffset p sp dst dst.countCol 1
   let toff ← portOffset p sp dst dst.tailCol 1
-  let countIn ← emit (.port ci z)
   let countOut ← emit (.port co z)
-  let headIn ← emit (.port hi z)
   let tailOut ← emit (.port toff z)
   let room ← binary .lt countOut (← literal dst.cap)
-  let im ← literal (src.cap-1)
   let om ← literal (dst.cap-1)
-  let i ← binary .band headIn im
   let j ← binary .band tailOut om
-  let h ← binary .band (← binary .add headIn unit) im
   let t ← binary .band (← binary .add tailOut unit) om
-  let mut changes := [(ci,z,← emit (.choose countIn (← binary .sub countIn unit) countIn)),
-                      (hi,z,← emit (.choose countIn h headIn)),
-                      (co,z,← emit (.choose room (← binary .add countOut unit) countOut)),
-                      (toff,z,← emit (.choose room t tailOut))]
-  let readMsg := fun (field : String) => do
-    let col ← portOffset p sp src (src.ringPrefix ++ field) src.cap
-    emit (.choose countIn (← emit (.port col i)) z)
+  let mut changes := pop.changes ++
+    [(co,z,← emit (.choose room (← binary .add countOut unit) countOut)),
+     (toff,z,← emit (.choose room t tailOut))]
+  let readMsg := readPop p sp src pop
   let writeMsg := fun (field : String) (value : Nat) => do
     let col ← portOffset p sp dst (dst.ringPrefix ++ field) dst.cap
     let old ← emit (.port col j)
@@ -307,10 +403,10 @@ private def relay (p : ParProg) (sp : Span) (input output : String) (step : Opti
 private def lowerPorts (p : ParProg) (d : TypedDynamicsDecl) :
     CheckM (List WordRegion × List TypedDynStmt × Nat) := do
   let make := fun sp input output step rest n => do
-    let period ← clockPeriod p d.span (.clk d.clk)
+    let (period,startTick) ← dynamicsClock p d
     let (_,g) ← (relay p sp input output step).run {}
-    let r := {name := d.name ++ ".relay", span := sp, card := 1, period,
-              ops := g.ops, writes := [], requested := g.requested, effect := g.effect : WordRegion}
+    let r := {name := d.name ++ ".relay", span := sp, card := 1, period,startTick,
+              ops := g.ops, writes := [], requested := g.requested, effect := g.effect, blocks := g.blocksRev.reverse : WordRegion}
     pure ([r],rest,n)
   match d.body with
   | .popChan sp _ _ bind input _ :: .letS _ _ _ v (.call _ _ _ _ step [.var _ _ _ _ x]) ::
@@ -320,6 +416,7 @@ private def lowerPorts (p : ParProg) (d : TypedDynamicsDecl) :
   | .popChan sp _ _ bind input _ :: .pushChan _ _ _ output (.var _ _ _ _ x) :: rest =>
     unless bind == x do CheckM.fail "E9110" sp "Relay binding mismatch"
     make sp input output none rest 2
+  | .popChan .. :: _ => return ([← intake p d],[],d.body.length)
   | _ => return ([],d.body,0)
 
 private def shearEnergy (p : ParProg) (sp : Span) (base : Nat) (pd : PoolLayoutDesc)
@@ -375,7 +472,7 @@ private def lawRefresh (p : ParProg) (slot : HoldSlotDesc) : CheckM WordRegion :
       modify fun g => {g with writes := [(dst,reg)]}
     let (_,g) ← build.run {}
     return {name := slot.structKey,span := sp,card := 1,period,
-            ops := g.ops,writes := g.writes,requested := g.requested}
+            ops := g.ops,writes := g.writes,requested := g.requested,blocks := g.blocksRev.reverse}
   CheckM.fail "E9110" sp s!"Missing hold refresh for {slot.structKey}"
 
 /-- Fuse whole dense loops only when all effects are ordinary same-lane
@@ -386,20 +483,20 @@ private def joinLanes? (p : ParProg) (d : TypedDynamicsDecl) (di : Nat) : Option
   let .forEach _ _ _ _ dom _ :: _ :: _ := d.body | none
   let card ← domainCardOf p.prog.env dom
   guard (card > 0 && (p.prog.env.findPool dom).isNone)
-  let period ← (clockPeriod p d.span (.clk d.clk)).toOption
+  let (period,startTick) ← (dynamicsClock p d).toOption
   let mut g : Graph := {}
   for (st,si) in d.body.zipIdx do
     let .forEach _ _ _ lane space body := st | none
-    guard (space == dom && body.any (fun | .shear .. => true | _ => false))
+    guard (space == dom && body.any (fun | .shear .. | .store .. => true | _ => false))
     let path := s!"dyn:{d.name}#{di}/s{si}"
-    let (_,next) ← ((lowerBody {p,dom,card,lane,path} body).run g).toOption
+    let (_,next) ← ((lowerBody {p,dom,card,lane,path,scope := d.scope} body).run g).toOption
     guard (next.halves.isEmpty && next.effect.stores.isEmpty && next.effect.stream.isNone &&
       next.effect.ports.isEmpty && next.effect.guardReg.isNone &&
       next.ops.all (fun | .gather .. | .port .. | .axis .. => false | _ => true))
     g := next
   guard (!g.writes.isEmpty)
-  return {name := d.name,span := d.span,card,period,ops := g.ops,writes := g.writes,
-          requested := g.requested,holds := g.holds.reverse}
+  return {name := d.name,span := d.span,card,period,startTick,ops := g.ops,writes := g.writes,
+          requested := g.requested,holds := g.holds.reverse,blocks := g.blocksRev.reverse}
 
 /-- A static edge can name an interior word of a column, while a dense
     loop names its base. Compare column identities across barriers. -/
@@ -459,7 +556,7 @@ def lowerProgram (p : ParProg) : CheckM (List WordRegion) := do
   raw := raw.reverse
   let rs := raw.flatMap fun r =>
     if r.axes == 0 then [r] else
-      [r,{ name := r.name ++ ".commit", span := r.span, period := r.period, card := r.card,
+      [r,{ name := r.name ++ ".commit", span := r.span, period := r.period, startTick := r.startTick, card := r.card,
            ops := r.writes.map (fun w => WordOp.load w.1),
            writes := r.writes.zipIdx.map (fun (w,i) => (w.1,i)),
            copyBack := true, requested := r.writes.length }]

@@ -1,0 +1,107 @@
+import "std/branch.Wrela" as Branch;
+import "std/optical_tt.Wrela" as TT;
+import "branch_bank.Wrela" as Bank;
+
+// Finite optical diagnostic. All ray, light and color computations live
+// in Wrela. The exact reference remains separate from this fit.
+world BranchStudy {
+  clock fast = @1x;
+  index Frame = fin(1);
+  field light[Frame] : i32 = 731 @world;
+  channel angles[cap: 4] : i32 @input;
+  dynamics illuminate @fast (locality: 0, rewind: none) {
+    pop next_light = angles;
+    for v: Frame { store light[v] = next_light & 1023; }
+  }
+  shape original(p: vec3<fix16>) -> fix16 { eval(box(256,256,192),p); }
+  shape estimate_view(p: vec3<fix16>) -> fix16 { eval(box(256,256,192),p); }
+  shape pairing(p: vec3<fix16>) -> fix16 { eval(box(256,256,192),p); }
+  shape absolute_error(p: vec3<fix16>) -> fix16 { eval(box(256,256,192),p); }
+
+  step @snapshot slot(bank:idx<Bank__Slot>,address:i32) -> i32 {
+    Bank__words[index_at(bank,address)]
+  }
+  step @snapshot matrix(bank:idx<Bank__Slot>,a:i32,x:fiber8<i32>,q:i32) -> fiber8<i32> {
+    let low=pack8_i32(
+      slot(bank,a+0),
+      slot(bank,a+2),
+      slot(bank,a+4),
+      slot(bank,a+6),
+      slot(bank,a+8),
+      slot(bank,a+10),
+      slot(bank,a+12),
+      slot(bank,a+14));
+    let high=pack8_i32(
+      slot(bank,a+1),
+      slot(bank,a+3),
+      slot(bank,a+5),
+      slot(bank,a+7),
+      slot(bank,a+9),
+      slot(bank,a+11),
+      slot(bank,a+13),
+      slot(bank,a+15));
+    TT__apply_core(x,low,high,q)
+  }
+  step @snapshot estimate(bank:idx<Bank__Slot>,key:i32) -> fiber8<i32> {
+    let scales=slot(bank,1);
+    let t=slot(bank,2);
+    let a=11+2*(key&31);
+    let x0=TT__first(slot(bank,a),slot(bank,a+1),TT__byte_at(scales,0));
+    let x1=matrix(bank,75+16*((key>>5)&31),x0,TT__byte_at(scales,1));
+    let x2=matrix(bank,587+16*((key>>10)&31),x1,TT__byte_at(scales,2));
+    let x3=matrix(bank,1099+16*((key>>15)&31),x2,TT__byte_at(scales,3));
+    let x4=matrix(bank,1611+16*((key>>20)&31),x3,TT__byte_at(t,0));
+    matrix(bank,2123+16*((key>>25)&31),x4,TT__byte_at(t,1)+6)
+  }
+  step @snapshot fitted(bank:idx<Bank__Slot>,key:i32) -> i32 {
+    let v=estimate(bank,key);
+    let red=clamp(lane8_i32(v,0)+slot(bank,2635),0,255);
+    let green=clamp(lane8_i32(v,1)+slot(bank,2636),0,255);
+    let blue=clamp(lane8_i32(v,2)+slot(bank,2637),0,255);
+    red|(green<<8)|(blue<<16)
+  }
+
+  // A finite parallel camera looks towards the centre from (ox,oy,oz).
+  // Select the nearest gnomonic direction; a tie goes to the lower bin.
+  step key_at(ox:i32,oy:i32,oz:i32,x:i32,y:i32,w:i32,h:i32,light_key:i32) -> i32 {
+    let sx=clamp((0-ox)*512/max(1,0-oz),-372,372);
+    let sy=clamp((0-oy)*512/max(1,0-oz),-372,372);
+    let a=(sx+383)/24;
+    let b=(sy+383)/24;
+    let u=clamp((x*32+16)/w,0,31);
+    let v=31-clamp((y*32+16)/h,0,31);
+    u|(v<<5)|(a<<10)|(b<<15)|(light_key<<20)
+  }
+  step reference(key:i32) -> i32 {
+    let hit=Branch__trace(key);
+    if hit == -2 { 16711935 } else { Branch__color(key,hit) }
+  }
+  step err(a:i32,b:i32) -> i32 {
+    let dr=abs((a&255)-(b&255));
+    let dg=abs(((a>>8)&255)-((b>>8)&255));
+    let db=abs((a>>16)-(b>>16));
+    Branch__rgb(dr,dg,db)
+  }
+  step @snapshot original_pixel(ox:i32,oy:i32,oz:i32,a:i32,b:i32,c:i32,qw:i32,
+      x:i32,y:i32,w:i32,h:i32,frame:idx<Frame>) -> i32 {
+    let key=key_at(ox,oy,oz,x,y,w,h,light[frame]);
+    reference(key)
+  }
+  step @snapshot estimate_view_pixel(ox:i32,oy:i32,oz:i32,a:i32,b:i32,c:i32,qw:i32,
+      x:i32,y:i32,w:i32,h:i32,frame:idx<Frame>,bank:idx<Bank__Slot>) -> i32 {
+    let key=key_at(ox,oy,oz,x,y,w,h,light[frame]);
+    fitted(bank,key)
+  }
+  step @snapshot pairing_pixel(ox:i32,oy:i32,oz:i32,a:i32,b:i32,c:i32,qw:i32,
+      x:i32,y:i32,w:i32,h:i32,frame:idx<Frame>,bank:idx<Bank__Slot>) -> i32 {
+    let wide=w>>1;
+    let u=x%wide;
+    let key=key_at(ox,oy,oz,u,y-((h-wide)>>1),wide,wide,light[frame]);
+    if x<wide { reference(key) } else { fitted(bank,key) }
+  }
+  step @snapshot absolute_error_pixel(ox:i32,oy:i32,oz:i32,a:i32,b:i32,c:i32,qw:i32,
+      x:i32,y:i32,w:i32,h:i32,frame:idx<Frame>,bank:idx<Bank__Slot>) -> i32 {
+    let key=key_at(ox,oy,oz,x,y,w,h,light[frame]);
+    err(reference(key),fitted(bank,key))
+  }
+}

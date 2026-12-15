@@ -1,0 +1,34 @@
+{
+  "asset": "lichen_rock",
+  "calls": 170,
+  "dataModuleSha256": "51eb1a9ed0d9bf75a9cabf2a7c3ed0fc379d3555a38ee2c3fcffdb42110f2424",
+  "dimensionsMM": [
+    2000.0,
+    2000.0
+  ],
+  "fuel": 3343730170,
+  "kernelSourceSha256": "ed875703ed39ecc1ef2a37ec4ceccc20a394ebefa80e28a572fd1ebeff8991b3",
+  "kernelWasmSha256": "8f3eec16185346bd2441473c0d5c345b5df6a227e97e47867055f3361c8e9dc8",
+  "license": "CC0-1.0",
+  "planes": [
+    {
+      "a": "rough",
+      "bytes": 16384,
+      "field": "base",
+      "rgb": "color",
+      "sha256": "dd847331dbd13033a805b6b3f27f5f307a6c94bd78b888343a7fbea5b09de5ec"
+    },
+    {
+      "a": "height",
+      "bytes": 16384,
+      "field": "detail",
+      "rgb": "normal",
+      "sha256": "6cc64ba37b841025bb2c8af612f9454eb6669287ebbbb07602942bfb371b8f8a"
+    }
+  ],
+  "scaleKind": "texture repeat",
+  "side": 64,
+  "source": "https://polyhaven.com/a/lichen_rock",
+  "sourceCatalogSha256": "b6af04c77ba58530ef9aa443cb0da4b6e571ed091ac44b9adaebdfc9f968f864",
+  "sourceSide": 1024
+}

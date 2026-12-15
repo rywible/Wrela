@@ -321,7 +321,7 @@ def lowerDynBodyToParStmt (p : TypedDeclProg) (lay : SoaLayout) (d : TypedDynami
                 { colPrefix := "field." ++ f, ty := ty, dom := dom, card := spaceCard sk, blanket := bk2 }
                 op
                 (.varExpr var rhs
-                  (holdPathChild (holdPathChild (holdPathChild ("dyn:" ++ d.name ++ "#" ++ toString di) "s0") "s0") "rhs"))
+                  (lay.holdChild (lay.holdChild (lay.holdChild ("dyn:" ++ d.name ++ "#" ++ toString di) "s0") "s0") "rhs"))
             else .seqKernel { ownerName := d.name, dynIdx := di, stmts := d.body }
         | none => .seqKernel { ownerName := d.name, dynIdx := di, stmts := d.body }
       else .seqKernel { ownerName := d.name, dynIdx := di, stmts := d.body }
@@ -336,7 +336,7 @@ def lowerDynBodyToParStmt (p : TypedDeclProg) (lay : SoaLayout) (d : TypedDynami
                 { colPrefix := "entity." ++ ent ++ "." ++ fld, ty := ty, dom := dom, card := spaceCard sk, blanket := bk2 }
                 op
                 (.varExpr var rhs
-                  (holdPathChild (holdPathChild (holdPathChild ("dyn:" ++ d.name ++ "#" ++ toString di) "s0") "s0") "rhs"))
+                  (lay.holdChild (lay.holdChild (lay.holdChild ("dyn:" ++ d.name ++ "#" ++ toString di) "s0") "s0") "rhs"))
             else .seqKernel { ownerName := d.name, dynIdx := di, stmts := d.body }
         | none => .seqKernel { ownerName := d.name, dynIdx := di, stmts := d.body }
       else .seqKernel { ownerName := d.name, dynIdx := di, stmts := d.body }
@@ -347,7 +347,7 @@ def lowerDynBodyToParStmt (p : TypedDeclProg) (lay : SoaLayout) (d : TypedDynami
             .parEdgeFlux topo
               { colPrefix := "field." ++ fld, ty := fty, dom := baseDom, card := spaceCard topo.space, blanket := bk2 }
               (.edgeExpr u v amt
-                (holdPathChild (holdPathChild (holdPathChild ("dyn:" ++ d.name ++ "#" ++ toString di) "s0") "s0") "rhs"))
+                (lay.holdChild (lay.holdChild (lay.holdChild ("dyn:" ++ d.name ++ "#" ++ toString di) "s0") "s0") "rhs"))
         | none => .seqKernel { ownerName := d.name, dynIdx := di, stmts := d.body }
       else .seqKernel { ownerName := d.name, dynIdx := di, stmts := d.body }
   | none => .seqKernel { ownerName := d.name, dynIdx := di, stmts := d.body }
@@ -435,7 +435,7 @@ private theorem evalTypedStmt_forEach_fieldShear (f : Nat) (ctx : EvalCtx) (m : 
       let eCtx : EvalCtx :=
         { (ctx.pushLocal var (.intV (Int.ofNat i))) with
           loopFlatIdx := ctx.loopFlatIdx * c + i,
-          holdPath := holdPathChild (holdPathChild ctx.holdPath "s0") "rhs" }
+          holdPath := ctx.lay.holdChild (ctx.lay.holdChild ctx.holdPath "s0") "rhs" }
       let vr := (evalTypedExpr f eCtx cm rhs).1
       let old := readSoaVal 16 ctx.types ctx.lay cm ("field." ++ fldNm) ty i
       writeSoaVal 16 ctx.types ctx.lay cm ("field." ++ fldNm) ty i (evalShearOp op ty old vr)) m := by
@@ -477,13 +477,13 @@ private theorem evalTypedStmt_forEach_fieldShear (f : Nat) (ctx : EvalCtx) (m : 
     { ctx with
       locals := (var, .intV (Int.ofNat i)) :: ctx.locals,
       loopFlatIdx := ctx.loopFlatIdx * max 1 ((domainCardOf ctx.prog.env dom).getD 1) + i,
-      holdPath := holdPathChild (holdPathChild ctx.holdPath "s0") "rhs" }
+      holdPath := ctx.lay.holdChild (ctx.lay.holdChild ctx.holdPath "s0") "rhs" }
     cm rhs hpure
   cases hev : evalTypedExpr f
     { ctx with
       locals := (var, .intV (Int.ofNat i)) :: ctx.locals,
       loopFlatIdx := ctx.loopFlatIdx * max 1 ((domainCardOf ctx.prog.env dom).getD 1) + i,
-      holdPath := holdPathChild (holdPathChild ctx.holdPath "s0") "rhs" }
+      holdPath := ctx.lay.holdChild (ctx.lay.holdChild ctx.holdPath "s0") "rhs" }
     cm rhs with
   | mk vr m1 =>
       have hm1 : m1 = cm := by rw [← hpm, hev]
@@ -505,7 +505,7 @@ private theorem evalTypedStmt_forEach_entityShear (f : Nat) (ctx : EvalCtx) (m :
       let eCtx : EvalCtx :=
         { (ctx.pushLocal var (.intV (Int.ofNat i))) with
           loopFlatIdx := ctx.loopFlatIdx * c + i,
-          holdPath := holdPathChild (holdPathChild ctx.holdPath "s0") "rhs" }
+          holdPath := ctx.lay.holdChild (ctx.lay.holdChild ctx.holdPath "s0") "rhs" }
       let vr := (evalTypedExpr f eCtx cm rhs).1
       let old := readSoaVal 16 ctx.types ctx.lay cm ("entity." ++ entNm ++ "." ++ fldNm) ty i
       writeSoaVal 16 ctx.types ctx.lay cm ("entity." ++ entNm ++ "." ++ fldNm) ty i (evalShearOp op ty old vr)) m := by
@@ -547,13 +547,13 @@ private theorem evalTypedStmt_forEach_entityShear (f : Nat) (ctx : EvalCtx) (m :
     { ctx with
       locals := (var, .intV (Int.ofNat i)) :: ctx.locals,
       loopFlatIdx := ctx.loopFlatIdx * max 1 ((domainCardOf ctx.prog.env dom).getD 1) + i,
-      holdPath := holdPathChild (holdPathChild ctx.holdPath "s0") "rhs" }
+      holdPath := ctx.lay.holdChild (ctx.lay.holdChild ctx.holdPath "s0") "rhs" }
     cm rhs hpure
   cases hev : evalTypedExpr f
     { ctx with
       locals := (var, .intV (Int.ofNat i)) :: ctx.locals,
       loopFlatIdx := ctx.loopFlatIdx * max 1 ((domainCardOf ctx.prog.env dom).getD 1) + i,
-      holdPath := holdPathChild (holdPathChild ctx.holdPath "s0") "rhs" }
+      holdPath := ctx.lay.holdChild (ctx.lay.holdChild ctx.holdPath "s0") "rhs" }
     cm rhs with
   | mk vr m1 =>
       have hm1 : m1 = cm := by rw [← hpm, hev]
@@ -580,7 +580,7 @@ private theorem evalTypedStmt_forEdge_flux (f : Nat) (ctx : EvalCtx) (m : Mem)
         let eCtx : EvalCtx :=
           { (ctx.pushLocal u (.intV (Int.ofNat iu))).pushLocal v (.intV (Int.ofNat iv)) with
             loopFlatIdx := ctx.loopFlatIdx * eCard + eIdx,
-            holdPath := holdPathChild (holdPathChild ctx.holdPath "s0") "rhs" }
+            holdPath := ctx.lay.holdChild (ctx.lay.holdChild ctx.holdPath "s0") "rhs" }
         let va := (evalTypedExpr f eCtx cm amt).1
         let oldU := readSoaVal 16 ctx.types ctx.lay cm ("field." ++ fldNm) fty iu
         let oldV := readSoaVal 16 ctx.types ctx.lay cm ("field." ++ fldNm) fty iv
@@ -632,7 +632,7 @@ private theorem evalTypedStmt_forEdge_flux (f : Nat) (ctx : EvalCtx) (m : Mem)
         let eCtx : EvalCtx :=
           { (ctx.pushLocal u (.intV (Int.ofNat iu))).pushLocal v (.intV (Int.ofNat iv)) with
             loopFlatIdx := ctx.loopFlatIdx * eCard + eIdx,
-            holdPath := holdPathChild (holdPathChild ctx.holdPath "s0") "rhs" }
+            holdPath := ctx.lay.holdChild (ctx.lay.holdChild ctx.holdPath "s0") "rhs" }
         let va := (evalTypedExpr f eCtx cm amt).1
         let oldU := readSoaVal 16 ctx.types ctx.lay cm ("field." ++ fldNm) fty iu
         let oldV := readSoaVal 16 ctx.types ctx.lay cm ("field." ++ fldNm) fty iv
@@ -672,13 +672,13 @@ private theorem evalTypedStmt_forEdge_flux (f : Nat) (ctx : EvalCtx) (m : Mem)
         { ctx with
           locals := (v, .intV (Int.ofNat iv)) :: (u, .intV (Int.ofNat iu)) :: ctx.locals,
           loopFlatIdx := ctx.loopFlatIdx * eCard + eIdx,
-          holdPath := holdPathChild (holdPathChild ctx.holdPath "s0") "rhs" }
+          holdPath := ctx.lay.holdChild (ctx.lay.holdChild ctx.holdPath "s0") "rhs" }
         cm amt hpure
       cases hev : evalTypedExpr f
         { ctx with
           locals := (v, .intV (Int.ofNat iv)) :: (u, .intV (Int.ofNat iu)) :: ctx.locals,
           loopFlatIdx := ctx.loopFlatIdx * eCard + eIdx,
-          holdPath := holdPathChild (holdPathChild ctx.holdPath "s0") "rhs" }
+          holdPath := ctx.lay.holdChild (ctx.lay.holdChild ctx.holdPath "s0") "rhs" }
         cm amt with
       | mk va m1 =>
           have hm1 : m1 = cm := by rw [← hpm, hev]
@@ -745,7 +745,7 @@ private theorem evalTypedStmt_forEach_fieldShear_1024 (ctx : EvalCtx) (m : Mem)
       let eCtx : EvalCtx :=
         { (ctx.pushLocal var (.intV (Int.ofNat i))) with
           loopFlatIdx := ctx.loopFlatIdx * c + i,
-          holdPath := holdPathChild (holdPathChild ctx.holdPath "s0") "rhs" }
+          holdPath := ctx.lay.holdChild (ctx.lay.holdChild ctx.holdPath "s0") "rhs" }
       let vr := (evalTypedExpr 1022 eCtx cm rhs).1
       let old := readSoaVal 16 ctx.types ctx.lay cm ("field." ++ fldNm) ty i
       writeSoaVal 16 ctx.types ctx.lay cm ("field." ++ fldNm) ty i (evalShearOp op ty old vr)) m :=
@@ -765,7 +765,7 @@ private theorem evalTypedStmt_forEach_entityShear_1024 (ctx : EvalCtx) (m : Mem)
       let eCtx : EvalCtx :=
         { (ctx.pushLocal var (.intV (Int.ofNat i))) with
           loopFlatIdx := ctx.loopFlatIdx * c + i,
-          holdPath := holdPathChild (holdPathChild ctx.holdPath "s0") "rhs" }
+          holdPath := ctx.lay.holdChild (ctx.lay.holdChild ctx.holdPath "s0") "rhs" }
       let vr := (evalTypedExpr 1022 eCtx cm rhs).1
       let old := readSoaVal 16 ctx.types ctx.lay cm ("entity." ++ entNm ++ "." ++ fldNm) ty i
       writeSoaVal 16 ctx.types ctx.lay cm ("entity." ++ entNm ++ "." ++ fldNm) ty i (evalShearOp op ty old vr)) m :=
@@ -790,7 +790,7 @@ private theorem evalTypedStmt_forEdge_flux_1024 (ctx : EvalCtx) (m : Mem)
         let eCtx : EvalCtx :=
           { (ctx.pushLocal u (.intV (Int.ofNat iu))).pushLocal v (.intV (Int.ofNat iv)) with
             loopFlatIdx := ctx.loopFlatIdx * eCard + eIdx,
-            holdPath := holdPathChild (holdPathChild ctx.holdPath "s0") "rhs" }
+            holdPath := ctx.lay.holdChild (ctx.lay.holdChild ctx.holdPath "s0") "rhs" }
         let va := (evalTypedExpr 1022 eCtx cm amt).1
         let oldU := readSoaVal 16 ctx.types ctx.lay cm ("field." ++ fldNm) fty iu
         let oldV := readSoaVal 16 ctx.types ctx.lay cm ("field." ++ fldNm) fty iv
@@ -882,7 +882,7 @@ private theorem lowerDynBody_sound (p : TypedDeclProg) (lay : SoaLayout)
                             { colPrefix := "field." ++ f, ty := ty, dom := dom, card := spaceCard sk, blanket := bk2 }
                             op
                             (.varExpr var rhs
-                              (holdPathChild (holdPathChild (holdPathChild ("dyn:" ++ d.name ++ "#" ++ toString di) "s0") "s0") "rhs")) := by
+                              (lay.holdChild (lay.holdChild (lay.holdChild ("dyn:" ++ d.name ++ "#" ++ toString di) "s0") "s0") "rhs")) := by
                         unfold lowerDynBodyToParStmt; simp [hmatch, hcond, hsk, hcb]
                       rw [hbd]
                       have hbody := (matchSimpleDynBody_spec d.body).1 _ _ _ _ _ _ _ _ _ _ _ _ _ hmatch
@@ -920,7 +920,7 @@ private theorem lowerDynBody_sound (p : TypedDeclProg) (lay : SoaLayout)
                             { colPrefix := "entity." ++ ent ++ "." ++ fld, ty := ty, dom := dom, card := spaceCard sk, blanket := bk2 }
                             op
                             (.varExpr var rhs
-                              (holdPathChild (holdPathChild (holdPathChild ("dyn:" ++ d.name ++ "#" ++ toString di) "s0") "s0") "rhs")) := by
+                              (lay.holdChild (lay.holdChild (lay.holdChild ("dyn:" ++ d.name ++ "#" ++ toString di) "s0") "s0") "rhs")) := by
                         unfold lowerDynBodyToParStmt; simp [hmatch, hcond, hsk, hcb]
                       rw [hbd]
                       have hbody := (matchSimpleDynBody_spec d.body).2.1 _ _ _ _ _ _ _ _ _ _ _ _ _ _ hmatch
@@ -949,7 +949,7 @@ private theorem lowerDynBody_sound (p : TypedDeclProg) (lay : SoaLayout)
                       .parEdgeFlux topo
                         { colPrefix := "field." ++ fld, ty := fty, dom := baseDom, card := spaceCard topo.space, blanket := bk2 }
                         (.edgeExpr u v amt
-                          (holdPathChild (holdPathChild (holdPathChild ("dyn:" ++ d.name ++ "#" ++ toString di) "s0") "s0") "rhs")) := by
+                          (lay.holdChild (lay.holdChild (lay.holdChild ("dyn:" ++ d.name ++ "#" ++ toString di) "s0") "s0") "rhs")) := by
                     unfold lowerDynBodyToParStmt; simp [hmatch, hcond, htopo]
                   rw [hbd]
                   have hbody := (matchSimpleDynBody_spec d.body).2.2 _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ hmatch

@@ -1,0 +1,17 @@
+// The sensor replaces a sample and the agent forwards it in the same tick.
+// An additive mailbox would leak the preceding command on the second tick.
+world Packet {
+  index Agent = fin(2);
+  clock fast = @1x;
+  field signal[Agent] : i32 = 3 @sensorium;
+  field command[Agent] : i32 = 0 @actuator;
+
+  dynamics sample @fast (locality: 0, rewind: none) {
+    for a: Agent { store signal[a] = 7 - signal[a]; }
+  }
+  dynamics forward @fast blanket(a) (locality: 0, rewind: none) {
+    for a: Agent { store command[a] = signal[a]; }
+  }
+  law bounded { reduce(+, 0, for a: Agent => command[a]) <= 10; }
+  probe sent { reduce(+, 0, for a: Agent => command[a]); }
+}

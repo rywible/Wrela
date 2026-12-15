@@ -120,6 +120,7 @@ def elemLaneMult : DeclTy → Nat
   | .hv4k => 128
   | .fiber8 _ => 8
   | .leech24 => 24
+  | .htable8 => HTable8.width
   | _ => 1
 
 /-- Extract all contiguous unit-stride vectorizable loops directly from a `ParProg`:

@@ -69,5 +69,5 @@ if __name__ == "__main__":
         if check.returncode or not reject.returncode or "E9114" not in reject.stderr:
             raise RuntimeError("failed to reject a noninvertible shear")
         score, gain = reference(1000)
-        verify(ROOT / "cartridges/bench_v2/rev_ad_fit.Wrela", 1000, 16, score,
+        verify(ROOT / "cartridges/bench_v2/controls/rev_ad_fit.Wrela", 1000, 16, score,
                {"field.gain": gain}, tmp)

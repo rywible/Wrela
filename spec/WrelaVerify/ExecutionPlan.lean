@@ -1,184 +1,9 @@
-import WrelaVerify.EndToEndV2
-import WrelaBackends.WordRegion
-import WrelaBackends.WasmRegs
-import WrelaIR.WordEval
+import WrelaVerify.PlanLowering
 
 namespace WrelaVerify
 open WrelaLang WrelaCore WrelaIR WrelaBackends
 
-/-- A complete direct build. Only the original constant fragment has the
-    universal Wasm proof. Ordered column loops are checked by execution. -/
-inductive PlanRoute where
-  | constantShears
-  | orderedColumns
-  | wordRegions
-  deriving BEq
-
-structure ExecutionPlan where
-  route : PlanRoute
-  program : ParProg
-  wasm : WasmModV2
-  shader : WgslModule
-  groups : List Nat
-  beforeFusion : Nat
-  regions : List WordRegion := []
-
 namespace ExecutionPlan
-
-def executable? (plan : ExecutionPlan) : Option ScheduledPar :=
-  match plan.route, plan.regions with
-  | .wordRegions, first :: rest => some (.words first rest)
-  | .wordRegions, [] => none
-  | _, [] =>
-    if h : plan.program.stmts.flatMap (referenceKernels 8) = [] then
-      some (.gates plan.program h)
-    else none
-  | _, _ => none
-
-private def blocked {α} (span : Span) (message : String) : CheckM α :=
-  CheckM.fail "E9100" span message
-
-private def wordColumn (p : ParProg) (span : Span) (name dom : String) (ty : DeclTy)
-    (card : Nat) : CheckM SoaColumn := do
-  let some field := p.prog.env.findField name | blocked span s!"Unknown field {name}"
-  let some col := p.layout.findCol ("field." ++ name) | blocked span s!"Missing column {name}"
-  unless (ty == .i32 || ty == .u32) && field.dom == dom && field.ty == ty &&
-      col.seg == .state && col.card == card && col.elemTy == ty && col.elemBytes == 4 &&
-      col.off % 4 == 0 && col.off >= 4 && col.off + card * 4 ≤ p.layout.memLayout.stateBytes do
-    blocked span s!"{name} needs an aligned i32/u32 column on {dom}"
-  return col
-
-/-- A loop may be split into ordered dispatches only when all reads and
-    writes are at the current index. Re-snapshot before each operation so
-    column reads see earlier writes. Explicit prev/hold are excluded. -/
-private def lowerLoop (p : ParProg) (d : TypedDynamicsDecl) : CheckM (List ParStmt) := do
-  unless p.prog.env.findClock d.clk == some .rate1x do
-    blocked d.span s!"{d.name} requires a conditional clock"
-  let [.forEach sp _ _ v dom body] := d.body |
-    blocked d.span s!"{d.name} needs a single dense loop for direct execution"
-  let some space := spaceKindOfDom p.prog.env dom | blocked sp s!"Unsupported domain {dom}"
-  let card := spaceCard space
-  unless (p.prog.env.findPool dom).isNone && card > 0 && card ≤ 4096 && !body.isEmpty do
-    blocked sp s!"{dom} requires 1–4096 unmasked elements and a nonempty body"
-  body.mapM fun st => do
-    let .shear span _ scope (.fieldT name idx) ty op expr := st |
-      blocked sp s!"{d.name} contains a statement other than a field shear"
-    unless idx == v do blocked span "Cross-lane write"
-    let dst ← wordColumn p span name dom ty card
-    let target : ColRef := ⟨dst.colName, ty, dom, card, scope⟩
-    let rhs ← match expr with
-      | .indexGet s srcTy _ _ src srcDom (.var _ _ _ _ var) => do
-        unless srcDom == dom && var == v && srcTy == ty do blocked s "Cross-lane or mixed-type read"
-        let col ← wordColumn p s src dom ty card
-        unless col.toByteSpan.disjoint dst.toByteSpan do blocked s "Overlapping shear operands"
-        pure (match op with
-          | .addEq => PureKernel.addCol col.colName ty
-          | .xorEq => PureKernel.xorCol col.colName ty)
-      | _ => do
-        let some n := constRhsKernel? (.varExpr v expr) |
-          blocked expr.span "Expected a literal or a same-index field read"
-        pure (match op with
-          | .addEq => PureKernel.addConst n ty
-          | .xorEq => PureKernel.xorConst n ty)
-    return .clockGate .always [.snapshot [] [], .parShear space none target op rhs]
-
-private def columnLoop (dst src card : Nat) (op : ShearOp) : List WasmInstrV2 :=
-  let stop := card / 4 * 16
-  let vectors : List WasmInstrV2 :=
-    if stop == 0 then [] else
-    [.loop [.localGet 1, .localGet 1, .v128Load 2 dst, .localGet 1, .v128Load 2 src,
-      wasmShearSimdOp op, .v128Store 2 dst,
-      .localGet 1, .i32Const 16, .i32Add, .localTee 1, .i32Const stop, .i32LtU, .brIf 0]]
-  let tail : List WasmInstrV2 :=
-    if stop == card * 4 then [] else
-    [.loop [.localGet 1, .localGet 1, .i32Load 2 dst, .localGet 1, .i32Load 2 src,
-      wasmShearScalOp op, .i32Store 2 dst,
-      .localGet 1, .i32Const 4, .i32Add, .localTee 1, .i32Const (card * 4), .i32LtU, .brIf 0]]
-  [.i32Const 0, .localSet 1] ++ vectors ++ tail
-
-private def loopCode (base : Nat) (lp : ParSimdLoop) : CheckM (List WasmInstrV2) :=
-  let dst := base + lp.dstOff
-  match lp.op with
-  | .wrapAddConst n => .ok (emitWasmShearI32SimdAndTail dst lp.card .addEq n)
-  | .xorConst n => .ok (emitWasmShearI32SimdAndTail dst lp.card .xorEq n)
-  | .wrapAddSrc => .ok (columnLoop dst (base + lp.srcOff) lp.card .addEq)
-  | .xorSrc => .ok (columnLoop dst (base + lp.srcOff) lp.card .xorEq)
-  | .copySrc => blocked Span.empty "Unexpected copy in shear plan"
-
-/-- A resource check on its own cannot authorize the general-purpose
-    WGSL printer. Admit only complete, unmasked same-index operations. -/
-private def dispatchable (st : ParStmt) : Bool :=
-  match st with
-  | .clockGate .always body =>
-    body.any (fun | .parShear .. => true | _ => false) && body.all (fun
-      | .snapshot [] [] => true
-      | .parShear dom none _ _ k =>
-          0 < spaceCard dom && match k with
-          | .addCol .. | .xorCol .. => true
-          | _ => (constRhsKernel? k).isSome
-      | _ => false)
-  | _ => false
-
-private def direct (route : PlanRoute) (program : ParProg) (wasm : WasmModV2)
-    (gpu : ParWgslModule) (before : Nat) : CheckM ExecutionPlan := do
-  let shader := parWgslModuleToWgslIR gpu
-  unless !program.stmts.isEmpty && program.stmts.all dispatchable &&
-      gpu.passes.length == program.stmts.length && wellFormedWgsl shader do
-    CheckM.fail "E9112" program.prog.span "Unsupported or empty direct WGSL body"
-  return ⟨route,program,wasm,shader,gpu.passes.map (·.numWorkgroups),before,[]⟩
-
-private def ordered (raw : ParProg) : CheckM ExecutionPlan := do
-  let tp := raw.prog
-  let lay := raw.layout
-  let regions ← tp.dynamics.mapM (lowerLoop raw)
-  let stmts := regions.flatten
-  let planned := if (compileTuneConfig raw).fusePasses then
-      (applyTuneSchedule { raw with stmts } []).1
-    else
-      let scheduled := List.zipWith (fun d body =>
-        if requestsFusion tp d.name then fuseDispatches body else body) tp.dynamics regions
-      { raw with stmts := scheduled.flatten }
-  let loops := extractParSimdLoops planned
-  unless !stmts.isEmpty && loops.length == stmts.length do
-    blocked tp.span "Missing direct loop coverage"
-  let code ← loops.mapM (loopCode (segBaseOf lay.memLayout .state))
-  let wasm := { lowerParToWasmV2 { raw with stmts := [] } with
-    body := code.flatten ++ emitWasmAdvanceTick ++ [.i32Const 0] }
-  unless wfWasmV2 wasm do blocked tp.span "Invalid direct Wasm module"
-  let some gpu := lowerParToWgslChecked planned | blocked tp.span "Invalid dispatch resources"
-  direct .orderedColumns planned wasm gpu stmts.length
-
-private def selectPlan (tp : TypedDeclProg) (lay : SoaLayout) : CheckM ExecutionPlan := do
-  let c : CompiledCartridge := ⟨tp, lay, []⟩
-  if c.supported && lay.holdSlots.isEmpty then return ← direct .constantShears c.parProg c.wasm c.gpu tp.dynamics.length
-  let raw := lowerToParIR tp lay
-  if lay.memLayout.stateBytes >= 2 ^ 30 then blocked tp.span "State exceeds direct address range"
-  unless raw.refreshHolds do
-    if let .ok result := ordered raw then return result
-  let regions ← WordRegion.lowerProgram raw
-  let wasm ← WordCode.wasm raw regions
-  let shader ← WordCode.wgsl raw regions
-  return ⟨.wordRegions, raw, wasm, shader, regions.map (fun r => if r.effect.serial then 1 else wgCount256 (if r.effect.pairs then (r.card+1)/2 else r.card)), regions.length, regions⟩
-
-/-- Check the two concrete artifacts after all schedule decisions. -/
-def build (tp : TypedDeclProg) (lay : SoaLayout) : CheckM ExecutionPlan :=
-  match selectPlan tp lay with
-  | .error d => .error d
-  | .ok plan =>
-    if wfWasmV2 plan.wasm && wellFormedWgsl plan.shader && plan.executable?.isSome then .ok plan
-    else blocked tp.span "Artifact failed final structural audit"
-
-def checkSource (src : ByteArray) : CheckM TypedDeclProg := do
-  let (prog, _) ← declSpanParse src
-  elabDeclProg prog
-
-def compileSource (src : ByteArray) : CheckM ExecutionPlan :=
-  match checkSource src with
-  | .error d => .error d
-  | .ok tp =>
-    match buildSoaLayout tp with
-    | none => blocked tp.span "Missing layout"
-    | some lay => build tp lay
 
 /-- Exact nesting cost of the emitted structured control, including the
     outer sequence. The old four-level interpreter silently skipped the
@@ -222,7 +47,7 @@ theorem emitted_artifacts (src : ByteArray) (plan : ExecutionPlan)
     injection accepted with heq
     subst plan
     simp only [Bool.and_eq_true] at wf
-    obtain ⟨⟨hw,hg⟩,_⟩ := wf
+    obtain ⟨⟨⟨hw,hg⟩,_⟩,_⟩ := wf
     obtain ⟨hd,ha⟩ := decode_encode_wasmV2 _ hw
     exact ⟨decode_emit_wgsl _ hg,ha,hd,fun _ _ _ _ => by rw [hd]; rfl⟩
   · contradiction
@@ -240,9 +65,37 @@ theorem emitted_schedule (src : ByteArray) (plan : ExecutionPlan)
     injection accepted with heq
     subst plan
     simp only [Bool.and_eq_true] at wf
-    obtain ⟨s, hs⟩ := Option.isSome_iff_exists.mp wf.2
+    obtain ⟨s, hs⟩ := Option.isSome_iff_exists.mp wf.1.2
     exact ⟨s,hs,s.no_shared_kernel⟩
   · contradiction
+
+theorem lane_checked {tp : TypedDeclProg} {lay : SoaLayout} {plan : ExecutionPlan}
+    (accepted : build tp lay = .ok plan) {r : WordRegion} (region : r ∈ plan.regions)
+    {b : LaneBlock} (block : b ∈ r.blocks) :
+    LaneCheck.check r.ops.toArray b = true := by
+  unfold build at accepted
+  split at accepted <;> try contradiction
+  split at accepted <;> try contradiction
+  rename_i ok
+  cases accepted
+  have valid := (Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp ok).2).1
+  have certified := List.all_eq_true.mp valid r region
+  unfold LaneCheck.region at certified
+  split at certified
+  · rename_i empty
+    rw [List.isEmpty_iff.mp empty] at block
+    cases block
+  · exact List.all_eq_true.mp certified _ block
+
+theorem rank_intervals {tp : TypedDeclProg} {lay : SoaLayout} {plan : ExecutionPlan}
+    (accepted : build tp lay = .ok plan) :
+    WordCode.Interval.verified plan.wasm plan.shader plan.regions = true := by
+  unfold build at accepted
+  split at accepted <;> try contradiction
+  split at accepted <;> try contradiction
+  rename_i ok
+  cases accepted
+  exact (Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp ok).2).2
 
 def loopBudget (plan : ExecutionPlan) : Nat :=
   plan.regions.foldl (fun n r => max n r.card) wasmV2DefaultBudget
@@ -365,6 +218,77 @@ def checkCommit (tp : TypedDeclProg) (lay : SoaLayout) (s : ScheduledPar)
       if sameFrame wasm expected then .ok expected
       else .error (.divergence "AuditWasm" wasm expected)
     else .error (.divergence "Scheduled ParIR" next expected)
+
+/-- Only the entering frame is shared. For a large layout, issue the
+    independent model evaluations before waiting for either result. No
+    evaluation starts from another model's proposed successor. -/
+def independent {α : Type} (lay : SoaLayout) (compute : Unit → α) : Task α :=
+  if lay.memLayout.stateBytes ≥ 65536 then Task.spawn compute else Task.pure (compute ())
+
+theorem independent_get {α : Type} (lay : SoaLayout) (compute : Unit → α) :
+    (independent lay compute).get = compute () := by
+  unfold independent
+  split <;> rfl
+
+/-- Re-elaborate the immutable source in the child task for large raw
+    comparisons. Otherwise the two interpreters contend on the atomic
+    reference counts of the same expression nodes at every edge. -/
+def replayTyped (src : ByteArray) (before : Mem) : Option Mem := do
+  let tp ← (checkSource src).toOption
+  let lay ← buildSoaLayout tp
+  return (evalDeclStep tp lay before).1
+
+/-- The large-world raw comparison uses an independently elaborated
+    program tree. Keep this immutable input once per worker source, so
+    each interpreter has its own nodes and no proposed memory is shared. -/
+def rawProgram (src : ByteArray) : Option (TypedDeclProg × SoaLayout) := do
+  let tp ← (checkSource src).toOption
+  let lay ← buildSoaLayout tp
+  return (tp,lay)
+
+def replayPrepared (checked : Option (TypedDeclProg × SoaLayout)) (before : Mem) : Option Mem :=
+  checked.map fun (tp,lay) => (evalDeclStep tp lay before).1
+
+theorem replayPrepared_eq (src : ByteArray) (before : Mem) :
+    replayPrepared (rawProgram src) before = replayTyped src before := by
+  simp only [rawProgram, replayPrepared, replayTyped]
+  cases (checkSource src).toOption with
+  | none => rfl
+  | some tp =>
+    dsimp only [Bind.bind, Option.bind]
+    cases buildSoaLayout tp <;> rfl
+
+theorem replayTyped_eq (src : ByteArray) (tp : TypedDeclProg) (lay : SoaLayout)
+    (before : Mem) (checked : checkSource src = .ok tp) (built : buildSoaLayout tp = some lay) :
+    replayTyped src before = some (evalDeclStep tp lay before).1 := by
+  simp [replayTyped, checked, built]
+
+-- The compiler otherwise sinks the Wasm task into the success arm of
+-- the schedule match. Make both tasks arguments of the join boundary.
+@[noinline] private def joinChecks (par : Task (Except String Mem)) (audit : Task Mem)
+    (expected : Mem) : Except Failure Mem :=
+  match par.get with
+  | .error reason => .error (.schedule reason)
+  | .ok next =>
+    if sameFrame next expected then
+      let wasm := audit.get
+      if sameFrame wasm expected then .ok expected
+      else .error (.divergence "AuditWasm" wasm expected)
+    else .error (.divergence "Scheduled ParIR" next expected)
+
+def parallelCheck (tp : TypedDeclProg) (lay : SoaLayout) (s : ScheduledPar)
+    (code : WasmModV2) (budget : Nat) (before : Mem) : Except Failure Mem :=
+  let l := lay.memLayout
+  let tick := (tickLens.read before).map BitVec.toNat |>.getD 0
+  joinChecks (independent lay fun _ => s.step before)
+    (independent lay fun _ => evalDecoded code l before tick budget)
+    (evalDeclStep tp lay before).1
+
+/-- Preserve the exact failure stage, diagnostic data and every byte
+    of the committed successor, including on a divergent execution. -/
+@[csimp] theorem parallelCheck_eq : checkCommit = parallelCheck := by
+  funext tp lay s code budget before
+  simp only [parallelCheck, joinChecks, independent_get, checkCommit]
 
 def observation (m : Mem) := (m.state,m.input,m.output)
 

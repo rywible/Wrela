@@ -1,0 +1,45 @@
+// Full signed and unsigned edge grids. Each operand appears on both sides.
+world DenseTransfer {
+  index Cell = fin(64);
+  clock fast = @1x;
+  field value[Cell] : i32 = 0;
+  field q[Cell] : i32 = 0;
+  field r[Cell] : i32 = 0;
+  field uq[Cell] : u32 = 0;
+  field ur[Cell] : u32 = 0;
+  field absolute[Cell] : i32 = 0;
+  field prior[Cell] : i32 = 0;
+  field after[Cell] : i32 = 0;
+
+  step sample(i: i32) -> i32 {
+    if i == 0 { 0 - 2147483647 - 1 } else {
+      if i == 1 { 2147483647 } else {
+        if i == 2 { 0 - 19 } else {
+          if i == 3 { 19 } else { i - 6 }
+        }
+      }
+    }
+  }
+
+  dynamics fill @fast (locality: 0, rewind: none) {
+    for c: Cell {
+      let i = to_i32(c);
+      let a = sample(i & 7);
+      let b = sample(i >> 3);
+      store value[c] = i * 2 + 1;
+      store q[c] = a / b;
+      store r[c] = a % b;
+      store uq[c] = to_u32(a) / to_u32(b);
+      store ur[c] = to_u32(a) % to_u32(b);
+      store absolute[c] = abs(a);
+    }
+  }
+  dynamics gather @fast (locality: 1, rewind: none) {
+    for c: Cell {
+      let i = to_i32(c);
+      let neighbor = index_at(c,i-1);
+      store prior[c] = value[neighbor];
+      store after[c] = value[index_at(c,i+1)];
+    }
+  }
+}

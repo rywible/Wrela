@@ -1,0 +1,56 @@
+// Six-face diffuse transport on a 4x4x4 Morton chart. Each outward
+// coefficient travels one cell on activation. A missing face is open.
+// These are quantized radiance coefficients, never an energy credit.
+module DeltaFlux {
+  step axis(i:i32)->i32 { (i&1)|((i>>2)&2) }
+  step spread(i:i32)->i32 { (i&1)|((i&2)<<2) }
+  step morton(x:i32,y:i32,z:i32)->i32 { spread(x)|(spread(y)<<1)|(spread(z)<<2) }
+  // An adjacent 0<->1 or 2<->3 toggles bit 0. A 1<->2 toggles both bits.
+  // Select zero outside the block before consuming a neighboring value.
+  step adjacent(i:i32,axis_mask:i32,positive:bool)->i32 {
+    let lo=i&axis_mask;
+    let flip=if (lo!=0)==positive { 9 } else { 1 };
+    i^(axis_mask*flip)
+  }
+
+  // Ten-bit lanes. At most six incoming links contribute 159 per band.
+  // Store the *whole* signed packet difference. No masking, rounding or
+  // clipping is allowed between differencing and accumulation. The new
+  // neighbor sum is at most 954 in each lane, even at a saturated patch.
+  step bands(r:i32,g:i32,b:i32)->i32 {
+    clamp(r,0,1023)|(clamp(g,0,1023)<<10)|(clamp(b,0,1023)<<20)
+  }
+  step red(v:i32)->i32 { v&1023 }
+  step green(v:i32)->i32 { (v>>10)&1023 }
+  step blue(v:i32)->i32 { (v>>20)&1023 }
+  step face(light:i32,material:i32)->i32 {
+    min(159,(light*material+1024)>>11)
+  }
+  step outgoing(source:i32,incoming:i32,material:i32)->i32 {
+    let r=face(red(source)+red(incoming),red(material));
+    let g=face(green(source)+green(incoming),green(material));
+    let b=face(blue(source)+blue(incoming),blue(material));
+    r|(g<<10)|(b<<20)
+  }
+  step color(v:i32,r:i32,g:i32,b:i32)->i32 {
+    bands((red(v)*r)>>8,(green(v)*g)>>8,(blue(v)*b)>>8)
+  }
+  step combine(a:i32,b:i32)->i32 {
+    bands(red(a)+red(b),green(a)+green(b),blue(a)+blue(b))
+  }
+  step lerp(a:i32,b:i32,t:i32)->i32 {
+    let u=256-t;
+    let r=(red(a)*u+red(b)*t+128)>>8;
+    let g=(green(a)*u+green(b)*t+128)>>8;
+    let c=(blue(a)*u+blue(b)*t+128)>>8;
+    r|(g<<10)|(c<<20)
+  }
+  step at_face(i:i32,mask:i32,positive:bool,packet:i32)->i32 {
+    let limit=if positive { 9*mask } else { 0 };
+    if (i&(9*mask))==limit { 0 } else { packet }
+  }
+  step incoming(i:i32,x0:i32,x1:i32,y0:i32,y1:i32,z0:i32,z1:i32)->i32 {
+    at_face(i,1,false,x0)+at_face(i,1,true,x1)+at_face(i,2,false,y0)+
+    at_face(i,2,true,y1)+at_face(i,4,false,z0)+at_face(i,4,true,z1)
+  }
+}

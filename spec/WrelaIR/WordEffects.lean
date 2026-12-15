@@ -1,5 +1,5 @@
 /- Word streams, ordered table commits and loop-body lowering. -/
-import WrelaIR.WordScalar
+import WrelaIR.WordOptics
 
 namespace WrelaIR
 open WrelaLang WrelaCore
@@ -12,7 +12,7 @@ private def hyperIndex (wordIdx : Nat) : Build Nat := do
 
 /-- Project a pure hypervector expression at a requested word. Scalar
     parameters are captured at the binding, before intervening shears. -/
-private def hyper (env : Env) (scalar : TypedExpr → Build Nat)
+private def hyper (env : Env) (scalar : Env → TypedExpr → Build Nat)
     (vars : List (String × Hyper)) : Nat → TypedExpr → Build Hyper
   | 0,e => unsupported e.span "Hypervector expression exceeds depth budget"
   | fuel+1,e => do
@@ -36,9 +36,16 @@ private def hyper (env : Env) (scalar : TypedExpr → Build Nat)
         if let some (_,dst,_,_) := (← get).effect.stream then
           if !version && off == dst then unsupported sp "Captured vector crosses a write"
         emit (.gather off (← hyperIndex i))
+    | .ifE _ .hv4k _ _ cond yes no =>
+      -- Capture once when the vector is bound. Only pure, total branches
+      -- can be projected. Both remain subject to stream-alias checks.
+      let flag ← scalar (env.child "c") cond
+      let t ← hyper (env.child "t") scalar vars fuel yes
+      let f ← hyper (env.child "e") scalar vars fuel no
+      return fun i => do emit (.choose flag (← t i) (← f i))
     | .call _ _ _ _ "permute" [a,k] =>
-      let arg ← hyper env scalar vars fuel a
-      let n ← scalar k
+      let arg ← hyper (env.child "arg0") scalar vars fuel a
+      let n ← scalar (env.child "arg1") k
       let shift ← binary .band n (← literal 31)
       let offset ← binary .shr n (← literal 5)
       return fun i => do
@@ -50,13 +57,13 @@ private def hyper (env : Env) (scalar : TypedExpr → Build Nat)
         let high ← binary .shr (← arg prev) amount
         emit (.choose shift (← binary .bor low high) low)
     | .call _ _ _ _ "xor_bind" [a,b] =>
-      let x ← hyper env scalar vars fuel a
-      let y ← hyper env scalar vars fuel b
+      let x ← hyper (env.child "arg0") scalar vars fuel a
+      let y ← hyper (env.child "arg1") scalar vars fuel b
       return fun i => do binary .bxor (← x i) (← y i)
     | .call _ _ _ _ "bundle_maj" [a,b,c] =>
-      let x ← hyper env scalar vars fuel a
-      let y ← hyper env scalar vars fuel b
-      let z ← hyper env scalar vars fuel c
+      let x ← hyper (env.child "arg0") scalar vars fuel a
+      let y ← hyper (env.child "arg1") scalar vars fuel b
+      let z ← hyper (env.child "arg2") scalar vars fuel c
       return fun i => do
         let l ← x i
         let m ← y i
@@ -67,10 +74,10 @@ private def hyper (env : Env) (scalar : TypedExpr → Build Nat)
       unless f.params.length == args.length && f.params.all (·.2 == .hv4k) do
         unsupported sp "Expected hypervector arguments"
       let mut params := []
-      for ((param,_),arg) in f.params.zip args do
-        let value ← hyper env scalar vars fuel arg
+      for (((param,_),arg),ix) in (f.params.zip args).zipIdx do
+        let value ← hyper (env.child s!"arg{ix}") scalar vars fuel arg
         params := (param,value) :: params
-      hyper env (fun expr => unsupported expr.span "Unbound scalar inside vector step") params fuel f.body
+      hyper env (fun _ expr => unsupported expr.span "Unbound scalar inside vector step") params fuel f.body
     | _ => unsupported e.span "Unsupported hypervector expression"
 
 def popCount (v : Nat) : Build Nat := do
@@ -86,7 +93,7 @@ private def hamming (x y : Hyper) : Build Nat := do
 
 /-- A serial owner probes the table in source order. Power-of-two
     capacities depend only on the low word of the 64-bit FNV recurrence. -/
-private def put (p : ParProg) (sp : Span) (name : String) (key value : Nat) : Build Nat := do
+private def put (p : ParProg) (sp : Span) (name : String) (card key value : Nat) : Build Nat := do
   let some hd := p.layout.htables.find? (·.tableName == name) | unsupported sp "Missing table"
   unless isPow2 hd.cap && hd.cap ≤ 2147483648 && hd.keyTy == .u32 && hd.valTy == .u32 &&
       hd.probeBound > 0 && hd.probeBound ≤ 4096 && (← get).effect.guardReg.isNone do
@@ -94,10 +101,16 @@ private def put (p : ParProg) (sp : Span) (name : String) (key value : Nat) : Bu
   let okOff ← storage p sp hd.occupiedCol 4 ((hd.cap+31)/32)
   let keyOff ← storage p sp hd.keyPrefix 4 hd.cap
   let valOff ← storage p sp hd.valPrefix 4 hd.cap
-  let mut hash ← literal ((fnv1a64 []).toNat % 4294967296)
-  for shift in [0,8,16,24] do
-    let b ← binary .band (← binary .shr key (← literal shift)) (← literal 255)
-    hash ← binary .mul (← binary .bxor hash b) (← literal 435)
+  -- An earlier 128-word XOR stream commits at each loop iteration.
+  -- The insertion guard owns only the three deferred table stores. Check
+  -- the physical extents before allowing the two effects to share a lane.
+  if let some (_,dst,_,_) := (← get).effect.stream then
+    let disjoint := fun (off words : Nat) => decide
+      (dst + 512*card ≤ off ∨ off + 4*words ≤ dst)
+    unless disjoint okOff ((hd.cap+31)/32) && disjoint keyOff hd.cap &&
+        disjoint valOff hd.cap do
+      unsupported sp "Table storage overlaps the vector stream"
+  let hash ← hashWord key
   let empty ← literal hd.cap
   let picked ← repeatWord empty hd.probeBound false fun acc step => do
     let idx ← binary .band (← binary .add hash step) (← literal (hd.cap-1))
@@ -121,29 +134,74 @@ def lowerBody (env : Env) (body : List TypedDynStmt) : Build Unit := do
   let scalar := fun (ctx : Env) (vars : List (String × Hyper)) (expr : TypedExpr) => do
     match expr with
     | .call _ _ _ _ "hamming" [a,b] =>
-      let x ← hyper ctx (lowerExpr ctx 64) vars 64 a
-      let y ← hyper ctx (lowerExpr ctx 64) vars 64 b
+      let x ← hyper (ctx.child "arg0") (fun c => lowerExpr c 64) vars 64 a
+      let y ← hyper (ctx.child "arg1") (fun c => lowerExpr c 64) vars 64 b
       hamming x y
     | _ => lowerExpr ctx 64 expr
   let mut tableDone := false
   for (st,i) in body.zipIdx do
-    if tableDone then unsupported env.p.prog.span "Table update needs a final commit boundary"
+    if tableDone then unsupported (Site.statement st).1 "Table update needs a final commit boundary"
     ctx := {ctx with path := (env.child s!"s{i}").child "rhs" |>.path}
     match st with
     | .letS _ _ _ name (.call sp _ _ _ "ht_put" [.var _ _ _ _ table,key,value]) =>
-      unless (← get).writes.isEmpty do unsupported sp "Separate table and field stores"
+      let g ← get
+      unless g.writes.isEmpty && g.effect.stores.isEmpty && g.effect.ports.isEmpty do
+        unsupported sp "Separate table and field stores"
       let k ← lowerExpr ctx 64 key
       let v ← scalar ctx vectors value
-      let success ← put ctx.p sp table k v
+      let success ← put ctx.p sp table ctx.card k v
       ctx := {ctx with locals := (name,success) :: ctx.locals}
       tableDone := true
     | .letS _ _ _ name val =>
+      if packedWords val.ty > 0 then
+        let packet ← lowerPacket ctx (fun c => lowerExpr c 64) val
+        ctx := {ctx with packetVars := (name,packet) :: ctx.packetVars}
+        continue
       if val.ty == .hv4k then
-        let v ← hyper ctx (lowerExpr ctx 64) vectors 64 val
+        let v ← hyper ctx (fun c => lowerExpr c 64) vectors 64 val
         vectors := (name,v) :: vectors
         continue
       let slot ← scalar ctx vectors val
       ctx := { ctx with locals := (name,slot) :: ctx.locals }
+    | .store sp _ _ name idx ty rhs =>
+      unless idx == ctx.lane && (ctx.locals.lookup idx).isNone do
+        unsupported sp "Cross-lane store"
+      if packedWords ty > 0 then
+        let off ← packetBase ctx sp name ctx.dom idx ty
+        if let .call _ (.fiber8 .i16) _ _ "sdf_luma8" args := rhs then
+          let g ← get
+          unless i + 1 == body.length && g.effect.stream.isNone && g.effect.guardReg.isNone &&
+              g.writes.isEmpty && g.effect.stores.isEmpty do
+            unsupported sp "Optical blocks require a final dense store in their own pass"
+          lowerOpticalBlock ctx sp off args
+          continue
+        let words ← lowerPacket ctx (fun c => lowerExpr c 64) rhs
+        let mut pending := []
+        for (v,j) in words.toList.zipIdx do
+          pending := (off,← pairIndex j (packedWords ty),v) :: pending
+        modify fun g => {g with
+          packets := (off,words) :: g.packets.filter (·.1 != off)
+          effect := {g.effect with stores := pending ++ g.effect.stores.filter (·.1 != off)}}
+        continue
+      if halfField ty then
+        -- The RHS may read any component of the old vector. Compute all
+        -- components before making even the first one visible.
+        let mut pending := []
+        for component in (if halfScalar ty then [""] else ["x","y","z"]) do
+          let c := {ctx with component}
+          let off ← packedAddress c sp ("field." ++ name) idx ty
+          let value ← lowerExpr c 64 rhs
+          pending := (off,value) :: pending
+        for (off,value) in pending do
+          modify fun g => {g with
+            halves := off :: g.halves
+            writes := (off,value) :: g.writes.filter (·.1 != off)}
+        continue
+      let off ← match ty with
+        | .idx dest => indexStorage ctx sp name dest
+        | _ => address ctx sp name ty
+      let value ← scalar ctx vectors rhs
+      modify fun g => {g with writes := (off,value) :: g.writes.filter (·.1 != off)}
     | .shear sp _ _ target ty op rhs =>
       if ty == .hv4k then
         let (name,lane) ← match target with
@@ -153,7 +211,7 @@ def lowerBody (env : Env) (body : List TypedDynStmt) : Build Unit := do
         unless lane == ctx.lane && op == .xorEq && (← get).effect.stream.isNone do
           unsupported sp "Expected a single same-lane vector XOR"
         let off ← storage ctx.p sp name 512 ctx.card
-        let project ← hyper ctx (lowerExpr ctx 64) vectors 64 rhs
+        let project ← hyper ctx (fun c => lowerExpr c 64) vectors 64 rhs
         let _ ← repeatWord (← literal 0) 128 false fun acc j => do
           let index ← hyperIndex j
           let old ← emit (.gather off index)
@@ -167,12 +225,12 @@ def lowerBody (env : Env) (body : List TypedDynStmt) : Build Unit := do
           modify fun g => {g with effect := {g.effect with stream := some (acc,off,index,new)}}
           return new
         continue
-      if ty == .fix16 || ty == .vec3 .fix16 then
+      if halfField ty then
         let (name,idx) ← match target with
           | .fieldT name idx => pure ("field." ++ name,idx)
           | .entityT name idx fld => pure ("entity." ++ name ++ "." ++ fld,idx)
           | _ => unsupported sp "Unsupported fixed-point target"
-        for component in (if ty == .fix16 then [""] else ["x","y","z"]) do
+        for component in (if halfScalar ty then [""] else ["x","y","z"]) do
           let c := {ctx with component}
           let off ← packedAddress c sp name idx ty
           let a ← readHalf off false

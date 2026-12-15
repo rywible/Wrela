@@ -1,0 +1,24 @@
+import "std/body_21.Wrela" as Body<Agent>;
+
+world Thrust {
+  index Agent = fin(2);
+  clock fast = @1x;
+  field position[Agent] : vec3<fix16> = 0 @world;
+  field intention[Agent] : i32 = 2 @actuator;
+  dynamics move_body @fast (locality: 0, rewind: none) {
+    for a: Agent {
+      let cmd = Body__floor_guard(intention[a], 1, Body__charge[a]);
+      let cost = Body__tariff(cmd, 1);
+      let paid = clamp(cost, 0, Body__charge[a]);
+      store Body__charge[a] = Body__charge[a] - paid;
+      shear Body__heat[a] += paid;
+      let u = Body__thrust_u(cmd);
+      let v = Body__thrust_v(cmd);
+      let flipped = Body__schema[a] == 1;
+      shear position[a] += vec3(to_fix16(if flipped { v } else { u }), 0, to_fix16(if flipped { u } else { v }));
+    }
+  }
+  law paid { reduce(+, 0, for a: Agent => Body__charge[a] + Body__heat[a]) == 96; }
+  law separated { reduce(+, 0, for a: Agent => to_i32((position[a]).x) - to_i32((position[a]).z)) == 0; }
+  probe east { reduce(+, 0, for a: Agent => to_i32((position[a]).x)); }
+}

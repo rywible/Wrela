@@ -1,0 +1,29 @@
+// Keep lower and upper words at both ends of the packet. Every command
+// checks fresh data, including an odd tail on the third lane.
+world SensorPacket {
+  index Agent = fin(3);
+  clock fast = @1x;
+  field stimulus[Agent] : i32 = at(1, 305419896) @world;
+  field sensorium[Agent] : leech24 = 0 @sensorium;
+  field retained[Agent] : leech24 = 0 @mind;
+  field command[Agent] : i32 = 0 @actuator;
+  dynamics sample @fast (locality: 0, rewind: none) {
+    for a: Agent {
+      let x = stimulus[a];
+      store sensorium[a] = pack24(
+        lo16(x), lo16(x >> 16), 2, -3, 4, -5, 6, -7,
+        8, -9, 10, -11, 12, -13, 14, -15,
+        16, -17, 18, -19, 20, -21, -32768, 32767);
+      store stimulus[a] = x ^ 65535;
+    }
+  }
+  dynamics decide @fast blanket(a) (locality: 0, rewind: none) {
+    for a: Agent {
+      store retained[a] = sensorium[a];
+      let bits = (lane24(retained[a], 0) & 65535) | (lane24(retained[a], 1) << 16);
+      store command[a] = if bits == 305419896 || bits == 305441159 { 1 } else { 0 };
+    }
+  }
+  law single { reduce(+, 0, for a: Agent => command[a]) == 1; }
+  probe sent { reduce(+, 0, for a: Agent => command[a]); }
+}

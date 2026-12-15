@@ -150,6 +150,7 @@ fn main() -> Result<()> {
         ("showcase/EmbodiedWorld", 16),
         ("bench_v2/particles_soa", 64),
         ("bench_v2/hv4k_bundle", 16),
+        ("bench_v2/controls/rev_ad_fit", 128),
         ("bench_v2/rev_ad_fit", 128),
         ("bench_v2/sdf_raymarch3d", 8),
         ("bench_v2/stencil3d_64", 4),

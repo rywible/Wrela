@@ -9,7 +9,7 @@
 //!    - Wasmtime (`wrela-host`, both Dev and Prod-Optimized `AuditWasm`),
 //!    - Real Apple M4 Metal WebGPU (`wrela bench --gpu`: `parity_exact == true`,
 //!      `burst_parity_exact == true`, AND `gpu_speedup_x >= 10.0`!),
-//!    - Real headless Node 25 Deterministic Bootstrap Web Worker (`crates/wrela-web/web/worker.js`)
+//!    - Real headless Node 25 Deterministic Bootstrap Web Worker (`wrela_web::BOOTSTRAP_WORKER_JS`)
 //!      with OPFS persistence, `?seed=<hex16>` regrow, and Pause & Archive restore!
 //! 4. 100,000-seed multi-core DST (`wrela test --seeds 100000 --ticks 2`) with zero failures
 //!    and zero eval state mutations across `law_energy_closed` and `law_colony_truth`, PLUS
@@ -250,7 +250,7 @@ fn phase27_simworld_loc_hygiene_strict_prod_and_four_way_parity() {
         "expected >= 10x Metal WebGPU speedup on SimWorld, got {gpu_speedup:.2}x"
     );
 
-    // 7. Way 4: Real headless Node 25 Deterministic Bootstrap Worker (`crates/wrela-web/web/worker.js`)
+    // 7. Way 4: Real headless Node 25 Deterministic Bootstrap Worker (`wrela_web::BOOTSTRAP_WORKER_JS`)
     //    unpacking SimWorld's < 2 MB gzipped SeedBundle, running 16 ticks, writing OPFS FlashSlab,
     //    reloading via `?seed=<hex16>`, and matching Wasmtime bit-for-bit!
     let (bundle, manifest, size_rep) = build_declarative_seed_bundle(
@@ -287,7 +287,8 @@ fn phase27_simworld_loc_hygiene_strict_prod_and_four_way_parity() {
     }
     let expected_16_hex = format!("{:016x}", inst16.state_hash());
 
-    let worker_path = repo_root().join("crates/wrela-web/web/worker.js");
+    let worker_path = dir.join("bootstrap.mjs");
+    std::fs::write(&worker_path, wrela_web::BOOTSTRAP_WORKER_JS).unwrap();
     let runner_mjs = dir.join("simworld_worker_check.mjs");
     let script = format!(
         r#"

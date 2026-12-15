@@ -19,6 +19,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+#[path = "support/worlds.rs"]
+mod worlds;
+
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -128,20 +131,24 @@ fn phase34_all_v2_cartridges_pass_check_v2() {
         }
     }
     paths.sort();
-    assert!(paths.len() >= 18);
+    assert!(paths.len() >= 19);
     for required in ["hv4k_bundle", "particles_soa", "rev_ad_fit", "sdf_raymarch3d", "stencil3d_64"] {
         assert!(paths.iter().any(|p| p.file_stem().unwrap() == required));
     }
 
+    let dir = tmp_dir("closed");
+    let mut linker = worlds::linker();
     for p in &paths {
-        let (ok, v) = if p.ends_with("SimWorld.Wrela") {
+        let closed = worlds::closed(&mut linker, &dir, p);
+        let (ok, v) = run_check_v2_file(&closed);
+        if closed != *p {
             let out = Command::new(env!("CARGO_BIN_EXE_wrela"))
                 .arg("inspect").arg(p).args(["--stage","elab"]).output().unwrap();
             assert!(out.status.success(), "{}",String::from_utf8_lossy(&out.stderr));
-            (true, serde_json::from_slice(&out.stdout).unwrap())
-        } else {
-            run_check_v2_file(p)
-        };
+            let direct: Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(direct["ok"], Value::Bool(true));
+            assert_eq!(direct["topologies"], v["topologies"]);
+        }
         assert!(
             ok && v["ok"] == Value::Bool(true),
             "cartridge {} failed check-v2: {v}",
@@ -158,6 +165,7 @@ fn phase34_all_v2_cartridges_pass_check_v2() {
             );
         }
     }
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

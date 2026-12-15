@@ -1,0 +1,21 @@
+world Interval {
+  index Cell = fin(257);
+  index E = neighbors(Cell, radius: 2);
+  index Sensor = fin(1);
+  clock c = @1x;
+  field stock[Cell] : i32 = at(254, 1);
+  field target[Sensor] : idx<Cell> = 256;
+  field hits[Sensor] : i32 = 0;
+  dynamics shift @c (locality: 2, rewind: landauer) {
+    for (u,v): E {
+      let a = to_i32(u);
+      let b = to_i32(v);
+      flux stock[u -> v] = if (a == 254 && b == 256) || (a == 256 && b == 254) { prev stock[u] } else { 0 };
+    }
+  }
+  dynamics sample @c (locality: 0, rewind: none) {
+    for i: Sensor { shear hits[i] += stock[target[i]]; }
+  }
+  law closed { reduce(+, 0, for c: Cell => stock[c]) == 1; }
+  probe seen { reduce(+, 0, for i: Sensor => hits[i]); }
+}

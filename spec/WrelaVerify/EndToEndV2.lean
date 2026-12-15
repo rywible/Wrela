@@ -1,5 +1,6 @@
 import WrelaBackends
 import WrelaVerify.ParLawVerify
+import WrelaVerify.DirectSource
 
 namespace WrelaVerify
 open WrelaCore WrelaLang WrelaIR WrelaBackends
@@ -19,13 +20,12 @@ def parProg (c : CompiledCartridge) :=
 def wasm (c : CompiledCartridge) := lowerParToWasmV2 c.parProg
 def wasmBytes (c : CompiledCartridge) := encodeWasmV2 c.wasm
 def gpu (c : CompiledCartridge) := lowerParToWgsl c.parProg
-def shader (c : CompiledCartridge) := parWgslModuleToWgslIR c.gpu
-def wgslText (c : CompiledCartridge) := emitWgslText c.shader
+def direct (c : CompiledCartridge) := Direct.check c.parProg
 
 def supported (c : CompiledCartridge) : Bool :=
   wasmV2ExactFrag c.parProg && wfWasmV2 c.wasm &&
     c.parProg.layout.columns.all (fun col => decide (0 < col.elemBytes)) &&
-    (lowerParToWgslChecked c.parProg).isSome
+    (lowerParToWgslChecked c.parProg).isSome && c.direct.toOption.isSome
 
 theorem step (c : CompiledCartridge) (m : Mem) :
     evalParIR c.parProg m = some (evalDeclStep c.typedProg c.layout m) :=
@@ -75,12 +75,17 @@ private theorem tickParity (c : CompiledCartridge)
     simp only [WrelaBackends.evalParIRSteps, evalWgslParTicks, gpuStep, c.step, evalDeclSteps]
     exact ih _
 
-/-- Text decoding recovers the concrete shader. Workgroup execution below is
-    the semantics of the parallel pass IR, separate from WGSL text decoding. -/
+/-- Every accepted source has a decoded direct shader whose state-word
+    stores implement a full source step in any legal invocation order.
+    The last conjunct retains the separate pass-permutation model. -/
 theorem wrela_v2_end_to_end_sound (src : ByteArray) (sched : ScheduleBundle)
     (c : CompiledCartridge) (accepted : compileWrelaV2 src sched = .ok c) :
     decodeAuditWasmV2 c.wasmBytes = some c.wasm ∧ passesBinaryAuditV2 c.wasmBytes = true ∧
-    decodeWgslText c.wgslText = some c.shader ∧ wgslTextZeroFloatAudit c.wgslText = true ∧
+    (∃ d, c.direct = .ok d ∧ decodeWgslText (emitWgslText d.shader) = some d.shader ∧
+      wgslTextZeroFloatAudit (emitWgslText d.shader) = true ∧
+      ∀ m, Mem.WFLayout c.manifest.layout m → ∀ orders, Shader.Orders d.passes orders →
+        Shader.executeText (emitWgslText d.shader) (Shader.gridOrders d orders) (Shader.view m) =
+          some (Shader.view (evalDeclStep c.typedProg c.layout m).1)) ∧
     (lowerParToScalarIR c.parProg).body.wf = true ∧
     (∀ name cert, checkParLawCert c.parProg name cert = true → ParLawCertValid c.parProg name) ∧
     (∀ alt m, evalParIR { c with schedule := alt }.parProg m = evalParIR c.parProg m) ∧
@@ -99,11 +104,18 @@ theorem wrela_v2_end_to_end_sound (src : ByteArray) (sched : ScheduleBundle)
     cases accepted
     assumption
   simp only [CompiledCartridge.supported, Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq] at ok
-  obtain ⟨⟨⟨exactFrag, wf⟩, cols⟩, _⟩ := ok
+  obtain ⟨⟨⟨⟨exactFrag, wf⟩, cols⟩, _⟩, hd⟩ := ok
   have binary := decode_encode_wasmV2 c.wasm wf
-  have textWf := parWgslModuleToWgslIR_wf c.gpu
-  refine ⟨binary.1, binary.2, decode_emit_wgsl c.shader textWf, wgsl_text_zero_float c.shader textWf,
+  obtain ⟨d, hd⟩ := Option.isSome_iff_exists.mp hd
+  have code : c.direct = .ok d := by
+    cases h : c.direct <;> rw [h] at hd <;> cases hd
+    rfl
+  refine ⟨binary.1, binary.2,
+    ⟨d, code, decode_emit_wgsl d.shader d.wf, wgsl_text_zero_float d.shader d.wf, ?_⟩,
     lowerParToScalarIR_wf _, parLawCert_sound _, fun alt m => applyTuneSchedule_sem_invariant _ alt _ m, ?_⟩
+  · intro m hm orders ord
+    rw [Shader.emitted_tick (p := c.parProg) code exactFrag ord m hm,c.step]
+    rfl
   intro m hm n order valid
   have parity := tickParity c cols order valid m n
   exact ⟨parity.1, (lowerParToWasmV2_matches_evalParIRSteps c.parProg exactFrag n m hm).trans parity.1, parity.2⟩
@@ -121,7 +133,7 @@ def commitTrace (step : Mem → Mem) (m : Mem) : List ByteArray → List Mem
     let next := step {m with input := frame}
     next :: commitTrace step next rest
 
-private theorem loadInput_wf (l : MemoryLayout) (m : Mem) (h : Mem.WFLayout l m)
+theorem loadInput_wf (l : MemoryLayout) (m : Mem) (h : Mem.WFLayout l m)
     (frame : ByteArray) (size : (byteList frame).length = l.inputBytes) :
     Mem.WFLayout l {m with input := frame} := by
   intro seg
@@ -139,7 +151,7 @@ theorem decodedWasm_commitTrace (c : CompiledCartridge) (h : c.supported = true)
         ((tickLens.read x).map BitVec.toNat |>.getD 0)) m frames) =
     some (commitTrace (fun x => (evalDeclStep c.typedProg c.layout x).1) m frames) := by
   simp only [CompiledCartridge.supported, Bool.and_eq_true] at h
-  obtain ⟨⟨⟨frag, wf⟩, _⟩, _⟩ := h
+  obtain ⟨⟨⟨⟨frag, wf⟩, _⟩, _⟩, _⟩ := h
   rw [CompiledCartridge.wasmBytes, (decode_encode_wasmV2 c.wasm wf).1, Option.map_some]
   congr 1
   induction frames generalizing m with
@@ -152,5 +164,43 @@ theorem decodedWasm_commitTrace (c : CompiledCartridge) (h : c.supported = true)
     simp only [commitTrace, CompiledCartridge.wasm]
     dsimp only at eq
     erw [ih (fun g hg => sizes g (List.mem_cons_of_mem _ hg)) _ hw, eq]
+
+/-- The addressable state words produced at every commit. Direct shaders
+    in this fragment have no input loads. A changing frame can therefore
+    be installed without changing the initial state binding for that tick. -/
+def shaderTrace (text : String) (orders : Nat → List (List Shader.Word)) (m : Shader.Heap) :
+    Nat → Option (List Shader.Heap)
+  | 0 => some []
+  | n+1 => do
+    let next ← Shader.executeText text (orders n) m
+    let rest ← shaderTrace text orders next n
+    return next :: rest
+
+theorem decodedWgsl_commitTrace (c : CompiledCartridge) (h : c.supported = true)
+    (code : Direct.Program) (compiled : c.direct = .ok code)
+    (frames : List ByteArray)
+    (sizes : ∀ frame ∈ frames, (byteList frame).length = c.parProg.layout.memLayout.inputBytes)
+    (m : Mem) (hm : Mem.WFLayout c.parProg.layout.memLayout m)
+    (orders : Nat → List (List Shader.Word)) (valid : ∀ i, Shader.Orders code.passes (orders i)) :
+    shaderTrace (emitWgslText code.shader) (fun i => Shader.gridOrders code (orders i))
+      (Shader.view m) frames.length =
+    some ((commitTrace (fun x => (evalDeclStep c.typedProg c.layout x).1) m frames).map Shader.view) := by
+  simp only [CompiledCartridge.supported,Bool.and_eq_true] at h
+  have frag := h.1.1.1.1
+  induction frames generalizing m with
+  | nil => rfl
+  | cons f fs ih =>
+    let x := {m with input := f}
+    have hx := loadInput_wf _ m hm f (sizes f (List.mem_cons_self ..))
+    obtain ⟨hw,he⟩ := lowerParToWasmV2_matches_evalParIR c.parProg frag x hx
+    have eq := congrArg Prod.fst (Option.some.inj (he.symm.trans (c.step x)))
+    have next : Mem.WFLayout c.parProg.layout.memLayout (evalDeclStep c.typedProg c.layout x).1 :=
+      eq ▸ hw
+    have step := Shader.emitted_tick (p := c.parProg) compiled frag (valid fs.length) x hx
+    rw [c.step,Option.map_some,show Shader.view x = Shader.view m from rfl] at step
+    rw [List.length_cons, shaderTrace, step, commitTrace, List.map_cons]
+    simp only [Option.bind_eq_bind,Option.bind_some]
+    rw [ih (fun g hg => sizes g (List.mem_cons_of_mem _ hg)) _ next]
+    rfl
 
 end WrelaVerify

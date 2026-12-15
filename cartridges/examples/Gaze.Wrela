@@ -1,0 +1,18 @@
+// At z=56 the right-hand ray reaches x=28 on the box. The other ray misses.
+world Gaze {
+  index Agent = fin(2);
+  clock fast = @1x;
+  field azimuth[Agent] : i32 = at(0, 256) @world;
+  field depth[Agent] : fix16 = 0 @sensorium;
+  shape target(p: vec3<fix16>) -> fix16 {
+    eval(box(8, 8, 8) @ move(32, 0, 64), p);
+  }
+  dynamics sample @fast (locality: 0, rewind: none) {
+    for a: Agent {
+      let lateral = to_fix16(azimuth[a] - 128);
+      store depth[a] = sdf_raymarch(target, vec3(0, 0, 0), vec3(clamp(lateral, -256, 256), 0, 256), 32);
+    }
+  }
+  law visible { reduce(+, 0, for a: Agent => to_i32(depth[a])) >= 0; }
+  probe total { reduce(+, 0, for a: Agent => to_i32(depth[a])); }
+}

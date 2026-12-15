@@ -1,0 +1,63 @@
+import "std/sensorium_24d.Wrela" as Sense<Agent>;
+import "std/residual_law.Wrela" as Mind<Agent>;
+
+// Five isolated switch panels. The learner can set eight switches and
+// observe a lamp byte one tick later. No panel ID or clock in the packet.
+world HiddenLaw {
+  index Agent = fin(5);
+  clock fast = @1x;
+  field lamp[Agent] : i32 = 0 @world;
+
+  step panel(id: i32, x: i32) -> i32 {
+    let u = x & 1;
+    let v = (x >> 2) & 1;
+    let w = x >> 7;
+    let base = 53 ^ (u * 99) ^ (v * 17) ^ (w * 201) ^ (u * v * 42) ^ (v * w * 151);
+    if id == 0 { base } else {
+      if id == 1 { 11 ^ ((x & 2) * 13) ^ (((x >> 4) & (x >> 6) & 1) * 213) } else {
+        if id == 2 { base ^ (u * v * w * 77) } else {
+          if id == 3 { ((x * 173 + 71) ^ ((x * x) >> 3)) & 255 }
+          else { base ^ (if (x & 15) == 15 { 31 } else { 0 }) }
+        }
+      }
+    }
+  }
+
+  dynamics observe @fast (locality: 0, rewind: none) {
+    for a: Agent {
+      let brightness = panel(to_i32(a), Mind__switches[a] & 255);
+      store lamp[a] = brightness;
+      store Sense__sensorium[a] = pack24(lo16(brightness),0,0,0,0,0,0,0,
+        0,0,0,0,0,0,1,0, 0,0,0,0,0,0,0,0);
+    }
+  }
+
+  // 0 fit bias, singletons and pairs. 1 freeze and challenge on triples.
+  // 2 re-probe triples, extending only refuted models. 3 freeze and audit
+  // all inputs. 4 stop. The next prediction is committed with the action.
+  dynamics investigate @fast blanket(a) (locality: 0, rewind: none) {
+    for a: Agent {
+      let x = Mind__pending[a];
+      let phase = Mind__stage[a];
+      let bank = Mind__terms[a];
+      let residual = lane24(Sense__sensorium[a], 0) ^ Mind__forecast[a];
+      let fit = phase == 0 || (phase == 2 && Mind__refuted[a] != 0);
+      let add = fit && residual != 0;
+      let full = lane8_i32(bank, 7) != 0;
+      let updated = if add && !full { Mind__extend(bank, x, residual) } else { bank };
+      let advance = (phase == 0 && x == 192) || ((phase == 1 || phase == 2) && x == 224) || (phase == 3 && x == 255);
+      let next = Mind__next_probe(phase, x);
+      store Mind__terms[a] = updated;
+      store Mind__overflow[a] = if add && full { 1 } else { Mind__overflow[a] };
+      store Mind__refuted[a] = Mind__refuted[a] + (if phase == 1 && residual != 0 { 1 } else { 0 });
+      store Mind__misses[a] = Mind__misses[a] + (if phase == 3 && residual != 0 { 1 } else { 0 });
+      store Mind__stage[a] = if advance { phase + 1 } else { phase };
+      store Mind__pending[a] = next;
+      store Mind__forecast[a] = Mind__evaluate(updated, next);
+      store Mind__switches[a] = next;
+    }
+  }
+  probe counterexamples { reduce(+, 0, for a: Agent => Mind__refuted[a]); }
+  probe unresolved { reduce(+, 0, for a: Agent => Mind__misses[a]); }
+  probe exhausted { reduce(+, 0, for a: Agent => Mind__overflow[a]); }
+}

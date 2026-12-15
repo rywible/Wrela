@@ -8,7 +8,7 @@
 //! - `wrela test`  : Discover `test_*` exports, spray seeds across all physical CPU cores, verify `@eval` non-interference, and support `--replay <seed> --dump-tick <T>`
 //! - `wrela bench` : Report deterministic fuel, throughput, and `state` clone latency
 
-mod inspect;
+use wrela_cli::inspect;
 
 use std::path::PathBuf;
 use std::process::{Command, ExitCode};
@@ -33,17 +33,22 @@ fn usage() {
         "usage: wrela <command> [options]\n\
          \n\
          commands:\n\
-         \x20 run <file.Wrela> [--ticks N] [--verify par|wasm|hardware|tiled] [--out STATE] [--oracle BIN]\n\
-         \x20 watch <file.Wrela> [--events] [--ticks N] [--verify par|wasm|hardware|tiled] [--oracle BIN]\n\
+         \x20 advance <file.Wrela> --verify hardware --tape INPUT.json [--until N] [--stops DETECTORS.json] [--archive PAUSE] [--from PAUSE --at N [--controls IDS.json] [--acknowledge ID]] [--trace-out COMMITS]\n\
+         \x20 run <file.Wrela> [--ticks N] [--verify par|wasm|hardware|tiled] [--tape INPUT.json [--trace-out COMMITS]] [--out STATE] [--oracle BIN]\n\
+         \x20 watch <file.Wrela> [--events] [--ticks N] [--verify par|wasm|hardware|tiled|ad|proof|sight] [--against OTHER.Wrela --witness X,Y,Z --shape NAME [--owner I --ticks N]] [--require-integer LAW] [--require-settlement] [--require-payment] [--oracle BIN]\n\
+         \x20 watch <file.Wrela> [--events] --verify advance --tape INPUT.json --at N [--stops DETECTORS.json]\n\
+         \x20 watch <file.Wrela> --events --verify cartridge [--asset PATH]... [--oracle BIN]\n\
+         \x20 watch <file.Wrela> --events --verify view --shape NAME --width W --height H [--asset PATH]... [--oracle BIN]\n\
          \x20 check <file.Wrela> [--oracle BIN]\n\
-         \x20 inspect <file.Wrela> --stage elab|abi|par|observe|ssa|wasm|wasm-scalar|wgsl|sram|laws|ad [--ticks N] [--shape NAME --width W --height H --camera X,Y,Z] [--out FILE] [--oracle BIN]\n\
+         \x20 inspect <file.Wrela> --stage sight --against OTHER.Wrela --shape NAME --witness X,Y,Z [--camera TX,TY,TZ] [--gaze YAW,PITCH,SPACING] [--width W --height H] [--owner I --ticks N]\n\
+         \x20 inspect <file.Wrela> --stage elab|abi|par|observe|lens|ssa|wasm|wasm-scalar|wgsl|sram|laws|isolation|ad [--ticks N] [--verify hardware [--trace-out FILE]] [--owner N --prediction FIELD [--filters FIELD --loss FIELD] --verify hardware|tiled] [--shape NAME --width W --height H [--camera X,Y,Z | --eye X,Y,Z,QX,QY,QZ,QW] --format rgb|wht [--snapshot STATE] --verify hardware|all|wasm-metal|streamed [--warm-readbacks N]] [--out FILE] [--oracle BIN]\n\
          \x20 build <file.Wrela> [--out W] [--wgsl-out G] [--strict-prod] [--trace T | --trace-file TF | --target wasm|wgsl|both|v2|CPU [--kernel K]] [--entry E] [--hot-kernel K1,K2] [--internal-core-ir] [--oracle BIN]\n\
          \x20 dst   [--seeds N] [--workers W] [--seed-start S] [--sabotage-budget B] [--no-sabotage] [--no-shrink-test] [--dst-bin P] [--exec-bin P]\n\
          \x20 tune  <file.Wrela> [--trace-file TF] [--out W] [--target apple-m4|rpi5|generic-x86_64] [--fn F] [--hot-kernel K1,K2] [--top-k N] [--repeats N] [--strict-prod] [--emit-lean-schedule F.lean] [--internal-core-ir] [--oracle BIN]\n\
          \x20 test  <file.Wrela> [--seeds N] [--seed-start S] [--ticks T] [--threads W] [--fn F] [--strict-prod] [--trace T | --target T --kernel K] [--replay SEED [--dump-tick T] [--rewind-to R]] [--internal-core-ir] [--oracle BIN]\n\
          \x20 bench <file.Wrela> [--fn F] [--iters N] [--warmup W] [--clone-iters C] [--scaling] [--gpu] [--strict-prod] [--trace T | --target T --kernel K] [--internal-core-ir] [--oracle BIN]\n\
          \x20 mine  [--target wasm|wgsl|both] [--budget-secs N] [--out catalog.json] [--resume catalog.json] [--rounds N] [--batch N] [--bootstrap-wrelac] [--bootstrap-progs N] [--require-gpu] [--oracle BIN]\n\
-         \x20 prove <file.Wrela> [--require-all] [--v2 | --cert-law L --cert-file P] [--oracle BIN]\n\
+         \x20 prove <file.Wrela> [--require-all] [--require-integer LAW] [--require-settlement] [--require-payment] [--v2 | --cert-law L --cert-file P] [--oracle BIN]\n\
          \x20 grad  <file.Wrela> --ticks T [--loss <probe>] [--gpu] [--oracle BIN]"
     );
 }
@@ -1083,6 +1088,7 @@ fn cmd_prove(args: &[String]) -> ExitCode {
     let mut oracle_bin: Option<PathBuf> = None;
     let mut v2 = false;
     let mut require_all = false;
+    let mut required = inspect::ProofRequirements::default();
     let mut cert_law: Option<String> = None;
     let mut cert_file: Option<PathBuf> = None;
 
@@ -1091,6 +1097,23 @@ fn cmd_prove(args: &[String]) -> ExitCode {
         match args[i].as_str() {
             "--v2" => v2 = true,
             "--require-all" => require_all = true,
+            "--require-payment" | "--require-settlement" => {
+                v2 = true;
+                require_all = true;
+                required.settlement = true;
+                required.payment |= args[i] == "--require-payment";
+            }
+            "--require-integer" => match next_val(args, &mut i, "--require-integer") {
+                Ok(name) => {
+                    required.inventories.push(name);
+                    v2 = true;
+                    require_all = true;
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
             "--source" => match next_val(args, &mut i, "--source") {
                 Ok(v) => source = Some(PathBuf::from(v)),
                 Err(e) => {
@@ -1153,7 +1176,7 @@ fn cmd_prove(args: &[String]) -> ExitCode {
             );
             return ExitCode::from(2);
         }
-        return match inspect::prove_v2(&src, oracle_bin.as_deref()) {
+        return match inspect::prove_v2(&src, oracle_bin.as_deref(), &required) {
             Ok(complete) => verdict(complete),
             Err(e) => {
                 eprintln!("error: {e}");
@@ -1329,7 +1352,11 @@ fn cmd_prove(args: &[String]) -> ExitCode {
             // The original parser has no module graph. Only retry syntax
             // rejection, never a failed proof or a broken transport.
             if e.contains("decl-parse") || e.contains("decl-lex") {
-                match inspect::prove_v2(&src, oracle_bin.as_deref()) {
+                match inspect::prove_v2(
+                    &src,
+                    oracle_bin.as_deref(),
+                    &inspect::ProofRequirements::default(),
+                ) {
                     Ok(complete) => return verdict(complete),
                     Err(link) => eprintln!("V2 proof report failed: {link}"),
                 }
@@ -1687,7 +1714,7 @@ fn main() -> ExitCode {
             usage();
             ExitCode::SUCCESS
         }
-        "check" | "inspect" | "run" | "watch" => inspect::command(&args),
+        "check" | "inspect" | "run" | "watch" | "advance" => inspect::command(&args),
         "build" => cmd_build(&args[1..]),
         "dst" => cmd_dst(&args[1..]),
         "tune" => cmd_tune(&args[1..]),

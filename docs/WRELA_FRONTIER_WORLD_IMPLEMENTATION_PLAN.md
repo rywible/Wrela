@@ -1,6 +1,10 @@
 # Wrela Frontier World Implementation Plan
 
-**Start now with [Phase 39](#12-phase-39-build-and-verify-the-foundation).** Frontier owns the remaining compiler, proof and embodied world work. Read the [current decision and first experiment](WRELA_FRONTIER_WORLD_REPORT.md#current-decision), then implement the first unresolved case. A compiler handoff can supply a candidate at any time. Independent verification is part of this phase.
+**Overlapping implementation, sequential acceptance.** Begin [Phase 40](#3-phase-40-timebridge-simulated-geology-botanical-growth-and-conserved-matter) now. In parallel, close [Phase 39](#12-phase-39-build-and-verify-the-foundation) and [39.5](#21-phase-395--frontier-feasibility-and-semantic-closure). Prioritize an explorable landscape with rain, drainage, erosion, growth, heat exchange and exact time acceleration. Every displayed pixel must come from a checked, authored Wrela program. This applies to development previews and final builds alike. Keep the blind transfer basin and independent confirmation worlds sealed.
+
+**Run the first Phase 42 optical experiments alongside the world.** First verify the same-tick read-only link from the living watershed to the authored film. Then use the [Phase 39.5](#21-phase-395--frontier-feasibility-and-semantic-closure) desk, glass wall, forked tree and river, including the reverse walk from the terrace. Improve the exact Wrela view while testing a branch cluster under moving light, then a pinned scan. Start this research before Phase 40 or 41 closes. [§1.4](#14-mandatory-phase-review-gate) still governs acceptance.
+
+Allocate engineering effort approximately 20% to compiler and verification closure, 30% to foundational integration and feasibility, and 50% to physical world development. Adjust for demonstrated dependencies. Use the [verification backlog](WRELA_FRONTIER_VERIFICATION_BACKLOG.md) and [execution record](WRELA_FRONTIER_WORLD_REPORT.md#current-decision) to carry open obligations forward. A compiler handoff supplies a candidate for independent verification.
 
 **Improve Wrela as you build the world.** Every phase authorizes [language, tooling and architecture improvements](#112-improve-wrela-in-every-phase) wherever the work exposes a limitation. Make the next change easier to express, verify, debug and run.
 
@@ -16,7 +20,7 @@ Build one verified world in which that question can be answered. Retain the full
 
 **Follow one individual too.** Across decades, can it invent a language for a problem, prove a useful result and build an instrument that lets it discover something its designers did not supply? Test the same mind across domains under [§2.7](#27-one-lifetime-of-research).
 
-**The world must be extraordinary to look at while you play.** Watch a storm cross a valley small enough to fit on your desk. Step through the glass and stand under one of the trees you saw bending in the wind. Follow the runoff to the workshop. Ask about something you can both see, try the answer and return to the same word on your page. Earn the [visual quality gate](WRELA_FRONTIER_BROWSER_PLAYTESTS.md#the-storm-through-the-glass) in a live first-person browser build. The player chooses where to look.
+**The world must be extraordinary to look at while you play.** Northlight is a modern glass-walled office in Fold Valley. Watch a storm cross the river from your desk. Slide the door open, step onto the terrace and walk to the tree you saw bending in the wind. Spend time with the alien residents, follow the runoff to the workshop or explore on your own. Walk home and pick up at the same word on your page. Earn the [visual quality gate](WRELA_FRONTIER_BROWSER_PLAYTESTS.md#the-storm-through-the-glass) in a live first-person browser build. The player chooses where to look.
 
 ## 0. What counts as pulling it off
 
@@ -39,11 +43,11 @@ Build one verified world in which that question can be answered. Retain the full
 
 ### How to pursue the targets
 
-1. **Read the [current decision](WRELA_FRONTIER_WORLD_REPORT.md#current-decision).** Reproduce the first unresolved requirement on the actual checkout. Repair foundational failures first. Keep the [M4 feedback loop](#111-the-m4-development-loop-comes-first) fast. Work through §§1–7 and the [office OS](WRELA_PI5_OS_ARCHITECTURE.md) without waiting for a fresh instruction at every milestone.
+1. **Read the [current decision](WRELA_FRONTIER_WORLD_REPORT.md#current-decision).** Reproduce the first unresolved requirement on the actual checkout. Repair blocking foundational failures alongside the affected feature. Keep the [M4 feedback loop](#111-the-m4-development-loop-comes-first) fast. Work through §§1–7 and the [office OS](WRELA_PI5_OS_ARCHITECTURE.md) without waiting for a fresh instruction at every milestone.
 2. **Choose a measurable gap.** Record the strongest valid baseline, the failed observation, a hypothesis, the smallest test that could refute it and the evidence needed to commit. Implement and run it. If a change fails, keep the counterexample and try a different explanation. If a whole approach stalls, test a different representation, solver, curriculum or architecture against the same requirement. Keep a protected set of previously working behaviors. A speculative branch may regress locally. Promotion requires restoring every affected floor.
 3. **Hill-climb on development worlds only.** Keep separate development, rotating validation and sealed confirmation families under independent custody. Search freely within the authorized development budget. Compare at matched resources and test worst groups, adversarial cases, tail latency, transfer, costs and retention. Preserve candidates that improve different dimensions. Reject candidates that shift work off the clock, expose hidden inputs or make the test easier. Apply [E9](WRELA_FRONTIER_EXPERIMENT_PROTOCOLS.md#e9-commit-to-the-decisive-experiment) and spend the full approved comparison budget on the strongest eligible approach.
 4. **Freeze before confirmation.** Pin the source, assets, learned state, policy for further learning, identity selection, hardware, scorer, thresholds, exclusions, time limits and analysis. Register the independent builds and trials. Each disclosed evaluation becomes development evidence for future designs. Use a fresh authorized holdout for the next confirmation. Control repeated looks and multiple claims under E1. Preserve every attempt, failure and spent resource. If no fresh official test exists, leave the claim open.
-5. **Keep going after a partial success.** Record each consequential result, the artifact identity, the first remaining failure and the next runnable experiment. Work on independent obligations within the permitted phase during long runs or external waits. Respect E5 stops, human consent, review limits, official rules and resource authorization. If every useful path is blocked, record what would unlock each one and resume there. Never rewrite acceptance to fit the result.
+5. **Keep going after a partial success.** Record each consequential result, the artifact identity, the first remaining failure and the next runnable experiment. Work on independent obligations across phases during long runs or external waits. Respect E5 stops, human consent, review limits, official rules and resource authorization. If every useful path is blocked, record what would unlock each one and resume there. Never rewrite acceptance to fit the result.
 
 ### AC1. Trust the computed history
 
@@ -88,7 +92,7 @@ Require a resident-built orbital observatory under the [P9 spacefaring trial](WR
 
 ### AC7. A place to do your own work
 
-Deliver the real [Phase 45 OS and Sovereign Desk](WRELA_PI5_OS_ARCHITECTURE.md), including 45A–D and the matching browser experience. Boot into a beautiful first-person office. Support project creation, search, spatial organization, crisp writing and mathematics, diagrams, live executable pages, references, comparisons, history, branching, conflict resolution, export, cold recovery and the visit through the glass. Use physical hardware for device claims. A browser prototype earns its own development result.
+Deliver the real [Phase 45 OS and Sovereign Desk](WRELA_PI5_OS_ARCHITECTURE.md), including 45A–D and the matching browser experience. Boot into Northlight, a first-person office overlooking the river in Fold Valley. Support project creation, search, spatial organization, crisp writing and mathematics, diagrams, live executable pages, references, comparisons, history, branching, conflict resolution, export, cold recovery and a continuous walk from desk to forest and back. Use physical hardware for device claims. A browser prototype earns its own development result.
 
 - **Daily use.** Independent participants bring self-chosen, unfinished projects in at least three supported disciplines. Freeze each intended deliverable and reviewer rubric before assignment. Run a counterbalanced ten-working-day comparison with their normal tools using comparable tasks and equal working time. Require at least 80% in each discipline to finish an independently usable deliverable, reopen it after cold restore and export it for another person to use. Require the adjusted lower bound on the paired completion-rate difference versus normal tools to exceed −5 percentage points. Track task time, lost focus, errors, discomfort and voluntary choice of workspace afterward.
 - **A visit.** Invite a known resident from their own activity. They can decline, leave or simply spend time together. In separate accepted collaborations, share a bounded work surface, play a game, annotate a passage, question a design, try a change and merge or reject a contribution. Reinvite them later and verify shared history and attribution. Show at least one worthwhile unsolicited idea that survives a real test. Compare joint work to unaided and reference-assisted work at equal time. Require a preregistered meaningful gain in blind deliverable quality under E1 and at least 80% of assigned users able to identify a useful contribution in the retained project.
@@ -182,7 +186,7 @@ This is the first implementation phase of Frontier. Finish the existing [Phase 3
 4. **Close the proof gaps.** For each production route, identify the first unsupported operation or missing proof below. Extend the checker, prove the transformation and supply a changing witness plus a rejected mutation. Work from individual operations to full loops, schedules, emitted programs and observed frames. Record differential agreement separately from theorem coverage.
 5. **Retire obsolete paths and reproduce the result.** Remove planted arithmetic, redundant semantics and retired default dependencies after parity. Run the [independent foundation audit](WRELA_FRONTIER_WORLD_REPORT.md#foundation-audit) on the final candidate including all new files. Fix failures here and repeat affected checks. Source line counts, file lengths and percentage reductions have no acceptance role. Preserve runtime, memory, artifact, proof and build performance requirements.
 
-**Phase 39 exit.** Require all five foundations below, the linked Phase 39 and C1–C3.4 obligations, independent reproduction and §1.4 review. Advance directly to §2.1 when they pass. Keep subsequent research requirements in their own phases.
+**Phase 39 exit.** Require all five foundations below, the linked Phase 39 and C1–C3.4 obligations, independent reproduction and §1.4 review. Acceptance of §2.1 depends on this exit. Engineering on §2.1 and §3 proceeds concurrently. Keep subsequent research requirements in their own phases.
 
 1. `WrelaCore` (`MemRegion`, `WordRing`, `Diag`, `Codec`, `Cert`) builds cleanly with zero forbidden tokens.
 2. `WrelaLang` provides `SpaceKind` (`morton2d`, `grid2d`, `morton3d`, `grid3d`, `prod`), `DeclTy` (`fiber8`, `leech24`, `hv4k`, `idx`), `BlanketScope`, and `SoaLayout`.
@@ -204,10 +208,15 @@ Every commit from Phase 39 through Phase 45 and the optional expansion obeys the
 ### 1.4 Mandatory Phase Review Gate
 
 Run the §2.4 browser review throughout development. Keep the experience gate separate from the capability and performance results.
-Complete each phase in strict numerical order (`39 -> 39.5 -> 40 -> 41 -> 42 -> 43 -> 44 -> 45`).
+Engineering may overlap across phases. Accept phases only in strict numerical order (`39 -> 39.5 -> 40 -> 41 -> 42 -> 43 -> 44 -> 45`). This replaces the requirement to finish one phase before starting engineering on the next. No proof, performance, independent review, scientific control, anti-cheating rule or other acceptance criterion changes.
+
+Track implementation, experimental demonstration, formal proof, independent reproduction and acceptance separately. List every provisional dependency in later experiments. When it changes, invalidate the affected results and repeat them against the new identity before crediting them. Keep all benchmarks, repetitions, timeouts and gates intact. Run the full matrix on isolated pinned candidates at significant compiler milestones and required gates. Use affected failures and real hardware samples during edits.
+
+Use the [engineering directive](WRELA_FRONTIER_ENGINEERING_DIRECTIVE.md), [architecture checks](WRELA_ARCHITECTURE.md) and [live discrimination protocol](WRELA_DISCRIMINATION.md) throughout. Preserve prior theorem types and logical predicates. Review additions against the complete inventory. Exercise a real consumer with an intervention that would expose a broken link, including the committed prefix and recovery. Test rejected changes to the verifier itself. A contributor's local snapshot is provisional. Keep reviewer pins and review tools outside the candidate and rerun against freshly built sources before independent acceptance.
+
 After each phase passes all local tests and `./check-axioms.sh`, commit the diff and run an independent fresh-context review.
 Include the C6 change exercise in that review. Treat duplicated production semantics, silent data loss, unverifiable shortcuts and regressions in required developer workflows as blocking defects.
-Fix every blocking `HIGH` or `MEDIUM` defect and re-review before beginning the next phase. After four unsuccessful rounds, keep the gate open and publish the unresolved defects.
+Fix every blocking `HIGH` or `MEDIUM` defect and re-review before accepting the phase or any successor. After four unsuccessful rounds, keep the gate open and publish the unresolved defects.
 
 ### 1.5 Controlled Technical Glossary
 
@@ -274,7 +283,9 @@ Keep `ParStmt` frozen at its 14 orthogonal constructors from Phase 36.
 
 ### 2.1 Phase 39.5 — Frontier feasibility and semantic closure
 
-Complete this work after Phase 39. Reuse its embodied cartridge, verified observer and controls as the initial fixtures. Extend one `AgentMindV2` implementation through 41H. Use the Phase 39 exact observer until Phase 42 passes S5. Do not introduce a second cognitive engine.
+Use [the common history model](WRELA_HISTORY.md) for the mixed world and S6 and S9 witnesses. Bind the actual entering inputs, state, clock phase, ordered events and policy cursor in `History.Segment`. Cut and compose only at an identical full cursor. Supply the projection proof for each observer and the frame and dependency proofs for every relative patch. Keep the packet producer, privacy boundary and actual device refinement as separate obligations. The existing `orderedColumns` projection alone cannot discharge a `wordRegions` gate.
+
+Implement this alongside Phases 39 and 40. Require Phase 39 acceptance before declaring this phase complete. Reuse its embodied cartridge, verified observer and controls as the initial fixtures. Extend one `AgentMindV2` implementation through 41H. Use the Phase 39 exact observer until Phase 42 passes S5. Do not introduce a second cognitive engine.
 
 Start by recording a C5 baseline and a failing mutation for the small mixed fixture in step 3. Make passing and failing cases replayable locally before expanding it. Identify the first R9 limit that would prevent scaling. Carry that measurement into the E9 decision for each phase.
 
@@ -286,7 +297,7 @@ Start by recording a C5 baseline and a failing mutation for the small mixed fixt
 6. Prototype the S6 identity, single-tick and concatenation witnesses. Mutate a hidden page and supply equal test digests. Require rejection. Check both a trigger and a reset across a segment join. Measure verification cost before scaling.
 7. Generate R1–R9 budgets for the target profiles. Include the largest live sensor tile, mutable learning state, spatial halo, clock arithmetic, log and receipt. Include [E1 replication costs](WRELA_FRONTIER_RESOURCE_MODEL.md#cost-the-evidence-too). Identify any infeasible layout and supply a checked alternative.
 8. Register E1–E9 and G1–G8 fixtures. Test positive exposures, blinded negative controls, detector stops and restore. Record unresolved hardware or study requirements.
-9. Bring up B1–B3 on the real browser path. Walk the desk fixture, focus a page, enter the world and return. Save the route and input tape.
+9. Bring up B1–B3 on the real browser path. Focus a page at the desk, walk through the sliding door to the path and return to the page. Save the route and input tape.
 10. Implement the W1 oracle, W2 signed addressing, one unequal face and the W4 pulse. Price the complete regional sweep and one GPU under R7. Reserve the Phase 40 basin as a blind transfer fixture.
 11. Emit S9 read and effect summaries for every constructor. Run one ordered alias and one absent-key test. Prove an S10 bounded update against the reference, including a first stop. Compare the W5 delay law with an eager queue. Freeze the E6–E7 matrices, R6 comparators and all W6 tolerances.
 12. Exercise the C3.5–C3.6 interfaces in the small mixed fixture with a minimal learner. Repeat with the full learner in 41. Freeze the versioned private program format and time, cost and owner checks before allowing synthesis. Register G8 and the W8 material cut tests. Use C3.7 when the actual schedules arrive.
@@ -316,11 +327,15 @@ Charge the reference algorithm's simulated work for a transparent host optimizat
 
 ### 2.4 Browser lookdev and playtesting
 
-Use [B1–B8](WRELA_FRONTIER_BROWSER_PLAYTESTS.md) as the hands-on acceptance procedure. Keep one first-person camera across the study, editing surface, terrarium and world. Each row below is part of its phase gate. After every perceptible change, open the local build, drive it at normal speed, capture what broke and retest the fix. Keep an unplanned exploration alongside the fixed regression route.
+All scene geometry, camera rules, materials, lighting, optical effects, text and overlays belong in `.Wrela`. The host may capture input, schedule ticks, transport bytes, dispatch the compiler's unmodified output and present or read back the resulting texture. Keep scan data as data. If the language lacks a feature, extend Wrela and its checked lowering before using it. Never add a host preview, hand-authored shader, HTML overlay or default view as a fallback. Missing or invalid pixel programs must hide the surface. Keep presentation state separate from the world, drive geometry and appearance from committed Wrela fields and leave agent access subject to S4.
+
+The build, local server and `scripts/check-v2.sh` enforce the reviewed player file list and hashes through `scripts/check_native_visuals.py`. Exercise forbidden additions with `python3 -B scripts/native_visuals_test.py`. Compare the actual browser texture to a fresh native reference on a fixed route, after a geometry edit and after a camera edit. Remove the authored entry and require a hidden surface before accepting recovery.
+
+Use [B1–B8](WRELA_FRONTIER_BROWSER_PLAYTESTS.md) as the hands-on acceptance procedure. Keep one first-person camera, one physical scale and one timeline across the desk, office, terrace and forest. Each row below is part of its phase gate. After every perceptible change, open the local build, drive it at normal speed, capture what broke and retest the fix. Keep an unplanned exploration alongside the fixed regression route.
 
 | Phase     | What someone must actually play in the browser                                                                                                                                                  |
 | --------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 39.5      | Finish one small view to the intended visual standard with the exact observer. Steer, stop, turn, lean toward a sheet, cross the glass and look back. Review the same landmark from both sides. |
+| 39.5      | Finish one small view to the intended visual standard with the exact observer. Steer, stop, turn, lean toward a sheet, open the door, walk out and look back. Review the same landmark from both sides. |
 | 40        | Pass the B4 storm walk and the B5 visual test on the basin before expanding the art set. Check the forest and workshop in ordinary weather, away from the planned path and at arm's length.     |
 | 41A–D     | Point, demonstrate and manipulate objects near a rig. Check whether the player understands the common focus and the result of a failed attempt.                                                 |
 | 41E–H     | Hold an unscripted exchange about a visible object, change the situation and try a follow-up. Check relevance, initiative, refusal, silence, distance and occlusion.                            |
@@ -547,7 +562,7 @@ Require a new measured distinction after construction of an instrument. Follow i
 8. Add negative anti-vacuity tests for backward `hwTick`, `dt` stretching, water mass leak, enthalpy leak, and invalid `ClockMapCert`.
 9. Complete §3.3.3 and the W6 oracle and basin comparisons. Include the B7 watershed route.
 10. Run `(cd spec && lake build && ./check-axioms.sh)` and `cargo test --offline`.
-11. Commit Phase 40 and pass independent fresh-context review before starting Phase 41.
+11. Commit Phase 40 and pass independent fresh-context review before accepting Phase 41.
 
 ### 3.8 Phase 40 Exit Gate
 
@@ -630,6 +645,12 @@ Use one typed private conjecture for prediction, inverse planning, experimentati
 9. Fit S7 factor hypotheses to local evidence. Compare predictions by held-out intervention, record achieved inference widths and charge the search for useful scopes. Use causal disagreement to generate tests on the W4 mechanisms.
 10. Compile S8 typed procedures, then execute S9 counterfactual forks privately. Start with the [S9 interval experiment](WRELA_FRONTIER_SEMANTIC_CONTRACTS.md#one-worked-connection-between-learning-and-speed). Recheck each physical step after observing the result. Compare against the original planner with execution sharing disabled and with the same charged search work.
 11. During sleep run the S8 optimization protocol. Recheck the §4.5 whitelist and invalidate every dependent specialization after an accepted change. Keep changed-policy effects separate from host execution savings.
+
+##### Hidden generator experiment
+
+Run the [finite switch experiment](WRELA_HIDDEN_LAW.md) as a development check for items 4 and 7. Start each private model empty. Predict before observing, freeze it on unseen combinations, and retain counterexamples. Test whether the exceptions themselves admit a smaller reusable program. Preserve residuals exactly when the next search fails or costs more than it saves.
+
+Extend this to hidden compositions of mechanisms using ordinary body actions and sensory packets. Keep the reference generator and equivalence checker outside the policy. Vary the generator, initial conditions, sensor mapping and interventions independently. Include indistinguishable histories that require different experiments to separate. Charge for discovery, description, retrieval, exceptions and execution. Compare with flat predictors, a frozen bank, shuffled responses and raw storage. Require fresh transfer after each revision. A finite success here earns no E3 or G1 credit.
 
 #### 4.4.4 Breakthrough Loop B: Unified Full-E8 Sparse MoE Ordered Recurrent Backbone (`NUM_EXPERTS = 4..256`) and Sleep `ParAD` BPTT (`cartridges/std/pred_lang.Wrela`)
 
@@ -734,7 +755,7 @@ Track these implementation tasks across the milestones.
 10. Run the paired ablations for `SsmJepaPrior` vs. tabula rasa, `BackwardChainer`, `PredLangStack`, and Socratic vs. Lecture-Only teaching.
 11. Run the paired moral ablations against `naive_victim_prestige` and adaptive learning defectors. Add the §2.5 modules to `phase41_cognition.rs`. Run E6 small-world comparisons, E7 basin qualification and regional transfer pilots.
 12. Run `(cd spec && lake build && ./check-axioms.sh)`, `python3 scripts/check_live_wiring.py`, and `cargo test --offline`.
-13. Commit Phase 41 and pass independent fresh-context review before starting Phase 42.
+13. Commit Phase 41 and pass independent fresh-context review before accepting Phase 42.
 
 ### 4.8 Phase 41 Exit Gate
 
@@ -754,6 +775,12 @@ Track these implementation tasks across the milestones.
 ## 5. Phase 42: Offline Optical FormulaBank Miner and Holographic Dual-Space Rendering
 
 ### 5.1 Objective
+
+Begin with a falsifiable cut through §5.2.1 and §5.3. Keep training, refinement, validation and untouched evaluation inputs separate. Replay both directions at the same committed states, poses, lights and exposure. Include silhouettes, occlusion, highlights, changes in distance and unseen angles. Record error after final quantization, temporal error across consecutive frames, all bytes including residuals, indices and certificates, the fraction falling back to the reference and end-to-end M4 frame times. Count the cost of the fallback itself. On every unproved cell execute the exact path. Keep the agent path exact throughout. A diagnostic difference view must stay separate from sensor output. Record visual review independently of byte parity. Carry forward S5, S9, S10 and §7.4.1, including invalidation and measurement of recursive reuse.
+
+For the next fork and pinned scan experiments, keep visibility exact and compare direct tracing with demand-filled pages of local surface data. Build and check pages in Wrela or its verified lowering, outside the authoritative world and sensor state. Match every dependency including chart and local ray, material, deformations, versioned geometry and visibility blockers. Recompute light-dependent shadowing, transmission and interreflection. Reject missing, invalid, stale or unproved entries to the original reference. Include a deliberate stale-direction counterexample. Measure fill, transfer, validation, page reuse, eviction, complete allocation and frame tails under light, observer and foliage motion. Skip caching where it loses. Keep the failed global rank-eight fit as a negative control. Test tensor compression on smooth conditional responses and residuals, charging every lookup, guard and fallback.
+
+For the finite fork, also price equality sharing, sparse hit masks and bounded keyed corrections against direct regeneration. Test a moving twig in the inclusive range 66 through 74 with the three normal samples, reversed motion, a separate occluder and an excursion to 82. Demand an exact current dependency match and a valid insertion witness. A change outside the envelope or any uncertain selector forces fresh evaluation. Bound the patch chain and charge mask construction, dictionary, scratch, lookup, rebase, upload and tails. Use the [history frame and projection lemmas](WRELA_HISTORY.md) to keep observer scratch outside all authoritative and private outputs. A matching finite diagnostic supplies no general S5, S9 or device proof.
 
 Use factorized `OpticalTT` scattering and sparse WHT synthesis as fast paths. Preserve the exact quantized reference. Integrate physical `DeltaFluxGI`, hierarchical refinement and overlap diagnostics.
 Qualify the R3–R4 targets of 4K at 120 and 240 Hz and 8K at 60 and 120 Hz. Require exact agent observation and backend parity in each human mode.
@@ -823,7 +850,7 @@ Use [R3](WRELA_FRONTIER_RESOURCE_MODEL.md) for the emitted workgroup budget. The
 6. Write `crates/wrela-cli/tests/phase42_scanout.rs` verifying bit-exact `frameHash` parity (`Wasm == Metal`), `DefectM` accuracy vs. offline reference, and negative rejections (`> 16 KB` SRAM, unverified `OpticalTT` overflow, float contamination).
 7. Benchmark `4K` (`3840×2160`) and `8K` (`7680×4320`) frame times plus 64-agent batched `64×64` WHT `sensorium[a]` throughput on Apple M4 Metal.
 8. Run `(cd spec && lake build && ./check-axioms.sh)` and `cargo test --offline`.
-9. Commit Phase 42 and pass independent fresh-context review before starting Phase 43.
+9. Commit Phase 42 and pass independent fresh-context review before accepting Phase 43.
 
 ### 5.5 Phase 42 Exit Gate
 
@@ -848,7 +875,7 @@ Run 100,000 and 1,000,000 world ticks as baselines. Extend to actual cohort repl
 
 - Assemble `FrontierWorld.Wrela` importing `std/time_bridge.Wrela`, `std/geology.Wrela`, `std/botany.Wrela`, `std/matter.Wrela`, `std/world_regions.Wrela`, `std/assemblies.Wrela`, `std/instruments.Wrela`, `std/ecology.Wrela`, `std/knowledge.Wrela`, `std/library_3d.Wrela`, `std/museum_3d.Wrela`, `std/gallery_2d.Wrela`, `std/games_3d.Wrela`, `std/socratic_tutor.Wrela`, `std/agent_mind_v2.Wrela`, `std/moral_v2.Wrela`, and `std/observe_holo.Wrela`.
 - Stock the 3D Project Gutenberg `ShelfBrick` wings with `1,000+` verified copyright-open `WaveScroll` volumes (expanding to `10,000+` via `cold_bank : formula_slab`). Keep Zone 15 sealed for unseen evaluation (E4 exact overlap checks).
-- Integrate the shared B2 first-person camera with the browser study and the production world. Preserve reach, occlusion, scale and the user's return pose. Keep the study fixture compatible with Phase 45's `WrelaDesk.Wrela`.
+- Place Northlight in the production landscape with the shared B2 first-person camera. Preserve reach, occlusion, scale and the user's place on the page during a round trip on foot. Keep the study fixture compatible with Phase 45's `WrelaDesk.Wrela`.
 - Support local typing, public pointing, artifact handoff and listening under B3. Entering text must never trigger movement. Keep private notes and unsubmitted speech outside the agent's input.
 - Retain these tools in `crates/wrela-web`.
   1. 1-click `NativeRig` raw integer inspector (`stateHash`, ledger error in mJ, `k=256` columns, `E_met`) and permanent non-anthropomorphic geometry (zero faces, zero friendship meters, zero guilt hooks).
@@ -888,7 +915,7 @@ First apply [E9](WRELA_FRONTIER_EXPERIMENT_PROTOCOLS.md#e9-commit-to-the-decisiv
 4. Qualify the G4 Spot VM and run the paired experiments under §6.3.1. Archive significant lineages as paused `.wrela-life` snapshots. Verify the archives off the VM before releasing it.
 5. Run `(cd spec && lake build && ./check-axioms.sh)`, `python3 scripts/check_live_wiring.py`, and `cargo test --offline`.
 6. Write `docs/WRELA_FRONTIER_WORLD_REPORT.md` with exact measured hardware numbers, raw hashes, negative results, and the E5 welfare and honesty results.
-7. Commit Phase 43 and pass independent fresh-context review before starting Phase 44.
+7. Commit Phase 43 and pass independent fresh-context review before accepting Phase 44.
 
 ### 6.5 Phase 43 Exit Gate
 
@@ -940,11 +967,19 @@ Apply the same S6 transition interface to spatial reuse [34], exact programs and
 1. Canonicalize deterministic `2^k`-sided tiles in a hash-consed DAG. Include verified halo contents, clock phase, configuration, inputs, event obligations and any relevant learning state.
 2. For `k ≥ 2` test `2^(k−2)` steps only when the dependency margin fits. A centered half-width output with unit propagation has that margin. Derive the actual bound per rule.
 3. Use S10 to mine parameterized operators from public physics. Reuse the typed combinator language in a separate public store. No access to private `KBank` entries. Require an independently checked equivalence proof and domain predicate before use. Treat sampled fits as predictors only.
-4. Compose two adjacent jumps by the S6 append law. Count cache misses, key construction, exact equality, trace expansion and validation. Logarithmic levels do not guarantee logarithmic work.
+4. Compose adjacent jumps by the S6 append law. Feed verified operators back into the miner to discover cheaper implementations of recurring sequences under [S10](WRELA_FRONTIER_SEMANTIC_CONTRACTS.md#recursive-discovery-of-faster-jumps). Count cache misses, key construction, exact equality, trace expansion and validation. Logarithmic levels do not guarantee logarithmic work.
 5. Bound the active DAG cache to 128 MB with deterministic eviction. A missed reuse opportunity must preserve the canonical execution.
 6. For `EventSkipCert` prove an event-free half-open interval under conservative `HoloTree` bounds. Include learning, sleep replay, resource thresholds, pending transfers and E5 monitors. Apply the S6 first-stop rule to every schedule, including skips composed from other certified skips. Stop before the earliest uncertain event.
 7. Test S4 endpoint coalescence as a way to launch independent suffix computation. Preserve earlier events and intermediate training state. Compare against ordered maps, exact closed forms and serial execution.
 8. Prove `hashlife_dag_equiv_serial` and `event_skip_equiv_serial`. Benchmark the R4 selector with validation, rejected work and fallback included.
+
+#### 7.4.1 Recursive jump discovery
+
+Can a second round of discovery save work after the first round has already found a shortcut? Give `jump_miner.rs` the verified public operators from the previous round. Ask it to simplify patterns in their use. Check each replacement independently through S6 before allowing the scheduler to use it.
+
+Start with an empty reservoir receiving alternating transfers of 2 and 3 units from a funded source. Discover a two-tick operator, then use it to derive a summary for repeated pairs. With sufficient source and capacity, four pairs transfer 20 units. A detector for a level of at least 12 must instead stop the run on tick 5 at level 12. Check the source debit and ordered transfer trace in both runs. Change the rate inside a pair and require a split or exact replay. Repeat on unseen starting levels, phases and boundary inputs.
+
+Compare optimized serial execution, one round of discovery with literal composition, and recursive discovery under matched budgets. Freeze the search policy before evaluation. For each depth record accepted uses, rejected work, committed ticks, cumulative wall time and the first reuse count that repays discovery and checking. Report when a level never breaks even. Use whole-run R4 comparisons to avoid counting the same saving twice. Revert to the best verified alternative when the workload changes and savings disappear.
 
 ### 7.5 Independent archipelagos and zero-telepathy `HubConvergence` (`wrela-host/src/archipelago.rs`, `std/hub_convergence.Wrela`)
 
@@ -985,7 +1020,7 @@ The host may optimize execution using permitted metadata. It cannot teach a mind
 3. Implement `cartridges/std/time_warp.Wrela`, `std/hub_convergence.Wrela`, and `bench_v2/phase44_century_burst.Wrela`.
 4. Implement `crates/wrela-host/src/parareal_sched.rs` with adaptive `P` backoff, recursive `MGRIT` levels, and S6 state and trace witnesses.
 5. Implement `crates/wrela-host/src/lightcone_sched.rs` for certified tiled bubbles, deterministic halo sync, and lazy causal-cone realization.
-6. Implement `crates/wrela-host/src/hashlife_dag.rs` with hash-consed `morton3d` space-time DAG memoization and bounded LRU eviction. Integrate S9 and `jump_miner.rs` under S6. Check proven fast paths and forced fallback on each applicable schedule.
+6. Implement `crates/wrela-host/src/hashlife_dag.rs` with hash-consed `morton3d` space-time DAG memoization and bounded LRU eviction. Integrate S9 and `jump_miner.rs` under S6. Run §7.4.1 with recursive discovery enabled and disabled. Check proven fast paths and forced fallback on each applicable schedule.
 7. Implement `crates/wrela-host/src/archipelago.rs` with Silk Road caravans, Elder Emissaries, Sheaf `H⁰/H¹` curation, and Gen-2 `SsmJepaPrior` hooks.
 8. Add a CI check in `scripts/check_live_wiring.py` forbidding cross-agent brain-weight averaging (`FedAvg`) and private-mind peeking during curation.
 9. Write `crates/wrela-cli/tests/phase44_time_warp.rs` testing `100,000`-tick state and event parity across serial, bubble, lazy-cone, `HashlifeDag`, `Parareal`, `MGRIT` and `EventSkip`. Use the checked integrated schedule for day, year, decade and century qualification. Include an adversarial split across an E5 stop.
@@ -1063,11 +1098,12 @@ Track each row against the cited contract. The negative fixture must exercise a 
 | Stop coverage           | Split 1,001 consecutive samples across two individually clean blocks. Check recovery of the first stop and its trace.                                                 | 39.5, 44 · S6   |
 | Speculation             | Force a digest collision, late input, equal endpoints with missing events and a high rollback rate.                                                                   | 44 · S6, R4     |
 | Curation                | Supply mutually consistent false records. Remove a source tradition and compare synthesis.                                                                            | 44 · G4         |
-| Browser experience      | Type movement keys into a sheet, blur mid-turn, aim through glass, move the referent before contact and return from an interrupted conversation.                      | 39.5–45 · B1–B8 |
+| Browser experience      | Type movement keys into a sheet, blur mid-turn, try to walk through a closed pane, move the referent before contact and return from an interrupted conversation.                      | 39.5–45 · B1–B8 |
 | Learned structure       | Give a sparse-looking process a hidden common cause, then reverse it. Require uncertainty or revision after intervention.                                             | 41C · S7        |
 | Program costs           | Overflow a logical leaf count, expire a nested subgoal and charge sleep tuning against a small budget.                                                                | 41D–G · S8      |
 | Invalid reuse           | Insert into an empty query range, flip a tie, change one future draw or alias an earlier ordered write.                                                               | 39.5–44 · S9    |
 | Jump discovery          | Change a guard halfway through a doubled interval. Force a monitor crossing despite equal endpoints.                                                                  | 44 · S10        |
+| Recursive jump discovery | Change a nested operator version and reject stale dependents. Give the miner a longer jump that only calls its children and verify it earns no speedup credit without measured savings. | 44 · §7.4.1     |
 | Regional ownership      | Split a wet cell, evict during transit and merge on receipt. Move the camera without moving a body.                                                                   | 40–44 · W2–W6   |
 | Scale and agency        | Replace a watershed with disconnected scenery, duplicate a response variable and remove a required physical link.                                                     | 41–44 · E7, W7  |
 | Performance attribution | Disallow additional simulated thought from faster host execution. Repeat with validation and cold starts fully charged.                                               | 41–44 · E6, R6  |

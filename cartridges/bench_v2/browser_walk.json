@@ -1,0 +1,27 @@
+{
+  "version": 1,
+  "name": "Northlight",
+  "route": "Desk to sliding door, terrace and riverbank",
+  "seed": "0000000000006a2f",
+  "liveStartTick": 5056,
+  "hz": 20,
+  "segments": [
+    {"ticks": 8},
+    {"ticks": 10, "turn": 450, "tilt": -204},
+    {"ticks": 5},
+    {"ticks": 10, "turn": -450, "tilt": -92},
+    {"ticks": 11, "strafe": 4096},
+    {"ticks": 2},
+    {"ticks": 7, "forward": 4096},
+    {"ticks": 2},
+    {"ticks": 16, "turn": -1024, "tilt": 224},
+    {"ticks": 7},
+    {"ticks": 16, "turn": 1024, "tilt": -224},
+    {"ticks": 6, "forward": 4096},
+    {"ticks": 1, "forward": 4096, "buttons": 4},
+    {"ticks": 27, "forward": 4096},
+    {"ticks": 4},
+    {"ticks": 16, "turn": 2048},
+    {"ticks": 4}
+  ]
+}

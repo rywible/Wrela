@@ -1,0 +1,2 @@
+{"case": "Payment", "mode": "proof", "samples": 30, "ms": {"discount": {"p50": 24.811, "p95": 25.239, "max": 25.629}, "restored": {"p50": 30.341, "p95": 31.027, "max": 31.039}}, "generations": 71, "firstMs": 38.967}
+{"case": "Settlement", "mode": "proof", "samples": 30, "ms": {"unapproved": {"p50": 22.032, "p95": 22.218, "max": 22.229}, "restored": {"p50": 32.537, "p95": 32.847, "max": 32.949}}, "generations": 71, "firstMs": 41.495}

@@ -1,0 +1,23 @@
+// The first account can spend only what it owns. The second transfer
+// can spend what was credited by the first. Both are allowed to drain.
+world Ledger {
+  index Owner = fin(3);
+  clock fast = @1x;
+  field stock[Owner] : i32 = 9 @world;
+  field free_energy[Owner] : i32 = 0 @world;
+  field heat[Owner] : i32 = 0 @world;
+  field demand[Owner] : i32 = at(1, 24) @world;
+
+  dynamics settle @fast (locality: 0, rewind: none) {
+    for a: Owner {
+      let draw = clamp(4, 0, stock[a]);
+      store stock[a] = stock[a] - draw;
+      store free_energy[a] = free_energy[a] + draw;
+      let paid = clamp(demand[a], 0, free_energy[a]);
+      store free_energy[a] = free_energy[a] - paid;
+      store heat[a] = heat[a] + paid;
+    }
+  }
+  law closed { reduce(+, 0, for a: Owner => stock[a] + free_energy[a] + heat[a]) == 27; }
+  probe waste { reduce(+, 0, for a: Owner => heat[a]); }
+}

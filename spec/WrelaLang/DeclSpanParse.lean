@@ -34,12 +34,12 @@ def declKeywords : List String :=
     "target_bps", "neurogenesis", "on", "bundle_hv", "consolidate", "step", "let",
     "if", "else", "match", "repeat", "fold", "for", "map", "reduce", "scan",
     "scatter", "prev", "hold", "true", "false", "dynamics", "locality", "rewind",
-    "landauer", "none", "blanket", "shear", "flux", "spawn", "retire", "push", "pop",
+    "landauer", "none", "blanket", "shear", "store", "flux", "spawn", "retire", "push", "pop",
     "law", "probe", "tune", "bundle", "budget", "grow", "primer", "lineage_proof",
     "ivc_hypernova", "every", "seed_url", "test", "seeds", "ticks", "assert",
     "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64",
     "sat8", "sat16", "sat32", "sat64", "fix16", "q15", "q12", "bam16",
-    "bool", "hv4k", "vec3", "fiber8", "leech24", "idx", "B", "KB", "MB", "s", "_" ]
+    "bool", "hv4k", "vec3", "fiber8", "leech24", "htable8", "idx", "B", "KB", "MB", "s", "_" ]
 
 def validUserIdent (s : String) : Bool :=
   validDeclIdent s && !(declKeywords.contains s)
@@ -184,6 +184,7 @@ def parseDeclTy : Nat → List (Spanned DeclToken) → BitVec 64 → CheckM (POu
           | "bool" => .ok (.bool, rest, cov)
           | "hv4k" => .ok (.hv4k, rest, cov)
           | "leech24" => .ok (.leech24, rest, cov)
+          | "htable8" => .ok (.htable8, rest, cov)
           | "vec3" =>
               match rest with
               | ⟨.lt, _⟩ :: r => do
@@ -486,7 +487,8 @@ def parseDeclAtomF : Nat → List (Spanned DeclToken) → BitVec 64 → CheckM (
                     parsePostfixF fuel (.call (spanJoin sp0 rSp) (s ++ "__" ++ fn) args) r2 c1
                   else failUnexpected ts "qualified call"
               | ⟨.lparen, lSp⟩ :: r =>
-                  if validUserIdent s then do
+                  -- The pool-capacity keyword is also the numeric max intrinsic.
+                  if validUserIdent s || s == "max" then do
                     let (args, r1, c1) ← parseExprArgsF fuel lSp r cov
                     let (rSp, r2) ← expectClose lSp .rparen ")" r1
                     parsePostfixF fuel (.call (spanJoin sp0 rSp) s args) r2 c1
@@ -640,6 +642,14 @@ def parseDynStmtF : Nat → List (Spanned DeclToken) → BitVec 64 → CheckM (P
           let (rhs, r3, c3) ← parseDeclExprF fuel 0 r2 c2
           let (sSp, r4) ← expectTok .semi "`;`" r3
           .ok (.shear (spanJoin sp0 sSp) tgt op rhs, r4, c3 ||| covBit 35)
+      | ⟨.ident "store", sp0⟩ :: ⟨.ident f, fSp⟩ :: ⟨.lbracket, lSp⟩ :: ⟨.ident u, _⟩ :: rest =>
+          if validUserIdent f && validUserIdent u then do
+            let (_, r1) ← expectClose lSp .rbracket "]" rest
+            let (_, r1') ← expectTok .assign "`=`" r1
+            let (q, r2, c2) ← parseDeclExprF fuel 0 r1' cov
+            let (sSp, r3) ← expectTok .semi "`;`" r2
+            .ok (.store (spanJoin sp0 sSp) f u q, r3, c2 ||| covBit 56)
+          else CheckM.fail "E1002" fSp "invalid identifier in `store`"
       | ⟨.ident "flux", sp0⟩ :: ⟨.ident f, fSp⟩ :: ⟨.lbracket, lSp⟩ :: ⟨.ident u, _⟩ ::
         ⟨.arrow, _⟩ :: ⟨.ident v, _⟩ :: rest =>
           if validUserIdent f && validUserIdent u && validUserIdent v then do
@@ -965,6 +975,23 @@ def parseTestAssertsF : Nat → Span → List (Spanned DeclToken) → BitVec 64 
           .ok (e :: more, r2, c2)
       | _ => failUnexpected ts "`assert` statement"
 
+/-- An integer fills the field. A point initializer addresses the declared
+    storage domain, so a Morton index always means a Morton cell. -/
+def parseFieldInit (ty : DeclTy) (ts : List (Spanned DeclToken)) :
+    CheckM (Nat × Option Nat × Option String × List (Spanned DeclToken)) :=
+  match ts with
+  | ⟨.num n,_⟩ :: rest => .ok (n,none,none,rest)
+  | ⟨.ident "packed",_⟩ :: ⟨.lparen,s⟩ :: ⟨.str hex,_⟩ :: rest => do
+    let (_,tail) ← expectClose s .rparen ")" rest
+    return (0,none,some hex,tail)
+  | ⟨.ident "at",_⟩ :: ⟨.lparen,s⟩ :: ⟨.num i,_⟩ :: ⟨.comma,_⟩ :: ⟨.num n,_⟩ :: rest => do
+    let (_,tail) ← expectClose s .rparen ")" rest
+    return (n,some i,none,tail)
+  | ⟨.minus,_⟩ :: ⟨.num n,_⟩ :: rest =>
+    if ty == .i32 && n ≤ 2147483648 then .ok ((4294967296 - n) % 4294967296,none,none,rest)
+    else failUnexpected ts "a negative i32 initializer in -2147483648..0"
+  | _ => failUnexpected ts "an integer, `at(index, value)` or `packed(hex-string)`"
+
 /-- Parse optional `@sensorium` / `@mind` / `@actuator` / `@world` / `@clk` suffix tags,
     rejecting duplicate clock or duplicate blanket tags with `E1002`. -/
 def parseStateAnnotations (ts : List (Spanned DeclToken)) :
@@ -1037,6 +1064,12 @@ def parseImportDeclF (fuel : Nat) (ts : List (Spanned DeclToken)) (cov : BitVec 
       let (sSp, r3) ← expectTok .semi "`;`" r2
       .ok ({ path := path, alias := al, args := args, span := spanJoin sp0 sSp }, r3, c2)
   | _ => failUnexpected ts "`import \"...\" as Alias;`"
+
+/-- A snapshot function can read committed public fields but may only
+    be called from another snapshot function or the observer. -/
+def stepAccess : List (Spanned DeclToken) → Bool × List (Spanned DeclToken)
+  | ⟨.at, _⟩ :: ⟨.ident "snapshot", _⟩ :: tail => (true,tail)
+  | rest => (false,rest)
 
 /-- Parse one top-level `WorldItem`. -/
 def parseWorldItemF (fuel : Nat) (ts : List (Spanned DeclToken)) (cov : BitVec 64) : CheckM (POut WorldItem) :=
@@ -1151,14 +1184,12 @@ def parseWorldItemF (fuel : Nat) (ts : List (Spanned DeclToken)) (cov : BitVec 6
       let (_, r3) ← expectTok .colon "`:`" r2'
       let (ty, r4, c4) ← parseDeclTy fuel r3 c2
       let (_, r4') ← expectTok .assign "`=`" r4
-      match r4' with
-      | ⟨.num initVal, _⟩ :: r5 => do
-          let (clkOpt, bk, r5') ← parseStateAnnotations r5
-          let (sSp, r6) ← expectTok .semi "`;`" r5'
-          .ok (.fieldDecl { name := nm, indexSet := dom, ty := ty, initVal := initVal,
-                            clk := clkOpt, blanket := bk, span := spanJoin sp0 sSp },
-               r6, c4 ||| covBit 12)
-      | _ => failUnexpected r4' "field initial value integer"
+      let (initVal, site, hex, r5) ← parseFieldInit ty r4'
+      let (clkOpt, bk, r5') ← parseStateAnnotations r5
+      let (sSp, r6) ← expectTok .semi "`;`" r5'
+      .ok (.fieldDecl { name := nm, indexSet := dom, ty := ty, initVal := initVal, initAt := site, initHex := hex,
+                        clk := clkOpt, blanket := bk, span := spanJoin sp0 sSp },
+           r6, c4 ||| covBit 12)
   | ⟨.ident "channel", sp0⟩ :: rest => do
       let ((nm, _), r1, c1) ← parseUserIdent rest cov
       let (lSp, r1') ← expectTok .lbracket "`[`" r1
@@ -1249,7 +1280,8 @@ def parseWorldItemF (fuel : Nat) (ts : List (Spanned DeclToken)) (cov : BitVec 6
                r6, c5 ||| covBit 17)
       | _ => failUnexpected r2' "active range `min .. max`"
   | ⟨.ident "step", sp0⟩ :: rest => do
-      let ((nm, _), r1, c1) ← parseUserIdent rest cov
+      let mode := stepAccess rest
+      let ((nm, _), r1, c1) ← parseUserIdent mode.2 cov
       let (lp, r1') ← expectTok .lparen "`(`" r1
       let (ps, r2, c2) ← parseStepParamsF fuel lp r1' c1
       let (_, r2') ← expectClose lp .rparen ")" r2
@@ -1258,7 +1290,7 @@ def parseWorldItemF (fuel : Nat) (ts : List (Spanned DeclToken)) (cov : BitVec 6
       let (lb, r4') ← expectTok .lbrace "`{`" r4
       let (body, r5, c5) ← parseDeclExprF fuel 0 r4' c4
       let (rb, r6) ← expectClose lb .rbrace "}" r5
-      .ok (.stepDecl { name := nm, params := ps, retTy := rty, body := body, span := spanJoin sp0 rb },
+      .ok (.stepDecl { name := nm, snapshot := mode.1, params := ps, retTy := rty, body := body, span := spanJoin sp0 rb },
            r6, c5 ||| covBit 18)
   | ⟨.ident "dynamics", sp0⟩ :: rest => do
       let ((nm, _), r1, c1) ← parseUserIdent rest cov
@@ -1446,6 +1478,17 @@ def parseSourceUnitF : Nat → SourceUnit → List (Spanned DeclToken) → BitVe
       | ⟨.ident "import", _⟩ :: _ => do
           let (imp, r1, c1) ← parseImportDeclF fuel ts cov
           parseSourceUnitF fuel { acc with imports := acc.imports ++ [imp] } r1 c1
+      -- Explicitly opt a runnable world into normal, namespaced imports.
+      -- Both views use exactly the same item list and source spans. A plain
+      -- world remains non-importable. In particular, there is no implicit
+      -- visibility change for a private experiment or a held-out world.
+      | ⟨.ident "module", _⟩ :: ws@(⟨.ident "world", sp0⟩ :: _) =>
+          if acc.world.isSome then
+            CheckM.fail "E1002" sp0 "at most one `world` declaration is allowed per source unit"
+          else do
+            let (w, r1, c1) ← parseDeclProgF fuel ws cov
+            let md : ModuleDecl := {name := w.name, items := w.items, span := w.span}
+            parseSourceUnitF fuel {acc with world := some w, modules := acc.modules ++ [md]} r1 c1
       | ⟨.ident "module", _⟩ :: _ => do
           let (md, r1, c1) ← parseModuleDeclF fuel ts cov
           parseSourceUnitF fuel { acc with modules := acc.modules ++ [md] } r1 c1
@@ -1466,9 +1509,12 @@ def declSpanParse (bs : ByteArray) : CheckM (DeclProg × BitVec 64) := do
   | [] => .ok (prog, cov)
   | t :: _ => CheckM.fail "E1002" t.span s!"unexpected trailing token {repr t.val} after `world`"
 
-/-- End-to-end spanned parser for a `.Wrela 2.0` source file (`SourceUnit`). -/
-def declSpanParseUnit (path : String) (bs : ByteArray) : CheckM (SourceUnit × BitVec 64) := do
-  let toks ← declSpanLex bs
+/-- Assign disjoint byte intervals when linking multiple source units.
+    By default offsets refer to the start of the given file. -/
+def declSpanParseUnit (path : String) (bs : ByteArray) (base : Nat := 0) :
+    CheckM (SourceUnit × BitVec 64) := do
+  let input := byteList bs
+  let toks ← declSpanLexListF input.length base input
   let fuel := toks.length * 8 + 64
   let (unit, rem, cov) ← parseSourceUnitF fuel { path := path } toks 0#64
   match rem with

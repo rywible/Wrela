@@ -153,6 +153,7 @@ def declTyTag : DeclTy → String
   | .bool => "bool"
   | .hv4k => "hv4k"
   | .leech24 => "leech24"
+  | .htable8 => "htable8"
   | .vec3 inner => s!"vec3<{declTyTag inner}>"
   | .fiber8 inner => s!"fiber8<{declTyTag inner}>"
   | .idx dom => s!"idx<{dom}>"

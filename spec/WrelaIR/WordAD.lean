@@ -30,16 +30,13 @@ private def opNode (code : WordBin) (s : Bool) (a b : Nat) (x y : Node) : Option
       let scale : Rat := 2^(y.value.toNat % 32)
       pure [(a, if code == .shr then 1/scale else scale)]
     | .eq | .ne | .lt | .le | .gt | .ge => some []
-    | .band | .bxor | .bor => none
+    | .udiv | .band | .bxor | .bor => none
   return {value,active := true,terms}
 
-private def evaluate (ops : List WordOp) (lane : Nat) (state : Columns W)
-    (redirect : Columns Nat := []) : Option (Array Node) := do
-  let mut regs := #[]
-  for (op,i) in ops.zipIdx do
-    if let some off := redirect.lookup i then
-      regs := regs.push {value := ← state.lookup off}
-      continue
+private def evaluateAt (ops : List (WordOp × Nat)) (count lane : Nat) (state : Columns W) :
+    Option (Array Node) := do
+  let mut regs := Array.replicate count (default : Node)
+  for (op,i) in ops do
     let v ← match op with
       | .literal n => pure {value := BitVec.ofNat 32 n : Node}
       | .load off => pure {value := ← state.lookup off, active := true, input := some off}
@@ -50,8 +47,11 @@ private def evaluate (ops : List WordOp) (lane : Nat) (state : Columns W)
         let chosen ← regs[j]?
         pure {value := chosen.value,active := chosen.active,terms := [(j,1)]}
       | _ => none
-    regs := regs.push v
+    regs := regs.set! i v
   return regs
+
+private def evaluate (ops : List WordOp) (lane : Nat) (state : Columns W) : Option (Array Node) :=
+  evaluateAt ops.zipIdx ops.length lane state
 
 private def jvp (tape : Array Node) (dx : Columns Rat) : Option (Array Rat) := do
   let mut d := #[]
@@ -80,12 +80,13 @@ private def vjp (tape : Array Node) (seed : Columns Rat) (residual : Columns Rat
 
 /-- Each update must be an additive shear. A prior shear output can
     be read from memory, but the overwritten entering value cannot. -/
-private structure Undo where
+structure Undo where
   off : Nat
   rhs : Nat
-  redirect : Columns Nat
+  ops : List (WordOp × Nat)
 
 private def inverse (r : WordRegion) : Option (List Undo) := do
+  guard (r.writes.map Prod.fst).Nodup
   let mut rules := []
   for ((off,target),i) in r.writes.zipIdx do
     let .binary .add _ old rhs ← r.ops[target]? | none
@@ -93,19 +94,24 @@ private def inverse (r : WordRegion) : Option (List Undo) := do
     let pending := r.writes.drop (i+1)
     let redirect := pending.map fun (a,b) => (b,a)
     let mut required := [rhs]
+    let mut ops := []
     for (op,j) in r.ops.zipIdx.reverse do
-      if required.contains j && (redirect.lookup j).isNone then
+      unless required.contains j do continue
+      if let some src := redirect.lookup j then
+        ops := (WordOp.load src,j) :: ops
+      else
         if let .load src := op then
           guard (src != off && (pending.lookup src).isNone)
         required := operands op ++ required
-    rules := {off,rhs,redirect : Undo} :: rules
+        ops := (op,j) :: ops
+    rules := {off,rhs,ops : Undo} :: rules
   return rules.reverse
 
-private def restore (r : WordRegion) (rules : List Undo) (lane : Nat) (endState : Columns W) :
+private def restore (rules : List Undo) (lane : Nat) (endState : Columns W) :
     Option (Columns W) := do
   let mut state := endState
   for rule in rules do
-    let regs ← evaluate r.ops lane state rule.redirect
+    let regs ← evaluateAt rule.ops (rule.rhs+1) lane state
     let old := (← state.lookup rule.off) - (← regs[rule.rhs]?).value
     state := (rule.off,old) :: state.filter (·.1 != rule.off)
   return state
@@ -116,6 +122,7 @@ structure Evidence where
   gradients : List (Nat × Rat) := []
   finalState : Mem
   recovered : Nat := 0
+  lanesRev : List (BitVec 32 × List (Nat × Rat)) := []
 
 private def laneTrace (r : WordRegion) (rules : List Undo) (objective : Graph) (output : Nat)
     (initial : Columns W) (lane ticks : Nat) (prior : Evidence) : Option Evidence := do
@@ -134,7 +141,7 @@ private def laneTrace (r : WordRegion) (rules : List Undo) (objective : Graph) (
   let tangent ← (← jvp probe dx)[output]?
   let mut grad ← vjp probe [(output,1)] []
   for _ in [:ticks] do
-    let prev ← restore r rules lane x
+    let prev ← restore rules lane x
     let tape ← evaluate r.ops lane prev
     let mut seed := []
     for (off,i) in r.writes do
@@ -146,13 +153,23 @@ private def laneTrace (r : WordRegion) (rules : List Undo) (objective : Graph) (
   guard (grad.foldl (fun acc g => acc+g.2) 0 == tangent)
   let gradients := grad.foldl (fun g x => add g x.1 x.2) prior.gradients
   return {loss := prior.loss + score,tangent := prior.tangent + tangent,gradients,
-          finalState := result,recovered := prior.recovered+ticks}
+          finalState := result,recovered := prior.recovered+ticks,
+          lanesRev := (score,grad) :: prior.lanesRev}
 
-def check (p : ParProg) (rs : List WordRegion) (ticks : Nat) : Option Evidence := do
+structure Model where
+  region : WordRegion
+  objective : Graph
+  output : Nat
+  offsets : List Nat
+  rules : List Undo
+
+/-- Extract the same-lane additive objective once for the exact rational
+    interpreter and for construction of the integral reverse program. -/
+def model (p : ParProg) (rs : List WordRegion) : Option Model := do
   let [r] := rs | none
   let [probe] := p.prog.probes | none
   let .soacReduce _ .i32 _ _ .add (.lit _ .i32 _ _ 0) (.forExpr _ .i32 _ _ lane dom expr) := probe.expr | none
-  guard (ticks > 0 && r.period == 1 && !r.writes.isEmpty && r.edges == 0 &&
+  guard (r.card > 0 && r.wellScoped && r.always && !r.writes.isEmpty && r.edges == 0 &&
     r.effect.guardReg.isNone && r.effect.stores.isEmpty && r.effect.stream.isNone &&
     r.effect.ports.isEmpty && p.layout.holdSlots.isEmpty &&
     domainCardOf p.prog.env dom == some r.card && (p.prog.env.findPool dom).isNone)
@@ -161,6 +178,11 @@ def check (p : ParProg) (rs : List WordRegion) (ticks : Nat) : Option Evidence :
   guard (offsets.all fun off => p.layout.columns.any fun c =>
     c.seg == .state && c.off == off && c.card == r.card && c.elemTy == .i32 && c.elemBytes == 4)
   let rules ← inverse r
+  return ⟨r,objective,output,offsets,rules⟩
+
+def check (p : ParProg) (rs : List WordRegion) (ticks : Nat) : Option Evidence := do
+  guard (ticks > 0)
+  let ⟨r,objective,output,offsets,rules⟩ ← model p rs
   let m := initDeclMem p.prog p.layout
   let mut evidence : Evidence := {finalState := m}
   for i in [:r.card] do

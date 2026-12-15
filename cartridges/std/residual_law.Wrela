@@ -1,0 +1,55 @@
+// Private sparse Boolean polynomials, one byte of output per input mask.
+// Each nonzero word encodes (coefficient << 8) | conjunction. The empty
+// conjunction is true. A zero coefficient contributes nothing.
+module ResidualLaw<index Agent> {
+  field terms[Agent] : fiber8<i32> = 0 @mind;
+  field overflow[Agent] : i32 = 0 @mind;
+  field pending[Agent] : i32 = 0 @mind;
+  field forecast[Agent] : i32 = 0 @mind;
+  field stage[Agent] : i32 = 0 @mind;
+  field refuted[Agent] : i32 = 0 @mind;
+  field misses[Agent] : i32 = 0 @mind;
+  field switches[Agent] : i32 = 0 @actuator;
+
+  step apply_term(word: i32, x: i32) -> i32 {
+    let mask = word & 255;
+    if (x & mask) == mask { word >> 8 } else { 0 }
+  }
+
+  step evaluate(bank: fiber8<i32>, x: i32) -> i32 {
+    apply_term(lane8_i32(bank, 0), x) ^ apply_term(lane8_i32(bank, 1), x) ^
+    apply_term(lane8_i32(bank, 2), x) ^ apply_term(lane8_i32(bank, 3), x) ^
+    apply_term(lane8_i32(bank, 4), x) ^ apply_term(lane8_i32(bank, 5), x) ^
+    apply_term(lane8_i32(bank, 6), x) ^ apply_term(lane8_i32(bank, 7), x)
+  }
+
+  // When probing in order of increasing degree, all proper submasks
+  // have already contributed. XOR leaves just the new coefficient.
+  step extend(bank: fiber8<i32>, x: i32, residual: i32) -> fiber8<i32> {
+    pack8_i32((residual << 8) | x, lane8_i32(bank, 0), lane8_i32(bank, 1),
+      lane8_i32(bank, 2), lane8_i32(bank, 3), lane8_i32(bank, 4),
+      lane8_i32(bank, 5), lane8_i32(bank, 6))
+  }
+
+  // Next switch combination of equal weight. Move the lowest run up
+  // one position, packing the remaining ones against the low end.
+  step successor(x: i32) -> i32 {
+    let nibble = if (x & 15) == 0 { x >> 4 } else { x };
+    let pair = if (nibble & 3) == 0 { nibble >> 2 } else { nibble };
+    let odd = if (pair & 1) == 0 { pair >> 1 } else { pair };
+    let high = x + (x & (0 - x));
+    high | ((odd ^ (odd + 1)) >> 2)
+  }
+
+  step next_probe(phase: i32, x: i32) -> i32 {
+    if phase == 0 {
+      if x == 0 { 1 } else {
+        if x == 128 { 3 } else { if x == 192 { 7 } else { successor(x) } }
+      }
+    } else {
+      if phase == 1 || phase == 2 {
+        if x == 224 { if phase == 1 { 7 } else { 0 } } else { successor(x) }
+      } else { if phase == 3 { (x + 1) & 255 } else { 0 } }
+    }
+  }
+}

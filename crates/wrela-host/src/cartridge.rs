@@ -1,5 +1,6 @@
-use crate::{MemoryLayout, WrelaHost, WrelaInstance};
+use crate::{MemoryLayout, WrelaHost, WrelaInstance, WrelaModule};
 use serde_json::Value;
+use std::{collections::VecDeque, sync::Arc};
 use wrela_abi::{CartridgeManifest, Field};
 
 impl From<wrela_abi::Layout> for MemoryLayout {
@@ -25,9 +26,15 @@ impl WrelaHost {
         manifest: CartridgeManifest,
     ) -> Result<WrelaInstance, String> {
         manifest.verify(wasm, metadata)?;
-        let mut instance = self
-            .compile(wasm)
+        self.compile(wasm)
             .map_err(|e| e.to_string())?
+            .bind_cartridge(Arc::new(manifest))
+    }
+}
+
+impl WrelaModule {
+    fn bind_cartridge(&self, manifest: Arc<CartridgeManifest>) -> Result<WrelaInstance, String> {
+        let mut instance = self
             .instantiate_with_layout(manifest.layout().into())
             .map_err(|e| e.to_string())?;
         let step = instance
@@ -39,11 +46,57 @@ impl WrelaHost {
     }
 }
 
+struct Compiled {
+    module: WrelaModule,
+    bytes: Box<[u8]>,
+    metadata: Value,
+    manifest: Arc<CartridgeManifest>,
+}
+
+/// Local to one watch worker. A hit saves compilation only. Every check
+/// gets a fresh store, memory, fuel counter and bound step function.
+#[derive(Default)]
+pub struct ModuleCache(VecDeque<Compiled>);
+
+impl ModuleCache {
+    pub fn instantiate(
+        &mut self,
+        wasm: &[u8],
+        metadata: &Value,
+        manifest: CartridgeManifest,
+    ) -> Result<(WrelaInstance, bool), String> {
+        manifest.verify(wasm, metadata)?;
+        let manifest = Arc::new(manifest);
+        if let Some(index) = self.0.iter().position(|entry| {
+            entry.bytes.as_ref() == wasm
+                && entry.metadata == *metadata
+                && entry.manifest.same_manifest(&manifest)
+        }) {
+            // Undo may be the most recent program even after many distinct
+            // edits. Keep the recency order of every other candidate.
+            let instance = self.0[index].module.bind_cartridge(manifest)?;
+            self.0.make_contiguous()[..=index].rotate_right(1);
+            return Ok((instance, true));
+        }
+        let host = WrelaHost::with_layout(manifest.layout().into()).map_err(|e| e.to_string())?;
+        let module = host.compile(wasm).map_err(|e| e.to_string())?;
+        let instance = module.bind_cartridge(manifest.clone())?;
+        self.0.truncate(3);
+        self.0.push_front(Compiled {
+            bytes: wasm.into(),
+            metadata: metadata.clone(),
+            module,
+            manifest,
+        });
+        Ok((instance, false))
+    }
+}
+
 impl WrelaInstance {
     pub fn manifest(&self) -> Result<&CartridgeManifest, String> {
         self.manifest
             .as_ref()
-            .map(|(manifest, _)| manifest)
+            .map(|(manifest, _)| manifest.as_ref())
             .ok_or_else(|| "instance has no manifest".into())
     }
     pub fn read_field<T: Field>(&self, name: &str, index: usize) -> Result<T, String> {

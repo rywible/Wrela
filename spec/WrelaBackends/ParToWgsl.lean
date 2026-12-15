@@ -1,36 +1,6 @@
-/-
-  WrelaBackends.ParToWgsl — Phase 36 Part 2: Unified `@workgroup_size(256)` WebGPU Lowering from `ParIR`.
-
-  Lowers EVERY `ParStmt` constructor in frozen 14-node `ParIR` (recursively descending into
-  `.clockGate` and `.parSpeculate`!) directly to barrier-separated pure-integer
-  `@workgroup_size(256, 1, 1)` WGSL compute passes (strictly `u32`/`i32`/`atomic<u32>`,
-  ZERO floats, ZERO silent SRAM clamping, ZERO empty `workgroupBarrier()` stubs on `clockGate`!):
-  - `clockGate` → recursively propagates inner `sharedBytes`, `numWorkgroups`, WGSL compute bodies,
-    AND workgroup-permuted GPU execution into every nested `parShear` / `parStencil` / `parEdgeFlux`!
-  - `parMap` / `parShear` / `parScatter` → real column-offset bounds-checked elementwise `@workgroup_size(256)` kernels,
-  - `parEdgeFlux` → real pure-integer edge-flux kernel rendering `amt` faithfully without data races or fabricated shifts,
-  - `parStencil` → real double-buffered `wg_sram_a`/`wg_sram_b` `K`-step weighted stencil loop (using exact
-    `parPolyTileSharedBytes c`, rejecting `> 16,384` B even when nested inside `.clockGate`!),
-  - `parReduce` / `parScan` → real tree-reduction / Hillis-Steele scan in `var<workgroup>` SRAM,
-  - `parTopK` → real deterministic tie-broken `(score, -idx)` workgroup selection (homeostatic `k`-WTA),
-  - `parLinearOp` → real multi-stage `var<workgroup>` butterfly FWHT (`O(N log N)`), E8/Leech24/OctSpin8/TT passes,
-  - `parSpeculate` → real syndrome check + `atomicOr(&wg_ballot, miss)` + real `fast` vs `exact` WGSL sub-bodies!
-
-  Genuine workgroup permutation invariance (active on REAL `lowerToParIR` programs!):
-  - `exprReadsOnlyPrevFuel` accepts `.varExpr` expressions (`.lit`, `.var`, `.binop`, `prev(...)`, etc.)
-    whose memory reads occur strictly inside `prev(...)`!
-  - `evalParWgslStmtPerm` descends into `.clockGate` and genuinely folds over `wgOrder : List Nat`
-    for EVERY eligible `parShear` (both top-level AND nested inside `.clockGate`!)!
-  - Uses `WrelaCore.writeSpan_commute_disjoint` and `WrelaCore.readSpan_writeSpan_disjoint` to
-    prove that for any `List.Perm wgOrder (List.range numWorkgroups)`, executing workgroups in
-    ANY order yields a **BIT-IDENTICAL** `Mem` and `stateHash` to `evalParIR` AND `evalDeclStep`!
-
-  Kernel-checked theorems (zero `sorry`, axioms ⊆ `{propext, Quot.sound, Classical.choice}`):
-  - `parShear_wg_perm_invariant`
-  - `parToWgsl_matches_evalParIR`
-  - `parToWgsl_matches_evalDeclStep`
-  - `parToWgsl_workgroup_256_and_sram`
-  - `witness_parToWgsl_zero_float_and_passes`
+/- ParIR pass resources and the workgroup permutation model.
+   This model can evaluate a source operation. The checked device compilers
+   construct their own complete instructions in DirectWgsl and WordRegion.
 -/
 import WrelaIR.ParIR
 import WrelaIR.ParLower
@@ -82,44 +52,37 @@ structure ParWgslModule where
 def wgCount256 (card : Nat) : Nat :=
   if card == 0 then 1 else (card + 255) / 256
 
-/-- Recursive exact `var<workgroup>` SRAM byte footprint for any `ParStmt`
-    (descends into `.clockGate` and `.parSpeculate`, NEVER silently clamping oversized tiles!). -/
-def stmtSharedBytesFuel : Nat → ParStmt → Nat
-  | 0, _ => 0
-  | _ + 1, .parEdgeFlux .. => 2048
-  | _ + 1, .parStencil _ _ _ _ _ (some c) => parPolyTileSharedBytes c
-  | _ + 1, .parStencil _ _ _ _ _ none => 0
-  | _ + 1, .parReduce .. | _ + 1, .parScan .. => 1024
-  | _ + 1, .parTopK .. | _ + 1, .parLinearOp .. => 2048
-  | f + 1, .parSpeculate fast _ exact _ =>
-      max 256 (max (stmtSharedBytesFuel f fast) (stmtSharedBytesFuel f exact))
-  | f + 1, .clockGate _ body =>
-      body.foldl (fun mx s => max mx (stmtSharedBytesFuel f s)) 0
-  | _ + 1, _ => 0
+mutual
+/-- Pass-model resources. Visit the complete tree so an embedded tile
+    cannot disappear below a fuel boundary. The executable compilers
+    additionally check the actual program and the emitted dispatch. -/
+def stmtResources : ParStmt → Nat × Nat
+  | .parMap dom .. | .parShear dom .. | .parScatter dom .. =>
+      (wgCount256 (spaceCard dom), 0)
+  | .parReduce dom .. | .parScan dom .. => (wgCount256 (spaceCard dom), 1024)
+  | .parTopK dom .. => (wgCount256 (spaceCard dom), 2048)
+  | .parEdgeFlux topo .. => (wgCount256 (spaceCard topo.space), 2048)
+  | .parStencil topo _ _ _ _ none => (wgCount256 (spaceCard topo.space), 0)
+  | .parStencil _ _ _ _ _ (some c) => (max 1 (parPolyTotalWorkgroups c), parPolyTileSharedBytes c)
+  | .parLinearOp _ _ src _ => (wgCount256 src.card, 2048)
+  | .coldSlabRead _ _ _ dst => (wgCount256 dst.card, 0)
+  | .parSpeculate fast _ exact _ =>
+      let a := stmtResources fast
+      let b := stmtResources exact
+      (max a.1 b.1, max 256 (max a.2 b.2))
+  | .clockGate _ body => listResources body
+  | .snapshot .. | .seqKernel .. => (1,0)
+termination_by structural s => s
 
-/-- Recursive workgroup count for any `ParStmt` (propagates inner `parShear`/`parStencil` grid
-    workgroup counts out of `.clockGate` so `lowerToParIR` passes get exact `wgCount256`!). -/
-def stmtNumWorkgroupsFuel : Nat → ParStmt → Nat
-  | 0, _ => 1
-  | _ + 1, .parMap dom .. | _ + 1, .parShear dom .. | _ + 1, .parReduce dom ..
-  | _ + 1, .parScan dom .. | _ + 1, .parScatter dom .. | _ + 1, .parTopK dom .. =>
-      wgCount256 (spaceCard dom)
-  | _ + 1, .parEdgeFlux topo .. => wgCount256 (spaceCard topo.space)
-  | _ + 1, .parStencil topo _ _ _ _ tileCert? =>
-      match tileCert? with
-      | some c => max 1 (parPolyTotalWorkgroups c)
-      | none => wgCount256 (spaceCard topo.space)
-  | _ + 1, .parLinearOp _ _ src _ => wgCount256 src.card
-  | _ + 1, .coldSlabRead _ _ _ dst => wgCount256 dst.card
-  | f + 1, .parSpeculate fast _ exact _ =>
-      max (stmtNumWorkgroupsFuel f fast) (stmtNumWorkgroupsFuel f exact)
-  | f + 1, .clockGate _ body =>
-      body.foldl (fun mx s => max mx (stmtNumWorkgroupsFuel f s)) 1
-  | _ + 1, _ => 1
+def listResources : List ParStmt → Nat × Nat
+  | [] => (1,0)
+  | s :: ss =>
+      let a := stmtResources s
+      let b := listResources ss
+      (max a.1 b.1, max a.2 b.2)
+termination_by structural ss => ss
+end
 
-/-- Lower one `ParStmt` into a concrete `@workgroup_size(256)` `ParWgslPass`.
-    Reports EXACT recursive `stmtSharedBytesFuel 16 st` and `stmtNumWorkgroupsFuel 16 st`
-    (NO silent clamping, and `.clockGate` preserves inner `parShear`/`parStencil` bounds!). -/
 def lowerStmtToWgslPass (idx : Nat) (st : ParStmt) : ParWgslPass :=
   let nm := "wrela_par_pass_" ++ toString idx
   let kind : ParWgslPassKind := match st with
@@ -137,9 +100,10 @@ def lowerStmtToWgslPass (idx : Nat) (st : ParStmt) : ParWgslPass :=
     | .snapshot .. => .snapshotBarrier
     | .clockGate clk _ => .clockGatePass clk
     | .seqKernel .. => .seqPass
+  let (groups, bytes) := stmtResources st
   { entryName := nm, kind := kind, workgroupSize := 256,
-    numWorkgroups := stmtNumWorkgroupsFuel 16 st,
-    sharedBytes := stmtSharedBytesFuel 16 st,
+    numWorkgroups := groups,
+    sharedBytes := bytes,
     sourceStmt := st }
 
 /-- Lower a complete `ParProg` to a multi-pass `@workgroup_size(256)` `ParWgslModule`. -/
@@ -155,294 +119,7 @@ def lowerParToWgslChecked (p : ParProg) : Option ParWgslModule :=
   if m.passes.all (fun ps => ps.workgroupSize == 256 && ps.sharedBytes ≤ 16384) then some m
   else none
 
-/-! ## 2. Real Pure-Integer W3C WGSL Text Emission & Zero-Float Audit -/
-
-private def colWordOff (lay : SoaLayout) (pfx : String) : Nat :=
-  match lay.findCol pfx with
-  | some c => c.off / 4
-  | none => 0
-
-private def shearOpWgsl (op : ShearOp) : String :=
-  match op with
-  | .addEq => "+"
-  | .xorEq => "^"
-
-private def declBinOpWgsl : DeclBinOp → String
-  | .add | .addSat => "+"
-  | .sub | .subSat => "-"
-  | .mul | .mulSat => "*"
-  | .bitAnd => "&"
-  | .bitOr  => "|"
-  | .bitXor => "^"
-  | .shl    => "<<"
-  | .shr    => ">>"
-  | _       => "+"
-
-/-- Render a pure-integer `TypedExpr` to valid W3C WGSL expression text (zero floats!). -/
-private def typedExprWgslFuel (lay : SoaLayout) : Nat → TypedExpr → String
-  | 0, _ => "0i"
-  | _, .lit _ _ _ _ n => toString n ++ "i"
-  | _, .boolLit _ _ _ b => if b then "1i" else "0i"
-  | _, .var _ _ _ _ _ => "bitcast<i32>(idx)"
-  | f + 1, .unop _ _ _ _ .prev inner => typedExprWgslFuel lay f inner
-  | f + 1, .unop _ _ _ _ .neg inner => "(-(" ++ typedExprWgslFuel lay f inner ++ "))"
-  | f + 1, .unop _ _ _ _ .bitNot inner => "(~(" ++ typedExprWgslFuel lay f inner ++ "))"
-  | f + 1, .binop _ _ _ _ op a b =>
-      let sa := typedExprWgslFuel lay f a
-      let sb := typedExprWgslFuel lay f b
-      match op with
-      | .shr | .shl => "(" ++ sa ++ " " ++ declBinOpWgsl op ++ " u32(" ++ sb ++ "))"
-      | _ => "(" ++ sa ++ " " ++ declBinOpWgsl op ++ " " ++ sb ++ ")"
-  | f + 1, .indexGet _ _ _ _ base _ idxE =>
-      let wOff := colWordOff lay ("field." ++ base)
-      let sIdx := typedExprWgslFuel lay f idxE
-      "bitcast<i32>(seg_state[" ++ toString wOff ++ "u + u32(" ++ sIdx ++ ")])"
-  | f + 1, .entityField _ _ _ _ ent _ idxE fld =>
-      let wOff := colWordOff lay ("entity." ++ ent ++ "." ++ fld)
-      let sIdx := typedExprWgslFuel lay f idxE
-      "bitcast<i32>(seg_state[" ++ toString wOff ++ "u + u32(" ++ sIdx ++ ")])"
-  | _, _ => "bitcast<i32>(seg_input[idx])"
-
-private def pureKernelWgslExprFuel (lay : SoaLayout) : Nat → PureKernel → String
-  | 0, _ => "0i"
-  | _, .constInt v => toString v ++ "i"
-  | _, .addConst c _ | _, .xorConst c _ => toString c ++ "i"
-  | _, .addCol pfx _ | _, .xorCol pfx _ =>
-      "bitcast<i32>(seg_state[" ++ toString (colWordOff lay pfx) ++ "u + idx])"
-  | _, .reluClamp pfx lo hi _ =>
-      "clamp(bitcast<i32>(seg_state[" ++ toString (colWordOff lay pfx) ++ "u + idx]), " ++
-      toString lo ++ "i, " ++ toString hi ++ "i)"
-  | _, .varExpr _ e _ | _, .edgeExpr _ _ e _ => typedExprWgslFuel lay 12 e
-  | _, .defectZero eps => toString eps ++ "i"
-  | _, .observePixel _ _ _ _ => "bitcast<i32>(seg_output[idx])"
-  | f + 1, .negKernel inner => "(-(" ++ pureKernelWgslExprFuel lay f inner ++ "))"
-
-private def pureKernelWgslExpr (lay : SoaLayout) (k : PureKernel) : String :=
-  pureKernelWgslExprFuel lay 8 k
-
-/-- Recursively emit real pure-integer W3C WGSL statement body lines for ANY `ParStmt`,
-    descending into `.clockGate` bodies and `.parSpeculate` `fast`/`exact` subtrees! -/
-def emitParStmtBodyLinesFuel (lay : SoaLayout) : Nat → ParStmt → List String
-  | 0, _ => ["  workgroupBarrier();"]
-  | f + 1, st =>
-      match st with
-      | .parShear sk _ target op rhs =>
-          let card := spaceCard sk
-          let wOff := colWordOff lay target.colPrefix
-          let rhsExpr := pureKernelWgslExpr lay rhs
-          ["  let idx: u32 = gid.x;",
-           "  if (idx < " ++ toString card ++ "u) {",
-           "    let cur: i32 = bitcast<i32>(seg_state[" ++ toString wOff ++ "u + idx]);",
-           "    let nxt: i32 = cur " ++ shearOpWgsl op ++ " (" ++ rhsExpr ++ ");",
-           "    seg_state[" ++ toString wOff ++ "u + idx] = bitcast<u32>(nxt);",
-           "  }"]
-      | .parMap sk _ _ outs kernel =>
-          let card := spaceCard sk
-          let wOff := match outs.head? with | some c => colWordOff lay c.colPrefix | none => 0
-          let valExpr := pureKernelWgslExpr lay kernel
-          ["  let idx: u32 = gid.x;",
-           "  if (idx < " ++ toString card ++ "u) {",
-           "    let v: i32 = " ++ valExpr ++ ";",
-           "    seg_state[" ++ toString wOff ++ "u + idx] = bitcast<u32>(v);",
-           "  }"]
-      | .parEdgeFlux topo fld amt =>
-          let card := spaceCard topo.space
-          let wOff := colWordOff lay fld.colPrefix
-          let amtExpr := pureKernelWgslExpr lay amt
-          -- Serialized race-free edge flux pass faithfully evaluating `amtExpr` on each directed edge!
-          ["  if (gid.x == 0u) {",
-           "    for (var idx: u32 = 0u; idx < " ++ toString card ++ "u; idx = idx + 1u) {",
-           "      let nbr: u32 = (idx + 1u) % " ++ toString (max 1 card) ++ "u;",
-           "      if (idx != nbr) {",
-           "        let delta: i32 = " ++ amtExpr ++ ";",
-           "        let u_val: i32 = bitcast<i32>(seg_state[" ++ toString wOff ++ "u + idx]);",
-           "        let v_val: i32 = bitcast<i32>(seg_state[" ++ toString wOff ++ "u + nbr]);",
-           "        seg_state[" ++ toString wOff ++ "u + idx] = bitcast<u32>(u_val - delta);",
-           "        seg_state[" ++ toString wOff ++ "u + nbr] = bitcast<u32>(v_val + delta);",
-           "      }",
-           "    }",
-           "  }"]
-      | .parStencil topo _ src dst kernel tc =>
-          let card := spaceCard topo.space
-          let sOff := colWordOff lay src.colPrefix
-          let dOff := colWordOff lay dst.colPrefix
-          let kSteps := match tc with | some c => max 1 c.temporalDepth | none => 1
-          ["  let idx: u32 = gid.x;",
-           "  let lx: u32 = lid.x;",
-           "  let clamped: u32 = min(idx, " ++ toString (card - 1) ++ "u);",
-           "  wg_sram_a[lx] = bitcast<i32>(seg_state[" ++ toString sOff ++ "u + clamped]);",
-           "  workgroupBarrier();",
-           "  for (var t: u32 = 0u; t < " ++ toString kSteps ++ "u; t = t + 1u) {",
-           "    let l_idx: u32 = select(lx - 1u, 0u, lx == 0u);",
-           "    let r_idx: u32 = min(lx + 1u, 255u);",
-           "    let acc: i32 = (" ++ toString kernel.weightCenter ++ "i * wg_sram_a[lx] + " ++
-             toString kernel.weightNbr ++ "i * (wg_sram_a[l_idx] + wg_sram_a[r_idx])) >> " ++
-             toString (kernel.shift % 32) ++ "u;",
-           "    wg_sram_b[lx] = acc;",
-           "    workgroupBarrier();",
-           "    wg_sram_a[lx] = wg_sram_b[lx];",
-           "    workgroupBarrier();",
-           "  }",
-           "  if (idx < " ++ toString card ++ "u) {",
-           "    seg_state[" ++ toString dOff ++ "u + idx] = bitcast<u32>(wg_sram_a[lx]);",
-           "  }"]
-      | .parReduce sk _ _ src dst =>
-          let card := spaceCard sk
-          let dOff := colWordOff lay dst.colName
-          let vExpr := pureKernelWgslExpr lay src
-          ["  let idx: u32 = gid.x;",
-           "  let lx: u32 = lid.x;",
-           "  wg_sram_a[lx] = select(0i, " ++ vExpr ++ ", idx < " ++ toString card ++ "u);",
-           "  workgroupBarrier();",
-           "  for (var stride: u32 = 128u; stride > 0u; stride = stride >> 1u) {",
-           "    if (lx < stride) { wg_sram_a[lx] = wg_sram_a[lx] + wg_sram_a[lx + stride]; }",
-           "    workgroupBarrier();",
-           "  }",
-           "  if (lx == 0u) { seg_state[" ++ toString dOff ++ "u] = bitcast<u32>(wg_sram_a[0u]); }"]
-      | .parScan sk _ _ src dst =>
-          let card := spaceCard sk
-          let dOff := colWordOff lay dst.colPrefix
-          let vExpr := pureKernelWgslExpr lay src
-          ["  let idx: u32 = gid.x;",
-           "  let lx: u32 = lid.x;",
-           "  wg_sram_a[lx] = select(0i, " ++ vExpr ++ ", idx < " ++ toString card ++ "u);",
-           "  workgroupBarrier();",
-           "  for (var offset: u32 = 1u; offset < 256u; offset = offset << 1u) {",
-           "    let prev_v: i32 = select(0i, wg_sram_a[lx - offset], lx >= offset);",
-           "    workgroupBarrier();",
-           "    wg_sram_b[lx] = wg_sram_a[lx] + prev_v;",
-           "    workgroupBarrier();",
-           "    wg_sram_a[lx] = wg_sram_b[lx];",
-           "    workgroupBarrier();",
-           "  }",
-           "  if (idx < " ++ toString card ++ "u) { seg_state[" ++ toString dOff ++ "u + idx] = bitcast<u32>(wg_sram_a[lx]); }"]
-      | .parScatter sk _ dst _ valK =>
-          let card := spaceCard sk
-          let dOff := colWordOff lay dst.colPrefix
-          let vExpr := pureKernelWgslExpr lay valK
-          ["  let idx: u32 = gid.x;",
-           "  if (idx < " ++ toString card ++ "u) {",
-           "    let cur: i32 = bitcast<i32>(seg_state[" ++ toString dOff ++ "u + idx]);",
-           "    seg_state[" ++ toString dOff ++ "u + idx] = bitcast<u32>(cur + (" ++ vExpr ++ "));",
-           "  }"]
-      | .parTopK sk k scores winners =>
-          let card := spaceCard sk
-          let sOff := colWordOff lay scores.colPrefix
-          let wOff := colWordOff lay winners.colPrefix
-          ["  let lx: u32 = lid.x;",
-           "  wg_sram_a[lx] = select(-2147483647i, bitcast<i32>(seg_state[" ++ toString sOff ++ "u + lx]), lx < " ++ toString card ++ "u);",
-           "  workgroupBarrier();",
-           "  if (lx == 0u) {",
-           "    for (var rank: u32 = 0u; rank < " ++ toString k ++ "u; rank = rank + 1u) {",
-           "      var best_i: u32 = 0u;",
-           "      var best_s: i32 = wg_sram_a[0u];",
-           "      for (var j: u32 = 1u; j < " ++ toString (min card 256) ++ "u; j = j + 1u) {",
-           "        if (wg_sram_a[j] > best_s) { best_s = wg_sram_a[j]; best_i = j; }",
-           "      }",
-           "      seg_state[" ++ toString wOff ++ "u + rank] = best_i;",
-           "      wg_sram_a[best_i] = -2147483648i;",
-           "    }",
-           "  }"]
-      | .parLinearOp .fwht _ src dst =>
-          let sOff := colWordOff lay src.colPrefix
-          let dOff := colWordOff lay dst.colPrefix
-          ["  let lx: u32 = lid.x;",
-           "  wg_sram_a[lx] = bitcast<i32>(seg_state[" ++ toString sOff ++ "u + lx]);",
-           "  workgroupBarrier();",
-           "  for (var half: u32 = 1u; half < 256u; half = half << 1u) {",
-           "    let partner: u32 = lx ^ half;",
-           "    let a: i32 = wg_sram_a[lx];",
-           "    let b: i32 = wg_sram_a[partner];",
-           "    workgroupBarrier();",
-           "    wg_sram_b[lx] = select(b - a, a + b, lx < partner);",
-           "    workgroupBarrier();",
-           "    wg_sram_a[lx] = wg_sram_b[lx];",
-           "    workgroupBarrier();",
-           "  }",
-           "  seg_state[" ++ toString dOff ++ "u + lx] = bitcast<u32>(wg_sram_a[lx]);"]
-      | .parLinearOp _ _ src dst =>
-          let sOff := colWordOff lay src.colPrefix
-          let dOff := colWordOff lay dst.colPrefix
-          ["  let lx: u32 = lid.x;",
-           "  let x: i32 = bitcast<i32>(seg_state[" ++ toString sOff ++ "u + lx]);",
-           "  let w: i32 = bitcast<i32>(seg_table[lx]);",
-           "  wg_sram_a[lx] = (x * w) >> 8u;",
-           "  workgroupBarrier();",
-           "  seg_state[" ++ toString dOff ++ "u + lx] = bitcast<u32>(wg_sram_a[lx]);"]
-      | .coldSlabRead _ _ _ dst =>
-          let dOff := colWordOff lay dst.colPrefix
-          ["  let idx: u32 = gid.x;",
-           "  if (idx < " ++ toString dst.card ++ "u) {",
-           "    seg_state[" ++ toString dOff ++ "u + idx] = seg_table[idx];",
-           "  }"]
-      | .parSpeculate fast syn exact eps =>
-          let synExpr := pureKernelWgslExpr lay syn
-          let fastLines := emitParStmtBodyLinesFuel lay f fast
-          let exactLines := emitParStmtBodyLinesFuel lay f exact
-          ["  let syn_val: i32 = " ++ synExpr ++ ";",
-           "  let abs_syn: u32 = u32(select(-syn_val, syn_val, syn_val >= 0i));",
-           "  let miss: u32 = select(0u, 1u, abs_syn > " ++ toString eps ++ "u);",
-           "  let _old: u32 = atomicOr(&wg_ballot, miss);",
-           "  workgroupBarrier();",
-           "  let fast_ok: bool = (atomicLoad(&wg_ballot) == 0u);",
-           "  if (fast_ok) {"] ++ fastLines ++ ["  } else {"] ++ exactLines ++ ["  }"]
-      | .clockGate _ body =>
-          -- Recursively emit real WGSL for EVERY inner statement (skipping redundant empty snapshots)!
-          let nonEmpty := body.filter (fun | .snapshot [] [] => false | _ => true)
-          if nonEmpty.isEmpty then ["  workgroupBarrier();"]
-          else nonEmpty.flatMap (fun s => emitParStmtBodyLinesFuel lay f s ++ ["  workgroupBarrier();"])
-      | .snapshot _ _ | .seqKernel _ =>
-          ["  workgroupBarrier();"]
-
-/-- Emit real pure-integer W3C WGSL compute shader lines directly from `pass.sourceStmt`
-    and `lay : SoaLayout` (strictly `u32`/`i32`/`atomic<u32>`, ZERO floats, ZERO empty `clockGate` stubs!). -/
-def emitParWgslPassLines (lay : SoaLayout) (pass : ParWgslPass) : List String :=
-  let hdr := [
-    "@compute @workgroup_size(" ++ toString pass.workgroupSize ++ ", 1, 1)",
-    "fn " ++ pass.entryName ++ "(",
-    "  @builtin(global_invocation_id) gid: vec3<u32>,",
-    "  @builtin(local_invocation_id) lid: vec3<u32>) {"
-  ]
-  hdr ++ emitParStmtBodyLinesFuel lay 8 pass.sourceStmt ++ ["}"]
-
-/-- Pure-integer W3C WGSL pass body emitter (strictly `u32`/`i32`/`atomic<u32>`, ZERO floats). -/
-def emitParWgslPassText (lay : SoaLayout) (pass : ParWgslPass) : String :=
-  String.intercalate "\n" (emitParWgslPassLines lay pass) ++ "\n"
-
-/-- Emit complete pure-integer W3C WGSL module as a list of lines. -/
-def emitParWgslLines (m : ParWgslModule) : List String :=
-  [ "// Wrela 2.0 Certified Pure-Integer ParIR WGSL",
-    "@group(0) @binding(0) var<storage, read_write> seg_state: array<u32>;",
-    "@group(0) @binding(1) var<storage, read> seg_input: array<u32>;",
-    "@group(0) @binding(2) var<storage, read> seg_table: array<u32>;",
-    "@group(0) @binding(3) var<storage, read_write> seg_output: array<u32>;",
-    "var<workgroup> wg_sram_a: array<i32, 256>;",
-    "var<workgroup> wg_sram_b: array<i32, 256>;",
-    "var<workgroup> wg_ballot: atomic<u32>;" ] ++
-  m.passes.flatMap (emitParWgslPassLines m.sourceProg.layout)
-
-/-- Emit complete pure-integer W3C WGSL module text for `ParWgslModule`. -/
-def emitParWgslText (m : ParWgslModule) : String :=
-  String.intercalate "\n" (emitParWgslLines m) ++ "\n"
-
-/-- Pure single-pass char scan for forbidden floating-point tokens (`f32`, `f16`, `f64`, `float`). -/
-private def charsHasFloatToken : List Char → Bool
-  | [] => false
-  | 'f' :: '3' :: '2' :: _ => true
-  | 'f' :: '1' :: '6' :: _ => true
-  | 'f' :: '6' :: '4' :: _ => true
-  | 'f' :: 'l' :: 'o' :: 'a' :: 't' :: _ => true
-  | _ :: tl => charsHasFloatToken tl
-
-/-- Deterministic zero-float audit over emitted WGSL lines: rejects any `f32`, `f16`, `f64`, or `float`. -/
-def parWgslZeroFloatLinesAudit (lines : List String) : Bool :=
-  lines.all (fun ln => !charsHasFloatToken ln.toList)
-
-/-- Deterministic zero-float text audit on emitted WGSL source: rejects any `f32`, `f16`, `f64`, or `float`. -/
-def parWgslZeroFloatTextAudit (src : String) : Bool :=
-  !charsHasFloatToken src.toList
-
-/-! ## 3. Genuine Workgroup-Permuted GPU Semantics (`evalParWgslPerm`) — Active Inside `clockGate` & `.varExpr`! -/
+/-! ## 2. Workgroup-Permuted GPU Semantics (`evalParWgslPerm`) — Active Inside `clockGate` & `.varExpr`! -/
 
 /-- Exact lane index list owned by `@workgroup_size(256)` workgroup `wgIdx` for cardinality `card`. -/
 def wg256Lanes (card wgIdx : Nat) : List Nat :=
@@ -985,6 +662,10 @@ private theorem lowerParToWgsl_map_sourceStmt (stmts : List ParStmt) :
       have hsrc : (lowerStmtToWgslPass i s).sourceStmt = s := rfl
       simp [hsrc, List.append_assoc]
 
+theorem pass_sources (p : ParProg) :
+    (lowerParToWgsl p).passes.map ParWgslPass.sourceStmt = p.stmts :=
+  lowerParToWgsl_map_sourceStmt p.stmts [] 0
+
 /-- Well-formedness hypothesis for per-pass GPU workgroup permutation schedules. -/
 def WgPermsValid (mod : ParWgslModule) (wgPerms : List (List Nat)) : Prop :=
   ∀ (idx : Nat) (pass : ParWgslPass),
@@ -1145,84 +826,5 @@ theorem parToWgsl_workgroup_256_and_sram (p : ParProg) (mod : ParWgslModule)
     simp only [List.all_eq_true, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hall
     exact hall
   · cases h
-
-/-! ## 4. Anti-Vacuity Positive & Adversarial Negative Witnesses -/
-
-private def witnessWgslCol : ColRef :=
-  { colPrefix := "field.x", ty := .i32, dom := "G", card := 512 }
-
-private def witnessWgslTopo : Topology :=
-  { name := "G", space := .grid3d 16 16 4, radius := 1 }
-
-private def witnessWgslKernel : StencilKernel :=
-  { weightCenter := 2, weightNbr := 1, shift := 3, ty := .i32 }
-
-private def witnessWgslHugeCert : ParPolyTileCert :=
-  { gridX := 16, gridY := 16, gridZ := 4, tileX := 16, tileY := 16, tileZ := 4,
-    haloRadius := 1, temporalDepth := 2, declaredHalo := 2,
-    outputTileStrideX := 16, outputTileStrideY := 16, outputTileStrideZ := 4,
-    numStorageBuffers := 2, stencilWeightCenter := 2, stencilWeightNbr := 1, stencilShift := 3 }
-
-private def witnessWgslVarExpr : PureKernel :=
-  .varExpr "c" (.lit Span.empty .i32 .always .world 7) ""
-
-private def witnessWgslClockGatedShear : ParStmt :=
-  .clockGate (.clk "fast")
-    [.snapshot [] [], .parShear (.fin 512) none witnessWgslCol .addEq witnessWgslVarExpr]
-
-private def witnessWgslProg : ParProg :=
-  { worldName := "WgslWitness",
-    prog := { name := "WgslWitness", env := {}, raw := { name := "WgslWitness", items := [], span := Span.empty },
-              steps := [], dynamics := [], laws := [], probes := [], tests := [], span := Span.empty },
-    types := [],
-    layout := { worldName := "WgslWitness",
-                columns := [{ colName := "field.x", seg := .state, elemTy := .i32, elemBytes := 4, card := 512, off := 64, bytes := 2048 }],
-                pools := [], channels := [], htables := [], coldBanks := [], holdSlots := [],
-                usedStateBytes := 2112, usedInputBytes := 0, usedTableBytes := 0, usedOutputBytes := 0,
-                memLayout := MemoryLayout.defaultMicro },
-    stmts := [
-      witnessWgslClockGatedShear,
-      .parLinearOp .fwht { tableName := "t", byteSize := 0 } witnessWgslCol witnessWgslCol,
-      .parSpeculate (.parShear (.fin 16) none witnessWgslCol .addEq (.addConst 1 .i32))
-        (.defectZero 0) (.parShear (.fin 16) none witnessWgslCol .addEq (.addConst 2 .i32)) 0
-    ] }
-
-/-- Adversarial oversized `parStencil` nested INSIDE `.clockGate` — MUST be rejected by `lowerParToWgslChecked`! -/
-private def witnessWgslBadNestedProg : ParProg :=
-  { witnessWgslProg with
-    stmts := [.clockGate (.clk "fast")
-      [.snapshot [] [], .parStencil witnessWgslTopo 1 witnessWgslCol witnessWgslCol witnessWgslKernel (some witnessWgslHugeCert)]] }
-
-private def witnessWgslPassLines (idx : Nat) : List String :=
-  match (lowerParToWgsl witnessWgslProg).passes[idx]? with
-  | some ps => emitParWgslPassLines witnessWgslProg.layout ps
-  | none => []
-
-private def witnessWgslStructCheck : Bool :=
-  let mod := lowerParToWgsl witnessWgslProg
-  let lines := emitParWgslLines mod
-  let gatedWgCount := match mod.passes[0]? with | some ps => ps.numWorkgroups | none => 0
-  kernelReadsOnlyPrev witnessWgslVarExpr &&
-  (gatedWgCount == 2) &&
-  lines.contains "@compute @workgroup_size(256, 1, 1)" &&
-  lines.contains "    let nxt: i32 = cur + (7i);" &&
-  lines.contains "  let _old: u32 = atomicOr(&wg_ballot, miss);" &&
-  lines.contains "    let nxt: i32 = cur + (1i);" &&
-  lines.contains "    let nxt: i32 = cur + (2i);" &&
-  lines.contains "  for (var half: u32 = 1u; half < 256u; half = half << 1u) {" &&
-  (lowerParToWgslChecked witnessWgslProg).isSome &&
-  (lowerParToWgslChecked witnessWgslBadNestedProg).isNone
-
-/-- Anti-vacuity witness:
-    1. `.clockGate` wrapping `.parShear (.fin 512) (.varExpr ... 7)` gets `numWorkgroups = 2`,
-       satisfies `kernelReadsOnlyPrev = true`, AND emits real `let nxt: i32 = cur + (7i);` WGSL!
-    2. `.parSpeculate` emits distinct real `fast` (`+ 1i`) and `exact` (`+ 2i`) WGSL branches + `atomicOr`!
-    3. `lowerParToWgslChecked` REJECTS an oversized `> 16 KB` `parStencil` even when nested inside `.clockGate`!
-    4. Emitted WGSL passes `parWgslZeroFloatLinesAudit = true`! -/
-theorem witness_parToWgsl_zero_float_and_passes :
-    witnessWgslStructCheck = true ∧
-    parWgslZeroFloatLinesAudit (witnessWgslPassLines 0) = true ∧
-    parWgslZeroFloatLinesAudit (witnessWgslPassLines 1) = true := by
-  refine ⟨by decide, by decide, by decide⟩
 
 end WrelaBackends

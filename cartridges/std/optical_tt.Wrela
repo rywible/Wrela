@@ -1,0 +1,51 @@
+// Fixed-point inference for six 32-bin axes and a terminal vector.
+// Each column has eight signed byte coefficients, packed by row. Keep
+// six fractional bits through the intermediate states. Round nearest,
+// ties away from zero, at each declared power-of-two scale.
+module OpticalTT {
+  step byte_at(word:i32,offset:i32) -> i32 {
+    let u=(word>>(offset<<3))&255;
+    if u>=128 { u-256 } else { u }
+  }
+  step rounded(total:i32,q:i32) -> i32 {
+    let bits=clamp(q,1,20);
+    let r=(abs(total)+(1<<(bits-1)))>>bits;
+    let amount=if q>0 { r } else { abs(total)<<clamp(0-q,0,8) };
+    if total<0 { 0-amount } else { amount }
+  }
+  step first(a:i32,b:i32,q:i32) -> fiber8<i32> {
+    pack8_i32(
+      rounded(64*byte_at(a,0),q),
+      rounded(64*byte_at(a,1),q),
+      rounded(64*byte_at(a,2),q),
+      rounded(64*byte_at(a,3),q),
+      rounded(64*byte_at(b,0),q),
+      rounded(64*byte_at(b,1),q),
+      rounded(64*byte_at(b,2),q),
+      rounded(64*byte_at(b,3),q))
+  }
+  step column(x:fiber8<i32>,rows:fiber8<i32>,offset:i32,q:i32) -> i32 {
+    // 8*128*1048575 < 2^31. A malformed bank cannot request a
+    // wider accumulator. Valid fits have shifts in [-2,12].
+    let sum0=lane8_i32(x,0)*byte_at(lane8_i32(rows,0),offset)
+      + lane8_i32(x,1)*byte_at(lane8_i32(rows,1),offset)
+      + lane8_i32(x,2)*byte_at(lane8_i32(rows,2),offset)
+      + lane8_i32(x,3)*byte_at(lane8_i32(rows,3),offset)
+      + lane8_i32(x,4)*byte_at(lane8_i32(rows,4),offset)
+      + lane8_i32(x,5)*byte_at(lane8_i32(rows,5),offset)
+      + lane8_i32(x,6)*byte_at(lane8_i32(rows,6),offset)
+      + lane8_i32(x,7)*byte_at(lane8_i32(rows,7),offset);
+    clamp(rounded(sum0,q),-1048575,1048575)
+  }
+  step apply_core(x:fiber8<i32>,a:fiber8<i32>,b:fiber8<i32>,q:i32) -> fiber8<i32> {
+    pack8_i32(
+      column(x,a,0,q),
+      column(x,a,1,q),
+      column(x,a,2,q),
+      column(x,a,3,q),
+      column(x,b,0,q),
+      column(x,b,1,q),
+      column(x,b,2,q),
+      column(x,b,3,q))
+  }
+}

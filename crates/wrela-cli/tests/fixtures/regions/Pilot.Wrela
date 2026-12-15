@@ -1,0 +1,16 @@
+world Pilot {
+  index Visitor = fin(1);
+  clock fast = @1x;
+  field x[Visitor] : i32 = 0;
+  field z[Visitor] : i32 = 0;
+  channel side[cap: 4] : i32 @input;
+  channel forward[cap: 4] : i32 @input;
+  dynamics drive @fast (locality: 0, rewind: none) {
+    pop v = side;
+    pop u = forward;
+    for a: Visitor {
+      store x[a] = x[a] + v;
+      store z[a] = z[a] + u;
+    }
+  }
+}

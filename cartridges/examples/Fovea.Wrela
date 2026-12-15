@@ -1,0 +1,30 @@
+// Two near-axis rays reach this wall through the wide lens. All eight
+// reach it through the narrower lens. Changing spacing must change AC.
+world Fovea {
+  index Agent = fin(2);
+  clock fast = @1x;
+  field spacing[Agent] : i32 = at(1, 1) @world;
+  field luma[Agent] : fiber8<i16> = 0 @world;
+  field optical[Agent] : fiber8<i16> = 0 @world;
+  field detail[Agent] : i32 = 0 @world;
+
+  shape wall(p: vec3<fix16>) -> fix16 {
+    eval(box(24, 256, 16) @ move(0, 0, 112), p);
+  }
+
+  dynamics sense @fast (locality: 0, rewind: none) {
+    for a: Agent {
+      store luma[a] = sdf_luma8(wall, vec3(0, 0, 0),
+        vec3(0, 0, to_fix16(2 - spacing[a])), 0);
+    }
+  }
+
+  dynamics coefficients @fast (locality: 0, rewind: none) {
+    for a: Agent {
+      store optical[a] = walsh8(luma[a]);
+      store detail[a] = lane8(optical[a], 2);
+    }
+  }
+  law contrast { reduce(+, 0, for a: Agent => detail[a]) == 72; }
+  probe edge { reduce(+, 0, for a: Agent => detail[a]); }
+}

@@ -415,7 +415,15 @@ For a fixed rule `F` over an augmented state containing clocks, inputs, boundary
 - For fixed `q ≥ 0`, `0 ≤ x ≤ C` and update `min(C,x+q)`, the endpoint is `min(C,x+nq)`. Debit the actual increase from an available source. For `x < b ≤ C` and `q > 0` the first tick reaching threshold `b` is `ceil((b−x)/q)`. Handle already reached and unreachable cases separately. Split before any earlier change to rate, source, capacity or obligation. Reconstruct accepted subtransfers and heat exactly.
 - For independent components require noninterference over the entire interval, including allocation and ordered outputs. Merge traces by the canonical event order. A newly opened channel or shared reservoir can end independence immediately.
 
-Calling a half-duration procedure twice gives a composition proof. It still doubles work without a compact representation or reuse. Benchmark mining, rejected proposals, cold starts, verification, first-stop handling, materialization, storage and retuning on unseen worlds. An unproved candidate may only propose speculative work. Use the six existing Phase 44 schedules to consume S6 certificates.
+### Recursive discovery of faster jumps
+
+Feed verified public operators back into the search vocabulary. Look for repeated sequences of these operators, including mixed durations, and try to replace each sequence with a cheaper formula or reusable summary. Calling a half-duration procedure twice gives a composition proof but still doubles the work. Keep that literal composition as a baseline for the next round.
+
+1. Record immutable versions of the child operators, their order, guards and input slices. Only reference earlier definitions. Reject cycles and invalidate dependent entries when a rule or assumption changes.
+2. Check the new implementation against the ordered children and compose their S6 proofs back to the original tick. Preserve intermediate guards, clocks, transfers, ledger entries, decoded events, monitor state and the earliest stop. Prove the intermediate conditions from the start or check them where needed. Split at the first uncertainty and use S6 fallback. An unproved candidate may only propose speculative work.
+3. Repeat within a declared search budget. Measure each generation against the best existing verified alternative on unseen traces under R4. Charge mining, rejected proposals, cold starts, verification, first-stop handling, materialization, storage and retuning. Stop expanding a branch when the budget expires or evidence of further savings runs out. Keep the last profitable verified path available.
+
+Use the six existing Phase 44 schedules to consume S6 certificates. The [Phase 44 experiment](WRELA_FRONTIER_WORLD_IMPLEMENTATION_PLAN.md#741-recursive-jump-discovery) tests whether recursive discovery adds value beyond a single round.
 
 ## S11. Let one individual build an executable model
 

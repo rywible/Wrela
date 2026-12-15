@@ -1,0 +1,11 @@
+import "Formula.Wrela" as Formula;
+world Nested {
+  index I = fin(35);
+  clock fast = @1x;
+  field x[I] : i32 = 1;
+  field y[I] : i32 = 2;
+  dynamics twist @fast (locality: 0, rewind: landauer) {
+    for i: I { shear x[i] += Formula.bend(y[i]); }
+  }
+  probe total { reduce(+, 0, for i: I => x[i]); }
+}

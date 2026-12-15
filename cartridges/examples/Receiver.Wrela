@@ -1,0 +1,24 @@
+// A world-side indexed receiver. Each agent sees exactly one cell.
+// Cell 2 contains a signal. The second agent visits cell 3.
+world Receiver {
+  index Agent = fin(2);
+  index Cell = fin(5);
+  clock fast = @1x;
+  field heat[Cell] : i32 = at(2, 23) @world;
+  field signal[Agent] : i32 = 0 @sensorium;
+  field command[Agent] : i32 = 0 @actuator;
+  dynamics sample @fast (locality: 0, rewind: none) {
+    for a: Agent {
+      let site = to_i32(a) + 2;
+      store signal[a] = fold(c: Cell, value = 0) {
+        if to_i32(c) == site { heat[c] } else { value }
+      };
+    }
+  }
+  dynamics forward @fast blanket(a) (locality: 0, rewind: none) {
+    for a: Agent { store command[a] = if signal[a] > 0 { 17 } else { 0 }; }
+  }
+  law conserved { reduce(+, 0, for c: Cell => heat[c]) == 23; }
+  law distinct { reduce(+, 0, for a: Agent => command[a]) <= 17; }
+  probe sent { reduce(+, 0, for a: Agent => command[a]); }
+}

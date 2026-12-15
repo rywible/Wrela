@@ -1,0 +1,110 @@
+import "std/body_21.Wrela" as Body<Agent>;
+import "std/sensorium_24d.Wrela" as Sense<Agent>;
+
+// Two taps share one external displacement. The transfer reaches a
+// movable optical marker. Neither controller can read the world index.
+world Seam {
+  index Cell = fin(35);
+  index Edge = neighbors(Cell, radius: 2);
+  index Object = fin(1);
+  index Agent = fin(2);
+  clock fast = @1x;
+  clock ready = delay(1);
+  channel displacement[cap: 4] : i32 @input;
+  channel pending[cap: 8] : i32 @input;
+  channel delivered[cap: 8] : i32 @output;
+
+  field stock[Cell] : i32 = at(30, 1) @world;
+  field entering[Cell] : i32 = 0 @world;
+  field offset[Object] : i32 = 0 @world;
+  field target[Agent] : idx<Cell> = 32 @world;
+  field lateral[Agent] : i32 = at(1, 256) @world;
+  field origin[Agent] : vec3<fix16> = 0 @world;
+  field range[Agent] : fix16 = 0 @world;
+  field detections[Agent] : i32 = 0 @mind;
+  field intent[Agent] : i32 = 0 @actuator;
+
+  shape marker(p: vec3<fix16>) -> fix16 {
+    eval(box(8, 48, 8) @ move(0, 0, 72), p);
+  }
+
+  dynamics receive @fast (locality: 0, rewind: none) {
+    pop delta = displacement;
+    for o: Object {
+      store offset[o] = clamp(offset[o] + clamp(delta, -8, 8), -24, 24);
+    }
+  }
+  dynamics release @ready (locality: 0, rewind: none) {
+    pop item = pending;
+    push delivered(item);
+  }
+  dynamics before @fast (locality: 0, rewind: none) {
+    for c: Cell { store entering[c] = stock[c]; }
+  }
+  dynamics exchange @fast (locality: 2, rewind: landauer) {
+    for (u, v): Edge {
+      let a = to_i32(u);
+      let b = to_i32(v);
+      let adjacent = (a == 30 && b == 32) || (a == 32 && b == 30);
+      flux stock[u -> v] = if adjacent { prev stock[u] } else { 0 };
+    }
+  }
+
+  dynamics place @fast (locality: 0, rewind: none) {
+    for a: Agent {
+      let shift = fold(o: Object, last = 0) { offset[o] };
+      let z = 0 - shift - 8 * stock[target[a]];
+      store origin[a] = vec3(to_fix16(lateral[a]), 0, to_fix16(z));
+    }
+  }
+  dynamics optics @fast (locality: 0, rewind: none) {
+    for a: Agent {
+      let yaw = Body__gaze[a];
+      store range[a] = sdf_raymarch(marker, origin[a], vec3(clamp(to_fix16(yaw), -256, 256), 0, 256), 32);
+    }
+  }
+  dynamics image @fast (locality: 0, rewind: none) {
+    for a: Agent {
+      store Sense__luma[a] = sdf_luma8(marker, origin[a], vec3(to_fix16(Body__gaze[a]), 0, 1), 0);
+    }
+  }
+  dynamics pack @fast (locality: 0, rewind: none) {
+    for a: Agent {
+      let wht = walsh8(Sense__luma[a]);
+      let power = Body__charge[a] > 0;
+      let hit = to_i32(range[a]);
+      let valid = power && hit >= 0;
+      store Sense__sensorium[a] = pack24(
+        Sense__gate(power, lane8(wht, 0)), Sense__gate(power, lane8(wht, 1)),
+        Sense__gate(power, lane8(wht, 2)), Sense__gate(power, lane8(wht, 3)),
+        Sense__gate(power, lane8(wht, 4)), Sense__gate(power, lane8(wht, 5)),
+        Sense__gate(power, lane8(wht, 6)), Sense__gate(power, lane8(wht, 7)),
+        Sense__gate(valid, hit), 0, 0, 0, 0, 0, Sense__gate(valid, 1), 0,
+        0, 0, 0, 0, Sense__gate(power, Body__charge[a]), 0, 0, 0);
+    }
+  }
+  dynamics track @fast blanket(a) (locality: 0, rewind: none) {
+    for a: Agent {
+      let distance = lane24(Sense__sensorium[a], 8);
+      shear detections[a] += if distance > 0 { 1 } else { 0 };
+      store intent[a] = if distance <= 0 { 0 } else { if distance > 70 { 12 } else { 13 } };
+    }
+  }
+  dynamics turn @fast (locality: 0, rewind: none) {
+    for a: Agent {
+      let cmd = Body__floor_guard(intent[a], 1, Body__charge[a]);
+      let paid = clamp(Body__tariff(cmd, 1), 0, Body__charge[a]);
+      store Body__action[a] = cmd;
+      store Body__charge[a] = Body__charge[a] - paid;
+      shear Body__heat[a] += paid;
+      store Body__gaze[a] = clamp(Body__gaze[a] + Body__turn(cmd), -128, 128);
+    }
+  }
+
+  law closed { reduce(+, 0, for c: Cell => stock[c]) == 1; }
+  law paid { reduce(+, 0, for a: Agent => Body__charge[a] + Body__heat[a]) == 96; }
+  law sight { reduce(+, 0, for a: Agent => intent[a]) <= 13; }
+  probe source { reduce(+, 0, for c: Cell => to_i32(c) * entering[c]); }
+  probe sink { reduce(+, 0, for c: Cell => to_i32(c) * stock[c]); }
+  probe total { reduce(+, 0, for a: Agent => detections[a]); }
+}

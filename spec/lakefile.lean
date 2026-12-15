@@ -38,3 +38,10 @@ lean_exe "wrela-lemma-search" where
 
 lean_exe "wrela-codegen" where
   root := `WrelaCodegen
+
+lean_exe "wrela-profile" where
+  root := `WrelaProfile
+
+@[default_target]
+lean_exe "wrela-discriminate" where
+  root := `WrelaDiscriminate

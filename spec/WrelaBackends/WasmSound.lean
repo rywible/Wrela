@@ -242,7 +242,7 @@ theorem lowerParToWasmV2_wf (p : ParProg) (hEx : wasmV2ExactFrag p = true)
   simp [lowerParToWasmV2, wfWasmName]
   all_goals first | omega | decide
 
-private def noLocal0InstrWith (recCheck : List WasmInstrV2 → Bool) : WasmInstrV2 → Bool
+def noLocal0InstrWith (recCheck : List WasmInstrV2 → Bool) : WasmInstrV2 → Bool
   | .localSet 0 => false
   | .localTee 0 => false
   | .block b => recCheck b
@@ -250,12 +250,12 @@ private def noLocal0InstrWith (recCheck : List WasmInstrV2 → Bool) : WasmInstr
   | .ifElse tb eb => recCheck tb && recCheck eb
   | _ => true
 
-private def noLocal0Fuel : Nat → List WasmInstrV2 → Bool
+def noLocal0Fuel : Nat → List WasmInstrV2 → Bool
   | 0, [] => true
   | 0, _ => false
   | f + 1, is => is.all (noLocal0InstrWith (noLocal0Fuel f))
 
-private theorem noLocal0Fuel_append (f : Nat) (xs ys : List WasmInstrV2)
+theorem noLocal0Fuel_append (f : Nat) (xs ys : List WasmInstrV2)
     (hx : noLocal0Fuel f xs = true) (hy : noLocal0Fuel f ys = true) :
     noLocal0Fuel f (xs ++ ys) = true := by
   cases f with
@@ -267,7 +267,7 @@ private theorem noLocal0Fuel_append (f : Nat) (xs ys : List WasmInstrV2)
       simp only [noLocal0Fuel, List.all_append, Bool.and_eq_true]
       exact ⟨hx, hy⟩
 
-private theorem noLocal0Fuel_mono : ∀ (f1 f2 : Nat), f1 ≤ f2 →
+theorem noLocal0Fuel_mono : ∀ (f1 f2 : Nat), f1 ≤ f2 →
     ∀ is, noLocal0Fuel f1 is = true → noLocal0Fuel f2 is = true := by
   intro f1
   induction f1 with
@@ -335,7 +335,7 @@ private theorem evalWasmInstr_preserves_local0 (L : MemoryLayout)
   | _ =>
       simp only [evalWasmInstrWith] <;> repeat' first | rfl | split
 
-private theorem evalWasmFuel_preserves_local0 (L : MemoryLayout) (budget : Nat) :
+theorem evalWasmFuel_preserves_local0 (L : MemoryLayout) (budget : Nat) :
     ∀ (d : Nat) (is : List WasmInstrV2) (st : WasmStateV2),
       noLocal0Fuel d is = true →
       (evalWasmFuel L budget d is st).locals.getD 0 (.i32 0#32) = st.locals.getD 0 (.i32 0#32) := by
@@ -361,7 +361,7 @@ private theorem evalWasmFuel_preserves_local0 (L : MemoryLayout) (budget : Nat) 
                     exact h2.trans h1
                 | succ _ => exact h1
             | normal => exact h1
-            | returned => exact h1
+            | returned | trapped => exact h1
       intro is
       induction is with
       | nil => intro _ _; rfl

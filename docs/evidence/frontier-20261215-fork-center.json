@@ -1,0 +1,116 @@
+{
+  "calls": 31744,
+  "center": [
+    169,
+    196,
+    218,
+    0,
+    255,
+    0,
+    0,
+    0
+  ],
+  "certificateBytes": 0,
+  "certifiedCells": 0,
+  "coreBytes": 10496,
+  "exactFallbackRequired": true,
+  "fitUs": 328984,
+  "fuel": 4417419103,
+  "incomplete": 0,
+  "input": "cartridges/bench_v2/optical_branch.Wrela",
+  "moduleSha256": "8f3e2ee5cd4cfeab903375fbd6f3f59dbbffa3682e929356af31f2dcdaece575",
+  "packetBytes": 10572,
+  "packetSha256": "7357082d96ce8929227e0380aa3fccd1a40337144b8dee11abee524f1be70f65",
+  "seed": 890272909,
+  "shifts": [
+    6,
+    6,
+    6,
+    6,
+    6,
+    -2
+  ],
+  "sourceSha256": "dbc767576914c4806209ea6ea5c599670313aaf7db7f5c18f7f7053813c01ee8",
+  "sweeps": [
+    {
+      "calls": 1024,
+      "direction": "centering",
+      "effective_rank": [],
+      "peak_weight": 0.0,
+      "queries": 1024,
+      "swaps": 0
+    },
+    {
+      "calls": 8136,
+      "direction": "prefix",
+      "effective_rank": [
+        6,
+        7,
+        7,
+        6,
+        6
+      ],
+      "peak_weight": 1.0,
+      "queries": 10496,
+      "swaps": 11
+    },
+    {
+      "calls": 6696,
+      "direction": "suffix",
+      "effective_rank": [
+        8,
+        8,
+        8,
+        8,
+        8
+      ],
+      "peak_weight": 1.0097558052760875,
+      "queries": 10240,
+      "swaps": 18
+    },
+    {
+      "calls": 6088,
+      "direction": "prefix",
+      "effective_rank": [
+        8,
+        8,
+        8,
+        8,
+        8
+      ],
+      "peak_weight": 1.003984510653796,
+      "queries": 10496,
+      "swaps": 11
+    },
+    {
+      "calls": 4448,
+      "direction": "suffix",
+      "effective_rank": [
+        8,
+        8,
+        8,
+        8,
+        8
+      ],
+      "peak_weight": 1.004550758717185,
+      "queries": 10240,
+      "swaps": 13
+    },
+    {
+      "calls": 5352,
+      "direction": "prefix",
+      "effective_rank": [
+        8,
+        8,
+        8,
+        8,
+        8
+      ],
+      "peak_weight": 1.0064958748220314,
+      "queries": 10496,
+      "swaps": 13
+    }
+  ],
+  "trainingKeyBytes": 190464,
+  "trainingKeysSha256": "d61f59076512333c284da991d501f3b384deed5d81f0f0793383c3b175e3ce12"
+}

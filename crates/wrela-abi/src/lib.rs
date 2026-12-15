@@ -84,6 +84,7 @@ struct Schema {
 pub struct CartridgeManifest {
     schema: Schema,
     fingerprint: u64,
+    canonical: Box<[u8]>,
 }
 
 pub fn fingerprint(data: &[u8]) -> u64 {
@@ -150,6 +151,7 @@ impl CartridgeManifest {
         let m = Self {
             schema,
             fingerprint: fingerprint(&bytes),
+            canonical: bytes.into_boxed_slice(),
         };
         for ch in &m.schema.channels {
             if ch.cap == 0 || ch.ring_cols.is_empty() {
@@ -177,8 +179,41 @@ impl CartridgeManifest {
     pub fn layout(&self) -> Layout {
         self.schema.layout
     }
+    /// Exact metadata used to bind a continuation. Hash equality alone cannot
+    /// establish identity, including for extension fields outside Schema.
+    pub fn canonical(&self) -> &[u8] {
+        &self.canonical
+    }
+
+    /// Include segment boundaries, column starts and all alignment padding.
+    /// Only durable state and both rings belong to a paused world.
+    pub fn persistent_pages(&self, max_bytes: std::num::NonZeroUsize) -> Vec<Range<usize>> {
+        let l = self.layout();
+        let mut pages = Vec::new();
+        let mut base = 0;
+        for (name, size) in [
+            ("state", l.state_bytes),
+            ("input", l.input_bytes),
+            ("output", l.output_bytes),
+        ] {
+            let mut bounds = vec![0, size];
+            for c in self.schema.columns.iter().filter(|c| c.seg == name) {
+                bounds.extend([c.off, c.off + c.bytes]);
+            }
+            bounds.sort_unstable();
+            for span in bounds.windows(2) {
+                let end = base + span[1];
+                for start in (base + span[0]..end).step_by(max_bytes.get()) {
+                    pages.push(start..end.min(start.saturating_add(max_bytes.get())));
+                }
+            }
+            base += size;
+        }
+        pages
+    }
+
     pub fn same_manifest(&self, other: &Self) -> bool {
-        self.fingerprint == other.fingerprint
+        self.fingerprint == other.fingerprint && self.canonical == other.canonical
     }
     pub fn abi_hash(&self) -> u64 {
         self.schema.abi_hash
@@ -199,6 +234,47 @@ impl CartridgeManifest {
             .find(|c| c.name == name)
             .ok_or_else(|| format!("unknown column {name}"))
     }
+    /// Identify a first divergent byte without decoding any source syntax.
+    /// An element can span many words (an hv4k occupies 512 bytes).
+    pub fn describe_byte(&self, segment: &str, offset: usize) -> String {
+        if segment == "state" && offset < 4 {
+            return format!("tick +{offset}");
+        }
+        for c in &self.schema.columns {
+            if c.seg == segment && (c.off..c.off + c.bytes).contains(&offset) {
+                let width = c.elem_bytes * c.elem_mult;
+                let delta = offset - c.off;
+                return format!("{}[{}] {} +{}", c.name, delta / width, c.ty, delta % width);
+            }
+        }
+        format!("{segment} header or padding")
+    }
+
+    /// Collect every component and byte of one lane under a field prefix.
+    /// This is a privileged host projection for cross-run comparisons. New
+    /// columns enter the comparison automatically, including packed tails.
+    pub fn field_row(
+        &self,
+        state: &[u8],
+        prefix: &str,
+        index: usize,
+    ) -> Result<std::collections::BTreeMap<String, Vec<u8>>, String> {
+        if state.len() != self.layout().state_bytes {
+            return Err("wrong state size".into());
+        }
+        let key = format!("field.{prefix}");
+        let mut row = std::collections::BTreeMap::new();
+        for col in &self.schema.columns {
+            if col.seg == "state" && col.name.starts_with(&key) {
+                row.insert(col.name.clone(), state[col.range(index)?].to_vec());
+            }
+        }
+        if row.is_empty() {
+            return Err(format!("no state fields matching {key}"));
+        }
+        Ok(row)
+    }
+
     pub fn read_field<T: Field>(
         &self,
         state: &[u8],
@@ -355,6 +431,29 @@ impl Field for [u32; 128] {
         lanes(bytes)
     }
 }
+/// Raw, per-owner image of the eight-bucket table in manifest order.
+/// Occupied keys and values are signed i32, including zero.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HTable8 {
+    pub occupied: u32,
+    pub keys: [i32; 8],
+    pub values: [i32; 8],
+}
+
+impl Field for HTable8 {
+    const TYPE: &'static str = "htable8";
+    fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() != 68 {
+            return None;
+        }
+        Some(Self {
+            occupied: u32::decode(&bytes[..4])?,
+            keys: lanes(&bytes[4..36])?,
+            values: lanes(&bytes[36..])?,
+        })
+    }
+}
+
 impl Field for [i16; 24] {
     const TYPE: &'static str = "leech24";
     fn decode(bytes: &[u8]) -> Option<Self> {
@@ -387,6 +486,39 @@ impl Field for Vec3Fix16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn table_image_preserves_slots_and_present_zero() {
+        let mut data = [0u8; 68];
+        data[0] = 129;
+        data[4..8].copy_from_slice(&i32::MIN.to_le_bytes());
+        data[32..36].copy_from_slice(&i32::MAX.to_le_bytes());
+        data[64..68].copy_from_slice(&(-1i32).to_le_bytes());
+        let table = HTable8::decode(&data).unwrap();
+        assert_eq!(table.occupied, 129);
+        assert_eq!(table.keys, [i32::MIN, 0, 0, 0, 0, 0, 0, i32::MAX]);
+        assert_eq!(table.values, [0, 0, 0, 0, 0, 0, 0, -1]);
+        assert!(HTable8::decode(&data[..67]).is_none());
+        assert!(HTable8::decode(&[0; 69]).is_none());
+    }
+
+    #[test]
+    fn matching_digest_cannot_substitute_for_the_exact_manifest() {
+        let spec = serde_json::json!({
+            "version": 2, "abiHash": 9, "channels": [], "probes": [], "columns": [],
+            "layout": { "stateBytes": 64, "inputBytes": 64, "tableBytes": 64, "outputBytes": 64,
+                        "evalBytes": 64, "scratchBytes": 64, "maxAstNodes": 4 }
+        });
+        let base = CartridgeManifest::parse(&spec).unwrap();
+        let intact = CartridgeManifest::parse(&spec).unwrap();
+        assert!(base.same_manifest(&intact));
+        let mut changed = spec.clone();
+        changed["layout"]["stateBytes"] = 128.into();
+        let mut other = CartridgeManifest::parse(&changed).unwrap();
+        // Inject a collision at the lookup boundary, independently of the hash function.
+        other.fingerprint = base.fingerprint;
+        assert!(!base.same_manifest(&other));
+    }
 
     #[test]
     fn manifest_fields_preserve_width_and_signedness() {

@@ -167,37 +167,10 @@ struct WorkerCompileResp {
     strict_prod: Option<bool>,
 }
 
-const FRAME_LIMIT: usize = 16 * 1024 * 1024;
-
-fn put_bytes(out: &mut Vec<u8>, field: &[u8]) {
-    let mut n = field.len();
-    while n >= 128 {
-        out.push(n as u8 | 128);
-        n >>= 7;
-    }
-    out.push(n as u8);
-    out.extend_from_slice(field);
-}
-
-fn take_bytes<'a>(input: &mut &'a [u8]) -> Result<&'a [u8], OracleError> {
-    let mut n = 0;
-    for shift in [0, 7, 14, 21] {
-        let Some((&b, rest)) = input.split_first() else {
-            break;
-        };
-        *input = rest;
-        n |= ((b & 127) as usize) << shift;
-        if b < 128 {
-            if (shift > 0 && b == 0) || n > input.len() {
-                break;
-            }
-            let (field, rest) = input.split_at(n);
-            *input = rest;
-            return Ok(field);
-        }
-    }
-    Err(OracleError::Io("invalid oracle field length".into()))
-}
+#[path = "oracle_wire.rs"]
+mod wire;
+pub use wire::Operation;
+use wire::{OracleFrame, FRAME_LIMIT};
 
 #[derive(Debug)]
 pub struct OracleReply {
@@ -207,23 +180,76 @@ pub struct OracleReply {
     pub wgsl_source: String,
 }
 
-#[derive(Clone, Copy, Debug)]
-#[repr(u8)]
-pub enum Operation {
-    Check = 1,
-    Inspect,
-    Compile,
-    Prove,
-    LowerAdjoint,
-    VerifyCert,
-    EvaluateDecl,
-    CompileEndToEnd,
-    EvaluateAudit,
-    RunV2,
-    Link,
-    CrossCheckV2,
-    Scanout,
-    CheckParV2,
+/// The exact link inputs, retained only until the current verdict is ready.
+/// A failed backend can be replayed with original source spans. No files
+/// are reopened during that replay.
+#[derive(Clone)]
+pub struct LinkSnapshot {
+    root: PathBuf,
+    source: Vec<u8>,
+    options: String,
+    paths: std::collections::BTreeMap<String, PathBuf>,
+    rendered: bool,
+}
+
+impl LinkSnapshot {
+    pub fn locate(
+        &self,
+        worker: &mut OracleWorker,
+        blocked: &mut serde_json::Value,
+    ) -> Result<(), OracleError> {
+        blocked
+            .as_object_mut()
+            .ok_or_else(|| OracleError::Json("expected diagnostic".into()))?
+            .remove("sourcePath");
+        if !self.rendered {
+            blocked["sourceKind"] = "original".into();
+            blocked["sourcePath"] = self.root.to_string_lossy().into_owned().into();
+            return Ok(());
+        }
+        blocked["sourceKind"] = "generated".into();
+        let stage = blocked["variant"].as_str().unwrap_or("wasm");
+        let result = worker.request(
+            Operation::ExplainV2,
+            &self.source,
+            &format!("{stage}\n{}", self.options),
+        )?;
+        let d = result.metadata;
+        let replay = &d["blocked"];
+        if !result.accepted
+            || !replay["node"].is_string()
+            || [
+                "reason",
+                "code",
+                "node",
+                "operation",
+                "kernel",
+                "mode",
+                "type",
+                "dynamics",
+                "path",
+                "variant",
+                "target",
+            ]
+            .iter()
+            .any(|k| replay[*k] != blocked[*k])
+        {
+            return Ok(());
+        }
+        let path = if let Some(name) = d["source"].as_str() {
+            self.paths
+                .get(name)
+                .ok_or_else(|| OracleError::Json(format!("unlinked diagnostic source {name}")))?
+        } else {
+            &self.root
+        };
+        blocked["sourceKind"] = "original".into();
+        blocked["sourcePath"] = path.to_string_lossy().into_owned().into();
+        for key in ["byteStart", "byteEnd"] {
+            blocked[key] = d[key].clone();
+        }
+        Ok(())
+    }
 }
 
 impl OracleWorker {
@@ -243,20 +269,44 @@ impl OracleWorker {
         &mut self,
         path: &Path,
         src: &[u8],
-        mut observe: impl FnMut(&Path, Option<&[u8]>),
+        observe: impl FnMut(&Path, Option<&[u8]>),
     ) -> Result<OracleReply, OracleError> {
+        Ok(self.link_snapshot(path, src, observe)?.0)
+    }
+
+    pub fn link_snapshot(
+        &mut self,
+        path: &Path,
+        src: &[u8],
+        mut observe: impl FnMut(&Path, Option<&[u8]>),
+    ) -> Result<(OracleReply, LinkSnapshot), OracleError> {
         let err = |e: std::io::Error| OracleError::Io(e.to_string());
         let base = path.canonicalize().map_err(err)?;
         let base = base
             .parent()
             .ok_or_else(|| OracleError::Io("missing source directory".into()))?;
         let mut modules = std::collections::BTreeMap::new();
+        let mut paths = std::collections::BTreeMap::new();
         loop {
             let options =
                 serde_json::to_string(&modules).map_err(|e| OracleError::Json(e.to_string()))?;
-            let reply = self.request(Operation::Link, src, &options)?;
+            let mut reply = self.request(Operation::Link, src, &options)?;
             let Some(names) = reply.metadata["missing"].as_array() else {
-                return Ok(reply);
+                if let Some(key) = reply.metadata["source"].as_str() {
+                    let path: &PathBuf = paths.get(key).ok_or_else(|| {
+                        OracleError::Json(format!("diagnostic for unlinked dependency {key}"))
+                    })?;
+                    reply.metadata["sourcePath"] = path.to_string_lossy().into_owned().into();
+                }
+                let rendered = reply.accepted && src != reply.artifact;
+                let snapshot = LinkSnapshot {
+                    root: path.to_owned(),
+                    source: if rendered { src.to_owned() } else { Vec::new() },
+                    options,
+                    paths,
+                    rendered,
+                };
+                return Ok((reply, snapshot));
             };
             let before = modules.len();
             for name in names {
@@ -291,6 +341,7 @@ impl OracleWorker {
                 }
                 let source = std::fs::read_to_string(candidate).map_err(err)?;
                 observe(&requested, Some(source.as_bytes()));
+                paths.insert(key.to_owned(), requested);
                 modules.insert(key.to_owned(), source);
             }
             if modules.len() == before {
@@ -314,38 +365,92 @@ impl OracleWorker {
         src: &[u8],
         options: &[u8],
     ) -> Result<OracleReply, OracleError> {
-        if src.len().saturating_add(options.len()) > FRAME_LIMIT {
-            return Err(OracleError::Io("oracle request exceeds 16 MiB".into()));
+        Self::exchange(&mut self.stdin, &mut self.stdout, op, src, options)
+    }
+
+    /// Interrupt a long, read-only comparison when its exact inputs have
+    /// changed. Never reuse a pipe with an outstanding response. Short
+    /// requests complete normally and are checked again before publication.
+    pub fn compare_current(
+        &mut self,
+        client: &OracleClient,
+        op: Operation,
+        src: &[u8],
+        options: &str,
+        mut current: impl FnMut() -> bool,
+    ) -> Result<Option<OracleReply>, OracleError> {
+        use std::sync::mpsc::{channel, RecvTimeoutError};
+        use std::time::Duration;
+        let Self {
+            child,
+            stdin,
+            stdout,
+        } = self;
+        let result = std::thread::scope(|scope| {
+            let (send, receive) = channel();
+            scope.spawn(move || {
+                let _ = send.send(Self::exchange(stdin, stdout, op, src, options.as_bytes()));
+            });
+            let delay = Duration::from_millis(10);
+            loop {
+                match receive.recv_timeout(delay) {
+                    Ok(r) => return r.map(Some),
+                    Err(RecvTimeoutError::Disconnected) => {
+                        return Err(OracleError::Io("lost oracle response".into()));
+                    }
+                    Err(RecvTimeoutError::Timeout) if !current() => {
+                        // Only signal this owned child. Joining the scoped
+                        // exchange drains its outstanding reads before Drop.
+                        child.kill().map_err(|e| OracleError::Io(e.to_string()))?;
+                        return Ok(None);
+                    }
+                    Err(RecvTimeoutError::Timeout) => continue,
+                }
+            }
+        })?;
+        if result.is_none() {
+            *self = client.spawn_worker()?;
         }
-        let mut body = vec![op as u8];
-        put_bytes(&mut body, src);
-        put_bytes(&mut body, options);
-        if body.len() > FRAME_LIMIT {
-            return Err(OracleError::Io("oracle request exceeds 16 MiB".into()));
+        Ok(result)
+    }
+
+    fn exchange(
+        stdin: &mut ChildStdin,
+        stdout: &mut BufReader<ChildStdout>,
+        op: Operation,
+        src: &[u8],
+        options: &[u8],
+    ) -> Result<OracleReply, OracleError> {
+        let mut body = OracleFrame {
+            tag: op as u8,
+            first: src,
+            second: options,
         }
+        .encode()
+        .map_err(|why| OracleError::Io(format!("oracle request: {why}")))?;
         let io = |e: std::io::Error| OracleError::Io(e.to_string());
-        self.stdin
+        stdin
             .write_all(&(body.len() as u32).to_le_bytes())
             .map_err(io)?;
-        self.stdin.write_all(&body).map_err(io)?;
-        self.stdin.flush().map_err(io)?;
+        stdin.write_all(&body).map_err(io)?;
+        stdin.flush().map_err(io)?;
         let mut prefix = [0; 4];
-        self.stdout.read_exact(&mut prefix).map_err(io)?;
+        stdout.read_exact(&mut prefix).map_err(io)?;
         let len = u32::from_le_bytes(prefix) as usize;
         if !(3..=FRAME_LIMIT).contains(&len) {
             return Err(OracleError::Io("invalid oracle response size".into()));
         }
         body.resize(len, 0);
-        self.stdout.read_exact(&mut body).map_err(io)?;
-        let mut input = &body[1..];
-        let metadata = serde_json::from_slice(take_bytes(&mut input)?)
-            .map_err(|e| OracleError::Json(e.to_string()))?;
-        let raw = take_bytes(&mut input)?;
-        let (artifact, wgsl_source) = if matches!(
-            op,
-            Operation::Compile | Operation::LowerAdjoint | Operation::CompileEndToEnd
-        ) && body[0] == 0
-        {
+        stdout.read_exact(&mut body).map_err(io)?;
+        let frame = OracleFrame::decode(&body)
+            .map_err(|why| OracleError::Io(format!("oracle response: {why}")))?;
+        if frame.tag > 1 {
+            return Err(OracleError::Io("invalid oracle response".into()));
+        }
+        let metadata =
+            serde_json::from_slice(frame.first).map_err(|e| OracleError::Json(e.to_string()))?;
+        let raw = frame.second;
+        let (artifact, wgsl_source) = if op.dual() && frame.tag == 0 {
             let Some((prefix, bytes)) = raw.split_first_chunk::<4>() else {
                 return Err(OracleError::Io("missing wasm length".into()));
             };
@@ -360,11 +465,8 @@ impl OracleWorker {
         } else {
             (raw.to_vec(), String::new())
         };
-        if !input.is_empty() || body[0] > 1 {
-            return Err(OracleError::Io("invalid oracle response".into()));
-        }
         Ok(OracleReply {
-            accepted: body[0] == 0,
+            accepted: frame.tag == 0,
             metadata,
             artifact,
             wgsl_source,

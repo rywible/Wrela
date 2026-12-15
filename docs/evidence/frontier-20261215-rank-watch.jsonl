@@ -1,0 +1,2 @@
+{"case": "Rank", "mode": "par", "samples": 30, "ms": {"outrank": {"p50": 28.214, "p95": 28.529, "max": 28.55}, "restored": {"p50": 28.199, "p95": 28.612, "max": 29.057}}, "generations": 71, "firstMs": 34.693}
+{"case": "Rank", "mode": "tiled", "samples": 30, "ms": {"outrank": {"p50": 52.4, "p95": 52.874, "max": 53.04}, "restored": {"p50": 52.369, "p95": 52.874, "max": 53.461}}, "generations": 71, "firstMs": 97.003}

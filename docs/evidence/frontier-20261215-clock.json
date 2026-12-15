@@ -1,0 +1,408 @@
+{
+  "scope": "Wrela development catchment. Fresh Wasmtime on both sides. Local calibration only.",
+  "chart1Inventory": "b4f6421e2a891b47731ab84c936d093f50781d6a8d9efe9fae8885d973d2ee28",
+  "logicalCounterIntegration": {
+    "checkedStepsPerRun": 2400,
+    "clock": "logical 24 MHz test vector",
+    "elapsedUs": [
+      86666,
+      80803,
+      81626
+    ],
+    "jitterUs": 2000,
+    "misses": [
+      0,
+      0,
+      0
+    ],
+    "runs": 3,
+    "sampleCounts": 1200000,
+    "sampleReferenceUs": 50000,
+    "sampleToleranceUs": 0,
+    "stateBytes": 655360,
+    "timings": {
+      "realtime": {
+        "release": {
+          "p50Us": 0.0,
+          "p95Us": 0.0,
+          "p99Us": 0.0,
+          "p100Us": 0.0,
+          "overJitter": 0
+        },
+        "execution": {
+          "p50Us": 0.0,
+          "p95Us": 0.0,
+          "p99Us": 0.0,
+          "p100Us": 0.0,
+          "overJitter": 0
+        },
+        "completion": {
+          "p50Us": 0.0,
+          "p95Us": 0.0,
+          "p99Us": 0.0,
+          "p100Us": 0.0,
+          "overJitter": 0
+        }
+      },
+      "hundred": {
+        "release": {
+          "p50Us": 0.0,
+          "p95Us": 0.0,
+          "p99Us": 0.0,
+          "p100Us": 0.0,
+          "overJitter": 0
+        },
+        "execution": {
+          "p50Us": 0.0,
+          "p95Us": 0.0,
+          "p99Us": 0.0,
+          "p100Us": 0.0,
+          "overJitter": 0
+        },
+        "completion": {
+          "p50Us": 0.0,
+          "p95Us": 0.0,
+          "p99Us": 0.0,
+          "p100Us": 0.0,
+          "overJitter": 0
+        }
+      },
+      "variable": {
+        "release": {
+          "p50Us": 0.0,
+          "p95Us": 0.0,
+          "p99Us": 0.0,
+          "p100Us": 0.0,
+          "overJitter": 0
+        },
+        "execution": {
+          "p50Us": 0.0,
+          "p95Us": 0.0,
+          "p99Us": 0.0,
+          "p100Us": 0.0,
+          "overJitter": 0
+        },
+        "completion": {
+          "p50Us": 0.0,
+          "p95Us": 0.0,
+          "p99Us": 0.0,
+          "p100Us": 0.0,
+          "overJitter": 0
+        }
+      }
+    },
+    "alteredLastFlagRejected": true
+  },
+  "logicalCounterTimings": {
+    "prepareMs": 579.14925,
+    "integrationMs": 3106.238958
+  },
+  "wall": [
+    {
+      "checkedStepsPerRun": 2400,
+      "clock": "CLOCK_MONOTONIC_RAW",
+      "elapsedUs": [
+        120000395,
+        1200024,
+        13625619
+      ],
+      "jitterUs": 2000,
+      "misses": [
+        1807,
+        511,
+        818
+      ],
+      "runs": 3,
+      "sampleCounts": 29990417,
+      "sampleReferenceUs": 29953,
+      "sampleToleranceUs": 46,
+      "stateBytes": 655360,
+      "timer": "ordinary sleep",
+      "division": "restoring",
+      "sha256": {
+        "Basin.wasm": "16a4db71d44003c6d01db85cd7a86d78871da55c50cbba7a09f4acf568e04ce8",
+        "runner": "0fc06491835aaaed63782d27bc26acb1b02a908d689a8b80df7fa8665b1cd44e",
+        "hundred.clock": "f1b4ed054f2da7409810fe0179d5f59d74440264940aca02be12c646ece4c286",
+        "variable.clock": "2edbfa5ba5e7a223e3afc03f7021cc9ba1d3b5ddc25d4952866c3bd4b9d967ab",
+        "Basin.manifest.json": "064dbd59e149dec11ff2155398600c2fd5a014f9443e24e755a2c5e5b70e73a9",
+        "Basin.state": "8f7c7f031c465b02665ea11bfc8b31b3cf3a580d07d9064145a8706c680ffb93",
+        "realtime.clock": "1ae0b15c3f1edf626530ab8eca3aa0114b127dac5b5cc6f5f04b9dd024403256"
+      },
+      "metrics": {
+        "realtime": {
+          "release": {
+            "p50Us": 6722.25,
+            "p95Us": 9846.416,
+            "p99Us": 9856.0,
+            "p100Us": 9876.25,
+            "overJitter": 1793
+          },
+          "execution": {
+            "p50Us": 49.125,
+            "p95Us": 91.916,
+            "p99Us": 8338.084,
+            "p100Us": 11892.375,
+            "overJitter": 38
+          },
+          "completion": {
+            "p50Us": 6814.083,
+            "p95Us": 9921.375,
+            "p99Us": 15026.833,
+            "p100Us": 21716.125,
+            "overJitter": 1807
+          }
+        },
+        "hundred": {
+          "release": {
+            "p50Us": 0.042,
+            "p95Us": 6359.459,
+            "p99Us": 8013.375,
+            "p100Us": 12675.209,
+            "overJitter": 473
+          },
+          "execution": {
+            "p50Us": 2.292,
+            "p95Us": 8.167,
+            "p99Us": 3900.5,
+            "p100Us": 7083.459,
+            "overJitter": 38
+          },
+          "completion": {
+            "p50Us": 2.542,
+            "p95Us": 6368.709,
+            "p99Us": 8015.417,
+            "p100Us": 12683.459,
+            "overJitter": 511
+          }
+        },
+        "variable": {
+          "release": {
+            "p50Us": 807.376,
+            "p95Us": 10571.167,
+            "p99Us": 14349.876,
+            "p100Us": 16849.459,
+            "overJitter": 787
+          },
+          "execution": {
+            "p50Us": 16.25,
+            "p95Us": 37.292,
+            "p99Us": 8307.5,
+            "p100Us": 11886.291,
+            "overJitter": 38
+          },
+          "completion": {
+            "p50Us": 863.084,
+            "p95Us": 11017.084,
+            "p99Us": 14827.584,
+            "p100Us": 18148.375,
+            "overJitter": 818
+          }
+        }
+      }
+    },
+    {
+      "checkedStepsPerRun": 2400,
+      "clock": "CLOCK_MONOTONIC_RAW",
+      "elapsedUs": [
+        120000183,
+        1200024,
+        13615657
+      ],
+      "jitterUs": 2000,
+      "misses": [
+        38,
+        520,
+        305
+      ],
+      "runs": 3,
+      "sampleCounts": 28293792,
+      "sampleReferenceUs": 28221,
+      "sampleToleranceUs": 81,
+      "stateBytes": 655360,
+      "timer": "kqueue critical",
+      "division": "restoring",
+      "sha256": {
+        "Basin.wasm": "16a4db71d44003c6d01db85cd7a86d78871da55c50cbba7a09f4acf568e04ce8",
+        "runner": "4e2623e65bc38988594f3876fbcc17ef76bb516b926bce2a797a8934d6f7b35f",
+        "hundred.clock": "1652cd009e696b29a855fbe290967a14582293c5cd3f7f1808bd1831fc3787c1",
+        "variable.clock": "ba9f5c4accbb4723963afa73639a750758bad47e70448f49798d7ddad7e6d7f2",
+        "Basin.manifest.json": "064dbd59e149dec11ff2155398600c2fd5a014f9443e24e755a2c5e5b70e73a9",
+        "Basin.state": "8f7c7f031c465b02665ea11bfc8b31b3cf3a580d07d9064145a8706c680ffb93",
+        "realtime.clock": "b904f1c3dc264edc89a2eccc0d69890dc84e31d20a21b374de6bf1cf3aba712d"
+      },
+      "metrics": {
+        "realtime": {
+          "release": {
+            "p50Us": 0.084,
+            "p95Us": 0.209,
+            "p99Us": 0.25,
+            "p100Us": 1250.625,
+            "overJitter": 0
+          },
+          "execution": {
+            "p50Us": 49.667,
+            "p95Us": 92.0,
+            "p99Us": 7879.833,
+            "p100Us": 11622.958,
+            "overJitter": 38
+          },
+          "completion": {
+            "p50Us": 49.834,
+            "p95Us": 92.167,
+            "p99Us": 7880.042,
+            "p100Us": 11623.0,
+            "overJitter": 38
+          }
+        },
+        "hundred": {
+          "release": {
+            "p50Us": 0.041,
+            "p95Us": 6579.666,
+            "p99Us": 7924.458,
+            "p100Us": 11880.958,
+            "overJitter": 482
+          },
+          "execution": {
+            "p50Us": 2.375,
+            "p95Us": 7.958,
+            "p99Us": 4092.583,
+            "p100Us": 6672.917,
+            "overJitter": 38
+          },
+          "completion": {
+            "p50Us": 2.583,
+            "p95Us": 6582.083,
+            "p99Us": 7926.291,
+            "p100Us": 11884.791,
+            "overJitter": 520
+          }
+        },
+        "variable": {
+          "release": {
+            "p50Us": 0.124,
+            "p95Us": 9744.791,
+            "p99Us": 13779.708,
+            "p100Us": 17484.499,
+            "overJitter": 267
+          },
+          "execution": {
+            "p50Us": 15.083,
+            "p95Us": 34.958,
+            "p99Us": 8232.375,
+            "p100Us": 11853.458,
+            "overJitter": 38
+          },
+          "completion": {
+            "p50Us": 16.041,
+            "p95Us": 10038.25,
+            "p99Us": 13782.624,
+            "p100Us": 17487.582,
+            "overJitter": 305
+          }
+        }
+      }
+    },
+    {
+      "checkedStepsPerRun": 2400,
+      "clock": "CLOCK_MONOTONIC_RAW",
+      "elapsedUs": [
+        120000193,
+        1200073,
+        13615808
+      ],
+      "jitterUs": 2000,
+      "misses": [
+        34,
+        137,
+        91
+      ],
+      "runs": 3,
+      "sampleCounts": 27761833,
+      "sampleReferenceUs": 27704,
+      "sampleToleranceUs": 67,
+      "stateBytes": 655360,
+      "timer": "kqueue critical",
+      "division": "guarded unsigned",
+      "sha256": {
+        "runner": "4e2623e65bc38988594f3876fbcc17ef76bb516b926bce2a797a8934d6f7b35f",
+        "Fast.wasm": "aff18a4cfddb710b3ba2b8d12e3be215bb8c960b44f8f1be415171540c48ad9f",
+        "hundred.clock": "bb02a139428dbeaaab5d2eb5797e0de34b3369f961f3f2f96e8a1fc26833426d",
+        "Fast.state": "8f7c7f031c465b02665ea11bfc8b31b3cf3a580d07d9064145a8706c680ffb93",
+        "variable.clock": "e34164c233f6e024ba1e97901c41c050706b7775014eeb3bccf64f249facdeeb",
+        "Fast.manifest.json": "a30da34aa974ba4a72d3595d7b51b507092a55dce2344ee702b4ac6d5e75269c",
+        "realtime.clock": "62f6b114f5f077700d0bcfd12dc640701a0ff2e83fb414ce666911dd4a0ed613"
+      },
+      "metrics": {
+        "realtime": {
+          "release": {
+            "p50Us": 0.083,
+            "p95Us": 0.208,
+            "p99Us": 0.25,
+            "p100Us": 959.333,
+            "overJitter": 0
+          },
+          "execution": {
+            "p50Us": 58.084,
+            "p95Us": 91.5,
+            "p99Us": 2966.041,
+            "p100Us": 3023.209,
+            "overJitter": 34
+          },
+          "completion": {
+            "p50Us": 58.208,
+            "p95Us": 91.791,
+            "p99Us": 2966.166,
+            "p100Us": 3023.25,
+            "overJitter": 34
+          }
+        },
+        "hundred": {
+          "release": {
+            "p50Us": 0.041,
+            "p95Us": 2018.458,
+            "p99Us": 3875.958,
+            "p100Us": 5539.25,
+            "overJitter": 124
+          },
+          "execution": {
+            "p50Us": 6.834,
+            "p95Us": 13.208,
+            "p99Us": 1474.166,
+            "p100Us": 3011.041,
+            "overJitter": 12
+          },
+          "completion": {
+            "p50Us": 7.125,
+            "p95Us": 2087.916,
+            "p99Us": 3881.583,
+            "p100Us": 5553.916,
+            "overJitter": 137
+          }
+        },
+        "variable": {
+          "release": {
+            "p50Us": 0.124,
+            "p95Us": 1.583,
+            "p99Us": 3355.374,
+            "p100Us": 4988.333,
+            "overJitter": 57
+          },
+          "execution": {
+            "p50Us": 15.792,
+            "p95Us": 42.083,
+            "p99Us": 2896.583,
+            "p100Us": 3114.708,
+            "overJitter": 34
+          },
+          "completion": {
+            "p50Us": 16.25,
+            "p95Us": 1028.125,
+            "p99Us": 3360.374,
+            "p100Us": 5000.249,
+            "overJitter": 91
+          }
+        }
+      }
+    }
+  ]
+}

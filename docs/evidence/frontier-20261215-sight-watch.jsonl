@@ -1,0 +1,2 @@
+{"case": "Sight", "mode": "proof", "samples": 30, "ms": {"leftFault": {"p50": 15.394, "p95": 17.33, "max": 17.485}, "leftRestored": {"p50": 19.114, "p95": 22.473, "max": 24.506}, "rightFault": {"p50": 16.253, "p95": 17.655, "max": 18.122}, "rightRestored": {"p50": 19.274, "p95": 22.953, "max": 23.424}}, "firstMs": 23.929, "generations": 142, "burstCoalesced": 21, "superseded": 0, "burstFinalMs": 14.803}
+{"case": "Sight", "superseded": 1, "firstGeneration": 1, "finalGeneration": 2, "correctedMs": 43.911}

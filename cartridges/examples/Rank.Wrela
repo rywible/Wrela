@@ -1,0 +1,40 @@
+// A small private routing test. Only the stimulus generator selects a row.
+// Equal scores are resolved by the lower column index.
+world Rank {
+  index Agent = fin(2);
+  index Col = fin(8);
+  clock fast = @1x;
+  field left[Agent] : i32 = at(0, 1) @world;
+  field packet[Agent] : fiber8<i32> = 0 @sensorium;
+  field winners[Agent] : fiber8<i32> = 0 @mind;
+  field selected[Agent] : idx<Col> = 0 @mind;
+  field readout[Agent] : i32 = 0 @actuator;
+
+  dynamics deliver @fast (locality: 0, rewind: none) {
+    for a: Agent {
+      let flag = left[a];
+      store packet[a] = if flag == 1 {
+        pack8_i32(3, 7, 7, 5, 0, 7, 2, 2)
+      } else {
+        pack8_i32(0 - 4, 0 - 4, 0 - 4, 0 - 4, 0 - 2, 0 - 4, 0 - 2, 0 - 1)
+      };
+      store left[a] = 1 - flag;
+    }
+  }
+  dynamics route @fast blanket(a) (locality: 0, rewind: none) {
+    for a: Agent {
+      let scores = packet[a];
+      let ranked = topk8(scores, 2);
+      let first = lane8_i32(ranked, 0);
+      let key = fold(c: Col, old = selected[a]) {
+        if to_i32(c) == first { c } else { old }
+      };
+      store selected[a] = key;
+      store winners[a] = ranked;
+      store readout[a] = to_i32(key) + 8 * lane8_i32(ranked, 1);
+    }
+  }
+  law routing { reduce(+, 0, for a: Agent => readout[a]) == 56; }
+  probe routed { reduce(+, 0, for a: Agent => readout[a]); }
+  probe selected_sum { reduce(+, 0, for a: Agent => to_i32(selected[a])); }
+}

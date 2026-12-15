@@ -7,7 +7,11 @@ open WrelaLang WrelaCore
 /-- Straight-line operations on one lane of a dense 32-bit column. Each
     operand is an earlier register. Comparisons return canonical 0/1. -/
 inductive WordBin where
-  | add | sub | mul | band | bor | bxor | shl | shr | eq | ne | lt | le | gt | ge
+  | add | sub | mul
+  /-- Unsigned quotient with divisor 1 on zero. Both emitters guard before
+      dividing. Source division separately maps a zero divisor to zero. -/
+  | udiv
+  | band | bor | bxor | shl | shr | eq | ne | lt | le | gt | ge
   deriving DecidableEq, BEq, Repr
 
 structure PortAddress where
@@ -46,6 +50,16 @@ structure Effect where
   serial : Bool := false
   pairs : Bool := false
 
+/-- A ParIR kernel on registers local to one invocation. The endpoints
+    are word indices in the enclosing graph, never shared owner addresses. -/
+structure LaneBlock where
+  op : ParStmt
+  path : String
+  start : Nat
+  count : Nat
+  inputs : List Nat
+  outputs : List Nat
+
 structure WordRegion where
   name : String
   span : Span
@@ -60,6 +74,19 @@ structure WordRegion where
   copyBack : Bool := false
   effect : Effect := {}
   topology : Option Topology := none
+  startTick : Nat := 0
+  blocks : List LaneBlock := []
+
+/-- An inclusive delay gates the whole region, including indexed and I/O
+    stores. Periodic clocks have no delay. The entering tick owns the gate. -/
+def WordRegion.fires (r : WordRegion) (tick : Nat) : Bool :=
+  tick ≥ r.startTick && tick % r.period == 0
+
+def WordRegion.always (r : WordRegion) : Bool := r.startTick == 0 && r.period == 1
+
+def WordRegion.validClock (r : WordRegion) : Bool :=
+  if r.startTick == 0 then [1,4,16,64].contains r.period
+  else r.period == 1 && r.startTick < 4294967296
 
 def WordRegion.width (r : WordRegion) : Nat :=
   r.topology.elim 1 (fun t => 2 * t.radius + 1)
@@ -68,14 +95,16 @@ namespace WordRegion
 
 /-- Local value numbering. All loads denote the immutable entering version.
     A current read after a write resolves to the new register instead. -/
-def intern (ops : List WordOp) (op : WordOp) : List WordOp × Nat :=
-  let i := ops.findIdx (fun x => decide (x = op))
+def reuseAt (ops : List WordOp) (op : WordOp) (i : Nat) : List WordOp × Nat :=
   if ops[i]? = some op then (ops,i) else (ops ++ [op],ops.length)
+
+def intern (ops : List WordOp) (op : WordOp) : List WordOp × Nat :=
+  reuseAt ops op (ops.findIdx (fun x => decide (x = op)))
 
 theorem intern_resolves (ops : List WordOp) (op : WordOp) :
     (intern ops op).1[(intern ops op).2]? = some op ∧
     ∀ i < ops.length, (intern ops op).1[i]? = ops[i]? := by
-  dsimp only [intern]
+  dsimp only [intern,reuseAt]
   split
   · exact ⟨by assumption, fun _ _ => rfl⟩
   · exact ⟨by simp, fun i hi => List.getElem?_append_left hi⟩
@@ -120,25 +149,71 @@ def wellScoped (r : WordRegion) : Bool := Id.run do
     r.effect.guardReg.all live.contains
 
 structure Graph where
-  structured : Bool := false
+  blocksRev : List LaneBlock := []
+  packets : List (Nat × Array Nat) := []
+  -- Columns read using an index owned by another iteration.
+  sharedReads : List (Nat × Span) := []
+  -- Value numbering stops at the first fold. Accumulate subsequent
+  -- operations in reverse, with a cached next register index.
+  nextFresh : Option Nat := none
+  suffixRev : List WordOp := []
   halves : List Nat := []
   effect : Effect := {}
   holds : List HeldColumn := []
-  ops : List WordOp := []
+  interned : List WordOp := []
+  -- Distinguish source occurrences from each other and from lowering
+  -- immediates. An edit at one site cannot acquire a different site's
+  -- register just because their current values happen to agree.
+  literals : List ((Option Span × Nat) × Nat) := []
   writes : List (Nat × Nat) := []
   requested : Nat := 0
 
+def Graph.ops (g : Graph) := g.interned ++ g.suffixRev.reverse
+
+def Graph.pushFresh (g : Graph) (op : WordOp) : Graph × Nat :=
+  let i := g.nextFresh.getD g.interned.length
+  ({g with suffixRev := op :: g.suffixRev, nextFresh := some (i+1),
+           requested := g.requested + 1}, i)
+
+theorem Graph.pushFresh_eq (g : Graph) (op : WordOp)
+    (h : g.nextFresh.getD g.interned.length = g.ops.length) :
+    let (next,i) := g.pushFresh op
+    next.ops = g.ops ++ [op] ∧ i = g.ops.length ∧
+    next.nextFresh = some next.ops.length := by
+  simp [Graph.ops] at h
+  simp [Graph.pushFresh, Graph.ops, h, Nat.add_assoc]
+
 abbrev Build := StateT Graph (Except Diag)
-def emit (op : WordOp) : Build Nat := do
+def emitAt (site : Option Span) (op : WordOp) : Build Nat := do
   let g ← get
-  let (ops, i) := if g.structured then (g.ops ++ [op], g.ops.length) else intern g.ops op
-  set { g with ops, requested := g.requested + 1 }
+  if g.nextFresh.isSome then
+    let (next,i) := g.pushFresh op
+    set next
+    return i
+  if let .literal v := op then
+    let key := (site,v)
+    let found := g.literals.lookup key
+    let (interned,i) := reuseAt g.interned op (found.getD g.interned.length)
+    let literals := if found == some i then g.literals else (key,i) :: g.literals
+    set {g with interned,literals,requested := g.requested+1}
+    return i
+  let (interned, i) := intern g.interned op
+  set { g with interned, requested := g.requested + 1 }
   return i
+
+def emit (op : WordOp) : Build Nat := emitAt none op
 
 def unsupported {α} (sp : Span) (reason : String) : Build α :=
   throw {code := "E9110", span := sp, message := reason}
 
+structure FoldIndex where
+  dom : String
+  card : Nat
+  reg : Nat
+
 structure Env where
+  packetVars : List (String × Array Nat) := []
+  foldIndices : List (String × FoldIndex) := []
   p : ParProg
   dom : String
   card : Nat
@@ -149,6 +224,7 @@ structure Env where
   prev : Bool := false
   path : String := ""
   component : String := ""
+  scope : BlanketScope := .world
 
 def Env.child (env : Env) (tag : String) : Env :=
   {env with path := holdPathChild env.path tag}
@@ -201,11 +277,19 @@ def storage (p : ParProg) (sp : Span) (name : String) (bytes card : Nat) : Build
     unsupported sp s!"Invalid storage for {name}"
   return col.off
 
+def indexStorage (env : Env) (sp : Span) (name dest : String) : Build Nat := do
+  let some info := env.p.prog.env.findField name | unsupported sp "Unknown index field"
+  unless info.dom == env.dom && info.ty == .idx dest do unsupported sp "Index type mismatch"
+  storage env.p sp ("field." ++ name) 4 env.card
+
+def halfScalar (ty : DeclTy) := ty == .fix16 || ty == .q15
+def halfField (ty : DeclTy) := halfScalar ty || ty == .vec3 .fix16
+
 def packedAddress (env : Env) (sp : Span) (name index : String) (ty : DeclTy) : Build Nat := do
   unless index == env.lane && (env.locals.lookup index).isNone && env.indices.isEmpty &&
-      ((ty == .vec3 .fix16 && ["x","y","z"].contains env.component) || ty == .fix16) do
-    unsupported sp "Expected a same-lane fix16 scalar or vector component"
-  storage env.p sp (if ty == .fix16 then name else name ++ "." ++ env.component) 2 env.card
+      ((ty == .vec3 .fix16 && ["x","y","z"].contains env.component) || halfScalar ty) do
+    unsupported sp "Expected a same-lane fix16, q15 or fixed vector component"
+  storage env.p sp (if halfScalar ty then name else name ++ "." ++ env.component) 2 env.card
 
 private def halfIndex : Build (Nat × Nat) := do
   let lane ← emit .lane
@@ -242,8 +326,9 @@ def finishHalves : Build Unit := do
     exposes only its result. Never hoist a load across an iteration. -/
 private def fresh (op : WordOp) : Build Nat := do
   let g ← get
-  set {g with ops := g.ops ++ [op], requested := g.requested + 1, structured := true}
-  return g.ops.length
+  let (next,i) := g.pushFresh op
+  set next
+  return i
 
 def repeatWord (start count : Nat) (stopNegative : Bool)
     (body : Nat → Nat → Build Nat) : Build Nat := do

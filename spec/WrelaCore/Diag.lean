@@ -33,12 +33,25 @@ theorem merge_assoc (a b c : Span) : (a.merge b).merge c = a.merge (b.merge c) :
 
 end Span
 
+/-- Attached to an unsupported lowering. The producer supplies the
+    operation and the enclosing pass supplies the schedule context. -/
+structure LoweringSite where
+  node : String
+  operation : String
+  typeName : String
+  mode : String
+  path : String := ""
+  kernel : String := ""
+  dynamics : String := ""
+  deriving DecidableEq, Repr, Inhabited
+
 /-- Structured compiler error record with exact byte span, error code, message, and optional fix hint. -/
 structure Diag where
   code : String
   span : Span
   message : String
   hint : Option String := none
+  site : Option LoweringSite := none
   deriving DecidableEq, Repr, Inhabited
 
 /-- Compiler check monad with structured spanned diagnostics. -/

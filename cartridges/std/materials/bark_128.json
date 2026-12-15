@@ -1,0 +1,34 @@
+{
+  "asset": "bark_brown_02",
+  "calls": 168,
+  "dataModuleSha256": "19c0b2622333abd1414f6650c2fa99fc27f2626ac7c2ce4012354b1419958fbb",
+  "dimensionsMM": [
+    999.9990463256836,
+    999.998927116394
+  ],
+  "fuel": 3304392168,
+  "kernelSourceSha256": "ed875703ed39ecc1ef2a37ec4ceccc20a394ebefa80e28a572fd1ebeff8991b3",
+  "kernelWasmSha256": "8f3eec16185346bd2441473c0d5c345b5df6a227e97e47867055f3361c8e9dc8",
+  "license": "CC0-1.0",
+  "planes": [
+    {
+      "a": "rough",
+      "bytes": 65536,
+      "field": "base",
+      "rgb": "color",
+      "sha256": "a31bba6fe2950d372a3a3bf7f51206e4c97ab676f133fbfcb7390aee46fbcd0b"
+    },
+    {
+      "a": "height",
+      "bytes": 65536,
+      "field": "detail",
+      "rgb": "normal",
+      "sha256": "c123388b8efc3050a80eb22fc32ca92815ec49bb7780ca0a8c7c6dba97dd747d"
+    }
+  ],
+  "scaleKind": "texture repeat",
+  "side": 128,
+  "source": "https://polyhaven.com/a/bark_brown_02",
+  "sourceCatalogSha256": "b6af04c77ba58530ef9aa443cb0da4b6e571ed091ac44b9adaebdfc9f968f864",
+  "sourceSide": 1024
+}
