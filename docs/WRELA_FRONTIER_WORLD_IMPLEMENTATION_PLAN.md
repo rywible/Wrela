@@ -586,16 +586,17 @@ Exploit finite causal propagation speed (Chandy and Misra 1979 [30]; Jefferson 1
 6. When an agent's `LightCone` enters a sleeping chunk after `Δt` ticks, fast-forward that chunk on demand via `HashlifeDag` + `T^{2^k}` to its bit-exact state.
 7. Prove `lightcone_bubble_equiv_lockstep` and `lazy_cone_equiv_eager` in `WrelaVerify/TimeWarpCert.lean`.
 
-### 7.4 3D Integer `HashlifeDag` Memoization and Event-Driven `A^{Δt}` Skipping (`wrela-host/src/hashlife_dag.rs`, `std/time_warp.Wrela`)
+### 7.4 3D `HashlifeDag`, Parameterized `KBank` World-Dynamics Combinators, and Event-Driven Skipping (`wrela-host/src/hashlife_dag.rs`, `std/time_warp.Wrela`)
 
-Exploit Wrela's zero-float integer determinism using generalized 3D Hashlife (Gosper 1984 [34]) plus exact next-event jumps:
+Unify World, Optics, and Mind under one exact mathematical law (`Short KBank/TT Combinator + Sparse DefectM Residual`) using generalized 3D Hashlife (Gosper 1984 [34]):
 1. **3D `HashlifeDag` Memoization:** Canonicalize every deterministic `2^k × 2^k × 2^k` `morton3d` world tile into a hash-consed DAG node in `HTable` (`cold_bank` backed).
 2. Memoize exact `2^(k-2)`-tick transitions on world tiles and frozen-weight habitual `MotorChunk` cycles (`(tile_hash, habit_hash) -> next_hash`).
-3. Compose two `2^(k-2)` lookups into one `2^(k-1)`-tick jump in `O(1)` time, yielding `O(log T)` bit-exact evolution across repeating physical/habitual patterns.
-4. Evict non-repeating entries via deterministic LRU whenever active online weight mutation occurs so cache memory stays bounded.
-5. **Exact Event-Driven Skipping (`EventSkipCert`):** Trigger skipping strictly during sleep or committed habitual `MotorChunk` loops inside an uncontested bubble. Compute the earliest trigger tick `t_event` via `HoloTree` conservative interval bounds.
-6. Advance exact closed-form integer transitions in `O(log Δt)` and route quantized recurrences through bit-exact `Parareal`.
-7. Prove `hashlife_dag_equiv_serial` and `event_skip_equiv_serial` in `WrelaVerify/TimeWarpCert.lean`.
+3. **Parameterized `KBank` World Combinators:** Generalize repeated physical sub-processes (river flow, canopy growth, kiln cooling, spinning waterwheels) into exact parameterized `KBank` jump combinators. Drop immediately back to raw `20 Hz` `morton3d` physics the microsecond any perturbation sets `DefectM != 0`.
+4. Compose two `2^(k-2)` lookups into one `2^(k-1)`-tick jump in `O(1)` time, yielding `O(log T)` bit-exact evolution across repeating physical/habitual patterns.
+5. Evict non-repeating entries via deterministic LRU whenever active online weight mutation occurs so cache memory stays bounded.
+6. **Exact Event-Driven Skipping (`EventSkipCert`):** Trigger skipping strictly during sleep or committed habitual `MotorChunk` loops inside an uncontested bubble. Compute the earliest trigger tick `t_event` via `HoloTree` conservative interval bounds.
+7. Advance exact closed-form integer transitions in `O(log Δt)` and route quantized recurrences through bit-exact `Parareal`.
+8. Prove `hashlife_dag_equiv_serial` and `event_skip_equiv_serial` in `WrelaVerify/TimeWarpCert.lean`.
 
 ### 7.5 Parallel-Replica Archipelagos and Zero-Telepathy `HubConvergence` (`wrela-host/src/archipelago.rs`, `std/hub_convergence.Wrela`)
 
