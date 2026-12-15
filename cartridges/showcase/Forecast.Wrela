@@ -1,0 +1,53 @@
+// Small two-lens replay for AgentMindV2. Hold both cameras fixed so
+// the second delivery tests the gain learned from the first residual.
+import "AgentMindV2.Wrela" as Mind<Agent>;
+
+world Forecast {
+  index Agent = fin(2);
+  clock fast = @1x;
+  field narrow[Agent] : i32 = at(1, 1) @world;
+  field luma[Agent] : fiber8<i16> = 0 @world;
+  field sensorium[Agent] : leech24 = 0 @sensorium;
+  field deliveries[Agent] : i32 = 0 @world;
+
+  shape wall(p: vec3<fix16>) -> fix16 {
+    eval(box(24, 256, 16) @ move(0, 0, 112), p);
+  }
+  dynamics optics @fast (locality: 0, rewind: none) {
+    for a: Agent {
+      store luma[a] = sdf_luma8(wall, vec3(0, 0, 0),
+        vec3(0, 0, to_fix16(2 - narrow[a])), 0);
+    }
+  }
+  dynamics deliver @fast (locality: 0, rewind: none) {
+    for a: Agent {
+      let wht = walsh8(luma[a]);
+      let page = deliveries[a] & 1;
+      store sensorium[a] = pack24(
+        lo16(lane8(wht, 0)), lo16(lane8(wht, 1)), lo16(lane8(wht, 2)), lo16(lane8(wht, 3)),
+        lo16(lane8(wht, 4)), lo16(lane8(wht, 5)), lo16(lane8(wht, 6)), lo16(lane8(wht, 7)),
+        96,0,0,-8,0,0,lo16(15 + (narrow[a] << 4)),lo16(page),
+        0,0,0,0,0,0,0,0);
+      shear deliveries[a] += 1;
+    }
+  }
+  dynamics policy @fast blanket(a) (locality: 0, rewind: none) {
+    for a: Agent {
+      let sample = sensorium[a];
+      let prediction = Mind__predicted_sensorium[a];
+      let loss = Mind__loss(sample, prediction);
+      let model = Mind__learn(Mind__filters[a], prediction, sample);
+      store Mind__optical_loss[a] = loss;
+      store Mind__filters[a] = model;
+      store Mind__predicted_sensorium[a] = Mind__predict_packet(model, sample, Mind__previous_packet[a]);
+      store Mind__previous_packet[a] = sample;
+    }
+  }
+  law learned {
+    reduce(+, 0, for a: Agent => if deliveries[a] == 2 {
+      if lane24(Mind__filters[a], 16) == 32 { 0 } else { 1 }
+    } else { 0 }) == 0;
+  }
+  probe predicted_dc { reduce(+, 0, for a: Agent => lane24(Mind__predicted_sensorium[a], 0)); }
+  probe optical_loss { reduce(+, 0, for a: Agent => Mind__optical_loss[a]); }
+}

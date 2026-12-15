@@ -1,0 +1,44 @@
+// One odd-width packed row. The first owner at tick zero produces
+// an imaginary numerator of +2^31, which must saturate positive.
+world Phasor {
+  index Agent = fin(5);
+  clock fast = @1x;
+  field time[Agent] : i32 = 0 @world;
+  field ar[Agent] : q15 = 0 @sensorium;
+  field ai[Agent] : q15 = 0 @sensorium;
+  field br[Agent] : q15 = 0 @sensorium;
+  field bi[Agent] : q15 = 0 @sensorium;
+  field real[Agent] : q15 = 0 @mind;
+  field imaginary[Agent] : q15 = 0 @mind;
+  field scaled[Agent] : q15 = 0 @mind;
+  field output_word[Agent] : i32 = 0 @actuator;
+
+  dynamics drive @fast (locality: 0, rewind: none) {
+    for a: Agent {
+      let n = to_i32(a) + time[a] * 5;
+      store ar[a] = q15_raw(((n * 22517) & 65535) - 32768);
+      store ai[a] = q15_raw(((n * 14677) & 65535) - 32768);
+      store br[a] = q15_raw(((n * 36913) & 65535) - 32768);
+      store bi[a] = q15_raw(((n * 56897) & 65535) - 32768);
+      store time[a] = time[a] + 1;
+    }
+  }
+  dynamics policy @fast blanket(a) (locality: 0, rewind: none) {
+    for a: Agent {
+      let x = phasor_re(ar[a], ai[a], br[a], bi[a]);
+      let y = phasor_im(ar[a], ai[a], br[a], bi[a]);
+      store real[a] = x;
+      store imaginary[a] = y;
+      store scaled[a] = (x + y) * br[a];
+      store output_word[a] = to_i32(x) - to_i32(y) + to_i32(scaled[a]);
+    }
+  }
+  law extreme {
+    reduce(+, 0, for a: Agent =>
+      if to_i32(ar[a]) == -32768 && to_i32(ai[a]) == -32768 &&
+          to_i32(br[a]) == -32768 && to_i32(bi[a]) == -32768 {
+        if to_i32(imaginary[a]) == 32767 { 0 } else { 1 }
+      } else { 0 }) == 0;
+  }
+  probe mix { reduce(+, 0, for a: Agent => output_word[a]); }
+}

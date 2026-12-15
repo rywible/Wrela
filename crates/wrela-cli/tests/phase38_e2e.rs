@@ -449,6 +449,9 @@ fn observe_pipe_matches_metal_pixels_and_frame_hash() {
         );
         let hash = wrela_host::fnv1a_64(&rgb);
         assert_eq!(hash, reference.metadata["frameHash"].as_u64().unwrap());
+        assert_eq!(reference.metadata["parIRExecuted"], true);
+        assert_eq!(reference.metadata["parIRPayloadHash"], hash);
+        assert!(reference.metadata["stateHash"].is_u64());
         eprintln!(
             "{} {file} {width}x{height} frameHash={hash:016x}",
             ctx.info.name
@@ -644,6 +647,35 @@ fn contract_recovered_endpoint_does_not_erase_a_law_violation() {
     std::fs::remove_file(path).unwrap();
 }
 
+// Signed division now has a word lowering. Its fixed-point counterpart
+// must still report the exact failing operation on each shared route.
+fn division_boundary(
+    w: &mut OracleWorker,
+    program: &str,
+    numerator: &str,
+    divisor: u32,
+    stages: &[&str],
+) {
+    let expr = format!("{numerator} / {divisor}");
+    assert!(program.contains(&expr));
+    let fixed = format!("to_fix16({numerator}) / to_fix16({divisor})");
+    let bad = program.replace(&expr, &format!("to_i32({fixed})"));
+    for stage in stages {
+        let good = inspect(w, program.as_bytes(), stage);
+        assert!(!good.artifact.is_empty(), "{stage}: {}", good.metadata);
+        let rejected = inspect(w, bad.as_bytes(), stage);
+        let d = &rejected.metadata["blocked"];
+        assert!(rejected.artifact.is_empty());
+        assert_eq!(d["code"], "E9110");
+        assert_eq!(d["operation"], "/");
+        assert_eq!(d["mode"], "fix16.8");
+        assert!(d["reason"].is_string());
+        let lo = d["byteStart"].as_u64().unwrap() as usize;
+        let hi = d["byteEnd"].as_u64().unwrap() as usize;
+        assert_eq!(&bad[lo..hi], fixed);
+    }
+}
+
 #[test]
 fn contract_ordered_columns_round_trip_and_detect_a_wrong_shader() {
     let mut w = worker();
@@ -665,10 +697,8 @@ fn contract_ordered_columns_round_trip_and_detect_a_wrong_shader() {
     assert_eq!(ssa["simdLoops"], 1);
     assert_eq!(ssa["candidateLoops"], 1);
     assert_eq!(ssa["usedForEmission"], false);
-    let unsupported = src.replace("+= vel[i]", "+= vel[i] / 2");
-    let blocked = inspect(&mut w, unsupported.as_bytes(), "wasm");
-    assert!(blocked.artifact.is_empty());
-    assert!(blocked.metadata["blocked"]["reason"].is_string());
+    let divided = src.replace("+= vel[i]", "+= vel[i] / 2");
+    division_boundary(&mut w, &divided, "vel[i]", 2, &["wasm"]);
 
     for n in [1usize, 4, 35, 515] {
         let base = src.replace("fin(4)", &format!("fin({n})"));
@@ -687,8 +717,29 @@ fn contract_ordered_columns_round_trip_and_detect_a_wrong_shader() {
                 inspect(&mut w, code, "par").metadata["referenceKernels"],
                 serde_json::json!([])
             );
-            assert_eq!(wasm.metadata["wasmModelProof"], false);
-            assert_eq!(shader.metadata["wgslExecutionProof"], false);
+            assert_eq!(wasm.metadata["wasmModelProof"], true);
+            assert_eq!(
+                wasm.metadata["wasmTheorem"],
+                "WrelaVerify.ExecutionPlan.ordered_wasm"
+            );
+            let scalar = inspect(&mut w, code, "wasm-scalar");
+            assert_eq!(scalar.metadata["baseline"], "scalar");
+            assert_eq!(scalar.metadata["route"], "wordRegions");
+            assert_eq!(scalar.metadata["simdLoops"], 0);
+            assert_eq!(scalar.metadata["audit"], true);
+            assert_ne!(wasm.artifact, scalar.artifact);
+            assert_eq!(scalar.metadata["wasmModelProof"], false);
+            assert!(scalar.metadata["wasmTheorem"].is_null());
+            assert_eq!(shader.metadata["wgslExecutionProof"], true);
+            assert_eq!(
+                shader.metadata["wgslTheorem"],
+                "WrelaVerify.ExecutionPlan.ordered_execution"
+            );
+            let tiled = inspect(&mut w, code, "sram");
+            assert_eq!(tiled.metadata["wasmModelProof"], false);
+            assert!(tiled.metadata["wasmTheorem"].is_null());
+            assert_eq!(tiled.metadata["wgslExecutionProof"], false);
+            assert!(tiled.metadata["wgslTheorem"].is_null());
             assert_eq!(shader.metadata["dispatchesBeforeFusion"], 2);
             assert_eq!(shader.metadata["dispatches"], count);
             assert_eq!(wasm.metadata["simdLoops"], if n < 4 { 0 } else { 2 });
@@ -701,6 +752,9 @@ fn contract_ordered_columns_round_trip_and_detect_a_wrong_shader() {
             let host = WrelaHost::with_layout(layout.into()).unwrap();
             let mut cpu = host
                 .instantiate_cartridge(&wasm.artifact, &wasm.metadata, manifest())
+                .unwrap();
+            let mut baseline = host
+                .instantiate_cartridge(&scalar.artifact, &scalar.metadata, manifest())
                 .unwrap();
             let text = std::str::from_utf8(&shader.artifact).unwrap();
             let gpu =
@@ -723,6 +777,7 @@ fn contract_ordered_columns_round_trip_and_detect_a_wrong_shader() {
             }
             let initial = &frame[..layout.state_bytes];
             cpu.state_mut().copy_from_slice(initial);
+            baseline.state_mut().copy_from_slice(initial);
             gpu.write_state(initial).unwrap();
             let mut req = 2u32.to_le_bytes().to_vec();
             req.extend_from_slice(&frame);
@@ -732,8 +787,10 @@ fn contract_ordered_columns_round_trip_and_detect_a_wrong_shader() {
             assert!(r.accepted, "{}", r.metadata);
             assert_eq!(r.metadata["rewindChecked"], true);
             let expected = &r.artifact[..layout.state_bytes];
-            for _ in 0..2 {
+            for tick in 1..=2 {
                 cpu.step_v2(1_000_000).unwrap();
+                baseline.step_v2(1_000_000).unwrap();
+                assert_eq!(cpu.state(), baseline.state(), "n={n} tick={tick}");
             }
             gpu.run(2);
             assert!(cpu.state() == expected);
@@ -1049,7 +1106,12 @@ fn contract_word_regions_keep_entering_and_current_reads_distinct() {
     let two = run(&vector, 17);
     assert_eq!(two["simdLoops"], 1);
     assert_eq!(two["probes"]["total"], 35 * (1 + 5 + 31));
-    let fit = include_str!("../../../cartridges/bench_v2/rev_ad_fit.Wrela");
+    let fit = include_str!("../../../cartridges/bench_v2/controls/rev_ad_fit.Wrela");
+    let spectral = include_str!("../../../cartridges/bench_v2/rev_ad_fit.Wrela");
+    let small = spectral.replace("fin(16)", "fin(5)");
+    let projected = run(&small, 2);
+    assert_eq!(projected["probes"]["loss"], 64740);
+    assert_eq!(projected["simdLoops"], 1);
     let fitted = run(fit, 3);
     assert_eq!(fitted["probes"]["loss"], 64);
     assert_eq!(fitted["simdLoops"], 1);
@@ -1061,6 +1123,7 @@ fn contract_word_regions_keep_entering_and_current_reads_distinct() {
     for (program, ticks) in [
         (code, 18),
         (fit, 4),
+        (spectral, 4),
         (
             include_str!("../../../cartridges/bench_v2/phase31_rev_physics.Wrela"),
             4,
@@ -1083,13 +1146,8 @@ fn contract_word_regions_keep_entering_and_current_reads_distinct() {
         assert_eq!(r["sram"]["boundariesCompared"], ticks);
     }
     let mut w = worker();
-    let broken = code.replace("y[i] - prev y[i]", "if y[i] > 1 { y[i] / 2 } else { 3 }");
-    for target in ["wasm", "wgsl"] {
-        let r = inspect(&mut w, broken.as_bytes(), target);
-        assert!(r.artifact.is_empty());
-        assert_eq!(r.metadata["blocked"]["code"], "E9110");
-        assert!(r.metadata["blocked"]["byteStart"].as_u64().unwrap() > 0);
-    }
+    let divided = code.replace("y[i] - prev y[i]", "if y[i] > 1 { y[i] / 2 } else { 3 }");
+    division_boundary(&mut w, &divided, "y[i]", 2, &["wasm", "wgsl"]);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -1097,7 +1155,9 @@ fn contract_word_regions_keep_entering_and_current_reads_distinct() {
 fn contract_strict_proofs_reject_empty_and_incomplete_reports() {
     for (file, ok) in [
         ("examples/Transfer.Wrela", true),
-        ("showcase/SimWorld.Wrela", false),
+        ("examples/Cohort.Wrela", true),
+        ("showcase/SimWorld.Wrela", true),
+        ("showcase/EmbodiedWorld.Wrela", true),
         ("bench_v2/phase31_rev_physics.Wrela", false),
     ] {
         let r = Command::new(env!("CARGO_BIN_EXE_wrela"))
@@ -1114,6 +1174,46 @@ fn contract_strict_proofs_reject_empty_and_incomplete_reports() {
         );
         assert!(String::from_utf8_lossy(&r.stdout).contains("route=v2"));
     }
+    // Keep the incomplete-report control on the same showcase. One wrong
+    // role leaves the energy proof intact and invalidates the other law.
+    let path = root().join("cartridges/showcase/SimWorld.Wrela");
+    let src = std::fs::read_to_string(&path).unwrap();
+    let broken = src.replace(
+        "role[Agent] : hv4k = 47;",
+        "role[Agent] : hv4k = at(0, 47);",
+    );
+    assert_ne!(src, broken);
+    let mut w = worker();
+    let linked = w.link_file(&path, broken.as_bytes()).unwrap();
+    assert!(linked.accepted, "{}", linked.metadata);
+    let fixture = std::env::temp_dir().join(format!("cohort-{}.Wrela", std::process::id()));
+    std::fs::write(&fixture, &linked.artifact).unwrap();
+    let r = Command::new(env!("CARGO_BIN_EXE_wrela"))
+        .arg("prove")
+        .arg(&fixture)
+        .args(["--v2", "--require-all"])
+        .output()
+        .unwrap();
+    std::fs::remove_file(&fixture).unwrap();
+    assert_eq!(r.status.code(), Some(1), "{r:?}");
+    let text = String::from_utf8(r.stdout).unwrap();
+    assert!(
+        text.contains("world=SimWorld proved=1/2 route=v2"),
+        "{text}"
+    );
+    assert!(text
+        .lines()
+        .any(|l| l.contains("energy_closed") && l.contains("PROVED")));
+    assert!(text
+        .lines()
+        .any(|l| l.contains("colony_truth") && l.contains("runtime monitor only")));
+    let mut world = World::load(&mut w, &linked.artifact).unwrap();
+    let result = world.check_par(2).unwrap();
+    assert_eq!(result["lawMonitor"]["colony_truth"]["firstFailedStep"], 1);
+    assert_eq!(result["laws"]["colony_truth"], true);
+    assert_eq!(result["lawViolation"], true);
+    assert_eq!(result["endpointViolation"], false);
+    assert_eq!(result["ok"], false);
 }
 
 #[test]
@@ -1187,13 +1287,9 @@ fn contract_split_loops_keep_each_storage_version() {
         assert_eq!(r["regions"].as_array().unwrap().len(), 1);
         assert_eq!(r["probes"]["sum"], sum);
     }
-    let bad = code.replace("prev x[j] + x[j]", "prev x[j] / 3");
+    let divided = code.replace("prev x[j] + x[j]", "prev x[j] / 3");
     let mut w = worker();
-    for stage in ["wasm", "wgsl", "sram"] {
-        let rejected = inspect(&mut w, bad.as_bytes(), stage);
-        assert_eq!(rejected.metadata["blocked"]["code"], "E9110");
-        assert!(rejected.artifact.is_empty());
-    }
+    division_boundary(&mut w, &divided, "prev x[j]", 3, &["wasm", "wgsl", "sram"]);
     std::fs::remove_file(path).unwrap();
 }
 
@@ -1471,7 +1567,25 @@ fn contract_real_showcases_with_changing_frames() {
                 .count(),
             if name == "SimWorld" { 1 } else { 4 }
         );
-        assert!(entries.iter().all(|x| x["proved"].is_boolean()));
+        assert_eq!(entries.len(), if name == "SimWorld" { 2 } else { 5 });
+        for entry in entries {
+            assert_eq!(
+                entry["integerConservation"],
+                entry["name"] != "colony_truth",
+                "{entry}"
+            );
+        }
+        if name == "EmbodiedWorld" {
+            let ledger = entries
+                .iter()
+                .find(|x| x["name"] == "body_energy_closed")
+                .unwrap();
+            assert!(ledger["status"]
+                .as_str()
+                .unwrap()
+                .contains("nonnegative integer ledger"));
+        }
+        assert!(entries.iter().all(|x| x["proved"] == true));
         let abi = inspect(&mut w, src, "abi").metadata;
         let manifest = || CartridgeManifest::parse(&abi).unwrap();
         let wasm = inspect(&mut w, src, "wasm");
@@ -1742,10 +1856,32 @@ fn contract_message_transform_preserves_both_boundaries() {
         }
     }
     drop(world);
-    let bad = code.replace("x * 3", "x / 3");
-    for stage in ["wasm", "wgsl"] {
-        let rejected = inspect(&mut w, bad.as_bytes(), stage);
-        assert_eq!(rejected.metadata["blocked"]["code"], "E9110");
-        assert!(rejected.artifact.is_empty());
-    }
+    let divided = code.replace("x * 3", "x / 3");
+    division_boundary(&mut w, &divided, "x", 3, &["wasm", "wgsl"]);
+}
+
+#[test]
+fn contract_direct_proof_attaches_to_the_selected_shader_only() {
+    let mut w = worker();
+    let src = source(35, 19, "+=");
+    let literal = inspect(&mut w, src.as_bytes(), "wgsl");
+    assert_eq!(literal.metadata["route"], "constant");
+    assert_eq!(literal.metadata["wgslExecutionProof"], true);
+    assert_eq!(
+        literal.metadata["wgslTheorem"],
+        "WrelaVerify.ExecutionPlan.literal_execution"
+    );
+    assert!(!literal.artifact.is_empty());
+    let tiled = inspect(&mut w, src.as_bytes(), "sram");
+    assert!(!tiled.artifact.is_empty());
+    assert_ne!(literal.artifact, tiled.artifact);
+    assert_eq!(tiled.metadata["wgslExecutionProof"], false);
+    assert!(tiled.metadata["wgslTheorem"].is_null());
+    let mixed = src
+        .replace("field x", "field y[I] : i32 = 2; field x")
+        .replace("+= 19;", "+= prev y[i] + 19;");
+    let word = inspect(&mut w, mixed.as_bytes(), "wgsl");
+    assert_eq!(word.metadata["route"], "wordRegions");
+    assert_eq!(word.metadata["wgslExecutionProof"], false);
+    assert!(word.metadata["wgslTheorem"].is_null());
 }

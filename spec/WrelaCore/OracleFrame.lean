@@ -18,12 +18,16 @@ def frameLimit : Nat := 16 * 1024 * 1024
 
 /-- Four length bytes suffice for both inner lengths under the transport cap.
     Reject oversized varints before invoking the general recursive decoder. -/
-def decodeOracleFrame (bs : ByteArray) : Option OracleFrame := do
+def decodeWith (code : Codec OracleFrame)
+    (length : Nat → ByteArray → Nat → Option (Nat × Nat)) (bs : ByteArray) :
+    Option OracleFrame := do
   guard (bs.size ≤ frameLimit)
-  let (n, p) ← decodeLeb128Go 4 bs 1
-  let _ ← decodeLeb128Go 4 bs (p + n)
-  let (f, consumed) ← oracleFrameCodec.decode bs 0
-  guard (consumed == bs.size && oracleFrameCodec.encode f == bs)
+  let (n, p) ← length 4 bs 1
+  let _ ← length 4 bs (p + n)
+  let (f, consumed) ← code.decode bs 0
+  guard (consumed == bs.size && code.encode f == bs)
   return f
+
+def decodeOracleFrame := decodeWith oracleFrameCodec decodeLeb128Go
 
 end WrelaCore

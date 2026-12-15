@@ -1,0 +1,61 @@
+// One visitor. Linear dimensions are integer multiples of 1/256 metre.
+// The simulation consumes one input per channel at 20 Hz. A turn is
+// 65,536 units. Positive yaw turns right. Positive pitch looks down.
+module FirstPerson<index Visitor> {
+  field x[Visitor] : i32 = 0 @world;
+  field y[Visitor] : i32 = 302 @world;
+  field z[Visitor] : i32 = 0 @world;
+  field yaw[Visitor] : i32 = 0 @world;
+  field pitch[Visitor] : i32 = 3456 @world;
+  field seated[Visitor] : i32 = 1 @world;
+  field last_x[Visitor] : i32 = 0 @world;
+  field last_z[Visitor] : i32 = 0 @world;
+  field speed_x[Visitor] : i32 = 0 @world;
+  field speed_z[Visitor] : i32 = 0 @world;
+  field dx[Visitor] : i32 = 0 @world;
+  field dz[Visitor] : i32 = 0 @world;
+  field qx[Visitor] : i32 = 0 @world;
+  field qy[Visitor] : i32 = 0 @world;
+  field qz[Visitor] : i32 = 0 @world;
+  field qw[Visitor] : i32 = 1024 @world;
+
+  // Half-wave parabola with a correction for its mid-quadrant bias.
+  // The rotor uses its actual squared norm. It need not be a unit vector.
+  step sine(angle: i32) -> i32 {
+    let u = (angle & 32767) - 16384;
+    let parabola = (268435456 - u * u) >> 16;
+    let v = parabola + ((((parabola * parabola) >> 12) - parabola) * 922 >> 12);
+    if (angle & 32768) == 0 { v } else { 0 - v }
+  }
+
+  step gain(strafe: i32, forward: i32, buttons: i32) -> i32 {
+    if strafe*strafe + forward*forward > 16777216 { 0 }
+    else { if (buttons & 1) == 1 { 70 } else { 41 } }
+  }
+
+  step scaled(v: i32, speed: i32) -> i32 {
+    (((v + 2048) >> 12) * speed + 2048) >> 12
+  }
+
+  // Integrate a two-tick linear ramp. A stop also lasts 100 ms.
+  step blend(a: i32, b: i32) -> i32 {
+    let v = a + b;
+    if v < 0 { (v + 1) >> 1 } else { v >> 1 }
+  }
+
+  step signed_axis(delta: i32) -> fix16 {
+    if delta < 0 { -256 } else { 256 }
+  }
+
+  step slide(delta: i32, distance: fix16) -> i32 {
+    let d = to_i32(distance);
+    if d < 0 { delta } else {
+      let room = clamp(d - 1, 0, 72);
+      clamp(delta, 0 - room, room)
+    }
+  }
+
+  step eye_height(sitting: i32, floor_level: i32) -> i32 {
+    floor_level + if sitting == 1 { 302 } else { 422 }
+  }
+}

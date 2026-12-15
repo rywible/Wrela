@@ -32,6 +32,9 @@ use wrela_tune::invariant_solver::{
 };
 use wrela_tune::{WorkerCompiler, OracleClient};
 
+#[path = "support/worlds.rs"]
+mod worlds;
+
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -366,17 +369,47 @@ fn phase32_bit_identical_all_cartridges_and_500_random_worlds() {
         std_files.len()
     );
 
-    // 1B. Phase 32 grammar. New typed-only worlds use the framed compiler in phase38_e2e.
-    let bench_files = sorted_wrela_files(&root.join("cartridges/bench_v2"))
-        .into_iter().filter(|p| !matches!(p.file_stem().and_then(|s| s.to_str()),
-            Some("hv4k_bundle" | "particles_soa" | "rev_ad_fit" | "sdf_raymarch3d" | "stencil3d_64")))
-        .collect::<Vec<_>>();
-    assert!(
-        bench_files.len() >= 11,
-        "expected >= 11 files in cartridges/bench_v2/, got {}",
-        bench_files.len()
-    );
-    for path in &bench_files {
+    // 1B. Preserve the Phase 32 corpus and compare both current artifacts
+    // for every later workload with a standalone and a persistent compiler.
+    let linked = TempDirGuard::new("closed");
+    let mut linker = worlds::linker();
+    let bench_files = sorted_wrela_files(&root.join("cartridges/bench_v2"));
+    let phase32 = [
+        "e8_snap_v2", "phase10_geometry_v2", "phase15_lightcone_v2",
+        "phase18_sheaf_mera_v2", "phase19_landauer_godel_v2", "phase28_formula_bank_bench",
+        "phase31_rev_physics", "phase31_rotor_invariants", "sdf_march_v2", "sparse_dot_v2", "tier_l_v2",
+    ];
+    for name in phase32.into_iter().chain(["hv4k_bundle", "particles_soa", "rev_ad_fit",
+                                           "sdf_raymarch3d", "stencil3d_64", "browser_walk"]) {
+        assert!(bench_files.iter().any(|p| p.file_stem().unwrap() == name), "missing {name}");
+    }
+    assert!(bench_files.len() >= 17);
+    for source in &bench_files {
+        let name = source.file_stem().unwrap().to_str().unwrap();
+        let path = &worlds::closed(&mut linker, &linked.path, source);
+        if !phase32.contains(&name) {
+            // The single-file Phase 32 grammar predates the typed worlds.
+            // Require the same byte equality and Naga audit on their actual
+            // multi-entry output, plus the Lean audits and metadata equality.
+            let bytes = std::fs::read(path).unwrap();
+            for (stage, audit) in [("wasm", "audit"), ("wgsl", "zeroFloat")] {
+                let worker = linker.request(wrela_tune::oracle::Operation::Inspect, &bytes, stage).unwrap();
+                assert!(worker.accepted && !worker.artifact.is_empty(), "{name} {stage}: {}", worker.metadata);
+                assert_eq!(worker.metadata[audit], true, "{name} {stage}");
+                let out = linked.path.join(format!("{name}.{stage}"));
+                let cli = Command::new(oracle_bin()).args(["inspect", "--stage", stage, "--source"])
+                    .arg(path).arg("--out").arg(&out).output().unwrap();
+                assert!(cli.status.success(), "{name} {stage}: {}", String::from_utf8_lossy(&cli.stderr));
+                let meta: serde_json::Value = serde_json::from_slice(&cli.stdout).unwrap();
+                assert_eq!(meta, worker.metadata, "{name} {stage}");
+                assert_eq!(std::fs::read(out).unwrap(), worker.artifact, "{name} {stage}");
+                if stage == "wgsl" {
+                    let text = std::str::from_utf8(&worker.artifact).unwrap();
+                    assert!(validate_wgsl_zero_float(text).unwrap().zero_float_certified);
+                }
+            }
+            continue;
+        }
         let opts = BuildOptions::default();
         let sub = compile_both_via_oracle(&oracle, path, None, &opts)
             .unwrap_or_else(|e| panic!("subprocess both failed on {}: {e}", path.display()));

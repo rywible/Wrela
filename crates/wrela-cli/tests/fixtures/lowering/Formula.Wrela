@@ -1,0 +1,5 @@
+module Formula {
+  step bend(x: i32) -> i32 {
+    if x < 0 { x } else { 3 + (x + 2) }
+  }
+}

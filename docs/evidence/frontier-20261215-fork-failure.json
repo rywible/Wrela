@@ -1,0 +1,98 @@
+{
+  "calls": 28326,
+  "certificateBytes": 0,
+  "certifiedCells": 0,
+  "coreBytes": 10496,
+  "exactFallbackRequired": true,
+  "fitUs": 301046,
+  "fuel": 3783413943,
+  "incomplete": 0,
+  "input": "cartridges/bench_v2/optical_branch.Wrela",
+  "moduleSha256": "50558960599f92ad7d48d7d26326390530da96086dafb377741049e945a621e1",
+  "packetBytes": 10540,
+  "packetSha256": "b6b87f59863455cdc276ffdf0e9881a978d39ced9e688587ad634b520e740c44",
+  "seed": 890272909,
+  "shifts": [
+    6,
+    6,
+    6,
+    6,
+    6,
+    -2
+  ],
+  "sourceSha256": "b0422d1e319be3a8edb2c103a3f5cddbcdf2a3a8ea460ce039d0c6ad71443a1f",
+  "sweeps": [
+    {
+      "calls": 8136,
+      "direction": "prefix",
+      "effective_rank": [
+        6,
+        7,
+        7,
+        6,
+        6
+      ],
+      "peak_weight": 1.0000000000000002,
+      "queries": 10496,
+      "swaps": 9
+    },
+    {
+      "calls": 6200,
+      "direction": "suffix",
+      "effective_rank": [
+        7,
+        7,
+        8,
+        7,
+        8
+      ],
+      "peak_weight": 1.0,
+      "queries": 10240,
+      "swaps": 21
+    },
+    {
+      "calls": 4848,
+      "direction": "prefix",
+      "effective_rank": [
+        8,
+        8,
+        8,
+        8,
+        8
+      ],
+      "peak_weight": 1.0026238761817698,
+      "queries": 10496,
+      "swaps": 16
+    },
+    {
+      "calls": 4197,
+      "direction": "suffix",
+      "effective_rank": [
+        8,
+        8,
+        8,
+        8,
+        8
+      ],
+      "peak_weight": 1.0086959321418747,
+      "queries": 10240,
+      "swaps": 19
+    },
+    {
+      "calls": 4945,
+      "direction": "prefix",
+      "effective_rank": [
+        8,
+        8,
+        8,
+        8,
+        8
+      ],
+      "peak_weight": 1.000159053104193,
+      "queries": 10496,
+      "swaps": 18
+    }
+  ],
+  "trainingKeyBytes": 169956,
+  "trainingKeysSha256": "5d996473de5ec457902e4178db1599c532b223faedf59fa30566248ecf665779"
+}

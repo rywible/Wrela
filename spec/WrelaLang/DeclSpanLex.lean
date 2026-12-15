@@ -105,70 +105,71 @@ def binBytes (n : Nat) : List UInt8 :=
 /-! ## 2. Spanned Maximal-Munch Scanner (`CheckM`) -/
 
 /-- Maximal-munch punctuation & operator scanner (1st-byte dispatch, 2-byte before 1-byte). -/
-def scanDeclPunct (pos : Nat) : List UInt8 → CheckM (DeclToken × List UInt8)
+def scanPunctWith {α : Type} (pos : Nat)
+    (emit : DeclToken → List UInt8 → Nat → CheckM α) : List UInt8 → CheckM α
   | 45 :: rest =>
       match rest with
-      | 62 :: r => .ok (.arrow, r)
-      | 124 :: r => .ok (.minusPipe, r)
-      | _ => .ok (.minus, rest)
+      | 62 :: r => emit .arrow r 2
+      | 124 :: r => emit .minusPipe r 2
+      | _ => emit .minus rest 1
   | 61 :: rest =>
       match rest with
-      | 62 :: r => .ok (.fatArrow, r)
-      | 61 :: r => .ok (.eqeq, r)
-      | _ => .ok (.assign, rest)
+      | 62 :: r => emit .fatArrow r 2
+      | 61 :: r => emit .eqeq r 2
+      | _ => emit .assign rest 1
   | 33 :: rest =>
       match rest with
-      | 61 :: r => .ok (.neq, r)
-      | _ => .ok (.bang, rest)
+      | 61 :: r => emit .neq r 2
+      | _ => emit .bang rest 1
   | 43 :: rest =>
       match rest with
-      | 61 :: r => .ok (.plusEq, r)
-      | 124 :: r => .ok (.plusPipe, r)
-      | _ => .ok (.plus, rest)
+      | 61 :: r => emit .plusEq r 2
+      | 124 :: r => emit .plusPipe r 2
+      | _ => emit .plus rest 1
   | 94 :: rest =>
       match rest with
-      | 61 :: r => .ok (.caretEq, r)
-      | _ => .ok (.caret, rest)
+      | 61 :: r => emit .caretEq r 2
+      | _ => emit .caret rest 1
   | 42 :: rest =>
       match rest with
-      | 124 :: r => .ok (.starPipe, r)
-      | _ => .ok (.star, rest)
+      | 124 :: r => emit .starPipe r 2
+      | _ => emit .star rest 1
   | 60 :: rest =>
       match rest with
-      | 60 :: r => .ok (.shl, r)
-      | 61 :: r => .ok (.le, r)
-      | _ => .ok (.lt, rest)
+      | 60 :: r => emit .shl r 2
+      | 61 :: r => emit .le r 2
+      | _ => emit .lt rest 1
   | 62 :: rest =>
       match rest with
-      | 62 :: r => .ok (.shr, r)
-      | 61 :: r => .ok (.ge, r)
-      | _ => .ok (.gt, rest)
+      | 62 :: r => emit .shr r 2
+      | 61 :: r => emit .ge r 2
+      | _ => emit .gt rest 1
   | 38 :: rest =>
       match rest with
-      | 38 :: r => .ok (.andand, r)
-      | _ => .ok (.amp, rest)
+      | 38 :: r => emit .andand r 2
+      | _ => emit .amp rest 1
   | 124 :: rest =>
       match rest with
-      | 124 :: r => .ok (.oror, r)
-      | _ => .ok (.pipe, rest)
+      | 124 :: r => emit .oror r 2
+      | _ => emit .pipe rest 1
   | 46 :: rest =>
       match rest with
-      | 46 :: r => .ok (.dotdot, r)
-      | _ => .ok (.dot, rest)
-  | 123 :: rest => .ok (.lbrace, rest)
-  | 125 :: rest => .ok (.rbrace, rest)
-  | 40 :: rest => .ok (.lparen, rest)
-  | 41 :: rest => .ok (.rparen, rest)
-  | 91 :: rest => .ok (.lbracket, rest)
-  | 93 :: rest => .ok (.rbracket, rest)
-  | 59 :: rest => .ok (.semi, rest)
-  | 44 :: rest => .ok (.comma, rest)
-  | 58 :: rest => .ok (.colon, rest)
-  | 47 :: rest => .ok (.slash, rest)
-  | 37 :: rest => .ok (.percent, rest)
-  | 92 :: rest => .ok (.backslash, rest)
-  | 126 :: rest => .ok (.tilde, rest)
-  | 64 :: rest => .ok (.at, rest)
+      | 46 :: r => emit .dotdot r 2
+      | _ => emit .dot rest 1
+  | 123 :: rest => emit .lbrace rest 1
+  | 125 :: rest => emit .rbrace rest 1
+  | 40 :: rest => emit .lparen rest 1
+  | 41 :: rest => emit .rparen rest 1
+  | 91 :: rest => emit .lbracket rest 1
+  | 93 :: rest => emit .rbracket rest 1
+  | 59 :: rest => emit .semi rest 1
+  | 44 :: rest => emit .comma rest 1
+  | 58 :: rest => emit .colon rest 1
+  | 47 :: rest => emit .slash rest 1
+  | 37 :: rest => emit .percent rest 1
+  | 92 :: rest => emit .backslash rest 1
+  | 126 :: rest => emit .tilde rest 1
+  | 64 :: rest => emit .at rest 1
   | b :: _ =>
       CheckM.fail "E1001" { byteStart := pos, byteEnd := pos + 1 }
         s!"unexpected byte 0x{Nat.toDigits 16 b.toNat |> String.ofList}"
@@ -176,8 +177,12 @@ def scanDeclPunct (pos : Nat) : List UInt8 → CheckM (DeclToken × List UInt8)
   | [] =>
       CheckM.fail "E1001" { byteStart := pos, byteEnd := pos } "unexpected end of input"
 
+def scanDeclPunct (pos : Nat) : List UInt8 → CheckM (DeclToken × List UInt8) :=
+  scanPunctWith pos (fun t rest _ => .ok (t,rest))
+
 /-- Scan one maximal-munch token starting at byte offset `pos`. -/
-def scanDeclToken (pos : Nat) : List UInt8 → CheckM (DeclToken × List UInt8)
+def scanTokenWith {α : Type} (pos : Nat)
+    (emit : DeclToken → List UInt8 → Nat → CheckM α) : List UInt8 → CheckM α
   | [] =>
       CheckM.fail "E1001" { byteStart := pos, byteEnd := pos } "unexpected end of input"
   | b :: bs =>
@@ -188,7 +193,7 @@ def scanDeclToken (pos : Nat) : List UInt8 → CheckM (DeclToken × List UInt8)
       else if isAlphaB b || b == 95 then
         let taken := (b :: bs).takeWhile isWordB
         let rest := (b :: bs).drop taken.length
-        .ok (.ident (identOfBytes taken), rest)
+        emit (.ident (identOfBytes taken)) rest taken.length
       else if isDigitB b then
         if b == 48 && bs.take 1 == [120] then
           let taken := (bs.drop 1).takeWhile isHexDigitOrSep
@@ -198,7 +203,7 @@ def scanDeclToken (pos : Nat) : List UInt8 → CheckM (DeclToken × List UInt8)
               "hexadecimal literal `0x` requires at least one hex digit"
           else
             let vals := digs.map (fun x => (hexValB x).getD 0)
-            .ok (.num (digitsValue 16 vals), (bs.drop 1).drop taken.length)
+            emit (.num (digitsValue 16 vals)) ((bs.drop 1).drop taken.length) (taken.length + 2)
         else if b == 48 && bs.take 1 == [98] then
           let taken := (bs.drop 1).takeWhile isBinDigitOrSep
           let digs := taken.filter (fun x => x != 95)
@@ -207,22 +212,101 @@ def scanDeclToken (pos : Nat) : List UInt8 → CheckM (DeclToken × List UInt8)
               "binary literal `0b` requires at least one binary digit"
           else
             let vals := digs.map (fun x => (binValB x).getD 0)
-            .ok (.num (digitsValue 2 vals), (bs.drop 1).drop taken.length)
+            emit (.num (digitsValue 2 vals)) ((bs.drop 1).drop taken.length) (taken.length + 2)
         else
           let taken := (b :: bs).takeWhile isDecDigitOrSep
           let digs := taken.filter (fun x => x != 95)
           let vals := digs.map (fun x => x.toNat - 48)
-          .ok (.num (digitsValue 10 vals), (b :: bs).drop taken.length)
+          emit (.num (digitsValue 10 vals)) ((b :: bs).drop taken.length) taken.length
       else if b == 34 then
         let taken := bs.takeWhile isDeclStrB
         match bs.drop taken.length with
-        | 34 :: rest => .ok (.str (identOfBytes taken), rest)
+        | 34 :: rest => emit (.str (identOfBytes taken)) rest (taken.length + 2)
         | _ =>
             CheckM.fail "E1003" { byteStart := pos, byteEnd := pos + 1 + taken.length }
               "unclosed string literal"
               (some "terminate the string literal with a closing `\"` on the same line")
       else
-        scanDeclPunct pos (b :: bs)
+        scanPunctWith pos emit (b :: bs)
+
+
+def scanDeclToken (pos : Nat) : List UInt8 → CheckM (DeclToken × List UInt8) :=
+  scanTokenWith pos (fun t rest _ => .ok (t,rest))
+
+private theorem punctWidth {α : Type} (pos : Nat) (emit : DeclToken → List UInt8 → Nat → CheckM α)
+    (xs : List UInt8) :
+    scanPunctWith pos emit xs =
+      match scanDeclPunct pos xs with
+      | .ok (t,rest) => emit t rest (xs.length - rest.length)
+      | .error d => .error d := by
+  unfold scanDeclPunct
+  rw [scanPunctWith.eq_def,scanPunctWith.eq_def]
+  split <;> first | rfl | (simp; done) | (split <;> simp [Nat.add_assoc])
+
+private theorem prefix_length (f : UInt8 → Bool) (xs : List UInt8) :
+    (xs.takeWhile f).length ≤ xs.length := by
+  induction xs with
+  | nil => exact Nat.le_refl _
+  | cons x xs ih =>
+    rw [List.takeWhile_cons]
+    split <;> simp [ih]
+
+/-- Width from the locally consumed bytes equals the original length
+    difference, including punctuation, digit separators and
+    string quotes. No successful scan has to walk the unconsumed suffix. -/
+theorem scanTokenWith_eq {α : Type} (pos : Nat) (emit : DeclToken → List UInt8 → Nat → CheckM α)
+    (xs : List UInt8) :
+    scanTokenWith pos emit xs =
+      match scanDeclToken pos xs with
+      | .ok (t,rest) => emit t rest (xs.length - rest.length)
+      | .error d => .error d := by
+  cases xs with
+  | nil => rfl
+  | cons b bs =>
+    unfold scanDeclToken
+    rw [scanTokenWith,scanTokenWith]
+    dsimp only
+    split
+    · rfl
+    split
+    · dsimp only
+      rw [List.length_drop,Nat.sub_sub_self (prefix_length _ _)]
+    split
+    · split
+      · rename_i h
+        have pos : 0 < bs.length := by cases bs <;> simp_all
+        split
+        · rfl
+        · dsimp only
+          have ht := prefix_length isHexDigitOrSep (bs.drop 1)
+          simp only [List.length_drop] at ht
+          simp only [List.length_drop,List.length_cons]
+          congr 1
+          omega
+      · split
+        · rename_i h
+          have pos : 0 < bs.length := by cases bs <;> simp_all
+          split
+          · rfl
+          · dsimp only
+            have ht := prefix_length isBinDigitOrSep (bs.drop 1)
+            simp only [List.length_drop] at ht
+            simp only [List.length_drop,List.length_cons]
+            congr 1
+            omega
+        · dsimp only
+          rw [List.length_drop,Nat.sub_sub_self (prefix_length _ _)]
+    split
+    · split
+      · rename_i rest hr
+        have hl := congrArg List.length hr
+        simp only [List.length_drop,List.length_cons] at hl
+        dsimp only
+        rw [List.length_cons]
+        congr 1
+        omega
+      · rfl
+    · exact punctWidth pos emit (b :: bs)
 
 mutual
 def declSpanLexListF : Nat → Nat → List UInt8 → CheckM (List (Spanned DeclToken))
@@ -237,19 +321,13 @@ def declSpanLexListF : Nat → Nat → List UInt8 → CheckM (List (Spanned Decl
         | 47 :: rest => declSpanSkipLineCommentF fuel (pos + 2) rest
         | 42 :: rest => declSpanSkipBlockCommentF fuel pos (pos + 2) rest
         | _ =>
-            match scanDeclToken pos (b :: bs) with
-            | .ok (t, rest) =>
-                let consumed := (b :: bs).length - rest.length
-                let tok : Spanned DeclToken := { val := t, span := { byteStart := pos, byteEnd := pos + consumed } }
-                (tok :: ·) <$> declSpanLexListF fuel (pos + consumed) rest
-            | .error d => .error d
+            scanTokenWith pos (fun t rest consumed =>
+              let tok : Spanned DeclToken := ⟨t,⟨pos,pos+consumed⟩⟩
+              (tok :: ·) <$> declSpanLexListF fuel (pos+consumed) rest) (b :: bs)
       else
-        match scanDeclToken pos (b :: bs) with
-        | .ok (t, rest) =>
-            let consumed := (b :: bs).length - rest.length
-            let tok : Spanned DeclToken := { val := t, span := { byteStart := pos, byteEnd := pos + consumed } }
-            (tok :: ·) <$> declSpanLexListF fuel (pos + consumed) rest
-        | .error d => .error d
+        scanTokenWith pos (fun t rest consumed =>
+          let tok : Spanned DeclToken := ⟨t,⟨pos,pos+consumed⟩⟩
+          (tok :: ·) <$> declSpanLexListF fuel (pos+consumed) rest) (b :: bs)
 
 def declSpanSkipLineCommentF : Nat → Nat → List UInt8 → CheckM (List (Spanned DeclToken))
   | _, _, [] => .ok []
@@ -620,6 +698,7 @@ private theorem declSpanLexListF_cons (fuel pos : Nat) (b : UInt8) (bs : List UI
             (tok :: ·) <$> declSpanLexListF fuel (pos + consumed) rest
         | .error d => .error d := by
   conv => lhs; unfold declSpanLexListF
+  simp only [scanTokenWith_eq]
 
 private theorem scanDeclToken_punct_of_byte (pos : Nat) (b0 : UInt8) (bs : List UInt8)
     (h1 : b0.toNat < 128) (h2 : (isAlphaB b0 || b0 == 95) = false)
@@ -644,7 +723,7 @@ private theorem scanDeclToken_variant (t : DeclToken) (s pos : Nat) (rest : List
           simp only [List.all_cons, Bool.and_eq_true, decide_eq_true_eq] at hallW hallA
           have hlt128 : (UInt8.ofNat c.toNat).toNat < 128 := by
             rw [uint8_ofNat_toNat (by omega)]; omega
-          simp only [declVariantBytes, declTokenBytes, hcs, List.map_cons, List.cons_append, scanDeclToken]
+          simp only [declVariantBytes, declTokenBytes, hcs, List.map_cons, List.cons_append, scanDeclToken_cons]
           have hnotge : ¬ (UInt8.ofNat c.toNat).toNat ≥ 128 := by omega
           simp only [hnotge, ↓reduceIte, hfirst]
           have hallAll : (List.map (fun c : Char => UInt8.ofNat c.toNat) (c :: cs)).all isWordB = true := by
@@ -679,7 +758,7 @@ private theorem scanDeclToken_variant (t : DeclToken) (s pos : Nat) (rest : List
         | cons d ds =>
             have hd_lt : d < 10 := hlt d (by rw [hg]; simp)
             have hds_lt : ∀ x ∈ ds, x < 10 := fun x hx => hlt x (by rw [hg]; simp [hx])
-            simp only [decBytes, hg, List.map_cons, List.cons_append, scanDeclToken]
+            simp only [decBytes, hg, List.map_cons, List.cons_append, scanDeclToken_cons]
             have hb_nat : (UInt8.ofNat (48 + d)).toNat = 48 + d := uint8_ofNat_toNat (by omega)
             have hnot128 : ¬ (UInt8.ofNat (48 + d)).toNat ≥ 128 := by omega
             have hnotAlpha : (isAlphaB (UInt8.ofNat (48 + d)) || UInt8.ofNat (48 + d) == 95) = false :=
@@ -894,7 +973,7 @@ private theorem scanDeclToken_variant (t : DeclToken) (s pos : Nat) (rest : List
   | str str =>
       simp only [validDeclToken, validDeclStr] at hv
       simp only [declVariantBytes, declTokenBytes, List.cons_append, List.nil_append,
-        List.append_assoc, scanDeclToken]
+        List.append_assoc, scanDeclToken_cons]
       have h1 : ¬ ((34 : UInt8).toNat ≥ 128) := by decide
       have h2 : (isAlphaB 34 || (34 : UInt8) == 95) = false := by decide
       have h3 : isDigitB 34 = false := by decide
@@ -931,7 +1010,7 @@ private theorem scanDeclToken_variant (t : DeclToken) (s pos : Nat) (rest : List
           simp only [declElideSafe, Bool.and_eq_true, Bool.not_eq_true', beq_eq_false_iff_ne] at hs
           simp only [declVariantBytes, declTokenBytes, List.cons_append, List.nil_append]
           rw [scanDeclToken_punct_of_byte _ _ _ (by decide) (by decide) (by decide) (by decide)]
-          simp only [scanDeclPunct]
+          simp only [scanDeclPunct,scanPunctWith]
           split <;> first
             | rfl
             | (rename_i heq; injection heq with hb _; exact absurd hb hs.1)

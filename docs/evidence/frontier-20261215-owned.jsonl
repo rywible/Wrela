@@ -1,0 +1,27 @@
+{"low": 0, "signed": false, "start": 5, "ticks": 18, "state": 11614772441057986395, "cold_ms": 296.512}
+{"low": 1, "signed": false, "start": 4, "ticks": 18, "state": 6059020848051744491, "cold_ms": 378.439}
+{"low": 2, "signed": false, "start": 7, "ticks": 18, "state": 5060757287343460363, "cold_ms": 335.665}
+{"low": 3, "signed": false, "start": 6, "ticks": 18, "state": 15321334580090338715, "cold_ms": 333.458}
+{"low": 4, "signed": false, "start": 1, "ticks": 18, "state": 439367555804137115, "cold_ms": 361.765}
+{"low": 5, "signed": false, "start": 0, "ticks": 18, "state": 10071294433792632843, "cold_ms": 335.812}
+{"low": 6, "signed": false, "start": 3, "ticks": 18, "state": 16418018527951942459, "cold_ms": 336.091}
+{"low": 7, "signed": false, "start": 2, "ticks": 18, "state": 14277147914962907403, "cold_ms": 335.567}
+{"low": 0, "signed": true, "start": 1, "ticks": 18, "state": 16279728535881432787, "cold_ms": 407.648}
+{"low": 1, "signed": true, "start": 0, "ticks": 18, "state": 1492704388120636275, "cold_ms": 338.857}
+{"low": 2, "signed": true, "start": 3, "ticks": 18, "state": 6025974292681597075, "cold_ms": 339.367}
+{"low": 3, "signed": true, "start": 2, "ticks": 18, "state": 9890396137759452051, "cold_ms": 339.224}
+{"low": 4, "signed": true, "start": 5, "ticks": 18, "state": 5323787028861277451, "cold_ms": 337.301}
+{"low": 5, "signed": true, "start": 4, "ticks": 18, "state": 10467255498383702475, "cold_ms": 340.21}
+{"low": 6, "signed": true, "start": 7, "ticks": 18, "state": 4296903673270355195, "cold_ms": 339.807}
+{"low": 7, "signed": true, "start": 6, "ticks": 18, "state": 6391825896165580667, "cold_ms": 340.274}
+{"first": [-32768, -32768, -32768, -32768, 0, 32767, -32767, -65534], "vectors": 160, "state": 4508100605931607079, "cold_ms": 473.922}
+{"first": [-32768, 32767, 32767, 32767, -32768, -1, -32767, -65534], "vectors": 10, "state": 2356279133816402707, "cold_ms": 190.115}
+{"first": [-32768, -32768, -32768, 32767, 32767, 1, -32767, -1], "vectors": 10, "state": 2356279133816402707, "cold_ms": 190.669}
+{"first": [-32768, -32768, 32767, 32767, 0, -32768, -32767, 1], "vectors": 10, "state": 2356279133816402707, "cold_ms": 191.464}
+{"first": [32767, 32767, 32767, 32767, 0, 32767, 32766, -1], "vectors": 10, "state": 2356279133816402707, "cold_ms": 189.948}
+{"first": [0, -1, 1, 1, 0, -1, -1, 0], "vectors": 10, "state": 2356279133816402707, "cold_ms": 189.652}
+{"first": [32767, -32768, 32767, -32768, -2, -32768, -32767, -1], "vectors": 10, "state": 2356279133816402707, "cold_ms": 189.254}
+{"case": "Memory", "mode": "par", "samples": 30, "ms": {"corruptValue": {"p50": 28.353, "p95": 28.859, "max": 28.88}, "restored": {"p50": 27.833, "p95": 28.882, "max": 28.935}}, "generations": 71, "firstMs": 35.05}
+{"case": "Memory", "mode": "tiled", "samples": 30, "ms": {"corruptValue": {"p50": 55.317, "p95": 56.463, "max": 58.195}, "restored": {"p50": 55.358, "p95": 56.31, "max": 56.927}}, "generations": 71, "firstMs": 153.856}
+{"case": "Phasor", "mode": "par", "samples": 30, "ms": {"realAsImaginary": {"p50": 25.523, "p95": 28.62, "max": 28.765}, "restored": {"p50": 26.658, "p95": 28.494, "max": 28.715}}, "generations": 71, "firstMs": 34.839}
+{"case": "Phasor", "mode": "tiled", "samples": 30, "ms": {"realAsImaginary": {"p50": 52.562, "p95": 53.529, "max": 54.614}, "restored": {"p50": 52.992, "p95": 53.687, "max": 54.488}}, "generations": 71, "firstMs": 120.973}

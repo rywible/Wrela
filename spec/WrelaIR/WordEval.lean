@@ -13,6 +13,7 @@ def evalBinary (op : WordBin) (signed : Bool) (x y : Word) : Word :=
   | .add => x + y
   | .sub => x - y
   | .mul => x * y
+  | .udiv => x / (if y != 0 then y else 1)
   | .band => x &&& y
   | .bor => x ||| y
   | .bxor => x ^^^ y
@@ -128,7 +129,7 @@ def executeSchedule (rs : List WordRegion) (before : Mem) : Except String Mem :=
   let some tick := tickLens.read before | throw "Missing tick"
   let mut m := before
   for r in rs do
-    if tick.toNat % r.period == 0 then
+    if r.fires tick.toNat then
       let some next := execute r m | throw s!"Invalid register or address in {r.name} at byte {r.span.byteStart}"
       m := next
   let some result := tickLens.write m (tick + 1) | throw "Cannot commit tick"

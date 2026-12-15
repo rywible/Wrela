@@ -244,6 +244,7 @@ mutual
 def substDynStmt (env : SubstEnv) (bound : List String) : DynStmt → DynStmt
   | .letS sp x e => .letS sp x (substDeclExpr env bound e)
   | .shear sp tgt op rhs => .shear sp (substShearTarget env bound tgt) op (substDeclExpr env bound rhs)
+  | .store sp f i rhs => .store sp (env.renameRef bound f) i (substDeclExpr env bound rhs)
   | .flux sp f u v q => .flux sp (env.renameRef bound f) u v (substDeclExpr env bound q)
   | .forEach sp v dom body =>
       .forEach sp v (env.renameDom dom) (substDynStmtList env (v :: bound) body)

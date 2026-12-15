@@ -20,7 +20,11 @@ use wasmtime::{
 pub use wrela_abi as abi;
 pub use wrela_abi::{CartridgeManifest, Field, ProbeEvaluator, Vec3Fix16};
 mod cartridge;
+pub use cartridge::ModuleCache;
 pub mod landauer_godel;
+pub mod time_bridge;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub mod raw_clock;
 pub use landauer_godel::{
     CheckpointPebble, DeclGodelSwapReport, GodelSwapReport, LandauerRewindLog, LayerAConfig,
     LevineShermanPebbler, TansNibbleCodec,
@@ -522,7 +526,7 @@ impl WrelaModule {
 /// Live pooled `.Wrela` cartridge instance with zero-copy segment handles and
 /// microsecond state snapshot/restore helpers.
 pub struct WrelaInstance {
-    manifest: Option<(CartridgeManifest, wasmtime::TypedFunc<i32, i32>)>,
+    manifest: Option<(std::sync::Arc<CartridgeManifest>, wasmtime::TypedFunc<i32, i32>)>,
     engine: Engine,
     store: Store<()>,
     instance: Instance,

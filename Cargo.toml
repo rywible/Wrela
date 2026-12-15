@@ -32,3 +32,14 @@ sha2 = "0.10.9"
 # The formula codec integration test measures real-time per-block throughput.
 [profile.test.package.wrela-flash]
 opt-level = 3
+
+# Fresh program edits exercise the full WGSL parser, validator and the
+# Wasmtime compiler. Optimize these stable dependencies even for local
+# debug builds, leaving workspace assertions and test checks enabled.
+[profile.dev.package.naga]
+opt-level = 3
+debug = false
+
+[profile.dev.package.cranelift-codegen]
+opt-level = 2
+debug = false

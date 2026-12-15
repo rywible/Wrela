@@ -20,6 +20,36 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def fingerprint(path):
+    """Recompute the ABI fingerprint on the actual file, outside the CLI."""
+    data = path.read_bytes()
+    if not data:
+        raise RuntimeError(f"empty artifact {path.name}")
+    h = 14695981039346656037
+    for byte in data:
+        h = ((h ^ byte) * 1099511628211) & 0xffffffffffffffff
+    return h
+
+
+def operand_evidence(tile, data):
+    """Bind executable inputs to the same artifact checked at every repeat."""
+    declared = b"@binding( 5 ) var<storage, read> tile_words : array<u32>" in tile.read_bytes()
+    if data is None and not declared:
+        return {}
+    if (not declared or not isinstance(data, dict) or data.get("binding") != 5
+            or data.get("theorem") != "WrelaVerify.TileOperands.decoded"):
+        raise RuntimeError("unbound tile operands")
+    words = data.get("words")
+    if (not isinstance(words, list) or not words or data.get("bytes") != 4 * len(words)
+            or any(type(v) is not int or not 0 <= v < 2**32 for v in words)):
+        raise RuntimeError("invalid tile operand word")
+    binary = tile.with_suffix(".operands")
+    binary.write_bytes(b"".join(v.to_bytes(4, "little") for v in words))
+    if fingerprint(binary) != data.get("hash"):
+        raise RuntimeError("mismatched tile operand hash")
+    return {binary.name: digest(binary)}
+
+
 def inputs():
     # Include all candidate library files so adding a local override also
     # invalidates the comparison.
@@ -65,12 +95,24 @@ def cases(tmp):
 }}""")
         yield src
     for name in ["showcase/SimWorld", "showcase/EmbodiedWorld", "bench_v2/hv4k_bundle",
-                 "bench_v2/particles_soa", "bench_v2/sdf_raymarch3d", "bench_v2/rev_ad_fit",
+                 "bench_v2/particles_soa", "bench_v2/sdf_raymarch3d", "bench_v2/controls/rev_ad_fit",
                  "bench_v2/stencil3d_64"]:
         yield ROOT / "cartridges" / (name + ".Wrela")
 
 
-def observations(abi, data, ticks):
+def required_samples(case, ticks):
+    # Expectations for these fixtures come from their clocks, independent
+    # of what the worker, manifest and hardware path report.
+    if case == "SimWorld":
+        return {"energy_closed": ticks, "colony_truth": (ticks + 15) // 16}
+    if case == "EmbodiedWorld":
+        return {name + "_closed": ticks for name in ("heat", "light", "sound", "scent", "body_energy")}
+    if case == "stencil3d_64":
+        return {"energy_closed": ticks}
+    return {}
+
+
+def observations(abi, data, ticks, case):
     """A successful endpoint cannot stand in for a missing or failed law sample."""
     if data["abiHash"] != abi["abiHash"] or data["elapsedSteps"] != ticks:
         raise RuntimeError("wrong ABI or interval")
@@ -79,13 +121,39 @@ def observations(abi, data, ticks):
         if len(names) != len(set(names)) or set(names) != data[field].keys():
             raise RuntimeError(f"incomplete or ambiguous {field}")
     monitor = data["lawMonitor"]
-    if monitor.keys() != data["laws"].keys() or data["lawViolation"]:
+    samples = required_samples(case, ticks)
+    if (monitor.keys() != data["laws"].keys() or data["lawViolation"] is not False
+            or data["endpointViolation"] is not False
+            or any(v is not True for v in data["laws"].values()) or not samples.keys() <= monitor.keys()):
         raise RuntimeError("missing or failed law")
     for name, evidence in monitor.items():
-        if (type(evidence["samples"]) is not int or not 0 < evidence["samples"] <= ticks
+        if (type(evidence["samples"]) is not int or evidence["samples"] != samples.get(name, ticks)
+                or not 0 < evidence["samples"] <= ticks
                 or evidence["firstFailedStep"] is not None):
             raise RuntimeError(f"unsampled or failed law {name}")
     return {k: data[k] for k in ("laws", "lawMonitor", "probes")}
+
+
+def execution_evidence(data, expected, adapter, route, mode, ticks):
+    paths = ["TypedDecl", "ParIR", "AuditWasm", "Wasmtime", adapter["name"]]
+    if mode == "tiled":
+        paths.append("WGSL SRAM pairs")
+    if (data["artifacts"] != expected or adapter != data["adapter"]
+            or not adapter["name"] or adapter["backend"] != "Metal"
+            or adapter["deviceType"] not in ("IntegratedGpu", "DiscreteGpu")
+            or data["verified"] != paths or data["route"] != route
+            or data["checkedSteps"] != ticks or data["scheduledParSteps"] != ticks
+            or data["referenceKernels"] != [] or ticks <= 0
+            or len(set(paths)) != len(paths)
+            or any(data[key] is not True for key in
+                   ("wasmEligible", "wgslEligible", "exactLowering", "ok", "hardwareExecuted"))):
+        raise RuntimeError("incomplete execution evidence")
+    if mode == "tiled":
+        tile = data["sram"]
+        if (tile["boundariesCompared"] != ticks or tile["stepsPerDispatch"] != 2
+                or tile["pairs"] * 2 != ticks or tile["sharedBytes"] <= 0
+                or tile["workgroups"] <= 0 or tile["artifactHash"] == expected["wgsl"]):
+            raise RuntimeError("missing or aliased SRAM boundaries")
 
 
 def measure(src, tmp, repeats, row):
@@ -116,6 +184,8 @@ def measure(src, tmp, repeats, row):
     manifest = json.loads(files[-1].read_text())
     abi = manifest["manifest"]
     expected = {k: manifest[k]["artifactHash"] for k in ("wasm", "wgsl")}
+    if expected != {"wasm": fingerprint(files[0]), "wgsl": fingerprint(files[1])}:
+        raise RuntimeError("artifact fingerprint differs from actual build")
     row.update(direct=True, artifacts={p.name: digest(p) for p in files})
     ticks = 18 if src.stem == "Slow35" else 4
     row["ticks"] = ticks
@@ -138,7 +208,7 @@ def measure(src, tmp, repeats, row):
         if not regions or any(r["ops"] <= 0 or r["card"] <= 0 for r in regions):
             raise RuntimeError("empty scheduled ParIR")
         row["regions"] = [r["name"] for r in regions]
-    for mode, count in (("hardware", 5), ("tiled", 6)):
+    for mode in ("hardware", "tiled"):
         row["stage"] = mode
         if mode == "tiled":
             tile = tmp / (src.stem + ".sram.wgsl")
@@ -146,29 +216,23 @@ def measure(src, tmp, repeats, row):
             if inspected.returncode or not tile.is_file() or not tile.stat().st_size:
                 raise RuntimeError("missing tiled artifact " + inspected.stderr)
             metadata = json.loads(inspected.stdout)
-            if metadata["stepsPerDispatch"] != 2 or not metadata["zeroFloat"]:
+            if (metadata["stepsPerDispatch"] != 2 or metadata["zeroFloat"] is not True
+                    or metadata["artifactHash"] != fingerprint(tile)):
                 raise RuntimeError("invalid tiled dispatch")
             row["artifacts"][tile.name] = digest(tile)
-        times = []
+            row["artifacts"].update(operand_evidence(tile, metadata.get("tileOperands")))
+        times = row[mode + "_ms"] = []
         for _ in range(repeats):
             result, elapsed = run("run", src, "--verify", mode, "--ticks", str(ticks))
+            times.append(elapsed)
             if result.returncode:
                 raise RuntimeError(result.stderr or result.stdout)
             data = json.loads(result.stdout)
-            seen = observations(abi, data, ticks)
+            seen = observations(abi, data, ticks, src.stem)
             if row.setdefault("observations", seen) != seen:
                 raise RuntimeError("different probes or monitored laws across runs")
             adapter = row.setdefault("adapter", data["adapter"])
-            paths = ["TypedDecl", "ParIR", "AuditWasm", "Wasmtime", adapter["name"]]
-            if mode == "tiled":
-                paths.append("WGSL SRAM pairs")
-            if not (data["artifacts"] == expected and adapter == data["adapter"]
-                    and adapter["deviceType"] in ("IntegratedGpu", "DiscreteGpu")
-                    and data["wasmEligible"] and data["wgslEligible"] and data["exactLowering"]
-                    and data["verified"] == paths and data["route"] == row["route"]
-                    and data["ok"] and data["hardwareExecuted"] and data["checkedSteps"] == ticks
-                    and len(set(data["verified"])) == count):
-                raise RuntimeError("incomplete execution evidence")
+            execution_evidence(data, expected, adapter, row["route"], mode, ticks)
             if row.setdefault("stateHash", data["stateHash"]) != data["stateHash"]:
                 raise RuntimeError("different endpoint across runs")
             if (data["referenceKernels"] != row["referenceKernels"]
@@ -180,11 +244,11 @@ def measure(src, tmp, repeats, row):
             if data["simdLoops"] != manifest["wasm"]["simdLoops"] or data["lawViolation"]:
                 raise RuntimeError("inconsistent vector or law evidence")
             if mode == "tiled" and (data["sram"]["artifactHash"] != metadata["artifactHash"]
+                                    or data["sram"].get("tileOperands") != metadata.get("tileOperands")
                                     or row.setdefault("sram", data["sram"]) != data["sram"]):
                 raise RuntimeError("inconsistent SRAM evidence")
             row["simdLoops"] = data["simdLoops"]
             row["independentPar"] = scheduled == ticks and not row["referenceKernels"]
-            times.append(elapsed)
         row[mode + "_median_ms"] = statistics.median(times)
         row["paths"] = data["verified"]
     # Exercise the original gate interpreter too, including its shared sites.
@@ -197,7 +261,8 @@ def measure(src, tmp, repeats, row):
         raise RuntimeError(raw.stderr or raw.stdout)
     original = json.loads(raw.stdout)
     row["committedState"] = digest(checkpoint)
-    if (observations(abi, original, ticks) != row["observations"]
+    if (original["ok"] is not True or original["verified"] != ["TypedDecl", "ParIR"]
+            or observations(abi, original, ticks, src.stem) != row["observations"]
             or observed["state"] != row["committedState"] or original["checkedSteps"] != ticks
             or original["stateHash"] != row["stateHash"]
             or original["referenceKernels"] != row["rawReferenceKernels"]
@@ -222,14 +287,29 @@ def main():
     builds = {p.name: digest(p) for p in (CLI, ORACLE)}
     rows = []
     with tempfile.TemporaryDirectory() as folder:
+        # Preserve the twelve inputs, including the original scalar AD
+        # control, and qualify its nonlinear replacement independently.
+        original = ROOT / "cartridges/bench_v2/controls/rev_ad_fit.Wrela"
+        if digest(original) != "c2d327269796237e1bb52a657302bffe634bb23100c27cac845318d5228e9197":
+            raise RuntimeError("the original C2 scalar control changed")
         for src in cases(Path(folder)):
             row = {"name": src.stem, "source": digest(src), "direct": False, "six": False,
                    "strictSix": False}
+            if src == original:
+                row["control"] = str(src.relative_to(ROOT))
             rows.append(row)
             try:
                 measure(src, Path(folder), args.repeats, row)
-            except (RuntimeError, ValueError, KeyError, subprocess.TimeoutExpired) as e:
+            except (RuntimeError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired) as e:
                 row["error"] = str(e)[:2048]
+        additional = ROOT / "cartridges/bench_v2/rev_ad_fit.Wrela"
+        extra = {"name": additional.stem, "source": digest(additional),
+                 "path": str(additional.relative_to(ROOT)), "direct": False, "six": False, "strictSix": False}
+        with tempfile.TemporaryDirectory(dir=folder) as separate:
+            try:
+                measure(additional, Path(separate), args.repeats, extra)
+            except (RuntimeError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired) as e:
+                extra["error"] = str(e)[:2048]
     if sources != inputs() or any(digest(p) != builds[p.name] for p in (CLI, ORACLE)):
         raise RuntimeError("inputs changed during measurement")
     passed = sum(r["six"] for r in rows)
@@ -247,8 +327,9 @@ def main():
         "rows": rows,
         "sixWay": passed,
         "required": 12,
+        "additionalRequired": [extra],
     }, indent=2))
-    return 0 if strict == len(rows) == 12 else 1
+    return 0 if strict == len(rows) == 12 and extra["strictSix"] else 1
 
 
 if __name__ == "__main__":

@@ -13,7 +13,7 @@
   Kernel-checked theorems (zero `sorry`, axioms ⊆ `{propext, Quot.sound, Classical.choice}`):
   - `decode_emit_wgsl`: `wellFormedWgsl sh = true → decodeWgslText (emitWgslText sh) = some sh`
   - `wgsl_text_zero_float`: `wellFormedWgsl sh = true → wgslTextZeroFloatAudit (emitWgslText sh) = true`
-  - `parWgslModuleToWgslIR_wf`: every `ParWgslModule` lowers to a `wellFormedWgsl` `WgslModule`!
+  - The checked dispatch compiler and its well-formedness proof live in `DirectWgsl`.
   - `witness_wgslCodec_multi_entry_and_observe`: concrete multi-entry 3D workgroup + atomics +
     `countLeadingZeros` + `countOneBits` + `select` + `vec4<u32>` round-trip & zero-float witness!
 -/
@@ -57,7 +57,7 @@ inductive WgslUnOp where
   deriving DecidableEq, Repr, Inhabited
 
 inductive WgslBinOp where
-  | add | sub | mul | bitAnd | bitOr | bitXor | shl | shr
+  | add | sub | mul | udiv | bitAnd | bitOr | bitXor | shl | shr
   | eq | ne | lt | le | gt | ge
   deriving DecidableEq, Repr, Inhabited
 
@@ -314,6 +314,57 @@ def wgslForbiddenFloatPats : List (List Char) :=
 def wgslTokZeroFloat (tok : String) : Bool :=
   wgslForbiddenFloatPats.all (fun pat => !listContainsSublist tok.toList pat)
 
+/- Scan each token once. Only starting characters from the pattern
+   list can trigger a prefix comparison. This applies to arbitrary input,
+   including malformed programs and identifiers containing a suffix. -/
+namespace WgslScan
+
+def mayStart (c : Char) :=
+  c == 'f' || c == 'v' || c == 'm' || c == 's' || c == 'c' || c == 'p'
+
+def cleanStart (c : Char) (cs : List Char) :=
+  wgslForbiddenFloatPats.all (fun p => !listStartsWith (c::cs) p)
+
+def scan : List Char → Bool
+  | [] => true
+  | c :: cs => (!mayStart c || cleanStart c cs) && scan cs
+
+theorem absent {c : Char} (no : mayStart c = false) (cs : List Char) :
+    cleanStart c cs = true := by
+  have heads : wgslForbiddenFloatPats.all (fun p => p.head?.any mayStart) := by decide
+  apply List.all_eq_true.mpr
+  intro p hp
+  have start := List.all_eq_true.mp heads p hp
+  cases p with
+  | nil => contradiction
+  | cons x xs =>
+    have diff : c ≠ x := by
+      intro eq
+      subst x
+      exact Bool.false_ne_true (no.symm.trans start)
+    simp only [listStartsWith,beq_false_of_ne diff,Bool.false_and,Bool.not_false]
+
+theorem exact_scan (cs : List Char) :
+    scan cs = wgslForbiddenFloatPats.all (fun p => !listContainsSublist cs p) := by
+  induction cs with
+  | nil => decide
+  | cons c cs ih =>
+    have headOk : (!mayStart c || cleanStart c cs) = cleanStart c cs := by
+      cases h : mayStart c
+      · simp [absent h]
+      · rfl
+    rw [scan,headOk,ih,cleanStart,Bool.eq_iff_iff,Bool.and_eq_true,
+        List.all_eq_true,List.all_eq_true,List.all_eq_true]
+    simp only [listContainsSublist,Bool.not_or,Bool.and_eq_true]
+    exact ⟨fun ⟨a,b⟩ x hx => ⟨a x hx,b x hx⟩,
+           fun h => ⟨fun x hx => (h x hx).1,fun x hx => (h x hx).2⟩⟩
+
+def token (s : String) := scan s.toList
+@[csimp] theorem token_eq : wgslTokZeroFloat = token :=
+  funext fun s => (exact_scan s.toList).symm
+
+end WgslScan
+
 def wgslTextZeroFloatAudit (text : String) : Bool :=
   (wgslLex text).all wgslTokZeroFloat
 
@@ -401,7 +452,7 @@ def wgslUnOpTok : WgslUnOp → String
   | .countLeadingZeros => "countLeadingZeros" | .countOneBits => "countOneBits"
 
 def wgslBinOpTok : WgslBinOp → String
-  | .add => "+" | .sub => "-" | .mul => "*"
+  | .add => "+" | .sub => "-" | .mul => "*" | .udiv => "/"
   | .bitAnd => "&" | .bitOr => "|" | .bitXor => "^"
   | .shl => "<<" | .shr => ">>"
   | .eq => "==" | .ne => "!=" | .lt => "<" | .le => "<=" | .gt => ">" | .ge => ">="
@@ -480,6 +531,29 @@ def emitWgslTokens (m : WgslModule) : List String :=
 def emitWgslText (m : WgslModule) : String :=
   String.ofList (joinSpaceChars (emitWgslTokens m))
 
+namespace WgslScan
+
+theorem join_eq (ts : List String) :
+    joinSpaceChars ts = (String.intercalate " " ts).toList := by
+  rw [String.toList_intercalate]
+  induction ts with
+  | nil => rfl
+  | cons t ts ih =>
+    cases ts with
+    | nil => simp [joinSpaceChars]
+    | cons u us =>
+      rw [joinSpaceChars,ih]
+      all_goals simp [List.intercalate]
+
+def text (m : WgslModule) := String.intercalate " " (emitWgslTokens m)
+
+@[csimp] theorem text_eq : emitWgslText = text := by
+  funext m
+  rw [emitWgslText,join_eq,String.ofList_toList]
+  rfl
+
+end WgslScan
+
 /-! ### Exact LL(1) Parsers -/
 
 def parseU32LitTok (tok : String) : Option Nat :=
@@ -545,6 +619,7 @@ def parseUnOpTok (s : String) : Option WgslUnOp :=
 
 def parseBinOpTok (s : String) : Option WgslBinOp :=
   if s == "+" then some .add else if s == "-" then some .sub else if s == "*" then some .mul
+  else if s == "/" then some .udiv
   else if s == "&" then some .bitAnd else if s == "|" then some .bitOr else if s == "^" then some .bitXor
   else if s == "<<" then some .shl else if s == ">>" then some .shr
   else if s == "==" then some .eq else if s == "!=" then some .ne
@@ -1947,145 +2022,7 @@ theorem decode_emit_wgsl (sh : WgslModule) (hwf : wellFormedWgsl sh = true) :
   dsimp only
   rw [h3]
 
-/-! ## 6. Verified Lowering: `ParWgslModule` → `WgslModule` (Multi-Statement Blocks + Distinct `u`/`v`) -/
-
-private def parColWordOff (lay : SoaLayout) (pfx : String) : Nat :=
-  match lay.findCol pfx with
-  | some c => c.off / 4
-  | none => 0
-
-private def declBinOpToWgsl : DeclBinOp → WgslBinOp
-  | .add | .addSat => .add | .sub | .subSat => .sub | .mul | .mulSat => .mul
-  | .bitAnd => .bitAnd | .bitOr => .bitOr | .bitXor => .bitXor
-  | .shl => .shl | .shr => .shr | _ => .add
-
-def typedExprToWgslExprFuel (lay : SoaLayout) (uVar vVar : String) : Nat → TypedExpr → WgslExpr
-  | 0, _ => .litI32 0
-  -- A word can exceed the WGSL signed literal range. Preserve its bits.
-  | _, .lit _ _ _ _ n => .unop .bitcastI32 (.litU32 (n % 2^32))
-  | _, .boolLit _ _ _ b => .litI32 (if b then 1 else 0)
-  | _, .var _ _ _ _ nm =>
-      if nm == uVar then .unop .bitcastI32 (.var "edge_u")
-      else if nm == vVar then .unop .bitcastI32 (.var "edge_v")
-      else .unop .bitcastI32 (.var "idx")
-  | f + 1, .unop _ _ _ _ .prev inner => typedExprToWgslExprFuel lay uVar vVar f inner
-  -- Modular negation includes the sign bit of i32.min.
-  | f + 1, .unop _ _ _ _ .neg inner =>
-      .unop .bitcastI32 (.binop .sub (.litU32 0)
-        (.unop .bitcastU32 (typedExprToWgslExprFuel lay uVar vVar f inner)))
-  | f + 1, .unop _ _ _ _ .bitNot inner => .unop .bitNot (typedExprToWgslExprFuel lay uVar vVar f inner)
-  | f + 1, .binop _ _ _ _ op a b =>
-      let ea := typedExprToWgslExprFuel lay uVar vVar f a
-      let eb := typedExprToWgslExprFuel lay uVar vVar f b
-      match op with
-      | .shl | .shr => .binop (declBinOpToWgsl op) ea (.unop .castU32 eb)
-      | _ => .binop (declBinOpToWgsl op) ea eb
-  | f + 1, .indexGet _ _ _ _ base _ idxE =>
-      let wOff := parColWordOff lay ("field." ++ base)
-      let eIdx := typedExprToWgslExprFuel lay uVar vVar f idxE
-      .unop .bitcastI32 (.index "seg_state" (.binop .add (.litU32 wOff) (.unop .castU32 eIdx)))
-  | f + 1, .entityField _ _ _ _ ent _ idxE fld =>
-      let wOff := parColWordOff lay ("entity." ++ ent ++ "." ++ fld)
-      let eIdx := typedExprToWgslExprFuel lay uVar vVar f idxE
-      .unop .bitcastI32 (.index "seg_state" (.binop .add (.litU32 wOff) (.unop .castU32 eIdx)))
-  | _, _ => .unop .bitcastI32 (.index "seg_input" (.var "idx"))
-
-def pureKernelToWgslExprFuel (lay : SoaLayout) : Nat → PureKernel → WgslExpr
-  | 0, _ => .litI32 0
-  | _, .constInt v => .unop .bitcastI32 (.litU32 (BitVec.ofInt 32 v).toNat)
-  | _, .addConst c _ | _, .xorConst c _ => .unop .bitcastI32 (.litU32 (BitVec.ofInt 32 c).toNat)
-  | _, .addCol pfx _ | _, .xorCol pfx _ =>
-      .unop .bitcastI32 (.index "seg_state" (.binop .add (.litU32 (parColWordOff lay pfx)) (.var "idx")))
-  | _, .reluClamp pfx _ _ _ =>
-      .unop .bitcastI32 (.index "seg_state" (.binop .add (.litU32 (parColWordOff lay pfx)) (.var "idx")))
-  | _, .varExpr _ expr _ => typedExprToWgslExprFuel lay "" "" 16 expr
-  | _, .edgeExpr uVar vVar expr _ => typedExprToWgslExprFuel lay uVar vVar 16 expr
-  | _, .observePixel _ _ _ _ => .litI32 255
-  | _, .defectZero eps => .litI32 (Int.ofNat eps)
-  | f + 1, .negKernel inner => .unop .neg (pureKernelToWgslExprFuel lay f inner)
-
-def parStmtToWgslStmtsFuel (lay : SoaLayout) : Nat → ParStmt → List WgslStmt
-  | 0, _ => [.workgroupBarrier]
-  | _, .parShear dom _ tgt op rhs =>
-      let card := spaceCard dom
-      let wOff := parColWordOff lay tgt.colPrefix
-      let rhsE := pureKernelToWgslExprFuel lay 8 rhs
-      let binOp : WgslBinOp := match op with | .addEq => .add | .xorEq => .bitXor
-      [.block [
-        .letBind "idx" .u32 (.builtin .gidX),
-        .ifStmt (.binop .lt (.var "idx") (.litU32 card)) [
-          -- Shears are operations on words. Avoid signed overflow on hardware.
-          .letBind "cur" .u32 (.index "seg_state" (.binop .add (.litU32 wOff) (.var "idx"))),
-          .letBind "nxt" .u32 (.binop binOp (.var "cur") (.unop .bitcastU32 rhsE)),
-          .assignIndex "seg_state" (.binop .add (.litU32 wOff) (.var "idx")) (.var "nxt")
-        ] []
-      ]]
-  | _, .parMap dom _ _ outs kern =>
-      let card := spaceCard dom
-      let wOff := match outs.head? with | some c => parColWordOff lay c.colPrefix | none => 0
-      let valE := pureKernelToWgslExprFuel lay 8 kern
-      [.block [
-        .letBind "idx" .u32 (.builtin .gidX),
-        .ifStmt (.binop .lt (.var "idx") (.litU32 card)) [
-          .assignIndex "seg_state" (.binop .add (.litU32 wOff) (.var "idx")) (.unop .bitcastU32 valE)
-        ] []
-      ]]
-  | _, .parStencil topo _ src dst kern _ =>
-      let card := spaceCard topo.space
-      let sOff := parColWordOff lay src.colPrefix
-      let dOff := parColWordOff lay dst.colPrefix
-      [.block [
-        .letBind "idx" .u32 (.builtin .gidX),
-        .letBind "lid_x" .u32 (.builtin .lidX),
-        .ifStmt (.binop .lt (.var "idx") (.litU32 card)) [
-          .assignIndex "tile_sram" (.var "lid_x") (.index "seg_state" (.binop .add (.litU32 sOff) (.var "idx")))
-        ] [],
-        .workgroupBarrier,
-        .ifStmt (.binop .lt (.var "idx") (.litU32 card)) [
-          .letBind "c_val" .i32 (.unop .bitcastI32 (.index "tile_sram" (.var "lid_x"))),
-          .letBind "res" .i32 (.binop .shr (.binop .mul (.litI32 kern.weightCenter) (.var "c_val")) (.litU32 kern.shift)),
-          .assignIndex "seg_state" (.binop .add (.litU32 dOff) (.var "idx")) (.unop .bitcastU32 (.var "res"))
-        ] []
-      ]]
-  | _, .parEdgeFlux topo fld amt =>
-      let card := spaceCard topo.space
-      let wOff := parColWordOff lay fld.colPrefix
-      let amtE := pureKernelToWgslExprFuel lay 8 amt
-      [.block [
-        .ifStmt (.binop .eq (.builtin .gidX) (.litU32 0)) [
-          .forRange "edge_u" (.litU32 0) (.litU32 card) [
-            .letBind "edge_v" .u32 (.binop .add (.var "edge_u") (.litU32 1)),
-            .ifStmt (.binop .lt (.var "edge_v") (.litU32 card)) [
-              .letBind "delta" .i32 amtE,
-              .letBind "vu" .i32 (.unop .bitcastI32 (.index "seg_state" (.binop .add (.litU32 wOff) (.var "edge_u")))),
-              .letBind "vv" .i32 (.unop .bitcastI32 (.index "seg_state" (.binop .add (.litU32 wOff) (.var "edge_v")))),
-              .assignIndex "seg_state" (.binop .add (.litU32 wOff) (.var "edge_u"))
-                (.unop .bitcastU32 (.binop .sub (.var "vu") (.var "delta"))),
-              .assignIndex "seg_state" (.binop .add (.litU32 wOff) (.var "edge_v"))
-                (.unop .bitcastU32 (.binop .add (.var "vv") (.var "delta")))
-            ] []
-          ]
-        ] []
-      ]]
-  | f + 1, .parSpeculate fast chk exact eps =>
-      let synE := pureKernelToWgslExprFuel lay 8 chk
-      let fastStmts := parStmtToWgslStmtsFuel lay f fast
-      let exactStmts := parStmtToWgslStmtsFuel lay f exact
-      [.block [
-        .letBind "idx" .u32 (.builtin .gidX),
-        .letBind "syn" .i32 synE,
-        .letBind "miss" .u32 (.select (.litU32 1) (.litU32 0) (.binop .le (.var "syn") (.litI32 (Int.ofNat eps)))),
-        .atomicOr "wg_ballot" (.var "miss"),
-        .workgroupBarrier,
-        .ifStmt (.binop .eq (.atomicLoad "wg_ballot") (.litU32 0)) fastStmts exactStmts
-      ]]
-  | f + 1, .clockGate _ body =>
-      let inner := body.flatMap (fun s =>
-        match s with
-        | .snapshot [] [] => []
-        | other => parStmtToWgslStmtsFuel lay f other)
-      if inner.isEmpty then [.workgroupBarrier] else [.block inner]
-  | _, _ => [.workgroupBarrier]
+/-! ## 6. Shared ABI for direct and word-region kernels -/
 
 /-- A separate dispatch orders the tick update after all state writes. -/
 def tickEntry : WgslEntryPoint :=
@@ -2093,118 +2030,14 @@ def tickEntry : WgslEntryPoint :=
     body := [.assignIndex "seg_state" (.litU32 0)
       (.binop .add (.index "seg_state" (.litU32 0)) (.litU32 1))] }
 
-def parWgslModuleToWgslIR (m : ParWgslModule) : WgslModule :=
-  let bindings : List WgslStorageBinding := [
+def wordBindings : List WgslStorageBinding := [
     { group := 0, binding := 0, access := .read, name := "seg_input", elemTy := .u32 },
     { group := 0, binding := 1, access := .readWrite, name := "seg_state", elemTy := .u32 },
     { group := 0, binding := 2, access := .readWrite, name := "seg_output", elemTy := .u32 },
     { group := 0, binding := 3, access := .read, name := "seg_table", elemTy := .u32 }
   ]
-  let wgVars : List WgslWorkgroupVar := [
-    .arrayVar "tile_sram" .u32 256,
-    .atomicU32 "wg_ballot"
-  ]
-  let entries : List WgslEntryPoint := m.passes.zipIdx.map fun (ps, idx) =>
-    { name := "pass_" ++ natToDecStr idx,
-      wx := max 1 ps.workgroupSize,
-      wy := 1,
-      wz := 1,
-      body := parStmtToWgslStmtsFuel m.sourceProg.layout 8 ps.sourceStmt }
-  { storageBindings := bindings, workgroupVars := wgVars,
-    entries := entries ++ (if m.sourceProg.advanceTick then [tickEntry] else []) }
 
-private theorem typedExprToWgslExprFuel_wf (lay : SoaLayout) (uVar vVar : String) :
-    ∀ (f : Nat) (e : TypedExpr), wfWgslExpr (typedExprToWgslExprFuel lay uVar vVar f e) = true := by
-  intro f
-  induction f with
-  | zero => intro _; rfl
-  | succ f' ih =>
-      intro e
-      cases e with
-      | lit _ _ _ _ _ | boolLit _ _ _ _ => rfl
-      | var _ _ _ _ nm =>
-          unfold typedExprToWgslExprFuel
-          by_cases h1 : (nm == uVar) = true
-          · simp [h1, wfWgslExpr, wfWgslIdent, wgslReservedKeywords, wgslTokZeroFloat,
-                  wgslForbiddenFloatPats, listContainsSublist, listStartsWith,
-                  isAsciiAlpha, isAsciiAlnum, isAsciiDigit]
-          · by_cases h2 : (nm == vVar) = true
-            · simp [h1, h2, wfWgslExpr, wfWgslIdent, wgslReservedKeywords, wgslTokZeroFloat,
-                    wgslForbiddenFloatPats, listContainsSublist, listStartsWith,
-                    isAsciiAlpha, isAsciiAlnum, isAsciiDigit]
-            · simp [h1, h2, wfWgslExpr, wfWgslIdent, wgslReservedKeywords, wgslTokZeroFloat,
-                    wgslForbiddenFloatPats, listContainsSublist, listStartsWith,
-                    isAsciiAlpha, isAsciiAlnum, isAsciiDigit]
-      | unop _ _ _ _ op inner =>
-          cases op with
-          | prev | bitNot => exact ih inner
-          | neg => simp [typedExprToWgslExprFuel, wfWgslExpr, ih inner]
-          | not | hold => unfold typedExprToWgslExprFuel; decide
-      | binop _ _ _ _ op a b =>
-          unfold typedExprToWgslExprFuel
-          cases op <;> simp [wfWgslExpr, ih a, ih b]
-      | indexGet _ _ _ _ _ _ idxE | entityField _ _ _ _ _ _ idxE _ =>
-          unfold typedExprToWgslExprFuel
-          simp [wfWgslExpr, ih idxE]; decide
-      | _ => rfl
-
-private theorem pureKernelToWgslExprFuel_wf (lay : SoaLayout) :
-    ∀ (f : Nat) (k : PureKernel), wfWgslExpr (pureKernelToWgslExprFuel lay f k) = true := by
-  intro f
-  induction f with
-  | zero => intro _; rfl
-  | succ f' ih =>
-      intro k
-      cases k with
-      | constInt _ | addConst _ _ | xorConst _ _ | observePixel _ _ _ _ | defectZero _ => rfl
-      | addCol _ _ | xorCol _ _ | reluClamp _ _ _ _ =>
-          unfold pureKernelToWgslExprFuel
-          simp [wfWgslExpr, wfWgslIdent, wgslReservedKeywords, wgslTokZeroFloat,
-                wgslForbiddenFloatPats, listContainsSublist, listStartsWith,
-                isAsciiAlpha, isAsciiAlnum, isAsciiDigit]
-      | varExpr _ expr _ => exact typedExprToWgslExprFuel_wf lay "" "" 16 expr
-      | edgeExpr uVar vVar expr _ => exact typedExprToWgslExprFuel_wf lay uVar vVar 16 expr
-      | negKernel inner => exact ih inner
-
-private theorem wfWgslStmtListFuel_append (d : Nat) (a b : List WgslStmt)
-    (ha : wfWgslStmtListFuel d a = true) (hb : wfWgslStmtListFuel d b = true) :
-    wfWgslStmtListFuel d (a ++ b) = true := by
-  cases d with
-  | zero => simp [wfWgslStmtListFuel] at ha
-  | succ d' =>
-      induction a with
-      | nil => exact hb
-      | cons hd tl ih =>
-          simp only [wfWgslStmtListFuel, wfWgslStmtListWith, List.cons_append, Bool.and_eq_true] at ha ⊢
-          exact ⟨ha.1, ih ha.2⟩
-
-private theorem wfWgslStmtListFuel_mono :
-    ∀ (d1 d2 : Nat), d1 ≤ d2 → ∀ ss, wfWgslStmtListFuel d1 ss = true → wfWgslStmtListFuel d2 ss = true := by
-  intro d1
-  induction d1 with
-  | zero => intro _ _ ss h; simp [wfWgslStmtListFuel] at h
-  | succ d1' ih =>
-      intro d2 hle ss h
-      cases d2 with
-      | zero => omega
-      | succ d2' =>
-          induction ss with
-          | nil => rfl
-          | cons s rest ihr =>
-              simp only [wfWgslStmtListFuel, wfWgslStmtListWith, Bool.and_eq_true] at h ⊢
-              refine ⟨?_, ihr h.2⟩
-              cases s with
-              | letBind _ _ _ | varBind _ _ _ | assignVar _ _ | assignIndex _ _ _
-              | atomicAdd _ _ | atomicOr _ _ | workgroupBarrier => exact h.1
-              | ifStmt c tb eb =>
-                  simp only [wfWgslStmtWith, Bool.and_eq_true] at h ⊢
-                  exact ⟨⟨h.1.1.1, ih d2' (by omega) tb h.1.1.2⟩, ih d2' (by omega) eb h.1.2⟩
-              | forRange nm sE eE bd =>
-                  simp only [wfWgslStmtWith, Bool.and_eq_true] at h ⊢
-                  exact ⟨h.1.1, ih d2' (by omega) bd h.1.2⟩
-              | block inner => exact ih d2' (by omega) inner h.1
-
-private theorem passName_wf (n : Nat) : wfWgslIdent ("pass_" ++ natToDecStr n) = true := by
+theorem passName_wf (n : Nat) : wfWgslIdent ("pass_" ++ natToDecStr n) = true := by
   have hd := natToDecChars_all_digits n
   have hlist : ("pass_" ++ natToDecStr n).toList = 'p' :: 'a' :: 's' :: 's' :: '_' :: natToDecChars n := by
     unfold natToDecStr; simp [String.toList_append, String.toList_ofList]
@@ -2262,105 +2095,6 @@ private theorem passName_wf (n : Nat) : wfWgslIdent ("pass_" ++ natToDecStr n) =
   rw [hlist]
   simp only [isAsciiAlpha, hallAlnum, hnotKw, hzf]
   rfl
-
-private theorem parStmtToWgslStmtsFuel_wf (lay : SoaLayout) :
-    ∀ (f : Nat) (st : ParStmt),
-      wfWgslStmtListFuel (2 * f + 6) (parStmtToWgslStmtsFuel lay f st) = true := by
-  intro f
-  induction f with
-  | zero => intro _; rfl
-  | succ f' ih =>
-      intro st
-      cases st with
-      | parShear dom _ tgt op rhs =>
-          have hr := pureKernelToWgslExprFuel_wf lay 8 rhs
-          unfold parStmtToWgslStmtsFuel
-          simp [wfWgslStmtListFuel, wfWgslStmtListWith, wfWgslStmtWith, wfWgslExpr, wfWgslIdent,
-                wgslReservedKeywords, wgslTokZeroFloat, wgslForbiddenFloatPats, listContainsSublist,
-                listStartsWith, isAsciiAlpha, isAsciiAlnum, isAsciiDigit, hr]
-      | parMap dom _ _ outs kern =>
-          have hk := pureKernelToWgslExprFuel_wf lay 8 kern
-          unfold parStmtToWgslStmtsFuel
-          simp [wfWgslStmtListFuel, wfWgslStmtListWith, wfWgslStmtWith, wfWgslExpr, wfWgslIdent,
-                wgslReservedKeywords, wgslTokZeroFloat, wgslForbiddenFloatPats, listContainsSublist,
-                listStartsWith, isAsciiAlpha, isAsciiAlnum, isAsciiDigit, hk]
-      | parStencil topo _ src dst kern _ =>
-          unfold parStmtToWgslStmtsFuel
-          simp [wfWgslStmtListFuel, wfWgslStmtListWith, wfWgslStmtWith, wfWgslExpr, wfWgslIdent,
-                wgslReservedKeywords, wgslTokZeroFloat, wgslForbiddenFloatPats, listContainsSublist,
-                listStartsWith, isAsciiAlpha, isAsciiAlnum, isAsciiDigit]
-      | parEdgeFlux topo fld amt =>
-          have ha := pureKernelToWgslExprFuel_wf lay 8 amt
-          unfold parStmtToWgslStmtsFuel
-          simp [wfWgslStmtListFuel, wfWgslStmtListWith, wfWgslStmtWith, wfWgslExpr, wfWgslIdent,
-                wgslReservedKeywords, wgslTokZeroFloat, wgslForbiddenFloatPats, listContainsSublist,
-                listStartsWith, isAsciiAlpha, isAsciiAlnum, isAsciiDigit, ha]
-      | parSpeculate fast chk exact eps =>
-          have hc := pureKernelToWgslExprFuel_wf lay 8 chk
-          have hfst := ih fast
-          have hex := ih exact
-          unfold parStmtToWgslStmtsFuel
-          rw [show 2 * (f' + 1) + 6 = (2 * f' + 7) + 1 by omega]
-          unfold wfWgslStmtListFuel wfWgslStmtListWith wfWgslStmtWith
-          rw [show 2 * f' + 7 = (2 * f' + 6) + 1 by omega]
-          conv => lhs; unfold wfWgslStmtListFuel
-          simp only [wfWgslStmtListWith, wfWgslStmtWith, wfWgslExpr, wfWgslIdent,
-                     wgslReservedKeywords, wgslTokZeroFloat, wgslForbiddenFloatPats,
-                     isAsciiAlpha, hc, hfst, hex]
-          rfl
-      | clockGate _ body =>
-          have hflat : ∀ ss : List ParStmt,
-              wfWgslStmtListFuel (2 * f' + 6)
-                (ss.flatMap (fun s => match s with | .snapshot [] [] => [] | other => parStmtToWgslStmtsFuel lay f' other)) = true := by
-            intro ss
-            induction ss with
-            | nil => rfl
-            | cons s tl ihl =>
-                simp only [List.flatMap_cons]
-                apply wfWgslStmtListFuel_append
-                · cases s with
-                  | snapshot scs dcs =>
-                      cases scs with
-                      | nil =>
-                          cases dcs with
-                          | nil => rfl
-                          | cons _ _ => exact ih (.snapshot [] (_ :: _))
-                      | cons _ _ => exact ih (.snapshot (_ :: _) dcs)
-                  | _ => exact ih _
-                · exact ihl
-          unfold parStmtToWgslStmtsFuel
-          dsimp only
-          split
-          · rfl
-          · have h1 := wfWgslStmtListFuel_mono (2 * f' + 6) (2 * (f' + 1) + 5) (by omega) _ (hflat body)
-            rw [show 2 * (f' + 1) + 6 = (2 * (f' + 1) + 5) + 1 by omega]
-            unfold wfWgslStmtListFuel
-            simp only [wfWgslStmtListWith, wfWgslStmtWith, h1]
-            rfl
-      | snapshot _ _ | parReduce _ _ _ _ _ | parScan _ _ _ _ _ | parScatter _ _ _ _ _
-      | parTopK _ _ _ _ | parLinearOp _ _ _ _ | coldSlabRead _ _ _ _ | seqKernel _ => rfl
-
-/-- **Theorem (`parWgslModuleToWgslIR_wf`)**:
-    Every `ParWgslModule` lowers to a strictly `wellFormedWgsl` multi-entry `WgslModule`! -/
-theorem parWgslModuleToWgslIR_wf (m : ParWgslModule) :
-    wellFormedWgsl (parWgslModuleToWgslIR m) = true := by
-  unfold parWgslModuleToWgslIR wellFormedWgsl
-  simp only [Bool.and_eq_true, List.all_eq_true]
-  refine ⟨⟨by decide, by decide⟩, ?_⟩
-  intro e he
-  rcases List.mem_append.mp he with he | he
-  case inr =>
-    split at he
-    · simp only [List.mem_singleton] at he
-      subst e
-      decide
-    · contradiction
-  simp only [List.mem_map] at he
-  rcases he with ⟨⟨ps, idx⟩, _, rfl⟩
-  unfold wfWgslEntryPoint
-  simp only [Bool.and_eq_true, decide_eq_true_eq]
-  have hst := wfWgslStmtListFuel_mono 22 32 (by decide) _ (parStmtToWgslStmtsFuel_wf m.sourceProg.layout 8 ps.sourceStmt)
-  exact ⟨⟨⟨⟨passName_wf idx, Nat.le_max_left 1 ps.workgroupSize⟩, by decide⟩, by decide⟩, hst⟩
 
 /-! ## 7. Concrete Multi-Entry 3D Workgroup + Atomics + Builtins Round-Trip Witness -/
 

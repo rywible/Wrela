@@ -34,13 +34,13 @@ def evalParIRSteps (p : ParProg) (m : Mem) : Nat → Mem
       | some (m', _) => evalParIRSteps p m' t
       | none => m
 
-private theorem leaf_elemSpan_disjoint4 (c : SoaColumn) (h4 : c.elemBytes = 4) (i j : Nat) (hne : i ≠ j) :
+theorem leaf_elemSpan_disjoint4 (c : SoaColumn) (h4 : c.elemBytes = 4) (i j : Nat) (hne : i ≠ j) :
     (c.elemSpan i).disjoint (c.elemSpan j) = true := by
   apply ByteSpan.disjoint_of_range
   unfold SoaColumn.elemSpan; dsimp only; rw [h4]
   omega
 
-private theorem writeSpan_disjoint_preserves_colSum32 (c : SoaColumn) (m m' : Mem)
+theorem writeSpan_disjoint_preserves_colSum32 (c : SoaColumn) (m m' : Mem)
     (sp : ByteSpan) (bs : List UInt8)
     (hw : m.writeSpan sp bs = some m')
     (hdisj : ∀ i < c.card, sp.disjoint (c.elemSpan i) = true) :
@@ -64,7 +64,7 @@ private theorem writeSpan_disjoint_preserves_colSum32 (c : SoaColumn) (m m' : Me
         exact ih _ (fun i hi => hall i (List.mem_cons_of_mem _ hi))
   exact hgen (List.range c.card) 0 (fun i hi => List.mem_range.mp hi)
 
-private theorem writeSpan_preserves_inBounds (c : SoaColumn) (m m' : Mem)
+theorem writeSpan_preserves_inBounds (c : SoaColumn) (m m' : Mem)
     (sp : ByteSpan) (bs : List UInt8)
     (hw : m.writeSpan sp bs = some m')
     (hb : c.off + c.card * 4 ≤ (byteList (getSeg m c.seg)).length) :
@@ -414,7 +414,7 @@ def parStmtConservesCol (lay : SoaLayout) (c : SoaColumn) (st : ParStmt) : Bool 
 
 /-- With scalar operands on the left, both writes use precisely the
     same integer projection of the computed transfer, including edgeExpr. -/
-private theorem edgeAmount (types : List TypeDecl) (lay : SoaLayout) (c : SoaColumn)
+theorem edgeAmount (types : List TypeDecl) (lay : SoaLayout) (c : SoaColumn)
     (fld : ColRef) (m : Mem) (u v : Nat) (va : DeclVal)
     (hfind : lay.findCol fld.colPrefix = some c) (hty : fld.ty = .u32 ∨ fld.ty = .i32) :
     stepEdgeFluxMem types lay fld m u v va =
@@ -1071,12 +1071,12 @@ private theorem sumFold (types : List TypeDecl) (lay : SoaLayout) (c : SoaColumn
     congr 1
     repeat' first | omega | split
 
-private structure SumGoal where
+structure SumGoal where
   column : String
   domain : String
   expected : Nat
 
-private def sumGoal? : TypedExpr → Option SumGoal
+def sumGoal? : TypedExpr → Option SumGoal
   | .binop _ .bool _ _ .eq
       (.soacReduce _ .i32 _ _ .add (.lit _ .i32 _ _ 0)
         (.forExpr _ .i32 _ _ v dom (.indexGet _ .i32 _ _ fld d (.var _ _ _ _ i))))
@@ -1086,7 +1086,8 @@ private def sumGoal? : TypedExpr → Option SumGoal
 
 private theorem readIndex (f : Nat) (ctx : EvalCtx) (m : Mem) (v fld dom : String)
     (sp ip : Span) (ck ik : ClockId) (sc isc : BlanketScope) (it : DeclTy) (i : Nat)
-    (hp : ctx.inPrev = false) :
+    (hp : ctx.inPrev = false) (c : SoaColumn) (col : ctx.lay.findCol ("field." ++ fld) = some c)
+    (lt : i < c.card) :
     evalTypedExpr (f+2) (ctx.pushLocal v (.intV i)) m
       (.indexGet sp .i32 ck sc fld dom (.var ip it ik isc v)) =
     (readSoaVal 16 ctx.types ctx.lay m ("field." ++ fld) .i32 i, m) := by
@@ -1100,19 +1101,17 @@ private theorem readIndex (f : Nat) (ctx : EvalCtx) (m : Mem) (v fld dom : Strin
       | some x => (x,m)
       | none => _) = _
     rw [h]
-  change (readSoaVal 16 ctx.types ctx.lay (if ctx.inPrev then ctx.mPrev else
-    (evalTypedExpr (f+1) ((ctx.pushLocal v (.intV i)).childHold "i") m (.var ip it ik isc v)).2)
-    ("field." ++ fld) .i32
-    (evalTypedExpr (f+1) ((ctx.pushLocal v (.intV i)).childHold "i") m (.var ip it ik isc v)).1.asInt.natAbs,
-    (evalTypedExpr (f+1) ((ctx.pushLocal v (.intV i)).childHold "i") m (.var ip it ik isc v)).2) = _
-  rw [hv, hp]
-  rfl
+  rw [evalTypedExpr]
+  dsimp only
+  rw [hv]
+  simp [EvalCtx.pushLocal, readIndexed, hp, col, DeclVal.asInt, lt]
 
 private theorem evalSumFor (ctx : EvalCtx) (m : Mem) (sp sp' ip : Span) (ck ck' ik : ClockId)
     (sc sc' isc : BlanketScope) (v dom fld : String) (it : DeclTy) (n : Nat)
     (hp : ctx.inPrev = false)
     (hn : domainCardOf ctx.prog.env dom = some n)
-    (hs : ctx.lay.pools.find? (fun pd => pd.poolName == dom) = none) :
+    (hs : ctx.lay.pools.find? (fun pd => pd.poolName == dom) = none)
+    (c : SoaColumn) (col : ctx.lay.findCol ("field." ++ fld) = some c) (card : c.card = n) :
     evalTypedExpr 1022 ctx m (.forExpr sp .i32 ck sc v dom
       (.indexGet sp' .i32 ck' sc' fld dom (.var ip it ik isc v))) =
       (.arrayV ((List.range n).map (readSoaVal 16 ctx.types ctx.lay m ("field." ++ fld) .i32)),m) := by
@@ -1120,7 +1119,7 @@ private theorem evalSumFor (ctx : EvalCtx) (m : Mem) (sp sp' ip : Span) (ck ck' 
   dsimp only
   rw [hs, hn]
   dsimp only
-  have h (xs : List Nat) (acc : List DeclVal) :
+  have h (xs : List Nat) (acc : List DeclVal) (bounds : ∀ i ∈ xs, i < n) :
       xs.foldl (fun (vs,cm) (i : Nat) =>
         let c := { (ctx.childHold "b").pushLocal v (.intV i) with
           loopFlatIdx := ctx.loopFlatIdx * max 1 n + i }
@@ -1131,16 +1130,17 @@ private theorem evalSumFor (ctx : EvalCtx) (m : Mem) (sp sp' ip : Span) (ck ck' 
     | nil => rfl
     | cons i xs ih =>
       have hi := readIndex 1019 { ctx.childHold "b" with loopFlatIdx := ctx.loopFlatIdx * max 1 n + i }
-        m v fld dom sp' ip ck' ik sc' isc it i hp
+        m v fld dom sp' ip ck' ik sc' isc it i hp c col (card.symm ▸ bounds i List.mem_cons_self)
       simp only [List.foldl_cons, List.map_cons, List.reverse_cons, List.append_assoc, List.singleton_append]
       simp only [EvalCtx.pushLocal, show 1019 + 2 = 1021 by decide] at hi ⊢
       rw [hi]
-      exact ih _
-  have he := congrArg (fun r : List DeclVal × Mem => (DeclVal.arrayV r.1.reverse, r.2)) (h (List.range n) [])
+      exact ih _ (fun j hj => bounds j (List.mem_cons_of_mem _ hj))
+  have he := congrArg (fun r : List DeclVal × Mem => (DeclVal.arrayV r.1.reverse, r.2))
+    (h (List.range n) [] (fun _ hj => List.mem_range.mp hj))
   simp only [List.append_nil, List.reverse_reverse] at he
   exact he
 
-private theorem evalSumGoal (ctx : EvalCtx) (m : Mem) (e : TypedExpr) (g : SumGoal)
+theorem evalSumGoal (ctx : EvalCtx) (m : Mem) (e : TypedExpr) (g : SumGoal)
     (c : SoaColumn) (hg : sumGoal? e = some g)
     (hf : ctx.lay.findCol g.column = some c)
     (hn : domainCardOf ctx.prog.env g.domain = some c.card)
@@ -1166,7 +1166,7 @@ private theorem evalSumGoal (ctx : EvalCtx) (m : Mem) (e : TypedExpr) (g : SumGo
       evalTypedExpr 1022 c0 m (.lit s .i32 k b 0) = (.intV (maskDeclInt .i32 0), m) := rfl
   rw [hi]
   dsimp only
-  rw [evalSumFor ((ctx.childHold "l").childHold "s") m _ _ _ _ _ _ _ _ _ _ _ _ _ _ hp hn hs]
+  rw [evalSumFor ((ctx.childHold "l").childHold "s") m _ _ _ _ _ _ _ _ _ _ _ _ _ _ hp hn hs c hf rfl]
   dsimp only
   erw [sumFold ctx.types ctx.lay c m _ hf (List.range c.card) 0]
   unfold colSum32 at he
@@ -1192,7 +1192,7 @@ def checkParLawCert (p : ParProg) (lawName : String) : ParLawCert → Bool
           (domainCardOf p.prog.env g.domain == some c.card) &&
           (p.layout.pools.find? (fun pd => pd.poolName == g.domain)).isNone &&
           (c.seg != .state || decide (4 ≤ c.off)) && !p.refreshHolds &&
-          decide (c.off + c.card * 4 ≤ (byteList (getSeg m c.seg)).length) &&
+          decide (c.off + c.card * 4 ≤ segmentLength m c.seg) &&
           colSum32 c m == g.expected && p.stmts.all (parStmtConservesCol p.layout c)
         | none => false
       | none => false
@@ -1272,7 +1272,7 @@ def checkTransferComponent (p : ParProg) (law : TypedLawDecl) : Bool :=
       declaresFlux p g.column g.domain && c.elemBytes == 4 && c.elemTy == .i32 &&
         decide (1 < c.card) && domainCardOf p.prog.env g.domain == some c.card &&
         (p.layout.pools.find? (fun pd => pd.poolName == g.domain)).isNone &&
-        decide (c.off + c.card * 4 ≤ (byteList (getSeg m c.seg)).length) &&
+        decide (c.off + c.card * 4 ≤ segmentLength m c.seg) &&
         colSum32 c m == g.expected &&
         readColWord32 c (stepEdgeFluxMem p.types p.layout field m 0 1 (.intV 1)) 0 != readColWord32 c m 0
 

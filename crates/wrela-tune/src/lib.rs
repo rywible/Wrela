@@ -31,6 +31,8 @@ pub mod landauer;
 pub mod leech_pga;
 pub mod lightcone;
 pub mod net_cert;
+pub mod optical_miner;
+pub mod photogrammetry_ingest;
 pub mod oracle;
 pub mod poly_tile;
 pub mod rvsdg;

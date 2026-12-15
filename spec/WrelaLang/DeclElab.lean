@@ -29,6 +29,8 @@
 import WrelaCore
 import WrelaLang.Topology
 import WrelaLang.DeclAST
+import WrelaLang.SceneAccess
+import WrelaLang.DeclSpanLex
 
 namespace WrelaLang
 
@@ -176,6 +178,8 @@ def TypedExpr.span : TypedExpr → Span
 /-- Typed dynamics statement. -/
 inductive TypedDynStmt where
   | letS (span : Span) (clk : ClockId) (scope : BlanketScope) (name : String) (val : TypedExpr)
+  | store (span : Span) (clk : ClockId) (scope : BlanketScope) (fieldName idxVar : String)
+      (tgtTy : DeclTy) (rhs : TypedExpr)
   | shear (span : Span) (clk : ClockId) (scope : BlanketScope) (tgt : ShearTarget)
       (tgtTy : DeclTy) (op : ShearOp) (rhs : TypedExpr)
   | flux (span : Span) (clk : ClockId) (scope : BlanketScope) (fieldName uVar vVar baseDom : String)
@@ -249,6 +253,7 @@ structure ElabEnv where
   channels : List ChannelInfo := []
   shapes : List (String × DeclTy × DeclTy) := []
   steps : List (String × List DeclTy × DeclTy) := []
+  snapshotSteps : List String := []
   cortices : List String := []
   dynamicsNames : List String := []
   laws : List String := []
@@ -302,6 +307,39 @@ def ElabEnv.findShape (env : ElabEnv) (nm : String) : Option (DeclTy × DeclTy) 
 def ElabEnv.findStep (env : ElabEnv) (nm : String) : Option (List DeclTy × DeclTy) :=
   (env.steps.find? (fun p => p.1 == nm)).map Prod.snd
 
+/-- Monomorphic intrinsics share step argument checking, collection
+    restrictions and clock joins. A lane address is a literal, so it
+    cannot silently wrap into a different channel. -/
+def fixedSignature : String → Option (List DeclTy × DeclTy)
+  | "lo16" => some ([.i32], .i16)
+  | "q15_raw" => some ([.i32], .q15)
+  | "phasor_re" | "phasor_im" => some (List.replicate 4 .q15, .q15)
+  | "pack24" => some (List.replicate 24 .i16, .leech24)
+  | "ht8_status" | "ht8_get" => some ([.htable8, .i32], .i32)
+  | "ht8_put" => some ([.htable8, .i32, .i32], .htable8)
+  | "pack8_i32" => some (List.replicate 8 .i32, .fiber8 .i32)
+  | "topk8" => some ([.fiber8 .i32,.i32], .fiber8 .i32)
+  | "fwht8" => some (List.replicate 8 .i32, .fiber8 .i32)
+  | "lane8_i32" => some ([.fiber8 .i32,.i32], .i32)
+  | "walsh8" => some ([.fiber8 .i16], .fiber8 .i16)
+  | "lane8" => some ([.fiber8 .i16,.i32], .i32)
+  | "lane24" => some ([.leech24,.i32], .i32)
+  | _ => none
+
+def ElabEnv.signature (env : ElabEnv) (nm : String) :=
+  (fixedSignature nm).orElse (fun _ => env.findStep nm)
+
+def validProjection (fn : String) (args : List TypedExpr) : Bool :=
+  if fn == "topk8" then
+    match args with
+    | [_,.lit _ .i32 _ _ k] => 0 < k && k ≤ 8
+    | _ => false
+  else if fn == "lane24" || fn == "lane8" || fn == "lane8_i32" then
+    match args with
+    | [_,.lit _ .i32 _ _ i] => i < (if fn == "lane24" then 24 else 8)
+    | _ => false
+  else true
+
 def ElabEnv.hasDecl (env : ElabEnv) (nm : String) : Bool :=
   env.declNames.contains nm
 
@@ -313,7 +351,7 @@ def checkDeclTyValid (env : ElabEnv) (sp : Span) : DeclTy → CheckM Unit
   | .fiber8 inner =>
       if inner.isNumeric then .ok ()
       else CheckM.fail "E3001" sp s!"`fiber8<T>` requires a numeric scalar element type, got `{repr inner}`"
-  | .leech24 => .ok ()
+  | .leech24 | .htable8 => .ok ()
   | .idx dom =>
       if env.hasDom dom then .ok ()
       else CheckM.fail "E3004" sp s!"unknown index domain `{dom}` in `idx<{dom}>`"
@@ -325,6 +363,7 @@ def checkDeclTyValid (env : ElabEnv) (sp : Span) : DeclTy → CheckM Unit
 /-- Typed top-level declarations and elaborated world program. -/
 structure TypedStepDecl where
   name : String
+  snapshot : Bool := false
   params : List (String × DeclTy)
   retTy : DeclTy
   body : TypedExpr
@@ -400,6 +439,7 @@ structure LocalCtx where
   rewind : RewindMode := .none
   blanketBound : Bool := false
   pureOnly : Bool := false
+  snapshot : Bool := false
   allowMutate : Bool := false
   allowLaws : Bool := false
   deriving Repr, BEq
@@ -878,7 +918,7 @@ private def collectStmtWriteTargets : DynStmt → List String
         | .fieldT f _ | .field2T f _ _ => [f]
         | .entityT e _ _ | .entity2T e _ _ _ => [e]
       t ++ collectExprScatterTargets rhs
-  | .flux _ f _ _ q => f :: collectExprScatterTargets q
+  | .store _ f _ q | .flux _ f _ _ q => f :: collectExprScatterTargets q
   | .forEach _ _ _ body => collectStmtListWriteTargets body
   | .forEdge _ _ _ _ body => collectStmtListWriteTargets body
   | .spawn _ _ init => collectExprScatterTargets init
@@ -963,52 +1003,6 @@ def elabShapeDecl (d : ShapeDecl) : CheckM Unit := do
   | other =>
       CheckM.fail "E3001" d.span s!"shape `{d.name}` parameter must be `vec3<numeric>`, got `{repr other}`"
 
-/- Collect direct callee names from a `DeclExpr` for `step` call-graph acyclicity (`E3011`). -/
-mutual
-def collectExprCalls : DeclExpr → List String
-  | .lit _ _ | .boolLit _ _ | .strLit _ _ | .var _ _ | .sliceAll _ _ _ => []
-  | .vec3Lit _ x y z => collectExprCalls x ++ collectExprCalls y ++ collectExprCalls z
-  | .binop _ _ a b => collectExprCalls a ++ collectExprCalls b
-  | .unop _ _ a => collectExprCalls a
-  | .call _ fn args => fn :: collectExprListCalls args
-  | .indexGet _ _ i => collectExprCalls i
-  | .indexGet2 _ _ i1 i2 => collectExprCalls i1 ++ collectExprCalls i2
-  | .entityField _ _ i _ => collectExprCalls i
-  | .entityField2 _ _ i1 i2 _ => collectExprCalls i1 ++ collectExprCalls i2
-  | .fieldGet _ b _ => collectExprCalls b
-  | .letE _ _ v b => collectExprCalls v ++ collectExprCalls b
-  | .ifE _ c t e => collectExprCalls c ++ collectExprCalls t ++ collectExprCalls e
-  | .matchE _ s arms => collectExprCalls s ++ collectArmListCalls arms
-  | .repeatE _ _ _ i b => collectExprCalls i ++ collectExprCalls b
-  | .foldE _ _ _ _ i b => collectExprCalls i ++ collectExprCalls b
-  | .forExpr _ _ _ b => collectExprCalls b
-  | .soacMap _ _ _ b => collectExprCalls b
-  | .soacReduce _ _ i s => collectExprCalls i ++ collectExprCalls s
-  | .soacScan _ _ i s => collectExprCalls i ++ collectExprCalls s
-  | .soacScatter _ _ _ i s => collectExprCalls i ++ collectExprCalls s
-
-def collectExprListCalls : List DeclExpr → List String
-  | [] => []
-  | e :: es => collectExprCalls e ++ collectExprListCalls es
-
-def collectArmListCalls : List (DeclPat × DeclExpr) → List String
-  | [] => []
-  | (_, e) :: rest => collectExprCalls e ++ collectArmListCalls rest
-end
-
-def stepGraphFromItems (items : List WorldItem) : List (String × Span × List String) :=
-  items.filterMap fun it =>
-    match it with
-    | .stepDecl d => some (d.name, d.span, collectExprCalls d.body)
-    | _ => none
-
-def stepDirectCalls (graph : List (String × Span × List String)) (u v : String) : Prop :=
-  ∃ sp callees, graph.find? (fun e => e.1 == u) = some (u, sp, callees) ∧ v ∈ callees
-
-inductive StepCallPath (graph : List (String × Span × List String)) : String → String → Prop where
-  | single {u v} : stepDirectCalls graph u v → StepCallPath graph u v
-  | step {u v w} : stepDirectCalls graph u v → StepCallPath graph v w → StepCallPath graph u w
-
 mutual
 def checkStepNodeAcyclicF : Nat → List (String × Span × List String) → List String → String → Span → CheckM Unit
   | 0, _, _, nm, sp => CheckM.fail "E3011" sp s!"recursive or excessively deep `step` call chain involving `{nm}`"
@@ -1090,7 +1084,7 @@ def ClockGraphAcyclic (items : List WorldItem) : Prop :=
 /-! ## 5. Pass 1: Build Static `ElabEnv` & Validate Declarations -/
 
 def addDeclName (env : ElabEnv) (nm : String) (sp : Span) : CheckM ElabEnv :=
-  if env.hasDecl nm then
+  if env.hasDecl nm || (fixedSignature nm).isSome then
     CheckM.fail "E3003" sp s!"duplicate declaration `{nm}`"
   else
     .ok { env with declNames := nm :: env.declNames }
@@ -1209,7 +1203,9 @@ def collectDeclPass1Step (env : ElabEnv) (it : WorldItem) : CheckM ElabEnv :=
   | .stepDecl d => do
       let env ← addDeclName env d.name d.span
       checkUniqueNames (d.params.map Prod.fst) d.span "step parameter"
-      .ok { env with steps := (d.name, d.params.map Prod.snd, d.retTy) :: env.steps }
+      .ok { env with
+        snapshotSteps := if d.snapshot then d.name :: env.snapshotSteps else env.snapshotSteps
+        steps := (d.name, d.params.map Prod.snd, d.retTy) :: env.steps }
   | .cortexDecl d => do
       let env ← addDeclName env d.name d.span
       if d.maxActive == 0 || d.minActive > d.maxActive then
@@ -1258,6 +1254,9 @@ def resolveStateClk (env : ElabEnv) (writerClks : List (String × List String))
 
 def checkFieldInitVal (env : ElabEnv) (ty : DeclTy) (initVal : Nat) (sp : Span) : CheckM Unit :=
   match ty with
+  | .htable8 =>
+      if initVal == 0 then .ok ()
+      else CheckM.fail "E3001" sp "An htable8 starts empty. Use initializer 0 and update it with ht8_put."
   | .idx colDom =>
       match env.domCard? colDom with
       | some card =>
@@ -1268,6 +1267,41 @@ def checkFieldInitVal (env : ElabEnv) (ty : DeclTy) (initVal : Nat) (sp : Span) 
       if initVal ≤ 1 then .ok ()
       else CheckM.fail "E3001" sp s!"boolean field initializer must be `0` or `1`, got `{initVal}`"
   | _ => .ok ()
+
+/-- Decode in source order. No host parsing, path lookup or implicit
+    channel permutation. Every two ASCII digits denote exactly one byte. -/
+def packedWords? (text : String) (count : Nat) : Option ByteArray := do
+  let src := text.toUTF8
+  guard (src.size == count*8)
+  let mut bytes := ByteArray.emptyWithCapacity (4*count)
+  for i in [:4*count] do
+    let a ← hexValB src[2*i]!
+    let b ← hexValB src[2*i+1]!
+    bytes := bytes.push (UInt8.ofNat (a*16+b))
+  return bytes
+
+def checkFieldInit (env : ElabEnv) (d : FieldDecl) : CheckM Unit := do
+  checkFieldInitVal env d.ty d.initVal d.span
+  if let some i := d.initAt then
+    let n := (env.domCard? d.indexSet).getD 0
+    unless i < n do
+      CheckM.fail "E3004" d.span
+        s!"initial cell {i} outside `{d.name}[{d.indexSet}]` (cardinality {n})"
+  if let some hex := d.initHex then
+    let n := (env.domCard? d.indexSet).getD 0
+    unless n > 0 && d.initAt.isNone && d.initVal == 0 &&
+        (d.ty == .i32 || d.ty == .u32) && (env.findPool d.indexSet).isNone &&
+        (packedWords? hex n).isSome do
+      CheckM.fail "E3004" d.span s!"packed field `{d.name}` requires {4*n} hex-encoded bytes in a dense i32 or u32 domain"
+
+theorem initial_cell_bounded (env : ElabEnv) (d : FieldDecl) (i : Nat)
+    (atCell : d.initAt = some i) (ok : checkFieldInit env d = .ok ()) :
+    i < (env.domCard? d.indexSet).getD 0 := by
+  simp only [checkFieldInit,atCell,Bind.bind,Except.bind] at ok
+  split at ok <;> try contradiction
+  split at ok
+  · assumption
+  · cases ok
 
 def checkOptTysValid (env : ElabEnv) (sp : Span) : List (String × Option DeclTy) → CheckM Unit
   | [] => .ok ()
@@ -1363,7 +1397,7 @@ def collectDeclPass2Step (writerClks : List (String × List String)) (env : Elab
         CheckM.fail "E3002" d.span s!"unknown index domain `{d.indexSet}` for field `{d.name}`"
       else do
         checkDeclTyValid env d.span d.ty
-        checkFieldInitVal env d.ty d.initVal d.span
+        checkFieldInit env d
         let clk ← resolveStateClk env writerClks d.name d.clk d.span
         let info : FieldInfo := {
           name := d.name, dom := d.indexSet, ty := d.ty,
@@ -1782,7 +1816,7 @@ def inferExpr (env : ElabEnv) (ctx : LocalCtx) (e : DeclExpr) : CheckM TypedExpr
             let ti ← inferExpr env ctx idx
             requireScalar ctx ti
             checkIndexArg env fi.dom ti idx.span
-            if !blanketReadOk ctx.curScope fi.blanket ti then
+            if !blanketReadOk ctx.curScope fi.blanket ti || (ctx.snapshot && fi.blanket != .world) then
               CheckM.fail "E3005" sp s!"blanket isolation violation: cannot read field `{arr}` in `{repr ctx.curScope}`"
             else do
               let c ← checkClockCompat fi.clk ti.clk sp
@@ -2040,12 +2074,17 @@ termination_by sizeOf es * 4
 
 def inferCallExpr (env : ElabEnv) (ctx : LocalCtx) (sp : Span) (fn : String)
     (args : List DeclExpr) : CheckM TypedExpr :=
-  -- 1. User-defined `step` (pure, non-recursive)
-  match env.findStep fn with
+  -- 1. Monomorphic intrinsic or user-defined step.
+  match env.signature fn with
   | some (paramTys, retTy) => do
       let (targs, c) ← checkArgList env ctx sp fn paramTys args
       let _ ← checkClockCompat ctx.curClk c sp
-      .ok (.call sp retTy c ctx.curScope fn targs)
+      if validProjection fn targs && (ctx.snapshot || !env.snapshotSteps.contains fn) then
+        .ok (.call sp retTy c ctx.curScope fn targs)
+      else if env.snapshotSteps.contains fn then
+        CheckM.fail "E3005" sp "Only an observer snapshot may call a snapshot function"
+      else CheckM.fail "E3004" sp (if fn == "topk8" then "`topk8` expects a literal count in 1..8"
+        else s!"`{fn}` expects a literal lane in 0..{if fn == "lane24" then 23 else 7}")
   | none =>
       -- 2. User-defined `shape` (pure SDF)
       match env.findShape fn with
@@ -2246,6 +2285,51 @@ def inferBuiltinCall (env : ElabEnv) (ctx : LocalCtx) (sp : Span) (fn : String)
             let _ ← checkClockCompat ctx.curClk c2 sp
             let tShp : TypedExpr := .var sSp (.named sNm) .always ctx.curScope sNm
             .ok (.call sp rTy c2 ctx.curScope fn [tShp, to, td, ts])
+  | "sdf_luma8", [.var sSp sNm, origE, lensE, blockE] =>
+      if ctx.pureOnly = false ∧ ctx.curScope = .world ∧
+          env.findShape sNm = some (.vec3 .fix16, .fix16) then do
+        let to ← checkExpr env ctx (.vec3 .fix16) origE
+        requireScalar ctx to
+        let tl ← checkExpr env ctx (.vec3 .fix16) lensE
+        requireScalar ctx tl
+        let tb ← checkExpr env ctx .i32 blockE
+        requireScalar ctx tb
+        let c1 ← checkClockCompat to.clk tl.clk sp
+        let c2 ← checkClockCompat c1 tb.clk sp
+        let _ ← checkClockCompat ctx.curClk c2 sp
+        let tShp : TypedExpr := .var sSp (.named sNm) .always ctx.curScope sNm
+        .ok (.call sp (.fiber8 .i16) c2 ctx.curScope fn [tShp, to, tl, tb])
+      else CheckM.fail "E3005" sp "`sdf_luma8` requires a fix16 shape in world dynamics outside blanket"
+  | "index_at", [sample,position] => do
+      let anchor ← inferExpr env ctx sample
+      requireScalar ctx anchor
+      match anchor.ty with
+      | .idx dom => do
+        let card := (env.domCard? dom).getD 0
+        if (env.findPool dom).isNone ∧ 0 < card ∧ card ≤ 2147483648 then do
+          let pos ← checkExpr env ctx .i32 position
+          requireScalar ctx pos
+          let clk ← checkClockCompat anchor.clk pos.clk sp
+          let _ ← checkClockCompat ctx.curClk clk sp
+          let hi := TypedExpr.lit sp .i32 .always ctx.curScope (card-1)
+          .ok (.call sp (.idx dom) clk ctx.curScope "$index_at" [anchor,pos,hi])
+        else CheckM.fail "E3004" sp "index_at needs a dense domain of at most 2^31 positions"
+      | _ => CheckM.fail "E3004" sample.span "index_at needs an idx<Domain> as its first argument"
+  -- Lift an explicitly held comprehension to the consumer's index.
+  -- Both expressions are elaborated by the existing clock and scope rules.
+  | "held_at", [source,position] => do
+      let bank ← inferExpr env ctx source
+      match bank with
+      | .forExpr _ t _ _ _ dom (.unop _ _ _ _ .hold _) => do
+        let card := (env.domCard? dom).getD 0
+        if (env.findPool dom).isNone ∧ 0 < card ∧ card ≤ 2147483648 then do
+          let pos ← checkExpr env ctx (.idx dom) position
+          requireScalar ctx pos
+          let clk ← checkClockCompat bank.clk pos.clk sp
+          let _ ← checkClockCompat ctx.curClk clk sp
+          .ok (.call sp t clk ctx.curScope "$held_at" [bank,pos])
+        else CheckM.fail "E3004" sp "held_at needs a dense non-pool domain"
+      | _ => CheckM.fail "E3006" sp "held_at needs an explicit for i: Domain => hold(expression)"
   | _, _ => CheckM.fail "E3002" sp s!"unknown function `{fn}`"
 termination_by sizeOf args * 4
 
@@ -2310,12 +2394,12 @@ def checkShearTarget (env : ElabEnv) (ctx : LocalCtx) (sp : Span) :
       | none => CheckM.fail "E3002" sp s!"unknown shear target variable `{v}`"
   | .fieldT f i =>
       match env.findField f with
-      | none => CheckM.fail "E3002" sp s!"unknown field `{f}` in `shear`"
+      | none => CheckM.fail "E3002" sp s!"unknown field `{f}` in write"
       | some fi =>
           if (env.findProdDom fi.dom).isSome then
             CheckM.fail "E3004" sp s!"field `{f}` has product domain `{fi.dom}`; use 2D target `{f}[i, j]`"
           else match ctx.findLocal i with
-          | none => CheckM.fail "E3002" sp s!"unknown index variable `{i}` in `shear {f}[{i}]`"
+          | none => CheckM.fail "E3002" sp s!"unknown index variable `{i}` in write to `{f}[{i}]`"
           | some lv =>
               if lv.ty != .idx fi.dom then
                 CheckM.fail "E3004" sp s!"index variable `{i}` has type `{repr lv.ty}`, expected `idx<{fi.dom}>`"
@@ -2326,7 +2410,7 @@ def checkShearTarget (env : ElabEnv) (ctx : LocalCtx) (sp : Span) :
                 .ok fi.ty
   | .field2T f i j =>
       match env.findField f with
-      | none => CheckM.fail "E3002" sp s!"unknown field `{f}` in `shear`"
+      | none => CheckM.fail "E3002" sp s!"unknown field `{f}` in write"
       | some fi =>
           match env.findProdDom fi.dom with
           | none => CheckM.fail "E3004" sp s!"field `{f}` domain `{fi.dom}` is not a product domain `A * B`"
@@ -2404,6 +2488,15 @@ def elabDynStmt (env : ElabEnv) (ctx : LocalCtx) : DynStmt → CheckM (TypedDynS
       let _ ← checkClockCompat ctx.curClk te.clk sp
       let ctx' ← bindLocalChecked ctx sp x te.ty te.clk (isStateBackedTypedExpr ctx te) (exprStateDeps ctx te) false (typedExprIsCollection ctx te)
       .ok (.letS sp ctx.curClk ctx.curScope x te, ctx')
+  | .store sp f i rhs => do
+      if ctx.rewind == .landauer then
+        CheckM.fail "E3008" sp "`store` overwrites its destination and requires `rewind: none`"
+      else do
+        let ty ← checkShearTarget env ctx sp (.fieldT f i)
+        let value ← checkExpr env ctx ty rhs
+        requireScalar ctx value
+        let _ ← checkClockCompat ctx.curClk value.clk sp
+        .ok (.store sp ctx.curClk ctx.curScope f i ty value, ctx)
   | .shear sp tgt op rhs => do
       let tgtTy ← checkShearTarget env ctx sp tgt
       if !shearOpValidForTy op tgtTy then
@@ -2521,15 +2614,15 @@ end
 
 /-! ## 8. Top-Level Program Elaborator (`elabDeclProg`) -/
 
-def stepInitCtx (params : List (String × DeclTy)) : LocalCtx :=
+def stepInitCtx (params : List (String × DeclTy)) (snapshot : Bool) : LocalCtx :=
   params.foldl (fun c (pn, pty) => c.pushLocal pn pty .always false [] false false)
-    { curClk := .always, curScope := .world, curLocality := 0, pureOnly := true, allowMutate := false }
+    { curClk := .always, curScope := .world, curLocality := 0, pureOnly := !snapshot, snapshot, allowMutate := false }
 
 def elabStepDecl (env : ElabEnv) (d : StepDecl) : CheckM TypedStepDecl := do
-  let ctx0 := stepInitCtx d.params
+  let ctx0 := stepInitCtx d.params d.snapshot
   let tbody ← checkExpr env ctx0 d.retTy d.body
   requireScalar ctx0 tbody
-  .ok { name := d.name, params := d.params, retTy := d.retTy, body := tbody, span := d.span }
+  .ok { name := d.name, snapshot := d.snapshot, params := d.params, retTy := d.retTy, body := tbody, span := d.span }
 
 def elabDynamicsDecl (env : ElabEnv) (d : DynamicsDecl) : CheckM TypedDynamicsDecl := do
   if (env.findClock d.clk).isNone then
@@ -2622,6 +2715,7 @@ def elabDeclProg (p : DeclProg) : CheckM TypedDeclProg := do
   checkTypeGraphAcyclic p.items
   checkClockGraphAcyclic p.items
   checkStepGraphAcyclic p.items
+  SceneAccess.check p.items
   let acc ← elabWorldItems env {} p.items
   .ok {
     name := p.name, env := env, raw := p,
@@ -2642,7 +2736,8 @@ def TopologiesWF (env : ElabEnv) : Prop :=
    `match` exhaustiveness, and SOAC associativity. -/
 /-- Non-recursive target/type/blanket/clock soundness for a `TypedExpr.call` node. -/
 def CallSound (env : ElabEnv) (ctx : LocalCtx) (fn : String) (args : List TypedExpr) (resTy : DeclTy) : Prop :=
-  (∃ ptys, env.findStep fn = some (ptys, resTy) ∧ args.map TypedExpr.ty = ptys ∧
+  (∃ ptys, env.signature fn = some (ptys, resTy) ∧ (validProjection fn args && (ctx.snapshot || !env.snapshotSteps.contains fn)) = true ∧
+    args.map TypedExpr.ty = ptys ∧
     (∀ a ∈ args, typedExprIsCollection ctx a = false)) ∨
   (∃ pty a, env.findShape fn = some (pty, resTy) ∧ args = [a] ∧ a.ty = pty ∧
     typedExprIsCollection ctx a = false) ∨
@@ -2689,7 +2784,23 @@ def CallSound (env : ElabEnv) (ctx : LocalCtx) (fn : String) (args : List TypedE
   (fn = "sdf_raymarch" ∧
     ∃ spS sNm to td ts pTy, args = [.var spS (.named sNm) .always ctx.curScope sNm, to, td, ts] ∧
       env.findShape sNm = some (pTy, resTy) ∧ to.ty = pTy ∧ td.ty = pTy ∧ ts.ty.isNumeric = true ∧
-      typedExprIsCollection ctx to = false ∧ typedExprIsCollection ctx td = false ∧ typedExprIsCollection ctx ts = false)
+      typedExprIsCollection ctx to = false ∧ typedExprIsCollection ctx td = false ∧ typedExprIsCollection ctx ts = false) ∨
+  (fn = "sdf_luma8" ∧ resTy = .fiber8 .i16 ∧ ctx.pureOnly = false ∧ ctx.curScope = .world ∧
+    ∃ spS sNm to tl tb, args = [.var spS (.named sNm) .always ctx.curScope sNm, to, tl, tb] ∧
+      env.findShape sNm = some (.vec3 .fix16, .fix16) ∧ to.ty = .vec3 .fix16 ∧ tl.ty = .vec3 .fix16 ∧
+      tb.ty = .i32 ∧ typedExprIsCollection ctx to = false ∧ typedExprIsCollection ctx tl = false ∧
+      typedExprIsCollection ctx tb = false) ∨
+  (fn = "$index_at" ∧ ∃ (dom : String) (a pos : TypedExpr) (sp : Span),
+    let card := (env.domCard? dom).getD 0
+    resTy = .idx dom ∧ a.ty = .idx dom ∧ pos.ty = .i32 ∧
+      args = [a,pos,.lit sp .i32 .always ctx.curScope (card-1)] ∧
+      ((env.findPool dom).isNone ∧ 0 < card ∧ card ≤ 2147483648) ∧
+      typedExprIsCollection ctx a = false ∧ typedExprIsCollection ctx pos = false) ∨
+  (fn = "$held_at" ∧ ∃ sp clk sc v dom s ty c b e pos,
+    let card := (env.domCard? dom).getD 0
+    args = [.forExpr sp resTy clk sc v dom (.unop s ty c b .hold e),pos] ∧
+      ((env.findPool dom).isNone ∧ 0 < card ∧ card ≤ 2147483648) ∧
+      pos.ty = .idx dom ∧ typedExprIsCollection ctx pos = false ∧ ClockId.compat clk pos.clk = true)
 
 mutual
 def ExprSound (env : ElabEnv) (ctx : LocalCtx) : TypedExpr → Prop
@@ -2845,7 +2956,7 @@ def ExprListSound (env : ElabEnv) (ctx : LocalCtx) : List TypedExpr → Prop
 def CallArgsSound (env : ElabEnv) (ctx : LocalCtx) (fn : String) : List TypedExpr → Prop
   | [] => True
   | a :: rest =>
-      if fn == "ht_get" || fn == "ht_put" || fn == "sdf_raymarch" then
+      if fn == "ht_get" || fn == "ht_put" || fn == "sdf_raymarch" || fn == "sdf_luma8" then
         ExprListSound env ctx rest
       else if fn == "sheaf_h1" then
         ExprSound env ctx a
@@ -2899,6 +3010,11 @@ def StmtSound (env : ElabEnv) (ctx : LocalCtx) : TypedDynStmt → Prop
       c = ctx.curClk ∧ s = ctx.curScope ∧ ClockId.compat ctx.curClk v.clk = true ∧
       ExprSound env ctx v ∧
       (∀ a, ctx.curScope = .agent a → x ≠ a)
+  | .store _ c s f i ty rhs =>
+      c = ctx.curClk ∧ s = ctx.curScope ∧ ctx.rewind = .none ∧
+      ClockId.compat ctx.curClk rhs.clk = true ∧
+      ShearTargetSound env ctx (.fieldT f i) ty ∧ rhs.ty = ty ∧
+      typedExprIsCollection ctx rhs = false ∧ ExprSound env ctx rhs
   | .shear _ c s tgt tgtTy op rhs =>
       c = ctx.curClk ∧ s = ctx.curScope ∧ ClockId.compat ctx.curClk rhs.clk = true ∧
       ShearTargetSound env ctx tgt tgtTy ∧
@@ -2961,8 +3077,9 @@ def TypedProgSound (tp : TypedDeclProg) : Prop :=
   TypeGraphAcyclic tp.raw.items ∧
   ClockGraphAcyclic tp.raw.items ∧
   StepGraphAcyclic tp.raw.items ∧
+  SceneAccess.Safe tp.raw.items ∧
   (∀ st ∈ tp.steps,
-    let ctx0 := stepInitCtx st.params
+    let ctx0 := stepInitCtx st.params st.snapshot
     ExprSound tp.env ctx0 st.body ∧ typedExprIsCollection ctx0 st.body = false ∧ st.body.ty = st.retTy) ∧
   (∀ d ∈ tp.dynamics, (tp.env.findClock d.clk).isSome ∧
     StmtListSound tp.env (dynInitCtx d) d.body) ∧
@@ -3073,7 +3190,7 @@ private theorem declTy_beq_eq : ∀ {a b : DeclTy}, (a == b) = true → a = b
   | .u8, .u8, _ | .u16, .u16, _ | .u32, .u32, _ | .u64, .u64, _
   | .sat8, .sat8, _ | .sat16, .sat16, _ | .sat32, .sat32, _ | .sat64, .sat64, _
   | .fix16, .fix16, _ | .q15, .q15, _ | .q12, .q12, _ | .bam16, .bam16, _
-  | .bool, .bool, _ | .hv4k, .hv4k, _ | .leech24, .leech24, _ => rfl
+  | .bool, .bool, _ | .hv4k, .hv4k, _ | .leech24, .leech24, _ | .htable8, .htable8, _ => rfl
 
 private theorem option_declTy_beq_eq {a b : Option DeclTy} (h : (a == b) = true) : a = b := by
   cases a <;> cases b
@@ -3640,7 +3757,7 @@ private theorem collectDeclPass2Step_preserves_topologies (wc : List (String × 
             | error e => rw [ht] at h; simp at h
             | ok _ =>
                 rw [ht] at h; dsimp only at h
-                cases hi : checkFieldInitVal env1 d.ty d.initVal d.span with
+                cases hi : checkFieldInit env1 d with
                 | error e => rw [hi] at h; simp at h
                 | ok _ =>
                     rw [hi] at h; dsimp only at h
@@ -4282,7 +4399,9 @@ private theorem inferExpr_sound (env : ElabEnv) (ctx : LocalCtx) (e : DeclExpr) 
                   cases hbk : blanketReadOk ctx.curScope fi.blanket ti with
                   | false => rw [hbk] at h; simp [CheckM.fail] at h
                   | true =>
-                      rw [hbk] at h; simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte] at h
+                      rw [hbk] at h; simp only [Bool.not_true, Bool.false_or] at h
+                      split at h
+                      · simp [CheckM.fail] at h
                       obtain ⟨c, hc1, h⟩ := bind_ok h
                       obtain ⟨_, hc2, h⟩ := bind_ok h
                       injection h with hEq; subst hEq
@@ -4744,11 +4863,14 @@ private theorem inferCallExpr_sound (env : ElabEnv) (ctx : LocalCtx) (sp : Span)
     (h : inferCallExpr env ctx sp fn args = .ok te) :
     ExprSound env ctx te ∧ te.scope = ctx.curScope ∧ ClockId.compat ctx.curClk te.clk = true := by
   unfold inferCallExpr at h
-  cases hs : env.findStep fn with
+  cases hs : env.signature fn with
   | some pr =>
       rcases pr with ⟨ptys, retTy⟩; rw [hs] at h; dsimp only at h
       obtain ⟨⟨targs, c⟩, ha, h⟩ := bind_ok h
       obtain ⟨_, hc, h⟩ := bind_ok h
+      split at h
+      case isFalse => split at h <;> contradiction
+      rename_i hok
       injection h with hEq; subst hEq
       have ⟨sl, hmap, hsc⟩ := checkArgList_sound env ctx sp fn ptys args targs c ha
       have hsub : CallArgsSound env ctx fn targs := by
@@ -4761,7 +4883,7 @@ private theorem inferCallExpr_sound (env : ElabEnv) (ctx : LocalCtx) (sp : Span)
             · split
               · exact sl.1
               · exact sl
-      exact ⟨⟨rfl, checkClockCompat_compat hc, Or.inl ⟨ptys, hs, hmap, hsc⟩, hsub⟩,
+      exact ⟨⟨rfl, checkClockCompat_compat hc, Or.inl ⟨ptys, hs, hok, hmap, hsc⟩, hsub⟩,
              rfl, checkClockCompat_compat hc⟩
   | none =>
       rw [hs] at h; dsimp only at h
@@ -5162,8 +5284,76 @@ private theorem inferBuiltinCall_sound (env : ElabEnv) (ctx : LocalCtx) (sp : Sp
               refine ⟨⟨rfl, checkClockCompat_compat hc3, ?_, ⟨so, sd, ss, trivial⟩⟩, rfl, checkClockCompat_compat hc3⟩
               unfold CallSound
               exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr
-                ⟨rfl, sSp, sNm, to, td, ts, pTy, rfl, hsh, hto, htd, hnum,
-                 requireScalar_eq hro, requireScalar_eq hrd, requireScalar_eq hrs⟩))))))))))))))
+                (Or.inl ⟨rfl, sSp, sNm, to, td, ts, pTy, rfl, hsh, hto, htd, hnum,
+                 requireScalar_eq hro, requireScalar_eq hrd, requireScalar_eq hrs⟩)))))))))))))))
+  next sSp sNm origE lensE blockE =>
+      split at h
+      · rename_i ok
+        obtain ⟨to, ho, h⟩ := bind_ok h
+        obtain ⟨_, hro, h⟩ := bind_ok h
+        obtain ⟨tl, hl, h⟩ := bind_ok h
+        obtain ⟨_, hrl, h⟩ := bind_ok h
+        obtain ⟨tb, hb, h⟩ := bind_ok h
+        obtain ⟨_, hrb, h⟩ := bind_ok h
+        obtain ⟨_, _, h⟩ := bind_ok h
+        obtain ⟨_, _, h⟩ := bind_ok h
+        obtain ⟨_, hc3, h⟩ := bind_ok h
+        injection h with hEq; subst hEq
+        have ⟨so, hto, _, _⟩ := checkExpr_sound env ctx (.vec3 .fix16) origE to ho
+        have ⟨sl, htl, _, _⟩ := checkExpr_sound env ctx (.vec3 .fix16) lensE tl hl
+        have ⟨sb, htb, _, _⟩ := checkExpr_sound env ctx .i32 blockE tb hb
+        refine ⟨⟨rfl, checkClockCompat_compat hc3, ?_, ⟨so, sl, sb, trivial⟩⟩, rfl, checkClockCompat_compat hc3⟩
+        unfold CallSound
+        iterate 16 apply Or.inr
+        apply Or.inl
+        exact ⟨rfl, rfl, ok.1, ok.2.1, sSp, sNm, to, tl, tb, rfl, ok.2.2, hto, htl, htb,
+               requireScalar_eq hro, requireScalar_eq hrl, requireScalar_eq hrb⟩
+      · simp [CheckM.fail] at h
+  next sample position =>
+      obtain ⟨anchor, ha, h⟩ := bind_ok h
+      obtain ⟨_, hra, h⟩ := bind_ok h
+      split at h
+      · rename_i dom hdom
+        try dsimp only at h
+        split at h
+        · rename_i ok
+          obtain ⟨pos, hp, h⟩ := bind_ok h
+          obtain ⟨_, hrp, h⟩ := bind_ok h
+          obtain ⟨_, _, h⟩ := bind_ok h
+          obtain ⟨_, hc, h⟩ := bind_ok h
+          injection h with eq
+          subst eq
+          have ⟨sa, _, _⟩ := inferExpr_sound env ctx sample anchor ha
+          have ⟨sv, hv, _, _⟩ := checkExpr_sound env ctx .i32 position pos hp
+          refine ⟨⟨rfl,checkClockCompat_compat hc,?_,⟨sa,sv,⟨rfl,rfl,rfl⟩,trivial⟩⟩,
+            rfl,checkClockCompat_compat hc⟩
+          unfold CallSound
+          iterate 17 apply Or.inr
+          apply Or.inl
+          exact ⟨rfl,dom,anchor,pos,sp,rfl,hdom,hv,rfl,ok,requireScalar_eq hra,requireScalar_eq hrp⟩
+        · simp [CheckM.fail] at h
+      · simp [CheckM.fail] at h
+  next source position =>
+      obtain ⟨bank, ha, h⟩ := bind_ok h
+      split at h
+      · rename_i s₁ t clk sc v dom s₂ ty c b e
+        try dsimp only at h
+        split at h
+        · rename_i ok
+          obtain ⟨pos, hp, h⟩ := bind_ok h
+          obtain ⟨_, hrp, h⟩ := bind_ok h
+          obtain ⟨_, hj, h⟩ := bind_ok h
+          obtain ⟨_, hc, h⟩ := bind_ok h
+          injection h with eq
+          subst eq
+          have ⟨sa, _, _⟩ := inferExpr_sound env ctx source _ ha
+          have ⟨sv, hv, _, _⟩ := checkExpr_sound env ctx (.idx dom) position pos hp
+          refine ⟨⟨rfl,checkClockCompat_compat hc,?_,⟨sa,sv,trivial⟩⟩, rfl,checkClockCompat_compat hc⟩
+          unfold CallSound
+          repeat apply Or.inr
+          exact ⟨rfl,s₁,clk,sc,v,dom,s₂,ty,c,b,e,pos,rfl,ok,hv,requireScalar_eq hrp,checkClockCompat_compat hj⟩
+        · simp [CheckM.fail] at h
+      · simp [CheckM.fail] at h
   next => simp [CheckM.fail] at h
 termination_by sizeOf args * 4
 
@@ -5442,6 +5632,24 @@ private theorem elabDynStmt_sound (env : ElabEnv) (ctx : LocalCtx) (s : DynStmt)
       have ⟨se, _, _⟩ := inferExpr_sound env ctx e te he
       have ⟨hctxEq, hne⟩ := (bindLocalChecked_preserves hbd).2.2.2.2.2.1 rfl
       exact ⟨⟨rfl, rfl, checkClockCompat_compat hc, se, hne⟩, hctxEq⟩
+  | store sp f i rhs =>
+      dsimp only at h
+      cases hw : ctx.rewind with
+      | landauer =>
+          have yes : (RewindMode.landauer == RewindMode.landauer) = true := rfl
+          simp [hw,yes,CheckM.fail] at h
+      | none =>
+          rw [hw] at h
+          have no : (RewindMode.none == RewindMode.landauer) = false := rfl
+          simp only [no, Bool.false_eq_true, ↓reduceIte] at h
+          obtain ⟨ty, ht, h⟩ := bind_ok h
+          obtain ⟨v, hv, h⟩ := bind_ok h
+          obtain ⟨_, hs, h⟩ := bind_ok h
+          obtain ⟨_, hc, h⟩ := bind_ok h
+          injection h with hEq; injection hEq with h1 h2; subst h1; subst h2
+          have ⟨sr, hty, _, _⟩ := checkExpr_sound env ctx ty rhs v hv
+          exact ⟨⟨rfl,rfl,hw,checkClockCompat_compat hc,
+            checkShearTarget_sound env ctx sp (.fieldT f i) ty ht,hty,requireScalar_eq hs,sr⟩, rfl⟩
   | shear sp tgt op rhs =>
       dsimp only at h
       obtain ⟨tgtTy, htgt, h⟩ := bind_ok h
@@ -5682,7 +5890,7 @@ private theorem mapM_checkTestAssert_sound (env : ElabEnv) (ctx : LocalCtx)
 private theorem elabWorldItems_sound (env : ElabEnv) (its : List WorldItem)
     (acc acc' : ElabItemsAcc)
     (hStep0 : ∀ st ∈ acc.steps,
-      let ctx0 := stepInitCtx st.params
+      let ctx0 := stepInitCtx st.params st.snapshot
       ExprSound env ctx0 st.body ∧ typedExprIsCollection ctx0 st.body = false ∧ st.body.ty = st.retTy)
     (hDyn0 : ∀ d ∈ acc.dynamics, (env.findClock d.clk).isSome ∧ StmtListSound env (dynInitCtx d) d.body)
     (hLaw0 : ∀ l ∈ acc.laws,
@@ -5697,7 +5905,7 @@ private theorem elabWorldItems_sound (env : ElabEnv) (its : List WorldItem)
     (h : elabWorldItems env acc its = .ok acc') :
     (∀ d, .shapeDecl d ∈ its → ShapeDeclSound d) ∧
     (∀ st ∈ acc'.steps,
-      let ctx0 := stepInitCtx st.params
+      let ctx0 := stepInitCtx st.params st.snapshot
       ExprSound env ctx0 st.body ∧ typedExprIsCollection ctx0 st.body = false ∧ st.body.ty = st.retTy) ∧
     (∀ d ∈ acc'.dynamics, (env.findClock d.clk).isSome ∧ StmtListSound env (dynInitCtx d) d.body) ∧
     (∀ l ∈ acc'.laws,
@@ -5736,16 +5944,16 @@ private theorem elabWorldItems_sound (env : ElabEnv) (its : List WorldItem)
           obtain ⟨tb, htb, hts⟩ := bind_ok hts
           obtain ⟨_, hrb, hts⟩ := bind_ok hts
           injection hts with htsEq; subst htsEq
-          have ⟨sb, hty, _, _⟩ := checkExpr_sound env (stepInitCtx d.params) d.retTy d.body tb htb
-          have hStep1 : ∀ st ∈ acc.steps ++ [{ name := d.name, params := d.params, retTy := d.retTy, body := tb, span := d.span }],
-              let ctx0 := stepInitCtx st.params
+          have ⟨sb, hty, _, _⟩ := checkExpr_sound env (stepInitCtx d.params d.snapshot) d.retTy d.body tb htb
+          have hStep1 : ∀ st ∈ acc.steps ++ [{ name := d.name, snapshot := d.snapshot, params := d.params, retTy := d.retTy, body := tb, span := d.span }],
+              let ctx0 := stepInitCtx st.params st.snapshot
               ExprSound env ctx0 st.body ∧ typedExprIsCollection ctx0 st.body = false ∧ st.body.ty = st.retTy := by
             intro st hst
             rcases List.mem_append.mp hst with hm | hm
             · exact hStep0 st hm
             · simp only [List.mem_singleton] at hm; subst hm
               exact ⟨sb, requireScalar_eq hrb, hty⟩
-          have ⟨hrSh, hr1, hr2, hr3, hr4, hr5⟩ := ih { acc with steps := acc.steps ++ [{ name := d.name, params := d.params, retTy := d.retTy, body := tb, span := d.span }] } hStep1 hDyn0 hLaw0 hPrb0 hTst0 hrest
+          have ⟨hrSh, hr1, hr2, hr3, hr4, hr5⟩ := ih { acc with steps := acc.steps ++ [{ name := d.name, snapshot := d.snapshot, params := d.params, retTy := d.retTy, body := tb, span := d.span }] } hStep1 hDyn0 hLaw0 hPrb0 hTst0 hrest
           exact ⟨(fun d' hd' => hrSh d' (by rcases List.mem_cons.mp hd' with h0 | hm; cases h0; exact hm)), hr1, hr2, hr3, hr4, hr5⟩
       | dynamicsDecl d =>
           dsimp only at h
@@ -5916,6 +6124,7 @@ theorem elabDeclProg_sound (p : DeclProg) (tp : TypedDeclProg)
   obtain ⟨_, hta, h⟩ := bind_ok h
   obtain ⟨_, hca, h⟩ := bind_ok h
   obtain ⟨_, hsa, h⟩ := bind_ok h
+  obtain ⟨_, hscene, h⟩ := bind_ok h
   obtain ⟨acc, hacc, h⟩ := bind_ok h
   injection h with hEq; subst hEq
   have hwf1 := collectDeclsPass1_wf p.items env1 hp1
@@ -5925,7 +6134,7 @@ theorem elabDeclProg_sound (p : DeclProg) (tp : TypedDeclProg)
     (fun _ hm => by cases hm) (fun _ hm => by cases hm) (fun _ hm => by cases hm)
     (fun _ hm => by cases hm) (fun _ hm => by cases hm) hacc
   exact ⟨htopWF, hsh, checkTypeGraphAcyclic_sound p.items hta,
-         checkClockGraphAcyclic_sound p.items hca, checkStepGraphAcyclic_sound p.items hsa,
+         checkClockGraphAcyclic_sound p.items hca, checkStepGraphAcyclic_sound p.items hsa, SceneAccess.check_sound hscene,
          h1, h2, h3, h4, h5⟩
 
 end WrelaLang

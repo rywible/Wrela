@@ -1,0 +1,1 @@
+{"case": "Settlement", "mode": "proof", "samples": 30, "ms": {"unapproved": {"p50": 25.28, "p95": 25.574, "max": 25.669}, "restored": {"p50": 29.844, "p95": 30.451, "max": 30.472}}, "generations": 71, "firstMs": 34.814}

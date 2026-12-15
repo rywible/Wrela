@@ -11,6 +11,8 @@ pollster.workspace = true
 rayon.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
+zune-jpeg = { version = "=0.5.15", default-features = false, features = ["std"] }
 wgpu.workspace = true
 wrela-gpu = { path = "../wrela-gpu" }
 wrela-host = { path = "../wrela-host" }

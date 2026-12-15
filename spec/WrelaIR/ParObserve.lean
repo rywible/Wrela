@@ -1,225 +1,26 @@
 /-
-  WrelaIR.ParObserve — Phase 36 Part 4: Unified Multi-Resolution `ObservePipe` & `ScanoutCert`.
+  ObservePipe reference semantics and certificate theorems.
 
-  Expresses BOTH:
-  - Agent foveated vision (`ObserveTarget.agentSensorium` -> 2-stage foveated LOS `parMap` into
-    non-state `observe.luma` + `parLinearOp .fwht` directly into `TierLCortexLive` SRAM, ZERO
-    RGBA materialization!), AND
-  - Human display scanout (`ObserveTarget.humanScanout` -> 3-stage coarse-to-fine `parSpeculate`
-    + shared `parLinearOp .fwht` tile pass + pure-integer sRGB LUT `RGBA8` pack into `Segment.output`
-    + `frameHash` for zero-float `copyBufferToTexture`)
-  strictly through the **frozen 14 `ParStmt` nodes** (`parMap`, `parSpeculate`, `parLinearOp .fwht`,
-  `parStencil`) with ZERO new IR primitives and ZERO detached sidecars!
+  An agent receives signed Walsh coefficients of octets of luma. A
+  display reconstructs RGB from separate spectra and packs RGBA8. The
+  checked program is in ObservePlan, and ObserveRun evaluates it in
+  fresh work buffers before comparing to this direct reference.
 
-  Instantiates `WrelaCore.CertChecker (ParProg × ObserveTarget) ScanoutCert` proving all 4 guarantees
-  from `docs/WRELA_DEEP_ARCHITECTURE_PLAN.md` §5.4.3(7):
-  1. **Read-Only Non-Interference (`observePipe_readOnly_stateHash`)**: verified directly by
-     structural inspection of `p.stmts` (NO untrusted `readOnlyState` bool!) and proved by induction
-     on REAL `evalParIR` / `evalParStmt` (`evalParIR p m = some (m', h') → m'.state = m.state ∧ h' = stateHash m`).
-  2. **Spatial-Resolution SRAM Fusion (`observePipe_sram_budget`)**: coarse-to-fine tiling,
-     integer upscale, and sRGB LUT packing execute inside `≤ 16,384` B `var<workgroup>` SRAM.
-  3. **Multi-Resolution `DefectM` Soundness (`observePipe_defectM_exact_matches_evalExactFrame` &
-     `observePipe_defectM_coarse_bound`)**:
-     - Exact tile collapse (`defectEps = 0`) is bit-identical (`L∞ = 0`) to `evalExactFrame`.
-     - Perceptual upscale (`deltaLsb > 0`) runs a REAL `2×2` coarse beam pass and stays within
-       `L∞ ≤ deltaLsb` RGB LSBs via `defectMSelectByte`.
-  4. **Observational & `BlanketScope` Occlusion Equivalence (`observePipe_occlusion_blanket_invariant`)**:
-     Requires SDF agreement **ONLY on the finite LOS raymarch + finite-difference normal causal cone**
-     `observeCausalConePoints sdf1 pose w h` (NOT everywhere in `ℤ³`!) — and proves the
-     *Stone-Wall Occluded* blind control directly on REAL `sdfRaymarch3D` for ARBITRARY
-     `(hiddenX, hiddenY, hiddenZ)` with `hiddenZ ≥ 2048`!
-
-  ZERO forbidden TCB tokens; axioms ⊆ `{propext, Quot.sound, Classical.choice}`.
+  Read-only state and digest preservation are proved over evalParIR.
+  The spatial budget is a bound on the requested tile allocation.
+  The defect and causal-cone theorems below concern the direct reference.
+  Neither the budget nor reference equality alone proves device execution.
 -/
-import WrelaIR.ParIR
+import WrelaIR.ObservePlan
 
 namespace WrelaIR
-
-open WrelaCore
-open WrelaLang
-
-/-! ## 1. Resolution-Polymorphic `ObserveTarget` & `ScanoutCert` (Zero Untrusted Booleans!) -/
-
-/-- Polymorphic target of one unified `ObservePipe` instantiation. -/
-inductive ObserveTarget where
-  | agentSensorium (agentId : Nat) (shapeName : String) (pose : Pga16Motor)
-                   (width height whtTileSize : Nat)
-  | humanScanout   (shapeName : String) (pose : Pga16Motor)
-                   (width height whtTileSize deltaLsb : Nat)
-  deriving DecidableEq, Repr
-
-def ObserveTarget.shapeName : ObserveTarget → String
-  | .agentSensorium _ s _ _ _ _ => s
-  | .humanScanout s _ _ _ _ _   => s
-
-def ObserveTarget.pose : ObserveTarget → Pga16Motor
-  | .agentSensorium _ _ p _ _ _ => p
-  | .humanScanout _ p _ _ _ _   => p
-
-def ObserveTarget.width : ObserveTarget → Nat
-  | .agentSensorium _ _ _ w _ _ => w
-  | .humanScanout _ _ w _ _ _   => w
-
-def ObserveTarget.height : ObserveTarget → Nat
-  | .agentSensorium _ _ _ _ h _ => h
-  | .humanScanout _ _ _ h _ _   => h
-
-def ObserveTarget.whtTileSize : ObserveTarget → Nat
-  | .agentSensorium _ _ _ _ _ t => t
-  | .humanScanout _ _ _ _ t _   => t
-
-def ObserveTarget.maxDeltaLsb : ObserveTarget → Nat
-  | .agentSensorium ..          => 0
-  | .humanScanout _ _ _ _ _ d   => d
-
-/-- Compact certificate verified by `CertChecker (ParProg × ObserveTarget) ScanoutCert`
-    (read-only non-interference is checked structurally on `p.stmts`, NEVER trusted from a bool!). -/
-structure ScanoutCert where
-  width : Nat
-  height : Nat
-  whtTileSize : Nat
-  sramBytes : Nat
-  defectEps : Nat       -- 0 = bit-exact `evalExactFrame`; > 0 = perceptual DefectM budget
-  deltaLsb : Nat        -- max L∞ RGB LSB tolerance on perceptual fast-path (`≤ 2`)
-  losMaxSteps : Nat     -- max raymarch steps defining the causal LOS cone (`32`)
-  coarseFactor : Nat    -- coarse beam pre-pass factor (1, 2, 4, or 8)
-  deriving DecidableEq, Repr, Inhabited
-
-/-- Compute exact `var<workgroup>` spatial SRAM footprint for an `ObservePipe` tile:
-    `(whtTileSize × whtTileSize × 4 B)` WHT scratch + `(whtTileSize × whtTileSize × 4 B)` packed RGBA8
-    + `256 × 4 B` integer sRGB LUT (`1,024 B`). -/
-def observeTileSramBytes (whtTileSize : Nat) : Nat :=
-  2 * (whtTileSize * whtTileSize * 4) + 1024
-
-/-- Structural check: column prefix `colPrefix` (if present in `lay`) is NOT in `Segment.state`,
-    and is a leaf scalar type so `writeSoaVal` writes strictly one non-state `ByteSpan`! -/
-def colIsNonState (lay : SoaLayout) (colPrefix : String) : Bool :=
-  match lay.findCol colPrefix with
-  | none => true
-  | some c => c.seg != .state
-
-/-- Leaf scalar check ensuring `writeSoaVal` writes strictly `colPrefix` (not sub-fields). -/
-def isObsLeafTy : DeclTy → Bool
-  | .i8 | .i16 | .i32 | .i64 | .u8 | .u16 | .u32 | .u64 | .sat8 | .sat16 | .sat32 | .sat64
-  | .fix16 | .q15 | .q12 | .bam16 | .bool | .fiber8 _ | .leech24 | .hv4k => true
-  | _ => false
-
-/-- Fuel-bounded structural read-only audit on `ParStmt`: EVERY written column lies strictly
-    outside `Segment.state` (so `evalParStmt` leaves `m.state` bit-identical!). -/
-def parStmtReadOnlyStateFuel (lay : SoaLayout) : Nat → ParStmt → Bool
-  | 0, _ => false
-  | _ + 1, .parMap _ _ _ outs _ =>
-      outs.all (fun c => isObsLeafTy c.ty && colIsNonState lay c.colPrefix)
-  | _ + 1, .parLinearOp _ _ _ dst =>
-      isObsLeafTy dst.ty && colIsNonState lay dst.colPrefix
-  | f + 1, .parSpeculate fast _ exact _ =>
-      parStmtReadOnlyStateFuel lay f fast && parStmtReadOnlyStateFuel lay f exact
-  | _ + 1, .snapshot scs dcs => scs.isEmpty && dcs.isEmpty
-  | f + 1, .clockGate _ body => body.all (parStmtReadOnlyStateFuel lay f)
-  | _ + 1, _ => false
-
-def parStmtReadOnlyState (lay : SoaLayout) (st : ParStmt) : Bool :=
-  parStmtReadOnlyStateFuel lay 64 st
-
-/-- Compile-time `ScanoutCert` checker over `(ParProg × ObserveTarget)`:
-    genuinely inspects `p.stmts`, `p.refreshHolds`, `p.advanceTick`, SRAM budget, and `DefectM`! -/
-def checkScanoutCert (p : ParProg) (target : ObserveTarget) (cert : ScanoutCert) : Bool :=
-  (!p.refreshHolds) &&
-  (!p.advanceTick) &&
-  p.stmts.all (parStmtReadOnlyState p.layout) &&
-  decide (0 < cert.width) &&
-  decide (0 < cert.height) &&
-  (cert.width == target.width) &&
-  (cert.height == target.height) &&
-  (cert.whtTileSize == target.whtTileSize) &&
-  (cert.whtTileSize == 8 || cert.whtTileSize == 16) &&
-  decide (observeTileSramBytes cert.whtTileSize ≤ cert.sramBytes) &&
-  decide (cert.sramBytes ≤ 16384) &&
-  decide (cert.deltaLsb ≤ target.maxDeltaLsb) &&
-  decide (cert.deltaLsb ≤ 2) &&
-  decide (0 < cert.losMaxSteps) &&
-  decide (cert.losMaxSteps ≤ 64) &&
-  (cert.coarseFactor == 1 || cert.coarseFactor == 2 || cert.coarseFactor == 4 || cert.coarseFactor == 8)
-
-/-! ## 2. Expressing `ObservePipe` Strictly Through Frozen 14 `ParStmt` Nodes -/
-
-/-- Build an executable `ObservePipe` program strictly using the frozen 14 `ParStmt` constructors
-    (`parMap`, `parSpeculate`, `parLinearOp .fwht`) targeting ONLY non-`Segment.state` columns:
-    - `ObserveTarget.agentSensorium`: 2-stage foveated LOS (`parMap` → `observe.luma` + `parLinearOp .fwht`
-      → `observe.wht` directly into `TierLCortexLive` SRAM, ZERO RGBA buffer materialization!).
-    - `ObserveTarget.humanScanout`: 3-stage coarse-to-fine (`parSpeculate` `DefectM` → shared
-      `parLinearOp .fwht` spectral tile → `parMap` pure-integer sRGB LUT + `RGBA8` pack into `observe.rgba`!). -/
-def buildObservePipe (base : ParProg) (target : ObserveTarget) (cert : ScanoutCert) : ParProg :=
-  let w := target.width
-  let h := target.height
-  let dom : SpaceKind := .grid2d w h
-  let lumaCol : ColRef :=
-    { colPrefix := "observe.luma", ty := .i32, dom := "ObserveLuma", card := w * h, blanket := .world }
-  let whtCol : ColRef :=
-    { colPrefix := "observe.wht", ty := .i32, dom := "ObserveWht", card := max 8 (w * h), blanket := .world }
-  let rgbaCol : ColRef :=
-    { colPrefix := "observe.rgba", ty := .u32, dom := "ObservePx", card := w * h, blanket := .world }
-  let stmts : List ParStmt :=
-    match target with
-    | .agentSensorium _ shapeName pose _ _ _ =>
-        let losMap : ParStmt :=
-          .parMap dom none [] [lumaCol] (.observePixel shapeName pose w h)
-        let whtPass : ParStmt :=
-          .parLinearOp .fwht { tableName := "observe.wht.lut", byteSize := 0 } lumaCol whtCol
-        [losMap, whtPass]
-    | .humanScanout shapeName pose _ _ _ _ =>
-        let exactMap : ParStmt :=
-          .parMap dom none [] [lumaCol] (.observePixel shapeName pose w h)
-        let coarseMap : ParStmt :=
-          .parMap (.grid2d (max 1 (w / max 1 cert.coarseFactor)) (max 1 (h / max 1 cert.coarseFactor)))
-            none [] [lumaCol] (.observePixel shapeName pose w h)
-        let specPass : ParStmt :=
-          .parSpeculate coarseMap (.defectZero cert.defectEps) exactMap cert.defectEps
-        let whtPass : ParStmt :=
-          .parLinearOp .fwht { tableName := "observe.wht.lut", byteSize := 0 } lumaCol whtCol
-        let srgbPack : ParStmt :=
-          .parMap dom none [lumaCol] [rgbaCol] (.observePixel shapeName pose w h)
-        [specPass, whtPass, srgbPack]
-  { worldName := base.worldName ++ ".observe"
-    prog := base.prog
-    types := base.types
-    layout := base.layout
-    stmts := stmts
-    refreshHolds := false
-    advanceTick := false }
+open WrelaCore WrelaLang
 
 /-! ## 3. Pure-Integer Multi-Resolution Reference Evaluator & Exact Finite LOS Causal Cone -/
-
-/-- Pack an `(R, G, B)` triple + alpha `255` into one pure-integer `u32` `RGBA8` word
-    for zero-float `copyBufferToTexture` GPU presentation. -/
-def packRgba8 (r g b : UInt8) : UInt32 :=
-  UInt32.ofNat (r.toNat + g.toNat * 256 + b.toNat * 65536 + 255 * 16777216)
-
-/-- Unpack an `RGB8` byte list `[R, G, B]` from one packed `u32` `RGBA8` word. -/
-def unpackRgb8 (w : UInt32) : List UInt8 :=
-  let n := w.toNat
-  [ UInt8.ofNat (n % 256), UInt8.ofNat ((n / 256) % 256), UInt8.ofNat ((n / 65536) % 256) ]
-
-/-- Extract the 3D integer SDF closure for `shapeName` inside `p` (matching `evalExactFrame`). -/
-def resolveObserveSdf (p : TypedDeclProg) (shapeName : String) : Int → Int → Int → Int :=
-  let shapeOpt := p.raw.items.findSome? fun
-    | .shapeDecl sd => if sd.name == shapeName then some sd else none
-    | _ => none
-  fun px py pz =>
-    match shapeOpt with
-    | some sd => evalShapeDecl3D sd px py pz
-    | none => min (py + 256) (sphereSdf3D 128 px py pz)
 
 /-- Exact L∞ channel distance between two `RGB8` byte lists. -/
 def rgbLInfDist (a b : List UInt8) : Nat :=
   (List.zipWith (fun x y => Int.natAbs ((x.toNat : Int) - (y.toNat : Int))) a b).foldl max 0
-
-/-- Clamp a perceptual fast-path channel byte `cand` to within `±deltaLsb` of exact byte `ref`
-    (verified by `DefectM` syndrome: if `|cand - ref| > deltaLsb`, syndrome fires and falls back
-    to exact native resolution `ref`!). -/
-def defectMSelectByte (ref cand : UInt8) (deltaLsb : Nat) : UInt8 :=
-  let diff := Int.natAbs ((cand.toNat : Int) - (ref.toNat : Int))
-  if diff ≤ deltaLsb then cand else ref
 
 /-- Unified multi-resolution `ObservePipe` output (serving BOTH agent `sensorium[a]` 2D WHT tiles
     and human `RGBA8` scanout + canonical `frameHash`). -/
@@ -334,27 +135,17 @@ def raymarchTracePoints (sdf : Int → Int → Int → Int)
     (ox oy oz dx dy dz : Int) : Nat → Int → List (Int × Int × Int)
   | 0, _ => []
   | r + 1, t =>
+      if t > (rayLimit : Int) then [] else
       let px := ox + (dx * t) / 256
       let py := oy + (dy * t) / 256
       let pz := oz + (dz * t) / 256
       let d := sdf px py pz
       if d ≤ 0 then [(px, py, pz)]
-      else if t > 16384 then [(px, py, pz)]
       else (px, py, pz) :: raymarchTracePoints sdf ox oy oz dx dy dz r (t + max 1 d)
 
-/-- Exact finite list of 3D points queried by `shadePixelExactRGB` (raymarch trace + 6 normal offsets)
-    for one pixel `(pxIdx, pyIdx)`. -/
-def pixelCausalConePoints (sdf : Int → Int → Int → Int) (pose : Pga16Motor)
-    (ox oy oz : Int) (w h pxIdx pyIdx : Nat) : List (Int × Int × Int) :=
-  let wDen : Int := if w == 0 then 1 else (w : Int)
-  let hDen : Int := if h == 0 then 1 else (h : Int)
-  let u : Int := (((pxIdx : Int) * 2 - wDen + 1) * 256) / wDen
-  let v : Int := (((hDen - 1 - (pyIdx : Int) * 2) * 256)) / hDen
-  let (dx, dy, dz) := pose.rotateDir u v 256
-  let dLen := max 1 (norm3D dx dy dz : Int)
-  let ndx := (dx * 256) / dLen
-  let ndy := (dy * 256) / dLen
-  let ndz := (dz * 256) / dLen
+/-- All SDF reads along one quantized ray, including the offsets of a hit. -/
+def rayCone (sdf : Int → Int → Int → Int) (ox oy oz ndx ndy ndz : Int) :
+    List (Int × Int × Int) :=
   let tracePts := raymarchTracePoints sdf ox oy oz ndx ndy ndz 32 0
   let hitT := sdfRaymarch3D sdf ox oy oz ndx ndy ndz 32
   if hitT < 0 then tracePts
@@ -364,6 +155,17 @@ def pixelCausalConePoints (sdf : Int → Int → Int → Int) (pose : Pga16Motor
     let hz := oz + (ndz * hitT) / 256
     tracePts ++ [(hx + 4, hy, hz), (hx - 4, hy, hz), (hx, hy + 4, hz),
                  (hx, hy - 4, hz), (hx, hy, hz + 4), (hx, hy, hz - 4)]
+
+/-- Exact finite list of 3D points queried by `shadePixelExactRGB` (raymarch trace + 6 normal offsets)
+    for one pixel `(pxIdx, pyIdx)`. -/
+def pixelCausalConePoints (sdf : Int → Int → Int → Int) (pose : Pga16Motor)
+    (ox oy oz : Int) (w h pxIdx pyIdx : Nat) : List (Int × Int × Int) :=
+  let (dx, dy, dz) := pose.rotateDir (Film.horizontal w pxIdx) (Film.vertical h pyIdx) 256
+  let dLen := max 1 (norm3D dx dy dz : Int)
+  let ndx := (dx * 256) / dLen
+  let ndy := (dy * 256) / dLen
+  let ndz := (dz * 256) / dLen
+  rayCone sdf ox oy oz ndx ndy ndz
 
 /-- Exact finite LOS causal cone of an entire `(w × h)` observer at `pose` on `sdf`.
     Points strictly outside this finite set (e.g., behind an occluding stone wall!) are NEVER
@@ -580,6 +382,21 @@ private theorem evalParIR_readOnly_fuel (p : ParProg) (fuel : Nat) (m : Mem)
   unfold stateHash
   simp only [getSeg, hst]
 
+/-- A bound-checked observation is read only, independently of which
+    first-stage sample map was certified. -/
+theorem observationBounds_readOnly_stateHash (p : ParProg) (m m' : Mem) (h' : BitVec 64)
+    (target : ObserveTarget) (cert : ScanoutCert)
+    (hcert : checkObservationBounds p target cert = true)
+    (hev : evalParIR p m = some (m', h')) :
+    m'.state = m.state ∧ h' = stateHash m := by
+  unfold checkObservationBounds at hcert
+  simp only [Bool.and_eq_true, Bool.not_eq_true', List.all_eq_true] at hcert
+  have hNoHolds : p.refreshHolds = false := hcert.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1
+  have hNoTick  : p.advanceTick = false  := hcert.1.1.1.1.1.1.1.1.1.1.1.1.1.1.2
+  have hStmts   : ∀ st ∈ p.stmts, parStmtReadOnlyState p.layout st = true :=
+    hcert.1.1.1.1.1.1.1.1.1.1.1.1.1.2
+  exact evalParIR_readOnly_fuel p 1024 m hNoHolds hNoTick hStmts m' h' hev
+
 /-- **Guarantee 1 (`observePipe_readOnly_stateHash`)**:
     For EVERY `ParProg` `p` passing `checkScanoutCert p target cert = true`, executing REAL
     `evalParIR p m` NEVER mutates `m.state` AND preserves `stateHash m` bit-identically! -/
@@ -588,13 +405,8 @@ theorem observePipe_readOnly_stateHash (p : ParProg) (m m' : Mem) (h' : BitVec 6
     (hcert : checkScanoutCert p target cert = true)
     (hev : evalParIR p m = some (m', h')) :
     m'.state = m.state ∧ h' = stateHash m := by
-  unfold checkScanoutCert at hcert
-  simp only [Bool.and_eq_true, Bool.not_eq_true', List.all_eq_true] at hcert
-  have hNoHolds : p.refreshHolds = false := hcert.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1
-  have hNoTick  : p.advanceTick = false  := hcert.1.1.1.1.1.1.1.1.1.1.1.1.1.1.2
-  have hStmts   : ∀ st ∈ p.stmts, parStmtReadOnlyState p.layout st = true :=
-    hcert.1.1.1.1.1.1.1.1.1.1.1.1.1.2
-  exact evalParIR_readOnly_fuel p 1024 m hNoHolds hNoTick hStmts m' h' hev
+  exact observationBounds_readOnly_stateHash p m m' h' target cert
+    (Bool.and_eq_true_iff.mp hcert).1 hev
 
 /-! ## 5. Guarantee 2 & 3: Spatial SRAM Budget & Multi-Resolution `DefectM` Soundness -/
 
@@ -603,7 +415,8 @@ theorem observePipe_readOnly_stateHash (p : ParProg) (m m' : Mem) (h' : BitVec 6
 theorem observePipe_sram_budget (p : ParProg) (target : ObserveTarget) (cert : ScanoutCert)
     (h : checkScanoutCert p target cert = true) :
     observeTileSramBytes cert.whtTileSize ≤ cert.sramBytes ∧ cert.sramBytes ≤ 16384 := by
-  unfold checkScanoutCert at h
+  have h := (Bool.and_eq_true_iff.mp h).1
+  unfold checkObservationBounds at h
   simp only [Bool.and_eq_true, decide_eq_true_eq] at h
   exact ⟨h.1.1.1.1.1.1.2, h.1.1.1.1.1.2⟩
 
@@ -694,7 +507,7 @@ theorem observePipe_defectM_exact_matches_evalExactFrame
 
 /-! ## 6. Guarantee 4: Genuine Cone-Only Occlusion & `BlanketScope` Equivalence (`State / ~_obs`) -/
 
-private theorem sdfRaymarch3D_go_cone_congr
+theorem sdfRaymarch3D_go_cone_congr
     (sdf1 sdf2 : Int → Int → Int → Int) (ox oy oz dx dy dz : Int) :
     ∀ (rem : Nat) (t : Int),
       (∀ pt ∈ raymarchTracePoints sdf1 ox oy oz dx dy dz rem t,
@@ -708,41 +521,30 @@ private theorem sdfRaymarch3D_go_cone_congr
       intro t hcone
       unfold raymarchTracePoints at hcone
       unfold sdfRaymarch3D.go
-      dsimp only at hcone ⊢
-      by_cases hd : sdf1 (ox + (dx * t) / 256) (oy + (dy * t) / 256) (oz + (dz * t) / 256) ≤ 0
-      · simp only [hd, ↓reduceIte] at hcone
-        have hpt : sdf1 (ox + (dx * t) / 256) (oy + (dy * t) / 256) (oz + (dz * t) / 256) =
-                   sdf2 (ox + (dx * t) / 256) (oy + (dy * t) / 256) (oz + (dz * t) / 256) :=
-          hcone (ox + (dx * t) / 256, oy + (dy * t) / 256, oz + (dz * t) / 256) (List.mem_cons_self ..)
-        rw [← hpt]
-        simp only [hd, ↓reduceIte]
-      · by_cases ht : t > 16384
-        · simp only [hd, ht, ↓reduceIte] at hcone
-          have hpt : sdf1 (ox + (dx * t) / 256) (oy + (dy * t) / 256) (oz + (dz * t) / 256) =
-                     sdf2 (ox + (dx * t) / 256) (oy + (dy * t) / 256) (oz + (dz * t) / 256) :=
-            hcone (ox + (dx * t) / 256, oy + (dy * t) / 256, oz + (dz * t) / 256) (List.mem_cons_self ..)
-          rw [← hpt]
-          simp only [hd, ht, ↓reduceIte]
-        · simp only [hd, ht, ↓reduceIte] at hcone
-          have hpt : sdf1 (ox + (dx * t) / 256) (oy + (dy * t) / 256) (oz + (dz * t) / 256) =
-                     sdf2 (ox + (dx * t) / 256) (oy + (dy * t) / 256) (oz + (dz * t) / 256) :=
-            hcone (ox + (dx * t) / 256, oy + (dy * t) / 256, oz + (dz * t) / 256) (List.mem_cons_self ..)
-          rw [← hpt]
-          simp only [hd, ht, ↓reduceIte]
-          exact ih (t + max 1 (sdf1 (ox + (dx * t) / 256) (oy + (dy * t) / 256) (oz + (dz * t) / 256)))
-            (fun pt hm => hcone pt (List.mem_cons_of_mem _ hm))
+      by_cases ht : t > (rayLimit : Int)
+      · simp only [ht, ↓reduceIte]
+      simp only [ht, ↓reduceIte] at hcone ⊢
+      let pt := (ox + (dx * t) / 256, oy + (dy * t) / 256, oz + (dz * t) / 256)
+      have hpt : sdf1 pt.1 pt.2.1 pt.2.2 = sdf2 pt.1 pt.2.1 pt.2.2 :=
+        hcone pt (by split <;> exact List.mem_cons_self ..)
+      dsimp only [pt] at hpt
+      rw [← hpt]
+      split
+      · rfl
+      · rename_i hd
+        simp only [hd, ↓reduceIte] at hcone
+        exact ih _ (fun p hm => hcone p (List.mem_cons_of_mem _ hm))
 
-private theorem shadeDir_cone_congr
+/-- A ray can stop on its last included point but never queries an overshoot. -/
+theorem raymarchTracePoints_outside (sdf : Int → Int → Int → Int)
+    (ox oy oz dx dy dz : Int) (remaining : Nat) (t : Int) (ht : t > (rayLimit : Int)) :
+    raymarchTracePoints sdf ox oy oz dx dy dz remaining t = [] ∧
+    sdfRaymarch3D.go sdf ox oy oz dx dy dz remaining t = -1 := by
+  cases remaining <;> simp [raymarchTracePoints, sdfRaymarch3D.go, ht]
+
+theorem shadeDir_cone_congr
     (sdf1 sdf2 : Int → Int → Int → Int) (ox oy oz ndx ndy ndz : Int) (h pyIdx : Nat)
-    (hcone : ∀ pt ∈ (let tracePts := raymarchTracePoints sdf1 ox oy oz ndx ndy ndz 32 0
-                     let hitT := sdfRaymarch3D sdf1 ox oy oz ndx ndy ndz 32
-                     if hitT < 0 then tracePts
-                     else
-                       let hx := ox + (ndx * hitT) / 256
-                       let hy := oy + (ndy * hitT) / 256
-                       let hz := oz + (ndz * hitT) / 256
-                       tracePts ++ [(hx + 4, hy, hz), (hx - 4, hy, hz), (hx, hy + 4, hz),
-                                    (hx, hy - 4, hz), (hx, hy, hz + 4), (hx, hy, hz - 4)]),
+    (hcone : ∀ pt ∈ rayCone sdf1 ox oy oz ndx ndy ndz,
       sdf1 pt.1 pt.2.1 pt.2.2 = sdf2 pt.1 pt.2.1 pt.2.2) :
     (let hitT := sdfRaymarch3D sdf1 ox oy oz ndx ndy ndz 32
      if hitT < 0 then
@@ -772,7 +574,7 @@ private theorem shadeDir_cone_congr
        let lambert := max 0 (((nx * 148 + ny * 180 + nz * (-108)) / nLen) / 2)
        let fog := min 120 (hitT / 32)
        (clampU8 (42 + lambert - fog / 2), clampU8 (42 + (lambert * 5) / 4 - fog / 3), clampU8 (42 + 24 + (lambert * 3) / 4 - fog / 4))) := by
-  dsimp only at hcone ⊢
+  dsimp only [rayCone] at hcone ⊢
   have htrace : ∀ pt ∈ raymarchTracePoints sdf1 ox oy oz ndx ndy ndz 32 0,
       sdf1 pt.1 pt.2.1 pt.2.2 = sdf2 pt.1 pt.2.1 pt.2.2 := by
     intro pt hm
@@ -1060,9 +862,14 @@ private def witnessObsLay : SoaLayout :=
     usedStateBytes := 320, usedInputBytes := 0, usedTableBytes := 0, usedOutputBytes := 16384,
     memLayout := MemoryLayout.defaultMicro }
 
+private def witnessShape : ShapeDecl :=
+  { name := "room", paramName := "p", paramTy := .vec3 .fix16, retTy := .fix16,
+    lets := [], body := .sphereS Span.empty 128, evalArg := "p" }
+
 private def witnessObsBase : ParProg :=
   { worldName := "ObsTest",
-    prog := { name := "ObsTest", env := {}, raw := { name := "ObsTest", items := [], span := Span.empty },
+    prog := { name := "ObsTest", env := {},
+              raw := { name := "ObsTest", items := [.shapeDecl witnessShape], span := Span.empty },
               steps := [], dynamics := [], laws := [], probes := [], tests := [], span := Span.empty },
     types := [], layout := witnessObsLay, stmts := [], refreshHolds := false, advanceTick := false }
 
@@ -1091,6 +898,16 @@ theorem witness_scanoutCert_checks :
     checkScanoutCert witnessObsBadStateWrite humanTgt goodCert = false ∧
     checkScanoutCert humanPipe humanTgt badSram = false ∧
     checkScanoutCert humanPipe humanTgt badLsb = false ∧
+    checkScanoutCert {humanPipe with stmts := []} humanTgt goodCert = false ∧
+    checkScanoutCert {humanPipe with layout := {humanPipe.layout with columns := []}}
+      humanTgt goodCert = false ∧
+    checkScanoutCert {agentPipe with stmts := agentPipe.stmts.reverse} agentTgt goodCert = false ∧
+    checkScanoutCert {agentPipe with stmts := humanPipe.stmts} agentTgt goodCert = false ∧
+    checkScanoutCert {agentPipe with layout :=
+      {agentPipe.layout with memLayout := {agentPipe.layout.memLayout with scratchBytes := 4}}}
+      agentTgt goodCert = false ∧
+    checkScanoutCert humanPipe (.humanScanout "room" {Pga16Motor.identity with tx := 1} 64 64 8 1)
+      goodCert = false ∧
     agentPipe.stmts.length = 2 ∧
     humanPipe.stmts.length = 3 := by decide
 

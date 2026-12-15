@@ -1,0 +1,1206 @@
+{
+  "strictSix": 12,
+  "direct": 12,
+  "strictWithoutReferenceKernelsInRawPlan": 5,
+  "binaries": {
+    "wrela": "5c0b7ea996f041e1e97eed50f6d53755753d2ea4689c96112310fee72a581fc3",
+    "wrela-oracle": "e1e21ffb92d15aed59c37f5c879c41200b7bf1dfb0281f659689fcce650dd002"
+  },
+  "cartridgesDigest": "7314a30d84fdbfb7492ba1ae547265ad1fb78feffa0cb29b30d2039d9853ad7e",
+  "independentParSix": 12,
+  "repeats": 3,
+  "rows": [
+    {
+      "name": "Constant35",
+      "source": "253674b5cc83168862e18e16b27db6772db6a6df8b6250c65a3f138179d3fdc1",
+      "direct": true,
+      "six": true,
+      "strictSix": true,
+      "stage": "complete",
+      "check_ms": 23.794,
+      "route": "constant",
+      "referenceKernels": [],
+      "rawReferenceKernels": [],
+      "wasmModelProof": true,
+      "blocked": null,
+      "build_ms": 28.624,
+      "artifacts": {
+        "Constant35.wasm": "91cf9ed75cff840838d44f2f852f752c16d0ff68e5e2ddaea4e48ab98e391cf3",
+        "Constant35.wgsl": "ab7132897bff575e47fbe8f305486f5e027aadf070012e4b0acb5ead9d192e50",
+        "Constant35.state": "31a636eccd1355e94fe047c64e021b124cc49e6302b44bafea616274bc95856f",
+        "Constant35.manifest.json": "be265d115b1130b8d721438d6e6384b8834b128dd7970d7303dc28f04619cf17",
+        "Constant35.sram.wgsl": "d7007adaf40d47f38e72b06bc049ef46d07f33f925a4175eeea3f864294427ac"
+      },
+      "ticks": 4,
+      "vectorMutants": [
+        {
+          "start": 73,
+          "stores": 1,
+          "operation": {
+            "offset": 86,
+            "kind": 174,
+            "replacement": 177,
+            "step": 1,
+            "byte": 64
+          },
+          "firstChangedStep": 1,
+          "byte": 64
+        }
+      ],
+      "liveVectorLoops": 1,
+      "hardware_ms": [
+        215.763,
+        193.228,
+        194.897
+      ],
+      "observations": {
+        "laws": {},
+        "lawMonitor": {},
+        "probes": {}
+      },
+      "adapter": {
+        "backend": "Metal",
+        "deviceType": "IntegratedGpu",
+        "name": "Apple M4"
+      },
+      "stateHash": 11522774994836212303,
+      "scheduledParSteps": 4,
+      "simdLoops": 1,
+      "independentPar": true,
+      "hardware_median_ms": 194.897,
+      "paths": [
+        "TypedDecl",
+        "ParIR",
+        "AuditWasm",
+        "Wasmtime",
+        "Apple M4",
+        "WGSL SRAM pairs"
+      ],
+      "tiled_ms": [
+        252.931,
+        223.325,
+        226.681
+      ],
+      "sram": {
+        "artifactHash": 3190936796405591673,
+        "boundariesCompared": 4,
+        "pairs": 2,
+        "sharedBytes": 1024,
+        "stepsPerDispatch": 2,
+        "workgroups": 1
+      },
+      "tiled_median_ms": 226.681,
+      "raw_ms": 46.526,
+      "committedState": "1716efca0eba852823517fbb5683960d4a61de46d82901af8660d52c2b84ac8c",
+      "rawSteps": 4
+    },
+    {
+      "name": "Boundary4096",
+      "source": "cef3c9069f602bf038275cce35e7975c5034a92a5e2fd4ac169db8e2c174d4b8",
+      "direct": true,
+      "six": true,
+      "strictSix": true,
+      "stage": "complete",
+      "check_ms": 23.474,
+      "route": "constant",
+      "referenceKernels": [],
+      "rawReferenceKernels": [],
+      "wasmModelProof": true,
+      "blocked": null,
+      "build_ms": 31.599,
+      "artifacts": {
+        "Boundary4096.wasm": "a1563e7d8911a64de9167260cb574095bec61f0c39703f88c17550fea292e168",
+        "Boundary4096.wgsl": "2938d3d2d5737dad3d77eb7dbfca969da46e16b05090b664595245bf00dd6d8c",
+        "Boundary4096.state": "770f77d849e802d3349e92fa6b7a9e6017b7cf971ff08f43014e87eecd5adae9",
+        "Boundary4096.manifest.json": "db902a8f578d7184f5d96bd2b59d58c75c1940f50b3912517ae5f4e32fc4286a",
+        "Boundary4096.sram.wgsl": "a9c0610931def69b7988014f30d707d246770ed292813d4128a7b46f8e4409e3"
+      },
+      "ticks": 4,
+      "vectorMutants": [
+        {
+          "start": 71,
+          "stores": 1,
+          "operation": {
+            "offset": 84,
+            "kind": 174,
+            "replacement": 177,
+            "step": 1,
+            "byte": 64
+          },
+          "firstChangedStep": 1,
+          "byte": 64
+        }
+      ],
+      "liveVectorLoops": 1,
+      "hardware_ms": [
+        259.414,
+        222.193,
+        220.769
+      ],
+      "observations": {
+        "laws": {},
+        "lawMonitor": {},
+        "probes": {}
+      },
+      "adapter": {
+        "backend": "Metal",
+        "deviceType": "IntegratedGpu",
+        "name": "Apple M4"
+      },
+      "stateHash": 5829976342394577697,
+      "scheduledParSteps": 4,
+      "simdLoops": 1,
+      "independentPar": true,
+      "hardware_median_ms": 222.193,
+      "paths": [
+        "TypedDecl",
+        "ParIR",
+        "AuditWasm",
+        "Wasmtime",
+        "Apple M4",
+        "WGSL SRAM pairs"
+      ],
+      "tiled_ms": [
+        280.236,
+        252.257,
+        252.629
+      ],
+      "sram": {
+        "artifactHash": 14811613416904201726,
+        "boundariesCompared": 4,
+        "pairs": 2,
+        "sharedBytes": 1024,
+        "stepsPerDispatch": 2,
+        "workgroups": 16
+      },
+      "tiled_median_ms": 252.629,
+      "raw_ms": 78.618,
+      "committedState": "14962223406fc2ba0ff5f484597ea47dacacb8691c5e970e702118c18a137ee9",
+      "rawSteps": 4
+    },
+    {
+      "name": "Boundary4097",
+      "source": "889049839ba379f0e17897694bee70bce4e067463c34bcc26ec44b994e2aa3dd",
+      "direct": true,
+      "six": true,
+      "strictSix": true,
+      "stage": "complete",
+      "check_ms": 23.711,
+      "route": "wordRegions",
+      "referenceKernels": [],
+      "rawReferenceKernels": [],
+      "wasmModelProof": false,
+      "blocked": null,
+      "build_ms": 32.319,
+      "artifacts": {
+        "Boundary4097.wasm": "c968f0ff5b496e2a14a6e3dfac7fbcb9c0dfce59aacd434453d87dc723b3c65d",
+        "Boundary4097.wgsl": "92bd6eec0c3f831fada04d7a98c6dc1634c2d07004a78297d7832295036a768c",
+        "Boundary4097.state": "b20fa07ddaeefad3a941c5f3a5f84fa8379b3abd46cc957420b367060385b9fe",
+        "Boundary4097.manifest.json": "73b0d4ed64d4820f2922ec8b5e8a8b2501d14309ef1cbec2199deb0df94bb48e",
+        "Boundary4097.sram.wgsl": "68970b4e35109a03aa7fefe9280b45c97da4b5becaccd1ad82f8009427274e4a"
+      },
+      "ticks": 4,
+      "vectorMutants": [
+        {
+          "start": 73,
+          "stores": 1,
+          "operation": {
+            "offset": 105,
+            "kind": 174,
+            "replacement": 177,
+            "step": 1,
+            "byte": 64
+          },
+          "firstChangedStep": 1,
+          "byte": 64
+        }
+      ],
+      "liveVectorLoops": 1,
+      "regions": [
+        "update"
+      ],
+      "hardware_ms": [
+        232.245,
+        210.582,
+        208.845
+      ],
+      "observations": {
+        "laws": {},
+        "lawMonitor": {},
+        "probes": {}
+      },
+      "adapter": {
+        "backend": "Metal",
+        "deviceType": "IntegratedGpu",
+        "name": "Apple M4"
+      },
+      "stateHash": 17545300582446092847,
+      "scheduledParSteps": 4,
+      "simdLoops": 1,
+      "independentPar": true,
+      "hardware_median_ms": 210.582,
+      "paths": [
+        "TypedDecl",
+        "ParIR",
+        "AuditWasm",
+        "Wasmtime",
+        "Apple M4",
+        "WGSL SRAM pairs"
+      ],
+      "tiled_ms": [
+        268.518,
+        238.116,
+        240.516
+      ],
+      "sram": {
+        "artifactHash": 15680897945065013381,
+        "boundariesCompared": 4,
+        "pairs": 2,
+        "sharedBytes": 1024,
+        "stepsPerDispatch": 2,
+        "workgroups": 17
+      },
+      "tiled_median_ms": 240.516,
+      "raw_ms": 62.489,
+      "committedState": "bd5cdab851931330b0e9f5386ebf99048511ff86c11588983c9f2515b3d6e5fc",
+      "rawSteps": 4
+    },
+    {
+      "name": "Read35",
+      "source": "8b4076e2e916b4a45b97aede9dc5128535fc4eb99706012a20b35caecc898099",
+      "direct": true,
+      "six": true,
+      "strictSix": true,
+      "stage": "complete",
+      "check_ms": 23.783,
+      "route": "orderedColumns",
+      "referenceKernels": [],
+      "rawReferenceKernels": [],
+      "wasmModelProof": false,
+      "blocked": null,
+      "build_ms": 28.779,
+      "artifacts": {
+        "Read35.wasm": "84df01c3bd69dbcb612fc8688ac46f3b99ff48b990cd327b319e5bada5ce8ee8",
+        "Read35.wgsl": "e58778368c26877c9c4c2c8503ca7353889ff6647341b212d1ed6419374e72a1",
+        "Read35.state": "31a636eccd1355e94fe047c64e021b124cc49e6302b44bafea616274bc95856f",
+        "Read35.manifest.json": "3f7c9711578aa1e46c60b9a5c6078e042c098aa6c0bae5c1f0c8a568282dcaf7",
+        "Read35.sram.wgsl": "5f0cb7ba1e655a0dabd25ae969700f66901365cd40bc0f20aa7e288464dfa9db"
+      },
+      "ticks": 4,
+      "vectorMutants": [
+        {
+          "start": 61,
+          "stores": 1,
+          "operation": {
+            "offset": 79,
+            "kind": 174,
+            "replacement": 177,
+            "step": 1,
+            "byte": 64
+          },
+          "firstChangedStep": 1,
+          "byte": 64
+        }
+      ],
+      "liveVectorLoops": 1,
+      "hardware_ms": [
+        225.612,
+        196.583,
+        193.405
+      ],
+      "observations": {
+        "laws": {},
+        "lawMonitor": {},
+        "probes": {}
+      },
+      "adapter": {
+        "backend": "Metal",
+        "deviceType": "IntegratedGpu",
+        "name": "Apple M4"
+      },
+      "stateHash": 11522774994836212303,
+      "scheduledParSteps": 4,
+      "simdLoops": 1,
+      "independentPar": true,
+      "hardware_median_ms": 196.583,
+      "paths": [
+        "TypedDecl",
+        "ParIR",
+        "AuditWasm",
+        "Wasmtime",
+        "Apple M4",
+        "WGSL SRAM pairs"
+      ],
+      "tiled_ms": [
+        252.848,
+        222.501,
+        223.905
+      ],
+      "sram": {
+        "artifactHash": 10992559762530260398,
+        "boundariesCompared": 4,
+        "pairs": 2,
+        "sharedBytes": 2048,
+        "stepsPerDispatch": 2,
+        "workgroups": 1
+      },
+      "tiled_median_ms": 223.905,
+      "raw_ms": 46.493,
+      "committedState": "1716efca0eba852823517fbb5683960d4a61de46d82901af8660d52c2b84ac8c",
+      "rawSteps": 4
+    },
+    {
+      "name": "Slow35",
+      "source": "2aef3d51e0aa66bf3ccad06c7cd4aff5d97a60da1f6f68dd0c3a3d8fe181c0ab",
+      "direct": true,
+      "six": true,
+      "strictSix": true,
+      "stage": "complete",
+      "check_ms": 23.611,
+      "route": "wordRegions",
+      "referenceKernels": [],
+      "rawReferenceKernels": [],
+      "wasmModelProof": false,
+      "blocked": null,
+      "build_ms": 29.321,
+      "artifacts": {
+        "Slow35.wasm": "bea2977ff1887c20053174e2513b093351dcc05e27e86428c088c474dc3f8ce5",
+        "Slow35.wgsl": "945fe64e93171ea514085ee10b3603917666cde4415c270daa5ca67a5d5f0504",
+        "Slow35.state": "31a636eccd1355e94fe047c64e021b124cc49e6302b44bafea616274bc95856f",
+        "Slow35.manifest.json": "5f0c74ae2b209ac10582ebada8157ab68c2a18fa0389cb8cafcf7f119e85405d",
+        "Slow35.sram.wgsl": "55d21056d7157524e11b30037ea33549e802939c4c90831e8b62f0ccb1e57753"
+      },
+      "ticks": 18,
+      "vectorMutants": [
+        {
+          "start": 85,
+          "stores": 1,
+          "operation": {
+            "offset": 117,
+            "kind": 174,
+            "replacement": 177,
+            "step": 1,
+            "byte": 64
+          },
+          "firstChangedStep": 1,
+          "byte": 64
+        }
+      ],
+      "liveVectorLoops": 1,
+      "regions": [
+        "update"
+      ],
+      "hardware_ms": [
+        588.236,
+        562.189,
+        565.251
+      ],
+      "observations": {
+        "laws": {},
+        "lawMonitor": {},
+        "probes": {}
+      },
+      "adapter": {
+        "backend": "Metal",
+        "deviceType": "IntegratedGpu",
+        "name": "Apple M4"
+      },
+      "stateHash": 10705174057363356787,
+      "scheduledParSteps": 18,
+      "simdLoops": 1,
+      "independentPar": true,
+      "hardware_median_ms": 565.251,
+      "paths": [
+        "TypedDecl",
+        "ParIR",
+        "AuditWasm",
+        "Wasmtime",
+        "Apple M4",
+        "WGSL SRAM pairs"
+      ],
+      "tiled_ms": [
+        720.539,
+        690.822,
+        688.879
+      ],
+      "sram": {
+        "artifactHash": 5505231324396629923,
+        "boundariesCompared": 18,
+        "pairs": 9,
+        "sharedBytes": 1024,
+        "stepsPerDispatch": 2,
+        "workgroups": 1
+      },
+      "tiled_median_ms": 690.822,
+      "raw_ms": 49.554,
+      "committedState": "2e85e6854c958195434137bce7dd9d04acb9a00f218eb9e96a024f698a9d3912",
+      "rawSteps": 18
+    },
+    {
+      "name": "SimWorld",
+      "source": "61057aa57ce3a66b9968bc98da515d0d8f7007089c23ea2ca4355348a2efdc1b",
+      "direct": true,
+      "six": true,
+      "strictSix": true,
+      "stage": "complete",
+      "check_ms": 26.26,
+      "route": "wordRegions",
+      "referenceKernels": [],
+      "rawReferenceKernels": [
+        "cohort",
+        "physics"
+      ],
+      "wasmModelProof": false,
+      "blocked": null,
+      "build_ms": 172.892,
+      "artifacts": {
+        "SimWorld.wasm": "996e88e341c0fe56408f006051eff253f0a0c861fbbe3e66110047df1dfb468a",
+        "SimWorld.wgsl": "3580dadcbda4e7495bd7639895b60bede06f99e9a6d7b43e03eb35bafcaba0e9",
+        "SimWorld.state": "c91ed2bd24fc9a2eea81928e872db987ef1817e92a6697337d181bce0d37028d",
+        "SimWorld.manifest.json": "0c8a48f458deddf7b0f47bbd50948767c21ac17adc0e44bd0819b53b8c844089",
+        "SimWorld.sram.wgsl": "10c27f125cba448cb1ffa307f7439df974b8bd6d2d07de7775d2b47596cf7b13"
+      },
+      "ticks": 4,
+      "vectorMutants": [
+        {
+          "start": 4306,
+          "stores": 6,
+          "operation": {
+            "offset": 8981,
+            "kind": 78,
+            "replacement": 80,
+            "step": 1,
+            "byte": 10176
+          },
+          "firstChangedStep": 1,
+          "byte": 9984
+        },
+        {
+          "start": 10248,
+          "stores": 1,
+          "operation": {
+            "offset": 10281,
+            "kind": 174,
+            "replacement": 177,
+            "step": 1,
+            "byte": 5405
+          },
+          "firstChangedStep": 1,
+          "byte": 5376
+        },
+        {
+          "start": 10344,
+          "stores": 1,
+          "operation": {
+            "offset": 10389,
+            "kind": 81,
+            "replacement": 78,
+            "step": 1,
+            "byte": 9757
+          },
+          "firstChangedStep": 1,
+          "byte": 9757
+        },
+        {
+          "start": 10441,
+          "stores": 1,
+          "operation": null,
+          "firstChangedStep": 1,
+          "byte": 3910336
+        }
+      ],
+      "liveVectorLoops": 3,
+      "regions": [
+        "cohort",
+        "cohort",
+        "physics.relay",
+        "physics",
+        "physics",
+        "physics.commit",
+        "observe_slow",
+        "dyn:observe_slow#2/s0/s0/rhs",
+        "law:colony_truth#1/l"
+      ],
+      "hardware_ms": [
+        2973.989,
+        2889.581,
+        2896.393
+      ],
+      "observations": {
+        "laws": {
+          "colony_truth": true,
+          "energy_closed": true
+        },
+        "lawMonitor": {
+          "colony_truth": {
+            "firstFailedStep": null,
+            "samples": 1
+          },
+          "energy_closed": {
+            "firstFailedStep": null,
+            "samples": 4
+          }
+        },
+        "probes": {
+          "total_pos": 9720
+        }
+      },
+      "adapter": {
+        "backend": "Metal",
+        "deviceType": "IntegratedGpu",
+        "name": "Apple M4"
+      },
+      "stateHash": 6982182793491638069,
+      "scheduledParSteps": 4,
+      "simdLoops": 4,
+      "independentPar": true,
+      "hardware_median_ms": 2896.393,
+      "paths": [
+        "TypedDecl",
+        "ParIR",
+        "AuditWasm",
+        "Wasmtime",
+        "Apple M4",
+        "WGSL SRAM pairs"
+      ],
+      "tiled_ms": [
+        3875.974,
+        3647.762,
+        3650.275
+      ],
+      "sram": {
+        "artifactHash": 9602696834810611701,
+        "boundariesCompared": 4,
+        "pairs": 2,
+        "sharedBytes": 5264,
+        "stepsPerDispatch": 2,
+        "workgroups": 1
+      },
+      "tiled_median_ms": 3650.275,
+      "raw_ms": 649.405,
+      "committedState": "1e829ecbf5b20bffd3a9f7ce80b76fd3b50c268d6caa39be7adda939cd5db6e5",
+      "rawSteps": 4
+    },
+    {
+      "name": "EmbodiedWorld",
+      "source": "9173cd0476faad512787f57c77082feeae9cce1cb88ef76c1e477546b2c134c0",
+      "direct": true,
+      "six": true,
+      "strictSix": true,
+      "stage": "complete",
+      "check_ms": 36.474,
+      "route": "wordRegions",
+      "referenceKernels": [],
+      "rawReferenceKernels": [
+        "transport",
+        "sense",
+        "sample_media",
+        "listen",
+        "optics",
+        "deliver",
+        "policy",
+        "settle",
+        "account",
+        "body_step"
+      ],
+      "wasmModelProof": false,
+      "blocked": null,
+      "build_ms": 365.356,
+      "artifacts": {
+        "EmbodiedWorld.wasm": "89082be615be0208d629b42083a1fc3cf87a182d05170d2a09f23f9c08f9b49e",
+        "EmbodiedWorld.wgsl": "1eb2aa35850bd83430187f43c477d86db5c15020147c847fed0ee0df85b3cb45",
+        "EmbodiedWorld.state": "c5dbedd16e6135b156004bbd02f64c265f05671376e9c9782e7ec2056b633962",
+        "EmbodiedWorld.manifest.json": "98b3d7b66e85687a4e70806c4cbf1c6e157ab6c3bc165ea4dfdff2d72691d6ed",
+        "EmbodiedWorld.sram.wgsl": "cae1c94148f58886ffe60804fed66560a7397eba0bacc79885809d821aedbf40"
+      },
+      "ticks": 4,
+      "vectorMutants": [
+        {
+          "start": 11364,
+          "stores": 4,
+          "operation": {
+            "offset": 11396,
+            "kind": 174,
+            "replacement": 177,
+            "step": 1,
+            "byte": 5341
+          },
+          "firstChangedStep": 1,
+          "byte": 256
+        },
+        {
+          "start": 52344,
+          "stores": 1,
+          "operation": {
+            "offset": 52387,
+            "kind": 81,
+            "replacement": 78,
+            "step": 1,
+            "byte": 1024
+          },
+          "firstChangedStep": 1,
+          "byte": 1024
+        }
+      ],
+      "liveVectorLoops": 2,
+      "regions": [
+        "transport",
+        "transport.commit",
+        "sense",
+        "sample_media",
+        "listen",
+        "optics",
+        "deliver",
+        "policy",
+        "settle",
+        "account",
+        "body_step"
+      ],
+      "hardware_ms": [
+        1289.663,
+        1182.466,
+        1177.353
+      ],
+      "observations": {
+        "laws": {
+          "body_energy_closed": true,
+          "heat_closed": true,
+          "light_closed": true,
+          "scent_closed": true,
+          "sound_closed": true
+        },
+        "lawMonitor": {
+          "body_energy_closed": {
+            "firstFailedStep": null,
+            "samples": 4
+          },
+          "heat_closed": {
+            "firstFailedStep": null,
+            "samples": 4
+          },
+          "light_closed": {
+            "firstFailedStep": null,
+            "samples": 4
+          },
+          "scent_closed": {
+            "firstFailedStep": null,
+            "samples": 4
+          },
+          "sound_closed": {
+            "firstFailedStep": null,
+            "samples": 4
+          }
+        },
+        "probes": {
+          "predicted_depth": 3594
+        }
+      },
+      "adapter": {
+        "backend": "Metal",
+        "deviceType": "IntegratedGpu",
+        "name": "Apple M4"
+      },
+      "stateHash": 17893173606019024469,
+      "scheduledParSteps": 4,
+      "simdLoops": 2,
+      "independentPar": true,
+      "hardware_median_ms": 1182.466,
+      "paths": [
+        "TypedDecl",
+        "ParIR",
+        "AuditWasm",
+        "Wasmtime",
+        "Apple M4",
+        "WGSL SRAM pairs"
+      ],
+      "tiled_ms": [
+        4558.683,
+        4299.849,
+        4316.629
+      ],
+      "sram": {
+        "artifactHash": 10467542443630156917,
+        "boundariesCompared": 4,
+        "pairs": 2,
+        "sharedBytes": 3568,
+        "stepsPerDispatch": 2,
+        "workgroups": 1
+      },
+      "tiled_median_ms": 4316.629,
+      "raw_ms": 213.137,
+      "committedState": "4ff092179791f585a8f207f7c61f5a91225008a5e9ff70cef9db9fcdabbbc319",
+      "rawSteps": 4
+    },
+    {
+      "name": "hv4k_bundle",
+      "source": "df42ae0ba815dd82f1fc11b0fdcf30f414fe1f624ad24ca5a4655b931b92478b",
+      "direct": true,
+      "six": true,
+      "strictSix": true,
+      "stage": "complete",
+      "check_ms": 23.458,
+      "route": "wordRegions",
+      "referenceKernels": [],
+      "rawReferenceKernels": [
+        "bind"
+      ],
+      "wasmModelProof": false,
+      "blocked": null,
+      "build_ms": 36.34,
+      "artifacts": {
+        "hv4k_bundle.wasm": "6173725879b4ebe1209e1c0b1387ae762c9c7c6a2554b2cab5f03f777f5d4764",
+        "hv4k_bundle.wgsl": "e6eab5504504315bbf7169c2d481f873d974379dd0b85173c0023c734baefb3f",
+        "hv4k_bundle.state": "1355883fb57e4f97fdd4dca1d01db3ce8129e5d4ea200754d417f671668d3041",
+        "hv4k_bundle.manifest.json": "c7aab4bbf8f27c426666bea7396382bcccc6a56175c0c37dc186dd1f4d01f604",
+        "hv4k_bundle.sram.wgsl": "2f19178df23f50f6c4e6a5a364ff0c0a44445e6d0ca71b2702809f3ed6cd8ce4"
+      },
+      "ticks": 4,
+      "vectorMutants": [
+        {
+          "start": 1345,
+          "stores": 1,
+          "operation": {
+            "offset": 1386,
+            "kind": 81,
+            "replacement": 78,
+            "step": 1,
+            "byte": 32832
+          },
+          "firstChangedStep": 1,
+          "byte": 32832
+        }
+      ],
+      "liveVectorLoops": 1,
+      "regions": [
+        "bind"
+      ],
+      "hardware_ms": [
+        372.294,
+        345.58,
+        345.169
+      ],
+      "observations": {
+        "laws": {},
+        "lawMonitor": {},
+        "probes": {
+          "first": 2115
+        }
+      },
+      "adapter": {
+        "backend": "Metal",
+        "deviceType": "IntegratedGpu",
+        "name": "Apple M4"
+      },
+      "stateHash": 10001611725031417617,
+      "scheduledParSteps": 4,
+      "simdLoops": 1,
+      "independentPar": true,
+      "hardware_median_ms": 345.58,
+      "paths": [
+        "TypedDecl",
+        "ParIR",
+        "AuditWasm",
+        "Wasmtime",
+        "Apple M4",
+        "WGSL SRAM pairs"
+      ],
+      "tiled_ms": [
+        441.026,
+        431.53,
+        414.297
+      ],
+      "sram": {
+        "artifactHash": 2655464100560141880,
+        "boundariesCompared": 4,
+        "pairs": 2,
+        "sharedBytes": 16384,
+        "stepsPerDispatch": 2,
+        "workgroups": 1
+      },
+      "tiled_median_ms": 431.53,
+      "raw_ms": 119.935,
+      "committedState": "2ac593576e66b4617e482e7479d4929bb8daf60fbb8d5a85e5f5cedee54fdd62",
+      "rawSteps": 4
+    },
+    {
+      "name": "particles_soa",
+      "source": "f0550e7742055ef4a3bffda16b88a4a61af3d9143d93bfc556bfd14b0e25f780",
+      "direct": true,
+      "six": true,
+      "strictSix": true,
+      "stage": "complete",
+      "check_ms": 23.355,
+      "route": "wordRegions",
+      "referenceKernels": [],
+      "rawReferenceKernels": [
+        "integrate",
+        "recycle"
+      ],
+      "wasmModelProof": false,
+      "blocked": null,
+      "build_ms": 37.726,
+      "artifacts": {
+        "particles_soa.wasm": "0ab58db3f4bb5125d67924d1892da36e225ec8c730da5d77a1edb7248615b74d",
+        "particles_soa.wgsl": "70ee96fc53231657ab382c1865583d5ff56e09c3bc44f8b64896e1e57d000edb",
+        "particles_soa.state": "a3b86f1b5d5208f0873b002ea08f52035a4aafcaa767a85e516be45293fb9b4a",
+        "particles_soa.manifest.json": "b99bf221c1c7401994aec18e401740d5c12e2ec51db35e94fc166d0ffabacf05",
+        "particles_soa.sram.wgsl": "805727dadbd62c9f6f9b1ee788b916f43716d63bb02e5d1a58d7fbf639dc5b2e"
+      },
+      "ticks": 4,
+      "vectorMutants": [
+        {
+          "start": 808,
+          "stores": 6,
+          "operation": {
+            "offset": 2102,
+            "kind": 78,
+            "replacement": 80,
+            "step": 1,
+            "byte": 3840
+          },
+          "firstChangedStep": 1,
+          "byte": 2304
+        }
+      ],
+      "liveVectorLoops": 1,
+      "regions": [
+        "integrate",
+        "integrate",
+        "recycle"
+      ],
+      "hardware_ms": [
+        287.853,
+        250.104,
+        253.162
+      ],
+      "observations": {
+        "laws": {},
+        "lawMonitor": {},
+        "probes": {
+          "altitude": -14
+        }
+      },
+      "adapter": {
+        "backend": "Metal",
+        "deviceType": "IntegratedGpu",
+        "name": "Apple M4"
+      },
+      "stateHash": 14922339070265681249,
+      "scheduledParSteps": 4,
+      "simdLoops": 1,
+      "independentPar": true,
+      "hardware_median_ms": 253.162,
+      "paths": [
+        "TypedDecl",
+        "ParIR",
+        "AuditWasm",
+        "Wasmtime",
+        "Apple M4",
+        "WGSL SRAM pairs"
+      ],
+      "tiled_ms": [
+        409.444,
+        356.098,
+        356.533
+      ],
+      "sram": {
+        "artifactHash": 17448898256572900063,
+        "boundariesCompared": 4,
+        "pairs": 2,
+        "sharedBytes": 5160,
+        "stepsPerDispatch": 2,
+        "workgroups": 1
+      },
+      "tiled_median_ms": 356.533,
+      "raw_ms": 48.545,
+      "committedState": "7f0f16d23910d326609c5019e65779602ba8c4bb132af05d212f2e024ec0530a",
+      "rawSteps": 4
+    },
+    {
+      "name": "sdf_raymarch3d",
+      "source": "90e0b9441a3807092c520ca84cb02bf705051ccfe5c4373f6052e2f1d385e0fb",
+      "direct": true,
+      "six": true,
+      "strictSix": true,
+      "stage": "complete",
+      "check_ms": 23.377,
+      "route": "wordRegions",
+      "referenceKernels": [],
+      "rawReferenceKernels": [
+        "trace"
+      ],
+      "wasmModelProof": false,
+      "blocked": null,
+      "build_ms": 52.452,
+      "artifacts": {
+        "sdf_raymarch3d.wasm": "3728bcde1b0f3ce695b53ad16336464413c2e7598e970fe1ef5ec424bb712a2b",
+        "sdf_raymarch3d.wgsl": "9257c3f04793b34954c99460d2e302b14a4c981b47a194f084a80408b53f82f6",
+        "sdf_raymarch3d.state": "de2f256064a0af797747c2b97505dc0b9f3df0de4f489eac731c23ae9ca9cc31",
+        "sdf_raymarch3d.manifest.json": "efe83fe5399784724b396327322aea70614229748850b1a3a6b5b91cb2f0b8af",
+        "sdf_raymarch3d.sram.wgsl": "0f28f5af264a8e034119059812012c253d4ae980caac1607aa34b3bcab056859"
+      },
+      "ticks": 4,
+      "vectorMutants": [
+        {
+          "start": 2006,
+          "stores": 4,
+          "operation": {
+            "offset": 6827,
+            "kind": 78,
+            "replacement": 80,
+            "step": 1,
+            "byte": 192
+          },
+          "firstChangedStep": 1,
+          "byte": 64
+        }
+      ],
+      "liveVectorLoops": 1,
+      "regions": [
+        "trace"
+      ],
+      "hardware_ms": [
+        486.976,
+        451.349,
+        440.951
+      ],
+      "observations": {
+        "laws": {},
+        "lawMonitor": {},
+        "probes": {
+          "depth": 32767
+        }
+      },
+      "adapter": {
+        "backend": "Metal",
+        "deviceType": "IntegratedGpu",
+        "name": "Apple M4"
+      },
+      "stateHash": 1541673738858614999,
+      "scheduledParSteps": 4,
+      "simdLoops": 1,
+      "independentPar": true,
+      "hardware_median_ms": 451.349,
+      "paths": [
+        "TypedDecl",
+        "ParIR",
+        "AuditWasm",
+        "Wasmtime",
+        "Apple M4",
+        "WGSL SRAM pairs"
+      ],
+      "tiled_ms": [
+        582.415,
+        536.226,
+        530.909
+      ],
+      "sram": {
+        "artifactHash": 14784549564194359002,
+        "boundariesCompared": 4,
+        "pairs": 2,
+        "sharedBytes": 512,
+        "stepsPerDispatch": 2,
+        "workgroups": 1
+      },
+      "tiled_median_ms": 536.226,
+      "raw_ms": 53.034,
+      "committedState": "a6a3cbe1cdde0f8e202ad542b970dfd03f25374d1bd15796dab900de08cbbd57",
+      "rawSteps": 4
+    },
+    {
+      "name": "rev_ad_fit",
+      "source": "c2d327269796237e1bb52a657302bffe634bb23100c27cac845318d5228e9197",
+      "direct": true,
+      "six": true,
+      "strictSix": true,
+      "stage": "complete",
+      "check_ms": 23.529,
+      "route": "wordRegions",
+      "referenceKernels": [],
+      "rawReferenceKernels": [
+        "integrate"
+      ],
+      "wasmModelProof": false,
+      "blocked": null,
+      "build_ms": 30.086,
+      "artifacts": {
+        "rev_ad_fit.wasm": "d9ede6e2284469c2f1716a34fd937702cd866a08dfda34c5ebbfbb564ba3e6de",
+        "rev_ad_fit.wgsl": "9c3f67ef5a32ce168f68dfab416ff2ed4d36cc3298b29e8a7259d18b27763d76",
+        "rev_ad_fit.state": "44f655a6ff3e35a2e4e15063c3d09e3fb598f0d4561912aebd880e7759530c9f",
+        "rev_ad_fit.manifest.json": "f1b3227284a074cca5f6c4e78a20c324e5cdf0a7d70d0fd0ec0c1c8d40e11bc8",
+        "rev_ad_fit.sram.wgsl": "9d5d6366fc79533f61fd69ce54c0ce6bcc3b5d61de3e49040d5d26c4cf977186"
+      },
+      "ticks": 4,
+      "vectorMutants": [
+        {
+          "start": 141,
+          "stores": 2,
+          "operation": {
+            "offset": 393,
+            "kind": 177,
+            "replacement": 174,
+            "step": 1,
+            "byte": 64
+          },
+          "firstChangedStep": 1,
+          "byte": 64
+        }
+      ],
+      "liveVectorLoops": 1,
+      "regions": [
+        "integrate"
+      ],
+      "hardware_ms": [
+        220.299,
+        196.024,
+        198.559
+      ],
+      "observations": {
+        "laws": {},
+        "lawMonitor": {},
+        "probes": {
+          "loss": 256
+        }
+      },
+      "adapter": {
+        "backend": "Metal",
+        "deviceType": "IntegratedGpu",
+        "name": "Apple M4"
+      },
+      "stateHash": 1428206398366519713,
+      "scheduledParSteps": 4,
+      "simdLoops": 1,
+      "independentPar": true,
+      "hardware_median_ms": 198.559,
+      "paths": [
+        "TypedDecl",
+        "ParIR",
+        "AuditWasm",
+        "Wasmtime",
+        "Apple M4",
+        "WGSL SRAM pairs"
+      ],
+      "tiled_ms": [
+        260.832,
+        228.622,
+        227.305
+      ],
+      "sram": {
+        "artifactHash": 18028344863803004169,
+        "boundariesCompared": 4,
+        "pairs": 2,
+        "sharedBytes": 3072,
+        "stepsPerDispatch": 2,
+        "workgroups": 1
+      },
+      "tiled_median_ms": 228.622,
+      "raw_ms": 47.449,
+      "committedState": "9dd31f30384419fdfafd6957be86a06ddb308f566495f76800a1031939488124",
+      "rawSteps": 4
+    },
+    {
+      "name": "stencil3d_64",
+      "source": "0ad783b74453015860597ed0fb4aa4f486077c1f36f6762f511e8eb22f830d66",
+      "direct": true,
+      "six": true,
+      "strictSix": true,
+      "stage": "complete",
+      "check_ms": 23.16,
+      "route": "wordRegions",
+      "referenceKernels": [],
+      "rawReferenceKernels": [
+        "drive",
+        "diffuse"
+      ],
+      "wasmModelProof": false,
+      "blocked": null,
+      "build_ms": 1290.648,
+      "artifacts": {
+        "stencil3d_64.wasm": "351cd87ebc3967259c7a59520cf834ff717d48e50c3167191c61189068f244cd",
+        "stencil3d_64.wgsl": "2fb45f44cfbac4dcfde8e32717b2f628f308c78f0984ccde8b4e4b5980fd1462",
+        "stencil3d_64.state": "f1295e11a9e904f62008f50df5da2a0c3a89d90ffb9c445ae11789704413d396",
+        "stencil3d_64.manifest.json": "172b4d958a60b0317f40fd8f2a3b18579bee15776c2a894fee893c19854734af",
+        "stencil3d_64.sram.wgsl": "d18b1efd620620822a8da94edc49003c8379f7f4058d6600fa30dfd255bfb33b"
+      },
+      "ticks": 4,
+      "vectorMutants": [
+        {
+          "start": 1415,
+          "stores": 1,
+          "operation": {
+            "offset": 1446,
+            "kind": 174,
+            "replacement": 177,
+            "step": 1,
+            "byte": 64
+          },
+          "firstChangedStep": 1,
+          "byte": 64
+        }
+      ],
+      "liveVectorLoops": 1,
+      "regions": [
+        "drive",
+        "diffuse",
+        "diffuse.commit"
+      ],
+      "hardware_ms": [
+        101945.221,
+        102745.189,
+        102481.044
+      ],
+      "observations": {
+        "laws": {
+          "energy_closed": true
+        },
+        "lawMonitor": {
+          "energy_closed": {
+            "firstFailedStep": null,
+            "samples": 4
+          }
+        },
+        "probes": {
+          "total": 0,
+          "variation": -651215704
+        }
+      },
+      "adapter": {
+        "backend": "Metal",
+        "deviceType": "IntegratedGpu",
+        "name": "Apple M4"
+      },
+      "stateHash": 4130690965956637473,
+      "scheduledParSteps": 4,
+      "simdLoops": 1,
+      "independentPar": true,
+      "hardware_median_ms": 102481.044,
+      "paths": [
+        "TypedDecl",
+        "ParIR",
+        "AuditWasm",
+        "Wasmtime",
+        "Apple M4",
+        "WGSL SRAM pairs"
+      ],
+      "tiled_ms": [
+        106119.658,
+        103763.825,
+        104702.851
+      ],
+      "sram": {
+        "artifactHash": 17092678261197695522,
+        "boundariesCompared": 4,
+        "pairs": 2,
+        "sharedBytes": 4096,
+        "stepsPerDispatch": 2,
+        "workgroups": 4096
+      },
+      "tiled_median_ms": 104702.851,
+      "raw_ms": 89334.232,
+      "committedState": "ca39129f7c4513d413e1f1e1500597bd8c1fc4d4931cbb74674e71e809358af7",
+      "rawSteps": 4
+    }
+  ],
+  "sixWay": 12,
+  "required": 12
+}

@@ -49,7 +49,6 @@ import WrelaSpec.DeclAD
 import WrelaLang
 import WrelaIR
 import WrelaBackends
-import WrelaVerify
 
 namespace WrelaSpec
 

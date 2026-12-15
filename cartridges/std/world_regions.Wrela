@@ -1,0 +1,145 @@
+// W1 / S3. Arguments to these functions are sampled before any
+// acceptance. Direction codes are north, east, south, west = 0..3.
+module WorldRegions {
+  // W4, one directed face through a carrier with a fixed Courant
+  // denominator d. For 0 <= n <= d and 0 <= credit < d the quotient
+  // never exceeds the available amount. Credit is fractional entitlement,
+  // never a second mass inventory. Rejected whole units stay upstream.
+  // Caller bounds are 0..1310720 units and 1..1024 denominator.
+  step advect_due(mass: i32, credit: i32, n: i32, d: i32) -> i32 {
+    if mass > 0 { (mass * n + credit) / d } else { 0 }
+  }
+
+  step advect_credit(mass: i32, credit: i32, n: i32, d: i32) -> i32 {
+    if mass > 0 { (mass * n + credit) % d } else { 0 }
+  }
+
+  step admit(arrival: i32, occupied: i32, capacity: i32) -> i32 {
+    clamp(arrival, 0, capacity - occupied)
+  }
+
+  // Divergence-free carrier on an even square chart. Each concentric
+  // perimeter has one incoming and one outgoing face, including corners.
+  // This is prescribed wind, with no exchange through the outer wall.
+  step upwind(i: i32, side: i32) -> i32 {
+    let x = i % side;
+    let z = i / side;
+    let low = if x < z { x } else { z };
+    let high = if x > z { x } else { z };
+    let edge = if low + high < side { low } else { side - 1 - high };
+    let last = side - 1 - edge;
+    if z == edge && x > edge { i - 1 } else {
+      if x == last && z > edge { i - side } else {
+        if z == last && x < last { i + 1 } else { i + side }
+      }
+    }
+  }
+
+  // dt = 3.2 s, pipe section 0.04 m^2, length 4 m, cell area 16 m^2.
+  // round(256 * 9.81 * 3.2^2 * 0.04 / (4 * 16)) = 16.
+  step acceleration(head: i32) -> i32 {
+    let magnitude = (abs(head) * 16) >> 8;
+    if head < 0 { 0 - magnitude } else { magnitude }
+  }
+
+  step pipe(last: i32, head: i32, open_edge: bool) -> i32 {
+    if open_edge { clamp(((3 * last) >> 2) + acceleration(head), 0, 192) } else { 0 }
+  }
+
+  // A 1/16-volume pressure impulse cannot change a pipe in isolation.
+  // Carry the signed fraction across activations of the same wet,
+  // unblocked slope. The opposite face observes the exact negation.
+  // One quantum of height difference has no lower-energy integer
+  // redistribution, so it cannot build new fractional momentum.
+  // A signed lane is five bits and represents -15..15 in sixteenths.
+  step drive(head:i32, up:i32, down:i32, packed:i32, shift:i32, edge:bool)->i32 {
+    let wet=if head>0 { up>0 && down<4096 } else { down>0 && up<4096 };
+    let old=(packed<<(27-shift))>>27;
+    let aligned=if head>0 { max(0,old) } else { min(0,old) };
+    if edge && wet && abs(head)>1 { head+aligned } else { acceleration(head)*16 }
+  }
+
+  step impulse_lane(value:i32)->i32 {
+    (value-acceleration(value)*16)&31
+  }
+
+  // Estimate the transported layer's signed displacement in one
+  // 3.2 s interval. Sum the two oriented faces in each dimension
+  // and divide by twice the mean wet depth. One cell spans 1024
+  // position units. These are accepted quanta, including arrivals
+  // at a dry cell. Neither the offer nor scalar throughput suffices.
+  step displacement(positive:i32,negative:i32,from_neg:i32,from_pos:i32,
+                    before:i32,after:i32)->i32 {
+    let volume=before+after;
+    let transported=positive-negative+from_neg-from_pos;
+    let magnitude=(abs(transported)*1024)/max(1,volume);
+    if volume>0 { if transported<0 { 0-magnitude } else { magnitude } } else { 0 }
+  }
+  step velocity_word(east:i32,north:i32)->i32 {
+    (east+1024)|((north+1024)<<12)
+  }
+  step x_motion(word:i32)->i32 { (word&4095)-1024 }
+  step z_motion(word:i32)->i32 { ((word>>12)&4095)-1024 }
+
+  step ahead(mine: i32, theirs: i32, rank: i32, step_no: i32) -> i32 {
+    if theirs > mine || (theirs == mine && ((rank + step_no) & 3) < rank) { 1 } else { 0 }
+  }
+
+  // Rotate the remaining three fractions into the cyclic order relative
+  // to this lane. The residual grant is at most one and requires a claim.
+  step grant(a: i32, b: i32, c: i32, d: i32, left: i32, priority: i32) -> i32 {
+    let r = priority & 3;
+    let before = ahead(a,b,r,1) + ahead(a,c,r,2) + ahead(a,d,r,3);
+    if a > 0 && before < left { 1 } else { 0 }
+  }
+
+  // Development retention curve. Head is in quarter-metres. The
+  // saturated capacity is 80 quanta and suction increases as the soil
+  // dries. The approximation and its conductance still need calibration.
+  step matric(stored: i32, height: i32) -> i32 {
+    (height >> 6) + stored - 80 - clamp(16 - stored,0,16)*3
+  }
+
+  // Signed incoming subsurface flux. Each face can reserve at most
+  // one quarter of its donor stock and of the recipient's free volume.
+  step seep(a: i32, b: i32, head_a: i32, head_b: i32) -> i32 {
+    // Divide magnitude first. Wrela signed division rounds toward
+    // negative infinity, which would break paired-face antisymmetry.
+    let magnitude = abs(head_b - head_a) / 20;
+    let diff = if head_b < head_a { 0 - magnitude } else { magnitude };
+    let to_a = clamp(b >> 2,0,clamp((80 - a) >> 2,0,3));
+    let to_b = clamp(a >> 2,0,clamp((80 - b) >> 2,0,3));
+    clamp(diff,0-to_b,to_a)
+  }
+
+  // Demand may be asymmetric across four subfaces. Pay exactly the
+  // smaller of the supply and total demand. Each request is 0..192.
+  // Arguments are rotated so that a is the local subface.
+  step share(a: i32, b: i32, c: i32, d: i32, supply: i32, priority: i32) -> i32 {
+    let total = a+b+c+d;
+    let p = if total > 0 { total } else { 1 };
+    let allotment = clamp(supply, 0, total);
+    let qa = a*allotment / p;
+    let qb = b*allotment / p;
+    let qc = c*allotment / p;
+    let qd = d*allotment / p;
+    let spare = allotment - qa - qb - qc - qd;
+    qa + grant(a*allotment - qa*total, b*allotment - qb*total,
+               c*allotment - qc*total, d*allotment - qd*total, spare, priority)
+  }
+
+  // In restricted form slot 1 owns the total. Slots 2..4 retain
+  // residuals. Only decoded amounts may reserve, move or be counted.
+  step decode_first(restricted: bool, a: i32, b: i32, c: i32, d: i32) -> i32 {
+    if restricted { a-b-c-d } else { a }
+  }
+  step encode_first(restricted: bool, a: i32, b: i32, c: i32, d: i32) -> i32 {
+    if restricted { a+b+c+d } else { a }
+  }
+
+  // One ordered flight slot per canonical subface, one payload kind.
+  // A released ticket remains consumed across a change of representation.
+  step receipt(units: i32, sequence: i32, consumed: i32, due: i32, now: i32) -> i32 {
+    if sequence == consumed+1 && due == now { units } else { 0 }
+  }
+}

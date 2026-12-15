@@ -1,0 +1,191 @@
+import "std/matter.Wrela" as Matter;
+
+// A closed experimental array. Positions specify only initial charges,
+// wall heat capacities and thermal contact geometry. Reaction choices
+// depend only on the live material, temperature and available inventories.
+world Calorimeter {
+  index Cell = fin(24);
+  clock fast = @1x;
+  clock med = @4x;
+  field wood[Cell] : i32 = 0 @world;
+  field coke[Cell] : i32 = 0 @world;
+  field air[Cell] : i32 = 0 @world;
+  field gas[Cell] : i32 = 0 @world;
+  field water[Cell] : i32 = 0 @world;
+  field oxide[Cell] : i32 = 0 @world;
+  field iron[Cell] : i32 = 0 @world;
+  field alloy[Cell] : i32 = 0 @world;
+  field wall[Cell] : i32 = 0 @world;
+  field H_mJ[Cell] : i32 = 0 @world;
+  field capacity[Cell] : i32 = 0 @world;
+  field temperature[Cell] : i32 = 0 @world;
+  field fraction[Cell] : i32 = 0 @world;
+  field spare[Cell] : i32 = 0 @world;
+  field net[Cell] : i32 = 0 @world;
+  field ignited[Cell] : i32 = 0 @world;
+  field charred[Cell] : i32 = 0 @world;
+  field reduced[Cell] : i32 = 0 @world;
+  field oxidized[Cell] : i32 = 0 @world;
+  field carburized[Cell] : i32 = 0 @world;
+  field wet[Cell] : i32 = 0 @world;
+  field molten[Cell] : i32 = 0 @world;
+  field elapsed[Cell] : i32 = 0 @world;
+  field initial_H[Cell] : i32 = 0 @world;
+  field initial_C[Cell] : i32 = 0 @world;
+  field initial_O[Cell] : i32 = 0 @world;
+  field initial_Fe[Cell] : i32 = 0 @world;
+  field initial_energy[Cell] : i32 = 0 @world;
+
+  step initial_temp(i: i32) -> i32 {
+    if i < 2 { 572+i } else {
+      if i < 4 { 620+i } else {
+        if i < 9 { if i == 6 { 1449 } else { 1450 } } else {
+          if i == 9 { 800 } else {
+            if i == 10 { 273 } else {
+              if i == 11 { 1811 } else {
+                if i == 13 { 1700 } else {
+                  if i == 14 { 274 } else {
+                    if i == 15 { 270 } else {
+                      if i >= 17 && i <= 20 { 200 + 20*(i-17) } else {
+                        if i == 23 { 1600 } else { if i == 22 { 301 } else { 300 } }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  dynamics prepare @med (locality: 0, rewind: none) {
+    for c: Cell {
+      let i = to_i32(c);
+      let start = elapsed[c] == 0;
+      let ore = i >= 4 && i <= 8;
+      let insulator = if i == 12 { 0 } else { if ore && i > 4 { 64 } else { 8 } };
+      let wall_mass = if start { insulator } else { wall[c] };
+      let b = if start { if i < 4 || i == 9 || i == 23 { 2 } else { 0 } } else { wood[c] };
+      let k = if start {
+        if ore { if i == 7 { 2 } else { 3 } } else { if i == 13 || i == 23 { 1 } else { 0 } }
+      } else { coke[c] };
+      let a = if start { if i < 2 || i == 9 || i == 23 { 3 } else { 0 } } else { air[c] };
+      let g = if start { if i == 8 { 30 } else { if i == 9 { 32 } else { 0 } } } else { gas[c] };
+      let w = if start { if i == 10 || i == 14 || i == 15 { 4 } else { 0 } } else { water[c] };
+      let o = if start { if ore { 2 } else { 0 } } else { oxide[c] };
+      let f = if start { if i == 13 { 8 } else { if i == 11 { 4 } else { 0 } } } else { iron[c] };
+      let l = alloy[c];
+      let v = Matter__heat_capacity(wall_mass,b,k,a,g,w,o,f,l);
+      let t = initial_temp(i);
+      let latent = if t > 273 { 60*w } else { if t == 273 { 30*w } else { 0 } };
+      let initial = t*v + latent + (if t == 1811 { 65*f } else { 0 }) + (if i == 21 { 7 } else { 0 });
+      let h = if start { initial } else { H_mJ[c] };
+      let ns = Matter__sensible(h,v,w,f);
+      let temp = if v > 0 { ns / v } else { 0 };
+      store wall[c] = wall_mass;
+      store wood[c] = b;
+      store coke[c] = k;
+      store air[c] = a;
+      store gas[c] = g;
+      store water[c] = w;
+      store oxide[c] = o;
+      store iron[c] = f;
+      store H_mJ[c] = h;
+      store capacity[c] = v;
+      store temperature[c] = temp;
+      store fraction[c] = ns - temp*v;
+      store spare[c] = h >> 2;
+      store initial_H[c] = if start { 2*(b+w) } else { initial_H[c] };
+      store initial_C[c] = if start { b+k+g+l } else { initial_C[c] };
+      store initial_O[c] = if start { b+2*a+2*g+w+3*o } else { initial_O[c] };
+      store initial_Fe[c] = if start { 2*o+f } else { initial_Fe[c] };
+      store initial_energy[c] = if start { h + Matter__formation(b,k,f,l) } else { initial_energy[c] };
+    }
+  }
+
+  // Two isolated contacts and a four-arm junction. Conductances include
+  // the substep duration. Use both directed evaluations as a check.
+  dynamics contact @med (locality: 1, rewind: none) {
+    for c: Cell {
+      let i = to_i32(c);
+      let star = i == 16;
+      let pair = if i == 14 { 15 } else { if i == 15 { 14 } else {
+        if i == 21 { 22 } else { if i == 22 { 21 } else {
+          if star { 17 } else { if i > 16 && i <= 20 { 16 } else { i } }
+        } }
+      } };
+      let n = index_at(c,pair);
+      let e = index_at(c,18);
+      let south_i = index_at(c,19);
+      let w = index_at(c,20);
+      let q0 = Matter__incoming(temperature[c],fraction[c],capacity[c],spare[c],
+          temperature[n],fraction[n],capacity[n],spare[n]);
+      let q1 = if star { Matter__incoming(temperature[c],fraction[c],capacity[c],spare[c],
+          temperature[e],fraction[e],capacity[e],spare[e]) } else { 0 };
+      let q2 = if star { Matter__incoming(temperature[c],fraction[c],capacity[c],spare[c],
+          temperature[south_i],fraction[south_i],capacity[south_i],spare[south_i]) } else { 0 };
+      let q3 = if star { Matter__incoming(temperature[c],fraction[c],capacity[c],spare[c],
+          temperature[w],fraction[w],capacity[w],spare[w]) } else { 0 };
+      store net[c] = q0 + q1 + q2 + q3;
+    }
+  }
+
+  dynamics react @med (locality: 0, rewind: none) {
+    for c: Cell {
+      let h = H_mJ[c] + net[c];
+      let t = Matter__kelvin(h,capacity[c],water[c],iron[c]);
+      // Reserve against the same entering inventory. Burn gets first
+      // claim on oxygen and gas room. Newly formed coke and iron cannot
+      // be used for another operation until the next activation.
+      let burn = Matter__oxidize(t,wood[c],air[c],gas[c],water[c]);
+      let charred_n = Matter__pyrolyze(t,wood[c],air[c],coke[c],water[c]);
+      let carbon = Matter__oxidize_carbon(t,coke[c],air[c]-burn,gas[c]+burn);
+      let smelt = Matter__reduce_oxide(t,h,oxide[c],coke[c]-carbon,air[c],gas[c]+burn+carbon,iron[c]);
+      let combine = Matter__bind_carbon(t,coke[c]-carbon-3*smelt,iron[c],alloy[c]);
+      let new_heat = h + 80*burn + 20*charred_n + 60*carbon - 47820*smelt;
+      let new_water = water[c] + burn + charred_n;
+      let new_iron = iron[c] + 4*smelt;
+      store wood[c] = wood[c] - burn - charred_n;
+      store air[c] = air[c] - burn - carbon;
+      store coke[c] = coke[c] + charred_n - carbon - 3*smelt - combine;
+      store gas[c] = gas[c] + burn + carbon + 3*smelt;
+      store water[c] = new_water;
+      store oxide[c] = oxide[c] - 2*smelt;
+      store iron[c] = new_iron;
+      store alloy[c] = alloy[c] + combine;
+      store H_mJ[c] = new_heat;
+      store wet[c] = Matter__wet_heat(new_heat,capacity[c],new_water);
+      store molten[c] = Matter__molten_heat(new_heat,capacity[c],new_water,new_iron);
+      store ignited[c] = burn;
+      store charred[c] = charred_n;
+      store reduced[c] = smelt;
+      store oxidized[c] = carbon;
+      store carburized[c] = combine;
+      store elapsed[c] = elapsed[c] + 1;
+    }
+  }
+
+  law hydrogen @med {
+    reduce(+, 0, for c: Cell => 2*wood[c] + 2*water[c] - initial_H[c]) == 0;
+  }
+  law carbon_closed @med {
+    reduce(+, 0, for c: Cell => wood[c]+coke[c]+gas[c]+alloy[c]-initial_C[c]) == 0;
+  }
+  law oxygen @med {
+    reduce(+, 0, for c: Cell => wood[c]+2*air[c]+2*gas[c]+water[c]+3*oxide[c]-initial_O[c]) == 0;
+  }
+  law iron_closed @med {
+    reduce(+, 0, for c: Cell => 2*oxide[c]+iron[c]-initial_Fe[c]) == 0;
+  }
+  law energy @med {
+    reduce(+, 0, for c: Cell => H_mJ[c]+80*wood[c]+60*coke[c]+60*alloy[c]+12000*iron[c]-initial_energy[c]) == 0;
+  }
+  law bounds @med {
+    reduce(+, 0, for c: Cell =>
+      if wood[c]<0 || coke[c]<0 || air[c]<0 || gas[c]<0 || water[c]<0 ||
+         oxide[c]<0 || iron[c]<0 || alloy[c]<0 || H_mJ[c]<0 || gas[c]>32 ||
+         coke[c]>32 || water[c]>32 || iron[c]>32 { 1 } else { 0 }) == 0;
+  }
+}

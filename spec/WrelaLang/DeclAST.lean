@@ -50,6 +50,7 @@ inductive DeclTy where
   | vec3 (elem : DeclTy)
   | fiber8 (elem : DeclTy)
   | leech24
+  | htable8
   | idx (dom : String)
   | named (name : String)
   deriving Repr, DecidableEq, BEq, Inhabited
@@ -297,6 +298,10 @@ structure FieldDecl where
   indexSet : String
   ty : DeclTy
   initVal : Nat
+  /-- `at(i, value)` writes just lane i in the zero-initialized column. -/
+  initAt : Option Nat := none
+  /-- Dense word initializer as an exact sequence of hexadecimal bytes in ABI order. -/
+  initHex : Option String := none
   clk : Option String := none
   blanket : BlanketKind := .implicit
   span : Span := Span.empty
@@ -378,6 +383,7 @@ structure CortexDecl where
 
 structure StepDecl where
   name : String
+  snapshot : Bool := false
   params : List (String × DeclTy)
   retTy : DeclTy
   body : DeclExpr
@@ -405,6 +411,7 @@ inductive ShearOp where
 /-- Spanned dynamics statement. -/
 inductive DynStmt where
   | letS (span : Span) (name : String) (val : DeclExpr)
+  | store (span : Span) (fieldName idxVar : String) (rhs : DeclExpr)
   | shear (span : Span) (target : ShearTarget) (op : ShearOp) (rhs : DeclExpr)
   | flux (span : Span) (fieldName : String) (uVar vVar : String) (amount : DeclExpr)
   | forEach (span : Span) (idxVar domain : String) (body : List DynStmt)
@@ -416,7 +423,7 @@ inductive DynStmt where
   deriving Repr, BEq
 
 def DynStmt.span : DynStmt → Span
-  | .letS s _ _ | .shear s _ _ _ | .flux s _ _ _ _
+  | .letS s _ _ | .store s _ _ _ | .shear s _ _ _ | .flux s _ _ _ _
   | .forEach s _ _ _ | .forEdge s _ _ _ _
   | .spawn s _ _ | .retire s _ _ | .pushChan s _ _ | .popChan s _ _ => s
 
@@ -624,6 +631,7 @@ end
 mutual
 def DynStmt.eraseSpans : DynStmt → DynStmt
   | .letS _ x v => .letS Span.empty x v.eraseSpans
+  | .store _ f i r => .store Span.empty f i r.eraseSpans
   | .shear _ t op r => .shear Span.empty t op r.eraseSpans
   | .flux _ f u v q => .flux Span.empty f u v q.eraseSpans
   | .forEach _ v d b => .forEach Span.empty v d (eraseStmtList b)

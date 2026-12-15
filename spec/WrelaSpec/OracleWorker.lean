@@ -1,9 +1,24 @@
+import WrelaIR.ObserveRows
+import WrelaIR.PacketLens
 import WrelaIR.WordAD
 import WrelaIR.WordEval
-import WrelaBackends.Scanout
+import WrelaBackends.ObserveWasm
+import WrelaBackends.Readout
+import WrelaBackends.LineTile
 import WrelaVerify.ExecutionPlan
+import WrelaVerify.HistoryLaw
+import WrelaVerify.RankArtifact
+import WrelaVerify.TileOperands
+import WrelaVerify.AdjointPlan
+import WrelaVerify.ColumnWasm
+import WrelaVerify.SourceLaws
+import WrelaVerify.FloorPayment
+import WrelaVerify.PrivateHistory
+import WrelaVerify.OnlineGain
 import WrelaSpec.OracleOps
-import WrelaCore.OracleFrame
+import WrelaSpec.SightReport
+import WrelaCore.OracleOp
+import WrelaCore.IndexedFrame
 import Lean.Data.Json
 
 namespace WrelaSpec
@@ -16,10 +31,12 @@ private def reply (j : Json) (data : ByteArray := {}) : OracleFrame :=
 private def failure (stage : String) : OracleFrame :=
   (1, (Json.mkObj [("ok", toJson false), ("stage", toJson stage)]).compress.toUTF8, {})
 
-private def diagnostic (d : WrelaCore.Diag) : OracleFrame :=
-  (1, (Json.mkObj [("ok", toJson false), ("code", toJson d.code), ("message", toJson d.message),
-    ("byteStart", toJson d.span.byteStart), ("byteEnd", toJson d.span.byteEnd),
-    ("hint", toJson d.hint)]).compress.toUTF8, {})
+private def diagnostic (d : WrelaCore.Diag) (unit : Option (String × Nat) := none) : OracleFrame :=
+  let base := (unit.map Prod.snd).getD 0
+  let origin := unit.toList.map fun (name,_) => ("source", toJson name)
+  (1, (Json.mkObj (origin ++ siteFieldsCli d ++ [("ok", toJson false), ("code", toJson d.code), ("message", toJson d.message),
+    ("byteStart", toJson (d.span.byteStart - base)), ("byteEnd", toJson (d.span.byteEnd - base)),
+    ("hint", toJson d.hint)])).compress.toUTF8, {})
 
 private def jsonOf (s : String) : Json := (Json.parse s).toOption.getD .null
 
@@ -30,11 +47,14 @@ private structure CheckedV2 where
   source : ByteArray
   tp : WrelaLang.TypedDeclProg
   layout : Thunk (Option WrelaLang.SoaLayout)
+  raw : Thunk (Option (WrelaLang.TypedDeclProg × WrelaLang.SoaLayout))
+  zero : Thunk (Option WrelaCore.Mem)
   plan : Thunk (WrelaCore.CheckM WrelaVerify.ExecutionPlan)
   decoded : Thunk (Option WrelaBackends.WasmModV2)
+  adjoint : Thunk (WrelaCore.CheckM WrelaVerify.AdjointPlan.Bundle)
+  endpoint : Option (WrelaVerify.ReductionRows.Memo tp layout.get)
 
-private def prepareV2 (src : ByteArray) : WrelaCore.CheckM CheckedV2 := do
-  let tp ← WrelaVerify.ExecutionPlan.checkSource src
+private def CheckedV2.ofTyped (src : ByteArray) (tp : WrelaLang.TypedDeclProg) : CheckedV2 :=
   let layout := Thunk.mk fun _ => WrelaLang.buildSoaLayout tp
   let plan := Thunk.mk fun _ => do
     let some lay := layout.get | WrelaCore.CheckM.fail "layout" tp.span "Cannot allocate world layout"
@@ -42,54 +62,159 @@ private def prepareV2 (src : ByteArray) : WrelaCore.CheckM CheckedV2 := do
   let decoded := Thunk.mk fun _ => do
     let c ← plan.get.toOption
     WrelaBackends.decodeAuditWasmV2 (WrelaBackends.encodeWasmV2 c.wasm)
-  return ⟨src, tp, layout, plan, decoded⟩
+  -- The three transient segments resume as all zeros on every request.
+  -- Share the immutable initial buffers across prefixes. Updating any
+  -- segment produces a fresh memory, never a change to the template.
+  let zero := Thunk.mk fun _ => layout.get.map (fun lay =>
+    WrelaLang.zeroMemForLayout lay.memLayout)
+  ⟨src, tp, layout, Thunk.mk (fun _ => WrelaVerify.ExecutionPlan.rawProgram src), zero, plan, decoded,
+    (Thunk.mk fun _ => plan.get.bind WrelaVerify.AdjointPlan.build), none⟩
 
-private def planInfo (w : CheckedV2) : List (String × Json) :=
+private def prepareV2 (src : ByteArray) : WrelaCore.CheckM CheckedV2 := do
+  return CheckedV2.ofTyped src (← WrelaVerify.ExecutionPlan.checkSource src)
+
+private def laneBlock (b : WrelaIR.LaneBlock) : Json :=
+  let (kernel,k,scope) := match b.op with
+    | .parTopK _ k src _ => ("parTopK",k,src.blanket)
+    | .parLinearOp .fwht _ src _ => ("parLinearOp.fwht",8,src.blanket)
+    | _ => ("invalid",0,WrelaLang.BlanketScope.world)
+  let owner : Option String := match scope with
+    | .agent name => some name
+    | .world => none
+  Json.mkObj [("kernel",toJson kernel), ("owner",toJson owner), ("k",toJson k),
+    ("path",toJson b.path), ("start",toJson b.start), ("count",toJson b.count),
+    ("inputs",toJson b.inputs), ("outputs",toJson b.outputs)]
+
+private def planDetails (c : WrelaVerify.ExecutionPlan) (stage : String) :
+    List (String × Json) :=
+  let regular := stage != "sram" && stage != "wasm-scalar"
+  let wasmProof := if regular then
+      match c.route with
+      | .constantShears => some ``WrelaVerify.decodedWasm_commitTrace
+      | .orderedColumns => some ``WrelaVerify.ExecutionPlan.ordered_wasm
+      | .wordRegions => none
+    else none
+  let wgslProof := if regular then
+      match c.route with
+      | .constantShears => some ``WrelaVerify.ExecutionPlan.literal_execution
+      | .orderedColumns => some ``WrelaVerify.ExecutionPlan.ordered_execution
+      | .wordRegions => none
+    else none
+  let route := match c.route with
+    | .constantShears => "constant"
+    | .orderedColumns => "orderedColumns"
+    | .wordRegions => "wordRegions"
+  let ranked := c.regions.any fun r =>
+    r.blocks.any fun b => match b.op with | .parTopK .. => true | _ => false
+  let regions := c.regions.map fun r =>
+    Json.mkObj [("name", toJson r.name), ("card", toJson r.card), ("period", toJson r.period),
+      ("startTick", toJson r.startTick),
+      ("byteStart", toJson r.span.byteStart), ("byteEnd", toJson r.span.byteEnd),
+      ("laneBlocks", toJson (r.blocks.map laneBlock)),
+      ("directedEdges", toJson r.edges), ("axes", toJson r.axes),
+      ("wasmGatherScopes", toJson (r.gatherScopes.map fun scope =>
+        (List.range (r.axes + 1)).map fun i => scope.toList.count i)), ("copyBack", toJson r.copyBack), ("ops", toJson r.ops.length), ("reused", toJson (r.requested - r.ops.length)),
+      ("serial", toJson r.effect.serial), ("packedPairs", toJson r.effect.pairs),
+      ("masked", toJson r.effect.guardReg.isSome),
+      ("reads", toJson (r.ops.filterMap fun | .load off | .gather off _ => some off | _ => none)),
+      ("writes", toJson (r.writes.map Prod.fst ++ r.effect.stores.map Prod.fst ++
+        (r.effect.stream.map (·.2.1)).toList)),
+      ("portReads", toJson (r.ops.filterMap fun | .port a _ => some (a.input,a.off) | _ => none)),
+      ("portWrites", toJson (r.effect.ports.map fun (a,_,_) => (a.input,a.off)))]
+  [("exactLowering", toJson true), ("route", toJson route),
+   ("rankIntervalTheorem",if ranked && regular then
+      toJson (toString ``WrelaVerify.RankArtifact.decoded) else Json.null),
+   ("regions", toJson regions), ("wasmEligible", toJson true), ("wgslEligible", toJson true),
+   ("controlDepth", toJson (WrelaVerify.ExecutionPlan.nesting c.wasm.body)), ("loopBudget", toJson c.loopBudget), ("hardwareExecuted", toJson false),
+   ("wasmModelProof", toJson wasmProof.isSome), ("wasmTheorem", toJson (wasmProof.map toString)),
+   ("wgslExecutionProof", toJson wgslProof.isSome),
+   ("wgslTheorem", toJson (wgslProof.map toString)),
+   ("wgslScope", if wgslProof.isSome then toJson "decoded integer state words, every commit and grid permutation"
+     else Json.null),
+   ("dispatchesBeforeFusion", toJson c.beforeFusion), ("dispatches", toJson c.groups.length),
+   ("simdLoops", toJson (WrelaVerify.ExecutionPlan.vectorLoops c.wasm))]
+private def planInfo (w : CheckedV2) (stage : String := "") : List (String × Json) :=
   match w.plan.get with
   | .error d => [("exactLowering", toJson false), ("route", toJson "typed"),
-      ("blocked", Json.mkObj [("code", toJson d.code),
-        ("target", toJson (if d.code == "E9111" then "wasm" else if d.code == "E9112" then "wgsl" else "shared")),
-        ("reason", toJson d.message), ("byteStart", toJson d.span.byteStart),
-        ("byteEnd", toJson d.span.byteEnd)])]
-  | .ok c =>
-    let proved := c.route == .constantShears
-    let route := match c.route with
-      | .constantShears => "constant"
-      | .orderedColumns => "orderedColumns"
-      | .wordRegions => "wordRegions"
-    let regions := c.regions.map fun r =>
-      Json.mkObj [("name", toJson r.name), ("card", toJson r.card), ("period", toJson r.period),
-        ("byteStart", toJson r.span.byteStart), ("byteEnd", toJson r.span.byteEnd),
-        ("directedEdges", toJson r.edges), ("axes", toJson r.axes), ("copyBack", toJson r.copyBack), ("ops", toJson r.ops.length), ("reused", toJson (r.requested - r.ops.length)),
-        ("serial", toJson r.effect.serial), ("packedPairs", toJson r.effect.pairs),
-        ("masked", toJson r.effect.guardReg.isSome),
-        ("reads", toJson (r.ops.filterMap fun | .load off | .gather off _ => some off | _ => none)),
-        ("writes", toJson (r.writes.map Prod.fst ++ r.effect.stores.map Prod.fst ++
-          (r.effect.stream.map (·.2.1)).toList)),
-        ("portReads", toJson (r.ops.filterMap fun | .port a _ => some (a.input,a.off) | _ => none)),
-        ("portWrites", toJson (r.effect.ports.map fun (a,_,_) => (a.input,a.off)))]
-    [("exactLowering", toJson true), ("route", toJson route),
-     ("regions", toJson regions), ("wasmEligible", toJson true), ("wgslEligible", toJson true),
-     ("controlDepth", toJson (WrelaVerify.ExecutionPlan.nesting c.wasm.body)), ("loopBudget", toJson c.loopBudget), ("hardwareExecuted", toJson false),
-     ("wasmModelProof", toJson proved), ("wgslExecutionProof", toJson false),
-     ("dispatchesBeforeFusion", toJson c.beforeFusion), ("dispatches", toJson c.groups.length),
-     ("simdLoops", toJson (WrelaVerify.ExecutionPlan.vectorLoops c.wasm))]
+      ("wasmEligible",if d.code == "E9112" then Json.null else toJson false),
+      ("wgslEligible",if d.code == "E9111" then Json.null else toJson false),
+      ("wasmModelProof",toJson false),("wgslExecutionProof",toJson false),
+      ("hardwareExecuted",toJson false),("blocked", Json.mkObj (loweringDetails d))]
+  | .ok c => planDetails c stage
+
+private def blockedVariant (w : CheckedV2) (stage : String) (d : WrelaCore.Diag) : OracleFrame :=
+  let block := loweringDetails d
+  let info := [("ok",toJson false),("world",toJson w.tp.name),("stage",toJson stage),
+    ("checked",toJson true),("artifact",toJson false),("hardwareExecuted",toJson false),
+    ("exactLowering",toJson false),("wasmModelProof",toJson false),
+    ("wgslExecutionProof",toJson false),("message",toJson d.message),
+    ("blocked",Json.mkObj (("variant",toJson stage) :: block))]
+  (1,(Json.mkObj (info ++ block)).compress.toUTF8,{})
+
+private def rowJson (rows : List WrelaIR.WordAdjoint.Row) : Json :=
+  toJson (rows.map fun (loss,xs) => Json.mkObj [
+    ("loss",toJson loss),("gradients",toJson (xs.map toString))])
+
+open WrelaVerify.Floor in
+private def settlementInfo (tp : WrelaLang.TypedDeclProg) (lay : WrelaLang.SoaLayout) : Json :=
+  let ok := WrelaVerify.Floor.certify tp lay
+  let paid := ok && Billing.transfers tp lay
+  let reason := if ok then Json.null
+    else if !ports tp then toJson "command, force, charge and action require their declared owner and role"
+    else if owners tp == 0 then toJson "empty owner domain"
+    else if !Tariff.checked tp then toJson "unrecognized command tariff"
+    else if !Guard.checked tp then toJson "unrecognized approval predicate"
+    else if !WrelaVerify.ReadEffects.stepsReadOnly tp then toJson "step has effects"
+    else if !addresses tp lay then toJson "missing, overlapping or invalid owner words"
+    else toJson "settlement, schedule or action ownership"
+  let paymentReason := if paid then Json.null
+    else if !ok then reason
+    else if !Rest.checked tp then toJson "unrecognized reserve withdrawal"
+    else if !Radiation.checked tp then toJson "unrecognized acoustic transfer"
+    else if !Billing.schema tp lay then toJson "missing or overlapping account words"
+    else if !Billing.schedule tp lay then toJson "account must immediately follow settlement with three exact transfers"
+    else toJson "invalid initial account balances"
+  Json.mkObj [
+    ("proved",toJson ok), ("owners",toJson (owners tp)), ("reason",reason),
+    ("paid",toJson paid), ("paymentReason",paymentReason),
+    ("statement",if paid then toJson (toString ``Billing.statement) else Json.null),
+    ("ownerLedger",if paid then toJson (toString ``Billing.owner_closed) else Json.null),
+    ("payment",if paid then toJson (toString ``Billing.paid_action) else Json.null),
+    ("scope",toJson "typed source, each owner at every successor tick from initialization"),
+    ("theorem",if ok then toJson (toString ``WrelaVerify.Floor.settled_action) else Json.null),
+    ("bound",if ok then toJson (toString ``WrelaVerify.Floor.admissible) else Json.null)]
 
 private def inspectSource (w : CheckedV2) (stage : String) : OracleFrame := Id.run do
   let tp := w.tp
-  let info := [("ok", toJson true), ("world", toJson tp.name)]
+  let info := [("ok", toJson true), ("checked", toJson true), ("world", toJson tp.name)]
   let result := fun (fields : List (String × Json)) => reply (Json.mkObj (info ++ fields))
   if stage == "elab" then
     return result [("steps", toJson tp.steps.length), ("dynamics", toJson tp.dynamics.length),
       ("laws", toJson tp.laws.length), ("probes", toJson tp.probes.length),
       ("topologies", toJson (tp.env.topologies.map (jsonOf ∘ topoEntryJsonCli)))]
   let some lay := w.layout.get | return failure "layout"
+  if stage == "isolation" then
+    let k := WrelaVerify.Projection.policySlot tp
+    let fields := fun (select : WrelaLang.FieldInfo → Bool) =>
+      toJson ((tp.env.fields.filter select).map (·.name))
+    return result [
+      ("policy",toJson (tp.dynamics[k]?.map (·.name))),
+      ("slot",toJson k), ("owners",toJson (WrelaVerify.Projection.ownerCount tp lay)),
+      ("packetFields", fields WrelaVerify.Projection.packetField),
+      ("privatePackets", fields fun f => f.blanket == .mind && f.ty == .leech24),
+      ("privateTables", fields fun f => f.blanket == .mind && f.ty == .htable8),
+      ("privateWords", fields fun f => f.blanket == .mind && f.ty == .i32),
+      ("privateAndIntentFields", fields WrelaVerify.Projection.privateField),
+      ("privateHistory",toJson (WrelaVerify.Projection.certifyHistory tp lay)),
+      ("settlement",settlementInfo tp lay),
+      ("physicalDependencies",toJson false)]
   let manifest := WrelaLang.buildCartridgeManifest tp lay
   let pp := match w.plan.get with
     | .ok c => c.program
     | .error _ => WrelaIR.lowerToParIR tp lay
-  if stage.startsWith "ad:" then
-    let some ticks := (stage.drop 3).toString.toNat? | return failure "Expected an AD horizon"
+  let hw := stage.startsWith "adjoint:start:"
+  if stage.startsWith "ad:" || hw then
+    let some ticks := (stage.drop (if hw then "adjoint:start:".length else 3)).toString.toNat? | return failure "Expected an AD horizon"
     let .ok plan := w.plan.get | return failure "Missing direct plan"
     let some ad := WrelaIR.WordAD.check pp plan.regions ticks |
       return diagnostic {
@@ -98,24 +223,67 @@ private def inspectSource (w : CheckedV2) (stage : String) : OracleFrame := Id.r
     let gradients := ad.gradients.map fun (off,v) =>
       let name := (lay.columns.find? fun c => c.seg == .state && c.off == off).map (·.colName)
       (name.getD (toString off), toJson (toString v))
-    return reply (Json.mkObj (info ++ [
+    let mut data := ad.finalState.state
+    let mut aux := []
+    if hw then
+      let .ok b := w.adjoint.get | return failure "integral adjoint"
+      let s := b.code.storage
+      let some m := WrelaIR.WordAdjoint.start s ad.finalState | return failure "adjoint memory"
+      let some rows := WrelaIR.WordAdjoint.expected s ad | return diagnostic {
+        code := "E9114",span := tp.span,message := "Gradient outside the centered residue range"}
+      let names := s.inputs.map fun off =>
+        ((lay.columns.find? fun c => c.seg == .state && c.off == off).map (·.colName)).getD (toString off)
+      aux := [("primalBytes",toJson data.size),("expectedRows",rowJson rows),
+        ("adjointBytes",toJson s.bytes),("samples",toJson s.samples),("columns",toJson names),
+        ("moduli",toJson WrelaIR.Residue.basis),("maskBitsPerSample",toJson b.code.tapeBits),
+        ("replicas",toJson WrelaIR.Residue.basis.length),
+        ("tapeBytes",toJson (4*s.card)),("auxiliarySegmentsBytes",toJson (WrelaIR.WordAdjoint.memory s).totalBytes)]
+      data := data ++ m.state
+    return reply (Json.mkObj (info ++ aux ++ [
       ("mode",toJson "offline"), ("ticks",toJson ticks), ("inverseLaneSteps",toJson ad.recovered),
       ("probe",toJson (tp.probes.map (·.name))), ("value",toJson ad.loss.toInt),
       ("gradientSums", Json.mkObj gradients), ("allOnesJvp",toJson (toString ad.tangent)),
       ("nonzero",toJson (ad.gradients.any (·.2 != 0))),
       ("convention",toJson "rational lift, straight-through rounding and wrap, executed branches"),
-      ("hardwareExecuted",toJson false)])) ad.finalState.state
+      ("hardwareExecuted",toJson false)])) data
   match stage with
   | "abi" => return reply (jsonOf manifest.toJson) (WrelaLang.cartridgeManifestCodec.encode manifest)
+  | "readout" =>
+    let some (rows,code) := WrelaBackends.Readout.checked pp |
+      return diagnostic {
+        code := "E9116",span := tp.span,
+        message := "Readout requires public, same-clock dense i32 affine sums or lane predicates with bounded integer totals"}
+    let bs := WrelaBackends.encodeWasmV2 code
+    let base := WrelaBackends.Readout.outputBase pp
+    let labels := rows.zipIdx.map fun (r,i) => Json.mkObj [
+      ("name",toJson r.name), ("expected",toJson r.expected),
+      ("offset",toJson (base+8*i)), ("card",toJson r.lanes)]
+    return reply (Json.mkObj (info ++ [
+      ("stage",toJson stage), ("version",toJson 1), ("rows",toJson labels),
+      ("period",toJson ((rows.head?.map (·.period)).getD 0)),
+      ("stateBytes",toJson lay.memLayout.stateBytes),
+      ("audit",toJson (WrelaBackends.passesBinaryAuditV2 bs)),
+      ("roundtrip",toJson (toString ``WrelaBackends.Readout.roundtrip)),
+      ("executionProof",toJson false),
+      ("artifactHash",toJson (WrelaCore.stateHashBytes bs).toNat),
+      ("manifestHash",toJson (WrelaLang.fnv1a64 (jsonOf manifest.toJson).compress.toUTF8.data.toList).toNat),
+      ("abiHash",toJson manifest.abiHash.toNat)])) bs
   | "observe" => return result [("observePipes", ((jsonOf manifest.toJson).getObjVal? "observePipes").toOption.getD .null)]
   | "laws" =>
     let base := WrelaIR.lowerToParIR tp lay
-    return result [("laws", toJson (tp.laws.map fun law =>
-      let proved := WrelaVerify.proveSumLaw base law
+    return result [("settlement",settlementInfo tp lay), ("laws", toJson (tp.laws.map fun law =>
+      let proved := WrelaVerify.certifyLaw tp lay law
+      let inventory := WrelaVerify.Ledger.certify tp lay law.name
+      let status := if !proved then "runtime monitor only"
+        else if (WrelaVerify.Projection.heldZero? law.expr).isSome then
+          "PROVED held agreement, all ticks from initialization"
+        else if inventory then
+          "PROVED nonnegative integer ledger, all intermediate transfers and all ticks from initialization"
+        else "PROVED modular sum, all ticks from initialization"
       Json.mkObj [("name", toJson law.name), ("proved", toJson proved),
+        ("integerConservation", toJson inventory),
         ("modularTransferComponent", toJson (WrelaVerify.checkTransferComponent base law)),
-        ("status", toJson (if proved then "PROVED modular sum, all ticks from initialization"
-                            else "runtime monitor only"))]))]
+        ("status", toJson status)]))]
   | "par" =>
     let raw := pp.stmts.flatMap (referenceKernels 8)
     let selected := w.plan.get.toOption.bind (·.executable?)
@@ -130,42 +298,63 @@ private def inspectSource (w : CheckedV2) (stage : String) : OracleFrame := Id.r
       ("optimizedBindings", toJson opt.bindings.length), ("optimizedWellFormed", toJson opt.wf),
       ("candidateLoops", toJson (WrelaIR.extractParSimdLoops pp).length)])
   | "wasm" | "wasm-scalar" | "wgsl" | "sram" =>
-    let .ok c := w.plan.get | return result (planInfo w ++ [("stage", toJson stage)])
-    let common := info ++ planInfo w ++
+    let .ok c := w.plan.get | return reply (Json.mkObj (planInfo w ++ [
+      ("ok",toJson false),("checked",toJson true),("world",toJson tp.name),
+      ("artifact",toJson false),("stage",toJson stage)]))
+    let artifactInfo := fun plan =>
+      ("artifact", toJson true) :: (info ++ planDetails plan stage ++
       [("manifestHash", toJson (WrelaLang.fnv1a64 (jsonOf manifest.toJson).compress.toUTF8.data.toList).toNat),
-       ("abiHash", toJson manifest.abiHash.toNat)]
+       ("abiHash", toJson manifest.abiHash.toNat)])
+    let common := artifactInfo c
     if stage == "wasm" || stage == "wasm-scalar" then
       let mut wasm := c.wasm
       let mut common := common
       if stage == "wasm-scalar" then
-        match WrelaBackends.WordCode.wasm pp c.regions false with
-        | .error d => return diagnostic d
-        | .ok scalar =>
+        match c.scalarBaseline with
+        | .error d => return blockedVariant w stage (WrelaIR.Site.enrich tp lay d)
+        | .ok (scalar,regions) =>
           wasm := scalar
-          common := common.filter (fun item => item.1 != "simdLoops" && item.1 != "controlDepth") ++
-            [("simdLoops",toJson (WrelaVerify.ExecutionPlan.vectorLoops scalar)),
-             ("controlDepth",toJson (WrelaVerify.ExecutionPlan.nesting scalar.body)),("baseline",toJson "scalar")]
+          common := artifactInfo {c with wasm, regions, route := .wordRegions} ++
+            [("baseline",toJson "scalar")]
       let bs := WrelaBackends.encodeWasmV2 wasm
       return reply (Json.mkObj (common ++ [("bytes", toJson bs.size),
-        ("artifactHash", toJson (WrelaLang.fnv1a64 bs.data.toList).toNat),
+        ("artifactHash", toJson (WrelaCore.stateHashBytes bs).toNat),
         ("audit", toJson (WrelaBackends.passesBinaryAuditV2 bs))])) bs
     let mut shader := c.shader
-    let mut groups := c.groups
-    let mut shared := 0
+    let mut groups := c.groups.map (fun n => (n, 0))
+    let mut operands := Json.null
     if stage == "sram" then
       match WrelaBackends.WordCode.tiled pp c.regions with
-      | .error d => return diagnostic d
-      | .ok (m,n,b) =>
-        shader := m
-        groups := [n]
-        shared := b
+      | .error d => return blockedVariant w stage (WrelaIR.Site.enrich tp lay d)
+      | .ok (m,passes) =>
+        let package ← match WrelaBackends.TileArgs.prepare c.regions m with
+          | .error d => return blockedVariant w stage (WrelaIR.Site.enrich tp lay d)
+          | .ok b => pure b
+        shader := package.code
+        if !package.words.isEmpty then
+          operands := Json.mkObj [
+            ("binding",toJson WrelaBackends.TileArgs.binding.binding),
+            ("words",toJson package.words),
+            ("bytes",toJson package.bytes.size),
+            ("hash",toJson (WrelaCore.stateHashBytes package.bytes).toNat),
+            ("theorem",toJson (toString ``WrelaVerify.TileOperands.decoded))]
+        groups := passes
     let common := if stage == "sram" then
         common.filter (fun item => item.1 != "dispatches" && item.1 != "dispatchesBeforeFusion") ++
           [("dispatches", toJson groups.length), ("midpointBinding", toJson 4),
-           ("enteringBinding", if shader.storageBindings.any (·.name == "entering") then toJson 5 else Json.null)]
+           ("tileOperands",operands),
+           ("pairedCut", if groups.length > 2 then Json.mkObj [
+             ("rows",toJson c.regions.length),
+             ("lanes",toJson ((c.regions.head?.map (·.card)).getD 0)),
+             ("sharedPass",toJson (c.regions.length-1)),
+             ("laneXor",toJson 1)] else Json.null),
+           ("pairedRankTheorem", if WrelaVerify.RankArtifact.pairedRanks shader c.regions == some true then
+             toJson (toString ``WrelaVerify.RankArtifact.pair_decoded) else Json.null),
+           ("enteringBinding", toJson ((shader.storageBindings.find? (·.name == "entering")).map (·.binding)))]
       else common
     let text := WrelaBackends.emitWgslText shader
-    let passes := groups.map fun n =>
+    let bytes := text.toUTF8
+    let passes := groups.map fun (n,shared) =>
       Json.mkObj [("workgroupSize", toJson 256), ("sharedBytes", toJson shared), ("workgroups", toJson n)]
     let tick := Json.mkObj [("workgroupSize", toJson 1), ("sharedBytes", toJson 0), ("workgroups", toJson 1)]
     return reply (Json.mkObj (common ++ [("passes", toJson (passes ++ [tick])),
@@ -173,9 +362,36 @@ private def inspectSource (w : CheckedV2) (stage : String) : OracleFrame := Id.r
       ("scratchBinding", if stage != "sram" && c.regions.any (·.axes > 0) then toJson 4 else Json.null),
       ("stepsPerDispatch", toJson (if stage == "sram" then 2 else 1)),
       ("bytes", toJson text.utf8ByteSize),
-      ("artifactHash", toJson (WrelaLang.fnv1a64 text.toUTF8.data.toList).toNat),
-      ("zeroFloat", toJson (WrelaBackends.wgslTextZeroFloatAudit text))])) text.toUTF8
+      ("artifactHash", toJson (WrelaCore.stateHashBytes bytes).toNat),
+      ("zeroFloat", toJson (WrelaBackends.wgslTextZeroFloatAudit text))])) bytes
   | _ => return failure "stage"
+/-- Reuse the regular manifest, binary audit, and shader metadata for
+    both kernels. No entry point accepts a user-provided schedule. -/
+private def inspectAdjoint (w : CheckedV2) (opts : ByteArray) : OracleFrame := Id.run do
+  let .ok b := w.adjoint.get | return match w.adjoint.get with
+    | .error d => diagnostic d
+    | .ok _ => failure "adjoint"
+  let header := "adjoint:result\n".toUTF8
+  if opts.extract 0 header.size == header then
+    let pp := b.source.program
+    let m := WrelaLang.initDeclMem pp.prog pp.layout
+    let some (tick,rows) := WrelaIR.WordAdjoint.readback b.code m (opts.extract header.size opts.size) |
+      return diagnostic {
+        code := "E9114",span := w.tp.span,
+        message := "Recovered state, tape, replay or gradient residues disagree"}
+    return reply (Json.mkObj [("ok",toJson true),("ticks",toJson tick),("rows",rowJson rows)])
+  let some stage := String.fromUTF8? opts | return failure "adjoint request"
+  if stage.startsWith "adjoint:start:" then return inspectSource w stage
+  let [_,part,kind] := stage.splitOn ":" | return failure "adjoint stage"
+  unless (part == "terminal" || part == "reverse") &&
+      ["abi","wasm","wgsl","wasm-scalar"].contains kind do return failure "adjoint artifact"
+  let plan := if part == "terminal" then b.terminal else b.reverse
+  if let .error d := plan.get then return diagnostic d
+  let pp := b.auxiliary
+  return inspectSource {w with
+    tp := pp.prog,layout := Thunk.mk fun _ => some pp.layout,
+    plan, decoded := Thunk.mk fun _ => none, endpoint := none} kind
+
 private def jsonReply (data : String) (bytes : ByteArray := {}) : OracleFrame :=
   let j := jsonOf data
   if (j.getObjVal? "ok").toOption == some (toJson true) then (0, data.toUTF8, bytes) else (1, data.toUTF8, bytes)
@@ -250,6 +466,20 @@ private structure LawSamples where
   count : Nat := 0
   firstFailure : Option Nat := none
 
+@[noinline] private def rawChecks (typed : Task (Option WrelaCore.Mem))
+    (par : Option (WrelaCore.Mem × BitVec 64)) :=
+  (typed.get, par)
+
+private def compareRaw (raw : Thunk (Option (WrelaLang.TypedDeclProg × WrelaLang.SoaLayout)))
+    (tp : WrelaLang.TypedDeclProg)
+    (lay : WrelaLang.SoaLayout) (p : WrelaIR.ParProg) (before : WrelaCore.Mem) :=
+  -- Segment allocation rounds up to Wasm pages even for a two-lane
+  -- column. Re-elaboration on a second thread only pays for large loops.
+  let typed := if lay.columns.any (·.card ≥ 4096) then
+      Task.spawn fun _ => WrelaVerify.ExecutionPlan.replayPrepared raw.get before
+    else Task.pure (some (WrelaLang.evalDeclStep tp lay before).1)
+  rawChecks typed (WrelaIR.evalParIR p before)
+
 /-- Sample the committed successor on the clock of the entering state.
     Keep endpoint queries separate from the interval monitor. -/
 private def mismatch (stage : String) (tick : Nat) (got want : WrelaCore.Mem) : OracleFrame := Id.run do
@@ -260,28 +490,34 @@ private def mismatch (stage : String) (tick : Nat) (got want : WrelaCore.Mem) : 
         if a[i]! != b[i]! then return failure s!"{stage} mismatch at tick {tick}, {segment}[{i}] was {a[i]!}, expected {b[i]!}"
   return failure s!"{stage} mismatch at tick {tick}"
 
-private def runV2 (w : CheckedV2) (data : ByteArray) (op : UInt8) : OracleFrame := Id.run do
+private def runV2 (w : CheckedV2) (data : ByteArray) (op : WrelaCore.OracleOp) :
+    StateM (Option (WrelaVerify.ReductionRows.Memo w.tp w.layout.get)) OracleFrame := do
   let some (ticks, _) := WrelaCore.Codec.uint32.decode data 0 | return failure "ticks"
   let tp := w.tp
-  let some lay := w.layout.get | return failure "layout"
+  let some ⟨lay,hl⟩ := w.layout.get.attach | return failure "layout"
   let l := lay.memLayout
   let off := 4 + l.stateBytes
   let out := off + l.inputBytes
   if data.size != 4 && data.size != out + l.outputBytes then return failure "size"
-  let start := if data.size == 4 then WrelaLang.initDeclMem tp lay else
-    { WrelaLang.zeroMemForLayout l with state := data.extract 4 off, input := data.extract off out, output := data.extract out data.size }
-  let decoded := if op == 12 then w.decoded.get else none
-  if op == 12 && decoded.isNone then return failure "direct lowering or decode unavailable"
-  let par := if op == 12 || op == 14 then
+  let some base := (if data.size == 4 then some (WrelaLang.initDeclMem tp lay) else w.zero.get) |
+    return failure "missing continuation layout"
+  let start := if data.size == 4 then base else
+    {base with state := data.extract 4 off, input := data.extract off out,
+                    output := data.extract out data.size}
+  let decoded := if op == .CrossCheckV2 then w.decoded.get else none
+  if op == .CrossCheckV2 && decoded.isNone then
+    if let .error d := w.plan.get then return diagnostic d
+    return failure "Direct artifact failed to decode"
+  let par := if op == .CrossCheckV2 || op == .CheckParV2 then
     some (match w.plan.get with
       | .ok c => c.program
       | .error _ => WrelaIR.lowerToParIR tp lay)
     else none
   let types := tp.raw.items.filterMap fun | .typeDecl d => some d | _ => none
-  let budget := if op == 12 then (w.plan.get.toOption.map (·.loopBudget)).getD 0 else 0
-  let schedule := if op == 12 then w.plan.get.toOption.bind (·.executable?) else none
-  if op == 12 && schedule.isNone then return failure "No independent ParIR schedule"
-  let undo := op == 12 && (w.plan.get.toOption.any fun c => c.route != .wordRegions)
+  let budget := if op == .CrossCheckV2 then (w.plan.get.toOption.map (·.loopBudget)).getD 0 else 0
+  let schedule := if op == .CrossCheckV2 then w.plan.get.toOption.bind (·.executable?) else none
+  if op == .CrossCheckV2 && schedule.isNone then return failure "No independent ParIR schedule"
+  let undo := op == .CrossCheckV2 && (w.plan.get.toOption.any fun c => c.route != .wordRegions)
   let mut result := start
   let indexedLaws := tp.laws.zipIdx
   let mut samples : List LawSamples := tp.laws.map (fun _ => {})
@@ -295,18 +531,22 @@ private def runV2 (w : CheckedV2) (data : ByteArray) (op : UInt8) : OracleFrame 
       | .error (.divergence stage actual expected) => return mismatch stage tick actual expected
       | .ok next => result := next
     | none, none =>
-      result := (WrelaLang.evalDeclStep tp lay before).1
       if let some pp := par then
-        let some (next, _) := WrelaIR.evalParIR pp before | return failure "ParIR failed"
+        let (typed, actual) := compareRaw w.raw tp lay pp before
+        let some expected := typed | return failure "TypedDecl replay failed"
+        let some (next, _) := actual | return failure "ParIR failed"
+        result := expected
         if !sameFrame next result then return mismatch "ParIR" tick next result
+      else
+        result := (WrelaLang.evalDeclStep tp lay before).1
     | _, _ => return failure "Incomplete direct comparison"
     if !tp.laws.isEmpty then
       samples := List.zipWith (fun stat item =>
-        if WrelaLang.clockFiresAt tp.env types lay before tick item.1.clk then
-          let ok := WrelaLang.evalLawAt tp lay types result item.1 item.2
+        match WrelaVerify.History.sampleLaw tp lay types before tick result item with
+        | none => stat
+        | some ok =>
           { count := stat.count + 1,
-            firstFailure := if ok || stat.firstFailure.isSome then stat.firstFailure else some (i+1) }
-        else stat) samples indexedLaws
+            firstFailure := if ok || stat.firstFailure.isSome then stat.firstFailure else some (i+1) }) samples indexedLaws
   let monitor := Json.mkObj (List.zipWith (fun law stat =>
     (law.name, Json.mkObj [("samples", toJson stat.count), ("firstFailedStep", toJson stat.firstFailure)]))
     tp.laws samples)
@@ -317,8 +557,12 @@ private def runV2 (w : CheckedV2) (data : ByteArray) (op : UInt8) : OracleFrame 
       let some prev := plan.rewind recovered | return failure "incomplete inverse"
       recovered := prev
     if !sameFrame recovered start then return failure "rewind mismatch"
-  let probes := WrelaLang.evalProbes tp lay result
-  let laws := WrelaLang.evalLaws tp lay result
+  -- Scheduled samples above always run. This endpoint can reuse a
+  -- certified answer only after comparing its complete input bytes.
+  let memo := WrelaVerify.ReductionRows.endpoint tp lay hl (← get) result
+  set (some memo)
+  let laws := memo.answers
+  let probes := memo.readouts
   let manifest := WrelaLang.buildCartridgeManifest tp lay
   let evidence := match par with
     | none => [("route", toJson "typed")]
@@ -327,7 +571,7 @@ private def runV2 (w : CheckedV2) (data : ByteArray) (op : UInt8) : OracleFrame 
       planInfo w ++ [("rawReferenceKernels", toJson raw),
         ("referenceKernels", toJson ((schedule.map (·.references)).getD raw)),
         ("scheduledParSteps", toJson (if schedule.isNone then 0 else ticks.toNat)),
-        ("verified", toJson (if ticks == 0 then [] else if op == 12 then ["TypedDecl","ParIR","AuditWasm"]
+        ("verified", toJson (if ticks == 0 then [] else if op == .CrossCheckV2 then ["TypedDecl","ParIR","AuditWasm"]
                              else ["TypedDecl","ParIR"]))]
   return reply (Json.mkObj (evidence ++ [("ok", toJson true), ("abiHash", toJson manifest.abiHash.toNat),
     ("stateHash", toJson (WrelaCore.stateHash result).toNat),
@@ -338,18 +582,22 @@ private def runV2 (w : CheckedV2) (data : ByteArray) (op : UInt8) : OracleFrame 
     ("laws", Json.mkObj (laws.map fun (k,v) => (k,toJson v)))]))
     (result.state ++ result.input ++ result.output)
 
-private def linkWorld (src : ByteArray) (deps : String) : OracleFrame := Id.run do
+private def linkWorld (src : ByteArray) (deps : String) (explain : Option String := none) : OracleFrame := Id.run do
   let parsed := WrelaLang.declSpanParseUnit "<root>" src
   if let .error d := parsed then return diagnostic d
   let .ok (root, _) := parsed | return failure "parse"
   let .ok inputs := (jsonOf deps).getObj? | return failure "dependencies"
   let mut units := [root]
+  let mut base := src.size + 1
+  let mut origins : List (String × Nat) := []
   for (name, contents) in inputs.toList do
     let .ok text := contents.getStr? | return failure "module"
-    let dep := WrelaLang.declSpanParseUnit name text.toUTF8
-    if let .error d := dep then return diagnostic d
+    let dep := WrelaLang.declSpanParseUnit name text.toUTF8 base
+    if let .error d := dep then return diagnostic d (some (name,base))
     let .ok (unit, _) := dep | return failure "module"
     units := unit :: units
+    origins := (name,base) :: origins
+    base := base + text.utf8ByteSize + 1
   let mut missing := #[]
   for unit in units do
     for imp in unit.allImports do
@@ -358,84 +606,273 @@ private def linkWorld (src : ByteArray) (deps : String) : OracleFrame := Id.run 
   if root.world.isNone then
     if root.modules.isEmpty then return failure "missing world or module"
     return reply (Json.mkObj [("modules", toJson (root.modules.map (·.name)))])
-  if inputs.isEmpty && root.modules.isEmpty then return reply (Json.mkObj [("closed", toJson true)]) src
+  if explain.isNone && inputs.isEmpty && root.modules.isEmpty then return reply (Json.mkObj [("closed", toJson true)]) src
+  let report := fun (d : WrelaCore.Diag) =>
+    diagnostic d (origins.find? fun (_,start) => start ≤ d.span.byteStart)
   match WrelaLang.monomorphizeWorld { entryPath := root.path, units } with
-  | .error d => return diagnostic d
+  | .error d => return report d
   | .ok p =>
     match WrelaLang.elabDeclProg p with
-    | .error d => return diagnostic d
-    | .ok _ => return reply (Json.mkObj [("closed", toJson true)]) (WrelaLang.declRenderBytes p 0)
+    | .error d => return report d
+    | .ok tp =>
+      if let some stage := explain then
+        let metadata := (inspectSource (CheckedV2.ofTyped src tp) stage).2.1
+        let some json := String.fromUTF8? metadata | return failure "explain"
+        let .ok block := (jsonOf json).getObjVal? "blocked" |
+          return reply (Json.mkObj [("blocked",Json.null)])
+        let .ok start := block.getObjValAs? Nat "byteStart" | return failure "span"
+        let .ok stop := block.getObjValAs? Nat "byteEnd" | return failure "span"
+        let origin := origins.find? fun (_,offset) => offset ≤ start
+        let offset := (origin.map Prod.snd).getD 0
+        let fields := origin.toList.map fun (name,_) => ("source",toJson name)
+        let result := Json.mkObj (fields ++ [("blocked",block),
+          ("byteStart",toJson (start - offset)),("byteEnd",toJson (stop - offset))])
+        return reply result
+      return reply (Json.mkObj [("closed", toJson true)]) (WrelaLang.declRenderBytes p 0)
+
+private structure PairCache where
+  n : Nat
+  left : SightReport.Snapshot n
+  right : SightReport.Snapshot n
+
+private def snapshotAt (src : ByteArray) (n : Nat) (last : Option PairCache) (left : Bool) :
+    Option (SightReport.Snapshot n) := do
+  if let some c := last then
+    if h : c.n = n then
+      let side := if left then c.left else c.right
+      if side.source == src then return h ▸ side
+  let p ← (prepareV2 src).toOption
+  let lay ← p.layout.get
+  return SightReport.snapshot src (WrelaIR.lowerToParIR p.tp lay) n
+
+private def sightFrame (src : ByteArray) (name width height : String) (words : List String) :
+    StateM (Option PairCache) OracleFrame := do
+  let cut :: args := words | return failure "pair length"
+  let some n := cut.toNat? | return failure "pair length"
+  unless 0 < n && n < src.size do return failure "empty world"
+  let history ← match args.drop 9 with
+    | [] => pure none
+    | [i,n] => do
+      let some owner := i.toNat? | return failure "owner"
+      let some ticks := n.toNat? | return failure "ticks"
+      unless ticks > 0 do return failure "empty history"
+      pure (some (owner,ticks))
+    | _ => return failure "sight history needs owner and ticks"
+  let [some x,some y,some z,some yaw,some pitch,some spacing,some u,some v,some w] :=
+      (args.take 9).map String.toInt? | return failure "sight needs camera, gaze, spacing and witness"
+  let some a := width.toNat? | return failure "width"
+  let some b := height.toNat? | return failure "height"
+  unless (spacing == 1 || spacing == 2) && yaw.natAbs ≤ 256 && pitch.natAbs ≤ 256 do
+    return failure "expected signed gaze in [-256,256] and spacing 1 or 2"
+  let pose := {WrelaLang.Pga16Motor.identity with tx := x,ty := y,tz := z}
+  let view : WrelaVerify.Sight.View := ⟨name,pose,a,b,⟨yaw,pitch,spacing⟩,(u,v,w)⟩
+  let left := src.extract 0 n
+  let right := src.extract n src.size
+  let prior ← get
+  let count := (history.map Prod.snd).getD 0
+  let some p := snapshotAt left count prior true | return failure "first source or layout"
+  let some q := snapshotAt right count prior false | return failure "second source or layout"
+  set (some (PairCache.mk count p q))
+  return reply (SightReport.report view p q (history.map Prod.fst))
 
 open WrelaIR in
-private def scanoutFrame (src : ByteArray) (opts : String) : OracleFrame := Id.run do
-  let shape :: width :: height :: mode :: camera := opts.splitOn "\n" | return failure "scanout options"
+private def scanoutFrame (src : ByteArray) (opts : String) : StateM (Option PairCache) OracleFrame := do
+  let (inputSize,args) := match opts.splitOn "\n" with
+    | "snapshot-v1" :: n :: rest => (n.toNat?.getD 0, rest)
+    | other => (src.size,other)
+  if inputSize == 0 || inputSize > src.size then return failure "invalid source partition"
+  let supplied := src.extract inputSize src.size
+  let src := if supplied.isEmpty then src else src.extract 0 inputSize
+  let shape :: width :: height :: mode :: camera := args | return failure "scanout options"
+  if mode == "sight" then return ← sightFrame src shape width height camera
+  let view := mode == "wgsl-view" || mode == "reference-view" || mode == "wasm-view" || mode == "rows-view"
+  let streaming := mode == "rows-view" || mode == "rows"
+  let strip := if streaming then camera.take 2 else []
+  let camera := if streaming then camera.drop 2 else camera
   let mut pose := WrelaLang.Pga16Motor.identity
-  unless camera.isEmpty do
-    let [x,y,z] := camera.map String.toInt? | return failure "camera translation"
-    let (some tx,some ty,some tz) := (x,y,z) | return failure "camera translation"
+  let mut cameraWords : List Int := [0,0,0]
+  if view then
+    let [some x,some y,some z,some a,some b,some c,some d] := camera.map String.toInt? |
+      return failure "view requires an eye point and a rotor"
+    cameraWords := [x,y,z,0,a,b,c,d]
+    pose := WrelaBackends.eyePose x y z a b c d
+  else if !camera.isEmpty then
+    let [some tx,some ty,some tz] := camera.map String.toInt? | return failure "camera translation"
+    cameraWords := [tx,ty,tz]
     pose := {pose with tx,ty,tz}
   let some w := width.toNat? | return failure "width"
-  let some h := height.toNat? | return failure "height"
-  let .ok (raw, _) := WrelaLang.declSpanParse src | return failure "parse"
-  let .ok tp := WrelaLang.elabDeclProg raw | return failure "elab"
+  let some rows := height.toNat? | return failure "height"
+  let h := if view then w else rows
+  let pair := WrelaLang.declSpanParse src
+  if let .error d := pair then return diagnostic d
+  let .ok (raw, _) := pair | return failure "parse"
+  let typed := WrelaLang.elabDeclProg raw
+  if let .error d := typed then return diagnostic d
+  let .ok tp := typed | return failure "elab"
   let some lay := WrelaLang.buildSoaLayout tp | return failure "layout"
-  let target := ObserveTarget.humanScanout shape pose w h 8 0
+  let sensor := mode == "wgsl-wht" || mode == "reference-wht" || mode == "wasm-wht"
+  let target := if sensor then ObserveTarget.agentSensorium 0 shape pose w h 8
+                else ObserveTarget.humanScanout shape pose w h 8 0
   let cert : ScanoutCert := ⟨w,h,8,observeTileSramBytes 8,0,0,32,1⟩
   let pipe := buildObservePipe (lowerToParIR tp lay) target cert
-  let some shader := WrelaBackends.emitScanout pipe target cert |
+  let mut filmRegisters := 0
+  if let some st := filmStep tp shape then
+    unless filmSignature st do
+      return diagnostic {
+        code := "E9104", span := st.span,
+        message := "Expected eleven i32 inputs (origin, rotor, film position, extent), trailing idx witnesses only on @snapshot, and packed i32 RGB"}
+    let trial := do
+      let regs ← (List.range 11).mapM fun d => WordRegion.emit (.axis d)
+      WrelaBackends.FilmCode.lower pipe st regs
+    match trial.run {} with
+    | .error d => return diagnostic d
+    | .ok (_, graph) =>
+      filmRegisters := graph.ops.length
+      if filmRegisters ≥ 65534 then
+        return diagnostic {
+          code := "E9101", span := st.span,
+          message := s!"Film requires {filmRegisters} registers, exceeding the 65533-register limit"}
+  let some shader := WrelaBackends.emitScanout pipe target cert (if view then some rows else none) |
     return diagnostic {
       code := "E9101", span := tp.span,
       message := "No exact shader for this shape, camera, arithmetic range or frame size"}
-  let info := [("shape", toJson shape), ("camera", toJson [pose.tx,pose.ty,pose.tz]),
-    ("normBits", toJson 64), ("wgslExecutionProof", toJson false), ("width", toJson w), ("height", toJson h),
+  let authored := (filmStep tp shape).isSome
+  let stateSize := AuthoredFilm.stateBytes pipe target
+  if !supplied.isEmpty && supplied.size != stateSize then return failure "snapshot length mismatch"
+  let memory := if supplied.isEmpty then WrelaLang.initDeclMem tp lay else
+    {WrelaLang.initDeclMem tp lay with state := supplied}
+  let info := [("shape", toJson shape), ("camera", toJson cameraWords),
+    ("filmRegisters", toJson filmRegisters), ("filmStateBytes", toJson stateSize), ("filmStateOffset",toJson (AuthoredFilm.stateOffset pipe target)),
+    ("filmStateHash", toJson (if stateSize > 0 then (WrelaCore.stateHash memory).toNat else 0)),
+    ("authoredFilm", toJson authored), ("filmEntry",toJson (if authored then shape ++ "_pixel" else "")),
+    ("filmPlanChecked",toJson (AuthoredFilm.accepted pipe target cert)),
+    ("viewUniform",toJson view), ("filmHeight",toJson h),
+    ("eyeLimit",toJson WrelaBackends.eyeLimit), ("rotorLimit",toJson WrelaBackends.rotorLimit),
+    ("format", toJson (if sensor then "wht8-i32" else "rgba8")),
+    ("normBits", toJson 64), ("wgslExecutionProof", toJson false), ("width", toJson w), ("height", toJson rows),
     ("sramBudget", toJson cert.sramBytes), ("deltaLsb", toJson cert.deltaLsb),
     ("losMaxSteps", toJson cert.losMaxSteps), ("scanoutCert", toJson true)]
-  if mode == "wgsl" then
+  if streaming then
+    let [some first,some count] := strip.map String.toNat? | return failure "missing row interval"
+    if first + count > rows then return failure "outside displayed rows"
+    let start := (h-rows)/2 + first
+    let some payload := (if authored then
+        AuthoredFilm.strip pipe memory target cert start count
+      else Observation.Rows.strip pipe target cert start count) |
+      return failure "unverified observation strip or transport size"
+    return reply (Json.mkObj ([
+      ("start",toJson start), ("first",toJson first), ("count",toJson count),
+      ("parIRExecuted",toJson false), ("rowRefinement",toJson true),
+      ("artifactHash", toJson (WrelaCore.stateHashBytes payload).toNat)] ++ info)) payload
+  if mode == "wasm" || mode == "wasm-wht" || mode == "wasm-view" then
+    let some m := WrelaBackends.ObserveWasm.checked pipe target cert rows |
+      return diagnostic {
+        code := "E9103", span := tp.span,
+        message := "No exact Wasm observation for this plan or arithmetic range"}
+    let bytes := WrelaBackends.encodeWasmV2 m
+    return reply (Json.mkObj ([
+      ("artifactHash", toJson (WrelaCore.stateHashBytes bytes).toNat),
+      ("memoryPages", toJson m.memPages), ("rowBytes",toJson (4*w)),
+      ("entry",toJson m.funcName), ("binaryRoundtrip",toJson true),
+      ("wasmExecutionProof",toJson false)] ++ info)) bytes
+  if mode == "wgsl" || mode == "wgsl-wht" || mode == "wgsl-view" then
     return reply (Json.mkObj (("artifactHash", toJson (WrelaLang.fnv1a64 shader.toUTF8.data.toList).toNat) :: info)) shader.toUTF8
-  if mode != "reference" || w * h > 65536 then return failure "reference size or mode"
-  let frame := evalObservePipe pipe WrelaCore.defaultMem target cert
-  return reply (Json.mkObj (("frameHash", toJson frame.frameHash.toNat) :: info)) ⟨frame.rgb.toArray⟩
+  if (mode != "reference" && mode != "reference-wht" && mode != "reference-view") || w * h > 65536 then
+    return failure "reference size or mode"
+  let compare := if authored then AuthoredFilm.compare else Observation.compare
+  let some obs := compare pipe memory target cert |
+    return diagnostic {
+      code := "E9102", span := tp.span,
+      message := "Observation execution failed or diverged from direct ray evaluation"}
+  let start := (h-rows)/2*w*3
+  let payload := if view then obs.payload.extract start (start+rows*w*3) else obs.payload
+  let payloadHash := (WrelaCore.stateHashBytes payload).toNat
+  let rgbHash := if view then payloadHash else obs.rgbHash.toNat
+  return reply (Json.mkObj ([
+    ("frameHash", toJson rgbHash), ("uncroppedRgbHash",toJson obs.rgbHash.toNat),
+    ("stateHash", toJson obs.stateDigest.toNat),
+    ("parIRExecuted", toJson true),
+    ("parIRPayloadHash", toJson payloadHash)] ++ info)) payload
 
-private def dispatchLegacy (request : OracleFrame) : OracleFrame := Id.run do
-  let (tag, src, options) := request
+private def packetFrame (data : ByteArray) (mode : String) : OracleFrame := Id.run do
+  let some n := WrelaIR.PacketLens.rows? data | return failure "incomplete packet rows"
+  let info := [("ok",toJson true),("stage",toJson "lens"),("width",toJson 16),("height",toJson n),
+    ("format",toJson "rgba8"),("coefficientsHash",toJson (WrelaCore.stateHashBytes data).toNat),
+    ("wgslExecutionProof",toJson false),("wasmExecutionProof",toJson false)]
+  let result := fun (bytes : ByteArray) (fields : List (String × Json)) =>
+    reply (Json.mkObj (("artifactHash",toJson (WrelaCore.stateHashBytes bytes).toNat) :: (fields ++ info))) bytes
+  match mode with
+  | "reference" =>
+    let some rgb := WrelaIR.PacketLens.rgb data | return failure "packet size"
+    return result rgb [("frameHash",toJson (WrelaCore.stateHashBytes rgb).toNat)]
+  | "wasm" =>
+    let some wasm := WrelaBackends.ObserveWasm.packetLens n | return failure "packet Wasm"
+    let bytes := WrelaBackends.encodeWasmV2 wasm
+    unless WrelaBackends.passesBinaryAuditV2 bytes do return failure "packet Wasm audit"
+    return result bytes [("memoryPages",toJson wasm.memPages), ("rowBytes",toJson 64),
+      ("inputOffset",toJson 64),("entry",toJson wasm.funcName), ("binaryRoundtrip",toJson true)]
+  | "wgsl" => return result WrelaBackends.packetLensShader.toUTF8 [("sharedBytes",toJson 768)]
+  | _ => return failure "packet mode"
+
+private def dispatchUncached (op : WrelaCore.OracleOp) (src options : ByteArray) :
+    StateM (Option PairCache) OracleFrame := do
   let some opts := String.fromUTF8? options | return failure "utf8"
-  match tag.toNat with
-  | 11 => return linkWorld src opts
-  | 13 => return scanoutFrame src opts
-  | 3 => return compileFrame src opts
-  | 7 => return evaluateDecl src opts
-  | 4 => return jsonReply (OracleOps.runProveLawsJson src)
-  | 5 => return dual (OracleOps.runLowerAdjointRaw src opts)
-  | 6 =>
+  match op with
+  | .Link => return linkWorld src opts
+  | .ExplainV2 =>
+    let stage :: deps := opts.splitOn "\n" | return failure "explain"
+    unless ["wgsl","wasm","wasm-scalar","sram"].contains stage do return failure "explain"
+    return linkWorld src (String.intercalate "\n" deps) (some stage)
+  | .PacketLens => return packetFrame src opts
+  | .ReplayGain =>
+    match WrelaVerify.OnlineGain.replay src with
+    | .error msg =>
+      return (1,(Json.mkObj [("ok",toJson false),("message",toJson msg)]).compress.toUTF8,{})
+    | .ok r =>
+      return reply (Json.mkObj [("ok",toJson true),("ticks",toJson r.ticks),
+        ("deliveries",toJson r.deliveries),("opticalLoss",toJson r.score),
+        ("maxAbsGradientQ8",toJson r.maxGradient),("horizon",toJson 1),
+        ("recordHash",toJson (WrelaCore.stateHashBytes src).toNat)])
+  | .Scanout => return ← scanoutFrame src opts
+  | .Compile => return compileFrame src opts
+  | .EvaluateDecl => return evaluateDecl src opts
+  | .Prove => return jsonReply (OracleOps.runProveLawsJson src)
+  | .LowerAdjoint => return dual (OracleOps.runLowerAdjointRaw src opts)
+  | .VerifyCert =>
     let law :: rest := opts.splitOn "\n" | return failure "law"
     return jsonReply (OracleOps.runCheckLawCertJson src law (String.intercalate "\n" rest))
-  | 8 =>
+  | .CompileEndToEnd =>
     let [strict, par, simd] := opts.toList | return failure "options"
     let bit := fun c => if c == '1' then (1 : UInt8) else 0
     return dual (OracleOps.runCompileEndToEndRaw src (bit strict) (bit par) (bit simd))
-  | 9 =>
+  | .EvaluateAudit =>
     let [st, inp, count] := opts.splitOn "\n" | return failure "options"
     let some state := hexDecode st | return failure "state"
     let some input := hexDecode inp | return failure "input"
     let some ticks := count.toNat? | return failure "ticks"
     return jsonReply (OracleOps.runEvalDeclJson src (ofBytesList state) (ofBytesList input) ticks.toUInt32)
-  | _ => return failure "tag"
+  | .RunV2 | .CrossCheckV2 | .CheckParV2 | .Check | .Inspect => return failure "expected cached operation"
 
 private def dispatchCached (request : OracleFrame) (cached : Option CheckedV2) :
-    OracleFrame × Option CheckedV2 := Id.run do
+    StateM (Option PairCache) (OracleFrame × Option CheckedV2) := do
   let (tag, src, opts) := request
-  if !([1, 2, 10, 12, 14] : List UInt8).contains tag then return (dispatchLegacy request, cached)
+  let some op := WrelaCore.OracleOp.ofTag tag | return (failure "tag", cached)
+  unless op.cached do return (← dispatchUncached op src opts, cached)
   let world : WrelaCore.CheckM CheckedV2 := match cached with
     | some w => if w.source == src then .ok w else prepareV2 src
     | none => prepareV2 src
   match world with
   | .error d => return (diagnostic d, cached)
   | .ok w =>
-    if tag == 10 || tag == 12 || tag == 14 then return (runV2 w opts tag, some w)
+    if op == .RunV2 || op == .CrossCheckV2 || op == .CheckParV2 then
+      let (frame,endpoint) := runV2 w opts op w.endpoint
+      return (frame, some {w with endpoint})
+    if op == .Inspect && opts.extract 0 8 == "adjoint:".toUTF8 then
+      return (inspectAdjoint w opts, some w)
     let some stage := String.fromUTF8? opts | return (failure "utf8", some w)
-    return (inspectSource w (if tag == 1 then "elab" else stage), some w)
+    return (inspectSource w (if op == .Check then "elab" else stage), some w)
 
-def dispatchFrame (request : OracleFrame) : OracleFrame := (dispatchCached request none).1
+def dispatchFrame (request : OracleFrame) : OracleFrame := (dispatchCached request none none).1.1
 
 private def readExactly (input : IO.FS.Stream) (n : Nat) : IO ByteArray := do
   let mut bs := ByteArray.empty
@@ -449,6 +886,7 @@ def framedWorker : IO UInt32 := do
   let input ← IO.getStdin
   let output ← IO.getStdout
   let mut cached := none
+  let mut paired := none
   repeat
     let hdr ← readExactly input 4
     if hdr.isEmpty then return 0
@@ -457,10 +895,11 @@ def framedWorker : IO UInt32 := do
     if len.toNat > WrelaCore.frameLimit then return 2
     let bs ← readExactly input len.toNat
     if bs.size != len.toNat then return 2
-    let (resp, next) := match WrelaCore.decodeOracleFrame bs with
-      | some req => dispatchCached req cached
-      | none => (failure "frame", cached)
+    let ((resp, next), worlds) := match WrelaCore.decodeOracleFrame bs with
+      | some req => dispatchCached req cached paired
+      | none => ((failure "frame", cached), paired)
     cached := next
+    paired := worlds
     let raw := WrelaCore.oracleFrameCodec.encode resp
     let body := if raw.size ≤ WrelaCore.frameLimit then raw else WrelaCore.oracleFrameCodec.encode (failure "size")
     output.write (WrelaCore.Codec.uint32.encode body.size.toUInt32 ++ body)

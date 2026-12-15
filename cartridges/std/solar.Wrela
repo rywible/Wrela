@@ -1,0 +1,27 @@
+// Local equinox control. A complete mean solar day spans 27,000
+// intervals of 64 ticks at 20 Hz. Phase comes from absolute elapsed
+// intervals. Rounding cannot accumulate from one sample to the next.
+// The local basis is east, up, north. This frozen declination case
+// has cos(latitude) ~= 124/256 and sin(latitude) ~= -224/256.
+module Solar {
+  step sine(phase:i32)->i32 {
+    let u=(phase&32767)-16384;
+    let p=(268435456-u*u)>>16;
+    let q=p+((((p*p)>>12)-p)*922>>12);
+    if (phase&32768)==0 { q } else { -q }
+  }
+  step angle(interval:i32)->i32 {
+    let hour=((interval%27000)+730)%27000;
+    ((hour<<16)+13500)/27000
+  }
+  step level(interval:i32)->i32 { sine(angle(interval)+16384) }
+  step strength(interval:i32)->i32 { clamp((level(interval)+8)>>4,0,256) }
+  step vector(interval:i32)->i32 {
+    let a=angle(interval);
+    let b=level(interval);
+    let east=(-sine(a)+8)>>4;
+    let up=(b*124+2048)>>12;
+    let north=(b*224+2048)>>12;
+    (east+256)|((up+256)<<10)|((north+256)<<20)
+  }
+}

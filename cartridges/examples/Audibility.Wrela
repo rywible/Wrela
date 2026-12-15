@@ -1,0 +1,37 @@
+// The listener and speaker are 64 raw Q8.8 units apart. The upper wall
+// is out of the way. Lower it onto the line to suppress the impulse.
+world Audibility {
+  index Agent = fin(2);
+  clock fast = @1x;
+  field pos[Agent] : vec3<fix16> = 0 @world;
+  field pressure[Agent] : i32 = at(1, 23) @world;
+  field heard[Agent] : i32 = 0 @sensorium;
+  shape slab(p: vec3<fix16>) -> fix16 {
+    eval(box(1, 2, 2) @ move(32, 8, 0), p);
+  }
+  step clear(left: i32, right: i32) -> bool {
+    let result = repeat(max: 65, t = 0) {
+      if t >= 0 {
+        let x = left + (((right - left) * t) >> 6);
+        if slab(vec3(to_fix16(x), 0, 0)) > 0 { t + 1 } else { -1 }
+      } else { t }
+    };
+    result == 65
+  }
+  dynamics place @fast (locality: 0, rewind: none) {
+    for a: Agent {
+      store pos[a] = vec3(to_fix16(to_i32(a) * 64), 0, 0);
+    }
+  }
+  dynamics listen @fast (locality: 0, rewind: none) {
+    for a: Agent {
+      store heard[a] = fold(b: Agent, value = 0) {
+        if to_i32(a) != to_i32(b) && pressure[b] != 0 {
+          if clear(to_i32((pos[a]).x), to_i32((pos[b]).x)) { value + pressure[b] } else { value }
+        } else { value }
+      };
+    }
+  }
+  law received { reduce(+, 0, for a: Agent => heard[a]) == 23; }
+  probe pressure_sum { reduce(+, 0, for a: Agent => heard[a]); }
+}

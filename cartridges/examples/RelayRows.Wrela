@@ -1,0 +1,23 @@
+// The final row reads the other workgroup's just-published input.
+// Its result drives the next physical tick before that input is replaced.
+world RelayRows {
+  index Cell = fin(257);
+  clock fast = @1x;
+  clock slow = @4x;
+  field drive[Cell] : i32 = 0;
+  field signal[Cell] : i32 = 0;
+  field echo[Cell] : i32 = 0;
+
+  dynamics force @fast (locality: 0, rewind: none) {
+    for c: Cell {
+      store drive[c] = signal[c] + to_i32(c) + 3;
+    }
+  }
+  dynamics respond @fast (locality: 256, rewind: none) {
+    for c: Cell {
+      let i = to_i32(c);
+      store signal[c] = drive[index_at(c,256-i)] + 5;
+      store echo[c] = drive[c];
+    }
+  }
+}

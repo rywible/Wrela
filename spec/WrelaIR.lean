@@ -7,7 +7,9 @@ import WrelaIR.ParIR
 import WrelaIR.ParLower
 import WrelaIR.WordEval
 import WrelaIR.ParPolyTile
-import WrelaIR.ParObserve
+import WrelaIR.ObserveRows
+import WrelaIR.AuthoredFilm
+import WrelaIR.PacketLens
 import WrelaIR.ParToScalar
 import WrelaIR.ParSchedules
 import WrelaIR.ScalarIR

@@ -10,6 +10,11 @@ module StdObserve {
     sdf_raymarch(canonical_scene, orig, dir, 32)
   }
 
+  // A miss is -1. Contact includes the surface and excludes the far limit.
+  step contact_sample(depth: fix16) -> i32 {
+    if depth >= 0 && depth < 64 { 1 } else { 0 }
+  }
+
   step wht_butterfly_sum(a: i32, b: i32) -> i32 {
     (a + b) >> 1
   }

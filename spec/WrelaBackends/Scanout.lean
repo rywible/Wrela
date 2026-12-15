@@ -1,10 +1,13 @@
 import WrelaIR.ParObserve
+import WrelaIR.ShapeRange
+import WrelaBackends.FilmCode
 
 namespace WrelaBackends
 open WrelaIR WrelaLang
 
-/- Exact-mode scanout supports translation of the identity camera. All coordinate divisions use
-   Euclidean rounding, including negative coordinates left of the centre ray. -/
+/- The fixed camera takes a motor translation. An interactive viewport
+   takes a bounded eye position and a rotor. All coordinate divisions
+   use Euclidean rounding, including rays left of the centre. -/
 private def scanoutHelpers := r#"
 @group(0) @binding(0) var<storage,read_write> pixels: array<u32>;
 fn div_e(a: i32, d: i32) -> i32 {
@@ -63,15 +66,18 @@ fn inv_rotate(p: vec3i, q: vec4i) -> vec3i {
 }
 "#
 
-private def scanoutMain := r#"
-fn shade(x:i32, y:i32) -> vec3i {
+private def shadeExact := r#"
+fn shade(x:i32, row:i32) -> vec3i {
+    let y=row+(film_h-h)/2i;
     let u=div_e((2i*x-w+1i)*256i,w);
-    let v=div_e((h-1i-2i*y)*256i,h);
-    let len=max(1i,distance3(vec3i(u,v,256i)));
-    let dir=vec3i(div_e(u*256i,len),div_e(v*256i,len),65536i/len);
+    let v=div_e((film_h-1i-2i*y)*256i,film_h);
+    let view=orient(vec3i(u,v,256i));
+    let len=max(1i,distance3(view));
+    let dir=vec3i(div_e(view.x*256i,len),div_e(view.y*256i,len),div_e(view.z*256i,len));
     var t=0i;
     for (var k=0i; k<32i; k+=1i) {
-        let p=origin+vec3i(div_e(dir.x*t,256i),div_e(dir.y*t,256i),div_e(dir.z*t,256i));
+        if t>ray_limit { break; }
+        let p=eye()+vec3i(div_e(dir.x*t,256i),div_e(dir.y*t,256i),div_e(dir.z*t,256i));
         let d=scene(p);
         if d<=0i {
             let a=vec3i(4i,0i,0i);
@@ -82,17 +88,89 @@ fn shade(x:i32, y:i32) -> vec3i {
             return clamp(vec3i(42i+l-fog/2i,42i+l*5i/4i-fog/3i,66i+l*3i/4i-fog/4i),
                          vec3i(0i),vec3i(255i));
         }
-        if t>16384i { break; }
         t+=d;
     }
-    return vec3i(24i+y*32i/h,36i+y*48i/h,64i+y*96i/h);
+    return vec3i(24i+y*32i/film_h,36i+y*48i/film_h,64i+y*96i/film_h);
 }
+"#
+
+/-- Three independent signed H₈ transforms per octet. A flat array
+    avoids the fourth padding word of a vector in shared storage.
+    The same inverse accepts externally supplied signed predictions. -/
+private def colorSpectrum := r#"
+var<workgroup> planes: array<i32, 192>;
+fn color_walsh(value:vec3i, lane:u32) -> vec3i {
+    var v=value;
+    for (var stride=1u; stride<8u; stride*=2u) {
+        planes[lane]=v.x;
+        planes[lane+64u]=v.y;
+        planes[lane+128u]=v.z;
+        workgroupBarrier();
+        let j=lane ^ stride;
+        let other=vec3i(planes[j],planes[j+64u],planes[j+128u]);
+        workgroupBarrier();
+        v=select(v+other,other-v,(lane & stride)!=0u);
+    }
+    return v;
+}
+fn decode_octet(spectrum:vec3i, lane:u32) -> u32 {
+    let raw=color_walsh(spectrum,lane);
+    let rgb=vec3u(clamp(raw/vec3i(8i),vec3i(0i),vec3i(255i)));
+    return rgb.x | (rgb.y<<8u) | (rgb.z<<16u) | 0xff000000u;
+}
+"#
+
+/-- Two read-only WHT blocks per row. The workgroup still executes
+    both barriers at every butterfly stage on padded rows. -/
+def packetLensShader := colorSpectrum ++ r#"
+@group(0) @binding(0) var<storage,read_write> pixels:array<u32>;
+@group(0) @binding(1) var<storage,read> coefficients:array<i32>;
 @compute @workgroup_size(8,8,1)
-fn scanout(@builtin(global_invocation_id) gid: vec3u) {
-    if gid.x>=u32(w) || gid.y>=u32(h) { return; }
-    let rgb=vec3u(shade(i32(gid.x),i32(gid.y)));
-    let pitch=((u32(w)+63u)/64u)*64u;
-    pixels[gid.y*pitch+gid.x]=rgb.x | (rgb.y<<8u) | (rgb.z<<16u) | 0xff000000u;
+fn scanout(@builtin(global_invocation_id) gid: vec3u,
+           @builtin(local_invocation_index) lane: u32) {
+    let i=gid.y*16u+gid.x;
+    let inside=i<arrayLength(&coefficients);
+    var value=0i;
+    if inside { value=coefficients[i]; }
+    let rgba=decode_octet(vec3i(value),lane);
+    if inside { pixels[gid.y*64u+gid.x]=rgba; }
+}
+"#
+
+private def scanoutMain := colorSpectrum ++ r#"
+@compute @workgroup_size(8,8,1)
+fn scanout(@builtin(global_invocation_id) gid: vec3u,
+           @builtin(local_invocation_index) lane: u32) {
+    let inside=gid.x<u32(w) && gid.y<u32(h);
+    var samples=vec3i(0i);
+    if inside { samples=shade(i32(gid.x),i32(gid.y)); }
+    let coeff=color_walsh(samples,lane);
+    let rgba=decode_octet(coeff,lane);
+    if inside {
+        let pitch=((u32(w)+63u)/64u)*64u;
+        pixels[gid.y*pitch+gid.x]=rgba;
+    }
+}
+"#
+
+/-- One H₈ per row of an 8×8 tile, following evalFwhtVec on the
+    row-major frame. Each lane owns one coefficient. Both barriers are
+    necessary before reusing the 256-byte tile. No RGBA readback feeds it. -/
+private def sensorMain := r#"
+var<workgroup> tile: array<i32,64>;
+@compute @workgroup_size(8,8,1)
+fn sensor_wht(@builtin(global_invocation_id) gid: vec3u,
+              @builtin(local_invocation_index) lane: u32) {
+    let rgb=shade(i32(gid.x),i32(gid.y));
+    var v=(rgb.x+2i*rgb.y+rgb.z)/4i;
+    for (var stride=1u; stride<8u; stride*=2u) {
+        tile[lane]=v;
+        workgroupBarrier();
+        let other=tile[lane ^ stride];
+        workgroupBarrier();
+        v=select(v+other,other-v,(lane & stride)!=0u);
+    }
+    pixels[gid.y*u32(w)+gid.x]=bitcast<u32>(v);
 }
 "#
 
@@ -130,9 +208,9 @@ private def sceneExpr (env : List (String × ScenePart)) (p : String) : ShapeExp
       guard (largest x y z ≤ 1048576)
       sceneExpr env s!"repeat3({p},{vecLit x y z})" a
   | .rotorS _ a x y z s => do
-      let g := max 1 (Nat.gcd (Nat.gcd x.natAbs y.natAbs) (Nat.gcd z.natAbs s.natAbs))
-      let (x,y,z,s) := (x / g, y / g, z / g, s / g)
-      let n := (x*x + y*y + z*z + s*s).toNat
+      let q := WordRegion.shapeRotor x y z s
+      let (x,y,z,s) := (q.b23, q.b31, q.b12, q.s)
+      let n := q.rotNormSq.toNat
       guard (n ≤ 32768)
       let part ← sceneExpr env s!"inv_rotate({p}, vec4i({x}i,{y}i,{z}i,{s}i))" a
       -- Each matrix coefficient has magnitude ≤ n. Thus all partial
@@ -157,14 +235,55 @@ theorem scanout_word_limits :
     (148 + 180 + 108) * (4 * 1048576) < 2^31 ∧
     256 * (16384 + 2 * 1048576) < 2^31 := by decide
 
-def emitScanout (pipe : ParProg) (target : ObserveTarget) (cert : ScanoutCert) : Option String := do
-  let pose := target.pose
-  guard (checkScanoutCert pipe target cert && cert.defectEps == 0 && cert.losMaxSteps == 32 &&
-    { pose with tx := 0, ty := 0, tz := 0 } == Pga16Motor.identity &&
-    cert.width ≤ 8192 && cert.height ≤ 8192)
-  let sh ← pipe.prog.raw.items.findSome? fun
+/-- The incoming vector uses the same motor convention as rotateDir.
+    inv_rotate conjugates a shape-space rotor, so pass its conjugate. -/
+private def eyeUniform := r#"
+struct Camera { position:vec4i, rotation:vec4i }
+@group(0) @binding(1) var<uniform> camera: Camera;
+fn eye() -> vec3i { return camera.position.xyz; }
+fn orient(p:vec3i) -> vec3i {
+    let q=camera.rotation;
+    return inv_rotate(p,vec4i(-q.xyz,q.w));
+}
+"#
+
+def eyeLimit : Nat := 8192
+def rotorLimit : Nat := 2097152
+
+/-- Rebase the motor about the required eye point. Rotation alone moves
+    the canonical camera origin, even when its translation is zero. -/
+def eyePose (x y z a b c d : Int) : Pga16Motor :=
+  let q : Pga16Motor := {s := d,b23 := a,b31 := b,b12 := c,tx := 0,ty := 0,tz := 0}
+  let (u,v,w) := q.rotateDir 0 0 (-1024)
+  {q with tx := x-u,ty := y-v,tz := z-w}
+
+theorem eyePose_origin (x y z a b c d : Int) :
+    (eyePose x y z a b c d).applyPoint 0 0 (-1024) = (x,y,z) := by
+  have cancel (v w : Int) : v + (w - v) = w := by omega
+  let q : Pga16Motor := {s := d,b23 := a,b31 := b,b12 := c,tx := 0,ty := 0,tz := 0}
+  let o := q.rotateDir 0 0 (-1024)
+  exact Prod.ext (cancel o.1 x) (Prod.ext (cancel o.2.1 y) (cancel o.2.2 z))
+
+def eyeRadius (pose : Pga16Motor) (viewHeight : Option Nat) :=
+  let (x,y,z) := pose.applyPoint 0 0 (-1024)
+  if viewHeight.isSome then eyeLimit else max x.natAbs (max y.natAbs z.natAbs)
+
+def observationRadius (pose : Pga16Motor) (viewHeight : Option Nat) :=
+  eyeRadius pose viewHeight + rayLimit
+
+def cameraFits (pose : Pga16Motor) (bound : Nat) : Bool :=
+  let (x,y,z) := pose.applyPoint 0 0 (-1024)
+  max x.natAbs (max y.natAbs z.natAbs) ≤ bound && 0 < pose.rotNormSq &&
+    pose.rotNormSq.toNat ≤ rotorLimit && pose.p == 0
+
+def opticalShape (pipe : ParProg) (target : ObserveTarget) :=
+  pipe.prog.raw.items.findSome? fun
     | .shapeDecl sh => if sh.name == target.shapeName then some sh else none
     | _ => none
+
+private def scanoutFor (sh : ShapeDecl) (code : String) (target : ObserveTarget) (cert : ScanoutCert)
+    (viewHeight : Option Nat) : Option String := do
+  let pose := target.pose
   let mut env := []
   let mut text := scanoutHelpers
   for (name, rhs) in sh.lets do
@@ -174,13 +293,67 @@ def emitScanout (pipe : ParProg) (target : ObserveTarget) (cert : ScanoutCert) :
     env := (name,{part with text := fn}) :: env
   let body ← sceneExpr env "p" sh.body
   let (x,y,z) := pose.applyPoint 0 0 (-1024)
-  -- The reference tests for a hit *before* stopping at t > 16384.
-  -- Include that extra evaluation and every ±4 normal sample.
-  let first := largest x.natAbs y.natAbs z.natAbs + 16384
+  let camera ← match viewHeight with
+    | some height => do
+      let .humanScanout .. := target | none
+      guard (height > 0 && height ≤ cert.height && cert.height == cert.width &&
+        (cert.height-height)%2 == 0)
+      pure eyeUniform
+    | none => do
+      guard ({ pose with tx := 0, ty := 0, tz := 0 } == Pga16Motor.identity)
+      pure ("fn eye()->vec3i { return " ++ vecLit x y z ++ "; }\nfn orient(p:vec3i)->vec3i { return p; }\n")
+  -- Include the largest possible final advance and every ±4 normal sample.
+  let first := observationRadius pose viewHeight
   let step := min (2 * 1048576) (body.gain * first + body.bias)
   guard (first + step + 4 ≤ body.limit)
+  let main ← match target with
+    | .humanScanout .. => pure scanoutMain
+    | .agentSensorium .. => do
+      guard (cert.whtTileSize == 8 && cert.width % 8 == 0 && cert.height % 8 == 0)
+      pure sensorMain
   return text ++ "fn scene(p:vec3i)->i32 { return " ++ body.text ++ "; }\n" ++
-    s!"const origin={vecLit x y z}; const w={cert.width}i; const h={cert.height}i;\n" ++ scanoutMain
+    s!"const ray_limit={rayLimit}i; const w={cert.width}i; const h={viewHeight.getD cert.height}i; const film_h={cert.height}i;\n" ++
+    camera ++ code ++ main
+
+/-- Run the shared range analysis on the resolved expression, including
+    every normal query. A let used at a transformed point must pass there. -/
+def emitScanout (pipe : ParProg) (target : ObserveTarget) (cert : ScanoutCert)
+    (viewHeight : Option Nat := none) : Option String := do
+  guard (checkScanoutCert pipe target cert && cert.defectEps == 0 && cert.losMaxSteps == 32 &&
+    cert.width ≤ 8192 && cert.height ≤ 8192 &&
+    cameraFits target.pose (eyeRadius target.pose viewHeight))
+  let sh ← opticalShape pipe target
+  let _ ← WordRegion.distanceBound (observationRadius target.pose viewHeight + 4)
+    (resolveShapeDecl sh)
+  let code ← match filmStep pipe.prog target.shapeName with
+    | none => pure shadeExact
+    | some st => do
+      guard (AuthoredFilm.accepted pipe target cert)
+      FilmCode.shader pipe st target viewHeight
+  scanoutFor sh code target cert viewHeight
+
+theorem emitScanout_camera {pipe : ParProg} {target : ObserveTarget} {cert : ScanoutCert}
+    {view : Option Nat} {shader : String} (ok : emitScanout pipe target cert view = some shader) :
+    cert.width ≤ 8192 ∧ cert.height ≤ 8192 ∧
+    cameraFits target.pose (eyeRadius target.pose view) = true := by
+  simp only [emitScanout,guard, Bool.and_eq_true,decide_eq_true_eq] at ok
+  split at ok
+  · rename_i h
+    exact ⟨h.1.1.2,h.1.2,h.2⟩
+  · contradiction
+
+theorem emitScanout_range {pipe : ParProg} {target : ObserveTarget} {cert : ScanoutCert}
+    {view : Option Nat} {shader : String} (ok : emitScanout pipe target cert view = some shader) :
+    ∃ sh d, opticalShape pipe target = some sh ∧
+      WordRegion.distanceBound (observationRadius target.pose view + 4)
+        (resolveShapeDecl sh) = some d := by
+  unfold emitScanout at ok
+  cases h : opticalShape pipe target with
+  | none => simp [h,guard] at ok
+  | some sh =>
+    cases hd : WordRegion.distanceBound (observationRadius target.pose view + 4) (resolveShapeDecl sh) with
+    | none => simp [h,hd,guard] at ok
+    | some d => exact ⟨sh,d,rfl,hd⟩
 
 /-- Word pairs are little endian. The carry is the wrapped low word
     comparing below its first addend, as in wide_add. -/

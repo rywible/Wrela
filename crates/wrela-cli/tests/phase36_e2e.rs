@@ -14,7 +14,7 @@
 use std::path::PathBuf;
 use std::process::Command;
 use wrela_host::{HostConfig, MemoryLayout, WrelaHost, WASM_PAGE_BYTES};
-use wrela_tune::{dispatch_from_par_ir, CpuTarget, DeclLayoutJson, WorkerCompiler, ParIRProgDesc};
+use wrela_tune::{dispatch_from_par_ir, CpuTarget, DeclLayoutJson, ParIRProgDesc, WorkerCompiler};
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -52,7 +52,11 @@ impl Drop for TempDirGuard {
     }
 }
 
-fn run_par_v2(src_path: &std::path::Path, deps: &[(&str, PathBuf)], ticks: usize) -> serde_json::Value {
+fn run_par_v2(
+    src_path: &std::path::Path,
+    deps: &[(&str, PathBuf)],
+    ticks: usize,
+) -> serde_json::Value {
     let mut cmd = Command::new(oracle_bin());
     cmd.arg("par-v2")
         .arg("--source")
@@ -79,8 +83,7 @@ fn phase36_exit_gate_zero_detached_sidecars_and_loc_reduction() {
 
     // 1. Inspect `EndToEndArtifact` struct definition in `spec/WrelaSpec/EndToEndSound.lean`
     //    to confirm ZERO detached sidecar fields (`parWgsl?`, `polyTile?`, `simdLoops`).
-    let e2e_src =
-        std::fs::read_to_string(root.join("spec/WrelaSpec/EndToEndSound.lean")).unwrap();
+    let e2e_src = std::fs::read_to_string(root.join("spec/WrelaSpec/EndToEndSound.lean")).unwrap();
     let struct_start = e2e_src
         .find("structure EndToEndArtifact where")
         .expect("EndToEndArtifact struct must exist");
@@ -320,4 +323,154 @@ world Phase36ObserveWorld {
     assert_eq!(obs_js["threeWayParityOk"], true);
     assert_eq!(obs_js["wgslWorkgroup256"], true);
     assert_eq!(obs_js["wgslZeroFloat"], true);
+}
+
+#[test]
+fn model_parity_cannot_mask_a_missing_artifact() {
+    let tmp = TempDirGuard::new("blocked");
+    let src = include_str!("../../../cartridges/bench_v2/phase31_rev_physics.Wrela")
+        .replace("+= vel[i]", "+= vel[i] / 2");
+    let path = tmp.0.join("nested.Wrela");
+    std::fs::write(&path, &src).unwrap();
+    let js = run_par_v2(&path, &[], 3);
+    assert_eq!(js["threeWayParityOk"], true);
+    assert_eq!(js["hardwareExecuted"], false);
+    assert_eq!(js["wgslBytes"], 0, "{js}");
+    assert_eq!(js["wgslWorkgroup256"], false);
+    assert_eq!(js["wgslZeroFloat"], false);
+    assert_eq!(js["wasmHasV128"], false);
+    assert_eq!(js["exactLowering"], false);
+    let d = &js["blocked"];
+    let start = d["byteStart"].as_u64().unwrap() as usize;
+    let end = d["byteEnd"].as_u64().unwrap() as usize;
+    assert_eq!(&src[start..end], "vel[i] / 2");
+    assert!(d["message"].is_string());
+    assert_eq!(d["node"], "binop");
+    assert_eq!(d["operation"], "/");
+    assert_eq!(d["type"], "i32");
+    assert_eq!(d["mode"], "wrap32");
+    assert_eq!(d["kernel"], "seqKernel");
+    assert_eq!(d["dynamics"], "integrate");
+}
+
+#[test]
+fn nested_lowering_location_uses_the_linked_bytes() {
+    use std::fs;
+    use wrela_tune::oracle::{Operation, OracleClient};
+    let tmp = TempDirGuard::new("lowering");
+    let dir = tmp.0.canonicalize().unwrap();
+    let root = dir.join("Nested.Wrela");
+    let dependency = dir.join("Formula.Wrela");
+    let out = dir.join("reserved");
+    let src = include_bytes!("fixtures/lowering/Nested.Wrela");
+    let module = include_str!("fixtures/lowering/Formula.Wrela");
+    fs::write(&root, src).unwrap();
+    // Integer division is supported now. Two ticks produce 35 * (1 + 2 * 4).
+    fs::write(&dependency, module.replace("x + 2", "x / 2")).unwrap();
+    let run = Command::new(env!("CARGO_BIN_EXE_wrela"))
+        .arg("run")
+        .arg(&root)
+        .args(["--ticks", "2", "--verify", "wasm"])
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let result: serde_json::Value = serde_json::from_slice(&run.stdout).unwrap();
+    assert_eq!(result["probes"]["total"], 315);
+
+    let bad = module.replace("x + 2", "to_i32(to_fix16(x) / to_fix16(2))");
+    fs::write(&dependency, &bad).unwrap();
+    fs::write(&out, "untouched").unwrap();
+
+    let check = |d: &serde_json::Value| {
+        assert_eq!(d["sourceKind"], "original", "{d}");
+        assert_eq!(d["sourcePath"], dependency.to_str().unwrap());
+        assert_eq!(d["code"], "E9110");
+        assert_eq!(d["target"], "shared");
+        assert_eq!(d["node"], "binop");
+        assert_eq!(d["operation"], "/");
+        assert_eq!(d["kernel"], "seqKernel");
+        assert_eq!(d["dynamics"], "twist");
+        assert_eq!(d["type"], "fix16");
+        assert_eq!(d["mode"], "fix16.8");
+        let lo = d["byteStart"].as_u64().unwrap() as usize;
+        let hi = d["byteEnd"].as_u64().unwrap() as usize;
+        assert_eq!(&bad[lo..hi], "to_fix16(x) / to_fix16(2)");
+    };
+    for stage in ["wasm", "wasm-scalar", "wgsl", "sram", "par"] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_wrela"));
+        cmd.arg("inspect").arg(&root).args(["--stage", stage]);
+        if stage != "par" {
+            cmd.arg("--out").arg(&out);
+        }
+        let run = cmd.output().unwrap();
+        let err = String::from_utf8_lossy(&run.stderr);
+        assert_eq!(
+            run.status.code(),
+            Some(if stage == "par" { 0 } else { 1 }),
+            "{err}"
+        );
+        let r: serde_json::Value = serde_json::from_slice(&run.stdout).unwrap();
+        assert_eq!(r["ok"], stage == "par");
+        assert_eq!(r["checked"], true);
+        for field in [
+            "exactLowering",
+            "hardwareExecuted",
+            "wasmEligible",
+            "wgslEligible",
+            "wasmModelProof",
+            "wgslExecutionProof",
+        ] {
+            assert_eq!(r[field], false, "{field} {r}");
+        }
+        check(&r["blocked"]);
+        if stage != "par" {
+            assert_eq!(r["artifact"], false);
+            assert!(
+                err.contains("Formula.Wrela:3:39") && err.contains("to_fix16(x) / to_fix16(2)"),
+                "{err}"
+            );
+            assert!(!err.contains("<generated>"), "{err}");
+        }
+        assert_eq!(fs::read(&out).unwrap(), b"untouched");
+    }
+
+    let mut worker = OracleClient::discover(Some(&oracle_bin()))
+        .unwrap()
+        .spawn_worker()
+        .unwrap();
+    let (linked, snapshot) = worker.link_snapshot(&root, src, |_, _| {}).unwrap();
+    assert!(linked.accepted);
+    fs::write(&dependency, module).unwrap();
+    let rejected = worker
+        .request(Operation::Inspect, &linked.artifact, "wgsl")
+        .unwrap();
+    assert!(rejected.accepted && rejected.artifact.is_empty());
+    let mut d = rejected.metadata["blocked"].clone();
+    snapshot.locate(&mut worker, &mut d).unwrap();
+    check(&d);
+    d["operation"] = "+".into();
+    snapshot.locate(&mut worker, &mut d).unwrap();
+    assert!(d["sourcePath"].is_null());
+    assert_eq!(d["sourceKind"], "generated");
+
+    let restored = worker.link_file(&root, src).unwrap();
+    assert!(restored.accepted);
+    assert_ne!(restored.artifact, linked.artifact);
+    for stage in ["wasm", "wasm-scalar", "wgsl", "sram"] {
+        let fresh = worker
+            .request(Operation::Inspect, &restored.artifact, stage)
+            .unwrap();
+        assert!(
+            fresh.accepted && !fresh.artifact.is_empty(),
+            "{}",
+            fresh.metadata
+        );
+        assert!(fresh.metadata["blocked"].is_null());
+        assert_eq!(fresh.metadata["ok"], true);
+        assert_eq!(fresh.metadata["artifact"], true);
+    }
 }

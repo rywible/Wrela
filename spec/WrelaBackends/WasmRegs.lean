@@ -66,6 +66,78 @@ private def sequence (l : MemoryLayout) (sub iter : Run) : Run
   | i :: rest, s =>
     if s.ctrl != .normal then s else sequence l sub iter rest (instr l sub iter s i)
 
+-- Decoded local-to-local operations do not have to allocate a four-step
+-- stack trace. Keep the unrecognized instruction path (including branches)
+-- exactly as in sequence. This is independent of the Wasm emitter.
+@[inline] private def localBinary (s : State) (a b d : Nat)
+    (op : BitVec 32 → BitVec 32 → BitVec 32) : State :=
+  let x := (s.locals[a]?.getD (.i32 0)).asI32
+  let y := (s.locals[b]?.getD (.i32 0)).asI32
+  {s with locals := s.locals.setIfInBounds d (.i32 (op x y))}
+
+private def localOp (l : MemoryLayout) (sub iter : Run) (s : State)
+    (a b d : Nat) (op : WasmInstrV2) : State :=
+  match op with
+  | .i32Add => localBinary s a b d (fun x y => (UInt32.ofBitVec x + UInt32.ofBitVec y).toBitVec)
+  | .i32Sub => localBinary s a b d (fun x y => (UInt32.ofBitVec x - UInt32.ofBitVec y).toBitVec)
+  | .i32Mul => localBinary s a b d (fun x y => (UInt32.ofBitVec x * UInt32.ofBitVec y).toBitVec)
+  | .i32And => localBinary s a b d (fun x y => (UInt32.ofBitVec x &&& UInt32.ofBitVec y).toBitVec)
+  | .i32Or => localBinary s a b d (fun x y => (UInt32.ofBitVec x ||| UInt32.ofBitVec y).toBitVec)
+  | .i32Xor => localBinary s a b d (fun x y => (UInt32.ofBitVec x ^^^ UInt32.ofBitVec y).toBitVec)
+  | .i32Shl => localBinary s a b d (fun x y => (UInt32.ofBitVec x <<< UInt32.ofBitVec y).toBitVec)
+  | .i32ShrU => localBinary s a b d (fun x y => (UInt32.ofBitVec x >>> UInt32.ofBitVec y).toBitVec)
+  | .i32ShrS => localBinary s a b d (fun x y => x.sshiftRight (y.toNat % 32))
+  | .i32Eq => localBinary s a b d (fun x y => if x == y then 1 else 0)
+  | .i32Ne => localBinary s a b d (fun x y => if x != y then 1 else 0)
+  | .i32LtU => localBinary s a b d (fun x y => if x.toNat < y.toNat then 1 else 0)
+  | .i32LtS => localBinary s a b d (fun x y => if x.toInt < y.toInt then 1 else 0)
+  | .i32LeU => localBinary s a b d (fun x y => if x.toNat ≤ y.toNat then 1 else 0)
+  | .i32LeS => localBinary s a b d (fun x y => if x.toInt ≤ y.toInt then 1 else 0)
+  | _ => sequence l sub iter [.localGet a,.localGet b,op,.localSet d] s
+
+private theorem localOp_eq (l : MemoryLayout) (sub iter : Run) (s : State)
+    (a b d : Nat) (op : WasmInstrV2) (h : s.ctrl = .normal) :
+    localOp l sub iter s a b d op = sequence l sub iter [.localGet a,.localGet b,op,.localSet d] s := by
+  cases s
+  cases h
+  unfold localOp
+  split <;> rfl
+
+private theorem stopped (l : MemoryLayout) (sub iter : Run) (code : List WasmInstrV2)
+    (s : State) (h : (s.ctrl != .normal) = true) : sequence l sub iter code s = s := by
+  cases code <;> simp [sequence,h]
+
+private theorem append_eq (l : MemoryLayout) (sub iter : Run) (xs ys : List WasmInstrV2)
+    (s : State) : sequence l sub iter (xs ++ ys) s =
+      sequence l sub iter ys (sequence l sub iter xs s) := by
+  induction xs generalizing s with
+  | nil => rfl
+  | cons i rest ih =>
+    simp only [List.cons_append,sequence]
+    split
+    · rename_i h
+      exact (stopped l sub iter ys s h).symm
+    · exact ih _
+
+private def fused (l : MemoryLayout) (sub iter : Run) : Run
+  | [], s => s
+  | .localGet a :: .localGet b :: op :: .localSet d :: rest, s =>
+    if s.ctrl != .normal then s else fused l sub iter rest (localOp l sub iter s a b d op)
+  | i :: rest, s =>
+    if s.ctrl != .normal then s else fused l sub iter rest (instr l sub iter s i)
+
+@[csimp] theorem fused_eq : sequence = fused := by
+  funext l sub iter code s
+  fun_induction fused l sub iter code s with
+  | case1 => rfl
+  | case2 a b op d rest s h => exact stopped l sub iter _ _ h
+  | case3 a b op d rest s h ih =>
+    have hc : s.ctrl = .normal := by simpa using h
+    rw [← ih,localOp_eq _ _ _ _ _ _ _ _ hc,← append_eq]
+    rfl
+  | case4 => simp_all only [sequence,ite_true]
+  | case5 _ _ _ _ h ih => rw [sequence, if_neg h, ih]
+
 private def repeatBody (sub : Run) : Nat → Run
   | 0, _, s => s
   | k+1, body, s =>

@@ -262,7 +262,8 @@ fn phase21_part_b_seed_bundle_under_2mb_and_runnable_worker_onmessage() {
     let slab_out_path = tmp_dir.join("opfs_slab_0.wfls");
     std::fs::write(&gz_path, &gz_bytes).unwrap();
 
-    let worker_path = repo_root().join("crates/wrela-web/web/worker.js");
+    let worker_path = tmp_dir.join("bootstrap.mjs");
+    std::fs::write(&worker_path, wrela_web::BOOTSTRAP_WORKER_JS).unwrap();
     let runner_mjs = tmp_dir.join("headless_worker_check.mjs");
     let script = format!(
         r#"

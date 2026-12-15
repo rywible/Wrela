@@ -18,6 +18,7 @@ import WrelaSpec.DeclAD
 import WrelaLang
 import WrelaIR
 import WrelaBackends
+import WrelaVerify.ExecutionPlan
 
 namespace WrelaSpec
 
@@ -126,8 +127,10 @@ def lowerAsciiToParBundle (asciiBytes : ByteArray) (enableParWgsl : Bool) :
                 let pp := WrelaIR.lowerToParIR tp lay
                 if pp.layout.columns.all (fun c => decide (0 < c.elemBytes)) then
                   match WrelaBackends.lowerParToWgslChecked pp with
-                  | some pwMod =>
-                      (some pp, WrelaBackends.emitParWgslText pwMod, pwMod.passes.length)
+                  | some _ =>
+                    match WrelaVerify.ExecutionPlan.build tp lay with
+                    | .ok c => (some pp, WrelaBackends.emitWgslText c.shader, c.groups.length)
+                    | .error _ => (none, "", 0)
                   | none => (none, "", 0)
                 else (none, "", 0)
             | none => (none, "", 0)
@@ -1156,6 +1159,8 @@ theorem wrela_end_to_end_sound (asciiBytes : ByteArray) (sched : EndToEndSchedul
                                               | some pwMod =>
                                                   rw [h4] at hpp
                                                   dsimp only at hpp
+                                                  split at hpp
+                                                  case h_2 => cases hpp
                                                   injection hpp with hppEq
                                                   subst hppEq
                                                   simp only [List.all_eq_true, decide_eq_true_eq] at hcols

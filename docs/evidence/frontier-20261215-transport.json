@@ -1,0 +1,1481 @@
+{
+  "scope": "Development chart. Source digests are the final tested emitter and tests. Hardware state trials predate the observer changes. The early range version is included only as an unpinned timing control. No S5 or performance acceptance.",
+  "sha256": {
+    "cartridges/bench_v2/browser_walk.Wrela": "2a47e550ccf53412b526a97bc3f528a237e259b4f1126060cb4338a76deafa44",
+    "cartridges/bench_v2/phase40_watershed.Wrela": "6f7993b348b8b940bc52cf7bf215a0e183df8820926080c535c7c7664e0239a9",
+    "cartridges/bench_v2/phase42_flux.Wrela": "64d60cacfca77773c0e4f03a1167654a7e21e806f725afb8a28ace2e95f56a3b",
+    "cartridges/std/botany.Wrela": "3950044ac295e2f104c89dc0e64cc875df2c4637b511b0597f3516dc9b6f51cf",
+    "cartridges/std/branch.Wrela": "9110ec16015f56fade8f2a974f7c913fd351524af0d47212d677bc031e9e7290",
+    "cartridges/std/cohorts.Wrela": "012296ffae3555ea1120a85be8e1c0bc625d408212088980a34c4bb318e9f69a",
+    "cartridges/std/delta_flux.Wrela": "6158adb971d68b3525edef255ec9ffc1014de5c94ea9fc925939f7f113000800",
+    "cartridges/std/ecology.Wrela": "bb0ffd3ebcb911f9edd6a0f5873cf71ada0ffd23887e97840c64472c63ab4072",
+    "cartridges/std/first_person.Wrela": "1996a56122e861aed546fa1342e0b200b6d3c94076755dc7414571d96c59cc52",
+    "cartridges/std/geology.Wrela": "29e352fdace51601d87d148e6d9e13e24aa9bd1224e26d4682f33ed24b574631",
+    "cartridges/std/materials/bark_128.Wrela": "19c0b2622333abd1414f6650c2fa99fc27f2626ac7c2ce4012354b1419958fbb",
+    "cartridges/std/materials/rock_64.Wrela": "51eb1a9ed0d9bf75a9cabf2a7c3ed0fc379d3555a38ee2c3fcffdb42110f2424",
+    "cartridges/std/materials/soil_128.Wrela": "6f25500fdf3d4984d1c448043d1eaada126a984142a9ea056b71d99b03105671",
+    "cartridges/std/materials/walnut_256.Wrela": "bcc1e4690f6177d377fb9bfc7ba7fe0fa8ce48b50660ba0503bf363ee2308a98",
+    "cartridges/std/matter.Wrela": "1af1caa46c1c5a6bb8ba7b067b9a0ef723be2b00a728c1fde6d9ae2961693ad9",
+    "cartridges/std/solar.Wrela": "efb93c258d1836f98681bdd055ea9f521f56f9da0fa3e8fdeb735604cca76540",
+    "cartridges/std/world_regions.Wrela": "c7ce00190bb20a0a627b54c5cde3cb080ccefcc15c88a1455cfdc4256b5c16a5",
+    "crates/wrela-cli/src/inspect.rs": "33011d487c46cf75f6a38fccffc653d68e1064f3062dc7477356426587210c03",
+    "crates/wrela-cli/src/inspect/observe.rs": "3e943efb20cbf888d40df91c05d8cf5e81ce3320893d059f82e13d38f783dbd4",
+    "crates/wrela-cli/src/main.rs": "cf1d2bc5acbec8366cd7dc4c41cb538f6ec49d35e4601f7f66937dda39f8b12a",
+    "crates/wrela-cli/tests/frontier_scanout.rs": "bfc51224d86ac16d7a5d2e76563659fbd3bd3e7c5e249e6a8e204259fc13562e",
+    "crates/wrela-cli/tests/frontier_walk.rs": "f71b56da968e4eb66764482cd1b9166db93987e4598234ee846a238e7bae5f1f",
+    "crates/wrela-cli/tests/phase42_scanout.rs": "ccf4dca36ca0b6f5de0351c9a012fe7a11f1704809b86e5a8fd250437811138f",
+    "spec/WrelaBackends/FilmCode.lean": "e7c224de3a0ad104a21e83486b2f566ead9ade0b2d4b3229bc09a4630daa893f",
+    "spec/WrelaIR/WordScalar.lean": "e6e7af46f2dfb43fdadbdd6682ba271a841d6fadac61eed0ff0e6ec85f60196a",
+    "spec/WrelaIR/WordSharing.lean": "3ff09de3fc6d65212f172d5667b93098f60cf8b81ecd1db5ebe4ee12a108e8e9",
+    "spec/WrelaSpec/OracleWorker.lean": "18eddad0fbd41009ab9eae0474af28f7b8ba0f180ac7f2376cf45df59b827ac8",
+    "spec/WrelaVerify/DeltaFlux.lean": "d4d452eb9eadf25a891b60678824a89c9a6dd2e2d3e24179ec36b7d834f9a06b",
+    "spec/WrelaVerify/ObserveGuard.lean": "d5b7af189f82343fd29a25afc43ab76edc8a4b557f6bb1bab1aede84f943cf6c"
+  },
+  "stateTrials": {
+    "gi18": {
+      "tape": {
+        "version": 1,
+        "ticks": 18,
+        "events": [
+          {
+            "at": 1,
+            "channel": "buttons",
+            "bytes": [
+              8,
+              0,
+              0,
+              0
+            ]
+          },
+          {
+            "at": 13,
+            "channel": "buttons",
+            "bytes": [
+              8,
+              0,
+              0,
+              0
+            ]
+          }
+        ]
+      },
+      "result": {
+        "adapter": {
+          "backend": "Metal",
+          "deviceType": "IntegratedGpu",
+          "name": "Apple M4"
+        },
+        "artifacts": {
+          "wasm": 13750402155790119266,
+          "wgsl": 2800900320445860539
+        },
+        "checkedSteps": 18,
+        "laws": {
+          "Valley__carbon_closed": true,
+          "Valley__communities": true,
+          "Valley__inventory_bounds": true,
+          "Valley__nutrient_closed": true,
+          "Valley__oxygen_closed": true,
+          "Valley__soil_closed": true,
+          "Valley__thermal_closed": true,
+          "Valley__water_closed": true,
+          "luminaire": true
+        },
+        "lawMonitor": {
+          "Valley__carbon_closed": {
+            "firstFailedStep": null,
+            "samples": 1
+          },
+          "Valley__communities": {
+            "firstFailedStep": null,
+            "samples": 1
+          },
+          "Valley__inventory_bounds": {
+            "firstFailedStep": null,
+            "samples": 1
+          },
+          "Valley__nutrient_closed": {
+            "firstFailedStep": null,
+            "samples": 1
+          },
+          "Valley__oxygen_closed": {
+            "firstFailedStep": null,
+            "samples": 1
+          },
+          "Valley__soil_closed": {
+            "firstFailedStep": null,
+            "samples": 1
+          },
+          "Valley__thermal_closed": {
+            "firstFailedStep": null,
+            "samples": 1
+          },
+          "Valley__water_closed": {
+            "firstFailedStep": null,
+            "samples": 1
+          },
+          "luminaire": {
+            "firstFailedStep": null,
+            "samples": 18
+          }
+        },
+        "verified": [
+          "TypedDecl",
+          "ParIR",
+          "AuditWasm",
+          "Wasmtime",
+          "Apple M4"
+        ],
+        "wasmModelProof": false,
+        "wgslExecutionProof": false
+      }
+    },
+    "fluxTest4": {
+      "tape": {
+        "version": 1,
+        "ticks": 20,
+        "events": [
+          {
+            "at": 0,
+            "channel": "drive",
+            "bytes": [
+              4,
+              16,
+              0,
+              0
+            ]
+          },
+          {
+            "at": 1,
+            "channel": "drive",
+            "bytes": [
+              5,
+              16,
+              0,
+              0
+            ]
+          },
+          {
+            "at": 2,
+            "channel": "drive",
+            "bytes": [
+              0,
+              16,
+              0,
+              0
+            ]
+          },
+          {
+            "at": 3,
+            "channel": "drive",
+            "bytes": [
+              255,
+              19,
+              0,
+              0
+            ]
+          },
+          {
+            "at": 4,
+            "channel": "drive",
+            "bytes": [
+              255,
+              19,
+              0,
+              0
+            ]
+          },
+          {
+            "at": 5,
+            "channel": "drive",
+            "bytes": [
+              255,
+              19,
+              0,
+              0
+            ]
+          },
+          {
+            "at": 6,
+            "channel": "drive",
+            "bytes": [
+              255,
+              3,
+              0,
+              0
+            ]
+          },
+          {
+            "at": 7,
+            "channel": "drive",
+            "bytes": [
+              255,
+              7,
+              0,
+              0
+            ]
+          },
+          {
+            "at": 8,
+            "channel": "drive",
+            "bytes": [
+              255,
+              11,
+              0,
+              0
+            ]
+          },
+          {
+            "at": 9,
+            "channel": "drive",
+            "bytes": [
+              255,
+              15,
+              0,
+              0
+            ]
+          },
+          {
+            "at": 10,
+            "channel": "drive",
+            "bytes": [
+              0,
+              12,
+              0,
+              0
+            ]
+          },
+          {
+            "at": 11,
+            "channel": "drive",
+            "bytes": [
+              0,
+              16,
+              0,
+              0
+            ]
+          },
+          {
+            "at": 12,
+            "channel": "drive",
+            "bytes": [
+              0,
+              16,
+              0,
+              0
+            ]
+          },
+          {
+            "at": 13,
+            "channel": "drive",
+            "bytes": [
+              0,
+              16,
+              0,
+              0
+            ]
+          },
+          {
+            "at": 14,
+            "channel": "drive",
+            "bytes": [
+              0,
+              16,
+              0,
+              0
+            ]
+          },
+          {
+            "at": 15,
+            "channel": "drive",
+            "bytes": [
+              0,
+              16,
+              0,
+              0
+            ]
+          },
+          {
+            "at": 16,
+            "channel": "drive",
+            "bytes": [
+              0,
+              16,
+              0,
+              0
+            ]
+          },
+          {
+            "at": 17,
+            "channel": "drive",
+            "bytes": [
+              0,
+              16,
+              0,
+              0
+            ]
+          },
+          {
+            "at": 18,
+            "channel": "drive",
+            "bytes": [
+              0,
+              16,
+              0,
+              0
+            ]
+          },
+          {
+            "at": 19,
+            "channel": "drive",
+            "bytes": [
+              0,
+              16,
+              0,
+              0
+            ]
+          }
+        ]
+      },
+      "result": {
+        "adapter": {
+          "backend": "Metal",
+          "deviceType": "IntegratedGpu",
+          "name": "Apple M4"
+        },
+        "artifacts": {
+          "wasm": 4624636942846426113,
+          "wgsl": 6331356818663094509
+        },
+        "checkedSteps": 20,
+        "laws": {
+          "identical": true
+        },
+        "lawMonitor": {
+          "identical": {
+            "firstFailedStep": null,
+            "samples": 20
+          }
+        },
+        "verified": [
+          "TypedDecl",
+          "ParIR",
+          "AuditWasm",
+          "Wasmtime",
+          "Apple M4"
+        ],
+        "wasmModelProof": false,
+        "wgslExecutionProof": false
+      }
+    }
+  },
+  "fixedPose": {
+    "desk": {
+      "from": "frontier-20261215-northlight-flux.json",
+      "before": {
+        "adapter": {
+          "backend": "Metal",
+          "deviceType": "IntegratedGpu",
+          "name": "Apple M4"
+        },
+        "artifactHash": 6290651379362883723,
+        "authoredFilm": true,
+        "bytesCompared": 1769472,
+        "camera": [
+          0,
+          302,
+          0,
+          0,
+          168,
+          0,
+          0,
+          1010
+        ],
+        "deltaLsb": 0,
+        "eyeLimit": 8192,
+        "filmEntry": "gallery_pixel",
+        "filmHeight": 1024,
+        "filmPlanChecked": true,
+        "filmRegisters": 39381,
+        "filmStateBytes": 2490368,
+        "filmStateHash": 4806342086418421905,
+        "filmStateOffset": 65536,
+        "format": "rgba8",
+        "frameHash": 6290651379362883723,
+        "gpuSetupUs": 572501,
+        "gpuThroughReadbackUs": 138575,
+        "height": 576,
+        "losMaxSteps": 32,
+        "normBits": 64,
+        "parIRExecuted": false,
+        "readbackFormat": "rgb8",
+        "rotorLimit": 2097152,
+        "scanoutCert": true,
+        "shaderHash": 13274258272240534738,
+        "shape": "gallery",
+        "sramBudget": 1792,
+        "viewUniform": true,
+        "warmReadbacks": {
+          "count": 20,
+          "maxUs": 141111,
+          "p50Us": 139976,
+          "p95Us": 140242,
+          "p99Us": 141111,
+          "sampleColumns": [
+            "throughReadbackUs",
+            "throughComparisonUs"
+          ],
+          "samples": [
+            [
+              121631,
+              139853
+            ],
+            [
+              121696,
+              140140
+            ],
+            [
+              121436,
+              139407
+            ],
+            [
+              121766,
+              139725
+            ],
+            [
+              121635,
+              139846
+            ],
+            [
+              121730,
+              139911
+            ],
+            [
+              121627,
+              139875
+            ],
+            [
+              121819,
+              140046
+            ],
+            [
+              121928,
+              140151
+            ],
+            [
+              121715,
+              139976
+            ],
+            [
+              121785,
+              140012
+            ],
+            [
+              121746,
+              139959
+            ],
+            [
+              122009,
+              140242
+            ],
+            [
+              121636,
+              139883
+            ],
+            [
+              121654,
+              139862
+            ],
+            [
+              122070,
+              141111
+            ],
+            [
+              121771,
+              140031
+            ],
+            [
+              121870,
+              140172
+            ],
+            [
+              121806,
+              140013
+            ],
+            [
+              121761,
+              139986
+            ]
+          ],
+          "scope": "fixed verified input, snapshot and pose upload when bound, render, CPU readback, exact byte comparison",
+          "totalUs": 2800221
+        },
+        "wasmExecuted": true,
+        "wasmtime": {
+          "binaryRoundtrip": true,
+          "compileUs": 363597,
+          "executeUs": 3407921,
+          "executionProof": false,
+          "fuel": 603215407234,
+          "instances": 8,
+          "moduleHash": 14388779349583826480,
+          "pagesPerInstance": 39,
+          "payloadHash": 6290651379362883723,
+          "rowBytes": 4096,
+          "rowPages": 1,
+          "rows": 576,
+          "snapshotPages": 38
+        },
+        "wgslExecutionProof": false,
+        "width": 1024
+      },
+      "after": {
+        "adapter": {
+          "backend": "Metal",
+          "deviceType": "IntegratedGpu",
+          "name": "Apple M4"
+        },
+        "artifactHash": 6290651379362883723,
+        "authoredFilm": true,
+        "bytesCompared": 1769472,
+        "camera": [
+          0,
+          302,
+          0,
+          0,
+          168,
+          0,
+          0,
+          1010
+        ],
+        "deltaLsb": 0,
+        "eyeLimit": 8192,
+        "filmEntry": "gallery_pixel",
+        "filmHeight": 1024,
+        "filmPlanChecked": true,
+        "filmRegisters": 40365,
+        "filmStateBytes": 2490368,
+        "filmStateHash": 4806342086418421905,
+        "filmStateOffset": 65536,
+        "format": "rgba8",
+        "frameHash": 6290651379362883723,
+        "gpuSetupUs": 2893414,
+        "gpuThroughReadbackUs": 109601,
+        "height": 576,
+        "losMaxSteps": 32,
+        "normBits": 64,
+        "parIRExecuted": false,
+        "readbackFormat": "rgb8",
+        "rotorLimit": 2097152,
+        "scanoutCert": true,
+        "shaderHash": 5091176173897358541,
+        "shape": "gallery",
+        "sramBudget": 1792,
+        "viewUniform": true,
+        "warmReadbacks": {
+          "count": 20,
+          "maxUs": 121633,
+          "p50Us": 119021,
+          "p95Us": 120148,
+          "p99Us": 121633,
+          "sampleColumns": [
+            "throughReadbackUs",
+            "throughComparisonUs"
+          ],
+          "samples": [
+            [
+              101303,
+              120099
+            ],
+            [
+              103562,
+              121633
+            ],
+            [
+              101899,
+              120148
+            ],
+            [
+              100920,
+              119145
+            ],
+            [
+              100952,
+              119184
+            ],
+            [
+              100925,
+              119144
+            ],
+            [
+              100711,
+              118925
+            ],
+            [
+              100696,
+              118948
+            ],
+            [
+              100903,
+              118990
+            ],
+            [
+              100092,
+              118337
+            ],
+            [
+              100509,
+              118719
+            ],
+            [
+              100612,
+              118866
+            ],
+            [
+              100830,
+              119054
+            ],
+            [
+              100722,
+              118937
+            ],
+            [
+              100839,
+              119134
+            ],
+            [
+              100909,
+              119103
+            ],
+            [
+              100744,
+              118956
+            ],
+            [
+              100824,
+              119021
+            ],
+            [
+              100768,
+              119004
+            ],
+            [
+              100836,
+              119104
+            ]
+          ],
+          "scope": "fixed verified input, snapshot and pose upload when bound, render, CPU readback, exact byte comparison",
+          "totalUs": 2384474
+        },
+        "wasmExecuted": true,
+        "wasmtime": {
+          "binaryRoundtrip": true,
+          "compileUs": 450428,
+          "executeUs": 1635007,
+          "executionProof": false,
+          "fuel": 375039148642,
+          "instances": 8,
+          "moduleHash": 9184399793851052458,
+          "pagesPerInstance": 39,
+          "payloadHash": 6290651379362883723,
+          "rowBytes": 4096,
+          "rowPages": 1,
+          "rows": 576,
+          "snapshotPages": 38
+        },
+        "wgslExecutionProof": false,
+        "width": 1024
+      },
+      "rgbSha256": "34dc8c4e493532990be08f37943a50e94c6efd5ba4dde0951627e8d892d51ba7"
+    },
+    "light": {
+      "from": "frontier-20261215-northlight-flux.json",
+      "before": {
+        "adapter": {
+          "backend": "Metal",
+          "deviceType": "IntegratedGpu",
+          "name": "Apple M4"
+        },
+        "artifactHash": 6326719135912441633,
+        "authoredFilm": true,
+        "bytesCompared": 1769472,
+        "camera": [
+          0,
+          302,
+          0,
+          0,
+          168,
+          0,
+          0,
+          1010
+        ],
+        "deltaLsb": 0,
+        "eyeLimit": 8192,
+        "filmEntry": "gallery_pixel",
+        "filmHeight": 1024,
+        "filmPlanChecked": true,
+        "filmRegisters": 39381,
+        "filmStateBytes": 2490368,
+        "filmStateHash": 12253779321885228863,
+        "filmStateOffset": 65536,
+        "format": "rgba8",
+        "frameHash": 6326719135912441633,
+        "gpuSetupUs": 568768,
+        "gpuThroughReadbackUs": 99072,
+        "height": 576,
+        "losMaxSteps": 32,
+        "normBits": 64,
+        "parIRExecuted": false,
+        "readbackFormat": "rgb8",
+        "rotorLimit": 2097152,
+        "scanoutCert": true,
+        "shaderHash": 13274258272240534738,
+        "shape": "gallery",
+        "sramBudget": 1792,
+        "viewUniform": true,
+        "warmReadbacks": {
+          "count": 20,
+          "maxUs": 107079,
+          "p50Us": 106835,
+          "p95Us": 107010,
+          "p99Us": 107079,
+          "sampleColumns": [
+            "throughReadbackUs",
+            "throughComparisonUs"
+          ],
+          "samples": [
+            [
+              88717,
+              106969
+            ],
+            [
+              88701,
+              106932
+            ],
+            [
+              88629,
+              106887
+            ],
+            [
+              88560,
+              106805
+            ],
+            [
+              88843,
+              107079
+            ],
+            [
+              88594,
+              106861
+            ],
+            [
+              88574,
+              106823
+            ],
+            [
+              88684,
+              106942
+            ],
+            [
+              88636,
+              106863
+            ],
+            [
+              88532,
+              106785
+            ],
+            [
+              88493,
+              106741
+            ],
+            [
+              88496,
+              106739
+            ],
+            [
+              88517,
+              106753
+            ],
+            [
+              88591,
+              106835
+            ],
+            [
+              88612,
+              106868
+            ],
+            [
+              88767,
+              107010
+            ],
+            [
+              88564,
+              106852
+            ],
+            [
+              88507,
+              106801
+            ],
+            [
+              88507,
+              106758
+            ],
+            [
+              88470,
+              106749
+            ]
+          ],
+          "scope": "fixed verified input, snapshot and pose upload when bound, render, CPU readback, exact byte comparison",
+          "totalUs": 2137068
+        },
+        "wasmExecuted": true,
+        "wasmtime": {
+          "binaryRoundtrip": true,
+          "compileUs": 358128,
+          "executeUs": 2468994,
+          "executionProof": false,
+          "fuel": 411517238165,
+          "instances": 8,
+          "moduleHash": 14388779349583826480,
+          "pagesPerInstance": 39,
+          "payloadHash": 6326719135912441633,
+          "rowBytes": 4096,
+          "rowPages": 1,
+          "rows": 576,
+          "snapshotPages": 38
+        },
+        "wgslExecutionProof": false,
+        "width": 1024
+      },
+      "after": {
+        "adapter": {
+          "backend": "Metal",
+          "deviceType": "IntegratedGpu",
+          "name": "Apple M4"
+        },
+        "artifactHash": 6326719135912441633,
+        "authoredFilm": true,
+        "bytesCompared": 1769472,
+        "camera": [
+          0,
+          302,
+          0,
+          0,
+          168,
+          0,
+          0,
+          1010
+        ],
+        "deltaLsb": 0,
+        "eyeLimit": 8192,
+        "filmEntry": "gallery_pixel",
+        "filmHeight": 1024,
+        "filmPlanChecked": true,
+        "filmRegisters": 40365,
+        "filmStateBytes": 2490368,
+        "filmStateHash": 12253779321885228863,
+        "filmStateOffset": 65536,
+        "format": "rgba8",
+        "frameHash": 6326719135912441633,
+        "gpuSetupUs": 586157,
+        "gpuThroughReadbackUs": 89265,
+        "height": 576,
+        "losMaxSteps": 32,
+        "normBits": 64,
+        "parIRExecuted": false,
+        "readbackFormat": "rgb8",
+        "rotorLimit": 2097152,
+        "scanoutCert": true,
+        "shaderHash": 5091176173897358541,
+        "shape": "gallery",
+        "sramBudget": 1792,
+        "viewUniform": true,
+        "warmReadbacks": {
+          "count": 20,
+          "maxUs": 90574,
+          "p50Us": 89997,
+          "p95Us": 90196,
+          "p99Us": 90574,
+          "sampleColumns": [
+            "throughReadbackUs",
+            "throughComparisonUs"
+          ],
+          "samples": [
+            [
+              71822,
+              90095
+            ],
+            [
+              71880,
+              90129
+            ],
+            [
+              71979,
+              90196
+            ],
+            [
+              71769,
+              89997
+            ],
+            [
+              71785,
+              90005
+            ],
+            [
+              71645,
+              89869
+            ],
+            [
+              71590,
+              89834
+            ],
+            [
+              71743,
+              89959
+            ],
+            [
+              71673,
+              89952
+            ],
+            [
+              71899,
+              90121
+            ],
+            [
+              71864,
+              90070
+            ],
+            [
+              71740,
+              89971
+            ],
+            [
+              71720,
+              89965
+            ],
+            [
+              71578,
+              89781
+            ],
+            [
+              72271,
+              90574
+            ],
+            [
+              71881,
+              90110
+            ],
+            [
+              71739,
+              89977
+            ],
+            [
+              71936,
+              90159
+            ],
+            [
+              71850,
+              90084
+            ],
+            [
+              71845,
+              89778
+            ]
+          ],
+          "scope": "fixed verified input, snapshot and pose upload when bound, render, CPU readback, exact byte comparison",
+          "totalUs": 1800645
+        },
+        "wasmExecuted": true,
+        "wasmtime": {
+          "binaryRoundtrip": true,
+          "compileUs": 450541,
+          "executeUs": 1025492,
+          "executionProof": false,
+          "fuel": 242353264709,
+          "instances": 8,
+          "moduleHash": 9184399793851052458,
+          "pagesPerInstance": 39,
+          "payloadHash": 6326719135912441633,
+          "rowBytes": 4096,
+          "rowPages": 1,
+          "rows": 576,
+          "snapshotPages": 38
+        },
+        "wgslExecutionProof": false,
+        "width": 1024
+      },
+      "rgbSha256": "ffd321161bb5d1dfb9d730e4980a9de89e88f02085da565c39eb65a6d9454cba"
+    }
+  },
+  "terrace": {
+    "landing": {
+      "image": "frontier-20261215-transport-landing.png",
+      "pngSha256": "52f296ba7b104352714db6bbc6dad2b90b6f8a3c9c0f606b1584cecac9465064",
+      "rgbSha256": "df14e416dfc2338c4dba303407d39af58d36e53384baf21d63768f178ee5e375",
+      "snapshotSha256": "4eaee1b3eeb5ff837c895aaa288d3c95e2ad28e0c6e95fad87f657d7aeea74e1",
+      "result": {
+        "adapter": {
+          "backend": "Metal",
+          "deviceType": "IntegratedGpu",
+          "name": "Apple M4"
+        },
+        "artifactHash": 9458038205973329446,
+        "authoredFilm": true,
+        "bytesCompared": 995328,
+        "camera": [
+          449,
+          422,
+          1551,
+          0,
+          168,
+          0,
+          0,
+          1010
+        ],
+        "deltaLsb": 0,
+        "eyeLimit": 8192,
+        "filmEntry": "gallery_pixel",
+        "filmHeight": 768,
+        "filmPlanChecked": true,
+        "filmRegisters": 40365,
+        "filmStateBytes": 2490368,
+        "filmStateHash": 15816451293131387746,
+        "filmStateOffset": 65536,
+        "format": "rgba8",
+        "frameHash": 9458038205973329446,
+        "gpuSetupUs": 2882889,
+        "gpuThroughReadbackUs": 61292,
+        "height": 432,
+        "losMaxSteps": 32,
+        "normBits": 64,
+        "parIRExecuted": false,
+        "readbackFormat": "rgb8",
+        "rotorLimit": 2097152,
+        "scanoutCert": true,
+        "shaderHash": 16716548276430115327,
+        "shape": "gallery",
+        "sramBudget": 1792,
+        "viewUniform": true,
+        "wasmExecuted": true,
+        "wasmtime": {
+          "binaryRoundtrip": true,
+          "compileUs": 455516,
+          "executeUs": 722416,
+          "executionProof": false,
+          "fuel": 212669790781,
+          "instances": 8,
+          "moduleHash": 3837689795204691610,
+          "pagesPerInstance": 39,
+          "payloadHash": 9458038205973329446,
+          "rowBytes": 3072,
+          "rowPages": 1,
+          "rows": 432,
+          "snapshotPages": 38
+        },
+        "wgslExecutionProof": false,
+        "width": 768
+      }
+    },
+    "reverse": {
+      "image": "frontier-20261215-transport-reverse.png",
+      "pngSha256": "ff9d7e383d085eee688ab7fd5d955c785efe6f930090b61c1dd3c538e539c876",
+      "rgbSha256": "0fd72796351bd80863805c55229a550e248185ddc65b0814e45c7469be0901d4",
+      "snapshotSha256": "6b22189f2df1e62c7ea6876c2ed13ba66aa66a9ce9cd8e5dc4b8f931dc840849",
+      "result": {
+        "adapter": {
+          "backend": "Metal",
+          "deviceType": "IntegratedGpu",
+          "name": "Apple M4"
+        },
+        "artifactHash": 7137753151311890203,
+        "authoredFilm": true,
+        "bytesCompared": 995328,
+        "camera": [
+          449,
+          422,
+          1551,
+          0,
+          -6,
+          1014,
+          -44,
+          -129
+        ],
+        "deltaLsb": 0,
+        "eyeLimit": 8192,
+        "filmEntry": "gallery_pixel",
+        "filmHeight": 768,
+        "filmPlanChecked": true,
+        "filmRegisters": 40365,
+        "filmStateBytes": 2490368,
+        "filmStateHash": 10810749560002959693,
+        "filmStateOffset": 65536,
+        "format": "rgba8",
+        "frameHash": 7137753151311890203,
+        "gpuSetupUs": 586439,
+        "gpuThroughReadbackUs": 80785,
+        "height": 432,
+        "losMaxSteps": 32,
+        "normBits": 64,
+        "parIRExecuted": false,
+        "readbackFormat": "rgb8",
+        "rotorLimit": 2097152,
+        "scanoutCert": true,
+        "shaderHash": 16716548276430115327,
+        "shape": "gallery",
+        "sramBudget": 1792,
+        "viewUniform": true,
+        "wasmExecuted": true,
+        "wasmtime": {
+          "binaryRoundtrip": true,
+          "compileUs": 455974,
+          "executeUs": 833479,
+          "executionProof": false,
+          "fuel": 239297713418,
+          "instances": 8,
+          "moduleHash": 9076982469371558239,
+          "pagesPerInstance": 39,
+          "payloadHash": 7137753151311890203,
+          "rowBytes": 3072,
+          "rowPages": 1,
+          "rows": 432,
+          "snapshotPages": 38
+        },
+        "wgslExecutionProof": false,
+        "width": 768
+      }
+    },
+    "path": {
+      "image": "frontier-20261215-transport-path.png",
+      "pngSha256": "ec8fda7dcbdbf9bb5d0cfb15ae43c3dd26f81dd81ecef3239e7f0dc986177ba0",
+      "rgbSha256": "e03e44490413db55b5a1b1f5f126b6406ac07a64ce084669c8632e30a2d7f52e",
+      "snapshotSha256": "68ba8ba2a536affa1694b20621fcc50778ab011d361ab1da48aa8ec706f2d267",
+      "result": {
+        "adapter": {
+          "backend": "Metal",
+          "deviceType": "IntegratedGpu",
+          "name": "Apple M4"
+        },
+        "artifactHash": 9300752341171210123,
+        "authoredFilm": true,
+        "bytesCompared": 995328,
+        "camera": [
+          449,
+          95,
+          2656,
+          0,
+          168,
+          0,
+          0,
+          1010
+        ],
+        "deltaLsb": 0,
+        "eyeLimit": 8192,
+        "filmEntry": "gallery_pixel",
+        "filmHeight": 768,
+        "filmPlanChecked": true,
+        "filmRegisters": 40365,
+        "filmStateBytes": 2490368,
+        "filmStateHash": 5457177566874566491,
+        "filmStateOffset": 65536,
+        "format": "rgba8",
+        "frameHash": 9300752341171210123,
+        "gpuSetupUs": 591503,
+        "gpuThroughReadbackUs": 79442,
+        "height": 432,
+        "losMaxSteps": 32,
+        "normBits": 64,
+        "parIRExecuted": false,
+        "readbackFormat": "rgb8",
+        "rotorLimit": 2097152,
+        "scanoutCert": true,
+        "shaderHash": 16716548276430115327,
+        "shape": "gallery",
+        "sramBudget": 1792,
+        "viewUniform": true,
+        "wasmExecuted": true,
+        "wasmtime": {
+          "binaryRoundtrip": true,
+          "compileUs": 466524,
+          "executeUs": 1029387,
+          "executionProof": false,
+          "fuel": 265308886616,
+          "instances": 8,
+          "moduleHash": 2638756156729744937,
+          "pagesPerInstance": 39,
+          "payloadHash": 9300752341171210123,
+          "rowBytes": 3072,
+          "rowPages": 1,
+          "rows": 432,
+          "snapshotPages": 38
+        },
+        "wgslExecutionProof": false,
+        "width": 768
+      }
+    },
+    "waterline": {
+      "image": "frontier-20261215-transport-waterline.png",
+      "pngSha256": "7678b60cd169438c032916eed783d6e1641a23e0576e1faaa643c067d355e60e",
+      "rgbSha256": "1e7ecf06671a287cf2a38b9fe16275eabbe588c16c59e9812adcede91390220e",
+      "snapshotSha256": "ecd152aa52fe0b350a6dac188c87cf1eed6681cc72d6f30c1eb139831bb68b15",
+      "result": {
+        "adapter": {
+          "backend": "Metal",
+          "deviceType": "IntegratedGpu",
+          "name": "Apple M4"
+        },
+        "artifactHash": 4949119721719809255,
+        "authoredFilm": true,
+        "bytesCompared": 995328,
+        "camera": [
+          449,
+          95,
+          2656,
+          0,
+          -158,
+          431,
+          -75,
+          -912
+        ],
+        "deltaLsb": 0,
+        "eyeLimit": 8192,
+        "filmEntry": "gallery_pixel",
+        "filmHeight": 768,
+        "filmPlanChecked": true,
+        "filmRegisters": 40365,
+        "filmStateBytes": 2490368,
+        "filmStateHash": 468909689878053735,
+        "filmStateOffset": 65536,
+        "format": "rgba8",
+        "frameHash": 4949119721719809255,
+        "gpuSetupUs": 592184,
+        "gpuThroughReadbackUs": 76492,
+        "height": 432,
+        "losMaxSteps": 32,
+        "normBits": 64,
+        "parIRExecuted": false,
+        "readbackFormat": "rgb8",
+        "rotorLimit": 2097152,
+        "scanoutCert": true,
+        "shaderHash": 16716548276430115327,
+        "shape": "gallery",
+        "sramBudget": 1792,
+        "viewUniform": true,
+        "wasmExecuted": true,
+        "wasmtime": {
+          "binaryRoundtrip": true,
+          "compileUs": 470176,
+          "executeUs": 902155,
+          "executionProof": false,
+          "fuel": 245498500754,
+          "instances": 8,
+          "moduleHash": 10763181416707807772,
+          "pagesPerInstance": 39,
+          "payloadHash": 4949119721719809255,
+          "rowBytes": 3072,
+          "rowPages": 1,
+          "rows": 432,
+          "snapshotPages": 38
+        },
+        "wgslExecutionProof": false,
+        "width": 768
+      }
+    },
+    "shore": {
+      "image": "frontier-20261215-transport-shore.png",
+      "pngSha256": "42dd79ac5ef7e22218309f19a718ae96ef74fb27200db46da9adebd7d8b9f409",
+      "rgbSha256": "af734cde84101c2275cfd9533f4917f1c1bc1219bf6d92109d0f1142ee14cce8",
+      "snapshotSha256": "0e4b457b3538ebb99e5bad13d0969daf86e495c15ebd526d98d2d3793e4f4b20",
+      "result": {
+        "adapter": {
+          "backend": "Metal",
+          "deviceType": "IntegratedGpu",
+          "name": "Apple M4"
+        },
+        "artifactHash": 9066661166183747504,
+        "authoredFilm": true,
+        "bytesCompared": 995328,
+        "camera": [
+          449,
+          69,
+          4499,
+          0,
+          168,
+          0,
+          0,
+          1010
+        ],
+        "deltaLsb": 0,
+        "eyeLimit": 8192,
+        "filmEntry": "gallery_pixel",
+        "filmHeight": 768,
+        "filmPlanChecked": true,
+        "filmRegisters": 40365,
+        "filmStateBytes": 2490368,
+        "filmStateHash": 4275361419247149193,
+        "filmStateOffset": 65536,
+        "format": "rgba8",
+        "frameHash": 9066661166183747504,
+        "gpuSetupUs": 589862,
+        "gpuThroughReadbackUs": 73395,
+        "height": 432,
+        "losMaxSteps": 32,
+        "normBits": 64,
+        "parIRExecuted": false,
+        "readbackFormat": "rgb8",
+        "rotorLimit": 2097152,
+        "scanoutCert": true,
+        "shaderHash": 16716548276430115327,
+        "shape": "gallery",
+        "sramBudget": 1792,
+        "viewUniform": true,
+        "wasmExecuted": true,
+        "wasmtime": {
+          "binaryRoundtrip": true,
+          "compileUs": 463738,
+          "executeUs": 908750,
+          "executionProof": false,
+          "fuel": 232150691148,
+          "instances": 8,
+          "moduleHash": 4501901369412009805,
+          "pagesPerInstance": 39,
+          "payloadHash": 9066661166183747504,
+          "rowBytes": 3072,
+          "rowPages": 1,
+          "rows": 432,
+          "snapshotPages": 38
+        },
+        "wgslExecutionProof": false,
+        "width": 768
+      }
+    }
+  },
+  "inputRuns": {
+    "columns": [
+      "ticks",
+      "strafe",
+      "forward",
+      "turn",
+      "tilt",
+      "buttons",
+      "sampleAfterRun"
+    ],
+    "trailingOmissions": "zero or absent",
+    "runs": [
+      [
+        5057
+      ],
+      [
+        11,
+        4096
+      ],
+      [
+        2
+      ],
+      [
+        32,
+        0,
+        4096
+      ],
+      [
+        2,
+        0,
+        0,
+        0,
+        0,
+        0,
+        "latch"
+      ],
+      [
+        1,
+        0,
+        0,
+        0,
+        0,
+        4
+      ],
+      [
+        11,
+        0,
+        0,
+        0,
+        0,
+        0,
+        "open"
+      ],
+      [
+        14,
+        0,
+        4096
+      ],
+      [
+        2,
+        0,
+        0,
+        0,
+        0,
+        0,
+        "landing"
+      ],
+      [
+        1,
+        0,
+        0,
+        35430,
+        -2544,
+        0,
+        "reverse"
+      ],
+      [
+        1,
+        0,
+        0,
+        -35430,
+        2544
+      ],
+      [
+        27,
+        0,
+        4096
+      ],
+      [
+        2,
+        0,
+        0,
+        0,
+        0,
+        0,
+        "path"
+      ],
+      [
+        1,
+        0,
+        0,
+        -9216,
+        144,
+        0,
+        "waterline"
+      ],
+      [
+        1,
+        0,
+        0,
+        9216,
+        -144
+      ],
+      [
+        45,
+        0,
+        4096
+      ],
+      [
+        2,
+        0,
+        0,
+        0,
+        0,
+        0,
+        "shore"
+      ]
+    ]
+  }
+}

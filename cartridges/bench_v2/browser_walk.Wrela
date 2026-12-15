@@ -1,0 +1,1820 @@
+import "std/delta_flux.Wrela" as Flux;
+import "std/branch.Wrela" as Branch;
+import "std/materials/bark_128.Wrela" as Bark;
+import "std/materials/soil_128.Wrela" as Soil;
+import "std/materials/rock_64.Wrela" as Rock;
+import "std/materials/walnut_256.Wrela" as Wood;
+import "std/first_person.Wrela" as View<Visitor>;
+import "phase40_watershed.Wrela" as Valley;
+
+// Northlight in 1/256 m units. The table faces the glazed north corner.
+// The level landing faces the foot of the alder on the bank.
+world BrowserWalk {
+  index Visitor = fin(1);
+  clock fast = @1x;
+  channel strafe[cap: 4] : i32 @input;
+  channel forward[cap: 4] : i32 @input;
+  channel turn[cap: 4] : i32 @input;
+  channel tilt[cap: 4] : i32 @input;
+  channel buttons[cap: 4] : i32 @input;
+
+  // The world-scale survey origin is the seating footprint. The stone
+  // deck ends at z=1620. The north ramp drops 96/247 at the same rotor
+  // as the physical surface. A visitor retains the address of its site.
+  // Keep the support point behind the desk while the eye leans over
+  // the page. Returning to the chair moves the head over several
+  // ticks. Turning by hand immediately interrupts the orientation.
+  field lean[Visitor] : i32 = 0 @world;
+  field reading[Visitor] : i32 = 0 @world;
+  field centering[Visitor] : i32 = 0 @world;
+  field lift[Visitor] : i32 = 0 @world;
+  // A finite 60 Wh desk supply. One tick supplies at most 300 mJ
+  // (6 W at 20 Hz). The lamp exports light across this ledger's
+  // boundary and loses heat to the room. Store fractions of a mJ
+  // as decimal numerators until an integral emission is possible.
+  field lamp_charge[Visitor] : i32 = 216000000 @world;
+  field lamp_switch[Visitor] : i32 = 0 @world;
+  field lamp_light[Visitor] : i32 = 0 @world;
+  field lamp_residue[Visitor] : i32 = 0 @world;
+  field lamp_out[Visitor] : i32 = 0 @world;
+  field lamp_core[Visitor] : i32 = 0 @world;
+  field lamp_room[Visitor] : i32 = 0 @world;
+  field survey[Visitor] : idx<Valley__Cell> = 3867 @world;
+  field latched_open[Visitor] : i32 = 0 @world;
+  field opening[Visitor] : i32 = 0 @world;
+  step sash_centre(opening:i32)->i32 { 530-opening }
+  step sash_contact(x:i32,z:i32,opening:i32)->bool {
+    abs(z-1040)<=60 && abs(x-sash_centre(opening))<=226
+  }
+  step grade(x:i32,z:i32,bed:i32)->i32 {
+    let ramp = abs(x-450)<=210 && z>1620 && z<=2480;
+    if Valley__covered(x,z) { 0 } else {
+      if ramp { max(bed,(-96*(z-1620))/247) } else { bed }
+    }
+  }
+
+  // The walking hull is expanded by 48 raw units. The two orthogonal
+  // sweeps start at the centre and stop one unit short of contact.
+  shape hull(p: vec3<fix16>) -> fix16 {
+    let desk = box(336, 512, 175) @ move(0, 256, 244);
+    let west = box(76, 512, 976) @ move(-880, 256, 216);
+    let east = box(76, 512, 976) @ move(880, 256, 216);
+    let back = box(920, 512, 76) @ move(0, 256, -584);
+    let wall = box(679, 512, 72) @ move(-277, 256, 1056);
+    let jamb = box(149, 512, 72) @ move(807, 256, 1056);
+    eval(desk | west | east | back | wall | jamb, p);
+  }
+
+  // The primary view and the collision hull share the door centre and
+  // the same datum. The authored film intersects the glazing in front
+  // of the room shell and tests the mobile sash against the same track.
+  shape gallery(p: vec3<fix16>) -> fix16 {
+    let slab = box(908, 34, 820) @ move(0, -34, 236);
+    let deck = box(986, 33, 282) @ move(0, -33, 1338);
+    let back = box(908, 404, 28) @ move(0, 404, -584);
+    let east = box(28, 404, 820) @ move(880, 404, 236);
+    let ceiling = box(1036, 15, 962) @ move(0, 824, 242);
+    let fascia = box(1042, 6, 972) @ move(0, 846, 242);
+    let ribs = (box(884, 12, 6) @ rep(65536, 65536, 40))
+      & (box(880, 16, 826) @ move(0, 801, 236));
+    let frames = (box(4, 402, 8) @ rep(411, 65536, 65536) @ move(-57, 402, 1056))
+      & (box(623, 405, 10) @ move(-262, 404, 1056));
+    let west = (box(8, 402, 4) @ rep(65536, 65536, 410) @ move(-880, 402, 236))
+      & (box(10, 405, 826) @ move(-880, 404, 236));
+    let track = box(880, 3, 10) @ move(0, 3, 1056);
+    let reveal = box(880, 10, 10) @ move(0, 798, 1056);
+    let post = box(5,402,8) @ move(706,402,1056);
+    let ramp = box(210,24,478) @ rotor(3,0,0,16) @ move(450,-193,2050);
+    let spread = box(288, 8, 127) @ move(0, 183, 244);
+    let legs = (box(8, 89, 96) @ rep(476, 65536, 65536) @ move(238, 89, 244))
+      & (box(260, 90, 113) @ move(0, 89, 244));
+    let edge = box(274, 7, 112) @ move(0, 173, 244);
+    let cover = box(65, 1, 44) @ move(-9, 192, 194);
+    let sheets = box(62, 3, 41) @ move(-9, 196, 194)
+      \ (box(1, 4, 48) @ move(-9, 199, 194));
+    let pen = box(2, 2, 23) @ rotor(0, 1, 0, 14) @ move(67, 193, 191);
+    let stack = box(38, 9, 31) @ move(-159, 200, 292);
+    let journal = box(36, 6, 29) @ rotor(0, 1, 0, 16) @ move(-162, 215, 286);
+    // Survey sphere on a plinth. Its exposed silhouette is the editable
+    // witness used by the browser save-to-verdict regression.
+    let foot = box(33,4,26) @ move(-169,195,167);
+    let switch_pad = box(6,2,6) @ move(-145,200,148);
+    let shaft = box(3,83,3) @ move(-183,281,184);
+    let arm = box(26,3,3) @ move(-158,362,184);
+    let elbow = box(3,3,26) @ move(-138,362,207);
+    let socket = box(8,11,8) @ move(-138,354,229);
+    let shade = ((sphere(49) \ sphere(46)) & (box(52,30,52) @ move(0,30,0)))
+                  @ move(-138,301,229);
+    let lens = (sphere(18) & (box(24,13,24) @ move(0,-5,0))) @ move(-138,306,229);
+    let lamp = foot | switch_pad | shaft | arm | elbow | socket | shade | lens;
+    let plinth = box(54, 5, 46) @ move(128, 196, 287);
+    let collar = box(15, 8, 15) @ move(128, 209, 287);
+    let specimen = sphere(38) @ move(128, 250, 287);
+    let room = slab | deck | back | east | ceiling | fascia | ribs;
+    let glazing = frames | west | track | reveal | post | ramp;
+    let furniture = spread | legs | edge | sheets | cover | pen | stack | journal;
+    let instrument = plinth | collar | specimen | lamp;
+    eval(room | glazing | furniture | instrument, p);
+  }
+
+  field surface_height[Valley__Cell] : i32 = -1632 @world;
+
+  // A single source-clock chart. Walking indexes snapshots held at
+  // each stake, so changing the visitor address never resamples the
+  // terrain from a different activation.
+  dynamics terrain_contact @Valley__deep (locality: 0, rewind: none) {
+    for c: Valley__Cell {
+      store surface_height[c] = Valley__rock[c]+Valley__soil[c]+Valley__ice[c]-Valley__datum();
+    }
+  }
+
+  // Substep of the shutter in the same committed history as the water.
+  // The first 20 Hz activation publishes sample zero of deep interval zero.
+  index Exposure = fin(1);
+  field exposure_tick[Exposure] : i32 = 65535 @world;
+  dynamics sample_time @fast (locality: 0, rewind: none) {
+    for i: Exposure {
+      store exposure_tick[i] = (exposure_tick[i]+1)&65535;
+    }
+  }
+
+  dynamics drive @fast (locality: 0, rewind: none) {
+    pop lateral = strafe;
+    pop onward = forward;
+    pop yaw_delta = turn;
+    pop pitch_delta = tilt;
+    pop keys = buttons;
+    for a: Visitor {
+      let side = clamp(lateral, -4096, 4096);
+      let along = clamp(onward, -4096, 4096);
+      let walking=side!=0 || along!=0;
+      let feet=View__z[a]-lean[a];
+      let chair=abs(View__x[a])<=86 && abs(feet)<=68;
+      let sit=chair && !walking && (keys&2)!=0;
+      let seated=if walking { 0 } else { if sit { 1-View__seated[a] } else { View__seated[a] } };
+      let toggle=chair && seated==1 && (keys&4)!=0;
+      let read_page=if seated==0 { 0 } else { if toggle { 1-reading[a] } else { reading[a] } };
+      let align=if seated==0 || yaw_delta!=0 || pitch_delta!=0 { 0 } else {
+        if sit || toggle { 12 } else { centering[a] }
+      };
+      let yaw_error=((32768-View__yaw[a])&65535)-32768;
+      let heading=if align>0 { clamp(yaw_error,-3072,3072) } else { yaw_delta };
+      let target_pitch=if read_page==1 { 8112 } else { 3456 };
+      let nod=if align>0 { clamp(target_pitch-View__pitch[a],-1968,1968) } else { pitch_delta };
+      let theta = (View__yaw[a] + heading) & 65535;
+      let phi = clamp(View__pitch[a] + clamp(nod,-32768,32768),-16020,16020);
+      store centering[a]=max(0,align-1);
+      store reading[a]=read_page;
+      store View__seated[a]=seated;
+      store View__yaw[a] = theta;
+      store View__pitch[a] = phi;
+      let speed = View__gain(side,along,keys);
+      let sine_yaw = View__sine(theta);
+      let cosine_yaw = View__sine(theta + 16384);
+      let vx = View__scaled(side*cosine_yaw + along*sine_yaw, speed);
+      let vz = View__scaled(along*cosine_yaw - side*sine_yaw, speed);
+      let ux = View__blend(View__last_x[a], vx);
+      let uz = View__blend(View__last_z[a], vz);
+      store View__last_x[a] = vx;
+      store View__last_z[a] = vz;
+      store View__dx[a] = View__blend(View__speed_x[a], ux);
+      store View__dz[a] = View__blend(View__speed_z[a], uz);
+      store View__speed_x[a] = ux;
+      store View__speed_z[a] = uz;
+      // Reach is measured from the seat or feet, never the viewport.
+      let hand_x=View__x[a]+145;
+      let hand_z=View__z[a]-lean[a]-148;
+      let touch=(keys&8)!=0 && hand_x*hand_x+hand_z*hand_z<=52900;
+      let wanted=if touch { 1-lamp_switch[a] } else { lamp_switch[a] };
+      let debit=if wanted==1 { min(300,lamp_charge[a]) } else { 0 };
+      let accrued=lamp_residue[a]+debit*3;
+      let optical=accrued/10;
+      let exchange=lamp_core[a]>>11;
+      store lamp_switch[a]=wanted;
+      store lamp_charge[a]=lamp_charge[a]-debit;
+      store lamp_residue[a]=accrued-optical*10;
+      store lamp_light[a]=optical;
+      store lamp_out[a]=lamp_out[a]+optical;
+      store lamp_core[a]=lamp_core[a]+debit-optical-exchange;
+      store lamp_room[a]=lamp_room[a]+exchange;
+      // F controls the actual pane from either side. It stops when
+      // the next position would overlap the visitor's footprint.
+      let request = (keys&4)!=0 && abs(View__z[a]-1040)<=672 && abs(View__x[a]-530)<=502;
+      let target=if request { 1-latched_open[a] } else { latched_open[a] };
+      let next=clamp(opening[a]+(if target==1 { 32 } else { -32 }),0,352);
+      store latched_open[a]=target;
+      store opening[a]=if sash_contact(View__x[a],View__z[a],next) { opening[a] } else { next };
+    }
+  }
+
+
+  // Three nested world-space diffuse charts. Each outgoing coefficient
+  // advances one cell per activation. Cross-clock reads use the last
+  // published source, including the sky exposure from the watershed.
+  index Grove = morton3d(4);
+  index Hall = morton3d(4);
+  index Study = morton3d(4);
+  clock slow = @16x;
+  clock med = @4x;
+  field grove_origin[Grove] : idx<Valley__Cell> = 3867 @Valley__deep @world;
+  field hall_origin[Hall] : idx<Grove> = 0 @med @world;
+  field study_origin[Study] : idx<Hall> = 0 @fast @world;
+  field pane_actor[Hall] : idx<Visitor> = 0 @med @world;
+  field bulb_actor[Study] : idx<Visitor> = 0 @fast @world;
+  field sky_in[Grove] : i32 = 0 @world;
+  field hall_aperture[Hall] : i32 = 0 @world;
+  field grove_packet[Grove] : i32 = 0 @world;
+  field grove_change[Grove] : i32 = 0 @world;
+  field grove_light[Grove] : i32 = 0 @world;
+  field hall_packet[Hall] : i32 = 0 @world;
+  field hall_change[Hall] : i32 = 0 @world;
+  field hall_light[Hall] : i32 = 0 @world;
+  field study_packet[Study] : i32 = 0 @world;
+  field study_change[Study] : i32 = 0 @world;
+  field study_light[Study] : i32 = 0 @world;
+
+  // Centres in metres: (-6,-2,2,6), (0,4,8,12), (-4,0,4,8).
+  // Vegetation, the mineral surface and suspension change the amount
+  // and colour of the scattered sky. Occlusion here is a cell average.
+  dynamics skylight @Valley__deep (locality: 0, rewind: none) {
+    for c: Grove {
+      let i=to_i32(c);
+      let x=(Flux__axis(i)<<10)-1536;
+      let y=Flux__axis(i>>1)<<10;
+      let z=(Flux__axis(i>>2)<<10)-1024;
+      let j=index_at(grove_origin[c],((x+28621)>>10)+(((62464-z)>>10)<<6));
+      let bed=surface_height[j];
+      let below=y<bed;
+      let canopy=y<bed+((Valley__tree_cm[j]*655)>>8);
+      let leaves=if canopy { min(172,Valley__leaf_area[j]) } else { 0 };
+      let cloud=clamp((Valley__rain[j]<<4)+Valley__vapour[j]-210,0,135);
+      let amount=(Valley__solar[j]*(256-cloud))>>6;
+      let solar=if below { 0 } else { (amount*(256-leaves))>>8 };
+      let sediment=clamp(Valley__load[j]*12,0,66);
+      let wet=y<=bed+Valley__water[j] && Valley__water[j]>0;
+      let sky=Flux__bands(((solar*(203-(leaves>>2)))>>8)+1,((solar*230)>>8)+2,
+                           ((solar*(255-(leaves>>1)))>>8)+5);
+      store sky_in[c]=if wet { Flux__color(sky,75+sediment,126,143-sediment) } else { sky };
+    }
+  }
+  dynamics grove_scatter @slow (locality: 0, rewind: none) {
+    for cell: Grove {
+      let source=hold(sky_in[cell]);
+      let low=Flux__axis(to_i32(cell)>>1)==0;
+      let material=if low { Flux__bands(104,126,72) } else { Flux__bands(151,170,189) };
+      let emitted=Flux__outgoing(source,grove_light[cell],material);
+      store grove_change[cell]=emitted-grove_packet[cell];
+      store grove_packet[cell]=emitted;
+    }
+  }
+  dynamics grove_propagate @slow (locality: 1, rewind: none) {
+    for cell: Grove {
+      let i=to_i32(cell);
+      let change=Flux__incoming(i,
+        grove_change[index_at(cell,Flux__adjacent(i,1,false))], grove_change[index_at(cell,Flux__adjacent(i,1,true))],
+        grove_change[index_at(cell,Flux__adjacent(i,2,false))], grove_change[index_at(cell,Flux__adjacent(i,2,true))],
+        grove_change[index_at(cell,Flux__adjacent(i,4,false))], grove_change[index_at(cell,Flux__adjacent(i,4,true))]);
+      store grove_light[cell]=grove_light[cell]+change;
+    }
+  }
+
+  // Hall centres x=-832+448i, y=96+192j, z=-272+448k.
+  // A 1.75 m patch sees both the fixed glazing and the moving leaf.
+  // Count the open fraction of the door, the overlap of two panes
+  // and the metal stile. Other cells receive spill through neighbors.
+  step opening_gain(x:i32,shift:i32)->i32 {
+    let left=x-224;
+    let right=x+224;
+    let cut=max(0,min(right,706)-max(left,354));
+    let centre=sash_centre(shift);
+    let sheet=max(0,min(right,centre+176)-max(left,centre-176));
+    let rail=if abs(x-centre+176)<224 { 14 } else { 0 };
+    clamp(207+((cut-sheet)*49)/448-rail,0,256)
+  }
+  // Hold each contributing cell once, then gather on the receiving
+  // clock. A comprehension per reader would repeat 64 copies.
+  field outer_exposure[Grove] : i32 = 0 @world;
+  field shutter[Visitor] : i32 = 0 @world;
+  dynamics hall_receive @med (locality: 0, rewind: none) {
+    for cell: Grove { store outer_exposure[cell]=hold(grove_light[cell]); }
+    for a: Visitor { store shutter[a]=hold(opening[a]); }
+  }
+  dynamics hall_scatter @med (locality: 0, rewind: none) {
+    for cell: Hall {
+      let i=to_i32(cell);
+      let x=Flux__axis(i);
+      let y=Flux__axis(i>>1);
+      let z=Flux__axis(i>>2);
+      let side=if x<2 { 1 } else { 2 };
+      let parent=index_at(hall_origin[cell],Flux__morton(side,(y+2)>>2,2));
+      let sky=outer_exposure[parent];
+      let shift=shutter[pane_actor[cell]];
+      let front=opening_gain(x*448-832,shift);
+      let gain=if z==3 { front } else { if x==0 { 148 } else { 0 } };
+      let source=Flux__color(sky,gain,gain,gain);
+      let floor=y==0;
+      let wood=x==3 || z==0 || y==3;
+      let material=if floor { Flux__bands(127,111,94) } else {
+        if wood { Flux__bands(155,116,85) } else { Flux__bands(208,211,212) }
+      };
+      store hall_aperture[cell]=gain;
+      let emitted=Flux__outgoing(source,hall_light[cell],material);
+      store hall_change[cell]=emitted-hall_packet[cell];
+      store hall_packet[cell]=emitted;
+    }
+  }
+  dynamics hall_propagate @med (locality: 1, rewind: none) {
+    for cell: Hall {
+      let i=to_i32(cell);
+      let change=Flux__incoming(i,
+        hall_change[index_at(cell,Flux__adjacent(i,1,false))], hall_change[index_at(cell,Flux__adjacent(i,1,true))],
+        hall_change[index_at(cell,Flux__adjacent(i,2,false))], hall_change[index_at(cell,Flux__adjacent(i,2,true))],
+        hall_change[index_at(cell,Flux__adjacent(i,4,false))], hall_change[index_at(cell,Flux__adjacent(i,4,true))]);
+      store hall_light[cell]=hall_light[cell]+change;
+    }
+  }
+
+  // Study centres x=-288+192i, y=72+128j, z=-44+192k.
+  // The lamp emission is an angularly limited source. Its incident
+  // coefficient and the inherited sky enter the same bounce equation.
+  step downward(x:i32,y:i32,z:i32,power:i32)->i32 {
+    let u=x+138;
+    let v=299-y;
+    let w=z-229;
+    let range2=u*u+v*v+w*w;
+    let blocked=y<188 && abs(x)<288 && z>117 && z<371;
+    let warm=if blocked || v<=0 { 0 } else { (power*157000)/max(14000,range2) };
+    Flux__bands(warm,(warm*181)>>8,(warm*94)>>8)
+  }
+  field room_exposure[Hall] : i32 = 0 @world;
+  dynamics study_receive @fast (locality: 0, rewind: none) {
+    for cell: Hall { store room_exposure[cell]=hold(hall_light[cell]); }
+  }
+  dynamics study_scatter @fast (locality: 0, rewind: none) {
+    for cell: Study {
+      let i=to_i32(cell);
+      let x=Flux__axis(i);
+      let y=Flux__axis(i>>1);
+      let z=Flux__axis(i>>2);
+      let parent=index_at(study_origin[cell],Flux__morton(if x==0 { 1 } else { 2 },(y*2+1)/3,(z+2)>>1));
+      let ambient=room_exposure[parent];
+      let power=lamp_light[bulb_actor[cell]];
+      let local=downward((x*192)-288,(y<<7)+72,z*192-44,power);
+      let source=Flux__combine(ambient,local);
+      let paper=x==1 && z==1;
+      let material=if y==1 {
+        if paper { Flux__bands(223,215,167) } else { Flux__bands(139,74,38) }
+      } else { Flux__bands(207,206,204) };
+      let emitted=Flux__outgoing(source,study_light[cell],material);
+      store study_change[cell]=emitted-study_packet[cell];
+      store study_packet[cell]=emitted;
+    }
+  }
+  dynamics study_propagate @fast (locality: 1, rewind: none) {
+    for cell: Study {
+      let i=to_i32(cell);
+      let change=Flux__incoming(i,
+        study_change[index_at(cell,Flux__adjacent(i,1,false))], study_change[index_at(cell,Flux__adjacent(i,1,true))],
+        study_change[index_at(cell,Flux__adjacent(i,2,false))], study_change[index_at(cell,Flux__adjacent(i,2,true))],
+        study_change[index_at(cell,Flux__adjacent(i,4,false))], study_change[index_at(cell,Flux__adjacent(i,4,true))]);
+      store study_light[cell]=study_light[cell]+change;
+    }
+  }
+
+  law luminaire @fast {
+    reduce(+,0,for a:Visitor =>
+      if lamp_charge[a]<0 || lamp_charge[a]>216000000 || lamp_core[a]<0 ||
+         lamp_room[a]<0 || lamp_out[a]<0 || lamp_light[a]<0 || lamp_light[a]>90 ||
+         lamp_residue[a]<0 || lamp_residue[a]>9 || lamp_light[a]>lamp_out[a] ||
+         lamp_charge[a]+lamp_out[a]+lamp_core[a]+lamp_room[a]!=216000000
+      { 1 } else { 0 }) == 0;
+  }
+
+  dynamics walk @fast (locality: 0, rewind: none) {
+    for a: Visitor {
+      let feet=View__z[a]-lean[a];
+      let seated=View__seated[a]==1;
+      let down=if seated { 0 } else { 120 };
+      let reach=if reading[a]==1 { 110 } else { 0 };
+      let eye=lean[a]+clamp(reach-lean[a],-11,11);
+      let rise=lift[a]+clamp(down-lift[a],-15,15);
+      let xs = View__signed_axis(View__dx[a]);
+      let zs = View__signed_axis(View__dz[a]);
+      let tx = sdf_raymarch(hull, vec3(to_fix16(View__x[a]),256,to_fix16(feet)),
+        vec3(clamp(xs,-256,256),0,0),96);
+      let moving_x = clamp(View__x[a] + View__slide(View__dx[a],tx),-26957,30100);
+      let raw_x=if seated { View__x[a]-clamp(View__x[a],-9,9) } else { moving_x };
+      let xcell = index_at(survey[a],((raw_x+28621)>>10)+(((62464-feet)>>10)<<6));
+      let xwood = held_at(for stake: Valley__Cell => hold(Valley__tree_cm[stake]),xcell);
+      let xstem = clamp(xwood>>4,6,68) + 48;
+      let xtrunk = xwood>0 && abs(((raw_x+28621)&1023)-512)<xstem &&
+          abs(((62464-feet)&1023)-512)<xstem;
+      let x = if xtrunk || sash_contact(raw_x,feet,opening[a]) { View__x[a] } else { raw_x };
+      store View__x[a] = x;
+      let tz = sdf_raymarch(hull, vec3(to_fix16(x),256,to_fix16(feet)),
+        vec3(0,0,clamp(zs,-256,256)),96);
+      let moving_z = clamp(feet + View__slide(View__dz[a],tz),-2310,30304);
+      let raw_z=if seated { feet-clamp(feet,-9,9) } else { moving_z };
+      let zcell = index_at(survey[a],((x+28621)>>10)+(((62464-raw_z)>>10)<<6));
+      let zwood = held_at(for stake: Valley__Cell => hold(Valley__tree_cm[stake]),zcell);
+      let zstem = clamp(zwood>>4,6,68) + 48;
+      let ztrunk = zwood>0 && abs(((x+28621)&1023)-512)<zstem &&
+          abs(((62464-raw_z)&1023)-512)<zstem;
+      let stop = if feet<1040 { 979 } else { 1101 };
+      let z = if ztrunk { feet } else { if sash_contact(x,raw_z,opening[a]) { stop } else { raw_z } };
+      store View__z[a] = z+eye;
+      store lean[a]=eye;
+      store lift[a]=rise;
+      let gx=x+28109;
+      let gz=61952-z;
+      let coord=(gx>>10)+((gz>>10)<<6);
+      let p=index_at(survey[a],coord);
+      let q=index_at(survey[a],coord+1);
+      let r=index_at(survey[a],coord+64);
+      let k=index_at(survey[a],coord+65);
+      let bed_p = held_at(for stake: Valley__Cell => hold(surface_height[stake]),p);
+      let bed_q = held_at(for stake: Valley__Cell => hold(surface_height[stake]),q);
+      let bed_r = held_at(for stake: Valley__Cell => hold(surface_height[stake]),r);
+      let bed_k = held_at(for stake: Valley__Cell => hold(surface_height[stake]),k);
+      let bed=bilerp(bed_p,bed_q,bed_r,bed_k,gx&1023,gz&1023);
+      store survey[a]=zcell;
+      store View__y[a]=View__eye_height(1,grade(x,z,bed))+rise-(eye>>2);
+    }
+  }
+
+  dynamics aim @fast (locality: 0, rewind: none) {
+    for a: Visitor {
+      let half_pan = View__yaw[a] >> 1;
+      let half_tilt = View__pitch[a] >> 1;
+      let sh = View__sine(half_pan);
+      let ch = View__sine(half_pan + 16384);
+      let sv = View__sine(half_tilt);
+      let cv = View__sine(half_tilt + 16384);
+      store View__qx[a] = (ch*sv + 8192) >> 14;
+      store View__qy[a] = (sh*cv + 8192) >> 14;
+      store View__qz[a] = (8192 - sh*sv) >> 14;
+      store View__qw[a] = (ch*cv + 8192) >> 14;
+    }
+  }
+
+  // Authored film. The final RGB is computed in this module.
+  // For a 256-unit film and a valid rotor, the projected Euclidean
+  // length is in [254,446]. Recover floor(sqrt(n)) with nine bits.
+  step lesser(a:i32,b:i32)->i32 { if a < b { a } else { b } }
+  step greater(a:i32,b:i32)->i32 { if a > b { a } else { b } }
+  step sqrt_bit(n: i32, q: i32, bit: i32) -> i32 {
+    let trial = q + bit;
+    if trial*trial <= n { trial } else { q }
+  }
+  step length_q8(n: i32) -> i32 {
+    let a = sqrt_bit(n,0,256);
+    let b = sqrt_bit(n,a,128);
+    let c = sqrt_bit(n,b,64);
+    let d = sqrt_bit(n,c,32);
+    let e = sqrt_bit(n,d,16);
+    let f = sqrt_bit(n,e,8);
+    let g = sqrt_bit(n,f,4);
+    let h = sqrt_bit(n,g,2);
+    sqrt_bit(n,h,1)
+  }
+  step rgb(r: i32, g: i32, b: i32) -> i32 {
+    clamp(r,0,255) | (clamp(g,0,255)<<8) | (clamp(b,0,255)<<16)
+  }
+  // Colours are display bytes in this first integer material study.
+  // Reference absorption, exposure and calibrated spectra remain open.
+  step mix_rgb(left: i32, right: i32, q: i32) -> i32 {
+    let k = clamp(q,0,256);
+    let j = 256 - k;
+    let r = ((left&255)*j + (right&255)*k)>>8;
+    let g = (((left>>8)&255)*j + ((right>>8)&255)*k)>>8;
+    let b = (((left>>16)&255)*j + ((right>>16)&255)*k)>>8;
+    rgb(r,g,b)
+  }
+
+  // Texture repeat is 1500 mm (384 position units). Sample the
+  // physical desk plane at 1/256 of a position unit, then take the
+  // four nearest decoded texels. Each texel is 5.86 mm in this mip.
+  step @snapshot wood_at(tile:idx<Wood__Texel>, u:i32, v:i32)->i32 {
+    Wood__base[index_at(tile,(u&255)|((v&255)<<8))]
+  }
+  step @snapshot tabletop(tile:idx<Wood__Texel>,x:i32,z:i32,hx:i32,hy:i32,hz:i32,dir:i32)->i32 {
+    let u=((z+196608)*2)/3;
+    let v=((x+196608)*2)/3;
+    let a=u>>8;
+    let b=v>>8;
+    let color=wood_at(tile,a,b);
+    let facing=Wood__detail[index_at(tile,(a&255)|((b&255)<<8))];
+    let top=mix_rgb(color,wood_at(tile,a+1,b),u&255);
+    let bottom=mix_rgb(wood_at(tile,a,b+1),wood_at(tile,a+1,b+1),u&255);
+    let shade=mix_rgb(top,bottom,v&255);
+    let height=(facing>>24)&255;
+    let rough=(color>>24)&255;
+    let grain_normal=(facing&255)-128+(((facing>>8)&255)-128);
+    let px=x>>8;
+    let pz=z>>8;
+    let plinth=max(abs(px-128)-54,abs(pz-287)-46);
+    let book=max(abs(px+9)-65,abs(pz-194)-44);
+    let pile=max(abs(px+159)-38,abs(pz-292)-31);
+    let tool=max(abs(px-67)-3,abs(pz-192)-23);
+    let contact=clamp(38-4*min(min(plinth,tool),min(book,pile)),0,45);
+    let stained=height-128+grain_normal-contact;
+    let wood=rgb(((shade&255)*7>>2)+stained,
+      (((shade>>8)&255)*9>>2)+stained,(((shade>>16)&255)*5>>1)+stained);
+    let outside=sky(0-(hy>>4),hx>>4,hz>>4,dir);
+    let glare=clamp(173+(hy>>4)-((rough-74)>>1)+grain_normal,0,192);
+    mix_rgb(wood,outside,clamp(13+((glare*glare)>>7)-contact,0,144))
+  }
+
+  step grain(x: i32, y: i32, z: i32) -> i32 {
+    let u = (x*197 + z*783 + 6917) * 16253;
+    let g = (u ^ (u >> 11) ^ (u >> 17)) & 15;
+    let rings = (z*56 + y*17 + (View__sine(73*x+921*z)>>3) + x*3) & 255;
+    let pore = if rings < 16 { -17 } else { 0 };
+    let figure = View__sine(x*36 + z*2557 + y*237) >> 8;
+    g + (rings>>5) + figure + pore
+  }
+
+  // Sun, haze and the high sky use the same direction as the
+  // visibility ray. The outer glow is broader near the horizon.
+  step solar_dot(dx:i32,dy:i32,dz:i32,dir:i32)->i32 {
+    dx*east_component(dir)+dy*altitude(dir)+dz*north_component(dir)
+  }
+  step sky(dy:i32,dx:i32,dz:i32,dir:i32)->i32 {
+    let e=clamp(dy,0,255);
+    let gap=clamp(65536-solar_dot(dx,dy,dz,dir),0,131072);
+    let low=clamp(79-abs(altitude(dir)),0,79);
+    let ray=clamp(245-(gap>>7),0,245);
+    let glow=((ray*ray)>>9)+clamp(80-(gap>>3),0,80);
+    let mist=clamp(88-e,0,88);
+    let rim=((low*mist)>>6);
+    rgb(169-(e>>1)+(mist>>1)+glow+rim,
+        207-(e>>2)+(mist>>2)+glow-(rim>>1),
+        231-(e>>3)+glow-rim)
+  }
+
+  step walnut(x: i32, y: i32, z: i32, dx: i32, dy: i32, dz: i32, dir:i32) -> i32 {
+    let rough = grain(x,y,z);
+    let face = if y >= 190 { 0 } else { 44 };
+    // Finite contact terms for the three pieces on the table top.
+    let a = greater(0,greater(abs(x-128)-54,abs(z-287)-46));
+    let b = greater(0,greater(abs(x+9)-65,abs(z-194)-44));
+    let c = greater(0,greater(abs(x+159)-38,abs(z-292)-31));
+    let edge = lesser(a,lesser(b,c));
+    let ao = clamp(28-edge*3,0,28);
+    let l = rough-face-ao;
+    let wood = rgb(121+l,74+(l*4>>2),47+(l*3>>2));
+    let glare = clamp(182+dy+(rough>>2),0,180);
+    let outside = sky(0-dy,dx,dz,dir);
+    mix_rgb(wood,outside,if y < 190 { 0 } else { (glare*glare)>>8 })
+  }
+
+  // Pigment on the two physical sheets. The printed words and the
+  // pen study are fixed in paper coordinates. They cannot inspect
+  // world fields, disclose a hidden observation or change with time.
+  step type_block(a:i32,b:i32,c:i32,d:i32,e:i32,f:i32)->i32 {
+    a|(b<<5)|(c<<10)|(d<<15)|(e<<20)|(f<<25)
+  }
+  step ink_stamp(code:i32)->i32 {
+    if code<=12 {
+      if code<=6 {
+        if code<=2 { type_block(14,17,17,31,17,17) } else {
+          if code==4 { type_block(30,17,17,17,17,30) } else {
+            if code==5 { type_block(31,16,30,16,16,31) }
+            else { type_block(31,16,30,16,16,16) }
+          }
+        }
+      } else {
+        if code==7 { type_block(15,16,16,23,17,15) } else {
+          if code==8 { type_block(17,17,31,17,17,17) } else {
+            if code==9 { type_block(14,4,4,4,4,14) }
+            else { type_block(16,16,16,16,16,31) }
+          }
+        }
+      }
+    } else {
+      if code<=18 {
+        if code==14 { type_block(17,25,21,19,17,17) }
+        else { if code==15 { type_block(14,17,17,17,17,14) } else { type_block(30,17,30,20,18,17) } }
+      } else {
+        if code==20 { type_block(31,4,4,4,4,4) } else {
+          if code==22 { type_block(17,17,17,10,10,4) } else {
+            if code==25 { type_block(17,17,10,4,4,4) } else {
+              if code==30 { type_block(14,17,19,21,25,14) } else { type_block(4,12,4,4,4,14) }
+            }
+          }
+        }
+      }
+    }
+  }
+  step inscription(line:i32,slot:i32)->i32 {
+    if line==0 {
+      if slot<2 { if slot==0 { 6 } else { 15 } }
+      else { if slot==2 { 12 } else { 4 } }
+    } else { if line==1 {
+      if slot<2 { if slot==0 { 22 } else { 1 } } else {
+        if slot<4 { 12 } else { if slot==4 { 5 } else { 25 } }
+      }
+    } else { if line==2 {
+      if slot<5 {
+        if slot<2 { if slot==0 { 14 } else { 15 } }
+        else { if slot==2 { 18 } else { if slot==3 { 20 } else { 8 } } }
+      } else {
+        if slot<7 { if slot==5 { 12 } else { 9 } }
+        else { if slot==7 { 7 } else { if slot==8 { 8 } else { 20 } } }
+      }
+    } else { if line==3 {
+      if slot<2 { if slot==0 { 1 } else { 12 } }
+      else { if slot==2 { 4 } else { if slot==3 { 5 } else { 18 } } }
+    } else { 30+slot } } } }
+  }
+  step printed(u:i32,v:i32,line:i32,count:i32,pitch:i32)->bool {
+    let x=u/pitch;
+    let y=v/pitch;
+    let code=inscription(line,x/6);
+    let stamp=ink_stamp(code);
+    let bit=4-(x%6)+y*5;
+    u>=0 && v>=0 && y<6 && x<6*count && x%6!=5 && ((stamp>>clamp(bit,0,29))&1)==1
+  }
+  step leaflet(a:i32,b:i32,len:i32,width:i32)->i32 {
+    let axis=b+((a*(len-a))>>13);
+    let distance=abs(axis);
+    let spread=((min(a,len-a)*width)>>8)+((View__sine(a*39)>>5));
+    let vein=(a-(distance*5>>2))&1023;
+    let edge=abs(spread-distance);
+    if a>=0 && a<len && distance<spread+96 {
+      if edge<=142 || distance<=88 { 215 } else {
+        if vein<136 { 128 } else { if axis>0 { 34 } else { 9 } }
+      }
+    } else { 0 }
+  }
+  step pressed_alder(u:i32,v:i32)->i32 {
+    let x=u-8064+((v-9600)>>3);
+    let y=16128-v;
+    let stalk=abs(x)<=107 && y>=0 && y<10900;
+    let first=leaflet(x+(y>>1),y-3180-(x>>1),6300,202);
+    let second=leaflet(-x+((y-5312)>>1),y-5312+(x>>1),5900,197);
+    let third=leaflet(x+((y-7072)>>1),y-7072-(x>>1),5312,211);
+    let fourth=leaflet(-x+((y-9100)>>1),y-9100+(x>>1),4440,208);
+    let bud=leaflet(y-10000,x,2770,194);
+    if stalk { 234 } else { max(max(first,second),max(bud,max(third,fourth))) }
+  }
+
+  step folio(x:i32,z:i32)->i32 {
+    let left=x< -2304;
+    let u=if left { x+18176 } else { x+2048 };
+    let v=60160-z;
+    let crease=clamp(49-(abs(x+2304)>>5),0,46);
+    let grain_a=mottling(x>>6,z>>5,91);
+    let grain_b=mottling(x>>9,z>>8,277);
+    let fibres=((grain_a*2+grain_b)>>6)-6;
+    let raking=clamp((v+u)>>11,0,16);
+    let light=fibres-crease-raking;
+    let paper=rgb(251+light,244+light,225+light);
+    let inside=u>=1060 && u<=14556;
+    let hair=inside && (abs(v-3712)<=86 || abs(v-17664)<=76);
+    let line=if left { if v<7936 { 0 } else { if v<12800 { 1 } else { 4 } } }
+                      else { if v<3712 { 2 } else { 3 } };
+    let ox=if left { if line==4 { 11328 } else { 1380 } } else { 1170 };
+    let oy=if left { if line==0 { 4912 } else { if line==1 { 8340 } else { 18240 } } }
+           else { if line==2 { 1350 } else { 18240 } };
+    let slots=if left { if line==0 { 4 } else { if line==1 { 6 } else { 2 } } }
+              else { if line==2 { 10 } else { 5 } };
+    let pitch=if line<2 { 366 } else { if line==2 { 223 } else { 235 } };
+    let label=printed(u-ox,v-oy,line,slots,pitch);
+    let rule=v>12740 && v<16720 && inside;
+    let course=v+((View__sine(u*5)+View__sine(u*12))>>3);
+    let contour=rule && (course&1023)<135;
+    let silhouette=if left { if contour { 138 } else { 0 } } else { pressed_alder(u,v) };
+    let ink=if left && line==4 || hair { rgb(147,69,34) } else { rgb(20,40,40) };
+    let pigment=if label { 246 } else { if hair { 164 } else { silhouette } };
+    mix_rgb(paper,ink,pigment)
+  }
+
+  step furniture(x: i32, y: i32, z: i32, dx: i32, dy: i32, dz: i32, dir:i32) -> i32 {
+    let sheet = abs(x+9)<=65 && abs(z-194)<=44;
+    let paper = abs(x+9)<=62 && abs(z-194)<=41 && y >= 195;
+    let spine = abs(x+9);
+    let crease = clamp(45-spine*6,0,45) + (if y<198 { 42 } else { 0 });
+    let cover = rgb(35,54,49);
+    let page = rgb(247-crease,240-crease,219-crease);
+    let stack = if y>209 { rgb(55,87,76) } else { rgb(78,49,37) };
+    let journal = if y==221 || y==209 || (y&7)==0 { stack } else { rgb(170,146,104) };
+    let pen = if (z&15)<=1 { rgb(191,144,70) } else { rgb(29,32,32) };
+    let brass = rgb(181,134,64);
+    let base = if y >= 201 { rgb(160,119,68) } else { rgb(59,45,33) };
+    if y <= 191 { walnut(x,y,z,dx,dy,dz,dir) } else {
+      if sheet { if paper { page } else { cover } } else {
+        if x < -79 { journal } else {
+          if z < 231 { pen } else { if y > 215 { brass } else { base } }
+        }
+      }
+    }
+  }
+
+  step room(x: i32, y: i32, z: i32, dx: i32, dy: i32, dz: i32, dir:i32) -> i32 {
+    let table = abs(x)<=288 && z>=117 && z<=371 && y>=172 && y<300;
+    let exterior = z > 1057;
+    let seam = ((x+80)%160)==0 || ((z+52)%160)==0;
+    let stone = (if exterior { 184 } else { 117 }) + (if seam { -29 } else { 0 });
+    let floorboards = rgb(stone+8,stone+4,stone-5);
+    let glint = if dx < 0 { 19 } else { 0 };
+    let frame = rgb(23+glint,27+glint,30+glint);
+    let slats = if (x&31)==0 { rgb(61,40,28) } else { rgb(132,93,68) };
+    let panel = if abs(x) >= 850 && x>0 || z < -550 || y > 780 { slats } else { frame };
+    let envelope = if y < 3 || exterior && y <= 114 { floorboards } else { panel };
+    if table { furniture(x,y,z,dx,dy,dz,dir) } else { envelope }
+  }
+
+  // Fold Valley development chart. Coordinates at survey stakes are
+  // cell centres, Q8 metres, north towards smaller row indices.
+  step @snapshot elevation(anchor:idx<Valley__Cell>, coord:i32) -> i32 {
+    let j = index_at(anchor,coord);
+    surface_height[j]
+  }
+  step bilerp(h00:i32,h10:i32,h01:i32,h11:i32,u:i32,v:i32) -> i32 {
+    let near = (1024-u)*h00 + u*h10;
+    let far = (1024-u)*h01 + u*h11;
+    ((near>>5) * (1024-v) + (far>>5) * v) >> 15
+  }
+  step @snapshot relief(anchor:idx<Valley__Cell>, gx:i32, gz:i32) -> i32 {
+    let cell = clamp(gx>>10,0,62) + clamp(gz>>10,0,62)*64;
+    bilerp(elevation(anchor,cell),elevation(anchor,cell+1),
+      elevation(anchor,cell+64),elevation(anchor,cell+65),gx&1023,gz&1023)
+  }
+  step norm2(x:i32,z:i32) -> i32 {
+    let a = abs(x);
+    let b = abs(z);
+    let big = max(a,b);
+    max(big,((big+min(a,b))*181)>>8)
+  }
+  step mottling(x:i32,y:i32,z:i32) -> i32 {
+    let v = x*78577 + y*31991 + z*7741;
+    let u = (v ^ (v>>14))*194561;
+    (u ^ (u>>13)) & 255
+  }
+  // Interpolate wet surface elevations with weights renormalized
+  // over the wet vertices. Cap at the interpolated liquid stock.
+  // On a shared edge the opposite vertices have exactly zero weight.
+  // This reconstruction does not feed a single unit back to physics.
+  step @snapshot water_above(anchor:idx<Valley__Cell>, a:i32,u:i32,v:i32,
+                         g0:i32,g1:i32,g2:i32,g3:i32,ground:i32)->i32 {
+    let p = Valley__water[index_at(anchor,a)];
+    let q = Valley__water[index_at(anchor,a+1)];
+    let r = Valley__water[index_at(anchor,a+64)];
+    let diagonal = Valley__water[index_at(anchor,a+65)];
+    let stock=bilerp(p,q,r,diagonal,u,v);
+    let margin=repeat(max: 1, gate=if stock>0 { 0 } else { -1 }) {
+      if gate>=0 {
+        let wa=if p>0 { ((1024-u)*(1024-v))>>4 } else { 0 };
+        let wb=if q>0 { (u*(1024-v))>>4 } else { 0 };
+        let wc=if r>0 { ((1024-u)*v)>>4 } else { 0 };
+        let wd=if diagonal>0 { (u*v)>>4 } else { 0 };
+        let denom=max(1,wa+wb+wc+wd);
+        let volume=wa*(g0+p-ground)+wb*(g1+q-ground)+wc*(g2+r-ground)+wd*(g3+diagonal-ground);
+        min(stock,volume/denom)
+      } else { gate }
+    };
+    max(0,margin)
+  }
+  step @snapshot depth(anchor:idx<Valley__Cell>, gx:i32, gz:i32) -> i32 {
+    let a=clamp(gx>>10,0,62)+clamp(gz>>10,0,62)*64;
+    let g0=surface_height[index_at(anchor,a)];
+    let g1=surface_height[index_at(anchor,a+1)];
+    let g2=surface_height[index_at(anchor,a+64)];
+    let g3=surface_height[index_at(anchor,a+65)];
+    let ground=bilerp(g0,g1,g2,g3,gx&1023,gz&1023);
+    water_above(anchor,a,gx&1023,gz&1023,g0,g1,g2,g3,ground)
+  }
+  // A tuft is paid for by the tissue at its root cell. The same
+  // arrangement is used by the camera and light samples. Each 25 cm
+  // patch can carry a rosette, a woody shoot or a rush clump.
+  // Clumps are rooted in the current site's tissue. Local genetic
+  // competition sets the relative frequency and area of each shoot.
+  // The plant frame stays fixed as the viewer moves around it.
+  step blade_plane(side:i32, normal:i32, q:i32, width:i32, rise:i32)->i32 {
+    let curve=(q*(q+rise))>>10;
+    let edge=abs(side-curve);
+    let span=max(0,((128-q)*width)>>7);
+    max(abs(normal)-span,edge-(span>>1))
+  }
+
+  step spray(a:i32,b:i32,h:i32,top:i32,lamina:i32,seed:i32,rush:bool)->i32 {
+    let q = clamp((h<<7)/top,0,128);
+    let tilt = ((seed>>3)&31);
+    let width=3+(lamina>>1);
+    let flare=if rush { 3+tilt } else { 26+tilt*3 };
+    let main=blade_plane(a,b,q,width,flare);
+    let left=blade_plane((-a*3-b*4)>>2,(a*4-b*3)>>2,q,width-1,64-tilt);
+    let right=blade_plane((b*4-a*3)>>2,(-a*4-b*3)>>2,q,width-1,flare+12);
+    let companion=blade_plane(-b,a,q,width-1,51+tilt);
+    let interior=max(q-88,min(left,right));
+    let tip=max(q-111,min(main,companion));
+    let spear=max(abs(a+(q>>5)),abs(b-((q*tilt)>>9)))-(width>>1);
+    min(spear,min(interior,tip))
+  }
+  step pinnate(a:i32,b:i32,h:i32,top:i32,lamina:i32,seed:i32)->i32 {
+    let r=norm2(a,b);
+    let base=top>>2;
+    let tip=(top*3)>>2;
+    let leaf_y=base+((r*tip)>>4)-((r*r*tip)>>10);
+    let axis=if a<0 { b } else { b-(a>>2) };
+    let plane=abs(leaf_y-h);
+    let joint=abs(((abs(a)-(abs(axis)>>1)+(seed&7))&7)-4);
+    let leaflets=max(joint-(lamina>>2),abs(axis)-clamp(14-(abs(19-r)>>1),0,14));
+    let rim=max(r-32,plane-2);
+    let midrib=max(abs(axis)-1,plane-3);
+    min(max(rim,leaflets),max(r-34,midrib))
+  }
+  step bush(a:i32,b:i32,h:i32,top:i32,lamina:i32,seed:i32)->i32 {
+    let level=(h+(seed&31))>>5;
+    let ring=(h+(seed&31))&31;
+    let facing=(level*113+seed)&3;
+    let across=if facing==0 { a } else { if facing==1 { b } else {
+      if facing==2 { (b-a)*181>>8 } else { (a+b)*181>>8 } } };
+    let along=if facing==0 { b } else { if facing==1 { -a } else {
+      if facing==2 { (a+b)*181>>8 } else { (a-b)*181>>8 } } };
+    let length=clamp(top-h+8,8,26);
+    let twig=max(abs(across),abs(ring-((abs(along)*5)>>3)-4))-1;
+    let vein=abs(abs(along)-((length*3)>>2));
+    let thickness=abs(ring-16-(along>>3)+(abs(across)>>1));
+    let leaf=max(thickness-3,((vein*3+abs(across)*2)>>2)-lamina-3);
+    let height=abs(h-((top*5)>>3))-((top*3)>>3);
+    max(max(abs(along)-length,height),min(leaf,twig))
+  }
+
+  step @snapshot herbs(j:idx<Valley__Cell>, x:i32,h:i32,z:i32) -> i32 {
+    let grass = Valley__grass[j];
+    let fern = Valley__fern[j];
+    let sedge = Valley__sedge[j];
+    let shrub = Valley__shrub[j];
+    let cx=x>>6;
+    let cz=z>>6;
+    let roll = mottling(cx,Valley__genotype[j],cz);
+    let patch = mottling(cx>>1,173,cz>>1);
+    let total=fern*6+sedge*6+shrub*4+grass*5;
+    let density=clamp((total*(180+(patch>>1)))>>8,0,256);
+    let pick=(mottling(cx,47,cz)*total)>>8;
+    let fronds = pick < fern*6;
+    let rush = pick >= total-sedge*6;
+    let woody = !fronds && !rush && pick < fern*6+shrub*4;
+    let weight = if fronds { fern } else { if rush { sedge } else { if woody { shrub }
+               else { grass } } };
+    let height = if fronds { 44 + min(92,fern*5) } else {
+      if woody { 58 + min(188,shrub*7) } else { if rush { 36+min(99,sedge*2) }
+      else { 28+min(61,grass*2) } } };
+    let cohort_a=if fronds { Valley__fern_a[j] } else { if rush { Valley__sedge_a[j] }
+                 else { if woody { Valley__shrub_a[j] } else { Valley__grass_a[j] } } };
+    let cohort_b=if fronds { Valley__fern_b[j] } else { if rush { Valley__sedge_b[j] }
+                 else { if woody { Valley__shrub_b[j] } else { Valley__grass_b[j] } } };
+    let seed = mottling(cx,71,cz);
+    let phenotype=if (seed*weight)>>8 < (cohort_a>>24) { cohort_a } else { cohort_b };
+    let lamina=(phenotype>>12)&7;
+    let habit=phenotype&7;
+    let phase=mottling(cx,29,cz)*256;
+    let top = max(3,(height*(91+habit*17+(mottling(cx,5,cz)>>1)))>>8);
+    let aa=(x&63)-13-(mottling(cx,139,cz)*39>>8);
+    let bb=(z&63)-13-(mottling(cx,113,cz)*39>>8);
+    let sway = (h*Valley__wind_x[j])>>13;
+    let drift = (0-h*Valley__wind_z[j])>>13;
+    let lean=(h*((seed&31)-15))>>7;
+    let sine=View__sine(phase);
+    let cosine=View__sine(phase+16384);
+    let a = (((aa-sway)*cosine+(bb-drift)*sine)>>12)-lean;
+    let b = ((bb-drift)*cosine-(aa-sway)*sine)>>12;
+    let stem = max(max(abs(a),abs(b))-(if woody { 2 } else { 0 }),
+                   h-(if fronds { top>>2 } else { top }));
+    let leaves = if fronds { pinnate(a,b,h,top,lamina,seed) } else {
+      if woody { bush(a,b,h,top,lamina,seed) } else { spray(a,b,h,top,lamina,seed,rush) }
+    };
+    let dist = max(h-top,min(stem,leaves));
+    let kind = if fronds { 5 } else { if rush { 6 } else { if woody { 7 } else { 4 } } };
+    if roll < density && weight>0 && phenotype>0 { dist*16+kind } else { 16384 }
+  }
+  // Each pair of opposing branches occupies one whorl. The axis is
+  // rotated around the leader by the cohort and whorl ordinal. The
+  // terminal fan narrows towards its base and leaves gaps between sprays.
+  step whorl(x:i32,h:i32,z:i32,canopy:i32,seed:i32,genome:i32,fir:bool,extent:i32)->i32 {
+    let level = (h+(seed&127))>>8;
+    let y=(h+(seed&127))&255;
+    let root=h-y+42;
+    let phase=seed*1083+level*25131;
+    let sine=View__sine(phase);
+    let cosine=View__sine(phase+16384);
+    let angle=((x*sine+z*cosine)>>12);
+    let along=abs(angle);
+    let across=(x*cosine-z*sine)>>12;
+    let ordinal=(level*139+seed+(if angle<0 { 101 } else { 0 }))&255;
+    let span=clamp(extent+(ordinal>>2)-36,58,398);
+    let ascent=if fir { -(along>>3) } else { (along*83)>>8 };
+    let twig_y=y-42-ascent+((across*((ordinal&15)-7))>>5);
+    let branch=max(along-span,max(abs(across),abs(twig_y))-
+                clamp((span-along)>>4,2,16));
+    let zone=clamp(along,0,span);
+    let edge=abs(abs(across)-((zone*3)>>3));
+    let stem=if (ordinal&8)==0 { edge } else { abs(across) };
+    let twig=max(max(along-span,abs(twig_y-12)),stem)-3;
+    let mass=if fir { 52 } else { 72+((genome>>9)&56) };
+    let rim=norm2(along-((span*3)>>2),across);
+    let width=mass+(span>>3);
+    let fluff=(mottling(x>>5,h>>5,z>>5)>>2) + (mottling(x>>3,h>>3,z>>3)>>3);
+    let crown=if fir {
+      max(max(abs(twig_y-19)*2+fluff-133,abs(across)-(zone>>2)-49+(fluff>>1)),
+            along-span+(fluff>>1))
+    } else {
+      max(rim+fluff-width-29,abs(twig_y-42)+fluff-mass-20)
+    };
+    let leaf=max(crown,((mottling(x>>4,h>>4,z>>4)-185)>>2));
+    let brush=min((min(branch,twig)<<2)+2,(leaf<<2)+3);
+    let lower=if fir { canopy>>3 } else { (canopy*(67+(genome&31)))>>8 };
+    if root<lower || root>=canopy-64 { 8192 } else { brush }
+  }
+
+  // The same full-size terminal fork as in the optical reference.
+  // Its origin is the last 241 units above the selected limb's base.
+  step crown_form(x:i32,h:i32,z:i32,canopy:i32,seed:i32,genome:i32,fir:bool)->i32 {
+    let level = clamp(h-(canopy>>2),0,canopy);
+    let lean = ((seed&63)-32)*level>>9;
+    let swing = (((seed>>5)&31)-15)*level>>9;
+    let fork = if fir { 0 } else { min((level*101)>>8,canopy>>3) };
+    let u=x-lean;
+    let v=z-swing;
+    let radial=norm2(abs(u)-fork,v+(u>>3));
+    let flare=clamp((54-h)>>1,0,36);
+    let girth=clamp((canopy-h)*5>>8,4,54)+flare;
+    let bark=max(radial-girth,h-((canopy*15)>>4));
+    let broad=min(380,canopy*(57+((genome>>11)&15))>>8);
+    let extent=if fir { min(385,(canopy-h)*7>>4) } else { broad-(abs(h-(canopy*5>>3))>>3) };
+    let tx=if u>=0 { u-fork } else { u+fork };
+    let near=max(max(norm2(u,v)-extent-fork-106,(canopy>>3)-h),h-canopy);
+    let bough=repeat(max: 1, gate = if near<18 && h<=canopy { 0 } else { -1 }) {
+      if gate>=0 { whorl(tx,h,v+(u>>3),canopy,seed,genome,fir,extent) }
+      else { gate }
+    };
+    let cluster=if near<18 && h<=canopy { bough } else { (max(10,near)<<2)+3 };
+    let above=clamp(h-canopy,0,8192);
+    let start=canopy-549;
+    let anchor=clamp(start-(canopy>>2),0,canopy);
+    let ox=(((seed&63)-32)*anchor>>9)-min((anchor*101)>>8,canopy>>3);
+    let oz=((((seed>>5)&31)-15)*anchor>>9)+(min((anchor*101)>>8,canopy>>3)>>3);
+    let sx=x-ox;
+    let sy=h-start-241;
+    let sz=z-oz;
+    let bound=max(max(abs(sx)-240,abs(sy)-310),abs(sz)-165);
+    let grown = !fir && canopy>=1060;
+    let bud=repeat(max: 1, inside = if grown && bound<=4 { 0 } else { -1 }) {
+      if inside>=0 { Branch__surface(sx,sy,sz)+1 } else { inside }
+    };
+    let tip=if grown { if bound<=4 { bud } else { (bound<<2)+2 } } else { 8192 };
+    let canopy_gap=(canopy>>3)-h;
+    let branches=min(cluster,tip);
+    let skip=if h>canopy { max(above,4) } else {
+      if h<(canopy>>3) { max(4,canopy_gap) } else { max(12,max(near,min(72,abs(tx)>>1))) } };
+    let distance=min((bark<<2)+2,min(branches,(skip<<2)+3));
+    max(((0-h)<<2)|2,distance)
+  }
+
+  step @snapshot reach(anchor:idx<Valley__Cell>, x:i32, y:i32, z:i32, t:i32, sx:i32, sz:i32) -> i32 {
+    let gx = x+28109;
+    let gz = 61952-z;
+    let u = (gx+512)>>10;
+    let v = (gz+512)>>10;
+    let j = index_at(anchor,u+v*64);
+    let ax = gx-(u<<10);
+    let az = gz-(v<<10);
+    let a=clamp(gx>>10,0,62)+clamp(gz>>10,0,62)*64;
+    let g0=surface_height[index_at(anchor,a)];
+    let g1=surface_height[index_at(anchor,a+1)];
+    let g2=surface_height[index_at(anchor,a+64)];
+    let g3=surface_height[index_at(anchor,a+65)];
+    let ground=bilerp(g0,g1,g2,g3,gx&1023,gz&1023);
+    let water_q8=water_above(anchor,a,gx&1023,gz&1023,g0,g1,g2,g3,ground);
+    let bed = Valley__rock[j]+Valley__soil[j]-Valley__datum();
+    let floor_gap = y-ground-water_q8;
+    let h = y-bed;
+    let canopy = (Valley__tree_cm[j]*655)>>8;
+    let tree=repeat(max: 1, live=if canopy>0 { 0 } else { -1 }) {
+      if live>=0 {
+        let fir = Valley__fir[j] > Valley__alder[j];
+        let strain = Valley__genotype[j];
+        let family=if fir {
+          max(Valley__fir_a[j],Valley__fir_b[j])
+        } else { max(Valley__alder_a[j],Valley__alder_b[j]) };
+        crown_form(ax,h,az,canopy,strain,family,fir)
+      } else { live }
+    };
+    let woody=if canopy>0 { tree>>2 } else { 2048 };
+    let built=Valley__covered(x,z) || (abs(x-450)<=210 && z>1620 && z<=2480);
+    let max_herb = if built { 0 } else { if Valley__shrub[j]>0 { 330 } else { if Valley__sedge[j] > 0 { 180 }
+                   else { if Valley__fern[j]>0 { 180 } else { if Valley__grass[j]>0 { 118 } else { 0 } } } } };
+    let base_gap = y-ground;
+    let bound = base_gap-max_herb;
+    let detail = repeat(max: 1, sprout = if bound<8 && max_herb>0  { 0 } else { -1 }) {
+      if sprout>=0 { herbs(j,x,base_gap,z) } else { sprout }
+    };
+    let tuft = if max_herb == 0 { 65536 } else { if bound>=8 { bound } else { min(27,detail>>4) } };
+    let gap = min(min(floor_gap,tuft),woody);
+    // Distance along the ray to the next cell crossing. Taking the
+    // nearest face in any direction stalls rays parallel to a face.
+    let ex = if sx == 0 { 65536 } else { (abs(sx)*512-sx*ax+255)>>8 };
+    let ez = if sz == 0 { 65536 } else { (abs(sz)*512-sz*az+255)>>8 };
+    let edge = min(ex,ez);
+    let spacing = max(4,min(edge,(gap*3)>>2));
+    let part = if woody <= 2 { tree&3 }
+      else { if tuft<=2 && tuft<floor_gap { detail&15 } else { if water_q8 >= 3 { 1 } else { 0 } } };
+    if gx < 512 || gx >= 64512 || gz < 512 || gz >= 64512 || y > 14200 { -1 }
+    else { if gap <= 2 { -2-t-(part<<18) } else { t + spacing } }
+  }
+  step multiply_albedo(color:i32,r:i32,g:i32,b:i32)->i32 {
+    rgb(((color&255)*r)>>8,(((color>>8)&255)*g)>>8,(((color>>16)&255)*b)>>8)
+  }
+  // Approximate daylight response from the two tangent-space normal
+  // components, height and roughness. Alpha is packed, never opacity.
+  step surface_response(color:i32,detail:i32,u:i32,v:i32)->i32 {
+    let nx=(detail&255)-128;
+    let ny=((detail>>8)&255)-128;
+    let nz=(detail>>16)&255;
+    let rough=(color>>24)&255;
+    let offset=((detail>>24)&255)-128;
+    let incidence=(nx*u+ny*v)>>8;
+    let relief=clamp(incidence+(offset>>2)+((nz-255)>>1),-99,91);
+    let lift=256+relief+(((255-rough)*max(0,incidence))>>9);
+    multiply_albedo(color,lift,lift,lift)
+  }
+  // Decoding and sampling immutable scan data has no simulation
+  // dependency. The caller supplies coordinates from its snapshot.
+  step @snapshot bark_texel(rind:idx<Bark__Texel>,u:i32,v:i32)->i32 {
+    let i=index_at(rind,u+(v<<7));
+    surface_response(Bark__base[i],Bark__detail[i],-171,144)
+  }
+  step @snapshot soil_texel(earth:idx<Soil__Texel>,u:i32,v:i32,dir:i32)->i32 {
+    let i=index_at(earth,u+(v<<7));
+    surface_response(Soil__base[i],Soil__detail[i],east_component(dir),north_component(dir))
+  }
+  step @snapshot rock_texel(stone:idx<Rock__Texel>,gx:i32,gz:i32,dir:i32)->i32 {
+    let d=index_at(stone,((gx>>3)&63)|(((gz>>3)&63)<<6));
+    surface_response(Rock__base[d],Rock__detail[d],east_component(dir),north_component(dir))
+  }
+  // Trunk azimuth is continuous at the quadrant boundaries. The
+  // normal and base maps use the same measured one-metre repeat.
+  step @snapshot bark_surface(j:idx<Valley__Cell>,rind:idx<Bark__Texel>,ax:i32,az:i32,y:i32)->i32 {
+    let h=y+Valley__datum()-Valley__rock[j]-Valley__soil[j];
+    let height=(Valley__tree_cm[j]*655)>>8;
+    let seed=Valley__genotype[j];
+    let level=clamp(h-(height>>2),0,height);
+    let lean=((seed&63)-32)*level>>9;
+    let swing=(((seed>>5)&31)-15)*level>>9;
+    let fork=if Valley__fir[j]>Valley__alder[j] { 0 } else { min((level*101)>>8,height>>3) };
+    let x=ax-lean;
+    let dx=x-(if x<0 { -fork } else { fork });
+    let dz=az-swing+(x>>3);
+    let m=abs(dx);
+    let n=abs(dz);
+    let a=(min(m,n)<<4)/max(1,max(m,n));
+    let q=if n<m { 32-a } else { a };
+    let half=if dz<0 { 64-q } else { q };
+    let u=((if dx<0 { 128-half } else { half })+seed)&127;
+    let v=(-(y>>1)+seed)&127;
+    let bark=bark_texel(rind,u,v);
+    let girth_at=max(1,norm2(dx,dz));
+    let facing=clamp((-dx*117-dz*206)/girth_at,-221,239);
+    let groove=clamp((h+30)>>2,0,48);
+    let lum=142+groove+((facing*2)>>2);
+    multiply_albedo(bark,lum+5,lum,lum-5)
+  }
+  step @snapshot turf_area(j:idx<Valley__Cell>)->i32 {
+    clamp(Valley__moss[j]*15+Valley__grass[j]*3+Valley__sedge[j]+Valley__fern[j]*3,0,256)
+  }
+  step @snapshot layer(j:idx<Valley__Cell>)->i32 {
+    clamp((Valley__deposited[j]-Valley__eroded[j])*16,0,256)
+  }
+  step @snapshot clay(j:idx<Valley__Cell>)->i32 {
+    clamp(Valley__pore[j]*3+Valley__water[j]*3,0,103)
+  }
+  // Interpolate physical columns first. Selecting a single nearest stock
+  // made straight 4 m borders in the deposits at the lips of shallow pools.
+  step @snapshot bank(j:idx<Valley__Cell>,earth:idx<Soil__Texel>,stone:idx<Rock__Texel>,
+                      gx:i32,gz:i32,under:bool,dir:i32)->i32 {
+    let cell=clamp(gx>>10,0,62)+clamp(gz>>10,0,62)*64;
+    let i0=index_at(j,cell);
+    let i1=index_at(j,cell+1);
+    let i2=index_at(j,cell+64);
+    let i3=index_at(j,cell+65);
+    let tx=gx&1023;
+    let tz=gz&1023;
+    let cover=if under { 0 } else {
+      bilerp(turf_area(i0),turf_area(i1),turf_area(i2),turf_area(i3),tx,tz)
+    };
+    let deposit=bilerp(layer(i0),layer(i1),layer(i2),layer(i3),tx,tz);
+    let porous=bilerp(clay(i0),clay(i1),clay(i2),clay(i3),tx,tz);
+    let loam=bilerp(Valley__soil[i0],Valley__soil[i1],Valley__soil[i2],Valley__soil[i3],tx,tz);
+    let mineral=bilerp(Valley__mineral[i0]*48,Valley__mineral[i1]*48,
+                       Valley__mineral[i2]*48,Valley__mineral[i3]*48,tx,tz);
+    let ice=bilerp(Valley__ice[i0],Valley__ice[i1],Valley__ice[i2],Valley__ice[i3],tx,tz);
+    // 3.15 m loam and 2 m exposed rock scans in survey coordinates.
+    let u=((gx*50)/315)&127;
+    let v=((gz*50)/315)&127;
+    let a=soil_texel(earth,u,v,dir);
+    let b=rock_texel(stone,gx,gz,dir);
+    let grain=mottling(gx,137,gz)-128;
+    let small=mottling(gx>>3,107,gz>>3)-128;
+    let large=mottling(gx>>6,21,gz>>6)-128;
+    let tile=grain+(small>>1)+(large>>2);
+    let wash=clamp(deposit+(((256-abs(128-deposit)*2)*tile)>>9),0,256);
+    let ochre=mix_rgb(rgb(171,145,111),rgb(154,141,120),clamp(mineral-48,0,256));
+    let sand=multiply_albedo(ochre,244+(tile>>2),244+(tile>>2),244+(tile>>2));
+    let dirt=mix_rgb(a,sand,wash);
+    let cover_depth=clamp(loam*6+(tile>>1),0,256);
+    let dry=mix_rgb(b,dirt,cover_depth);
+    let diffuse=clamp(249+(tile>>3)-porous,127,274);
+    let earth_color=multiply_albedo(dry,diffuse+7,diffuse,diffuse+1);
+    let turf=multiply_albedo(a,157,213,89);
+    let base=mix_rgb(earth_color,turf,clamp((cover*(256+(tile>>1)))>>8,0,221));
+    let frost=clamp(ice*18,0,256);
+    mix_rgb(base,rgb(194,212,217),frost)
+  }
+
+  step @snapshot irradiance(anchor:idx<Valley__Cell>,rind:idx<Bark__Texel>, earth:idx<Soil__Texel>, stone:idx<Rock__Texel>,
+                    gx:i32, y:i32, gz:i32,
+                            dx:i32, dy:i32, dz:i32, part:i32, t:i32) -> i32 {
+    let u = (gx+512)>>10;
+    let v = (gz+512)>>10;
+    let ax = gx-(u<<10);
+    let az = gz-(v<<10);
+    let j = index_at(anchor,u+v*64);
+    let object = if part<2 {
+      let floor_color = bank(j,earth,stone,gx,gz,part==1,daylight_direction(anchor));
+      if part==1 {
+        let wet = depth(anchor,gx,gz);
+        let sediment = clamp((Valley__load[j]<<8)/max(Valley__water[j],1),0,256);
+        let suspension=mix_rgb(rgb(12,43,39),rgb(99,77,46),sediment);
+        let river = mix_rgb(floor_color,suspension,clamp(26+wet*8+sediment,0,243));
+        river
+      } else { floor_color }
+    } else { if part==2 { bark_surface(j,rind,ax,az,y) } else {
+      let near = mottling(gx>>2,y>>2,gz>>2)-128;
+      let fine = mottling(gx>>4,y>>4,gz>>4)-128;
+      let coarse = mottling(gx>>6,y>>6,gz>>6)-128;
+      let speckle = ((near*3 + fine*4 + coarse*3)>>5);
+      let leaf = Valley__leaf_area[j];
+      let shadow = (leaf*(512-min(512,norm2(ax,az))))>>10;
+      let sun = clamp((az-ax)>>2,-32,48);
+      let light = clamp(32+sun+speckle,0,113);
+      let needles = Valley__fir[j] > Valley__alder[j];
+      let green = if needles { rgb(18+light,43+light,34+(light>>1)) }
+                  else { rgb(42+light,72+light,18+(light>>1)) };
+      if part==3 { green } else {
+        let m = clamp(-15 + ((y-relief(anchor,gx,gz))*3>>3) + speckle + (sun>>1) - (shadow>>1),-15,82);
+        let blade = if part==5 { rgb(17+m,48+m,24+(m>>1)) } else {
+                    if part==6 { rgb(56+m,67+m,24+(m>>1)) } else {
+                    if part==7 { rgb(27+m,51+m,18+(m>>1)) } else {
+                                 rgb(61+m,72+m,17+(m>>1)) } } };
+        blade
+      }
+    } };
+    mix_rgb(object,rgb(187,208,214),clamp((t-768)>>7,0,196))
+  }
+
+  step @snapshot landscape(anchor:idx<Valley__Cell>,ox:i32,oy:i32,oz:i32,
+                            dx:i32,dy:i32,dz:i32,room_t:i32) -> i32 {
+    let invx = if dx == 0 { 0 } else { 1048576 / dx };
+    let invz = if dz == 0 { 0 } else { 1048576 / (0-dz) };
+    let outdoors = oz>1056 || oz< -584 || abs(ox)>880;
+    let result = repeat(max: 2048, travel = if room_t < 0 || outdoors { 0 } else { -1 }) {
+      if travel >= 0 {
+        let next = reach(anchor,ox+((travel*dx)>>12),oy+((travel*dy)>>12),oz+((travel*dz)>>12),travel,invx,invz);
+        if room_t>=0 && travel>=room_t { -1 } else { next }
+      } else { travel }
+    };
+    result
+  }
+  step blend_energy(a:i32,b:i32,t:i32)->i32 {
+    length_q8((a*a*(256-t)+b*b*t)>>8)
+  }
+  step mix_flux(a:i32,b:i32,t:i32)->i32 {
+    rgb(blend_energy(a&255,b&255,t),
+        blend_energy((a>>8)&255,(b>>8)&255,t),
+        blend_energy((a>>16)&255,(b>>16)&255,t))
+  }
+
+  // One specular return. No recursive shading or hidden geometry.
+  // Surface normals come from the same clipped free surface as traversal.
+  // A dry bank contributes no fictitious column on the opposite shore.
+  step @snapshot free_surface(anchor:idx<Valley__Cell>,gx:i32,gz:i32)->i32 {
+    let a=clamp(gx>>10,0,62)+clamp(gz>>10,0,62)*64;
+    let b0=surface_height[index_at(anchor,a)];
+    let b1=surface_height[index_at(anchor,a+1)];
+    let b2=surface_height[index_at(anchor,a+64)];
+    let b3=surface_height[index_at(anchor,a+65)];
+    let bed=bilerp(b0,b1,b2,b3,gx&1023,gz&1023);
+    bed+water_above(anchor,a,gx&1023,gz&1023,b0,b1,b2,b3,bed)
+  }
+
+  // A short-wave slope spectrum for the observer, not extra water.
+  // Coordinates travel with the accepted oriented flux during each
+  // interval. Periods divide the 4096-unit wrap of the parcel origin.
+  // The two gravity-wave bands are about 0.31 m and 0.14 m at 20 Hz.
+  // The finer response is excited by precipitation and flow shear.
+  step @snapshot ripple(j:idx<Valley__Cell>,x:i32,z:i32,stamp:i32,wet:i32)->i32 {
+    let substep=stamp&63;
+    let flow=Valley__current[j];
+    let u=(flow&4095)-1024;
+    let v=(flow>>12)-1024;
+    let path=Valley__parcel[j];
+    let px=x-(path&4095)-((u*substep)>>6);
+    let pz=z-(path>>12)-((v*substep)>>6);
+    let wx=Valley__wind_x[j];
+    let wz=0-Valley__wind_z[j];
+    let east=wx*4-u*5;
+    let north=wz*4-v*5;
+    let scale=max(1,abs(east)+abs(north));
+    let ex=(east*256)/scale;
+    let nz=(north*256)/scale;
+    let drive=min(188,scale>>4);
+    let impact=min(234,(Valley__rain[j]<<5)+(Valley__flow[j]<<1));
+    let exposed=min(256,wet<<5);
+    let lobe=View__sine((px*(ex>>3)+pz*(nz>>3))*16-stamp*5851);
+    let a=View__sine((px*51+pz*9)*16-stamp*7333+(lobe<<1));
+    let b=View__sine((px*33-pz*109)*16-stamp*10813-lobe);
+    let c=View__sine((px*149+pz*91)*16-stamp*13447+lobe);
+    let ax=(((lobe*ex)>>8)+(a>>1)+(b>>2))*drive+impact*(c+a);
+    let az=(((lobe*nz)>>8)+(a>>3)-(b>>1))*drive+impact*(b-c);
+    let sx=clamp(((ax>>11)*exposed)>>8,-1280,1280);
+    let sz=clamp(((az>>11)*exposed)>>8,-1280,1280);
+    (sx+2048)|((sz+2048)<<12)
+  }
+
+  // Reciprocal quadratic approximation to exp(-tau) in linear energy.
+  // Longer refracted paths lose red first. Suspended mineral particles
+  // shorten all three paths and increase diffuse return.
+  step column_band(bed:i32,backlight:i32,thickness:i32)->i32 {
+    let tau=clamp(thickness,0,4096);
+    let trans=65536/(256+tau+((tau*tau)>>9));
+    blend_energy(backlight,bed,trans)
+  }
+  step @snapshot submerged(anchor:idx<Valley__Cell>,earth:idx<Soil__Texel>,stone:idx<Rock__Texel>,
+                  j:idx<Valley__Cell>,gx:i32,y:i32,gz:i32,wet:i32,tx:i32,ty:i32,tz:i32)->i32 {
+    let vertical=max(1024,0-ty);
+    let trial=(wet<<12)/vertical;
+    let contact=relief(anchor,gx+((tx*trial)>>12),gz-((tz*trial)>>12));
+    let length=clamp(((y-contact)<<12)/vertical,0,trial*2);
+    let a=clamp(gx+((tx*length)>>12),0,64511);
+    let b=clamp(gz-((tz*length)>>12),0,64511);
+    let floor=index_at(anchor,((a+512)>>10)+(((b+512)>>10)<<6));
+    let returning=bank(floor,earth,stone,a,b,true,daylight_direction(anchor));
+    let sediment=clamp((Valley__load[j]<<8)/max(1,Valley__water[j]),0,256);
+    let diffuse=mix_flux(rgb(18,64,58),rgb(132,102,63),sediment);
+    let opacity=(length*sediment)>>2;
+    rgb(column_band(returning&255,diffuse&255,opacity+length*5),
+        column_band((returning>>8)&255,(diffuse>>8)&255,opacity+length*2),
+        column_band((returning>>16)&255,(diffuse>>16)&255,opacity+length*3))
+  }
+  step sun_path(rx:i32,ry:i32,rz:i32,dir:i32)->i32 {
+    let ux=rx-(east_component(dir)<<4);
+    let uy=ry-(altitude(dir)<<4);
+    let uz=rz-(north_component(dir)<<4);
+    let off=(ux*ux+uy*uy+uz*uz)>>10;
+    let cone=clamp(96-off,0,96);
+    ((cone*cone)*clamp(altitude(dir)<<2,0,256))>>12
+  }
+
+  step @snapshot water_return(anchor:idx<Valley__Cell>,rind:idx<Bark__Texel>,earth:idx<Soil__Texel>,stone:idx<Rock__Texel>,
+                      x:i32,y:i32,z:i32,dx:i32,dy:i32,dz:i32,stamp:i32)->i32 {
+    let gx=x+28109;
+    let gz=61952-z;
+    let j=index_at(anchor,((gx+512)>>10)+(((gz+512)>>10)<<6));
+    let wet=depth(anchor,gx,gz);
+    let waves=ripple(j,x,z,stamp,wet);
+    let west=free_surface(anchor,gx-32,gz);
+    let east=free_surface(anchor,gx+32,gz);
+    let south=free_surface(anchor,gx,gz+32);
+    let north=free_surface(anchor,gx,gz-32);
+    let sx=clamp(((west-east)<<6)+(waves&4095)-2048,-1536,1536);
+    let sz=clamp(((south-north)<<6)+(waves>>12)-2048,-1536,1536);
+    let magnitude=length_q8(65536+((sx*sx+sz*sz)>>8));
+    let nx=(sx<<8)/magnitude;
+    let ny=1048576/magnitude;
+    let nz=(sz<<8)/magnitude;
+    let cosine=clamp((0-dx*nx-dy*ny-dz*nz)>>12,0,4096);
+    let rx=dx+((cosine*nx)>>11);
+    let ry=dy+((cosine*ny)>>11);
+    let rz=dz+((cosine*nz)>>11);
+
+    // Snell, eta = 3/4. One refracted bed solve and one reflected ray.
+    let transmitted=length_q8(28672+((9*cosine*cosine)>>12));
+    let bend=((3*cosine)>>2)-(transmitted<<4);
+    let tx=((3*dx)>>2)+((bend*nx)>>12);
+    let ty=((3*dy)>>2)+((bend*ny)>>12);
+    let tz=((3*dz)>>2)+((bend*nz)>>12);
+    let below=submerged(anchor,earth,stone,j,gx,y,gz,wet,tx,ty,tz);
+    let bx=x+(rx>>9);
+    let by=y+5;
+    let bz=z+(rz>>9);
+    let reflected=landscape(anchor,bx,by,bz,rx,ry,rz,-1);
+    let key=0-reflected-2;
+    let q=key&262143;
+    let dir=daylight_direction(anchor);
+    let above=if reflected == -1 { sky(ry>>4,rx>>4,rz>>4,dir) } else {
+      irradiance(anchor,rind,earth,stone,gx+(rx>>9)+((rx*q)>>12),by+((ry*q)>>12),
+                 gz-(rz>>9)-((rz*q)>>12),rx>>4,ry>>4,rz>>4,key>>18,q)
+    };
+    let direct=if reflected== -1 { sun_path(rx,ry,rz,dir) } else { 0 };
+    let grazing=256-(cosine>>4);
+    let r2=(grazing*grazing)>>8;
+    let r4=(r2*r2)>>8;
+    let fresnel=5+((251*r4*grazing)>>16);
+    let boundary=mix_flux(below,above,fresnel);
+    let color=rgb((boundary&255)+direct,((boundary>>8)&255)+((direct*233)>>8),((boundary>>16)&255)+((direct*182)>>8));
+    if reflected>=0 { rgb(255,0,64) } else { color }
+  }
+
+  step @snapshot visible_terrain(anchor:idx<Valley__Cell>,rind:idx<Bark__Texel>, earth:idx<Soil__Texel>, stone:idx<Rock__Texel>,
+                   ox:i32,oy:i32,oz:i32,
+                            dx:i32,dy:i32,dz:i32,result:i32,stamp:i32) -> i32 {
+    let hit = 0-result-2;
+    let distance = hit&262143;
+    let x=ox+((distance*dx)>>12);
+    let y=oy+((distance*dy)>>12);
+    let z=oz+((distance*dz)>>12);
+    let object=repeat(max: 1, gate=if result< -1 && (hit>>18)!=1 { 0 } else { -1 }) {
+      if gate>=0 { irradiance(anchor,rind,earth,stone,28109+x,y,61952-z,dx>>4,dy>>4,dz>>4,hit>>18,distance) }
+      else { gate }
+    };
+    let liquid=result< -1 && (hit>>18)==1;
+    let water=repeat(max: 1, gate=if liquid { 0 } else { -1 }) {
+      if gate>=0 { water_return(anchor,rind,earth,stone,x,y,z,dx,dy,dz,stamp) }
+      else { gate }
+    };
+    if result >= 0 { rgb(255,0,64) } else { if result == -1 { sky(dy>>4,dx>>4,dz>>4,daylight_direction(anchor)) }
+    else { if liquid { water } else { object } } }
+  }
+
+  // North and west glazing with a sliding sheet on its own track.
+  // Distances use the Q12 eye vector. A miss lies past the survey.
+  step pane_t(delta:i32,normal:i32)->i32 {
+    let t = (delta<<12)/normal;
+    if normal==0 || t<=0 || t>=131072 { 131072 } else { t }
+  }
+  step in_glass(y:i32)->bool { y>=5 && y<798 }
+  step pane(ox:i32,oy:i32,oz:i32,hx:i32,hy:i32,hz:i32,slide:i32)->i32 {
+    let a = pane_t(1056-oz,hz);
+    let b = pane_t(-880-ox,hx);
+    let d = pane_t(1040-oz,hz);
+    let x = ox + ((hx*a)>>12);
+    let z = oz + ((hz*b)>>12);
+    let u = ox + ((hx*d)>>12)-sash_centre(slide);
+    let north = if abs(x)<=880 && (x<=354 || x>=706) && in_glass(oy+((hy*a)>>12)) { a } else { 131072 };
+    let west = if z>=-584 && z<=1056 && in_glass(oy+((hy*b)>>12)) { b } else { 131072 };
+    let sash = if abs(u)<=176 && in_glass(oy+((hy*d)>>12)) { d } else { 131072 };
+    let near = min(sash,min(north,west));
+    if near==131072 { -1 } else {
+      (near<<2) | (if near==west { 1 } else { if near==sash { 2 } else { 0 } })
+    }
+  }
+
+  // Two air/glass interfaces. Schlick angular response, R0 = 10/256.
+  // This is a thin-sheet approximation with one reflected room ray.
+  step reflectance(q:i32)->i32 {
+    let r = 256-clamp(abs(q),0,256);
+    let r2=(r*r)>>8;
+    let r4=(r2*r2)>>8;
+    let f=10+((246*r4*r)>>16);
+    (512*f)/(256+f)
+  }
+
+  // One physical secondary segment, shared by glass and brass.
+  // At its far end, shade a diffuse or emissive surface. Truncate
+  // specular recursion there. This is a one-bounce approximation.
+  step @snapshot secondary(anchor:idx<Valley__Cell>,tile:idx<Wood__Texel>,
+                   rind:idx<Bark__Texel>,earth:idx<Soil__Texel>,stone:idx<Rock__Texel>,
+                   grove:idx<Grove>,hall:idx<Hall>,study:idx<Study>,
+                   x:i32,y:i32,z:i32,dx:i32,dy:i32,dz:i32,dir:i32,power:i32)->i32 {
+    let q=to_i32(sdf_raymarch(gallery,vec3(to_fix16(x),to_fix16(y),to_fix16(z)),
+      vec3(clamp(to_fix16(dx),-256,256),clamp(to_fix16(dy),-256,256),clamp(to_fix16(dz),-256,256)),112));
+    let terrain=landscape(anchor,x,y,z,dx<<4,dy<<4,dz<<4,q);
+    let hit=0-terrain-2;
+    let t=if terrain< -1 { hit&262143 } else { q };
+    let px=x+((t*dx)>>8);
+    let py=y+((t*dy)>>8);
+    let pz=z+((t*dz)>>8);
+    let out=terrain< -1;
+    let illum=altitude(dir);
+    let on_desk=py>=190 && py<=191 && abs(px)<=288 && pz>=117 && pz<=371 && dy<0;
+    let top=repeat(max: 1, gate=if on_desk && !out && t>=0 { 0 } else { -1 }) {
+      if gate>=0 { tabletop(tile,px<<8,pz<<8,dx<<4,dy<<4,dz<<4,dir) } else { gate }
+    };
+    let inside=if on_lamp(px,py,pz) { fixture(px,py,pz,dx,dy,dz) }
+        else { if on_desk { top } else { room(px,py,pz,dx,dy,dz,dir) } };
+    let terrain_color=repeat(max: 1, gate=if out { 0 } else { -1 }) {
+      if gate>=0 {
+        irradiance(anchor,rind,earth,stone,28109+px,py,61952-pz,dx,dy,dz,hit>>18,t)
+      } else { gate }
+    };
+    let surface=if out { terrain_color } else { inside };
+    let emit=power>0 && !out && is_lens(px,py,pz);
+    let shadow=repeat(max: 1, gate=if !emit && t>=0 && illum>0 { 0 } else { -1 }) {
+      if gate>=0 { visibility(anchor,px,py,pz,dir) } else { gate }
+    };
+    let shade=repeat(max: 1, gate=if !emit && t>=0 { 0 } else { -1 }) {
+      if gate>=0 {
+        illuminate(anchor,grove,hall,study,px,py,pz,surface,out,
+                    if illum>0 { shadow } else { 0 },illum,power)
+      } else { gate }
+    };
+    if terrain>=0 { rgb(255,0,64) } else {
+      if t<0 { light_atmosphere(sky(dy,dx,dz,dir),illum) } else {
+        if emit { rgb(255,248,199) } else { shade }
+      }
+    }
+  }
+
+  // Refine the surface normal after a real SDF hit. Project the Q12
+  // ray onto the diameter plane, then solve the near half-chord at
+  // 1/65536 m. Ray hits still come from the editable scene geometry.
+  step root14(n:i32)->i32 {
+    let a=sqrt_bit(n,0,8192);
+    let b=sqrt_bit(n,a,4096);
+    let c=sqrt_bit(n,b,2048);
+    let d=sqrt_bit(n,c,1024);
+    let e=sqrt_bit(n,d,512);
+    let f=sqrt_bit(n,e,256);
+    let g=sqrt_bit(n,f,128);
+    let h=sqrt_bit(n,g,64);
+    let i=sqrt_bit(n,h,32);
+    let j=sqrt_bit(n,i,16);
+    let k=sqrt_bit(n,j,8);
+    let l=sqrt_bit(n,k,4);
+    let m=sqrt_bit(n,l,2);
+    sqrt_bit(n,m,1)
+  }
+  step instrument_normal(ox:i32,oy:i32,oz:i32,hx:i32,hy:i32,hz:i32)->i32 {
+    let cx=ox-128;
+    let cy=oy-250;
+    let cz=oz-287;
+    let scale=max(1,(hx*hx+hy*hy+hz*hz+2048)>>12);
+    let t=0-(cx*hx+cy*hy+cz*hz)/scale;
+    let x=(cx<<8)+((t*hx)>>4);
+    let y=(cy<<8)+((t*hy)>>4);
+    let z=(cz<<8)+((t*hz)>>4);
+    let error=(x*hx+y*hy+z*hz)/scale;
+    let u=x-((error*hx)>>12);
+    let v=y-((error*hy)>>12);
+    let w=z-((error*hz)>>12);
+    let chord=root14(max(0,94633984-u*u-v*v-w*w));
+    let nx=clamp((u-((chord*hx)>>12)+19)/38,-256,256);
+    let ny=clamp((v-((chord*hy)>>12)+19)/38,-256,256);
+    let nz=clamp((w-((chord*hz)>>12)+19)/38,-256,256);
+    Flux__bands(nx+256,ny+256,nz+256)
+  }
+  // A curved conductor has a warm normal-incidence return and
+  // approaches the incident colour at grazing angles. The turned
+  // meridians and incised equator are in the object's local frame.
+  step gilded(base:i32,ray:i32,nx:i32,ny:i32,nz:i32,facing:i32)->i32 {
+    let edge=256-clamp(facing,0,256);
+    let square=(edge*edge)>>8;
+    let fresnel=(square*square*edge)>>16;
+    let meridian=min(abs(nx),min(abs(nz),abs(abs(nx)-abs(nz))));
+    let ring=min(abs(ny),abs(abs(ny)-181));
+    let score=if ring<3 || (meridian<2 && abs(ny)<237) { 77 } else { 0 };
+    let polish=244-score-((ny&7)>>1);
+    let reflection=multiply_albedo(ray,polish,polish-40+((fresnel*40)>>8),
+                                  113-((score*3)>>2)+((fresnel*143)>>8));
+    mix_flux(base,reflection,if score>0 { 218 } else { 233 })
+  }
+
+  step @snapshot glazed(anchor:idx<Valley__Cell>,tile:idx<Wood__Texel>,
+      rind:idx<Bark__Texel>,earth:idx<Soil__Texel>,stone:idx<Rock__Texel>,
+      grove:idx<Grove>,hall:idx<Hall>,study:idx<Study>,
+      power:i32,dir:i32,ox:i32,oy:i32,oz:i32,
+      hx:i32,hy:i32,hz:i32,sheet:i32,slide:i32,behind:i32,ball:bool)->i32 {
+    let t = sheet>>2;
+    let west = (sheet&3)==1;
+    let moving = (sheet&3)==2;
+    let x = ox + ((t*hx)>>12);
+    let y = oy + ((t*hy)>>12);
+    let z = oz + ((t*hz)>>12);
+    let u = if west { z } else { if moving { x-sash_centre(slide) } else { x } };
+    let dx = clamp((hx+8)>>4,-256,256);
+    let dy = clamp((hy+8)>>4,-256,256);
+    let dz = clamp((hz+8)>>4,-256,256);
+    let normal=repeat(max: 1, gate=if ball { 0 } else { -1 }) {
+      if gate>=0 { instrument_normal(ox,oy,oz,hx,hy,hz) } else { gate }
+    };
+    let nx=Flux__red(normal)-256;
+    let ny=Flux__green(normal)-256;
+    let nz=Flux__blue(normal)-256;
+    let len=max(1,nx*nx+ny*ny+nz*nz);
+    let dot=0-(nx*dx+ny*dy+nz*dz);
+    let gain=(dot*512)/len;
+    let rx=if ball { clamp(dx+((nx*gain+128)>>8),-256,256) } else { if west { 0-dx } else { dx } };
+    let ry=if ball { clamp(dy+((ny*gain+128)>>8),-256,256) } else { dy };
+    let rz=if ball { clamp(dz+((nz*gain+128)>>8),-256,256) } else { if west { dz } else { 0-dz } };
+    let i=if ball { 128+((nx*41+128)>>8) } else { x+((rx*20)>>8) };
+    let j=if ball { 250+((ny*41+128)>>8) } else { y+((dy*20)>>8) };
+    let k=if ball { 287+((nz*41+128)>>8) } else { z+((rz*20)>>8) };
+    let reflected=secondary(anchor,tile,rind,earth,stone,grove,hall,study,i,j,k,rx,ry,rz,dir,power);
+    let incidence = if west { dx } else { dz };
+    let edge = if moving { min(min(y-5,798-y),176-abs(u)) }
+               else { if west { (z+994)%410 } else { (x+2109)%411 } };
+    let handle = moving && abs(u-146)<=4 && abs(y-294)<=96;
+    let rail = moving && edge<7;
+    let bright = if edge==0 || edge==6 || (handle && u<145) { 83 } else { 0 };
+    let metal = rgb(25+bright,30+bright,32+bright);
+    let above=altitude(dir);
+    let glass = mix_flux(behind,reflected,reflectance(incidence));
+    let tint = clamp(13-edge,0,12);
+    let transmitted = mix_rgb(glass,light_atmosphere(rgb(55,110,107),above),4+5*tint);
+    if ball { gilded(behind,reflected,nx,ny,nz,dot>>8) } else {
+      if handle || rail { light_atmosphere(metal,above) } else { transmitted }
+    }
+  }
+
+  step east_component(direction:i32)->i32 { (direction&1023)-256 }
+  step altitude(direction:i32)->i32 { ((direction>>10)&1023)-256 }
+  step north_component(direction:i32)->i32 { ((direction>>20)&1023)-256 }
+  step solar_fill(alt:i32)->i32 { clamp(59+alt*2,11,256) }
+
+  step light_atmosphere(color:i32,alt:i32)->i32 {
+    let twilight=clamp(64-abs(alt),0,64);
+    let lum=solar_fill(alt);
+    multiply_albedo(color,lum+twilight,lum+(twilight>>2),lum+((256-lum)>>5))
+  }
+  step shade_edge(x:i32,y:i32,z:i32)->bool {
+    y>=299 && y<=352 && abs(x+138)<51 && abs(z-229)<51
+  }
+  step on_lamp(x:i32,y:i32,z:i32)->bool {
+    let base=y>191 && y<=204 && abs(x+169)<=35 && abs(z-167)<=28;
+    let neck=abs(x+183)<=5 && abs(z-184)<=5 && y>191 && y<366;
+    let bracket=y>=341 && y<=368 && abs(x+159)<36 && abs(z-206)<35;
+    let cover=shade_edge(x,y,z) || (y>=286 && y<314 && abs(x+138)<21 && abs(z-229)<21);
+    base || neck || bracket || cover
+  }
+  step is_lens(x:i32,y:i32,z:i32)->bool {
+    y>=286 && y<=316 && abs(x+138)<21 && abs(z-229)<21
+  }
+  step fixture(x:i32,y:i32,z:i32,dx:i32,dy:i32,dz:i32)->i32 {
+    let nx=x+138;
+    let ny=y-301;
+    let nz=z-229;
+    let face=clamp((-nx*dx-ny*dy-nz*dz)>>6,0,200);
+    let rim=clamp(181-face,0,170);
+    let shine=clamp(78-abs(nx+26)*4-abs(ny-28)*3,0,88);
+    let glare=(rim*rim>>9)+(shine*shine>>6);
+    let light=clamp((ny-nx)>>1,0,60);
+    let enamel=rgb(12+glare+(light>>1),36+glare+light,33+glare+light);
+    let brass=rgb(172+glare,123+glare,64+glare);
+    let foot=if y>=198 { rgb(75,78,73) } else { rgb(21,29,31) };
+    let button=y>199 && abs(x+145)<=7 && abs(z-148)<=7;
+    if is_lens(x,y,z) { rgb(223,220,203) } else {
+      if shade_edge(x,y,z) && y>304 { enamel } else {
+        if y<=204 && !button { foot } else { brass }
+      }
+    }
+  }
+
+  // Normalized to the lamp's peak 90 mJ of light per substep. The
+  // luminous centre sits under the opaque shade. Test the whole
+  // segment for blockers, stopping at the diffuser. Weight by
+  // distance squared, capped inside the physical emitter.
+  step direct_lamp(x:i32,y:i32,z:i32,watts:i32)->i32 {
+    let ax= -138-x;
+    let ay=299-y;
+    let az=229-z;
+    let range2=ax*ax+ay*ay+az*az;
+    let len=max(4,length_q8(range2>>2)*2);
+    let dx=clamp((ax*256)/len,-256,256);
+    let dy=clamp((ay*256)/len,-256,256);
+    let dz=clamp((az*256)/len,-256,256);
+    let i=x+((dx*4+128)>>8);
+    let j=y+((dy*4+128)>>8);
+    let k=z+((dz*4+128)>>8);
+    let blocker=to_i32(sdf_raymarch(gallery,vec3(to_fix16(i),to_fix16(j),to_fix16(k)),
+       vec3(clamp(to_fix16(dx),-256,256),clamp(to_fix16(dy),-256,256),clamp(to_fix16(dz),-256,256)),72));
+    let clear=blocker<0 || blocker+26>=len;
+    let beam=(watts*92500)/max(29600,range2);
+    let incidence=clamp(100+dy,0,276);
+    if clear { min(470,(beam*incidence)>>8) } else { 0 }
+  }
+  // Direction comes from the current committed solar interval.
+  // The same ray tests the actual roof, objects, framing, moving plants
+  // and relief. Ordinary clear glazing transmits the beam. No shadow
+  // can modify a simulated resource or be read by a resident.
+  step @snapshot visibility(anchor:idx<Valley__Cell>,x:i32,y:i32,z:i32,dir:i32)->i32 {
+    let ax=east_component(dir);
+    let ay=altitude(dir);
+    let az=north_component(dir);
+    let structure=z<1640 && x> -1042 && y<856;
+    let q=repeat(max: 1, gate=if structure { 0 } else { -1 }) {
+      if gate>=0 {
+        to_i32(sdf_raymarch(gallery,vec3(to_fix16(x+((ax*5)>>8)),to_fix16(y+((ay*5)>>8)),to_fix16(z+((az*5)>>8))),vec3(clamp(to_fix16(ax),-256,256),clamp(to_fix16(ay),-256,256),clamp(to_fix16(az),-256,256)),96))
+      } else { gate }
+    };
+    let occluder=repeat(max: 1, gate=if q<0 { 0 } else { -1 }) {
+      if gate>=0 { landscape(anchor,x+((ax*12)>>8),y+((ay*12)>>8),z+((az*12)>>8),ax<<4,ay<<4,az<<4,-1) } else { gate }
+    };
+    if q>=0 { 0 } else { if occluder== -1 { 256 } else { if occluder< -1 { 0 } else { -1 } } }
+  }
+  step shoulder(v:i32)->i32 {
+    let high=max(0,v-194);
+    if v<194 { v } else { 194+(high*61)/(high+61) }
+  }
+  // Trilinear interpolation at voxel centres. The second interval
+  // jumps over the other Morton axes. Keep all ten bits per band.
+  step @snapshot grove_at(site:idx<Grove>,x:i32,y:i32,z:i32)->i32 {
+    let u=clamp((x+1536)>>2,0,768);
+    let v=clamp(y>>2,0,768);
+    let w=clamp((z+1024)>>2,0,768);
+    let i=min(2,u>>8);
+    let j=min(2,v>>8);
+    let k=min(2,w>>8);
+    let p=Flux__morton(i,j,k);
+    let dx=if i==1 { 7 } else { 1 };
+    let dy=if j==1 { 14 } else { 2 };
+    let dz=if k==1 { 28 } else { 4 };
+    let a=u-(i<<8);
+    let b=v-(j<<8);
+    let c=w-(k<<8);
+    let r0=Flux__lerp(grove_light[index_at(site,p)],grove_light[index_at(site,p+dx)],a);
+    let r1=Flux__lerp(grove_light[index_at(site,p+dy)],grove_light[index_at(site,p+dy+dx)],a);
+    let r2=Flux__lerp(grove_light[index_at(site,p+dz)],grove_light[index_at(site,p+dz+dx)],a);
+    let r3=Flux__lerp(grove_light[index_at(site,p+dz+dy)],grove_light[index_at(site,p+dz+dy+dx)],a);
+    Flux__lerp(Flux__lerp(r0,r1,b),Flux__lerp(r2,r3,b),c)
+  }
+  step @snapshot hall_at(site:idx<Hall>,x:i32,y:i32,z:i32)->i32 {
+    let u=clamp(((x+832)*4)/7,0,768);
+    let v=clamp(((y-96)*4)/3,0,768);
+    let w=clamp(((z+272)*4)/7,0,768);
+    let i=min(2,u>>8);
+    let j=min(2,v>>8);
+    let k=min(2,w>>8);
+    let p=Flux__morton(i,j,k);
+    let dx=if i==1 { 7 } else { 1 };
+    let dy=if j==1 { 14 } else { 2 };
+    let dz=if k==1 { 28 } else { 4 };
+    let a=u-(i<<8);
+    let b=v-(j<<8);
+    let c=w-(k<<8);
+    let r0=Flux__lerp(hall_light[index_at(site,p)],hall_light[index_at(site,p+dx)],a);
+    let r1=Flux__lerp(hall_light[index_at(site,p+dy)],hall_light[index_at(site,p+dy+dx)],a);
+    let r2=Flux__lerp(hall_light[index_at(site,p+dz)],hall_light[index_at(site,p+dz+dx)],a);
+    let r3=Flux__lerp(hall_light[index_at(site,p+dz+dy)],hall_light[index_at(site,p+dz+dy+dx)],a);
+    Flux__lerp(Flux__lerp(r0,r1,b),Flux__lerp(r2,r3,b),c)
+  }
+  step @snapshot study_at(site:idx<Study>,x:i32,y:i32,z:i32)->i32 {
+    let u=clamp(((x+288)*4)/3,0,768);
+    let v=clamp((y-72)*2,0,768);
+    let w=clamp(((z+44)*4)/3,0,768);
+    let i=min(2,u>>8);
+    let j=min(2,v>>8);
+    let k=min(2,w>>8);
+    let p=Flux__morton(i,j,k);
+    let dx=if i==1 { 7 } else { 1 };
+    let dy=if j==1 { 14 } else { 2 };
+    let dz=if k==1 { 28 } else { 4 };
+    let a=u-(i<<8);
+    let b=v-(j<<8);
+    let c=w-(k<<8);
+    let r0=Flux__lerp(study_light[index_at(site,p)],study_light[index_at(site,p+dx)],a);
+    let r1=Flux__lerp(study_light[index_at(site,p+dy)],study_light[index_at(site,p+dy+dx)],a);
+    let r2=Flux__lerp(study_light[index_at(site,p+dz)],study_light[index_at(site,p+dz+dx)],a);
+    let r3=Flux__lerp(study_light[index_at(site,p+dz+dy)],study_light[index_at(site,p+dz+dy+dx)],a);
+    Flux__lerp(Flux__lerp(r0,r1,b),Flux__lerp(r2,r3,b),c)
+  }
+  // Gamma-two diffuse reference. Sum illumination before the display
+  // shoulder. Calibration of albedo, the sky and indoor lux is open.
+  step response(albedo:i32,energy:i32)->i32 {
+    let irradiance=(albedo*albedo*clamp(energy,0,1023))>>8;
+    shoulder(length_q8(irradiance))
+  }
+  step lit_band(albedo:i32,sky:i32,exposure:i32,shaft:i32,indirect:i32,local:i32)->i32 {
+    let diffuse=(sky*exposure)>>8;
+    response(albedo,diffuse+shaft+indirect+local)
+  }
+  step @snapshot scatter_at(grove:idx<Grove>,hall:idx<Hall>,study:idx<Study>,
+                  x:i32,y:i32,z:i32,exterior:bool)->i32 {
+    let outer=repeat(max: 1, gate=if exterior { 0 } else { -1 }) {
+      if gate>=0 {
+        let remote=max(abs(x)-1536,max(abs(z-512)-1536,y-3072));
+        let fade=clamp(2048-remote,0,2048)>>6;
+        Flux__color(grove_at(grove,x,y,z),fade,fade,fade)
+      } else { gate }
+    };
+    let inside=repeat(max: 1, gate=if !exterior { 0 } else { -1 }) {
+      if gate>=0 {
+        let room=hall_at(hall,x,y,z);
+        let spread=max(abs(x),max(abs(z-244),abs(y-238)));
+        let local=study_at(study,x,y,z);
+        let fade=clamp(736-spread,0,408)>>2;
+        Flux__combine(Flux__color(room,760,684,636),Flux__color(local,fade,fade,fade))
+      } else { gate }
+    };
+    if exterior { outer } else { inside }
+  }
+  step @snapshot illuminate(anchor:idx<Valley__Cell>,grove:idx<Grove>,hall:idx<Hall>,study:idx<Study>,
+                    x:i32,y:i32,z:i32,surface:i32,valley:bool,shade:i32,alt:i32,power:i32)->i32 {
+    let gx=x+28109;
+    let gz=61952-z;
+    let j=index_at(anchor,((gx+512)>>10)+(((gz+512)>>10)<<6));
+    let rain=Valley__rain[j];
+    let damp=clamp(Valley__vapour[j]-189+(rain<<3),0,128);
+    let exterior=valley || z>1060 || abs(x)>888 || y>810 || z< -584;
+    let transported=scatter_at(grove,hall,study,x,y,z,exterior);
+    let sky=if exterior { max(42,96-(Valley__leaf_area[j]>>3)) }
+             else { clamp(33+(z>>5),24,70) };
+    let fill=solar_fill(alt);
+    let exposure=(fill*fill)>>8;
+    let direct=(max(0,shade)*clamp(alt*4,0,256)*(179-damp))>>16;
+    let sunset=clamp(79-alt,0,79);
+    let target=power>0 && !valley && y<304 && abs(x+138)<900 && abs(z-229)<900;
+    let beam=repeat(max: 1, gate=if target { 0 } else { -1 }) {
+      if gate>=0 { direct_lamp(x,y,z,power) } else { gate }
+    };
+    let lamp=max(0,beam);
+    let r=lit_band(surface&255,sky,exposure,
+      (direct*(297+sunset))>>8,Flux__red(transported),lamp);
+    let g=lit_band((surface>>8)&255,sky+9,exposure,
+      (direct*(255-sunset))>>8,Flux__green(transported),(lamp*174)>>8);
+    let b=lit_band((surface>>16)&255,sky+29,exposure,
+      (direct*(195-2*sunset))>>8,Flux__blue(transported),(lamp*82)>>8);
+    if shade<0 { rgb(255,0,64) } else { rgb(r,g,b) }
+  }
+
+  step @snapshot daylight_direction(anchor:idx<Valley__Cell>)->i32 {
+    Valley__sun_direction(Valley__epoch[index_at(anchor,0)])
+  }
+  step @snapshot gallery_pixel(ox: i32, oy: i32, oz: i32, a: i32, b: i32, c: i32, qw: i32,
+                     x: i32, y: i32, w: i32, h: i32, origin: idx<Valley__Cell>, tile:idx<Wood__Texel>, actor:idx<Visitor>,
+                     rind:idx<Bark__Texel>, earth:idx<Soil__Texel>, stone:idx<Rock__Texel>,
+                     grove:idx<Grove>, hall:idx<Hall>, study:idx<Study>, stamp:idx<Exposure>) -> i32 {
+    // Keep the eye direction at Q12 through the outdoor sampler. Compute
+    // the coefficient matrix at Q15 to keep dot products in i32 even at
+    // the corners. The legacy shape primitive still takes a Q8 direction.
+    let direction=daylight_direction(origin);
+    let u = ((x+x+1-w)*256) * 16 / w;
+    let v = ((h-1-y-y)*256) * 16 / h;
+    let n = (a*a + b*b + c*c + qw*qw) >> 5;
+    let rx = (((qw*qw+a*a-b*b-c*c)>>5)*u + ((a*b-qw*c)>>4)*v + 256*(a*c+qw*b)) / n;
+    let ry = (((a*b+qw*c)>>4)*u + ((qw*qw-a*a+b*b-c*c)>>5)*v + 256*(b*c-qw*a)) / n;
+    let rz = (((a*c-qw*b)>>4)*u + ((b*c+qw*a)>>4)*v + 128*(qw*qw-a*a-b*b+c*c)) / n;
+    let len = length_q8((rx*rx + ry*ry + rz*rz)>>8);
+    let hx = rx * 256 / len;
+    let hy = ry * 256 / len;
+    let hz = rz * 256 / len;
+    let dx = clamp((hx+8)>>4,-256,256);
+    let dy = clamp((hy+8)>>4,-256,256);
+    let dz = clamp((hz+8)>>4,-256,256);
+    let t = to_i32(sdf_raymarch(gallery,vec3(to_fix16(ox),to_fix16(oy),to_fix16(oz)),
+      vec3(clamp(to_fix16(dx),-256,256),clamp(to_fix16(dy),-256,256),clamp(to_fix16(dz),-256,256)),144));
+    let px = ox + ((dx*t)>>8);
+    let py = oy + ((dy*t)>>8);
+    let pz = oz + ((dz*t)>>8);
+    let outside = landscape(origin,ox,oy,oz,hx,hy,hz,t);
+    let on_top = t>=0 && py>=190 && py<=191 && abs(px)<=288 && pz>=117 && pz<=371 && hy<0;
+    let surface = repeat(max: 1, gate = if on_top { 0 } else { -1 }) {
+      if gate>=0 {
+        let to_plane = ((191-oy)<<16) / hy;
+        tabletop(tile,(ox<<8)+((hx*to_plane)>>8),(oz<<8)+((hz*to_plane)>>8),hx,hy,hz,direction)
+      } else { gate }
+    };
+    let on_page = t>=0 && py>=198 && py<=200 && abs(px+9)<=62 && abs(pz-194)<=41 && hy<0;
+    let page = repeat(max: 1, gate=if on_page { 0 } else { -1 }) {
+      if gate>=0 {
+        let to_plane = ((199-oy)<<16) / hy;
+        folio((ox<<8)+((hx*to_plane)>>8),(oz<<8)+((hz*to_plane)>>8))
+      } else { gate }
+    };
+    let terrain = t<0 || outside != -1;
+    let far = repeat(max: 1, gate=if terrain { 0 } else { -1 }) {
+      if gate>=0 { visible_terrain(origin,rind,earth,stone,ox,oy,oz,hx,hy,hz,outside,exposure_tick[stamp]) } else { gate }
+    };
+    let direct_view = if terrain { far } else { if on_page { page } else { if on_top { surface } else { room(px,py,pz,dx,dy,dz,direction) } } };
+    let object_color=if !terrain && on_lamp(px,py,pz) { fixture(px,py,pz,dx,dy,dz) } else { direct_view };
+    let range = if outside< -1 { (0-outside-2)&262143 } else { if t<0 { 131072 } else { t } };
+    let tx=if terrain { ox+((hx*range)>>12) } else { px };
+    let ty=if terrain { oy+((hy*range)>>12) } else { py };
+    let tz=if terrain { oz+((hz*range)>>12) } else { pz };
+    let liquid=outside< -1 && ((0-outside-2)>>18)==1;
+    let shaded=(!terrain || outside< -1) && !liquid;
+    let height=altitude(direction);
+    let shadow=repeat(max: 1, gate=if shaded && height>0 { 0 } else { -1 }) {
+      if gate>=0 { visibility(origin,tx,ty,tz,direction) } else { gate }
+    };
+    let power=lamp_light[actor];
+    let sunny=repeat(max: 1, gate=if shaded { 0 } else { -1 }) {
+      if gate>=0 {
+        illuminate(origin,grove,hall,study,tx,ty,tz,object_color,terrain,if height>0 { shadow } else { 0 },height,power)
+      } else { gate }
+    };
+    let behind=if !terrain && power>0 && is_lens(tx,ty,tz) { rgb(255,248,199) } else {
+      if shaded { sunny } else { light_atmosphere(object_color,height) }
+    };
+    let slide = opening[actor];
+    let sheet = pane(ox,oy,oz,hx,hy,hz,slide);
+    let through = sheet>=0 && (sheet>>2)<range && outside<0;
+    let ball=!through && !terrain && py>215 && py<=289 && abs(px-128)<=39 && abs(pz-287)<=39;
+    let glazed_color = repeat(max: 1, gate=if through || ball { 0 } else { -1 }) {
+      if gate>=0 { glazed(origin,tile,rind,earth,stone,grove,hall,study,power,direction,ox,oy,oz,hx,hy,hz,sheet,slide,behind,ball) }
+      else { gate }
+    };
+    if through || ball { glazed_color } else { behind }
+  }
+}

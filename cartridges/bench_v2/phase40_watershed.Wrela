@@ -1,0 +1,618 @@
+import "std/solar.Wrela" as Sun;
+import "std/cohorts.Wrela" as Family;
+import "std/geology.Wrela" as Geo;
+import "std/world_regions.Wrela" as Hydro;
+import "std/ecology.Wrela" as Habitat;
+import "std/botany.Wrela" as Plants;
+import "std/matter.Wrela" as Matter;
+
+// Development chart only. The sealed W6 catchment is a different world.
+// One horizontal cell covers 16 square metres. All liquid, vapour, ice
+// and pore volumes use a 1/256 m equivalent layer across that area.
+// Four faces share one snapshot. Each pass writes disjoint destinations.
+module world Watershed {
+  index Cell = grid2d(64,64);
+  clock fast = @1x;
+  clock deep = @64x;
+  field epoch[Cell] : i32 = 0 @world;
+  field rock[Cell] : i32 = 0 @world;
+  field mineral[Cell] : i32 = 0 @world;
+  field soil[Cell] : i32 = 192 @world;
+  field load[Cell] : i32 = 0 @world;
+  field level[Cell] : i32 = 0 @world;
+  field rain[Cell] : i32 = 0 @world;
+  field vapour[Cell] : i32 = 320 @world;
+  field air_credit[Cell] : i32 = 0 @world;
+  field airborne[Cell] : i32 = 0 @world;
+  field local_air[Cell] : i32 = 0 @world;
+  field water[Cell] : i32 = 0 @world;
+  field evap_credit[Cell] : i32 = 0 @world;
+  field absorbed[Cell] : i32 = 0 @world;
+  field suction[Cell] : i32 = 0 @world;
+  field pore[Cell] : i32 = 0 @world;
+  field ice[Cell] : i32 = 0 @world;
+  field heat[Cell] : i32 = 2400 @world;
+  // CO2 in stock, O2 in oxygen, CH2O in biomass. Bound tracks
+  // the water equivalent fixed into CH2O, never a second source.
+  field stock[Cell] : i32 = 96 @world;
+  field oxygen[Cell] : i32 = 24 @world;
+  field biomass[Cell] : i32 = 0 @world;
+  field moss[Cell] : i32 = 0 @world;
+  field grass[Cell] : i32 = 0 @world;
+  field fern[Cell] : i32 = 0 @world;
+  field sedge[Cell] : i32 = 0 @world;
+  field shrub[Cell] : i32 = 0 @world;
+  field alder[Cell] : i32 = 0 @world;
+  field fir[Cell] : i32 = 0 @world;
+  // The seven old columns are functional tissue accounts. Two
+  // competing resident lineages partition each one. No new mass is
+  // created by the second representation.
+  field moss_a[Cell] : i32 = 0 @world;
+  field moss_b[Cell] : i32 = 0 @world;
+  field grass_a[Cell] : i32 = 0 @world;
+  field grass_b[Cell] : i32 = 0 @world;
+  field fern_a[Cell] : i32 = 0 @world;
+  field fern_b[Cell] : i32 = 0 @world;
+  field sedge_a[Cell] : i32 = 0 @world;
+  field sedge_b[Cell] : i32 = 0 @world;
+  field shrub_a[Cell] : i32 = 0 @world;
+  field shrub_b[Cell] : i32 = 0 @world;
+  field alder_a[Cell] : i32 = 0 @world;
+  field alder_b[Cell] : i32 = 0 @world;
+  field fir_a[Cell] : i32 = 0 @world;
+  field fir_b[Cell] : i32 = 0 @world;
+  field pollen[Cell] : i32 = 0 @world;
+  field crossed[Cell] : i32 = 0 @world;
+  field litter[Cell] : i32 = 0 @world;
+  field underlight[Cell] : i32 = 0 @world;
+  field recruit[Cell] : i32 = 0 @world;
+  // Dose and turnover numerators carry all sub-unit remainders.
+  // They measure exposure, not a store of chemical energy.
+  field exposure_reserve[Cell] : i32 = 0 @world;
+  field senescence[Cell] : i32 = 0 @world;
+  field damage[Cell] : i32 = 0 @world;
+  field microbial[Cell] : i32 = 0 @world;
+  field dieback[Cell] : i32 = 0 @world;
+  field decay[Cell] : i32 = 0 @world;
+  field leaf_area[Cell] : i32 = 0 @world;
+  field tree_cm[Cell] : i32 = 0 @world;
+  field genotype[Cell] : i32 = 0 @world;
+  field solar[Cell] : i32 = 0 @world;
+  field wind_x[Cell] : i32 = 0 @world;
+  field wind_z[Cell] : i32 = 0 @world;
+  field bound[Cell] : i32 = 0 @world;
+  field nutrient[Cell] : i32 = 96 @world;
+  field eroded[Cell] : i32 = 0 @world;
+  field deposited[Cell] : i32 = 0 @world;
+  field flow[Cell] : i32 = 0 @world;
+  field conductivity[Cell] : i32 = 0 @world;
+  field capacity[Cell] : i32 = 96 @world;
+  field fraction[Cell] : i32 = 0 @world;
+  field spare[Cell] : i32 = 0 @world;
+  field heatN[Cell] : i32 = 0 @world;
+  field heatE[Cell] : i32 = 0 @world;
+  field heatS[Cell] : i32 = 0 @world;
+  field heatW[Cell] : i32 = 0 @world;
+  field heat_flux[Cell] : i32 = 0 @world;
+  field thermal[Cell] : i32 = 0 @world;
+  field temperature[Cell] : i32 = 0 @world;
+  field pressure[Cell] : i32 = 0 @world;
+  field current[Cell] : i32 = 4195328 @world;
+  // Origin of the surface parcel, periodic over 16 m. Each coordinate
+  // is a residue in units of 1/256 m, not an additional inventory.
+  field parcel[Cell] : i32 = 0 @world;
+  field pipeN[Cell] : i32 = 0 @world;
+  field pipeE[Cell] : i32 = 0 @world;
+  field pipeS[Cell] : i32 = 0 @world;
+  field pipeW[Cell] : i32 = 0 @world;
+  field offerN[Cell] : i32 = 0 @world;
+  field offerE[Cell] : i32 = 0 @world;
+  field offerS[Cell] : i32 = 0 @world;
+  field offerW[Cell] : i32 = 0 @world;
+  field acceptN[Cell] : i32 = 0 @world;
+  field acceptE[Cell] : i32 = 0 @world;
+  field acceptS[Cell] : i32 = 0 @world;
+  field acceptW[Cell] : i32 = 0 @world;
+  field sandN[Cell] : i32 = 0 @world;
+  field sandE[Cell] : i32 = 0 @world;
+  field sandS[Cell] : i32 = 0 @world;
+  field sandW[Cell] : i32 = 0 @world;
+
+  // Epoch increments after an activation. A reader of the committed
+  // chart sees precisely the sun that drove that water and growth pass.
+  step sun_direction(completed:i32)->i32 { Sun__vector(max(0,completed-1)) }
+  step seed() -> i32 { 27183 }
+
+  // Northlight survey, coordinates in Q8 metres relative to the desk.
+  // The ray tracer and walker use this footprint too. At this resolution
+  // a stake beneath the opaque slab receives no direct sunlight.
+  step office(x:i32,z:i32)->bool { abs(x)<=908 && z>=-584 && z<1056 }
+  step terrace(x:i32,z:i32)->bool { abs(x)<=986 && z>=1056 && z<=1620 }
+  step covered(x:i32,z:i32)->bool { office(x,z) || terrace(x,z) }
+  step datum()->i32 { 1824 }
+
+  dynamics weather @deep (locality: 0, rewind: none) {
+    for c: Cell {
+      let t = epoch[c];
+      let x = to_i32(c) & 63;
+      let z = to_i32(c) >> 6;
+      let h = if t == 0 { Geo__floor_height(x,z,seed()) } else { rock[c] };
+      let bed = if t == 0 { Geo__stratum(x,z,h,seed()) } else { mineral[c] };
+      store rock[c] = h;
+      store mineral[c] = bed;
+      let k = if bed == 3 { 1 } else { if bed == 1 { 4 } else { 2 } };
+      store conductivity[c] = k;
+      let initial_cap = Matter__soil_capacity(water[c],pore[c],ice[c]);
+      let temp = heat[c] / initial_cap - 8 - (h >> 9);
+      store temperature[c] = temp;
+      // The development column condenses excess humidity above its
+      // local capacity. Moisture then moves with the carrier, including
+      // the latent energy of the transported vapour.
+      let saturation = clamp(210 + temp*9 - (h >> 6), 32, 352);
+      let drops = clamp((vapour[c] - saturation + 31) >> 5, 0, 4);
+      let melt = if temp > 1 { clamp(clamp(ice[c], 0, 2), 0, 4096 - water[c]) } else { 0 };
+      let safe_room = if temp < 0 { 4096 - ice[c] } else { 4096 - water[c] - melt };
+      let falling = clamp(clamp(drops, 0, vapour[c]), 0, safe_room);
+      let snow = if temp < 0 { falling } else { 0 };
+      let freeze = if temp < -1 { clamp(clamp(water[c], 0, 2), 0, 4096 - ice[c] - snow) } else { 0 };
+      let frozen = ice[c] + snow + freeze - melt;
+      let fresh = water[c] + falling - snow - freeze + melt;
+      let infiltration = clamp(clamp(fresh, 0, k), 0, clamp(80 - pore[c], 0, 80));
+      let stored = pore[c] + infiltration;
+      // Vapour pressure deficit, reduced by shading. Retain fractional
+      // demand. A saturated headspace cannot evaporate the incoming rain.
+      let deficit = clamp(saturation - vapour[c],0,64);
+      let demand_in_sun = if leaf_area[c] < 72 { deficit } else { deficit >> 1 };
+      let exposure = (demand_in_sun * Sun__strength(t)) >> 8;
+      let available = temp > 2 && stored > 5 && heat[c] >= 16;
+      // One stock quantum requires 512 accumulated exposure units.
+      let demand = evap_credit[c] + (if available { exposure } else { 0 });
+      let evap = demand >> 9;
+      store evap_credit[c] = demand & 511;
+      let wet = fresh - infiltration;
+      let enthalpy = heat[c] + 16 * (falling - evap) + 4 * (snow + freeze - melt);
+      store heat[c] = enthalpy;
+      store rain[c] = falling;
+      let remaining = vapour[c] - falling + evap;
+      // 5/8 m/s for 16/5 s on a 4 m cell. Each receiver can store
+      // the whole closed inventory, so no face needs to be rejected.
+      let drift = Hydro__advect_due(remaining, air_credit[c], 1, 2);
+      let credit = Hydro__advect_credit(remaining, air_credit[c], 1, 2);
+      store local_air[c] = remaining - drift;
+      store airborne[c] = drift;
+      store air_credit[c] = if remaining > drift { credit } else { 0 };
+      store water[c] = wet;
+      store absorbed[c] = stored - evap;
+      store suction[c] = Hydro__matric(stored-evap,h+soil[c]);
+      store ice[c] = frozen;
+      store level[c] = h + soil[c] + frozen + wet;
+    }
+  }
+
+  dynamics circulate @deep (locality: 1, rewind: none) {
+    for c: Cell {
+      let upstream = Hydro__upwind(to_i32(c),64);
+      store vapour[c] = local_air[c] + airborne[index_at(c,upstream)];
+    }
+  }
+
+  dynamics propose @deep (locality: 1, rewind: none) {
+    for c: Cell {
+      let i = to_i32(c);
+      let n = index_at(c, i - 64);
+      let e = index_at(c, i + 1);
+      let south_i = index_at(c, i + 64);
+      let w = index_at(c, i - 1);
+      let north = i >= 64;
+      let east = (i & 63) != 63;
+      let south = i < 4032;
+      let west = (i & 63) != 0;
+      let headN = Hydro__drive(level[c]-level[n],water[c],water[n],pressure[c],0,north);
+      let headE = Hydro__drive(level[c]-level[e],water[c],water[e],pressure[c],5,east);
+      let headS = Hydro__drive(level[c]-level[south_i],water[c],water[south_i],pressure[c],10,south);
+      let headW = Hydro__drive(level[c]-level[w],water[c],water[w],pressure[c],15,west);
+      store pressure[c] = Hydro__impulse_lane(headN) | (Hydro__impulse_lane(headE)<<5) |
+                          (Hydro__impulse_lane(headS)<<10) | (Hydro__impulse_lane(headW)<<15);
+      let fN = Hydro__pipe(pipeN[c], headN, north);
+      let fE = Hydro__pipe(pipeE[c], headE, east);
+      let fS = Hydro__pipe(pipeS[c], headS, south);
+      let fW = Hydro__pipe(pipeW[c], headW, west);
+      let total = fN + fE + fS + fW;
+      let allotment = clamp(water[c], 0, total);
+      let denom = if total > 0 { total } else { 1 };
+      let qN = fN * allotment / denom;
+      let qE = fE * allotment / denom;
+      let qS = fS * allotment / denom;
+      let qW = fW * allotment / denom;
+      let rN = fN * allotment - qN * total;
+      let rE = fE * allotment - qE * total;
+      let rS = fS * allotment - qS * total;
+      let rW = fW * allotment - qW * total;
+      let spare = allotment - qN - qE - qS - qW;
+      let turn = epoch[c] & 3;
+      store offerN[c] = qN + Hydro__grant(rN, rE, rS, rW, spare, 0 - turn);
+      store offerE[c] = qE + Hydro__grant(rE, rS, rW, rN, spare, 1 - turn);
+      store offerS[c] = qS + Hydro__grant(rS, rW, rN, rE, spare, 2 - turn);
+      store offerW[c] = qW + Hydro__grant(rW, rN, rE, rS, spare, 3 - turn);
+    }
+  }
+
+  dynamics reserve @deep (locality: 1, rewind: none) {
+    for c: Cell {
+      let i = to_i32(c);
+      let n = index_at(c, i - 64);
+      let e = index_at(c, i + 1);
+      let south_i = index_at(c, i + 64);
+      let w = index_at(c, i - 1);
+      let north = i >= 64;
+      let east = (i & 63) != 63;
+      let south = i < 4032;
+      let west = (i & 63) != 0;
+      let fN = if north { offerS[n] } else { 0 };
+      let fE = if east { offerW[e] } else { 0 };
+      let fS = if south { offerN[south_i] } else { 0 };
+      let fW = if west { offerE[w] } else { 0 };
+      let total = fN + fE + fS + fW;
+      let allotment = clamp(4096 - water[c], 0, total);
+      let denom = if total > 0 { total } else { 1 };
+      let qN = fN * allotment / denom;
+      let qE = fE * allotment / denom;
+      let qS = fS * allotment / denom;
+      let qW = fW * allotment / denom;
+      let rN = fN * allotment - qN * total;
+      let rE = fE * allotment - qE * total;
+      let rS = fS * allotment - qS * total;
+      let rW = fW * allotment - qW * total;
+      let spare = allotment - qN - qE - qS - qW;
+      let turn = epoch[c] & 3;
+      store acceptN[c] = qN + Hydro__grant(rN, rE, rS, rW, spare, 0 - turn);
+      store acceptE[c] = qE + Hydro__grant(rE, rS, rW, rN, spare, 1 - turn);
+      store acceptS[c] = qS + Hydro__grant(rS, rW, rN, rE, spare, 2 - turn);
+      store acceptW[c] = qW + Hydro__grant(rW, rN, rE, rS, spare, 3 - turn);
+    }
+  }
+
+  dynamics carry @deep (locality: 1, rewind: none) {
+    for c: Cell {
+      let i = to_i32(c);
+      let n = index_at(c, i - 64);
+      let e = index_at(c, i + 1);
+      let south_i = index_at(c, i + 64);
+      let w = index_at(c, i - 1);
+      let north = i >= 64;
+      let east = (i & 63) != 63;
+      let south = i < 4032;
+      let west = (i & 63) != 0;
+      let qN = if north { acceptS[n] } else { 0 };
+      let qE = if east { acceptW[e] } else { 0 };
+      let qS = if south { acceptN[south_i] } else { 0 };
+      let qW = if west { acceptE[w] } else { 0 };
+      let swept = qN + qE + qS + qW;
+      let mobile = clamp(load[c], 0, water[c]);
+      let liquid = if water[c] > 0 { water[c] } else { 1 };
+      store flow[c] = swept;
+      store pipeN[c] = qN;
+      store sandN[c] = (mobile * qN) / liquid;
+      store pipeE[c] = qE;
+      store sandE[c] = (mobile * qE) / liquid;
+      store pipeS[c] = qS;
+      store sandS[c] = (mobile * qS) / liquid;
+      store pipeW[c] = qW;
+      store sandW[c] = (mobile * qW) / liquid;
+    }
+  }
+
+  dynamics settle @deep (locality: 1, rewind: none) {
+    for c: Cell {
+      let i = to_i32(c);
+      let n = index_at(c, i - 64);
+      let e = index_at(c, i + 1);
+      let south_i = index_at(c, i + 64);
+      let w = index_at(c, i - 1);
+      let north = i >= 64;
+      let east = (i & 63) != 63;
+      let south = i < 4032;
+      let west = (i & 63) != 0;
+      let mN = if north { sandS[n] } else { 0 };
+      let mE = if east { sandW[e] } else { 0 };
+      let mS = if south { sandN[south_i] } else { 0 };
+      let mW = if west { sandE[w] } else { 0 };
+      let incoming = acceptN[c] + acceptE[c] + acceptS[c] + acceptW[c];
+      let outflow = flow[c];
+      let liquid = water[c] - outflow + incoming;
+      let eastward=Hydro__displacement(pipeE[c],pipeW[c],acceptW[c],acceptE[c],water[c],liquid);
+      let northward=Hydro__displacement(pipeN[c],pipeS[c],acceptS[c],acceptN[c],water[c],liquid);
+      let last=current[c];
+      let advected_x=((parcel[c]&4095)+Hydro__x_motion(last))&4095;
+      let advected_z=((parcel[c]>>12)+Hydro__z_motion(last))&4095;
+      store current[c]=Hydro__velocity_word(eastward,northward);
+      store parcel[c]=if water[c]==0 && liquid==0 { 0 } else { advected_x|(advected_z<<12) };
+      let suspended = load[c] + mN + mE + mS + mW - sandN[c] - sandE[c] - sandS[c] - sandW[c];
+      let root = biomass[c] - litter[c] + grass[c] + sedge[c];
+      let room = clamp((incoming + outflow - root) >> 2, 0, liquid);
+      let scour = clamp(clamp(room - suspended, 0, 3), 0, soil[c]);
+      let drop = clamp(suspended - room, 0, suspended);
+      store water[c] = liquid;
+      store load[c] = suspended + scour - drop;
+      store soil[c] = soil[c] + drop - scour;
+      store eroded[c] = eroded[c] + scour;
+      store deposited[c] = deposited[c] + drop;
+    }
+  }
+
+  dynamics subsurface @deep (locality: 1, rewind: none) {
+    for c: Cell {
+      let i = to_i32(c);
+      let n = index_at(c, i - 64);
+      let e = index_at(c, i + 1);
+      let south_i = index_at(c, i + 64);
+      let w = index_at(c, i - 1);
+      let a = absorbed[c];
+      let h = suction[c];
+      let n_in = if i >= 64 { Hydro__seep(a,absorbed[n],h,suction[n]) } else { 0 };
+      let e_in = if (i & 63) != 63 { Hydro__seep(a,absorbed[e],h,suction[e]) } else { 0 };
+      let s_in = if i < 4032 { Hydro__seep(a,absorbed[south_i],h,suction[south_i]) } else { 0 };
+      let w_in = if (i & 63) != 0 { Hydro__seep(a,absorbed[w],h,suction[w]) } else { 0 };
+      store pore[c] = a + n_in + e_in + s_in + w_in;
+    }
+  }
+
+  // Snapshot after routing. Keep the exact remainder beside the whole
+  // temperature. The offset is constant during this heat exchange.
+  dynamics thermal_state @deep (locality: 0, rewind: none) {
+    for c: Cell {
+      let cell_capacity = Matter__soil_capacity(water[c],pore[c],ice[c]);
+      let whole = heat[c] / cell_capacity;
+      store capacity[c] = cell_capacity;
+      store thermal[c] = whole - 8 - (rock[c] >> 9);
+      store fraction[c] = heat[c] - whole * cell_capacity;
+      store spare[c] = heat[c] >> 2;
+    }
+  }
+
+  dynamics exchange @deep (locality: 1, rewind: none) {
+    for c: Cell {
+      let i = to_i32(c);
+      let n = index_at(c, i - 64);
+      let e = index_at(c, i + 1);
+      let south_i = index_at(c, i + 64);
+      let w = index_at(c, i - 1);
+      let north = i >= 64;
+      let east = (i & 63) != 63;
+      let south = i < 4032;
+      let west = (i & 63) != 0;
+      let dN = if north {
+        Matter__incoming(thermal[c],fraction[c],capacity[c],spare[c],
+                         thermal[n],fraction[n],capacity[n],spare[n])
+      } else { 0 };
+      let dE = if east {
+        Matter__incoming(thermal[c],fraction[c],capacity[c],spare[c],
+                         thermal[e],fraction[e],capacity[e],spare[e])
+      } else { 0 };
+      let dS = if south {
+        Matter__incoming(thermal[c],fraction[c],capacity[c],spare[c],
+                         thermal[south_i],fraction[south_i],capacity[south_i],spare[south_i])
+      } else { 0 };
+      let dW = if west {
+        Matter__incoming(thermal[c],fraction[c],capacity[c],spare[c],
+                         thermal[w],fraction[w],capacity[w],spare[w])
+      } else { 0 };
+      let flux_sum = dN + dE + dS + dW;
+      store heatN[c] = dN;
+      store heatE[c] = dE;
+      store heatS[c] = dS;
+      store heatW[c] = dW;
+      store heat_flux[c] = flux_sum;
+      let shade_n = if north { leaf_area[n] } else { 0 };
+      let shade_w = if west { leaf_area[w] } else { 0 };
+      let over = (leaf_area[c]*3 + shade_n + shade_w) >> 2;
+      let column = ((i&63)<<10)-28109;
+      let row = 61952-((i>>6)<<10);
+      let sunlight = clamp(256 - (vapour[c] >> 1) - (ice[c] >> 1), 0, 256);
+      let sun = if covered(column,row) { 0 } else { (sunlight*Sun__strength(epoch[c]))>>8 };
+      store solar[c] = sun;
+      store underlight[c] = (sun * (256-clamp(over,0,230))) >> 8;
+    }
+  }
+
+  step pair_at(k:i32,a:i32,b:i32,c:i32,d:i32,e:i32,f:i32,g:i32)->i32 {
+    if k<=4 { if k<=2 { if k==1 { a } else { b } } else { if k==3 { c } else { d } } }
+    else { if k==5 { e } else { if k==6 { f } else { g } } }
+  }
+
+  dynamics succession @deep (locality: 1, rewind: none) {
+    for c: Cell {
+      let i = to_i32(c);
+      let x = i & 63;
+      let z = i >> 6;
+      let ancestry = Geo__noise(x,z,seed()+27);
+      let footing = x >= 26 && x <= 29 && z >= 59 && z <= 62;
+      let turn = (epoch[c] + ancestry) & 31;
+      let chosen = Habitat__recruit(underlight[c],pore[c],water[c],soil[c],solar[c],ancestry,
+        footing,turn,moss[c], grass[c], fern[c], sedge[c], shrub[c], alder[c], fir[c]);
+      // 27,000 intervals / mean solar day. Integrate the duration
+      // of a deficit. A dark interval is not itself a lost plant.
+      let light_memory=clamp(exposure_reserve[c]+underlight[c]-22,0,594000);
+      let basal=if light_memory>0 { max(22,underlight[c]) } else { underlight[c] };
+      let threatened=Habitat__dieback(basal,pore[c],water[c],thermal[c],false,
+        moss[c], grass[c], fern[c], sedge[c], shrub[c], alder[c], fir[c]);
+      let exposed=if threatened>0 { pair_at(threatened,moss[c],grass[c],fern[c],
+                  sedge[c],shrub[c],alder[c],fir[c]) } else { 0 };
+      let live=biomass[c]-litter[c];
+      // Trial time constants of 64 tissue-days for slow turnover and
+      // one stressed tissue-day for acute loss. Serialize coincident
+      // debits and preserve the delayed slow debit for the next step.
+      let baseline=if live>0 { senescence[c]+live } else { 0 };
+      let insult=if live>0 { damage[c]+exposed } else { 0 };
+      let acute=insult>=27000 && threatened>0;
+      let old=baseline>=1728000 && !acute;
+      let oldest=Habitat__dieback(basal,pore[c],water[c],thermal[c],true,
+        moss[c], grass[c], fern[c], sedge[c], shrub[c], alder[c], fir[c]);
+      let spent=if acute { threatened } else { if old { oldest } else { 0 } };
+      store exposure_reserve[c]=light_memory;
+      store senescence[c]=baseline-(if old { 1728000 } else { 0 });
+      store damage[c]=insult-(if acute { 27000 } else { 0 });
+      let after = heat[c] + heat_flux[c];
+      let draw=Family__mix(epoch[c]*3019+i*23917+seed());
+      let inbound=pollen[index_at(c,Hydro__upwind(to_i32(c),64))];
+      let a=pair_at(chosen,moss_a[c],grass_a[c],fern_a[c],sedge_a[c],shrub_a[c],alder_a[c],fir_a[c]);
+      let b=pair_at(chosen,moss_b[c],grass_b[c],fern_b[c],sedge_b[c],shrub_b[c],alder_b[c],fir_b[c]);
+      let fa=Family__founder(x,z,chosen,seed(),0);
+      let fb=Family__founder(x,z,chosen,seed(),1);
+      let ca=if a==0 { Family__seedling(a,fa,inbound,chosen,draw) } else { a };
+      let cb=if b==0 { Family__seedling(b,fb,inbound,chosen,draw) } else { b };
+      let pick=Family__select(ca,cb,underlight[c],pore[c],thermal[c],water[c],draw);
+      let candidate=if pick==0 { ca } else { cb };
+      let gene=Family__alleles(candidate);
+      let fit=Family__growth_score(candidate,underlight[c],pore[c],thermal[c],water[c]);
+      let growth=Plants__viable(solar[c],thermal[c],pore[c],soil[c],stock[c],nutrient[c],biomass[c],after,
+        Family__demand(candidate));
+      let birth=if growth>0 && fit>0 && water[c]<=180 && oxygen[c]<120 { chosen } else { 0 };
+      let loss_a=pair_at(spent,moss_a[c],grass_a[c],fern_a[c],sedge_a[c],shrub_a[c],alder_a[c],fir_a[c]);
+      let loss_b=pair_at(spent,moss_b[c],grass_b[c],fern_b[c],sedge_b[c],shrub_b[c],alder_b[c],fir_b[c]);
+      let victim=Family__elder(loss_a,loss_b,underlight[c],pore[c],thermal[c],water[c]);
+      let created=birth*2+pick;
+      let removed=spent*2+victim;
+      store crossed[c]=if birth>0 && (inbound>>18)==birth && Family__mass(candidate)==0 { 1 } else { 0 };
+      store moss_a[c] = Family__renew(moss_a[c],2,gene,created,removed);
+      store moss_b[c] = Family__renew(moss_b[c],3,gene,created,removed);
+      store grass_a[c] = Family__renew(grass_a[c],4,gene,created,removed);
+      store grass_b[c] = Family__renew(grass_b[c],5,gene,created,removed);
+      store fern_a[c] = Family__renew(fern_a[c],6,gene,created,removed);
+      store fern_b[c] = Family__renew(fern_b[c],7,gene,created,removed);
+      store sedge_a[c] = Family__renew(sedge_a[c],8,gene,created,removed);
+      store sedge_b[c] = Family__renew(sedge_b[c],9,gene,created,removed);
+      store shrub_a[c] = Family__renew(shrub_a[c],10,gene,created,removed);
+      store shrub_b[c] = Family__renew(shrub_b[c],11,gene,created,removed);
+      store alder_a[c] = Family__renew(alder_a[c],12,gene,created,removed);
+      store alder_b[c] = Family__renew(alder_b[c],13,gene,created,removed);
+      store fir_a[c] = Family__renew(fir_a[c],14,gene,created,removed);
+      store fir_b[c] = Family__renew(fir_b[c],15,gene,created,removed);
+      // Respiration consumes funded litter and oxygen. The trial
+      // rate is one unit per 12 litter-days at thermal = 16.
+      let activity=if oxygen[c]>0 && pore[c]<176 { clamp(thermal[c],0,32) } else { 0 };
+      let respiration=if litter[c]>0 { microbial[c]+litter[c]*activity } else { 0 };
+      let release=if respiration>=5184000 { 1 } else { 0 };
+      store microbial[c]=respiration-release*5184000;
+      store genotype[c] = ancestry;
+      store recruit[c] = birth;
+      store dieback[c] = spent;
+      store decay[c] = release;
+      store moss[c] = moss[c] + Habitat__change(1,birth,spent);
+      store grass[c] = grass[c] + Habitat__change(2,birth,spent);
+      store fern[c] = fern[c] + Habitat__change(3,birth,spent);
+      store sedge[c] = sedge[c] + Habitat__change(4,birth,spent);
+      store shrub[c] = shrub[c] + Habitat__change(5,birth,spent);
+      store alder[c] = alder[c] + Habitat__change(6,birth,spent);
+      store fir[c] = fir[c] + Habitat__change(7,birth,spent);
+      store litter[c] = litter[c] + (if spent > 0 { 1 } else { 0 }) - release;
+    }
+  }
+
+  dynamics commit_life @deep (locality: 0, rewind: none) {
+    for c: Cell {
+      let after = heat[c] + heat_flux[c];
+      let delta = (if recruit[c] > 0 { 1 } else { 0 }) - decay[c];
+      store heat[c] = after - delta * 8;
+      store biomass[c] = biomass[c] + delta;
+      store bound[c] = bound[c] + delta;
+      store nutrient[c] = nutrient[c] - delta;
+      store stock[c] = stock[c] - delta;
+      store oxygen[c] = oxygen[c] + delta;
+      store pore[c] = pore[c] - delta;
+      let i = to_i32(c);
+      let x = i & 63;
+      let z = i >> 6;
+      let wind = Hydro__upwind(to_i32(c),64);
+      let wood = alder[c] + fir[c];
+      let chance=Family__mix(i*7207+epoch[c]*601+seed());
+      let donor=(chance%7)+1;
+      let mother=pair_at(donor,moss_a[c],grass_a[c],fern_a[c],sedge_a[c],shrub_a[c],alder_a[c],fir_a[c]);
+      let father=pair_at(donor,moss_b[c],grass_b[c],fern_b[c],sedge_b[c],shrub_b[c],alder_b[c],fir_b[c]);
+      let source=if (chance&32)==0 { mother } else { father };
+      store pollen[c]=if solar[c]>=80 { Family__adult(source,donor,chance>>8) } else { 0 };
+      let broad=Family__dominant(alder_a[c],alder_b[c]);
+      let narrow=Family__dominant(fir_a[c],fir_b[c]);
+      let crown=Family__dominant(broad,narrow);
+      let height=Plants__height(wood,genotype[c]);
+      let scale=224+Family__stature(crown)*11-Family__roots(crown)*4;
+      store tree_cm[c] = (height*scale)>>8;
+      let foliage=(wood*(18+Family__lamina(crown)*2))>>3;
+      store leaf_area[c] = clamp(foliage + shrub[c]*2 + fern[c] + grass[c],0,224);
+      store wind_x[c] = 625 * (x - (wind & 63));
+      let wind_z0 = wind >> 6;
+      store wind_z[c] = 625 * (z - wind_z0);
+      store epoch[c] = (epoch[c] + 1) & 1073741823;
+    }
+  }
+
+  law communities @deep {
+    reduce(+, 0, for c: Cell =>
+      if exposure_reserve[c] < 0 || exposure_reserve[c]>594000 || senescence[c]<0 ||
+        senescence[c]>=1728096 || damage[c]<0 || damage[c]>=27000 ||
+        microbial[c]<0 || microbial[c]>=5184000 ||
+        moss[c] < 0 || grass[c] < 0 || fern[c] < 0 || sedge[c] < 0 || shrub[c] < 0 || alder[c] < 0 || fir[c] < 0 ||
+        !Family__valid(moss_a[c]) || !Family__valid(moss_b[c]) ||
+        Family__mass(moss_a[c])+Family__mass(moss_b[c])!=moss[c] ||
+        !Family__valid(grass_a[c]) || !Family__valid(grass_b[c]) ||
+        Family__mass(grass_a[c])+Family__mass(grass_b[c])!=grass[c] ||
+        !Family__valid(fern_a[c]) || !Family__valid(fern_b[c]) ||
+        Family__mass(fern_a[c])+Family__mass(fern_b[c])!=fern[c] ||
+        !Family__valid(sedge_a[c]) || !Family__valid(sedge_b[c]) ||
+        Family__mass(sedge_a[c])+Family__mass(sedge_b[c])!=sedge[c] ||
+        !Family__valid(shrub_a[c]) || !Family__valid(shrub_b[c]) ||
+        Family__mass(shrub_a[c])+Family__mass(shrub_b[c])!=shrub[c] ||
+        !Family__valid(alder_a[c]) || !Family__valid(alder_b[c]) ||
+        Family__mass(alder_a[c])+Family__mass(alder_b[c])!=alder[c] ||
+        !Family__valid(fir_a[c]) || !Family__valid(fir_b[c]) ||
+        Family__mass(fir_a[c])+Family__mass(fir_b[c])!=fir[c] ||
+        litter[c] < 0 || (fir[c] > 0 && alder[c] > 0) ||
+        moss[c] + grass[c] + fern[c] + sedge[c] + shrub[c] + alder[c] + fir[c] + litter[c] != biomass[c] ||
+        leaf_area[c] < 0 || leaf_area[c] > 224 { 1 } else { 0 }) == 0;
+  }
+
+  law inventory_bounds @deep {
+    reduce(+, 0, for c: Cell =>
+      if water[c] < 0 || water[c] > 4096 || vapour[c] < 0 || ice[c] < 0 || pore[c] < 0 ||
+         bound[c] < 0 || load[c] < 0 || soil[c] < 0 || biomass[c] < 0 || stock[c] < 0 ||
+         nutrient[c] < 0 || heat[c] < 0 || rain[c] < 0 || eroded[c] < 0 ||
+         deposited[c] < 0 || flow[c] < 0 || air_credit[c] < 0 || air_credit[c] > 1 ||
+         evap_credit[c] < 0 || evap_credit[c] > 511 ||
+         airborne[c] < 0 || local_air[c] < 0 || ice[c] > 4096 || pore[c] > 176 ||
+         fraction[c] < 0 || fraction[c] >= capacity[c] || capacity[c] > 886 ||
+         pressure[c]<0 || pressure[c]>=1048576 || parcel[c]<0 || parcel[c]>=16777216 ||
+         (current[c]&4095)>2048 || (current[c]>>12)>2048 || current[c]<0 ||
+         bound[c] != biomass[c] || oxygen[c] < 0 || oxygen[c] > 120 { 1 } else { 0 }) == 0;
+  }
+
+  probe total_rain @deep { reduce(+, 0, for c: Cell => rain[c]); }
+  probe total_water @deep { reduce(+, 0, for c: Cell => water[c]); }
+  probe total_load @deep { reduce(+, 0, for c: Cell => load[c]); }
+  probe total_eroded @deep { reduce(+, 0, for c: Cell => eroded[c]); }
+  probe total_biomass @deep { reduce(+, 0, for c: Cell => biomass[c]); }
+  probe total_deposited @deep { reduce(+, 0, for c: Cell => deposited[c]); }
+  probe total_flow @deep { reduce(+, 0, for c: Cell => flow[c]); }
+  probe total_vapour @deep { reduce(+, 0, for c: Cell => vapour[c]); }
+  probe total_ice @deep { reduce(+, 0, for c: Cell => ice[c]); }
+  probe total_pore @deep { reduce(+, 0, for c: Cell => pore[c]); }
+
+  law water_closed @deep {
+    reduce(+, 0, for c: Cell => water[c] + vapour[c] + pore[c] + ice[c] + bound[c]) == 1310720;
+  }
+  law soil_closed @deep {
+    reduce(+, 0, for c: Cell => soil[c] + load[c]) == 786432;
+  }
+  law thermal_closed @deep {
+    reduce(+, 0, for c: Cell => heat[c] + 16 * vapour[c] - 4 * ice[c] + 8 * biomass[c]) == 30801920;
+  }
+  law carbon_closed @deep {
+    reduce(+, 0, for c: Cell => stock[c] + biomass[c]) == 393216;
+  }
+  law oxygen_closed @deep {
+    reduce(+, 0, for c: Cell =>
+      2 * stock[c] + 2 * oxygen[c] + biomass[c] + water[c] + vapour[c] + pore[c] + ice[c]) == 2293760;
+  }
+  law nutrient_closed @deep {
+    reduce(+, 0, for c: Cell => nutrient[c] + biomass[c]) == 393216;
+  }
+}

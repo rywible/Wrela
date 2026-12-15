@@ -1,0 +1,26 @@
+// W4 development stand. One growth unit fixes one carbon, nutrient
+// and pore-water unit. The stored energy returns on respiration.
+module Botany {
+  step growth(light: i32, temp: i32, moisture: i32, depth: i32,
+              carbon: i32, mineral: i32, wood: i32, heat: i32) -> i32 {
+    viable(light,temp,moisture,depth,carbon,mineral,wood,heat,9)
+  }
+  // The occupation model supplies a minimum root-zone reserve. Each
+  // increment still binds one local water unit with carbon and mineral.
+  step viable(light: i32, temp: i32, moisture: i32, depth: i32,
+              carbon: i32, mineral: i32, wood: i32, heat: i32, need: i32) -> i32 {
+    if temp > 2 && temp < 40 && moisture >= need && moisture > 0 && depth > 12 &&
+        light > 80 && carbon > 0 && mineral > 0 && heat >= 16 && wood < 96 { 1 } else { 0 }
+  }
+  // Geometry of an established stand, in centimetres. The shoot is
+  // a derived view of a funded biomass stock. Root sites are fixed.
+  // This allometry is a development hypothesis, not a calibrated species.
+  step height(wood: i32, genotype: i32) -> i32 {
+    let potential = 990 + (genotype & 511);
+    if wood < 3 { 0 } else { (potential * clamp(wood-2,0,64)) / 64 }
+  }
+
+  step stress(temp: i32, moisture: i32, water: i32, wood: i32) -> i32 {
+    if wood > 0 && (temp < -10 || temp > 45 || moisture == 0 || water > 96) { 1 } else { 0 }
+  }
+}

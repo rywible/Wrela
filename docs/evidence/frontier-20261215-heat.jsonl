@@ -1,0 +1,17 @@
+{"rejection":"water_closed","firstFailedStep":1,"ms":65.008}
+{"rejection":"thermal_closed","firstFailedStep":1,"ms":73.391}
+{"conduction":{"faces":24,"transport":12,"twiceDeltaV":-55.5,"weightedFlux":28.0,"maxUnmovedGap":0.0},"tick":1,"side":4}
+{"rejectedRounding":["integer face",1,"E",-2,-1]}
+{"conduction":{"faces":24,"transport":12,"twiceDeltaV":-55.5,"weightedFlux":28.0,"maxUnmovedGap":0.0},"tick":1,"side":4}
+{"conduction":{"faces":24,"transport":4,"twiceDeltaV":-25.583333333333332,"weightedFlux":12.84375,"maxUnmovedGap":0.9895833333333334},"tick":2,"side":4}
+{"conduction":{"faces":24,"transport":4,"twiceDeltaV":-15.541666666666666,"weightedFlux":7.8125,"maxUnmovedGap":0.9895833333333334},"tick":3,"side":4}
+{"conduction":{"faces":24,"transport":4,"twiceDeltaV":-21.38144329896907,"weightedFlux":10.731958762886597,"maxUnmovedGap":0.9896907216494846},"tick":4,"side":4}
+{"side":4,"ticks":4,"activeSamples":4,"entry":"7e2587c80dbd792a444d8882154a3c2376084f2c5470b9f41ed6ced86513aaa9","trace":"440f02fa8177d1e926973b4f42fe9e492ee87cea11baefe7afd14b597048293d","artifact":{"wasm":182693877088422756,"wgsl":8254388331161370122},"pairedCut":null,"paths":["TypedDecl","ParIR","AuditWasm","Wasmtime","Apple M4","WGSL SRAM pairs"],"bytes":65536,"runMs":640.464,"totalMs":813.245}
+{"conduction":{"faces":8064,"transport":2101,"twiceDeltaV":-7311.229166666667,"weightedFlux":3693.3333333333335,"maxUnmovedGap":0.8333333333333334},"tick":1,"side":64}
+{"conduction":{"faces":8064,"transport":386,"twiceDeltaV":-2125.5111311711066,"weightedFlux":1067.7320895427172,"maxUnmovedGap":0.9896907216494846},"tick":65,"side":64}
+{"side":64,"ticks":66,"activeSamples":2,"entry":"e13b90c29e0396162ef1ed15e801264b518c6125275cb231ad1ed1bcf42561f1","trace":"3b7c7cf28144be1ccd5becf84756dbedf355168b4eb7a3619975ffcadeccf93a","artifact":{"wasm":5454083896104198860,"wgsl":13175729415643295080},"pairedCut":{"laneXor":1,"lanes":4096,"rows":8,"sharedPass":7},"paths":["TypedDecl","ParIR","AuditWasm","Wasmtime","Apple M4","WGSL SRAM pairs"],"bytes":851968,"runMs":12130.052,"totalMs":12752.868}
+{"coldMs":680.684,"type":"displayed","state":"a6f61ef4f7435444bc998ccff75dd37b5cb203a6890fafa09473246d9b1e569f","screen":"ed086b92b1bd98e8072b5e01c3901fe65e443f77a665ea097b6845a752a36c3e","tick":66,"serial":1797360950235128,"build":"623e5e0fbb04e42fa9316294c159f722e5e557871a103e96370fcf1f67f89183","slips":0,"w":1360,"h":813}
+{"type":"controls","mutations":5,"wideFailure":true,"negativeFailure":true,"pausedAt":66,"next":129,"slips":0}
+{"case":"rejected","serial":1797360950235130,"saveToVerdictMs":329.933}
+{"case":"displayed","serial":1797360950235132,"saveToVerdictMs":376.236}
+{"browser":true,"warmups":0,"rejected":{"n":1,"p50":329.933,"p95":329.933,"worst":329.933},"displayed":{"n":1,"p50":376.236,"p95":376.236,"worst":376.236}}

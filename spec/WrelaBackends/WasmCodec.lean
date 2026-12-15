@@ -74,7 +74,7 @@ inductive WasmInstrV2 where
   | i64Const (v : Int)
   | i32Eqz | i32Eq | i32Ne
   | i32LtS | i32LtU | i32GtS | i32GtU | i32LeS | i32LeU | i32GeS | i32GeU
-  | i32Add | i32Sub | i32Mul
+  | i32Add | i32Sub | i32Mul | i32DivU
   | i32And | i32Or | i32Xor | i32Shl | i32ShrS | i32ShrU
   | i64Add | i64Sub | i64Mul
   | i64And | i64Or | i64Xor | i64Shl | i64ShrS | i64ShrU
@@ -479,7 +479,7 @@ def wasmEncInstrWith (sub : List WasmInstrV2 → List UInt8) : WasmInstrV2 → L
   | .i32Eqz => [0x45] | .i32Eq => [0x46] | .i32Ne => [0x47]
   | .i32LtS => [0x48] | .i32LtU => [0x49] | .i32GtS => [0x4A] | .i32GtU => [0x4B]
   | .i32LeS => [0x4C] | .i32LeU => [0x4D] | .i32GeS => [0x4E] | .i32GeU => [0x4F]
-  | .i32Add => [0x6A] | .i32Sub => [0x6B] | .i32Mul => [0x6C]
+  | .i32Add => [0x6A] | .i32Sub => [0x6B] | .i32Mul => [0x6C] | .i32DivU => [0x6E]
   | .i32And => [0x71] | .i32Or => [0x72] | .i32Xor => [0x73]
   | .i32Shl => [0x74] | .i32ShrS => [0x75] | .i32ShrU => [0x76]
   | .i64Add => [0x7C] | .i64Sub => [0x7D] | .i64Mul => [0x7E]
@@ -522,7 +522,7 @@ def wasmDecSimpleOp : UInt8 → Option WasmInstrV2
   | 0x45 => some .i32Eqz | 0x46 => some .i32Eq | 0x47 => some .i32Ne
   | 0x48 => some .i32LtS | 0x49 => some .i32LtU | 0x4A => some .i32GtS | 0x4B => some .i32GtU
   | 0x4C => some .i32LeS | 0x4D => some .i32LeU | 0x4E => some .i32GeS | 0x4F => some .i32GeU
-  | 0x6A => some .i32Add | 0x6B => some .i32Sub | 0x6C => some .i32Mul
+  | 0x6A => some .i32Add | 0x6B => some .i32Sub | 0x6C => some .i32Mul | 0x6E => some .i32DivU
   | 0x71 => some .i32And | 0x72 => some .i32Or | 0x73 => some .i32Xor
   | 0x74 => some .i32Shl | 0x75 => some .i32ShrS | 0x76 => some .i32ShrU
   | 0x7C => some .i64Add | 0x7D => some .i64Sub | 0x7E => some .i64Mul
@@ -976,7 +976,7 @@ private theorem wasmDecInstrsFuel_enc :
               cases i with
               | nop | ret | drop | select
               | i32Eqz | i32Eq | i32Ne | i32LtS | i32LtU | i32GtS | i32GtU | i32LeS | i32LeU | i32GeS | i32GeU
-              | i32Add | i32Sub | i32Mul | i32And | i32Or | i32Xor | i32Shl | i32ShrS | i32ShrU
+              | i32Add | i32Sub | i32Mul | i32DivU | i32And | i32Or | i32Xor | i32Shl | i32ShrS | i32ShrU
               | i64Add | i64Sub | i64Mul | i64And | i64Or | i64Xor | i64Shl | i64ShrS | i64ShrU
               | i32WrapI64 | i64ExtendI32S | i64ExtendI32U =>
                   simp only [wasmEncInstrWith, List.cons_append, List.nil_append]
@@ -1427,6 +1427,7 @@ inductive WasmCtrl where
   | normal
   | branch (depth : Nat)
   | returned
+  | trapped
   deriving DecidableEq, Repr
 
 structure WasmStateV2 where
@@ -1593,6 +1594,12 @@ def evalWasmInstrWith (L : MemoryLayout)
   | .i32Add => match st.stack with | b :: a :: rest => { st with stack := .i32 (a.asI32 + b.asI32) :: rest } | _ => st
   | .i32Sub => match st.stack with | b :: a :: rest => { st with stack := .i32 (a.asI32 - b.asI32) :: rest } | _ => st
   | .i32Mul => match st.stack with | b :: a :: rest => { st with stack := .i32 (a.asI32 * b.asI32) :: rest } | _ => st
+  | .i32DivU =>
+      match st.stack with
+      | b :: a :: rest =>
+        if b.asI32 == 0 then {st with ctrl := .trapped}
+        else {st with stack := .i32 (a.asI32 / b.asI32) :: rest}
+      | _ => st
   | .i32And => match st.stack with | b :: a :: rest => { st with stack := .i32 (a.asI32 &&& b.asI32) :: rest } | _ => st
   | .i32Or  => match st.stack with | b :: a :: rest => { st with stack := .i32 (a.asI32 ||| b.asI32) :: rest } | _ => st
   | .i32Xor => match st.stack with | b :: a :: rest => { st with stack := .i32 (a.asI32 ^^^ b.asI32) :: rest } | _ => st

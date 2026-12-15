@@ -37,6 +37,7 @@
   - `soaLayout_enum_roundtrip`
 -/
 import WrelaCore.MemRegion
+import WrelaLang.HTable
 import WrelaLang.DeclElab
 
 namespace WrelaLang
@@ -57,6 +58,7 @@ def declLeafByteSize : DeclTy → Nat
   | .i64 | .u64 | .sat64 => 8
   | .fiber8 inner => 8 * declLeafByteSize inner
   | .leech24 => 48
+  | .htable8 => 4 * HTable8.width
   | .hv4k => 512
   | .vec3 inner => 3 * declLeafByteSize inner
   | .named _ => 4
@@ -65,6 +67,7 @@ theorem declLeafByteSize_pos (ty : DeclTy) : 0 < declLeafByteSize ty := by
   induction ty with
   | fiber8 inner ih => simp only [declLeafByteSize]; omega
   | vec3 inner ih => simp only [declLeafByteSize]; omega
+  | htable8 => decide
   | _ => simp [declLeafByteSize]
 
 /-- Lookup a named type declaration (`record` or `enum`) by name. -/
@@ -97,7 +100,7 @@ def declTyByteSizeSoa : Nat → List TypeDecl → DeclTy → Option Nat
       | .i16 | .u16 | .sat16 | .fix16 | .q15 | .q12 | .bam16
       | .i32 | .u32 | .sat32 | .idx _
       | .i64 | .u64 | .sat64
-      | .leech24 | .hv4k => some (declLeafByteSize ty)
+      | .leech24 | .htable8 | .hv4k => some (declLeafByteSize ty)
       | .fiber8 inner =>
           if inner.isNumeric then some (8 * declLeafByteSize inner) else none
       | .vec3 inner =>
@@ -191,7 +194,7 @@ def flattenDeclTyCols : Nat → List TypeDecl → DeclTy → String → Option (
       | .i16 | .u16 | .sat16 | .fix16 | .q15 | .q12 | .bam16
       | .i32 | .u32 | .sat32 | .idx _
       | .i64 | .u64 | .sat64
-      | .leech24 | .hv4k =>
+      | .leech24 | .htable8 | .hv4k =>
           some [{ colName := pfx, elemTy := ty, elemBytes := declLeafByteSize ty, elemMult := 1 }]
       | .fiber8 inner =>
           if inner.isNumeric then
@@ -235,7 +238,7 @@ theorem flattenDeclTyCols_elemBytes_exact :
       | i16 | u16 | sat16 | fix16 | q15 | q12 | bam16
       | i32 | u32 | sat32 | idx _
       | i64 | u64 | sat64
-      | leech24 | hv4k =>
+      | leech24 | htable8 | hv4k =>
           simp only [flattenDeclTyCols, Option.some.injEq] at h
           subst h; intro s hs
           simp only [List.mem_singleton] at hs; subst hs; rfl
@@ -630,7 +633,7 @@ mutual
 def collectHoldInStmt (env : ElabEnv) (path : String) (domCard : Nat) :
     TypedDynStmt → List (String × Span × DeclTy × Nat)
   | .letS _ _ _ _ rhs => collectHoldInExpr env (holdPathChild path "rhs") domCard rhs
-  | .shear _ _ _ _ _ _ rhs => collectHoldInExpr env (holdPathChild path "rhs") domCard rhs
+  | .store _ _ _ _ _ _ rhs | .shear _ _ _ _ _ _ rhs => collectHoldInExpr env (holdPathChild path "rhs") domCard rhs
   | .flux _ _ _ _ _ _ _ _ amt => collectHoldInExpr env (holdPathChild path "rhs") domCard amt
   | .forEach _ _ _ _ dom body =>
       let c := (domainCardOf env dom).getD 1

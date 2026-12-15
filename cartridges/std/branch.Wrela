@@ -1,0 +1,126 @@
+// A reference fork and terminal leaf sprays. Local units are 1/256 m.
+// Each value carries a signed surface estimate in its high bits and a
+// material in the low two. Min breaks equal-distance ties towards wood.
+// The finite sampler below defines the experiment, not a continuous
+// visibility or a conservative distance proof.
+module Branch {
+  step span2(x:i32,y:i32) -> i32 {
+    let a=abs(x);
+    let b=abs(y);
+    max(max(a,b),((a+b)*181)>>8)
+  }
+  // A tapered axis runs 256 units upward. The slope bounds keep the
+  // transverse section well behaved near the two capped endpoints.
+  step limb(x:i32,y:i32,z:i32,xs:i32,zs:i32,r:i32) -> i32 {
+    let h=clamp(y,0,256);
+    let dx=x-((xs*h)>>8);
+    let dz=z-((zs*h)>>8);
+    let w=(r*(352-h))>>8;
+    max(span2(dx,dz)-w,abs(y-h)-w)
+  }
+  step spray(x:i32,y:i32,z:i32,seed:i32) -> i32 {
+    let hull=max(span2(x,z)-75,abs(y)-84);
+    let cell=(x>>5)*4271+(y>>5)*577+(z>>5)*1229+seed;
+    let phase=(cell^(cell>>5))*1031;
+    let a=(x&31)-16;
+    let b=(y&31)-16;
+    let c=(z&31)-16;
+    let along=if (phase&4)==0 { a } else { c };
+    let across=if (phase&4)==0 { c } else { a };
+    let angle=((phase>>3)&15)-7;
+    let height=b-((angle*along)>>4)-((abs(across)*3)>>2);
+    let leaf=max((abs(height)>>1)-1,span2(across*2,along)-14);
+    max(hull,leaf)
+  }
+  step surface(x:i32,y:i32,z:i32) -> i32 {
+    let base=limb(x,y+241,z,12,20,25);
+    let side=limb(x-6,y+113,z-10,-154,56,17);
+    let tip=limb(x-12,y-4,z-20,103,-92,15);
+    let twig=limb((x-66)*2,(y-95)*2,(z+14)*2,156,111,14)>>1;
+    let spur=limb((x+79)*2,(y-28)*2,(z-46)*2,68,-152,10)>>1;
+    let wood=min(min(base,side),min(tip,min(twig,spur)));
+    let left=spray(x+146,y-142,z-66,411);
+    let right=spray(x-129,y-173,z+70,293);
+    let front=spray(x+45,y-155,z+28,103);
+    let bud=spray(x-144,y-209,z-41,703);
+    let leaves=min(min(left,right),min(front,bud));
+    min(wood*4+1,leaves*4+2)
+  }
+  // Positive square root on [0, 1024*1024). Inputs in the chart below
+  // use directions scaled by 512 and normals from a four-unit stencil.
+  step magnitude(n:i32) -> i32 {
+    let state=repeat(max: 10, bits=33554432) {
+      let b=bits>>16;
+      let q=bits&65535;
+      let u=q+b;
+      ((b>>1)<<16) | (if u*u<=n {u} else {q})
+    };
+    max(1,state&65535)
+  }
+  // Gnomonic chart about +z. The two intersection coordinates are at z=0.
+  // Origin (u,v,0), direction (sx,sy,512), moment (512v,-512u,u*sy-v*sx).
+  // One integer site per bin, symmetric around the optical axis. Ties
+  // select the lower bin. No ray in this chart crosses the rear seam.
+  step px(key:i32) -> i32 { ((key&31)*2-31)*8 }
+  step py(key:i32) -> i32 { (((key>>5)&31)*2-31)*8 }
+  step sx(key:i32) -> i32 { (((key>>10)&31)*2-31)*12 }
+  step sy(key:i32) -> i32 { (((key>>15)&31)*2-31)*12 }
+  step lx(key:i32) -> i32 { (((key>>20)&31)*2-31)*20 }
+  step ly(key:i32) -> i32 { (((key>>25)&31)*2-31)*20 }
+  step trace(key:i32) -> i32 {
+    let u=px(key);
+    let v=py(key);
+    let a=sx(key);
+    let b=sy(key);
+    // z = -192 .. 192 inclusive plus one sentinel. Every miss
+    // advances at least one lattice unit, even inside a leaf spray.
+    let result=repeat(max: 386, step_z=0) {
+      if step_z>=0 {
+        let z=step_z-192;
+        let field_value=surface(u+((a*z)>>9),v+((b*z)>>9),z);
+        let d=field_value>>2;
+        if z>192 { -1 } else {
+          if d<=0 { -2-step_z-((field_value&3)<<10) }
+          else { step_z + max(1,d>>1) }
+        }
+      } else { step_z }
+    };
+    if result>=0 { -2 } else { -2-result }
+  }
+  step rgb(r:i32,g:i32,b:i32) -> i32 {
+    clamp(r,0,255)|(clamp(g,0,255)<<8)|(clamp(b,0,255)<<16)
+  }
+  step color(key:i32,hit:i32) -> i32 {
+    let dx=sx(key);
+    let dy=sy(key);
+    let ax=lx(key);
+    let ay=ly(key);
+    let z=(hit&1023)-192;
+    let x=px(key)+((dx*z)>>9);
+    let y=py(key)+((dy*z)>>9);
+    let h=surface(x,y,z)>>2;
+    let nx=(surface(x+4,y,z)>>2)-h;
+    let ny=(surface(x,y+4,z)>>2)-h;
+    let nz=(surface(x,y,z+4)>>2)-h;
+    let n=magnitude(nx*nx+ny*ny+nz*nz);
+    let l=magnitude(ax*ax+ay*ay+262144);
+    let halfx=(ax-dx)>>1;
+    let halfy=(ay-dy)>>1;
+    let halfnorm=magnitude(halfx*halfx+halfy*halfy+262144);
+    let diffuse=clamp(((nx*ax+ny*ay-nz*512)<<8)/(n*l),0,256);
+    let cosine=clamp(((nx*halfx+ny*halfy-nz*512)<<8)/(n*halfnorm),0,256);
+    let x2=(cosine*cosine)>>8;
+    let x4=(x2*x2)>>8;
+    let x8=(x4*x4)>>8;
+    let x16=(x8*x8)>>8;
+    let shine=(x16*x16)>>9;
+    let light=diffuse+48;
+    let glint=if diffuse>0 { shine } else { 0 };
+    let pore=((x*21+(y>>2)*97+z*193)&31);
+    let bark=rgb(((light*(118+pore))>>8)+(glint>>2),
+      ((light*(79+pore))>>8)+(glint>>2),((light*(42+pore))>>8)+(glint>>2));
+    let leaf=rgb(17+((light*75)>>8)+glint,33+((light*124)>>8)+glint,14+((light*37)>>8)+glint);
+    if hit < 0 { rgb(180-(dy>>4),202-(dy>>5),218) }
+    else { if (hit>>10)==2 { leaf } else { bark } }
+  }
+}

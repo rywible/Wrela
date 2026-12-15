@@ -10,7 +10,7 @@ pub use wrela_abi::{CartridgeManifest, Field, ProbeEvaluator, Vec3Fix16};
 mod scanout;
 pub use scanout::Scanout;
 mod session;
-pub use session::WrelaGpuSession;
+pub use session::{GpuFrame, PipelineCache, WrelaGpuSession};
 pub mod audit;
 pub mod formula_wgsl;
 pub mod host;

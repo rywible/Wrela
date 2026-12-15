@@ -1,0 +1,40 @@
+// Equal keys, different owners and eight colliding slots. A full miss
+// cannot evict a prior value. Overwriting an existing key still works.
+world Memory {
+  index Agent = fin(2);
+  clock fast = @1x;
+
+  field sample[Agent] : i32 = 0 @world;
+  field key[Agent] : i32 = 0 @sensorium;
+  field value[Agent] : i32 = 0 @sensorium;
+  field history[Agent] : htable8 = 0 @mind;
+  field status[Agent] : i32 = 0 @mind;
+  field before[Agent] : i32 = 0 @mind;
+  field after[Agent] : i32 = 0 @actuator;
+
+  dynamics supply @fast (locality: 0, rewind: none) {
+    for a: Agent {
+      let n = sample[a];
+      store key[a] = if n < 9 { n << 3 } else { (n - 9) << 3 };
+      store value[a] = if to_i32(a) == 0 { n } else { 0 - n - 1 };
+      store sample[a] = n + 1;
+    }
+  }
+  dynamics policy @fast blanket(a) (locality: 0, rewind: none) {
+    for a: Agent {
+      let bank = history[a];
+      let k = key[a];
+      let v = value[a];
+      store status[a] = ht8_status(bank, k);
+      store before[a] = ht8_get(bank, k);
+      store history[a] = ht8_put(bank, k, v);
+      store after[a] = ht8_get(history[a], k);
+    }
+  }
+  law no_eviction {
+    reduce(+, 0, for a: Agent => if after[a] == (if status[a] < 0 { 0 } else { value[a] }) { 0 } else { 1 }) == 0;
+  }
+  probe retrieved { reduce(+, 0, for a: Agent => before[a]); }
+  probe written { reduce(+, 0, for a: Agent => after[a]); }
+  probe availability { reduce(+, 0, for a: Agent => status[a]); }
+}

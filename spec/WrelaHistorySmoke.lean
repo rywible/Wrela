@@ -1,0 +1,390 @@
+/- Regression tests on actual Wrela source, including a changed snapshot
+   and an endpoint collision. Run from spec after lake build. -/
+import WrelaVerify.Evidence
+import WrelaVerify.HistoryLaw
+import WrelaVerify.HistoryCommit
+import WrelaVerify.HistoryExchange
+import WrelaLang.DeclModule
+import WrelaIR.FilmPlan
+
+open WrelaCore WrelaLang WrelaVerify WrelaVerify.History
+
+private def demand (ok : Bool) (msg : String) : IO Unit :=
+  unless ok do throw (IO.userError msg)
+
+private def linked (text : String) (deps : List String) : IO (TypedDeclProg × SoaLayout) := do
+  let .ok (root,_) := declSpanParseUnit "<root>" text.toUTF8 | throw (IO.userError "root parse")
+  let mut base := text.utf8ByteSize+1
+  let mut units := [root]
+  for path in deps do
+    let bytes ← IO.FS.readBinFile ("../cartridges/" ++ path)
+    let .ok (u,_) := declSpanParseUnit path bytes base | throw (IO.userError path)
+    units := u :: units
+    base := base + bytes.size + 1
+  let .ok src := monomorphizeWorld {entryPath := root.path, units} | throw (IO.userError "link")
+  let .ok p := elabDeclProg src | throw (IO.userError "elaboration")
+  let some lay := buildSoaLayout p | throw (IO.userError "layout")
+  return (p,lay)
+
+private def ch (lay : SoaLayout) (name : String) : IO ChannelLayoutDesc := do
+  let some cd := lay.channels.find? (·.chanName == name) | throw (IO.userError name)
+  return cd
+
+-- Both fixtures use unconditional or rate-one laws only. For channel
+-- clocks, pass the loaded memory as the incoming snapshot to samples.
+private def failure (p : TypedDeclProg) (l : SoaLayout) (before after : Mem) :=
+  ((p.laws.zip (samples p l (before,after))).find? (·.2 == some false)).map (·.1.name)
+
+private def seamPolicy (p : TypedDeclProg) (l : SoaLayout) :
+    Policy Mem (Nat × Nat) String String where
+  check := failure p l
+  observe counts _ w :=
+    let probes := evalProbes p l w
+    let meets := fun name n => probes.any (fun (k,v) => k == name && v.asInt >= n)
+    let a := FirstStop.duration 2 counts.1 (meets "sink" 30)
+    let b := FirstStop.duration 2 counts.2 (meets "total" 1)
+    ((a.1,b.1),a.2.map (fun _ => "probe/sink") ++ b.2.map (fun _ => "probe/total"))
+
+private def clocks : IO Unit := do
+  let src ← IO.FS.readFile "../cartridges/examples/Cohort.Wrela"
+  let (p,l) ← linked src []
+  let m := initDeclMem p l
+  let w := (evalDeclStep p l m).1
+  let old := ReductionRows.endpoint p l (layout := some l) rfl none w
+  let cached := ReductionRows.endpoint p l rfl (some old) w
+  -- Same endpoint, different entering clocks.
+  for (before,expected) in [(m,[some true]),(w,[none])] do
+    demand (samples p l (before,w) == expected &&
+      selectSamples ((lawView p l (before,w)).1,cached.answers) == expected) "clock mask lost"
+
+-- One source mutates, a second source remains fixed. A stale reuse
+-- would keep the changed law true and its old total equal to 35.
+private def mixedEndpoints : IO Unit := do
+  let (p,l) ← linked "world Columns {
+    index I = fin(7);
+    clock fast = @1x;
+    field x[I] : i32 = 3;
+    field y[I] : i32 = 5;
+    dynamics flip @fast (locality: 0, rewind: landauer) {
+      for i: I { shear y[i] ^= x[i]; }
+    }
+    law stable @fast { reduce(+,0,for i:I => x[i]) == 21; }
+    law changed @fast { reduce(+,0,for i:I => y[i]) == 35; }
+    probe a { reduce(+,0,for i:I => x[i]); }
+    probe b { reduce(+,0,for i:I => y[i]); }
+  }" []
+  let m := initDeclMem p l
+  let w := (evalDeclStep p l m).1
+  let old := ReductionRows.endpoint p l (layout := some l) rfl none m
+  let values := fun (q : ReductionRows.Memo p (some l)) => q.readouts.map (·.2.asInt)
+  let next := ReductionRows.endpoint p l rfl (some old) w
+  let back := ReductionRows.endpoint p l rfl (some next) m
+  let same := ReductionRows.sameInputs p l m w 1024
+  demand (p.laws.map (fun lw => same lw.expr) == [true,false] &&
+          p.probes.map (fun pr => same pr.expr) == [true,false])
+    "endpoint dependency partition changed"
+  demand (old.answers.map Prod.snd == [true,true] && values old == [21,35] &&
+          next.answers.map Prod.snd == [true,false] && values next == [21,42] &&
+          next.answers == evalLaws p l w && next.readouts == evalProbes p l w &&
+          back.answers == old.answers && back.readouts == old.readouts)
+    "mixed endpoint reused stale law or probe"
+
+private def seam (world : String) (early : Bool) : IO Unit := do
+  let (p,l) ← linked world ["std/body_21.Wrela","std/sensorium_24d.Wrela"]
+  let m := initDeclMem p l
+  let displacement ← ch l "displacement"
+  let pending ← ch l "pending"
+  let delivered ← ch l "delivered"
+  let tick := fun a => (evalDeclStep p l a).1
+  let input := fun w delta msg =>
+    channelPush [] l (channelPush [] l w displacement (.intV delta)) pending (.intV msg)
+  let a := input m 4 4
+  let b := tick a
+  let c := input b (-4) (-4)
+  let d := tick c
+  let frames := [a.input,c.input]
+  let start : Cursor Mem (Nat × Nat) String String := ⟨⟨m,(0,0),[]⟩,[],[]⟩
+  let policy := seamPolicy p l
+  let next := load tick
+  let mid := advance policy next start [a.input]
+  let last := advance policy next mid [c.input]
+  let req : Request Mem (Nat × Nat) String String ByteArray := ⟨policy,next,start,frames,last⟩
+  let newlyArrived := fun w => readColU32 l w "field.stock" 32 == 1
+  demand (Discrimination.active req newlyArrived &&
+    !Discrimination.active {req with start := mid,tape := [c.input]} newlyArrived)
+    "activation borrowed from a prior checkpoint"
+  demand ((applyCertified req ()).toOption.isSome && check {req with tape := [a.input],finish := mid}
+    && check {req with start := mid,tape := [c.input]}) "split certificate"
+  demand (decide (last.state.committedRev = [d,b] ∧ last.state.world = d ∧
+    last.reasons = [.inr "probe/sink",.inr "probe/total"])) "triggering commit and simultaneous causes"
+  demand (readColU32 l b pending.countCol 0 == 1 && readColU32 l b delivered.countCol 0 == 0 &&
+    readColU32 l d delivered.countCol 0 == 1 &&
+    (channelPeek [] l d delivered).asInt == 4) "unread relay crossing checkpoint"
+  let reset := {mid with state := {mid.state with detector := (0,0)}}
+  let forged := {mid with state := {mid.state with world := {b with input := m.input}}}
+  demand (!check {req with start := reset,tape := [c.input]} &&
+    !check {req with finish := forged,tape := [a.input]} &&
+    !check {req with tape := [c.input,a.input]} &&
+    !check {req with tape := frames ++ [a.input]}) "accepted invalid join, tape or overrun"
+  let pair := fun name => [b,d].map fun w => readColU32 l w name 0
+  demand (pair "field.range" == (if early then [68,72] else [76,64]) &&
+    pair "field.intent" == (if early then [13,12] else [12,13]) &&
+    [b,d].map (fun w => readColU32 l w "field.stock" 32) == [1,0]) "sampling cut"
+  demand (p.laws.length == 3 && Projection.certifyHistory p l &&
+    Projection.ownerCount p l == 2) "private kernel coverage"
+  if early then return
+  let altered := input m (-4) 4
+  let changed := [altered.input,(input (tick altered) 4 (-4)).input]
+  demand (decide (frames ≠ changed)) "unchanged control"
+  for owner in [:2] do
+    let shielded := owner == 1
+    let memo := remember p l owner a
+    let (hit,out) := lookup p l owner memo altered
+    demand (hit == shielded && decide (out = query p l owner altered)) "policy memo"
+    demand ((Projection.owned p l owner).all (fun sp => decide (sp.seg = .state)) &&
+      decide (permitted p l owner (m,frames) = permitted p l owner (m,changed)) == shielded &&
+      decide (ownedTrace p l owner (m,frames) = ownedTrace p l owner (m,changed)) == shielded)
+      "delivery or private history"
+    let edited := writeColU32 l a "field.detections" owner 27
+    demand (!(lookup p l owner memo edited).1) "stale private byte"
+  IO.println "Seam checked split, queue, changed inputs, private hits and misses, reset and overrun."
+
+-- One matched physical intervention. Clamp packet lane 8 at the producer,
+-- leaving the camera, blanket policy, tariff and body update untouched.
+private def influence (src : String) : IO Unit := do
+  let deps := ["std/body_21.Wrela","std/sensorium_24d.Wrela"]
+  let clampTo := fun n => src.replace "Sense__gate(valid, hit)" ("Sense__gate(valid, " ++ n ++ ")")
+  let (p,l) ← linked src deps
+  let (lo,ll) ← linked (clampTo "68") deps
+  let (hi,lh) ← linked (clampTo "76") deps
+  let m := initDeclMem p l
+  demand (decide (initDeclMem lo ll = m ∧ initDeclMem hi lh = m)) "changed initialization"
+  let displacement ← ch l "displacement"
+  let frame := fun b : Bool =>
+    (channelPush [] l m displacement (.intV (if b then 4 else -4))).input
+  let route := fun s : Option Bool => match s with
+    | none => p
+    | some false => lo
+    | some true => hi
+  let validate := fun a b =>
+    if samples p l (a,b) == [some true,some true,some true] then none else some "law"
+  let d : Evidence.Design Mem Unit String String ByteArray Nat Nat (Nat × Nat) (List Nat) :=
+    { initial := m, detector := (), policy := ⟨validate,fun _ _ _ => ((),[])⟩
+      frame, step := fun s => load (fun w => (evalDeclStep (route s) l w).1)
+      fires := fun w => readColU32 l w "field.stock" 32 == 1 &&
+        readColU32 l w "field.Body__heat" 0 == 1
+      upstream := fun w => readColU32 l w "field.range" 0
+      mediator := fun w => (readColU32 l w "field.Sense__sensorium" 0 >>> 128) % 65536
+      outcome := fun w => (readColU32 l w "field.intent" 0,readColU32 l w "field.Body__action" 0)
+      shield := fun w => ["Sense__sensorium","detections","intent","Body__action"].map
+        (fun name => readColU32 l w ("field." ++ name) 1) }
+  demand ((applyCertified d ()).toOption.isSome &&
+    Evidence.response d none false == (13,13) && Evidence.response d none true == (12,12))
+    "sensor intervention, clamp or restoration"
+  demand (!Evidence.verify {d with fires := fun _ => false} &&
+    !Evidence.verify {d with step := fun _ => d.step none} &&
+    !Evidence.verify {d with outcome := fun _ => (12,12)} &&
+    !Evidence.verify {d with shield := fun w => [d.upstream w]} &&
+    !Evidence.verify {d with policy := {d.policy with check := fun _ _ => some "rejected"}})
+    "accepted dead premise, bypass, inert output, leak or rejection"
+  let a := (m,[frame false])
+  let b := (m,[frame true])
+  demand (Evidence.privateWitness p l 1 a b && !Evidence.privateWitness p l 0 a b &&
+    !Evidence.privateWitness p l 1 a a && !Evidence.privateWitness p l 1 (m,[]) b)
+    "private theorem missing a live premise"
+  IO.println "Seam verified six committed interventions and an inhabited private history."
+
+private def rejected (src : String) : IO Unit := do
+  let (p,l) ← linked (src.replace "intent[a]) <= 13" "intent[a]) != 12")
+    ["std/body_21.Wrela","std/sensorium_24d.Wrela"]
+  let m := initDeclMem p l
+  let first := (channelPush [] l m (← ch l "displacement") (.intV 4)).input
+  let start : Cursor Mem Nat String String := ⟨⟨m,0,[]⟩,[],[]⟩
+  let policy : Policy Mem Nat String String := ⟨failure p l,fun n _ _ => (n+1,["late"])⟩
+  let next := load (fun w => (evalDeclStep p l w).1)
+  let last := advance policy next start [first,m.input]
+  demand (decide (last.reasons = [.inl "sight"] ∧ last.state = start.state) &&
+    last.seenRev.length == 1 && !check ⟨policy,next,start,[first],last⟩) "rejected candidate leaked"
+
+private def transfer : IO Unit := do
+  let old : RegionExchange.Lane := ⟨3,7,8,6,1,1⟩
+  let w : RegionExchange.Lane := ⟨3,7,12,21,4,2⟩
+  let memo : Cache := ⟨3,7,(delivery 3 7).save old⟩
+  let s : Cursor RegionExchange.Lane Nat String String := ⟨⟨w,0,[]⟩,[],[]⟩
+  let p : Policy RegionExchange.Lane Nat String String :=
+    ⟨fun _ _ => none,fun n _ _ => (n+1,[])⟩
+  let events := [Transfer.offer 100,.receive 3 6,.receive 3 7,.receive 3 7]
+  let out := advance p (cached memo) s events
+  demand (check ⟨p,move,s,events,out⟩ &&
+    decide (out.state.world = ⟨3,7,12,15,0,12⟩) &&
+    decide (cached memo {w with key := 9} (.receive 3 7) = {w with key := 9}))
+    "relative patch, receiver capacity, stale or duplicate delivery"
+
+-- Two different programs as a mutation test. Both restore y after two ticks.
+private def exampleSource (operand : String) := "world Toggle {
+  index I = fin(7); clock fast = @1x;
+  field x[I] : i32 = 3;
+  field z[I] : i32 = 4;
+  field y[I] : i32 = 5;
+  dynamics flip @fast (locality: 0, rewind: landauer) {
+    for i: I { shear y[i] ^= " ++ operand ++ "[i]; }
+  }
+}"
+
+open TimeBridge in
+private def checkToggle (operand : String) (want : List Nat) (hit : Bool) : IO Mem := do
+  let (tp,lay) ← linked (exampleSource operand) []
+  let .ok plan := ExecutionPlan.build tp lay | throw (IO.userError "plan")
+  unless plan.route == .orderedColumns do throw (IO.userError "route")
+  let some y := lay.findCol "field.y" | throw (IO.userError "column")
+  let m := initDeclMem tp lay
+  let law : Law := ⟨0,1000000,1,50000,50000,0,0,0,1,⟨0,1⟩⟩
+  let s := initial law one
+  let a : TimeFrame := ⟨50000,50000,65536,0,.realtime,0⟩
+  let gap : TimeFrame := ⟨51000,0,65536,0,.pausedResume,1000⟩
+  let b : TimeFrame := ⟨101000,50000,65536,0,.realtime,0⟩
+  let first := advance law s a
+  let some resumed := resume law first 50000 gap | throw (IO.userError "pause")
+  let events : List Event := [.step ⟨a,first,false⟩ m.input, .gap 50000 gap,
+    .step ⟨b,advance law resumed b,false⟩ m.input]
+  let frames := tape events
+  let some ([u,v],last) := play (fun x => (evalDeclStep tp lay x).1) law s m events
+    | throw (IO.userError "paced source")
+  unless last.ticks == 2 && last.gaps == 1000 do throw (IO.userError "clock")
+  let orders := fun (_ : Nat) => plan.groups.map (fun g => Shader.grid (256*g))
+  let some ws := wasmTrace plan lay m frames | throw (IO.userError "Wasm")
+  let some gs := gpuTrace plan orders m frames.length | throw (IO.userError "WGSL")
+  let read := fun (h : Shader.Heap) => ((h (BitVec.ofNat 32 (y.off / 4))).map BitVec.toNat)
+  let policy : Policy Shader.Heap Nat String String := {
+    check := fun _ _ => none
+    observe := fun n _ h => (n+1,if read h == some 6 then ["six"] else []) }
+  let s0 : History.Cursor Mem Nat String String := ⟨⟨m,0,[]⟩,[],[]⟩
+  let reference := History.advance (pull Shader.view policy)
+    (load (fun x => (evalDeclStep tp lay x).1)) s0 frames
+  let inspect := FirstStop.inspect (accept policy) (project Shader.view s0)
+  for candidate in [[u,v].map Shader.view,ws.map Shader.view,gs] do
+    let out := inspect candidate
+    demand (candidate.map read == want.map some && out.state.detector == (if hit then 1 else 2)
+      && out.state.committedRev.reverse.map read == (if hit then [some 6] else want.map some)
+      && decide (out.reasons = (if hit then [.inr "six"] else []))
+      && decide (out.reasons = reference.reasons)) "decoded trace or monitor"
+  return v
+
+private def subfaces (full : Bool) : IO Unit := do
+  let src ← IO.FS.readFile "../cartridges/bench_v2/phase40_subfaces.Wrela"
+  -- One quintet and two tail slots for quick edits. Full keeps the
+  -- original 103 interfaces and samples the workgroup boundary.
+  let src := if full then src else (src.replace "517" "7").replace "1339" "13"
+  let (p,l) ← linked src ["std/world_regions.Wrela"]
+  let m := initDeclMem p l
+  let start : Cursor Mem Nat String String := ⟨⟨m,0,[]⟩,[],[]⟩
+  let policy : Policy Mem Nat String String := ⟨failure p l,fun n _ _ => (n+1,[])⟩
+  let next := load (fun w => (evalDeclStep p l w).1)
+  let mid := advance policy next start [m.input]
+  let later := List.replicate 5 m.input
+  let last := advance policy next mid later
+  let lanes := if full then [256,257,258,259] else [1,2,3,4]
+  let read := fun w name => lanes.map (readColU32 l w name)
+  demand (p.laws.length == 4 && read mid.state.world "field.flight" == [2,0,7,1] &&
+    read last.state.world "field.flight" == [0,0,0,0] &&
+    read last.state.world "field.stock" == [2,0,7,1] &&
+    check ⟨policy,next,start,m.input :: later,last⟩) "subface settlement"
+  IO.println s!"Subface transfer and delivery matched across the split on lanes {lanes}."
+
+private def discriminate : IO Unit := do
+  let src ← IO.FS.readFile "../cartridges/examples/Transfer.Wrela"
+  let mut runs : List (Discrimination.Run Mem Nat String String ByteArray) := []
+  let mut layouts := []
+  for (name,body) in [("forward","if u < v { 1 }"),("idle","if u < v { 0 }"),
+      ("backward","if v < u { 1 }"),
+      ("late","if u < v { if prev age[u] == 0 { 0 } else { 2 } }")] do
+    let (p,l) ← linked (src.replace "if u < v { 1 }" body) []
+    let m := initDeclMem p l
+    let start : Cursor Mem Nat String String := ⟨⟨m,0,[]⟩,[],[]⟩
+    let validate := fun a b =>
+      if samples p l (a,b) == [some true,some true] then none else some "law"
+    let policy : Policy Mem Nat String String := ⟨validate,fun n _ _ => (n+1,[])⟩
+    let next := load (fun w => (evalDeclStep p l w).1)
+    let tape := [m.input,m.input]
+    let q : Request Mem Nat String String ByteArray :=
+      ⟨policy,next,start,tape,advance policy next start tape⟩
+    runs := runs ++ [⟨name,q⟩]
+    layouts := l :: layouts
+  let l :: _ := layouts.reverse | throw (IO.userError "empty transfer suite")
+  let heat := fun w => (List.range 5).map fun i => Int.ofNat (readColU32 l w "field.heat" i)
+  let measure := fun ws : List Mem =>
+    let xs := ws.map heat
+    [xs.map List.sum,xs.map (fun row => (row.map fun x => x*x).sum),
+      xs.map (fun row => (row.zipIdx.map fun (x,i) => x*i).sum)]
+  let fires := fun w => readColU32 l w "field.age" 0 == 1
+  let test := Discrimination.replay Discrimination.transfer runs fires measure
+  demand (test [2] && !test [] && !test [0,1] && !test [0,2] && !test [3] &&
+    !Discrimination.replay Discrimination.transfer runs (fun _ => false) measure [2] &&
+    !Discrimination.replay Discrimination.transfer runs.tail fires measure [2])
+    "incomplete, inactive, blind or redundant Transfer certificate"
+  IO.println "Four initialized Transfer replays certified. Moment decides flow and timing."
+
+-- The actual scalar observer, across a change in public state. Require
+-- the fast path to run. Check against both the ordinary interpreter and
+-- a known value on either side of a divergent branch.
+private def preparedFilm : IO Unit := do
+  let (p,l) ← linked "world Optics {
+    index Site = fin(1);
+    clock fast = @1x;
+    field pigment[Site] : i32 = 27 @world;
+    dynamics shade @fast (locality: 0, rewind: none) {
+      for j: Site { store pigment[j] = pigment[j] + 8; }
+    }
+    step lift(n:i32) -> i32 { repeat(max: 3, k=n) { k+1 } }
+    step @snapshot frame_pixel(ox:i32,oy:i32,oz:i32,a:i32,b:i32,c:i32,d:i32,
+        x:i32,y:i32,w:i32,h:i32,tile:idx<Site>)->i32 {
+      let hue=lift(pigment[tile]+x);
+      if y<2 { hue } else { (hue<<8)+y }
+    }
+  }" []
+  let some st := p.steps.find? (·.name == "frame_pixel") | throw (IO.userError "missing film")
+  let m := initDeclMem p l
+  let post := (evalDeclStep p l m).1
+  for (state,base) in [(m,30),(post,38)] do
+    let plan := WrelaIR.prepareFilm p l state st .identity 7 4
+    demand plan.specialized "valid film did not specialize"
+    for y in [0:4] do
+      for x in [0:7] do
+        let expected := if y<2 then base+x else 256*(base+x)+y
+        let ref := WrelaIR.filmWord p l state st .identity 7 4 x y
+        demand (ref == expected && plan.read x y == ref) "changed film sample"
+  -- Construct the unsupported nodes below the elaborator, which already
+  -- bars effects from source-level films. Nested calls must decline too.
+  let e := st.body
+  let held := TypedExpr.unop e.span e.ty .always e.scope .hold e
+  let effect := TypedExpr.call e.span e.ty e.clk e.scope "ht_put" [e]
+  let wrap (arg : TypedExpr) := TypedExpr.call e.span e.ty e.clk e.scope "lift" [arg]
+  for bad in [held,effect,wrap held,wrap effect] do
+    let altered := { st with body := bad }
+    let declined := WrelaIR.prepareFilm p l post altered .identity 7 4
+    demand (!declined.specialized) "accepted unsupported scalar operation"
+    demand (declined.read 3 2 == WrelaIR.filmWord p l post altered .identity 7 4 3 2)
+      "fallback departed from ordinary evaluation"
+  demand (!(ScalarPlan.prepare ⟨p,[],l⟩ 1 e).specialized) "bypassed fuel"
+
+def main (args : List String) : IO Unit := do
+  if args.head? == some "--evidence" then
+    demand (args.contains "transfer" || args.contains "influence") "empty witness request"
+    if args.contains "transfer" then discriminate
+    if args.contains "influence" then influence (← IO.FS.readFile "../cartridges/examples/Seam.Wrela")
+    return
+  clocks
+  mixedEndpoints
+  preparedFilm
+  discriminate
+  let a ← checkToggle "x" [6,5] true
+  let b ← checkToggle "z" [1,5] false
+  demand (decide (a = b)) "expected identical final memories"
+  IO.println "Equal endpoints, distinct monitor decisions on paced source, decoded Wasm and WGSL."
+  let src ← IO.FS.readFile "../cartridges/examples/Seam.Wrela"
+  influence src
+  seam src false
+  seam (src.replace "stock[target[a]]" "entering[target[a]]") true
+  rejected src
+  transfer
+  subfaces (args != ["quick"])

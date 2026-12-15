@@ -1,4 +1,6 @@
 //! Stateful reference execution for all worlds handled by the typed evaluator.
+pub mod live;
+pub mod tape;
 use crate::oracle::{Operation, OracleWorker};
 use serde_json::Value;
 use wrela_host::{CartridgeManifest, Field};
@@ -13,6 +15,21 @@ pub struct World<'a> {
 }
 impl<'a> World<'a> {
     pub fn load(worker: &'a mut OracleWorker, src: &'a [u8]) -> Result<Self, String> {
+        Self::initialize(worker, src, Operation::RunV2)
+    }
+
+    /// Construct the typed initial memory and require a decoded independent
+    /// schedule in the same request. Zero committed transitions still means
+    /// zero samples, even when a law is false at the initial boundary.
+    pub fn load_checked(worker: &'a mut OracleWorker, src: &'a [u8]) -> Result<Self, String> {
+        Self::initialize(worker, src, Operation::CrossCheckV2)
+    }
+
+    fn initialize(
+        worker: &'a mut OracleWorker,
+        src: &'a [u8],
+        initial: Operation,
+    ) -> Result<Self, String> {
         let abi = worker
             .request(Operation::Inspect, src, "abi")
             .map_err(|e| e.to_string())?;
@@ -28,7 +45,7 @@ impl<'a> World<'a> {
             observations: Value::Null,
             elapsed: 0,
         };
-        world.run(0)?;
+        world.execute(0, initial)?;
         Ok(world)
     }
     pub fn run(&mut self, ticks: u32) -> Result<&Value, String> {
@@ -98,12 +115,33 @@ impl<'a> World<'a> {
             failed |= failure.is_some();
             sample["firstFailedStep"] = failure.into();
         }
+        let endpoints = observations["laws"]
+            .as_object()
+            .ok_or("missing law values")?;
+        let monitor = observations["lawHistory"]
+            .as_object()
+            .ok_or("missing law history")?;
+        if endpoints.len() != monitor.len()
+            || !endpoints
+                .iter()
+                .all(|(k, v)| monitor.contains_key(k) && v.is_boolean())
+        {
+            return Err("endpoint law coverage differs from monitor".into());
+        }
+        let endpoint_failed = endpoints.values().any(|v| v == false);
         observations["lawViolation"] = failed.into();
+        // An explicit read between samples can find a second, different
+        // failure. It does not create a synthetic sample on a slow clock.
+        observations["endpointViolation"] = endpoint_failed.into();
+        observations["ok"] = (!failed && !endpoint_failed).into();
         observations["elapsedSteps"] = elapsed.into();
         self.elapsed = elapsed;
         self.memory = reply.artifact;
         self.observations = observations;
         Ok(&self.observations)
+    }
+    pub fn observations(&self) -> &Value {
+        &self.observations
     }
     pub fn state(&self) -> &[u8] {
         &self.memory[..self.manifest.layout().state_bytes]

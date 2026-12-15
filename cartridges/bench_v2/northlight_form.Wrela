@@ -1,0 +1,129 @@
+import "std/first_person.Wrela" as View<Visitor>;
+import "std/geology.Wrela" as Geo;
+
+// Authored branching meshes for rendering a measured shoot. This program
+// supplies four normalised forms, each rooted at (0,0,0) in millimetres.
+// A parent must be present before its daughters can be placed. The living
+// watershed owns biomass, genetic variation, shoot height and root site.
+world NorthlightForm {
+  index Visitor = fin(1);
+  index Node = fin(1024);
+  clock fast = @1x;
+  field px[Node] : i32 = 0 @world;
+  field py[Node] : i32 = 0 @world;
+  field pz[Node] : i32 = 0 @world;
+  field girth[Node] : i32 = 0 @world;
+  field heading[Node] : i32 = 0 @world;
+  field curl[Node] : i32 = 0 @world;
+  field qx[Node] : i32 = 0 @world;
+  field qy[Node] : i32 = 0 @world;
+  field qz[Node] : i32 = 0 @world;
+  field qr[Node] : i32 = 0 @world;
+  field qa[Node] : i32 = 0 @world;
+  field qc[Node] : i32 = 0 @world;
+
+  // Reference meshes only. Positions within the patch and blade
+  // dimensions are in millimetres. The catchment supplies the numbers
+  // of occupied shoots. No process chooses abundance in the renderer.
+  field site_x[Node] : i32 = 0 @world;
+  field site_z[Node] : i32 = 0 @world;
+  field site_a[Node] : i32 = 0 @world;
+  field site_h[Node] : i32 = 0 @world;
+  field straw_x[Node] : i32 = 0 @world;
+  field straw_y[Node] : i32 = 0 @world;
+  field straw_z[Node] : i32 = 0 @world;
+  field bend_x[Node] : i32 = 0 @world;
+  field bend_z[Node] : i32 = 0 @world;
+  field spoke_y[Node] : i32 = 0 @world;
+  field spoke_x[Node] : i32 = 0 @world;
+  field spoke_z[Node] : i32 = 0 @world;
+  field tip_y[Node] : i32 = 0 @world;
+  field tip_r[Node] : i32 = 0 @world;
+
+  dynamics form @fast (locality: 0, rewind: none) {
+    for b: Node {
+      let k = to_i32(b);
+      let u = Geo__noise(k,13,6937);
+      let v = Geo__noise(k,23,8753);
+      let a = Geo__noise(k,37,4049);
+      let h = Geo__noise(k,7,2909);
+      // One V2 domain for stratified sampling, grass meshes and whorls.
+      store site_x[b] = (u * 4000 >> 10) - 2000;
+      store site_z[b] = (v * 4000 >> 10) - 2000;
+      store site_a[b] = a;
+      store site_h[b] = h;
+      let theta = k*25033 + a;
+      let spread = (k & 31) * 4;
+      let lean = 51 + (u >> 3) + spread;
+      let ux = View__sine(theta + 16384);
+      let uz = View__sine(theta);
+      store straw_x[b] = (spread*ux) >> 12;
+      store straw_z[b] = (spread*uz) >> 12;
+      store straw_y[b] = 175 + (v >> 2) - spread;
+      store bend_x[b] = (lean*ux) >> 12;
+      store bend_z[b] = (lean*uz) >> 12;
+    }
+  }
+
+  // Conifers carry whorls on a single tapering leader. Each domain
+  // quarter describes one form with 32 levels and eight lateral axes.
+  dynamics whorl @fast (locality: 0, rewind: none) {
+    for b: Node {
+      let i = to_i32(b);
+      let k = i & 255;
+      let j = k >> 3;
+      let family = i >> 8;
+      let twist = Geo__noise(k,i,982);
+      let angle = (k & 7)*8192 + j*24399 + twist*4;
+      let base = 1280 + j*376 + (twist >> 2);
+      let taper = (32-j) * (71 + family*9);
+      let width = 222 + ((taper*(800 + (Geo__noise(i,k,125) >> 1))) >> 10);
+      store spoke_y[b] = base;
+      store spoke_x[b] = (width*View__sine(angle+16384)) >> 12;
+      store spoke_z[b] = (width*View__sine(angle)) >> 12;
+      store tip_y[b] = base + 80 + j*16 + (twist >> 1) - ((width*(135 + family*71)) >> 10);
+      store tip_r[b] = 6 + (width >> 6);
+    }
+  }
+
+  dynamics bud @fast (locality: 128, rewind: none) {
+    for b: Node {
+      let i = to_i32(b);
+      let k = i & 255;
+      let parent_i = index_at(b,i-k+(k>>1));
+      let base_bud = k == 1;
+      let has_parent = base_bud || girth[parent_i] > 0;
+      let side = if (k & 1) == 0 { 1 } else { -1 };
+      let grain = Geo__noise(i,k,593);
+      let divergence = Geo__noise(k,i,107);
+      let fork = 6900 + 9*divergence;
+      let direction = if base_bud { (i>>8)*1456 } else {
+        if k < 4 { heading[parent_i] + (if k == 2 { 0 } else { 31744 }) } else {
+          heading[parent_i] + side*fork
+        }
+      };
+      let r = if base_bud { 280 } else { (girth[parent_i] * (620 + (grain >> 3))) >> 10 };
+      let bias = if base_bud { 0 } else { clamp(curl[parent_i] + (divergence >> 1) - 200, -300, 900) };
+      let extent = if base_bud { 1480 + (i>>8)*531 + (grain >> 1) } else { 340 + 8*r + (grain >> 1) };
+      let lateral = if base_bud { (grain>>1) - 167 } else { (extent*(498 + bias + (grain >> 2))) >> 10 };
+      let rise = if base_bud { extent } else { (extent*(984 - bias - (divergence >> 2))) >> 10 };
+      store qr[b] = if has_parent { r } else { 0 };
+      store qa[b] = if has_parent { direction } else { 0 };
+      store qc[b] = if has_parent { bias } else { 0 };
+      store qx[b] = if has_parent { px[parent_i] + ((lateral*View__sine(direction+16384)) >> 12) } else { 0 };
+      store qz[b] = if has_parent { pz[parent_i] + ((lateral*View__sine(direction)) >> 12) } else { 0 };
+      store qy[b] = if has_parent { py[parent_i] + rise } else { 0 };
+    }
+  }
+
+  dynamics join @fast (locality: 0, rewind: none) {
+    for b: Node {
+      store px[b] = qx[b];
+      store py[b] = qy[b];
+      store pz[b] = qz[b];
+      store girth[b] = qr[b];
+      store heading[b] = qa[b];
+      store curl[b] = qc[b];
+    }
+  }
+}

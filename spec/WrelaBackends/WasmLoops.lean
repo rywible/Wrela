@@ -7,7 +7,7 @@ open WrelaCore WrelaLang WrelaIR
 
 abbrev WFLayout (L : MemoryLayout) (m : Mem) : Prop := m.WFLayout L
 
-private theorem wfLayout_state_size {L : MemoryLayout} {m : Mem} (h : WFLayout L m) :
+theorem wfLayout_state_size {L : MemoryLayout} {m : Mem} (h : WFLayout L m) :
     m.state.size = L.stateBytes := by
   have h1 := h .state
   rw [byteList_length] at h1
@@ -91,7 +91,7 @@ theorem emitWasmMap_wf (baseOff card : Nat) (rhsC : Int)
   · simp only [wfWasmInstrListFuel, wfWasmInstrListWith, wfWasmInstrWith,
                Bool.and_eq_true, decide_eq_true_eq, h1, h2, hbo', hte']; decide
 
-private theorem wasmAddrToSpan_state (L : MemoryLayout) (addr len : Nat) (h : addr < L.stateBytes) :
+theorem wasmAddrToSpan_state (L : MemoryLayout) (addr len : Nat) (h : addr < L.stateBytes) :
     wasmAddrToSpan L addr len = { seg := .state, off := addr, len := len } := by
   unfold wasmAddrToSpan; rw [ite_eq_left h]
 
@@ -143,7 +143,7 @@ private theorem encodeLEBytes_4_of_bitvec_xor_eq (a : Nat) (c : Int) (ha : a < 2
   have hlt : a ^^^ (c % (2 ^ 32 : Int)).toNat < 2 ^ 32 := Nat.xor_lt_two_pow (n := 32) ha hcn
   rw [Nat.mod_eq_of_lt hlt]
 
-private theorem decodeLEBytes_lt (bs : List UInt8) : decodeLEBytes bs < 256 ^ bs.length := by
+theorem decodeLEBytes_lt (bs : List UInt8) : decodeLEBytes bs < 256 ^ bs.length := by
   induction bs with
   | nil => decide
   | cons b tl ih =>
@@ -151,7 +151,7 @@ private theorem decodeLEBytes_lt (bs : List UInt8) : decodeLEBytes bs < 256 ^ bs
       have hb : b.toNat < 256 := b.toBitVec.isLt
       omega
 
-private theorem fromTwosComp_i32_emod (u : Nat) (hu : u < 2 ^ 32) :
+theorem fromTwosComp_i32_emod (u : Nat) (hu : u < 2 ^ 32) :
     (fromTwosComp .i32 u) % (2 ^ 32 : Int) = (u : Int) := by
   unfold fromTwosComp
   dsimp only
@@ -185,7 +185,7 @@ private theorem maskDeclInt_u32_emod (x : Int) :
 
 /-- Single-element step equality: 4-byte `wasmMemReadU32` + `i32.add`/`i32.xor` + `wasmMemWriteU32`
     equals `readSoaVal` + `evalShearOp` + `writeSoaVal` for `.i32` / `.u32` columns in `.state`! -/
-private theorem wasmShearSingle_eq_soa (types : List TypeDecl) (lay : SoaLayout)
+theorem wasmShearSingle_eq_soa (types : List TypeDecl) (lay : SoaLayout)
     (col : SoaColumn) (pfx : String) (ty : DeclTy) (op : ShearOp) (rhsC : Int)
     (hFind : lay.findCol pfx = some col)
     (hSeg : col.seg = .state)
@@ -330,7 +330,7 @@ private theorem spliceSlice_4_contig (orig p0 p1 p2 p3 : List UInt8) (addr : Nat
     rw [h12]; exact spliceSlice_2_contig orig (p0 ++ p1 ++ p2) p3 addr (by simp [List.length_append, h0, h1, h2, h3]; omega)
   rw [s1, s2, s3]
 
-private theorem encodeLEBytes_8_split (a b : Nat) (ha : a < 2 ^ 32) (hb : b < 2 ^ 32) :
+private theorem encodeLEBytes_8_split (a b : Nat) (ha : a < 2 ^ 32) (_hb : b < 2 ^ 32) :
     encodeLEBytes 8 (a + b * 4294967296) = encodeLEBytes 4 a ++ encodeLEBytes 4 b := by
   have hstep : ∀ k (x y : Nat), x < 256 ^ k →
       encodeLEBytes (k + 4) (x + y * 256 ^ k) = encodeLEBytes k x ++ encodeLEBytes 4 y := by
@@ -402,20 +402,21 @@ private theorem xor_split_64 (a b d e : Nat) (ha : a < 2 ^ 32) (_hb : b < 2 ^ 32
       testBit_add_mul_pow2 (a ^^^ d) (b ^^^ e) k (Nat.xor_lt_two_pow ha hd)]
   split <;> simp [Nat.testBit_xor]
 
-private theorem wasmV128_pair_op_bytes (op : ShearOp) (c : BitVec 32) (x y : Nat)
+private theorem wasmV128_pair_op_bytes (op : ShearOp) (c d : BitVec 32) (x y : Nat)
     (hx : x < 2 ^ 32) (hy : y < 2 ^ 32) :
     let px := BitVec.ofNat 64 (x + y * 4294967296)
-    let pc := BitVec.ofNat 64 (c.toNat + c.toNat * 4294967296)
+    let pc := BitVec.ofNat 64 (c.toNat + d.toNat * 4294967296)
     let res := match op with
       | .addEq => wasmAddPair px pc
       | .xorEq => px ^^^ pc
     let rx := match op with | .addEq => BitVec.ofNat 32 x + c | .xorEq => BitVec.ofNat 32 x ^^^ c
-    let ry := match op with | .addEq => BitVec.ofNat 32 y + c | .xorEq => BitVec.ofNat 32 y ^^^ c
+    let ry := match op with | .addEq => BitVec.ofNat 32 y + d | .xorEq => BitVec.ofNat 32 y ^^^ d
     encodeLEBytes 8 res.toNat = encodeLEBytes 4 rx.toNat ++ encodeLEBytes 4 ry.toNat := by
   have hcLt : c.toNat < 2 ^ 32 := c.isLt
+  have hdLt : d.toNat < 2 ^ 32 := d.isLt
   have hpx : (BitVec.ofNat 64 (x + y * 4294967296)).toNat = x + y * 4294967296 := by
     simp only [BitVec.toNat_ofNat]; exact Nat.mod_eq_of_lt (by omega)
-  have hpc : (BitVec.ofNat 64 (c.toNat + c.toNat * 4294967296)).toNat = c.toNat + c.toNat * 4294967296 := by
+  have hpc : (BitVec.ofNat 64 (c.toNat + d.toNat * 4294967296)).toNat = c.toNat + d.toNat * 4294967296 := by
     simp only [BitVec.toNat_ofNat]; exact Nat.mod_eq_of_lt (by omega)
   cases op with
   | addEq =>
@@ -423,11 +424,11 @@ private theorem wasmV128_pair_op_bytes (op : ShearOp) (c : BitVec 32) (x y : Nat
       rw [hpx, hpc]
       have hm1 : (x + y * 4294967296) % 4294967296 = x := by omega
       have hd1 : (x + y * 4294967296) / 4294967296 = y := by omega
-      have hm2 : (c.toNat + c.toNat * 4294967296) % 4294967296 = c.toNat := by omega
-      have hd2 : (c.toNat + c.toNat * 4294967296) / 4294967296 = c.toNat := by omega
+      have hm2 : (c.toNat + d.toNat * 4294967296) % 4294967296 = c.toNat := by omega
+      have hd2 : (c.toNat + d.toNat * 4294967296) / 4294967296 = d.toNat := by omega
       rw [hm1, hd1, hm2, hd2]
-      have hres : (BitVec.ofNat 64 ((x + c.toNat) % 4294967296 + (y + c.toNat) % 4294967296 * 4294967296)).toNat =
-          (x + c.toNat) % 4294967296 + (y + c.toNat) % 4294967296 * 4294967296 := by
+      have hres : (BitVec.ofNat 64 ((x + c.toNat) % 4294967296 + (y + d.toNat) % 4294967296 * 4294967296)).toNat =
+          (x + c.toNat) % 4294967296 + (y + d.toNat) % 4294967296 * 4294967296 := by
         simp only [BitVec.toNat_ofNat]; exact Nat.mod_eq_of_lt (by omega)
       rw [hres, encodeLEBytes_8_split _ _ (by omega) (by omega)]
       simp only [BitVec.toNat_add, BitVec.toNat_ofNat, Nat.mod_eq_of_lt hx, Nat.mod_eq_of_lt hy]
@@ -435,48 +436,122 @@ private theorem wasmV128_pair_op_bytes (op : ShearOp) (c : BitVec 32) (x y : Nat
       dsimp only
       have hrx : (BitVec.ofNat 32 x ^^^ c).toNat = x ^^^ c.toNat := by
         simp only [BitVec.toNat_xor, BitVec.toNat_ofNat, Nat.mod_eq_of_lt hx]
-      have hry : (BitVec.ofNat 32 y ^^^ c).toNat = y ^^^ c.toNat := by
+      have hry : (BitVec.ofNat 32 y ^^^ d).toNat = y ^^^ d.toNat := by
         simp only [BitVec.toNat_xor, BitVec.toNat_ofNat, Nat.mod_eq_of_lt hy]
-      have htop : (BitVec.ofNat 64 (x + y * 4294967296) ^^^ BitVec.ofNat 64 (c.toNat + c.toNat * 4294967296)).toNat =
-          (x ^^^ c.toNat) + (y ^^^ c.toNat) * 4294967296 := by
+      have htop : (BitVec.ofNat 64 (x + y * 4294967296) ^^^ BitVec.ofNat 64 (c.toNat + d.toNat * 4294967296)).toNat =
+          (x ^^^ c.toNat) + (y ^^^ d.toNat) * 4294967296 := by
         rw [BitVec.toNat_xor, hpx, hpc]
-        exact xor_split_64 x y c.toNat c.toNat hx hy hcLt hcLt
+        exact xor_split_64 x y c.toNat d.toNat hx hy hcLt hdLt
       rw [htop, hrx, hry]
-      exact encodeLEBytes_8_split _ _ (Nat.xor_lt_two_pow hx hcLt) (Nat.xor_lt_two_pow hy hcLt)
+      exact encodeLEBytes_8_split _ _ (Nat.xor_lt_two_pow hx hcLt) (Nat.xor_lt_two_pow hy hdLt)
 
-private theorem fourLaneBytes (op : ShearOp) (c : BitVec 32) (x y z w : Nat)
+def pack32x4 (a b c d : BitVec 32) : BitVec 64 × BitVec 64 :=
+  (BitVec.ofNat 64 (a.toNat + b.toNat * 4294967296),
+   BitVec.ofNat 64 (c.toNat + d.toNat * 4294967296))
+
+private theorem fourLaneBytes (op : ShearOp) (a b c d : BitVec 32) (x y z w : Nat)
     (hx : x < 2 ^ 32) (hy : y < 2 ^ 32) (hz : z < 2 ^ 32) (hw : w < 2 ^ 32) :
-    let a := BitVec.ofNat 64 (x + y * 4294967296)
-    let b := BitVec.ofNat 64 (z + w * 4294967296)
-    let t := BitVec.ofNat 64 (c.toNat + c.toNat * 4294967296)
-    let lo := match op with | .addEq => wasmAddPair a t | .xorEq => a ^^^ t
-    let hi := match op with | .addEq => wasmAddPair b t | .xorEq => b ^^^ t
-    let lane (v : Nat) := match op with | .addEq => BitVec.ofNat 32 v + c | .xorEq => BitVec.ofNat 32 v ^^^ c
+    let p := BitVec.ofNat 64 (x + y * 4294967296)
+    let q := BitVec.ofNat 64 (z + w * 4294967296)
+    let t := pack32x4 a b c d
+    let lo := match op with | .addEq => wasmAddPair p t.1 | .xorEq => p ^^^ t.1
+    let hi := match op with | .addEq => wasmAddPair q t.2 | .xorEq => q ^^^ t.2
+    let lane (v : Nat) (r : BitVec 32) :=
+      match op with | .addEq => BitVec.ofNat 32 v + r | .xorEq => BitVec.ofNat 32 v ^^^ r
     encodeLEBytes 8 lo.toNat ++ encodeLEBytes 8 hi.toNat =
-     (encodeLEBytes 4 (lane x).toNat ++ encodeLEBytes 4 (lane y).toNat) ++
-     (encodeLEBytes 4 (lane z).toNat ++ encodeLEBytes 4 (lane w).toNat) := by
-  exact congr (congrArg List.append (wasmV128_pair_op_bytes op c x y hx hy))
-    (wasmV128_pair_op_bytes op c z w hz hw)
+     (encodeLEBytes 4 (lane x a).toNat ++ encodeLEBytes 4 (lane y b).toNat) ++
+     (encodeLEBytes 4 (lane z c).toNat ++ encodeLEBytes 4 (lane w d).toNat) := by
+  exact congr (congrArg List.append (wasmV128_pair_op_bytes op a b x y hx hy))
+    (wasmV128_pair_op_bytes op c d z w hz hw)
 
-private def shearAt (L : MemoryLayout) (op : ShearOp) (c : BitVec 32) (m : Mem) (addr : Nat) : Mem :=
+def shearAt (L : MemoryLayout) (op : ShearOp) (c : BitVec 32) (m : Mem) (addr : Nat) : Mem :=
   let cur := wasmMemReadU32 L m addr
   let nxt := match op with | .addEq => cur + c | .xorEq => cur ^^^ c
   wasmMemWriteU32 L m addr nxt
 
-/-- **Core SIMD128 Bridge Lemma (`wasmV128Shear_eq_4_scalars`)**:
+private theorem read128Bytes (L : MemoryLayout) (m : Mem) (hWf : WFLayout L m)
+    (addr : Nat) (hBound : addr + 16 ≤ L.stateBytes) :
+    let orig := byteList m.state
+    let s0 := (orig.drop addr).take 4
+    let s1 := (orig.drop (addr + 4)).take 4
+    let s2 := (orig.drop (addr + 8)).take 4
+    let s3 := (orig.drop (addr + 12)).take 4
+  wasmMemReadV128 L m addr =
+      (BitVec.ofNat 64 (decodeLEBytes s0 + decodeLEBytes s1 * 4294967296),
+       BitVec.ofNat 64 (decodeLEBytes s2 + decodeLEBytes s3 * 4294967296)) := by
+  intro orig s0 s1 s2 s3
+  have hSz : m.state.size = L.stateBytes := wfLayout_state_size hWf
+  have hBl : (byteList m.state).length = L.stateBytes := by rw [byteList_length, hSz]
+  have hSpan16 : wasmAddrToSpan L addr 16 = { seg := .state, off := addr, len := 16 } :=
+    wasmAddrToSpan_state L addr 16 (by omega)
+  have hs0Len : s0.length = 4 := by simp only [s0, List.length_take, List.length_drop, orig, hBl]; omega
+  have hs1Len : s1.length = 4 := by simp only [s1, List.length_take, List.length_drop, orig, hBl]; omega
+  have hs2Len : s2.length = 4 := by simp only [s2, List.length_take, List.length_drop, orig, hBl]; omega
+  have hs3Len : s3.length = 4 := by simp only [s3, List.length_take, List.length_drop, orig, hBl]; omega
+  have hS16 : (orig.drop addr).take 16 = (s0 ++ s1) ++ (s2 ++ s3) := by
+    apply List.ext_getElem
+    · simp only [List.length_take, List.length_drop, List.length_append, hs0Len, hs1Len, hs2Len, hs3Len, orig, hBl]; omega
+    · intro k hk1 hk2
+      rw [List.getElem_take, List.getElem_drop]
+      have hk16 : k < 16 := by simp only [List.length_append, hs0Len, hs1Len, hs2Len, hs3Len] at hk2; omega
+      by_cases h1 : k < 8
+      · rw [List.getElem_append_left (by simp [List.length_append, hs0Len, hs1Len]; omega)]
+        by_cases h0 : k < 4
+        · rw [List.getElem_append_left (by omega)]; simp only [s0, List.getElem_take, List.getElem_drop]
+        · rw [List.getElem_append_right (by omega)]; simp only [s1, List.getElem_take, List.getElem_drop, hs0Len]; congr 1; omega
+      · rw [List.getElem_append_right (by simp [List.length_append, hs0Len, hs1Len]; omega)]
+        have hk8 : k - (s0 ++ s1).length = k - 8 := by simp [List.length_append, hs0Len, hs1Len]
+        by_cases h2 : k < 12
+        · rw [List.getElem_append_left (by simp [List.length_append, hs0Len, hs1Len, hs2Len]; omega)]
+          simp only [s2, List.getElem_take, List.getElem_drop, hk8]; congr 1; omega
+        · rw [List.getElem_append_right (by simp [List.length_append, hs0Len, hs1Len, hs2Len]; omega)]
+          simp only [s3, List.getElem_take, List.getElem_drop, List.length_append, hs0Len, hs1Len, hs2Len]; congr 1; omega
+  unfold wasmMemReadV128; rw [hSpan16]
+  have hR : m.readSpan { seg := .state, off := addr, len := 16 } = some ((s0 ++ s1) ++ (s2 ++ s3)) := by
+    unfold Mem.readSpan; simp only [getSeg, byteList_length, hSz]; rw [ite_eq_left hBound]; exact congrArg some hS16
+  rw [hR]; dsimp only
+  have hL8 : (s0 ++ s1).length = 8 := by simp [List.length_append, hs0Len, hs1Len]
+  rw [List.take_append_of_le_length (by omega), List.take_of_length_le (by omega),
+      List.drop_append_of_le_length (by omega), List.drop_of_length_le (by omega), List.nil_append,
+      decodeLEBytes_8_split s0 s1 hs0Len hs1Len, decodeLEBytes_8_split s2 s3 hs2Len hs3Len]
+
+private theorem read32Bytes (L : MemoryLayout) (m : Mem) (hWf : WFLayout L m)
+    (addr : Nat) (hBound : addr + 4 ≤ L.stateBytes) :
+    (wasmMemReadU32 L m addr).toNat = decodeLEBytes (((byteList m.state).drop addr).take 4) := by
+  have len : (((byteList m.state).drop addr).take 4).length = 4 := by
+    rw [List.length_take,List.length_drop,byteList_length,wfLayout_state_size hWf]
+    omega
+  have lt := decodeLEBytes_lt (((byteList m.state).drop addr).take 4)
+  rw [len] at lt
+  unfold wasmMemReadU32
+  rw [wasmAddrToSpan_state _ _ _ (by omega)]
+  simp only [Mem.readSpan,getSeg,byteList_length,wfLayout_state_size hWf,hBound,↓reduceIte,
+    BitVec.toNat_ofNat,Nat.mod_eq_of_lt (show _ < 2^32 from lt)]
+
+theorem wasmMemReadV128_lanes (L : MemoryLayout) (m : Mem) (hWf : WFLayout L m)
+    (addr : Nat) (hBound : addr + 16 ≤ L.stateBytes) :
+    wasmMemReadV128 L m addr = pack32x4 (wasmMemReadU32 L m addr)
+      (wasmMemReadU32 L m (addr+4)) (wasmMemReadU32 L m (addr+8))
+      (wasmMemReadU32 L m (addr+12)) := by
+  unfold pack32x4
+  rw [read128Bytes _ _ hWf _ hBound,read32Bytes _ _ hWf _ (by omega),
+    read32Bytes _ _ hWf (addr+4) (by omega),read32Bytes _ _ hWf (addr+8) (by omega),
+    read32Bytes _ _ hWf (addr+12) (by omega)]
+
+/-- Four independent right-hand lanes.
     One W3C Wasm 128-bit SIMD operation (`v128.load` → `i32x4.add`/`v128.xor` → `v128.store`)
     at byte address `addr` produces a **BIT-IDENTICAL** `Mem` to four consecutive 32-bit scalar
     `wasmMemReadU32`/`wasmMemWriteU32` updates at `addr, addr+4, addr+8, addr+12`! -/
-private theorem wasmV128Shear_eq_4_scalars (L : MemoryLayout) (m : Mem) (hWf : WFLayout L m)
-    (addr : Nat) (hBound : addr + 16 ≤ L.stateBytes) (op : ShearOp) (c : BitVec 32) :
+theorem wasmV128Shear_four (L : MemoryLayout) (m : Mem) (hWf : WFLayout L m)
+    (addr : Nat) (hBound : addr + 16 ≤ L.stateBytes) (op : ShearOp) (c0 c1 c2 c3 : BitVec 32) :
     wasmMemWriteV128 L m addr
         (match op with
-         | .addEq => (wasmI32x4Add (wasmMemReadV128 L m addr) (wasmI32x4Splat c)).1
-         | .xorEq => (wasmMemReadV128 L m addr).1 ^^^ (wasmI32x4Splat c).1)
+         | .addEq => (wasmI32x4Add (wasmMemReadV128 L m addr) (pack32x4 c0 c1 c2 c3)).1
+         | .xorEq => (wasmMemReadV128 L m addr).1 ^^^ (pack32x4 c0 c1 c2 c3).1)
         (match op with
-         | .addEq => (wasmI32x4Add (wasmMemReadV128 L m addr) (wasmI32x4Splat c)).2
-         | .xorEq => (wasmMemReadV128 L m addr).2 ^^^ (wasmI32x4Splat c).2) =
-    shearAt L op c (shearAt L op c (shearAt L op c (shearAt L op c m addr)
+         | .addEq => (wasmI32x4Add (wasmMemReadV128 L m addr) (pack32x4 c0 c1 c2 c3)).2
+         | .xorEq => (wasmMemReadV128 L m addr).2 ^^^ (pack32x4 c0 c1 c2 c3).2) =
+    shearAt L op c3 (shearAt L op c2 (shearAt L op c1 (shearAt L op c0 m addr)
       (addr + 4)) (addr + 8)) (addr + 12) := by
 
   have hSz : m.state.size = L.stateBytes := wfLayout_state_size hWf
@@ -500,60 +575,30 @@ private theorem wasmV128Shear_eq_4_scalars (L : MemoryLayout) (m : Mem) (hWf : W
   have hs1Len : s1.length = 4 := by simp only [s1, List.length_take, List.length_drop, orig, hBl]; omega
   have hs2Len : s2.length = 4 := by simp only [s2, List.length_take, List.length_drop, orig, hBl]; omega
   have hs3Len : s3.length = 4 := by simp only [s3, List.length_take, List.length_drop, orig, hBl]; omega
-  have hS16 : (orig.drop addr).take 16 = (s0 ++ s1) ++ (s2 ++ s3) := by
-    apply List.ext_getElem
-    · simp only [List.length_take, List.length_drop, List.length_append, hs0Len, hs1Len, hs2Len, hs3Len, orig, hBl]; omega
-    · intro k hk1 hk2
-      rw [List.getElem_take, List.getElem_drop]
-      have hk16 : k < 16 := by simp only [List.length_append, hs0Len, hs1Len, hs2Len, hs3Len] at hk2; omega
-      by_cases h1 : k < 8
-      · rw [List.getElem_append_left (by simp [List.length_append, hs0Len, hs1Len]; omega)]
-        by_cases h0 : k < 4
-        · rw [List.getElem_append_left (by omega)]; simp only [s0, List.getElem_take, List.getElem_drop]
-        · rw [List.getElem_append_right (by omega)]; simp only [s1, List.getElem_take, List.getElem_drop, hs0Len]; congr 1; omega
-      · rw [List.getElem_append_right (by simp [List.length_append, hs0Len, hs1Len]; omega)]
-        have hk8 : k - (s0 ++ s1).length = k - 8 := by simp [List.length_append, hs0Len, hs1Len]
-        by_cases h2 : k < 12
-        · rw [List.getElem_append_left (by simp [List.length_append, hs0Len, hs1Len, hs2Len]; omega)]
-          simp only [s2, List.getElem_take, List.getElem_drop, hk8]; congr 1; omega
-        · rw [List.getElem_append_right (by simp [List.length_append, hs0Len, hs1Len, hs2Len]; omega)]
-          simp only [s3, List.getElem_take, List.getElem_drop, List.length_append, hs0Len, hs1Len, hs2Len]; congr 1; omega
   have hw0 : decodeLEBytes s0 < 2 ^ 32 := lt_of_lt_of_eq (hs0Len ▸ decodeLEBytes_lt s0) (by decide)
   have hw1 : decodeLEBytes s1 < 2 ^ 32 := lt_of_lt_of_eq (hs1Len ▸ decodeLEBytes_lt s1) (by decide)
   have hw2 : decodeLEBytes s2 < 2 ^ 32 := lt_of_lt_of_eq (hs2Len ▸ decodeLEBytes_lt s2) (by decide)
   have hw3 : decodeLEBytes s3 < 2 ^ 32 := lt_of_lt_of_eq (hs3Len ▸ decodeLEBytes_lt s3) (by decide)
-  have hRead16 : wasmMemReadV128 L m addr =
-      (BitVec.ofNat 64 (decodeLEBytes s0 + decodeLEBytes s1 * 4294967296),
-       BitVec.ofNat 64 (decodeLEBytes s2 + decodeLEBytes s3 * 4294967296)) := by
-    unfold wasmMemReadV128; rw [hSpan16]
-    have hR : m.readSpan { seg := .state, off := addr, len := 16 } = some ((s0 ++ s1) ++ (s2 ++ s3)) := by
-      unfold Mem.readSpan; simp only [getSeg, byteList_length, hSz]; rw [ite_eq_left hBound]; exact congrArg some hS16
-    rw [hR]; dsimp only
-    have hL8 : (s0 ++ s1).length = 8 := by simp [List.length_append, hs0Len, hs1Len]
-    rw [List.take_append_of_le_length (by omega), List.take_of_length_le (by omega),
-        List.drop_append_of_le_length (by omega), List.drop_of_length_le (by omega), List.nil_append,
-        decodeLEBytes_8_split s0 s1 hs0Len hs1Len, decodeLEBytes_8_split s2 s3 hs2Len hs3Len]
-  let v0 := match op with | .addEq => BitVec.ofNat 32 (decodeLEBytes s0) + c | .xorEq => BitVec.ofNat 32 (decodeLEBytes s0) ^^^ c
-  let v1 := match op with | .addEq => BitVec.ofNat 32 (decodeLEBytes s1) + c | .xorEq => BitVec.ofNat 32 (decodeLEBytes s1) ^^^ c
-  let v2 := match op with | .addEq => BitVec.ofNat 32 (decodeLEBytes s2) + c | .xorEq => BitVec.ofNat 32 (decodeLEBytes s2) ^^^ c
-  let v3 := match op with | .addEq => BitVec.ofNat 32 (decodeLEBytes s3) + c | .xorEq => BitVec.ofNat 32 (decodeLEBytes s3) ^^^ c
+  let v0 := match op with | .addEq => BitVec.ofNat 32 (decodeLEBytes s0) + c0 | .xorEq => BitVec.ofNat 32 (decodeLEBytes s0) ^^^ c0
+  let v1 := match op with | .addEq => BitVec.ofNat 32 (decodeLEBytes s1) + c1 | .xorEq => BitVec.ofNat 32 (decodeLEBytes s1) ^^^ c1
+  let v2 := match op with | .addEq => BitVec.ofNat 32 (decodeLEBytes s2) + c2 | .xorEq => BitVec.ofNat 32 (decodeLEBytes s2) ^^^ c2
+  let v3 := match op with | .addEq => BitVec.ofNat 32 (decodeLEBytes s3) + c3 | .xorEq => BitVec.ofNat 32 (decodeLEBytes s3) ^^^ c3
   have hEncLen : ∀ n, (encodeLEBytes 4 n).length = 4 := fun _ => rfl
   have hLhs :
       wasmMemWriteV128 L m addr
         (match op with
-         | .addEq => (wasmI32x4Add (wasmMemReadV128 L m addr) (wasmI32x4Splat c)).1
-         | .xorEq => (wasmMemReadV128 L m addr).1 ^^^ (wasmI32x4Splat c).1)
+         | .addEq => (wasmI32x4Add (wasmMemReadV128 L m addr) (pack32x4 c0 c1 c2 c3)).1
+         | .xorEq => (wasmMemReadV128 L m addr).1 ^^^ (pack32x4 c0 c1 c2 c3).1)
         (match op with
-         | .addEq => (wasmI32x4Add (wasmMemReadV128 L m addr) (wasmI32x4Splat c)).2
-         | .xorEq => (wasmMemReadV128 L m addr).2 ^^^ (wasmI32x4Splat c).2) =
+         | .addEq => (wasmI32x4Add (wasmMemReadV128 L m addr) (pack32x4 c0 c1 c2 c3)).2
+         | .xorEq => (wasmMemReadV128 L m addr).2 ^^^ (pack32x4 c0 c1 c2 c3).2) =
       setSeg m .state (ofBytesList (spliceSlice orig addr
         (encodeLEBytes 4 v0.toNat ++ encodeLEBytes 4 v1.toNat ++
          encodeLEBytes 4 v2.toNat ++ encodeLEBytes 4 v3.toNat))) := by
     as_aux_lemma =>
-    rw [hRead16]
-    dsimp only [wasmI32x4Splat]
+    rw [read128Bytes _ _ hWf addr hBound]
     unfold wasmMemWriteV128; rw [hSpan16]
-    have he := fourLaneBytes op c _ _ _ _ hw0 hw1 hw2 hw3
+    have he := fourLaneBytes op c0 c1 c2 c3 _ _ _ _ hw0 hw1 hw2 hw3
     dsimp only at he
     dsimp only [wasmI32x4Add]
     rw [he, ← List.append_assoc]
@@ -567,7 +612,7 @@ private theorem wasmV128Shear_eq_4_scalars (L : MemoryLayout) (m : Mem) (hWf : W
   let m1 := setSeg m .state (ofBytesList (spliceSlice orig addr (encodeLEBytes 4 v0.toNat)))
   have hW0 : m.writeSpan { seg := .state, off := addr, len := 4 } (encodeLEBytes 4 v0.toNat) = some m1 := by
     unfold Mem.writeSpan; simp only [getSeg, byteList_length, hSz, hEncLen]; rw [ite_eq_left (by simp; omega)]
-  have hStep0 : shearAt L op c m addr = m1 := by
+  have hStep0 : shearAt L op c0 m addr = m1 := by
 
     dsimp only [shearAt, wasmMemReadU32, wasmMemWriteU32]; rw [hSpan0]
     have hR0 : m.readSpan { seg := .state, off := addr, len := 4 } = some s0 := by
@@ -599,10 +644,10 @@ private theorem wasmV128Shear_eq_4_scalars (L : MemoryLayout) (m : Mem) (hWf : W
     exact wfLayout_state_size (writeSpan_preserves_WFLayout (writeSpan_preserves_WFLayout (writeSpan_preserves_WFLayout hWf hW0) hW1) hW2)
   rw [hStep0]
   as_aux_lemma =>
-  have hStep1 : shearAt L op c m1 (addr + 4) = m2 := by
+  have hStep1 : shearAt L op c1 m1 (addr + 4) = m2 := by
 
     dsimp only [shearAt, wasmMemReadU32, wasmMemWriteU32]; rw [hSpan1, hR1]; dsimp only; rw [hW1]
-  have hStep2 : shearAt L op c m2 (addr + 8) = m3 := by
+  have hStep2 : shearAt L op c2 m2 (addr + 8) = m3 := by
 
     dsimp only [shearAt, wasmMemReadU32, wasmMemWriteU32]; rw [hSpan2, hR2]; dsimp only; rw [hW2]
   rw [hStep1, hStep2]
@@ -616,7 +661,21 @@ private theorem wasmV128Shear_eq_4_scalars (L : MemoryLayout) (m : Mem) (hWf : W
 
 
 
-private theorem wasmMemWriteU32_preserves_WF (L : MemoryLayout) (m : Mem) (hWf : WFLayout L m)
+private theorem wasmV128Shear_eq_4_scalars (L : MemoryLayout) (m : Mem) (hWf : WFLayout L m)
+    (addr : Nat) (hBound : addr + 16 ≤ L.stateBytes) (op : ShearOp) (c : BitVec 32) :
+    wasmMemWriteV128 L m addr
+        (match op with
+         | .addEq => (wasmI32x4Add (wasmMemReadV128 L m addr) (wasmI32x4Splat c)).1
+         | .xorEq => (wasmMemReadV128 L m addr).1 ^^^ (wasmI32x4Splat c).1)
+        (match op with
+         | .addEq => (wasmI32x4Add (wasmMemReadV128 L m addr) (wasmI32x4Splat c)).2
+         | .xorEq => (wasmMemReadV128 L m addr).2 ^^^ (wasmI32x4Splat c).2) =
+    shearAt L op c (shearAt L op c (shearAt L op c (shearAt L op c m addr)
+      (addr + 4)) (addr + 8)) (addr + 12) := by
+
+  exact wasmV128Shear_four L m hWf addr hBound op c c c c
+
+theorem wasmMemWriteU32_preserves_WF (L : MemoryLayout) (m : Mem) (hWf : WFLayout L m)
     (addr : Nat) (v : BitVec 32) : WFLayout L (wasmMemWriteU32 L m addr v) := by
   unfold wasmMemWriteU32
   cases h : m.writeSpan (wasmAddrToSpan L addr 4) (encodeLEBytes 4 v.toNat) with
@@ -633,77 +692,77 @@ private theorem wasmMemWriteV128_preserves_WF (L : MemoryLayout) (m : Mem) (hWf 
 
 /-! ### Micro Step Lemmas for `evalWasmSeqWith` (Avoids Expanding 60-Way `evalWasmInstrWith` Match!) -/
 
-private theorem evalWasmSeq_nil (L : MemoryLayout) (sub loopF : List WasmInstrV2 → WasmStateV2 → WasmStateV2) (st : WasmStateV2) :
+theorem evalWasmSeq_nil (L : MemoryLayout) (sub loopF : List WasmInstrV2 → WasmStateV2 → WasmStateV2) (st : WasmStateV2) :
     evalWasmSeqWith L sub loopF [] st = st := rfl
 
-private theorem evalWasmSeq_cons_normal (L : MemoryLayout) (sub loopF : List WasmInstrV2 → WasmStateV2 → WasmStateV2)
+theorem evalWasmSeq_cons_normal (L : MemoryLayout) (sub loopF : List WasmInstrV2 → WasmStateV2 → WasmStateV2)
     (i : WasmInstrV2) (tl : List WasmInstrV2) (st : WasmStateV2) (hc : st.ctrl = .normal) :
     evalWasmSeqWith L sub loopF (i :: tl) st =
     evalWasmSeqWith L sub loopF tl (evalWasmInstrWith L sub loopF st i) := by
   simp only [evalWasmSeqWith, hc, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte]
 
-private theorem evalWasmInstr_localGet (L : MemoryLayout) (sub loopF) (stk locs : List WasmValV2) (m : Mem) (i : Nat) :
+theorem evalWasmInstr_localGet (L : MemoryLayout) (sub loopF) (stk locs : List WasmValV2) (m : Mem) (i : Nat) :
     evalWasmInstrWith L sub loopF { stack := stk, locals := locs, mem := m, ctrl := .normal } (.localGet i) =
     { stack := locs.getD i (.i32 0#32) :: stk, locals := locs, mem := m, ctrl := .normal } := rfl
 
-private theorem evalWasmInstr_localSet (L : MemoryLayout) (sub loopF) (v : WasmValV2) (stk locs : List WasmValV2) (m : Mem) (i : Nat) :
+theorem evalWasmInstr_localSet (L : MemoryLayout) (sub loopF) (v : WasmValV2) (stk locs : List WasmValV2) (m : Mem) (i : Nat) :
     evalWasmInstrWith L sub loopF { stack := v :: stk, locals := locs, mem := m, ctrl := .normal } (.localSet i) =
     { stack := stk, locals := listSetAt locs i v, mem := m, ctrl := .normal } := rfl
 
-private theorem evalWasmInstr_localTee (L : MemoryLayout) (sub loopF) (v : WasmValV2) (stk locs : List WasmValV2) (m : Mem) (i : Nat) :
+theorem evalWasmInstr_localTee (L : MemoryLayout) (sub loopF) (v : WasmValV2) (stk locs : List WasmValV2) (m : Mem) (i : Nat) :
     evalWasmInstrWith L sub loopF { stack := v :: stk, locals := locs, mem := m, ctrl := .normal } (.localTee i) =
     { stack := v :: stk, locals := listSetAt locs i v, mem := m, ctrl := .normal } := rfl
 
-private theorem evalWasmInstr_i32Const (L : MemoryLayout) (sub loopF) (stk locs : List WasmValV2) (m : Mem) (v : Int) :
+theorem evalWasmInstr_i32Const (L : MemoryLayout) (sub loopF) (stk locs : List WasmValV2) (m : Mem) (v : Int) :
     evalWasmInstrWith L sub loopF { stack := stk, locals := locs, mem := m, ctrl := .normal } (.i32Const v) =
     { stack := .i32 (BitVec.ofInt 32 v) :: stk, locals := locs, mem := m, ctrl := .normal } := rfl
 
-private theorem evalWasmInstr_i32Load (L : MemoryLayout) (sub loopF) (a : BitVec 32) (stk locs : List WasmValV2) (m : Mem) (al o : Nat) :
+theorem evalWasmInstr_i32Load (L : MemoryLayout) (sub loopF) (a : BitVec 32) (stk locs : List WasmValV2) (m : Mem) (al o : Nat) :
     evalWasmInstrWith L sub loopF { stack := .i32 a :: stk, locals := locs, mem := m, ctrl := .normal } (.i32Load al o) =
     { stack := .i32 (wasmMemReadU32 L m (a.toNat + o)) :: stk, locals := locs, mem := m, ctrl := .normal } := rfl
 
-private theorem evalWasmInstr_i32Store (L : MemoryLayout) (sub loopF) (v a : BitVec 32) (stk locs : List WasmValV2) (m : Mem) (al o : Nat) :
+theorem evalWasmInstr_i32Store (L : MemoryLayout) (sub loopF) (v a : BitVec 32) (stk locs : List WasmValV2) (m : Mem) (al o : Nat) :
     evalWasmInstrWith L sub loopF { stack := .i32 v :: .i32 a :: stk, locals := locs, mem := m, ctrl := .normal } (.i32Store al o) =
     { stack := stk, locals := locs, mem := wasmMemWriteU32 L m (a.toNat + o) v, ctrl := .normal } := rfl
 
-private theorem evalWasmInstr_i32Add (L : MemoryLayout) (sub loopF) (b a : BitVec 32) (stk locs : List WasmValV2) (m : Mem) :
+theorem evalWasmInstr_i32Add (L : MemoryLayout) (sub loopF) (b a : BitVec 32) (stk locs : List WasmValV2) (m : Mem) :
     evalWasmInstrWith L sub loopF { stack := .i32 b :: .i32 a :: stk, locals := locs, mem := m, ctrl := .normal } .i32Add =
     { stack := .i32 (a + b) :: stk, locals := locs, mem := m, ctrl := .normal } := rfl
 
-private theorem evalWasmInstr_i32Xor (L : MemoryLayout) (sub loopF) (b a : BitVec 32) (stk locs : List WasmValV2) (m : Mem) :
+theorem evalWasmInstr_i32Xor (L : MemoryLayout) (sub loopF) (b a : BitVec 32) (stk locs : List WasmValV2) (m : Mem) :
     evalWasmInstrWith L sub loopF { stack := .i32 b :: .i32 a :: stk, locals := locs, mem := m, ctrl := .normal } .i32Xor =
     { stack := .i32 (a ^^^ b) :: stk, locals := locs, mem := m, ctrl := .normal } := rfl
 
-private theorem evalWasmInstr_i32LtU (L : MemoryLayout) (sub loopF) (b a : BitVec 32) (stk locs : List WasmValV2) (m : Mem) :
+theorem evalWasmInstr_i32LtU (L : MemoryLayout) (sub loopF) (b a : BitVec 32) (stk locs : List WasmValV2) (m : Mem) :
     evalWasmInstrWith L sub loopF { stack := .i32 b :: .i32 a :: stk, locals := locs, mem := m, ctrl := .normal } .i32LtU =
     { stack := .i32 (if a.toNat < b.toNat then 1#32 else 0#32) :: stk, locals := locs, mem := m, ctrl := .normal } := rfl
 
-private theorem evalWasmInstr_brIf (L : MemoryLayout) (sub loopF) (c : BitVec 32) (stk locs : List WasmValV2) (m : Mem) (l : Nat) :
+theorem evalWasmInstr_brIf (L : MemoryLayout) (sub loopF) (c : BitVec 32) (stk locs : List WasmValV2) (m : Mem) (l : Nat) :
     evalWasmInstrWith L sub loopF { stack := .i32 c :: stk, locals := locs, mem := m, ctrl := .normal } (.brIf l) =
     (if c != 0#32 then { stack := stk, locals := locs, mem := m, ctrl := .branch l }
      else { stack := stk, locals := locs, mem := m, ctrl := .normal }) := rfl
 
-private theorem evalWasmInstr_i32x4Splat (L : MemoryLayout) (sub loopF) (v : BitVec 32) (stk locs : List WasmValV2) (m : Mem) :
+theorem evalWasmInstr_i32x4Splat (L : MemoryLayout) (sub loopF) (v : BitVec 32) (stk locs : List WasmValV2) (m : Mem) :
     evalWasmInstrWith L sub loopF { stack := .i32 v :: stk, locals := locs, mem := m, ctrl := .normal } .i32x4Splat =
     { stack := .v128 (wasmI32x4Splat v).1 (wasmI32x4Splat v).2 :: stk, locals := locs, mem := m, ctrl := .normal } := rfl
 
-private theorem evalWasmInstr_v128Load (L : MemoryLayout) (sub loopF) (a : BitVec 32) (stk locs : List WasmValV2) (m : Mem) (al o : Nat) :
+theorem evalWasmInstr_v128Load (L : MemoryLayout) (sub loopF) (a : BitVec 32) (stk locs : List WasmValV2) (m : Mem) (al o : Nat) :
     evalWasmInstrWith L sub loopF { stack := .i32 a :: stk, locals := locs, mem := m, ctrl := .normal } (.v128Load al o) =
     { stack := .v128 (wasmMemReadV128 L m (a.toNat + o)).1 (wasmMemReadV128 L m (a.toNat + o)).2 :: stk, locals := locs, mem := m, ctrl := .normal } := rfl
 
-private theorem evalWasmInstr_v128Store (L : MemoryLayout) (sub loopF) (lo hi : BitVec 64) (a : BitVec 32) (stk locs : List WasmValV2) (m : Mem) (al o : Nat) :
+theorem evalWasmInstr_v128Store (L : MemoryLayout) (sub loopF) (lo hi : BitVec 64) (a : BitVec 32) (stk locs : List WasmValV2) (m : Mem) (al o : Nat) :
     evalWasmInstrWith L sub loopF { stack := .v128 lo hi :: .i32 a :: stk, locals := locs, mem := m, ctrl := .normal } (.v128Store al o) =
     { stack := stk, locals := locs, mem := wasmMemWriteV128 L m (a.toNat + o) lo hi, ctrl := .normal } := rfl
 
-private theorem evalWasmInstr_i32x4Add (L : MemoryLayout) (sub loopF) (bl bh al ah : BitVec 64) (stk locs : List WasmValV2) (m : Mem) :
+theorem evalWasmInstr_i32x4Add (L : MemoryLayout) (sub loopF) (bl bh al ah : BitVec 64) (stk locs : List WasmValV2) (m : Mem) :
     evalWasmInstrWith L sub loopF { stack := .v128 bl bh :: .v128 al ah :: stk, locals := locs, mem := m, ctrl := .normal } .i32x4Add =
     { stack := .v128 (wasmI32x4Add (al, ah) (bl, bh)).1 (wasmI32x4Add (al, ah) (bl, bh)).2 :: stk, locals := locs, mem := m, ctrl := .normal } := rfl
 
-private theorem evalWasmInstr_v128Xor (L : MemoryLayout) (sub loopF) (bl bh al ah : BitVec 64) (stk locs : List WasmValV2) (m : Mem) :
+theorem evalWasmInstr_v128Xor (L : MemoryLayout) (sub loopF) (bl bh al ah : BitVec 64) (stk locs : List WasmValV2) (m : Mem) :
     evalWasmInstrWith L sub loopF { stack := .v128 bl bh :: .v128 al ah :: stk, locals := locs, mem := m, ctrl := .normal } .v128Xor =
     { stack := .v128 (al ^^^ bl) (ah ^^^ bh) :: stk, locals := locs, mem := m, ctrl := .normal } := rfl
 
-private theorem evalWasmInstr_loop (L : MemoryLayout) (sub loopF) (st : WasmStateV2) (body : List WasmInstrV2) :
+theorem evalWasmInstr_loop (L : MemoryLayout) (sub loopF) (st : WasmStateV2) (body : List WasmInstrV2) :
     evalWasmInstrWith L sub loopF st (.loop body) = loopF body st := rfl
 
 private def wasmStepScalar (L : MemoryLayout) (baseOff : Nat) (op : ShearOp) (rhsC : Int) (cm : Mem) (i : Nat) : Mem :=
@@ -1120,6 +1179,26 @@ theorem evalWasmShearSimdAndTail_eq (types : List TypeDecl) (lay : SoaLayout)
     have hS := hScalarToSoa 0 card st.mem hWf (by omega)
     simpa using hS
 
+theorem wasmMapSingle_eq_soa (types : List TypeDecl) (lay : SoaLayout)
+    (col : SoaColumn) (pfx : String) (ty : DeclTy) (rhsC : Int)
+    (hFind : lay.findCol pfx = some col)
+    (hSeg : col.seg = .state)
+    (hTy : ty = .i32 ∨ ty = .u32)
+    (hEb : col.elemBytes = 4)
+    (mm : Mem) (i : Nat) (fits : col.off + i * 4 + 4 ≤ lay.memLayout.stateBytes) :
+    wasmMemWriteU32 lay.memLayout mm (col.off + i * 4) (BitVec.ofInt 32 rhsC) =
+    writeSoaVal 16 types lay mm pfx ty i (.intV rhsC) := by
+    dsimp only [wasmMemWriteU32]
+    have hSpan : wasmAddrToSpan lay.memLayout (col.off + i * 4) 4 = col.elemSpan i := by
+      rw [wasmAddrToSpan_state _ _ _ (by omega)]
+      unfold SoaColumn.elemSpan; rw [hSeg, hEb]
+    rw [hSpan]
+    have hBV : (BitVec.ofInt 32 rhsC).toNat = (rhsC.emod ((256 ^ 4 : Nat) : Int)).toNat := by
+      simp only [BitVec.toNat_ofInt]; rfl
+    rcases hTy with rfl | rfl <;>
+    · simp only [writeSoaVal, hFind, encodeLeafVal, declLeafByteSize, hBV]
+      cases mm.writeSpan (col.elemSpan i) _ <;> rfl
+
 /-- Executing `emitWasmMapConstI32` on our genuine Wasm stack machine produces a
     **BIT-IDENTICAL** `Mem` to `List.range card |>.foldl` of `writeSoaVal`! -/
 theorem evalWasmMapConst_eq (types : List TypeDecl) (lay : SoaLayout)
@@ -1144,16 +1223,7 @@ theorem evalWasmMapConst_eq (types : List TypeDecl) (lay : SoaLayout)
   have hSingle : ∀ (mm : Mem) (i : Nat), i < card →
       stepW mm i = writeSoaVal 16 types lay mm pfx ty i (.intV rhsC) := by
     intro mm i hi
-    dsimp only [stepW, wasmMemWriteU32]
-    have hSpan : wasmAddrToSpan lay.memLayout (col.off + i * 4) 4 = col.elemSpan i := by
-      rw [wasmAddrToSpan_state _ _ _ (by omega)]
-      unfold SoaColumn.elemSpan; rw [hSeg, hEb]
-    rw [hSpan]
-    have hBV : (BitVec.ofInt 32 rhsC).toNat = (rhsC.emod ((256 ^ 4 : Nat) : Int)).toNat := by
-      simp only [BitVec.toNat_ofInt]; rfl
-    rcases hTy with rfl | rfl <;>
-    · simp only [writeSoaVal, hFind, encodeLeafVal, declLeafByteSize, DeclVal.asInt, hBV]
-      cases mm.writeSpan (col.elemSpan i) _ <;> rfl
+    exact wasmMapSingle_eq_soa types lay col pfx ty rhsC hFind hSeg hTy hEb mm i (by omega)
   have hFoldEq : ∀ (start n : Nat) (mm : Mem), start + n ≤ card →
       (List.range n).foldl (fun cm k => stepW cm (start + k)) mm =
       (List.range n).foldl (fun cm k => writeSoaVal 16 types lay cm pfx ty (start + k) (.intV rhsC)) mm := by

@@ -16,7 +16,7 @@ world SimWorld {
   clock slow  = @16x;
   clock deep  = @64x;
 
-  field heat[Cell]  : i32 = 100;
+  field heat[Cell]  : i32 = at(7, 6400);
   field role[Agent] : hv4k = 47;
   field trace[Cell] : i32 = 0;
 
@@ -79,23 +79,28 @@ world SimWorld {
     }
   }
 
+  dynamics cohort @fast (locality: 0, rewind: landauer) {
+    // Enroll the whole cohort before the first shared belief update.
+    for slot: Cohort { spawn Agent(1); }
+    for a: Agent {
+      let cue = Cortex__consolidate_hv(role[a], permute(role[a], 1), permute(role[a], 2));
+      shear body[a].belief ^= cue;
+    }
+  }
+
   dynamics physics @fast (locality: 1, rewind: landauer) {
     pop incoming = threshold_in;
     let g = floor_guard(incoming);
     push telemetry(g);
-    // Enroll the whole cohort before the first shared belief update.
-    for slot: Cohort { spawn Agent(1); }
     for a: Agent {
       let d = Geometry__clamp_sdf(room(body[a].pos));
       let dv = policy_accel(d);
       let vm = run_desk_vm(dv, d);
       shear body[a].vel += vec3(Physics__clamp_impulse(vm, 128), 0, 0);
-      let cue = Cortex__consolidate_hv(role[a], permute(role[a], 1), permute(role[a], 2));
-      shear body[a].belief ^= cue;
       shear body[a].pos += body[a].vel;
     }
     for (u, v): Edge {
-      let q = Physics__diffuse_flux(prev heat[u], prev heat[v]) >> 2;
+      let q = Physics__diffuse_3d(prev heat[u], prev heat[v]);
       flux heat[u -> v] = q;
     }
   }

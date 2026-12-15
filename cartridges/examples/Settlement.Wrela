@@ -1,0 +1,48 @@
+import "std/body_21.Wrela" as Body<Agent>;
+
+// Test bench. Drive all 21 physical command codes, the two adjacent
+// invalid codes and the signed extremes. No stored program is trained.
+world Settlement {
+  index Agent = fin(25);
+  clock fast = @1x;
+  field cursor[Agent] : i32 = 0 @world;
+  field request[Agent] : i32 = 0 @sensorium;
+  field strength[Agent] : i32 = 0 @sensorium;
+  field Mind__command[Agent] : i32 = 0 @actuator;
+  field Mind__force[Agent] : i32 = 0 @actuator;
+
+  dynamics stimulus @fast (locality: 0, rewind: none) {
+    for a: Agent {
+      let i = to_i32(a);
+      let n = cursor[a];
+      store request[a] = if i == 23 { 0 - 2147483647 - 1 }
+        else { if i == 24 { 2147483647 } else { i - 1 } };
+      store strength[a] = if n == 0 { 0 - 2147483647 - 1 }
+        else { if n == 1 { 2147483647 } else { n & 7 } };
+      store cursor[a] = n + 1;
+    }
+  }
+  dynamics policy @fast blanket(a) (locality: 0, rewind: none) {
+    for a: Agent {
+      store Mind__command[a] = request[a];
+      store Mind__force[a] = strength[a];
+    }
+  }
+  dynamics settle @fast (locality: 0, rewind: none) {
+    for a: Agent {
+      store Body__action[a] = Body__floor_guard(Mind__command[a], Mind__force[a], Body__charge[a]);
+    }
+  }
+  dynamics account @fast (locality: 0, rewind: none) {
+    for a: Agent {
+      let paid = clamp(Body__tariff(Body__action[a], Mind__force[a]), 0, Body__charge[a]);
+      store Body__charge[a] = Body__charge[a] - paid;
+      store Body__heat[a] = Body__heat[a] + paid;
+    }
+  }
+  law energy_closed {
+    reduce(+, 0, for a: Agent => Body__charge[a] + Body__heat[a]) == 1200;
+  }
+  probe spending { reduce(+, 0, for a: Agent => Body__heat[a]); }
+  probe actions { reduce(+, 0, for a: Agent => Body__action[a]); }
+}

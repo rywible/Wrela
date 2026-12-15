@@ -1,0 +1,135 @@
+/- An exact row of an accepted observation. The exported parameter is
+   the row number. The four planes are private linear memory, with no
+   import or alias into a simulation. The shader and the Wasm instance
+   consume the same pose and the same checked optical stages. -/
+import WrelaBackends.WordRegion
+import WrelaBackends.Scanout
+
+namespace WrelaBackends.ObserveWasm
+open WrelaIR WrelaCore WrelaLang WrelaIR.WordRegion
+
+private def samples (sp : Span) (sh : ShapeDecl) (pose : Pga16Motor)
+    (w h crop pitch : Nat) (sensor : Bool) : Build Unit := do
+  let x ← emit .lane
+  let y ← binary .add (← emit (.axis 0)) (← literal crop)
+  let u ← quotient (← binary .mul (← binary .sub (← binary .add x x) (← literal (w-1)))
+    (← literal 256)) w
+  let v ← quotient (← binary .mul (← binary .sub (← literal (h-1)) (← binary .add y y))
+    (← literal 256)) h
+  let (dx,dy,dz) ← rotateWords pose u v (← literal 256)
+  let (ox,oy,oz) := pose.applyPoint 0 0 (-1024)
+  let origin := max ox.natAbs (max oy.natAbs oz.natAbs)
+  let (miss,r,g,b) ← shadeRay sp sh (← litI ox) (← litI oy) (← litI oz) dx dy dz origin
+  let channel := fun (base scale val : Nat) => do
+    let gradient ← quotient (← binary .mul y (← literal scale)) h
+    emit (.choose miss (← binary .add (← literal base) gradient) val)
+  let red ← channel 24 32 r
+  let green ← channel 36 48 g
+  let blue ← channel 64 96 b
+  let values ← if sensor then pure [← luma red green blue] else pure [red,green,blue]
+  modify fun graph => {graph with writes := values.zipIdx.map fun (r,i) => (4*pitch*(i+1),r)}
+
+/-- Scratch rows are padded to complete octets. Padding is zero in a
+    fresh module and never belongs to a sample store. An output row
+    occupies a separate plane, so a partial tail cannot feed a later row. -/
+private def transform (pitch : Nat) (sensor : Bool) (fromSpectrum := false) : Build Unit := do
+  let start ← binary .shl (← emit .lane) (← literal 3)
+  let indices ← (List.range 8).mapM fun k => do binary .add start (← literal k)
+  let mut packed := Array.replicate 8 (← literal 4278190080)
+  for plane in [:if sensor then 1 else 3] do
+    let src := if fromSpectrum then 1 else plane+1
+    let input ← indices.mapM fun i => emit (.gather (4*pitch*src) i)
+    let spectrum ← if fromSpectrum then pure input.toArray else walshRegisters input.toArray
+    if sensor then packed := spectrum
+    else
+      let decoded ← walshRegisters spectrum
+      for k in [:8] do
+        let raw ← quotient decoded[k]! 8
+        -- A measured image round trip already has byte range. An
+        -- externally supplied prediction must be clipped after inversion.
+        let sample ← if fromSpectrum then do
+            extremum false (← literal 0) (← extremum true (← literal 255) raw)
+          else pure raw
+        let value ← binary .shl sample (← literal (plane*8))
+        packed := packed.set! k (← binary .bor packed[k]! value)
+  let stores := indices.zip packed.toList |>.map fun (i,r) => (0,i,r)
+  modify fun g => {g with effect := {g.effect with stores}}
+
+private def region (sp : Span) (name : String) (card axes : Nat)
+    (body : Build Unit) : Option WordRegion := do
+  let .ok ((), g) := body.run {} | none
+  some {name,span := sp,card,period := 1,axes,ops := g.ops,writes := g.writes,
+        requested := g.requested,effect := g.effect}
+
+private def rowsModule (rows count pages : Nat) (code : List WasmInstrV2) : WasmModV2 :=
+  -- An out-of-range row returns failure before touching the old image.
+  let bounds := [WasmInstrV2.localGet 0, .i32Const rows, .i32GeU, .ifElse [.i32Const 1,.ret] []]
+  { memPages := pages, funcName := "observe", params := [.i32], results := [.i32]
+    locals := List.replicate (count+1) .i32
+    body := bounds ++ code ++ [.i32Const 0] }
+
+/-- The host supplies exactly sixteen signed coefficients at byte 64
+    before each call. A separate 64-byte plane receives the RGBA row. -/
+private def lensModule (rows : Nat) : Option WasmModV2 := do
+  guard (0 < rows && rows ≤ 8192)
+  let inv ← region Span.empty "packet spectrum" 2 0 (transform 16 false true)
+  return rowsModule rows inv.ops.length 1 (← WordCode.wasmRowCode inv)
+
+def packetLens (rows : Nat) : Option WasmModV2 := (lensModule rows).filter wfWasmV2
+
+theorem lens_roundtrip {rows : Nat} {m : WasmModV2} (h : packetLens rows = some m) :
+    decodeAuditWasmV2 (encodeWasmV2 m) = some m ∧
+    passesBinaryAuditV2 (encodeWasmV2 m) = true :=
+  decode_encode_wasmV2 m (Option.filter_eq_some_iff.mp h).2
+
+def rowModule (p : ParProg) (target : ObserveTarget) (cert : ScanoutCert)
+    (rows : Nat) : Option WasmModV2 := do
+  let w := cert.width
+  let h := cert.height
+  let q := target.pose
+  let (x,y,z) := q.applyPoint 0 0 (-1024)
+  guard (checkScanoutCert p target cert && cert.defectEps == 0 && cert.deltaLsb == 0 &&
+    cert.losMaxSteps == 32 && cert.whtTileSize == 8 && w ≤ 8192 && h ≤ 8192 &&
+    0 < rows && rows ≤ h && (h-rows)%2 == 0 && q.p == 0 &&
+    0 < q.rotNormSq && q.rotNormSq.toNat ≤ rotorLimit &&
+    max x.natAbs (max y.natAbs z.natAbs) ≤ 1048576)
+  let sensor ← match target with
+    | .humanScanout .. => some false
+    | .agentSensorium .. => do
+      guard (rows == h && w%8 == 0 && h%8 == 0)
+      some true
+  let sh ← opticalShape p target
+  let pitch := 8 * blocksPerRow w
+  let sp := p.prog.span
+  let kernel ← match filmStep p.prog target.shapeName with
+    | none => pure (samples sp sh q w h ((h-rows)/2) pitch sensor)
+    | some st => do
+      guard (AuthoredFilm.accepted p target cert)
+      pure (FilmCode.wasmSamples p st q w h ((h-rows)/2) pitch sensor)
+  let rays ← region sp "optical samples" w 1 kernel
+  let state := AuthoredFilm.stateBytes p target
+  let offset := AuthoredFilm.stateOffset p target
+  guard (state % 65536 == 0 && state + offset ≤ 2^32)
+  -- Relocate only the reads of the Wrela sample stage. The transform
+  -- still reads the unrelocated row, never the world image.
+  let rays := {rays with ops := rays.ops.map fun
+    | .gather off i => WordOp.gather (offset + off) i
+    | op => op}
+  let walsh ← region sp "optical spectrum" (pitch/8) 0 (transform pitch sensor)
+  let a ← WordCode.wasmRowCode rays
+  let b ← WordCode.wasmRowCode walsh
+  let count := max rays.ops.length walsh.ops.length
+  return rowsModule rows count (AuthoredFilm.rowPages target + state / 65536) (a ++ b)
+
+def checked (p : ParProg) (t : ObserveTarget) (c : ScanoutCert)
+    (rows : Nat) : Option WasmModV2 :=
+  (rowModule p t c rows).filter wfWasmV2
+
+theorem checked_roundtrip {p : ParProg} {t : ObserveTarget} {c : ScanoutCert}
+    {rows : Nat} {m : WasmModV2} (h : checked p t c rows = some m) :
+    decodeAuditWasmV2 (encodeWasmV2 m) = some m ∧
+    passesBinaryAuditV2 (encodeWasmV2 m) = true := by
+  apply decode_encode_wasmV2
+  exact (Option.filter_eq_some_iff.mp h).2
+
+end WrelaBackends.ObserveWasm

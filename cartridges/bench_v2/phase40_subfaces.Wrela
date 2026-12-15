@@ -1,0 +1,165 @@
+import "std/world_regions.Wrela" as Region;
+
+// W3 closed tracer experiment. Each consecutive quintet owns a coarse
+// upstream volume followed by a 2x2 partition of its receiving face.
+// 103 interfaces, one straddling the 256-lane workgroup cut, two inactive
+// tail slots. All inventories are integrated amounts, in formula units.
+// Slot identity and orientation never depend on how the receiver is packed.
+world Subfaces {
+  index Slot = fin(517);
+  clock fast = @1x;
+  clock slow = @4x;
+
+  field initialized[Slot] : i32 = 0 @world;
+  field phase[Slot] : i32 = 0 @world;
+  field bank[Slot] : i32 = 0 @world;
+  field restricted[Slot] : i32 = 0 @world;
+  field flight[Slot] : i32 = 0 @world;
+  field ticket[Slot] : i32 = 0 @world;
+  field paid[Slot] : i32 = 0 @world;
+  field deadline[Slot] : i32 = 0 @world;
+
+  field stock[Slot] : i32 = 0 @world;
+  field invalid[Slot] : i32 = 0 @world;
+  field fault[Slot] : i32 = 0 @world;
+  field receipt[Slot] : i32 = 0 @world;
+  field request[Slot] : i32 = 0 @world;
+  field accepted[Slot] : i32 = 0 @world;
+  field delivered[Slot] : i32 = 0 @world;
+  field replayed[Slot] : i32 = 0 @world;
+  field room[Slot] : i32 = 0 @world;
+
+  step source() -> i32 { 13 }
+  step ceiling(j: i32) -> i32 {
+    if j == 1 { 2 } else { if j == 3 { 7 } else { if j == 4 { 1 } else { 0 } } }
+  }
+  step address(i: i32) -> i32 { i }
+  // The base profile coarsens the receiver only after arrival.
+  step aggregate(in_transit: i32, settled: i32) -> bool { settled > 0 }
+
+  dynamics decode @fast (locality: 4, rewind: none) {
+    for slot: Slot {
+      let i = to_i32(slot);
+      let j = i % 5;
+      let root = i-j;
+      let live_face = root + 4 < 517;
+      let valid = address(i) == root+j && address(i) >= 0 && address(i) < 517;
+      let f = Region__decode_first(j == 1 && restricted[slot] == 1, bank[slot],
+        bank[index_at(slot,root+2)], bank[index_at(slot,root+3)], bank[index_at(slot,root+4)]);
+      let x = if initialized[slot] == 0 && live_face && j == 0 { source() } else { f };
+      let limit_n = if j == 0 { source() } else { ceiling(j) };
+      let issued = hold(receipt[slot]);
+      let eligible = issued == ticket[slot] && deadline[slot] == 1;
+      let due = if eligible { Region__receipt(flight[slot],issued,paid[slot],deadline[slot],1) } else { 0 };
+      let bad = !valid || x < 0 || x + flight[slot] > limit_n || flight[slot] < 0 ||
+        ticket[slot] < paid[slot] || ticket[slot] - paid[slot] > 1 ||
+        (flight[slot] > 0 && (ticket[slot] == paid[slot] || deadline[slot] <= 0 ||
+          deadline[slot] > 5 || (deadline[slot] == 1 && due != flight[slot]))) ||
+        (flight[slot] == 0 && (ticket[slot] != paid[slot] || deadline[slot] != 0));
+      store delivered[slot] = due;
+      store invalid[slot] = if live_face && bad { 1 } else { 0 };
+      store stock[slot] = x;
+      store room[slot] = if live_face { limit_n - x - flight[slot] } else { 0 };
+    }
+  }
+
+  dynamics validate @fast (locality: 4, rewind: none) {
+    for slot: Slot {
+      let i = to_i32(slot);
+      let root = i - i%5;
+      let bad = invalid[index_at(slot,root)] + invalid[index_at(slot,root+1)] +
+        invalid[index_at(slot,root+2)] + invalid[index_at(slot,root+3)] +
+        invalid[index_at(slot,root+4)];
+      store fault[slot] = bad;
+    }
+  }
+
+  // At a four-tick boundary authorize a ticket from the preceding
+  // committed state. hold() exposes that number to the fast side on
+  // the following tick. A send at t=0 therefore settles at t=5.
+  dynamics receive @slow (locality: 0, rewind: none) {
+    for slot: Slot {
+      let pending = hold(flight[slot]) > 0 && hold(deadline[slot]) == 2;
+      let fresh = hold(ticket[slot]) == hold(paid[slot])+1;
+      store receipt[slot] = if pending && fresh && hold(fault[slot]) == 0 {
+        hold(ticket[slot])
+      } else { 0 };
+    }
+  }
+
+  dynamics propose @fast (locality: 0, rewind: none) {
+    for slot: Slot {
+      let i = to_i32(slot);
+      let free_slot = flight[slot] == delivered[slot] && ticket[slot] < 1073741823;
+      let ask = if i%5 > 0 && free_slot && fault[slot] == 0 { clamp(room[slot],0,192) } else { 0 };
+      store request[slot] = ask;
+    }
+  }
+
+  dynamics reserve @fast (locality: 4, rewind: none) {
+    for slot: Slot {
+      let i = to_i32(slot);
+      let j = i%5;
+      let root = i-j;
+      let source_i = index_at(slot,root);
+      let b = index_at(slot,root + 1 + (j & 3));
+      let c = index_at(slot,root + 1 + ((j+1) & 3));
+      let d = index_at(slot,root + 1 + ((j+2) & 3));
+      let grant = Region__share(request[slot],request[b],request[c],request[d],
+        stock[source_i],j-1-phase[slot]);
+      store accepted[slot] = if j > 0 && root + 4 < 517 { grant } else { 0 };
+    }
+  }
+
+  dynamics exchange @fast (locality: 4, rewind: none) {
+    for slot: Slot {
+      let i = to_i32(slot);
+      let j = i%5;
+      let root = i-j;
+      let moved = accepted[index_at(slot,root+1)] + accepted[index_at(slot,root+2)] +
+        accepted[index_at(slot,root+3)] + accepted[index_at(slot,root+4)];
+      let debit = if j == 0 && root + 4 < 517 { moved } else { 0 };
+      let released = if fault[slot] == 0 { delivered[slot] } else { 0 };
+      let closed = if released > 0 { ticket[slot] } else { paid[slot] };
+      // Try the same consumed ticket again, including its original units.
+      let replay = Region__receipt(released, ticket[slot], closed, deadline[slot], 1);
+      store replayed[slot] = replay;
+      store stock[slot] = stock[slot] - debit + released + replay;
+      store flight[slot] = flight[slot] - released + accepted[slot];
+      store paid[slot] = closed;
+      store ticket[slot] = if accepted[slot] > 0 { ticket[slot]+1 } else { ticket[slot] };
+      let remaining = if deadline[slot] > 0 && fault[slot] == 0 { deadline[slot]-1 } else { deadline[slot] };
+      store deadline[slot] = if accepted[slot] > 0 { 5-phase[slot] } else { remaining };
+    }
+  }
+
+  dynamics encode @fast (locality: 4, rewind: none) {
+    for slot: Slot {
+      let i = to_i32(slot);
+      let j = i%5;
+      let root = i-j;
+      let a = index_at(slot,root+1);
+      let b = index_at(slot,root+2);
+      let c = index_at(slot,root+3);
+      let d = index_at(slot,root+4);
+      let transit = flight[a] + flight[b] + flight[c] + flight[d];
+      let total = stock[a] + stock[b] + stock[c] + stock[d];
+      let coarse = root+4 < 517 && aggregate(transit,total);
+      let pack = Region__encode_first(j == 1 && coarse,stock[slot],stock[b],stock[c],stock[d]);
+      let valid = fault[slot] == 0;
+      store bank[slot] = if valid { pack } else { bank[slot] };
+      store restricted[slot] = if valid { if coarse { 1 } else { 0 } } else { restricted[slot] };
+      store initialized[slot] = if valid { 1 } else { initialized[slot] };
+      store phase[slot] = if valid { (phase[slot]+1) & 3 } else { phase[slot] };
+    }
+  }
+
+  law addresses @fast { reduce(+, 0, for slot: Slot => fault[slot]) == 0; }
+  law once @fast { reduce(+, 0, for slot: Slot => replayed[slot]) == 0; }
+  law inventory @fast { reduce(+, 0, for slot: Slot => stock[slot] + flight[slot]) == 1339; }
+  law occupied @fast {
+    reduce(+, 0, for slot: Slot =>
+      if stock[slot] < 0 || flight[slot] < 0 || room[slot] < accepted[slot] ||
+        ticket[slot] - paid[slot] > 1 || ticket[slot] < paid[slot] { 1 } else { 0 }) == 0;
+  }
+}

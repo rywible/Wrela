@@ -1,0 +1,54 @@
+import "std/world_regions.Wrela" as Region;
+
+// Closed finite line, one positive face, fixed incompressible carrier
+// over the interior. Length 1/16 m, speed 5/8 m/s, duration 1/20 s.
+// Volume cancels in A*v*dt/V = 1/2. No material crosses the last face.
+// The release straddles two dispatch groups before reaching either end.
+world Advection {
+  index Cell = fin(517);
+  clock flow = @1x;
+  field mass[Cell] : i32 = 0 @world;
+  field credit[Cell] : i32 = 0 @world;
+  field loaded[Cell] : i32 = 0 @world;
+  field available[Cell] : i32 = 0 @world;
+  field due[Cell] : i32 = 0 @world;
+  field residue[Cell] : i32 = 0 @world;
+  field reserved[Cell] : i32 = 0 @world;
+  field outward[Cell] : i32 = 0 @world;
+
+  step denominator() -> i32 { 2 }
+  step ceiling(i: i32) -> i32 { 4096 }
+  step initial(i: i32) -> i32 { if i == 254 { 16 } else { 0 } }
+
+  dynamics propose @flow (locality: 0, rewind: none) {
+    for c: Cell {
+      let i = to_i32(c);
+      let x = if loaded[c] == 0 { initial(i) } else { mass[c] };
+      let n = if i < 516 { 1 } else { 0 };
+      store available[c] = x;
+      store due[c] = Region__advect_due(x, credit[c], n, denominator());
+      store residue[c] = Region__advect_credit(x, credit[c], n, denominator());
+    }
+  }
+  dynamics receive @flow (locality: 1, rewind: none) {
+    for c: Cell {
+      let i = to_i32(c);
+      let offer = if i > 0 { due[index_at(c,i-1)] } else { 0 };
+      store reserved[c] = Region__admit(offer, available[c], ceiling(i));
+    }
+  }
+  dynamics commit @flow (locality: 1, rewind: none) {
+    for c: Cell {
+      let i = to_i32(c);
+      let accepted = if i < 516 { reserved[index_at(c,i+1)] } else { 0 };
+      let retained = available[c] - accepted;
+      store mass[c] = retained + reserved[c];
+      store credit[c] = if retained > 0 { residue[c] } else { 0 };
+      store outward[c] = accepted;
+      store loaded[c] = 1;
+    }
+  }
+  law closed @flow {
+    reduce(+, 0, for c: Cell => mass[c]) == 16;
+  }
+}

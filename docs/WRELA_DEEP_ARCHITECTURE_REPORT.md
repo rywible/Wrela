@@ -1,5 +1,32 @@
 # Wrela deep architecture verification report
 
+## Frontier retest on December 15, 2026
+
+**Phase 39 is open.** The [Frontier record](WRELA_FRONTIER_WORLD_REPORT.md) tracks the source snapshots, exact commands, proof domains, failed attempts and pending experiments. The older tables below remain for comparison.
+
+The [16:26 UTC snapshot](evidence/frontier-20261215-c8.sha256) passed the [three-repetition matrix](evidence/frontier-20261215-c8-matrix.json). Typed source evaluation, scheduled ParIR, AuditWasm, Wasmtime with executed SIMD, ordinary M4 Metal and two-step SRAM agreed at the checked boundaries on the twelve mandatory inputs. The raw unfused plan still had reference kernels on seven. These are median **whole verification invocations** in milliseconds for four ticks. Paired verification includes ordinary verification. Dividing these numbers would not measure device speedup.
+
+| Program | Ordinary verification | Paired verification |
+|---|---:|---:|
+| SimWorld | 923.04 | 1,141.51 |
+| EmbodiedWorld | 437.06 | 607.11 |
+| Hypervectors | 248.39 | 279.18 |
+| Particles | 143.66 | 162.30 |
+| CSG | 312.36 | 342.82 |
+| Original scalar fit control | 105.64 | 120.06 |
+| Additional nonlinear fit | 112.75 | 131.19 |
+| 64³ stencil | 103,488.10 | 104,957.49 |
+
+The [earlier matrix](evidence/frontier-20261215-c5-matrix.json) predates changes to register allocation, resident kernels and the controller. The 16:26 UTC matrix includes the new controller. The settlement proof comes later.
+
+The additional [nonlinear](evidence/frontier-20261215-c5-ad-scalar.jsonl) and [spectral](evidence/frontier-20261215-c5-ad-spectral.jsonl) derivative checks span 1,000 transitions. The pinned runs took 34.00 s and 95.94 s respectively. The matrix covers only the four-tick primal comparison. The gated claim concerns the tested integer losses. Exact operation coverage and proved refinement for all generated programs still need work.
+
+The [15:50 UTC run](WRELA_FRONTIER_WORLD_REPORT.md#integrated-reproduction-at-1550-utc) passed the offline workspace suite, browser checks and both 500-world runs in a clean copy. The full integration command took 930.85 s. The newer local compiler passed the five-library hygiene check across 251 Lean files and audited 1,056 declarations within `{propext, Quot.sound, Classical.choice}`. [Private competition](WRELA_FRONTIER_WORLD_REPORT.md#private-competition-and-retained-regressions-2026-12-15) and [immutable shader operands](WRELA_FRONTIER_WORLD_REPORT.md#c5--arithmetic-edits-on-the-m4) include the additional guarantees and their limits. An incremental `lake build wrela-oracle WrelaVerify` after a local register proof repair took 9.96 s including downstream targets. Checking the changed proof module alone took under a second. Across 30 distinct [measured arithmetic edits](evidence/frontier-20261215-fresh-after.jsonl), ordinary and paired hardware comparisons reached 342 and 476 ms p95 respectively. Compilation changes with wider invalidation and a previously unseen pipeline can exceed these numbers.
+
+**Welfare and honesty check.** These tests concern mechanical signals, isolation, prediction errors, physical resource balances and integer execution. They cannot establish a welfare state, an emergent capability, or subjective experience. Independent phase review, sustained speedups, complete production proofs, both finished showcases and retirement of obsolete routes remain pending.
+
+## Historical baseline
+
 See [V2 compiler verification](V2_VERIFICATION.md) for the subsequent M4 retest of the showcases, the strict matrix and the edit loop. The results below describe the earlier build.
 
 Measured on December 14, 2026 on an Apple M4 with macOS arm64, Metal, Wasmtime and Lean 4.36.0.

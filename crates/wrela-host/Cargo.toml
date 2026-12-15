@@ -9,3 +9,6 @@ description = "Deterministic Wasmtime host runtime for .Wrela certified WebAssem
 wrela-abi = { path = "../wrela-abi" }
 wasmtime.workspace = true
 serde_json.workspace = true
+
+[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
+libc = "0.2"

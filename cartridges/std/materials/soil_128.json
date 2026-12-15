@@ -1,0 +1,34 @@
+{
+  "asset": "forest_ground_04",
+  "calls": 168,
+  "dataModuleSha256": "6f25500fdf3d4984d1c448043d1eaada126a984142a9ea056b71d99b03105671",
+  "dimensionsMM": [
+    3150.0000953674316,
+    3150.0000953674316
+  ],
+  "fuel": 3304392168,
+  "kernelSourceSha256": "ed875703ed39ecc1ef2a37ec4ceccc20a394ebefa80e28a572fd1ebeff8991b3",
+  "kernelWasmSha256": "8f3eec16185346bd2441473c0d5c345b5df6a227e97e47867055f3361c8e9dc8",
+  "license": "CC0-1.0",
+  "planes": [
+    {
+      "a": "rough",
+      "bytes": 65536,
+      "field": "base",
+      "rgb": "color",
+      "sha256": "f6f865d55561051213d9a33bf2484a8d541f9f254f3c0e66040197c4b361f61c"
+    },
+    {
+      "a": "height",
+      "bytes": 65536,
+      "field": "detail",
+      "rgb": "normal",
+      "sha256": "fa2924de4090d3f3d7b96e556b5cf56b6e866df3ebcc5211249d38d81a0419a2"
+    }
+  ],
+  "scaleKind": "texture repeat",
+  "side": 128,
+  "source": "https://polyhaven.com/a/forest_ground_04",
+  "sourceCatalogSha256": "b6af04c77ba58530ef9aa443cb0da4b6e571ed091ac44b9adaebdfc9f968f864",
+  "sourceSide": 1024
+}

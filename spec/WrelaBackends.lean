@@ -6,4 +6,8 @@ import WrelaIR
 import WrelaBackends.ParToWgsl
 import WrelaBackends.WasmSound
 import WrelaBackends.WgslCodec
-import WrelaBackends.Scanout
+import WrelaBackends.DirectWgsl
+import WrelaBackends.PassRegression
+import WrelaBackends.ObserveWasm
+import WrelaBackends.LineTile
+import WrelaBackends.TileArgs

@@ -1,0 +1,443 @@
+{
+  "status": "standalone development replay, M4, no acceptance credit",
+  "source_sha256": {
+    "PageFill.Wrela": "4f01bd5318d37016dc47bc9af7a59c6eccae6112c9bce5e8676e9492424b2b79",
+    "PageDirect.Wrela": "71047258a66ac0e66cfd384fe0318483e4bd1e9dac3fb1b46cadf901d6ea91d3",
+    "PageWarm.Wrela": "f520cdde1caec7ce59b606170e73e32a3a5250bde7251d86ffa2383675b40ec0",
+    "Probe.Wrela": "3bdba52132a3083f129a7ab536d0bf38a7d6aa55532c4a13d85d2bab39848f53",
+    "std/branch.Wrela": "9110ec16015f56fade8f2a974f7c913fd351524af0d47212d677bc031e9e7290",
+    "branch_bank.Wrela": "c94b3d6bccb7cb98f54d1d7973e06feccfc26930aee44d872da7703e95ca1404",
+    "branch_study.Wrela": "358b9409a514d50b070a5d64caaaa93431c6ac4d2c8a5f832316c1ebea72dcf4",
+    "optical_branch.Wrela": "82335517fffab99157dc6c3555a6677819ef726f0f5eb5d20f72eb4234630748",
+    "training.keys": "d61f59076512333c284da991d501f3b384deed5d81f0f0793383c3b175e3ce12",
+    "fit.wtt": "7357082d96ce8929227e0380aa3fccd1a40337144b8dee11abee524f1be70f65",
+    "probe.snapshot": "cb46d4b7f149f7020e159967a0c8b2a821646cb42f46b656c2aa77c329a1e305",
+    "original.rgb": "9e47e863c243df16115212ec24a6ffc2be16defbaf32ab73b7d6c9bf016aecbb",
+    "pairing.rgb": "9e47e863c243df16115212ec24a6ffc2be16defbaf32ab73b7d6c9bf016aecbb",
+    "estimate_view.rgb": "4f01e9fca27320a4f738f3680722907edaaf9541d297428c1bd6b0317464335b"
+  },
+  "reproduction": "bash reproduce.sh <absolute-project-path> from isolated branch-audit.pcVPkA",
+  "stats": [
+    "train raw64 all 31744 MAE(max channel) 75.4504 max 255.0 within2 1192",
+    "train raw64 hits 22377 MAE(max channel) 82.2827 max 255.0 within2 968",
+    "train i8weights all 31744 MAE(max channel) 75.6096 max 255.0 within2 1006",
+    "train i8weights hits 22377 MAE(max channel) 82.3792 max 255.0 within2 824",
+    "train i8rounded all 31744 MAE(max channel) 75.6693 max 255.0 within2 952",
+    "train i8rounded hits 22377 MAE(max channel) 82.3982 max 255.0 within2 781",
+    "evaluation raw64 all 164861 MAE(max channel) 59.0324 max 255.0 within2 2154",
+    "evaluation raw64 hits 52869 MAE(max channel) 116.3294 max 255.0 within2 19",
+    "evaluation raw64 initial 1024 MAE(max channel) 42.5195 max 235.0 within2 0",
+    "evaluation i8weights all 164861 MAE(max channel) 59.1298 max 255.0 within2 1891",
+    "evaluation i8weights hits 52869 MAE(max channel) 116.041 max 255.0 within2 13",
+    "evaluation i8weights initial 1024 MAE(max channel) 43.1191 max 235.0 within2 0",
+    "evaluation i8rounded all 164861 MAE(max channel) 59.2534 max 255.0 within2 1661",
+    "evaluation i8rounded hits 52869 MAE(max channel) 116.0297 max 255.0 within2 10",
+    "evaluation i8rounded initial 1024 MAE(max channel) 43.207 max 235.0 within2 0"
+  ],
+  "checks": [
+    "hit counts, normals min,max (array([-1,  1,  2], dtype=int32), array([661445, 106664, 280467])) [-4 -4 -4] [19 14 19]",
+    "out of range on first try 6528",
+    "164864 untouched 164861 unique 164854",
+    "all output receipts and data match. Diagnostic TT errors",
+    "initial n, MAE(worst RGB channel), peak, count within 2",
+    "all 1024 43.207 235 0",
+    "sky 762 24.155 218 0",
+    "wood 102 91.833 220 0",
+    "leaf 160 102.944 235 0",
+    "exact sky + existing TT on hits 25.232 235 762",
+    "light n, MAE(worst RGB channel), peak, count within 2",
+    "all 32767 45.242 255 0",
+    "sky 24384 25.1 218 0",
+    "wood 3263 93.282 224 0",
+    "leaf 5120 110.552 255 0",
+    "exact sky + existing TT on hits 26.563 255 24384",
+    "view n, MAE(worst RGB channel), peak, count within 2",
+    "all 32768 57.977 248 0",
+    "sky 22699 28.253 218 0",
+    "wood 3415 99.856 248 0",
+    "leaf 6654 137.883 235 0",
+    "exact sky + existing TT on hits 38.406 248 22699",
+    "both n, MAE(worst RGB channel), peak, count within 2",
+    "all 32768 64.968 255 7",
+    "sky 22772 39.252 218 6",
+    "wood 3540 117.544 247 1",
+    "leaf 6456 126.845 255 0",
+    "exact sky + existing TT on hits 37.69 255 22773",
+    "random n, MAE(worst RGB channel), peak, count within 2",
+    "all 65534 64.291 255 1654",
+    "sky 41375 35.495 218 1645",
+    "wood 6741 104.287 248 8",
+    "leaf 17418 117.214 255 1",
+    "exact sky + existing TT on hits 41.881 255 41384",
+    "all n, MAE(worst RGB channel), peak, count within 2",
+    "all 164861 59.253 255 1661",
+    "sky 111992 32.451 218 1651",
+    "wood 17061 103.972 248 9",
+    "leaf 35808 121.775 255 1",
+    "exact sky + existing TT on hits 37.209 255 112002",
+    "token value count 102136 whole grid payload 4194304 page payload 4096",
+    "bad if geometry view key ignored 0.3400287628173828"
+  ],
+  "wasm_trials": [
+    {
+      "verified": 1048576,
+      "stale": 224015,
+      "staleTrials": 1047552
+    },
+    {
+      "reuse": 1,
+      "count": 128,
+      "directMs": 0.7390117187499996,
+      "cachedMs": 0.7532402343750029,
+      "ratio": 0.9811102554329041,
+      "results": [
+        [
+          0.7390117187499996,
+          0.7530338515625008
+        ],
+        [
+          0.7394697265625005,
+          0.7550514296875015
+        ],
+        [
+          0.738530273437501,
+          0.7540341796875012
+        ],
+        [
+          0.7388492890625002,
+          0.7531507109374971
+        ],
+        [
+          0.7385872343750002,
+          0.7532402343750029
+        ],
+        [
+          0.7394384765625013,
+          0.7548776015625016
+        ],
+        [
+          0.73912271875,
+          0.7527695312499993
+        ]
+      ]
+    },
+    {
+      "reuse": 2,
+      "count": 128,
+      "directMs": 0.7378079453125039,
+      "cachedMs": 0.3958059921874977,
+      "ratio": 1.864064617200126,
+      "results": [
+        [
+          0.7379554062499984,
+          0.3958059921874977
+        ],
+        [
+          0.7398206406250019,
+          0.396113281249999
+        ],
+        [
+          0.7378144531250008,
+          0.39657714843750114
+        ],
+        [
+          0.7371621093750029,
+          0.39593782812499967
+        ],
+        [
+          0.737050781249998,
+          0.3957965468750011
+        ],
+        [
+          0.7377968750000008,
+          0.3954186249999978
+        ],
+        [
+          0.7378079453125039,
+          0.39559863281250074
+        ]
+      ]
+    },
+    {
+      "reuse": 4,
+      "count": 128,
+      "directMs": 0.7459326171874991,
+      "cachedMs": 0.21933431250000268,
+      "ratio": 3.400893406440864,
+      "results": [
+        [
+          0.7459114609374993,
+          0.21933431250000268
+        ],
+        [
+          0.7450709609374968,
+          0.21946907812500172
+        ],
+        [
+          0.7461699218750013,
+          0.21927896875000386
+        ],
+        [
+          0.7456874999999954,
+          0.2192288437500025
+        ],
+        [
+          0.7459326171874991,
+          0.21998339843749903
+        ],
+        [
+          0.7666481171875006,
+          0.2192936171875033
+        ],
+        [
+          0.7468854140625041,
+          0.21985351562499744
+        ]
+      ]
+    },
+    {
+      "reuse": 8,
+      "count": 128,
+      "directMs": 0.7443567734375023,
+      "cachedMs": 0.1291539687500034,
+      "ratio": 5.763328689328277,
+      "results": [
+        [
+          0.7441083984375041,
+          0.1291539687500034
+        ],
+        [
+          0.7456341171874996,
+          0.12902310937499806
+        ],
+        [
+          0.7433518906250001,
+          0.12912597656249858
+        ],
+        [
+          0.7463450468749997,
+          0.1293170625000002
+        ],
+        [
+          0.7463899687500017,
+          0.1296028671875007
+        ],
+        [
+          0.7443567734375023,
+          0.12900716406250012
+        ],
+        [
+          0.7434143828124959,
+          0.1298124999999999
+        ]
+      ]
+    },
+    {
+      "reuse": 32,
+      "count": 128,
+      "directMs": 0.7964371718749987,
+      "cachedMs": 0.06327539062500165,
+      "ratio": 12.586839275241188,
+      "results": [
+        [
+          0.7957760390624955,
+          0.06348991406250093
+        ],
+        [
+          0.7957692031249977,
+          0.06314974218750535
+        ],
+        [
+          0.799417640625002,
+          0.06330175781250347
+        ],
+        [
+          0.7964371718749987,
+          0.06310546875000256
+        ],
+        [
+          0.7958854140625036,
+          0.06327539062500165
+        ],
+        [
+          0.8006328124999982,
+          0.06321354687500502
+        ],
+        [
+          0.796750000000003,
+          0.06336328125000534
+        ]
+      ]
+    }
+  ],
+  "wasmtime_metal_prepopulated": {
+    "original": {
+      "adapter": {
+        "backend": "Metal",
+        "deviceType": "IntegratedGpu",
+        "name": "Apple M4"
+      },
+      "artifactHash": 12518565608708900709,
+      "authoredFilm": true,
+      "bytesCompared": 494592,
+      "camera": [
+        0,
+        0,
+        0
+      ],
+      "deltaLsb": 0,
+      "eyeLimit": 8192,
+      "filmEntry": "original_pixel",
+      "filmHeight": 322,
+      "filmPlanChecked": true,
+      "filmStateBytes": 1376256,
+      "filmStateHash": 14085842642478571906,
+      "filmStateOffset": 65536,
+      "format": "rgba8",
+      "frameHash": 12518565608708900709,
+      "gpuSetupUs": 204228,
+      "gpuThroughReadbackUs": 25750,
+      "height": 322,
+      "losMaxSteps": 32,
+      "normBits": 64,
+      "parIRExecuted": false,
+      "readbackFormat": "rgb8",
+      "rotorLimit": 2097152,
+      "scanoutCert": true,
+      "shaderHash": 14810910312706728281,
+      "shape": "original",
+      "sramBudget": 1792,
+      "viewUniform": false,
+      "wasmExecuted": true,
+      "wasmtime": {
+        "binaryRoundtrip": true,
+        "compileUs": 33496,
+        "executeUs": 32022,
+        "executionProof": false,
+        "fuel": 20457358487,
+        "instances": 8,
+        "moduleHash": 8292577461165657846,
+        "pagesPerInstance": 22,
+        "payloadHash": 12518565608708900709,
+        "rowBytes": 2048,
+        "rowPages": 1,
+        "rows": 322,
+        "snapshotPages": 21
+      },
+      "wgslExecutionProof": false,
+      "width": 512
+    },
+    "pairing": {
+      "adapter": {
+        "backend": "Metal",
+        "deviceType": "IntegratedGpu",
+        "name": "Apple M4"
+      },
+      "artifactHash": 12518565608708900709,
+      "authoredFilm": true,
+      "bytesCompared": 494592,
+      "camera": [
+        0,
+        0,
+        0
+      ],
+      "deltaLsb": 0,
+      "eyeLimit": 8192,
+      "filmEntry": "pairing_pixel",
+      "filmHeight": 322,
+      "filmPlanChecked": true,
+      "filmStateBytes": 1376256,
+      "filmStateHash": 14085842642478571906,
+      "filmStateOffset": 65536,
+      "format": "rgba8",
+      "frameHash": 12518565608708900709,
+      "gpuSetupUs": 39860,
+      "gpuThroughReadbackUs": 10631,
+      "height": 322,
+      "losMaxSteps": 32,
+      "normBits": 64,
+      "parIRExecuted": false,
+      "readbackFormat": "rgb8",
+      "rotorLimit": 2097152,
+      "scanoutCert": true,
+      "shaderHash": 13163492750391197810,
+      "shape": "pairing",
+      "sramBudget": 1792,
+      "viewUniform": false,
+      "wasmExecuted": true,
+      "wasmtime": {
+        "binaryRoundtrip": true,
+        "compileUs": 7506,
+        "executeUs": 4651,
+        "executionProof": false,
+        "fuel": 919676436,
+        "instances": 8,
+        "moduleHash": 14190349232983687061,
+        "pagesPerInstance": 22,
+        "payloadHash": 12518565608708900709,
+        "rowBytes": 2048,
+        "rowPages": 1,
+        "rows": 322,
+        "snapshotPages": 21
+      },
+      "wgslExecutionProof": false,
+      "width": 512
+    },
+    "estimate_view": {
+      "adapter": {
+        "backend": "Metal",
+        "deviceType": "IntegratedGpu",
+        "name": "Apple M4"
+      },
+      "artifactHash": 17716980801343440029,
+      "authoredFilm": true,
+      "bytesCompared": 494592,
+      "camera": [
+        0,
+        0,
+        0
+      ],
+      "deltaLsb": 0,
+      "eyeLimit": 8192,
+      "filmEntry": "estimate_view_pixel",
+      "filmHeight": 322,
+      "filmPlanChecked": true,
+      "filmStateBytes": 1376256,
+      "filmStateHash": 14085842642478571906,
+      "filmStateOffset": 65536,
+      "format": "rgba8",
+      "frameHash": 17716980801343440029,
+      "gpuSetupUs": 198537,
+      "gpuThroughReadbackUs": 10611,
+      "height": 322,
+      "losMaxSteps": 32,
+      "normBits": 64,
+      "parIRExecuted": false,
+      "readbackFormat": "rgb8",
+      "rotorLimit": 2097152,
+      "scanoutCert": true,
+      "shaderHash": 17455545592631728166,
+      "shape": "estimate_view",
+      "sramBudget": 1792,
+      "viewUniform": false,
+      "wasmExecuted": true,
+      "wasmtime": {
+        "binaryRoundtrip": true,
+        "compileUs": 31079,
+        "executeUs": 8969,
+        "executionProof": false,
+        "fuel": 2906947092,
+        "instances": 8,
+        "moduleHash": 4204162924228515899,
+        "pagesPerInstance": 22,
+        "payloadHash": 17716980801343440029,
+        "rowBytes": 2048,
+        "rowPages": 1,
+        "rows": 322,
+        "snapshotPages": 21
+      },
+      "wgslExecutionProof": false,
+      "width": 512
+    }
+  }
+}

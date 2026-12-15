@@ -1,0 +1,68 @@
+// S3. The thermal edge is shared by the chart and the small calorimeter.
+// w + r/c is a rational temperature, with 0 <= r < c <= 32768.
+// One ledger unit per degree per substep. At most four incident faces.
+// A node of capacity >= 8 gives L * sum(kappa) <= 1/2.
+module Matter {
+  step incoming(w: i32, r: i32, c: i32, spare: i32,
+                other: i32, residue: i32, other_capacity: i32, supply: i32) -> i32 {
+    let gap = other - w;
+    let from_other = residue * c;
+    let own_part = r * other_capacity;
+    let shave = if from_other < own_part { 1 } else { 0 };
+    let trim = if from_other > own_part { 1 } else { 0 };
+    if c <= 0 || other_capacity <= 0 { 0 } else {
+      if gap > 0 { clamp(gap - shave, 0, supply) } else {
+        if gap < 0 { 0 - clamp((0 - gap) - trim, 0, spare) } else { 0 }
+      }
+    }
+  }
+
+  step soil_capacity(water: i32, pore: i32, ice: i32) -> i32 {
+    96 + (water >> 3) + (pore >> 3) + (ice >> 4)
+  }
+
+  // Closed numerical calorimeter. Every atom contributes one mJ/K
+  // in this trial, so C is unchanged by a balanced reaction. All process
+  // energies here are model parameters awaiting independent calibration.
+  step heat_capacity(wall: i32, wood: i32, coke: i32, air: i32, gas: i32,
+                     water: i32, oxide: i32, iron: i32, alloy: i32) -> i32 {
+    wall + 4 * wood + coke + 2 * air + 3 * gas + 3 * water + 5 * oxide + iron + alloy
+  }
+
+  // Piecewise linear H(T) with exact latent plateaus. Keep the phase
+  // enthalpy itself. Rounding a phase fraction would erase energy.
+  step wet_heat(h: i32, c: i32, water: i32) -> i32 {
+    clamp(h - 273*c, 0, 60*water)
+  }
+  step molten_heat(h: i32, c: i32, water: i32, iron: i32) -> i32 {
+    clamp(h - 60*water - 1811*c, 0, 130*iron)
+  }
+  step sensible(h: i32, c: i32, water: i32, iron: i32) -> i32 {
+    h - wet_heat(h,c,water) - molten_heat(h,c,water,iron)
+  }
+  step kelvin(h: i32, c: i32, water: i32, iron: i32) -> i32 {
+    if c > 0 { sensible(h,c,water,iron) / c } else { 0 }
+  }
+
+  // S3 formula units CH2O, C, O2, CO2, H2O, Fe2O3 and Fe. The
+  // reference formation energies in mJ are 80,60,0,0,0,0,12000.
+  step formation(wood: i32, coke: i32, iron: i32, alloy: i32) -> i32 {
+    80*wood + 60*(coke+alloy) + 12000*iron
+  }
+  step oxidize(t: i32, wood: i32, air: i32, gas: i32, water: i32) -> i32 {
+    if t >= 573 && wood > 0 && air > 0 && gas < 32 && water < 32 { 1 } else { 0 }
+  }
+  step pyrolyze(t: i32, wood: i32, air: i32, coke: i32, water: i32) -> i32 {
+    if t >= 623 && wood > 0 && air == 0 && coke < 32 && water < 32 { 1 } else { 0 }
+  }
+  step oxidize_carbon(t: i32, coke: i32, air: i32, gas: i32) -> i32 {
+    if t >= 573 && coke > 0 && air > 0 && gas < 32 { 1 } else { 0 }
+  }
+  step reduce_oxide(t: i32, h: i32, oxide: i32, coke: i32, air: i32, gas: i32, iron: i32) -> i32 {
+    if t >= 1450 && h >= 47820 && air == 0 && oxide >= 2 &&
+        coke >= 3 && gas <= 29 && iron <= 28 { 1 } else { 0 }
+  }
+  step bind_carbon(t: i32, coke: i32, iron: i32, alloy: i32) -> i32 {
+    if t >= 1100 && coke > 0 && iron >= 8*(alloy+1) { 1 } else { 0 }
+  }
+}

@@ -28,10 +28,16 @@ pub const SEED_BUNDLE_MAX_GENOME_MOTIFS_GZ_BYTES: usize = 500 * 1024;
 /// Sub-budget 3: compressed grounded primer scrolls (`<= 1.0 MB`).
 pub const SEED_BUNDLE_MAX_PRIMER_SCROLLS_GZ_BYTES: usize = 1024 * 1024;
 
-/// Embedded browser Deterministic Bootstrap UI HTML (100% honest technical copy).
+/// Single presentation surface. All frame contents come from Wrela.
 pub const BOOTSTRAP_INDEX_HTML: &str = include_str!("../web/index.html");
 /// Embedded browser / headless Node 25 Deterministic Bootstrap Web Worker ESM.
-pub const BOOTSTRAP_WORKER_JS: &str = include_str!("../web/worker.js");
+// Archive commands are available in the standalone seed tool only.
+// The player loads just the V2 ABI module from the web directory.
+pub const BOOTSTRAP_WORKER_JS: &str = concat!(
+    include_str!("../web/worker.js"),
+    "\n",
+    include_str!("../archive.js")
+);
 
 #[derive(Debug)]
 pub enum WebBundleError {

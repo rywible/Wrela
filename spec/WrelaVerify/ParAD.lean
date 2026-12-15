@@ -1,8 +1,9 @@
-/- ParIR reverse-plan construction, local transpose identities and tape
-   estimates. The plan describes candidate operations. It does not establish
-   a whole-program derivative or the allocation cost of an executable. -/
+/- ParIR reverse plans. Closed lane-local integral programs have executable
+   derivative regions. Descriptor-only clients must not infer an executable
+   derivative from the presence of a transpose descriptor. -/
 import WrelaCore.Diag
 import WrelaIR.ParIR
+import WrelaIR.WordAdjoint
 
 namespace WrelaVerify
 
@@ -53,13 +54,16 @@ structure ParADProgram where
   reluOpCount : Nat
   tapeBitsPerStep : Nat
   auxColumns : List String
+  executable : Option WordAdjoint.Plan := none
   deriving Repr
 
-/-- Total auxiliary memory bytes required for a `ParADProgram` over `horizonTicks` ticks:
-    `auxColumns.length * 4 + (horizonTicks * tapeBitsPerStep + 7) / 8`.
-    For reversible programs (`tapeBitsPerStep = 0`), this is STRICTLY independent of `horizonTicks`! -/
+/-- Physical segment capacity for emitted programs, including replica
+    gradients, scratch, control and word-aligned tape. Descriptor-only
+    plans retain their logical storage estimate. -/
 def adAuxMemoryBytes (ad : ParADProgram) : Nat :=
-  ad.auxColumns.length * 4 + (ad.horizonTicks * ad.tapeBitsPerStep + 7) / 8
+  match ad.executable with
+  | some code => (WordAdjoint.memory code.storage).totalBytes
+  | none => ad.auxColumns.length * 4 + (ad.horizonTicks * ad.tapeBitsPerStep + 7) / 8
 
 /-! ## 2. Airtight Compile-Time `BlanketScope` Inspection (All 14 `ParStmt` + All `PureKernel` / `TypedExpr`) -/
 
@@ -151,8 +155,7 @@ def pureKernelWithinAgentBlanket (env : ElabEnv) (agentDom : String) : PureKerne
       colPrefixWithinAgentBlanket env pfx
   | .varExpr _ e _ | .edgeExpr _ _ e _ =>
       typedExprWithinAgentBlanket env agentDom 64 e
-  | .observePixel sdfCol _ _ _ =>
-      colPrefixWithinAgentBlanket env sdfCol
+  | .observePixel _ => false
   | .negKernel inner =>
       pureKernelWithinAgentBlanket env agentDom inner
 
@@ -226,7 +229,7 @@ def negatePureKernel : PureKernel → PureKernel
   | .varExpr v e p => .varExpr v (.unop e.span e.ty e.clk e.scope .neg e) p
   | .edgeExpr u v e p => .edgeExpr u v (.unop e.span e.ty e.clk e.scope .neg e) p
   | .defectZero eps => .defectZero eps
-  | .observePixel sdfCol motor w h => .observePixel sdfCol motor w h
+  | .observePixel job => .negKernel (.observePixel job)
   | .negKernel inner => inner
 
 /-- **Theorem (`negatePureKernel_exact_neg`)**:
@@ -342,23 +345,40 @@ private def adEligible (p : ParProg) (name : String) (mode : ADMode) : Bool :=
     | .agentInternal dom => typedExprWithinAgentBlanket p.prog.env dom 64 probe.expr
   | _ => false
 
-/-- Build descriptors only for a resolved scalar objective and a fully
-    traversable program. Unsupported work must not look like a free tape. -/
+/-- Resolve the scalar objective before accepting a direct integral program.
+    Never reinterpret a sequential world kernel as a private model. The
+    diagnostic path retains descriptor-only analysis of explicit ParIR. -/
+private def selectAD (p : ParProg) (name : String) (mode : ADMode) :
+    CheckM (Option WordAdjoint.Plan) := do
+  if adEligible p name mode then return none
+  if mode != .offlineDistill || p.prog.dynamics.isEmpty then
+    CheckM.fail "E8003" p.prog.span "Unresolved or inaccessible scalar probe, or unsupported reverse operation"
+  let [probe] := p.prog.probes | CheckM.fail "E9114" p.prog.span "Expected a single loss probe"
+  unless probe.name == name do CheckM.fail "E8003" p.prog.span "Unknown loss probe"
+  let rs ← WordRegion.lowerProgram p
+  let some model := WordAD.model p rs |
+    CheckM.fail "E9114" p.prog.span "Expected reversible per-lane shears and a sum objective"
+  return some (← WordAdjoint.compile model)
+
+/-- Resolve the mode before constructing the reverse graph. Executable
+    schedules keep one physical mask word per replicated sample. -/
 def adTransformParIR (p : ParProg) (probeName : String) (mode : ADMode)
     (isRuntimeDynamics : Bool := true) (horizonTicks : Nat := 1) : Except Diag ParADProgram :=
-  let buildProg (rt : Bool) : ParADProgram :=
+  let buildProg (rt : Bool) (code : Option WordAdjoint.Plan) : ParADProgram :=
     let adj := p.stmts.reverse.flatMap reverseParStmt
     let linAdjs := collectLinearAdjoints p.stmts
     let (reluCnt, tapeBits) := countReluTapeBits p.stmts
     { sourceProg := p, probeName := probeName, mode := mode,
       isRuntimeDynamics := rt, horizonTicks := horizonTicks,
       adjointStmts := adj, linearAdjoints := linAdjs,
-      reluOpCount := reluCnt, tapeBitsPerStep := tapeBits,
+      reluOpCount := code.elim reluCnt (·.tapeBits),
+      tapeBitsPerStep := code.elim tapeBits (fun c => c.storage.samples*c.tapeBits),
+      executable := code,
       auxColumns := buildAuxColumns p.stmts }
   let checked := fun rt =>
-    if adEligible p probeName mode then Except.ok (buildProg rt)
-    else Except.error ({code := "E8003", span := p.prog.span,
-                        message := "Unresolved or inaccessible scalar probe, or unsupported reverse operation"} : Diag)
+    match selectAD p probeName mode with
+    | .ok code => Except.ok (buildProg rt code)
+    | .error d => Except.error d
   match mode with
   | .offlineDistill =>
       if isRuntimeDynamics then
@@ -727,30 +747,44 @@ theorem parAD_memory_constant (p : ParProg) (probe : String) (mode : ADMode) (rt
       · cases hok1
       · rename_i hrt
         simp only [hrt] at hok2
-        split at hok1 <;> try contradiction
-        rename_i hel
-        simp only [hel, ↓reduceIte] at hok2
-        injection hok1 with h1; subst h1
-        injection hok2 with h2; subst h2
-        unfold adAuxMemoryBytes
-        dsimp only
-        rw [hRev, Nat.mul_zero, Nat.mul_zero]
-        exact ⟨rfl, rfl⟩
+        cases h : selectAD p probe .offlineDistill with
+        | error err => simp only [h] at hok1; contradiction
+        | ok code =>
+          simp only [h] at hok1 hok2
+          injection hok1 with h1; subst h1
+          injection hok2 with h2; subst h2
+          cases code <;> simp only [adAuxMemoryBytes,Option.elim,hRev,Nat.mul_zero, and_self]
   | agentInternal dom =>
       dsimp only at hok1 hok2
       split at hok1
       · rename_i hall
         simp only [hall, ↓reduceIte] at hok2
-        split at hok1 <;> try contradiction
-        rename_i hel
-        simp only [hel, ↓reduceIte] at hok2
-        injection hok1 with h1; subst h1
-        injection hok2 with h2; subst h2
-        unfold adAuxMemoryBytes
-        dsimp only
-        rw [hRev, Nat.mul_zero, Nat.mul_zero]
-        exact ⟨rfl, rfl⟩
+        cases h : selectAD p probe (.agentInternal dom) with
+        | error err => simp only [h] at hok1; contradiction
+        | ok code =>
+          simp only [h] at hok1 hok2
+          injection hok1 with h1; subst h1
+          injection hok2 with h2; subst h2
+          cases code <;> simp only [adAuxMemoryBytes,Option.elim,hRev,Nat.mul_zero, and_self]
       · cases hok1
+
+/-- The actual offline schedule and physical segment charge are
+    invariant under a change of horizon, even with active clamp masks.
+    The diagnostic trace, if requested, is separate output. -/
+theorem parAD_integral_memory {p : ParProg} {name : String} {n : Nat} {ad : ParADProgram}
+    {code : WordAdjoint.Plan} (ok : adTransformParIR p name .offlineDistill false n = .ok ad)
+    (run : ad.executable = some code) :
+    adAuxMemoryBytes ad = (WordAdjoint.memory code.storage).totalBytes ∧
+    ∀ m, adTransformParIR p name .offlineDistill false m = .ok {ad with horizonTicks := m} := by
+  refine ⟨by simp only [adAuxMemoryBytes,run],?_⟩
+  intro m
+  cases h : selectAD p name .offlineDistill with
+  | error d => simp [adTransformParIR,h] at ok
+  | ok built =>
+    simp only [adTransformParIR,h,Bool.false_eq_true,↓reduceIte] at ok ⊢
+    injection ok with eq
+    subst ad
+    rfl
 
 /-! ## 6. Anti-Vacuity Positive & Adversarial Negative Witnesses -/
 

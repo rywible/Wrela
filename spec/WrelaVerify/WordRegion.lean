@@ -22,16 +22,38 @@ def Models (eval : WordOp → List (Option α) → α) (ops : List WordOp) (regs
   regs.length = ops.length ∧ ∀ i op, ops[i]? = some op →
     (∀ j ∈ operands op, j < i) ∧ regs[i]? = some (eval op ((operands op).map (fun j => regs[j]?)))
 
+/-- Moving a register to a surrounding coordinate loop is valid for
+    every pair of iterations with the same outer coordinates. The two
+    interpretations can differ on *all* inner axes. They agree on the
+    immutable lane inputs, loads and pure operations. -/
+theorem gather_invariant {axes : Nat} {ops : List WordOp} {scope : Array Nat}
+    (checked : checkScopes axes ops scope = true)
+    {a b : WordOp → List (Option α) → α} {x y : List α}
+    (mx : Models a ops x) (my : Models b ops y) (depth : Nat)
+    (inputs : ∀ op k, minScope op = some k → k ≤ depth → ∀ args, a op args = b op args)
+    (i : Nat) (hi : i < ops.length) (moved : scope[i]?.getD 0 ≤ depth) :
+    x[i]? = y[i]? := by
+  induction i using Nat.strongRecOn with
+  | ind i ih =>
+    have h := List.getElem?_eq_getElem hi
+    obtain ⟨k, hk, low, _, deps⟩ := checkScopes_sound checked h
+    rw [(mx.2 i _ h).2, (my.2 i _ h).2, inputs _ k hk (Nat.le_trans low moved)]
+    congr 2
+    apply List.map_congr_left
+    intro j hj
+    obtain ⟨lt, le⟩ := deps j hj
+    exact ih j lt (Nat.lt_trans lt hi) (Nat.le_trans le moved)
+
 /-- Value numbering in the emitted word DAG. A reusable definition and
     a fresh one both return the value of the requested operation, preserving
     the semantics of every earlier register (even if unused by this op). -/
-theorem intern_value (eval : WordOp → List (Option α) → α)
+theorem reuseAt_value (slot : Nat) (eval : WordOp → List (Option α) → α)
     {ops : List WordOp} {regs : List α} (m : Models eval ops regs) (op : WordOp)
     (live : ∀ j ∈ operands op, j < ops.length) :
-    ∃ regs', Models eval (intern ops op).1 regs' ∧
-      regs'[(intern ops op).2]? = some (eval op ((operands op).map (fun j => regs[j]?))) ∧
+    ∃ regs', Models eval (reuseAt ops op slot).1 regs' ∧
+      regs'[(reuseAt ops op slot).2]? = some (eval op ((operands op).map (fun j => regs[j]?))) ∧
       ∀ i < regs.length, regs'[i]? = regs[i]? := by
-  dsimp only [intern]
+  dsimp only [reuseAt]
   split
   · rename_i h
     exact ⟨regs,m,(m.2 _ _ h).2,fun _ _ => rfl⟩
@@ -62,6 +84,14 @@ theorem intern_value (eval : WordOp → List (Option α) → α)
       injection h with h
       subst other
       exact ⟨live, by rw [stable op live]; exact hv⟩
+
+theorem intern_value (eval : WordOp → List (Option α) → α)
+    {ops : List WordOp} {regs : List α} (m : Models eval ops regs) (op : WordOp)
+    (live : ∀ j ∈ operands op, j < ops.length) :
+    ∃ regs', Models eval (intern ops op).1 regs' ∧
+      regs'[(intern ops op).2]? = some (eval op ((operands op).map (fun j => regs[j]?))) ∧
+      ∀ i < regs.length, regs'[i]? = regs[i]? := by
+  exact reuseAt_value _ eval m op live
 
 open WrelaLang WrelaCore
 
@@ -143,11 +173,18 @@ theorem scalar_binary (base axis i j : Nat) (op : WordBin) (signed : Bool)
     (hj : loc.getD (2+j) (.i32 0) = .i32 y) :
     evalWasmSeqWith L sub loopF (wasmOp base axis (.binary op signed i j))
       ⟨stk,loc,m,.normal⟩ = ⟨.i32 (evalBinary op signed x y) :: stk,loc,m,.normal⟩ := by
+  by_cases guard : op = .udiv
+  · subst op
+    simp at hi hj
+    by_cases h : y = 0#32 <;>
+      simp [wasmOp,getReg,evalWasmSeqWith,evalWasmInstrWith,WasmValV2.asI32,hi,hj,
+        evalBinary,h]
+  simp only [wasmOp, guard, ↓reduceIte]
   change evalWasmInstrWith L sub loopF
     ⟨loc.getD (2+j) (.i32 0) :: loc.getD (2+i) (.i32 0) :: stk,loc,m,.normal⟩
     (wasmBin signed op) = _
   rw [hi,hj]
-  cases op <;> cases signed <;> first | rfl | simp [wasmBin,evalWasmInstrWith,WasmValV2.asI32,evalBinary]
+  cases op <;> cases signed <;> first | contradiction | rfl | simp [wasmBin,evalWasmInstrWith,WasmValV2.asI32,evalBinary]
   all_goals split <;> rename_i h <;> simp only [h, ↓reduceIte]
 
 theorem scalar_choose (base axis c i j : Nat) (flag x y : BitVec 32)

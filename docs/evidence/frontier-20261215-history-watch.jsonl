@@ -1,0 +1,2 @@
+{"case": "History", "mode": "source", "ticks": 2, "samples": 30, "ms": {"wrongPacket": {"p50": 86.571, "p95": 91.254, "max": 91.744}, "restored": {"p50": 85.973, "p95": 90.917, "max": 90.931}}, "linkMs": {"wrongPacket": {"p50": 8.168, "p95": 8.535, "max": 8.54}, "restored": {"p50": 8.032, "p95": 8.452, "max": 8.752}}, "firstMs": 1316.848, "generations": 71}
+{"case": "History", "superseded": 1, "replacedWorker": true, "correctedMs": 73.832}

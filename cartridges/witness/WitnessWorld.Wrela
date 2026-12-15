@@ -1,0 +1,79 @@
+import "std/botany.Wrela" as Plant;
+import "std/body_21.Wrela" as Body<Agent>;
+import "std/sensorium_24d.Wrela" as Sense<Agent>;
+
+// Each owner has a plant, a finite cloud and a vent. The second eye is
+// covered. A paid turn opens a vent on the next tick. A pulse moves
+// existing water, so wet and dry histories have identical inventories.
+world WitnessWorld {
+  index Agent = fin(2);
+  index Sky = fin(1);
+  field storm[Sky] : i32 = 0 @world;
+  clock fast = @1x;
+  channel rain[cap: 4] : i32 @input;
+  field cloud[Agent] : i32 = 4 @world;
+  field soil[Agent] : i32 = 7 @world;
+  field wood[Agent] : i32 = 0 @world;
+  field carbon[Agent] : i32 = 8 @world;
+  field mineral[Agent] : i32 = 8 @world;
+  field energy[Agent] : i32 = 128 @world;
+  field cover[Agent] : i32 = at(1, 1) @world;
+  field seen[Agent] : i32 = 0 @mind;
+  field intent[Agent] : i32 = 0 @actuator;
+
+  dynamics weather @fast (locality: 0, rewind: none) {
+    pop value = rain;
+    for o: Sky { store storm[o] = value; }
+  }
+  dynamics deposit @fast (locality: 0, rewind: none) {
+    for a: Agent {
+      let pulse = fold(o: Sky, last = 0) { storm[o] };
+      let fall = clamp(pulse, 0, cloud[a]);
+      let vent = if Body__gaze[a] > 0 { clamp(1, 0, soil[a]) } else { 0 };
+      store cloud[a] = cloud[a] - fall + vent;
+      store soil[a] = soil[a] + fall - vent;
+    }
+  }
+  dynamics root_growth @fast (locality: 0, rewind: none) {
+    for a: Agent {
+      let gain = Plant__growth(100,20,soil[a],20,carbon[a],mineral[a],wood[a],energy[a]);
+      store wood[a] = wood[a] + gain;
+      store soil[a] = soil[a] - gain;
+      store carbon[a] = carbon[a] - gain;
+      store mineral[a] = mineral[a] - gain;
+      store energy[a] = energy[a] - 16 * gain;
+    }
+  }
+  dynamics deliver @fast (locality: 0, rewind: none) {
+    for a: Agent {
+      let eye = cover[a] == 0 && Body__charge[a] > 0;
+      store Sense__sensorium[a] = pack24(
+        Sense__gate(eye, wood[a]), 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0);
+    }
+  }
+  dynamics track @fast blanket(a) (locality: 0, rewind: none) {
+    for a: Agent {
+      let signal = lane24(Sense__sensorium[a], 0);
+      let count = if signal > 0 { clamp(seen[a], 0, 1) + 1 } else { 0 };
+      store seen[a] = count;
+      store intent[a] = if count == 2 { 12 } else { 0 };
+    }
+  }
+  dynamics turn @fast (locality: 0, rewind: none) {
+    for a: Agent {
+      let cmd = Body__floor_guard(intent[a], 1, Body__charge[a]);
+      let paid = clamp(Body__tariff(cmd, 1), 0, Body__charge[a]);
+      store Body__action[a] = cmd;
+      store Body__charge[a] = Body__charge[a] - paid;
+      shear Body__heat[a] += paid;
+      store Body__gaze[a] = clamp(Body__gaze[a] + Body__turn(cmd), -128, 128);
+    }
+  }
+  law water { reduce(+, 0, for a: Agent => cloud[a] + soil[a] + wood[a]) == 22; }
+  law mass { reduce(+, 0, for a: Agent => carbon[a] + mineral[a] + 2 * wood[a]) == 32; }
+  law stored { reduce(+, 0, for a: Agent => energy[a] + 16 * wood[a]) == 256; }
+  law paid { reduce(+, 0, for a: Agent => Body__charge[a] + Body__heat[a]) == 96; }
+  probe green { reduce(+, 0, for a: Agent => wood[a]); }
+}

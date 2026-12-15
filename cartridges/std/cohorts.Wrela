@@ -1,0 +1,85 @@
+// Population model for the development catchment. Each occupied cohort
+// stores its actual mass in bits 24..30, establishment age in 18..23
+// (63 denotes 63 or more deep activations), and six inherited traits.
+// Zero means vacant. There is no registry of species names. A trait
+// vector is a model parameter set, never evidence of speciation.
+module Cohorts {
+  step mass(c:i32)->i32 { c>>24 }
+  step age(c:i32)->i32 { (c>>18)&63 }
+  step alleles(c:i32)->i32 { c&262143 }
+  step stature(c:i32)->i32 { c&7 }
+  step roots(c:i32)->i32 { (c>>3)&7 }
+  step heliophily(c:i32)->i32 { (c>>6)&7 }
+  step warmth(c:i32)->i32 { (c>>9)&7 }
+  step lamina(c:i32)->i32 { (c>>12)&7 }
+  step fecundity(c:i32)->i32 { (c>>15)&7 }
+
+  step mix(seed:i32)->i32 {
+    let a=(seed^(seed>>13))*1103515245;
+    let b=(a^(a>>9))*214013;
+    alleles(b^(b>>13))
+  }
+  // A local seed pool shared over 16 m, and a second, more localized
+  // pool. A fertilized vacancy combines blocks from both parents. Pollen
+  // transmits a trait record only, never a material or energy credit.
+  step founder(x:i32,z:i32,kind:i32,seed:i32,side:i32)->i32 {
+    let patch=(x>>(2-side))*73111+(z>>(2-side))*19001+kind*16987+side*7537;
+    mix(patch+seed*53)
+  }
+  step cross(mother:i32,father:i32,draw:i32)->i32 {
+    // Between one and five complete three-bit traits from the donor.
+    let mask=(1<<(((draw%5)+1)*3))-1;
+    alleles(mother^((mother^father)&mask))
+  }
+  step adult(q:i32,kind:i32,draw:i32)->i32 {
+    if mass(q)>=3 && age(q)>=12-fecundity(q) && (draw&7)<=fecundity(q) {
+      (kind<<18)|alleles(q)
+    } else { 0 }
+  }
+  step dominant(a:i32,b:i32)->i32 { if mass(a)>=mass(b) { a } else { b } }
+
+  // Adaptation has costs. High root investment supports drier sites
+  // but consumes potential above-ground growth. Broad laminae trade
+  // light interception for drought sensitivity. Fecundity trades
+  // persistence for earlier reproduction.
+  step demand(q:i32)->i32 { 9-roots(q)+(lamina(q)>>1) }
+  step growth_score(q:i32,light:i32,pore:i32,temp:i32,deep:i32)->i32 {
+    let heat=abs(temp-(3+4*warmth(q)));
+    let shade=abs(light-(20+22*heliophily(q)));
+    let thirst=clamp(demand(q)-pore,0,32);
+    let anoxia=clamp(deep+roots(q)*3-75,0,100);
+    let cost=heat*3+(shade>>1)+thirst*12+anoxia+fecundity(q)*2;
+    186-cost-(mass(q)<<1)
+  }
+  step risk(q:i32,light:i32,pore:i32,temp:i32,deep:i32)->i32 {
+    if mass(q)==0 { -1024 } else {
+      192-growth_score(q,light,pore,temp,deep)+((age(q)*(1+fecundity(q)))>>3)
+    }
+  }
+  step elder(a:i32,b:i32,light:i32,pore:i32,temp:i32,deep:i32)->i32 {
+    if risk(a,light,pore,temp,deep)>=risk(b,light,pore,temp,deep) { 0 } else { 1 }
+  }
+  step seedling(q:i32,local:i32,packet:i32,kind:i32,draw:i32)->i32 {
+    if q!=0 { alleles(q) } else {
+      if (packet>>18)==kind && packet>0 { cross(local,packet,draw) } else { local }
+    }
+  }
+  // An incumbent can gain tissue without fertilization. A vacant
+  // position must establish from the local pool or a cross.
+  step select(a:i32,b:i32,light:i32,pore:i32,temp:i32,deep:i32,draw:i32)->i32 {
+    let ra=growth_score(a,light,pore,temp,deep)+(draw&15);
+    let rb=growth_score(b,light,pore,temp,deep)+((draw>>4)&15);
+    if ra>=rb { 0 } else { 1 }
+  }
+  step renew(q:i32,side:i32,genome:i32,birth:i32,spent:i32)->i32 {
+    let left=mass(q)-(if spent==side { 1 } else { 0 });
+    let gain=if birth==side { 1 } else { 0 };
+    let total=left+gain;
+    let t=if left>0 { clamp(age(q)+1,1,63) } else { 1 };
+    let gene=if left>0 { alleles(q) } else { alleles(genome) };
+    if total==0 { 0 } else { (total<<24)|(t<<18)|gene }
+  }
+  step valid(q:i32)->bool {
+    q==0 || (mass(q)>0 && age(q)>0)
+  }
+}

@@ -4,12 +4,26 @@ import WrelaVerify.ExecutionPlan
 
 namespace WrelaSpec
 
+open Lean (Json toJson)
+
+def siteFieldsCli (d : WrelaCore.Diag) : List (String × Json) :=
+  match d.site with
+  | none => []
+  | some s =>
+    [("node",toJson s.node),("operation",toJson s.operation),("type",toJson s.typeName),
+     ("mode",toJson s.mode),("kernel",toJson s.kernel),("dynamics",toJson s.dynamics),
+     ("path",toJson s.path)]
+
+def loweringDetails (d : WrelaCore.Diag) : List (String × Json) :=
+  let target := if d.code == "E9111" then "wasm" else if d.code == "E9112" then "wgsl"
+    else if d.code == "E9113" then "sram" else "shared"
+  [("code",toJson d.code),("target",toJson target),("reason",toJson d.message),
+   ("byteStart",toJson d.span.byteStart),("byteEnd",toJson d.span.byteEnd)] ++ siteFieldsCli d
+
 /-- Format a `WrelaCore.Diag` as JSON (`code`, `byteStart`, `byteEnd`, `message`). -/
 def diagJsonCli (d : WrelaCore.Diag) : String :=
-  "{\"code\":\"" ++ escapeJson d.code ++
-  "\",\"byteStart\":" ++ toString d.span.byteStart ++
-  ",\"byteEnd\":" ++ toString d.span.byteEnd ++
-  ",\"message\":\"" ++ escapeJson d.message ++ "\"}"
+  (Json.mkObj ([("code",toJson d.code),("byteStart",toJson d.span.byteStart),
+    ("byteEnd",toJson d.span.byteEnd),("message",toJson d.message)] ++ siteFieldsCli d)).compress
 
 /-- Format a resolved `WrelaLang.Topology` entry as JSON. -/
 def topoEntryJsonCli (entry : String × WrelaLang.Topology) : String :=
@@ -110,6 +124,7 @@ def declValToJsonCli : Nat → WrelaLang.DeclVal → String
       | .boolV b => if b then "true" else "false"
       | .vec3V x y z => s!"[{x},{y},{z}]"
       | .fiber8V ls => "[" ++ String.intercalate "," (ls.map toString) ++ "]"
+      | .htable8V ws => "[" ++ String.intercalate "," (ws.map toString) ++ "]"
       | .leech24V ls => "[" ++ String.intercalate "," (ls.map toString) ++ "]"
       | .hv4kV ws => "{\"hv4k_words\":" ++ toString ws.length ++ ",\"popcnt\":" ++ toString (WrelaLang.hv4kPopcnt ws) ++ "}"
       | .recordV fs => "{" ++ String.intercalate "," (fs.map fun (k, fv) => "\"" ++ escapeJson k ++ "\":" ++ declValToJsonCli f fv) ++ "}"
@@ -352,13 +367,21 @@ def parV2Cmd (args : List String) : IO UInt32 := do
               let ticks := (flagVal args "--ticks").bind String.toNat? |>.getD 1
               let pp := WrelaIR.lowerToParIR tp lay
               let pwMod := WrelaBackends.lowerParToWgsl pp
-              let wgslLines := WrelaBackends.emitParWgslLines pwMod
-              let wgslText := WrelaBackends.emitParWgslText pwMod
-              let wgslZeroFloat := WrelaBackends.parWgslZeroFloatLinesAudit wgslLines
-              let wgsl256Ok := pwMod.passes.all (fun ps => ps.workgroupSize == 256 && ps.sharedBytes <= 16384)
-              let simdLoops := WrelaIR.extractParSimdLoops pp
-              let wasmHasV128 :=
-                (WrelaIR.emitParSimdUnifiedWasmBody pp).any (fun b => b == (0xFD : UInt8))
+              -- Keep permutation evidence available even if a backend rejects the
+              -- program. Only the execution plan can report an artifact.
+              let built := WrelaVerify.ExecutionPlan.build tp lay
+              let (wgslText, wgsl256Ok, simdLoops, artifactInfo) := match built with
+                | .error d => ("", false, 0, ",\"exactLowering\":false,\"blocked\":" ++
+                  (Json.mkObj (("message",toJson d.message) :: loweringDetails d)).compress)
+                | .ok c =>
+                  let kernels := c.shader.entries.take c.groups.length
+                  let parallel := !kernels.isEmpty && c.groups.length == kernels.length &&
+                    kernels.all (fun k => k.wx == 256 && k.wy == 1 && k.wz == 1 && !k.body.isEmpty)
+                  (WrelaBackends.emitWgslText c.shader, parallel,
+                    WrelaVerify.ExecutionPlan.vectorLoops c.wasm,
+                    ",\"exactLowering\":true,\"dispatches\":" ++ toString c.groups.length)
+              let wgslZeroFloat := !wgslText.isEmpty && WrelaBackends.wgslTextZeroFloatAudit wgslText
+              let wasmHasV128 := decide (simdLoops > 0)
               -- Compare each committed frame. This WGSL model can reuse source
               -- operations, so keep its evidence separate from device execution.
               let mem0 := WrelaLang.initDeclMem tp lay
@@ -388,7 +411,7 @@ def parV2Cmd (args : List String) : IO UInt32 := do
                 ",\"wgslWorkgroup256\":" ++ (if wgsl256Ok then "true" else "false") ++
                 ",\"wgslZeroFloat\":" ++ (if wgslZeroFloat then "true" else "false") ++
                 ",\"wgslBytes\":" ++ toString wgslText.utf8ByteSize ++
-                ",\"simdLoopCount\":" ++ toString simdLoops.length ++
+                ",\"simdLoopCount\":" ++ toString simdLoops ++ artifactInfo ++
                 ",\"wasmHasV128\":" ++ (if wasmHasV128 then "true" else "false") ++
                 ",\"stateHashDecl\":" ++ toString hDecl.toNat ++
                 ",\"stateHashPar\":" ++ toString hPar ++

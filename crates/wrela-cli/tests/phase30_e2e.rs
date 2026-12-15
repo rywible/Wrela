@@ -40,6 +40,9 @@ use wrela_tune::poly_tile::{
     PolyTileCert, PolyTileSearchConfig, WEBGPU_MAX_WORKGROUP_SRAM_BYTES,
 };
 
+#[path = "support/worlds.rs"]
+mod worlds;
+
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -175,11 +178,12 @@ fn phase30_rich_abi_simworld_bench_v2_and_250_random_worlds() {
     // 2. Verify all cartridges/bench_v2/*.Wrela worlds.
     let bench_dir = repo_root().join("cartridges/bench_v2");
     let mut bench_count = 0usize;
+    let mut linker = worlds::linker();
     for entry in std::fs::read_dir(&bench_dir).expect("read cartridges/bench_v2") {
         let p = entry.unwrap().path();
         if p.extension().and_then(|s| s.to_str()) == Some("Wrela") {
             let out = Command::new(oracle_bin()).args(["manifest-v2", "--source"])
-                .arg(&p).output().unwrap();
+                .arg(worlds::closed(&mut linker, &dir, &p)).output().unwrap();
             assert!(out.status.success(), "manifest failed for {}", p.display());
             let data: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
             assert_eq!(data["codecRoundtrip"], true);
@@ -188,7 +192,7 @@ fn phase30_rich_abi_simworld_bench_v2_and_250_random_worlds() {
             bench_count += 1;
         }
     }
-    assert!(bench_count >= 3, "expected bench_v2 worlds");
+    assert!(bench_count >= 17, "expected bench_v2 worlds");
 
     // 3. Verify compound enum payload (vec3<i32> = 12 bytes, NOT truncated to 4!), vec3<fix16>, record, hv4k!
     let rich_src = r#"world RichShowcase {

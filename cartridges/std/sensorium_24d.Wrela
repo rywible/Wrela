@@ -1,0 +1,42 @@
+// The only input to a blanket is sensorium[a]. Sampling scratch,
+// page holds and physical camera parameters stay on the world side.
+// Pages alternate independent of events. Current samples take priority
+// over holds. A hold expires on the next tick, including in silence.
+module Sensorium24D<index Agent> {
+  field sensorium[Agent] : leech24 = 0 @sensorium;
+  field luma[Agent] : fiber8<i16> = 0 @world;
+  field cursor[Agent] : i32 = 0 @world;
+  field page[Agent] : i32 = 0 @world;
+  field last_yaw[Agent] : i32 = 0 @world;
+  field last_pitch[Agent] : i32 = 0 @world;
+  field last_action[Agent] : i32 = 0 @world;
+  field pressure[Agent] : i32 = 0 @world;
+  field voltage[Agent] : i32 = 0 @world;
+  field thermal[Agent] : i32 = 0 @world;
+  field echo_hold[Agent] : i32 = 0 @world;
+  field concentration[Agent] : i32 = 0 @world;
+
+  // Tag 0 = metabolic and active senses, 1 = acoustic. Timing tag 2
+  // is reserved for open interactive worlds only. No host clock here.
+  step mode(bits: i32, offset: i32) -> i32 {
+    (bits << (28 - offset)) >> 28
+  }
+
+  // Project the change of viewing direction to the old depth plane
+  // and add the camera translation. Unit is 1/256 length per fast tick.
+  step flow(depth: i32, old_depth: i32, delta: i32, axis: i32, prior: i32) -> i32 {
+    clamp(delta + ((depth * axis) >> 8) - ((old_depth * prior) >> 8), -32768, 32767)
+  }
+
+  step valid_sampled(current: i32, held: i32, id: i32, mask: i32) -> i32 {
+    if current == id { mask } else { if held == id { mask | (mask << 4) } else { 0 } }
+  }
+
+  step sampled(current: i32, id: i32, fresh: i32, held: i32) -> i32 {
+    if current == id { fresh } else { held }
+  }
+
+  step gate(power: bool, sample: i32) -> i16 {
+    lo16(if power { clamp(sample, -32768, 32767) } else { 0 })
+  }
+}
