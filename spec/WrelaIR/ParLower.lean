@@ -893,7 +893,7 @@ private theorem lowerDynBody_sound (p : TypedDeclProg) (lay : SoaLayout)
                       rw [hbody, foldl_single_stmt_snd, evalParStmt_parShear_1023,
                           parActiveIndices_eq_dom p lay m dom sk hcard,
                           evalTypedStmt_forEach_fieldShear_1024 _ m sp1 sp2 ck1 ck2 bk1 bk2 idxVar dom f ty op rhs hpure]
-                      simp only [evalPureKernel, hprog, hlay, EvalCtx.childHold, EvalCtx.pushLocal, Nat.zero_mul, Nat.zero_add]
+                      simp only [evalPureKernel, evalPureKernelAux, hprog, hlay, EvalCtx.childHold, EvalCtx.pushLocal, Nat.zero_mul, Nat.zero_add]
       | entityShear sp1 sp2 ck1 ck2 bk1 bk2 var dom ent idxVar fld ty op rhs =>
           cases hcond : (idxVar == var && exprIsPureMem rhs) with
           | false =>
@@ -931,7 +931,7 @@ private theorem lowerDynBody_sound (p : TypedDeclProg) (lay : SoaLayout)
                       rw [hbody, foldl_single_stmt_snd, evalParStmt_parShear_1023,
                           parActiveIndices_eq_dom p lay m dom sk hcard,
                           evalTypedStmt_forEach_entityShear_1024 _ m sp1 sp2 ck1 ck2 bk1 bk2 idxVar dom ent fld ty op rhs hpure]
-                      simp only [evalPureKernel, hprog, hlay, EvalCtx.childHold, EvalCtx.pushLocal, Nat.zero_mul, Nat.zero_add]
+                      simp only [evalPureKernel, evalPureKernelAux, hprog, hlay, EvalCtx.childHold, EvalCtx.pushLocal, Nat.zero_mul, Nat.zero_add]
       | edgeFlux sp1 sp2 ck1 ck2 bk1 bk2 u v edgeDom baseDom r1 fld fu fv ed2 fty amt =>
           cases hcond : (fu == u && fv == v && u != v && exprIsPureMem amt) with
           | false =>
@@ -958,7 +958,7 @@ private theorem lowerDynBody_sound (p : TypedDeclProg) (lay : SoaLayout)
                   unfold execDynBody
                   rw [hbody, foldl_single_stmt_snd, evalParStmt_parEdgeFlux_1023,
                       evalTypedStmt_forEdge_flux_1024 _ m sp1 sp2 ck1 ck2 bk1 bk2 fu fv edgeDom baseDom fld ed2 r1 fty amt huv hpure]
-                  simp only [evalPureKernel, hprog, hlay, htopo, EvalCtx.childHold, EvalCtx.pushLocal, Nat.zero_mul, Nat.zero_add]
+                  simp only [evalPureKernel, evalPureKernelAux, hprog, hlay, htopo, EvalCtx.childHold, EvalCtx.pushLocal, Nat.zero_mul, Nat.zero_add]
 
 private theorem lowerDynToParStmt_sound (p : TypedDeclProg) (lay : SoaLayout)
     (d : TypedDynamicsDecl) (di : Nat) (tick : Nat) (mPrev m : Mem) :

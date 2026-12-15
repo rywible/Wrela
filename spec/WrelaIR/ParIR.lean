@@ -128,6 +128,7 @@ inductive PureKernel where
   | reluClamp (srcPrefix : String) (lo hi : Int) (ty : DeclTy)
   | observePixel (shapeName : String) (pose : Pga16Motor) (width height : Nat)
   | defectZero (eps : Nat)
+  | negKernel (inner : PureKernel)
   deriving Repr
 
 /-- Structured linear stencil kernel for `ParStmt.parStencil` (`(wCenter * center + wNbr * Σ nbrs) >>> shift`). -/
@@ -405,32 +406,33 @@ def spaceCard : SpaceKind → Nat
   | .grid3d nx ny nz => nx * ny * nz
   | .prod a b => spaceCard a * spaceCard b
 
-/-- Evaluate a `PureKernel` at element index `idx` (with optional edge neighbor `idx2`). -/
-def evalPureKernel (fuel : Nat) (p : ParProg) (mPrev m : Mem)
-    (idx idx2 : Nat) (flatIdx : Nat) : PureKernel → DeclVal
+/-- Core evaluator for `PureKernel` depending only on `(prog, types, layout)` so replacing
+    `p.stmts` leaves `evalPureKernel` definitionally invariant (`rfl`). -/
+def evalPureKernelAux (fuel : Nat) (prog : TypedDeclProg) (types : List TypeDecl) (layout : SoaLayout)
+    (mPrev m : Mem) (idx idx2 : Nat) (flatIdx : Nat) : PureKernel → DeclVal
   | .constInt v => .intV v
   | .varExpr varName expr hpath =>
       let ctx : EvalCtx :=
-        { prog := p.prog, types := p.types, lay := p.layout, mPrev := mPrev,
+        { prog := prog, types := types, lay := layout, mPrev := mPrev,
           locals := [(varName, .intV (Int.ofNat idx))],
           loopFlatIdx := flatIdx, holdPath := hpath }
       (evalTypedExpr fuel ctx m expr).1
   | .edgeExpr uVar vVar expr hpath =>
       let ctx : EvalCtx :=
-        { prog := p.prog, types := p.types, lay := p.layout, mPrev := mPrev,
+        { prog := prog, types := types, lay := layout, mPrev := mPrev,
           locals := [(vVar, .intV (Int.ofNat idx2)), (uVar, .intV (Int.ofNat idx))],
           loopFlatIdx := flatIdx, holdPath := hpath }
       (evalTypedExpr fuel ctx m expr).1
   | .addConst c ty => .intV (maskDeclInt ty c)
   | .xorConst c ty => .intV (maskDeclInt ty c)
-  | .addCol srcPrefix ty => readSoaVal 16 p.types p.layout mPrev srcPrefix ty idx
-  | .xorCol srcPrefix ty => readSoaVal 16 p.types p.layout mPrev srcPrefix ty idx
+  | .addCol srcPrefix ty => readSoaVal 16 types layout mPrev srcPrefix ty idx
+  | .xorCol srcPrefix ty => readSoaVal 16 types layout mPrev srcPrefix ty idx
   | .reluClamp srcPrefix lo hi ty =>
-      let cur := (readSoaVal 16 p.types p.layout mPrev srcPrefix ty idx).asInt
+      let cur := (readSoaVal 16 types layout mPrev srcPrefix ty idx).asInt
       let v := max lo (min hi cur)
       .intV (maskDeclInt ty v)
   | .observePixel shapeName pose w h =>
-      let shapeOpt := p.prog.raw.items.findSome? fun
+      let shapeOpt := prog.raw.items.findSome? fun
         | .shapeDecl sd => if sd.name == shapeName then some sd else none
         | _ => none
       let sdf (px py pz : Int) : Int :=
@@ -444,6 +446,15 @@ def evalPureKernel (fuel : Nat) (p : ParProg) (mPrev m : Mem)
       let packed : Nat := r.toNat + g.toNat * 256 + b.toNat * 65536 + 255 * 16777216
       .intV (Int.ofNat packed)
   | .defectZero eps => .intV (Int.ofNat eps)
+  | .negKernel inner =>
+      match evalPureKernelAux fuel prog types layout mPrev m idx idx2 flatIdx inner with
+      | .intV z => .intV (-z)
+      | v => v
+
+/-- Evaluate a `PureKernel` at element index `idx` (with optional edge neighbor `idx2`). -/
+@[inline] def evalPureKernel (fuel : Nat) (p : ParProg) (mPrev m : Mem)
+    (idx idx2 : Nat) (flatIdx : Nat) (k : PureKernel) : DeclVal :=
+  evalPureKernelAux fuel p.prog p.types p.layout mPrev m idx idx2 flatIdx k
 
 /-- Evaluate a `ClockCond` at `tick`. -/
 def evalClockCond (p : ParProg) (m : Mem) (tick : Nat) : ClockCond → Bool
