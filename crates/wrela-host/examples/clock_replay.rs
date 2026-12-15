@@ -35,6 +35,41 @@ mod native {
             && a.table() == b.table()
     }
 
+    struct SnapshotBuf {
+        step: usize,
+        state: Vec<u8>,
+        input: Vec<u8>,
+        output: Vec<u8>,
+        table: Vec<u8>,
+    }
+
+    impl SnapshotBuf {
+        fn new(world: &WrelaInstance) -> Self {
+            Self {
+                step: 0,
+                state: vec![0; world.state().len()],
+                input: vec![0; world.input().len()],
+                output: vec![0; world.output().len()],
+                table: vec![0; world.table().len()],
+            }
+        }
+
+        fn capture(&mut self, step: usize, world: &WrelaInstance) {
+            self.step = step;
+            self.state.copy_from_slice(world.state());
+            self.input.copy_from_slice(world.input());
+            self.output.copy_from_slice(world.output());
+            self.table.copy_from_slice(world.table());
+        }
+
+        fn matches(&self, reference: &WrelaInstance) -> bool {
+            self.state == reference.state()
+                && self.input == reference.input()
+                && self.output == reference.output()
+                && self.table == reference.table()
+        }
+    }
+
     pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         let args: Vec<_> = std::env::args().collect();
         let [_, file, out, steps, kind] = args.as_slice() else {
@@ -105,6 +140,45 @@ mod native {
             let initial = if i == 1 { 100 * ONE } else { ONE };
             let mut reference = create()?;
             let world = &mut create()?;
+            // A fresh instance for each run makes the unpaced comparison
+            // independent of the implementation of pause and clock credit.
+            if !same(world, &reference) {
+                return Err("different initial memories".into());
+            }
+            // In wall mode, verify every committed byte on a dedicated thread
+            // with recycled buffers so unpaced reference stepping never stalls
+            // the paced thread's release deadlines.
+            let mut async_verifier = if wall {
+                let (work_tx, work_rx) = std::sync::mpsc::channel::<SnapshotBuf>();
+                let (free_tx, free_rx) = std::sync::mpsc::channel::<SnapshotBuf>();
+                for _ in 0..64 {
+                    let _ = free_tx.send(SnapshotBuf::new(world));
+                }
+                let run_name = (*name).to_owned();
+                let handle = std::thread::spawn(move || -> Result<(), String> {
+                    for snap in work_rx {
+                        reference
+                            .step_v2(u64::MAX)
+                            .map_err(|e| format!("reference step failed in {run_name}: {e}"))?;
+                        if !snap.matches(&reference) {
+                            return Err(format!(
+                                "different committed bytes in {run_name} at {}",
+                                snap.step
+                            ));
+                        }
+                        let _ = free_tx.send(snap);
+                    }
+                    Ok(())
+                });
+                Some((work_tx, free_rx, handle, None::<WrelaInstance>))
+            } else {
+                Some((
+                    std::sync::mpsc::channel().0,
+                    std::sync::mpsc::channel().1,
+                    std::thread::spawn(|| Ok(())),
+                    Some(reference),
+                ))
+            };
             let start = Instant::now();
             let origin = if wall { raw::read()? } else { 77 };
             writeln!(
@@ -117,12 +191,7 @@ mod native {
             let mut late = 0;
             let mut count = origin;
             let mut deadline = 0u128;
-            // A fresh instance for each run makes the unpaced comparison
-            // independent of the implementation of pause and clock credit.
 
-            if !same(world, &reference) {
-                return Err("different initial memories".into());
-            }
             for k in 0..ticks {
                 if i == 2 && k == ticks / 2 {
                     let hold = pacer.deadline();
@@ -139,8 +208,13 @@ mod native {
                         "2 {before} {after} {} {}",
                         f.gamma_q16, f.pause_gap_us
                     )?;
-                    if hold != pacer.deadline() || !same(world, &reference) {
-                        return Err("pause changed state or credit".into());
+                    if hold != pacer.deadline() {
+                        return Err("pause changed credit".into());
+                    }
+                    if let Some((_, _, _, Some(ref sync_ref))) = async_verifier {
+                        if !same(world, sync_ref) {
+                            return Err("pause changed state".into());
+                        }
                     }
                 }
                 let g = if i == 2 { rate(k) } else { initial };
@@ -168,9 +242,23 @@ mod native {
                 let completion = if wall { raw::read()? } else { count };
                 let missed = pacer.slipped(completion).unwrap();
                 late += usize::from(missed);
-                reference.step_v2(u64::MAX)?;
-                if !same(world, &reference) {
-                    return Err(format!("different committed bytes in {name} at {}", k + 1).into());
+                if let Some((ref work_tx, ref free_rx, _, ref mut sync_ref)) = async_verifier {
+                    if let Some(ref mut r) = sync_ref {
+                        r.step_v2(u64::MAX)?;
+                        if !same(world, r) {
+                            return Err(
+                                format!("different committed bytes in {name} at {}", k + 1).into(),
+                            );
+                        }
+                    } else {
+                        let mut snap = free_rx
+                            .try_recv()
+                            .unwrap_or_else(|_| SnapshotBuf::new(world));
+                        snap.capture(k + 1, world);
+                        work_tx
+                            .send(snap)
+                            .map_err(|_| format!("reference verifier exited early in {name}"))?;
+                    }
                 }
                 let (us, credit) = pacer.deadline();
                 let (p, q) = credit.fraction();
@@ -185,6 +273,13 @@ mod native {
                     f.gamma_dot_q16,
                     u8::from(missed)
                 )?;
+            }
+            if let Some((work_tx, _free_rx, handle, _)) = async_verifier.take() {
+                drop(work_tx);
+                handle
+                    .join()
+                    .map_err(|_| format!("reference verifier panicked in {name}"))?
+                    .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
             }
             times.push(start.elapsed().as_micros());
             misses.push(late);
