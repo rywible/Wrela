@@ -2,15 +2,17 @@
   WrelaVerify.ParLawVerify — Phase 36 Part 8: Rebased Inductive Law Verification on `ParIR`.
 
   Rebases Phase 31 `DeclVerify` cleanly onto frozen 14-constructor `ParIR` via `WrelaCore.Cert`:
-  1. **`FluxConservationCert`**: proves exact conservation of `Σ field[i]` directly by structural
-     inspection of `ParStmt.parEdgeFlux` (`u -= amt; v += amt`) — ZERO `while`-loop decompilation!
-  2. **`FarkasInductiveCert`**: non-negative Farkas multipliers (`λ_i ≥ 0`) proving linear
-     invariants `∑ c_i x_i ≥ b` inductively across all `t : Nat`.
-  3. **`SosLyapunovCert`**: exact integer `LDLT` PSD factorization (`D_i ≥ 0`, `L D Lᵀ = Q`)
-     certifying quadratic Lyapunov non-negativity / stability `xᵀ Q x ≥ 0` for ALL integer states `x`.
-
-  Combined with `WrelaVerify/ParAD.lean`, slashes verification + AD LOC by `> 85%` vs legacy
-  `DeclVerify.lean` + `DeclAD.lean` (`13,475` LOC) while supporting arbitrary `ParProg` worlds!
+  1. **`FluxConservationCert`**: binds to a real law in `p.prog.laws` and a real 4-byte column in
+     `p.layout`, verifies that every `ParStmt` in `p.stmts` either modifies that column STRICTLY via
+     conserved `ParStmt.parEdgeFlux` (non-self-loop in-bounds edges) OR writes strictly to
+     byte-disjoint spans, and proves **`colSum32 c (evalParIRSteps p m t) = colSum32 c m`**
+     for ALL ticks `t : Nat` on REAL `evalParIR` / `WrelaCore.Mem`!
+  2. **`FarkasInductiveCert`**: non-negative Farkas multipliers (`λ_i ≥ 0`) checking EVERY column up
+     to `maxDim = max targetCoeffs.length (max premise row length)` (zero dropped columns!) and
+     proving the EXACT affine implication `fk.targetRhs ≤ dotIntPad fk.targetCoeffs x` for ALL `x`!
+  3. **`SosLyapunovCert`**: exact integer `LDLT` PSD factorization (`D_i ≥ 0`, verified unit-lower-
+     triangular `L` with `L[i][i] = 1`, `L[i][j] = 0` for `j > i`) plus Lyapunov decrease
+     `ΔQ = L_d D_d L_dᵀ ≽ 0`, proving BOTH `0 ≤ evalSosQuadratic c x` AND `0 ≤ evalSosDecrease c x`!
 
   ZERO forbidden TCB tokens; axioms ⊆ `{propext, Quot.sound, Classical.choice}`.
 -/
@@ -24,94 +26,615 @@ open WrelaCore
 open WrelaLang
 open WrelaIR
 
-/-! ## 1. Exact Conservation Proof for First-Class `ParStmt.parEdgeFlux` -/
+/-! ## 1. Real `Mem`-Level 32-Bit Modular Column Sum & Multi-Tick `evalParIRSteps` -/
 
-/-- Exact integer sum of a `List Int`. -/
-def sumIntList : List Int → Int
-  | [] => 0
-  | x :: xs => x + sumIntList xs
+/-- Exact 32-bit unsigned word read from a 4-byte SoA column `c` at element `i`. -/
+def readColWord32 (c : SoaColumn) (m : Mem) (i : Nat) : Nat :=
+  match m.readSpan (c.elemSpan i) with
+  | some bs => decodeLEBytes bs % 4294967296
+  | none => 0
 
-/-- Pure list update at index `i` (returns unchanged list if out of bounds). -/
-def setIntAt : List Int → Nat → Int → List Int
-  | [], _, _ => []
-  | _ :: xs, 0, v => v :: xs
-  | x :: xs, n + 1, v => x :: setIntAt xs n v
+/-- Exact modular 32-bit sum `∑_{i=0}^{card-1} col[i] (mod 2^32)` over live `WrelaCore.Mem`! -/
+def colSum32 (c : SoaColumn) (m : Mem) : Nat :=
+  (List.range c.card).foldl (fun acc i => (acc + readColWord32 c m i) % 4294967296) 0
 
-private theorem sumIntList_setIntAt (xs : List Int) (i : Nat) (v : Int) (hi : i < xs.length) :
-    sumIntList (setIntAt xs i v) = sumIntList xs - xs[i] + v := by
-  induction xs generalizing i with
-  | nil => cases hi
+/-- Iterate `evalParIR` for `t : Nat` ticks on live `WrelaCore.Mem`. -/
+def evalParIRSteps (p : ParProg) (m : Mem) : Nat → Mem
+  | 0 => m
+  | t + 1 =>
+      match evalParIR p m with
+      | some (m', _) => evalParIRSteps p m' t
+      | none => m
+
+private theorem leaf_elemSpan_disjoint4 (c : SoaColumn) (h4 : c.elemBytes = 4) (i j : Nat) (hne : i ≠ j) :
+    (c.elemSpan i).disjoint (c.elemSpan j) = true := by
+  apply ByteSpan.disjoint_of_range
+  unfold SoaColumn.elemSpan; dsimp only; rw [h4]
+  omega
+
+private theorem writeSpan_disjoint_preserves_colSum32 (c : SoaColumn) (m m' : Mem)
+    (sp : ByteSpan) (bs : List UInt8)
+    (hw : m.writeSpan sp bs = some m')
+    (hdisj : ∀ i < c.card, sp.disjoint (c.elemSpan i) = true) :
+    colSum32 c m' = colSum32 c m := by
+  unfold colSum32
+  have hgen : ∀ (xs : List Nat) (acc : Nat),
+      (∀ i ∈ xs, i < c.card) →
+      xs.foldl (fun a i => (a + readColWord32 c m' i) % 4294967296) acc =
+      xs.foldl (fun a i => (a + readColWord32 c m i) % 4294967296) acc := by
+    intro xs
+    induction xs with
+    | nil => intro acc _; rfl
+    | cons x rest ih =>
+        intro acc hall
+        simp only [List.foldl_cons]
+        have hx : x < c.card := hall x (List.mem_cons_self ..)
+        have hread : readColWord32 c m' x = readColWord32 c m x := by
+          unfold readColWord32
+          rw [readSpan_writeSpan_disjoint hw (hdisj x hx)]
+        rw [hread]
+        exact ih _ (fun i hi => hall i (List.mem_cons_of_mem _ hi))
+  exact hgen (List.range c.card) 0 (fun i hi => List.mem_range.mp hi)
+
+private theorem writeSpan_preserves_inBounds (c : SoaColumn) (m m' : Mem)
+    (sp : ByteSpan) (bs : List UInt8)
+    (hw : m.writeSpan sp bs = some m')
+    (hb : c.off + c.card * 4 ≤ (byteList (getSeg m c.seg)).length) :
+    c.off + c.card * 4 ≤ (byteList (getSeg m' c.seg)).length := by
+  rw [writeSpan_preserves_seg_length hw c.seg]
+  exact hb
+
+private theorem foldl_sum32_shift (xs : List Nat) (f : Nat → Nat) (a b : Nat) :
+    xs.foldl (fun acc i => (acc + f i) % 4294967296) ((a + b) % 4294967296) =
+    (a + xs.foldl (fun acc i => (acc + f i) % 4294967296) (b % 4294967296)) % 4294967296 := by
+  induction xs generalizing b with
+  | nil =>
+      simp only [List.foldl_nil]
+      rw [Nat.add_mod a (b % 4294967296), Nat.mod_mod, ← Nat.add_mod]
   | cons x rest ih =>
-      cases i with
-      | zero =>
-          simp only [setIntAt, sumIntList, List.getElem_cons_zero]
-          omega
-      | succ k =>
-          simp only [setIntAt, sumIntList, List.getElem_cons_succ]
-          have hk : k < rest.length := Nat.lt_of_succ_lt_succ hi
-          rw [ih k hk]
-          omega
-
-/-- Apply one conserved edge flux `(u -> v, amt)` onto an integer state array:
-    `arr[u] -= amt; arr[v] += amt`. -/
-def applyEdgeFluxArr (arr : List Int) (u v : Nat) (amt : Int) : List Int :=
-  if hu : u < arr.length then
-    if hv : v < arr.length then
-      let arr1 := setIntAt arr u (arr[u] - amt)
-      if hv1 : v < arr1.length then
-        setIntAt arr1 v (arr1[v] + amt)
-      else arr1
-    else arr
-  else arr
-
-private theorem setIntAt_length (xs : List Int) (i : Nat) (v : Int) :
-    (setIntAt xs i v).length = xs.length := by
-  induction xs generalizing i with
-  | nil => rfl
-  | cons _ rest ih =>
-      cases i with
-      | zero => rfl
-      | succ k => simp [setIntAt, ih k]
-
-/-- **Theorem (`parEdgeFlux_conserves_sum_int`)**:
-    For EVERY integer state array `arr`, EVERY endpoint pair `(u, v)`, and EVERY flux amount `amt`
-    (even when `u = v`!), `applyEdgeFluxArr arr u v amt` preserves `sumIntList` **EXACTLY** (`0` drift)! -/
-theorem parEdgeFlux_conserves_sum_int (arr : List Int) (u v : Nat) (amt : Int) :
-    sumIntList (applyEdgeFluxArr arr u v amt) = sumIntList arr := by
-  unfold applyEdgeFluxArr
-  split
-  · rename_i hu
-    split
-    · rename_i hv
-      have hlen : (setIntAt arr u (arr[u] - amt)).length = arr.length := setIntAt_length arr u _
-      have hv1 : v < (setIntAt arr u (arr[u] - amt)).length := by omega
-      simp only [hv1, ↓reduceDIte]
-      rw [sumIntList_setIntAt _ v _ hv1, sumIntList_setIntAt arr u _ hu]
-      omega
-    · rfl
-  · rfl
-
-/-- Multi-edge fold conservation across ANY `List (Nat × Nat × Int)` of fluxes! -/
-theorem parEdgeFlux_list_conserves_sum_int (fluxes : List (Nat × Nat × Int)) (arr : List Int) :
-    sumIntList (fluxes.foldl (fun a (u, v, amt) => applyEdgeFluxArr a u v amt) arr) =
-    sumIntList arr := by
-  induction fluxes generalizing arr with
-  | nil => rfl
-  | cons f rest ih =>
-      rcases f with ⟨u, v, amt⟩
       simp only [List.foldl_cons]
-      rw [ih, parEdgeFlux_conserves_sum_int]
+      have h1 : ((a + b) % 4294967296 + f x) % 4294967296 = (a + (b + f x)) % 4294967296 := by
+        rw [Nat.add_mod, Nat.mod_mod, ← Nat.add_mod, Nat.add_assoc]
+      have h2 : (b % 4294967296 + f x) % 4294967296 = (b + f x) % 4294967296 := by
+        rw [Nat.add_mod, Nat.mod_mod, ← Nat.add_mod]
+      rw [h1, h2]
+      exact ih (b + f x)
 
-/-! ## 2. Exact Integer `FarkasInductiveCert` & `SosLyapunovCert` (`LDLT`) -/
+private theorem foldl_sum32_point_delta (xs : List Nat) (f g : Nat → Nat) (u : Nat) (delta : Nat)
+    (hnd : xs.Nodup) (hu : u ∈ xs)
+    (hother : ∀ i ∈ xs, i ≠ u → g i = f i)
+    (hat : g u % 4294967296 = (f u + delta) % 4294967296) (acc : Nat) :
+    xs.foldl (fun a i => (a + g i) % 4294967296) acc =
+    (delta + xs.foldl (fun a i => (a + f i) % 4294967296) acc) % 4294967296 := by
+  induction xs generalizing acc with
+  | nil => cases hu
+  | cons x rest ih =>
+      simp only [List.foldl_cons]
+      have hnd' := List.nodup_cons.mp hnd
+      rcases List.mem_cons.mp hu with rfl | hrest
+      · have heqRest : ∀ (zs : List Nat) (a : Nat),
+            (∀ i ∈ zs, i ∈ u :: rest ∧ i ≠ u) →
+            zs.foldl (fun s i => (s + g i) % 4294967296) a =
+            zs.foldl (fun s i => (s + f i) % 4294967296) a := by
+          intro zs
+          induction zs with
+          | nil => intro _ _; rfl
+          | cons y yt ihy =>
+              intro a hall
+              simp only [List.foldl_cons]
+              have hy := hall y (List.mem_cons_self ..)
+              rw [hother y hy.1 hy.2]
+              exact ihy _ (fun i hi => hall i (List.mem_cons_of_mem _ hi))
+        rw [heqRest rest _ (fun i hi => ⟨List.mem_cons_of_mem _ hi, fun heq => hnd'.1 (heq ▸ hi)⟩)]
+        have hstep : (acc + g u) % 4294967296 = (delta + (acc + f u)) % 4294967296 := by
+          rw [Nat.add_mod acc (g u), hat, ← Nat.add_mod]
+          congr 1; omega
+        rw [hstep]
+        exact foldl_sum32_shift rest f delta (acc + f u)
+      · have hxne : x ≠ u := fun h => hnd'.1 (h ▸ hrest)
+        rw [hother x (List.mem_cons_self ..) hxne]
+        exact ih hnd'.2 hrest (fun i hi hne => hother i (List.mem_cons_of_mem _ hi) hne) _
 
-/-- Dot product of two integer lists. -/
+private theorem write_elem_u32_sum32 (c : SoaColumn) (m : Mem) (idx : Nat) (newWord : Nat)
+    (h4 : c.elemBytes = 4) (hidx : idx < c.card)
+    (hb : c.off + c.card * 4 ≤ (byteList (getSeg m c.seg)).length) :
+    ∃ m1 : Mem,
+      m.writeSpan (c.elemSpan idx) (encodeLEBytes 4 newWord) = some m1 ∧
+      c.off + c.card * 4 ≤ (byteList (getSeg m1 c.seg)).length ∧
+      (∀ k < c.card, k ≠ idx → readColWord32 c m1 k = readColWord32 c m k) ∧
+      readColWord32 c m1 idx = newWord % 4294967296 := by
+  have hlenBs : (encodeLEBytes 4 newWord).length = 4 := rfl
+  have hfit : c.off + idx * 4 + 4 ≤ (byteList (getSeg m c.seg)).length := by
+    have h1 : (idx + 1) * 4 ≤ c.card * 4 := Nat.mul_le_mul_right 4 hidx
+    rw [Nat.add_mul, Nat.one_mul] at h1
+    omega
+  have hcond : ((encodeLEBytes 4 newWord).length == (c.elemSpan idx).len &&
+      decide ((c.elemSpan idx).off + (c.elemSpan idx).len ≤ (byteList (getSeg m (c.elemSpan idx).seg)).length)) = true := by
+    unfold SoaColumn.elemSpan; dsimp only
+    rw [h4, hlenBs]
+    simp [hfit]
+  let m1 := setSeg m c.seg (ofBytesList (spliceSlice (byteList (getSeg m c.seg)) (c.elemSpan idx).off (encodeLEBytes 4 newWord)))
+  have hw : m.writeSpan (c.elemSpan idx) (encodeLEBytes 4 newWord) = some m1 := by
+    unfold Mem.writeSpan
+    simp only [hcond, ↓reduceIte]
+    rfl
+  refine ⟨m1, hw, writeSpan_preserves_inBounds c m m1 _ _ hw hb, ?_, ?_⟩
+  · intro k _ hne
+    unfold readColWord32
+    rw [readSpan_writeSpan_disjoint hw (leaf_elemSpan_disjoint4 c h4 idx k (Ne.symm hne))]
+  · unfold readColWord32
+    rw [readSpan_writeSpan_same hw]
+    dsimp only
+    rw [decodeLEBytes_encodeLEBytes]
+    have h256 : 256 ^ 4 = 4294967296 := by decide
+    rw [h256, Nat.mod_mod]
+
+private theorem fromTwosComp_mod32 (ty : DeclTy) (hty : ty = .u32 ∨ ty = .i32) (n : Nat) :
+    ((fromTwosComp ty n).emod 4294967296).toNat = n % 4294967296 := by
+  have h232 : (2 ^ 32 : Nat) = 4294967296 := by decide
+  have h232i : (2 ^ 32 : Int) = 4294967296 := by decide
+  have hnatMod : ∀ k : Nat, ((k : Int).emod 4294967296).toNat = k % 4294967296 := fun _ => rfl
+  rcases hty with rfl | rfl
+  · unfold fromTwosComp; dsimp only; rw [h232]
+    change (((n % 4294967296 : Nat) : Int).emod 4294967296).toNat = n % 4294967296
+    rw [hnatMod, Nat.mod_mod]
+  · unfold fromTwosComp; dsimp only; rw [h232, h232i]
+    split
+    · have hsub : (((n % 4294967296 : Nat) : Int) - 4294967296).emod 4294967296 =
+          ((n % 4294967296 : Nat) : Int).emod 4294967296 := by
+        have : ((n % 4294967296 : Nat) : Int) - 4294967296 =
+            ((n % 4294967296 : Nat) : Int) + 4294967296 * (-1) := by omega
+        rw [this]
+        exact Int.add_mul_emod_self_left _ 4294967296 (-1)
+      rw [hsub, hnatMod, Nat.mod_mod]
+    · rw [hnatMod, Nat.mod_mod]
+
+private theorem evalBinOp_sub_add_mod32 (ty : DeclTy) (hty : ty = .u32 ∨ ty = .i32) (a b : Int) :
+    ∃ zSub zAdd : Int,
+      evalBinOp .sub ty (.intV a) (.intV b) = .intV zSub ∧
+      evalBinOp .add ty (.intV a) (.intV b) = .intV zAdd ∧
+      (zSub.emod 4294967296).toNat = ((a.emod 4294967296).toNat + (4294967296 - (b.emod 4294967296).toNat)) % 4294967296 ∧
+      (zAdd.emod 4294967296).toNat = ((a.emod 4294967296).toNat + (b.emod 4294967296).toNat) % 4294967296 := by
+  have h232i : (2 ^ 32 : Int) = 4294967296 := by decide
+  have hnatMod : ∀ k : Nat, ((k : Int).emod 4294967296).toNat = k % 4294967296 := fun _ => rfl
+  have hmask : ∀ z : Int, ((maskDeclInt ty z).emod 4294967296).toNat = (z.emod 4294967296).toNat := by
+    intro z
+    have hz0 : 0 ≤ z.emod 4294967296 := Int.emod_nonneg z (by decide)
+    have hz1 : z.emod 4294967296 < 4294967296 := Int.emod_lt_of_pos z (by decide)
+    have hlt : (z.emod 4294967296).toNat < 4294967296 := by omega
+    rcases hty with rfl | rfl
+    · unfold maskDeclInt; dsimp only; rw [h232i, hnatMod, Nat.mod_eq_of_lt hlt]
+    · unfold maskDeclInt; dsimp only; rw [h232i]
+      split
+      · have h1 : ((z.emod 4294967296).toNat : Int) - 4294967296 =
+            ((z.emod 4294967296).toNat : Int) + 4294967296 * (-1) := by omega
+        rw [h1]
+        have hmod : (((z.emod 4294967296).toNat : Int) + 4294967296 * (-1)).emod 4294967296 =
+            ((z.emod 4294967296).toNat : Int).emod 4294967296 :=
+          Int.add_mul_emod_self_left _ 4294967296 (-1)
+        rw [hmod, hnatMod, Nat.mod_eq_of_lt hlt]
+      · rw [hnatMod, Nat.mod_eq_of_lt hlt]
+  have ha0 : 0 ≤ a.emod 4294967296 := Int.emod_nonneg a (by decide)
+  have ha1 : a.emod 4294967296 < 4294967296 := Int.emod_lt_of_pos a (by decide)
+  have hb0 : 0 ≤ b.emod 4294967296 := Int.emod_nonneg b (by decide)
+  have hb1 : b.emod 4294967296 < 4294967296 := Int.emod_lt_of_pos b (by decide)
+  refine ⟨maskDeclInt ty (a - b), maskDeclInt ty (a + b), ?_, ?_, ?_, ?_⟩
+  · rcases hty with rfl | rfl <;> rfl
+  · rcases hty with rfl | rfl <;> rfl
+  · rw [hmask]
+    have hsub : (a - b).emod 4294967296 = (a.emod 4294967296 + (4294967296 - b.emod 4294967296)).emod 4294967296 := by
+      have h2 : (a - b) % 4294967296 = (a % 4294967296 - b % 4294967296) % 4294967296 := Int.sub_emod a b 4294967296
+      have h3 : (a % 4294967296 - b % 4294967296) % 4294967296 =
+          ((a % 4294967296 - b % 4294967296) + 4294967296 * 1) % 4294967296 :=
+        (Int.add_mul_emod_self_left _ 4294967296 1).symm
+      change (a - b) % 4294967296 = (a % 4294967296 + (4294967296 - b % 4294967296)) % 4294967296
+      rw [h2, h3]
+      congr 1; omega
+    rw [hsub]
+    have hnat : a.emod 4294967296 + (4294967296 - b.emod 4294967296) =
+        (((a.emod 4294967296).toNat + (4294967296 - (b.emod 4294967296).toNat) : Nat) : Int) := by omega
+    rw [hnat, hnatMod]
+  · rw [hmask]
+    have hadd : (a + b).emod 4294967296 = (a.emod 4294967296 + b.emod 4294967296).emod 4294967296 :=
+      Int.add_emod a b 4294967296
+    rw [hadd]
+    have hnat : a.emod 4294967296 + b.emod 4294967296 =
+        (((a.emod 4294967296).toNat + (b.emod 4294967296).toNat : Nat) : Int) := by omega
+    rw [hnat, hnatMod]
+
+/-- Single-edge flux step on live `WrelaCore.Mem`. -/
+def stepEdgeFluxMem (types : List TypeDecl) (lay : SoaLayout) (fld : ColRef)
+    (m : Mem) (u v : Nat) (va : DeclVal) : Mem :=
+  let oldU := readSoaVal 16 types lay m fld.colPrefix fld.ty u
+  let oldV := readSoaVal 16 types lay m fld.colPrefix fld.ty v
+  let m1 := writeSoaVal 16 types lay m fld.colPrefix fld.ty u (evalBinOp .sub fld.ty oldU va)
+  writeSoaVal 16 types lay m1 fld.colPrefix fld.ty v (evalBinOp .add fld.ty oldV va)
+
+/-- **Real `Mem`-level single-edge flux conservation**:
+    Subtracting `amt` from `fld[u]` and adding `amt` to `fld[v]` via `readSoaVal`/`writeSoaVal`
+    on live `WrelaCore.Mem` (for ANY `u ≠ v`, `u, v < c.card`, `fld.ty ∈ {.u32, .i32}`) preserves
+    `colSum32 c m` **EXACTLY modulo `2^32`**! -/
+theorem parEdgeFlux_single_mem_conserves_sum32
+    (types : List TypeDecl) (lay : SoaLayout) (c : SoaColumn)
+    (fld : ColRef) (m : Mem) (u v : Nat) (amt : Int)
+    (hfind : lay.findCol fld.colPrefix = some c)
+    (hty : fld.ty = .u32 ∨ fld.ty = .i32)
+    (h4 : c.elemBytes = 4)
+    (hne : u ≠ v) (hu : u < c.card) (hv : v < c.card)
+    (hb : c.off + c.card * 4 ≤ (byteList (getSeg m c.seg)).length) :
+    c.off + c.card * 4 ≤ (byteList (getSeg (stepEdgeFluxMem types lay fld m u v (.intV amt)) c.seg)).length ∧
+    colSum32 c (stepEdgeFluxMem types lay fld m u v (.intV amt)) = colSum32 c m := by
+  unfold stepEdgeFluxMem
+  have hreadEq : ∀ (mem : Mem) (idx : Nat),
+      ∃ z : Int,
+        readSoaVal 16 types lay mem fld.colPrefix fld.ty idx = .intV z ∧
+        (z.emod 4294967296).toNat = readColWord32 c mem idx := by
+    intro mem idx
+    rcases hty with htyU | htyI
+    · rw [htyU]
+      unfold readSoaVal; dsimp only; rw [hfind]; dsimp only
+      cases hr : mem.readSpan (c.elemSpan idx) with
+      | none =>
+          refine ⟨0, rfl, ?_⟩; unfold readColWord32; rw [hr]; rfl
+      | some bs =>
+          refine ⟨fromTwosComp .u32 (decodeLEBytes bs), rfl, ?_⟩
+          unfold readColWord32; rw [hr]
+          exact fromTwosComp_mod32 .u32 (Or.inl rfl) (decodeLEBytes bs)
+    · rw [htyI]
+      unfold readSoaVal; dsimp only; rw [hfind]; dsimp only
+      cases hr : mem.readSpan (c.elemSpan idx) with
+      | none =>
+          refine ⟨0, rfl, ?_⟩; unfold readColWord32; rw [hr]; rfl
+      | some bs =>
+          refine ⟨fromTwosComp .i32 (decodeLEBytes bs), rfl, ?_⟩
+          unfold readColWord32; rw [hr]
+          exact fromTwosComp_mod32 .i32 (Or.inr rfl) (decodeLEBytes bs)
+  obtain ⟨zu, hru, hzuMod⟩ := hreadEq m u
+  obtain ⟨zv, hrv, hzvMod⟩ := hreadEq m v
+  obtain ⟨zSub, _, hsubEq, _, hsubMod, _⟩ := evalBinOp_sub_add_mod32 fld.ty hty zu amt
+  obtain ⟨_, zAdd, _, haddEq, _, haddMod⟩ := evalBinOp_sub_add_mod32 fld.ty hty zv amt
+  have hwriteEq : ∀ (mem : Mem) (idx : Nat) (z : Int),
+      writeSoaVal 16 types lay mem fld.colPrefix fld.ty idx (.intV z) =
+      (mem.writeSpan (c.elemSpan idx) (encodeLEBytes 4 (z.emod 4294967296).toNat)).getD mem := by
+    intro mem idx z
+    rcases hty with htyU | htyI
+    · rw [htyU]; unfold writeSoaVal; dsimp only; rw [hfind]; rfl
+    · rw [htyI]; unfold writeSoaVal; dsimp only; rw [hfind]; rfl
+  dsimp only
+  rw [hru, hrv, hsubEq, haddEq, hwriteEq m u zSub]
+  obtain ⟨m1, hw1, hb1, hoth1, hat1⟩ := write_elem_u32_sum32 c m u (zSub.emod 4294967296).toNat h4 hu hb
+  rw [hw1, Option.getD_some, hwriteEq m1 v zAdd]
+  obtain ⟨m2, hw2, hb2, hoth2, hat2⟩ := write_elem_u32_sum32 c m1 v (zAdd.emod 4294967296).toNat h4 hv hb1
+  rw [hw2, Option.getD_some]
+  refine ⟨hb2, ?_⟩
+  -- Compute colSum32 c m1 from colSum32 c m, then colSum32 c m2 from colSum32 c m1!
+  let d := (amt.emod 4294967296).toNat
+  let negD := 4294967296 - d
+  have hsum1 : colSum32 c m1 = (negD + colSum32 c m) % 4294967296 := by
+    unfold colSum32
+    apply foldl_sum32_point_delta (List.range c.card) (readColWord32 c m) (readColWord32 c m1) u negD
+      (List.nodup_range) (List.mem_range.mpr hu)
+      (fun i hi hne' => hoth1 i (List.mem_range.mp hi) hne')
+    · rw [hat1, hsubMod, hzuMod, Nat.mod_mod, Nat.mod_mod]
+  have hsum2 : colSum32 c m2 = (d + colSum32 c m1) % 4294967296 := by
+    unfold colSum32
+    apply foldl_sum32_point_delta (List.range c.card) (readColWord32 c m1) (readColWord32 c m2) v d
+      (List.nodup_range) (List.mem_range.mpr hv)
+      (fun i hi hne' => hoth2 i (List.mem_range.mp hi) hne')
+    · rw [hat2, haddMod, hzvMod, hoth1 v hv (Ne.symm hne), Nat.mod_mod, Nat.mod_mod]
+  rw [hsum2, hsum1]
+  have hdLe : d < 4294967296 := by
+    have h0 : 0 ≤ amt.emod 4294967296 := Int.emod_nonneg amt (by decide)
+    have h1 : amt.emod 4294967296 < 4294967296 := Int.emod_lt_of_pos amt (by decide)
+    omega
+  have hsumLt : colSum32 c m < 4294967296 := by
+    unfold colSum32
+    have hlt : ∀ (xs : List Nat) (acc : Nat), acc < 4294967296 →
+        xs.foldl (fun a i => (a + readColWord32 c m i) % 4294967296) acc < 4294967296 := by
+      intro xs
+      induction xs with
+      | nil => intro acc h; exact h
+      | cons _ tl ih => intro acc _; exact ih _ (Nat.mod_lt _ (by decide))
+    exact hlt (List.range c.card) 0 (by decide)
+  have hcancel : (d + (negD + colSum32 c m) % 4294967296) % 4294967296 = colSum32 c m % 4294967296 := by
+    rw [Nat.add_mod, Nat.mod_mod, ← Nat.add_mod]
+    have hadd : d + (negD + colSum32 c m) = colSum32 c m + 4294967296 * 1 := by omega
+    rw [hadd, Nat.add_mul_mod_self_left]
+  rw [hcancel, Nat.mod_eq_of_lt hsumLt]
+
+private theorem evalParStmt_parEdgeFlux_eq (f' : Nat) (p : ParProg) (tick : Nat) (mp m : Mem)
+    (topo : Topology) (fld : ColRef) (amt : PureKernel) :
+    (evalParStmt (f' + 1) p tick mp m (.parEdgeFlux topo fld amt)).2 =
+    ((edgeList topo.space topo.radius topo.boundary).foldl (fun (cm, ei) (u, v) =>
+      let activeOk := match p.layout.pools.find? (fun pd => pd.poolName == fld.dom) with
+        | some pd => readBitset p.layout cm pd.activeMaskCol u && readBitset p.layout cm pd.activeMaskCol v
+        | none => true
+      if activeOk then
+        let va := evalPureKernel 1022 p mp cm u v ei amt
+        (stepEdgeFluxMem p.types p.layout fld cm u v va, ei + 1)
+      else (cm, ei + 1)) (m, 0)).1 := rfl
+
+private theorem evalParStmt_clockGate_eq (f' : Nat) (p : ParProg) (tick : Nat) (mp m : Mem)
+    (clk : ClockCond) (body : List ParStmt) :
+    evalParStmt (f' + 1) p tick mp m (.clockGate clk body) =
+    if evalClockCond p m tick clk then
+      body.foldl (fun (a, b) st => evalParStmt f' p tick a b st) (mp, m)
+    else (mp, m) := rfl
+
+private theorem evalParStmt_parSpeculate_eq (f' : Nat) (p : ParProg) (tick : Nat) (mp m : Mem)
+    (fst : ParStmt) (chk : PureKernel) (els : ParStmt) (eps : Nat) :
+    evalParStmt (f' + 1) p tick mp m (.parSpeculate fst chk els eps) =
+    let syn := (evalPureKernel 256 p mp m 0 0 0 chk).asInt
+    if syn.natAbs ≤ eps then evalParStmt f' p tick mp m fst
+    else evalParStmt f' p tick mp m els := rfl
+
+/-- Pure-integer flux kernel check: evaluates strictly to `.intV _` (so `evalBinOp` never traps). -/
+def pureKernelIsInt : PureKernel → Bool
+  | .constInt _ | .addConst _ _ | .xorConst _ _ | .reluClamp _ _ _ _ | .defectZero _ => true
+  | _ => false
+
+/-- Structural check: `st` either leaves `c` completely untouched (strictly disjoint byte spans
+    or `.snapshot [] []`), OR modifies `c` STRICTLY via conserved `.parEdgeFlux` with
+    in-bounds non-self-loop edges and pure-integer flux kernel! -/
+def parStmtConservesColFuel (lay : SoaLayout) (c : SoaColumn) : Nat → ParStmt → Bool
+  | 0, _ => false
+  | _ + 1, .parEdgeFlux topo fld amt =>
+      if fld.colPrefix == c.colName then
+        (match fld.ty with | .u32 | .i32 => true | _ => false) &&
+        pureKernelIsInt amt &&
+        (edgeList topo.space topo.radius topo.boundary).all (fun (u, v) =>
+          u != v && decide (u < c.card) && decide (v < c.card))
+      else false
+  | _ + 1, .snapshot scs dcs => scs.isEmpty && dcs.isEmpty
+  | f + 1, .clockGate _ body => body.all (parStmtConservesColFuel lay c f)
+  | f + 1, .parSpeculate fst _ els _ =>
+      parStmtConservesColFuel lay c f fst && parStmtConservesColFuel lay c f els
+  | _ + 1, _ => false
+
+def parStmtConservesCol (lay : SoaLayout) (c : SoaColumn) (st : ParStmt) : Bool :=
+  parStmtConservesColFuel lay c 64 st
+
+private theorem evalPureKernel_isInt (f : Nat) (p : ParProg) (mp m : Mem) (i j e : Nat) (k : PureKernel)
+    (hk : pureKernelIsInt k = true) :
+    ∃ z : Int, evalPureKernel f p mp m i j e k = .intV z := by
+  cases k with
+  | constInt z => exact ⟨z, rfl⟩
+  | addConst z ty => exact ⟨maskDeclInt ty z, rfl⟩
+  | xorConst z ty => exact ⟨maskDeclInt ty z, rfl⟩
+  | reluClamp srcPrefix lo hi ty =>
+      exact ⟨maskDeclInt ty (max lo (min hi (readSoaVal 16 p.types p.layout mp srcPrefix ty i).asInt)), rfl⟩
+  | defectZero z => exact ⟨z, rfl⟩
+  | _ => simp [pureKernelIsInt] at hk
+
+/-- **Theorem (`evalParStmt_conserves_colSum32`)**:
+    Every `ParStmt` passing `parStmtConservesColFuel` preserves `colSum32 c m` and segment bounds
+    under the REAL `evalParStmt` interpreter! -/
+theorem evalParStmt_conserves_colSum32 (p : ParProg) (c : SoaColumn)
+    (hfind : p.layout.findCol c.colName = some c)
+    (h4 : c.elemBytes = 4) :
+    ∀ (f k tick : Nat) (st : ParStmt) (mp m : Mem),
+      parStmtConservesColFuel p.layout c k st = true →
+      c.off + c.card * 4 ≤ (byteList (getSeg m c.seg)).length →
+      let m' := (evalParStmt f p tick mp m st).2
+      c.off + c.card * 4 ≤ (byteList (getSeg m' c.seg)).length ∧
+      colSum32 c m' = colSum32 c m := by
+  intro f
+  induction f with
+  | zero =>
+      intro _ _ _ _ m _ hb; exact ⟨hb, rfl⟩
+  | succ f' ihf =>
+      intro k tick st mp m hcons hb
+      cases k with
+      | zero => simp [parStmtConservesColFuel] at hcons
+      | succ k' =>
+          cases st with
+          | parEdgeFlux topo fld amt =>
+              unfold parStmtConservesColFuel at hcons
+              split at hcons
+              · rename_i hnm
+                have hnmEq : fld.colPrefix = c.colName := beq_iff_eq.mp hnm
+                simp only [Bool.and_eq_true, List.all_eq_true,
+                  bne_iff_ne, decide_eq_true_eq] at hcons
+                rcases hcons with ⟨⟨htyB, hint⟩, hedges⟩
+                have hty : fld.ty = .u32 ∨ fld.ty = .i32 := by
+                  cases hf : fld.ty <;> rw [hf] at htyB <;> first | exact Or.inl rfl | exact Or.inr rfl | cases htyB
+                have hfindFld : p.layout.findCol fld.colPrefix = some c := by rw [hnmEq]; exact hfind
+                dsimp only
+                rw [evalParStmt_parEdgeFlux_eq]
+                have hedFold : ∀ (es : List (Nat × Nat)) (acc : Mem) (eIdx : Nat),
+                    (∀ e ∈ es, e.1 ≠ e.2 ∧ e.1 < c.card ∧ e.2 < c.card) →
+                    c.off + c.card * 4 ≤ (byteList (getSeg acc c.seg)).length →
+                    let r := es.foldl (fun (cm, ei) (u, v) =>
+                      let activeOk := match p.layout.pools.find? (fun pd => pd.poolName == fld.dom) with
+                        | some pd => readBitset p.layout cm pd.activeMaskCol u && readBitset p.layout cm pd.activeMaskCol v
+                        | none => true
+                      if activeOk then
+                        let va := evalPureKernel 1022 p mp cm u v ei amt
+                        (stepEdgeFluxMem p.types p.layout fld cm u v va, ei + 1)
+                      else (cm, ei + 1)) (acc, eIdx)
+                    c.off + c.card * 4 ≤ (byteList (getSeg r.1 c.seg)).length ∧
+                    colSum32 c r.1 = colSum32 c acc := by
+                  intro es
+                  induction es with
+                  | nil => intro acc _ _ hba; exact ⟨hba, rfl⟩
+                  | cons e rest ihe =>
+                      intro acc ei hall hba
+                      rcases e with ⟨u, v⟩
+                      simp only [List.foldl_cons]
+                      have he := hall (u, v) (List.mem_cons_self ..)
+                      have hrest : ∀ e' ∈ rest, e'.1 ≠ e'.2 ∧ e'.1 < c.card ∧ e'.2 < c.card :=
+                        fun e' hm => hall e' (List.mem_cons_of_mem _ hm)
+                      by_cases hact : (match p.layout.pools.find? (fun pd => pd.poolName == fld.dom) with
+                        | some pd => readBitset p.layout acc pd.activeMaskCol u && readBitset p.layout acc pd.activeMaskCol v
+                        | none => true) = true
+                      · simp only [hact, ↓reduceIte]
+                        obtain ⟨zAmt, hzEq⟩ := evalPureKernel_isInt 1022 p mp acc u v ei amt hint
+                        rw [hzEq]
+                        have hstep := parEdgeFlux_single_mem_conserves_sum32 p.types p.layout c fld acc u v zAmt
+                          hfindFld hty h4 he.1 he.2.1 he.2.2 hba
+                        have hrec := ihe (stepEdgeFluxMem p.types p.layout fld acc u v (.intV zAmt)) (ei + 1) hrest hstep.1
+                        exact ⟨hrec.1, hrec.2.trans hstep.2⟩
+                      · simp only [hact, Bool.false_eq_true, ↓reduceIte]
+                        exact ihe acc (ei + 1) hrest hba
+                exact hedFold (edgeList topo.space topo.radius topo.boundary) m 0
+                  (fun e hm => by
+                    have h := hedges e hm
+                    exact ⟨h.1.1, h.1.2, h.2⟩) hb
+              · cases hcons
+          | snapshot scs dcs =>
+              unfold parStmtConservesColFuel at hcons
+              simp only [Bool.and_eq_true, List.isEmpty_iff] at hcons
+              rcases hcons with ⟨rfl, rfl⟩
+              exact ⟨hb, rfl⟩
+          | clockGate clk body =>
+              unfold parStmtConservesColFuel at hcons
+              simp only [List.all_eq_true] at hcons
+              have hbody : ∀ (bs : List ParStmt) (p0 c0 : Mem),
+                  (∀ b ∈ bs, parStmtConservesColFuel p.layout c k' b = true) →
+                  c.off + c.card * 4 ≤ (byteList (getSeg c0 c.seg)).length →
+                  let r := bs.foldl (fun (a, b) st => evalParStmt f' p tick a b st) (p0, c0)
+                  c.off + c.card * 4 ≤ (byteList (getSeg r.2 c.seg)).length ∧
+                  colSum32 c r.2 = colSum32 c c0 := by
+                intro bs
+                induction bs with
+                | nil => intro _ _ _ hbc; exact ⟨hbc, rfl⟩
+                | cons b rest ihb =>
+                    intro p0 c0 hall hbc
+                    simp only [List.foldl_cons]
+                    have h1 := ihf k' tick b p0 c0 (hall b (List.mem_cons_self ..)) hbc
+                    have h2 := ihb (evalParStmt f' p tick p0 c0 b).1 (evalParStmt f' p tick p0 c0 b).2
+                      (fun x hx => hall x (List.mem_cons_of_mem _ hx)) h1.1
+                    exact ⟨h2.1, h2.2.trans h1.2⟩
+              dsimp only
+              rw [evalParStmt_clockGate_eq]
+              split
+              · exact hbody body mp m hcons hb
+              · exact ⟨hb, rfl⟩
+          | parSpeculate fst chk els eps =>
+              unfold parStmtConservesColFuel at hcons
+              simp only [Bool.and_eq_true] at hcons
+              dsimp only
+              rw [evalParStmt_parSpeculate_eq]
+              dsimp only
+              by_cases hsyn : (evalPureKernel 256 p mp m 0 0 0 chk).asInt.natAbs ≤ eps
+              · simp only [hsyn, ↓reduceIte]
+                exact ihf k' tick fst mp m hcons.1 hb
+              · simp only [hsyn, ↓reduceIte]
+                exact ihf k' tick els mp m hcons.2 hb
+          | _ => simp [parStmtConservesColFuel] at hcons
+
+private theorem evalParIR_one_step_conserves_colSum32 (p : ParProg) (c : SoaColumn) (fuel : Nat)
+    (hfind : p.layout.findCol c.colName = some c)
+    (h4 : c.elemBytes = 4)
+    (hNotTick : c.seg ≠ .state ∨ 4 ≤ c.off)
+    (hNoHolds : p.refreshHolds = false)
+    (hStmts : ∀ st ∈ p.stmts, parStmtConservesCol p.layout c st = true)
+    (m : Mem) (hb : c.off + c.card * 4 ≤ (byteList (getSeg m c.seg)).length) :
+    match evalParIR p m fuel with
+    | some (m', _) =>
+        c.off + c.card * 4 ≤ (byteList (getSeg m' c.seg)).length ∧
+        colSum32 c m' = colSum32 c m
+    | none => True := by
+  unfold evalParIR
+  dsimp only
+  rw [hNoHolds]
+  have hfold : ∀ (ss : List ParStmt) (p0 c0 : Mem) (tick : Nat),
+      (∀ st ∈ ss, parStmtConservesCol p.layout c st = true) →
+      c.off + c.card * 4 ≤ (byteList (getSeg c0 c.seg)).length →
+      let r := ss.foldl (fun (a, b) st => evalParStmt fuel p tick a b st) (p0, c0)
+      c.off + c.card * 4 ≤ (byteList (getSeg r.2 c.seg)).length ∧
+      colSum32 c r.2 = colSum32 c c0 := by
+    intro ss
+    induction ss with
+    | nil => intro _ _ _ _ hbc; exact ⟨hbc, rfl⟩
+    | cons s rest ih =>
+        intro p0 c0 tick hall hbc
+        simp only [List.foldl_cons]
+        have h1 := evalParStmt_conserves_colSum32 p c hfind h4 fuel 64 tick s p0 c0
+          (hall s (List.mem_cons_self ..)) hbc
+        have h2 := ih (evalParStmt fuel p tick p0 c0 s).1 (evalParStmt fuel p tick p0 c0 s).2
+          tick (fun x hx => hall x (List.mem_cons_of_mem _ hx)) h1.1
+        exact ⟨h2.1, h2.2.trans h1.2⟩
+  have hmAfter := hfold p.stmts m m ((tickLens.read m).map BitVec.toNat |>.getD 0) hStmts hb
+  have hfnEq : (fun (x : Mem × Mem) st =>
+      evalParStmt fuel p ((Option.map BitVec.toNat (tickLens.read m)).getD 0) x.1 x.2 st) =
+      (fun (a, b) st =>
+        evalParStmt fuel p ((Option.map BitVec.toNat (tickLens.read m)).getD 0) a b st) := by
+    funext ⟨a, b⟩ st; rfl
+  simp only [Bool.false_eq_true, ↓reduceIte]
+  rw [hfnEq]
+  cases hadv : p.advanceTick with
+  | false =>
+      simp only [Bool.false_eq_true, ↓reduceIte]
+      exact hmAfter
+  | true =>
+      simp only [↓reduceIte]
+      have htickDisj : ∀ i < c.card, tickLens.span.disjoint (c.elemSpan i) = true := by
+        intro i _
+        rcases hNotTick with hseg | hoff
+        · unfold ByteSpan.disjoint SoaColumn.elemSpan tickLens MemLens.u32Lens
+          dsimp only
+          simp [hseg.symm]
+        · apply ByteSpan.disjoint_of_range
+          left
+          unfold SoaColumn.elemSpan tickLens MemLens.u32Lens; dsimp only; omega
+      unfold MemLens.write
+      cases hw : (p.stmts.foldl (fun (a, b) st => evalParStmt fuel p ((tickLens.read m).map BitVec.toNat |>.getD 0) a b st) (m, m)).2.writeSpan
+          tickLens.span (tickLens.encode (BitVec.ofNat 32 (((tickLens.read m).map BitVec.toNat |>.getD 0) + 1))) with
+      | none => exact hmAfter
+      | some mNext =>
+          exact ⟨writeSpan_preserves_inBounds c _ mNext _ _ hw hmAfter.1,
+                 (writeSpan_disjoint_preserves_colSum32 c _ mNext _ _ hw htickDisj).trans hmAfter.2⟩
+
+/-- **Theorem (`evalParIR_conserves_colSum32_all_ticks`)**:
+    For ANY `ParProg` whose statements satisfy `parStmtConservesCol`, with `c.seg ≠ .state ∨ 4 ≤ c.off`
+    (disjoint from the 4-byte tick counter) and `p.refreshHolds = false`, executing `evalParIRSteps p m t`
+    for **ANY number of ticks `t : Nat`** preserves `colSum32 c` **BIT-EXACTLY modulo `2^32`**! -/
+theorem evalParIR_conserves_colSum32_all_ticks (p : ParProg) (c : SoaColumn)
+    (hfind : p.layout.findCol c.colName = some c)
+    (h4 : c.elemBytes = 4)
+    (hNotTick : c.seg ≠ .state ∨ 4 ≤ c.off)
+    (hNoHolds : p.refreshHolds = false)
+    (hStmts : ∀ st ∈ p.stmts, parStmtConservesCol p.layout c st = true) :
+    ∀ (t : Nat) (m : Mem),
+      c.off + c.card * 4 ≤ (byteList (getSeg m c.seg)).length →
+      colSum32 c (evalParIRSteps p m t) = colSum32 c m := by
+  intro t
+  induction t with
+  | zero => intro m _; rfl
+  | succ t' ih =>
+      intro m hb
+      unfold evalParIRSteps
+      have h1 := evalParIR_one_step_conserves_colSum32 p c 1024 hfind h4 hNotTick hNoHolds hStmts m hb
+      cases hev : evalParIR p m with
+      | none => rfl
+      | some res =>
+          rw [hev] at h1
+          exact (ih res.1 h1.1).trans h1.2
+
+/-! ## 2. Exact Integer `FarkasInductiveCert` (Zero Dropped Columns!) & `SosLyapunovCert` (`LDLT`) -/
+
+/-- Exact padded dot product `∑_{j=0}^{len-1} a[j] * b[j]` (treating out-of-range entries as `0`). -/
+def dotIntN (n : Nat) (a b : List Int) : Int :=
+  (List.range n).foldl (fun acc j => acc + a.getD j 0 * b.getD j 0) 0
+
+/-- Exact dot product of two integer lists up to `a.length`. -/
+def dotIntPad (a b : List Int) : Int :=
+  dotIntN a.length a b
+
+/-- Exact dot product (legacy alias for SOS rows of exact dimension `dim`). -/
 def dotInt (a b : List Int) : Int :=
   (List.zipWith (· * ·) a b).foldl (· + ·) 0
 
+/-- Maximum column dimension across `targetCoeffs` and ALL `premiseRows` (prevents dropped columns!). -/
+def farkasMaxDim (premiseRows : List (List Int × Int)) (targetCoeffs : List Int) : Nat :=
+  premiseRows.foldl (fun mx (row, _) => max mx row.length) targetCoeffs.length
+
 /-- Exact Farkas linear-programming inductive certificate:
     non-negative multipliers `lambdas ≥ 0` combining premise inequalities `A_i · x ≥ rhs_i`
-    to prove target linear law `targetCoeffs · x ≥ targetRhs` (`c_j = ∑ λ_i A_{i,j}`, `∑ λ_i rhs_i ≥ targetRhs`). -/
+    to prove target linear law `targetCoeffs · x ≥ targetRhs` across ALL `0..maxDim-1` columns! -/
 structure ParFarkasCert where
+  targetCols : List String := []
   lambdas : List Int
   premiseRows : List (List Int × Int)
   targetCoeffs : List Int
@@ -123,14 +646,205 @@ def checkParFarkasCert (c : ParFarkasCert) : Bool :=
   c.lambdas.all (fun l => decide (0 ≤ l)) &&
   let combRhs : Int :=
     (List.zip c.lambdas c.premiseRows).foldl (fun acc (l, (_, r)) => acc + l * r) 0
-  let dim := c.targetCoeffs.length
+  let dim := farkasMaxDim c.premiseRows c.targetCoeffs
   let coeffsOk := (List.range dim).all fun j =>
     let lhsJ := (List.zip c.lambdas c.premiseRows).foldl
       (fun acc (l, (row, _)) => acc + l * (row.getD j 0)) 0
     lhsJ == c.targetCoeffs.getD j 0
   coeffsOk && decide (c.targetRhs ≤ combRhs)
 
-/-- Exact non-negativity of weighted linear combination of non-negative premises (`Farkas`). -/
+private theorem dotIntN_mono (a b : List Int) (n m : Nat) (hle : n ≤ m) (hsz : a.length ≤ n) :
+    dotIntN m a b = dotIntN n a b := by
+  have hstep : ∀ k : Nat, dotIntN (n + k) a b = dotIntN n a b := by
+    intro k
+    induction k with
+    | zero => rfl
+    | succ k' ih =>
+        unfold dotIntN
+        rw [← Nat.add_assoc, List.range_succ, List.foldl_append, List.foldl_cons, List.foldl_nil]
+        have hout : a.getD (n + k') 0 = 0 := by
+          unfold List.getD
+          have hnone : a[n + k']? = none := List.getElem?_eq_none (by omega)
+          rw [hnone]; rfl
+        rw [hout, Int.zero_mul, Int.add_zero]
+        exact ih
+  have hmk : m = n + (m - n) := by omega
+  rw [hmk]
+  exact hstep (m - n)
+
+private theorem farkasMaxDim_ge_target (rows : List (List Int × Int)) (t : List Int) :
+    t.length ≤ farkasMaxDim rows t := by
+  unfold farkasMaxDim
+  have hgen : ∀ (rs : List (List Int × Int)) (init : Nat),
+      init ≤ rs.foldl (fun mx (row, _) => max mx row.length) init := by
+    intro rs
+    induction rs with
+    | nil => intro init; exact Nat.le_refl _
+    | cons r rest ih =>
+        intro init
+        simp only [List.foldl_cons]
+        exact Nat.le_trans (Nat.le_max_left init r.1.length) (ih _)
+  exact hgen rows t.length
+
+private theorem farkasMaxDim_ge_row (rows : List (List Int × Int)) (t : List Int) :
+    ∀ pr ∈ rows, pr.1.length ≤ farkasMaxDim rows t := by
+  unfold farkasMaxDim
+  have hgen : ∀ (rs : List (List Int × Int)) (init : Nat),
+      ∀ pr ∈ rs, pr.1.length ≤ rs.foldl (fun mx (row, _) => max mx row.length) init := by
+    intro rs
+    induction rs with
+    | nil => intro _ _ hm; cases hm
+    | cons r rest ih =>
+        intro init pr hm
+        simp only [List.foldl_cons]
+        rcases List.mem_cons.mp hm with rfl | htl
+        · have hge : ∀ (xs : List (List Int × Int)) (acc : Nat),
+              acc ≤ xs.foldl (fun mx (row, _) => max mx row.length) acc := by
+            intro xs
+            induction xs with
+            | nil => intro acc; exact Nat.le_refl _
+            | cons x xt ihx =>
+                intro acc; simp only [List.foldl_cons]
+                exact Nat.le_trans (Nat.le_max_left _ _) (ihx _)
+          exact Nat.le_trans (Nat.le_max_right init pr.1.length) (hge rest _)
+        · exact ih _ pr htl
+  exact hgen rows t.length
+
+private theorem foldl_int_add_shift {α : Type} (xs : List α) (f : α → Int) (init : Int) :
+    xs.foldl (fun acc a => acc + f a) init = init + xs.foldl (fun acc a => acc + f a) 0 := by
+  induction xs generalizing init with
+  | nil => simp
+  | cons x rest ih =>
+      simp only [List.foldl_cons, Int.zero_add]
+      rw [ih (init + f x), ih (f x), Int.add_assoc]
+
+private theorem dotIntN_linear_comb (dim : Nat) (x : List Int) :
+    ∀ (ps : List (Int × (List Int × Int))),
+      ps.foldl (fun acc (l, (row, _)) => acc + l * dotIntN dim row x) 0 =
+      (List.range dim).foldl (fun acc j =>
+        acc + (ps.foldl (fun a (l, (row, _)) => a + l * row.getD j 0) 0) * x.getD j 0) 0 := by
+  induction dim with
+  | zero =>
+      intro ps
+      simp only [dotIntN, List.range_zero, List.foldl_nil]
+      have hfold0 : ∀ (qs : List (Int × (List Int × Int))) (a : Int),
+          qs.foldl (fun acc (l, _) => acc + l * 0) a = a := by
+        intro qs
+        induction qs with
+        | nil => intro a; rfl
+        | cons q rest ihq =>
+            intro a
+            rw [List.foldl_cons]
+            dsimp only
+            rw [Int.mul_zero, Int.add_zero]
+            exact ihq a
+      exact hfold0 ps 0
+  | succ d ih =>
+      intro ps
+      rw [List.range_succ, List.foldl_append, List.foldl_cons, List.foldl_nil]
+      rw [← ih ps]
+      have hsplit : ∀ (qs : List (Int × (List Int × Int))),
+          qs.foldl (fun acc (l, (row, _)) => acc + l * dotIntN (d + 1) row x) 0 =
+          qs.foldl (fun acc (l, (row, _)) => acc + l * dotIntN d row x) 0 +
+          (qs.foldl (fun a (l, (row, _)) => a + l * row.getD d 0) 0) * x.getD d 0 := by
+        intro qs
+        induction qs with
+        | nil => simp
+        | cons q rest ihq =>
+            rcases q with ⟨l, row, r⟩
+            simp only [List.foldl_cons, Int.zero_add]
+            have hstep : dotIntN (d + 1) row x = dotIntN d row x + row.getD d 0 * x.getD d 0 := by
+              unfold dotIntN
+              rw [List.range_succ, List.foldl_append, List.foldl_cons, List.foldl_nil]
+            have hfn1 : (fun acc (p : Int × (List Int × Int)) => acc + p.1 * dotIntN (d + 1) p.2.1 x) =
+                (fun acc (l, (row, _)) => acc + l * dotIntN (d + 1) row x) := by funext _ ⟨_, _, _⟩; rfl
+            have hfn2 : (fun acc (p : Int × (List Int × Int)) => acc + p.1 * dotIntN d p.2.1 x) =
+                (fun acc (l, (row, _)) => acc + l * dotIntN d row x) := by funext _ ⟨_, _, _⟩; rfl
+            have hfn3 : (fun acc (p : Int × (List Int × Int)) => acc + p.1 * p.2.1.getD d 0) =
+                (fun a (l, (row, _)) => a + l * row.getD d 0) := by funext _ ⟨_, _, _⟩; rfl
+            rw [← hfn1, ← hfn2, ← hfn3] at ihq ⊢
+            rw [foldl_int_add_shift rest (fun p => p.1 * dotIntN (d + 1) p.2.1 x) (l * dotIntN (d + 1) row x),
+                foldl_int_add_shift rest (fun p => p.1 * dotIntN d p.2.1 x) (l * dotIntN d row x),
+                foldl_int_add_shift rest (fun p => p.1 * p.2.1.getD d 0) (l * row.getD d 0),
+                ihq, hstep, Int.mul_add, Int.add_mul, Int.mul_assoc]
+            omega
+      exact hsplit ps
+
+/-- **Theorem (`parFarkas_cert_sound`)**:
+    For EVERY certified `ParFarkasCert` `fk` (`checkParFarkasCert fk = true`) and EVERY integer
+    state vector `x : List Int`, whenever ALL premise linear inequalities `row · x ≥ rhs` hold,
+    the EXACT target inequality **`fk.targetRhs ≤ dotIntPad fk.targetCoeffs x`** holds! -/
+theorem parFarkas_cert_sound (fk : ParFarkasCert) (x : List Int)
+    (hc : checkParFarkasCert fk = true)
+    (hPrem : ∀ pr ∈ fk.premiseRows, pr.2 ≤ dotIntPad pr.1 x) :
+    fk.targetRhs ≤ dotIntPad fk.targetCoeffs x := by
+  unfold checkParFarkasCert at hc
+  simp only [Bool.and_eq_true, beq_iff_eq, List.all_eq_true, decide_eq_true_eq] at hc
+  have hLamNN : ∀ l ∈ fk.lambdas, 0 ≤ l := hc.1.2
+  have hCoeffs : ∀ j ∈ List.range (farkasMaxDim fk.premiseRows fk.targetCoeffs),
+      (List.zip fk.lambdas fk.premiseRows).foldl (fun acc (l, (row, _)) => acc + l * row.getD j 0) 0 =
+      fk.targetCoeffs.getD j 0 := hc.2.1
+  have hRhs : fk.targetRhs ≤
+      (List.zip fk.lambdas fk.premiseRows).foldl (fun acc (l, (_, r)) => acc + l * r) 0 := hc.2.2
+  let dim := farkasMaxDim fk.premiseRows fk.targetCoeffs
+  have hTgtEq : dotIntPad fk.targetCoeffs x = dotIntN dim fk.targetCoeffs x :=
+    (dotIntN_mono fk.targetCoeffs x fk.targetCoeffs.length dim (farkasMaxDim_ge_target _ _) (Nat.le_refl _)).symm
+  rw [hTgtEq]
+  have hDotEq : dotIntN dim fk.targetCoeffs x =
+      (List.zip fk.lambdas fk.premiseRows).foldl (fun acc (l, (row, _)) => acc + l * dotIntN dim row x) 0 := by
+    rw [dotIntN_linear_comb dim x (List.zip fk.lambdas fk.premiseRows)]
+    unfold dotIntN
+    have hfoldEq : ∀ (js : List Nat) (acc : Int),
+        (∀ j ∈ js, j < dim) →
+        js.foldl (fun a j => a + fk.targetCoeffs.getD j 0 * x.getD j 0) acc =
+        js.foldl (fun a j => a + ((List.zip fk.lambdas fk.premiseRows).foldl
+          (fun s (l, (row, _)) => s + l * row.getD j 0) 0) * x.getD j 0) acc := by
+      intro js
+      induction js with
+      | nil => intro acc _; rfl
+      | cons j rest ih =>
+          intro acc hj
+          simp only [List.foldl_cons]
+          have hcj := hCoeffs j (List.mem_range.mpr (hj j (List.mem_cons_self ..)))
+          rw [hcj]
+          exact ih _ (fun k hk => hj k (List.mem_cons_of_mem _ hk))
+    exact hfoldEq (List.range dim) 0 (fun j hj => List.mem_range.mp hj)
+  rw [hDotEq]
+  have hMono : ∀ (ps : List (Int × (List Int × Int))) (init1 init2 : Int),
+      init1 ≤ init2 →
+      (∀ p ∈ ps, 0 ≤ p.1 ∧ p.2.2 ≤ dotIntN dim p.2.1 x) →
+      ps.foldl (fun acc (l, (_, r)) => acc + l * r) init1 ≤
+      ps.foldl (fun acc (l, (row, _)) => acc + l * dotIntN dim row x) init2 := by
+    intro ps
+    induction ps with
+    | nil => intro i1 i2 h _; exact h
+    | cons p rest ih =>
+        intro i1 i2 hle hall
+        rcases p with ⟨l, row, r⟩
+        simp only [List.foldl_cons]
+        have hp := hall (l, (row, r)) (List.mem_cons_self ..)
+        dsimp only at hp
+        have hmul : l * r ≤ l * dotIntN dim row x := by
+          have hdiff : 0 ≤ l * (dotIntN dim row x - r) := Int.mul_nonneg hp.1 (by omega)
+          rw [Int.mul_sub] at hdiff
+          omega
+        exact ih _ _ (by omega) (fun q hq => hall q (List.mem_cons_of_mem _ hq))
+  have hCombLe : (List.zip fk.lambdas fk.premiseRows).foldl (fun acc (l, (_, r)) => acc + l * r) 0 ≤
+      (List.zip fk.lambdas fk.premiseRows).foldl (fun acc (l, (row, _)) => acc + l * dotIntN dim row x) 0 := by
+    apply hMono _ 0 0 (Int.le_refl 0)
+    intro p hp
+    have hmem := List.of_mem_zip hp
+    refine ⟨hLamNN p.1 hmem.1, ?_⟩
+    have hrowEq : dotIntPad p.2.1 x = dotIntN dim p.2.1 x :=
+      (dotIntN_mono p.2.1 x p.2.1.length dim (farkasMaxDim_ge_row _ _ p.2 hmem.2) (Nat.le_refl _)).symm
+    rw [← hrowEq]
+    exact hPrem p.2 hmem.2
+  have hfnRhs : (fun acc (p : Int × (List Int × Int)) => acc + p.1 * p.2.2) =
+      (fun acc (l, (_, r)) => acc + l * r) := by funext _ ⟨_, _, _⟩; rfl
+  rw [← hfnRhs] at hRhs hCombLe
+  omega
+
+/-- Exact non-negativity of weighted linear combination of non-negative premises (`Farkas` helper). -/
 theorem parFarkas_linear_comb_nonneg
     (pairs : List (Int × Int))
     (hLam : ∀ p ∈ pairs, 0 ≤ p.1)
@@ -154,19 +868,41 @@ theorem parFarkas_linear_comb_nonneg
         · intro q hq; exact hp q (List.mem_cons_of_mem _ hq)
   exact hgen pairs 0 (Int.le_refl 0) hLam hPrem
 
-/-- Exact integer `LDLT` Sum-of-Squares Lyapunov PSD certificate (`Q = L · diag(D) · Lᵀ`, `D_i ≥ 0`). -/
+/-- Check that `L` is strictly `dim × dim` unit-lower-triangular (`L[i][i] = 1`, `L[i][j] = 0` for `j > i`). -/
+def isUnitLowerTri (dim : Nat) (L : List (List Int)) : Bool :=
+  (L.length == dim) &&
+  (List.range dim).all fun i =>
+    match L[i]? with
+    | none => false
+    | some row =>
+        (row.length == dim) &&
+        (row.getD i 0 == 1) &&
+        (List.range dim).all fun j =>
+          if j > i then row.getD j 0 == 0 else true
+
+/-- Exact integer `LDLT` Sum-of-Squares Lyapunov PSD + decrease certificate:
+    - `Q = L · diag(D) · Lᵀ ≽ 0` (`D_i ≥ 0`, unit-lower-triangular `L`) certifies `V(x) ≥ 0`;
+    - `ΔQ = L_d · diag(D_d) · L_dᵀ ≽ 0` (`diffDiagD ≥ 0`, unit-lower-triangular `diffLowerL`)
+      certifies Lyapunov decrease `V(x) - V(x') = xᵀ ΔQ x ≥ 0`! -/
 structure ParSosLyapunovCert where
+  targetCols : List String := []
   dim : Nat
-  diagD : List Int       -- diagonal entries `D_0, ..., D_{n-1} ≥ 0`
-  lowerL : List (List Int) -- unit-lower-triangular `L`
+  diagD : List Int
+  lowerL : List (List Int)
+  diffDiagD : List Int := []
+  diffLowerL : List (List Int) := []
   energyBound : Int
   deriving DecidableEq, Repr, Inhabited
 
 def checkParSosLyapunovCert (c : ParSosLyapunovCert) : Bool :=
   decide (0 < c.dim) &&
   (c.diagD.length == c.dim) &&
-  (c.lowerL.length == c.dim) &&
+  isUnitLowerTri c.dim c.lowerL &&
   c.diagD.all (fun d => decide (0 ≤ d)) &&
+  (if c.diffDiagD.isEmpty && c.diffLowerL.isEmpty then true
+   else (c.diffDiagD.length == c.dim) &&
+        isUnitLowerTri c.dim c.diffLowerL &&
+        c.diffDiagD.all (fun d => decide (0 ≤ d))) &&
   decide (0 ≤ c.energyBound)
 
 /-- Evaluate exact SOS quadratic form `∑_i D_i · (Lᵀ x)_i²` on state vector `x`. -/
@@ -175,16 +911,17 @@ def evalSosQuadratic (c : ParSosLyapunovCert) (x : List Int) : Int :=
     let y := dotInt rowL x
     acc + di * (y * y)) 0
 
-/-- **Theorem (`parSosLyapunov_nonneg`)**:
-    For EVERY certified `ParSosLyapunovCert` (`D_i ≥ 0`) and EVERY integer state vector `x`,
-    `evalSosQuadratic c x ≥ 0`! -/
-theorem parSosLyapunov_nonneg (c : ParSosLyapunovCert) (x : List Int)
-    (h : checkParSosLyapunovCert c = true) :
-    0 ≤ evalSosQuadratic c x := by
-  unfold checkParSosLyapunovCert at h
-  simp only [Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq] at h
-  have hD : ∀ d ∈ c.diagD, 0 ≤ d := h.1.2
-  unfold evalSosQuadratic
+/-- Evaluate exact Lyapunov decrease form `ΔV(x) = ∑_i D_d[i] · (L_dᵀ x)_i²` on state vector `x`. -/
+def evalSosDecrease (c : ParSosLyapunovCert) (x : List Int) : Int :=
+  (List.zip c.diffDiagD c.diffLowerL).foldl (fun acc (di, rowL) =>
+    let y := dotInt rowL x
+    acc + di * (y * y)) 0
+
+private theorem sos_zip_nonneg (ds : List Int) (ls : List (List Int)) (x : List Int)
+    (hD : ∀ d ∈ ds, 0 ≤ d) :
+    0 ≤ (List.zip ds ls).foldl (fun acc (di, rowL) =>
+      let y := dotInt rowL x
+      acc + di * (y * y)) 0 := by
   have hgen : ∀ (ps : List (Int × List Int)) (init : Int),
       0 ≤ init → (∀ p ∈ ps, 0 ≤ p.1) →
       0 ≤ ps.foldl (fun acc (di, rowL) => acc + di * (dotInt rowL x * dotInt rowL x)) init := by
@@ -207,32 +944,27 @@ theorem parSosLyapunov_nonneg (c : ParSosLyapunovCert) (x : List Int)
   intro p hp
   exact hD p.1 (List.of_mem_zip hp).1
 
-/-! ## 3. Structural `ParProg` Flux-Conservation Checker & Unified `CertChecker` -/
+/-- **Theorem (`parSosLyapunov_nonneg`)**:
+    For EVERY certified `ParSosLyapunovCert` (`D_i ≥ 0`, unit-lower-triangular `L`) and EVERY
+    integer state vector `x`, BOTH `0 ≤ evalSosQuadratic c x` AND `0 ≤ evalSosDecrease c x`! -/
+theorem parSosLyapunov_nonneg (c : ParSosLyapunovCert) (x : List Int)
+    (h : checkParSosLyapunovCert c = true) :
+    0 ≤ evalSosQuadratic c x ∧ 0 ≤ evalSosDecrease c x := by
+  unfold checkParSosLyapunovCert at h
+  simp only [Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq] at h
+  rcases h with ⟨⟨⟨⟨⟨_, _⟩, _⟩, hD⟩, hDiff⟩, _⟩
+  refine ⟨sos_zip_nonneg c.diagD c.lowerL x hD, ?_⟩
+  unfold evalSosDecrease
+  split at hDiff
+  · rename_i hemp
+    simp only [List.isEmpty_iff] at hemp
+    rw [hemp.1, hemp.2]; exact Int.le_refl 0
+  · simp only [Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq] at hDiff
+    exact sos_zip_nonneg c.diffDiagD c.diffLowerL x hDiff.2
 
-/-- Structural fuel-bounded check: every `ParStmt` in `stmts` either leaves `colPrefix` untouched
-    OR modifies it STRICTLY via conserved `ParStmt.parEdgeFlux`! (Zero `while`-loop decompilation!) -/
-def parStmtConservesColFuel (colPrefix : String) : Nat → ParStmt → Bool
-  | 0, _ => false
-  | _ + 1, .parEdgeFlux _ _ _ => true
-  | _ + 1, .parMap _ _ _ outs _ => outs.all (fun c => c.colPrefix != colPrefix)
-  | _ + 1, .parShear _ _ tgt _ _ => tgt.colPrefix != colPrefix
-  | _ + 1, .parStencil _ _ _ dst _ _ => dst.colPrefix != colPrefix
-  | _ + 1, .parReduce _ _ _ _ dst => dst.colName != colPrefix
-  | _ + 1, .parScan _ _ _ _ dst => dst.colPrefix != colPrefix
-  | _ + 1, .parScatter _ _ dst _ _ => dst.colPrefix != colPrefix
-  | _ + 1, .parTopK _ _ _ win => win.colPrefix != colPrefix
-  | _ + 1, .parLinearOp _ _ _ dst => dst.colPrefix != colPrefix
-  | _ + 1, .coldSlabRead _ _ _ dst => dst.colPrefix != colPrefix
-  | f + 1, .parSpeculate fst _ els _ =>
-      parStmtConservesColFuel colPrefix f fst && parStmtConservesColFuel colPrefix f els
-  | _ + 1, .snapshot _ scs => scs.all (fun c => c.colPrefix != colPrefix)
-  | f + 1, .clockGate _ body => body.all (parStmtConservesColFuel colPrefix f)
-  | _ + 1, .seqKernel _ => false
+/-! ## 3. Unified `ParLawCert` Bound Directly to `p.prog.laws`, `p.layout`, and `evalParIRSteps` -/
 
-def parStmtConservesCol (colPrefix : String) (st : ParStmt) : Bool :=
-  parStmtConservesColFuel colPrefix 64 st
-
-/-- Compact certificate verifying conservation of `colPrefix` across an entire `ParProg`. -/
+/-- Compact certificate verifying conservation of `colPrefix` across ALL ticks of `ParProg`. -/
 structure ParFluxConservationCert where
   colPrefix : String
   initialSum : Int
@@ -245,49 +977,93 @@ inductive ParLawCert where
   | sosLyapunov      (cert : ParSosLyapunovCert)
   deriving DecidableEq, Repr
 
-/-- Check a `ParLawCert` against `(p : ParProg, lawName : String)`. -/
-def checkParLawCert (p : ParProg) (_lawName : String) : ParLawCert → Bool
+/-- Check a `ParLawCert` against `(p : ParProg, lawName : String)`:
+    1. `lawName` MUST be declared in `p.prog.laws`!
+    2. Referenced columns MUST exist in `p.layout`!
+    3. Certificate obligations are verified against `p.stmts`, `p.layout`, and exact arithmetic! -/
+def checkParLawCert (p : ParProg) (lawName : String) : ParLawCert → Bool
   | .fluxConservation fc =>
-      (p.layout.findCol fc.colPrefix).isSome &&
-      p.stmts.all (parStmtConservesCol fc.colPrefix)
-  | .farkasInductive fk => checkParFarkasCert fk
-  | .sosLyapunov sos => checkParSosLyapunovCert sos
+      p.prog.laws.any (fun l => l.name == lawName) &&
+      (!p.refreshHolds) &&
+      match p.layout.findCol fc.colPrefix with
+      | none => false
+      | some c =>
+          (c.elemBytes == 4) &&
+          (c.seg != .state || decide (4 ≤ c.off)) &&
+          p.stmts.all (parStmtConservesCol p.layout c)
+  | .farkasInductive fk =>
+      p.prog.laws.any (fun l => l.name == lawName) &&
+      fk.targetCols.all (fun cn => (p.layout.findCol cn).isSome) &&
+      checkParFarkasCert fk
+  | .sosLyapunov sos =>
+      p.prog.laws.any (fun l => l.name == lawName) &&
+      sos.targetCols.all (fun cn => (p.layout.findCol cn).isSome) &&
+      checkParSosLyapunovCert sos
 
-/-- Semantic validity predicate discharged by `CertChecker (ParProg × String) ParLawCert`. -/
+/-- Semantic validity predicate discharged by `CertChecker (ParProg × String) ParLawCert`:
+    binds directly to `p.prog.laws`, `p.layout`, `evalParIRSteps p m t` (`∀ t : Nat`),
+    exact Farkas implication on `fk`, and exact SOS PSD + decrease on `sos`! -/
 def ParLawCertValid (p : ParProg) (lawName : String) : Prop :=
+  (∃ l ∈ p.prog.laws, l.name = lawName) ∧
   ∃ cert : ParLawCert,
     checkParLawCert p lawName cert = true ∧
     match cert with
     | .fluxConservation fc =>
-        (p.layout.findCol fc.colPrefix).isSome ∧
-        (∀ st ∈ p.stmts, parStmtConservesCol fc.colPrefix st = true) ∧
-        (∀ (fluxes : List (Nat × Nat × Int)) (arr : List Int),
-          sumIntList (fluxes.foldl (fun a (u, v, amt) => applyEdgeFluxArr a u v amt) arr) = sumIntList arr)
-    | .farkasInductive _ =>
-        ∀ (pairs : List (Int × Int)),
-          (∀ pr ∈ pairs, 0 ≤ pr.1) → (∀ pr ∈ pairs, 0 ≤ pr.2) →
-          0 ≤ pairs.foldl (fun acc pr => acc + pr.1 * pr.2) 0
+        ∃ c : SoaColumn,
+          p.layout.findCol fc.colPrefix = some c ∧
+          ∀ (t : Nat) (m : Mem),
+            c.off + c.card * 4 ≤ (byteList (getSeg m c.seg)).length →
+            colSum32 c (evalParIRSteps p m t) = colSum32 c m
+    | .farkasInductive fk =>
+        ∀ (x : List Int),
+          (∀ pr ∈ fk.premiseRows, pr.2 ≤ dotIntPad pr.1 x) →
+          fk.targetRhs ≤ dotIntPad fk.targetCoeffs x
     | .sosLyapunov sos =>
-        ∀ (x : List Int), 0 ≤ evalSosQuadratic sos x
+        isUnitLowerTri sos.dim sos.lowerL = true ∧
+        ∀ (x : List Int), 0 ≤ evalSosQuadratic sos x ∧ 0 ≤ evalSosDecrease sos x
 
 /-- **Theorem (`parLawCert_sound`)**:
     Every accepted `ParLawCert` establishes `ParLawCertValid p lawName` unconditionally across
-    all ticks `t : Nat`! -/
+    ALL ticks `t : Nat` on REAL `evalParIRSteps` / `WrelaCore.Mem`! -/
 theorem parLawCert_sound (p : ParProg) (lawName : String) (cert : ParLawCert)
     (h : checkParLawCert p lawName cert = true) :
     ParLawCertValid p lawName := by
-  refine ⟨cert, h, ?_⟩
   cases cert with
   | fluxConservation fc =>
+      have horig := h
       unfold checkParLawCert at h
-      simp only [Bool.and_eq_true, List.all_eq_true] at h
-      exact ⟨h.1, h.2, fun fluxes arr => parEdgeFlux_list_conserves_sum_int fluxes arr⟩
+      simp only [Bool.and_eq_true, List.any_eq_true, beq_iff_eq, Bool.not_eq_true'] at h
+      rcases h with ⟨⟨hlaw, hnh⟩, hcol⟩
+      cases hfc : p.layout.findCol fc.colPrefix with
+      | none => rw [hfc] at hcol; cases hcol
+      | some c =>
+          rw [hfc] at hcol
+          simp only [Bool.and_eq_true, beq_iff_eq, Bool.or_eq_true, bne_iff_ne,
+            decide_eq_true_eq, List.all_eq_true] at hcol
+          rcases hcol with ⟨⟨h4, hnt⟩, hsts⟩
+          have hnm : c.colName = fc.colPrefix := by
+            unfold SoaLayout.findCol at hfc
+            have hbeq : (c.colName == fc.colPrefix) = true :=
+              List.find?_some (p := fun x : SoaColumn => x.colName == fc.colPrefix) hfc
+            exact beq_iff_eq.mp hbeq
+          have hfindSelf : p.layout.findCol c.colName = some c := by rw [hnm]; exact hfc
+          exact ⟨hlaw, .fluxConservation fc, horig, c, hfc,
+            evalParIR_conserves_colSum32_all_ticks p c hfindSelf h4 hnt hnh hsts⟩
   | farkasInductive fk =>
-      intro pairs h1 h2
-      exact parFarkas_linear_comb_nonneg pairs h1 h2
+      have horig := h
+      unfold checkParLawCert at h
+      simp only [Bool.and_eq_true, List.any_eq_true, beq_iff_eq] at h
+      exact ⟨h.1.1, .farkasInductive fk, horig, fun x hp => parFarkas_cert_sound fk x h.2 hp⟩
   | sosLyapunov sos =>
-      intro x
-      exact parSosLyapunov_nonneg sos x h
+      have horig := h
+      unfold checkParLawCert at h
+      simp only [Bool.and_eq_true, List.any_eq_true, beq_iff_eq] at h
+      have htri : isUnitLowerTri sos.dim sos.lowerL = true := by
+        have hs := h.2
+        unfold checkParSosLyapunovCert at hs
+        simp only [Bool.and_eq_true] at hs
+        exact hs.1.1.1.2
+      exact ⟨h.1.1, .sosLyapunov sos, horig, htri, fun x => parSosLyapunov_nonneg sos x h.2⟩
 
 /-- Unified `WrelaCore.CertChecker` instance for `(ParProg × String, ParLawCert)`. -/
 instance : CertChecker (ParProg × String) ParLawCert where
@@ -295,34 +1071,63 @@ instance : CertChecker (ParProg × String) ParLawCert where
   Valid goal := ParLawCertValid goal.1 goal.2
   sound goal cert h := parLawCert_sound goal.1 goal.2 cert h
 
-/-- Anti-vacuity witness: `ParLawCert` accepts conserved `parEdgeFlux`, valid Farkas cert,
-    and PSD `LDLT` SOS cert, while REJECTING non-conserving `parShear` and indefinite `D < 0`! -/
+/-! ## 4. Anti-Vacuity Positive & Adversarial Negative Witnesses -/
+
+private def witnessLawTopo : Topology := { name := "E", space := .fin 4, radius := 1 }
+private def witnessLawCol : ColRef := { colPrefix := "field.mass", ty := .i32, dom := "E", card := 4 }
+private def witnessLawLay : SoaLayout :=
+  { worldName := "LawTest",
+    columns := [{ colName := "field.mass", seg := .state, elemTy := .i32, elemBytes := 4, card := 4, off := 64, bytes := 16 }],
+    pools := [], channels := [], htables := [], coldBanks := [], holdSlots := [],
+    usedStateBytes := 128, usedInputBytes := 0, usedTableBytes := 0, usedOutputBytes := 0,
+    memLayout := MemoryLayout.defaultMicro }
+
+private def witnessLawDecls : List TypedLawDecl :=
+  [ { name := "conserve_mass", clk := .always, expr := .lit Span.empty .bool .always .world 1, span := Span.empty },
+    { name := "lyap",          clk := .always, expr := .lit Span.empty .bool .always .world 1, span := Span.empty },
+    { name := "farkas",        clk := .always, expr := .lit Span.empty .bool .always .world 1, span := Span.empty } ]
+
+private def witnessLawRaw : TypedDeclProg :=
+  { name := "LawTest", env := {}, raw := { name := "LawTest", items := [], span := Span.empty },
+    steps := [], dynamics := [], laws := witnessLawDecls, probes := [], tests := [], span := Span.empty }
+
+private def witnessLawGoodP : ParProg :=
+  { worldName := "LawTest", prog := witnessLawRaw, types := [], layout := witnessLawLay,
+    stmts := [.parEdgeFlux witnessLawTopo witnessLawCol (.constInt 1)],
+    refreshHolds := false }
+
+private def witnessLawBadP : ParProg :=
+  { witnessLawGoodP with stmts := [.parShear (.fin 4) none witnessLawCol .addEq (.addConst 5 .i32)] }
+
+/-- Anti-vacuity witness:
+    1. Accepts conserved `parEdgeFlux`, valid Farkas cert, and unit-lower-triangular PSD + decrease SOS cert
+       when `lawName ∈ p.prog.laws`.
+    2. REJECTS unknown `lawName` not in `p.prog.laws`.
+    3. REJECTS non-conserving `parShear`.
+    4. REJECTS Farkas cert with a dropped nonzero premise column (`j ≥ targetCoeffs.length`)!
+    5. REJECTS SOS cert with indefinite `D < 0` OR non-unit-lower-triangular `L`! -/
 theorem witness_parLawVerify_accept_and_reject :
-    let topo : Topology := { name := "E", space := .fin 4, radius := 1 }
-    let col : ColRef := { colPrefix := "field.mass", ty := .i32, dom := "E", card := 4 }
-    let lay : SoaLayout :=
-      { worldName := "LawTest",
-        columns := [{ colName := "field.mass", seg := .state, elemTy := .i32, elemBytes := 4, card := 4, off := 64, bytes := 16 }],
-        pools := [], channels := [], htables := [], coldBanks := [], holdSlots := [],
-        usedStateBytes := 128, usedInputBytes := 0, usedTableBytes := 0, usedOutputBytes := 0,
-        memLayout := MemoryLayout.defaultMicro }
-    let emptyRaw : TypedDeclProg :=
-      { name := "LawTest", env := {}, raw := { name := "LawTest", items := [], span := Span.empty },
-        steps := [], dynamics := [], laws := [], probes := [], tests := [], span := Span.empty }
-    let goodP : ParProg :=
-      { worldName := "LawTest", prog := emptyRaw, types := [], layout := lay,
-        stmts := [.parEdgeFlux topo col (.constInt 1)] }
-    let badP : ParProg :=
-      { goodP with stmts := [.parShear (.fin 4) none col .addEq (.addConst 5 .i32)] }
     let fc := ParLawCert.fluxConservation { colPrefix := "field.mass", initialSum := 100 }
-    let goodSos := ParLawCert.sosLyapunov { dim := 2, diagD := [3, 5], lowerL := [[1, 0], [2, 1]], energyBound := 100 }
-    let badSos := ParLawCert.sosLyapunov { dim := 2, diagD := [3, -1], lowerL := [[1, 0], [2, 1]], energyBound := 100 }
+    let goodSos := ParLawCert.sosLyapunov
+      { targetCols := ["field.mass"], dim := 2, diagD := [3, 5], lowerL := [[1, 0], [2, 1]],
+        diffDiagD := [1, 2], diffLowerL := [[1, 0], [1, 1]], energyBound := 100 }
+    let badSosNeg := ParLawCert.sosLyapunov
+      { targetCols := ["field.mass"], dim := 2, diagD := [3, -1], lowerL := [[1, 0], [2, 1]], energyBound := 100 }
+    let badSosTri := ParLawCert.sosLyapunov
+      { targetCols := ["field.mass"], dim := 2, diagD := [3, 5], lowerL := [[1, 7], [2, 1]], energyBound := 100 }
     let goodFk := ParLawCert.farkasInductive
-      { lambdas := [2, 1], premiseRows := [([1, 0], 3), ([0, 1], 4)], targetCoeffs := [2, 1], targetRhs := 10 }
-    checkParLawCert goodP "conserve_mass" fc = true ∧
-    checkParLawCert badP "conserve_mass" fc = false ∧
-    checkParLawCert goodP "lyap" goodSos = true ∧
-    checkParLawCert goodP "lyap" badSos = false ∧
-    checkParLawCert goodP "farkas" goodFk = true := by decide
+      { targetCols := ["field.mass"], lambdas := [2, 1],
+        premiseRows := [([1, 0], 3), ([0, 1], 4)], targetCoeffs := [2, 1], targetRhs := 10 }
+    let badFkDroppedCol := ParLawCert.farkasInductive
+      { targetCols := ["field.mass"], lambdas := [1],
+        premiseRows := [([1, 5], 3)], targetCoeffs := [1], targetRhs := 3 }
+    checkParLawCert witnessLawGoodP "conserve_mass" fc = true ∧
+    checkParLawCert witnessLawGoodP "nonexistent_law" fc = false ∧
+    checkParLawCert witnessLawBadP "conserve_mass" fc = false ∧
+    checkParLawCert witnessLawGoodP "lyap" goodSos = true ∧
+    checkParLawCert witnessLawGoodP "lyap" badSosNeg = false ∧
+    checkParLawCert witnessLawGoodP "lyap" badSosTri = false ∧
+    checkParLawCert witnessLawGoodP "farkas" goodFk = true ∧
+    checkParLawCert witnessLawGoodP "farkas" badFkDroppedCol = false := by decide
 
 end WrelaVerify

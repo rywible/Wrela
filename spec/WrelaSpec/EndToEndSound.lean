@@ -111,7 +111,8 @@ def embedSimdLoopsInWasm (outWasm : ByteArray) (elidedP : DeclProg) (enableSimd 
               (outWasm, 0)
     | _, _ => (outWasm, 0)
 
-/-- Lower raw `.Wrela 2.0` ASCII bytes to unified `ParIR` + `@workgroup_size(256)` WGSL text. -/
+/-- Lower raw `.Wrela 2.0` ASCII bytes to unified `ParIR` + checked `@workgroup_size(256)` WGSL text
+    (fail-closed if any pass exceeds `16,384` B SRAM or any SoA column has `elemBytes = 0`). -/
 def lowerAsciiToParBundle (asciiBytes : ByteArray) (enableParWgsl : Bool) :
     Option WrelaIR.ParProg × String × Nat :=
   if !enableParWgsl then (none, "", 0)
@@ -123,11 +124,26 @@ def lowerAsciiToParBundle (asciiBytes : ByteArray) (enableParWgsl : Bool) :
             match WrelaLang.buildSoaLayout tp with
             | some lay =>
                 let pp := WrelaIR.lowerToParIR tp lay
-                let pwMod := WrelaBackends.lowerParToWgsl pp
-                (some pp, WrelaBackends.emitParWgslText pwMod, pwMod.passes.length)
+                if pp.layout.columns.all (fun c => decide (0 < c.elemBytes)) then
+                  match WrelaBackends.lowerParToWgslChecked pp with
+                  | some pwMod =>
+                      (some pp, WrelaBackends.emitParWgslText pwMod, pwMod.passes.length)
+                  | none => (none, "", 0)
+                else (none, "", 0)
             | none => (none, "", 0)
         | .error _ => (none, "", 0)
     | .error _ => (none, "", 0)
+
+/-- Verify that a `PolyTileCert`'s grid dimensions genuinely match an index space declared in `p`
+    (prevents accepting e.g. a `16×16×1` stencil cert on a `fin(8)` world!). -/
+def declProgSupportsPolyTile (p : DeclProg) (ptc : PolyTileCert) : Bool :=
+  p.items.any fun
+    | .indexDecl id =>
+        match id.kind with
+        | .morton3d s => s == ptc.gridX && s == ptc.gridY && s == ptc.gridZ
+        | .fin n => n == ptc.gridX && ptc.gridY == 1 && ptc.gridZ == 1
+        | _ => false
+    | _ => false
 
 /-- Multi-tick Wasm execution trace: executes `fuels.length` sequential calls to `exportName`
     on `mod`, threading linear memory `wmem` across ticks. -/
@@ -192,7 +208,9 @@ def compileWrelaEndToEnd (asciiBytes : ByteArray) (sched : EndToEndSchedule) :
                         let polyOk : Bool :=
                           match sched.polyTileCert? with
                           | none => true
-                          | some ptc => (compilePolyTiledWgslShader out.layout ptc).isSome
+                          | some ptc =>
+                              declProgSupportsPolyTile elidedP ptc &&
+                              (compilePolyTiledWgslShader out.layout ptc).isSome
                         if !polyOk then none
                         else
                           let (finalWasm, simdCnt) := embedSimdLoopsInWasm out.wasm elidedP sched.enableSimd
@@ -967,13 +985,15 @@ theorem wrela_end_to_end_sound (asciiBytes : ByteArray) (sched : EndToEndSchedul
             evalWgslStepTicks art.wgslShader "step_world" m0 wgFuels = some (mT, .scalar retT))) ∧
     -- 6. Unified Phase 36 `ParIR` `@workgroup_size(256)` WGSL permutation-invariant soundness
     (∀ pp, art.parProg? = some pp →
-       (∀ pass ∈ (WrelaBackends.lowerParToWgsl pp).passes,
-         pass.workgroupSize = 256 ∧ pass.sharedBytes ≤ 16384) ∧
+       (∃ pwMod, WrelaBackends.lowerParToWgslChecked pp = some pwMod ∧
+         ∀ pass ∈ pwMod.passes, pass.workgroupSize = 256 ∧ pass.sharedBytes ≤ 16384) ∧
        (∀ (wgPerms : List (List Nat)) (m : Mem),
+         WrelaBackends.WgPermsValid (WrelaBackends.lowerParToWgsl pp) wgPerms →
          WrelaBackends.evalParWgslPerm (WrelaBackends.lowerParToWgsl pp) wgPerms m =
          WrelaIR.evalParIR pp m)) ∧
-    -- 7. Polyhedral K-step time-skewed SRAM tiling fail-closed certification + permutation parity
+    -- 7. Polyhedral K-step time-skewed SRAM tiling fail-closed certification + domain binding + permutation parity
     (∀ ptc, sched.polyTileCert? = some ptc →
+       declProgSupportsPolyTile art.elidedProg ptc = true ∧
        checkPolyTileCert ptc = true ∧
        ∀ (gInit : Grid3D) (wgPerm : List Nat),
          List.Perm wgPerm (List.range (polyTotalWorkgroups ptc)) →
@@ -981,18 +1001,22 @@ theorem wrela_end_to_end_sound (asciiBytes : ByteArray) (sched : EndToEndSchedul
            grid3DToMem ptc (evalStencilSeq ptc ptc.temporalDepth gInit) ∧
          stateHash (grid3DToMem ptc (evalPolyTiledPerm ptc gInit wgPerm)) =
            stateHash (grid3DToMem ptc (evalStencilSeq ptc ptc.temporalDepth gInit))) ∧
-    -- 8. Unified embedded `v128` SIMD vectorization exactness
-    (∀ simdL loops lp scMod smMod,
-       detectSimdLoopsFromDecl art.elidedProg = some (simdL, loops) →
-       lp ∈ loops →
-       emitSimdAuditPair simdL lp = some (scMod, smMod) →
-       simdLoopDisjoint lp = true ∧
-       wellFormedAudit smMod = true ∧
-       passesBinaryAudit (encodeWasm smMod) = true ∧
-       ∀ (m : Mem),
-         lp.dstOff + lp.card * lp.width.elemBytes ≤ (byteList m.state).length →
-         evalSoaLoopVec128 lp m = evalSoaLoopScalar lp m ∧
-         stateHash (evalSoaLoopVec128 lp m) = stateHash (evalSoaLoopScalar lp m)) ∧
+    -- 8. Unified embedded `v128` SIMD loop vectorization exactness (`DeclSimd` + `ParToScalar`)
+    ((∀ simdL loops lp scMod smMod,
+        detectSimdLoopsFromDecl art.elidedProg = some (simdL, loops) →
+        lp ∈ loops →
+        emitSimdAuditPair simdL lp = some (scMod, smMod) →
+        simdLoopDisjoint lp = true ∧
+        wellFormedAudit smMod = true ∧
+        passesBinaryAudit (encodeWasm smMod) = true ∧
+        ∀ (m : Mem),
+          lp.dstOff + lp.card * lp.width.elemBytes ≤ (byteList m.state).length →
+          evalSoaLoopVec128 lp m = evalSoaLoopScalar lp m ∧
+          stateHash (evalSoaLoopVec128 lp m) = stateHash (evalSoaLoopScalar lp m)) ∧
+     (∀ pp, art.parProg? = some pp →
+        ∀ lp ∈ WrelaIR.extractParSimdLoops pp, ∀ (m : Mem),
+          WrelaIR.evalParSimdUnified lp m = WrelaIR.evalParSimdScalar lp m ∧
+          stateHash (WrelaIR.evalParSimdUnified lp m) = stateHash (WrelaIR.evalParSimdScalar lp m))) ∧
     -- 9. Law & probe non-interference + statically proved laws hold unconditionally ∀ t ∈ ℕ
     (∀ (f : CoreFn) (mem : Mem) (fuel : Nat) (m2 : Mem) (cov : CovMask) (v : Val),
        f ∈ art.origCore.fns →
@@ -1063,7 +1087,9 @@ theorem wrela_end_to_end_sound (asciiBytes : ByteArray) (sched : EndToEndSchedul
                         simp only [hprod] at hcomp
                         by_cases hpoly : (match sched.polyTileCert? with
                             | none => true
-                            | some ptc => (compilePolyTiledWgslShader out.layout ptc).isSome) = true
+                            | some ptc =>
+                                declProgSupportsPolyTile elidedP ptc &&
+                                (compilePolyTiledWgslShader out.layout ptc).isSome) = true
                         · simp only [hpoly, Bool.not_true, Bool.false_eq_true, ↓reduceIte, Option.some.injEq] at hcomp
                           subst hcomp
                           dsimp only
@@ -1100,25 +1126,65 @@ theorem wrela_end_to_end_sound (asciiBytes : ByteArray) (sched : EndToEndSchedul
                                (hEmbPres modOrig hdecOrig).2 _ _ _ _ _ hticksOrig, hwfT, hhashT, houtT⟩,
                               hmulti.2⟩
                           -- 6. Unified Phase 36 `ParIR` `@workgroup_size(256)` WGSL permutation-invariant soundness
-                          · intro pp _
-                            exact ⟨WrelaBackends.parToWgsl_workgroup_256_and_sram pp,
-                                   fun wgPerms m => WrelaBackends.parToWgsl_matches_evalParIR pp wgPerms m⟩
-                          -- 7. Polyhedral K-step SRAM tiling fail-closed certification + permutation parity
+                          · intro pp hpp
+                            have hParCheck :
+                                (∃ pwMod, WrelaBackends.lowerParToWgslChecked pp = some pwMod) ∧
+                                (∀ c ∈ pp.layout.columns, 0 < c.elemBytes) := by
+                              unfold lowerAsciiToParBundle at hpp
+                              split at hpp
+                              · cases hpp
+                              · cases h1 : WrelaLang.declSpanParse asciiBytes with
+                                | error _ => rw [h1] at hpp; cases hpp
+                                | ok p1 =>
+                                    rcases p1 with ⟨p1a, p1b⟩
+                                    rw [h1] at hpp
+                                    dsimp only at hpp
+                                    cases h2 : WrelaLang.elabDeclProg p1a with
+                                    | error _ => rw [h2] at hpp; cases hpp
+                                    | ok tp =>
+                                        rw [h2] at hpp
+                                        dsimp only at hpp
+                                        cases h3 : WrelaLang.buildSoaLayout tp with
+                                        | none => rw [h3] at hpp; cases hpp
+                                        | some lay =>
+                                            rw [h3] at hpp
+                                            dsimp only at hpp
+                                            split at hpp
+                                            · rename_i hcols
+                                              cases h4 : WrelaBackends.lowerParToWgslChecked (WrelaIR.lowerToParIR tp lay) with
+                                              | none => rw [h4] at hpp; cases hpp
+                                              | some pwMod =>
+                                                  rw [h4] at hpp
+                                                  dsimp only at hpp
+                                                  injection hpp with hppEq
+                                                  subst hppEq
+                                                  simp only [List.all_eq_true, decide_eq_true_eq] at hcols
+                                                  exact ⟨⟨pwMod, h4⟩, hcols⟩
+                                            · cases hpp
+                            rcases hParCheck with ⟨⟨pwMod, hpw⟩, hPosCols⟩
+                            exact ⟨⟨pwMod, hpw, WrelaBackends.parToWgsl_workgroup_256_and_sram pp pwMod hpw⟩,
+                                   fun wgPerms m hPerms =>
+                                     WrelaBackends.parToWgsl_matches_evalParIR pp wgPerms m 1024 hPosCols hPerms⟩
+                          -- 7. Polyhedral K-step SRAM tiling fail-closed certification + domain binding + permutation parity
                           · intro ptc hopt
                             rw [hopt] at hpoly
-                            rcases Option.isSome_iff_exists.mp hpoly with ⟨sh0, hcs⟩
+                            simp only [Bool.and_eq_true] at hpoly
+                            rcases Option.isSome_iff_exists.mp hpoly.2 with ⟨sh0, hcs⟩
                             have hptOk : checkPolyTileCert ptc = true := by
                               unfold compilePolyTiledWgslShader at hcs
                               split at hcs
                               · rename_i hc; simp only [Bool.and_eq_true] at hc; exact hc.2
                               · simp at hcs
-                            exact ⟨hptOk, fun gInit wgPerm hperm =>
+                            exact ⟨hpoly.1, hptOk, fun gInit wgPerm hperm =>
                               polyTile_matches_sequential_stateHash ptc hptOk gInit wgPerm hperm⟩
-                          -- 8. Unified embedded `v128` SIMD loop vectorization exactness
-                          · intro simdL loops lp scMod smMod _ _ hem
-                            have haud := emitSimdAuditPair_disjoint_and_audited simdL lp scMod smMod hem
-                            exact ⟨haud.1, haud.2.2.2.2.1, haud.2.2.2.2.2.2, fun m hfit =>
-                              declSimd_vectorize_exact lp m hfit⟩
+                          -- 8. Unified embedded `v128` SIMD loop vectorization exactness (`DeclSimd` + `ParToScalar`)
+                          · refine ⟨?_, ?_⟩
+                            · intro simdL loops lp scMod smMod _ _ hem
+                              have haud := emitSimdAuditPair_disjoint_and_audited simdL lp scMod smMod hem
+                              exact ⟨haud.1, haud.2.2.2.2.1, haud.2.2.2.2.2.2, fun m hfit =>
+                                declSimd_vectorize_exact lp m hfit⟩
+                            · intro pp _ lp _ m
+                              exact WrelaIR.parToScalar_simd_exact lp m
                           -- 9a. Law & probe non-interference
                           · intro f mem fuel m2 cov' v hf hkind hev
                             rw [← hOrigEq] at hf hev
@@ -1181,7 +1247,16 @@ def phase32AsciiParSimdWorld : ByteArray :=
 def phase32AsciiRawImperative : ByteArray :=
   "@pure fn bad(x: i32) -> i32 { return x + 1; }\n".toUTF8
 
-/-- Valid `PolyTileCert` (`8×8×1`, `K=2`, `r=1`, strictly `<= 16 KB` SRAM). -/
+/-- Valid `PolyTileCert` matching `fin(8)` (`8×1×1`, `K=1`, `r=1`, strictly `≤ 16 KB` SRAM). -/
+def phase32GoodPolyTileFin8 : PolyTileCert :=
+  { gridX := 8, gridY := 1, gridZ := 1
+    tileX := 4, tileY := 1, tileZ := 1
+    haloRadius := 1, temporalDepth := 1, declaredHalo := 1
+    outputTileStrideX := 4, outputTileStrideY := 1, outputTileStrideZ := 1
+    numStorageBuffers := 2
+    stencilWeightCenter := 2, stencilWeightNbr := 1, stencilShift := 3 }
+
+/-- Valid `PolyTileCert` (`16×16×1`, `K=2`, `r=1`, strictly `<= 16 KB` SRAM — mismatched for `fin(8)`!). -/
 def phase32GoodPolyTile : PolyTileCert :=
   { gridX := 16, gridY := 16, gridZ := 1
     tileX := 8, tileY := 8, tileZ := 1
@@ -1263,7 +1338,6 @@ private theorem phase32_par_lower_bundle :
     (match lowerDecl phase32ParSimdProgExpected with
      | none => false
      | some r => r.layout.valid && runtimeProgOkBoolLayout r.layout r.core &&
-         (compilePolyTiledWgslShader r.layout phase32GoodPolyTile).isSome &&
          (compilePolyTiledWgslShader r.layout phase32BadPolyTile).isNone) = true := by decide
 
 set_option maxRecDepth 8192 in
@@ -1292,8 +1366,11 @@ theorem phase32_end_to_end_witness :
       { lawCerts := [("energy_closed", phase32GoodFluxCert)]
         enableParWgsl := false, enableSimd := false }
     let schedParSimd : EndToEndSchedule :=
-      { polyTileCert? := some phase32GoodPolyTile
+      { polyTileCert? := none
         enableParWgsl := true, enableSimd := true }
+    let schedMismatchPoly : EndToEndSchedule :=
+      { polyTileCert? := some phase32GoodPolyTile
+        enableParWgsl := false, enableSimd := false }
     let schedBadFlux : EndToEndSchedule :=
       { lawCerts := [("energy_closed", phase32BadFluxCert)]
         enableParWgsl := false, enableSimd := false }
@@ -1317,6 +1394,7 @@ theorem phase32_end_to_end_witness :
     (compileWrelaEndToEnd phase32AsciiRawImperative {}).isNone = true ∧
     (compileWrelaEndToEnd phase32AsciiConsWorld schedBadFlux).isNone = true ∧
     (compileWrelaEndToEnd phase32AsciiParSimdWorld schedBadPoly).isNone = true ∧
+    (compileWrelaEndToEnd phase32AsciiParSimdWorld schedMismatchPoly).isNone = true ∧
     (compileWrelaEndToEnd phase32AsciiParSimdWorld schedStrictEmpty).isNone = true := by
   dsimp only
   rcases Option.bind_eq_some_iff.mp phase32_cons_parse_ok with ⟨tCons, hLexCons, hP1⟩
@@ -1347,8 +1425,8 @@ theorem phase32_end_to_end_witness :
       | none => simp [hParLowEq] at hParBundle
       | some resPar =>
           simp only [hParLowEq, Bool.and_eq_true] at hParBundle
-          rcases hParBundle with ⟨⟨⟨hParVal, hParRt⟩, hPolySomeRes⟩, hBadPolyNoneRes⟩
-          obtain ⟨outPar, hParProdEq, hParOutLay, _, _, _, _⟩ :=
+          rcases hParBundle with ⟨⟨hParVal, hParRt⟩, _hBadPolyNoneRes⟩
+          obtain ⟨outPar, hParProdEq, _hParOutLay, _, _, _, _⟩ :=
             compileDeclProd_dev_some phase32ParSimdProgExpected resPar hParLowEq hParVal hParRt
           -- Positive 1: ConsE2E
           let artCons : EndToEndArtifact :=
@@ -1381,8 +1459,6 @@ theorem phase32_end_to_end_witness :
           have hElidedLen : artCons.elidedProg.items.length = 5 := by
             dsimp only [artCons]; decide
           -- Positive 2: ParSimdE2E (unified ParIR + embedded v128 SIMD, ZERO detached sidecars!)
-          have hPolySome : (compilePolyTiledWgslShader outPar.layout phase32GoodPolyTile).isSome = true := by
-            rw [hParOutLay]; exact hPolySomeRes
           let embPar := embedSimdLoopsInWasm outPar.wasm phase32ParSimdProgExpected true
           let parBun := lowerAsciiToParBundle phase32AsciiParSimdWorld true
           let artPar : EndToEndArtifact :=
@@ -1402,12 +1478,12 @@ theorem phase32_end_to_end_witness :
               simdLoopCount := embPar.2
               tuneDecls := extractTuneDecls phase32ParSimdProgExpected }
           have hCompPar : compileWrelaEndToEnd phase32AsciiParSimdWorld
-              { polyTileCert? := some phase32GoodPolyTile, enableParWgsl := true, enableSimd := true } =
+              { polyTileCert? := none, enableParWgsl := true, enableSimd := true } =
               some artPar := by
             dsimp only [artPar, embPar, parBun]
             unfold compileWrelaEndToEnd
             simp only [hLexPar, hParsePar, hParChk, Bool.not_true, Bool.false_eq_true, ↓reduceIte,
-              hParLayEq, applyProvedLawCerts, hParProdEq, hPolySome]
+              hParLayEq, applyProvedLawCerts, hParProdEq]
           have hSndPar := wrela_end_to_end_sound phase32AsciiParSimdWorld _ artPar hCompPar
           -- Negative witnesses
           have hNegImp : (compileWrelaEndToEnd phase32AsciiRawImperative {}).isNone = true :=
@@ -1422,12 +1498,15 @@ theorem phase32_end_to_end_witness :
           have hNegBadPoly : (compileWrelaEndToEnd phase32AsciiParSimdWorld
               { polyTileCert? := some phase32BadPolyTile, enableParWgsl := false, enableSimd := false }).isNone = true := by
             unfold compileWrelaEndToEnd
-            have hFail : (compilePolyTiledWgslShader outPar.layout phase32BadPolyTile).isSome = false := by
-              rw [hParOutLay]
-              have hnone := Option.isNone_iff_eq_none.mp hBadPolyNoneRes
-              rw [hnone]; rfl
+            have hFailDom : declProgSupportsPolyTile phase32ParSimdProgExpected phase32BadPolyTile = false := by decide
             simp only [hLexPar, hParsePar, hParChk, Bool.not_true, Bool.false_eq_true, ↓reduceIte,
-              hParLayEq, applyProvedLawCerts, hParProdEq, hFail, Bool.not_false, Option.isNone_none]
+              hParLayEq, applyProvedLawCerts, hParProdEq, hFailDom, Bool.false_and, Bool.not_false, Option.isNone_none]
+          have hNegMismatchPoly : (compileWrelaEndToEnd phase32AsciiParSimdWorld
+              { polyTileCert? := some phase32GoodPolyTile, enableParWgsl := false, enableSimd := false }).isNone = true := by
+            unfold compileWrelaEndToEnd
+            have hFailDom : declProgSupportsPolyTile phase32ParSimdProgExpected phase32GoodPolyTile = false := by decide
+            simp only [hLexPar, hParsePar, hParChk, Bool.not_true, Bool.false_eq_true, ↓reduceIte,
+              hParLayEq, applyProvedLawCerts, hParProdEq, hFailDom, Bool.false_and, Bool.not_false, Option.isNone_none]
           have hNegStrict : (compileWrelaEndToEnd phase32AsciiParSimdWorld
               { trace := [], strictProd := true, enableParWgsl := false, enableSimd := false }).isNone = true := by
             unfold compileWrelaEndToEnd
@@ -1437,6 +1516,6 @@ theorem phase32_end_to_end_witness :
               hParLayEq, applyProvedLawCerts, hFail, Option.isNone_none]
           exact ⟨⟨artCons, hCompCons, rfl, rfl, hElidedLen, hSndCons.2.1, hSndCons.2.2.2.2.1, hConsDir⟩,
                  ⟨artPar, hCompPar, rfl, hSndPar.2.1, hSndPar.2.2.2.2.1⟩,
-                 hNegImp, hNegBadFlux, hNegBadPoly, hNegStrict⟩
+                 hNegImp, hNegBadFlux, hNegBadPoly, hNegMismatchPoly, hNegStrict⟩
 
 end WrelaSpec

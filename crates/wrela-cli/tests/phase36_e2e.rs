@@ -250,9 +250,39 @@ world Phase36MortonFlux {
         assert!(pt.fits_16kb_sram && pt.shared_bytes <= 16_384);
         assert_eq!((pt.grid_x, pt.grid_y, pt.grid_z), (4, 4, 4));
     }
+    assert_eq!(
+        disp.light_cone_certs_verified, 0,
+        "4x4x4 grid cannot fit two 2*r*k-separated clusters in-bounds; must honestly emit 0 certs"
+    );
+
+    // 3b. Separable 1D `fin(24)` edge-flux world MUST emit >= 1 in-bounds Light-Cone cert!
+    let lc_src = "\
+world Phase36LightConeFlux {
+  index Cell = fin(24);
+  index Edge = neighbors(Cell, radius: 1);
+  clock fast = @1x;
+  field heat[Cell] : i32 = 100;
+  dynamics diffuse @fast (locality: 1, rewind: landauer) {
+    for (u, v): Edge {
+      flux heat[u -> v] = (prev heat[u] - prev heat[v]) >> 2;
+    }
+  }
+}
+";
+    let lc_path = tmp.0.join("lc_flux.Wrela");
+    std::fs::write(&lc_path, lc_src).unwrap();
+    let lc_js = run_par_v2(&lc_path, &[], 2);
+    assert_eq!(lc_js["ok"], true);
+    assert_eq!(lc_js["threeWayParityOk"], true);
+    let lc_desc: ParIRProgDesc = serde_json::from_value(lc_js).expect("parse lc ParIRProgDesc");
+    let lc_disp = dispatch_from_par_ir(&lc_desc, &[], CpuTarget::AppleM4);
     assert!(
-        disp.light_cone_certs_verified >= 1,
-        "real ParIR dispatch must verify >= 1 Light-Cone separation certificate"
+        lc_disp.light_cone_certs_verified >= 1,
+        "24-cell domain must verify >= 1 strictly in-bounds Light-Cone separation certificate"
+    );
+    assert!(
+        lc_disp.scanout_proposals.is_empty(),
+        "non-observe flux program must emit 0 ScanoutCert proposals"
     );
 
     // 4. Multi-module `std/observe.Wrela` world lowers cleanly through `par-v2`

@@ -3365,36 +3365,85 @@ def evalV2Cmd (args : List String) : IO UInt32 := do
   | none =>
       usage "eval-v2 --source F [--dep KEY=FILE ...] [--ticks N] [--frame-w W --frame-h H]"
 
-/-- Summarize one `WrelaIR.ParStmt` as structured JSON for syntax-blind Rust `ParIR` dispatch. -/
+private def spaceKindNameCli : WrelaLang.SpaceKind → String
+  | .fin _ => "fin"
+  | .grid2d _ _ => "grid2d"
+  | .morton2d _ => "morton2d"
+  | .grid3d _ _ _ => "grid3d"
+  | .morton3d _ => "morton3d"
+  | .prod _ _ => "prod"
+
+private def spaceGridDimsJsonCli : WrelaLang.SpaceKind → String
+  | .fin n => "[" ++ toString (max 1 n) ++ ",1,1]"
+  | .grid2d nx ny => "[" ++ toString (max 1 nx) ++ "," ++ toString (max 1 ny) ++ ",1]"
+  | .morton2d s => "[" ++ toString (max 1 s) ++ "," ++ toString (max 1 s) ++ ",1]"
+  | .grid3d nx ny nz => "[" ++ toString (max 1 nx) ++ "," ++ toString (max 1 ny) ++ "," ++ toString (max 1 nz) ++ "]"
+  | .morton3d s => "[" ++ toString (max 1 s) ++ "," ++ toString (max 1 s) ++ "," ++ toString (max 1 s) ++ "]"
+  | .prod a b => "[" ++ toString (max 1 (WrelaIR.spaceCard a)) ++ "," ++ toString (max 1 (WrelaIR.spaceCard b)) ++ ",1]"
+
+private def boundaryModeNameCli : WrelaLang.BoundaryMode → String
+  | .clamp => "clamp"
+  | .wrap => "wrap"
+  | .zero => "zero"
+
+private def parStmtIsObserveCli : Nat → WrelaIR.ParStmt → Bool
+  | 0, _ => false
+  | _, .parMap _ _ _ _ (.observePixel ..) => true
+  | f + 1, .parSpeculate fast _ exact _ => parStmtIsObserveCli f fast || parStmtIsObserveCli f exact
+  | f + 1, .clockGate _ body => body.any (parStmtIsObserveCli f)
+  | _, _ => false
+
+/-- Summarize one `WrelaIR.ParStmt` as structured JSON for syntax-blind Rust `ParIR` dispatch,
+    emitting exact `spaceKind`, `gridDims: [gx, gy, gz]`, `boundary`, and `isObserve`. -/
 private def parStmtSummaryJsonCli : Nat → WrelaIR.ParStmt → String
   | 0, _ => "{\"kind\":\"nested\"}"
   | f + 1, st => match st with
-      | .parMap sk _ _ outs _ =>
-          "{\"kind\":\"parMap\",\"domCard\":" ++ toString (WrelaIR.spaceCard sk) ++
+      | .parMap sk _ _ outs k =>
+          let isObs := match k with | .observePixel .. => true | _ => false
+          "{\"kind\":\"parMap\",\"spaceKind\":\"" ++ spaceKindNameCli sk ++
+          "\",\"gridDims\":" ++ spaceGridDimsJsonCli sk ++
+          ",\"domCard\":" ++ toString (WrelaIR.spaceCard sk) ++
+          ",\"isObserve\":" ++ (if isObs then "true" else "false") ++
           ",\"colPrefix\":\"" ++ escapeJson ((outs.head?.map (·.colPrefix)).getD "") ++ "\"}"
       | .parShear sk _ tgt _ _ =>
-          "{\"kind\":\"parShear\",\"domCard\":" ++ toString (WrelaIR.spaceCard sk) ++
+          "{\"kind\":\"parShear\",\"spaceKind\":\"" ++ spaceKindNameCli sk ++
+          "\",\"gridDims\":" ++ spaceGridDimsJsonCli sk ++
+          ",\"domCard\":" ++ toString (WrelaIR.spaceCard sk) ++
           ",\"colPrefix\":\"" ++ escapeJson tgt.colPrefix ++ "\"}"
       | .parEdgeFlux topo fld _ =>
-          "{\"kind\":\"parEdgeFlux\",\"domCard\":" ++ toString (WrelaIR.spaceCard topo.space) ++
+          "{\"kind\":\"parEdgeFlux\",\"spaceKind\":\"" ++ spaceKindNameCli topo.space ++
+          "\",\"gridDims\":" ++ spaceGridDimsJsonCli topo.space ++
+          ",\"boundary\":\"" ++ boundaryModeNameCli topo.boundary ++
+          "\",\"domCard\":" ++ toString (WrelaIR.spaceCard topo.space) ++
           ",\"radius\":" ++ toString topo.radius ++
           ",\"colPrefix\":\"" ++ escapeJson fld.colPrefix ++ "\"}"
       | .parStencil topo r _ dst _ tc =>
-          "{\"kind\":\"parStencil\",\"domCard\":" ++ toString (WrelaIR.spaceCard topo.space) ++
+          "{\"kind\":\"parStencil\",\"spaceKind\":\"" ++ spaceKindNameCli topo.space ++
+          "\",\"gridDims\":" ++ spaceGridDimsJsonCli topo.space ++
+          ",\"boundary\":\"" ++ boundaryModeNameCli topo.boundary ++
+          "\",\"domCard\":" ++ toString (WrelaIR.spaceCard topo.space) ++
           ",\"radius\":" ++ toString r ++
           ",\"tiled\":" ++ (if tc.isSome then "true" else "false") ++
           ",\"colPrefix\":\"" ++ escapeJson dst.colPrefix ++ "\"}"
       | .parReduce sk _ _ _ dst =>
-          "{\"kind\":\"parReduce\",\"domCard\":" ++ toString (WrelaIR.spaceCard sk) ++
+          "{\"kind\":\"parReduce\",\"spaceKind\":\"" ++ spaceKindNameCli sk ++
+          "\",\"gridDims\":" ++ spaceGridDimsJsonCli sk ++
+          ",\"domCard\":" ++ toString (WrelaIR.spaceCard sk) ++
           ",\"colPrefix\":\"" ++ escapeJson dst.colName ++ "\"}"
       | .parScan sk _ _ _ dst =>
-          "{\"kind\":\"parScan\",\"domCard\":" ++ toString (WrelaIR.spaceCard sk) ++
+          "{\"kind\":\"parScan\",\"spaceKind\":\"" ++ spaceKindNameCli sk ++
+          "\",\"gridDims\":" ++ spaceGridDimsJsonCli sk ++
+          ",\"domCard\":" ++ toString (WrelaIR.spaceCard sk) ++
           ",\"colPrefix\":\"" ++ escapeJson dst.colPrefix ++ "\"}"
       | .parScatter sk _ dst _ _ =>
-          "{\"kind\":\"parScatter\",\"domCard\":" ++ toString (WrelaIR.spaceCard sk) ++
+          "{\"kind\":\"parScatter\",\"spaceKind\":\"" ++ spaceKindNameCli sk ++
+          "\",\"gridDims\":" ++ spaceGridDimsJsonCli sk ++
+          ",\"domCard\":" ++ toString (WrelaIR.spaceCard sk) ++
           ",\"colPrefix\":\"" ++ escapeJson dst.colPrefix ++ "\"}"
       | .parTopK sk k _ win =>
-          "{\"kind\":\"parTopK\",\"domCard\":" ++ toString (WrelaIR.spaceCard sk) ++
+          "{\"kind\":\"parTopK\",\"spaceKind\":\"" ++ spaceKindNameCli sk ++
+          "\",\"gridDims\":" ++ spaceGridDimsJsonCli sk ++
+          ",\"domCard\":" ++ toString (WrelaIR.spaceCard sk) ++
           ",\"k\":" ++ toString k ++
           ",\"colPrefix\":\"" ++ escapeJson win.colPrefix ++ "\"}"
       | .parLinearOp op _ _ dst =>
@@ -3404,8 +3453,10 @@ private def parStmtSummaryJsonCli : Nat → WrelaIR.ParStmt → String
           "{\"kind\":\"coldSlabRead\",\"bank\":\"" ++ escapeJson bank.bankName ++
           "\",\"delay\":" ++ toString delay ++
           ",\"colPrefix\":\"" ++ escapeJson dst.colPrefix ++ "\"}"
-      | .parSpeculate _ _ _ eps =>
-          "{\"kind\":\"parSpeculate\",\"eps\":" ++ toString eps ++ "}"
+      | .parSpeculate fast _ exact eps =>
+          let isObs := parStmtIsObserveCli f fast || parStmtIsObserveCli f exact
+          "{\"kind\":\"parSpeculate\",\"eps\":" ++ toString eps ++
+          ",\"isObserve\":" ++ (if isObs then "true" else "false") ++ "}"
       | .snapshot _ _ => "{\"kind\":\"snapshot\"}"
       | .clockGate _ body =>
           "{\"kind\":\"clockGate\",\"body\":[" ++

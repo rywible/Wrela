@@ -30,6 +30,14 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ParIRStmtDesc {
     pub kind: String,
+    #[serde(default, alias = "spaceKind")]
+    pub space_kind: String,
+    #[serde(default, alias = "gridDims")]
+    pub grid_dims: [u32; 3],
+    #[serde(default)]
+    pub boundary: String,
+    #[serde(default, alias = "isObserve")]
+    pub is_observe: bool,
     #[serde(default, alias = "domCard")]
     pub dom_card: usize,
     #[serde(default, alias = "colPrefix")]
@@ -323,19 +331,14 @@ pub fn dispatch_from_par_ir(
     for (idx, st) in flat.iter().enumerate() {
         match st.kind.as_str() {
             "parStencil" | "parEdgeFlux" => {
-                let card = (st.dom_card.max(1)) as u32;
                 let r = st.radius.max(1);
-                // Factor domain cardinality into a concrete 2D/3D grid shape matching the ParIR node.
-                let side = ((card as f64).cbrt().round() as u32).max(1);
-                let (gx, gy, gz) = if side * side * side == card {
-                    (side, side, side)
+                // Read exact integer grid dimensions emitted by Lean (`gridDims: [gx, gy, gz]`),
+                // falling back cleanly to 1D `[dom_card, 1, 1]` ONLY if `grid_dims` was omitted
+                // (ZERO floating-point `cbrt`/`sqrt` dimension guessing!).
+                let (gx, gy, gz) = if st.grid_dims[0] > 0 {
+                    (st.grid_dims[0], st.grid_dims[1].max(1), st.grid_dims[2].max(1))
                 } else {
-                    let s2 = ((card as f64).sqrt().round() as u32).max(1);
-                    if s2 * s2 == card {
-                        (s2, s2, 1)
-                    } else {
-                        (card, 1, 1)
-                    }
+                    ((st.dom_card.max(1)) as u32, 1, 1)
                 };
                 // Choose largest tile + temporal depth K strictly fitting <= 16,384 B double-buffered SRAM.
                 let k_req = find_tune_pass_arg(tunes, &st.col_prefix, "poly_tile")
@@ -376,37 +379,56 @@ pub fn dispatch_from_par_ir(
                     });
                 }
 
-                // Derive Light-Cone disjoint region clusters directly from the node's grid geometry.
-                let span = gx.max(gy).max(gz).max(r * 8 + 16).min(960);
-                let active: Vec<CellCoord> = vec![
-                    (0, 0, 0),
-                    (1, 0, 0),
-                    (span, span.min(gy.saturating_sub(1)), 0),
-                    (span + 1, span.min(gy.saturating_sub(1)), 0),
-                ];
-                let sleeping: Vec<CellCoord> = vec![(span / 2, 0, 0)];
-                let lc = build_lightcone_schedule(&active, &sleeping, r, 4, k_depth.max(1));
-                let verified = lc
-                    .pairwise_certs
-                    .iter()
-                    .filter(|c| check_lightcone_cert(c))
-                    .count();
-                light_cone_certs_verified += verified;
-                light_cone_safe_horizon = light_cone_safe_horizon.max(lc.safe_horizon);
+                // Derive Light-Cone disjoint region clusters strictly IN-BOUNDS inside `[0..gx)×[0..gy)×[0..gz)`!
+                // If the grid is too small to separate two clusters by `> 2*r*k` (or `> 4*r*k` under toroidal wrap),
+                // honestly emit 0 Light-Cone certs rather than fabricating out-of-bounds coordinates!
+                let max_dim = gx.max(gy).max(gz);
+                let min_sep = if st.boundary == "wrap" {
+                    4 * r * k_depth.max(1) + 4
+                } else {
+                    2 * r * k_depth.max(1) + 2
+                };
+                if max_dim > min_sep {
+                    let far_x = gx.saturating_sub(1);
+                    let far_y = gy.saturating_sub(1);
+                    let far_z = gz.saturating_sub(1);
+                    let active: Vec<CellCoord> = vec![(0, 0, 0), (far_x, far_y, far_z)];
+                    let sleeping: Vec<CellCoord> = vec![(far_x / 2, far_y / 2, far_z / 2)];
+                    let lc = build_lightcone_schedule(&active, &sleeping, r, 4, k_depth.max(1));
+                    let verified = lc
+                        .pairwise_certs
+                        .iter()
+                        .filter(|c| check_lightcone_cert(c))
+                        .count();
+                    light_cone_certs_verified += verified;
+                    light_cone_safe_horizon = light_cone_safe_horizon.max(lc.safe_horizon);
+                }
             }
             "parLinearOp" => {
                 linear_ops_dispatched += 1;
             }
-            "parSpeculate" => {
-                speculate_cascades += 1;
-                let sram_bytes = 256 * 4 * 2; // 2 KB workgroup ballot + WHT tile SRAM
+            "parMap" if st.is_observe => {
+                let sram_bytes = 2 * (8 * 8 * 4) + 1024;
                 scanout_proposals.push(ScanoutCertProposal {
-                    target_name: format!("speculate_{idx}"),
+                    target_name: format!("observe_map_{idx}"),
                     read_only_seg_state: true,
                     workgroup_sram_bytes: sram_bytes,
-                    defect_tolerance: st.eps,
+                    defect_tolerance: 0,
                     valid: sram_bytes <= 16_384,
                 });
+            }
+            "parSpeculate" => {
+                speculate_cascades += 1;
+                if st.is_observe {
+                    let sram_bytes = 2 * (8 * 8 * 4) + 1024;
+                    scanout_proposals.push(ScanoutCertProposal {
+                        target_name: format!("observe_speculate_{idx}"),
+                        read_only_seg_state: true,
+                        workgroup_sram_bytes: sram_bytes,
+                        defect_tolerance: st.eps,
+                        valid: sram_bytes <= 16_384,
+                    });
+                }
             }
             _ => {}
         }
@@ -439,26 +461,30 @@ fn dispatch_shape(
     let table_bytes = rvsdg.table_bytes_hex.len() / 2;
 
     // 1. Tropical Farkas redundant half-space pruning derived from actual lowered RVSDG
-    //    function constants & op counts (no hardcoded magic plane constants).
-    let lit_mag = lits
-        .iter()
-        .map(|v| v.abs().clamp(1, 256))
-        .max()
-        .unwrap_or(1);
+    //    literal coefficients & op metrics (non-trivial normal vectors derived from `lits`).
+    let c0 = lits.first().copied().unwrap_or(1).abs().clamp(1, 16);
+    let c1 = lits.get(1).copied().unwrap_or(2).abs().clamp(1, 16);
     let op_sum = (metrics.inst_count + metrics.mem_ops + metrics.ctrl_nodes) as i64;
-    let outer_bias = (lit_mag + op_sum.min(64)).max(6);
+    let outer_bias = (c0 + c1 + op_sum.min(64)).max(6);
     let inner_bias = (outer_bias / 3).max(1);
     let terms = vec![
-        AffTerm::new(vec![1, 1], outer_bias),
-        AffTerm::new(vec![-1, -1], outer_bias),
+        AffTerm::new(vec![c0, c1], outer_bias),
+        AffTerm::new(vec![-c0, -c1], outer_bias),
         AffTerm::new(vec![0, 0], inner_bias),
     ];
     let (kept, certs) = prune_tropical_max_terms(&terms);
     let pruned = terms.len().saturating_sub(kept.len());
 
-    // 2. SOS polynomial curvature lower-bound certificate derived from function branch/literal complexity.
-    let curv = 2 + (metrics.ctrl_nodes as i64).min(16) * 2 + (lits.len() as i64).min(8);
-    let sdf_q = vec![vec![curv, 0], vec![0, curv]];
+    // 2. Non-diagonal coupled SOS polynomial curvature lower-bound certificate `Q = L D Lᵀ`
+    //    derived from lowered RVSDG branch count and literal magnitudes.
+    let d0 = 2 + (metrics.ctrl_nodes as i64).min(16) * 2;
+    let d1 = 2 + (lits.len() as i64).min(16) * 2;
+    let l10 = (c0 % 3).max(1);
+    // Exact integer L D Lᵀ with L = [[1, 0], [l10, 1]]: Q = [[d0, d0*l10], [d0*l10, d0*l10^2 + d1]]
+    let sdf_q = vec![
+        vec![d0, d0 * l10],
+        vec![d0 * l10, d0 * l10 * l10 + d1],
+    ];
     let sos_ok = synthesize_sos_cell_cert(&sdf_q, 0, &[], &[]).is_some();
 
     // 3. Speculative ObservePipe / HoloTree 4K SDF leaf proxy `LevinCascade` (`DefectM 0`)
