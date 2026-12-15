@@ -8,6 +8,8 @@
 //! - `wrela test`  : Discover `test_*` exports, spray seeds across all physical CPU cores, verify `@eval` non-interference, and support `--replay <seed> --dump-tick <T>`
 //! - `wrela bench` : Report deterministic fuel, throughput, and `state` clone latency
 
+mod inspect;
+
 use std::path::PathBuf;
 use std::process::{Command, ExitCode};
 use wrela_cli::{
@@ -24,22 +26,24 @@ use wrela_tune::invariant_solver::{
     auto_solve_farkas_problem, auto_solve_sos_problem, lower_adjoint_via_oracle,
     prove_world_laws_via_oracle, verify_law_cert_via_oracle, LawProblemJson,
 };
-use wrela_tune::{
-    tune_source, CpuTarget, InProcessCompiler, OracleClient, TraceFileJson, TuneConfig,
-};
+use wrela_tune::{tune_source, CpuTarget, OracleClient, TraceFileJson, TuneConfig, WorkerCompiler};
 
 fn usage() {
     eprintln!(
         "usage: wrela <command> [options]\n\
          \n\
          commands:\n\
-         \x20 build <file.Wrela> [--out W] [--wgsl-out G] [--strict-prod] [--trace T | --trace-file TF | --target wasm|wgsl|both|CPU [--kernel K]] [--entry E] [--hot-kernel K1,K2] [--internal-core-ir] [--oracle BIN]\n\
+         \x20 run <file.Wrela> [--ticks N] [--verify par|wasm|hardware|tiled] [--out STATE] [--oracle BIN]\n\
+         \x20 watch <file.Wrela> [--events] [--ticks N] [--verify par|wasm|hardware|tiled] [--oracle BIN]\n\
+         \x20 check <file.Wrela> [--oracle BIN]\n\
+         \x20 inspect <file.Wrela> --stage elab|abi|par|observe|ssa|wasm|wasm-scalar|wgsl|sram|laws|ad [--ticks N] [--shape NAME --width W --height H --camera X,Y,Z] [--out FILE] [--oracle BIN]\n\
+         \x20 build <file.Wrela> [--out W] [--wgsl-out G] [--strict-prod] [--trace T | --trace-file TF | --target wasm|wgsl|both|v2|CPU [--kernel K]] [--entry E] [--hot-kernel K1,K2] [--internal-core-ir] [--oracle BIN]\n\
          \x20 dst   [--seeds N] [--workers W] [--seed-start S] [--sabotage-budget B] [--no-sabotage] [--no-shrink-test] [--dst-bin P] [--exec-bin P]\n\
          \x20 tune  <file.Wrela> [--trace-file TF] [--out W] [--target apple-m4|rpi5|generic-x86_64] [--fn F] [--hot-kernel K1,K2] [--top-k N] [--repeats N] [--strict-prod] [--emit-lean-schedule F.lean] [--internal-core-ir] [--oracle BIN]\n\
          \x20 test  <file.Wrela> [--seeds N] [--seed-start S] [--ticks T] [--threads W] [--fn F] [--strict-prod] [--trace T | --target T --kernel K] [--replay SEED [--dump-tick T] [--rewind-to R]] [--internal-core-ir] [--oracle BIN]\n\
          \x20 bench <file.Wrela> [--fn F] [--iters N] [--warmup W] [--clone-iters C] [--scaling] [--gpu] [--strict-prod] [--trace T | --target T --kernel K] [--internal-core-ir] [--oracle BIN]\n\
          \x20 mine  [--target wasm|wgsl|both] [--budget-secs N] [--out catalog.json] [--resume catalog.json] [--rounds N] [--batch N] [--bootstrap-wrelac] [--bootstrap-progs N] [--require-gpu] [--oracle BIN]\n\
-         \x20 prove <file.Wrela> [--cert-law L --cert-file P] [--oracle BIN]\n\
+         \x20 prove <file.Wrela> [--require-all] [--v2 | --cert-law L --cert-file P] [--oracle BIN]\n\
          \x20 grad  <file.Wrela> --ticks T [--loss <probe>] [--gpu] [--oracle BIN]"
     );
 }
@@ -182,15 +186,36 @@ fn cmd_build(args: &[String]) -> ExitCode {
         eprintln!("error: source `.Wrela` path is required");
         return ExitCode::from(2);
     };
+    if opts.target.as_deref() == Some("v2") {
+        if opts.trace.is_some()
+            || opts.trace_file.is_some()
+            || entry_fn.is_some()
+            || opts.kernel.is_some()
+            || !opts.hot_kernels.is_empty()
+            || opts.internal_core_ir
+        {
+            eprintln!("V2 builds use the world's schedule and step entry point");
+            return ExitCode::from(2);
+        }
+        let wasm = out_wasm.unwrap_or_else(|| src.with_extension("wasm"));
+        let wgsl = out_wgsl.unwrap_or_else(|| wasm.with_extension("wgsl"));
+        return match inspect::build_v2(&src, oracle_bin.as_deref(), &wasm, &wgsl) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("wrela: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     if opts.target.as_deref() == Some("both") {
-        let built =
-            match compile_both_auto(oracle_bin.as_deref(), &src, entry_fn.as_deref(), &opts) {
-                Ok(b) => b,
-                Err(e) => {
-                    eprintln!("error: {e}");
-                    return ExitCode::from(1);
-                }
-            };
+        let built = match compile_both_auto(oracle_bin.as_deref(), &src, entry_fn.as_deref(), &opts)
+        {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("error: {e}");
+                return ExitCode::from(1);
+            }
+        };
         let wasm_path = out_wasm.unwrap_or_else(|| src.with_extension("wasm"));
         let wgsl_path = out_wgsl.unwrap_or_else(|| wasm_path.with_extension("wgsl"));
         if let Err(e) = std::fs::write(&wasm_path, &built.wasm_bytes) {
@@ -220,14 +245,14 @@ fn cmd_build(args: &[String]) -> ExitCode {
         return ExitCode::SUCCESS;
     }
     if opts.target.as_deref() == Some("wgsl") {
-        let built =
-            match compile_wgsl_auto(oracle_bin.as_deref(), &src, entry_fn.as_deref(), &opts) {
-                Ok(b) => b,
-                Err(e) => {
-                    eprintln!("error: {e}");
-                    return ExitCode::from(1);
-                }
-            };
+        let built = match compile_wgsl_auto(oracle_bin.as_deref(), &src, entry_fn.as_deref(), &opts)
+        {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("error: {e}");
+                return ExitCode::from(1);
+            }
+        };
         let out_path = out_wgsl
             .or(out_wasm)
             .unwrap_or_else(|| src.with_extension("wgsl"));
@@ -413,9 +438,10 @@ fn cmd_tune(args: &[String]) -> ExitCode {
                     return ExitCode::from(2);
                 }
             },
-            "--top-k" => match next_val(args, &mut i, "--top-k")
-                .and_then(|v| v.parse::<usize>().map_err(|_| "invalid integer".to_string()))
-            {
+            "--top-k" => match next_val(args, &mut i, "--top-k").and_then(|v| {
+                v.parse::<usize>()
+                    .map_err(|_| "invalid integer".to_string())
+            }) {
                 Ok(k) if (1..=100).contains(&k) => cfg.top_k = k,
                 Ok(k) => {
                     eprintln!("error: --top-k must be in 1..=100 (got {k})");
@@ -426,9 +452,10 @@ fn cmd_tune(args: &[String]) -> ExitCode {
                     return ExitCode::from(2);
                 }
             },
-            "--repeats" => match next_val(args, &mut i, "--repeats")
-                .and_then(|v| v.parse::<usize>().map_err(|_| "invalid integer".to_string()))
-            {
+            "--repeats" => match next_val(args, &mut i, "--repeats").and_then(|v| {
+                v.parse::<usize>()
+                    .map_err(|_| "invalid integer".to_string())
+            }) {
                 Ok(r) if r >= 1 => cfg.bench_repeats = r,
                 _ => {
                     eprintln!("error: --repeats must be >= 1");
@@ -905,9 +932,10 @@ fn cmd_mine(args: &[String]) -> ExitCode {
                     return ExitCode::from(2);
                 }
             },
-            "--budget-secs" => match next_val(args, &mut i, "--budget-secs")
-                .and_then(|s| s.parse::<u64>().map_err(|e| format!("bad --budget-secs: {e}")))
-            {
+            "--budget-secs" => match next_val(args, &mut i, "--budget-secs").and_then(|s| {
+                s.parse::<u64>()
+                    .map_err(|e| format!("bad --budget-secs: {e}"))
+            }) {
                 Ok(v) if v > 0 => cfg.budget_secs = v,
                 Ok(_) => {
                     eprintln!("error: --budget-secs must be a positive integer (> 0)");
@@ -959,9 +987,10 @@ fn cmd_mine(args: &[String]) -> ExitCode {
                 }
             },
             "--bootstrap-wrelac" => do_bootstrap = true,
-            "--bootstrap-progs" => match next_val(args, &mut i, "--bootstrap-progs")
-                .and_then(|s| s.parse::<usize>().map_err(|e| format!("bad --bootstrap-progs: {e}")))
-            {
+            "--bootstrap-progs" => match next_val(args, &mut i, "--bootstrap-progs").and_then(|s| {
+                s.parse::<usize>()
+                    .map_err(|e| format!("bad --bootstrap-progs: {e}"))
+            }) {
                 Ok(v) if v > 0 => {
                     do_bootstrap = true;
                     bootstrap_progs = v;
@@ -1052,12 +1081,16 @@ fn cmd_prove(args: &[String]) -> ExitCode {
     }
     let mut source: Option<PathBuf> = None;
     let mut oracle_bin: Option<PathBuf> = None;
+    let mut v2 = false;
+    let mut require_all = false;
     let mut cert_law: Option<String> = None;
     let mut cert_file: Option<PathBuf> = None;
 
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--v2" => v2 = true,
+            "--require-all" => require_all = true,
             "--source" => match next_val(args, &mut i, "--source") {
                 Ok(v) => source = Some(PathBuf::from(v)),
                 Err(e) => {
@@ -1101,12 +1134,39 @@ fn cmd_prove(args: &[String]) -> ExitCode {
         eprintln!("error: source `.Wrela` path is required");
         return ExitCode::from(2);
     };
-    let inproc = if oracle_bin.is_none() {
-        InProcessCompiler::global().ok()
+    if require_all && (cert_file.is_some() || cert_law.is_some()) {
+        eprintln!("--require-all needs a complete world proof report");
+        return ExitCode::from(2);
+    }
+    let verdict = |complete: bool| {
+        if require_all && !complete {
+            eprintln!("--require-all needs at least one law and a checked proof for every law");
+            ExitCode::FAILURE
+        } else {
+            ExitCode::SUCCESS
+        }
+    };
+    if v2 {
+        if cert_file.is_some() || cert_law.is_some() {
+            eprintln!(
+                "--v2 derives sum obligations from the world and cannot accept legacy certificates"
+            );
+            return ExitCode::from(2);
+        }
+        return match inspect::prove_v2(&src, oracle_bin.as_deref()) {
+            Ok(complete) => verdict(complete),
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    let worker = if oracle_bin.is_none() {
+        WorkerCompiler::global().ok()
     } else {
         None
     };
-    let oracle_opt = if inproc.is_none() {
+    let oracle_opt = if worker.is_none() {
         match OracleClient::discover(oracle_bin.as_deref()) {
             Ok(o) => Some(o),
             Err(e) => {
@@ -1117,7 +1177,7 @@ fn cmd_prove(args: &[String]) -> ExitCode {
     } else {
         None
     };
-    let src_bytes = if inproc.is_some() {
+    let src_bytes = if worker.is_some() {
         match std::fs::read(&src) {
             Ok(b) => Some(b),
             Err(e) => {
@@ -1142,7 +1202,7 @@ fn cmd_prove(args: &[String]) -> ExitCode {
                     return ExitCode::from(1);
                 }
             };
-            let chk_res = if let (Some(c), Some(bs)) = (inproc, src_bytes.as_deref()) {
+            let chk_res = if let (Some(c), Some(bs)) = (worker, src_bytes.as_deref()) {
                 c.check_law_cert_bytes(bs, &law, &cert_json)
             } else {
                 verify_law_cert_via_oracle(
@@ -1178,7 +1238,7 @@ fn cmd_prove(args: &[String]) -> ExitCode {
         (None, None) => {}
     }
 
-    let prove_res = if let (Some(c), Some(bs)) = (inproc, src_bytes.as_deref()) {
+    let prove_res = if let (Some(c), Some(bs)) = (worker, src_bytes.as_deref()) {
         c.prove_laws_bytes(bs)
     } else {
         prove_world_laws_via_oracle(oracle_opt.as_ref().unwrap().bin_path(), &src)
@@ -1223,7 +1283,7 @@ fn cmd_prove(args: &[String]) -> ExitCode {
                     }
                 };
                 if let Some(cert_json) = cert_json_opt {
-                    let chk_res = if let (Some(c), Some(bs)) = (inproc, src_bytes.as_deref()) {
+                    let chk_res = if let (Some(c), Some(bs)) = (worker, src_bytes.as_deref()) {
                         c.check_law_cert_bytes(bs, law_name, &cert_json)
                     } else {
                         verify_law_cert_via_oracle(
@@ -1259,9 +1319,22 @@ fn cmd_prove(args: &[String]) -> ExitCode {
                     println!("  law {:<24} {}", l.law, l.status);
                 }
             }
-            ExitCode::SUCCESS
+            verdict(
+                rep.total_laws > 0
+                    && rep.proved_laws == rep.total_laws
+                    && rep.laws.len() == rep.total_laws,
+            )
         }
         Err(e) => {
+            // The original parser has no module graph. Only retry syntax
+            // rejection, never a failed proof or a broken transport.
+            if e.contains("decl-parse") || e.contains("decl-lex") {
+                match inspect::prove_v2(&src, oracle_bin.as_deref()) {
+                    Ok(complete) => return verdict(complete),
+                    Err(link) => eprintln!("V2 proof report failed: {link}"),
+                }
+            }
+
             eprintln!("error: {e}");
             ExitCode::from(1)
         }
@@ -1337,7 +1410,7 @@ fn cmd_grad(args: &[String]) -> ExitCode {
         return ExitCode::from(2);
     };
     let (rep, wasm_bytes, wgsl_src_opt) = if oracle_bin.is_none() {
-        if let Ok(compiler) = InProcessCompiler::global() {
+        if let Ok(compiler) = WorkerCompiler::global() {
             let src_bytes = match std::fs::read(&src) {
                 Ok(b) => b,
                 Err(e) => {
@@ -1614,6 +1687,7 @@ fn main() -> ExitCode {
             usage();
             ExitCode::SUCCESS
         }
+        "check" | "inspect" | "run" | "watch" => inspect::command(&args),
         "build" => cmd_build(&args[1..]),
         "dst" => cmd_dst(&args[1..]),
         "tune" => cmd_tune(&args[1..]),

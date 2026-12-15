@@ -1,0 +1,14 @@
+world Orbit {
+  index Particle = fin(5);
+  clock fast = @1x;
+  field pos[Particle] : i32 = 2;
+  field vel[Particle] : i32 = 1;
+  field gain[Particle] : i32 = 3;
+  dynamics integrate @fast (locality: 0, rewind: landauer) {
+    for i: Particle {
+      shear vel[i] += gain[i] * pos[i];
+      shear pos[i] += vel[i];
+    }
+  }
+  probe loss { reduce(+, 0, for i: Particle => pos[i] * pos[i]); }
+}

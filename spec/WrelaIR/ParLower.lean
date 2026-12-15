@@ -355,7 +355,7 @@ def lowerDynBodyToParStmt (p : TypedDeclProg) (lay : SoaLayout) (d : TypedDynami
 /-- Lower one `TypedDynamicsDecl` block into a `clockGate` containing `.snapshot [] []` followed
     by either a structured parallel `ParStmt` (`parShear` / `parEdgeFlux`) or a `seqKernel`. -/
 def lowerDynToParStmt (p : TypedDeclProg) (lay : SoaLayout) (d : TypedDynamicsDecl) (di : Nat) : ParStmt :=
-  .clockGate (.clk d.clk) [.snapshot [] [], lowerDynBodyToParStmt p lay d di]
+  .clockGate (if p.env.findClock d.clk = some .rate1x then .always else .clk d.clk) [.snapshot [] [], lowerDynBodyToParStmt p lay d di]
 
 /-- Lower an entire elaborated `TypedDeclProg` + `SoaLayout` into a `ParProg`. -/
 def lowerToParIR (p : TypedDeclProg) (lay : SoaLayout) : ParProg :=
@@ -367,7 +367,7 @@ def lowerToParIR (p : TypedDeclProg) (lay : SoaLayout) : ParProg :=
     types := types
     layout := lay
     stmts := revStmts.reverse
-    refreshHolds := true
+    refreshHolds := !lay.holdSlots.isEmpty
     advanceTick := true }
 
 /-! ## 3. Exact Lowering Soundness (`lowerToParIR_sound`) -/
@@ -968,8 +968,13 @@ private theorem lowerDynToParStmt_sound (p : TypedDeclProg) (lay : SoaLayout)
       else m := by
   unfold lowerDynToParStmt
   rw [evalParStmt_clockGate_snap_1024]
-  have hclkEq : evalClockCond (lowerToParIR p lay) m tick (.clk d.clk) =
-      clockFiresAt p.env (lowerToParIR p lay).types lay m tick (.clk d.clk) := rfl
+  have hclkEq : evalClockCond (lowerToParIR p lay) m tick
+      (if p.env.findClock d.clk = some .rate1x then .always else .clk d.clk) =
+      clockFiresAt p.env (lowerToParIR p lay).types lay m tick (.clk d.clk) := by
+    split
+    · rename_i h
+      simp [evalClockCond, clockFiresAt, clockFiresAtFuel, h]
+    · rfl
   rw [hclkEq]
   cases clockFiresAt p.env (lowerToParIR p lay).types lay m tick (.clk d.clk) with
   | false => rfl
@@ -1027,7 +1032,7 @@ private theorem finishDeclStep_eta (f : Nat) (p : TypedDeclProg) (types : List T
       stateHash (finishDeclStep f p types lay tick mAfterDyn).1) := rfl
 
 private theorem evalParIR_eq_finish (f : Nat) (pp : ParProg) (m : Mem)
-    (hrf : pp.refreshHolds = true) (hadv : pp.advanceTick = true) :
+    (hrf : pp.refreshHolds = !pp.layout.holdSlots.isEmpty) (hadv : pp.advanceTick = true) :
     evalParIR pp m f =
     some (finishDeclStep f pp.prog pp.types pp.layout
       ((tickLens.read m).map BitVec.toNat |>.getD 0)
@@ -1035,7 +1040,9 @@ private theorem evalParIR_eq_finish (f : Nat) (pp : ParProg) (m : Mem)
         evalParStmt f pp ((tickLens.read m).map BitVec.toNat |>.getD 0) mp cm st) (m, m)).2)) := by
   unfold evalParIR finishDeclStep
   rw [hrf, hadv]
-  simp only [↓reduceIte]
+  cases h : pp.layout.holdSlots.isEmpty
+  · rfl
+  · simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, refreshHoldSlots, h]
 
 private theorem evalDeclStep_eq_finish (f : Nat) (p : TypedDeclProg) (lay : SoaLayout) (m : Mem) :
     evalDeclStep p lay m f =
@@ -1113,7 +1120,7 @@ private theorem lowerToParIR_types_eq (p : TypedDeclProg) (lay : SoaLayout) :
     to executing `evalDeclStep p lay m`! -/
 theorem lowerToParIR_sound (p : TypedDeclProg) (lay : SoaLayout) (m : Mem) :
     evalParIR (lowerToParIR p lay) m = some (evalDeclStep p lay m) := by
-  have hrf : (lowerToParIR p lay).refreshHolds = true := rfl
+  have hrf : (lowerToParIR p lay).refreshHolds = !lay.holdSlots.isEmpty := rfl
   have hadv : (lowerToParIR p lay).advanceTick = true := rfl
   have hprog : (lowerToParIR p lay).prog = p := rfl
   have hlay : (lowerToParIR p lay).layout = lay := rfl

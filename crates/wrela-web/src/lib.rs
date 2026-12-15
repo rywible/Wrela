@@ -6,6 +6,8 @@
 //! Strictly follows §1.7 (Precautionary Moral-Uncertainty & Anti-Delusion Protocol)
 //! and Option B full non-vitalist naming hygiene.
 
+pub use wrela_abi as abi;
+pub use wrela_abi::{CartridgeManifest, Field, ProbeEvaluator, Vec3Fix16};
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use flate2::Compression;

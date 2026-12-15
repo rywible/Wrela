@@ -1,5 +1,5 @@
 //! `wrela-tune`: Stratified `egg` e-graph saturation, target-aware Top-K
-//! analytical extraction, and in-process `wrela-host` auto-tuner for certified
+//! analytical extraction, and worker `wrela-host` auto-tuner for certified
 //! `.Wrela` kernels.
 //!
 //! Architecture boundary:
@@ -23,8 +23,9 @@ pub mod frontier_alg;
 pub mod frontier_geom;
 pub mod frontier_octonion;
 pub mod frontier_synth;
+pub mod generated_rules;
 pub mod gpu_miner;
-pub mod inprocess;
+pub mod compiler;
 pub mod invariant_solver;
 pub mod landauer;
 pub mod leech_pga;
@@ -55,10 +56,11 @@ pub use egraph::{
     extract_top_k_candidates, extract_top_k_candidates_for_target, CandidateKernel,
     SaturationStats,
 };
-pub use inprocess::{InProcessAdjointOutput, InProcessCompileOutput, InProcessCompiler};
+pub use compiler::{WorkerAdjointOutput, WorkerCompileOutput, WorkerCompiler};
 pub use oracle::{CertifiedWasm, OracleClient, OracleError, OracleWorker};
 pub use rvsdg::{
     CertifiedRuleEntry, DeclLayoutJson, DeclMetaJson, LeanRewriteStep, LowerTagsJson, RuleCatalog,
     RvsdgExprJson, RvsdgFnJson, RvsdgProgJson, RvsdgRegionJson, TuneDeclJson, TuneEntryJson,
     TunePassJson,
 };
+pub mod world;

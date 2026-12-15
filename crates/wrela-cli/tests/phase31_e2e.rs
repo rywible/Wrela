@@ -107,7 +107,7 @@ fn run_adjoint_wasm(
 #[test]
 fn phase31_prove_simworld_and_negative_sabotage() {
     let oracle = OracleClient::discover(None).expect("discover wrela-oracle");
-    let simworld = repo_root().join("cartridges/showcase/SimWorld.Wrela");
+    let simworld = repo_root().join("crates/wrela-cli/tests/fixtures/phase27/SimWorld.Wrela");
 
     // 1. Auto-prove SimWorld.Wrela via wrela-oracle prove-laws
     let rep = prove_world_laws_via_oracle(oracle.bin_path(), &simworld)
@@ -213,7 +213,7 @@ fn phase31_prove_simworld_and_negative_sabotage() {
 #[test]
 fn phase31_farkas_and_sos_solver_and_tamper_rejection() {
     let oracle = OracleClient::discover(None).expect("discover wrela-oracle");
-    let simworld = repo_root().join("cartridges/showcase/SimWorld.Wrela");
+    let simworld = repo_root().join("crates/wrela-cli/tests/fixtures/phase27/SimWorld.Wrela");
     let rotor_world = repo_root().join("cartridges/bench_v2/phase31_rotor_invariants.Wrela");
 
     // 1. Real world-bound Farkas & SOS certificates on `phase31_rotor_invariants.Wrela`!

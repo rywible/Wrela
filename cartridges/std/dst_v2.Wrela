@@ -7,7 +7,7 @@ world StdDstV2 {
   field accum[Lane] : i32 = 0;
 
   step mix_lane(x: i32) -> i32 {
-    ((x ^ 17) & 255) + 0
+    ((x ^ 17) & 255)
   }
 
   dynamics step_dst @tick (locality: 0, rewind: landauer) {

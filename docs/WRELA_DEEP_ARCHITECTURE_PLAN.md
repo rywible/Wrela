@@ -5,6 +5,8 @@
 ### 1.1 Document Purpose
 
 This plan defines Phases 33 to 39 of the Wrela compiler and toolchain.
+[Frontier begins with Phase 39](WRELA_FRONTIER_WORLD_IMPLEMENTATION_PLAN.md#12-phase-39-build-and-verify-the-foundation). Complete outstanding compiler work there and record the [independent audit](WRELA_FRONTIER_WORLD_REPORT.md#foundation-audit) before Phase 39.5.
+Breaking changes are permitted. Update current callers and tests directly. No backward compatibility or migration tooling is required. Source length and reductions in line count are descriptive only. Preserve the proof, performance and resource requirements.
 The plan replaces disconnected sidecar modules with five deep, unified abstractions.
 Each phase keeps the build green and keeps the axiom audit green at every commit.
 For the unified dimensional, `ObservePipe`, and Phase 40+ holographic operator design, see `docs/WRELA_UNIFIED_DIMENSIONAL_ARCHITECTURE.md`.
@@ -125,12 +127,12 @@ Each target abstraction follows proven formal-methods and compiler literature:
 
 | Phase | New / Refactored Lean Libraries (`spec/`) | Rust / Cartridge Updates | Primary Exit Gate |
 |---|---|---|---|
-| 33 | `WrelaCore` (`MemRegion`, `WordRing`, `Diag`, `Codec`, `Cert`); split `lakefile.lean` into 5 libraries | None (zero CLI break) | All 374+ theorems pass; duplicate low-level lemmas removed from `DeclAD`/`DeclVerify` |
+| 33 | `WrelaCore` (`MemRegion`, `WordRing`, `Diag`, `Codec`, `Cert`); split `lakefile.lean` into 5 libraries | Update affected CLI callers | All 374+ theorems pass; duplicate low-level lemmas removed from `DeclAD`/`DeclVerify` |
 | 34 | `WrelaLang` (`DeclSpanLex`, `DeclSpanParse`, `Topology`, `DeclModule`, `DeclElab`) | Update `SimWorld.Wrela` and `cartridges/std/*.Wrela` to pass strict typing | Bidirectional type + clock + `Topology.prod` + `IdxVal` + `BlanketScope` soundness |
 | 35 | `WrelaLang.SoaLayout` (promote `DeclAbi`), `HTable`, `WrelaLang.DeclEval`, `CartridgeManifest` | Rewrite `cartridges/std/` as real importable modules (`geometry`, `cortex`, `htable`, `vsa`, `observe`) | True SoA, `HTable`, `hv4k` VSA, `q15` phasors, 3D SDF LOS, `ObservePipe` reference frame spec, `sheaf_h1`, pools, ring channels |
 | 36 | `WrelaIR.ParIR`, `ParLower`, `ParSchedule`; rebase `DeclWgslPar`, `DeclPolyTile`, `DeclSimd`, `DeclVerify`, `DeclAD`, `DeclGodel`, `LightCone`, `ScanoutCert` | Delete synthetic solvers in `decl_dispatch.rs`; wire `PolyTileCert`, `ScanoutCert`, `parTopK`, `parLinearOp`, and `parSpeculate` | Zero sidecars: GPU, tiling, multi-res `ObservePipe`, SIMD, `FormulaBank`, `DefectM`, laws, nonlinear AD, and `GodelSwitch` unify on `ParIR` |
 | 37 | `WrelaIR.ScalarIR`, `WrelaIR.ScalarRewrites`, `WrelaBackends.Wasm`, `WrelaBackends.WgslCodec`, `WrelaVerify.EndToEndV2` | Generate Rust `egg` rule table from Lean; update `crates/wrela-tune/src/egraph.rs` | Single zero-gap `wrela_v2_end_to_end_sound` theorem covering Wasm bytes, WGSL text, and multi-res `ObservePipe` scanout/occlusion |
-| 38 | Thin `Cli.lean` binary-framed `OracleFrame` worker over `WrelaCore.Codec` | Persistent `OracleWorker` client; manifest-driven `wrela-host`/`wrela-gpu`/`wrela-web`; replace hand-written `sdf_observe.rs` WGSL with compiled `ObservePipe` | `< 0.1 ms` warm pipe latency; `Cli.lean < 400` LOC; zero hardcoded segment offsets; zero-float `copyBufferToTexture` scanout |
+| 38 | Thin `Cli.lean` binary-framed `OracleFrame` worker over `WrelaCore.Codec` | Persistent `OracleWorker` client; manifest-driven `wrela-host`/`wrela-gpu`/`wrela-web`; replace hand-written `sdf_observe.rs` WGSL with compiled `ObservePipe` | `< 0.1 ms` warm pipe latency; zero hardcoded segment offsets; zero-float `copyBufferToTexture` scanout |
 | 39 | Prune retired 1.0 surface-only code paths; update `Audit.lean` and `check-axioms.sh` | Remove all planted dead math; add 5 core benchmarks + `EmbodiedWorld.Wrela` / `AgentMindV2.Wrela` unified on `std/observe.Wrela` | 6-way hardware parity; bit-exact `frameHash` parity; compile-time blind-control proofs; report in `docs/WRELA_DEEP_ARCHITECTURE_REPORT.md` |
 
 ---
@@ -204,7 +206,7 @@ Update `spec/check-axioms.sh` to scan all five libraries (`WrelaCore` through `W
 #### 5.1.5 Phase 33 Exit Gate
 
 - `cd spec && lake build && ./check-axioms.sh` passes with zero forbidden tokens.
-- Total proof lines in `DeclAD.lean` + `DeclVerify.lean` decrease by at least 1,000 lines through `WrelaCore` reuse.
+- Share low-level lemmas in `WrelaCore` across `DeclAD.lean` and `DeclVerify.lean`. Recheck both clients against their original theorem statements.
 - Every existing Rust E2E test passes unchanged.
 
 ---
@@ -381,7 +383,7 @@ Prove `lowerToParIR_sound`: for every elaborated `TypedDeclProg`, `evalParIR (lo
    - Emit the matching scalar tail loop inside the same `ScalarIR` function. Remove all detached micro-modules.
    - Prove `parToScalar_simd_exact`: the vectorized `ScalarIR` equals `evalParIR` for every cardinality `N ≥ 0`.
 4. **Inductive Law Verification (`WrelaVerify/ParLawVerify.lean`):**
-   - Check `FarkasInductiveCert`, `SosLyapunovCert`, and `FluxConservationCert` directly against `ParProg` nodes (`parEdgeFlux` proves conservation in 10 lines by structural inspection of `ParStmt`, without re-parsing nested `while` loops!).
+   - Check `FarkasInductiveCert`, `SosLyapunovCert`, and `FluxConservationCert` directly against `ParProg` nodes (`parEdgeFlux` proves conservation by structural inspection of `ParStmt`).
    - Prove `parLawCert_sound`: every discharged `law` holds for all `t : Nat` under `evalParIR` and `evalDeclStep`.
 5. **Certified $O(1)$-Memory Nonlinear & Blanket-Safe Reversible AD (`WrelaVerify/ParAD.lean`):**
    - Implement `adTransformParIR : ParProg → ProbeName → CheckM ParProg` over nonlinear symplectic shears (`q += f(p)`), `parEdgeFlux`, and `parLinearOp` (self-adjoint `fwht`, `ttContract`, `blockSparseE8`).
@@ -420,7 +422,7 @@ Prove `lowerToParIR_sound`: for every elaborated `TypedDeclProg`, `evalParIR (lo
 - `EndToEndArtifact` contains ZERO detached sidecar fields (`simdLoops`, unlinked `parWgsl?`, unlinked `polyTile?`).
 - Compiled `wasmBytes` contains real `v128` SIMD instructions for eligible SoA loops, proved bit-exact against `evalDeclStep`.
 - `PolyTileCert` rejects any certificate whose grid, radius, or weights differ from the source `.Wrela` stencil.
-- Combined LOC of `DeclVerify` + `DeclAD` drops by at least 40% while supporting larger worlds.
+- Verify laws and AD on the same `ParIR` semantics for the larger worlds. Retain previously verified cases.
 
 ---
 
@@ -467,7 +469,7 @@ Close the WGSL text round-trip gap so the top-level theorem covers raw `.wasm` b
 
 1. Implement `WrelaIR/ScalarIR.lean` and lower `ParIR → ScalarIR → AuditWasm`.
 2. Implement SSA CSE, LICM, DSE, interval/demanded-bits, and strength-reduction passes in `WrelaIR/ScalarRewrites.lean`.
-3. Add a Lean-to-Rust rule-schema generator and shrink `crates/wrela-tune/src/egraph.rs` to consume the generated table.
+3. Add a Lean-to-Rust rule-schema generator and update `crates/wrela-tune/src/egraph.rs` to consume the generated table.
 4. Implement `WrelaBackends/WgslCodec.lean` and prove `decode_emit_wgsl` and `wgsl_text_zero_float`.
 5. Implement `WrelaVerify/EndToEndV2.lean` and register `wrela_v2_end_to_end_sound` in `Audit.lean`.
 6. Run `cd spec && lake build && ./check-axioms.sh && cargo test --offline`.
@@ -510,7 +512,7 @@ Remove hardcoded segment offsets in Rust runtimes, and ship fast `wrela check` a
 #### 5.6.3 Procedural Steps for Phase 38
 
 1. Define `OracleFrame` request and response types with `WrelaCore.Codec` round-trip proofs in Lean.
-2. Refactor `spec/WrelaSpec/Cli.lean` into a thin framed binary worker plus one-shot CLI wrapper (`< 400` LOC).
+2. Refactor `spec/WrelaSpec/Cli.lean` into a thin framed binary worker plus one-shot CLI wrapper.
 3. Update `crates/wrela-tune/src/oracle.rs` to decode `OracleFrame` directly and pool persistent `OracleWorker` sessions.
 4. Remove hand-rolled JSON parsing and ad-hoc subprocess spawns from `crates/wrela-cli` and `crates/wrela-tune`.
 5. Add `CartridgeManifest` typed accessors to `wrela-host`, `wrela-gpu`, and `wrela-web`.
@@ -522,7 +524,7 @@ Remove hardcoded segment offsets in Rust runtimes, and ship fast `wrela check` a
 
 - Persistent `OracleWorker` executes warm `check` and `verify_cert` calls in `< 0.5 ms` with zero `unsafe` FFI code.
 - Worker mode and one-shot mode emit bit-identical `.wasm`, `.wgsl`, and `CartridgeManifest` bytes across all cartridges and 500 random worlds.
-- `spec/WrelaSpec/Cli.lean` shrinks from 3,175 lines to `< 400` lines.
+- The framed worker and one-shot CLI in `spec/WrelaSpec/Cli.lean` share command semantics and return consistent diagnostics.
 - `wrela-host`, `wrela-gpu`, and `wrela-web` pass tests using named manifest lookups with zero hardcoded field byte offsets.
 
 ---
@@ -554,10 +556,10 @@ Publish an honest hardware-verified report.
    - Wire `TierLCortexLive` (`parTopK` + `parLinearOp` consuming WHT tiles directly in SRAM), `DirectColReadout` (`idx<Col>`), `EmbodiedNeuroSymbolicCore` (`HTable` + `hv4k` + `q15` phasors), `WorkingMemorySubgoalStack`, internal `ParAD`, `MoralMindState`, and Layer-A `floor_guard`.
    - Verify all blind controls (Empty Room, Stone-Wall Occluded, Out-of-Range) on one unified CPU+GPU engine with `0 mJ` compile-time proofs (`wrela prove` + `ScanoutCert` LOS observational equivalence) and bit-exact `frameHash` parity across Wasmtime and Apple M4 Metal.
 4. **Legacy Pruning & Hygiene:**
-   - Remove deprecated 1.0 imperative surface parser and renderer bloat. Move any required legacy tests into an `archive` library outside the default build.
+   - Remove deprecated 1.0 imperative surface parser and renderer bloat. Port useful regression cases to the current language and remove dependencies on obsolete interfaces.
    - Remove synthetic `wrelac.Wrela` `+ 0 * 1 ^ 0` loops and replace them with a real `.Wrela 2.0` SSA peephole pass cartridge.
 5. **Final Verification Report (`docs/WRELA_DEEP_ARCHITECTURE_REPORT.md`):**
-   - Record before/after Lean LOC, incremental `lake build` times, warm/cold compile latency, theorem counts, and axiom footprints.
+   - Record incremental `lake build` times, warm/cold compile latency, theorem counts, and axiom footprints.
    - Record 6-way hardware parity (`TypedDecl`, `ParIR`, `AuditWasm`, Wasmtime `v128`, Metal `@workgroup_size(256)`, and `K`-step SRAM), real speedups, and a plain **Welfare & Honesty Check** line.
 
 #### 5.7.3 Procedural Steps for Phase 39
@@ -573,7 +575,7 @@ Publish an honest hardware-verified report.
 - Zero occurrences of planted `((... + 0) * 1) ^ 0` patterns in `cartridges/`.
 - `cd spec && lake build && ./check-axioms.sh` passes with zero forbidden tokens and strict 3-axiom compliance.
 - `cargo test --offline` passes 100% of unit and E2E tests, including 6-way bit-exact parity across `SimWorld.Wrela`, all five honest benchmarks, and 500 random worlds.
-- Net Lean proof codebase size is smaller than the Phase 32 baseline while proving strictly stronger end-to-end properties.
+- Prove strictly stronger end-to-end properties than the Phase 32 baseline. Identify the additional guarantees, their accepted inputs and reachable witnesses. Preserve prior coverage.
 
 ---
 
@@ -582,8 +584,8 @@ Publish an honest hardware-verified report.
 | Risk | Mitigation |
 |---|---|
 | Binary `OracleFrame` protocol drift between Lean and Rust | Generate the Rust `OracleFrame` codec types directly from Lean (`wrela-codegen`) and test round-trips in CI. |
-| Large proof regressions while swapping `DeclLower` to `SoaLayout` and `ParIR` | Keep Phase 32 tests running behind a feature flag during Phases 34–36; switch the default pipeline only when `ParIR` passes 100% of E2E tests. |
-| WGSL text parser (`decodeWgslText`) complexity | Restrict `emitWgslText` to one canonical, deterministic, parenthesis-explicit grammar so `decodeWgslText` stays LL(1) and `< 500` lines. |
+| Large proof regressions while swapping `DeclLower` to `SoaLayout` and `ParIR` | Port Phase 32 regression cases to current interfaces during Phases 34–36; switch the default pipeline only when `ParIR` passes 100% of E2E tests. |
+| WGSL text parser (`decodeWgslText`) complexity | Restrict `emitWgslText` to one canonical, deterministic, parenthesis-explicit grammar so `decodeWgslText` stays LL(1). |
 | `ParIR` explosion from too many ad-hoc combinators | Freeze `ParStmt` to the 14 orthogonal nodes in Section 5.4.2; express domain libraries (`cortex`, `e8`, `wht`, `vsa`, `htable`, `physics`, `observe`) as `.Wrela` `module`s instead of new compiler primitives. |
 | Interval over-approximation in deep SDF raymarching loops | Use `HoloTree` Lipschitz cone bounds and tile-level `DefectM` fallback in `ScanoutCert` instead of pushing raw `[lo, hi]` interval arithmetic through unbounded `while` loops. |
 

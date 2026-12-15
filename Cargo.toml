@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/wrela-abi",
     "crates/wrela-host",
     "crates/wrela-exec",
     "crates/wrela-tune",
@@ -27,3 +28,7 @@ naga = { version = "24", features = ["wgsl-in"] }
 pollster = "0.4"
 flate2 = "1.1.10"
 sha2 = "0.10.9"
+
+# The formula codec integration test measures real-time per-block throughput.
+[profile.test.package.wrela-flash]
+opt-level = 3

@@ -17,6 +17,9 @@ use wasmtime::{
     Store, Val, ValType,
 };
 
+pub use wrela_abi as abi;
+pub use wrela_abi::{CartridgeManifest, Field, ProbeEvaluator, Vec3Fix16};
+mod cartridge;
 pub mod landauer_godel;
 pub use landauer_godel::{
     CheckpointPebble, DeclGodelSwapReport, GodelSwapReport, LandauerRewindLog, LayerAConfig,
@@ -506,6 +509,7 @@ impl WrelaModule {
             return Err(HostError::MemoryTooSmall { actual, needed });
         }
         Ok(WrelaInstance {
+            manifest: None,
             engine: self.engine.clone(),
             store,
             instance,
@@ -518,6 +522,7 @@ impl WrelaModule {
 /// Live pooled `.Wrela` cartridge instance with zero-copy segment handles and
 /// microsecond state snapshot/restore helpers.
 pub struct WrelaInstance {
+    manifest: Option<(CartridgeManifest, wasmtime::TypedFunc<i32, i32>)>,
     engine: Engine,
     store: Store<()>,
     instance: Instance,

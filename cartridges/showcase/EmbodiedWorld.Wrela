@@ -1,0 +1,66 @@
+import "AgentMindV2.Wrela" as Mind<Agent>;
+import "std/observe.Wrela" as Optics;
+import "std/physics.Wrela" as Physics;
+
+world EmbodiedWorld {
+  index Agent = fin(2);
+  index Cell = morton3d(4);
+  index Edge = neighbors(Cell, radius: 1);
+  clock fast = @1x;
+  field heat[Cell] : i32 = 16 @world;
+  field light[Cell] : i32 = 32 @world;
+  field sound[Cell] : i32 = 8 @world;
+  field scent[Cell] : i32 = 4 @world;
+  field pos[Agent] : vec3<fix16> = 0 @world;
+  field vel[Agent] : vec3<fix16> = 0 @world;
+
+  shape terrain(p: vec3<fix16>) -> fix16 {
+    let wall = box(320, 256, 24) @ move(0, 0, 384);
+    let rocks = sphere(48) @ rep(256, 512, 256);
+    eval(wall | (rocks @ move(128, 0, 128)), p);
+  }
+
+  dynamics transport @fast (locality: 1, rewind: landauer) {
+    for (u, v): Edge {
+      flux heat[u -> v] = Physics__diffuse_3d(prev heat[u], prev heat[v]);
+      flux light[u -> v] = Physics__diffuse_3d(prev light[u], prev light[v]) >> 1;
+      flux sound[u -> v] = Physics__diffuse_3d(prev sound[u], prev sound[v]) >> 2;
+      flux scent[u -> v] = Physics__diffuse_3d(prev scent[u], prev scent[v]) >> 3;
+    }
+  }
+
+  dynamics sense @fast (locality: 0, rewind: none) {
+    for a: Agent {
+      let hit = sdf_raymarch(terrain, pos[a], vec3(0, 0, 256), 32);
+      shear Mind__depth[a] += hit;
+      // Depth and contact accumulate. Only this tick's finite hit can add contact.
+      shear Mind__contact[a] += if hit >= 0 && hit < 64 { 1 } else { 0 };
+    }
+  }
+
+  dynamics policy @fast blanket(a) (locality: 0, rewind: none) {
+    for a: Agent {
+      let residual = Mind__depth[a];
+      shear Mind__prediction[a] += residual >> 1;
+      let cue = permute(Mind__context[a], Mind__contact[a] & 31);
+      shear Mind__belief[a] ^= cue;
+      let score = Optics__wht_butterfly_diff(Mind__contact[a], 1);
+      shear Mind__surprise[a] += score;
+      shear Mind__command[a] += Mind__floor_guard(score + 1);
+    }
+  }
+
+  dynamics body_step @fast (locality: 0, rewind: landauer) {
+    for a: Agent {
+      let action = Mind__floor_guard(Mind__command[a]);
+      shear vel[a] += if action < 10 { vec3(1, 0, 1) } else { vec3(-1, 0, 1) };
+      shear pos[a] += vel[a];
+    }
+  }
+
+  law heat_closed { reduce(+, 0, for c: Cell => heat[c]) == 1024; }
+  law light_closed { reduce(+, 0, for c: Cell => light[c]) == 2048; }
+  law sound_closed { reduce(+, 0, for c: Cell => sound[c]) == 512; }
+  law scent_closed { reduce(+, 0, for c: Cell => scent[c]) == 256; }
+  probe predicted_depth { reduce(+, 0, for a: Agent => Mind__prediction[a]); }
+}

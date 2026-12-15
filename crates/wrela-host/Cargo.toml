@@ -6,4 +6,6 @@ license.workspace = true
 description = "Deterministic Wasmtime host runtime for .Wrela certified WebAssembly cartridges"
 
 [dependencies]
+wrela-abi = { path = "../wrela-abi" }
 wasmtime.workspace = true
+serde_json.workspace = true

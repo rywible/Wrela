@@ -238,6 +238,12 @@ def shadePixelCoarseUpscale (sdf : Int → Int → Int → Int) (pose : Pga16Mot
     (ox oy oz : Int) (w h x y : Nat) : List UInt8 :=
   shadePixelExact sdf pose ox oy oz w h ((x / 2) * 2) ((y / 2) * 2)
 
+/-- Consume interleaved RGB in a single pass. The frame length invariant
+    below excludes partial pixels for every display resolution. -/
+def mapRgb {α : Type} (f : UInt8 → UInt8 → UInt8 → α) : List UInt8 → List α
+  | r :: g :: b :: tail => f r g b :: mapRgb f tail
+  | _ => []
+
 /-- Evaluate `ObservePipe` given an arbitrary SDF closure `sdf`, `pose`, dimensions `(w, h)`,
     and certified `DefectM` tolerance `deltaLsb`:
     - When `deltaLsb == 0`: exact native resolution (`L∞ = 0` vs `evalExactFrame`).
@@ -253,15 +259,68 @@ def evalObserveWithSdf (sdf : Int → Int → Int → Int) (pose : Pga16Motor)
   let finalRgb :=
     if deltaLsb == 0 then exactRgb
     else List.zipWith (fun r c => defectMSelectByte r c deltaLsb) exactRgb coarseRgb
-  let rgbaPacked := (List.range h).flatMap fun y => (List.range w).map fun x =>
-    let (r, g, b) := shadePixelExactRGB sdf pose ox oy oz w h x y
-    packRgba8 r g b
-  let luma := (List.range h).flatMap fun y => (List.range w).map fun x =>
-    let (r, g, b) := shadePixelExactRGB sdf pose ox oy oz w h x y
-    ((r.toNat + 2 * g.toNat + b.toNat) / 4 : Int)
+  let rgbaPacked := mapRgb packRgba8 finalRgb
+  -- Agent sensing never consumes display approximation, even when a
+  -- caller requests a bounded display in the same observation.
+  let luma := mapRgb (fun r g b => ((r.toNat + 2 * g.toNat + b.toNat) / 4 : Int)) exactRgb
   let whtTiles := evalFwhtVec luma
   { width := w, height := h, rgb := finalRgb, rgbaPacked := rgbaPacked,
     whtTiles := whtTiles, frameHash := fnv1a64 finalRgb }
+
+private theorem unpack_pack (r g b : UInt8) : unpackRgb8 (packRgba8 r g b) = [r,g,b] := by
+  have hr := r.toNat_lt
+  have hg := g.toNat_lt
+  have hb := b.toNat_lt
+  simp only [unpackRgb8,packRgba8,List.cons.injEq]
+  refine ⟨?_,?_,?_,trivial⟩ <;> apply UInt8.toNat_inj.mp <;>
+    simp only [UInt32.toNat_ofNat', UInt8.toNat_ofNat'] <;> omega
+
+private theorem unpack_frame (xs : List UInt8) (full : xs.length % 3 = 0) :
+    (mapRgb packRgba8 xs).flatMap unpackRgb8 = xs := by
+  match xs with
+  | [] => rfl
+  | [_] | [_,_] => contradiction
+  | r :: g :: b :: rest =>
+    rw [mapRgb,List.flatMap_cons,unpack_pack,unpack_frame rest (by simp only [List.length_cons] at full; omega)]
+    rfl
+
+private theorem frame_length (f : Nat → Nat → List UInt8)
+    (pixels : ∀ x y, (f x y).length = 3) (w h : Nat) :
+    ((List.range h).flatMap fun y => (List.range w).flatMap fun x => f x y).length = h * (w * 3) := by
+  simp [List.length_flatMap,pixels,List.map_const', List.sum_replicate_nat]
+
+/-- The bytes copied to a display decode to exactly the RGB that was
+    hashed. The sensor transform is invariant under display tolerance. -/
+theorem observe_display_sensor (sdf : Int → Int → Int → Int) (pose : Pga16Motor)
+    (w h delta : Nat) :
+    let obs := evalObserveWithSdf sdf pose w h delta
+    obs.rgb.length = h * (w * 3) ∧ obs.rgbaPacked.flatMap unpackRgb8 = obs.rgb ∧
+    obs.frameHash = fnv1a64 (obs.rgbaPacked.flatMap unpackRgb8) ∧
+    obs.whtTiles = (evalObserveWithSdf sdf pose w h 0).whtTiles := by
+  let obs := evalObserveWithSdf sdf pose w h delta
+  have len : obs.rgb.length = h * (w * 3) := by
+    let o := pose.applyPoint 0 0 (-1024)
+    have ex := frame_length (shadePixelExact sdf pose o.1 o.2.1 o.2.2 w h) (fun _ _ => rfl) w h
+    have co := frame_length (shadePixelCoarseUpscale sdf pose o.1 o.2.1 o.2.2 w h) (fun _ _ => rfl) w h
+    dsimp only [obs,evalObserveWithSdf]
+    split
+    · exact ex
+    · rw [List.length_zipWith,ex,co,Nat.min_self]
+  have packed : obs.rgbaPacked.flatMap unpackRgb8 = obs.rgb :=
+    unpack_frame obs.rgb (by rw [len,← Nat.mul_assoc]; omega)
+  exact ⟨len, packed, by rw [packed]; rfl, rfl⟩
+
+-- Odd extents expose a real bounded pixel change. A hash-only check
+-- missed a stale exact RGBA buffer even though the RGB hashes differed.
+#guard
+  let observe := evalObserveWithSdf (sphereSdf3D 896) Pga16Motor.identity 3 3
+  let exactFrame := observe 0
+  let bounded := observe 2
+  exactFrame.frameHash == 4191931342956333479 && bounded.frameHash == 2019649610175411671 &&
+    rgbLInfDist exactFrame.rgb bounded.rgb == 2 &&
+    bounded.rgbaPacked.flatMap unpackRgb8 == bounded.rgb &&
+    exactFrame.rgbaPacked.flatMap unpackRgb8 == exactFrame.rgb &&
+    bounded.whtTiles == exactFrame.whtTiles
 
 /-- Evaluate `ObservePipe` on `(p, m, target, cert)` — strictly read-only on `m`! -/
 def evalObservePipe (p : ParProg) (_m : Mem) (target : ObserveTarget) (cert : ScanoutCert) :
@@ -842,14 +901,6 @@ theorem observePipe_occlusion_blanket_invariant
     | cons a rest ih =>
         simp only [List.flatMap_cons]
         rw [hfg a (List.mem_cons_self ..), ih (fun b hb => hfg b (List.mem_cons_of_mem _ hb))]
-  have hmapCon : ∀ {α β : Type} (xs : List α) (f g : α → β),
-      (∀ a ∈ xs, f a = g a) → xs.map f = xs.map g := by
-    intro α β xs f g hfg
-    induction xs with
-    | nil => rfl
-    | cons a rest ih =>
-        simp only [List.map_cons]
-        rw [hfg a (List.mem_cons_self ..), ih (fun b hb => hfg b (List.mem_cons_of_mem _ hb))]
   have hexactEq :
       ((List.range h).flatMap fun y => (List.range w).flatMap fun x =>
         shadePixelExact sdf1 pose orig.1 orig.2.1 orig.2.2 w h x y) =
@@ -864,42 +915,9 @@ theorem observePipe_occlusion_blanket_invariant
         shadePixelCoarseUpscale sdf2 pose orig.1 orig.2.1 orig.2.2 w h x y) :=
     hflatCon _ _ _ fun y hy => hflatCon _ _ _ fun x hx =>
       hpxCoarse x y (List.mem_range.mp hx) (List.mem_range.mp hy)
-  have hrgbaEq :
-      ((List.range h).flatMap fun y => (List.range w).map fun x =>
-        let (r, g, b) := shadePixelExactRGB sdf1 pose orig.1 orig.2.1 orig.2.2 w h x y
-        packRgba8 r g b) =
-      ((List.range h).flatMap fun y => (List.range w).map fun x =>
-        let (r, g, b) := shadePixelExactRGB sdf2 pose orig.1 orig.2.1 orig.2.2 w h x y
-        packRgba8 r g b) :=
-    hflatCon _ _ _ fun y hy => hmapCon _ _ _ fun x hx => by
-      rw [hpx x y (List.mem_range.mp hx) (List.mem_range.mp hy)]
-  have hlumaEq :
-      ((List.range h).flatMap fun y => (List.range w).map fun x =>
-        let (r, g, b) := shadePixelExactRGB sdf1 pose orig.1 orig.2.1 orig.2.2 w h x y
-        ((r.toNat + 2 * g.toNat + b.toNat) / 4 : Int)) =
-      ((List.range h).flatMap fun y => (List.range w).map fun x =>
-        let (r, g, b) := shadePixelExactRGB sdf2 pose orig.1 orig.2.1 orig.2.2 w h x y
-        ((r.toNat + 2 * g.toNat + b.toNat) / 4 : Int)) :=
-    hflatCon _ _ _ fun y hy => hmapCon _ _ _ fun x hx => by
-      rw [hpx x y (List.mem_range.mp hx) (List.mem_range.mp hy)]
   unfold evalObserveWithSdf
   dsimp only
-  change ({ width := w, height := h,
-            rgb := if (deltaLsb == 0) = true then
-              (List.range h).flatMap (fun y => (List.range w).flatMap (fun x => shadePixelExact sdf1 pose orig.1 orig.2.1 orig.2.2 w h x y))
-            else List.zipWith (fun r c => defectMSelectByte r c deltaLsb)
-              ((List.range h).flatMap (fun y => (List.range w).flatMap (fun x => shadePixelExact sdf1 pose orig.1 orig.2.1 orig.2.2 w h x y)))
-              ((List.range h).flatMap (fun y => (List.range w).flatMap (fun x => shadePixelCoarseUpscale sdf1 pose orig.1 orig.2.1 orig.2.2 w h x y))),
-            rgbaPacked := (List.range h).flatMap (fun y => (List.range w).map (fun x =>
-              let (r, g, b) := shadePixelExactRGB sdf1 pose orig.1 orig.2.1 orig.2.2 w h x y; packRgba8 r g b)),
-            whtTiles := evalFwhtVec ((List.range h).flatMap (fun y => (List.range w).map (fun x =>
-              let (r, g, b) := shadePixelExactRGB sdf1 pose orig.1 orig.2.1 orig.2.2 w h x y; ((r.toNat + 2 * g.toNat + b.toNat) / 4 : Int)))),
-            frameHash := fnv1a64 (if (deltaLsb == 0) = true then
-              (List.range h).flatMap (fun y => (List.range w).flatMap (fun x => shadePixelExact sdf1 pose orig.1 orig.2.1 orig.2.2 w h x y))
-            else List.zipWith (fun r c => defectMSelectByte r c deltaLsb)
-              ((List.range h).flatMap (fun y => (List.range w).flatMap (fun x => shadePixelExact sdf1 pose orig.1 orig.2.1 orig.2.2 w h x y)))
-              ((List.range h).flatMap (fun y => (List.range w).flatMap (fun x => shadePixelCoarseUpscale sdf1 pose orig.1 orig.2.1 orig.2.2 w h x y)))) } : ObserveFrameResult) = _
-  rw [hexactEq, hcoarseEq, hrgbaEq, hlumaEq]
+  rw [hexactEq, hcoarseEq]
 
 private theorem norm3D_ge_z (x y z : Int) : z.natAbs ≤ norm3D x y z := by
   unfold norm3D isqrt
@@ -956,8 +974,7 @@ theorem observePipe_stone_wall_blind_control (hiddenX hiddenY hiddenZ : Int)
 /-- Unified `WrelaCore.CertChecker` instance for `(ParProg × ObserveTarget, ScanoutCert)`:
     proves REAL `evalParIR` read-only state non-interference, `≤ 16 KB` SRAM budget, exact RGB
     buffer sizing, AND `L∞ ≤ deltaLsb` `DefectM` accuracy! -/
-instance : CertChecker (ParProg × ObserveTarget) ScanoutCert where
-  check goal cert := checkScanoutCert goal.1 goal.2 cert
+instance : CertGoal (ParProg × ObserveTarget) where
   Valid goal :=
     ∃ cert,
       checkScanoutCert goal.1 goal.2 cert = true ∧
@@ -969,6 +986,9 @@ instance : CertChecker (ParProg × ObserveTarget) ScanoutCert where
         obs.rgb.length = 3 * goal.2.width * goal.2.height ∧
         rgbLInfDist obs.rgb (evalObserveWithSdf (resolveObserveSdf goal.1.prog goal.2.shapeName)
           goal.2.pose goal.2.width goal.2.height 0).rgb ≤ cert.deltaLsb)
+
+instance : CertChecker (ParProg × ObserveTarget) ScanoutCert where
+  check goal cert := checkScanoutCert goal.1 goal.2 cert
   sound goal cert h := by
     have hsram := observePipe_sram_budget goal.1 goal.2 cert h
     refine ⟨cert, h, Nat.le_trans hsram.1 hsram.2,

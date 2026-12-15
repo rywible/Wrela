@@ -354,8 +354,8 @@
     let seed3: i32 = input[12];
 
     // Algebraic seed mixing (RVSDG-optimizable under compileProd schedules)
-    let mix_a: i32 = ((seed0 * 4) + (seed0 * 4)) ^ ((seed1 + 0) & 255);
-    let mix_b: i32 = ((seed2 * 2) + (seed2 * 2)) + ((seed3 ^ 0) & 255);
+    let mix_a: i32 = ((seed0 * 4) + (seed0 * 4)) ^ (seed1 & 255);
+    let mix_b: i32 = ((seed2 * 2) + (seed2 * 2)) + (seed3 & 255);
     let lie_bit: i32 = (mix_a ^ mix_b) & 7;
     let lie_mask: i32 = 1 << lie_bit;
     let rot_lie_mask: i32 = 0;

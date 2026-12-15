@@ -3,7 +3,7 @@
 # Verifies:
 #   1. Zero forbidden TCB constructs (sorry, admit, axiom, constant, Float,
 #      Float32, FloatArray, native_decide, unsafe, partial, opaque, extern,
-#      implemented_by) in non-comment Lean code across ALL spec/WrelaSpec/*.lean.
+#      implemented_by) in non-comment Lean code across Wrela libraries and executables.
 #   2. spec/WrelaSpec/Audit.lean compiles cleanly with zero unexpected lines.
 #   3. Every #print axioms theorem in Audit.lean depends ONLY on a subset of
 #      {propext, Quot.sound, Classical.choice}.
@@ -12,7 +12,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"
 
-echo "[1/3] Checking TCB hygiene across all 5 libraries (WrelaCore..WrelaVerify) + WrelaSpec..."
+echo "[1/3] Checking TCB hygiene across Wrela libraries and executables..."
 python3 - <<'PY'
 import glob, re, sys
 
@@ -83,14 +83,7 @@ pat = re.compile(
     r"(?:^|[^A-Za-z0-9_])(sorry|admit|axiom|constant|native_decide|Float|Float32|FloatArray|unsafe|partial|opaque|extern|implemented_by)(?:[^A-Za-z0-9_]|$)"
 )
 
-lib_globs = [
-    "WrelaCore.lean", "WrelaCore/**/*.lean",
-    "WrelaLang.lean", "WrelaLang/**/*.lean",
-    "WrelaIR.lean", "WrelaIR/**/*.lean",
-    "WrelaBackends.lean", "WrelaBackends/**/*.lean",
-    "WrelaVerify.lean", "WrelaVerify/**/*.lean",
-    "WrelaSpec.lean", "WrelaSpec/**/*.lean",
-]
+lib_globs = ["Wrela*.lean", "Wrela*/**/*.lean"]
 paths = sorted({p for g in lib_globs for p in glob.glob(g, recursive=True)})
 hits = []
 for path in paths:
@@ -109,7 +102,7 @@ if hits:
         print(f"FAIL: {path}:{lineno}: forbidden TCB token {tok!r}: {line}", file=sys.stderr)
     sys.exit(1)
 
-print(f"  ok: TCB hygiene clean across all {len(paths)} Lean files in WrelaCore..WrelaVerify + WrelaSpec")
+print(f"  ok: TCB hygiene clean across all {len(paths)} Lean files in the Wrela libraries and executables")
 PY
 
 echo "[2/3] Running Lean axiom audit on WrelaSpec/Audit.lean..."
@@ -152,8 +145,28 @@ if unexpected:
 
 seen = len(seen_names)
 unique_seen = len(set(seen_names))
-if seen != 534 or unique_seen != 534:
-    print(f"FAIL: expected exactly 534 unique audited theorems in Audit.lean, saw {seen} ({unique_seen} unique)", file=sys.stderr)
+# Neither a duplicate nor a different theorem with the same count can
+# replace a critical contract.
+required = {
+    "WrelaVerify.transferComponent_sound", "WrelaVerify.parLawCert_sound", "WrelaVerify.declaredSumLaw_sound",
+    "WrelaVerify.certifiedLaw_observed", "WrelaVerify.decodedWasm_commitTrace",
+    "WrelaIR.parGodelSwitch_sound", "WrelaIR.applyTuneSchedule_sem_invariant",
+    "WrelaVerify.WordCode.scalar_binary",
+    "WrelaVerify.WordCode.scalar_choose",
+    "WrelaVerify.WordCode.vector_binary",
+    "WrelaIR.ScheduledPar.no_shared_kernel",
+    "WrelaIR.WordRegion.fastBinary_eq", "WrelaIR.observe_display_sensor", "WrelaIR.WordRegion.deferred_sum",
+    "WrelaBackends.WasmRegs.run_eq", "WrelaVerify.ExecutionPlan.evalDecoded_shallow",
+    "WrelaVerify.ExecutionPlan.emitted_schedule", "WrelaVerify.ExecutionPlan.checkCommit_sound",
+    "WrelaIR.WordRegion.clockPeriod_sound", "WrelaIR.WordRegion.paired_gather", "WrelaIR.WordRegion.packed_blend", "WrelaVerify.ExecutionPlan.emitted_artifacts",
+    "WrelaIR.WordRegion.intern_resolves", "WrelaIR.WordRegion.intern_value", "WrelaBackends.wideRoot_trial",
+    "WrelaVerify.wrela_v2_end_to_end_sound",
+}
+missing = required.difference(seen_names)
+if missing:
+    sys.exit(f"FAIL: missing critical contracts {sorted(missing)}")
+if seen != 576 or unique_seen != 576:
+    print(f"FAIL: expected exactly 576 unique audited theorems in Audit.lean, saw {seen} ({unique_seen} unique)", file=sys.stderr)
     sys.exit(1)
 
 if bad:

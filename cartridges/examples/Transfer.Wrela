@@ -1,0 +1,24 @@
+// Directed edges visit each neighboring pair twice. Move one unit to the
+// right and two units of dye to the left. The clock counter is independent.
+world Transfer {
+  index Cell = fin(5);
+  index Edge = neighbors(Cell, radius: 1);
+  field heat[Cell] : i32 = 20;
+  field dye[Cell] : i32 = 10;
+  field age[Cell] : i32 = 0;
+  clock fast = @1x;
+
+  dynamics flow @fast (locality: 1, rewind: landauer) {
+    for (u, v): Edge { flux heat[u -> v] = if u < v { 1 } else { 0 }; }
+  }
+  dynamics counterflow @fast (locality: 1, rewind: landauer) {
+    for (u, v): Edge { flux dye[u -> v] = if v < u { 2 } else { 0 }; }
+  }
+  dynamics count @fast (locality: 0, rewind: landauer) {
+    for c: Cell { shear age[c] += 1; }
+  }
+
+  law closed { reduce(+, 0, for c: Cell => heat[c]) == 100; }
+  law dye_closed { reduce(+, 0, for c: Cell => dye[c]) == 50; }
+  probe variation { reduce(+, 0, for c: Cell => heat[c] * heat[c]); }
+}

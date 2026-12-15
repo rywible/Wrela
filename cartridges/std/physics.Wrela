@@ -11,4 +11,12 @@ module StdPhysics {
   step diffuse_flux(u_val: i32, v_val: i32) -> i32 {
     (u_val - v_val) >> 2
   }
+
+  // Radius-one 3D stencils visit both directions of each pair.
+  // Send floor((hot - cold) / 32) once, from hot to cold only.
+  // Divide first and handle the borrow separately to avoid i32 overflow.
+  step diffuse_3d(u_val: i32, v_val: i32) -> i32 {
+    let borrow = if (u_val & 31) < (v_val & 31) { 1 } else { 0 };
+    if u_val > v_val { (u_val >> 5) - (v_val >> 5) - borrow } else { 0 }
+  }
 }

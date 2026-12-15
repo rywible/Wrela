@@ -1,0 +1,19 @@
+world SdfRaymarch3D {
+  index Ray = fin(64);
+  clock fast = @1x;
+  field distance[Ray] : fix16 = 0;
+  entity camera[Ray] { origin: vec3<fix16>; }
+  shape scene(p: vec3<fix16>) -> fix16 {
+    let shell = box(768, 512, 768) \ sphere(480);
+    let posts = box(24, 96, 24) @ rotor(0, 0, 1, 2) @ rep(256, 256, 256);
+    eval(shell | (posts @ move(128, 0, 128)), p);
+  }
+  dynamics trace @fast (locality: 0, rewind: landauer) {
+    for r: Ray {
+      shear camera[r].origin += vec3(to_fix16(to_i32(r) - 32), 2, 0);
+      let hit = sdf_raymarch(scene, camera[r].origin, vec3(0, 0, 256), 48);
+      shear distance[r] += hit;
+    }
+  }
+  probe depth { reduce(+, 0, for r: Ray => distance[r]); }
+}

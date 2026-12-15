@@ -1,31 +1,6 @@
-/-
-  WrelaVerify.ParAD — Phase 36 Part 9: Certified $O(1)$-Memory Nonlinear & Blanket-Safe Reversible AD on `ParIR`.
-
-  Rebases Phase 31 `DeclAD` directly onto frozen 14-constructor `ParIR`:
-  - Supports nonlinear symplectic shears (`q += f(p)`), reversed `parEdgeFlux`, `parLinearOp`
-    (self-adjoint `fwht` + explicit `LinearOpAdjoint` for non-self-adjoint ops `blockSparseE8`,
-    `ttContract`, `turynLeech24`, `octSpin8`), and piecewise-linear `clamp`/ReLU adjoints via
-    wired 1-bit `LandauerTape` sign masks!
-  - Enforces `BlanketScope` strictly across EVERY `ColRef`, EVERY `SoaColumn`, AND EVERY
-    `PureKernel` / `TypedExpr` subexpression inside ALL 14 `ParStmt` constructors (zero
-    `.parReduce` or RHS-expression bypasses!):
-    - `ADMode.agentInternal (agentDom : String)`: rejects ANY statement whose target OR RHS
-      reads external `.world` physics (`E8001` diagnostic — §1.6 anti-cheat discipline!).
-    - `ADMode.offlineDistill`: strictly FORBIDDEN inside runtime `dynamics` (`E8002` diagnostic!),
-      reserved strictly for offline `FormulaBank` operator distillation!
-  - Preserves loop structure (NEVER unrolls scalar indices) and computes auxiliary memory directly
-    from `adjointStmts` + `LandauerTape` — proving genuine time-horizon-independent AND
-    domain-cardinality-independent $O(1)$ memory for reversible loops!
-
-  Kernel-checked theorems (zero `sorry`, axioms ⊆ `{propext, Quot.sound, Classical.choice}`):
-  - `parAD_reconstructs_state`
-  - `parAD_reconstructs_parStmt_lanes`
-  - `parAD_exact_jacobian`
-  - `parAD_blanket_safe`
-  - `parAD_memory_constant`
-
-  ZERO forbidden TCB tokens; axioms ⊆ `{propext, Quot.sound, Classical.choice}`.
--/
+/- ParIR reverse-plan construction, local transpose identities and tape
+   estimates. The plan describes candidate operations. It does not establish
+   a whole-program derivative or the allocation cost of an executable. -/
 import WrelaCore.Diag
 import WrelaIR.ParIR
 
@@ -338,13 +313,37 @@ def countReluTapeBits (stmts : List ParStmt) : Nat × Nat :=
 def buildAuxColumns (stmts : List ParStmt) : List String :=
   if stmts.isEmpty then [] else ["ad.accum", "ad.tape_hdr"]
 
-/-- **Main Entry Point (`adTransformParIR`)**:
-    Transforms `p : ParProg` for `probeName` under explicit `ADMode` and time horizon `horizonTicks`:
-    - Rejects `ADMode.offlineDistill` inside runtime `dynamics` (`E8002`);
-    - Rejects `ADMode.agentInternal dom` whenever ANY statement target OR RHS expression touches
-      external `.world` physics (`E8001`);
-    - Emits loop-preserving reverse-mode `ParStmt`s, explicit `LinearOpAdjoint`s, and wired
-      `LandauerTape` bit budget! -/
+/-- Both tape accounting and linear-adjoint collection descend through
+    lists with a finite budget. Reject truncation and unsupported nodes. -/
+private def adBodySupported : Nat → List ParStmt → Bool
+  | _, [] => true
+  | 0, _ => false
+  | f+1, st :: rest =>
+    adBodySupported f rest &&
+    match st with
+    | .parShear _ none dst .addEq rhs =>
+      (dst.ty == .i32 || dst.ty == .u32) &&
+      match rhs with
+      | .constInt _ | .addConst .. => true
+      | .addCol name _ | .reluClamp name .. => name != dst.colPrefix
+      | _ => false
+    | .parLinearOp .. => true
+    | .snapshot [] [] => true
+    | .clockGate .always body => adBodySupported f body
+    | _ => false
+
+private def adEligible (p : ParProg) (name : String) (mode : ADMode) : Bool :=
+  match p.prog.probes.filter (·.name == name) with
+  | [probe] =>
+    !p.stmts.isEmpty && !p.refreshHolds && adBodySupported 64 p.stmts &&
+    probe.expr.ty.isNumeric &&
+    match mode with
+    | .offlineDistill => true
+    | .agentInternal dom => typedExprWithinAgentBlanket p.prog.env dom 64 probe.expr
+  | _ => false
+
+/-- Build descriptors only for a resolved scalar objective and a fully
+    traversable program. Unsupported work must not look like a free tape. -/
 def adTransformParIR (p : ParProg) (probeName : String) (mode : ADMode)
     (isRuntimeDynamics : Bool := true) (horizonTicks : Nat := 1) : Except Diag ParADProgram :=
   let buildProg (rt : Bool) : ParADProgram :=
@@ -356,6 +355,10 @@ def adTransformParIR (p : ParProg) (probeName : String) (mode : ADMode)
       adjointStmts := adj, linearAdjoints := linAdjs,
       reluOpCount := reluCnt, tapeBitsPerStep := tapeBits,
       auxColumns := buildAuxColumns p.stmts }
+  let checked := fun rt =>
+    if adEligible p probeName mode then Except.ok (buildProg rt)
+    else Except.error ({code := "E8003", span := p.prog.span,
+                        message := "Unresolved or inaccessible scalar probe, or unsupported reverse operation"} : Diag)
   match mode with
   | .offlineDistill =>
       if isRuntimeDynamics then
@@ -366,10 +369,10 @@ def adTransformParIR (p : ParProg) (probeName : String) (mode : ADMode)
           hint := some "use ADMode.agentInternal for online blanket-safe predictive coding, or run distillation offline"
         }
       else
-        .ok (buildProg false)
+        checked false
   | .agentInternal agentDom =>
       if p.stmts.all (parStmtWithinAgentBlanket p.prog.env agentDom) then
-        .ok (buildProg isRuntimeDynamics)
+        checked isRuntimeDynamics
       else
         .error {
           code := "E8001"
@@ -707,11 +710,8 @@ theorem parAD_blanket_safe (p : ParProg) (probe : String) (agentDom : String) (r
     · cases hok
   · exact ⟨_, rfl, rfl⟩
 
-/-- **Theorem 4 (`parAD_memory_constant`)**:
-    For ANY reversible `ParProg` (`(countReluTapeBits p.stmts).2 = 0`), the computed auxiliary
-    memory footprint `adAuxMemoryBytes` is **STRICTLY CONSTANT across ALL time horizons `T1, T2 : Nat`**
-    (`O(1)` memory — ZERO checkpoint growth with `T`, computed from REAL `auxColumns` + `LandauerTape`,
-    NOT a hardcoded literal!) AND `adjointStmts.length` never unrolls domain cardinality! -/
+/-- The estimated descriptor and mask storage is independent of the
+    horizon when the admitted body records no mask bits. -/
 theorem parAD_memory_constant (p : ParProg) (probe : String) (mode : ADMode) (rt : Bool)
     (T1 T2 : Nat) (ad1 ad2 : ParADProgram)
     (hRev : (countReluTapeBits p.stmts).2 = 0)
@@ -727,6 +727,9 @@ theorem parAD_memory_constant (p : ParProg) (probe : String) (mode : ADMode) (rt
       · cases hok1
       · rename_i hrt
         simp only [hrt] at hok2
+        split at hok1 <;> try contradiction
+        rename_i hel
+        simp only [hel, ↓reduceIte] at hok2
         injection hok1 with h1; subst h1
         injection hok2 with h2; subst h2
         unfold adAuxMemoryBytes
@@ -738,6 +741,9 @@ theorem parAD_memory_constant (p : ParProg) (probe : String) (mode : ADMode) (rt
       split at hok1
       · rename_i hall
         simp only [hall, ↓reduceIte] at hok2
+        split at hok1 <;> try contradiction
+        rename_i hel
+        simp only [hel, ↓reduceIte] at hok2
         injection hok1 with h1; subst h1
         injection hok2 with h2; subst h2
         unfold adAuxMemoryBytes
@@ -756,7 +762,12 @@ private def witnessAdEnv : ElabEnv :=
 
 private def witnessAdRaw : TypedDeclProg :=
   { name := "ADTest", env := witnessAdEnv, raw := { name := "ADTest", items := [], span := Span.empty },
-    steps := [], dynamics := [], laws := [], probes := [], tests := [], span := Span.empty }
+    steps := [], dynamics := [], laws := [],
+    probes := ["loss", "distill_loss"].map fun name =>
+      { name, clk := .always, span := Span.empty, expr :=
+        .indexGet Span.empty .i32 .always (.agent "Agent") "mind_q" "Col65k"
+          (.lit Span.empty (.idx "Col65k") .always (.agent "Agent") 0) },
+    tests := [], span := Span.empty }
 
 private def witnessAdLay : SoaLayout :=
   { worldName := "ADTest", columns := [], pools := [], channels := [], htables := [],
@@ -770,7 +781,7 @@ private def witnessAdWorldCol : ColRef :=
   { colPrefix := "field.world_x", ty := .i32, dom := "Col65k", card := 65536, blanket := .world }
 
 private def witnessAdMindP : ParProg :=
-  { worldName := "ADTest", prog := witnessAdRaw, types := [], layout := witnessAdLay,
+  { worldName := "ADTest", prog := witnessAdRaw, types := [], layout := witnessAdLay, refreshHolds := false,
     stmts := [.parShear (.fin 65536) none witnessAdAgentCol .addEq (.addConst 7 .i32),
               .parLinearOp .fwht { tableName := "w", byteSize := 0 } witnessAdAgentCol witnessAdAgentCol] }
 
@@ -824,6 +835,9 @@ theorem witness_parAD_blanket_and_65k_constant_mem :
          ad1.linearAdjoints == [(.selfAdjointFwht, "field.mind_q", "field.mind_q")] &&
          checkRevStmtsNeg7 ad1.adjointStmts
      | _, _ => false) = true ∧
+    (adTransformParIR witnessAdMindP "missing" .offlineDistill false 1).isOk = false ∧
+    (adTransformParIR {witnessAdMindP with stmts := [.parTopK (.fin 2) 1 witnessAdAgentCol witnessAdAgentCol]}
+      "loss" .offlineDistill false 1).isOk = false ∧
     checkRevCoupledAddCol (reverseParStmt (.parShear (.fin 65536) none witnessAdAgentCol .addEq (.addCol "field.mind_p" .i32))) = true ∧
     (match adTransformParIR witnessAdWorldP "loss" (.agentInternal "Agent") true 1 with
      | .error d => d.code == "E8001" | .ok _ => false) = true ∧

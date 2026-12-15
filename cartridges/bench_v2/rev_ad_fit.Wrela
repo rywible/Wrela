@@ -1,0 +1,16 @@
+// Run 1,000 ticks. Each shear reads the other coordinate.
+world RevAdFit {
+  index Sample = fin(16);
+  clock fast = @1x;
+  field pos[Sample] : i32 = 12;
+  field vel[Sample] : i32 = 3;
+  field gain[Sample] : i32 = 2;
+  dynamics integrate @fast (locality: 0, rewind: landauer) {
+    for i: Sample {
+      let force = clamp((pos[i] * pos[i]) >> 4, 0, 128);
+      shear vel[i] += gain[i] - force;
+      shear pos[i] += vel[i];
+    }
+  }
+  probe loss { reduce(+, 0, for i: Sample => pos[i] * pos[i]); }
+}

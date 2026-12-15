@@ -424,12 +424,12 @@
                 state[512 + (i * 4)] = 0;
                 i = i + 1;
             }
-            state[384 + 0]  = 3;
+            state[384]  = 3;
             state[384 + 24] = 4;
             state[384 + 12] = tx;
             state[384 + 20] = ty;
             state[384 + 36] = tz;
-            state[448 + 0]  = 3;
+            state[448]  = 3;
             state[448 + 24] = 0 - 4;
             state[448 + 12] = 0 - tx;
             state[448 + 20] = 0 - ty;

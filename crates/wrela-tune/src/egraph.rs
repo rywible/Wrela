@@ -33,7 +33,7 @@ use std::str::FromStr;
 
 /// Identity swizzle vector (`bytes [0, 1, ..., 15]` little-endian), matching
 /// `idSwizzleVec` in `spec/WrelaSpec/RewriteRules.lean`.
-const ID_SWIZZLE_VEC: u128 = 0x0f0e_0d0c_0b0a_0908_0706_0504_0302_0100;
+use crate::generated_rules::GENERATED_ID_SWIZZLE_V128 as ID_SWIZZLE_VEC;
 
 /// Aggregate saturation telemetry across Tier 1 and Tier 2 e-graphs.
 #[derive(Clone, Debug, Default)]
@@ -3003,6 +3003,9 @@ pub fn extract_top_k_candidates_for_target(
     };
 
     for (fn_idx, f) in prog.fns.iter().enumerate() {
+        if prog.protects_law(f) {
+            continue;
+        }
         // Stage A: Tier 2 macro-structural
         let stage_a = saturate_region_tier2(
             &f.body,

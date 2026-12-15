@@ -21,9 +21,9 @@
 //!
 //! Rust stays 100% syntax-blind and semantics-blind on `.Wrela` source.
 
-use std::io::{BufRead, BufReader, Write};
+use wrela_tune::oracle::{Operation, OracleClient};
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::Command;
 use wrela_gpu::host::GpuContext;
 use wrela_gpu::{validate_wgsl_zero_float, WrelaGpuHost};
 use wrela_host::{MemoryLayout, WrelaHost};
@@ -587,18 +587,8 @@ fn phase24_1000_random_worlds_5way_differential_parity() {
     };
     let host = WrelaHost::with_layout(host_layout).expect("init pooled WrelaHost");
 
-    // Launch one persistent `wrela-oracle worker` process to lower + evaluate all 1,000 worlds
-    let mut child = Command::new(oracle_bin())
-        .arg("worker")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .expect("spawn wrela-oracle worker");
-    let mut stdin = child.stdin.take().unwrap();
-    let mut stdout = BufReader::new(child.stdout.take().unwrap());
-
+    let mut worker = OracleClient::discover(Some(&oracle_bin())).unwrap().spawn_worker().unwrap();
     let mut naga_verified_count = 0usize;
-    let mut line = String::new();
     struct GpuJob {
         seed: u64,
         wgsl_text: String,
@@ -616,20 +606,9 @@ fn phase24_1000_random_worlds_5way_differential_parity() {
 
     for seed in 0..(TOTAL_WORLDS as u64) {
         let (src, state_seed, input_seed, ticks) = generate_random_decl_world(seed);
-        let cmd = format!(
-            "lower-decl {} {} {} {}\n",
-            hex_encode(src.as_bytes()),
-            hex_encode(&state_seed),
-            hex_encode(&input_seed),
-            ticks
-        );
-        stdin.write_all(cmd.as_bytes()).unwrap();
-        stdin.flush().unwrap();
-
-        line.clear();
-        stdout.read_line(&mut line).unwrap();
-        let v: serde_json::Value = serde_json::from_str(line.trim())
-            .unwrap_or_else(|e| panic!("seed {seed}: invalid worker JSON: {e}; raw={line}"));
+        let options = format!("{}\n{}\n{ticks}", hex_encode(&state_seed), hex_encode(&input_seed));
+        let reply = worker.request(Operation::EvaluateDecl, src.as_bytes(), &options).unwrap();
+        let v = reply.metadata;
         assert_eq!(
             v["ok"], true,
             "seed {seed} failed lower-decl: {v}\nsource:\n{src}"
@@ -651,7 +630,7 @@ fn phase24_1000_random_worlds_5way_differential_parity() {
         let decl_hash = u64::from_str_radix(v["declStateHash"].as_str().unwrap(), 16).unwrap();
         let decl_out = hex_decode(v["declOutputHex"].as_str().unwrap());
         let decl_ret = v["declRet"].as_u64().unwrap() as u32;
-        let wasm_bytes = hex_decode(v["wasmHex"].as_str().unwrap());
+        let wasm_bytes = reply.artifact;
         let table_bytes = hex_decode(v["tableHex"].as_str().unwrap());
         let wgsl_text = v["wgsl"].as_str().unwrap().to_string();
 
@@ -726,10 +705,7 @@ fn phase24_1000_random_worlds_5way_differential_parity() {
         });
     }
 
-    let _ = stdin.write_all(b"quit\n");
-    let _ = stdin.flush();
-    let status = child.wait().unwrap();
-    assert!(status.success(), "wrela-oracle worker exited with {status}");
+    drop(worker);
     eprintln!(
         "[phase24] 1000 worlds Lean(Decl+Core+Wgsl)+Wasmtime+naga passed in {:.2}s; dispatching Metal GPU across 8 threads...",
         t_start.elapsed().as_secs_f64()

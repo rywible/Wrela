@@ -1,0 +1,11 @@
+world Split {
+ index D = fin(35);
+ clock fast = @1x;
+ field x[D] : i32 = 7;
+ field y[D] : i32 = 0;
+ dynamics accumulate @fast (locality: 0, rewind: landauer) {
+  for i: D { shear x[i] += 3; }
+  for j: D { shear y[j] += prev x[j] + x[j]; }
+ }
+ probe sum { reduce(+, 0, for k: D => y[k]); }
+}

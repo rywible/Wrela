@@ -1,0 +1,1143 @@
+/-
+  WrelaSpec.Cli — the native `wrela-oracle` executable.
+
+  Subcommands (line-delimited JSON output):
+  * `gen --seed N --count K --depth D` (depth ≤ 10000):
+    checker-sound generated programs (`genCoreProg`;
+    rendered source parses back only inside the Phase 4
+    round-trip fragment — see README limitations),
+    `coreCode` = hex of the structural `serProg`
+    serialization (inverse `deserProg` in-tree; `encProg`
+    is not used because its `pairN` recursion is
+    infeasibly deep on decoded programs), and hex
+    state/input buffers, for K seeds starting at N.
+  * `eval --source F --state S --input I`: the pipeline
+    lex → parseWithCov → desugar → elaborateComptime →
+    evalStep on the first function; reports the FNV-1a
+    `stateHash` (from `Memory`), output-segment bytes,
+    and both coverage masks.
+  * `parse-check --source F`: the formal rejection oracle
+    (accept iff the whole front pipeline succeeds).
+  * `verify --source F --wasm M --fn NAME`: audit-decode
+    the module, check exact table-byte equality, then
+    either recognize a kernel with a kernel-checked
+    equivalence proof in `Validate` (mode `proof`), or
+    run a 32-case differential suite of core vs Wasm
+    execution (mode `differential`, testing only — not a
+    proof except on the recognized kernels).
+  * `worker`: persistent stdin/stdout loop, one command
+    per line (`gen`/`eval`/`parse-check`/`verify` with
+    hex-encoded byte arguments, `quit` to exit).
+
+  Exit codes: 0 success, 1 pipeline/audit/verify failure,
+  2 usage error.
+-/
+import WrelaSpec.Validate
+import WrelaSpec.Render
+import WrelaSpec.CompileProd
+import WrelaSpec.Schedules
+import WrelaSpec.LandauerGodel
+import WrelaSpec.CompileWgsl
+import WrelaSpec.DeclRender
+import WrelaSpec.DeclCheck
+import WrelaSpec.DeclLower
+import WrelaSpec.DeclPipeline
+import WrelaSpec.DeclGodel
+import WrelaSpec.DeclSimd
+import WrelaSpec.DeclVerify
+import WrelaSpec.DeclAD
+import WrelaLang
+import WrelaIR
+import WrelaBackends
+import WrelaVerify
+
+namespace WrelaSpec
+
+/-! ## Pure helpers (hex codec, JSON, arguments) -/
+
+/-- Hex digit for a nibble value. -/
+def hexDigit (n : Nat) : Char :=
+  match n with
+  | 0 => '0'
+  | 1 => '1'
+  | 2 => '2'
+  | 3 => '3'
+  | 4 => '4'
+  | 5 => '5'
+  | 6 => '6'
+  | 7 => '7'
+  | 8 => '8'
+  | 9 => '9'
+  | 10 => 'a'
+  | 11 => 'b'
+  | 12 => 'c'
+  | 13 => 'd'
+  | 14 => 'e'
+  | 15 => 'f'
+  | _ => '0'
+
+/-- Hex value of a character, if it is a hex digit. -/
+def hexDigitVal (c : Char) : Option Nat :=
+  if 48 ≤ c.toNat ∧ c.toNat < 58 then some (c.toNat - 48)
+  else if 97 ≤ c.toNat ∧ c.toNat < 103 then some (c.toNat - 87)
+  else if 65 ≤ c.toNat ∧ c.toNat < 71 then some (c.toNat - 55)
+  else none
+
+theorem hexDigitVal_hexDigit (k : Nat) (hk : k < 16) :
+    hexDigitVal (hexDigit k) = some k := by
+  have hk16 : k = 0 ∨ k = 1 ∨ k = 2 ∨ k = 3 ∨ k = 4 ∨ k = 5 ∨ k = 6 ∨
+      k = 7 ∨ k = 8 ∨ k = 9 ∨ k = 10 ∨ k = 11 ∨ k = 12 ∨ k = 13 ∨
+      k = 14 ∨ k = 15 := by omega
+  rcases hk16 with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl |
+    rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> decide
+
+/-- Hex-encode bytes (lowercase, two digits per byte). -/
+def hexEncode (bs : List UInt8) : String :=
+  String.ofList (bs.flatMap
+    (fun b => [hexDigit (b.toNat / 16), hexDigit (b.toNat % 16)]))
+
+/-- Fuel-bounded hex decoder over character pairs. -/
+def hexDecodePairs : Nat → List Char → Option (List UInt8)
+  | _, [] => some []
+  | 0, _ :: _ => none
+  | fuel + 1, c1 :: c2 :: rest =>
+      match hexDigitVal c1, hexDigitVal c2, hexDecodePairs fuel rest with
+      | some hi, some lo, some bs =>
+          some (UInt8.ofNat (hi * 16 + lo) :: bs)
+      | _, _, _ => none
+  | _, [_] => none
+
+/-- Hex-decode a string. -/
+def hexDecode (s : String) : Option (List UInt8) :=
+  hexDecodePairs s.toList.length s.toList
+
+theorem hexDecodePairs_flatMap : ∀ (fuel : Nat) (bs : List UInt8),
+    bs.length ≤ fuel →
+    hexDecodePairs fuel
+        (bs.flatMap (fun b => [hexDigit (b.toNat / 16),
+          hexDigit (b.toNat % 16)])) =
+      some bs := by
+  intro fuel
+  induction fuel with
+  | zero =>
+      intro bs hlen
+      cases bs with
+      | nil => rfl
+      | cons b bs =>
+          simp at hlen
+  | succ fuel ih =>
+      intro bs hlen
+      cases bs with
+      | nil => rfl
+      | cons b bs =>
+          have hlen' : bs.length ≤ fuel := by
+            simp only [List.length_cons] at hlen
+            omega
+          have h1 : (b.toNat / 16) < 16 := by
+            have hb := UInt8.toNat_lt b
+            omega
+          have h2 : (b.toNat % 16) < 16 := by
+            have hb := UInt8.toNat_lt b
+            omega
+          simp only [List.flatMap_cons, List.append_assoc]
+          show hexDecodePairs (fuel + 1)
+              (hexDigit (b.toNat / 16) :: hexDigit (b.toNat % 16) ::
+                bs.flatMap (fun b => [hexDigit (b.toNat / 16),
+                  hexDigit (b.toNat % 16)])) = _
+          unfold hexDecodePairs
+          rw [hexDigitVal_hexDigit _ h1, hexDigitVal_hexDigit _ h2,
+            ih bs hlen']
+          show some (UInt8.ofNat ((b.toNat / 16) * 16 + b.toNat % 16) ::
+            bs) = some (b :: bs)
+          have hbyte : UInt8.ofNat ((b.toNat / 16) * 16 + b.toNat % 16) =
+              b := by
+            have hdm : (b.toNat / 16) * 16 + b.toNat % 16 = b.toNat := by
+              rw [Nat.mul_comm]
+              exact Nat.div_add_mod _ _
+            rw [hdm]
+            exact UInt8.ofNat_toNat
+          rw [hbyte]
+
+theorem hexDecode_hexEncode (bs : List UInt8) :
+    hexDecode (hexEncode bs) = some bs := by
+  have hlen2 : (bs.flatMap (fun b => [hexDigit (b.toNat / 16),
+        hexDigit (b.toNat % 16)])).length = 2 * bs.length := by
+    induction bs with
+    | nil => rfl
+    | cons b bs ih =>
+        simp only [List.flatMap_cons, List.length_append,
+          List.length_cons, List.length_nil]
+        omega
+  unfold hexDecode hexEncode
+  simp only [String.toList_ofList]
+  rw [hlen2]
+  exact hexDecodePairs_flatMap _ bs (by omega)
+
+/-- Pad or truncate bytes to exactly `n` bytes. -/
+def padTo (n : Nat) (bs : ByteArray) : ByteArray :=
+  ofBytesList (List.take n ((byteList bs) ++ List.replicate n 0))
+
+/-- Build full memory from state/input buffers (table is
+    installed separately by `withTable`). -/
+def memOfBuffers (state input : ByteArray) : Mem :=
+  ⟨padTo 1024 state, padTo 1024 input, ofBytesList [],
+   padTo 1024 (ofBytesList []),
+   ofBytesList (List.replicate 256 0),
+   ofBytesList (List.replicate 256 0)⟩
+
+/-- Decimal natural parser (rejects empty/non-digit inputs
+    and values with more than 18 digits). -/
+def parseNatAux : Nat → List Char → Option Nat
+  | _, [] => some 0
+  | 0, _ :: _ => none
+  | fuel + 1, c :: rest =>
+      if h : c.toNat - 48 < 10 ∧ 48 ≤ c.toNat then
+        match parseNatAux fuel rest with
+        | some v => some ((c.toNat - 48) * 10 ^ rest.length + v)
+        | none => none
+      else none
+
+def parseNat (s : String) : Option Nat :=
+  if s.toList.length ≤ 18 then parseNatAux s.toList.length s.toList
+  else none
+
+/-- Escape one character for JSON string output. -/
+def escapeJsonChar : Char → List Char
+  | '"' => ['\\', '"']
+  | '\\' => ['\\', '\\']
+  | '\n' => ['\\', 'n']
+  | '\r' => ['\\', 'r']
+  | '\t' => ['\\', 't']
+  | c =>
+      if c.toNat < 32 then
+        ['\\', 'u', '0', '0', hexDigit (c.toNat / 16),
+         hexDigit (c.toNat % 16)]
+      else [c]
+
+/-- Escape a string for inclusion in JSON output. -/
+def escapeJson (s : String) : String :=
+  String.ofList (s.toList.flatMap escapeJsonChar)
+
+/-- `true`/`false` spelled for JSON. -/
+def boolStr : Bool → String
+  | true => "true"
+  | false => "false"
+
+/-- Look up a `--flag value` pair in an argument list. -/
+def flagVal : List String → String → Option String
+  | [], _ => none
+  | [_], _ => none
+  | x :: y :: rest, flag =>
+      if x == flag then some y else flagVal (y :: rest) flag
+
+/-- Trim ASCII whitespace (codes ≤ 32) from both ends. -/
+def trimSpaces (s : String) : String :=
+  String.ofList
+    ((s.toList.dropWhile (fun c => c.toNat ≤ 32)).reverse
+      |>.dropWhile (fun c => c.toNat ≤ 32) |>.reverse)
+
+/-! ## Pipelines (pure) -/
+
+/-- Full front pipeline: lex → parse (with coverage) →
+    desugar → elaborateComptime. -/
+def coreProgOf (source : ByteArray) : Option (CoreProg × BitVec 64) :=
+  (lex source).bind fun toks =>
+    (parseWithCov toks).bind fun (surf, gcov) =>
+      (desugar surf).bind fun core =>
+        (elaborateComptime core).map (fun p => (p.1, gcov))
+
+/-- The formal rejection oracle: accept iff the whole
+    front pipeline succeeds. -/
+def parseCheck (source : ByteArray) : Bool :=
+  (coreProgOf source).isSome
+
+/-- Result of one `evalStep` run. -/
+structure EvalOut where
+  stateHash : Nat
+  output : List UInt8
+  parserCov : Nat
+  semanticCov : Nat
+  deriving DecidableEq, Repr
+
+/-- Run the first function of the elaborated program on
+    the given state/input buffers. -/
+def evalPipeline (source state input : ByteArray) (fuel : Nat)
+    (fnName : Option String) : Option EvalOut :=
+  match coreProgOf source with
+  | none => none
+  | some (prog, gcov) =>
+    match (match fnName with
+           | some n => lookupFn prog n
+           | none => prog.fns.head?) with
+    | none => none
+    | some f =>
+      (evalStep prog f.name (withTable prog (memOfBuffers state input))
+        fuel).map (fun (mem', cov, _) =>
+        ⟨(stateHash mem').toNat, byteList (getSeg mem' .output),
+         gcov.toNat, cov.toNat⟩)
+
+def evalJson (o : EvalOut) : String :=
+  "{\"ok\":true,\"stateHash\":" ++ toString o.stateHash ++
+  ",\"output\":\"" ++ hexEncode o.output ++
+  "\",\"parserCov\":" ++ toString o.parserCov ++
+  ",\"semanticCov\":" ++ toString o.semanticCov ++ "}"
+
+/-! ## Structural `CoreProg` serializer (for `coreCode`)
+
+    Format (all multi-byte integers via `serNat`, a
+    7-bit-group varint with continuation bit, fuel-capped
+    at 20 bytes): tags are single bytes documented per
+    constructor below. This replaces `encProg`, whose
+    `pairN` recursion depth equals the encoded values
+    and overflows the native stack on decoded programs;
+    here recursion depth is AST depth. -/
+
+/-- Varint encoding with fuel (20 bytes cover < 2^140). -/
+def serNatAux : Nat → Nat → List UInt8
+  | 0, _ => [255]
+  | fuel + 1, n =>
+      if n < 128 then [UInt8.ofNat n]
+      else UInt8.ofNat (128 + n % 128) :: serNatAux fuel (n / 128)
+
+def serNat (n : Nat) : List UInt8 := serNatAux 20 n
+
+/-- Length-prefixed string encoding (char codes). -/
+def serStr (s : String) : List UInt8 :=
+  serNat s.toList.length ++
+    s.toList.map (fun c => UInt8.ofNat c.toNat)
+
+def serSeg : Segment → List UInt8
+  | .state => [0]
+  | .input => [1]
+  | .table => [2]
+  | .output => [3]
+  | .evalSeg => [4]
+  | .scratch => [5]
+
+def serSliceRef (s : SliceRef) : List UInt8 :=
+  serSeg s.seg ++ serNat s.off ++ serNat s.len ++
+    [if s.isMut then 1 else 0]
+
+/- Type tags: i8=1 u8=2 i16=3 u16=4 i32=5 i64=6 fix16=7
+   q15=8 q12=9 bam16=10 v128=11 void=12 structTy=13
+   enumTy=14 sliceTy=15. -/
+mutual
+def serTy : Ty → List UInt8
+  | .i8 => [1]
+  | .u8 => [2]
+  | .i16 => [3]
+  | .u16 => [4]
+  | .i32 => [5]
+  | .i64 => [6]
+  | .fix16 => [7]
+  | .q15 => [8]
+  | .q12 => [9]
+  | .bam16 => [10]
+  | .v128 => [11]
+  | .void => [12]
+  | .structTy fs => 13 :: serTyList fs
+  | .enumTy n ps => 14 :: serNat n ++ serTyList ps
+  | .sliceTy e m => 15 :: serTy e ++ [if m then 1 else 0]
+def serTyList : TyList → List UInt8
+  | .nil => [0]
+  | .cons t ts => 1 :: serTy t ++ serTyList ts
+end
+
+/-- Binary op tags start at 1 in declaration order. -/
+def serBinOp : BinOp → UInt8
+  | .add => 1 | .sub => 2 | .mul => 3 | .div => 4 | .rem => 5
+  | .band => 6 | .bor => 7 | .bxor => 8 | .shl => 9 | .shr => 10
+  | .eq => 11 | .ne => 12 | .lt => 13 | .gt => 14 | .le => 15
+  | .ge => 16
+
+def serUnOp : UnOp → UInt8
+  | .neg => 1 | .bnot => 2 | .lnot => 3
+
+/-- Lane op tags start at 1 in declaration order;
+    extract/insert carry a lane index. -/
+def serLaneOp : LaneOp → List UInt8
+  | .satAdd8 => [1] | .satSub8 => [2] | .satAdd16 => [3]
+  | .satSub16 => [4] | .satUAdd8 => [5] | .satUSub8 => [6]
+  | .satUAdd16 => [7] | .satUSub16 => [8] | .swizzle => [9]
+  | .dotI16 => [10] | .popcnt8 => [11] | .splat8 => [12]
+  | .splat16 => [13] | .shl8 => [14] | .shr8 => [15]
+  | .shl16 => [16] | .shr16 => [17] | .shrS8 => [18]
+  | .shrS16 => [19]
+  | .extract8 i => 20 :: serNat i
+  | .extract16 i => 21 :: serNat i
+  | .insert8 i => 22 :: serNat i
+  | .insert16 i => 23 :: serNat i
+
+/- Expression tags: lit=1 var=2 binop=3 unop=4 loadE=5
+   sizeOfE=6 alignOfE=7 offsetOfE=8 laneE=9 castE=10
+   enumMk=11 structMk=12. -/
+mutual
+def serExpr : CoreExpr → List UInt8
+  | .lit t v => 1 :: serTy t ++ serNat v.toNat
+  | .var n => 2 :: serStr n
+  | .binop t o a b =>
+      3 :: serTy t ++ [serBinOp o] ++ serExpr a ++ serExpr b
+  | .unop t o a => 4 :: serTy t ++ [serUnOp o] ++ serExpr a
+  | .loadE s i t => 5 :: serSeg s ++ serExpr i ++ serTy t
+  | .sizeOfE t => 6 :: serTy t
+  | .alignOfE t => 7 :: serTy t
+  | .offsetOfE fs i => 8 :: serTyList fs ++ serNat i
+  | .laneE o a b => 9 :: serLaneOp o ++ serExpr a ++ serExpr b
+  | .castE t a => 10 :: serTy t ++ serExpr a
+  | .enumMk t g p => 11 :: serTy t ++ serNat g ++ serExpr p
+  | .structMk t fs => 12 :: serTy t ++ serExprList fs
+def serExprList : ExprList → List UInt8
+  | .nil => [0]
+  | .cons e es => 1 :: serExpr e ++ serExprList es
+end
+
+/- Statement tags: skip=1 seq=2 assign=3 store=4
+   callStmt=5 assignComptime=6 comptimeFor=7 bakeLut=8
+   ifStmt=9 whileStmt=10 matchStmt=11 breakStmt=12
+   catchBreak=13 returnStmt=14. -/
+mutual
+def serStmt : CoreStmt → List UInt8
+  | .skip => [1]
+  | .seq a b => 2 :: serStmt a ++ serStmt b
+  | .assign n e => 3 :: serStr n ++ serExpr e
+  | .store s i t e =>
+      4 :: serSliceRef s ++ serExpr i ++ serTy t ++ serExpr e
+  | .callStmt f args r =>
+      5 :: serStr f ++ serExprList args ++ serStr r
+  | .assignComptime n f args =>
+      6 :: serStr n ++ serStr f ++ serExprList args
+  | .comptimeFor v lo hi b =>
+      7 :: serStr v ++ serNat lo ++ serNat hi ++ serStmt b
+  | .bakeLut off vals => 8 :: serNat off ++ serExprList vals
+  | .ifStmt c t e => 9 :: serExpr c ++ serStmt t ++ serStmt e
+  | .whileStmt c b => 10 :: serExpr c ++ serStmt b
+  | .matchStmt s arms d =>
+      11 :: serExpr s ++ serArmList arms ++ serStmt d
+  | .breakStmt => [12]
+  | .catchBreak b o => 13 :: serStmt b ++ serStmt o
+  | .returnStmt e => 14 :: serExpr e
+def serArmList : ArmList → List UInt8
+  | .nil => [0]
+  | .cons t b rest => 1 :: serNat t ++ serStmt b ++ serArmList rest
+end
+
+def serKind : FnKind → UInt8
+  | .pure => 0 | .step => 1 | .observe => 2 | .evalFn => 3
+  | .init => 4
+
+def serNamedTys (ps : List (String × Ty)) : List UInt8 :=
+  serNat ps.length ++
+    ps.flatMap (fun p => serStr p.1 ++ serTy p.2)
+
+/-- Serialize a whole core program. -/
+def serProg (p : CoreProg) : List UInt8 :=
+  serNat p.fns.length ++
+    p.fns.flatMap (fun f =>
+      serStr f.name ++ [serKind f.kind] ++
+      [if f.isComptime then 1 else 0] ++
+      serNamedTys f.params ++ serNamedTys f.locals ++
+      serNat f.slices.length ++
+      f.slices.flatMap serSliceRef ++
+      serStmt f.body ++ serTy f.retTy) ++
+    serNat (byteList p.tableBytes).length ++ byteList p.tableBytes
+
+/-- Retry seed search for a non-empty generated program:
+    odd seeds decode to non-zero function counts far more
+    reliably (even seeds give `(unpairN seed).1 = 0`). -/
+def findGenSeedAux : Nat → Nat → Nat → Nat
+  | 0, _, seed => seed
+  | fuel + 1, depth, seed =>
+      if 0 < (genRenderableCoreProg depth seed).fns.length then seed
+      else findGenSeedAux fuel depth (seed + 2)
+
+/-! ## `serProg` deserializer (inverse of the serializer
+    above; no round-trip theorem is claimed) -/
+
+def deserNatAux : Nat → List UInt8 → Option (Nat × List UInt8)
+  | 0, _ => none
+  | _, [] => none
+  | fuel + 1, b :: bs =>
+      if b.toNat < 128 then some (b.toNat, bs)
+      else
+        match deserNatAux fuel bs with
+        | some (v, rest) => some ((b.toNat - 128) + 128 * v, rest)
+        | none => none
+
+def deserNat (bs : List UInt8) : Option (Nat × List UInt8) :=
+  deserNatAux 20 bs
+
+def deserStr (bs : List UInt8) : Option (String × List UInt8) :=
+  match deserNat bs with
+  | some (len, rest) =>
+      if len ≤ rest.length then
+        some (String.ofList
+          ((rest.take len).map (fun b => Char.ofNat b.toNat)),
+          rest.drop len)
+      else none
+  | none => none
+
+def deserSeg : List UInt8 → Option (Segment × List UInt8)
+  | [] => none
+  | b :: bs =>
+      match b.toNat with
+      | 0 => some (.state, bs)
+      | 1 => some (.input, bs)
+      | 2 => some (.table, bs)
+      | 3 => some (.output, bs)
+      | 4 => some (.evalSeg, bs)
+      | 5 => some (.scratch, bs)
+      | _ => none
+
+def deserSliceRef : List UInt8 → Option (SliceRef × List UInt8)
+  | [] => none
+  | bs =>
+    match deserSeg bs with
+    | none => none
+    | some (seg, r1) =>
+      match deserNat r1 with
+      | none => none
+      | some (off, r2) =>
+        match deserNat r2 with
+        | none => none
+        | some (len, mb :: r4) =>
+            some (⟨seg, off, len, mb.toNat != 0⟩, r4)
+        | some (_, []) => none
+
+mutual
+def deserTy : Nat → List UInt8 → Option (Ty × List UInt8)
+  | 0, _ => none
+  | _, [] => none
+  | fuel + 1, b :: bs =>
+      match b.toNat with
+      | 1 => some (.i8, bs)
+      | 2 => some (.u8, bs)
+      | 3 => some (.i16, bs)
+      | 4 => some (.u16, bs)
+      | 5 => some (.i32, bs)
+      | 6 => some (.i64, bs)
+      | 7 => some (.fix16, bs)
+      | 8 => some (.q15, bs)
+      | 9 => some (.q12, bs)
+      | 10 => some (.bam16, bs)
+      | 11 => some (.v128, bs)
+      | 12 => some (.void, bs)
+      | 13 => match deserTyList fuel bs with
+              | some (fs, r) => some (.structTy fs, r)
+              | none => none
+      | 14 => match deserNat bs with
+              | some (n, r) =>
+                  match deserTyList fuel r with
+                  | some (ps, r2) => some (.enumTy n ps, r2)
+                  | none => none
+              | none => none
+      | 15 => match deserTy fuel bs with
+              | some (e, mb :: r) =>
+                  some (.sliceTy e (mb.toNat != 0), r)
+              | _ => none
+      | _ => none
+def deserTyList : Nat → List UInt8 → Option (TyList × List UInt8)
+  | _, [] => none
+  | _, 0 :: bs => some (.nil, bs)
+  | fuel + 1, 1 :: bs =>
+      match deserTy fuel bs with
+      | some (t, r) =>
+          match deserTyList fuel r with
+          | some (ts, r2) => some (.cons t ts, r2)
+          | none => none
+      | none => none
+  | _, _ => none
+end
+
+def deserBinOp : UInt8 → Option BinOp
+  | 1 => some .add | 2 => some .sub | 3 => some .mul
+  | 4 => some .div | 5 => some .rem | 6 => some .band
+  | 7 => some .bor | 8 => some .bxor | 9 => some .shl
+  | 10 => some .shr | 11 => some .eq | 12 => some .ne
+  | 13 => some .lt | 14 => some .gt | 15 => some .le
+  | 16 => some .ge
+  | _ => none
+
+def deserUnOp : UInt8 → Option UnOp
+  | 1 => some .neg | 2 => some .bnot | 3 => some .lnot
+  | _ => none
+
+def deserLaneOp : List UInt8 → Option (LaneOp × List UInt8)
+  | [] => none
+  | b :: bs =>
+      match b.toNat with
+      | 1 => some (.satAdd8, bs)
+      | 2 => some (.satSub8, bs)
+      | 3 => some (.satAdd16, bs)
+      | 4 => some (.satSub16, bs)
+      | 5 => some (.satUAdd8, bs)
+      | 6 => some (.satUSub8, bs)
+      | 7 => some (.satUAdd16, bs)
+      | 8 => some (.satUSub16, bs)
+      | 9 => some (.swizzle, bs)
+      | 10 => some (.dotI16, bs)
+      | 11 => some (.popcnt8, bs)
+      | 12 => some (.splat8, bs)
+      | 13 => some (.splat16, bs)
+      | 14 => some (.shl8, bs)
+      | 15 => some (.shr8, bs)
+      | 16 => some (.shl16, bs)
+      | 17 => some (.shr16, bs)
+      | 18 => some (.shrS8, bs)
+      | 19 => some (.shrS16, bs)
+      | 20 => match deserNat bs with
+              | some (i, r) => some (.extract8 i, r)
+              | none => none
+      | 21 => match deserNat bs with
+              | some (i, r) => some (.extract16 i, r)
+              | none => none
+      | 22 => match deserNat bs with
+              | some (i, r) => some (.insert8 i, r)
+              | none => none
+      | 23 => match deserNat bs with
+              | some (i, r) => some (.insert16 i, r)
+              | none => none
+      | _ => none
+
+mutual
+def deserExpr : Nat → List UInt8 → Option (CoreExpr × List UInt8)
+  | 0, _ => none
+  | _, [] => none
+  | fuel + 1, b :: bs =>
+      match b.toNat with
+      | 1 => match deserTy fuel bs with
+             | some (t, r) =>
+                 match deserNat r with
+                 | some (v, r2) =>
+                     some (.lit t (BitVec.ofNat 128 v), r2)
+                 | none => none
+             | none => none
+      | 2 => match deserStr bs with
+             | some (n, r) => some (.var n, r)
+             | none => none
+      | 3 => match deserTy fuel bs with
+             | some (t, o :: r) =>
+                 match deserBinOp o with
+                 | some op =>
+                     match deserExpr fuel r with
+                     | some (a, r2) =>
+                         match deserExpr fuel r2 with
+                         | some (b2, r3) => some (.binop t op a b2, r3)
+                         | none => none
+                     | none => none
+                 | none => none
+             | _ => none
+      | 4 => match deserTy fuel bs with
+             | some (t, o :: r) =>
+                 match deserUnOp o with
+                 | some op =>
+                     match deserExpr fuel r with
+                     | some (a, r2) => some (.unop t op a, r2)
+                     | none => none
+                 | none => none
+             | _ => none
+      | 5 => match deserSeg bs with
+             | some (s, r) =>
+                 match deserExpr fuel r with
+                 | some (i, r2) =>
+                     match deserTy fuel r2 with
+                     | some (t, r3) => some (.loadE s i t, r3)
+                     | none => none
+                 | none => none
+             | none => none
+      | 6 => match deserTy fuel bs with
+             | some (t, r) => some (.sizeOfE t, r)
+             | none => none
+      | 7 => match deserTy fuel bs with
+             | some (t, r) => some (.alignOfE t, r)
+             | none => none
+      | 8 => match deserTyList fuel bs with
+             | some (fs, r) =>
+                 match deserNat r with
+                 | some (i, r2) => some (.offsetOfE fs i, r2)
+                 | none => none
+             | none => none
+      | 9 => match deserLaneOp bs with
+             | some (o, r) =>
+                 match deserExpr fuel r with
+                 | some (a, r2) =>
+                     match deserExpr fuel r2 with
+                     | some (b2, r3) => some (.laneE o a b2, r3)
+                     | none => none
+                 | none => none
+             | none => none
+      | 10 => match deserTy fuel bs with
+              | some (t, r) =>
+                  match deserExpr fuel r with
+                  | some (a, r2) => some (.castE t a, r2)
+                  | none => none
+              | none => none
+      | 11 => match deserTy fuel bs with
+              | some (t, r) =>
+                  match deserNat r with
+                  | some (g, r2) =>
+                      match deserExpr fuel r2 with
+                      | some (p, r3) => some (.enumMk t g p, r3)
+                      | none => none
+                  | none => none
+              | none => none
+      | 12 => match deserTy fuel bs with
+              | some (t, r) =>
+                  match deserExprList fuel r with
+                  | some (fs, r2) => some (.structMk t fs, r2)
+                  | none => none
+              | none => none
+      | _ => none
+def deserExprList : Nat → List UInt8 →
+    Option (ExprList × List UInt8)
+  | _, [] => none
+  | _, 0 :: bs => some (.nil, bs)
+  | fuel + 1, 1 :: bs =>
+      match deserExpr fuel bs with
+      | some (e, r) =>
+          match deserExprList fuel r with
+          | some (es, r2) => some (.cons e es, r2)
+          | none => none
+      | none => none
+  | _, _ => none
+end
+
+mutual
+def deserStmt : Nat → List UInt8 → Option (CoreStmt × List UInt8)
+  | 0, _ => none
+  | _, [] => none
+  | fuel + 1, b :: bs =>
+      match b.toNat with
+      | 1 => some (.skip, bs)
+      | 2 => match deserStmt fuel bs with
+             | some (a, r) =>
+                 match deserStmt fuel r with
+                 | some (b2, r2) => some (.seq a b2, r2)
+                 | none => none
+             | none => none
+      | 3 => match deserStr bs with
+             | some (n, r) =>
+                 match deserExpr fuel r with
+                 | some (e, r2) => some (.assign n e, r2)
+                 | none => none
+             | none => none
+      | 4 => match deserSliceRef bs with
+             | some (s, r) =>
+                 match deserExpr fuel r with
+                 | some (i, r2) =>
+                     match deserTy fuel r2 with
+                     | some (t, r3) =>
+                         match deserExpr fuel r3 with
+                         | some (e, r4) => some (.store s i t e, r4)
+                         | none => none
+                     | none => none
+                 | none => none
+             | none => none
+      | 5 => match deserStr bs with
+             | some (f, r) =>
+                 match deserExprList fuel r with
+                 | some (args, r2) =>
+                     match deserStr r2 with
+                     | some (res, r3) => some (.callStmt f args res, r3)
+                     | none => none
+                 | none => none
+             | none => none
+      | 6 => match deserStr bs with
+             | some (n, r) =>
+                 match deserStr r with
+                 | some (f, r2) =>
+                     match deserExprList fuel r2 with
+                     | some (args, r3) =>
+                         some (.assignComptime n f args, r3)
+                     | none => none
+                 | none => none
+             | none => none
+      | 7 => match deserStr bs with
+             | some (v, r) =>
+                 match deserNat r with
+                 | some (lo, r2) =>
+                     match deserNat r2 with
+                     | some (hi, r3) =>
+                         match deserStmt fuel r3 with
+                         | some (b2, r4) =>
+                             some (.comptimeFor v lo hi b2, r4)
+                         | none => none
+                     | none => none
+                 | none => none
+             | none => none
+      | 8 => match deserNat bs with
+             | some (off, r) =>
+                 match deserExprList fuel r with
+                 | some (vals, r2) => some (.bakeLut off vals, r2)
+                 | none => none
+             | none => none
+      | 9 => match deserExpr fuel bs with
+             | some (c, r) =>
+                 match deserStmt fuel r with
+                 | some (t, r2) =>
+                     match deserStmt fuel r2 with
+                     | some (e, r3) => some (.ifStmt c t e, r3)
+                     | none => none
+                 | none => none
+             | none => none
+      | 10 => match deserExpr fuel bs with
+              | some (c, r) =>
+                  match deserStmt fuel r with
+                  | some (b2, r2) => some (.whileStmt c b2, r2)
+                  | none => none
+              | none => none
+      | 11 => match deserExpr fuel bs with
+              | some (s, r) =>
+                  match deserArmList fuel r with
+                  | some (arms, r2) =>
+                      match deserStmt fuel r2 with
+                      | some (d, r3) => some (.matchStmt s arms d, r3)
+                      | none => none
+                  | none => none
+              | none => none
+      | 12 => some (.breakStmt, bs)
+      | 13 => match deserStmt fuel bs with
+              | some (b2, r) =>
+                  match deserStmt fuel r with
+                  | some (o, r2) => some (.catchBreak b2 o, r2)
+                  | none => none
+              | none => none
+      | 14 => match deserExpr fuel bs with
+              | some (e, r) => some (.returnStmt e, r)
+              | none => none
+      | _ => none
+def deserArmList : Nat → List UInt8 → Option (ArmList × List UInt8)
+  | _, [] => none
+  | _, 0 :: bs => some (.nil, bs)
+  | fuel + 1, 1 :: bs =>
+      match deserNat bs with
+      | some (t, r) =>
+          match deserStmt fuel r with
+          | some (b2, r2) =>
+              match deserArmList fuel r2 with
+              | some (rest, r3) => some (.cons t b2 rest, r3)
+              | none => none
+          | none => none
+      | none => none
+  | _, _ => none
+end
+
+def deserKind : UInt8 → Option FnKind
+  | 0 => some .pure | 1 => some .step | 2 => some .observe
+  | 3 => some .evalFn | 4 => some .init
+  | _ => none
+
+def deserNamedTysAux : Nat → List UInt8 →
+    Option (List (String × Ty) × List UInt8)
+  | 0, bs => some ([], bs)
+  | fuel + 1, bs =>
+      match deserStr bs with
+      | some (n, r) =>
+          match deserTy (bs.length + 1) r with
+          | some (t, r2) =>
+              match deserNamedTysAux fuel r2 with
+              | some (rest, r3) => some ((n, t) :: rest, r3)
+              | none => none
+          | none => none
+      | none => none
+
+def deserNamedTys (bs : List UInt8) :
+    Option (List (String × Ty) × List UInt8) :=
+  match deserNat bs with
+  | some (n, r) => deserNamedTysAux n r
+  | none => none
+
+def deserSliceListAux : Nat → List UInt8 →
+    Option (List SliceRef × List UInt8)
+  | 0, bs => some ([], bs)
+  | fuel + 1, bs =>
+      match deserSliceRef bs with
+      | some (s, r) =>
+          match deserSliceListAux fuel r with
+          | some (rest, r2) => some (s :: rest, r2)
+          | none => none
+      | none => none
+
+def deserFn (bs : List UInt8) : Option (CoreFn × List UInt8) :=
+  match deserStr bs with
+  | none => none
+  | some (name, k :: r1) =>
+    match deserKind k with
+    | none => none
+    | some kind =>
+      match r1 with
+      | comp :: r2 =>
+        match deserNamedTys r2 with
+        | some (params, r3) =>
+          match deserNamedTys r3 with
+          | some (locals, r4) =>
+            match deserNat r4 with
+            | some (ns, r5) =>
+              match deserSliceListAux ns r5 with
+              | some (slices, r6) =>
+                match deserStmt (bs.length + 1) r6 with
+                | some (body, r7) =>
+                  match deserTy (bs.length + 1) r7 with
+                  | some (retTy, r8) =>
+                      some (⟨name, kind, comp.toNat != 0, params,
+                        locals, slices, body, retTy⟩, r8)
+                  | none => none
+                | none => none
+              | none => none
+            | none => none
+          | none => none
+        | none => none
+      | [] => none
+  | some (_, []) => none
+
+def deserFnListAux : Nat → List UInt8 →
+    Option (List CoreFn × List UInt8)
+  | 0, bs => some ([], bs)
+  | fuel + 1, bs =>
+      match deserFn bs with
+      | some (f, r) =>
+          match deserFnListAux fuel r with
+          | some (rest, r2) => some (f :: rest, r2)
+          | none => none
+      | none => none
+
+/-- Deserialize a `CoreProg` from `serProg` bytes
+    (inverse construction; no round-trip theorem). -/
+def deserProg (bs : List UInt8) : Option CoreProg :=
+  match deserNat bs with
+  | none => none
+  | some (n, r) =>
+    match deserFnListAux n r with
+    | none => none
+    | some (fns, r2) =>
+      match deserNat r2 with
+      | none => none
+      | some (tblen, r3) =>
+        if tblen ≤ r3.length then
+          some ⟨fns, ofBytesList (r3.take tblen)⟩
+        else none
+
+/-- One generated case as a JSON line. -/
+def genLine (seed depth : Nat) : String :=
+  let used := findGenSeedAux 8 depth (2 * seed + 1)
+  let prog := genCoreProg depth used
+  "{\"seed\":" ++ toString used ++
+  ",\"coreCode\":\"" ++ hexEncode (serProg prog) ++
+  "\",\"source\":\"" ++ escapeJson (render prog used) ++
+  "\",\"state\":\"" ++ hexEncode (genBuffers used 1024) ++
+  "\",\"input\":\"" ++ hexEncode (genBuffers (used + 999983) 1024) ++
+  "\"}"
+
+/-- Convert a Wasm argument value to a core value. -/
+def wvalToVal : WVal → Val
+  | .i32 v => .scalar (BitVec.ofNat 128 v.toNat)
+  | .i64 v => .scalar (BitVec.ofNat 128 v.toNat)
+  | .v128 v => .scalar v
+
+/-- Widened 128-bit form of a Wasm value. -/
+def wvalToBits128 : WVal → BitVec 128
+  | .i32 v => BitVec.ofNat 128 v.toNat
+  | .i64 v => BitVec.ofNat 128 v.toNat
+  | .v128 v => v
+
+/-- Build a Wasm argument from buffer bytes (zero-padded). -/
+def argFromBytes (ty : WTy) (bs : List UInt8) : WVal :=
+  let padded := bs ++ List.replicate 16 0
+  match ty with
+  | .i32 => .i32 (BitVec.ofNat 32 (WVal.readLE padded 0 4))
+  | .i64 => .i64 (BitVec.ofNat 64 (WVal.readLE padded 0 8))
+  | .v128 => .v128 (BitVec.ofNat 128 (WVal.readLE padded 0 16))
+
+/-- 32-case differential execution suite: core vs audit
+    Wasm on generated edge-biased inputs. -/
+def differentialCheck (prog : CoreProg) (mod : AuditModule)
+    (fn : String) : Bool :=
+  match lookupFn prog fn with
+  | none => false
+  | some _ =>
+    match (mod.exports.find? (fun e => e.1 == fn)).map Prod.snd with
+    | none => false
+    | some fi =>
+      match funcSig mod fi with
+      | none => false
+      | some (params, _) =>
+        (List.range 32).all fun i =>
+          let buf := genBuffers (777000 + i) 64
+          let rawArgs := (params.zipIdx).map
+            (fun p => argFromBytes p.1 (buf.drop (p.2 * 16)))
+          let wargs :=
+            if fn == "lookup" || fn == "e8pMask" then
+              match rawArgs with
+              | .i32 v :: rest =>
+                  .i32 (BitVec.ofNat 32 (v.toNat % 16)) :: rest
+              | other => other
+            else rawArgs
+          let cargs := wargs.map wvalToVal
+          match evalPure prog fn cargs (withTable prog emptyMem)
+              100000,
+              evalWasmCall mod fn wargs 100000 with
+          | none, none => false
+          | some (.scalar bits), some (vals, _) =>
+              (vals.map wvalToBits128) == [bits]
+          | _, _ => false
+
+/- Structural equality on core expressions (for kernel
+    recognition; avoids the `pairN`-based `encFn`, whose
+    recursion depth is the encoded value). -/
+mutual
+def exprEq : CoreExpr → CoreExpr → Bool
+  | .lit t1 v1, .lit t2 v2 => decide (t1 = t2) && decide (v1 = v2)
+  | .var a, .var b => a == b
+  | .binop t1 o1 a1 b1, .binop t2 o2 a2 b2 =>
+      decide (t1 = t2) && decide (o1 = o2) && exprEq a1 a2 && exprEq b1 b2
+  | .unop t1 o1 a1, .unop t2 o2 a2 =>
+      decide (t1 = t2) && decide (o1 = o2) && exprEq a1 a2
+  | .loadE s1 i1 t1, .loadE s2 i2 t2 =>
+      decide (s1 = s2) && exprEq i1 i2 && decide (t1 = t2)
+  | .sizeOfE t1, .sizeOfE t2 => decide (t1 = t2)
+  | .alignOfE t1, .alignOfE t2 => decide (t1 = t2)
+  | .offsetOfE f1 i1, .offsetOfE f2 i2 =>
+      decide (f1 = f2) && decide (i1 = i2)
+  | .laneE o1 a1 b1, .laneE o2 a2 b2 =>
+      decide (o1 = o2) && exprEq a1 a2 && exprEq b1 b2
+  | .castE t1 a1, .castE t2 a2 =>
+      decide (t1 = t2) && exprEq a1 a2
+  | .unop t1 .neg (.lit tl vl), .lit t2 v2 =>
+      decide (t1 = t2) && decide (t1 = tl) &&
+        decide (satSub t1 0 vl = v2)
+  | .lit t1 v1, .unop t2 .neg (.lit tl vl) =>
+      decide (t1 = t2) && decide (t2 = tl) &&
+        decide (satSub t2 0 vl = v1)
+  | .enumMk t1 g1 p1, .enumMk t2 g2 p2 =>
+      decide (t1 = t2) && decide (g1 = g2) && exprEq p1 p2
+  | .structMk t1 f1, .structMk t2 f2 =>
+      decide (t1 = t2) && exprListEq f1 f2
+  | _, _ => false
+def exprListEq : ExprList → ExprList → Bool
+  | .nil, .nil => true
+  | .cons a1 l1, .cons a2 l2 => exprEq a1 a2 && exprListEq l1 l2
+  | _, _ => false
+end
+
+/- Structural equality on core statements. -/
+mutual
+def stmtEq : CoreStmt → CoreStmt → Bool
+  | .skip, .skip => true
+  | .seq a1 b1, .seq a2 b2 => stmtEq a1 a2 && stmtEq b1 b2
+  | .assign n1 e1, .assign n2 e2 => n1 == n2 && exprEq e1 e2
+  | .store s1 i1 t1 e1, .store s2 i2 t2 e2 =>
+      decide (s1 = s2) && exprEq i1 i2 && decide (t1 = t2) &&
+        exprEq e1 e2
+  | .callStmt f1 a1 r1, .callStmt f2 a2 r2 =>
+      f1 == f2 && exprListEq a1 a2 && r1 == r2
+  | .assignComptime n1 f1 a1, .assignComptime n2 f2 a2 =>
+      n1 == n2 && f1 == f2 && exprListEq a1 a2
+  | .comptimeFor v1 lo1 hi1 b1, .comptimeFor v2 lo2 hi2 b2 =>
+      v1 == v2 && decide (lo1 = lo2) && decide (hi1 = hi2) &&
+        stmtEq b1 b2
+  | .bakeLut o1 v1, .bakeLut o2 v2 =>
+      decide (o1 = o2) && exprListEq v1 v2
+  | .ifStmt c1 t1 e1, .ifStmt c2 t2 e2 =>
+      exprEq c1 c2 && stmtEq t1 t2 && stmtEq e1 e2
+  | .whileStmt c1 b1, .whileStmt c2 b2 =>
+      exprEq c1 c2 && stmtEq b1 b2
+  | .matchStmt s1 a1 d1, .matchStmt s2 a2 d2 =>
+      exprEq s1 s2 && armListEq a1 a2 && stmtEq d1 d2
+  | .breakStmt, .breakStmt => true
+  | .catchBreak b1 o1, .catchBreak b2 o2 =>
+      stmtEq b1 b2 && stmtEq o1 o2
+  | .returnStmt e1, .returnStmt e2 => exprEq e1 e2
+  | _, _ => false
+def armListEq : ArmList → ArmList → Bool
+  | .nil, .nil => true
+  | .cons t1 b1 r1, .cons t2 b2 r2 =>
+      decide (t1 = t2) && stmtEq b1 b2 && armListEq r1 r2
+  | _, _ => false
+end
+
+/-- Locals the desugarer always adds (`__call_void` and
+    the `__comptime_flag` family); ignored by `fnEqCore`
+    so kernel recognition matches desugared source. -/
+def stripDesugarLocals (ls : List (String × Ty)) : List (String × Ty) :=
+  ls.filter (fun p =>
+    !(p.1 == "__call_void") &&
+    !(p.1.toList.take 15 == "__comptime_flag".toList))
+
+/-- Structural equality on core functions. -/
+def fnEqCore (a b : CoreFn) : Bool :=
+  a.name == b.name && decide (a.kind = b.kind) &&
+    decide (a.isComptime = b.isComptime) &&
+    decide (a.params = b.params) &&
+    decide (stripDesugarLocals a.locals = stripDesugarLocals b.locals) &&
+    decide (a.slices = b.slices) && stmtEq a.body b.body &&
+    decide (a.retTy = b.retTy)
+
+/-- Recognize a kernel whose equivalence is proved in
+    `Validate` (module and core function both match the
+    kernel definitions exactly, via the generator's
+    `encFn` code for the core function). -/
+def proofRecognized (prog : CoreProg) (mod : AuditModule)
+    (fn : String) : Bool :=
+  let encEq (expected : CoreFn) : Bool :=
+    match lookupFn prog fn with
+    | some f => fnEqCore f expected
+    | none => false
+  match fn with
+  | "rev" => mod == revWasmMod && encEq revFn
+  | "lookup" => mod == lookupWasmMod && encEq lookupKernelFn
+  | "e8pMask" => mod == e8pWasmMod && encEq e8pFn
+  | "sdf" => mod == sdfWasmMod && encEq sdfFn
+  | "sel" =>
+      mod == selWasmMod && encEq selFn &&
+        (match lookupFn prog "bump" with
+         | some f => fnEqCore f bumpFn
+         | none => false)
+  | "clamp" =>
+      mod == clampWasmMod (BitVec.ofInt 32 (-100))
+          (BitVec.ofInt 32 100) &&
+        encEq (clampFn (BitVec.ofInt 32 (-100)) (BitVec.ofInt 32 100))
+  | _ => false
+
+/-- Drop trailing zero bytes (core tables are zero-padded
+    to 4096 bytes; Wasm segments are not). -/
+def trimTrailingZeros (bs : List UInt8) : List UInt8 :=
+  bs.reverse.dropWhile (fun b => b == 0) |>.reverse
+
+/-- The exact data-segment list a module must carry for
+    this program: the baked table bytes (zero-trimmed) as
+    a single segment at offset 0, or no segments when the
+    trimmed table is empty. -/
+def expectedTableSegs (prog : CoreProg) :
+    List (Nat × List UInt8) :=
+  let trimmed := trimTrailingZeros (byteList prog.tableBytes)
+  if trimmed == [] then [] else [(0, trimmed)]
+
+/-- Translation validation: audit-decode, exact table
+    check, then proof-recognition (exit 0 only on the
+    proof path) or the differential suite (exit 1 either
+    way: differential agreement is testing, not a proof). -/
+def verifyPipeline (source wasm : ByteArray) (fn : String) :
+    Bool × String :=
+  match decodeAuditWasm wasm with
+  | none => (false, "audit-reject")
+  | some mod =>
+    match coreProgOf source with
+    | none => (false, "core-reject")
+    | some (prog, _) =>
+      if mod.dataSegs != expectedTableSegs prog then
+        (false, "table-mismatch")
+      else if proofRecognized prog mod fn then
+        (true, "proof")
+      else if differentialCheck prog mod fn then
+        (false, "differential-only")
+      else
+        (false, "differential-mismatch")
+
+
+theorem hexEncode_example : hexEncode [171, 5] = "ab05" := by
+  decide
+
+theorem parseNat_example : parseNat "4096" = some 4096 := by
+  decide
+
+
+end WrelaSpec

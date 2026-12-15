@@ -140,6 +140,15 @@ pub struct RvsdgProgJson {
     pub decl_meta: Option<DeclMetaJson>,
 }
 
+impl RvsdgProgJson {
+    // A replayed trace that touches any law is ineligible for a live swap.
+    pub(crate) fn protects_law(&self, f: &RvsdgFnJson) -> bool {
+        self.decl_meta.as_ref().is_some_and(|meta| {
+            f.name.strip_prefix("law_").is_some_and(|name| meta.tags.laws.iter().any(|law| law == name))
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BindingJson {
     pub name: String,

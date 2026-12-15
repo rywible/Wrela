@@ -12,7 +12,7 @@ world TierLV2 {
   channel out_pos[cap: 8] : i32 @output;
 
   step step_vel(v: i32) -> i32 {
-    ((v & 127) + 0)
+    (v & 127)
   }
 
   dynamics tier_l_fast @fast (locality: 1, rewind: landauer) {

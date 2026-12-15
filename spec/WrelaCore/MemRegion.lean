@@ -88,6 +88,23 @@ def stateHashBytes (bs : ByteArray) : BitVec 64 :=
       1099511628211) % 2 ^ 64))
     (BitVec.ofNat 64 14695981039346656037)
 
+def stateHashArray (bs : ByteArray) : BitVec 64 :=
+  (bs.data.foldl (fun (h : UInt64) b => (h ^^^ b.toUInt64) * 1099511628211)
+    14695981039346656037).toBitVec
+
+@[csimp] theorem stateHashBytes_eq_array : @stateHashBytes = @stateHashArray := by
+  funext bs
+  unfold stateHashArray stateHashBytes byteList
+  rw [← Array.foldl_toList]
+  apply List.foldl_hom UInt64.toBitVec
+  intro x y
+  apply BitVec.toNat_inj.mp
+  simp only [UInt64.toNat_toBitVec, UInt64.toNat_mul, UInt64.toNat_xor,
+    UInt8.toNat_toUInt64, BitVec.toNat_ofNat, BitVec.toNat_xor, Nat.mod_mod]
+  have lt : y.toNat < 2 ^ 64 := Nat.lt_trans y.toNat_lt (by decide : 256 < 2 ^ 64)
+  rw [Nat.mod_eq_of_lt lt]
+  rfl
+
 def stateHash (m : Mem) : BitVec 64 :=
   stateHashBytes (getSeg m .state)
 
@@ -477,6 +494,50 @@ def Mem.writeSpan (m : Mem) (sp : ByteSpan) (bs : List UInt8) : Option Mem :=
   if bs.length == sp.len && decide (sp.off + sp.len ≤ cur.length) then
     some (setSeg m sp.seg (ofBytesList (spliceSlice cur sp.off bs)))
   else none
+
+/-- Executable span access copies just the requested bytes. The equalities
+    below are checked by Lean before the compiler substitutes either path. -/
+def Mem.readSpanBytes (m : Mem) (sp : ByteSpan) : Option (List UInt8) :=
+  let cur := getSeg m sp.seg
+  if sp.off + sp.len ≤ cur.size then
+    some (byteList (cur.extract sp.off (sp.off + sp.len)))
+  else none
+
+@[csimp] theorem Mem.readSpan_eq_bytes : @Mem.readSpan = @Mem.readSpanBytes := by
+  funext m sp
+  simp [Mem.readSpan, Mem.readSpanBytes, byteList, ByteArray.data_extract, List.extract_eq_take_drop]
+  rfl
+
+-- Inline through Option.getD so the failure continuation does not keep
+-- the original segment alive on the success path.
+@[inline] def Mem.writeSpanBytes (m : Mem) (sp : ByteSpan) (bs : List UInt8) : Option Mem :=
+  let cur := getSeg m sp.seg
+  if bs.length == sp.len && decide (sp.off + sp.len ≤ cur.size) then
+    -- Project the other segments before copying. The runtime can reuse a unique
+    -- state array once the old Mem record no longer holds a reference to it.
+    match sp.seg with
+    | .state =>
+      some ⟨(ofBytesList bs).copySlice 0 m.state sp.off bs.length,
+            m.input, m.table, m.output, m.evalSeg, m.scratch⟩
+    | .scratch =>
+      some ⟨m.state, m.input, m.table, m.output, m.evalSeg,
+            (ofBytesList bs).copySlice 0 m.scratch sp.off bs.length⟩
+    | seg => some (setSeg m seg ((ofBytesList bs).copySlice 0 cur sp.off bs.length))
+  else none
+
+@[csimp] theorem Mem.writeSpan_eq_bytes : @Mem.writeSpan = @Mem.writeSpanBytes := by
+  funext m sp bs
+  have copy_eq (cur : ByteArray) :
+      (ofBytesList bs).copySlice 0 cur sp.off bs.length =
+        ofBytesList (spliceSlice (byteList cur) sp.off bs) := by
+    apply ByteArray.ext
+    apply Array.toList_inj.mp
+    simp [ByteArray.copySlice, ofBytesList, spliceSlice, List.extract_eq_take_drop, byteList]
+    apply List.take_of_length_le; simp
+  cases sp with
+  | mk seg off len =>
+    cases seg <;> simp only [Mem.writeSpan, Mem.writeSpanBytes, copy_eq, byteList,
+      Array.length_toList, ByteArray.size_data, getSeg, setSeg] <;> rfl
 
 theorem writeSpan_preserves_seg_length {m m' : Mem} {sp : ByteSpan} {bs : List UInt8}
     (hw : m.writeSpan sp bs = some m') (s : Segment) :

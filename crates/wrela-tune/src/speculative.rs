@@ -943,6 +943,9 @@ pub fn extract_speculative_candidates(
     for (idx, (name, policy)) in policies.iter().enumerate() {
         let mut steps = Vec::new();
         for (fi, f) in prog.fns.iter().enumerate() {
+            if prog.protects_law(f) {
+                continue;
+            }
             let mut rp = Vec::new();
             collect_spec_steps_in_region(&f.body, fi, &mut rp, *policy, &mut steps);
         }

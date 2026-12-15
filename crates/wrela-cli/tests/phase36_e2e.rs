@@ -14,7 +14,7 @@
 use std::path::PathBuf;
 use std::process::Command;
 use wrela_host::{HostConfig, MemoryLayout, WrelaHost, WASM_PAGE_BYTES};
-use wrela_tune::{dispatch_from_par_ir, CpuTarget, DeclLayoutJson, InProcessCompiler, ParIRProgDesc};
+use wrela_tune::{dispatch_from_par_ir, CpuTarget, DeclLayoutJson, WorkerCompiler, ParIRProgDesc};
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -165,9 +165,9 @@ world Phase36ShearSimd {
     assert!(par_js["simdLoopCount"].as_u64().unwrap() >= 1);
     assert_eq!(par_js["wasmHasV128"], true);
 
-    // 2. Verify zero-subprocess `compile_end_to_end_bytes` embeds REAL `0xFD` `v128` opcodes
+    // 2. Verify the worker `compile_end_to_end_bytes` embeds REAL `0xFD` `v128` opcodes
     //    directly into `art.wasmBytes`, passes binary audit, and runs on Wasmtime identically!
-    let compiler = InProcessCompiler::global().expect("load libwrela_oracle_ffi");
+    let compiler = WorkerCompiler::global().expect("load wrela-oracle");
     let e2e = compiler
         .compile_end_to_end_bytes(shear_src.as_bytes(), false, true, true)
         .expect("compile_end_to_end_bytes");

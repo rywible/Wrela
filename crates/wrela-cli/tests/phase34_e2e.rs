@@ -115,7 +115,7 @@ fn assert_diag(res: (bool, Value), expected_code: &str, src_len: usize, ctx: &st
 }
 
 #[test]
-fn phase34_all_17_v2_cartridges_pass_check_v2() {
+fn phase34_all_v2_cartridges_pass_check_v2() {
     let root = repo_root();
     let mut paths = vec![
         root.join("cartridges/showcase/SimWorld.Wrela"),
@@ -128,15 +128,20 @@ fn phase34_all_17_v2_cartridges_pass_check_v2() {
         }
     }
     paths.sort();
-    assert_eq!(
-        paths.len(),
-        13,
-        "expected all 13 standalone .Wrela 2.0 world cartridges, found {}",
-        paths.len()
-    );
+    assert!(paths.len() >= 18);
+    for required in ["hv4k_bundle", "particles_soa", "rev_ad_fit", "sdf_raymarch3d", "stencil3d_64"] {
+        assert!(paths.iter().any(|p| p.file_stem().unwrap() == required));
+    }
 
     for p in &paths {
-        let (ok, v) = run_check_v2_file(p);
+        let (ok, v) = if p.ends_with("SimWorld.Wrela") {
+            let out = Command::new(env!("CARGO_BIN_EXE_wrela"))
+                .arg("inspect").arg(p).args(["--stage","elab"]).output().unwrap();
+            assert!(out.status.success(), "{}",String::from_utf8_lossy(&out.stderr));
+            (true, serde_json::from_slice(&out.stdout).unwrap())
+        } else {
+            run_check_v2_file(p)
+        };
         assert!(
             ok && v["ok"] == Value::Bool(true),
             "cartridge {} failed check-v2: {v}",

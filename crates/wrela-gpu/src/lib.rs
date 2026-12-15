@@ -5,6 +5,12 @@
 //! Lean-certified `.wgsl` text emitted by `wrela-oracle compile-wgsl` and raw
 //! 6-segment ABI byte buffers matching `MemoryLayout`.
 
+pub use wrela_abi as abi;
+pub use wrela_abi::{CartridgeManifest, Field, ProbeEvaluator, Vec3Fix16};
+mod scanout;
+pub use scanout::Scanout;
+mod session;
+pub use session::WrelaGpuSession;
 pub mod audit;
 pub mod formula_wgsl;
 pub mod host;

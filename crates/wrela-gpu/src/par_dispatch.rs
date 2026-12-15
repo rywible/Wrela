@@ -807,6 +807,9 @@ pub fn run_pingpong_stencil_wgsl_3d(
 
     let execute_once = || -> u64 {
         ctx.queue.write_buffer(&buf_a, 0, &init_bytes);
+        // write_buffer stages the upload until the next submit. Finish it
+        // before timing either the tiled or the untiled compute dispatch.
+        ctx.queue.submit(std::iter::empty());
         let _ = ctx.device.poll(wgpu::Maintain::Wait);
         let t0 = Instant::now();
         let mut enc = ctx

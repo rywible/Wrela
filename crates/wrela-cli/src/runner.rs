@@ -28,7 +28,7 @@ fn host_for_layout(layout: MemoryLayout, max_instances: u32) -> Result<WrelaHost
     })
 }
 use wrela_tune::{
-    DeclLayoutJson, InProcessCompiler, LowerTagsJson, OracleClient, OracleError, TuneDeclJson,
+    DeclLayoutJson, WorkerCompiler, LowerTagsJson, OracleClient, OracleError, TuneDeclJson,
 };
 
 #[derive(Debug)]
@@ -546,10 +546,10 @@ fn load_trace_opt(opts: &BuildOptions) -> Result<Option<String>, CliError> {
     Ok(None)
 }
 
-/// Phase 32: Zero-subprocess in-process compilation via `libwrela_oracle_ffi`,
+/// Phase 32: Persistent worker compilation via `wrela-oracle`,
 /// producing bit-identical `.wasm` bytes to `compile_via_oracle`.
-pub fn compile_in_process(
-    compiler: &InProcessCompiler,
+pub fn compile_with_worker(
+    compiler: &WorkerCompiler,
     source_path: &Path,
     opts: &BuildOptions,
 ) -> Result<BuildOutput, CliError> {
@@ -593,10 +593,10 @@ pub fn compile_in_process(
     })
 }
 
-/// Phase 32: Zero-subprocess in-process dual-target (`AuditWasm` + `AuditWGSL`)
-/// compilation via `libwrela_oracle_ffi` with `naga` zero-float audit.
-pub fn compile_both_in_process(
-    compiler: &InProcessCompiler,
+/// Phase 32: Persistent worker dual-target (`AuditWasm` + `AuditWGSL`)
+/// compilation via `wrela-oracle` with `naga` zero-float audit.
+pub fn compile_both_with_worker(
+    compiler: &WorkerCompiler,
     source_path: &Path,
     entry_fn: Option<&str>,
     opts: &BuildOptions,
@@ -655,10 +655,10 @@ pub fn compile_both_in_process(
     })
 }
 
-/// Phase 32: Zero-subprocess in-process `AuditWGSL` compilation via `libwrela_oracle_ffi`
+/// Phase 32: Persistent worker `AuditWGSL` compilation via `wrela-oracle`
 /// with `naga` zero-float audit.
-pub fn compile_wgsl_in_process(
-    compiler: &InProcessCompiler,
+pub fn compile_wgsl_with_worker(
+    compiler: &WorkerCompiler,
     source_path: &Path,
     entry_fn: Option<&str>,
     opts: &BuildOptions,
@@ -692,8 +692,8 @@ pub fn compile_wgsl_in_process(
     })
 }
 
-/// Default Phase 32 compiler entrypoint: uses zero-subprocess in-process Lean FFI when
-/// `--oracle` is not explicitly overridden and `libwrela_oracle_ffi` is available,
+/// Default Phase 32 compiler entrypoint: uses a persistent Lean worker when
+/// `--oracle` is not explicitly overridden and `wrela-oracle` is available,
 /// falling back cleanly to `wrela-oracle` subprocess otherwise.
 pub fn compile_auto(
     oracle_bin: Option<&Path>,
@@ -701,8 +701,8 @@ pub fn compile_auto(
     opts: &BuildOptions,
 ) -> Result<BuildOutput, CliError> {
     if oracle_bin.is_none() {
-        if let Ok(compiler) = InProcessCompiler::global() {
-            return compile_in_process(compiler, source_path, opts);
+        if let Ok(compiler) = WorkerCompiler::global() {
+            return compile_with_worker(compiler, source_path, opts);
         }
     }
     let oracle = OracleClient::discover(oracle_bin)?;
@@ -716,8 +716,8 @@ pub fn compile_both_auto(
     opts: &BuildOptions,
 ) -> Result<DualBuildOutput, CliError> {
     if oracle_bin.is_none() {
-        if let Ok(compiler) = InProcessCompiler::global() {
-            return compile_both_in_process(compiler, source_path, entry_fn, opts);
+        if let Ok(compiler) = WorkerCompiler::global() {
+            return compile_both_with_worker(compiler, source_path, entry_fn, opts);
         }
     }
     let oracle = OracleClient::discover(oracle_bin)?;
@@ -731,8 +731,8 @@ pub fn compile_wgsl_auto(
     opts: &BuildOptions,
 ) -> Result<WgslBuildOutput, CliError> {
     if oracle_bin.is_none() {
-        if let Ok(compiler) = InProcessCompiler::global() {
-            return compile_wgsl_in_process(compiler, source_path, entry_fn, opts);
+        if let Ok(compiler) = WorkerCompiler::global() {
+            return compile_wgsl_with_worker(compiler, source_path, entry_fn, opts);
         }
     }
     let oracle = OracleClient::discover(oracle_bin)?;
@@ -1924,6 +1924,9 @@ pub fn run_scaling_bench_with_layout(
             .build()
             .map_err(|e| CliError::Io(format!("rayon pool: {e}")))?;
 
+        // Pool creation can return while workers are still starting. Ensure
+        // every worker is awake before timing the same batch on each core.
+        pool.broadcast(|_| ());
         let t0 = Instant::now();
         let fuels: Result<Vec<u64>, wrela_host::HostError> = pool.install(|| {
             instances

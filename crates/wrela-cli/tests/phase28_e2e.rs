@@ -487,7 +487,7 @@ fn phase28_declarative_cartridge_and_simworld_formula_slab() {
     assert_eq!(dst_js["eval_state_hash_mutations"], 0);
 
     // 3. Verify `SimWorld.Wrela` optionally targeting `formula_slab` compiles `--strict-prod --target both` + Metal parity!
-    let sim_src = std::fs::read_to_string(root.join("cartridges/showcase/SimWorld.Wrela")).unwrap();
+    let sim_src = std::fs::read_to_string(root.join("crates/wrela-cli/tests/fixtures/phase27/SimWorld.Wrela")).unwrap();
     let sim_formula_src = sim_src.replace(
         "cold_bank : flash_slab(64KB, lru: 128KB, delay: 16) @deep;",
         "cold_bank : formula_slab(basis: wht16_tt4, meta: lobe, lru: 8MB, delay: 16) @deep;",

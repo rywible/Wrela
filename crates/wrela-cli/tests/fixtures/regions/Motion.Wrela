@@ -1,0 +1,13 @@
+world ParticlesSoa {
+  index Particle = fin(5);
+  clock fast = @1x;
+  clock slow = @16x;
+  entity body[Particle] { pos: vec3<fix16>; vel: vec3<fix16>; }
+  dynamics integrate @fast (locality: 0, rewind: none) {
+    for p: Particle {
+      shear body[p].vel += vec3(2, -1, 3);
+      shear body[p].pos += body[p].vel;
+    }
+  }
+  probe altitude { reduce(+, 0, for p: Particle => body[p].pos.y); }
+}

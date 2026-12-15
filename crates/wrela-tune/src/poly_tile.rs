@@ -197,7 +197,17 @@ pub fn search_best_poly_tile_cert(
     let max_k = cfg.max_temporal_depth.max(min_k);
     let sram_cap = cfg.max_sram_bytes.min(WEBGPU_MAX_WORKGROUP_SRAM_BYTES) as u64;
 
-    let xs = axis_tile_candidates(cfg.grid_x);
+    let mut xs = axis_tile_candidates(cfg.grid_x);
+    // A line with exactly one padded cell per lane avoids strip loops and
+    // keeps each center value in a register across the temporal steps.
+    if cfg.grid_y == 1 && cfg.grid_z == 1 && cfg.halo_radius == 1 {
+        for k in min_k..=max_k.min(16) {
+            let width = 256 - 2 * k;
+            if width <= cfg.grid_x && !xs.contains(&width) {
+                xs.push(width);
+            }
+        }
+    }
     let ys = axis_tile_candidates(cfg.grid_y);
     let zs = axis_tile_candidates(cfg.grid_z);
 
@@ -235,7 +245,9 @@ pub fn search_best_poly_tile_cert(
                     if cert.shared_bytes() > sram_cap {
                         continue;
                     }
-                    let sc = score_candidate(cfg, &cert);
+                    let single_strip = cfg.grid_y == 1 && cfg.grid_z == 1 && cfg.halo_radius == 1
+                        && k <= 16 && tx + 2 * halo == 256;
+                    let sc = score_candidate(cfg, &cert) * if single_strip { 2.0 } else { 1.0 };
                     let px = PolyTileCert::padded_axis(cert.grid_x, cert.tile_x, cert.declared_halo) as f64;
                     let py = PolyTileCert::padded_axis(cert.grid_y, cert.tile_y, cert.declared_halo) as f64;
                     let pz = PolyTileCert::padded_axis(cert.grid_z, cert.tile_z, cert.declared_halo) as f64;

@@ -1,0 +1,17 @@
+world Hv4kBundle {
+  index Slot = fin(32);
+  clock fast = @1x;
+  field role[Slot] : hv4k = 1;
+  field cue[Slot] : hv4k = 7;
+  field trace[Slot] : hv4k = 0;
+  htable distances[cap: 64, probe: 8] : u32 -> u32;
+  dynamics bind @fast (locality: 0, rewind: none) {
+    for i: Slot {
+      let v = xor_bind(role[i], cue[i]);
+      let vote = bundle_maj(v, permute(v, 1), role[i]);
+      shear trace[i] ^= vote;
+      let ok = ht_put(distances, to_u32(i), hamming(trace[i], cue[i]));
+    }
+  }
+  probe first { ht_get(distances, 0); }
+}

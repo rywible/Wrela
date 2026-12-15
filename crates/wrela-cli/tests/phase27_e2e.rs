@@ -1,4 +1,4 @@
-//! Phase 27 Grand Showcase End-to-End Verification Suite (`cartridges/showcase/SimWorld.Wrela`):
+//! Phase 27 Grand Showcase End-to-End Verification Suite (`crates/wrela-cli/tests/fixtures/phase27/SimWorld.Wrela`):
 //!
 //! Verifies all Phase 27 exit gates on one complete declarative `.Wrela 2.0` world:
 //! 1. `SimWorld.Wrela` is strictly `<= 180` lines and passes §1.7 Option B naming hygiene.
@@ -55,7 +55,7 @@ fn wrela_bin() -> &'static str {
 }
 
 fn simworld_path() -> PathBuf {
-    repo_root().join("cartridges/showcase/SimWorld.Wrela")
+    repo_root().join("crates/wrela-cli/tests/fixtures/phase27/SimWorld.Wrela")
 }
 
 fn tmp_dir(tag: &str) -> PathBuf {
@@ -542,7 +542,7 @@ fn phase27_simworld_1000_tick_ivc_receipt_and_live_godel_swap() {
     let cand_bad_law_helper = dir.join("sim_cand_bad_helper.Wrela");
     std::fs::write(
         &cand_ok,
-        src_text.replace("let clamped = ((d & 255) + 0) ^ 0;", "let clamped = d & 255;"),
+        src_text.replace("if clamped < 128 { clamped + 1 } else { 128 }", "clamped + 1"),
     )
     .unwrap();
     std::fs::write(

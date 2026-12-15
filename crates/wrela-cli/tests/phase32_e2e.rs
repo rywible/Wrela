@@ -1,36 +1,36 @@
 //! Phase 32 End-to-End Verification Suite:
-//! 1. Bit-identical `.wasm` and `.wgsl` parity between zero-subprocess in-process
-//!    `InProcessCompiler` (`libwrela_oracle_ffi`) and standalone `wrela-oracle`
+//! 1. Bit-identical `.wasm` and `.wgsl` parity between persistent worker
+//!    `WorkerCompiler` (`wrela-oracle`) and standalone `wrela-oracle`
 //!    subprocess across:
 //!    - ALL files in `cartridges/std/` (both `.Wrela 2.0` and `--internal-core-ir`),
-//!    - ALL files in `cartridges/bench_v2/`,
-//!    - `cartridges/showcase/SimWorld.Wrela`,
+//!    - Phase 32 files in `cartridges/bench_v2/`,
+//!    - `crates/wrela-cli/tests/fixtures/phase27/SimWorld.Wrela`,
 //!    - 500 deterministically generated random `.Wrela 2.0` worlds (covering `fin`,
 //!      `morton3d`, `neighbors`, `shear`, `flux`, `law`, `probe`, `tune`,
 //!      `vec3<fix16>`, `record`, `enum`, `hv4k`, `entity`, `pool`, `channel`),
 //!    - Plus Phase 31 `prove-laws`, `check-law-cert` (positive & negative),
 //!      `lower-adjoint`, and Phase 32 `compileWrelaEndToEnd`.
-//! 2. Cold-compile latency benchmark: zero-subprocess in-process vs `wrela-oracle`
+//! 2. Cold-compile latency benchmark: persistent worker vs `wrela-oracle`
 //!    subprocess (`< 1.0 ms` typical `.Wrela 2.0` world AND `>= 5×` speedup).
 //! 3. Full 5-way hardware parity: Lean `DeclAST` (`evalDeclStep`) == Lean
 //!    `AuditWasm` (`evalWasmCallMem`) == Wasmtime JIT (`wrela-host`) ==
 //!    `naga`-audited `AuditWGSL` on Apple Metal WebGPU == parallel
 //!    `@workgroup_size(256)` Metal WebGPU multi-dispatch.
-//! 4. CLI default in-process path vs `WRELA_FORCE_SUBPROCESS=1` fallback parity.
+//! 4. CLI default worker path vs `WRELA_FORCE_SUBPROCESS=1` fallback parity.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
 use wrela_cli::{
-    compile_both_in_process, compile_both_via_oracle, compile_in_process, compile_via_oracle,
-    compile_wgsl_in_process, compile_wgsl_via_oracle, BuildOptions,
+    compile_both_with_worker, compile_both_via_oracle, compile_with_worker, compile_via_oracle,
+    compile_wgsl_with_worker, compile_wgsl_via_oracle, BuildOptions,
 };
 use wrela_gpu::{execute_par_schedule, validate_wgsl_zero_float, GpuContext, ParPassSpec, WrelaGpuHost};
 use wrela_host::{HostConfig, MemoryLayout, WrelaHost, WASM_PAGE_BYTES};
 use wrela_tune::invariant_solver::{
     lower_adjoint_via_oracle, prove_world_laws_via_oracle, verify_law_cert_via_oracle,
 };
-use wrela_tune::{InProcessCompiler, OracleClient};
+use wrela_tune::{WorkerCompiler, OracleClient};
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -272,23 +272,23 @@ fn is_std_module_source(path: &Path) -> bool {
 
 fn is_declarative_source(path: &Path) -> bool {
     let bytes = std::fs::read(path).unwrap();
-    let compiler = InProcessCompiler::global().expect("load libwrela_oracle_ffi");
+    let compiler = WorkerCompiler::global().expect("load wrela-oracle");
     compiler
         .compile_bytes(&bytes, None, false, &[], None, Some("wasm"), None, false)
         .is_ok()
 }
 
-/// Test 1: Bit-identical `.wasm` and `.wgsl` parity between zero-subprocess in-process
-/// `InProcessCompiler` and standalone `wrela-oracle` subprocess across:
+/// Test 1: Bit-identical `.wasm` and `.wgsl` parity between persistent worker
+/// `WorkerCompiler` and standalone `wrela-oracle` subprocess across:
 /// - ALL `cartridges/std/*.Wrela`
-/// - ALL `cartridges/bench_v2/*.Wrela`
-/// - `cartridges/showcase/SimWorld.Wrela`
+/// - Phase 32 `cartridges/bench_v2/*.Wrela`
+/// - `crates/wrela-cli/tests/fixtures/phase27/SimWorld.Wrela`
 /// - 500 deterministically generated random `.Wrela 2.0` worlds
 /// - Phase 31 `prove-laws`, `check-law-cert`, `lower-adjoint`, and Phase 32 `compileWrelaEndToEnd`.
 #[test]
 fn phase32_bit_identical_all_cartridges_and_500_random_worlds() {
     let root = repo_root();
-    let compiler = InProcessCompiler::global().expect("discover libwrela_oracle_ffi");
+    let compiler = WorkerCompiler::global().expect("discover wrela-oracle");
     let oracle = OracleClient::discover(Some(&oracle_bin())).expect("discover wrela-oracle");
 
     // 1A. ALL files in cartridges/std/
@@ -310,8 +310,8 @@ fn phase32_bit_identical_all_cartridges_and_500_random_worlds() {
             let opts = BuildOptions::default();
             let sub = compile_both_via_oracle(&oracle, path, None, &opts)
                 .unwrap_or_else(|e| panic!("subprocess both failed on {}: {e}", path.display()));
-            let inp = compile_both_in_process(compiler, path, None, &opts)
-                .unwrap_or_else(|e| panic!("in-process both failed on {}: {e}", path.display()));
+            let inp = compile_both_with_worker(compiler, path, None, &opts)
+                .unwrap_or_else(|e| panic!("worker both failed on {}: {e}", path.display()));
             assert_eq!(
                 inp.wasm_bytes,
                 sub.wasm_bytes,
@@ -330,8 +330,8 @@ fn phase32_bit_identical_all_cartridges_and_500_random_worlds() {
             let opts = BuildOptions::internal_core_ir();
             let sub_w = compile_via_oracle(&oracle, path, &opts)
                 .unwrap_or_else(|e| panic!("subprocess core wasm failed on {}: {e}", path.display()));
-            let inp_w = compile_in_process(compiler, path, &opts)
-                .unwrap_or_else(|e| panic!("in-process core wasm failed on {}: {e}", path.display()));
+            let inp_w = compile_with_worker(compiler, path, &opts)
+                .unwrap_or_else(|e| panic!("worker core wasm failed on {}: {e}", path.display()));
             assert_eq!(
                 inp_w.wasm_bytes,
                 sub_w.wasm_bytes,
@@ -340,7 +340,7 @@ fn phase32_bit_identical_all_cartridges_and_500_random_worlds() {
             );
             // If WGSL compilation succeeds on this legacy core file, verify bit-identical WGSL too.
             let sub_g = compile_wgsl_via_oracle(&oracle, path, None, &opts);
-            let inp_g = compile_wgsl_in_process(compiler, path, None, &opts);
+            let inp_g = compile_wgsl_with_worker(compiler, path, None, &opts);
             assert_eq!(
                 inp_g.is_ok(),
                 sub_g.is_ok(),
@@ -366,19 +366,22 @@ fn phase32_bit_identical_all_cartridges_and_500_random_worlds() {
         std_files.len()
     );
 
-    // 1B. ALL files in cartridges/bench_v2/
-    let bench_files = sorted_wrela_files(&root.join("cartridges/bench_v2"));
+    // 1B. Phase 32 grammar. New typed-only worlds use the framed compiler in phase38_e2e.
+    let bench_files = sorted_wrela_files(&root.join("cartridges/bench_v2"))
+        .into_iter().filter(|p| !matches!(p.file_stem().and_then(|s| s.to_str()),
+            Some("hv4k_bundle" | "particles_soa" | "rev_ad_fit" | "sdf_raymarch3d" | "stencil3d_64")))
+        .collect::<Vec<_>>();
     assert!(
-        bench_files.len() >= 10,
-        "expected >= 10 files in cartridges/bench_v2/, got {}",
+        bench_files.len() >= 11,
+        "expected >= 11 files in cartridges/bench_v2/, got {}",
         bench_files.len()
     );
     for path in &bench_files {
         let opts = BuildOptions::default();
         let sub = compile_both_via_oracle(&oracle, path, None, &opts)
             .unwrap_or_else(|e| panic!("subprocess both failed on {}: {e}", path.display()));
-        let inp = compile_both_in_process(compiler, path, None, &opts)
-            .unwrap_or_else(|e| panic!("in-process both failed on {}: {e}", path.display()));
+        let inp = compile_both_with_worker(compiler, path, None, &opts)
+            .unwrap_or_else(|e| panic!("worker both failed on {}: {e}", path.display()));
         assert_eq!(
             inp.wasm_bytes,
             sub.wasm_bytes,
@@ -398,11 +401,11 @@ fn phase32_bit_identical_all_cartridges_and_500_random_worlds() {
         bench_files.len()
     );
 
-    // 1C. cartridges/showcase/SimWorld.Wrela (both regular & compileWrelaEndToEnd)
-    let sim_path = root.join("cartridges/showcase/SimWorld.Wrela");
+    // 1C. crates/wrela-cli/tests/fixtures/phase27/SimWorld.Wrela (both regular & compileWrelaEndToEnd)
+    let sim_path = root.join("crates/wrela-cli/tests/fixtures/phase27/SimWorld.Wrela");
     let opts = BuildOptions::default();
     let sim_sub = compile_both_via_oracle(&oracle, &sim_path, None, &opts).unwrap();
-    let sim_inp = compile_both_in_process(compiler, &sim_path, None, &opts).unwrap();
+    let sim_inp = compile_both_with_worker(compiler, &sim_path, None, &opts).unwrap();
     assert_eq!(sim_inp.wasm_bytes, sim_sub.wasm_bytes, "SimWorld WASM mismatch");
     assert_eq!(sim_inp.wgsl_source, sim_sub.wgsl_source, "SimWorld WGSL mismatch");
     let sim_bytes = std::fs::read(&sim_path).unwrap();
@@ -496,7 +499,7 @@ fn phase32_bit_identical_all_cartridges_and_500_random_worlds() {
         std::fs::write(&src_file, src.as_bytes()).unwrap();
         let inp = compiler
             .compile_bytes(src.as_bytes(), None, false, &[], None, Some("both"), None, false)
-            .unwrap_or_else(|e| panic!("in-process failed on random world seed={seed}: {e}\n{src}"));
+            .unwrap_or_else(|e| panic!("worker failed on random world seed={seed}: {e}\n{src}"));
         let sub = compile_both_via_oracle(&oracle, &src_file, None, &opts)
             .unwrap_or_else(|e| panic!("subprocess failed on random world seed={seed}: {e}\n{src}"));
         assert_eq!(
@@ -520,13 +523,13 @@ fn phase32_bit_identical_all_cartridges_and_500_random_worlds() {
     );
 }
 
-/// Test 2: Cold-compile latency benchmark (`in-process` vs `wrela-oracle` subprocess).
-/// Asserts typical `.Wrela 2.0` world compiles in `< 1.0 ms` in-process AND achieves
+/// Test 2: Cold-compile latency benchmark (`worker` vs `wrela-oracle` subprocess).
+/// Asserts typical `.Wrela 2.0` world compiles in `< 1.0 ms` worker AND achieves
 /// `>= 5.0×` speedup over spawning `wrela-oracle`.
 #[test]
 fn phase32_cold_compile_latency_benchmark() {
     let root = repo_root();
-    let compiler = InProcessCompiler::global().expect("discover libwrela_oracle_ffi");
+    let compiler = WorkerCompiler::global().expect("discover wrela-oracle");
     let oracle = OracleClient::discover(Some(&oracle_bin())).expect("discover wrela-oracle");
 
     let typical_worlds = [
@@ -536,34 +539,34 @@ fn phase32_cold_compile_latency_benchmark() {
         ("tier_l_v2.Wrela", root.join("cartridges/bench_v2/tier_l_v2.Wrela")),
         ("phase31_rotor_invariants.Wrela", root.join("cartridges/bench_v2/phase31_rotor_invariants.Wrela")),
     ];
-    let showcase = ("SimWorld.Wrela", root.join("cartridges/showcase/SimWorld.Wrela"));
+    let showcase = ("SimWorld.Wrela", root.join("crates/wrela-cli/tests/fixtures/phase27/SimWorld.Wrela"));
 
-    // Warm up the loaded FFI runtime once
+    // Warm up the persistent worker once
     let warm_bytes = std::fs::read(&typical_worlds[0].1).unwrap();
     let _ = compiler
         .compile_bytes(&warm_bytes, None, false, &[], None, Some("wasm"), None, false)
         .unwrap();
 
-    let mut total_inproc_wasm_us = 0.0f64;
+    let mut total_worker_wasm_us = 0.0f64;
     let mut total_subproc_wasm_us = 0.0f64;
-    let mut total_inproc_both_us = 0.0f64;
+    let mut total_worker_both_us = 0.0f64;
     let mut total_subproc_both_us = 0.0f64;
 
-    println!("[Phase 32] Cold-compile latency benchmark (in-process FFI vs subprocess wrela-oracle):");
+    println!("[Phase 32] Cold-compile latency benchmark (persistent worker vs subprocess wrela-oracle):");
     for (name, path) in typical_worlds.iter().chain(std::iter::once(&showcase)) {
         let src_bytes = std::fs::read(path).unwrap();
-        let n_inproc = 60u32;
+        let n_worker = 60u32;
         let n_subproc = 10u32;
 
         // Target: wasm
         let t0 = Instant::now();
-        for _ in 0..n_inproc {
+        for _ in 0..n_worker {
             let out = compiler
                 .compile_bytes(&src_bytes, None, false, &[], None, Some("wasm"), None, false)
                 .unwrap();
             std::hint::black_box(out.wasm_bytes.len());
         }
-        let inproc_wasm_us = t0.elapsed().as_secs_f64() * 1e6 / (n_inproc as f64);
+        let worker_wasm_us = t0.elapsed().as_secs_f64() * 1e6 / (n_worker as f64);
 
         let t1 = Instant::now();
         for _ in 0..n_subproc {
@@ -574,13 +577,13 @@ fn phase32_cold_compile_latency_benchmark() {
 
         // Target: both (Wasm + WGSL)
         let t2 = Instant::now();
-        for _ in 0..n_inproc {
+        for _ in 0..n_worker {
             let out = compiler
                 .compile_bytes(&src_bytes, None, false, &[], None, Some("both"), None, false)
                 .unwrap();
             std::hint::black_box((out.wasm_bytes.len(), out.wgsl_source.len()));
         }
-        let inproc_both_us = t2.elapsed().as_secs_f64() * 1e6 / (n_inproc as f64);
+        let worker_both_us = t2.elapsed().as_secs_f64() * 1e6 / (n_worker as f64);
 
         let t3 = Instant::now();
         for _ in 0..n_subproc {
@@ -590,47 +593,47 @@ fn phase32_cold_compile_latency_benchmark() {
         let subproc_both_us = t3.elapsed().as_secs_f64() * 1e6 / (n_subproc as f64);
 
         println!(
-            "  {name:<32} | wasm: inproc={inproc_wasm_us:6.1} us vs subproc={subproc_wasm_us:7.1} us ({:5.1}x) | both: inproc={inproc_both_us:6.1} us vs subproc={subproc_both_us:7.1} us ({:5.1}x)",
-            subproc_wasm_us / inproc_wasm_us,
-            subproc_both_us / inproc_both_us,
+            "  {name:<32} | wasm: worker={worker_wasm_us:6.1} us vs subproc={subproc_wasm_us:7.1} us ({:5.1}x) | both: worker={worker_both_us:6.1} us vs subproc={subproc_both_us:7.1} us ({:5.1}x)",
+            subproc_wasm_us / worker_wasm_us,
+            subproc_both_us / worker_both_us,
         );
 
         if *name != "SimWorld.Wrela" {
-            total_inproc_wasm_us += inproc_wasm_us;
+            total_worker_wasm_us += worker_wasm_us;
             total_subproc_wasm_us += subproc_wasm_us;
-            total_inproc_both_us += inproc_both_us;
+            total_worker_both_us += worker_both_us;
             total_subproc_both_us += subproc_both_us;
         }
     }
 
     let k = typical_worlds.len() as f64;
-    let avg_inproc_wasm_ms = (total_inproc_wasm_us / k) / 1000.0;
+    let avg_worker_wasm_ms = (total_worker_wasm_us / k) / 1000.0;
     let avg_subproc_wasm_ms = (total_subproc_wasm_us / k) / 1000.0;
-    let speedup_wasm = avg_subproc_wasm_ms / avg_inproc_wasm_ms;
+    let speedup_wasm = avg_subproc_wasm_ms / avg_worker_wasm_ms;
 
-    let avg_inproc_both_ms = (total_inproc_both_us / k) / 1000.0;
+    let avg_worker_both_ms = (total_worker_both_us / k) / 1000.0;
     let avg_subproc_both_ms = (total_subproc_both_us / k) / 1000.0;
-    let speedup_both = avg_subproc_both_ms / avg_inproc_both_ms;
+    let speedup_both = avg_subproc_both_ms / avg_worker_both_ms;
 
     println!(
-        "[Phase 32] Typical world mean: wasm={avg_inproc_wasm_ms:.3} ms vs {avg_subproc_wasm_ms:.2} ms ({speedup_wasm:.1}x) | both={avg_inproc_both_ms:.3} ms vs {avg_subproc_both_ms:.2} ms ({speedup_both:.1}x)"
+        "[Phase 32] Typical world mean: wasm={avg_worker_wasm_ms:.3} ms vs {avg_subproc_wasm_ms:.2} ms ({speedup_wasm:.1}x) | both={avg_worker_both_ms:.3} ms vs {avg_subproc_both_ms:.2} ms ({speedup_both:.1}x)"
     );
 
     assert!(
-        avg_inproc_wasm_ms < 1.0,
-        "typical world in-process wasm compile must be < 1.0 ms, got {avg_inproc_wasm_ms:.3} ms"
+        avg_worker_wasm_ms < 1.0,
+        "typical world worker wasm compile must be < 1.0 ms, got {avg_worker_wasm_ms:.3} ms"
     );
     assert!(
-        avg_inproc_both_ms < 1.0,
-        "typical world in-process dual compile must be < 1.0 ms, got {avg_inproc_both_ms:.3} ms"
+        avg_worker_both_ms < 1.0,
+        "typical world worker dual compile must be < 1.0 ms, got {avg_worker_both_ms:.3} ms"
     );
     assert!(
         speedup_wasm >= 5.0,
-        "in-process wasm compile must be >= 5.0x faster than subprocess, got {speedup_wasm:.2}x"
+        "worker wasm compile must be >= 5.0x faster than subprocess, got {speedup_wasm:.2}x"
     );
     assert!(
         speedup_both >= 5.0,
-        "in-process dual compile must be >= 5.0x faster than subprocess, got {speedup_both:.2}x"
+        "worker dual compile must be >= 5.0x faster than subprocess, got {speedup_both:.2}x"
     );
 }
 
@@ -647,12 +650,12 @@ fn hex_decode_bytes(s: &str) -> Vec<u8> {
 #[test]
 fn phase32_five_way_hardware_parity() {
     let root = repo_root();
-    let compiler = InProcessCompiler::global().expect("discover libwrela_oracle_ffi");
+    let compiler = WorkerCompiler::global().expect("discover wrela-oracle");
 
     // 3A. 4-engine parity (Lean DeclAST == Lean AuditWasm == Wasmtime == Metal WebGPU)
     //     on SimWorld.Wrela, phase31_rev_physics.Wrela, and e8_snap_v2.Wrela.
     let worlds = [
-        ("SimWorld.Wrela", root.join("cartridges/showcase/SimWorld.Wrela"), 3u32),
+        ("SimWorld.Wrela", root.join("crates/wrela-cli/tests/fixtures/phase27/SimWorld.Wrela"), 3u32),
         ("phase31_rev_physics.Wrela", root.join("cartridges/bench_v2/phase31_rev_physics.Wrela"), 4u32),
         ("e8_snap_v2.Wrela", root.join("cartridges/bench_v2/e8_snap_v2.Wrela"), 4u32),
     ];
@@ -848,10 +851,10 @@ fn phase32_five_way_hardware_parity() {
     );
 }
 
-/// Test 4: `wrela` CLI binary defaults to zero-subprocess in-process compilation AND
+/// Test 4: `wrela` CLI binary defaults to persistent worker compilation AND
 /// produces bit-identical artifacts to `WRELA_FORCE_SUBPROCESS=1` (`wrela-oracle` fallback).
 #[test]
-fn phase32_cli_inprocess_default_and_subprocess_fallback() {
+fn phase32_cli_compiler_default_and_subprocess_fallback() {
     let cli = wrela_cli_bin();
     assert!(
         cli.is_file(),
@@ -859,17 +862,17 @@ fn phase32_cli_inprocess_default_and_subprocess_fallback() {
         cli.display()
     );
     let root = repo_root();
-    let sim = root.join("cartridges/showcase/SimWorld.Wrela");
+    let sim = root.join("crates/wrela-cli/tests/fixtures/phase27/SimWorld.Wrela");
     let rotor = root.join("cartridges/bench_v2/phase31_rotor_invariants.Wrela");
     let rev = root.join("cartridges/bench_v2/phase31_rev_physics.Wrela");
     let tmp = TempDirGuard::new("cli_parity");
 
-    let w_in = tmp.path.join("sim_inproc.wasm");
-    let g_in = tmp.path.join("sim_inproc.wgsl");
+    let w_in = tmp.path.join("sim_worker.wasm");
+    let g_in = tmp.path.join("sim_worker.wgsl");
     let w_sub = tmp.path.join("sim_subproc.wasm");
     let g_sub = tmp.path.join("sim_subproc.wgsl");
 
-    // 4A. `wrela build --target both` in-process (default) vs forced subprocess
+    // 4A. `wrela build --target both` worker (default) vs forced subprocess
     let r_in = Command::new(&cli)
         .args([
             "build",
@@ -883,10 +886,10 @@ fn phase32_cli_inprocess_default_and_subprocess_fallback() {
         ])
         .env_remove("WRELA_FORCE_SUBPROCESS")
         .output()
-        .expect("run wrela build in-process");
+        .expect("run wrela build worker");
     assert!(
         r_in.status.success(),
-        "wrela build in-process failed: stderr={}",
+        "wrela build worker failed: stderr={}",
         String::from_utf8_lossy(&r_in.stderr)
     );
     let r_sub = Command::new(&cli)
@@ -914,7 +917,7 @@ fn phase32_cli_inprocess_default_and_subprocess_fallback() {
         std::fs::read_to_string(&g_sub).unwrap()
     );
 
-    // 4B. `wrela prove` in-process vs subprocess
+    // 4B. `wrela prove` worker vs subprocess
     let p_in = Command::new(&cli)
         .args(["prove", rotor.to_str().unwrap()])
         .env_remove("WRELA_FORCE_SUBPROCESS")
@@ -930,7 +933,7 @@ fn phase32_cli_inprocess_default_and_subprocess_fallback() {
     let p_txt = String::from_utf8_lossy(&p_in.stdout);
     assert!(p_txt.contains("proved=2/2"), "unexpected prove output: {p_txt}");
 
-    // 4C. `wrela grad` in-process vs subprocess
+    // 4C. `wrela grad` worker vs subprocess
     let gr_in = Command::new(&cli)
         .args(["grad", rev.to_str().unwrap(), "--ticks", "10"])
         .env_remove("WRELA_FORCE_SUBPROCESS")

@@ -13,7 +13,7 @@ world SdfMarchV2 {
   }
 
   step march_step(d: fix16) -> fix16 {
-    ((d & 4095) + 0)
+    (d & 4095)
   }
 
   dynamics march_rays @fast (locality: 0, rewind: landauer) {

@@ -64,7 +64,7 @@ fn phase26_declarative_stdlib_modules_compile_dual_target() {
     let dir = tmp_dir("stdlib");
     let modules = [
         "cartridges/std/dst_v2.Wrela",
-        "cartridges/showcase/SimWorld.Wrela",
+        "crates/wrela-cli/tests/fixtures/phase27/SimWorld.Wrela",
     ];
     for (idx, rel) in modules.iter().enumerate() {
         let src = root.join(rel);
@@ -522,7 +522,7 @@ fn phase26_live_declarative_godel_swap_accepts_certified_and_rejects_hostile_law
     //    redundant ops directly in declarative source -> `tune_only_mutation == false`)
     //    while STILL preserving `MemoryLayout`, `law_energy_conserved`, and `state_hash`!
     let cand_step_src = dir.join("cand_step_mut.Wrela");
-    let cand_step_text = cur_text.replace("(((x & 255) + 0) ^ 0)", "(x & 127)");
+    let cand_step_text = cur_text.replace("x & ((1 << 8) - 1)", "(x & 127)");
     assert_ne!(cand_step_text, cur_text);
     std::fs::write(&cand_step_src, &cand_step_text).unwrap();
 

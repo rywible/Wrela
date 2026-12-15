@@ -31,7 +31,7 @@ export WrelaCore (
   dotBv32_set_right dotBv32_set_right_sub dotBv32_set_left dotBv32_zero_left
   vecAddBv32_length vecSubBv32_length vecAddBv32_getD vecAddBv32_set vecSubBv32_vecAddBv32_cancel
   nat_is_pow2_of_and_sub_one
-  Span Diag CheckM Codec CertChecker applyCertified applyCertifiedWithDiag
+  Span Diag CheckM Codec CertGoal CertChecker applyCertified applyCertifiedWithDiag
 )
 
 /- List of types as an explicit mutual inductive so that
