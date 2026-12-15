@@ -23,6 +23,7 @@ mod cartridge;
 pub use cartridge::ModuleCache;
 pub mod landauer_godel;
 pub mod time_bridge;
+pub mod time_schedule;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod raw_clock;
 pub use landauer_godel::{

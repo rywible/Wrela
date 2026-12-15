@@ -491,6 +491,9 @@ fn compiled_readout_checks_visibility_width_and_addressing() {
     }
 }
 
+#[path = "phase40_regions/crust.rs"]
+mod crust;
+
 #[path = "phase40_regions/matter.rs"]
 mod matter;
 
