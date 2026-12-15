@@ -7662,13 +7662,15 @@ theorem inductiveLawCert_sound (p : DeclProg) (lawName : String) (cert : Inducti
         exact fluxConservation_evalDeclLaw_sound p lawName cc hchk m0 hinit
 
 /-- Unified `WrelaCore.CertChecker` instance for `InductiveLawCert`. -/
-instance : CertChecker (DeclProg × String) InductiveLawCert where
-  check := fun g c => checkInductiveLawCert g.1 g.2 c
+instance : CertGoal (DeclProg × String) where
   Valid := fun g =>
     ∀ (m0 : Mem), memMatchesDeclInit g.1 m0 →
       ∀ (t : Nat) (mt : Mem) (ret : BitVec 128),
         evalDeclSteps g.1 m0 t = some (mt, ret) →
         evalDeclLaw g.1 g.2 mt = some true
+
+instance : CertChecker (DeclProg × String) InductiveLawCert where
+  check := fun g c => checkInductiveLawCert g.1 g.2 c
   sound := fun g c h => inductiveLawCert_sound g.1 g.2 c h
 
 /-- Elide a statically proved `lawDecl` from `p` (ONLY when `checkInductiveLawCert p lawName cert = true`). -/

@@ -9,7 +9,7 @@ world Phase18SheafMeraV2 {
   field coarse[Node] : i32 = 0;
 
   step coboundary_mix(v: i32) -> i32 {
-    (((v + 1) & 255) + 0)
+    (((v + 1) & 255))
   }
 
   dynamics sheaf_fast @fast (locality: 1, rewind: landauer) {

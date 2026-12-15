@@ -1,13 +1,13 @@
-// Wrela 2.0 Showcase Cartridge: SimWorld.Wrela (Phase 27)
-// Pure integer deterministic simulation world with 3D CSG SDF geometry, 8D sparse
-// cortex + bounded plasticity, 4-rate synchronous clocks, Landauer-reversible
-// energy-conserving dynamics, Layer-A floor guard, sheaf H1 law, < 2 MB browser
-// SeedBundle, and HyperNova IVC execution receipts.
+import "std/geometry.Wrela" as Geometry;
+import "std/physics.Wrela" as Physics;
+import "std/cortex.Wrela" as Cortex<Agent>;
+
 world SimWorld {
   type Msg = enum { Talk(u32), DropBook(u32), Pause(u8) };
 
   index Cell  = morton3d(4);
   index Edge  = neighbors(Cell, radius: 1);
+  index Cohort = fin(8);
   pool  Agent = active(max: 8);
   pool  Book  = active(max: 16);
 
@@ -17,6 +17,7 @@ world SimWorld {
   clock deep  = @64x;
 
   field heat[Cell]  : i32 = 100;
+  field role[Agent] : hv4k = 47;
   field trace[Cell] : i32 = 0;
 
   channel threshold_in[cap: 8] : Msg @input;
@@ -54,7 +55,7 @@ world SimWorld {
 
   // Mutable policy step (optimizable by wrela-tune & live declarative GodelSwitch)
   step policy_accel(d: fix16) -> fix16 {
-    let clamped = ((d & 255) + 0) ^ 0;
+    let clamped = (d & 255);
     if clamped < 128 { clamped + 1 } else { 128 }
   }
 
@@ -65,11 +66,6 @@ world SimWorld {
       DropBook(x) => m;
       Pause(x) => m;
     }
-  }
-
-  // Transitive law helper (protected from live GodelSwitch mutation)
-  step energy_norm(x: i32) -> i32 {
-    x
   }
 
   // Bounded deterministic DeskVm micro-interpreter (statically capped at 8 steps)
@@ -87,15 +83,19 @@ world SimWorld {
     pop incoming = threshold_in;
     let g = floor_guard(incoming);
     push telemetry(g);
+    // Enroll the whole cohort before the first shared belief update.
+    for slot: Cohort { spawn Agent(1); }
     for a: Agent {
-      let d = room(body[a].pos);
+      let d = Geometry__clamp_sdf(room(body[a].pos));
       let dv = policy_accel(d);
       let vm = run_desk_vm(dv, d);
-      shear body[a].vel += vec3(vm, 0, 0);
+      shear body[a].vel += vec3(Physics__clamp_impulse(vm, 128), 0, 0);
+      let cue = Cortex__consolidate_hv(role[a], permute(role[a], 1), permute(role[a], 2));
+      shear body[a].belief ^= cue;
       shear body[a].pos += body[a].vel;
     }
     for (u, v): Edge {
-      let q = (prev heat[u] - prev heat[v]) >> 4;
+      let q = Physics__diffuse_flux(prev heat[u], prev heat[v]) >> 2;
       flux heat[u -> v] = q;
     }
   }
@@ -107,7 +107,7 @@ world SimWorld {
   }
 
   law energy_closed {
-    reduce(+, 0, for c: Cell => energy_norm(heat[c])) == 6400;
+    reduce(+, 0, for c: Cell => heat[c]) == 6400;
   }
 
   law colony_truth @slow {

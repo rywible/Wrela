@@ -14,7 +14,7 @@ world Phase15LightConeV2 {
   }
 
   step distill_gate(x: i32) -> i32 {
-    (((x ^ 3) & 511) + 0)
+    (((x ^ 3) & 511))
   }
 
   dynamics lightcone_step @fast (locality: 1, rewind: landauer) {

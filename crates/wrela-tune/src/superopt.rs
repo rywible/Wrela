@@ -1363,6 +1363,9 @@ pub fn stoke_mcmc_superoptimize(
     for iter in 0..cfg.iterations {
         let mut moves = Vec::new();
         for (fi, f) in cur_prog.fns.iter().enumerate() {
+            if cur_prog.protects_law(f) {
+                continue;
+            }
             let mut rp = Vec::new();
             collect_region_moves(fi, &f.body, &mut rp, catalog, &mut moves);
         }

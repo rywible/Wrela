@@ -37,7 +37,7 @@ world FormulaBankBench {
 
   // Dual-space WHT butterfly kernel step (optimizable by wrela-tune)
   step dual_wht_mix(a: i32, c: i32, syn: i32) -> i32 {
-    let base = ((a + c) ^ 0) + 0;
+    let base = (a + c);
     if syn == 0 { base } else { base + (syn & 15) }
   }
 

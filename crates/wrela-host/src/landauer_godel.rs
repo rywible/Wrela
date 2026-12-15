@@ -746,6 +746,7 @@ impl WrelaInstance {
             });
         }
         let mut cand_runner = WrelaInstance {
+            manifest: None,
             engine: self.engine.clone(),
             store: cand_store,
             instance: cand_inst,
@@ -821,6 +822,7 @@ impl WrelaInstance {
         cand_runner.linear_memory_mut()[..live_mem_backup.len()].copy_from_slice(&live_mem_backup);
         debug_assert_eq!(cand_runner.state_hash(), live_state_hash);
         self.store = cand_runner.store;
+        self.manifest = cand_runner.manifest;
         self.instance = cand_runner.instance;
         self.memory = cand_runner.memory;
 
@@ -1013,6 +1015,7 @@ impl WrelaInstance {
             });
         }
         let mut cand_runner = WrelaInstance {
+            manifest: None,
             engine: self.engine.clone(),
             store: cand_store,
             instance: cand_inst,
@@ -1139,6 +1142,7 @@ impl WrelaInstance {
         cand_runner.scratch_mut().copy_from_slice(&live_scratch_backup);
         debug_assert_eq!(cand_runner.state_hash(), live_state_hash);
         self.store = cand_runner.store;
+        self.manifest = cand_runner.manifest;
         self.instance = cand_runner.instance;
         self.memory = cand_runner.memory;
 

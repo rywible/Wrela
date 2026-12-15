@@ -6,6 +6,7 @@ license.workspace = true
 description = "Certified pure-integer WebGPU (AuditWGSL) host, naga zero-float auditor, and 4K SDF @observe pipeline"
 
 [dependencies]
+wrela-abi = { path = "../wrela-abi" }
 wgpu.workspace = true
 naga.workspace = true
 pollster.workspace = true

@@ -115,6 +115,13 @@ fn round_div_i64(num: i64, den: i64) -> i64 {
 /// In-place 1D unnormalized Fast Walsh-Hadamard Transform in `O(N log N)` pure integer ops.
 /// `data.len()` must be a power of two. Uses safe `split_at_mut` slices so LLVM emits SIMD butterflies.
 pub fn fwht_1d_inplace(data: &mut [i64]) {
+    butterflies(data);
+}
+
+fn butterflies<T>(data: &mut [T])
+where
+    T: Copy + std::ops::Add<Output = T> + std::ops::Sub<Output = T>,
+{
     let n = data.len();
     debug_assert!(n > 0 && n.is_power_of_two());
     // Unrolled stride-1 and stride-2 radix-4 pass (zero slice-split overhead!)
@@ -156,39 +163,12 @@ pub fn fwht_1d_inplace(data: &mut [i64]) {
     }
 }
 
-/// Fast 2D in-place Walsh-Hadamard Transform on an `n x n` matrix (`n` power of two)
-/// using cache-friendly row passes + tiled column passes.
+/// In row-major order, the low log2(n) bits select a column and the
+/// high bits select a row. The flat transform performs exactly the row
+/// stages followed by the column stages, without strided indexing.
 pub fn fwht_2d_inplace(buf: &mut [i64], n: usize) {
     debug_assert!(n > 0 && n.is_power_of_two() && buf.len() == n * n);
-    // Row transforms (contiguous)
-    for r in 0..n {
-        fwht_1d_inplace(&mut buf[r * n..(r + 1) * n]);
-    }
-    // Column transforms (vectorizable across inner `c` loop!)
-    let mut len = 1usize;
-    while len < n {
-        let step = len << 1;
-        let mut r0 = 0usize;
-        while r0 < n {
-            let mut dr = 0usize;
-            while dr < len {
-                let row_a = (r0 + dr) * n;
-                let row_b = (r0 + dr + len) * n;
-                let (top, bot) = buf.split_at_mut(row_b);
-                let sa = &mut top[row_a..row_a + n];
-                let sb = &mut bot[0..n];
-                for c in 0..n {
-                    let a = sa[c];
-                    let b = sb[c];
-                    sa[c] = a + b;
-                    sb[c] = a - b;
-                }
-                dr += 1;
-            }
-            r0 += step;
-        }
-        len = step;
-    }
+    butterflies(buf);
 }
 
 /// Fit the top-`k` (`k <= 64`) exact integer 2D Walsh-Hadamard spectral terms to an
@@ -197,7 +177,9 @@ pub fn fit_wht_topk(weights: &[i32], n: usize, max_k: usize) -> Result<WhtFormul
     if n == 0 || !n.is_power_of_two() {
         return Err(FormulaError::NonPowerOfTwo(n));
     }
-    if weights.len() != n * n {
+    // A butterfly is a signed sum of at most len original weights.
+    // Bound the whole transform and the extra half-unit for rounding.
+    if n.checked_mul(n) != Some(weights.len()) || weights.len() > u32::MAX as usize {
         return Err(FormulaError::InvalidDimensions(n, n));
     }
     let k = max_k.min(MAX_WHT_TERMS);
@@ -208,8 +190,11 @@ pub fn fit_wht_topk(weights: &[i32], n: usize, max_k: usize) -> Result<WhtFormul
             terms: Vec::new(),
         });
     }
-    let mut spec: Vec<i64> = weights.iter().map(|&w| w as i64).collect();
-    fwht_2d_inplace(&mut spec, n);
+    // len is a power of four and at most 2^30. Even i32::MIN gives
+    // magnitude <= 2^61. The operations cannot wrap, so allow SIMD
+    // without per-lane overflow traps in checked builds.
+    let mut spec: Vec<_> = weights.iter().map(|&w| std::num::Wrapping(i64::from(w))).collect();
+    butterflies(&mut spec);
 
     let scale = (n as i64) * (n as i64);
     let mut top: Vec<(u64, u32, u32, i32)> = Vec::with_capacity(k + 1);
@@ -218,7 +203,7 @@ pub fn fit_wht_topk(weights: &[i32], n: usize, max_k: usize) -> Result<WhtFormul
     for u in 0..n {
         let base = u * n;
         for v in 0..n {
-            let s = spec[base + v];
+            let s = spec[base + v].0;
             let s_abs = s.unsigned_abs();
             // Fast prune: if rounded coeff would be 0 or strictly below current top-k threshold
             if s_abs < ((scale as u64) >> 1) {
@@ -2495,6 +2480,43 @@ pub fn sleep_distill_bank(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fit_matches_direct_signed_basis() {
+        // Dot products give a reference independent of the butterfly layout.
+        for n in [1usize, 2, 4, 8, 16] {
+            let len = n * n;
+            for extreme in [false, true] {
+                let weights: Vec<i32> = (0..len)
+                    .map(|i| match (extreme, i % 3) {
+                        (true, 0) => i32::MIN,
+                        (true, 1) => i32::MAX,
+                        _ => (i * 17 % 43) as i32 - 20,
+                    })
+                    .collect();
+                let mut terms = Vec::new();
+                for frequency in 0..len {
+                    let sum: i128 = weights.iter().enumerate().map(|(i, &w)| {
+                        let sign = if (frequency & i).count_ones() % 2 == 0 { 1 } else { -1 };
+                        i128::from(w) * sign
+                    }).sum();
+                    let rounded = (sum.abs() + (len / 2) as i128) / len as i128 * sum.signum();
+                    let coeff = rounded.clamp(i32::MIN as i128, i32::MAX as i128) as i32;
+                    if coeff != 0 {
+                        terms.push(WhtTerm { u: (frequency / n) as u32, v: (frequency % n) as u32, coeff });
+                    }
+                }
+                terms.sort_by_key(|t| (std::cmp::Reverse(t.coeff.unsigned_abs()), t.u, t.v));
+                terms.truncate(13);
+                assert_eq!(fit_wht_topk(&weights, n, 13).unwrap().terms, terms);
+            }
+        }
+        let invalid = 1 << (usize::BITS / 2);
+        assert_eq!(
+            fit_wht_topk(&[], invalid, 1),
+            Err(FormulaError::InvalidDimensions(invalid, invalid))
+        );
+    }
 
     fn synthetic_wht_block(n: usize, seed: u64, sparse_exceptions: usize) -> Vec<i32> {
         let mut s = seed ^ 0x9e37_79b9_7f4a_7c15;

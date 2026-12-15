@@ -1,0 +1,15 @@
+// The world supplies depth and contact signals. The policy can read only
+// those signals and its own per-agent memory.
+module AgentMindV2<index Agent> {
+  field depth[Agent] : fix16 = 0 @sensorium;
+  field contact[Agent] : i32 = 0 @sensorium;
+  field prediction[Agent] : fix16 = 0 @mind;
+  field surprise[Agent] : i32 = 0 @mind;
+  field belief[Agent] : hv4k = 7 @mind;
+  field context[Agent] : hv4k = 17 @mind;
+  field command[Agent] : i32 = 0 @actuator;
+
+  step floor_guard(x: i32) -> i32 {
+    clamp(x, 0, 20)
+  }
+}

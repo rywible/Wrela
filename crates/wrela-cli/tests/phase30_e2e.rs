@@ -96,10 +96,15 @@ fn verify_rich_abi_file(path: &std::path::Path) -> serde_json::Value {
         serde_json::from_slice(&out.stdout).expect("parse check-decl-abi JSON");
     assert_eq!(v["ok"], true, "check-decl-abi ok=false: {v}");
     assert_eq!(v["validLayout"], true, "invalid layout: {v}");
-    let state_bytes = v["stateBytes"].as_u64().unwrap();
-    let input_bytes = v["inputBytes"].as_u64().unwrap();
-    let output_bytes = v["outputBytes"].as_u64().unwrap();
-    let cols = v["columns"].as_array().unwrap();
+    verify_columns(&v, &v["columns"]);
+    v
+}
+
+fn verify_columns(layout: &serde_json::Value, columns: &serde_json::Value) {
+    let state_bytes = layout["stateBytes"].as_u64().unwrap();
+    let input_bytes = layout["inputBytes"].as_u64().unwrap();
+    let output_bytes = layout["outputBytes"].as_u64().unwrap();
+    let cols = columns.as_array().unwrap();
     let mut ranges: Vec<(String, u64, u64, String)> = Vec::with_capacity(cols.len());
     for c in cols {
         let name = c["name"].as_str().unwrap().to_string();
@@ -137,15 +142,18 @@ fn verify_rich_abi_file(path: &std::path::Path) -> serde_json::Value {
             }
         }
     }
-    v
 }
+
+// These tests submit to the same physical device. Keep unrelated dispatches
+// out of both timing windows, including on hosts with multiple logical queues.
+static METAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[test]
 fn phase30_rich_abi_simworld_bench_v2_and_250_random_worlds() {
     let dir = tmp_dir("rich_abi");
 
     // 1. Verify SimWorld.Wrela exact cardinalities AND channel segment placement!
-    let sim_v = verify_rich_abi_file(&repo_root().join("cartridges/showcase/SimWorld.Wrela"));
+    let sim_v = verify_rich_abi_file(&repo_root().join("crates/wrela-cli/tests/fixtures/phase27/SimWorld.Wrela"));
     let sim_cols = sim_v["columns"].as_array().unwrap();
     let heat_col = sim_cols.iter().find(|c| c["name"] == "field.heat").unwrap();
     assert_eq!(heat_col["card"], 64);
@@ -170,7 +178,13 @@ fn phase30_rich_abi_simworld_bench_v2_and_250_random_worlds() {
     for entry in std::fs::read_dir(&bench_dir).expect("read cartridges/bench_v2") {
         let p = entry.unwrap().path();
         if p.extension().and_then(|s| s.to_str()) == Some("Wrela") {
-            verify_rich_abi_file(&p);
+            let out = Command::new(oracle_bin()).args(["manifest-v2", "--source"])
+                .arg(&p).output().unwrap();
+            assert!(out.status.success(), "manifest failed for {}", p.display());
+            let data: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(data["codecRoundtrip"], true);
+            let m = &data["manifest"];
+            verify_columns(&m["layout"], &m["columns"]);
             bench_count += 1;
         }
     }
@@ -256,6 +270,7 @@ fn phase30_rich_abi_simworld_bench_v2_and_250_random_worlds() {
 
 #[test]
 fn phase30_parallel_wgsl_256_multi_dispatch_metal_parity_and_conservation() {
+    let _device = METAL.lock().unwrap_or_else(|e| e.into_inner());
     let dir = tmp_dir("par_wgsl");
     let ctx = GpuContext::acquire().expect("Apple Metal / WebGPU adapter required");
     let card: u32 = 1024;
@@ -466,6 +481,7 @@ fn phase30_parallel_wgsl_256_multi_dispatch_metal_parity_and_conservation() {
 
 #[test]
 fn phase30_polyhedral_time_skewed_3d_stencil_metal_benchmark_and_negative_rejections() {
+    let _device = METAL.lock().unwrap_or_else(|e| e.into_inner());
     let ctx = GpuContext::acquire().expect("Apple Metal / WebGPU adapter required");
     let oracle = oracle_bin();
 
@@ -518,7 +534,7 @@ fn phase30_polyhedral_time_skewed_3d_stencil_metal_benchmark_and_negative_reject
     assert!(!verify_poly_tile_cert(&oracle, &bad_bufs, false).unwrap().accepted);
 
     // 2. Program-coupled `--source` certification (`checkPolyTileCertForProg`) against `SimWorld.Wrela` (`morton3d(4)` = 4×4×4, `radius: 1`):
-    let simworld = repo_root().join("cartridges/showcase/SimWorld.Wrela");
+    let simworld = repo_root().join("crates/wrela-cli/tests/fixtures/phase27/SimWorld.Wrela");
     let sim_cert = PolyTileCert {
         grid_x: 4, grid_y: 4, grid_z: 4,
         tile_x: 4, tile_y: 4, tile_z: 4,
@@ -661,6 +677,7 @@ fn phase30_polyhedral_time_skewed_3d_stencil_metal_benchmark_and_negative_reject
         .collect();
     let bw_ticks = p_1d_bw.cert.temporal_depth * 2;
     let wgsl_4m_untiled = wrela_gpu::emit_untiled_stencil_wgsl(4_194_304, 1, 1, 1, 2, 1, 3, false);
+    let samples = 11;
     let untiled_4m = run_pingpong_stencil_wgsl(
         &ctx,
         &wgsl_4m_untiled,
@@ -668,7 +685,7 @@ fn phase30_polyhedral_time_skewed_3d_stencil_metal_benchmark_and_negative_reject
         4_194_304u32.div_ceil(256),
         bw_ticks,
         1,
-        3,
+        samples,
     )
     .expect("4M untiled 256 GPU");
     let poly_4m = run_pingpong_stencil_wgsl_3d(
@@ -678,7 +695,7 @@ fn phase30_polyhedral_time_skewed_3d_stencil_metal_benchmark_and_negative_reject
         p_1d_bw.cert.workgroup_grid(),
         bw_ticks / p_1d_bw.cert.temporal_depth,
         p_1d_bw.cert.temporal_depth,
-        3,
+        samples,
     )
     .expect("4M poly-tiled K=8 GPU");
     assert_eq!(poly_4m.state_hash, untiled_4m.state_hash);
@@ -911,10 +928,11 @@ fn phase30_v128_simd_auditwasm_parity_and_fuel_speedup() {
 
 #[test]
 fn phase30_simworld_and_bench_v2_end_to_end_parity() {
+    let _device = METAL.lock().unwrap_or_else(|e| e.into_inner());
     let dir = tmp_dir("e2e_parity");
     let oracle = oracle_bin();
     let worlds = [
-        repo_root().join("cartridges/showcase/SimWorld.Wrela"),
+        repo_root().join("crates/wrela-cli/tests/fixtures/phase27/SimWorld.Wrela"),
         repo_root().join("cartridges/bench_v2/sdf_march_v2.Wrela"),
         repo_root().join("cartridges/bench_v2/sparse_dot_v2.Wrela"),
         repo_root().join("cartridges/bench_v2/e8_snap_v2.Wrela"),

@@ -730,6 +730,23 @@ theorem polyTile_wgsl_zero_float (L : MemoryLayout) (c : PolyTileCert) (sh : Wgs
     simp [hcond.1, hblen, hsram, hfn]
   · simp at h
 
+/-- Give each padded cell one lane. The center stays in a register while
+    neighboring lanes exchange the previous substep through shared memory.
+    The halo absorbs errors at the outer edges of the local array. At the
+    two physical endpoints we always reuse the current center value. -/
+private def emitLineStages (c : PolyTileCert) (halo : Nat) : String :=
+  let center := wgslI32Lit (c.stencilWeightCenter + 4 * c.stencilWeightNbr)
+  let weight := wgslI32Lit c.stencilWeightNbr
+  let stages := (List.range c.temporalDepth).map fun t =>
+    let (src, dst) := if t % 2 == 0 then ("sram_a", "sram_b") else ("sram_b", "sram_a")
+    "    v = (" ++ center ++ " * v + " ++ weight ++ " * (" ++ src ++ "[lo] + " ++ src ++
+      "[hi])) >> " ++ toString c.stencilShift ++ "u;\n" ++
+    "    " ++ dst ++ "[tid] = v;\n    workgroupBarrier();\n"
+  "    let x = ox + i32(tid) - " ++ toString halo ++ "i;\n" ++
+  "    let lo = select(tid - 1u, tid, tid == 0u || x == 0i);\n" ++
+  "    let hi = select(tid + 1u, tid, tid == 255u || x == " ++ toString (c.gridX - 1) ++ "i);\n" ++
+  "    var v = sram_a[tid];\n" ++ String.join stages
+
 /-- Emit executable pure-integer (`wgslTextZeroFloatAudit = true`) time-skewed double-buffered
     `var<workgroup>` 3D stencil compute shader text for any accepted `PolyTileCert`, using true
     3D workgroup dispatch `(wid.x, wid.y, wid.z)` (no 65,535 total-workgroup cap), exact
@@ -801,6 +818,10 @@ def emitPolyTiledWgsl (c : PolyTileCert) : Option String :=
       "    }\n" ++
       "    workgroupBarrier();\n" ++
       "    // Stage 2: Execute K=" ++ toString c.temporalDepth ++ " time-skewed substeps inside on-chip SRAM\n" ++
+      (if hy == 0 && hz == 0 && hx > 0 && hx ≤ 16 && c.haloRadius == 1 &&
+          px == 256 then
+        emitLineStages c hx
+      else
       "    for (var s: u32 = 0u; s < " ++ toString c.temporalDepth ++ "u; s = s + 1u) {\n" ++
       "        let use_a_src: bool = ((s & 1u) == 0u);\n" ++
       "        let shrink: u32 = (s + 1u) * " ++ toString c.haloRadius ++ "u;\n" ++
@@ -898,7 +919,7 @@ def emitPolyTiledWgsl (c : PolyTileCert) : Option String :=
       "            }\n" ++
       "        }\n" ++
       "        workgroupBarrier();\n" ++
-      "    }\n" ++
+      "    }\n") ++
       "    // Stage 3: Write back strictly disjoint tileX * tileY * tileZ output tile to global VRAM\n" ++
       "    let out_vol: u32 = " ++ toString (c.tileX * c.tileY * c.tileZ) ++ "u;\n" ++
       "    let final_in_b: bool = ((" ++ toString c.temporalDepth ++ "u & 1u) == 1u);\n" ++

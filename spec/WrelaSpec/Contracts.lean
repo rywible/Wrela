@@ -1838,15 +1838,45 @@ theorem sNat16_add (a b : BitVec 16)
   exact sNat16_ofInt16 (sNat 16 a.toNat + sNat 16 b.toNat) (by rcases hb with hb | hb <;> omega)
     (by rcases hb with hb | hb <;> omega)
 
-set_option maxHeartbeats 6400000 in
-theorem roundEven16_spec : ∀ x : BitVec 16,
-    sNat 16 (roundEven16 x).toNat = roundEven (sNat 16 x.toNat) := by
-  decide
+/-- Splitting the low bit avoids enumerating all 65,536 words in the kernel. -/
+private theorem round16_bits (x : BitVec 16) :
+    (roundEven16 x).toNat + x.toNat % 2 = x.toNat ∧
+    (roundOdd16 x).toNat = (roundEven16 x).toNat + 1 := by
+  have hz : roundEven16 x &&& 1 = 0#16 := by
+    unfold roundEven16
+    rw [BitVec.and_assoc, show ((65534 : BitVec 16) &&& 1) = 0#16 by decide, BitVec.and_zero]
+  have hz' : roundEven16 x &&& (x &&& 1) = 0#16 := by
+    rw [BitVec.and_comm x, ← BitVec.and_assoc, hz, BitVec.zero_and]
+  have hx : roundEven16 x ||| (x &&& 1) = x := by
+    unfold roundEven16
+    rw [← BitVec.and_or_distrib_left, show ((65534 : BitVec 16) ||| 1) = BitVec.allOnes 16 by decide,
+      BitVec.and_allOnes]
+  have ho : roundEven16 x ||| 1 = roundOdd16 x := by
+    unfold roundOdd16
+    conv => rhs; lhs; rw [← hx]
+    rw [BitVec.or_assoc, show (x &&& 1 ||| 1) = 1 from by
+      conv => lhs; rhs; rw [← BitVec.allOnes_and (x := (1 : BitVec 16))]
+      rw [← BitVec.and_or_distrib_right, BitVec.or_allOnes, BitVec.allOnes_and]]
+  constructor
+  · have h := BitVec.toNat_add_of_and_eq_zero hz'
+    rw [BitVec.add_eq_or_of_and_eq_zero _ _ hz', hx, BitVec.toNat_and, show (1 : BitVec 16).toNat = 1 by decide,
+      Nat.and_one_is_mod] at h
+    exact h.symm
+  · have h := BitVec.toNat_add_of_and_eq_zero hz
+    rw [BitVec.add_eq_or_of_and_eq_zero _ _ hz, ho, show (1 : BitVec 16).toNat = 1 by decide] at h
+    exact h
 
-set_option maxHeartbeats 6400000 in
-theorem roundOdd16_spec : ∀ x : BitVec 16,
+theorem roundEven16_spec (x : BitVec 16) :
+    sNat 16 (roundEven16 x).toNat = roundEven (sNat 16 x.toNat) := by
+  have h := (round16_bits x).1
+  unfold sNat roundEven
+  repeat' first | omega | split
+
+theorem roundOdd16_spec (x : BitVec 16) :
     sNat 16 (roundOdd16 x).toNat = roundOdd (sNat 16 x.toNat) := by
-  decide
+  have h := round16_bits x
+  unfold sNat roundOdd
+  repeat' first | omega | split
 
 /-- The reference Int-model snap (kept for comparison). -/
 def snapBv (v : Vec8BV) : Vec8BV := fromIntVec8 (snap (toIntVec8 v))

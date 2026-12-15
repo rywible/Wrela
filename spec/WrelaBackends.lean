@@ -4,3 +4,6 @@
 -/
 import WrelaIR
 import WrelaBackends.ParToWgsl
+import WrelaBackends.WasmSound
+import WrelaBackends.WgslCodec
+import WrelaBackends.Scanout

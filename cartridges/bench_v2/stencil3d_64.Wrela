@@ -1,0 +1,21 @@
+// Balanced forcing and heat exchange over the radius-one Morton neighborhood.
+world Stencil3D64 {
+  index Cell = morton3d(64);
+  index Edge = neighbors(Cell, radius: 1);
+  clock fast = @1x;
+  field heat[Cell] : i32 = 0;
+  dynamics drive @fast (locality: 0, rewind: landauer) {
+    for c: Cell {
+      shear heat[c] += if (to_i32(c) & 1) == 0 { 64 } else { -64 };
+    }
+  }
+  dynamics diffuse @fast (locality: 1, rewind: landauer) {
+    for (u, v): Edge {
+      let q = (prev heat[u] - prev heat[v]) >> 4;
+      flux heat[u -> v] = q;
+    }
+  }
+  law energy_closed { reduce(+, 0, for c: Cell => heat[c]) == 0; }
+  probe variation { reduce(+, 0, for c: Cell => heat[c] * heat[c]); }
+  probe total { reduce(+, 0, for c: Cell => heat[c]); }
+}

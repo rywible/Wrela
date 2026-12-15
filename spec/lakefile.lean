@@ -24,8 +24,6 @@ lean_lib WrelaVerify where
 @[default_target]
 lean_lib WrelaSpec where
 
-lean_lib WrelaFfi where
-
 @[default_target]
 lean_exe "wrela-oracle" where
   root := `WrelaSpec.Cli
@@ -37,3 +35,6 @@ lean_exe "wrela-dst" where
 @[default_target]
 lean_exe "wrela-lemma-search" where
   root := `WrelaSpec.LemmaSearch
+
+lean_exe "wrela-codegen" where
+  root := `WrelaCodegen

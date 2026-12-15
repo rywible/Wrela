@@ -14,6 +14,31 @@ import WrelaLang
 import WrelaIR
 import WrelaBackends
 import WrelaVerify
+import WrelaCore.OracleFrame
+import WrelaBackends.Scanout
+
+#print axioms WrelaBackends.scanout_word_limits
+#print axioms WrelaBackends.wideAdd_value
+#print axioms WrelaBackends.wideSquare_value
+#print axioms WrelaBackends.wideRoot_trial
+#print axioms WrelaIR.WordRegion.intern_resolves
+#print axioms WrelaIR.WordRegion.intern_value
+#print axioms WrelaVerify.WordCode.scalar_binary
+#print axioms WrelaVerify.WordCode.scalar_choose
+#print axioms WrelaVerify.WordCode.vector_binary
+#print axioms WrelaIR.ScheduledPar.no_shared_kernel
+#print axioms WrelaIR.WordRegion.fastBinary_eq
+#print axioms WrelaIR.observe_display_sensor
+#print axioms WrelaIR.WordRegion.deferred_sum
+#print axioms WrelaBackends.WasmRegs.run_eq
+#print axioms WrelaVerify.ExecutionPlan.evalDecoded_shallow
+#print axioms WrelaVerify.ExecutionPlan.emitted_schedule
+#print axioms WrelaVerify.ExecutionPlan.checkCommit_sound
+#print axioms WrelaIR.WordRegion.clockPeriod_sound
+#print axioms WrelaIR.WordRegion.paired_gather
+#print axioms WrelaIR.WordRegion.packed_blend
+#print axioms WrelaVerify.ExecutionPlan.emitted_artifacts
+#print axioms WrelaVerify.transferComponent_sound
 
 -- Phase 2: AntiVacuity
 #print axioms WrelaSpec.compile_end_to_end
@@ -621,3 +646,25 @@ import WrelaVerify
 #print axioms WrelaVerify.parAD_memory_constant
 #print axioms WrelaVerify.negatePureKernel_exact_neg
 #print axioms WrelaVerify.witness_parAD_blanket_and_65k_constant_mem
+
+-- SSA, binary codecs, execution and framing
+#print axioms WrelaIR.lowerParToScalarIR_wf
+#print axioms WrelaIR.passCSE_sound
+#print axioms WrelaIR.passDSE_sound
+#print axioms WrelaIR.passIntervalNarrow_sound
+#print axioms WrelaIR.passStrengthReduce_sound
+#print axioms WrelaIR.witness_scalarRewrites_licm_fuel_reduction
+#print axioms WrelaIR.witness_scalarRewrites_real_fuel_reduction
+#print axioms WrelaBackends.decode_encode_wasmV2
+#print axioms WrelaBackends.lowerParToWasmV2_matches_evalParIRSteps
+#print axioms WrelaBackends.witness_wasmV2_v128_and_roundtrip
+#print axioms WrelaBackends.decode_emit_wgsl
+#print axioms WrelaBackends.wgsl_text_zero_float
+#print axioms WrelaCore.oracleFrame_roundtrip
+#print axioms WrelaVerify.wrela_v2_end_to_end_sound
+#print axioms WrelaCore.Mem.readSpan_eq_bytes
+#print axioms WrelaCore.Mem.writeSpan_eq_bytes
+#print axioms WrelaCore.stateHashBytes_eq_array
+#print axioms WrelaVerify.declaredSumLaw_sound
+#print axioms WrelaVerify.certifiedLaw_observed
+#print axioms WrelaVerify.decodedWasm_commitTrace

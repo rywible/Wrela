@@ -163,6 +163,13 @@ def extractParSimdLoops (p : ParProg) : List ParSimdLoop :=
                                    dstOff := dstCol.off, srcOff := srcCol.off, card := totalCard, clk := clk }
                           else none
                       | none => none
+                  | op, .varExpr _ (.unop _ ty _ _ .neg (.lit _ _ _ _ n)) _ =>
+                      let bits := toTwosComp ty (maskDeclInt ty (-(n : Int)))
+                      let simd := match op with
+                        | .addEq => ParSimdOp.wrapAddConst bits
+                        | .xorEq => ParSimdOp.xorConst bits
+                      some { width := w, op := simd,
+                             dstOff := dstCol.off, srcOff := dstCol.off, card := totalCard, clk := clk }
                   | .addEq, .varExpr _ (.lit _ _ _ _ n) _ =>
                       some { width := w, op := .wrapAddConst n,
                              dstOff := dstCol.off, srcOff := dstCol.off, card := totalCard, clk := clk }

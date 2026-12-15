@@ -539,8 +539,7 @@ theorem parPolyTile_sound (p : ParProg) (idx : Nat) (cert : ParPolyTileCert)
               exact parPolyTile_tiled_matches_global_K topo radius kernel cert g0 wgOrder i hlt hcov
 
 /-- Unified `WrelaCore.CertChecker` instance for `(ParProg × Nat, ParPolyTileCert)`. -/
-instance : CertChecker (ParProg × Nat) ParPolyTileCert where
-  check goal cert := checkParPolyTileForProg goal.1 goal.2 cert
+instance : CertGoal (ParProg × Nat) where
   Valid goal :=
     ∃ cert,
       checkParPolyTileForProg goal.1 goal.2 cert = true ∧
@@ -553,6 +552,9 @@ instance : CertChecker (ParProg × Nat) ParPolyTileCert where
         (∀ g0 wgOrder i, i < spaceCard topo.space → ownerWgOfCell cert topo.space i ∈ wgOrder →
           evalParPolyTiledPerm topo radius kernel cert wgOrder g0 i =
             evalStencilGridK topo radius kernel cert.temporalDepth g0 i)
+
+instance : CertChecker (ParProg × Nat) ParPolyTileCert where
+  check goal cert := checkParPolyTileForProg goal.1 goal.2 cert
   sound goal cert h := by
     rcases parPolyTile_sound goal.1 goal.2 cert h with
       ⟨topo, radius, src, dst, kernel, _, _, _, hget, _, _, _, _, _, _, _, _, _, hsram, hperm, htiled⟩

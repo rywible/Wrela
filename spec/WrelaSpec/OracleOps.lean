@@ -1,22 +1,7 @@
-/-
-  WrelaFfi — Phase 32 Zero-Subprocess In-Process C-FFI Entrypoints.
-
-  IMPORTANT TCB BOUNDARY:
-  This file intentionally lives OUTSIDE `spec/WrelaSpec/` so that every formal
-  specification module under `spec/WrelaSpec/*.lean` remains 100% pure (zero
-  `@[export]`, zero `extern`, zero `unsafe`, zero `partial`, verified by
-  `spec/check-axioms.sh`).
-
-  Every function here delegates directly to the exact same pure Lean compiler
-  functions called by `WrelaSpec.Cli` and `WrelaSpec.EndToEndSound`, guaranteeing
-  bit-identical `.wasm` bytes and `.wgsl` text between in-process FFI and the
-  standalone `wrela-oracle` subprocess CLI — while returning raw `(metaJson,
-  wasmBytes, wgslText)` across C-FFI with zero hex encoding or WGSL JSON escaping.
--/
-import WrelaSpec.Cli
+import WrelaSpec.OracleV2
 import WrelaSpec.EndToEndSound
 
-namespace WrelaFfi
+namespace WrelaSpec.OracleOps
 
 open WrelaSpec
 
@@ -28,17 +13,16 @@ private def modeToStr : ProdMode → String
   | .optimized => "optimized"
   | .fallbackDev => "fallback_dev"
 
-private def intListJsonFfi (xs : List Int) : String :=
+private def intListJson (xs : List Int) : String :=
   "[" ++ String.intercalate "," (xs.map toString) ++ "]"
 
 private def errTriple (metaJson : String) : String × ByteArray × String :=
   (metaJson, ByteArray.empty, "")
 
-/-- Zero-copy in-process compiler returning `(metaJson, wasmBytes, wgslText)` directly
+/-- Worker compiler returning `(metaJson, wasmBytes, wgslText)` directly
     matching `wrela-oracle compile` & `wrela-oracle compile-wgsl` bit-for-bit across
     both declarative `.Wrela 2.0` and `--internal-core-ir` sources. -/
-@[export wrela_ffi_compile_raw]
-def ffiCompileRaw (source : ByteArray) (traceStr : String) (strictProdU8 : UInt8)
+def runCompileRaw (source : ByteArray) (traceStr : String) (strictProdU8 : UInt8)
     (hotKernelsCsv : String) (entryFn : String) (targetStr : String) (kernelStr : String)
     (internalCoreIrU8 : UInt8) : String × ByteArray × String :=
   let strictProd := strictProdU8 != 0
@@ -186,9 +170,8 @@ def ffiCompileRaw (source : ByteArray) (traceStr : String) (strictProdU8 : UInt8
                   "\",\"wasmBytes\":" ++ toString out.wasm.size ++ extraMeta ++ "}"
                 (metaJson, out.wasm, wgslText)
 
-/-- Zero-subprocess in-process `prove-laws` matching `wrela-oracle prove-laws` bit-for-bit. -/
-@[export wrela_ffi_prove_laws_json]
-def ffiProveLawsJson (source : ByteArray) : String :=
+/-- Worker `prove-laws` matching `wrela-oracle prove-laws` bit-for-bit. -/
+def runProveLawsJson (source : ByteArray) : String :=
   match declLex source with
   | none => "{\"ok\":false,\"stage\":\"decl-lex\"}"
   | some toks =>
@@ -221,9 +204,8 @@ def ffiProveLawsJson (source : ByteArray) : String :=
             ",\"laws\":[" ++ String.intercalate "," lawObjs ++
             "],\"lawProblems\":[" ++ String.intercalate "," (problems.map declLawProblemJson) ++ "]}"
 
-/-- Zero-subprocess in-process `check-law-cert` matching `wrela-oracle check-law-cert` bit-for-bit. -/
-@[export wrela_ffi_check_law_cert_json]
-def ffiCheckLawCertJson (source : ByteArray) (lawName : String) (certStr : String) : String :=
+/-- Worker `check-law-cert` matching `wrela-oracle check-law-cert` bit-for-bit. -/
+def runCheckLawCertJson (source : ByteArray) (lawName : String) (certStr : String) : String :=
   match declLex source with
   | none => "{\"ok\":false,\"stage\":\"decl-lex\"}"
   | some toks =>
@@ -244,10 +226,9 @@ def ffiCheckLawCertJson (source : ByteArray) (lawName : String) (certStr : Strin
               "\",\"origItems\":" ++ toString prog.items.length ++
               ",\"elidedItems\":" ++ toString elidedCount ++ "}"
 
-/-- Zero-copy in-process `lower-adjoint` returning `(metaJson, wasmBytes, wgslText)` directly,
+/-- Worker `lower-adjoint` returning `(metaJson, wasmBytes, wgslText)` directly,
     matching `wrela-oracle lower-adjoint` bit-for-bit with zero temp-file I/O. -/
-@[export wrela_ffi_lower_adjoint_raw]
-def ffiLowerAdjointRaw (source : ByteArray) (lossProbe : String) : String × ByteArray × String :=
+def runLowerAdjointRaw (source : ByteArray) (lossProbe : String) : String × ByteArray × String :=
   let lossProbe? := if lossProbe.isEmpty then none else some lossProbe
   match declLex source with
   | none => errTriple "{\"ok\":false,\"stage\":\"decl-lex\"}"
@@ -273,9 +254,9 @@ def ffiLowerAdjointRaw (source : ByteArray) (lossProbe : String) : String × Byt
                       "\",\"nState\":" ++ toString adProg.nState ++
                       ",\"nParam\":" ++ toString adProg.nParam ++
                       ",\"opsCount\":" ++ toString adProg.ops.length ++
-                      ",\"initState\":" ++ intListJsonFfi adProg.initState ++
-                      ",\"initParams\":" ++ intListJsonFfi adProg.initParams ++
-                      ",\"lossWeights\":" ++ intListJsonFfi adProg.lossWeights ++
+                      ",\"initState\":" ++ intListJson adProg.initState ++
+                      ",\"initParams\":" ++ intListJson adProg.initParams ++
+                      ",\"lossWeights\":" ++ intListJson adProg.lossWeights ++
                       ",\"stateBytes\":" ++ toString L.stateBytes ++
                       ",\"inputBytes\":" ++ toString L.inputBytes ++
                       ",\"tableBytes\":" ++ toString L.tableBytes ++
@@ -289,10 +270,9 @@ def ffiLowerAdjointRaw (source : ByteArray) (lossProbe : String) : String × Byt
               | none =>
                   errTriple "{\"ok\":false,\"accepted\":false,\"stage\":\"compile-adjoint\"}"
 
-/-- Zero-subprocess in-process declarative 4-way Lean evaluator (`evalDeclStep` == `evalStep` ==
+/-- Worker declarative 4-way Lean evaluator (`evalDeclStep` == `evalStep` ==
     `evalWgslStep` == `evalWasmCallMem`) for 5-way hardware parity testing. -/
-@[export wrela_ffi_eval_decl_json]
-def ffiEvalDeclJson (source : ByteArray) (stateBytes : ByteArray) (inputBytes : ByteArray)
+def runEvalDeclJson (source : ByteArray) (stateBytes : ByteArray) (inputBytes : ByteArray)
     (ticksU32 : UInt32) : String :=
   let ticks := if ticksU32.toNat == 0 then 1 else ticksU32.toNat
   match declLex source with
@@ -382,10 +362,9 @@ def ffiEvalDeclJson (source : ByteArray) (stateBytes : ByteArray) (inputBytes : 
                   ",\"coreMatchesWgsl\":" ++ boolStr matchCW ++
                   wasmEvalJson ++ "}"
 
-/-- Zero-copy in-process invocation of the Phase 32 top-level certified
+/-- Worker invocation of the Phase 32 top-level certified
     `compileWrelaEndToEnd` pipeline (whose soundness is proved by `wrela_end_to_end_sound`). -/
-@[export wrela_ffi_compile_end_to_end_raw]
-def ffiCompileEndToEndRaw (source : ByteArray) (strictProdU8 : UInt8)
+def runCompileEndToEndRaw (source : ByteArray) (strictProdU8 : UInt8)
     (enableParWgslU8 : UInt8) (enableSimdU8 : UInt8) : String × ByteArray × String :=
   let sched : EndToEndSchedule :=
     { strictProd := strictProdU8 != 0
@@ -409,4 +388,4 @@ def ffiCompileEndToEndRaw (source : ByteArray) (strictProdU8 : UInt8)
         ",\"wasmHasV128\":" ++ boolStr (bytesContainV128Prefix art.wasmBytes) ++ "}"
       (metaJson, art.wasmBytes, wgslText)
 
-end WrelaFfi
+end WrelaSpec.OracleOps

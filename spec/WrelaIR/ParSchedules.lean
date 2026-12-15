@@ -1,23 +1,3 @@
-/-
-  WrelaIR.ParSchedules — Phase 36 Part 6: Rebased `ParGodelSwitch`, `ParLightConeCert`, & `tune` Schedules.
-
-  Rebases three Phase 25–26 capabilities cleanly onto frozen 14-constructor `ParIR` + `CartridgeManifest`:
-  1. **`ParGodelSwitch`**: live self-modification certificate checker that genuinely inspects `oldP`,
-     `newP`, `oldM`, and `newM` (ZERO untrusted booleans!) — enforcing exact `abiHash` equality,
-     exact `SoaLayout` (`memLayout`, `columns`, `pools`, `channels`) preservation, preservation of
-     ALL `oldP.prog.laws` ASTs in `newP.prog.laws`, and Layer-A `.world` blanket field preservation!
-  2. **`ParLightConeCert`** (via `WrelaCore.CertChecker`): async spatial region ticking certified by
-     exact `BoundaryMode`-aware Chebyshev distance (including toroidal wrap-around distance for
-     `BoundaryMode.wrap`!), verifying `c.topo.radius == c.localityRadius`, in-bounds region indices,
-     and `dist(a, b) > 2 * r * k`, linked directly to disjoint `WrelaCore.Mem` column writes via
-     `writeSpan_commute_disjoint`!
-  3. **`applyTuneSchedule`**: executes REAL `ParIR → ParIR` non-semantic schedule transformations
-     (e.g., `fuseRedundantSnapshots` collapsing redundant adjacent `.snapshot [] []` barriers when
-     `fuse` is enabled in `tune`) and proves **`applyTuneSchedule_sem_invariant`** by genuine
-     structural induction over `ParStmt` (NOT a no-op `rfl`!)!
-
-  ZERO forbidden TCB tokens; axioms ⊆ `{propext, Quot.sound, Classical.choice}`.
--/
 import WrelaIR.ParIR
 
 namespace WrelaIR
@@ -25,9 +5,9 @@ namespace WrelaIR
 open WrelaCore
 open WrelaLang
 
-/-! ## 1. Rebased `ParGodelSwitch` (Zero Untrusted Booleans!) -/
+/-! ## 1. Live migration -/
 
-/-- Proof-carrying live mutation certificate over `ParIR` + `CartridgeManifest`.
+/-- Structural compatibility request over `ParIR` + `CartridgeManifest`.
     All invariants (`abiHash`, `SoaLayout`, `laws`, Layer-A `.world` fields) are checked directly
     against `oldP`, `newP`, `oldM`, and `newM` — ZERO untrusted booleans! -/
 structure ParGodelCert where
@@ -45,14 +25,12 @@ def layerAWorldFieldsPreserved (oldEnv newEnv : ElabEnv) : Bool :=
     else true
 
 /-- Check that every `law` declared in `oldP.prog.laws` is preserved verbatim in `newP.prog.laws`. -/
-def lawsPreserved (oldP newP : ParProg) : Bool :=
+def lawDeclarationsRetained (oldP newP : ParProg) : Bool :=
   oldP.prog.laws.all fun ol =>
-    newP.prog.laws.any fun nl => nl.name == ol.name && nl.expr == ol.expr
+    newP.prog.laws.any fun nl => nl.name == ol.name && nl.clk == ol.clk && nl.expr == ol.expr
 
-/-- Total checker for live `ParGodelSwitch`:
-    genuinely verifies `CartridgeManifest.abiHash`, `MemoryLayout`, `SoaLayout` (`columns`, `pools`,
-    `channels`), preservation of ALL `oldP.prog.laws`, and Layer-A `.world` field supremacy! -/
-def checkParGodelSwitch (oldP newP : ParProg) (oldM newM : CartridgeManifest)
+/-- Compatibility alone never authorizes changing a live transition. -/
+def checkParCompatibility (oldP newP : ParProg) (oldM newM : CartridgeManifest)
     (cert : ParGodelCert) : Bool :=
   (oldM.abiHash == newM.abiHash) &&
   (cert.oldAbiHash == oldM.abiHash) &&
@@ -62,25 +40,37 @@ def checkParGodelSwitch (oldP newP : ParProg) (oldM newM : CartridgeManifest)
   (oldP.layout.pools == newP.layout.pools) &&
   (oldP.layout.channels == newP.layout.channels) &&
   layerAWorldFieldsPreserved oldP.prog.env newP.prog.env &&
-  lawsPreserved oldP newP
+  lawDeclarationsRetained oldP newP
 
-/-- **Theorem (`parGodelSwitch_sound`)**:
-    Every accepted live `ParGodelSwitch` strictly preserves `CartridgeManifest.abiHash`,
-    `MemoryLayout`, `SoaLayout` columns/pools/channels, Layer-A `.world` fields, and ALL laws! -/
-theorem parGodelSwitch_sound (oldP newP : ParProg) (oldM newM : CartridgeManifest)
-    (cert : ParGodelCert) (h : checkParGodelSwitch oldP newP oldM newM cert = true) :
-    oldM.abiHash = newM.abiHash ∧
-    oldP.layout.memLayout = newP.layout.memLayout ∧
-    (oldP.layout.columns == newP.layout.columns) = true ∧
-    layerAWorldFieldsPreserved oldP.prog.env newP.prog.env = true ∧
-    lawsPreserved oldP newP = true := by
-  unfold checkParGodelSwitch at h
-  simp only [Bool.and_eq_true] at h
-  exact ⟨beq_iff_eq.mp h.1.1.1.1.1.1.1.1,
-         beq_iff_eq.mp h.1.1.1.1.1.2,
-         h.1.1.1.1.2,
-         h.1.2,
-         h.2⟩
+/-- Admission requires a live invariant at the actual migration state. Every
+    successor must exist and preserve all declared law evaluations. -/
+structure LiveMigration (oldP newP : ParProg) (m : Mem) where
+  compatible : checkParCompatibility oldP newP
+    (buildCartridgeManifest oldP.prog oldP.layout)
+    (buildCartridgeManifest newP.prog newP.layout)
+    ⟨(buildCartridgeManifest oldP.prog oldP.layout).abiHash,
+     (buildCartridgeManifest newP.prog newP.layout).abiHash⟩ = true
+  invariant : Mem → Prop
+  initial : invariant m
+  next : ∀ x, invariant x → ∃ y hash, evalParIR newP x = some (y, hash) ∧ invariant y
+  laws : ∀ x, invariant x → ∀ l ∈ evalLaws newP.prog newP.layout x, l.2 = true
+
+def runLive (p : ParProg) (m : Mem) : Nat → Option Mem
+  | 0 => some m
+  | n+1 => (runLive p m n).bind fun x => (evalParIR p x).map Prod.fst
+
+theorem parGodelSwitch_sound {oldP newP : ParProg} {m : Mem}
+    (admission : LiveMigration oldP newP m) (n : Nat) :
+    ∃ x, runLive newP m n = some x ∧ ∀ l ∈ evalLaws newP.prog newP.layout x, l.2 = true := by
+  suffices h : ∃ x, runLive newP m n = some x ∧ admission.invariant x by
+    obtain ⟨x, hx, hi⟩ := h
+    exact ⟨x, hx, admission.laws x hi⟩
+  induction n with
+  | zero => exact ⟨m, rfl, admission.initial⟩
+  | succ n ih =>
+    obtain ⟨x, hx, hi⟩ := ih
+    obtain ⟨y, hash, he, hy⟩ := admission.next x hi
+    exact ⟨y, by simp [runLive, hx, he], hy⟩
 
 /-! ## 2. Rebased `ParLightConeCert` (Toroidal `BoundaryMode.wrap` + Real `Mem` Commutation!) -/
 
@@ -296,8 +286,7 @@ theorem parLightCone_mem_async_eq_lockstep (c : ParLightConeCert) (col : SoaColu
   exact hfoldComm c.regionA c.regionB (fun a ha b hb => (hdisj a ha b hb).2) cm
 
 /-- Unified `WrelaCore.CertChecker` instance for `ParLightConeCert`. -/
-instance : CertChecker ParLightConeCert Unit where
-  check c _ := checkParLightConeCert c
+instance : CertGoal ParLightConeCert where
   Valid c :=
     0 < c.asyncHorizon ∧
     c.topo.radius = c.localityRadius ∧
@@ -305,6 +294,9 @@ instance : CertChecker ParLightConeCert Unit where
     (∀ b ∈ c.regionB, b < spaceCard c.topo.space) ∧
     ∀ a ∈ c.regionA, ∀ b ∈ c.regionB,
       2 * c.localityRadius * c.asyncHorizon < spaceChebyshevDist c.topo.space c.topo.boundary a b ∧ a ≠ b
+
+instance : CertChecker ParLightConeCert Unit where
+  check c _ := checkParLightConeCert c
   sound c _ h := parLightCone_disjoint_regions c h
 
 /-! ## 3. Real Non-Semantic `ParIR → ParIR` `tune` Schedule Pass (`applyTuneSchedule`) -/
@@ -331,11 +323,19 @@ def compileTuneConfigFrom (tunes : List TuneDecl) : ParTuneConfig :=
         | "fuse"            => { c2 with fusePasses := true }
         | _ => c2) c) cfg) {}
 
+def sourceTunes (tp : TypedDeclProg) : List TuneDecl :=
+  tp.raw.items.filterMap fun | .tuneDecl td => some td | _ => none
+
+def requestsFusion (tp : TypedDeclProg) (name : String) : Bool :=
+  (sourceTunes tp).any fun t => t.entries.any fun e =>
+    e.target == name && e.passes.any (fun pass => pass.1 == "fuse")
+
+/-- A whole-world join requires opting in every dynamics block.
+    The direct planner can alternatively fuse within a named block. -/
 def compileTuneConfig (p : ParProg) : ParTuneConfig :=
-  let rawTunes := p.prog.raw.items.filterMap fun
-    | .tuneDecl td => some td
-    | _ => none
-  compileTuneConfigFrom rawTunes
+  let cfg := compileTuneConfigFrom (sourceTunes p.prog)
+  { cfg with fusePasses := cfg.fusePasses && !p.prog.dynamics.isEmpty &&
+      p.prog.dynamics.all (fun d => requestsFusion p.prog d.name) }
 
 /-- Real `ParIR → ParIR` pass: collapse consecutive redundant empty `.snapshot [] []` barriers
     (preserving exact `mPrev` & `m` semantics across every barrier boundary!). -/
@@ -345,12 +345,23 @@ def fuseRedundantSnapshots : List ParStmt → List ParStmt
       fuseRedundantSnapshots (.snapshot [] [] :: rest)
   | s :: rest => s :: fuseRedundantSnapshots rest
 
+/-- Combine unconditional dispatches without removing either snapshot.
+    Conditional clocks must still sample at their original program point. -/
+def prependDispatch (st : ParStmt) (rest : List ParStmt) : List ParStmt :=
+  match st, rest with
+  | .clockGate .always xs, .clockGate .always ys :: tail =>
+    .clockGate .always (xs ++ ys) :: tail
+  | _, _ => st :: rest
+
+def fuseDispatches (ss : List ParStmt) : List ParStmt :=
+  (fuseRedundantSnapshots ss).foldr prependDispatch []
+
 /-- Apply non-semantic `tune` schedule directives onto `ParProg`:
-    - When `fusePasses = true`, runs `fuseRedundantSnapshots` on `p.stmts` (a real `ParIR → ParIR` pass!).
+    - When `fusePasses = true`, runs `fuseDispatches` on `p.stmts` (a real `ParIR → ParIR` pass!).
     - Preserves `evalParIR` observable semantics 100% bit-identically! -/
 def applyTuneSchedule (p : ParProg) (tunes : List TuneDecl) : ParProg × ParTuneConfig :=
   let cfg := if tunes.isEmpty then compileTuneConfig p else compileTuneConfigFrom tunes
-  let stmts' := if cfg.fusePasses then fuseRedundantSnapshots p.stmts else p.stmts
+  let stmts' := if cfg.fusePasses then fuseDispatches p.stmts else p.stmts
   ({ p with stmts := stmts' }, cfg)
 
 private theorem evalParStmt_emptySnapshot_eq (f' : Nat) (p : ParProg) (tick : Nat) (mp m : Mem) :
@@ -455,7 +466,38 @@ private theorem fuseRedundantSnapshots_foldl_eq (f' : Nat) (p : ParProg) (tick :
           exact fuseRedundantSnapshots_foldl_eq f' p tick rest _ _
 termination_by ss => ss.length
 
-private theorem applyTuneSchedule_preserves_evalParIR_fuel (p : ParProg) (tunes : List TuneDecl)
+private theorem alwaysStep (f : Nat) (p : ParProg) (tick : Nat) (mp m : Mem)
+    (body : List ParStmt) :
+    evalParStmt (f+1) p tick mp m (.clockGate .always body) =
+      body.foldl (fun (a,b) st => evalParStmt f p tick a b st) (mp,m) := rfl
+
+private theorem fuseDispatches_foldl_eq (fuel : Nat) (p : ParProg) (tick : Nat)
+    (ss : List ParStmt) (mp m : Mem) :
+    (fuseDispatches ss).foldl (fun (a,b) s => evalParStmt (fuel+1) p tick a b s) (mp,m) =
+    ss.foldl (fun (a,b) s => evalParStmt (fuel+1) p tick a b s) (mp,m) := by
+  unfold fuseDispatches
+  rw [← fuseRedundantSnapshots_foldl_eq fuel p tick ss mp m]
+  generalize fuseRedundantSnapshots ss = xs
+  induction xs generalizing mp m with
+  | nil => rfl
+  | cons st xs ih =>
+    rw [List.foldr_cons, List.foldl_cons]
+    dsimp only
+    generalize h : evalParStmt (fuel+1) p tick mp m st = pair
+    cases pair with
+    | mk a b =>
+      rw [← ih a b]
+      revert h
+      generalize xs.foldr prependDispatch [] = rest
+      unfold prependDispatch
+      split
+      · intro h
+        simp only [List.foldl_cons, alwaysStep, List.foldl_append] at h ⊢
+        rw [h]
+      · intro h
+        simp only [List.foldl_cons, h]
+
+theorem applyTuneSchedule_preserves_evalParIR_fuel (p : ParProg) (tunes : List TuneDecl)
     (m : Mem) (f' : Nat) :
     evalParIR (applyTuneSchedule p tunes).1 m (f' + 1) = evalParIR p m (f' + 1) := by
   unfold applyTuneSchedule
@@ -465,23 +507,23 @@ private theorem applyTuneSchedule_preserves_evalParIR_fuel (p : ParProg) (tunes 
     unfold evalParIR
     dsimp only
     have hfn1 : (fun (x : Mem × Mem) st =>
-        evalParStmt (f' + 1) { p with stmts := fuseRedundantSnapshots p.stmts }
+        evalParStmt (f' + 1) { p with stmts := fuseDispatches p.stmts }
           ((Option.map BitVec.toNat (tickLens.read m)).getD 0) x.1 x.2 st) =
         (fun (a, b) st =>
           evalParStmt (f' + 1) p ((Option.map BitVec.toNat (tickLens.read m)).getD 0) a b st) := by
       funext ⟨a, b⟩ st
-      exact evalParStmt_stmts_indep (f' + 1) p (fuseRedundantSnapshots p.stmts) _ a b st
+      exact evalParStmt_stmts_indep (f' + 1) p (fuseDispatches p.stmts) _ a b st
     have hfn2 : (fun (x : Mem × Mem) st =>
         evalParStmt (f' + 1) p ((Option.map BitVec.toNat (tickLens.read m)).getD 0) x.1 x.2 st) =
         (fun (a, b) st =>
           evalParStmt (f' + 1) p ((Option.map BitVec.toNat (tickLens.read m)).getD 0) a b st) := by
       funext ⟨a, b⟩ st; rfl
-    rw [hfn1, hfn2, fuseRedundantSnapshots_foldl_eq]
+    rw [hfn1, hfn2, fuseDispatches_foldl_eq]
   · simp only [hfuse, Bool.false_eq_true, ↓reduceIte]
 
 /-- **Theorem (`applyTuneSchedule_sem_invariant`)**:
     Replacing or adding ANY `tune` directives (even when `fuse` genuinely rewrites `p.stmts`
-    via `fuseRedundantSnapshots`!) leaves `evalParIR` **BIT-IDENTICAL** for EVERY `Mem`! -/
+    via `fuseDispatches`!) leaves `evalParIR` **BIT-IDENTICAL** for EVERY `Mem`! -/
 theorem applyTuneSchedule_sem_invariant (p : ParProg) (tunes1 tunes2 : List TuneDecl) (m : Mem) :
     evalParIR (applyTuneSchedule p tunes1).1 m = evalParIR (applyTuneSchedule p tunes2).1 m := by
   rw [applyTuneSchedule_preserves_evalParIR_fuel p tunes1 m 1023,
@@ -510,6 +552,6 @@ theorem witness_parLightCone_separation :
     checkParLightConeCert badClose = false ∧
     checkParLightConeCert badWrap = false ∧
     checkParLightConeCert badRadius = false ∧
-    (fuseRedundantSnapshots [.snapshot [] [], .snapshot [] []]).length = 1 := by decide
+    (fuseDispatches [.snapshot [] [], .snapshot [] []]).length = 1 := by decide
 
 end WrelaIR

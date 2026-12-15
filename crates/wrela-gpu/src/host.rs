@@ -1038,7 +1038,7 @@ pub(crate) fn map_and_read_buffer(
     }
 }
 
-fn read_gpu_buffer(
+pub(crate) fn read_gpu_buffer(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     src: &wgpu::Buffer,

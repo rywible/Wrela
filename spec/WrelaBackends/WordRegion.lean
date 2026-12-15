@@ -1,0 +1,583 @@
+import WrelaIR.WordRegion
+import WrelaBackends.WasmCodec
+import WrelaBackends.WgslCodec
+
+namespace WrelaBackends.WordCode
+open WrelaIR WrelaCore
+
+/-- Both backends consume identical loop boundaries. A fold starts with
+    an accumulator and counter and closes by yielding a single value. -/
+private def structured {α : Type} (ops : List WordOp)
+    (leaf : WordOp → Nat → List α)
+    (fold : Nat → Nat → Bool → Nat → Nat → Nat → List α → List α) : Option (List α) := do
+  let mut stack : List (List α × Nat × Nat × Nat × Bool) := []
+  let mut code := []
+  for (op,i) in ops.zipIdx do
+    match op with
+    | .carry start count stop =>
+      guard (ops[i+1]? == some .ordinal && count > 0 && count ≤ 4096)
+      stack := (code,i,start,count,stop) :: stack
+      code := []
+    | .ordinal =>
+      let some (_,j,_,_,_) := stack.head? | none
+      guard (j+1 == i)
+    | .finish acc next =>
+      let (outer,j,start,count,stop) :: rest := stack | none
+      guard (acc == j)
+      code := outer ++ fold start count stop j next i code
+      stack := rest
+    | _ => code := code ++ leaf op i
+  guard stack.isEmpty
+  return code
+
+private def controlOK (r : WordRegion) :=
+  (structured (α := Unit) r.ops (fun _ _ => []) (fun _ _ _ _ _ _ _ => [])).isSome
+
+def wasmBin (s : Bool) : WordBin → WasmInstrV2
+  | .add => .i32Add
+  | .sub => .i32Sub
+  | .mul => .i32Mul
+  | .band => .i32And
+  | .bor => .i32Or
+  | .bxor => .i32Xor
+  | .shl => .i32Shl
+  | .shr => if s then .i32ShrS else .i32ShrU
+  | .eq => .i32Eq
+  | .ne => .i32Ne
+  | .lt => if s then .i32LtS else .i32LtU
+  | .le => if s then .i32LeS else .i32LeU
+  | .gt => if s then .i32GtS else .i32GtU
+  | .ge => if s then .i32GeS else .i32GeU
+
+def getReg (i : Nat) : WasmInstrV2 := .localGet (2+i)
+def wasmOp (base axis : Nat) : WordOp → List WasmInstrV2
+  | .literal n => [.i32Const (BitVec.ofNat 32 n).toInt]
+  | .carry .. | .ordinal | .finish .. => []
+  | .lane => [.localGet 1]
+  | .axis i => [.localGet (axis+i)]
+  | .port addr reg => [getReg reg, .i32Const 2, .i32Shl, .i32Load 2 addr.absolute]
+  | .gather off reg => [getReg reg, .i32Const 2, .i32Shl, .i32Load 2 (base+off)]
+  | .load off => [.localGet 1, .i32Const 2, .i32Shl, .i32Load 2 (base+off)]
+  | .binary op signed a b => [getReg a, getReg b, wasmBin signed op]
+  | .choose c yes no => [getReg yes, getReg no, getReg c, .select]
+
+/-- Lower a complete group of four independent lanes. A partial vector
+    instruction set must never silently drop the rest of the graph. -/
+def vectorOp (base start : Nat) : WordOp → Option (List WasmInstrV2)
+  | .literal n => some [.i32Const (BitVec.ofNat 32 n).toInt, .i32x4Splat]
+  | .load off => some [.localGet 1, .i32Const 2, .i32Shl, .v128Load 2 (base+off)]
+  | .binary op _ a b => do
+    let inst ← match op with
+      | .add => some WasmInstrV2.i32x4Add
+      | .sub => some .i32x4Sub
+      | .mul => some .i32x4Mul
+      | .band => some .v128And
+      | .bor => some .v128Or
+      | .bxor => some .v128Xor
+      | _ => none
+    return [.localGet (start+a), .localGet (start+b), inst]
+  | .port .. | .lane | .choose .. | .axis .. | .gather .. | .carry .. | .ordinal | .finish .. => none
+
+private def laneLoop (start stride stop : Nat) (ops : List WasmInstrV2) : List WasmInstrV2 :=
+  if start ≥ stop then [] else
+    [.i32Const start, .localSet 1, .loop (ops ++
+      [.localGet 1, .i32Const stride, .i32Add, .localTee 1, .i32Const stop, .i32LtU, .brIf 0])]
+
+/-- When only part of a lane-independent expression vectorizes, compute
+    the scalar frontier into four-word strips. Walk backwards from stores
+    so a register shared across the cut is materialized exactly once. -/
+private def strip (base scratch start : Nat) (r : WordRegion)
+    (tail : List WasmInstrV2) : Option (List WasmInstrV2) := do
+  guard (r.card ≥ 4 && r.edges == 0 && r.effect.guardReg.isNone && r.effect.stores.isEmpty &&
+    r.effect.ports.isEmpty && r.effect.stream.isNone && r.ops.all (fun
+      | .literal .. | .load .. | .binary .. | .choose .. => true | _ => false))
+  let mut needed := r.writes.map Prod.snd
+  let mut frontier := []
+  let mut vector := []
+  let mut n := 0
+  for (op,i) in r.ops.zipIdx.reverse do
+    unless needed.contains i do continue
+    match vectorOp base start op with
+    | some code =>
+      needed := WordRegion.operands op ++ needed
+      if let .binary .. := op then n := n+1
+      let code := match op with
+        | .load off => [.localGet 1,.i32Const 3,.i32Sub,.i32Const 2,.i32Shl,.v128Load 2 (base+off)]
+        | _ => code
+      vector := code ++ [.localSet (start+i)] ++ vector
+    | none => frontier := i :: frontier
+  guard (n ≥ 2 && !frontier.isEmpty && 16 * frontier.length ≤ 4*r.card)
+  let mut scalar := []
+  let mut live := frontier
+  for (op,i) in r.ops.zipIdx.reverse do
+    if live.contains i then
+      live := WordRegion.operands op ++ live
+      scalar := wasmOp base 0 op ++ [.localSet (2+i)] ++ scalar
+  let spill := frontier.zipIdx.flatMap fun (i,j) =>
+    [WasmInstrV2.localGet 1,.i32Const 3,.i32And,.i32Const 2,.i32Shl,getReg i,.i32Store 2 (scratch+16*j)]
+  let load := frontier.zipIdx.flatMap fun (i,j) =>
+    [WasmInstrV2.i32Const 0,.v128Load 2 (scratch+16*j),.localSet (start+i)]
+  let stores := r.writes.flatMap fun (off,i) =>
+    [WasmInstrV2.localGet 1,.i32Const 3,.i32Sub,.i32Const 2,.i32Shl,.localGet (start+i),.v128Store 2 (base+off)]
+  let stop := (r.card/4)*4
+  let flush := [WasmInstrV2.localGet 1,.i32Const 3,.i32And,.i32Const 3,.i32Eq,
+                .ifElse (load ++ vector ++ stores) []]
+  return laneLoop 0 1 stop (scalar ++ spill ++ flush) ++ laneLoop stop 1 r.card tail
+
+/-- Eight packed lanes yield four adjacent words. Each parity reads the
+    same entering word. Blend their low and high halves in one vector,
+    carrying the original value through any inactive lane. -/
+private def packedStrip (state scratch bytes : Nat) (r : WordRegion)
+    (instructions commits : List WasmInstrV2) : Option (List WasmInstrV2) := do
+  let slots := r.effect.stores.zipIdx
+  guard (r.card ≥ 8 && r.effect.pairs && !r.effect.serial && r.effect.stream.isNone &&
+    r.effect.ports.isEmpty && r.writes.isEmpty && !slots.isEmpty && slots.length*32 ≤ bytes)
+  let spill := slots.flatMap fun ((off,j,v),i) =>
+    let keep := match r.effect.guardReg with
+      | none => []
+      | some active => [getReg j,.i32Const 2,.i32Shl,.i32Load 2 (state+off),getReg active,.select]
+    [WasmInstrV2.localGet 1,.i32Const 6,.i32And,.i32Const 1,.i32Shl,
+     .localGet 1,.i32Const 1,.i32And,.i32Const 4,.i32Shl,.i32Or,getReg v] ++
+      keep ++ [.i32Store 2 (scratch+32*i)]
+  let blend := slots.flatMap fun ((off,_,_),i) =>
+    [WasmInstrV2.localGet 1,.i32Const 7,.i32Sub,.i32Const 1,.i32Shl,
+     .i32Const 0,.v128Load 2 (scratch+32*i),.i32Const 65535,.i32x4Splat,.v128And,
+     .i32Const 0,.v128Load 2 (scratch+32*i+16),.i32Const (-65536),.i32x4Splat,.v128And,
+     .v128Or,.v128Store 2 (state+off)]
+  let stop := r.card/8*8
+  let body := instructions ++ spill ++ [.localGet 1,.i32Const 7,.i32And,.i32Const 7,.i32Eq,.ifElse blend []]
+  return laneLoop 0 1 stop body ++ laneLoop stop 1 r.card (instructions ++ commits)
+
+/-- A stream XOR with no carried dependence can delay its update until
+    the complete projection is available. Later folds (e.g. Hamming)
+    see the committed column before the next lane starts. -/
+private def streamXor (r : WordRegion) (bytes : Nat) : Option (Nat × Nat × Nat) := do
+  let (owner,off,k,v) ← r.effect.stream
+  let .carry _ 128 false ← r.ops[owner]? | none
+  let .binary .bxor _ old rhs ← r.ops[v]? | none
+  guard (r.ops[old]? == some (.gather off k) && bytes ≥ 512)
+  let .binary .add _ base ord ← r.ops[k]? | none
+  let .binary .shl _ lane shift ← r.ops[base]? | none
+  guard (ord == owner+1 && r.ops[lane]? == some .lane && r.ops[shift]? == some (.literal 7))
+  let last := r.ops.findIdx fun | .finish j _ => j == owner | _ => false
+  guard (last == v+1 && r.ops.zipIdx.all (fun (op,i) =>
+    (!(WordRegion.operands op).contains owner || i == last) &&
+    !(WordRegion.operands op).contains last &&
+    (i ≤ owner || i ≥ last || i == old || match op with
+     | .gather a _ => a != off
+     | _ => true)))
+  return (owner,off,rhs)
+
+private def vectorXor (dst scratch counter : Nat) : List WasmInstrV2 :=
+  let addr := [WasmInstrV2.localGet 1,.i32Const 9,.i32Shl,.localGet counter,.i32Add]
+  [.i32Const 0,.localSet counter,.loop (addr ++ addr ++ [.v128Load 2 dst,.localGet counter,
+    .v128Load 2 scratch,.v128Xor,.v128Store 2 dst,.localGet counter,.i32Const 16,.i32Add,
+    .localTee counter,.i32Const 512,.i32LtU,.brIf 0])]
+
+/-- Local 0 holds the entering tick, local 1 the lane. The two disjoint
+    register banks are reused across all the dynamics in the world. -/
+private def wasmRegion (state scratch bytes axis start : Nat) (vectorize : Bool) (r : WordRegion) : List WasmInstrV2 :=
+  let base := if r.copyBack then scratch else state
+  -- The paired commit reads deltas from scratch. Both the scalar
+  -- tail and the vector body add them to the same entering state.
+  let deferred := vectorize && r.copyBack
+  let scalar := fun op => wasmOp base axis op ++
+    (if deferred then wasmOp state axis op ++ [.i32Add] else [])
+  let vector := fun op => do
+    let code ← vectorOp base start op
+    if deferred then return code ++ (← vectorOp state start op) ++ [.i32x4Add]
+    return code
+  let xorStream := if vectorize then streamXor r bytes else none
+  let instructions := (structured r.ops
+    (fun op i => scalar op ++ [.localSet (2+i)])
+    (fun init n stop j next result body =>
+      let publish := match r.effect.stream with
+        | some (owner,off,k,v) => if owner == j then
+            [getReg k,.i32Const 2,.i32Shl,getReg v,.i32Store 2 (state+off)] else []
+        | none => []
+      let (publish,flush) := match xorStream with
+        | some (owner,off,rhs) => if owner == j then
+            ([getReg (j+1),.i32Const 2,.i32Shl,getReg rhs,.i32Store 2 scratch],
+              vectorXor (state+off) scratch (3+j)) else (publish,[])
+        | none => (publish,[])
+      let again := if stop then [getReg j, .i32Const 0, .i32GeS, .i32And] else []
+      let inner := WasmInstrV2.loop (body ++ publish ++ [getReg next,.localSet (2+j),
+        getReg (j+1),.i32Const 1,.i32Add,.localTee (3+j),.i32Const n,.i32LtU] ++ again ++ [.brIf 0])
+      let gated := if stop then [getReg init,.i32Const 0,.i32GeS,.ifElse [inner] []] else [inner]
+      [getReg init,.localSet (2+j),.i32Const 0,.localSet (3+j)] ++ gated ++ flush ++
+        [getReg j, .localSet (2+result)])).getD []
+  let stores := r.writes.flatMap fun (off,i) =>
+    [WasmInstrV2.localGet 1, .i32Const 2, .i32Shl, getReg i, .i32Store 2 (state+off)]
+  let stores := stores ++ r.effect.ports.flatMap fun (a,j,v) =>
+    [getReg j,.i32Const 2,.i32Shl,getReg v,.i32Store 2 a.absolute]
+  let commits := stores ++ r.effect.stores.flatMap fun (off,j,v) =>
+    [getReg j,.i32Const 2,.i32Shl,getReg v,.i32Store 2 (state+off)]
+  let commits := match r.effect.guardReg with
+    | none => commits
+    | some i => [getReg i,.ifElse commits []]
+  let vectors := if !r.effect.stores.isEmpty || r.effect.guardReg.isSome || r.card < 4 || r.edges != 0 then none else r.ops.mapM vector
+  let body := if r.axes > 0 then
+      let addr := [WasmInstrV2.localGet 1, .i32Const 2, .i32Shl]
+      let init := r.writes.zipIdx.flatMap fun ((off,_),i) =>
+        if vectorize then [WasmInstrV2.i32Const 0, .localSet (axis+3+i)]
+        else addr ++ [.i32Load 2 (state+off), .localSet (axis+3+i)]
+      let adds := r.writes.zipIdx.flatMap fun ((_,reg),i) =>
+        [WasmInstrV2.localGet (axis+3+i), getReg reg, .i32Add, .localSet (axis+3+i)]
+      let body := (List.range r.axes).foldr (fun i inner =>
+        let v := axis+i
+        [.i32Const 0, .localSet v, .loop (inner ++ [.localGet v, .i32Const 1, .i32Add,
+          .localTee v, .i32Const r.width, .i32LtU, .brIf 0])]) (instructions ++ adds)
+      let save := r.writes.zipIdx.flatMap fun ((off,_),i) =>
+        addr ++ [.localGet (axis+3+i), .i32Store 2 (scratch+off)]
+      laneLoop 0 1 r.card (init ++ body ++ save)
+    else if !vectorize then laneLoop 0 1 r.card (instructions ++ commits)
+    else match vectors with
+    | none =>
+      let code := instructions ++ commits
+      match packedStrip state scratch bytes r instructions commits <|> strip base scratch start r code with
+      | some optimized => optimized
+      | none => laneLoop 0 1 r.card code
+    | some vs =>
+      let ops := vs.zipIdx.flatMap fun (code,i) => code ++ [.localSet (start+i)]
+      let writes := r.writes.flatMap fun (off,i) =>
+        [WasmInstrV2.localGet 1, .i32Const 2, .i32Shl, .localGet (start+i), .v128Store 2 (state+off)]
+      let stop := r.card / 4 * 4
+      laneLoop 0 4 stop (ops ++ writes) ++ laneLoop stop 1 r.card (instructions ++ stores)
+  if r.period == 1 then body else
+    [.localGet 0, .i32Const (r.period-1 : Nat), .i32And, .i32Eqz, .ifElse body []]
+
+/-- Reject orphaned or reordered commits before changing scratch from
+    final values to deltas. Every output must have exactly one writer. -/
+private def pairedGathers : List WordRegion → Bool
+  | [] => true
+  | g :: rest =>
+    if g.axes == 0 then !g.copyBack && pairedGathers rest else
+    match rest with
+    | [] => false
+    | c :: tail =>
+      !g.copyBack && c.copyBack && c.axes == 0 && c.period == g.period && c.card == g.card &&
+      c.effect.stores.isEmpty && c.effect.stream.isNone && c.effect.ports.isEmpty &&
+      c.effect.guardReg.isNone && (g.writes.map Prod.fst).Nodup &&
+      c.ops == g.writes.map (fun w => WordOp.load w.1) &&
+      c.writes == g.writes.zipIdx.map (fun (w,i) => (w.1,i)) && pairedGathers tail
+
+def wasm (p : ParProg) (rs : List WordRegion) (vectorize : Bool := true) : CheckM WasmModV2 := do
+  unless pairedGathers rs do CheckM.fail "E9111" p.prog.span "Unpaired snapshot gather and commit"
+  let l := p.layout.memLayout
+  let base := segBaseOf l .state
+  let mut count := 0
+  for r in rs do
+    unless controlOK r && r.wellScoped && r.card > 0 && 5 + 3*r.ops.length < 65536 && r.axes ≤ 3 && r.writes.length ≤ r.ops.length && r.card * 4 ≤ l.stateBytes &&
+        base + l.stateBytes < 2^31 do
+      CheckM.fail "E9111" r.span s!"Wasm addressing or register limits for {r.name}"
+    count := max count r.ops.length
+  let scratch := segBaseOf l .scratch
+  let n := if rs.any (·.axes > 0) then count*2+4 else count+1
+  let m := { lowerParToWasmV2 {p with stmts := []} with
+    locals := List.replicate n .i32 ++ List.replicate (if vectorize then count else 0) .v128
+    body := rs.flatMap (wasmRegion base scratch l.scratchBytes (count+2) (n+1) vectorize) ++ emitWasmAdvanceTick ++ [.i32Const 0] }
+  unless !rs.isEmpty && wfWasmV2 m do CheckM.fail "E9111" p.prog.span "Invalid word-region Wasm"
+  return m
+
+private def reg (i : Nat) : WgslExpr := .var s!"r{i}"
+private def addr (off : Nat) : WgslExpr := .binop .add (.litU32 (off/4)) (.var "idx")
+private def wgslBin (op : WordBin) (s : Bool) (a b : WgslExpr) : WgslExpr :=
+  let cast := fun x => if s then WgslExpr.unop .bitcastI32 x else x
+  let cmp := fun k => WgslExpr.select (.litU32 0) (.litU32 1) (.binop k (cast a) (cast b))
+  match op with
+  | .add => .binop .add a b
+  | .sub => .binop .sub a b
+  | .mul => .binop .mul a b
+  | .band => .binop .bitAnd a b
+  | .bor => .binop .bitOr a b
+  | .bxor => .binop .bitXor a b
+  | .shl => .binop .shl a b
+  | .shr => if s then .unop .bitcastU32 (.binop .shr (cast a) b) else .binop .shr a b
+  | .eq => cmp .eq
+  | .ne => cmp .ne
+  | .lt => cmp .lt
+  | .le => cmp .le
+  | .gt => cmp .gt
+  | .ge => cmp .ge
+
+private def tileName (off : Nat) := s!"tile_{off}"
+
+private def position (off : Nat) (i : WgslExpr) := WgslExpr.binop .add (.litU32 (off/4)) i
+
+private def wgslOp (load : Nat → WgslExpr → WgslExpr) : WordOp → WgslExpr
+  | .literal n => .litU32 n
+  | .carry .. | .ordinal | .finish .. => .var "invalid_control"
+  | .lane => .var "idx"
+  | .axis d => .var s!"axis{d}"
+  | .port a i => .index (if a.input then "seg_input" else "seg_output") (.binop .add (.litU32 (a.off/4)) (reg i))
+  | .gather off i => load off (reg i)
+  | .load off => load off (.var "idx")
+  | .binary op signed a b => wgslBin op signed (reg a) (reg b)
+  | .choose c yes no => .select (reg no) (reg yes) (.binop .ne (reg c) (.litU32 0))
+
+private def entry (r : WordRegion) (id : Nat) (cache : List Nat := []) (phase : Option Bool := none) :
+    WgslEntryPoint :=
+  let load := fun (off : Nat) (i : WgslExpr) =>
+    if r.copyBack then
+      if phase.isSome then WgslExpr.index s!"tmp_{off}" i else .index "seg_temp" (position off i)
+    else if cache.contains off then .index (tileName off) i else .index "seg_state" (position off i)
+  let store := fun (off : Nat) (i v : WgslExpr) =>
+    if cache.contains off then [WgslStmt.assignIndex (tileName off) i v]
+    else [WgslStmt.assignIndex "seg_state" (position off i) v] ++
+      (if phase == some false then [.assignIndex "midpoint" (position off i) v] else [])
+  let ops := (structured r.ops
+    (fun op i => [WgslStmt.letBind s!"r{i}" .u32 (wgslOp load op)])
+    (fun init n stop j next result body =>
+      let publish := match r.effect.stream with
+        | some (owner,off,k,v) => if owner == j then
+            store off (reg k) (reg v) else []
+        | none => []
+      let inner := body ++ publish ++ [WgslStmt.assignVar s!"r{j}" (reg next)]
+      let inner := if stop then [WgslStmt.ifStmt (.binop .lt (reg j) (.litU32 2147483648)) inner []] else inner
+      [WgslStmt.varBind s!"r{j}" .u32 (reg init), .forRange s!"r{j+1}" (.litU32 0) (.litU32 n) inner,
+        .letBind s!"r{result}" .u32 (reg j)])).getD []
+  let stores := r.writes.flatMap fun (off,i) => store off (.var "idx") (reg i)
+  let tick := WgslExpr.binop .add (.index "seg_state" (.litU32 0))
+    (.litU32 (if phase == some true then 1 else 0))
+  let gate := WgslExpr.binop .eq (.binop .bitAnd tick (.litU32 (r.period-1))) (.litU32 0)
+  let stores := stores ++ r.effect.ports.flatMap fun (a,j,v) =>
+    let name := if a.input then "input" else "output"
+    let i := position a.off (reg j)
+    [WgslStmt.assignIndex ("seg_" ++ name) i (reg v)] ++
+      (if phase == some false then [.assignIndex ("mid_" ++ name) i (reg v)] else [])
+  let commits := stores ++ r.effect.stores.flatMap fun (off,j,v) => store off (reg j) (reg v)
+  let commits := match r.effect.guardReg with
+    | none => commits
+    | some i => [.ifStmt (.binop .ne (reg i) (.litU32 0)) commits []]
+  let body := if r.axes == 0 then ops ++ commits else
+    let init := r.writes.map fun (off,_) => WgslStmt.varBind s!"acc{off}" .u32 (load off (.var "idx"))
+    let adds := r.writes.map fun (off,i) =>
+      WgslStmt.assignVar s!"acc{off}" (.binop .add (.var s!"acc{off}") (reg i))
+    let loop := (List.range r.axes).foldr (fun i inner =>
+      [WgslStmt.forRange s!"axis{i}" (.litU32 0) (.litU32 r.width) inner]) (ops ++ adds)
+    let save := r.writes.map fun (off,_) =>
+      if phase.isSome then WgslStmt.assignIndex s!"tmp_{off}" (.var "idx") (.var s!"acc{off}")
+      else WgslStmt.assignIndex "seg_temp" (addr off) (.var s!"acc{off}")
+    init ++ loop ++ save
+  let code := if r.period == 1 then body else [.ifStmt gate body []]
+  let lane := fun (idx : WgslExpr) =>
+    [WgslStmt.letBind "idx" .u32 idx, .ifStmt (.binop .lt (.var "idx") (.litU32 r.card)) code []]
+  let body := if r.effect.serial then
+      [WgslStmt.ifStmt (.binop .eq (.builtin .gidX) (.litU32 0))
+        [.forRange "idx" (.litU32 0) (.litU32 r.card) code] []]
+    else if r.effect.pairs then
+      let even := WgslExpr.binop .shl (.builtin .gidX) (.litU32 1)
+      [.block (lane even), .block (lane (.binop .add even (.litU32 1)))]
+    else lane (.builtin .gidX)
+  {name := s!"pass_{id}", wx := 256, wy := 1, wz := 1, body}
+
+def wgsl (p : ParProg) (rs : List WordRegion) : CheckM WgslModule := do
+  for r in rs do
+    unless controlOK r && r.wellScoped && r.card > 0 && wgCount256 r.card ≤ 65535 && (!r.writes.isEmpty || !r.effect.stores.isEmpty || r.effect.stream.isSome || !r.effect.ports.isEmpty) do
+      CheckM.fail "E9112" r.span s!"Invalid WGSL dispatch for {r.name}"
+  let base := parWgslModuleToWgslIR (lowerParToWgsl {p with stmts := []})
+  let temp := if rs.any (·.axes > 0) then
+      [({group := 0, binding := 4, access := .readWrite, name := "seg_temp", elemTy := .u32} : WgslStorageBinding)]
+    else []
+  let storage := if rs.any (fun r => !r.effect.ports.isEmpty) then
+      base.storageBindings.map (fun b => if b.binding == 0 then {b with access := .readWrite} else b)
+    else base.storageBindings
+  let shader := {base with storageBindings := storage ++ temp, entries := rs.zipIdx.map (fun (r,i) => entry r i) ++ [tickEntry]}
+  unless !rs.isEmpty && wellFormedWgsl shader do CheckM.fail "E9112" p.prog.span "Invalid word-region WGSL"
+  return shader
+
+
+
+private def tileStep (r : WordRegion) (second : Bool) : WgslStmt :=
+  let permute := fun b => if second then WgslExpr.builtin b
+    else .binop .bitXor (.builtin b) (.litU32 1)
+  let load := fun off => WgslExpr.index (tileName off) (.var "slot")
+  let ops := r.ops.zipIdx.map fun (op,i) => WgslStmt.letBind s!"r{i}" .u32 (wgslOp (fun off _ => load off) op)
+  let stores := r.writes.flatMap fun (off,i) =>
+    if second then [WgslStmt.assignIndex "seg_state" (addr off) (reg i)]
+    else [WgslStmt.assignIndex (tileName off) (.var "slot") (reg i),
+          .assignIndex "midpoint" (addr off) (reg i)]
+  let tick := WgslExpr.binop .add (.index "seg_state" (.litU32 0)) (.litU32 (if second then 1 else 0))
+  let gate := WgslExpr.binop .eq (.binop .bitAnd tick (.litU32 (r.period-1))) (.litU32 0)
+  let unchanged := if second then r.writes.map (fun (off,_) =>
+    WgslStmt.assignIndex "seg_state" (addr off) (load off)) else []
+  let code := if r.period == 1 then ops ++ stores else [.ifStmt gate (ops ++ stores) unchanged]
+  .block [.letBind "idx" .u32 (permute .gidX), .letBind "slot" .u32 (permute .lidX),
+    .ifStmt (.binop .lt (.var "idx") (.litU32 r.card)) code []]
+
+private def pairTick : WgslEntryPoint := {tickEntry with body := [
+    .assignIndex "midpoint" (.litU32 0) (.binop .add (.index "seg_state" (.litU32 0)) (.litU32 1)),
+    .assignIndex "seg_state" (.litU32 0)
+    (.binop .add (.index "seg_state" (.litU32 0)) (.litU32 2))]}
+
+/-- Two consecutive steps of one lane-local block. Transfer ownership to
+    the adjacent invocation for step one, then back for step two. Every
+    invocation participates in both barriers, including a partial tile.
+    No CPU rebinding or intervening frame is allowed inside a pair. -/
+private def denseTile (p : ParProg) (rs : List WordRegion) : CheckM (WgslModule × Nat × Nat) := do
+  let [d] := p.prog.dynamics |
+    CheckM.fail "E9113" p.prog.span "SRAM pairs require one dense dynamics block"
+  let r ← match rs with
+    | [r] => pure r
+    | [] => WordRegion.lower p d
+    | _ => CheckM.fail "E9113" d.span "Multiple passes require resident columns"
+  let inputs := (r.ops.filterMap fun | .load off => some off | _ => none).eraseDups
+  let bytes := inputs.length * 256 * 4
+  unless !r.writes.isEmpty && r.effect.ports.isEmpty && r.effect.stream.isNone &&
+      !(r.ops.any fun | .carry .. | .gather .. => true | _ => false) && r.wellScoped &&
+      r.effect.stores.isEmpty && r.effect.guardReg.isNone && !p.refreshHolds &&
+      r.edges == 0 && bytes ≤ 16384 && wgCount256 r.card ≤ 65535 &&
+      r.writes.all (fun (off,_) => inputs.contains off) do
+    CheckM.fail "E9113" d.span "Expected independent lanes and at most 16 KiB of tile storage"
+  let loads := inputs.map (fun off => WgslStmt.assignIndex (tileName off) (.builtin .lidX)
+    (.index "seg_state" (addr off)))
+  let first := WgslStmt.block [.letBind "idx" .u32 (.builtin .gidX),
+    .ifStmt (.binop .lt (.var "idx") (.litU32 r.card)) loads []]
+  let run : WgslEntryPoint := {
+    name := "pass_0", wx := 256, wy := 1, wz := 1,
+    body := [first, .workgroupBarrier, tileStep r false, .workgroupBarrier, tileStep r true]}
+  let base := parWgslModuleToWgslIR (lowerParToWgsl {p with stmts := []})
+  let shader := {base with
+    entries := [run,pairTick],
+    storageBindings := base.storageBindings ++
+      [{group := 0, binding := 4, access := .readWrite, name := "midpoint", elemTy := .u32}],
+    workgroupVars := inputs.map (fun off => .arrayVar (tileName off) .u32 256)}
+  unless wellFormedWgsl shader do CheckM.fail "E9113" d.span "Invalid SRAM shader"
+  return (shader,wgCount256 r.card,bytes)
+
+
+private def transfer (off words : Nat) (output : Option String) : WgslStmt :=
+  let i := WgslExpr.binop .add (.builtin .lidX) (.binop .mul (.var "chunk") (.litU32 256))
+  let stmt := match output with
+    | none => WgslStmt.assignIndex (tileName off) i (.index "seg_state" (position off i))
+    | some dst => .assignIndex dst (position off i) (.index (tileName off) i)
+  .forRange "chunk" (.litU32 0) (.litU32 ((words+255)/256))
+    [.ifStmt (.binop .lt i (.litU32 words)) [stmt] []]
+
+/-- Keep the mutable columns of a closed domain in one workgroup.
+    Input-only columns stay in storage. A single serial owner can retain
+    its private indexed stores in storage when its stream fills the tile.
+    Scratch has a separate version until the gather pass has finished. -/
+private def resident (p : ParProg) (rs : List WordRegion) :
+    CheckM (WgslModule × Nat × Nat) := do
+  let sp := p.prog.span
+  let base ← wgsl p rs
+  unless rs.all (fun r => r.card ≤ 256 && (r.effect.ports.isEmpty || r.card == 1)) do
+    CheckM.fail "E9113" sp "Domain crosses a workgroup and needs a halo or a dense tile"
+  let written := (rs.flatMap fun r =>
+    r.writes.map Prod.fst ++ (r.effect.stream.map (·.2.1)).toList ++ r.effect.stores.map Prod.fst).eraseDups
+  let temp := (rs.filter (·.axes > 0) |>.flatMap fun r =>
+    r.writes.map (fun (off,_) => (off,r.card))).eraseDups
+  let mut words := temp.foldl (fun n x => n+x.2) 0
+  let mut cache := []
+  for off in written do
+    let some col := p.layout.columns.find? (fun c => c.seg == .state && c.off == off) |
+      CheckM.fail "E9113" sp s!"Expected column-aligned tile at {off}"
+    let n := (col.bytes+3)/4
+    if n == 0 || words+n > 4096 then
+      if let [r] := rs then
+        if r.effect.serial && r.effect.stores.any (·.1 == off) then continue
+      CheckM.fail "E9113" sp s!"Mutable tile requires more than 16 KiB at {col.colName}"
+    cache := (off,n) :: cache
+    words := words+n
+  unless !cache.isEmpty do CheckM.fail "E9113" sp "No shared state"
+  let copy := fun out => cache.map (fun (off,n) => transfer off n out)
+  let phase := fun second => rs.flatMap fun r =>
+    [WgslStmt.block (entry r 0 (cache.map Prod.fst) (some second)).body, .workgroupBarrier]
+  let run : WgslEntryPoint := {
+    name := "pass_0", wx := 256, wy := 1, wz := 1
+    body := copy none ++ [.workgroupBarrier] ++ phase false ++ copy (some "midpoint") ++
+      [.workgroupBarrier] ++ phase true ++ copy (some "seg_state") }
+  let names := if rs.any (fun r => !r.effect.ports.isEmpty) then ["midpoint","mid_input","mid_output"]
+    else ["midpoint"]
+  let shader := {base with
+    entries := [run,pairTick]
+    storageBindings := base.storageBindings.filter (·.binding < 4) ++ names.zipIdx.map (fun (name,i) =>
+      {group := 0, binding := 4+i, access := .readWrite, name, elemTy := .u32})
+    workgroupVars := cache.map (fun (off,n) => .arrayVar (tileName off) .u32 n) ++
+      temp.map (fun (off,n) => .arrayVar s!"tmp_{off}" .u32 n)}
+  unless wellFormedWgsl shader do CheckM.fail "E9113" sp "Invalid resident SRAM shader"
+  return (shader,1,words*4)
+
+/-- One 4³ Morton block owns the commit. Its two-cell halo occupies 8³
+    distinct slots modulo 512. For one axis, residues 6 and 7 mean -2
+    and -1. Extension past the global boundary is harmless for a clipped
+    stencil because the contribution itself masks those taps. -/
+private def haloIndex (bits : Nat) : WgslExpr := Id.run do
+  let mut result := WgslExpr.litU32 0
+  for d in [:3] do
+    let mask := (List.range bits).foldl (fun v b => v + 2^(3*b+d)) 0
+    let low := WgslExpr.binop .bitAnd (.var "slot") (.litU32 (73*2^d))
+    let ext := WgslExpr.select (.litU32 0) (.litU32 (mask-73*2^d)) (.binop .ge low (.litU32 (72*2^d)))
+    let origin := WgslExpr.binop .bitOr (.var "origin") (.litU32 (4294967295-mask))
+    let x := WgslExpr.binop .add origin (.binop .bitOr low ext)
+    result := .binop .bitOr result (.binop .bitAnd x (.litU32 mask))
+  return result
+
+private def halo (p : ParProg) (rs : List WordRegion) : CheckM (WgslModule × Nat × Nat) := do
+  let sp := p.prog.span
+  let gather :: drives := rs.reverse.drop 1 | CheckM.fail "E9113" sp "Missing halo kernel"
+  let some commit := rs.getLast? | CheckM.fail "E9113" sp "Missing halo commit"
+  let cols := gather.writes.map Prod.fst
+  let bits := Nat.log2 gather.card / 3
+  let some topo := gather.topology | CheckM.fail "E9113" sp "Missing halo topology"
+  unless topo.space == .morton3d (2^bits) && topo.radius == 1 &&
+      gather.axes == 3 && bits ≥ 3 && 2^(3*bits) == gather.card &&
+      gather.card/64 ≤ 65535 && commit.copyBack && cols.length ≤ 4 && !cols.isEmpty &&
+      drives.all (fun r => r.edges == 0 && !r.copyBack && r.writes.all (fun w => cols.contains w.1)) &&
+      rs.all (fun r => r.card == gather.card && r.period == 1 && r.effect.guardReg.isNone &&
+        r.effect.stores.isEmpty && r.effect.ports.isEmpty && r.effect.stream.isNone &&
+        r.ops.all (fun
+          | .load off => cols.contains off
+          | .gather off _ => r.axes == 3 && cols.contains off
+          | .axis .. => r.axes == 3
+          | .carry .. | .ordinal | .finish .. | .port .. => false
+          | _ => true)) do
+    CheckM.fail "E9113" sp "Expected closed 3D gather with dense forcing and at most four columns"
+  let name := fun (second : Bool) off => if second then s!"next_{off}" else tileName off
+  let here := WgslExpr.binop .bitAnd (.var "idx") (.litU32 511)
+  let each := fun body => WgslStmt.forRange "batch" (.litU32 0) (.litU32 2)
+    ([.letBind "slot" .u32 (.binop .add (.builtin .lidX) (.binop .shl (.var "batch") (.litU32 8))),
+      .letBind "idx" .u32 (haloIndex bits)] ++ body)
+  let init := each (cols.map fun off =>
+    WgslStmt.assignIndex (tileName off) here (.index "entering" (addr off)))
+  let phase := fun (second : Bool) =>
+    let read := fun off i => WgslExpr.index (name second off) (.binop .bitAnd i (.litU32 511))
+    let eval := fun (r : WordRegion) => r.ops.zipIdx.map fun (op,i) =>
+      WgslStmt.letBind s!"r{i}" .u32 (wgslOp read op)
+    let force := drives.reverse.map fun r => WgslStmt.block (eval r ++
+      r.writes.map (fun (off,i) => .assignIndex (name second off) here (reg i)))
+    let start := cols.map fun off => WgslStmt.varBind s!"sum{off}" .u32 (read off (.var "idx"))
+    let adds := gather.writes.map fun (off,i) =>
+      WgslStmt.assignVar s!"sum{off}" (.binop .add (.var s!"sum{off}") (reg i))
+    let walk := (List.range 3).foldr (fun d inner =>
+      [WgslStmt.forRange s!"axis{d}" (.litU32 0) (.litU32 3) inner]) (eval gather ++ adds)
+    let publish := fun dst => cols.map fun off => WgslStmt.assignIndex dst (addr off) (.var s!"sum{off}")
+    let core := WgslExpr.binop .eq (.binop .shr (.var "idx") (.litU32 6)) (.builtin .widX)
+    let save := cols.map fun off => WgslStmt.assignIndex (name true off) here (.var s!"sum{off}")
+    let pass := if second then
+        WgslStmt.ifStmt (.binop .lt (.builtin .lidX) (.litU32 64))
+          ([.letBind "idx" .u32 (.binop .add (.var "origin") (.builtin .lidX))] ++
+            start ++ walk ++ publish "seg_state") []
+      else each (start ++ walk ++ save ++ [.ifStmt core (publish "midpoint") []])
+    (if force.isEmpty then [] else [each force, .workgroupBarrier]) ++ [pass,.workgroupBarrier]
+  let run : WgslEntryPoint := {
+    name := "pass_0", wx := 256, wy := 1, wz := 1
+    body := [.letBind "origin" .u32 (.binop .shl (.builtin .widX) (.litU32 6)),
+             init, .workgroupBarrier] ++ phase false ++ phase true }
+  let base := parWgslModuleToWgslIR (lowerParToWgsl {p with stmts := []})
+  let shader := {base with
+    entries := [run,pairTick]
+    storageBindings := base.storageBindings ++
+      [{group := 0,binding := 4,access := .readWrite,name := "midpoint",elemTy := .u32},
+       {group := 0,binding := 5,access := .readWrite,name := "entering",elemTy := .u32}]
+    workgroupVars := [false,true].flatMap fun b => cols.map (fun off => .arrayVar (name b off) .u32 512)}
+  unless wellFormedWgsl shader do CheckM.fail "E9113" sp "Invalid halo shader"
+  return (shader,gather.card/64,4096*cols.length)
+
+def tiled (p : ParProg) (rs : List WordRegion) : CheckM (WgslModule × Nat × Nat) := do
+  if let .ok tile := denseTile p rs then return tile
+  if rs.any (fun r => r.axes > 0 && r.card > 256) then return ← halo p rs
+  resident p rs
+
+end WrelaBackends.WordCode

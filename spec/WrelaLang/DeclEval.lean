@@ -1984,6 +1984,7 @@ def refreshHoldStmt (fuel : Nat) (ctx : EvalCtx) (tick : Nat) (forceAll : Bool) 
 /-- Refresh all `hold` shadow slots across `dynamics`, `laws`, and `probes` in `Segment.state`. -/
 def refreshHoldSlots (fuel : Nat) (p : TypedDeclProg) (types : List TypeDecl) (lay : SoaLayout)
     (m : Mem) (tick : Nat) (forceAll : Bool := false) : Mem :=
+  if lay.holdSlots.isEmpty then m else
   let (m1, _) := p.dynamics.foldl (fun (cm, di) d =>
     let rootCtx : EvalCtx :=
       { prog := p, types := types, lay := lay, mPrev := cm,
@@ -2076,16 +2077,20 @@ def evalProbes (p : TypedDeclProg) (lay : SoaLayout) (m : Mem) (fuel : Nat := 10
     ((pr.name, (evalTypedExpr fuel ctx m pr.expr).1) :: acc, pi + 1)) ([], 0)
   revOut.reverse
 
-/-- Evaluate all named `law` declarations on a given memory state. -/
+/-- A law uses its declaration index even if earlier clocks did not fire.
+    Endpoints and scheduled samples share exactly this denotation. -/
+def evalLawAt (p : TypedDeclProg) (lay : SoaLayout) (types : List TypeDecl)
+    (m : Mem) (lw : TypedLawDecl) (li : Nat) (fuel : Nat := 1024) : Bool :=
+  let ctx : EvalCtx :=
+    { prog := p, types := types, lay := lay, mPrev := m,
+      holdPath := "law:" ++ lw.name ++ "#" ++ toString li }
+  (evalTypedExpr fuel ctx m lw.expr).1.asBool
+
+/-- Evaluate all named laws at a snapshot, irrespective of their clocks. -/
 def evalLaws (p : TypedDeclProg) (lay : SoaLayout) (m : Mem) (fuel : Nat := 1024) :
     List (String × Bool) :=
   let types : List TypeDecl := p.raw.items.filterMap fun | .typeDecl d => some d | _ => none
-  let (revOut, _) := p.laws.foldl (fun (acc, li) lw =>
-    let ctx : EvalCtx :=
-      { prog := p, types := types, lay := lay, mPrev := m,
-        holdPath := "law:" ++ lw.name ++ "#" ++ toString li }
-    ((lw.name, (evalTypedExpr fuel ctx m lw.expr).1.asBool) :: acc, li + 1)) ([], 0)
-  revOut.reverse
+  p.laws.zipIdx.map fun (lw, li) => (lw.name, evalLawAt p lay types m lw li fuel)
 
 /-! ## 9. Pure-Integer Reference Pixel Evaluator (`evalExactFrame`) -/
 

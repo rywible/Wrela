@@ -1,20 +1,8 @@
 /-
-  WrelaVerify.ParLawVerify — Phase 36 Part 8: Rebased Inductive Law Verification on `ParIR`.
-
-  Rebases Phase 31 `DeclVerify` cleanly onto frozen 14-constructor `ParIR` via `WrelaCore.Cert`:
-  1. **`FluxConservationCert`**: binds to a real law in `p.prog.laws` and a real 4-byte column in
-     `p.layout`, verifies that every `ParStmt` in `p.stmts` either modifies that column STRICTLY via
-     conserved `ParStmt.parEdgeFlux` (non-self-loop in-bounds edges) OR writes strictly to
-     byte-disjoint spans, and proves **`colSum32 c (evalParIRSteps p m t) = colSum32 c m`**
-     for ALL ticks `t : Nat` on REAL `evalParIR` / `WrelaCore.Mem`!
-  2. **`FarkasInductiveCert`**: non-negative Farkas multipliers (`λ_i ≥ 0`) checking EVERY column up
-     to `maxDim = max targetCoeffs.length (max premise row length)` (zero dropped columns!) and
-     proving the EXACT affine implication `fk.targetRhs ≤ dotIntPad fk.targetCoeffs x` for ALL `x`!
-  3. **`SosLyapunovCert`**: exact integer `LDLT` PSD factorization (`D_i ≥ 0`, verified unit-lower-
-     triangular `L` with `L[i][i] = 1`, `L[i][j] = 0` for `j > i`) plus Lyapunov decrease
-     `ΔQ = L_d D_d L_dᵀ ≽ 0`, proving BOTH `0 ≤ evalSosQuadratic c x` AND `0 ≤ evalSosDecrease c x`!
-
-  ZERO forbidden TCB tokens; axioms ⊆ `{propext, Quot.sound, Classical.choice}`.
+  The V2 law checker verifies modular sums on the typed world. Direct flux
+  updates must conserve the designated word column. Independent scalar
+  writes require a proof of byte separation. Farkas and LDLT checkers below
+  establish arithmetic facts only and cannot certify a named law on their own.
 -/
 import WrelaCore.Cert
 import WrelaIR.ParIR
@@ -368,23 +356,53 @@ private theorem evalParStmt_parSpeculate_eq (f' : Nat) (p : ParProg) (tick : Nat
     if syn.natAbs ≤ eps then evalParStmt f' p tick mp m fst
     else evalParStmt f' p tick mp m els := rfl
 
-/-- Pure-integer flux kernel check: evaluates strictly to `.intV _` (so `evalBinOp` never traps). -/
-def pureKernelIsInt : PureKernel → Bool
-  | .constInt _ | .addConst _ _ | .xorConst _ _ | .reluClamp _ _ _ _ | .defectZero _ => true
-  | _ => false
+/-- Check the actual byte interval touched by a dense word operation.
+    Different field names alone do not establish separation. -/
+private def separateWords (lay : SoaLayout) (c : SoaColumn) (fld : ColRef) (n : Nat) : Bool :=
+  match lay.findCol fld.colPrefix with
+  | none => false
+  | some d =>
+    decide (fld.ty = .i32 ∨ fld.ty = .u32) && d.elemBytes == 4 && decide (n ≤ d.card) &&
+      decide (d.off + n * 4 ≤ c.off ∨ c.off + c.card * 4 ≤ d.off)
+
+private theorem independentWrite (p : ParProg) (c : SoaColumn) (fld : ColRef) (n : Nat)
+    (h4 : c.elemBytes = 4) (sep : separateWords p.layout c fld n = true)
+    (m : Mem) (i : Nat) (hi : i < n) (v : DeclVal)
+    (hb : c.off + c.card * 4 ≤ (byteList (getSeg m c.seg)).length) :
+    let next := writeSoaVal 16 p.types p.layout m fld.colPrefix fld.ty i v
+    c.off + c.card * 4 ≤ (byteList (getSeg next c.seg)).length ∧ colSum32 c next = colSum32 c m := by
+  unfold separateWords at sep
+  split at sep <;> try contradiction
+  rename_i d hd
+  simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at sep
+  obtain ⟨⟨⟨ht, h4d⟩, _⟩, hs⟩ := sep
+  have disj (j : Nat) (hj : j < c.card) : (d.elemSpan i).disjoint (c.elemSpan j) = true := by
+    apply ByteSpan.disjoint_of_range
+    simp only [SoaColumn.elemSpan, h4, h4d]
+    omega
+  have hw : writeSoaVal 16 p.types p.layout m fld.colPrefix fld.ty i v =
+      (m.writeSpan (d.elemSpan i) (encodeLeafVal fld.ty v)).getD m := by
+    rcases ht with ht | ht <;> rw [ht] <;> unfold writeSoaVal <;> dsimp only <;> rw [hd] <;> rfl
+  rw [hw]
+  cases eq : m.writeSpan (d.elemSpan i) (encodeLeafVal fld.ty v) with
+  | none => exact ⟨hb, rfl⟩
+  | some next => exact ⟨writeSpan_preserves_inBounds c m next _ _ eq hb,
+                         writeSpan_disjoint_preserves_colSum32 c m next _ _ eq disj⟩
 
 /-- Structural check: `st` either leaves `c` completely untouched (strictly disjoint byte spans
     or `.snapshot [] []`), OR modifies `c` STRICTLY via conserved `.parEdgeFlux` with
-    in-bounds non-self-loop edges and pure-integer flux kernel! -/
+    in-bounds non-self-loop edges and matching scalar writes! -/
 def parStmtConservesColFuel (lay : SoaLayout) (c : SoaColumn) : Nat → ParStmt → Bool
   | 0, _ => false
-  | _ + 1, .parEdgeFlux topo fld amt =>
+  | _ + 1, .parEdgeFlux topo fld _ =>
       if fld.colPrefix == c.colName then
         (match fld.ty with | .u32 | .i32 => true | _ => false) &&
-        pureKernelIsInt amt &&
         (edgeList topo.space topo.radius topo.boundary).all (fun (u, v) =>
           u != v && decide (u < c.card) && decide (v < c.card))
-      else false
+      else separateWords lay c fld (spaceCard topo.space) &&
+        (edgeList topo.space topo.radius topo.boundary).all (fun (u,v) =>
+          decide (u < spaceCard topo.space ∧ v < spaceCard topo.space))
+  | _ + 1, .parShear dom none dst _ _ => separateWords lay c dst (spaceCard dom)
   | _ + 1, .snapshot scs dcs => scs.isEmpty && dcs.isEmpty
   | f + 1, .clockGate _ body => body.all (parStmtConservesColFuel lay c f)
   | f + 1, .parSpeculate fst _ els _ =>
@@ -394,17 +412,21 @@ def parStmtConservesColFuel (lay : SoaLayout) (c : SoaColumn) : Nat → ParStmt 
 def parStmtConservesCol (lay : SoaLayout) (c : SoaColumn) (st : ParStmt) : Bool :=
   parStmtConservesColFuel lay c 64 st
 
-private theorem evalPureKernel_isInt (f : Nat) (p : ParProg) (mp m : Mem) (i j e : Nat) (k : PureKernel)
-    (hk : pureKernelIsInt k = true) :
-    ∃ z : Int, evalPureKernel f p mp m i j e k = .intV z := by
-  cases k with
-  | constInt z => exact ⟨z, rfl⟩
-  | addConst z ty => exact ⟨maskDeclInt ty z, rfl⟩
-  | xorConst z ty => exact ⟨maskDeclInt ty z, rfl⟩
-  | reluClamp srcPrefix lo hi ty =>
-      exact ⟨maskDeclInt ty (max lo (min hi (readSoaVal 16 p.types p.layout mp srcPrefix ty i).asInt)), rfl⟩
-  | defectZero z => exact ⟨z, rfl⟩
-  | _ => simp [pureKernelIsInt] at hk
+/-- With scalar operands on the left, both writes use precisely the
+    same integer projection of the computed transfer, including edgeExpr. -/
+private theorem edgeAmount (types : List TypeDecl) (lay : SoaLayout) (c : SoaColumn)
+    (fld : ColRef) (m : Mem) (u v : Nat) (va : DeclVal)
+    (hfind : lay.findCol fld.colPrefix = some c) (hty : fld.ty = .u32 ∨ fld.ty = .i32) :
+    stepEdgeFluxMem types lay fld m u v va =
+      stepEdgeFluxMem types lay fld m u v (.intV va.asInt) := by
+  have read (i : Nat) : ∃ z, readSoaVal 16 types lay m fld.colPrefix fld.ty i = .intV z := by
+    rcases hty with ht | ht <;> rw [ht] <;> unfold readSoaVal <;> dsimp only <;>
+      rw [hfind] <;> dsimp only <;> cases m.readSpan (c.elemSpan i) <;> exact ⟨_, rfl⟩
+  obtain ⟨_, hu⟩ := read u
+  obtain ⟨_, hv⟩ := read v
+  unfold stepEdgeFluxMem
+  rw [hu, hv]
+  rfl
 
 /-- **Theorem (`evalParStmt_conserves_colSum32`)**:
     Every `ParStmt` passing `parStmtConservesColFuel` preserves `colSum32 c m` and segment bounds
@@ -430,19 +452,18 @@ theorem evalParStmt_conserves_colSum32 (p : ParProg) (c : SoaColumn)
           cases st with
           | parEdgeFlux topo fld amt =>
               unfold parStmtConservesColFuel at hcons
-              split at hcons
-              · rename_i hnm
-                have hnmEq : fld.colPrefix = c.colName := beq_iff_eq.mp hnm
-                simp only [Bool.and_eq_true, List.all_eq_true,
-                  bne_iff_ne, decide_eq_true_eq] at hcons
-                rcases hcons with ⟨⟨htyB, hint⟩, hedges⟩
-                have hty : fld.ty = .u32 ∨ fld.ty = .i32 := by
-                  cases hf : fld.ty <;> rw [hf] at htyB <;> first | exact Or.inl rfl | exact Or.inr rfl | cases htyB
-                have hfindFld : p.layout.findCol fld.colPrefix = some c := by rw [hnmEq]; exact hfind
+              suffices edge : ∃ allowed : Nat → Nat → Prop,
+                  (∀ e ∈ edgeList topo.space topo.radius topo.boundary, allowed e.1 e.2) ∧
+                  (∀ acc u v va, allowed u v →
+                    c.off + c.card * 4 ≤ (byteList (getSeg acc c.seg)).length →
+                    let next := stepEdgeFluxMem p.types p.layout fld acc u v va
+                    c.off + c.card * 4 ≤ (byteList (getSeg next c.seg)).length ∧
+                    colSum32 c next = colSum32 c acc) by
+                obtain ⟨allowed, hedges, preserve⟩ := edge
                 dsimp only
                 rw [evalParStmt_parEdgeFlux_eq]
                 have hedFold : ∀ (es : List (Nat × Nat)) (acc : Mem) (eIdx : Nat),
-                    (∀ e ∈ es, e.1 ≠ e.2 ∧ e.1 < c.card ∧ e.2 < c.card) →
+                    (∀ e ∈ es, allowed e.1 e.2) →
                     c.off + c.card * 4 ≤ (byteList (getSeg acc c.seg)).length →
                     let r := es.foldl (fun (cm, ei) (u, v) =>
                       let activeOk := match p.layout.pools.find? (fun pd => pd.poolName == fld.dom) with
@@ -462,25 +483,63 @@ theorem evalParStmt_conserves_colSum32 (p : ParProg) (c : SoaColumn)
                       rcases e with ⟨u, v⟩
                       simp only [List.foldl_cons]
                       have he := hall (u, v) (List.mem_cons_self ..)
-                      have hrest : ∀ e' ∈ rest, e'.1 ≠ e'.2 ∧ e'.1 < c.card ∧ e'.2 < c.card :=
+                      have hrest : ∀ e' ∈ rest, allowed e'.1 e'.2 :=
                         fun e' hm => hall e' (List.mem_cons_of_mem _ hm)
                       by_cases hact : (match p.layout.pools.find? (fun pd => pd.poolName == fld.dom) with
                         | some pd => readBitset p.layout acc pd.activeMaskCol u && readBitset p.layout acc pd.activeMaskCol v
                         | none => true) = true
                       · simp only [hact, ↓reduceIte]
-                        obtain ⟨zAmt, hzEq⟩ := evalPureKernel_isInt 1022 p mp acc u v ei amt hint
-                        rw [hzEq]
-                        have hstep := parEdgeFlux_single_mem_conserves_sum32 p.types p.layout c fld acc u v zAmt
-                          hfindFld hty h4 he.1 he.2.1 he.2.2 hba
-                        have hrec := ihe (stepEdgeFluxMem p.types p.layout fld acc u v (.intV zAmt)) (ei + 1) hrest hstep.1
+                        have hstep := preserve acc u v (evalPureKernel 1022 p mp acc u v ei amt) he hba
+                        have hrec := ihe _ (ei + 1) hrest hstep.1
                         exact ⟨hrec.1, hrec.2.trans hstep.2⟩
                       · simp only [hact, Bool.false_eq_true, ↓reduceIte]
                         exact ihe acc (ei + 1) hrest hba
-                exact hedFold (edgeList topo.space topo.radius topo.boundary) m 0
-                  (fun e hm => by
-                    have h := hedges e hm
-                    exact ⟨h.1.1, h.1.2, h.2⟩) hb
-              · cases hcons
+                exact hedFold (edgeList topo.space topo.radius topo.boundary) m 0 hedges hb
+              split at hcons
+              · rename_i hnm
+                have hnmEq : fld.colPrefix = c.colName := beq_iff_eq.mp hnm
+                simp only [Bool.and_eq_true, List.all_eq_true,
+                  bne_iff_ne, decide_eq_true_eq] at hcons
+                rcases hcons with ⟨htyB, hedges⟩
+                have hty : fld.ty = .u32 ∨ fld.ty = .i32 := by
+                  cases hf : fld.ty <;> rw [hf] at htyB <;> first | exact Or.inl rfl | exact Or.inr rfl | cases htyB
+                have hfindFld : p.layout.findCol fld.colPrefix = some c := by rw [hnmEq]; exact hfind
+                refine ⟨fun u v => (u ≠ v ∧ u < c.card) ∧ v < c.card, hedges, ?_⟩
+                intro acc u v va he ha
+                rw [edgeAmount p.types p.layout c fld acc u v va hfindFld hty]
+                exact parEdgeFlux_single_mem_conserves_sum32 p.types p.layout c fld acc u v va.asInt
+                  hfindFld hty h4 he.1.1 he.1.2 he.2 ha
+              · simp only [Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq] at hcons
+                let n := spaceCard topo.space
+                refine ⟨fun u v => u < n ∧ v < n, hcons.2, ?_⟩
+                intro acc u v va he ha
+                let a := readSoaVal 16 p.types p.layout acc fld.colPrefix fld.ty u
+                let b := readSoaVal 16 p.types p.layout acc fld.colPrefix fld.ty v
+                have hu := independentWrite p c fld n h4 hcons.1 acc u he.1 (evalBinOp .sub fld.ty a va) ha
+                have hv := independentWrite p c fld n h4 hcons.1 _ v he.2 (evalBinOp .add fld.ty b va) hu.1
+                exact ⟨hv.1, hv.2.trans hu.2⟩
+          | parShear dom mask fld op rhs =>
+              cases mask with
+              | some _ => simp [parStmtConservesColFuel] at hcons
+              | none =>
+                let step := fun (acc : Mem) (i : Nat) =>
+                  let old := readSoaVal 16 p.types p.layout acc fld.colPrefix fld.ty i
+                  let v := evalPureKernel 1022 p mp acc i 0 i rhs
+                  writeSoaVal 16 p.types p.layout acc fld.colPrefix fld.ty i (evalShearOp op fld.ty old v)
+                have fold (is : List Nat) (hi : ∀ i ∈ is, i < spaceCard dom)
+                    (acc : Mem) (ha : c.off + c.card * 4 ≤ (byteList (getSeg acc c.seg)).length) :
+                    let next := is.foldl step acc
+                    c.off + c.card * 4 ≤ (byteList (getSeg next c.seg)).length ∧
+                    colSum32 c next = colSum32 c acc := by
+                  induction is generalizing acc with
+                  | nil => exact ⟨ha,rfl⟩
+                  | cons i rest ih =>
+                    have hs := independentWrite p c fld (spaceCard dom) h4 hcons acc i (hi i (List.mem_cons_self ..))
+                      (evalShearOp op fld.ty (readSoaVal 16 p.types p.layout acc fld.colPrefix fld.ty i)
+                        (evalPureKernel 1022 p mp acc i 0 i rhs)) ha
+                    have hr := ih (fun j hj => hi j (List.mem_cons_of_mem _ hj)) (step acc i) hs.1
+                    exact ⟨hr.1,hr.2.trans hs.2⟩
+                exact fold (List.range (spaceCard dom)) (fun _ hi => List.mem_range.mp hi) m hb
           | snapshot scs dcs =>
               unfold parStmtConservesColFuel at hcons
               simp only [Bool.and_eq_true, List.isEmpty_iff] at hcons
@@ -977,101 +1036,284 @@ inductive ParLawCert where
   | sosLyapunov      (cert : ParSosLyapunovCert)
   deriving DecidableEq, Repr
 
-/-- Check a `ParLawCert` against `(p : ParProg, lawName : String)`:
-    1. `lawName` MUST be declared in `p.prog.laws`!
-    2. Referenced columns MUST exist in `p.layout`!
-    3. Certificate obligations are verified against `p.stmts`, `p.layout`, and exact arithmetic! -/
+
+private theorem sumFold (types : List TypeDecl) (lay : SoaLayout) (c : SoaColumn)
+    (m : Mem) (name : String) (hf : lay.findCol name = some c)
+    (xs : List Nat) (a : Nat) :
+    (xs.map (readSoaVal 16 types lay m name .i32)).foldl (evalSoacOp .add .i32)
+        (.intV (maskDeclInt .i32 a)) =
+    .intV (maskDeclInt .i32 (Int.ofNat (xs.foldl (fun z i => (z + readColWord32 c m i) % 4294967296) a))) := by
+  induction xs generalizing a with
+  | nil => rfl
+  | cons i xs ih =>
+    have hread : ∃ z : Int, readSoaVal 16 types lay m name .i32 i = .intV z ∧
+        (z.emod 4294967296).toNat = readColWord32 c m i := by
+      unfold readSoaVal
+      dsimp only
+      rw [hf]
+      dsimp only
+      cases hr : m.readSpan (c.elemSpan i) with
+      | none => exact ⟨0, rfl, by unfold readColWord32; rw [hr]; rfl⟩
+      | some bs =>
+        refine ⟨fromTwosComp .i32 (decodeLEBytes bs), rfl, ?_⟩
+        unfold readColWord32
+        rw [hr]
+        exact fromTwosComp_mod32 .i32 (Or.inr rfl) (decodeLEBytes bs)
+    obtain ⟨z, hr, hz⟩ := hread
+    simp only [List.map_cons, List.foldl_cons, hr]
+    rw [← ih]
+    congr 1
+    change DeclVal.intV (maskDeclInt .i32 (maskDeclInt .i32 a + z)) = _
+    rw [← hz]
+    have modEq : ∀ x : Int, x.emod 4294967296 = x % 4294967296 := fun _ => rfl
+    simp only [maskDeclInt, modEq, show (2 ^ 32 : Int) = 4294967296 by decide,
+      show (2 ^ 31 : Nat) = 2147483648 by decide]
+    congr 1
+    repeat' first | omega | split
+
+private structure SumGoal where
+  column : String
+  domain : String
+  expected : Nat
+
+private def sumGoal? : TypedExpr → Option SumGoal
+  | .binop _ .bool _ _ .eq
+      (.soacReduce _ .i32 _ _ .add (.lit _ .i32 _ _ 0)
+        (.forExpr _ .i32 _ _ v dom (.indexGet _ .i32 _ _ fld d (.var _ _ _ _ i))))
+      (.lit _ .i32 _ _ n) =>
+    if v == i && dom == d then some ⟨"field." ++ fld, dom, n⟩ else none
+  | _ => none
+
+private theorem readIndex (f : Nat) (ctx : EvalCtx) (m : Mem) (v fld dom : String)
+    (sp ip : Span) (ck ik : ClockId) (sc isc : BlanketScope) (it : DeclTy) (i : Nat)
+    (hp : ctx.inPrev = false) :
+    evalTypedExpr (f+2) (ctx.pushLocal v (.intV i)) m
+      (.indexGet sp .i32 ck sc fld dom (.var ip it ik isc v)) =
+    (readSoaVal 16 ctx.types ctx.lay m ("field." ++ fld) .i32 i, m) := by
+  have h : (ctx.pushLocal v (.intV i)).findLocal v = some (.intV i) := by
+    simp [EvalCtx.findLocal, EvalCtx.pushLocal]
+  have hv : evalTypedExpr (f+1) ((ctx.pushLocal v (.intV i)).childHold "i") m
+      (.var ip it ik isc v) = (.intV i, m) := by
+    rw [evalTypedExpr]
+    dsimp only
+    change (match (ctx.pushLocal v (.intV i)).findLocal v with
+      | some x => (x,m)
+      | none => _) = _
+    rw [h]
+  change (readSoaVal 16 ctx.types ctx.lay (if ctx.inPrev then ctx.mPrev else
+    (evalTypedExpr (f+1) ((ctx.pushLocal v (.intV i)).childHold "i") m (.var ip it ik isc v)).2)
+    ("field." ++ fld) .i32
+    (evalTypedExpr (f+1) ((ctx.pushLocal v (.intV i)).childHold "i") m (.var ip it ik isc v)).1.asInt.natAbs,
+    (evalTypedExpr (f+1) ((ctx.pushLocal v (.intV i)).childHold "i") m (.var ip it ik isc v)).2) = _
+  rw [hv, hp]
+  rfl
+
+private theorem evalSumFor (ctx : EvalCtx) (m : Mem) (sp sp' ip : Span) (ck ck' ik : ClockId)
+    (sc sc' isc : BlanketScope) (v dom fld : String) (it : DeclTy) (n : Nat)
+    (hp : ctx.inPrev = false)
+    (hn : domainCardOf ctx.prog.env dom = some n)
+    (hs : ctx.lay.pools.find? (fun pd => pd.poolName == dom) = none) :
+    evalTypedExpr 1022 ctx m (.forExpr sp .i32 ck sc v dom
+      (.indexGet sp' .i32 ck' sc' fld dom (.var ip it ik isc v))) =
+      (.arrayV ((List.range n).map (readSoaVal 16 ctx.types ctx.lay m ("field." ++ fld) .i32)),m) := by
+  rw [evalTypedExpr]
+  dsimp only
+  rw [hs, hn]
+  dsimp only
+  have h (xs : List Nat) (acc : List DeclVal) :
+      xs.foldl (fun (vs,cm) (i : Nat) =>
+        let c := { (ctx.childHold "b").pushLocal v (.intV i) with
+          loopFlatIdx := ctx.loopFlatIdx * max 1 n + i }
+        let r := evalTypedExpr 1021 c cm (.indexGet sp' .i32 ck' sc' fld dom (.var ip it ik isc v))
+        (r.1 :: vs,r.2)) (acc,m) =
+      ((xs.map (readSoaVal 16 ctx.types ctx.lay m ("field." ++ fld) .i32)).reverse ++ acc,m) := by
+    induction xs generalizing acc with
+    | nil => rfl
+    | cons i xs ih =>
+      have hi := readIndex 1019 { ctx.childHold "b" with loopFlatIdx := ctx.loopFlatIdx * max 1 n + i }
+        m v fld dom sp' ip ck' ik sc' isc it i hp
+      simp only [List.foldl_cons, List.map_cons, List.reverse_cons, List.append_assoc, List.singleton_append]
+      simp only [EvalCtx.pushLocal, show 1019 + 2 = 1021 by decide] at hi ⊢
+      rw [hi]
+      exact ih _
+  have he := congrArg (fun r : List DeclVal × Mem => (DeclVal.arrayV r.1.reverse, r.2)) (h (List.range n) [])
+  simp only [List.append_nil, List.reverse_reverse] at he
+  exact he
+
+private theorem evalSumGoal (ctx : EvalCtx) (m : Mem) (e : TypedExpr) (g : SumGoal)
+    (c : SoaColumn) (hg : sumGoal? e = some g)
+    (hf : ctx.lay.findCol g.column = some c)
+    (hn : domainCardOf ctx.prog.env g.domain = some c.card)
+    (hs : ctx.lay.pools.find? (fun pd => pd.poolName == g.domain) = none)
+    (hp : ctx.inPrev = false)
+    (he : colSum32 c m = g.expected) :
+    (evalTypedExpr 1024 ctx m e).1.asBool = true := by
+  unfold sumGoal? at hg
+  split at hg <;> try contradiction
+  split at hg <;> try contradiction
+  rename_i h
+  obtain ⟨rfl, rfl⟩ := Bool.and_eq_true_iff.mp h |>.imp beq_iff_eq.mp beq_iff_eq.mp
+  injection hg with eq
+  subst g
+  dsimp only at hf hn hs he
+  rw [evalTypedExpr]
+  dsimp only
+  rw [evalTypedExpr]
+  dsimp only
+  rw [evalTypedExpr]
+  dsimp only
+  have hi (c0 : EvalCtx) (s : Span) (k : ClockId) (b : BlanketScope) :
+      evalTypedExpr 1022 c0 m (.lit s .i32 k b 0) = (.intV (maskDeclInt .i32 0), m) := rfl
+  rw [hi]
+  dsimp only
+  rw [evalSumFor ((ctx.childHold "l").childHold "s") m _ _ _ _ _ _ _ _ _ _ _ _ _ _ hp hn hs]
+  dsimp only
+  erw [sumFold ctx.types ctx.lay c m _ hf (List.range c.card) 0]
+  unfold colSum32 at he
+  rw [he]
+  change (_ == (_ : Int)) = true
+  exact beq_self_eq_true _
+
+
+/-- The goal comes from the declaration. Arithmetic evidence is useful only
+    once its premises and conclusion are derived from the same program. -/
 def checkParLawCert (p : ParProg) (lawName : String) : ParLawCert → Bool
+  | .farkasInductive _ | .sosLyapunov _ => false
   | .fluxConservation fc =>
-      p.prog.laws.any (fun l => l.name == lawName) &&
-      (!p.refreshHolds) &&
-      match p.layout.findCol fc.colPrefix with
+    match p.prog.laws.filter (·.name == lawName) with
+    | [law] =>
+      match sumGoal? law.expr with
+      | some g =>
+        match p.layout.findCol g.column with
+        | some c =>
+          let m := initDeclMem p.prog p.layout
+          g.column == fc.colPrefix && (g.expected : Int) == fc.initialSum &&
+          c.elemBytes == 4 && c.elemTy == .i32 && c.card > 0 &&
+          (domainCardOf p.prog.env g.domain == some c.card) &&
+          (p.layout.pools.find? (fun pd => pd.poolName == g.domain)).isNone &&
+          (c.seg != .state || decide (4 ≤ c.off)) && !p.refreshHolds &&
+          decide (c.off + c.card * 4 ≤ (byteList (getSeg m c.seg)).length) &&
+          colSum32 c m == g.expected && p.stmts.all (parStmtConservesCol p.layout c)
+        | none => false
       | none => false
-      | some c =>
-          (c.elemBytes == 4) &&
-          (c.seg != .state || decide (4 ≤ c.off)) &&
-          p.stmts.all (parStmtConservesCol p.layout c)
-  | .farkasInductive fk =>
-      p.prog.laws.any (fun l => l.name == lawName) &&
-      fk.targetCols.all (fun cn => (p.layout.findCol cn).isSome) &&
-      checkParFarkasCert fk
-  | .sosLyapunov sos =>
-      p.prog.laws.any (fun l => l.name == lawName) &&
-      sos.targetCols.all (fun cn => (p.layout.findCol cn).isSome) &&
-      checkParSosLyapunovCert sos
+    | _ => false
 
-/-- Semantic validity predicate discharged by `CertChecker (ParProg × String) ParLawCert`:
-    binds directly to `p.prog.laws`, `p.layout`, `evalParIRSteps p m t` (`∀ t : Nat`),
-    exact Farkas implication on `fk`, and exact SOS PSD + decrease on `sos`! -/
 def ParLawCertValid (p : ParProg) (lawName : String) : Prop :=
-  (∃ l ∈ p.prog.laws, l.name = lawName) ∧
-  ∃ cert : ParLawCert,
-    checkParLawCert p lawName cert = true ∧
-    match cert with
-    | .fluxConservation fc =>
-        ∃ c : SoaColumn,
-          p.layout.findCol fc.colPrefix = some c ∧
-          ∀ (t : Nat) (m : Mem),
-            c.off + c.card * 4 ≤ (byteList (getSeg m c.seg)).length →
-            colSum32 c (evalParIRSteps p m t) = colSum32 c m
-    | .farkasInductive fk =>
-        ∀ (x : List Int),
-          (∀ pr ∈ fk.premiseRows, pr.2 ≤ dotIntPad pr.1 x) →
-          fk.targetRhs ≤ dotIntPad fk.targetCoeffs x
-    | .sosLyapunov sos =>
-        isUnitLowerTri sos.dim sos.lowerL = true ∧
-        ∀ (x : List Int), 0 ≤ evalSosQuadratic sos x ∧ 0 ≤ evalSosDecrease sos x
+  ∃ law, p.prog.laws.filter (·.name == lawName) = [law] ∧
+    ∀ (t : Nat) (types : List TypeDecl) (path : String),
+      let m := evalParIRSteps p (initDeclMem p.prog p.layout) t
+      (evalTypedExpr 1024 { prog := p.prog, lay := p.layout, types := types, mPrev := m,
+                             holdPath := path } m law.expr).1.asBool = true
 
-/-- **Theorem (`parLawCert_sound`)**:
-    Every accepted `ParLawCert` establishes `ParLawCertValid p lawName` unconditionally across
-    ALL ticks `t : Nat` on REAL `evalParIRSteps` / `WrelaCore.Mem`! -/
 theorem parLawCert_sound (p : ParProg) (lawName : String) (cert : ParLawCert)
-    (h : checkParLawCert p lawName cert = true) :
-    ParLawCertValid p lawName := by
+    (h : checkParLawCert p lawName cert = true) : ParLawCertValid p lawName := by
   cases cert with
   | fluxConservation fc =>
-      have horig := h
-      unfold checkParLawCert at h
-      simp only [Bool.and_eq_true, List.any_eq_true, beq_iff_eq, Bool.not_eq_true'] at h
-      rcases h with ⟨⟨hlaw, hnh⟩, hcol⟩
-      cases hfc : p.layout.findCol fc.colPrefix with
-      | none => rw [hfc] at hcol; cases hcol
-      | some c =>
-          rw [hfc] at hcol
-          simp only [Bool.and_eq_true, beq_iff_eq, Bool.or_eq_true, bne_iff_ne,
-            decide_eq_true_eq, List.all_eq_true] at hcol
-          rcases hcol with ⟨⟨h4, hnt⟩, hsts⟩
-          have hnm : c.colName = fc.colPrefix := by
-            unfold SoaLayout.findCol at hfc
-            have hbeq : (c.colName == fc.colPrefix) = true :=
-              List.find?_some (p := fun x : SoaColumn => x.colName == fc.colPrefix) hfc
-            exact beq_iff_eq.mp hbeq
-          have hfindSelf : p.layout.findCol c.colName = some c := by rw [hnm]; exact hfc
-          exact ⟨hlaw, .fluxConservation fc, horig, c, hfc,
-            evalParIR_conserves_colSum32_all_ticks p c hfindSelf h4 hnt hnh hsts⟩
-  | farkasInductive fk =>
-      have horig := h
-      unfold checkParLawCert at h
-      simp only [Bool.and_eq_true, List.any_eq_true, beq_iff_eq] at h
-      exact ⟨h.1.1, .farkasInductive fk, horig, fun x hp => parFarkas_cert_sound fk x h.2 hp⟩
-  | sosLyapunov sos =>
-      have horig := h
-      unfold checkParLawCert at h
-      simp only [Bool.and_eq_true, List.any_eq_true, beq_iff_eq] at h
-      have htri : isUnitLowerTri sos.dim sos.lowerL = true := by
-        have hs := h.2
-        unfold checkParSosLyapunovCert at hs
-        simp only [Bool.and_eq_true] at hs
-        exact hs.1.1.1.2
-      exact ⟨h.1.1, .sosLyapunov sos, horig, htri, fun x => parSosLyapunov_nonneg sos x h.2⟩
+    rw [checkParLawCert] at h
+    split at h <;> try contradiction
+    rename_i law hl
+    split at h <;> try contradiction
+    rename_i g hg
+    split at h <;> try contradiction
+    rename_i c hf
+    simp only [Bool.and_eq_true, Bool.or_eq_true, bne_iff_ne, beq_iff_eq,
+      decide_eq_true_eq, Bool.not_eq_true', Option.isNone_iff_eq_none, List.all_eq_true] at h
+    obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨_, _⟩, h4⟩, _⟩, _⟩, hn⟩, hp⟩, ht⟩, hh⟩, hb⟩, hi⟩, hs⟩ := h
+    have hself : p.layout.findCol c.colName = some c := by
+      have en : c.colName = g.column := beq_iff_eq.mp
+        (List.find?_some (p := fun (x : SoaColumn) => x.colName == g.column) hf)
+      rw [en, hf]
+    refine ⟨law, hl, ?_⟩
+    intro t types path
+    exact evalSumGoal _ _ _ _ _ hg hf hn hp rfl
+      ((evalParIR_conserves_colSum32_all_ticks p c hself h4 ht hh hs t _ hb).trans hi)
+  | _ => cases h
 
-/-- Unified `WrelaCore.CertChecker` instance for `(ParProg × String, ParLawCert)`. -/
+def proveSumLaw (p : ParProg) (law : TypedLawDecl) : Bool :=
+  match sumGoal? law.expr with
+  | none => false
+  | some g => checkParLawCert p law.name (.fluxConservation ⟨g.column, g.expected⟩)
+
+/-- A projection of a world trace onto one named column. The trace may
+    interleave arbitrary disjoint writes with ordered, colliding transfers.
+    Showing that *all* source transitions are in this relation is a separate
+    obligation of the whole-world checker. -/
+inductive TransferTrace (p : ParProg) (c : SoaColumn) (field : ColRef) : Mem → Prop where
+  | start : TransferTrace p c field (initDeclMem p.prog p.layout)
+  | transfer {m u v} (prior : TransferTrace p c field m)
+      (distinct : u ≠ v) (hu : u < c.card) (hv : v < c.card) (amount : Int) :
+      TransferTrace p c field (stepEdgeFluxMem p.types p.layout field m u v (.intV amount))
+  | frame {m next sp bytes} (prior : TransferTrace p c field m)
+      (write : m.writeSpan sp bytes = some next)
+      (disjoint : ∀ i < c.card, sp.disjoint (c.elemSpan i) = true) :
+      TransferTrace p c field next
+
+private def declaresFlux (p : ParProg) (column dom : String) : Bool :=
+  p.prog.dynamics.any fun d => d.body.any fun
+    | .forEdge _ _ _ u v _ base _ body =>
+      base == dom && u != v && body.any fun
+        | .flux _ _ _ name a b domain .i32 _ =>
+          "field." ++ name == column && domain == dom &&
+            ((a == u && b == v) || (a == v && b == u))
+        | _ => false
+    | _ => false
+
+/-- Bind the projection to an actual typed sum and require both a matching
+    flux declaration and a changing unit transfer on its initial memory. -/
+def checkTransferComponent (p : ParProg) (law : TypedLawDecl) : Bool :=
+  match sumGoal? law.expr with
+  | none => false
+  | some g =>
+    match p.layout.findCol g.column with
+    | none => false
+    | some c =>
+      let m := initDeclMem p.prog p.layout
+      let field : ColRef := ⟨g.column,.i32,g.domain,c.card,.world⟩
+      declaresFlux p g.column g.domain && c.elemBytes == 4 && c.elemTy == .i32 &&
+        decide (1 < c.card) && domainCardOf p.prog.env g.domain == some c.card &&
+        (p.layout.pools.find? (fun pd => pd.poolName == g.domain)).isNone &&
+        decide (c.off + c.card * 4 ≤ (byteList (getSeg m c.seg)).length) &&
+        colSum32 c m == g.expected &&
+        readColWord32 c (stepEdgeFluxMem p.types p.layout field m 0 1 (.intV 1)) 0 != readColWord32 c m 0
+
+theorem transferComponent_sound (p : ParProg) (law : TypedLawDecl)
+    (accepted : checkTransferComponent p law = true) :
+    ∃ (c : SoaColumn) (field : ColRef),
+      declaresFlux p field.colPrefix field.dom = true ∧
+      (∃ m, TransferTrace p c field m ∧
+        readColWord32 c m 0 ≠ readColWord32 c (initDeclMem p.prog p.layout) 0) ∧
+      ∀ m, TransferTrace p c field m → ∀ li, evalLawAt p.prog p.layout p.types m law li = true := by
+  unfold checkTransferComponent at accepted
+  split at accepted <;> try contradiction
+  rename_i g hg
+  split at accepted <;> try contradiction
+  rename_i c hf
+  simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq, Option.isNone_iff_eq_none,
+    bne_iff_ne] at accepted
+  obtain ⟨⟨⟨⟨⟨⟨⟨⟨decl,h4⟩,_⟩,hc⟩,hn⟩,hp⟩,hb⟩,hi⟩,changed⟩ := accepted
+  let field : ColRef := ⟨g.column,.i32,g.domain,c.card,.world⟩
+  refine ⟨c,field,decl,⟨_,.transfer .start (show 0 ≠ 1 by decide) (by omega) hc 1,changed⟩,?_⟩
+  intro m trace li
+  have maintained : c.off + c.card*4 ≤ (byteList (getSeg m c.seg)).length ∧
+      colSum32 c m = g.expected := by
+    induction trace with
+    | start => exact ⟨hb,hi⟩
+    | transfer prior distinct hu hv amount ih =>
+      have step := parEdgeFlux_single_mem_conserves_sum32 p.types p.layout c field
+        _ _ _ amount hf (.inr rfl) h4 distinct hu hv ih.1
+      exact ⟨step.1,step.2.trans ih.2⟩
+    | frame prior write disjoint ih =>
+      exact ⟨writeSpan_preserves_inBounds _ _ _ _ _ write ih.1,
+        (writeSpan_disjoint_preserves_colSum32 _ _ _ _ _ write disjoint).trans ih.2⟩
+  unfold evalLawAt
+  exact evalSumGoal _ _ _ _ _ hg hf hn hp rfl maintained.2
+
+instance : CertGoal (ParProg × String) where
+  Valid goal := ParLawCertValid goal.1 goal.2
+
 instance : CertChecker (ParProg × String) ParLawCert where
   check goal cert := checkParLawCert goal.1 goal.2 cert
-  Valid goal := ParLawCertValid goal.1 goal.2
   sound goal cert h := parLawCert_sound goal.1 goal.2 cert h
-
-/-! ## 4. Anti-Vacuity Positive & Adversarial Negative Witnesses -/
 
 private def witnessLawTopo : Topology := { name := "E", space := .fin 4, radius := 1 }
 private def witnessLawCol : ColRef := { colPrefix := "field.mass", ty := .i32, dom := "E", card := 4 }
@@ -1099,13 +1341,7 @@ private def witnessLawGoodP : ParProg :=
 private def witnessLawBadP : ParProg :=
   { witnessLawGoodP with stmts := [.parShear (.fin 4) none witnessLawCol .addEq (.addConst 5 .i32)] }
 
-/-- Anti-vacuity witness:
-    1. Accepts conserved `parEdgeFlux`, valid Farkas cert, and unit-lower-triangular PSD + decrease SOS cert
-       when `lawName ∈ p.prog.laws`.
-    2. REJECTS unknown `lawName` not in `p.prog.laws`.
-    3. REJECTS non-conserving `parShear`.
-    4. REJECTS Farkas cert with a dropped nonzero premise column (`j ≥ targetCoeffs.length`)!
-    5. REJECTS SOS cert with indefinite `D < 0` OR non-unit-lower-triangular `L`! -/
+/-- Valid standalone arithmetic never certifies a law by name alone. -/
 theorem witness_parLawVerify_accept_and_reject :
     let fc := ParLawCert.fluxConservation { colPrefix := "field.mass", initialSum := 100 }
     let goodSos := ParLawCert.sosLyapunov
@@ -1121,13 +1357,14 @@ theorem witness_parLawVerify_accept_and_reject :
     let badFkDroppedCol := ParLawCert.farkasInductive
       { targetCols := ["field.mass"], lambdas := [1],
         premiseRows := [([1, 5], 3)], targetCoeffs := [1], targetRhs := 3 }
-    checkParLawCert witnessLawGoodP "conserve_mass" fc = true ∧
-    checkParLawCert witnessLawGoodP "nonexistent_law" fc = false ∧
+    checkParLawCert witnessLawGoodP "conserve_mass" fc = false ∧
     checkParLawCert witnessLawBadP "conserve_mass" fc = false ∧
-    checkParLawCert witnessLawGoodP "lyap" goodSos = true ∧
-    checkParLawCert witnessLawGoodP "lyap" badSosNeg = false ∧
-    checkParLawCert witnessLawGoodP "lyap" badSosTri = false ∧
-    checkParLawCert witnessLawGoodP "farkas" goodFk = true ∧
-    checkParLawCert witnessLawGoodP "farkas" badFkDroppedCol = false := by decide
+    checkParLawCert witnessLawGoodP "lyap" goodSos = false ∧
+    checkParLawCert witnessLawGoodP "farkas" goodFk = false ∧
+    (match goodSos with | .sosLyapunov c => checkParSosLyapunovCert c | _ => false) = true ∧
+    (match badSosNeg with | .sosLyapunov c => checkParSosLyapunovCert c | _ => true) = false ∧
+    (match badSosTri with | .sosLyapunov c => checkParSosLyapunovCert c | _ => true) = false ∧
+    (match goodFk with | .farkasInductive c => checkParFarkasCert c | _ => false) = true ∧
+    (match badFkDroppedCol with | .farkasInductive c => checkParFarkasCert c | _ => true) = false := by decide
 
 end WrelaVerify

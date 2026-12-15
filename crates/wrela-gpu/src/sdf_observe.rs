@@ -2,7 +2,7 @@
 //!
 //! Strictly read-only on `state` (NEVER alters `stateHash`), validated by `naga`
 //! with ZERO floating-point types/literals/builtins/storage-texture formats, and
-//! renders directly into a GPU `wgpu::Texture` (`Rgba8Uint`) with ZERO CPU readback.
+//! copies packed RGBA8 into a GPU `wgpu::Texture` (`Rgba8Uint`) with ZERO CPU readback.
 //!
 //! Implements all 5 Phase 20 perceptual rendering stages in pure integer WGSL:
 //! 1. Hierarchical `HoloTree` (2-level octree of 64-byte `HoloNode` headers:
@@ -80,7 +80,7 @@ pub const PERCEPTUAL_4K_SDF_WGSL: &str = r#"
 @group(0) @binding(4) var<storage, read_write> base_frame_prev: array<u32>;
 @group(0) @binding(5) var<storage, read_write> tile_dirty_flags: array<u32>;
 @group(0) @binding(6) var<storage, read> obs_params: array<u32>;
-@group(0) @binding(7) var out_4k_tex: texture_storage_2d<rgba8uint, write>;
+@group(0) @binding(7) var<storage, read_write> scanout: array<u32>;
 
 var<workgroup> wg_tile_edge: atomic<u32>;
 var<workgroup> wg_defect_ballot: atomic<u32>;
@@ -431,7 +431,7 @@ fn sdf_vrs_reproject_pass(
 }
 
 // Pass 2 (Stage 5): <= 64 KB Pure-Integer dot4I8Packed Temporal Upscaler (720p/1080p -> 4K)
-// Writes directly into GPU integer storage texture `out_4k_tex` with ZERO CPU readback!
+// Align each scanout row to WebGPU’s 256-byte buffer copy boundary.
 @compute @workgroup_size(8, 8, 1)
 fn temporal_upscale_4k_pass(@builtin(global_invocation_id) gid: vec3<u32>) {
     let base_w = obs_params[0];
@@ -478,7 +478,8 @@ fn temporal_upscale_4k_pass(@builtin(global_invocation_id) gid: vec3<u32>) {
     let g_out = u32(clamp((obs_dot4_i8_packed(g_pack, w_spatial) + obs_dot4_i8_packed(g_pack, w_detail)) >> 5u, 0i, 255i));
     let b_out = u32(clamp((obs_dot4_i8_packed(b_pack, w_spatial) + obs_dot4_i8_packed(b_pack, w_detail)) >> 5u, 0i, 255i));
 
-    textureStore(out_4k_tex, vec2<i32>(i32(gid.x), i32(gid.y)), vec4<u32>(r_out, g_out, b_out, 255u));
+    let pitch = ((out_w + 63u) / 64u) * 64u;
+    scanout[gid.y * pitch + gid.x] = r_out | (g_out << 8u) | (b_out << 16u) | 0xff000000u;
 }
 "#;
 
@@ -497,19 +498,36 @@ pub struct PerceptualSdfPipeline {
     tile_dirty_buf: wgpu::Buffer,
     obs_params_buf: wgpu::Buffer,
     out_4k_texture: wgpu::Texture,
-    out_4k_view: wgpu::TextureView,
+    scanout: wgpu::Buffer,
     bgl: wgpu::BindGroupLayout,
     dirty_pipeline: wgpu::ComputePipeline,
     vrs_pipeline: wgpu::ComputePipeline,
     upscale_pipeline: wgpu::ComputePipeline,
 }
 
+use crate::scanout::{scanout_pitch,copy_pixels};
+
 impl PerceptualSdfPipeline {
     pub fn new(ctx: GpuContext, cfg: PerceptualSdfConfig) -> Result<Self, GpuError> {
         let audit_report = validate_wgsl_zero_float(PERCEPTUAL_4K_SDF_WGSL)?;
 
-        let out_w = cfg.base_width * cfg.upscale_factor.max(1);
-        let out_h = cfg.base_height * cfg.upscale_factor.max(1);
+        let dimension = |n: u32| {
+            n.checked_mul(cfg.upscale_factor.max(1))
+                .filter(|&v| v > 0 && v <= ctx.device.limits().max_texture_dimension_2d)
+                .ok_or_else(|| GpuError::InvalidLayout("invalid scanout dimension".into()))
+        };
+        let out_w = dimension(cfg.base_width)?;
+        let out_h = dimension(cfg.base_height)?;
+        let bytes = u64::from(scanout_pitch(out_w)) * u64::from(out_h);
+        if bytes > u64::from(ctx.device.limits().max_storage_buffer_binding_size) {
+            return Err(GpuError::InvalidLayout("scanout exceeds storage limit".into()));
+        }
+        let scanout = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("wrela-obs-rgba8"),
+            size: bytes,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
 
         // Deterministic <= 64 KB quantized i8x4 upscaler weight table (4 KB actual, well under 64 KB!).
         let upscaler_weight_words = 1024usize;
@@ -655,12 +673,12 @@ impl PerceptualSdfPipeline {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Rgba8Uint,
-            usage: wgpu::TextureUsages::STORAGE_BINDING
+            usage: wgpu::TextureUsages::COPY_DST
                 | wgpu::TextureUsages::TEXTURE_BINDING
                 | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
-        let out_4k_view = out_4k_texture.create_view(&wgpu::TextureViewDescriptor::default());
+
 
         let shader = ctx.device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("wrela-obs-4k-sdf-shader"),
@@ -679,16 +697,7 @@ impl PerceptualSdfPipeline {
                     storage_entry(4, false),
                     storage_entry(5, false),
                     storage_entry(6, true),
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 7,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::StorageTexture {
-                            access: wgpu::StorageTextureAccess::WriteOnly,
-                            format: wgpu::TextureFormat::Rgba8Uint,
-                            view_dimension: wgpu::TextureViewDimension::D2,
-                        },
-                        count: None,
-                    },
+                    storage_entry(7, false),
                 ],
             });
         let pl = ctx
@@ -726,7 +735,7 @@ impl PerceptualSdfPipeline {
             tile_dirty_buf,
             obs_params_buf,
             out_4k_texture,
-            out_4k_view,
+            scanout,
             bgl,
             dirty_pipeline,
             vrs_pipeline,
@@ -812,7 +821,7 @@ impl PerceptualSdfPipeline {
                 },
                 wgpu::BindGroupEntry {
                     binding: 7,
-                    resource: wgpu::BindingResource::TextureView(&self.out_4k_view),
+                    resource: self.scanout.as_entire_binding(),
                 },
             ],
         });
@@ -853,6 +862,8 @@ impl PerceptualSdfPipeline {
             pass.set_bind_group(0, &bg, &[]);
             pass.dispatch_workgroups(wg_out_x, wg_out_y, 1);
         }
+
+        copy_pixels(encoder, &self.scanout, &self.out_4k_texture);
 
         // Persist current base frame as temporal history for next frame's Pga16 reprojection.
         let base_bytes =
@@ -930,8 +941,7 @@ impl PerceptualSdfPipeline {
         let out_w = self.cfg.base_width * scale;
         let out_h = self.cfg.base_height * scale;
         let unpadded_bpr = out_w * 4;
-        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-        let padded_bpr = ((unpadded_bpr + align - 1) / align) * align;
+        let padded_bpr = scanout_pitch(out_w);
         let total_bytes = (padded_bpr as u64) * (out_h as u64);
 
         let staging = self.ctx.device.create_buffer(&wgpu::BufferDescriptor {

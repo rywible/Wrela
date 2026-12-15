@@ -8,7 +8,7 @@ world E8SnapV2 {
   field snapped[Cell] : i32 = 0;
 
   step snap_lane(v: i32) -> i32 {
-    ((((v + 4) >> 3) << 3) + 0)
+    ((((v + 4) >> 3) << 3))
   }
 
   dynamics snap_e8 @fast (locality: 1, rewind: landauer) {

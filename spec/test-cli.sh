@@ -84,32 +84,60 @@ PYEOF
 grep -q '"mode":"proof"' "$TMP/vc.json" || fail "verify clamp mode"
 echo "ok verify clamp"
 
-# worker protocol
-python3 - "$TMP" <<'PYEOF'
-import pathlib, sys
-tmp = pathlib.Path(sys.argv[1])
-src = (tmp / "step.wrela").read_bytes().hex()
-zero = "00" * 1024
-(tmp / "worker.in").write_text(f"eval {src} {zero} {zero}\nquit\n")
-print("ok worker fixtures")
+# Exercise the current binary protocol independently of the Rust client.
+cat > "$TMP/frames.py" <<'PYEOF'
+import io, json, struct, subprocess
+
+def field(data):
+    n, size = len(data), bytearray()
+    while n >= 128:
+        size.append(128 | (n & 127))
+        n >>= 7
+    return bytes(size) + bytes([n]) + data
+
+def take(buf):
+    n = 0
+    for shift in range(0, 28, 7):
+        byte, = buf.read(1)
+        n |= (byte & 127) << shift
+        if byte < 128:
+            payload = buf.read(n)
+            assert len(payload) == n
+            return payload
+    raise ValueError("bad frame length")
+
+def exchange(exe, requests):
+    wire = bytearray()
+    for tag, source, opts in requests:
+        body = bytes([tag]) + field(source) + field(opts)
+        wire.extend(struct.pack("<I", len(body)) + body)
+    wire.extend(struct.pack("<I", 0xffffffff))
+    out = io.BytesIO(subprocess.check_output([exe, "framed-worker"], input=wire, timeout=15))
+    replies = []
+    for _ in requests:
+        size, = struct.unpack("<I", out.read(4))
+        frame = io.BytesIO(out.read(size))
+        status, = frame.read(1)
+        info = json.loads(take(frame))
+        artifact = take(frame)
+        assert frame.tell() == size and (status == 0) == info["ok"]
+        replies.append((info, artifact))
+    assert not out.read(1)
+    return replies
 PYEOF
-"$EXE" worker < "$TMP/worker.in" > "$TMP/w.jsonl" || fail "worker exit"
-grep -q '"ok":true' "$TMP/w.jsonl" || fail "worker eval body"
+export PYTHONPATH="$TMP${PYTHONPATH:+:$PYTHONPATH}"
 python3 - "$EXE" <<'PYEOF'
-import subprocess, sys, time
-p = subprocess.Popen([sys.argv[1], "worker"], stdin=subprocess.PIPE,
-                     stdout=subprocess.PIPE, text=True)
-p.stdin.write("quit\n"); p.stdin.flush()
-try:
-    rc = p.wait(timeout=5)
-except subprocess.TimeoutExpired:
-    p.kill()
-    print("FAIL: worker quit did not exit promptly", file=sys.stderr)
-    sys.exit(1)
-assert rc == 0, rc
-print("ok worker quit")
+from frames import exchange
+import sys, subprocess, struct
+source = b"world Counter { index I = fin(1); field x[I] : i32 = 42; probe total { reduce(+, 0, for i: I => x[i]); } }"
+(info, memory), = exchange(sys.argv[1], [(10,source,struct.pack("<I",1))])
+assert info["probes"]["total"] == 42 and memory[:4] == struct.pack("<I",1)
+with subprocess.Popen([sys.argv[1], "framed-worker"], stdin=subprocess.PIPE) as p:
+    p.stdin.write(struct.pack("<I", 0xffffffff))
+    p.stdin.flush()
+    assert p.wait(timeout=5) == 0
+print("ok framed worker evaluation and quit")
 PYEOF
-echo "ok worker"
 
 # export-rules, export-rvsdg, and compile (--strict-prod + fallback)
 "$EXE" export-rules > "$TMP/rules.json" || fail "export-rules exit"
@@ -174,15 +202,15 @@ python3 - "$TMP" "$EXE" <<'PYEOF'
 import json, pathlib, subprocess, sys
 tmp = pathlib.Path(sys.argv[1])
 exe = sys.argv[2]
-src_hex = (tmp / "opt.wrela").read_bytes().hex()
-cmd = (
-    f"compile {src_hex} dev - -\n"
-    f"compile {src_hex} strict t2:0:-:gamma_const_true;t1:0:-:0:-:xor_self opt_test core\n"
-    f"compile {src_hex} strict t2:0:-:gamma_const_true missing_kernel core\n"
-    "quit\n"
-)
-out = subprocess.check_output([exe, "worker"], input=cmd, text=True)
-lines = [json.loads(l) for l in out.splitlines() if l.strip()]
+from frames import exchange
+src = (tmp / "opt.wrela").read_bytes()
+results = exchange(exe, [(3, src, opts.encode()) for opts in [
+    "dev\ndecl\n\n\n\nwasm\n",
+    "strict\ncore\nt2:0:-:gamma_const_true;t1:0:-:0:-:xor_self\nopt_test\n\nwasm\n",
+    "strict\ncore\nt2:0:-:gamma_const_true\nmissing_kernel\n\nwasm\n",
+]])
+lines = [row for row, _ in results]
+assert results[1][1][4:8] == b"\x00asm"
 assert len(lines) == 3, lines
 assert lines[0]["ok"] is False and lines[0]["stage"] == "decl-compile", lines[0]
 assert lines[1]["ok"] is True and lines[1]["mode"] == "optimized", lines[1]
@@ -355,10 +383,8 @@ tmp = pathlib.Path(sys.argv[1])
 exe = sys.argv[2]
 assert (tmp / "p24.wasm").read_bytes()[:4] == b"\x00asm"
 assert len((tmp / "p24.wgsl").read_text()) > 500
-src_hex = (tmp / "p24_world.Wrela").read_bytes().hex()
-cmd = f"lower-decl {src_hex} 0000000010000000 00 2\nquit\n"
-out = subprocess.check_output([exe, "worker"], input=cmd, text=True)
-row = json.loads(out.splitlines()[0])
+from frames import exchange
+(row, _), = exchange(exe, [(7, (tmp / "p24_world.Wrela").read_bytes(), b"0000000010000000\n00\n2")])
 assert row["ok"] is True and row["declMatchesCore"] is True and row["coreMatchesWgsl"] is True, row
 print("ok phase24 lower-decl & worker parity")
 PYEOF

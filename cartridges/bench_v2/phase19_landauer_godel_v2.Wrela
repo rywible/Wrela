@@ -8,7 +8,7 @@ world Phase19LandauerGodelV2 {
   field score[Cell] : i32 = 0;
 
   step policy_score(x: i32) -> i32 {
-    (((x & 255) + 0) ^ 0)
+    x & ((1 << 8) - 1)
   }
 
   dynamics agent_step @tick (locality: 1, rewind: landauer) {

@@ -1,0 +1,14 @@
+world Held {
+ index I = fin(5);
+ clock fast = @1x;
+ clock slow = @4x;
+ field x[I] : i32 = 3;
+ field y[I] : i32 = 0;
+ dynamics writeX @slow (locality: 0, rewind: landauer) {
+   for i: I { shear x[i] += 2; }
+ }
+ dynamics sample @fast (locality: 0, rewind: landauer) {
+   for i: I { shear y[i] += hold(x[i]); }
+ }
+ probe total { reduce(+, 0, for i: I => y[i]); }
+}
