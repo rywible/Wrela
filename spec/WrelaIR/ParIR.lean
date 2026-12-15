@@ -125,7 +125,7 @@ inductive PureKernel where
   | xorConst (c : Int) (ty : DeclTy)
   | addCol (srcPrefix : String) (ty : DeclTy)
   | xorCol (srcPrefix : String) (ty : DeclTy)
-  | reluClamp (lo hi : Int) (ty : DeclTy)
+  | reluClamp (srcPrefix : String) (lo hi : Int) (ty : DeclTy)
   | observePixel (shapeName : String) (pose : Pga16Motor) (width height : Nat)
   | defectZero (eps : Nat)
   deriving Repr
@@ -253,17 +253,36 @@ def evalFwhtVec : List Int → List Int
               else r
         chunk8 (xs.length / 8 + 1) xs
 
-/-- Exact 8D $E_8$ lattice nearest-even-sum projection (`D_8` integer sublattice: rounds each lane
-    to nearest even/odd parity and flips the coordinate with largest residual if sum is odd;
-    Conway & Sloane 1999, Ch. 20). -/
+/-- Nearest even integer to `z` (for Conway-Sloane `2·E_8` `D_8` coset). -/
+private def roundNearestEven (z : Int) : Int :=
+  let r := z.emod 2
+  if r == 0 then z else z + 1
+
+/-- Nearest odd integer to `z` (for Conway-Sloane `2·E_8` shifted `D_8 + 1` coset). -/
+private def roundNearestOdd (z : Int) : Int :=
+  let r := z.emod 2
+  if r == 1 then z else z + 1
+
+private def distSq8 (a b : List Int) : Int :=
+  (List.zipWith (fun x y => (x - y) * (x - y)) a b).foldl (· + ·) 0
+
+/-- Exact 8D scaled $2\cdot E_8$ lattice nearest-point projection (`2D_8 ∪ (2D_8 + 1)`):
+    compares the nearest even-coordinate coset (`Σ ≡ 0 mod 4`) and nearest odd-coordinate
+    coset (`Σ ≡ 0 mod 4`), returning the closer valid `2·E_8` lattice point
+    (Conway & Sloane 1999, Ch. 20, Alg. 2). -/
 def evalBlockSparseE8 (xs : List Int) : List Int :=
   let v := (xs ++ List.replicate 8 0).take 8
-  let rounded := v.map (fun z => (z / 2) * 2)
-  let sumMod2 : Int := (rounded.foldl (· + ·) 0).emod 2
-  if sumMod2 == (0 : Int) then rounded
-  else match rounded with
-    | h :: tl => (h + 2) :: tl
-    | [] => []
+  -- Coset 0: all coordinates even, sum divisible by 4
+  let c0Raw := v.map roundNearestEven
+  let c0 :=
+    if (c0Raw.foldl (· + ·) 0).emod 4 == 0 then c0Raw
+    else match c0Raw with | h :: tl => (h + 2) :: tl | [] => []
+  -- Coset 1: all coordinates odd, sum divisible by 4
+  let c1Raw := v.map roundNearestOdd
+  let c1 :=
+    if (c1Raw.foldl (· + ·) 0).emod 4 == 0 then c1Raw
+    else match c1Raw with | h :: tl => (h + 2) :: tl | [] => []
+  if distSq8 v c0 ≤ distSq8 v c1 then c0 else c1
 
 /-- Exact 8D Cayley-Dickson Octonion multiplication `a * b` (Baez 2002, Fano triples
     `(1,2,4), (2,3,5), (3,4,6), (4,5,7), (5,6,1), (6,7,2), (7,1,3)`). -/
@@ -406,8 +425,9 @@ def evalPureKernel (fuel : Nat) (p : ParProg) (mPrev m : Mem)
   | .xorConst c ty => .intV (maskDeclInt ty c)
   | .addCol srcPrefix ty => readSoaVal 16 p.types p.layout mPrev srcPrefix ty idx
   | .xorCol srcPrefix ty => readSoaVal 16 p.types p.layout mPrev srcPrefix ty idx
-  | .reluClamp lo hi ty =>
-      let v := max lo (min hi (idx : Int))
+  | .reluClamp srcPrefix lo hi ty =>
+      let cur := (readSoaVal 16 p.types p.layout mPrev srcPrefix ty idx).asInt
+      let v := max lo (min hi cur)
       .intV (maskDeclInt ty v)
   | .observePixel shapeName pose w h =>
       let shapeOpt := p.prog.raw.items.findSome? fun
@@ -555,9 +575,9 @@ def evalParStmt (fuel : Nat) (p : ParProg) (tick : Nat) (mPrev m : Mem) (st : Pa
               let word := readColU32 p.layout cm ("cold." ++ bank.cortexName ++ "." ++ bank.bankName) addr
               writeSoaVal 16 p.types p.layout cm dst.colPrefix dst.ty i (.intV (Int.ofNat word))) m
             (mPrev, mNext)
-      | .parSpeculate fast syndrome exact _ =>
+      | .parSpeculate fast syndrome exact eps =>
           let syn := (evalPureKernel 256 p mPrev m 0 0 0 syndrome).asInt
-          if syn == 0 then evalParStmt fuel' p tick mPrev m fast
+          if syn.natAbs ≤ eps then evalParStmt fuel' p tick mPrev m fast
           else evalParStmt fuel' p tick mPrev m exact
       | .clockGate clk body =>
           if evalClockCond p m tick clk then
