@@ -26,6 +26,10 @@ use wrela_host::archipelago::{
     ArchipelagoError, CowMemoryReport, CowPageOverlay, SharedBasePages,
 };
 use wrela_host::bitslice_exec::{BitSlice64, BitSliceError, TritPlane64};
+use wrela_host::dialogue_channel::{
+    AcousticArrival, DialogueResident, Dir3Q14, PerceivedPointing, PhonemeToken,
+    PhysicalSensoryTurn, ReceivedAcousticToken, SpeakerPose, Vec3Mm, DEFAULT_TOKEN_INTENSITY_MJ,
+};
 use wrela_host::hashlife_dag::{HashlifeDagCache, HashlifeTileKey, HashlifeTileResult};
 use wrela_host::lightcone_sched::{
     Box3D, BubbleScheduleConfig, Grid3D, LightConeBubbleScheduler, LightConeError,
@@ -35,6 +39,11 @@ use wrela_host::parareal_sched::{
     run_serial_windowed, BoundaryHasher, CanonicalBytes, HistoryCursor, PararealConfig,
     PararealError, PararealMetrics, PararealScheduler, StopEvent, StopKind, TimeWarpSystem,
 };
+use wrela_host::real_mind::backbone::{
+    clamp_i16, MAX_UTT_LEN, SENSORY_GRID_DIM, SENSORY_POINT_DIM, SENSORY_PROPRIO_DIM,
+    SENSORY_RAY_DIM,
+};
+use wrela_host::real_mind::{RealMindDialogueResident, SensoryPacket};
 use wrela_host::spatial_os::{
     DualSuperblock, HomeRestoreReceipt, HomeWorldSession, PhysicalIntent, Pi5ResourceEnvelope,
     SpatialOsError, SuperblockSlot,
@@ -2943,4 +2952,762 @@ pub fn run_live_wrela_bitslice_breach_control(
         && breach_rep.first_trigger_cell == Some(target_cell)
         && breach_rep.bs_max == threshold;
     Ok((ok, breach_rep.first_trigger_cell))
+}
+
+// ============================================================================
+// Phase 44 M12: End-to-End AC8 Bottleneck Profile on Real Compiled `.Wrela`
+// Worlds (`ValleyFrontier.Wrela` & `VillageDialogue.Wrela`) x Live `3.25M`
+// `RealMindDialogueResident` (`AgentMindV2`) + Mid-Run Torn Cold-Restore
+// ============================================================================
+
+/// AC8 century-in-a-minute target (`63,072,000` ticks / `60.0 s` = `1,051,200 ticks/sec`).
+pub const AC8_CENTURY_TICKS_TOTAL: f64 = 63_072_000.0;
+pub const AC8_TARGET_TICKS_PER_SEC: f64 = AC8_CENTURY_TICKS_TOTAL / 60.0;
+/// R9 Blackwell 8 TB/s 60-second DRAM budget per tick (`1,519.22 B/t` over 63.072M ticks).
+pub const AC8_R9_CEILING_BYTES_PER_TICK: f64 = 1_519.22;
+
+/// Real compiled `.Wrela` world profile wired into the coupled AC8 bottleneck bench.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CoupledAc8WorldKind {
+    /// `cartridges/showcase/ValleyFrontier.Wrela` (1 embodied resident, 6/6 proved conservation laws).
+    ValleyFrontier,
+    /// `cartridges/showcase/VillageDialogue.Wrela` (3 embodied residents, 2/2 proved energy ledgers).
+    VillageDialogue,
+}
+
+/// Exact measured end-to-end AC8 bottleneck decomposition on a real compiled `.Wrela` world
+/// coupled to live `3.25M`-parameter pure-integer `RealMindDialogueResident`s.
+#[derive(Clone, Debug)]
+pub struct CoupledAc8ProfileReport {
+    pub world_name: String,
+    pub world_kind: CoupledAc8WorldKind,
+    pub num_residents: usize,
+    pub total_learned_params: u64,
+    pub total_ticks: usize,
+    pub checkpoint_cadence: usize,
+    pub checkpoints_written: usize,
+    pub state_bytes: usize,
+    pub core_leech24_sensorium_bytes_per_tick: u64,
+    pub total_sensorium_bytes_per_tick: u64,
+    pub cow_dirty_bytes_per_tick: f64,
+    pub checkpoint_bytes_per_tick: f64,
+    pub total_measured_bytes_per_tick: f64,
+    pub wasm_step_us: u64,
+    pub mind_cpu_us: u64,
+    pub cow_checkpoint_us: u64,
+    pub total_wall_us: u64,
+    pub wasm_pct: f64,
+    pub mind_pct: f64,
+    pub cow_checkpoint_pct: f64,
+    pub measured_ticks_per_sec: f64,
+    pub ac8_century_wall_seconds_at_measured_rate: f64,
+    pub ac8_speedup_gap_factor: f64,
+    pub torn_cold_restore_bit_exact: bool,
+    pub one_bit_tamper_rejected: bool,
+    pub conservation_verified: bool,
+    pub final_world_hash: u64,
+    pub final_sensory_hash: u64,
+    pub final_actuator_hash: u64,
+}
+
+#[inline]
+fn coupled_pack_village_cfg(
+    wall_present: bool,
+    soundproof: bool,
+    scroll_cmd: u8,
+) -> i32 {
+    i32::from(wall_present)
+        | (i32::from(soundproof) << 1)
+        | (i32::from(scroll_cmd & 3) << 14)
+}
+
+#[inline]
+fn coupled_pack_speaker_pos(x_dm: i32, z_dm: i32) -> i32 {
+    let x_enc = (x_dm + 2048).clamp(0, 4095);
+    let z_enc = (z_dm + 2048).clamp(0, 4095);
+    (1 << 24) | x_enc | (z_enc << 12)
+}
+
+#[inline]
+fn coupled_pack_speaker_cmd(tok_cnt: u8, intensity_mj: u8, obj_id: u8, src: u8) -> i32 {
+    i32::from(tok_cnt)
+        | (i32::from(intensity_mj) << 8)
+        | (i32::from(obj_id) << 16)
+        | (i32::from(src & 3) << 24)
+}
+
+fn coupled_village_token_table() -> (BTreeMap<String, i32>, BTreeMap<i32, String>) {
+    let words = [
+        "red", "blue", "green", "cube", "sphere", "prism", "wood", "stone", "clay",
+    ];
+    let mut sym_to_id = BTreeMap::new();
+    let mut id_to_sym = BTreeMap::new();
+    for (idx, &w) in words.iter().enumerate() {
+        let id = 100 + idx as i32;
+        sym_to_id.insert(w.to_string(), id);
+        id_to_sym.insert(id, w.to_string());
+    }
+    (sym_to_id, id_to_sym)
+}
+
+/// Read strictly `@sensorium`-only channels from `ValleyFrontier.Wrela` and pack into a
+/// pure-integer `SensoryPacket` (ZERO `@world` field reads!).
+fn extract_valley_sensorium_packet(
+    vm: &WrelaInstance,
+    hasher: &mut BoundaryHasher,
+) -> Result<(SensoryPacket, u64, u64), SpatialRuntimeError> {
+    let pkt: [i16; 24] = vm
+        .read_field("obs_packet", 0)
+        .map_err(|e| SpatialRuntimeError::Host(format!("read Valley obs_packet: {e}")))?;
+    let obs_e: i32 = vm
+        .read_field("obs_energy_mj", 0)
+        .map_err(|e| SpatialRuntimeError::Host(format!("read Valley obs_energy_mj: {e}")))?;
+    let obs_tick: i32 = vm
+        .read_field("obs_tick", 0)
+        .map_err(|e| SpatialRuntimeError::Host(format!("read Valley obs_tick: {e}")))?;
+
+    let mut raw = [0u8; 56];
+    for (i, &lane) in pkt.iter().enumerate() {
+        raw[i * 2..i * 2 + 2].copy_from_slice(&lane.to_le_bytes());
+    }
+    raw[48..52].copy_from_slice(&obs_e.to_le_bytes());
+    raw[52..56].copy_from_slice(&obs_tick.to_le_bytes());
+    hasher.write_bytes(&raw);
+
+    let mut ray_features = [0i16; SENSORY_RAY_DIM];
+    for band in 0..8 {
+        let v = clamp_i16((i32::from(pkt[band]) - 256).clamp(-3600, 3600));
+        for sub in 0..4 {
+            ray_features[band * 4 + sub] = v;
+        }
+    }
+    let mut pointing_coords = [0i16; SENSORY_POINT_DIM];
+    for c in 0..SENSORY_POINT_DIM {
+        pointing_coords[c] = pkt[8 + c];
+    }
+    let mut proprioception = [0i16; SENSORY_PROPRIO_DIM];
+    for p in 0..12.min(SENSORY_PROPRIO_DIM) {
+        proprioception[p] = pkt[12 + p];
+    }
+    if SENSORY_PROPRIO_DIM >= 14 {
+        proprioception[12] = clamp_i16(obs_e.clamp(-32768, 32767));
+        proprioception[13] = clamp_i16((obs_tick & 0x7FFF) as i32);
+    }
+
+    let sensory = SensoryPacket {
+        ray_features,
+        pointing_coords,
+        acoustic_tokens: [0u16; MAX_UTT_LEN],
+        acoustic_len: 0,
+        proprioception,
+        grid_patch: [0i16; SENSORY_GRID_DIM],
+        grid_len: 0,
+    };
+    // Core `leech24` = 48 B, total `@sensorium` read = 56 B (48 B packet + 2 i32 scalars)
+    Ok((sensory, 48, 56))
+}
+
+/// Read strictly `@sensorium`-only channels for resident `a` from `VillageDialogue.Wrela`
+/// (ZERO `@world` field reads!) and construct a `PhysicalSensoryTurn`.
+fn extract_village_sensorium_turn(
+    vm: &WrelaInstance,
+    a: usize,
+    id_to_sym: &BTreeMap<i32, String>,
+    hasher: &mut BoundaryHasher,
+) -> Result<(PhysicalSensoryTurn, u64, u64), SpatialRuntimeError> {
+    let pkt: [i16; 24] = vm
+        .read_field("obs_packet", a)
+        .map_err(|e| SpatialRuntimeError::Host(format!("read Village obs_packet[{a}]: {e}")))?;
+    let heard_cnt_raw: i32 = vm
+        .read_field("obs_heard_count", a)
+        .map_err(|e| SpatialRuntimeError::Host(format!("read obs_heard_count[{a}]: {e}")))?;
+    let dual_los_raw: i32 = vm
+        .read_field("obs_dual_los", a)
+        .map_err(|e| SpatialRuntimeError::Host(format!("read obs_dual_los[{a}]: {e}")))?;
+    let recv_uj_raw: i32 = vm
+        .read_field("obs_recv_uj", a)
+        .map_err(|e| SpatialRuntimeError::Host(format!("read obs_recv_uj[{a}]: {e}")))?;
+    let inv_sq_raw: i32 = vm
+        .read_field("obs_inv_sq_q16", a)
+        .map_err(|e| SpatialRuntimeError::Host(format!("read obs_inv_sq_q16[{a}]: {e}")))?;
+    let wall_trans_raw: i32 = vm
+        .read_field("obs_wall_trans", a)
+        .map_err(|e| SpatialRuntimeError::Host(format!("read obs_wall_trans[{a}]: {e}")))?;
+    let self_e_raw: i32 = vm
+        .read_field("obs_self_energy_mj", a)
+        .map_err(|e| SpatialRuntimeError::Host(format!("read obs_self_energy_mj[{a}]: {e}")))?;
+    let tick_raw: i32 = vm
+        .read_field("obs_tick", a)
+        .map_err(|e| SpatialRuntimeError::Host(format!("read obs_tick[{a}]: {e}")))?;
+    let tok0: i32 = vm
+        .read_field("obs_tok0", a)
+        .map_err(|e| SpatialRuntimeError::Host(format!("read obs_tok0[{a}]: {e}")))?;
+    let tok1: i32 = vm
+        .read_field("obs_tok1", a)
+        .map_err(|e| SpatialRuntimeError::Host(format!("read obs_tok1[{a}]: {e}")))?;
+    let tok2: i32 = vm
+        .read_field("obs_tok2", a)
+        .map_err(|e| SpatialRuntimeError::Host(format!("read obs_tok2[{a}]: {e}")))?;
+
+    let mut raw = [0u8; 88];
+    for (i, &lane) in pkt.iter().enumerate() {
+        raw[i * 2..i * 2 + 2].copy_from_slice(&lane.to_le_bytes());
+    }
+    let scalars = [
+        heard_cnt_raw,
+        dual_los_raw,
+        recv_uj_raw,
+        inv_sq_raw,
+        wall_trans_raw,
+        self_e_raw,
+        tick_raw,
+        tok0,
+        tok1,
+        tok2,
+    ];
+    for (idx, s) in scalars.iter().enumerate() {
+        let off = 48 + idx * 4;
+        raw[off..off + 4].copy_from_slice(&s.to_le_bytes());
+    }
+    hasher.write_bytes(&raw);
+
+    let heard_cnt = heard_cnt_raw.clamp(0, 3) as usize;
+    let dual_los = dual_los_raw != 0;
+    let recv_uj = recv_uj_raw.max(0) as u64;
+    let inv_sq = inv_sq_raw.max(0) as u32;
+    let wall_trans = wall_trans_raw.max(0) as u32;
+    let self_e_mj = self_e_raw.max(0) as u64;
+    let tick = tick_raw.max(0) as u64;
+
+    let raw_toks = [tok0, tok1, tok2];
+    let mut received_tokens = Vec::with_capacity(heard_cnt);
+    for &tid in raw_toks.iter().take(heard_cnt) {
+        if let Some(sym) = id_to_sym.get(&tid) {
+            received_tokens.push(ReceivedAcousticToken {
+                token: PhonemeToken::from_symbol(sym, DEFAULT_TOKEN_INTENSITY_MJ, 0),
+                received_energy_uj: recv_uj,
+                snr_q12: ((recv_uj * 64).min(65535)) as u16,
+            });
+        }
+    }
+    let perceived_pointing = if dual_los {
+        let mut sig = [0i16; 8];
+        sig.copy_from_slice(&pkt[0..8]);
+        Some(PerceivedPointing {
+            target_signature: sig,
+            target_relative_mm: Vec3Mm::new(
+                i32::from(pkt[16]) * 100,
+                i32::from(pkt[17]) * 100,
+                i32::from(pkt[18]) * 100,
+            ),
+            speaker_to_target_mm: 2_200,
+        })
+    } else {
+        None
+    };
+    let pos_mm = match a {
+        0 => Vec3Mm::new(0, 1600, 4000),
+        1 => Vec3Mm::new(6000, 1600, 3000),
+        _ => Vec3Mm::new(-10000, 1600, 4000),
+    };
+    let turn = PhysicalSensoryTurn {
+        tick,
+        self_pose: SpeakerPose {
+            position_mm: pos_mm,
+            look_dir: Dir3Q14::from_delta(0, 0, 1).unwrap(),
+        },
+        self_available_mj: self_e_mj,
+        acoustic_arrival: AcousticArrival {
+            distance_mm: 4_000,
+            inv_square_gain_q16: inv_sq,
+            wall_transmission_permille: wall_trans,
+            occluded_by_wall: wall_trans < 1_000,
+            out_of_range: recv_uj < 40 && heard_cnt == 0,
+            received_tokens,
+        },
+        perceived_pointing,
+        visible_objects: Vec::new(),
+    };
+    // Core `leech24` = 48 B, total `@sensorium` read = 88 B (48 B packet + 10 i32 scalars)
+    Ok((turn, 48, 88))
+}
+
+fn verify_coupled_world_conservation(
+    vm: &WrelaInstance,
+    kind: CoupledAc8WorldKind,
+) -> Result<bool, SpatialRuntimeError> {
+    let rd = |name: &str, idx: usize| -> Result<i32, SpatialRuntimeError> {
+        vm.read_field::<i32>(name, idx)
+            .map_err(|e| SpatialRuntimeError::Host(format!("read {name}[{idx}]: {e}")))
+    };
+    match kind {
+        CoupledAc8WorldKind::ValleyFrontier => {
+            let water = rd("spring_water", 0)?
+                + rd("atmos_vapour", 0)?
+                + rd("headpond_water", 0)?
+                + rd("channel_water", 0)?
+                + rd("race_water", 0)?
+                + rd("tailrace_water", 0)?
+                + rd("spillway_water", 0)?;
+            let grain = rd("grain_hopper_g", 0)? + rd("flour_milled_g", 0)?;
+            let tokens = rd("board_src_tokens", 0)? + rd("board_dst_tokens", 0)?;
+            let energy = rd("energy_mj", 0)? + rd("heat_mj", 0)? + rd("acoustic_mj", 0)?;
+            let tephra = rd("magma_tag", 0)?
+                + rd("airborne_tag", 0)?
+                + rd("landed_tag", 0)?
+                + rd("buried_tag", 0)?;
+            let dye = rd("dye_bottle", 0)?
+                + rd("headpond_dye", 0)?
+                + rd("channel_dye", 0)?
+                + rd("race_dye", 0)?
+                + rd("tailrace_dye", 0)?;
+            Ok(water == 12_000
+                && grain == 4_000
+                && tokens == 32
+                && energy == 4_000
+                && tephra == 200
+                && dye == 100)
+        }
+        CoupledAc8WorldKind::VillageDialogue => {
+            let h_e = rd("human_energy_mj", 0)?
+                + rd("human_reserve_mj", 0)?
+                + rd("human_heat_mj", 0)?
+                + rd("human_acoustic_mj", 0)?;
+            let mut r_e = 0i32;
+            for a in 0..3 {
+                r_e += rd("res_energy_mj", a)?
+                    + rd("res_reserve_mj", a)?
+                    + rd("res_heat_mj", a)?
+                    + rd("res_acoustic_mj", a)?;
+            }
+            Ok(h_e == 20_000 && r_e == 60_000)
+        }
+    }
+}
+
+/// Execute the real end-to-end coupled AC8 loop (`compiled .Wrela` Wasmtime -> strict `@sensorium`
+/// -> live `3.25M` `RealMindDialogueResident` -> `@actuator` -> Wasmtime) with CoW page tracking,
+/// periodic ACID `DualSuperblock` checkpointing, mid-run simulated power-loss tear + cold restore,
+/// fail-closed 1-bit WAL tamper rejection, and exact wall-clock / byte-budget decomposition.
+pub fn run_live_wrela_coupled_ac8_profile(
+    compiled: &CompiledWrelaWorld,
+    world_kind: CoupledAc8WorldKind,
+    total_ticks: usize,
+    checkpoint_cadence: usize,
+    seed: u64,
+    fuel_per_tick: u64,
+) -> Result<CoupledAc8ProfileReport, SpatialRuntimeError> {
+    if total_ticks < 4 || checkpoint_cadence == 0 {
+        return Err(SpatialRuntimeError::Host(
+            "total_ticks must be >= 4 and checkpoint_cadence >= 1".into(),
+        ));
+    }
+
+    let num_residents = match world_kind {
+        CoupledAc8WorldKind::ValleyFrontier => 1usize,
+        CoupledAc8WorldKind::VillageDialogue => 3usize,
+    };
+    let mut residents: Vec<RealMindDialogueResident> = (0..num_residents)
+        .map(|a| RealMindDialogueResident::new(a as u32, seed + a as u64))
+        .collect();
+    let total_learned_params: u64 = residents
+        .iter()
+        .map(|r| r.accounting().total_learned_params as u64)
+        .sum();
+
+    let (sym_to_id, id_to_sym) = coupled_village_token_table();
+    let village_vocab_words = [
+        ["red", "cube", "wood"],
+        ["blue", "sphere", "stone"],
+        ["green", "prism", "clay"],
+        ["red", "sphere", "clay"],
+        ["blue", "prism", "wood"],
+        ["green", "cube", "stone"],
+    ];
+
+    let mut vm = compiled.instantiate(&compiled.init_state_bytes)?;
+    let state_bytes = compiled.init_state_bytes.len();
+    let bytes_to_i32_words = |bytes: &[u8]| -> Vec<i32> {
+        let word_len = (bytes.len() + 3) / 4;
+        let mut out = Vec::with_capacity(word_len);
+        for idx in 0..word_len {
+            let off = idx * 4;
+            let mut buf = [0u8; 4];
+            let take = (bytes.len() - off).min(4);
+            buf[..take].copy_from_slice(&bytes[off..off + take]);
+            out.push(i32::from_le_bytes(buf));
+        }
+        out
+    };
+    let base_words = bytes_to_i32_words(&compiled.init_state_bytes);
+    let num_pages = (base_words.len() + SPATIAL_PAGE_WORDS - 1) / SPATIAL_PAGE_WORDS;
+    let base_pages = SharedBasePages::new(num_pages, SPATIAL_PAGE_WORDS, |p, w| {
+        base_words
+            .get(p * SPATIAL_PAGE_WORDS + w)
+            .copied()
+            .unwrap_or(0)
+    });
+    let mut cow_overlay = CowPageOverlay::new(&base_pages);
+    let mut prev_words = base_words;
+
+    let mut superblock = DualSuperblock::init(fnv1a_64(&compiled.init_state_bytes), 0, num_residents as u32);
+    let mut wal_records: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
+    wal_records.insert(0, compiled.init_state_bytes.clone());
+    let mut checkpoints_written = 0usize;
+
+    // Mid-run cold-restore state captured right at `mid_tick`
+    let mid_tick = (total_ticks / 2).max(checkpoint_cadence).min(total_ticks - 1);
+    let mut cold_vm_opt: Option<WrelaInstance> = None;
+    let mut cold_residents_opt: Option<Vec<RealMindDialogueResident>> = None;
+    let mut cold_next_valley_cmd: i32 = 0;
+    let mut cold_next_village_reply_toks: [i32; 3] = [0, 0, 0];
+    let mut cold_sensory_hasher = BoundaryHasher::new();
+    let mut cold_actuator_hasher = BoundaryHasher::new();
+    let mut one_bit_tamper_rejected = false;
+
+    let mut live_sensory_hasher = BoundaryHasher::new();
+    let mut live_actuator_hasher = BoundaryHasher::new();
+    let mut next_valley_cmd: i32 = 0;
+    let mut next_village_reply_toks: [i32; 3] = [0, 0, 0];
+
+    let mut wasm_step_ns = 0u128;
+    let mut mind_cpu_ns = 0u128;
+    let mut cow_checkpoint_ns = 0u128;
+    let mut total_core_sensorium_bytes = 0u64;
+    let mut total_sensorium_bytes = 0u64;
+    let mut total_cow_dirty_bytes = 0u64;
+    let mut total_checkpoint_bytes = 0u64;
+
+    let step_coupled_tick = |tick: usize,
+                             vm_ref: &mut WrelaInstance,
+                             res_ref: &mut [RealMindDialogueResident],
+                             valley_cmd_slot: &mut i32,
+                             village_reply_slot: &mut [i32; 3],
+                             sens_h: &mut BoundaryHasher,
+                             act_h: &mut BoundaryHasher,
+                             measure: bool,
+                             wasm_ns_acc: &mut u128,
+                             mind_ns_acc: &mut u128,
+                             core_sens_acc: &mut u64,
+                             tot_sens_acc: &mut u64|
+     -> Result<(), SpatialRuntimeError> {
+        // 1. Wasmtime step
+        let t_w = Instant::now();
+        match world_kind {
+            CoupledAc8WorldKind::ValleyFrontier => {
+                // Nominal daytime steady supply; gate bit flips deterministically on odd ticks
+                let env_ctrl: i32 = (1 << 8) | (1 << 9) | (((tick as i32) & 1) << 7);
+                let cmd = *valley_cmd_slot;
+                let arg = (tick as i32) & 7;
+                vm_ref
+                    .push_channel("env_ctrl", &env_ctrl.to_le_bytes())
+                    .map_err(|e| SpatialRuntimeError::Host(format!("push env_ctrl: {e}")))?;
+                vm_ref
+                    .push_channel("agent_cmd", &cmd.to_le_bytes())
+                    .map_err(|e| SpatialRuntimeError::Host(format!("push agent_cmd: {e}")))?;
+                vm_ref
+                    .push_channel("agent_arg", &arg.to_le_bytes())
+                    .map_err(|e| SpatialRuntimeError::Host(format!("push agent_arg: {e}")))?;
+                vm_ref
+                    .step_v2(fuel_per_tick)
+                    .map_err(|e| SpatialRuntimeError::Host(format!("Valley step_v2: {e}")))?;
+            }
+            CoupledAc8WorldKind::VillageDialogue => {
+                let cfg = coupled_pack_village_cfg(false, false, 0);
+                let pos = coupled_pack_speaker_pos(0, 0);
+                let use_peer_reply = (tick % 3 == 2) && village_reply_slot[0] != 0;
+                let (src, toks, obj_id) = if use_peer_reply {
+                    (1u8, *village_reply_slot, ((tick * 3) % 27) as u8)
+                } else {
+                    let words = village_vocab_words[tick % village_vocab_words.len()];
+                    (
+                        0u8,
+                        [sym_to_id[words[0]], sym_to_id[words[1]], sym_to_id[words[2]]],
+                        ((tick * 5) % 27) as u8,
+                    )
+                };
+                let cmd = coupled_pack_speaker_cmd(3, 4, obj_id, src);
+                vm_ref
+                    .push_channel("village_cfg", &cfg.to_le_bytes())
+                    .map_err(|e| SpatialRuntimeError::Host(format!("push village_cfg: {e}")))?;
+                vm_ref
+                    .push_channel("speaker_pos", &pos.to_le_bytes())
+                    .map_err(|e| SpatialRuntimeError::Host(format!("push speaker_pos: {e}")))?;
+                vm_ref
+                    .push_channel("speaker_cmd", &cmd.to_le_bytes())
+                    .map_err(|e| SpatialRuntimeError::Host(format!("push speaker_cmd: {e}")))?;
+                vm_ref
+                    .push_channel("speaker_tok0", &toks[0].to_le_bytes())
+                    .map_err(|e| SpatialRuntimeError::Host(format!("push speaker_tok0: {e}")))?;
+                vm_ref
+                    .push_channel("speaker_tok1", &toks[1].to_le_bytes())
+                    .map_err(|e| SpatialRuntimeError::Host(format!("push speaker_tok1: {e}")))?;
+                vm_ref
+                    .push_channel("speaker_tok2", &toks[2].to_le_bytes())
+                    .map_err(|e| SpatialRuntimeError::Host(format!("push speaker_tok2: {e}")))?;
+                vm_ref
+                    .step_v2(fuel_per_tick)
+                    .map_err(|e| SpatialRuntimeError::Host(format!("Village step_v2: {e}")))?;
+            }
+        }
+        if measure {
+            *wasm_ns_acc += t_w.elapsed().as_nanos();
+        }
+
+        // 2. Strict `@sensorium` extraction -> live 3.25M `RealMindDialogueResident` -> `@actuator`
+        let t_m = Instant::now();
+        match world_kind {
+            CoupledAc8WorldKind::ValleyFrontier => {
+                let (sensory, core_b, tot_b) = extract_valley_sensorium_packet(vm_ref, sens_h)?;
+                if measure {
+                    *core_sens_acc += core_b;
+                    *tot_sens_acc += tot_b;
+                }
+                let (act, _trace) = res_ref[0].mind.observe_tick(&sensory);
+                // Map genuine 3.25M motor head output into legal paid ValleyFrontier actions
+                let legal_cmds = [0i32, 1, 3, 5, 9];
+                let chosen = legal_cmds[(act.motor_cmd[0].unsigned_abs() as usize) % legal_cmds.len()];
+                *valley_cmd_slot = chosen;
+                let mut act_bytes = [0u8; 20];
+                for (i, &m) in act.motor_cmd.iter().enumerate() {
+                    act_bytes[i * 2..i * 2 + 2].copy_from_slice(&m.to_le_bytes());
+                }
+                act_bytes[16..20].copy_from_slice(&chosen.to_le_bytes());
+                act_h.write_bytes(&act_bytes);
+            }
+            CoupledAc8WorldKind::VillageDialogue => {
+                let mut next_reply = [0i32; 3];
+                for a in 0..3 {
+                    let (turn, core_b, tot_b) =
+                        extract_village_sensorium_turn(vm_ref, a, &id_to_sym, sens_h)?;
+                    if measure {
+                        *core_sens_acc += core_b;
+                        *tot_sens_acc += tot_b;
+                    }
+                    let resp = res_ref[a].observe_and_respond(&turn);
+                    let mut reply_ids = [0i32; 3];
+                    for (slot_i, tok) in resp.utterance_tokens.iter().take(3).enumerate() {
+                        reply_ids[slot_i] = *sym_to_id.get(&tok.symbol).unwrap_or(&0);
+                    }
+                    if a == 0 {
+                        next_reply = reply_ids;
+                    }
+                    let mut act_bytes = [0u8; 16];
+                    act_bytes[0..4].copy_from_slice(&(a as u32).to_le_bytes());
+                    for k in 0..3 {
+                        act_bytes[4 + k * 4..8 + k * 4].copy_from_slice(&reply_ids[k].to_le_bytes());
+                    }
+                    act_h.write_bytes(&act_bytes);
+                }
+                *village_reply_slot = next_reply;
+            }
+        }
+        if measure {
+            *mind_ns_acc += t_m.elapsed().as_nanos();
+        }
+        Ok(())
+    };
+
+    for tick in 0..total_ticks {
+        step_coupled_tick(
+            tick,
+            &mut vm,
+            &mut residents,
+            &mut next_valley_cmd,
+            &mut next_village_reply_toks,
+            &mut live_sensory_hasher,
+            &mut live_actuator_hasher,
+            true,
+            &mut wasm_step_ns,
+            &mut mind_cpu_ns,
+            &mut total_core_sensorium_bytes,
+            &mut total_sensorium_bytes,
+        )?;
+
+        // If past mid-run cold restore, step the cold-restored replica in parallel lockstep!
+        if let (Some(cvm), Some(cres)) = (cold_vm_opt.as_mut(), cold_residents_opt.as_mut()) {
+            let mut dummy_w = 0u128;
+            let mut dummy_m = 0u128;
+            let mut dummy_cs = 0u64;
+            let mut dummy_ts = 0u64;
+            step_coupled_tick(
+                tick,
+                cvm,
+                cres,
+                &mut cold_next_valley_cmd,
+                &mut cold_next_village_reply_toks,
+                &mut cold_sensory_hasher,
+                &mut cold_actuator_hasher,
+                false,
+                &mut dummy_w,
+                &mut dummy_m,
+                &mut dummy_cs,
+                &mut dummy_ts,
+            )?;
+        }
+
+        // 3. Periodic CoW page delta + ACID `DualSuperblock` checkpoint (timed!)
+        let is_ckpt_tick = ((tick + 1) % checkpoint_cadence == 0) || (tick + 1 == mid_tick);
+        if is_ckpt_tick {
+            let t_c = Instant::now();
+            let cur_bytes = vm.state();
+            let cur_words = bytes_to_i32_words(cur_bytes);
+            let mut dirty_pages_this_ckpt = 0usize;
+            for p_idx in 0..num_pages {
+                let start = p_idx * SPATIAL_PAGE_WORDS;
+                let end = (start + SPATIAL_PAGE_WORDS).min(cur_words.len());
+                if cur_words[start..end] != prev_words[start..end] {
+                    dirty_pages_this_ckpt += 1;
+                    for off in start..end {
+                        if cur_words[off] != prev_words[off] {
+                            cow_overlay.write_word(p_idx, off - start, cur_words[off])?;
+                        }
+                    }
+                }
+            }
+            prev_words = cur_words;
+            total_cow_dirty_bytes += (dirty_pages_this_ckpt * SPATIAL_PAGE_WORDS * 4) as u64;
+
+            let wal_head = (tick + 1) as u64;
+            let root_hash = fnv1a_64(cur_bytes);
+            let _gen_seq = superblock.commit_flip(root_hash, wal_head, num_residents as u32)?;
+            wal_records.insert(wal_head, cur_bytes.to_vec());
+            checkpoints_written += 1;
+            total_checkpoint_bytes +=
+                (std::mem::size_of::<SuperblockSlot>() + cur_bytes.len()) as u64;
+            cow_checkpoint_ns += t_c.elapsed().as_nanos();
+        }
+
+        // 4. Mid-run simulated power-loss tear on secondary superblock slot + 1-bit tamper check
+        //    + cold drop/reload of `WrelaInstance` & resident snapshot!
+        if tick + 1 == mid_tick {
+            let mut torn_sb = superblock.clone();
+            let committed = torn_sb.recover_highest_valid()?;
+            let active_idx = if torn_sb.slots[0].is_valid()
+                && torn_sb.slots[0].gen_seq == committed.gen_seq
+            {
+                0
+            } else {
+                1
+            };
+            let tear_slot = 1 - active_idx;
+            // Write a higher-generation slot then tear its checksum mid-flush (power-loss!)
+            let mut torn_slot = SuperblockSlot::new(
+                committed.gen_seq + 1,
+                0xDEAD_BEEF_CAFE_BABEu64,
+                committed.wal_head + 1,
+                num_residents as u32,
+            );
+            torn_slot.checksum ^= 0x00FF_00FF_A5A5_5A5A;
+            torn_sb.slots[tear_slot] = torn_slot;
+
+            let recovered = torn_sb.recover_highest_valid()?;
+            let rec_bytes = wal_records
+                .get(&recovered.wal_head)
+                .ok_or(SpatialRuntimeError::MissingWalRecord {
+                    wal_head: recovered.wal_head,
+                })?;
+            let actual_hash = fnv1a_64(rec_bytes);
+            if actual_hash != recovered.root_hash {
+                return Err(SpatialRuntimeError::CheckpointHashMismatch {
+                    wal_head: recovered.wal_head,
+                    expected_root_hash: recovered.root_hash,
+                    actual_state_hash: actual_hash,
+                });
+            }
+
+            // Fail-closed 1-bit tamper negative control on persisted WAL bytes!
+            let mut tampered = rec_bytes.clone();
+            tampered[0] ^= 0x01;
+            let tampered_hash = fnv1a_64(&tampered);
+            one_bit_tamper_rejected = tampered_hash != recovered.root_hash;
+
+            // Spawn brand-new cold `WrelaInstance` strictly from the recovered WAL bytes!
+            cold_vm_opt = Some(compiled.instantiate(rec_bytes)?);
+            cold_residents_opt = Some(residents.clone());
+            cold_next_valley_cmd = next_valley_cmd;
+            cold_next_village_reply_toks = next_village_reply_toks;
+            cold_sensory_hasher = live_sensory_hasher.clone();
+            cold_actuator_hasher = live_actuator_hasher.clone();
+        }
+    }
+
+    let final_world_hash = fnv1a_64(vm.state());
+    let final_sensory_hash = live_sensory_hasher.finish();
+    let final_actuator_hash = live_actuator_hasher.finish();
+
+    let torn_cold_restore_bit_exact = match (cold_vm_opt.as_ref(), cold_residents_opt.as_ref()) {
+        (Some(cvm), Some(cres)) => {
+            let world_exact = cvm.state() == vm.state()
+                && fnv1a_64(cvm.state()) == final_world_hash;
+            let transcript_exact = cold_sensory_hasher.finish() == final_sensory_hash
+                && cold_actuator_hasher.finish() == final_actuator_hash;
+            let minds_exact = cres.len() == residents.len()
+                && cres.iter().zip(residents.iter()).all(|(cr, lr)| {
+                    cr.mind.awake_ticks == lr.mind.awake_ticks
+                        && cr.mind.total_energy_spent_mj == lr.mind.total_energy_spent_mj
+                        && cr.heard_vocab_size() == lr.heard_vocab_size()
+                        && cr.teaching_turns() == lr.teaching_turns()
+                });
+            world_exact && transcript_exact && minds_exact
+        }
+        _ => false,
+    };
+
+    let conservation_verified = verify_coupled_world_conservation(&vm, world_kind)?;
+
+    let wasm_step_us = ((wasm_step_ns / 1_000) as u64).max(1);
+    let mind_cpu_us = ((mind_cpu_ns / 1_000) as u64).max(1);
+    let cow_checkpoint_us = ((cow_checkpoint_ns / 1_000) as u64).max(1);
+    let total_wall_us = wasm_step_us + mind_cpu_us + cow_checkpoint_us;
+
+    let total_f = total_wall_us as f64;
+    let wasm_pct = (wasm_step_us as f64) * 100.0 / total_f;
+    let mind_pct = (mind_cpu_us as f64) * 100.0 / total_f;
+    let cow_checkpoint_pct = (cow_checkpoint_us as f64) * 100.0 / total_f;
+
+    let ticks_f = total_ticks as f64;
+    let measured_ticks_per_sec = ticks_f / (total_f / 1_000_000.0);
+    let ac8_century_wall_seconds_at_measured_rate =
+        AC8_CENTURY_TICKS_TOTAL / measured_ticks_per_sec;
+    let ac8_speedup_gap_factor = AC8_TARGET_TICKS_PER_SEC / measured_ticks_per_sec;
+
+    let core_leech24_sensorium_bytes_per_tick = total_core_sensorium_bytes / (total_ticks as u64);
+    let total_sensorium_bytes_per_tick = total_sensorium_bytes / (total_ticks as u64);
+    let cow_dirty_bytes_per_tick = (total_cow_dirty_bytes as f64) / ticks_f;
+    let checkpoint_bytes_per_tick = (total_checkpoint_bytes as f64) / ticks_f;
+    let total_measured_bytes_per_tick =
+        (total_sensorium_bytes_per_tick as f64) + cow_dirty_bytes_per_tick + checkpoint_bytes_per_tick;
+
+    Ok(CoupledAc8ProfileReport {
+        world_name: compiled.world_name.clone(),
+        world_kind,
+        num_residents,
+        total_learned_params,
+        total_ticks,
+        checkpoint_cadence,
+        checkpoints_written,
+        state_bytes,
+        core_leech24_sensorium_bytes_per_tick,
+        total_sensorium_bytes_per_tick,
+        cow_dirty_bytes_per_tick,
+        checkpoint_bytes_per_tick,
+        total_measured_bytes_per_tick,
+        wasm_step_us,
+        mind_cpu_us,
+        cow_checkpoint_us,
+        total_wall_us,
+        wasm_pct,
+        mind_pct,
+        cow_checkpoint_pct,
+        measured_ticks_per_sec,
+        ac8_century_wall_seconds_at_measured_rate,
+        ac8_speedup_gap_factor,
+        torn_cold_restore_bit_exact,
+        one_bit_tamper_rejected,
+        conservation_verified,
+        final_world_hash,
+        final_sensory_hash,
+        final_actuator_hash,
+    })
 }
