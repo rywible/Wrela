@@ -439,6 +439,8 @@ fn same_multipass_request(shader: &Value, wasm: &Value) -> Result<(), Error> {
         "denoisePasses",
         "denoiseStrides",
         "bvhBankCount",
+        "usesExtBvh",
+        "usesExtTex",
         "authoredFilm",
         "filmEntry",
         "filmPlanChecked",
@@ -471,6 +473,19 @@ fn same_multipass_request(shader: &Value, wasm: &Value) -> Result<(), Error> {
 pub fn run_multipass_wasm(
     wasm: &OracleReply,
     state: &[u8],
+    pose_override: Option<([i32; 3], [i32; 4])>,
+) -> Result<(Vec<u8>, Value), Error> {
+    run_multipass_wasm_ext(wasm, state, None, None, pose_override)
+}
+
+/// Execute a compiled multi-pass Wasm32 film module with optional read-only
+/// external binary asset buffers (`.wbvh2` + `.wpbr1`), verifying zero mutation
+/// across `seg_state`, `ext_bvh`, and `ext_tex`.
+pub fn run_multipass_wasm_ext(
+    wasm: &OracleReply,
+    state: &[u8],
+    ext_bvh: Option<&[u8]>,
+    ext_tex: Option<&[u8]>,
     pose_override: Option<([i32; 3], [i32; 4])>,
 ) -> Result<(Vec<u8>, Value), Error> {
     let m = &wasm.metadata;
@@ -524,6 +539,18 @@ pub fn run_multipass_wasm(
         return Err("multi-pass Wasm memory layout overflow".into());
     }
 
+    let ext_bvh_bytes = ext_bvh.unwrap_or(&[]);
+    let ext_tex_bytes = ext_tex.unwrap_or(&[]);
+    if ext_bvh_bytes.len() % 4 != 0 || ext_tex_bytes.len() % 4 != 0 {
+        return Err("external multi-pass asset buffers must be 4-byte aligned".into());
+    }
+    let base_mem_bytes = pages * 65536;
+    let bvh_off = base_mem_bytes;
+    let tex_off = bvh_off + ext_bvh_bytes.len();
+    let ext_total = ext_bvh_bytes.len() + ext_tex_bytes.len();
+    let ext_pages = ext_total.div_ceil(65536);
+    let max_mem_bytes = base_mem_bytes + ext_pages * 65536;
+
     let started = Instant::now();
     let workers = if width * height <= 32768 {
         1
@@ -538,16 +565,16 @@ pub fn run_multipass_wasm(
         .map_err(|e| format!("failed to build bounded multi-pass Wasm pool: {e}"))?;
     let host = WrelaHost::new(HostConfig {
         max_instances: workers as u32,
-        max_memory_bytes: pages * 65536,
+        max_memory_bytes: max_mem_bytes,
         ..HostConfig::default()
     })?;
     let program = host.compile(&wasm.artifact)?;
     let compile_us = started.elapsed().as_micros() as u64;
 
     let exec_start = Instant::now();
-    let fuel_budget = 256_000_000u64 * (width as u64);
+    let fuel_budget = 512_000_000u64 * (width as u64);
 
-    // Pass 0: observe_gbuf -> host gbuf_a (read-only state snapshot verified!)
+    // Pass 0: observe_gbuf -> host gbuf_a (read-only state + ext buffers verified!)
     let mut gbuf_a = vec![0u8; height * row_gbuf_bytes];
     let gbuf_chunk_rows = height.div_ceil(workers);
     let gbuf_fuels = pool.install(|| {
@@ -556,8 +583,43 @@ pub fn run_multipass_wasm(
             .enumerate()
             .map(|(chunk_idx, dst_chunk)| -> Result<u64, String> {
                 let mut vm = program.instantiate().map_err(|e| e.to_string())?;
-                if vm.memory_bytes() != pages * 65536 {
+                if vm.memory_bytes() != base_mem_bytes {
                     return Err("unexpected multi-pass Wasm memory size".into());
+                }
+                if ext_pages > 0 {
+                    let grow_res = vm
+                        .call_args(
+                            "observe_grow_pages",
+                            &[ReturnVal::I32(ext_pages as u32)],
+                            1_000_000,
+                        )
+                        .map_err(|e| format!("observe_grow_pages: {e}"))?;
+                    if grow_res.return_val == Some(ReturnVal::I32(u32::MAX)) {
+                        return Err("observe_grow_pages failed to grow linear memory".into());
+                    }
+                    if !ext_bvh_bytes.is_empty() {
+                        vm.linear_memory_mut()[bvh_off..bvh_off + ext_bvh_bytes.len()]
+                            .copy_from_slice(ext_bvh_bytes);
+                    }
+                    if !ext_tex_bytes.is_empty() {
+                        vm.linear_memory_mut()[tex_off..tex_off + ext_tex_bytes.len()]
+                            .copy_from_slice(ext_tex_bytes);
+                    }
+                    let set_res = vm
+                        .call_args(
+                            "observe_set_ext",
+                            &[
+                                ReturnVal::I32(bvh_off as u32),
+                                ReturnVal::I32((ext_bvh_bytes.len() / 4) as u32),
+                                ReturnVal::I32(tex_off as u32),
+                                ReturnVal::I32((ext_tex_bytes.len() / 4) as u32),
+                            ],
+                            1_000_000,
+                        )
+                        .map_err(|e| format!("observe_set_ext: {e}"))?;
+                    if set_res.return_val != Some(ReturnVal::I32(0)) {
+                        return Err("observe_set_ext failed".into());
+                    }
                 }
                 if let Some(([ox, oy, oz], [rx, ry, rz, rw])) = pose_override {
                     let res = vm
@@ -600,6 +662,16 @@ pub fn run_multipass_wasm(
                     && &vm.linear_memory()[data_off..data_off + state.len()] != state
                 {
                     return Err("multi-pass Wasm observation mutated read-only world snapshot".into());
+                }
+                if !ext_bvh_bytes.is_empty()
+                    && &vm.linear_memory()[bvh_off..bvh_off + ext_bvh_bytes.len()] != ext_bvh_bytes
+                {
+                    return Err("multi-pass Wasm observation mutated read-only ext_bvh".into());
+                }
+                if !ext_tex_bytes.is_empty()
+                    && &vm.linear_memory()[tex_off..tex_off + ext_tex_bytes.len()] != ext_tex_bytes
+                {
+                    return Err("multi-pass Wasm observation mutated read-only ext_tex".into());
                 }
                 Ok(fuel)
             })
@@ -750,7 +822,11 @@ pub fn run_multipass_wasm(
     let report = json!({
         "moduleHash": m["artifactHash"],
         "wasmFunctions": m["wasmFunctions"],
-        "pagesPerInstance": pages,
+        "pagesPerInstance": pages + ext_pages,
+        "extBvhBytes": ext_bvh_bytes.len(),
+        "extBvhHash": if ext_bvh_bytes.is_empty() { 0 } else { fnv1a_64(ext_bvh_bytes) },
+        "extTexBytes": ext_tex_bytes.len(),
+        "extTexHash": if ext_tex_bytes.is_empty() { 0 } else { fnv1a_64(ext_tex_bytes) },
         "maxBandRows": max_band_rows,
         "workers": workers,
         "fuel": total_fuel,
@@ -762,12 +838,25 @@ pub fn run_multipass_wasm(
     Ok((rgb, report))
 }
 
-/// Verify bit-exact (`deltaLsb == 0`) Apple M4 Metal `MultiPassScanout` against
-/// the modular multi-pass Wasmtime execution on the exact same read-only state.
+/// Verify bit-exact (`deltaLsb == 0`) Apple M4 Metal / Vulkan `MultiPassScanout`
+/// against modular multi-pass Wasmtime execution on the exact same read-only state.
 pub fn verify_multipass(
     shader: OracleReply,
     wasm: Option<OracleReply>,
     state: &[u8],
+    warm_readbacks: u16,
+) -> Result<OracleReply, Error> {
+    verify_multipass_ext(shader, wasm, state, None, None, warm_readbacks)
+}
+
+/// Verify bit-exact (`deltaLsb == 0`) `MultiPassScanout` against modular multi-pass
+/// Wasmtime execution with optional external read-only `.wbvh2` + `.wpbr1` buffers.
+pub fn verify_multipass_ext(
+    shader: OracleReply,
+    wasm: Option<OracleReply>,
+    state: &[u8],
+    ext_bvh: Option<&[u8]>,
+    ext_tex: Option<&[u8]>,
     warm_readbacks: u16,
 ) -> Result<OracleReply, Error> {
     let width = dimension(&shader.metadata, "width")?;
@@ -779,7 +868,7 @@ pub fn verify_multipass(
     }
     let wasm_res = if let Some(module) = wasm {
         same_multipass_request(&shader.metadata, &module.metadata)?;
-        Some(run_multipass_wasm(&module, state, None)?)
+        Some(run_multipass_wasm_ext(&module, state, ext_bvh, ext_tex, None)?)
     } else {
         None
     };
@@ -792,8 +881,13 @@ pub fn verify_multipass(
     ) {
         return Err("multi-pass verification requires a physical GPU".into());
     }
-    let mut pipeline =
-        wrela_gpu::MultiPassScanout::new(ctx.clone(), &shader.artifact, &shader.metadata)?;
+    let mut pipeline = wrela_gpu::MultiPassScanout::new_with_ext(
+        ctx.clone(),
+        &shader.artifact,
+        &shader.metadata,
+        ext_bvh,
+        ext_tex,
+    )?;
     if !state.is_empty() {
         pipeline.set_snapshot(state)?;
     }

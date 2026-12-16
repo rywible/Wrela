@@ -745,22 +745,24 @@ private def scanoutFrame (src : ByteArray) (opts : String)
     if mode == "multipass-wgsl" || mode == "multipass-wgsl-view" then
       match WrelaBackends.MultiPassFilm.compileWgsl pipe shape pose w h rows view with
       | .error d => return (diagnostic d, nextCache)
-      | .ok (wgslSrc, fnCount) =>
+      | .ok (wgslSrc, fnCount, usesExtBvh, usesExtTex) =>
         let bytes := wgslSrc.toUTF8
         return (reply (Json.mkObj ([
           ("artifactHash", toJson (WrelaCore.stateHashBytes bytes).toNat),
-          ("filmFunctions", toJson fnCount), ("filmModular", toJson true)] ++ baseInfo)) bytes, nextCache)
+          ("filmFunctions", toJson fnCount), ("filmModular", toJson true),
+          ("usesExtBvh", toJson usesExtBvh), ("usesExtTex", toJson usesExtTex)] ++ baseInfo)) bytes, nextCache)
     else
       let maxBandRows := min rows 128
       match WrelaBackends.MultiPassFilm.compileWasm pipe shape pose w h rows maxBandRows with
       | .error d => return (diagnostic d, nextCache)
-      | .ok (wasmBytes, fnCount, pages) =>
+      | .ok (wasmBytes, fnCount, pages, usesExtBvh, usesExtTex) =>
         return (reply (Json.mkObj ([
           ("artifactHash", toJson (WrelaCore.stateHashBytes wasmBytes).toNat),
           ("wasmFunctions", toJson fnCount), ("memoryPages", toJson pages),
           ("outRowOffset", toJson WrelaBackends.MultiPassFilm.wasmOutRowOffset),
           ("dataOffset", toJson WrelaBackends.MultiPassFilm.wasmDataOffset),
-          ("maxBandRows", toJson maxBandRows)] ++ baseInfo)) wasmBytes, nextCache)
+          ("maxBandRows", toJson maxBandRows),
+          ("usesExtBvh", toJson usesExtBvh), ("usesExtTex", toJson usesExtTex)] ++ baseInfo)) wasmBytes, nextCache)
   let view := mode == "wgsl-view" || mode == "reference-view" || mode == "wasm-view" || mode == "rows-view"
   let streaming := mode == "rows-view" || mode == "rows"
   let strip := if streaming then camera.take 2 else []

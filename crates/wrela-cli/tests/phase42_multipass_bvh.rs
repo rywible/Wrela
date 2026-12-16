@@ -17,7 +17,7 @@
 //!   corrupted magic clean-miss, dynamic `set_eye` camera parity, compiler isolation rejections).
 
 use std::time::Instant;
-use wrela_cli::inspect::{run_multipass_wasm, verify_multipass};
+use wrela_cli::inspect::{run_multipass_wasm, verify_multipass, verify_multipass_ext};
 use wrela_gpu::{validate_wgsl_zero_float, GpuContext, MultiPassScanout};
 use wrela_host::fnv1a_64;
 use wrela_tune::{
@@ -997,5 +997,453 @@ fn phase42_multipass_bvh_1080p_metal_and_wasm_parity() {
         verified.metadata["wasmtime"]["compileUs"],
         verified.metadata["wasmtime"]["executeUs"],
         verified.metadata["adapter"],
+    );
+}
+
+const WBVH2_MAGIC: i32 = 0x5742_5632; // "WBV2" = 1463965234
+const WPBR1_MAGIC: u32 = 0x5750_4231; // "WPB1" = 1464877617
+
+const MULTIPASS_EXT_WBVH2_WRELA: &str = r#"
+world MultiPassExtV7Scene {
+  clock fast = @1x;
+  index Frame = fin(1);
+  field frame_tick[Frame] : i32 = 0 @world;
+
+  dynamics step_frame @fast (locality: 0, rewind: none) {
+    for v: Frame {
+      store frame_tick[v] = frame_tick[v] + 1;
+    }
+  }
+
+  shape north_ext(p: vec3<fix16>) -> fix16 {
+    eval(box(512, 512, 512), p);
+  }
+
+  step unpack_n_axis(packed: i32, shift: i32) -> i32 {
+    ((packed >> shift) & 1023) - 512
+  }
+
+  step vec3_len(x: i32, y: i32, z: i32) -> i32 {
+    let sx = x >> 2;
+    let sy = y >> 2;
+    let sz = z >> 2;
+    let q = isqrt(sx * sx + sy * sy + sz * sz);
+    if q <= 0 { 1 } else { q << 2 }
+  }
+
+  step norm_q12_axis(v: i32, len: i32) -> i32 {
+    if len <= 0 { 0 } else { (v * 4096) / len }
+  }
+
+  step north_ext_gbuf(
+      ox: i32, oy: i32, oz: i32,
+      rx: i32, ry: i32, rz: i32, rw: i32,
+      px: i32, py: i32, w: i32, h: i32) -> fiber8<i32> {
+    let half_w = w >> 1;
+    let half_h = h >> 1;
+    let focal = if w > h { w } else { h };
+    let cx = ((px - half_w) * 4096) / focal;
+    let cy = ((half_h - py) * 4096) / focal;
+    let cz = 4096;
+    let dlen = vec3_len(cx, cy, cz);
+    let dx = norm_q12_axis(cx, dlen);
+    let dy = norm_q12_axis(cy, dlen);
+    let dz = norm_q12_axis(cz, dlen);
+
+    let cam_x = 0;
+    let cam_y = 260;
+    let cam_z = -1024;
+
+    // Trace BOTH bank 0 (smooth curved valley quad + deep >256 chain) and bank 1 (study badge)
+    let h0 = bvh_trace_ext(0, cam_x, cam_y, cam_z, dx, dy, dz, 16384);
+    let h1 = bvh_trace_ext(1, cam_x, cam_y, cam_z, dx, dy, dz, 16384);
+    let t0 = lane8_i32(h0, 0);
+    let t1 = lane8_i32(h1, 0);
+    let pick1 = t1 >= 0 && (t0 < 0 || t1 < t0);
+    let hit = if pick1 { h1 } else { h0 };
+    let ht = lane8_i32(hit, 0);
+    if ht < 0 {
+      let sky_t = clamp((dy + 2048) >> 2, 0, 1024);
+      let sr = 700 + ((sky_t * 500) >> 10);
+      let sg = 1200 + ((sky_t * 1000) >> 10);
+      let sb = 2400 + ((sky_t * 1400) >> 10);
+      pack8_i32(sr, sg, sb, 16384, (512) | (1023 << 10) | (512 << 20), 0, 0, 0)
+    } else {
+      let pn = lane8_i32(hit, 4);
+      let mf = lane8_i32(hit, 3);
+      let mat_id = mf & 16383;
+      let u_tex = lane8_i32(hit, 6);
+      let v_tex = lane8_i32(hit, 7);
+      let nx0 = unpack_n_axis(pn, 0);
+      let ny0 = unpack_n_axis(pn, 10);
+      let nz0 = unpack_n_axis(pn, 20);
+      // Sample 512x512 WPBR1 plane 0 (base RGBA) + plane 1 (tangent normal + AO)
+      let slot = mat_id & 7;
+      let tex_dim = asset_tex_load(3);
+      let base_p = tex_bilerp_rgba(slot, 0, u_tex, v_tex);
+      let det_p = tex_bilerp_rgba(slot, 1, u_tex, v_tex);
+      let tnx = (det_p & 255) - 128;
+      let tny = ((det_p >> 8) & 255) - 128;
+      let ao = (det_p >> 16) & 255;
+      // Perturb smooth normal with tangent detail + sun NEE + bank 1 shadow check
+      let nx = clamp(nx0 + (tnx >> 1), -511, 511);
+      let ny = clamp(ny0 + (tny >> 1), -511, 511);
+      let nz = nz0;
+      let hx = cam_x + ((dx * ht) >> 12);
+      let hy = cam_y + ((dy * ht) >> 12);
+      let hz = cam_z + ((dz * ht) >> 12);
+      let lx = 2048;
+      let ly = 3276;
+      let lz = -1350;
+      let ndl = clamp((nx * lx + ny * ly + nz * lz) >> 9, 0, 4096);
+      let occ = if ndl > 0 {
+        bvh_occluded_ext(1, hx + (nx >> 7), hy + (ny >> 7), hz + (nz >> 7), lx, ly, lz, 8192)
+      } else {
+        0
+      };
+      let sun_vis = if occ != 0 { 0 } else { ndl };
+      let tr = (base_p & 255) << 4;
+      let tg = ((base_p >> 8) & 255) << 4;
+      let tb = ((base_p >> 16) & 255) << 4;
+      let amb = (650 + ((ao * 350) >> 8)) + (if tex_dim == 512 { 100 } else { 0 });
+      let rad_r = (tr * ((sun_vis * 4800 >> 12) + amb)) >> 12;
+      let rad_g = (tg * ((sun_vis * 4400 >> 12) + amb)) >> 12;
+      let rad_b = (tb * ((sun_vis * 3900 >> 12) + amb)) >> 12;
+      pack8_i32(clamp(rad_r, 0, 32767), clamp(rad_g, 0, 32767), clamp(rad_b, 0, 32767), ht, pn, mf, base_p, occ)
+    }
+  }
+
+  step north_ext_denoise(pass_idx: i32, step_stride: i32, px: i32, py: i32, w: i32, h: i32) -> fiber8<i32> {
+    gbuf_load(px, py)
+  }
+
+  step tonemap_chan(v: i32) -> i32 {
+    let x = clamp(v, 0, 32767);
+    let mapped = (x * 4096) / (x + 2800);
+    clamp(isqrt(mapped * 16), 0, 255)
+  }
+
+  step north_ext_tonemap(px: i32, py: i32, w: i32, h: i32) -> i32 {
+    let g = gbuf_load(px, py);
+    let r = tonemap_chan(lane8_i32(g, 0));
+    let gr = tonemap_chan(lane8_i32(g, 1));
+    let b = tonemap_chan(lane8_i32(g, 2));
+    r | (gr << 8) | (b << 16)
+  }
+}
+"#;
+
+fn pack_uv_q12(u_q12: i16, v_q12: i16) -> i32 {
+    (u32::from(u_q12 as u16) | (u32::from(v_q12 as u16) << 16)) as i32
+}
+
+/// Build an external `WBVH2` binary buffer testing:
+/// - `PRIM_TRI_SMOOTH` (`kind = 3`) with diverging vertex normals + tiled negative/wrap Q12 UVs
+/// - Dual TLAS roots (`bank0_root = 0`, `bank1_root = 1`) in ONE `.wbvh2` file
+/// - A 300-node deep skip chain (> 256 old cap!) proving the `1024`-step traversal cap!
+fn build_synthetic_wbvh2(flat_normals: bool, enable_bank1: bool, mutate_deep_leaf: bool) -> Vec<u8> {
+    // Nodes:
+    //   0: bank0 TLAS root leaf -> inst 0
+    //   1: bank1 TLAS root leaf -> inst 1
+    //   2: BLAS 0 root (internal -> left = 3 [smooth quad], right = 4 [300-node chain])
+    //   3: leaf prims 0..2 (smooth quad), miss -> 4
+    //   4..303: 300-node chain (nodes 4..302 are internal miss-to-next dummy boxes,
+    //           node 303 is leaf prim 2 at traversal step >= 300!)
+    //   304: BLAS 1 leaf prim 3 (bank 1 elevated smooth badge casting shadow onto bank 0!)
+    let node_count: usize = 305;
+    let prim_count: usize = 4;
+    let inst_count: usize = 2;
+    let smooth_count: usize = 4;
+
+    let node_off: usize = 12;
+    let prim_off: usize = node_off + node_count * 8;
+    let inst_off: usize = prim_off + prim_count * 12;
+    let smooth_off: usize = inst_off + inst_count * 16;
+    let total_words: usize = smooth_off + smooth_count * 6;
+    let mut w = vec![0i32; total_words];
+
+    // 12-word WBVH2 header
+    w[0] = WBVH2_MAGIC;
+    w[1] = 2;
+    w[2] = node_count as i32;
+    w[3] = prim_count as i32;
+    w[4] = node_off as i32;
+    w[5] = prim_off as i32;
+    w[6] = inst_off as i32;
+    w[7] = inst_count as i32;
+    w[8] = smooth_off as i32;
+    w[9] = smooth_count as i32;
+    w[10] = 0; // bank0_root
+    w[11] = if enable_bank1 { 1 } else { -1 }; // bank1_root
+
+    let set_node = |buf: &mut [i32], idx: usize, bmin: [i32; 3], bmax: [i32; 3], miss: i32, leaf: i32| {
+        let b = node_off + idx * 8;
+        buf[b..b + 3].copy_from_slice(&bmin);
+        buf[b + 3..b + 6].copy_from_slice(&bmax);
+        buf[b + 6] = miss;
+        buf[b + 7] = leaf;
+    };
+
+    // Bank 0 TLAS root (node 0 -> inst 0)
+    set_node(&mut w, 0, [-1500, -200, -200], [1500, 1000, 1500], -1, pack_leaf_info(0, 1, true));
+    // Bank 1 TLAS root (node 1 -> inst 1)
+    set_node(&mut w, 1, [-600, 200, -100], [600, 900, 600], -1, pack_leaf_info(1, 1, true));
+    // BLAS 0 root (node 2)
+    set_node(&mut w, 2, [-1500, -200, -200], [1500, 1000, 1500], -1, 0);
+    // Node 3: smooth curved quad prims 0..2, miss -> 4
+    set_node(&mut w, 3, [-900, -50, 0], [900, 650, 900], 4, pack_leaf_info(0, 2, false));
+    // Nodes 4..302: 299 internal nodes with disjoint empty AABB far off-screen so ray misses each
+    // and advances via `miss_next = i + 1` -> forces >= 300 BVH steps to reach node 303!
+    for i in 4..303 {
+        set_node(&mut w, i, [9000, 9000, 9000], [9010, 9010, 9010], (i + 1) as i32, 0);
+    }
+    // Node 303: deep leaf prim 2 (right-side smooth patch hit ONLY when step_cap > 300!)
+    set_node(&mut w, 303, [200, 50, 100], [850, 600, 400], -1, pack_leaf_info(2, 1, false));
+    // Node 304: BLAS 1 elevated smooth badge (prim 3)
+    set_node(&mut w, 304, [-320, 320, 50], [160, 720, 350], -1, pack_leaf_info(3, 1, false));
+
+    let set_prim = |buf: &mut [i32], pid: usize, data: [i32; 12]| {
+        let b = prim_off + pid * 12;
+        buf[b..b + 12].copy_from_slice(&data);
+    };
+    let set_smooth = |buf: &mut [i32], sidx: usize, data: [i32; 6]| {
+        let b = smooth_off + sidx * 6;
+        buf[b..b + 6].copy_from_slice(&data);
+    };
+
+    // Prim 0 & 1: Smooth curved backdrop quad (`kind = 3`, mat_id = 1 [slot 1], DOUBLE_SIDED)
+    set_prim(
+        &mut w,
+        0,
+        [
+            pack_prim_header(3, 1, 1),
+            -700, 0, 520,
+            1000, 0, 0,
+            0, 560, 0,
+            0, // smooth_idx = 0
+            pack_albedo_rough(220, 200, 180, 120),
+        ],
+    );
+    set_prim(
+        &mut w,
+        1,
+        [
+            pack_prim_header(3, 1, 1),
+            300, 560, 520,
+            -1000, 0, 0,
+            0, -560, 0,
+            1, // smooth_idx = 1
+            pack_albedo_rough(220, 200, 180, 120),
+        ],
+    );
+    // Prim 2: Deep node-303 smooth triangle (`kind = 3`, mat_id = 4 [slot 4], DOUBLE_SIDED)
+    let deep_mat = if mutate_deep_leaf { 5 } else { 4 };
+    set_prim(
+        &mut w,
+        2,
+        [
+            pack_prim_header(3, deep_mat, 1),
+            260, 80, 220,
+            520, 0, 0,
+            260, 440, 0,
+            2, // smooth_idx = 2
+            pack_albedo_rough(210, 180, 160, 140),
+        ],
+    );
+    // Prim 3: Bank 1 elevated smooth badge (`kind = 3`, mat_id = 2 [slot 2], DOUBLE_SIDED)
+    set_prim(
+        &mut w,
+        3,
+        [
+            pack_prim_header(3, 2, 1),
+            -260, 360, 180,
+            340, 0, 0,
+            170, 300, 0,
+            3, // smooth_idx = 3
+            pack_albedo_rough(240, 220, 190, 90),
+        ],
+    );
+
+    // Smooth vertex normals (diverging left/right/up vs flat control) + tiled negative/wrap Q12 UVs!
+    let n_left = if flat_normals { pack_normal_q9(0, 0, -511) } else { pack_normal_q9(-360, 120, -340) };
+    let n_right = if flat_normals { pack_normal_q9(0, 0, -511) } else { pack_normal_q9(360, 120, -340) };
+    let n_top = if flat_normals { pack_normal_q9(0, 0, -511) } else { pack_normal_q9(0, 380, -340) };
+    set_smooth(&mut w, 0, [n_left, n_right, n_top, pack_uv_q12(-2048, 0), pack_uv_q12(6144, 0), pack_uv_q12(-2048, 6144)]);
+    set_smooth(&mut w, 1, [n_top, n_top, n_right, pack_uv_q12(6144, 6144), pack_uv_q12(-2048, 6144), pack_uv_q12(6144, 0)]);
+    set_smooth(&mut w, 2, [n_left, n_right, n_top, pack_uv_q12(0, 0), pack_uv_q12(4096, 0), pack_uv_q12(2048, 4096)]);
+    set_smooth(&mut w, 3, [n_left, n_right, n_top, pack_uv_q12(0, 0), pack_uv_q12(4096, 0), pack_uv_q12(2048, 4096)]);
+
+    let set_inst = |buf: &mut [i32], iid: usize, data: [i32; 16]| {
+        let b = inst_off + iid * 16;
+        buf[b..b + 16].copy_from_slice(&data);
+    };
+    set_inst(&mut w, 0, [2, 0, 0, 0, 0, 4096, 0, 0, 0, 4096, 0, 0, 0, 4096, 0, 0]);
+    set_inst(&mut w, 1, [304, 0, 0, 0, 0, 4096, 0, 0, 0, 4096, 0, 0, 0, 4096, 0, 0]);
+
+    let mut out = Vec::with_capacity(w.len() * 4);
+    for v in w {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out
+}
+
+/// Build a full 16 MiB `WPBR1` 8-slot `512×512` 2-plane interleaved pure-integer PBR atlas!
+fn build_synthetic_wpbr1_512() -> Vec<u8> {
+    let slots: usize = 8;
+    let dim: usize = 512;
+    let planes: usize = 2;
+    let data_off: usize = 8;
+    let total_texels: usize = slots * dim * dim;
+    let total_words: usize = data_off + total_texels * planes;
+    let mut words = vec![0u32; total_words];
+    words[0] = WPBR1_MAGIC;
+    words[1] = 1;
+    words[2] = slots as u32;
+    words[3] = dim as u32;
+    words[4] = planes as u32;
+    words[5] = data_off as u32;
+    words[6] = total_texels as u32;
+    words[7] = 0;
+
+    for slot in 0..slots {
+        let base_r = ((slot * 47 + 80) & 255) as u32;
+        let base_g = ((slot * 83 + 60) & 255) as u32;
+        let base_b = ((slot * 127 + 90) & 255) as u32;
+        for ty in 0..dim {
+            for tx in 0..dim {
+                let checker = (((tx >> 5) ^ (ty >> 5)) & 1) as u32;
+                let r = (base_r + checker * 60 + ((tx & 31) as u32)).min(255);
+                let g = (base_g + (1 - checker) * 55 + ((ty & 31) as u32)).min(255);
+                let b = (base_b + ((tx ^ ty) & 31) as u32).min(255);
+                let rough = (100 + ((tx + ty) & 63) as u32).min(255);
+                let tnx = (96 + ((tx & 63) as u32)).min(255);
+                let tny = (96 + ((ty & 63) as u32)).min(255);
+                let ao = (160 + checker * 80).min(255);
+                let h = ((tx + ty) & 255) as u32;
+                let idx = data_off + (slot * dim * dim + ty * dim + tx) * planes;
+                words[idx] = r | (g << 8) | (b << 16) | (rough << 24);
+                words[idx + 1] = tnx | (tny << 8) | (ao << 16) | (h << 24);
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(words.len() * 4);
+    for v in words {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out
+}
+
+#[test]
+fn phase42_multipass_wbvh2_wpbr1_smooth_normals_and_controls() {
+    let client = OracleClient::discover(None).expect("discover wrela-oracle");
+    let mut worker = client.spawn_worker().expect("spawn wrela-oracle");
+    let src = MULTIPASS_EXT_WBVH2_WRELA.as_bytes();
+    let empty_state: &[u8] = &[];
+
+    let wgsl = worker
+        .request(Operation::Scanout, src, "north_ext\n160\n90\nmultipass-wgsl")
+        .expect("ext wgsl");
+    assert!(wgsl.accepted, "ext wgsl rejected: {}", wgsl.metadata);
+    assert_eq!(wgsl.metadata["usesExtBvh"], true);
+    assert_eq!(wgsl.metadata["usesExtTex"], true);
+    assert_eq!(wgsl.metadata["filmStateBytes"], 0);
+    validate_wgsl_zero_float(std::str::from_utf8(&wgsl.artifact).unwrap())
+        .expect("ext zero-float WGSL audit");
+
+    let wasm = worker
+        .request(Operation::Scanout, src, "north_ext\n160\n90\nmultipass-wasm")
+        .expect("ext wasm");
+    assert!(wasm.accepted, "ext wasm rejected: {}", wasm.metadata);
+    assert_eq!(wasm.metadata["usesExtBvh"], true);
+    assert_eq!(wasm.metadata["usesExtTex"], true);
+
+    let wbvh2 = build_synthetic_wbvh2(false, true, false);
+    let wpbr1 = build_synthetic_wpbr1_512();
+    assert_eq!(wpbr1.len(), 32 + 8 * 512 * 512 * 8);
+
+    // 1. Baseline: full 16 MiB 512x512 WPBR1 + dual-bank WBVH2 + PRIM_TRI_SMOOTH + >300-step chain
+    let base = verify_multipass_ext(
+        wgsl,
+        Some(wasm),
+        empty_state,
+        Some(&wbvh2),
+        Some(&wpbr1),
+        2,
+    )
+    .expect("WBVH2+WPBR1 0-LSB Metal == Wasmtime parity");
+    let base_hash = base.metadata["frameHash"].as_u64().unwrap();
+
+    // Helper to run an ablation pair with 0-LSB parity
+    let run_case = |worker: &mut OracleWorker, bvh: Option<&[u8]>, tex: Option<&[u8]>, tag: &str| -> u64 {
+        let g = worker
+            .request(Operation::Scanout, src, "north_ext\n160\n90\nmultipass-wgsl")
+            .unwrap();
+        let w = worker
+            .request(Operation::Scanout, src, "north_ext\n160\n90\nmultipass-wasm")
+            .unwrap();
+        let v = verify_multipass_ext(g, Some(w), empty_state, bvh, tex, 0)
+            .unwrap_or_else(|e| panic!("{tag} 0-LSB parity failed: {e}"));
+        v.metadata["frameHash"].as_u64().unwrap()
+    };
+
+    // 2. Smooth vertex-normal interpolation proof: flat normals MUST change interior shading!
+    let wbvh2_flat = build_synthetic_wbvh2(true, true, false);
+    let h_flat = run_case(&mut worker, Some(&wbvh2_flat), Some(&wpbr1), "flat_normals");
+    assert_ne!(h_flat, base_hash, "PRIM_TRI_SMOOTH vertex-normal interpolation had no effect!");
+
+    // 3. Dual-bank ablation: disabling bank1_root (-1) cleanly removes bank 1 geometry & shadows!
+    let wbvh2_no_b1 = build_synthetic_wbvh2(false, false, false);
+    let h_no_b1 = run_case(&mut worker, Some(&wbvh2_no_b1), Some(&wpbr1), "disable_bank1");
+    assert_ne!(h_no_b1, base_hash, "disabling bank1_root had no effect!");
+
+    // 4. Deep >256 BVH step cap proof (300-node chain): mutating node 303 leaf MUST change hash!
+    let wbvh2_deep = build_synthetic_wbvh2(false, true, true);
+    let h_deep = run_case(&mut worker, Some(&wbvh2_deep), Some(&wpbr1), "deep_node_303");
+    assert_ne!(h_deep, base_hash, "deep node-303 leaf past step 256 was not reached!");
+
+    // 5. WPBR1 1-LSB texture tamper & fail-closed magic controls
+    let mut wpbr1_tamper = wpbr1.clone();
+    // Flip 1 bit inside slot 1 plane 0 across a tile
+    for ty in 0..512usize {
+        for tx in 0..512usize {
+            let off = (8 + (1 * 512 * 512 + ty * 512 + tx) * 2) * 4;
+            wpbr1_tamper[off] ^= 0x20;
+        }
+    }
+    let h_tex_tamper = run_case(&mut worker, Some(&wbvh2), Some(&wpbr1_tamper), "wpbr1_tamper");
+    assert_ne!(h_tex_tamper, base_hash, "WPBR1 texture mutation had no effect!");
+
+    let mut wpbr1_bad = wpbr1.clone();
+    wpbr1_bad[0..4].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+    let h_tex_bad = run_case(&mut worker, Some(&wbvh2), Some(&wpbr1_bad), "wpbr1_bad_magic");
+    assert_ne!(h_tex_bad, base_hash, "corrupted WPBR1 magic must fail closed cleanly");
+
+    // 6. Omitting ext_bvh / corrupted WBVH2 magic fails closed cleanly to sky-only with 0-LSB parity!
+    let h_no_bvh = run_case(&mut worker, None, Some(&wpbr1), "missing_ext_bvh");
+    assert_ne!(h_no_bvh, base_hash);
+    let mut wbvh2_bad = wbvh2.clone();
+    wbvh2_bad[0..4].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+    let h_bad_bvh = run_case(&mut worker, Some(&wbvh2_bad), Some(&wpbr1), "bad_wbvh2_magic");
+    assert_eq!(h_bad_bvh, h_no_bvh, "corrupted WBVH2 magic must match missing ext_bvh sky-only miss");
+
+    // 7. Compiler pass-isolation negative controls for ALL 4 new ext intrinsics
+    for (label, before, after) in [
+        ("bvh_trace_ext_in_denoise", "gbuf_load(px, py)", "bvh_trace_ext(0, 0, 0, 0, 0, 0, 4096, 1024)"),
+        ("bvh_occluded_ext_in_tonemap", "let r = tonemap_chan(lane8_i32(g, 0));", "let r = bvh_occluded_ext(0, 0, 0, 0, 0, 0, 4096, 1024);"),
+        ("tex_bilerp_rgba_in_tonemap", "let r = tonemap_chan(lane8_i32(g, 0));", "let r = tex_bilerp_rgba(0, 0, 0, 0);"),
+        ("asset_tex_load_in_tonemap", "let r = tonemap_chan(lane8_i32(g, 0));", "let r = asset_tex_load(0);"),
+    ] {
+        let bad_src = MULTIPASS_EXT_WBVH2_WRELA.replace(before, after);
+        let r = worker
+            .request(Operation::Scanout, bad_src.as_bytes(), "north_ext\n64\n64\nmultipass-wgsl")
+            .unwrap();
+        assert!(!r.accepted, "{label} MUST be rejected by MultiPassFilm compiler!");
+    }
+
+    eprintln!(
+        "[M10 WBVH2+WPBR1 0-LSB PASS] base=0x{base_hash:016x} flat=0x{h_flat:016x} no_b1=0x{h_no_b1:016x} deep303=0x{h_deep:016x} wpbr1_bytes={} gpuFrameUs={} wasmExecUs={}",
+        wpbr1.len(),
+        base.metadata["gpuThroughReadbackUs"],
+        base.metadata["wasmtime"]["executeUs"],
     );
 }

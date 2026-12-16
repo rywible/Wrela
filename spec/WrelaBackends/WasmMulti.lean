@@ -43,6 +43,7 @@ inductive Op where
   | i64Add | i64Sub | i64Mul | i64DivS | i64DivU | i64RemS | i64RemU
   | i64And | i64Or | i64Xor | i64Shl | i64ShrS | i64ShrU
   | i32WrapI64 | i64ExtendI32S | i64ExtendI32U
+  | memoryGrow
   deriving Repr
 
 structure FuncSig where
@@ -161,6 +162,7 @@ private def encOpFuel : Nat → Op → List UInt8
     | .i64And => [0x83] | .i64Or => [0x84] | .i64Xor => [0x85]
     | .i64Shl => [0x86] | .i64ShrS => [0x87] | .i64ShrU => [0x88]
     | .i32WrapI64 => [0xa7] | .i64ExtendI32S => [0xac] | .i64ExtendI32U => [0xad]
+    | .memoryGrow => [0x40, 0x00]
 
 private def rleLocals : List ValTy → List (Nat × ValTy)
   | [] => []

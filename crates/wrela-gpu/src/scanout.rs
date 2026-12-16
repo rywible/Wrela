@@ -355,6 +355,8 @@ pub struct MultiPassScanout {
     _gbuf_a: wgpu::Buffer,
     _gbuf_b: wgpu::Buffer,
     _pass_cfgs: Vec<wgpu::Buffer>,
+    _ext_bvh: Option<wgpu::Buffer>,
+    _ext_tex: Option<wgpu::Buffer>,
     camera: Option<wgpu::Buffer>,
     snapshot: Option<wgpu::Buffer>,
     snapshot_bound: bool,
@@ -394,6 +396,16 @@ fn uniform_bgl_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
 
 impl MultiPassScanout {
     pub fn new(ctx: GpuContext, shader: &[u8], info: &Value) -> Result<Self, String> {
+        Self::new_with_ext(ctx, shader, info, None, None)
+    }
+
+    pub fn new_with_ext(
+        ctx: GpuContext,
+        shader: &[u8],
+        info: &Value,
+        ext_bvh: Option<&[u8]>,
+        ext_tex: Option<&[u8]>,
+    ) -> Result<Self, String> {
         if info["multiPass"] != true || info["scanoutCert"] != true || info["deltaLsb"] != 0 {
             return Err("invalid multi-pass scanout certificate".into());
         }
@@ -499,6 +511,38 @@ impl MultiPassScanout {
             })
         });
 
+        let uses_ext_bvh = info["usesExtBvh"] == true;
+        let uses_ext_tex = info["usesExtTex"] == true;
+        let upload_ro_ext = |label: &str, data: Option<&[u8]>| -> Result<wgpu::Buffer, String> {
+            let bytes = data.unwrap_or(&[]);
+            if bytes.len() % 4 != 0 {
+                return Err(format!("{label} length must be a multiple of 4 bytes"));
+            }
+            let effective: &[u8] = if bytes.is_empty() { &[0u8; 4] } else { bytes };
+            let sz = effective.len() as u64;
+            if sz > max_bind {
+                return Err(format!("{label} exceeds device storage binding limit"));
+            }
+            let buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: sz,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            ctx.queue.write_buffer(&buf, 0, effective);
+            Ok(buf)
+        };
+        let ext_bvh_buf = if uses_ext_bvh {
+            Some(upload_ro_ext("MultiPass read-only ext_bvh", ext_bvh)?)
+        } else {
+            None
+        };
+        let ext_tex_buf = if uses_ext_tex {
+            Some(upload_ro_ext("MultiPass read-only ext_tex", ext_tex)?)
+        } else {
+            None
+        };
+
         // Explicit bind group layouts guarantee exact binding contracts even if a
         // pass omits optional references to `seg_state` or `gbuf_in`.
         let mut gbuf_bgl_entries = Vec::new();
@@ -510,6 +554,12 @@ impl MultiPassScanout {
         }
         gbuf_bgl_entries.push(storage_bgl_entry(4, false));
         gbuf_bgl_entries.push(uniform_bgl_entry(5));
+        if ext_bvh_buf.is_some() {
+            gbuf_bgl_entries.push(storage_bgl_entry(6, true));
+        }
+        if ext_tex_buf.is_some() {
+            gbuf_bgl_entries.push(storage_bgl_entry(7, true));
+        }
 
         let gbuf_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("MultiPass gbuf bgl"),
@@ -632,7 +682,7 @@ impl MultiPassScanout {
         device.push_error_scope(wgpu::ErrorFilter::Validation);
         let mut gbuf_strips = Vec::with_capacity(strip_ranges.len());
         for (s_idx, &(sy0, sy1)) in strip_ranges.iter().enumerate() {
-            let mut entries = Vec::with_capacity(4);
+            let mut entries = Vec::with_capacity(6);
             if let Some(cam) = camera.as_ref() {
                 entries.push(wgpu::BindGroupEntry {
                     binding: 1,
@@ -653,6 +703,18 @@ impl MultiPassScanout {
                 binding: 5,
                 resource: pass_cfgs[s_idx].as_entire_binding(),
             });
+            if let Some(eb) = ext_bvh_buf.as_ref() {
+                entries.push(wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: eb.as_entire_binding(),
+                });
+            }
+            if let Some(et) = ext_tex_buf.as_ref() {
+                entries.push(wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: et.as_entire_binding(),
+                });
+            }
             let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("MultiPass gbuf strip bg"),
                 layout: &gbuf_bgl,
@@ -721,6 +783,8 @@ impl MultiPassScanout {
             _gbuf_a: gbuf_a,
             _gbuf_b: gbuf_b,
             _pass_cfgs: pass_cfgs,
+            _ext_bvh: ext_bvh_buf,
+            _ext_tex: ext_tex_buf,
             camera,
             snapshot,
             snapshot_bound: state_size == 0,

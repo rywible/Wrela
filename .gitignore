@@ -6,4 +6,7 @@
 __pycache__/
 .wrela-checkpoints/
 .wrela-renders/
+.wrela-assets/
 *.wmind
+*.wbvh2
+*.wpbr1

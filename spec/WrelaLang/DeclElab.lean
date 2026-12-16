@@ -326,6 +326,10 @@ def fixedSignature : String → Option (List DeclTy × DeclTy)
   | "lane24" => some ([.leech24,.i32], .i32)
   | "bvh_trace" => some (List.replicate 8 .i32, .fiber8 .i32)
   | "bvh_occluded" => some (List.replicate 8 .i32, .i32)
+  | "bvh_trace_ext" => some (List.replicate 8 .i32, .fiber8 .i32)
+  | "bvh_occluded_ext" => some (List.replicate 8 .i32, .i32)
+  | "tex_bilerp_rgba" => some ([.i32, .i32, .i32, .i32], .i32)
+  | "asset_tex_load" => some ([.i32], .i32)
   | "gbuf_load" => some ([.i32, .i32], .fiber8 .i32)
   | _ => none
 

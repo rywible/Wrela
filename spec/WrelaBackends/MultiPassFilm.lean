@@ -123,6 +123,8 @@ private structure WgslState where
   funcsRev : List String := []
   usedFold : Bool := false
   usedBvh : Bool := false
+  usedExtBvh : Bool := false
+  usedExtTex : Bool := false
   usedGather : Bool := false
   usedIsqrt : Bool := false
   tmpCount : Nat := 0
@@ -462,6 +464,39 @@ private def emitWgslExpr (env : WgslEnv) : Nat → TypedExpr → WgslM (String �
           if ca.isEmpty then es := ea :: es
           else let tmp ← wFresh; pre := pre ++ ca ++ s!"let {tmp}:u32={ea};\n"; es := tmp :: es
         return (pre, "w_bvh_occluded(" ++ String.intercalate "," es.reverse ++ ")")
+    | .call sp (.fiber8 .i32) _ _ "bvh_trace_ext" args =>
+        unless env.kind == .gbuf do wErr sp "bvh_trace_ext is only allowed in _gbuf passes"
+        unless args.length == 8 do wErr sp "bvh_trace_ext expects 8 args"
+        modify fun s => { s with usedExtBvh := true }
+        let mut pre := ""; let mut es := []
+        for arg in args do
+          let (ca, ea) ← emitWgslExpr env f arg
+          if ca.isEmpty then es := ea :: es
+          else let tmp ← wFresh; pre := pre ++ ca ++ s!"let {tmp}:u32={ea};\n"; es := tmp :: es
+        return (pre, "w_bvh_trace_ext(" ++ String.intercalate "," es.reverse ++ ")")
+    | .call sp .i32 _ _ "bvh_occluded_ext" args =>
+        unless env.kind == .gbuf do wErr sp "bvh_occluded_ext is only allowed in _gbuf passes"
+        unless args.length == 8 do wErr sp "bvh_occluded_ext expects 8 args"
+        modify fun s => { s with usedExtBvh := true }
+        let mut pre := ""; let mut es := []
+        for arg in args do
+          let (ca, ea) ← emitWgslExpr env f arg
+          if ca.isEmpty then es := ea :: es
+          else let tmp ← wFresh; pre := pre ++ ca ++ s!"let {tmp}:u32={ea};\n"; es := tmp :: es
+        return (pre, "w_bvh_occluded_ext(" ++ String.intercalate "," es.reverse ++ ")")
+    | .call sp .i32 _ _ "tex_bilerp_rgba" [slot, plane, uq, vq] =>
+        unless env.kind == .gbuf do wErr sp "tex_bilerp_rgba is only allowed in _gbuf passes"
+        modify fun s => { s with usedExtTex := true }
+        let (cs, es) ← emitWgslExpr env f slot
+        let (cp, ep) ← emitWgslExpr env f plane
+        let (cu, eu) ← emitWgslExpr env f uq
+        let (cv, ev) ← emitWgslExpr env f vq
+        return (cs ++ cp ++ cu ++ cv, s!"w_tex_bilerp({es},{ep},{eu},{ev})")
+    | .call sp .i32 _ _ "asset_tex_load" [idx] =>
+        unless env.kind == .gbuf do wErr sp "asset_tex_load is only allowed in _gbuf passes"
+        modify fun s => { s with usedExtTex := true }
+        let (ci, ei) ← emitWgslExpr env f idx
+        return (ci, s!"w_asset_tex_load({ei})")
     | .call sp (.fiber8 .i32) _ _ "gbuf_load" [px, py] =>
         unless env.kind == .denoise || env.kind == .tonemap do
           wErr sp "gbuf_load is only allowed in _denoise and _tonemap passes"
@@ -593,7 +628,7 @@ fn w_sphere_norm(x:u32,y:u32,z:u32)->u32{return u32(distance3(vec3i(bitcast<i32>
 /-- Compile `<shape>_gbuf`, `<shape>_denoise`, `<shape>_tonemap` into ONE zero-float
     multi-entry WGSL shader with disjoint `@group(0) @binding(0..5)` layout. -/
 def compileWgsl (p : ParProg) (shape : String) (pose : Pga16Motor) (w h rows : Nat) (view : Bool) :
-    Except Diag (String × Nat) := do
+    Except Diag (String × Nat × Bool × Bool) := do
   let some stGbuf := gbufStep p.prog shape |
     throw { code := "E9120", span := p.prog.span, message := s!"Missing {shape}_gbuf step" }
   let some stDen := denoiseStep p.prog shape |
@@ -627,7 +662,9 @@ def compileWgsl (p : ParProg) (shape : String) (pose : Pga16Motor) (w h rows : N
     (if hasState then "@group(0) @binding(2) var<storage,read> seg_state:array<u32>;\n" else "") ++
     "@group(0) @binding(3) var<storage,read> gbuf_in:array<u32>;\n" ++
     "@group(0) @binding(4) var<storage,read_write> gbuf_out:array<u32>;\n" ++
-    "@group(0) @binding(5) var<uniform> pass_cfg:vec4u;\n"
+    "@group(0) @binding(5) var<uniform> pass_cfg:vec4u;\n" ++
+    (if st.usedExtBvh then "@group(0) @binding(6) var<storage,read> ext_bvh:array<u32>;\n" else "") ++
+    (if st.usedExtTex then "@group(0) @binding(7) var<storage,read> ext_tex:array<u32>;\n" else "")
   let gbufLoadFn :=
     "fn w_gbuf_load(px:u32,py:u32)->WrelaF8{\n" ++
     "let cx=u32(clamp(bitcast<i32>(px),0i,i32(pass_cfg.z)-1i));\n" ++
@@ -639,7 +676,9 @@ def compileWgsl (p : ParProg) (shape : String) (pose : Pga16Motor) (w h rows : N
     else ""
   let foldFn := if st.usedFold then
     "fn w_fold(v:u32,d:u32)->u32{if(d==0u){return v;}return v-w_div_s(v+(d>>1u),d)*d;}\n" else ""
-  let bvhFn := if st.usedBvh && hasState then wgslBvhHelpers banks else ""
+  let useStateBvh := st.usedBvh && hasState
+  let bvhFn := if useStateBvh || st.usedExtBvh then wgslBvhHelpers banks useStateBvh st.usedExtBvh else ""
+  let texFn := if st.usedExtTex then wgslTexHelpers else ""
   let gParams := String.intercalate "," ((List.range 11).map fun i => s!"a{i}:u32")
   let gCall := String.intercalate "," (camArgs ++ ["gid.x", s!"(py+{crop}u)", s!"{w}u", s!"{h}u"])
   let entries :=
@@ -662,9 +701,9 @@ def compileWgsl (p : ParProg) (shape : String) (pose : Pga16Motor) (w h rows : N
     "let pix=w_entry_tonemap(gid.x,gid.y,pass_cfg.z,pass_cfg.w);\n" ++
     "let pitch=((pass_cfg.z+63u)/64u)*64u;\n" ++
     "pixels[gid.y*pitch+gid.x]=(pix&16777215u)|4278190080u;\n}\n"
-  let src := wgslCoreHelpers ++ bindings ++ gatherFn ++ foldFn ++ gbufLoadFn ++ bvhFn ++
+  let src := wgslCoreHelpers ++ bindings ++ gatherFn ++ foldFn ++ gbufLoadFn ++ bvhFn ++ texFn ++
     String.join st.funcsRev.reverse ++ entries
-  return (src, st.funcsRev.length + 3)
+  return (src, st.funcsRev.length + 3, st.usedExtBvh, st.usedExtTex)
 
 /-! ## 3. Zero-Float Modular Multi-Function WebAssembly Compiler (0-LSB Parity to WGSL!) -/
 
@@ -700,9 +739,12 @@ private def fnFold : Nat := 13
 private def fnGbufLoad : Nat := 14
 private def fnAllocF8 : Nat := 15
 private def fnCopyF8 : Nat := 16
-private def fnBvhBase : Nat := 17 -- occupies 17..25 (9 funcs), fnBvhDisp = 25
+private def fnBvhBase : Nat := 17 -- occupies 17..28 (12 funcs)
 private def fnBvhDisp : Nat := 25
-private def fnUserBase : Nat := 26
+private def fnBvhExtDisp : Nat := 26
+private def fnAssetTexLoad : Nat := 27
+private def fnTexBilerp : Nat := 28
+private def fnUserBase : Nat := 29
 
 private def wasmRuntimeFuncs (w rows stateOffset : Nat) (banks : List (Nat × Nat)) : List FuncDef :=
   let (bvhFns, _) := wasmBvhFuncs fnBvhBase stateOffset banks
@@ -866,6 +908,8 @@ private structure WasmModState where
   marchIds : Std.HashMap String Nat := {}
   funcs : Array FuncDef := #[]
   nextFn : Nat := fnUserBase
+  usedExtBvh : Bool := false
+  usedExtTex : Bool := false
 
 private structure WasmFnBuild where
   localsRev : List ValTy := []
@@ -1206,6 +1250,34 @@ private def emitWasmExpr (env : WasmEnv) : Nat → TypedExpr → WasmM (List Op)
         for arg in args do ops := ops ++ (← emitWasmExpr env f arg)
         return ops ++ [.i32Const 1, .localGet ptr, .call fnBvhDisp, .i32Const 0, .i32GeS,
                        .localGet savedSp, .globalSet 0]
+    | .call sp (.fiber8 .i32) _ _ "bvh_trace_ext" args =>
+        unless env.kind == .gbuf && args.length == 8 do wasmErr sp "Invalid bvh_trace_ext call"
+        modify fun s => { s with usedExtBvh := true }
+        let ptr ← allocLocal
+        let mut ops : List Op := [.i32Const 64, .call fnAllocF8, .localSet ptr]
+        for arg in args do ops := ops ++ (← emitWasmExpr env f arg)
+        return ops ++ [.i32Const 0, .localGet ptr, .call fnBvhExtDisp, .drop, .localGet ptr]
+    | .call sp .i32 _ _ "bvh_occluded_ext" args =>
+        unless env.kind == .gbuf && args.length == 8 do wasmErr sp "Invalid bvh_occluded_ext call"
+        modify fun s => { s with usedExtBvh := true }
+        let ptr ← allocLocal
+        let savedSp ← allocLocal
+        let mut ops : List Op := [.globalGet 0, .localSet savedSp, .i32Const 64, .call fnAllocF8, .localSet ptr]
+        for arg in args do ops := ops ++ (← emitWasmExpr env f arg)
+        return ops ++ [.i32Const 1, .localGet ptr, .call fnBvhExtDisp, .i32Const 0, .i32GeS,
+                       .localGet savedSp, .globalSet 0]
+    | .call sp .i32 _ _ "tex_bilerp_rgba" [slot, plane, uq, vq] =>
+        unless env.kind == .gbuf do wasmErr sp "tex_bilerp_rgba is only allowed in _gbuf passes"
+        modify fun s => { s with usedExtTex := true }
+        let os ← emitWasmExpr env f slot
+        let op ← emitWasmExpr env f plane
+        let ou ← emitWasmExpr env f uq
+        let ov ← emitWasmExpr env f vq
+        return os ++ op ++ ou ++ ov ++ [.call fnTexBilerp]
+    | .call sp .i32 _ _ "asset_tex_load" [idx] =>
+        unless env.kind == .gbuf do wasmErr sp "asset_tex_load is only allowed in _gbuf passes"
+        modify fun s => { s with usedExtTex := true }
+        return (← emitWasmExpr env f idx) ++ [.call fnAssetTexLoad]
     | .call sp (.fiber8 .i32) _ _ "gbuf_load" [px, py] =>
         unless env.kind == .denoise || env.kind == .tonemap do wasmErr sp "Invalid gbuf_load call"
         let ptr ← allocLocal
@@ -1283,7 +1355,7 @@ end
     modular multi-function WebAssembly binary (`observe_gbuf`, `observe_denoise`,
     `observe_tonemap`, `observe_set_camera`), bit-exact `0-LSB` to `compileWgsl`. -/
 def compileWasm (p : ParProg) (shape : String) (pose : Pga16Motor) (w h rows : Nat) (maxBandRows : Nat) :
-    Except Diag (ByteArray × Nat × Nat) := do
+    Except Diag (ByteArray × Nat × Nat × Bool × Bool) := do
   let some stGbuf := gbufStep p.prog shape |
     throw { code := "E9121", span := p.prog.span, message := s!"Missing {shape}_gbuf step" }
   let some stDen := denoiseStep p.prog shape |
@@ -1295,7 +1367,7 @@ def compileWasm (p : ParProg) (shape : String) (pose : Pga16Motor) (w h rows : N
   let banks := bvhBanks p
   let crop := (h - rows) / 2
   let initCam := (filmArgs pose w h 0 0).take 7
-  let job : WasmM (Nat × Nat × Nat × Nat) := do
+  let job : WasmM (Nat × Nat × Nat × Nat × Nat × Nat) := do
     let fnGbuf ← ensureWasmStep p .gbuf stGbuf.snapshot stGbuf 512
     let fnDen ← ensureWasmStep p .denoise false stDen 512
     let fnTone ← ensureWasmStep p .tonemap false stTone 512
@@ -1363,8 +1435,22 @@ def compileWasm (p : ParProg) (shape : String) (pose : Pga16Motor) (w h rows : N
         .localGet 0, .globalSet 3, .localGet 1, .globalSet 4, .localGet 2, .globalSet 5,
         .localGet 3, .globalSet 6, .localGet 4, .globalSet 7, .localGet 5, .globalSet 8,
         .localGet 6, .globalSet 9, .i32Const 0 ] }
-    return (eGbuf, eDen, eTone, eCam)
-  let (((eGbuf, eDen, eTone, eCam), modSt), _) ← (job.run {}).run {}
+    -- Export 4: observe_grow_pages(delta_pages: i32) -> i32
+    let eGrow ← reserveWasmFunc { params := [.i32], results := [.i32] }
+    commitWasmFunc eGrow {
+      sig := { params := [.i32], results := [.i32] }
+      locals := []
+      body := [.localGet 0, .memoryGrow] }
+    -- Export 5: observe_set_ext(bvh_off, bvh_words, tex_off, tex_words: i32) -> i32
+    let eExt ← reserveWasmFunc { params := List.replicate 4 .i32, results := [.i32] }
+    commitWasmFunc eExt {
+      sig := { params := List.replicate 4 .i32, results := [.i32] }
+      locals := []
+      body := [
+        .localGet 0, .globalSet 10, .localGet 1, .globalSet 11,
+        .localGet 2, .globalSet 12, .localGet 3, .globalSet 13, .i32Const 0 ] }
+    return (eGbuf, eDen, eTone, eCam, eGrow, eExt)
+  let (((eGbuf, eDen, eTone, eCam, eGrow, eExt), modSt), _) ← (job.run {}).run {}
   let stBytes := stateBytes p shape
   let bandBytes := maxBandRows * w * 32
   let dataBytes := max stBytes bandBytes
@@ -1373,7 +1459,11 @@ def compileWasm (p : ParProg) (shape : String) (pose : Pga16Motor) (w h rows : N
     [ { ty := .i32, mutable := true, init := 0 },
       { ty := .i32, mutable := true, init := 0 },
       { ty := .i32, mutable := true, init := 1 } ] ++
-    (List.range 7).map fun i => { ty := .i32, mutable := true, init := initCam[i]?.getD 0 }
+    ((List.range 7).map fun i => { ty := .i32, mutable := true, init := initCam[i]?.getD 0 }) ++
+    [ { ty := .i32, mutable := true, init := 0 },
+      { ty := .i32, mutable := true, init := 0 },
+      { ty := .i32, mutable := true, init := 0 },
+      { ty := .i32, mutable := true, init := 0 } ]
   let allFuncs := wasmRuntimeFuncs w rows wasmDataOffset banks ++ modSt.funcs.toList
   let bin := encodeModule {
     memPages := totalPages
@@ -1383,7 +1473,9 @@ def compileWasm (p : ParProg) (shape : String) (pose : Pga16Motor) (w h rows : N
       ("observe_gbuf", eGbuf),
       ("observe_denoise", eDen),
       ("observe_tonemap", eTone),
-      ("observe_set_camera", eCam) ] }
-  return (bin, allFuncs.length, totalPages)
+      ("observe_set_camera", eCam),
+      ("observe_grow_pages", eGrow),
+      ("observe_set_ext", eExt) ] }
+  return (bin, allFuncs.length, totalPages, modSt.usedExtBvh, modSt.usedExtTex)
 
 end WrelaBackends.MultiPassFilm
