@@ -1318,24 +1318,27 @@ module CinemaFilm {
     let ring = sin_q12(((pz * 340 + warp * 18) + (px * 12)) & 65535) >> 6;
     let pore = (vnoise2_q8(px << 2, pz << 5) - 128) >> 3;
     let fine_fiber = ((ring * 3 + pore * 4) >> 3);
-    // Crisp dark beveled plank seam grooves across 6 bookmatched oak planks (z in [132..356], ~37 Q8m each)
+    // Crisp deep beveled plank seam grooves across 6 bookmatched oak planks (z in [132..356], ~37 Q8m each)
     let pz_rel = pz - 132;
     let plank_idx = pz_rel / 37;
     let plank_rem = pz_rel - plank_idx * 37;
     let seam_d = min(plank_rem, 37 - plank_rem);
     let on_top = py >= 186;
     let seam_ao = if on_top && pz >= 134 && pz <= 354 {
-      if seam_d <= 0 { 118 } else { if seam_d == 1 { 184 } else { 256 } }
+      if seam_d <= 0 { 84 } else { if seam_d == 1 { 154 } else { if seam_d == 2 { 216 } else { 256 } } }
     } else { 256 };
-    // Subtle per-plank warm tone shift + natural hand-rubbed satin oil patina in central work zone
-    let plank_tint = ((hash2(plank_idx * 29 + 7, 13) - 128) * 14) >> 8;
-    let r1 = clamp((((r_in + fine_fiber + plank_tint) * seam_ao) >> 8), 16, 178);
-    let g1 = clamp((((g_in + ((fine_fiber * 3) >> 2) + ((plank_tint * 3) >> 2)) * seam_ao) >> 8), 12, 132);
-    let b1 = clamp((((b_in + (fine_fiber >> 1) + (plank_tint >> 1)) * seam_ao) >> 8), 8, 92);
-    // Satin oil patina: slightly smoother in central folio/hand zone (rough ~84..108), matte in beveled seams
+    // Tactile open-pore darkening vs satin-oiled latewood grain ribs (ZERO flat painted-plastic look!)
+    let pore_dark = if pore < -6 { -12 } else { 0 };
+    let plank_tint = ((hash2(plank_idx * 29 + 7, 13) - 128) * 16) >> 8;
+    let r1 = clamp((((r_in + fine_fiber + pore_dark + plank_tint) * seam_ao) >> 8), 14, 182);
+    let g1 = clamp((((g_in + ((fine_fiber * 3) >> 2) + ((pore_dark * 3) >> 2) + ((plank_tint * 3) >> 2)) * seam_ao) >> 8), 10, 134);
+    let b1 = clamp((((b_in + (fine_fiber >> 1) + (pore_dark >> 1) + (plank_tint >> 1)) * seam_ao) >> 8), 6, 94);
+    // High-contrast fiber-level roughness: open pores stay matte (~192) while satin-oiled grain gleams (~72..108)!
     let wear_d = abs(px) + abs(pz - 236);
     let wear_s = clamp(24 - (wear_d >> 4), 0, 24);
-    let ro1 = if seam_ao < 200 { 208 } else { clamp(ro_in - wear_s - (pore >> 1), 78, 152) };
+    let ro1 = if seam_ao < 200 { 228 }
+              else { if pore < -6 { 192 }
+              else { clamp(ro_in - wear_s - (ring >> 1) - (pore >> 1), 70, 148) } };
     r1 | (g1 << 8) | (b1 << 16) | (ro1 << 24)
   }
 
@@ -1446,25 +1449,27 @@ module CinemaFilm {
                   else { if edge_d == 2 { 84 }
                   else { if edge_d == 3 { 36 }
                   else { if edge_d == 4 { 12 } else { 0 } } } } };
-    // Subtle per-slab natural quarry slate tonal variation + fine layered mineral cleft grain
+    // Subtle per-slab quarry tonal variation + stepped split-slate mineral cleavage ledges (tactile real stone!)
     let slab_h = (hash2(col * 31 + 17, row * 47 + 23) - 128) >> 4;
-    let cleft_fine = (fbm2_q8(px << 2, pz << 1) - 128) >> 5;
+    let cleft_n = fbm2_q8(px << 1, pz << 1);
+    let cleft_step = ((cleft_n >> 5) - 4) * 3;
+    let cleft_fine = (fbm2_q8(px << 2, pz << 1) - 128) >> 4;
     let lum_pbr = (pbr_r * 77 + pbr_g * 150 + pbr_b * 29) >> 8;
-    // Calibrated physical honed dark charcoal split-slate: ~5.5%-8.5% linear diffuse reflectance (sRGB 60..86)
-    // with velvety quarry tonal variation & fine cleft grain (ZERO coal-black crush, ZERO flat grey wash-out!).
-    let pbr_subtle = clamp((lum_pbr - 110) >> 3, -6, 8);
-    let sr = clamp(66 + slab_h + cleft_fine + pbr_subtle, 58, 82);
-    let sg = clamp(70 + slab_h + cleft_fine + pbr_subtle, 62, 86);
-    let sb = clamp(76 + slab_h + cleft_fine + pbr_subtle, 68, 92);
-    let sro = clamp(124 + ((pbr_ro - 140) >> 2) - (cleft_fine * 2), 104, 164);
-    // Subtle dark damp recessed charcoal ashlar mortar (sRGB 32..38, ~1.4% linear, rough ~ 216)
-    let mr = 32;
-    let mg = 34;
-    let mb = 38;
+    // Calibrated physical honed dark charcoal split-slate: ~5.5%-8.5% linear diffuse reflectance (sRGB 58..88)
+    // with stepped cleavage roughness contrast (honed mineral ridges ~92 vs matte riven pits ~176, recessed mortar ~232!).
+    let pbr_subtle = clamp((lum_pbr - 110) >> 3, -7, 9);
+    let sr = clamp(66 + slab_h + cleft_step + (cleft_fine >> 1) + pbr_subtle, 54, 84);
+    let sg = clamp(70 + slab_h + cleft_step + (cleft_fine >> 1) + pbr_subtle, 58, 88);
+    let sb = clamp(76 + slab_h + cleft_step + (cleft_fine >> 1) + pbr_subtle, 64, 94);
+    let sro = clamp(124 + ((pbr_ro - 136) >> 1) - (cleft_step * 4) - (cleft_fine * 2), 90, 182);
+    // Deep recessed damp charcoal ashlar mortar (sRGB 24..30, rough 232 -> crisp 3D shadow recess!)
+    let mr = 24;
+    let mg = 26;
+    let mb = 30;
     let fr = sr + (((mr - sr) * joint_m) >> 8);
     let fg = sg + (((mg - sg) * joint_m) >> 8);
     let fb = sb + (((mb - sb) * joint_m) >> 8);
-    let fro = sro + (((216 - sro) * joint_m) >> 8);
+    let fro = sro + (((232 - sro) * joint_m) >> 8);
     fr | (fg << 8) | (fb << 16) | (fro << 24)
   }
 
@@ -1672,6 +1677,205 @@ module CinemaFilm {
                 alpha, 0, 0, 0, 0)
             }
           }
+        }
+      }
+    }
+  }
+
+  // Exact pure-integer convex faceted beveled triangular/trapezoidal prism intersector for canonical 8-shard NativeRig!
+  // Local shard geometry: flat plate thickness 2*hz, base width ~2*hx, height ~2*hy, top_cut_q8 in [110..256]
+  // (256 = sharp triangle apex, ~150 = sleek beveled pentagon/trapezoid quartz crystal plate).
+  // Returns fiber8 [hit_t (-1 miss), nx_q12, ny_q12, nz_q12, bevel_q8 (0..256), thickness_q8, 0, 0].
+  step ray_shard_prism_q12(ox: i32, oy: i32, oz: i32,
+                           dx: i32, dy: i32, dz: i32,
+                           cx: i32, cy: i32, cz: i32,
+                           yaw: i32, pitch: i32, roll: i32,
+                           hx: i32, hy: i32, hz: i32, top_cut_q8: i32) -> fiber8<i32> {
+    let bound_r = hx + hy + hz + 12;
+    let t_mid = ((cx - ox) * dx + (cy - oy) * dy + (cz - oz) * dz) >> 12;
+    if t_mid < 0 - bound_r {
+      pack8_i32(-1, 0, 4096, 0, 0, 0, 0, 0)
+    } else {
+      let t_sh = max(0, t_mid - bound_r - 12);
+      let rx = ox + ((dx * t_sh) >> 12) - cx;
+      let ry = oy + ((dy * t_sh) >> 12) - cy;
+      let rz = oz + ((dz * t_sh) >> 12) - cz;
+      // Closest point on ray reject against bounding sphere (eliminates >98% of rays immediately!)
+      let dt_m = max(0, t_mid - t_sh);
+      let qx = rx + ((dx * dt_m) >> 12);
+      let qy = ry + ((dy * dt_m) >> 12);
+      let qz = rz + ((dz * dt_m) >> 12);
+      if abs(qx) > bound_r || abs(qy) > bound_r || abs(qz) > bound_r ||
+         (qx * qx + qy * qy + qz * qz) > bound_r * bound_r {
+        pack8_i32(-1, 0, 4096, 0, 0, 0, 0, 0)
+      } else {
+        // Exact Q12 orthonormal shard basis (U, V, W) from Euler (yaw, pitch, roll)
+        let cy_a = cos_q12(yaw & 65535);
+        let sy_a = sin_q12(yaw & 65535);
+        let cp_a = cos_q12(pitch & 65535);
+        let sp_a = sin_q12(pitch & 65535);
+        let cr_a = cos_q12(roll & 65535);
+        let sr_a = sin_q12(roll & 65535);
+        // Base axes after yaw+pitch: u0=(cy,0,-sy), v0=(sy*sp, cp, cy*sp), w0=(sy*cp, -sp, cy*cp)
+        let u0x = cy_a;
+        let u0y = 0;
+        let u0z = 0 - sy_a;
+        let v0x = (sy_a * sp_a) >> 12;
+        let v0y = cp_a;
+        let v0z = (cy_a * sp_a) >> 12;
+        let wx = (sy_a * cp_a) >> 12;
+        let wy = 0 - sp_a;
+        let wz = (cy_a * cp_a) >> 12;
+        // Apply in-plane roll around W: U = cr*u0 + sr*v0, V = -sr*u0 + cr*v0
+        let ux = (cr_a * u0x + sr_a * v0x) >> 12;
+        let uy = (cr_a * u0y + sr_a * v0y) >> 12;
+        let uz = (cr_a * u0z + sr_a * v0z) >> 12;
+        let vx = (cr_a * v0x - sr_a * u0x) >> 12;
+        let vy = (cr_a * v0y - sr_a * u0y) >> 12;
+        let vz = (cr_a * v0z - sr_a * u0z) >> 12;
+
+        // Transform local origin & direction into shard basis (all values <= 600 Q8m -> zero overflow!)
+        let lox = (rx * ux + ry * uy + rz * uz) >> 12;
+        let loy = (rx * vx + ry * vy + rz * vz) >> 12;
+        let loz = (rx * wx + ry * wy + rz * wz) >> 12;
+        let ldx = (dx * ux + dy * uy + dz * uz) >> 12;
+        let ldy = (dx * vx + dy * vy + dz * vz) >> 12;
+        let ldz = (dx * wx + dy * wy + dz * wz) >> 12;
+
+        // Slab 0: crystal/basalt flat front & back faces |z| <= hz
+        let tz_a = if abs(ldz) < 12 { if abs(loz) <= hz { -100000 } else { 100000 } } else { (((0 - hz) - loz) << 12) / ldz };
+        let tz_b = if abs(ldz) < 12 { if abs(loz) <= hz {  100000 } else { -100000 } } else { ((hz - loz) << 12) / ldz };
+        let t0_en = min(tz_a, tz_b);
+        let t0_ex = max(tz_a, tz_b);
+
+        // Slab 1: bottom base & top cut bevel: -hy <= y <= top_y
+        let top_y = (hy * top_cut_q8) >> 8;
+        let ty_a = if abs(ldy) < 12 { if loy >= (0 - hy) && loy <= top_y { -100000 } else { 100000 } } else { (((0 - hy) - loy) << 12) / ldy };
+        let ty_b = if abs(ldy) < 12 { if loy >= (0 - hy) && loy <= top_y {  100000 } else { -100000 } } else { ((top_y - loy) << 12) / ldy };
+        let t1_en = min(ty_a, ty_b);
+        let t1_ex = max(ty_a, ty_b);
+
+        // Half-space 2 (left slanted edge): (-sx*x + sy*y) <= d_sl, with unit normal (-sx, sy)
+        // Half-space 3 (right slanted edge): (+sx*x + sy*y) <= d_sl, with unit normal (+sx, sy)
+        let sl_x = 3686;
+        let sl_y = 1802;
+        let d_sl = (sl_x * hx) >> 12;
+        let o2 = (0 - sl_x * lox + sl_y * loy) >> 12;
+        let d2 = (0 - sl_x * ldx + sl_y * ldy) >> 12;
+        let t2_en = if abs(d2) < 12 { if o2 <= d_sl { -100000 } else { 100000 } } else { if d2 < 0 { ((d_sl - o2) << 12) / d2 } else { -100000 } };
+        let t2_ex = if abs(d2) < 12 { if o2 <= d_sl {  100000 } else { -100000 } } else { if d2 > 0 { ((d_sl - o2) << 12) / d2 } else {  100000 } };
+
+        let o3 = (sl_x * lox + sl_y * loy) >> 12;
+        let d3 = (sl_x * ldx + sl_y * ldy) >> 12;
+        let t3_en = if abs(d3) < 12 { if o3 <= d_sl { -100000 } else { 100000 } } else { if d3 < 0 { ((d_sl - o3) << 12) / d3 } else { -100000 } };
+        let t3_ex = if abs(d3) < 12 { if o3 <= d_sl {  100000 } else { -100000 } } else { if d3 > 0 { ((d_sl - o3) << 12) / d3 } else {  100000 } };
+
+        let t_en = max(max(t0_en, t1_en), max(t2_en, t3_en));
+        let t_ex = min(min(t0_ex, t1_ex), min(t2_ex, t3_ex));
+        if t_en > t_ex || t_ex < 2 || t_en < 1 {
+          pack8_i32(-1, 0, 4096, 0, 0, 0, 0, 0)
+        } else {
+          // Exact flat facet outward normal in local space (nlx, nly, nlz)
+          let hit_z = t_en == t0_en;
+          let hit_y = !hit_z && t_en == t1_en;
+          let hit_l = !hit_z && !hit_y && t_en == t2_en;
+          let nlx = if hit_z || hit_y { 0 } else { if hit_l { 0 - sl_x } else { sl_x } };
+          let nly = if hit_z { 0 } else { if hit_y { if ldy > 0 { -4096 } else { 4096 } } else { sl_y } };
+          let nlz = if hit_z { if ldz > 0 { -4096 } else { 4096 } } else { 0 };
+          let wnx = (nlx * ux + nly * vx + nlz * wx) >> 12;
+          let wny = (nlx * uy + nly * vy + nlz * wy) >> 12;
+          let wnz = (nlx * uz + nly * vz + nlz * wz) >> 12;
+          // Exact beveled edge proximity (0 on broad flat face -> 256 right on crisp chamfered crystal/basalt rim!)
+          let hx_l = lox + ((ldx * t_en) >> 12);
+          let hy_l = loy + ((ldy * t_en) >> 12);
+          let m_y = min(hy_l + hy, top_y - hy_l);
+          let m_l = d_sl - ((0 - sl_x * hx_l + sl_y * hy_l) >> 12);
+          let m_r = d_sl - ((sl_x * hx_l + sl_y * hy_l) >> 12);
+          let edge_m = min(m_y, min(m_l, m_r));
+          let bevel = if !hit_z { 224 } else { clamp((8 - edge_m) * 32, 0, 256) };
+          let thick = clamp(t_ex - t_en, 1, 128);
+          pack8_i32(t_en + t_sh, wnx, wny, wnz, bevel, thick, 0, 0)
+        }
+      }
+    }
+  }
+
+  // Exact pure-integer WaveScroll geometric parchment diagram (sine waves + twin polyhedron wireframes, matching Nano Banana!).
+  // Inputs u_q8, v_q8 in [0..256]; returns dark walnut-sepia ink density [0..256].
+  step wavescroll_ink_q8(u_q8: i32, v_q8: i32) -> i32 {
+    if u_q8 < 14 || u_q8 > 242 || v_q8 < 14 || v_q8 > 242 {
+      0
+    } else {
+      // Subtle parchment rule frame
+      let border = if u_q8 < 18 || u_q8 > 238 || v_q8 < 18 || v_q8 > 238 { 96 } else { 0 };
+      // Upper half (v in 140..220): horizontal harmonic axis + twin phase-shifted sine wave curves!
+      let axis_u = if v_q8 >= 178 && v_q8 <= 182 && u_q8 >= 26 && u_q8 <= 230 { 164 } else { 0 };
+      let sw1 = 180 + ((sin_q12(((u_q8 - 26) * 420) & 65535) * 30) >> 12);
+      let sw2 = 180 + ((sin_q12(((u_q8 - 26) * 420 + 22000) & 65535) * 24) >> 12);
+      let wave_ink = if u_q8 >= 26 && u_q8 <= 230 {
+        let d1 = abs(v_q8 - sw1);
+        let d2 = abs(v_q8 - sw2);
+        max(if d1 <= 2 { 224 } else { if d1 == 3 { 120 } else { 0 } },
+            if d2 <= 1 { 160 } else { if d2 == 2 { 80 } else { 0 } })
+      } else { 0 };
+      // Lower half (v in 42..118): twin projected icosahedron / hexagonal geometric polyhedron wireframes!
+      let p_cx = if u_q8 < 128 { 76 } else { 180 };
+      let px_d = abs(u_q8 - p_cx);
+      let py_d = abs(v_q8 - 80);
+      // Hexagonal wireframe shell + inner triangle + radial diagonals
+      let hex_d = max(py_d, ((px_d * 222) >> 8) + (py_d >> 1));
+      let hex_ring = if abs(hex_d - 32) <= 2 || abs(hex_d - 16) <= 1 { 192 } else { 0 };
+      let spoke = if hex_d <= 32 && (px_d <= 1 || py_d <= 1 || abs(px_d - py_d) <= 1) { 128 } else { 0 };
+      let poly_ink = if v_q8 >= 42 && v_q8 <= 118 && u_q8 >= 34 && u_q8 <= 222 { max(hex_ring, spoke) } else { 0 };
+      max(max(border, axis_u), max(wave_ink, poly_ink))
+    }
+  }
+
+  // Subtle physical dappled golden morning forest sunbeams (Mie forward-scattering through misty canopy!).
+  // Zero laser cones: smooth soft shafts streaming down through conifer gaps past z > 2200 Q8m.
+  step forest_sunbeams_hdr24(ox: i32, oy: i32, oz: i32,
+                             dx: i32, dy: i32, dz: i32,
+                             hit_t: i32,
+                             sunx: i32, suny: i32, sunz: i32,
+                             cr: i32, cg: i32, cb: i32) -> fiber8<i32> {
+    if dz < 512 || dy < -1200 {
+      pack8_i32(cr, cg, cb, 0, 0, 0, 0, 0)
+    } else {
+      let max_t = if hit_t >= 0 { min(hit_t, 7200) } else { 7200 };
+      if max_t < 1800 {
+        pack8_i32(cr, cg, cb, 0, 0, 0, 0, 0)
+      } else {
+        // Mie-like forward scatter preference toward upper forest canopy sun angle
+        let cos_s = clamp((dx * sunx + dy * suny + dz * sunz) >> 12, 0, 4096);
+        let phase = 64 + ((cos_s * cos_s) >> 17);
+        // 3 stratified mid-valley canopy shaft samples aligned along diagonal sun direction
+        let t0 = 2200;
+        let t1 = 3600;
+        let t2 = 5200;
+        let p0x = ox + ((dx * t0) >> 12); let p0y = oy + ((dy * t0) >> 12); let p0z = oz + ((dz * t0) >> 12);
+        let s0 = if t0 < max_t && p0z > 2400 && p0y > -120 {
+          let gap = fbm2_q8((p0x - (p0y >> 1)) >> 3, (p0z >> 4) + 71);
+          clamp((gap - 134) * 2, 0, 140)
+        } else { 0 };
+        let p1x = ox + ((dx * t1) >> 12); let p1y = oy + ((dy * t1) >> 12); let p1z = oz + ((dz * t1) >> 12);
+        let s1 = if t1 < max_t && p1z > 2600 && p1y > -80 {
+          let gap = fbm2_q8((p1x - (p1y >> 1)) >> 3, (p1z >> 4) + 193);
+          clamp((gap - 130) * 2, 0, 150)
+        } else { 0 };
+        let p2x = ox + ((dx * t2) >> 12); let p2y = oy + ((dy * t2) >> 12); let p2z = oz + ((dz * t2) >> 12);
+        let s2 = if t2 < max_t && p2z > 3000 && p2y > 0 {
+          let gap = fbm2_q8((p2x - (p2y >> 1)) >> 3, (p2z >> 4) + 317);
+          clamp((gap - 126) * 2, 0, 160)
+        } else { 0 };
+        let shaft = (((s0 + s1 + s2) * phase) >> 10);
+        if shaft <= 2 {
+          pack8_i32(cr, cg, cb, 0, 0, 0, 0, 0)
+        } else {
+          // Warm golden-cream Pacific Northwest morning mist sunbeam in-scatter (subtle, atmospheric!)
+          let add_r = (shaft * 14);
+          let add_g = (shaft * 12);
+          let add_b = (shaft * 8);
+          pack8_i32(cr + add_r, cg + add_g, cb + add_b, shaft, 0, 0, 0, 0)
         }
       }
     }
