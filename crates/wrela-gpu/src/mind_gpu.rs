@@ -1387,13 +1387,17 @@ impl MindGpuEngine {
             label: Some(&format!("wrela-agent-{}-e8-codes", spec.agent_id)),
             size: weights_bytes.max(8),
             mapped_at_creation: false,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
         });
         let scales_buf = self.ctx.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some(&format!("wrela-agent-{}-e8-scales", spec.agent_id)),
             size: scales_bytes.max(4),
             mapped_at_creation: false,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
         });
         let biases_buf = self.ctx.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some(&format!("wrela-agent-{}-e8-biases", spec.agent_id)),
@@ -3142,6 +3146,126 @@ impl ParADGpuTrainer {
         &self.ctx.info
     }
 
+    pub fn context(&self) -> &GpuContext {
+        &self.ctx
+    }
+
+    /// Upload `(master_w, momentum)` into an existing reusable `ParADTrainerSlab`
+    /// without reallocating any GPU buffers (zeroing `grad_w`).
+    pub fn load_weights_opt(
+        &self,
+        slab: &ParADTrainerSlab,
+        master_w: &[i32],
+        momentum: &[i32],
+    ) -> Result<(), GpuError> {
+        let n_w = slab.cfg.weight_count();
+        if master_w.len() != n_w || momentum.len() != n_w {
+            return Err(GpuError::InvalidLayout(format!(
+                "load_weights_opt expected master_w & momentum of len {n_w} (got {}, {})",
+                master_w.len(),
+                momentum.len()
+            )));
+        }
+        let mut buf = vec![0i32; 3 * n_w];
+        buf[0..n_w].copy_from_slice(master_w);
+        buf[n_w..2 * n_w].copy_from_slice(momentum);
+        self.ctx
+            .queue
+            .write_buffer(&slab.weights_opt_buf, 0, &i32_slice_to_le_bytes(&buf));
+        Ok(())
+    }
+
+    fn check_e8_sync_compat(
+        slab: &ParADTrainerSlab,
+        dst_e8: &E8BlockSlab,
+        expert_id: usize,
+    ) -> Result<(u64, u64, u64, u64), GpuError> {
+        if dst_e8.spec.out_dim != slab.cfg.out_dim || dst_e8.spec.in_dim != slab.cfg.in_dim {
+            return Err(GpuError::InvalidLayout(format!(
+                "E8 sync dim mismatch: trainer ({}x{}) vs E8BlockSlab ({}x{})",
+                slab.cfg.out_dim, slab.cfg.in_dim, dst_e8.spec.out_dim, dst_e8.spec.in_dim
+            )));
+        }
+        if expert_id >= dst_e8.spec.num_experts {
+            return Err(GpuError::InvalidLayout(format!(
+                "E8 sync expert_id {expert_id} >= num_experts {}",
+                dst_e8.spec.num_experts
+            )));
+        }
+        let n_w = slab.cfg.weight_count();
+        if n_w % 16 != 0 {
+            return Err(GpuError::InvalidLayout(
+                "E8 sync requires out_dim*in_dim % 16 == 0".into(),
+            ));
+        }
+        let codes_bytes = n_w as u64; // 1 byte per i8 code
+        let scales_bytes = ((n_w / 8) * 2) as u64; // 1 u16 scale per 8 weights
+        let codes_off = (expert_id as u64) * codes_bytes;
+        let scales_off = (expert_id as u64) * scales_bytes;
+        Ok((codes_off, codes_bytes, scales_off, scales_bytes))
+    }
+
+    /// Execute `e8_requant_main` and GPU-to-GPU copy the resulting `2*E8` codes
+    /// and scales directly into `dst_e8` at `expert_id` (zero CPU round-trip).
+    pub fn requant_and_sync_e8(
+        &self,
+        slab: &ParADTrainerSlab,
+        dst_e8: &E8BlockSlab,
+        expert_id: usize,
+    ) -> Result<(), GpuError> {
+        let (codes_off, codes_bytes, scales_off, scales_bytes) =
+            Self::check_e8_sync_compat(slab, dst_e8, expert_id)?;
+        let wg_e8 = ((slab.cfg.weight_count() / 16) as u32).div_ceil(64);
+        let mut enc = self
+            .ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("parad_requant_sync_e8"),
+            });
+        {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("e8_requant_main"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.e8_pipe);
+            pass.set_bind_group(0, &slab.bind_group, &[]);
+            pass.dispatch_workgroups(wg_e8, 1, 1);
+        }
+        enc.copy_buffer_to_buffer(&slab.e8_codes_buf, 0, &dst_e8.weights_buf, codes_off, codes_bytes);
+        enc.copy_buffer_to_buffer(&slab.e8_scales_buf, 0, &dst_e8.scales_buf, scales_off, scales_bytes);
+        self.ctx.queue.submit(Some(enc.finish()));
+        let _ = self.ctx.device.poll(wgpu::Maintain::Wait);
+        Ok(())
+    }
+
+    /// Execute one complete 4-pass batched GPU `ParAD` training step AND GPU-to-GPU
+    /// copy the re-quantized `2*E8` weights directly into `dst_e8` at `expert_id` in
+    /// ONE single command buffer submission (zero intermediate CPU readbacks).
+    pub fn train_step_and_sync_e8(
+        &self,
+        slab: &mut ParADTrainerSlab,
+        dst_e8: &E8BlockSlab,
+        expert_id: usize,
+        seq_inputs: &[i32],
+        seq_targets: &[i32],
+    ) -> Result<(), GpuError> {
+        let (codes_off, codes_bytes, scales_off, scales_bytes) =
+            Self::check_e8_sync_compat(slab, dst_e8, expert_id)?;
+        self.upload_batch(slab, seq_inputs, seq_targets)?;
+        let mut enc = self
+            .ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("parad_train_step_sync_e8"),
+            });
+        self.encode_full_step(&mut enc, slab);
+        enc.copy_buffer_to_buffer(&slab.e8_codes_buf, 0, &dst_e8.weights_buf, codes_off, codes_bytes);
+        enc.copy_buffer_to_buffer(&slab.e8_scales_buf, 0, &dst_e8.scales_buf, scales_off, scales_bytes);
+        self.ctx.queue.submit(Some(enc.finish()));
+        let _ = self.ctx.device.poll(wgpu::Maintain::Wait);
+        Ok(())
+    }
+
     pub fn create_slab(
         &self,
         cfg: ParADTrainerConfig,
@@ -3878,6 +4002,584 @@ pub fn parad_train_step_cpu_ref(
         e8_scales,
         loss_out,
         total_loss,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Phase 45 (Wave 2A M12): Large Sparse Top-2 `2*E8` MoE GPU Trainer
+// (Supports `3m` / `22m` / `500m` / `2b` tiled/streaming VRAM residency!)
+// ---------------------------------------------------------------------------
+
+impl MindGpuEngine {
+    /// Allocate an isolated zero-initialized `E8BlockSlab` directly in GPU VRAM
+    /// without staging a large temporary CPU `Vec<i8>` (ideal for `500m`/`2b`
+    /// sparse MoE layers with `56–96` experts).
+    pub fn create_e8_slab_zeroed(
+        &self,
+        spec: AgentSlabSpec,
+        max_batch: usize,
+    ) -> Result<E8BlockSlab, GpuError> {
+        if spec.num_experts == 0 || spec.out_dim == 0 || spec.in_dim == 0 || spec.in_dim % 16 != 0 {
+            return Err(GpuError::InvalidLayout(
+                "create_e8_slab_zeroed requires num_experts>0, out_dim>0, in_dim>0 and in_dim % 16 == 0"
+                    .into(),
+            ));
+        }
+        if max_batch == 0 {
+            return Err(GpuError::InvalidLayout("max_batch must be >= 1".into()));
+        }
+        let total_elems = spec.total_params();
+        let weights_bytes = total_elems as u64;
+        let scales_bytes = ((total_elems / 8) * 2) as u64;
+        let biases_bytes = ((spec.num_experts * spec.out_dim) * 4) as u64;
+        let lim = self.ctx.limits();
+        if weights_bytes > lim.max_storage_buffer_binding_size as u64
+            || weights_bytes > lim.max_buffer_size
+        {
+            return Err(GpuError::InvalidLayout(format!(
+                "agent {} zeroed E8 slab ({} bytes) exceeds device storage limit ({})",
+                spec.agent_id, weights_bytes, lim.max_storage_buffer_binding_size
+            )));
+        }
+        let weights_buf = self.ctx.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(&format!("wrela-agent-{}-e8-codes-zero", spec.agent_id)),
+            size: weights_bytes.max(8),
+            mapped_at_creation: false,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
+        });
+        let scales_buf = self.ctx.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(&format!("wrela-agent-{}-e8-scales-zero", spec.agent_id)),
+            size: scales_bytes.max(4),
+            mapped_at_creation: false,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
+        });
+        let biases_buf = self.ctx.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(&format!("wrela-agent-{}-e8-biases-zero", spec.agent_id)),
+            size: biases_bytes.max(4),
+            mapped_at_creation: false,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        });
+        let input_buf = self.ctx.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(&format!("wrela-agent-{}-e8-input", spec.agent_id)),
+            size: ((max_batch * spec.in_dim) as u64 * 4).max(4),
+            mapped_at_creation: false,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        });
+        let batch_experts_buf = self.ctx.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(&format!("wrela-agent-{}-e8-experts", spec.agent_id)),
+            size: (max_batch as u64 * 4).max(4),
+            mapped_at_creation: false,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        });
+        let cfg_buf = self.ctx.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(&format!("wrela-agent-{}-e8-cfg", spec.agent_id)),
+            size: 32,
+            mapped_at_creation: false,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let output_bytes = ((max_batch * spec.out_dim) as u64 * 4).max(4);
+        let output_buf = self.ctx.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(&format!("wrela-agent-{}-e8-output", spec.agent_id)),
+            size: output_bytes,
+            mapped_at_creation: false,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        });
+        let staging_buf = self.ctx.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(&format!("wrela-agent-{}-e8-staging", spec.agent_id)),
+            size: output_bytes,
+            mapped_at_creation: false,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        });
+        let bind_group = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some(&format!("wrela-agent-{}-e8-bg", spec.agent_id)),
+            layout: &self.e8_bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: weights_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: scales_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: biases_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: input_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: batch_experts_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: cfg_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: output_buf.as_entire_binding(),
+                },
+            ],
+        });
+        Ok(E8BlockSlab {
+            spec,
+            max_batch,
+            slab_hash: 0,
+            weights_bytes,
+            scales_bytes,
+            weights_buf,
+            scales_buf,
+            biases_buf,
+            input_buf,
+            batch_experts_buf,
+            cfg_buf,
+            output_buf,
+            staging_buf,
+            bind_group,
+        })
+    }
+
+    /// Read back one expert's packed `(e8_codes, e8_scales)` slice directly from
+    /// an `E8BlockSlab` in GPU VRAM (for compact streaming `2*E8` checkpoint export).
+    pub fn read_e8_expert_packed(
+        &self,
+        slab: &E8BlockSlab,
+        expert_id: usize,
+    ) -> Result<(Vec<u32>, Vec<u32>), GpuError> {
+        if expert_id >= slab.spec.num_experts {
+            return Err(GpuError::InvalidLayout(format!(
+                "read_e8_expert_packed expert_id {expert_id} >= num_experts {}",
+                slab.spec.num_experts
+            )));
+        }
+        let n_w = slab.spec.out_dim * slab.spec.in_dim;
+        if n_w % 16 != 0 {
+            return Err(GpuError::InvalidLayout(
+                "read_e8_expert_packed requires out_dim*in_dim % 16 == 0".into(),
+            ));
+        }
+        let codes_bytes = n_w as u64;
+        let scales_bytes = ((n_w / 8) * 2) as u64;
+        let codes_off = (expert_id as u64) * codes_bytes;
+        let scales_off = (expert_id as u64) * scales_bytes;
+
+        let read_slice = |src: &wgpu::Buffer, off: u64, size: u64| -> Result<Vec<u32>, GpuError> {
+            let staging = self.ctx.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("e8_expert_read_staging"),
+                size,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let mut enc = self
+                .ctx
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("e8_expert_read_copy"),
+                });
+            enc.copy_buffer_to_buffer(src, off, &staging, 0, size);
+            self.ctx.queue.submit(Some(enc.finish()));
+            let raw = map_and_read_buffer(&self.ctx.device, &staging, size)?;
+            Ok(raw
+                .chunks_exact(4)
+                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect())
+        };
+        let codes = read_slice(&slab.weights_buf, codes_off, codes_bytes)?;
+        let scales = read_slice(&slab.scales_buf, scales_off, scales_bytes)?;
+        Ok((codes, scales))
+    }
+}
+
+/// Pure-integer deterministic Top-2 Sparse MoE router matching `PredLang.moe_top2_route`.
+/// Returns `([best_expert, second_expert], [w0_q8, w1_q8])` with `w0_q8 + w1_q8 == 256`.
+pub fn sparse_top2_route_experts(
+    router_w: &[i32],
+    num_experts: usize,
+    in_dim: usize,
+    x_summary: &[i32],
+) -> ([usize; 2], [i32; 2]) {
+    assert!(num_experts >= 2, "sparse_top2_route_experts requires num_experts >= 2");
+    assert_eq!(router_w.len(), num_experts * in_dim);
+    assert_eq!(x_summary.len(), in_dim);
+    let mut scores = vec![0i64; num_experts];
+    for e in 0..num_experts {
+        let row = &router_w[e * in_dim..(e + 1) * in_dim];
+        let mut acc = 0i64;
+        for c in 0..in_dim {
+            acc += (row[c] as i64) * (x_summary[c] as i64);
+        }
+        scores[e] = (acc >> 10).abs().max(1);
+    }
+    let mut best = 0usize;
+    for e in 1..num_experts {
+        if scores[e] > scores[best] {
+            best = e;
+        }
+    }
+    let mut second = if best == 0 { 1 } else { 0 };
+    for e in 0..num_experts {
+        if e != best && scores[e] > scores[second] {
+            second = e;
+        }
+    }
+    let denom = (scores[best] + scores[second]).max(1);
+    let w0 = (((scores[best] << 8) / denom) as i32).clamp(128, 255);
+    let w1 = 256 - w0;
+    ([best, second], [w0, w1])
+}
+
+/// Configuration for a tiled/streaming Sparse Top-2 `2*E8` MoE GPU trainer
+/// supporting `3m`, `22m`, `500m` (`56` experts × `1024×512`), and `2b`
+/// (`96` experts × `1024×768`) layers cleanly inside bounded VRAM.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SparseMoEParADConfig {
+    pub agent_id: u32,
+    pub layer_idx: u32,
+    pub num_experts: usize,
+    pub out_dim: usize,
+    pub in_dim: usize,
+    pub batch_size: usize,
+    pub seq_len: usize,
+    pub a_q15: i32,
+    pub b_q15: i32,
+    pub huber_delta: i32,
+    pub lr_q12: i32,
+    pub beta_q12: i32,
+    pub wd_shift: i32,
+    pub max_abs_w: i32,
+    pub seed: u64,
+}
+
+impl SparseMoEParADConfig {
+    pub fn to_parad_cfg(&self) -> ParADTrainerConfig {
+        ParADTrainerConfig {
+            agent_id: self.agent_id,
+            out_dim: self.out_dim,
+            in_dim: self.in_dim,
+            batch_size: self.batch_size,
+            seq_len: self.seq_len,
+            a_q15: self.a_q15,
+            b_q15: self.b_q15,
+            huber_delta: self.huber_delta,
+            lr_q12: self.lr_q12,
+            beta_q12: self.beta_q12,
+            wd_shift: self.wd_shift,
+            max_abs_w: self.max_abs_w,
+        }
+    }
+
+    pub fn expert_weight_count(&self) -> usize {
+        self.out_dim * self.in_dim
+    }
+
+    pub fn total_layer_weights(&self) -> usize {
+        self.num_experts * self.out_dim * self.in_dim
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SparseStepReceipt {
+    pub routed_experts: [usize; 2],
+    pub route_weights_q8: [i32; 2],
+    pub total_loss: i64,
+    pub active_expert_weights: usize,
+    pub total_layer_weights: usize,
+    pub gpu_step_us: u64,
+}
+
+/// Deterministic pure-integer expert initialization (zero floats, zero large allocations
+/// for untouched experts in `500m`/`2b` streaming mode).
+pub fn deterministic_expert_master_w(seed: u64, layer_idx: u32, expert_id: usize, len: usize) -> Vec<i32> {
+    let mut s = seed
+        ^ ((layer_idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+        ^ ((expert_id as u64 + 1).wrapping_mul(0xBF58_476D_1CE4_E5B9));
+    let mut out = Vec::with_capacity(len);
+    for _ in 0..len {
+        s = s.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = s;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        // Zero-mean triangular sample in [-256, 256] (Q10)
+        let a = (z % 257) as i32;
+        let b = ((z >> 16) % 257) as i32;
+        out.push(a - b);
+    }
+    out
+}
+
+/// Tiled/Streaming Sparse Top-2 `2*E8` MoE GPU Trainer combining:
+/// - Lean-compiled zero-float `ParADGpuTrainer` (`cartridges/std/mind_trainer.Wrela`)
+/// - Reusable active-slot VRAM training buffers (only `2` dense slots regardless of `num_experts`!)
+/// - Full `num_experts` GPU-resident `E8BlockSlab` updated in-place via GPU-to-GPU copy
+///   (zero CPU round-trip between training & `MIND_E8_MATVEC_WGSL` inference!).
+pub struct SparseExpertParADTrainer {
+    pub cfg: SparseMoEParADConfig,
+    trainer: ParADGpuTrainer,
+    engine: MindGpuEngine,
+    e8_slab: E8BlockSlab,
+    active_slots: [ParADTrainerSlab; 2],
+    router_w: Vec<i32>,
+    /// Lazy per-expert dense `(master_w, momentum)` backing for streaming VRAM residency.
+    /// Untouched experts consume zero host dense RAM until routed!
+    expert_state: std::collections::BTreeMap<usize, (Vec<i32>, Vec<i32>)>,
+}
+
+impl SparseExpertParADTrainer {
+    pub fn new(
+        ctx: GpuContext,
+        wgsl_source: &str,
+        cfg: SparseMoEParADConfig,
+        max_infer_batch: usize,
+    ) -> Result<Self, GpuError> {
+        let p_cfg = cfg.to_parad_cfg();
+        p_cfg.validate()?;
+        if cfg.num_experts < 2 {
+            return Err(GpuError::InvalidLayout(
+                "SparseExpertParADTrainer requires num_experts >= 2".into(),
+            ));
+        }
+        let trainer = ParADGpuTrainer::new(ctx.clone(), wgsl_source)?;
+        let engine = MindGpuEngine::new(ctx)?;
+        let slab_spec = AgentSlabSpec {
+            agent_id: cfg.agent_id,
+            num_experts: cfg.num_experts,
+            out_dim: cfg.out_dim,
+            in_dim: cfg.in_dim,
+        };
+        let e8_slab = engine.create_e8_slab_zeroed(slab_spec, max_infer_batch.max(1))?;
+        let zeros = vec![0i32; cfg.expert_weight_count()];
+        let slot0 = trainer.create_slab(p_cfg, &zeros)?;
+        let slot1 = trainer.create_slab(p_cfg, &zeros)?;
+        let router_w = deterministic_expert_master_w(
+            cfg.seed ^ 0x524F_5554_4552_3132,
+            cfg.layer_idx,
+            0,
+            cfg.num_experts * cfg.in_dim,
+        );
+        Ok(Self {
+            cfg,
+            trainer,
+            engine,
+            e8_slab,
+            active_slots: [slot0, slot1],
+            router_w,
+            expert_state: std::collections::BTreeMap::new(),
+        })
+    }
+
+    pub fn adapter_info(&self) -> &GpuDeviceInfo {
+        self.trainer.adapter_info()
+    }
+
+    pub fn e8_slab(&self) -> &E8BlockSlab {
+        &self.e8_slab
+    }
+
+    pub fn touched_experts(&self) -> usize {
+        self.expert_state.len()
+    }
+
+    pub fn ensure_expert_state(&mut self, expert_id: usize) -> (&[i32], &[i32]) {
+        let len = self.cfg.expert_weight_count();
+        let seed = self.cfg.seed;
+        let layer_idx = self.cfg.layer_idx;
+        let entry = self.expert_state.entry(expert_id).or_insert_with(|| {
+            (
+                deterministic_expert_master_w(seed, layer_idx, expert_id, len),
+                vec![0i32; len],
+            )
+        });
+        (&entry.0, &entry.1)
+    }
+
+    /// Explicitly seed an expert's dense `(master_w, momentum)` and sync its `2*E8`
+    /// codes & scales directly into the GPU `E8BlockSlab`.
+    pub fn seed_expert(
+        &mut self,
+        expert_id: usize,
+        master_w: Vec<i32>,
+        momentum: Vec<i32>,
+    ) -> Result<(), GpuError> {
+        let len = self.cfg.expert_weight_count();
+        if expert_id >= self.cfg.num_experts || master_w.len() != len || momentum.len() != len {
+            return Err(GpuError::InvalidLayout(
+                "seed_expert invalid expert_id or buffer length".into(),
+            ));
+        }
+        self.trainer
+            .load_weights_opt(&self.active_slots[0], &master_w, &momentum)?;
+        self.trainer
+            .requant_and_sync_e8(&self.active_slots[0], &self.e8_slab, expert_id)?;
+        self.expert_state.insert(expert_id, (master_w, momentum));
+        Ok(())
+    }
+
+    /// Route the batch with the deterministic pure-integer Top-2 router, then run
+    /// our Lean-compiled GPU `ParAD` BPTT + 3-step Q15 Newton-Schulz Integer-Muon +
+    /// `2*E8` re-quantization + GPU-to-GPU `E8BlockSlab` sync on ONLY the 2 active
+    /// experts (`2 / num_experts` sparse compute!).
+    pub fn train_routed_step(
+        &mut self,
+        seq_inputs: &[i32],
+        seq_targets: &[i32],
+        lr_override: Option<i32>,
+    ) -> Result<SparseStepReceipt, GpuError> {
+        let d_in = self.cfg.in_dim;
+        let bt = self.cfg.batch_size * self.cfg.seq_len;
+        if seq_inputs.len() != bt * d_in {
+            return Err(GpuError::InvalidLayout(format!(
+                "seq_inputs len {} != {}",
+                seq_inputs.len(),
+                bt * d_in
+            )));
+        }
+        // Deterministic integer batch summary for Top-2 routing
+        let mut x_summary = vec![0i32; d_in];
+        for c in 0..d_in {
+            let mut acc = 0i64;
+            for s in 0..bt {
+                acc += seq_inputs[s * d_in + c] as i64;
+            }
+            x_summary[c] = (acc / (bt as i64)).clamp(-32768, 32767) as i32;
+        }
+        let (routed, route_w) = sparse_top2_route_experts(
+            &self.router_w,
+            self.cfg.num_experts,
+            d_in,
+            &x_summary,
+        );
+
+        let mut step_cfg = self.cfg.to_parad_cfg();
+        if let Some(lr) = lr_override {
+            step_cfg.lr_q12 = lr;
+        }
+        let t0 = Instant::now();
+        let mut total_loss = 0i64;
+        for (slot_idx, &exp_id) in routed.iter().enumerate() {
+            let len = self.cfg.expert_weight_count();
+            let seed = self.cfg.seed;
+            let layer_idx = self.cfg.layer_idx;
+            let (m_w, mom) = self.expert_state.entry(exp_id).or_insert_with(|| {
+                (
+                    deterministic_expert_master_w(seed, layer_idx, exp_id, len),
+                    vec![0i32; len],
+                )
+            });
+            self.trainer
+                .load_weights_opt(&self.active_slots[slot_idx], m_w, mom)?;
+            if self.active_slots[slot_idx].cfg != step_cfg {
+                self.active_slots[slot_idx].cfg = step_cfg;
+                let cfg_bytes = u32_slice_to_le_bytes(&step_cfg.to_uniform_words());
+                self.trainer
+                    .ctx
+                    .queue
+                    .write_buffer(&self.active_slots[slot_idx].cfg_buf, 0, &cfg_bytes);
+            }
+            self.trainer.train_step_and_sync_e8(
+                &mut self.active_slots[slot_idx],
+                &self.e8_slab,
+                exp_id,
+                seq_inputs,
+                seq_targets,
+            )?;
+            let rb = self.trainer.readback(&self.active_slots[slot_idx])?;
+            total_loss += (rb.total_loss * (route_w[slot_idx] as i64)) >> 8;
+            *m_w = rb.master_w;
+            *mom = rb.momentum;
+        }
+        let gpu_step_us = t0.elapsed().as_micros() as u64;
+        Ok(SparseStepReceipt {
+            routed_experts: routed,
+            route_weights_q8: route_w,
+            total_loss,
+            active_expert_weights: 2 * self.cfg.expert_weight_count(),
+            total_layer_weights: self.cfg.total_layer_weights(),
+            gpu_step_us,
+        })
+    }
+
+    /// Evaluate routed Top-2 sequence loss strictly READ-ONLY on GPU (zero weight,
+    /// momentum, or weight-decay mutation!).
+    pub fn eval_routed_loss_only(
+        &mut self,
+        seq_inputs: &[i32],
+        seq_targets: &[i32],
+    ) -> Result<i64, GpuError> {
+        let d_in = self.cfg.in_dim;
+        let bt = self.cfg.batch_size * self.cfg.seq_len;
+        if seq_inputs.len() != bt * d_in {
+            return Err(GpuError::InvalidLayout(format!(
+                "eval_routed_loss_only seq_inputs len {} != {}",
+                seq_inputs.len(),
+                bt * d_in
+            )));
+        }
+        let mut x_summary = vec![0i32; d_in];
+        for c in 0..d_in {
+            let mut acc = 0i64;
+            for s in 0..bt {
+                acc += seq_inputs[s * d_in + c] as i64;
+            }
+            x_summary[c] = (acc / (bt as i64)).clamp(-32768, 32767) as i32;
+        }
+        let (routed, route_w) = sparse_top2_route_experts(
+            &self.router_w,
+            self.cfg.num_experts,
+            d_in,
+            &x_summary,
+        );
+        let len = self.cfg.expert_weight_count();
+        let seed = self.cfg.seed;
+        let layer_idx = self.cfg.layer_idx;
+        let mut total_loss = 0i64;
+        for (slot_idx, &exp_id) in routed.iter().enumerate() {
+            let (m_w, mom) = match self.expert_state.get(&exp_id) {
+                Some((w, m)) => (w.clone(), m.clone()),
+                None => (
+                    deterministic_expert_master_w(seed, layer_idx, exp_id, len),
+                    vec![0i32; len],
+                ),
+            };
+            self.trainer
+                .load_weights_opt(&self.active_slots[slot_idx], &m_w, &mom)?;
+            let loss = self.trainer.eval_loss_only(
+                &self.active_slots[slot_idx],
+                seq_inputs,
+                seq_targets,
+            )?;
+            total_loss += (loss * (route_w[slot_idx] as i64)) >> 8;
+        }
+        Ok(total_loss)
+    }
+
+    /// Execute live `2*E8` inference directly on the GPU `E8BlockSlab` that was updated
+    /// in-place by `train_routed_step` (zero CPU weight re-upload!).
+    pub fn infer_e8_batch(
+        &self,
+        expert_ids: &[u32],
+        x_q12: &[i32],
+        apply_relu: bool,
+    ) -> Result<Vec<i32>, GpuError> {
+        self.engine
+            .e8_matvec_q12_batch(&self.e8_slab, expert_ids, x_q12, apply_relu)
+    }
+
+    pub fn read_expert_e8_packed(&self, expert_id: usize) -> Result<(Vec<u32>, Vec<u32>), GpuError> {
+        self.engine.read_e8_expert_packed(&self.e8_slab, expert_id)
+    }
+
+    pub fn expert_master_and_mom(&self, expert_id: usize) -> Option<(&[i32], &[i32])> {
+        self.expert_state
+            .get(&expert_id)
+            .map(|(w, m)| (w.as_slice(), m.as_slice()))
     }
 }
 
