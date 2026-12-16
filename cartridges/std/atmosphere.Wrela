@@ -1,0 +1,22 @@
+// Phase 40 P4/P10: Orographic mountain condensation, rain shadow, and
+// conservative column moisture exchange on the cubed sphere.
+module Atmosphere {
+  // Orographic condensation when moist air ascends terrain (surf_elev > upwind_surf_elev).
+  // Depleting column vapour on the windward slope naturally creates a dry
+  // leeward rain shadow while strictly conserving vapour + surface water.
+  step orographic_rain(vapour: i32, surf_elev: i32, upwind_surf_elev: i32, insolation: i32) -> i32 {
+    let lift = clamp(surf_elev - upwind_surf_elev, 0, 256);
+    let base_sat = 50 + (insolation >> 5) - (lift >> 2);
+    let excess = clamp(vapour - clamp(base_sat, 8, 64), 0, vapour);
+    let cond_rate = if lift >= 25 { (excess + 1) >> 1 } else { 0 };
+    clamp(cond_rate, 0, clamp(vapour, 0, 4))
+  }
+
+  // Solar-driven surface evaporation (conserved: water -> vapour), balancing orographic rain
+  // so global mean sea level remains steady while coastal tides move the shoreline.
+  step surface_evap(water: i32, vapour: i32, insolation: i32) -> i32 {
+    if water > 8 && insolation > 32 && vapour < 48 {
+      clamp(insolation >> 5, 0, min(water - 8, 48 - vapour))
+    } else { 0 }
+  }
+}
