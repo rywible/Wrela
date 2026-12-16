@@ -1,13 +1,16 @@
+//! **SUPERSEDED BY `neural_mill.rs` (Rule #214 — M3 Neural Graduation Landed at `8557773`)**
+//!
 //! "The Second Visit to the Mill" — Temporary Actor-Side Algorithmic EVOI Baseline,
 //! Calibrated Uncertainty, and Zero-Inherited-Mind `WaveScroll` Diagnostic Procedure Transfer
 //! (`DemonstratedSuccessorCompetence` under Changed Mechanism).
 //!
 //! **HONEST CLASSIFICATION (Quarantine & Graduation Ledger — Rule #214)**:
-//! - This module is a **temporary actor-side algorithmic Bayesian EVOI baseline** (calibrated
-//!   integer optical prototypes + exact integer EVOI scoring), **NOT** neural policy learning
-//!   inside `AgentMindV2`. Do NOT credit these results as learned neural competence.
-//! - Quarantined pending graduation into checked `.Wrela` mill physics (`FrontierWorld.Wrela`)
-//!   coupled with genuine neural policy & world-model learning inside `AgentMindV2` + `mind_gpu`.
+//! - **SUPERSEDED**: Neural Mill perception, world modeling, sensory prediction-error Curiosity,
+//!   Neural EVOI, and changed-mechanism `WaveScroll` transfer have graduated into genuine
+//!   3.25M-parameter pure-integer `AgentMindV2` learning in `crates/wrela-host/src/real_mind/neural_mill.rs`.
+//! - This module remains quarantined strictly as an algorithmic reference baseline and to keep
+//!   existing M2 regression tests passing until checked `.Wrela` `MillFrontier.Wrela` retires
+//!   `mill_ambiguity.rs`. Do NOT credit these results as learned neural competence.
 //!
 //! Strict permission & purity invariants:
 //! - Operates EXCLUSIVELY through `PermittedObservation -> MillAction` (and public non-privileged

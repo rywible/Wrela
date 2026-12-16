@@ -20,8 +20,8 @@ use crate::dialogue_channel::{
     MAX_UTTERANCE_TOKENS, TOKEN_ARTICULATION_HEAT_MJ, UTTERANCE_INIT_HEAT_MJ,
 };
 use crate::real_mind::backbone::{
-    clamp_i16, MindAccounting, MindConfig, MAX_UTT_LEN, SENSORY_GRID_DIM, SENSORY_POINT_DIM,
-    SENSORY_PROPRIO_DIM, SENSORY_RAY_DIM,
+    clamp_i16, MindAccounting, MindConfig, MoeLayerDispatcher, MAX_UTT_LEN, SENSORY_GRID_DIM,
+    SENSORY_POINT_DIM, SENSORY_PROPRIO_DIM, SENSORY_RAY_DIM,
 };
 use crate::real_mind::grounding_world::{TOK_BOS, TOK_EOS};
 use crate::real_mind::{BlanketEnforcedResident, SensoryPacket};
@@ -79,6 +79,21 @@ impl RealMindDialogueResident {
 
     pub fn teaching_turns(&self) -> usize {
         self.teaching_turns
+    }
+
+    /// Attach or detach a direct pure-integer `MoeLayerDispatcher` (e.g., Apple M4 Metal / Vulkan
+    /// `RealMindGpuResident`) onto the underlying 3.25M-param `BlanketEnforcedResident` so awake
+    /// forward ticks, Online E-Prop updates, and Sleep BPTT run with zero duplicate CPU MoE work!
+    pub fn set_moe_dispatcher(&mut self, dispatcher: Option<Box<dyn MoeLayerDispatcher>>) {
+        self.mind.set_moe_dispatcher(dispatcher);
+    }
+
+    pub fn take_moe_dispatcher(&mut self) -> Option<Box<dyn MoeLayerDispatcher>> {
+        self.mind.take_moe_dispatcher()
+    }
+
+    pub fn has_moe_dispatcher(&self) -> bool {
+        self.mind.has_moe_dispatcher()
     }
 
     /// Intern a physically heard acoustic token into the resident's dynamic `16..240` vocab range.
