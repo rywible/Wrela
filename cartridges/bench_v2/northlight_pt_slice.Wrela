@@ -204,14 +204,25 @@ world NorthlightPtSlice {
     let w3 = Valley__water[i3];
     let w_max = max(max(w0, w1), max(w2, w3));
     let wd_raw = if w_max > 0 { water_above_exact(g0, g1, g2, g3, w0, w1, w2, w3, u, v, ground) } else { 0 };
-    // 100% C1-continuous irregular wet-bank micro-relief (ZERO cell-edge step seams, independent of flow_speed!)
-    // breaks up thin shoreline puddles while preserving deep flowing river channel lake-at-rest!
-    let wd = if wd_raw > 0 && wd_raw <= 30 {
-      let micro_rel = ((Cinema__fbm2_q8(gx >> 1, gz >> 1) * 3) + Cinema__vnoise2_q8(gx << 1, gz << 1)) >> 6;
-      let margin_w = clamp((30 - wd_raw) * 9, 0, 256);
-      max(0, wd_raw - (((micro_rel + 10) * margin_w) >> 8))
+    // 100% C1-continuous irregular wet-bank micro-relief (ZERO cell-edge step seams, independent of flow_speed!):
+    //   - Gentle 0..2 cm cobble micro-relief along main river margin (wd_raw <= 12) keeps the entire sparkling river full!
+    //   - Smoothly drains the shallow stagnant runoff swale beside the left terrace apron (x < -120, z < 2850) into
+    //     natural damp mossy wet-bank gravel (eliminating the far-left smooth oval puddle cleanly!).
+    let swale_x = clamp((-120 - x) >> 1, 0, 256);
+    let swale_z = clamp((2850 - z) >> 1, 0, 256);
+    let swale_w = (swale_x * swale_z) >> 8;
+    let wd_swale = if swale_w > 0 && wd_raw > 0 && wd_raw <= 64 {
+      let sw_rel = ((Cinema__fbm2_q8(gx >> 1, gz >> 1) * 3) + Cinema__vnoise2_q8(gx << 1, gz << 1)) >> 5;
+      max(0, wd_raw - (((sw_rel + 36) * swale_w) >> 8))
     } else {
       wd_raw
+    };
+    let wd = if wd_swale > 0 && wd_swale <= 12 {
+      let micro_rel = ((Cinema__fbm2_q8(gx >> 1, gz >> 1) * 3) + Cinema__vnoise2_q8(gx << 1, gz << 1)) >> 7;
+      let margin_w = clamp((12 - wd_swale) * 22, 0, 256);
+      max(0, wd_swale - ((micro_rel * margin_w) >> 8))
+    } else {
+      wd_swale
     };
     let dgx = ((g1 - g0) * (1024 - v) + (g3 - g2) * v) >> 10;
     let dgz = ((g2 - g0) * (1024 - u) + (g3 - g1) * u) >> 10;
@@ -777,6 +788,7 @@ world NorthlightPtSlice {
     let wet_cap = (wet_cap_raw * clamp(w_lin * 24, 0, 256)) >> 8;
     let wet = if wd > 0 { 256 } else { max(wet_cap, clamp(w_lin * 6, 0, 140)) };
     let duff = bilerp(Valley__conifer_duff[i0], Valley__conifer_duff[i1], Valley__conifer_duff[i2], Valley__conifer_duff[i3], bu, bv);
+    let fir_d = bilerp(Valley__fir[i0], Valley__fir[i1], Valley__fir[i2], Valley__fir[i3], bu, bv);
     let grass_v = bilerp(Valley__grass[i0], Valley__grass[i1], Valley__grass[i2], Valley__grass[i3], bu, bv);
     let moss_v = bilerp(Valley__moss[i0], Valley__moss[i1], Valley__moss[i2], Valley__moss[i3], bu, bv);
     // Domain-warped 512x512 WPBR1 Poly Haven PBR sampling (breaks up ALL periodic tiling on open meadows!)
@@ -787,7 +799,8 @@ world NorthlightPtSlice {
     let v_q12 = ((gz * 5) + (macro_b << 2)) & 4095;
     let is_steep = ny0 < 3300 && wd <= 0 && wet < 48;
     let rock_slot = if is_steep && use_ext != 0 { 5 } else { 2 };
-    let canopy_duff = clamp((duff * 4) - (macro_a >> 2), 0, 200);
+    // Smooth terrain-conformed hillside conifer duff beneath fir canopies (replaces floating hillside discs!)
+    let canopy_duff = clamp((duff * 4) + (fir_d * 2) - (macro_a >> 2), 0, 212);
     let veg_slot = if use_ext != 0 { if canopy_duff > 96 { 3 } else { 6 } } else { 3 };
     let p_rock = sample_pbr_v7(pbr_a, use_ext, rock_slot, u_q12, v_q12);
     let p_veg = sample_pbr_v7(pbr_a, use_ext, veg_slot, u_q12, v_q12);
@@ -1174,7 +1187,7 @@ world NorthlightPtSlice {
     let sed = bilerp(Valley__suspended_sediment[i0], Valley__suspended_sediment[i1], Valley__suspended_sediment[i2], Valley__suspended_sediment[i3], bu, bv);
     // Physical multi-directional wave normal (maintains lively capillary ripples right into shallow margins!).
     let wf = Cinema__water_wave_field_q12(gx, gz, vx, vz, wx, wz, tick);
-    let shore_w = clamp(water_d * 28, 112, 256);
+    let shore_w = clamp(water_d * 28, 128, 256);
     let nx_raw = (lane8_i32(wf, 0) * shore_w) >> 8;
     let ny_raw = 4096 + (((lane8_i32(wf, 1) - 4096) * shore_w) >> 8);
     let nz_raw = (lane8_i32(wf, 2) * shore_w) >> 8;
@@ -1186,8 +1199,8 @@ world NorthlightPtSlice {
     // Exact Q12 Fresnel & Snell refraction (air -> water eta = 3072 = 1/1.333)
     let sn = Cinema__snell_refract_q12(dx, dy, dz, nx, ny, nz, 3072);
     let cos_i = lane8_i32(sn, 4);
-    // Smooth physical Beer-Lambert shoreline meniscus fade as water_d -> 0 (ZERO abrupt white/mirror rim!)
-    let men_a = clamp(water_d * 32, 0, 256);
+    // Smooth physical Beer-Lambert shoreline meniscus fade (crisp water reflections right to shallow riffle margins!)
+    let men_a = clamp(water_d * 24, 0, 256);
     let fres = (Cinema__fresnel_schlick_q12(cos_i, 82) * men_a) >> 8;
     let inv_f = 4096 - fres;
 
