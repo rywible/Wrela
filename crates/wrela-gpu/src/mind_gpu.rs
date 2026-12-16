@@ -3007,6 +3007,9 @@ pub struct ParADGpuTrainer {
     grad_pipe: wgpu::ComputePipeline,
     muon_pipe: wgpu::ComputePipeline,
     e8_pipe: wgpu::ComputePipeline,
+    ce_fwd_pipe: Option<wgpu::ComputePipeline>,
+    ce_softmax_pipe: Option<wgpu::ComputePipeline>,
+    ce_bwd_pipe: Option<wgpu::ComputePipeline>,
     pub audit_report: WgslAuditReport,
 }
 
@@ -3131,6 +3134,18 @@ impl ParADGpuTrainer {
         let grad_pipe = mk("grad_reduce_main");
         let muon_pipe = mk("muon_ortho_update_main");
         let e8_pipe = mk("e8_requant_main");
+        let has_ce = ["bptt_ce_fwd_main", "softmax_ce_256_main", "bptt_ce_bwd_main"]
+            .iter()
+            .all(|e| audit_report.entry_points.iter().any(|p| p == e));
+        let (ce_fwd_pipe, ce_softmax_pipe, ce_bwd_pipe) = if has_ce {
+            (
+                Some(mk("bptt_ce_fwd_main")),
+                Some(mk("softmax_ce_256_main")),
+                Some(mk("bptt_ce_bwd_main")),
+            )
+        } else {
+            (None, None, None)
+        };
         Ok(Self {
             ctx,
             bgl,
@@ -3138,6 +3153,9 @@ impl ParADGpuTrainer {
             grad_pipe,
             muon_pipe,
             e8_pipe,
+            ce_fwd_pipe,
+            ce_softmax_pipe,
+            ce_bwd_pipe,
             audit_report,
         })
     }
@@ -3290,7 +3308,8 @@ impl ParADGpuTrainer {
             });
         let in_elems = cfg.batch_size * cfg.seq_len * cfg.in_dim;
         let out_elems = cfg.batch_size * cfg.seq_len * cfg.out_dim;
-        let scratch_elems = 2 * out_elems + cfg.batch_size * cfg.out_dim;
+        let bt = cfg.batch_size * cfg.seq_len;
+        let scratch_elems = 2 * out_elems + 2 * bt + 2 * cfg.batch_size * cfg.out_dim;
         let seq_inputs_buf = self.ctx.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("parad_seq_inputs"),
             size: (in_elems * 4) as u64,
@@ -3691,6 +3710,588 @@ impl ParADGpuTrainer {
     pub fn slab_hash(&self, slab: &ParADTrainerSlab) -> Result<u64, GpuError> {
         Ok(self.readback(slab)?.fnv1a_hash())
     }
+
+    /// True if the compiled WGSL shader supports GPU-batched 256-byte Autoregressive
+    /// Softmax Cross-Entropy (`bptt_ce_fwd_main`, `softmax_ce_256_main`, `bptt_ce_bwd_main`).
+    pub fn supports_byte_ce(&self) -> bool {
+        self.ce_fwd_pipe.is_some() && self.ce_softmax_pipe.is_some() && self.ce_bwd_pipe.is_some()
+    }
+
+    fn upload_byte_ce_batch(
+        &self,
+        slab: &ParADTrainerSlab,
+        seq_inputs: &[i32],
+        target_bytes: &[u8],
+    ) -> Result<(), GpuError> {
+        let bt = slab.cfg.batch_size * slab.cfg.seq_len;
+        let exp_in = bt * slab.cfg.in_dim;
+        if slab.cfg.out_dim == 0 || slab.cfg.out_dim > 256 {
+            return Err(GpuError::InvalidLayout(format!(
+                "Byte-CE requires 1 <= out_dim <= 256 (got {})",
+                slab.cfg.out_dim
+            )));
+        }
+        if seq_inputs.len() != exp_in {
+            return Err(GpuError::InvalidLayout(format!(
+                "Byte-CE seq_inputs len {} != {}",
+                seq_inputs.len(),
+                exp_in
+            )));
+        }
+        if target_bytes.len() != bt {
+            return Err(GpuError::InvalidLayout(format!(
+                "Byte-CE target_bytes len {} != batch*seq ({bt})",
+                target_bytes.len()
+            )));
+        }
+        let tgt_i32: Vec<i32> = target_bytes.iter().map(|&b| b as i32).collect();
+        self.ctx
+            .queue
+            .write_buffer(&slab.seq_inputs_buf, 0, &i32_slice_to_le_bytes(seq_inputs));
+        self.ctx
+            .queue
+            .write_buffer(&slab.seq_targets_buf, 0, &i32_slice_to_le_bytes(&tgt_i32));
+        Ok(())
+    }
+
+    /// Execute one complete 6-pass GPU-batched TRUE Autoregressive 256-Byte Cross-Entropy
+    /// `ParAD` BPTT + 3-step Q15 Newton-Schulz Integer-Muon + direct `2*E8` re-quantization step!
+    /// (Single command buffer submission, zero intermediate CPU readbacks.)
+    pub fn train_step_byte_ce(
+        &self,
+        slab: &mut ParADTrainerSlab,
+        seq_inputs: &[i32],
+        target_bytes: &[u8],
+        theta_chunk_q12: i32,
+        lr_override: Option<i32>,
+    ) -> Result<ByteCeEvalReadback, GpuError> {
+        let (Some(ce_fwd), Some(ce_soft), Some(ce_bwd)) = (
+            self.ce_fwd_pipe.as_ref(),
+            self.ce_softmax_pipe.as_ref(),
+            self.ce_bwd_pipe.as_ref(),
+        ) else {
+            return Err(GpuError::InvalidLayout(
+                "ParAD WGSL does not include Byte-CE entry points".into(),
+            ));
+        };
+        let mut cfg = slab.cfg;
+        cfg.huber_delta = theta_chunk_q12.clamp(1, 65536);
+        if let Some(lr) = lr_override {
+            cfg.lr_q12 = lr;
+        }
+        slab.cfg = cfg;
+        let mut words = cfg.to_uniform_words();
+        words[11] = 1u32; // loss_mode = 1 (Autoregressive Byte-CE)
+        self.ctx
+            .queue
+            .write_buffer(&slab.cfg_buf, 0, &u32_slice_to_le_bytes(&words));
+        self.upload_byte_ce_batch(slab, seq_inputs, target_bytes)?;
+
+        let total_br = (cfg.batch_size * cfg.out_dim) as u32;
+        let bt = (cfg.batch_size * cfg.seq_len) as u32;
+        let wg_br = total_br.div_ceil(64);
+        let wg_x = (cfg.in_dim as u32).div_ceil(8);
+        let wg_y = (cfg.out_dim as u32).div_ceil(8);
+        let wg_e8 = ((cfg.weight_count() / 16) as u32).div_ceil(64);
+
+        let mut enc = self
+            .ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("parad_byte_ce_step"),
+            });
+        for (lbl, pipe, gx, gy) in [
+            ("bptt_ce_fwd_main", ce_fwd, wg_br, 1u32),
+            ("softmax_ce_256_main", ce_soft, bt, 1u32),
+            ("bptt_ce_bwd_main", ce_bwd, wg_br, 1u32),
+            ("grad_reduce_main", &self.grad_pipe, wg_x, wg_y),
+            ("muon_ortho_update_main", &self.muon_pipe, wg_x, wg_y),
+            ("e8_requant_main", &self.e8_pipe, wg_e8, 1u32),
+        ] {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some(lbl),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(pipe);
+            pass.set_bind_group(0, &slab.bind_group, &[]);
+            pass.dispatch_workgroups(gx, gy, 1);
+        }
+        self.ctx.queue.submit(Some(enc.finish()));
+        let _ = self.ctx.device.poll(wgpu::Maintain::Wait);
+        self.read_byte_ce_eval(slab, target_bytes, theta_chunk_q12)
+    }
+
+    /// Evaluate TRUE Autoregressive 256-Byte Cross-Entropy strictly READ-ONLY on GPU
+    /// (ZERO weight, momentum, or weight-decay mutation!).
+    pub fn eval_byte_ce_only(
+        &self,
+        slab: &ParADTrainerSlab,
+        seq_inputs: &[i32],
+        target_bytes: &[u8],
+        theta_chunk_q12: i32,
+    ) -> Result<ByteCeEvalReadback, GpuError> {
+        let (Some(ce_fwd), Some(ce_soft)) =
+            (self.ce_fwd_pipe.as_ref(), self.ce_softmax_pipe.as_ref())
+        else {
+            return Err(GpuError::InvalidLayout(
+                "ParAD WGSL does not include Byte-CE entry points".into(),
+            ));
+        };
+        let mut cfg = slab.cfg;
+        cfg.huber_delta = theta_chunk_q12.clamp(1, 65536);
+        let mut words = cfg.to_uniform_words();
+        words[11] = 1u32;
+        self.ctx
+            .queue
+            .write_buffer(&slab.cfg_buf, 0, &u32_slice_to_le_bytes(&words));
+        self.upload_byte_ce_batch(slab, seq_inputs, target_bytes)?;
+
+        let total_br = (cfg.batch_size * cfg.out_dim) as u32;
+        let bt = (cfg.batch_size * cfg.seq_len) as u32;
+        let wg_br = total_br.div_ceil(64);
+
+        let mut enc = self
+            .ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("parad_byte_ce_eval"),
+            });
+        for (lbl, pipe, gx) in [
+            ("bptt_ce_fwd_main", ce_fwd, wg_br),
+            ("softmax_ce_256_main", ce_soft, bt),
+        ] {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some(lbl),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(pipe);
+            pass.set_bind_group(0, &slab.bind_group, &[]);
+            pass.dispatch_workgroups(gx, 1, 1);
+        }
+        self.ctx.queue.submit(Some(enc.finish()));
+        let _ = self.ctx.device.poll(wgpu::Maintain::Wait);
+        self.read_byte_ce_eval(slab, target_bytes, theta_chunk_q12)
+    }
+
+    fn read_byte_ce_eval(
+        &self,
+        slab: &ParADTrainerSlab,
+        target_bytes: &[u8],
+        theta_chunk_q12: i32,
+    ) -> Result<ByteCeEvalReadback, GpuError> {
+        let bt = slab.cfg.batch_size * slab.cfg.seq_len;
+        let bt_out = bt * slab.cfg.out_dim;
+        let loss_offset = (2 * bt_out * 4) as u64;
+        let loss_bytes = (2 * bt * 4) as u64;
+        let raw = self.read_buffer_slice(&slab.bptt_scratch_buf, loss_offset, loss_bytes)?;
+        let vals: Vec<i32> = raw
+            .chunks_exact(4)
+            .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        let per_pos_ce_q12 = vals[0..bt].to_vec();
+        let raw_surprise_flags = vals[bt..2 * bt].to_vec();
+        let total_ce_bits_q12: i64 = per_pos_ce_q12.iter().map(|&v| v as i64).sum();
+        let mean_ce_bits_q12 = if bt > 0 {
+            (total_ce_bits_q12 / bt as i64) as i32
+        } else {
+            0
+        };
+        let mut total_chunks = 0usize;
+        for b in 0..slab.cfg.batch_size {
+            let off = b * slab.cfg.seq_len;
+            let chunks = compute_dynamic_byte_chunks(
+                &target_bytes[off..off + slab.cfg.seq_len],
+                &per_pos_ce_q12[off..off + slab.cfg.seq_len],
+                theta_chunk_q12,
+                3,
+                8,
+            );
+            total_chunks += chunks.len();
+        }
+        let compression_ratio_q8 = if total_chunks > 0 {
+            (((bt as u64) * 256) / (total_chunks as u64)) as u32
+        } else {
+            256
+        };
+        Ok(ByteCeEvalReadback {
+            per_pos_ce_q12,
+            raw_surprise_flags,
+            total_ce_bits_q12,
+            mean_ce_bits_q12,
+            total_chunks,
+            compression_ratio_q8,
+        })
+    }
+}
+
+/// Pure-integer evaluation & dynamic surprise chunking receipt for `ParADGpuTrainer` Byte-CE.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ByteCeEvalReadback {
+    /// Exact pure-integer `-log2(P(target_byte))` in Q12 bits/byte per `(b, t)` (`4096 == 1.0 bpb`).
+    pub per_pos_ce_q12: Vec<i32>,
+    /// Raw per-position surprise trigger `1` iff `ce_q12 >= theta_chunk_q12`.
+    pub raw_surprise_flags: Vec<i32>,
+    pub total_ce_bits_q12: i64,
+    pub mean_ce_bits_q12: i32,
+    pub total_chunks: usize,
+    /// Exact emergent byte->chunk compression ratio in Q8 (`768 == 3.00x`).
+    pub compression_ratio_q8: u32,
+}
+
+/// Locked `#508`/`#512` pure-integer dynamic surprise boundary chunker (`@fast 1x -> @med ~4x`).
+/// Emits `(start, end)` byte spans; triggers a chunk boundary whenever
+/// `(span >= min_span && surprise_q12 >= theta_q12) || span >= max_span || byte == 0x03 (ETX)`.
+pub fn compute_dynamic_byte_chunks(
+    bytes: &[u8],
+    surprises_q12: &[i32],
+    theta_q12: i32,
+    min_span: usize,
+    max_span: usize,
+) -> Vec<(usize, usize)> {
+    assert_eq!(bytes.len(), surprises_q12.len());
+    let mut chunks = Vec::new();
+    let n = bytes.len();
+    if n == 0 {
+        return chunks;
+    }
+    let min_s = min_span.max(1);
+    let max_s = max_span.max(min_s);
+    let mut start = 0usize;
+    for i in 0..n {
+        let span = i + 1 - start;
+        let trigger = bytes[i] == 0x03
+            || span >= max_s
+            || (span >= min_s && surprises_q12[i] >= theta_q12);
+        if trigger || i + 1 == n {
+            chunks.push((start, i + 1));
+            start = i + 1;
+        }
+    }
+    chunks
+}
+
+/// Pure-integer `exp2_nonpos_q15` (exact `0-LSB` mirror of `MindTrainer.exp2_nonpos_q15` and `backbone.rs`).
+#[inline]
+pub fn parad_exp2_nonpos_q15(x_q12: i32) -> u32 {
+    if x_q12 >= 0 {
+        return 32768;
+    }
+    if x_q12 <= -61440 {
+        return 1;
+    }
+    let neg = (-x_q12) as u32;
+    let k = neg >> 12;
+    if k >= 15 {
+        return 1;
+    }
+    let r = (neg & 4095) as usize;
+    const LUT: [u32; 17] = [
+        32768, 31379, 30048, 28774, 27554, 26386, 25268, 24196, 23170, 22188, 21247, 20347, 19484,
+        18658, 17867, 17110, 16384,
+    ];
+    let idx = r >> 8;
+    let frac = (r & 255) as u32;
+    let y0 = LUT[idx];
+    let y1 = LUT[idx + 1];
+    let frac_val = y0 - (((y0 - y1) * frac) >> 8);
+    (frac_val >> k).max(1)
+}
+
+/// Pure-integer `neg_log2_q12` (exact `0-LSB` mirror of `MindTrainer.neg_log2_q12` and `backbone.rs`).
+#[inline]
+pub fn parad_neg_log2_q12(p_q15: u32) -> i32 {
+    let p = p_q15.clamp(1, 32768);
+    if p >= 32768 {
+        return 0;
+    }
+    let b = 31 - p.leading_zeros();
+    let int_bits = (15 - b) as i32;
+    let rem = p - (1u32 << b);
+    let m_q12 = if b >= 12 {
+        (rem >> (b - 12)) as usize
+    } else {
+        (rem << (12 - b)) as usize
+    };
+    const LOG_LUT: [i32; 17] = [
+        0, 358, 696, 1016, 1319, 1607, 1882, 2145, 2396, 2637, 2868, 3091, 3305, 3512, 3711, 3904,
+        4096,
+    ];
+    let idx = (m_q12 >> 8).min(15);
+    let frac = (m_q12 & 255) as i32;
+    let l0 = LOG_LUT[idx];
+    let l1 = LOG_LUT[idx + 1];
+    let frac_log = l0 + (((l1 - l0) * frac) >> 8);
+    (int_bits * 4096 - frac_log).max(0)
+}
+
+/// Exact pure-integer CPU reference for 6-pass Autoregressive 256-Byte Cross-Entropy `ParAD` BPTT
+/// + 3-step Q15 Newton-Schulz Integer-Muon + direct `2*E8` re-quantization (`0-LSB` oracle for
+/// WGSL on Metal/Vulkan and Wasmtime!).
+pub fn parad_byte_ce_step_cpu_ref(
+    cfg: &ParADTrainerConfig,
+    master_w: &mut [i32],
+    momentum: &mut [i32],
+    seq_inputs: &[i32],
+    target_bytes: &[u8],
+    theta_chunk_q12: i32,
+    apply_update: bool,
+) -> (ParADTrainerReadback, ByteCeEvalReadback) {
+    let d_out = cfg.out_dim;
+    let d_in = cfg.in_dim;
+    let b_sz = cfg.batch_size;
+    let t_len = cfg.seq_len;
+    let bt = b_sz * t_len;
+    let n_w = d_out * d_in;
+    assert!(d_out >= 1 && d_out <= 256);
+    assert_eq!(master_w.len(), n_w);
+    assert_eq!(momentum.len(), n_w);
+    assert_eq!(seq_inputs.len(), bt * d_in);
+    assert_eq!(target_bytes.len(), bt);
+
+    let a = cfg.a_q15.clamp(0, 32700);
+    let b_param = cfg.b_q15.clamp(-32700, 32700);
+
+    // Pass 1: Forward SSM recurrence + 1-bit LandauerTape recording
+    let mut h_states = vec![0i32; bt * d_out];
+    let mut tapes = vec![0u64; b_sz * d_out];
+    for b in 0..b_sz {
+        for r in 0..d_out {
+            let mut h_prev = 0i32;
+            let mut tape: u64 = 0;
+            let row_base = r * d_in;
+            for t in 0..t_len {
+                let x_base = (b * t_len + t) * d_in;
+                let mut dot: i64 = 0;
+                for c in 0..d_in {
+                    dot += (master_w[row_base + c] as i64) * (seq_inputs[x_base + c] as i64);
+                }
+                let drv_q12 = (dot >> 10).clamp(-32768, 32767) as i32;
+                let rec = (h_prev.clamp(-32768, 32767) * a) >> 15;
+                let drv = (drv_q12.clamp(-32768, 32767) * b_param) >> 15;
+                let raw = rec + drv;
+                let h_new = raw.clamp(-32768, 32767);
+                if (-32768..=32767).contains(&raw) {
+                    tape |= 1u64 << t;
+                }
+                h_states[(b * t_len + t) * d_out + r] = h_new;
+                h_prev = h_new;
+            }
+            tapes[b * d_out + r] = tape;
+        }
+    }
+
+    // Pass 2: Exact 256-Byte Softmax Cross-Entropy + Logit Gradients (Q11) + Surprise Flags
+    let mut dh_buf = vec![0i32; bt * d_out];
+    let mut per_pos_ce_q12 = vec![0i32; bt];
+    let mut raw_surprise_flags = vec![0i32; bt];
+    for bt_idx in 0..bt {
+        let base = bt_idx * d_out;
+        let mut max_z = -2_147_483_647i32;
+        for r in 0..d_out {
+            if h_states[base + r] > max_z {
+                max_z = h_states[base + r];
+            }
+        }
+        let mut exps = [0u32; 256];
+        let mut sum_exp: u32 = 0;
+        for r in 0..d_out {
+            let dz = (h_states[base + r] - max_z).clamp(-65536, 0);
+            let dz_log2 = (dz * 5909) >> 12;
+            let ev = parad_exp2_nonpos_q15(dz_log2);
+            exps[r] = ev;
+            sum_exp = sum_exp.wrapping_add(ev);
+        }
+        let sum_exp = sum_exp.max(1) as u64;
+        let tgt = (target_bytes[bt_idx] as usize).min(d_out - 1);
+        for r in 0..d_out {
+            let p_q15 = (((exps[r] as u64) * 32768u64) / sum_exp).clamp(1, 32768) as i32;
+            let d_q15 = if r == tgt { p_q15 - 32768 } else { p_q15 };
+            dh_buf[base + r] = parad_sym_shr(d_q15, 4).clamp(-2048, 2048);
+            if r == tgt {
+                let ce = parad_neg_log2_q12(p_q15 as u32);
+                per_pos_ce_q12[bt_idx] = ce;
+                raw_surprise_flags[bt_idx] = if ce >= theta_chunk_q12 { 1 } else { 0 };
+            }
+        }
+    }
+
+    let total_ce_bits_q12: i64 = per_pos_ce_q12.iter().map(|&v| v as i64).sum();
+    let mean_ce_bits_q12 = if bt > 0 {
+        (total_ce_bits_q12 / bt as i64) as i32
+    } else {
+        0
+    };
+    let mut total_chunks = 0usize;
+    for b in 0..b_sz {
+        let off = b * t_len;
+        total_chunks += compute_dynamic_byte_chunks(
+            &target_bytes[off..off + t_len],
+            &per_pos_ce_q12[off..off + t_len],
+            theta_chunk_q12,
+            3,
+            8,
+        )
+        .len();
+    }
+    let compression_ratio_q8 = if total_chunks > 0 {
+        (((bt as u64) * 256) / (total_chunks as u64)) as u32
+    } else {
+        256
+    };
+    let eval_rb = ByteCeEvalReadback {
+        per_pos_ce_q12: per_pos_ce_q12.clone(),
+        raw_surprise_flags,
+        total_ce_bits_q12,
+        mean_ce_bits_q12,
+        total_chunks,
+        compression_ratio_q8,
+    };
+
+    if !apply_update {
+        return (
+            ParADTrainerReadback {
+                master_w: master_w.to_vec(),
+                momentum: momentum.to_vec(),
+                grad_w: vec![0i32; n_w],
+                e8_codes: Vec::new(),
+                e8_scales: Vec::new(),
+                loss_out: per_pos_ce_q12,
+                total_loss: total_ce_bits_q12,
+            },
+            eval_rb,
+        );
+    }
+
+    // Pass 3: Reverse-mode BPTT adjoint pass using 1-bit LandauerTape
+    for b in 0..b_sz {
+        for r in 0..d_out {
+            let tape = tapes[b * d_out + r];
+            let mut dh_next = 0i32;
+            for t in (0..t_len).rev() {
+                let h_idx = (b * t_len + t) * d_out + r;
+                let d_loss = dh_buf[h_idx];
+                let dh_tot = (dh_next + d_loss).clamp(-32768, 32767);
+                let active = ((tape >> t) & 1) != 0;
+                let dh_eff = if active { dh_tot } else { 0 };
+                let dh_prev = ((dh_eff * a) >> 15).clamp(-32768, 32767);
+                let d_drv = ((dh_eff * b_param) >> 15).clamp(-32768, 32767);
+                dh_buf[h_idx] = d_drv;
+                dh_next = dh_prev;
+            }
+        }
+    }
+
+    // Pass 4: Exact 64-bit gradient reduction
+    let mut grad_w = vec![0i32; n_w];
+    for r in 0..d_out {
+        for c in 0..d_in {
+            let mut acc: i64 = 0;
+            for s in 0..bt {
+                acc += (dh_buf[s * d_out + r] as i64) * (seq_inputs[s * d_in + c] as i64);
+            }
+            grad_w[r * d_in + c] = (acc >> 12).clamp(-524288, 524287) as i32;
+        }
+    }
+
+    // Pass 5: 8x8 tile 3-step Q15 Newton-Schulz Integer-Muon update
+    let beta = cfg.beta_q12.clamp(0, 4095);
+    let lr = cfg.lr_q12.clamp(0, 16384);
+    let wd_sh = cfg.wd_shift.clamp(0, 15);
+    let lim = cfg.max_abs_w.clamp(1, 16384).max(1);
+    for r0 in (0..d_out).step_by(8) {
+        for c0 in (0..d_in).step_by(8) {
+            let mut tile_x = [0i32; 64];
+            for lr_i in 0..8 {
+                for lc_i in 0..8 {
+                    let r = r0 + lr_i;
+                    let c = c0 + lc_i;
+                    let w_idx = r * d_in + c;
+                    let m_clamped = momentum[w_idx].clamp(-524288, 524287);
+                    let decayed = parad_sym_shr(m_clamped * beta, 12);
+                    let m_new = (decayed + grad_w[w_idx].clamp(-524288, 524287))
+                        .clamp(-524288, 524287);
+                    momentum[w_idx] = m_new;
+                    tile_x[lr_i * 8 + lc_i] = m_new;
+                }
+            }
+            let mut sq_sum: u64 = 0;
+            for &v in &tile_x {
+                sq_sum += ((v as i64) * (v as i64)) as u64;
+            }
+            let norm = parad_isqrt64(sq_sum);
+            for x in &mut tile_x {
+                *x = parad_norm_q15(*x, norm);
+            }
+            for _ in 0..3 {
+                let mut tile_g = [0i32; 64];
+                for i in 0..8 {
+                    for j in 0..8 {
+                        let mut acc: i64 = 0;
+                        for k in 0..8 {
+                            acc += (tile_x[k * 8 + i] as i64) * (tile_x[k * 8 + j] as i64);
+                        }
+                        tile_g[i * 8 + j] = (acc >> 15).clamp(-65536, 65536) as i32;
+                    }
+                }
+                let mut tile_next = [0i32; 64];
+                for i in 0..8 {
+                    for j in 0..8 {
+                        let mut acc: i64 = 0;
+                        for k in 0..8 {
+                            acc += (tile_x[i * 8 + k] as i64) * (tile_g[k * 8 + j] as i64);
+                        }
+                        let xg = (acc >> 15).clamp(-65536, 65536) as i32;
+                        let xc = tile_x[i * 8 + j].clamp(-65536, 65536);
+                        tile_next[i * 8 + j] = parad_sym_shr(3 * xc - xg, 1).clamp(-32768, 32767);
+                    }
+                }
+                tile_x = tile_next;
+            }
+            for lr_i in 0..8 {
+                for lc_i in 0..8 {
+                    let w_idx = (r0 + lr_i) * d_in + (c0 + lc_i);
+                    let w_old = master_w[w_idx];
+                    let decay = if wd_sh > 0 { parad_sym_shr(w_old, wd_sh) } else { 0 };
+                    let ns_dir = tile_x[lr_i * 8 + lc_i].clamp(-32768, 32767);
+                    let step_delta = parad_sym_shr(ns_dir * lr, 16);
+                    master_w[w_idx] = (w_old - decay - step_delta).clamp(-lim, lim);
+                }
+            }
+        }
+    }
+
+    // Pass 6: Direct 2*E8 lattice block re-quantization
+    let pairs = n_w / 16;
+    let mut e8_codes = vec![0u32; n_w / 4];
+    let mut e8_scales = vec![0u32; pairs];
+    for p in 0..pairs {
+        let blk0 = p * 2;
+        let blk1 = blk0 + 1;
+        let mut w0_arr = [0i32; 8];
+        let mut w1_arr = [0i32; 8];
+        w0_arr.copy_from_slice(&master_w[blk0 * 8..blk0 * 8 + 8]);
+        w1_arr.copy_from_slice(&master_w[blk1 * 8..blk1 * 8 + 8]);
+        let (c00, c01, sc0) = parad_quantize_e8_block(&w0_arr);
+        let (c10, c11, sc1) = parad_quantize_e8_block(&w1_arr);
+        e8_codes[blk0 * 2] = c00;
+        e8_codes[blk0 * 2 + 1] = c01;
+        e8_codes[blk1 * 2] = c10;
+        e8_codes[blk1 * 2 + 1] = c11;
+        e8_scales[p] = (sc0 as u32) | ((sc1 as u32) << 16);
+    }
+
+    (
+        ParADTrainerReadback {
+            master_w: master_w.to_vec(),
+            momentum: momentum.to_vec(),
+            grad_w,
+            e8_codes,
+            e8_scales,
+            loss_out: per_pos_ce_q12,
+            total_loss: total_ce_bits_q12,
+        },
+        eval_rb,
+    )
 }
 
 // ---------------------------------------------------------------------------

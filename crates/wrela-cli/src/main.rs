@@ -55,7 +55,8 @@ fn usage() {
          \x20 grad  <file.Wrela> --ticks T [--loss <probe>] [--gpu] [--oracle BIN]\n\
          \x20 dialogue [--bind 127.0.0.1:8787] [--seed N] [--check] [--gpu]\n\
          \x20 spatial --check <file.Wrela> [--ticks N] [--islands K] [--workers W] [--oracle BIN]\n\
-         \x20 train --scale <3m|22m|500m|2b> --out <path.wmind> [--gpu|--cpu] [--corpus <dir>] [--steps N] [--batch B] [--seq T] [--checkpoint-every K] [--oracle BIN]"
+         \x20 train --scale <3m|22m|500m|2b> --out <path.wmind> [--gpu|--cpu] [--corpus <dir>] [--steps N] [--batch B] [--seq T] [--checkpoint-every K] [--oracle BIN]\n\
+         \x20 life-raise --out-dir <dir> [--gpu|--cpu] [--library <dir>] [--days N] [--scale <3m|22m|500m|2b>] [--batch B] [--seq T] [--theta-chunk Q12] [--lr Q12] [--seed S] [--resident-name NAME] [--oracle BIN]"
     );
 }
 
@@ -1775,6 +1776,7 @@ fn main() -> ExitCode {
         "dialogue" => dialogue_cmd::run_dialogue_cli(&args[1..]),
         "spatial" => spatial_cmd::run_spatial_cli(&args[1..]),
         "train" => train_cmd::run_train_cli(&args[1..]),
+        "life-raise" => train_cmd::run_life_raise_cli(&args[1..]),
         other => {
             eprintln!("error: unknown subcommand {other:?}");
             usage();

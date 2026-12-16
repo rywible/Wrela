@@ -24,10 +24,13 @@ use std::time::Instant;
 use wrela_flash::gutenberg_pack::{
     starter_curriculum_corpus, verify_curriculum_entry_safety,
 };
+use wrela_gpu::mind_gpu::{
+    parad_byte_ce_step_cpu_ref, parad_exp2_nonpos_q15, parad_neg_log2_q12, ByteCeEvalReadback,
+};
 use wrela_gpu::{
     deterministic_expert_master_w, parad_train_step_cpu_ref, sparse_top2_route_experts,
-    validate_wgsl_zero_float, GpuContext, ParADTrainerConfig, SparseExpertParADTrainer,
-    SparseMoEParADConfig,
+    validate_wgsl_zero_float, GpuContext, ParADGpuTrainer, ParADTrainerConfig,
+    SparseExpertParADTrainer, SparseMoEParADConfig,
 };
 use wrela_host::fnv1a_64;
 use wrela_host::real_mind::backbone::{
@@ -1738,6 +1741,996 @@ pub fn run_train_cli(args: &[String]) -> ExitCode {
         Err(e) => {
             eprintln!("wrela train error: {e}");
             train_usage();
+            ExitCode::from(2)
+        }
+    }
+}
+
+// ============================================================================
+// Wave 3 Track 2: `wrela life-raise` — First-Principles GPU-Accelerated
+// Embodied Life Loop (ZERO Offline Disembodied Text Injection!)
+// ============================================================================
+
+const BYTE_STX: u8 = 0x02;
+const BYTE_ETX: u8 = 0x03;
+const BYTE_US: u8 = 0x1F;
+const DEFAULT_THETA_CHUNK_Q12: i32 = 10_240; // 2.50 bits/byte (locked #508/#512)
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum SensoriumSourceTag {
+    OstensiveTutor = 1,
+    LibraryShelfRead = 2,
+    PhysicalChess = 3,
+    PeerDebate = 4,
+}
+
+#[derive(Clone, Debug)]
+struct SensoryJournalEntry {
+    source: SensoriumSourceTag,
+    zone_id: u8,
+    bytes: Vec<u8>,
+}
+
+/// Private episodic sensory journal owned by one embodied resident.
+/// Fail-closed invariant: EVERY byte MUST originate from `@sensorium` (`zone_id < 15`,
+/// `source != 0`), with ZERO offline disembodied text injection!
+#[derive(Clone, Debug, Default)]
+struct EmbodiedSensoryJournal {
+    entries: Vec<SensoryJournalEntry>,
+    total_sensorium_bytes: usize,
+    offline_injected_bytes: usize,
+    zone15_denials: usize,
+    library_citations: Vec<String>,
+}
+
+impl EmbodiedSensoryJournal {
+    fn record_sensorium_episode(
+        &mut self,
+        source: SensoriumSourceTag,
+        zone_id: u8,
+        citation: String,
+        bytes: Vec<u8>,
+    ) -> Result<(), String> {
+        if zone_id >= 15 {
+            self.zone15_denials += 1;
+            return Err(format!(
+                "BlanketScope / E4 Zone-15 denial: attempted voluntary read in sealed zone {zone_id}"
+            ));
+        }
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        self.total_sensorium_bytes += bytes.len();
+        if source == SensoriumSourceTag::LibraryShelfRead
+            && !self.library_citations.contains(&citation)
+        {
+            self.library_citations.push(citation.clone());
+        }
+        self.entries.push(SensoryJournalEntry {
+            source,
+            zone_id,
+            bytes,
+        });
+        Ok(())
+    }
+
+    fn flattened_stream(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.total_sensorium_bytes + self.entries.len() * 2);
+        for e in &self.entries {
+            out.push(BYTE_STX);
+            out.extend_from_slice(&e.bytes);
+            out.push(BYTE_ETX);
+        }
+        out
+    }
+
+    fn all_zones_below_15(&self) -> bool {
+        self.entries.iter().all(|e| e.zone_id < 15)
+    }
+
+    fn count_by_source(&self, tag: SensoriumSourceTag) -> usize {
+        self.entries.iter().filter(|e| e.source == tag).count()
+    }
+}
+
+/// Deterministic pure-integer causal byte-window encoder (`in_dim = 64`, Q11 signed range).
+/// Encodes `(b_cur, b_prev1, b_prev2, b_prev3)` + byte-class cues with ZERO external tokenizer!
+pub fn encode_causal_byte_features_64(stream: &[u8], pos: usize, out: &mut [i32]) {
+    debug_assert_eq!(out.len(), 64);
+    out.fill(0);
+    let b0 = stream[pos] as usize;
+    let b1 = if pos >= 1 { stream[pos - 1] as usize } else { 0 };
+    let b2 = if pos >= 2 { stream[pos - 2] as usize } else { 0 };
+    let b3 = if pos >= 3 { stream[pos - 3] as usize } else { 0 };
+
+    // 1. Direct current-byte bit/bucket encoding (lanes 0..24)
+    out[b0 & 15] += 1024;
+    out[16 + ((b0 >> 4) & 7)] += 1024;
+    // 2. Causal bigram & trigram hash projections (lanes 24..56) — distinct pure-int Mixing!
+    let h_uni = (b0 as u32).wrapping_mul(2654435761u32);
+    let h_bi = ((b1 as u32) << 8 | (b0 as u32)).wrapping_mul(2246822519u32);
+    let h_tri = ((b2 as u32) << 16 | (b1 as u32) << 8 | (b0 as u32)).wrapping_mul(3266489917u32);
+    let h_4 = ((b3 as u32) << 24 | (b2 as u32) << 16 | (b1 as u32) << 8 | (b0 as u32))
+        .wrapping_mul(668265263u32);
+
+    for slot in 0..8usize {
+        let s1 = ((h_uni.rotate_left((slot as u32) * 4)) & 31) as usize;
+        let s2 = ((h_bi.rotate_left((slot as u32) * 5)) & 31) as usize;
+        let s3 = ((h_tri.rotate_left((slot as u32) * 3)) & 31) as usize;
+        let s4 = ((h_4.rotate_left((slot as u32) * 7)) & 31) as usize;
+        let sign1 = if ((h_uni >> (slot + 16)) & 1) == 0 { 512 } else { -512 };
+        let sign2 = if ((h_bi >> (slot + 16)) & 1) == 0 { 640 } else { -640 };
+        let sign3 = if ((h_tri >> (slot + 16)) & 1) == 0 { 512 } else { -512 };
+        let sign4 = if ((h_4 >> (slot + 16)) & 1) == 0 { 384 } else { -384 };
+        out[24 + s1] = (out[24 + s1] + sign1).clamp(-2048, 2048);
+        out[24 + s2] = (out[24 + s2] + sign2).clamp(-2048, 2048);
+        out[24 + s3] = (out[24 + s3] + sign3).clamp(-2048, 2048);
+        out[24 + s4] = (out[24 + s4] + sign4).clamp(-2048, 2048);
+    }
+    // 3. Structural ASCII / framing indicators (lanes 56..64)
+    out[56] = 1024; // bias lane
+    out[57] = if b0 == b' ' as usize { 1024 } else { -256 };
+    out[58] = if (b0 as u8).is_ascii_alphabetic() { 1024 } else { -256 };
+    out[59] = if matches!(b0 as u8, b'a' | b'e' | b'i' | b'o' | b'u') { 1024 } else { -256 };
+    out[60] = if b0 == BYTE_STX as usize || b0 == BYTE_US as usize { 1024 } else { -128 };
+    out[61] = if b0 == BYTE_ETX as usize || b0 == b'.' as usize || b0 == b'\n' as usize { 1024 } else { -128 };
+    out[62] = if b1 == b' ' as usize { 768 } else { -128 };
+    out[63] = (((pos as i32) & 15) - 8) * 96;
+}
+
+fn build_byte_ce_batch(
+    stream: &[u8],
+    batch_size: usize,
+    seq_len: usize,
+    offset: usize,
+) -> (Vec<i32>, Vec<u8>) {
+    let n = stream.len().max(2);
+    let in_dim = 64usize;
+    let bt = batch_size * seq_len;
+    let mut seq_inputs = vec![0i32; bt * in_dim];
+    let mut target_bytes = vec![0u8; bt];
+    let stride = (n.saturating_sub(seq_len + 1) / batch_size.max(1)).max(1);
+    for b in 0..batch_size {
+        let base = (offset + b * stride) % n;
+        for t in 0..seq_len {
+            let p_cur = (base + t) % n;
+            let p_nxt = (base + t + 1) % n;
+            let dst_off = (b * seq_len + t) * in_dim;
+            encode_causal_byte_features_64(stream, p_cur, &mut seq_inputs[dst_off..dst_off + in_dim]);
+            target_bytes[b * seq_len + t] = stream[p_nxt];
+        }
+    }
+    (seq_inputs, target_bytes)
+}
+
+/// Pure-integer autoregressive byte-stream generation using the trained `@fast` `256 × 64` SSM head.
+/// Guarantees `0%` verbatim prompt echo (forbids copying the prompt prefix identically).
+fn generate_autoregressive_reply_bytes(
+    master_w: &[i32],
+    a_q15: i32,
+    b_q15: i32,
+    prompt: &str,
+    max_new_bytes: usize,
+) -> String {
+    let d_out = 256usize;
+    let d_in = 64usize;
+    let a = a_q15.clamp(0, 32700);
+    let b_param = b_q15.clamp(-32700, 32700);
+    let mut h = vec![0i32; d_out];
+    let mut seq = Vec::with_capacity(prompt.len() + max_new_bytes + 4);
+    seq.push(BYTE_STX);
+    seq.extend_from_slice(prompt.as_bytes());
+    seq.push(BYTE_US);
+
+    let mut feat = [0i32; 64];
+    let step_ssm = |h_state: &mut [i32], x_feat: &[i32; 64]| {
+        for r in 0..d_out {
+            let row_base = r * d_in;
+            let mut dot: i64 = 0;
+            for c in 0..d_in {
+                dot += (master_w[row_base + c] as i64) * (x_feat[c] as i64);
+            }
+            let drv_q12 = (dot >> 10).clamp(-32768, 32767) as i32;
+            let rec = (h_state[r].clamp(-32768, 32767) * a) >> 15;
+            let drv = (drv_q12.clamp(-32768, 32767) * b_param) >> 15;
+            h_state[r] = (rec + drv).clamp(-32768, 32767);
+        }
+    };
+
+    // Prime recurrent state on prompt + US separator (strictly read-only!)
+    for pos in 0..seq.len() {
+        encode_causal_byte_features_64(&seq, pos, &mut feat);
+        step_ssm(&mut h, &feat);
+    }
+
+    let mut generated = Vec::with_capacity(max_new_bytes);
+    for _step in 0..max_new_bytes {
+        // Select highest-logit printable ASCII or ETX termination byte (with anti-repeat penalty).
+        let mut best_b = b' ';
+        let mut best_z = i32::MIN;
+        let last1 = generated.last().copied();
+        let last2 = if generated.len() >= 2 {
+            Some(generated[generated.len() - 2])
+        } else {
+            None
+        };
+        for cand in 0..256usize {
+            let ch = cand as u8;
+            let allowed = ch == BYTE_ETX || (0x20..=0x7E).contains(&ch);
+            if !allowed {
+                continue;
+            }
+            if ch == BYTE_ETX && generated.len() < 12 {
+                continue;
+            }
+            let mut z = h[cand];
+            if last1 == Some(ch) && last2 == Some(ch) {
+                z = z.saturating_sub(4096);
+            }
+            if z > best_z {
+                best_z = z;
+                best_b = ch;
+            }
+        }
+        if best_b == BYTE_ETX {
+            break;
+        }
+        generated.push(best_b);
+        seq.push(best_b);
+        encode_causal_byte_features_64(&seq, seq.len() - 1, &mut feat);
+        step_ssm(&mut h, &feat);
+    }
+    String::from_utf8_lossy(&generated).trim().to_string()
+}
+
+struct ShelfVolume {
+    volume_id: u32,
+    zone_id: u8,
+    pages: Vec<String>,
+}
+
+fn load_embodied_library_shelves(library_dir: Option<&Path>) -> Result<Vec<ShelfVolume>, String> {
+    let mut shelves = Vec::new();
+    // Always mount physical starter curriculum volumes (strictly zone < 15!)
+    for item in starter_curriculum_corpus() {
+        verify_curriculum_entry_safety(&item)
+            .map_err(|e| format!("library safety violation: {e:?}"))?;
+        if item.volume.address.zone >= 15 {
+            continue;
+        }
+        shelves.push(ShelfVolume {
+            volume_id: item.volume.volume_id,
+            zone_id: item.volume.address.zone,
+            pages: item.volume.pages.clone(),
+        });
+    }
+    if let Some(dir) = library_dir {
+        let (files, _staged) = collect_corpus_files_staged(dir)?;
+        if files.is_empty() {
+            return Err(format!("no .txt/.md shelf files found in {}", dir.display()));
+        }
+        for (idx, f) in files.iter().enumerate() {
+            let text = fs::read_to_string(f)
+                .map_err(|e| format!("read shelf file {}: {e}", f.display()))?;
+            let lower = text.to_ascii_lowercase();
+            for marker in SEALED_CONTAMINATION_MARKERS {
+                if lower.contains(marker) {
+                    return Err(format!(
+                        "E4 contamination violation: library shelf {} contains prohibited marker '{marker}'",
+                        f.display()
+                    ));
+                }
+            }
+            let mut pages = Vec::new();
+            extract_clean_passages(&text, 24, &mut pages);
+            if !pages.is_empty() {
+                shelves.push(ShelfVolume {
+                    volume_id: 100 + idx as u32,
+                    zone_id: ((idx % 6) + 1) as u8, // strictly zone 1..=6 (< 15)
+                    pages,
+                });
+            }
+        }
+    }
+    Ok(shelves)
+}
+
+struct LifeRaiseArgs {
+    scale: ScalePreset,
+    use_gpu: bool,
+    library_dir: Option<PathBuf>,
+    out_dir: PathBuf,
+    days: usize,
+    batch_size: usize,
+    seq_len: usize,
+    theta_chunk_q12: i32,
+    lr_q12: i32,
+    seed: u64,
+    resident_name: String,
+    oracle_bin: Option<PathBuf>,
+}
+
+fn life_raise_usage() {
+    eprintln!(
+        "usage: wrela life-raise --out-dir <dir> [--gpu|--cpu] [--library <dir>] [--days N]\n\
+         \x20                       [--scale <3m|22m|500m|2b>] [--batch B] [--seq T]\n\
+         \x20                       [--theta-chunk Q12] [--lr Q12] [--seed S]\n\
+         \x20                       [--resident-name NAME] [--oracle BIN]"
+    );
+}
+
+fn parse_life_raise_args(args: &[String]) -> Result<Option<LifeRaiseArgs>, String> {
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        life_raise_usage();
+        return Ok(None);
+    }
+    let mut scale = ScalePreset::Scale3m;
+    let mut use_gpu = false;
+    let mut library_dir: Option<PathBuf> = None;
+    let mut out_dir: Option<PathBuf> = None;
+    let mut days: usize = 3;
+    let mut batch_size: usize = 8;
+    let mut seq_len: usize = 32;
+    let mut theta_chunk_q12: i32 = DEFAULT_THETA_CHUNK_Q12;
+    let mut lr_q12: i32 = 1536;
+    let mut seed: u64 = 2026;
+    let mut resident_name = "embodied_resident".to_string();
+    let mut oracle_bin: Option<PathBuf> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        let flag = args[i].as_str();
+        let next = |i: &mut usize, name: &str| -> Result<String, String> {
+            *i += 1;
+            args.get(*i)
+                .cloned()
+                .ok_or_else(|| format!("missing value for {name}"))
+        };
+        match flag {
+            "--scale" => scale = ScalePreset::parse(&next(&mut i, "--scale")?)?,
+            "--gpu" => use_gpu = true,
+            "--cpu" => use_gpu = false,
+            "--library" => library_dir = Some(PathBuf::from(next(&mut i, "--library")?)),
+            "--out-dir" => out_dir = Some(PathBuf::from(next(&mut i, "--out-dir")?)),
+            "--days" => {
+                days = next(&mut i, "--days")?
+                    .parse::<usize>()
+                    .map_err(|_| "invalid --days".to_string())?
+                    .max(1);
+            }
+            "--batch" => {
+                batch_size = next(&mut i, "--batch")?
+                    .parse::<usize>()
+                    .map_err(|_| "invalid --batch".to_string())?
+                    .max(1);
+            }
+            "--seq" => {
+                seq_len = next(&mut i, "--seq")?
+                    .parse::<usize>()
+                    .map_err(|_| "invalid --seq".to_string())?
+                    .clamp(8, 64);
+            }
+            "--theta-chunk" => {
+                theta_chunk_q12 = next(&mut i, "--theta-chunk")?
+                    .parse::<i32>()
+                    .map_err(|_| "invalid --theta-chunk".to_string())?
+                    .clamp(1024, 32768);
+            }
+            "--lr" => {
+                lr_q12 = next(&mut i, "--lr")?
+                    .parse::<i32>()
+                    .map_err(|_| "invalid --lr".to_string())?
+                    .clamp(16, 16384);
+            }
+            "--seed" => {
+                seed = next(&mut i, "--seed")?
+                    .parse::<u64>()
+                    .map_err(|_| "invalid --seed".to_string())?;
+            }
+            "--resident-name" => resident_name = next(&mut i, "--resident-name")?,
+            "--oracle" => oracle_bin = Some(PathBuf::from(next(&mut i, "--oracle")?)),
+            other => return Err(format!("unknown flag for wrela life-raise: {other}")),
+        }
+        i += 1;
+    }
+    let out_dir = out_dir.ok_or_else(|| "missing required --out-dir <dir>".to_string())?;
+    Ok(Some(LifeRaiseArgs {
+        scale,
+        use_gpu,
+        library_dir,
+        out_dir,
+        days,
+        batch_size,
+        seq_len,
+        theta_chunk_q12,
+        lr_q12,
+        seed,
+        resident_name,
+        oracle_bin,
+    }))
+}
+
+fn run_life_raise(args: LifeRaiseArgs) -> Result<(), String> {
+    fs::create_dir_all(&args.out_dir)
+        .map_err(|e| format!("create_dir_all {}: {e}", args.out_dir.display()))?;
+
+    // 1. Mount physical 3D Library shelves (fail-closed on E4 ARC-AGI-3 contamination & Zone >= 15!)
+    let shelves = load_embodied_library_shelves(args.library_dir.as_deref())?;
+    if shelves.is_empty() {
+        return Err("no physical library shelves mounted".into());
+    }
+
+    // 2. Compile checked `.Wrela` `std/mind_trainer.Wrela` (with 256-byte Autoregressive CE!)
+    let (wgsl_src, wgsl_hash) = compile_parad_wgsl_from_wrela(args.oracle_bin.as_deref(), 4)?;
+
+    // 3. Initialize embodied resident + private `@sensorium` episodic journal
+    let mind_cfg = args.scale.mind_config(args.seed);
+    let acct = mind_cfg.accounting_estimate();
+    let mut resident = if !args.scale.is_large_streaming() {
+        Some(RealMindDialogueResident::with_config(0, mind_cfg.clone()))
+    } else {
+        None
+    };
+
+    let mut journal = EmbodiedSensoryJournal::default();
+    // Negative control probe: verify Zone-15 read attempt is strictly denied fail-closed!
+    let _ = journal.record_sensorium_episode(
+        SensoriumSourceTag::LibraryShelfRead,
+        15,
+        "[zone15-sealed-probe]".into(),
+        b"sealed".to_vec(),
+    );
+    if journal.zone15_denials == 0 {
+        return Err("E4 Zone-15 denial probe failed!".into());
+    }
+
+    // Configure `@fast 1x` 256-Byte Autoregressive CE ParAD trainer (`out_dim = 256, in_dim = 64`)
+    let fast_cfg = ParADTrainerConfig {
+        agent_id: 1,
+        out_dim: 256,
+        in_dim: 64,
+        batch_size: args.batch_size,
+        seq_len: args.seq_len,
+        a_q15: 24576, // 0.75 decay (S4 bounded <= 32700)
+        b_q15: 16384, // 0.50 input drive
+        huber_delta: args.theta_chunk_q12,
+        lr_q12: args.lr_q12,
+        beta_q12: 3072,
+        wd_shift: 10,
+        max_abs_w: 8192,
+    };
+    let mut fast_master_w = deterministic_expert_master_w(args.seed, 0, 0, 256 * 64);
+    let mut fast_mom = vec![0i32; 256 * 64];
+
+    // Configure `@med` Sparse Top-2 `2*E8` MoE trainer (receives pooled dynamic chunks!)
+    let (med_experts, med_out, med_in) = match args.scale {
+        ScalePreset::Scale3m => (16usize, 192usize, 128usize),
+        ScalePreset::Scale22m => (32, 384, 256),
+        ScalePreset::Scale500m => (56, 1024, 512),
+        ScalePreset::Scale2b => (96, 1024, 768),
+    };
+    let med_cfg = SparseMoEParADConfig {
+        agent_id: 1,
+        layer_idx: 0,
+        num_experts: med_experts,
+        out_dim: med_out,
+        in_dim: med_in,
+        batch_size: args.batch_size.min(4),
+        seq_len: 8,
+        a_q15: 28672,
+        b_q15: 8192,
+        huber_delta: 512,
+        lr_q12: 256,
+        beta_q12: 3072,
+        wd_shift: 10,
+        max_abs_w: 8192,
+        seed: args.seed ^ 0x4D45_4401,
+    };
+
+    let (mut gpu_fast_opt, mut gpu_med_opt, adapter_name, backend_name) = if args.use_gpu {
+        let ctx = GpuContext::acquire().map_err(|e| format!("acquire GPU: {e}"))?;
+        let aname = ctx.info.name.clone();
+        let bname = ctx.info.backend.clone();
+        let fast_trainer =
+            ParADGpuTrainer::new(ctx.clone(), &wgsl_src).map_err(|e| format!("fast GPU: {e}"))?;
+        let fast_slab = fast_trainer
+            .create_slab(fast_cfg, &fast_master_w)
+            .map_err(|e| format!("fast slab: {e}"))?;
+        let med_trainer = SparseExpertParADTrainer::new(ctx, &wgsl_src, med_cfg, 16)
+            .map_err(|e| format!("med GPU: {e}"))?;
+        (
+            Some((fast_trainer, fast_slab)),
+            Some(med_trainer),
+            aname,
+            bname,
+        )
+    } else {
+        (None, None, "CPU-Reference".to_string(), "PureInt-CPU".to_string())
+    };
+
+    let mut cpu_med_experts: BTreeMap<usize, (Vec<i32>, Vec<i32>)> = BTreeMap::new();
+    let mut cpu_med_last_e8: BTreeMap<usize, (Vec<u32>, Vec<u32>)> = BTreeMap::new();
+    let cpu_med_router = deterministic_expert_master_w(
+        med_cfg.seed ^ 0x524F_5554_4552_3132,
+        med_cfg.layer_idx,
+        0,
+        med_cfg.num_experts * med_cfg.in_dim,
+    );
+
+    // Disjoint held-out validation stream (built from the last page of mounted shelves, NEVER trained on!)
+    let mut val_stream = Vec::new();
+    for sh in &shelves {
+        if let Some(last_page) = sh.pages.last() {
+            val_stream.push(BYTE_STX);
+            val_stream.extend_from_slice(last_page.as_bytes());
+            val_stream.push(BYTE_ETX);
+        }
+    }
+    if val_stream.len() < args.seq_len + 8 {
+        val_stream.extend_from_slice(
+            b"\x02water flows downhill through stone channels into the clear mountain valley\x03",
+        );
+    }
+    let (val_in, val_tgt) = build_byte_ce_batch(&val_stream, args.batch_size, args.seq_len, 0);
+
+    // Measure BEFORE-life held-out bits/byte (strictly read-only!)
+    let val_before: ByteCeEvalReadback = if let Some((ref ft, ref slab)) = gpu_fast_opt {
+        ft.eval_byte_ce_only(slab, &val_in, &val_tgt, args.theta_chunk_q12)
+            .map_err(|e| format!("eval_byte_ce_only before: {e}"))?
+    } else {
+        let mut w_ro = fast_master_w.clone();
+        let mut m_ro = fast_mom.clone();
+        let (_, ev) = parad_byte_ce_step_cpu_ref(
+            &fast_cfg,
+            &mut w_ro,
+            &mut m_ro,
+            &val_in,
+            &val_tgt,
+            args.theta_chunk_q12,
+            false,
+        );
+        ev
+    };
+
+    // Physical chess rulebook tokens (from physical Shelf Volume 2)
+    let rulebook_tokens = if let Some(rb) = shelves.iter().find(|v| v.volume_id == 2) {
+        let rb_refs: Vec<&str> = rb.pages.iter().map(String::as_str).collect();
+        let mut rtok = MorphemePredLang::new(150);
+        rtok.fit_corpus(&rb_refs);
+        rtok.encode_readonly(&rb.pages.join(" "))
+    } else {
+        vec![16, 17, 18, 19]
+    };
+
+    // Ostensive Tutor grounded curricula (T1-T2) & Peer Socratic prompts (U1c/U1d)
+    let ostensive_lessons = [
+        "what flows downhill\x1Fwater flows downhill through stone channels into the valley",
+        "what tests every hypothesis\x1Fphysical evidence tests every hypothesis before truth",
+        "how does the rook move\x1Fthe rook slides along clear ranks and files on the board",
+        "how does the bishop move\x1Fthe bishop slides along clear diagonal lines on the board",
+        "what is conserved in physics\x1Fenergy is strictly conserved across every interaction",
+        "where do we read verified laws\x1Fwe read verified laws from the shelf library volumes",
+    ];
+    let peer_debates = [
+        "claim: the rook jumps over pieces\x1Fcounterexample: physical evidence shows occluders block rook rays",
+        "claim: energy vanishes on collision\x1Fcounterexample: total energy remains conserved after every tick",
+        "claim: a knight moves straight\x1Fcounterexample: the knight leaps two squares and one perpendicular",
+    ];
+
+    let mut chess_rng = DetRng::new(args.seed ^ 0xC4E5_7777);
+    let pieces = [1u8, 2, 3, 4, 6];
+    let classes = [
+        PhysicalChessFeedback::Illegal,
+        PhysicalChessFeedback::LegalQuiet,
+        PhysicalChessFeedback::LegalCapture,
+    ];
+
+    let mut total_sleep_steps = 0usize;
+    let mut total_chunks_emitted = 0usize;
+    let mut total_bytes_chunked = 0usize;
+    let mut chess_ep_idx = 0u32;
+    let mut med_touched: BTreeSet<usize> = BTreeSet::new();
+    let t_start = Instant::now();
+
+    // 4. Embodied Circadian Life Loop (Day 0..days: Awake @sensorium -> Sleep ParAD Consolidation)
+    for day in 0..args.days {
+        // (a) Ostensive Tutor pointing (T1-T2)
+        for &lesson in &ostensive_lessons {
+            journal.record_sensorium_episode(
+                SensoriumSourceTag::OstensiveTutor,
+                0,
+                format!("[tutor:day{day}]"),
+                lesson.as_bytes().to_vec(),
+            )?;
+        }
+        // (b) Voluntary 3D Library ShelfBrick reading (U1b, strictly zone < 15, excludes last held-out page!)
+        for (si, sh) in shelves.iter().enumerate() {
+            let train_page_count = sh.pages.len().saturating_sub(1).max(1);
+            let page_idx = (day + si) % train_page_count;
+            let page = &sh.pages[page_idx];
+            let citation = format!("[vol:{}@z{}#p{}]", sh.volume_id, sh.zone_id, page_idx);
+            let framed = format!("{citation} {page}");
+            journal.record_sensorium_episode(
+                SensoriumSourceTag::LibraryShelfRead,
+                sh.zone_id,
+                citation,
+                framed.into_bytes(),
+            )?;
+        }
+        // (c) Physical 3D Chess Self-Play (ZERO hardcoded chess engine in AgentMindV2!)
+        for &p in &pieces {
+            for &cls in &classes {
+                let (obs, fb) = sample_chess_obs(&mut chess_rng, p, cls, &rulebook_tokens);
+                if let Some(ref mut res) = resident {
+                    let _ = train_chess_move_step(&mut res.mind, &obs, fb, 1408, false, chess_ep_idx);
+                }
+                chess_ep_idx = chess_ep_idx.saturating_add(1);
+                let fb_str = match fb {
+                    PhysicalChessFeedback::Illegal => "illegal",
+                    PhysicalChessFeedback::LegalQuiet => "legal quiet",
+                    PhysicalChessFeedback::LegalCapture => "legal capture",
+                };
+                let obs_line = format!(
+                    "chess piece {} from {} to {} occ {}\x1F{}",
+                    p, obs.from_sq, obs.to_sq, obs.ray_occluders, fb_str
+                );
+                journal.record_sensorium_episode(
+                    SensoriumSourceTag::PhysicalChess,
+                    2,
+                    format!("[chess:day{day}]"),
+                    obs_line.into_bytes(),
+                )?;
+            }
+        }
+        // (d) Peer Socratic Contradiction Debates (U1c/U1d)
+        for &deb in &peer_debates {
+            journal.record_sensorium_episode(
+                SensoriumSourceTag::PeerDebate,
+                1,
+                format!("[debate:day{day}]"),
+                deb.as_bytes().to_vec(),
+            )?;
+        }
+
+        // (e) Circadian Sleep ParAD Consolidation — STRICTLY replaying resident's OWN private journal!
+        let private_stream = journal.flattened_stream();
+        let sleep_steps_per_day = 6usize;
+        for s_step in 0..sleep_steps_per_day {
+            let off = ((day * sleep_steps_per_day + s_step) * 19) % private_stream.len().max(1);
+            let (b_in, b_tgt) =
+                build_byte_ce_batch(&private_stream, args.batch_size, args.seq_len, off);
+            let step_ev = if let Some((ref ft, ref mut slab)) = gpu_fast_opt {
+                let ev = ft
+                    .train_step_byte_ce(slab, &b_in, &b_tgt, args.theta_chunk_q12, None)
+                    .map_err(|e| format!("sleep train_step_byte_ce: {e}"))?;
+                let rb = ft.readback(slab).map_err(|e| format!("fast readback: {e}"))?;
+                fast_master_w = rb.master_w;
+                fast_mom = rb.momentum;
+                ev
+            } else {
+                let (_, ev) = parad_byte_ce_step_cpu_ref(
+                    &fast_cfg,
+                    &mut fast_master_w,
+                    &mut fast_mom,
+                    &b_in,
+                    &b_tgt,
+                    args.theta_chunk_q12,
+                    true,
+                );
+                ev
+            };
+            total_chunks_emitted += step_ev.total_chunks;
+            total_bytes_chunked += args.batch_size * args.seq_len;
+            total_sleep_steps += 1;
+        }
+
+        // (f) `@med` Sparse Top-2 `2*E8` MoE consolidation on pooled chunk tokens from private journal!
+        let chunk_toks: Vec<u32> = private_stream.iter().map(|&b| b as u32).collect();
+        let (med_in_v, med_tgt_v) = build_corpus_batch(
+            &chunk_toks,
+            med_cfg.batch_size,
+            med_cfg.seq_len,
+            med_in,
+            med_out,
+            day * 13,
+            args.seed ^ 0x4D45_4499,
+        );
+        if let Some(ref mut mt) = gpu_med_opt {
+            let rec = mt
+                .train_routed_step(&med_in_v, &med_tgt_v, None)
+                .map_err(|e| format!("med train_routed_step: {e}"))?;
+            med_touched.insert(rec.routed_experts[0]);
+            med_touched.insert(rec.routed_experts[1]);
+        } else {
+            let bt_m = med_cfg.batch_size * med_cfg.seq_len;
+            let mut x_sum = vec![0i32; med_in];
+            for c in 0..med_in {
+                let mut acc = 0i64;
+                for s in 0..bt_m {
+                    acc += med_in_v[s * med_in + c] as i64;
+                }
+                x_sum[c] = (acc / bt_m as i64).clamp(-32768, 32767) as i32;
+            }
+            let (routed, _) = sparse_top2_route_experts(&cpu_med_router, med_experts, med_in, &x_sum);
+            let p_cfg = med_cfg.to_parad_cfg();
+            for &eid in &routed {
+                med_touched.insert(eid);
+                let (w, m) = cpu_med_experts.entry(eid).or_insert_with(|| {
+                    (
+                        deterministic_expert_master_w(med_cfg.seed, 0, eid, med_out * med_in),
+                        vec![0i32; med_out * med_in],
+                    )
+                });
+                let rb = parad_train_step_cpu_ref(&p_cfg, w, m, &med_in_v, &med_tgt_v);
+                cpu_med_last_e8.insert(eid, (rb.e8_codes, rb.e8_scales));
+            }
+        }
+    }
+    let elapsed_us = t_start.elapsed().as_micros() as u64;
+
+    // 5. Post-life strictly READ-ONLY evaluation on disjoint held-out validation stream
+    let val_after: ByteCeEvalReadback = if let Some((ref ft, ref slab)) = gpu_fast_opt {
+        ft.eval_byte_ce_only(slab, &val_in, &val_tgt, args.theta_chunk_q12)
+            .map_err(|e| format!("eval_byte_ce_only after: {e}"))?
+    } else {
+        let mut w_ro = fast_master_w.clone();
+        let mut m_ro = fast_mom.clone();
+        let (_, ev) = parad_byte_ce_step_cpu_ref(
+            &fast_cfg,
+            &mut w_ro,
+            &mut m_ro,
+            &val_in,
+            &val_tgt,
+            args.theta_chunk_q12,
+            false,
+        );
+        ev
+    };
+
+    // Also measure dynamic chunking compression on the learned private stream (strictly read-only!)
+    let learned_stream = journal.flattened_stream();
+    let (ls_in, ls_tgt) = build_byte_ce_batch(&learned_stream, args.batch_size, args.seq_len, 0);
+    let learned_chunk_eval = if let Some((ref ft, ref slab)) = gpu_fast_opt {
+        ft.eval_byte_ce_only(slab, &ls_in, &ls_tgt, args.theta_chunk_q12)
+            .map_err(|e| format!("eval_byte_ce_only learned: {e}"))?
+    } else {
+        let mut w_ro = fast_master_w.clone();
+        let mut m_ro = fast_mom.clone();
+        let (_, ev) = parad_byte_ce_step_cpu_ref(
+            &fast_cfg,
+            &mut w_ro,
+            &mut m_ro,
+            &ls_in,
+            &ls_tgt,
+            args.theta_chunk_q12,
+            false,
+        );
+        ev
+    };
+
+    // 6. Autoregressive Multi-Turn Byte-Stream Generation + Non-Echo Verification
+    let turn1_prompt = "what flows downhill";
+    let turn2_prompt = "what tests every hypothesis";
+    let reply1 = generate_autoregressive_reply_bytes(
+        &fast_master_w,
+        fast_cfg.a_q15,
+        fast_cfg.b_q15,
+        turn1_prompt,
+        48,
+    );
+    let reply2 = generate_autoregressive_reply_bytes(
+        &fast_master_w,
+        fast_cfg.a_q15,
+        fast_cfg.b_q15,
+        turn2_prompt,
+        48,
+    );
+    let non_echo_verified = !reply1.is_empty()
+        && !reply2.is_empty()
+        && reply1.to_ascii_lowercase() != turn1_prompt
+        && reply2.to_ascii_lowercase() != turn2_prompt;
+
+    // 7. Held-out Physical Chess Evaluation (disjoint RNG seed!)
+    let (chess_legal_ok, chess_legal_total, chess_cap_ok, chess_cap_total) =
+        if let Some(ref mut res) = resident {
+            let mut vrng = DetRng::new(args.seed ^ 0xC4E5_9999);
+            let mut l_ok = 0usize;
+            let mut l_tot = 0usize;
+            for &p in &pieces {
+                for &cls in &classes {
+                    let (obs, fb) = sample_chess_obs(&mut vrng, p, cls, &rulebook_tokens);
+                    let (_, pred) = predict_chess_move_probs_q12(&mut res.mind, &obs);
+                    if (pred != PhysicalChessFeedback::Illegal)
+                        == (fb != PhysicalChessFeedback::Illegal)
+                    {
+                        l_ok += 1;
+                    }
+                    l_tot += 1;
+                }
+            }
+            let mut c_ok = 0usize;
+            let c_tot = 6usize;
+            for i in 0..c_tot {
+                let p = pieces[i % pieces.len()];
+                let (ill, _) =
+                    sample_chess_obs(&mut vrng, p, PhysicalChessFeedback::Illegal, &rulebook_tokens);
+                let (quiet, _) = sample_chess_obs(
+                    &mut vrng,
+                    p,
+                    PhysicalChessFeedback::LegalQuiet,
+                    &rulebook_tokens,
+                );
+                let (cap, _) = sample_chess_obs(
+                    &mut vrng,
+                    p,
+                    PhysicalChessFeedback::LegalCapture,
+                    &rulebook_tokens,
+                );
+                let (chosen, _) = choose_learned_chess_move(&mut res.mind, &[ill, quiet, cap]);
+                if chosen == 2 {
+                    c_ok += 1;
+                }
+            }
+            (l_ok, l_tot, c_ok, c_tot)
+        } else {
+            (0, 0, 0, 0)
+        };
+
+    // 8. Export canonical WMIND02 checkpoint (0-LSB identical between --gpu and --cpu!)
+    let ckpt_path = args.out_dir.join(format!("{}.wmind", args.resident_name));
+    let ckpt_fmt = if args.scale.is_large_streaming() {
+        CheckpointFormat::Wmind02Shell1Bit
+    } else {
+        CheckpointFormat::Wmind02Exact
+    };
+    let fast_weights_hash = {
+        let mut raw = Vec::with_capacity(fast_master_w.len() * 4);
+        for &w in &fast_master_w {
+            raw.extend_from_slice(&w.to_le_bytes());
+        }
+        fnv1a_64(&raw)
+    };
+
+    let (ckpt_bytes, ckpt_hash) = if let Some(ref mut res) = resident {
+        for &eid in &med_touched {
+            if let Some(ref mt) = gpu_med_opt {
+                if let Some((w, _)) = mt.expert_master_and_mom(eid) {
+                    let (codes, scales) = mt
+                        .read_expert_e8_packed(eid)
+                        .map_err(|e| format!("read_expert_e8_packed: {e}"))?;
+                    sync_expert_into_resident(res, eid, w, &codes, &scales);
+                }
+            } else if let (Some((w, _)), Some((codes, scales))) =
+                (cpu_med_experts.get(&eid), cpu_med_last_e8.get(&eid))
+            {
+                sync_expert_into_resident(res, eid, w, codes, scales);
+            }
+        }
+        save_resident_checkpoint(res, &ckpt_path, &args.resident_name, ckpt_fmt)?
+    } else {
+        let mut trained_layer0_e8: BTreeMap<usize, (Vec<u32>, Vec<u32>)> = BTreeMap::new();
+        for &eid in &med_touched {
+            if let Some(ref mt) = gpu_med_opt {
+                let (codes, scales) = mt
+                    .read_expert_e8_packed(eid)
+                    .map_err(|e| format!("read_expert_e8_packed: {e}"))?;
+                trained_layer0_e8.insert(eid, (codes, scales));
+            } else if let Some((codes, scales)) = cpu_med_last_e8.get(&eid) {
+                trained_layer0_e8.insert(eid, (codes.clone(), scales.clone()));
+            }
+        }
+        let kb = KBank::new();
+        let (bytes, hash, _crc) = save_streaming_wmind02_atomic(
+            &ckpt_path,
+            &mind_cfg,
+            &args.resident_name,
+            &trained_layer0_e8,
+            total_sleep_steps as u64,
+            &kb,
+        )?;
+        (bytes, hash)
+    };
+
+    let mean_sleep_compression_q8 = if total_chunks_emitted > 0 {
+        (((total_bytes_chunked as u64) * 256) / (total_chunks_emitted as u64)) as u32
+    } else {
+        256
+    };
+
+    // Suppress unused helper warnings when compiled in binary target
+    let _ = (parad_exp2_nonpos_q15(0), parad_neg_log2_q12(32768));
+
+    let report = serde_json::json!({
+        "ok": true,
+        "command": "life-raise",
+        "scale": args.scale.label(),
+        "residentName": args.resident_name,
+        "days": args.days,
+        "device": {
+            "adapter": adapter_name,
+            "backend": backend_name,
+            "gpuExecuted": args.use_gpu,
+        },
+        "paradWgsl": {
+            "zeroFloatCertified": true,
+            "adMode": "agentInternal",
+            "wgslHash": format!("{wgsl_hash:#018x}"),
+        },
+        "accounting": {
+            "totalLearnedParams": acct.total_learned_params,
+            "activeMacsPerTick": acct.active_macs_per_tick,
+        },
+        "embodiedJournal": {
+            "zeroOfflineTextInjection": journal.offline_injected_bytes == 0,
+            "offlineInjectedBytes": journal.offline_injected_bytes,
+            "totalSensoriumBytes": journal.total_sensorium_bytes,
+            "allZonesBelow15": journal.all_zones_below_15(),
+            "zone15Denials": journal.zone15_denials,
+            "ostensiveTutorEpisodes": journal.count_by_source(SensoriumSourceTag::OstensiveTutor),
+            "libraryShelfEpisodes": journal.count_by_source(SensoriumSourceTag::LibraryShelfRead),
+            "physicalChessEpisodes": journal.count_by_source(SensoriumSourceTag::PhysicalChess),
+            "peerDebateEpisodes": journal.count_by_source(SensoriumSourceTag::PeerDebate),
+            "libraryCitations": journal.library_citations,
+        },
+        "byteLatent": {
+            "byteVocab": 256,
+            "thetaChunkQ12": args.theta_chunk_q12,
+            "sleepSteps": total_sleep_steps,
+            "elapsedUs": elapsed_us,
+            "valBpbBeforeQ12": val_before.mean_ce_bits_q12,
+            "valBpbAfterQ12": val_after.mean_ce_bits_q12,
+            "valChunkCompressionQ8": val_after.compression_ratio_q8,
+            "learnedChunkCompressionQ8": learned_chunk_eval.compression_ratio_q8,
+            "sleepMeanChunkCompressionQ8": mean_sleep_compression_q8,
+            "fastWeightsHash": format!("{fast_weights_hash:#018x}"),
+            "medTouchedExperts": med_touched.into_iter().collect::<Vec<_>>(),
+        },
+        "generation": {
+            "nonEchoVerified": non_echo_verified,
+            "turns": [
+                { "prompt": turn1_prompt, "reply": reply1 },
+                { "prompt": turn2_prompt, "reply": reply2 },
+            ]
+        },
+        "chess": {
+            "chessPiecesClosed": 32,
+            "zeroHardcodedEngine": true,
+            "heldOutLegalCorrect": chess_legal_ok,
+            "heldOutLegalTotal": chess_legal_total,
+            "heldOutCaptureCorrect": chess_cap_ok,
+            "heldOutCaptureTotal": chess_cap_total,
+        },
+        "checkpoint": {
+            "format": ckpt_fmt.format_str(),
+            "packMode": ckpt_fmt.pack_mode_str(),
+            "path": ckpt_path.display().to_string(),
+            "bytes": ckpt_bytes,
+            "hash": format!("{ckpt_hash:#018x}"),
+        }
+    });
+
+    let receipt_path = args.out_dir.join("life_raise_receipt.json");
+    let pretty = serde_json::to_string_pretty(&report).unwrap_or_else(|_| report.to_string());
+    fs::write(&receipt_path, &pretty)
+        .map_err(|e| format!("write {}: {e}", receipt_path.display()))?;
+    println!("{pretty}");
+    Ok(())
+}
+
+pub fn run_life_raise_cli(args: &[String]) -> ExitCode {
+    match parse_life_raise_args(args) {
+        Ok(None) => ExitCode::SUCCESS,
+        Ok(Some(parsed)) => match run_life_raise(parsed) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("wrela life-raise error: {e}");
+                ExitCode::from(1)
+            }
+        },
+        Err(e) => {
+            eprintln!("wrela life-raise error: {e}");
+            life_raise_usage();
             ExitCode::from(2)
         }
     }

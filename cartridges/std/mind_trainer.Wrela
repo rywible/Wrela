@@ -103,4 +103,141 @@ module MindTrainer {
     let step_delta = sym_shr(clamp(ns_dir_q15, -32768, 32767) * lr, 16);
     clamp(w_q10 - decay - step_delta, 0 - lim, lim)
   }
+
+  // 17-point LUT for 2^(-i/16) in Q15 (exact 0-LSB match to real_mind::backbone::exp2_nonpos_q15).
+  step exp2_lut_q15(slot: i32) -> i32 {
+    match slot {
+      0 => 32768;
+      1 => 31379;
+      2 => 30048;
+      3 => 28774;
+      4 => 27554;
+      5 => 26386;
+      6 => 25268;
+      7 => 24196;
+      8 => 23170;
+      9 => 22188;
+      10 => 21247;
+      11 => 20347;
+      12 => 19484;
+      13 => 18658;
+      14 => 17867;
+      15 => 17110;
+      _ => 16384;
+    }
+  }
+
+  // Pure-integer 2^(x_q12 / 4096) * 32768 for x_q12 <= 0 (exact 0-LSB match to backbone.rs).
+  step exp2_nonpos_q15(x_q12: i32) -> i32 {
+    if x_q12 >= 0 {
+      32768
+    } else {
+      if x_q12 <= -61440 {
+        1
+      } else {
+        let neg = 0 - x_q12;
+        let k = neg >> 12;
+        if k >= 15 {
+          1
+        } else {
+          let r = neg & 4095;
+          let slot = r >> 8;
+          let frac = r & 255;
+          let y0 = exp2_lut_q15(slot);
+          let y1 = exp2_lut_q15(slot + 1);
+          let frac_val = y0 - (((y0 - y1) * frac) >> 8);
+          max(1, frac_val >> k)
+        }
+      }
+    }
+  }
+
+  // 17-point LUT for log2(1 + i/16) in Q12 (exact 0-LSB match to real_mind::backbone::neg_log2_q12).
+  step log2_lut_q12(slot: i32) -> i32 {
+    match slot {
+      0 => 0;
+      1 => 358;
+      2 => 696;
+      3 => 1016;
+      4 => 1319;
+      5 => 1607;
+      6 => 1882;
+      7 => 2145;
+      8 => 2396;
+      9 => 2637;
+      10 => 2868;
+      11 => 3091;
+      12 => 3305;
+      13 => 3512;
+      14 => 3711;
+      15 => 3904;
+      _ => 4096;
+    }
+  }
+
+  // Pure-integer highest set bit index b in 0..=14 for p in [1, 32767].
+  step msb_15(p: i32) -> i32 {
+    let b0 = if p >= 16384 { 14 } else { 0 };
+    let b1 = if b0 > 0 { b0 } else { if p >= 8192 { 13 } else { 0 } };
+    let b2 = if b1 > 0 { b1 } else { if p >= 4096 { 12 } else { 0 } };
+    let b3 = if b2 > 0 { b2 } else { if p >= 2048 { 11 } else { 0 } };
+    let b4 = if b3 > 0 { b3 } else { if p >= 1024 { 10 } else { 0 } };
+    let b5 = if b4 > 0 { b4 } else { if p >= 512 { 9 } else { 0 } };
+    let b6 = if b5 > 0 { b5 } else { if p >= 256 { 8 } else { 0 } };
+    let b7 = if b6 > 0 { b6 } else { if p >= 128 { 7 } else { 0 } };
+    let b8 = if b7 > 0 { b7 } else { if p >= 64 { 6 } else { 0 } };
+    let b9 = if b8 > 0 { b8 } else { if p >= 32 { 5 } else { 0 } };
+    let b10 = if b9 > 0 { b9 } else { if p >= 16 { 4 } else { 0 } };
+    let b11 = if b10 > 0 { b10 } else { if p >= 8 { 3 } else { 0 } };
+    let b12 = if b11 > 0 { b11 } else { if p >= 4 { 2 } else { 0 } };
+    if b12 > 0 { b12 } else { if p >= 2 { 1 } else { 0 } }
+  }
+
+  // Pure-integer -log2(p_q15 / 32768) in Q12 bits/byte (4096 == 1.0 bpb, 0-LSB match to backbone.rs).
+  step neg_log2_q12(p_q15: i32) -> i32 {
+    let p = clamp(p_q15, 1, 32768);
+    if p >= 32768 {
+      0
+    } else {
+      let b = msb_15(p);
+      let int_bits = 15 - b;
+      let rem = p - (1 << b);
+      let m_q12 = if b >= 12 { rem >> (b - 12) } else { rem << (12 - b) };
+      let slot = min(15, m_q12 >> 8);
+      let frac = m_q12 & 255;
+      let l0 = log2_lut_q12(slot);
+      let l1 = log2_lut_q12(slot + 1);
+      let frac_log = l0 + (((l1 - l0) * frac) >> 8);
+      max(0, int_bits * 4096 - frac_log)
+    }
+  }
+
+  // Exact pure-integer softmax cross-entropy logit gradient scaled to Q11 ([-2048, 2048])
+  // so BPTT reverse-mode adjoints stay strictly overflow-free inside [-32768, 32767].
+  step ce_logit_grad_q11(p_q15: i32, is_target: i32) -> i32 {
+    let p = clamp(p_q15, 1, 32768);
+    let d_q15 = if is_target != 0 { p - 32768 } else { p };
+    clamp(sym_shr(d_q15, 4), -2048, 2048)
+  }
+
+  // Dynamic surprise boundary chunking predicate (@fast 1x -> @med ~4x):
+  // emits 1 iff (span >= min_span && surprise_q12 >= theta_q12) || span >= max_span || byte == ETX(3).
+  step byte_chunk_trigger(
+    surprise_q12: i32,
+    theta_q12: i32,
+    span: i32,
+    min_span: i32,
+    max_span: i32,
+    byte_val: i32
+  ) -> i32 {
+    if byte_val == 3 {
+      1
+    } else {
+      if span >= max_span {
+        1
+      } else {
+        if span >= min_span && surprise_q12 >= theta_q12 { 1 } else { 0 }
+      }
+    }
+  }
 }
