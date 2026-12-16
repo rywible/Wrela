@@ -1408,7 +1408,7 @@ world HoloMaterialsUnified {
 fn phase42_m6_explicit_micro_geometry_wbvh1_and_valley_cell_scatter_falsification() {
     use wrela_tune::micro_geo_exporter::{
         build_riverbank_micro_patch, normalize_q12_int, pack_n_q9, sample_default_riverbank_cells,
-        unpack_n_q9, validate_wbvh1, wbvh1_occluded, wbvh1_trace, MicroMaterialId,
+        unpack_n_q9, validate_wbvh1, wbvh1_occluded, wbvh1_trace_with_steps, MicroMaterialId,
         Pga16TransformQ12, RiverbankPatchConfig, SPECTRAL_STRIDE_WORDS, WBVH1_INST_WORDS,
         WBVH1_MAGIC, WBVH1_NODE_WORDS, WBVH1_PRIM_WORDS, WBVH1_VERSION,
     };
@@ -1492,9 +1492,9 @@ world MicroPatchVerify {
     let n_insts = vm.read_field::<i32>("hdr_insts", 0).unwrap() as usize;
     let eff_leaves = vm.read_field::<i32>("eff_leaves", 0).unwrap() as usize;
     let eff_tris = vm.read_field::<i32>("eff_tris", 0).unwrap() as usize;
-    assert!(n_nodes > 500 && n_prims > 500 && n_insts > 300);
-    assert!(eff_leaves >= 10_000, "expected >= 10k crisp instanced 3D leaves/needles, got {eff_leaves}");
-    assert!(eff_tris >= 40_000, "expected >= 40k effective 3D triangles, got {eff_tris}");
+    assert!(n_nodes > 500 && n_prims > 500 && n_insts > 700);
+    assert!(eff_leaves >= 30_000, "expected >= 30k lush instanced 3D leaves/needles (M8 3x-4x crown fullness), got {eff_leaves}");
+    assert!(eff_tris >= 100_000, "expected >= 100k effective 3D triangles, got {eff_tris}");
 
     // Verify physical 8-band chlorophyll reflectance & cobble wet-darkening directly from compiled Wasm!
     let l540 = vm.read_field::<i32>("leaf_540nm", 0).unwrap();
@@ -1535,7 +1535,7 @@ world MicroPatchVerify {
         );
     }
 
-    // Verify live ray tracing & shadow occlusion from all 3 Northlight hero cameras (`#372`).
+    // Verify live ray tracing, shadow occlusion, and `< 256` traversal step safety across all 3 Northlight hero cameras (`#372`).
     let mut all_mats_hit = [false; MicroMaterialId::COUNT];
     for &(name, cam) in &[
         ("desk", [0, 305, -140]),
@@ -1543,10 +1543,15 @@ world MicroPatchVerify {
         ("waterline", [449, 145, 3109]),
     ] {
         let mut cam_hits = 0usize;
+        let mut max_tlas_steps = 0usize;
+        let mut max_blas_steps = 0usize;
         for gy in -14..=14 {
             for gx in -20..=20 {
                 let d = normalize_q12_int(gx * 120, gy * 95 - 380, 4096);
-                let h = wbvh1_trace(&bvh_words, cam[0], cam[1], cam[2], d[0], d[1], d[2], 7680);
+                let (h, t_steps, b_steps) =
+                    wbvh1_trace_with_steps(&bvh_words, cam[0], cam[1], cam[2], d[0], d[1], d[2], 7680);
+                max_tlas_steps = max_tlas_steps.max(t_steps);
+                max_blas_steps = max_blas_steps.max(b_steps);
                 if h[0] >= 0 {
                     cam_hits += 1;
                     let mat_id = (h[3] & 0x3FFF) as usize;
@@ -1564,7 +1569,11 @@ world MicroPatchVerify {
                 }
             }
         }
-        assert!(cam_hits >= 40, "expected rich micro-geometry visibility from {name}, got {cam_hits}");
+        assert!(cam_hits >= 80, "expected rich M8 micro-geometry visibility from {name}, got {cam_hits}");
+        assert!(
+            max_tlas_steps < 256 && max_blas_steps < 256,
+            "camera {name} exceeded BvhCode.lean 256-step bound: tlas={max_tlas_steps}, blas={max_blas_steps}"
+        );
     }
     let distinct_mats = all_mats_hit.iter().filter(|&&b| b).count();
     assert!(
@@ -1615,9 +1624,9 @@ world MicroPatchVerify {
 #[test]
 fn phase42_m7_real_polyhaven_cc0_scans_study_terrace_and_pbr_atlas_compile_and_verify() {
     use wrela_tune::micro_geo_exporter::{
-        build_study_terrace_micro_patch, normalize_q12_int, validate_wbvh1, wbvh1_occluded,
-        wbvh1_trace, WBVH1_INST_WORDS, WBVH1_MAGIC, WBVH1_NODE_WORDS, WBVH1_PRIM_WORDS,
-        WBVH1_VERSION,
+        build_study_terrace_micro_patch, normalize_q12_int, unpack_n_q9, validate_wbvh1,
+        wbvh1_occluded, wbvh1_trace_with_steps, WBVH1_INST_WORDS, WBVH1_MAGIC, WBVH1_NODE_WORDS,
+        WBVH1_PRIM_WORDS, WBVH1_VERSION,
     };
     use wrela_tune::photogrammetry_ingest::{
         sha256_hex, verify_gltf_scan_provenance, GltfScanProvenance,
@@ -1661,6 +1670,26 @@ fn phase42_m7_real_polyhaven_cc0_scans_study_terrace_and_pbr_atlas_compile_and_v
             assert!(prov.diffuse_sha256.as_ref().map(|d| d.len()) == Some(64));
         }
     }
+
+    // Verify M8 photographic polish density receipts on MicroRiverbankPatch & MicroStudyTerrace!
+    let rb_json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(mat_dir.join("micro_riverbank_patch.json")).unwrap())
+            .unwrap();
+    assert!(rb_json["scatter"]["alder_leaf_clusters"].as_u64().unwrap() >= 300);
+    assert!(rb_json["scatter"]["spruce_needle_plumes"].as_u64().unwrap() >= 280);
+    assert!(rb_json["scatter"]["effective_leaves"].as_u64().unwrap() >= 32_000);
+    assert!(rb_json["scatter"]["riparian_sedges"].as_u64().unwrap() >= 70);
+    assert!(rb_json["scatter"]["sword_ferns"].as_u64().unwrap() >= 20);
+    assert!(rb_json["scatter"]["river_cobbles"].as_u64().unwrap() >= 150);
+
+    let st_json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(mat_dir.join("micro_study_terrace.json")).unwrap())
+            .unwrap();
+    assert!(
+        st_json["fixturePrims"].as_u64().unwrap() >= 500,
+        "expected M8 smooth-normal sphere/bulb/shade + beveled paper stack/journal fixtures >= 500, got {}",
+        st_json["fixturePrims"]
+    );
 
     // Verify `pbr_measured_atlas.json` provenance receipt for all 4 real Poly Haven 1K PBR sets!
     let atlas_bytes = std::fs::read(mat_dir.join("pbr_measured_atlas.Wrela")).unwrap();
@@ -1786,12 +1815,16 @@ world NorthlightM7Unified {
     assert!(st_audit.total_words <= 25_000);
 
     // Trace from Northlight study desk camera `[0, 305, -140]` -> must hit beveled desk planks,
-    // lamp/folio/plinth, and outdoor stone patio slabs with exact `wbvh1_occluded` agreement!
+    // lamp/bulb/sphere/paper-stack/journal/folio/plinth, and patio slabs with `< 256` steps!
     let mut desk_hits = 0usize;
+    let mut st_max_tlas = 0usize;
+    let mut st_max_blas = 0usize;
     for gy in -16..=16 {
         for gx in -24..=24 {
             let d = normalize_q12_int(gx * 110, gy * 90 - 420, 4096);
-            let h = wbvh1_trace(&st_words, 0, 305, -140, d[0], d[1], d[2], 7680);
+            let (h, ts, bs) = wbvh1_trace_with_steps(&st_words, 0, 305, -140, d[0], d[1], d[2], 7680);
+            st_max_tlas = st_max_tlas.max(ts);
+            st_max_blas = st_max_blas.max(bs);
             if h[0] >= 0 {
                 desk_hits += 1;
                 assert_eq!(
@@ -1802,6 +1835,30 @@ world NorthlightM7Unified {
         }
     }
     assert!(desk_hits >= 500, "expected rich desk+patio hits from study camera, got {desk_hits}");
+    assert!(
+        st_max_tlas < 256 && st_max_blas < 256,
+        "MicroStudyTerrace exceeded BvhCode.lean 256-step bound: tlas={st_max_tlas}, blas={st_max_blas}"
+    );
+    // Targeted probe rays proving smooth-normal brass sphere, frosted bulb, 24-seg lamp shade,
+    // and clean beveled paper stack + rotated journal are directly hittable with valid smooth normals!
+    for &(label, target) in &[
+        ("brass_sphere", [128, 250, 287]),
+        ("lamp_bulb", [-138, 294, 229]),
+        ("lamp_shade", [-138, 316, 195]),
+        ("paper_stack", [-159, 200, 292]),
+        ("leather_journal", [-162, 221, 286]),
+    ] {
+        let d = normalize_q12_int(
+            i64::from(target[0] - 0),
+            i64::from(target[1] - 305),
+            i64::from(target[2] - (-140)),
+        );
+        let (h, _, _) = wbvh1_trace_with_steps(&st_words, 0, 305, -140, d[0], d[1], d[2], 2048);
+        assert!(h[0] >= 0, "expected direct WBVH1 hit on M8 study prop {label}");
+        let n = unpack_n_q9(h[4]);
+        let n2 = n[0] * n[0] + n[1] * n[1] + n[2] * n[2];
+        assert!(n2 > 180_000 && n2 <= 270_000, "invalid smooth Q9 normal {n:?} on {label}");
+    }
 
     // 3. Offline deterministic CI fallback works with zero network / zero cache!
     let offline_st = build_study_terrace_micro_patch(None, 0x570D).expect("offline study/terrace fallback");

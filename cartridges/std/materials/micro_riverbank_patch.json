@@ -67,29 +67,29 @@
       "source_vertices": 3641
     }
   ],
-  "insts": 592,
+  "insts": 1060,
   "license": "CC0-1.0",
   "liveValleyTick": 5140,
   "module": "MicroRiverbankPatch",
-  "nodes": 1754,
-  "prims": 1606,
+  "nodes": 1876,
+  "prims": 1788,
   "scatter": {
-    "alder_leaf_clusters": 224,
+    "alder_leaf_clusters": 344,
     "duff_wrack_clusters": 26,
-    "effective_bricks": 170,
-    "effective_capsules": 1941,
-    "effective_leaves": 12576,
-    "effective_triangles": 61300,
-    "exposed_root_moss": 11,
-    "granite_boulders": 14,
+    "effective_bricks": 206,
+    "effective_capsules": 3203,
+    "effective_leaves": 37800,
+    "effective_triangles": 137012,
+    "exposed_root_moss": 17,
+    "granite_boulders": 19,
     "hero_alder_trunks": 2,
     "hero_spruce_trunks": 2,
-    "riparian_sedges": 30,
-    "river_cobbles": 134,
-    "spruce_needle_plumes": 141,
-    "sword_ferns": 8
+    "riparian_sedges": 102,
+    "river_cobbles": 188,
+    "spruce_needle_plumes": 331,
+    "sword_ferns": 29
   },
-  "wbvh1Sha256": "cb52bfee823463587520a1b25b7ae05af31ea6dc0ca161b71c75f41f866f8288",
-  "wbvh1Words": 42784,
-  "wrelaModuleSha256": "3223607d0b7c17e2ae158161b6aaada88531294865a29cee6cf89d9f17b0b6a3"
+  "wbvh1Sha256": "bbbdf0a076fe2ff5cde2b6bfe5227e724115a460c80fd223a5917b367d89f37e",
+  "wbvh1Words": 53432,
+  "wrelaModuleSha256": "15612734c79bfeca703cd0d9e75e255dd36070db2eca8a37b5cc3f7b4a2d546c"
 }

@@ -12,16 +12,16 @@
       "source_vertices": 6078
     }
   ],
-  "fixturePrims": 120,
+  "fixturePrims": 601,
   "insts": 5,
   "license": "CC0-1.0",
   "module": "MicroStudyTerrace",
-  "nodes": 501,
+  "nodes": 789,
   "plankCount": 8,
-  "prims": 821,
+  "prims": 1302,
   "slabCount": 18,
   "terraceBoulders": 4,
-  "wbvh1Sha256": "5a78936a038ba2e8a439a47de17affa42068901b1e80ab9bf8b9ea98957d0396",
-  "wbvh1Words": 13948,
-  "wrelaModuleSha256": "051c9b4f3eb11c85e00b9bbae6032768dd30e7e5c9b1239bce1fdf78446c8057"
+  "wbvh1Sha256": "87b0c2cc20f718f389d14d42ad0ad961e6dd979127b0ea5e843c6582f9a301f3",
+  "wbvh1Words": 22024,
+  "wrelaModuleSha256": "6dbe66396c84a531f9e68e57eb2f93bddc974c38622419075329bf90622c90b7"
 }
