@@ -22,10 +22,12 @@ pub use wrela_abi::{CartridgeManifest, Field, ProbeEvaluator, Vec3Fix16};
 mod cartridge;
 pub use cartridge::ModuleCache;
 pub mod archipelago;
+pub mod bitslice_exec;
 pub mod hashlife_dag;
 pub mod landauer_godel;
 pub mod lightcone_sched;
 pub mod parareal_sched;
+pub mod spatial_os;
 pub mod time_bridge;
 pub mod time_schedule;
 #[cfg(any(target_os = "macos", target_os = "linux"))]

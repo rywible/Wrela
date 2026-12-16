@@ -36,6 +36,14 @@ pub enum ArchipelagoError {
         expected: u64,
         got: u64,
     },
+    MisroutedEnvelope {
+        expected_to: u32,
+        got_to: u32,
+    },
+    InvalidArrivalTick {
+        expected_tick: u64,
+        got_arrive_tick: u64,
+    },
     InvalidPageIndex {
         page: usize,
         num_pages: usize,
@@ -68,6 +76,20 @@ impl fmt::Display for ArchipelagoError {
             } => write!(
                 f,
                 "receipt sequence violation ({from} -> {to}): expected {expected}, got {got}"
+            ),
+            Self::MisroutedEnvelope {
+                expected_to,
+                got_to,
+            } => write!(
+                f,
+                "misrouted envelope: island {expected_to} received payload addressed to {got_to}"
+            ),
+            Self::InvalidArrivalTick {
+                expected_tick,
+                got_arrive_tick,
+            } => write!(
+                f,
+                "arrival tick mismatch: island at tick {expected_tick} received envelope due at {got_arrive_tick}"
             ),
             Self::InvalidPageIndex { page, num_pages } => {
                 write!(f, "CoW page index {page} out of bounds (num_pages={num_pages})")
@@ -299,6 +321,18 @@ impl Island {
     pub fn step_local(&mut self, inbox: &[InTransitEnvelope]) -> Result<(), ArchipelagoError> {
         // 1. Admit explicitly delivered physical boundary payloads in canonical order.
         for env in inbox {
+            if env.to != self.id {
+                return Err(ArchipelagoError::MisroutedEnvelope {
+                    expected_to: self.id,
+                    got_to: env.to,
+                });
+            }
+            if env.arrive_tick != self.tick {
+                return Err(ArchipelagoError::InvalidArrivalTick {
+                    expected_tick: self.tick,
+                    got_arrive_tick: env.arrive_tick,
+                });
+            }
             let prev_seq = self.consumed_seq.get(&env.from).copied().unwrap_or(0);
             if env.seq != prev_seq + 1 {
                 return Err(ArchipelagoError::InvalidReceiptSequence {
@@ -776,6 +810,42 @@ mod tests {
                 to: 1,
                 expected: 2,
                 got: 1,
+            })
+        ));
+
+        // Negative control: misrouted envelope (env.to != self.id) rejected directly in step_local!
+        let misrouted = InTransitEnvelope {
+            from: 0,
+            to: 2, // addressed to island 2, handed to island 1!
+            seq: 2,
+            depart_tick: 0,
+            arrive_tick: 5,
+            transit_cost: 0,
+            payload: BoundaryPayload::Cargo { units: 10 },
+        };
+        assert!(matches!(
+            hub.islands[1].step_local(&[misrouted]),
+            Err(ArchipelagoError::MisroutedEnvelope {
+                expected_to: 1,
+                got_to: 2,
+            })
+        ));
+
+        // Negative control: premature/late arrival tick (env.arrive_tick != self.tick) rejected!
+        let early = InTransitEnvelope {
+            from: 0,
+            to: 1,
+            seq: 2,
+            depart_tick: 0,
+            arrive_tick: 6, // island is at tick 5!
+            transit_cost: 0,
+            payload: BoundaryPayload::Cargo { units: 10 },
+        };
+        assert!(matches!(
+            hub.islands[1].step_local(&[early]),
+            Err(ArchipelagoError::InvalidArrivalTick {
+                expected_tick: 5,
+                got_arrive_tick: 6,
             })
         ));
     }
