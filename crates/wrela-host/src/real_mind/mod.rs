@@ -14,8 +14,10 @@
 //!   `SensoryPacket` -> `ActuatorPacket`, paying physical energy (`mJ`) per forward/update step.
 
 pub mod backbone;
+pub mod dialogue_adapter;
 pub mod episodic_memory;
 pub mod eprop_bptt;
+pub mod evoi_mill;
 pub mod grounding_world;
 
 pub use backbone::{
@@ -25,6 +27,7 @@ pub use backbone::{
     Q12_ONE, Q15_ONE, S4_DECAY_MAX_Q15, SENSORY_FLAT_DIM, SENSORY_GRID_DIM, SENSORY_POINT_DIM,
     SENSORY_PROPRIO_DIM, SENSORY_RAY_DIM,
 };
+pub use dialogue_adapter::RealMindDialogueResident;
 pub use episodic_memory::{
     EpisodicSemanticMemory, MemorySlot, ReplayEpisode, ReplayTarget, ReplayTick,
 };
@@ -32,6 +35,15 @@ pub use eprop_bptt::{
     energy_mj_from_work, integer_muon_update_i16, online_eprop_spatial_step,
     online_eprop_utterance_step, run_sleep_bptt_epoch, EPropEligibility, SleepBpttState,
     SleepEpochReport,
+};
+pub use evoi_mill::{
+    bayes_update_q12, compute_probe_evoi_q8, decode_physical_scroll,
+    encode_diagnostic_procedure_scroll, encode_old_answer_only_scroll, encode_scrambled_scroll,
+    estimate_walk_energy_mj, max_action_value_q8, mill_obs_to_sensory_packet,
+    run_fresh_zero_mind_successor, run_mill_epistemic_episode, summarize_successor_competence,
+    walk_env, CandidateProbe, DecodedScroll, EpistemicPolicyKind, LearnedMillWorldModel,
+    MillActorEnv, MillPolicyEpisodeReport, PermittedSiteMap, SiteActionPermissions,
+    SuccessorVisitReport, WaveScrollCondition,
 };
 pub use grounding_world::{
     grid_to_sensory_packet, puzzle_demo_packets, sample_spatial_puzzle, sample_sprite_grid,
