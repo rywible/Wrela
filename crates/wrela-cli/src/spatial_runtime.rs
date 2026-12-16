@@ -88,6 +88,7 @@ pub enum SpatialRuntimeError {
         expected_root_hash: u64,
         actual_state_hash: u64,
     },
+    WalCorrupted(String),
     ParIrDivergence {
         tick: u32,
         wasm_hash: u64,
@@ -129,6 +130,7 @@ impl fmt::Display for SpatialRuntimeError {
                 f,
                 "WAL checkpoint {wal_head} hash mismatch: expected {expected_root_hash:#x}, got {actual_state_hash:#x}"
             ),
+            Self::WalCorrupted(msg) => write!(f, "CoW-Delta WAL corruption detected: {msg}"),
             Self::ParIrDivergence {
                 tick,
                 wasm_hash,
@@ -3709,5 +3711,697 @@ pub fn run_live_wrela_coupled_ac8_profile(
         final_world_hash,
         final_sensory_hash,
         final_actuator_hash,
+    })
+}
+
+// ============================================================================
+// Phase 44 M13: Pure-Integer CoW-Delta WAL (Base + Sparse Dirty-256B-Stripe
+// XOR-Run Delta Frames + IEEE-CRC32 + ACID `DualSuperblock` Epoch Commit)
+// ============================================================================
+
+/// Default stripe granularity for sparse XOR-run CoW-Delta WAL frames (`256 B` = 64 words).
+pub const COW_DELTA_STRIPE_BYTES: usize = 256;
+const COW_DELTA_BASE_MAGIC: [u8; 8] = *b"WDWBASE1";
+const COW_DELTA_FRAME_MAGIC: [u8; 8] = *b"WDWDLT01";
+
+/// Pure-integer IEEE-802.3 CRC32 (`0xEDB8_8320`, zero floats).
+#[inline]
+pub fn cow_delta_crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in data {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320u32 & mask);
+        }
+    }
+    !crc
+}
+
+/// Lossless pure-integer sparse XOR-run encoder over a single dirty stripe.
+/// Encodes `xor_buf[i] = prev[i] ^ cur[i]` as a sequence of `(skip_zeros: u8, lit_len: u8, lit_bytes)`.
+fn encode_xor_runs(prev: &[u8], cur: &[u8], out: &mut Vec<u8>) {
+    debug_assert_eq!(prev.len(), cur.len());
+    let len = prev.len();
+    let mut i = 0usize;
+    while i < len {
+        let mut zeros = 0usize;
+        while i + zeros < len && (prev[i + zeros] ^ cur[i + zeros]) == 0 && zeros < 255 {
+            zeros += 1;
+        }
+        i += zeros;
+        if i >= len {
+            break;
+        }
+        let lit_start = i;
+        let mut lit_len = 0usize;
+        while i + lit_len < len && lit_len < 255 {
+            // Stop literal run when we encounter >= 2 consecutive zero XOR bytes
+            if (prev[i + lit_len] ^ cur[i + lit_len]) == 0
+                && i + lit_len + 1 < len
+                && (prev[i + lit_len + 1] ^ cur[i + lit_len + 1]) == 0
+            {
+                break;
+            }
+            lit_len += 1;
+        }
+        out.push(zeros as u8);
+        out.push(lit_len as u8);
+        for k in 0..lit_len {
+            out.push(prev[lit_start + k] ^ cur[lit_start + k]);
+        }
+        i += lit_len;
+    }
+}
+
+/// Lossless pure-integer XOR-run decoder applying an encoded stripe delta in-place onto `dst`.
+fn decode_xor_runs_in_place(encoded: &[u8], dst: &mut [u8]) -> Result<(), SpatialRuntimeError> {
+    let mut pos = 0usize;
+    let mut out_idx = 0usize;
+    while pos < encoded.len() {
+        if pos + 2 > encoded.len() {
+            return Err(SpatialRuntimeError::WalCorrupted(
+                "truncated XOR-run chunk header".into(),
+            ));
+        }
+        let skip = encoded[pos] as usize;
+        let lit_len = encoded[pos + 1] as usize;
+        pos += 2;
+        if pos + lit_len > encoded.len() {
+            return Err(SpatialRuntimeError::WalCorrupted(
+                "truncated XOR-run literal payload".into(),
+            ));
+        }
+        out_idx = out_idx
+            .checked_add(skip)
+            .ok_or_else(|| SpatialRuntimeError::WalCorrupted("XOR-run index overflow".into()))?;
+        if out_idx + lit_len > dst.len() {
+            return Err(SpatialRuntimeError::WalCorrupted(format!(
+                "XOR-run write out of stripe bounds: {} + {} > {}",
+                out_idx,
+                lit_len,
+                dst.len()
+            )));
+        }
+        for k in 0..lit_len {
+            dst[out_idx + k] ^= encoded[pos + k];
+        }
+        out_idx += lit_len;
+        pos += lit_len;
+    }
+    Ok(())
+}
+
+/// Receipt returned after committing one sparse CoW-Delta WAL frame + `DualSuperblock` flip.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CowDeltaCommitReceipt {
+    pub wal_head: u64,
+    pub dirty_stripes: usize,
+    pub total_stripes: usize,
+    pub delta_frame_bytes: usize,
+    pub superblock_slot_bytes: usize,
+    pub total_wal_bytes_written: usize,
+    pub post_state_hash: u64,
+}
+
+/// Pure-integer CoW-Delta Write-Ahead Log pairing a CRC32-verified base snapshot, chained sparse
+/// dirty-stripe XOR-run delta frames (`WDWDLT01`), and ping-pong ACID `DualSuperblock` commits.
+#[derive(Clone, Debug)]
+pub struct CowDeltaWal {
+    pub state_len: usize,
+    pub stripe_bytes: usize,
+    pub base_frame: Vec<u8>,
+    pub delta_frames: Vec<Vec<u8>>,
+    pub superblock: DualSuperblock,
+    last_committed_state: Vec<u8>,
+    next_wal_head: u64,
+}
+
+impl CowDeltaWal {
+    /// Initialize a CoW-Delta WAL anchored on `base_state` with stripe size `stripe_bytes`
+    /// (typically `COW_DELTA_STRIPE_BYTES = 256`).
+    pub fn init(base_state: &[u8], stripe_bytes: usize) -> Result<Self, SpatialRuntimeError> {
+        if base_state.is_empty() || stripe_bytes == 0 || stripe_bytes > 65_536 {
+            return Err(SpatialRuntimeError::WalCorrupted(
+                "invalid base_state or stripe_bytes".into(),
+            ));
+        }
+        let base_hash = fnv1a_64(base_state);
+        let num_stripes = (base_state.len() + stripe_bytes - 1) / stripe_bytes;
+        let mut base_frame = Vec::with_capacity(28 + base_state.len());
+        base_frame.extend_from_slice(&COW_DELTA_BASE_MAGIC);
+        base_frame.extend_from_slice(&(base_state.len() as u32).to_le_bytes());
+        base_frame.extend_from_slice(&(stripe_bytes as u32).to_le_bytes());
+        base_frame.extend_from_slice(&base_hash.to_le_bytes());
+        base_frame.extend_from_slice(base_state);
+        let crc = cow_delta_crc32(&base_frame);
+        base_frame.extend_from_slice(&crc.to_le_bytes());
+
+        let superblock = DualSuperblock::init(base_hash, 0, num_stripes as u32);
+        Ok(Self {
+            state_len: base_state.len(),
+            stripe_bytes,
+            base_frame,
+            delta_frames: Vec::new(),
+            superblock,
+            last_committed_state: base_state.to_vec(),
+            next_wal_head: 1,
+        })
+    }
+
+    /// Encode ONLY dirty stripes (byte-wise XOR + sparse zero-run compression) between the
+    /// previous committed state and `cur_state`, append a CRC32-verified chained delta frame,
+    /// and flip the ping-pong ACID `DualSuperblock`.
+    pub fn commit_delta(
+        &mut self,
+        cur_state: &[u8],
+    ) -> Result<CowDeltaCommitReceipt, SpatialRuntimeError> {
+        if cur_state.len() != self.state_len {
+            return Err(SpatialRuntimeError::WalCorrupted(format!(
+                "state length mismatch: got {}, expected {}",
+                cur_state.len(),
+                self.state_len
+            )));
+        }
+        let wal_head = self.next_wal_head;
+        let prev_wal_head = wal_head - 1;
+        let post_state_hash = fnv1a_64(cur_state);
+        let total_stripes = (self.state_len + self.stripe_bytes - 1) / self.stripe_bytes;
+
+        let mut dirty_stripe_payloads: Vec<(u16, Vec<u8>)> = Vec::new();
+        let mut scratch = Vec::with_capacity(self.stripe_bytes + 8);
+        for s_idx in 0..total_stripes {
+            let start = s_idx * self.stripe_bytes;
+            let end = (start + self.stripe_bytes).min(self.state_len);
+            let prev_sl = &self.last_committed_state[start..end];
+            let cur_sl = &cur_state[start..end];
+            if prev_sl != cur_sl {
+                scratch.clear();
+                encode_xor_runs(prev_sl, cur_sl, &mut scratch);
+                dirty_stripe_payloads.push((s_idx as u16, scratch.clone()));
+            }
+        }
+        let dirty_stripes = dirty_stripe_payloads.len();
+
+        let body_est: usize = dirty_stripe_payloads
+            .iter()
+            .map(|(_, b)| 4 + b.len())
+            .sum();
+        let mut frame = Vec::with_capacity(38 + body_est);
+        frame.extend_from_slice(&COW_DELTA_FRAME_MAGIC);
+        frame.extend_from_slice(&wal_head.to_le_bytes());
+        frame.extend_from_slice(&prev_wal_head.to_le_bytes());
+        frame.extend_from_slice(&post_state_hash.to_le_bytes());
+        frame.extend_from_slice(&(dirty_stripes as u16).to_le_bytes());
+        for (s_idx, enc) in &dirty_stripe_payloads {
+            frame.extend_from_slice(&s_idx.to_le_bytes());
+            frame.extend_from_slice(&(enc.len() as u16).to_le_bytes());
+            frame.extend_from_slice(enc);
+        }
+        let crc = cow_delta_crc32(&frame);
+        frame.extend_from_slice(&crc.to_le_bytes());
+
+        let delta_frame_bytes = frame.len();
+        let superblock_slot_bytes = std::mem::size_of::<SuperblockSlot>();
+        self.superblock
+            .commit_flip(post_state_hash, wal_head, total_stripes as u32)?;
+        self.delta_frames.push(frame);
+        self.last_committed_state.copy_from_slice(cur_state);
+        self.next_wal_head += 1;
+
+        Ok(CowDeltaCommitReceipt {
+            wal_head,
+            dirty_stripes,
+            total_stripes,
+            delta_frame_bytes,
+            superblock_slot_bytes,
+            total_wal_bytes_written: delta_frame_bytes + superblock_slot_bytes,
+            post_state_hash,
+        })
+    }
+
+    /// Simulate sudden power loss mid-write: appends an uncommitted torn/truncated tail delta
+    /// frame AND writes a torn higher-generation `SuperblockSlot` (corrupted checksum) into the
+    /// inactive superblock slot while leaving the last committed superblock slot intact.
+    pub fn simulate_torn_tail_write(&mut self) -> Result<(), SpatialRuntimeError> {
+        let committed = self.superblock.recover_highest_valid()?;
+        let active_idx = if self.superblock.slots[0].is_valid()
+            && self.superblock.slots[0].gen_seq == committed.gen_seq
+        {
+            0
+        } else {
+            1
+        };
+        let tear_slot = 1 - active_idx;
+        let mut torn_slot = SuperblockSlot::new(
+            committed.gen_seq + 1,
+            0xDEAD_BEEF_1337_C0DEu64,
+            committed.wal_head + 1,
+            ((self.state_len + self.stripe_bytes - 1) / self.stripe_bytes) as u32,
+        );
+        torn_slot.checksum ^= 0x00FF_A5A5_5A5A_00FF;
+        self.superblock.slots[tear_slot] = torn_slot;
+
+        // Append a partially flushed / corrupted tail delta frame beyond `committed.wal_head`
+        let mut torn_frame = Vec::with_capacity(20);
+        torn_frame.extend_from_slice(&COW_DELTA_FRAME_MAGIC);
+        torn_frame.extend_from_slice(&(committed.wal_head + 1).to_le_bytes());
+        torn_frame.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+        self.delta_frames.push(torn_frame);
+        Ok(())
+    }
+
+    /// Cold-recover full `.Wrela` state bytes strictly from `DualSuperblock` + `base_frame` +
+    /// chained `delta_frames[0..recovered.wal_head]`, discarding any uncommitted torn tail frames
+    /// and failing closed on ANY 1-bit tamper, truncation, or chain break.
+    pub fn recover_state_bytes(&self) -> Result<(u64, u64, Vec<u8>, usize), SpatialRuntimeError> {
+        let slot = self.superblock.recover_highest_valid()?;
+
+        // 1. Validate `WDWBASE1` base frame magic + IEEE-CRC32 + content hash
+        if self.base_frame.len() < 28 {
+            return Err(SpatialRuntimeError::WalCorrupted(
+                "truncated base frame".into(),
+            ));
+        }
+        if self.base_frame[0..8] != COW_DELTA_BASE_MAGIC {
+            return Err(SpatialRuntimeError::WalCorrupted(
+                "invalid base frame magic".into(),
+            ));
+        }
+        let body_end = self.base_frame.len() - 4;
+        let stored_base_crc =
+            u32::from_le_bytes(self.base_frame[body_end..].try_into().unwrap());
+        let calc_base_crc = cow_delta_crc32(&self.base_frame[..body_end]);
+        if stored_base_crc != calc_base_crc {
+            return Err(SpatialRuntimeError::WalCorrupted(format!(
+                "base frame CRC32 mismatch: stored={stored_base_crc:#x} != calc={calc_base_crc:#x}"
+            )));
+        }
+        let state_len = u32::from_le_bytes(self.base_frame[8..12].try_into().unwrap()) as usize;
+        let stripe_bytes =
+            u32::from_le_bytes(self.base_frame[12..16].try_into().unwrap()) as usize;
+        let expected_base_hash =
+            u64::from_le_bytes(self.base_frame[16..24].try_into().unwrap());
+        if 24 + state_len != body_end || stripe_bytes == 0 {
+            return Err(SpatialRuntimeError::WalCorrupted(
+                "base frame length mismatch".into(),
+            ));
+        }
+        let mut state = self.base_frame[24..24 + state_len].to_vec();
+        let actual_base_hash = fnv1a_64(&state);
+        if actual_base_hash != expected_base_hash {
+            return Err(SpatialRuntimeError::WalCorrupted(format!(
+                "base state hash mismatch: expected={expected_base_hash:#x} != actual={actual_base_hash:#x}"
+            )));
+        }
+
+        // 2. Replay strictly committed delta frames `1..=slot.wal_head` (discarding torn tails!)
+        let target_frames = slot.wal_head as usize;
+        if self.delta_frames.len() < target_frames {
+            return Err(SpatialRuntimeError::WalCorrupted(format!(
+                "missing delta frames: have {}, superblock requires {}",
+                self.delta_frames.len(),
+                target_frames
+            )));
+        }
+        let total_stripes = (state_len + stripe_bytes - 1) / stripe_bytes;
+        let mut expected_prev_head = 0u64;
+
+        for (idx, frame) in self.delta_frames.iter().take(target_frames).enumerate() {
+            let expected_head = (idx + 1) as u64;
+            if frame.len() < 38 {
+                return Err(SpatialRuntimeError::WalCorrupted(format!(
+                    "delta frame {expected_head} truncated ({} B)",
+                    frame.len()
+                )));
+            }
+            if frame[0..8] != COW_DELTA_FRAME_MAGIC {
+                return Err(SpatialRuntimeError::WalCorrupted(format!(
+                    "delta frame {expected_head} bad magic"
+                )));
+            }
+            let f_body_end = frame.len() - 4;
+            let stored_crc = u32::from_le_bytes(frame[f_body_end..].try_into().unwrap());
+            let calc_crc = cow_delta_crc32(&frame[..f_body_end]);
+            if stored_crc != calc_crc {
+                return Err(SpatialRuntimeError::WalCorrupted(format!(
+                    "delta frame {expected_head} CRC32 mismatch: stored={stored_crc:#x} != calc={calc_crc:#x}"
+                )));
+            }
+            let wal_head = u64::from_le_bytes(frame[8..16].try_into().unwrap());
+            let prev_wal_head = u64::from_le_bytes(frame[16..24].try_into().unwrap());
+            let post_hash = u64::from_le_bytes(frame[24..32].try_into().unwrap());
+            let dirty_cnt = u16::from_le_bytes(frame[32..34].try_into().unwrap()) as usize;
+            if wal_head != expected_head || prev_wal_head != expected_prev_head {
+                return Err(SpatialRuntimeError::WalCorrupted(format!(
+                    "delta chain break at frame {expected_head}: got ({prev_wal_head}->{wal_head}), expected ({expected_prev_head}->{expected_head})"
+                )));
+            }
+            let mut cursor = 34usize;
+            for _ in 0..dirty_cnt {
+                if cursor + 4 > f_body_end {
+                    return Err(SpatialRuntimeError::WalCorrupted(format!(
+                        "delta frame {expected_head} truncated stripe header"
+                    )));
+                }
+                let s_idx = u16::from_le_bytes(frame[cursor..cursor + 2].try_into().unwrap()) as usize;
+                let enc_len =
+                    u16::from_le_bytes(frame[cursor + 2..cursor + 4].try_into().unwrap()) as usize;
+                cursor += 4;
+                if s_idx >= total_stripes || cursor + enc_len > f_body_end {
+                    return Err(SpatialRuntimeError::WalCorrupted(format!(
+                        "delta frame {expected_head} stripe {s_idx} out of bounds"
+                    )));
+                }
+                let st_start = s_idx * stripe_bytes;
+                let st_end = (st_start + stripe_bytes).min(state_len);
+                decode_xor_runs_in_place(&frame[cursor..cursor + enc_len], &mut state[st_start..st_end])?;
+                cursor += enc_len;
+            }
+            if cursor != f_body_end {
+                return Err(SpatialRuntimeError::WalCorrupted(format!(
+                    "delta frame {expected_head} trailing garbage ({} bytes)",
+                    f_body_end - cursor
+                )));
+            }
+            let actual_post_hash = fnv1a_64(&state);
+            if actual_post_hash != post_hash {
+                return Err(SpatialRuntimeError::WalCorrupted(format!(
+                    "delta frame {expected_head} post-hash mismatch: expected={post_hash:#x} != actual={actual_post_hash:#x}"
+                )));
+            }
+            expected_prev_head = wal_head;
+        }
+
+        let final_hash = fnv1a_64(&state);
+        if final_hash != slot.root_hash {
+            return Err(SpatialRuntimeError::CheckpointHashMismatch {
+                wal_head: slot.wal_head,
+                expected_root_hash: slot.root_hash,
+                actual_state_hash: final_hash,
+            });
+        }
+
+        Ok((slot.wal_head, final_hash, state, target_frames))
+    }
+}
+
+/// Measured before/after durability report comparing full-state WAL vs pure-integer `CowDeltaWal`.
+#[derive(Clone, Debug)]
+pub struct CowDeltaWalBenchmarkReport {
+    pub label: String,
+    pub state_bytes: usize,
+    pub total_ticks: usize,
+    pub ckpt_cadence: usize,
+    pub checkpoints_committed: usize,
+    pub avg_dirty_stripes: f64,
+    pub total_stripes: usize,
+    pub full_wal_bytes_per_tick: f64,
+    pub steady_delta_wal_bytes_per_tick: f64,
+    pub amortized_total_wal_bytes_per_tick: f64,
+    pub delta_compression_vs_full: f64,
+    pub fits_r9_full_wal: bool,
+    pub fits_r9_steady_delta_wal: bool,
+    pub encode_total_us: u64,
+    pub replay_cold_us: u64,
+    pub torn_tail_cold_restore_bit_exact: bool,
+    pub base_1bit_tamper_rejected: bool,
+    pub delta_payload_1bit_tamper_rejected: bool,
+    pub delta_crc_1bit_tamper_rejected: bool,
+    pub delta_truncation_rejected: bool,
+    pub broken_chain_rejected: bool,
+    pub final_state_hash: u64,
+}
+
+fn verify_cow_delta_wal_negative_controls(
+    wal: &CowDeltaWal,
+) -> (bool, bool, bool, bool, bool) {
+    // 1. 1-bit flip in base frame payload
+    let mut bad_base = wal.clone();
+    bad_base.base_frame[24] ^= 0x01;
+    let base_rej = matches!(
+        bad_base.recover_state_bytes(),
+        Err(SpatialRuntimeError::WalCorrupted(_))
+    );
+
+    // 2. 1-bit flip in first committed delta frame payload
+    let mut bad_delta_pay = wal.clone();
+    let d_len = bad_delta_pay.delta_frames[0].len();
+    bad_delta_pay.delta_frames[0][d_len.saturating_sub(6)] ^= 0x01;
+    let delta_pay_rej = matches!(
+        bad_delta_pay.recover_state_bytes(),
+        Err(SpatialRuntimeError::WalCorrupted(_))
+    );
+
+    // 3. 1-bit flip in first committed delta frame CRC32
+    let mut bad_delta_crc = wal.clone();
+    bad_delta_crc.delta_frames[0][d_len - 1] ^= 0x01;
+    let delta_crc_rej = matches!(
+        bad_delta_crc.recover_state_bytes(),
+        Err(SpatialRuntimeError::WalCorrupted(_))
+    );
+
+    // 4. Truncated committed delta frame
+    let mut trunc_delta = wal.clone();
+    trunc_delta.delta_frames[0].truncate(20);
+    let trunc_rej = matches!(
+        trunc_delta.recover_state_bytes(),
+        Err(SpatialRuntimeError::WalCorrupted(_))
+    );
+
+    // 5. Broken chain (remove frame 0 if >= 2 frames exist, else rewrite prev_wal_head + re-CRC!)
+    let mut bad_chain = wal.clone();
+    if bad_chain.delta_frames.len() >= 2 {
+        bad_chain.delta_frames.remove(0);
+    } else {
+        // Rewrite prev_wal_head from 0 -> 99 AND recompute valid CRC32 to prove chain check itself catches it!
+        let f = &mut bad_chain.delta_frames[0];
+        let body_end = f.len() - 4;
+        f[16..24].copy_from_slice(&99u64.to_le_bytes());
+        let new_crc = cow_delta_crc32(&f[..body_end]);
+        f[body_end..].copy_from_slice(&new_crc.to_le_bytes());
+    }
+    let chain_rej = matches!(
+        bad_chain.recover_state_bytes(),
+        Err(SpatialRuntimeError::WalCorrupted(_))
+    );
+
+    (base_rej, delta_pay_rej, delta_crc_rej, trunc_rej, chain_rej)
+}
+
+/// Benchmark and verify `CowDeltaWal` vs full-state WAL on a REAL compiled `.Wrela` world
+/// (`ValleyFrontier.Wrela`, `VillageDialogue.Wrela`, or `FoldValleyLiving.Wrela`), proving:
+/// - Exact measured `B/t` before (full-state WAL) vs after (CoW-Delta WAL),
+/// - Bit-exact cold `WrelaInstance` restore across a mid-run simulated power-loss torn tail write,
+/// - Fail-closed rejection of 1-bit base/delta tampers, truncation, and broken delta chains.
+pub fn run_live_wrela_cow_delta_wal_benchmark(
+    compiled: &CompiledWrelaWorld,
+    total_ticks: usize,
+    ckpt_cadence: usize,
+    fuel_per_tick: u64,
+) -> Result<CowDeltaWalBenchmarkReport, SpatialRuntimeError> {
+    if total_ticks < ckpt_cadence * 2 || ckpt_cadence == 0 {
+        return Err(SpatialRuntimeError::Host(
+            "total_ticks must be >= 2 * ckpt_cadence and ckpt_cadence >= 1".into(),
+        ));
+    }
+
+    let mut live_vm = compiled.instantiate(&compiled.init_state_bytes)?;
+    let state_bytes = compiled.init_state_bytes.len();
+    let mut wal = CowDeltaWal::init(&compiled.init_state_bytes, COW_DELTA_STRIPE_BYTES)?;
+    let total_stripes = (state_bytes + COW_DELTA_STRIPE_BYTES - 1) / COW_DELTA_STRIPE_BYTES;
+
+    let mid_tick = ((total_ticks / 2) / ckpt_cadence).max(1) * ckpt_cadence;
+    let mut cold_vm_opt: Option<WrelaInstance> = None;
+    let mut replay_cold_us = 0u64;
+    let mut neg_controls = (false, false, false, false, false);
+
+    let mut checkpoints_committed = 0usize;
+    let mut total_dirty_stripes = 0usize;
+    let mut total_delta_wal_bytes = 0u64;
+    let mut encode_total_ns = 0u128;
+
+    for tick in 0..total_ticks {
+        live_vm
+            .step_v2(fuel_per_tick)
+            .map_err(|e| SpatialRuntimeError::Host(format!("live step_v2: {e}")))?;
+        if let Some(cvm) = cold_vm_opt.as_mut() {
+            cvm.step_v2(fuel_per_tick)
+                .map_err(|e| SpatialRuntimeError::Host(format!("cold step_v2: {e}")))?;
+        }
+
+        if (tick + 1) % ckpt_cadence == 0 {
+            let t_enc = Instant::now();
+            let rec = wal.commit_delta(live_vm.state())?;
+            encode_total_ns += t_enc.elapsed().as_nanos();
+            checkpoints_committed += 1;
+            total_dirty_stripes += rec.dirty_stripes;
+            total_delta_wal_bytes += rec.total_wal_bytes_written as u64;
+
+            if tick + 1 == mid_tick {
+                // Run all 5 fail-closed corruption negative controls on the live WAL snapshot
+                neg_controls = verify_cow_delta_wal_negative_controls(&wal);
+
+                // Simulate sudden power-loss tear on inactive superblock slot + uncommitted torn tail!
+                let mut torn_wal = wal.clone();
+                torn_wal.simulate_torn_tail_write()?;
+                let t_rep = Instant::now();
+                let (rec_head, rec_hash, rec_state, replayed) = torn_wal.recover_state_bytes()?;
+                replay_cold_us = (t_rep.elapsed().as_micros() as u64).max(1);
+                if rec_head != rec.wal_head
+                    || replayed != checkpoints_committed
+                    || rec_hash != rec.post_state_hash
+                    || rec_state.as_slice() != live_vm.state()
+                {
+                    return Err(SpatialRuntimeError::WalCorrupted(
+                        "mid-run torn-tail cold restore mismatch".into(),
+                    ));
+                }
+                cold_vm_opt = Some(compiled.instantiate(&rec_state)?);
+            }
+        }
+    }
+
+    let final_state_hash = fnv1a_64(live_vm.state());
+    let torn_tail_cold_restore_bit_exact = match cold_vm_opt.as_ref() {
+        Some(cvm) => cvm.state() == live_vm.state() && fnv1a_64(cvm.state()) == final_state_hash,
+        None => false,
+    };
+
+    let ticks_f = total_ticks as f64;
+    let full_wal_total_bytes =
+        (checkpoints_committed * (std::mem::size_of::<SuperblockSlot>() + state_bytes)) as f64;
+    let full_wal_bytes_per_tick = full_wal_total_bytes / ticks_f;
+    let steady_delta_wal_bytes_per_tick = (total_delta_wal_bytes as f64) / ticks_f;
+    let amortized_total_wal_bytes_per_tick =
+        ((wal.base_frame.len() as u64 + total_delta_wal_bytes) as f64) / ticks_f;
+    let delta_compression_vs_full =
+        full_wal_bytes_per_tick / steady_delta_wal_bytes_per_tick.max(1e-9);
+    let avg_dirty_stripes = (total_dirty_stripes as f64) / (checkpoints_committed.max(1) as f64);
+
+    Ok(CowDeltaWalBenchmarkReport {
+        label: compiled.world_name.clone(),
+        state_bytes,
+        total_ticks,
+        ckpt_cadence,
+        checkpoints_committed,
+        avg_dirty_stripes,
+        total_stripes,
+        full_wal_bytes_per_tick,
+        steady_delta_wal_bytes_per_tick,
+        amortized_total_wal_bytes_per_tick,
+        delta_compression_vs_full,
+        fits_r9_full_wal: full_wal_bytes_per_tick <= AC8_R9_CEILING_BYTES_PER_TICK,
+        fits_r9_steady_delta_wal: steady_delta_wal_bytes_per_tick <= AC8_R9_CEILING_BYTES_PER_TICK,
+        encode_total_us: ((encode_total_ns / 1_000) as u64).max(1),
+        replay_cold_us,
+        torn_tail_cold_restore_bit_exact,
+        base_1bit_tamper_rejected: neg_controls.0,
+        delta_payload_1bit_tamper_rejected: neg_controls.1,
+        delta_crc_1bit_tamper_rejected: neg_controls.2,
+        delta_truncation_rejected: neg_controls.3,
+        broken_chain_rejected: neg_controls.4,
+        final_state_hash,
+    })
+}
+
+/// Honest adversarial every-page-dirty stress control for `CowDeltaWal`: mutates 100% of every
+/// 4-byte word across all `256/256` stripes of a `65,536 B` state on every checkpoint to prove
+/// lossless bit-exact recovery AND honestly measure worst-case R9 degradation (`> 1,519.22 B/t`
+/// at `ckpt_cadence=4/16`, fitting only at `ckpt_cadence=64`).
+pub fn run_cow_delta_wal_adversarial_every_page_dirty_control(
+    state_bytes: usize,
+    total_ticks: usize,
+    ckpt_cadence: usize,
+) -> Result<CowDeltaWalBenchmarkReport, SpatialRuntimeError> {
+    let mut state = vec![0u8; state_bytes];
+    let mut prng = 0x4413_A001_5EED_CAFEu64;
+    let mut next_u64 = || -> u64 {
+        prng = prng.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = prng;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    };
+    for chunk in state.chunks_exact_mut(8) {
+        chunk.copy_from_slice(&next_u64().to_le_bytes());
+    }
+
+    let mut wal = CowDeltaWal::init(&state, COW_DELTA_STRIPE_BYTES)?;
+    let total_stripes = (state_bytes + COW_DELTA_STRIPE_BYTES - 1) / COW_DELTA_STRIPE_BYTES;
+    let mid_tick = ((total_ticks / 2) / ckpt_cadence).max(1) * ckpt_cadence;
+
+    let mut checkpoints_committed = 0usize;
+    let mut total_dirty_stripes = 0usize;
+    let mut total_delta_wal_bytes = 0u64;
+    let mut encode_total_ns = 0u128;
+    let mut replay_cold_us = 0u64;
+    let mut torn_tail_cold_restore_bit_exact = false;
+    let mut neg_controls = (false, false, false, false, false);
+
+    for tick in 0..total_ticks {
+        if (tick + 1) % ckpt_cadence == 0 {
+            // Adversarially scramble EVERY byte of EVERY stripe (100% dirty!)
+            for chunk in state.chunks_exact_mut(8) {
+                let v = u64::from_le_bytes(chunk.try_into().unwrap()) ^ (next_u64() | 0x0101_0101_0101_0101);
+                chunk.copy_from_slice(&v.to_le_bytes());
+            }
+            let t_enc = Instant::now();
+            let rec = wal.commit_delta(&state)?;
+            encode_total_ns += t_enc.elapsed().as_nanos();
+            checkpoints_committed += 1;
+            total_dirty_stripes += rec.dirty_stripes;
+            total_delta_wal_bytes += rec.total_wal_bytes_written as u64;
+
+            if tick + 1 == mid_tick {
+                neg_controls = verify_cow_delta_wal_negative_controls(&wal);
+                let mut torn_wal = wal.clone();
+                torn_wal.simulate_torn_tail_write()?;
+                let t_rep = Instant::now();
+                let (rec_head, rec_hash, rec_state, replayed) = torn_wal.recover_state_bytes()?;
+                replay_cold_us = (t_rep.elapsed().as_micros() as u64).max(1);
+                torn_tail_cold_restore_bit_exact = rec_head == rec.wal_head
+                    && replayed == checkpoints_committed
+                    && rec_hash == rec.post_state_hash
+                    && rec_state == state;
+            }
+        }
+    }
+
+    let final_state_hash = fnv1a_64(&state);
+    let ticks_f = total_ticks as f64;
+    let full_wal_total_bytes =
+        (checkpoints_committed * (std::mem::size_of::<SuperblockSlot>() + state_bytes)) as f64;
+    let full_wal_bytes_per_tick = full_wal_total_bytes / ticks_f;
+    let steady_delta_wal_bytes_per_tick = (total_delta_wal_bytes as f64) / ticks_f;
+    let amortized_total_wal_bytes_per_tick =
+        ((wal.base_frame.len() as u64 + total_delta_wal_bytes) as f64) / ticks_f;
+    let delta_compression_vs_full =
+        full_wal_bytes_per_tick / steady_delta_wal_bytes_per_tick.max(1e-9);
+    let avg_dirty_stripes = (total_dirty_stripes as f64) / (checkpoints_committed.max(1) as f64);
+
+    Ok(CowDeltaWalBenchmarkReport {
+        label: "Adversarial_EveryPageDirty_64KiB".to_string(),
+        state_bytes,
+        total_ticks,
+        ckpt_cadence,
+        checkpoints_committed,
+        avg_dirty_stripes,
+        total_stripes,
+        full_wal_bytes_per_tick,
+        steady_delta_wal_bytes_per_tick,
+        amortized_total_wal_bytes_per_tick,
+        delta_compression_vs_full,
+        fits_r9_full_wal: full_wal_bytes_per_tick <= AC8_R9_CEILING_BYTES_PER_TICK,
+        fits_r9_steady_delta_wal: steady_delta_wal_bytes_per_tick <= AC8_R9_CEILING_BYTES_PER_TICK,
+        encode_total_us: ((encode_total_ns / 1_000) as u64).max(1),
+        replay_cold_us,
+        torn_tail_cold_restore_bit_exact,
+        base_1bit_tamper_rejected: neg_controls.0,
+        delta_payload_1bit_tamper_rejected: neg_controls.1,
+        delta_crc_1bit_tamper_rejected: neg_controls.2,
+        delta_truncation_rejected: neg_controls.3,
+        broken_chain_rejected: neg_controls.4,
+        final_state_hash,
     })
 }
