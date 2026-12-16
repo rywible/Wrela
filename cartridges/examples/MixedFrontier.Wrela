@@ -1,0 +1,185 @@
+import "std/body_21.Wrela" as Body<Agent>;
+import "std/sensorium_24d.Wrela" as Sense<Agent>;
+
+// Phase 39.5 Step 3 mixed world: conserved inventory exchange, delayed channel,
+// physical occluder separating an exposed owner (0) from a shielded owner (1),
+// private BlanketScope learner adapting from delivered packets only, and paid
+// Body21 settlement suitable for cold-paged archive/restore and speculation.
+world MixedFrontier {
+  index Cell = fin(35);
+  index Edge = neighbors(Cell, radius: 2);
+  index Object = fin(1);
+  index Agent = fin(2);
+  clock fast = @1x;
+  clock ready = delay(1);
+  channel displacement[cap: 4] : i32 @input;
+  channel pending[cap: 8] : i32 @input;
+  channel delivered[cap: 8] : i32 @output;
+
+  field stock[Cell] : i32 = at(30, 1) @world;
+  field entering[Cell] : i32 = 0 @world;
+  field offset[Object] : i32 = 0 @world;
+  field transit[Object] : i32 = 0 @world;
+  field arrived[Object] : i32 = 0 @world;
+  field lateral[Agent] : i32 = at(1, 256) @world;
+  field origin[Agent] : vec3<fix16> = 0 @world;
+  field range[Agent] : fix16 = 0 @world;
+  field beacon[Agent] : i32 = 0 @world;
+
+  field Mind__forecast[Agent] : i32 = 0 @mind;
+  field Mind__gain[Agent] : i32 = 16 @mind;
+  field Mind__error_sum[Agent] : i32 = 0 @mind;
+  field Mind__last_obs[Agent] : i32 = 0 @mind;
+  field Mind__updates[Agent] : i32 = 0 @mind;
+  field Mind__command[Agent] : i32 = 0 @actuator;
+  field Mind__force[Agent] : i32 = 0 @actuator;
+
+  // Target spans both owners at z = 96. The opaque occluder sits strictly in
+  // front of Owner 1 (x in [160, 288], z in [24, 40]), blocking both its
+  // forward optical ray and its line of sight to the physical emitter (64,0,80).
+  shape scene(p: vec3<fix16>) -> fix16 {
+    let target = box(320, 64, 8) @ move(128, 0, 96);
+    let occluder = box(64, 64, 8) @ move(224, 0, 32);
+    eval(target | occluder, p);
+  }
+
+  step clear_sight(ex: i32, ez: i32, sx: i32, sz: i32) -> bool {
+    let blocked = repeat(max: 16, t = 0) {
+      if t >= 0 {
+        let px = to_fix16(ex + (((sx - ex) * t) >> 4));
+        let pz = to_fix16(ez + (((sz - ez) * t) >> 4));
+        let d = to_i32(scene(vec3(px, 0, pz)));
+        if d <= 0 { -1 } else { t + 1 }
+      } else { t }
+    };
+    blocked >= 0
+  }
+
+  dynamics receive @fast (locality: 0, rewind: none) {
+    pop delta = displacement;
+    for o: Object {
+      let step_delta = clamp(delta, -8, 8);
+      store offset[o] = clamp(offset[o] + step_delta, -24, 24);
+      store arrived[o] = transit[o];
+      store transit[o] = step_delta;
+    }
+  }
+
+  dynamics release @ready (locality: 0, rewind: none) {
+    pop item = pending;
+    push delivered(item);
+  }
+
+  dynamics before @fast (locality: 0, rewind: none) {
+    for c: Cell { store entering[c] = stock[c]; }
+  }
+
+  dynamics exchange @fast (locality: 2, rewind: landauer) {
+    for (u, v): Edge {
+      let a = to_i32(u);
+      let b = to_i32(v);
+      let adjacent = (a == 30 && b == 32) || (a == 32 && b == 30);
+      flux stock[u -> v] = if adjacent { prev stock[u] } else { 0 };
+    }
+  }
+
+  dynamics place @fast (locality: 0, rewind: none) {
+    for a: Agent {
+      let shift = fold(o: Object, last = 0) { offset[o] };
+      let delayed = fold(o: Object, last = 0) { arrived[o] };
+      let sink_stock = fold(c: Cell, acc = 0) { if to_i32(c) == 32 { stock[c] } else { acc } };
+      let ox = lateral[a];
+      let clear = clear_sight(ox, 0, 64, 80);
+      store origin[a] = vec3(to_fix16(ox), 0, 0);
+      store beacon[a] = if clear { 16 + shift + 8 * sink_stock + delayed } else { 0 };
+    }
+  }
+
+  dynamics optics @fast (locality: 0, rewind: none) {
+    for a: Agent {
+      let yaw = Body__gaze[a];
+      store range[a] = sdf_raymarch(scene, origin[a], vec3(clamp(to_fix16(yaw), -128, 128), 0, 256), 32);
+    }
+  }
+
+  dynamics image @fast (locality: 0, rewind: none) {
+    for a: Agent {
+      store Sense__luma[a] = sdf_luma8(scene, origin[a], vec3(to_fix16(Body__gaze[a]), 0, 1), 0);
+    }
+  }
+
+  dynamics pack @fast (locality: 0, rewind: none) {
+    for a: Agent {
+      let wht = walsh8(Sense__luma[a]);
+      let power = Body__charge[a] > 0;
+      let hit = to_i32(range[a]);
+      let valid = power && hit >= 0;
+      store Sense__sensorium[a] = pack24(
+        Sense__gate(power, lane8(wht, 0)), Sense__gate(power, lane8(wht, 1)),
+        Sense__gate(power, lane8(wht, 2)), Sense__gate(power, lane8(wht, 3)),
+        Sense__gate(power, lane8(wht, 4)), Sense__gate(power, lane8(wht, 5)),
+        Sense__gate(power, lane8(wht, 6)), Sense__gate(power, lane8(wht, 7)),
+        Sense__gate(valid, hit), 0, 0, 0, 0, 0, Sense__gate(valid, 1), 0,
+        Sense__gate(power, beacon[a]), 0, 0, 0, Sense__gate(power, Body__charge[a]), 0, 0, 0);
+    }
+  }
+
+  dynamics policy @fast blanket(a) (locality: 0, rewind: none) {
+    for a: Agent {
+      let pkt = Sense__sensorium[a];
+      let dc = lane24(pkt, 0);
+      let depth = lane24(pkt, 8);
+      let valid = lane24(pkt, 14);
+      let signal = lane24(pkt, 16);
+      let obs = if valid > 0 { depth + signal + (dc >> 3) } else { 0 };
+      let pred = Mind__forecast[a];
+      let err = obs - pred;
+      let step_adj = clamp((err * Mind__gain[a]) >> 6, -128, 128);
+      let next_forecast = clamp(pred + step_adj, -4096, 4096);
+      let next_gain = clamp(Mind__gain[a] + if err > 4 || err < -4 { 2 } else { -1 }, 4, 48);
+      store Mind__forecast[a] = next_forecast;
+      store Mind__gain[a] = next_gain;
+      store Mind__error_sum[a] = clamp(Mind__error_sum[a] + abs(err), 0, 1000000);
+      store Mind__last_obs[a] = obs;
+      shear Mind__updates[a] += if valid > 0 { 1 } else { 0 };
+      store Mind__command[a] = if valid <= 0 { 0 } else { if next_forecast > 100 { 12 } else { 13 } };
+      store Mind__force[a] = 1;
+    }
+  }
+
+  dynamics settle @fast (locality: 0, rewind: none) {
+    for a: Agent {
+      store Body__action[a] = Body__floor_guard(Mind__command[a], Mind__force[a], Body__charge[a]);
+    }
+  }
+
+  dynamics account @fast (locality: 0, rewind: none) {
+    for a: Agent {
+      let draw = clamp(Body__rest(Body__action[a], Body__charge[a], Body__reserve[a]), 0, Body__reserve[a]);
+      store Body__reserve[a] = Body__reserve[a] - draw;
+      store Body__charge[a] = Body__charge[a] + draw;
+      let paid = clamp(Body__tariff(Body__action[a], Mind__force[a]), 0, Body__charge[a]);
+      store Body__charge[a] = Body__charge[a] - paid;
+      store Body__heat[a] = Body__heat[a] + paid;
+      let acoustic = clamp(Body__radiated(Body__action[a]), 0, Body__heat[a]);
+      store Body__heat[a] = Body__heat[a] - acoustic;
+      store Body__acoustic[a] = Body__acoustic[a] + acoustic;
+    }
+  }
+
+  dynamics body_step @fast (locality: 0, rewind: none) {
+    for a: Agent {
+      store Body__gaze[a] = clamp(Body__gaze[a] + Body__turn(Body__action[a]), -64, 64);
+    }
+  }
+
+  law stock_closed { reduce(+, 0, for c: Cell => stock[c]) == 1; }
+  law energy_closed {
+    reduce(+, 0, for a: Agent => Body__charge[a] + Body__reserve[a] + Body__heat[a] + Body__acoustic[a]) == 480;
+  }
+  probe source { reduce(+, 0, for c: Cell => to_i32(c) * entering[c]); }
+  probe sink { reduce(+, 0, for c: Cell => to_i32(c) * stock[c]); }
+  probe forecast_sum { reduce(+, 0, for a: Agent => Mind__forecast[a]); }
+  probe total_updates { reduce(+, 0, for a: Agent => Mind__updates[a]); }
+  probe total_heat { reduce(+, 0, for a: Agent => Body__heat[a]); }
+}
