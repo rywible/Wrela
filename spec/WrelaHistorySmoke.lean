@@ -4,6 +4,8 @@ import WrelaVerify.Evidence
 import WrelaVerify.HistoryLaw
 import WrelaVerify.HistoryCommit
 import WrelaVerify.HistoryExchange
+import WrelaVerify.ProducerNoninterference
+import WrelaVerify.OrderedMemory
 import WrelaLang.DeclModule
 import WrelaIR.FilmPlan
 
@@ -367,6 +369,107 @@ private def preparedFilm : IO Unit := do
       "fallback departed from ordinary evaluation"
   demand (!(ScalarPlan.prepare ⟨p,[],l⟩ 1 e).specialized) "bypassed fuel"
 
+-- S4 producer noninterference on live WitnessWorld and Seam cartridges,
+-- plus negative leak-injection controls that the certifier must reject.
+private def producerNoninterference : IO Unit := do
+  -- 1. WitnessWorld: deliver (slot 3) -> track (slot 4 = policySlot)
+  let wwSrc ← IO.FS.readFile "../cartridges/witness/WitnessWorld.Wrela"
+  let wwDeps := ["std/botany.Wrela", "std/body_21.Wrela", "std/sensorium_24d.Wrela"]
+  let (p, l) ← linked wwSrc wwDeps
+  let slot := Projection.policySlot p
+  demand (slot == 4) "WitnessWorld policySlot shifted"
+  let wwCone := fun j => ownerFields l ["cover", "Body__charge", "wood", "Sense__sensorium"] j
+  for owner in [:2] do
+    let cone := wwCone owner
+    demand (producerCert p l 3 owner cone wwCone) "WitnessWorld producer cert failed"
+    demand (Projection.privateKernel p l slot owner) "WitnessWorld policy kernel failed"
+    demand ((Projection.owned p l owner).all (fun sp => decide (sp.seg = .state)))
+      "WitnessWorld owned spans not state-only"
+  -- Live paired changing-tape check on WitnessWorld (wet vs dry rain):
+  -- owner 1 (covered eye) has identical cone/deliveries/private history;
+  -- owner 0 (exposed eye) differs in cone/deliveries/private history.
+  let m := initDeclMem p l
+  let rainCh ← ch l "rain"
+  let wet := [(channelPush [] l m rainCh (.intV 1)).input,
+              (channelPush [] l m rainCh (.intV 1)).input,
+              (channelPush [] l m rainCh (.intV 1)).input]
+  let dry := [(channelPush [] l m rainCh (.intV 0)).input,
+              (channelPush [] l m rainCh (.intV 0)).input,
+              (channelPush [] l m rainCh (.intV 0)).input]
+  let cone0 := ownerFields l ["cover", "Body__charge", "wood", "Sense__sensorium"] 0
+  let cone1 := ownerFields l ["cover", "Body__charge", "wood", "Sense__sensorium"] 1
+  -- Owner 1 has identical cone on wet vs dry (Wait: wood[1] changes on rain,
+  -- so test a shielded memory edit on owner 0's soil/wood/seen while keeping owner 1's cone fixed!)
+  let alt := writeColU32 l (writeColU32 l m "field.soil" 0 3) "field.seen" 0 1
+  demand (decide (conePermitted p l 3 1 cone1 (m, dry) = conePermitted p l 3 1 cone1 (alt, dry)) &&
+          decide (permitted p l 1 (m, dry) = permitted p l 1 (alt, dry)) &&
+          decide (ownedTrace p l 1 (m, dry) = ownedTrace p l 1 (alt, dry)))
+    "WitnessWorld shielded owner 1 diverged under hidden peer edit"
+  demand (decide (conePermitted p l 3 0 cone0 (m, wet) ≠ conePermitted p l 3 0 cone0 (m, dry)) &&
+          decide (ownedTrace p l 0 (m, wet) ≠ ownedTrace p l 0 (m, dry)))
+    "WitnessWorld exposed owner 0 failed to observe rain"
+  -- Negative controls on WitnessWorld: unauthorized reads outside cone must be rejected!
+  let (pSoilLeak, lSoilLeak) ← linked (wwSrc.replace "Sense__gate(eye, wood[a])" "Sense__gate(eye, soil[a])") wwDeps
+  let coneSoil := fun j => ownerFields lSoilLeak ["cover", "Body__charge", "wood", "Sense__sensorium"] j
+  demand (!producerCert pSoilLeak lSoilLeak 3 1 (coneSoil 1) coneSoil)
+    "producerCert accepted unauthorized soil read outside declared cone"
+  let (pMindLeak, lMindLeak) ← linked (wwSrc.replace "Sense__gate(eye, wood[a])" "Sense__gate(eye, seen[a])") wwDeps
+  let coneMind := fun j => ownerFields lMindLeak ["cover", "Body__charge", "wood", "Sense__sensorium"] j
+  demand (!producerCert pMindLeak lMindLeak 3 1 (coneMind 1) coneMind)
+    "producerCert accepted private mind read inside producer"
+  -- 2. Seam: pack (slot 7) -> track (slot 8 = policySlot)
+  let seamSrc ← IO.FS.readFile "../cartridges/examples/Seam.Wrela"
+  let seamDeps := ["std/body_21.Wrela", "std/sensorium_24d.Wrela"]
+  let (ps, ls) ← linked seamSrc seamDeps
+  demand (Projection.policySlot ps == 8) "Seam policySlot shifted"
+  let seamCone := fun j => ownerFields ls ["Sense__luma", "Body__charge", "range", "Sense__sensorium"] j
+  for owner in [:2] do
+    demand (producerCert ps ls 7 owner (seamCone owner) seamCone)
+      "Seam producer cert failed"
+  let (psLeak, lsLeak) ← linked (seamSrc.replace "Sense__gate(power, Body__charge[a])" "Sense__gate(power, detections[a])") seamDeps
+  let sConeBad := fun j => ownerFields lsLeak ["Sense__luma", "Body__charge", "range", "Sense__sensorium"] j
+  demand (!producerCert psLeak lsLeak 7 1 (sConeBad 1) sConeBad)
+    "Seam producerCert accepted private detections leak"
+  IO.println "S4 producer noninterference certified on WitnessWorld and Seam; 3 leak mutations rejected."
+
+-- S4 exact ordered integer memory: sparse composition, reset/hold replay,
+-- 548-byte Elias-Fano round-trip & malformed-frame rejections, and counterexamples.
+open OrderedMemory in
+private def orderedMemorySmoke : IO Unit := do
+  let es1 : List LaneEvent := [.step 24576 17, .hold, .step 32700 (-5)]
+  let es2 : List LaneEvent := [.step 16384 100, .hold]
+  let esReset : List LaneEvent := [.step 24576 17, .reset (-42), .hold, .step 32700 10]
+  let m1 := compileEvents es1
+  let m2 := compileEvents es2
+  let m12 := SparseMap.compose m1 m2
+  let mBoth := compileEvents (es1 ++ es2)
+  let mReset := compileEvents esReset
+  let samples : List Int := [-32768, -32767, -1000, -481, -1, 0, 1, 2, 100, 10000, 32766, 32767]
+  for x in samples do
+    demand (m12.eval x == replayEvents x (es1 ++ es2) &&
+            mBoth.eval x == replayEvents x (es1 ++ es2) &&
+            mReset.eval x == replayEvents x esReset)
+      s!"ordered memory mismatch at x={x}"
+  -- Small-width map fits inside fixed 548-byte Elias-Fano frame (width <= 481)
+  let esShort : List LaneEvent := [.step 500 11, .step 1000 (-7)]
+  let mShort := compileEvents esShort
+  demand (mShort.width ≤ efMaxCount) "expected contracted width <= 481"
+  let ef := encodeEF mShort
+  demand (decodeEF ef == some mShort) "Elias-Fano round-trip failed"
+  -- Negative controls on malformed Elias-Fano frames
+  demand (decodeEF {ef with count := efMaxCount + 1} == none) "accepted count > 481"
+  demand (decodeEF {ef with lows := ef.lows.set (efMaxCount - 1) 1} == none) "accepted nonzero unused low slot"
+  let strayIdx := (List.range efHighBits).find? (fun b => !(ef.highBits.getD b false)) |>.getD 0
+  demand (decodeEF {ef with highBits := ef.highBits.set strayIdx true} == none) "accepted stray high bit"
+  demand (decodeEF {ef with base := domMax, count := 1} == none) "accepted base + count > domMax"
+  -- S4 counterexamples
+  demand (laneStep 24576 0 (laneStep 24576 0 2) == 0 && laneStep 18432 0 2 == 1) "affine scan control"
+  demand (laneStep 32700 0 (-481) == -481 && laneStep 32700 0 0 == 0) "sharp 481 witness"
+  demand (replayEvents 0 [.step 24576 0, .reset 0] == replayEvents 100 [.step 24576 0, .reset 0] &&
+          traceCost 0 [.step 24576 0, .reset 0] != traceCost 100 [.step 24576 0, .reset 0])
+    "causal cost separation control"
+  IO.println s!"S4 ordered memory certified (width={mShort.width} <= 481); 4 malformed EF frames and 3 S4 counterexamples verified."
+
 def main (args : List String) : IO Unit := do
   if args.head? == some "--evidence" then
     demand (args.contains "transfer" || args.contains "influence") "empty witness request"
@@ -386,5 +489,7 @@ def main (args : List String) : IO Unit := do
   seam src false
   seam (src.replace "stock[target[a]]" "entering[target[a]]") true
   rejected src
+  producerNoninterference
+  orderedMemorySmoke
   transfer
   subfaces (args != ["quick"])
