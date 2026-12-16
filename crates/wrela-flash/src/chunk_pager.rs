@@ -166,6 +166,9 @@ impl Face {
     }
 }
 
+/// Maximum conserved water or biomass stock per voxel (`0..=4096`).
+pub const MAX_VOXEL_STOCK: u16 = 4096;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ChunkPagerError {
     InvalidMineral(u8),
@@ -173,6 +176,9 @@ pub enum ChunkPagerError {
     CannotMineAir(u16),
     CannotMineBedrock(u16),
     FragmentCapacityExhausted { reserved: usize, max: usize },
+    CapacityExceeded { current: u16, add: u32, max: u16 },
+    TickOverflow,
+    EnergyOverflow,
     NotQuiescent(&'static str),
     InvalidSleepCert(&'static str),
     InvalidTransfer(&'static str),
@@ -279,18 +285,12 @@ fn geo_noise(x: i32, z: i32, key: i32) -> i32 {
 
 /// Deterministic stratified 6-mineral procedural generator from an 8-byte seed (§3.3.2).
 ///
-/// Produces:
-/// - `Bedrock` at base strata (`gy <= 1`),
-/// - Hydrothermal `IronOxide` veins along deterministic dipping fault planes,
-/// - Inclined sedimentary beds of `Coal`, `Flint`, `Clay`, and `Limestone`,
-/// - `Air` above the deterministic surface elevation (`gy >= surface_y`).
-///
-/// Order-independent: depends ONLY on `(seed, gx, gy, gz)`.
+/// Uses all 64 bits of `seed` via full 32-bit signed halves (`seed as i32` and
+/// `(seed >> 32) as i32`) and wrapping integer arithmetic so extreme coordinates
+/// never panic. Order-independent: depends ONLY on `(seed, gx, gy, gz)`.
 pub fn generate_mineral(seed: u64, gx: i32, gy: i32, gz: i32) -> Mineral {
-    let key_lo = (seed & 0x7fff_ffff) as i32;
-    let key_hi = ((seed >> 32) & 0x7fff_ffff) as i32;
-    // Surface height in [10, 14] within chunk cy=0 so chunks at cy=0 contain both crust and sky,
-    // cy < 0 are deep solid crust, and cy > 0 are air unless elevated hills reach them.
+    let key_lo = seed as i32;
+    let key_hi = (seed >> 32) as i32;
     let hill = (geo_noise(gx >> 2, gz >> 2, key_lo) & 7) - 2; // -2..5
     let surface_y = 11 + (hill >> 1);
     if gy > surface_y {
@@ -300,13 +300,29 @@ pub fn generate_mineral(seed: u64, gx: i32, gy: i32, gz: i32) -> Mineral {
         return Mineral::Bedrock;
     }
     // Deterministic dipping hydrothermal fault plane for IronOxide veins.
-    let fault_plane = (2 * gx - gz + (gy >> 1) - (key_lo & 15)).abs();
-    let vein_noise = geo_noise(gx.wrapping_add(gy * 7), gz.wrapping_sub(gy * 3), key_hi);
+    let fault_plane = gx
+        .wrapping_mul(2)
+        .wrapping_sub(gz)
+        .wrapping_add(gy >> 1)
+        .wrapping_sub(key_lo & 15)
+        .wrapping_abs();
+    let vein_noise = geo_noise(
+        gx.wrapping_add(gy.wrapping_mul(7)),
+        gz.wrapping_sub(gy.wrapping_mul(3)),
+        key_hi,
+    );
     if fault_plane <= 1 && vein_noise < 782 {
         return Mineral::IronOxide;
     }
-    // Inclined sedimentary beds.
-    let band = (gy * 3 + gx + (gz >> 1) + (key_lo & 31)) >> 2;
+    // Inclined sedimentary beds (mix high bits of key_lo & key_hi via noise so all 64 bits matter).
+    let mix = geo_noise(gx, gz, key_lo ^ key_hi);
+    let band = gy
+        .wrapping_mul(3)
+        .wrapping_add(gx)
+        .wrapping_add(gz >> 1)
+        .wrapping_add(key_lo & 31)
+        .wrapping_add(mix & 7)
+        >> 2;
     if (band & 7) == 3 {
         Mineral::Coal
     } else if (band & 3) == 0 {
@@ -501,28 +517,62 @@ impl CrustChunk {
         self.voxels[m as usize]
     }
 
-    /// Add conserved water to a voxel and schedule the next active deep tick if dynamic.
-    pub fn add_water(&mut self, lx: u8, ly: u8, lz: u8, units: u16, now: u64) -> Result<(), ChunkPagerError> {
+    /// Add conserved water to a voxel (failing closed above `MAX_VOXEL_STOCK`) and
+    /// schedule the next active deep tick if dynamic.
+    pub fn add_water(
+        &mut self,
+        lx: u8,
+        ly: u8,
+        lz: u8,
+        units: u16,
+        now: u64,
+    ) -> Result<(), ChunkPagerError> {
         if (lx as usize) >= CHUNK_SIDE || (ly as usize) >= CHUNK_SIDE || (lz as usize) >= CHUNK_SIDE
         {
             return Err(ChunkPagerError::OutOfBounds(lx, ly, lz));
         }
         let m = morton3d_encode(lx, ly, lz) as usize;
-        self.voxels[m].water = self.voxels[m].water.saturating_add(units);
+        let cur = self.voxels[m].water;
+        let next = cur
+            .checked_add(units)
+            .filter(|&v| v <= MAX_VOXEL_STOCK)
+            .ok_or(ChunkPagerError::CapacityExceeded {
+                current: cur,
+                add: u32::from(units),
+                max: MAX_VOXEL_STOCK,
+            })?;
+        self.voxels[m].water = next;
         if units > 0 && self.has_active_wet_or_growing() {
             self.schedule_active(now);
         }
         Ok(())
     }
 
-    /// Add conserved biomass to a voxel and schedule the next active deep tick if dynamic.
-    pub fn add_biomass(&mut self, lx: u8, ly: u8, lz: u8, units: u16, now: u64) -> Result<(), ChunkPagerError> {
+    /// Add conserved biomass to a voxel (failing closed above `MAX_VOXEL_STOCK`) and
+    /// schedule the next active deep tick if dynamic.
+    pub fn add_biomass(
+        &mut self,
+        lx: u8,
+        ly: u8,
+        lz: u8,
+        units: u16,
+        now: u64,
+    ) -> Result<(), ChunkPagerError> {
         if (lx as usize) >= CHUNK_SIDE || (ly as usize) >= CHUNK_SIDE || (lz as usize) >= CHUNK_SIDE
         {
             return Err(ChunkPagerError::OutOfBounds(lx, ly, lz));
         }
         let m = morton3d_encode(lx, ly, lz) as usize;
-        self.voxels[m].biomass = self.voxels[m].biomass.saturating_add(units);
+        let cur = self.voxels[m].biomass;
+        let next = cur
+            .checked_add(units)
+            .filter(|&v| v <= MAX_VOXEL_STOCK)
+            .ok_or(ChunkPagerError::CapacityExceeded {
+                current: cur,
+                add: u32::from(units),
+                max: MAX_VOXEL_STOCK,
+            })?;
+        self.voxels[m].biomass = next;
         if units > 0 && self.has_active_wet_or_growing() {
             self.schedule_active(now);
         }
@@ -596,6 +646,10 @@ impl CrustChunk {
         });
         self.enqueue_solid_neighbors(m);
         let support = self.run_support_passes(SUPPORT_MAX_PASSES, now);
+        // S6 safety: removing a solid voxel may unseal perched water above it.
+        if self.has_active_wet_or_growing() {
+            self.schedule_active(now);
+        }
         Ok(MineOutcome {
             mined_morton: m,
             mined_mineral: mineral,
@@ -749,6 +803,10 @@ impl CrustChunk {
                 }
             }
         }
+        // S6 safety: collapsing a solid voxel may expose perched water to drain.
+        if collapsed_count > 0 && self.has_active_wet_or_growing() {
+            self.schedule_active(now);
+        }
         SupportStepOutcome {
             passes_executed,
             collapsed_count,
@@ -798,6 +856,8 @@ impl CrustChunk {
     }
 
     /// Apply one W3 once-only incoming transfer to this chunk.
+    /// Validates destination capacity and arithmetic bounds BEFORE consuming the
+    /// ticket so an overfull receiver fails closed without losing mass or energy.
     pub fn apply_transfer(&mut self, tx: &PendingTransfer, now: u64) -> Result<(), ChunkPagerError> {
         if tx.target != self.coord {
             return Err(ChunkPagerError::InvalidTransfer("target coord mismatch"));
@@ -805,34 +865,77 @@ impl CrustChunk {
         if (tx.target_morton as usize) >= CHUNK_VOXELS {
             return Err(ChunkPagerError::InvalidTransfer("target morton out of range"));
         }
-        if !self.consumed_tickets.insert(tx.ticket) {
+        if self.consumed_tickets.contains(&tx.ticket) {
             return Err(ChunkPagerError::DuplicateTransferTicket(tx.ticket));
         }
         let m = tx.target_morton as usize;
         match tx.kind {
             TransferKind::Water => {
-                let add = u16::try_from(tx.amount)
-                    .map_err(|_| ChunkPagerError::InvalidTransfer("water amount overflow"))?;
-                self.voxels[m].water = self.voxels[m].water.saturating_add(add);
-                self.thermal_mj = self.thermal_mj.saturating_add(tx.energy_mj);
-                self.schedule_active(now);
+                let add = u16::try_from(tx.amount).map_err(|_| ChunkPagerError::CapacityExceeded {
+                    current: self.voxels[m].water,
+                    add: tx.amount,
+                    max: MAX_VOXEL_STOCK,
+                })?;
+                let next_water = self.voxels[m]
+                    .water
+                    .checked_add(add)
+                    .filter(|&v| v <= MAX_VOXEL_STOCK)
+                    .ok_or(ChunkPagerError::CapacityExceeded {
+                        current: self.voxels[m].water,
+                        add: tx.amount,
+                        max: MAX_VOXEL_STOCK,
+                    })?;
+                let next_thermal = self
+                    .thermal_mj
+                    .checked_add(tx.energy_mj)
+                    .ok_or(ChunkPagerError::EnergyOverflow)?;
+                self.consumed_tickets.insert(tx.ticket);
+                self.voxels[m].water = next_water;
+                self.thermal_mj = next_thermal;
+                if self.has_active_wet_or_growing() {
+                    self.schedule_active(now);
+                }
             }
             TransferKind::Biomass => {
-                let add = u16::try_from(tx.amount)
-                    .map_err(|_| ChunkPagerError::InvalidTransfer("biomass amount overflow"))?;
-                self.voxels[m].biomass = self.voxels[m].biomass.saturating_add(add);
-                self.schedule_active(now);
+                let add = u16::try_from(tx.amount).map_err(|_| ChunkPagerError::CapacityExceeded {
+                    current: self.voxels[m].biomass,
+                    add: tx.amount,
+                    max: MAX_VOXEL_STOCK,
+                })?;
+                let next_bio = self.voxels[m]
+                    .biomass
+                    .checked_add(add)
+                    .filter(|&v| v <= MAX_VOXEL_STOCK)
+                    .ok_or(ChunkPagerError::CapacityExceeded {
+                        current: self.voxels[m].biomass,
+                        add: tx.amount,
+                        max: MAX_VOXEL_STOCK,
+                    })?;
+                let next_thermal = self
+                    .thermal_mj
+                    .checked_add(tx.energy_mj)
+                    .ok_or(ChunkPagerError::EnergyOverflow)?;
+                self.consumed_tickets.insert(tx.ticket);
+                self.voxels[m].biomass = next_bio;
+                self.thermal_mj = next_thermal;
+                if self.has_active_wet_or_growing() {
+                    self.schedule_active(now);
+                }
             }
             TransferKind::ThermalMj => {
-                self.thermal_mj = self
+                let next_thermal = self
                     .thermal_mj
-                    .saturating_add(u64::from(tx.amount))
-                    .saturating_add(tx.energy_mj);
+                    .checked_add(u64::from(tx.amount))
+                    .and_then(|v| v.checked_add(tx.energy_mj))
+                    .ok_or(ChunkPagerError::EnergyOverflow)?;
+                self.consumed_tickets.insert(tx.ticket);
+                self.thermal_mj = next_thermal;
                 if self.has_active_wet_or_growing() {
                     self.schedule_active(now);
                 }
             }
             TransferKind::SupportImpulse => {
+                self.consumed_tickets.insert(tx.ticket);
                 if self.voxels[m].mineral.is_solid()
                     && self.voxels[m].mineral != Mineral::Bedrock
                     && !self.pending_support.contains(&tx.target_morton)
@@ -1044,6 +1147,11 @@ impl CrustChunk {
             ),
             state_digest: u64::from_le_bytes(read_slice(&mut cursor, 8)?.try_into().unwrap()),
         };
+        if sleep_cert.sleep_start_tick > sleep_cert.certified_until_tick {
+            return Err(ChunkPagerError::InvalidSleepCert(
+                "sleep_start_tick exceeds certified_until_tick",
+            ));
+        }
 
         let mut chunk = Self::generate(ChunkCoord::new(cx, cy, cz, level), seed, max_fragments);
         chunk.next_active_tick = next_active_tick;
@@ -1070,8 +1178,14 @@ impl CrustChunk {
         }
 
         let frag_count = u32::from_le_bytes(read_slice(&mut cursor, 4)?.try_into().unwrap()) as usize;
+        if frag_count > max_fragments {
+            return Err(ChunkPagerError::CorruptSlab("frag_count exceeds max_fragments"));
+        }
         for _ in 0..frag_count {
             let origin_morton = u16::from_le_bytes(read_slice(&mut cursor, 2)?.try_into().unwrap());
+            if (origin_morton as usize) >= CHUNK_VOXELS {
+                return Err(ChunkPagerError::CorruptSlab("fragment origin_morton out of bounds"));
+            }
             let mineral = Mineral::from_u8(read_slice(&mut cursor, 1)?[0])?;
             let mass = u32::from_le_bytes(read_slice(&mut cursor, 4)?.try_into().unwrap());
             let energy_mj = u64::from_le_bytes(read_slice(&mut cursor, 8)?.try_into().unwrap());
@@ -1233,6 +1347,11 @@ impl ChunkPager {
                 "unresolved pending support work",
             ));
         }
+        if chunk.has_active_wet_or_growing() && chunk.next_active_tick == u64::MAX {
+            return Err(ChunkPagerError::NotQuiescent(
+                "active wet/growing chunk has unscheduled next_active_tick",
+            ));
+        }
         let earliest = chunk.next_active_tick.min(inbound_due);
         if earliest <= self.current_tick.saturating_add(1) {
             return Err(ChunkPagerError::NotQuiescent(
@@ -1270,6 +1389,10 @@ impl ChunkPager {
                 "transfer requires positive amount and positive delay",
             ));
         }
+        let due_tick = self
+            .current_tick
+            .checked_add(delay_ticks)
+            .ok_or(ChunkPagerError::TickOverflow)?;
         if (src_morton as usize) >= CHUNK_VOXELS || (dst_morton as usize) >= CHUNK_VOXELS {
             return Err(ChunkPagerError::InvalidTransfer("morton out of bounds"));
         }
@@ -1281,7 +1404,6 @@ impl ChunkPager {
             }
             src_chunk.voxels[src_morton as usize].water -= amount;
         }
-        let due_tick = self.current_tick.saturating_add(delay_ticks);
         let ticket = self.next_ticket;
         self.next_ticket += 1;
         self.in_flight.push(PendingTransfer {
@@ -1295,11 +1417,12 @@ impl ChunkPager {
             energy_mj: 0,
             due_tick,
         });
-        // S6 safety: if target is currently sleeping past `due_tick`, tighten its wake deadline!
+        // S6 safety: if target is currently sleeping past `due_tick`, tighten both
+        // its SleepCert wake deadline and its CoarseSummary earliest_event_tick!
         if let Some(entry) = self.cold_bank.get_mut(&target) {
+            entry.summary.earliest_event_tick = entry.summary.earliest_event_tick.min(due_tick);
             if due_tick < entry.cert.certified_until_tick {
                 entry.cert.certified_until_tick = due_tick;
-                // Re-encode slab with tightened wake deadline so wire header matches cert.
                 let (chunk, _) = CrustChunk::decode_cold_slab(&entry.slab)?;
                 entry.slab = chunk.encode_cold_slab(entry.cert);
             }
@@ -1310,10 +1433,14 @@ impl ChunkPager {
     /// Advance the entire pager by one canonical tick:
     /// 1. Wake any sleeping chunk whose `certified_until_tick <= next_tick` or has a due transfer.
     /// 2. Count certified skips (ZERO work on still-valid sleeping chunks).
-    /// 3. Deliver all due `in_flight` transfers once-only.
+    /// 3. Deliver all due `in_flight` transfers once-only (retaining any overfull transfer
+    ///    in `in_flight` on error so zero mass is ever dropped).
     /// 4. Step resident chunks (continue deferred support passes + scheduled `@deep` wet/growth).
     pub fn step_tick(&mut self) -> Result<(), ChunkPagerError> {
-        let next_tick = self.current_tick + 1;
+        let next_tick = self
+            .current_tick
+            .checked_add(1)
+            .ok_or(ChunkPagerError::TickOverflow)?;
         self.current_tick = next_tick;
 
         // 1. Identify sleeping chunks that must wake at `next_tick`.
@@ -1346,9 +1473,20 @@ impl ChunkPager {
         }
         self.in_flight = remaining;
         due.sort_by_key(|tx| tx.ticket);
-        for tx in due {
-            let target = self.ensure_resident(tx.target)?;
-            target.apply_transfer(&tx, next_tick)?;
+        let mut due_iter = due.into_iter();
+        while let Some(tx) = due_iter.next() {
+            let res = {
+                let target = self.ensure_resident(tx.target)?;
+                target.apply_transfer(&tx, next_tick)
+            };
+            if let Err(err) = res {
+                // Fail closed: keep failed and remaining transfers in `in_flight`
+                // so global_ledger never loses mass/energy.
+                self.in_flight.push(tx);
+                self.in_flight.extend(due_iter);
+                self.current_tick -= 1;
+                return Err(err);
+            }
             self.stats.transfers_delivered += 1;
         }
 
@@ -1707,5 +1845,189 @@ mod tests {
             target.apply_transfer(&tx, 11),
             Err(ChunkPagerError::DuplicateTransferTicket(7))
         );
+
+        // Inverted sleep cert (sleep_start_tick > certified_until_tick) fails closed!
+        let inverted = SleepCert {
+            sleep_start_tick: 200,
+            certified_until_tick: 100,
+            state_digest: chunk.canonical_digest(),
+        };
+        assert_eq!(
+            CrustChunk::decode_cold_slab(&chunk.encode_cold_slab(inverted)),
+            Err(ChunkPagerError::InvalidSleepCert(
+                "sleep_start_tick exceeds certified_until_tick"
+            ))
+        );
+
+        // Forged fragment exceeding max_fragments or invalid origin_morton fails closed!
+        let mut over_frags = chunk.clone();
+        over_frags.max_fragments = 0;
+        over_frags.fragments.push(Fragment {
+            origin_morton: 0,
+            mineral: Mineral::Clay,
+            mass: 20,
+            energy_mj: 8,
+            created_tick: 1,
+        });
+        let over_cert = SleepCert {
+            sleep_start_tick: 0,
+            certified_until_tick: 10,
+            state_digest: over_frags.canonical_digest(),
+        };
+        assert_eq!(
+            CrustChunk::decode_cold_slab(&over_frags.encode_cold_slab(over_cert)),
+            Err(ChunkPagerError::CorruptSlab("frag_count exceeds max_fragments"))
+        );
+
+        let mut bad_morton = chunk.clone();
+        bad_morton.fragments.push(Fragment {
+            origin_morton: CHUNK_VOXELS as u16,
+            mineral: Mineral::Clay,
+            mass: 20,
+            energy_mj: 8,
+            created_tick: 1,
+        });
+        let bad_morton_cert = SleepCert {
+            sleep_start_tick: 0,
+            certified_until_tick: 10,
+            state_digest: bad_morton.canonical_digest(),
+        };
+        assert_eq!(
+            CrustChunk::decode_cold_slab(&bad_morton.encode_cold_slab(bad_morton_cert)),
+            Err(ChunkPagerError::CorruptSlab(
+                "fragment origin_morton out of bounds"
+            ))
+        );
+    }
+
+    #[test]
+    fn mining_beneath_perched_water_wakes_and_matches_eager_after_sleep() {
+        // Adversarial regression for Defect #1: perched water on solid rock starts dormant
+        // (next_active_tick == u64::MAX); mining the rock underneath MUST schedule active drainage
+        // so sleep_chunk certifies wake at tick 64 instead of infinite sleep!
+        let seed = 0x8000_0001_8000_0002u64;
+        let coord = ChunkCoord::new(0, 0, 0, 0);
+        let mut eager = ChunkPager::new(seed, 64);
+        let mut paged = ChunkPager::new(seed, 64);
+
+        for p in [&mut eager, &mut paged] {
+            let ch = p.ensure_resident(coord).unwrap();
+            // Ensure (5, 5, 5) is solid non-bedrock and (5, 6, 5) is Air holding perched water.
+            let m_rock = morton3d_encode(5, 5, 5) as usize;
+            let m_air = morton3d_encode(5, 6, 5) as usize;
+            ch.voxels[m_rock] = Voxel::baseline(Mineral::Limestone);
+            ch.voxels[m_air] = Voxel::baseline(Mineral::Air);
+            ch.add_water(5, 6, 5, 10, 0).unwrap();
+            assert!(!ch.has_active_wet_or_growing());
+            assert_eq!(ch.next_active_tick, u64::MAX);
+            // Mine the supporting limestone beneath the perched water at tick 1.
+            ch.mine_voxel(5, 5, 5, 1).unwrap();
+            assert!(ch.has_active_wet_or_growing());
+            assert_eq!(ch.next_active_tick, 64);
+        }
+
+        // Sleep the chunk in `paged`: MUST wake at tick 64 (not u64::MAX!).
+        let cert = paged.sleep_chunk(coord).unwrap();
+        assert_eq!(cert.certified_until_tick, 64);
+        assert_eq!(paged.cold_bank[&coord].summary.earliest_event_tick, 64);
+
+        // Also test direct guard: manually clearing next_active_tick on an active wet chunk fails closed.
+        let mut broken = ChunkPager::new(seed, 64);
+        {
+            let ch = broken.ensure_resident(coord).unwrap();
+            ch.voxels[morton3d_encode(5, 5, 5) as usize] = Voxel::baseline(Mineral::Air);
+            ch.voxels[morton3d_encode(5, 6, 5) as usize] = Voxel {
+                mineral: Mineral::Air,
+                water: 10,
+                biomass: 0,
+                stress: 0,
+            };
+            ch.next_active_tick = u64::MAX;
+        }
+        assert_eq!(
+            broken.sleep_chunk(coord),
+            Err(ChunkPagerError::NotQuiescent(
+                "active wet/growing chunk has unscheduled next_active_tick"
+            ))
+        );
+
+        // Run both pagers past tick 64 and verify water actually drained identically!
+        for _ in 0..70 {
+            eager.step_tick().unwrap();
+            paged.step_tick().unwrap();
+        }
+        assert_eq!(
+            eager.ensure_resident(coord).unwrap().canonical_digest(),
+            paged.ensure_resident(coord).unwrap().canonical_digest()
+        );
+        assert!(
+            paged.ensure_resident(coord).unwrap().get(5, 5, 5).unwrap().water > 0,
+            "perched water must drain into mined void at tick 64"
+        );
+    }
+
+    #[test]
+    fn overfull_receiver_tick_overflow_and_full_64bit_seed_controls() {
+        // Adversarial regression for Defect #2: overfull receiver MUST fail closed
+        // without silently dropping water or poisoning the transfer ticket.
+        let c0 = ChunkCoord::new(0, 0, 0, 0);
+        let c1 = ChunkCoord::new(1, 0, 0, 0);
+        let mut pager = ChunkPager::new(0x1111_2222_3333_4444, 16);
+        let m_src = morton3d_encode(15, 14, 0);
+        let m_dst = morton3d_encode(0, 14, 0);
+        pager.ensure_resident(c0).unwrap().add_water(15, 14, 0, 100, 0).unwrap();
+        pager
+            .ensure_resident(c1)
+            .unwrap()
+            .add_water(0, 14, 0, MAX_VOXEL_STOCK - 5, 0)
+            .unwrap();
+        // add_water over MAX_VOXEL_STOCK fails closed.
+        assert!(matches!(
+            pager.ensure_resident(c1).unwrap().add_water(0, 14, 0, 6, 0),
+            Err(ChunkPagerError::CapacityExceeded { .. })
+        ));
+        let ledger_before = pager.global_ledger();
+        // Put c1 to sleep, then send 10 water (exceeds remaining 5 capacity) due at tick 5.
+        pager.sleep_chunk(c1).unwrap();
+        let ticket = pager
+            .send_water_transfer(c0, m_src, Face::PosX, m_dst, 10, 5)
+            .unwrap();
+        // Defect #4 check: tightening sleep cert also updated summary.earliest_event_tick!
+        assert_eq!(pager.cold_bank[&c1].cert.certified_until_tick, 5);
+        assert_eq!(pager.cold_bank[&c1].summary.earliest_event_tick, 5);
+
+        // Tick overflow on delay_ticks fails closed without debiting source.
+        pager.current_tick = 1;
+        assert_eq!(
+            pager.send_water_transfer(c0, m_src, Face::PosX, m_dst, 1, u64::MAX),
+            Err(ChunkPagerError::TickOverflow)
+        );
+        pager.current_tick = 0;
+
+        // Step to tick 4 (still in flight), then tick 5 fails closed on overfull receiver
+        // while preserving global_ledger and NOT consuming the ticket!
+        for _ in 0..4 {
+            pager.step_tick().unwrap();
+        }
+        assert!(matches!(
+            pager.step_tick(),
+            Err(ChunkPagerError::CapacityExceeded {
+                current: 4091,
+                add: 10,
+                max: 4096
+            })
+        ));
+        assert_eq!(pager.global_ledger(), ledger_before);
+        assert!(!pager.ensure_resident(c1).unwrap().consumed_tickets.contains(&ticket));
+
+        // Defect #4 check: bits 31 and 63 of the 8-byte seed MUST change stratigraphy!
+        let base_seed = 0x1234_5678_1234_5678u64;
+        let d_base = CrustChunk::generate(c0, base_seed, 16).canonical_digest();
+        let d_bit31 = CrustChunk::generate(c0, base_seed ^ (1u64 << 31), 16).canonical_digest();
+        let d_bit63 = CrustChunk::generate(c0, base_seed ^ (1u64 << 63), 16).canonical_digest();
+        assert_ne!(d_base, d_bit31, "bit 31 of seed must affect stratigraphy");
+        assert_ne!(d_base, d_bit63, "bit 63 of seed must affect stratigraphy");
+        // Extreme coordinates must not panic.
+        let _ = generate_mineral(base_seed, i32::MAX, 5, i32::MIN);
     }
 }

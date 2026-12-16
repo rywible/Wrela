@@ -77,6 +77,34 @@ fn stratified_crust_extraction_collapse_and_rust_parity() {
     assert_eq!(report["lawViolation"], false);
     assert_eq!(report["hardwareExecuted"], true);
     assert_eq!(report["verified"].as_array().unwrap().len(), 6);
+
+    // Non-blocking follow-up: also exercise `pillar_mode() == 0` mining the actual
+    // seeded 6-mineral stratigraphy across all 6 execution paths!
+    let seeded_src = src.replace("step pillar_mode() -> i32 { 1 }", "step pillar_mode() -> i32 { 0 }");
+    assert_ne!(seeded_src, src);
+    let seeded_bytes = link(&mut w, &path, &seeded_src);
+    let seeded_m = generate_mineral(seed, 1, 2, 1);
+    assert!(seeded_m.is_solid() && seeded_m != Mineral::Bedrock);
+    let seeded_report = verify_tiled(&mut w, &seeded_bytes, 4, &mut device, |tick, world| {
+        if tick == 0 {
+            return Ok(());
+        }
+        assert_eq!(world.read_field::<i32>("mined", m_base)?, 1);
+        assert_eq!(world.read_field::<i32>("mineral", m_base)?, Mineral::Air as i32);
+        assert_eq!(
+            world.read_field::<i32>("frag_mass", m_base)?,
+            seeded_m.mass_units() as i32
+        );
+        assert_eq!(
+            world.read_field::<i32>("frag_energy", m_base)?,
+            seeded_m.formation_energy_mj() as i32
+        );
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(seeded_report["lawViolation"], false);
+    assert_eq!(seeded_report["hardwareExecuted"], true);
+    assert_eq!(seeded_report["verified"].as_array().unwrap().len(), 6);
 }
 
 #[test]
