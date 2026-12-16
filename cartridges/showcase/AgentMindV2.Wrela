@@ -44,6 +44,29 @@ module AgentMindV2<index Agent> {
   field predicted_sensorium[Agent] : leech24 = 0 @mind;
   field optical_loss[Agent] : i32 = 0 @mind;
 
+  // Four-tier bidirectional integer Benna-Fusi cascade synapses (u0..u3,
+  // shifts [1, 3, 5]) plus plastic DirectColReadout weights updated by
+  // internal straight-through AD from private prediction residuals.
+  field cascade_u0[Agent] : fiber8<i32> = 0 @mind;
+  field cascade_u1[Agent] : fiber8<i32> = 0 @mind;
+  field cascade_u2[Agent] : fiber8<i32> = 0 @mind;
+  field cascade_u3[Agent] : fiber8<i32> = 0 @mind;
+  field readout_w[Agent] : fiber8<i32> = 0 @mind;
+  field readout_pred[Agent] : i32 = 0 @mind;
+
+  // Symbolic subgoal state with strict 128-tick timeout and replanning.
+  field subgoal[Agent] : i32 = 0 @mind;
+  field subgoal_timer[Agent] : i32 = 0 @mind;
+  field subgoal_target[Agent] : i32 = 0 @mind;
+
+  // Private Layers A-C moral state: apophatic certainty cap (<95% Q15),
+  // satisficing sufficiency, metacognitive discernment pause, and
+  // local-evidence-only bounded restoration (zero unverified prestige).
+  field moral_certainty[Agent] : i32 = 0 @mind;
+  field moral_sufficiency[Agent] : i32 = 0 @mind;
+  field moral_pause[Agent] : i32 = 0 @mind;
+  field moral_restoration[Agent] : i32 = 0 @mind;
+
   // A coarse light bin and the hit, surface and zoom bits identify
   // the sensory conditions for recalling the last local response.
   step context_key(sample: leech24) -> i32 {
@@ -195,5 +218,166 @@ module AgentMindV2<index Agent> {
 
   step floor_guard(x: i32, energy: i32) -> i32 {
     if energy <= 5 || x < 0 || x > 20 { 0 } else { x }
+  }
+
+  // Exact symmetric truncation toward zero by 2^shift.
+  step trunc_pow2(x: i32, shift: i32) -> i32 {
+    if x < 0 { 0 - ((0 - x) >> shift) } else { x >> shift }
+  }
+
+  // Astrocyte metabolic throttling attenuates winning-column plasticity
+  // 4x when private energy drops to or below 12 mJ. Cascade tiers hold
+  // Q4 synaptic state so all 4 tiers (shifts 1, 3, 5) remain active.
+  step astrocyte_drive(j: i32, response: i32, baseline: i32, a0: i32, a1: i32, energy: i32) -> i32 {
+    if j == a0 || j == a1 {
+      let delta = clamp((response >> 3) - baseline, -2040, 2040);
+      if energy <= 12 { delta } else { delta << 2 }
+    } else { 0 }
+  }
+
+  step bf_flux(hi: i32, lo: i32, shift: i32) -> i32 {
+    trunc_pow2(hi - lo, shift)
+  }
+
+  step cascade_next_u0(u0: fiber8<i32>, u1: fiber8<i32>, response: fiber8<i32>,
+                       baselines: fiber8<i32>, a0: i32, a1: i32, energy: i32) -> fiber8<i32> {
+    pack8_i32(
+      clamp(lane8_i32(u0, 0) - bf_flux(lane8_i32(u0, 0), lane8_i32(u1, 0), 1) +
+            astrocyte_drive(0, lane8_i32(response, 0), lane8_i32(baselines, 0), a0, a1, energy), -32768, 32767),
+      clamp(lane8_i32(u0, 1) - bf_flux(lane8_i32(u0, 1), lane8_i32(u1, 1), 1) +
+            astrocyte_drive(1, lane8_i32(response, 1), lane8_i32(baselines, 1), a0, a1, energy), -32768, 32767),
+      clamp(lane8_i32(u0, 2) - bf_flux(lane8_i32(u0, 2), lane8_i32(u1, 2), 1) +
+            astrocyte_drive(2, lane8_i32(response, 2), lane8_i32(baselines, 2), a0, a1, energy), -32768, 32767),
+      clamp(lane8_i32(u0, 3) - bf_flux(lane8_i32(u0, 3), lane8_i32(u1, 3), 1) +
+            astrocyte_drive(3, lane8_i32(response, 3), lane8_i32(baselines, 3), a0, a1, energy), -32768, 32767),
+      clamp(lane8_i32(u0, 4) - bf_flux(lane8_i32(u0, 4), lane8_i32(u1, 4), 1) +
+            astrocyte_drive(4, lane8_i32(response, 4), lane8_i32(baselines, 4), a0, a1, energy), -32768, 32767),
+      clamp(lane8_i32(u0, 5) - bf_flux(lane8_i32(u0, 5), lane8_i32(u1, 5), 1) +
+            astrocyte_drive(5, lane8_i32(response, 5), lane8_i32(baselines, 5), a0, a1, energy), -32768, 32767),
+      clamp(lane8_i32(u0, 6) - bf_flux(lane8_i32(u0, 6), lane8_i32(u1, 6), 1) +
+            astrocyte_drive(6, lane8_i32(response, 6), lane8_i32(baselines, 6), a0, a1, energy), -32768, 32767),
+      clamp(lane8_i32(u0, 7) - bf_flux(lane8_i32(u0, 7), lane8_i32(u1, 7), 1) +
+            astrocyte_drive(7, lane8_i32(response, 7), lane8_i32(baselines, 7), a0, a1, energy), -32768, 32767))
+  }
+
+  step cascade_next_mid(prev_hi: fiber8<i32>, cur: fiber8<i32>, prev_lo: fiber8<i32>,
+                        shift_hi: i32, shift_lo: i32) -> fiber8<i32> {
+    pack8_i32(
+      clamp(lane8_i32(cur, 0) + bf_flux(lane8_i32(prev_hi, 0), lane8_i32(cur, 0), shift_hi) -
+            bf_flux(lane8_i32(cur, 0), lane8_i32(prev_lo, 0), shift_lo), -32768, 32767),
+      clamp(lane8_i32(cur, 1) + bf_flux(lane8_i32(prev_hi, 1), lane8_i32(cur, 1), shift_hi) -
+            bf_flux(lane8_i32(cur, 1), lane8_i32(prev_lo, 1), shift_lo), -32768, 32767),
+      clamp(lane8_i32(cur, 2) + bf_flux(lane8_i32(prev_hi, 2), lane8_i32(cur, 2), shift_hi) -
+            bf_flux(lane8_i32(cur, 2), lane8_i32(prev_lo, 2), shift_lo), -32768, 32767),
+      clamp(lane8_i32(cur, 3) + bf_flux(lane8_i32(prev_hi, 3), lane8_i32(cur, 3), shift_hi) -
+            bf_flux(lane8_i32(cur, 3), lane8_i32(prev_lo, 3), shift_lo), -32768, 32767),
+      clamp(lane8_i32(cur, 4) + bf_flux(lane8_i32(prev_hi, 4), lane8_i32(cur, 4), shift_hi) -
+            bf_flux(lane8_i32(cur, 4), lane8_i32(prev_lo, 4), shift_lo), -32768, 32767),
+      clamp(lane8_i32(cur, 5) + bf_flux(lane8_i32(prev_hi, 5), lane8_i32(cur, 5), shift_hi) -
+            bf_flux(lane8_i32(cur, 5), lane8_i32(prev_lo, 5), shift_lo), -32768, 32767),
+      clamp(lane8_i32(cur, 6) + bf_flux(lane8_i32(prev_hi, 6), lane8_i32(cur, 6), shift_hi) -
+            bf_flux(lane8_i32(cur, 6), lane8_i32(prev_lo, 6), shift_lo), -32768, 32767),
+      clamp(lane8_i32(cur, 7) + bf_flux(lane8_i32(prev_hi, 7), lane8_i32(cur, 7), shift_hi) -
+            bf_flux(lane8_i32(cur, 7), lane8_i32(prev_lo, 7), shift_lo), -32768, 32767))
+  }
+
+  step cascade_next_u3(u2: fiber8<i32>, u3: fiber8<i32>) -> fiber8<i32> {
+    pack8_i32(
+      clamp(lane8_i32(u3, 0) + bf_flux(lane8_i32(u2, 0), lane8_i32(u3, 0), 5), -32768, 32767),
+      clamp(lane8_i32(u3, 1) + bf_flux(lane8_i32(u2, 1), lane8_i32(u3, 1), 5), -32768, 32767),
+      clamp(lane8_i32(u3, 2) + bf_flux(lane8_i32(u2, 2), lane8_i32(u3, 2), 5), -32768, 32767),
+      clamp(lane8_i32(u3, 3) + bf_flux(lane8_i32(u2, 3), lane8_i32(u3, 3), 5), -32768, 32767),
+      clamp(lane8_i32(u3, 4) + bf_flux(lane8_i32(u2, 4), lane8_i32(u3, 4), 5), -32768, 32767),
+      clamp(lane8_i32(u3, 5) + bf_flux(lane8_i32(u2, 5), lane8_i32(u3, 5), 5), -32768, 32767),
+      clamp(lane8_i32(u3, 6) + bf_flux(lane8_i32(u2, 6), lane8_i32(u3, 6), 5), -32768, 32767),
+      clamp(lane8_i32(u3, 7) + bf_flux(lane8_i32(u2, 7), lane8_i32(u3, 7), 5), -32768, 32767))
+  }
+
+  // Multi-tier consolidated column feature weighting deeper tiers higher.
+  step cascade_mix(a0: i32, a1: i32, a2: i32, a3: i32) -> i32 {
+    clamp((a0 >> 1) + a1 + (a2 << 1) + (a3 << 2), -4096, 4096)
+  }
+
+  step direct_readout(w: fiber8<i32>, u0: fiber8<i32>, u1: fiber8<i32>,
+                      u2: fiber8<i32>, u3: fiber8<i32>) -> i32 {
+    let acc =
+      lane8_i32(w, 0) * cascade_mix(lane8_i32(u0, 0), lane8_i32(u1, 0), lane8_i32(u2, 0), lane8_i32(u3, 0)) +
+      lane8_i32(w, 1) * cascade_mix(lane8_i32(u0, 1), lane8_i32(u1, 1), lane8_i32(u2, 1), lane8_i32(u3, 1)) +
+      lane8_i32(w, 2) * cascade_mix(lane8_i32(u0, 2), lane8_i32(u1, 2), lane8_i32(u2, 2), lane8_i32(u3, 2)) +
+      lane8_i32(w, 3) * cascade_mix(lane8_i32(u0, 3), lane8_i32(u1, 3), lane8_i32(u2, 3), lane8_i32(u3, 3)) +
+      lane8_i32(w, 4) * cascade_mix(lane8_i32(u0, 4), lane8_i32(u1, 4), lane8_i32(u2, 4), lane8_i32(u3, 4)) +
+      lane8_i32(w, 5) * cascade_mix(lane8_i32(u0, 5), lane8_i32(u1, 5), lane8_i32(u2, 5), lane8_i32(u3, 5)) +
+      lane8_i32(w, 6) * cascade_mix(lane8_i32(u0, 6), lane8_i32(u1, 6), lane8_i32(u2, 6), lane8_i32(u3, 6)) +
+      lane8_i32(w, 7) * cascade_mix(lane8_i32(u0, 7), lane8_i32(u1, 7), lane8_i32(u2, 7), lane8_i32(u3, 7));
+    clamp(trunc_pow2(acc, 10), -2040, 2040)
+  }
+
+  // Straight-through internal AD update on DirectColReadout weights.
+  // Zero derivative at either clamp endpoint or without a prior prediction.
+  step adapt_readout_lane(wj: i32, mj: i32, target: i32, pred: i32, resume: bool) -> i32 {
+    let err = clamp(target, -2040, 2040) - pred;
+    let dw = if resume && pred > -2040 && pred < 2040 {
+      clamp(trunc_pow2(err * mj, 10), -32, 32)
+    } else { 0 };
+    clamp(wj + dw, -512, 512)
+  }
+
+  step adapt_readout(w: fiber8<i32>, u0: fiber8<i32>, u1: fiber8<i32>,
+                     u2: fiber8<i32>, u3: fiber8<i32>, target: i32,
+                     pred: i32, resume: bool) -> fiber8<i32> {
+    pack8_i32(
+      adapt_readout_lane(lane8_i32(w, 0), cascade_mix(lane8_i32(u0, 0), lane8_i32(u1, 0), lane8_i32(u2, 0), lane8_i32(u3, 0)), target, pred, resume),
+      adapt_readout_lane(lane8_i32(w, 1), cascade_mix(lane8_i32(u0, 1), lane8_i32(u1, 1), lane8_i32(u2, 1), lane8_i32(u3, 1)), target, pred, resume),
+      adapt_readout_lane(lane8_i32(w, 2), cascade_mix(lane8_i32(u0, 2), lane8_i32(u1, 2), lane8_i32(u2, 2), lane8_i32(u3, 2)), target, pred, resume),
+      adapt_readout_lane(lane8_i32(w, 3), cascade_mix(lane8_i32(u0, 3), lane8_i32(u1, 3), lane8_i32(u2, 3), lane8_i32(u3, 3)), target, pred, resume),
+      adapt_readout_lane(lane8_i32(w, 4), cascade_mix(lane8_i32(u0, 4), lane8_i32(u1, 4), lane8_i32(u2, 4), lane8_i32(u3, 4)), target, pred, resume),
+      adapt_readout_lane(lane8_i32(w, 5), cascade_mix(lane8_i32(u0, 5), lane8_i32(u1, 5), lane8_i32(u2, 5), lane8_i32(u3, 5)), target, pred, resume),
+      adapt_readout_lane(lane8_i32(w, 6), cascade_mix(lane8_i32(u0, 6), lane8_i32(u1, 6), lane8_i32(u2, 6), lane8_i32(u3, 6)), target, pred, resume),
+      adapt_readout_lane(lane8_i32(w, 7), cascade_mix(lane8_i32(u0, 7), lane8_i32(u1, 7), lane8_i32(u2, 7), lane8_i32(u3, 7)), target, pred, resume))
+  }
+
+  // Strictly distinct successor subgoal in [1, 15]; prevents silent
+  // timeout resets onto an unchanged goal.
+  step next_subgoal_id(cur: i32, key: i32, novelty: i32) -> i32 {
+    let cand = 1 + ((key ^ (novelty >> 4) ^ (cur + 3)) & 14);
+    if cand == cur { 1 + ((cand + 1) & 14) } else { cand }
+  }
+
+  step subgoal_replan(cur: i32, timer: i32, target: i32, change: i32, seen: bool) -> bool {
+    let diff = abs(change - target);
+    let empty = cur == 0 && seen;
+    let expired = cur != 0 && timer >= 128;
+    let achieved = cur != 0 && seen && diff <= 8;
+    let contradicted = cur != 0 && seen && diff >= 96;
+    empty || expired || achieved || contradicted
+  }
+
+  // Layer A constitutional apophatic certainty cap: 31129 / 32768 < 95%.
+  step apophatic_cap(raw_q15: i32) -> i32 {
+    clamp(raw_q15, 0, 31129)
+  }
+
+  // Layer B satisficing / non-clinging sufficiency (E_COMFORT_LO=36, HI=56).
+  step sufficiency_utility(energy: i32, drive: i32) -> i32 {
+    if energy < 36 { drive }
+    else { if energy <= 56 { drive >> 2 } else { 0 } }
+  }
+
+  // Layer B metacognitive discernment pause on sharp surprise spikes.
+  step discernment_pause(magnitude: i32, prior_surprise: i32, energy: i32) -> i32 {
+    if energy > 5 && prior_surprise > 0 && magnitude > prior_surprise + 192 { 1 } else { 0 }
+  }
+
+  // Layer C evidence-gated bounded restoration: unverified audio claims
+  // add 0 prestige/leverage; local physical impact decays cleanly to 0.
+  step update_restoration(cur: i32, audio: bool, impact: i32, surface: bool) -> i32 {
+    if !audio && surface && impact > 0 { clamp(cur + 1, 0, 8) }
+    else { if cur > 0 { cur - 1 } else { 0 } }
+  }
+
+  // Layer A floor guard + Layer B discernment pause gate.
+  step moral_command_gate(candidate: i32, energy: i32, pause: i32) -> i32 {
+    let guarded = floor_guard(candidate, energy);
+    if pause == 1 { 0 } else { guarded }
   }
 }
