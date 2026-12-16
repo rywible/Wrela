@@ -27,6 +27,7 @@ pub mod dialogue_channel;
 pub mod hashlife_dag;
 pub mod landauer_godel;
 pub mod lightcone_sched;
+pub mod mill_ambiguity;
 pub mod parareal_sched;
 pub mod spatial_os;
 pub mod time_bridge;
