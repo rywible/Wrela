@@ -1,0 +1,380 @@
+// Rule #214 Production Wrela Graduation: 3D Physical Dialogue & Ostensive Pointing Room.
+// Pure integer arithmetic, zero floats, zero hardcoded words/labels, zero telepathy.
+// Compiles through Lean wrela-oracle (wrela check, wrela prove --v2 --require-all --require-integer,
+// wrela inspect --stage isolation, Typed, ParIR, AuditWasm, Wasmtime, WGSL, and 2-step SRAM WGSL).
+//
+// Physical architecture:
+// - 3D SDF study room (`study_room_open` vs `study_room_walled` with opaque stone partition at x=152 dm).
+// - Resident eye at (220, 80, 40) dm; Human speaker at (0, 80, 0) dm; 27-object 3x3x3 gallery shelf at z=220 dm.
+// - Dual-LOS pointing verification via physical `sdf_raymarch` + dedicated `sdf_luma8` optics passes:
+//   listener perceives a pointed referent's raw 8-band physical signature ONLY when BOTH
+//   `sees_speaker_gesture` AND `sees_referent` clear the physical SDF terrain.
+// - Exact integer inverse-square acoustic propagation (`recv_uj >= 40 uJ` hearing floor) and wall
+//   transmission loss (`1000` open, `800` stone partition, `0` soundproof bunker).
+// - Statically proved nonnegative integer energy conservation (`dialogue_energy_closed == 20000 mJ`)
+//   with fail-closed zero-energy emission refusal (zero tokens emitted if energy < utterance tariff).
+world DialogueFrontier {
+  index Room = fin(1);
+  index Agent = fin(1);
+  clock fast = @1x;
+
+  // Input channels (all pure integer, zero English strings):
+  //   room_cfg: bit 0 = wall_present (0=open, 1=stone partition);
+  //             bit 1 = soundproof_wall (0=800 permille trans, 1=0 permille trans);
+  //             bits 2..13 = energy_override (0=20000 mJ default, k+1 => k mJ).
+  //   speaker_cmd: bits 0..7 = token_count (0..3);
+  //                bits 8..15 = token_intensity_mj (0 => default 4 mJ/tok);
+  //                bits 16..23 = pointed_obj_id (0..26 => gallery object, 255 => none);
+  //                bits 24..30 = speaker_dist_dm (0 => default 24 dm = 2.4 m).
+  channel room_cfg[cap: 8] : i32 @input;
+  channel speaker_cmd[cap: 8] : i32 @input;
+  channel speaker_tok0[cap: 8] : i32 @input;
+  channel speaker_tok1[cap: 8] : i32 @input;
+  channel speaker_tok2[cap: 8] : i32 @input;
+
+  // --- Physical Room & Agent State (@world, strictly hidden from blanket(a)) ---
+  field agent_room[Agent] : idx<Room> = 0 @world;
+  field room_agent[Room] : idx<Agent> = 0 @world;
+  field world_tick[Room] : i32 = 0 @world;
+  field wall_present[Room] : i32 = 0 @world;
+  field soundproof_wall[Room] : i32 = 0 @world;
+  field wall_trans_permille[Room] : i32 = 1000 @world;
+
+  field cfg_latched[Agent] : i32 = 0 @world;
+  field cmd_latched[Agent] : i32 = 0 @world;
+  field tok0_latched[Agent] : i32 = 0 @world;
+  field tok1_latched[Agent] : i32 = 0 @world;
+  field tok2_latched[Agent] : i32 = 0 @world;
+
+  // Conserved speaker energy ledger (statically proved sum == 20000 mJ across all ticks).
+  field speaker_energy_mj[Agent] : i32 = 20000 @world;
+  field speaker_reserve_mj[Agent] : i32 = 0 @world;
+  field thermal_heat_mj[Agent] : i32 = 0 @world;
+  field acoustic_radiated_mj[Agent] : i32 = 0 @world;
+  field pending_hold_e[Agent] : i32 = 0 @world;
+  field pending_spent_mj[Agent] : i32 = 0 @world;
+  field pending_acoustic_mj[Agent] : i32 = 0 @world;
+
+  // Physical SDF optics & acoustic propagation state (@world).
+  field res_eye[Agent] : vec3<fix16> = 0 @world;
+  field hit_speaker[Agent] : fix16 = 0 @world;
+  field hit_referent[Agent] : fix16 = 0 @world;
+  field luma_open[Agent] : fiber8<i16> = 0 @world;
+  field luma_walled[Agent] : fiber8<i16> = 0 @world;
+  field sees_speaker[Agent] : i32 = 0 @world;
+  field sees_referent[Agent] : i32 = 0 @world;
+  field dual_los_clear[Agent] : i32 = 0 @world;
+  field can_speak_ok[Agent] : i32 = 0 @world;
+  field recv_energy_uj[Agent] : i32 = 0 @world;
+  field inv_sq_gain_q16[Agent] : i32 = 0 @world;
+  field pointed_obj_latched[Agent] : i32 = 255 @world;
+  field req_tok_count[Agent] : i32 = 0 @world;
+  field dist_dm_latched[Agent] : i32 = 24 @world;
+
+  // --- Strictly Permitted BlanketScope Observation Boundary (@sensorium) ---
+  // obs_packet lanes:
+  //   0..7   = dual-LOS verified physical object surface signature (0 if occluded or unpointed)
+  //   8..15  = physical SDF luma8 optical band (open vs walled room)
+  //   16..18 = relative pointed target coordinates (dm) if dual_los_clear, else 0
+  //   19     = dual_los_clear (0/1)
+  //   20     = sees_speaker (0/1)
+  //   21     = sees_referent (0/1)
+  //   22     = heard_tok_count (0..3, strictly 0 if under-powered, out-of-range, or soundproof)
+  //   23     = received acoustic energy in uJ (clamped i16)
+  field obs_packet[Agent] : leech24 = 0 @sensorium;
+  field obs_tok0[Agent] : i32 = 0 @sensorium;
+  field obs_tok1[Agent] : i32 = 0 @sensorium;
+  field obs_tok2[Agent] : i32 = 0 @sensorium;
+  field obs_heard_count[Agent] : i32 = 0 @sensorium;
+  field obs_dual_los[Agent] : i32 = 0 @sensorium;
+  field obs_sees_speaker[Agent] : i32 = 0 @sensorium;
+  field obs_sees_referent[Agent] : i32 = 0 @sensorium;
+  field obs_recv_uj[Agent] : i32 = 0 @sensorium;
+  field obs_inv_sq_q16[Agent] : i32 = 0 @sensorium;
+  field obs_wall_trans[Agent] : i32 = 1000 @sensorium;
+  field obs_speaker_energy_mj[Agent] : i32 = 20000 @sensorium;
+  field obs_tick[Agent] : i32 = 0 @sensorium;
+
+  // --- Private Resident Cognitive State (@mind + @actuator, mutated strictly inside blanket(a)) ---
+  field mind_visual_digest[Agent] : i32 = 0 @mind;
+  field mind_heard_digest[Agent] : i32 = 0 @mind;
+  field mind_dual_los_seen[Agent] : i32 = 0 @mind;
+  field mind_ticks_seen[Agent] : i32 = 0 @mind;
+  field mind_reply_intent[Agent] : i32 = 0 @actuator;
+
+  // Physical SDF geometry (units = decimetres, 10 dm = 1 m):
+  // Open study room: back gallery wall at z=260, side walls at x=+/-280.
+  shape study_room_open(p: vec3<fix16>) -> fix16 {
+    let gallery_wall = box(300, 160, 16) @ move(0, 80, 260);
+    let west_wall = box(16, 160, 320) @ move(-280, 80, 60);
+    let east_wall = box(16, 160, 320) @ move(280, 80, 60);
+    eval(gallery_wall | west_wall | east_wall, p);
+  }
+
+  // Walled study room: adds opaque stone partition at x=152 (+/-12 dm), strictly between
+  // resident eye (220, 80, 40) and both human speaker (0, 80, 0) and gallery shelf (z=220).
+  shape study_room_walled(p: vec3<fix16>) -> fix16 {
+    let gallery_wall = box(300, 160, 16) @ move(0, 80, 260);
+    let west_wall = box(16, 160, 320) @ move(-280, 80, 60);
+    let east_wall = box(16, 160, 320) @ move(280, 80, 60);
+    let stone_wall = box(12, 160, 300) @ move(152, 80, 50);
+    eval(gallery_wall | west_wall | east_wall | stone_wall, p);
+  }
+
+  // Raw 8-band physical material signatures for the 27-object (3x3x3) gallery shelf.
+  // Pure physical reflectance/geometry/texture bands (ZERO object names or English labels!).
+  // obj_id = c * 9 + sh * 3 + mat, where c, sh, mat in 0..2.
+  step obj_sig_band(obj_id: i32, band: i32) -> i32 {
+    let c = (obj_id / 9) % 3;
+    let sh = (obj_id / 3) % 3;
+    let mat = obj_id % 3;
+    if band == 0 {
+      if c == 0 { 920 } else { if c == 1 { 140 } else { 150 } }
+    } else {
+      if band == 1 {
+        if c == 0 { 160 } else { if c == 1 { 180 } else { 900 } }
+      } else {
+        if band == 2 {
+          if c == 0 { 150 } else { if c == 1 { 910 } else { 170 } }
+        } else {
+          if band == 3 {
+            if sh == 0 { 910 } else { if sh == 1 { 160 } else { 160 } }
+          } else {
+            if band == 4 {
+              if sh == 0 { 160 } else { if sh == 1 { 900 } else { 170 } }
+            } else {
+              if band == 5 {
+                if sh == 0 { 170 } else { if sh == 1 { 160 } else { 920 } }
+              } else {
+                if band == 6 {
+                  if mat == 0 { 910 } else { if mat == 1 { 170 } else { 900 } }
+                } else {
+                  if mat == 0 { 180 } else { if mat == 1 { 910 } else { 900 } }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Permuted 3D gallery shelf coordinates (decimetres) so position never leaks attributes.
+  step obj_pos_x_dm(obj_id: i32) -> i32 {
+    let slot_i = (obj_id * 11 + 5) % 27;
+    let col = slot_i % 9;
+    ((col - 4) * 52) / 10
+  }
+
+  step obj_pos_y_dm(obj_id: i32) -> i32 {
+    let slot_i = (obj_id * 11 + 5) % 27;
+    let row = slot_i / 9;
+    90 + row * 48
+  }
+
+  step obj_pos_z_dm() -> i32 { 220 }
+
+  // 1a. Pure input consumer: latch channels into same-lane Agent state.
+  dynamics ingest_inputs @fast (locality: 0, rewind: none) {
+    pop cfg = room_cfg;
+    pop cmd = speaker_cmd;
+    pop t0 = speaker_tok0;
+    pop t1 = speaker_tok1;
+    pop t2 = speaker_tok2;
+    for a: Agent {
+      store cfg_latched[a] = cfg;
+      store cmd_latched[a] = cmd;
+      store tok0_latched[a] = t0;
+      store tok1_latched[a] = t1;
+      store tok2_latched[a] = t2;
+    }
+  }
+
+  // 1b. Update room wall configuration & monotonic tick.
+  dynamics step_room @fast (locality: 0, rewind: none) {
+    for rm: Room {
+      let a = room_agent[rm];
+      let cfg = cfg_latched[a];
+      let wp = cfg & 1;
+      let sp = (cfg >> 1) & 1;
+      let trans = if wp == 0 { 1000 } else { if sp != 0 { 0 } else { 800 } };
+      store wall_present[rm] = wp;
+      store soundproof_wall[rm] = sp;
+      store wall_trans_permille[rm] = trans;
+      store world_tick[rm] = (world_tick[rm] + 1) & 1073741823;
+    }
+  }
+
+  // 2. Physical SDF dual-LOS raymarch, inverse-square acoustic propagation, and energy tariff staging.
+  dynamics step_physics @fast (locality: 0, rewind: none) {
+    for a: Agent {
+      let rm = agent_room[a];
+      let start = world_tick[rm] == 1;
+      let cfg = cfg_latched[a];
+      let cmd = cmd_latched[a];
+      let wp = wall_present[rm];
+      let trans = wall_trans_permille[rm];
+
+      let e_ovr = (cfg >> 2) & 4095;
+      let held_e = if start && e_ovr > 0 {
+        clamp(speaker_energy_mj[a] - (e_ovr - 1), 0, speaker_energy_mj[a])
+      } else { 0 };
+      let cur_e = speaker_energy_mj[a] - held_e;
+
+      let tok_cnt = clamp(cmd & 255, 0, 3);
+      let raw_int = (cmd >> 8) & 255;
+      let tok_int = if raw_int == 0 { 4 } else { clamp(raw_int, 1, 64) };
+      let obj_id = (cmd >> 16) & 255;
+      let raw_dist = (cmd >> 24) & 127;
+      let dist_dm = if raw_dist == 0 { 24 } else { clamp(raw_dist, 10, 127) };
+
+      // Exact utterance tariff matching dialogue_channel.rs:
+      // init_heat = 2 mJ + 2 mJ/tok articulation heat + tok_int mJ/tok acoustic radiation.
+      let init_heat = if tok_cnt > 0 { 2 } else { 0 };
+      let art_heat = tok_cnt * 2;
+      let rad_cost = tok_cnt * tok_int;
+      let total_cost = init_heat + art_heat + rad_cost;
+      let can_speak = tok_cnt > 0 && cur_e >= total_cost;
+      let spent = if can_speak { total_cost } else { 0 };
+      let rad_mj = if can_speak { rad_cost } else { 0 };
+
+      // Exact integer inverse-square acoustic attenuation + wall transmission loss.
+      // At dist_dm = 10 (1 m): gain_q16 = 65536, recv_uj = tok_int * 1000 * trans / 1000.
+      // At dist_dm = 100 (10 m), tok_int = 4, open: recv_uj = 40 uJ (hearing floor).
+      // At dist_dm = 120 (12 m), tok_int = 4, open: recv_uj = 27 uJ < 40 uJ (silent!).
+      let d2 = dist_dm * dist_dm;
+      let gain_q16 = 6553600 / d2;
+      let open_uj = (tok_int * 100000) / d2;
+      let recv_uj = if can_speak { (open_uj * trans) / 1000 } else { 0 };
+
+      // Physical SDF dual-LOS raymarch from resident eye (220, 80, 40) dm:
+      //   - Ray 1 toward speaker gesture at (0, 80, 0): dir = (-252, 0, -46)
+      //   - Ray 2 toward gallery shelf at (0, 80, 220): dir = (-196, 0, 164)
+      let hit_s_open = sdf_raymarch(study_room_open, vec3(to_fix16(220), to_fix16(80), to_fix16(40)), vec3(-252, 0, -46), 32);
+      let hit_s_wall = sdf_raymarch(study_room_walled, vec3(to_fix16(220), to_fix16(80), to_fix16(40)), vec3(-252, 0, -46), 32);
+      let hit_r_open = sdf_raymarch(study_room_open, vec3(to_fix16(220), to_fix16(80), to_fix16(40)), vec3(-196, 0, 164), 32);
+      let hit_r_wall = sdf_raymarch(study_room_walled, vec3(to_fix16(220), to_fix16(80), to_fix16(40)), vec3(-196, 0, 164), 32);
+      let h_spk = if wp == 0 { hit_s_open } else { hit_s_wall };
+      let h_ref = if wp == 0 { hit_r_open } else { hit_r_wall };
+      // Stone wall sits at x = 152 (+/-12 dm), so resident eye at x=220 hits wall at distance <= 85 dm.
+      // Open room marches unobstructed past x=0 (hit >= 190 dm).
+      let ok_spk = if to_i32(h_spk) >= 180 { 1 } else { 0 };
+      let ok_ref = if to_i32(h_ref) >= 180 { 1 } else { 0 };
+      let dual_ok = if ok_spk == 1 && ok_ref == 1 && obj_id < 27 { 1 } else { 0 };
+
+      store res_eye[a] = vec3(to_fix16(220), to_fix16(80), to_fix16(40));
+      store hit_speaker[a] = h_spk;
+      store hit_referent[a] = h_ref;
+      store sees_speaker[a] = ok_spk;
+      store sees_referent[a] = ok_ref;
+      store dual_los_clear[a] = dual_ok;
+      store can_speak_ok[a] = if can_speak { 1 } else { 0 };
+      store recv_energy_uj[a] = recv_uj;
+      store inv_sq_gain_q16[a] = gain_q16;
+      store pointed_obj_latched[a] = obj_id;
+      store req_tok_count[a] = tok_cnt;
+      store dist_dm_latched[a] = dist_dm;
+      store pending_hold_e[a] = held_e;
+      store pending_spent_mj[a] = spent;
+      store pending_acoustic_mj[a] = rad_mj;
+    }
+  }
+
+  // 2a. Statically proved conserved speaker energy ledger (`wrela prove --v2 --require-integer`).
+  dynamics account_energy @fast (locality: 0, rewind: none) {
+    for a: Agent {
+      let held_e = clamp(pending_hold_e[a], 0, speaker_energy_mj[a]);
+      store speaker_energy_mj[a] = speaker_energy_mj[a] - held_e;
+      store speaker_reserve_mj[a] = speaker_reserve_mj[a] + held_e;
+      let spent = clamp(pending_spent_mj[a], 0, speaker_energy_mj[a]);
+      store speaker_energy_mj[a] = speaker_energy_mj[a] - spent;
+      store thermal_heat_mj[a] = thermal_heat_mj[a] + spent;
+      let rad = clamp(pending_acoustic_mj[a], 0, thermal_heat_mj[a]);
+      store thermal_heat_mj[a] = thermal_heat_mj[a] - rad;
+      store acoustic_radiated_mj[a] = acoustic_radiated_mj[a] + rad;
+    }
+  }
+
+  // 2b. Dedicated SDF optical luma passes over open & walled room geometries.
+  dynamics optics_open @fast (locality: 0, rewind: none) {
+    for a: Agent {
+      store luma_open[a] = sdf_luma8(study_room_open, res_eye[a], vec3(-196, 0, 164), 0);
+    }
+  }
+
+  dynamics optics_walled @fast (locality: 0, rewind: none) {
+    for a: Agent {
+      store luma_walled[a] = sdf_luma8(study_room_walled, res_eye[a], vec3(-196, 0, 164), 0);
+    }
+  }
+
+  // 3. Deliver strictly permitted BlanketScope sensory packet (ZERO referent or acoustic leakage!).
+  dynamics deliver @fast (locality: 0, rewind: none) {
+    for a: Agent {
+      let rm = agent_room[a];
+      let wp = wall_present[rm];
+      let dual_ok = dual_los_clear[a] == 1;
+      let obj_id = pointed_obj_latched[a];
+      let heard_ok = can_speak_ok[a] == 1 && recv_energy_uj[a] >= 40;
+      let h_cnt = if heard_ok { req_tok_count[a] } else { 0 };
+
+      let s0 = if dual_ok { obj_sig_band(obj_id, 0) } else { 0 };
+      let s1 = if dual_ok { obj_sig_band(obj_id, 1) } else { 0 };
+      let s2 = if dual_ok { obj_sig_band(obj_id, 2) } else { 0 };
+      let s3 = if dual_ok { obj_sig_band(obj_id, 3) } else { 0 };
+      let s4 = if dual_ok { obj_sig_band(obj_id, 4) } else { 0 };
+      let s5 = if dual_ok { obj_sig_band(obj_id, 5) } else { 0 };
+      let s6 = if dual_ok { obj_sig_band(obj_id, 6) } else { 0 };
+      let s7 = if dual_ok { obj_sig_band(obj_id, 7) } else { 0 };
+
+      let lu = if wp == 0 { luma_open[a] } else { luma_walled[a] };
+      let rx = if dual_ok { obj_pos_x_dm(obj_id) - 220 } else { 0 };
+      let ry = if dual_ok { obj_pos_y_dm(obj_id) - 80 } else { 0 };
+      let rz = if dual_ok { obj_pos_z_dm() - 40 } else { 0 };
+
+      store obs_packet[a] = pack24(
+        lo16(s0), lo16(s1), lo16(s2), lo16(s3),
+        lo16(s4), lo16(s5), lo16(s6), lo16(s7),
+        lo16(lane8(lu, 0)), lo16(lane8(lu, 1)), lo16(lane8(lu, 2)), lo16(lane8(lu, 3)),
+        lo16(lane8(lu, 4)), lo16(lane8(lu, 5)), lo16(lane8(lu, 6)), lo16(lane8(lu, 7)),
+        lo16(rx), lo16(ry), lo16(rz), lo16(dual_los_clear[a]),
+        lo16(sees_speaker[a]), lo16(sees_referent[a]), lo16(h_cnt),
+        lo16(clamp(recv_energy_uj[a], 0, 32000)));
+      store obs_tok0[a] = if h_cnt >= 1 { tok0_latched[a] } else { 0 };
+      store obs_tok1[a] = if h_cnt >= 2 { tok1_latched[a] } else { 0 };
+      store obs_tok2[a] = if h_cnt >= 3 { tok2_latched[a] } else { 0 };
+      store obs_heard_count[a] = h_cnt;
+      store obs_dual_los[a] = dual_los_clear[a];
+      store obs_sees_speaker[a] = sees_speaker[a];
+      store obs_sees_referent[a] = sees_referent[a];
+      store obs_recv_uj[a] = recv_energy_uj[a];
+      store obs_inv_sq_q16[a] = inv_sq_gain_q16[a];
+      store obs_wall_trans[a] = wall_trans_permille[rm];
+      store obs_speaker_energy_mj[a] = speaker_energy_mj[a];
+      store obs_tick[a] = world_tick[rm];
+    }
+  }
+
+  // 4. Strictly isolated BlanketScope policy (reads ONLY @sensorium + @mind).
+  dynamics policy @fast blanket(a) (locality: 0, rewind: none) {
+    for a: Agent {
+      let pkt = obs_packet[a];
+      let v_mix = (lane24(pkt, 0) + (lane24(pkt, 3) << 4) + (lane24(pkt, 6) << 8)) & 2147483647;
+      let h_mix = ((obs_tok0[a] * 31) ^ (obs_tok1[a] * 17) ^ obs_tok2[a]) & 2147483647;
+      store mind_visual_digest[a] = ((mind_visual_digest[a] * 13) ^ v_mix) & 2147483647;
+      store mind_heard_digest[a] = ((mind_heard_digest[a] * 13) ^ h_mix) & 2147483647;
+      store mind_dual_los_seen[a] = obs_dual_los[a];
+      store mind_ticks_seen[a] = mind_ticks_seen[a] + 1;
+      store mind_reply_intent[a] = if obs_dual_los[a] != 0 || obs_heard_count[a] > 0 { 1 } else { 0 };
+    }
+  }
+
+  // --- Statically Proved Nonnegative Conservation Law (wrela prove --v2 --require-all) ---
+  law dialogue_energy_closed {
+    reduce(+, 0, for a: Agent =>
+      speaker_energy_mj[a] + speaker_reserve_mj[a] + thermal_heat_mj[a] + acoustic_radiated_mj[a]) == 20000;
+  }
+
+  probe total_acoustic_mj @fast { reduce(+, 0, for a: Agent => acoustic_radiated_mj[a]); }
+  probe total_heat_mj @fast { reduce(+, 0, for a: Agent => thermal_heat_mj[a]); }
+}
