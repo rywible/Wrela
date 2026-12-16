@@ -1,0 +1,137 @@
+// Phase 40 sec 3.6: 3D Human Artifact Museum Wing.
+// Stocks CC0 Smithsonian 3D and Poly Haven human artifacts (tools, fossils,
+// vessels, musical instruments, scientific devices), binding each artifact to:
+//   - strict CC0 / PublicDomain licensing guard (rejects proprietary/unlicensed)
+//   - compact integer local SDF geometry (zero float)
+//   - real MatterFiber density, stiffness, and 8D modal acoustics
+//   - OpticalTT slot index
+//   - physical WaveScroll plaque for ostensive English grounding
+import "std/matter.Wrela" as Matter;
+import "std/knowledge.Wrela" as Know;
+
+module Museum3D {
+  // License codes: 0=Unlicensed, 1=CC0_Smithsonian, 2=CC0_PolyHaven, 3=Restricted.
+  // Admits strictly CC0 (1 or 2).
+  step license_admitted(license_code: i32) -> i32 {
+    if license_code == 1 || license_code == 2 { 1 } else { 0 }
+  }
+
+  // Artifact categories for catalog ids 0..19:
+  //   0..3  : Tools (flint handaxe, iron hammer, bronze chisel, stone quern)
+  //   4..7  : Fossils (ammonite, trilobite, fern slab, crinoid stem)
+  //   8..11 : Vessels (amphora, stoneware bowl, bronze ewer, glass flask)
+  //   12..15: Musical instruments (bone flute, brass bell, lyre frame, lithophone bar)
+  //   16..19: Scientific devices (astrolabe, sundial, plumb bob, balance beam)
+  step artifact_category(art_id: i32) -> i32 {
+    if art_id < 0 || art_id >= 20 { -1 } else { art_id / 4 }
+  }
+
+  // Compact integer local SDF (mm, negative inside, 0 on boundary, positive outside).
+  // Uses exact integer box / octahedron-sphere CSG approximations with zero floats.
+  step artifact_sdf_mm(art_id: i32, lx: i32, ly: i32, lz: i32) -> i32 {
+    let cat = artifact_category(art_id);
+    let ax = abs(lx);
+    let ay = abs(ly);
+    let az = abs(lz);
+    if cat < 0 { 10000 } else {
+      if cat == 0 {
+        // Tool: elongated forged bar/blade box (120 x 30 x 16 mm half-extents)
+        max(ax - 120, max(ay - 30, az - 16))
+      } else {
+        if cat == 1 {
+          // Fossil: flat stone matrix slab with raised spiral boss
+          let slab = max(ax - 90, max(ay - 20, az - 90));
+          let boss = (ax + ay + az) - 70;
+          min(slab, boss)
+        } else {
+          if cat == 2 {
+            // Vessel: hollow shell with solid bottom wall (outer 80x110x80 minus inner cavity 65x95x65 centered at ly=+15)
+            let outer = max(ax - 80, max(ay - 110, az - 80));
+            let inner = max(ax - 65, max(abs(ly - 15) - 95, az - 65));
+            max(outer, 0 - inner)
+          } else {
+            if cat == 3 {
+              // Musical instrument: resonant bar/tube (160 x 24 x 24 mm)
+              max(ax - 160, max(ay - 24, az - 24))
+            } else {
+              // Scientific device: precision disc/ring (radius 95, thickness 12)
+              max(max(ax, az) - 95, ay - 12)
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Real MatterFiber physical density (kg/m^3 / 100) and stiffness (GPa).
+  step artifact_density(art_id: i32) -> i32 {
+    let cat = artifact_category(art_id);
+    if cat == 0 { 78 } else {
+      if cat == 1 { 26 } else {
+        if cat == 2 { 24 } else {
+          if cat == 3 { 84 } else { if cat == 4 { 79 } else { 0 } }
+        }
+      }
+    }
+  }
+
+  step artifact_stiffness(art_id: i32) -> i32 {
+    let cat = artifact_category(art_id);
+    if cat == 0 { 200 } else {
+      if cat == 1 { 65 } else {
+        if cat == 2 { 70 } else {
+          if cat == 3 { 120 } else { if cat == 4 { 190 } else { 0 } }
+        }
+      }
+    }
+  }
+
+  step artifact_cavity(art_id: i32) -> i32 {
+    let cat = artifact_category(art_id);
+    if cat == 2 { 80 } else { if cat == 3 { 48 } else { 0 } }
+  }
+
+  step artifact_pitch_hz(art_id: i32) -> i32 {
+    let rho = artifact_density(art_id);
+    let stiff = artifact_stiffness(art_id);
+    let cav = artifact_cavity(art_id);
+    if rho <= 0 { 0 } else {
+      Matter__modal_pitch_hz(180 + (art_id & 3) * 30, 14, rho, stiff, cav)
+    }
+  }
+
+  step artifact_damping_q8(art_id: i32) -> i32 {
+    let cat = artifact_category(art_id);
+    let hard = if cat == 0 || cat == 4 { 75 } else { if cat == 3 { 65 } else { 35 } };
+    Matter__modal_damping_q8(hard, artifact_cavity(art_id), 0)
+  }
+
+  // Paid physical tap on a museum artifact -> 8D modal AcousticWave derived from its real MatterFiber.
+  step artifact_tap_wave_8d(art_id: i32, license_code: i32, paid_excite_mj: i32) -> i32 {
+    if license_admitted(license_code) == 0 || paid_excite_mj <= 0 {
+      0
+    } else {
+      Matter__acoustic_emit_8d(
+        paid_excite_mj,
+        artifact_pitch_hz(art_id),
+        artifact_damping_q8(art_id),
+        artifact_cavity(art_id)
+      )
+    }
+  }
+
+  // Assigned OpticalTT slot index (1-to-1 binding for admitted CC0 artifacts).
+  step artifact_optical_slot(art_id: i32, license_code: i32) -> i32 {
+    if license_admitted(license_code) == 0 || art_id < 0 || art_id >= 20 { -1 } else { 100 + art_id }
+  }
+
+  // Physical WaveScroll plaque read for ostensive English grounding (strictly LOS + zoom + range gated).
+  step artifact_plaque_8d(art_id: i32, license_code: i32, plaque_glyph: i32,
+                          optical_zoom: i32, dx: i32, dy: i32, dz: i32, is_occluded: i32) -> i32 {
+    if license_admitted(license_code) == 0 || art_id < 0 || art_id >= 20 {
+      0
+    } else {
+      Know__glyph_emit_8d(plaque_glyph, optical_zoom, dx, dy, dz, is_occluded)
+    }
+  }
+}

@@ -8,6 +8,7 @@
 
 pub mod chunk_pager;
 pub mod formula_codec;
+pub mod gutenberg_pack;
 
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
