@@ -99,7 +99,7 @@ fn hash_u32(mut x: u32) -> u32 {
 }
 
 #[inline]
-fn vnoise_periodic_f64(u: f64, v: f64, period_u: i32, period_v: i32, seed: u32) -> f64 {
+pub(crate) fn vnoise_periodic_f64(u: f64, v: f64, period_u: i32, period_v: i32, seed: u32) -> f64 {
     let x = u.rem_euclid(f64::from(period_u));
     let y = v.rem_euclid(f64::from(period_v));
     let ix0 = x.floor() as i32;
@@ -127,7 +127,7 @@ fn vnoise_periodic_f64(u: f64, v: f64, period_u: i32, period_v: i32, seed: u32) 
 }
 
 #[inline]
-fn recompute_surface_means(s: &mut MeasuredPbrSurfaceV7) {
+pub(crate) fn recompute_surface_means(s: &mut MeasuredPbrSurfaceV7) {
     let n = s.base_words.len().max(1) as u64;
     let (mut sr, mut sg, mut sb, mut sro, mut sao) = (0u64, 0u64, 0u64, 0u64, 0u64);
     for (&b, &d) in s.base_words.iter().zip(s.detail_words.iter()) {
@@ -433,7 +433,7 @@ pub fn build_offline_calibrated_v8_wpbr1_atlas(
 
 /// Outward-wound smooth-chamfered rectangular prism with independent `(uv_scale_u, uv_scale_v)`!
 #[allow(clippy::too_many_arguments)]
-fn push_v8_beveled_box(
+pub(crate) fn push_v8_beveled_box(
     out: &mut Vec<Wbvh2Prim>,
     cx: i32,
     y_bot: i32,
@@ -567,7 +567,7 @@ fn push_v8_beveled_box(
 /// Outward-wound solid closed multi-station lathe-of-revolution (`PRIM_TRI_SMOOTH`, ZERO culled walls!).
 /// Each station is `(y_q8, radius_q8)` ordered from bottom to top; emits optional solid top cap disc!
 #[allow(clippy::too_many_arguments)]
-fn push_v8_solid_lathe(
+pub(crate) fn push_v8_solid_lathe(
     out: &mut Vec<Wbvh2Prim>,
     cx: i32,
     cz: i32,
@@ -667,7 +667,7 @@ fn push_v8_solid_lathe(
 /// Outward-wound smooth curved tubular sweep along a 3D centerline (`rings × segs` `PRIM_TRI_SMOOTH`,
 /// twist-free Bishop parallel-transport frame -> silky-smooth curved antique brass lamp gooseneck!).
 #[allow(clippy::too_many_arguments)]
-fn push_v8_curved_tube(
+pub(crate) fn push_v8_curved_tube(
     out: &mut Vec<Wbvh2Prim>,
     pts: &[[f64; 3]],
     radii: &[f64],
@@ -760,7 +760,7 @@ fn push_v8_curved_tube(
 
 /// Outward-wound smooth UV sphere (`PRIM_TRI_SMOOTH`, exact analytical radial normals).
 #[allow(clippy::too_many_arguments)]
-fn push_v8_smooth_sphere(
+pub(crate) fn push_v8_smooth_sphere(
     out: &mut Vec<Wbvh2Prim>,
     center: [i32; 3],
     radius: f64,
@@ -816,7 +816,7 @@ fn push_v8_smooth_sphere(
 
 /// Outward-wound smooth tilted brass armillary toroid (`48×12` smooth segments!).
 #[allow(clippy::too_many_arguments)]
-fn push_v8_armillary_ring(
+pub(crate) fn push_v8_armillary_ring(
     out: &mut Vec<Wbvh2Prim>,
     center: [i32; 3],
     major_r: f64,

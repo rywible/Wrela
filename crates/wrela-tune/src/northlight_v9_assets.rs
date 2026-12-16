@@ -31,7 +31,6 @@ use crate::micro_geo_exporter::{
 };
 use crate::northlight_v7_assets::{
     mesh_to_smooth_wbvh2_prims_v8, validate_wbvh2, V7ExternalScans, Wbvh2Builder, Wbvh2Prim,
-    WBVH2_STEP_CAP,
 };
 use crate::northlight_v8_assets::{
     build_bushy_understory_shrub_blas, build_eroded_cutbank_blas,
@@ -1241,7 +1240,7 @@ mod tests {
     use crate::micro_geo_exporter::{normalize_q12_int, unpack_n_q9};
     use crate::northlight_v7_assets::{
         i32_words_to_le_bytes, sample_offline_full_valley_cells, wbvh2_occluded,
-        wbvh2_trace_with_steps_bvhcode_parity,
+        wbvh2_trace_with_steps_bvhcode_parity, WBVH2_STEP_CAP,
     };
     use crate::oracle::{Operation, OracleClient};
     use crate::photogrammetry_ingest::sha256_hex;
