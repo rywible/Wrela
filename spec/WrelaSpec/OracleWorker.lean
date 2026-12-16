@@ -692,6 +692,75 @@ private def scanoutFrame (src : ByteArray) (opts : String)
   let src := if supplied.isEmpty then src else src.extract 0 inputSize
   let shape :: width :: height :: mode :: camera := args | return (failure "scanout options", cached)
   if mode == "sight" then return (← sightFrame src shape width height camera, cached)
+  if mode == "multipass-wgsl" || mode == "multipass-wgsl-view" ||
+      mode == "multipass-wasm" || mode == "multipass-wasm-view" then
+    let view := mode == "multipass-wgsl-view" || mode == "multipass-wasm-view"
+    let mut pose := WrelaLang.Pga16Motor.identity
+    let mut cameraWords : List Int := [0,0,0]
+    if view then
+      let [some x,some y,some z,some a,some b,some c,some d] := camera.map String.toInt? |
+        return (failure "view requires an eye point and a rotor", cached)
+      cameraWords := [x,y,z,0,a,b,c,d]
+      pose := WrelaBackends.eyePose x y z a b c d
+    else if !camera.isEmpty then
+      let [some tx,some ty,some tz] := camera.map String.toInt? | return (failure "camera translation", cached)
+      cameraWords := [tx,ty,tz]
+      pose := {pose with tx,ty,tz}
+    let some w := width.toNat? | return (failure "width", cached)
+    let some rows := height.toNat? | return (failure "height", cached)
+    let h := if view then w else rows
+    if w == 0 || w > 8192 || rows == 0 || rows > h || (view && (h - rows) % 2 != 0) then
+      return (failure "invalid multipass observation extent", cached)
+    let world : WrelaCore.CheckM CheckedV2 := match cached with
+      | some cw => if cw.source == src then .ok cw else prepareV2 src
+      | none => prepareV2 src
+    let wv ← match world with
+      | .error d => return (diagnostic d, cached)
+      | .ok cw => pure cw
+    let nextCache := some wv
+    let some lay := wv.layout.get | return (failure "layout", nextCache)
+    let pipe := lowerToParIR wv.tp lay
+    let stateSize := WrelaBackends.MultiPassFilm.stateBytes pipe shape
+    if !supplied.isEmpty && supplied.size != stateSize then return (failure "snapshot length mismatch", nextCache)
+    let some initMem := wv.init.get | return (failure "init", nextCache)
+    let memory := if supplied.isEmpty then initMem else {initMem with state := supplied}
+    let stateDigest := if stateSize == 0 then 0
+      else if supplied.isEmpty then wv.initHash.get
+      else (WrelaCore.stateHash memory).toNat
+    let banks := WrelaBackends.MultiPassFilm.bvhBanks pipe
+    let baseInfo := [
+      ("shape", toJson shape), ("camera", toJson cameraWords),
+      ("multiPass", toJson true), ("denoisePasses", toJson (4 : Nat)),
+      ("denoiseStrides", toJson ([1, 2, 4, 8] : List Nat)),
+      ("bvhBankCount", toJson banks.length),
+      ("filmStateBytes", toJson stateSize),
+      ("filmStateOffset", toJson WrelaBackends.MultiPassFilm.wasmDataOffset),
+      ("filmStateHash", toJson stateDigest),
+      ("authoredFilm", toJson true), ("filmEntry", toJson (shape ++ "_gbuf")),
+      ("filmPlanChecked", toJson true),
+      ("viewUniform", toJson view), ("filmHeight", toJson h),
+      ("eyeLimit", toJson WrelaBackends.eyeLimit), ("rotorLimit", toJson WrelaBackends.rotorLimit),
+      ("format", toJson "rgba8"), ("width", toJson w), ("height", toJson rows),
+      ("deltaLsb", toJson (0 : Nat)), ("scanoutCert", toJson true)]
+    if mode == "multipass-wgsl" || mode == "multipass-wgsl-view" then
+      match WrelaBackends.MultiPassFilm.compileWgsl pipe shape pose w h rows view with
+      | .error d => return (diagnostic d, nextCache)
+      | .ok (wgslSrc, fnCount) =>
+        let bytes := wgslSrc.toUTF8
+        return (reply (Json.mkObj ([
+          ("artifactHash", toJson (WrelaCore.stateHashBytes bytes).toNat),
+          ("filmFunctions", toJson fnCount), ("filmModular", toJson true)] ++ baseInfo)) bytes, nextCache)
+    else
+      let maxBandRows := min rows 128
+      match WrelaBackends.MultiPassFilm.compileWasm pipe shape pose w h rows maxBandRows with
+      | .error d => return (diagnostic d, nextCache)
+      | .ok (wasmBytes, fnCount, pages) =>
+        return (reply (Json.mkObj ([
+          ("artifactHash", toJson (WrelaCore.stateHashBytes wasmBytes).toNat),
+          ("wasmFunctions", toJson fnCount), ("memoryPages", toJson pages),
+          ("outRowOffset", toJson WrelaBackends.MultiPassFilm.wasmOutRowOffset),
+          ("dataOffset", toJson WrelaBackends.MultiPassFilm.wasmDataOffset),
+          ("maxBandRows", toJson maxBandRows)] ++ baseInfo)) wasmBytes, nextCache)
   let view := mode == "wgsl-view" || mode == "reference-view" || mode == "wasm-view" || mode == "rows-view"
   let streaming := mode == "rows-view" || mode == "rows"
   let strip := if streaming then camera.take 2 else []

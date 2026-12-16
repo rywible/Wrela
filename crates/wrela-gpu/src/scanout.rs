@@ -341,3 +341,464 @@ impl Scanout {
         Ok(rgb)
     }
 }
+
+/// Multi-pass read-only observation pipeline (`gbuf_main` -> N ping-pong à-trous
+/// `denoise_main` passes -> `tonemap_main`) submitting ALL compute passes in ONE
+/// `CommandEncoder` with zero intermediate CPU readbacks.
+pub struct MultiPassScanout {
+    ctx: GpuContext,
+    width: u32,
+    height: u32,
+    pixels: wgpu::Buffer,
+    _gbuf_a: wgpu::Buffer,
+    _gbuf_b: wgpu::Buffer,
+    _pass_cfgs: Vec<wgpu::Buffer>,
+    camera: Option<wgpu::Buffer>,
+    snapshot: Option<wgpu::Buffer>,
+    snapshot_bound: bool,
+    gbuf_pipeline: wgpu::ComputePipeline,
+    denoise_pipeline: wgpu::ComputePipeline,
+    tonemap_pipeline: wgpu::ComputePipeline,
+    gbuf_bg: wgpu::BindGroup,
+    denoise_bgs: Vec<wgpu::BindGroup>,
+    tonemap_bg: wgpu::BindGroup,
+}
+
+fn storage_bgl_entry(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Storage { read_only },
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+        count: None,
+    }
+}
+
+fn uniform_bgl_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Uniform,
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+        count: None,
+    }
+}
+
+impl MultiPassScanout {
+    pub fn new(ctx: GpuContext, shader: &[u8], info: &Value) -> Result<Self, String> {
+        if info["multiPass"] != true || info["scanoutCert"] != true || info["deltaLsb"] != 0 {
+            return Err("invalid multi-pass scanout certificate".into());
+        }
+        if info["artifactHash"].as_u64() != Some(wrela_abi::fingerprint(shader)) {
+            return Err("invalid multi-pass scanout artifact hash".into());
+        }
+        let source = std::str::from_utf8(shader).map_err(|e| e.to_string())?;
+        validate_wgsl_zero_float(source).map_err(|e| e.to_string())?;
+        let dimension = |key: &str| {
+            info[key]
+                .as_u64()
+                .filter(|v| (1..=8192).contains(v))
+                .map(|v| v as u32)
+                .ok_or("invalid multi-pass dimensions")
+        };
+        let width = dimension("width")?;
+        let height = dimension("height")?;
+        if info["format"].as_str() != Some("rgba8") {
+            return Err("multi-pass scanout requires rgba8 format".into());
+        }
+        let strides: Vec<u32> = info["denoiseStrides"]
+            .as_array()
+            .ok_or("missing denoiseStrides")?
+            .iter()
+            .map(|v| {
+                v.as_u64()
+                    .filter(|&s| (1..=64).contains(&s))
+                    .map(|s| s as u32)
+                    .ok_or("invalid denoise stride")
+            })
+            .collect::<Result<_, _>>()?;
+        if strides.is_empty() || info["denoisePasses"].as_u64() != Some(strides.len() as u64) {
+            return Err("mismatched denoisePasses and denoiseStrides".into());
+        }
+        let device = &ctx.device;
+        let max_bind = u64::from(device.limits().max_storage_buffer_binding_size);
+        let pitch = scanout_pitch(width);
+        let pixel_size = u64::from(pitch) * u64::from(height);
+        let gbuf_size = u64::from(width) * u64::from(height) * 32;
+        if pixel_size > max_bind || gbuf_size > max_bind {
+            return Err("multi-pass buffers exceed device storage binding limit".into());
+        }
+        let state_size = info["filmStateBytes"].as_u64().unwrap_or(0);
+        if state_size != 0
+            && (state_size % 65536 != 0
+                || state_size > max_bind
+                || info["authoredFilm"] != true
+                || info["filmPlanChecked"] != true
+                || info["filmStateHash"].as_u64().is_none())
+        {
+            return Err("invalid multi-pass observation snapshot binding".into());
+        }
+
+        let pixels = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("MultiPass pixels"),
+            size: pixel_size,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let gbuf_a = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("MultiPass gbuf_a"),
+            size: gbuf_size,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+        let gbuf_b = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("MultiPass gbuf_b"),
+            size: gbuf_size,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+
+        let camera = if info["viewUniform"] == true {
+            if width < height
+                || (width - height) % 2 != 0
+                || info["filmHeight"] != width
+                || info["eyeLimit"] != 8192
+                || info["rotorLimit"] != 2_097_152
+            {
+                return Err("invalid multi-pass view geometry".into());
+            }
+            let words =
+                serde_json::from_value(info["camera"].clone()).map_err(|e| e.to_string())?;
+            let initial = camera_bytes(words)?;
+            let b = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("MultiPass camera"),
+                size: 32,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            ctx.queue.write_buffer(&b, 0, &initial);
+            Some(b)
+        } else {
+            None
+        };
+
+        let snapshot = (state_size > 0).then(|| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("MultiPass read-only state snapshot"),
+                size: state_size,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        });
+
+        // Explicit bind group layouts guarantee exact binding contracts even if a
+        // pass omits optional references to `seg_state` or `gbuf_in`.
+        let mut gbuf_bgl_entries = Vec::new();
+        if camera.is_some() {
+            gbuf_bgl_entries.push(uniform_bgl_entry(1));
+        }
+        if snapshot.is_some() {
+            gbuf_bgl_entries.push(storage_bgl_entry(2, true));
+        }
+        gbuf_bgl_entries.push(storage_bgl_entry(4, false));
+
+        let gbuf_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("MultiPass gbuf bgl"),
+            entries: &gbuf_bgl_entries,
+        });
+        let denoise_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("MultiPass denoise bgl"),
+            entries: &[
+                storage_bgl_entry(3, true),
+                storage_bgl_entry(4, false),
+                uniform_bgl_entry(5),
+            ],
+        });
+        let tonemap_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("MultiPass tonemap bgl"),
+            entries: &[
+                storage_bgl_entry(0, false),
+                storage_bgl_entry(3, true),
+                uniform_bgl_entry(5),
+            ],
+        });
+
+        let gbuf_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("MultiPass gbuf pl"),
+            bind_group_layouts: &[&gbuf_bgl],
+            push_constant_ranges: &[],
+        });
+        let denoise_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("MultiPass denoise pl"),
+            bind_group_layouts: &[&denoise_bgl],
+            push_constant_ranges: &[],
+        });
+        let tonemap_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("MultiPass tonemap pl"),
+            bind_group_layouts: &[&tonemap_bgl],
+            push_constant_ranges: &[],
+        });
+
+        device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("MultiPassFilm"),
+            source: wgpu::ShaderSource::Wgsl(source.into()),
+        });
+        let gbuf_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("gbuf_main"),
+            layout: Some(&gbuf_pl),
+            module: &module,
+            entry_point: Some("gbuf_main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let denoise_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("denoise_main"),
+            layout: Some(&denoise_pl),
+            module: &module,
+            entry_point: Some("denoise_main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let tonemap_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("tonemap_main"),
+            layout: Some(&tonemap_pl),
+            module: &module,
+            entry_point: Some("tonemap_main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        if let Some(e) = pollster::block_on(device.pop_error_scope()) {
+            return Err(e.to_string());
+        }
+
+        let mut gbuf_entries = Vec::new();
+        if let Some(cam) = camera.as_ref() {
+            gbuf_entries.push(wgpu::BindGroupEntry {
+                binding: 1,
+                resource: cam.as_entire_binding(),
+            });
+        }
+        if let Some(snap) = snapshot.as_ref() {
+            gbuf_entries.push(wgpu::BindGroupEntry {
+                binding: 2,
+                resource: snap.as_entire_binding(),
+            });
+        }
+        gbuf_entries.push(wgpu::BindGroupEntry {
+            binding: 4,
+            resource: gbuf_a.as_entire_binding(),
+        });
+
+        let make_cfg = |label: &str, words: [u32; 4]| -> wgpu::Buffer {
+            let b = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: 16,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let mut raw = [0u8; 16];
+            for (dst, w) in raw.chunks_exact_mut(4).zip(words) {
+                dst.copy_from_slice(&w.to_le_bytes());
+            }
+            ctx.queue.write_buffer(&b, 0, &raw);
+            b
+        };
+
+        let mut pass_cfgs = Vec::with_capacity(strides.len() + 1);
+        for (i, &stride) in strides.iter().enumerate() {
+            pass_cfgs.push(make_cfg(
+                "MultiPass denoise pass_cfg",
+                [i as u32, stride, width, height],
+            ));
+        }
+        pass_cfgs.push(make_cfg("MultiPass tonemap pass_cfg", [0, 0, width, height]));
+
+        device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let gbuf_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("MultiPass gbuf bg"),
+            layout: &gbuf_bgl,
+            entries: &gbuf_entries,
+        });
+        let mut denoise_bgs = Vec::with_capacity(strides.len());
+        for i in 0..strides.len() {
+            let (src, dst) = if i % 2 == 0 {
+                (&gbuf_a, &gbuf_b)
+            } else {
+                (&gbuf_b, &gbuf_a)
+            };
+            denoise_bgs.push(device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("MultiPass denoise bg"),
+                layout: &denoise_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: src.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: dst.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: pass_cfgs[i].as_entire_binding(),
+                    },
+                ],
+            }));
+        }
+        let final_gbuf = if strides.len() % 2 == 0 {
+            &gbuf_a
+        } else {
+            &gbuf_b
+        };
+        let tonemap_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("MultiPass tonemap bg"),
+            layout: &tonemap_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: pixels.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: final_gbuf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: pass_cfgs[strides.len()].as_entire_binding(),
+                },
+            ],
+        });
+        if let Some(e) = pollster::block_on(device.pop_error_scope()) {
+            return Err(e.to_string());
+        }
+
+        Ok(Self {
+            ctx,
+            width,
+            height,
+            pixels,
+            _gbuf_a: gbuf_a,
+            _gbuf_b: gbuf_b,
+            _pass_cfgs: pass_cfgs,
+            camera,
+            snapshot,
+            snapshot_bound: state_size == 0,
+            gbuf_pipeline,
+            denoise_pipeline,
+            tonemap_pipeline,
+            gbuf_bg,
+            denoise_bgs,
+            tonemap_bg,
+        })
+    }
+
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    pub fn set_snapshot(&mut self, state: &[u8]) -> Result<(), String> {
+        let buffer = self
+            .snapshot
+            .as_ref()
+            .ok_or("multi-pass scanout has no state binding")?;
+        self.snapshot_bound = false;
+        if buffer.size() != state.len() as u64 {
+            return Err("multi-pass snapshot length mismatch".into());
+        }
+        self.ctx.queue.write_buffer(buffer, 0, state);
+        self.snapshot_bound = true;
+        Ok(())
+    }
+
+    pub fn set_eye(&self, eye: [i32; 3], rotor: [i32; 4]) -> Result<(), String> {
+        let buffer = self
+            .camera
+            .as_ref()
+            .ok_or("multi-pass scanout has a fixed camera")?;
+        let [x, y, z] = eye;
+        let [a, b, c, d] = rotor;
+        let data = camera_bytes([x, y, z, 0, a, b, c, d])?;
+        self.ctx.queue.write_buffer(buffer, 0, &data);
+        Ok(())
+    }
+
+    /// Encode Pass 0 (`gbuf_main`) + N ping-pong à-trous `denoise_main` passes
+    /// + `tonemap_main` (+ optional texture copy) in ONE `CommandEncoder` submit
+    /// with ZERO intermediate CPU readbacks.
+    pub fn render(&self, target: Option<&wgpu::Texture>) -> Result<(), String> {
+        if !self.snapshot_bound {
+            return Err("multi-pass observation requires a committed state snapshot".into());
+        }
+        let gx = self.width.div_ceil(8);
+        let gy = self.height.div_ceil(8);
+        let mut encoder = self.ctx.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&self.gbuf_pipeline);
+            pass.set_bind_group(0, &self.gbuf_bg, &[]);
+            pass.dispatch_workgroups(gx, gy, 1);
+        }
+        for bg in &self.denoise_bgs {
+            let mut pass = encoder.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&self.denoise_pipeline);
+            pass.set_bind_group(0, bg, &[]);
+            pass.dispatch_workgroups(gx, gy, 1);
+        }
+        {
+            let mut pass = encoder.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&self.tonemap_pipeline);
+            pass.set_bind_group(0, &self.tonemap_bg, &[]);
+            pass.dispatch_workgroups(gx, gy, 1);
+        }
+        if let Some(t) = target {
+            if t.width() != self.width
+                || t.height() != self.height
+                || t.depth_or_array_layers() != 1
+                || !matches!(
+                    t.format(),
+                    wgpu::TextureFormat::Rgba8Uint
+                        | wgpu::TextureFormat::Rgba8Unorm
+                        | wgpu::TextureFormat::Rgba8UnormSrgb
+                )
+                || !t.usage().contains(wgpu::TextureUsages::COPY_DST)
+                || t.sample_count() != 1
+            {
+                return Err("expected a matching RGBA8 copy destination".into());
+            }
+            copy_pixels(&mut encoder, &self.pixels, t);
+        }
+        self.ctx.queue.submit(Some(encoder.finish()));
+        Ok(())
+    }
+
+    pub fn read_rgb(&self) -> Result<Vec<u8>, String> {
+        let bytes = read_gpu_buffer(
+            &self.ctx.device,
+            &self.ctx.queue,
+            &self.pixels,
+            self.pixels.size(),
+        )
+        .map_err(|e| e.to_string())?;
+        let mut rgb = Vec::with_capacity((self.width * self.height * 3) as usize);
+        for row in bytes.chunks_exact(scanout_pitch(self.width) as usize) {
+            for pixel in row.chunks_exact(4).take(self.width as usize) {
+                if pixel[3] != 255 {
+                    return Err("incomplete multi-pass pixel".into());
+                }
+                rgb.extend_from_slice(&pixel[..3]);
+            }
+        }
+        Ok(rgb)
+    }
+}
