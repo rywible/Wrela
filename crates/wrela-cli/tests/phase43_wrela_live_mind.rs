@@ -899,7 +899,6 @@ impl WrelaMillActor {
 #[derive(Clone, Copy)]
 enum WrelaMillPolicy {
     NeuralEvoi,
-    UntrainedNeuralEvoi,
     NeuralSurpriseCuriosity,
 }
 
@@ -963,7 +962,7 @@ fn run_wrela_mill_episode(
         CandidateProbe::InspectDistractorChime,
     ];
     let chosen_probe = match policy {
-        WrelaMillPolicy::NeuralEvoi | WrelaMillPolicy::UntrainedNeuralEvoi => {
+        WrelaMillPolicy::NeuralEvoi => {
             let mut best = None;
             let mut best_evoi = 0i32;
             for p in candidates {
@@ -1013,9 +1012,10 @@ fn run_wrela_mill_episode(
     let slot_probs = neural_predict_slot_probs_q12(mind, probe_perc.predicted_hyd_tok, site_marker);
     let first_slot = if slot_probs[0] >= slot_probs[1] { 0u8 } else { 1u8 };
 
-    // Untrained policy abstains if neural EVOI <= 0 and no probe resolved uncertainty!
+    // Symmetric calibrated EVOI abstention: if NeuralEvoi finds no positive-EVOI probe to resolve
+    // ambiguity, abstain cleanly (identical code path for BOTH trained and untrained weights!).
     let mut repaired = false;
-    if !(matches!(policy, WrelaMillPolicy::UntrainedNeuralEvoi) && chosen_probe.is_none()) {
+    if !(matches!(policy, WrelaMillPolicy::NeuralEvoi) && chosen_probe.is_none()) {
         for &slot in &[first_slot, 1 - first_slot] {
             let (st, tog_cmd) = if slot == 0 {
                 (StationId::ActuatorSlot0, MILL_CMD_TOGGLE_0)
@@ -1180,7 +1180,7 @@ fn mill_frontier_wasm_drives_3m_neural_agent_mind_v2_evoi_vs_curiosity_and_untra
     );
 
     // 3. Full Embodied Multi-Step Episode Comparison on REAL COMPILED `MillFrontier.Wrela`
-    //    across 16 unseen matched ambiguity worlds (seeds 5000..5007 x 2 causes, 90 mJ budget)!
+    //    across 16 unseen matched ambiguity worlds (seeds 5000..5007 x 2 causes, 78 mJ budget)!
     let mut evoi_rep = 0u32;
     let mut evoi_up = 0u32;
     let mut evoi_chime = 0u32;
@@ -1232,7 +1232,7 @@ fn mill_frontier_wasm_drives_3m_neural_agent_mind_v2_evoi_vs_curiosity_and_untra
                 &mut m_unt,
                 seed,
                 cause,
-                WrelaMillPolicy::UntrainedNeuralEvoi,
+                WrelaMillPolicy::NeuralEvoi,
             );
             unt_rep += u32::from(o_unt.repaired);
             unt_flour += i64::from(o_unt.flour_g);
