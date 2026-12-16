@@ -715,7 +715,10 @@ pub struct OpticalMeraConfig {
     pub cross_cycles: usize,
     pub ste_train_count: usize,
     pub ste_val_count: usize,
-    pub eval_count: usize,
+    /// Disjoint finite certification domain where `OpticalTT` + bounded `DefectM` may be certified.
+    pub cert_domain_count: usize,
+    /// Strictly untouched, read-only held-out evaluation rays (NEVER inserted into `DefectM` or `certified_keys`).
+    pub unseen_eval_count: usize,
     pub ste_steps: usize,
     pub max_certified_lsb: i32,
     pub max_defects_per_level: usize,
@@ -740,7 +743,8 @@ impl OpticalMeraConfig {
             cross_cycles: 1,
             ste_train_count: 192,
             ste_val_count: 96,
-            eval_count: 160,
+            cert_domain_count: 160,
+            unseen_eval_count: 160,
             ste_steps: 24,
             max_certified_lsb: 2,
             max_defects_per_level: 128,
@@ -750,6 +754,9 @@ impl OpticalMeraConfig {
 }
 
 /// Per-level 6D Plücker `OpticalTT` + sparse `DefectM` distillation & certification result.
+/// Separates finite-domain certification (`cert_domain_samples`) cleanly from strictly untouched,
+/// read-only held-out evaluation (`unseen_eval_samples`), and NEVER mixes `(target, target)`
+/// exact-fallback rays into fast-path PSNR.
 #[derive(Clone)]
 pub struct MeraLevelDistill {
     pub level: u8,
@@ -760,16 +767,31 @@ pub struct MeraLevelDistill {
     pub bundle: OpticalMeraBundle,
     pub ste_before_val_l1: i64,
     pub ste_after_val_l1: i64,
-    pub raw_tt_max_lsb: i32,
-    pub certified_max_lsb: i32,
-    pub raw_tt_psnr_db: f64,
-    pub certified_psnr_db: f64,
+    /// Rays on the finite certification domain passing raw `OpticalTT` (`<= max_certified_lsb`) with zero `DefectM`.
+    pub tt_only_certified_count: usize,
+    /// Rays on the finite certification domain rescued into `<= max_certified_lsb` by bounded `DefectM`.
+    pub defect_rescued_count: usize,
+    /// Rays on the finite certification domain left uncertified (must execute exact fallback).
+    pub fallback_count: usize,
+    /// Max error across certified fast-path rays ONLY (excludes exact fallback).
+    pub certified_fast_path_max_lsb: i32,
+    /// RGB PSNR across certified fast-path predictions ONLY (excludes `(target, target)` fallback).
+    pub certified_fast_path_psnr_db: f64,
+    /// Raw `OpticalTT` RGB PSNR on strictly untouched `unseen_eval_samples` (zero DefectM / zero fallback).
+    pub unseen_eval_raw_tt_psnr_db: f64,
+    /// Raw `OpticalTT` max channel error on strictly untouched `unseen_eval_samples`.
+    pub unseen_eval_raw_tt_max_lsb: i32,
+    /// Count of strictly untouched `unseen_eval_samples` passing `<= max_certified_lsb` via raw `OpticalTT` alone.
+    pub unseen_eval_tt_only_pass_count: usize,
+    /// Fraction of strictly untouched `unseen_eval_samples` passing `<= max_certified_lsb` via raw `OpticalTT` alone.
+    pub unseen_eval_tt_only_rate: f64,
     pub fallback_rate: f64,
     pub workgroup_sram_bytes: usize,
     pub index_bytes: usize,
     pub lut_bytes: usize,
     pub certified_keys: BTreeSet<Ray>,
-    pub eval_samples: Vec<(Ray, Sample)>,
+    pub cert_domain_samples: Vec<(Ray, Sample)>,
+    pub unseen_eval_samples: Vec<(Ray, Sample)>,
 }
 
 /// Complete 3-scale `OpticalMera` certified holographic asset (Level 0 Far, Level 1 Mid, Level 2 Close).
@@ -1006,7 +1028,12 @@ pub fn distill_mera_level<O: OfflineOracle>(
         .centered(level_seed, cfg.center_samples)?
         .fit(cfg.cross_cycles, level_seed)?;
 
-    // Track ALL keys seen during TT-Cross fitting so train/val/eval are 100% disjoint!
+    // Track ALL keys seen during TT-Cross fitting so all 5 splits are strictly pairwise disjoint:
+    //   1. fit.training (TT-Cross queries)
+    //   2. train_rays (STE training)
+    //   3. val_rays (STE validation)
+    //   4. cert_domain_rays (finite certification domain where bounded DefectM may be mined)
+    //   5. unseen_eval_rays (strictly untouched read-only held-out evaluation; NEVER memorized!)
     let mut used: BTreeSet<Ray> = fit.training.keys().copied().collect();
     let train_rays = sample_disjoint_rays(
         oracle,
@@ -1022,11 +1049,18 @@ pub fn distill_mera_level<O: OfflineOracle>(
         cfg.ste_val_count,
         &mut used,
     )?;
-    let eval_rays = sample_disjoint_rays(
+    let cert_domain_rays = sample_disjoint_rays(
         oracle,
-        b"optical-mera-eval-v1",
+        b"optical-mera-cert-domain-v1",
         level_seed,
-        cfg.eval_count,
+        cfg.cert_domain_count,
+        &mut used,
+    )?;
+    let unseen_eval_rays = sample_disjoint_rays(
+        oracle,
+        b"optical-mera-unseen-eval-v1",
+        level_seed,
+        cfg.unseen_eval_count,
         &mut used,
     )?;
 
@@ -1034,30 +1068,29 @@ pub fn distill_mera_level<O: OfflineOracle>(
     let (ste_before_val_l1, ste_after_val_l1) =
         fit.refine_integer_ste(&train_rays, &val_rays, cfg.ste_steps)?;
 
-    // Certify on untouched held-out `eval_rays`, capping sparse `DefectM` residuals by budget.
+    // 1. Finite-domain certification (`cert_domain_rays`): populate bounded `DefectM` ONLY here
+    //    and track TT-only vs DefectM-rescued vs fallback counts explicitly without mixing
+    //    `(target, target)` fallback rays into fast-path PSNR!
     let mut defects = BTreeMap::new();
     let mut certified_keys = BTreeSet::new();
-    let mut certified_count = 0usize;
+    let mut tt_only_certified_count = 0usize;
+    let mut defect_rescued_count = 0usize;
     let mut fallback_count = 0usize;
-    let mut raw_tt_max_lsb = 0i32;
-    let mut certified_max_lsb = 0i32;
-    let mut raw_pairs = Vec::with_capacity(eval_rays.len());
-    let mut cert_pairs = Vec::with_capacity(eval_rays.len());
+    let mut certified_fast_path_max_lsb = 0i32;
+    let mut fast_path_pairs = Vec::with_capacity(cert_domain_rays.len());
 
-    for &(key, target) in &eval_rays {
+    for &(key, target) in &cert_domain_rays {
         let pred = eval_optical_tt_int(&fit, key)?;
         let max_err = (0..RANK)
             .map(|j| (target[j] - pred[j]).abs())
             .max()
             .unwrap_or(0);
-        raw_tt_max_lsb = raw_tt_max_lsb.max(max_err);
-        raw_pairs.push((target, pred));
 
         if max_err <= cfg.max_certified_lsb {
             certified_keys.insert(key);
-            certified_count += 1;
-            certified_max_lsb = certified_max_lsb.max(max_err);
-            cert_pairs.push((target, pred));
+            tt_only_certified_count += 1;
+            certified_fast_path_max_lsb = certified_fast_path_max_lsb.max(max_err);
+            fast_path_pairs.push((target, pred));
         } else if max_err <= 127 && defects.len() < cfg.max_defects_per_level {
             let delta: [i8; RANK] =
                 std::array::from_fn(|j| (target[j] - pred[j]).clamp(-127, 127) as i8);
@@ -1069,17 +1102,34 @@ pub fn distill_mera_level<O: OfflineOracle>(
             if after_err <= cfg.max_certified_lsb {
                 defects.insert(key, delta);
                 certified_keys.insert(key);
-                certified_count += 1;
-                certified_max_lsb = certified_max_lsb.max(after_err);
-                cert_pairs.push((target, corrected));
+                defect_rescued_count += 1;
+                certified_fast_path_max_lsb = certified_fast_path_max_lsb.max(after_err);
+                fast_path_pairs.push((target, corrected));
             } else {
                 fallback_count += 1;
-                cert_pairs.push((target, target)); // Exact fallback reproduces target bit-exact!
             }
         } else {
             fallback_count += 1;
-            cert_pairs.push((target, target));
         }
+    }
+    let certified_count = tt_only_certified_count + defect_rescued_count;
+
+    // 2. Strictly untouched, read-only held-out evaluation (`unseen_eval_rays`):
+    //    NEVER inserted into `defects` or `certified_keys`, measuring honest raw `OpticalTT` generalization!
+    let mut unseen_eval_raw_tt_max_lsb = 0i32;
+    let mut unseen_eval_tt_only_pass_count = 0usize;
+    let mut unseen_raw_pairs = Vec::with_capacity(unseen_eval_rays.len());
+    for &(key, target) in &unseen_eval_rays {
+        let pred = eval_optical_tt_int(&fit, key)?;
+        let max_err = (0..RANK)
+            .map(|j| (target[j] - pred[j]).abs())
+            .max()
+            .unwrap_or(0);
+        unseen_eval_raw_tt_max_lsb = unseen_eval_raw_tt_max_lsb.max(max_err);
+        if max_err <= cfg.max_certified_lsb {
+            unseen_eval_tt_only_pass_count += 1;
+        }
+        unseen_raw_pairs.push((target, pred));
     }
 
     let core_bytes = fit.cores.len();
@@ -1087,7 +1137,7 @@ pub fn distill_mera_level<O: OfflineOracle>(
     let lut_bytes = 256usize;
     // Each DefectM slot stores 12 bytes (defect_key: i32, defect_lo: i32, defect_hi: i32).
     let residual_bytes = defects.len().max(1) * 12;
-    let cert_bytes = eval_rays.len().div_ceil(8) + DIM + 32;
+    let cert_bytes = cert_domain_rays.len().div_ceil(8) + DIM + 32;
     let total_bytes = core_bytes + index_bytes + lut_bytes + residual_bytes + cert_bytes;
     // Streaming workgroup SRAM budget: base tile registers (9,776 B) + resident defect slice.
     let workgroup_sram_bytes = BASE_WORKGROUP_SRAM_BYTES + (residual_bytes.min(4096));
@@ -1114,19 +1164,24 @@ pub fn distill_mera_level<O: OfflineOracle>(
         max_certified_lsb: cfg.max_certified_lsb,
         certified_count,
         fallback_count,
-        eval_total: eval_rays.len(),
+        eval_total: cert_domain_rays.len(),
         refinement_steps: cfg.ste_steps,
         defects,
         shifts: fit.shifts,
         bundle_sha256: format!("{:x}", hasher.finalize()),
     };
 
-    let raw_tt_psnr_db = compute_rgb_psnr_db(&raw_pairs);
-    let certified_psnr_db = compute_rgb_psnr_db(&cert_pairs);
-    let fallback_rate = if eval_rays.is_empty() {
+    let certified_fast_path_psnr_db = compute_rgb_psnr_db(&fast_path_pairs);
+    let unseen_eval_raw_tt_psnr_db = compute_rgb_psnr_db(&unseen_raw_pairs);
+    let unseen_eval_tt_only_rate = if unseen_eval_rays.is_empty() {
+        0.0
+    } else {
+        unseen_eval_tt_only_pass_count as f64 / unseen_eval_rays.len() as f64
+    };
+    let fallback_rate = if cert_domain_rays.is_empty() {
         1.0
     } else {
-        fallback_count as f64 / eval_rays.len() as f64
+        fallback_count as f64 / cert_domain_rays.len() as f64
     };
 
     Ok(MeraLevelDistill {
@@ -1138,16 +1193,22 @@ pub fn distill_mera_level<O: OfflineOracle>(
         bundle,
         ste_before_val_l1,
         ste_after_val_l1,
-        raw_tt_max_lsb,
-        certified_max_lsb,
-        raw_tt_psnr_db,
-        certified_psnr_db,
+        tt_only_certified_count,
+        defect_rescued_count,
+        fallback_count,
+        certified_fast_path_max_lsb,
+        certified_fast_path_psnr_db,
+        unseen_eval_raw_tt_psnr_db,
+        unseen_eval_raw_tt_max_lsb,
+        unseen_eval_tt_only_pass_count,
+        unseen_eval_tt_only_rate,
         fallback_rate,
         workgroup_sram_bytes,
         index_bytes,
         lut_bytes,
         certified_keys,
-        eval_samples: eval_rays,
+        cert_domain_samples: cert_domain_rays,
+        unseen_eval_samples: unseen_eval_rays,
     })
 }
 
@@ -1441,7 +1502,7 @@ pub fn verify_wrela_holo_asset_parity(
         if !export.wrela_source.contains(&field_tag) {
             return Err(format!("exported Wrela source missing {field_tag}"));
         }
-        for &(ray, _) in &lv.eval_samples {
+        for &(ray, _) in &lv.unseen_eval_samples {
             let from_fit = eval_optical_tt_int(&lv.fit, ray)?;
             let from_wtt2 = eval_wtt2_words_int(&lv.wtt2_words, ray)?;
             if from_fit != from_wtt2 {

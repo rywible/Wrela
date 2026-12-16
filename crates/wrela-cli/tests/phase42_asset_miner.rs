@@ -166,28 +166,42 @@ fn distill_3scale_optical_mera_from_3d_glb_and_200k_leaf_palubicki_botanical_ora
     let mut boulder_eval_oracle = boulder_base.with_mera_level(2);
     for lv in &boulder_asset.levels {
         println!(
-            "[Phase42 Boulder L{}] raw_psnr={:.2}dB cert_psnr={:.2}dB raw_Linf={} cert_Linf={} cert={}/{} fallback_rate={:.3} defects={} sram={}B ste_val={}->{}",
+            "[Phase42 Boulder L{}] unseen_raw_tt_psnr={:.2}dB unseen_tt_only={}/{} ({:.1}%) | cert_domain: tt_only={} defect_rescued={} fallback={}/{} ({:.1}%) fast_path_psnr={:.2}dB fast_path_Linf={} sram={}B ste_val={}->{}",
             lv.level,
-            lv.raw_tt_psnr_db,
-            lv.certified_psnr_db,
-            lv.raw_tt_max_lsb,
-            lv.certified_max_lsb,
-            lv.bundle.certified_count,
-            lv.bundle.eval_total,
-            lv.fallback_rate,
-            lv.bundle.defects.len(),
+            lv.unseen_eval_raw_tt_psnr_db,
+            lv.unseen_eval_tt_only_pass_count,
+            lv.unseen_eval_samples.len(),
+            lv.unseen_eval_tt_only_rate * 100.0,
+            lv.tt_only_certified_count,
+            lv.defect_rescued_count,
+            lv.fallback_count,
+            lv.cert_domain_samples.len(),
+            lv.fallback_rate * 100.0,
+            lv.certified_fast_path_psnr_db,
+            lv.certified_fast_path_max_lsb,
             lv.workgroup_sram_bytes,
             lv.ste_before_val_l1,
             lv.ste_after_val_l1,
         );
         assert_eq!(lv.bundle.core_bytes, CORE_BYTES);
-        assert!(lv.certified_max_lsb <= 2);
+        assert!(lv.certified_fast_path_max_lsb <= 2);
         assert!(lv.workgroup_sram_bytes <= MAX_HOLO_SRAM_BYTES);
-        assert!(lv.certified_psnr_db >= lv.raw_tt_psnr_db);
+        assert_eq!(
+            lv.tt_only_certified_count + lv.defect_rescued_count,
+            lv.bundle.certified_count
+        );
+        assert_eq!(lv.fallback_count, lv.bundle.fallback_count);
         assert_eq!(
             lv.bundle.certified_count + lv.bundle.fallback_count,
-            lv.bundle.eval_total
+            lv.cert_domain_samples.len()
         );
+        // Strictly untouched `unseen_eval_samples` MUST NEVER be memorized into TT training,
+        // `DefectM`, or `certified_keys`!
+        for &(k, _) in &lv.unseen_eval_samples {
+            assert!(!lv.fit.training.contains_key(&k), "unseen eval leaked into TT training");
+            assert!(!lv.bundle.defects.contains_key(&k), "unseen eval memorized into DefectM");
+            assert!(!lv.certified_keys.contains(&k), "unseen eval memorized into certified_keys");
+        }
         assert!(
             lv.ste_after_val_l1 <= lv.ste_before_val_l1,
             "STE regressed disjoint validation error on level {}",
@@ -248,35 +262,46 @@ fn distill_3scale_optical_mera_from_3d_glb_and_200k_leaf_palubicki_botanical_ora
     assert!(alder_asset.primitive_count >= 200_000);
     for lv in &alder_asset.levels {
         println!(
-            "[Phase42 Alder200k L{}] leaves={} raw_psnr={:.2}dB cert_psnr={:.2}dB raw_Linf={} cert_Linf={} cert={}/{} fallback_rate={:.3} defects={} sram={}B ste_val={}->{}",
+            "[Phase42 Alder200k L{}] leaves={} unseen_raw_tt_psnr={:.2}dB unseen_tt_only={}/{} ({:.1}%) | cert_domain: tt_only={} defect_rescued={} fallback={}/{} ({:.1}%) fast_path_psnr={:.2}dB fast_path_Linf={} sram={}B ste_val={}->{}",
             lv.level,
             alder_base.leaf_count(),
-            lv.raw_tt_psnr_db,
-            lv.certified_psnr_db,
-            lv.raw_tt_max_lsb,
-            lv.certified_max_lsb,
-            lv.bundle.certified_count,
-            lv.bundle.eval_total,
-            lv.fallback_rate,
-            lv.bundle.defects.len(),
+            lv.unseen_eval_raw_tt_psnr_db,
+            lv.unseen_eval_tt_only_pass_count,
+            lv.unseen_eval_samples.len(),
+            lv.unseen_eval_tt_only_rate * 100.0,
+            lv.tt_only_certified_count,
+            lv.defect_rescued_count,
+            lv.fallback_count,
+            lv.cert_domain_samples.len(),
+            lv.fallback_rate * 100.0,
+            lv.certified_fast_path_psnr_db,
+            lv.certified_fast_path_max_lsb,
             lv.workgroup_sram_bytes,
             lv.ste_before_val_l1,
             lv.ste_after_val_l1,
         );
-        assert!(lv.certified_max_lsb <= 2);
+        assert!(lv.certified_fast_path_max_lsb <= 2);
         assert!(lv.workgroup_sram_bytes <= MAX_HOLO_SRAM_BYTES);
-        assert!(lv.certified_psnr_db >= lv.raw_tt_psnr_db);
+        assert_eq!(
+            lv.tt_only_certified_count + lv.defect_rescued_count,
+            lv.bundle.certified_count
+        );
         assert_eq!(
             lv.bundle.certified_count + lv.bundle.fallback_count,
-            lv.bundle.eval_total
+            lv.cert_domain_samples.len()
         );
+        for &(k, _) in &lv.unseen_eval_samples {
+            assert!(!lv.fit.training.contains_key(&k));
+            assert!(!lv.bundle.defects.contains_key(&k));
+            assert!(!lv.certified_keys.contains(&k));
+        }
     }
 
     // 3. Verify active-bin integer STE strictly improves disjoint held-out validation L1 error
     //    on the real 3D boulder Fit after perturbing active terminal-core weights!
     let mut perturbed_fit = boulder_asset.levels[2].fit.clone();
     let last_start = BINS * RANK + (DIM - 2) * BINS * RANK * RANK;
-    let eval_slice = &boulder_asset.levels[2].eval_samples;
+    let eval_slice = &boulder_asset.levels[2].unseen_eval_samples;
     let active_bins: std::collections::BTreeSet<usize> =
         eval_slice.iter().map(|(k, _)| usize::from(k[DIM - 1])).collect();
     for &bin in &active_bins {
@@ -328,22 +353,9 @@ fn distill_3scale_optical_mera_from_3d_glb_and_200k_leaf_palubicki_botanical_ora
     assert!(excursion.used_fallback);
     assert_eq!(excursion.sample, exact_ref);
 
-    // Pick a ray guaranteed NOT in `certified_keys` -> MUST fall back to exact oracle!
-    let mut uncert_ray = [0u8; 6];
-    for n in 0..4096u32 {
-        let cand = [
-            (n & 31) as u8,
-            ((n >> 5) & 31) as u8,
-            ((n >> 10) & 31) as u8,
-            15,
-            15,
-            15,
-        ];
-        if !boulder_asset.levels[2].certified_keys.contains(&cand) {
-            uncert_ray = cand;
-            break;
-        }
-    }
+    // Pick an untouched `unseen_eval_samples` ray -> MUST NOT be certified and MUST fall back!
+    let uncert_ray = boulder_asset.levels[2].unseen_eval_samples[0].0;
+    assert!(!boulder_asset.levels[2].certified_keys.contains(&uncert_ray));
     let uncert_ref = boulder_eval_oracle.sample(uncert_ray).unwrap();
     let uncert_out = boulder_asset
         .eval_with_excursion_guard(2, uncert_ray, false, false, &mut boulder_eval_oracle)
@@ -567,8 +579,24 @@ world HoloExportParity {
         .unwrap();
     vm.state_mut().copy_from_slice(&init_bytes);
 
-    // Execute 16 held-out rays through real compiled Wrela Wasm and prove 0-LSB BIT-EXACT parity!
-    for &(ray, _) in boulder_asset.levels[2].eval_samples.iter().take(16) {
+    // Execute 8 cert-domain rays (exercising live DefectM binary search hits) + 8 strictly
+    // unseen eval rays (exercising DefectM misses) through real compiled Wrela Wasm!
+    let mut query_rays: Vec<_> = boulder_asset.levels[2]
+        .cert_domain_samples
+        .iter()
+        .take(8)
+        .copied()
+        .collect();
+    query_rays.extend(
+        boulder_asset.levels[2]
+            .unseen_eval_samples
+            .iter()
+            .take(8)
+            .copied(),
+    );
+    let mut saw_defect_hit = false;
+    let mut saw_defect_miss = false;
+    for &(ray, _) in &query_rays {
         let key30 = encode(ray).unwrap() as i32;
         assert!(vm.push_channel("req", &key30.to_le_bytes()).unwrap());
         vm.step_v2(200_000_000).unwrap();
@@ -579,17 +607,24 @@ world HoloExportParity {
         assert_eq!(wasm_out, rust_fit, "Wrela Wasm diverged from eval_optical_tt_int on {ray:?}");
         assert_eq!(wasm_out, rust_wtt2, "Wrela Wasm diverged from eval_wtt2_words_int on {ray:?}");
         let expected_def = boulder_asset.levels[2].bundle.defects.get(&ray);
+        let found = vm.read_field::<i32>("def_found", 0).unwrap();
         assert_eq!(
-            vm.read_field::<i32>("def_found", 0).unwrap(),
+            found,
             if expected_def.is_some() { 1 } else { 0 },
             "Wrela DefectM binary search presence mismatch on {ray:?}"
         );
+        if found == 1 {
+            saw_defect_hit = true;
+        } else {
+            saw_defect_miss = true;
+        }
         assert_eq!(
             vm.read_field::<i32>("def_d0", 0).unwrap(),
             expected_def.map(|d| i32::from(d[0])).unwrap_or(0),
             "Wrela DefectM delta[0] mismatch on {ray:?}"
         );
     }
+    assert!(saw_defect_hit && saw_defect_miss, "expected both DefectM hits and misses in Wrela Wasm");
     assert_eq!(
         vm.read_field::<i32>("meta_sram", 0).unwrap() as usize,
         boulder_asset.workgroup_sram_bytes
@@ -627,7 +662,7 @@ world HoloExportParity {
         .instantiate_cartridge(&alder_wasm.artifact, &alder_wasm.metadata, alder_init.manifest)
         .unwrap();
     alder_vm.state_mut().copy_from_slice(&alder_bytes);
-    for &(ray, _) in alder_asset.levels[2].eval_samples.iter().take(8) {
+    for &(ray, _) in alder_asset.levels[2].unseen_eval_samples.iter().take(8) {
         let key30 = encode(ray).unwrap() as i32;
         assert!(alder_vm.push_channel("req", &key30.to_le_bytes()).unwrap());
         alder_vm.step_v2(200_000_000).unwrap();
