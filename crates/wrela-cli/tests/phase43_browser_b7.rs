@@ -59,6 +59,23 @@ fn load_wasm_vm(w: &mut OracleWorker, path: &Path, src: &[u8]) -> WrelaInstance 
     vm
 }
 
+fn assert_physical_gpu_adapter(adapter: &serde_json::Value, ctx: &str) {
+    let backend = adapter["backend"].as_str().unwrap_or("");
+    let device_type = adapter["deviceType"].as_str().unwrap_or("");
+    let name = adapter["name"].as_str().unwrap_or("");
+    let low = name.to_ascii_lowercase();
+    assert!(
+        matches!(backend, "Metal" | "Vulkan" | "Dx12")
+            && matches!(device_type, "IntegratedGpu" | "DiscreteGpu")
+            && !name.is_empty()
+            && !low.contains("llvmpipe")
+            && !low.contains("swiftshader")
+            && !low.contains("lavapipe")
+            && !low.contains("software"),
+        "{ctx}: expected physical hardware GPU adapter, got {adapter}"
+    );
+}
+
 fn render_wasm_metal(
     cartridge: &Path,
     shape: &str,
@@ -105,7 +122,7 @@ fn render_wasm_metal(
     assert_eq!(meta["authoredFilm"], true, "{label}: {meta}");
     assert_eq!(meta["filmPlanChecked"], true, "{label}: {meta}");
     assert_eq!(meta["scanoutCert"], true, "{label}: {meta}");
-    assert_eq!(meta["adapter"]["backend"], "Metal", "{label}: {meta}");
+    assert_physical_gpu_adapter(&meta["adapter"], label);
     assert_eq!(meta["wasmExecuted"], true, "{label}: {meta}");
     assert!(
         meta["sramBudget"].as_u64().unwrap() <= 16_384,
@@ -766,6 +783,12 @@ fn northlight_holo_optical_mera_certification_and_fail_closed_fallback() {
         "HoloBoulder__level0_words",
         "HoloBoulder__level1_words",
         "HoloBoulder__level2_words",
+        "HoloFern__level0_words",
+        "HoloFern__level1_words",
+        "HoloFern__level2_words",
+        "HoloCobble__level0_words",
+        "HoloCobble__level1_words",
+        "HoloCobble__level2_words",
     ];
     for col in bank_cols {
         // Verify valid WTT2 magic ('WTT2' = 0x32545457 = 844387415) in certified state.
@@ -820,12 +843,159 @@ fn northlight_holo_optical_mera_certification_and_fail_closed_fallback() {
         }
     }
     println!(
-        "[M7 3-scale OpticalMera certified vs fail-closed fallback wasm-metal] changed_px={holo_changed}/{} sum_abs={holo_sum_abs}",
+        "[M8 5-asset 3-scale OpticalMera certified vs fail-closed fallback wasm-metal] changed_px={holo_changed}/{} sum_abs={holo_sum_abs}",
         rgb_cert.len() / 3
     );
     assert!(
         holo_changed >= 60 && holo_sum_abs >= 1_000,
-        "certified 3-scale OpticalMera (HoloAlder/HoloSpruce/HoloBoulder) must non-vacuously drive Northlight pixels: changed={holo_changed} sum_abs={holo_sum_abs}"
+        "certified 5-asset 3-scale OpticalMera (HoloAlder/HoloSpruce/HoloBoulder/HoloFern/HoloCobble) must non-vacuously drive Northlight pixels: changed={holo_changed} sum_abs={holo_sum_abs}"
+    );
+
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Phase 42/43 P0 First-Principles Water Geometry Regression Test:
+/// Verifies on the REAL compiled `BrowserWalk` Wasmtime + physical GPU scanout (`deltaLsb==0`, `magenta==0`)
+/// using the exact bit-exact `exposure_tick + Valley__dissolved_tannin` water-hit causal probe
+/// (read ONLY by `part == 1` `water_return_hdr`, NEVER by `part == 0` terrain!):
+/// 1. Exact lake-at-rest static ramp `g=(0,512,0,512), w=(64,0,64,0)`:
+///    - At `u=512` (bed=256 > H_wet=64): `water_above == 0` -> ZERO water pixels (`0/2304` changed under probe)!
+///    - Over wet basin `u=32` (bed=16 < H_wet=64): real flat lake hit (`>= 500/2304` changed under probe)!
+/// 2. Perched wet terrace over lower dry cliff `g=(512,0,512,0), w=(64,0,64,0)`:
+///    - At `u=512` (bed=256 < H_wet=576, overhang cancels stock): ZERO floating sheet (`0/2304` changed)!
+/// 3. Steep hillside thin rain film `g=(0,512,0,512), w=(2,2,2,2)`:
+///    - At `u=512`: thin film suppressed into wet soil (`0/2304` changed, zero specular blob)!
+/// 4. Deep water (`w = 160 > 96` — defeats old hardcoded `base_gap < 96` tunneling cutoff!):
+///    - Shallow downward ray from `y = 176` (`base_gap = 176 >> 96`) over `g=0, w=160` toward a
+///      dry cliff at `g=220` cleanly intersects the `y = 160` free surface BEFORE the cliff (`>= 500` changed)!
+#[test]
+fn northlight_water_lake_at_rest_perched_cliff_and_deep_water_geometry() {
+    let mut w = worker();
+    let path = root().join("cartridges/bench_v2/browser_walk.Wrela");
+    let src = fs::read(&path).unwrap();
+    let mut vm_base = load_wasm_vm(&mut w, &path, &src);
+    vm_base.step_v2(500_000_000).unwrap();
+    let base_state = vm_base.state().to_vec();
+
+    let dir = std::env::temp_dir().join(format!("wrela-m8-water-geom-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+
+    // Helper: set a 6x6 cell patch around (col=28, row=57) free of trees/herbs/boulders and
+    // fill surface_height + Valley__water according to cell_fn(col, row) -> (g, water).
+    let make_pair = |w: &mut OracleWorker,
+                     cell_fn: &dyn Fn(usize, usize) -> (i32, i32)|
+     -> (Vec<u8>, Vec<u8>) {
+        let mut vm_a = load_wasm_vm(w, &path, &src);
+        vm_a.state_mut().copy_from_slice(&base_state);
+        for row in 54..=61 {
+            for col in 25..=32 {
+                let idx = row * 64 + col;
+                let (g, wt) = cell_fn(col, row);
+                write_i32_field(&mut vm_a, "surface_height", idx, g);
+                write_i32_field(&mut vm_a, "Valley__water", idx, wt);
+                write_i32_field(&mut vm_a, "Valley__tree_cm", idx, 0);
+                write_i32_field(&mut vm_a, "Valley__grass", idx, 0);
+                write_i32_field(&mut vm_a, "Valley__fern", idx, 0);
+                write_i32_field(&mut vm_a, "Valley__sedge", idx, 0);
+                write_i32_field(&mut vm_a, "Valley__shrub", idx, 0);
+                write_i32_field(&mut vm_a, "Valley__dissolved_tannin", idx, 0);
+                write_i32_field(&mut vm_a, "Valley__surface_film", idx, 0);
+            }
+        }
+        write_i32_field(&mut vm_a, "exposure_tick", 0, 17);
+        let state_a = vm_a.state().to_vec();
+
+        // Causal water-hit probe: perturb ONLY exposure_tick + Valley__dissolved_tannin!
+        // These fields are read EXCLUSIVELY by water_return_hdr (part == 1), NEVER by part == 0 terrain.
+        let mut vm_b = load_wasm_vm(w, &path, &src);
+        vm_b.state_mut().copy_from_slice(&state_a);
+        for row in 54..=61 {
+            for col in 25..=32 {
+                let idx = row * 64 + col;
+                write_i32_field(&mut vm_b, "Valley__dissolved_tannin", idx, 240);
+            }
+        }
+        write_i32_field(&mut vm_b, "exposure_tick", 0, 12345);
+        (state_a, vm_b.state().to_vec())
+    };
+
+    let count_water_hits = |label: &str, state_a: &[u8], state_b: &[u8], eye: &str| -> usize {
+        let (rgb_a, _) = render_wasm_metal(&path, "gallery", &dir, &format!("{label}_a"), state_a, eye);
+        let (rgb_b, _) = render_wasm_metal(&path, "gallery", &dir, &format!("{label}_b"), state_b, eye);
+        rgb_a
+            .chunks_exact(3)
+            .zip(rgb_b.chunks_exact(3))
+            .filter(|(a, b)| a != b)
+            .count()
+    };
+
+    // Cell (col=28, row=57): gx0 = 28*1024 = 28672 -> x0 = 563; gz0 = 57*1024 = 58368 -> z0 = 3584.
+    // Straight-down camera quaternion (a=724, b=0, c=0, qw=724): center ray shoots straight -Y!
+    // At oy = 384 (128 above bed=256), FOV spans u in [384..640], strictly inside dry hillside of ramp!
+    let eye_mid_down = "1075,384,3072,724,0,0,724";
+    // Over wet side of cell 28 (u = 32 -> gx = 28704 -> x = 595, oy = 180): bed = 16 < H_wet = 64!
+    let eye_wet_down = "595,180,3072,724,0,0,724";
+
+    // 1. Exact lake-at-rest static ramp: col<=28 has (g=0, w=64), col>=29 has (g=512, w=0).
+    let (ramp_a, ramp_b) = make_pair(&mut w, &|col, _row| {
+        if col <= 28 { (0, 64) } else { (512, 0) }
+    });
+    let ramp_mid_hits = count_water_hits("lake_rest_mid", &ramp_a, &ramp_b, eye_mid_down);
+    let ramp_wet_hits = count_water_hits("lake_rest_wet", &ramp_a, &ramp_b, eye_wet_down);
+    println!(
+        "[M8 water geom] static-ramp u=512 hits={ramp_mid_hits}/2304 (expect 0), u=32 wet hits={ramp_wet_hits}/2304 (expect >=500)"
+    );
+    assert_eq!(
+        ramp_mid_hits, 0,
+        "lake-at-rest static ramp g=(0,512,0,512) w=(64,0,64,0) MUST have ZERO water at u=512 (bed=256 > H_wet=64)"
+    );
+    assert!(
+        ramp_wet_hits >= 500,
+        "static ramp wet basin (u=32, bed=16 < H_wet=64) must hit real water: got {ramp_wet_hits}"
+    );
+
+    // 2. Perched wet terrace over lower dry cliff: col<=28 has (g=512, w=64), col>=29 has (g=0, w=0).
+    let (cliff_a, cliff_b) = make_pair(&mut w, &|col, _row| {
+        if col <= 28 { (512, 64) } else { (0, 0) }
+    });
+    let cliff_mid_hits = count_water_hits("perched_cliff_mid", &cliff_a, &cliff_b, eye_mid_down);
+    println!(
+        "[M8 water geom] perched-cliff u=512 hits={cliff_mid_hits}/2304 (expect 0)"
+    );
+    assert_eq!(
+        cliff_mid_hits, 0,
+        "perched wet terrace over lower dry cliff g=(512,0,512,0) w=(64,0,64,0) MUST have ZERO floating water sheet at u=512"
+    );
+
+    // 3. Steep hillside thin rain film: col<=28 has (g=0, w=2), col>=29 has (g=512, w=2).
+    let (thin_a, thin_b) = make_pair(&mut w, &|col, _row| {
+        if col <= 28 { (0, 2) } else { (512, 2) }
+    });
+    let thin_mid_hits = count_water_hits("steep_thin_film", &thin_a, &thin_b, eye_mid_down);
+    println!(
+        "[M8 water geom] steep thin-film u=512 hits={thin_mid_hits}/2304 (expect 0)"
+    );
+    assert_eq!(
+        thin_mid_hits, 0,
+        "steep hillside thin rain film (w=2, slope=512) MUST render as wet earth, not open water"
+    );
+
+    // 4. Deep water (w = 160 > 96): flat basin g=0, w=160 for row>=57, dry wall g=240, w=0 for row<=56.
+    // Camera at y=184 (only 24 units above the y=160 water surface, 184 units above bed=0 -> base_gap >> 96!)
+    // looking north (+Z, toward smaller row) pitched slightly down (a=220, qw=1000 -> dy/dz ~ -0.46):
+    // ray reaches y=160 within ~52 units over the deep basin (row=57) BEFORE the dry cliff at row=56!
+    // Old hardcoded `base_gap < 96` skipped the y=160 surface completely and tunneled into the cliff!
+    let (deep_a, deep_b) = make_pair(&mut w, &|_col, row| {
+        if row >= 57 { (0, 160) } else { (240, 0) }
+    });
+    let eye_deep_oblique = "563,184,3320,220,0,0,1000";
+    let deep_hits = count_water_hits("deep_water_160", &deep_a, &deep_b, eye_deep_oblique);
+    println!(
+        "[M8 water geom] deep-water (w=160 > 96, base_gap=184) oblique hits={deep_hits}/2304 (expect >=500)"
+    );
+    assert!(
+        deep_hits >= 500,
+        "deep water (w=160 > 96) MUST hit the y=160 free surface without tunneling: got {deep_hits}"
     );
 
     fs::remove_dir_all(&dir).unwrap();
