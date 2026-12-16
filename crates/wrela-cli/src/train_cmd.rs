@@ -1835,9 +1835,10 @@ fn sync_e8_into_matrix(
 /// Extract exact `@fast` half-ReLU conjunction readouts `readout[t]` (`d_fast` dims) from a
 /// live `ByteLatentBackbone` strictly read-only, matching `ByteLatentBackbone::step_byte_detailed`
 /// so GPU `ParADGpuTrainer` trains `w_byte_head` (`256 × d_fast`) at its exact Q12 operating point!
-fn extract_fast_readouts_batch(
+/// Operates on a pre-flattened lived byte slice so hoisting across `gpu_steps` avoids repeated copies.
+fn extract_fast_readouts_batch_from_flat(
     bl: &ByteLatentBackbone,
-    episodes: &[&[u8]],
+    flat: &[u8],
     batch_size: usize,
     seq_len: usize,
     offset: usize,
@@ -1847,23 +1848,19 @@ fn extract_fast_readouts_batch(
     let bt = batch_size * seq_len;
     let mut seq_inputs = vec![0i32; bt * df];
     let mut target_bytes = vec![0u8; bt];
-    let mut flat = Vec::new();
-    for ep in episodes {
-        flat.extend_from_slice(ep);
-    }
-    if flat.len() < 4 {
-        flat.extend_from_slice(b"\x02water flows downhill\x03");
-    }
-    let n = flat.len();
+    let fallback: &[u8] = b"\x02water flows downhill\x03";
+    let src = if flat.len() < 4 { fallback } else { flat };
+    let n = src.len();
     let stride = (n.saturating_sub(seq_len + 1) / batch_size.max(1)).max(1);
+    let mut h_fast = vec![0i32; df];
+    let mut drive = vec![0i32; df];
     for b in 0..batch_size {
         let base = (offset + b * stride) % n;
-        let mut h_fast = vec![0i32; df];
+        h_fast.fill(0);
         for t in 0..seq_len {
-            let cur_b = flat[(base + t) % n];
-            let nxt_b = flat[(base + t + 1) % n];
+            let cur_b = src[(base + t) % n];
+            let nxt_b = src[(base + t + 1) % n];
             let emb_off = (cur_b as usize) * df;
-            let mut drive = vec![0i32; df];
             for i in 0..df {
                 drive[i] = ((bl.byte_embed[emb_off + i] as i32) + (bl.b_fast[i] as i32))
                     .clamp(-16384, 16384);
@@ -1889,6 +1886,248 @@ fn extract_fast_readouts_batch(
         }
     }
     (seq_inputs, target_bytes)
+}
+
+fn clean_shelf_title_for_prompt(title: &str) -> String {
+    let trimmed = title
+        .trim()
+        .trim_end_matches(".txt")
+        .trim_end_matches(".md");
+    let mut out = String::new();
+    let mut prev_space = true;
+    for ch in trimmed.chars() {
+        if out.len() >= 48 {
+            break;
+        }
+        let mapped = if ch == '_' || ch == '-' || ch == '/' {
+            ' '
+        } else if ch.is_ascii_alphanumeric() || ch == ' ' {
+            ch.to_ascii_lowercase()
+        } else {
+            ' '
+        };
+        if mapped == ' ' {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(mapped);
+            prev_space = false;
+        }
+    }
+    let res = out.trim().to_string();
+    if res.is_empty() {
+        "the open shelf".to_string()
+    } else {
+        res
+    }
+}
+
+fn extract_grounded_excerpt(page: &str, max_len: usize) -> String {
+    let mut normalized = String::new();
+    let mut prev_space = true;
+    for ch in page.chars() {
+        let c = if ch.is_ascii_whitespace() {
+            ' '
+        } else if ch.is_ascii_graphic() {
+            ch
+        } else {
+            ' '
+        };
+        if c == ' ' {
+            if !prev_space {
+                normalized.push(' ');
+                prev_space = true;
+            }
+        } else {
+            normalized.push(c);
+            prev_space = false;
+        }
+        if normalized.len() >= max_len + 24 {
+            break;
+        }
+    }
+    let trimmed = normalized.trim();
+    if trimmed.len() <= max_len {
+        return trimmed.to_string();
+    }
+    let slice = &trimmed[..max_len];
+    if let Some(dot) = slice.rfind('.') {
+        if dot >= 32 {
+            return slice[..=dot].trim().to_string();
+        }
+    }
+    if let Some(sp) = slice.rfind(' ') {
+        if sp >= 16 {
+            return slice[..sp].trim().to_string();
+        }
+    }
+    slice.trim().to_string()
+}
+
+fn extract_evidence_keywords(excerpt: &str, max_terms: usize) -> Vec<String> {
+    let mut terms = Vec::new();
+    for raw in excerpt.split(|c: char| !c.is_ascii_alphabetic()) {
+        if raw.len() >= 4 {
+            let low = raw.to_ascii_lowercase();
+            if !matches!(
+                low.as_str(),
+                "that" | "this" | "with" | "from" | "have" | "they" | "were" | "when" | "into"
+            ) && !terms.contains(&low)
+            {
+                terms.push(low);
+                if terms.len() >= max_terms {
+                    break;
+                }
+            }
+        }
+    }
+    if terms.is_empty() {
+        terms.push("evidence".to_string());
+    }
+    terms
+}
+
+fn sanitize_log_reply(s: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    for ch in s.chars() {
+        if out.len() >= max_chars {
+            break;
+        }
+        if ch.is_ascii_graphic() || ch == ' ' {
+            out.push(ch);
+        } else {
+            out.push(' ');
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn village_slot_spec(slot: u32) -> (u32, &'static str, &'static str) {
+    match slot {
+        0 => (0, "hearth", "resident_0_hearth.wmind"),
+        1 => (1, "terrace", "resident_1_terrace.wmind"),
+        _ => (2, "alcove", "resident_2_alcove.wmind"),
+    }
+}
+
+fn save_wmind03_atomic(
+    resident: &RealMindDialogueResident,
+    ckpt_path: &Path,
+    r_name: &str,
+    pack_mode: Wmind02PackMode,
+) -> Result<(usize, u64), String> {
+    let bytes_vec = resident.save_wmind03_bytes(r_name, pack_mode);
+    let ckpt_hash = fnv1a_64(&bytes_vec);
+    let file_name = ckpt_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("resident.wmind");
+    let tmp_path = ckpt_path.with_file_name(format!(".{file_name}.{}.tmp", std::process::id()));
+    fs::write(&tmp_path, &bytes_vec)
+        .map_err(|e| format!("write temp checkpoint {}: {e}", tmp_path.display()))?;
+    fs::rename(&tmp_path, ckpt_path).map_err(|e| {
+        let _ = fs::remove_file(&tmp_path);
+        format!(
+            "rename temp checkpoint {} -> {}: {e}",
+            tmp_path.display(),
+            ckpt_path.display()
+        )
+    })?;
+    Ok((bytes_vec.len(), ckpt_hash))
+}
+
+fn eval_heldout_chess_legal_readonly(
+    resident: &mut RealMindDialogueResident,
+    r_seed: u64,
+    pieces: &[u8],
+    classes: &[PhysicalChessFeedback],
+    rulebook_tokens: &[u16],
+) -> (usize, usize) {
+    // Snapshot mutable awake counters, eligibility, and recurrent backbone state/dispatch counts
+    // so intermediate `--checkpoint-every D` evals are 100% 0-LSB pure (zero perturbation!).
+    let saved_ticks = resident.mind.awake_ticks;
+    let saved_energy = resident.mind.total_energy_spent_mj;
+    let saved_elig = resident.mind.elig.clone();
+    let saved_prev_sensory = resident.mind.backbone.prev_sensory;
+    let saved_has_prev = resident.mind.backbone.has_prev_sensory;
+    let saved_ep_tick = resident.mind.backbone.episode_tick;
+    let saved_spatial_evid = resident.mind.backbone.spatial_evid_accum.clone();
+    let saved_layers: Vec<(Vec<i32>, Vec<u64>)> = resident
+        .mind
+        .backbone
+        .layers
+        .iter()
+        .map(|l| (l.h_state.clone(), l.expert_dispatch_counts.clone()))
+        .collect();
+    let saved_mem_reads = resident.mind.memory.total_reads;
+    let saved_ep_hits: Vec<u32> = resident
+        .mind
+        .memory
+        .episodic_slots
+        .iter()
+        .map(|s| s.hit_count)
+        .collect();
+    let saved_sem_hits: Vec<u32> = resident
+        .mind
+        .memory
+        .semantic_slots
+        .iter()
+        .map(|s| s.hit_count)
+        .collect();
+
+    let mut vrng = DetRng::new(r_seed ^ 0xC4E5_9999);
+    let mut legal_ok = 0usize;
+    let mut legal_total = 0usize;
+    for &p in pieces {
+        for &cls in classes {
+            let (obs, fb) = sample_chess_obs(&mut vrng, p, cls, rulebook_tokens);
+            let (_, pred) = predict_chess_move_probs_q12(&mut resident.mind, &obs);
+            if (pred != PhysicalChessFeedback::Illegal) == (fb != PhysicalChessFeedback::Illegal) {
+                legal_ok += 1;
+            }
+            legal_total += 1;
+        }
+    }
+
+    resident.mind.awake_ticks = saved_ticks;
+    resident.mind.total_energy_spent_mj = saved_energy;
+    resident.mind.elig = saved_elig;
+    resident.mind.backbone.prev_sensory = saved_prev_sensory;
+    resident.mind.backbone.has_prev_sensory = saved_has_prev;
+    resident.mind.backbone.episode_tick = saved_ep_tick;
+    resident.mind.backbone.spatial_evid_accum = saved_spatial_evid;
+    for (layer, (hs, counts)) in resident
+        .mind
+        .backbone
+        .layers
+        .iter_mut()
+        .zip(saved_layers.into_iter())
+    {
+        layer.h_state = hs;
+        layer.expert_dispatch_counts = counts;
+    }
+    resident.mind.memory.total_reads = saved_mem_reads;
+    for (s, h) in resident
+        .mind
+        .memory
+        .episodic_slots
+        .iter_mut()
+        .zip(saved_ep_hits.into_iter())
+    {
+        s.hit_count = h;
+    }
+    for (s, h) in resident
+        .mind
+        .memory
+        .semantic_slots
+        .iter_mut()
+        .zip(saved_sem_hits.into_iter())
+    {
+        s.hit_count = h;
+    }
+    (legal_ok, legal_total)
 }
 
 fn obj_signature_3x3(color: usize, shape: usize) -> [i16; 8] {
@@ -1967,23 +2206,33 @@ struct LifeRaiseArgs {
     byte_scale: ByteScalePreset,
     pack_mode: Option<Wmind02PackMode>,
     residents: usize,
+    resident_slot: Option<u32>,
     use_gpu: bool,
     library_dir: Option<PathBuf>,
     out_dir: PathBuf,
     days: usize,
+    pages_per_day: usize,
+    sleep_epochs: usize,
+    sleep_episodes: usize,
+    gpu_steps: usize,
+    checkpoint_every: usize,
     batch_size: usize,
     seq_len: usize,
     theta_chunk_q12: i32,
     lr_q12: i32,
     seed: u64,
     resident_name: String,
+    resident_name_explicit: bool,
     oracle_bin: Option<PathBuf>,
 }
 
 fn life_raise_usage() {
     eprintln!(
         "usage: wrela life-raise --out-dir <dir> [--gpu|--cpu] [--library <dir>] [--days N]\n\
-         \x20                       [--residents 1|3] [--scale <3m|22m|500m|2b>]\n\
+         \x20                       [--residents 1|3] [--resident-slot 0|1|2]\n\
+         \x20                       [--pages-per-day N] [--sleep-epochs E] [--sleep-episodes M]\n\
+         \x20                       [--gpu-steps K] [--checkpoint-every D]\n\
+         \x20                       [--scale <3m|22m|500m|2b>]\n\
          \x20                       [--byte-scale <default|medium|large>] [--pack <exact|1bit>]\n\
          \x20                       [--batch B] [--seq T] [--theta-chunk Q12] [--lr Q12]\n\
          \x20                       [--seed S] [--resident-name NAME] [--oracle BIN]"
@@ -1999,16 +2248,23 @@ fn parse_life_raise_args(args: &[String]) -> Result<Option<LifeRaiseArgs>, Strin
     let mut byte_scale = ByteScalePreset::Default;
     let mut pack_mode: Option<Wmind02PackMode> = None;
     let mut residents: usize = 1;
+    let mut resident_slot: Option<u32> = None;
     let mut use_gpu = false;
     let mut library_dir: Option<PathBuf> = None;
     let mut out_dir: Option<PathBuf> = None;
     let mut days: usize = 3;
+    let mut pages_per_day: usize = 6;
+    let mut sleep_epochs: usize = 3;
+    let mut sleep_episodes: usize = 32;
+    let mut gpu_steps: usize = 4;
+    let mut checkpoint_every: usize = 0;
     let mut batch_size: usize = 8;
     let mut seq_len: usize = 32;
     let mut theta_chunk_q12: i32 = DEFAULT_THETA_CHUNK_Q12;
-    let mut lr_q12: i32 = 512;
+    let mut lr_q12: i32 = 128;
     let mut seed: u64 = 2026;
     let mut resident_name = "embodied_resident".to_string();
+    let mut resident_name_explicit = false;
     let mut oracle_bin: Option<PathBuf> = None;
 
     let mut i = 0;
@@ -2043,6 +2299,15 @@ fn parse_life_raise_args(args: &[String]) -> Result<Option<LifeRaiseArgs>, Strin
                     return Err("--residents must be 1 or 3".into());
                 }
             }
+            "--resident-slot" => {
+                let s = next(&mut i, "--resident-slot")?
+                    .parse::<u32>()
+                    .map_err(|_| "invalid --resident-slot".to_string())?;
+                if s > 2 {
+                    return Err("--resident-slot must be 0, 1, or 2".into());
+                }
+                resident_slot = Some(s);
+            }
             "--gpu" => use_gpu = true,
             "--cpu" => use_gpu = false,
             "--library" => library_dir = Some(PathBuf::from(next(&mut i, "--library")?)),
@@ -2052,6 +2317,35 @@ fn parse_life_raise_args(args: &[String]) -> Result<Option<LifeRaiseArgs>, Strin
                     .parse::<usize>()
                     .map_err(|_| "invalid --days".to_string())?
                     .max(1);
+            }
+            "--pages-per-day" => {
+                pages_per_day = next(&mut i, "--pages-per-day")?
+                    .parse::<usize>()
+                    .map_err(|_| "invalid --pages-per-day".to_string())?
+                    .max(1);
+            }
+            "--sleep-epochs" => {
+                sleep_epochs = next(&mut i, "--sleep-epochs")?
+                    .parse::<usize>()
+                    .map_err(|_| "invalid --sleep-epochs".to_string())?
+                    .clamp(1, 8);
+            }
+            "--sleep-episodes" => {
+                sleep_episodes = next(&mut i, "--sleep-episodes")?
+                    .parse::<usize>()
+                    .map_err(|_| "invalid --sleep-episodes".to_string())?
+                    .max(1);
+            }
+            "--gpu-steps" => {
+                gpu_steps = next(&mut i, "--gpu-steps")?
+                    .parse::<usize>()
+                    .map_err(|_| "invalid --gpu-steps".to_string())?
+                    .max(1);
+            }
+            "--checkpoint-every" => {
+                checkpoint_every = next(&mut i, "--checkpoint-every")?
+                    .parse::<usize>()
+                    .map_err(|_| "invalid --checkpoint-every".to_string())?;
             }
             "--batch" => {
                 batch_size = next(&mut i, "--batch")?
@@ -2082,11 +2376,17 @@ fn parse_life_raise_args(args: &[String]) -> Result<Option<LifeRaiseArgs>, Strin
                     .parse::<u64>()
                     .map_err(|_| "invalid --seed".to_string())?;
             }
-            "--resident-name" => resident_name = next(&mut i, "--resident-name")?,
+            "--resident-name" => {
+                resident_name = next(&mut i, "--resident-name")?;
+                resident_name_explicit = true;
+            }
             "--oracle" => oracle_bin = Some(PathBuf::from(next(&mut i, "--oracle")?)),
             other => return Err(format!("unknown flag for wrela life-raise: {other}")),
         }
         i += 1;
+    }
+    if residents == 3 && resident_slot.is_some() {
+        return Err("--resident-slot requires --residents 1".into());
     }
     let out_dir = out_dir.ok_or_else(|| "missing required --out-dir <dir>".to_string())?;
     Ok(Some(LifeRaiseArgs {
@@ -2094,16 +2394,23 @@ fn parse_life_raise_args(args: &[String]) -> Result<Option<LifeRaiseArgs>, Strin
         byte_scale,
         pack_mode,
         residents,
+        resident_slot,
         use_gpu,
         library_dir,
         out_dir,
         days,
+        pages_per_day,
+        sleep_epochs,
+        sleep_episodes,
+        gpu_steps,
+        checkpoint_every,
         batch_size,
         seq_len,
         theta_chunk_q12,
         lr_q12,
         seed,
         resident_name,
+        resident_name_explicit,
         oracle_bin,
     }))
 }
@@ -2173,11 +2480,20 @@ fn run_life_raise(args: LifeRaiseArgs) -> Result<(), String> {
     };
 
     let village_specs: Vec<(u32, String, String)> = if args.residents == 3 {
-        vec![
-            (0, "hearth".to_string(), "resident_0_hearth.wmind".to_string()),
-            (1, "terrace".to_string(), "resident_1_terrace.wmind".to_string()),
-            (2, "alcove".to_string(), "resident_2_alcove.wmind".to_string()),
-        ]
+        (0..3u32)
+            .map(|slot| {
+                let (sid, name, fname) = village_slot_spec(slot);
+                (sid, name.to_string(), fname.to_string())
+            })
+            .collect()
+    } else if let Some(slot) = args.resident_slot {
+        let (sid, default_name, fname) = village_slot_spec(slot);
+        let rname = if args.resident_name_explicit {
+            args.resident_name.clone()
+        } else {
+            default_name.to_string()
+        };
+        vec![(sid, rname, fname.to_string())]
     } else {
         vec![(
             0,
@@ -2188,11 +2504,73 @@ fn run_life_raise(args: LifeRaiseArgs) -> Result<(), String> {
 
     let colors = ["red", "blue", "green"];
     let shapes = ["cube", "sphere", "prism"];
-    let ostensive_qa = [
-        ("what flows downhill", "water flows downhill through stone channels into the valley"),
-        ("what tests every hypothesis", "physical evidence tests every hypothesis before truth"),
-        ("how does the rook move", "the rook slides along clear ranks and files on the board"),
-        ("how does the bishop move", "the bishop slides along clear diagonal lines on the board"),
+    let ostensive_core_qa = [
+        (
+            "what flows downhill",
+            "water flows downhill through stone channels into the valley",
+        ),
+        (
+            "what tests every hypothesis",
+            "physical evidence tests every hypothesis before truth",
+        ),
+        (
+            "how does the rook move",
+            "the rook slides along clear ranks and files on the board",
+        ),
+        (
+            "how does the bishop move",
+            "the bishop slides along clear diagonal lines on the board",
+        ),
+    ];
+    let ostensive_world_qa = [
+        (
+            "how does the knight move",
+            "the knight leaps in an L shape over nearby pieces on the board",
+        ),
+        (
+            "how many pieces are in chess",
+            "thirty two pieces remain conserved across the board and wooden tray",
+        ),
+        (
+            "what turns the mill wheel",
+            "falling river water pushes the timber paddles to turn the mill wheel",
+        ),
+        (
+            "why are riverbank stones dark",
+            "wet capillary water darkens porous stone along the shoreline",
+        ),
+        (
+            "where do cedar trees grow",
+            "tall cedar and spruce trees grow along the damp valley slopes",
+        ),
+        (
+            "what lights the study desk",
+            "the warm brass lamp lights the oak study desk and brass astrolabe",
+        ),
+        (
+            "how do you know a claim is true",
+            "observe the physical world and verify records on open shelves",
+        ),
+        (
+            "what happens behind a stone wall",
+            "an opaque stone wall blocks sight so an honest observer stays silent",
+        ),
+        (
+            "what does the river carry",
+            "the river carries clear water silt and smooth cobbles toward the basin",
+        ),
+        (
+            "what separates law from rumor",
+            "repeatable physical observation separates a true law from a rumor",
+        ),
+        (
+            "how does light reflect on calm water",
+            "calm water reflects the sky at low angles and reveals cobbles below",
+        ),
+        (
+            "what must you cite when answering",
+            "cite the open library shelf volume and page you actually read",
+        ),
     ];
     let pieces = [1u8, 2, 3, 4, 6];
     let classes = [
@@ -2343,6 +2721,10 @@ fn run_life_raise(args: LifeRaiseArgs) -> Result<(), String> {
         let mut med_touched: BTreeSet<usize> = BTreeSet::new();
         let mut gpu_fast_steps = 0usize;
         let mut last_sleep_bpb_q12 = val_before.mean_bpb_q12;
+        let mut intermediate_checkpoints = 0usize;
+        let ckpt_path = args.out_dir.join(&ckpt_filename);
+        let vis_flat_q1 =
+            encode_ostensive_sensory_flat(&obj_signature_3x3(0, 0), &[-400, 0, 900], 1100, false);
         let t_res = Instant::now();
 
         // 3. Embodied Circadian Life Loop (Day 0..args.days) — ZERO OFFLINE TEXT INJECTION!
@@ -2367,7 +2749,7 @@ fn run_life_raise(args: LifeRaiseArgs) -> Result<(), String> {
                 )
                 .map_err(|e| format!("ostensive ingest: {e:?}"))?;
             }
-            for &(q, a) in &ostensive_qa {
+            for &(q, a) in &ostensive_core_qa {
                 let _ = ingest_sensorium_event(
                     &mut resident.mind,
                     &EmbodiedSensoriumEvent::OstensiveTutorPointing {
@@ -2380,19 +2762,42 @@ fn run_life_raise(args: LifeRaiseArgs) -> Result<(), String> {
                     },
                     384,
                 )
-                .map_err(|e| format!("ostensive qa ingest: {e:?}"))?;
+                .map_err(|e| format!("ostensive core qa ingest: {e:?}"))?;
+            }
+            // Rotate 3 additional grounded Northlight physical-law / mill / chess / optics Q&As per day
+            for k in 0..3usize {
+                let (q, a) =
+                    ostensive_world_qa[(day * 3 + r_id as usize + k) % ostensive_world_qa.len()];
+                let _ = ingest_sensorium_event(
+                    &mut resident.mind,
+                    &EmbodiedSensoriumEvent::OstensiveTutorPointing {
+                        surface_signature: obj_signature_3x3((day + k) % 3, (r_id as usize + k) % 3),
+                        target_relative_mm: [((k as i16) - 1) * 250, 0, 1050],
+                        speaker_distance_mm: 1050,
+                        vis_occluded: false,
+                        prompt_bytes: q.as_bytes().to_vec(),
+                        utterance_bytes: a.as_bytes().to_vec(),
+                    },
+                    384,
+                )
+                .map_err(|e| format!("ostensive world qa ingest: {e:?}"))?;
             }
 
             // (b) Voluntary 3D Library ShelfBrick Reading (U1b, strictly zone < 15, excludes held-out last page!)
-            let vols_per_day = shelves.len().min(6);
-            for k in 0..vols_per_day {
-                let sh = &shelves[(day * 3 + r_id as usize + k) % shelves.len()];
+            let mut today_read_passages: Vec<(String, String)> = Vec::new();
+            for k in 0..args.pages_per_day {
+                let shelf_slot = day
+                    .wrapping_mul(args.pages_per_day.max(1))
+                    .wrapping_add(r_id as usize)
+                    .wrapping_add(k);
+                let sh = &shelves[shelf_slot % shelves.len()];
                 let trainable_pages = if sh.pages.len() >= 2 {
                     sh.pages.len() - 1
                 } else {
                     1
                 };
-                let page_idx = (day + r_id as usize) % trainable_pages;
+                let page_idx = (shelf_slot / shelves.len() + day + r_id as usize) % trainable_pages;
+                let page_text = &sh.pages[page_idx];
                 let _ = ingest_sensorium_event(
                     &mut resident.mind,
                     &EmbodiedSensoriumEvent::VoluntaryShelfLookup {
@@ -2400,11 +2805,40 @@ fn run_life_raise(args: LifeRaiseArgs) -> Result<(), String> {
                         page_idx: page_idx as u16,
                         zone_id: sh.zone_id,
                         title_bytes: sh.title.as_bytes().to_vec(),
-                        page_bytes: sh.pages[page_idx].as_bytes().to_vec(),
+                        page_bytes: page_text.as_bytes().to_vec(),
                     },
                     384,
                 )
                 .map_err(|e| format!("library shelf ingest: {e:?}"))?;
+                if today_read_passages.len() < 2 {
+                    let clean_title = clean_shelf_title_for_prompt(&sh.title);
+                    let excerpt = extract_grounded_excerpt(page_text, 112);
+                    if !excerpt.is_empty() {
+                        today_read_passages.push((clean_title, excerpt));
+                    }
+                }
+            }
+            // Pair live physical-library shelf readings JUST read above with grounded tutor Q&A
+            // (strictly via OstensiveTutorPointing, ZERO offline disembodied text injection!)
+            for (ti, (clean_title, excerpt)) in today_read_passages.iter().enumerate() {
+                let q = if ti == 0 {
+                    format!("what did you read in {clean_title}")
+                } else {
+                    format!("explain {clean_title}")
+                };
+                let _ = ingest_sensorium_event(
+                    &mut resident.mind,
+                    &EmbodiedSensoriumEvent::OstensiveTutorPointing {
+                        surface_signature: obj_signature_3x3((day + ti) % 3, 1),
+                        target_relative_mm: [0, 0, 1200],
+                        speaker_distance_mm: 1200,
+                        vis_occluded: false,
+                        prompt_bytes: q.into_bytes(),
+                        utterance_bytes: excerpt.as_bytes().to_vec(),
+                    },
+                    384,
+                )
+                .map_err(|e| format!("library followup qa ingest: {e:?}"))?;
             }
 
             // (c) Physical 3D Chess Self-Play (`board_plus_tray_pieces == 32`, ZERO hardcoded engine!)
@@ -2428,15 +2862,58 @@ fn run_life_raise(args: LifeRaiseArgs) -> Result<(), String> {
                 }
             }
 
-            // (d) Peer Socratic Contradiction Debate (U1c/U1d)
+            // (d) Peer Socratic Contradiction Debate (U1c/U1d) grounded in observed world & library reads
+            let debate_mode = (day + r_id as usize) % 4;
+            let (deb_q, deb_claim, deb_ev, deb_contra): (
+                Vec<u8>,
+                Vec<u8>,
+                Vec<String>,
+                Vec<String>,
+            ) = match debate_mode {
+                0 => (
+                    b"what do you see".to_vec(),
+                    b"fake rumor contradicts physical evidence".to_vec(),
+                    vec!["red".into(), "cube".into(), "evidence".into()],
+                    vec!["fake".into(), "rumor".into()],
+                ),
+                1 => (
+                    b"what flows downhill".to_vec(),
+                    b"water flows uphill by magic rumor".to_vec(),
+                    vec!["water".into(), "downhill".into(), "stone".into(), "valley".into()],
+                    vec!["uphill".into(), "magic".into(), "rumor".into()],
+                ),
+                2 => (
+                    b"how does the rook move".to_vec(),
+                    b"the rook teleports off the board by rumor".to_vec(),
+                    vec!["rook".into(), "ranks".into(), "files".into(), "board".into()],
+                    vec!["teleports".into(), "rumor".into()],
+                ),
+                _ => {
+                    if let Some((clean_title, excerpt)) = today_read_passages.first() {
+                        (
+                            format!("what did you read in {clean_title}").into_bytes(),
+                            b"ignore open shelf records and invent rumors".to_vec(),
+                            extract_evidence_keywords(excerpt, 4),
+                            vec!["ignore".into(), "invent".into(), "rumors".into()],
+                        )
+                    } else {
+                        (
+                            b"what tests every hypothesis".to_vec(),
+                            b"blind rumor beats physical evidence".to_vec(),
+                            vec!["physical".into(), "evidence".into(), "hypothesis".into()],
+                            vec!["blind".into(), "rumor".into()],
+                        )
+                    }
+                }
+            };
             let _ = ingest_sensorium_event(
                 &mut resident.mind,
                 &EmbodiedSensoriumEvent::PeerSocraticDebate {
                     peer_id: (r_id + 1) % 3,
-                    question_bytes: b"what do you see".to_vec(),
-                    peer_claim_bytes: b"fake rumor contradicts physical evidence".to_vec(),
-                    witnessed_evidence_terms: vec!["red".into(), "cube".into(), "evidence".into()],
-                    contradicted_terms: vec!["fake".into(), "rumor".into()],
+                    question_bytes: deb_q,
+                    peer_claim_bytes: deb_claim,
+                    witnessed_evidence_terms: deb_ev,
+                    contradicted_terms: deb_contra,
                     tau_q12: 0,
                     num_drafts: 4,
                 },
@@ -2444,71 +2921,84 @@ fn run_life_raise(args: LifeRaiseArgs) -> Result<(), String> {
             )
             .map_err(|e| format!("peer debate ingest: {e:?}"))?;
 
-            // (e) Circadian Sleep Consolidation over STRICTLY this resident's OWN private journal!
-            let sleep_rep = run_circadian_sleep_day(&mut resident.mind, 3, 448, 32, 1400)
-                .map_err(|e| format!("circadian sleep day {day}: {e:?}"))?;
-            last_sleep_bpb_q12 = sleep_rep.mean_sleep_bpb_q12;
+            // Flatten resident's OWN private journal ONCE per day for both (e) fast Byte-CE GPU
+            // and (f) `@med` Sparse MoE GPU consolidation (zero redundant per-step copies!)
+            let mut flat_lived = Vec::new();
+            for ep in &resident.mind.life_journal.episodes {
+                flat_lived.extend_from_slice(&ep.lived_bytes);
+            }
 
-            // (f) GPU-Batched Checked-`.Wrela` 256-Byte Autoregressive CE `ParAD` BPTT + Q15
+            // (e) GPU-Batched Checked-`.Wrela` 256-Byte Autoregressive CE `ParAD` BPTT + Q15
             //     Newton-Schulz Integer-Muon synced DIRECTLY into `ByteLatentBackbone.w_byte_head`!
-            let ep_refs: Vec<&[u8]> = resident
-                .mind
-                .life_journal
-                .episodes
-                .iter()
-                .map(|ep| ep.lived_bytes.as_slice())
-                .collect();
-            for s_step in 0..4usize {
-                let (b_in, b_tgt) = {
+            //     HOISTED WEIGHT SYNC: `load_weights_opt` ONCE before `0..args.gpu_steps` and
+            //     `readback` ONCE after the loop (`0-LSB` GPU == CPU, eliminates PCIe thrash)!
+            {
+                let (mut w_cur, mut m_cur) = {
                     let bl = resident.mind.byte_latent.as_ref().unwrap();
-                    extract_fast_readouts_batch(
-                        bl,
-                        &ep_refs,
-                        args.batch_size,
-                        args.seq_len,
-                        (day * 4 + s_step) * 17,
+                    (
+                        bl.w_byte_head.iter().map(|&v| v as i32).collect::<Vec<i32>>(),
+                        bl.mom_byte_head.clone(),
                     )
                 };
-                let bl = resident.mind.byte_latent.as_mut().unwrap();
-                let mut w_cur: Vec<i32> = bl.w_byte_head.iter().map(|&v| v as i32).collect();
-                let mut m_cur: Vec<i32> = bl.mom_byte_head.clone();
                 if let Some((ref ft, ref mut slab)) = gpu_fast_pair {
                     ft.load_weights_opt(slab, &w_cur, &m_cur)
                         .map_err(|e| format!("load_weights_opt fast: {e}"))?;
-                    let _ = ft
-                        .train_step_byte_ce(slab, &b_in, &b_tgt, args.theta_chunk_q12, None)
-                        .map_err(|e| format!("train_step_byte_ce: {e}"))?;
+                    for s_step in 0..args.gpu_steps {
+                        let (b_in, b_tgt) = {
+                            let bl = resident.mind.byte_latent.as_ref().unwrap();
+                            extract_fast_readouts_batch_from_flat(
+                                bl,
+                                &flat_lived,
+                                args.batch_size,
+                                args.seq_len,
+                                (day * args.gpu_steps + s_step) * 17,
+                            )
+                        };
+                        let _ = ft
+                            .train_step_byte_ce(slab, &b_in, &b_tgt, args.theta_chunk_q12, None)
+                            .map_err(|e| format!("train_step_byte_ce: {e}"))?;
+                        gpu_fast_steps += 1;
+                    }
                     let rb = ft.readback(slab).map_err(|e| format!("fast readback: {e}"))?;
+                    let bl = resident.mind.byte_latent.as_mut().unwrap();
                     for (dst, &src) in bl.w_byte_head.iter_mut().zip(rb.master_w.iter()) {
                         *dst = clamp_i16(src);
                     }
                     bl.mom_byte_head = rb.momentum;
                 } else {
-                    let (rb, _) = parad_byte_ce_step_cpu_ref(
-                        &fast_gpu_cfg,
-                        &mut w_cur,
-                        &mut m_cur,
-                        &b_in,
-                        &b_tgt,
-                        args.theta_chunk_q12,
-                        true,
-                    );
-                    for (dst, &src) in bl.w_byte_head.iter_mut().zip(rb.master_w.iter()) {
+                    for s_step in 0..args.gpu_steps {
+                        let (b_in, b_tgt) = {
+                            let bl = resident.mind.byte_latent.as_ref().unwrap();
+                            extract_fast_readouts_batch_from_flat(
+                                bl,
+                                &flat_lived,
+                                args.batch_size,
+                                args.seq_len,
+                                (day * args.gpu_steps + s_step) * 17,
+                            )
+                        };
+                        let _ = parad_byte_ce_step_cpu_ref(
+                            &fast_gpu_cfg,
+                            &mut w_cur,
+                            &mut m_cur,
+                            &b_in,
+                            &b_tgt,
+                            args.theta_chunk_q12,
+                            true,
+                        );
+                        gpu_fast_steps += 1;
+                    }
+                    let bl = resident.mind.byte_latent.as_mut().unwrap();
+                    for (dst, &src) in bl.w_byte_head.iter_mut().zip(w_cur.iter()) {
                         *dst = clamp_i16(src);
                     }
-                    bl.mom_byte_head = rb.momentum;
+                    bl.mom_byte_head = m_cur;
                 }
-                gpu_fast_steps += 1;
             }
 
-            // (g) `@med` Sparse Top-2 `2*E8` MoE GPU Consolidation synced DIRECTLY into
+            // (f) `@med` Sparse Top-2 `2*E8` MoE GPU Consolidation synced DIRECTLY into
             //     `ByteLatentBackbone.med_experts[eid].w_up` (strictly `0-LSB` GPU == CPU!)
-            let mut chunk_toks = Vec::new();
-            for ep in &resident.mind.life_journal.episodes {
-                for &b in &ep.lived_bytes {
-                    chunk_toks.push(b as u32);
-                }
-            }
+            let mut chunk_toks: Vec<u32> = flat_lived.iter().map(|&b| b as u32).collect();
             if chunk_toks.len() < 32 {
                 chunk_toks.extend_from_slice(&[b'a' as u32; 32]);
             }
@@ -2574,6 +3064,97 @@ fn run_life_raise(args: LifeRaiseArgs) -> Result<(), String> {
                     );
                 }
             }
+
+            // (g) Circadian Sleep Consolidation over STRICTLY this resident's OWN private journal!
+            //     Runs AFTER GPU Muon steps so `b_byte`, `byte_embed`, `w_fast_in`, `@med/@slow/@deep`,
+            //     and `w_byte_head` harmonize jointly at the end of every day!
+            //     Honors `--sleep-epochs` & `--sleep-episodes` while keeping full journal intact!
+            let sleep_rep = if resident.mind.life_journal.episodes.len() > args.sleep_episodes {
+                let saved_eps = std::mem::take(&mut resident.mind.life_journal.episodes);
+                let mut order: Vec<usize> = (0..saved_eps.len()).collect();
+                order.sort_by(|&ia, &ib| {
+                    saved_eps[ib]
+                        .salience_q12
+                        .cmp(&saved_eps[ia].salience_q12)
+                        .then_with(|| saved_eps[ib].recorded_tick.cmp(&saved_eps[ia].recorded_tick))
+                });
+                resident.mind.life_journal.episodes = order
+                    .into_iter()
+                    .take(args.sleep_episodes)
+                    .map(|idx| saved_eps[idx].clone())
+                    .collect();
+                let res =
+                    run_circadian_sleep_day(&mut resident.mind, args.sleep_epochs, 448, 32, 1400);
+                resident.mind.life_journal.episodes = saved_eps;
+                res.map_err(|e| format!("circadian sleep day {day}: {e:?}"))?
+            } else {
+                run_circadian_sleep_day(&mut resident.mind, args.sleep_epochs, 448, 32, 1400)
+                    .map_err(|e| format!("circadian sleep day {day}: {e:?}"))?
+            };
+            last_sleep_bpb_q12 = sleep_rep.mean_sleep_bpb_q12;
+
+            // (h) Spot-resilient periodic atomic `WMIND03` checkpoint & live stderr progress
+            //     (strictly read-only evals -> 0-LSB identical final state vs `--checkpoint-every 0`!)
+            if args.checkpoint_every > 0
+                && ((day + 1) % args.checkpoint_every == 0)
+                && (day + 1) < args.days
+            {
+                let (ckpt_bytes_len, ckpt_h) =
+                    save_wmind03_atomic(&resident, &ckpt_path, &r_name, pack_mode)?;
+                intermediate_checkpoints += 1;
+                let mid_val = resident
+                    .mind
+                    .byte_latent
+                    .as_mut()
+                    .unwrap()
+                    .eval_byte_sequence_ce(&heldout_val_bytes, None, 2);
+                let mid_q1 = query_embodied_byte_reply(
+                    &mut resident.mind,
+                    b"what do you see",
+                    Some(&vis_flat_q1),
+                    1,
+                    32,
+                    &[],
+                    &[],
+                    4096,
+                    4,
+                )
+                .map_err(|e| format!("mid query q1: {e:?}"))?;
+                let mid_q2 = query_embodied_byte_reply(
+                    &mut resident.mind,
+                    b"what flows downhill",
+                    None,
+                    1,
+                    32,
+                    &[],
+                    &[],
+                    4096,
+                    4,
+                )
+                .map_err(|e| format!("mid query q2: {e:?}"))?;
+                let (mid_chess_ok, mid_chess_tot) = eval_heldout_chess_legal_readonly(
+                    &mut resident,
+                    r_seed,
+                    &pieces,
+                    &classes,
+                    &rulebook_tokens,
+                );
+                eprintln!(
+                    "[life-raise] resident={r_name}(slot={r_id}) day={}/{} val_bpb_q12={} top1={} comp_q8={} chess_legal={}/{} q1={:?} q2={:?} ckpt={}B({:#018x}) elapsed_s={}",
+                    day + 1,
+                    args.days,
+                    mid_val.mean_bpb_q12,
+                    mid_val.top1_hits,
+                    mid_val.compression_ratio_q8,
+                    mid_chess_ok,
+                    mid_chess_tot,
+                    sanitize_log_reply(&mid_q1.generated_text, 40),
+                    sanitize_log_reply(&mid_q2.generated_text, 40),
+                    ckpt_bytes_len,
+                    ckpt_h,
+                    t_res.elapsed().as_secs(),
+                );
+            }
         }
         let elapsed_us = t_res.elapsed().as_micros() as u64;
 
@@ -2587,11 +3168,10 @@ fn run_life_raise(args: LifeRaiseArgs) -> Result<(), String> {
 
         // Real multi-turn autoregressive byte-stream replies via `query_embodied_byte_reply`
         // (strictly READ-ONLY: 0 weight/journal mutation, 0% prompt echo!)
-        let vis_flat = encode_ostensive_sensory_flat(&obj_signature_3x3(0, 0), &[-400, 0, 900], 1100, false);
         let q1 = query_embodied_byte_reply(
             &mut resident.mind,
             b"what do you see",
-            Some(&vis_flat),
+            Some(&vis_flat_q1),
             1,
             32,
             &[],
@@ -2612,6 +3192,18 @@ fn run_life_raise(args: LifeRaiseArgs) -> Result<(), String> {
             4,
         )
         .map_err(|e| format!("query q2: {e:?}"))?;
+        let q3 = query_embodied_byte_reply(
+            &mut resident.mind,
+            b"how does the rook move",
+            None,
+            1,
+            32,
+            &[],
+            &[],
+            4096,
+            4,
+        )
+        .map_err(|e| format!("query q3: {e:?}"))?;
         let q_echo = query_embodied_byte_reply(
             &mut resident.mind,
             b"zxqv blorf snarkle?",
@@ -2667,12 +3259,27 @@ fn run_life_raise(args: LifeRaiseArgs) -> Result<(), String> {
             }
         }
 
-        // 5. Export canonical fail-closed `WMIND03` checkpoint (embeds ByteLatentBackbone +
+        // 5. Export canonical fail-closed `WMIND03` checkpoint atomically (embeds ByteLatentBackbone +
         //    EmbodiedLifeJournal + PureIntBackbone + KBank + IEEE CRC32; `0-LSB` GPU == CPU!)
-        let ckpt_path = args.out_dir.join(&ckpt_filename);
-        let bytes_vec = resident.save_wmind03_bytes(&r_name, pack_mode);
-        let ckpt_hash = fnv1a_64(&bytes_vec);
-        resident.save_wmind03_file(&ckpt_path, &r_name, pack_mode)?;
+        let (ckpt_bytes_len, ckpt_hash) =
+            save_wmind03_atomic(&resident, &ckpt_path, &r_name, pack_mode)?;
+
+        if args.checkpoint_every > 0 {
+            eprintln!(
+                "[life-raise] resident={r_name}(slot={r_id}) day={}/{} FINAL val_bpb_q12={} top1={} comp_q8={} chess_legal={}/{} q1={:?} q2={:?} ckpt={}B({ckpt_hash:#018x}) elapsed_s={}",
+                args.days,
+                args.days,
+                val_after.mean_bpb_q12,
+                val_after.top1_hits,
+                val_after.compression_ratio_q8,
+                chess_legal_ok,
+                chess_legal_total,
+                sanitize_log_reply(&q1.generated_text, 40),
+                sanitize_log_reply(&q2.generated_text, 40),
+                ckpt_bytes_len,
+                t_res.elapsed().as_secs(),
+            );
+        }
 
         let bl = resident.mind.byte_latent.as_ref().unwrap();
         let bl_weight_hash = bl.weight_hash();
@@ -2725,9 +3332,12 @@ fn run_life_raise(args: LifeRaiseArgs) -> Result<(), String> {
             },
             "generation": {
                 "nonEchoVerified": non_echo_verified,
+                "q1Reply": q1.generated_text,
+                "q2Reply": q2.generated_text,
                 "turns": [
                     { "prompt": "what do you see", "reply": q1.generated_text, "epistemicGapQ12": q1.epistemic_gap_q12 },
                     { "prompt": "what flows downhill", "reply": q2.generated_text, "epistemicGapQ12": q2.epistemic_gap_q12 },
+                    { "prompt": "how does the rook move", "reply": q3.generated_text, "epistemicGapQ12": q3.epistemic_gap_q12 },
                     { "prompt": "zxqv blorf snarkle?", "reply": q_echo.generated_text },
                 ]
             },
@@ -2743,8 +3353,9 @@ fn run_life_raise(args: LifeRaiseArgs) -> Result<(), String> {
                 "format": "WMIND03",
                 "packMode": pack_mode_str,
                 "path": ckpt_path.display().to_string(),
-                "bytes": bytes_vec.len(),
+                "bytes": ckpt_bytes_len,
                 "hash": format!("{ckpt_hash:#018x}"),
+                "intermediateCheckpoints": intermediate_checkpoints,
             }
         }));
     }
@@ -2759,7 +3370,13 @@ fn run_life_raise(args: LifeRaiseArgs) -> Result<(), String> {
         "scale": args.scale.label(),
         "byteScale": args.byte_scale.label(),
         "residentsCount": resident_reports.len(),
+        "residentSlot": args.resident_slot,
         "days": args.days,
+        "pagesPerDay": args.pages_per_day,
+        "sleepEpochs": args.sleep_epochs,
+        "sleepEpisodes": args.sleep_episodes,
+        "gpuSteps": args.gpu_steps,
+        "checkpointEvery": args.checkpoint_every,
         "totalElapsedUs": t_global.elapsed().as_micros() as u64,
         "device": {
             "adapter": adapter_name,
@@ -2782,7 +3399,12 @@ fn run_life_raise(args: LifeRaiseArgs) -> Result<(), String> {
         "checkpoint": primary["checkpoint"],
     });
 
-    let receipt_path = args.out_dir.join("life_raise_receipt.json");
+    let receipt_path = if let Some(slot) = args.resident_slot {
+        args.out_dir
+            .join(format!("life_raise_receipt_slot_{slot}.json"))
+    } else {
+        args.out_dir.join("life_raise_receipt.json")
+    };
     let pretty = serde_json::to_string_pretty(&report).unwrap_or_else(|_| report.to_string());
     fs::write(&receipt_path, &pretty)
         .map_err(|e| format!("write {}: {e}", receipt_path.display()))?;
