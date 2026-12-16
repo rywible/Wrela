@@ -11,7 +11,7 @@
 //   `sees_speaker_gesture` AND `sees_referent` clear the physical SDF terrain.
 // - Exact integer inverse-square acoustic propagation (`recv_uj >= 40 uJ` hearing floor) and wall
 //   transmission loss (`1000` open, `800` stone partition, `0` soundproof bunker).
-// - Statically proved nonnegative integer energy conservation (`dialogue_energy_closed == 2000 mJ`)
+// - Statically proved nonnegative integer energy conservation (`dialogue_energy_closed == 20000 mJ`)
 //   with fail-closed zero-energy emission refusal (zero tokens emitted if energy < utterance tariff).
 world DialogueFrontier {
   index Room = fin(1);
@@ -21,7 +21,7 @@ world DialogueFrontier {
   // Input channels (all pure integer, zero English strings):
   //   room_cfg: bit 0 = wall_present (0=open, 1=stone partition);
   //             bit 1 = soundproof_wall (0=800 permille trans, 1=0 permille trans);
-  //             bits 2..13 = energy_override (0=2000 mJ default, k+1 => k mJ).
+  //             bits 2..13 = energy_override (0=20000 mJ default, k+1 => k mJ).
   //   speaker_cmd: bits 0..7 = token_count (0..3);
   //                bits 8..15 = token_intensity_mj (0 => default 4 mJ/tok);
   //                bits 16..23 = pointed_obj_id (0..26 => gallery object, 255 => none);
