@@ -982,12 +982,22 @@ required = {
     "WrelaVerify.ObserverRefinement.wordOpt_pure_pipeline_frame_parity",
     "WrelaVerify.ObserverRefinement.observer_preserves_history_segment",
     "WrelaVerify.ObserverRefinement.fovea_matches_full_pixel",
+    "WrelaVerify.FrontierClosure.certifyFrontierWorld_sound",
+    "WrelaVerify.FrontierClosure.emitted_scatter_propagate_exact",
+    "WrelaVerify.FrontierClosure.threeClock_dispatch_exact",
+    "WrelaVerify.HydrologyEnergyClosure.basin_history_energy_closed",
+    "WrelaVerify.HydrologyEnergyClosure.uphill_teleport_violates_energy",
+    "WrelaVerify.HydrologyEnergyClosure.zero_work_tautology_rejected",
+    "WrelaVerify.HydrologyEnergyClosure.ecologyHydro_history_bounds",
+    "WrelaVerify.HydrologyEnergyClosure.paired_face_exchange_conserves",
+    "WrelaVerify.HydrologyEnergyClosure.edgeFlight_history_once_only_conserves",
+    "WrelaVerify.HydrologyEnergyClosure.duplicate_transfer_violates_conservation",
 }
 missing = required.difference(seen_names)
 if missing:
     sys.exit(f"FAIL: missing critical contracts {sorted(missing)}")
-if seen != 1729 or unique_seen != 1729:
-    print(f"FAIL: expected exactly 1729 unique audited theorems in Audit.lean, saw {seen} ({unique_seen} unique)", file=sys.stderr)
+if seen != 1775 or unique_seen != 1775:
+    print(f"FAIL: expected exactly 1775 unique audited theorems in Audit.lean, saw {seen} ({unique_seen} unique)", file=sys.stderr)
     sys.exit(1)
 
 if bad:
