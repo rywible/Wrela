@@ -240,6 +240,7 @@ pub fn sound_earliest_emit_tick(
     tile: &TileState,
     start_tick: u64,
     end_tick: u64,
+    base_tick: u64,
     forcings: &[TickForcing],
     inbox: &BTreeMap<u64, (i32, i32)>,
     params: &LoopParams,
@@ -250,7 +251,8 @@ pub fn sound_earliest_emit_tick(
     let mut h_upper = tile.hazard_level as i64;
 
     for t in start_tick..end_tick {
-        let (rain_in, _solar, thermal, _ext_stop) = forcings[t as usize].tile_input(tid);
+        let (rain_in, _solar, thermal, _ext_stop) =
+            forcings[(t - base_tick) as usize].tile_input(tid);
         let (in_w, in_s) = inbox.get(&t).copied().unwrap_or((0, 0));
         let rain_clamped = rain_in.max(0) as i64;
 
@@ -298,6 +300,7 @@ fn run_async_tile_wave(
     mut learner: LearnerState,
     start_tick: u64,
     target_end_tick: u64,
+    base_tick: u64,
     forcings: &[TickForcing],
     inbox: &BTreeMap<u64, (i32, i32)>,
     params: &LoopParams,
@@ -312,7 +315,8 @@ fn run_async_tile_wave(
 
     while cur < target_end_tick {
         let (in_w, in_s) = inbox.get(&cur).copied().unwrap_or((0, 0));
-        let (rain_in, solar, thermal, ext_stop) = forcings[cur as usize].tile_input(tid);
+        let (rain_in, solar, thermal, ext_stop) =
+            forcings[(cur - base_tick) as usize].tile_input(tid);
         let out = step_single_tile(
             &mut tile,
             &mut learner,
@@ -406,8 +410,9 @@ impl AsyncHorizonExecutor {
         let mut earliest_cross_tile_event: Option<CrossTilePacket> = None;
         let mut earliest_plasticity_tick: Option<u64> = None;
         let mut event_bytes = Vec::new();
-        let mut epoch_start = state.tick;
-        let total_end = state.tick + (forcings.len() as u64);
+        let base_tick = state.tick;
+        let mut epoch_start = base_tick;
+        let total_end = base_tick + (forcings.len() as u64);
 
         while epoch_start < total_end {
             let epoch_end = (epoch_start + (self.config.epoch_len as u64)).min(total_end);
@@ -436,6 +441,7 @@ impl AsyncHorizonExecutor {
             let mut tile_clock = vec![epoch_start; n];
             let mut tile_rain = vec![0i64; n];
             let mut tile_sensor_runs = vec![0u64; n];
+            let mut tile_earliest_plasticity: Vec<Option<u64>> = vec![None; n];
             let mut tile_emitted: Vec<Vec<(u64, CrossTilePacket)>> = vec![Vec::new(); n];
             let mut epoch_stop: Option<FirstStopEvent> = None;
             let mut stop_cap = epoch_end;
@@ -477,6 +483,7 @@ impl AsyncHorizonExecutor {
                                 &state.tiles[u],
                                 tile_clock[u],
                                 horizons[u],
+                                base_tick,
                                 forcings,
                                 &inboxes[u],
                                 params,
@@ -513,6 +520,7 @@ impl AsyncHorizonExecutor {
                     &state.learners,
                     &tile_clock,
                     &horizons,
+                    base_tick,
                     forcings,
                     &inboxes,
                     params,
@@ -526,7 +534,7 @@ impl AsyncHorizonExecutor {
                     tile_rain[idx] += out.rain_added;
                     tile_sensor_runs[idx] += out.sensor_runs;
                     if let Some(pt) = out.earliest_plasticity_tick {
-                        earliest_plasticity_tick = match earliest_plasticity_tick {
+                        tile_earliest_plasticity[idx] = match tile_earliest_plasticity[idx] {
                             None => Some(pt),
                             Some(cur) => Some(cur.min(pt)),
                         };
@@ -565,7 +573,8 @@ impl AsyncHorizonExecutor {
 
             // Charge committed external forcing bytes for `[epoch_start, commit_end)`
             for t in epoch_start..commit_end {
-                tel.dram.external_forcing_bytes += forcings[t as usize].dram_read_bytes(n);
+                tel.dram.external_forcing_bytes +=
+                    forcings[(t - base_tick) as usize].dram_read_bytes(n);
             }
 
             // If a FirstStop fired inside the epoch, roll back ONLY tiles that ran past `commit_end`!
@@ -585,6 +594,7 @@ impl AsyncHorizonExecutor {
                             snap_learners[i],
                             epoch_start,
                             commit_end,
+                            base_tick,
                             forcings,
                             &inboxes[i],
                             params,
@@ -594,6 +604,7 @@ impl AsyncHorizonExecutor {
                         tile_clock[i] = replayed.end_tick;
                         tile_rain[i] = replayed.rain_added;
                         tile_sensor_runs[i] = replayed.sensor_runs;
+                        tile_earliest_plasticity[i] = replayed.earliest_plasticity_tick;
                         tile_emitted[i] = replayed.emitted;
                     } else {
                         // Filter any packets emitted strictly past `commit_end - 1` (impossible since tile_clock <= commit_end)
@@ -606,12 +617,20 @@ impl AsyncHorizonExecutor {
             tel.dram.tile_state_bytes += (n * size_of::<TileState>()) as u64;
             tel.dram.learner_state_bytes += (n * size_of::<LearnerState>()) as u64;
 
-            // Aggregate ledgers, sensor runs, emitted packets, and transit queue deterministically
+            // Aggregate ledgers, sensor runs, earliest plasticity tick (< commit_end), and emitted packets
             let mut all_epoch_emitted: Vec<(u64, CrossTilePacket)> = Vec::new();
             let mut epoch_sensor_runs = 0u64;
             for i in 0..n {
                 state.ledgers.cumulative_rain_in += tile_rain[i];
                 epoch_sensor_runs += tile_sensor_runs[i];
+                if let Some(pt) = tile_earliest_plasticity[i] {
+                    if pt < commit_end {
+                        earliest_plasticity_tick = match earliest_plasticity_tick {
+                            None => Some(pt),
+                            Some(cur) => Some(cur.min(pt)),
+                        };
+                    }
+                }
                 all_epoch_emitted.extend(tile_emitted[i].iter().copied());
             }
             tel.dram.offchip_weight_stream_bytes +=
@@ -709,6 +728,7 @@ impl AsyncHorizonExecutor {
         learners: &[LearnerState],
         tile_clock: &[u64],
         horizons: &[u64],
+        base_tick: u64,
         forcings: &[TickForcing],
         inboxes: &[BTreeMap<u64, (i32, i32)>],
         params: &LoopParams,
@@ -722,6 +742,7 @@ impl AsyncHorizonExecutor {
                     learners[i],
                     tile_clock[i],
                     horizons[i],
+                    base_tick,
                     forcings,
                     &inboxes[i],
                     params,
@@ -745,6 +766,7 @@ impl AsyncHorizonExecutor {
                             learners[i],
                             tile_clock[i],
                             horizons[i],
+                            base_tick,
                             forcings,
                             &inboxes[i],
                             params,
@@ -1340,8 +1362,9 @@ impl AsyncBlockPlasticityExecutor {
         let mut committed_ticks = 0u64;
         let mut final_first_stop: Option<FirstStopEvent> = None;
         let mut event_bytes = Vec::new();
-        let mut epoch_start = state.sys.tick;
-        let total_end = state.sys.tick + (forcings.len() as u64);
+        let base_tick = state.sys.tick;
+        let mut epoch_start = base_tick;
+        let total_end = base_tick + (forcings.len() as u64);
 
         while epoch_start < total_end {
             let epoch_end = (epoch_start + (self.epoch_len as u64)).min(total_end);
@@ -1404,6 +1427,7 @@ impl AsyncBlockPlasticityExecutor {
                             &state.sys.tiles[u],
                             tile_clock[u],
                             horizons[u],
+                            base_tick,
                             forcings,
                             &inboxes[u],
                             params,
@@ -1461,7 +1485,7 @@ impl AsyncBlockPlasticityExecutor {
                     while cur < target {
                         let (in_w, in_s) = inboxes[i].get(&cur).copied().unwrap_or((0, 0));
                         let (rain_in, solar, thermal, ext_stop) =
-                            forcings[cur as usize].tile_input(i);
+                            forcings[(cur - base_tick) as usize].tile_input(i);
                         let (r_add, pkts, st, cons) = step_single_tile_block_plasticity(
                             &mut tile,
                             &mut learner,
@@ -1570,7 +1594,8 @@ impl AsyncBlockPlasticityExecutor {
             let epoch_committed_ticks = commit_end - epoch_start;
 
             for t in epoch_start..commit_end {
-                tel.dram.external_forcing_bytes += forcings[t as usize].dram_read_bytes(n);
+                tel.dram.external_forcing_bytes +=
+                    forcings[(t - base_tick) as usize].dram_read_bytes(n);
             }
 
             // Exact rollback for any tile that ran past `commit_end` on a `FirstStop`
@@ -1597,7 +1622,7 @@ impl AsyncBlockPlasticityExecutor {
                         for cur in epoch_start..commit_end {
                             let (in_w, in_s) = inboxes[i].get(&cur).copied().unwrap_or((0, 0));
                             let (rain_in, solar, thermal, ext_stop) =
-                                forcings[cur as usize].tile_input(i);
+                                forcings[(cur - base_tick) as usize].tile_input(i);
                             let (ra, pkts, _st, cons) = step_single_tile_block_plasticity(
                                 &mut tile,
                                 &mut learner,
