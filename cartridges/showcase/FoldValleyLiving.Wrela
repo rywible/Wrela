@@ -1,0 +1,670 @@
+// Phase 45 M17 AC9 Convergence: 3 Embodied Residents Living on a Real 2D Spatial Fold Valley Watershed.
+// Unifies real 2D `grid2d(8, 8)` spatial watershed hydrology, committed M9 water quality/botany
+// (`WorldRegions` + `Botany`), 2D sheet-moisture `flux` diffusion (`Physics`), 3 embodied residents
+// (`Body21` + `Sensorium24D`) with paid movement, paid physical weir/berm breach, peer 1/r^2
+// speech across a physical SDF stone bluff, and a physical Library `WaveScroll` bench
+// (`Knowledge` + `Library3D`).
+//
+// Certifies 6/6 statically proved nonnegative integer conservation laws (`wrela prove --v2
+// --require-all --require-integer`), strict BlanketScope isolation (`owners: 3`,
+// `privateHistory: true`, `physicalDependencies: false`), and 6-path bit-exact parity
+// (`Typed`, `ParIR`, `AuditWasm`, `Wasmtime`, `WGSL`, `2-step SRAM WGSL`, `sram <= 16384 B`).
+import "std/physics.Wrela" as Physics;
+import "std/world_regions.Wrela" as Hydro;
+import "std/botany.Wrela" as Plants;
+import "std/body_21.Wrela" as Body<Agent>;
+import "std/sensorium_24d.Wrela" as Sense<Agent>;
+import "std/knowledge.Wrela" as Know;
+import "std/library_3d.Wrela" as Lib3D;
+
+world FoldValleyLiving {
+  index Basin = fin(1);
+  index Cell = grid2d(8, 8);
+  index Edge = neighbors(Cell, radius: 1);
+  index Agent = fin(3);
+  clock fast = @1x;
+
+  // Input channels (pure integer, zero English labels):
+  //   valley_cfg: bit 0 = bluff_wall_present (0=open, 1=stone bluff between creek z=3 & ridge z=0);
+  //               bit 1 = soundproof_bluff (0=800 permille stone trans, 1=0 permille);
+  //               bits 2..13 = energy_override (0=20000 mJ, k+1 => k mJ on tick 1 for active agent).
+  //   agent_cmd0..2: per-resident Body21 command codes:
+  //               0 = rest (1 mJ)
+  //               1 = walk north (dz=-1, 2 mJ), 2 = walk east (dx=+1, 2 mJ),
+  //               3 = walk south (dz=+1, 2 mJ), 4 = walk west (dx=-1, 2 mJ)
+  //               5 = breach berm at cell (2,3) (Body21 cmd 18 tariff = 5 mJ; requires cell==(2,3)!)
+  //               6 = speak peer acoustic token (Body21 cmd 20 tariff = 4 mJ + 2 mJ init + 2 mJ art = 8 mJ)
+  //               7 = inscribe WaveScroll (5 mJ), 8 = read WaveScroll (2 mJ)
+  //   shared_payload: opaque integer word (spoken phoneme token ID for cmd 6, or scroll word for cmd 7).
+  channel valley_cfg[cap: 8] : i32 @input;
+  channel agent_cmd0[cap: 8] : i32 @input;
+  channel agent_cmd1[cap: 8] : i32 @input;
+  channel agent_cmd2[cap: 8] : i32 @input;
+  channel shared_payload[cap: 8] : i32 @input;
+
+  // --- Shared Basin Links, Config & 2D Creek Reach Ledger (@world) ---
+  field agent_basin[Agent] : idx<Basin> = 0 @world;
+  field cell_basin[Cell] : idx<Basin> = 0 @world;
+  field world_tick[Basin] : i32 = 0 @world;
+  field cfg_latched[Basin] : i32 = 0 @world;
+  field cmd0_latched[Basin] : i32 = 0 @world;
+  field cmd1_latched[Basin] : i32 = 0 @world;
+  field cmd2_latched[Basin] : i32 = 0 @world;
+  field payload_latched[Basin] : i32 = 0 @world;
+  field bluff_present[Basin] : i32 = 1 @world;
+  field soundproof_bluff[Basin] : i32 = 0 @world;
+  field berm_breached[Basin] : i32 = 0 @world;
+  field scroll_word[Basin] : i32 = 0 @world;
+  field scroll_intact[Basin] : i32 = 1 @world;
+
+  // Conserved 2D Creek-Channel Water Ledger mapped directly onto cells (2,3)..(6,3)
+  // (statically proved `--require-integer` water_closed == 320):
+  //   reach_water_0 -> cell (2,3) idx 26 (impounded stagnant upper pool behind berm!)
+  //   reach_water_1 -> cell (3,3) idx 27 (upper riffle reach)
+  //   reach_water_2 -> cell (4,3) idx 28 (mid-valley bend reach)
+  //   reach_water_3 -> cell (5,3) idx 29 (downstream terrace where Agent 1 stands!)
+  //   reach_water_4 -> cell (6,3) idx 30 (lower outflow basin)
+  field reach_water_0[Basin] : i32 = 240 @world;
+  field reach_water_1[Basin] : i32 = 0 @world;
+  field reach_water_2[Basin] : i32 = 0 @world;
+  field reach_water_3[Basin] : i32 = 0 @world;
+  field reach_water_4[Basin] : i32 = 0 @world;
+  field basin_vapour[Basin] : i32 = 48 @world;
+  field basin_pore[Basin] : i32 = 32 @world;
+  field pending_q01[Basin] : i32 = 0 @world;
+  field pending_q12[Basin] : i32 = 0 @world;
+  field pending_q23[Basin] : i32 = 0 @world;
+  field pending_q34[Basin] : i32 = 0 @world;
+  field pending_rain[Basin] : i32 = 0 @world;
+  field pending_infil[Basin] : i32 = 0 @world;
+
+  // --- 2D grid2d(8, 8) Spatial Watershed Columns (@world) ---
+  // Conserved 2D sheet-moisture field (statically proved `--require-integer` via Conduction flux == 1024).
+  field sheet_water[Cell] : i32 = at(26, 1024) @world;
+  // Conserved per-cell Soil + Wrack/Suspended Load Ledger (statically proved == 64 * 192 = 12288).
+  field soil[Cell] : i32 = 192 @world;
+  field wrack_load[Cell] : i32 = 0 @world;
+  field pending_scour[Cell] : i32 = 0 @world;
+  field pending_settle[Cell] : i32 = 0 @world;
+  // Conserved per-cell Carbon Ledger (statically proved == 64 * 96 = 6144).
+  field carbon_stock[Cell] : i32 = 96 @world;
+  field biomass[Cell] : i32 = 0 @world;
+  field litter[Cell] : i32 = 0 @world;
+  field pending_fix_c[Cell] : i32 = 0 @world;
+  field pending_shed_c[Cell] : i32 = 0 @world;
+  field pending_decay_c[Cell] : i32 = 0 @world;
+  // Conserved per-cell Nutrient Ledger (statically proved == 64 * 96 = 6144).
+  field nutrient[Cell] : i32 = 96 @world;
+  field flora_nutrient[Cell] : i32 = 0 @world;
+  field pending_uptake_n[Cell] : i32 = 0 @world;
+  field pending_recycle_n[Cell] : i32 = 0 @world;
+
+  // Committed M9 2D Water Quality, Channel Flux & Palubicki Botany columns across all 64 cells.
+  field cell_water[Cell] : i32 = 0 @world;
+  field cell_inflow[Cell] : i32 = 0 @world;
+  field cell_outflow[Cell] : i32 = 0 @world;
+  field flow_speed[Cell] : i32 = 0 @world;
+  field stagnation_ticks[Cell] : i32 = 0 @world;
+  field dissolved_tannin[Cell] : i32 = 0 @world;
+  field surface_film[Cell] : i32 = 0 @world;
+  field conifer_duff[Cell] : i32 = 16 @world;
+  field shore_grade[Cell] : i32 = 0 @world;
+  field crown_dna[Cell] : i32 = 0 @world;
+
+  // --- 3 Embodied Residents Living on the 2D Watershed (@world) ---
+  // Conserved Multi-Resident Energy Ledger (statically proved == 3 * 20000 = 60000 mJ).
+  field res_energy_mj[Agent] : i32 = 20000 @world;
+  field res_reserve_mj[Agent] : i32 = 0 @world;
+  field res_heat_mj[Agent] : i32 = 0 @world;
+  field res_acoustic_mj[Agent] : i32 = 0 @world;
+  field pending_r_hold[Agent] : i32 = 0 @world;
+  field pending_r_spent[Agent] : i32 = 0 @world;
+  field pending_r_rad[Agent] : i32 = 0 @world;
+
+  field agent_init[Agent] : i32 = 0 @world;
+  field agent_x[Agent] : i32 = 0 @world;
+  field agent_z[Agent] : i32 = 0 @world;
+  field agent_cell[Agent] : idx<Cell> = 0 @world;
+  field agent_paid_cmd[Agent] : i32 = 0 @world;
+  field agent_breach_ok[Agent] : i32 = 0 @world;
+  field agent_spoke_ok[Agent] : i32 = 0 @world;
+  field agent_scroll_rd_ok[Agent] : i32 = 0 @world;
+  field agent_scroll_wr_ok[Agent] : i32 = 0 @world;
+  field res_eye[Agent] : vec3<fix16> = 0 @world;
+  field luma_open[Agent] : fiber8<i16> = 0 @world;
+  field luma_bluff[Agent] : fiber8<i16> = 0 @world;
+  field peer_sees_spk[Agent] : i32 = 0 @world;
+  field peer_recv_uj[Agent] : i32 = 0 @world;
+  field peer_wall_trans[Agent] : i32 = 1000 @world;
+  field peer_heard_tok[Agent] : i32 = 0 @world;
+
+  // --- Strictly Permitted BlanketScope Observation Boundary (@sensorium) ---
+  // Sense__sensorium[a] (from std/sensorium_24d.Wrela) + scalar sensorium channels:
+  field obs_cell_x[Agent] : i32 = 0 @sensorium;
+  field obs_cell_z[Agent] : i32 = 0 @sensorium;
+  field obs_local_water[Agent] : i32 = 0 @sensorium;
+  field obs_local_flow[Agent] : i32 = 0 @sensorium;
+  field obs_local_stagnation[Agent] : i32 = 0 @sensorium;
+  field obs_local_tannin[Agent] : i32 = 0 @sensorium;
+  field obs_local_film[Agent] : i32 = 0 @sensorium;
+  field obs_local_duff[Agent] : i32 = 16 @sensorium;
+  field obs_local_wrack[Agent] : i32 = 0 @sensorium;
+  field obs_local_shore[Agent] : i32 = 0 @sensorium;
+  field obs_peer_tok[Agent] : i32 = 0 @sensorium;
+  field obs_peer_recv_uj[Agent] : i32 = 0 @sensorium;
+  field obs_peer_sees_spk[Agent] : i32 = 0 @sensorium;
+  field obs_scroll_out[Agent] : i32 = 0 @sensorium;
+  field obs_self_energy_mj[Agent] : i32 = 20000 @sensorium;
+  field obs_tick[Agent] : i32 = 0 @sensorium;
+
+  // --- Private Resident Cognitive State (@mind + @actuator, strictly inside blanket(a)) ---
+  field mind_hydro_digest[Agent] : i32 = 0 @mind;
+  field mind_social_digest[Agent] : i32 = 0 @mind;
+  field mind_ticks_seen[Agent] : i32 = 0 @mind;
+  field mind_intent_cmd[Agent] : i32 = 0 @actuator;
+
+  // Physical SDF geometry (units = decimetres, 1 cell = 20 dm = 2 m):
+  // Stone bluff along z = 30 dm (+/-5 dm) separates creek valley (z=60 dm, row 3)
+  // from dry north upland library ridge (z=0 dm, row 0).
+  shape valley_open(p: vec3<fix16>) -> fix16 {
+    let north_rim = box(220, 160, 16) @ move(80, 80, -40);
+    let south_rim = box(220, 160, 16) @ move(80, 80, 200);
+    let west_rim = box(16, 160, 160) @ move(-120, 80, 80);
+    let east_rim = box(16, 160, 160) @ move(280, 80, 80);
+    eval(north_rim | south_rim | west_rim | east_rim, p);
+  }
+
+  shape valley_bluff(p: vec3<fix16>) -> fix16 {
+    let north_rim = box(220, 160, 16) @ move(80, 80, -40);
+    let south_rim = box(220, 160, 16) @ move(80, 80, 200);
+    let west_rim = box(16, 160, 160) @ move(-120, 80, 80);
+    let east_rim = box(16, 160, 160) @ move(280, 80, 80);
+    let stone_bluff = box(200, 160, 5) @ move(80, 80, 30);
+    eval(north_rim | south_rim | west_rim | east_rim | stone_bluff, p);
+  }
+
+  step isqrt_dm(n: i32) -> i32 {
+    if n <= 1 {
+      max(0, n)
+    } else {
+      let g0 = if n > 4096 { 96 } else { if n > 256 { 32 } else { 8 } };
+      let g1 = (g0 + n / max(1, g0)) >> 1;
+      let g2 = (g1 + n / max(1, g1)) >> 1;
+      let g3 = (g2 + n / max(1, g2)) >> 1;
+      let g4 = (g3 + n / max(1, g3)) >> 1;
+      max(1, (g4 + n / max(1, g4)) >> 1)
+    }
+  }
+
+  // 1a. Pure input consumer: latch channels into Basin.
+  dynamics ingest_inputs @fast (locality: 0, rewind: none) {
+    pop cfg = valley_cfg;
+    pop c0 = agent_cmd0;
+    pop c1 = agent_cmd1;
+    pop c2 = agent_cmd2;
+    pop pay = shared_payload;
+    for b: Basin {
+      store cfg_latched[b] = cfg;
+      store cmd0_latched[b] = c0;
+      store cmd1_latched[b] = c1;
+      store cmd2_latched[b] = c2;
+      store payload_latched[b] = pay;
+    }
+  }
+
+  // 1b. Real 2D neighbor sheet-moisture diffusion (`Conduction.check` proved `--require-integer`!).
+  dynamics diffuse_sheet @fast (locality: 1, rewind: landauer) {
+    for (u, v): Edge {
+      flux sheet_water[u -> v] = Physics__diffuse_3d(prev sheet_water[u], prev sheet_water[v]);
+    }
+  }
+
+  // 2a. Embodied resident movement, paid berm-breach, peer speech & WaveScroll tariff staging.
+  dynamics step_residents @fast (locality: 0, rewind: none) {
+    for a: Agent {
+      let b = agent_basin[a];
+      let id = to_i32(a);
+      let start = agent_init[a] == 0;
+      let x0 = if start { if id == 0 { 1 } else { if id == 1 { 5 } else { 2 } } } else { agent_x[a] };
+      let z0 = if start { if id == 0 { 3 } else { if id == 1 { 3 } else { 0 } } } else { agent_z[a] };
+      let cmd = if id == 0 { cmd0_latched[b] } else { if id == 1 { cmd1_latched[b] } else { cmd2_latched[b] } };
+
+      let cfg = cfg_latched[b];
+      let e_ovr = (cfg >> 2) & 4095;
+      let r_held = if start && e_ovr > 0 {
+        clamp(res_energy_mj[a] - (e_ovr - 1), 0, res_energy_mj[a])
+      } else { 0 };
+      let r_cur = res_energy_mj[a] - r_held;
+
+      // Exact Body21 tariffs: rest=1, walk=2, berm breach(cmd 18)=5, speech(cmd 20)=8 (4 rad + 4 heat),
+      // scroll inscribe=5, scroll read=2.
+      let req = if cmd == 0 {
+        Body__tariff(0, 1)
+      } else {
+        if cmd >= 1 && cmd <= 4 {
+          Body__tariff(1, 1)
+        } else {
+          if cmd == 5 {
+            Body__tariff(18, 1)
+          } else {
+            if cmd == 6 {
+              Body__tariff(20, 1) + 4
+            } else {
+              if cmd == 7 { 5 } else { if cmd == 8 { 2 } else { 0 } }
+            }
+          }
+        }
+      };
+      let can_pay = req > 0 && r_cur >= req;
+      let spent = if can_pay { req } else { 0 };
+      let rad = if can_pay && cmd == 6 { 4 } else { 0 };
+
+      let dx = if can_pay && cmd == 2 { 1 } else { if can_pay && cmd == 4 { -1 } else { 0 } };
+      let dz = if can_pay && cmd == 3 { 1 } else { if can_pay && cmd == 1 { -1 } else { 0 } };
+      let nx = clamp(x0 + dx, 0, 7);
+      let nz = clamp(z0 + dz, 0, 7);
+      let cell_i = nz * 8 + nx;
+
+      // Berm breach strictly requires physical co-location at stagnant berm cell (2,3) (idx 26) AND paid 5 mJ!
+      let breach_ok = if can_pay && cmd == 5 && cell_i == 26 { 1 } else { 0 };
+      let spoke_ok = if can_pay && cmd == 6 { 1 } else { 0 };
+      let sc_wr_ok = if can_pay && cmd == 7 { 1 } else { 0 };
+      let sc_rd_ok = if can_pay && cmd == 8 { 1 } else { 0 };
+
+      store agent_init[a] = 1;
+      store agent_x[a] = nx;
+      store agent_z[a] = nz;
+      store agent_cell[a] = index_at(agent_cell[a], cell_i);
+      store Body__action[a] = if can_pay { cmd } else { 0 };
+      store agent_paid_cmd[a] = if can_pay { cmd } else { 0 };
+      store agent_breach_ok[a] = breach_ok;
+      store agent_spoke_ok[a] = spoke_ok;
+      store agent_scroll_wr_ok[a] = sc_wr_ok;
+      store agent_scroll_rd_ok[a] = sc_rd_ok;
+      store pending_r_hold[a] = r_held;
+      store pending_r_spent[a] = spent;
+      store pending_r_rad[a] = rad;
+      store res_eye[a] = vec3(to_fix16(nx * 20), to_fix16(80), to_fix16(nz * 20));
+    }
+  }
+
+  // 2b. Statically proved conserved Multi-Resident Energy Ledger (`residents_energy_closed == 60000`).
+  dynamics account_resident_energy @fast (locality: 0, rewind: none) {
+    for a: Agent {
+      let held = clamp(pending_r_hold[a], 0, res_energy_mj[a]);
+      store res_energy_mj[a] = res_energy_mj[a] - held;
+      store res_reserve_mj[a] = res_reserve_mj[a] + held;
+      let spent = clamp(pending_r_spent[a], 0, res_energy_mj[a]);
+      store res_energy_mj[a] = res_energy_mj[a] - spent;
+      store res_heat_mj[a] = res_heat_mj[a] + spent;
+      let rad = clamp(pending_r_rad[a], 0, res_heat_mj[a]);
+      store res_heat_mj[a] = res_heat_mj[a] - rad;
+      store res_acoustic_mj[a] = res_acoustic_mj[a] + rad;
+    }
+  }
+
+  // 3a. Update Basin berm state, WaveScroll persistence, and stage 2D creek-reach flood transfers.
+  dynamics step_basin @fast (locality: 0, rewind: none) {
+    for b: Basin {
+      let cfg = cfg_latched[b];
+      let bp = cfg & 1;
+      let sp = (cfg >> 1) & 1;
+
+      let any_breach = fold(a: Agent, acc = 0) { if agent_breach_ok[a] == 1 { 1 } else { acc } };
+      let breached = if berm_breached[b] == 1 || any_breach == 1 { 1 } else { 0 };
+
+      let any_wr = fold(a: Agent, acc = 0) { if agent_scroll_wr_ok[a] == 1 { 1 } else { acc } };
+      let scroll_next = if any_wr == 1 { payload_latched[b] } else { scroll_word[b] };
+      let scroll_kept = Know__passive_persist_glyph(scroll_next, 0, scroll_intact[b]);
+
+      // Reverse-pipeline lagged 2D flood wave across cells (2,3)->(3,3)->(4,3)->(5,3)->(6,3):
+      // Before berm breach: q01 = 0, so 240 water stays impounded & stagnant at (2,3),
+      // while (3,3), (4,3), (5,3) remain completely dry!
+      // After berm breach: tick t+1 wets (3,3), tick t+2 wets (4,3), tick t+3 arrives at Agent 1 (5,3)!
+      let fl01 = if breached == 1 { clamp(reach_water_0[b] >> 1, 0, reach_water_0[b]) } else { 0 };
+      let fl12 = clamp(reach_water_1[b] >> 1, 0, reach_water_1[b]);
+      let fl23 = clamp(reach_water_2[b] >> 1, 0, reach_water_2[b]);
+      let fl34 = clamp(reach_water_3[b] >> 1, 0, reach_water_3[b]);
+
+      store bluff_present[b] = bp;
+      store soundproof_bluff[b] = sp;
+      store berm_breached[b] = breached;
+      store scroll_word[b] = scroll_kept;
+      store pending_q01[b] = fl01;
+      store pending_q12[b] = fl12;
+      store pending_q23[b] = fl23;
+      store pending_q34[b] = fl34;
+      store pending_rain[b] = 0;
+      store pending_infil[b] = 0;
+      store world_tick[b] = (world_tick[b] + 1) & 1073741823;
+    }
+  }
+
+  // 3b. Statically proved conserved 2D Creek-Reach Water Ledger (`water_closed == 320`).
+  //     Reverse-pipeline order ensures genuine 1-cell-per-tick lagged flood-wave arrival!
+  dynamics account_water @fast (locality: 0, rewind: none) {
+    for b: Basin {
+      let fl34 = clamp(pending_q34[b], 0, reach_water_3[b]);
+      store reach_water_3[b] = reach_water_3[b] - fl34;
+      store reach_water_4[b] = reach_water_4[b] + fl34;
+      let fl23 = clamp(pending_q23[b], 0, reach_water_2[b]);
+      store reach_water_2[b] = reach_water_2[b] - fl23;
+      store reach_water_3[b] = reach_water_3[b] + fl23;
+      let fl12 = clamp(pending_q12[b], 0, reach_water_1[b]);
+      store reach_water_1[b] = reach_water_1[b] - fl12;
+      store reach_water_2[b] = reach_water_2[b] + fl12;
+      let fl01 = clamp(pending_q01[b], 0, reach_water_0[b]);
+      store reach_water_0[b] = reach_water_0[b] - fl01;
+      store reach_water_1[b] = reach_water_1[b] + fl01;
+      let rn = clamp(pending_rain[b], 0, basin_vapour[b]);
+      store basin_vapour[b] = basin_vapour[b] - rn;
+      store reach_water_0[b] = reach_water_0[b] + rn;
+      let inf = clamp(pending_infil[b], 0, reach_water_4[b]);
+      store reach_water_4[b] = reach_water_4[b] - inf;
+      store basin_pore[b] = basin_pore[b] + inf;
+    }
+  }
+
+  // 4a. Update all 64 2D watershed cells: project committed creek reaches, compute M9 water quality
+  //     (flow_speed, exchange stagnation, tannin, surface film, conifer duff, Palubicki DNA), and
+  //     stage conserved soil/wrack, carbon, and nutrient transfers.
+  dynamics step_cells @fast (locality: 0, rewind: none) {
+    for c: Cell {
+      let b = cell_basin[c];
+      let id = to_i32(c);
+      let w_before = cell_water[c];
+      let w_after = if id == 26 {
+        reach_water_0[b]
+      } else {
+        if id == 27 {
+          reach_water_1[b]
+        } else {
+          if id == 28 {
+            reach_water_2[b]
+          } else {
+            if id == 29 {
+              reach_water_3[b]
+            } else {
+              if id == 30 { reach_water_4[b] } else { 0 }
+            }
+          }
+        }
+      };
+      let q_in = if id == 27 {
+        pending_q01[b]
+      } else {
+        if id == 28 {
+          pending_q12[b]
+        } else {
+          if id == 29 {
+            pending_q23[b]
+          } else {
+            if id == 30 { pending_q34[b] } else { 0 }
+          }
+        }
+      };
+      let q_out = if id == 26 {
+        pending_q01[b]
+      } else {
+        if id == 27 {
+          pending_q12[b]
+        } else {
+          if id == 28 {
+            pending_q23[b]
+          } else {
+            if id == 29 { pending_q34[b] } else { 0 }
+          }
+        }
+      };
+
+      // Strictly flux-derived physical velocity & exchange-based residence stagnation (zero phantom cues!).
+      let east_disp = Hydro__displacement(q_out, 0, q_in, 0, w_before, w_after);
+      let c_word = Hydro__velocity_word(east_disp, 0);
+      let spd = if w_before == 0 && w_after == 0 {
+        0
+      } else {
+        Hydro__flow_speed(c_word, q_in, q_out)
+      };
+      let stag = Hydro__next_stagnation_exchange(stagnation_ticks[c], w_after, q_in, q_out);
+      let duff = Plants__next_conifer_duff(conifer_duff[c], 3, 2, litter[c], spd, w_after);
+      let tan = Hydro__next_tannin(dissolved_tannin[c], w_after, spd, stag, 4, duff, 1);
+      let film = Hydro__next_surface_film(surface_film[c], w_after, spd, stag, tan);
+      let shore = Hydro__pack_shore_grade(w_after, 40, spd, soil[c], 48, 3, duff);
+      let dna = Plants__pack_watershed_crown_dna(12, 36, 200, stag, 2, -1, 5, true);
+
+      // Conserved soil <-> wrack_load scour/deposition driven strictly by committed flood discharge!
+      let room = clamp((q_in + q_out) >> 1, 0, w_after);
+      let scour = clamp(clamp(room - wrack_load[c], 0, 8), 0, soil[c]);
+      let settle = clamp(wrack_load[c] - room, 0, wrack_load[c]);
+
+      // Conserved carbon & nutrient biological cycles coupled to wet cells.
+      let fix_c = if w_after > 0 && carbon_stock[c] >= 2 && nutrient[c] >= 2 { 2 } else { 0 };
+      let shed_c = if biomass[c] >= 4 { 1 } else { 0 };
+      let decay_c = if litter[c] >= 2 { 1 } else { 0 };
+
+      store cell_water[c] = w_after;
+      store cell_inflow[c] = q_in;
+      store cell_outflow[c] = q_out;
+      store flow_speed[c] = spd;
+      store stagnation_ticks[c] = stag;
+      store conifer_duff[c] = duff;
+      store dissolved_tannin[c] = tan;
+      store surface_film[c] = film;
+      store shore_grade[c] = shore;
+      store crown_dna[c] = dna;
+      store pending_scour[c] = scour;
+      store pending_settle[c] = settle;
+      store pending_fix_c[c] = fix_c;
+      store pending_shed_c[c] = shed_c;
+      store pending_decay_c[c] = decay_c;
+      store pending_uptake_n[c] = fix_c;
+      store pending_recycle_n[c] = shed_c;
+    }
+  }
+
+  // 4b. Statically proved conserved 2D Soil + Wrack Ledger (`soil_closed == 12288`).
+  dynamics account_soil @fast (locality: 0, rewind: none) {
+    for c: Cell {
+      let sc = clamp(pending_scour[c], 0, soil[c]);
+      store soil[c] = soil[c] - sc;
+      store wrack_load[c] = wrack_load[c] + sc;
+      let dp = clamp(pending_settle[c], 0, wrack_load[c]);
+      store wrack_load[c] = wrack_load[c] - dp;
+      store soil[c] = soil[c] + dp;
+    }
+  }
+
+  // 4c. Statically proved conserved 2D Carbon Ledger (`carbon_closed == 6144`).
+  dynamics account_carbon @fast (locality: 0, rewind: none) {
+    for c: Cell {
+      let fx = clamp(pending_fix_c[c], 0, carbon_stock[c]);
+      store carbon_stock[c] = carbon_stock[c] - fx;
+      store biomass[c] = biomass[c] + fx;
+      let sh = clamp(pending_shed_c[c], 0, biomass[c]);
+      store biomass[c] = biomass[c] - sh;
+      store litter[c] = litter[c] + sh;
+      let dc = clamp(pending_decay_c[c], 0, litter[c]);
+      store litter[c] = litter[c] - dc;
+      store carbon_stock[c] = carbon_stock[c] + dc;
+    }
+  }
+
+  // 4d. Statically proved conserved 2D Nutrient Ledger (`nutrient_closed == 6144`).
+  dynamics account_nutrient @fast (locality: 0, rewind: none) {
+    for c: Cell {
+      let up = clamp(pending_uptake_n[c], 0, nutrient[c]);
+      store nutrient[c] = nutrient[c] - up;
+      store flora_nutrient[c] = flora_nutrient[c] + up;
+      let rc = clamp(pending_recycle_n[c], 0, flora_nutrient[c]);
+      store flora_nutrient[c] = flora_nutrient[c] - rc;
+      store nutrient[c] = nutrient[c] + rc;
+    }
+  }
+
+  // 5a. Peer 1/r^2 acoustic propagation + SDF stone bluff raymarch between speaking resident & peers.
+  dynamics step_peer_acoustics @fast (locality: 1, rewind: none) {
+    for a: Agent {
+      let b = agent_basin[a];
+      let id = to_i32(a);
+      let bp = bluff_present[b];
+      let sp = soundproof_bluff[b];
+
+      let spk0 = agent_spoke_ok[index_at(a, 0)] == 1;
+      let spk1 = agent_spoke_ok[index_at(a, 1)] == 1;
+      let spk2 = agent_spoke_ok[index_at(a, 2)] == 1;
+      let has_spk = spk0 || spk1 || spk2;
+      let spk_id = if spk0 { 0 } else { if spk1 { 1 } else { 2 } };
+      let is_self = has_spk && id == spk_id;
+
+      let sx = if spk0 { agent_x[index_at(a, 0)] * 20 } else {
+        if spk1 { agent_x[index_at(a, 1)] * 20 } else { agent_x[index_at(a, 2)] * 20 }
+      };
+      let sz = if spk0 { agent_z[index_at(a, 0)] * 20 } else {
+        if spk1 { agent_z[index_at(a, 1)] * 20 } else { agent_z[index_at(a, 2)] * 20 }
+      };
+      let ax = agent_x[a] * 20;
+      let az = agent_z[a] * 20;
+      let dx = sx - ax;
+      let dz = sz - az;
+      let d2 = dx * dx + dz * dz;
+      let dist = isqrt_dm(max(1, d2));
+      let ux = if d2 > 0 { (dx * 256) / dist } else { 0 };
+      let uz = if d2 > 0 { (dz * 256) / dist } else { 256 };
+
+      let h_open = sdf_raymarch(valley_open, vec3(to_fix16(ax), to_fix16(80), to_fix16(az)),
+        vec3(clamp(to_fix16(ux), -256, 256), 0, clamp(to_fix16(uz), -256, 256)), 32);
+      let h_bluff = sdf_raymarch(valley_bluff, vec3(to_fix16(ax), to_fix16(80), to_fix16(az)),
+        vec3(clamp(to_fix16(ux), -256, 256), 0, clamp(to_fix16(uz), -256, 256)), 32);
+      let h_use = if bp == 0 { h_open } else { h_bluff };
+      let ok_los = if !has_spk || is_self {
+        0
+      } else {
+        if d2 == 0 || to_i32(h_use) >= max(1, dist - 6) { 1 } else { 0 }
+      };
+      let trans = if bp == 0 || ok_los == 1 { 1000 } else { if sp != 0 { 0 } else { 800 } };
+      let open_uj = 400000 / max(100, d2);
+      let recv_uj = if has_spk && !is_self { (open_uj * trans) / 1000 } else { 0 };
+      let heard = if recv_uj >= 40 { payload_latched[b] } else { 0 };
+
+      store peer_sees_spk[a] = ok_los;
+      store peer_wall_trans[a] = trans;
+      store peer_recv_uj[a] = recv_uj;
+      store peer_heard_tok[a] = heard;
+    }
+  }
+
+  // 5b. Dedicated SDF optical luma passes from each resident's 2D valley position.
+  dynamics optics_open @fast (locality: 0, rewind: none) {
+    for a: Agent {
+      store luma_open[a] = sdf_luma8(valley_open, res_eye[a], vec3(0, 0, 256), 0);
+    }
+  }
+
+  dynamics optics_bluff @fast (locality: 0, rewind: none) {
+    for a: Agent {
+      store luma_bluff[a] = sdf_luma8(valley_bluff, res_eye[a], vec3(0, 0, 256), 0);
+    }
+  }
+
+  // 6. Deliver strictly local 2D cell observations + peer acoustics + WaveScroll into @sensorium.
+  dynamics deliver @fast (locality: 0, rewind: none) {
+    for a: Agent {
+      let b = agent_basin[a];
+      let c = agent_cell[a];
+      let bp = bluff_present[b];
+      let lu = if bp == 0 { luma_open[a] } else { luma_bluff[a] };
+
+      let w_loc = cell_water[c];
+      let f_loc = flow_speed[c];
+      let st_loc = stagnation_ticks[c];
+      let tn_loc = dissolved_tannin[c];
+      let fl_loc = surface_film[c];
+      let df_loc = conifer_duff[c];
+      let wk_loc = wrack_load[c];
+      let sh_loc = shore_grade[c];
+
+      // WaveScroll bench sits on dry north ridge beside Agent 2 (z == 0); behind bluff for z > 1!
+      let rd_ok = agent_scroll_rd_ok[a];
+      let shelf_occ = if agent_z[a] == 0 || bp == 0 { 0 } else { 1 };
+      let sc_out = Lib3D__shelf_brick_read_8d(
+        scroll_word[b], 0, 1, 0, rd_ok, 0, 0, 0, shelf_occ);
+
+      store Sense__luma[a] = lu;
+      store Sense__sensorium[a] = pack24(
+        lo16(lane8(lu, 0)), lo16(lane8(lu, 1)), lo16(lane8(lu, 2)), lo16(lane8(lu, 3)),
+        lo16(lane8(lu, 4)), lo16(lane8(lu, 5)), lo16(lane8(lu, 6)), lo16(lane8(lu, 7)),
+        Sense__gate(true, agent_x[a]), Sense__gate(true, agent_z[a]),
+        Sense__gate(true, w_loc), Sense__gate(true, f_loc),
+        Sense__gate(true, st_loc), Sense__gate(true, tn_loc),
+        Sense__gate(true, fl_loc), Sense__gate(true, df_loc),
+        Sense__gate(true, wk_loc), Sense__gate(true, peer_heard_tok[a] & 32767),
+        Sense__gate(true, peer_recv_uj[a]), Sense__gate(true, peer_sees_spk[a]),
+        Sense__gate(true, sc_out & 32767), Sense__gate(true, res_energy_mj[a]),
+        Sense__gate(true, world_tick[b] & 32767), lo16(0));
+      store obs_cell_x[a] = agent_x[a];
+      store obs_cell_z[a] = agent_z[a];
+      store obs_local_water[a] = w_loc;
+      store obs_local_flow[a] = f_loc;
+      store obs_local_stagnation[a] = st_loc;
+      store obs_local_tannin[a] = tn_loc;
+      store obs_local_film[a] = fl_loc;
+      store obs_local_duff[a] = df_loc;
+      store obs_local_wrack[a] = wk_loc;
+      store obs_local_shore[a] = sh_loc;
+      store obs_peer_tok[a] = peer_heard_tok[a];
+      store obs_peer_recv_uj[a] = peer_recv_uj[a];
+      store obs_peer_sees_spk[a] = peer_sees_spk[a];
+      store obs_scroll_out[a] = sc_out;
+      store obs_self_energy_mj[a] = res_energy_mj[a];
+      store obs_tick[a] = world_tick[b];
+    }
+  }
+
+  // 7. Strictly isolated BlanketScope policy across all 3 residents (reads ONLY @sensorium + @mind).
+  dynamics policy @fast blanket(a) (locality: 0, rewind: none) {
+    for a: Agent {
+      let pkt = Sense__sensorium[a];
+      let h_mix = (lane24(pkt, 10) + lane24(pkt, 12) + lane24(pkt, 13) + obs_local_wrack[a]) & 2147483647;
+      let s_mix = ((obs_peer_tok[a] * 31) ^ obs_scroll_out[a]) & 2147483647;
+      store mind_hydro_digest[a] = ((mind_hydro_digest[a] * 17) ^ h_mix) & 2147483647;
+      store mind_social_digest[a] = ((mind_social_digest[a] * 17) ^ s_mix) & 2147483647;
+      store mind_ticks_seen[a] = mind_ticks_seen[a] + 1;
+      store mind_intent_cmd[a] = if obs_local_stagnation[a] >= 4 && obs_self_energy_mj[a] >= 5 {
+        5
+      } else {
+        if obs_local_wrack[a] > 0 { 6 } else { 0 }
+      };
+    }
+  }
+
+  // --- 6 Statically Proved Nonnegative Integer Conservation Laws (`--require-integer`) ---
+  law water_closed {
+    reduce(+, 0, for b: Basin =>
+      reach_water_0[b] + reach_water_1[b] + reach_water_2[b] + reach_water_3[b] +
+      reach_water_4[b] + basin_vapour[b] + basin_pore[b]) == 320;
+  }
+
+  law sheet_moisture_closed {
+    reduce(+, 0, for c: Cell => sheet_water[c]) == 1024;
+  }
+
+  law soil_closed {
+    reduce(+, 0, for c: Cell => soil[c] + wrack_load[c]) == 12288;
+  }
+
+  law carbon_closed {
+    reduce(+, 0, for c: Cell => carbon_stock[c] + biomass[c] + litter[c]) == 6144;
+  }
+
+  law nutrient_closed {
+    reduce(+, 0, for c: Cell => nutrient[c] + flora_nutrient[c]) == 6144;
+  }
+
+  law residents_energy_closed {
+    reduce(+, 0, for a: Agent =>
+      res_energy_mj[a] + res_reserve_mj[a] + res_heat_mj[a] + res_acoustic_mj[a]) == 60000;
+  }
+
+  probe total_wrack @fast { reduce(+, 0, for c: Cell => wrack_load[c]); }
+  probe total_biomass @fast { reduce(+, 0, for c: Cell => biomass[c]); }
+}
