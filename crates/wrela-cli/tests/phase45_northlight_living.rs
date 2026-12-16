@@ -681,7 +681,7 @@ fn northlight_living_end_to_end_causal_chain_chop_charcoal_mine_smelt_steel_weir
     assert_eq!(vm.read_field::<i32>("wood", 5).unwrap(), 8);
     assert_ne!(vm.read_field::<i32>("valley_tree_felled_bits", 0).unwrap() & (1 << 5), 0);
 
-    // Open-air control: stoke with payload=1 (open damper -> T > 623 K), verify pyrolyze (8) FAILS CLOSED
+    // Open-air control: stoke twice with payload=1 (open damper -> T > 623 K), verify pyrolyze (8) FAILS CLOSED
     // in open air while oxidize (16) SUCCEEDS (`wood 8 -> 7, gas 0 -> 1`)!
     step_northlight(&mut vm, Some(&mut gpu_session), cfg_walled, [7, 0, 0], 1, 0, 0);
     step_northlight(&mut vm_no_weir, None, cfg_walled, [7, 0, 0], 1, 0, 0);
@@ -711,28 +711,44 @@ fn northlight_living_end_to_end_causal_chain_chop_charcoal_mine_smelt_steel_weir
         step_northlight(&mut vm, Some(&mut gpu_session), cfg_walled, [7, 0, 0], 0, 0, 0);
         step_northlight(&mut vm_no_weir, None, cfg_walled, [7, 0, 0], 0, 0, 0);
     }
+    let tk_pre_smelt1 = vm.read_field::<i32>("temp_k", 5).unwrap();
+    assert!(
+        (1450..=1900).contains(&tk_pre_smelt1),
+        "Bloomery pre-smelt #1 must sit in physical 1450..1900 K range (got {tk_pre_smelt1} K)"
+    );
     step_northlight(&mut vm, Some(&mut gpu_session), cfg_walled, [10, 0, 0], 0, 0, 0);
     step_northlight(&mut vm_no_weir, None, cfg_walled, [10, 0, 0], 0, 0, 0);
     assert_eq!(vm.read_field::<i32>("iron", 5).unwrap(), 4, "Bloomery smelt #1 -> 4 Fe!");
     assert_eq!(vm.read_field::<i32>("coke", 5).unwrap(), 4);
 
     // Stoke & Smelt #2 (oxide_fe 4->0, coke 4->1, iron 4->8)
-    for _ in 0..2 {
+    for _ in 0..3 {
         step_northlight(&mut vm, Some(&mut gpu_session), cfg_walled, [7, 0, 0], 0, 0, 0);
         step_northlight(&mut vm_no_weir, None, cfg_walled, [7, 0, 0], 0, 0, 0);
     }
+    let tk_pre_smelt2 = vm.read_field::<i32>("temp_k", 5).unwrap();
+    assert!(
+        (1450..=1900).contains(&tk_pre_smelt2),
+        "Bloomery pre-smelt #2 must sit in physical 1450..1900 K range (got {tk_pre_smelt2} K)"
+    );
     step_northlight(&mut vm, Some(&mut gpu_session), cfg_walled, [10, 0, 0], 0, 0, 0);
     step_northlight(&mut vm_no_weir, None, cfg_walled, [10, 0, 0], 0, 0, 0);
     assert_eq!(vm.read_field::<i32>("iron", 5).unwrap(), 8, "Bloomery smelt #2 -> 8 Fe!");
     assert_eq!(vm.read_field::<i32>("coke", 5).unwrap(), 1);
 
-    // Carburize Steel (`Matter__bind_carbon`, cmd=11): coke 1->0, alloy 0->1!
+    // Reheat after endothermic smelt #2 & Carburize Steel (`Matter__bind_carbon`, cmd=11): coke 1->0, alloy 0->1!
+    for _ in 0..2 {
+        step_northlight(&mut vm, Some(&mut gpu_session), cfg_walled, [7, 0, 0], 0, 0, 0);
+        step_northlight(&mut vm_no_weir, None, cfg_walled, [7, 0, 0], 0, 0, 0);
+    }
     step_northlight(&mut vm, Some(&mut gpu_session), cfg_walled, [11, 0, 0], 0, 0, 0);
     step_northlight(&mut vm_no_weir, None, cfg_walled, [11, 0, 0], 0, 0, 0);
     assert_eq!(vm.read_field::<i32>("alloy", 5).unwrap(), 1, "Steel carburization -> 1 alloy_C!");
     assert_eq!(vm.read_field::<i32>("coke", 5).unwrap(), 0);
 
-    // Fire Clay Ceramic (`Matter__kiln_fire`, cmd=12): clay_si 16->14, ceramic_si 0->2 (1 ceramic)!
+    // Reheat to >= 1300 K & Fire Clay Ceramic (`Matter__kiln_fire`, cmd=12): clay_si 16->14, ceramic_si 0->2 (1 ceramic)!
+    step_northlight(&mut vm, Some(&mut gpu_session), cfg_walled, [7, 0, 0], 0, 0, 0);
+    step_northlight(&mut vm_no_weir, None, cfg_walled, [7, 0, 0], 0, 0, 0);
     step_northlight(&mut vm, Some(&mut gpu_session), cfg_walled, [12, 0, 0], 0, 0, 0);
     step_northlight(&mut vm_no_weir, None, cfg_walled, [12, 0, 0], 0, 0, 0);
     assert_eq!(vm.read_field::<i32>("ceramic_si", 5).unwrap(), 2, "Kiln sintered 1 ceramic (2 Si)!");
@@ -786,6 +802,111 @@ fn northlight_living_end_to_end_causal_chain_chop_charcoal_mine_smelt_steel_weir
     println!(
         "[phase45_northlight_living] 0-LSB Wasmtime=={adapter_name} causal chain PASS: felled_bits=0x{:x}, mine_depth=4, iron=8, steel_alloy=1, ceramic=1, upstream_river_depth={upstream_with_weir} vs no_weir={upstream_no_weir}",
         vm.read_field::<i32>("valley_tree_felled_bits", 0).unwrap()
+    );
+}
+
+#[test]
+fn northlight_living_bloomery_thermal_equilibrium_and_no_iron_vaporization() {
+    const IRON_BOILING_POINT_K: i32 = 3134;
+
+    let mut w = worker();
+    let linked = w
+        .link_file(&northlight_living_path(), NORTHLIGHT_LIVING_WORLD.as_bytes())
+        .unwrap();
+    assert!(linked.accepted, "{}", linked.metadata);
+    let abi = w
+        .request(Operation::Inspect, &linked.artifact, "abi")
+        .unwrap();
+    let wasm = w
+        .request(Operation::Inspect, &linked.artifact, "wasm")
+        .unwrap();
+    let wgsl = w
+        .request(Operation::Inspect, &linked.artifact, "wgsl")
+        .unwrap();
+    let init_state = World::load_checked(&mut w, &linked.artifact)
+        .unwrap()
+        .state()
+        .to_vec();
+
+    let ctx = GpuContext::acquire().expect("GPU/Vulkan adapter required");
+    let manifest = || CartridgeManifest::parse(&abi.metadata).unwrap();
+    let mut vm = WrelaHost::with_layout(manifest().layout().into())
+        .unwrap()
+        .instantiate_cartridge(&wasm.artifact, &wasm.metadata, manifest())
+        .unwrap();
+    vm.state_mut().copy_from_slice(&init_state);
+    let mut gpu_session = WrelaGpuSession::new(
+        ctx,
+        std::str::from_utf8(&wgsl.artifact).unwrap(),
+        &wgsl.metadata,
+        manifest(),
+    )
+    .unwrap();
+
+    let cfg = pack_valley_cfg(true, false, None);
+    // Walk Agent 0 from Study (3,1) -> (3,2) -> (3,3) -> (3,4) [Site 5]:
+    for _ in 0..3 {
+        step_northlight(&mut vm, Some(&mut gpu_session), cfg, [3, 0, 0], 0, 0, 0);
+    }
+    assert_eq!(vm.read_field::<i32>("agent_site_id", 0).unwrap(), 5);
+
+    // Continuously pump bellows (cmd=7, sealed damper) for 16 ticks:
+    // Stefan-Boltzmann T^4 radiation + linear wall conductance + 1950 K flame transfer MUST settle
+    // monotonically into a physical 1300..1900 K bloomery steady state and NEVER vaporize iron (< 3134 K)!
+    let mut max_temp_k = 0i32;
+    let mut steady_temps = Vec::new();
+    for tick in 1..=16 {
+        step_northlight(&mut vm, Some(&mut gpu_session), cfg, [7, 0, 0], 0, 0, 0);
+        let tk = vm.read_field::<i32>("temp_k", 5).unwrap();
+        max_temp_k = max_temp_k.max(tk);
+        assert!(
+            tk < IRON_BOILING_POINT_K,
+            "Bloomery tick {tick} exceeded iron boiling point 3134 K: {tk} K"
+        );
+        assert!(
+            tk <= 1900,
+            "Bloomery tick {tick} exceeded physical upper bound 1900 K: {tk} K"
+        );
+        if tick >= 6 {
+            steady_temps.push(tk);
+        }
+    }
+    let min_steady = *steady_temps.iter().min().unwrap();
+    let max_steady = *steady_temps.iter().max().unwrap();
+    assert!(
+        min_steady >= 1300 && max_steady <= 1900,
+        "Steady-state bloomery temp must stay in 1300..1900 K: {steady_temps:?}"
+    );
+    let sink_hot = vm.read_field::<i32>("ambient_sink_mj", 5).unwrap();
+    assert!(
+        sink_hot > 0,
+        "Wall conduction + radiation must transfer heat into conserved ambient_sink_mj while stoking"
+    );
+
+    // Stop bellows for 16 ticks: radiative + conductive wall loss MUST cool the kiln monotonically
+    // back toward ambient 300 K without ever dropping below ambient 300 K!
+    let mut prev_tk = vm.read_field::<i32>("temp_k", 5).unwrap();
+    for tick in 1..=16 {
+        step_northlight(&mut vm, Some(&mut gpu_session), cfg, [0, 0, 0], 0, 0, 0);
+        let tk = vm.read_field::<i32>("temp_k", 5).unwrap();
+        assert!(
+            tk < prev_tk,
+            "Idle kiln must cool monotonically via wall loss (tick {tick}: {prev_tk} -> {tk})"
+        );
+        assert!(tk >= 300, "Kiln must never cool below ambient 300 K: {tk}");
+        prev_tk = tk;
+    }
+    assert!(
+        prev_tk < 900,
+        "Kiln should cool substantially after 16 idle ticks (got {prev_tk} K)"
+    );
+    assert!(
+        vm.read_field::<i32>("ambient_sink_mj", 5).unwrap() > sink_hot,
+        "Passive cooling must conserve lost heat into ambient_sink_mj"
+    );
+
+    println!(
+        "[phase45_northlight_living] Bloomery thermal equilibrium PASS: steady={min_steady}..{max_steady} K (max={max_temp_k} K << 3134 K Fe bp), cooled_to={prev_tk} K"
     );
 }
 

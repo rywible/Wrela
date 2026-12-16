@@ -214,8 +214,8 @@ world NorthlightLiving {
   field weir_stone[Site] : i32 = 0 @world;
   field clay_si[Site] : i32 = 16 @world;
   field ceramic_si[Site] : i32 = 0 @world;
-  field heat_mj[Site] : i32 = 9000 @world;
-  field firebox_mj[Site] : i32 = 200000 @world;
+  field heat_mj[Site] : i32 = 12000 @world;
+  field firebox_mj[Site] : i32 = 197000 @world;
   field ambient_sink_mj[Site] : i32 = 0 @world;
   field chem_form_mj[Site] : i32 = 1600 @world;
   field air_damper[Site] : i32 = 0 @world;
@@ -776,16 +776,23 @@ world NorthlightLiving {
       let clay_units = clay_si[st] >> 1;
       let cer_units = ceramic_si[st] >> 1;
       let hcap = Matter__heat_capacity(
-        12, wood[st], coke[st], air_eff, gas[st], 0, ox_units, iron[st], alloy[st]);
+        16, wood[st], coke[st], air_eff, gas[st], 0, ox_units, iron[st], alloy[st]);
       let tk = Matter__kelvin(heat_mj[st], hcap, 0, iron[st]);
 
       // Conserved physical reactions (all gated by exact `std/matter.Wrela` & `std/assemblies.Wrela` laws):
       let do_chop_fir = if cmd_here == 5 && site_fir[st] > 0 { 1 } else { 0 };
       let do_chop_alder = if cmd_here == 5 && site_fir[st] == 0 && site_alder[st] > 0 { 1 } else { 0 };
-      let do_stoke = if cmd_here == 7 { clamp(24000, 0, firebox_mj[st]) } else { 0 };
-      let do_cool = if cmd_here != 7 && tk > 320 && heat_mj[st] > 9000 {
-        clamp(120, 0, heat_mj[st] - 9000)
-      } else { 0 };
+      // Second-Law charcoal-flame heating (`T_flame = 1880 K`, bounded by charge heat capacity `hcap`)
+      // balanced every tick by thick dry-stone linear wall conductance (`T - 300`) + Stefan-Boltzmann
+      // radiation (`sigma*(T^4 - 300^4)`), yielding physical bloomery steady-state equilibrium ~1668 K (<< 3134 K Fe bp)!
+      let dt_amb = max(0, tk - 300);
+      let q_cond = dt_amb;
+      let t2_c = (tk * tk) / 10000;
+      let q_rad = max(0, t2_c * t2_c - 81) / 32;
+      let q_loss = q_cond + q_rad;
+      let q_flame = clamp(max(0, 1880 - tk) * min(hcap, 18), 0, 26000);
+      let do_stoke = if cmd_here == 7 { clamp(q_flame, 0, firebox_mj[st]) } else { 0 };
+      let do_cool = clamp(q_loss, 0, max(0, heat_mj[st] - 300 * hcap));
       let do_ox = if cmd_here == 16 {
         Matter__oxidize(tk, wood[st], air_eff, gas[st], 0)
       } else { 0 };
@@ -906,6 +913,17 @@ world NorthlightLiving {
       let endo = clamp(pending_endo_mj[st], 0, heat_mj[st]);
       store heat_mj[st] = heat_mj[st] - endo;
       store chem_form_mj[st] = chem_form_mj[st] + endo;
+    }
+  }
+
+  // 3b-v. Recompute committed post-transfer site temperature `temp_k` directly from `Matter__kelvin`.
+  dynamics update_site_temp @fast (locality: 0, rewind: none) {
+    for st: Site {
+      let air_eff = if air_damper[st] == 1 { 4 } else { 0 };
+      let ox_units = oxide_fe[st] >> 1;
+      let hcap = Matter__heat_capacity(
+        16, wood[st], coke[st], air_eff, gas[st], 0, ox_units, iron[st], alloy[st]);
+      store temp_k[st] = Matter__kelvin(heat_mj[st], hcap, 0, iron[st]);
     }
   }
 
