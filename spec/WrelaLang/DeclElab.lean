@@ -324,6 +324,9 @@ def fixedSignature : String → Option (List DeclTy × DeclTy)
   | "walsh8" => some ([.fiber8 .i16], .fiber8 .i16)
   | "lane8" => some ([.fiber8 .i16,.i32], .i32)
   | "lane24" => some ([.leech24,.i32], .i32)
+  | "bvh_trace" => some (List.replicate 8 .i32, .fiber8 .i32)
+  | "bvh_occluded" => some (List.replicate 8 .i32, .i32)
+  | "gbuf_load" => some ([.i32, .i32], .fiber8 .i32)
   | _ => none
 
 def ElabEnv.signature (env : ElabEnv) (nm : String) :=

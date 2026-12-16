@@ -5,6 +5,7 @@ pub use bench_v2::bench_v2;
 mod lens;
 pub use lens::compare_spectra;
 mod observe;
+pub use observe::{run_multipass_wasm, verify_multipass};
 mod playback;
 mod replicas;
 mod sight;

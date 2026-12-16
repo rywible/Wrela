@@ -8,7 +8,7 @@
 pub use wrela_abi as abi;
 pub use wrela_abi::{CartridgeManifest, Field, ProbeEvaluator, Vec3Fix16};
 mod scanout;
-pub use scanout::Scanout;
+pub use scanout::{MultiPassScanout, Scanout};
 mod session;
 pub use session::{GpuFrame, PipelineCache, WrelaGpuSession};
 pub mod audit;

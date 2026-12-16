@@ -431,3 +431,419 @@ pub(super) fn rows(
     });
     Ok(())
 }
+
+fn same_multipass_request(shader: &Value, wasm: &Value) -> Result<(), Error> {
+    for key in [
+        "shape",
+        "multiPass",
+        "denoisePasses",
+        "denoiseStrides",
+        "bvhBankCount",
+        "authoredFilm",
+        "filmEntry",
+        "filmPlanChecked",
+        "filmStateBytes",
+        "filmStateHash",
+        "camera",
+        "width",
+        "height",
+        "format",
+        "deltaLsb",
+        "scanoutCert",
+        "viewUniform",
+        "filmHeight",
+        "eyeLimit",
+        "rotorLimit",
+    ] {
+        if shader[key].is_null() || wasm[key] != shader[key] {
+            return Err(format!("mismatched multi-pass reference field {key}").into());
+        }
+    }
+    if shader["multiPass"] != true || shader["scanoutCert"] != true || shader["deltaLsb"] != 0 {
+        return Err("expected an exact multi-pass scanout certificate".into());
+    }
+    Ok(())
+}
+
+/// Execute a compiled multi-pass Wasm32 film module (`observe_gbuf` ->
+/// N× row-banded `observe_denoise` -> `observe_tonemap`) across parallel
+/// Wasmtime instances with strict read-only world-state enforcement.
+pub fn run_multipass_wasm(
+    wasm: &OracleReply,
+    state: &[u8],
+    pose_override: Option<([i32; 3], [i32; 4])>,
+) -> Result<(Vec<u8>, Value), Error> {
+    let m = &wasm.metadata;
+    if !wasm.accepted
+        || m["multiPass"] != true
+        || m["scanoutCert"] != true
+        || m["deltaLsb"] != 0
+        || m["artifactHash"] != fnv1a_64(&wasm.artifact)
+    {
+        return Err("invalid multi-pass Wasm module".into());
+    }
+    let width = dimension(m, "width")?;
+    let height = dimension(m, "height")?;
+    let pages = m["memoryPages"]
+        .as_u64()
+        .filter(|&p| p >= 3 && p <= 32768)
+        .ok_or("invalid multi-pass memoryPages")? as usize;
+    let out_off = m["outRowOffset"]
+        .as_u64()
+        .ok_or("missing outRowOffset")? as usize;
+    let data_off = m["dataOffset"].as_u64().ok_or("missing dataOffset")? as usize;
+    let max_band_rows = m["maxBandRows"]
+        .as_u64()
+        .filter(|&r| r >= 1 && r <= height as u64)
+        .ok_or("invalid maxBandRows")? as usize;
+    let state_bytes = m["filmStateBytes"].as_u64().unwrap_or(0) as usize;
+    if state.len() != state_bytes
+        || (!state.is_empty() && m["filmStateHash"] != fnv1a_64(state))
+    {
+        return Err("multi-pass Wasm state snapshot mismatch".into());
+    }
+    let strides: Vec<u32> = m["denoiseStrides"]
+        .as_array()
+        .ok_or("missing denoiseStrides")?
+        .iter()
+        .map(|v| {
+            v.as_u64()
+                .filter(|&s| (1..=64).contains(&s))
+                .map(|s| s as u32)
+                .ok_or("invalid denoise stride")
+        })
+        .collect::<Result<_, _>>()?;
+    if strides.is_empty() || m["denoisePasses"].as_u64() != Some(strides.len() as u64) {
+        return Err("mismatched denoisePasses and denoiseStrides".into());
+    }
+    let row_gbuf_bytes = width * 32;
+    let row_rgba_bytes = width * 4;
+    if out_off + row_gbuf_bytes > data_off
+        || data_off + state.len().max(max_band_rows * row_gbuf_bytes) > pages * 65536
+    {
+        return Err("multi-pass Wasm memory layout overflow".into());
+    }
+
+    let started = Instant::now();
+    let workers = if width * height <= 32768 {
+        1
+    } else {
+        rayon::current_num_threads().min(8).min(height)
+    };
+    let host = WrelaHost::new(HostConfig {
+        max_instances: workers as u32,
+        max_memory_bytes: pages * 65536,
+        ..HostConfig::default()
+    })?;
+    let program = host.compile(&wasm.artifact)?;
+    let compile_us = started.elapsed().as_micros() as u64;
+
+    let exec_start = Instant::now();
+    let fuel_budget = 256_000_000u64 * (width as u64);
+
+    // Pass 0: observe_gbuf -> host gbuf_a (read-only state snapshot verified!)
+    let mut gbuf_a = vec![0u8; height * row_gbuf_bytes];
+    let gbuf_chunk_rows = height.div_ceil(workers);
+    let gbuf_fuels = gbuf_a
+        .par_chunks_mut(gbuf_chunk_rows * row_gbuf_bytes)
+        .enumerate()
+        .map(|(chunk_idx, dst_chunk)| -> Result<u64, String> {
+            let mut vm = program.instantiate().map_err(|e| e.to_string())?;
+            if vm.memory_bytes() != pages * 65536 {
+                return Err("unexpected multi-pass Wasm memory size".into());
+            }
+            if let Some(([ox, oy, oz], [rx, ry, rz, rw])) = pose_override {
+                let res = vm
+                    .call_args(
+                        "observe_set_camera",
+                        &[
+                            ReturnVal::I32(ox as u32),
+                            ReturnVal::I32(oy as u32),
+                            ReturnVal::I32(oz as u32),
+                            ReturnVal::I32(rx as u32),
+                            ReturnVal::I32(ry as u32),
+                            ReturnVal::I32(rz as u32),
+                            ReturnVal::I32(rw as u32),
+                        ],
+                        1_000_000,
+                    )
+                    .map_err(|e| format!("observe_set_camera: {e}"))?;
+                if res.return_val != Some(ReturnVal::I32(0)) {
+                    return Err("observe_set_camera failed".into());
+                }
+            }
+            if !state.is_empty() {
+                vm.linear_memory_mut()[data_off..data_off + state.len()].copy_from_slice(state);
+            }
+            let mut fuel = 0u64;
+            let base_y = chunk_idx * gbuf_chunk_rows;
+            for (j, dst_row) in dst_chunk.chunks_exact_mut(row_gbuf_bytes).enumerate() {
+                let y = base_y + j;
+                let res = vm
+                    .call_args("observe_gbuf", &[ReturnVal::I32(y as u32)], fuel_budget)
+                    .map_err(|e| format!("observe_gbuf row {y}: {e}"))?;
+                if res.return_val != Some(ReturnVal::I32(0)) {
+                    return Err(format!("observe_gbuf failed on row {y}"));
+                }
+                fuel += res.fuel_used;
+                dst_row.copy_from_slice(&vm.linear_memory()[out_off..out_off + row_gbuf_bytes]);
+            }
+            if !state.is_empty() && &vm.linear_memory()[data_off..data_off + state.len()] != state {
+                return Err("multi-pass Wasm observation mutated read-only world snapshot".into());
+            }
+            Ok(fuel)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let mut total_fuel: u64 = gbuf_fuels.iter().sum();
+
+    // Passes 1..N: ping-pong row-banded observe_denoise
+    let mut gbuf_b = vec![0u8; height * row_gbuf_bytes];
+    for (pass_idx, &stride) in strides.iter().enumerate() {
+        let (src_gbuf, dst_gbuf): (&[u8], &mut [u8]) = if pass_idx % 2 == 0 {
+            (&gbuf_a, &mut gbuf_b)
+        } else {
+            (&gbuf_b, &mut gbuf_a)
+        };
+        let margin = ((stride as usize) * 4).min(32);
+        let stripe_rows = if height <= max_band_rows {
+            height.div_ceil(workers)
+        } else {
+            max_band_rows.saturating_sub(2 * margin).max(1)
+        };
+        let fuels = dst_gbuf
+            .par_chunks_mut(stripe_rows * row_gbuf_bytes)
+            .enumerate()
+            .map(|(s_idx, dst_chunk)| -> Result<u64, String> {
+                let mut vm = program.instantiate().map_err(|e| e.to_string())?;
+                let y0 = s_idx * stripe_rows;
+                let out_rows = dst_chunk.len() / row_gbuf_bytes;
+                let y1 = y0 + out_rows;
+                let (band_y0, band_rows) = if height <= max_band_rows {
+                    (0usize, height)
+                } else {
+                    let b0 = y0.saturating_sub(margin);
+                    let b1 = (y1 + margin).min(height);
+                    (b0, b1 - b0)
+                };
+                if band_rows > max_band_rows {
+                    return Err("denoise band exceeded maxBandRows".into());
+                }
+                let band_bytes = band_rows * row_gbuf_bytes;
+                let band_src = &src_gbuf[band_y0 * row_gbuf_bytes..band_y0 * row_gbuf_bytes + band_bytes];
+                vm.linear_memory_mut()[data_off..data_off + band_bytes].copy_from_slice(band_src);
+                let mut fuel = 0u64;
+                for (j, dst_row) in dst_chunk.chunks_exact_mut(row_gbuf_bytes).enumerate() {
+                    let y = y0 + j;
+                    let res = vm
+                        .call_args(
+                            "observe_denoise",
+                            &[
+                                ReturnVal::I32(pass_idx as u32),
+                                ReturnVal::I32(stride),
+                                ReturnVal::I32(y as u32),
+                                ReturnVal::I32(band_y0 as u32),
+                                ReturnVal::I32(band_rows as u32),
+                            ],
+                            fuel_budget,
+                        )
+                        .map_err(|e| format!("observe_denoise p{pass_idx} row {y}: {e}"))?;
+                    if res.return_val != Some(ReturnVal::I32(0)) {
+                        return Err(format!("observe_denoise failed p{pass_idx} row {y}"));
+                    }
+                    fuel += res.fuel_used;
+                    dst_row.copy_from_slice(&vm.linear_memory()[out_off..out_off + row_gbuf_bytes]);
+                }
+                Ok(fuel)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        total_fuel += fuels.iter().sum::<u64>();
+    }
+
+    let final_gbuf: &[u8] = if strides.len() % 2 == 0 {
+        &gbuf_a
+    } else {
+        &gbuf_b
+    };
+
+    // Final Pass: row-banded observe_tonemap -> tightly packed RGB8
+    let mut rgb = vec![0u8; width * height * 3];
+    let tone_margin = 16usize;
+    let tone_stripe_rows = if height <= max_band_rows {
+        height.div_ceil(workers)
+    } else {
+        max_band_rows.saturating_sub(2 * tone_margin).max(1)
+    };
+    let tone_fuels = rgb
+        .par_chunks_mut(tone_stripe_rows * width * 3)
+        .enumerate()
+        .map(|(s_idx, dst_chunk)| -> Result<u64, String> {
+            let mut vm = program.instantiate().map_err(|e| e.to_string())?;
+            let y0 = s_idx * tone_stripe_rows;
+            let out_rows = dst_chunk.len() / (width * 3);
+            let y1 = y0 + out_rows;
+            let (band_y0, band_rows) = if height <= max_band_rows {
+                (0usize, height)
+            } else {
+                let b0 = y0.saturating_sub(tone_margin);
+                let b1 = (y1 + tone_margin).min(height);
+                (b0, b1 - b0)
+            };
+            let band_bytes = band_rows * row_gbuf_bytes;
+            let band_src =
+                &final_gbuf[band_y0 * row_gbuf_bytes..band_y0 * row_gbuf_bytes + band_bytes];
+            vm.linear_memory_mut()[data_off..data_off + band_bytes].copy_from_slice(band_src);
+            let mut fuel = 0u64;
+            for (j, dst_row) in dst_chunk.chunks_exact_mut(width * 3).enumerate() {
+                let y = y0 + j;
+                let res = vm
+                    .call_args(
+                        "observe_tonemap",
+                        &[
+                            ReturnVal::I32(y as u32),
+                            ReturnVal::I32(band_y0 as u32),
+                            ReturnVal::I32(band_rows as u32),
+                        ],
+                        fuel_budget,
+                    )
+                    .map_err(|e| format!("observe_tonemap row {y}: {e}"))?;
+                if res.return_val != Some(ReturnVal::I32(0)) {
+                    return Err(format!("observe_tonemap failed on row {y}"));
+                }
+                fuel += res.fuel_used;
+                let raw = &vm.linear_memory()[out_off..out_off + row_rgba_bytes];
+                for (x, (px, out_px)) in raw
+                    .chunks_exact(4)
+                    .zip(dst_row.chunks_exact_mut(3))
+                    .enumerate()
+                {
+                    if px[3] != 255 {
+                        return Err(format!("missing alpha in tonemap at ({x}, {y})"));
+                    }
+                    out_px.copy_from_slice(&px[..3]);
+                }
+            }
+            Ok(fuel)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    total_fuel += tone_fuels.iter().sum::<u64>();
+    let execute_us = exec_start.elapsed().as_micros() as u64;
+    let payload_hash = fnv1a_64(&rgb);
+    let report = json!({
+        "moduleHash": m["artifactHash"],
+        "wasmFunctions": m["wasmFunctions"],
+        "pagesPerInstance": pages,
+        "maxBandRows": max_band_rows,
+        "workers": workers,
+        "fuel": total_fuel,
+        "compileUs": compile_us,
+        "executeUs": execute_us,
+        "rows": height,
+        "payloadHash": payload_hash,
+    });
+    Ok((rgb, report))
+}
+
+/// Verify bit-exact (`deltaLsb == 0`) Apple M4 Metal `MultiPassScanout` against
+/// the modular multi-pass Wasmtime execution on the exact same read-only state.
+pub fn verify_multipass(
+    shader: OracleReply,
+    wasm: Option<OracleReply>,
+    state: &[u8],
+    warm_readbacks: u16,
+) -> Result<OracleReply, Error> {
+    let width = dimension(&shader.metadata, "width")?;
+    let height = dimension(&shader.metadata, "height")?;
+    if shader.metadata["filmStateBytes"] != state.len()
+        || (!state.is_empty() && shader.metadata["filmStateHash"] != fnv1a_64(state))
+    {
+        return Err("snapshot disagrees with multi-pass scanout request".into());
+    }
+    let wasm_res = if let Some(module) = wasm {
+        same_multipass_request(&shader.metadata, &module.metadata)?;
+        Some(run_multipass_wasm(&module, state, None)?)
+    } else {
+        None
+    };
+
+    let setup_start = Instant::now();
+    let ctx = GpuContext::acquire()?;
+    if !matches!(
+        ctx.info.device_type.as_str(),
+        "IntegratedGpu" | "DiscreteGpu"
+    ) {
+        return Err("multi-pass verification requires a physical GPU".into());
+    }
+    let mut pipeline =
+        wrela_gpu::MultiPassScanout::new(ctx.clone(), &shader.artifact, &shader.metadata)?;
+    if !state.is_empty() {
+        pipeline.set_snapshot(state)?;
+    }
+    let gpu_setup_us = setup_start.elapsed().as_micros() as u64;
+
+    let frame_start = Instant::now();
+    pipeline.render(None)?;
+    let bytes = pipeline.read_rgb()?;
+    let gpu_frame_us = frame_start.elapsed().as_micros() as u64;
+    if bytes.len() != width * height * 3 {
+        return Err("incomplete multi-pass GPU readback".into());
+    }
+    let fingerprint = fnv1a_64(&bytes);
+    let mut report = shader.metadata;
+    report["wasmExecuted"] = wasm_res.is_some().into();
+    if let Some((wasm_rgb, receipt)) = wasm_res {
+        compare("MultiPass Metal vs Wasmtime", &bytes, &wasm_rgb, width, 3)?;
+        if receipt["payloadHash"] != fingerprint {
+            return Err("mismatched multi-pass Wasmtime hash".into());
+        }
+        report["wasmtime"] = receipt;
+    }
+
+    if warm_readbacks != 0 {
+        let mut samples = Vec::with_capacity(usize::from(warm_readbacks));
+        let warm_start = Instant::now();
+        for _ in 0..warm_readbacks {
+            let one = Instant::now();
+            pipeline.render(None)?;
+            let frame = pipeline.read_rgb()?;
+            let read_us = one.elapsed().as_micros() as u64;
+            compare(
+                "MultiPass resident GPU vs verified frame",
+                &frame,
+                &bytes,
+                width,
+                3,
+            )?;
+            samples.push((read_us, one.elapsed().as_micros() as u64));
+        }
+        let total = warm_start.elapsed().as_micros() as u64;
+        let mut ordered: Vec<_> = samples.iter().map(|(us, _)| *us).collect();
+        ordered.sort_unstable();
+        report["warmReadbacks"] = json!({
+            "count": samples.len(),
+            "samples": samples,
+            "totalUs": total,
+            "p50Us": ordered[ordered.len().div_ceil(2) - 1],
+            "p95Us": ordered[(ordered.len() * 95).div_ceil(100) - 1],
+            "maxUs": ordered.last(),
+        });
+    }
+
+    report["shaderHash"] = report["artifactHash"].take();
+    report["artifactHash"] = fingerprint.into();
+    report["frameHash"] = fingerprint.into();
+    report["readbackFormat"] = "rgb8".into();
+    report["bytesCompared"] = bytes.len().into();
+    report["gpuSetupUs"] = gpu_setup_us.into();
+    report["gpuThroughReadbackUs"] = gpu_frame_us.into();
+    report["adapter"] = json!({
+        "name": ctx.info.name,
+        "backend": ctx.info.backend,
+        "deviceType": ctx.info.device_type,
+    });
+    Ok(OracleReply {
+        metadata: report,
+        artifact: bytes,
+        ..shader
+    })
+}
