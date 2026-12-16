@@ -291,6 +291,168 @@ def wasmRowCode (r : WordRegion) : Option (List WasmInstrV2) := do
          r.effect.ports.isEmpty && r.effect.stream.isNone)
   return wasmRegion 0 0 0 0 0 false {r with axes := 0}
 
+/-- Exact linear-scan local-slot allocator for pointwise `WordRegion` rows with
+    a linear-time active-slot soundness validator. Recycles dead SSA register
+    slots while keeping loop-carried accumulators, ordinals, and outer values
+    read inside `.carry`/`.finish` loops pinned until the outermost enclosing
+    loop exits. -/
+private def allocRowLocals (r : WordRegion) : Option (Array Nat × Nat) := Id.run do
+  let ops := r.ops.toArray
+  let n := ops.size
+  let mut loopEnd : Array Nat := Array.replicate n 0
+  let mut stack : List Nat := []
+  for i in [:n] do
+    let some op := ops[i]? | return none
+    match op with
+    | .carry _ _ _ => stack := i :: stack
+    | .finish acc _ =>
+      match stack with
+      | j :: rest =>
+        if j != acc then return none
+        loopEnd := loopEnd.set! j i
+        stack := rest
+      | [] => return none
+    | _ => pure ()
+  if !stack.isEmpty then return none
+
+  let mut lastUse : Array Nat := Array.ofFn (fun (i : Fin n) => i.val)
+  let mut enc : List (Nat × Nat) := []
+  let extendUse (lu : Array Nat) (k idx : Nat) (loops : List (Nat × Nat)) : Array Nat :=
+    if k < n then
+      let pt := loops.foldl (fun acc (j, fin) => if k ≤ j && idx ≤ fin then max acc fin else acc) idx
+      lu.set! k (max lu[k]! pt)
+    else lu
+  for i in [:n] do
+    let some op := ops[i]? | return none
+    match op with
+    | .carry init _ _ =>
+      -- Keep `init` live across `i + 1` (`.ordinal`) so `slotOf[i+1]` never aliases `slotOf[init]`.
+      lastUse := extendUse lastUse init (min (i + 1) (n - 1)) enc
+      let fin := loopEnd[i]!
+      lastUse := lastUse.set! i (max lastUse[i]! fin)
+      if i + 1 < n then
+        lastUse := lastUse.set! (i + 1) (max lastUse[i + 1]! fin)
+      enc := (i, fin) :: enc
+    | .ordinal => pure ()
+    | .finish acc next =>
+      lastUse := extendUse lastUse acc i enc
+      lastUse := extendUse lastUse next i enc
+      enc := enc.drop 1
+    | _ =>
+      for k in WordRegion.operands op do
+        lastUse := extendUse lastUse k i enc
+  for (_, k) in r.writes do
+    if k < n then lastUse := lastUse.set! k n
+  for (_, j, v) in r.effect.stores do
+    if j < n then lastUse := lastUse.set! j n
+    if v < n then lastUse := lastUse.set! v n
+  if let some g := r.effect.guardReg then
+    if g < n then lastUse := lastUse.set! g n
+
+  let mut expires : Array (List Nat) := Array.replicate (n + 1) []
+  for k in [:n] do
+    let pt := min n lastUse[k]!
+    expires := expires.set! pt (k :: expires[pt]!)
+
+  let mut slotOf : Array Nat := Array.replicate n 0
+  let mut free : List Nat := []
+  let mut nextSlot : Nat := 0
+  for i in [:n] do
+    let mut s := 0
+    match free with
+    | h :: rest =>
+      free := rest
+      s := h
+    | [] =>
+      s := nextSlot
+      nextSlot := nextSlot + 1
+    slotOf := slotOf.set! i s
+    for dead in expires[i]! do
+      free := slotOf[dead]! :: free
+
+  -- Linear-time soundness validator: verify every read sees its exact defining register
+  -- and every outer/loop-header register read inside a `.carry` loop stays intact at `.finish`.
+  let mut active : Array (Option Nat) := Array.replicate nextSlot none
+  let mut loopHeaderStack : List Nat := []
+  for i in [:n] do
+    let some op := ops[i]? | return none
+    match op with
+    | .carry init _ _ =>
+      if init ≥ n || active[slotOf[init]!]! != some init then return none
+      if i + 1 < n && (slotOf[i + 1]! == slotOf[i]! || slotOf[i + 1]! == slotOf[init]!) then
+        return none
+      loopHeaderStack := i :: loopHeaderStack
+    | .ordinal => pure ()
+    | .finish acc next =>
+      if acc ≥ n || next ≥ n ||
+          active[slotOf[acc]!]! != some acc ||
+          active[slotOf[next]!]! != some next then return none
+      match loopHeaderStack with
+      | j :: rest =>
+        if j != acc then return none
+        if j + 1 < n && active[slotOf[j + 1]!]! != some (j + 1) then return none
+        for m in [j + 2:i + 1] do
+          let some mop := ops[m]? | return none
+          for k in WordRegion.operands mop do
+            if k ≤ j then
+              if k ≥ n || active[slotOf[k]!]! != some k then return none
+        loopHeaderStack := rest
+      | [] => return none
+    | _ =>
+      for k in WordRegion.operands op do
+        if k ≥ n || active[slotOf[k]!]! != some k then return none
+    active := active.set! slotOf[i]! (some i)
+  for (_, k) in r.writes do
+    if k ≥ n || active[slotOf[k]!]! != some k then return none
+  for (_, j, v) in r.effect.stores do
+    if j ≥ n || v ≥ n || active[slotOf[j]!]! != some j || active[slotOf[v]!]! != some v then
+      return none
+  if let some g := r.effect.guardReg then
+    if g ≥ n || active[slotOf[g]!]! != some g then return none
+  return some (slotOf, nextSlot)
+
+/-- Pointwise row code with linear-scan local-slot reuse, returning `(code, maxLocalSlots)`.
+    Decouples Wasmtime's 50,000-local ceiling from total SSA operation count while
+    preserving exact word-for-word semantics. -/
+def wasmRowCodeCompact (r : WordRegion) : Option (List WasmInstrV2 × Nat) := do
+  guard (controlOK r && r.wellScoped && r.card > 0 && r.card ≤ 8192 &&
+         r.always && !r.copyBack && r.axes ≤ 1 && r.topology.isNone &&
+         r.holds.isEmpty && r.effect.ports.isEmpty && r.effect.stream.isNone)
+  let (slotOf, maxSlots) ← allocRowLocals r
+  guard (2 + maxSlots < 50000)
+  let loc (k : Nat) : Nat := 2 + slotOf.getD k k
+  let getS (k : Nat) : WasmInstrV2 := .localGet (loc k)
+  let opCode : WordOp → List WasmInstrV2
+    | .literal n => [.i32Const (BitVec.ofNat 32 n).toInt]
+    | .carry .. | .ordinal | .finish .. => []
+    | .lane => [.localGet 1]
+    | .axis i => [.localGet i]
+    | .port addr reg => [getS reg, .i32Const 2, .i32Shl, .i32Load 2 addr.absolute]
+    | .gather off reg => [getS reg, .i32Const 2, .i32Shl, .i32Load 2 off]
+    | .load off => [.localGet 1, .i32Const 2, .i32Shl, .i32Load 2 off]
+    | .binary op signed a b =>
+      if op = .udiv then [getS a, getS b, .i32Const 1, getS b, .select, .i32DivU]
+      else [getS a, getS b, wasmBin signed op]
+    | .choose c yes no => [getS yes, getS no, getS c, .select]
+  let instructions ← structured r.ops
+    (fun op i => opCode op ++ [.localSet (loc i)])
+    (fun init n stop j next result body =>
+      let again := if stop then [getS j, .i32Const 0, .i32GeS, .i32And] else []
+      let inner := WasmInstrV2.loop (body ++ [getS next, .localSet (loc j),
+        getS (j + 1), .i32Const 1, .i32Add, .localTee (loc (j + 1)), .i32Const n, .i32LtU] ++
+        again ++ [.brIf 0])
+      let gated := if stop then [getS j, .i32Const 0, .i32GeS, .ifElse [inner] []] else [inner]
+      [getS init, .localSet (loc j), .i32Const 0, .localSet (loc (j + 1))] ++ gated ++
+        [getS j, .localSet (loc result)])
+  let stores := r.writes.flatMap fun (off, i) =>
+    [WasmInstrV2.localGet 1, .i32Const 2, .i32Shl, getS i, .i32Store 2 off]
+  let commits := stores ++ r.effect.stores.flatMap fun (off, j, v) =>
+    [getS j, .i32Const 2, .i32Shl, getS v, .i32Store 2 off]
+  let commits := match r.effect.guardReg with
+    | none => commits
+    | some i => [getS i, .ifElse commits []]
+  return (wasmGate r (laneLoop 0 1 r.card (instructions ++ commits)), maxSlots)
+
 /-- Reject orphaned or reordered commits before changing scratch from
     final values to deltas. Every output must have exactly one writer. -/
 def pairedGathers : List WordRegion → Bool

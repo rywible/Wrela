@@ -198,6 +198,7 @@ pub(super) fn run_wasm(
         .collect::<Result<Vec<_>, _>>()?;
     let elapsed = execute.elapsed().as_micros() as u64;
     let report = json!({"moduleHash":m["artifactHash"],"rowBytes":row,"pagesPerInstance":pages,"rowPages":row_pages,"snapshotPages":state_pages,
+        "wasmLocals":m["wasmLocals"],
         "instances":fuels.len(), "fuel":fuels.iter().sum::<u64>(),"compileUs":compiled,
         "executeUs":elapsed, "rows":height, "payloadHash":fnv1a_64(&bytes),
         "binaryRoundtrip":m["binaryRoundtrip"],"executionProof":m["wasmExecutionProof"]});
