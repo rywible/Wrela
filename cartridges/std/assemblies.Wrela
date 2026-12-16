@@ -1,0 +1,279 @@
+// Phase 40 sec 3.5.2 & W4/W5/W8/W9: Open-ended constructed mechanisms, instruments,
+// calibrated lifts, active conduit jumps, two-layer thermal geometry, stateful
+// mechanical counters, and ecological decay accounting.
+//
+// Zero name-keyed machine lookup: every behavior derives strictly from physical
+// contacts, geometry, material state, paid work, and S3/S4 conservation laws.
+module Assemblies {
+  // ============================================================================
+  // W4. Conservative Midpoint Spring-Mass-Valve Fixture
+  // ============================================================================
+  // Scaled energy ledger E2 = 2 * E = k * x^2 + m * v^2 (exact integer, zero division loss).
+  // Interval force F = -k * (x + x') / 2 satisfies F * (x' - x) = U(x) - U(x') identically.
+  // For exact integer midpoint step with m > 0, k >= 0, dt = 2 (half-step = 1):
+  //   (m + k) * v' = (m - k) * v - 2 * k * x
+  //   x' = x + (v + v')
+  // Check exact algebra:
+  //   m * (v' - v) = -k * (2*x + v + v') = -k * (x + x') = 2 * F
+  //   (x' - x) = (v + v') => m*(v'^2 - v^2) = -k*(x'^2 - x^2) => k*x'^2 + m*v'^2 = k*x^2 + m*v^2!
+  // Integer division residual is captured in an explicit conservative residual store so
+  // total energy E2_total = k*x^2 + m*v^2 + residual_e2 + dissipated_e2 is EXACTLY conserved.
+
+  step spring_e2(k: i32, x: i32, m: i32, v: i32) -> i32 {
+    k * x * x + m * v * v
+  }
+
+  step spring_next_v(k: i32, m: i32, x: i32, v: i32, damping_q8: i32) -> i32 {
+    if m <= 0 || k < 0 { v } else {
+      let raw_v = ((m - k) * v - 2 * k * x) / (m + k);
+      if damping_q8 <= 0 {
+        raw_v
+      } else {
+        let damp = clamp(damping_q8, 0, 256);
+        let drag = (raw_v * damp) / 256;
+        raw_v - drag
+      }
+    }
+  }
+
+  step spring_next_x(x: i32, v: i32, v_next: i32) -> i32 {
+    x + v + v_next
+  }
+
+  // Exact midpoint interval force (2 * F = -k * (x + x')).
+  step spring_force2(k: i32, x: i32, x_next: i32) -> i32 {
+    0 - k * (x + x_next)
+  }
+
+  // Contact-driven valve coupled to spring position through configurable leverage (lever_num / lever_den)
+  // and orientation sign in {-1, +1}. Rearranging sign or leverage changes actuation threshold physically.
+  step valve_open(x: i32, sign: i32, lever_num: i32, lever_den: i32, threshold: i32) -> i32 {
+    if lever_den <= 0 { 0 } else {
+      let dir = if sign < 0 { -1 } else { 1 };
+      let actuated = (dir * x * lever_num) / lever_den;
+      if actuated >= threshold { 1 } else { 0 }
+    }
+  }
+
+  // ============================================================================
+  // W4. Calibrated Water Lift (useful_work = mass * gravity * height)
+  // ============================================================================
+  // Units: mass in kg, gravity in m/s^2 (test g = 10), height in m, work in J.
+  // Gearing (gear_num / gear_den) determines max liftable mass per stroke from input torque/work,
+  // while efficiency_q8 models real mechanical losses (e.g. 160 J in -> 100 J useful + 60 J loss).
+
+  step lift_useful_j(mass_kg: i32, gravity: i32, height_m: i32) -> i32 {
+    if mass_kg <= 0 || gravity <= 0 || height_m <= 0 { 0 } else {
+      mass_kg * gravity * height_m
+    }
+  }
+
+  step lift_delivered_kg(work_in_j: i32, efficiency_q8: i32, gear_num: i32, gear_den: i32,
+                         gravity: i32, height_m: i32, reservoir_kg: i32) -> i32 {
+    if work_in_j <= 0 || gravity <= 0 || height_m <= 0 || reservoir_kg <= 0 || gear_num <= 0 || gear_den <= 0 {
+      0
+    } else {
+      let eff = clamp(efficiency_q8, 0, 256);
+      let net_j = (work_in_j * eff) >> 8;
+      let per_kg_j = gravity * height_m;
+      let by_energy = net_j / per_kg_j;
+      // Mechanical gear ratio caps peak lifted load per stroke (higher ratio = more torque, smaller stroke cap)
+      let stroke_cap = clamp((8 * gear_num) / gear_den, 1, 1000);
+      min(min(by_energy, stroke_cap), reservoir_kg)
+    }
+  }
+
+  step lift_dissipated_j(work_in_j: i32, delivered_kg: i32, gravity: i32, height_m: i32, stored_delta_j: i32) -> i32 {
+    let useful = lift_useful_j(delivered_kg, gravity, height_m);
+    work_in_j - useful - stored_delta_j
+  }
+
+  // ============================================================================
+  // W5. Active Conduit Jump Law (Eager Queue vs. Prefix-Sum Run-Length Jump)
+  // ============================================================================
+  // Sealed conduit of fixed travel delay d >= 1 ticks.
+  // At tick t: deliver u[t - d] (if sink has capacity), admit u[t] (bounded by source & capacity).
+  // Prefix sum P(t) = sum_{0 <= s < t} u[s] yields:
+  //   stock B[t] = P(t) - P(t - d)
+  //   delivered over [t, t + n) = P(t + n - d) - P(t - d)
+  // Breakpoint guard detects full sink, mid-route opening, or speed change, forcing safe split.
+
+  step conduit_admit(source_avail: i32, requested: i32, conduit_cap: i32, stock_after_delivery: i32, sealed: i32) -> i32 {
+    if sealed == 0 || source_avail <= 0 || requested <= 0 || conduit_cap <= stock_after_delivery {
+      0
+    } else {
+      min(min(source_avail, requested), conduit_cap - stock_after_delivery)
+    }
+  }
+
+  step conduit_deliver(arriving: i32, sink_free: i32) -> i32 {
+    if arriving <= 0 || sink_free <= 0 { 0 } else { min(arriving, sink_free) }
+  }
+
+  // Affine run-length prefix sum P(t) for a piecewise-constant input stream:
+  // rate0 on [0, t_switch), rate1 on [t_switch, inf).
+  step conduit_prefix_sum(t: i32, rate0: i32, t_switch: i32, rate1: i32) -> i32 {
+    if t <= 0 { 0 } else {
+      if t <= t_switch {
+        t * rate0
+      } else {
+        t_switch * rate0 + (t - t_switch) * rate1
+      }
+    }
+  }
+
+  step conduit_jump_stock(t: i32, lag: i32, rate0: i32, t_switch: i32, rate1: i32) -> i32 {
+    conduit_prefix_sum(t, rate0, t_switch, rate1) - conduit_prefix_sum(t - lag, rate0, t_switch, rate1)
+  }
+
+  step conduit_jump_delivered(t_start: i32, steps: i32, lag: i32, rate0: i32, t_switch: i32, rate1: i32) -> i32 {
+    conduit_prefix_sum(t_start + steps - lag, rate0, t_switch, rate1)
+      - conduit_prefix_sum(t_start - lag, rate0, t_switch, rate1)
+  }
+
+  // Returns 1 iff jump is admissible across [t_start, t_start + steps) without hitting a sink cap,
+  // mid-route opening, or velocity change breakpoint.
+  step conduit_jump_admissible(sealed: i32, speed_changed: i32, max_arrival: i32, sink_free: i32) -> i32 {
+    if sealed != 0 && speed_changed == 0 && max_arrival <= sink_free { 1 } else { 0 }
+  }
+
+  // ============================================================================
+  // W8. Two-Layer Thermal Geometry Fixture (Series vs. Parallel, Same Inventory)
+  // ============================================================================
+  // Equal-footprint series:  q_series   = A * dT / (d1/k1 + d2/k2 + r_contact)
+  //                                     = (A * dT * k1 * k2) / (d1*k2 + d2*k1 + r_contact*k1*k2)
+  // Same-inventory parallel: d = d1 + d2, A1 = A * d1 / d, A2 = A * d2 / d
+  //                          q_parallel = (A1*k1 + A2*k2) * dT / d
+  //                                     = A * dT * (d1*k1 + d2*k2) / (d * d)
+  // (With contact resistance r_contact > 0 on parallel, both layers see parallel contact gap).
+
+  step thermal_series_rate(area: i32, delta_t: i32, d1: i32, k1: i32, d2: i32, k2: i32, r_contact: i32) -> i32 {
+    if area <= 0 || delta_t <= 0 || d1 <= 0 || d2 <= 0 || k1 <= 0 || k2 <= 0 {
+      0
+    } else {
+      let denom = d1 * k2 + d2 * k1 + max(0, r_contact) * k1 * k2;
+      if denom <= 0 { 0 } else { (area * delta_t * k1 * k2) / denom }
+    }
+  }
+
+  step thermal_parallel_rate(area: i32, delta_t: i32, d1: i32, k1: i32, d2: i32, k2: i32, r_contact: i32) -> i32 {
+    let d = d1 + d2;
+    if area <= 0 || delta_t <= 0 || d1 <= 0 || d2 <= 0 || d <= 0 {
+      0
+    } else {
+      // Same volume per constituent: A1 = A*d1/d, A2 = A*d2/d, path length = d.
+      let eff_k1 = if k1 <= 0 { 0 } else { (k1 * d) / max(1, d + max(0, r_contact) * k1) };
+      let eff_k2 = if k2 <= 0 { 0 } else { (k2 * d) / max(1, d + max(0, r_contact) * k2) };
+      let num = area * delta_t * (d1 * eff_k1 + d2 * eff_k2);
+      num / (d * d)
+    }
+  }
+
+  // ============================================================================
+  // W8. Metrology Instruments & S4 Sham / Damaged Controls
+  // ============================================================================
+  // Beam balance compares hidden mass `m_hidden` against reference mass `m_ref`
+  // strictly through mechanical torque on a physical beam -> pointer angle output.
+  // Physical state parameters (ZERO name-keyed shortcuts):
+  //   pivot_free: 1 = intact fulcrum, 0 = seized/pinned sham pivot
+  //   pan_linked: 1 = pan coupled to beam, 0 = disconnected sham pan
+  //   arm_left, arm_right: beam arm lengths in mm (equal = calibrated; unequal = miscalibrated/bent)
+  //   pivot_friction: torque deadband (high friction = damaged/sticky balance)
+
+  step balance_pointer(m_hidden: i32, m_ref: i32, arm_left: i32, arm_right: i32,
+                       pivot_free: i32, pan_linked: i32, pivot_friction: i32) -> i32 {
+    if pivot_free == 0 || pan_linked == 0 || arm_left <= 0 || arm_right <= 0 {
+      0
+    } else {
+      let torque = m_hidden * arm_left - m_ref * arm_right;
+      let fric = max(0, pivot_friction);
+      if torque > fric {
+        clamp((torque - fric) / max(1, arm_right), 1, 1000)
+      } else {
+        if torque < (0 - fric) {
+          clamp((torque + fric) / max(1, arm_right), -1000, -1)
+        } else { 0 }
+      }
+    }
+  }
+
+  // Thermoscope expansion reading (mm * 10): expands from physical thermal column height
+  // only when bulb_sealed != 0 and stem_intact != 0; sham/cracked bulb reads 0 regardless of temp.
+  step thermoscope_reading(temp_k: i32, ref_temp_k: i32, bulb_sealed: i32, stem_intact: i32, bias: i32) -> i32 {
+    if bulb_sealed == 0 || stem_intact == 0 {
+      0
+    } else {
+      clamp((temp_k - ref_temp_k) + bias, -1000, 1000)
+    }
+  }
+
+  // ============================================================================
+  // W8. Mechanical Stateful Counter & Conditional Routing (Programmable Contacts)
+  // ============================================================================
+  // Pure mechanical escapement + pin-drum instruction wheel + conditional diverter gate.
+  // Executes ONE mechanical step iff drive_mj >= step_cost and link_intact != 0 and halt == 0.
+  // Instruction encoding per 4-bit slot in 16-bit pin_drum (4 instructions, pc in 0..3):
+  //   op 0: HALT (latch stop cam)
+  //   op 1: INC_A (advance ratchet wheel A by +1)
+  //   op 2: ADD_B_A (transfer gear: B += A)
+  //   op 3: BR_A_LT_LIMIT (if A < limit, reset pc = 0 else advance pc + 1)
+  //   op 4: ROUTE_EVEN_A (set physical diverter gate = 1 if (A & 1) == 0 else 2, advance pc)
+  // Two independent programs run on the EXACT same unchanged mechanism simply by setting pin_drum!
+
+  step counter_op(pin_drum: i32, pc: i32) -> i32 {
+    let shift = clamp(pc, 0, 3) * 4;
+    (pin_drum >> shift) & 15
+  }
+
+  step counter_can_step(drive_mj: i32, step_cost_mj: i32, link_intact: i32, halted: i32) -> i32 {
+    if drive_mj >= step_cost_mj && step_cost_mj > 0 && link_intact != 0 && halted == 0 { 1 } else { 0 }
+  }
+
+  step counter_next_a(reg_a: i32, op: i32, is_active: i32) -> i32 {
+    if is_active != 0 && op == 1 { reg_a + 1 } else { reg_a }
+  }
+
+  step counter_next_b(reg_a: i32, reg_b: i32, op: i32, is_active: i32) -> i32 {
+    if is_active != 0 && op == 2 { reg_b + reg_a } else { reg_b }
+  }
+
+  step counter_next_gate(reg_a: i32, gate: i32, op: i32, is_active: i32) -> i32 {
+    if is_active != 0 && op == 4 {
+      if (reg_a & 1) == 0 { 1 } else { 2 }
+    } else { gate }
+  }
+
+  step counter_next_pc(pc: i32, reg_a: i32, limit: i32, op: i32, is_active: i32) -> i32 {
+    if is_active == 0 { pc } else {
+      if op == 0 { pc } else {
+        if op == 3 {
+          if reg_a < limit { 0 } else { (pc + 1) & 3 }
+        } else {
+          (pc + 1) & 3
+        }
+      }
+    }
+  }
+
+  step counter_next_halt(halted: i32, op: i32, is_active: i32) -> i32 {
+    if halted != 0 { 1 } else { if is_active != 0 && op == 0 { 1 } else { 0 } }
+  }
+
+  // ============================================================================
+  // W9. Conserved Ecological Weathering & Succession Accounting
+  // ============================================================================
+  // Abandoned works weather under moisture/frost, transferring mass conservatively
+  // from structure_mass -> soil_debris (0 mass lost). Regrowth transfers soil_nutrient -> plant_biomass.
+
+  step weathering_transfer(structure_mass: i32, moisture: i32, maintained: i32) -> i32 {
+    if maintained != 0 || structure_mass <= 0 || moisture <= 0 { 0 } else {
+      min(structure_mass, clamp(moisture / 4, 1, 8))
+    }
+  }
+
+  step succession_uptake(soil_nutrient: i32, moisture: i32, light: i32, corridor_open: i32) -> i32 {
+    if corridor_open == 0 || soil_nutrient <= 0 || moisture <= 0 || light <= 0 { 0 } else {
+      min(soil_nutrient, clamp(min(moisture, light) / 8, 1, 6))
+    }
+  }
+}
