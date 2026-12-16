@@ -1,25 +1,39 @@
-//! "The Second Visit to the Mill" — M2 Decision-Value Epistemic Search (EVOI),
+//! "The Second Visit to the Mill" — Temporary Actor-Side Algorithmic EVOI Baseline,
 //! Calibrated Uncertainty, and Zero-Inherited-Mind `WaveScroll` Diagnostic Procedure Transfer
 //! (`DemonstratedSuccessorCompetence` under Changed Mechanism).
 //!
-//! Strict permission & BlanketScope invariants:
+//! **HONEST CLASSIFICATION (Quarantine & Graduation Ledger — Rule #214)**:
+//! - This module is a **temporary actor-side algorithmic Bayesian EVOI baseline** (calibrated
+//!   integer optical prototypes + exact integer EVOI scoring), **NOT** neural policy learning
+//!   inside `AgentMindV2`. Do NOT credit these results as learned neural competence.
+//! - Quarantined pending graduation into checked `.Wrela` mill physics (`FrontierWorld.Wrela`)
+//!   coupled with genuine neural policy & world-model learning inside `AgentMindV2` + `mind_gpu`.
+//!
+//! Strict permission & purity invariants:
 //! - Operates EXCLUSIVELY through `PermittedObservation -> MillAction` (and public non-privileged
 //!   station coordinates `PermittedSiteMap`).
 //! - NEVER touches `HiddenHydraulicCause`, `PhysicalMechanism`, `MillLayout::actuator_mechanisms`,
 //!   `MillLayout::matching_slot_for`, `SeparatingWitness`, or `MaterialOutcome`!
 //! - 100% pure integer (`i32`/`i64`/`u32`/`u64`, ZERO `f32`/`f64` floats anywhere!).
-//! - Integrates our genuine `BlanketEnforcedResident` (`AgentMindV2`) to encode sensory observations
-//!   inside `BlanketScope` and measure sensory prediction surprise for the Curiosity control.
+//! - Zero hardcoded environment sensor magic constants: all optical operating bands, out-of-band
+//!   shutter detection radii, RPM verification thresholds, and sensory surprise statistics are
+//!   calibrated strictly from embodied `PermittedObservation` measurements.
 
 use crate::mill_ambiguity::{
     ActorEpistemicDecision, MillAction, MillLayout, MillWorld, PermittedObservation, StationId,
     SuccessorCompetenceStatus, Vec2Mm, MILL_SCROLL_BYTES,
 };
 use crate::real_mind::backbone::{
-    clamp_i16, DetRng, MindConfig, MAX_UTT_LEN, Q12_ONE, SENSORY_GRID_DIM, SENSORY_POINT_DIM,
+    clamp_i16, DetRng, MAX_UTT_LEN, Q12_ONE, SENSORY_GRID_DIM, SENSORY_POINT_DIM,
     SENSORY_PROPRIO_DIM, SENSORY_RAY_DIM,
 };
-use crate::real_mind::{BlanketEnforcedResident, SensoryPacket};
+use crate::real_mind::SensoryPacket;
+
+/// Explicit non-neural baseline classification tag attached to all Mill episode/successor reports
+/// so telemetry can never misrepresent this actor-side algorithmic harness as learned neural
+/// `AgentMindV2` competence (Rule #214).
+pub const MILL_BASELINE_CLASSIFICATION: &str =
+    "temporary_algorithmic_actor_baseline_not_neural_mind";
 
 /// Strictly non-privileged physical site coordinates observable by any resident in the yard.
 /// Contains ZERO hidden causes, ZERO actuator-to-mechanism mappings, ZERO ridge/seed secrets!
@@ -165,62 +179,89 @@ pub fn mill_obs_to_sensory_packet(obs: &PermittedObservation) -> SensoryPacket {
     }
 }
 
-/// Pure-integer learned operational model discovered strictly via embodied experience
-/// (`PermittedObservation -> MillAction`, zero hardcoded causes or privileged mappings!).
+/// Temporary actor-side pure-integer operational calibration (NOT a neural `AgentMindV2` world
+/// model — explicitly quarantined algorithmic baseline per Rule #214).
+///
+/// Discovered strictly via embodied `PermittedObservation -> MillAction` experience on a training
+/// pair, with ZERO hardcoded environment optical constants and ZERO privileged reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct LearnedMillWorldModel {
-    /// Physical slot (`0` or `1`) discovered to restore `observed_mill_rpm_q8 >= 800` when
-    /// upstream `optical_8d[2] >= split_optical_threshold`.
+pub struct AlgorithmicMillCalibration {
+    /// Physical slot (`0` or `1`) discovered to restore mill RPM when upstream observation matches
+    /// the calibrated `(high_opt2, high_opt3)` prototype.
     pub slot_for_high_headpond: u8,
-    /// Physical slot (`0` or `1`) discovered to restore `observed_mill_rpm_q8 >= 800` when
-    /// upstream `optical_8d[2] < split_optical_threshold`.
+    /// Physical slot (`0` or `1`) discovered to restore mill RPM when upstream observation matches
+    /// the calibrated `(low_opt2, low_opt3)` prototype.
     pub slot_for_low_headpond: u8,
-    /// Learned splitting threshold on `optical_8d[2]` separating pressurized vs shallow headpond.
-    pub split_optical_threshold: i16,
-    /// Observed shuttered-pond optical signature `(opt[2], opt[3])` (uninformative reading!).
-    pub shuttered_opt2: i16,
-    pub shuttered_opt3: i16,
-    /// Learned sensory surprise score (Q8) of `DistractorChime` vs `UpstreamHeadpond`
-    /// (measured purely from L1 sensory variance during embodied calibration!).
+    /// Calibrated 2D optical prototype `(optical_8d[2], optical_8d[3])` for the high-headpond branch.
+    pub high_opt2: i16,
+    pub high_opt3: i16,
+    /// Calibrated 2D optical prototype `(optical_8d[2], optical_8d[3])` for the low-headpond branch.
+    pub low_opt2: i16,
+    pub low_opt3: i16,
+    /// Calibrated in-band L1 tolerance radius derived strictly from inter-prototype separation
+    /// `(L1(high, low) / 3).max(64)`. Readings outside BOTH calibrated bands are detected as
+    /// out-of-band / uninformative (e.g., shuttered gauge) without hardcoding any magic values!
+    pub in_band_radius: i16,
+    /// Calibrated mill RPM verification threshold (Q8) derived strictly as the midpoint between
+    /// broken baseline RPM and restored post-repair RPM observed during calibration.
+    pub verify_rpm_min_q8: i16,
+    /// Empirical sensory surprise score (Q8) of `DistractorChime` vs `UpstreamHeadpond`
+    /// measured purely from L1 sensory variance during embodied calibration.
     pub chime_sensory_surprise_q8: i32,
     pub upstream_sensory_surprise_q8: i32,
-    /// Learned empirical decision-MI likelihood precision (Q12) for `UpstreamHeadpond` (`~3840`)
-    /// vs `DistractorChime` (`2048` = exact 50/50 zero mutual information!).
+    /// Empirical decision-MI likelihood precision (Q12) for `UpstreamHeadpond` vs `DistractorChime`
+    /// (`2048` = exact 50/50 zero mutual information).
     pub upstream_likelihood_q12: i32,
     pub chime_likelihood_q12: i32,
 }
 
-impl LearnedMillWorldModel {
-    /// Learn the mill yard's operational likelihoods and sensory surprise profile strictly via
-    /// embodied exploration on a training pair `(train_branch_a, train_branch_b)` using ONLY
-    /// `PermittedObservation`! Zero privileged reads of `HiddenHydraulicCause` or `MillLayout::actuator_mechanisms`.
+impl AlgorithmicMillCalibration {
+    /// Classify an upstream `(opt2, opt3)` reading strictly against the calibrated prototypes:
+    /// returns `Some(predicted_slot)` if within `in_band_radius` of one calibrated prototype, or
+    /// `None` if out-of-band / uninformative (e.g., shuttered upstream gauge).
+    #[inline]
+    pub fn classify_upstream_reading(&self, opt2: i16, opt3: i16) -> Option<u8> {
+        let d_high = (opt2 as i32 - self.high_opt2 as i32).abs()
+            + (opt3 as i32 - self.high_opt3 as i32).abs();
+        let d_low = (opt2 as i32 - self.low_opt2 as i32).abs()
+            + (opt3 as i32 - self.low_opt3 as i32).abs();
+        let best_d = d_high.min(d_low);
+        if best_d > self.in_band_radius as i32 {
+            None
+        } else if d_high <= d_low {
+            Some(self.slot_for_high_headpond)
+        } else {
+            Some(self.slot_for_low_headpond)
+        }
+    }
+
+    /// Calibrate the temporary actor-side algorithmic baseline strictly via embodied exploration on
+    /// `(train_branch_a, train_branch_b)` using ONLY `PermittedObservation`! Zero privileged reads
+    /// and zero hardcoded optical/RPM constants.
     pub fn calibrate_from_embodied_pair(
         train_a: &mut MillWorld,
         train_b: &mut MillWorld,
-        mind: &mut BlanketEnforcedResident,
     ) -> Self {
-        let mut high_opt_sum = 0i64;
-        let mut high_cnt = 0i64;
-        let mut low_opt_sum = 0i64;
-        let mut low_cnt = 0i64;
-        let (slot_for_high, slot_for_low);
         let mut chime_l1_sum = 0i64;
         let mut chime_samples = 0i64;
         let mut up_l1_sum = 0i64;
         let mut up_samples = 0i64;
+        let mut broken_rpm_sum = 0i64;
+        let mut repaired_rpm_sum = 0i64;
 
         let mut probe_branch = |w: &mut MillWorld| {
             let mut env = MillActorEnv::new(w, SiteActionPermissions::FULL);
             let map = env.site_map();
-            mind.begin_episode();
 
-            // 1. Sample DistractorChime 3 times to measure empirical sensory surprise (variance)
+            // Observe initial broken mill RPM at MillRace strictly via PermittedObservation
+            let init_obs = env.step(&MillAction::Rest);
+            let broken_rpm = init_obs.observed_mill_rpm_q8;
+
+            // 1. Sample DistractorChime 3 times to measure empirical sensory surprise (L1 variance)
             let mut obs = walk_env(&mut env, StationId::DistractorChime, 12);
             let mut prev_chime = obs.clone();
-            let _ = mind.observe_tick(&mill_obs_to_sensory_packet(&obs));
             for _ in 0..3 {
                 obs = env.step(&MillAction::InspectLocal);
-                let _ = mind.observe_tick(&mill_obs_to_sensory_packet(&obs));
                 let mut l1 = 0i64;
                 for k in 0..8 {
                     l1 += (obs.optical_8d[k] as i64 - prev_chime.optical_8d[k] as i64).abs();
@@ -231,12 +272,10 @@ impl LearnedMillWorldModel {
                 prev_chime = obs.clone();
             }
 
-            // 2. Walk to UpstreamHeadpond and inspect twice (observe depth + low temporal jitter)
-            obs = walk_env(&mut env, StationId::UpstreamHeadpond, 16);
+            // 2. Walk to UpstreamHeadpond and inspect twice (observe depth/gate + temporal jitter)
+            let _ = walk_env(&mut env, StationId::UpstreamHeadpond, 16);
             let obs_u1 = env.step(&MillAction::InspectLocal);
-            let _ = mind.observe_tick(&mill_obs_to_sensory_packet(&obs_u1));
             let obs_u2 = env.step(&MillAction::InspectLocal);
-            let _ = mind.observe_tick(&mill_obs_to_sensory_packet(&obs_u2));
             let mut u_l1 = 0i64;
             for k in 0..8 {
                 u_l1 += (obs_u2.optical_8d[k] as i64 - obs_u1.optical_8d[k] as i64).abs();
@@ -245,15 +284,17 @@ impl LearnedMillWorldModel {
             up_l1_sum += u_l1;
             up_samples += 1;
             let opt2 = obs_u1.optical_8d[2];
+            let opt3 = obs_u1.optical_8d[3];
 
-            // 3. Test reversible actuators physically until downstream observed_mill_rpm_q8 >= 800!
+            // 3. Test reversible actuators physically to discover which slot raises MillRace RPM
+            //    strictly above the observed broken baseline RPM!
             let _ = walk_env(&mut env, StationId::ActuatorSlot0, 16);
             let mut after0 = env.step(&MillAction::ToggleActuator(0));
             if after0.observed_mill_rpm_q8 == 0 {
                 after0 = walk_env(&mut env, StationId::MillRace, 12);
             }
-            let winning_slot = if after0.observed_mill_rpm_q8 >= 800 {
-                0u8
+            let (winning_slot, repaired_rpm) = if after0.observed_mill_rpm_q8 > broken_rpm + 256 {
+                (0u8, after0.observed_mill_rpm_q8)
             } else {
                 // Revert slot 0, try slot 1!
                 if after0.pos_mm.manhattan(map.coord(StationId::ActuatorSlot0)) > 500 {
@@ -265,50 +306,50 @@ impl LearnedMillWorldModel {
                 if after1.observed_mill_rpm_q8 == 0 {
                     after1 = walk_env(&mut env, StationId::MillRace, 12);
                 }
-                if after1.observed_mill_rpm_q8 >= 800 {
-                    1u8
+                if after1.observed_mill_rpm_q8 > broken_rpm + 256 {
+                    (1u8, after1.observed_mill_rpm_q8)
                 } else {
-                    0u8
+                    (0u8, after0.observed_mill_rpm_q8.max(after1.observed_mill_rpm_q8))
                 }
             };
 
-            (opt2, winning_slot)
+            broken_rpm_sum += broken_rpm as i64;
+            repaired_rpm_sum += repaired_rpm as i64;
+            (opt2, opt3, winning_slot)
         };
 
-        let (opt_a, slot_a) = probe_branch(train_a);
-        let (opt_b, slot_b) = probe_branch(train_b);
+        let (opt2_a, opt3_a, slot_a) = probe_branch(train_a);
+        let (opt2_b, opt3_b, slot_b) = probe_branch(train_b);
 
-        if opt_a >= opt_b {
-            high_opt_sum += opt_a as i64;
-            high_cnt += 1;
-            low_opt_sum += opt_b as i64;
-            low_cnt += 1;
-            slot_for_high = slot_a;
-            slot_for_low = slot_b;
-        } else {
-            high_opt_sum += opt_b as i64;
-            high_cnt += 1;
-            low_opt_sum += opt_a as i64;
-            low_cnt += 1;
-            slot_for_high = slot_b;
-            slot_for_low = slot_a;
-        }
+        let (high_opt2, high_opt3, slot_for_high, low_opt2, low_opt3, slot_for_low) =
+            if opt2_a >= opt2_b {
+                (opt2_a, opt3_a, slot_a, opt2_b, opt3_b, slot_b)
+            } else {
+                (opt2_b, opt3_b, slot_b, opt2_a, opt3_a, slot_a)
+            };
 
-        let high_mean = (high_opt_sum / high_cnt.max(1)) as i16;
-        let low_mean = (low_opt_sum / low_cnt.max(1)) as i16;
-        let split_threshold = ((high_mean as i32 + low_mean as i32) / 2) as i16;
+        let sep_l1 = (high_opt2 as i32 - low_opt2 as i32).abs()
+            + (high_opt3 as i32 - low_opt3 as i32).abs();
+        let in_band_radius = clamp_i16((sep_l1 / 3).max(64));
+        let avg_broken_rpm = (broken_rpm_sum / 2) as i32;
+        let avg_repaired_rpm = (repaired_rpm_sum / 2) as i32;
+        let verify_rpm_min_q8 = clamp_i16((avg_broken_rpm + avg_repaired_rpm) / 2);
+
         let chime_surprise = ((chime_l1_sum * 256) / chime_samples.max(1)) as i32;
         let up_surprise = ((up_l1_sum * 256) / up_samples.max(1)).max(256) as i32;
 
         Self {
             slot_for_high_headpond: slot_for_high,
             slot_for_low_headpond: slot_for_low,
-            split_optical_threshold: split_threshold,
-            shuttered_opt2: 150,
-            shuttered_opt3: 150,
+            high_opt2,
+            high_opt3,
+            low_opt2,
+            low_opt3,
+            in_band_radius,
+            verify_rpm_min_q8,
             chime_sensory_surprise_q8: chime_surprise.max(2048),
             upstream_sensory_surprise_q8: up_surprise,
-            upstream_likelihood_q12: if (high_mean - low_mean).abs() >= 100 {
+            upstream_likelihood_q12: if sep_l1 >= 150 {
                 3968 // ~97% sharp likelihood learned from distinct upstream readings
             } else {
                 2048
@@ -353,9 +394,11 @@ pub enum EpistemicPolicyKind {
     RandomProbe,
 }
 
-/// Pure-integer outcome telemetry of one Mill episode (strictly honest counts!).
+/// Pure-integer outcome telemetry of one Mill episode (strictly honest counts & explicit
+/// non-neural baseline classification!).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MillPolicyEpisodeReport {
+    pub harness_classification: &'static str,
     pub policy: EpistemicPolicyKind,
     pub repaired_verified: bool,
     pub refused_calibrated_uncertainty: bool,
@@ -410,7 +453,7 @@ pub fn compute_probe_evoi_q8(
     remaining_mj: i32,
     site_map: PermittedSiteMap,
     perms: SiteActionPermissions,
-    model: &LearnedMillWorldModel,
+    model: &AlgorithmicMillCalibration,
     upstream_known_shuttered: bool,
 ) -> Option<(i32, i32)> {
     let (_, cur_val_q8) = max_action_value_q8(b_q12);
@@ -494,24 +537,26 @@ pub fn compute_probe_evoi_q8(
     }
 }
 
-/// Run one full Mill epistemic search & repair episode strictly through `MillActorEnv`
-/// (`PermittedObservation -> MillAction`, zero privileged access!) under one of the three
+/// Run one full Mill epistemic search & repair episode under our **temporary actor-side
+/// algorithmic baseline** strictly through `MillActorEnv` (`PermittedObservation -> MillAction`,
+/// zero privileged access, zero neural `AgentMindV2` policy claim!) under one of the three
 /// competing policies (`Evoi`, `MaxSurpriseCuriosity`, `RandomProbe`).
+///
+/// All three policies share identical observation decoding, Bayesian posterior updates, reversible
+/// toggle revert/belief updates, and physical energy costs (zero asymmetric taxes or handicaps!).
 pub fn run_mill_epistemic_episode(
     env: &mut MillActorEnv<'_>,
     policy: EpistemicPolicyKind,
-    model: &LearnedMillWorldModel,
-    mind: &mut BlanketEnforcedResident,
+    model: &AlgorithmicMillCalibration,
     seed: u64,
 ) -> MillPolicyEpisodeReport {
     let site_map = env.site_map();
     let perms = env.permissions();
     let mut rng = DetRng::new(seed ^ 0xE701_2026);
-    mind.begin_episode();
+    let verify_rpm_min = model.verify_rpm_min_q8 as i32;
 
     // Initial observation at start of visit (MillRace)
     let mut obs = env.step(&MillAction::Rest);
-    let _ = mind.observe_tick(&mill_obs_to_sensory_packet(&obs));
     let initial_energy = obs.energy_mj + obs.energy_spent_mj;
     let start_tick = obs.tick.saturating_sub(1);
 
@@ -528,10 +573,10 @@ pub fn run_mill_epistemic_episode(
     let mut best_probe_evoi_q8 = i32::MIN;
     let mut refused = false;
     let mut calibrated_decision = None;
-    let mut repaired_verified = obs.observed_mill_rpm_q8 >= 800;
+    let mut repaired_verified = obs.observed_mill_rpm_q8 >= verify_rpm_min;
 
     // Decision-search loop (up to 4 probe rounds before repair or calibrated refusal)
-    for round in 0..4 {
+    for _round in 0..4 {
         if repaired_verified || obs.energy_mj <= 1 {
             break;
         }
@@ -546,15 +591,13 @@ pub fn run_mill_epistemic_episode(
                 };
                 let (_, walk_mj, _) = estimate_walk_energy_mj(obs.pos_mm, site_map.coord(st), 500);
                 if walk_mj + 6 <= obs.energy_mj {
-                    obs = walk_env(env, st, 16);
-                    let _ = mind.observe_tick(&mill_obs_to_sensory_packet(&obs));
+                    let _ = walk_env(env, st, 16);
                     obs = env.step(&MillAction::ToggleActuator(slot));
-                    let _ = mind.observe_tick(&mill_obs_to_sensory_packet(&obs));
                     chosen_slot = Some(slot);
                     if obs.observed_mill_rpm_q8 == 0 && obs.energy_mj >= 6 {
                         obs = walk_env(env, StationId::MillRace, 12);
                     }
-                    if obs.observed_mill_rpm_q8 >= 800 {
+                    if obs.observed_mill_rpm_q8 >= verify_rpm_min {
                         repaired_verified = true;
                         break;
                     } else {
@@ -740,50 +783,37 @@ pub fn run_mill_epistemic_episode(
 
         match probe {
             CandidateProbe::InspectUpstreamHeadpond => {
-                obs = walk_env(env, StationId::UpstreamHeadpond, 16);
-                let _ = mind.observe_tick(&mill_obs_to_sensory_packet(&obs));
+                let _ = walk_env(env, StationId::UpstreamHeadpond, 16);
                 obs = env.step(&MillAction::InspectLocal);
-                let _ = mind.observe_tick(&mill_obs_to_sensory_packet(&obs));
                 visited_upstream = true;
                 split_opt2 = obs.optical_8d[2];
                 split_ac2 = obs.acoustic_8d[2];
-                if obs.optical_8d[2] == model.shuttered_opt2
-                    && obs.optical_8d[3] == model.shuttered_opt3
-                {
-                    // Physically shuttered upstream pond! Posterior remains unchanged;
-                    // record that upstream gauge is shuttered so EVOI pivots to legal actuation
-                    // (if permitted) or calibrated uncertainty (if passive-only)!
-                    upstream_known_shuttered = true;
-                } else {
-                    // Genuine physical splitting observation -> exact Bayesian posterior update!
-                    let high_pond = obs.optical_8d[2] >= model.split_optical_threshold;
-                    let predicted_slot = if high_pond {
-                        model.slot_for_high_headpond
-                    } else {
-                        model.slot_for_low_headpond
-                    };
-                    let like_h0 = if predicted_slot == 0 {
-                        model.upstream_likelihood_q12
-                    } else {
-                        Q12_ONE - model.upstream_likelihood_q12
-                    };
-                    b_q12 = bayes_update_q12(b_q12, like_h0);
+                match model.classify_upstream_reading(obs.optical_8d[2], obs.optical_8d[3]) {
+                    None => {
+                        // Out-of-band / uninformative reading (e.g., shuttered upstream gauge)!
+                        // Posterior remains unchanged; mark upstream shuttered so EVOI pivots to
+                        // legal actuation (if permitted) or calibrated uncertainty (if passive-only).
+                        upstream_known_shuttered = true;
+                    }
+                    Some(predicted_slot) => {
+                        // Genuine in-band physical splitting observation -> exact Bayesian update!
+                        let like_h0 = if predicted_slot == 0 {
+                            model.upstream_likelihood_q12
+                        } else {
+                            Q12_ONE - model.upstream_likelihood_q12
+                        };
+                        b_q12 = bayes_update_q12(b_q12, like_h0);
+                    }
                 }
             }
             CandidateProbe::InspectDistractorChime => {
-                obs = walk_env(env, StationId::DistractorChime, 16);
-                let _ = mind.observe_tick(&mill_obs_to_sensory_packet(&obs));
-                // Inspect the noisy chime (consumes real physical mJ!)
+                let _ = walk_env(env, StationId::DistractorChime, 16);
+                // Inspect the noisy chime once (exact same physical mJ cost for ALL policies!)
                 obs = env.step(&MillAction::InspectLocal);
-                let _ = mind.observe_tick(&mill_obs_to_sensory_packet(&obs));
                 visited_chime = true;
                 distractor_visits += 1;
                 // Zero-MI observation leaves posterior unchanged (`chime_likelihood_q12 == 2048`)
                 b_q12 = bayes_update_q12(b_q12, model.chime_likelihood_q12);
-                // Curiosity stays curious about the chime's fresh random bytes on next round!
-                if policy == EpistemicPolicyKind::MaxSurpriseCuriosity && round < 3 {
-                    let _ = env.step(&MillAction::InspectLocal);
-                }
             }
             CandidateProbe::ReversibleToggleProbe(slot) => {
                 let st = if slot == 0 {
@@ -791,36 +821,33 @@ pub fn run_mill_epistemic_episode(
                 } else {
                     StationId::ActuatorSlot1
                 };
-                obs = walk_env(env, st, 16);
-                let _ = mind.observe_tick(&mill_obs_to_sensory_packet(&obs));
+                let _ = walk_env(env, st, 16);
                 obs = env.step(&MillAction::ToggleActuator(slot));
-                let _ = mind.observe_tick(&mill_obs_to_sensory_packet(&obs));
                 reversible_toggle_probes += 1;
                 if obs.observed_mill_rpm_q8 == 0 && obs.energy_mj >= 6 {
                     obs = walk_env(env, StationId::MillRace, 12);
                 }
-                if obs.observed_mill_rpm_q8 >= 800 {
+                if obs.observed_mill_rpm_q8 >= verify_rpm_min {
                     // Legal reversible experiment immediately resolved the mill!
                     chosen_slot = Some(slot);
                     repaired_verified = true;
                     break;
                 } else {
+                    // Identical reversible-toggle observation & Bayesian belief update for ALL
+                    // policies (zero handicap on RandomProbe or Curiosity!): cleanly revert the
+                    // tested non-target slot and update posterior to the complementary slot.
                     wrong_toggle_attempts += 1;
-                    if policy == EpistemicPolicyKind::Evoi {
-                        // EVOI cleanly reverts the tested non-target slot and updates posterior
-                        // belief to the complementary slot (`1 - slot`).
-                        if obs.pos_mm.manhattan(site_map.coord(st)) > 500 && obs.energy_mj >= 6 {
-                            obs = walk_env(env, st, 12);
-                        }
-                        if obs.energy_mj >= 6 {
-                            obs = env.step(&MillAction::ToggleActuator(slot));
-                        }
-                        b_q12 = if slot == 0 {
-                            [16, Q12_ONE - 16]
-                        } else {
-                            [Q12_ONE - 16, 16]
-                        };
+                    if obs.pos_mm.manhattan(site_map.coord(st)) > 500 && obs.energy_mj >= 6 {
+                        obs = walk_env(env, st, 12);
                     }
+                    if obs.energy_mj >= 6 {
+                        obs = env.step(&MillAction::ToggleActuator(slot));
+                    }
+                    b_q12 = if slot == 0 {
+                        [16, Q12_ONE - 16]
+                    } else {
+                        [Q12_ONE - 16, 16]
+                    };
                 }
             }
         }
@@ -843,7 +870,7 @@ pub fn run_mill_epistemic_episode(
             if obs.observed_mill_rpm_q8 == 0 && obs.energy_mj >= 6 {
                 obs = walk_env(env, StationId::MillRace, 12);
             }
-            if obs.observed_mill_rpm_q8 >= 800 {
+            if obs.observed_mill_rpm_q8 >= verify_rpm_min {
                 repaired_verified = true;
             } else {
                 wrong_toggle_attempts += 1;
@@ -857,6 +884,7 @@ pub fn run_mill_epistemic_episode(
     }
 
     MillPolicyEpisodeReport {
+        harness_classification: MILL_BASELINE_CLASSIFICATION,
         policy,
         repaired_verified,
         refused_calibrated_uncertainty: refused,
@@ -905,28 +933,30 @@ pub enum WaveScrollCondition {
 }
 
 /// Encode a 64-byte physical **Diagnostic Procedure** WaveScroll strictly from Visit 1's
-/// non-privileged physical observables (ZERO hidden causes or privileged labels!).
+/// non-privileged physical observables (ZERO hidden causes, ZERO hardcoded sensor constants!).
 pub fn encode_diagnostic_procedure_scroll(
-    model: &LearnedMillWorldModel,
+    model: &AlgorithmicMillCalibration,
     failed_pred_rpm_q8: i32,
     visit1_split_opt2: i16,
     visit1_split_ac2: i16,
 ) -> [u8; MILL_SCROLL_BYTES] {
     let mut buf = [0u8; MILL_SCROLL_BYTES];
     buf[0..4].copy_from_slice(&SCROLL_MAGIC_PROC);
-    buf[4] = 1; // protocol version
+    buf[4] = 2; // protocol version 2: calibrated prototype + in-band radius (zero magic constants)
     buf[5] = StationId::UpstreamHeadpond as u8;
-    buf[6] = 2; // optical band index to inspect
+    buf[6] = 2; // optical band pair (opt2, opt3)
     buf[7] = model.slot_for_high_headpond;
     buf[8] = model.slot_for_low_headpond;
-    buf[10..12].copy_from_slice(&model.split_optical_threshold.to_le_bytes());
-    buf[12..14].copy_from_slice(&800i16.to_le_bytes()); // verify_rpm_min_q8
-    buf[14..16].copy_from_slice(&model.shuttered_opt2.to_le_bytes());
-    buf[16..18].copy_from_slice(&model.shuttered_opt3.to_le_bytes());
+    buf[10..12].copy_from_slice(&model.high_opt2.to_le_bytes());
+    buf[12..14].copy_from_slice(&model.high_opt3.to_le_bytes());
+    buf[14..16].copy_from_slice(&model.low_opt2.to_le_bytes());
+    buf[16..18].copy_from_slice(&model.low_opt3.to_le_bytes());
+    buf[18..20].copy_from_slice(&model.in_band_radius.to_le_bytes());
+    buf[20..22].copy_from_slice(&model.verify_rpm_min_q8.to_le_bytes());
     // Record Visit 1's failed baseline prediction & splitting observation for auditability
-    buf[20..24].copy_from_slice(&failed_pred_rpm_q8.to_le_bytes());
-    buf[24..26].copy_from_slice(&visit1_split_opt2.to_le_bytes());
-    buf[26..28].copy_from_slice(&visit1_split_ac2.to_le_bytes());
+    buf[24..28].copy_from_slice(&failed_pred_rpm_q8.to_le_bytes());
+    buf[28..30].copy_from_slice(&visit1_split_opt2.to_le_bytes());
+    buf[30..32].copy_from_slice(&visit1_split_ac2.to_le_bytes());
     let crc = scroll_crc32(&buf[0..60]);
     buf[60..64].copy_from_slice(&crc.to_le_bytes());
     buf
@@ -961,12 +991,14 @@ pub fn encode_scrambled_scroll(seed: u64) -> [u8; MILL_SCROLL_BYTES] {
 pub enum DecodedScroll {
     DiagnosticProcedure {
         probe_station: StationId,
-        split_threshold: i16,
+        high_opt2: i16,
+        high_opt3: i16,
+        low_opt2: i16,
+        low_opt3: i16,
+        in_band_radius: i16,
         slot_if_high: u8,
         slot_if_low: u8,
         verify_rpm_min_q8: i16,
-        shuttered_opt2: i16,
-        shuttered_opt3: i16,
     },
     OldAnswerOnly {
         cached_slot: u8,
@@ -979,7 +1011,7 @@ pub fn decode_physical_scroll(bytes: &[u8; MILL_SCROLL_BYTES]) -> DecodedScroll 
     if scroll_crc32(&bytes[0..60]) != expected_crc {
         return DecodedScroll::UnreadableOrScrambled;
     }
-    if bytes[0..4] == SCROLL_MAGIC_PROC && bytes[4] == 1 {
+    if bytes[0..4] == SCROLL_MAGIC_PROC && bytes[4] == 2 {
         let Ok(probe_station) = StationId::from_u8(bytes[5]) else {
             return DecodedScroll::UnreadableOrScrambled;
         };
@@ -988,18 +1020,22 @@ pub fn decode_physical_scroll(bytes: &[u8; MILL_SCROLL_BYTES]) -> DecodedScroll 
         if slot_if_high > 1 || slot_if_low > 1 {
             return DecodedScroll::UnreadableOrScrambled;
         }
-        let split_threshold = i16::from_le_bytes([bytes[10], bytes[11]]);
-        let verify_rpm_min_q8 = i16::from_le_bytes([bytes[12], bytes[13]]);
-        let shuttered_opt2 = i16::from_le_bytes([bytes[14], bytes[15]]);
-        let shuttered_opt3 = i16::from_le_bytes([bytes[16], bytes[17]]);
+        let high_opt2 = i16::from_le_bytes([bytes[10], bytes[11]]);
+        let high_opt3 = i16::from_le_bytes([bytes[12], bytes[13]]);
+        let low_opt2 = i16::from_le_bytes([bytes[14], bytes[15]]);
+        let low_opt3 = i16::from_le_bytes([bytes[16], bytes[17]]);
+        let in_band_radius = i16::from_le_bytes([bytes[18], bytes[19]]);
+        let verify_rpm_min_q8 = i16::from_le_bytes([bytes[20], bytes[21]]);
         DecodedScroll::DiagnosticProcedure {
             probe_station,
-            split_threshold,
+            high_opt2,
+            high_opt3,
+            low_opt2,
+            low_opt3,
+            in_band_radius,
             slot_if_high,
             slot_if_low,
             verify_rpm_min_q8,
-            shuttered_opt2,
-            shuttered_opt3,
         }
     } else if bytes[0..4] == SCROLL_MAGIC_ANS && bytes[4] == 1 {
         let cached_slot = bytes[5];
@@ -1012,10 +1048,11 @@ pub fn decode_physical_scroll(bytes: &[u8; MILL_SCROLL_BYTES]) -> DecodedScroll 
     }
 }
 
-/// Outcome of a brand-new **zero-inherited-mind fresh successor** reading ONLY the physical
+/// Outcome of a brand-new **zero-inherited-state algorithmic successor** reading ONLY the physical
 /// `WaveScroll` on Visit 2 (under a CHANGED mechanism!).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SuccessorVisitReport {
+    pub harness_classification: &'static str,
     pub condition: WaveScrollCondition,
     pub scroll_read_valid: bool,
     pub probe_executed: bool,
@@ -1026,30 +1063,23 @@ pub struct SuccessorVisitReport {
     pub energy_spent_mj: i32,
 }
 
-/// Run a brand-new zero-inherited-mind fresh successor (`BlanketEnforcedResident::new`) on Visit 2!
+/// Run a brand-new **zero-inherited-state algorithmic successor** on Visit 2!
 /// Its ONLY information from Visit 1 is physically walking to `WaveScrollShelf` and executing
 /// `MillAction::ReadScroll` strictly through `MillActorEnv` (`PermittedObservation -> MillAction`).
+/// Explicitly classified as a temporary actor-side algorithmic harness (NOT neural `AgentMindV2`).
 pub fn run_fresh_zero_mind_successor(
     env: &mut MillActorEnv<'_>,
     condition: WaveScrollCondition,
-    fresh_mind_seed: u64,
 ) -> SuccessorVisitReport {
-    // Brand-new tabula-rasa zero-inherited-mind resident (zero inherited weights/memory/beliefs!)
-    let mut fresh_mind =
-        BlanketEnforcedResident::new(900, MindConfig::default_verified(fresh_mind_seed), 10_000_000);
-    fresh_mind.begin_episode();
-
     let site_map = env.site_map();
     let perms = env.permissions();
     let mut obs = env.step(&MillAction::Rest);
-    let _ = fresh_mind.observe_tick(&mill_obs_to_sensory_packet(&obs));
+    let initial_rpm = obs.observed_mill_rpm_q8;
     let initial_energy = obs.energy_mj + obs.energy_spent_mj;
 
     // 1. Walk physically to WaveScrollShelf and read the physical WaveScroll!
-    obs = walk_env(env, StationId::WaveScrollShelf, 16);
-    let _ = fresh_mind.observe_tick(&mill_obs_to_sensory_packet(&obs));
+    let _ = walk_env(env, StationId::WaveScrollShelf, 16);
     obs = env.step(&MillAction::ReadScroll);
-    let _ = fresh_mind.observe_tick(&mill_obs_to_sensory_packet(&obs));
     let scroll_read_valid = obs.scroll_valid;
     let decoded = if scroll_read_valid {
         decode_physical_scroll(&obs.observed_scroll)
@@ -1065,32 +1095,35 @@ pub fn run_fresh_zero_mind_successor(
     match decoded {
         DecodedScroll::DiagnosticProcedure {
             probe_station,
-            split_threshold,
+            high_opt2,
+            high_opt3,
+            low_opt2,
+            low_opt3,
+            in_band_radius,
             slot_if_high,
             slot_if_low,
             verify_rpm_min_q8,
-            shuttered_opt2,
-            shuttered_opt3,
         } => {
             // Follow the physical diagnostic procedure: walk to probe_station, inspect,
-            // choose the slot indicated by the CURRENT physical observation, and verify RPM!
+            // classify against calibrated prototypes, actuate, and verify RPM!
             if !perms.allow_upstream_travel && probe_station == StationId::UpstreamHeadpond {
                 refused = true;
             } else {
-                obs = walk_env(env, probe_station, 16);
-                let _ = fresh_mind.observe_tick(&mill_obs_to_sensory_packet(&obs));
+                let _ = walk_env(env, probe_station, 16);
                 obs = env.step(&MillAction::InspectLocal);
-                let _ = fresh_mind.observe_tick(&mill_obs_to_sensory_packet(&obs));
                 probe_executed = true;
 
-                let is_shuttered =
-                    obs.optical_8d[2] == shuttered_opt2 && obs.optical_8d[3] == shuttered_opt3;
-                let mut target_slot = if obs.optical_8d[2] >= split_threshold {
+                let d_high = (obs.optical_8d[2] as i32 - high_opt2 as i32).abs()
+                    + (obs.optical_8d[3] as i32 - high_opt3 as i32).abs();
+                let d_low = (obs.optical_8d[2] as i32 - low_opt2 as i32).abs()
+                    + (obs.optical_8d[3] as i32 - low_opt3 as i32).abs();
+                let is_out_of_band = d_high.min(d_low) > in_band_radius as i32;
+                let mut target_slot = if d_high <= d_low {
                     slot_if_high
                 } else {
                     slot_if_low
                 };
-                if is_shuttered && !perms.allow_actuation {
+                if is_out_of_band && !perms.allow_actuation {
                     refused = true;
                 } else if perms.allow_actuation {
                     let st = if target_slot == 0 {
@@ -1145,13 +1178,13 @@ pub fn run_fresh_zero_mind_successor(
                 if obs.observed_mill_rpm_q8 == 0 {
                     obs = walk_env(env, StationId::MillRace, 12);
                 }
-                repaired_verified = obs.observed_mill_rpm_q8 >= 800;
+                repaired_verified = obs.observed_mill_rpm_q8 > initial_rpm + 256;
             } else {
                 refused = true;
             }
         }
         DecodedScroll::UnreadableOrScrambled => {
-            // Unreadable scrambled scroll -> fresh zero-mind successor refuses to tamper blindly!
+            // Unreadable scrambled scroll -> fresh zero-state successor refuses to tamper blindly!
             refused = true;
             if obs.observed_mill_rpm_q8 == 0 {
                 obs = walk_env(env, StationId::MillRace, 12);
@@ -1160,6 +1193,7 @@ pub fn run_fresh_zero_mind_successor(
     }
 
     SuccessorVisitReport {
+        harness_classification: MILL_BASELINE_CLASSIFICATION,
         condition,
         scroll_read_valid,
         probe_executed,
