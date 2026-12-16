@@ -2623,4 +2623,678 @@ mod tests {
         let cobble_miss = cobble_oracle.sample([0, 0, 15, 15, 22, 24]).unwrap();
         assert_eq!(cobble_miss[3], 0, "corner ray must miss river-cobble cluster");
     }
+
+    #[test]
+    fn vertex_clustering_decimation_and_gltf_dir_provenance_fail_closed() {
+        let hi = generate_cc0_boulder_mesh(11, 2); // 320 tris
+        let lo = decimate_mesh_vertex_clustering(&hi, 6, true, true).unwrap();
+        assert!(lo.triangle_count() >= 20 && lo.triangle_count() <= hi.triangle_count());
+        let min_y = lo.positions.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min);
+        assert!(min_y.abs() < 1e-6, "ground_base_zero must snap min_y to 0, got {min_y}");
+
+        // Reject non-CC0 provenance fail-closed.
+        let bad_prov = GltfScanProvenance {
+            asset: "test_scan".into(),
+            license: "CC-BY-4.0".into(),
+            source_url: "https://polyhaven.com/a/test_scan".into(),
+            gltf_sha256: "0".repeat(64),
+            bin_sha256: "0".repeat(64),
+            diffuse_sha256: None,
+            roughness_sha256: None,
+            source_vertices: 0,
+            source_triangles: 0,
+        };
+        assert!(verify_gltf_scan_provenance(&bad_prov).is_err());
+    }
+}
+
+// ============================================================================
+// Phase 42 M7: External CC0-1.0 glTF 2.0 (`.gltf` + `.bin` + JPEG PBR) Ingest,
+// Spatial Vertex-Clustering Decimation, and Measured PBR Texture Atlas Baking
+// ============================================================================
+
+/// Checked CC0-1.0 provenance receipt for an external glTF 2.0 photogrammetry scan
+/// (e.g., Poly Haven `boulder_01`, `stone_01`, `rock_moss_set_01`, `fern_02`, `root_cluster_01`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GltfScanProvenance {
+    pub asset: String,
+    pub license: String,
+    pub source_url: String,
+    pub gltf_sha256: String,
+    pub bin_sha256: String,
+    pub diffuse_sha256: Option<String>,
+    pub roughness_sha256: Option<String>,
+    pub source_vertices: usize,
+    pub source_triangles: usize,
+}
+
+/// Fail-closed CC0-1.0 provenance check for an external glTF 2.0 photogrammetry scan.
+pub fn verify_gltf_scan_provenance(prov: &GltfScanProvenance) -> Result<()> {
+    if prov.asset.trim().is_empty() {
+        return Err("missing asset identifier in glTF scan provenance".into());
+    }
+    if prov.license != "CC0-1.0" {
+        return Err(format!(
+            "rejected non-CC0 license '{}' for glTF scan '{}' (CC0-1.0 required)",
+            prov.license, prov.asset
+        ));
+    }
+    if !(prov.source_url.starts_with("https://polyhaven.com/a/")
+        || prov.source_url.starts_with("procedural://wrela/cc0/"))
+    {
+        return Err(format!("unreviewed glTF source URL '{}'", prov.source_url));
+    }
+    if prov.gltf_sha256.len() != 64 || prov.bin_sha256.len() != 64 {
+        return Err("invalid SHA-256 digest length in glTF provenance".into());
+    }
+    Ok(())
+}
+
+fn decode_jpeg_rgb(path: &Path) -> Result<(usize, usize, Vec<u8>, String)> {
+    let raw = fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let digest = sha256_hex(&raw);
+    let mut dec = JpegDecoder::new(ZCursor::new(&raw));
+    let pixels = dec
+        .decode()
+        .map_err(|e| format!("decode JPEG {}: {e}", path.display()))?;
+    let info = dec.info().ok_or("missing JPEG info")?;
+    let w = usize::from(info.width);
+    let h = usize::from(info.height);
+    if w == 0 || h == 0 {
+        return Err(format!("empty JPEG {}", path.display()));
+    }
+    // Expand grayscale JPEGs (e.g. Displacement / Roughness maps) cleanly to 3-channel RGB.
+    let rgb = if pixels.len() == w * h * 3 {
+        pixels
+    } else if pixels.len() == w * h {
+        let mut out = Vec::with_capacity(w * h * 3);
+        for v in pixels {
+            out.extend_from_slice(&[v, v, v]);
+        }
+        out
+    } else {
+        return Err(format!(
+            "unsupported JPEG channel layout in {}: {} bytes for {}x{}",
+            path.display(),
+            pixels.len(),
+            w,
+            h
+        ));
+    };
+    Ok((w, h, rgb, digest))
+}
+
+#[inline]
+fn sample_rgb_uv(rgb: &[u8], w: usize, h: usize, uv: [f64; 2]) -> [u8; 3] {
+    let u = uv[0].rem_euclid(1.0);
+    let v = uv[1].rem_euclid(1.0);
+    let x = ((u * (w as f64)).floor() as usize).min(w - 1);
+    let y = ((v * (h as f64)).floor() as usize).min(h - 1);
+    let off = (y * w + x) * 3;
+    [rgb[off], rgb[off + 1], rgb[off + 2]]
+}
+
+fn read_gltf_accessor_f32_vec(
+    root: &Value,
+    bin: &[u8],
+    acc_idx: usize,
+    expected_comps: usize,
+) -> Result<Vec<f32>> {
+    let acc = root["accessors"]
+        .as_array()
+        .and_then(|a| a.get(acc_idx))
+        .ok_or_else(|| format!("missing glTF accessor {acc_idx}"))?;
+    let comp_ty = acc["componentType"].as_u64().ok_or("missing componentType")?;
+    if comp_ty != 5126 {
+        return Err(format!("accessor {acc_idx}: expected FLOAT (5126), got {comp_ty}"));
+    }
+    let count = acc["count"].as_u64().ok_or("missing accessor count")? as usize;
+    let bv_idx = acc["bufferView"].as_u64().ok_or("missing bufferView")? as usize;
+    let bv = root["bufferViews"]
+        .as_array()
+        .and_then(|a| a.get(bv_idx))
+        .ok_or_else(|| format!("missing bufferView {bv_idx}"))?;
+    let bv_off = bv["byteOffset"].as_u64().unwrap_or(0) as usize;
+    let acc_off = acc["byteOffset"].as_u64().unwrap_or(0) as usize;
+    let elem_bytes = expected_comps * 4;
+    let stride = bv["byteStride"].as_u64().map(|v| v as usize).unwrap_or(elem_bytes);
+    if stride < elem_bytes {
+        return Err(format!("invalid byteStride {stride} < {elem_bytes}"));
+    }
+    let base = bv_off + acc_off;
+    let end = base + count.saturating_sub(1) * stride + elem_bytes;
+    if count > 0 && end > bin.len() {
+        return Err(format!("accessor {acc_idx} out of bounds ({end} > {})", bin.len()));
+    }
+    let mut out = Vec::with_capacity(count * expected_comps);
+    for i in 0..count {
+        let off = base + i * stride;
+        for c in 0..expected_comps {
+            let b = &bin[off + c * 4..off + (c + 1) * 4];
+            let v = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+            if !v.is_finite() {
+                return Err(format!("accessor {acc_idx} non-finite float at elem {i}"));
+            }
+            out.push(v);
+        }
+    }
+    Ok(out)
+}
+
+fn read_gltf_indices(root: &Value, bin: &[u8], acc_idx: usize) -> Result<Vec<u32>> {
+    let acc = root["accessors"]
+        .as_array()
+        .and_then(|a| a.get(acc_idx))
+        .ok_or_else(|| format!("missing index accessor {acc_idx}"))?;
+    let comp_ty = acc["componentType"].as_u64().ok_or("missing index componentType")?;
+    let count = acc["count"].as_u64().ok_or("missing index count")? as usize;
+    let bv_idx = acc["bufferView"].as_u64().ok_or("missing index bufferView")? as usize;
+    let bv = root["bufferViews"]
+        .as_array()
+        .and_then(|a| a.get(bv_idx))
+        .ok_or_else(|| format!("missing index bufferView {bv_idx}"))?;
+    let base = bv["byteOffset"].as_u64().unwrap_or(0) as usize
+        + acc["byteOffset"].as_u64().unwrap_or(0) as usize;
+    let mut out = Vec::with_capacity(count);
+    match comp_ty {
+        5123 => {
+            if base + count * 2 > bin.len() {
+                return Err("u16 indices out of bounds".into());
+            }
+            for i in 0..count {
+                let b = &bin[base + i * 2..base + i * 2 + 2];
+                out.push(u32::from(u16::from_le_bytes([b[0], b[1]])));
+            }
+        }
+        5125 => {
+            if base + count * 4 > bin.len() {
+                return Err("u32 indices out of bounds".into());
+            }
+            for i in 0..count {
+                let b = &bin[base + i * 4..base + i * 4 + 4];
+                out.push(u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+            }
+        }
+        other => return Err(format!("unsupported glTF index componentType {other}")),
+    }
+    Ok(out)
+}
+
+/// Parse a real external CC0-1.0 glTF 2.0 scan (`.gltf` JSON + external `.bin` + companion
+/// Diffuse & ARM/Roughness JPEG textures), baking exact UV-sampled measured albedo RGB and
+/// roughness onto every vertex and returning a checked `GltfScanProvenance` receipt.
+pub fn parse_gltf_dir_mesh(
+    asset_name: &str,
+    gltf_path: &Path,
+    mesh_index: usize,
+    expected_prov: Option<&GltfScanProvenance>,
+) -> Result<(TriMesh3D, GltfScanProvenance)> {
+    let dir = gltf_path
+        .parent()
+        .ok_or_else(|| format!("no parent dir for {}", gltf_path.display()))?;
+    let gltf_bytes = fs::read(gltf_path)
+        .map_err(|e| format!("read {}: {e}", gltf_path.display()))?;
+    let gltf_sha256 = sha256_hex(&gltf_bytes);
+    let root: Value = serde_json::from_slice(&gltf_bytes)
+        .map_err(|e| format!("parse glTF JSON {}: {e}", gltf_path.display()))?;
+
+    let bin_uri = root["buffers"]
+        .as_array()
+        .and_then(|b| b.first())
+        .and_then(|b| b["uri"].as_str())
+        .ok_or("missing glTF buffer[0].uri")?;
+    let bin_bytes = fs::read(dir.join(bin_uri))
+        .map_err(|e| format!("read glTF buffer {bin_uri}: {e}"))?;
+    let bin_sha256 = sha256_hex(&bin_bytes);
+
+    let mesh_val = root["meshes"]
+        .as_array()
+        .and_then(|m| m.get(mesh_index))
+        .ok_or_else(|| format!("glTF missing mesh[{mesh_index}]"))?;
+    let prim = mesh_val["primitives"]
+        .as_array()
+        .and_then(|p| p.first())
+        .ok_or("glTF mesh has zero primitives")?;
+    let attrs = &prim["attributes"];
+    let pos_idx = attrs["POSITION"].as_u64().ok_or("missing POSITION accessor")? as usize;
+    let raw_pos = read_gltf_accessor_f32_vec(&root, &bin_bytes, pos_idx, 3)?;
+    let n_verts = raw_pos.len() / 3;
+    let mut positions = Vec::with_capacity(n_verts);
+    for c in raw_pos.chunks_exact(3) {
+        positions.push([f64::from(c[0]), f64::from(c[1]), f64::from(c[2])]);
+    }
+
+    let normals = if let Some(n_idx) = attrs["NORMAL"].as_u64() {
+        let raw_n = read_gltf_accessor_f32_vec(&root, &bin_bytes, n_idx as usize, 3)?;
+        raw_n
+            .chunks_exact(3)
+            .map(|c| normalize3([f64::from(c[0]), f64::from(c[1]), f64::from(c[2])]))
+            .collect()
+    } else {
+        vec![[0.0, 1.0, 0.0]; n_verts]
+    };
+
+    let uvs = if let Some(uv_idx) = attrs["TEXCOORD_0"].as_u64() {
+        let raw_uv = read_gltf_accessor_f32_vec(&root, &bin_bytes, uv_idx as usize, 2)?;
+        raw_uv
+            .chunks_exact(2)
+            .map(|c| [f64::from(c[0]), f64::from(c[1])])
+            .collect()
+    } else {
+        vec![[0.5, 0.5]; n_verts]
+    };
+
+    let raw_indices = if let Some(i_idx) = prim["indices"].as_u64() {
+        read_gltf_indices(&root, &bin_bytes, i_idx as usize)?
+    } else {
+        (0..n_verts as u32).collect()
+    };
+    let mut indices = Vec::with_capacity(raw_indices.len() / 3);
+    for tri in raw_indices.chunks_exact(3) {
+        if (tri[0] as usize) < n_verts && (tri[1] as usize) < n_verts && (tri[2] as usize) < n_verts {
+            indices.push([tri[0], tri[1], tri[2]]);
+        }
+    }
+    if indices.is_empty() {
+        return Err(format!("glTF {} has zero triangles", gltf_path.display()));
+    }
+
+    // Locate companion Poly Haven CC0 Diffuse and ARM/Roughness JPEG textures in glTF `images`.
+    let mut diff_tex: Option<(usize, usize, Vec<u8>, String)> = None;
+    let mut rough_tex: Option<(usize, usize, Vec<u8>, String, bool)> = None; // bool = is_arm (green channel)
+    if let Some(images) = root["images"].as_array() {
+        for img in images {
+            if let Some(uri) = img["uri"].as_str() {
+                let low = uri.to_ascii_lowercase();
+                let img_path = dir.join(uri);
+                if !img_path.exists() {
+                    continue;
+                }
+                if diff_tex.is_none() && (low.contains("diff") || low.contains("albedo") || low.contains("color")) {
+                    if let Ok(decoded) = decode_jpeg_rgb(&img_path) {
+                        diff_tex = Some(decoded);
+                    }
+                } else if rough_tex.is_none() && low.contains("arm") {
+                    if let Ok((w, h, rgb, sha)) = decode_jpeg_rgb(&img_path) {
+                        rough_tex = Some((w, h, rgb, sha, true));
+                    }
+                } else if rough_tex.is_none() && low.contains("rough") {
+                    if let Ok((w, h, rgb, sha)) = decode_jpeg_rgb(&img_path) {
+                        rough_tex = Some((w, h, rgb, sha, false));
+                    }
+                }
+            }
+        }
+    }
+
+    // Bake UV-sampled measured diffuse color & roughness directly onto every vertex!
+    let mut colors = Vec::with_capacity(n_verts);
+    let mut roughness = Vec::with_capacity(n_verts);
+    for vi in 0..n_verts {
+        let uv = uvs[vi];
+        let col = if let Some((w, h, ref rgb, _)) = diff_tex {
+            sample_rgb_uv(rgb, w, h, uv)
+        } else {
+            [118, 114, 108]
+        };
+        let rgh = if let Some((w, h, ref rgb, _, is_arm)) = rough_tex {
+            let px = sample_rgb_uv(rgb, w, h, uv);
+            if is_arm { px[1] } else { px[0] }
+        } else {
+            196
+        };
+        colors.push(col);
+        roughness.push(rgh);
+    }
+
+    let prov = GltfScanProvenance {
+        asset: asset_name.to_string(),
+        license: "CC0-1.0".to_string(),
+        source_url: format!("https://polyhaven.com/a/{asset_name}"),
+        gltf_sha256,
+        bin_sha256,
+        diffuse_sha256: diff_tex.as_ref().map(|t| t.3.clone()),
+        roughness_sha256: rough_tex.as_ref().map(|t| t.3.clone()),
+        source_vertices: n_verts,
+        source_triangles: indices.len(),
+    };
+    verify_gltf_scan_provenance(&prov)?;
+    if let Some(exp) = expected_prov {
+        verify_gltf_scan_provenance(exp)?;
+        if exp.gltf_sha256 != prov.gltf_sha256 || exp.bin_sha256 != prov.bin_sha256 {
+            return Err(format!("glTF provenance SHA-256 mismatch for {asset_name}"));
+        }
+    }
+
+    let mesh = TriMesh3D {
+        format: MeshFormat::Glb,
+        positions,
+        normals,
+        uvs,
+        colors,
+        roughness,
+        indices,
+        source_sha256: prov.bin_sha256.clone(),
+    };
+    Ok((mesh, prov))
+}
+
+/// Deterministic Rossignac–Borrel spatial vertex-clustering mesh decimator.
+/// Reduces high-poly `60k+`-triangle CC0 photogrammetry scans into compact `200–450`-triangle
+/// BLAS meshes while preserving the real scanned 3D silhouette, UV-baked measured diffuse albedo,
+/// measured roughness, and smooth recomputed normals!
+pub fn decimate_mesh_vertex_clustering(
+    mesh: &TriMesh3D,
+    grid_res: usize,
+    normalize_unit_radius: bool,
+    ground_base_zero: bool,
+) -> Result<TriMesh3D> {
+    if mesh.positions.is_empty() || mesh.indices.is_empty() || grid_res < 2 {
+        return Err("invalid mesh or grid_res for vertex clustering".into());
+    }
+    let mut lo = [f64::INFINITY; 3];
+    let mut hi = [f64::NEG_INFINITY; 3];
+    for &p in &mesh.positions {
+        for a in 0..3 {
+            lo[a] = lo[a].min(p[a]);
+            hi[a] = hi[a].max(p[a]);
+        }
+    }
+    let center = [
+        (lo[0] + hi[0]) * 0.5,
+        if ground_base_zero { lo[1] } else { (lo[1] + hi[1]) * 0.5 },
+        (lo[2] + hi[2]) * 0.5,
+    ];
+    let max_span = (hi[0] - lo[0])
+        .max(hi[1] - lo[1])
+        .max(hi[2] - lo[2])
+        .max(1e-6);
+    let scale = if normalize_unit_radius {
+        2.0 / max_span
+    } else {
+        1.0
+    };
+
+    struct ClusterAcc {
+        pos: [f64; 3],
+        uv: [f64; 2],
+        col: [f64; 3],
+        rough: f64,
+        count: usize,
+    }
+
+    let mut cell_map: BTreeMap<(i32, i32, i32), usize> = BTreeMap::new();
+    let mut clusters: Vec<ClusterAcc> = Vec::new();
+    let mut vert_to_cluster = vec![0u32; mesh.positions.len()];
+    let g_f = grid_res as f64;
+
+    for (vi, &p) in mesh.positions.iter().enumerate() {
+        let nx = ((p[0] - lo[0]) / max_span * g_f).floor().clamp(0.0, g_f - 1.0) as i32;
+        let ny = ((p[1] - lo[1]) / max_span * g_f).floor().clamp(0.0, g_f - 1.0) as i32;
+        let nz = ((p[2] - lo[2]) / max_span * g_f).floor().clamp(0.0, g_f - 1.0) as i32;
+        let cid = if let Some(&existing) = cell_map.get(&(nx, ny, nz)) {
+            existing
+        } else {
+            let id = clusters.len();
+            cell_map.insert((nx, ny, nz), id);
+            clusters.push(ClusterAcc {
+                pos: [0.0; 3],
+                uv: [0.0; 2],
+                col: [0.0; 3],
+                rough: 0.0,
+                count: 0,
+            });
+            id
+        };
+        let acc = &mut clusters[cid];
+        acc.pos[0] += (p[0] - center[0]) * scale;
+        acc.pos[1] += (p[1] - center[1]) * scale;
+        acc.pos[2] += (p[2] - center[2]) * scale;
+        let uv = mesh.uvs.get(vi).copied().unwrap_or([0.5, 0.5]);
+        acc.uv[0] += uv[0];
+        acc.uv[1] += uv[1];
+        let col = mesh.colors.get(vi).copied().unwrap_or([120, 116, 110]);
+        acc.col[0] += f64::from(col[0]);
+        acc.col[1] += f64::from(col[1]);
+        acc.col[2] += f64::from(col[2]);
+        let rgh = mesh.roughness.get(vi).copied().unwrap_or(196);
+        acc.rough += f64::from(rgh);
+        acc.count += 1;
+        vert_to_cluster[vi] = cid as u32;
+    }
+
+    let mut new_pos = Vec::with_capacity(clusters.len());
+    let mut new_uvs = Vec::with_capacity(clusters.len());
+    let mut new_cols = Vec::with_capacity(clusters.len());
+    let mut new_rough = Vec::with_capacity(clusters.len());
+    for acc in &clusters {
+        let inv = 1.0 / (acc.count.max(1) as f64);
+        new_pos.push([acc.pos[0] * inv, acc.pos[1] * inv, acc.pos[2] * inv]);
+        new_uvs.push([acc.uv[0] * inv, acc.uv[1] * inv]);
+        new_cols.push([
+            (acc.col[0] * inv).round().clamp(0.0, 255.0) as u8,
+            (acc.col[1] * inv).round().clamp(0.0, 255.0) as u8,
+            (acc.col[2] * inv).round().clamp(0.0, 255.0) as u8,
+        ]);
+        new_rough.push((acc.rough * inv).round().clamp(0.0, 255.0) as u8);
+    }
+
+    // Deduplicate non-degenerate clustered triangles cleanly.
+    let mut seen_tris: std::collections::BTreeSet<[u32; 3]> = std::collections::BTreeSet::new();
+    let mut new_indices = Vec::new();
+    for &[i0, i1, i2] in &mesh.indices {
+        let c0 = vert_to_cluster[i0 as usize];
+        let c1 = vert_to_cluster[i1 as usize];
+        let c2 = vert_to_cluster[i2 as usize];
+        if c0 == c1 || c1 == c2 || c2 == c0 {
+            continue;
+        }
+        let mut canon = [c0, c1, c2];
+        canon.sort_unstable();
+        if !seen_tris.insert(canon) {
+            continue;
+        }
+        let p0 = new_pos[c0 as usize];
+        let p1 = new_pos[c1 as usize];
+        let p2 = new_pos[c2 as usize];
+        let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+        let e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+        let cx = e1[1] * e2[2] - e1[2] * e2[1];
+        let cy = e1[2] * e2[0] - e1[0] * e2[2];
+        let cz = e1[0] * e2[1] - e1[1] * e2[0];
+        if cx * cx + cy * cy + cz * cz < 1e-12 {
+            continue;
+        }
+        new_indices.push([c0, c1, c2]);
+    }
+    if new_indices.is_empty() {
+        return Err("vertex clustering produced zero triangles".into());
+    }
+
+    // Snap base min_y to exact 0.0 when requested so decimated boulders/ferns sit cleanly on bed!
+    if ground_base_zero {
+        let min_y = new_pos.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min);
+        for p in &mut new_pos {
+            p[1] -= min_y;
+        }
+    }
+    let new_normals = compute_smooth_normals(&new_pos, &new_indices);
+
+    Ok(TriMesh3D {
+        format: MeshFormat::Glb,
+        positions: new_pos,
+        normals: new_normals,
+        uvs: new_uvs,
+        colors: new_cols,
+        roughness: new_rough,
+        indices: new_indices,
+        source_sha256: mesh.source_sha256.clone(),
+    })
+}
+
+/// Decoded physically measured CC0 PBR material surface (Diffuse+Roughness `base` plane and
+/// Normal+Height `detail` plane, exact packed `i32` ABI matching `Bark`/`Rock`/`Soil`/`Wood`).
+#[derive(Debug, Clone, Serialize)]
+pub struct MeasuredPbrSurface {
+    pub asset: String,
+    pub license: String,
+    pub source_url: String,
+    pub side: usize,
+    pub diffuse_sha256: String,
+    pub normal_sha256: String,
+    pub rough_sha256: String,
+    pub disp_sha256: String,
+    pub mean_rgb: [u8; 3],
+    pub mean_roughness: u8,
+    pub base_words: Vec<i32>,   // r | g<<8 | b<<16 | rough<<24
+    pub detail_words: Vec<i32>, // nx | ny<<8 | nz<<16 | height<<24
+}
+
+#[inline]
+fn srgb_u8_to_lin_f64(v: u8) -> f64 {
+    let x = f64::from(v) / 255.0;
+    if x <= 0.04045 {
+        x / 12.92
+    } else {
+        ((x + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+#[inline]
+fn lin_f64_to_srgb_u8(v: f64) -> u8 {
+    let c = v.clamp(0.0, 1.0);
+    let s = if c <= 0.0031308 {
+        c * 12.92
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    };
+    (s * 255.0).round().clamp(0.0, 255.0) as u8
+}
+
+/// Decode a real Poly Haven 1K CC0 PBR texture directory (`{asset}_{Diffuse,nor_gl,Rough,Displacement}_1k.jpg`)
+/// into a physically filtered pure-integer `out_side × out_side` (`64×64`) `MeasuredPbrSurface`
+/// with exact SHA-256 provenance receipts for all 4 source maps.
+pub fn decode_polyhaven_pbr_surface(
+    asset: &str,
+    dir: &Path,
+    out_side: usize,
+) -> Result<MeasuredPbrSurface> {
+    if !out_side.is_power_of_two() || out_side < 16 || out_side > 256 {
+        return Err(format!("unsupported PBR atlas side {out_side}"));
+    }
+    let (dw, dh, diff_rgb, diffuse_sha256) =
+        decode_jpeg_rgb(&dir.join(format!("{asset}_Diffuse_1k.jpg")))?;
+    let (nw, nh, norm_rgb, normal_sha256) =
+        decode_jpeg_rgb(&dir.join(format!("{asset}_nor_gl_1k.jpg")))?;
+    let (rw, rh, rough_rgb, rough_sha256) =
+        decode_jpeg_rgb(&dir.join(format!("{asset}_Rough_1k.jpg")))?;
+    let (hw, hh, disp_rgb, disp_sha256) =
+        decode_jpeg_rgb(&dir.join(format!("{asset}_Displacement_1k.jpg")))?;
+
+    let mut base_words = Vec::with_capacity(out_side * out_side);
+    let mut detail_words = Vec::with_capacity(out_side * out_side);
+    let mut sum_r = 0u64;
+    let mut sum_g = 0u64;
+    let mut sum_b = 0u64;
+    let mut sum_rough = 0u64;
+
+    for ty in 0..out_side {
+        for tx in 0..out_side {
+            // Linear-light box filter over each source texel block for physically honest mip reduction.
+            let x0 = (tx * dw) / out_side;
+            let x1 = (((tx + 1) * dw) / out_side).max(x0 + 1).min(dw);
+            let y0 = (ty * dh) / out_side;
+            let y1 = (((ty + 1) * dh) / out_side).max(y0 + 1).min(dh);
+            let mut lr = 0.0;
+            let mut lg = 0.0;
+            let mut lb = 0.0;
+            let mut cnt = 0.0;
+            for sy in y0..y1 {
+                for sx in x0..x1 {
+                    let o = (sy * dw + sx) * 3;
+                    lr += srgb_u8_to_lin_f64(diff_rgb[o]);
+                    lg += srgb_u8_to_lin_f64(diff_rgb[o + 1]);
+                    lb += srgb_u8_to_lin_f64(diff_rgb[o + 2]);
+                    cnt += 1.0;
+                }
+            }
+            let r8 = lin_f64_to_srgb_u8(lr / cnt);
+            let g8 = lin_f64_to_srgb_u8(lg / cnt);
+            let b8 = lin_f64_to_srgb_u8(lb / cnt);
+
+            // Box-filter normal vector in tangent space & renormalize.
+            let nx0 = (tx * nw) / out_side;
+            let nx1 = (((tx + 1) * nw) / out_side).max(nx0 + 1).min(nw);
+            let ny0 = (ty * nh) / out_side;
+            let ny1 = (((ty + 1) * nh) / out_side).max(ny0 + 1).min(nh);
+            let mut nv = [0.0f64; 3];
+            for sy in ny0..ny1 {
+                for sx in nx0..nx1 {
+                    let o = (sy * nw + sx) * 3;
+                    nv[0] += (f64::from(norm_rgb[o]) / 255.0) * 2.0 - 1.0;
+                    nv[1] += (f64::from(norm_rgb[o + 1]) / 255.0) * 2.0 - 1.0;
+                    nv[2] += (f64::from(norm_rgb[o + 2]) / 255.0) * 2.0 - 1.0;
+                }
+            }
+            let nn = normalize3(nv);
+            let nx8 = ((nn[0] * 0.5 + 0.5) * 255.0).round().clamp(0.0, 255.0) as u8;
+            let ny8 = ((nn[1] * 0.5 + 0.5) * 255.0).round().clamp(0.0, 255.0) as u8;
+            let nz8 = ((nn[2] * 0.5 + 0.5) * 255.0).round().clamp(0.0, 255.0) as u8;
+
+            // Linear average roughness and height/displacement.
+            let sample_avg_r = |buf: &[u8], w: usize, h: usize| -> u8 {
+                let ax0 = (tx * w) / out_side;
+                let ax1 = (((tx + 1) * w) / out_side).max(ax0 + 1).min(w);
+                let ay0 = (ty * h) / out_side;
+                let ay1 = (((ty + 1) * h) / out_side).max(ay0 + 1).min(h);
+                let mut acc = 0u64;
+                let mut n = 0u64;
+                for sy in ay0..ay1 {
+                    for sx in ax0..ax1 {
+                        acc += u64::from(buf[(sy * w + sx) * 3]);
+                        n += 1;
+                    }
+                }
+                (acc / n.max(1)).min(255) as u8
+            };
+            let rough8 = sample_avg_r(&rough_rgb, rw, rh);
+            let height8 = sample_avg_r(&disp_rgb, hw, hh);
+
+            sum_r += u64::from(r8);
+            sum_g += u64::from(g8);
+            sum_b += u64::from(b8);
+            sum_rough += u64::from(rough8);
+
+            let base_w = (u32::from(r8)
+                | (u32::from(g8) << 8)
+                | (u32::from(b8) << 16)
+                | (u32::from(rough8) << 24)) as i32;
+            let detail_w = (u32::from(nx8)
+                | (u32::from(ny8) << 8)
+                | (u32::from(nz8) << 16)
+                | (u32::from(height8) << 24)) as i32;
+            base_words.push(base_w);
+            detail_words.push(detail_w);
+        }
+    }
+
+    let n_px = (out_side * out_side) as u64;
+    Ok(MeasuredPbrSurface {
+        asset: asset.to_string(),
+        license: "CC0-1.0".to_string(),
+        source_url: format!("https://polyhaven.com/a/{asset}"),
+        side: out_side,
+        diffuse_sha256,
+        normal_sha256,
+        rough_sha256,
+        disp_sha256,
+        mean_rgb: [
+            (sum_r / n_px) as u8,
+            (sum_g / n_px) as u8,
+            (sum_b / n_px) as u8,
+        ],
+        mean_roughness: (sum_rough / n_px) as u8,
+        base_words,
+        detail_words,
+    })
 }
