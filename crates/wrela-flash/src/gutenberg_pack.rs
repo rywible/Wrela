@@ -2145,6 +2145,248 @@ pub fn ingest_external_corpus_to_cold_bank<B: SlabStorageBackend>(
     pack_curriculum_to_cold_bank(&items, store, slab_target_bytes)
 }
 
+/// Cleanly strip Project Gutenberg legal header/footer boilerplate and normalize line endings
+/// so classical works contribute high-signal literary/philosophical text with zero boilerplate noise.
+pub fn strip_gutenberg_boilerplate(raw: &str) -> String {
+    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let mut start_idx = 0usize;
+    for marker in [
+        "*** START OF THE PROJECT GUTENBERG EBOOK",
+        "*** START OF THIS PROJECT GUTENBERG EBOOK",
+        "***START OF THE PROJECT GUTENBERG EBOOK",
+        "*END*THE SMALL PRINT!",
+    ] {
+        if let Some(pos) = normalized.find(marker) {
+            if let Some(nl) = normalized[pos..].find('\n') {
+                start_idx = pos + nl + 1;
+                break;
+            }
+        }
+    }
+    let slice = &normalized[start_idx..];
+    let mut end_idx = slice.len();
+    for marker in [
+        "*** END OF THE PROJECT GUTENBERG EBOOK",
+        "*** END OF THIS PROJECT GUTENBERG EBOOK",
+        "***END OF THE PROJECT GUTENBERG EBOOK",
+        "End of the Project Gutenberg EBook",
+        "End of Project Gutenberg's",
+    ] {
+        if let Some(pos) = slice.find(marker) {
+            end_idx = end_idx.min(pos);
+        }
+    }
+    slice[..end_idx].trim().to_string()
+}
+
+/// Deduplicate paragraphs deterministically using pure-integer SHA-256 over normalized
+/// alphanumeric tokens, dropping tiny boilerplate lines (`< min_chars`) and exact duplicates.
+/// Returns `(deduped_text, dropped_paragraph_count)`.
+pub fn deduplicate_paragraphs(
+    text: &str,
+    seen_hashes: &mut HashSet<[u8; 32]>,
+    min_chars: usize,
+) -> (String, usize) {
+    let mut kept = Vec::new();
+    let mut dropped = 0usize;
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    for raw_para in normalized.split("\n\n") {
+        let cleaned = raw_para
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if cleaned.len() < min_chars {
+            if !cleaned.is_empty() {
+                dropped += 1;
+            }
+            continue;
+        }
+        let toks = normalize_tokens(&cleaned);
+        if toks.len() < 4 {
+            dropped += 1;
+            continue;
+        }
+        let key_str = toks.join(" ");
+        let digest = sha256_bytes(key_str.as_bytes());
+        if seen_hashes.insert(digest) {
+            kept.push(cleaned);
+        } else {
+            dropped += 1;
+        }
+    }
+    (kept.join("\n\n"), dropped)
+}
+
+/// Split a large UTF-8 text (e.g., a full Project Gutenberg classic > 256 KB) into one or more
+/// slab-bounded `CurriculumSourceVolume` parts (`<= max_volume_bytes <= FLASH_SLAB_MAX_BYTES - 16 KB`),
+/// assigning sequential `volume_id`s and deterministic `ShelfAddress`es within `zone`.
+#[allow(clippy::too_many_arguments)]
+pub fn split_text_into_curriculum_volumes(
+    start_volume_id: u32,
+    title: &str,
+    license: CopyrightLicense,
+    stage: CurriculumStage,
+    zone: u8,
+    start_slot_linear: u32,
+    representative_full_work: bool,
+    source_collection: &str,
+    source_url: &str,
+    text: &str,
+    max_page_bytes: usize,
+    max_volume_bytes: usize,
+) -> Vec<CurriculumSourceVolume> {
+    let all_pages = paginate_utf8_text(text, max_page_bytes);
+    if all_pages.is_empty() {
+        return Vec::new();
+    }
+    let vol_budget = max_volume_bytes.clamp(8 * 1024, FLASH_SLAB_MAX_BYTES - 16 * 1024);
+    let mut groups: Vec<Vec<String>> = Vec::new();
+    let mut cur_pages: Vec<String> = Vec::new();
+    let mut cur_bytes = 16usize;
+    for page in all_pages {
+        let need = page.len() + 4;
+        if !cur_pages.is_empty() && cur_bytes + need > vol_budget {
+            groups.push(std::mem::take(&mut cur_pages));
+            cur_bytes = 16;
+        }
+        cur_bytes += need;
+        cur_pages.push(page);
+    }
+    if !cur_pages.is_empty() {
+        groups.push(cur_pages);
+    }
+
+    let total_parts = groups.len();
+    let mut out = Vec::with_capacity(total_parts);
+    for (part_idx, pages) in groups.into_iter().enumerate() {
+        let vid = start_volume_id + part_idx as u32;
+        let lin = start_slot_linear + part_idx as u32;
+        let addr = ShelfAddress {
+            zone,
+            aisle: (lin / 40) as u16,
+            shelf: ((lin / 8) % 5) as u8,
+            slot: (lin % 8) as u8,
+        };
+        let part_title = if total_parts == 1 {
+            title.to_string()
+        } else {
+            format!("{title} (Part {}/{total_parts})", part_idx + 1)
+        };
+        out.push(CurriculumSourceVolume {
+            volume: SourceVolume {
+                volume_id: vid,
+                title: part_title,
+                license,
+                address: addr,
+                representative_full_work,
+                pages,
+            },
+            stage,
+            source_collection: source_collection.to_string(),
+            source_url: source_url.to_string(),
+            expected_sha256: None,
+        });
+    }
+    out
+}
+
+/// Summary receipt produced by exporting strictly-open staged UTF-8 training streams
+/// (`Zone 15` is structurally unreachable because `LibraryPager` uses `allow_sealed_zone15: false`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StagedCorpusExportReport {
+    pub stage1_volumes: usize,
+    pub stage2_volumes: usize,
+    pub stage3_volumes: usize,
+    pub stage1_bytes: usize,
+    pub stage2_bytes: usize,
+    pub stage3_bytes: usize,
+    pub total_open_bytes: usize,
+    pub stage1_sha256: String,
+    pub stage2_sha256: String,
+    pub stage3_sha256: String,
+    pub all_open_sha256: String,
+}
+
+/// Export strictly-open (`zone != 15`) staged UTF-8 training streams (`stage1_primers.txt`,
+/// `stage2_knowledge.txt`, `stage3_classics.txt`, `all_open_corpus.txt`) directly through a
+/// Zone-15-sealed `LibraryPager` so sealed evaluation text can never leak into training streams.
+pub fn export_staged_open_corpus_streams<B: SlabStorageBackend>(
+    catalog: &GutenbergCatalog,
+    manifest: &CurriculumManifest,
+    store: &B,
+    stages_dir: &Path,
+) -> Result<StagedCorpusExportReport, GutenbergError> {
+    fs::create_dir_all(stages_dir)?;
+    let mut pager = LibraryPager::new(
+        catalog.clone(),
+        LibraryAccessPolicy {
+            allow_sealed_zone15: false,
+            max_open_volumes: 16,
+            ram_cap_bytes: MOBILE_SAFARI_RAM_CAP_BYTES,
+        },
+    )?;
+
+    let mut s1 = String::new();
+    let mut s2 = String::new();
+    let mut s3 = String::new();
+    let mut c1 = 0usize;
+    let mut c2 = 0usize;
+    let mut c3 = 0usize;
+
+    for entry in &manifest.entries {
+        if entry.address.zone == SEALED_EVAL_ZONE || entry.stage == CurriculumStage::SealedEvalZone15
+        {
+            continue;
+        }
+        let target = match entry.stage {
+            CurriculumStage::Stage1PrimersLexicon => {
+                c1 += 1;
+                &mut s1
+            }
+            CurriculumStage::Stage2SimpleWikiOpenTextbooks => {
+                c2 += 1;
+                &mut s2
+            }
+            CurriculumStage::Stage3FullKnowledgeClassics => {
+                c3 += 1;
+                &mut s3
+            }
+            CurriculumStage::SealedEvalZone15 => continue,
+        };
+        target.push_str(&format!("=== {} [{}] ===\n", entry.title, entry.license.spdx_id()));
+        for p in 0..entry.page_count {
+            let page = pager.read_page(entry.volume_id, p, store)?;
+            target.push_str(&page);
+            target.push_str("\n\n");
+        }
+        pager.close_volume(entry.volume_id);
+    }
+
+    let mut all_open = String::with_capacity(s1.len() + s2.len() + s3.len());
+    all_open.push_str(&s1);
+    all_open.push_str(&s2);
+    all_open.push_str(&s3);
+
+    fs::write(stages_dir.join("stage1_primers.txt"), s1.as_bytes())?;
+    fs::write(stages_dir.join("stage2_knowledge.txt"), s2.as_bytes())?;
+    fs::write(stages_dir.join("stage3_classics.txt"), s3.as_bytes())?;
+    fs::write(stages_dir.join("all_open_corpus.txt"), all_open.as_bytes())?;
+
+    Ok(StagedCorpusExportReport {
+        stage1_volumes: c1,
+        stage2_volumes: c2,
+        stage3_volumes: c3,
+        stage1_bytes: s1.len(),
+        stage2_bytes: s2.len(),
+        stage3_bytes: s3.len(),
+        total_open_bytes: all_open.len(),
+        stage1_sha256: sha256_hex(s1.as_bytes()),
+        stage2_sha256: sha256_hex(s2.as_bytes()),
+        stage3_sha256: sha256_hex(s3.as_bytes()),
+        all_open_sha256: sha256_hex(all_open.as_bytes()),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2508,6 +2750,72 @@ mod tests {
             Err(GutenbergError::Sha256PinMismatch { volume_id: 200, .. })
         ));
 
+        let _ = fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn gutenberg_strip_dedup_multipart_split_and_zone15_free_stage_export() {
+        let raw = "The Project Gutenberg eBook of Example\r\n\
+*** START OF THE PROJECT GUTENBERG EBOOK EXAMPLE ***\r\n\
+First clear paragraph of philosophical geometry and physical inquiry across stone walls.\r\n\r\n\
+First clear paragraph of philosophical geometry and physical inquiry across stone walls.\r\n\r\n\
+Second distinct paragraph examining acoustics, refraction, and exact integer conservation.\r\n\
+*** END OF THE PROJECT GUTENBERG EBOOK EXAMPLE ***\r\n\
+Legal footer noise that must never enter the corpus.";
+        let stripped = strip_gutenberg_boilerplate(raw);
+        assert!(stripped.starts_with("First clear paragraph"));
+        assert!(!stripped.contains("Legal footer noise"));
+
+        let mut seen = HashSet::new();
+        let (deduped, dropped) = deduplicate_paragraphs(&stripped, &mut seen, 20);
+        assert_eq!(dropped, 1, "exact duplicate paragraph must be dropped");
+        assert_eq!(deduped.matches("First clear paragraph").count(), 1);
+        assert!(deduped.contains("Second distinct paragraph"));
+
+        // Verify multi-part split for works exceeding a single slab budget
+        let mut long_book = String::new();
+        for i in 0..300 {
+            long_book.push_str(&format!(
+                "Chapter {i} analyzes conserved momentum transfer and integer lattice mechanics across valley reach {i}. "
+            ));
+        }
+        let parts = split_text_into_curriculum_volumes(
+            500,
+            "Long Classical Mechanics Treatise",
+            CopyrightLicense::PublicDomainGutenberg,
+            CurriculumStage::Stage3FullKnowledgeClassics,
+            10,
+            0,
+            true,
+            "ProjectGutenberg",
+            "https://www.gutenberg.org/ebooks/0",
+            &long_book,
+            1024,
+            10 * 1024,
+        );
+        assert!(parts.len() >= 3, "expected >=3 parts, got {}", parts.len());
+        assert_eq!(parts[0].volume.volume_id, 500);
+        assert_eq!(parts[1].volume.volume_id, 501);
+        assert!(parts[0].volume.title.contains("(Part 1/"));
+
+        // Verify staged open stream export excludes sealed Zone 15 strictly
+        let base_dir = std::env::temp_dir().join(format!(
+            "wrela_stage_export_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base_dir);
+        let mut store = OpfsMemorySlabStore::default();
+        let corpus = starter_curriculum_corpus();
+        let (cat, man) =
+            pack_curriculum_to_cold_bank(&corpus, &mut store, FLASH_SLAB_MIN_BYTES).unwrap();
+        let rep = export_staged_open_corpus_streams(&cat, &man, &store, &base_dir).unwrap();
+        assert_eq!(rep.stage1_volumes, 4);
+        assert_eq!(rep.stage2_volumes, 4);
+        assert_eq!(rep.stage3_volumes, 6);
+        assert_eq!(rep.total_open_bytes, rep.stage1_bytes + rep.stage2_bytes + rep.stage3_bytes);
+        let all_open = fs::read_to_string(base_dir.join("all_open_corpus.txt")).unwrap();
+        assert!(all_open.contains("Physical 3D Chess Rulebook"));
+        assert!(!all_open.contains("Quartzite pendulum oscillation"), "Zone 15 MUST NEVER leak into open training streams!");
         let _ = fs::remove_dir_all(&base_dir);
     }
 }
