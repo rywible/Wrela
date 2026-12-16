@@ -253,7 +253,7 @@ if "$EXE" parse-decl --source "$TMP/decl_egg.Wrela" > "$TMP/decl_egg.json"; then
   fail "parse-decl deprecated egg keyword should fail"
 fi
 grep -q '"stage":"decl-parse"' "$TMP/decl_egg.json" || fail "parse-decl egg stage"
-printf 'world Bad \x80 {}\n' > "$TMP/decl_nonascii.Wrela"
+printf 'world Bad \200 {}\n' > "$TMP/decl_nonascii.Wrela"
 if "$EXE" parse-decl --source "$TMP/decl_nonascii.Wrela" > "$TMP/decl_nonascii.json"; then
   fail "parse-decl non-ASCII byte should fail"
 fi
