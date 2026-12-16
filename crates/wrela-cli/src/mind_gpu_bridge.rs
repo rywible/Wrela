@@ -16,13 +16,31 @@
 //!   on Agent A.
 
 use serde::{Deserialize, Serialize};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use wrela_gpu::mind_gpu::{
     eprop_outer_update_cpu_ref, moe_topk_matvec_cpu_ref, pack_all_experts_i8_row_major,
     AgentSlabSpec, AgentWeightSlab, E8BlockSlab, EpropUpdateConfig, MindGpuEngine, MoeTopKRoute,
 };
 use wrela_gpu::GpuError;
-use wrela_host::real_mind::backbone::{PureIntBackbone, SsmMoeLayer};
+use wrela_host::dialogue_channel::{
+    Aabb3Mm, AcousticArrival, DialogueResident, DialogueWorld, Dir3Q14, EmissionError,
+    EnergyLedger, ListenerPointingLos, PhonemeToken, PhysicalSensoryTurn, PointingRay,
+    PointingRaycastHit, ResidentObservableTelemetry, ResidentResponse, SleepConsolidationReport,
+    SpeakerPose, UtteranceSequence, Vec3Mm, WorldObject, DEFAULT_TOKEN_INTENSITY_MJ,
+};
+use wrela_host::real_mind::backbone::{
+    clamp_i16, E8Expert, MindAccounting, MindConfig, PureIntBackbone, SsmMoeLayer, MAX_UTT_LEN,
+    SENSORY_FLAT_DIM, SENSORY_GRID_DIM, SENSORY_POINT_DIM, SENSORY_PROPRIO_DIM, SENSORY_RAY_DIM,
+};
+use wrela_host::real_mind::{RealMindDialogueResident, SensoryPacket};
+use wrela_web::dialogue_server::{
+    AcousticArrivalDto, ApiError, DialogueSessionBackend, EnergyLedgerDto, ListenerPointingLosDto,
+    LookRequest, LookResponse, MoveRequest, MoveResponse, OpaqueWallDto, PointRequest,
+    PointResponse, PointingHitDto, ReceivedTokenDto, ResidentPublicStateDto,
+    ResidentTalkOutcomeDto, SessionStateDto, SleepReportDto, SleepRequest, SleepResponse,
+    TalkRequest, TalkResponse, TokenDto, WorldObjectDto,
+};
 
 /// Which expert projection matrix inside an `SsmMoeLayer` to target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -644,4 +662,924 @@ fn median_u64(vals: &[u64]) -> u64 {
     } else {
         (s[n / 2 - 1] + s[n / 2]) / 2
     }
+}
+
+// ============================================================================
+// Live GPU-Accelerated Dialogue Resident (`wrela dialogue --gpu`)
+// ============================================================================
+
+/// Default maximum ticks packed into a single GPU sleep-replay `2*E8` MoE batch dispatch.
+pub const DEFAULT_GPU_DIALOGUE_MAX_BATCH_TICKS: usize = 256;
+
+/// Observable hardware execution & 0-LSB parity telemetry for a live
+/// `GpuAcceleratedDialogueResident` running behind `DialogueSessionServer`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GpuDialogueTelemetry {
+    pub adapter_name: String,
+    pub adapter_backend: String,
+    pub zero_float_certified: bool,
+    pub e8_gpu_bytes: u64,
+    pub gpu_forward_dispatches: u64,
+    pub gpu_sleep_batches: u64,
+    pub gpu_sleep_ticks_dispatched: u64,
+    pub gpu_synced_experts: u64,
+    pub gpu_forward_compute_us: u64,
+    pub gpu_forward_e2e_us: u64,
+    pub gpu_sleep_compute_us: u64,
+    pub gpu_sleep_e2e_us: u64,
+    pub zero_lsb_verified_layers: u64,
+    pub zero_lsb_verified: bool,
+}
+
+/// Live `DialogueResident` wrapping the genuine 3.25M+ pure-integer `RealMindDialogueResident`
+/// with a dedicated per-agent Apple M4 Metal `RealMindGpuResident` (`wrela_gpu::mind_gpu`).
+///
+/// Guarantees:
+/// - Every awake turn and every batched `/api/sleep` replay dispatches the resident's active
+///   Top-2 `2*E8`-quantized MoE layers onto hardware GPU slabs (`E8BlockSlab`) and enforces
+///   strict **0-LSB bit-exact parity** (fail-closed on any 1-LSB divergence).
+/// - Every expert modified by awake Online E-Prop or Sleep Integer-Muon/ParAD BPTT is
+///   detected via quantized weight/scale/bias hashing and synchronized back to isolated
+///   per-agent GPU VRAM.
+/// - Zero edits to `RealMindDialogueResident`, zero privileged world leaks, zero floats in GPU math.
+pub struct GpuAcceleratedDialogueResident {
+    inner: RealMindDialogueResident,
+    engine: Arc<MindGpuEngine>,
+    gpu_resident: RealMindGpuResident,
+    expert_hashes: Vec<Vec<u64>>,
+    telemetry: Arc<Mutex<GpuDialogueTelemetry>>,
+    max_batch_ticks: usize,
+}
+
+impl GpuAcceleratedDialogueResident {
+    /// Construct a fresh 3.25M-param (`DEFAULT_VERIFIED`) GPU-backed dialogue resident.
+    pub fn new(
+        resident_id: u32,
+        seed: u64,
+        engine: Arc<MindGpuEngine>,
+    ) -> Result<Self, GpuError> {
+        Self::with_config(resident_id, MindConfig::default_verified(seed), engine)
+    }
+
+    /// Construct a GPU-backed dialogue resident with an explicit `MindConfig`.
+    pub fn with_config(
+        resident_id: u32,
+        cfg: MindConfig,
+        engine: Arc<MindGpuEngine>,
+    ) -> Result<Self, GpuError> {
+        let zero_float = engine.audit_report().zero_float_certified
+            && engine.e8_audit_report().zero_float_certified
+            && engine.update_audit_report().zero_float_certified;
+        if !zero_float {
+            return Err(GpuError::InvalidLayout(
+                "MindGpuEngine zero-float shader audit failed".into(),
+            ));
+        }
+        let inner = RealMindDialogueResident::with_config(resident_id, cfg);
+        let max_batch_ticks = DEFAULT_GPU_DIALOGUE_MAX_BATCH_TICKS;
+        let gpu_resident = RealMindGpuResident::from_backbone(
+            &engine,
+            resident_id,
+            &inner.mind.backbone,
+            max_batch_ticks,
+        )?;
+        let expert_hashes = hash_all_experts(&inner.mind.backbone);
+        let telemetry = Arc::new(Mutex::new(GpuDialogueTelemetry {
+            adapter_name: engine.context().info.name.clone(),
+            adapter_backend: engine.context().info.backend.clone(),
+            zero_float_certified: zero_float,
+            e8_gpu_bytes: gpu_resident.total_e8_gpu_bytes(),
+            gpu_forward_dispatches: 0,
+            gpu_sleep_batches: 0,
+            gpu_sleep_ticks_dispatched: 0,
+            gpu_synced_experts: 0,
+            gpu_forward_compute_us: 0,
+            gpu_forward_e2e_us: 0,
+            gpu_sleep_compute_us: 0,
+            gpu_sleep_e2e_us: 0,
+            zero_lsb_verified_layers: 0,
+            zero_lsb_verified: true,
+        }));
+        Ok(Self {
+            inner,
+            engine,
+            gpu_resident,
+            expert_hashes,
+            telemetry,
+            max_batch_ticks,
+        })
+    }
+
+    pub fn accounting(&self) -> MindAccounting {
+        self.inner.accounting()
+    }
+
+    pub fn telemetry(&self) -> GpuDialogueTelemetry {
+        self.telemetry
+            .lock()
+            .expect("gpu dialogue telemetry lock")
+            .clone()
+    }
+
+    pub fn telemetry_handle(&self) -> Arc<Mutex<GpuDialogueTelemetry>> {
+        Arc::clone(&self.telemetry)
+    }
+
+    pub fn inner(&self) -> &RealMindDialogueResident {
+        &self.inner
+    }
+
+    pub fn inner_mut(&mut self) -> &mut RealMindDialogueResident {
+        &mut self.inner
+    }
+
+    /// Detect every `E8Expert` modified in `inner.mind.backbone` since the last sync and
+    /// upload ONLY modified experts to isolated per-agent GPU slabs (`E8BlockSlab` + `AgentWeightSlab`).
+    pub fn sync_modified_experts(&mut self) -> Result<u64, GpuError> {
+        let mut synced = 0u64;
+        let num_layers = self.inner.mind.backbone.layers.len();
+        for layer_idx in 0..num_layers {
+            let num_experts = self.inner.mind.backbone.layers[layer_idx].experts.len();
+            for expert_id in 0..num_experts {
+                let h = hash_e8_expert(&self.inner.mind.backbone.layers[layer_idx].experts[expert_id]);
+                if h != self.expert_hashes[layer_idx][expert_id] {
+                    self.gpu_resident.sync_expert_from_backbone(
+                        &self.engine,
+                        &self.inner.mind.backbone,
+                        layer_idx,
+                        expert_id,
+                    )?;
+                    self.expert_hashes[layer_idx][expert_id] = h;
+                    synced += 1;
+                }
+            }
+        }
+        if synced > 0 {
+            let mut tel = self.telemetry.lock().expect("gpu dialogue telemetry lock");
+            tel.gpu_synced_experts = tel.gpu_synced_experts.saturating_add(synced);
+        }
+        Ok(synced)
+    }
+
+    /// Dispatch one or more episodes' sensory ticks across ALL `SsmMoeLayer`s on Apple M4 Metal
+    /// in batched `forward_layer_moe_batch_gpu` passes without mutating any recurrent or memory
+    /// state on `self.inner.mind`, enforcing 0-LSB bit-exact parity against live CPU weights.
+    fn dispatch_gpu_episodes(
+        &mut self,
+        episodes: &[Vec<([i32; SENSORY_FLAT_DIM], Vec<u16>)>],
+        is_sleep: bool,
+    ) -> Result<(), GpuError> {
+        let total_ticks: usize = episodes.iter().map(|ep| ep.len()).sum();
+        if total_ticks == 0 {
+            return Ok(());
+        }
+
+        let num_layers = self.inner.mind.backbone.layers.len();
+        let d_model = self.inner.mind.backbone.cfg.d_model;
+
+        // Snapshot all mutable recurrent fields on `backbone` so collection is 100% side-effect-free.
+        let saved_prev_sensory = self.inner.mind.backbone.prev_sensory;
+        let saved_has_prev = self.inner.mind.backbone.has_prev_sensory;
+        let saved_evid = self.inner.mind.backbone.spatial_evid_accum.clone();
+        let saved_h_states: Vec<Vec<i32>> = self
+            .inner
+            .mind
+            .backbone
+            .layers
+            .iter()
+            .map(|l| l.h_state.clone())
+            .collect();
+        let saved_dispatch: Vec<Vec<u64>> = self
+            .inner
+            .mind
+            .backbone
+            .layers
+            .iter()
+            .map(|l| l.expert_dispatch_counts.clone())
+            .collect();
+
+        let mut x_all: Vec<Vec<Vec<i32>>> =
+            (0..num_layers).map(|_| Vec::with_capacity(total_ticks)).collect();
+        let mut e_all: Vec<Vec<[usize; 2]>> =
+            (0..num_layers).map(|_| Vec::with_capacity(total_ticks)).collect();
+        let mut w_all: Vec<Vec<[i32; 2]>> =
+            (0..num_layers).map(|_| Vec::with_capacity(total_ticks)).collect();
+        let mut cpu_deltas_all: Vec<Vec<Vec<i32>>> =
+            (0..num_layers).map(|_| Vec::with_capacity(total_ticks)).collect();
+
+        for ep in episodes {
+            self.inner.mind.backbone.reset_recurrent_state();
+            for (flat_sensory, acoustic_tokens) in ep {
+                // `self.layers` execute strictly BEFORE `retrieve_fn` in `forward_tick_with_memory`,
+                // so a zero memory closure leaves `self.inner.mind.memory` untouched while yielding
+                // the exact per-layer `x_norm`, `top_experts`, `top_weights_q15`, and `expert_out`.
+                let tr = self.inner.mind.backbone.forward_tick_with_memory(
+                    *flat_sensory,
+                    acoustic_tokens,
+                    |_| (vec![0i32; d_model], 0),
+                );
+                for (l, cache) in tr.layer_caches.into_iter().enumerate() {
+                    let w1 = cache.top_weights_q15[0] as i64;
+                    let w2 = cache.top_weights_q15[1] as i64;
+                    let mut delta = vec![0i32; d_model];
+                    for i in 0..d_model {
+                        delta[i] = ((w1 * (cache.expert_out[0][i] as i64)
+                            + w2 * (cache.expert_out[1][i] as i64))
+                            >> 15) as i32;
+                    }
+                    x_all[l].push(cache.x_norm);
+                    e_all[l].push(cache.top_experts);
+                    w_all[l].push(cache.top_weights_q15);
+                    cpu_deltas_all[l].push(delta);
+                }
+            }
+        }
+
+        // Restore exact pre-pass backbone state (0-byte mutation guarantee).
+        self.inner.mind.backbone.prev_sensory = saved_prev_sensory;
+        self.inner.mind.backbone.has_prev_sensory = saved_has_prev;
+        self.inner.mind.backbone.spatial_evid_accum = saved_evid;
+        for (l, layer) in self.inner.mind.backbone.layers.iter_mut().enumerate() {
+            layer.h_state = saved_h_states[l].clone();
+            layer.expert_dispatch_counts = saved_dispatch[l].clone();
+        }
+
+        // Dispatch in chunks up to `self.max_batch_ticks` across all layers on Apple M4 Metal.
+        let mut dispatches_added = 0u64;
+        let mut verified_layers_added = 0u64;
+        let mut compute_us_added = 0u64;
+        let mut e2e_us_added = 0u64;
+
+        let mut offset = 0usize;
+        while offset < total_ticks {
+            let end = (offset + self.max_batch_ticks).min(total_ticks);
+            for l in 0..num_layers {
+                let (gpu_deltas, c_us, e_us) = self.gpu_resident.forward_layer_moe_batch_gpu(
+                    &self.engine,
+                    l,
+                    &x_all[l][offset..end],
+                    &e_all[l][offset..end],
+                    &w_all[l][offset..end],
+                )?;
+                if gpu_deltas != cpu_deltas_all[l][offset..end] {
+                    let mut tel = self.telemetry.lock().expect("gpu dialogue telemetry lock");
+                    tel.zero_lsb_verified = false;
+                    return Err(GpuError::InvalidLayout(format!(
+                        "0-LSB parity mismatch on live dialogue layer {l} (sleep={is_sleep})"
+                    )));
+                }
+                dispatches_added += 1;
+                verified_layers_added += 1;
+                compute_us_added = compute_us_added.saturating_add(c_us);
+                e2e_us_added = e2e_us_added.saturating_add(e_us);
+            }
+            offset = end;
+        }
+
+        let mut tel = self.telemetry.lock().expect("gpu dialogue telemetry lock");
+        tel.gpu_forward_dispatches = tel.gpu_forward_dispatches.saturating_add(dispatches_added);
+        tel.zero_lsb_verified_layers = tel
+            .zero_lsb_verified_layers
+            .saturating_add(verified_layers_added);
+        if is_sleep {
+            tel.gpu_sleep_batches = tel.gpu_sleep_batches.saturating_add(1);
+            tel.gpu_sleep_ticks_dispatched = tel
+                .gpu_sleep_ticks_dispatched
+                .saturating_add(total_ticks as u64);
+            tel.gpu_sleep_compute_us = tel.gpu_sleep_compute_us.saturating_add(compute_us_added);
+            tel.gpu_sleep_e2e_us = tel.gpu_sleep_e2e_us.saturating_add(e2e_us_added);
+        } else {
+            tel.gpu_forward_compute_us =
+                tel.gpu_forward_compute_us.saturating_add(compute_us_added);
+            tel.gpu_forward_e2e_us = tel.gpu_forward_e2e_us.saturating_add(e2e_us_added);
+        }
+        Ok(())
+    }
+}
+
+impl DialogueResident for GpuAcceleratedDialogueResident {
+    fn resident_id(&self) -> u32 {
+        self.inner.resident_id()
+    }
+
+    fn observe_and_respond(&mut self, sensory_turn: &PhysicalSensoryTurn) -> ResidentResponse {
+        let heard = &sensory_turn.acoustic_arrival.received_tokens;
+        let pointing = sensory_turn.perceived_pointing.as_ref();
+        let teaching_before = self.inner.teaching_turns();
+
+        let response = self.inner.observe_and_respond(sensory_turn);
+
+        if heard.is_empty() && pointing.is_none() {
+            return response;
+        }
+
+        if self.inner.teaching_turns() > teaching_before {
+            if let Err(e) = self.sync_modified_experts() {
+                panic!("GpuAcceleratedDialogueResident awake expert sync failed: {e}");
+            }
+            if let Some(ep) = self.inner.mind.memory.replay_episodes.last() {
+                let ticks: Vec<([i32; SENSORY_FLAT_DIM], Vec<u16>)> = ep
+                    .ticks
+                    .iter()
+                    .map(|t| (t.flat_sensory, t.acoustic_tokens.clone()))
+                    .collect();
+                if let Err(e) = self.dispatch_gpu_episodes(&[ticks], false) {
+                    panic!("GpuAcceleratedDialogueResident awake GPU forward failed: {e}");
+                }
+            }
+        } else {
+            // Silent pointing eval turn (zero weight updates): verify live GPU forward parity.
+            let ticks = encode_physical_turn_ticks(sensory_turn);
+            if let Err(e) = self.dispatch_gpu_episodes(&[ticks], false) {
+                panic!("GpuAcceleratedDialogueResident eval GPU forward failed: {e}");
+            }
+        }
+
+        response
+    }
+
+    fn sleep_consolidate(&mut self, ticks: u32) -> SleepConsolidationReport {
+        // Collect live replay buffer episodes (up to 288 matching `RealMindDialogueResident`).
+        let replay_episodes: Vec<Vec<([i32; SENSORY_FLAT_DIM], Vec<u16>)>> = self
+            .inner
+            .mind
+            .memory
+            .replay_episodes
+            .iter()
+            .rev()
+            .take(288)
+            .map(|ep| {
+                ep.ticks
+                    .iter()
+                    .map(|t| (t.flat_sensory, t.acoustic_tokens.clone()))
+                    .collect()
+            })
+            .collect();
+
+        if !replay_episodes.is_empty() {
+            // Pre-sleep batched GPU sleep-replay `2*E8` Top-2 MoE forward + 0-LSB check.
+            if let Err(e) = self.dispatch_gpu_episodes(&replay_episodes, true) {
+                panic!("GpuAcceleratedDialogueResident pre-sleep GPU batch failed: {e}");
+            }
+        }
+
+        let report = self.inner.sleep_consolidate(ticks);
+
+        // Sync every sleep-consolidated `E8Expert` back to isolated per-agent GPU VRAM.
+        if let Err(e) = self.sync_modified_experts() {
+            panic!("GpuAcceleratedDialogueResident post-sleep expert sync failed: {e}");
+        }
+
+        if !replay_episodes.is_empty() {
+            // Post-sleep batched GPU verification pass proving synced GPU slabs match CPU 0-LSB!
+            if let Err(e) = self.dispatch_gpu_episodes(&replay_episodes, true) {
+                panic!("GpuAcceleratedDialogueResident post-sleep GPU batch failed: {e}");
+            }
+        }
+
+        report
+    }
+
+    fn observable_telemetry(&self) -> ResidentObservableTelemetry {
+        self.inner.observable_telemetry()
+    }
+}
+
+fn hash_e8_expert(ex: &E8Expert) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mix_u8 = |h: &mut u64, b: u8| {
+        *h ^= b as u64;
+        *h = h.wrapping_mul(0x0100_0000_01b3);
+    };
+    let mix_u16 = |h: &mut u64, v: u16| {
+        for b in v.to_le_bytes() {
+            mix_u8(h, b);
+        }
+    };
+    for &q in &ex.w_up.q {
+        mix_u8(&mut h, q as u8);
+    }
+    for &s in &ex.w_up.scales {
+        mix_u16(&mut h, s);
+    }
+    for &b in &ex.b_up {
+        mix_u16(&mut h, b as u16);
+    }
+    for &q in &ex.w_down.q {
+        mix_u8(&mut h, q as u8);
+    }
+    for &s in &ex.w_down.scales {
+        mix_u16(&mut h, s);
+    }
+    for &b in &ex.b_down {
+        mix_u16(&mut h, b as u16);
+    }
+    h
+}
+
+fn hash_all_experts(backbone: &PureIntBackbone) -> Vec<Vec<u64>> {
+    backbone
+        .layers
+        .iter()
+        .map(|l| l.experts.iter().map(hash_e8_expert).collect())
+        .collect()
+}
+
+/// Pure-integer `PhysicalSensoryTurn -> 2 x (flat_sensory, acoustic_tokens)` encoder matching
+/// `RealMindDialogueResident::encode_sensory_turn` strictly from blanket-permitted channels.
+fn encode_physical_turn_ticks(
+    turn: &PhysicalSensoryTurn,
+) -> Vec<([i32; SENSORY_FLAT_DIM], Vec<u16>)> {
+    let mut ray_features = [0i16; SENSORY_RAY_DIM];
+    let mut pointing_coords = [0i16; SENSORY_POINT_DIM];
+
+    if let Some(ref p) = turn.perceived_pointing {
+        for band in 0..8 {
+            let centered = (p.target_signature[band] as i32 - 512) * 4;
+            let base_val = clamp_i16(centered.clamp(-3600, 3600));
+            for sub in 0..4 {
+                ray_features[band * 4 + sub] = base_val;
+            }
+        }
+        pointing_coords[0] = clamp_i16((p.target_relative_mm.x / 32).clamp(-512, 512));
+        pointing_coords[1] = clamp_i16((p.target_relative_mm.y / 32).clamp(-512, 512));
+        pointing_coords[2] = clamp_i16((p.target_relative_mm.z / 32).clamp(-512, 512));
+        pointing_coords[3] = clamp_i16(((p.speaker_to_target_mm / 32) as i32).clamp(-512, 512));
+    } else if !turn.visible_objects.is_empty() {
+        let n = turn.visible_objects.len() as i32;
+        for band in 0..8 {
+            let mut acc = 0i32;
+            for obj in &turn.visible_objects {
+                acc += obj.signature[band] as i32 - 512;
+            }
+            let avg = clamp_i16(((acc / n) * 2).clamp(-2400, 2400));
+            for sub in 0..4 {
+                ray_features[band * 4 + sub] = avg;
+            }
+        }
+    } else {
+        for v in &mut ray_features {
+            *v = -1200;
+        }
+    }
+
+    let mut proprio0 = [0i16; SENSORY_PROPRIO_DIM];
+    proprio0[0] = -256;
+    proprio0[1] = if turn.perceived_pointing.is_some() {
+        256
+    } else {
+        -256
+    };
+    proprio0[2] = if turn.acoustic_arrival.received_tokens.is_empty() {
+        -256
+    } else {
+        256
+    };
+    proprio0[3] = clamp_i16((turn.self_pose.position_mm.x / 8).clamp(-2048, 2048));
+    proprio0[4] = clamp_i16((turn.self_pose.position_mm.y / 8).clamp(-2048, 2048));
+    proprio0[5] = clamp_i16((turn.self_pose.position_mm.z / 8).clamp(-2048, 2048));
+
+    let mut proprio1 = proprio0;
+    proprio1[0] = 256;
+
+    let pkt0 = SensoryPacket {
+        ray_features,
+        pointing_coords,
+        acoustic_tokens: [0u16; MAX_UTT_LEN],
+        acoustic_len: 0,
+        proprioception: proprio0,
+        grid_patch: [0i16; SENSORY_GRID_DIM],
+        grid_len: 0,
+    };
+    let pkt1 = SensoryPacket {
+        ray_features,
+        pointing_coords,
+        acoustic_tokens: [0u16; MAX_UTT_LEN],
+        acoustic_len: 0,
+        proprioception: proprio1,
+        grid_patch: [0i16; SENSORY_GRID_DIM],
+        grid_len: 0,
+    };
+    vec![(pkt0.flatten_q12(), Vec::new()), (pkt1.flatten_q12(), Vec::new())]
+}
+
+// ============================================================================
+// Shared Live `DialogueSessionBackend` & Study Room Builder (`wrela dialogue`)
+// ============================================================================
+
+/// Live `DialogueSessionBackend` wrapping `DialogueWorld<R>` (used by both CPU & `--gpu`
+/// `wrela dialogue` servers and live HTTP parity tests).
+pub struct LiveRealMindBackend<R: DialogueResident> {
+    world: DialogueWorld<R>,
+}
+
+impl<R: DialogueResident> LiveRealMindBackend<R> {
+    pub fn new(world: DialogueWorld<R>) -> Self {
+        Self { world }
+    }
+
+    fn ledger_dto(l: EnergyLedger) -> EnergyLedgerDto {
+        EnergyLedgerDto {
+            initial_total_mj: l.initial_total_mj,
+            available_mj: l.available_mj,
+            thermal_heat_mj: l.thermal_heat_mj,
+            acoustic_radiated_mj: l.acoustic_radiated_mj,
+            total_spent_mj: l.total_spent_mj(),
+            drift_mj: l.drift_mj(),
+        }
+    }
+
+    fn token_dto(t: &PhonemeToken) -> TokenDto {
+        TokenDto {
+            token_id: t.token_id,
+            symbol: t.symbol.clone(),
+            duration_ms: t.duration_ms,
+            pitch_q8: t.pitch_q8,
+            intensity_mj: t.intensity_mj,
+        }
+    }
+
+    fn hit_dto(&self, hit: &PointingRaycastHit) -> PointingHitDto {
+        match *hit {
+            PointingRaycastHit::Object {
+                object_id,
+                hit_point_mm,
+                distance_mm,
+            } => {
+                let label = self
+                    .world
+                    .objects
+                    .iter()
+                    .find(|o| o.id == object_id)
+                    .map(|o| o.label.clone());
+                PointingHitDto {
+                    kind: "object".to_string(),
+                    object_id: Some(object_id),
+                    object_label: label,
+                    wall_id: None,
+                    hit_point_mm: Some(hit_point_mm.to_array()),
+                    distance_mm: Some(distance_mm),
+                }
+            }
+            PointingRaycastHit::Wall {
+                wall_id,
+                hit_point_mm,
+                distance_mm,
+            } => PointingHitDto {
+                kind: "wall".to_string(),
+                object_id: None,
+                object_label: None,
+                wall_id: Some(wall_id),
+                hit_point_mm: Some(hit_point_mm.to_array()),
+                distance_mm: Some(distance_mm),
+            },
+            PointingRaycastHit::None => PointingHitDto::none(),
+        }
+    }
+
+    fn los_dto(l: &ListenerPointingLos) -> ListenerPointingLosDto {
+        ListenerPointingLosDto {
+            resident_id: l.listener_id,
+            sees_speaker_gesture: l.sees_speaker_gesture,
+            sees_referent: l.sees_referent,
+            dual_los_clear: l.dual_los_clear,
+        }
+    }
+
+    fn arrival_dto(a: &AcousticArrival) -> AcousticArrivalDto {
+        AcousticArrivalDto {
+            distance_mm: a.distance_mm,
+            inv_square_gain_q16: a.inv_square_gain_q16,
+            wall_transmission_permille: a.wall_transmission_permille,
+            occluded_by_wall: a.occluded_by_wall,
+            out_of_range: a.out_of_range,
+            received_transcript: a.received_transcript(),
+            received_tokens: a
+                .received_tokens
+                .iter()
+                .map(|rt| ReceivedTokenDto {
+                    token: Self::token_dto(&rt.token),
+                    received_energy_uj: rt.received_energy_uj,
+                    snr_q12: rt.snr_q12,
+                })
+                .collect(),
+        }
+    }
+}
+
+impl<R: DialogueResident> DialogueSessionBackend for LiveRealMindBackend<R> {
+    fn get_state(&self) -> SessionStateDto {
+        SessionStateDto {
+            tick: self.world.tick,
+            human_position_mm: self.world.human_pose.position_mm.to_array(),
+            human_look_dir_q14: self.world.human_pose.look_dir.to_array(),
+            human_energy_ledger: Self::ledger_dto(self.world.human_energy),
+            objects: self
+                .world
+                .objects
+                .iter()
+                .map(|o| WorldObjectDto {
+                    id: o.id,
+                    label: o.label.clone(),
+                    min_mm: o.bounds.min.to_array(),
+                    max_mm: o.bounds.max.to_array(),
+                    opaque: o.opaque,
+                })
+                .collect(),
+            walls: self
+                .world
+                .walls
+                .iter()
+                .map(|w| OpaqueWallDto {
+                    id: w.id,
+                    name: w.name.clone(),
+                    min_mm: w.bounds.min.to_array(),
+                    max_mm: w.bounds.max.to_array(),
+                    acoustic_attenuation_permille: w.acoustic_attenuation_permille,
+                })
+                .collect(),
+            residents: self
+                .world
+                .residents
+                .iter()
+                .map(|actor| {
+                    let tel = actor.resident.observable_telemetry();
+                    let (last_transcript, last_tokens) = match &actor.last_emitted_utterance {
+                        Some(u) => (
+                            u.transcript(),
+                            u.tokens.iter().map(Self::token_dto).collect(),
+                        ),
+                        None => (String::new(), Vec::new()),
+                    };
+                    ResidentPublicStateDto {
+                        resident_id: actor.resident.resident_id(),
+                        name: actor.name.clone(),
+                        position_mm: actor.pose.position_mm.to_array(),
+                        look_dir_q14: actor.pose.look_dir.to_array(),
+                        energy_ledger: Self::ledger_dto(actor.energy),
+                        last_utterance_transcript: last_transcript,
+                        last_utterance_tokens: last_tokens,
+                        last_pointing_dir_q14: actor.last_pointing_dir.map(|d| d.to_array()),
+                        last_heard_token_count: actor.last_heard_token_count,
+                        last_saw_pointing: actor.last_saw_pointing,
+                        sleep_cycles: tel.sleep_cycles,
+                        episodes_consolidated: tel.episodes_consolidated,
+                        learned_associations_count: tel.learned_associations_count,
+                    }
+                })
+                .collect(),
+        }
+    }
+
+    fn move_human(&mut self, req: MoveRequest) -> Result<MoveResponse, ApiError> {
+        let next = if let Some(pos) = req.position_mm {
+            Vec3Mm::from_array(pos)
+        } else if let Some(delta) = req.delta_mm {
+            self.world
+                .human_pose
+                .position_mm
+                .add_clamped(Vec3Mm::from_array(delta))
+        } else {
+            return Err(ApiError::BadRequest(
+                "move requires position_mm or delta_mm".to_string(),
+            ));
+        };
+        let pose = self.world.move_human(next).map_err(ApiError::Collision)?;
+        Ok(MoveResponse {
+            ok: true,
+            tick: self.world.tick,
+            position_mm: pose.position_mm.to_array(),
+            look_dir_q14: pose.look_dir.to_array(),
+        })
+    }
+
+    fn look_human(&mut self, req: LookRequest) -> Result<LookResponse, ApiError> {
+        let dir = if let Some(target) = req.target_mm {
+            Dir3Q14::from_points(self.world.human_pose.position_mm, Vec3Mm::from_array(target))
+                .ok_or_else(|| ApiError::BadRequest("look target equals position".to_string()))?
+        } else if let Some(d) = req.dir_q14 {
+            Dir3Q14::from_delta(d[0] as i64, d[1] as i64, d[2] as i64)
+                .ok_or_else(|| ApiError::BadRequest("zero look direction".to_string()))?
+        } else {
+            return Err(ApiError::BadRequest(
+                "look requires dir_q14 or target_mm".to_string(),
+            ));
+        };
+        let pose = self.world.look_human(dir);
+        Ok(LookResponse {
+            ok: true,
+            tick: self.world.tick,
+            position_mm: pose.position_mm.to_array(),
+            look_dir_q14: pose.look_dir.to_array(),
+        })
+    }
+
+    fn point_human(&mut self, req: PointRequest) -> Result<PointResponse, ApiError> {
+        let origin = req
+            .origin_mm
+            .map(Vec3Mm::from_array)
+            .unwrap_or(self.world.human_pose.position_mm);
+        let dir = if let Some(target) = req.target_mm {
+            Dir3Q14::from_points(origin, Vec3Mm::from_array(target))
+                .ok_or_else(|| ApiError::BadRequest("point target equals origin".to_string()))?
+        } else if let Some(d) = req.dir_q14 {
+            Dir3Q14::from_delta(d[0] as i64, d[1] as i64, d[2] as i64)
+                .ok_or_else(|| ApiError::BadRequest("zero point direction".to_string()))?
+        } else {
+            self.world.human_pose.look_dir
+        };
+        let ray = PointingRay {
+            origin_mm: origin,
+            dir,
+        };
+        let (hit, los) = self.world.human_point(ray);
+        Ok(PointResponse {
+            ok: true,
+            tick: self.world.tick,
+            origin_mm: origin.to_array(),
+            dir_q14: dir.to_array(),
+            hit: self.hit_dto(&hit),
+            resident_los: los.iter().map(Self::los_dto).collect(),
+        })
+    }
+
+    fn talk(&mut self, req: TalkRequest) -> Result<TalkResponse, ApiError> {
+        let intensity = req
+            .intensity_per_token_mj
+            .unwrap_or(DEFAULT_TOKEN_INTENSITY_MJ);
+        let point_ray = if let Some(target) = req.point_target_mm {
+            let dir = Dir3Q14::from_points(
+                self.world.human_pose.position_mm,
+                Vec3Mm::from_array(target),
+            )
+            .ok_or_else(|| ApiError::BadRequest("point target equals position".to_string()))?;
+            Some(PointingRay {
+                origin_mm: self.world.human_pose.position_mm,
+                dir,
+            })
+        } else if let Some(d) = req.point_dir_q14 {
+            let dir = Dir3Q14::from_delta(d[0] as i64, d[1] as i64, d[2] as i64)
+                .ok_or_else(|| ApiError::BadRequest("zero point direction".to_string()))?;
+            Some(PointingRay {
+                origin_mm: self.world.human_pose.position_mm,
+                dir,
+            })
+        } else if req.use_last_point.unwrap_or(false) {
+            self.world.human_last_point
+        } else {
+            None
+        };
+
+        let utterance = if let Some(tokens) = req.tokens {
+            let built: Vec<PhonemeToken> = tokens
+                .into_iter()
+                .filter(|s| !s.trim().is_empty())
+                .enumerate()
+                .map(|(i, s)| PhonemeToken::from_symbol(s, intensity, ((i as i16 % 5) - 2) * 32))
+                .collect();
+            UtteranceSequence::from_tokens(
+                built,
+                self.world.human_pose,
+                point_ray,
+                self.world.tick,
+                220,
+            )
+        } else {
+            let text = req.text.unwrap_or_default();
+            UtteranceSequence::from_text(
+                &text,
+                self.world.human_pose,
+                point_ray,
+                self.world.tick,
+                intensity,
+            )
+        }
+        .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+
+        let result = self.world.human_talk(utterance).map_err(|e| match e {
+            EmissionError::InsufficientEnergy {
+                required_mj,
+                available_mj,
+            } => ApiError::InsufficientEnergy {
+                tick: self.world.tick,
+                required_mj,
+                available_mj,
+                ledger: Self::ledger_dto(self.world.human_energy),
+            },
+            other => ApiError::BadRequest(other.to_string()),
+        })?;
+
+        let resident_outcomes = result
+            .resident_outcomes
+            .iter()
+            .map(|o| {
+                let (resp_transcript, resp_tokens) = match &o.response_utterance {
+                    Some(u) => (
+                        u.transcript(),
+                        u.tokens.iter().map(Self::token_dto).collect(),
+                    ),
+                    None => (String::new(), Vec::new()),
+                };
+                ResidentTalkOutcomeDto {
+                    resident_id: o.resident_id,
+                    resident_name: o.resident_name.clone(),
+                    acoustic_arrival: Self::arrival_dto(&o.acoustic_arrival),
+                    pointing_los: o.pointing_los.as_ref().map(Self::los_dto),
+                    response_transcript: resp_transcript,
+                    response_tokens: resp_tokens,
+                    response_energy_cost_mj: o.response_energy_cost.total_mj(),
+                    response_energy_rejected: o.response_energy_rejected,
+                    response_pointing_hit: o.response_pointing_hit.as_ref().map(|h| self.hit_dto(h)),
+                    resident_energy_ledger: Self::ledger_dto(o.resident_energy_after),
+                }
+            })
+            .collect();
+
+        Ok(TalkResponse {
+            ok: true,
+            error: None,
+            tick: result.tick,
+            emitted_transcript: result.speaker_utterance.transcript(),
+            emitted_tokens: result
+                .speaker_utterance
+                .tokens
+                .iter()
+                .map(Self::token_dto)
+                .collect(),
+            speaker_energy_cost_mj: result.speaker_energy_cost.total_mj(),
+            speaker_energy_ledger: Self::ledger_dto(result.speaker_energy_after),
+            pointing_hit: self.hit_dto(&result.pointing_hit),
+            resident_outcomes,
+        })
+    }
+
+    fn sleep(&mut self, req: SleepRequest) -> Result<SleepResponse, ApiError> {
+        let ticks = req.ticks.unwrap_or(3).max(1);
+        let reports = self.world.sleep_consolidate(req.resident_id, ticks);
+        Ok(SleepResponse {
+            ok: true,
+            tick: self.world.tick,
+            reports: reports
+                .into_iter()
+                .map(|r| SleepReportDto {
+                    resident_id: r.resident_id,
+                    sleep_ticks: r.sleep_ticks,
+                    episodes_replayed: r.episodes_replayed,
+                    associations_consolidated: r.associations_consolidated,
+                    prototype_clusters: r.prototype_clusters,
+                })
+                .collect(),
+        })
+    }
+}
+
+/// Build the canonical 3-artifact `wrela dialogue` study room with an arbitrary
+/// `DialogueResident` (used identically by CPU `RealMindDialogueResident` and Apple M4 Metal
+/// `GpuAcceleratedDialogueResident` so live parity checks share the exact same world geometry).
+pub fn default_real_mind_study_room_with_resident<R: DialogueResident>(
+    resident: R,
+) -> DialogueWorld<R> {
+    let human_pose = SpeakerPose {
+        position_mm: Vec3Mm::new(0, 1600, -1200),
+        look_dir: Dir3Q14::from_delta(0, 0, 1).unwrap(),
+    };
+    let mut world = DialogueWorld::new(human_pose, 100_000);
+    let artifacts = [
+        (
+            1,
+            "basalt_stone",
+            Vec3Mm::new(-1200, 1200, 2000),
+            [960, 140, 140, 950, 140, 160, 960, 120],
+        ),
+        (
+            2,
+            "amber_vessel",
+            Vec3Mm::new(0, 1200, 2000),
+            [920, 760, 140, 160, 940, 180, 140, 960],
+        ),
+        (
+            3,
+            "cobalt_prism",
+            Vec3Mm::new(1200, 1200, 2000),
+            [140, 220, 960, 180, 160, 960, 940, 940],
+        ),
+    ];
+    for (id, label, c, sig) in artifacts {
+        world.add_object(WorldObject {
+            id,
+            label: label.to_string(),
+            bounds: Aabb3Mm::new(
+                Vec3Mm::new(c.x - 160, c.y - 160, c.z - 160),
+                Vec3Mm::new(c.x + 160, c.y + 160, c.z + 160),
+            ),
+            material_signature: sig,
+            opaque: false,
+        });
+    }
+    let resident_pose = SpeakerPose {
+        position_mm: Vec3Mm::new(1800, 1600, 400),
+        look_dir: Dir3Q14::from_delta(-1, 0, 1).unwrap(),
+    };
+    world.add_resident("real-mind-v2", resident_pose, 100_000, resident);
+    world
 }

@@ -51,7 +51,7 @@ fn usage() {
          \x20 mine  [--target wasm|wgsl|both] [--budget-secs N] [--out catalog.json] [--resume catalog.json] [--rounds N] [--batch N] [--bootstrap-wrelac] [--bootstrap-progs N] [--require-gpu] [--oracle BIN]\n\
          \x20 prove <file.Wrela> [--require-all] [--require-integer LAW] [--require-settlement] [--require-payment] [--v2 | --cert-law L --cert-file P] [--oracle BIN]\n\
          \x20 grad  <file.Wrela> --ticks T [--loss <probe>] [--gpu] [--oracle BIN]\n\
-         \x20 dialogue [--bind 127.0.0.1:8787] [--seed N] [--check]"
+         \x20 dialogue [--bind 127.0.0.1:8787] [--seed N] [--check] [--gpu]"
     );
 }
 

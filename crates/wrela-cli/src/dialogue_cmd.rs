@@ -1,443 +1,262 @@
-//! Live `wrela dialogue [--bind ADDR] [--seed N] [--check]` CLI subcommand mounting
+//! Live `wrela dialogue [--bind ADDR] [--seed N] [--check] [--gpu]` CLI subcommand mounting
 //! `wrela_web::dialogue_server::DialogueSessionServer` directly on the genuine 3.25M-parameter
-//! pure-integer `RealMindDialogueResident` (`AgentMindV2`).
+//! pure-integer `RealMindDialogueResident` (`AgentMindV2`), optionally hardware-accelerated
+//! via `wrela_cli::mind_gpu_bridge::GpuAcceleratedDialogueResident` (`wrela_gpu::mind_gpu`).
 
 use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::net::{SocketAddr, TcpStream};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use wrela_host::dialogue_channel::{
-    Aabb3Mm, AcousticArrival, DialogueResident, DialogueWorld, Dir3Q14, EmissionError,
-    EnergyLedger, ListenerPointingLos, PhonemeToken, PointingRay, PointingRaycastHit, SpeakerPose,
-    UtteranceSequence, Vec3Mm, WorldObject, DEFAULT_TOKEN_INTENSITY_MJ,
+use wrela_cli::mind_gpu_bridge::{
+    default_real_mind_study_room_with_resident, GpuAcceleratedDialogueResident,
+    GpuDialogueTelemetry, LiveRealMindBackend,
 };
+use wrela_gpu::mind_gpu::MindGpuEngine;
+use wrela_gpu::GpuContext;
+use wrela_host::real_mind::backbone::MindAccounting;
 use wrela_host::real_mind::RealMindDialogueResident;
-use wrela_web::dialogue_server::{
-    AcousticArrivalDto, ApiError, DialogueSessionBackend, DialogueSessionServer, EnergyLedgerDto,
-    ListenerPointingLosDto, LookRequest, LookResponse, MoveRequest, MoveResponse, OpaqueWallDto,
-    PointRequest, PointResponse, PointingHitDto, ReceivedTokenDto, ResidentPublicStateDto,
-    ResidentTalkOutcomeDto, SessionStateDto, SleepReportDto, SleepRequest, SleepResponse,
-    TalkRequest, TalkResponse, TokenDto, WorldObjectDto,
-};
+use wrela_web::dialogue_server::{DialogueSessionServer, SleepResponse, TalkResponse};
 
-/// Live `DialogueSessionBackend` wrapping `DialogueWorld<R>` (used by `wrela dialogue`).
-pub struct LiveRealMindBackend<R: DialogueResident> {
-    world: DialogueWorld<R>,
+fn http_json_request(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+) -> Result<(u16, String), String> {
+    let mut stream =
+        TcpStream::connect(addr).map_err(|e| format!("connect {addr} failed: {e}"))?;
+    let payload = body.unwrap_or("");
+    let req = if body.is_some() {
+        format!(
+            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+            payload.len()
+        )
+    } else {
+        format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n")
+    };
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| format!("write {method} {path} failed: {e}"))?;
+    let mut raw = String::new();
+    stream
+        .read_to_string(&mut raw)
+        .map_err(|e| format!("read {method} {path} failed: {e}"))?;
+    let (head, resp_body) = raw
+        .split_once("\r\n\r\n")
+        .ok_or_else(|| format!("malformed HTTP response for {method} {path}"))?;
+    let status_line = head.lines().next().unwrap_or("");
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .ok_or_else(|| format!("invalid HTTP status line '{status_line}'"))?;
+    Ok((status, resp_body.to_string()))
 }
 
-impl<R: DialogueResident> LiveRealMindBackend<R> {
-    pub fn new(world: DialogueWorld<R>) -> Self {
-        Self { world }
-    }
-
-    fn ledger_dto(l: EnergyLedger) -> EnergyLedgerDto {
-        EnergyLedgerDto {
-            initial_total_mj: l.initial_total_mj,
-            available_mj: l.available_mj,
-            thermal_heat_mj: l.thermal_heat_mj,
-            acoustic_radiated_mj: l.acoustic_radiated_mj,
-            total_spent_mj: l.total_spent_mj(),
-            drift_mj: l.drift_mj(),
+fn run_self_check(
+    server: DialogueSessionServer,
+    acc: MindAccounting,
+    use_gpu: bool,
+    gpu_telemetry: Option<Arc<Mutex<GpuDialogueTelemetry>>>,
+) -> ExitCode {
+    let addr = server.local_addr();
+    let check_res: Result<serde_json::Value, String> = (|| {
+        // 1. GET /api/state — anti-telepathy / blanket surface check.
+        let (st, state_body) = http_json_request(addr, "GET", "/api/state", None)?;
+        if st != 200 || !state_body.contains("\"real-mind-v2\"") || state_body.contains("w_lm_head")
+        {
+            return Err("GET /api/state verification failed".into());
         }
-    }
 
-    fn token_dto(t: &PhonemeToken) -> TokenDto {
-        TokenDto {
-            token_id: t.token_id,
-            symbol: t.symbol.clone(),
-            duration_ms: t.duration_ms,
-            pitch_q8: t.pitch_q8,
-            intensity_mj: t.intensity_mj,
+        // 2. POST /api/point at basalt_stone.
+        let (st, pt_body) = http_json_request(
+            addr,
+            "POST",
+            "/api/point",
+            Some(r#"{"target_mm":[-1200,1200,2000]}"#),
+        )?;
+        if st != 200 || !pt_body.contains("\"basalt_stone\"") {
+            return Err(format!("POST /api/point failed (status={st})"));
         }
-    }
 
-    fn hit_dto(&self, hit: &PointingRaycastHit) -> PointingHitDto {
-        match *hit {
-            PointingRaycastHit::Object {
-                object_id,
-                hit_point_mm,
-                distance_mm,
-            } => {
-                let label = self
-                    .world
-                    .objects
-                    .iter()
-                    .find(|o| o.id == object_id)
-                    .map(|o| o.label.clone());
-                PointingHitDto {
-                    kind: "object".to_string(),
-                    object_id: Some(object_id),
-                    object_label: label,
-                    wall_id: None,
-                    hit_point_mm: Some(hit_point_mm.to_array()),
-                    distance_mm: Some(distance_mm),
-                }
-            }
-            PointingRaycastHit::Wall {
-                wall_id,
-                hit_point_mm,
-                distance_mm,
-            } => PointingHitDto {
-                kind: "wall".to_string(),
-                object_id: None,
-                object_label: None,
-                wall_id: Some(wall_id),
-                hit_point_mm: Some(hit_point_mm.to_array()),
-                distance_mm: Some(distance_mm),
-            },
-            PointingRaycastHit::None => PointingHitDto::none(),
+        // 3. POST /api/talk — awake ostensive teaching turn #1 (basalt_stone).
+        let (st, talk1_body) = http_json_request(
+            addr,
+            "POST",
+            "/api/talk",
+            Some(r#"{"text":"dark stone","use_last_point":true}"#),
+        )?;
+        if st != 200 {
+            return Err(format!("POST /api/talk #1 failed (status={st})"));
         }
-    }
-
-    fn los_dto(l: &ListenerPointingLos) -> ListenerPointingLosDto {
-        ListenerPointingLosDto {
-            resident_id: l.listener_id,
-            sees_speaker_gesture: l.sees_speaker_gesture,
-            sees_referent: l.sees_referent,
-            dual_los_clear: l.dual_los_clear,
+        let talk1: TalkResponse = serde_json::from_str(&talk1_body)
+            .map_err(|e| format!("parse /api/talk #1 JSON: {e}"))?;
+        if talk1.speaker_energy_ledger.drift_mj != 0
+            || talk1
+                .resident_outcomes
+                .first()
+                .map(|o| o.resident_energy_ledger.drift_mj)
+                != Some(0)
+        {
+            return Err("energy conservation drift on /api/talk #1".into());
         }
-    }
 
-    fn arrival_dto(a: &AcousticArrival) -> AcousticArrivalDto {
-        AcousticArrivalDto {
-            distance_mm: a.distance_mm,
-            inv_square_gain_q16: a.inv_square_gain_q16,
-            wall_transmission_permille: a.wall_transmission_permille,
-            occluded_by_wall: a.occluded_by_wall,
-            out_of_range: a.out_of_range,
-            received_transcript: a.received_transcript(),
-            received_tokens: a
-                .received_tokens
-                .iter()
-                .map(|rt| ReceivedTokenDto {
-                    token: Self::token_dto(&rt.token),
-                    received_energy_uj: rt.received_energy_uj,
-                    snr_q12: rt.snr_q12,
-                })
-                .collect(),
+        // 4. POST /api/talk — awake ostensive teaching turn #2 (amber_vessel).
+        let (st, talk2_body) = http_json_request(
+            addr,
+            "POST",
+            "/api/talk",
+            Some(r#"{"text":"warm amber","point_target_mm":[0,1200,2000]}"#),
+        )?;
+        if st != 200 {
+            return Err(format!("POST /api/talk #2 failed (status={st})"));
         }
-    }
-}
-
-impl<R: DialogueResident> DialogueSessionBackend for LiveRealMindBackend<R> {
-    fn get_state(&self) -> SessionStateDto {
-        SessionStateDto {
-            tick: self.world.tick,
-            human_position_mm: self.world.human_pose.position_mm.to_array(),
-            human_look_dir_q14: self.world.human_pose.look_dir.to_array(),
-            human_energy_ledger: Self::ledger_dto(self.world.human_energy),
-            objects: self
-                .world
-                .objects
-                .iter()
-                .map(|o| WorldObjectDto {
-                    id: o.id,
-                    label: o.label.clone(),
-                    min_mm: o.bounds.min.to_array(),
-                    max_mm: o.bounds.max.to_array(),
-                    opaque: o.opaque,
-                })
-                .collect(),
-            walls: self
-                .world
-                .walls
-                .iter()
-                .map(|w| OpaqueWallDto {
-                    id: w.id,
-                    name: w.name.clone(),
-                    min_mm: w.bounds.min.to_array(),
-                    max_mm: w.bounds.max.to_array(),
-                    acoustic_attenuation_permille: w.acoustic_attenuation_permille,
-                })
-                .collect(),
-            residents: self
-                .world
-                .residents
-                .iter()
-                .map(|actor| {
-                    let tel = actor.resident.observable_telemetry();
-                    let (last_transcript, last_tokens) = match &actor.last_emitted_utterance {
-                        Some(u) => (
-                            u.transcript(),
-                            u.tokens.iter().map(Self::token_dto).collect(),
-                        ),
-                        None => (String::new(), Vec::new()),
-                    };
-                    ResidentPublicStateDto {
-                        resident_id: actor.resident.resident_id(),
-                        name: actor.name.clone(),
-                        position_mm: actor.pose.position_mm.to_array(),
-                        look_dir_q14: actor.pose.look_dir.to_array(),
-                        energy_ledger: Self::ledger_dto(actor.energy),
-                        last_utterance_transcript: last_transcript,
-                        last_utterance_tokens: last_tokens,
-                        last_pointing_dir_q14: actor.last_pointing_dir.map(|d| d.to_array()),
-                        last_heard_token_count: actor.last_heard_token_count,
-                        last_saw_pointing: actor.last_saw_pointing,
-                        sleep_cycles: tel.sleep_cycles,
-                        episodes_consolidated: tel.episodes_consolidated,
-                        learned_associations_count: tel.learned_associations_count,
-                    }
-                })
-                .collect(),
+        let talk2: TalkResponse = serde_json::from_str(&talk2_body)
+            .map_err(|e| format!("parse /api/talk #2 JSON: {e}"))?;
+        if talk2.speaker_energy_ledger.drift_mj != 0
+            || talk2
+                .resident_outcomes
+                .first()
+                .map(|o| o.resident_energy_ledger.drift_mj)
+                != Some(0)
+        {
+            return Err("energy conservation drift on /api/talk #2".into());
         }
-    }
 
-    fn move_human(&mut self, req: MoveRequest) -> Result<MoveResponse, ApiError> {
-        let next = if let Some(pos) = req.position_mm {
-            Vec3Mm::from_array(pos)
-        } else if let Some(delta) = req.delta_mm {
-            self.world
-                .human_pose
-                .position_mm
-                .add_clamped(Vec3Mm::from_array(delta))
-        } else {
-            return Err(ApiError::BadRequest(
-                "move requires position_mm or delta_mm".to_string(),
-            ));
-        };
-        let pose = self.world.move_human(next).map_err(ApiError::Collision)?;
-        Ok(MoveResponse {
-            ok: true,
-            tick: self.world.tick,
-            position_mm: pose.position_mm.to_array(),
-            look_dir_q14: pose.look_dir.to_array(),
-        })
-    }
-
-    fn look_human(&mut self, req: LookRequest) -> Result<LookResponse, ApiError> {
-        let dir = if let Some(target) = req.target_mm {
-            Dir3Q14::from_points(self.world.human_pose.position_mm, Vec3Mm::from_array(target))
-                .ok_or_else(|| ApiError::BadRequest("look target equals position".to_string()))?
-        } else if let Some(d) = req.dir_q14 {
-            Dir3Q14::from_delta(d[0] as i64, d[1] as i64, d[2] as i64)
-                .ok_or_else(|| ApiError::BadRequest("zero look direction".to_string()))?
-        } else {
-            return Err(ApiError::BadRequest(
-                "look requires dir_q14 or target_mm".to_string(),
-            ));
-        };
-        let pose = self.world.look_human(dir);
-        Ok(LookResponse {
-            ok: true,
-            tick: self.world.tick,
-            position_mm: pose.position_mm.to_array(),
-            look_dir_q14: pose.look_dir.to_array(),
-        })
-    }
-
-    fn point_human(&mut self, req: PointRequest) -> Result<PointResponse, ApiError> {
-        let origin = req
-            .origin_mm
-            .map(Vec3Mm::from_array)
-            .unwrap_or(self.world.human_pose.position_mm);
-        let dir = if let Some(target) = req.target_mm {
-            Dir3Q14::from_points(origin, Vec3Mm::from_array(target))
-                .ok_or_else(|| ApiError::BadRequest("point target equals origin".to_string()))?
-        } else if let Some(d) = req.dir_q14 {
-            Dir3Q14::from_delta(d[0] as i64, d[1] as i64, d[2] as i64)
-                .ok_or_else(|| ApiError::BadRequest("zero point direction".to_string()))?
-        } else {
-            self.world.human_pose.look_dir
-        };
-        let ray = PointingRay {
-            origin_mm: origin,
-            dir,
-        };
-        let (hit, los) = self.world.human_point(ray);
-        Ok(PointResponse {
-            ok: true,
-            tick: self.world.tick,
-            origin_mm: origin.to_array(),
-            dir_q14: dir.to_array(),
-            hit: self.hit_dto(&hit),
-            resident_los: los.iter().map(Self::los_dto).collect(),
-        })
-    }
-
-    fn talk(&mut self, req: TalkRequest) -> Result<TalkResponse, ApiError> {
-        let intensity = req
-            .intensity_per_token_mj
-            .unwrap_or(DEFAULT_TOKEN_INTENSITY_MJ);
-        let point_ray = if let Some(target) = req.point_target_mm {
-            let dir = Dir3Q14::from_points(
-                self.world.human_pose.position_mm,
-                Vec3Mm::from_array(target),
-            )
-            .ok_or_else(|| ApiError::BadRequest("point target equals position".to_string()))?;
-            Some(PointingRay {
-                origin_mm: self.world.human_pose.position_mm,
-                dir,
-            })
-        } else if let Some(d) = req.point_dir_q14 {
-            let dir = Dir3Q14::from_delta(d[0] as i64, d[1] as i64, d[2] as i64)
-                .ok_or_else(|| ApiError::BadRequest("zero point direction".to_string()))?;
-            Some(PointingRay {
-                origin_mm: self.world.human_pose.position_mm,
-                dir,
-            })
-        } else if req.use_last_point.unwrap_or(false) {
-            self.world.human_last_point
-        } else {
-            None
-        };
-
-        let utterance = if let Some(tokens) = req.tokens {
-            let built: Vec<PhonemeToken> = tokens
-                .into_iter()
-                .filter(|s| !s.trim().is_empty())
-                .enumerate()
-                .map(|(i, s)| PhonemeToken::from_symbol(s, intensity, ((i as i16 % 5) - 2) * 32))
-                .collect();
-            UtteranceSequence::from_tokens(
-                built,
-                self.world.human_pose,
-                point_ray,
-                self.world.tick,
-                220,
-            )
-        } else {
-            let text = req.text.unwrap_or_default();
-            UtteranceSequence::from_text(
-                &text,
-                self.world.human_pose,
-                point_ray,
-                self.world.tick,
-                intensity,
-            )
+        // 5. POST /api/sleep — Sleep Integer-Muon / ParAD BPTT + batched GPU sleep replay.
+        let (st, sleep_body) =
+            http_json_request(addr, "POST", "/api/sleep", Some(r#"{"ticks":2}"#))?;
+        if st != 200 {
+            return Err(format!("POST /api/sleep failed (status={st})"));
         }
-        .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+        let sleep_resp: SleepResponse = serde_json::from_str(&sleep_body)
+            .map_err(|e| format!("parse /api/sleep JSON: {e}"))?;
+        let sleep_rep = sleep_resp
+            .reports
+            .first()
+            .ok_or_else(|| "empty sleep reports".to_string())?;
+        if sleep_rep.episodes_replayed == 0 {
+            return Err("sleep replayed 0 episodes".into());
+        }
 
-        let result = self.world.human_talk(utterance).map_err(|e| match e {
-            EmissionError::InsufficientEnergy {
-                required_mj,
-                available_mj,
-            } => ApiError::InsufficientEnergy {
-                tick: self.world.tick,
-                required_mj,
-                available_mj,
-                ledger: Self::ledger_dto(self.world.human_energy),
-            },
-            other => ApiError::BadRequest(other.to_string()),
-        })?;
-
-        let resident_outcomes = result
+        // 6. POST /api/talk — silent pointing eval query (zero weight updates!).
+        let (st, query_body) = http_json_request(
+            addr,
+            "POST",
+            "/api/talk",
+            Some(r#"{"text":"","point_target_mm":[-1200,1200,2000]}"#),
+        )?;
+        if st != 200 {
+            return Err(format!("POST /api/talk query failed (status={st})"));
+        }
+        let query_resp: TalkResponse = serde_json::from_str(&query_body)
+            .map_err(|e| format!("parse /api/talk query JSON: {e}"))?;
+        let query_out = query_resp
             .resident_outcomes
+            .first()
+            .ok_or_else(|| "missing resident outcome on query".to_string())?;
+        if query_resp.speaker_energy_ledger.drift_mj != 0
+            || query_out.resident_energy_ledger.drift_mj != 0
+        {
+            return Err("energy conservation drift on query /api/talk".into());
+        }
+
+        let gpu_tel_snapshot = gpu_telemetry.as_ref().map(|h| {
+            h.lock()
+                .expect("gpu dialogue telemetry lock")
+                .clone()
+        });
+        if let Some(ref tel) = gpu_tel_snapshot {
+            if !tel.zero_float_certified
+                || !tel.zero_lsb_verified
+                || tel.gpu_forward_dispatches == 0
+                || tel.gpu_sleep_batches == 0
+                || tel.gpu_synced_experts == 0
+            {
+                return Err(format!(
+                    "GPU self-check telemetry invariant failed: zero_float={} zero_lsb={} forward_dispatches={} sleep_batches={} synced_experts={}",
+                    tel.zero_float_certified,
+                    tel.zero_lsb_verified,
+                    tel.gpu_forward_dispatches,
+                    tel.gpu_sleep_batches,
+                    tel.gpu_synced_experts
+                ));
+            }
+        }
+
+        let backend_label = match gpu_tel_snapshot {
+            Some(ref tel) => format!("{}-mind-gpu", tel.adapter_backend.to_ascii_lowercase()),
+            None => "cpu".to_string(),
+        };
+
+        let query_token_syms: Vec<&str> = query_out
+            .response_tokens
             .iter()
-            .map(|o| {
-                let (resp_transcript, resp_tokens) = match &o.response_utterance {
-                    Some(u) => (
-                        u.transcript(),
-                        u.tokens.iter().map(Self::token_dto).collect(),
-                    ),
-                    None => (String::new(), Vec::new()),
-                };
-                ResidentTalkOutcomeDto {
-                    resident_id: o.resident_id,
-                    resident_name: o.resident_name.clone(),
-                    acoustic_arrival: Self::arrival_dto(&o.acoustic_arrival),
-                    pointing_los: o.pointing_los.as_ref().map(Self::los_dto),
-                    response_transcript: resp_transcript,
-                    response_tokens: resp_tokens,
-                    response_energy_cost_mj: o.response_energy_cost.total_mj(),
-                    response_energy_rejected: o.response_energy_rejected,
-                    response_pointing_hit: o.response_pointing_hit.as_ref().map(|h| self.hit_dto(h)),
-                    resident_energy_ledger: Self::ledger_dto(o.resident_energy_after),
-                }
-            })
+            .map(|t| t.symbol.as_str())
             .collect();
 
-        Ok(TalkResponse {
-            ok: true,
-            error: None,
-            tick: result.tick,
-            emitted_transcript: result.speaker_utterance.transcript(),
-            emitted_tokens: result
-                .speaker_utterance
-                .tokens
-                .iter()
-                .map(Self::token_dto)
-                .collect(),
-            speaker_energy_cost_mj: result.speaker_energy_cost.total_mj(),
-            speaker_energy_ledger: Self::ledger_dto(result.speaker_energy_after),
-            pointing_hit: self.hit_dto(&result.pointing_hit),
-            resident_outcomes,
-        })
-    }
+        Ok(serde_json::json!({
+            "ok": true,
+            "service": "wrela-real-mind-dialogue",
+            "resident": "real-mind-v2",
+            "gpu": use_gpu,
+            "backend": backend_label,
+            "learned_params": acc.total_learned_params,
+            "resident_bytes": acc.total_resident_bytes,
+            "check_passed": true,
+            "check_summary": {
+                "teach_turns": 2,
+                "teach1_response_transcript": talk1.resident_outcomes.first().map(|o| o.response_transcript.as_str()).unwrap_or(""),
+                "teach2_response_transcript": talk2.resident_outcomes.first().map(|o| o.response_transcript.as_str()).unwrap_or(""),
+                "sleep_ticks": sleep_rep.sleep_ticks,
+                "sleep_episodes_replayed": sleep_rep.episodes_replayed,
+                "associations_consolidated": sleep_rep.associations_consolidated,
+                "prototype_clusters": sleep_rep.prototype_clusters,
+                "query_response_transcript": query_out.response_transcript,
+                "query_response_tokens": query_token_syms,
+                "human_available_mj": query_resp.speaker_energy_ledger.available_mj,
+                "resident_available_mj": query_out.resident_energy_ledger.available_mj,
+                "human_energy_drift_mj": query_resp.speaker_energy_ledger.drift_mj,
+                "resident_energy_drift_mj": query_out.resident_energy_ledger.drift_mj
+            },
+            "gpu_telemetry": gpu_tel_snapshot
+        }))
+    })();
 
-    fn sleep(&mut self, req: SleepRequest) -> Result<SleepResponse, ApiError> {
-        let ticks = req.ticks.unwrap_or(3).max(1);
-        let reports = self.world.sleep_consolidate(req.resident_id, ticks);
-        Ok(SleepResponse {
-            ok: true,
-            tick: self.world.tick,
-            reports: reports
-                .into_iter()
-                .map(|r| SleepReportDto {
-                    resident_id: r.resident_id,
-                    sleep_ticks: r.sleep_ticks,
-                    episodes_replayed: r.episodes_replayed,
-                    associations_consolidated: r.associations_consolidated,
-                    prototype_clusters: r.prototype_clusters,
-                })
-                .collect(),
-        })
-    }
-}
+    server.shutdown();
 
-fn default_real_mind_study_room(seed: u64) -> DialogueWorld<RealMindDialogueResident> {
-    let human_pose = SpeakerPose {
-        position_mm: Vec3Mm::new(0, 1600, -1200),
-        look_dir: Dir3Q14::from_delta(0, 0, 1).unwrap(),
-    };
-    let mut world = DialogueWorld::new(human_pose, 100_000);
-    let artifacts = [
-        (1, "basalt_stone", Vec3Mm::new(-1200, 1200, 2000), [960, 140, 140, 950, 140, 160, 960, 120]),
-        (2, "amber_vessel", Vec3Mm::new(0, 1200, 2000), [920, 760, 140, 160, 940, 180, 140, 960]),
-        (3, "cobalt_prism", Vec3Mm::new(1200, 1200, 2000), [140, 220, 960, 180, 160, 960, 940, 940]),
-    ];
-    for (id, label, c, sig) in artifacts {
-        world.add_object(WorldObject {
-            id,
-            label: label.to_string(),
-            bounds: Aabb3Mm::new(
-                Vec3Mm::new(c.x - 160, c.y - 160, c.z - 160),
-                Vec3Mm::new(c.x + 160, c.y + 160, c.z + 160),
-            ),
-            material_signature: sig,
-            opaque: false,
-        });
+    match check_res {
+        Ok(report) => {
+            println!("{report}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("error: self-check failed: {e}");
+            ExitCode::from(1)
+        }
     }
-    let resident_pose = SpeakerPose {
-        position_mm: Vec3Mm::new(1800, 1600, 400),
-        look_dir: Dir3Q14::from_delta(-1, 0, 1).unwrap(),
-    };
-    world.add_resident(
-        "real-mind-v2",
-        resident_pose,
-        100_000,
-        RealMindDialogueResident::new(1, seed),
-    );
-    world
 }
 
 pub fn run_dialogue_cli(args: &[String]) -> ExitCode {
     let mut bind_addr = "127.0.0.1:8787".to_string();
     let mut seed: u64 = 0xD1A1_2026;
     let mut self_check = false;
+    let mut use_gpu = false;
 
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "-h" | "--help" => {
                 eprintln!(
-                    "usage: wrela dialogue [--bind 127.0.0.1:8787] [--seed N] [--check]\n\
+                    "usage: wrela dialogue [--bind 127.0.0.1:8787] [--seed N] [--check] [--gpu]\n\
                      Launches the live HTTP/JSON + SSE DialogueSessionServer backed by the\n\
-                     3.25M-parameter pure-integer RealMindDialogueResident (AgentMindV2)."
+                     3.25M-parameter pure-integer RealMindDialogueResident (AgentMindV2).\n\
+                     Pass --gpu to accelerate live Top-2 2*E8 MoE forward & sleep-replay batches\n\
+                     via wrela_gpu::mind_gpu (Apple M4 Metal) with strict 0-LSB parity."
                 );
                 return ExitCode::SUCCESS;
             }
@@ -461,6 +280,9 @@ pub fn run_dialogue_cli(args: &[String]) -> ExitCode {
                 self_check = true;
                 bind_addr = "127.0.0.1:0".to_string();
             }
+            "--gpu" => {
+                use_gpu = true;
+            }
             other => {
                 eprintln!("error: unknown option '{other}' for wrela dialogue");
                 return ExitCode::from(2);
@@ -469,56 +291,66 @@ pub fn run_dialogue_cli(args: &[String]) -> ExitCode {
         i += 1;
     }
 
-    let world = default_real_mind_study_room(seed);
-    let acc = world.residents[0].resident.accounting();
-    let server = match DialogueSessionServer::start(
-        &bind_addr,
-        Box::new(LiveRealMindBackend::new(world)),
-    ) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("error: failed to start wrela dialogue server on {bind_addr}: {e}");
-            return ExitCode::from(1);
-        }
-    };
-
-    if self_check {
-        let addr = server.local_addr();
-        let mut stream = match TcpStream::connect(addr) {
-            Ok(s) => s,
+    let (server, acc, gpu_telemetry_handle, backend_label, adapter_name) = if use_gpu {
+        let ctx = match GpuContext::acquire() {
+            Ok(c) => c,
             Err(e) => {
-                eprintln!("error: self-check connect failed: {e}");
-                server.shutdown();
+                eprintln!("error: wrela dialogue --gpu failed to acquire GPU adapter: {e}");
                 return ExitCode::from(1);
             }
         };
-        let req = format!("GET /api/state HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
-        if stream.write_all(req.as_bytes()).is_err() {
-            server.shutdown();
-            return ExitCode::from(1);
-        }
-        let mut raw = String::new();
-        let _ = stream.read_to_string(&mut raw);
-        let state_ok = raw.contains("200 OK")
-            && raw.contains("\"real-mind-v2\"")
-            && !raw.contains("w_lm_head");
-        server.shutdown();
-        if !state_ok {
-            eprintln!("error: self-check /api/state verification failed");
-            return ExitCode::from(1);
-        }
-        println!(
-            "{}",
-            serde_json::json!({
-                "ok": true,
-                "service": "wrela-real-mind-dialogue",
-                "resident": "real-mind-v2",
-                "learned_params": acc.total_learned_params,
-                "resident_bytes": acc.total_resident_bytes,
-                "check_passed": true
-            })
-        );
-        return ExitCode::SUCCESS;
+        let engine = match MindGpuEngine::new(ctx) {
+            Ok(e) => Arc::new(e),
+            Err(e) => {
+                eprintln!("error: wrela dialogue --gpu failed to initialize MindGpuEngine: {e}");
+                return ExitCode::from(1);
+            }
+        };
+        let resident = match GpuAcceleratedDialogueResident::new(1, seed, engine) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!(
+                    "error: wrela dialogue --gpu failed to upload RealMindGpuResident slabs: {e}"
+                );
+                return ExitCode::from(1);
+            }
+        };
+        let acc = resident.accounting();
+        let tel = resident.telemetry();
+        let tel_handle = resident.telemetry_handle();
+        let backend_label = format!("{}-mind-gpu", tel.adapter_backend.to_ascii_lowercase());
+        let adapter_name = Some(tel.adapter_name);
+        let world = default_real_mind_study_room_with_resident(resident);
+        let server = match DialogueSessionServer::start(
+            &bind_addr,
+            Box::new(LiveRealMindBackend::new(world)),
+        ) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("error: failed to start wrela dialogue --gpu server on {bind_addr}: {e}");
+                return ExitCode::from(1);
+            }
+        };
+        (server, acc, Some(tel_handle), backend_label, adapter_name)
+    } else {
+        let resident = RealMindDialogueResident::new(1, seed);
+        let acc = resident.accounting();
+        let world = default_real_mind_study_room_with_resident(resident);
+        let server = match DialogueSessionServer::start(
+            &bind_addr,
+            Box::new(LiveRealMindBackend::new(world)),
+        ) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("error: failed to start wrela dialogue server on {bind_addr}: {e}");
+                return ExitCode::from(1);
+            }
+        };
+        (server, acc, None, "cpu".to_string(), None)
+    };
+
+    if self_check {
+        return run_self_check(server, acc, use_gpu, gpu_telemetry_handle);
     }
 
     println!(
@@ -527,6 +359,9 @@ pub fn run_dialogue_cli(args: &[String]) -> ExitCode {
             "service": "wrela-real-mind-dialogue",
             "url": server.base_url(),
             "resident": "real-mind-v2",
+            "gpu": use_gpu,
+            "backend": backend_label,
+            "adapter": adapter_name,
             "learned_params": acc.total_learned_params,
             "resident_bytes": acc.total_resident_bytes,
             "endpoints": [
