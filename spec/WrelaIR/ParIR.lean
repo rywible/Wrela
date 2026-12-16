@@ -620,6 +620,222 @@ private def mapParFast (p : ParProg) (mp m : Mem) (outputs : List ColRef) (idxs 
     · rfl
   · rfl
 
+@[simp] def evalParEdgeFluxBody (p : ParProg) (mPrev m : Mem) (topo : Topology) (fld : ColRef) (amount : PureKernel) : Mem :=
+  let edges := edgeList topo.space topo.radius topo.boundary
+  let poolOpt := p.layout.pools.find? (fun pd => pd.poolName == fld.dom)
+  (edges.foldl (fun (cm, eIdx) (u, v) =>
+    let activeOk := match poolOpt with
+      | some pd => readBitset p.layout cm pd.activeMaskCol u && readBitset p.layout cm pd.activeMaskCol v
+      | none => true
+    if activeOk then
+      let amt := evalPureKernel 1022 p mPrev cm u v eIdx amount
+      let oldU := readSoaVal 16 p.types p.layout cm fld.colPrefix fld.ty u
+      let oldV := readSoaVal 16 p.types p.layout cm fld.colPrefix fld.ty v
+      let cm1 := writeSoaVal 16 p.types p.layout cm fld.colPrefix fld.ty u (evalBinOp .sub fld.ty oldU amt)
+      let cm2 := writeSoaVal 16 p.types p.layout cm1 fld.colPrefix fld.ty v (evalBinOp .add fld.ty oldV amt)
+      (cm2, eIdx + 1)
+    else (cm, eIdx + 1)) (m, 0)).1
+
+private def evalParEdgeFluxBodyFast (p : ParProg) (mPrev m : Mem) (topo : Topology) (fld : ColRef) (amount : PureKernel) : Mem :=
+  match fld.ty, amount with
+  | .i32, .edgeExpr u v rhs _ =>
+    match matchShiftDiffRhs rhs with
+    | some (f1, u1, f2, v1, k) =>
+      if u != v && u1 == u && v1 == v && k < 32 &&
+         fld.colPrefix == "field." ++ f1 && f1 == f2 &&
+         (p.layout.pools.find? (fun pd => pd.poolName == fld.dom)).isNone then
+        match p.layout.findCol fld.colPrefix with
+        | some col =>
+          if topo.space.wf && col.seg == .state && col.elemBytes == 4 &&
+             topo.space.card ≤ col.card &&
+             col.off + 4 * topo.space.card ≤ m.state.size &&
+             col.off + 4 * topo.space.card ≤ mPrev.state.size then
+            { m with state := fluxShiftDiffState topo col.off k mPrev.state m.state }
+          else evalParEdgeFluxBody p mPrev m topo fld amount
+        | none => evalParEdgeFluxBody p mPrev m topo fld amount
+      else evalParEdgeFluxBody p mPrev m topo fld amount
+    | none => evalParEdgeFluxBody p mPrev m topo fld amount
+  | _, _ => evalParEdgeFluxBody p mPrev m topo fld amount
+
+private theorem parEdgeFlux_rhs_step (p : ParProg) (mPrev cm : Mem) (col : SoaColumn)
+    (u v fldNm dom1 dom2 : String) (k iu iv eIdx : Nat) (hpath : String)
+    (spB1 ckB1 bkB1 spB2 ckB2 bkB2 spP1 ckP1 bkP1 spI1 ckI1 bkI1 spV1 tyV1 ckV1 bkV1
+     spP2 ckP2 bkP2 spI2 ckI2 bkI2 spV2 tyV2 ckV2 bkV2 spK ckK bkK)
+    (huv : u ≠ v) (hk32 : k < 32)
+    (hcol : p.layout.findCol ("field." ++ fldNm) = some col)
+    (hseg : col.seg = .state) (heb : col.elemBytes = 4)
+    (hiu_c : iu < col.card) (hiv_c : iv < col.card)
+    (hinPU : col.off + 4 * iu + 4 ≤ mPrev.state.size)
+    (hinPV : col.off + 4 * iv + 4 ≤ mPrev.state.size) :
+    evalPureKernel 1022 p mPrev cm iu iv eIdx
+      (.edgeExpr u v
+        (.binop spB1 .i32 ckB1 bkB1 .shr
+          (.binop spB2 .i32 ckB2 bkB2 .sub
+            (.unop spP1 .i32 ckP1 bkP1 .prev (.indexGet spI1 .i32 ckI1 bkI1 fldNm dom1 (.var spV1 tyV1 ckV1 bkV1 u)))
+            (.unop spP2 .i32 ckP2 bkP2 .prev (.indexGet spI2 .i32 ckI2 bkI2 fldNm dom2 (.var spV2 tyV2 ckV2 bkV2 v))))
+          (.lit spK .i32 ckK bkK k)) hpath) =
+      .intV ((readI32BytesDecl mPrev.state (col.off + 4 * iu) -
+              readI32BytesDecl mPrev.state (col.off + 4 * iv)) >>> Int32.ofNat k).toInt := by
+  have hne_vu : (v == u) = false := beq_false_of_ne (Ne.symm huv)
+  have hiu_abs : (Int.ofNat iu).natAbs = iu := rfl
+  have hiv_abs : (Int.ofNat iv).natAbs = iv := rfl
+  have hiu_in : (0 : Int) ≤ Int.ofNat iu ∧ iu < col.card := ⟨Int.natCast_nonneg iu, hiu_c⟩
+  have hiv_in : (0 : Int) ≤ Int.ofNat iv ∧ iv < col.card := ⟨Int.natCast_nonneg iv, hiv_c⟩
+  simp only [evalPureKernel, evalPureKernelAux]
+  rw [evalTypedExpr_binop_eq, evalTypedExpr_binop_eq,
+      evalTypedExpr_prev_eq, evalTypedExpr_indexGet_eq,
+      evalTypedExpr_var_local_eq (val := .intV (Int.ofNat iu))
+        (h := by simp [EvalCtx.findLocal, EvalCtx.childHold, hne_vu])]
+  dsimp only
+  rw [evalTypedExpr_prev_eq, evalTypedExpr_indexGet_eq,
+      evalTypedExpr_var_local_eq (val := .intV (Int.ofNat iv))
+        (h := by simp [EvalCtx.findLocal, EvalCtx.childHold])]
+  dsimp only
+  rw [evalTypedExpr_lit_i32_eq _ _ _ _ _ _ _ hk32]
+  dsimp only [DeclVal.asInt, EvalCtx.childHold]
+  have hru : readIndexed p.types p.prog.env p.layout mPrev ("field." ++ fldNm) dom1 .i32 (Int.ofNat iu) =
+      .intV (readI32BytesDecl mPrev.state (col.off + 4 * iu)).toInt := by
+    unfold readIndexed
+    simp only [hcol, hiu_abs, hiu_in, and_self, ↓reduceIte]
+    exact readSoaI32_eq_bytes hcol hseg heb hinPU
+  have hrv : readIndexed p.types p.prog.env p.layout mPrev ("field." ++ fldNm) dom2 .i32 (Int.ofNat iv) =
+      .intV (readI32BytesDecl mPrev.state (col.off + 4 * iv)).toInt := by
+    unfold readIndexed
+    simp only [hcol, hiv_abs, hiv_in, and_self, ↓reduceIte]
+    exact readSoaI32_eq_bytes hcol hseg heb hinPV
+  simp only [↓reduceIte, hru, hrv, evalBinOp, DeclVal.asInt, evalIntBinOp_i32_sub, evalIntBinOp_i32_shr _ k hk32]
+
+@[csimp] theorem evalParEdgeFluxBody_fast : evalParEdgeFluxBody = evalParEdgeFluxBodyFast := by
+  funext p mPrev m topo fld amount
+  unfold evalParEdgeFluxBodyFast
+  cases hty : fld.ty with
+  | i32 =>
+    cases hamp : amount with
+    | edgeExpr u v rhs hpath =>
+      dsimp only
+      cases hm : matchShiftDiffRhs rhs with
+      | none => rfl
+      | some res =>
+        rcases res with ⟨f1, u1, f2, v1, k⟩
+        dsimp only
+        by_cases hfl : (u != v && u1 == u && v1 == v && k < 32 &&
+            fld.colPrefix == "field." ++ f1 && f1 == f2 &&
+            (p.layout.pools.find? (fun pd => pd.poolName == fld.dom)).isNone) = true
+        · simp only [hfl, ↓reduceIte]
+          cases hcol : p.layout.findCol fld.colPrefix with
+          | none => rfl
+          | some col =>
+            dsimp only
+            by_cases hok : (topo.space.wf && col.seg == .state && col.elemBytes == 4 &&
+               topo.space.card ≤ col.card &&
+               col.off + 4 * topo.space.card ≤ m.state.size &&
+               col.off + 4 * topo.space.card ≤ mPrev.state.size) = true
+            · simp only [hok, ↓reduceIte]
+              simp only [Bool.and_eq_true, bne_iff_ne, beq_iff_eq, decide_eq_true_eq] at hfl hok
+              rcases hfl with ⟨⟨⟨⟨⟨⟨huv, hu1⟩, hv1⟩, hk32⟩, hcp⟩, hf12⟩, hpool⟩
+              rcases hok with ⟨⟨⟨⟨⟨hwf, hseg⟩, heb⟩, hcard⟩, hmSz⟩, hprevSz⟩
+              subst u1; subst v1; subst f2
+              obtain ⟨spB1, ckB1, bkB1, spB2, ckB2, bkB2,
+                spP1, ckP1, bkP1, spI1, ckI1, bkI1, dom1, spV1, tyV1, ckV1, bkV1,
+                spP2, ckP2, bkP2, spI2, ckI2, bkI2, dom2, spV2, tyV2, ckV2, bkV2,
+                spK, ckK, bkK, hrhs⟩ := matchShiftDiffRhs_spec hm
+              subst hrhs
+              have hpoolNone : p.layout.pools.find? (fun pd => pd.poolName == fld.dom) = none := by
+                cases hp : p.layout.pools.find? (fun pd => pd.poolName == fld.dom) with
+                | none => rfl
+                | some _ => rw [hp] at hpool; cases hpool
+              have hcol' : p.layout.findCol ("field." ++ f1) = some col := by rw [← hcp]; exact hcol
+              rw [fluxShiftDiffState_eq]
+              unfold evalParEdgeFluxBody
+              simp only [hty, hcp, hpoolNone, ↓reduceIte]
+              have hfold : ∀ (es : List (Nat × Nat)) (cm : Mem) (eIdx : Nat),
+                  col.off + 4 * topo.space.card ≤ cm.state.size →
+                  (∀ e ∈ es, e.1 < topo.space.card ∧ e.2 < topo.space.card) →
+                  (es.foldl (fun (acc : Mem × Nat) (e : Nat × Nat) =>
+                    let amt := evalPureKernel 1022 p mPrev acc.1 e.1 e.2 acc.2
+                      (.edgeExpr u v
+                        (.binop spB1 .i32 ckB1 bkB1 .shr
+                          (.binop spB2 .i32 ckB2 bkB2 .sub
+                            (.unop spP1 .i32 ckP1 bkP1 .prev (.indexGet spI1 .i32 ckI1 bkI1 f1 dom1 (.var spV1 tyV1 ckV1 bkV1 u)))
+                            (.unop spP2 .i32 ckP2 bkP2 .prev (.indexGet spI2 .i32 ckI2 bkI2 f1 dom2 (.var spV2 tyV2 ckV2 bkV2 v))))
+                          (.lit spK .i32 ckK bkK k)) hpath)
+                    let oldU := readSoaVal 16 p.types p.layout acc.1 ("field." ++ f1) .i32 e.1
+                    let oldV := readSoaVal 16 p.types p.layout acc.1 ("field." ++ f1) .i32 e.2
+                    let cm1 := writeSoaVal 16 p.types p.layout acc.1 ("field." ++ f1) .i32 e.1 (evalBinOp .sub .i32 oldU amt)
+                    let cm2 := writeSoaVal 16 p.types p.layout cm1 ("field." ++ f1) .i32 e.2 (evalBinOp .add .i32 oldV amt)
+                    (cm2, acc.2 + 1)) (cm, eIdx)).1 =
+                  { cm with state := es.foldl (fun s (e : Nat × Nat) => edgeShiftDiffStep mPrev.state s col.off k e.1 e.2) cm.state } := by
+                intro es
+                induction es with
+                | nil => intro cm _ _ _; cases cm; rfl
+                | cons e rest ih =>
+                  intro cm eIdx hcmSz hall
+                  rcases e with ⟨iu, iv⟩
+                  have ⟨hiu, hiv⟩ := hall (iu, iv) List.mem_cons_self
+                  rw [List.foldl_cons, List.foldl_cons]
+                  dsimp only
+                  rw [parEdgeFlux_rhs_step p mPrev cm col u v f1 dom1 dom2 k iu iv eIdx hpath
+                      spB1 ckB1 bkB1 spB2 ckB2 bkB2 spP1 ckP1 bkP1 spI1 ckI1 bkI1 spV1 tyV1 ckV1 bkV1
+                      spP2 ckP2 bkP2 spI2 ckI2 bkI2 spV2 tyV2 ckV2 bkV2 spK ckK bkK
+                      huv hk32 hcol' hseg heb (by omega) (by omega) (by omega) (by omega)]
+                  have hinU : col.off + 4 * iu + 4 ≤ cm.state.size := by omega
+                  have hinV : col.off + 4 * iv + 4 ≤ cm.state.size := by omega
+                  rw [readSoaI32_eq_bytes hcol' hseg heb hinU, readSoaI32_eq_bytes hcol' hseg heb hinV]
+                  let dq := (readI32BytesDecl mPrev.state (col.off + 4 * iu) -
+                             readI32BytesDecl mPrev.state (col.off + 4 * iv)) >>> Int32.ofNat k
+                  have hsubU : evalBinOp .sub .i32 (.intV (readI32BytesDecl cm.state (col.off + 4 * iu)).toInt) (.intV dq.toInt) =
+                      .intV (readI32BytesDecl cm.state (col.off + 4 * iu) - dq).toInt := by
+                    simp only [evalBinOp, DeclVal.asInt, evalIntBinOp_i32_sub]
+                  have haddV : evalBinOp .add .i32 (.intV (readI32BytesDecl cm.state (col.off + 4 * iv)).toInt) (.intV dq.toInt) =
+                      .intV (readI32BytesDecl cm.state (col.off + 4 * iv) + dq).toInt := by
+                    simp only [evalBinOp, DeclVal.asInt, evalIntBinOp_i32_add]
+                  rw [hsubU, haddV, writeSoaI32_eq_bytes _ hcol' hseg heb hinU]
+                  have hst1Sz : (writeI32BytesDecl cm.state (col.off + 4 * iu) (readI32BytesDecl cm.state (col.off + 4 * iu) - dq)).size = cm.state.size :=
+                    writeI32BytesDecl_size _ _ _
+                  have hinV1 : col.off + 4 * iv + 4 ≤ (writeI32BytesDecl cm.state (col.off + 4 * iu) (readI32BytesDecl cm.state (col.off + 4 * iu) - dq)).size := by omega
+                  rw [writeSoaI32_eq_bytes _ hcol' hseg heb hinV1]
+                  exact ih _ (eIdx + 1) (by simp only [writeI32BytesDecl_size]; exact hcmSz)
+                    (fun w hw => hall w (List.mem_cons_of_mem (iu, iv) hw))
+              have hallEdges : ∀ e ∈ edgeList topo.space topo.radius topo.boundary,
+                  e.1 < topo.space.card ∧ e.2 < topo.space.card := by
+                intro e he; rcases e with ⟨iu, iv⟩
+                exact edgeList_in_bounds topo.space topo.radius topo.boundary hwf iu iv he
+              have hfn1 : (fun (cm, eIdx) (u_1, v_1) =>
+                  let amt := evalPureKernel 1022 p mPrev cm u_1 v_1 eIdx
+                    (.edgeExpr u v
+                      (.binop spB1 .i32 ckB1 bkB1 .shr
+                        (.binop spB2 .i32 ckB2 bkB2 .sub
+                          (.unop spP1 .i32 ckP1 bkP1 .prev (.indexGet spI1 .i32 ckI1 bkI1 f1 dom1 (.var spV1 tyV1 ckV1 bkV1 u)))
+                          (.unop spP2 .i32 ckP2 bkP2 .prev (.indexGet spI2 .i32 ckI2 bkI2 f1 dom2 (.var spV2 tyV2 ckV2 bkV2 v))))
+                        (.lit spK .i32 ckK bkK k)) hpath)
+                  let oldU := readSoaVal 16 p.types p.layout cm ("field." ++ f1) .i32 u_1
+                  let oldV := readSoaVal 16 p.types p.layout cm ("field." ++ f1) .i32 v_1
+                  let cm1 := writeSoaVal 16 p.types p.layout cm ("field." ++ f1) .i32 u_1 (evalBinOp .sub .i32 oldU amt)
+                  let cm2 := writeSoaVal 16 p.types p.layout cm1 ("field." ++ f1) .i32 v_1 (evalBinOp .add .i32 oldV amt)
+                  (cm2, eIdx + 1)) =
+                  (fun (acc : Mem × Nat) (e : Nat × Nat) =>
+                  let amt := evalPureKernel 1022 p mPrev acc.1 e.1 e.2 acc.2
+                    (.edgeExpr u v
+                      (.binop spB1 .i32 ckB1 bkB1 .shr
+                        (.binop spB2 .i32 ckB2 bkB2 .sub
+                          (.unop spP1 .i32 ckP1 bkP1 .prev (.indexGet spI1 .i32 ckI1 bkI1 f1 dom1 (.var spV1 tyV1 ckV1 bkV1 u)))
+                          (.unop spP2 .i32 ckP2 bkP2 .prev (.indexGet spI2 .i32 ckI2 bkI2 f1 dom2 (.var spV2 tyV2 ckV2 bkV2 v))))
+                        (.lit spK .i32 ckK bkK k)) hpath)
+                  let oldU := readSoaVal 16 p.types p.layout acc.1 ("field." ++ f1) .i32 e.1
+                  let oldV := readSoaVal 16 p.types p.layout acc.1 ("field." ++ f1) .i32 e.2
+                  let cm1 := writeSoaVal 16 p.types p.layout acc.1 ("field." ++ f1) .i32 e.1 (evalBinOp .sub .i32 oldU amt)
+                  let cm2 := writeSoaVal 16 p.types p.layout cm1 ("field." ++ f1) .i32 e.2 (evalBinOp .add .i32 oldV amt)
+                  (cm2, acc.2 + 1)) := by funext ⟨_, _⟩ ⟨_, _⟩; rfl
+              have hfn2 : (fun s (iu, iv) => edgeShiftDiffStep mPrev.state s col.off k iu iv) =
+                  (fun s (e : Nat × Nat) => edgeShiftDiffStep mPrev.state s col.off k e.1 e.2) := by
+                funext s ⟨_, _⟩; rfl
+              rw [hfn1, hfn2]
+              exact hfold (edgeList topo.space topo.radius topo.boundary) m 0 hmSz hallEdges
+            · simp only [hok, Bool.false_eq_true, ↓reduceIte]
+        · simp only [hfl, Bool.false_eq_true, ↓reduceIte]
+    | _ => rfl
+  | _ => rfl
+
 /-- Execute a single `ParStmt` deterministically over `(mPrev, m)` with bounded structural `fuel`. -/
 def evalParStmt (fuel : Nat) (p : ParProg) (tick : Nat) (mPrev m : Mem) (st : ParStmt) : Mem × Mem :=
   match fuel with
@@ -646,21 +862,7 @@ def evalParStmt (fuel : Nat) (p : ParProg) (tick : Nat) (mPrev m : Mem) (st : Pa
             writeSoaVal 16 p.types p.layout cm target.colPrefix target.ty i nw) m
           (mPrev, mNext)
       | .parEdgeFlux topo fld amount =>
-          let edges := edgeList topo.space topo.radius topo.boundary
-          let poolOpt := p.layout.pools.find? (fun pd => pd.poolName == fld.dom)
-          let (mNext, _) := edges.foldl (fun (cm, eIdx) (u, v) =>
-            let activeOk := match poolOpt with
-              | some pd => readBitset p.layout cm pd.activeMaskCol u && readBitset p.layout cm pd.activeMaskCol v
-              | none => true
-            if activeOk then
-              let amt := evalPureKernel 1022 p mPrev cm u v eIdx amount
-              let oldU := readSoaVal 16 p.types p.layout cm fld.colPrefix fld.ty u
-              let oldV := readSoaVal 16 p.types p.layout cm fld.colPrefix fld.ty v
-              let cm1 := writeSoaVal 16 p.types p.layout cm fld.colPrefix fld.ty u (evalBinOp .sub fld.ty oldU amt)
-              let cm2 := writeSoaVal 16 p.types p.layout cm1 fld.colPrefix fld.ty v (evalBinOp .add fld.ty oldV amt)
-              (cm2, eIdx + 1)
-            else (cm, eIdx + 1)) (m, 0)
-          (mPrev, mNext)
+          (mPrev, evalParEdgeFluxBody p mPrev m topo fld amount)
       | .parStencil topo radius src dst kernel tileCert? =>
           let steps := match tileCert? with | some c => max 1 c.temporalDepth | none => 1
           let mNext := (List.range steps).foldl (fun cm _ =>

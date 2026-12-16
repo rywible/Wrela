@@ -441,24 +441,32 @@ impl WrelaGpuSession {
     /// Execute complete dispatch sequences. The ordinary shader commits
     /// one step per sequence. A tiled artifact commits a pair.
     pub fn run(&self, sequences: u32) {
-        let mut encoder = self.ctx.device.create_command_encoder(&Default::default());
-        for _ in 0..sequences {
-            // Instrumented pairs preserve all untouched bytes and expose
-            // first-step stores, even if the second step cancels them.
-            if self.paired {
-                for (slot, &source) in self.midpoint_sources.iter().enumerate() {
-                    let mid = &self.buffers[4 + slot];
-                    encoder.copy_buffer_to_buffer(&self.buffers[source], 0, mid, 0, mid.size());
+        // Bound passes per command buffer so long horizons (e.g. 1,000 ticks)
+        // never exceed Metal/WebGPU per-encoder limits.
+        const MAX_SEQUENCES_PER_SUBMIT: u32 = 64;
+        let mut remaining = sequences;
+        while remaining > 0 {
+            let batch = remaining.min(MAX_SEQUENCES_PER_SUBMIT);
+            let mut encoder = self.ctx.device.create_command_encoder(&Default::default());
+            for _ in 0..batch {
+                // Instrumented pairs preserve all untouched bytes and expose
+                // first-step stores, even if the second step cancels them.
+                if self.paired {
+                    for (slot, &source) in self.midpoint_sources.iter().enumerate() {
+                        let mid = &self.buffers[4 + slot];
+                        encoder.copy_buffer_to_buffer(&self.buffers[source], 0, mid, 0, mid.size());
+                    }
+                }
+                for (pipeline, n) in &self.program.passes {
+                    let mut pass = encoder.begin_compute_pass(&Default::default());
+                    pass.set_pipeline(pipeline);
+                    pass.set_bind_group(0, &self.bindings, &[]);
+                    pass.dispatch_workgroups(*n, 1, 1);
                 }
             }
-            for (pipeline, n) in &self.program.passes {
-                let mut pass = encoder.begin_compute_pass(&Default::default());
-                pass.set_pipeline(pipeline);
-                pass.set_bind_group(0, &self.bindings, &[]);
-                pass.dispatch_workgroups(*n, 1, 1);
-            }
+            self.ctx.queue.submit(Some(encoder.finish()));
+            remaining -= batch;
         }
-        self.ctx.queue.submit(Some(encoder.finish()));
     }
 
     /// Wait for completion without mapping a buffer or transferring state.

@@ -25,10 +25,18 @@ open WrelaLang
 
 /-! ## 1. Pure-Memory Expression Soundness (`exprIsPureMem`) -/
 
+/-- Pure built-in intrinsics that unconditionally return `some _` in `evalIntrinsic`
+    without touching `Mem` (arithmetic, casts, clamping, hypervector ops). -/
+def isPureIntrinsic (fn : String) : Bool :=
+  fn == "min" || fn == "max" || fn == "abs" || fn == "isqrt" ||
+  fn == "$index_at" || fn == "clamp" || fn == "xor_bind" || fn == "permute" ||
+  fn == "bundle_maj" || fn == "popcnt" || fn == "hamming" ||
+  fn == "to_fix16" || fn == "to_i32" || fn == "to_u32"
+
+mutual
 /-- Structural predicate certifying that a `TypedExpr` performs ZERO memory writes
-    (arithmetic, literals, variables, field/entity/slice loads, `prev`/`hold`, `let`, `if`).
-    Pure structural recursion on `TypedExpr` (zero `fuel : Nat`, zero `WellFounded.fix`,
-    zero kernel unfolding on symbolic expressions). -/
+    (arithmetic, literals, variables, field/entity/slice loads, `prev`/`hold`, `let`, `if`,
+    and pure built-in intrinsics). Pure structural recursion on `TypedExpr`. -/
 def exprIsPureMem : TypedExpr → Bool
   | .lit _ _ _ _ _ => true
   | .boolLit _ _ _ _ => true
@@ -45,7 +53,42 @@ def exprIsPureMem : TypedExpr → Bool
   | .entityField2 _ _ _ _ _ _ _ i1 i2 _ => exprIsPureMem i1 && exprIsPureMem i2
   | .letE _ _ _ _ _ v b => exprIsPureMem v && exprIsPureMem b
   | .ifE _ _ _ _ c t el => exprIsPureMem c && exprIsPureMem t && exprIsPureMem el
+  | .call _ _ _ _ fn args => isPureIntrinsic fn && exprListIsPureMem args
   | _ => false
+
+def exprListIsPureMem : List TypedExpr → Bool
+  | [] => true
+  | a :: rest => exprIsPureMem a && exprListIsPureMem rest
+end
+
+private theorem evalIntrinsic_isSome_of_pure (p : TypedDeclProg) (ty : DeclTy)
+    (fn : String) (args : List TypedExpr) (vals : List DeclVal)
+    (h : isPureIntrinsic fn = true) :
+    ∃ v, evalIntrinsic p ty fn args vals = some v := by
+  unfold isPureIntrinsic at h
+  simp only [Bool.or_eq_true, beq_iff_eq] at h
+  rcases h with (((((((((((((rfl | rfl) | rfl) | rfl) | rfl) | rfl) | rfl) | rfl) | rfl) | rfl) | rfl) | rfl) | rfl) | rfl)
+  all_goals (unfold evalIntrinsic; simp; split <;> exact ⟨_, rfl⟩)
+
+private theorem evalArgs_pure_mem (ev : ExprEvaluator)
+    (hev : ∀ ctx m e, exprIsPureMem e = true → (ev ctx m e).2 = m)
+    (ctx : EvalCtx) (args : List TypedExpr) (hargs : exprListIsPureMem args = true) :
+    ∀ (acc : List DeclVal) (m : Mem) (ai : Nat),
+      (args.foldl (fun (a, cm, i) ae =>
+        let (av, cm') := ev (ctx.childHold ("arg" ++ toString i)) cm ae
+        (av :: a, cm', i + 1)) (acc, m, ai)).2.1 = m := by
+  induction args with
+  | nil => intro acc m ai; rfl
+  | cons a rest ih =>
+    intro acc m ai
+    simp only [exprListIsPureMem, Bool.and_eq_true] at hargs
+    simp only [List.foldl_cons]
+    have hm := hev (ctx.childHold ("arg" ++ toString ai)) m a hargs.1
+    cases h : ev (ctx.childHold ("arg" ++ toString ai)) m a with
+    | mk av cm' =>
+      have hcm : cm' = m := by rw [← hm, h]
+      subst cm'
+      exact ih hargs.2 (av :: acc) m (ai + 1)
 
 /-- **Theorem (`evalTypedExpr_pure_mem`)**:
     Evaluating any pure-memory `TypedExpr` (`exprIsPureMem e = true`) leaves `Mem` bit-identical!
@@ -192,6 +235,29 @@ theorem evalTypedExpr_pure_mem (fuel : Nat) :
           split
           · exact ih (ctx.childHold "t") m t hp.1.2
           · exact ih (ctx.childHold "e") m el hp.2
+      | call sp ty ck bk fn args =>
+          simp only [exprIsPureMem, Bool.and_eq_true] at hp
+          have hstep : (evalTypedExpr (f + 1) ctx m (.call sp ty ck bk fn args)).2 =
+              (evalCall (evalTypedExpr f) ctx m ty fn args).2 := rfl
+          rw [hstep]
+          have hne_special : (fn == "sheaf_h1") = false ∧ (fn == "ht_get") = false ∧
+              (fn == "ht_put") = false ∧ (fn == "sdf_raymarch") = false ∧ (fn == "$held_at") = false := by
+            have hfn := hp.1
+            unfold isPureIntrinsic at hfn
+            simp only [Bool.or_eq_true, beq_iff_eq] at hfn
+            rcases hfn with (((((((((((((rfl | rfl) | rfl) | rfl) | rfl) | rfl) | rfl) | rfl) | rfl) | rfl) | rfl) | rfl) | rfl) | rfl) <;> decide
+          simp only [evalCall, hne_special.1, hne_special.2.1, hne_special.2.2.1, hne_special.2.2.2.1,
+                     hne_special.2.2.2.2, Bool.false_eq_true, ↓reduceIte, evalOrdinaryCall]
+          have hmA := evalArgs_pure_mem (evalTypedExpr f) ih ctx args hp.2 [] m 0
+          cases ha : evalArgs (evalTypedExpr f) ctx m args with
+          | mk revArgs p2 =>
+            rcases p2 with ⟨mA, _⟩
+            have hmA_eq : mA = m := by
+              unfold evalArgs at ha
+              rw [← hmA, ha]
+            subst hmA_eq
+            obtain ⟨v, hv⟩ := evalIntrinsic_isSome_of_pure ctx.prog ty fn args revArgs.reverse hp.1
+            rw [hv]
       | _ => cases hp
 
 /-! ## 2. Exact Lowering `TypedDeclProg → ParProg` -/
@@ -208,7 +274,7 @@ def spaceKindOfDom (env : ElabEnv) (dom : String) : Option SpaceKind :=
           | some c => some (.fin c)
           | none => none
 
-/-- Classifier for the 3 structured single-statement parallel `dynamics` bodies. -/
+/-- Classifier for the 4 structured single-loop parallel `dynamics` bodies. -/
 inductive SimpleDynKind where
   | fieldShear (sp1 sp2 : Span) (ck1 ck2 : ClockId) (bk1 bk2 : BlanketScope)
       (var dom fld idxVar : String) (ty : DeclTy) (op : ShearOp) (rhs : TypedExpr)
@@ -216,6 +282,10 @@ inductive SimpleDynKind where
       (var dom ent idxVar fld : String) (ty : DeclTy) (op : ShearOp) (rhs : TypedExpr)
   | edgeFlux (sp1 sp2 : Span) (ck1 ck2 : ClockId) (bk1 bk2 : BlanketScope)
       (u v edgeDom baseDom : String) (r1 : Nat) (fld fu fv ed2 : String) (fty : DeclTy) (amt : TypedExpr)
+  | letEdgeFlux (sp1 sp2 sp3 : Span) (ck1 ck2 ck3 : ClockId) (bk1 bk2 bk3 : BlanketScope)
+      (u v edgeDom baseDom : String) (r1 : Nat) (q : String) (rhs : TypedExpr)
+      (fld fu fv ed2 : String) (fty : DeclTy)
+      (spV : Span) (tyV : DeclTy) (ckV : ClockId) (bkV : BlanketScope) (qv : String)
 
 def matchSimpleDynBody (body : List TypedDynStmt) : Option SimpleDynKind :=
   match body with
@@ -233,6 +303,17 @@ def matchSimpleDynBody (body : List TypedDynStmt) : Option SimpleDynKind :=
           | .flux sp2 ck2 bk2 fld fu fv ed2 fty amt =>
               some (.edgeFlux sp1 sp2 ck1 ck2 bk1 bk2 u v edgeDom baseDom r1 fld fu fv ed2 fty amt)
           | _ => none
+      | .forEdge sp1 ck1 bk1 u v edgeDom baseDom r1 [s2, s3] =>
+          match s2 with
+          | .letS sp2 ck2 bk2 q rhs =>
+              match s3 with
+              | .flux sp3 ck3 bk3 fld fu fv ed2 fty amt =>
+                  match amt with
+                  | .var spV tyV ckV bkV qv =>
+                      some (.letEdgeFlux sp1 sp2 sp3 ck1 ck2 ck3 bk1 bk2 bk3 u v edgeDom baseDom r1 q rhs fld fu fv ed2 fty spV tyV ckV bkV qv)
+                  | _ => none
+              | _ => none
+          | _ => none
       | _ => none
   | _ => none
 
@@ -245,7 +326,11 @@ private theorem matchSimpleDynBody_spec (body : List TypedDynStmt) :
       body = [.forEach sp1 ck1 bk1 var dom [.shear sp2 ck2 bk2 (.entityT ent idxVar fld) ty op rhs]]) ∧
     (∀ sp1 sp2 ck1 ck2 bk1 bk2 u v edgeDom baseDom r1 fld fu fv ed2 fty amt,
       matchSimpleDynBody body = some (.edgeFlux sp1 sp2 ck1 ck2 bk1 bk2 u v edgeDom baseDom r1 fld fu fv ed2 fty amt) →
-      body = [.forEdge sp1 ck1 bk1 u v edgeDom baseDom r1 [.flux sp2 ck2 bk2 fld fu fv ed2 fty amt]]) := by
+      body = [.forEdge sp1 ck1 bk1 u v edgeDom baseDom r1 [.flux sp2 ck2 bk2 fld fu fv ed2 fty amt]]) ∧
+    (∀ sp1 sp2 sp3 ck1 ck2 ck3 bk1 bk2 bk3 u v edgeDom baseDom r1 q rhs fld fu fv ed2 fty spV tyV ckV bkV qv,
+      matchSimpleDynBody body = some (.letEdgeFlux sp1 sp2 sp3 ck1 ck2 ck3 bk1 bk2 bk3 u v edgeDom baseDom r1 q rhs fld fu fv ed2 fty spV tyV ckV bkV qv) →
+      body = [.forEdge sp1 ck1 bk1 u v edgeDom baseDom r1
+                [.letS sp2 ck2 bk2 q rhs, .flux sp3 ck3 bk3 fld fu fv ed2 fty (.var spV tyV ckV bkV qv)]]) := by
   have hsingle : ∀ (st : TypedDynStmt) (k : SimpleDynKind),
       matchSimpleDynBody [st] = some k →
       match k with
@@ -254,7 +339,10 @@ private theorem matchSimpleDynBody_spec (body : List TypedDynStmt) :
       | .entityShear sp1 sp2 ck1 ck2 bk1 bk2 var dom ent idxVar fld ty op rhs =>
           st = .forEach sp1 ck1 bk1 var dom [.shear sp2 ck2 bk2 (.entityT ent idxVar fld) ty op rhs]
       | .edgeFlux sp1 sp2 ck1 ck2 bk1 bk2 u v edgeDom baseDom r1 fld fu fv ed2 fty amt =>
-          st = .forEdge sp1 ck1 bk1 u v edgeDom baseDom r1 [.flux sp2 ck2 bk2 fld fu fv ed2 fty amt] := by
+          st = .forEdge sp1 ck1 bk1 u v edgeDom baseDom r1 [.flux sp2 ck2 bk2 fld fu fv ed2 fty amt]
+      | .letEdgeFlux sp1 sp2 sp3 ck1 ck2 ck3 bk1 bk2 bk3 u v edgeDom baseDom r1 q rhs fld fu fv ed2 fty spV tyV ckV bkV qv =>
+          st = .forEdge sp1 ck1 bk1 u v edgeDom baseDom r1
+                 [.letS sp2 ck2 bk2 q rhs, .flux sp3 ck3 bk3 fld fu fv ed2 fty (.var spV tyV ckV bkV qv)] := by
     intro st k h
     unfold matchSimpleDynBody at h
     cases st with
@@ -277,13 +365,25 @@ private theorem matchSimpleDynBody_spec (body : List TypedDynStmt) :
         | nil => cases h
         | cons s2 t2 =>
             cases t2 with
-            | cons _ _ => cases h
             | nil =>
                 cases s2 with
                 | flux sp2 ck2 bk2 fld fu fv ed2 fty amt => injection h with hk; subst hk; rfl
                 | _ => cases h
+            | cons s3 t3 =>
+                cases t3 with
+                | cons _ _ => cases h
+                | nil =>
+                    cases s2 with
+                    | letS sp2 ck2 bk2 q rhs =>
+                        cases s3 with
+                        | flux sp3 ck3 bk3 fld fu fv ed2 fty amt =>
+                            cases amt with
+                            | var spV tyV ckV bkV qv => injection h with hk; subst hk; rfl
+                            | _ => cases h
+                        | _ => cases h
+                    | _ => cases h
     | _ => cases h
-  refine ⟨?_, ?_, ?_⟩
+  refine ⟨?_, ?_, ?_, ?_⟩
   · intro sp1 sp2 ck1 ck2 bk1 bk2 var dom f idxVar ty op rhs h
     cases body with
     | nil => cases h
@@ -299,6 +399,13 @@ private theorem matchSimpleDynBody_spec (body : List TypedDynStmt) :
         | cons _ _ => cases h
         | nil => exact congrArg (fun x => [x]) (hsingle st _ h)
   · intro sp1 sp2 ck1 ck2 bk1 bk2 u v edgeDom baseDom r1 fld fu fv ed2 fty amt h
+    cases body with
+    | nil => cases h
+    | cons st tl =>
+        cases tl with
+        | cons _ _ => cases h
+        | nil => exact congrArg (fun x => [x]) (hsingle st _ h)
+  · intro sp1 sp2 sp3 ck1 ck2 ck3 bk1 bk2 bk3 u v edgeDom baseDom r1 q rhs fld fu fv ed2 fty spV tyV ckV bkV qv h
     cases body with
     | nil => cases h
     | cons st tl =>
@@ -347,6 +454,16 @@ def lowerDynBodyToParStmt (p : TypedDeclProg) (lay : SoaLayout) (d : TypedDynami
             .parEdgeFlux topo
               { colPrefix := "field." ++ fld, ty := fty, dom := baseDom, card := spaceCard topo.space, blanket := bk2 }
               (.edgeExpr u v amt
+                (lay.holdChild (lay.holdChild (lay.holdChild ("dyn:" ++ d.name ++ "#" ++ toString di) "s0") "s0") "rhs"))
+        | none => .seqKernel { ownerName := d.name, dynIdx := di, stmts := d.body }
+      else .seqKernel { ownerName := d.name, dynIdx := di, stmts := d.body }
+  | some (.letEdgeFlux _ _ _ _ _ _ _ _ bk3 u v edgeDom baseDom _ q rhs fld fu fv _ fty _ _ _ _ qv) =>
+      if fu == u && fv == v && u != v && qv == q && q != u && q != v && exprIsPureMem rhs then
+        match topologyOfDom p.env edgeDom with
+        | some topo =>
+            .parEdgeFlux topo
+              { colPrefix := "field." ++ fld, ty := fty, dom := baseDom, card := spaceCard topo.space, blanket := bk3 }
+              (.edgeExpr u v rhs
                 (lay.holdChild (lay.holdChild (lay.holdChild ("dyn:" ++ d.name ++ "#" ++ toString di) "s0") "s0") "rhs"))
         | none => .seqKernel { ownerName := d.name, dynIdx := di, stmts := d.body }
       else .seqKernel { ownerName := d.name, dynIdx := di, stmts := d.body }
@@ -688,6 +805,200 @@ private theorem evalTypedStmt_forEdge_flux (f : Nat) (ctx : EvalCtx) (m : Mem)
           simp only [hlocU, hlocV, Option.map_some, Option.getD_some, DeclVal.asInt, hiu, hiv]
   exact hbranch _
 
+private theorem evalTypedStmt_forEdge_letFlux (f : Nat) (ctx : EvalCtx) (m : Mem)
+    (sp1 sp2 sp3 : Span) (ck1 ck2 ck3 : ClockId) (bk1 bk2 bk3 : BlanketScope)
+    (u v edgeDom baseDom q fldNm ed2 : String) (r1 : Nat) (fty : DeclTy) (rhs : TypedExpr)
+    (spV : Span) (tyV : DeclTy) (ckV : ClockId) (bkV : BlanketScope)
+    (huv : u ≠ v) (hqu : q ≠ u) (hqv : q ≠ v) (hpure : exprIsPureMem rhs = true) :
+    (evalTypedStmt (f + 3) ctx m
+      (.forEdge sp1 ck1 bk1 u v edgeDom baseDom r1
+        [.letS sp2 ck2 bk2 q rhs, .flux sp3 ck3 bk3 fldNm u v ed2 fty (.var spV tyV ckV bkV q)])).2 =
+    let rawEdges := match topologyOfDom ctx.prog.env edgeDom with
+      | some topo => edgeList topo.space topo.radius topo.boundary
+      | none => []
+    let eCard := max 1 rawEdges.length
+    let poolOpt := ctx.lay.pools.find? (fun pd => pd.poolName == baseDom)
+    (rawEdges.foldl (fun (cm, eIdx) (iu, iv) =>
+      let activeOk := match poolOpt with
+        | some pd => readBitset ctx.lay cm pd.activeMaskCol iu && readBitset ctx.lay cm pd.activeMaskCol iv
+        | none => true
+      if activeOk then
+        let eCtx : EvalCtx :=
+          { (ctx.pushLocal u (.intV (Int.ofNat iu))).pushLocal v (.intV (Int.ofNat iv)) with
+            loopFlatIdx := ctx.loopFlatIdx * eCard + eIdx,
+            holdPath := ctx.lay.holdChild (ctx.lay.holdChild ctx.holdPath "s0") "rhs" }
+        let va := (evalTypedExpr (f + 1) eCtx cm rhs).1
+        let oldU := readSoaVal 16 ctx.types ctx.lay cm ("field." ++ fldNm) fty iu
+        let oldV := readSoaVal 16 ctx.types ctx.lay cm ("field." ++ fldNm) fty iv
+        let cm1 := writeSoaVal 16 ctx.types ctx.lay cm ("field." ++ fldNm) fty iu (evalBinOp .sub fty oldU va)
+        let cm2 := writeSoaVal 16 ctx.types ctx.lay cm1 ("field." ++ fldNm) fty iv (evalBinOp .add fty oldV va)
+        (cm2, eIdx + 1)
+      else (cm, eIdx + 1)) (m, 0)).1 := by
+  have h1 : (evalTypedStmt (f + 3) ctx m
+      (.forEdge sp1 ck1 bk1 u v edgeDom baseDom r1
+        [.letS sp2 ck2 bk2 q rhs, .flux sp3 ck3 bk3 fldNm u v ed2 fty (.var spV tyV ckV bkV q)])).2 =
+      let rawEdges := match topologyOfDom ctx.prog.env edgeDom with
+        | some topo => edgeList topo.space topo.radius topo.boundary
+        | none => []
+      let eCard := max 1 rawEdges.length
+      let poolOpt := ctx.lay.pools.find? (fun pd => pd.poolName == baseDom)
+      (rawEdges.foldl (fun (cm, eIdx) (iu, iv) =>
+        let activeOk := match poolOpt with
+          | some pd => readBitset ctx.lay cm pd.activeMaskCol iu && readBitset ctx.lay cm pd.activeMaskCol iv
+          | none => true
+        if activeOk then
+          let bodyCtx := { (ctx.pushLocal u (.intV (Int.ofNat iu))).pushLocal v (.intV (Int.ofNat iv)) with
+            loopFlatIdx := ctx.loopFlatIdx * eCard + eIdx }
+          let (_, cm', _) :=
+            ([.letS sp2 ck2 bk2 q rhs, .flux sp3 ck3 bk3 fldNm u v ed2 fty (.var spV tyV ckV bkV q)] : List TypedDynStmt).foldl
+              (fun (c0, mm, si) st =>
+                let (c1, mm1) := evalTypedStmt (f + 2) (c0.childHold ("s" ++ toString si)) mm st
+                ({ c1 with holdPath := c0.holdPath }, mm1, si + 1)) (bodyCtx, cm, 0)
+          (cm', eIdx + 1)
+        else (cm, eIdx + 1)) (m, 0)).1 := rfl
+  rw [h1]
+  dsimp only
+  apply congrArg Prod.fst
+  apply congrFun (congrFun (congrArg List.foldl ?_) (m, 0))
+  funext acc edge
+  rcases acc with ⟨cm, eIdx⟩
+  rcases edge with ⟨iu, iv⟩
+  let eCard : Nat := max 1 (match topologyOfDom ctx.prog.env edgeDom with
+    | some topo => edgeList topo.space topo.radius topo.boundary
+    | none => []).length
+  have hbranch : ∀ (b : Bool),
+      (if b = true then
+        let bodyCtx := { (ctx.pushLocal u (.intV (Int.ofNat iu))).pushLocal v (.intV (Int.ofNat iv)) with
+          loopFlatIdx := ctx.loopFlatIdx * eCard + eIdx }
+        let (_, cm', _) :=
+          ([.letS sp2 ck2 bk2 q rhs, .flux sp3 ck3 bk3 fldNm u v ed2 fty (.var spV tyV ckV bkV q)] : List TypedDynStmt).foldl
+            (fun (c0, mm, si) st =>
+              let (c1, mm1) := evalTypedStmt (f + 2) (c0.childHold ("s" ++ toString si)) mm st
+              ({ c1 with holdPath := c0.holdPath }, mm1, si + 1)) (bodyCtx, cm, 0)
+        (cm', eIdx + 1)
+      else (cm, eIdx + 1)) =
+      (if b = true then
+        let eCtx : EvalCtx :=
+          { (ctx.pushLocal u (.intV (Int.ofNat iu))).pushLocal v (.intV (Int.ofNat iv)) with
+            loopFlatIdx := ctx.loopFlatIdx * eCard + eIdx,
+            holdPath := ctx.lay.holdChild (ctx.lay.holdChild ctx.holdPath "s0") "rhs" }
+        let va := (evalTypedExpr (f + 1) eCtx cm rhs).1
+        let oldU := readSoaVal 16 ctx.types ctx.lay cm ("field." ++ fldNm) fty iu
+        let oldV := readSoaVal 16 ctx.types ctx.lay cm ("field." ++ fldNm) fty iv
+        let cm1 := writeSoaVal 16 ctx.types ctx.lay cm ("field." ++ fldNm) fty iu (evalBinOp .sub fty oldU va)
+        let cm2 := writeSoaVal 16 ctx.types ctx.lay cm1 ("field." ++ fldNm) fty iv (evalBinOp .add fty oldV va)
+        (cm2, eIdx + 1)
+      else (cm, eIdx + 1)) := by
+    intro b
+    cases b with
+    | false => simp only [Bool.false_eq_true, ↓reduceIte]
+    | true =>
+      simp only [↓reduceIte, List.foldl_cons, List.foldl_nil]
+      have hs0 : "s" ++ toString (0 : Nat) = "s0" := rfl
+      have hs1 : "s" ++ toString (0 + 1 : Nat) = "s1" := rfl
+      rw [hs0, hs1]
+      have hne_vu : (v == u) = false := beq_false_of_ne (Ne.symm huv)
+      have hne_qu : (q == u) = false := beq_false_of_ne hqu
+      have hne_qv : (q == v) = false := beq_false_of_ne hqv
+      let bCtx := { (ctx.pushLocal u (.intV (Int.ofNat iu))).pushLocal v (.intV (Int.ofNat iv)) with
+        loopFlatIdx := ctx.loopFlatIdx * eCard + eIdx }
+      have hletEq : evalTypedStmt (f + 2) (bCtx.childHold "s0") cm (.letS sp2 ck2 bk2 q rhs) =
+          let (vq, m1) := evalTypedExpr (f + 1) ((bCtx.childHold "s0").childHold "rhs") cm rhs
+          ((bCtx.childHold "s0").pushLocal q vq, m1) := rfl
+      have hpm := evalTypedExpr_pure_mem (f + 1) ((bCtx.childHold "s0").childHold "rhs") cm rhs hpure
+      cases hev : evalTypedExpr (f + 1) ((bCtx.childHold "s0").childHold "rhs") cm rhs with
+      | mk vq m1 =>
+        have hm1 : m1 = cm := by rw [← hpm, hev]
+        subst m1
+        have hletVal : evalTypedStmt (f + 2) (bCtx.childHold "s0") cm (.letS sp2 ck2 bk2 q rhs) =
+            ((bCtx.childHold "s0").pushLocal q vq, cm) := by
+          rw [hletEq, hev]
+        let fCtx := ({ (bCtx.childHold "s0").pushLocal q vq with holdPath := bCtx.holdPath }).childHold "s1"
+        have hfluxEq : evalTypedStmt (f + 2) fCtx cm (.flux sp3 ck3 bk3 fldNm u v ed2 fty (.var spV tyV ckV bkV q)) =
+            let (va, m2) := evalTypedExpr (f + 1) (fCtx.childHold "rhs") cm (.var spV tyV ckV bkV q)
+            let iu' := ((fCtx.findLocal u).getD (.intV 0)).asInt.natAbs
+            let iv' := ((fCtx.findLocal v).getD (.intV 0)).asInt.natAbs
+            let oldU := readSoaVal 16 ctx.types ctx.lay m2 ("field." ++ fldNm) fty iu'
+            let oldV := readSoaVal 16 ctx.types ctx.lay m2 ("field." ++ fldNm) fty iv'
+            let m3 := writeSoaVal 16 ctx.types ctx.lay m2 ("field." ++ fldNm) fty iu' (evalBinOp .sub fty oldU va)
+            (fCtx, writeSoaVal 16 ctx.types ctx.lay m3 ("field." ++ fldNm) fty iv' (evalBinOp .add fty oldV va)) := rfl
+        have hvarEq : evalTypedExpr (f + 1) (fCtx.childHold "rhs") cm (.var spV tyV ckV bkV q) = (vq, cm) := by
+          have hstep : evalTypedExpr (f + 1) (fCtx.childHold "rhs") cm (.var spV tyV ckV bkV q) =
+              match (fCtx.childHold "rhs").findLocal q with
+              | some val => (val, cm)
+              | none =>
+                  match (fCtx.childHold "rhs").prog.env.findVariant q with
+                  | some (enm, none) =>
+                      match lookupTypeDeclSoa (fCtx.childHold "rhs").types enm with
+                      | some (.enumT vs) =>
+                          let tag := vs.findIdx (fun (pr : String × Option DeclTy) => pr.1 == q)
+                          (.enumV tag none, cm)
+                      | _ => (.intV 0, cm)
+                  | _ => (.intV 0, cm) := rfl
+          have hfq : (fCtx.childHold "rhs").findLocal q = some vq := by
+            simp [fCtx, EvalCtx.findLocal, EvalCtx.childHold, EvalCtx.pushLocal]
+          rw [hstep, hfq]
+        have hfU : fCtx.findLocal u = some (.intV (Int.ofNat iu)) := by
+          simp [fCtx, bCtx, EvalCtx.findLocal, EvalCtx.childHold, EvalCtx.pushLocal, hne_qu, hne_vu]
+        have hfV : fCtx.findLocal v = some (.intV (Int.ofNat iv)) := by
+          simp [fCtx, bCtx, EvalCtx.findLocal, EvalCtx.childHold, EvalCtx.pushLocal, hne_qv]
+        have hfluxVal : (evalTypedStmt (f + 2) fCtx cm (.flux sp3 ck3 bk3 fldNm u v ed2 fty (.var spV tyV ckV bkV q))).2 =
+            let oldU := readSoaVal 16 ctx.types ctx.lay cm ("field." ++ fldNm) fty iu
+            let oldV := readSoaVal 16 ctx.types ctx.lay cm ("field." ++ fldNm) fty iv
+            let cm1 := writeSoaVal 16 ctx.types ctx.lay cm ("field." ++ fldNm) fty iu (evalBinOp .sub fty oldU vq)
+            writeSoaVal 16 ctx.types ctx.lay cm1 ("field." ++ fldNm) fty iv (evalBinOp .add fty oldV vq) := by
+          rw [hfluxEq, hvarEq]
+          dsimp only
+          rw [hfU, hfV]
+          have hiu : (Int.ofNat iu).natAbs = iu := rfl
+          have hiv : (Int.ofNat iv).natAbs = iv := rfl
+          simp only [Option.getD_some, DeclVal.asInt, hiu, hiv]
+        have hev1 : (evalTypedExpr (f + 1)
+            { (ctx.pushLocal u (.intV (Int.ofNat iu))).pushLocal v (.intV (Int.ofNat iv)) with
+              loopFlatIdx := ctx.loopFlatIdx * eCard + eIdx,
+              holdPath := ctx.lay.holdChild (ctx.lay.holdChild ctx.holdPath "s0") "rhs" } cm rhs).1 = vq := by
+          have hctxEq : ((bCtx.childHold "s0").childHold "rhs") =
+              { (ctx.pushLocal u (.intV (Int.ofNat iu))).pushLocal v (.intV (Int.ofNat iv)) with
+                loopFlatIdx := ctx.loopFlatIdx * eCard + eIdx,
+                holdPath := ctx.lay.holdChild (ctx.lay.holdChild ctx.holdPath "s0") "rhs" } := rfl
+          rw [← hctxEq, hev]
+        rw [hletVal]
+        dsimp only
+        rw [hev1]
+        exact Prod.ext hfluxVal rfl
+  exact hbranch _
+
+private theorem evalTypedStmt_forEdge_letFlux_1024 (ctx : EvalCtx) (m : Mem)
+    (sp1 sp2 sp3 : Span) (ck1 ck2 ck3 : ClockId) (bk1 bk2 bk3 : BlanketScope)
+    (u v edgeDom baseDom q fldNm ed2 : String) (r1 : Nat) (fty : DeclTy) (rhs : TypedExpr)
+    (spV : Span) (tyV : DeclTy) (ckV : ClockId) (bkV : BlanketScope)
+    (huv : u ≠ v) (hqu : q ≠ u) (hqv : q ≠ v) (hpure : exprIsPureMem rhs = true) :
+    (evalTypedStmt 1024 ctx m
+      (.forEdge sp1 ck1 bk1 u v edgeDom baseDom r1
+        [.letS sp2 ck2 bk2 q rhs, .flux sp3 ck3 bk3 fldNm u v ed2 fty (.var spV tyV ckV bkV q)])).2 =
+    let rawEdges := match topologyOfDom ctx.prog.env edgeDom with
+      | some topo => edgeList topo.space topo.radius topo.boundary
+      | none => []
+    let eCard := max 1 rawEdges.length
+    let poolOpt := ctx.lay.pools.find? (fun pd => pd.poolName == baseDom)
+    (rawEdges.foldl (fun (cm, eIdx) (iu, iv) =>
+      let activeOk := match poolOpt with
+        | some pd => readBitset ctx.lay cm pd.activeMaskCol iu && readBitset ctx.lay cm pd.activeMaskCol iv
+        | none => true
+      if activeOk then
+        let eCtx : EvalCtx :=
+          { (ctx.pushLocal u (.intV (Int.ofNat iu))).pushLocal v (.intV (Int.ofNat iv)) with
+            loopFlatIdx := ctx.loopFlatIdx * eCard + eIdx,
+            holdPath := ctx.lay.holdChild (ctx.lay.holdChild ctx.holdPath "s0") "rhs" }
+        let va := (evalTypedExpr 1022 eCtx cm rhs).1
+        let oldU := readSoaVal 16 ctx.types ctx.lay cm ("field." ++ fldNm) fty iu
+        let oldV := readSoaVal 16 ctx.types ctx.lay cm ("field." ++ fldNm) fty iv
+        let cm1 := writeSoaVal 16 ctx.types ctx.lay cm ("field." ++ fldNm) fty iu (evalBinOp .sub fty oldU va)
+        let cm2 := writeSoaVal 16 ctx.types ctx.lay cm1 ("field." ++ fldNm) fty iv (evalBinOp .add fty oldV va)
+        (cm2, eIdx + 1)
+      else (cm, eIdx + 1)) (m, 0)).1 :=
+  evalTypedStmt_forEdge_letFlux 1021 ctx m sp1 sp2 sp3 ck1 ck2 ck3 bk1 bk2 bk3 u v edgeDom baseDom q fldNm ed2 r1 fty rhs spV tyV ckV bkV huv hqu hqv hpure
+
 private theorem evalParStmt_clockGate_snap_1024 (pp : ParProg) (tick : Nat)
     (mPrev m : Mem) (clk : ClockCond) (body : ParStmt) :
     evalParStmt 1024 pp tick mPrev m (.clockGate clk [.snapshot [] [], body]) =
@@ -952,12 +1263,39 @@ private theorem lowerDynBody_sound (p : TypedDeclProg) (lay : SoaLayout)
                           (lay.holdChild (lay.holdChild (lay.holdChild ("dyn:" ++ d.name ++ "#" ++ toString di) "s0") "s0") "rhs")) := by
                     unfold lowerDynBodyToParStmt; simp [hmatch, hcond, htopo]
                   rw [hbd]
-                  have hbody := (matchSimpleDynBody_spec d.body).2.2 _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ hmatch
+                  have hbody := (matchSimpleDynBody_spec d.body).2.2.1 _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ hmatch
                   simp only [Bool.and_eq_true, beq_iff_eq, bne_iff_ne] at hcond
                   rcases hcond with ⟨⟨⟨rfl, rfl⟩, huv⟩, hpure⟩
                   unfold execDynBody
                   rw [hbody, foldl_single_stmt_snd, evalParStmt_parEdgeFlux_1023,
                       evalTypedStmt_forEdge_flux_1024 _ m sp1 sp2 ck1 ck2 bk1 bk2 fu fv edgeDom baseDom fld ed2 r1 fty amt huv hpure]
+                  simp only [evalPureKernel, evalPureKernelAux, hprog, hlay, htopo, EvalCtx.childHold, EvalCtx.pushLocal, Nat.zero_mul, Nat.zero_add]
+      | letEdgeFlux sp1 sp2 sp3 ck1 ck2 ck3 bk1 bk2 bk3 u v edgeDom baseDom r1 q rhs fld fu fv ed2 fty spV tyV ckV bkV qv =>
+          cases hcond : (fu == u && fv == v && u != v && qv == q && q != u && q != v && exprIsPureMem rhs) with
+          | false =>
+              have hbd : lowerDynBodyToParStmt p lay d di = .seqKernel { ownerName := d.name, dynIdx := di, stmts := d.body } := by
+                unfold lowerDynBodyToParStmt; simp [hmatch, hcond]
+              rw [hbd, evalParStmt_seqKernel_1023, hprog, hlay]; rfl
+          | true =>
+              cases htopo : topologyOfDom p.env edgeDom with
+              | none =>
+                  have hbd : lowerDynBodyToParStmt p lay d di = .seqKernel { ownerName := d.name, dynIdx := di, stmts := d.body } := by
+                    unfold lowerDynBodyToParStmt; simp [hmatch, hcond, htopo]
+                  rw [hbd, evalParStmt_seqKernel_1023, hprog, hlay]; rfl
+              | some topo =>
+                  have hbd : lowerDynBodyToParStmt p lay d di =
+                      .parEdgeFlux topo
+                        { colPrefix := "field." ++ fld, ty := fty, dom := baseDom, card := spaceCard topo.space, blanket := bk3 }
+                        (.edgeExpr u v rhs
+                          (lay.holdChild (lay.holdChild (lay.holdChild ("dyn:" ++ d.name ++ "#" ++ toString di) "s0") "s0") "rhs")) := by
+                    unfold lowerDynBodyToParStmt; simp [hmatch, hcond, htopo]
+                  rw [hbd]
+                  have hbody := (matchSimpleDynBody_spec d.body).2.2.2 _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ hmatch
+                  simp only [Bool.and_eq_true, beq_iff_eq, bne_iff_ne] at hcond
+                  rcases hcond with ⟨⟨⟨⟨⟨⟨rfl, rfl⟩, huv⟩, rfl⟩, hqu⟩, hqv⟩, hpure⟩
+                  unfold execDynBody
+                  rw [hbody, foldl_single_stmt_snd, evalParStmt_parEdgeFlux_1023,
+                      evalTypedStmt_forEdge_letFlux_1024 _ m sp1 sp2 sp3 ck1 ck2 ck3 bk1 bk2 bk3 fu fv edgeDom baseDom qv fld ed2 r1 fty rhs spV tyV ckV bkV huv hqu hqv hpure]
                   simp only [evalPureKernel, evalPureKernelAux, hprog, hlay, htopo, EvalCtx.childHold, EvalCtx.pushLocal, Nat.zero_mul, Nat.zero_add]
 
 private theorem lowerDynToParStmt_sound (p : TypedDeclProg) (lay : SoaLayout)
