@@ -1,27 +1,38 @@
-// Phase 45 M16 Multi-Resident Physical 3D Dialogue Village (`VillageDialogue.Wrela`).
-// Pure integer arithmetic, zero floats, zero hardcoded words/labels, zero telepathy.
-// Preserves `DialogueFrontier.Wrela` untouched while scaling to 3 distinct embodied residents
-// (`index Agent = fin(3)`), 1 movable human visitor, 27 gallery objects, a physical Library
-// WaveScroll shelf (`std/library_3d.Wrela` + `std/knowledge.Wrela`), BOTH human->residents
-// and resident->residents physical inverse-square acoustics + SDF wall attenuation, and
-// physical 3D SDF dual-LOS pointing across an opaque partial stone alcove partition.
+// Phase 45 M16 + Wave 2.2 M19 Multi-Resident Physical 3D Dialogue Village (`VillageDialogue.Wrela`).
+// Pure integer arithmetic, zero floats, zero hardcoded words/labels, zero telepathy,
+// ZERO hardcoded chess move-legality engine!
+// Scales to 3 distinct embodied residents (`index Agent = fin(3)`), 1 movable human visitor,
+// 27 gallery objects, a conserved physical 64-square 3D chessboard (`index ChessSq = fin(64)`)
+// with 32 carved physical pieces + capture tray (`index ChessPiece = fin(32)`,
+// `chess_pieces_closed == 32` statically proved `--require-integer`), a physical 3D Library
+// WaveScroll & ShelfBrick shelf (`std/library_3d.Wrela` + `std/knowledge.Wrela` with E4 Zone-15
+// access guard and physical Chess Rulebook pages), BOTH human->residents and resident->residents
+// physical inverse-square acoustics + SDF wall attenuation, physical 3D SDF dual-LOS pointing
+// across an opaque partial stone alcove partition, and `SocraticTutor` + `PredLang` strictly
+// inside `policy @fast blanket(a)`.
 //
 // Courtyard geometry (units = decimetres, 10 dm = 1 m):
 //   - Outer walls: north gallery wall at z=260, south wall at z=-180, west/east at x=+/-280.
 //   - Partial stone alcove partition (`alcove_wall_present=1`): x=-55 (+/-6 dm), z in [-80, 90].
-//   - Agent 0 (Open Study Hearth):   eye (  0, 80, 40) dm
-//   - Agent 1 (Mill/River Terrace):  eye ( 60, 80, 30) dm
-//   - Agent 2 (Library Alcove):      eye (-100, 80, 40) dm (behind partial stone partition)
+//   - Agent 0 (Open Study Hearth):   eye (  0, 80, 40) dm (within reach of courtyard chess table)
+//   - Agent 1 (Mill/River Terrace):  eye ( 60, 80, 30) dm (within reach of courtyard chess table)
+//   - Agent 2 (Library Alcove):      eye (-100, 80, 40) dm (beside Library/WaveScroll shelf, behind stone wall)
+//   - Courtyard 3D Chess Table:      center (30, 80, 35) dm (64 squares + physical capture tray)
 //   - 27-object 3x3x3 gallery shelf: z=220 dm (permuted x in [-20, 20], y in {90, 138, 186})
 import "std/knowledge.Wrela" as Know;
 import "std/library_3d.Wrela" as Lib3D;
+import "std/games_3d.Wrela" as Games3D;
+import "std/socratic_tutor.Wrela" as Socratic;
+import "std/pred_lang.Wrela" as Lang;
 
 world VillageDialogue {
   index Village = fin(1);
   index Agent = fin(3);
+  index ChessPiece = fin(32);
+  index ChessSq = fin(64);
   clock fast = @1x;
 
-  // Input channels (pure integer, zero English strings):
+  // Input channels (pure integer, zero English strings; all existing channels 100% preserved):
   //   village_cfg: bit 0       = wall_present (0=open courtyard, 1=partial stone alcove partition);
   //                bit 1       = soundproof_wall (0=800 permille stone trans, 1=0 permille);
   //                bits 2..13  = energy_override (0=20000 mJ default, k+1 => k mJ on tick 1);
@@ -33,16 +44,37 @@ world VillageDialogue {
   //                bits 8..15  = token_intensity_mj (0 => default 4 mJ/tok, clamped 1..64);
   //                bits 16..23 = pointed_obj_id (0..26 => gallery object, 255 => none);
   //                bits 24..25 = speaker_source (0=Human, 1=Agent 0, 2=Agent 1, 3=Agent 2).
-  //   speaker_tok0..2: opaque phoneme token IDs (speaker_tok0 also carries scroll word when scroll_cmd==2).
+  //   speaker_tok0..2: opaque phoneme token IDs (speaker_tok0 carries scroll word when scroll_cmd==2;
+  //                    speaker_tok2 carries ShelfBrick 8D glyph word when library_cmd op==1).
+  //   chess_cmd (optional additive, 0=idle when unpushed):
+  //                bits 0..1   = op (0=idle, 1=grasp_place_move [2 mJ], 2=reset_board_from_tray [2 mJ],
+  //                                  3=place_from_tray [2 mJ, src_sq&31 = tray_piece_id -> empty dst_sq]);
+  //                bits 2..7   = src_sq (0..63, rank*8 + file);
+  //                bits 8..13  = dst_sq (0..63, rank*8 + file);
+  //                bits 14..15 = actor (0=Human, 1=Agent 0, 2=Agent 1, 3=Agent 2).
+  //   library_cmd (optional additive, 0=idle when unpushed):
+  //                bits 0..1   = lib_op (0=idle, 1=read_shelf_brick [2 mJ], 2=read_chess_rulebook_page [2 mJ]);
+  //                bits 2..15  = vol_id (0..10239; Zone 15 = vol_id >= 9600 strictly blocked unless eval_unlocked);
+  //                bits 16..18 = page_idx (0..7);
+  //                bit 19      = license_open (1=open license admitted, 0=unlicensed fail-closed);
+  //                bit 20      = eval_unlocked (0=sealed Zone 15 blocked, 1=authorized eval unlock).
   channel village_cfg[cap: 8] : i32 @input;
   channel speaker_pos[cap: 8] : i32 @input;
   channel speaker_cmd[cap: 8] : i32 @input;
   channel speaker_tok0[cap: 8] : i32 @input;
   channel speaker_tok1[cap: 8] : i32 @input;
   channel speaker_tok2[cap: 8] : i32 @input;
+  channel chess_cmd[cap: 8] : i32 @input;
+  channel library_cmd[cap: 8] : i32 @input;
 
   // --- Shared Village & Human Visitor State (@world, hidden from blanket(a)) ---
   field agent_village[Agent] : idx<Village> = 0 @world;
+  field piece_village[ChessPiece] : idx<Village> = 0 @world;
+  field sq_village[ChessSq] : idx<Village> = 0 @world;
+  field agent_anchor[Village] : idx<Agent> = 0 @world;
+  field piece_anchor[Village] : idx<ChessPiece> = 0 @world;
+  field sq_anchor[Village] : idx<ChessSq> = 0 @world;
+
   field world_tick[Village] : i32 = 0 @world;
   field cfg_latched[Village] : i32 = 0 @world;
   field pos_latched[Village] : i32 = 0 @world;
@@ -50,6 +82,8 @@ world VillageDialogue {
   field tok0_latched[Village] : i32 = 0 @world;
   field tok1_latched[Village] : i32 = 0 @world;
   field tok2_latched[Village] : i32 = 0 @world;
+  field chess_cmd_latched[Village] : i32 = 0 @world;
+  field library_cmd_latched[Village] : i32 = 0 @world;
 
   field wall_present[Village] : i32 = 0 @world;
   field soundproof_wall[Village] : i32 = 0 @world;
@@ -66,6 +100,43 @@ world VillageDialogue {
   field scroll_paid_ok[Village] : i32 = 0 @world;
   field scroll_word[Village] : i32 = 0 @world;
   field scroll_intact[Village] : i32 = 1 @world;
+
+  // Library3D ShelfBrick & Chess Rulebook WaveScroll physical read staging (@world).
+  field lib_op_active[Village] : i32 = 0 @world;
+  field lib_vol_id[Village] : i32 = 0 @world;
+  field lib_page_idx[Village] : i32 = 0 @world;
+  field lib_license_ok[Village] : i32 = 0 @world;
+  field lib_eval_unlocked[Village] : i32 = 0 @world;
+  field lib_paid_ok[Village] : i32 = 0 @world;
+  field lib_glyph_word[Village] : i32 = 0 @world;
+
+  // Conserved Physical 64-Square 3D Chessboard + 32 Carved Pieces + Capture Tray (@world).
+  // ZERO hardcoded move-legality engine!
+  field piece_on_board[ChessPiece] : i32 = 1 @world;
+  field piece_in_tray[ChessPiece] : i32 = 0 @world;
+  field piece_square[ChessPiece] : i32 = 0 @world;
+  field piece_kind[ChessPiece] : i32 = 0 @world;
+  field pending_piece_capture[ChessPiece] : i32 = 0 @world;
+  field pending_piece_restore[ChessPiece] : i32 = 0 @world;
+
+  field chess_sq_pid[ChessSq] : i32 = -1 @world;
+  field chess_sq_piece[ChessSq] : i32 = 0 @world;
+
+  field chess_op_active[Village] : i32 = 0 @world;
+  field chess_src_sq[Village] : i32 = 0 @world;
+  field chess_dst_sq[Village] : i32 = 0 @world;
+  field chess_actor[Village] : i32 = 0 @world;
+  field chess_src_pid[Village] : i32 = -1 @world;
+  field chess_src_kind[Village] : i32 = 0 @world;
+  field chess_dst_pid[Village] : i32 = -1 @world;
+  field chess_dst_kind[Village] : i32 = 0 @world;
+  field chess_precond_ok[Village] : i32 = 0 @world;
+  field chess_human_ok[Village] : i32 = 0 @world;
+  field chess_exec_ok[Village] : i32 = 0 @world;
+  field chess_board_digest[Village] : i32 = 0 @world;
+  field chess_tray_count[Village] : i32 = 0 @world;
+  field chess_last_move_pack[Village] : i32 = 0 @world;
+  field chess_moves_applied[Village] : i32 = 0 @world;
 
   // Conserved Human Visitor Energy Ledger (statically proved == 20000 mJ).
   field human_energy_mj[Village] : i32 = 20000 @world;
@@ -85,6 +156,7 @@ world VillageDialogue {
   field pending_r_spent[Agent] : i32 = 0 @world;
   field pending_r_rad[Agent] : i32 = 0 @world;
   field res_can_speak[Agent] : i32 = 0 @world;
+  field res_chess_ok[Agent] : i32 = 0 @world;
 
   // Physical SDF optics & acoustic propagation state per resident (@world).
   field res_eye[Agent] : vec3<fix16> = 0 @world;
@@ -101,7 +173,7 @@ world VillageDialogue {
   field is_self_speaker[Agent] : i32 = 0 @world;
 
   // --- Strictly Permitted BlanketScope Observation Boundary (@sensorium) ---
-  // obs_packet[a] lanes (matching DialogueFrontier.Wrela 1:1):
+  // Existing obs_packet[a] and obs_* fields preserved 100% bit-exact for backwards compatibility:
   //   0..7   = dual-LOS verified physical object 8-band surface signature (0 if occluded/unpointed)
   //   8..15  = physical SDF luma8 optical band from resident a's own eye
   //   16..18 = relative pointed target coordinates (dm) from resident a's eye if dual_los_clear
@@ -125,12 +197,30 @@ world VillageDialogue {
   field obs_self_energy_mj[Agent] : i32 = 20000 @sensorium;
   field obs_tick[Agent] : i32 = 0 @sensorium;
 
+  // Additive Wave 2.2 @sensorium channels for physical 3D Chess & Library3D (LOS & Zone-15 gated!):
+  field obs_chess_board_digest[Agent] : i32 = 0 @sensorium;
+  field obs_chess_last_move[Agent] : i32 = 0 @sensorium;
+  field obs_chess_tray_count[Agent] : i32 = 0 @sensorium;
+  field obs_chess_in_reach[Agent] : i32 = 0 @sensorium;
+  field obs_library_glyph[Agent] : i32 = 0 @sensorium;
+  field obs_library_zone[Agent] : i32 = -1 @sensorium;
+
   // --- Private Resident Cognitive State (@mind + @actuator, mutated strictly inside blanket(a)) ---
   field mind_visual_digest[Agent] : i32 = 0 @mind;
   field mind_heard_digest[Agent] : i32 = 0 @mind;
   field mind_scroll_digest[Agent] : i32 = 0 @mind;
   field mind_dual_los_seen[Agent] : i32 = 0 @mind;
   field mind_ticks_seen[Agent] : i32 = 0 @mind;
+  field mind_chess_digest[Agent] : i32 = 0 @mind;
+  field mind_library_digest[Agent] : i32 = 0 @mind;
+  field mind_evidence_bank[Agent] : htable8 = 0 @mind;
+  field mind_ssm_state[Agent] : i32 = 0 @mind;
+  field mind_eprop_elig[Agent] : i32 = 0 @mind;
+  field mind_moe_out[Agent] : i32 = 0 @mind;
+  field mind_draft_grounded[Agent] : i32 = 0 @mind;
+  field mind_ostensive_bind[Agent] : i32 = 0 @mind;
+  field mind_shelf_outcome[Agent] : i32 = 0 @mind;
+  field mind_socratic_chord[Agent] : i32 = 0 @mind;
   field mind_reply_intent[Agent] : i32 = 0 @actuator;
 
   // Physical SDF geometry (units = decimetres, 10 dm = 1 m):
@@ -145,8 +235,8 @@ world VillageDialogue {
   // Partial stone alcove partition at x=-55 (+/-6 dm), z in [-80, 90]:
   // Blocks direct sightline between Library Alcove (Agent 2 at x=-100, z=40) and
   // Open Study Hearth (Agent 0 at x=0, z=40) / Mill Terrace (Agent 1 at x=60, z=30) /
-  // open-courtyard visitor (x=0, z=0), while leaving the north doorway (z > 90) open
-  // so Agent 2 still views the gallery shelf (z=220) and an alcove visitor sees Agent 2!
+  // Courtyard Chess Table (x=30, z=35) / open-courtyard visitor (x=0, z=0), while leaving
+  // the north doorway (z > 90) open so Agent 2 still views the gallery shelf (z=220).
   shape courtyard_walled(p: vec3<fix16>) -> fix16 {
     let gallery_wall = box(300, 160, 16) @ move(0, 80, 260);
     let south_wall = box(300, 160, 16) @ move(0, 80, -180);
@@ -181,6 +271,33 @@ world VillageDialogue {
 
   step resident_z_dm(id: i32) -> i32 {
     if id == 0 { 40 } else { if id == 1 { 30 } else { 40 } }
+  }
+
+  // Invertible XOR optical token for one occupied square on the 64-square chessboard.
+  step chess_sq_hash(sq: i32, kind: i32) -> i32 {
+    if kind <= 0 {
+      0
+    } else {
+      (((sq + 1) * 164053) ^ (kind * 40503)) & 2147483647
+    }
+  }
+
+  step chess_init_rank_hash(base_sq: i32, base_pid: i32) -> i32 {
+    chess_sq_hash(base_sq, Games3D__chess_initial_kind(base_pid))
+      ^ chess_sq_hash(base_sq + 1, Games3D__chess_initial_kind(base_pid + 1))
+      ^ chess_sq_hash(base_sq + 2, Games3D__chess_initial_kind(base_pid + 2))
+      ^ chess_sq_hash(base_sq + 3, Games3D__chess_initial_kind(base_pid + 3))
+      ^ chess_sq_hash(base_sq + 4, Games3D__chess_initial_kind(base_pid + 4))
+      ^ chess_sq_hash(base_sq + 5, Games3D__chess_initial_kind(base_pid + 5))
+      ^ chess_sq_hash(base_sq + 6, Games3D__chess_initial_kind(base_pid + 6))
+      ^ chess_sq_hash(base_sq + 7, Games3D__chess_initial_kind(base_pid + 7))
+  }
+
+  step chess_init_digest() -> i32 {
+    (chess_init_rank_hash(0, 0)
+      ^ chess_init_rank_hash(8, 8)
+      ^ chess_init_rank_hash(48, 16)
+      ^ chess_init_rank_hash(56, 24)) & 2147483647
   }
 
   // Raw 8-band physical material signatures for the 27-object (3x3x3) gallery shelf
@@ -235,7 +352,7 @@ world VillageDialogue {
 
   step obj_pos_z_dm() -> i32 { 220 }
 
-  // 1a. Pure input consumer: latch all 6 channels into Village state.
+  // 1a. Pure input consumer: latch all 8 channels (6 existing + 2 optional additive) into Village state.
   dynamics ingest_inputs @fast (locality: 0, rewind: none) {
     pop cfg = village_cfg;
     pop pos = speaker_pos;
@@ -243,6 +360,8 @@ world VillageDialogue {
     pop t0 = speaker_tok0;
     pop t1 = speaker_tok1;
     pop t2 = speaker_tok2;
+    pop ccmd = chess_cmd;
+    pop lcmd = library_cmd;
     for v: Village {
       store cfg_latched[v] = cfg;
       store pos_latched[v] = pos;
@@ -250,10 +369,37 @@ world VillageDialogue {
       store tok0_latched[v] = t0;
       store tok1_latched[v] = t1;
       store tok2_latched[v] = t2;
+      store chess_cmd_latched[v] = ccmd;
+      store library_cmd_latched[v] = lcmd;
     }
   }
 
-  // 1b. Update courtyard config, movable human pose, active speaker tariff, and WaveScroll.
+  // 1a-ii. Initialize the 32 carved chess pieces onto their canonical starting squares on tick 1.
+  dynamics init_chess_pieces @fast (locality: 0, rewind: none) {
+    for p: ChessPiece {
+      let v = piece_village[p];
+      let pid = to_i32(p);
+      let is_init = world_tick[v] == 0;
+      store piece_square[p] = if is_init { Games3D__chess_initial_square(pid) } else { piece_square[p] };
+      store piece_kind[p] = if is_init { Games3D__chess_initial_kind(pid) } else { piece_kind[p] };
+    }
+  }
+
+  // 1a-iii. Initialize the 64 physical board squares on tick 1 (`0..15` White, `48..63` Black).
+  dynamics init_chess_squares @fast (locality: 0, rewind: none) {
+    for sq: ChessSq {
+      let v = sq_village[sq];
+      let sq_i = to_i32(sq);
+      let is_init = world_tick[v] == 0;
+      let init_pid = if sq_i < 16 { sq_i } else { if sq_i >= 48 { sq_i - 32 } else { -1 } };
+      let init_kind = if init_pid >= 0 { Games3D__chess_initial_kind(init_pid) } else { 0 };
+      store chess_sq_pid[sq] = if is_init { init_pid } else { chess_sq_pid[sq] };
+      store chess_sq_piece[sq] = if is_init { init_kind } else { chess_sq_piece[sq] };
+    }
+  }
+
+  // 1b. Update courtyard config, movable human pose, active speaker tariff, WaveScroll,
+  //     Library3D ShelfBrick/Rulebook command, and physical 3D Chess board preconditions.
   dynamics step_village @fast (locality: 0, rewind: none) {
     for v: Village {
       let tick = world_tick[v] + 1;
@@ -261,6 +407,8 @@ world VillageDialogue {
       let cfg = cfg_latched[v];
       let pos = pos_latched[v];
       let cmd = cmd_latched[v];
+      let ccmd = chess_cmd_latched[v];
+      let lcmd = library_cmd_latched[v];
 
       let wp = cfg & 1;
       let sp = (cfg >> 1) & 1;
@@ -280,7 +428,7 @@ world VillageDialogue {
       let sx = if src == 0 { hx } else { resident_x_dm(src - 1) };
       let sz = if src == 0 { hz } else { resident_z_dm(src - 1) };
 
-      // Human energy accounting when src == 0 (speech) or scroll_cmd != 0 (WaveScroll).
+      // Human energy accounting when src == 0 (speech), scroll_cmd != 0, library_cmd != 0, or chess actor == 0.
       let h_held = if start && src == 0 && e_ovr > 0 {
         clamp(human_energy_mj[v] - (e_ovr - 1), 0, human_energy_mj[v])
       } else { 0 };
@@ -299,6 +447,52 @@ world VillageDialogue {
       let scroll_next = if s_cmd == 2 && sc_ok { tok0_latched[v] } else { scroll_word[v] };
       let scroll_kept = Know__passive_persist_glyph(scroll_next, 0, scroll_intact[v]);
 
+      // Additive Library3D ShelfBrick & Chess Rulebook WaveScroll staging (2 mJ paid read).
+      let l_op = lcmd & 3;
+      let l_vol = (lcmd >> 2) & 16383;
+      let l_page = (lcmd >> 16) & 7;
+      let l_lic = (lcmd >> 19) & 1;
+      let l_eval = (lcmd >> 20) & 1;
+      let l_req = if l_op == 1 || l_op == 2 { 2 } else { 0 };
+      let h_after_sc = h_cur - h_spk_spent - sc_spent;
+      let l_paid = l_req > 0 && h_after_sc >= l_req;
+      let l_spent = if l_paid { l_req } else { 0 };
+      let l_glyph = if l_op == 2 { Games3D__chess_rulebook_glyph(l_page) } else { tok2_latched[v] };
+
+      // Additive Physical 3D Chessboard command staging (ZERO hardcoded move-legality engine!).
+      let c_op = ccmd & 3;
+      let c_src_sq = (ccmd >> 2) & 63;
+      let c_dst_sq = (ccmd >> 8) & 63;
+      let c_actor = (ccmd >> 14) & 3;
+
+      let sq0 = sq_anchor[v];
+      let p0 = piece_anchor[v];
+      let s_pid = chess_sq_pid[index_at(sq0, c_src_sq)];
+      let s_kind = chess_sq_piece[index_at(sq0, c_src_sq)];
+      let d_pid = chess_sq_pid[index_at(sq0, c_dst_sq)];
+      let d_kind = chess_sq_piece[index_at(sq0, c_dst_sq)];
+      let tray_pid = c_src_sq & 31;
+      let tray_in = piece_in_tray[index_at(p0, tray_pid)];
+      let tray_kind = piece_kind[index_at(p0, tray_pid)];
+
+      // Pure physical preconditions only: piece exists on src_sq (op=1), reset (op=2), or piece in tray & empty dst (op=3).
+      let pre_ok = if c_op == 1 {
+        Games3D__chess_can_grasp_place(if s_pid >= 0 { 1 } else { 0 }, c_src_sq, c_dst_sq, 2, 1)
+      } else {
+        if c_op == 2 {
+          1
+        } else {
+          if c_op == 3 && tray_in == 1 && d_pid < 0 { 1 } else { 0 }
+        }
+      };
+
+      // Human physical reach to courtyard chess table at (30, 35) dm: blocked if behind stone wall!
+      let h_clear_table = wp == 0 || hx > -49;
+      let h_in_reach = if h_clear_table && abs(hx - 30) <= 60 && abs(hz - 35) <= 60 { 1 } else { 0 };
+      let h_after_lib = h_after_sc - l_spent;
+      let h_chess_ok = if c_op != 0 && c_actor == 0 && pre_ok == 1 && h_in_reach == 1 && h_after_lib >= 2 { 1 } else { 0 };
+      let h_chess_spent = if h_chess_ok == 1 { 2 } else { 0 };
+
       store wall_present[v] = wp;
       store soundproof_wall[v] = sp;
       store human_x_dm[v] = hx;
@@ -313,8 +507,26 @@ world VillageDialogue {
       store scroll_cmd_active[v] = s_cmd;
       store scroll_paid_ok[v] = if sc_ok { 1 } else { 0 };
       store scroll_word[v] = scroll_kept;
+      store lib_op_active[v] = l_op;
+      store lib_vol_id[v] = l_vol;
+      store lib_page_idx[v] = l_page;
+      store lib_license_ok[v] = l_lic;
+      store lib_eval_unlocked[v] = l_eval;
+      store lib_paid_ok[v] = if l_paid { 1 } else { 0 };
+      store lib_glyph_word[v] = l_glyph;
+      store chess_op_active[v] = c_op;
+      store chess_src_sq[v] = c_src_sq;
+      store chess_dst_sq[v] = c_dst_sq;
+      store chess_actor[v] = c_actor;
+      store chess_src_pid[v] = if c_op == 3 { tray_pid } else { s_pid };
+      store chess_src_kind[v] = if c_op == 3 { tray_kind } else { s_kind };
+      store chess_dst_pid[v] = d_pid;
+      store chess_dst_kind[v] = d_kind;
+      store chess_precond_ok[v] = pre_ok;
+      store chess_human_ok[v] = h_chess_ok;
+      store chess_board_digest[v] = if start { chess_init_digest() } else { chess_board_digest[v] };
       store pending_h_hold[v] = h_held;
-      store pending_h_spent[v] = h_spk_spent + sc_spent;
+      store pending_h_spent[v] = h_spk_spent + sc_spent + l_spent + h_chess_spent;
       store pending_h_rad[v] = h_spk_rad;
       store world_tick[v] = tick & 1073741823;
     }
@@ -335,7 +547,7 @@ world VillageDialogue {
     }
   }
 
-  // 2a. Stage per-resident speech energy tariff when a resident is the active speaker (`src in 1..3`).
+  // 2a. Stage per-resident speech AND physical chess grasp/place energy tariff (`src/actor in 1..3`).
   dynamics stage_resident_speech @fast (locality: 0, rewind: none) {
     for a: Agent {
       let v = agent_village[a];
@@ -343,8 +555,9 @@ world VillageDialogue {
       let src = active_src[v];
       let start = world_tick[v] == 1;
       let is_spk = src == (id + 1);
+      let is_c_act = chess_op_active[v] != 0 && chess_actor[v] == (id + 1);
       let e_ovr = (cfg_latched[v] >> 2) & 4095;
-      let r_held = if start && is_spk && e_ovr > 0 {
+      let r_held = if start && (is_spk || is_c_act) && e_ovr > 0 {
         clamp(res_energy_mj[a] - (e_ovr - 1), 0, res_energy_mj[a])
       } else { 0 };
       let r_cur = res_energy_mj[a] - r_held;
@@ -352,10 +565,21 @@ world VillageDialogue {
       let tok_int = active_tok_int[v];
       let total_cost = if is_spk && tok_cnt > 0 { 2 + tok_cnt * 2 + tok_cnt * tok_int } else { 0 };
       let can_spk = is_spk && tok_cnt > 0 && r_cur >= total_cost;
+      let r_spk_spent = if can_spk { total_cost } else { 0 };
+
+      // Physical arm's reach to courtyard chess table at (30, 35) dm:
+      // Hearth (x=0) and Terrace (x=60) are within 45 dm; Alcove (x=-100) is 130 dm away!
+      let ax = resident_x_dm(id);
+      let r_in_reach = if abs(ax - 30) <= 45 { 1 } else { 0 };
+      let r_rem = r_cur - r_spk_spent;
+      let r_c_ok = if is_c_act && chess_precond_ok[v] == 1 && r_in_reach == 1 && r_rem >= 2 { 1 } else { 0 };
+      let r_c_spent = if r_c_ok == 1 { 2 } else { 0 };
+
       store pending_r_hold[a] = r_held;
-      store pending_r_spent[a] = if can_spk { total_cost } else { 0 };
+      store pending_r_spent[a] = r_spk_spent + r_c_spent;
       store pending_r_rad[a] = if can_spk { tok_cnt * tok_int } else { 0 };
       store res_can_speak[a] = if can_spk { 1 } else { 0 };
+      store res_chess_ok[a] = r_c_ok;
       store is_self_speaker[a] = if is_spk { 1 } else { 0 };
     }
   }
@@ -372,6 +596,180 @@ world VillageDialogue {
       let rad = clamp(pending_r_rad[a], 0, res_heat_mj[a]);
       store res_heat_mj[a] = res_heat_mj[a] - rad;
       store res_acoustic_mj[a] = res_acoustic_mj[a] + rad;
+    }
+  }
+
+  // 2b-ii. Commit authorized physical chess move into Village optical digest & tray counter.
+  dynamics commit_chess_village @fast (locality: 0, rewind: none) {
+    for v: Village {
+      let c_op = chess_op_active[v];
+      let c_actor = chess_actor[v];
+      let a0 = agent_anchor[v];
+      let ok = if c_op == 0 {
+        0
+      } else {
+        if c_actor == 0 {
+          chess_human_ok[v]
+        } else {
+          if c_actor == 1 {
+            res_chess_ok[index_at(a0, 0)]
+          } else {
+            if c_actor == 2 {
+              res_chess_ok[index_at(a0, 1)]
+            } else {
+              res_chess_ok[index_at(a0, 2)]
+            }
+          }
+        }
+      };
+
+      let s_sq = chess_src_sq[v];
+      let d_sq = chess_dst_sq[v];
+      let s_kind = chess_src_kind[v];
+      let d_kind = chess_dst_kind[v];
+      let d_pid = chess_dst_pid[v];
+      let cur_dig = chess_board_digest[v];
+      let cur_tray = chess_tray_count[v];
+
+      let next_dig = if ok == 0 {
+        cur_dig
+      } else {
+        if c_op == 1 {
+          (cur_dig ^ chess_sq_hash(s_sq, s_kind) ^ chess_sq_hash(d_sq, d_kind) ^ chess_sq_hash(d_sq, s_kind)) & 2147483647
+        } else {
+          if c_op == 2 {
+            chess_init_digest()
+          } else {
+            (cur_dig ^ chess_sq_hash(d_sq, s_kind)) & 2147483647
+          }
+        }
+      };
+
+      let next_tray = if ok == 0 {
+        cur_tray
+      } else {
+        if c_op == 1 {
+          if d_pid >= 0 { cur_tray + 1 } else { cur_tray }
+        } else {
+          if c_op == 2 {
+            0
+          } else {
+            max(0, cur_tray - 1)
+          }
+        }
+      };
+
+      let mv_pack = if ok == 1 {
+        (s_sq & 63)
+          | ((d_sq & 63) << 6)
+          | ((s_kind & 15) << 12)
+          | ((d_kind & 15) << 16)
+          | (1 << 20)
+          | ((c_op & 3) << 21)
+      } else { 0 };
+
+      store chess_exec_ok[v] = ok;
+      store chess_board_digest[v] = next_dig;
+      store chess_tray_count[v] = next_tray;
+      store chess_last_move_pack[v] = mv_pack;
+      store chess_moves_applied[v] = chess_moves_applied[v] + ok;
+    }
+  }
+
+  // 2b-iii. Stage per-piece physical square move, capture into tray, or restore from tray.
+  dynamics stage_chess_pieces @fast (locality: 0, rewind: none) {
+    for p: ChessPiece {
+      let v = piece_village[p];
+      let pid = to_i32(p);
+      let ok = chess_exec_ok[v] == 1;
+      let c_op = chess_op_active[v];
+      let s_pid = chess_src_pid[v];
+      let d_pid = chess_dst_pid[v];
+      let d_sq = chess_dst_sq[v];
+
+      let next_sq = if !ok {
+        piece_square[p]
+      } else {
+        if c_op == 1 {
+          if pid == s_pid { d_sq } else { piece_square[p] }
+        } else {
+          if c_op == 2 {
+            Games3D__chess_initial_square(pid)
+          } else {
+            if pid == s_pid { d_sq } else { piece_square[p] }
+          }
+        }
+      };
+
+      let cap_req = if ok && c_op == 1 && d_pid >= 0 && pid == d_pid { 1 } else { 0 };
+      let rst_req = if ok && c_op == 2 {
+        piece_in_tray[p]
+      } else {
+        if ok && c_op == 3 && pid == s_pid { 1 } else { 0 }
+      };
+
+      store piece_square[p] = next_sq;
+      store pending_piece_capture[p] = cap_req;
+      store pending_piece_restore[p] = rst_req;
+    }
+  }
+
+  // 2b-iv. Statically proved conserved Physical Chess Piece Ledger (`chess_pieces_closed == 32`).
+  dynamics account_chess_pieces @fast (locality: 0, rewind: none) {
+    for p: ChessPiece {
+      let cap_mv = clamp(pending_piece_capture[p], 0, piece_on_board[p]);
+      store piece_on_board[p] = piece_on_board[p] - cap_mv;
+      store piece_in_tray[p] = piece_in_tray[p] + cap_mv;
+      let rst_mv = clamp(pending_piece_restore[p], 0, piece_in_tray[p]);
+      store piece_in_tray[p] = piece_in_tray[p] - rst_mv;
+      store piece_on_board[p] = piece_on_board[p] + rst_mv;
+    }
+  }
+
+  // 2b-v. Update the 64-square spatial chessboard in O(1) per square.
+  dynamics update_chess_squares @fast (locality: 0, rewind: none) {
+    for sq: ChessSq {
+      let v = sq_village[sq];
+      let sq_i = to_i32(sq);
+      let ok = chess_exec_ok[v] == 1;
+      let c_op = chess_op_active[v];
+      let s_sq = chess_src_sq[v];
+      let d_sq = chess_dst_sq[v];
+      let s_pid = chess_src_pid[v];
+      let s_kind = chess_src_kind[v];
+      let init_pid = if sq_i < 16 { sq_i } else { if sq_i >= 48 { sq_i - 32 } else { -1 } };
+      let init_kind = if init_pid >= 0 { Games3D__chess_initial_kind(init_pid) } else { 0 };
+
+      let next_pid = if !ok {
+        chess_sq_pid[sq]
+      } else {
+        if c_op == 1 {
+          if sq_i == s_sq { -1 } else { if sq_i == d_sq { s_pid } else { chess_sq_pid[sq] } }
+        } else {
+          if c_op == 2 {
+            init_pid
+          } else {
+            if sq_i == d_sq { s_pid } else { chess_sq_pid[sq] }
+          }
+        }
+      };
+
+      let next_kind = if !ok {
+        chess_sq_piece[sq]
+      } else {
+        if c_op == 1 {
+          if sq_i == s_sq { 0 } else { if sq_i == d_sq { s_kind } else { chess_sq_piece[sq] } }
+        } else {
+          if c_op == 2 {
+            init_kind
+          } else {
+            if sq_i == d_sq { s_kind } else { chess_sq_piece[sq] }
+          }
+        }
+      };
+
+      store chess_sq_pid[sq] = next_pid;
+      store chess_sq_piece[sq] = next_kind;
     }
   }
 
@@ -498,6 +896,24 @@ world VillageDialogue {
       let emitted_scroll = Lib3D__shelf_brick_read_8d(
         scroll_word[v], 0, 1, 0, rd_ok, 0, 0, 0, shelf_occ);
 
+      // Additive Library3D ShelfBrick / Chess Rulebook optical read with strict Zone 15 E4 guard!
+      let lib_zoom = if (lib_op_active[v] == 1 || lib_op_active[v] == 2) && lib_paid_ok[v] == 1 { 1 } else { 0 };
+      let lib_emitted = Lib3D__shelf_brick_read_8d(
+        lib_glyph_word[v],
+        lib_vol_id[v],
+        lib_license_ok[v],
+        lib_eval_unlocked[v],
+        lib_zoom,
+        0, 0, 0,
+        shelf_occ);
+      let lib_z = if lib_emitted != 0 { Lib3D__volume_zone(lib_vol_id[v]) } else { -1 };
+
+      // Additive Courtyard 3D Chess Table optical visibility & arm's reach:
+      // Table stands at (30, 35) dm in Open Courtyard: Hearth (0) & Terrace (1) always see & reach it;
+      // Library Alcove (2) is occluded by the stone partition when wp == 1!
+      let sees_chess = wp == 0 || id != 2;
+      let c_reach = if abs(resident_x_dm(id) - 30) <= 45 { 1 } else { 0 };
+
       store obs_packet[a] = pack24(
         lo16(s0), lo16(s1), lo16(s2), lo16(s3),
         lo16(s4), lo16(s5), lo16(s6), lo16(s7),
@@ -519,25 +935,82 @@ world VillageDialogue {
       store obs_scroll_out[a] = emitted_scroll;
       store obs_self_energy_mj[a] = res_energy_mj[a];
       store obs_tick[a] = world_tick[v];
+      store obs_chess_board_digest[a] = if sees_chess { chess_board_digest[v] } else { 0 };
+      store obs_chess_last_move[a] = if sees_chess { chess_last_move_pack[v] } else { 0 };
+      store obs_chess_tray_count[a] = if sees_chess { chess_tray_count[v] } else { 0 };
+      store obs_chess_in_reach[a] = c_reach;
+      store obs_library_glyph[a] = lib_emitted;
+      store obs_library_zone[a] = lib_z;
     }
   }
 
   // 4. Strictly isolated BlanketScope policy across all 3 residents (reads ONLY @sensorium + @mind).
+  //    Integrates SocraticTutor (ostensive bind, voluntary shelf lookup, Elder contradiction chord)
+  //    and PredLang (selective integer SSM, awake e-prop trace, Top-2 sparse MoE, evidence-checked
+  //    draft grounding via private htable8).
   dynamics policy @fast blanket(a) (locality: 0, rewind: none) {
     for a: Agent {
       let pkt = obs_packet[a];
       let v_mix = (lane24(pkt, 0) + (lane24(pkt, 3) << 4) + (lane24(pkt, 6) << 8)) & 2147483647;
       let h_mix = ((obs_tok0[a] * 31) ^ (obs_tok1[a] * 17) ^ obs_tok2[a]) & 2147483647;
+      let c_mix = (obs_chess_board_digest[a] ^ (obs_chess_last_move[a] * 7)) & 2147483647;
+      let l_mix = obs_library_glyph[a] & 2147483647;
+
+      // PredLang selective integer SSM + awake e-prop + Top-2 sparse MoE routing:
+      let ssm_next = Lang__ssm_step_q15(mind_ssm_state[a], (v_mix ^ c_mix ^ l_mix) & 4095, 28672, 8192);
+      let elig_next = Lang__eprop_trace(mind_eprop_elig[a], (h_mix ^ l_mix) & 4095);
+      let route = Lang__moe_top2_route(ssm_next, elig_next, obs_chess_tray_count[a] * 128, obs_heard_count[a] * 256);
+      let moe_y = Lang__moe_dispatch4(route, ssm_next, elig_next, (c_mix & 2047), (l_mix & 2047));
+
+      // Private witness evidence bank (`htable8`) & PredLang draft grounding verification:
+      let ev_key = if obs_library_glyph[a] != 0 {
+        (obs_library_glyph[a] & 255) + 1
+      } else {
+        if obs_dual_los[a] != 0 { (v_mix & 255) + 1 } else { 0 }
+      };
+      let bank_prev = mind_evidence_bank[a];
+      let bank_next = if ev_key != 0 {
+        ht8_put(bank_prev, ev_key, clamp((v_mix ^ l_mix) & 255, 1, 255))
+      } else {
+        bank_prev
+      };
+      let cert_q15 = if obs_dual_los[a] != 0 || obs_library_glyph[a] != 0 { 26000 } else { 12000 };
+      let draft_ok = if ev_key != 0 {
+        Lang__verify_draft_grounding(ev_key, bank_next, cert_q15)
+      } else { 0 };
+
+      // SocraticTutor: ostensive binding, voluntary shelf lookup, and Elder contradiction chord:
+      let heard_ok = obs_heard_count[a] > 0;
+      let los_ok = obs_dual_los[a] != 0;
+      let obind = Socratic__ostensive_bind(obs_tok0[a], v_mix + obs_chess_board_digest[a], heard_ok, los_ok);
+      let shelf_near = obs_library_glyph[a] != 0 || obs_scroll_out[a] != 0;
+      let sh_out = Socratic__shelf_lookup_outcome(
+        mind_ostensive_bind[a] != 0 || draft_ok != 0, cert_q15, obs_self_energy_mj[a], shelf_near);
+      let has_wit = obs_dual_los[a] != 0 || obs_chess_board_digest[a] != 0;
+      let contra = Socratic__elder_contradiction(
+        (v_mix + obs_chess_tray_count[a]) & 255, obs_tok0[a] & 255, has_wit, heard_ok);
+      let chord = Socratic__socratic_question_chord(contra, true, obs_tick[a] & 15);
+
       store mind_visual_digest[a] = ((mind_visual_digest[a] * 13) ^ v_mix) & 2147483647;
       store mind_heard_digest[a] = ((mind_heard_digest[a] * 13) ^ h_mix) & 2147483647;
       store mind_scroll_digest[a] = ((mind_scroll_digest[a] * 13) ^ obs_scroll_out[a]) & 2147483647;
       store mind_dual_los_seen[a] = obs_dual_los[a];
       store mind_ticks_seen[a] = mind_ticks_seen[a] + 1;
-      store mind_reply_intent[a] = if obs_dual_los[a] != 0 || obs_heard_count[a] > 0 || obs_scroll_out[a] != 0 { 1 } else { 0 };
+      store mind_chess_digest[a] = ((mind_chess_digest[a] * 13) ^ c_mix) & 2147483647;
+      store mind_library_digest[a] = ((mind_library_digest[a] * 13) ^ l_mix) & 2147483647;
+      store mind_evidence_bank[a] = bank_next;
+      store mind_ssm_state[a] = ssm_next;
+      store mind_eprop_elig[a] = elig_next;
+      store mind_moe_out[a] = moe_y;
+      store mind_draft_grounded[a] = draft_ok;
+      store mind_ostensive_bind[a] = if obind != 0 { obind } else { mind_ostensive_bind[a] };
+      store mind_shelf_outcome[a] = sh_out;
+      store mind_socratic_chord[a] = chord;
+      store mind_reply_intent[a] = if obs_dual_los[a] != 0 || obs_heard_count[a] > 0 || obs_scroll_out[a] != 0 || obs_library_glyph[a] != 0 || obs_chess_last_move[a] != 0 { 1 } else { 0 };
     }
   }
 
-  // --- 2 Statically Proved Nonnegative Conservation Laws (`wrela prove --v2 --require-all`) ---
+  // --- 3 Statically Proved Nonnegative Conservation Laws (`wrela prove --v2 --require-all`) ---
   law human_energy_closed {
     reduce(+, 0, for v: Village =>
       human_energy_mj[v] + human_reserve_mj[v] + human_heat_mj[v] + human_acoustic_mj[v]) == 20000;
@@ -548,6 +1021,12 @@ world VillageDialogue {
       res_energy_mj[a] + res_reserve_mj[a] + res_heat_mj[a] + res_acoustic_mj[a]) == 60000;
   }
 
+  law chess_pieces_closed {
+    reduce(+, 0, for p: ChessPiece =>
+      piece_on_board[p] + piece_in_tray[p]) == 32;
+  }
+
   probe total_human_acoustic_mj @fast { reduce(+, 0, for v: Village => human_acoustic_mj[v]); }
   probe total_resident_acoustic_mj @fast { reduce(+, 0, for a: Agent => res_acoustic_mj[a]); }
+  probe total_chess_in_tray @fast { reduce(+, 0, for p: ChessPiece => piece_in_tray[p]); }
 }
