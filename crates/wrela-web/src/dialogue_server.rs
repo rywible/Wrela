@@ -291,7 +291,16 @@ pub struct VillageZoneDto {
     pub resident_name: Option<String>,
 }
 
-/// Strictly non-privileged checkpoint persistence summary (zero weights or private beliefs).
+/// Non-privileged summary of one compiled `KBank` concept entry.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KBankConceptSummaryDto {
+    pub id: u32,
+    pub label: String,
+    pub strength_q12: i32,
+    pub reuse_count: u32,
+}
+
+/// Strictly non-privileged checkpoint persistence & KBank summary (zero weights or private beliefs).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResidentCheckpointSummaryDto {
     pub resident_id: u32,
@@ -303,7 +312,10 @@ pub struct ResidentCheckpointSummaryDto {
     pub teaching_turns: usize,
     pub sleep_cycles: u64,
     pub state_hash_hex: String,
-    pub kbank_bytes: usize,
+    pub kbank_active_concepts: usize,
+    pub kbank_unresolved_tensions: usize,
+    #[serde(default)]
+    pub kbank_concepts: Vec<KBankConceptSummaryDto>,
     pub checkpoint_bytes: usize,
 }
 

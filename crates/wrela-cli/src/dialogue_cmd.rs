@@ -685,7 +685,7 @@ fn print_repl_help() {
            /load [dir]                Reload .wmind checkpoints from disk\n\
            /state                     Show positions, energy ledgers (0 drift), and resident info\n\
            /help                      Show this help\n\
-           /quit                      Save checkpoints (if --checkpoint-dir set) and exit"
+           /quit                      Exit cleanly (use /save [dir] or --autosave to persist)"
     );
 }
 
@@ -753,14 +753,18 @@ fn run_interactive_repl(addr: SocketAddr, auto_save_dir: Option<&Path>) {
                 v.checkpoint_dir.as_deref().unwrap_or("(in-memory)")
             );
             for c in &v.checkpoints {
+                let kb_labels: Vec<&str> = c.kbank_concepts.iter().map(|k| k.label.as_str()).collect();
                 println!(
-                    "  Resident {} ({}) | loaded={} | vocab={} | turns={} | sleep={} | hash={}",
+                    "  Resident {} ({}) | loaded={} | vocab={} | turns={} | sleep={} | kbank={}(tensions={}, {:?}) | hash={}",
                     c.resident_id,
                     c.resident_name,
                     c.loaded_from_disk,
                     c.heard_vocab_size,
                     c.teaching_turns,
                     c.sleep_cycles,
+                    c.kbank_active_concepts,
+                    c.kbank_unresolved_tensions,
+                    kb_labels,
                     c.state_hash_hex
                 );
             }
@@ -803,8 +807,27 @@ fn run_interactive_repl(addr: SocketAddr, auto_save_dir: Option<&Path>) {
                             st.human_energy_ledger.drift_mj
                         );
                         for r in &st.residents {
+                            let ckpt = v
+                                .checkpoints
+                                .iter()
+                                .find(|c| c.resident_id == r.resident_id);
+                            let kb_str = if let Some(c) = ckpt {
+                                let labels: Vec<String> = c
+                                    .kbank_concepts
+                                    .iter()
+                                    .map(|k| format!("{}(s={},r={})", k.label, k.strength_q12, k.reuse_count))
+                                    .collect();
+                                format!(
+                                    "kbank={}(tensions={}, [{}])",
+                                    c.kbank_active_concepts,
+                                    c.kbank_unresolved_tensions,
+                                    labels.join(", ")
+                                )
+                            } else {
+                                "kbank=0".to_string()
+                            };
                             println!(
-                                "  [{}] {} @ {:?} mm | energy={} mJ (drift={}) | sleep={} | assoc={} | last=\"{}\"",
+                                "  [{}] {} @ {:?} mm | energy={} mJ (drift={}) | sleep={} | assoc={} | {} | last=\"{}\"",
                                 r.resident_id,
                                 r.name,
                                 r.position_mm,
@@ -812,6 +835,7 @@ fn run_interactive_repl(addr: SocketAddr, auto_save_dir: Option<&Path>) {
                                 r.energy_ledger.drift_mj,
                                 r.sleep_cycles,
                                 r.learned_associations_count,
+                                kb_str,
                                 r.last_utterance_transcript
                             );
                         }
@@ -1060,12 +1084,14 @@ fn run_interactive_repl(addr: SocketAddr, auto_save_dir: Option<&Path>) {
                         println!("Loaded {} checkpoints from {}:", cp.checkpoints.len(), cp.dir);
                         for c in &cp.checkpoints {
                             println!(
-                                "  [{}] {} (vocab={}, turns={}, sleep={}, hash={})",
+                                "  [{}] {} (vocab={}, turns={}, sleep={}, kbank={}, tensions={}, hash={})",
                                 c.resident_id,
                                 c.resident_name,
                                 c.heard_vocab_size,
                                 c.teaching_turns,
                                 c.sleep_cycles,
+                                c.kbank_active_concepts,
+                                c.kbank_unresolved_tensions,
                                 c.state_hash_hex
                             );
                         }
@@ -1110,6 +1136,7 @@ pub fn run_dialogue_cli(args: &[String]) -> ExitCode {
     let mut repl_mode = false;
     let mut open_room = false;
     let mut soundproof_wall = false;
+    let mut autosave = false;
     let mut scale = MindScalePreset::Default3M;
     let mut checkpoint_dir: Option<PathBuf> = None;
     let mut oracle_bin: Option<PathBuf> = None;
@@ -1192,6 +1219,9 @@ pub fn run_dialogue_cli(args: &[String]) -> ExitCode {
             "--soundproof" => {
                 soundproof_wall = true;
             }
+            "--autosave" => {
+                autosave = true;
+            }
             "--check" => {
                 self_check = true;
                 bind_addr = "127.0.0.1:0".to_string();
@@ -1223,6 +1253,7 @@ pub fn run_dialogue_cli(args: &[String]) -> ExitCode {
             use_gpu,
             !open_room,
             soundproof_wall,
+            autosave,
             self_check,
             repl_mode,
         );
@@ -1364,6 +1395,7 @@ fn run_village_dialogue_cli(
     use_gpu: bool,
     wall_present: bool,
     soundproof_wall: bool,
+    autosave: bool,
     self_check: bool,
     repl_mode: bool,
 ) -> ExitCode {
@@ -1506,7 +1538,14 @@ fn run_village_dialogue_cli(
     );
 
     if repl_mode {
-        run_interactive_repl(server.local_addr(), checkpoint_dir.as_deref());
+        run_interactive_repl(
+            server.local_addr(),
+            if autosave {
+                checkpoint_dir.as_deref()
+            } else {
+                None
+            },
+        );
         server.shutdown();
         return ExitCode::SUCCESS;
     }
