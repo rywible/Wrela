@@ -692,6 +692,145 @@ pub trait DialogueSessionBackend: Send {
             "3D Library requires multi-resident village mode".to_string(),
         ))
     }
+
+    fn get_valley_snapshot(&self) -> Result<NorthlightLiveSnapshotDto, ApiError> {
+        Err(ApiError::BadRequest(
+            "Outdoor Fold Valley snapshot requires --world northlight-living".to_string(),
+        ))
+    }
+
+    fn valley_action(&mut self, _req: ValleyActionRequest) -> Result<ValleyActionResponse, ApiError> {
+        Err(ApiError::BadRequest(
+            "Outdoor Fold Valley actions require --world northlight-living".to_string(),
+        ))
+    }
+}
+
+/// Strictly non-privileged physical snapshot of one embodied `Body21` resident in Fold Valley.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ValleyAgentSnapshotDto {
+    pub resident_id: u32,
+    pub resident_name: String,
+    pub cell_x: i32,
+    pub cell_z: i32,
+    pub world_x_q8: i32,
+    pub world_z_q8: i32,
+    pub site_id: i32,
+    pub local_water: i32,
+    pub local_weir: i32,
+    pub self_energy_mj: i32,
+}
+
+/// Strictly non-privileged physical snapshot of one outdoor Craft/Kiln/Bloomery/Mine/Weir site.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ValleySiteSnapshotDto {
+    pub site_id: u8,
+    pub cell_x: i32,
+    pub cell_z: i32,
+    pub site_alder: i32,
+    pub site_fir: i32,
+    pub site_felled: i32,
+    pub wood: i32,
+    pub coke: i32,
+    pub gas: i32,
+    pub oxide_fe: i32,
+    pub iron: i32,
+    pub steel_alloy: i32,
+    pub clay_si: i32,
+    pub ceramic: i32,
+    pub weir_stone: i32,
+    pub weir_height: i32,
+    pub temp_k: i32,
+    pub air_damper: i32,
+    pub mine_depth: i32,
+    pub extracted_ore: i32,
+}
+
+/// Strictly non-privileged summary of the live subterranean `wrela_flash::chunk_pager::ChunkPager`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChunkPagerSummaryDto {
+    pub resident_chunks: usize,
+    pub sleeping_chunks: usize,
+    pub total_mined_voxels: u64,
+    pub total_collapsed_voxels: u64,
+    pub solid_mass: u64,
+    pub fragment_mass: u64,
+    pub total_matter_mass: u64,
+    pub initial_matter_mass: u64,
+    pub mass_conservation_drift: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_mined_mineral: Option<String>,
+}
+
+/// Clean read-only `NorthlightLiveSnapshot` (`GET /api/valley`) exporting committed physical world
+/// state directly from compiled `NorthlightLiving.Wrela` + live `ChunkPager` for Track 4D rendering!
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NorthlightLiveSnapshotDto {
+    pub ok: bool,
+    pub cartridge: String,
+    pub tick: u64,
+    /// Committed `[world_x_q8, 0, world_z_q8]` coordinates of all 3 embodied residents.
+    pub agent_pos: Vec<[i32; 3]>,
+    pub agents: Vec<ValleyAgentSnapshotDto>,
+    /// 16-bit felled-tree bitmask ready for Track 4B/4D `ext_inst_mask`.
+    pub valley_tree_felled_bits: i32,
+    /// Committed kiln/bloomery temperatures (K) across all 16 outdoor sites.
+    pub site_temp_k: Vec<i32>,
+    /// Committed stone weir heights across all 16 outdoor sites.
+    pub weir_height: Vec<i32>,
+    /// Committed subterranean mine depths across all 16 outdoor sites.
+    pub mine_depth: Vec<i32>,
+    pub coke: Vec<i32>,
+    pub iron: Vec<i32>,
+    pub steel_alloy: Vec<i32>,
+    pub ceramic: Vec<i32>,
+    /// Upstream river depth above Site 1 weir (`reach_water_0` at cell `(2,3)`).
+    pub upstream_river_depth: i32,
+    /// All 5 conserved Fold Valley river reaches (`reach_water_0..4`).
+    pub river_reaches: [i32; 5],
+    pub conservation_laws_verified: bool,
+    pub conservation_laws_count: u8,
+    pub sites: Vec<ValleySiteSnapshotDto>,
+    pub chunk_pager: ChunkPagerSummaryDto,
+    pub human_energy_ledger: EnergyLedgerDto,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ValleyActionRequest {
+    /// `"state"`, `"walk"`, `"chop"`, `"mine"`, `"stoke"`, `"kindle"`, `"kiln"`,
+    /// `"smelt"`, `"carburize"`, `"fire_clay"`, or `"build_weir"`.
+    pub action: String,
+    #[serde(default)]
+    pub resident_id: Option<u32>,
+    #[serde(default)]
+    pub site_id: Option<u8>,
+    #[serde(default)]
+    pub target_x: Option<i32>,
+    #[serde(default)]
+    pub target_z: Option<i32>,
+    #[serde(default)]
+    pub damper_open: Option<bool>,
+    #[serde(default)]
+    pub auto_stoke: Option<bool>,
+    #[serde(default)]
+    pub count: Option<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ValleyActionResponse {
+    pub ok: bool,
+    pub executed: bool,
+    pub action: String,
+    pub resident_id: u32,
+    pub resident_name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub site_id: Option<u8>,
+    pub steps_taken: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mined_mineral: Option<String>,
+    pub snapshot: NorthlightLiveSnapshotDto,
 }
 
 struct ServerShared {
@@ -836,6 +975,7 @@ fn handle_connection(mut stream: TcpStream, shared: &Arc<Mutex<ServerShared>>) {
                         "GET /api/village",
                         "GET /api/chess",
                         "GET /api/library",
+                        "GET /api/valley",
                         "GET /api/events?since=0",
                         "POST /api/move",
                         "POST /api/look",
@@ -846,6 +986,7 @@ fn handle_connection(mut stream: TcpStream, shared: &Arc<Mutex<ServerShared>>) {
                         "POST /api/scroll",
                         "POST /api/chess",
                         "POST /api/library/read",
+                        "POST /api/valley",
                         "POST /api/checkpoint/save",
                         "POST /api/checkpoint/load"
                     ]
@@ -876,6 +1017,17 @@ fn handle_connection(mut stream: TcpStream, shared: &Arc<Mutex<ServerShared>>) {
             match res {
                 Ok(cat) => {
                     let _ = write_json_response(&mut stream, 200, "OK", &cat);
+                }
+                Err(err) => {
+                    let _ = write_api_error(&mut stream, err);
+                }
+            }
+        }
+        ("GET", "/api/valley") => {
+            let res = shared.lock().unwrap().backend.get_valley_snapshot();
+            match res {
+                Ok(snap) => {
+                    let _ = write_json_response(&mut stream, 200, "OK", &snap);
                 }
                 Err(err) => {
                     let _ = write_api_error(&mut stream, err);
@@ -1156,6 +1308,27 @@ fn handle_connection(mut stream: TcpStream, shared: &Arc<Mutex<ServerShared>>) {
                 }
             }
         }
+        ("POST", "/api/valley") => match serde_json::from_slice::<ValleyActionRequest>(&body) {
+            Ok(req) => {
+                let mut guard = shared.lock().unwrap();
+                match guard.backend.valley_action(req) {
+                    Ok(resp) => {
+                        guard.push_event(
+                            resp.snapshot.tick,
+                            "valley",
+                            serde_json::to_value(&resp).unwrap_or(serde_json::Value::Null),
+                        );
+                        let _ = write_json_response(&mut stream, 200, "OK", &resp);
+                    }
+                    Err(err) => {
+                        let _ = write_api_error(&mut stream, err);
+                    }
+                }
+            }
+            Err(e) => {
+                let _ = write_api_error(&mut stream, ApiError::BadRequest(e.to_string()));
+            }
+        },
         _ => {
             let _ = write_json_response(
                 &mut stream,

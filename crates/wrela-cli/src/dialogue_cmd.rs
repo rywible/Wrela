@@ -37,12 +37,40 @@ use wrela_host::real_mind::RealMindDialogueResident;
 use wrela_tune::oracle::OracleClient;
 use wrela_web::dialogue_server::{
     ChatterResponse, CheckpointResponse, ChessActionResponse, ChessStateDto, DialogueSessionServer,
-    LibraryCatalogDto, LibraryReadResponse, MoveResponse, PointResponse, ScrollResponse,
-    SessionStateDto, SleepResponse, TalkResponse, VillageInfoDto,
+    LibraryCatalogDto, LibraryReadResponse, MoveResponse, NorthlightLiveSnapshotDto, PointResponse,
+    ScrollResponse, SessionStateDto, SleepResponse, TalkResponse, ValleyActionResponse,
+    VillageInfoDto,
 };
 
 const PHYSICS_BACKEND_LABEL: &str = "compiled_wrela_dialogue_frontier";
 const VILLAGE_PHYSICS_BACKEND_LABEL: &str = "compiled_wrela_village_dialogue";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VillageWorldKind {
+    VillageDialogue,
+    NorthlightLiving,
+}
+
+impl VillageWorldKind {
+    fn parse(s: &str) -> Result<Self, String> {
+        match s.to_ascii_lowercase().as_str() {
+            "village" | "village-dialogue" | "villagedialogue" => Ok(Self::VillageDialogue),
+            "northlight-living" | "northlight_living" | "northlight" | "valley" => {
+                Ok(Self::NorthlightLiving)
+            }
+            other => Err(format!(
+                "unknown --world '{other}' (expected village or northlight-living)"
+            )),
+        }
+    }
+
+    fn cartridge_rel_path(self) -> &'static str {
+        match self {
+            Self::VillageDialogue => "cartridges/showcase/VillageDialogue.Wrela",
+            Self::NorthlightLiving => "cartridges/showcase/NorthlightLiving.Wrela",
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MindScalePreset {
@@ -106,8 +134,8 @@ fn resolve_dialogue_cartridge() -> PathBuf {
     resolve_cartridge_path("cartridges/showcase/DialogueFrontier.Wrela")
 }
 
-fn resolve_village_cartridge() -> PathBuf {
-    resolve_cartridge_path("cartridges/showcase/VillageDialogue.Wrela")
+fn resolve_village_cartridge(kind: VillageWorldKind) -> PathBuf {
+    resolve_cartridge_path(kind.cartridge_rel_path())
 }
 
 fn auto_discover_village_checkpoint_dir() -> Option<PathBuf> {
@@ -145,12 +173,16 @@ fn compile_dialogue_frontier(oracle_bin: Option<&Path>) -> Result<CompiledDialog
     CompiledDialogueFrontier::compile(&mut worker, &path)
 }
 
-fn compile_village_dialogue(oracle_bin: Option<&Path>) -> Result<CompiledVillageDialogue, String> {
+fn compile_village_dialogue(
+    oracle_bin: Option<&Path>,
+    world_kind: VillageWorldKind,
+) -> Result<CompiledVillageDialogue, String> {
     let mut worker = spawn_oracle_worker(oracle_bin)?;
-    let path = resolve_village_cartridge();
+    let path = resolve_village_cartridge(world_kind);
     if !path.exists() {
         return Err(format!(
-            "cartridges/showcase/VillageDialogue.Wrela not found at {}",
+            "{} not found at {}",
+            world_kind.cartridge_rel_path(),
             path.display()
         ));
     }
@@ -958,6 +990,16 @@ fn print_repl_help() {
            /library                   List 3-stage open-license 3D Library & Zone-15 E4 audit\n\
            /read <vol_id> [page]      Read a physical ShelfBrick volume (Zone 15 >=9600 fails closed)\n\
            /rulebook [page]           Shortcut to Physical 3D Chess Rulebook WaveScroll (vol 2)\n\
+           /valley                    Show Fold Valley NorthlightLiveSnapshot (10/10 laws + ChunkPager)\n\
+           /walk-valley <x> <z> [id]  Walk resident step-by-step across Fold Valley (0..7, 0..7)\n\
+           /chop <site> [id]          Fell live conifer/alder at outdoor site 0..15 (carbon conserved)\n\
+           /mine <site> [id]          Mine subterranean iron ore (NorthlightLiving + ChunkPager)\n\
+           /kindle <site> [id]        Open-air wood combustion at outdoor site (T>=573K)\n\
+           /kiln <site> [id]          Sealed charcoal pyrolysis (wood -> coke, T>=623K)\n\
+           /smelt <site> [id]         Bloomery iron smelting (oxide + coke -> iron, T>=1450K)\n\
+           /carburize <site> [id]     Steel carburization (iron + coke -> steel alloy, T>=1100K)\n\
+           /fire-clay <site> [id]     Kiln ceramic firing (clay -> ceramic, T>=1300K)\n\
+           /build-weir <site> [id]    Build stone river weir raising upstream river depth\n\
            /sleep [ticks] [res_id]    Run Sleep Integer-Muon / ParAD BPTT consolidation\n\
            /scroll read | write <n>   Read or inscribe physical WaveScroll shelf in Library Alcove\n\
            /save [dir]                Save CRC32-verified .wmind (WMIND01/02/03) checkpoints\n\
@@ -1601,6 +1643,155 @@ fn run_interactive_repl(addr: SocketAddr, auto_save_dir: Option<&Path>) {
                     Err(e) => println!("read error: {e}"),
                 }
             }
+        } else if line == "/valley" || line == "/valley state" {
+            match http_json_request(addr, "GET", "/api/valley", None) {
+                Ok((200, body)) => {
+                    if let Ok(snap) = serde_json::from_str::<NorthlightLiveSnapshotDto>(&body) {
+                        println!(
+                            "[tick {}] {} | laws={}/10 (ok={}) | felled_bits={:#06x} | upstream_river={} | reaches={:?} | chunk_pager(mined={}, collapsed={}, mass_drift={})",
+                            snap.tick,
+                            snap.cartridge,
+                            snap.conservation_laws_count,
+                            snap.conservation_laws_verified,
+                            snap.valley_tree_felled_bits,
+                            snap.upstream_river_depth,
+                            snap.river_reaches,
+                            snap.chunk_pager.total_mined_voxels,
+                            snap.chunk_pager.total_collapsed_voxels,
+                            snap.chunk_pager.mass_conservation_drift
+                        );
+                        for a in &snap.agents {
+                            println!(
+                                "  [{}] {} @ cell({},{}) world_q8({},{}) | site={} | water={} weir={} | energy={} mJ",
+                                a.resident_id,
+                                a.resident_name,
+                                a.cell_x,
+                                a.cell_z,
+                                a.world_x_q8,
+                                a.world_z_q8,
+                                a.site_id,
+                                a.local_water,
+                                a.local_weir,
+                                a.self_energy_mj
+                            );
+                        }
+                        for s in &snap.sites {
+                            if s.site_felled > 0
+                                || s.mine_depth > 0
+                                || s.coke > 0
+                                || s.iron > 0
+                                || s.steel_alloy > 0
+                                || s.ceramic > 0
+                                || s.weir_height > 0
+                                || s.temp_k > 300
+                            {
+                                println!(
+                                    "  Site {:>2} ({},{}) | T={}K damper={} | felled={} wood={} coke={} | mine={} iron={} steel={} cer={} | weir={}",
+                                    s.site_id,
+                                    s.cell_x,
+                                    s.cell_z,
+                                    s.temp_k,
+                                    s.air_damper,
+                                    s.site_felled,
+                                    s.wood,
+                                    s.coke,
+                                    s.mine_depth,
+                                    s.iron,
+                                    s.steel_alloy,
+                                    s.ceramic,
+                                    s.weir_height
+                                );
+                            }
+                        }
+                    }
+                }
+                Ok((st, body)) => println!("valley failed ({st}): {body}"),
+                Err(e) => println!("valley error: {e}"),
+            }
+        } else if let Some(rest) = line.strip_prefix("/walk-valley ") {
+            let parts: Vec<&str> = rest.split_whitespace().collect();
+            if let (Some(tx), Some(tz)) = (
+                parts.first().and_then(|s| s.parse::<i32>().ok()),
+                parts.get(1).and_then(|s| s.parse::<i32>().ok()),
+            ) {
+                let res_id = parts.get(2).and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+                let req = serde_json::json!({
+                    "action": "walk",
+                    "resident_id": res_id,
+                    "target_x": tx,
+                    "target_z": tz
+                })
+                .to_string();
+                match http_json_request(addr, "POST", "/api/valley", Some(&req)) {
+                    Ok((200, body)) => {
+                        if let Ok(resp) = serde_json::from_str::<ValleyActionResponse>(&body) {
+                            println!(
+                                "[tick {}] {} walked -> executed={} steps={} site={:?} reason={:?}",
+                                resp.snapshot.tick,
+                                resp.resident_name,
+                                resp.executed,
+                                resp.steps_taken,
+                                resp.site_id,
+                                resp.reason
+                            );
+                        }
+                    }
+                    Ok((st, body)) => println!("walk-valley failed ({st}): {body}"),
+                    Err(e) => println!("walk-valley error: {e}"),
+                }
+            } else {
+                println!("usage: /walk-valley <x 0..7> <z 0..7> [res_id]");
+            }
+        } else if line.starts_with("/chop ")
+            || line.starts_with("/mine ")
+            || line.starts_with("/stoke ")
+            || line.starts_with("/kindle ")
+            || line.starts_with("/kiln ")
+            || line.starts_with("/smelt ")
+            || line.starts_with("/carburize ")
+            || line.starts_with("/fire-clay ")
+            || line.starts_with("/build-weir ")
+        {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            let raw_cmd = parts[0].trim_start_matches('/');
+            let site_id = parts.get(1).and_then(|s| s.parse::<u8>().ok());
+            let res_id = parts.get(2).and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+            if let Some(sid) = site_id {
+                let auto_stoke = matches!(
+                    raw_cmd,
+                    "kindle" | "kiln" | "smelt" | "carburize" | "fire-clay"
+                );
+                let req = serde_json::json!({
+                    "action": raw_cmd,
+                    "site_id": sid,
+                    "resident_id": res_id,
+                    "auto_stoke": auto_stoke
+                })
+                .to_string();
+                match http_json_request(addr, "POST", "/api/valley", Some(&req)) {
+                    Ok((200, body)) => {
+                        if let Ok(resp) = serde_json::from_str::<ValleyActionResponse>(&body) {
+                            println!(
+                                "[tick {}] {} {} @ site {} | executed={} steps={} mineral={:?} felled_bits={:#06x} upstream_river={} reason={:?}",
+                                resp.snapshot.tick,
+                                resp.resident_name,
+                                resp.action,
+                                sid,
+                                resp.executed,
+                                resp.steps_taken,
+                                resp.mined_mineral,
+                                resp.snapshot.valley_tree_felled_bits,
+                                resp.snapshot.upstream_river_depth,
+                                resp.reason
+                            );
+                        }
+                    }
+                    Ok((st, body)) => println!("{raw_cmd} failed ({st}): {body}"),
+                    Err(e) => println!("{raw_cmd} error: {e}"),
+                }
+            } else {
+                println!("usage: /{raw_cmd} <site 0..15> [res_id]");
+            }
         } else if line == "/sleep" || line.starts_with("/sleep ") {
             let parts: Vec<&str> = line.split_whitespace().collect();
             let ticks = parts.get(1).and_then(|s| s.parse::<u32>().ok()).unwrap_or(4);
@@ -1738,6 +1929,7 @@ pub fn run_dialogue_cli(args: &[String]) -> ExitCode {
     let mut soundproof_wall = false;
     let mut autosave = false;
     let mut scale = MindScalePreset::Default3M;
+    let mut world_kind = VillageWorldKind::VillageDialogue;
     let mut checkpoint_dir: Option<PathBuf> = None;
     let mut oracle_bin: Option<PathBuf> = None;
 
@@ -1746,13 +1938,14 @@ pub fn run_dialogue_cli(args: &[String]) -> ExitCode {
         match args[i].as_str() {
             "-h" | "--help" => {
                 eprintln!(
-                    "usage: wrela dialogue [--village] [--bind 127.0.0.1:8787] [--seed N] [--scale 3m|4m|16m|22m|500m|2b]\n\
-                     \x20                     [--checkpoint-dir DIR] [--repl] [--open] [--soundproof]\n\
-                     \x20                     [--check] [--gpu] [--oracle BIN]\n\
+                    "usage: wrela dialogue [--village] [--world village|northlight-living] [--bind 127.0.0.1:8787] [--seed N]\n\
+                     \x20                     [--scale 3m|4m|16m|22m|500m|2b] [--checkpoint-dir DIR] [--repl] [--open]\n\
+                     \x20                     [--soundproof] [--check] [--gpu] [--oracle BIN]\n\
                      Launches the live HTTP/JSON + SSE DialogueSessionServer backed by REAL COMPILED\n\
                      Wrela cartridges (Wasmtime) and genuine pure-integer AgentMindV2 residents.\n\
                      Default: single-room cartridges/showcase/DialogueFrontier.Wrela.\n\
-                     --village: mounts multi-resident cartridges/showcase/VillageDialogue.Wrela\n\
+                     --village: mounts multi-resident VillageDialogue.Wrela (or --world northlight-living\n\
+                     for unified AC9 NorthlightLiving.Wrela + live ChunkPager subterranean mining)\n\
                      with 3 embodied residents (hearth_keeper, mill_observer, alcove_archivist),\n\
                      CRC32-verified .wmind checkpoint load/save, resident-to-resident acoustics,\n\
                      physical WaveScroll shelf, and optional interactive terminal --repl.\n\
@@ -1810,6 +2003,23 @@ pub fn run_dialogue_cli(args: &[String]) -> ExitCode {
             "--village" => {
                 village_mode = true;
             }
+            "--world" => {
+                i += 1;
+                let Some(w) = args.get(i) else {
+                    eprintln!("error: --world requires village or northlight-living");
+                    return ExitCode::from(2);
+                };
+                match VillageWorldKind::parse(w) {
+                    Ok(k) => {
+                        world_kind = k;
+                        village_mode = true;
+                    }
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
             "--repl" => {
                 repl_mode = true;
             }
@@ -1842,6 +2052,7 @@ pub fn run_dialogue_cli(args: &[String]) -> ExitCode {
             &bind_addr,
             seed,
             scale,
+            world_kind,
             checkpoint_dir.or_else(|| {
                 if self_check {
                     None
@@ -1990,6 +2201,7 @@ fn run_village_dialogue_cli(
     bind_addr: &str,
     seed: u64,
     scale: MindScalePreset,
+    world_kind: VillageWorldKind,
     checkpoint_dir: Option<PathBuf>,
     oracle_bin: Option<&Path>,
     use_gpu: bool,
@@ -1999,10 +2211,10 @@ fn run_village_dialogue_cli(
     self_check: bool,
     repl_mode: bool,
 ) -> ExitCode {
-    let compiled = match compile_village_dialogue(oracle_bin) {
+    let compiled = match compile_village_dialogue(oracle_bin, world_kind) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("error: failed to compile VillageDialogue.Wrela: {e}");
+            eprintln!("error: failed to compile {}: {e}", world_kind.cartridge_rel_path());
             return ExitCode::from(1);
         }
     };
@@ -2136,6 +2348,7 @@ fn run_village_dialogue_cli(
                 "GET /api/village",
                 "GET /api/chess",
                 "GET /api/library",
+                "GET /api/valley",
                 "GET /api/events?since=0",
                 "POST /api/move",
                 "POST /api/look",
@@ -2146,6 +2359,7 @@ fn run_village_dialogue_cli(
                 "POST /api/scroll",
                 "POST /api/chess",
                 "POST /api/library/read",
+                "POST /api/valley",
                 "POST /api/checkpoint/save",
                 "POST /api/checkpoint/load"
             ]
