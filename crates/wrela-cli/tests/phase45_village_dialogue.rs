@@ -22,6 +22,11 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use wrela_cli::inspect::WatchPrograms;
+use wrela_flash::gutenberg_pack::{
+    pack_curriculum_to_cold_bank, starter_curriculum_corpus, CurriculumStage, LibraryAccessPolicy,
+    LibraryPager,
+};
+use wrela_flash::{FLASH_SLAB_MIN_BYTES, OpfsMemorySlabStore};
 use wrela_gpu::{GpuContext, WrelaGpuSession};
 use wrela_host::dialogue_channel::{
     AcousticArrival, DialogueResident, Dir3Q14, PerceivedPointing, PhonemeToken,
@@ -93,6 +98,27 @@ fn pack_speaker_cmd(
         | (i32::from(speaker_source & 3) << 24)
 }
 
+fn pack_chess_cmd(op: u8, src_sq: u8, dst_sq: u8, actor: u8) -> i32 {
+    i32::from(op & 3)
+        | (i32::from(src_sq & 63) << 2)
+        | (i32::from(dst_sq & 63) << 8)
+        | (i32::from(actor & 3) << 14)
+}
+
+fn pack_library_cmd(
+    lib_op: u8,
+    vol_id: u16,
+    page_idx: u8,
+    license_open: bool,
+    eval_unlocked: bool,
+) -> i32 {
+    i32::from(lib_op & 3)
+        | (i32::from(vol_id & 16383) << 2)
+        | (i32::from(page_idx & 7) << 16)
+        | (i32::from(license_open) << 19)
+        | (i32::from(eval_unlocked) << 20)
+}
+
 fn assert_village_conservation(vm: &WrelaInstance) {
     let he = vm.read_field::<i32>("human_energy_mj", 0).unwrap();
     let hr = vm.read_field::<i32>("human_reserve_mj", 0).unwrap();
@@ -115,6 +141,38 @@ fn assert_village_conservation(vm: &WrelaInstance) {
         r_sum += re + rr + rh + ra;
     }
     assert_eq!(r_sum, 60_000, "residents_energy_closed drift");
+    let mut p_sum = 0i32;
+    for p in 0..32 {
+        let ob = vm.read_field::<i32>("piece_on_board", p).unwrap();
+        let tr = vm.read_field::<i32>("piece_in_tray", p).unwrap();
+        assert!(
+            ob >= 0 && tr >= 0 && ob + tr == 1,
+            "chess piece {p} conservation drift: on_board={ob} in_tray={tr}"
+        );
+        p_sum += ob + tr;
+    }
+    assert_eq!(p_sum, 32, "chess_pieces_closed drift");
+}
+
+fn step_village_ext(
+    vm: &mut WrelaInstance,
+    cfg: i32,
+    pos: i32,
+    cmd: i32,
+    toks: [i32; 3],
+    chess_cmd: i32,
+    library_cmd: i32,
+) {
+    assert!(vm.push_channel("village_cfg", &cfg.to_le_bytes()).unwrap());
+    assert!(vm.push_channel("speaker_pos", &pos.to_le_bytes()).unwrap());
+    assert!(vm.push_channel("speaker_cmd", &cmd.to_le_bytes()).unwrap());
+    assert!(vm.push_channel("speaker_tok0", &toks[0].to_le_bytes()).unwrap());
+    assert!(vm.push_channel("speaker_tok1", &toks[1].to_le_bytes()).unwrap());
+    assert!(vm.push_channel("speaker_tok2", &toks[2].to_le_bytes()).unwrap());
+    assert!(vm.push_channel("chess_cmd", &chess_cmd.to_le_bytes()).unwrap());
+    assert!(vm.push_channel("library_cmd", &library_cmd.to_le_bytes()).unwrap());
+    vm.step_v2(100_000_000).unwrap();
+    assert_village_conservation(vm);
 }
 
 fn step_village(
@@ -256,7 +314,7 @@ fn village_dialogue_check_prove_isolation_six_path_and_negative_mutants() {
         String::from_utf8_lossy(&chk.stderr)
     );
 
-    // 1b. Live `wrela prove --v2 --require-all --require-integer` (2/2 static proofs!)
+    // 1b. Live `wrela prove --v2 --require-all --require-integer` (3/3 static proofs!)
     let prv = Command::new(wrela_bin)
         .args([
             "prove",
@@ -267,6 +325,8 @@ fn village_dialogue_check_prove_isolation_six_path_and_negative_mutants() {
             "human_energy_closed",
             "--require-integer",
             "residents_energy_closed",
+            "--require-integer",
+            "chess_pieces_closed",
             "--oracle",
             &oracle_s,
         ])
@@ -279,7 +339,7 @@ fn village_dialogue_check_prove_isolation_six_path_and_negative_mutants() {
         String::from_utf8_lossy(&prv.stderr)
     );
     assert!(
-        prv_out.contains("world=VillageDialogue proved=2/2 route=v2"),
+        prv_out.contains("world=VillageDialogue proved=3/3 route=v2"),
         "{prv_out}"
     );
 
@@ -323,7 +383,7 @@ fn village_dialogue_check_prove_isolation_six_path_and_negative_mutants() {
         "BlanketScope MUST reject human_x_dm read inside policy blanket(a)!"
     );
 
-    // 4. Both conservation leak mutants MUST trip their exact named laws:
+    // 4. ALL 3 conservation leak mutants MUST trip their exact named laws:
     let human_leak = VILLAGE_WORLD.replace(
         "store human_heat_mj[v] = human_heat_mj[v] + spent;",
         "store human_heat_mj[v] = human_heat_mj[v];",
@@ -332,9 +392,20 @@ fn village_dialogue_check_prove_isolation_six_path_and_negative_mutants() {
         "store res_heat_mj[a] = res_heat_mj[a] + spent;",
         "store res_heat_mj[a] = res_heat_mj[a];",
     );
-    for (label, mutated, expected_law, src) in [
-        ("human_energy_leak", human_leak, "human_energy_closed", 0u8),
-        ("resident_energy_leak", resident_leak, "residents_energy_closed", 1u8),
+    let chess_leak = VILLAGE_WORLD.replace(
+        "store piece_in_tray[p] = piece_in_tray[p] + cap_mv;",
+        "store piece_in_tray[p] = piece_in_tray[p];",
+    );
+    for (label, mutated, expected_law, src, ccmd) in [
+        ("human_energy_leak", human_leak, "human_energy_closed", 0u8, 0i32),
+        ("resident_energy_leak", resident_leak, "residents_energy_closed", 1u8, 0i32),
+        (
+            "chess_piece_leak",
+            chess_leak,
+            "chess_pieces_closed",
+            0u8,
+            pack_chess_cmd(1, 0, 59, 0),
+        ),
     ] {
         assert_ne!(mutated, VILLAGE_WORLD);
         let ml = w.link_file(&village_path(), mutated.as_bytes()).unwrap();
@@ -350,6 +421,8 @@ fn village_dialogue_check_prove_isolation_six_path_and_negative_mutants() {
             assert!(world.push_channel("speaker_tok0", &101i32.to_le_bytes()).unwrap());
             assert!(world.push_channel("speaker_tok1", &102i32.to_le_bytes()).unwrap());
             assert!(world.push_channel("speaker_tok2", &0i32.to_le_bytes()).unwrap());
+            assert!(world.push_channel("chess_cmd", &ccmd.to_le_bytes()).unwrap());
+            assert!(world.push_channel("library_cmd", &0i32.to_le_bytes()).unwrap());
         }
         let m_rep = world.cross_check(2).unwrap();
         assert_eq!(m_rep["lawViolation"], true, "mutant {label} MUST trip lawViolation");
@@ -361,7 +434,7 @@ fn village_dialogue_check_prove_isolation_six_path_and_negative_mutants() {
     }
 
     println!(
-        "[phase45_village_dialogue] VillageDialogue proved=2/2 owners=3 privateHistory=true six_path=6 sram_shared_bytes={shared_bytes}"
+        "[phase45_village_dialogue] VillageDialogue proved=3/3 owners=3 privateHistory=true six_path=6 sram_shared_bytes={shared_bytes}"
     );
 }
 
@@ -804,5 +877,290 @@ fn village_dialogue_drives_3_distinct_3m_agent_mind_v2_residents_with_alcove_occ
     assert_eq!(
         exact_hits[2], 0,
         "Occluded Library Alcove Agent 2 behind partial SDF stone wall MUST score 0/9!"
+    );
+}
+
+#[test]
+fn village_dialogue_physical_3d_chess_library3d_zone15_socratic_and_pred_lang() {
+    let mut w = worker();
+    let linked = w.link_file(&village_path(), VILLAGE_WORLD.as_bytes()).unwrap();
+    assert!(linked.accepted, "{}", linked.metadata);
+    let abi = w.request(Operation::Inspect, &linked.artifact, "abi").unwrap();
+    let wasm = w.request(Operation::Inspect, &linked.artifact, "wasm").unwrap();
+    let init_state = World::load_checked(&mut w, &linked.artifact)
+        .unwrap()
+        .state()
+        .to_vec();
+    let spawn = || {
+        let manifest = CartridgeManifest::parse(&abi.metadata).unwrap();
+        let mut vm = WrelaHost::with_layout(manifest.layout().into())
+            .unwrap()
+            .instantiate_cartridge(&wasm.artifact, &wasm.metadata, manifest)
+            .unwrap();
+        vm.state_mut().copy_from_slice(&init_state);
+        vm
+    };
+
+    let mut vm = spawn();
+    let cfg_wall = pack_village_cfg(true, false, None, 0);
+    let cfg_soundproof = pack_village_cfg(true, true, None, 0);
+    let pos_courtyard = pack_speaker_pos(0, 0);
+    let pos_alcove = pack_speaker_pos(-90, 10);
+
+    // 1. Tick 1 idle: verify 64-square board initializes with exact 32 pieces, 0 tray, and LOS-gated optics.
+    step_village_ext(
+        &mut vm,
+        cfg_wall,
+        pos_courtyard,
+        pack_speaker_cmd(0, 4, 255, 0),
+        [0, 0, 0],
+        0,
+        0,
+    );
+    let mut occ_count = 0usize;
+    for sq in 0..64usize {
+        let k = vm.read_field::<i32>("chess_sq_piece", sq).unwrap();
+        if sq < 16 || sq >= 48 {
+            assert!(k > 0 && k <= 12, "sq {sq} must start occupied, got {k}");
+            occ_count += 1;
+        } else {
+            assert_eq!(k, 0, "sq {sq} must start empty");
+        }
+    }
+    assert_eq!(occ_count, 32);
+    assert_eq!(vm.read_field::<i32>("chess_sq_piece", 0).unwrap(), 2); // a1 = White Rook
+    assert_eq!(vm.read_field::<i32>("chess_sq_piece", 12).unwrap(), 1); // e2 = White Pawn
+    assert_eq!(vm.read_field::<i32>("chess_sq_piece", 59).unwrap(), 11); // d8 = Black Queen
+    let init_digest = vm.read_field::<i32>("obs_chess_board_digest", 0).unwrap();
+    assert_ne!(init_digest, 0);
+    assert_eq!(vm.read_field::<i32>("obs_chess_board_digest", 1).unwrap(), init_digest);
+    assert_eq!(vm.read_field::<i32>("obs_chess_board_digest", 2).unwrap(), 0); // occluded behind stone wall!
+    assert_eq!(vm.read_field::<i32>("obs_chess_in_reach", 0).unwrap(), 1);
+    assert_eq!(vm.read_field::<i32>("obs_chess_in_reach", 1).unwrap(), 1);
+    assert_eq!(vm.read_field::<i32>("obs_chess_in_reach", 2).unwrap(), 0);
+
+    // 2. Human in Courtyard moves White pawn e2 (12) -> e4 (28): 2 mJ paid from human_energy_mj!
+    let h_before = vm.read_field::<i32>("human_energy_mj", 0).unwrap();
+    step_village_ext(
+        &mut vm,
+        cfg_wall,
+        pos_courtyard,
+        pack_speaker_cmd(0, 4, 255, 0),
+        [0, 0, 0],
+        pack_chess_cmd(1, 12, 28, 0),
+        0,
+    );
+    assert_eq!(vm.read_field::<i32>("human_energy_mj", 0).unwrap(), h_before - 2);
+    assert_eq!(vm.read_field::<i32>("chess_sq_piece", 12).unwrap(), 0);
+    assert_eq!(vm.read_field::<i32>("chess_sq_piece", 28).unwrap(), 1);
+    let dig_after_e4 = vm.read_field::<i32>("obs_chess_board_digest", 0).unwrap();
+    assert_ne!(dig_after_e4, init_digest);
+    assert_eq!(vm.read_field::<i32>("obs_chess_board_digest", 1).unwrap(), dig_after_e4);
+    assert_eq!(vm.read_field::<i32>("obs_chess_board_digest", 2).unwrap(), 0);
+    assert_ne!(vm.read_field::<i32>("obs_chess_last_move", 0).unwrap(), 0);
+    assert_eq!(vm.read_field::<i32>("obs_chess_last_move", 2).unwrap(), 0);
+
+    // 3. ZERO hardcoded move-legality engine proof:
+    //    Hearth resident (Agent 0, actor=1) lifts White Rook a1 (0) directly over its own pawn
+    //    onto Black Queen d8 (59) -> physically moves Rook to d8 and displaces Black Queen (pid=27)
+    //    into the physical capture tray (`piece_on_board[27]=0, piece_in_tray[27]=1, tray_count=1`)!
+    let r0_before = vm.read_field::<i32>("res_energy_mj", 0).unwrap();
+    step_village_ext(
+        &mut vm,
+        cfg_wall,
+        pos_courtyard,
+        pack_speaker_cmd(0, 4, 255, 0),
+        [0, 0, 0],
+        pack_chess_cmd(1, 0, 59, 1),
+        0,
+    );
+    assert_eq!(vm.read_field::<i32>("res_energy_mj", 0).unwrap(), r0_before - 2);
+    assert_eq!(vm.read_field::<i32>("chess_sq_piece", 0).unwrap(), 0);
+    assert_eq!(vm.read_field::<i32>("chess_sq_piece", 59).unwrap(), 2); // White Rook now on d8
+    assert_eq!(vm.read_field::<i32>("piece_on_board", 27).unwrap(), 0); // Black Queen in tray!
+    assert_eq!(vm.read_field::<i32>("piece_in_tray", 27).unwrap(), 1);
+    assert_eq!(vm.read_field::<i32>("obs_chess_tray_count", 0).unwrap(), 1);
+    assert_eq!(vm.read_field::<i32>("obs_chess_tray_count", 1).unwrap(), 1);
+    assert_eq!(vm.read_field::<i32>("obs_chess_tray_count", 2).unwrap(), 0); // occluded
+
+    // 4. Physical reach & zero-energy fail-closed controls:
+    //    4a. Human behind alcove partition (-90, 10) CANNOT reach courtyard chess table!
+    let h_pre_occ = vm.read_field::<i32>("human_energy_mj", 0).unwrap();
+    let dig_pre_occ = vm.read_field::<i32>("obs_chess_board_digest", 0).unwrap();
+    step_village_ext(
+        &mut vm,
+        cfg_wall,
+        pos_alcove,
+        pack_speaker_cmd(0, 4, 255, 0),
+        [0, 0, 0],
+        pack_chess_cmd(1, 28, 36, 0),
+        0,
+    );
+    assert_eq!(vm.read_field::<i32>("human_energy_mj", 0).unwrap(), h_pre_occ);
+    assert_eq!(vm.read_field::<i32>("obs_chess_board_digest", 0).unwrap(), dig_pre_occ);
+    assert_eq!(vm.read_field::<i32>("chess_sq_piece", 28).unwrap(), 1);
+
+    //    4b. Alcove resident (Agent 2, actor=3, x=-100) is out of arm's reach -> fails closed!
+    let r2_pre = vm.read_field::<i32>("res_energy_mj", 2).unwrap();
+    step_village_ext(
+        &mut vm,
+        cfg_wall,
+        pos_courtyard,
+        pack_speaker_cmd(0, 4, 255, 0),
+        [0, 0, 0],
+        pack_chess_cmd(1, 28, 36, 3),
+        0,
+    );
+    assert_eq!(vm.read_field::<i32>("res_energy_mj", 2).unwrap(), r2_pre);
+    assert_eq!(vm.read_field::<i32>("chess_sq_piece", 28).unwrap(), 1);
+
+    //    4c. Zero-energy human actor fails closed on chess move!
+    let mut vm_z = spawn();
+    step_village_ext(
+        &mut vm_z,
+        pack_village_cfg(false, false, Some(0), 0),
+        pos_courtyard,
+        pack_speaker_cmd(0, 4, 255, 0),
+        [0, 0, 0],
+        pack_chess_cmd(1, 12, 28, 0),
+        0,
+    );
+    assert_eq!(vm_z.read_field::<i32>("chess_sq_piece", 12).unwrap(), 1);
+    assert_eq!(vm_z.read_field::<i32>("chess_sq_piece", 28).unwrap(), 0);
+
+    // 5. Physical place_from_tray (op=3) + reset_board_from_tray (op=2):
+    step_village_ext(
+        &mut vm,
+        cfg_wall,
+        pos_courtyard,
+        pack_speaker_cmd(0, 4, 255, 0),
+        [0, 0, 0],
+        pack_chess_cmd(3, 27, 36, 2), // Terrace (Agent 1) lifts Black Queen pid=27 from tray onto e5 (36)
+        0,
+    );
+    assert_eq!(vm.read_field::<i32>("piece_on_board", 27).unwrap(), 1);
+    assert_eq!(vm.read_field::<i32>("piece_in_tray", 27).unwrap(), 0);
+    assert_eq!(vm.read_field::<i32>("chess_sq_piece", 36).unwrap(), 11);
+    assert_eq!(vm.read_field::<i32>("obs_chess_tray_count", 0).unwrap(), 0);
+
+    step_village_ext(
+        &mut vm,
+        cfg_wall,
+        pos_courtyard,
+        pack_speaker_cmd(0, 4, 255, 0),
+        [0, 0, 0],
+        pack_chess_cmd(2, 0, 0, 0), // Human resets physical board cleanly
+        0,
+    );
+    assert_eq!(vm.read_field::<i32>("obs_chess_board_digest", 0).unwrap(), init_digest);
+    assert_eq!(vm.read_field::<i32>("chess_sq_piece", 0).unwrap(), 2);
+    assert_eq!(vm.read_field::<i32>("chess_sq_piece", 12).unwrap(), 1);
+    assert_eq!(vm.read_field::<i32>("chess_sq_piece", 59).unwrap(), 11);
+    assert_eq!(vm.read_field::<i32>("chess_sq_piece", 36).unwrap(), 0);
+
+    // 6. Library3D Zone-15 E4 Access Guard + Physical Chess Rulebook WaveScroll + gutenberg_pack bridge:
+    let mut mem_store = OpfsMemorySlabStore::default();
+    let corpus = starter_curriculum_corpus();
+    let (catalog, manifest) =
+        pack_curriculum_to_cold_bank(&corpus, &mut mem_store, FLASH_SLAB_MIN_BYTES).unwrap();
+    assert_eq!(manifest.stage_count(CurriculumStage::Stage1PrimersLexicon), 4);
+    assert_eq!(manifest.e4_receipt.intersecting_windows, 0);
+    let chess_primer_glyph = catalog.find(2).unwrap().glyph_word;
+    let mut pager = LibraryPager::new(catalog, LibraryAccessPolicy::default()).unwrap();
+    let rulebook_p0 = pager.read_page(2, 0, &mem_store).unwrap();
+    assert!(rulebook_p0.contains("sixty four alternating squares"));
+
+    //    6a. Open Stage 1 volume (vol_id=2, Zone 0, license_open=1) reads cleanly on Alcove (Agent 2)
+    //        and stays occluded behind stone partition for Hearth (0) & Terrace (1)!
+    step_village_ext(
+        &mut vm,
+        cfg_wall,
+        pos_alcove,
+        pack_speaker_cmd(0, 4, 255, 0),
+        [0, 0, chess_primer_glyph],
+        0,
+        pack_library_cmd(1, 2, 0, true, false),
+    );
+    assert_eq!(vm.read_field::<i32>("obs_library_glyph", 2).unwrap(), chess_primer_glyph);
+    assert_eq!(vm.read_field::<i32>("obs_library_zone", 2).unwrap(), 0);
+    assert_eq!(vm.read_field::<i32>("obs_library_glyph", 0).unwrap(), 0);
+    assert_eq!(vm.read_field::<i32>("obs_library_glyph", 1).unwrap(), 0);
+
+    //    6b. Physical Chess Rulebook WaveScroll page read (lib_op=2, page_idx=1) emits nonzero 8D glyph!
+    step_village_ext(
+        &mut vm,
+        cfg_wall,
+        pos_alcove,
+        pack_speaker_cmd(0, 4, 255, 0),
+        [0, 0, 0],
+        0,
+        pack_library_cmd(2, 2, 1, true, false),
+    );
+    let rb_glyph = vm.read_field::<i32>("obs_library_glyph", 2).unwrap();
+    assert_eq!(rb_glyph, 0x2461_3572);
+
+    //    6c. Sealed Zone 15 (vol_id=9600, eval_unlocked=0) MUST fail closed even on Alcove!
+    step_village_ext(
+        &mut vm,
+        cfg_wall,
+        pos_alcove,
+        pack_speaker_cmd(0, 4, 255, 0),
+        [0, 0, chess_primer_glyph],
+        0,
+        pack_library_cmd(1, 9600, 0, true, false),
+    );
+    assert_eq!(vm.read_field::<i32>("obs_library_glyph", 2).unwrap(), 0);
+    assert_eq!(vm.read_field::<i32>("obs_library_zone", 2).unwrap(), -1);
+
+    //    6d. Unlicensed volume (license_open=0) MUST fail closed!
+    step_village_ext(
+        &mut vm,
+        cfg_wall,
+        pos_alcove,
+        pack_speaker_cmd(0, 4, 255, 0),
+        [0, 0, chess_primer_glyph],
+        0,
+        pack_library_cmd(1, 2, 0, false, false),
+    );
+    assert_eq!(vm.read_field::<i32>("obs_library_glyph", 2).unwrap(), 0);
+
+    //    6e. Authorized eval unlock (vol_id=9600, eval_unlocked=1) unlocks Zone 15 cleanly on Alcove!
+    step_village_ext(
+        &mut vm,
+        cfg_wall,
+        pos_alcove,
+        pack_speaker_cmd(0, 4, 255, 0),
+        [0, 0, chess_primer_glyph],
+        0,
+        pack_library_cmd(1, 9600, 0, true, true),
+    );
+    assert_eq!(vm.read_field::<i32>("obs_library_glyph", 2).unwrap(), chess_primer_glyph);
+    assert_eq!(vm.read_field::<i32>("obs_library_zone", 2).unwrap(), 15);
+
+    // 7. SocraticTutor + PredLang inside `policy @fast blanket(a)` (with soundproof wall on Alcove):
+    let mut vm_soc = spawn();
+    step_village_ext(
+        &mut vm_soc,
+        cfg_soundproof,
+        pos_courtyard,
+        pack_speaker_cmd(3, 8, 14, 0),
+        [240, 241, 242],
+        0,
+        0,
+    );
+    assert_ne!(vm_soc.read_field::<i32>("mind_ostensive_bind", 0).unwrap(), 0);
+    assert_ne!(vm_soc.read_field::<i32>("mind_ostensive_bind", 1).unwrap(), 0);
+    assert_eq!(vm_soc.read_field::<i32>("mind_ostensive_bind", 2).unwrap(), 0);
+    assert_eq!(vm_soc.read_field::<i32>("mind_draft_grounded", 0).unwrap(), 1);
+    assert_eq!(vm_soc.read_field::<i32>("mind_draft_grounded", 1).unwrap(), 1);
+    assert_eq!(vm_soc.read_field::<i32>("mind_draft_grounded", 2).unwrap(), 0);
+    assert_ne!(vm_soc.read_field::<i32>("mind_ssm_state", 0).unwrap(), 0);
+    assert_ne!(vm_soc.read_field::<i32>("mind_eprop_elig", 0).unwrap(), 0);
+    assert_ne!(vm_soc.read_field::<i32>("mind_socratic_chord", 0).unwrap(), 0);
+    assert_eq!(vm_soc.read_field::<i32>("mind_socratic_chord", 2).unwrap(), 0);
+
+    println!(
+        "[phase45_village_dialogue] Physical 3D Chess (ZERO legality engine, 32-piece conserved) + Library3D Zone15 + SocraticTutor + PredLang PASS: \
+         init_digest={init_digest:#x}, rb_glyph={rb_glyph:#x}, laws_3_of_3_drift=0"
     );
 }
