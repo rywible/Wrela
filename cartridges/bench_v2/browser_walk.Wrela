@@ -119,6 +119,14 @@ world BrowserWalk {
   }
 
   field surface_height[Valley__Cell] : i32 = -1632 @world;
+  // Committed physical flood-history evidence on Valley__Cell ("Show Where the Water Was").
+  // Driven strictly by actual watershed water, flow, current, sediment load, litter, and local
+  // atmospheric drying drivers on @Valley__deep so human eyes and resident sensors read the
+  // exact same committed physical landscape evidence (zero camera-relative overlays!).
+  field high_water[Valley__Cell] : i32 = 0 @world;
+  field bank_damp[Valley__Cell] : i32 = 0 @world;
+  field wrack_load[Valley__Cell] : i32 = 0 @world;
+  field reed_bend[Valley__Cell] : i32 = 32896 @world;
 
   // A single source-clock chart. Walking indexes snapshots held at
   // each stake, so changing the visitor address never resamples the
@@ -126,6 +134,54 @@ world BrowserWalk {
   dynamics terrain_contact @Valley__deep (locality: 0, rewind: none) {
     for c: Valley__Cell {
       store surface_height[c] = Valley__rock[c]+Valley__soil[c]+Valley__ice[c]-Valley__datum();
+      let w_cur = clamp(Valley__water[c], 0, 255);
+      let fl_cur = max(0, Valley__flow[c]);
+      let hw_prev = high_water[c];
+      let dry_r = clamp(3 + (Valley__solar[c] >> 7) + (max(0, 260 - Valley__vapour[c]) >> 6) - (Valley__rain[c] >> 1), 2, 8);
+      // 1. Committed high-water mark: rises immediately on flood surge, recedes at bounded physical drying rate.
+      let hw_next = if w_cur >= hw_prev { w_cur } else { max(w_cur, hw_prev - dry_r) };
+      store high_water[c] = hw_next;
+      // 2. Exposed capillary damp band: saturates where water recently stood, dries cleanly to 0 in bounded time.
+      let excess_w = max(0, hw_next - w_cur);
+      let wet_tgt = clamp(excess_w * 6 + (if fl_cur > 10 { fl_cur << 2 } else { 0 }), 0, 256);
+      let damp_prev = bank_damp[c];
+      let damp_next = if wet_tgt > damp_prev { wet_tgt } else { max(0, damp_prev - dry_r * 4) };
+      store bank_damp[c] = damp_next;
+      // 3. Lodged flood wrack & debris strandline: real sediment load + leaf litter stranded on surge/recession.
+      let surge = (w_cur > hw_prev + 2) || (fl_cur > 6);
+      let deposit_w = if surge {
+        clamp((Valley__load[c] >> 1) + (Valley__litter[c] >> 2) + (fl_cur * 2) + (max(0, w_cur - hw_prev) * 3), 0, 148)
+      } else { 0 };
+      let wrack_prev = wrack_load[c];
+      let wrack_next = if deposit_w > 0 {
+        min(256, max(wrack_prev, deposit_w + (wrack_prev >> 1)))
+      } else {
+        max(0, wrack_prev - clamp(dry_r * 3, 6, 18))
+      };
+      store wrack_load[c] = wrack_next;
+      // 4. Flow-bent riparian vegetation lean (packed signed 2D vector (bx+128) | ((bz+128)<<8)).
+      // Deflects in exact physical direction of Valley__current during flood, springs upright in bounded time.
+      let rb_prev = reed_bend[c];
+      let bx0 = (rb_prev & 255) - 128;
+      let bz0 = ((rb_prev >> 8) & 255) - 128;
+      let cur_v = Valley__current[c];
+      let cu = (cur_v & 4095) - 1024;
+      let cv = (cur_v >> 12) - 1024;
+      let has_push = w_cur > 4 && (fl_cur > 2 || abs(cu) + abs(cv) > 24);
+      let push_scale = clamp(w_cur + fl_cur, 16, 144);
+      let px_b = clamp((cu * push_scale) >> 8, -112, 112);
+      let pz_b = clamp((cv * push_scale) >> 8, -112, 112);
+      let bx_next = if has_push {
+        clamp((bx0 + px_b * 3) >> 2, -112, 112)
+      } else {
+        if bx0 > 7 { bx0 - 7 } else { if bx0 < -7 { bx0 + 7 } else { 0 } }
+      };
+      let bz_next = if has_push {
+        clamp((bz0 + pz_b * 3) >> 2, -112, 112)
+      } else {
+        if bz0 > 7 { bz0 - 7 } else { if bz0 < -7 { bz0 + 7 } else { 0 } }
+      };
+      store reed_bend[c] = clamp(bx_next + 128, 0, 255) | (clamp(bz_next + 128, 0, 255) << 8);
     }
   }
 
@@ -994,8 +1050,12 @@ world BrowserWalk {
     let top = max(6, (height * (64 + habit * 16 + (mottling(cx, 5, cz) >> 1) + (macro_clump >> 3))) >> 8);
     let aa = (wx & 63) - 10 - ((mottling(cx, 139, cz) * 44) >> 8);
     let bb = (wz & 63) - 10 - ((mottling(cx, 113, cz) * 44) >> 8);
-    let sway = (h * (Valley__wind_x[j] + 24)) >> 12;
-    let drift = (0 - h * Valley__wind_z[j]) >> 12;
+    // Committed physical flow-bent reed lean from recent watershed current (springs back over bounded time!)
+    let rb = reed_bend[j];
+    let bend_x = (rb & 255) - 128;
+    let bend_z = ((rb >> 8) & 255) - 128;
+    let sway = ((h * (Valley__wind_x[j] + 24)) >> 12) + ((h * bend_x) >> 8);
+    let drift = ((0 - h * Valley__wind_z[j]) >> 12) + ((h * bend_z) >> 8);
     let lean = (h * ((seed & 31) - 15)) >> 6;
     let sine = View__sine(phase);
     let cosine = View__sine(phase + 16384);
@@ -1356,19 +1416,29 @@ world BrowserWalk {
                                 clamp(178+crack-(col_var>>1),110,222));
     // Thick lush emerald moss cushions draping upper crowns of hillside granite outcrops
     let dry_top=above_g>8 && above_w>24 && wet_h==0;
-    let moss_n=Cinema__fbm2_q8(gx<<1,gz<<1);
+    let moss_n=Cinema__vnoise2_q8(gx<<1,gz<<1);
     let moss_w=if dry_top && moss_n>92 { clamp((moss_n-92)*3,0,220) } else { 0 };
     let moss_c=rgb(46+(moss_n>>4),86+(moss_n>>3),30+(moss_n>>5));
     let with_moss=mix_rgb(granite,moss_c,moss_w);
-    let lich_cell=Cinema__voronoi2_q8(gx<<2,gz<<2);
-    let lich_w=if dry_top && moss_n>152 && lich_cell<118 { clamp((moss_n-152)*3,0,128) } else { 0 };
+    let lich_w=if dry_top && moss_n>152 && speck<128 { clamp((moss_n-152)*3,0,128) } else { 0 };
     let lich_col=if (Cinema__hash2(gx>>5,gz>>5)&1)==0 { rgb(112,132,96) } else { rgb(138,120,76) };
     let with_lichen=mix_rgb(with_moss,lich_col,lich_w);
-    // Grounded natural slate crevices & glistening wet shoreline meniscus (rich detail in shadow, never black!)
+    // Grounded natural slate crevices + mossy wet-collar transition synced to committed flood history!
     let base_ao=clamp(34-(above_g*2),0,34);
-    let wet_meniscus=if wet_h>0 || above_w<34 { clamp(40-((max(0,above_w)*5)>>2),0,40) } else { 0 };
-    let damp_mul=clamp(214-base_ao-wet_meniscus,148,218);
-    let shaded_r=multiply_albedo(with_lichen,damp_mul,damp_mul+4,clamp(damp_mul+8,148,224));
+    let hw_r=high_water[j];
+    let damp_r=bank_damp[j];
+    let wet_meniscus=if wet_h>0 || above_w<34 { clamp(44-((max(0,above_w)*5)>>2),0,44) } else { 0 };
+    let collar_reach=max(36, hw_r + 28);
+    let flood_collar=if damp_r>8 && above_w<collar_reach {
+      (damp_r * clamp(58 - ((max(0, above_w - hw_r) * 3) >> 1), 0, 58)) >> 8
+    } else { 0 };
+    // Lush dark emerald damp moss collar right along boulder waterline & recent flood band!
+    let moss_collar_w=if above_w> -4 && above_w<collar_reach {
+      clamp(((max(wet_meniscus, flood_collar) * 3) >> 1) + ((moss_n - 112) >> 1), 0, 148)
+    } else { 0 };
+    let with_collar=mix_rgb(with_lichen, rgb(34, 68, 28), moss_collar_w);
+    let damp_mul=clamp(214 - base_ao - max(wet_meniscus, flood_collar), 124, 218);
+    let shaded_r=multiply_albedo(with_collar,damp_mul,damp_mul+4,clamp(damp_mul+8,124,224));
     // Subtle delicate sparkling morning rime in crevices ONLY (ZERO solid white paint caps!)
     let frost=if above_w>18 && speck>140 { clamp((Valley__ice[j]*((speck-140)>>2))>>4,0,52) } else { 0 };
     mix_rgb(shaded_r,rgb(196,214,226),frost)
@@ -1413,10 +1483,11 @@ world BrowserWalk {
     let a=soil_texel(earth,u,v,dir);
     let b=rock_texel(stone,gx,gz,dir);
     let fbm_macro=Cinema__vnoise2_q8(gx>>2,gz>>2);
-    let fbm_mid=Cinema__fbm2_q8(gx,gz);
+    let fbm_detail=Cinema__vnoise2_q8(gx<<1,gz<<1);
+    let fbm_mid=(Cinema__vnoise2_q8(gx,gz)*170 + fbm_detail*86)>>8;
     let tile=fbm_mid-128+((fbm_macro-128)>>1);
     // Rounded wet river pebbles & dark mineral shingle on submerged riverbed & shoreline margins
-    let peb_d=Cinema__voronoi2_q8(gx<<2,gz<<2);
+    let peb_d=(abs(((gx*5 + (fbm_detail>>1)) & 63) - 32) + abs(((gz*5 - (fbm_mid>>1)) & 63) - 32)) << 2;
     let peb_tone=Cinema__hash2((gx>>4)*7+3,(gz>>4)*11+5);
     let peb_shade=clamp(204-(peb_d>>1)+((peb_tone&63)-32),96,236);
     let shingle_col=rgb((92*peb_shade)>>8,(96*peb_shade)>>8,(84*peb_shade)>>8);
@@ -1430,7 +1501,6 @@ world BrowserWalk {
     let dry=mix_rgb(bed_shingle,b,rock_mix);
     // Rich multi-layered Nordic meadow tapestry: emerald moss, sunlit golden-olive grass,
     // highland heather & russet fallen leaf litter under forest canopy!
-    let fbm_detail=Cinema__vnoise2_q8(gx<<1,gz<<1);
     let moss_col=rgb(44+(fbm_mid>>3),88+(fbm_mid>>2),28+(fbm_macro>>4));
     let meadow_col=rgb(84+(fbm_detail>>3),102+(fbm_mid>>3),36+(fbm_macro>>4));
     let heather_col=rgb(78+(fbm_macro>>3),70+(fbm_mid>>4),46+(fbm_mid>>4));
@@ -1442,16 +1512,33 @@ world BrowserWalk {
     let slope_soft=clamp(256 - ((steep*5)>>2), 28, 256);
     let upland_cover=if under { 0 } else { clamp(max(cover, (slope_soft * clamp(148 + ((fbm_macro-112)), 96, 248)) >> 8), 0, 248) };
     let base=mix_rgb(dry,forest_floor,upland_cover);
-    // Smooth continuous meander-aligned waterline capillary wet-meniscus + wet submerged index-match darkening!
+    // Smooth continuous meander-aligned waterline + committed physical flood-history damp band & wrack strandline!
     let mgx=meander_gx(gx,gz);
     let mgz=meander_gz(gx,gz);
     let mcell=clamp(mgx>>10,0,62)+clamp(mgz>>10,0,62)*64;
-    let w_b=bilerp(Valley__water[index_at(j,mcell)],Valley__water[index_at(j,mcell+1)],
-                   Valley__water[index_at(j,mcell+64)],Valley__water[index_at(j,mcell+65)],mgx&1023,mgz&1023);
+    let m0=index_at(j,mcell);
+    let m1=index_at(j,mcell+1);
+    let m2=index_at(j,mcell+64);
+    let m3=index_at(j,mcell+65);
+    let mtx=mgx&1023;
+    let mtz=mgz&1023;
+    let w_b=bilerp(Valley__water[m0],Valley__water[m1],Valley__water[m2],Valley__water[m3],mtx,mtz);
+    let damp_hist=bilerp(bank_damp[m0],bank_damp[m1],bank_damp[m2],bank_damp[m3],mtx,mtz);
+    let wrack_b=bilerp(wrack_load[m0],wrack_load[m1],wrack_load[m2],wrack_load[m3],mtx,mtz);
+    // Tangled dark russet-ochre twig & leaf wrack mats lodged along the receding high-water strandline!
+    let strand_fib=clamp((fbm_detail * 3 + fbm_mid) >> 2, 0, 255);
+    let wrack_w=if under || wrack_b < 10 { 0 } else {
+      clamp(((wrack_b - 8) * clamp(strand_fib - 52, 0, 224)) >> 8, 0, 212)
+    };
+    let drift_twig=if strand_fib > 168 { 176 } else { 44 };
+    let wrack_col=mix_rgb(rgb(64, 46, 26), rgb(146, 126, 92), drift_twig);
+    let with_wrack=mix_rgb(base, wrack_col, wrack_w);
+    // Continuous index-matched darkening across BOTH current waterline AND receding committed flood damp band!
     let w_edge=clamp(w_b*6 + (fbm_mid>>2) - 24, 0, 256);
-    let meniscus=if under { 112 } else { (w_edge * 84) >> 8 };
-    let damp_k=clamp(256-meniscus-(porous>>3),122,256);
-    let earth_final=multiply_albedo(base,damp_k,damp_k+6,clamp(damp_k+12,122,256));
+    let hist_damp=(damp_hist * 96) >> 8;
+    let meniscus=if under { 112 } else { max((w_edge * 84) >> 8, hist_damp) };
+    let damp_k=clamp(256-meniscus-(porous>>3),134,256);
+    let earth_final=multiply_albedo(with_wrack,damp_k,damp_k+6,clamp(damp_k+12,134,256));
     // Delicate translucent crystalline morning hoarfrost on grass tips (ZERO solid opaque white-cream blobs!)
     let frost=if under || fbm_detail<132 { 0 } else { clamp((ice*((fbm_detail-132)>>2))>>4,0,56) };
     mix_rgb(earth_final,rgb(206,222,232),frost)
@@ -1647,19 +1734,19 @@ world BrowserWalk {
     let reflected=landscape(anchor,bx,by,bz,rx,ry,rz,-1);
     let key=0-reflected-2;
     let q=key&262143;
-    // Sample deep Nordic cerulean upper sky vault for crisp alpine river reflections (NEVER blown-out grey-cream!)
+    // Sample deep Nordic cerulean upper sky vault with smooth calm-foreground transition into forest reflections
     let sky_elev=clamp((ry>>4) + 104, 96, 244);
     let raw_sky=sky_hdr(sky_elev,rx>>4,rz>>4,dir,Valley__vapour[j],Valley__rain[j]);
-    let refl_sky=Cinema__hdr_scale(raw_sky, 64, 118, 198);
+    let refl_sky=Cinema__hdr_scale(raw_sky, 58, 108, 182);
     let above_hdr=if reflected >= -1 {
       refl_sky
     } else {
       let r_rgb=irradiance(anchor,rind,earth,stone,gx+(rx>>9)+((rx*q)>>12),by+((ry*q)>>12),
                            gz-(rz>>9)-((rz*q)>>12),rx>>4,ry>>4,rz>>4,key>>18,q);
-      // Coherently lit forest/bank reflection fading softly into sapphire sky over distance (zero hard cliff!)
+      // Coherently lit forest/bank reflection fading silkily into sapphire sky over distance (zero hard cliff!)
       let alt_s=clamp(altitude(dir)*3,64,256);
       let sunlit_refl=Cinema__hdr_scale(Cinema__rgb_to_hdr(r_rgb), (alt_s*200)>>8, (alt_s*218)>>8, (alt_s*204)>>8);
-      let dist_sky=clamp(q>>5, 28, 164);
+      let dist_sky=clamp(48 + (q>>5), 48, 178);
       Cinema__hdr_mix(sunlit_refl, refl_sky, dist_sky)
     };
 
@@ -2279,13 +2366,14 @@ world BrowserWalk {
           if part==2 { clamp(104 + ((hemi*68)>>8), 92, 178) }
           else { if part==8 { clamp(98 + ((hemi*64)>>8), 96, 164) }
           else { clamp(82 + ((hemi*68)>>8), 64, 156) } }
-        } else { clamp(70 + (z>>5) + ((hemi*38)>>8), 58, 132) };
+        } else { clamp(76 + (z>>5) + ((hemi*38)>>8), 66, 136) };
         let sky_exp=(sky_k * exposure * ao) >> 16;
-        // Balanced cool Nordic skylight + warm river/meadow ground bounce (shaded boulders show natural slate!)
+        // Balanced cool Nordic skylight + warm river/meadow ground bounce + gentle neutral interior shadow lift!
         let bounce_k=if part==8 { 56 } else { 36 };
-        let amb_r=((sky_exp * 222)>>8) + (((256-hemi)*bounce_k*exposure)>>16);
-        let amb_g=((sky_exp * 238)>>8) + (((256-hemi)*bounce_k*exposure)>>16);
-        let amb_b=((sky_exp * 274)>>8) + (((256-hemi)*(bounce_k-4)*exposure)>>16);
+        let room_lift=if !valley && sun_vis==0 { 8 } else { 0 };
+        let amb_r=((sky_exp * 222)>>8) + (((256-hemi)*bounce_k*exposure)>>16) + room_lift;
+        let amb_g=((sky_exp * 238)>>8) + (((256-hemi)*bounce_k*exposure)>>16) + room_lift + (room_lift>>2);
+        let amb_b=((sky_exp * 274)>>8) + (((256-hemi)*(bounce_k-4)*exposure)>>16) + room_lift + (room_lift>>1);
 
         // Directional golden Nordic sunlight modulated by true N.L!
         let direct_nl=(sun_vis * (if part==2 { clamp(ndotl+56,0,256) } else { ndotl })) >> 8;
