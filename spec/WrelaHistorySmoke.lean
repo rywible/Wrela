@@ -13,6 +13,7 @@ import WrelaVerify.ReadEffectCone
 import WrelaVerify.VersionedPolicy
 import WrelaVerify.SparseCircuitCert
 import WrelaVerify.ResourceEnvelope
+import WrelaVerify.ObserverRefinement
 import WrelaLang.DeclModule
 import WrelaIR.FilmPlan
 
@@ -918,6 +919,86 @@ private def resourceEnvelopeSmoke : IO Unit := do
     "R1-R9 horizon or SRAM sharp boundary mismatch"
   IO.println "Phase 39.5 R1-R9 ResourceEnvelope certified (4 obstructions refuted on Blackwell 1h/1m profiles; compacted AC8 witness feasible)."
 
+-- Phase 39/42: Read-only observer non-perturbation, WordOpt multi-pixel frame parity
+-- + wrong-fold rejection, and C1 exact camera/occlusion/16384-cutoff/fovea/held observation.
+open ObserverRefinement in
+private def observerRefinementSmoke : IO Unit := do
+  -- 1. WordOpt checked optimization multi-pixel frame parity (8x4 frame) + wrong-fold control
+  let emptyMem : Mem := ⟨.empty, .empty, .empty, .empty, .empty, .empty⟩
+  let shiftGraph : List WrelaIR.WordOp :=
+    [.axis 0, .literal 8, .literal 0,
+     .binary .lt true 1 2, .binary .sub false 2 1,
+     .choose 3 4 1, .literal 31, .binary .band false 5 6,
+     .binary .shr true 0 7]
+  let some optRes := WrelaIR.WordOpt.checked shiftGraph [8]
+    | throw (IO.userError "WordOpt.checked rejected valid shiftGraph")
+  let some optRoot := optRes.roots.head? | throw (IO.userError "missing optRoot")
+  demand (optRes.ops.size == 3 &&
+          evalFrameWordOp shiftGraph.toArray 8 emptyMem 8 4 ==
+            evalFrameWordOp optRes.ops optRoot emptyMem 8 4)
+    "WordOpt multi-pixel frame parity failed"
+  let badOrig : List WrelaIR.WordOp := [.axis 0, .literal 1, .binary .add false 0 1]
+  let badPlan : WrelaIR.WordSharing.Plan := ⟨#[.axis 0, .literal 1], #[0, 1, 0]⟩
+  demand (!WrelaIR.WordOpt.checkSimplify badOrig badPlan &&
+          evalPixelWordOp badOrig.toArray 2 emptyMem 0 0 !=
+            evalPixelWordOp badPlan.ops 0 emptyMem 0 0)
+    "WordOpt wrong-fold negative control failed"
+  -- 2. Live film state-only sufficiency & full-frame prepareFilm parity on Optics world
+  let (p, l) ← linked "world ObsCheck {
+    index Site = fin(1);
+    clock fast = @1x;
+    field hue[Site] : i32 = 42 @world;
+    dynamics tick @fast (locality: 0, rewind: none) {
+      for j: Site { store hue[j] = hue[j] + 1; }
+    }
+    step @snapshot frame_pixel(ox:i32,oy:i32,oz:i32,a:i32,b:i32,c:i32,d:i32,
+        x:i32,y:i32,w:i32,h:i32,tile:idx<Site>)->i32 {
+      hue[tile] + x * 4 + y * 16
+    }
+  }" []
+  let some st := p.steps.find? (·.name == "frame_pixel") | throw (IO.userError "missing ObsCheck film")
+  demand (ReadEffects.stepsReadOnly p && ReadEffects.readOnly 256 st.body)
+    "ObsCheck film step not certified read-only"
+  let m0 := initDeclMem p l
+  let mAltScratch : Mem := { m0 with input := ByteArray.mk #[1, 2, 3], scratch := ByteArray.mk #[9, 9] }
+  let f0 := renderFrame (WrelaIR.prepareFilm p l m0 st .identity 6 4).read 6 4
+  let f1 := renderFrame (WrelaIR.filmWord p l mAltScratch st .identity 6 4) 6 4
+  demand (f0 == f1 && f0.length == 24) "prepareFilm frame parity or state-only invariance failed"
+  -- 3. C1 16384 range cutoff, strict occlusion RGB invariance, fovea window, & held cross-clock
+  let wall16384 : Int → Int → Int → Int := fun _ _ z => 16384 - z
+  let wall16385 : Int → Int → Int → Int := fun _ _ z => 16385 - z
+  let emptySky : Int → Int → Int → Int := fun _ _ _ => 20000
+  let occOnly : Int → Int → Int → Int := fun _ _ z => 100 - z
+  let occHidden : Int → Int → Int → Int := fun _ _ z => min (100 - z) (500 - z)
+  let hiddenOnly : Int → Int → Int → Int := fun _ _ z => 500 - z
+  demand (sdfRaymarch3D wall16384 0 0 0 0 0 256 2 == 16384 &&
+          sdfRaymarch3D wall16385 0 0 0 0 0 256 2 == -1 &&
+          shadeRayExactRGB wall16385 0 0 0 0 0 256 16 8 ==
+            shadeRayExactRGB emptySky 0 0 0 0 0 256 16 8 &&
+          shadeRayExactRGB occOnly 0 0 0 0 0 256 16 8 ==
+            shadeRayExactRGB occHidden 0 0 0 0 0 256 16 8 &&
+          shadeRayExactRGB occOnly 0 0 0 0 0 256 16 8 !=
+            shadeRayExactRGB hiddenOnly 0 0 0 0 0 256 16 8)
+    "C1 16384 range cutoff or occlusion RGB invariance failed"
+  -- Fovea window matches full frame pixel-for-pixel
+  let fovea := renderFoveaRGB occOnly .identity 0 0 0 16 16 4 6 4 4
+  for ly in [:4] do
+    for lx in [:4] do
+      let idx := ly * 4 + lx
+      demand (fovea[idx]? == some (shadePixelExactRGB occOnly .identity 0 0 0 16 16 (4 + lx) (6 + ly)))
+        "C1 fovea window pixel mismatch"
+  -- Held cross-clock observation: ticks 0..3 hold tick 0; tick 4 advances to tick 4
+  let m4 := evalDeclSteps p l m0 4
+  let trace := fun t => evalDeclSteps p l m0 t
+  demand (heldTick 4 3 == 0 && heldTick 4 4 == 4 &&
+          renderFrame (WrelaIR.prepareFilm p l (trace (heldTick 4 3)) st .identity 4 2).read 4 2 ==
+            renderFrame (WrelaIR.prepareFilm p l m0 st .identity 4 2).read 4 2 &&
+          renderFrame (WrelaIR.prepareFilm p l (trace (heldTick 4 4)) st .identity 4 2).read 4 2 !=
+            renderFrame (WrelaIR.prepareFilm p l m0 st .identity 4 2).read 4 2 &&
+          readColU32 l m4 "field.hue" 0 == 46)
+    "C1 held cross-clock observation control failed"
+  IO.println "Phase 39/42 ObserverRefinement certified (read-only non-perturbation, WordOpt 8x4 frame parity + wrong-fold rejection, C1 occlusion/16384/fovea/held)."
+
 def main (args : List String) : IO Unit := do
   if args.head? == some "--evidence" then
     demand (args.contains "transfer" || args.contains "influence") "empty witness request"
@@ -946,5 +1027,6 @@ def main (args : List String) : IO Unit := do
   versionedPolicySmoke
   sparseCircuitSmoke
   resourceEnvelopeSmoke
+  observerRefinementSmoke
   transfer
   subfaces (args != ["quick"])
