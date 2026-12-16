@@ -2,10 +2,7 @@
 
 **A Lean 4–verified pure-integer world language, WebAssembly/WebGPU compiler, and deterministic physical simulation engine for embodied intelligence.**
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Lean 4](https://img.shields.io/badge/Lean-v4.36.0-purple.svg)](spec/lean-toolchain)
-[![Rust Workspace](https://img.shields.io/badge/Rust-9%20crates-orange.svg)](Cargo.toml)
-[![Arithmetic](https://img.shields.io/badge/Arithmetic-100%25%20Pure%20Integer%20(0--LSB)-emerald.svg)](docs/V2_VERIFICATION.md)
+[MIT License](LICENSE) · [Lean `v4.36.0`](spec/lean-toolchain) · [Rust (`9` crates)](Cargo.toml) · [100% Pure Integer (`0-LSB`)](docs/V2_VERIFICATION.md)
 
 <p align="center">
   <img src="docs/images/northlight_desk.jpg" alt="Northlight Study overlooking Fold Valley, rendered by Wrela's pure-integer path tracer" width="100%" />
