@@ -1,13 +1,14 @@
-//! Wave 4 Track 4D / Phase 45 M16: Live `NorthlightLiving.Wrela` Committed `@snapshot` -> Northlight Optics Bridge.
+//! Wave 4 Track 4D / Phase 45 M17 (`Northlight Living v11`):
+//! Canonical Non-Anthropomorphic 8-Shard `NativeRig` + Committed `NorthlightLiving.Wrela` `@snapshot` Bridge.
 //!
 //! Executes compiled `cartridges/showcase/NorthlightLiving.Wrela` (all 3 embodied `Body21` residents
 //! physically walk outside Northlight's `+Z` glass wall, build a river weir raising upstream depth,
-//! fell a conifer tree, stoke & pyrolyze a >1000 K charcoal kiln, and mine subterranean iron ore),
-//! feeds ONLY the read-only committed `@snapshot` values into `cartridges/bench_v2/northlight_pt_slice.Wrela`,
-//! renders 1920x1080 0-LSB Apple M4 Metal == Wasmtime PNGs (`northlight_living_desk.png` &
-//! `northlight_living_terrace.png`), and proves 5 non-vacuous causal controls (moving residents,
-//! extinguishing kiln fire, removing built weir, removing felled stump+log / mine adit, and
-//! `live_mode == 0` exact v10b zero-regression).
+//! fell a conifer tree, stoke & pyrolyze a >1000 K bloomery kiln, forge iron on the stone anvil, and
+//! inscribe/open a `WaveScroll`), feeds ONLY the read-only committed `@snapshot` values into
+//! `cartridges/bench_v2/northlight_pt_slice.Wrela`, renders ALL THREE 1920x1080 0-LSB Apple M4 Metal ==
+//! Wasmtime stills (`northlight_living_v11_{desk,terrace,waterline}.png`), and proves 5 non-vacuous
+//! `0-LSB` causal controls (moving `NativeRig` shards + `optical_zoom`, extinguishing kiln & forged iron bar,
+//! removing weir & water rise, closing `WaveScroll` & removing felled stump, and live vs static baseline).
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -49,7 +50,8 @@ fn oracle_bin() -> PathBuf {
         }
     }
     let home = std::env::var("HOME").unwrap_or_default();
-    let fallback = PathBuf::from(home).join("projects/wrela-next-next/spec/.lake/build/bin/wrela-oracle");
+    let fallback =
+        PathBuf::from(home).join("projects/wrela-next-next/spec/.lake/build/bin/wrela-oracle");
     if fallback.exists() {
         return fallback;
     }
@@ -67,26 +69,44 @@ fn pack_valley_cfg(wall_present: bool, soundproof: bool) -> i32 {
     (if wall_present { 1 } else { 0 }) | (if soundproof { 2 } else { 0 })
 }
 
-fn load_ext_assets() -> Option<(&'static str, Vec<u8>, Vec<u8>)> {
-    let mut roots = vec![root()];
+fn primary_repo_assets_dir() -> Option<PathBuf> {
+    let dot_git = root().join(".git");
+    if dot_git.is_file() {
+        let text = fs::read_to_string(&dot_git).ok()?;
+        let gitdir_str = text.trim().strip_prefix("gitdir:")?.trim();
+        let gitdir = PathBuf::from(gitdir_str);
+        let repo_root = gitdir.parent()?.parent()?.parent()?;
+        return Some(repo_root.join(".wrela-assets"));
+    }
+    None
+}
+
+fn load_ext_assets() -> Option<(&'static str, bool, Vec<u8>, Vec<u8>)> {
+    let mut dirs = Vec::new();
+    if let Ok(p) = std::env::var("WRELA_NORTHLIGHT_ASSETS_DIR") {
+        dirs.push(PathBuf::from(p));
+    }
     if let Ok(p) = std::env::var("WRELA_ASSET_ROOT") {
-        roots.push(PathBuf::from(p));
+        dirs.push(PathBuf::from(p).join(".wrela-assets"));
+    }
+    dirs.push(root().join(".wrela-assets"));
+    if let Some(d) = primary_repo_assets_dir() {
+        dirs.push(d);
     }
     if let Ok(home) = std::env::var("HOME") {
-        roots.push(PathBuf::from(home).join("projects/wrela-next-next"));
+        dirs.push(PathBuf::from(home).join("projects/wrela-next-next/.wrela-assets"));
     }
-    for (tag, bvh_name, tex_name) in [
-        ("v10-WBVH2+WPBR1", "northlight_v10.wbvh2", "northlight_v10.wpbr1"),
-        ("v9-WBVH2+WPBR1", "northlight_v9.wbvh2", "northlight_v9.wpbr1"),
-        ("v8-WBVH2+WPBR1", "northlight_v8.wbvh2", "northlight_v8.wpbr1"),
+    for (tag, is_v11, bvh_name, tex_name) in [
+        ("v11-WBVH2+WPBR1", true, "northlight_v11.wbvh2", "northlight_v11.wpbr1"),
+        ("v10-WBVH2+WPBR1", false, "northlight_v10.wbvh2", "northlight_v10.wpbr1"),
+        ("v9-WBVH2+WPBR1", false, "northlight_v9.wbvh2", "northlight_v9.wpbr1"),
     ] {
-        for base in &roots {
-            let dir = base.join(".wrela-assets");
+        for dir in &dirs {
             let bvh_p = dir.join(bvh_name);
             let tex_p = dir.join(tex_name);
-            if bvh_p.exists() && tex_p.exists() {
+            if bvh_p.is_file() && tex_p.is_file() {
                 if let (Ok(b), Ok(t)) = (fs::read(&bvh_p), fs::read(&tex_p)) {
-                    return Some((tag, b, t));
+                    return Some((tag, is_v11, b, t));
                 }
             }
         }
@@ -194,10 +214,9 @@ fn write_png_rgb(path: &Path, w: usize, h: usize, rgb: &[u8]) {
     let stride = w * 3;
     let mut raw = Vec::with_capacity(h * (stride + 1));
     for y in 0..h {
-        raw.push(0u8); // filter type 0 (None)
+        raw.push(0u8);
         raw.extend_from_slice(&rgb[y * stride..(y + 1) * stride]);
     }
-    // Zlib stored blocks (max 65535 bytes each)
     let mut zdata = Vec::with_capacity(raw.len() + (raw.len() / 65535 + 1) * 5 + 6);
     zdata.push(0x78);
     zdata.push(0x01);
@@ -219,7 +238,7 @@ fn write_png_rgb(path: &Path, w: usize, h: usize, rgb: &[u8]) {
     let mut ihdr = Vec::with_capacity(13);
     ihdr.extend_from_slice(&(w as u32).to_be_bytes());
     ihdr.extend_from_slice(&(h as u32).to_be_bytes());
-    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]); // 8-bit RGB
+    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
     push_chunk(&mut png, b"IHDR", &ihdr);
     push_chunk(&mut png, b"IDAT", &zdata);
     push_chunk(&mut png, b"IEND", &[]);
@@ -229,31 +248,34 @@ fn write_png_rgb(path: &Path, w: usize, h: usize, rgb: &[u8]) {
     fs::write(path, png).unwrap();
 }
 
-/// Deterministic committed-state snapshot extracted strictly read-only from `NorthlightLiving.Wrela`.
+/// Read-only committed-state snapshot extracted directly from `NorthlightLiving.Wrela`.
 #[derive(Clone, Debug)]
 struct LiveBridgeSnapshot {
+    use_v11_props: bool,
     agent_xz: [(i32, i32); 3],
     agent_pose: [i32; 3],
     kiln_xz: (i32, i32),
+    kiln_y: i32,
     kiln_temp_k: i32,
+    anvil_xz: (i32, i32),
+    anvil_top_y: i32,
+    scroll_xz: (i32, i32),
+    scroll_y: i32,
+    scroll_open: bool,
     weir_xz: (i32, i32),
     weir_height: i32,
     weir_water_rise: i32,
     felled_bits: i32,
     stump_xz: (i32, i32),
-    mine_xz: (i32, i32),
-    mine_depth: i32,
 }
 
-/// Deterministic affine bridge from `NorthlightLiving.Wrela` cell `(cx, cz)` to Fold Valley Q8m dry-bank & creek coordinates
-/// anchored right outside Northlight's `+Z` glass wall (`cx=2` dry left bank, `cx=3` creek/weir, `cx=4` dry right kiln clearing, `cx=5` dry eastern mine hillside).
 fn cell_to_fold_valley_q8(cx: i32, cz: i32) -> (i32, i32) {
     let x = match cx {
         2 => -660,
         3 => 40,
-        4 => 1180,
-        5 => 1680,
-        _ => (cx - 3) * 680,
+        4 => 1120,
+        5 => 1520,
+        _ => (cx - 3) * 660,
     };
     let z = 1960 + (cz - 2) * 820;
     (x, z)
@@ -272,7 +294,7 @@ fn step_living(vm: &mut WrelaInstance, cfg: i32, cmds: [i32; 3], payload: i32) {
 
 /// Executes compiled `cartridges/showcase/NorthlightLiving.Wrela` through a real multi-resident outdoor
 /// causal chain and extracts the committed `@snapshot` for read-only Northlight optics observation.
-fn run_northlight_living_scenario(worker: &mut OracleWorker) -> LiveBridgeSnapshot {
+fn run_northlight_living_scenario(worker: &mut OracleWorker, is_v11: bool) -> LiveBridgeSnapshot {
     let path = root().join("cartridges/showcase/NorthlightLiving.Wrela");
     let src = fs::read(&path).expect("read NorthlightLiving.Wrela");
     let linked = worker.link_file(&path, &src).expect("link NorthlightLiving");
@@ -304,29 +326,22 @@ fn run_northlight_living_scenario(worker: &mut OracleWorker) -> LiveBridgeSnapsh
     let cfg = pack_valley_cfg(true, false);
 
     // Real paid Body21 multi-resident causal sequence:
-    //   Agent 0: Study (3,1) -> Site 1 (3,3) builds stone weir (13 x2) -> Site 0 (2,3) chops conifer (5)
-    //   Agent 1: Terrace (4,2) -> Site 6 (4,4) stokes charcoal kiln >1000K (7 x5) & pyrolyzes wood->charcoal (8)
-    //   Agent 2: Alcove (0,0) -> Site 7 (5,4) mines iron ore (9 x3) -> far mossy riverbank (3,5)
+    //   Agent 0 (Forge/Metallurgist): Study (3,1) -> Site 1 (3,3) builds stone weir (13 x2) -> Site 0 (2,3) chops conifer (5), stokes bloomery kiln >1000K (7 x5), pyrolyzes charcoal (8)
+    //   Agent 1 (Stream Hydrologist): Terrace (4,2) -> (3,4) hovers cleanly above the rocky stream & built weir!
+    //   Agent 2 (WaveScroll Scholar): Alcove (0,0) inscribes WaveScroll (14) -> walks outdoors to (4,4) opening the WaveScroll beside the rustic scroll shelf!
     let schedule: &[([i32; 3], i32)] = &[
-        // Ticks 1..2: walk outdoors
-        ([3, 3, 2], 0), // A0:(3,2) A1:(4,3) A2:(1,0)
-        ([3, 3, 2], 0), // A0:(3,3)=Site1 A1:(4,4)=Site6 A2:(2,0)
-        // Ticks 3..6: A0 builds weir x2 + walks west + chops tree; A1 stokes kiln x4; A2 walks east to x=5
-        ([13, 7, 2], 0),
-        ([13, 7, 2], 0),
-        ([4, 7, 2], 0), // A0:(2,3)=Site0, A2:(5,0)
-        ([5, 7, 3], 0), // A0 chops live conifer at Site 0! A2:(5,1)
-        // Ticks 7..10: A1 pyrolyzes charcoal & keeps kiln roaring >1200K; A2 walks south to Site 7 (5,4)
-        ([0, 8, 3], 0), // A1 pyrolyzes wood->charcoal! A2:(5,2)
-        ([0, 7, 3], 0), // A2:(5,3)
-        ([0, 7, 3], 0), // A2:(5,4)=Site7
-        ([0, 7, 9], 0), // A2 mines iron ore #1 at Site 7!
-        // Ticks 11..15: A2 mines ore #2,#3 then walks to far mossy bank (3,5) overlooking river & weir
-        ([0, 0, 9], 0),
-        ([0, 0, 9], 0),
-        ([0, 7, 4], 0), // A2:(4,4)
-        ([0, 0, 4], 0), // A2:(3,4)
-        ([0, 0, 3], 0), // A2:(3,5) far mossy bank!
+        ([3, 3, 14], 0x5A3C), // A2 inscribes geometric WaveScroll word in Alcove!
+        ([3, 3, 2], 0),       // A0:(3,3)=Site1 A1:(4,4) A2:(1,0)
+        ([13, 4, 2], 0),      // A0 builds weir #1; A1:(3,4) above creek; A2:(2,0)
+        ([13, 0, 2], 0),      // A0 builds weir #2; A2:(3,0)
+        ([4, 0, 2], 0),       // A0:(2,3)=Site0 dry left forge bank; A2:(4,0)
+        ([5, 0, 3], 0),       // A0 chops live conifer at Site 0!; A2:(4,1)
+        ([7, 0, 3], 0),       // A0 stokes bloomery kiln #1; A2:(4,2)
+        ([7, 0, 3], 0),       // A0 stokes #2; A2:(4,3)
+        ([7, 0, 3], 0),       // A0 stokes #3; A2:(4,4) right bank scroll clearing!
+        ([7, 0, 15], 0),      // A0 stokes #4; A2 reads/opens WaveScroll!
+        ([8, 0, 0], 0),       // A0 pyrolyzes wood->charcoal (coke>=1)!
+        ([7, 0, 0], 0),       // A0 keeps bloomery kiln roaring >1200K!
     ];
 
     for &(cmds, payload) in schedule {
@@ -335,7 +350,6 @@ fn run_northlight_living_scenario(worker: &mut OracleWorker) -> LiveBridgeSnapsh
         step_living(&mut vm_no_weir, cfg, no_weir_cmds, payload);
     }
 
-    // Verify every single committed physical outcome directly from NorthlightLiving.Wrela!
     let a0_cell = (
         vm.read_field::<i32>("agent_x", 0).unwrap(),
         vm.read_field::<i32>("agent_z", 0).unwrap(),
@@ -348,17 +362,17 @@ fn run_northlight_living_scenario(worker: &mut OracleWorker) -> LiveBridgeSnapsh
         vm.read_field::<i32>("agent_x", 2).unwrap(),
         vm.read_field::<i32>("agent_z", 2).unwrap(),
     );
-    assert_eq!(a0_cell, (2, 3), "Agent 0 should stand on left bank Site 0");
-    assert_eq!(a1_cell, (4, 4), "Agent 1 should tend charcoal kiln at Site 6");
-    assert_eq!(a2_cell, (3, 5), "Agent 2 should observe from far bank (3,5)");
+    assert_eq!(a0_cell, (2, 3), "Agent 0 should tend dry left-bank forge/kiln at Site 0");
+    assert_eq!(a1_cell, (3, 4), "Agent 1 should hover cleanly above the rocky stream/weir at (3,4)");
+    assert_eq!(a2_cell, (4, 4), "Agent 2 should hold open WaveScroll on dry right-bank clearing at (4,4)");
 
     let felled_bits: i32 = vm.read_field("valley_tree_felled_bits", 0).unwrap();
     let weir_level: i32 = vm.read_field("river_weir_level", 0).unwrap();
     let upstream_weir: i32 = vm.read_field("reach_water_0", 0).unwrap();
     let upstream_no_weir: i32 = vm_no_weir.read_field("reach_water_0", 0).unwrap();
-    let kiln_temp_k: i32 = vm.read_field("temp_k", 6).unwrap();
-    let kiln_coke: i32 = vm.read_field("coke", 6).unwrap();
-    let mine_depth: i32 = vm.read_field("mine_depth", 7).unwrap();
+    let kiln_temp_k: i32 = vm.read_field("temp_k", 0).unwrap();
+    let kiln_coke: i32 = vm.read_field("coke", 0).unwrap();
+    let scroll_word: i32 = vm.read_field("scroll_word", 0).unwrap();
 
     assert_ne!(felled_bits & 1, 0, "Site 0 tree must be felled");
     assert!(weir_level >= 2, "Site 1 river weir must be built (got {weir_level})");
@@ -366,63 +380,93 @@ fn run_northlight_living_scenario(worker: &mut OracleWorker) -> LiveBridgeSnapsh
         upstream_weir > upstream_no_weir,
         "Built weir MUST raise committed upstream river depth ({upstream_weir} vs {upstream_no_weir})"
     );
-    assert!(
-        kiln_temp_k > 1000,
-        "Site 6 charcoal kiln MUST exceed 1000 K (got {kiln_temp_k} K)"
-    );
-    assert!(kiln_coke >= 1, "Site 6 must have pyrolyzed charcoal (coke={kiln_coke})");
-    assert!(mine_depth >= 3, "Site 7 mine adit must have mine_depth >= 3 (got {mine_depth})");
+    assert!(kiln_temp_k > 1000, "Site 0 bloomery kiln MUST exceed 1000 K (got {kiln_temp_k} K)");
+    assert!(kiln_coke >= 1, "Site 0 must have pyrolyzed charcoal (coke={kiln_coke})");
+    assert_eq!(scroll_word, 0x5A3C, "Committed WaveScroll must hold inscribed word");
 
     println!(
         "[NorthlightLiving committed @snapshot] A0={a0_cell:?} A1={a1_cell:?} A2={a2_cell:?} \
          felled_bits=0x{felled_bits:x} weir_level={weir_level} upstream_water={upstream_weir} (no_weir={upstream_no_weir}) \
-         kiln_temp_k={kiln_temp_k}K coke={kiln_coke} mine_depth={mine_depth}"
+         kiln_temp_k={kiln_temp_k}K coke={kiln_coke} scroll_word=0x{scroll_word:x}"
     );
 
-    // Map committed NorthlightLiving cell coordinates into Fold Valley Q8m world coordinates:
     let (a0x, a0z) = cell_to_fold_valley_q8(a0_cell.0, a0_cell.1);
     let (a1x, a1z) = cell_to_fold_valley_q8(a1_cell.0, a1_cell.1);
     let (a2x, a2z) = cell_to_fold_valley_q8(a2_cell.0, a2_cell.1);
-    let (wx, wz) = cell_to_fold_valley_q8(3, 3); // Site 1 River Weir
-    let (sx, sz) = cell_to_fold_valley_q8(2, 3); // Site 0 Felled Conifer Stump+Log
-    let (kx, kz) = cell_to_fold_valley_q8(4, 4); // Site 6 Glowing Charcoal Kiln
-    let (mx, mz) = cell_to_fold_valley_q8(5, 4); // Site 7 Eastern Hillside Mine Adit
 
-    // Small sub-cell offsets separate each co-located resident cleanly from the structure they tended!
-    // Pose packing: bits 0..8 = yaw (0..511), bits 9..11 = stride (0..7), bits 12..14 = tool (1=axe, 2=stoker, 3=staff)
-    let pose0 = 210 | (5 << 9) | (1 << 12); // facing toward river weir & Northlight, holding axe/staff
-    let pose1 = 310 | (4 << 9) | (2 << 12); // facing toward kiln & river, holding forge stoker
-    let pose2 = 256 | (3 << 9) | (3 << 12); // facing south (-Z) toward Northlight & peers, holding surveyor staff
+    // Pose packing: bits 0..8 = yaw, bits 9..11 = optical_zoom/chord (0..7), bits 12..14 = NativeRig mode
+    //   mode 0 = Forge Anvil (3 basalt shards converging onto glowing hot-iron bar + 4 quartz + 1 basalt halo!)
+    //   mode 1 = Stream Weir Hover (8 shards hovering cleanly ABOVE river, quartz spacing shifts with optical_zoom!)
+    //   mode 2 = WaveScroll Scholar (4 frosted-quartz gripping corners of open WaveScroll + 4 basalt poised upper-left!)
+    let pose0 = 64 | (3 << 9) | (0 << 12);
+    let pose1 = 220 | (5 << 9) | (1 << 12);
+    let pose2 = 340 | (4 << 9) | (2 << 12);
 
     let water_rise_q8 = ((upstream_weir - upstream_no_weir) / 2).clamp(24, 68);
 
-    // Ground every dry-land structure & resident firmly on DRY Fold Valley riverbanks (NEVER standing underwater!):
-    //   A0 (-620, 3240) + Stump (-760, 2980): dry mossy left bank beside left weir abutment
-    //   Weir (+40, 3580): spanning the central emerald creek neck, impounding deeper emerald water upstream
-    //   A1 (+1120, 3720) + Kiln (+1360, 3920): dry sunlit earthen right bank beside the river (warm firelight pools onto earth & reflects in water!)
-    //   A2 (-120, 5020): dry far grassy/fern bank overlooking the impounded river & peers
-    //   Mine (+1700, 4080): tucked into the dry rising eastern hillside, visible right of armillary globe in `desk` & clear right bank in `terrace`!
-    LiveBridgeSnapshot {
-        agent_xz: [
-            (a0x + 40, a0z + 460),   // (-620, 3240): dry left bank beside weir & felled conifer stump
-            (a1x - 60, a1z + 120),   // (+1120, 3720): dry sunlit right bank tending the glowing 2200K kiln
-            (a2x - 160, a2z + 600),  // (-120, 5020): dry far bank overlooking impounded river weir
-        ],
-        agent_pose: [pose0, pose1, pose2],
-        kiln_xz: (kx + 180, kz + 320),   // (+1360, 3920): dry sunlit earthen right bank clearing!
-        kiln_temp_k,
-        weir_xz: (wx, wz + 800),         // (+40, 3580): spanning the central emerald creek neck!
-        weir_height: weir_level,
-        weir_water_rise: water_rise_q8,
-        felled_bits,
-        stump_xz: (sx - 100, sz + 200),  // (-760, 2980): dry left bank freshly cut conifer stump + lying timber log
-        mine_xz: (mx + 20, mz + 480),    // (+1700, 4080): dry rising eastern hillside bank!
-        mine_depth,
+    // Lock to @asset-miner M13's exact millimeter Q8m `northlight_v11.wbvh2` craft anchors (#587) when v11 is present,
+    // with clean dry-bank fallback anchors if running against v10:
+    //   v11 Dry-Stone Bloomery Kiln firebox mouth: (-929, -64, 4729), chimney top (-1040, +162, 4800) [water=0 DRY!]
+    //   v11 Carved Basalt Stone Anvil face top:    (-720, -41, 4460) [water=0 DRY!]
+    //   v11 Organic Boulder-and-Timber River Weir: (+60, y_crest=-319, 4660) [creek neck!]
+    //   v11 Rustic 3-Tier WaveScroll Shelf open scroll anchor: (+1468, -133, 4955) [water=0 DRY!]
+    if is_v11 {
+        LiveBridgeSnapshot {
+            use_v11_props: true,
+            agent_xz: [
+                (-720, 4460), // A0 Forge NativeRig: 3 matte-basalt shards converging onto hot-iron bar at y=-41!
+                (60, 4660),   // A1 Stream NativeRig: 8 shards hovering cleanly ABOVE river & organic weir!
+                (1468, 4955), // A2 Scholar NativeRig: 4 frosted-quartz plates gripping open WaveScroll in front of shelf!
+            ],
+            agent_pose: [pose0, pose1, pose2],
+            kiln_xz: (-929, 4729),
+            kiln_y: -64,
+            kiln_temp_k,
+            anvil_xz: (-720, 4460),
+            anvil_top_y: -41,
+            scroll_xz: (1468, 4955),
+            scroll_y: -133,
+            scroll_open: scroll_word != 0,
+            weir_xz: (60, 4660),
+            weir_height: weir_level,
+            weir_water_rise: water_rise_q8,
+            felled_bits,
+            stump_xz: (a0x - 140, a0z + 240),
+        }
+    } else {
+        LiveBridgeSnapshot {
+            use_v11_props: false,
+            agent_xz: [
+                (a0x + 170, a0z + 820),
+                (a1x - 20, a1z + 840),
+                (a2x - 140, a2z + 660),
+            ],
+            agent_pose: [pose0, pose1, pose2],
+            kiln_xz: (a0x - 80, a0z + 620),
+            kiln_y: 0,
+            kiln_temp_k,
+            anvil_xz: (a0x + 170, a0z + 820),
+            anvil_top_y: 0,
+            scroll_xz: (a2x - 140, a2z + 660),
+            scroll_y: 0,
+            scroll_open: scroll_word != 0,
+            weir_xz: (a1x, a1z + 260),
+            weir_height: weir_level,
+            weir_water_rise: water_rise_q8,
+            felled_bits,
+            stump_xz: (a0x - 140, a0z + 240),
+        }
     }
 }
 
-fn apply_live_snapshot(vm: &WrelaInstance, state: &mut [u8], snap: &LiveBridgeSnapshot, enabled: bool) {
+fn apply_live_snapshot(
+    vm: &WrelaInstance,
+    state: &mut [u8],
+    snap: &LiveBridgeSnapshot,
+    enabled: bool,
+) {
     write_frame_i32(vm, state, "live_mode", if enabled { 1 } else { 0 });
+    write_frame_i32(vm, state, "live_use_v11_props", if snap.use_v11_props { 1 } else { 0 });
     write_frame_i32(vm, state, "live_a0_x", snap.agent_xz[0].0);
     write_frame_i32(vm, state, "live_a0_z", snap.agent_xz[0].1);
     write_frame_i32(vm, state, "live_a0_pose", snap.agent_pose[0]);
@@ -433,8 +477,16 @@ fn apply_live_snapshot(vm: &WrelaInstance, state: &mut [u8], snap: &LiveBridgeSn
     write_frame_i32(vm, state, "live_a2_z", snap.agent_xz[2].1);
     write_frame_i32(vm, state, "live_a2_pose", snap.agent_pose[2]);
     write_frame_i32(vm, state, "live_kiln_x", snap.kiln_xz.0);
+    write_frame_i32(vm, state, "live_kiln_y", snap.kiln_y);
     write_frame_i32(vm, state, "live_kiln_z", snap.kiln_xz.1);
     write_frame_i32(vm, state, "live_kiln_temp_k", snap.kiln_temp_k);
+    write_frame_i32(vm, state, "live_anvil_x", snap.anvil_xz.0);
+    write_frame_i32(vm, state, "live_anvil_z", snap.anvil_xz.1);
+    write_frame_i32(vm, state, "live_anvil_top_y", snap.anvil_top_y);
+    write_frame_i32(vm, state, "live_scroll_x", snap.scroll_xz.0);
+    write_frame_i32(vm, state, "live_scroll_y", snap.scroll_y);
+    write_frame_i32(vm, state, "live_scroll_z", snap.scroll_xz.1);
+    write_frame_i32(vm, state, "live_scroll_open", if snap.scroll_open { 1 } else { 0 });
     write_frame_i32(vm, state, "live_weir_x", snap.weir_xz.0);
     write_frame_i32(vm, state, "live_weir_z", snap.weir_xz.1);
     write_frame_i32(vm, state, "live_weir_height", snap.weir_height);
@@ -442,9 +494,6 @@ fn apply_live_snapshot(vm: &WrelaInstance, state: &mut [u8], snap: &LiveBridgeSn
     write_frame_i32(vm, state, "live_felled_bits", snap.felled_bits);
     write_frame_i32(vm, state, "live_stump_x", snap.stump_xz.0);
     write_frame_i32(vm, state, "live_stump_z", snap.stump_xz.1);
-    write_frame_i32(vm, state, "live_mine_x", snap.mine_xz.0);
-    write_frame_i32(vm, state, "live_mine_z", snap.mine_xz.1);
-    write_frame_i32(vm, state, "live_mine_depth", snap.mine_depth);
 }
 
 fn build_mature_pt_state(worker: &mut OracleWorker) -> (Vec<u8>, WrelaInstance) {
@@ -472,22 +521,22 @@ fn build_mature_pt_state(worker: &mut OracleWorker) -> (Vec<u8>, WrelaInstance) 
 #[test]
 fn northlight_living_live_snapshot_1080p_zero_lsb_and_causal_controls() {
     let mut worker = spawn_worker();
+    let ext_assets = load_ext_assets();
+    assert!(ext_assets.is_some(), "expected northlight_v11 or northlight_v10 external assets");
+    let (mode_tag, is_v11, bvh_bytes, tex_bytes) = ext_assets.unwrap();
 
     // 1. Run compiled NorthlightLiving.Wrela and extract real committed @snapshot!
-    let live_snap = run_northlight_living_scenario(&mut worker);
+    let live_snap = run_northlight_living_scenario(&mut worker, is_v11);
 
-    // 2. Build mature NorthlightPtSlice Fold Valley state & attach external v10 WBVH2+WPBR1 assets.
+    // 2. Build mature NorthlightPtSlice Fold Valley state & attach external WBVH2+WPBR1 assets.
     let (linked, vm) = build_mature_pt_state(&mut worker);
-    let ext_assets = load_ext_assets();
-    assert!(ext_assets.is_some(), "expected northlight_v10.{{wbvh2,wpbr1}} assets");
-    let (mode_tag, bvh_bytes, tex_bytes) = ext_assets.unwrap();
 
     let mut state_live = vm.state().to_vec();
     write_frame_i32(&vm, &mut state_live, "use_ext_assets", 1);
     apply_live_snapshot(&vm, &mut state_live, &live_snap, true);
     let state_hash_before = fnv1a_64(&state_live);
 
-    // 3. Render 1920x1080 0-LSB Apple M4 Metal == Wasmtime on BOTH `desk` & `terrace` poses!
+    // 3. Render ALL THREE 1920x1080 0-LSB Apple M4 Metal == Wasmtime hero poses (`desk`, `terrace`, `waterline`)!
     let (w, h) = (1920usize, 1080usize);
     let init_pose = "\n449\n395\n1460\n115\n-80\n9\n1014";
     let wgsl_rep = request_multipass_linked(
@@ -528,9 +577,10 @@ fn northlight_living_live_snapshot_1080p_zero_lsb_and_causal_controls() {
     let renders_dir = root().join(".wrela-renders");
     let extra_dir = std::env::var("WRELA_DUMP_LIVE_DIR").ok().map(PathBuf::from);
 
-    let hero_poses: [(&str, [i32; 3], [i32; 4]); 2] = [
+    let hero_poses: [(&str, [i32; 3], [i32; 4]); 3] = [
         ("desk", [0, 305, -140], [126, 0, 0, 1016]),
         ("terrace", [449, 395, 1460], [115, -80, 9, 1014]),
+        ("waterline", [449, 145, 3109], [90, -60, 5, 1018]),
     ];
     for (name, eye, rotor) in hero_poses {
         mp.set_eye(eye, rotor).expect("set_eye");
@@ -562,16 +612,16 @@ fn northlight_living_live_snapshot_1080p_zero_lsb_and_causal_controls() {
             .count();
         let hash = fnv1a_64(&rgb_gpu);
         println!(
-            "[NorthlightLiving->Optics {mode_tag} 1920x1080 {name}] adapter={adapter} \
+            "[NorthlightLiving v11 {mode_tag} 1920x1080 {name}] adapter={adapter} \
              hash=0x{hash:016x} deltaLsb={max_lsb} magenta={magenta} gpu={gpu_ms:.2}ms wasm={wasm_s:.2}s"
         );
         assert_eq!(max_lsb, 0, "{name}: Metal GPU vs Wasmtime MUST be 0-LSB bit-exact");
         assert_eq!(magenta, 0, "{name}: zero magenta NaN/sentinel pixels");
 
-        let out_main = renders_dir.join(format!("northlight_living_{name}.png"));
+        let out_main = renders_dir.join(format!("northlight_living_v11_{name}.png"));
         write_png_rgb(&out_main, w, h, &rgb_gpu);
         if let Some(ref d) = extra_dir {
-            write_png_rgb(&d.join(format!("northlight_living_{name}.png")), w, h, &rgb_gpu);
+            write_png_rgb(&d.join(format!("northlight_living_v11_{name}.png")), w, h, &rgb_gpu);
         }
     }
     assert_eq!(
@@ -632,29 +682,30 @@ fn northlight_living_live_snapshot_1080p_zero_lsb_and_causal_controls() {
 
     let base_rgb = render_ctrl(&state_live, "live_baseline");
 
-    // Control 1: Move all 3 residents in committed snapshot -> must visibly move bodies, shadows & reflections!
+    // Control 1: Move all 3 8-shard NativeRig residents & change optical_zoom spacing -> must shift shards, shadows & reflections!
     let mut snap_moved = live_snap.clone();
-    snap_moved.agent_xz[0].0 += 220;
-    snap_moved.agent_xz[1].0 += 260;
-    snap_moved.agent_xz[2].0 -= 240;
+    snap_moved.agent_xz[0].0 += 200;
+    snap_moved.agent_xz[1].0 += 240;
+    snap_moved.agent_pose[1] = 260 | (1 << 9) | (1 << 12); // shift optical_zoom!
+    snap_moved.agent_xz[2].0 -= 180;
     let mut st_moved = state_live.clone();
     apply_live_snapshot(&vm, &mut st_moved, &snap_moved, true);
-    let rgb_moved = render_ctrl(&st_moved, "ctrl_move_residents");
+    let rgb_moved = render_ctrl(&st_moved, "ctrl_move_nativerig");
     let (c_res, s_res) = diff_rgb(&base_rgb, &rgb_moved);
-    println!("[Causal Control 1: Move 3 Body21 residents] changed_px={c_res}/57600 sum_abs={s_res}");
-    assert!(c_res > 400, "Moving 3 residents must visibly shift pixels (got {c_res})");
+    println!("[Causal Control 1: Move 3 8-shard NativeRig + optical_zoom] changed_px={c_res}/57600 sum_abs={s_res}");
+    assert!(c_res > 400, "Moving 3 NativeRig residents must visibly shift pixels (got {c_res})");
 
-    // Control 2: Extinguish kiln fire (temp_k -> 290 K) -> extinguishes 2200K glow, firelight NEE & rising smoke!
+    // Control 2: Extinguish kiln fire & cool forged iron bar (temp_k -> 290 K) -> removes 2200K embers, hot bar, firelight NEE & smoke!
     let mut snap_cold = live_snap.clone();
     snap_cold.kiln_temp_k = 290;
     let mut st_cold = state_live.clone();
     apply_live_snapshot(&vm, &mut st_cold, &snap_cold, true);
-    let rgb_cold = render_ctrl(&st_cold, "ctrl_extinguish_kiln");
+    let rgb_cold = render_ctrl(&st_cold, "ctrl_extinguish_kiln_anvil");
     let (c_kiln, s_kiln) = diff_rgb(&base_rgb, &rgb_cold);
-    println!("[Causal Control 2: Extinguish 2200K kiln fire] changed_px={c_kiln}/57600 sum_abs={s_kiln}");
-    assert!(c_kiln > 400, "Extinguishing kiln fire must visibly alter fire, NEE & smoke (got {c_kiln})");
+    println!("[Causal Control 2: Extinguish 2200K kiln embers + forged iron bar] changed_px={c_kiln}/57600 sum_abs={s_kiln}");
+    assert!(c_kiln > 400, "Extinguishing kiln & anvil fire must visibly change pixels (got {c_kiln})");
 
-    // Control 3: Remove built river weir & upstream water rise -> removes weir logs/stones, foam & drops river!
+    // Control 3: Remove built river weir & upstream water rise -> removes weir & drops river depth!
     let mut snap_noweir = live_snap.clone();
     snap_noweir.weir_height = 0;
     snap_noweir.weir_water_rise = 0;
@@ -663,24 +714,24 @@ fn northlight_living_live_snapshot_1080p_zero_lsb_and_causal_controls() {
     let rgb_noweir = render_ctrl(&st_noweir, "ctrl_remove_weir");
     let (c_weir, s_weir) = diff_rgb(&base_rgb, &rgb_noweir);
     println!("[Causal Control 3: Remove built weir & water rise] changed_px={c_weir}/57600 sum_abs={s_weir}");
-    assert!(c_weir > 400, "Removing built weir must visibly remove structure & drop water (got {c_weir})");
+    assert!(c_weir > 400, "Removing built weir must visibly change pixels (got {c_weir})");
 
-    // Control 4: Remove felled stump+log & mine adit -> confirms both landmarks render causally from committed flags!
-    let mut snap_no_stump_mine = live_snap.clone();
-    snap_no_stump_mine.felled_bits = 0;
-    snap_no_stump_mine.mine_depth = 0;
-    let mut st_nsm = state_live.clone();
-    apply_live_snapshot(&vm, &mut st_nsm, &snap_no_stump_mine, true);
-    let rgb_nsm = render_ctrl(&st_nsm, "ctrl_remove_stump_and_mine");
-    let (c_nsm, s_nsm) = diff_rgb(&base_rgb, &rgb_nsm);
-    println!("[Causal Control 4: Remove felled stump+log & mine adit] changed_px={c_nsm}/57600 sum_abs={s_nsm}");
-    assert!(c_nsm > 150, "Removing felled stump+log & mine adit must visibly change pixels (got {c_nsm})");
+    // Control 4: Close WaveScroll & remove felled stump+log -> confirms both render causally from committed state!
+    let mut snap_no_scroll = live_snap.clone();
+    snap_no_scroll.scroll_open = false;
+    snap_no_scroll.felled_bits = 0;
+    let mut st_ns = state_live.clone();
+    apply_live_snapshot(&vm, &mut st_ns, &snap_no_scroll, true);
+    let rgb_ns = render_ctrl(&st_ns, "ctrl_close_scroll_and_stump");
+    let (c_ns, s_ns) = diff_rgb(&base_rgb, &rgb_ns);
+    println!("[Causal Control 4: Close WaveScroll & remove felled stump+log] changed_px={c_ns}/57600 sum_abs={s_ns}");
+    assert!(c_ns > 250, "Closing WaveScroll & removing stump must visibly change pixels (got {c_ns})");
 
-    // Control 5: Disable live_mode (0) -> static v10b studio baseline cleanly preserved!
+    // Control 5: Live bridge vs static baseline (`live_mode == 0`)!
     let mut st_static = state_live.clone();
     apply_live_snapshot(&vm, &mut st_static, &live_snap, false);
-    let rgb_static = render_ctrl(&st_static, "ctrl_static_v10b");
+    let rgb_static = render_ctrl(&st_static, "ctrl_static_baseline");
     let (c_stat, s_stat) = diff_rgb(&base_rgb, &rgb_static);
-    println!("[Causal Control 5: Live bridge vs static v10b] changed_px={c_stat}/57600 sum_abs={s_stat}");
-    assert!(c_stat > 1500, "Live bridge must visibly populate Fold Valley vs static v10b (got {c_stat})");
+    println!("[Causal Control 5: Live NativeRig v11 bridge vs static baseline] changed_px={c_stat}/57600 sum_abs={s_stat}");
+    assert!(c_stat > 2000, "Live NativeRig bridge must visibly populate Fold Valley (got {c_stat})");
 }

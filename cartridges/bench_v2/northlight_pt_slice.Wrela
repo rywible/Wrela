@@ -38,6 +38,7 @@ world NorthlightPtSlice {
   field use_ext_assets[Frame] : i32 = 1 @world;
   // Read-only NorthlightLiving.Wrela committed @snapshot bridge (0 = v10b studio baseline; 1 = live embodied Fold Valley)
   field live_mode[Frame] : i32 = 0 @world;
+  field live_use_v11_props[Frame] : i32 = 0 @world;
   field live_a0_x[Frame] : i32 = 0 @world;
   field live_a0_z[Frame] : i32 = 0 @world;
   field live_a0_pose[Frame] : i32 = 0 @world;
@@ -48,8 +49,16 @@ world NorthlightPtSlice {
   field live_a2_z[Frame] : i32 = 0 @world;
   field live_a2_pose[Frame] : i32 = 0 @world;
   field live_kiln_x[Frame] : i32 = 0 @world;
+  field live_kiln_y[Frame] : i32 = 0 @world;
   field live_kiln_z[Frame] : i32 = 0 @world;
   field live_kiln_temp_k[Frame] : i32 = 300 @world;
+  field live_anvil_x[Frame] : i32 = 0 @world;
+  field live_anvil_z[Frame] : i32 = 0 @world;
+  field live_anvil_top_y[Frame] : i32 = 0 @world;
+  field live_scroll_x[Frame] : i32 = 0 @world;
+  field live_scroll_y[Frame] : i32 = 0 @world;
+  field live_scroll_z[Frame] : i32 = 0 @world;
+  field live_scroll_open[Frame] : i32 = 0 @world;
   field live_weir_x[Frame] : i32 = 0 @world;
   field live_weir_z[Frame] : i32 = 0 @world;
   field live_weir_height[Frame] : i32 = 0 @world;
@@ -272,8 +281,18 @@ world NorthlightPtSlice {
     } else {
       let kx = live_kiln_x[fr0];
       let kz = live_kiln_z[fr0];
-      let ky = ground_y_held(origin, kx, kz);
-      Cinema__kiln_fire_nee_q12(hx, hy, hz, nx, ny, nz, kx, ky, kz, live_kiln_temp_k[fr0], tick)
+      let is_v11 = live_use_v11_props[fr0] != 0;
+      let ky = if is_v11 && live_kiln_y[fr0] != 0 { live_kiln_y[fr0] - 68 } else { ground_y_held(origin, kx, kz) };
+      let kz_eff = if is_v11 { kz + 56 } else { kz };
+      let k0 = Cinema__kiln_fire_nee_q12(hx, hy, hz, nx, ny, nz, kx, ky, kz_eff, live_kiln_temp_k[fr0], tick);
+      let ax = live_anvil_x[fr0];
+      let az = live_anvil_z[fr0];
+      if az > 1100 && abs(hx - ax) < 420 && abs(hz - az) < 420 {
+        let ay = if live_anvil_top_y[fr0] != 0 { live_anvil_top_y[fr0] } else { ground_y_held(origin, ax, az) + 148 };
+        let k1 = Cinema__kiln_fire_nee_q12(hx, hy, hz, nx, ny, nz, ax, ay - 56, az + 56, live_kiln_temp_k[fr0], tick);
+        pack8_i32(lane8_i32(k0, 0) + lane8_i32(k1, 0), lane8_i32(k0, 1) + lane8_i32(k1, 1), lane8_i32(k0, 2) + lane8_i32(k1, 2),
+                  lane8_i32(k0, 3), lane8_i32(k0, 4), lane8_i32(k0, 5), lane8_i32(k0, 6), 0)
+      } else { k0 }
     }
   }
 
@@ -313,22 +332,41 @@ world NorthlightPtSlice {
                                      dx: i32, dy: i32, dz: i32,
                                      near_t: i32, tick: i32,
                                      g_base: fiber8<i32>) -> fiber8<i32> {
-    if live_mode[fr0] == 0 || live_kiln_temp_k[fr0] <= 700 {
+    if live_mode[fr0] == 0 {
       g_base
     } else {
       let g_cid = lane8_i32(g_base, 6);
       let is_direct = (g_cid & 1) != 0;
       let g_ar = lane8_i32(g_base, 3);
-      let br = if is_direct { lane8_i32(g_base, 0) } else { Cinema__mul_hdr_q12(lane8_i32(g_base, 0), Cinema__srgb8_to_lin_q12(g_ar & 255)) };
-      let bg = if is_direct { lane8_i32(g_base, 1) } else { Cinema__mul_hdr_q12(lane8_i32(g_base, 1), Cinema__srgb8_to_lin_q12((g_ar >> 8) & 255)) };
-      let bb = if is_direct { lane8_i32(g_base, 2) } else { Cinema__mul_hdr_q12(lane8_i32(g_base, 2), Cinema__srgb8_to_lin_q12((g_ar >> 16) & 255)) };
-      let kx = live_kiln_x[fr0];
-      let kz = live_kiln_z[fr0];
-      let ky = ground_y_held(origin, kx, kz);
-      let sm = Cinema__kiln_smoke_blend_q12(ox, oy, oz, dx, dy, dz, near_t, kx, ky, kz, live_kiln_temp_k[fr0], tick, br, bg, bb);
-      if lane8_i32(sm, 3) > 0 {
-        pack8_i32(lane8_i32(sm, 0), lane8_i32(sm, 1), lane8_i32(sm, 2), 0, lane8_i32(g_base, 4), near_t, 109, 0)
-      } else { g_base }
+      let br0 = if is_direct { lane8_i32(g_base, 0) } else { Cinema__mul_hdr_q12(lane8_i32(g_base, 0), Cinema__srgb8_to_lin_q12(g_ar & 255)) };
+      let bg0 = if is_direct { lane8_i32(g_base, 1) } else { Cinema__mul_hdr_q12(lane8_i32(g_base, 1), Cinema__srgb8_to_lin_q12((g_ar >> 8) & 255)) };
+      let bb0 = if is_direct { lane8_i32(g_base, 2) } else { Cinema__mul_hdr_q12(lane8_i32(g_base, 2), Cinema__srgb8_to_lin_q12((g_ar >> 16) & 255)) };
+      // Subtle warm dappled morning sunbeams streaming through the misty forest canopy (only outdoors past glass wall!)
+      let sb = if near_t < 0 || near_t > 1600 {
+        Cinema__forest_sunbeams_hdr24(ox, oy, oz, dx, dy, dz, near_t, sun_x(), sun_y(), sun_z(), br0, bg0, bb0)
+      } else { pack8_i32(br0, bg0, bb0, 0, 0, 0, 0, 0) };
+      let has_beam = lane8_i32(sb, 3) > 0;
+      let br1 = lane8_i32(sb, 0);
+      let bg1 = lane8_i32(sb, 1);
+      let bb1 = lane8_i32(sb, 2);
+      if live_kiln_temp_k[fr0] > 700 {
+        let is_v11 = live_use_v11_props[fr0] != 0;
+        let kx = if is_v11 { live_kiln_x[fr0] - 111 } else { live_kiln_x[fr0] };
+        let kz = if is_v11 { live_kiln_z[fr0] + 71 } else { live_kiln_z[fr0] };
+        let ky = if is_v11 && live_kiln_y[fr0] != 0 { live_kiln_y[fr0] + 46 } else { ground_y_held(origin, kx, kz) };
+        let sm = Cinema__kiln_smoke_blend_q12(ox, oy, oz, dx, dy, dz, near_t, kx, ky, kz, live_kiln_temp_k[fr0], tick, br1, bg1, bb1);
+        if lane8_i32(sm, 3) > 0 {
+          pack8_i32(lane8_i32(sm, 0), lane8_i32(sm, 1), lane8_i32(sm, 2), 0, lane8_i32(g_base, 4), near_t, 109, 0)
+        } else {
+          if has_beam && is_direct {
+            pack8_i32(br1, bg1, bb1, 0, lane8_i32(g_base, 4), near_t, g_cid, 0)
+          } else { g_base }
+        }
+      } else {
+        if has_beam && is_direct {
+          pack8_i32(br1, bg1, bb1, 0, lane8_i32(g_base, 4), near_t, g_cid, 0)
+        } else { g_base }
+      }
     }
   }
 
@@ -700,78 +738,187 @@ world NorthlightPtSlice {
     }
   }
 
-  // Sculpted articulated Body21 alien resident grounded on exact Fold Valley terrain bed `gy`.
-  // Pose packing: bits 0..8 = yaw angle (0..511 -> 0..65535), bits 9..11 = stride phase, bits 12..14 = tool kind.
-  step @snapshot trace_live_resident(origin: idx<Valley__Cell>,
-                                     ox: i32, oy: i32, oz: i32,
-                                     dx: i32, dy: i32, dz: i32,
-                                     rx: i32, rz: i32, pose: i32, agent_id: i32,
-                                     t_max: i32, cur: fiber8<i32>) -> fiber8<i32> {
-    if rz < 1100 || ray_hits_box(ox, oy, oz, dx, dy, dz, rx - 140, -340, rz - 140, rx + 140, 460, rz + 140, t_max) == 0 {
+  // Canonical 8-Shard Non-Anthropomorphic `NativeRig` (strictly AGENTS.md Principle 3: ZERO bipedal humanoids,
+  // ZERO faces/eyes/torsos/legs!). Hovering asymmetric constellation around an EMPTY center:
+  //   - Shards 0..3 (kind=20): 4 translucent frosted-quartz beveled sensory plates (spacing shifts with optical_zoom!)
+  //   - Shards 4..7 (kind=21): 4 dark chiseled matte-basalt triangular manipulator/lithophone shards!
+  // Pose packing: bits 0..8 = yaw, bits 9..11 = optical_zoom/chord (0..7), bits 12..14 = mode (0=anvil forge, 1=stream hover, 2=WaveScroll grip).
+  step @snapshot trace_live_nativerig(origin: idx<Valley__Cell>, fr0: idx<Frame>,
+                                      ox: i32, oy: i32, oz: i32,
+                                      dx: i32, dy: i32, dz: i32,
+                                      rx: i32, rz: i32, pose: i32, agent_id: i32,
+                                      t_max: i32, cur: fiber8<i32>) -> fiber8<i32> {
+    if rz < 1100 || ray_hits_box(ox, oy, oz, dx, dy, dz, rx - 300, -320, rz - 300, rx + 300, 640, rz + 300, t_max) == 0 {
       cur
     } else {
-      let gy = ground_y_held(origin, rx, rz);
-      if ray_hits_box(ox, oy, oz, dx, dy, dz, rx - 130, gy - 8, rz - 130, rx + 130, gy + 450, rz + 130, t_max) == 0 {
+      let gy0 = ground_y_held(origin, rx, rz);
+      let bw_r = sample_bed_water_live(origin, fr0, rx, rz);
+      let surf_y = gy0 + lane8_i32(bw_r, 1);
+      // Hover cleanly ABOVE ground or water surface (NEVER shin-deep in water!)
+      let cy_base = surf_y + 280;
+      if ray_hits_box(ox, oy, oz, dx, dy, dz, rx - 280, surf_y + 24, rz - 280, rx + 280, cy_base + 320, rz + 280, t_max) == 0 {
         cur
       } else {
-        let ang = ((pose & 511) << 7) & 65535;
-        let cy = Cinema__cos_q12(ang);
-        let sy = Cinema__sin_q12(ang);
-        let stride = (((pose >> 9) & 7) - 3) * 9;
-        let tool_k = (pose >> 12) & 7;
-        let l_hx = rx + ((-18 * cy) >> 12);
-        let l_hz = rz + ((18 * sy) >> 12);
-        let r_hx = rx + ((18 * cy) >> 12);
-        let r_hz = rz + ((-18 * sy) >> 12);
-        let l_fx = l_hx + ((stride * sy) >> 12);
-        let l_fz = l_hz + ((stride * cy) >> 12);
-        let r_fx = r_hx - ((stride * sy) >> 12);
-        let r_fz = r_hz - ((stride * cy) >> 12);
+        let yaw_base = ((pose & 511) << 7) & 65535;
+        let zoom_q = (pose >> 9) & 7;
+        let mode = (pose >> 12) & 7;
+        let z_sp = 224 + zoom_q * 18;
+        let tick = exposure_tick[fr0];
+        let vib = ((Cinema__sin_q12((tick * 1100 + agent_id * 17000) & 65535) * 6) >> 12);
+        let ax = live_anvil_x[fr0];
+        let az = live_anvil_z[fr0];
+        let ay_top = if live_anvil_top_y[fr0] != 0 { live_anvil_top_y[fr0] } else { ground_y_held(origin, ax, az) + 148 };
+        let scx = live_scroll_x[fr0];
+        let scz = live_scroll_z[fr0];
+        let scy = if live_scroll_y[fr0] != 0 { live_scroll_y[fr0] } else { ground_y_held(origin, scx, scz) + 218 };
 
-        // Articulated slender striding legs (2 capsules), tapered waist + athletic chest cloak (2 capsules), shoulder mantle
-        let h0 = pick_live(cur, Cinema__ray_capsule_q12(ox, oy, oz, dx, dy, dz, l_fx, gy + 10, l_fz, l_hx, gy + 186, l_hz, 15), 12, 0, 96, t_max);
-        let h1 = pick_live(h0,  Cinema__ray_capsule_q12(ox, oy, oz, dx, dy, dz, r_fx, gy + 10, r_fz, r_hx, gy + 186, r_hz, 15), 12, 0, 96, t_max);
-        let h2a = pick_live(h1, Cinema__ray_capsule_q12(ox, oy, oz, dx, dy, dz, rx, gy + 178, rz, rx, gy + 244, rz, 28), 11, agent_id, 210, t_max);
-        let h2 = pick_live(h2a, Cinema__ray_capsule_q12(ox, oy, oz, dx, dy, dz, rx, gy + 246, rz, rx, gy + 318, rz, 34), 11, agent_id, 282, t_max);
-        let l_sx = rx + ((-40 * cy) >> 12);
-        let l_sz = rz + ((40 * sy) >> 12);
-        let r_sx = rx + ((40 * cy) >> 12);
-        let r_sz = rz + ((-40 * sy) >> 12);
-        let h3 = pick_live(h2,  Cinema__ray_capsule_q12(ox, oy, oz, dx, dy, dz, l_sx, gy + 322, l_sz, r_sx, gy + 322, r_sz, 17), 12, 1, 322, t_max);
+        // Compact single 8-shard loop (ONLY ONE Cinema__ray_shard_prism_q12 in the AST -> blazing fast compile & GPU!)
+        let best = repeat(max: 8, st = pack8_i32(lane8_i32(cur, 0), lane8_i32(cur, 1), lane8_i32(cur, 2), lane8_i32(cur, 3), lane8_i32(cur, 4), lane8_i32(cur, 5), lane8_i32(cur, 6), 0)) {
+          let si = lane8_i32(st, 7);
+          let is_quartz = si < 4;
+          // Compute per-shard world position (sx, sy, sz), Euler orientation (syaw, spitch, sroll) & crisp dimensions
+          let sx = if mode == 0 {
+            // Forge Metallurgist: basalt 4,5,6 converge onto anvil hot-iron bar; quartz 0..3 + basalt 7 form hovering halo!
+            if si == 4 { ax - 62 } else { if si == 5 { ax + 4 } else { if si == 6 { ax + 64 }
+            else { if si == 7 { rx + 8 }
+            else { if si == 0 { rx - ((122 * z_sp) >> 8) } else { if si == 1 { rx + ((118 * z_sp) >> 8) }
+            else { if si == 2 { rx - ((76 * z_sp) >> 8) } else { rx + ((78 * z_sp) >> 8) } } } } } } }
+          } else {
+            if mode == 2 {
+              // WaveScroll Scholar: quartz 0..3 grip the 4 open WaveScroll corners; basalt 4..7 hover poised upper-left!
+              if si == 0 { scx - 108 } else { if si == 1 { scx + 108 } else { if si == 2 { scx - 106 } else { if si == 3 { scx + 106 }
+              else { if si == 4 { scx - 196 } else { if si == 5 { scx - 134 } else { if si == 6 { scx - 216 } else { scx - 94 } } } } } } }
+            } else {
+              // Stream/Weir Hydrologist: 8-shard asymmetric orbital constellation hovering cleanly above water!
+              if si == 0 { rx - ((128 * z_sp) >> 8) } else { if si == 1 { rx + ((124 * z_sp) >> 8) }
+              else { if si == 2 { rx - ((66 * z_sp) >> 8) } else { if si == 3 { rx + ((74 * z_sp) >> 8) }
+              else { if si == 4 { rx - 108 } else { if si == 5 { rx + 102 } else { if si == 6 { rx - 24 } else { rx + 36 } } } } } } }
+            }
+          };
+          let sy = if mode == 0 {
+            if si == 4 { ay_top + 46 + vib } else { if si == 5 { ay_top + 52 - vib } else { if si == 6 { ay_top + 48 + vib }
+            else { if si == 7 { cy_base + 162 }
+            else { if si == 0 { cy_base + 54 } else { if si == 1 { cy_base + 78 }
+            else { if si == 2 { cy_base - 18 } else { cy_base + 12 } } } } } } }
+          } else {
+            if mode == 2 {
+              if si == 0 { scy + 92 } else { if si == 1 { scy + 92 } else { if si == 2 { scy - 84 } else { if si == 3 { scy - 84 }
+              else { if si == 4 { scy + 158 + vib } else { if si == 5 { scy + 126 - vib } else { if si == 6 { scy + 62 + vib } else { scy + 186 } } } } } } }
+            } else {
+              if si == 0 { cy_base + 62 } else { if si == 1 { cy_base + 74 }
+              else { if si == 2 { cy_base - 34 } else { if si == 3 { cy_base - 22 }
+              else { if si == 4 { cy_base + 124 + vib } else { if si == 5 { cy_base + 108 - vib } else { if si == 6 { cy_base + 178 } else { cy_base - 76 + vib } } } } } } }
+            }
+          };
+          let sz = if mode == 0 {
+            if si == 4 { az - 10 } else { if si == 5 { az + 14 } else { if si == 6 { az - 8 }
+            else { if si == 7 { rz - 20 }
+            else { if si == 0 { rz - 38 } else { if si == 1 { rz + 32 } else { if si == 2 { rz + 46 } else { rz - 34 } } } } } } }
+          } else {
+            if mode == 2 {
+              if si < 4 { scz - 6 }
+              else { if si == 4 { scz - 22 } else { if si == 5 { scz + 24 } else { if si == 6 { scz - 34 } else { scz + 18 } } } }
+            } else {
+              if si == 0 { rz - 36 } else { if si == 1 { rz + 38 } else { if si == 2 { rz + 54 } else { if si == 3 { rz - 48 }
+              else { if si == 4 { rz + 26 } else { if si == 5 { rz - 28 } else { if si == 6 { rz - 12 } else { rz + 18 } } } } } } }
+            }
+          };
+          let syaw = (yaw_base + si * 7400) & 65535;
+          let spitch = if mode == 0 && (si == 4 || si == 5 || si == 6) { 2800 } else { if is_quartz { 2200 + (si * 1400) } else { 4200 + (si * 2200) } };
+          let sroll = if mode == 0 && si == 4 { 7800 }
+                      else { if mode == 0 && si == 5 { 32768 }
+                      else { if mode == 0 && si == 6 { 57600 }
+                      else { if mode == 2 && si == 0 { 57000 }
+                      else { if mode == 2 && si == 1 { 8500 }
+                      else { if mode == 2 && si == 2 { 41000 }
+                      else { if mode == 2 && si == 3 { 24500 }
+                      else { (si * 9800 + agent_id * 5100) & 65535 } } } } } } };
+          let hx = if is_quartz { 34 } else { 48 };
+          let hy = if is_quartz { 52 } else { 54 };
+          let hz = if is_quartz { 7 } else { 10 };
+          let top_cut = if is_quartz { 156 } else { 236 };
+          let hit_s = Cinema__ray_shard_prism_q12(ox, oy, oz, dx, dy, dz, sx, sy, sz, syaw, spitch, sroll, hx, hy, hz, top_cut);
+          let nt = lane8_i32(hit_s, 0);
+          let ct = lane8_i32(st, 0);
+          let k_s = if is_quartz { 20 } else { 21 };
+          // Pack bevel_q8 into sub_id (bits 0..8) and mode (bits 9..11) for crisp crystal rims & anvil ember under-glow!
+          let sub_p = (lane8_i32(hit_s, 4) & 511) | (mode << 9) | (agent_id << 12);
+          if nt >= 2 && nt < t_max && (ct < 0 || nt < ct) {
+            pack8_i32(nt, k_s, lane8_i32(hit_s, 1), lane8_i32(hit_s, 2), lane8_i32(hit_s, 3), sub_p, lane8_i32(hit_s, 5), si + 1)
+          } else {
+            pack8_i32(ct, lane8_i32(st, 1), lane8_i32(st, 2), lane8_i32(st, 3), lane8_i32(st, 4), lane8_i32(st, 5), lane8_i32(st, 6), si + 1)
+          }
+        };
+        pack8_i32(lane8_i32(best, 0), lane8_i32(best, 1), lane8_i32(best, 2), lane8_i32(best, 3),
+                  lane8_i32(best, 4), lane8_i32(best, 5), lane8_i32(best, 6), 0)
+      }
+    }
+  }
 
-        // Articulated natural gesturing arms (slender sleeves)
-        let l_ex = l_sx + ((-12 * cy + 40 * sy) >> 12);
-        let l_ez = l_sz + ((12 * sy + 40 * cy) >> 12);
-        let r_ex = r_sx + ((12 * cy + 48 * sy) >> 12);
-        let r_ez = r_sz + ((-12 * sy + 48 * cy) >> 12);
-        let h4 = pick_live(h3,  Cinema__ray_capsule_q12(ox, oy, oz, dx, dy, dz, l_sx, gy + 314, l_sz, l_ex, gy + 236, l_ez, 12), 11, agent_id, 276, t_max);
-        let h5 = pick_live(h4,  Cinema__ray_capsule_q12(ox, oy, oz, dx, dy, dz, r_sx, gy + 314, r_sz, r_ex, gy + 244, r_ez, 12), 11, agent_id, 276, t_max);
+  // Carved dark basalt stone anvil + glowing molten 2200K forged hot-iron bar (for Resident 0's converging basalt shards!).
+  step @snapshot trace_live_anvil(origin: idx<Valley__Cell>, fr0: idx<Frame>,
+                                  ox: i32, oy: i32, oz: i32,
+                                  dx: i32, dy: i32, dz: i32,
+                                  t_max: i32, cur: fiber8<i32>) -> fiber8<i32> {
+    let ax = live_anvil_x[fr0];
+    let az = live_anvil_z[fr0];
+    if az < 1100 || ray_hits_box(ox, oy, oz, dx, dy, dz, ax - 180, -340, az - 140, ax + 180, 320, az + 140, t_max) == 0 {
+      cur
+    } else {
+      let gy = ground_y_held(origin, ax, az);
+      let top_y = if live_anvil_top_y[fr0] != 0 { live_anvil_top_y[fr0] } else { gy + 148 };
+      let is_hot = if live_kiln_temp_k[fr0] > 700 { 1 } else { 0 };
+      // Glowing molten forged iron bar resting cleanly on the anvil face (ALWAYS active, even over v11 WBVH2 anvil!)
+      let h_bar = pick_live(cur, ray_box_q12(ox, oy, oz, dx, dy, dz, ax - 54, top_y, az - 14, ax + 54, top_y + 14, az + 14), 23, is_hot, 14, t_max);
+      if live_use_v11_props[fr0] != 0 {
+        h_bar
+      } else {
+        // Carved volcanic basalt stone anvil: flared pedestal + sculpted waist + broad flat face + tapered horn!
+        let h0 = pick_live(h_bar, ray_box_q12(ox, oy, oz, dx, dy, dz, ax - 92, gy - 10, az - 62, ax + 92, gy + 38, az + 62), 21, 512, 24, t_max);
+        let h1 = pick_live(h0,    ray_box_q12(ox, oy, oz, dx, dy, dz, ax - 64, gy + 36, az - 44, ax + 64, top_y - 36, az + 44), 21, 512, 72, t_max);
+        let h2 = pick_live(h1,    ray_box_q12(ox, oy, oz, dx, dy, dz, ax - 108, top_y - 38, az - 52, ax + 104, top_y, az + 52), 21, 512, 136, t_max);
+        pick_live(h2, Cinema__ray_capsule_q12(ox, oy, oz, dx, dy, dz, ax - 104, top_y - 18, az, ax - 166, top_y - 10, az, 16), 21, 512, 132, t_max)
+      }
+    }
+  }
 
-        // Slender neck, sculpted oval alien cranium & jaw, sleek backward-swept occipital crest, dark obsidian-amber eyes
-        let h5n = pick_live(h5, Cinema__ray_capsule_q12(ox, oy, oz, dx, dy, dz, rx, gy + 330, rz, rx, gy + 362, rz, 11), 10, 100, 346, t_max);
-        let h6 = pick_live(h5n, ray_sphere_world_q12(ox, oy, oz, dx, dy, dz, rx, gy + 386, rz, 25), 10, 100, 386, t_max);
-        let c_bx = rx + ((-24 * sy) >> 12);
-        let c_bz = rz + ((-24 * cy) >> 12);
-        let h7 = pick_live(h6,  ray_sphere_world_q12(ox, oy, oz, dx, dy, dz, c_bx, gy + 390, c_bz, 16), 10, 102, 390, t_max);
-        let e1_x = rx + ((-7 * cy + 20 * sy) >> 12);
-        let e1_z = rz + ((7 * sy + 20 * cy) >> 12);
-        let e2_x = rx + ((7 * cy + 20 * sy) >> 12);
-        let e2_z = rz + ((-7 * sy + 20 * cy) >> 12);
-        let h8 = pick_live(h7,  ray_sphere_world_q12(ox, oy, oz, dx, dy, dz, e1_x, gy + 388, e1_z, 3), 10, 101, 388, t_max);
-        let h9 = pick_live(h8,  ray_sphere_world_q12(ox, oy, oz, dx, dy, dz, e2_x, gy + 388, e2_z, 3), 10, 101, 388, t_max);
-
-        // Slender hand-carved hardwood walking/craft staff
-        if tool_k > 0 {
-          let st_x = r_ex + ((8 * sy) >> 12);
-          let st_z = r_ez + ((8 * cy) >> 12);
-          pick_live(h9, Cinema__ray_capsule_q12(ox, oy, oz, dx, dy, dz, st_x, gy + 8, st_z, st_x, gy + 348, st_z, 5), 12, 2, 180, t_max)
-        } else { h9 }
+  // Open hovering cream parchment WaveScroll (with geometric sine-wave & polyhedron ink diagram!) + 3-tier rustic scroll shelf.
+  step @snapshot trace_live_scroll(origin: idx<Valley__Cell>, fr0: idx<Frame>,
+                                   ox: i32, oy: i32, oz: i32,
+                                   dx: i32, dy: i32, dz: i32,
+                                   t_max: i32, cur: fiber8<i32>) -> fiber8<i32> {
+    let scx = live_scroll_x[fr0];
+    let scz = live_scroll_z[fr0];
+    if live_scroll_open[fr0] == 0 || scz < 1100 || ray_hits_box(ox, oy, oz, dx, dy, dz, scx - 160, -300, scz - 140, scx + 360, 480, scz + 240, t_max) == 0 {
+      cur
+    } else {
+      let scy = if live_scroll_y[fr0] != 0 { live_scroll_y[fr0] } else { ground_y_held(origin, scx, scz) + 218 };
+      // Open hovering parchment sheet (facing -Z toward Northlight & terrace) + top & bottom wooden rollers!
+      let h0 = pick_live(cur, ray_box_q12(ox, oy, oz, dx, dy, dz, scx - 84, scy - 78, scz - 4, scx + 84, scy + 78, scz + 4), 22, 0, scy, t_max);
+      let h1 = pick_live(h0,  Cinema__ray_capsule_q12(ox, oy, oz, dx, dy, dz, scx - 98, scy + 84, scz - 2, scx + 98, scy + 84, scz - 2, 12), 16, 2, 84, t_max);
+      let h2 = pick_live(h1,  Cinema__ray_capsule_q12(ox, oy, oz, dx, dy, dz, scx - 98, scy - 84, scz - 2, scx + 98, scy - 84, scz - 2, 12), 16, 2, 24, t_max);
+      if live_use_v11_props[fr0] != 0 {
+        h2
+      } else {
+        // Rustic 3-tier wooden WaveScroll shelf tucked beside the open scroll with rolled cream parchment tubes!
+        let shx = scx + 210;
+        let shz = scz + 82;
+        let shg = ground_y_held(origin, shx, shz);
+        let h3 = pick_live(h2, ray_box_q12(ox, oy, oz, dx, dy, dz, shx - 88, shg - 6, shz - 36, shx - 74, shg + 236, shz + 36), 18, 0, 120, t_max);
+        let h4 = pick_live(h3, ray_box_q12(ox, oy, oz, dx, dy, dz, shx + 74, shg - 6, shz - 36, shx + 88, shg + 236, shz + 36), 18, 0, 120, t_max);
+        let h5 = pick_live(h4, ray_box_q12(ox, oy, oz, dx, dy, dz, shx - 92, shg + 226, shz - 40, shx + 92, shg + 240, shz + 40), 18, 0, 232, t_max);
+        let h6 = pick_live(h5, ray_box_q12(ox, oy, oz, dx, dy, dz, shx - 82, shg + 150, shz - 34, shx + 82, shg + 160, shz + 34), 18, 0, 155, t_max);
+        let h7 = pick_live(h6, ray_box_q12(ox, oy, oz, dx, dy, dz, shx - 82, shg + 76,  shz - 34, shx + 82, shg + 86,  shz + 34), 18, 0, 80, t_max);
+        // Packed rows of rolled cream parchment WaveScrolls resting on all 3 wooden shelves (kind=22, sub=1)
+        let h8 = pick_live(h7, ray_box_q12(ox, oy, oz, dx, dy, dz, shx - 68, shg + 162, shz - 28, shx + 68, shg + 206, shz + 24), 22, 1, 184, t_max);
+        let h9 = pick_live(h8, ray_box_q12(ox, oy, oz, dx, dy, dz, shx - 68, shg + 88,  shz - 28, shx + 68, shg + 132, shz + 24), 22, 1, 110, t_max);
+        pick_live(h9,          ray_box_q12(ox, oy, oz, dx, dy, dz, shx - 68, shg + 14,  shz - 28, shx + 68, shg + 58,  shz + 24), 22, 1, 36, t_max)
       }
     }
   }
 
   // Dry-stacked river-stone beehive charcoal kiln / bloomery furnace with recessed firebox facing -Z toward Northlight.
-  step @snapshot trace_live_kiln(origin: idx<Valley__Cell>,
+  step @snapshot trace_live_kiln(origin: idx<Valley__Cell>, fr0: idx<Frame>,
                                  ox: i32, oy: i32, oz: i32,
                                  dx: i32, dy: i32, dz: i32,
                                  kx: i32, kz: i32, temp_k: i32,
@@ -784,27 +931,32 @@ world NorthlightPtSlice {
         cur
       } else {
         let is_lit = if temp_k > 700 { 1 } else { 0 };
-        // Stepped dry-stacked stone beehive dome + stone chimney flue (spheres + arch boxes = ultra-fast!)
-        let h0 = pick_live(cur, ray_sphere_world_q12(ox, oy, oz, dx, dy, dz, kx, gy + 44, kz, 150), 13, 0, 44, t_max);
-        let h1 = pick_live(h0,  ray_sphere_world_q12(ox, oy, oz, dx, dy, dz, kx, gy + 124, kz, 114), 13, 0, 124, t_max);
-        let h2 = pick_live(h1,  ray_box_q12(ox, oy, oz, dx, dy, dz, kx - 48, gy + 170, kz - 48, kx + 48, gy + 252, kz + 48), 13, 1, 224, t_max);
-        // Stone hearth arch cheeks framing the -Z firebox mouth
-        let h3 = pick_live(h2,  ray_box_q12(ox, oy, oz, dx, dy, dz, kx - 66, gy - 8, kz - 168, kx - 34, gy + 98, kz - 104), 13, 0, 48, t_max);
-        let h4 = pick_live(h3,  ray_box_q12(ox, oy, oz, dx, dy, dz, kx + 34, gy - 8, kz - 168, kx + 66, gy + 98, kz - 104), 13, 0, 48, t_max);
-        let h5 = pick_live(h4,  ray_box_q12(ox, oy, oz, dx, dy, dz, kx - 70, gy + 90, kz - 170, kx + 70, gy + 116, kz - 100), 13, 1, 100, t_max);
-        // Glowing 2200K molten charcoal ember hearth recessed cleanly inside the stone arch (NO white ball on chimney!)
-        pick_live(h5, ray_sphere_world_q12(ox, oy, oz, dx, dy, dz, kx, gy + 44, kz - 134, 38), 14, is_lit, 44, t_max)
+        if live_use_v11_props[fr0] != 0 {
+          // Exact v11 firebox mouth glowing 2200K charred wood-log embers & licking hearth flames!
+          let em_y = if live_kiln_y[fr0] != 0 { live_kiln_y[fr0] } else { gy + 52 };
+          let h_e0 = pick_live(cur, ray_sphere_world_q12(ox, oy, oz, dx, dy, dz, kx, em_y, kz, 34), 14, is_lit, 38, t_max);
+          pick_live(h_e0, ray_sphere_world_q12(ox, oy, oz, dx, dy, dz, kx - 22, em_y + 18, kz + 16, 26), 14, is_lit, 56, t_max)
+        } else {
+          // Stepped dry-stacked river-stone beehive bloomery dome + stone hearth arch cheeks
+          let h_em = pick_live(cur, ray_sphere_world_q12(ox, oy, oz, dx, dy, dz, kx, gy + 38, kz - 124, 34), 14, is_lit, 38, t_max);
+          let h0 = pick_live(h_em, ray_sphere_world_q12(ox, oy, oz, dx, dy, dz, kx, gy + 44, kz, 150), 13, 0, 44, t_max);
+          let h1 = pick_live(h0,   ray_sphere_world_q12(ox, oy, oz, dx, dy, dz, kx, gy + 124, kz, 114), 13, 0, 124, t_max);
+          let h2 = pick_live(h1,   ray_box_q12(ox, oy, oz, dx, dy, dz, kx - 48, gy + 170, kz - 48, kx + 48, gy + 242, kz + 48), 13, 1, 214, t_max);
+          let h3 = pick_live(h2,   ray_box_q12(ox, oy, oz, dx, dy, dz, kx - 66, gy - 8, kz - 162, kx - 34, gy + 94, kz - 102), 13, 0, 48, t_max);
+          let h4 = pick_live(h3,   ray_box_q12(ox, oy, oz, dx, dy, dz, kx + 34, gy - 8, kz - 162, kx + 66, gy + 94, kz - 102), 13, 0, 48, t_max);
+          pick_live(h4,            ray_box_q12(ox, oy, oz, dx, dy, dz, kx - 70, gy + 86, kz - 164, kx + 70, gy + 112, kz - 98), 13, 1, 98, t_max)
+        }
       }
     }
   }
 
-  // Built stone & notched-cedar river weir spanning the creek bed (weir_height > 0).
-  step @snapshot trace_live_weir(origin: idx<Valley__Cell>,
+  // Built organic stone & notched-cedar river weir spanning the creek bed (weir_height > 0).
+  step @snapshot trace_live_weir(origin: idx<Valley__Cell>, fr0: idx<Frame>,
                                  ox: i32, oy: i32, oz: i32,
                                  dx: i32, dy: i32, dz: i32,
                                  wx: i32, wz: i32, wh: i32,
                                  t_max: i32, cur: fiber8<i32>) -> fiber8<i32> {
-    if wh <= 0 || ray_hits_box(ox, oy, oz, dx, dy, dz, wx - 440, -360, wz - 130, wx + 440, 120, wz + 130, t_max) == 0 {
+    if wh <= 0 || live_use_v11_props[fr0] != 0 || ray_hits_box(ox, oy, oz, dx, dy, dz, wx - 440, -360, wz - 130, wx + 440, 120, wz + 130, t_max) == 0 {
       cur
     } else {
       let bw = sample_bed_water(origin, wx, wz);
@@ -813,16 +965,13 @@ world NorthlightPtSlice {
       if ray_hits_box(ox, oy, oz, dx, dy, dz, wx - 460, gy - 40, wz - 120, wx + 460, crest + 72, wz + 120, t_max) == 0 {
         cur
       } else {
-        // Horizontal stacked notched cedar weir logs spanning creek channel (kind=16)
         let h0 = pick_live(cur, Cinema__ray_capsule_q12(ox, oy, oz, dx, dy, dz, wx - 390, crest - 28, wz, wx + 390, crest - 28, wz, 22), 16, 0, 24, t_max);
         let h1 = pick_live(h0,  Cinema__ray_capsule_q12(ox, oy, oz, dx, dy, dz, wx - 400, crest + 4, wz - 12, wx - 84, crest + 4, wz - 10, 21), 16, 0, 52, t_max);
         let h2 = pick_live(h1,  Cinema__ray_capsule_q12(ox, oy, oz, dx, dy, dz, wx + 84, crest + 4, wz - 10, wx + 400, crest + 4, wz - 12, 21), 16, 0, 52, t_max);
-        // Driven vertical timber bracing stakes rising visibly above the weir crest
         let h3 = pick_live(h2,  ray_box_q12(ox, oy, oz, dx, dy, dz, wx - 246, gy - 20, wz - 42, wx - 224, crest + 44, wz - 18), 16, 0, 68, t_max);
         let h4 = pick_live(h3,  ray_box_q12(ox, oy, oz, dx, dy, dz, wx - 94,  gy - 20, wz - 40, wx - 72,  crest + 48, wz - 16), 16, 0, 68, t_max);
         let h5 = pick_live(h4,  ray_box_q12(ox, oy, oz, dx, dy, dz, wx + 72,  gy - 20, wz - 40, wx + 94,  crest + 48, wz - 16), 16, 0, 68, t_max);
         let h6 = pick_live(h5,  ray_box_q12(ox, oy, oz, dx, dy, dz, wx + 224, gy - 20, wz - 42, wx + 246, crest + 44, wz - 18), 16, 0, 68, t_max);
-        // Wet mossy river-stone bank abutments visibly anchoring left & right banks (kind=15)
         let h7 = pick_live(h6,  ray_sphere_world_q12(ox, oy, oz, dx, dy, dz, wx - 385, crest - 14, wz, 76), 15, 0, 32, t_max);
         pick_live(h7, ray_sphere_world_q12(ox, oy, oz, dx, dy, dz, wx + 385, crest - 14, wz, 76), 15, 0, 32, t_max)
       }
@@ -850,32 +999,8 @@ world NorthlightPtSlice {
     }
   }
 
-  // Timber-framed subterranean mine adit (ChunkPager mine_depth > 0) cut into the rising hillside bank.
-  step @snapshot trace_live_mine(origin: idx<Valley__Cell>,
-                                 ox: i32, oy: i32, oz: i32,
-                                 dx: i32, dy: i32, dz: i32,
-                                 mx: i32, mz: i32, mdepth: i32,
-                                 t_max: i32, cur: fiber8<i32>) -> fiber8<i32> {
-    if mdepth <= 0 || ray_hits_box(ox, oy, oz, dx, dy, dz, mx - 240, -320, mz - 200, mx + 240, 420, mz + 240, t_max) == 0 {
-      cur
-    } else {
-      let gy = ground_y_held(origin, mx, mz);
-      if ray_hits_box(ox, oy, oz, dx, dy, dz, mx - 220, gy - 32, mz - 180, mx + 220, gy + 320, mz + 220, t_max) == 0 {
-        cur
-      } else {
-        // Rock headwall berm tucked cleanly BEHIND the dark tunnel portal (NEVER blocking the mine doorway!)
-        let h0 = pick_live(cur, ray_sphere_world_q12(ox, oy, oz, dx, dy, dz, mx, gy + 118, mz + 132, 160), 15, 0, 120, t_max);
-        let h1 = pick_live(h0,  ray_box_q12(ox, oy, oz, dx, dy, dz, mx - 96, gy - 8, mz - 46, mx + 96, gy + 210, mz + 26), 18, 1, 96, t_max);
-        let h2 = pick_live(h1,  ray_box_q12(ox, oy, oz, dx, dy, dz, mx - 122, gy - 12, mz - 72, mx - 90, gy + 228, mz - 32), 18, 0, 110, t_max);
-        let h3 = pick_live(h2,  ray_box_q12(ox, oy, oz, dx, dy, dz, mx + 90,  gy - 12, mz - 72, mx + 122, gy + 228, mz - 32), 18, 0, 110, t_max);
-        let h4 = pick_live(h3,  ray_box_q12(ox, oy, oz, dx, dy, dz, mx - 144, gy + 210, mz - 78, mx + 144, gy + 248, mz - 24), 18, 0, 228, t_max);
-        pick_live(h4, ray_sphere_world_q12(ox, oy, oz, dx, dy, dz, mx - 148, gy + 22, mz - 88, 38), 18, 2, 24, t_max)
-      }
-    }
-  }
-
   // Master primary-ray dispatcher for live NorthlightLiving.Wrela entities (zero cost when live_mode == 0!).
-  // Uses compact 3-iteration loop over the 3 Body21 residents so AST stays tiny & compiles in milliseconds!
+  // Uses compact 3-iteration loop over the 3 canonical 8-shard NativeRig residents (ZERO bipedal humanoids!).
   step @snapshot trace_live_entities(origin: idx<Valley__Cell>, fr0: idx<Frame>,
                                      ox: i32, oy: i32, oz: i32,
                                      dx: i32, dy: i32, dz: i32, t_max: i32) -> fiber8<i32> {
@@ -887,18 +1012,19 @@ world NorthlightPtSlice {
         let rx = if idx_a == 0 { live_a0_x[fr0] } else { if idx_a == 1 { live_a1_x[fr0] } else { live_a2_x[fr0] } };
         let rz = if idx_a == 0 { live_a0_z[fr0] } else { if idx_a == 1 { live_a1_z[fr0] } else { live_a2_z[fr0] } };
         let rp = if idx_a == 0 { live_a0_pose[fr0] } else { if idx_a == 1 { live_a1_pose[fr0] } else { live_a2_pose[fr0] } };
-        let nxt = trace_live_resident(origin, ox, oy, oz, dx, dy, dz, rx, rz, rp, idx_a, t_max, st);
+        let nxt = trace_live_nativerig(origin, fr0, ox, oy, oz, dx, dy, dz, rx, rz, rp, idx_a, t_max, st);
         pack8_i32(lane8_i32(nxt, 0), lane8_i32(nxt, 1), lane8_i32(nxt, 2), lane8_i32(nxt, 3),
                   lane8_i32(nxt, 4), lane8_i32(nxt, 5), lane8_i32(nxt, 6), idx_a + 1)
       };
-      let c4 = trace_live_kiln(origin, ox, oy, oz, dx, dy, dz, live_kiln_x[fr0], live_kiln_z[fr0], live_kiln_temp_k[fr0], t_max, c_res);
-      let c5 = trace_live_weir(origin, ox, oy, oz, dx, dy, dz, live_weir_x[fr0], live_weir_z[fr0], live_weir_height[fr0], t_max, c4);
-      let c6 = trace_live_stump_log(origin, ox, oy, oz, dx, dy, dz, live_stump_x[fr0], live_stump_z[fr0], live_felled_bits[fr0], t_max, c5);
-      trace_live_mine(origin, ox, oy, oz, dx, dy, dz, live_mine_x[fr0], live_mine_z[fr0], live_mine_depth[fr0], t_max, c6)
+      let c4 = trace_live_kiln(origin, fr0, ox, oy, oz, dx, dy, dz, live_kiln_x[fr0], live_kiln_z[fr0], live_kiln_temp_k[fr0], t_max, c_res);
+      let c5 = trace_live_anvil(origin, fr0, ox, oy, oz, dx, dy, dz, t_max, c4);
+      let c6 = trace_live_scroll(origin, fr0, ox, oy, oz, dx, dy, dz, t_max, c5);
+      let c7 = trace_live_weir(origin, fr0, ox, oy, oz, dx, dy, dz, live_weir_x[fr0], live_weir_z[fr0], live_weir_height[fr0], t_max, c6);
+      trace_live_stump_log(origin, ox, oy, oz, dx, dy, dz, live_stump_x[fr0], live_stump_z[fr0], live_felled_bits[fr0], t_max, c7)
     }
   }
 
-  // Ultra-fast shadow occlusion check for live entities (single sphere-column check per entity -> tiny AST!).
+  // Ultra-fast shadow occlusion check for hovering NativeRig constellations & craft structures.
   step ray_hits_col(ox: i32, oy: i32, oz: i32, dx: i32, dy: i32, dz: i32,
                     cx: i32, cy0: i32, cy1: i32, cz: i32, r: i32) -> i32 {
     let t = ((cx - ox) * dx + (((cy0 + cy1) >> 1) - oy) * dy + (cz - oz) * dz) >> 12;
@@ -926,9 +1052,10 @@ world NorthlightPtSlice {
         } else {
           let rx = if i == 0 { live_a0_x[fr0] } else { if i == 1 { live_a1_x[fr0] } else { live_a2_x[fr0] } };
           let rz = if i == 0 { live_a0_z[fr0] } else { if i == 1 { live_a1_z[fr0] } else { live_a2_z[fr0] } };
+          // Hovering shadow band strictly above ground/water (gy+160..gy+440) -> authentic floating shard shadows!
           let h = if rz > 1100 {
             let gy = ground_y_held(origin, rx, rz);
-            ray_hits_col(ox, oy, oz, dx, dy, dz, rx, gy, gy + 420, rz, 52)
+            ray_hits_col(ox, oy, oz, dx, dy, dz, rx, gy + 160, gy + 440, rz, 86)
           } else { 0 };
           (h << 2) | (i + 1)
         }
@@ -937,24 +1064,24 @@ world NorthlightPtSlice {
         1
       } else {
         let kx = live_kiln_x[fr0]; let kz = live_kiln_z[fr0];
-        let ok = if kz > 1100 {
+        let ok = if kz > 1100 && live_use_v11_props[fr0] == 0 {
           let gy = ground_y_held(origin, kx, kz);
           ray_hits_col(ox, oy, oz, dx, dy, dz, kx, gy, gy + 240, kz, 145)
         } else { 0 };
         if ok != 0 {
           1
         } else {
-          let mx = live_mine_x[fr0]; let mz = live_mine_z[fr0];
-          if live_mine_depth[fr0] > 0 {
-            let gy = ground_y_held(origin, mx, mz);
-            ray_hits_col(ox, oy, oz, dx, dy, dz, mx, gy, gy + 240, mz, 130)
+          let ax = live_anvil_x[fr0]; let az = live_anvil_z[fr0];
+          if az > 1100 && live_use_v11_props[fr0] == 0 {
+            let gy = ground_y_held(origin, ax, az);
+            ray_hits_col(ox, oy, oz, dx, dy, dz, ax, gy, gy + 150, az, 96)
           } else { 0 }
         }
       }
     }
   }
 
-  // Ultra-fast reflection proxy for emerald river reflections (reflects residents & glowing 2200K kiln cleanly!).
+  // Ultra-fast reflection proxy for emerald river reflections (reflects hovering basalt/quartz shards, WaveScroll & glowing kiln!).
   step @snapshot trace_live_reflection(origin: idx<Valley__Cell>, fr0: idx<Frame>,
                                        ox: i32, oy: i32, oz: i32,
                                        dx: i32, dy: i32, dz: i32, t_max: i32) -> fiber8<i32> {
@@ -967,19 +1094,26 @@ world NorthlightPtSlice {
         let rz = if i == 0 { live_a0_z[fr0] } else { if i == 1 { live_a1_z[fr0] } else { live_a2_z[fr0] } };
         let nxt = if rz > 1100 {
           let gy = ground_y_held(origin, rx, rz);
-          let a = pick_live(st, ray_sphere_world_q12(ox, oy, oz, dx, dy, dz, rx, gy + 240, rz, 64), 11, i, 240, t_max);
-          pick_live(a, ray_sphere_world_q12(ox, oy, oz, dx, dy, dz, rx, gy + 388, rz, 34), 10, 100, 388, t_max)
+          // Hovering frosted-quartz & basalt shard reflection orbs around empty center (NEVER standing in water!)
+          let a = pick_live(st, ray_sphere_world_q12(ox, oy, oz, dx, dy, dz, rx - 82, gy + 320, rz, 38), 20, 128, 320, t_max);
+          pick_live(a,          ray_sphere_world_q12(ox, oy, oz, dx, dy, dz, rx + 76, gy + 360, rz, 42), 21, 128, 360, t_max)
         } else { st };
         pack8_i32(lane8_i32(nxt, 0), lane8_i32(nxt, 1), lane8_i32(nxt, 2), lane8_i32(nxt, 3),
                   lane8_i32(nxt, 4), lane8_i32(nxt, 5), lane8_i32(nxt, 6), i + 1)
       };
       let kx = live_kiln_x[fr0]; let kz = live_kiln_z[fr0];
-      if kz > 1100 {
-        let gk = ground_y_held(origin, kx, kz);
+      let c_k = if kz > 1100 {
+        let is_v11 = live_use_v11_props[fr0] != 0;
+        let gk = if is_v11 && live_kiln_y[fr0] != 0 { live_kiln_y[fr0] } else { ground_y_held(origin, kx, kz) + 44 };
+        let kz_r = if is_v11 { kz } else { kz - 124 };
         let is_lit = if live_kiln_temp_k[fr0] > 700 { 1 } else { 0 };
-        let k0 = pick_live(c_res, ray_sphere_world_q12(ox, oy, oz, dx, dy, dz, kx, gk + 80, kz, 140), 13, 0, 80, t_max);
-        pick_live(k0, ray_sphere_world_q12(ox, oy, oz, dx, dy, dz, kx, gk + 52, kz - 132, 46), 14, is_lit, 52, t_max)
-      } else { c_res }
+        pick_live(c_res, ray_sphere_world_q12(ox, oy, oz, dx, dy, dz, kx, gk, kz_r, 42), 14, is_lit, 44, t_max)
+      } else { c_res };
+      let scx = live_scroll_x[fr0]; let scz = live_scroll_z[fr0];
+      if live_scroll_open[fr0] != 0 && scz > 1100 {
+        let scy = if live_scroll_y[fr0] != 0 { live_scroll_y[fr0] } else { ground_y_held(origin, scx, scz) + 218 };
+        pick_live(c_k, ray_box_q12(ox, oy, oz, dx, dy, dz, scx - 84, scy - 78, scz - 6, scx + 84, scy + 78, scz + 6), 22, 0, scy, t_max)
+      } else { c_k }
     }
   }
 
@@ -1469,8 +1603,8 @@ world NorthlightPtSlice {
       pre_wet
     };
     let bump_s = if !use_pbr { 0 }
-                 else { if is_study_oak { 52 }
-                 else { if is_study_slab { 28 }
+                 else { if is_study_oak { 68 }
+                 else { if is_study_slab { 42 }
                  else { if mat_id == 20 { 68 }
                  else { if is_rock || is_nurse_log { 104 } else { 96 } } } } };
     let np = if bump_s > 0 { perturb_normal_pbr_q12(nx0, ny0, nz0, lane8_i32(pbr, 4), lane8_i32(pbr, 5), bump_s) }
@@ -1551,7 +1685,7 @@ world NorthlightPtSlice {
           let slate_pack = Cinema__study_slate_mortar_v10(
             lane8_i32(pbr, 0), lane8_i32(pbr, 1), lane8_i32(pbr, 2),
             lane8_i32(pbr, 3), lane8_i32(pbr, 6), px, pz);
-          let np = perturb_normal_pbr_q12(nx, ny, nz, lane8_i32(pbr, 4), lane8_i32(pbr, 5), 24);
+          let np = perturb_normal_pbr_q12(nx, ny, nz, lane8_i32(pbr, 4), lane8_i32(pbr, 5), 36);
           pack8_i32(slate_pack,
                     lane8_i32(np, 0), lane8_i32(np, 1), lane8_i32(np, 2), 0, 24, 0, 224)
         } else {
@@ -1575,37 +1709,55 @@ world NorthlightPtSlice {
     let loc_y = lane8_i32(hit_live, 6);
     let u_q12 = (px * 12 + py * 4) & 4095;
     let v_q12 = (pz * 12 + py * 8) & 4095;
-    if kind == 10 {
-      // Sculpted alien resident natural warm olive-slate skin, swept occipital crest, and subtle dark amber eyes!
-      if sub == 101 {
-        pack8_i32(48 | (34 << 8) | (24 << 16) | (32 << 24), nx0, ny0, nz0, 1, 31, 0, 255)
-      } else {
-        let grain = (Cinema__vnoise2_q8(px << 1, py << 1) - 128) >> 4;
-        let crest_shift = if sub == 102 { -14 } else { 0 };
-        let r = clamp(104 + grain + crest_shift, 72, 144);
-        let g = clamp(108 + grain + (crest_shift >> 1), 76, 148);
-        let b = clamp(98 + grain, 68, 138);
-        pack8_i32(r | (g << 8) | (b << 16) | (124 << 24), nx0, ny0, nz0, 0, 30, 0, 240)
-      }
+    if kind == 20 {
+      // Translucent frosted-quartz sensory plate fallback albedo (for reflections; primary rays use full Snell+frost!)
+      let bev = sub & 511;
+      let r = clamp(188 + (bev >> 2), 160, 248);
+      let g = clamp(202 + (bev >> 2), 174, 252);
+      let b = clamp(212 + (bev >> 2), 184, 255);
+      pack8_i32(r | (g << 8) | (b << 16) | (64 << 24), nx0, ny0, nz0, 1, 30, 0, 255)
     } else {
-      if kind == 11 {
-        // Desaturated Pacific Northwest natural dyed woven wool/linen cloak (0=storm-indigo, 1=cedar-ochre, 2=moss-sage)
-        let weave = ((Cinema__vnoise2_q8(px << 2, py << 2) - 128) >> 4) + (((px ^ py) & 3) - 1);
-        let r = clamp((if sub == 0 { 44 } else { if sub == 1 { 98 } else { 48 } }) + weave, 22, 148);
-        let g = clamp((if sub == 0 { 56 } else { if sub == 1 { 58 } else { 66 } }) + weave, 22, 124);
-        let b = clamp((if sub == 0 { 68 } else { if sub == 1 { 38 } else { 50 } }) + weave, 20, 116);
-        pack8_i32(r | (g << 8) | (b << 16) | (212 << 24), nx0, ny0, nz0, 0, 32, 0, 232)
+      if kind == 21 {
+        // Dark chiseled matte volcanic basalt shards (sub < 512) & carved basalt stone anvil (sub == 512)
+        let bev = if sub < 512 { sub & 255 } else { 0 };
+        let pbr = sample_pbr_v7(pbr_a, use_ext, 5, (px * 16) & 4095, (pz * 16 + py * 12) & 4095);
+        let grain = ((lane8_i32(pbr, 0) - 110) >> 3) + ((Cinema__vnoise2_q8(px << 2, py << 2) - 128) >> 4);
+        let rim = (bev * 28) >> 8;
+        let r = clamp(34 + grain + rim, 18, 96);
+        let g = clamp(36 + grain + rim, 20, 98);
+        let b = clamp(40 + grain + rim, 22, 104);
+        let ro = clamp(184 - (bev >> 1), 96, 224);
+        let np = perturb_normal_pbr_q12(nx0, ny0, nz0, lane8_i32(pbr, 4), lane8_i32(pbr, 5), 56);
+        pack8_i32(r | (g << 8) | (b << 16) | (ro << 24),
+                  lane8_i32(np, 0), lane8_i32(np, 1), lane8_i32(np, 2), 0, 31, 0, 232)
       } else {
-        if kind == 12 {
-          // Resident dark leather boots/wraps (sub=0), muted wool shoulder mantle (sub=1), carved weathered wood staff (sub=2)
-          let n = (Cinema__vnoise2_q8(px << 1, py << 1) - 128) >> 4;
-          let r = clamp((if sub == 1 { 108 } else { if sub == 2 { 86 } else { 38 } }) + n, 18, 148);
-          let g = clamp((if sub == 1 { 82 } else { if sub == 2 { 64 } else { 40 } }) + n, 18, 120);
-          let b = clamp((if sub == 1 { 54 } else { if sub == 2 { 44 } else { 38 } }) + n, 16, 88);
-          let ro = if sub == 2 { 156 } else { 208 };
-          pack8_i32(r | (g << 8) | (b << 16) | (ro << 24), nx0, ny0, nz0, 0, 33, 0, 224)
+        if kind == 22 {
+          // Open hovering cream parchment WaveScroll (sub=0, with geometric sine-wave & polyhedron ink!) or rolled shelf scrolls (sub=1)
+          let grain = (Cinema__vnoise2_q8(px << 1, py << 1) - 128) >> 4;
+          let ink = if sub == 0 {
+            let scx = live_scroll_x[fr0];
+            let u_s = clamp(((px - (scx - 84)) * 256) / 168, 0, 256);
+            let v_s = clamp(((py - (loc_y - 78)) * 256) / 156, 0, 256);
+            Cinema__wavescroll_ink_q8(u_s, v_s)
+          } else {
+            // Stacked rolled parchment cylinder crevices on the 3-tier rustic shelf!
+            if ((px + py) & 15) < 3 { 148 } else { 0 }
+          };
+          let inv_i = 256 - ink;
+          let r = clamp((((218 + grain) * inv_i + 54 * ink) >> 8), 28, 240);
+          let g = clamp((((200 + grain) * inv_i + 42 * ink) >> 8), 22, 226);
+          let b = clamp((((164 + grain) * inv_i + 30 * ink) >> 8), 16, 196);
+          pack8_i32(r | (g << 8) | (b << 16) | (196 << 24), nx0, ny0, nz0, 0, 32, 0, 244)
         } else {
-          if kind == 14 {
+          if kind == 23 {
+            // Glowing molten 2200K forged hot-iron bar on the carved stone anvil (sub=1 -> emissive, sub=0 -> cold dark forged steel!)
+            if sub != 0 {
+              pack8_i32(255 | (118 << 8) | (24 << 16) | (64 << 24), nx0, ny0, nz0, 8, 34, 0, 255)
+            } else {
+              pack8_i32(58 | (60 << 8) | (64 << 16) | (112 << 24), nx0, ny0, nz0, 1, 33, 0, 220)
+            }
+          } else {
+            if kind == 14 {
             // Kiln firebox hearth: glowing 2200K incandescent embers (sub=1 -> emissive bit 3!) or cold charcoal ash (sub=0)
             if sub != 0 {
               pack8_i32(255 | (148 << 8) | (42 << 16) | (48 << 24), nx0, ny0, nz0, 8, 34, 0, 255)
@@ -1683,6 +1835,61 @@ world NorthlightPtSlice {
         }
       }
     }
+    }
+  }
+
+  // Real physical Snell/rough-dielectric transmission + internal milky frost scatter + sparkling bevel edge highlights
+  // for canonical NativeRig frosted-quartz sensory plates (kind == 20)!
+  step @snapshot shade_frosted_quartz_hdr24(origin: idx<Valley__Cell>, pbr_a: idx<Pbr__Texel>,
+                                            gi0: idx<GiCell>, fr0: idx<Frame>,
+                                            px: i32, py: i32,
+                                            hx: i32, hy: i32, hz: i32,
+                                            dx: i32, dy: i32, dz: i32,
+                                            lamp_p: i32, tick: i32, use_ext: i32,
+                                            hit_live: fiber8<i32>) -> fiber8<i32> {
+    let nx = lane8_i32(hit_live, 2);
+    let ny = lane8_i32(hit_live, 3);
+    let nz = lane8_i32(hit_live, 4);
+    let bev = lane8_i32(hit_live, 5) & 255;
+    let thick = clamp(lane8_i32(hit_live, 6), 4, 96);
+    let u2 = Cinema__lds_sobol_u16(px, py, 0, 2);
+    let u3 = Cinema__lds_sobol_u16(px, py, 0, 3);
+    // Exact Snell refraction into quartz (IOR n=1.54 -> eta = 2660 Q12) + subtle micro-frost scatter jitter
+    let sn = Cinema__snell_refract_q12(dx, dy, dz, nx, ny, nz, 2660);
+    let cos_i = lane8_i32(sn, 4);
+    let jx = ((u2 - 32768) >> 7);
+    let jy = ((u3 - 32768) >> 7);
+    let tdx_r = lane8_i32(sn, 0) + jx;
+    let tdy_r = lane8_i32(sn, 1) + jy;
+    let tdz_r = lane8_i32(sn, 2) - (jx >> 1);
+    let tlen = max(1, Cinema__norm_len_q12(tdx_r, tdy_r, tdz_r));
+    let tdx = (tdx_r << 12) / tlen;
+    let tdy = (tdy_r << 12) / tlen;
+    let tdz = (tdz_r << 12) / tlen;
+    // Trace real background forest/sky/river glowing THROUGH the frosted-quartz shard!
+    let bg = trace_radiance_hdr24(origin, pbr_a, gi0, fr0, hx + ((dx * 20) >> 12), hy + ((dy * 20) >> 12), hz + ((dz * 20) >> 12), tdx, tdy, tdz, 16384, lamp_p, tick, 0, use_ext);
+    let rv = Cinema__reflect_q12(dx, dy, dz, nx, ny, nz);
+    let refl = trace_radiance_hdr24(origin, pbr_a, gi0, fr0, hx + (nx >> 8), hy + (ny >> 8), hz + (nz >> 8), lane8_i32(rv, 0), lane8_i32(rv, 1), lane8_i32(rv, 2), 16384, lamp_p, tick, 0, use_ext);
+    // Fresnel dielectric reflectance (F0=188 Q12 for quartz) + crisp GGX solar glint
+    let fres = clamp(Cinema__fresnel_schlick_q12(cos_i, 188) + (bev * 5), 220, 2700);
+    let ggx = min(2400, Cinema__ggx_brdf_spec_q12(nx, ny, nz, 0 - dx, 0 - dy, 0 - dz, sun_x(), sun_y(), sun_z(), 38, 240));
+    // Authentic semi-transparent frosted-quartz optics: soft forest light glows THROUGH the crystal interior
+    // while internal frost veins & bright sunlit chamfered edge bevels catch razor-crisp crystal highlights!
+    let frost_n = Cinema__fbm2_q8(hx << 2, hy << 2);
+    let frost_w = clamp(48 + (thick >> 1) + ((frost_n - 128) >> 2), 34, 112);
+    let sun_back = clamp(112 + ((dx * sun_x() + dy * sun_y() + dz * sun_z()) >> 5), 48, 256);
+    let milk_r = 960 + ((sun_back * 640) >> 8) + (bev * 26);
+    let milk_g = 1040 + ((sun_back * 680) >> 8) + (bev * 28);
+    let milk_b = 1140 + ((sun_back * 640) >> 8) + (bev * 30);
+    let trans_w = 256 - frost_w;
+    let body_r = ((lane8_i32(bg, 0) * trans_w) >> 8) + ((milk_r * frost_w) >> 8);
+    let body_g = ((lane8_i32(bg, 1) * trans_w) >> 8) + ((milk_g * frost_w) >> 8);
+    let body_b = ((lane8_i32(bg, 2) * trans_w) >> 8) + ((milk_b * frost_w) >> 8);
+    let inv_f = 4096 - fres;
+    let out_r = Cinema__mul_hdr_q12(body_r, inv_f) + Cinema__mul_hdr_q12(lane8_i32(refl, 0), fres) + Cinema__mul_hdr_q12(sun_rad_r(), ggx);
+    let out_g = Cinema__mul_hdr_q12(body_g, inv_f) + Cinema__mul_hdr_q12(lane8_i32(refl, 1), fres) + Cinema__mul_hdr_q12(sun_rad_g(), ggx);
+    let out_b = Cinema__mul_hdr_q12(body_b, inv_f) + Cinema__mul_hdr_q12(lane8_i32(refl, 2), fres) + Cinema__mul_hdr_q12(sun_rad_b(), ggx);
+    pack8_i32(out_r, out_g, out_b, Cinema__pack_norm_q9(nx, ny, nz), 0, 0, 0, 0)
   }
 
   // =========================================================================
@@ -2337,15 +2544,21 @@ world NorthlightPtSlice {
           pack8_i32(lane8_i32(ff, 0), lane8_i32(ff, 1), lane8_i32(ff, 2),
                     0, Cinema__pack_norm_q9(0, 4096, 0), near_t, 103, 0)
         } else {
-          let is_wbvh = hit_src == 1 || hit_src == 2;
-          let wbvh_bank = if hit_src == 2 { 1 } else { 0 };
-          let wbvh_hit = if hit_src == 2 { hit_b1 } else { hit_b0 };
-          let surf = if hit_src == 6 { eval_live_entity_surface(origin, pbr_a, use_ext, fr0, hit_live, hx, hy, hz) }
-                     else { if is_wbvh { eval_wbvh_surface(origin, pbr_a, use_ext, wbvh_bank, wbvh_hit, hx, hy, hz) }
-                     else { if hit_src == 5 { eval_analytic_arch_surface(pbr_a, use_ext, arch_kind, lane8_i32(hit_arch, 2), lane8_i32(hit_arch, 3), lane8_i32(hit_arch, 4), hy, hz) }
-                     else { if hit_src == 3 { eval_study_sdf_surface(pbr_a, use_ext, hx, hy, hz) }
-                     else { eval_terrain_surface(origin, pbr_a, use_ext, hx, hy, hz) } } } };
-          shade_solid_gbuf(origin, pbr_a, gi0, fr0, px, py, hx, hy, hz, dx, dy, dz, near_t, hit_src, lamp_p, tick, use_ext, surf)
+          if hit_src == 6 && lane8_i32(hit_live, 1) == 20 {
+            let qz = shade_frosted_quartz_hdr24(origin, pbr_a, gi0, fr0, px, py, hx, hy, hz, dx, dy, dz, lamp_p, tick, use_ext, hit_live);
+            pack8_i32(lane8_i32(qz, 0), lane8_i32(qz, 1), lane8_i32(qz, 2),
+                      0, lane8_i32(qz, 3), near_t, 111, 0)
+          } else {
+            let is_wbvh = hit_src == 1 || hit_src == 2;
+            let wbvh_bank = if hit_src == 2 { 1 } else { 0 };
+            let wbvh_hit = if hit_src == 2 { hit_b1 } else { hit_b0 };
+            let surf = if hit_src == 6 { eval_live_entity_surface(origin, pbr_a, use_ext, fr0, hit_live, hx, hy, hz) }
+                       else { if is_wbvh { eval_wbvh_surface(origin, pbr_a, use_ext, wbvh_bank, wbvh_hit, hx, hy, hz) }
+                       else { if hit_src == 5 { eval_analytic_arch_surface(pbr_a, use_ext, arch_kind, lane8_i32(hit_arch, 2), lane8_i32(hit_arch, 3), lane8_i32(hit_arch, 4), hy, hz) }
+                       else { if hit_src == 3 { eval_study_sdf_surface(pbr_a, use_ext, hx, hy, hz) }
+                       else { eval_terrain_surface(origin, pbr_a, use_ext, hx, hy, hz) } } } };
+            shade_solid_gbuf(origin, pbr_a, gi0, fr0, px, py, hx, hy, hz, dx, dy, dz, near_t, hit_src, lamp_p, tick, use_ext, surf)
+          }
         }
       }
     };
