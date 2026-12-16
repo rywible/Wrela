@@ -1196,4 +1196,167 @@ module CinemaFilm {
     let ao_c = clamp(96 + ((clamp(ao_tex_q8, 0, 255) * 160) >> 8), 96, 256);
     clamp((ao_c * sky_h) >> 8, 92, 256)
   }
+
+  // --- 12. Phase 42 v8: PNW Color Science, 15-35 cm Wet Capillary Waterlines & Calibrated Study PBR ---
+
+  // Calibrated Pacific Northwest foliage backlit golden-olive chlorophyll transmission (ZERO neon acid-green!).
+  // Returns fiber8 [sss_r_q12, sss_g_q12, sss_b_q12, 0, 0, 0, 0, 0].
+  step foliage_sss_pnw_q12(dx_q12: i32, dy_q12: i32, dz_q12: i32,
+                           nx_q12: i32, ny_q12: i32, nz_q12: i32,
+                           sx_q12: i32, sy_q12: i32, sz_q12: i32,
+                           sun_r: i32, sun_g: i32, sun_b: i32,
+                           occluded: i32) -> fiber8<i32> {
+    let v_dot_l = clamp((dx_q12 * sx_q12 + dy_q12 * sy_q12 + dz_q12 * sz_q12) >> 12, 0, 4096);
+    let fwd2 = (v_dot_l * v_dot_l) >> 12;
+    let ndl = (nx_q12 * sx_q12 + ny_q12 * sy_q12 + nz_q12 * sz_q12) >> 12;
+    let back_wrap = clamp((1024 - ndl) >> 1, 0, 2048);
+    let vis_w = if occluded == 0 { 256 } else { 44 };
+    let gain = ((((back_wrap * 124) >> 8) + ((fwd2 * 184) >> 8)) * vis_w) >> 8;
+    // Authentic warm golden-olive needle/leaf transmission (low saturation, deep natural woodland glow)
+    let sr = mul_hdr_q12(sun_r, (gain * 144) >> 8);
+    let sg = mul_hdr_q12(sun_g, (gain * 172) >> 8);
+    let sb = mul_hdr_q12(sun_b, (gain * 42) >> 8);
+    pack8_i32(sr, sg, sb, 0, 0, 0, 0, 0)
+  }
+
+  // Deep desaturated Pacific Northwest foliage color science calibration (eliminates neon acid-green!)
+  // + realistic waxy cuticle roughness (86..118) for subtle sunlit specular glints on needles & leaves.
+  // mat_id: 2=AlderLeaf, 4=SpruceNeedle, 7=SwordFern, 8=RiparianSedge, 23=UnderstoryShrubLeaf, 25=SaplingNeedle.
+  step pnw_foliage_albedo_pack(base_alb_rough: i32, mat_id: i32,
+                               wx: i32, wy: i32, wz: i32, prim_id: i32) -> i32 {
+    let r0 = base_alb_rough & 255;
+    let g0 = (base_alb_rough >> 8) & 255;
+    let b0 = (base_alb_rough >> 16) & 255;
+    let var_n = (vnoise2_q8((wx * 3 + wz * 5) << 1, (wy * 5 - wz * 3) << 1) - 128) >> 3;
+    let prim_v = (hash2(prim_id * 17 + 11, (wx >> 5) * 31 + (wz >> 5) * 19) - 128) >> 4;
+    // Target authentic PNW species albedos (linear-calibrated sRGB8, deep desaturated forest tones, readable in canopy shade):
+    //   SpruceNeedle(4): deep blue-spruce (34, 58, 34)
+    //   AlderLeaf(2): muted Pacific olive-sage (52, 74, 36)
+    //   SwordFern(7): rich woodland olive-fern (46, 68, 32)
+    //   RiparianSedge(8): muted olive-straw sedge (64, 76, 40)
+    //   UnderstoryShrubLeaf(23): deep salal/vine-maple olive-bronze (54, 66, 34)
+    //   SaplingNeedle(25): fresh young Sitka pine (42, 66, 34)
+    let tr = if mat_id == 4 { 34 } else { if mat_id == 2 { 52 } else { if mat_id == 7 { 46 }
+             else { if mat_id == 8 { 64 } else { if mat_id == 23 { 54 } else { 42 } } } } };
+    let tg = if mat_id == 4 { 58 } else { if mat_id == 2 { 74 } else { if mat_id == 7 { 68 }
+             else { if mat_id == 8 { 76 } else { if mat_id == 23 { 66 } else { 66 } } } } };
+    let tb = if mat_id == 4 { 34 } else { if mat_id == 2 { 36 } else { if mat_id == 7 { 32 }
+             else { if mat_id == 8 { 40 } else { if mat_id == 23 { 34 } else { 34 } } } } };
+    // Preserve 35% of per-vertex/species asset tint while pulling neon chroma cleanly into PNW gamut
+    let rb = ((r0 * 88) + (tr * 168)) >> 8;
+    let gb = ((g0 * 80) + (tg * 176)) >> 8;
+    let bb = ((b0 * 96) + (tb * 160)) >> 8;
+    // Desaturate any residual high-chroma lime excess (cap g - max(r,b) cleanly!)
+    let lum = (rb * 77 + gb * 150 + bb * 29) >> 8;
+    let r_cal = clamp(lum + (((rb - lum) * 196) >> 8) + var_n + prim_v, 10, 128);
+    let g_cal = clamp(lum + (((gb - lum) * 184) >> 8) + var_n + prim_v, 14, 136);
+    let b_cal = clamp(lum + (((bb - lum) * 192) >> 8) + (var_n >> 1), 8, 96);
+    // Waxy Pacific Northwest leaf/needle cuticle roughness (spruce/salal waxier than dry sedge)
+    let ro_cal = if mat_id == 4 || mat_id == 23 { 88 } else { if mat_id == 2 || mat_id == 7 { 96 } else { 112 } };
+    r_cal | (g_cal << 8) | (b_cal << 16) | (ro_cal << 24)
+  }
+
+  // Physical dark wet capillary waterline climbing 15-35 cm (40..92 Q8m) up porous rocks, cobbles,
+  // nurse logs, snags & eroded riverbanks with organic capillary pore-wick height variation.
+  step wet_capillary_q8(py_q8: i32, water_surf_q8: i32, wx: i32, wz: i32, has_water_near: i32) -> i32 {
+    if has_water_near == 0 {
+      0
+    } else {
+      let h_above = py_q8 - water_surf_q8;
+      if h_above <= 0 {
+        256
+      } else {
+        // Organic capillary wick ceiling: 18-35 cm (46..90 Q8m) driven by surface pore/crevice scale
+        let wick_n = fbm2_q8(wx << 1, wz << 1);
+        let cap_h = 46 + ((wick_n * 44) >> 8);
+        if h_above >= cap_h {
+          0
+        } else {
+          // Smooth exponential capillary moisture falloff from waterline up to dry stone/wood
+          let arg = (h_above * 960) / max(16, cap_h);
+          let decay = exp_neg_q12(arg) >> 4;
+          let edge = clamp(((cap_h - h_above) * 256) / max(8, cap_h >> 2), 0, 256);
+          clamp((decay * edge) >> 8, 0, 256)
+        }
+      }
+    }
+  }
+
+  // Enhanced Lekner-Dorf wet porous capillary darkening (~48-56% wet stone/bark saturation,
+  // rich dark wet sheen without crushing cobbles/banks to black asphalt!) and glossy wet film roughness.
+  step wet_capillary_albedo_q8(albedo_q8: i32, wet_q8: i32) -> i32 {
+    let a = clamp(albedo_q8, 0, 255);
+    let w = clamp(wet_q8, 0, 256);
+    // Double internal reflection inside porous water film: a_wet ~ 0.50*a + 0.36*(a^2/256)
+    let a_wet = ((a * 128) >> 8) + ((((a * a) >> 8) * 92) >> 8);
+    clamp(a + (((a_wet - a) * w) >> 8), 8, 255)
+  }
+
+  step wet_capillary_rough_q8(rough_q8: i32, wet_q8: i32) -> i32 {
+    let r = clamp(rough_q8, 8, 255);
+    let w = clamp(wet_q8, 0, 256);
+    // Glossy capillary meniscus film right at waterline (rough ~24), blending smoothly to dry
+    let w2 = (w * (128 + (w >> 1))) >> 8;
+    clamp(r + (((24 - r) * w2) >> 8), 22, 255)
+  }
+
+  // Calibrated directional smoked-oak desk grain + dark beveled plank seam grooves + oil wear patina.
+  // Plank grain runs strictly along world X (high-frequency fine open oak pores, ZERO blurry clouds!).
+  step study_oak_grain_v8(r_in: i32, g_in: i32, b_in: i32, ro_in: i32,
+                          px: i32, py: i32, pz: i32) -> i32 {
+    // Tight directional fiber grain along X (low freq along X, very high freq across Z)
+    let warp = (vnoise2_q8(px << 1, pz << 3) - 128) >> 3;
+    let ring = sin_q12(((pz * 340 + warp * 18) + (px * 12)) & 65535) >> 6;
+    let pore = (vnoise2_q8(px << 2, pz << 5) - 128) >> 3;
+    let fine_fiber = ((ring * 3 + pore * 4) >> 3);
+    // Crisp dark beveled plank seam grooves across 6 bookmatched oak planks (z in [132..356], ~37 Q8m each)
+    let pz_rel = pz - 132;
+    let plank_idx = pz_rel / 37;
+    let plank_rem = pz_rel - plank_idx * 37;
+    let seam_d = min(plank_rem, 37 - plank_rem);
+    let on_top = py >= 186;
+    let seam_ao = if on_top && pz >= 134 && pz <= 354 {
+      if seam_d <= 0 { 118 } else { if seam_d == 1 { 184 } else { 256 } }
+    } else { 256 };
+    // Subtle per-plank warm tone shift + natural hand-rubbed satin oil patina in central work zone
+    let plank_tint = ((hash2(plank_idx * 29 + 7, 13) - 128) * 14) >> 8;
+    let r1 = clamp((((r_in + fine_fiber + plank_tint) * seam_ao) >> 8), 16, 178);
+    let g1 = clamp((((g_in + ((fine_fiber * 3) >> 2) + ((plank_tint * 3) >> 2)) * seam_ao) >> 8), 12, 132);
+    let b1 = clamp((((b_in + (fine_fiber >> 1) + (plank_tint >> 1)) * seam_ao) >> 8), 8, 92);
+    // Satin oil patina: slightly smoother in central folio/hand zone (rough ~84..108), matte in beveled seams
+    let wear_d = abs(px) + abs(pz - 236);
+    let wear_s = clamp(24 - (wear_d >> 4), 0, 24);
+    let ro1 = if seam_ao < 200 { 208 } else { clamp(ro_in - wear_s - (pore >> 1), 78, 152) };
+    r1 | (g1 << 8) | (b1 << 16) | (ro1 << 24)
+  }
+
+  // Calibrated dark wet charcoal split-slate flagstones + deep dark damp recessed slate mortar
+  // (smooth anti-aliased transition, ELIMINATES bright orange giraffe-vein mortar grout!).
+  step study_slate_mortar_v8(pbr_r: i32, pbr_g: i32, pbr_b: i32, pbr_ro: i32,
+                             pbr_ao: i32, px: i32, pz: i32) -> i32 {
+    // Smooth mortar recess factor [0..256] from slab bevel joints, measured WPBR1 AO, and warm-grout suppression
+    let gx_g = abs((px + 2048) & 127);
+    let gz_g = abs((pz + 2048) & 127);
+    let g_dist = min(min(gx_g, 128 - gx_g), min(gz_g, 128 - gz_g));
+    let grid_m = clamp((5 - g_dist) * 64, 0, 256);
+    let ao_m = clamp((196 - pbr_ao) * 4, 0, 256);
+    let warm_m = clamp(((pbr_r - pbr_b) - 8) * 14, 0, 256);
+    let m_fac = max(grid_m, max(ao_m, warm_m));
+    let lum = (pbr_r * 77 + pbr_g * 150 + pbr_b * 29) >> 8;
+    let cleft = (vnoise2_q8(px << 2, pz << 2) - 128) >> 4;
+    // Dark wet charcoal split-slate face (cool slate mineral tone + damp satin sheen, readable in shade!)
+    let sr = clamp(36 + ((lum * 104) >> 8) + cleft, 26, 98);
+    let sg = clamp(39 + ((lum * 110) >> 8) + cleft, 28, 104);
+    let sb = clamp(45 + ((lum * 118) >> 8) + cleft, 32, 114);
+    let sro = clamp(88 + ((pbr_ro * 76) >> 8) - (cleft * 2), 74, 148);
+    // Deep dark damp recessed slate mortar (smooth charcoal-umber, ZERO bright orange!)
+    let mr = clamp(20 + (lum >> 4), 14, 34);
+    let mg = clamp(21 + (lum >> 4), 14, 36);
+    let mb = clamp(24 + (lum >> 4), 16, 38);
+    let fr = sr + (((mr - sr) * m_fac) >> 8);
+    let fg = sg + (((mg - sg) * m_fac) >> 8);
+    let fb = sb + (((mb - sb) * m_fac) >> 8);
+    let fro = sro + (((216 - sro) * m_fac) >> 8);
+    fr | (fg << 8) | (fb << 16) | (fro << 24)
+  }
 }
