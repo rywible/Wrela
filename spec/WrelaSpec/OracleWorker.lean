@@ -5,7 +5,9 @@ import WrelaIR.WordEval
 import WrelaBackends.ObserveWasm
 import WrelaBackends.Readout
 import WrelaBackends.LineTile
+import WrelaBackends.ParADCode
 import WrelaVerify.ExecutionPlan
+import WrelaVerify.ParAD
 import WrelaVerify.HistoryLaw
 import WrelaVerify.RankArtifact
 import WrelaVerify.TileOperands
@@ -397,6 +399,165 @@ private def inspectAdjoint (w : CheckedV2) (opts : ByteArray) : OracleFrame := I
   return inspectSource {w with
     tp := pp.prog,layout := Thunk.mk fun _ => some pp.layout,
     plan, decoded := Thunk.mk fun _ => none, endpoint := none} kind
+
+private def rescopeProbeExpr (dom : String) : Nat → WrelaLang.TypedExpr → WrelaLang.TypedExpr
+  | 0, e => e
+  | f + 1, e =>
+    let s := WrelaLang.BlanketScope.agent dom
+    match e with
+    | .lit sp ty clk _ n => .lit sp ty clk s n
+    | .boolLit sp clk _ b => .boolLit sp clk s b
+    | .strLit sp clk _ str => .strLit sp clk s str
+    | .var sp ty clk _ nm => .var sp ty clk s nm
+    | .vec3Lit sp ty clk _ x y z =>
+        .vec3Lit sp ty clk s (rescopeProbeExpr dom f x) (rescopeProbeExpr dom f y) (rescopeProbeExpr dom f z)
+    | .binop sp ty clk _ op a b =>
+        .binop sp ty clk s op (rescopeProbeExpr dom f a) (rescopeProbeExpr dom f b)
+    | .unop sp ty clk _ op a =>
+        .unop sp ty clk s op (rescopeProbeExpr dom f a)
+    | .call sp ty clk _ fn args =>
+        .call sp ty clk s fn (args.map (rescopeProbeExpr dom f))
+    | .indexGet sp ty clk _ base d idx =>
+        .indexGet sp ty clk s base d (rescopeProbeExpr dom f idx)
+    | .indexGet2 sp ty clk _ base d1 d2 i1 i2 =>
+        .indexGet2 sp ty clk s base d1 d2 (rescopeProbeExpr dom f i1) (rescopeProbeExpr dom f i2)
+    | .entityField sp ty clk _ ent d idx fld =>
+        .entityField sp ty clk s ent d (rescopeProbeExpr dom f idx) fld
+    | .entityField2 sp ty clk _ ent d1 d2 i1 i2 fld =>
+        .entityField2 sp ty clk s ent d1 d2 (rescopeProbeExpr dom f i1) (rescopeProbeExpr dom f i2) fld
+    | .fieldGet sp ty clk _ base fld =>
+        .fieldGet sp ty clk s (rescopeProbeExpr dom f base) fld
+    | .sliceAll sp ty clk _ ent d fld =>
+        .sliceAll sp ty clk s ent d fld
+    | .letE sp ty clk _ nm v b =>
+        .letE sp ty clk s nm (rescopeProbeExpr dom f v) (rescopeProbeExpr dom f b)
+    | .ifE sp ty clk _ c t el =>
+        .ifE sp ty clk s (rescopeProbeExpr dom f c) (rescopeProbeExpr dom f t) (rescopeProbeExpr dom f el)
+    | .matchE sp ty clk _ sc arms =>
+        .matchE sp ty clk s (rescopeProbeExpr dom f sc) (arms.map fun (p, a) => (p, rescopeProbeExpr dom f a))
+    | .repeatE sp ty clk _ ms av init body =>
+        .repeatE sp ty clk s ms av (rescopeProbeExpr dom f init) (rescopeProbeExpr dom f body)
+    | .foldE sp ty clk _ iv d av init body =>
+        .foldE sp ty clk s iv d av (rescopeProbeExpr dom f init) (rescopeProbeExpr dom f body)
+    | .forExpr sp ty clk _ iv d body =>
+        .forExpr sp ty clk s iv d (rescopeProbeExpr dom f body)
+    | .soacMap sp ty clk _ iv d body =>
+        .soacMap sp ty clk s iv d (rescopeProbeExpr dom f body)
+    | .soacReduce sp ty clk _ op init src =>
+        .soacReduce sp ty clk s op (rescopeProbeExpr dom f init) (rescopeProbeExpr dom f src)
+    | .soacScan sp ty clk _ op init src =>
+        .soacScan sp ty clk s op (rescopeProbeExpr dom f init) (rescopeProbeExpr dom f src)
+    | .soacScatter sp ty clk _ op dst idx src =>
+        .soacScatter sp ty clk s op dst (rescopeProbeExpr dom f idx) (rescopeProbeExpr dom f src)
+
+private def litIntOf? : WrelaLang.TypedExpr → Option Int
+  | .lit _ _ _ _ n => some (Int.ofNat n)
+  | .unop _ _ _ _ .neg (.lit _ _ _ _ n) => some (-(Int.ofNat n))
+  | _ => none
+
+/-- Normalize lowered `ParIR` for `ADMode.agentInternal(agentDom)` without weakening
+    any blanket boundary:
+    - Only statements ALREADY tagged `.agent _` over `dst.dom == agentDom` normalize
+      their binder-name scope `.agent bVar` to `.agent agentDom` (never `.world`!).
+    - Recognizes `clamp(f[v], lo, hi)` -> `.reluClamp ("field." ++ f)` and `f[v]` ->
+      `.addCol ("field." ++ f)` preserving exact field names so `@world` reads still
+      fail `WrelaVerify.adTransformParIR` with `E8001`.
+    - Lowers `@1x` `clockGate` to `.always`. -/
+private def normalizeAgentParStmt (env : WrelaLang.ElabEnv) (agentDom : String) :
+    Nat → WrelaIR.ParStmt → WrelaIR.ParStmt
+  | 0, st => st
+  | f + 1, st =>
+    match st with
+    | .clockGate (.clk c) body =>
+        let is1x := env.clocks.any fun (cn, r) => cn == c && r == .rate1x
+        let body' := body.map (normalizeAgentParStmt env agentDom f)
+        if is1x then .clockGate .always body' else .clockGate (.clk c) body'
+    | .clockGate .always body =>
+        .clockGate .always (body.map (normalizeAgentParStmt env agentDom f))
+    | .parShear sk pool dst op rhs =>
+        let dst' := match dst.blanket with
+          | .agent _ => if dst.dom == agentDom then { dst with blanket := .agent agentDom } else dst
+          | .world => dst
+        let rhs' := match rhs with
+          | .varExpr v e _ =>
+              match e with
+              | .call _ .i32 _ _ "clamp" [.indexGet _ ty _ _ fld _ (.var _ _ _ _ iv), loE, hiE] =>
+                  if iv == v then
+                    match litIntOf? loE, litIntOf? hiE with
+                    | some lo, some hi => .reluClamp ("field." ++ fld) lo hi ty
+                    | _, _ => rhs
+                  else rhs
+              | .indexGet _ ty _ _ fld _ (.var _ _ _ _ iv) =>
+                  if iv == v then .addCol ("field." ++ fld) ty else rhs
+              | .lit _ ty _ _ n => .addConst (Int.ofNat n) ty
+              | _ => rhs
+          | _ => rhs
+        .parShear sk pool dst' op rhs'
+    | other => other
+
+private def normalizeAgentParProg (pp : WrelaIR.ParProg) (agentDom probeName : String) :
+    WrelaIR.ParProg :=
+  let stmts' := pp.stmts.map (normalizeAgentParStmt pp.prog.env agentDom 32)
+  let probes' := pp.prog.probes.map fun pr =>
+    if pr.name == probeName then { pr with expr := rescopeProbeExpr agentDom 64 pr.expr } else pr
+  { pp with stmts := stmts', prog := { pp.prog with probes := probes' } }
+
+/-- Certified `ParAD` batched GPU/Wasm sequence trainer compilation under
+    `ADMode.agentInternal` (strict compile-time BlanketScope gate rejecting
+    any `@world` field access with `E8001`). -/
+private def inspectParAD (w : CheckedV2) (opts : ByteArray) : OracleFrame := Id.run do
+  let some stage := String.fromUTF8? opts | return failure "parad request"
+  let [_, kind, agentDom, probeName, horizonStr] := stage.splitOn ":"
+    | return failure "parad stage"
+  let some horizon := horizonStr.toNat? | return failure "parad horizon"
+  unless (kind == "wgsl" || kind == "wasm") && horizon > 0 do
+    return failure "parad artifact"
+  let some lay := w.layout.get | return failure "layout"
+  let ppRaw := WrelaIR.lowerToParIR w.tp lay
+  let pp := normalizeAgentParProg ppRaw agentDom probeName
+  let adProg ← match WrelaVerify.adTransformParIR pp probeName (.agentInternal agentDom) true horizon with
+    | .ok a => a
+    | .error d => return diagnostic d
+  let steps ← match WrelaBackends.ParADCode.resolveTrainerSteps pp with
+    | .ok s => s
+    | .error d => return diagnostic d
+  let stepNames := [
+    steps.bpttForward.name, steps.bpttActiveMask.name,
+    steps.huberLossVal.name, steps.huberLossGrad.name,
+    steps.bpttAdjoint.name, steps.muonMomentum.name,
+    steps.muonNsCombine.name, steps.muonWeightUpdate.name ]
+  let common : List (String × Json) := [
+    ("ok", toJson true),
+    ("stage", toJson stage),
+    ("world", toJson w.tp.name),
+    ("adMode", toJson "agentInternal"),
+    ("agentDomain", toJson agentDom),
+    ("probeName", toJson probeName),
+    ("horizonTicks", toJson horizon),
+    ("reluOpCount", toJson adProg.reluOpCount),
+    ("tapeBitsPerStep", toJson adProg.tapeBitsPerStep),
+    ("auxMemoryBytes", toJson (WrelaVerify.adAuxMemoryBytes adProg)),
+    ("stepFunctions", toJson stepNames) ]
+  if kind == "wgsl" then
+    match WrelaBackends.ParADCode.compileParADWgsl pp with
+    | .error d => return diagnostic d
+    | .ok text =>
+        let bytes := text.toUTF8
+        let zf := WrelaBackends.wgslTextZeroFloatAudit text
+        return reply (Json.mkObj (common ++ [
+          ("zeroFloat", toJson zf),
+          ("bytes", toJson bytes.size),
+          ("artifactHash", toJson (WrelaCore.stateHashBytes bytes).toNat),
+          ("entries", toJson ["bptt_fwd_bwd_main", "grad_reduce_main", "muon_ortho_update_main", "e8_requant_main"])])) bytes
+  else
+    match WrelaBackends.ParADCode.compileParADWasm pp with
+    | .error d => return diagnostic d
+    | .ok bytes =>
+        return reply (Json.mkObj (common ++ [
+          ("zeroFloat", toJson true),
+          ("bytes", toJson bytes.size),
+          ("artifactHash", toJson (WrelaCore.stateHashBytes bytes).toNat),
+          ("entries", toJson ["parad_bptt_fwd_bwd", "parad_grad_reduce", "parad_muon_ortho_update", "parad_e8_requant", "parad_grow_pages"])])) bytes
 
 private def jsonReply (data : String) (bytes : ByteArray := {}) : OracleFrame :=
   let j := jsonOf data
@@ -965,6 +1126,8 @@ private def dispatchCached (request : OracleFrame) (cached : Option CheckedV2) :
       return (frame, some {w with endpoint})
     if op == .Inspect && opts.extract 0 8 == "adjoint:".toUTF8 then
       return (inspectAdjoint w opts, some w)
+    if op == .Inspect && opts.extract 0 6 == "parad:".toUTF8 then
+      return (inspectParAD w opts, some w)
     let some stage := String.fromUTF8? opts | return (failure "utf8", some w)
     return (inspectSource w (if op == .Check then "elab" else stage), some w)
 

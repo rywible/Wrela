@@ -25,9 +25,11 @@
 //!   dispatching Agent A physically cannot address a byte of Agent B's slab.
 
 use crate::audit::{validate_wgsl_zero_float, WgslAuditReport};
-use crate::host::{map_and_read_buffer, GpuContext, GpuError};
+use crate::host::{map_and_read_buffer, GpuContext, GpuDeviceInfo, GpuError};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::time::Instant;
+use wgpu::util::DeviceExt;
 use wrela_host::fnv1a_64;
 
 /// Output rows computed in parallel per workgroup (`@workgroup_size(32, 8, 1)`).
@@ -2838,6 +2840,1045 @@ fn i32_slice_to_le_bytes(words: &[i32]) -> Vec<u8> {
         out.extend_from_slice(&w.to_le_bytes());
     }
     out
+}
+
+// ---------------------------------------------------------------------------
+// Phase 45 (Wave 2.1): Wrela-Authored Batched GPU ParAD Sequence Trainer
+// ---------------------------------------------------------------------------
+
+/// Configuration for a Wrela-authored pure-integer batched GPU `ParAD`
+/// sequence trainer (`bptt_fwd_bwd_main` -> `grad_reduce_main` ->
+/// `muon_ortho_update_main` -> `e8_requant_main`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParADTrainerConfig {
+    pub agent_id: u32,
+    pub out_dim: usize,
+    pub in_dim: usize,
+    pub batch_size: usize,
+    pub seq_len: usize,
+    pub a_q15: i32,
+    pub b_q15: i32,
+    pub huber_delta: i32,
+    pub lr_q12: i32,
+    pub beta_q12: i32,
+    pub wd_shift: i32,
+    pub max_abs_w: i32,
+}
+
+impl ParADTrainerConfig {
+    pub fn validate(&self) -> Result<(), GpuError> {
+        if self.out_dim == 0 || self.out_dim % 8 != 0 {
+            return Err(GpuError::InvalidLayout(format!(
+                "ParADTrainerConfig out_dim must be a positive multiple of 8 (got {})",
+                self.out_dim
+            )));
+        }
+        if self.in_dim == 0 || self.in_dim % 16 != 0 {
+            return Err(GpuError::InvalidLayout(format!(
+                "ParADTrainerConfig in_dim must be a positive multiple of 16 (got {})",
+                self.in_dim
+            )));
+        }
+        if self.batch_size == 0 || self.batch_size > 256 {
+            return Err(GpuError::InvalidLayout(format!(
+                "ParADTrainerConfig batch_size must be in 1..=256 (got {})",
+                self.batch_size
+            )));
+        }
+        if self.seq_len == 0 || self.seq_len > 64 {
+            return Err(GpuError::InvalidLayout(format!(
+                "ParADTrainerConfig seq_len must be in 1..=64 for 64-bit LandauerTape (got {})",
+                self.seq_len
+            )));
+        }
+        Ok(())
+    }
+
+    pub fn weight_count(&self) -> usize {
+        self.out_dim * self.in_dim
+    }
+
+    pub fn to_uniform_words(&self) -> [u32; 12] {
+        [
+            self.out_dim as u32,
+            self.in_dim as u32,
+            self.batch_size as u32,
+            self.seq_len as u32,
+            self.a_q15 as u32,
+            self.b_q15 as u32,
+            self.huber_delta as u32,
+            self.lr_q12 as u32,
+            self.beta_q12 as u32,
+            self.wd_shift as u32,
+            self.max_abs_w as u32,
+            0u32,
+        ]
+    }
+}
+
+/// Complete readback snapshot of a per-agent `ParADTrainerSlab`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParADTrainerReadback {
+    pub master_w: Vec<i32>,
+    pub momentum: Vec<i32>,
+    pub grad_w: Vec<i32>,
+    pub e8_codes: Vec<u32>,
+    pub e8_scales: Vec<u32>,
+    pub loss_out: Vec<i32>,
+    pub total_loss: i64,
+}
+
+impl ParADTrainerReadback {
+    /// Unpack `e8_codes` (`u32`) and `e8_scales` (`u32`) into `(Vec<i8>, Vec<u16>)`
+    /// directly compatible with `MindGpuEngine::create_e8_slab` and
+    /// `wrela_host::real_mind::backbone::E8QuantizedMatrix`.
+    pub fn unpack_e8_weights(&self) -> (Vec<i8>, Vec<u16>) {
+        let mut codes = Vec::with_capacity(self.e8_codes.len() * 4);
+        for &w in &self.e8_codes {
+            for byte in w.to_le_bytes() {
+                codes.push(byte as i8);
+            }
+        }
+        let mut scales = Vec::with_capacity(self.e8_scales.len() * 2);
+        for &w in &self.e8_scales {
+            scales.push((w & 0xFFFF) as u16);
+            scales.push(((w >> 16) & 0xFFFF) as u16);
+        }
+        (codes, scales)
+    }
+
+    pub fn fnv1a_hash(&self) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mix = |h: &mut u64, v: u32| {
+            for b in v.to_le_bytes() {
+                *h ^= b as u64;
+                *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        };
+        for &x in &self.master_w {
+            mix(&mut h, x as u32);
+        }
+        for &x in &self.momentum {
+            mix(&mut h, x as u32);
+        }
+        for &x in &self.grad_w {
+            mix(&mut h, x as u32);
+        }
+        for &x in &self.e8_codes {
+            mix(&mut h, x);
+        }
+        for &x in &self.e8_scales {
+            mix(&mut h, x);
+        }
+        h
+    }
+}
+
+/// Isolated per-agent GPU VRAM slab for Wrela-authored `ParAD` training.
+pub struct ParADTrainerSlab {
+    pub cfg: ParADTrainerConfig,
+    cfg_buf: wgpu::Buffer,
+    seq_inputs_buf: wgpu::Buffer,
+    seq_targets_buf: wgpu::Buffer,
+    weights_opt_buf: wgpu::Buffer,
+    bptt_scratch_buf: wgpu::Buffer,
+    e8_codes_buf: wgpu::Buffer,
+    e8_scales_buf: wgpu::Buffer,
+    bind_group: wgpu::BindGroup,
+}
+
+impl ParADTrainerSlab {
+    pub fn agent_id(&self) -> u32 {
+        self.cfg.agent_id
+    }
+}
+
+/// Pure-integer GPU trainer executing Lean-compiled `WrelaBackends.ParADCode`
+/// WGSL (`bptt_fwd_bwd_main`, `grad_reduce_main`, `muon_ortho_update_main`,
+/// `e8_requant_main`) directly on isolated per-agent VRAM slabs.
+pub struct ParADGpuTrainer {
+    ctx: GpuContext,
+    bgl: wgpu::BindGroupLayout,
+    bptt_pipe: wgpu::ComputePipeline,
+    grad_pipe: wgpu::ComputePipeline,
+    muon_pipe: wgpu::ComputePipeline,
+    e8_pipe: wgpu::ComputePipeline,
+    pub audit_report: WgslAuditReport,
+}
+
+impl ParADGpuTrainer {
+    pub fn new(ctx: GpuContext, wgsl_source: &str) -> Result<Self, GpuError> {
+        let audit_report = validate_wgsl_zero_float(wgsl_source)
+            .map_err(|e| GpuError::InvalidLayout(format!("ParAD WGSL failed zero-float audit: {e}")))?;
+        for req in [
+            "bptt_fwd_bwd_main",
+            "grad_reduce_main",
+            "muon_ortho_update_main",
+            "e8_requant_main",
+        ] {
+            if !audit_report.entry_points.iter().any(|e| e == req) {
+                return Err(GpuError::InvalidLayout(format!(
+                    "ParAD WGSL missing required entry point '{req}'"
+                )));
+            }
+        }
+        let module = ctx
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("wrela_parad_trainer_wgsl"),
+                source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(wgsl_source)),
+            });
+        let bgl = ctx
+            .device
+            .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("wrela_parad_trainer_bgl"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: true },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: true },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 3,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: false },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 4,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: false },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 5,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: false },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 6,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: false },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                ],
+            });
+        let pl = ctx
+            .device
+            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("wrela_parad_trainer_pl"),
+                bind_group_layouts: &[&bgl],
+                push_constant_ranges: &[],
+            });
+        let mk = |entry: &str| {
+            ctx.device
+                .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some(entry),
+                    layout: Some(&pl),
+                    module: &module,
+                    entry_point: Some(entry),
+                    compilation_options: Default::default(),
+                    cache: None,
+                })
+        };
+        let bptt_pipe = mk("bptt_fwd_bwd_main");
+        let grad_pipe = mk("grad_reduce_main");
+        let muon_pipe = mk("muon_ortho_update_main");
+        let e8_pipe = mk("e8_requant_main");
+        Ok(Self {
+            ctx,
+            bgl,
+            bptt_pipe,
+            grad_pipe,
+            muon_pipe,
+            e8_pipe,
+            audit_report,
+        })
+    }
+
+    pub fn adapter_info(&self) -> &GpuDeviceInfo {
+        &self.ctx.info
+    }
+
+    pub fn create_slab(
+        &self,
+        cfg: ParADTrainerConfig,
+        init_master_w: &[i32],
+    ) -> Result<ParADTrainerSlab, GpuError> {
+        cfg.validate()?;
+        let n_w = cfg.weight_count();
+        if init_master_w.len() != n_w {
+            return Err(GpuError::InvalidLayout(format!(
+                "init_master_w length {} != out_dim*in_dim ({n_w})",
+                init_master_w.len()
+            )));
+        }
+        let cfg_bytes = u32_slice_to_le_bytes(&cfg.to_uniform_words());
+        let cfg_buf = self
+            .ctx
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("parad_cfg"),
+                contents: &cfg_bytes,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            });
+        let in_elems = cfg.batch_size * cfg.seq_len * cfg.in_dim;
+        let out_elems = cfg.batch_size * cfg.seq_len * cfg.out_dim;
+        let scratch_elems = 2 * out_elems + cfg.batch_size * cfg.out_dim;
+        let seq_inputs_buf = self.ctx.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("parad_seq_inputs"),
+            size: (in_elems * 4) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let seq_targets_buf = self.ctx.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("parad_seq_targets"),
+            size: (out_elems * 4) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut weights_opt = vec![0i32; 3 * n_w];
+        weights_opt[..n_w].copy_from_slice(init_master_w);
+        let weights_opt_bytes = i32_slice_to_le_bytes(&weights_opt);
+        let weights_opt_buf = self
+            .ctx
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("parad_weights_opt"),
+                contents: &weights_opt_bytes,
+                usage: wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_SRC
+                    | wgpu::BufferUsages::COPY_DST,
+            });
+        let bptt_scratch_buf = self.ctx.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("parad_bptt_scratch"),
+            size: (scratch_elems * 4) as u64,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let e8_codes_words = n_w / 4;
+        let e8_scales_words = n_w / 16;
+        let e8_codes_buf = self.ctx.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("parad_e8_codes"),
+            size: (e8_codes_words * 4) as u64,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let e8_scales_buf = self.ctx.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("parad_e8_scales"),
+            size: (e8_scales_words * 4) as u64,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let bind_group = self
+            .ctx
+            .device
+            .create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("parad_slab_bg"),
+                layout: &self.bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: cfg_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: seq_inputs_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: seq_targets_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: weights_opt_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: bptt_scratch_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: e8_codes_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 6,
+                        resource: e8_scales_buf.as_entire_binding(),
+                    },
+                ],
+            });
+        let slab = ParADTrainerSlab {
+            cfg,
+            cfg_buf,
+            seq_inputs_buf,
+            seq_targets_buf,
+            weights_opt_buf,
+            bptt_scratch_buf,
+            e8_codes_buf,
+            e8_scales_buf,
+            bind_group,
+        };
+        // Populate initial 2*E8 quantized codes & scales directly on GPU.
+        self.dispatch_e8_requant_only(&slab);
+        Ok(slab)
+    }
+
+    fn dispatch_e8_requant_only(&self, slab: &ParADTrainerSlab) {
+        let pairs = (slab.cfg.weight_count() / 16) as u32;
+        let wg = pairs.div_ceil(64);
+        let mut enc = self
+            .ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("parad_e8_init"),
+            });
+        {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("e8_requant_main"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.e8_pipe);
+            pass.set_bind_group(0, &slab.bind_group, &[]);
+            pass.dispatch_workgroups(wg, 1, 1);
+        }
+        self.ctx.queue.submit(Some(enc.finish()));
+        let _ = self.ctx.device.poll(wgpu::Maintain::Wait);
+    }
+
+    fn encode_full_step(&self, enc: &mut wgpu::CommandEncoder, slab: &ParADTrainerSlab) {
+        let cfg = &slab.cfg;
+        let total_br = (cfg.batch_size * cfg.out_dim) as u32;
+        let wg_bptt = total_br.div_ceil(64);
+        let wg_x = (cfg.in_dim as u32).div_ceil(8);
+        let wg_y = (cfg.out_dim as u32).div_ceil(8);
+        let wg_e8 = ((cfg.weight_count() / 16) as u32).div_ceil(64);
+        {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("bptt_fwd_bwd_main"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.bptt_pipe);
+            pass.set_bind_group(0, &slab.bind_group, &[]);
+            pass.dispatch_workgroups(wg_bptt, 1, 1);
+        }
+        {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("grad_reduce_main"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.grad_pipe);
+            pass.set_bind_group(0, &slab.bind_group, &[]);
+            pass.dispatch_workgroups(wg_x, wg_y, 1);
+        }
+        {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("muon_ortho_update_main"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.muon_pipe);
+            pass.set_bind_group(0, &slab.bind_group, &[]);
+            pass.dispatch_workgroups(wg_x, wg_y, 1);
+        }
+        {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("e8_requant_main"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.e8_pipe);
+            pass.set_bind_group(0, &slab.bind_group, &[]);
+            pass.dispatch_workgroups(wg_e8, 1, 1);
+        }
+    }
+
+    fn upload_batch(
+        &self,
+        slab: &ParADTrainerSlab,
+        seq_inputs: &[i32],
+        seq_targets: &[i32],
+    ) -> Result<(), GpuError> {
+        let exp_in = slab.cfg.batch_size * slab.cfg.seq_len * slab.cfg.in_dim;
+        let exp_out = slab.cfg.batch_size * slab.cfg.seq_len * slab.cfg.out_dim;
+        if seq_inputs.len() != exp_in {
+            return Err(GpuError::InvalidLayout(format!(
+                "seq_inputs length {} != batch*seq*in_dim ({exp_in})",
+                seq_inputs.len()
+            )));
+        }
+        if seq_targets.len() != exp_out {
+            return Err(GpuError::InvalidLayout(format!(
+                "seq_targets length {} != batch*seq*out_dim ({exp_out})",
+                seq_targets.len()
+            )));
+        }
+        self.ctx.queue.write_buffer(
+            &slab.seq_inputs_buf,
+            0,
+            &i32_slice_to_le_bytes(seq_inputs),
+        );
+        self.ctx.queue.write_buffer(
+            &slab.seq_targets_buf,
+            0,
+            &i32_slice_to_le_bytes(seq_targets),
+        );
+        Ok(())
+    }
+
+    /// Execute one complete 4-pass batched GPU training step in a single command
+    /// buffer submission (zero intermediate CPU readbacks).
+    pub fn train_step(
+        &self,
+        slab: &mut ParADTrainerSlab,
+        seq_inputs: &[i32],
+        seq_targets: &[i32],
+    ) -> Result<(), GpuError> {
+        self.upload_batch(slab, seq_inputs, seq_targets)?;
+        let mut enc = self
+            .ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("parad_train_step"),
+            });
+        self.encode_full_step(&mut enc, slab);
+        self.ctx.queue.submit(Some(enc.finish()));
+        let _ = self.ctx.device.poll(wgpu::Maintain::Wait);
+        Ok(())
+    }
+
+    /// Execute one training step with updated integer hyperparameters (e.g., LR schedule)
+    /// without reallocating the agent's VRAM slab.
+    pub fn train_step_with_cfg(
+        &self,
+        slab: &mut ParADTrainerSlab,
+        new_cfg: ParADTrainerConfig,
+        seq_inputs: &[i32],
+        seq_targets: &[i32],
+    ) -> Result<(), GpuError> {
+        new_cfg.validate()?;
+        if new_cfg.out_dim != slab.cfg.out_dim
+            || new_cfg.in_dim != slab.cfg.in_dim
+            || new_cfg.batch_size != slab.cfg.batch_size
+            || new_cfg.seq_len != slab.cfg.seq_len
+        {
+            return Err(GpuError::InvalidLayout(
+                "train_step_with_cfg cannot alter allocated slab tensor dimensions".into(),
+            ));
+        }
+        slab.cfg = new_cfg;
+        let cfg_bytes = u32_slice_to_le_bytes(&new_cfg.to_uniform_words());
+        self.ctx.queue.write_buffer(&slab.cfg_buf, 0, &cfg_bytes);
+        self.train_step(slab, seq_inputs, seq_targets)
+    }
+
+    /// Evaluate batched Huber sequence loss on GPU without updating weights or momentum.
+    pub fn eval_loss_only(
+        &self,
+        slab: &ParADTrainerSlab,
+        seq_inputs: &[i32],
+        seq_targets: &[i32],
+    ) -> Result<i64, GpuError> {
+        self.upload_batch(slab, seq_inputs, seq_targets)?;
+        let total_br = (slab.cfg.batch_size * slab.cfg.out_dim) as u32;
+        let wg_bptt = total_br.div_ceil(64);
+        let mut enc = self
+            .ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("parad_eval_loss"),
+            });
+        {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("bptt_fwd_bwd_eval"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.bptt_pipe);
+            pass.set_bind_group(0, &slab.bind_group, &[]);
+            pass.dispatch_workgroups(wg_bptt, 1, 1);
+        }
+        self.ctx.queue.submit(Some(enc.finish()));
+        let _ = self.ctx.device.poll(wgpu::Maintain::Wait);
+        let bt_out = slab.cfg.batch_size * slab.cfg.seq_len * slab.cfg.out_dim;
+        let loss_offset = (2 * bt_out * 4) as u64;
+        let loss_bytes = (slab.cfg.batch_size * slab.cfg.out_dim * 4) as u64;
+        let raw = self.read_buffer_slice(&slab.bptt_scratch_buf, loss_offset, loss_bytes)?;
+        let total: i64 = raw
+            .chunks_exact(4)
+            .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]) as i64)
+            .sum();
+        Ok(total)
+    }
+
+    /// Benchmark `steps` consecutive 4-pass GPU training steps on resident VRAM buffers,
+    /// returning elapsed microseconds.
+    pub fn benchmark_steps(
+        &self,
+        slab: &mut ParADTrainerSlab,
+        seq_inputs: &[i32],
+        seq_targets: &[i32],
+        steps: u32,
+    ) -> Result<u64, GpuError> {
+        if steps == 0 {
+            return Err(GpuError::InvalidLayout("steps must be >= 1".into()));
+        }
+        self.upload_batch(slab, seq_inputs, seq_targets)?;
+        self.ctx.queue.submit(std::iter::empty());
+        let _ = self.ctx.device.poll(wgpu::Maintain::Wait);
+        let t0 = Instant::now();
+        let mut enc = self
+            .ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("parad_bench"),
+            });
+        for _ in 0..steps {
+            self.encode_full_step(&mut enc, slab);
+        }
+        self.ctx.queue.submit(Some(enc.finish()));
+        let _ = self.ctx.device.poll(wgpu::Maintain::Wait);
+        Ok(t0.elapsed().as_micros() as u64)
+    }
+
+    fn read_buffer_slice(
+        &self,
+        buf: &wgpu::Buffer,
+        offset: u64,
+        size: u64,
+    ) -> Result<Vec<u8>, GpuError> {
+        let staging = self.ctx.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("parad_readback_staging"),
+            size,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut enc = self
+            .ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("parad_readback_copy"),
+            });
+        enc.copy_buffer_to_buffer(buf, offset, &staging, 0, size);
+        self.ctx.queue.submit(Some(enc.finish()));
+        let slice = staging.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        let _ = self.ctx.device.poll(wgpu::Maintain::Wait);
+        rx.recv()
+            .map_err(|e| GpuError::BufferMap(format!("channel recv error: {e}")))?
+            .map_err(|e| GpuError::BufferMap(format!("map_async error: {e}")))?;
+        let data = slice.get_mapped_range().to_vec();
+        staging.unmap();
+        Ok(data)
+    }
+
+    pub fn readback(&self, slab: &ParADTrainerSlab) -> Result<ParADTrainerReadback, GpuError> {
+        let n_w = slab.cfg.weight_count();
+        let w_raw = self.read_buffer_slice(&slab.weights_opt_buf, 0, (3 * n_w * 4) as u64)?;
+        let w_all: Vec<i32> = w_raw
+            .chunks_exact(4)
+            .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        let master_w = w_all[0..n_w].to_vec();
+        let momentum = w_all[n_w..2 * n_w].to_vec();
+        let grad_w = w_all[2 * n_w..3 * n_w].to_vec();
+
+        let codes_raw = self.read_buffer_slice(&slab.e8_codes_buf, 0, ((n_w / 4) * 4) as u64)?;
+        let e8_codes: Vec<u32> = codes_raw
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+
+        let scales_raw =
+            self.read_buffer_slice(&slab.e8_scales_buf, 0, ((n_w / 16) * 4) as u64)?;
+        let e8_scales: Vec<u32> = scales_raw
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+
+        let bt_out = slab.cfg.batch_size * slab.cfg.seq_len * slab.cfg.out_dim;
+        let loss_offset = (2 * bt_out * 4) as u64;
+        let loss_bytes = (slab.cfg.batch_size * slab.cfg.out_dim * 4) as u64;
+        let loss_raw = self.read_buffer_slice(&slab.bptt_scratch_buf, loss_offset, loss_bytes)?;
+        let loss_out: Vec<i32> = loss_raw
+            .chunks_exact(4)
+            .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        let total_loss: i64 = loss_out.iter().map(|&v| v as i64).sum();
+
+        Ok(ParADTrainerReadback {
+            master_w,
+            momentum,
+            grad_w,
+            e8_codes,
+            e8_scales,
+            loss_out,
+            total_loss,
+        })
+    }
+
+    pub fn slab_hash(&self, slab: &ParADTrainerSlab) -> Result<u64, GpuError> {
+        Ok(self.readback(slab)?.fnv1a_hash())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Independent Pure-Integer CPU Reference (0-LSB Oracle for WGSL & Wasm32)
+// ---------------------------------------------------------------------------
+
+#[inline]
+fn parad_sym_shr(x: i32, shift: i32) -> i32 {
+    let sh = shift.clamp(0, 30);
+    let mag = x.wrapping_abs() >> sh;
+    if x < 0 {
+        -mag
+    } else {
+        mag
+    }
+}
+
+#[inline]
+fn parad_isqrt64(sq_sum: u64) -> u32 {
+    let mut r: u32 = 0;
+    for k in 0..23u32 {
+        let bit = 1u32 << (22u32 - k);
+        let cand = r | bit;
+        if (cand as u64) * (cand as u64) <= sq_sum {
+            r = cand;
+        }
+    }
+    r
+}
+
+#[inline]
+fn parad_norm_q15(m: i32, norm: u32) -> i32 {
+    if norm == 0 {
+        return 0;
+    }
+    let neg = m < 0;
+    let um = if neg { m.wrapping_neg() as u32 } else { m as u32 };
+    let num = (um as u64) * 32768u64;
+    let mut q: u32 = 0;
+    for k in 0..16u32 {
+        let bit = 1u32 << (15u32 - k);
+        let cand = q | bit;
+        if (cand as u64) * (norm as u64) <= num {
+            q = cand;
+        }
+    }
+    let sq = if neg { -(q as i32) } else { q as i32 };
+    sq.clamp(-32768, 32767)
+}
+
+fn parad_nearest_shifted_d8(tv: &[i32; 8], odd: bool) -> ([i32; 8], i64) {
+    let (lo, hi) = if odd { (-119, 119) } else { (-120, 120) };
+    let odd_i = if odd { 1 } else { 0 };
+    let mut qv = [0i32; 8];
+    let mut sum = 0i32;
+    for i in 0..8 {
+        let shifted = if odd { tv[i] - 256 } else { tv[i] };
+        let rh = if shifted >= 0 {
+            (shifted + 256) / 512
+        } else {
+            (shifted - 256) / 512
+        };
+        let v = (rh * 2 + odd_i).clamp(lo, hi);
+        qv[i] = v;
+        sum += v;
+    }
+    if (sum & 3) != 0 {
+        let mut best_idx = 0usize;
+        let mut best_val = qv[0];
+        let mut best_delta = i64::MAX;
+        for i in 0..8 {
+            let cdiff = (qv[i] * 256 - tv[i]) as i64;
+            let cerr = cdiff * cdiff;
+            for step in [-2i32, 2i32] {
+                let cand = qv[i] + step;
+                if cand >= lo && cand <= hi {
+                    let ndiff = (cand * 256 - tv[i]) as i64;
+                    let delta = ndiff * ndiff - cerr;
+                    if delta < best_delta {
+                        best_delta = delta;
+                        best_idx = i;
+                        best_val = cand;
+                    }
+                }
+            }
+        }
+        qv[best_idx] = best_val;
+    }
+    let mut tot = 0i64;
+    for i in 0..8 {
+        let diff = (qv[i] * 256 - tv[i]) as i64;
+        tot += diff * diff;
+    }
+    (qv, tot)
+}
+
+fn parad_quantize_e8_block(w8: &[i32; 8]) -> (u32, u32, u16) {
+    let mut wv = [0i32; 8];
+    let mut max_abs = 0i32;
+    for i in 0..8 {
+        let w = w8[i].clamp(-32768, 32767);
+        wv[i] = w;
+        let a = w.abs();
+        if a > max_abs {
+            max_abs = a;
+        }
+    }
+    if max_abs == 0 {
+        return (0, 0, 0);
+    }
+    let sc = ((max_abs * 2 + 117) / 118).clamp(1, 65535);
+    let mut tv = [0i32; 8];
+    for i in 0..8 {
+        tv[i] = (wv[i] * 512) / sc;
+    }
+    let (qe, ee) = parad_nearest_shifted_d8(&tv, false);
+    let (qo, eo) = parad_nearest_shifted_d8(&tv, true);
+    let q = if ee <= eo { qe } else { qo };
+    let w0 = ((q[0] as u32) & 0xFF)
+        | (((q[1] as u32) & 0xFF) << 8)
+        | (((q[2] as u32) & 0xFF) << 16)
+        | (((q[3] as u32) & 0xFF) << 24);
+    let w1 = ((q[4] as u32) & 0xFF)
+        | (((q[5] as u32) & 0xFF) << 8)
+        | (((q[6] as u32) & 0xFF) << 16)
+        | (((q[7] as u32) & 0xFF) << 24);
+    (w0, w1, sc as u16)
+}
+
+/// Independent pure-integer CPU reference matching `cartridges/std/mind_trainer.Wrela`
+/// and `WrelaBackends.ParADCode` (WGSL + Wasm32) to exact 0-LSB.
+pub fn parad_train_step_cpu_ref(
+    cfg: &ParADTrainerConfig,
+    master_w: &mut [i32],
+    momentum: &mut [i32],
+    seq_inputs: &[i32],
+    seq_targets: &[i32],
+) -> ParADTrainerReadback {
+    let d_out = cfg.out_dim;
+    let d_in = cfg.in_dim;
+    let b_sz = cfg.batch_size;
+    let t_len = cfg.seq_len;
+    let n_w = d_out * d_in;
+    assert_eq!(master_w.len(), n_w);
+    assert_eq!(momentum.len(), n_w);
+
+    let a = cfg.a_q15.clamp(0, 32700);
+    let b_param = cfg.b_q15.clamp(-32700, 32700);
+    let d = cfg.huber_delta.clamp(1, 1024).max(1);
+
+    let mut h_states = vec![0i32; b_sz * t_len * d_out];
+    let mut dh_drv = vec![0i32; b_sz * t_len * d_out];
+    let mut loss_out = vec![0i32; b_sz * d_out];
+
+    // Pass 1: Batched forward + 1-bit LandauerTape + reverse BPTT.
+    for b in 0..b_sz {
+        for r in 0..d_out {
+            let mut h_prev = 0i32;
+            let mut tape: u64 = 0;
+            let mut loss_acc: i64 = 0;
+            let row_base = r * d_in;
+            for t in 0..t_len {
+                let x_base = (b * t_len + t) * d_in;
+                let mut dot: i64 = 0;
+                for c in 0..d_in {
+                    dot += (master_w[row_base + c] as i64) * (seq_inputs[x_base + c] as i64);
+                }
+                let drv_q12 = (dot >> 10).clamp(-32768, 32767) as i32;
+                let rec = (h_prev.clamp(-32768, 32767) * a) >> 15;
+                let drv = (drv_q12.clamp(-32768, 32767) * b_param) >> 15;
+                let raw = rec + drv;
+                let h_new = raw.clamp(-32768, 32767);
+                if (-32768..=32767).contains(&raw) {
+                    tape |= 1u64 << t;
+                }
+                let h_idx = (b * t_len + t) * d_out + r;
+                h_states[h_idx] = h_new;
+                let err = (h_new - seq_targets[h_idx]).clamp(-4096, 4096);
+                let ae = err.abs().clamp(0, 4096);
+                let lv = if ae <= d { ae * ae } else { 2 * d * ae - d * d };
+                loss_acc += lv as i64;
+                h_prev = h_new;
+            }
+            loss_out[b * d_out + r] = loss_acc.clamp(0, 2_147_483_647) as i32;
+
+            let mut dh_next = 0i32;
+            for t in (0..t_len).rev() {
+                let h_idx = (b * t_len + t) * d_out + r;
+                let h_cur = h_states[h_idx];
+                let err = (h_cur - seq_targets[h_idx]).clamp(-4096, 4096);
+                let d_loss = err.clamp(-d, d);
+                let dh_tot = (dh_next + d_loss).clamp(-32768, 32767);
+                let active = ((tape >> t) & 1) != 0;
+                let dh_eff = if active { dh_tot } else { 0 };
+                let dh_prev = ((dh_eff * a) >> 15).clamp(-32768, 32767);
+                let d_drv = ((dh_eff * b_param) >> 15).clamp(-32768, 32767);
+                dh_drv[h_idx] = d_drv;
+                dh_next = dh_prev;
+            }
+        }
+    }
+
+    // Pass 2: Deterministic exact 64-bit gradient reduction.
+    let bt = b_sz * t_len;
+    let mut grad_w = vec![0i32; n_w];
+    for r in 0..d_out {
+        for c in 0..d_in {
+            let mut acc: i64 = 0;
+            for s in 0..bt {
+                acc += (dh_drv[s * d_out + r] as i64) * (seq_inputs[s * d_in + c] as i64);
+            }
+            grad_w[r * d_in + c] = (acc >> 12).clamp(-524288, 524287) as i32;
+        }
+    }
+
+    // Pass 3: 8x8 tile 3-step Q15 Newton-Schulz Integer-Muon update.
+    let beta = cfg.beta_q12.clamp(0, 4095);
+    let lr = cfg.lr_q12.clamp(0, 16384);
+    let wd_sh = cfg.wd_shift.clamp(0, 15);
+    let lim = cfg.max_abs_w.clamp(1, 16384).max(1);
+    for r0 in (0..d_out).step_by(8) {
+        for c0 in (0..d_in).step_by(8) {
+            let mut tile_x = [0i32; 64];
+            for lr_i in 0..8 {
+                for lc_i in 0..8 {
+                    let r = r0 + lr_i;
+                    let c = c0 + lc_i;
+                    let w_idx = r * d_in + c;
+                    let m_clamped = momentum[w_idx].clamp(-524288, 524287);
+                    let decayed = parad_sym_shr(m_clamped * beta, 12);
+                    let m_new = (decayed + grad_w[w_idx].clamp(-524288, 524287))
+                        .clamp(-524288, 524287);
+                    momentum[w_idx] = m_new;
+                    tile_x[lr_i * 8 + lc_i] = m_new;
+                }
+            }
+            let mut sq_sum: u64 = 0;
+            for &v in &tile_x {
+                sq_sum += ((v as i64) * (v as i64)) as u64;
+            }
+            let norm = parad_isqrt64(sq_sum);
+            for x in &mut tile_x {
+                *x = parad_norm_q15(*x, norm);
+            }
+            for _ in 0..3 {
+                let mut tile_g = [0i32; 64];
+                for i in 0..8 {
+                    for j in 0..8 {
+                        let mut acc: i64 = 0;
+                        for k in 0..8 {
+                            acc += (tile_x[k * 8 + i] as i64) * (tile_x[k * 8 + j] as i64);
+                        }
+                        tile_g[i * 8 + j] = (acc >> 15).clamp(-65536, 65536) as i32;
+                    }
+                }
+                let mut tile_next = [0i32; 64];
+                for i in 0..8 {
+                    for j in 0..8 {
+                        let mut acc: i64 = 0;
+                        for k in 0..8 {
+                            acc += (tile_x[i * 8 + k] as i64) * (tile_g[k * 8 + j] as i64);
+                        }
+                        let xg = (acc >> 15).clamp(-65536, 65536) as i32;
+                        let xc = tile_x[i * 8 + j].clamp(-65536, 65536);
+                        tile_next[i * 8 + j] = parad_sym_shr(3 * xc - xg, 1).clamp(-32768, 32767);
+                    }
+                }
+                tile_x = tile_next;
+            }
+            for lr_i in 0..8 {
+                for lc_i in 0..8 {
+                    let w_idx = (r0 + lr_i) * d_in + (c0 + lc_i);
+                    let w_old = master_w[w_idx];
+                    let decay = if wd_sh > 0 { parad_sym_shr(w_old, wd_sh) } else { 0 };
+                    let ns_dir = tile_x[lr_i * 8 + lc_i].clamp(-32768, 32767);
+                    let step_delta = parad_sym_shr(ns_dir * lr, 16);
+                    master_w[w_idx] = (w_old - decay - step_delta).clamp(-lim, lim);
+                }
+            }
+        }
+    }
+
+    // Pass 4: Exact 2*E8 lattice block re-quantization.
+    let pairs = n_w / 16;
+    let mut e8_codes = vec![0u32; n_w / 4];
+    let mut e8_scales = vec![0u32; pairs];
+    for p in 0..pairs {
+        let blk0 = p * 2;
+        let blk1 = blk0 + 1;
+        let mut w0_arr = [0i32; 8];
+        let mut w1_arr = [0i32; 8];
+        w0_arr.copy_from_slice(&master_w[blk0 * 8..blk0 * 8 + 8]);
+        w1_arr.copy_from_slice(&master_w[blk1 * 8..blk1 * 8 + 8]);
+        let (c00, c01, sc0) = parad_quantize_e8_block(&w0_arr);
+        let (c10, c11, sc1) = parad_quantize_e8_block(&w1_arr);
+        e8_codes[blk0 * 2] = c00;
+        e8_codes[blk0 * 2 + 1] = c01;
+        e8_codes[blk1 * 2] = c10;
+        e8_codes[blk1 * 2 + 1] = c11;
+        e8_scales[p] = (sc0 as u32) | ((sc1 as u32) << 16);
+    }
+
+    let total_loss: i64 = loss_out.iter().map(|&v| v as i64).sum();
+    ParADTrainerReadback {
+        master_w: master_w.to_vec(),
+        momentum: momentum.to_vec(),
+        grad_w,
+        e8_codes,
+        e8_scales,
+        loss_out,
+        total_loss,
+    }
 }
 
 #[cfg(test)]

@@ -15,3 +15,4 @@ import WrelaBackends.FilmModular
 import WrelaBackends.WasmMulti
 import WrelaBackends.BvhCode
 import WrelaBackends.MultiPassFilm
+import WrelaBackends.ParADCode
