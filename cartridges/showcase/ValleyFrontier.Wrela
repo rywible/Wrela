@@ -1,0 +1,424 @@
+// Phase 43 M14 AC9 Unified Living Valley World (`ValleyFrontier.Wrela`).
+// Unifies astronomy (Planet + Sky), M9 hydrology/ecology/Palubicki (WorldRegions + Botany),
+// conserved watermill hydraulics (MillHydraulics), and all 5 physical cultural/knowledge wings
+// (Knowledge + Library3D + Museum3D + Gallery2D + Games3D) inside ONE checked, statically-proved
+// `.Wrela` world with BlanketScope isolation (`privateHistory: true`) and 6-path bit-exact parity.
+import "std/planet.Wrela" as Planet;
+import "std/sky.Wrela" as Sky;
+import "std/world_regions.Wrela" as Regions;
+import "std/botany.Wrela" as Botany;
+import "std/mill_hydraulics.Wrela" as Mill;
+import "std/knowledge.Wrela" as Know;
+import "std/library_3d.Wrela" as Lib3D;
+import "std/museum_3d.Wrela" as Museum;
+import "std/gallery_2d.Wrela" as Gallery;
+import "std/games_3d.Wrela" as Games;
+
+world ValleyFrontier {
+  index Patch = fin(1);
+  index Agent = fin(1);
+  clock fast = @1x;
+
+  // Input channels:
+  //   env_ctrl: bit 0 = lunar_eclipse_on;
+  //             bits 1..6 = solar_phase_offset (0..63);
+  //             bit 7 = mill_gate_open (0=low 8/tick, 1=open 32/tick);
+  //             bit 8 = card_front_facing (1=front hemisphere, 0=opaque back);
+  //             bit 9 = museum_license_cc0 (1=CC0 admitted, 0=unlicensed rejected).
+  //   agent_cmd: 0=rest, 1=read_scroll, 2=inscribe_scroll, 3=tap_museum,
+  //              4=draw_slate, 5=move_game_token, 6=lights_out_press, 7=sokoban_push.
+  //   agent_arg: integer payload (scroll word / museum art_id / stroke bit / puzzle coords).
+  channel env_ctrl[cap: 8] : i32 @input;
+  channel agent_cmd[cap: 8] : i32 @input;
+  channel agent_arg[cap: 8] : i32 @input;
+
+  // --- Shared Links & Clocks (@world) ---
+  field agent_patch[Agent] : idx<Patch> = 0 @world;
+  field patch_agent[Patch] : idx<Agent> = 0 @world;
+  field world_tick[Patch] : i32 = 0 @world;
+  field ctrl_latched[Agent] : i32 = 0 @world;
+  field cmd_latched[Agent] : i32 = 0 @world;
+  field arg_latched[Agent] : i32 = 0 @world;
+
+  // --- Astronomy (Planet + Sky) ---
+  field gravity_mm_s2[Patch] : i32 = 9820 @world;
+  field horizon_m[Patch] : i32 = 4500 @world;
+  field insolation_q8[Patch] : i32 = 256 @world;
+  field eclipse_trans_q8[Patch] : i32 = 256 @world;
+
+  // --- Conserved Valley Hydrology & Mill Water Ledger (statically proved == 12000) ---
+  field spring_water[Patch] : i32 = 11496 @world;
+  field headpond_water[Patch] : i32 = 480 @world;
+  field channel_water[Patch] : i32 = 8 @world;
+  field race_water[Patch] : i32 = 16 @world;
+  field tailrace_water[Patch] : i32 = 0 @world;
+  field spillway_water[Patch] : i32 = 0 @world;
+  field pending_inflow[Patch] : i32 = 0 @world;
+  field pending_spill[Patch] : i32 = 0 @world;
+  field pending_q_gate[Patch] : i32 = 0 @world;
+  field pending_to_race[Patch] : i32 = 0 @world;
+  field pending_drain[Patch] : i32 = 0 @world;
+  field last_gate_flow[Patch] : i32 = 8 @world;
+  field wheel_rpm_q8[Patch] : i32 = 256 @world;
+
+  // --- Conserved Mill Grain -> Flour Ledger (statically proved == 4000) ---
+  field grain_hopper_g[Patch] : i32 = 4000 @world;
+  field flour_milled_g[Patch] : i32 = 0 @world;
+
+  // --- M9 Committed Water Quality, Shore Grade & Palubicki Botany ---
+  field creek_flow_speed[Patch] : i32 = 0 @world;
+  field creek_stagnation[Patch] : i32 = 0 @world;
+  field creek_tannin[Patch] : i32 = 0 @world;
+  field creek_surface_film[Patch] : i32 = 0 @world;
+  field creek_shore_grade[Patch] : i32 = 0 @world;
+  field bank_inundation[Patch] : i32 = 0 @world;
+  field bank_conifer_duff[Patch] : i32 = 12 @world;
+  field bank_exposed_roots[Patch] : i32 = 0 @world;
+  field bank_crown_dna[Patch] : i32 = 0 @world;
+
+  // --- Physical Cultural & Knowledge Wings (Library3D + Museum3D + Gallery2D + Games3D) ---
+  field scroll_word[Patch] : i32 = 0 @world;
+  field scroll_intact[Patch] : i32 = 1 @world;
+  field museum_wave_8d[Patch] : i32 = 0 @world;
+  field museum_sdf_sample[Patch] : i32 = 0 @world;
+  field gallery_slate_marks[Patch] : i32 = 0 @world;
+  field gallery_canvas_8d[Patch] : i32 = 0 @world;
+  field gallery_modality[Patch] : i32 = 0 @world;
+  field games_card_8d[Patch] : i32 = 0 @world;
+  field games_lights_mask[Patch] : i32 = 0 @world;
+  field games_sokoban_mask[Patch] : i32 = 32 @world;
+
+  // Conserved physical tabletop game tokens (statically proved == 32, zero god-code!).
+  field board_src_tokens[Patch] : i32 = 32 @world;
+  field board_dst_tokens[Patch] : i32 = 0 @world;
+  field pending_tok_move[Patch] : i32 = 0 @world;
+
+  // --- Embodied Resident Conserved Energy Ledger (statically proved == 4000) ---
+  field energy_mj[Agent] : i32 = 4000 @world;
+  field heat_mj[Agent] : i32 = 0 @world;
+  field acoustic_mj[Agent] : i32 = 0 @world;
+  field pending_spent_mj[Agent] : i32 = 0 @world;
+  field pending_ac_mj[Agent] : i32 = 0 @world;
+  field action_paid_mj[Agent] : i32 = 0 @world;
+  field hall_eye[Agent] : vec3<fix16> = 0 @world;
+  field hall_hit[Agent] : fix16 = 0 @world;
+  field hall_luma[Agent] : fiber8<i16> = 0 @world;
+
+  // --- Strictly Permitted BlanketScope Observation Packet (@sensorium) ---
+  field obs_packet[Agent] : leech24 = 0 @sensorium;
+  field obs_insolation[Agent] : i32 = 256 @sensorium;
+  field obs_rpm_q8[Agent] : i32 = 256 @sensorium;
+  field obs_flour_g[Agent] : i32 = 0 @sensorium;
+  field obs_tannin[Agent] : i32 = 0 @sensorium;
+  field obs_duff[Agent] : i32 = 12 @sensorium;
+  field obs_crown_dna[Agent] : i32 = 0 @sensorium;
+  field obs_scroll_out[Agent] : i32 = 0 @sensorium;
+  field obs_museum_wave[Agent] : i32 = 0 @sensorium;
+  field obs_gallery_marks[Agent] : i32 = 0 @sensorium;
+  field obs_gallery_canvas[Agent] : i32 = 0 @sensorium;
+  field obs_gallery_modality[Agent] : i32 = 0 @sensorium;
+  field obs_card_8d[Agent] : i32 = 0 @sensorium;
+  field obs_lights_mask[Agent] : i32 = 0 @sensorium;
+  field obs_sokoban_mask[Agent] : i32 = 32 @sensorium;
+  field obs_board_dst[Agent] : i32 = 0 @sensorium;
+  field obs_energy_mj[Agent] : i32 = 4000 @sensorium;
+  field obs_tick[Agent] : i32 = 0 @sensorium;
+
+  // --- Private Resident Cognitive State (@mind + @actuator, mutated strictly inside blanket(a)) ---
+  field mind_world_digest[Agent] : i32 = 0 @mind;
+  field mind_culture_digest[Agent] : i32 = 0 @mind;
+  field mind_ticks_seen[Agent] : i32 = 0 @mind;
+  field mind_intent_cmd[Agent] : i32 = 0 @actuator;
+
+  // Physical SDF geometry: Fold Valley terrace + cultural hall plinth.
+  shape valley_hall(p: vec3<fix16>) -> fix16 {
+    let hall_wall = box(256, 128, 16) @ move(0, 64, 240);
+    let museum_plinth = box(48, 32, 48) @ move(-96, 16, 120);
+    let shelf_wall = box(64, 96, 16) @ move(96, 48, 140);
+    eval(hall_wall | museum_plinth | shelf_wall, p);
+  }
+
+  // 1. Pure input consumer: latch controls into same-lane Agent state.
+  dynamics ingest_inputs @fast (locality: 0, rewind: none) {
+    pop ctrl = env_ctrl;
+    pop cmd = agent_cmd;
+    pop arg = agent_arg;
+    for a: Agent {
+      store ctrl_latched[a] = ctrl;
+      store cmd_latched[a] = cmd;
+      store arg_latched[a] = arg;
+    }
+  }
+
+  // 2. Stage embodied resident action tariff & SDF raymarch.
+  dynamics step_body @fast (locality: 0, rewind: none) {
+    for a: Agent {
+      let cmd = cmd_latched[a];
+      let req = if cmd == 0 { 1 } else {
+        if cmd == 1 { 2 } else {
+          if cmd == 2 { 5 } else {
+            if cmd == 3 { 4 } else {
+              if cmd == 4 { 2 } else {
+                if cmd >= 5 && cmd <= 7 { 2 } else { 0 }
+              }
+            }
+          }
+        }
+      };
+      let can_pay = req > 0 && energy_mj[a] >= req;
+      let spent = if can_pay { req } else { 0 };
+      let ac = if can_pay && cmd == 3 { 2 } else { 0 };
+      store pending_spent_mj[a] = spent;
+      store pending_ac_mj[a] = ac;
+      store action_paid_mj[a] = spent;
+      store hall_eye[a] = vec3(to_fix16(0), to_fix16(48), to_fix16(0));
+      store hall_hit[a] = sdf_raymarch(valley_hall, vec3(to_fix16(0), to_fix16(48), to_fix16(0)), vec3(0, 0, 256), 32);
+    }
+  }
+
+  // 2a. Statically proved conserved resident energy ledger (`valley_energy_closed == 4000`).
+  dynamics account_energy @fast (locality: 0, rewind: none) {
+    for a: Agent {
+      let spent = clamp(pending_spent_mj[a], 0, energy_mj[a]);
+      store energy_mj[a] = energy_mj[a] - spent;
+      store heat_mj[a] = heat_mj[a] + spent;
+      let ac = clamp(pending_ac_mj[a], 0, heat_mj[a]);
+      store heat_mj[a] = heat_mj[a] - ac;
+      store acoustic_mj[a] = acoustic_mj[a] + ac;
+    }
+  }
+
+  // 2b. Dedicated SDF optical luma pass.
+  dynamics optics @fast (locality: 0, rewind: none) {
+    for a: Agent {
+      store hall_luma[a] = sdf_luma8(valley_hall, hall_eye[a], vec3(0, 0, 256), 0);
+    }
+  }
+
+  // 3a. Step astronomy, M9 ecology/hydrology, mill flow staging, and cultural wings.
+  dynamics step_valley @fast (locality: 0, rewind: none) {
+    for pt: Patch {
+      let a = patch_agent[pt];
+      let ctrl = ctrl_latched[a];
+      let cmd = cmd_latched[a];
+      let arg = arg_latched[a];
+      let paid = action_paid_mj[a];
+      let tick = world_tick[pt];
+
+      // Astronomy (Planet + Sky): disk-overlap solar eclipse + gravity + horizon.
+      let lunar_on = ctrl & 1;
+      let phase_off = (ctrl >> 1) & 63;
+      let step_no = tick + phase_off;
+      let sx = Sky__sun_x(step_no);
+      let sy = Sky__sun_y(0);
+      let sz = Sky__sun_z(step_no);
+      let mx = Sky__moon_x(step_no, 4);
+      let my = Sky__moon_y(0);
+      let mz = Sky__moon_z(step_no, 4);
+      let insol = Sky__surface_insolation(200, 0, 160, sx, sy, sz, mx, my, mz, lunar_on);
+      let etrans = Sky__eclipse_transmission_q8(200, 0, 160, sx, sy, sz, mx, my, mz, lunar_on);
+      let grav = Planet__gravity_mm_s2(120);
+      let hor = Planet__horizon_m(170);
+
+      // Mill & Valley Hydrology staging (transfers execute strictly in account_water & account_grain).
+      let gate_open = ((ctrl >> 7) & 1) != 0;
+      let inflow = clamp(if gate_open { 32 } else { 8 }, 0, spring_water[pt]);
+      let hp1 = headpond_water[pt] + inflow;
+      let hp_cap = Mill__headpond_high_cap();
+      let spill = clamp(hp1 - hp_cap, 0, hp1);
+      let hp2 = hp1 - spill;
+      let q_gate = clamp(Mill__step_gate_flow(gate_open, hp2), 0, hp2);
+      let ch1 = channel_water[pt] + q_gate;
+      let to_race = clamp(q_gate, 0, ch1);
+      let rc1 = race_water[pt] + to_race;
+      let target_rc = min(to_race * 2, Mill__race_target_cap());
+      let drain = clamp(rc1 - target_rc, 0, rc1);
+
+      // M9 Committed Water Quality & Palubicki/Pipe-Model Botany coupled to gate flow & insolation.
+      let c_word = if gate_open { Regions__velocity_word(12, 0) } else { Regions__velocity_word(0, 0) };
+      let spd = Regions__flow_speed(c_word, if gate_open { q_gate } else { 1 }, if gate_open { drain } else { 1 });
+      let stag = Regions__next_stagnation(creek_stagnation[pt], race_water[pt], spd);
+      let tan = Regions__next_tannin(creek_tannin[pt], race_water[pt], spd, stag, 4, bank_conifer_duff[pt], 1);
+      let film = Regions__next_surface_film(creek_surface_film[pt], race_water[pt], spd, stag, tan);
+      let shore = Regions__pack_shore_grade(race_water[pt], 48, spd, 120, 64, 3, bank_conifer_duff[pt]);
+
+      let inund = Botany__next_inundation(bank_inundation[pt], race_water[pt], spd);
+      let duff = Botany__next_conifer_duff(bank_conifer_duff[pt], 3, 2, 2, spd, 4);
+      let roots = Botany__exposed_root_index(8, duff, 2, 32);
+      let dna = Botany__pack_watershed_crown_dna(12, 36, insol, inund, 2, -1, 5, true);
+
+      // Cultural Wings: Library3D + Museum3D + Gallery2D + Games3D.
+      let scroll_next = if cmd == 2 && paid >= 5 { arg } else { scroll_word[pt] };
+      let scroll_kept = Know__passive_persist_glyph(scroll_next, 0, scroll_intact[pt]);
+
+      let lic_cc0 = (ctrl >> 9) & 1;
+      let art_id = clamp(arg, 0, 19);
+      let m_wave = if cmd == 3 { Museum__artifact_tap_wave_8d(art_id, lic_cc0, paid) } else { museum_wave_8d[pt] };
+      let m_sdf = Museum__artifact_sdf_mm(art_id, 0, 0, 0);
+
+      let slate_next = if cmd == 4 {
+        Gallery__slate_apply_stroke(gallery_slate_marks[pt], arg, paid, 1, 1)
+      } else {
+        gallery_slate_marks[pt]
+      };
+      let canvas_obs = Gallery__canvas_observe_8d(12345 ^ slate_next, 1, 1024, 1, 1, 0, 1, 0);
+      let g_mod = Gallery__modality_from_senses(if cmd == 3 { 16 } else { 1 }, if cmd == 3 { 0 } else { 1 }, 64, 0);
+
+      let front_nx = if ((ctrl >> 8) & 1) != 0 { 1 } else { -1 };
+      let card_8d = Games__single_sided_face_8d(777, front_nx, 0, 1, 0, 0, 1, 0);
+      let tok_mv = if cmd == 5 { Games__physical_token_transfer(board_src_tokens[pt], paid, 1) } else { 0 };
+      let lo_mask = if cmd == 6 {
+        Games__lights_out_step(games_lights_mask[pt], arg & 3, (arg >> 2) & 3, paid)
+      } else {
+        games_lights_mask[pt]
+      };
+      let soko_mask = if cmd == 7 {
+        Games__sokoban_push_crates(games_sokoban_mask[pt], 0, 0, 1, 1, 0, paid)
+      } else {
+        games_sokoban_mask[pt]
+      };
+
+      store gravity_mm_s2[pt] = grav;
+      store horizon_m[pt] = hor;
+      store insolation_q8[pt] = insol;
+      store eclipse_trans_q8[pt] = etrans;
+      store pending_inflow[pt] = inflow;
+      store pending_spill[pt] = spill;
+      store pending_q_gate[pt] = q_gate;
+      store pending_to_race[pt] = to_race;
+      store pending_drain[pt] = drain;
+      store last_gate_flow[pt] = q_gate;
+      store wheel_rpm_q8[pt] = Mill__wheel_rpm_q8(q_gate);
+      store creek_flow_speed[pt] = spd;
+      store creek_stagnation[pt] = stag;
+      store creek_tannin[pt] = tan;
+      store creek_surface_film[pt] = film;
+      store creek_shore_grade[pt] = shore;
+      store bank_inundation[pt] = inund;
+      store bank_conifer_duff[pt] = duff;
+      store bank_exposed_roots[pt] = roots;
+      store bank_crown_dna[pt] = dna;
+      store scroll_word[pt] = scroll_kept;
+      store museum_wave_8d[pt] = m_wave;
+      store museum_sdf_sample[pt] = m_sdf;
+      store gallery_slate_marks[pt] = slate_next;
+      store gallery_canvas_8d[pt] = canvas_obs;
+      store gallery_modality[pt] = g_mod;
+      store games_card_8d[pt] = card_8d;
+      store games_lights_mask[pt] = lo_mask;
+      store games_sokoban_mask[pt] = soko_mask;
+      store pending_tok_move[pt] = tok_mv;
+      store world_tick[pt] = (tick + 1) & 1073741823;
+    }
+  }
+
+  // 3b. Statically proved conserved water ledger (`valley_water_closed == 12000`).
+  dynamics account_water @fast (locality: 0, rewind: none) {
+    for pt: Patch {
+      let inflow = clamp(pending_inflow[pt], 0, spring_water[pt]);
+      store spring_water[pt] = spring_water[pt] - inflow;
+      store headpond_water[pt] = headpond_water[pt] + inflow;
+      let spill = clamp(pending_spill[pt], 0, headpond_water[pt]);
+      store headpond_water[pt] = headpond_water[pt] - spill;
+      store spillway_water[pt] = spillway_water[pt] + spill;
+      let q_gate = clamp(pending_q_gate[pt], 0, headpond_water[pt]);
+      store headpond_water[pt] = headpond_water[pt] - q_gate;
+      store channel_water[pt] = channel_water[pt] + q_gate;
+      let to_race = clamp(pending_to_race[pt], 0, channel_water[pt]);
+      store channel_water[pt] = channel_water[pt] - to_race;
+      store race_water[pt] = race_water[pt] + to_race;
+      let drain = clamp(pending_drain[pt], 0, race_water[pt]);
+      store race_water[pt] = race_water[pt] - drain;
+      store tailrace_water[pt] = tailrace_water[pt] + drain;
+    }
+  }
+
+  // 3c. Statically proved conserved grain -> flour ledger (`valley_grain_closed == 4000`).
+  dynamics account_grain @fast (locality: 0, rewind: none) {
+    for pt: Patch {
+      let milled = clamp(pending_q_gate[pt] >> 1, 0, grain_hopper_g[pt]);
+      store grain_hopper_g[pt] = grain_hopper_g[pt] - milled;
+      store flour_milled_g[pt] = flour_milled_g[pt] + milled;
+    }
+  }
+
+  // 3d. Statically proved conserved physical tabletop game token ledger (`valley_tokens_closed == 32`).
+  dynamics account_tokens @fast (locality: 0, rewind: none) {
+    for pt: Patch {
+      let mv = clamp(pending_tok_move[pt], 0, board_src_tokens[pt]);
+      store board_src_tokens[pt] = board_src_tokens[pt] - mv;
+      store board_dst_tokens[pt] = board_dst_tokens[pt] + mv;
+    }
+  }
+
+  // 4. Deliver strictly permitted BlanketScope sensorium packet.
+  dynamics deliver @fast (locality: 0, rewind: none) {
+    for a: Agent {
+      let pt = agent_patch[a];
+      let lu = hall_luma[a];
+      let rd_ok = if cmd_latched[a] == 1 && action_paid_mj[a] >= 2 { 1 } else { 0 };
+      let emitted_scroll = Lib3D__shelf_brick_read_8d(
+        scroll_word[pt], 0, 1, 0, rd_ok, 0, 0, 0, 0);
+
+      store obs_packet[a] = pack24(
+        lo16(lane8(lu, 0)), lo16(lane8(lu, 1)), lo16(lane8(lu, 2)), lo16(lane8(lu, 3)),
+        lo16(lane8(lu, 4)), lo16(lane8(lu, 5)), lo16(lane8(lu, 6)), lo16(lane8(lu, 7)),
+        lo16(insolation_q8[pt]), lo16(eclipse_trans_q8[pt]), lo16(wheel_rpm_q8[pt]), lo16(creek_tannin[pt]),
+        lo16(creek_surface_film[pt]), lo16(bank_conifer_duff[pt]), lo16(bank_exposed_roots[pt]), lo16(creek_flow_speed[pt]),
+        lo16(museum_wave_8d[pt] & 32767), lo16(gallery_modality[pt]), lo16(gallery_slate_marks[pt] & 32767), lo16(games_card_8d[pt] & 32767),
+        lo16(games_lights_mask[pt]), lo16(games_sokoban_mask[pt]), lo16(board_dst_tokens[pt]), lo16(energy_mj[a]));
+      store obs_insolation[a] = insolation_q8[pt];
+      store obs_rpm_q8[a] = wheel_rpm_q8[pt];
+      store obs_flour_g[a] = flour_milled_g[pt];
+      store obs_tannin[a] = creek_tannin[pt];
+      store obs_duff[a] = bank_conifer_duff[pt];
+      store obs_crown_dna[a] = bank_crown_dna[pt];
+      store obs_scroll_out[a] = emitted_scroll;
+      store obs_museum_wave[a] = museum_wave_8d[pt];
+      store obs_gallery_marks[a] = gallery_slate_marks[pt];
+      store obs_gallery_canvas[a] = gallery_canvas_8d[pt];
+      store obs_gallery_modality[a] = gallery_modality[pt];
+      store obs_card_8d[a] = games_card_8d[pt];
+      store obs_lights_mask[a] = games_lights_mask[pt];
+      store obs_sokoban_mask[a] = games_sokoban_mask[pt];
+      store obs_board_dst[a] = board_dst_tokens[pt];
+      store obs_energy_mj[a] = energy_mj[a];
+      store obs_tick[a] = world_tick[pt];
+    }
+  }
+
+  // 5. Strictly isolated BlanketScope resident policy (reads ONLY @sensorium + @mind).
+  dynamics policy @fast blanket(a) (locality: 0, rewind: none) {
+    for a: Agent {
+      let pkt = obs_packet[a];
+      let w_mix = ((mind_world_digest[a] * 31) ^ (lane24(pkt, 8) + lane24(pkt, 10) + obs_tannin[a] + obs_duff[a])) & 2147483647;
+      let c_mix = ((mind_culture_digest[a] * 31) ^ (obs_scroll_out[a] + obs_museum_wave[a] + obs_gallery_marks[a] + obs_card_8d[a])) & 2147483647;
+      store mind_world_digest[a] = w_mix;
+      store mind_culture_digest[a] = c_mix;
+      store mind_ticks_seen[a] = mind_ticks_seen[a] + 1;
+      store mind_intent_cmd[a] = if obs_insolation[a] < 64 { 1 } else { if obs_rpm_q8[a] < 512 { 3 } else { 5 } };
+    }
+  }
+
+  // --- 4 Statically Proved Nonnegative Conservation Laws (`wrela prove --v2 --require-all`) ---
+  law valley_water_closed {
+    reduce(+, 0, for pt: Patch =>
+      spring_water[pt] + headpond_water[pt] + channel_water[pt] +
+      race_water[pt] + tailrace_water[pt] + spillway_water[pt]) == 12000;
+  }
+
+  law valley_grain_closed {
+    reduce(+, 0, for pt: Patch => grain_hopper_g[pt] + flour_milled_g[pt]) == 4000;
+  }
+
+  law valley_tokens_closed {
+    reduce(+, 0, for pt: Patch => board_src_tokens[pt] + board_dst_tokens[pt]) == 32;
+  }
+
+  law valley_energy_closed {
+    reduce(+, 0, for a: Agent => energy_mj[a] + heat_mj[a] + acoustic_mj[a]) == 4000;
+  }
+
+  probe total_flour @fast { reduce(+, 0, for pt: Patch => flour_milled_g[pt]); }
+  probe total_tokens_moved @fast { reduce(+, 0, for pt: Patch => board_dst_tokens[pt]); }
+}
