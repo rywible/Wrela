@@ -714,12 +714,16 @@ world BrowserWalk {
   step room(x: i32, y: i32, z: i32, dx: i32, dy: i32, dz: i32, dir:i32) -> i32 {
     let table = abs(x)<=288 && z>=117 && z<=371 && y>=172 && y<300;
     let exterior = z > 1057;
-    let seam = ((x+80)%160)==0 || ((z+52)%160)==0;
-    let stone = (if exterior { 184 } else { 117 }) + (if seam { -29 } else { 0 });
+    let gx_s = (x + 1680) % 160;
+    let gz_s = (z + 1652) % 160;
+    let seam = (gx_s >= 0 && gx_s <= 1) || (gz_s >= 0 && gz_s <= 1);
+    let grain = (mottling(x>>4, y>>4, z>>4) >> 4) - 8;
+    let stone = (if exterior { 184 } else { 117 }) + (if seam { -16 } else { grain >> 1 });
     let floorboards = rgb(stone+8,stone+4,stone-5);
     let glint = if dx < 0 { 19 } else { 0 };
     let frame = rgb(23+glint,27+glint,30+glint);
-    let slats = if (x&31)==0 { rgb(61,40,28) } else { rgb(132,93,68) };
+    let bevel = abs((x&31) - 16) >= 15;
+    let slats = if bevel { rgb(106+grain,74+grain,52+grain) } else { rgb(134+grain,95+grain,70+grain) };
     let panel = if abs(x) >= 850 && x>0 || z < -550 || y > 780 { slats } else { frame };
     let envelope = if y < 3 || exterior && y <= 114 { floorboards } else { panel };
     if table { furniture(x,y,z,dx,dy,dz,dir) } else { envelope }
@@ -801,15 +805,16 @@ world BrowserWalk {
   step spray(a:i32,b:i32,h:i32,top:i32,lamina:i32,seed:i32,rush:bool)->i32 {
     let q = clamp((h<<7)/top,0,128);
     let tilt = ((seed>>3)&31);
-    let width=3+(lamina>>1);
-    let flare=if rush { 3+tilt } else { 26+tilt*3 };
+    let asym = ((seed&7)-3)*3;
+    let width=if rush { max(2, 2 + ((lamina + (seed&3))>>2)) } else { 3+(lamina>>1) };
+    let flare=if rush { 10+tilt*2 } else { 26+tilt*3 };
     let main=blade_plane(a,b,q,width,flare);
-    let left=blade_plane((-a*3-b*4)>>2,(a*4-b*3)>>2,q,width-1,64-tilt);
-    let right=blade_plane((b*4-a*3)>>2,(-a*4-b*3)>>2,q,width-1,flare+12);
-    let companion=blade_plane(-b,a,q,width-1,51+tilt);
-    let interior=max(q-88,min(left,right));
-    let tip=max(q-111,min(main,companion));
-    let spear=max(abs(a+(q>>5)),abs(b-((q*tilt)>>9)))-(width>>1);
+    let left=blade_plane((-a*3-b*4)>>2,(a*4-b*3)>>2,q,max(1,width-1),52-tilt+asym);
+    let right=blade_plane((b*4-a*3)>>2,(-a*4-b*3)>>2,q,max(1,width-1),flare+18-asym);
+    let companion=blade_plane(-b,a,q,max(1,width-1),44+tilt+asym);
+    let interior=max(q-(84+(seed&15)),min(left,right));
+    let tip=max(q-(104+(seed&15)),min(main,companion));
+    let spear=max(abs(a+((q*(3+(seed&3)))>>6)),abs(b-((q*tilt)>>8)))-max(1,width>>1);
     min(spear,min(interior,tip))
   }
   step pinnate(a:i32,b:i32,h:i32,top:i32,lamina:i32,seed:i32)->i32 {
@@ -871,9 +876,10 @@ world BrowserWalk {
     let lamina=(phenotype>>12)&7;
     let habit=phenotype&7;
     let phase=mottling(cx,29,cz)*256;
-    let top = max(3,(height*(91+habit*17+(mottling(cx,5,cz)>>1)))>>8);
-    let aa=(x&63)-13-(mottling(cx,139,cz)*39>>8);
-    let bb=(z&63)-13-(mottling(cx,113,cz)*39>>8);
+    let clump_var=mottling(cx>>2,199,cz>>2);
+    let top = max(3,(height*(76+habit*17+(mottling(cx,5,cz)>>1)+(clump_var>>3)))>>8);
+    let aa=(x&63)-10-(mottling(cx,139,cz)*44>>8);
+    let bb=(z&63)-10-(mottling(cx,113,cz)*44>>8);
     let sway = (h*Valley__wind_x[j])>>13;
     let drift = (0-h*Valley__wind_z[j])>>13;
     let lean=(h*((seed&31)-15))>>7;
@@ -1003,7 +1009,11 @@ world BrowserWalk {
       } else { live }
     };
     let woody=if canopy>0 { tree>>2 } else { 2048 };
-    let built=Valley__covered(x,z) || (abs(x-450)<=210 && z>1620 && z<=2480);
+    // Clear the full building slab, stone deck, rotated north ramp and
+    // lateral blade overhang so vegetation never clips through timber or stone.
+    let built=Valley__covered(x,z) ||
+      (abs(x)<=1020 && z>=-620 && z<=1656) ||
+      (abs(x-450)<=248 && z>=1560 && z<=2548);
     let max_herb = if built { 0 } else { if Valley__shrub[j]>0 { 330 } else { if Valley__sedge[j] > 0 { 180 }
                    else { if Valley__fern[j]>0 { 180 } else { if Valley__grass[j]>0 { 118 } else { 0 } } } } };
     let base_gap = y-ground;
@@ -1605,7 +1615,7 @@ world BrowserWalk {
     let structure=z<1640 && x> -1042 && y<856;
     let q=repeat(max: 1, gate=if structure { 0 } else { -1 }) {
       if gate>=0 {
-        to_i32(sdf_raymarch(gallery,vec3(to_fix16(x+((ax*5)>>8)),to_fix16(y+((ay*5)>>8)),to_fix16(z+((az*5)>>8))),vec3(clamp(to_fix16(ax),-256,256),clamp(to_fix16(ay),-256,256),clamp(to_fix16(az),-256,256)),96))
+        to_i32(sdf_raymarch(gallery,vec3(to_fix16(x+((ax*8+128)>>8)),to_fix16(y+((ay*8+128)>>8)),to_fix16(z+((az*8+128)>>8))),vec3(clamp(to_fix16(ax),-256,256),clamp(to_fix16(ay),-256,256),clamp(to_fix16(az),-256,256)),96))
       } else { gate }
     };
     let occluder=repeat(max: 1, gate=if q<0 { 0 } else { -1 }) {

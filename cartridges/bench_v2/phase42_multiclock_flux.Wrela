@@ -1,0 +1,223 @@
+import "std/delta_flux.Wrela" as Flux;
+
+// Three-level multi-clock DeltaFlux differential fixture (@slow=16x, @med=4x,
+// @fast=1x) with a dynamic door shutter on @med and a dynamic lamp on @fast.
+// Every incremental chart is paired against an independent full-recomputation
+// oracle on the exact same held cross-clock inputs and occluders.
+world MultiClockFlux {
+  index Grove = morton3d(4);
+  index Hall = morton3d(4);
+  index Study = morton3d(4);
+  index Control = fin(1);
+
+  clock fast = @1x;
+  clock med = @4x;
+  clock slow = @16x;
+
+  channel drive[cap: 4] : i32 @input;
+
+  // Initial daylight (sky = 384 << 14 = 6291456) so @slow grove is live on tick 1.
+  field ctrl_word[Control] : i32 = 6291456 @world;
+  field ctrl_med[Control] : i32 = 0 @world;
+  field ctrl_slow[Control] : i32 = 0 @world;
+
+  field grove_ctrl[Grove] : idx<Control> = 0 @slow @world;
+  field hall_ctrl[Hall] : idx<Control> = 0 @med @world;
+  field study_ctrl[Study] : idx<Control> = 0 @fast @world;
+  field hall_origin[Hall] : idx<Grove> = 0 @med @world;
+  field study_origin[Study] : idx<Hall> = 0 @fast @world;
+
+  field grove_held[Grove] : i32 = 0 @world;
+  field hall_held[Hall] : i32 = 0 @world;
+
+  field grove_packet[Grove] : i32 = 0 @world;
+  field grove_change[Grove] : i32 = 0 @world;
+  field grove_light[Grove] : i32 = 0 @world;
+  field full_grove_pkt[Grove] : i32 = 0 @world;
+  field complete_grove[Grove] : i32 = 0 @world;
+
+  field hall_packet[Hall] : i32 = 0 @world;
+  field hall_change[Hall] : i32 = 0 @world;
+  field hall_light[Hall] : i32 = 0 @world;
+  field full_hall_pkt[Hall] : i32 = 0 @world;
+  field complete_hall[Hall] : i32 = 0 @world;
+
+  field study_packet[Study] : i32 = 0 @world;
+  field study_change[Study] : i32 = 0 @world;
+  field study_light[Study] : i32 = 0 @world;
+  field full_study_pkt[Study] : i32 = 0 @world;
+  field complete_study[Study] : i32 = 0 @world;
+
+  dynamics actuate @fast (locality: 0, rewind: none) {
+    pop signal = drive;
+    for a: Control { store ctrl_word[a] = signal; }
+  }
+
+  dynamics slow_receive @slow (locality: 0, rewind: none) {
+    for a: Control { store ctrl_slow[a] = hold(ctrl_word[a]); }
+  }
+
+  dynamics grove_emit @slow (locality: 0, rewind: none) {
+    for cell: Grove {
+      let word = ctrl_slow[grove_ctrl[cell]];
+      let i = to_i32(cell);
+      let sky = (word >> 14) & 511;
+      let source = Flux__bands(sky, (sky * 7) >> 3, sky);
+      let mat = Flux__bands(140, 156, 172);
+      store full_grove_pkt[cell] = Flux__outgoing(source, complete_grove[cell], mat);
+      let emitted = Flux__outgoing(source, grove_light[cell], mat);
+      store grove_change[cell] = emitted - grove_packet[cell];
+      store grove_packet[cell] = emitted;
+    }
+  }
+
+  dynamics grove_propagate @slow (locality: 1, rewind: none) {
+    for cell: Grove {
+      let i = to_i32(cell);
+      let change = Flux__incoming(i,
+        grove_change[index_at(cell, Flux__adjacent(i, 1, false))],
+        grove_change[index_at(cell, Flux__adjacent(i, 1, true))],
+        grove_change[index_at(cell, Flux__adjacent(i, 2, false))],
+        grove_change[index_at(cell, Flux__adjacent(i, 2, true))],
+        grove_change[index_at(cell, Flux__adjacent(i, 4, false))],
+        grove_change[index_at(cell, Flux__adjacent(i, 4, true))]);
+      store grove_light[cell] = grove_light[cell] + change;
+    }
+  }
+
+  dynamics grove_rebuild @slow (locality: 1, rewind: none) {
+    for cell: Grove {
+      let i = to_i32(cell);
+      let x = Flux__axis(i);
+      let y = Flux__axis(i >> 1);
+      let z = Flux__axis(i >> 2);
+      store complete_grove[cell] =
+        (if x == 0 { 0 } else { full_grove_pkt[index_at(cell, Flux__morton(x - 1, y, z))] }) +
+        (if x == 3 { 0 } else { full_grove_pkt[index_at(cell, Flux__morton(x + 1, y, z))] }) +
+        (if y == 0 { 0 } else { full_grove_pkt[index_at(cell, Flux__morton(x, y - 1, z))] }) +
+        (if y == 3 { 0 } else { full_grove_pkt[index_at(cell, Flux__morton(x, y + 1, z))] }) +
+        (if z == 0 { 0 } else { full_grove_pkt[index_at(cell, Flux__morton(x, y, z - 1))] }) +
+        (if z == 3 { 0 } else { full_grove_pkt[index_at(cell, Flux__morton(x, y, z + 1))] });
+    }
+  }
+
+  dynamics med_receive @med (locality: 0, rewind: none) {
+    for a: Control { store ctrl_med[a] = hold(ctrl_word[a]); }
+    for cell: Grove { store grove_held[cell] = hold(grove_light[cell]); }
+  }
+
+  dynamics hall_emit @med (locality: 0, rewind: none) {
+    for cell: Hall {
+      let word = ctrl_med[hall_ctrl[cell]];
+      let i = to_i32(cell);
+      let x = Flux__axis(i);
+      let z = Flux__axis(i >> 2);
+      let door_open = (word >> 10) & 7;
+      // Moving sliding door occluder along z==3 face.
+      let aperture = if z == 3 && x < door_open { 240 } else { 64 };
+      let outer = grove_held[index_at(hall_origin[cell], i)];
+      let source = Flux__color(outer, aperture, aperture, aperture);
+      let mat = Flux__bands(192, 176, 152);
+      store full_hall_pkt[cell] = Flux__outgoing(source, complete_hall[cell], mat);
+      let emitted = Flux__outgoing(source, hall_light[cell], mat);
+      store hall_change[cell] = emitted - hall_packet[cell];
+      store hall_packet[cell] = emitted;
+    }
+  }
+
+  dynamics hall_propagate @med (locality: 1, rewind: none) {
+    for cell: Hall {
+      let i = to_i32(cell);
+      let change = Flux__incoming(i,
+        hall_change[index_at(cell, Flux__adjacent(i, 1, false))],
+        hall_change[index_at(cell, Flux__adjacent(i, 1, true))],
+        hall_change[index_at(cell, Flux__adjacent(i, 2, false))],
+        hall_change[index_at(cell, Flux__adjacent(i, 2, true))],
+        hall_change[index_at(cell, Flux__adjacent(i, 4, false))],
+        hall_change[index_at(cell, Flux__adjacent(i, 4, true))]);
+      store hall_light[cell] = hall_light[cell] + change;
+    }
+  }
+
+  dynamics hall_rebuild @med (locality: 1, rewind: none) {
+    for cell: Hall {
+      let i = to_i32(cell);
+      let x = Flux__axis(i);
+      let y = Flux__axis(i >> 1);
+      let z = Flux__axis(i >> 2);
+      store complete_hall[cell] =
+        (if x == 0 { 0 } else { full_hall_pkt[index_at(cell, Flux__morton(x - 1, y, z))] }) +
+        (if x == 3 { 0 } else { full_hall_pkt[index_at(cell, Flux__morton(x + 1, y, z))] }) +
+        (if y == 0 { 0 } else { full_hall_pkt[index_at(cell, Flux__morton(x, y - 1, z))] }) +
+        (if y == 3 { 0 } else { full_hall_pkt[index_at(cell, Flux__morton(x, y + 1, z))] }) +
+        (if z == 0 { 0 } else { full_hall_pkt[index_at(cell, Flux__morton(x, y, z - 1))] }) +
+        (if z == 3 { 0 } else { full_hall_pkt[index_at(cell, Flux__morton(x, y, z + 1))] });
+    }
+  }
+
+  dynamics fast_receive @fast (locality: 0, rewind: none) {
+    for cell: Hall { store hall_held[cell] = hold(hall_light[cell]); }
+  }
+
+  dynamics study_emit @fast (locality: 0, rewind: none) {
+    for cell: Study {
+      let word = ctrl_word[study_ctrl[cell]];
+      let i = to_i32(cell);
+      let lamp_power = word & 1023;
+      let emitter = if i == 7 { Flux__bands(lamp_power, (lamp_power * 3) >> 2, lamp_power >> 1) } else { 0 };
+      let room = hall_held[index_at(study_origin[cell], i)];
+      let source = Flux__combine(emitter, Flux__color(room, 180, 172, 160));
+      let mat = Flux__bands(216, 196, 168);
+      store full_study_pkt[cell] = Flux__outgoing(source, complete_study[cell], mat);
+      let emitted = Flux__outgoing(source, study_light[cell], mat);
+      store study_change[cell] = emitted - study_packet[cell];
+      store study_packet[cell] = emitted;
+    }
+  }
+
+  dynamics study_propagate @fast (locality: 1, rewind: none) {
+    for cell: Study {
+      let i = to_i32(cell);
+      let change = Flux__incoming(i,
+        study_change[index_at(cell, Flux__adjacent(i, 1, false))],
+        study_change[index_at(cell, Flux__adjacent(i, 1, true))],
+        study_change[index_at(cell, Flux__adjacent(i, 2, false))],
+        study_change[index_at(cell, Flux__adjacent(i, 2, true))],
+        study_change[index_at(cell, Flux__adjacent(i, 4, false))],
+        study_change[index_at(cell, Flux__adjacent(i, 4, true))]);
+      store study_light[cell] = study_light[cell] + change;
+    }
+  }
+
+  dynamics study_rebuild @fast (locality: 1, rewind: none) {
+    for cell: Study {
+      let i = to_i32(cell);
+      let x = Flux__axis(i);
+      let y = Flux__axis(i >> 1);
+      let z = Flux__axis(i >> 2);
+      store complete_study[cell] =
+        (if x == 0 { 0 } else { full_study_pkt[index_at(cell, Flux__morton(x - 1, y, z))] }) +
+        (if x == 3 { 0 } else { full_study_pkt[index_at(cell, Flux__morton(x + 1, y, z))] }) +
+        (if y == 0 { 0 } else { full_study_pkt[index_at(cell, Flux__morton(x, y - 1, z))] }) +
+        (if y == 3 { 0 } else { full_study_pkt[index_at(cell, Flux__morton(x, y + 1, z))] }) +
+        (if z == 0 { 0 } else { full_study_pkt[index_at(cell, Flux__morton(x, y, z - 1))] }) +
+        (if z == 3 { 0 } else { full_study_pkt[index_at(cell, Flux__morton(x, y, z + 1))] });
+    }
+  }
+
+  law study_identical @fast {
+    reduce(+, 0, for c: Study =>
+      if study_light[c] != complete_study[c] || study_packet[c] != full_study_pkt[c]
+      { 1 } else { 0 }) == 0;
+  }
+  law hall_identical @med {
+    reduce(+, 0, for c: Hall =>
+      if hall_light[c] != complete_hall[c] || hall_packet[c] != full_hall_pkt[c]
+      { 1 } else { 0 }) == 0;
+  }
+  law grove_identical @slow {
+    reduce(+, 0, for c: Grove =>
+      if grove_light[c] != complete_grove[c] || grove_packet[c] != full_grove_pkt[c]
+      { 1 } else { 0 }) == 0;
+  }
+}
