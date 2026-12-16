@@ -721,6 +721,10 @@ pub struct OpticalMeraConfig {
     pub als_ridge: f64,
     /// Number of deterministic TT-ALS restarts selected strictly on disjoint `ste_val`.
     pub als_restarts: usize,
+    /// When true, auto-detects the object's active `(u, v)` bounding box from the first 25%
+    /// uniform `als_train` rays and samples the remaining 75% uniformly inside that box
+    /// (zero hit/miss bias inside active bins, 3x-4x richer hit density per angular bin).
+    pub als_focus_active_box: bool,
     pub ste_train_count: usize,
     pub ste_val_count: usize,
     /// Disjoint finite certification domain where `OpticalTT` + bounded `DefectM` may be certified.
@@ -753,6 +757,7 @@ impl OpticalMeraConfig {
             als_sweeps: 10,
             als_ridge: 1.5e-2,
             als_restarts: 1,
+            als_focus_active_box: false,
             ste_train_count: 256,
             ste_val_count: 128,
             cert_domain_count: 160,
@@ -898,6 +903,92 @@ fn sample_als_train_rays<O: OfflineOracle>(
     let target_len = uniform_count + interior_count;
     while out.len() < target_len {
         let k = hash_ray_interior(b"optical-mera-als-interior-v1", seed, nonce);
+        nonce = nonce.wrapping_add(1);
+        if used.insert(k) {
+            let s = oracle.sample(k)?;
+            if s[7] == 255 {
+                return Err("reference oracle returned invalid traversal sentinel (255)".into());
+            }
+            out.push((k, s));
+        }
+    }
+    Ok(out)
+}
+
+fn hash_ray_in_uv_box(
+    tag: &[u8],
+    seed: u32,
+    idx: u32,
+    u_min: u8,
+    u_span: u8,
+    v_min: u8,
+    v_span: u8,
+) -> Ray {
+    let mut h = Sha256::new();
+    h.update(tag);
+    h.update(seed.to_le_bytes());
+    h.update(idx.to_le_bytes());
+    let d = h.finalize();
+    [
+        u_min + (d[0] % u_span.max(1)),
+        v_min + (d[1] % v_span.max(1)),
+        d[2] & 31,
+        d[3] & 31,
+        d[4] & 31,
+        d[5] & 31,
+    ]
+}
+
+fn sample_als_active_box_rays<O: OfflineOracle>(
+    oracle: &mut O,
+    seed: u32,
+    count: usize,
+    used: &mut BTreeSet<Ray>,
+) -> Result<Vec<(Ray, Sample)>, String> {
+    // Phase 1: 25% full-domain uniform [0..31]^6 to lock empty border bins to exact 0
+    // and auto-detect the object's active `(u, v)` bounding box strictly from training rays.
+    let uniform_count = (count / 4).max(1024).min(count);
+    let mut out = sample_disjoint_rays(
+        oracle,
+        b"optical-mera-als-box-u-v1",
+        seed,
+        uniform_count,
+        used,
+    )?;
+    let mut u_min = 31u8;
+    let mut u_max = 0u8;
+    let mut v_min = 31u8;
+    let mut v_max = 0u8;
+    for &(k, s) in &out {
+        if s[3] > 0 {
+            u_min = u_min.min(k[0]);
+            u_max = u_max.max(k[0]);
+            v_min = v_min.min(k[1]);
+            v_max = v_max.max(k[1]);
+        }
+    }
+    let (u0, u_span, v0, v_span) = if u_min <= u_max && v_min <= v_max {
+        let lo_u = u_min.saturating_sub(1);
+        let hi_u = (u_max + 1).min(31);
+        let lo_v = v_min.saturating_sub(1);
+        let hi_v = (v_max + 1).min(31);
+        (lo_u, hi_u - lo_u + 1, lo_v, hi_v - lo_v + 1)
+    } else {
+        (0, 32, 0, 32)
+    };
+
+    // Phase 2: 75% unbiased uniform sampling inside `[u0..=u0+u_span-1] x [v0..=v0+v_span-1] x [0..31]^4`.
+    let mut nonce = 0u32;
+    while out.len() < count {
+        let k = hash_ray_in_uv_box(
+            b"optical-mera-als-box-in-v1",
+            seed,
+            nonce,
+            u0,
+            u_span,
+            v0,
+            v_span,
+        );
         nonce = nonce.wrapping_add(1);
         if used.insert(k) {
             let s = oracle.sample(k)?;
@@ -2323,12 +2414,21 @@ pub fn distill_mera_level<O: OfflineOracle>(
     let level_seed = cfg.seed ^ u32::from(level).wrapping_mul(0x9E37_79B9);
     let mut used = BTreeSet::new();
     let als_train_rays = if cfg.als_train_count > 0 {
-        Some(sample_als_train_rays(
-            oracle,
-            level_seed,
-            cfg.als_train_count,
-            &mut used,
-        )?)
+        if cfg.als_focus_active_box {
+            Some(sample_als_active_box_rays(
+                oracle,
+                level_seed,
+                cfg.als_train_count,
+                &mut used,
+            )?)
+        } else {
+            Some(sample_als_train_rays(
+                oracle,
+                level_seed,
+                cfg.als_train_count,
+                &mut used,
+            )?)
+        }
     } else {
         None
     };
@@ -2393,10 +2493,15 @@ pub fn distill_mera_level<O: OfflineOracle>(
             let mut val_score = 0u128;
             for &(k, target) in &val_rays {
                 let pred = eval_optical_tt_int(&cand, k)?;
+                let hit_mul = if cfg.als_focus_active_box && target[3] > 0 {
+                    2u128
+                } else {
+                    1u128
+                };
                 for c in 0..RANK {
                     let d = i64::from(target[c] - pred[c]);
                     let w = if c < 3 { 3u128 } else { 1u128 };
-                    val_score += w * ((d * d) as u128);
+                    val_score += hit_mul * w * ((d * d) as u128);
                 }
             }
             if val_score < best_val_score {
