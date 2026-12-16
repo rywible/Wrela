@@ -794,6 +794,7 @@ private def scanoutFrame (src : ByteArray) (opts : String)
     return (reply (Json.mkObj ([
       ("artifactHash", toJson (WrelaCore.stateHashBytes bytes).toNat),
       ("memoryPages", toJson m.memPages), ("rowBytes",toJson (4*w)),
+      ("wasmLocals", toJson m.locals.length),
       ("entry",toJson m.funcName), ("binaryRoundtrip",toJson true),
       ("wasmExecutionProof",toJson false)] ++ info)) bytes, nextCache)
   if needWgsl then
