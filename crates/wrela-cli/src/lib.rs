@@ -1,6 +1,7 @@
 //! Library surface for `wrela-cli` (user CLI and multi-core application DST runner).
 
 pub mod inspect;
+pub mod mind_gpu_bridge;
 pub mod runner;
 
 pub use runner::{
