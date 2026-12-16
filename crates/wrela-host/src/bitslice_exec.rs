@@ -380,8 +380,8 @@ impl<const B: usize> BitSlice64<B> {
         // Signed overflow iff `a` and `b` share sign and `sum` has opposite sign!
         let pos_overflow = !sign_a & !sign_b & sign_s;
         let neg_overflow = sign_a & sign_b & !sign_s;
-        let max_val = Self::splat((1i32 << (B - 1)) - 1);
-        let min_val = Self::splat(-(1i32 << (B - 1)));
+        let max_val = Self::splat(if B == 32 { i32::MAX } else { (1i32 << (B - 1)) - 1 });
+        let min_val = Self::splat(if B == 32 { i32::MIN } else { -(1i32 << (B - 1)) });
         let s1 = Self::select(pos_overflow, max_val, sum);
         Self::select(neg_overflow, min_val, s1)
     }
@@ -730,5 +730,45 @@ mod tests {
         let (out, rep) = run_membrane_parity_benchmark(&init, &w, &u, &bias, 32).unwrap();
         assert_eq!(out.len(), n);
         assert!(rep.total_bitsliced_ns > 0);
+    }
+
+    #[test]
+    fn bitslice64_i32_full_width_extrema_and_saturation_exact() {
+        let extrema = [
+            i32::MIN,
+            i32::MIN + 1,
+            -1_000_000,
+            -1,
+            0,
+            1,
+            1_000_000,
+            i32::MAX - 1,
+            i32::MAX,
+        ];
+        let mut a = [0i32; 64];
+        let mut b = [0i32; 64];
+        for i in 0..64 {
+            a[i] = extrema[i % extrema.len()];
+            b[i] = extrema[(i * 5 + 1) % extrema.len()];
+        }
+        let pa = BitSlice64::<32>::pack_i32(&a);
+        let pb = BitSlice64::<32>::pack_i32(&b);
+        assert_eq!(pa.unpack_i32(), a);
+
+        let add_w = pa.add_wrapping(pb).unpack_i32();
+        let sub_w = pa.sub_wrapping(pb).unpack_i32();
+        let add_s = pa.add_saturating(pb).unpack_i32();
+        let lt_mask = pa.lt_signed(pb);
+        let clamped = pa
+            .clamp_signed(BitSlice64::<32>::splat(-500_000), BitSlice64::<32>::splat(500_000))
+            .unpack_i32();
+
+        for i in 0..64 {
+            assert_eq!(add_w[i], a[i].wrapping_add(b[i]));
+            assert_eq!(sub_w[i], a[i].wrapping_sub(b[i]));
+            assert_eq!(add_s[i], a[i].saturating_add(b[i]));
+            assert_eq!(((lt_mask >> i) & 1) == 1, a[i] < b[i]);
+            assert_eq!(clamped[i], a[i].clamp(-500_000, 500_000));
+        }
     }
 }

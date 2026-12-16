@@ -207,7 +207,7 @@ fn spatial_os_home_lookback_cow_branch_diff_and_return_home_invariance() {
 
     let mut session = HomeWorldSession::new(base, residents);
 
-    // Advance Home 20 ticks with physical intents and a Sovereign Desk document.
+    // Advance Home 20 ticks with physical intents and a Sovereign Desk note.
     for t in 0..20u64 {
         let intent = Some(PhysicalIntent {
             page: (t % 4) as usize,
