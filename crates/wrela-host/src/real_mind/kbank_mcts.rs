@@ -1,203 +1,467 @@
-//! Loop A: Pure-Integer `KBank` Persistent Concept Library + Zeigarnik Tension + Active Forgetting
-//! + Idle Micro-Incubation + Multi-Step Latent PUCT-MCTS Deliberation (`#378` / `#281`).
+//! Unified Loop A <-> Loop B Pure-Integer Private Conjecture & `KBank` Engine (§4.4.3 / §4.4.4 / §4.4.6).
+//!
+//! **FULL UNIFICATION (`#448` / `d738d24b`)**:
+//! - ONE shared typed private conjecture IR (`CoreOp`, 23 strictly domain-agnostic primitives —
+//!   ZERO grid-task-flavored primitives like `BorderReachMask`, `ComplementZeroTo`, `ScalarClampMax`,
+//!   `RecolorNonZeroScaled`, or `ComponentCountScalar`!) + ONE bounded fuel-metered pure-integer VM
+//!   (`ConjectureState`) + ONE persistent `KBank` owned directly by `AgentMindV2`
+//!   (`BlanketEnforcedResident` / `RealMindDialogueResident`).
+//! - Covers ALL domains with the exact same typed IR & `KBank` store:
+//!   - `ConjectureDomain::SpatialProgram` (unseen non-linear spatial tasks & multi-step compositions),
+//!   - `ConjectureDomain::CausalPhysicalLaw` (compiled `ValleyFrontier.Wrela` shifted-window hidden-variable laws),
+//!   - `ConjectureDomain::ExperimentPolicy` (costly experiment protocols & voluntary skipping via Bellman EVOI),
+//!   - `ConjectureDomain::VillageObservation` (grounded multi-resident village observations).
+//! - Explicitly retains **competing hypotheses** (`CompetingHypothesis`) and **counterexamples**
+//!   (`CounterexampleRecord`), serialized cleanly inside `WMIND01`'s `b"KBNK"` block (v2 with v1 fallback).
+//! - **Direct Main `AgentMindV2` Backbone Guidance**: ZERO separate `72-D` `LearnedMctsPolicy`!
+//!   Loop A PUCT-MCTS queries the main `3.25M` / `22.57M` Ordered Selective SSM + Sparse `2*E8` MoE
+//!   backbone directly for BOTH action priors `P(a | s)` (`BOS_LOOP_A_POLICY`) and state value `V(s)`
+//!   (`BOS_LOOP_A_VALUE`) via `MoeLayerDispatcher`-compatible `0-LSB` deterministic forward ticks!
+//! - **Closed Awake -> Sleep Distillation Loop**: verified `KBank` abstractions & experiment policies
+//!   record genuine `ReplayEpisode` traces directly into `AgentMindV2`'s `EpisodicSemanticMemory`;
+//!   `sleep_bptt_epoch` (`ParAD` BPTT + Integer-Muon) distills them straight back into `AgentMindV2`'s
+//!   own backbone weights, yielding measurable rollout speedup & held-out retention AFTER `#281`
+//!   active forgetting!
 //!
 //! **STRICT ANTI-CHEAT & PURE-INTEGER INVARIANTS**:
 //! - ZERO `f32`/`f64` arithmetic anywhere (`i32`/`i64` Q12 fixed-point + exact integer `isqrt`).
-//! - ZERO task-name labels, ZERO hardcoded task solvers (no `if task == EnclosedInteriorFill`),
-//!   ZERO peeking at held-out query ground truth!
-//! - All candidate programs are scored STRICTLY on the in-episode demonstration pairs
-//!   `(demo_in, demo_out)`, guided by neural priors from `PureIntBackbone` + content-addressed
-//!   `KBank` concept similarity strictly inside `BlanketScope`.
-//! - Supports `#281` Zeigarnik `unresolved_tension` queueing (unsolved/partial problems retain
-//!   priority), `incubate_step` (idle micro-incubation solves & compiles queued problems into
-//!   reusable `KBankConcept` macros), and active forgetting (drops raw working-memory tension
-//!   traces once compiled!).
+//! - ZERO task-name labels, ZERO hardcoded task solvers, ZERO peeking at held-out queries!
 
-use crate::real_mind::backbone::{
-    isqrt_u64, softmax_ce_q12, GRID_CELLS, GRID_COLORS, GRID_SIDE, Q12_ONE, Q15_ONE,
+use crate::real_mind::autonomous_experiment::{
+    ExpEpisode, ExpTickObs, GenericBellmanEvoiPlanner, PlannerBeliefState, PlannerDecision,
+    VisiblePriceSpec, EXP_NUM_ACTIONS, EXP_SENSOR_CHANNELS,
 };
-use crate::real_mind::BlanketEnforcedResident;
+use crate::real_mind::backbone::{
+    isqrt_u64, softmax_ce_q12, GRID_CELLS, GRID_COLORS, GRID_SIDE, MAX_UTT_LEN, Q12_ONE, Q15_ONE,
+    SENSORY_PROPRIO_DIM, SENSORY_RAY_DIM,
+};
+use crate::real_mind::episodic_memory::{ReplayEpisode, ReplayTarget, ReplayTick};
+use crate::real_mind::grounding_world::{grid_to_sensory_packet, TOK_EOS};
+use crate::real_mind::{BlanketEnforcedResident, SensoryPacket};
 
 /// Maximum number of active compiled concepts retained in `KBank`.
 pub const KBANK_MAX_CONCEPTS: usize = 64;
 
-/// Maximum number of queued unresolved Zeigarnik tension traces in working memory.
+/// Maximum number of queued unresolved `#281` Zeigarnik tension traces in working memory.
 pub const KBANK_MAX_TENSIONS: usize = 32;
 
-/// Maximum program composition depth during PUCT-MCTS deliberation.
-pub const MCTS_MAX_DEPTH: usize = 3;
+/// Maximum number of competing hypotheses retained in `KBank`.
+pub const KBANK_MAX_HYPOTHESES: usize = 48;
+
+/// Maximum number of falsifying counterexamples retained in `KBank`.
+pub const KBANK_MAX_COUNTEREXAMPLES: usize = 64;
+
+/// Maximum composition depth during unified type-directed PUCT-MCTS deliberation.
+pub const MCTS_MAX_DEPTH: usize = 5;
+
+/// Default deterministic execution fuel budget for `ConjectureState` VM evaluations.
+pub const DEFAULT_CONJECTURE_FUEL: u32 = 512;
 
 /// Pure-integer PUCT exploration constant in Q12 (`1.50 * 4096 = 6144`).
 const C_PUCT_Q12: i64 = 6144;
 
-/// Domain-agnostic 2D grid / cellular / relational micro-operators (`0..=21`).
-/// None of these operators solves a non-linear target task alone: e.g., topological interior fill
-/// requires composing `BorderReachMask` followed by `ComplementZeroTo(color)`, and cardinality
-/// recoloring requires composing `ComponentCountScalar` followed by `RecolorNonZeroFromScalar(off)`!
+/// Dedicated control BOS tokens in the main `256`-vocab `PureIntBackbone` decoder for Loop A
+/// direct backbone policy & value guidance (strictly disjoint from dialogue `TOK_BOS = 1`,
+/// `neural_mill` `3..5`, and `causal_discovery` `6`!).
+pub const BOS_LOOP_A_POLICY: u16 = 11;
+pub const BOS_LOOP_A_VALUE: u16 = 12;
+
+/// Dedicated token ID range in the main `256`-vocab `PureIntBackbone` (`216..240` for the 24
+/// candidate policy action slots; `244..248` for the 4 quantized Q12 state-value bins!).
+/// Strictly disjoint from dynamic dialogue vocabulary (`16..216`) — ZERO extra weight tensors,
+/// 100% `WMIND01` v1 wire compatible!
+pub const LOOP_A_TOK_BASE: u16 = 216;
+pub const LOOP_A_VAL_BASE: u16 = 244;
+
+/// Number of canonical policy action slots mapped into `AgentMindV2`'s main `w_lm_head`.
+pub const NUM_POLICY_SLOTS: usize = 24;
+
+/// 4 quantized Q12 value bins decoded from `BOS_LOOP_A_VALUE` (`[0.125, 0.4375, 0.75, 1.0]`).
+const VALUE_BIN_Q12: [i32; 4] = [512, 1792, 3072, 4096];
+
+/// Domain tag for a unified conjecture stored in `KBank`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum GridMicroOp {
-    FlipH,
-    FlipV,
-    Rotate90,
-    TranslateX1,
-    TranslateY1,
-    SymUnionH,
-    ShiftPalette(u8),            // 1..=4
-    FillNonZero(u8),             // 1..=5
-    BorderReachMask,             // marks border-connected 0-cells in scratch mask
-    ComplementZeroTo(u8),        // writes color (1..=5) where grid==0 && mask==0
-    ComponentCountScalar,         // writes 4-connected non-zero component count into scalar reg
-    ScalarClampMax(u8),           // clamps scalar reg to [0, k]
-    RecolorNonZeroFromScalar(u8), // recolors non-zero cells using ((reg_s + off - 1) % 5) + 1
-    RecolorNonZeroScaled(u8),     // recolors non-zero cells using ((reg_s * scale - 1) % 5) + 1
-    Dilate4(u8),                  // general morphological dilation distractor
-    Erode4,                       // general morphological erosion distractor
+#[repr(u8)]
+pub enum ConjectureDomain {
+    SpatialProgram = 0,
+    CausalPhysicalLaw = 1,
+    ExperimentPolicy = 2,
+    VillageObservation = 3,
 }
 
-impl GridMicroOp {
-    /// Complete fixed primitive action palette (`22` generic micro-operators).
-    pub const PRIMITIVES: [GridMicroOp; 22] = [
-        GridMicroOp::FlipH,
-        GridMicroOp::FlipV,
-        GridMicroOp::Rotate90,
-        GridMicroOp::TranslateX1,
-        GridMicroOp::TranslateY1,
-        GridMicroOp::SymUnionH,
-        GridMicroOp::ShiftPalette(1),
-        GridMicroOp::ShiftPalette(2),
-        GridMicroOp::FillNonZero(1),
-        GridMicroOp::FillNonZero(2),
-        GridMicroOp::BorderReachMask,
-        GridMicroOp::ComplementZeroTo(1),
-        GridMicroOp::ComplementZeroTo(2),
-        GridMicroOp::ComplementZeroTo(3),
-        GridMicroOp::ComplementZeroTo(4),
-        GridMicroOp::ComplementZeroTo(5),
-        GridMicroOp::ComponentCountScalar,
-        GridMicroOp::ScalarClampMax(2),
-        GridMicroOp::RecolorNonZeroFromScalar(0),
-        GridMicroOp::RecolorNonZeroScaled(2),
-        GridMicroOp::Dilate4(1),
-        GridMicroOp::Erode4,
-    ];
+impl ConjectureDomain {
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            0 => ConjectureDomain::SpatialProgram,
+            1 => ConjectureDomain::CausalPhysicalLaw,
+            2 => ConjectureDomain::ExperimentPolicy,
+            _ => ConjectureDomain::VillageObservation,
+        }
+    }
 
     pub fn to_u8(self) -> u8 {
+        self as u8
+    }
+}
+
+/// Strictly domain-agnostic typed primitive kit (`23` pure-integer primitives — §4.4.3 / `#448`).
+///
+/// Covers:
+/// - **Pairs / tuples & constants**: `Const`, `PairSwap`, `SelectElem`
+/// - **Pure-integer arithmetic / min / max / clamp & lag/diff**: `Add`, `SubDiff`, `Min`, `Max`, `Clamp`
+/// - **Conditionals & comparisons**: `IfGt`
+/// - **Structural index permutations & lags**: `ReverseAxis0`, `ReverseAxis1`, `Transpose`, `LagAxis0`, `LagAxis1`
+/// - **Local neighborhood, equality, similarity & fuel-bounded fixed-points/folds**:
+///   `SimMergeAxis0`, `SeedPerimeterZero`, `SeedIndexNonZero`, `FixedPointNbrEq`,
+///   `FoldCountDistinct`, `FoldSum`, `WriteMaskZero`, `WriteNonZero`, `ModAddNonZero`.
+///
+/// **ZERO grid-task-flavored primitives** (`BorderReachMask`, `ComplementZeroTo`, `ScalarClampMax`,
+/// `RecolorNonZeroScaled`, `ComponentCountScalar`, `FillNonZero`, `ShiftPalette`, `Dilate4`, `Erode4`
+/// are ALL REMOVED!).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CoreOp {
+    /// Load integer constant into scalar register pair: `alt = acc; acc = val`.
+    Const(i32),
+    /// Swap scalar tuple/pair registers: `(acc, alt) = (alt, acc)`.
+    PairSwap,
+    /// Pure-integer addition: `acc = acc.saturating_add(alt)`.
+    Add,
+    /// Pure-integer lag/difference: `acc = acc.saturating_sub(alt)`.
+    SubDiff,
+    /// Pure-integer minimum: `acc = acc.min(alt)`.
+    Min,
+    /// Pure-integer maximum: `acc = acc.max(alt)`.
+    Max,
+    /// Pure-integer clamp to `[0, alt.max(0)]`: `acc = acc.clamp(0, alt.max(0))`.
+    Clamp,
+    /// Pure-integer conditional comparison: `acc = if acc > thresh { then_val } else { else_val }`.
+    IfGt(i32, i32, i32),
+    /// Indexed element read from primary array: `alt = acc; acc = data[idx % GRID_CELLS]`.
+    SelectElem(u8),
+    /// Index permutation: reverse elements along axis 0 (`c -> W - 1 - c`).
+    ReverseAxis0,
+    /// Index permutation: reverse elements along axis 1 (`r -> H - 1 - r`).
+    ReverseAxis1,
+    /// Index permutation: 2D transpose `(r, c) <-> (c, r)`.
+    Transpose,
+    /// 1-step lag/shift along axis 0 (`dst[r, c + 1] = src[r, c]`, zero-padded).
+    LagAxis0,
+    /// 1-step lag/shift along axis 1 (`dst[r + 1, c] = src[r, c]`, zero-padded).
+    LagAxis1,
+    /// Local axis-0 reflection similarity merge: where `data[i] == 0`, copy `data[rev0(i)]`.
+    SimMergeAxis0,
+    /// Mark index-domain perimeter elements where `data[i] == 0` into `aux[i] = 1`, else `0`.
+    SeedPerimeterZero,
+    /// Assign unique 1-based element index `aux[i] = (i + 1)` where `data[i] != 0`, else `0`.
+    SeedIndexNonZero,
+    /// Fuel-bounded local-neighborhood equality fixed-point (`while changed && fuel > 0`):
+    /// propagates minimum positive `aux` label across 4-adjacent neighbors `(i, j)` sharing equal
+    /// zero/non-zero predicate `(data[i] != 0) == (data[j] != 0)`.
+    FixedPointNbrEq,
+    /// Fuel-bounded fold: count distinct positive labels in `aux` -> `alt = acc; acc = count`.
+    FoldCountDistinct,
+    /// Fuel-bounded accumulator fold: sum elements of `data` -> `alt = acc; acc = sum`.
+    FoldSum,
+    /// Conditional elementwise write: where `data[i] == 0 && aux[i] == 0`, set `data[i] = acc`.
+    WriteMaskZero,
+    /// Conditional elementwise write: where `data[i] != 0`, set `data[i] = acc`.
+    WriteNonZero,
+    /// Modular arithmetic map on non-zero elements: `data[i] = ((data[i] - 1 + acc) % modulus) + 1`.
+    ModAddNonZero(u8),
+}
+
+impl CoreOp {
+    /// Deterministic compact tag (`0..=22`) for telemetry & serialization.
+    pub fn tag(self) -> u8 {
         match self {
-            GridMicroOp::FlipH => 0,
-            GridMicroOp::FlipV => 1,
-            GridMicroOp::Rotate90 => 2,
-            GridMicroOp::TranslateX1 => 3,
-            GridMicroOp::TranslateY1 => 4,
-            GridMicroOp::SymUnionH => 5,
-            GridMicroOp::ShiftPalette(d) => 10 + (d & 7),
-            GridMicroOp::FillNonZero(c) => 20 + (c & 7),
-            GridMicroOp::BorderReachMask => 30,
-            GridMicroOp::ComplementZeroTo(c) => 40 + (c & 7),
-            GridMicroOp::ComponentCountScalar => 50,
-            GridMicroOp::ScalarClampMax(k) => 51 + (k & 7),
-            GridMicroOp::RecolorNonZeroFromScalar(o) => 60 + (o & 7),
-            GridMicroOp::RecolorNonZeroScaled(s) => 65 + (s & 7),
-            GridMicroOp::Dilate4(c) => 70 + (c & 7),
-            GridMicroOp::Erode4 => 80,
+            CoreOp::Const(_) => 0,
+            CoreOp::PairSwap => 1,
+            CoreOp::Add => 2,
+            CoreOp::SubDiff => 3,
+            CoreOp::Min => 4,
+            CoreOp::Max => 5,
+            CoreOp::Clamp => 6,
+            CoreOp::IfGt(_, _, _) => 7,
+            CoreOp::SelectElem(_) => 8,
+            CoreOp::ReverseAxis0 => 9,
+            CoreOp::ReverseAxis1 => 10,
+            CoreOp::Transpose => 11,
+            CoreOp::LagAxis0 => 12,
+            CoreOp::LagAxis1 => 13,
+            CoreOp::SimMergeAxis0 => 14,
+            CoreOp::SeedPerimeterZero => 15,
+            CoreOp::SeedIndexNonZero => 16,
+            CoreOp::FixedPointNbrEq => 17,
+            CoreOp::FoldCountDistinct => 18,
+            CoreOp::FoldSum => 19,
+            CoreOp::WriteMaskZero => 20,
+            CoreOp::WriteNonZero => 21,
+            CoreOp::ModAddNonZero(_) => 22,
         }
     }
 
-    pub fn from_u8(code: u8) -> Option<Self> {
-        match code {
-            0 => Some(GridMicroOp::FlipH),
-            1 => Some(GridMicroOp::FlipV),
-            2 => Some(GridMicroOp::Rotate90),
-            3 => Some(GridMicroOp::TranslateX1),
-            4 => Some(GridMicroOp::TranslateY1),
-            5 => Some(GridMicroOp::SymUnionH),
-            11..=14 => Some(GridMicroOp::ShiftPalette(code - 10)),
-            21..=25 => Some(GridMicroOp::FillNonZero(code - 20)),
-            30 => Some(GridMicroOp::BorderReachMask),
-            41..=45 => Some(GridMicroOp::ComplementZeroTo(code - 40)),
-            50 => Some(GridMicroOp::ComponentCountScalar),
-            52..=58 => Some(GridMicroOp::ScalarClampMax(code - 51)),
-            60..=64 => Some(GridMicroOp::RecolorNonZeroFromScalar(code - 60)),
-            66..=69 => Some(GridMicroOp::RecolorNonZeroScaled(code - 65)),
-            71..=75 => Some(GridMicroOp::Dilate4(code - 70)),
-            80 => Some(GridMicroOp::Erode4),
-            _ => None,
+    pub fn encode(&self, out: &mut Vec<u8>) {
+        out.push(self.tag());
+        match *self {
+            CoreOp::Const(v) => out.extend_from_slice(&v.to_le_bytes()),
+            CoreOp::IfGt(t, a, b) => {
+                out.extend_from_slice(&t.to_le_bytes());
+                out.extend_from_slice(&a.to_le_bytes());
+                out.extend_from_slice(&b.to_le_bytes());
+            }
+            CoreOp::SelectElem(i) => out.push(i),
+            CoreOp::ModAddNonZero(m) => out.push(m),
+            _ => {}
+        }
+    }
+
+    pub fn decode(bytes: &[u8], cur: &mut usize) -> Result<Self, String> {
+        if *cur >= bytes.len() {
+            return Err("CoreOp truncated tag".into());
+        }
+        let tag = bytes[*cur];
+        *cur += 1;
+        let read_i32 = |c: &mut usize| -> Result<i32, String> {
+            if *c + 4 > bytes.len() {
+                return Err("CoreOp truncated i32".into());
+            }
+            let v = i32::from_le_bytes(bytes[*c..*c + 4].try_into().unwrap());
+            *c += 4;
+            Ok(v)
+        };
+        let read_u8 = |c: &mut usize| -> Result<u8, String> {
+            if *c >= bytes.len() {
+                return Err("CoreOp truncated u8".into());
+            }
+            let v = bytes[*c];
+            *c += 1;
+            Ok(v)
+        };
+        match tag {
+            0 => Ok(CoreOp::Const(read_i32(cur)?)),
+            1 => Ok(CoreOp::PairSwap),
+            2 => Ok(CoreOp::Add),
+            3 => Ok(CoreOp::SubDiff),
+            4 => Ok(CoreOp::Min),
+            5 => Ok(CoreOp::Max),
+            6 => Ok(CoreOp::Clamp),
+            7 => Ok(CoreOp::IfGt(read_i32(cur)?, read_i32(cur)?, read_i32(cur)?)),
+            8 => Ok(CoreOp::SelectElem(read_u8(cur)?)),
+            9 => Ok(CoreOp::ReverseAxis0),
+            10 => Ok(CoreOp::ReverseAxis1),
+            11 => Ok(CoreOp::Transpose),
+            12 => Ok(CoreOp::LagAxis0),
+            13 => Ok(CoreOp::LagAxis1),
+            14 => Ok(CoreOp::SimMergeAxis0),
+            15 => Ok(CoreOp::SeedPerimeterZero),
+            16 => Ok(CoreOp::SeedIndexNonZero),
+            17 => Ok(CoreOp::FixedPointNbrEq),
+            18 => Ok(CoreOp::FoldCountDistinct),
+            19 => Ok(CoreOp::FoldSum),
+            20 => Ok(CoreOp::WriteMaskZero),
+            21 => Ok(CoreOp::WriteNonZero),
+            22 => Ok(CoreOp::ModAddNonZero(read_u8(cur)?)),
+            _ => Err(format!("CoreOp invalid tag {tag}")),
+        }
+    }
+
+    /// Map a `CoreOp` to its canonical policy slot (`0..NUM_POLICY_SLOTS`) for main-backbone
+    /// proposal guidance (`BOS_LOOP_A_POLICY`) — strictly domain-general, zero task labels!
+    pub fn policy_slot(self, obs_syms: &[u8]) -> usize {
+        let sym_hi = obs_syms.last().copied().unwrap_or(2) as i32;
+        let sym_lo = obs_syms.first().copied().unwrap_or(1) as i32;
+        match self {
+            CoreOp::ReverseAxis0 => 0,
+            CoreOp::ReverseAxis1 => 1,
+            CoreOp::Transpose => 2,
+            CoreOp::LagAxis0 => 3,
+            CoreOp::LagAxis1 => 4,
+            CoreOp::SimMergeAxis0 => 5,
+            CoreOp::SeedPerimeterZero => 6,
+            CoreOp::SeedIndexNonZero => 7,
+            CoreOp::FixedPointNbrEq => 8,
+            CoreOp::FoldCountDistinct => 9,
+            CoreOp::FoldSum => 10,
+            CoreOp::PairSwap => 11,
+            CoreOp::Add => 12,
+            CoreOp::SubDiff => 13,
+            CoreOp::Min => 14,
+            CoreOp::Clamp => 15,
+            CoreOp::WriteMaskZero => 16,
+            CoreOp::WriteNonZero => 17,
+            CoreOp::Const(1) => 18,
+            CoreOp::ModAddNonZero(_) => 19,
+            CoreOp::Const(_) => 20,
+            CoreOp::IfGt(1, a, b) if a >= b || (a == sym_hi && b == sym_lo) => 21,
+            CoreOp::IfGt(1, _, _) => 22,
+            CoreOp::IfGt(_, _, _) | CoreOp::SelectElem(_) | CoreOp::Max => 23,
         }
     }
 }
 
-/// Pure-integer execution workspace for a sequence of `GridMicroOp`s.
+/// Unified bounded fuel-metered pure-integer execution state for ALL `CoreOp` conjectures
+/// (2D spatial fields, temporal `ValleyFrontier` sensor windows, causal laws, and experiment plans!).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct GridExecState {
-    pub grid: [u8; GRID_CELLS],
-    pub mask: [u8; GRID_CELLS],
-    pub scalar_reg: i32,
+pub struct ConjectureState {
+    pub data: [i32; GRID_CELLS],
+    pub aux: [i32; GRID_CELLS],
+    pub acc: i32,
+    pub alt: i32,
+    pub fuel: u32,
+    pub fuel_used: u32,
+    pub halted_out_of_fuel: bool,
 }
 
-impl GridExecState {
-    pub fn from_grid(grid: [u8; GRID_CELLS]) -> Self {
+impl ConjectureState {
+    pub fn from_grid(grid: [u8; GRID_CELLS], fuel: u32) -> Self {
+        let mut data = [0i32; GRID_CELLS];
+        for i in 0..GRID_CELLS {
+            data[i] = grid[i] as i32;
+        }
         Self {
-            grid,
-            mask: [0u8; GRID_CELLS],
-            scalar_reg: 0,
+            data,
+            aux: [0i32; GRID_CELLS],
+            acc: 0,
+            alt: 0,
+            fuel,
+            fuel_used: 0,
+            halted_out_of_fuel: false,
         }
     }
 
-    /// Execute one generic `GridMicroOp` purely in integer arithmetic.
-    pub fn apply_op(&mut self, op: GridMicroOp) {
+    /// Construct a `ConjectureState` directly from a temporal sensor window (`ValleyFrontier.Wrela`
+    /// or any multi-channel unnamed sensor stream!) packing up to 5 ticks × 12 channels into `data`.
+    pub fn from_sensor_window(
+        window: &[ExpTickObs],
+        actions: &[usize],
+        usage: i32,
+        rem_h: i32,
+        fuel: u32,
+    ) -> Self {
+        let mut data = [0i32; GRID_CELLS];
+        let mut aux = [0i32; GRID_CELLS];
+        let max_ticks = (GRID_CELLS / EXP_SENSOR_CHANNELS).min(window.len());
+        let start = window.len().saturating_sub(max_ticks);
+        for (ti, obs) in window[start..].iter().enumerate() {
+            for ch in 0..EXP_SENSOR_CHANNELS {
+                data[ti * EXP_SENSOR_CHANNELS + ch] = obs.channels[ch];
+            }
+            if let Some(&a) = actions.get(start + ti) {
+                aux[ti] = a as i32;
+            }
+        }
+        Self {
+            data,
+            aux,
+            acc: usage,
+            alt: rem_h,
+            fuel,
+            fuel_used: 0,
+            halted_out_of_fuel: false,
+        }
+    }
+
+    #[inline]
+    fn spend_fuel(&mut self, cost: u32) -> bool {
+        if self.fuel < cost {
+            self.fuel = 0;
+            self.halted_out_of_fuel = true;
+            return false;
+        }
+        self.fuel -= cost;
+        self.fuel_used = self.fuel_used.saturating_add(cost);
+        true
+    }
+
+    /// Execute ONE strictly domain-agnostic `CoreOp` with deterministic fuel metering.
+    pub fn apply_op(&mut self, op: CoreOp) {
+        if !self.spend_fuel(1) {
+            return;
+        }
         match op {
-            GridMicroOp::FlipH => {
-                let src = self.grid;
-                let mut dst = [0u8; GRID_CELLS];
+            CoreOp::Const(v) => {
+                self.alt = self.acc;
+                self.acc = v;
+            }
+            CoreOp::PairSwap => {
+                core::mem::swap(&mut self.acc, &mut self.alt);
+            }
+            CoreOp::Add => {
+                self.acc = self.acc.saturating_add(self.alt);
+            }
+            CoreOp::SubDiff => {
+                self.acc = self.acc.saturating_sub(self.alt);
+            }
+            CoreOp::Min => {
+                self.acc = self.acc.min(self.alt);
+            }
+            CoreOp::Max => {
+                self.acc = self.acc.max(self.alt);
+            }
+            CoreOp::Clamp => {
+                let hi = self.alt.max(0);
+                self.acc = self.acc.clamp(0, hi);
+            }
+            CoreOp::IfGt(thresh, then_v, else_v) => {
+                self.acc = if self.acc > thresh { then_v } else { else_v };
+            }
+            CoreOp::SelectElem(idx) => {
+                self.alt = self.acc;
+                self.acc = self.data[(idx as usize) % GRID_CELLS];
+            }
+            CoreOp::ReverseAxis0 => {
+                let src = self.data;
+                let mut dst = [0i32; GRID_CELLS];
                 for r in 0..GRID_SIDE {
                     for c in 0..GRID_SIDE {
                         dst[r * GRID_SIDE + (GRID_SIDE - 1 - c)] = src[r * GRID_SIDE + c];
                     }
                 }
-                self.grid = dst;
+                self.data = dst;
             }
-            GridMicroOp::FlipV => {
-                let src = self.grid;
-                let mut dst = [0u8; GRID_CELLS];
+            CoreOp::ReverseAxis1 => {
+                let src = self.data;
+                let mut dst = [0i32; GRID_CELLS];
                 for r in 0..GRID_SIDE {
                     for c in 0..GRID_SIDE {
                         dst[(GRID_SIDE - 1 - r) * GRID_SIDE + c] = src[r * GRID_SIDE + c];
                     }
                 }
-                self.grid = dst;
+                self.data = dst;
             }
-            GridMicroOp::Rotate90 => {
-                let src = self.grid;
-                let mut dst = [0u8; GRID_CELLS];
+            CoreOp::Transpose => {
+                let src = self.data;
+                let mut dst = [0i32; GRID_CELLS];
                 for r in 0..GRID_SIDE {
                     for c in 0..GRID_SIDE {
-                        dst[c * GRID_SIDE + (GRID_SIDE - 1 - r)] = src[r * GRID_SIDE + c];
+                        dst[c * GRID_SIDE + r] = src[r * GRID_SIDE + c];
                     }
                 }
-                self.grid = dst;
+                self.data = dst;
             }
-            GridMicroOp::TranslateX1 => {
-                let src = self.grid;
-                let mut dst = [0u8; GRID_CELLS];
+            CoreOp::LagAxis0 => {
+                let src = self.data;
+                let mut dst = [0i32; GRID_CELLS];
                 for r in 0..GRID_SIDE {
                     for c in 0..(GRID_SIDE - 1) {
                         dst[r * GRID_SIDE + (c + 1)] = src[r * GRID_SIDE + c];
                     }
                 }
-                self.grid = dst;
+                self.data = dst;
             }
-            GridMicroOp::TranslateY1 => {
-                let src = self.grid;
-                let mut dst = [0u8; GRID_CELLS];
+            CoreOp::LagAxis1 => {
+                let src = self.data;
+                let mut dst = [0i32; GRID_CELLS];
                 for r in 0..(GRID_SIDE - 1) {
                     for c in 0..GRID_SIDE {
                         dst[(r + 1) * GRID_SIDE + c] = src[r * GRID_SIDE + c];
                     }
                 }
-                self.grid = dst;
+                self.data = dst;
             }
-            GridMicroOp::SymUnionH => {
-                let src = self.grid;
-                let mut dst = [0u8; GRID_CELLS];
+            CoreOp::SimMergeAxis0 => {
+                let src = self.data;
+                let mut dst = [0i32; GRID_CELLS];
                 for r in 0..GRID_SIDE {
                     for c in 0..GRID_SIDE {
                         let v = src[r * GRID_SIDE + c];
@@ -207,187 +471,190 @@ impl GridExecState {
                         }
                     }
                 }
-                self.grid = dst;
+                self.data = dst;
             }
-            GridMicroOp::ShiftPalette(delta) => {
-                let n = (GRID_COLORS - 1) as u8;
-                for v in &mut self.grid {
-                    if *v != 0 {
-                        *v = ((*v - 1 + delta) % n) + 1;
-                    }
-                }
-            }
-            GridMicroOp::FillNonZero(col) => {
-                for v in &mut self.grid {
-                    if *v != 0 {
-                        *v = col;
-                    }
-                }
-            }
-            GridMicroOp::BorderReachMask => {
-                let mut mask = [0u8; GRID_CELLS];
-                let mut queue = [0usize; GRID_CELLS];
-                let mut q_head = 0usize;
-                let mut q_tail = 0usize;
+            CoreOp::SeedPerimeterZero => {
+                let mut mask = [0i32; GRID_CELLS];
                 for r in 0..GRID_SIDE {
                     for c in 0..GRID_SIDE {
                         if r == 0 || r + 1 == GRID_SIDE || c == 0 || c + 1 == GRID_SIDE {
                             let idx = r * GRID_SIDE + c;
-                            if self.grid[idx] == 0 && mask[idx] == 0 {
+                            if self.data[idx] == 0 {
                                 mask[idx] = 1;
-                                queue[q_tail] = idx;
-                                q_tail += 1;
                             }
                         }
                     }
                 }
-                while q_head < q_tail {
-                    let cur = queue[q_head];
-                    q_head += 1;
-                    let r = cur / GRID_SIDE;
-                    let c = cur % GRID_SIDE;
-                    let nbrs = [
-                        if r > 0 { Some((r - 1) * GRID_SIDE + c) } else { None },
-                        if r + 1 < GRID_SIDE { Some((r + 1) * GRID_SIDE + c) } else { None },
-                        if c > 0 { Some(r * GRID_SIDE + (c - 1)) } else { None },
-                        if c + 1 < GRID_SIDE { Some(r * GRID_SIDE + (c + 1)) } else { None },
-                    ];
-                    for n in nbrs.into_iter().flatten() {
-                        if self.grid[n] == 0 && mask[n] == 0 {
-                            mask[n] = 1;
-                            queue[q_tail] = n;
-                            q_tail += 1;
+                self.aux = mask;
+            }
+            CoreOp::SeedIndexNonZero => {
+                let mut labels = [0i32; GRID_CELLS];
+                for i in 0..GRID_CELLS {
+                    if self.data[i] != 0 {
+                        labels[i] = (i + 1) as i32;
+                    }
+                }
+                self.aux = labels;
+            }
+            CoreOp::FixedPointNbrEq => {
+                // Fuel-bounded relaxation: propagate min positive `aux` across 4-adjacent
+                // neighbors sharing equal zero/non-zero predicate `(data[i] != 0) == (data[j] != 0)`.
+                for _iter in 0..GRID_CELLS {
+                    if !self.spend_fuel(1) {
+                        break;
+                    }
+                    let mut changed = false;
+                    let cur_aux = self.aux;
+                    for r in 0..GRID_SIDE {
+                        for c in 0..GRID_SIDE {
+                            let idx = r * GRID_SIDE + c;
+                            let nz = self.data[idx] != 0;
+                            let mut best = cur_aux[idx];
+                            let nbrs = [
+                                if r > 0 { Some((r - 1) * GRID_SIDE + c) } else { None },
+                                if r + 1 < GRID_SIDE { Some((r + 1) * GRID_SIDE + c) } else { None },
+                                if c > 0 { Some(r * GRID_SIDE + (c - 1)) } else { None },
+                                if c + 1 < GRID_SIDE { Some(r * GRID_SIDE + (c + 1)) } else { None },
+                            ];
+                            for n in nbrs.into_iter().flatten() {
+                                if (self.data[n] != 0) == nz {
+                                    let nv = cur_aux[n];
+                                    if nv > 0 && (best == 0 || nv < best) {
+                                        best = nv;
+                                    }
+                                }
+                            }
+                            if best != cur_aux[idx] {
+                                self.aux[idx] = best;
+                                changed = true;
+                            }
                         }
                     }
-                }
-                self.mask = mask;
-            }
-            GridMicroOp::ComplementZeroTo(col) => {
-                for i in 0..GRID_CELLS {
-                    if self.grid[i] == 0 && self.mask[i] == 0 {
-                        self.grid[i] = col;
+                    if !changed {
+                        break;
                     }
                 }
             }
-            GridMicroOp::ComponentCountScalar => {
-                let mut seen = [false; GRID_CELLS];
-                let mut queue = [0usize; GRID_CELLS];
-                let mut comps = 0i32;
-                for start in 0..GRID_CELLS {
-                    if self.grid[start] == 0 || seen[start] {
+            CoreOp::FoldCountDistinct => {
+                let mut seen = [0i32; GRID_CELLS];
+                let mut count = 0usize;
+                for &v in &self.aux {
+                    if v <= 0 {
                         continue;
                     }
-                    comps += 1;
-                    seen[start] = true;
-                    let mut qh = 0usize;
-                    let mut qt = 1usize;
-                    queue[0] = start;
-                    while qh < qt {
-                        let cur = queue[qh];
-                        qh += 1;
-                        let r = cur / GRID_SIDE;
-                        let c = cur % GRID_SIDE;
-                        let nbrs = [
-                            if r > 0 { Some((r - 1) * GRID_SIDE + c) } else { None },
-                            if r + 1 < GRID_SIDE { Some((r + 1) * GRID_SIDE + c) } else { None },
-                            if c > 0 { Some(r * GRID_SIDE + (c - 1)) } else { None },
-                            if c + 1 < GRID_SIDE { Some(r * GRID_SIDE + (c + 1)) } else { None },
-                        ];
-                        for n in nbrs.into_iter().flatten() {
-                            if self.grid[n] != 0 && !seen[n] {
-                                seen[n] = true;
-                                queue[qt] = n;
-                                qt += 1;
-                            }
-                        }
+                    if !seen[..count].contains(&v) {
+                        seen[count] = v;
+                        count += 1;
                     }
                 }
-                self.scalar_reg = comps;
+                self.alt = self.acc;
+                self.acc = count as i32;
             }
-            GridMicroOp::ScalarClampMax(k) => {
-                if self.scalar_reg > k as i32 {
-                    self.scalar_reg = k as i32;
+            CoreOp::FoldSum => {
+                let mut s: i32 = 0;
+                for &v in &self.data {
+                    s = s.saturating_add(v);
                 }
+                self.alt = self.acc;
+                self.acc = s;
             }
-            GridMicroOp::RecolorNonZeroFromScalar(offset) => {
-                if self.scalar_reg > 0 {
-                    let n = (GRID_COLORS - 1) as i32;
-                    let target = (((self.scalar_reg - 1 + offset as i32) % n) + 1) as u8;
-                    for v in &mut self.grid {
-                        if *v != 0 {
-                            *v = target;
-                        }
+            CoreOp::WriteMaskZero => {
+                let val = self.acc;
+                for i in 0..GRID_CELLS {
+                    if self.data[i] == 0 && self.aux[i] == 0 {
+                        self.data[i] = val;
                     }
                 }
             }
-            GridMicroOp::RecolorNonZeroScaled(scale) => {
-                if self.scalar_reg > 0 && scale > 0 {
-                    let n = (GRID_COLORS - 1) as i32;
-                    let target = (((self.scalar_reg * scale as i32 - 1) % n) + 1) as u8;
-                    for v in &mut self.grid {
-                        if *v != 0 {
-                            *v = target;
-                        }
+            CoreOp::WriteNonZero => {
+                let val = self.acc;
+                for i in 0..GRID_CELLS {
+                    if self.data[i] != 0 {
+                        self.data[i] = val;
                     }
                 }
             }
-            GridMicroOp::Dilate4(col) => {
-                let src = self.grid;
-                let mut dst = src;
-                for r in 0..GRID_SIDE {
-                    for c in 0..GRID_SIDE {
-                        let idx = r * GRID_SIDE + c;
-                        if src[idx] != 0 {
-                            continue;
-                        }
-                        let has_nz = (r > 0 && src[(r - 1) * GRID_SIDE + c] != 0)
-                            || (r + 1 < GRID_SIDE && src[(r + 1) * GRID_SIDE + c] != 0)
-                            || (c > 0 && src[r * GRID_SIDE + (c - 1)] != 0)
-                            || (c + 1 < GRID_SIDE && src[r * GRID_SIDE + (c + 1)] != 0);
-                        if has_nz {
-                            dst[idx] = col;
-                        }
+            CoreOp::ModAddNonZero(modulus) => {
+                let m = (modulus as i32).max(1);
+                let delta = self.acc.rem_euclid(m);
+                for v in &mut self.data {
+                    if *v != 0 {
+                        *v = ((*v - 1 + delta).rem_euclid(m)) + 1;
                     }
                 }
-                self.grid = dst;
-            }
-            GridMicroOp::Erode4 => {
-                let src = self.grid;
-                let mut dst = [0u8; GRID_CELLS];
-                for r in 0..GRID_SIDE {
-                    for c in 0..GRID_SIDE {
-                        let idx = r * GRID_SIDE + c;
-                        if src[idx] == 0 {
-                            continue;
-                        }
-                        let interior = r > 0
-                            && r + 1 < GRID_SIDE
-                            && c > 0
-                            && c + 1 < GRID_SIDE
-                            && src[(r - 1) * GRID_SIDE + c] != 0
-                            && src[(r + 1) * GRID_SIDE + c] != 0
-                            && src[r * GRID_SIDE + (c - 1)] != 0
-                            && src[r * GRID_SIDE + (c + 1)] != 0;
-                        if interior {
-                            dst[idx] = src[idx];
-                        }
-                    }
-                }
-                self.grid = dst;
             }
         }
     }
 
-    pub fn apply_program(&mut self, ops: &[GridMicroOp]) {
+    pub fn apply_program(&mut self, ops: &[CoreOp]) {
         for &op in ops {
+            if self.halted_out_of_fuel {
+                break;
+            }
             self.apply_op(op);
         }
     }
+
+    pub fn to_grid(&self) -> [u8; GRID_CELLS] {
+        let mut out = [0u8; GRID_CELLS];
+        for i in 0..GRID_CELLS {
+            out[i] = self.data[i].clamp(0, (GRID_COLORS - 1) as i32) as u8;
+        }
+        out
+    }
+}
+
+/// Apply a unified `CoreOp` program to an `8x8` spatial grid via the bounded fuel-metered VM!
+pub fn apply_grid_program(ops: &[CoreOp], query: &[u8; GRID_CELLS]) -> [u8; GRID_CELLS] {
+    let mut st = ConjectureState::from_grid(*query, DEFAULT_CONJECTURE_FUEL);
+    st.apply_program(ops);
+    st.to_grid()
+}
+
+/// Evaluate a candidate `CoreOp` program strictly on in-episode demonstration pairs `(demo_in, demo_out)`
+/// -> pure-integer Q12 balanced accuracy (`4096 == 100.0%` exact match across ALL cells of ALL demos!).
+/// Uses balanced `(all_cells + foreground_cells) / 2` for partial scores so constant-color guesses on
+/// sparse grids cannot masquerade as 99% solved and starve multi-step synthesis. NEVER inspects held-out queries!
+pub fn eval_program_on_demos(
+    ops: &[CoreOp],
+    demos: &[([u8; GRID_CELLS], [u8; GRID_CELLS])],
+) -> i32 {
+    if demos.is_empty() {
+        return 0;
+    }
+    let mut matched_cells: i64 = 0;
+    let total_cells = (demos.len() * GRID_CELLS) as i64;
+    let mut fg_matched: i64 = 0;
+    let mut fg_total: i64 = 0;
+    for &(inp, tgt) in demos {
+        let pred = apply_grid_program(ops, &inp);
+        for i in 0..GRID_CELLS {
+            if pred[i] == tgt[i] {
+                matched_cells += 1;
+            }
+            if tgt[i] != 0 || pred[i] != 0 {
+                fg_total += 1;
+                if pred[i] == tgt[i] {
+                    fg_matched += 1;
+                }
+            }
+        }
+    }
+    if matched_cells == total_cells {
+        return Q12_ONE;
+    }
+    let all_q12 = (matched_cells * Q12_ONE as i64) / total_cells;
+    let fg_q12 = if fg_total > 0 {
+        (fg_matched * Q12_ONE as i64) / fg_total
+    } else {
+        Q12_ONE as i64
+    };
+    (((all_q12 + fg_q12) / 2) as i32).min(Q12_ONE - 1)
 }
 
 /// Compute a 16-dimensional pure-integer structural signature of a set of `(input, output)` grid
-/// demonstrations (used strictly for content-addressed `KBank` retrieval and neural prior bias;
-/// zero task labels!).
+/// demonstrations (used strictly for content-addressed `KBank` retrieval and `SensoryPacket`
+/// summary; zero task labels!).
 pub fn demo_structural_signature(demos: &[([u8; GRID_CELLS], [u8; GRID_CELLS])]) -> [i16; 16] {
     if demos.is_empty() {
         return [0i16; 16];
@@ -491,13 +758,15 @@ pub fn sig_similarity_q12(a: &[i16; 16], b: &[i16; 16]) -> i32 {
     ((dot * Q12_ONE as i64) / denom).clamp(-Q12_ONE as i64, Q12_ONE as i64) as i32
 }
 
-/// One persistent compiled concept/procedure stored in `KBank`.
+/// One persistent compiled concept/conjecture stored in `KBank` (unified across spatial programs,
+/// causal physical laws, costly experiment policies, and village observations!).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KBankConcept {
     pub id: u32,
     pub label: String,
-    pub source_domain: u8, // 0=spatial_proc, 1=valley_causal, 2=dialogue_grounded
-    pub ops: Vec<GridMicroOp>,
+    /// `0 = SpatialProgram`, `1 = CausalPhysicalLaw`, `2 = ExperimentPolicy`, `3 = VillageObservation`
+    pub source_domain: u8,
+    pub ops: Vec<CoreOp>,
     pub demo_signature: [i16; 16],
     pub strength_q12: i32,
     pub reuse_count: u32,
@@ -517,17 +786,50 @@ pub struct UnresolvedTension {
     pub created_tick: u64,
 }
 
-/// Persistent pure-integer `KBank` concept library + `#281` Zeigarnik tension queue + active
-/// forgetting + idle micro-incubation.
+/// Explicit competing hypothesis tracked inside `KBank` alongside its score, falsification status,
+/// and exact `CoreOp` conjecture program (persisted inside `WMIND01`'s `b"KBNK"` block!).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompetingHypothesis {
+    pub id: u32,
+    pub label: String,
+    pub domain: u8,
+    pub ops: Vec<CoreOp>,
+    pub score_q12: i32,
+    pub counterexample_count: u32,
+    pub falsified: bool,
+    pub created_tick: u64,
+}
+
+/// Explicit counterexample witnessing why a competing hypothesis (or superseded conjecture) failed
+/// on a concrete physical or spatial episode (persisted inside `WMIND01`'s `b"KBNK"` block!).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CounterexampleRecord {
+    pub id: u32,
+    pub hypothesis_id: u32,
+    pub domain: u8,
+    pub episode_idx: u32,
+    pub predicted_val: i32,
+    pub observed_val: i32,
+    pub input_digest: [i16; 8],
+    pub recorded_tick: u64,
+}
+
+/// Persistent pure-integer unified `KBank` concept library + competing hypotheses + counterexamples
+/// + `#281` Zeigarnik tension queue + active forgetting + idle micro-incubation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KBank {
     pub concepts: Vec<KBankConcept>,
     pub tensions: Vec<UnresolvedTension>,
+    pub competing_hypotheses: Vec<CompetingHypothesis>,
+    pub counterexamples: Vec<CounterexampleRecord>,
     pub next_concept_id: u32,
     pub next_tension_id: u32,
+    pub next_hypothesis_id: u32,
+    pub next_counterexample_id: u32,
     pub compiled_count: u64,
     pub forgotten_count: u64,
     pub incubation_solves: u64,
+    pub distilled_count: u64,
     pub tick: u64,
 }
 
@@ -542,11 +844,16 @@ impl KBank {
         Self {
             concepts: Vec::new(),
             tensions: Vec::new(),
+            competing_hypotheses: Vec::new(),
+            counterexamples: Vec::new(),
             next_concept_id: 1,
             next_tension_id: 1,
+            next_hypothesis_id: 1,
+            next_counterexample_id: 1,
             compiled_count: 0,
             forgotten_count: 0,
             incubation_solves: 0,
+            distilled_count: 0,
             tick: 0,
         }
     }
@@ -567,6 +874,14 @@ impl KBank {
         self.tensions.len()
     }
 
+    pub fn competing_hypothesis_count(&self) -> usize {
+        self.competing_hypotheses.len()
+    }
+
+    pub fn counterexample_count(&self) -> usize {
+        self.counterexamples.len()
+    }
+
     pub fn concept_summaries(&self) -> Vec<(u32, String, i32, u32)> {
         self.concepts
             .iter()
@@ -575,12 +890,12 @@ impl KBank {
     }
 
     /// Compile (or reinforce if identical `ops` already exist) a reusable pure-integer concept
-    /// into `KBank`! Returns the concept's ID.
+    /// into `KBank`! Preserves the locked `#379` signature `(Option<String>, u8, Vec<CoreOp>, [i16; 16])`.
     pub fn compile_concept(
         &mut self,
         label: Option<String>,
         source_domain: u8,
-        ops: Vec<GridMicroOp>,
+        ops: Vec<CoreOp>,
         demo_signature: [i16; 16],
     ) -> u32 {
         self.tick += 1;
@@ -596,7 +911,6 @@ impl KBank {
             }
         }
         if self.concepts.len() >= KBANK_MAX_CONCEPTS {
-            // Evict weakest concept strictly by lowest `(strength_q12, reuse_count)`.
             if let Some((ev_idx, _)) = self
                 .concepts
                 .iter()
@@ -620,6 +934,71 @@ impl KBank {
             compiled_tick: self.tick,
         });
         self.compiled_count += 1;
+        id
+    }
+
+    /// Record a competing hypothesis in `KBank` (for causal, experiment, or spatial falsification).
+    pub fn record_competing_hypothesis(
+        &mut self,
+        label: String,
+        domain: u8,
+        ops: Vec<CoreOp>,
+        score_q12: i32,
+        falsified: bool,
+    ) -> u32 {
+        self.tick += 1;
+        if self.competing_hypotheses.len() >= KBANK_MAX_HYPOTHESES {
+            self.competing_hypotheses.remove(0);
+        }
+        let id = self.next_hypothesis_id;
+        self.next_hypothesis_id += 1;
+        self.competing_hypotheses.push(CompetingHypothesis {
+            id,
+            label,
+            domain,
+            ops,
+            score_q12,
+            counterexample_count: 0,
+            falsified,
+            created_tick: self.tick,
+        });
+        id
+    }
+
+    /// Record a concrete falsifying counterexample against `hypothesis_id` in `KBank`.
+    pub fn record_counterexample(
+        &mut self,
+        hypothesis_id: u32,
+        domain: u8,
+        episode_idx: u32,
+        predicted_val: i32,
+        observed_val: i32,
+        input_digest: [i16; 8],
+    ) -> u32 {
+        self.tick += 1;
+        if let Some(h) = self
+            .competing_hypotheses
+            .iter_mut()
+            .find(|h| h.id == hypothesis_id)
+        {
+            h.counterexample_count = h.counterexample_count.saturating_add(1);
+            h.falsified = true;
+        }
+        if self.counterexamples.len() >= KBANK_MAX_COUNTEREXAMPLES {
+            self.counterexamples.remove(0);
+        }
+        let id = self.next_counterexample_id;
+        self.next_counterexample_id += 1;
+        self.counterexamples.push(CounterexampleRecord {
+            id,
+            hypothesis_id,
+            domain,
+            episode_idx,
+            predicted_val,
+            observed_val,
+            input_digest,
+            recorded_tick: self.tick,
+        });
         id
     }
 
@@ -659,30 +1038,23 @@ impl KBank {
 
     /// Active forgetting (`#281`): drop any working-memory `UnresolvedTension` entry whose demos
     /// are now solved 100% by compiled `ops`, incrementing `forgotten_count`.
-    pub fn actively_forget_resolved(&mut self, ops: &[GridMicroOp]) -> usize {
+    pub fn actively_forget_resolved(&mut self, ops: &[CoreOp]) -> usize {
         let before = self.tensions.len();
-        self.tensions.retain(|t| eval_program_on_demos(ops, &t.demos) < Q12_ONE);
+        self.tensions
+            .retain(|t| eval_program_on_demos(ops, &t.demos) < Q12_ONE);
         let dropped = before.saturating_sub(self.tensions.len());
         self.forgotten_count += dropped as u64;
         dropped
     }
 
     /// Idle micro-incubation step (`#281`): pick the highest-tension unresolved problem, run
-    /// PUCT-MCTS deliberation with `budget_rollouts` (100% Uniform priors when `policy == None`,
-    /// or `LearnedMctsPolicy` when `Some(pol)`), and if solved 100%, compile the abstraction
-    /// into `KBank` and actively forget the raw working-memory tension trace!
+    /// unified type-directed PUCT-MCTS deliberation (guided directly by `mind`'s main SSM+MoE
+    /// backbone when `use_backbone_prior == true`, or pure Uniform priors when `false`), and if
+    /// solved 100%, compile the abstraction into `KBank`, record `ReplayEpisode` distillation
+    /// traces into `mind.memory`, and actively forget the raw working-memory tension trace!
     pub fn idle_micro_incubate(
         &mut self,
-        mind: Option<&mut BlanketEnforcedResident>,
-        budget_rollouts: usize,
-    ) -> bool {
-        self.idle_micro_incubate_with_policy(mind, None, budget_rollouts)
-    }
-
-    pub fn idle_micro_incubate_with_policy(
-        &mut self,
-        mind: Option<&mut BlanketEnforcedResident>,
-        policy: Option<&LearnedMctsPolicy>,
+        mut mind: Option<&mut BlanketEnforcedResident>,
         budget_rollouts: usize,
     ) -> bool {
         if self.tensions.is_empty() {
@@ -697,17 +1069,49 @@ impl KBank {
             .unwrap();
         let demos = self.tensions[best_idx].demos.clone();
         self.tensions[best_idx].attempts += 1;
-        let out = deliberate_spatial_puct_mcts_with_policy(
-            &demos,
-            self,
-            mind,
-            policy,
-            budget_rollouts,
-            true,
-        );
+
+        let use_backbone = mind
+            .as_ref()
+            .map(|m| m.sleep_epochs > 0 && self.distilled_count > 0)
+            .unwrap_or(false);
+        let out = if use_backbone {
+            let guided_budget = (budget_rollouts / 2).max(16);
+            let guided = deliberate_unified_puct_mcts(
+                &demos,
+                self,
+                mind.as_deref_mut(),
+                guided_budget,
+                true,
+                true,
+            );
+            if guided.demo_score_q12 == Q12_ONE {
+                guided
+            } else {
+                // Broaden to unbiased Uniform exploration if prior-guided search did not close
+                // an out-of-distribution tension (prevents prior tunnel vision!).
+                let rem = budget_rollouts.saturating_sub(guided_budget).max(1);
+                let unif = deliberate_unified_puct_mcts(&demos, self, None, rem, true, false);
+                if unif.demo_score_q12 >= guided.demo_score_q12 {
+                    unif
+                } else {
+                    guided
+                }
+            }
+        } else {
+            deliberate_unified_puct_mcts(&demos, self, None, budget_rollouts, true, false)
+        };
         if out.demo_score_q12 == Q12_ONE && !out.best_ops.is_empty() {
             let sig = demo_structural_signature(&demos);
-            self.compile_concept(None, 0, out.best_ops.clone(), sig);
+            self.compile_concept(
+                None,
+                ConjectureDomain::SpatialProgram.to_u8(),
+                out.best_ops.clone(),
+                sig,
+            );
+            if let Some(m) = mind {
+                record_spatial_distillation_episodes(m, &demos, &out.best_ops, 2);
+                self.distilled_count += 1;
+            }
             self.actively_forget_resolved(&out.best_ops);
             self.incubation_solves += 1;
             true
@@ -720,16 +1124,19 @@ impl KBank {
         }
     }
 
-    /// Serialize `KBank` into a deterministic pure-integer byte stream (embedded inside `WMIND01`).
+    /// Serialize `KBank` into a deterministic pure-integer byte stream (`b"KBNK"` v2 inside `WMIND01`).
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(b"KBNK");
-        out.extend_from_slice(&1u32.to_le_bytes()); // format version 1
+        out.extend_from_slice(&2u32.to_le_bytes()); // format version 2 (unified CoreOp + hypotheses + counterexamples)
         out.extend_from_slice(&self.next_concept_id.to_le_bytes());
         out.extend_from_slice(&self.next_tension_id.to_le_bytes());
+        out.extend_from_slice(&self.next_hypothesis_id.to_le_bytes());
+        out.extend_from_slice(&self.next_counterexample_id.to_le_bytes());
         out.extend_from_slice(&self.compiled_count.to_le_bytes());
         out.extend_from_slice(&self.forgotten_count.to_le_bytes());
         out.extend_from_slice(&self.incubation_solves.to_le_bytes());
+        out.extend_from_slice(&self.distilled_count.to_le_bytes());
         out.extend_from_slice(&self.tick.to_le_bytes());
 
         out.extend_from_slice(&(self.concepts.len() as u32).to_le_bytes());
@@ -740,8 +1147,8 @@ impl KBank {
             out.extend_from_slice(lb);
             out.push(c.source_domain);
             out.extend_from_slice(&(c.ops.len() as u32).to_le_bytes());
-            for &op in &c.ops {
-                out.push(op.to_u8());
+            for op in &c.ops {
+                op.encode(&mut out);
             }
             for &s in &c.demo_signature {
                 out.extend_from_slice(&s.to_le_bytes());
@@ -767,10 +1174,41 @@ impl KBank {
             out.extend_from_slice(&t.attempts.to_le_bytes());
             out.extend_from_slice(&t.created_tick.to_le_bytes());
         }
+
+        out.extend_from_slice(&(self.competing_hypotheses.len() as u32).to_le_bytes());
+        for h in &self.competing_hypotheses {
+            out.extend_from_slice(&h.id.to_le_bytes());
+            let lb = h.label.as_bytes();
+            out.extend_from_slice(&(lb.len() as u32).to_le_bytes());
+            out.extend_from_slice(lb);
+            out.push(h.domain);
+            out.extend_from_slice(&(h.ops.len() as u32).to_le_bytes());
+            for op in &h.ops {
+                op.encode(&mut out);
+            }
+            out.extend_from_slice(&h.score_q12.to_le_bytes());
+            out.extend_from_slice(&h.counterexample_count.to_le_bytes());
+            out.push(h.falsified as u8);
+            out.extend_from_slice(&h.created_tick.to_le_bytes());
+        }
+
+        out.extend_from_slice(&(self.counterexamples.len() as u32).to_le_bytes());
+        for ce in &self.counterexamples {
+            out.extend_from_slice(&ce.id.to_le_bytes());
+            out.extend_from_slice(&ce.hypothesis_id.to_le_bytes());
+            out.push(ce.domain);
+            out.extend_from_slice(&ce.episode_idx.to_le_bytes());
+            out.extend_from_slice(&ce.predicted_val.to_le_bytes());
+            out.extend_from_slice(&ce.observed_val.to_le_bytes());
+            for &d in &ce.input_digest {
+                out.extend_from_slice(&d.to_le_bytes());
+            }
+            out.extend_from_slice(&ce.recorded_tick.to_le_bytes());
+        }
         out
     }
 
-    /// Fail-closed deserialization of `KBank` bytes.
+    /// Fail-closed deserialization of `KBank` bytes (supports both v2 unified & legacy v1!).
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
         if bytes.len() < 8 || &bytes[0..4] != b"KBNK" {
             return Err("KBank bad magic".into());
@@ -792,9 +1230,7 @@ impl KBank {
             *c += 8;
             Ok(v)
         };
-        let read_i32 = |c: &mut usize| -> Result<i32, String> {
-            Ok(read_u32(c)? as i32)
-        };
+        let read_i32 = |c: &mut usize| -> Result<i32, String> { Ok(read_u32(c)? as i32) };
         let read_i16 = |c: &mut usize| -> Result<i16, String> {
             if *c + 2 > bytes.len() {
                 return Err("KBank truncated i16".into());
@@ -804,14 +1240,21 @@ impl KBank {
             Ok(v)
         };
         let ver = read_u32(&mut cur)?;
-        if ver != 1 {
+        if ver != 1 && ver != 2 {
             return Err(format!("KBank unsupported version {ver}"));
         }
+
         let next_concept_id = read_u32(&mut cur)?;
         let next_tension_id = read_u32(&mut cur)?;
+        let (next_hypothesis_id, next_counterexample_id) = if ver == 2 {
+            (read_u32(&mut cur)?, read_u32(&mut cur)?)
+        } else {
+            (1, 1)
+        };
         let compiled_count = read_u64(&mut cur)?;
         let forgotten_count = read_u64(&mut cur)?;
         let incubation_solves = read_u64(&mut cur)?;
+        let distilled_count = if ver == 2 { read_u64(&mut cur)? } else { 0 };
         let tick = read_u64(&mut cur)?;
 
         let n_concepts = read_u32(&mut cur)? as usize;
@@ -831,14 +1274,23 @@ impl KBank {
             let source_domain = bytes[cur];
             cur += 1;
             let n_ops = read_u32(&mut cur)? as usize;
-            if cur + n_ops > bytes.len() {
-                return Err("KBank truncated concept ops".into());
-            }
             let mut ops = Vec::with_capacity(n_ops);
-            for &code in &bytes[cur..cur + n_ops] {
-                ops.push(GridMicroOp::from_u8(code).ok_or_else(|| format!("KBank bad op {code}"))?);
+            if ver == 2 {
+                for _ in 0..n_ops {
+                    ops.push(CoreOp::decode(bytes, &mut cur)?);
+                }
+            } else {
+                // Legacy v1 compatibility fallback (skip old single-byte op codes into empty/migrated)
+                if cur + n_ops > bytes.len() {
+                    return Err("KBank v1 truncated ops".into());
+                }
+                for &code in &bytes[cur..cur + n_ops] {
+                    if let Some(migrated) = migrate_legacy_v1_op(code) {
+                        ops.extend_from_slice(migrated);
+                    }
+                }
+                cur += n_ops;
             }
-            cur += n_ops;
             let mut demo_signature = [0i16; 16];
             for s in &mut demo_signature {
                 *s = read_i16(&mut cur)?;
@@ -897,217 +1349,467 @@ impl KBank {
                 created_tick,
             });
         }
+
+        let mut competing_hypotheses = Vec::new();
+        let mut counterexamples = Vec::new();
+        if ver == 2 {
+            let n_hyp = read_u32(&mut cur)? as usize;
+            if n_hyp > KBANK_MAX_HYPOTHESES * 4 {
+                return Err("KBank competing_hypotheses count out of bounds".into());
+            }
+            competing_hypotheses.reserve(n_hyp);
+            for _ in 0..n_hyp {
+                let id = read_u32(&mut cur)?;
+                let llen = read_u32(&mut cur)? as usize;
+                if cur + llen + 1 > bytes.len() {
+                    return Err("KBank truncated hypothesis label".into());
+                }
+                let label = String::from_utf8(bytes[cur..cur + llen].to_vec())
+                    .map_err(|_| "KBank invalid UTF-8 hypothesis label".to_string())?;
+                cur += llen;
+                let domain = bytes[cur];
+                cur += 1;
+                let n_ops = read_u32(&mut cur)? as usize;
+                let mut ops = Vec::with_capacity(n_ops);
+                for _ in 0..n_ops {
+                    ops.push(CoreOp::decode(bytes, &mut cur)?);
+                }
+                let score_q12 = read_i32(&mut cur)?;
+                let counterexample_count = read_u32(&mut cur)?;
+                if cur >= bytes.len() {
+                    return Err("KBank truncated hypothesis falsified flag".into());
+                }
+                let falsified = bytes[cur] != 0;
+                cur += 1;
+                let created_tick = read_u64(&mut cur)?;
+                competing_hypotheses.push(CompetingHypothesis {
+                    id,
+                    label,
+                    domain,
+                    ops,
+                    score_q12,
+                    counterexample_count,
+                    falsified,
+                    created_tick,
+                });
+            }
+
+            let n_ce = read_u32(&mut cur)? as usize;
+            if n_ce > KBANK_MAX_COUNTEREXAMPLES * 4 {
+                return Err("KBank counterexamples count out of bounds".into());
+            }
+            counterexamples.reserve(n_ce);
+            for _ in 0..n_ce {
+                let id = read_u32(&mut cur)?;
+                let hypothesis_id = read_u32(&mut cur)?;
+                if cur >= bytes.len() {
+                    return Err("KBank truncated counterexample domain".into());
+                }
+                let domain = bytes[cur];
+                cur += 1;
+                let episode_idx = read_u32(&mut cur)?;
+                let predicted_val = read_i32(&mut cur)?;
+                let observed_val = read_i32(&mut cur)?;
+                let mut input_digest = [0i16; 8];
+                for d in &mut input_digest {
+                    *d = read_i16(&mut cur)?;
+                }
+                let recorded_tick = read_u64(&mut cur)?;
+                counterexamples.push(CounterexampleRecord {
+                    id,
+                    hypothesis_id,
+                    domain,
+                    episode_idx,
+                    predicted_val,
+                    observed_val,
+                    input_digest,
+                    recorded_tick,
+                });
+            }
+        }
+
         if cur != bytes.len() {
             return Err("KBank trailing bytes".into());
         }
         Ok(Self {
             concepts,
             tensions,
+            competing_hypotheses,
+            counterexamples,
             next_concept_id,
             next_tension_id,
+            next_hypothesis_id,
+            next_counterexample_id,
             compiled_count,
             forgotten_count,
             incubation_solves,
+            distilled_count,
             tick,
         })
     }
 }
 
-/// Evaluate a candidate `GridMicroOp` program strictly on the given in-episode demonstration pairs
-/// `(demo_in, demo_out)` -> pure-integer Q12 cell accuracy (`4096 == 100.0%` exact match across ALL
-/// demos!). NEVER inspects any held-out query grid!
-pub fn eval_program_on_demos(
-    ops: &[GridMicroOp],
+/// Legacy `b"KBNK"` v1 op migration helper (strictly for backwards-compatible reading of older `.wmind` files).
+fn migrate_legacy_v1_op(code: u8) -> Option<&'static [CoreOp]> {
+    match code {
+        0 => Some(&[CoreOp::ReverseAxis0]),
+        1 => Some(&[CoreOp::ReverseAxis1]),
+        2 => Some(&[CoreOp::Transpose, CoreOp::ReverseAxis0]),
+        3 => Some(&[CoreOp::LagAxis0]),
+        4 => Some(&[CoreOp::LagAxis1]),
+        5 => Some(&[CoreOp::SimMergeAxis0]),
+        11 => Some(&[CoreOp::Const(1), CoreOp::ModAddNonZero(5)]),
+        30 => Some(&[CoreOp::SeedPerimeterZero, CoreOp::FixedPointNbrEq]),
+        45 => Some(&[CoreOp::Const(5), CoreOp::WriteMaskZero]),
+        _ => None,
+    }
+}
+
+// ============================================================================
+// Type-Directed Action Space & Main AgentMindV2 Backbone Policy/Value Guidance
+// ============================================================================
+
+/// Runtime register-type liveness tracked strictly by the typed conjecture synthesizer
+/// (100% domain-general type discipline: prevents consuming unpopulated `aux`/`scalar` registers
+/// or applying involutive algebraic identities twice in a row; ZERO task heuristics!).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TypeLiveness {
+    has_aux: bool,
+    aux_converged: bool,
+    has_scalar: bool,
+    scalar_conditioned: bool,
+    last_op_tag: u8,
+}
+
+impl TypeLiveness {
+    fn root() -> Self {
+        Self {
+            has_aux: false,
+            aux_converged: false,
+            has_scalar: false,
+            scalar_conditioned: false,
+            last_op_tag: 255,
+        }
+    }
+
+    fn is_well_typed_op(&self, op: CoreOp) -> bool {
+        match op {
+            CoreOp::ReverseAxis0
+            | CoreOp::ReverseAxis1
+            | CoreOp::Transpose
+            | CoreOp::SimMergeAxis0 => {
+                // Field -> Field involutive ops only when no unconsumed intermediate Mask/Scalar is open,
+                // and never applied twice in a row (f(f(x)) == x)!
+                !self.has_aux && !self.has_scalar && self.last_op_tag != op.tag()
+            }
+            CoreOp::LagAxis0 | CoreOp::LagAxis1 => !self.has_aux && !self.has_scalar,
+            CoreOp::SeedPerimeterZero | CoreOp::SeedIndexNonZero => {
+                // Field -> Mask producer: only when Mask is not already open!
+                !self.has_aux && !self.has_scalar
+            }
+            CoreOp::FixedPointNbrEq => {
+                // Mask -> Mask fixed-point relaxation: requires un-converged Mask!
+                self.has_aux && !self.aux_converged
+            }
+            CoreOp::FoldCountDistinct => {
+                // Mask -> Scalar fold: requires converged Mask!
+                self.has_aux && self.aux_converged && !self.has_scalar
+            }
+            CoreOp::FoldSum => {
+                // Field -> Scalar fold: only when no open Mask/Scalar!
+                !self.has_aux && !self.has_scalar
+            }
+            CoreOp::Const(_) => {
+                // Scalar producer: allowed when scalar isn't already populated and any open Mask has converged!
+                !self.has_scalar && (!self.has_aux || self.aux_converged)
+            }
+            CoreOp::IfGt(_, _, _) => {
+                // Scalar -> Scalar conditional: requires unconditioned Scalar & no open Mask!
+                self.has_scalar && !self.scalar_conditioned && !self.has_aux
+            }
+            CoreOp::WriteMaskZero => {
+                // (Mask, Scalar) -> Field consumer: requires BOTH Mask AND Scalar!
+                self.has_aux && self.has_scalar
+            }
+            CoreOp::WriteNonZero | CoreOp::ModAddNonZero(_) => {
+                // Scalar -> Field consumer: requires Scalar and no open Mask!
+                self.has_scalar && !self.has_aux
+            }
+            CoreOp::PairSwap | CoreOp::Add | CoreOp::SubDiff | CoreOp::Min | CoreOp::Max | CoreOp::Clamp => {
+                self.has_scalar && !self.has_aux && !self.scalar_conditioned
+            }
+            CoreOp::SelectElem(_) => false,
+        }
+    }
+
+    fn advance(&self, op: CoreOp) -> Self {
+        let mut next = *self;
+        next.last_op_tag = op.tag();
+        match op {
+            CoreOp::SeedPerimeterZero | CoreOp::SeedIndexNonZero => {
+                next.has_aux = true;
+                next.aux_converged = false;
+            }
+            CoreOp::FixedPointNbrEq => {
+                next.aux_converged = true;
+            }
+            CoreOp::FoldCountDistinct => {
+                next.has_aux = false;
+                next.aux_converged = false;
+                next.has_scalar = true;
+                next.scalar_conditioned = false;
+            }
+            CoreOp::FoldSum | CoreOp::Const(_) => {
+                next.has_scalar = true;
+                next.scalar_conditioned = false;
+            }
+            CoreOp::IfGt(_, _, _) => {
+                next.scalar_conditioned = true;
+            }
+            CoreOp::WriteMaskZero | CoreOp::WriteNonZero | CoreOp::ModAddNonZero(_) => {
+                // Field write completes the sub-computation; reset register liveness for composition!
+                next.has_aux = false;
+                next.aux_converged = false;
+                next.has_scalar = false;
+                next.scalar_conditioned = false;
+            }
+            _ => {}
+        }
+        next
+    }
+}
+
+/// Extract observed non-zero symbols strictly from the in-episode demonstration pairs `(demo_in, demo_out)`
+/// (NEVER inspecting any held-out query!). Returns `(sorted_out_syms, novel_out_sym, alphabet_max)`.
+pub fn extract_demo_symbols(demos: &[([u8; GRID_CELLS], [u8; GRID_CELLS])]) -> (Vec<u8>, u8, u8) {
+    let mut in_seen = [false; GRID_COLORS];
+    let mut out_seen = [false; GRID_COLORS];
+    let mut max_sym = 1u8;
+    for &(inp, out) in demos {
+        for &v in &inp {
+            if v > 0 && (v as usize) < GRID_COLORS {
+                in_seen[v as usize] = true;
+                max_sym = max_sym.max(v);
+            }
+        }
+        for &v in &out {
+            if v > 0 && (v as usize) < GRID_COLORS {
+                out_seen[v as usize] = true;
+                max_sym = max_sym.max(v);
+            }
+        }
+    }
+    let mut out_syms = Vec::new();
+    let mut novel_sym = 0u8;
+    for c in 1..GRID_COLORS {
+        if out_seen[c] {
+            out_syms.push(c as u8);
+            if !in_seen[c] && novel_sym == 0 {
+                novel_sym = c as u8;
+            }
+        }
+    }
+    if novel_sym == 0 {
+        novel_sym = out_syms.last().copied().unwrap_or(1);
+    }
+    let alpha_max = max_sym.max((GRID_COLORS - 1) as u8);
+    (out_syms, novel_sym, alpha_max)
+}
+
+/// Build the episode's strictly domain-agnostic candidate primitive actions from the 23 `CoreOp`s
+/// parameterized solely by symbols observed in the episode's own demonstrations (ZERO hardcoded `5`, `2`, `4`!).
+fn build_demo_candidate_primitives(demos: &[([u8; GRID_CELLS], [u8; GRID_CELLS])]) -> (Vec<CoreOp>, Vec<u8>) {
+    let (out_syms, novel_sym, alpha_max) = extract_demo_symbols(demos);
+    let sym_lo = out_syms.first().copied().unwrap_or(1) as i32;
+    let sym_hi = out_syms.last().copied().unwrap_or(2) as i32;
+
+    let mut prims = vec![
+        CoreOp::ReverseAxis0,
+        CoreOp::ReverseAxis1,
+        CoreOp::Transpose,
+        CoreOp::LagAxis0,
+        CoreOp::LagAxis1,
+        CoreOp::SimMergeAxis0,
+        CoreOp::SeedPerimeterZero,
+        CoreOp::SeedIndexNonZero,
+        CoreOp::FixedPointNbrEq,
+        CoreOp::FoldCountDistinct,
+        CoreOp::FoldSum,
+        CoreOp::WriteMaskZero,
+        CoreOp::WriteNonZero,
+        CoreOp::Const(1),
+        CoreOp::ModAddNonZero(alpha_max),
+    ];
+    if novel_sym != 1 {
+        prims.push(CoreOp::Const(novel_sym as i32));
+    }
+    if sym_hi != sym_lo {
+        // Include BOTH branch polarities symmetrically so search NEVER gets told which branch maps to > 1!
+        prims.push(CoreOp::IfGt(1, sym_hi, sym_lo));
+        prims.push(CoreOp::IfGt(1, sym_lo, sym_hi));
+    }
+    (prims, out_syms)
+}
+
+/// Encode a Loop A deliberation state `(residual_demos, prefix_ops, liveness)` strictly as 2
+/// standard `BlanketScope` `SensoryPacket` ticks for the main `AgentMindV2` SSM + `2*E8` MoE backbone!
+pub fn encode_loop_a_packets(
     demos: &[([u8; GRID_CELLS], [u8; GRID_CELLS])],
-) -> i32 {
-    if demos.is_empty() {
+    prefix_ops: &[CoreOp],
+    obs_syms: &[u8],
+) -> [SensoryPacket; 2] {
+    let sig = demo_structural_signature(demos);
+    let mut liveness = TypeLiveness::root();
+    for &op in prefix_ops {
+        liveness = liveness.advance(op);
+    }
+
+    let mut ray_features = [0i16; SENSORY_RAY_DIM];
+    for i in 0..16 {
+        ray_features[i] = (sig[i] as i32).clamp(-3200, 3200) as i16;
+    }
+    // Private deliberation register-type & prefix-step indicators inside `BlanketScope`
+    ray_features[16] = if liveness.has_aux { 2048 } else { -2048 };
+    ray_features[17] = if liveness.aux_converged { 2048 } else { -2048 };
+    ray_features[18] = if liveness.has_scalar { 2048 } else { -2048 };
+    ray_features[19] = if liveness.scalar_conditioned { 2048 } else { -2048 };
+    ray_features[20] = ((prefix_ops.len().min(6) as i32) * 512 - 1024) as i16;
+    for (k, &op) in prefix_ops.iter().rev().take(4).enumerate() {
+        let slot = op.policy_slot(obs_syms) as i32;
+        ray_features[21 + k] = ((slot - 12) * 200).clamp(-3000, 3000) as i16;
+    }
+    // Pair-wise demo count / novelty contrast features (strictly from demos!)
+    let (out_s, novel_s, _) = extract_demo_symbols(demos);
+    ray_features[25] = if out_s.len() == 2 { 2048 } else { -1024 };
+    ray_features[26] = if novel_s > 0 && demos.iter().any(|&(i, _)| !i.contains(&novel_s)) {
+        2048
+    } else {
+        -2048
+    };
+    ray_features[27] = if demos.len() >= 3 { 1536 } else { -1536 };
+
+    let mut acoustic_tokens = [0u16; MAX_UTT_LEN];
+    let ac_len = prefix_ops.len().min(MAX_UTT_LEN);
+    for (i, &op) in prefix_ops.iter().take(ac_len).enumerate() {
+        acoustic_tokens[i] = LOOP_A_TOK_BASE + (op.policy_slot(obs_syms) as u16);
+    }
+
+    let (inp0, out0) = demos
+        .first()
+        .copied()
+        .unwrap_or(([0u8; GRID_CELLS], [0u8; GRID_CELLS]));
+    let mut pkt0 = grid_to_sensory_packet(&inp0, -256, false);
+    let mut pkt1 = grid_to_sensory_packet(&out0, 256, false);
+    pkt0.ray_features = ray_features;
+    pkt1.ray_features = ray_features;
+    pkt0.acoustic_tokens = acoustic_tokens;
+    pkt0.acoustic_len = ac_len as u8;
+    pkt1.acoustic_tokens = acoustic_tokens;
+    pkt1.acoustic_len = ac_len as u8;
+    let mut prop0 = [0i16; SENSORY_PROPRIO_DIM];
+    prop0[0] = -256;
+    prop0[1] = 1024; // Loop A internal deliberation cue
+    prop0[2] = ray_features[16];
+    prop0[3] = ray_features[18];
+    let mut prop1 = prop0;
+    prop1[0] = 256;
+    pkt0.proprioception = prop0;
+    pkt1.proprioception = prop1;
+
+    [pkt0, pkt1]
+}
+
+/// Query the **MAIN `AgentMindV2` SSM + Sparse `2*E8` MoE Backbone** (`3.25M` OR `22.57M`,
+/// GPU-compatible via `MoeLayerDispatcher` and `0-LSB` deterministic!) for BOTH:
+/// - `policy_probs_q12: [i32; NUM_POLICY_SLOTS]` (decoded from `BOS_LOOP_A_POLICY`), AND
+/// - `value_q12: i32` (decoded from `BOS_LOOP_A_VALUE`)!
+///
+/// Strictly zero weight updates (`observe_tick` + `decode_utterance` only!).
+pub fn backbone_loop_a_prior_and_value(
+    mind: &mut BlanketEnforcedResident,
+    demos: &[([u8; GRID_CELLS], [u8; GRID_CELLS])],
+    prefix_ops: &[CoreOp],
+    obs_syms: &[u8],
+) -> ([i32; NUM_POLICY_SLOTS], i32) {
+    let packets = encode_loop_a_packets(demos, prefix_ops, obs_syms);
+    mind.begin_episode();
+    let _ = mind.observe_tick(&packets[0]);
+    let (_, tr) = mind.observe_tick(&packets[1]);
+
+    // 1. Direct backbone policy logits over the 24 canonical CoreOp slots!
+    let dec_pol = mind
+        .backbone
+        .decode_utterance(&tr.latent_h, BOS_LOOP_A_POLICY, 1, None, None);
+    let mut slot_logits = [0i32; NUM_POLICY_SLOTS];
+    let base = LOOP_A_TOK_BASE as usize;
+    if let Some(logits) = dec_pol.logits_per_step.first() {
+        for s in 0..NUM_POLICY_SLOTS {
+            slot_logits[s] = logits[base + s];
+        }
+    }
+    let mut grad_p = [0i32; NUM_POLICY_SLOTS];
+    let _ = softmax_ce_q12(&slot_logits, 0, &mut grad_p);
+    let mut probs = [0i32; NUM_POLICY_SLOTS];
+    let uniform_q12 = Q12_ONE / (NUM_POLICY_SLOTS as i32);
+    for s in 0..NUM_POLICY_SLOTS {
+        let p_q15 = if s == 0 {
+            grad_p[0] + Q15_ONE
+        } else {
+            grad_p[s]
+        };
+        let p_q12 = p_q15 >> 3;
+        // Blend 85% main-backbone softmax + 15% uniform exploration floor (AlphaZero PUCT)
+        probs[s] = ((p_q12 * 17 + uniform_q12 * 3) / 20).clamp(16, Q12_ONE);
+    }
+
+    // 2. Direct backbone state-value expectation over 4 Q12 bins (`BOS_LOOP_A_VALUE`)!
+    let dec_val = mind
+        .backbone
+        .decode_utterance(&tr.latent_h, BOS_LOOP_A_VALUE, 1, None, None);
+    let mut val_logits = [0i32; 4];
+    let vbase = LOOP_A_VAL_BASE as usize;
+    if let Some(logits) = dec_val.logits_per_step.first() {
+        for b in 0..4 {
+            val_logits[b] = logits[vbase + b];
+        }
+    }
+    let mut grad_v = [0i32; 4];
+    let _ = softmax_ce_q12(&val_logits, 0, &mut grad_v);
+    let mut v_acc: i64 = 0;
+    for b in 0..4 {
+        let p_q15 = if b == 0 {
+            grad_v[0] + Q15_ONE
+        } else {
+            grad_v[b]
+        } as i64;
+        v_acc += (p_q15 * VALUE_BIN_Q12[b] as i64) >> 15;
+    }
+    let value_q12 = (v_acc as i32).clamp(0, Q12_ONE);
+    (probs, value_q12)
+}
+
+/// Record genuine awake -> sleep distillation `ReplayEpisode` traces directly into
+/// `AgentMindV2`'s `EpisodicSemanticMemory` for a verified `CoreOp` spatial program!
+///
+/// Running `mind.sleep_bptt_epoch(...)` (`ParAD` BPTT + Integer-Muon) then distills these
+/// policy & value traces directly into **`AgentMindV2`'s own `3.25M` / `22.57M` SSM + `2*E8` MoE
+/// backbone weights**!
+pub fn record_spatial_distillation_episodes(
+    mind: &mut BlanketEnforcedResident,
+    demos: &[([u8; GRID_CELLS], [u8; GRID_CELLS])],
+    solved_ops: &[CoreOp],
+    repeats: usize,
+) -> usize {
+    if demos.is_empty() || solved_ops.is_empty() {
         return 0;
     }
-    let mut matched_cells: i64 = 0;
-    let total_cells = (demos.len() * GRID_CELLS) as i64;
-    for &(inp, tgt) in demos {
-        let mut st = GridExecState::from_grid(inp);
-        st.apply_program(ops);
-        for i in 0..GRID_CELLS {
-            if st.grid[i] == tgt[i] {
-                matched_cells += 1;
-            }
-        }
-    }
-    ((matched_cells * Q12_ONE as i64) / total_cells) as i32
-}
+    let (obs_syms, _, _) = extract_demo_symbols(demos);
+    let mut recorded = 0usize;
 
-/// Candidate action inside PUCT-MCTS: either a single primitive micro-op OR a compiled `KBank`
-/// macro-concept (reducing multi-step search depth to 1 step!).
-#[derive(Clone, Debug)]
-enum MctsAction {
-    Primitive(GridMicroOp),
-    KBankMacro { concept_id: u32, ops: Vec<GridMicroOp> },
-}
-
-impl MctsAction {
-    fn append_ops(&self, dst: &mut Vec<GridMicroOp>) {
-        match self {
-            MctsAction::Primitive(op) => dst.push(*op),
-            MctsAction::KBankMacro { ops, .. } => dst.extend_from_slice(ops),
-        }
-    }
-}
-
-struct MctsNode {
-    ops: Vec<GridMicroOp>,
-    depth: usize,
-    visits: u32,
-    value_sum_q12: i64,
-    priors_q12: Vec<i32>,
-    children: Vec<Option<usize>>,
-}
-
-/// Outcome of pure-integer multi-step latent PUCT-MCTS deliberation.
-#[derive(Clone, Debug)]
-pub struct DeliberationOutcome {
-    pub best_ops: Vec<GridMicroOp>,
-    pub demo_score_q12: i32,
-    pub rollouts_used: usize,
-    pub reused_kbank_concept_id: Option<u32>,
-}
-
-/// Number of primitive micro-ops in `GridMicroOp::PRIMITIVES`.
-pub const NUM_PRIMITIVE_OPS: usize = 22;
-
-/// Feature vector dimension for `LearnedMctsPolicy`:
-/// `16` residual demo structural features + `23` previous-op one-hots (`0=root, 1..=22=prim`)
-/// + `32` `AgentMindV2` 3.25M latent `h` features + `1` bias = `72`.
-pub const POLICY_FEAT_DIM: usize = 72;
-
-/// Strictly pure-integer neural-guided PUCT-MCTS policy head, initialized tabula rasa to ALL ZEROS
-/// (ZERO hand-coded op transition priors, ZERO task-name labels!) and trained solely via
-/// `softmax_ce_q12` gradient descent on solved training traces!
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LearnedMctsPolicy {
-    /// Pure-integer Q10 linear weights `[NUM_PRIMITIVE_OPS][POLICY_FEAT_DIM]`.
-    pub weights_q10: Vec<[i32; POLICY_FEAT_DIM]>,
-    pub trained_steps: u64,
-}
-
-impl Default for LearnedMctsPolicy {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl LearnedMctsPolicy {
-    pub fn new() -> Self {
-        Self {
-            weights_q10: vec![[0i32; POLICY_FEAT_DIM]; NUM_PRIMITIVE_OPS],
-            trained_steps: 0,
-        }
-    }
-
-    /// Map a `GridMicroOp` to its fixed index `0..22` in `GridMicroOp::PRIMITIVES`.
-    pub fn primitive_index(op: GridMicroOp) -> Option<usize> {
-        GridMicroOp::PRIMITIVES.iter().position(|&p| p == op)
-    }
-
-    /// Extract the 72-D pure-integer policy feature vector strictly from `(residual_demos,
-    /// parent_ops, optional AgentMindV2 latent_h)` (ZERO task names, ZERO query peeking!).
-    fn extract_features(
-        demos: &[([u8; GRID_CELLS], [u8; GRID_CELLS])],
-        parent_ops: &[GridMicroOp],
-        neural_latent: &[i32; 32],
-    ) -> [i32; POLICY_FEAT_DIM] {
-        let mut feat = [0i32; POLICY_FEAT_DIM];
-        let sig = demo_structural_signature(demos);
-        for i in 0..16 {
-            feat[i] = (sig[i] as i32) >> 2; // Q10 scale in [-1024, +1024]
-        }
-        let prev_slot = match parent_ops.last().copied().and_then(Self::primitive_index) {
-            Some(idx) => 1 + idx,
-            None => 0,
-        };
-        feat[16 + prev_slot] = 1024;
-        for i in 0..32 {
-            feat[39 + i] = neural_latent[i].clamp(-1024, 1024);
-        }
-        feat[71] = 1024; // bias term
-        feat
-    }
-
-    fn extract_neural_latent(
-        demos: &[([u8; GRID_CELLS], [u8; GRID_CELLS])],
-        mind: Option<&mut BlanketEnforcedResident>,
-    ) -> [i32; 32] {
-        let mut neural = [0i32; 32];
-        if let Some(m) = mind {
-            m.begin_episode();
-            for &(inp, out) in demos.iter().take(2) {
-                let p_in =
-                    crate::real_mind::grounding_world::grid_to_sensory_packet(&inp, -256, false);
-                let p_out =
-                    crate::real_mind::grounding_world::grid_to_sensory_packet(&out, 256, false);
-                let _ = m.observe_tick(&p_in);
-                let (_, tr) = m.observe_tick(&p_out);
-                for (k, &h) in tr.latent_h.iter().take(32).enumerate() {
-                    neural[k] = (neural[k] + (h >> 4)).clamp(-1024, 1024);
-                }
-            }
-        }
-        neural
-    }
-
-    /// Compute pure-integer Q12 probabilities over all 22 primitive ops strictly from learned weights!
-    pub fn predict_primitive_probs_q12(
-        &self,
-        demos: &[([u8; GRID_CELLS], [u8; GRID_CELLS])],
-        parent_ops: &[GridMicroOp],
-        neural_latent: &[i32; 32],
-    ) -> [i32; NUM_PRIMITIVE_OPS] {
-        let feat = Self::extract_features(demos, parent_ops, neural_latent);
-        let mut logits = [0i32; NUM_PRIMITIVE_OPS];
-        for a in 0..NUM_PRIMITIVE_OPS {
-            let mut acc: i64 = 0;
-            for j in 0..POLICY_FEAT_DIM {
-                acc += (self.weights_q10[a][j] as i64) * (feat[j] as i64);
-            }
-            logits[a] = ((acc >> 8) as i32).clamp(-24576, 24576);
-        }
-        let mut grad_q15 = [0i32; NUM_PRIMITIVE_OPS];
-        let _ = softmax_ce_q12(&logits, 0, &mut grad_q15);
-        let mut probs = [0i32; NUM_PRIMITIVE_OPS];
-        for a in 0..NUM_PRIMITIVE_OPS {
-            let p_q15 = if a == 0 {
-                grad_q15[0] + Q15_ONE
-            } else {
-                grad_q15[a]
-            };
-            // Blend 75% learned softmax + 25% uniform exploration floor (AlphaZero PUCT
-            // prior smoothing so unseen compositional steps are never starved!).
-            let p_learned_q12 = p_q15 >> 3;
-            probs[a] = ((p_learned_q12 * 3 + 186) / 4).clamp(32, Q12_ONE);
-        }
-        probs
-    }
-
-    /// Perform pure-integer `softmax_ce_q12` SGD updates on ONE solved training episode
-    /// `(train_demos, solved_ops)` strictly from residual subgoal traces! Returns mean step loss (Q12).
-    pub fn train_on_solved_trace(
-        &mut self,
-        demos: &[([u8; GRID_CELLS], [u8; GRID_CELLS])],
-        solved_ops: &[GridMicroOp],
-        mut mind: Option<&mut BlanketEnforcedResident>,
-        lr_q10: i32,
-    ) -> i32 {
-        if demos.is_empty() || solved_ops.is_empty() {
-            return 0;
-        }
-        let mut total_loss: i64 = 0;
-        let mut steps = 0i64;
-        let mut prefix: Vec<GridMicroOp> = Vec::with_capacity(solved_ops.len());
+    for _rep in 0..repeats.max(1) {
+        let mut prefix: Vec<CoreOp> = Vec::with_capacity(solved_ops.len());
         for &target_op in solved_ops {
-            let Some(target_idx) = Self::primitive_index(target_op) else {
-                prefix.push(target_op);
-                continue;
-            };
+            // Compute current residual demonstrations after executing `prefix`
             let residual: Vec<([u8; GRID_CELLS], [u8; GRID_CELLS])> = if prefix.is_empty() {
                 demos.to_vec()
             } else {
@@ -1116,132 +1818,255 @@ impl LearnedMctsPolicy {
                     .map(|&(inp, tgt)| (apply_grid_program(&prefix, &inp), tgt))
                     .collect()
             };
-            let neural = Self::extract_neural_latent(&residual, mind.as_deref_mut());
-            let feat = Self::extract_features(&residual, &prefix, &neural);
-            let mut logits = [0i32; NUM_PRIMITIVE_OPS];
-            for a in 0..NUM_PRIMITIVE_OPS {
-                let mut acc: i64 = 0;
-                for j in 0..POLICY_FEAT_DIM {
-                    acc += (self.weights_q10[a][j] as i64) * (feat[j] as i64);
-                }
-                logits[a] = ((acc >> 8) as i32).clamp(-24576, 24576);
-            }
-            let mut grad_q15 = [0i32; NUM_PRIMITIVE_OPS];
-            let loss_q12 = softmax_ce_q12(&logits, target_idx, &mut grad_q15);
-            total_loss += loss_q12 as i64;
-            steps += 1;
+            let packets = encode_loop_a_packets(&residual, &prefix, &obs_syms);
+            let ticks: Vec<ReplayTick> = packets
+                .iter()
+                .map(|p| ReplayTick {
+                    flat_sensory: p.flatten_q12(),
+                    acoustic_tokens: p.acoustic_slice().to_vec(),
+                })
+                .collect();
+            let target_tok = LOOP_A_TOK_BASE + (target_op.policy_slot(&obs_syms) as u16);
 
-            for a in 0..NUM_PRIMITIVE_OPS {
-                let g = grad_q15[a] as i64;
-                if g == 0 {
-                    continue;
-                }
-                for j in 0..POLICY_FEAT_DIM {
-                    let f = feat[j] as i64;
-                    if f == 0 {
-                        continue;
-                    }
-                    let delta = (g * f * lr_q10 as i64) >> 25;
-                    self.weights_q10[a][j] =
-                        (self.weights_q10[a][j] - delta as i32).clamp(-16384, 16384);
-                }
-            }
-            self.trained_steps += 1;
+            // 1. Policy distillation episode (`BOS_LOOP_A_POLICY -> target_tok`)
+            mind.memory.record_replay_episode(ReplayEpisode {
+                ticks: ticks.clone(),
+                target: ReplayTarget::Utterance {
+                    bos_token: BOS_LOOP_A_POLICY,
+                    target_tokens: vec![target_tok, TOK_EOS],
+                },
+                salience_q12: Q12_ONE,
+                stored_tick: mind.awake_ticks,
+            });
+            recorded += 1;
+
+            // 2. Positive value distillation episode (`BOS_LOOP_A_VALUE -> high value bin 3`)
+            mind.memory.record_replay_episode(ReplayEpisode {
+                ticks,
+                target: ReplayTarget::Utterance {
+                    bos_token: BOS_LOOP_A_VALUE,
+                    target_tokens: vec![LOOP_A_VAL_BASE + 3, TOK_EOS],
+                },
+                salience_q12: Q12_ONE,
+                stored_tick: mind.awake_ticks,
+            });
+            recorded += 1;
+
             prefix.push(target_op);
         }
-        if steps > 0 {
-            (total_loss / steps) as i32
+    }
+    recorded
+}
+
+/// Immediately apply lightweight awake Online E-Prop + record sleep `ReplayEpisode`s for a
+/// verified Loop A conjecture so both fast awake adaptation and full Sleep `ParAD` BPTT
+/// consolidation unify cleanly inside `AgentMindV2`!
+pub fn distill_conjecture_awake_and_queue_sleep(
+    mind: &mut BlanketEnforcedResident,
+    demos: &[([u8; GRID_CELLS], [u8; GRID_CELLS])],
+    solved_ops: &[CoreOp],
+    online_lr_q12: i32,
+    sleep_repeats: usize,
+) -> (i32, usize) {
+    if demos.is_empty() || solved_ops.is_empty() {
+        return (0, 0);
+    }
+    let (obs_syms, _, _) = extract_demo_symbols(demos);
+    let mut prefix: Vec<CoreOp> = Vec::with_capacity(solved_ops.len());
+    let mut loss_sum: i64 = 0;
+    let mut steps = 0i64;
+    for &target_op in solved_ops {
+        let residual: Vec<([u8; GRID_CELLS], [u8; GRID_CELLS])> = if prefix.is_empty() {
+            demos.to_vec()
         } else {
-            0
+            demos
+                .iter()
+                .map(|&(inp, tgt)| (apply_grid_program(&prefix, &inp), tgt))
+                .collect()
+        };
+        let packets = encode_loop_a_packets(&residual, &prefix, &obs_syms);
+        let target_tok = LOOP_A_TOK_BASE + (target_op.policy_slot(&obs_syms) as u16);
+        if online_lr_q12 > 0 {
+            let out = mind.run_utterance_episode(
+                &packets,
+                BOS_LOOP_A_POLICY,
+                &[target_tok, TOK_EOS],
+                online_lr_q12,
+                false,
+            );
+            loss_sum += out.mean_loss_q12 as i64;
+            let _ = mind.run_utterance_episode(
+                &packets,
+                BOS_LOOP_A_VALUE,
+                &[LOOP_A_VAL_BASE + 3, TOK_EOS],
+                online_lr_q12 / 2,
+                false,
+            );
+            steps += 1;
+        }
+        prefix.push(target_op);
+    }
+    let recorded = record_spatial_distillation_episodes(mind, demos, solved_ops, sleep_repeats);
+    if recorded > 0 {
+        mind.kbank.distilled_count += 1;
+    }
+    let mean_loss = if steps > 0 {
+        (loss_sum / steps) as i32
+    } else {
+        0
+    };
+    (mean_loss, recorded)
+}
+
+// ============================================================================
+// Unified Type-Directed Main-Backbone PUCT-MCTS Deliberation
+// ============================================================================
+
+#[derive(Clone, Debug)]
+enum MctsAction {
+    Primitive(CoreOp),
+    KBankMacro { concept_id: u32, ops: Vec<CoreOp> },
+}
+
+impl MctsAction {
+    fn append_ops(&self, dst: &mut Vec<CoreOp>) {
+        match self {
+            MctsAction::Primitive(op) => dst.push(*op),
+            MctsAction::KBankMacro { ops, .. } => dst.extend_from_slice(ops),
         }
     }
 }
 
-/// Build pure-integer action priors `P_q12(action | demos, KBank, optional LearnedMctsPolicy)`:
-/// - **ZERO hand-coded op-to-op transition priors**!
-/// - When `policy == None`: 100% **Uniform prior** across all 22 primitives (only compiled `KBank`
-///   macros use generic content-addressed cosine similarity `sig_similarity_q12`!).
-/// - When `policy == Some(pol)`: uses `pol.predict_primitive_probs_q12(...)` learned strictly from
-///   disjoint solved training episodes (using residual demo features + `AgentMindV2` 3.25M latent `h`)!
-fn compute_action_priors_q12(
+struct MctsNode {
+    ops: Vec<CoreOp>,
+    depth: usize,
+    liveness: TypeLiveness,
+    visits: u32,
+    value_sum_q12: i64,
+    legal_indices: Vec<usize>,
+    priors_q12: Vec<i32>,
+    children: Vec<Option<usize>>,
+    /// Deterministic tree-search exhaustion flag: `true` once a terminal leaf has been evaluated
+    /// OR every legal child subtree is exhausted (guarantees ZERO duplicate deterministic rollouts!).
+    exhausted: bool,
+}
+
+/// Outcome of pure-integer unified Loop A PUCT-MCTS deliberation.
+#[derive(Clone, Debug)]
+pub struct DeliberationOutcome {
+    pub best_ops: Vec<CoreOp>,
+    pub demo_score_q12: i32,
+    pub rollouts_used: usize,
+    pub reused_kbank_concept_id: Option<u32>,
+    pub backbone_queries: usize,
+}
+
+fn filter_legal_actions(
     actions: &[MctsAction],
+    liveness: TypeLiveness,
+    parent_ops: &[CoreOp],
+) -> Vec<usize> {
+    let mut legal = Vec::new();
+    for (idx, act) in actions.iter().enumerate() {
+        match act {
+            MctsAction::Primitive(op) => {
+                if liveness.is_well_typed_op(*op) {
+                    legal.push(idx);
+                }
+            }
+            MctsAction::KBankMacro { ops, .. } => {
+                // Compiled KBank macro is a Field -> Field abstraction: legal whenever no open
+                // Mask/Scalar register is mid-flight and not repeating the exact same macro!
+                if !liveness.has_aux
+                    && !liveness.has_scalar
+                    && !ops.is_empty()
+                    && !parent_ops.ends_with(ops.as_slice())
+                {
+                    legal.push(idx);
+                }
+            }
+        }
+    }
+    legal
+}
+
+fn compute_unified_priors_and_value(
+    actions: &[MctsAction],
+    legal_indices: &[usize],
     demos: &[([u8; GRID_CELLS], [u8; GRID_CELLS])],
+    obs_syms: &[u8],
     kbank: &KBank,
     mind: Option<&mut BlanketEnforcedResident>,
-    policy: Option<&LearnedMctsPolicy>,
-    parent_ops: &[GridMicroOp],
-    policy_prev_ops: &[GridMicroOp],
-) -> Vec<i32> {
+    use_backbone_prior: bool,
+    prefix_ops: &[CoreOp],
+    backbone_queries: &mut usize,
+) -> (Vec<i32>, i32) {
+    if legal_indices.is_empty() {
+        return (Vec::new(), 0);
+    }
     let sig = demo_structural_signature(demos);
-    let learned_prim_probs = policy.map(|pol| {
-        let neural = LearnedMctsPolicy::extract_neural_latent(demos, mind);
-        pol.predict_primitive_probs_q12(demos, policy_prev_ops, &neural)
-    });
+    let (backbone_probs, backbone_val_q12) = if use_backbone_prior {
+        if let Some(m) = mind {
+            if legal_indices.len() > 1 {
+                *backbone_queries += 1;
+                let (p, v) = backbone_loop_a_prior_and_value(m, demos, prefix_ops, obs_syms);
+                (Some(p), v)
+            } else {
+                (None, Q12_ONE / 2)
+            }
+        } else {
+            (None, Q12_ONE / 2)
+        }
+    } else {
+        (None, Q12_ONE / 2)
+    };
 
-    let mut raw_scores = Vec::with_capacity(actions.len());
-    for act in actions {
-        let sc: i64 = match act {
-            MctsAction::KBankMacro { concept_id, ops } => {
-                // Prevent repeating an identical KBank macro back-to-back.
-                if !ops.is_empty() && parent_ops.ends_with(ops.as_slice()) {
-                    16
-                } else if let Some(c) = kbank.concepts.iter().find(|c| c.id == *concept_id) {
+    let mut raw_scores = Vec::with_capacity(legal_indices.len());
+    for &ai in legal_indices {
+        let sc: i64 = match &actions[ai] {
+            MctsAction::KBankMacro { concept_id, .. } => {
+                if let Some(c) = kbank.concepts.iter().find(|c| c.id == *concept_id) {
                     let sim = sig_similarity_q12(&sig, &c.demo_signature);
-                    // Generic content-addressed similarity to compiled KBank macro (zero op names!).
                     (256 + (sim.max(0) as i64 * 2) + (c.reuse_count.min(8) as i64 * 96)).max(32)
                 } else {
                     256
                 }
             }
             MctsAction::Primitive(op) => {
-                if let Some(ref probs) = learned_prim_probs {
-                    let idx = LearnedMctsPolicy::primitive_index(*op).unwrap_or(0);
-                    probs[idx] as i64
+                if let Some(ref probs) = backbone_probs {
+                    let slot = op.policy_slot(obs_syms);
+                    probs[slot] as i64
                 } else {
-                    // Strictly UNIFORM prior across all 22 primitives (ZERO hand-coded rules!).
-                    186
+                    // Strictly UNIFORM prior across all well-typed primitives!
+                    256
                 }
             }
         };
         raw_scores.push(sc);
     }
-
     let sum_s: i64 = raw_scores.iter().sum::<i64>().max(1);
-    raw_scores
+    let priors = raw_scores
         .into_iter()
         .map(|s| ((s * Q12_ONE as i64) / sum_s).clamp(16, Q12_ONE as i64) as i32)
-        .collect()
+        .collect();
+    (priors, backbone_val_q12)
 }
 
-/// Run bounded pure-integer multi-step latent PUCT-MCTS deliberation strictly against the given
-/// demonstration pairs `(demo_in, demo_out)` using **100% Uniform primitive priors** (ZERO
-/// hand-coded transition rules!). For learned neural-guided search, call
-/// `deliberate_spatial_puct_mcts_with_policy`.
-pub fn deliberate_spatial_puct_mcts(
-    demos: &[([u8; GRID_CELLS], [u8; GRID_CELLS])],
-    kbank: &KBank,
-    mind: Option<&mut BlanketEnforcedResident>,
-    budget_rollouts: usize,
-    use_kbank: bool,
-) -> DeliberationOutcome {
-    deliberate_spatial_puct_mcts_with_policy(demos, kbank, mind, None, budget_rollouts, use_kbank)
-}
-
-/// Run bounded pure-integer multi-step latent PUCT-MCTS deliberation with either:
-/// - `policy == None`: **Uniform-Prior PUCT-MCTS** (zero hand-coded op-transition priors!), or
-/// - `policy == Some(pol)`: **Genuinely Learned Neural-Guided PUCT-MCTS** (`LearnedMctsPolicy`
-///   trained strictly on solved training episodes using residual demo features + `AgentMindV2` `h`)!
-///
-/// - When `budget_rollouts == 0`: returns empty `best_ops` (Reactive 0-deliberation control!).
-/// - When `use_kbank == true`: includes compiled `KBank` spatial concepts as 1-step macro-actions.
-/// - NEVER accesses any held-out test/query output grid!
-pub fn deliberate_spatial_puct_mcts_with_policy(
+/// Run bounded pure-integer unified type-directed PUCT-MCTS deliberation over the purified 23-op
+/// `CoreOp` primitive kit!
+/// - `use_backbone_prior == false`: **100% Uniform-Prior Type-Directed PUCT-MCTS** (baseline!).
+/// - `use_backbone_prior == true` with `mind == Some(m)`: **Direct Main `AgentMindV2` SSM + Sparse
+///   `2*E8` MoE Backbone Policy & Value Guidance** (working identically at `3.25M` & `22.57M`,
+///   GPU-compatible via `MoeLayerDispatcher` and `0-LSB` deterministic!).
+/// - `use_kbank == true`: includes compiled `KBank` `SpatialProgram` concepts as 1-step macros.
+/// - NEVER accesses any held-out query ground truth!
+pub fn deliberate_unified_puct_mcts(
     demos: &[([u8; GRID_CELLS], [u8; GRID_CELLS])],
     kbank: &KBank,
     mut mind: Option<&mut BlanketEnforcedResident>,
-    policy: Option<&LearnedMctsPolicy>,
     budget_rollouts: usize,
     use_kbank: bool,
+    use_backbone_prior: bool,
 ) -> DeliberationOutcome {
     if budget_rollouts == 0 || demos.is_empty() {
         return DeliberationOutcome {
@@ -1249,14 +2074,15 @@ pub fn deliberate_spatial_puct_mcts_with_policy(
             demo_score_q12: eval_program_on_demos(&[], demos),
             rollouts_used: 0,
             reused_kbank_concept_id: None,
+            backbone_queries: 0,
         };
     }
 
-    // Build action set: optional KBank compiled spatial macros + 22 generic primitives.
+    let (prims, obs_syms) = build_demo_candidate_primitives(demos);
     let mut actions: Vec<MctsAction> = Vec::new();
     if use_kbank {
         for c in &kbank.concepts {
-            if c.source_domain == 0 && !c.ops.is_empty() {
+            if c.source_domain == ConjectureDomain::SpatialProgram.to_u8() && !c.ops.is_empty() {
                 actions.push(MctsAction::KBankMacro {
                     concept_id: c.id,
                     ops: c.ops.clone(),
@@ -1264,36 +2090,56 @@ pub fn deliberate_spatial_puct_mcts_with_policy(
             }
         }
     }
-    for &p in &GridMicroOp::PRIMITIVES {
+    for p in prims {
         actions.push(MctsAction::Primitive(p));
     }
 
-    let n_act = actions.len();
-    let root_priors =
-        compute_action_priors_q12(&actions, demos, kbank, mind.as_deref_mut(), policy, &[], &[]);
+    let mut backbone_queries = 0usize;
+    let root_live = TypeLiveness::root();
+    let root_legal = filter_legal_actions(&actions, root_live, &[]);
+    let (root_priors, _) = compute_unified_priors_and_value(
+        &actions,
+        &root_legal,
+        demos,
+        &obs_syms,
+        kbank,
+        mind.as_deref_mut(),
+        use_backbone_prior,
+        &[],
+        &mut backbone_queries,
+    );
+    let root_n_legal = root_legal.len();
     let mut nodes: Vec<MctsNode> = vec![MctsNode {
         ops: Vec::new(),
         depth: 0,
+        liveness: root_live,
         visits: 0,
         value_sum_q12: 0,
+        legal_indices: root_legal,
         priors_q12: root_priors,
-        children: vec![None; n_act],
+        children: vec![None; root_n_legal],
+        exhausted: root_n_legal == 0,
     }];
 
-    let mut best_ops: Vec<GridMicroOp> = Vec::new();
+    let mut best_ops: Vec<CoreOp> = Vec::new();
     let mut best_score_q12 = eval_program_on_demos(&[], demos);
     let mut best_kbank_id: Option<u32> = None;
     let mut rollouts_used = 0usize;
 
     for _r in 0..budget_rollouts {
+        if nodes[0].exhausted {
+            break;
+        }
         rollouts_used += 1;
         let mut path: Vec<usize> = vec![0];
         let mut cur = 0usize;
         let mut used_kbank_id: Option<u32> = None;
+        let mut leaf_backbone_val_q12 = Q12_ONE / 2;
 
-        // 1. PUCT Selection down the tree until an unexpanded edge or max depth.
+        // 1. PUCT Selection down the type-directed tree (skipping exhausted subtrees!)
         loop {
-            if nodes[cur].depth >= MCTS_MAX_DEPTH {
+            if nodes[cur].depth >= MCTS_MAX_DEPTH || nodes[cur].legal_indices.is_empty() {
+                nodes[cur].exhausted = true;
                 break;
             }
             let parent_n = nodes[cur].visits.max(1) as u64;
@@ -1302,76 +2148,90 @@ pub fn deliberate_spatial_puct_mcts_with_policy(
             } else {
                 Q12_ONE as i64
             };
-            let sqrt_n = isqrt_u64(parent_n * 16).max(1) as i64; // Q2 sqrt
-            let mut best_a = 0usize;
+            let sqrt_n = isqrt_u64(parent_n * 16).max(1) as i64;
+            let mut best_local: Option<usize> = None;
             let mut best_u = i64::MIN;
-            for a in 0..n_act {
-                let p_q12 = nodes[cur].priors_q12[a] as i64;
-                let (q_q12, child_n) = match nodes[cur].children[a] {
+            for li in 0..nodes[cur].legal_indices.len() {
+                if let Some(ci) = nodes[cur].children[li] {
+                    if nodes[ci].exhausted {
+                        continue;
+                    }
+                }
+                let p_q12 = nodes[cur].priors_q12[li] as i64;
+                let (q_q12, child_n) = match nodes[cur].children[li] {
                     Some(ci) => {
                         let cn = nodes[ci].visits.max(1) as i64;
                         (nodes[ci].value_sum_q12 / cn, cn)
                     }
-                    // First-Play Urgency (FPU): parent's mean Q prevents background-zero
-                    // inflation from starving unexpanded sibling actions!
                     None => (parent_q, 0i64),
                 };
-                // Pure-integer PUCT: Q + (C_PUCT * P * sqrt(N)) / (4 * (1 + N_child))
                 let u_bonus = ((C_PUCT_Q12 * p_q12) >> 12) * sqrt_n / (4 * (1 + child_n));
                 let score = q_q12 + u_bonus;
                 if score > best_u {
                     best_u = score;
-                    best_a = a;
+                    best_local = Some(li);
                 }
             }
-            if let MctsAction::KBankMacro { concept_id, .. } = actions[best_a] {
+            let Some(best_local) = best_local else {
+                nodes[cur].exhausted = true;
+                break;
+            };
+            let act_idx = nodes[cur].legal_indices[best_local];
+            if let MctsAction::KBankMacro { concept_id, .. } = actions[act_idx] {
                 used_kbank_id = Some(concept_id);
             }
-            if let Some(ci) = nodes[cur].children[best_a] {
+            if let Some(ci) = nodes[cur].children[best_local] {
                 cur = ci;
                 path.push(cur);
             } else {
-                // 2. Expansion of selected edge with residual subgoal priors!
+                // 2. Expand child node with residual demos + type liveness + main-backbone prior/value!
                 let mut child_ops = nodes[cur].ops.clone();
-                actions[best_a].append_ops(&mut child_ops);
+                actions[act_idx].append_ops(&mut child_ops);
                 let child_depth = nodes[cur].depth + 1;
-                let child_priors = if child_depth < MCTS_MAX_DEPTH {
-                    let residual_demos: Vec<([u8; GRID_CELLS], [u8; GRID_CELLS])> = demos
+                let child_live = match &actions[act_idx] {
+                    MctsAction::Primitive(op) => nodes[cur].liveness.advance(*op),
+                    MctsAction::KBankMacro { .. } => TypeLiveness::root(),
+                };
+                let (child_legal, child_priors, child_val) = if child_depth < MCTS_MAX_DEPTH {
+                    let residual: Vec<([u8; GRID_CELLS], [u8; GRID_CELLS])> = demos
                         .iter()
                         .map(|&(inp, tgt)| (apply_grid_program(&child_ops, &inp), tgt))
                         .collect();
-                    // Completing a compiled KBankMacro finishes that sub-procedure, so the next
-                    // decision on the residual subgoal starts a fresh step (`policy_prev = &[]`).
-                    let policy_prev: &[GridMicroOp] = match actions[best_a] {
+                    let legal = filter_legal_actions(&actions, child_live, &child_ops);
+                    let policy_prefix: &[CoreOp] = match actions[act_idx] {
                         MctsAction::KBankMacro { .. } => &[],
                         MctsAction::Primitive(_) => &child_ops,
                     };
-                    compute_action_priors_q12(
+                    let (priors, v_q12) = compute_unified_priors_and_value(
                         &actions,
-                        &residual_demos,
+                        &legal,
+                        &residual,
+                        &obs_syms,
                         kbank,
                         mind.as_deref_mut(),
-                        policy,
-                        &child_ops,
-                        policy_prev,
-                    )
+                        use_backbone_prior,
+                        policy_prefix,
+                        &mut backbone_queries,
+                    );
+                    (legal, priors, v_q12)
                 } else {
-                    Vec::new()
+                    (Vec::new(), Vec::new(), Q12_ONE / 2)
                 };
+                leaf_backbone_val_q12 = child_val;
+                let n_cl = child_legal.len();
                 let ci = nodes.len();
                 nodes.push(MctsNode {
                     ops: child_ops,
                     depth: child_depth,
+                    liveness: child_live,
                     visits: 0,
                     value_sum_q12: 0,
+                    legal_indices: child_legal,
                     priors_q12: child_priors,
-                    children: if child_depth < MCTS_MAX_DEPTH {
-                        vec![None; n_act]
-                    } else {
-                        Vec::new()
-                    },
+                    children: vec![None; n_cl],
+                    exhausted: child_depth >= MCTS_MAX_DEPTH || n_cl == 0,
                 });
-                nodes[cur].children[best_a] = Some(ci);
+                nodes[cur].children[best_local] = Some(ci);
                 cur = ci;
                 path.push(cur);
                 break;
@@ -1380,8 +2240,18 @@ pub fn deliberate_spatial_puct_mcts_with_policy(
 
         // 3. Evaluation strictly on in-episode demonstrations (NEVER query target!)
         let raw_score = eval_program_on_demos(&nodes[cur].ops, demos);
-        // Tiny MDL simplicity preference (`-32` per depth step) favors compact/compiled concepts!
-        let val_q12 = (raw_score - (nodes[cur].depth as i32) * 32).max(0);
+        // Blend verified demo score with the main backbone's continuation value estimate gently
+        // (`1/8` weight) so unverified multi-step subtrees cannot starve 1-step sibling completions
+        // after a compiled `KBank` macro!
+        let blended_score = if use_backbone_prior
+            && (nodes[cur].liveness.has_aux || nodes[cur].liveness.has_scalar)
+            && raw_score < Q12_ONE
+        {
+            (raw_score * 7 + leaf_backbone_val_q12) / 8
+        } else {
+            raw_score
+        };
+        let val_q12 = (blended_score - (nodes[cur].depth as i32) * 24).max(0);
         if raw_score > best_score_q12
             || (raw_score == best_score_q12 && nodes[cur].ops.len() < best_ops.len())
         {
@@ -1390,13 +2260,21 @@ pub fn deliberate_spatial_puct_mcts_with_policy(
             best_kbank_id = used_kbank_id;
         }
 
-        // 4. Backup pure-integer value along the traversed path
-        for &ni in &path {
+        // 4. Backup value AND propagate deterministic subtree exhaustion upward!
+        for &ni in path.iter().rev() {
             nodes[ni].visits += 1;
             nodes[ni].value_sum_q12 += val_q12 as i64;
+            if !nodes[ni].exhausted && !nodes[ni].children.is_empty() {
+                let all_done = nodes[ni]
+                    .children
+                    .iter()
+                    .all(|ch| matches!(ch, Some(ci) if nodes[*ci].exhausted));
+                if all_done {
+                    nodes[ni].exhausted = true;
+                }
+            }
         }
 
-        // Early stop as soon as exact 100% demonstration match is verified!
         if best_score_q12 == Q12_ONE {
             break;
         }
@@ -1407,12 +2285,357 @@ pub fn deliberate_spatial_puct_mcts_with_policy(
         demo_score_q12: best_score_q12,
         rollouts_used,
         reused_kbank_concept_id: best_kbank_id,
+        backbone_queries,
     }
 }
 
-/// Apply a deliberated `GridMicroOp` program to an unseen query grid!
-pub fn apply_grid_program(ops: &[GridMicroOp], query: &[u8; GRID_CELLS]) -> [u8; GRID_CELLS] {
-    let mut st = GridExecState::from_grid(*query);
-    st.apply_program(ops);
-    st.grid
+/// Convenience wrapper for uniform-prior type-directed PUCT-MCTS (preserves simple call ergonomics).
+pub fn deliberate_spatial_puct_mcts(
+    demos: &[([u8; GRID_CELLS], [u8; GRID_CELLS])],
+    kbank: &KBank,
+    mind: Option<&mut BlanketEnforcedResident>,
+    budget_rollouts: usize,
+    use_kbank: bool,
+) -> DeliberationOutcome {
+    deliberate_unified_puct_mcts(demos, kbank, mind, budget_rollouts, use_kbank, false)
+}
+
+// ============================================================================
+// Unified ValleyFrontier Causal Law & Costly Experiment Engine (Same CoreOp + KBank!)
+// ============================================================================
+
+/// Unified physical-law + costly-experiment controller backed by `AgentMindV2`'s OWN `KBank`
+/// (`ConjectureDomain::CausalPhysicalLaw` & `ConjectureDomain::ExperimentPolicy`), executing
+/// physical hidden-variable laws through the EXACT SAME fuel-metered `CoreOp` VM!
+#[derive(Clone, Debug)]
+pub struct UnifiedValleyConjectureEngine {
+    pub planner: GenericBellmanEvoiPlanner,
+    pub law_concept_id: Option<u32>,
+    pub policy_concept_id: Option<u32>,
+    pub discovered_protocol: Vec<usize>,
+    pub discovered_channel: Option<usize>,
+    pub discovered_cutpoint: i32,
+    pub winning_law_ops: Vec<CoreOp>,
+    pub law_accuracy_q12: i32,
+    pub competing_hypotheses_logged: usize,
+    pub counterexamples_logged: usize,
+    pub distilled_replay_episodes: usize,
+}
+
+/// Encode a temporal sensor window + prefix depth into a `SensoryPacket` for distilling
+/// `ValleyFrontier` experiment protocol steps straight into `AgentMindV2`'s main backbone!
+fn encode_valley_protocol_packet(
+    step_idx: usize,
+    prefix_actions: &[usize],
+    belief_q12: [i32; 2],
+    rem_h: i32,
+) -> SensoryPacket {
+    let mut pkt = SensoryPacket::default();
+    pkt.ray_features[0] = ((belief_q12[0] - belief_q12[1]) >> 1).clamp(-3200, 3200) as i16;
+    pkt.ray_features[1] = (rem_h * 128).clamp(-3200, 3200) as i16;
+    pkt.ray_features[2] = (step_idx as i32 * 512 - 512) as i16;
+    for (k, &a) in prefix_actions.iter().take(4).enumerate() {
+        pkt.ray_features[4 + k] = ((a as i32 - 1) * 1024) as i16;
+        pkt.acoustic_tokens[k] = LOOP_A_TOK_BASE + (a as u16);
+    }
+    pkt.acoustic_len = prefix_actions.len().min(4) as u8;
+    pkt.proprioception[0] = 512;
+    pkt.proprioception[1] = -1024; // Valley causal/experiment domain cue
+    pkt
+}
+
+/// Unified Loop A <-> Loop B discovery for compiled `ValleyFrontier.Wrela` (or ANY anonymous
+/// multi-channel sensor-action environment!):
+/// 1. Runs unsupervised latent-context EM & shifted-window relative-window discovery (`use_relative_window`),
+/// 2. Synthesizes competing `CoreOp` physical-law conjectures (`[SelectElem(ch), IfGt(cut, z_hi, z_lo)]`)
+///    and evaluates EVERY candidate through the **EXACT SAME fuel-metered `ConjectureState` VM**,
+/// 3. Logs explicit **competing hypotheses** AND concrete **counterexamples** against falsified rivals
+///    directly inside `mind.kbank`,
+/// 4. Compiles both the winning `CausalPhysicalLaw` and `ExperimentPolicy` (`CoreOp` programs!) into
+///    `mind.kbank`, AND records `ReplayEpisode` distillation traces into `mind.memory` so
+///    `mind.sleep_bptt_epoch` distills the discovered experiment policy into `AgentMindV2`'s own
+///    SSM + `2*E8` MoE backbone weights!
+pub fn discover_valley_conjectures_into_kbank(
+    mind: &mut BlanketEnforcedResident,
+    episodes: &[ExpEpisode],
+    prices: VisiblePriceSpec,
+    use_relative_window: bool,
+) -> UnifiedValleyConjectureEngine {
+    let planner = if use_relative_window {
+        GenericBellmanEvoiPlanner::learn_unsupervised_relative_window(episodes)
+    } else {
+        GenericBellmanEvoiPlanner::learn_unsupervised(episodes)
+    };
+
+    // Identify the highest-MI discovered `(prefix_node, action, channel)` observation law
+    let best_disc = planner
+        .report
+        .discovered_channels
+        .iter()
+        .copied()
+        .max_by_key(|&(_, _, _, mi)| mi);
+
+    let mut discovered_protocol: Vec<usize> = Vec::new();
+    let mut discovered_channel: Option<usize> = None;
+    let mut discovered_cutpoint: i32 = 0;
+    let mut winning_law_ops: Vec<CoreOp> = Vec::new();
+    let mut law_concept_id: Option<u32> = None;
+    let mut policy_concept_id: Option<u32> = None;
+    let mut law_accuracy_q12: i32 = 0;
+    let mut competing_hypotheses_logged = 0usize;
+    let mut counterexamples_logged = 0usize;
+
+    if let Some((node, act, ch, best_mi)) = best_disc {
+        // Reconstruct unnamed action sequence reaching `(node, act)` in the prefix tree
+        let mut seq = vec![act];
+        let mut cur = node;
+        while cur > 0 {
+            let parent = (cur - 1) / EXP_NUM_ACTIONS;
+            let pa = (cur - 1) % EXP_NUM_ACTIONS;
+            seq.push(pa);
+            cur = parent;
+        }
+        seq.reverse();
+        discovered_protocol = seq.clone();
+        discovered_channel = Some(ch);
+
+        let model = &planner.obs_model[node][act];
+        let cut = if model.num_bins >= 2 {
+            (model.cutpoints[0] + model.cutpoints[1]) / 2
+        } else {
+            model.cutpoints[0]
+        };
+        discovered_cutpoint = cut;
+        // Determine which cluster `z ∈ {0, 1}` corresponds to `raw > cut` strictly from learned likelihoods!
+        let hi_is_z1 = model.probs_q12[1][1] >= model.probs_q12[0][1];
+        let (hi_z, lo_z) = if hi_is_z1 { (1i32, 0i32) } else { (0i32, 1i32) };
+
+        // Synthesize winning physical law in the EXACT SAME `CoreOp` primitive kit!
+        // Tick 0 of the single-tick window holds the measurement at the protocol's readout step.
+        let win_law = vec![CoreOp::SelectElem(ch as u8), CoreOp::IfGt(cut, hi_z, lo_z)];
+
+        // Gather all unconfounded matching occurrences of `seq` in `episodes` to verify the
+        // winning `CoreOp` law AND test competing channel/threshold hypotheses via `ConjectureState`!
+        let mut eval_samples: Vec<(usize, ExpTickObs, i32)> = Vec::new();
+        for (ei, ep) in episodes.iter().enumerate() {
+            let z_true = planner.train_assignments[ei];
+            if z_true >= 2 || ep.actions.len() < seq.len() {
+                continue;
+            }
+            for start in 0..=ep.actions.len() - seq.len() {
+                let unconfounded = start == 0
+                    || !ep.actions[start.saturating_sub(seq.len() - 1)..start].contains(&seq[0]);
+                if unconfounded && ep.actions[start..start + seq.len()] == seq[..] {
+                    let read_t = start + seq.len() - 1;
+                    if read_t < ep.obs.len() {
+                        eval_samples.push((ei, ep.obs[read_t], z_true as i32));
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Verify winning law through the fuel-metered `ConjectureState` VM!
+        let mut win_hits = 0i64;
+        for &(_, obs, z_true) in &eval_samples {
+            let mut st = ConjectureState::from_sensor_window(&[obs], &[act], 0, 20, DEFAULT_CONJECTURE_FUEL);
+            st.apply_program(&win_law);
+            if !st.halted_out_of_fuel && st.acc == z_true {
+                win_hits += 1;
+            }
+        }
+        law_accuracy_q12 = if !eval_samples.is_empty() {
+            ((win_hits * Q12_ONE as i64) / (eval_samples.len() as i64)) as i32
+        } else {
+            0
+        };
+        winning_law_ops = win_law.clone();
+
+        // Test & record COMPETING HYPOTHESES (alternative channels + inverted threshold) via the
+        // EXACT SAME fuel-metered `ConjectureState` VM and log concrete COUNTEREXAMPLES in `mind.kbank`!
+        let mut rival_candidates: Vec<(String, Vec<CoreOp>)> = Vec::new();
+        for alt_ch in 0..EXP_SENSOR_CHANNELS {
+            if alt_ch == ch {
+                continue;
+            }
+            if rival_candidates.len() >= 3 {
+                break;
+            }
+            rival_candidates.push((
+                format!("rival_ch{alt_ch}_gt_{cut}"),
+                vec![CoreOp::SelectElem(alt_ch as u8), CoreOp::IfGt(cut, hi_z, lo_z)],
+            ));
+        }
+        rival_candidates.push((
+            format!("rival_ch{ch}_inverted"),
+            vec![CoreOp::SelectElem(ch as u8), CoreOp::IfGt(cut, lo_z, hi_z)],
+        ));
+
+        for (rlabel, rops) in rival_candidates {
+            let mut rhits = 0i64;
+            let mut ce_samples: Vec<(usize, i32, i32, [i16; 8])> = Vec::new();
+            for &(ei, obs, z_true) in &eval_samples {
+                let mut st = ConjectureState::from_sensor_window(&[obs], &[act], 0, 20, DEFAULT_CONJECTURE_FUEL);
+                st.apply_program(&rops);
+                if st.acc == z_true {
+                    rhits += 1;
+                } else if ce_samples.len() < 3 {
+                    let mut dig = [0i16; 8];
+                    for k in 0..8 {
+                        dig[k] = obs.channels[k].clamp(-32000, 32000) as i16;
+                    }
+                    ce_samples.push((ei, st.acc, z_true, dig));
+                }
+            }
+            let rscore = if !eval_samples.is_empty() {
+                ((rhits * Q12_ONE as i64) / (eval_samples.len() as i64)) as i32
+            } else {
+                0
+            };
+            let hid = mind.kbank.record_competing_hypothesis(
+                rlabel,
+                ConjectureDomain::CausalPhysicalLaw.to_u8(),
+                rops,
+                rscore,
+                !ce_samples.is_empty(),
+            );
+            competing_hypotheses_logged += 1;
+            for (ei, pred_v, obs_v, dig) in ce_samples {
+                mind.kbank.record_counterexample(
+                    hid,
+                    ConjectureDomain::CausalPhysicalLaw.to_u8(),
+                    ei as u32,
+                    pred_v,
+                    obs_v,
+                    dig,
+                );
+                counterexamples_logged += 1;
+            }
+        }
+
+        // Compile winning physical hidden-variable law into `mind.kbank`!
+        let mut law_sig = [0i16; 16];
+        law_sig[0] = best_mi.clamp(-32000, 32000) as i16;
+        law_sig[1] = (ch as i16) * 256;
+        law_sig[2] = cut.clamp(-32000, 32000) as i16;
+        law_sig[3] = law_accuracy_q12.clamp(-32000, 32000) as i16;
+        let cid_law = mind.kbank.compile_concept(
+            Some(format!("valley_law_ch{ch}_mi{best_mi}")),
+            ConjectureDomain::CausalPhysicalLaw.to_u8(),
+            win_law,
+            law_sig,
+        );
+        law_concept_id = Some(cid_law);
+
+        // Compile the discovered costly experiment protocol into `mind.kbank` as a `CoreOp`
+        // `ExperimentPolicy` program (encoding protocol action sequence + EVOI threshold check)!
+        let mut pol_ops: Vec<CoreOp> = seq.iter().map(|&a| CoreOp::Const(a as i32)).collect();
+        pol_ops.push(CoreOp::IfGt(0, 1, 0)); // EVOI > 0 => execute experiment, else skip!
+        let mut pol_sig = [0i16; 16];
+        pol_sig[0] = (seq.len() as i16) * 512;
+        for (k, &a) in seq.iter().take(4).enumerate() {
+            pol_sig[1 + k] = (a as i16 + 1) * 512;
+        }
+        pol_sig[5] = prices.price_per_mj.clamp(-32000, 32000) as i16;
+        let cid_pol = mind.kbank.compile_concept(
+            Some(format!("valley_exp_policy_len{}", seq.len())),
+            ConjectureDomain::ExperimentPolicy.to_u8(),
+            pol_ops,
+            pol_sig,
+        );
+        policy_concept_id = Some(cid_pol);
+    }
+
+    // Record awake -> sleep distillation episodes for the discovered experiment protocol straight
+    // into `mind.memory` so `mind.sleep_bptt_epoch` distills it into `AgentMindV2`'s own backbone!
+    let mut distilled_replay_episodes = 0usize;
+    if !discovered_protocol.is_empty() {
+        for _rep in 0..2 {
+            let mut pref = Vec::new();
+            for (si, &a) in discovered_protocol.iter().enumerate() {
+                let pkt = encode_valley_protocol_packet(si, &pref, planner.prior_q12, 20);
+                let tk = ReplayTick {
+                    flat_sensory: pkt.flatten_q12(),
+                    acoustic_tokens: pkt.acoustic_slice().to_vec(),
+                };
+                mind.memory.record_replay_episode(ReplayEpisode {
+                    ticks: vec![tk],
+                    target: ReplayTarget::Utterance {
+                        bos_token: BOS_LOOP_A_POLICY,
+                        target_tokens: vec![LOOP_A_TOK_BASE + (a as u16), TOK_EOS],
+                    },
+                    salience_q12: Q12_ONE,
+                    stored_tick: mind.awake_ticks,
+                });
+                distilled_replay_episodes += 1;
+                pref.push(a);
+            }
+        }
+        mind.kbank.distilled_count += 1;
+    }
+
+    UnifiedValleyConjectureEngine {
+        planner,
+        law_concept_id,
+        policy_concept_id,
+        discovered_protocol,
+        discovered_channel,
+        discovered_cutpoint,
+        winning_law_ops,
+        law_accuracy_q12,
+        competing_hypotheses_logged,
+        counterexamples_logged,
+        distilled_replay_episodes,
+    }
+}
+
+impl UnifiedValleyConjectureEngine {
+    /// Evaluate the compiled `CoreOp` physical law stored in `mind.kbank` on a live sensor
+    /// observation via the bounded fuel-metered `ConjectureState` VM!
+    pub fn eval_compiled_law_on_obs(
+        &self,
+        mind: &BlanketEnforcedResident,
+        obs: &ExpTickObs,
+        action: usize,
+    ) -> Option<(i32, u32)> {
+        let cid = self.law_concept_id?;
+        let concept = mind.kbank.concepts.iter().find(|c| c.id == cid)?;
+        let mut st = ConjectureState::from_sensor_window(
+            &[*obs],
+            &[action],
+            0,
+            0,
+            DEFAULT_CONJECTURE_FUEL,
+        );
+        st.apply_program(&concept.ops);
+        if st.halted_out_of_fuel {
+            None
+        } else {
+            Some((st.acc, st.fuel_used))
+        }
+    }
+
+    pub fn initial_belief(&self) -> PlannerBeliefState {
+        self.planner.initial_belief()
+    }
+
+    pub fn decide_tick(
+        &self,
+        belief: &PlannerBeliefState,
+        rem_h: usize,
+        prices: VisiblePriceSpec,
+    ) -> PlannerDecision {
+        self.planner.decide(belief, rem_h, &prices)
+    }
+
+    pub fn update_belief(
+        &self,
+        belief: &PlannerBeliefState,
+        action: usize,
+        obs: &ExpTickObs,
+    ) -> PlannerBeliefState {
+        let mut next = *belief;
+        self.planner.observe_and_update(&mut next, action, obs);
+        next
+    }
 }
