@@ -6,7 +6,7 @@
 //!      world time or door state, with bit-exact Wasm == Metal RGB parity (`deltaLsb == 0`).
 //!   2. Mature `liveStartTick = 5056` Fold Valley ecosystem + causal desk-lamp lighting
 //!      intervention (`lamp_light == 0` vs `> 0`) through 8-band spectral `CinemaFilm`
-//!      + 2x2 RGSS with bit-exact Wasm == Metal parity (`deltaLsb == 0`, 0 magenta pixels).
+//!      + adaptive edge-aware 2-tap RGSS with bit-exact Wasm == Metal parity (`deltaLsb == 0`, 0 magenta pixels).
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
