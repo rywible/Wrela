@@ -1,4 +1,5 @@
-//! Phase 45 (Wave 2A M12): Large Sparse Top-2 `2*E8` MoE GPU Trainer & `wrela train` CLI
+//! Phase 45 (Wave 2A M12 + M12b): Large Sparse Top-2 `2*E8` MoE GPU Trainer &
+//! Canonical `WMIND02` `wrela train` CLI
 //!
 //! End-to-end verification of:
 //! 1. `SparseExpertParADTrainer` (`wrela-gpu`) executing Lean-compiled zero-float
@@ -7,10 +8,14 @@
 //! 2. Full-width `500M` (`56 experts x 1024 x 512`, `28 MiB` `E8BlockSlab` VRAM) and
 //!    `2B` (`96 experts x 1024 x 768`, `72 MiB` `E8BlockSlab` VRAM) tiled sparse GPU
 //!    training & live `MIND_E8_MATVEC_WGSL` `0-LSB` inference on Apple M4 Metal.
-//! 3. Live `wrela train --scale 3m --gpu` == `--cpu` bit-exact `0-LSB` `WMIND01`
-//!    checkpoint generation & `RealMindDialogueResident::load_wmind_file` reload.
-//! 4. Live `wrela train --scale 500m --gpu` == `--cpu` bit-exact `0-LSB` compact
-//!    `WSHRD02` sparse shard generation (CRC32 audited) + E4 contamination fail-closed control.
+//! 3. Live `wrela train --scale 3m --gpu` == `--cpu` over staged `.wrela-corpus/stages`
+//!    (or built-in starter fallback): bit-exact `0-LSB` canonical `WMIND02` (`ExactE8I8`)
+//!    checkpoint + Morpheme `PredLang` reading + Physical Chess Rulebook + Mechanism #1/#2
+//!    `O(1)` compilation + `RealMindDialogueResident::load_wmind_file` reload.
+//! 4. Live `wrela train --scale 500m --gpu` == `--cpu`: bit-exact `0-LSB` streaming
+//!    canonical `WMIND02` (`PackedE8Shell1Bit`, `~82 MiB` for `541,280,164` params,
+//!    IEEE CRC32 verified) + LIVE `RealMindDialogueResident::load_wmind_file` reload
+//!    of the full `541M`-param resident + fail-closed E4 ARC-AGI-3 contamination rejection.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -20,6 +25,7 @@ use wrela_gpu::{
     SparseExpertParADTrainer, SparseMoEParADConfig,
 };
 use wrela_host::real_mind::backbone::{is_valid_2e8_point, E8QuantizedMatrix};
+use wrela_host::real_mind::checkpoint::WMIND02_MAGIC;
 use wrela_host::real_mind::dialogue_adapter::RealMindDialogueResident;
 use wrela_tune::oracle::{Operation, OracleClient, OracleWorker};
 
@@ -45,6 +51,22 @@ fn oracle_path() -> PathBuf {
 
 fn wrela_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_wrela"))
+}
+
+/// Auto-discover external `.wrela-corpus/stages` if available on disk (zero hard dependency
+/// so offline CI / pop-os without `.wrela-corpus/` gracefully falls back to built-in starter).
+fn discover_staged_corpus_dir() -> Option<PathBuf> {
+    if let Ok(env_dir) = std::env::var("WRELA_CORPUS_DIR") {
+        let p = PathBuf::from(env_dir);
+        if p.is_dir() {
+            return Some(p);
+        }
+    }
+    let candidates = [
+        root().join(".wrela-corpus/stages"),
+        PathBuf::from("/Users/ryanwible/projects/wrela-next-next/.wrela-corpus/stages"),
+    ];
+    candidates.into_iter().find(|p| p.join("stage1_primers.txt").is_file())
 }
 
 const TRAINER_WRELA: &str = r#"
@@ -124,7 +146,7 @@ impl TempDir {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let path = std::env::temp_dir().join(format!("wrela_m12_{tag}_{}_{}", std::process::id(), nanos));
+        let path = std::env::temp_dir().join(format!("wrela_m12b_{tag}_{}_{}", std::process::id(), nanos));
         fs::create_dir_all(&path).unwrap();
         Self { path }
     }
@@ -158,7 +180,6 @@ fn phase45_sparse_moe_gpu_to_e8_slab_zero_lsb_parity_and_isolation() {
     let ctx = GpuContext::acquire().expect("GPU adapter required");
     let mut gpu = SparseExpertParADTrainer::new(ctx, &wgsl, cfg, 4).expect("init sparse trainer");
 
-    // Independent CPU reference mirroring SparseExpertParADTrainer
     let router_w = deterministic_expert_master_w(
         cfg.seed ^ 0x524F_5554_4552_3132,
         cfg.layer_idx,
@@ -177,7 +198,6 @@ fn phase45_sparse_moe_gpu_to_e8_slab_zero_lsb_parity_and_isolation() {
         let seq_tgt = det_vec(cfg.batch_size * cfg.seq_len * cfg.out_dim, 0xBB00 + step * 37, 1000);
         let receipt = gpu.train_routed_step(&seq_in, &seq_tgt, None).expect("GPU routed step");
 
-        // CPU reference routing & update
         let bt = cfg.batch_size * cfg.seq_len;
         let mut x_sum = vec![0i32; cfg.in_dim];
         for c in 0..cfg.in_dim {
@@ -212,7 +232,6 @@ fn phase45_sparse_moe_gpu_to_e8_slab_zero_lsb_parity_and_isolation() {
     let x_probe = det_vec(cfg.in_dim, 0x9999_0001, 2048);
     let zero_bias = vec![0i16; cfg.out_dim];
 
-    // Verify 0-LSB on every routed expert's master_w, momentum, GPU E8BlockSlab bytes, AND live GPU inference!
     for &e in &all_routed {
         let (gpu_mw, gpu_mom) = gpu.expert_master_and_mom(e).expect("touched expert");
         let (cpu_mw, cpu_mom) = &cpu_state[&e];
@@ -245,7 +264,6 @@ fn phase45_sparse_moe_gpu_to_e8_slab_zero_lsb_parity_and_isolation() {
         assert_eq!(gpu_y, cpu_y, "expert {e} live E8BlockSlab 0-LSB inference mismatch");
     }
 
-    // Untouched experts MUST remain untouched (zeroed in VRAM, absent from host expert_state)!
     for e in 0..cfg.num_experts {
         if !all_routed.contains(&e) {
             assert!(gpu.expert_master_and_mom(e).is_none());
@@ -254,7 +272,7 @@ fn phase45_sparse_moe_gpu_to_e8_slab_zero_lsb_parity_and_isolation() {
         }
     }
     eprintln!(
-        "[phase45_m12] 16-expert SparseExpertParADTrainer 0-LSB GPU->E8BlockSlab sync & isolation PASS ({}/16 active)",
+        "[phase45_m12b] 16-expert SparseExpertParADTrainer 0-LSB GPU->E8BlockSlab sync & isolation PASS ({}/16 active)",
         all_routed.len()
     );
 }
@@ -263,7 +281,6 @@ fn phase45_sparse_moe_gpu_to_e8_slab_zero_lsb_parity_and_isolation() {
 fn phase45_scale_500m_and_2b_sparse_gpu_slab_training_and_inference() {
     let wgsl = compile_wgsl(16);
 
-    // 1. REAL 500M scale layer geometry (#477 locked): 56 experts x 1024 x 512 = 29,360,128 weights (28 MiB E8 slab)
     let cfg_500m = SparseMoEParADConfig {
         agent_id: 500,
         layer_idx: 0,
@@ -293,7 +310,6 @@ fn phase45_scale_500m_and_2b_sparse_gpu_slab_training_and_inference() {
     assert_eq!(rec_500m.total_layer_weights, 56 * 1024 * 512);
     assert_eq!(rec_500m.active_expert_weights, 2 * 1024 * 512);
 
-    // Verify 0-LSB live inference on the GPU-trained 500M expert (1024x512)!
     let exp0_500m = rec_500m.routed_experts[0];
     let (c500, s500) = tr_500m.read_expert_e8_packed(exp0_500m).unwrap();
     let (q500, sc500) = unpack_u32_e8(&c500, &s500);
@@ -310,11 +326,9 @@ fn phase45_scale_500m_and_2b_sparse_gpu_slab_training_and_inference() {
     mat500.matvec_q12(&x500, &vec![0i16; cfg_500m.out_dim], &mut cpu_y500);
     assert_eq!(gpu_y500, cpu_y500, "500M 56-expert E8BlockSlab 0-LSB mismatch!");
 
-    // Drop 500M trainer cleanly before allocating 2B layer slab
     let adapter_500m = tr_500m.adapter_info().name.clone();
     drop(tr_500m);
 
-    // 2. REAL 2B scale layer geometry (#477 locked): 96 experts x 1024 x 768 = 75,497,472 weights (72 MiB E8 slab!)
     let cfg_2b = SparseMoEParADConfig {
         agent_id: 2000,
         layer_idx: 0,
@@ -344,7 +358,6 @@ fn phase45_scale_500m_and_2b_sparse_gpu_slab_training_and_inference() {
     assert_eq!(rec_2b.total_layer_weights, 96 * 1024 * 768);
     assert_eq!(rec_2b.active_expert_weights, 2 * 1024 * 768);
 
-    // Verify 0-LSB live inference on the GPU-trained 2B expert (1024x768)!
     let exp0_2b = rec_2b.routed_experts[0];
     let (c2b, s2b) = tr_2b.read_expert_e8_packed(exp0_2b).unwrap();
     let (q2b, sc2b) = unpack_u32_e8(&c2b, &s2b);
@@ -362,47 +375,51 @@ fn phase45_scale_500m_and_2b_sparse_gpu_slab_training_and_inference() {
     assert_eq!(gpu_y2b, cpu_y2b, "2B 96-expert E8BlockSlab 0-LSB mismatch!");
 
     eprintln!(
-        "[phase45_m12 scale slabs on {}]\n  500M layer (56x1024x512 = 29.36M E8 weights, 28 MiB slab): routed={:?} step={}us (0-LSB verified)\n  2B   layer (96x1024x768 = 75.50M E8 weights, 72 MiB slab): routed={:?} step={}us (0-LSB verified)",
+        "[phase45_m12b scale slabs on {}]\n  500M layer (56x1024x512 = 29.36M E8 weights, 28 MiB slab): routed={:?} step={}us (0-LSB verified)\n  2B   layer (96x1024x768 = 75.50M E8 weights, 72 MiB slab): routed={:?} step={}us (0-LSB verified)",
         adapter_500m, rec_500m.routed_experts, rec_500m.gpu_step_us, rec_2b.routed_experts, rec_2b.gpu_step_us
     );
 }
 
 #[test]
-fn phase45_wrela_train_cli_3m_gpu_equals_cpu_zero_lsb_and_wmind_reload() {
-    let tmp = TempDir::new("cli3m");
+fn phase45_wrela_train_cli_3m_gpu_equals_cpu_zero_lsb_and_wmind02_reload() {
+    let tmp = TempDir::new("cli3m_wmind02");
     let gpu_out = tmp.path.join("trained_3m_gpu.wmind");
     let cpu_out = tmp.path.join("trained_3m_cpu.wmind");
+    let corpus_dir = discover_staged_corpus_dir();
 
     let run_cli = |mode: &str, out: &Path| -> serde_json::Value {
-        let output = Command::new(wrela_bin())
-            .current_dir(root())
-            .args([
-                "train",
-                "--scale",
-                "3m",
-                mode,
-                "--steps",
-                "4",
-                "--batch",
-                "8",
-                "--seq",
-                "16",
-                "--checkpoint-every",
-                "2",
-                "--seed",
-                "77",
-                "--lr",
-                "256",
-                "--oracle",
-                oracle_path().to_str().unwrap(),
-                "--out",
-                out.to_str().unwrap(),
-            ])
-            .output()
-            .expect("spawn wrela train");
+        let mut cmd = Command::new(wrela_bin());
+        cmd.current_dir(root()).args([
+            "train",
+            "--scale",
+            "3m",
+            mode,
+            "--steps",
+            "4",
+            "--batch",
+            "8",
+            "--seq",
+            "16",
+            "--checkpoint-every",
+            "2",
+            "--resident-name",
+            "hearth_m12b",
+            "--seed",
+            "77",
+            "--lr",
+            "256",
+            "--oracle",
+            oracle_path().to_str().unwrap(),
+            "--out",
+            out.to_str().unwrap(),
+        ]);
+        if let Some(ref cdir) = corpus_dir {
+            cmd.args(["--corpus", cdir.to_str().unwrap()]);
+        }
+        let output = cmd.output().expect("spawn wrela train");
         assert!(
             output.status.success(),
-            "wrela train {mode} failed:\nstdout: {}\nstderr: {}",
+            "wrela train 3m {mode} failed:\nstdout: {}\nstderr: {}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
@@ -416,64 +433,85 @@ fn phase45_wrela_train_cli_3m_gpu_equals_cpu_zero_lsb_and_wmind_reload() {
     assert_eq!(gpu_json["device"]["gpuExecuted"], true);
     assert_eq!(gpu_json["paradWgsl"]["zeroFloatCertified"], true);
     assert_eq!(gpu_json["paradWgsl"]["adMode"], "agentInternal");
-    assert_eq!(gpu_json["checkpoint"]["format"], "WMIND01");
+    assert_eq!(gpu_json["checkpoint"]["format"], "WMIND02");
+    assert_eq!(gpu_json["checkpoint"]["packMode"], "ExactE8I8");
+    assert_eq!(gpu_json["corpus"]["stagedCurriculum"], true);
+
+    // Stage B grounded cognition metrics verified!
+    let val_before = gpu_json["cognition"]["reading"]["valBptBeforeQ12"].as_i64().unwrap();
+    let val_after = gpu_json["cognition"]["reading"]["valBptAfterQ12"].as_i64().unwrap();
+    assert!(val_before > 0 && val_after > 0, "reading eval must run on held-out passages");
+    assert_eq!(gpu_json["cognition"]["mechanisms"]["postSleepRollouts"], 0);
+    assert_eq!(gpu_json["cognition"]["mechanisms"]["postSleepExact"], true);
+    assert!(gpu_json["cognition"]["mechanisms"]["graduatedO1"].as_u64().unwrap() >= 1);
 
     // 0-LSB EXACT BIT PARITY between Apple M4 Metal --gpu and --cpu reference!
     assert_eq!(gpu_json["training"]["firstLoss"], cpu_json["training"]["firstLoss"]);
     assert_eq!(gpu_json["training"]["lastLoss"], cpu_json["training"]["lastLoss"]);
     assert_eq!(gpu_json["training"]["valLoss"], cpu_json["training"]["valLoss"]);
+    assert_eq!(gpu_json["cognition"], cpu_json["cognition"]);
     assert_eq!(gpu_json["checkpoint"]["hash"], cpu_json["checkpoint"]["hash"]);
-    let gpu_bytes = fs::read(&gpu_out).expect("read gpu wmind");
-    let cpu_bytes = fs::read(&cpu_out).expect("read cpu wmind");
-    assert_eq!(gpu_bytes, cpu_bytes, "3m --gpu and --cpu WMIND01 checkpoints must match 0-LSB!");
 
-    // Verify full WMIND01 load roundtrip into live RealMindDialogueResident!
+    let gpu_bytes = fs::read(&gpu_out).expect("read gpu wmind02");
+    let cpu_bytes = fs::read(&cpu_out).expect("read cpu wmind02");
+    assert!(gpu_bytes.starts_with(WMIND02_MAGIC), "expected WMIND02 magic");
+    assert_eq!(gpu_bytes, cpu_bytes, "3m --gpu and --cpu WMIND02 checkpoints must match 0-LSB!");
+
+    // Verify full WMIND02 load roundtrip into live RealMindDialogueResident!
     let (loaded, label) = RealMindDialogueResident::load_wmind_file(&gpu_out)
-        .expect("RealMindDialogueResident::load_wmind_file must load GPU-trained WMIND01");
-    assert_eq!(label, "3m");
+        .expect("RealMindDialogueResident::load_wmind_file must load GPU-trained WMIND02");
+    assert_eq!(label, "hearth_m12b");
     assert_eq!(loaded.mind.backbone.cfg.d_model, 128);
     assert_eq!(loaded.mind.backbone.cfg.num_experts, 16);
     eprintln!(
-        "[phase45_m12 cli 3m] GPU == CPU 0-LSB WMIND01 PASS (hash={}, bytes={}, firstLoss={}, lastLoss={}, valLoss={})",
-        gpu_json["checkpoint"]["hash"],
+        "[phase45_m12b cli 3m WMIND02] GPU == CPU 0-LSB PASS (bytes={}, hash={}, reading_bpt={}->{}, chess_legal={}/{}, chess_cap={}/{}, mech_O1_post_r={})",
         gpu_bytes.len(),
-        gpu_json["training"]["firstLoss"],
-        gpu_json["training"]["lastLoss"],
-        gpu_json["training"]["valLoss"],
+        gpu_json["checkpoint"]["hash"],
+        val_before,
+        val_after,
+        gpu_json["cognition"]["chess"]["heldOutLegalCorrect"],
+        gpu_json["cognition"]["chess"]["heldOutLegalTotal"],
+        gpu_json["cognition"]["chess"]["heldOutCaptureCorrect"],
+        gpu_json["cognition"]["chess"]["heldOutCaptureTotal"],
+        gpu_json["cognition"]["mechanisms"]["postSleepRollouts"],
     );
 }
 
 #[test]
-fn phase45_wrela_train_cli_500m_sparse_gpu_smoke_and_e4_contamination_rejection() {
-    let tmp = TempDir::new("cli500m");
-    let gpu_out = tmp.path.join("trained_500m_gpu.wshrd");
-    let cpu_out = tmp.path.join("trained_500m_cpu.wshrd");
+fn phase45_wrela_train_cli_500m_streaming_wmind02_1bit_and_e4_rejection() {
+    let tmp = TempDir::new("cli500m_wmind02");
+    let gpu_out = tmp.path.join("trained_500m_gpu.wmind");
+    let cpu_out = tmp.path.join("trained_500m_cpu.wmind");
+    let corpus_dir = discover_staged_corpus_dir();
 
     let run_500m = |mode: &str, out: &Path| -> serde_json::Value {
-        let output = Command::new(wrela_bin())
-            .current_dir(root())
-            .args([
-                "train",
-                "--scale",
-                "500m",
-                mode,
-                "--steps",
-                "2",
-                "--batch",
-                "4",
-                "--seq",
-                "16",
-                "--seed",
-                "500",
-                "--lr",
-                "256",
-                "--oracle",
-                oracle_path().to_str().unwrap(),
-                "--out",
-                out.to_str().unwrap(),
-            ])
-            .output()
-            .expect("spawn wrela train 500m");
+        let mut cmd = Command::new(wrela_bin());
+        cmd.current_dir(root()).args([
+            "train",
+            "--scale",
+            "500m",
+            mode,
+            "--steps",
+            "2",
+            "--batch",
+            "4",
+            "--seq",
+            "16",
+            "--resident-name",
+            "titan_500m",
+            "--seed",
+            "500",
+            "--lr",
+            "256",
+            "--oracle",
+            oracle_path().to_str().unwrap(),
+            "--out",
+            out.to_str().unwrap(),
+        ]);
+        if let Some(ref cdir) = corpus_dir {
+            cmd.args(["--corpus", cdir.to_str().unwrap()]);
+        }
+        let output = cmd.output().expect("spawn wrela train 500m");
         assert!(
             output.status.success(),
             "wrela train 500m {mode} failed:\nstdout: {}\nstderr: {}",
@@ -492,24 +530,48 @@ fn phase45_wrela_train_cli_500m_sparse_gpu_smoke_and_e4_contamination_rejection(
     assert_eq!(gpu_json["mindConfig"]["numExperts"], 56);
     assert_eq!(gpu_json["mindConfig"]["dExpert"], 1024);
     assert_eq!(gpu_json["mindConfig"]["vocabSize"], 1024);
-    assert!(
-        gpu_json["accounting"]["totalLearnedParams"].as_u64().unwrap() > 500_000_000,
-        "expected > 500M params: {}",
-        gpu_json["accounting"]
+    assert_eq!(
+        gpu_json["accounting"]["totalLearnedParams"].as_u64().unwrap(),
+        541_280_164
     );
-    assert_eq!(gpu_json["checkpoint"]["format"], "WSHRD02");
+    assert_eq!(gpu_json["checkpoint"]["format"], "WMIND02");
+    assert_eq!(gpu_json["checkpoint"]["packMode"], "PackedE8Shell1Bit");
 
-    // 0-LSB EXACT BIT PARITY on 500M WSHRD02 compact 2*E8 shard!
+    // 0-LSB EXACT BIT PARITY across the entire ~82 MiB canonical WMIND02 file!
     assert_eq!(gpu_json["training"]["firstLoss"], cpu_json["training"]["firstLoss"]);
     assert_eq!(gpu_json["training"]["lastLoss"], cpu_json["training"]["lastLoss"]);
     assert_eq!(gpu_json["training"]["valLoss"], cpu_json["training"]["valLoss"]);
-    let gpu_shard = fs::read(&gpu_out).expect("read 500m gpu shard");
-    let cpu_shard = fs::read(&cpu_out).expect("read 500m cpu shard");
-    assert_eq!(gpu_shard, cpu_shard, "500m --gpu and --cpu WSHRD02 shards must match 0-LSB!");
-    assert!(gpu_shard.starts_with(b"WSHRD02\0"));
-    let payload = &gpu_shard[..gpu_shard.len() - 4];
-    let stored_crc = u32::from_le_bytes(gpu_shard[gpu_shard.len() - 4..].try_into().unwrap());
-    assert_eq!(crc32_ieee(payload), stored_crc, "WSHRD02 CRC32 mismatch!");
+    assert_eq!(gpu_json["checkpoint"]["hash"], cpu_json["checkpoint"]["hash"]);
+    assert_eq!(gpu_json["checkpoint"]["bytes"], cpu_json["checkpoint"]["bytes"]);
+
+    let gpu_wmind = fs::read(&gpu_out).expect("read 500m gpu WMIND02");
+    let cpu_wmind = fs::read(&cpu_out).expect("read 500m cpu WMIND02");
+    assert_eq!(gpu_wmind, cpu_wmind, "500m --gpu and --cpu WMIND02 files must match 0-LSB!");
+    assert!(gpu_wmind.starts_with(WMIND02_MAGIC));
+    assert!(
+        gpu_wmind.len() >= 75 * 1024 * 1024 && gpu_wmind.len() <= 96 * 1024 * 1024,
+        "expected ~82 MiB PackedE8Shell1Bit WMIND02 for 541M params, got {} bytes",
+        gpu_wmind.len()
+    );
+    let payload = &gpu_wmind[..gpu_wmind.len() - 4];
+    let stored_crc = u32::from_le_bytes(gpu_wmind[gpu_wmind.len() - 4..].try_into().unwrap());
+    assert_eq!(crc32_ieee(payload), stored_crc, "500m WMIND02 CRC32 mismatch!");
+
+    // LIVE reload of the FULL 541M-parameter ~82 MiB WMIND02 checkpoint via RealMindDialogueResident!
+    let (loaded_500m, label) = RealMindDialogueResident::load_wmind_file(&gpu_out)
+        .expect("RealMindDialogueResident::load_wmind_file must load streaming 541M WMIND02!");
+    assert_eq!(label, "titan_500m");
+    assert_eq!(loaded_500m.mind.backbone.cfg.d_model, 512);
+    assert_eq!(loaded_500m.mind.backbone.cfg.num_layers, 8);
+    assert_eq!(loaded_500m.mind.backbone.cfg.num_experts, 56);
+    assert_eq!(loaded_500m.mind.backbone.cfg.d_expert, 1024);
+    assert_eq!(loaded_500m.mind.backbone.layers.len(), 8);
+    assert_eq!(loaded_500m.mind.backbone.layers[0].experts.len(), 56);
+    assert!(
+        loaded_500m.mind.backbone.layers[0].experts[0].w_up.master.is_empty(),
+        "WMIND02 inference load must keep dense i16 masters empty!"
+    );
+    drop(loaded_500m);
 
     // Negative control: E4 sealed ARC-AGI-3 contamination in --corpus MUST fail closed!
     let dirty_dir = tmp.path.join("dirty_corpus");
@@ -546,9 +608,11 @@ fn phase45_wrela_train_cli_500m_sparse_gpu_smoke_and_e4_contamination_rejection(
     );
     assert!(!rejected_out.exists(), "contaminated run must not write output checkpoint");
 
+    let mib_x10 = (gpu_wmind.len() as u64 * 10) / (1024 * 1024);
     eprintln!(
-        "[phase45_m12 cli 500m] GPU == CPU 0-LSB WSHRD02 PASS (params={}, shard_bytes={}, crc32=OK, E4_contamination_rejected=true)",
-        gpu_json["accounting"]["totalLearnedParams"],
-        gpu_shard.len(),
+        "[phase45_m12b cli 500m WMIND02] GPU == CPU 0-LSB PASS (params=541280164, bytes={} [{}.{} MiB], crc32=OK, LIVE_load_wmind_file=OK, E4_contamination_rejected=true)",
+        gpu_wmind.len(),
+        mib_x10 / 10,
+        mib_x10 % 10,
     );
 }
