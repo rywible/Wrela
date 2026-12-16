@@ -1440,26 +1440,31 @@ module CinemaFilm {
     let dz = min(rz, 88 - rz);
     let dx = min(rx, 144 - rx);
     let edge_d = min(dx, dz);
-    // Subtle 2-unit thin damp recessed joint (NO thick comic-book black cracks!)
-    let joint_m = if edge_d <= 0 { 224 } else { if edge_d == 1 { 128 } else { if edge_d == 2 { 48 } else { 0 } } };
+    // Smooth Nyquist-safe recessed architectural mortar joint (eliminates shallow-angle dashed pixel aliasing!)
+    let joint_m = if edge_d <= 0 { 176 }
+                  else { if edge_d == 1 { 136 }
+                  else { if edge_d == 2 { 84 }
+                  else { if edge_d == 3 { 36 }
+                  else { if edge_d == 4 { 12 } else { 0 } } } } };
     // Subtle per-slab natural quarry slate tonal variation + fine layered mineral cleft grain
     let slab_h = (hash2(col * 31 + 17, row * 47 + 23) - 128) >> 4;
-    let cleft_fine = (fbm2_q8(px << 2, pz << 1) - 128) >> 4;
+    let cleft_fine = (fbm2_q8(px << 2, pz << 1) - 128) >> 5;
     let lum_pbr = (pbr_r * 77 + pbr_g * 150 + pbr_b * 29) >> 8;
-    // Compress PBR luminance cleanly into dark charcoal split-slate [30..56] (immune to legacy Voronoi white/black swings!)
-    let pbr_subtle = clamp((lum_pbr - 110) >> 3, -8, 10);
-    let sr = clamp(34 + slab_h + cleft_fine + pbr_subtle, 22, 54);
-    let sg = clamp(37 + slab_h + cleft_fine + pbr_subtle, 24, 58);
-    let sb = clamp(42 + slab_h + cleft_fine + pbr_subtle, 28, 64);
-    let sro = clamp(138 + ((pbr_ro - 140) >> 2) - (cleft_fine * 2), 118, 184);
-    // Subtle dark damp recessed charcoal mortar (rgb ~ [18, 20, 23], rough ~ 214)
-    let mr = 18;
-    let mg = 20;
-    let mb = 23;
+    // Calibrated physical honed dark charcoal split-slate: ~5.5%-8.5% linear diffuse reflectance (sRGB 60..86)
+    // with velvety quarry tonal variation & fine cleft grain (ZERO coal-black crush, ZERO flat grey wash-out!).
+    let pbr_subtle = clamp((lum_pbr - 110) >> 3, -6, 8);
+    let sr = clamp(66 + slab_h + cleft_fine + pbr_subtle, 58, 82);
+    let sg = clamp(70 + slab_h + cleft_fine + pbr_subtle, 62, 86);
+    let sb = clamp(76 + slab_h + cleft_fine + pbr_subtle, 68, 92);
+    let sro = clamp(124 + ((pbr_ro - 140) >> 2) - (cleft_fine * 2), 104, 164);
+    // Subtle dark damp recessed charcoal ashlar mortar (sRGB 32..38, ~1.4% linear, rough ~ 216)
+    let mr = 32;
+    let mg = 34;
+    let mb = 38;
     let fr = sr + (((mr - sr) * joint_m) >> 8);
     let fg = sg + (((mg - sg) * joint_m) >> 8);
     let fb = sb + (((mb - sb) * joint_m) >> 8);
-    let fro = sro + (((214 - sro) * joint_m) >> 8);
+    let fro = sro + (((216 - sro) * joint_m) >> 8);
     fr | (fg << 8) | (fb << 16) | (fro << 24)
   }
 }
