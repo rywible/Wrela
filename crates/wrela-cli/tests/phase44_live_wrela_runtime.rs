@@ -13,10 +13,12 @@ use wrela_cli::inspect::WatchPrograms;
 use wrela_cli::spatial_runtime::{
     measure_wrela_page_hashlife_dedup, run_live_wrela_bitslice_breach_control,
     run_live_wrela_bitslice_column_scan, run_live_wrela_bitslice_consensus3,
-    run_live_wrela_lightcone, run_live_wrela_lightcone_violation_control, run_live_wrela_parareal,
-    verify_live_wasm_parir_parity, CompiledWrelaWorld, LiveWrelaArchipelago,
+    run_live_wrela_coupled_ac8_profile, run_live_wrela_lightcone,
+    run_live_wrela_lightcone_violation_control, run_live_wrela_parareal,
+    verify_live_wasm_parir_parity, CompiledWrelaWorld, CoupledAc8WorldKind, LiveWrelaArchipelago,
     LiveWrelaPararealSystem, LiveWrelaSpatialSession, SpatialRuntimeError, WrelaCanonicalState,
     WrelaCoarsePredictor, WrelaDetectorState, WrelaFirstStopRule, WrelaTickInput,
+    AC8_R9_CEILING_BYTES_PER_TICK, AC8_TARGET_TICKS_PER_SEC,
 };
 use wrela_gpu::{GpuContext, WrelaGpuSession};
 use wrela_host::archipelago::ArchipelagoError;
@@ -1819,4 +1821,297 @@ fn phase44_ac8_convergence_cartridge_check_six_path_and_live_spatial_cli() {
         r["spatial_os"]["final_state_hash"],
         j1["timing_telemetry"]["warm_speedup"]
     );
+}
+
+#[test]
+fn phase44_m12_coupled_ac8_profile_valley_and_village_live_3m_mind_and_torn_restore() {
+    let mut worker = spawn_oracle_worker();
+    let targets = [
+        (
+            "cartridges/showcase/ValleyFrontier.Wrela",
+            CoupledAc8WorldKind::ValleyFrontier,
+            24usize,
+            4usize,
+            1usize,
+            3_252_500u64,
+        ),
+        (
+            "cartridges/showcase/VillageDialogue.Wrela",
+            CoupledAc8WorldKind::VillageDialogue,
+            16usize,
+            4usize,
+            3usize,
+            9_757_500u64,
+        ),
+    ];
+
+    for &(rel_path, kind, ticks, ckpt_cadence, exp_residents, exp_params) in &targets {
+        let path = repo_root().join(rel_path);
+        let compiled = CompiledWrelaWorld::compile_from_file(&mut worker, &path)
+            .unwrap_or_else(|e| panic!("compile {rel_path}: {e}"));
+        assert!(compiled.parir_verified);
+
+        let rep = run_live_wrela_coupled_ac8_profile(
+            &compiled,
+            kind,
+            ticks,
+            ckpt_cadence,
+            0x4412_0000 ^ (exp_residents as u64),
+            1_000_000_000,
+        )
+        .unwrap_or_else(|e| panic!("coupled AC8 profile {rel_path}: {e}"));
+
+        assert_eq!(rep.num_residents, exp_residents);
+        assert_eq!(rep.total_learned_params, exp_params);
+        assert_eq!(rep.total_ticks, ticks);
+        assert_eq!(
+            rep.core_leech24_sensorium_bytes_per_tick,
+            (48 * exp_residents) as u64
+        );
+        assert!(
+            rep.torn_cold_restore_bit_exact,
+            "{rel_path}: mid-run torn power-loss cold-restore MUST be 100% bit-exact!"
+        );
+        assert!(
+            rep.one_bit_tamper_rejected,
+            "{rel_path}: 1-bit WAL tamper MUST be rejected fail-closed!"
+        );
+        assert!(
+            rep.conservation_verified,
+            "{rel_path}: exact conservation laws MUST hold after coupled execution!"
+        );
+        let pct_sum = rep.wasm_pct + rep.mind_pct + rep.cow_checkpoint_pct;
+        assert!(
+            (pct_sum - 100.0).abs() < 0.1,
+            "percentage decomposition must sum to 100%, got {pct_sum}"
+        );
+        assert!(rep.measured_ticks_per_sec > 0.0);
+        assert!(
+            rep.ac8_speedup_gap_factor > 1.0,
+            "CPU-only 3.25M mind honestly sits below 1.05M ticks/sec AC8 target"
+        );
+
+        println!(
+            "[PHASE44-M12-COUPLED-AC8] world={} residents={} params={} ticks={} ckpts={} | sens_core={}B/t sens_tot={}B/t cow_dirty={:.1}B/t ckpt={:.1}B/t total={:.1}B/t (R9={:.2}B/t) | wall={}us (wasm={}us {:.2}% | mind={}us {:.2}% | cow_ckpt={}us {:.2}%) | rate={:.1} t/s (target={:.0} t/s, gap={:.0}x, century={:.1}s) | torn_restore=BIT_EXACT tamper_rej={} conserved={} hash={:#x}",
+            rep.world_name,
+            rep.num_residents,
+            rep.total_learned_params,
+            rep.total_ticks,
+            rep.checkpoints_written,
+            rep.core_leech24_sensorium_bytes_per_tick,
+            rep.total_sensorium_bytes_per_tick,
+            rep.cow_dirty_bytes_per_tick,
+            rep.checkpoint_bytes_per_tick,
+            rep.total_measured_bytes_per_tick,
+            AC8_R9_CEILING_BYTES_PER_TICK,
+            rep.total_wall_us,
+            rep.wasm_step_us,
+            rep.wasm_pct,
+            rep.mind_cpu_us,
+            rep.mind_pct,
+            rep.cow_checkpoint_us,
+            rep.cow_checkpoint_pct,
+            rep.measured_ticks_per_sec,
+            AC8_TARGET_TICKS_PER_SEC,
+            rep.ac8_speedup_gap_factor,
+            rep.ac8_century_wall_seconds_at_measured_rate,
+            rep.one_bit_tamper_rejected,
+            rep.conservation_verified,
+            rep.final_world_hash
+        );
+    }
+}
+
+#[test]
+fn phase44_m12_village_and_valley_parareal_cow_pi5_and_live_spatial_cli() {
+    let mut worker = spawn_oracle_worker();
+    let oracle_bin = std::env::var_os("WRELA_ORACLE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| repo_root().join("spec/.lake/build/bin/wrela-oracle"));
+    let oracle_s = oracle_bin.to_string_lossy().to_string();
+    let wrela_bin = env!("CARGO_BIN_EXE_wrela");
+
+    for &(rel_path, exp_world_name) in &[
+        ("cartridges/showcase/VillageDialogue.Wrela", "VillageDialogue"),
+        ("cartridges/showcase/ValleyFrontier.Wrela", "ValleyFrontier"),
+    ] {
+        let path = repo_root().join(rel_path);
+        let path_s = path.to_string_lossy().to_string();
+        let compiled = CompiledWrelaWorld::compile_from_file(&mut worker, &path)
+            .unwrap_or_else(|e| panic!("compile {rel_path}: {e}"));
+        assert_eq!(compiled.world_name, exp_world_name);
+        assert!(compiled.parir_verified);
+
+        // 1. Pi 5 R4 Resource Envelope (`<= 300 MB` active RAM)
+        let env = compiled.pi5_envelope(2 * 1024 * 1024);
+        env.validate()
+            .unwrap_or_else(|e| panic!("{exp_world_name} must fit Pi5 R4 envelope: {e}"));
+        assert!(env.total_active_ram_bytes() <= 300 * 1024 * 1024);
+
+        // 2. 64-Island `LiveWrelaArchipelago` CoW Compression + 0-byte bleed + standalone parity
+        let mut arch = LiveWrelaArchipelago::new(compiled.clone(), 64, 64, 1_000_000_000)
+            .expect("create 64-island LiveWrelaArchipelago");
+        let active_islands = [0usize, 8, 16, 24, 32, 40, 48, 56];
+        for &isl in &active_islands {
+            arch.step_island(isl, 12, None)
+                .unwrap_or_else(|e| panic!("step island {isl} on {exp_world_name}: {e}"));
+        }
+        // Zero cross-island bleed on ALL 56 untouched islands!
+        let base_hash = fnv1a_64(&compiled.init_state_bytes);
+        for isl in 0..64usize {
+            if !active_islands.contains(&isl) {
+                assert_eq!(
+                    arch.islands[isl].overlay.private_page_count(),
+                    0,
+                    "{exp_world_name}: untouched island {isl} faulted private pages!"
+                );
+                let st = arch.materialize_island_state(isl).unwrap();
+                assert_eq!(
+                    st.as_slice(),
+                    compiled.init_state_bytes.as_slice(),
+                    "{exp_world_name}: CoW bleed detected on untouched island {isl}!"
+                );
+                assert_eq!(fnv1a_64(&st), base_hash);
+            }
+        }
+        // Standalone bit-exact parity on stepped islands!
+        let mut ref_vm = compiled.instantiate(&compiled.init_state_bytes).unwrap();
+        for _ in 0..12 {
+            ref_vm.step_v2(1_000_000_000).unwrap();
+        }
+        for &isl in &active_islands {
+            let st = arch.materialize_island_state(isl).unwrap();
+            assert_eq!(
+                st.as_slice(),
+                ref_vm.state(),
+                "{exp_world_name}: island {isl} diverged from standalone Wasmtime!"
+            );
+        }
+        let cow_rep = arch.memory_report();
+        let dense_mb = (cow_rep.host_report.unshared_dense_bytes as f64) / (1024.0 * 1024.0);
+        let actual_mb = (cow_rep.host_report.total_actual_bytes as f64) / (1024.0 * 1024.0);
+        let cow_ratio = cow_rep.compression_ratio();
+        assert!(
+            cow_ratio > 2.0,
+            "{exp_world_name}: expected >2x CoW compression across 64 islands, got {cow_ratio:.2}x"
+        );
+
+        println!(
+            "[PHASE44-M12-COW-PI5] world={} state_B={} pi5_ram={:.1}MB seed={:.1}KB | 64_islands(8_act_12t): dense={:.2}MB actual={:.2}MB ratio={:.2}x shared_pg={} priv_pg={} bleed=0B",
+            exp_world_name,
+            compiled.init_state_bytes.len(),
+            (env.total_active_ram_bytes() as f64) / (1024.0 * 1024.0),
+            (env.seed_bundle_bytes as f64) / 1024.0,
+            dense_mb,
+            actual_mb,
+            cow_ratio,
+            cow_rep.total_shared_pages,
+            cow_rep.total_private_pages
+        );
+
+        // 3. Zero-Alloc Multi-Core `Parareal` (`4T` and `8T`, `256` ticks `W=32`)
+        let inputs: Vec<WrelaTickInput> = (0..256)
+            .map(|t| WrelaTickInput {
+                tick_index: t,
+                channel_push: None,
+            })
+            .collect();
+        let warm =
+            LiveWrelaPararealSystem::record_warm_baseline(&compiled, &inputs, 1_000_000_000)
+                .unwrap();
+        for &threads in &[4usize, 8usize] {
+            let sys = LiveWrelaPararealSystem::new_with_workers(
+                compiled.clone(),
+                threads,
+                1_000_000_000,
+                warm.clone(),
+            )
+            .unwrap();
+            let cfg = PararealConfig {
+                window_size: 32,
+                max_windows: 8,
+                max_iterations: 8,
+                num_threads: threads,
+                adaptive_backoff: false,
+                disable_serial_fallback: true,
+                force_hash_collision: false,
+            };
+            let rep = run_live_wrela_parareal(&sys, &inputs, cfg)
+                .unwrap_or_else(|e| panic!("Parareal {exp_world_name} {threads}T: {e}"));
+            assert!(rep.bit_exact_state && rep.bit_exact_events && rep.bit_exact_stop);
+            assert_eq!(rep.runtime_jit_compiles, 0);
+            assert_eq!(rep.per_tick_state_allocs, 0);
+            assert_eq!(rep.metrics.speculative_windows_rolled_back, 0);
+            assert_eq!(rep.metrics.serial_fallback_ticks, 0);
+            println!(
+                "[PHASE44-M12-PARAREAL] world={} ({}T,256t,W=32) iters={} acc={} rb={} jit={}/{} allocs={} | raw_us={} ser_us={} par_us={} | warm={:.2}x warm_vs_raw={:.2}x cold={:.2}x | bit_exact=true hash={:#x}",
+                exp_world_name,
+                threads,
+                rep.metrics.iterations,
+                rep.metrics.speculative_windows_accepted,
+                rep.metrics.speculative_windows_rolled_back,
+                rep.cold_jit_compiles,
+                rep.runtime_jit_compiles,
+                rep.per_tick_state_allocs,
+                rep.raw_wasm_serial_us,
+                rep.serial_us,
+                rep.parareal_us,
+                rep.speedup,
+                rep.speedup_vs_raw_wasm,
+                rep.cold_speedup,
+                rep.final_state_hash
+            );
+        }
+
+        // 4. Live `wrela spatial --check` repeated-run deterministic JSON receipt
+        let run_cli = || {
+            Command::new(wrela_bin)
+                .args([
+                    "spatial",
+                    "--check",
+                    &path_s,
+                    "--ticks",
+                    "24",
+                    "--islands",
+                    "16",
+                    "--workers",
+                    "4",
+                    "--oracle",
+                    &oracle_s,
+                ])
+                .output()
+                .expect("spawn wrela spatial --check")
+        };
+        let o1 = run_cli();
+        assert!(
+            o1.status.success(),
+            "wrela spatial --check {exp_world_name} failed:\n{}\n{}",
+            String::from_utf8_lossy(&o1.stdout),
+            String::from_utf8_lossy(&o1.stderr)
+        );
+        let o2 = run_cli();
+        assert!(o2.status.success());
+        let j1: serde_json::Value = serde_json::from_slice(&o1.stdout).unwrap();
+        let j2: serde_json::Value = serde_json::from_slice(&o2.stdout).unwrap();
+        assert_eq!(j1["status"], "ok");
+        assert_eq!(
+            j1["deterministic_receipt"], j2["deterministic_receipt"],
+            "{exp_world_name}: deterministic_receipt must match across repeated runs"
+        );
+        let r = &j1["deterministic_receipt"];
+        assert_eq!(r["world"], exp_world_name);
+        assert_eq!(r["parareal"]["bit_exact"], true);
+        assert_eq!(r["parareal"]["runtime_jit_compiles"], 0);
+        assert_eq!(r["bitslice_exec"]["zero_lsb_exact"], true);
+        assert_eq!(r["experiment_ledger"]["roundtrip_verified"], true);
+        assert_eq!(r["experiment_ledger"]["tamper_rejected"], true);
+        println!(
+            "[PHASE44-M12-CLI-SPATIAL] world={} hash={} cow_x100={} parareal_warm={}x bitslice_col={} ledger_ok=true",
+            r["world"],
+            r["spatial_os"]["final_state_hash"],
+            r["archipelago_cow"]["compression_ratio_x100"],
+            j1["timing_telemetry"]["warm_speedup"],
+            r["bitslice_exec"]["column"]
+        );
+    }
 }
