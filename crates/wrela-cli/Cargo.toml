@@ -9,13 +9,13 @@ description = "User CLI and multi-core application DST runner (`wrela`) for the 
 rayon.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+wrela-flash = { path = "../wrela-flash" }
 wrela-host = { path = "../wrela-host" }
 wrela-tune = { path = "../wrela-tune" }
 wrela-gpu = { path = "../wrela-gpu" }
 wrela-web = { path = "../wrela-web" }
 
 [dev-dependencies]
-wrela-flash = { path = "../wrela-flash" }
 wrela-ivc = { path = "../wrela-ivc" }
 
 [[bin]]
