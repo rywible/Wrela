@@ -120,23 +120,24 @@ pub mod botany_law {
     }
 
     impl WatershedCrownDna {
+        /// Exact bit-packed offset-binary layout matching `cartridges/std/botany.Wrela`:
+        /// `photo_x`/`photo_z` in `[-16, +15]` stored as `(v + 16) & 31` (0 -> 16).
         pub fn pack(self) -> i32 {
             let ta = self.trunk_area.clamp(0, 255);
             let dp = self.depth.clamp(0, 7);
-            let px = (self.photo_x.clamp(-16, 15)) & 31;
-            let pz = (self.photo_z.clamp(-16, 15)) & 31;
+            let px = (self.photo_x.clamp(-16, 15) + 16) & 31;
+            let pz = (self.photo_z.clamp(-16, 15) + 16) & 31;
             let pm = i32::from(self.pruned_mask);
             let cf = if self.is_conifer { 1 } else { 0 };
             ta | (dp << 8) | (px << 12) | (pz << 17) | (pm << 22) | (cf << 30)
         }
 
         pub fn unpack(word: i32) -> Self {
-            let sign5 = |v: i32| if (v & 16) != 0 { v - 32 } else { v };
             Self {
                 trunk_area: word & 255,
                 depth: (word >> 8) & 15,
-                photo_x: sign5((word >> 12) & 31),
-                photo_z: sign5((word >> 17) & 31),
+                photo_x: ((word >> 12) & 31) - 16,
+                photo_z: ((word >> 17) & 31) - 16,
                 pruned_mask: ((word >> 22) & 255) as u8,
                 is_conifer: ((word >> 30) & 1) != 0,
             }
@@ -1616,5 +1617,28 @@ mod tests {
         };
         let packed = dna.pack();
         assert_eq!(botany_law::WatershedCrownDna::unpack(packed), dna);
+
+        // Exact offset-binary bit-level parity with `cartridges/std/botany.Wrela`:
+        // -16 -> 0, 0 -> 16, +15 -> 31 (never two's-complement!).
+        for (px, pz, exp_px_bits, exp_pz_bits) in [
+            (-16, -16, 0, 0),
+            (0, 0, 16, 16),
+            (15, 15, 31, 31),
+            (-6, 9, 10, 25),
+        ] {
+            let w = botany_law::WatershedCrownDna {
+                trunk_area: 12,
+                depth: 3,
+                photo_x: px,
+                photo_z: pz,
+                pruned_mask: 0,
+                is_conifer: false,
+            }
+            .pack();
+            assert_eq!((w >> 12) & 31, exp_px_bits);
+            assert_eq!((w >> 17) & 31, exp_pz_bits);
+            let u = botany_law::WatershedCrownDna::unpack(w);
+            assert_eq!((u.photo_x, u.photo_z), (px, pz));
+        }
     }
 }
