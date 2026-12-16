@@ -27,11 +27,14 @@ use crate::botanical_oracle::{
 };
 use crate::leech_pga::{clifford_mul16, clifford_reverse, pga_motor, pga_point, pga_point_coords, SIG_PGA_301};
 use crate::photogrammetry_ingest::{
-    encode_glb_mesh, generate_cc0_boulder_mesh, ingest_cc0_mesh, sha256_hex, MeshFormat,
+    decimate_mesh_vertex_clustering, encode_glb_mesh, generate_cc0_boulder_mesh, ingest_cc0_mesh,
+    parse_gltf_dir_mesh, sha256_hex, GltfScanProvenance, MeasuredPbrSurface, MeshFormat,
     MeshProvenance, TriMesh3D,
 };
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 use std::fmt::Write as _;
+use std::path::Path;
 
 /// `WBVH1` header magic (`"WBV1"` = `0x5742_5631`).
 pub const WBVH1_MAGIC: i32 = 0x5742_5631;
@@ -2855,7 +2858,65 @@ pub struct RiverbankMicroPatch {
     pub palubicki_carbon_residual: i64,
     pub boulder_cc0_sha256: String,
     pub cobble_cc0_sha256: String,
+    pub external_scan_receipts: Vec<GltfScanProvenance>,
     pub wrela_source: String,
+}
+
+/// Optional bundle of real external CC0-1.0 Poly Haven 3D photogrammetry scans (already parsed
+/// with UV-baked measured diffuse/roughness & decimated for crisp BLASes). When `None`, the
+/// exporter uses deterministic offline CC0 procedural meshes for zero-network CI reproducibility.
+#[derive(Debug, Clone)]
+pub struct ExternalCc0Scans {
+    pub boulder: (TriMesh3D, GltfScanProvenance),
+    pub cobble: (TriMesh3D, GltfScanProvenance),
+    pub moss_rock: (TriMesh3D, GltfScanProvenance),
+    pub fern: (TriMesh3D, GltfScanProvenance),
+    pub root_cluster: (TriMesh3D, GltfScanProvenance),
+    pub dry_branch: (TriMesh3D, GltfScanProvenance),
+}
+
+impl ExternalCc0Scans {
+    /// Load and decimate all 6 real Poly Haven CC0-1.0 3D photogrammetry scans from `cache_dir/models/<asset>/`.
+    pub fn load_from_polyhaven_cache(cache_dir: &Path) -> Result<Self, String> {
+        let models = cache_dir.join("models");
+        let load_one = |asset: &str, mesh_idx: usize, grid_res: usize, ground_zero: bool| -> Result<(TriMesh3D, GltfScanProvenance), String> {
+            let p = models.join(asset).join(format!("{asset}_1k.gltf"));
+            let (raw, prov) = parse_gltf_dir_mesh(asset, &p, mesh_idx, None)?;
+            let dec = decimate_mesh_vertex_clustering(&raw, grid_res, true, ground_zero)?;
+            Ok((dec, prov))
+        };
+        Ok(Self {
+            boulder: load_one("boulder_01", 0, 9, true)?,
+            cobble: load_one("stone_01", 0, 7, false)?,
+            moss_rock: load_one("rock_moss_set_01", 0, 8, true)?,
+            fern: load_one("fern_02", 0, 10, true)?,
+            root_cluster: load_one("root_cluster_01", 0, 9, true)?,
+            dry_branch: load_one("dry_branches_medium_01", 0, 10, false)?,
+        })
+    }
+
+    pub fn receipts(&self) -> Vec<GltfScanProvenance> {
+        vec![
+            self.boulder.1.clone(),
+            self.cobble.1.clone(),
+            self.moss_rock.1.clone(),
+            self.fern.1.clone(),
+            self.root_cluster.1.clone(),
+            self.dry_branch.1.clone(),
+        ]
+    }
+}
+
+/// Convert a decimated `TriMesh3D` directly into `WBVH1` `PRIM_TRI`s (preserving real scanned
+/// UV-baked diffuse RGB, measured roughness, and smooth normals, with fail-closed `.glb` round-trip!).
+fn mesh_to_wbvh1_prims(
+    asset_name: &str,
+    mesh: &TriMesh3D,
+    local_scale: f64,
+    mat_id: MicroMaterialId,
+    flags: u16,
+) -> Result<(Vec<Wbvh1Prim>, String), String> {
+    ingest_cc0_glb_to_blas_prims(asset_name, mesh, local_scale, mat_id, flags)
 }
 
 /// Exact bilinear `surface_height_q8` & `water_q8` sampler over the patch cells, matching
@@ -2939,10 +3000,21 @@ fn inside_northlight_structure(x_q8: i32, z_q8: i32) -> bool {
 
 /// Build the complete `< 30 m` vertical-slice riverbank/alder/cobble/fern `WBVH1` micro-geometry patch
 /// strictly from committed `Valley__Cell` records, Palubicki/Pipe-Model biology, CC0 3D `.glb` meshes,
-/// and `Cl(3,0,1)` `Pga16` wind-sway motors!
+/// and `Cl(3,0,1)` `Pga16` wind-sway motors (offline deterministic fallback).
 pub fn build_riverbank_micro_patch(
     cells: &[ValleyCellMicroSample],
     cfg: &RiverbankPatchConfig,
+) -> Result<RiverbankMicroPatch, String> {
+    build_riverbank_micro_patch_with_scans(cells, cfg, None)
+}
+
+/// Build the `< 30 m` riverbank micro-geometry patch using optional REAL external Poly Haven CC0
+/// 3D photogrammetry scans (`ExternalCc0Scans`), falling back cleanly to deterministic offline
+/// CC0 meshes when `scans` is `None`.
+pub fn build_riverbank_micro_patch_with_scans(
+    cells: &[ValleyCellMicroSample],
+    cfg: &RiverbankPatchConfig,
+    scans: Option<&ExternalCc0Scans>,
 ) -> Result<RiverbankMicroPatch, String> {
     if cells.is_empty() {
         return Err("build_riverbank_micro_patch requires at least one Valley__Cell sample".into());
@@ -2988,32 +3060,65 @@ pub fn build_riverbank_micro_patch(
     let spray_caps = leaf_spray_prims.iter().filter(|p| (p.words[0] & 3) == PRIM_CAPSULE).count();
     let blas_leaf_spray = builder.add_blas(leaf_spray_prims, 4)?;
 
-    // 3. Build BLAS 2: Full-resolution CC0 3D Photogrammetry Stratified Granite Boulder (via `.glb` ingest!).
-    let boulder_mesh = generate_cc0_boulder_mesh(cfg.seed ^ 0xB001_DE82, 2);
-    let (boulder_prims, boulder_cc0_sha256) = ingest_cc0_glb_to_blas_prims(
-        "lichen_rock_boulder_3d",
-        &boulder_mesh,
-        512.0, // Q9 local space (~2 mm detail)
-        MicroMaterialId::GraniteBoulder,
-        MAT_FLAG_POROUS_WETTABLE | MAT_FLAG_MOSS_CAPABLE,
-    )?;
+    // 3. Build BLAS 2: Full-resolution CC0 3D Photogrammetry Stratified Granite Boulder
+    //    (REAL Poly Haven `boulder_01` when `scans` is provided, offline deterministic fallback otherwise!).
+    let (boulder_prims, boulder_cc0_sha256) = if let Some(ext) = scans {
+        mesh_to_wbvh1_prims(
+            &ext.boulder.1.asset,
+            &ext.boulder.0,
+            512.0,
+            MicroMaterialId::GraniteBoulder,
+            MAT_FLAG_POROUS_WETTABLE | MAT_FLAG_MOSS_CAPABLE,
+        )?
+    } else {
+        let boulder_mesh = generate_cc0_boulder_mesh(cfg.seed ^ 0xB001_DE82, 2);
+        ingest_cc0_glb_to_blas_prims(
+            "lichen_rock_boulder_3d",
+            &boulder_mesh,
+            512.0,
+            MicroMaterialId::GraniteBoulder,
+            MAT_FLAG_POROUS_WETTABLE | MAT_FLAG_MOSS_CAPABLE,
+        )?
+    };
     let boulder_tri_count = boulder_prims.len();
     let blas_boulder = builder.add_blas(boulder_prims, 4)?;
 
-    // 4. Build BLAS 3: Full-resolution CC0 3D Photogrammetry River Cobble (via `.glb` ingest!).
-    let cobble_mesh = generate_cc0_single_cobble_mesh(cfg.seed ^ 0xC0BB_1E55);
-    let (cobble_prims, cobble_cc0_sha256) = ingest_cc0_glb_to_blas_prims(
-        "river_cobble_3d",
-        &cobble_mesh,
-        512.0, // Q9 local space
-        MicroMaterialId::RiverCobble,
-        MAT_FLAG_POROUS_WETTABLE | MAT_FLAG_MOSS_CAPABLE,
-    )?;
+    // 4. Build BLAS 3: Full-resolution CC0 3D Photogrammetry River Cobble
+    //    (REAL Poly Haven `stone_01` when `scans` is provided, offline fallback otherwise!).
+    let (cobble_prims, cobble_cc0_sha256) = if let Some(ext) = scans {
+        mesh_to_wbvh1_prims(
+            &ext.cobble.1.asset,
+            &ext.cobble.0,
+            512.0,
+            MicroMaterialId::RiverCobble,
+            MAT_FLAG_POROUS_WETTABLE | MAT_FLAG_MOSS_CAPABLE,
+        )?
+    } else {
+        let cobble_mesh = generate_cc0_single_cobble_mesh(cfg.seed ^ 0xC0BB_1E55);
+        ingest_cc0_glb_to_blas_prims(
+            "river_cobble_3d",
+            &cobble_mesh,
+            512.0,
+            MicroMaterialId::RiverCobble,
+            MAT_FLAG_POROUS_WETTABLE | MAT_FLAG_MOSS_CAPABLE,
+        )?
+    };
     let cobble_tri_count = cobble_prims.len();
     let blas_cobble = builder.add_blas(cobble_prims, 4)?;
 
-    // 5. Build BLAS 4: Crisp 3D Sword Fern Rosette (Q10 local space).
-    let fern_prims = build_sword_fern_blas(cfg.seed ^ 0xFE40);
+    // 5. Build BLAS 4: Crisp 3D Sword Fern Rosette (REAL Poly Haven `fern_02` when provided!).
+    let fern_prims = if let Some(ext) = scans {
+        mesh_to_wbvh1_prims(
+            &ext.fern.1.asset,
+            &ext.fern.0,
+            512.0,
+            MicroMaterialId::SwordFern,
+            MAT_FLAG_DOUBLE_SIDED | MAT_FLAG_TRANSLUCENT_SSS | MAT_FLAG_WIND_SWAYABLE,
+        )?
+        .0
+    } else {
+        build_sword_fern_blas(cfg.seed ^ 0xFE40)
+    };
     let fern_tris = fern_prims.iter().filter(|p| (p.words[0] & 3) == PRIM_TRI).count();
     let fern_caps = fern_prims.iter().filter(|p| (p.words[0] & 3) == PRIM_CAPSULE).count();
     let blas_fern = builder.add_blas(fern_prims, 4)?;
@@ -3023,17 +3128,56 @@ pub fn build_riverbank_micro_patch(
     let sedge_tris = sedge_prims.len();
     let blas_sedge = builder.add_blas(sedge_prims, 4)?;
 
-    // 7. Build BLAS 6: Conifer Duff / Fallen Pine Needles & Flood-Wrack Twigs (Q10).
-    let duff_prims = build_duff_wrack_blas(cfg.seed ^ 0xD0FF);
+    // 7. Build BLAS 6: Conifer Duff / Fallen Pine Needles & Flood-Wrack Twigs
+    //    (combines REAL Poly Haven `dry_branches_medium_01` scanned driftwood with Morton 4×4×4 duff bricks!).
+    let mut duff_prims = build_duff_wrack_blas(cfg.seed ^ 0xD0FF);
+    if let Some(ext) = scans {
+        let (branch_tris, _) = mesh_to_wbvh1_prims(
+            &ext.dry_branch.1.asset,
+            &ext.dry_branch.0,
+            320.0,
+            MicroMaterialId::ExposedRootWrack,
+            MAT_FLAG_POROUS_WETTABLE,
+        )?;
+        duff_prims.extend(branch_tris);
+    }
+    let duff_tris = duff_prims.iter().filter(|p| (p.words[0] & 3) == PRIM_TRI).count();
     let duff_caps = duff_prims.iter().filter(|p| (p.words[0] & 3) == PRIM_CAPSULE).count();
     let duff_bricks = duff_prims.iter().filter(|p| (p.words[0] & 3) == PRIM_BRICK_4X4X4).count();
     let blas_duff = builder.add_blas(duff_prims, 4)?;
 
-    // 8. Build BLAS 7: Exposed Alder Roots & Velvety Morton 4×4×4 Moss Cushions (Q10).
-    let root_moss_prims = build_root_moss_blas(cfg.seed ^ 0x4055);
+    // 8. Build BLAS 7: Exposed Alder Roots & Velvety Morton 4×4×4 Moss Cushions
+    //    (combines REAL Poly Haven `root_cluster_01` scanned roots with velvety Morton 4×4×4 moss bricks!).
+    let mut root_moss_prims = build_root_moss_blas(cfg.seed ^ 0x4055);
+    if let Some(ext) = scans {
+        let (root_tris, _) = mesh_to_wbvh1_prims(
+            &ext.root_cluster.1.asset,
+            &ext.root_cluster.0,
+            360.0,
+            MicroMaterialId::ExposedRootWrack,
+            MAT_FLAG_POROUS_WETTABLE | MAT_FLAG_MOSS_CAPABLE,
+        )?;
+        root_moss_prims.extend(root_tris);
+    }
+    let rm_tris = root_moss_prims.iter().filter(|p| (p.words[0] & 3) == PRIM_TRI).count();
     let rm_caps = root_moss_prims.iter().filter(|p| (p.words[0] & 3) == PRIM_CAPSULE).count();
     let rm_bricks = root_moss_prims.iter().filter(|p| (p.words[0] & 3) == PRIM_BRICK_4X4X4).count();
     let blas_root_moss = builder.add_blas(root_moss_prims, 4)?;
+
+    // Optional BLAS 10: REAL Poly Haven `rock_moss_set_01` mossy shoreline rock for extra natural variety!
+    let moss_rock_blas = if let Some(ext) = scans {
+        let (mr_prims, _) = mesh_to_wbvh1_prims(
+            &ext.moss_rock.1.asset,
+            &ext.moss_rock.0,
+            512.0,
+            MicroMaterialId::GraniteBoulder,
+            MAT_FLAG_POROUS_WETTABLE | MAT_FLAG_MOSS_CAPABLE,
+        )?;
+        let mr_tris = mr_prims.len();
+        Some((builder.add_blas(mr_prims, 4)?, mr_tris))
+    } else {
+        None
+    };
 
     // 9. Build BLAS 8 & BLAS 9: Organic Asymmetric PNW Spruce Skeleton + Crisp Q10 Needle-Spray Plume!
     let (spruce_skel, spruce_trunk_prims, spruce_anchors) = build_palubicki_spruce_skeleton(cfg.seed ^ 0x5980);
@@ -3244,8 +3388,14 @@ pub fn build_riverbank_micro_patch(
                     let sc = 780 + ((next_u32(&mut rng) % 640) as i32);
                     let xform = Pga16TransformQ12::from_pga16_angles_and_scale(yaw, pitch, roll, 0.0, 0.0, sc);
                     let tone = 216 + ((next_u32(&mut rng) & 39) as u8);
+                    let use_moss_rock = moss_rock_blas.is_some() && ((scatter.granite_boulders & 1) == 1);
+                    let (b_handle, b_tris) = if use_moss_rock {
+                        moss_rock_blas.unwrap()
+                    } else {
+                        (blas_boulder, boulder_tri_count)
+                    };
                     builder.add_instance(
-                        blas_boulder,
+                        b_handle,
                         0,
                         [rx, by - 14, rz], // Embedded slightly into bed for zero floating
                         xform,
@@ -3256,7 +3406,7 @@ pub fn build_riverbank_micro_patch(
                         damp.max(if bw > 0 { 255 } else { 0 }),
                     );
                     scatter.granite_boulders += 1;
-                    scatter.effective_triangles += boulder_tri_count;
+                    scatter.effective_triangles += b_tris;
                 }
             }
         }
@@ -3425,6 +3575,7 @@ pub fn build_riverbank_micro_patch(
                         damp,
                     );
                     scatter.duff_wrack_clusters += 1;
+                    scatter.effective_triangles += duff_tris;
                     scatter.effective_capsules += duff_caps;
                     scatter.effective_bricks += duff_bricks;
                 }
@@ -3459,6 +3610,7 @@ pub fn build_riverbank_micro_patch(
                         damp,
                     );
                     scatter.exposed_root_moss += 1;
+                    scatter.effective_triangles += rm_tris;
                     scatter.effective_capsules += rm_caps;
                     scatter.effective_bricks += rm_bricks;
                 }
@@ -3492,8 +3644,372 @@ pub fn build_riverbank_micro_patch(
         palubicki_carbon_residual: skeleton.carbon_residual,
         boulder_cc0_sha256,
         cobble_cc0_sha256,
+        external_scan_receipts: scans.map(ExternalCc0Scans::receipts).unwrap_or_default(),
         wrela_source,
     })
+}
+
+// ============================================================================
+// Phase 42 M7: Northlight Study / Terrace Micro-Geometry Companion (`WBVH1`)
+// + Measured CC0 PBR Texture Atlas (`pbr_measured_atlas.Wrela`)
+// ============================================================================
+
+/// Exported Northlight study/terrace `WBVH1` companion (beveled stone patio slabs, oak/walnut
+/// study desk planks, turned brass desk lamp & survey plinth/collar, open survey folio, and
+/// real Poly Haven scanned mossy boulders flanking the north deck/ramp rim).
+#[derive(Debug, Clone, Serialize)]
+pub struct StudyTerraceMicroPatch {
+    pub module_name: String,
+    pub bvh_words: Vec<i32>,
+    pub audit: Wbvh1Audit,
+    pub slab_count: usize,
+    pub plank_count: usize,
+    pub fixture_prims: usize,
+    pub terrace_boulders: usize,
+    pub external_scan_receipts: Vec<GltfScanProvenance>,
+    pub wrela_source: String,
+}
+
+/// Emit a beveled 3D rectangular prism (top face + 4 chamfered upper bevels + 4 vertical sides =
+/// 18 crisp `PRIM_TRI`s) so architectural stone patio slabs, desk planks, and book covers catch
+/// razor-sharp grazing specular highlights under `bvh_trace` path tracing!
+#[allow(clippy::too_many_arguments)]
+fn push_beveled_box_tris(
+    out: &mut Vec<Wbvh1Prim>,
+    cx: i32,
+    y_bot: i32,
+    y_top: i32,
+    cz: i32,
+    hx: i32,
+    hz: i32,
+    bevel: i32,
+    mat_id: MicroMaterialId,
+    flags: u16,
+    albedo: [u8; 3],
+    roughness: u8,
+) {
+    let b = bevel.clamp(1, hx.min(hz).min((y_top - y_bot).max(2) / 2).max(1));
+    let y_bev = y_top - b;
+    // Outer corners at y_bot and y_bev
+    let x0 = cx - hx;
+    let x1 = cx + hx;
+    let z0 = cz - hz;
+    let z1 = cz + hz;
+    // Inner top bevel corners at y_top
+    let ix0 = x0 + b;
+    let ix1 = x1 - b;
+    let iz0 = z0 + b;
+    let iz1 = z1 - b;
+
+    let mut add_quad = |a: [i32; 3], bb: [i32; 3], c: [i32; 3], d: [i32; 3], col: [u8; 3], rgh: u8| {
+        if let Some(t1) = Wbvh1Prim::triangle(a, bb, c, mat_id, flags, col, rgh, None) {
+            out.push(t1);
+        }
+        if let Some(t2) = Wbvh1Prim::triangle(a, c, d, mat_id, flags, col, rgh, None) {
+            out.push(t2);
+        }
+    };
+
+    // 1. Flat top face (+Y)
+    add_quad(
+        [ix0, y_top, iz0],
+        [ix0, y_top, iz1],
+        [ix1, y_top, iz1],
+        [ix1, y_top, iz0],
+        albedo,
+        roughness,
+    );
+    // 2. Four 45-degree chamfer bevels catching crisp grazing highlights!
+    let bev_col = [
+        albedo[0].saturating_add(8),
+        albedo[1].saturating_add(8),
+        albedo[2].saturating_add(6),
+    ];
+    let bev_rgh = roughness.saturating_sub(14);
+    add_quad([x0, y_bev, z0], [x0, y_bev, z1], [ix0, y_top, iz1], [ix0, y_top, iz0], bev_col, bev_rgh);
+    add_quad([ix1, y_top, iz0], [ix1, y_top, iz1], [x1, y_bev, z1], [x1, y_bev, z0], bev_col, bev_rgh);
+    add_quad([x0, y_bev, z0], [ix0, y_top, iz0], [ix1, y_top, iz0], [x1, y_bev, z0], bev_col, bev_rgh);
+    add_quad([ix0, y_top, iz1], [x0, y_bev, z1], [x1, y_bev, z1], [ix1, y_top, iz1], bev_col, bev_rgh);
+    // 3. Four vertical skirt faces
+    let side_col = [
+        albedo[0].saturating_sub(14),
+        albedo[1].saturating_sub(14),
+        albedo[2].saturating_sub(12),
+    ];
+    add_quad([x0, y_bot, z0], [x0, y_bot, z1], [x0, y_bev, z1], [x0, y_bev, z0], side_col, roughness);
+    add_quad([x1, y_bev, z0], [x1, y_bev, z1], [x1, y_bot, z1], [x1, y_bot, z0], side_col, roughness);
+    add_quad([x0, y_bot, z0], [x0, y_bev, z0], [x1, y_bev, z0], [x1, y_bot, z0], side_col, roughness);
+    add_quad([x0, y_bev, z1], [x0, y_bot, z1], [x1, y_bot, z1], [x1, y_bev, z1], side_col, roughness);
+}
+
+/// Build the Northlight **Study & Terrace Micro-Geometry Companion (`WBVH1`)** aligned 1:1 to
+/// `browser_walk.Wrela`'s study desk (`y=183`, `z in [117..371]`), north stone deck (`y=0`,
+/// `z in [1068..1616]`), brass desk lamp (`(-138, 301, 229)`), survey plinth (`(128, 196, 287)`),
+/// open folio (`(-9, 196, 194)`), and real CC0 mossy boulders flanking the terrace rim!
+pub fn build_study_terrace_micro_patch(
+    scans: Option<&ExternalCc0Scans>,
+    seed: u32,
+) -> Result<StudyTerraceMicroPatch, String> {
+    let mut builder = Wbvh1Builder::new();
+    let mut rng = seed ^ 0x570D_7E44;
+    let mut arch_prims = Vec::with_capacity(640);
+
+    // 1. Beveled Stone Patio Slabs on Northlight outdoor stone deck (`x in [-920..+920], z in [1072..1612], y in [-14..+2]`).
+    let mut slab_count = 0usize;
+    let rows = 3usize;
+    let cols = 6usize;
+    let slab_dz = 176i32;
+    let slab_dx = 300i32;
+    for r in 0..rows {
+        let stagger = if (r & 1) == 1 { 72 } else { 0 };
+        for c in 0..cols {
+            let cx = -750 + (c as i32) * slab_dx + stagger - if c == cols - 1 && stagger > 0 { 68 } else { 0 };
+            let cz = 1164 + (r as i32) * slab_dz;
+            let tone = ((next_u32(&mut rng) & 23) as i32) - 12;
+            let col = [
+                (126 + tone).clamp(84, 168) as u8,
+                (122 + tone).clamp(80, 164) as u8,
+                (116 + tone).clamp(76, 158) as u8,
+            ];
+            let rough = (182 + ((next_u32(&mut rng) & 31) as i32) - 16).clamp(148, 220) as u8;
+            push_beveled_box_tris(
+                &mut arch_prims,
+                cx,
+                -14,
+                2,
+                cz,
+                144,
+                84,
+                3,
+                MicroMaterialId::DefaultStone,
+                MAT_FLAG_POROUS_WETTABLE | MAT_FLAG_MOSS_CAPABLE,
+                col,
+                rough,
+            );
+            slab_count += 1;
+        }
+    }
+
+    // 2. Beveled Staggered Smoked Oak/Walnut Study Desk Planks (`x in [-286..+286], z in [120..368], y in [175..191]`).
+    let mut plank_count = 0usize;
+    for r in 0..4usize {
+        let cz = 151 + (r as i32) * 62;
+        let split_x = if (r & 1) == 0 { -64 } else { 78 };
+        let spans = [(-286, split_x - 2), (split_x + 2, 286)];
+        for &(x0, x1) in &spans {
+            let cx = (x0 + x1) / 2;
+            let hx = (x1 - x0) / 2;
+            let tone = ((next_u32(&mut rng) & 19) as i32) - 10;
+            let col = [
+                (92 + tone).clamp(56, 134) as u8,
+                (64 + (tone * 3 / 4)).clamp(38, 98) as u8,
+                (42 + (tone / 2)).clamp(24, 68) as u8,
+            ];
+            let rough = (108 + ((next_u32(&mut rng) & 23) as i32) - 12).clamp(82, 146) as u8;
+            push_beveled_box_tris(
+                &mut arch_prims,
+                cx,
+                175,
+                191,
+                cz,
+                hx,
+                29,
+                2,
+                MicroMaterialId::AlderBark,
+                0,
+                col,
+                rough,
+            );
+            plank_count += 1;
+        }
+    }
+
+    // 3. Turned Antique Brass Desk Lamp (`(-138, 301, 229)`), Survey Plinth & Collar (`(128, 196, 287)`),
+    //    and Open Survey Folio & Pen (`(-9, 196, 194)`).
+    let pre_fixture = arch_prims.len();
+    // Lamp foot + gooseneck shaft/arm/elbow (`PRIM_CAPSULE`) + 12-faceted conical brass shade (`PRIM_TRI`)
+    push_beveled_box_tris(&mut arch_prims, -169, 191, 199, 167, 33, 26, 2, MicroMaterialId::DefaultStone, 0, [176, 142, 74], 76);
+    arch_prims.push(Wbvh1Prim::capsule([-183, 199, 184], [-183, 362, 184], 4, 4, MicroMaterialId::DefaultStone, 0, 11, 0, [186, 152, 82], 64));
+    arch_prims.push(Wbvh1Prim::capsule([-183, 362, 184], [-138, 362, 184], 4, 4, MicroMaterialId::DefaultStone, 0, 13, 0, [186, 152, 82], 64));
+    arch_prims.push(Wbvh1Prim::capsule([-138, 362, 184], [-138, 362, 229], 4, 4, MicroMaterialId::DefaultStone, 0, 17, 0, [186, 152, 82], 64));
+    arch_prims.push(Wbvh1Prim::capsule([-138, 362, 229], [-138, 332, 229], 8, 9, MicroMaterialId::DefaultStone, 0, 19, 0, [178, 144, 76], 72));
+    // 12-segment chamfered antique green/brass desk lamp shade
+    let segs = 12usize;
+    for s in 0..segs {
+        let a0 = (s as f64) * std::f64::consts::TAU / (segs as f64);
+        let a1 = ((s + 1) as f64) * std::f64::consts::TAU / (segs as f64);
+        let r_top = 14.0;
+        let r_bot = 49.0;
+        let t0 = [-138 + (a0.cos() * r_top) as i32, 334, 229 + (a0.sin() * r_top) as i32];
+        let t1 = [-138 + (a1.cos() * r_top) as i32, 334, 229 + (a1.sin() * r_top) as i32];
+        let b0 = [-138 + (a0.cos() * r_bot) as i32, 301, 229 + (a0.sin() * r_bot) as i32];
+        let b1 = [-138 + (a1.cos() * r_bot) as i32, 301, 229 + (a1.sin() * r_bot) as i32];
+        if let Some(q1) = Wbvh1Prim::triangle(t0, b0, b1, MicroMaterialId::DefaultStone, MAT_FLAG_DOUBLE_SIDED, [42, 92, 66], 68, None) {
+            arch_prims.push(q1);
+        }
+        if let Some(q2) = Wbvh1Prim::triangle(t0, b1, t1, MicroMaterialId::DefaultStone, MAT_FLAG_DOUBLE_SIDED, [42, 92, 66], 68, None) {
+            arch_prims.push(q2);
+        }
+    }
+    // Survey plinth & turned brass collar (`(128, 196, 287)`)
+    push_beveled_box_tris(&mut arch_prims, 128, 191, 201, 287, 54, 46, 3, MicroMaterialId::AlderBark, 0, [78, 52, 34], 98);
+    arch_prims.push(Wbvh1Prim::capsule([128, 201, 287], [128, 216, 287], 16, 14, MicroMaterialId::DefaultStone, 0, 23, 0, [196, 162, 86], 58));
+    // Open survey folio cover + cream cotton paper sheets + pen (`(-9, 196, 194)`)
+    push_beveled_box_tris(&mut arch_prims, -9, 191, 194, 194, 65, 44, 1, MicroMaterialId::ExposedRootWrack, 0, [68, 46, 32], 192);
+    push_beveled_box_tris(&mut arch_prims, -41, 194, 199, 194, 30, 41, 1, MicroMaterialId::DefaultStone, 0, [224, 214, 192], 216);
+    push_beveled_box_tris(&mut arch_prims, 23, 194, 199, 194, 30, 41, 1, MicroMaterialId::DefaultStone, 0, [222, 212, 190], 216);
+    arch_prims.push(Wbvh1Prim::capsule([65, 193, 171], [70, 193, 214], 2, 1, MicroMaterialId::DefaultStone, 0, 29, 0, [182, 148, 78], 62));
+    let fixture_prims = arch_prims.len() - pre_fixture;
+
+    let blas_arch = builder.add_blas(arch_prims, 4)?;
+    let id_xf = Pga16TransformQ12::from_pga16_angles_and_scale(0.0, 0.0, 0.0, 0.0, 0.0, 4096);
+    builder.add_instance(blas_arch, 0, [0, 0, 0], id_xf, [255, 255, 255], 0, 3867, ScatterKind::GraniteBoulder, 0);
+
+    // 4. Real Poly Haven CC0 Mossy Terrace Boulders flanking the north stone deck & ramp rim!
+    let (tb_prims, receipts) = if let Some(ext) = scans {
+        let (p, _) = mesh_to_wbvh1_prims(
+            &ext.moss_rock.1.asset,
+            &ext.moss_rock.0,
+            512.0,
+            MicroMaterialId::GraniteBoulder,
+            MAT_FLAG_POROUS_WETTABLE | MAT_FLAG_MOSS_CAPABLE,
+        )?;
+        (p, vec![ext.moss_rock.1.clone()])
+    } else {
+        let m = generate_cc0_boulder_mesh(seed ^ 0x7E44_B001, 2);
+        let (p, _) = ingest_cc0_glb_to_blas_prims(
+            "terrace_moss_boulder",
+            &m,
+            512.0,
+            MicroMaterialId::GraniteBoulder,
+            MAT_FLAG_POROUS_WETTABLE | MAT_FLAG_MOSS_CAPABLE,
+        )?;
+        (p, Vec::new())
+    };
+    let blas_terrace_rock = builder.add_blas(tb_prims, 4)?;
+    // Anchored cleanly outside the deck (`abs(x) <= 1020 && z <= 1656`) and ramp (`abs(x-450) <= 248 && z <= 2548`)!
+    let rim_sites: [([i32; 3], f64, i32); 4] = [
+        ([-1140, -68, 1740], 0.45, 1120),
+        ([1120, -248, 1760], 2.10, 1080),
+        ([-960, -108, 2240], 1.25, 980),
+        ([940, -264, 2280], 3.85, 1040),
+    ];
+    for &(pos, yaw, sc) in &rim_sites {
+        let xf = Pga16TransformQ12::from_pga16_angles_and_scale(yaw, 0.0, 0.0, 0.0, 0.0, sc);
+        builder.add_instance(blas_terrace_rock, 0, pos, xf, [238, 240, 232], 0, 3867, ScatterKind::GraniteBoulder, 96);
+    }
+
+    let bvh_words = builder.finalize()?;
+    let audit = validate_wbvh1(&bvh_words)?;
+    let bvh_hex = words_to_packed_hex(&bvh_words);
+    let mut wrela_source = String::with_capacity(bvh_hex.len() + 1024);
+    let _ = writeln!(wrela_source, "// Phase 42 M7 Northlight Study & Terrace Micro-Geometry WBVH1 Companion");
+    let _ = writeln!(
+        wrela_source,
+        "// wbvh1Sha256={} slabs={} planks={} fixturePrims={} terraceBoulders={}",
+        audit.sha256, slab_count, plank_count, fixture_prims, rim_sites.len()
+    );
+    let _ = writeln!(wrela_source, "module MicroStudyTerrace {{");
+    let _ = writeln!(wrela_source, "  index BvhSlot = fin({});", bvh_words.len());
+    let _ = writeln!(wrela_source, "  field bvh_words[BvhSlot] : i32 = packed(\"{bvh_hex}\") @world;");
+    let _ = writeln!(wrela_source, "  step word_count() -> i32 {{ {} }}", audit.total_words);
+    let _ = writeln!(wrela_source, "  step node_count() -> i32 {{ {} }}", audit.node_count);
+    let _ = writeln!(wrela_source, "  step prim_count() -> i32 {{ {} }}", audit.prim_count);
+    let _ = writeln!(wrela_source, "  step inst_count() -> i32 {{ {} }}", audit.inst_count);
+    let _ = writeln!(wrela_source, "  step inst_offset() -> i32 {{ {} }}", bvh_words[6]);
+    let _ = writeln!(wrela_source, "  step slab_count() -> i32 {{ {slab_count} }}");
+    let _ = writeln!(wrela_source, "  step plank_count() -> i32 {{ {plank_count} }}");
+    let _ = writeln!(wrela_source, "}}");
+
+    Ok(StudyTerraceMicroPatch {
+        module_name: "MicroStudyTerrace".to_string(),
+        bvh_words,
+        audit,
+        slab_count,
+        plank_count,
+        fixture_prims,
+        terrace_boulders: rim_sites.len(),
+        external_scan_receipts: receipts,
+        wrela_source,
+    })
+}
+
+/// Export a compact pure-integer checked `.Wrela` measured PBR texture atlas packing `N` real
+/// Poly Haven CC0 surfaces (`side × side` each, e.g. `4 × 64×64 = 16,384` texels) into `base`
+/// (`r|g<<8|b<<16|rough<<24`) and `detail` (`nx|ny<<8|nz<<16|height<<24`) `@world` fields,
+/// plus a structured JSON provenance receipt listing every source SHA-256!
+pub fn export_wrela_pbr_measured_atlas(
+    module_name: &str,
+    surfaces: &[MeasuredPbrSurface],
+) -> Result<(String, Value), String> {
+    if surfaces.is_empty() {
+        return Err("export_wrela_pbr_measured_atlas requires at least one surface".into());
+    }
+    let side = surfaces[0].side;
+    if !surfaces.iter().all(|s| s.side == side && s.base_words.len() == side * side && s.detail_words.len() == side * side) {
+        return Err("all PBR atlas surfaces must share identical square dimensions".into());
+    }
+    let texels_per_mat = side * side;
+    let total_texels = surfaces.len() * texels_per_mat;
+    let mut base_all = Vec::with_capacity(total_texels);
+    let mut detail_all = Vec::with_capacity(total_texels);
+    for s in surfaces {
+        base_all.extend_from_slice(&s.base_words);
+        detail_all.extend_from_slice(&s.detail_words);
+    }
+    let base_hex = words_to_packed_hex(&base_all);
+    let detail_hex = words_to_packed_hex(&detail_all);
+    let mut out = String::with_capacity(base_hex.len() + detail_hex.len() + 1024);
+    let _ = writeln!(
+        out,
+        "// Phase 42 M7 Physically Measured CC0-1.0 PBR Texture Atlas: {module_name}"
+    );
+    let names: Vec<&str> = surfaces.iter().map(|s| s.asset.as_str()).collect();
+    let _ = writeln!(
+        out,
+        "// slots={} side={}x{} assets=[{}]",
+        surfaces.len(),
+        side,
+        side,
+        names.join(", ")
+    );
+    let _ = writeln!(out, "module {module_name} {{");
+    let _ = writeln!(out, "  index Texel = fin({total_texels});");
+    let _ = writeln!(out, "  field base[Texel] : i32 = packed(\"{base_hex}\") @world;");
+    let _ = writeln!(out, "  field detail[Texel] : i32 = packed(\"{detail_hex}\") @world;");
+    let _ = writeln!(out, "  step material_count() -> i32 {{ {} }}", surfaces.len());
+    let _ = writeln!(out, "  step tile_side() -> i32 {{ {side} }}");
+    let _ = writeln!(out, "  step tile_stride() -> i32 {{ {texels_per_mat} }}");
+    let _ = writeln!(
+        out,
+        "  step texel_index(mat_slot: i32, u: i32, v: i32) -> i32 {{ (clamp(mat_slot, 0, {}) * {texels_per_mat}) + ((v & {}) * {side}) + (u & {}) }}",
+        surfaces.len() - 1,
+        side - 1,
+        side - 1
+    );
+    let _ = writeln!(out, "}}");
+
+    let receipt = json!({
+        "module": module_name,
+        "license": "CC0-1.0",
+        "tileSide": side,
+        "materialCount": surfaces.len(),
+        "totalTexels": total_texels,
+        "wrelaModuleSha256": sha256_hex(out.as_bytes()),
+        "surfaces": surfaces.iter().enumerate().map(|(i, s)| json!({
+            "slot": i,
+            "asset": s.asset,
+            "license": s.license,
+            "sourceUrl": s.source_url,
+            "meanRgb": s.mean_rgb,
+            "meanRoughness": s.mean_roughness,
+            "diffuseSha256": s.diffuse_sha256,
+            "normalSha256": s.normal_sha256,
+            "roughSha256": s.rough_sha256,
+            "dispSha256": s.disp_sha256,
+        })).collect::<Vec<_>>(),
+    });
+    Ok((out, receipt))
 }
 
 fn words_to_packed_hex(words: &[i32]) -> String {
