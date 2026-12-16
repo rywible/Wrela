@@ -896,10 +896,33 @@ world BrowserWalk {
     let far = (1024-u)*h01 + u*h11;
     ((near>>5) * (1024-v) + (far>>5) * v) >> 15
   }
+  // Shared bed+water-consistent organic coordinate micro-meander (max +/-128 units = 0.5m).
+  // Pure inline integer triangle waves (zero table lookup / call overhead inside raymarch inner loop!).
+  // Applied IDENTICALLY to BOTH terrain bed AND water support (zero meander desync, exact
+  // lake-at-rest and perched-cliff invariants preserved!), tapering smoothly to 0 near Northlight
+  // and its north stone ramp (gz >= 59500) so interior/ramp geometry and walk pose stay untouched!
+  step shore_wx(gx:i32, gz:i32)->i32 {
+    let ramp_fade = clamp((59500 - gz) >> 2, 0, 256);
+    if ramp_fade <= 0 { gx } else {
+      let t1 = abs((((gz >> 1) + (gx >> 2)) & 1023) - 512) - 256;
+      let t2 = abs(((gz - (gx >> 1)) & 1023) - 512) - 256;
+      clamp(gx + ((((t1 * 3 + t2) >> 3) * ramp_fade) >> 8), 512, 64511)
+    }
+  }
+  step shore_wz(gx:i32, gz:i32)->i32 {
+    let ramp_fade = clamp((59500 - gz) >> 2, 0, 256);
+    if ramp_fade <= 0 { gz } else {
+      let t1 = abs((((gx >> 1) - (gz >> 2)) & 1023) - 512) - 256;
+      let t2 = abs(((gx + (gz >> 1)) & 1023) - 512) - 256;
+      clamp(gz + ((((t1 * 3 + t2) >> 3) * ramp_fade) >> 8), 512, 64511)
+    }
+  }
   step @snapshot relief(anchor:idx<Valley__Cell>, gx:i32, gz:i32) -> i32 {
-    let cell = clamp(gx>>10,0,62) + clamp(gz>>10,0,62)*64;
+    let wx = shore_wx(gx, gz);
+    let wz = shore_wz(gx, gz);
+    let cell = clamp(wx>>10,0,62) + clamp(wz>>10,0,62)*64;
     bilerp(elevation(anchor,cell),elevation(anchor,cell+1),
-      elevation(anchor,cell+64),elevation(anchor,cell+65),gx&1023,gz&1023)
+      elevation(anchor,cell+64),elevation(anchor,cell+65),wx&1023,wz&1023)
   }
   step norm2(x:i32,z:i32) -> i32 {
     let a = abs(x);
@@ -911,19 +934,6 @@ world BrowserWalk {
     let v = x*78577 + y*31991 + z*7741;
     let u = (v ^ (v>>14))*194561;
     (u ^ (u>>13)) & 255
-  }
-  // Smooth sinusoidal meander domain warp for visual river & shoreline contouring.
-  // Dissolves 4m grid boundaries & 90-deg canal corners into a sinuous organic stream
-  // while tapering smoothly to zero around the north stone ramp (gz >= 59600).
-  step meander_gx(gx:i32, gz:i32)->i32 {
-    let ramp_fade = clamp((59800 - gz) >> 2, 0, 256);
-    let w = ((View__sine(gz * 11 + gx * 4) * 3) >> 5) + (View__sine(gz * 27 - gx * 13) >> 5);
-    clamp(gx + ((w * ramp_fade) >> 8), 512, 64511)
-  }
-  step meander_gz(gx:i32, gz:i32)->i32 {
-    let ramp_fade = clamp((59800 - gz) >> 2, 0, 256);
-    let w = ((View__sine(gx * 13 - gz * 5) * 3) >> 5) + (View__sine(gx * 29 + gz * 17) >> 5);
-    clamp(gz + ((w * ramp_fade) >> 8), 512, 64511)
   }
 
   // Pure first-principles lake-at-rest + perched-cliff + thin-film water depth:
@@ -981,13 +991,15 @@ world BrowserWalk {
     else { water_above_exact(g0, g1, g2, g3, w0, w1, w2, w3, u, v, ground) }
   }
   step @snapshot depth(anchor:idx<Valley__Cell>, gx:i32, gz:i32) -> i32 {
-    let a=clamp(gx>>10,0,62)+clamp(gz>>10,0,62)*64;
+    let wx = shore_wx(gx, gz);
+    let wz = shore_wz(gx, gz);
+    let a=clamp(wx>>10,0,62)+clamp(wz>>10,0,62)*64;
     let g0=surface_height[index_at(anchor,a)];
     let g1=surface_height[index_at(anchor,a+1)];
     let g2=surface_height[index_at(anchor,a+64)];
     let g3=surface_height[index_at(anchor,a+65)];
-    let ground=bilerp(g0,g1,g2,g3,gx&1023,gz&1023);
-    water_above(anchor,a,gx&1023,gz&1023,g0,g1,g2,g3,ground)
+    let ground=bilerp(g0,g1,g2,g3,wx&1023,wz&1023);
+    water_above(anchor,a,wx&1023,wz&1023,g0,g1,g2,g3,ground)
   }
   // Graceful arching riparian reeds, woodland ferns & heather tufts clustered organically
   // with open sunlit mossy bank & shingle gaps (ZERO picket-fence walls!).
@@ -1058,10 +1070,11 @@ world BrowserWalk {
     let w_here = bilerp(Valley__water[h0], Valley__water[h1], Valley__water[h2], Valley__water[h3], htx, htz);
     let in_pool = water_q8 > 0 || w_here >= 6;
     let grass_b = bilerp(Valley__grass[h0], Valley__grass[h1], Valley__grass[h2], Valley__grass[h3], htx, htz);
+    let moss_b = bilerp(Valley__moss[h0], Valley__moss[h1], Valley__moss[h2], Valley__moss[h3], htx, htz);
     let fern_b = bilerp(Valley__fern[h0], Valley__fern[h1], Valley__fern[h2], Valley__fern[h3], htx, htz);
     let sedge_b = bilerp(Valley__sedge[h0], Valley__sedge[h1], Valley__sedge[h2], Valley__sedge[h3], htx, htz);
     let shrub_b = bilerp(Valley__shrub[h0], Valley__shrub[h1], Valley__shrub[h2], Valley__shrub[h3], htx, htz);
-    let grass = if duff_supp || in_pool { 0 } else { grass_b };
+    let grass = if duff_supp || in_pool { 0 } else { max(grass_b, moss_b * 2) };
     let fern_raw = if in_pool { 0 } else { fern_b };
     let fern = if !in_pool && Valley__leaf_area[j] > 16 { max(fern_raw, 4) } else { fern_raw };
     let sedge = sedge_b;
@@ -1076,56 +1089,62 @@ world BrowserWalk {
     let cz = wz >> 6;
     let macro_clump = (Cinema__vnoise2_q8(x >> 3, z >> 3) * 168 + Cinema__vnoise2_q8((x >> 1) + 19, (z >> 1) + 37) * 88) >> 8;
     let micro_gap = Cinema__vnoise2_q8(wx + 11, wz - 23);
-    let tuft_ok = macro_clump > 108 && micro_gap > 80;
+    let tuft_ok = macro_clump > 98 && micro_gap > 72;
     let cell_h = Cinema__hash2(cx * 17 + 31, cz * 29 + 13);
     let roll = (cell_h + (mottling(cx, Valley__genotype[j], cz) >> 1)) & 255;
-    let total = fern * 7 + sedge * 6 + shrub * 4 + grass * 5;
+    let total = fern * 7 + sedge * 6 + shrub * 4 + grass * 9;
     // Keep open flowing river & deep pond completely clear; riparian sedge/reeds hug damp banks & shallow spits ONLY!
     let wet_gate = if water_q8 > 8 { 0 } else { if water_q8 > 0 { 192 } else { 256 } };
     let cluster_mod = clamp((macro_clump * 3) >> 1, 36, 300);
     let density = clamp((((total * cluster_mod) >> 8) * wet_gate) >> 8, 0, 256);
-    let pick = (Cinema__hash2(cx * 43 + 7, cz * 59 + 19) * max(1, total)) >> 8;
-    let fronds = !in_pool && pick < fern * 7;
-    let rush = water_q8 > 0 || (sedge > 0 && pick >= total - sedge * 6);
-    let woody = !in_pool && !fronds && !rush && pick < fern * 7 + shrub * 4;
-    let weight = if fronds { fern } else { if rush { max(sedge, grass) } else { if woody { shrub }
-               else { grass } } };
-    let height = if fronds { 48 + min(92, fern * 5) } else {
-      if woody { 54 + min(156, shrub * 6) } else { if rush { 34 + min(88, sedge * 3) }
-      else { 24 + min(58, grass * 2) } } };
-    let cohort_a = if fronds { Valley__fern_a[j] } else { if rush { Valley__sedge_a[j] }
-                 else { if woody { Valley__shrub_a[j] } else { Valley__grass_a[j] } } };
-    let cohort_b = if fronds { Valley__fern_b[j] } else { if rush { Valley__sedge_b[j] }
-                 else { if woody { Valley__shrub_b[j] } else { Valley__grass_b[j] } } };
-    let seed = Cinema__hash2(cx * 71 + 11, cz * 37 + 23);
-    let phenotype = if (seed * max(1, weight)) >> 8 < (cohort_a >> 24) { cohort_a } else { cohort_b };
-    let lamina = (phenotype >> 12) & 7;
-    let habit = phenotype & 7;
-    let phase = Cinema__hash2(cx * 29 + 5, cz * 83 + 17) * 256;
-    let top = max(6, (height * (64 + habit * 16 + (seed >> 1) + (macro_clump >> 3))) >> 8);
-    let aa = (wx & 63) - 6 - ((Cinema__hash2(cx * 139 + 13, cz * 67 + 29) * 52) >> 8);
-    let bb = (wz & 63) - 6 - ((Cinema__hash2(cx * 113 + 41, cz * 97 + 7) * 52) >> 8);
-    // Committed physical flow-bent reed lean from recent watershed current (springs back over bounded time!)
-    let rb = reed_bend[j];
-    let bend_x = (rb & 255) - 128;
-    let bend_z = ((rb >> 8) & 255) - 128;
-    let sway = ((h * (Valley__wind_x[j] + 24)) >> 12) + ((h * bend_x) >> 8);
-    let drift = ((0 - h * Valley__wind_z[j]) >> 12) + ((h * bend_z) >> 8);
-    let lean = (h * ((seed & 31) - 15)) >> 6;
-    let sine = View__sine(phase);
-    let cosine = View__sine(phase + 16384);
-    let a = (((aa - sway) * cosine + (bb - drift) * sine) >> 12) - lean;
-    let b = ((bb - drift) * cosine - (aa - sway) * sine) >> 12;
-    let stem = max(max(abs(a), abs(b)) - (if woody { 2 } else { 0 }),
-                   h - (if fronds { top >> 2 } else { top }));
-    let leaves = if fronds { pinnate(a, b, h, top, lamina, seed) } else {
-      if woody { bush(a, b, h, top, lamina, seed) } else { spray(a, b, h, top, lamina, seed, rush) }
-    };
-    let dist = max(h - top, min(stem, leaves));
-    let kind = if fronds { 5 } else { if rush { 6 } else { if woody { 7 } else { 4 } } };
-    if tuft_ok && roll < density && weight > 0 && (phenotype > 0 || water_q8 > 0) {
-      dist * 16 + kind
-    } else { 16384 }
+    if !tuft_ok || roll >= density || total <= 0 {
+      16384
+    } else {
+      let pick = (Cinema__hash2(cx * 43 + 7, cz * 59 + 19) * total) >> 8;
+      let fronds = !in_pool && pick < fern * 7;
+      let rush = water_q8 > 0 || (sedge > 0 && pick >= total - sedge * 6);
+      let woody = !in_pool && !fronds && !rush && pick < fern * 7 + shrub * 4;
+      let weight = if fronds { fern } else { if rush { max(sedge, grass) } else { if woody { shrub }
+                 else { grass } } };
+      let cohort_a = if fronds { Valley__fern_a[j] } else { if rush { Valley__sedge_a[j] }
+                   else { if woody { Valley__shrub_a[j] } else { Valley__grass_a[j] } } };
+      let cohort_b = if fronds { Valley__fern_b[j] } else { if rush { Valley__sedge_b[j] }
+                   else { if woody { Valley__shrub_b[j] } else { Valley__grass_b[j] } } };
+      let seed = Cinema__hash2(cx * 71 + 11, cz * 37 + 23);
+      let phenotype = if (seed * max(1, weight)) >> 8 < (cohort_a >> 24) { cohort_a } else { cohort_b };
+      if weight <= 0 || (phenotype <= 0 && grass <= 0 && water_q8 <= 0) {
+        16384
+      } else {
+        let height = if fronds { 48 + min(92, fern * 5) } else {
+          if woody { 54 + min(156, shrub * 6) } else { if rush { 34 + min(88, sedge * 3) }
+          else { 24 + min(58, grass * 2) } } };
+        let lamina = if phenotype > 0 { (phenotype >> 12) & 7 } else { 3 };
+        let habit = if phenotype > 0 { phenotype & 7 } else { 3 };
+        let phase = Cinema__hash2(cx * 29 + 5, cz * 83 + 17) * 256;
+        let top = max(6, (height * (64 + habit * 16 + (seed >> 1) + (macro_clump >> 3))) >> 8);
+        let aa = (wx & 63) - 6 - ((Cinema__hash2(cx * 139 + 13, cz * 67 + 29) * 52) >> 8);
+        let bb = (wz & 63) - 6 - ((Cinema__hash2(cx * 113 + 41, cz * 97 + 7) * 52) >> 8);
+        // Committed physical flow-bent reed lean from recent watershed current (springs back over bounded time!)
+        let rb = reed_bend[j];
+        let bend_x = (rb & 255) - 128;
+        let bend_z = ((rb >> 8) & 255) - 128;
+        let sway = ((h * (Valley__wind_x[j] + 24)) >> 12) + ((h * bend_x) >> 8);
+        let drift = ((0 - h * Valley__wind_z[j]) >> 12) + ((h * bend_z) >> 8);
+        let lean = (h * ((seed & 31) - 15)) >> 6;
+        let sine = View__sine(phase);
+        let cosine = View__sine(phase + 16384);
+        let a = (((aa - sway) * cosine + (bb - drift) * sine) >> 12) - lean;
+        let b = ((bb - drift) * cosine - (aa - sway) * sine) >> 12;
+        let stem = max(max(abs(a), abs(b)) - (if woody { 2 } else { 0 }),
+                       h - (if fronds { top >> 2 } else { top }));
+        let leaves = if fronds { pinnate(a, b, h, top, lamina, seed) } else {
+          if woody { bush(a, b, h, top, lamina, seed) } else { spray(a, b, h, top, lamina, seed, rush) }
+        };
+        let dist = max(h - top, min(stem, leaves));
+        let kind = if fronds { 5 } else { if rush { 6 } else { if woody { 7 } else { 4 } } };
+        dist * 16 + kind
+      }
+    }
   }
 
   // Per-cell Voronoi tree scatter across ALL forest cells (breaks foreground grid rows cleanly!).
@@ -1145,6 +1164,14 @@ world BrowserWalk {
   // wind sway, exposed root flares, and drowned-snag exclusion in submerged channels).
   step whorl(x:i32,h:i32,z:i32,canopy:i32,seed:i32,genome:i32,fir:bool,extent:i32,
              pruned_mask:i32,leaf_dens:i32)->i32 {
+    let rad_c = norm2(x, z);
+    let oct = (if x >= 0 { 1 } else { 0 }) | (if z >= 0 { 2 } else { 0 }) | (if abs(x) > abs(z) { 4 } else { 0 });
+    let lower_jit = ((oct * 19 + seed * 11) & 47) - 24;
+    let lower = if fir { max(20, ((canopy * 3) >> 5) + lower_jit - (rad_c >> 3)) }
+                else { (canopy * (28 + (genome & 15))) >> 8 };
+    let cone_r = extent;
+    if h < lower || h >= canopy - 10 || leaf_dens <= 0 { 8192 }
+    else { if fir && rad_c > cone_r + 68 { ((rad_c - cone_r - 56) << 2) + 3 } else {
     let w_a = abs(((x * 3 + z * 2 + seed * 17) & 511) - 256) - 128;
     let w_b = abs(((x * 4 - h * 3 - z * 5 + seed * 29) & 511) - 256) - 128;
     let s_billow = (w_a + w_b) >> 1;
@@ -1154,52 +1181,43 @@ world BrowserWalk {
     let ruff = ((s_billow * 5) >> 3) + (s_tuft >> 1) + (clump_macro >> 2) + (clump_fine >> 4);
     let hole = (s_tuft + (clump_macro >> 2) - 42) >> 1;
     // Lower-crown octant self-pruning strictly from committed Valley__crown_dna pruned_mask!
-    let oct = (if x >= 0 { 1 } else { 0 }) | (if z >= 0 { 2 } else { 0 }) | (if abs(x) > abs(z) { 4 } else { 0 });
     let oct_pruned = ((pruned_mask >> oct) & 1) != 0;
-    let rad_c = norm2(x, z);
-    let lower_jit = ((oct * 19 + seed * 11) & 47) - 24;
-    let lower = if fir { max(24, ((canopy * 3) >> 4) + lower_jit - (rad_c >> 3)) }
-                else { (canopy * (28 + (genome & 15))) >> 8 };
-    if h < lower || h >= canopy - 10 || leaf_dens <= 0 { 8192 } else {
-      if fir {
-        // Organic phyllotactic spiral-staggered drooping Nordic spruce silhouette
-        // (eliminates BOTH stacked horizontal plates AND flat horizontal lampshade bottom cutoff!).
-        let h_stagger = ((oct * 23 + (seed * 7)) & 63) + (clump_macro >> 2);
-        let h_eff = h + h_stagger;
-        let level = h_eff >> 6;
-        let y = h_eff & 63;
-        let phase = seed * 1083 + level * 25131 + oct * 3571;
-        let sine = View__sine(phase);
-        let cosine = View__sine(phase + 16384);
-        let angle = ((x * sine + z * cosine) >> 12);
-        let along = abs(angle);
-        let across = (x * cosine - z * sine) >> 12;
-        let along2 = abs(across);
-        let use_b = along2 > along;
-        let r_along = if use_b { along2 } else { along };
-        let r_across = if use_b { angle } else { across };
-        let ordinal = (level * 139 + seed * 3 + oct * 37 + (if angle < 0 { 101 } else { 0 }) + (if use_b { 53 } else { 0 })) & 255;
-        // Asymmetric irregular sweeping bough reach + natural spire taper toward leader tip
-        let spire_w = clamp(((canopy - h) * 288) / max(1, canopy), 18, 256);
-        let skirt_taper = clamp(((h - lower) * 4) + 128, 128, 256);
-        let base_span = clamp(((((extent * spire_w) >> 8) * skirt_taper) >> 8) + ((ordinal & 127) - 44), 34, 420);
+    if fir {
+        // Open asymmetric conical Pacific Northwest Sitka/Norway spruce silhouette:
+        // Monotonic flared pyramidal taper + widely-spaced (128-unit) phyllotactic drooping boughs
+        // with genuine sky gaps between tiers (ZERO flat-sided vertical cylinder or cigar!).
+        let h_stagger = ((oct * 37 + seed * 13) & 127) + (clump_macro >> 2);
+        let h_a = h + h_stagger;
+        let lvl_a = h_a >> 7;
+        let y_a = h_a & 127;
+        let ph_a = seed * 1083 + lvl_a * 25031 + oct * 3571;
+        let s_a = View__sine(ph_a);
+        let c_a = View__sine(ph_a + 16384);
+        let ang_a = (x * s_a + z * c_a) >> 12;
+        let acr_a = (x * c_a - z * s_a) >> 12;
+        let use_a = abs(acr_a) > abs(ang_a);
+        let ra_along = if use_a { abs(acr_a) } else { abs(ang_a) };
+        let ra_across = if use_a { ang_a } else { acr_a };
+        let ord_a = (lvl_a * 139 + seed * 3 + oct * 37 + (if ang_a < 0 { 101 } else { 0 }) + (if use_a { 53 } else { 0 })) & 255;
+        let span_a_raw = clamp(cone_r + (((ord_a & 95) - 34) * max(32, cone_r) >> 8), 18, 390);
         let pruned = oct_pruned && h < (canopy * 5) >> 4;
-        let span = if pruned { min(base_span, 52) } else { base_span };
-        // Graceful drooping outer spruce skirts with upward upturned outer tips
-        let droop = ((r_along * r_along) >> 10) - ((r_along * 3) >> 4);
-        let twig_y = y - 32 + droop + ((r_across * ((ordinal & 15) - 7)) >> 5);
-        let branch = max(r_along - span, max(abs(r_across), abs(twig_y)) - clamp((span - r_along) >> 4, 2, 10));
+        let span_a = if pruned { min(span_a_raw, 44) } else { span_a_raw };
+        // Graceful snow-weight droop curving slightly up at sunlit outer needle tips
+        let droop_a = ((ra_along * ra_along) >> 9) - ((ra_along * 5) >> 4);
+        let ty_a = y_a - 64 + droop_a + ((ra_across * ((ord_a & 15) - 7)) >> 5);
+        let branch = max(ra_along - span_a, max(abs(ra_across), abs(ty_a)) - clamp((span_a - ra_along) >> 4, 2, 9));
         if pruned {
           (branch << 2) + 2
         } else {
-          // Organic scalloped conical needle-cluster envelope feathered cleanly to trunk at lower skirt
-          // so ONLY irregular staggered drooping boughs hang at the bottom edge (ZERO flat lampshade cut!).
-          let base_open = clamp((92 - (h - lower)) * 3, 0, 260);
-          let cone_env = rad_c - clamp(((extent * spire_w) >> 8) + (ruff >> 1) - 18 - base_open, 0, 340);
-          let taper = clamp(((span - r_along) * 64) / max(1, span) + 22, 14, 76);
-          let bough_pad = max(max(abs(twig_y - 2) + (ruff >> 2) - 24, abs(r_across) - taper + (ruff >> 2)),
-                              r_along - span + (ruff >> 2));
-          let crown = min(bough_pad, max(cone_env, (s_billow >> 2) - 14));
+          // Airy drooping needle-plume boughs with real 60%+ vertical sky gaps between tiers,
+          // paired with a slender tapered inner core hugging the trunk (ZERO solid cigar!).
+          let thick_a = clamp(24 - (ra_along >> 4), 10, 24);
+          let width_a = clamp(((span_a - ra_along) * 84) / max(1, span_a) + 20, 12, 86);
+          let pad_a = max(max(abs(ty_a) + (ruff >> 2) - thick_a, abs(ra_across) - width_a + (ruff >> 2)),
+                          ra_along - span_a + (ruff >> 2));
+          let core_r = clamp((cone_r >> 2) + 10 + (clump_macro >> 3) - clamp(64 - (h - lower), 0, 48), 6, 76);
+          let inner_core = max(rad_c - core_r, (s_billow >> 2) - 10);
+          let crown = min(pad_a, inner_core);
           min((branch << 2) + 2, (max(crown, hole) << 2) + 3)
         }
       } else {
@@ -1219,7 +1237,7 @@ world BrowserWalk {
           (max(crown, hole) << 2) + 3
         }
       }
-    }
+    } }
   }
 
   // Unified Palubicki / Pipe-Model biological skeleton consuming committed Valley__crown_dna,
@@ -1283,17 +1301,22 @@ world BrowserWalk {
       max(((0 - h - 16) << 2) | 2, (bark << 2) + 2)
     } else {
       let broad = min(400, canopy * (64 + ((genome >> 11) & 15)) >> 8);
-      let extent = if fir { min(420, (canopy - h) * 9 >> 4) } else { broad - (abs(h - (canopy * 5 >> 3)) >> 3) };
-      let near = max(max(norm2(u, v) - extent - 140, (canopy >> 3) - h), h - canopy);
+      let extent = if fir {
+        let tt = clamp(((canopy - h) * 256) / max(1, canopy), 0, 256);
+        let base_r = clamp((canopy * 52) >> 8, 130, 340);
+        let flare = 152 + ((tt * 104) >> 8);
+        clamp(((((base_r * tt) >> 8) * flare) >> 8) + 8, 12, 360)
+      } else { broad - (abs(h - (canopy * 5 >> 3)) >> 3) };
+      let near = max(max(norm2(u, v) - extent - (if fir { 68 } else { 140 }), (canopy >> 4) - h), h - canopy);
       let bough = repeat(max: 1, gate = if near < 18 && h <= canopy { 0 } else { -1 }) {
         if gate >= 0 { whorl(u, h, v, canopy, seed, genome, fir, extent, pruned_mask, leaf_dens) }
         else { gate }
       };
       let cluster = if near < 18 && h <= canopy { bough } else { (max(10, near) << 2) + 3 };
       let above = clamp(h - canopy, 0, 8192);
-      let canopy_gap = (canopy >> 3) - h;
+      let canopy_gap = (canopy >> 4) - h;
       let skip = if h > canopy { max(above, 4) } else {
-        if h < (canopy >> 3) { max(4, canopy_gap) } else { max(12, near) } };
+        if h < (canopy >> 4) { max(4, canopy_gap) } else { max(12, near) } };
       let distance = min((bark << 2) + 2, min(cluster, (skip << 2) + 3));
       max(((0 - h - 16) << 2) | 2, distance)
     }
@@ -1362,12 +1385,23 @@ world BrowserWalk {
     let j = index_at(anchor,u+v*64);
     let ax = gx-(u<<10);
     let az = gz-(v<<10);
-    let a=clamp(gx>>10,0,62)+clamp(gz>>10,0,62)*64;
+    let m_fade = clamp((59500 - gz) >> 2, 0, 256);
+    let a_wx = if m_fade <= 0 { gx } else {
+      let tx1 = abs((((gz >> 1) + (gx >> 2)) & 1023) - 512) - 256;
+      let tx2 = abs(((gz - (gx >> 1)) & 1023) - 512) - 256;
+      clamp(gx + ((((tx1 * 3 + tx2) >> 3) * m_fade) >> 8), 512, 64511)
+    };
+    let a_wz = if m_fade <= 0 { gz } else {
+      let tz1 = abs((((gx >> 1) - (gz >> 2)) & 1023) - 512) - 256;
+      let tz2 = abs(((gx + (gz >> 1)) & 1023) - 512) - 256;
+      clamp(gz + ((((tz1 * 3 + tz2) >> 3) * m_fade) >> 8), 512, 64511)
+    };
+    let a=clamp(a_wx>>10,0,62)+clamp(a_wz>>10,0,62)*64;
     let g0=surface_height[index_at(anchor,a)];
     let g1=surface_height[index_at(anchor,a+1)];
     let g2=surface_height[index_at(anchor,a+64)];
     let g3=surface_height[index_at(anchor,a+65)];
-    let ground=bilerp(g0,g1,g2,g3,gx&1023,gz&1023);
+    let ground=bilerp(g0,g1,g2,g3,a_wx&1023,a_wz&1023);
     let base_gap = y - ground;
     // Conservative free-surface bound from 4 cell corners (never clips deep lakes > 96, skips dry cells at 0 cost!)
     let w0 = Valley__water[index_at(anchor, a)];
@@ -1376,7 +1410,7 @@ world BrowserWalk {
     let w3 = Valley__water[index_at(anchor, a + 65)];
     let w_max = max(max(w0, w1), max(w2, w3));
     let water_raw = repeat(max: 1, gate = if w_max > 0 && base_gap < w_max + 24 { 0 } else { -1 }) {
-      if gate >= 0 { water_above_exact(g0, g1, g2, g3, w0, w1, w2, w3, gx & 1023, gz & 1023, ground) } else { gate }
+      if gate >= 0 { water_above_exact(g0, g1, g2, g3, w0, w1, w2, w3, a_wx & 1023, a_wz & 1023, ground) } else { gate }
     };
     let water_q8 = if w_max > 0 && base_gap < w_max + 24 { water_raw } else { 0 };
     let bed = Valley__rock[j]+Valley__soil[j]-Valley__datum();
@@ -1429,7 +1463,7 @@ world BrowserWalk {
     let ex = if sx == 0 { 65536 } else { (abs(sx)*512-sx*ax+255)>>8 };
     let ez = if sz == 0 { 65536 } else { (abs(sz)*512-sz*az+255)>>8 };
     let edge = min(ex,ez);
-    let min_step = if t > 6000 { 48 } else { if t > 2400 { 16 } else { if t > 900 { 8 } else { 4 } } };
+    let min_step = if t > 4000 { 48 } else { if t > 1600 { 20 } else { if t > 750 { 10 } else { 4 } } };
     let safe_gap = if base_gap > 160 && woody > 64 { gap } else { (gap * 3) >> 2 };
     let spacing = max(min_step, min(edge, safe_gap));
     let part = if woody <= 2 { tree&3 }
@@ -1527,8 +1561,8 @@ world BrowserWalk {
     let h_e=relief(anchor,min(64511,gx+256),gz);
     let h_s=relief(anchor,gx,min(64511,gz+256));
     let h_n=relief(anchor,gx,max(0,gz-256));
-    let mx=(Cinema__vnoise2_q8(gx<<1,gz<<1)-128)>>4;
-    let mz=(Cinema__vnoise2_q8((gx<<1)+97,(gz<<1)+53)-128)>>4;
+    let mx=((Cinema__vnoise2_q8(gx<<1,gz<<1)-128)>>3) + ((Cinema__vnoise2_q8(gx<<2,gz<<2)-128)>>4);
+    let mz=((Cinema__vnoise2_q8((gx<<1)+97,(gz<<1)+53)-128)>>3) + ((Cinema__vnoise2_q8((gx<<2)+41,(gz<<2)+89)-128)>>4);
     let sx=((h_w-h_e)>>1) + mx;
     let sz=((h_s-h_n)>>1) + mz;
     let len=max(1,Cinema__isqrt16(sx*sx+sz*sz+65536));
@@ -1605,13 +1639,15 @@ world BrowserWalk {
   step @snapshot bank(anchor:idx<Valley__Cell>,j:idx<Valley__Cell>,earth:idx<Soil__Texel>,stone:idx<Rock__Texel>,
                       gx:i32,gz:i32,sub_w:i32,dir:i32)->i32 {
     let dry_w=256 - clamp(sub_w, 0, 256);
-    let cell=clamp(gx>>10,0,62)+clamp(gz>>10,0,62)*64;
+    let b_wx=shore_wx(gx, gz);
+    let b_wz=shore_wz(gx, gz);
+    let cell=clamp(b_wx>>10,0,62)+clamp(b_wz>>10,0,62)*64;
     let i0=index_at(j,cell);
     let i1=index_at(j,cell+1);
     let i2=index_at(j,cell+64);
     let i3=index_at(j,cell+65);
-    let tx=gx&1023;
-    let tz=gz&1023;
+    let tx=b_wx&1023;
+    let tz=b_wz&1023;
     let cover=(bilerp(turf_area(i0),turf_area(i1),turf_area(i2),turf_area(i3),tx,tz) * dry_w) >> 8;
     let deposit=bilerp(layer(i0),layer(i1),layer(i2),layer(i3),tx,tz);
     let porous=bilerp(clay(i0),clay(i1),clay(i2),clay(i3),tx,tz);
@@ -1671,15 +1707,24 @@ world BrowserWalk {
     // Expose stratified dark granite scree ONLY on genuinely steep faces!
     let rock_mix=clamp(max(220-loam*7, (steep*5)>>2)+((tile)>>2)-24,0,240);
     let dry=mix_rgb(bed_shingle,b,rock_mix);
-    // Rich multi-layered Nordic meadow tapestry: emerald moss, sunlit golden-olive grass,
-    // highland heather, russet leaf litter, and committed acidic pine-needle conifer duff rings!
-    let moss_col=rgb(44+(fbm_mid>>3),88+(fbm_mid>>2),28+(fbm_macro>>4));
-    let meadow_col=rgb(84+(fbm_detail>>3),102+(fbm_mid>>3),36+(fbm_macro>>4));
-    let heather_col=rgb(78+(fbm_macro>>3),70+(fbm_mid>>4),46+(fbm_mid>>4));
-    let litter_col=rgb(98+(fbm_mid>>3),66+(fbm_macro>>4),38+(fbm_mid>>4));
+    // Rich multi-layered Nordic meadow tapestry: crisp high-frequency grass-blade micro-grain,
+    // emerald moss tussocks, clover/wildflower flecks, highland heather, leaf litter & conifer duff!
+    // Organic non-ridged fBm drift dissolves 4m bilinear turf_area squares (ZERO ridge contour rings!).
+    let fine_blade=Cinema__vnoise2_q8((gx << 2) + (fbm_mid >> 1), (gz << 2) - (fbm_detail >> 1));
+    let blade_speck=Cinema__hash2((gx + (fbm_mid >> 2)) >> 1, (gz - (fbm_detail >> 2)) >> 1);
+    let blade_lift=((fine_blade - 128) >> 3) + ((blade_speck - 128) >> 4);
+    let clover_h=Cinema__hash2((gx + (fbm_mid >> 2)) >> 2, (gz - (fbm_detail >> 2)) >> 2);
+    let veg_drift=clamp(cover + ((fbm_macro - 128) * 3 >> 1) + ((fbm_mid - 128) >> 1), 0, 256);
+    let moss_col=rgb(40+(fbm_mid>>3)+blade_lift,84+(fbm_mid>>2)+blade_lift,26+(fbm_macro>>4)+(blade_lift>>1));
+    let meadow_col=rgb(78+(fbm_detail>>3)+blade_lift,100+(fbm_mid>>3)+blade_lift,34+(fbm_macro>>4)+(blade_lift>>1));
+    let heather_col=rgb(76+(fbm_macro>>3)+(blade_lift>>1),68+(fbm_mid>>4)+(blade_lift>>1),44+(fbm_mid>>4));
+    let litter_col=rgb(96+(fbm_mid>>3),64+(fbm_macro>>4),36+(fbm_mid>>4));
     let duff_col=rgb(88+(fbm_detail>>3),50+(fbm_mid>>4),28+(fbm_macro>>5));
-    let turf_blend=mix_rgb(meadow_col,moss_col,clamp(cover+(fbm_macro>>1)-28,0,256));
-    let ground_veg=mix_rgb(turf_blend,heather_col,clamp((fbm_detail-132)*2,0,136));
+    let turf_blend=mix_rgb(meadow_col,moss_col,veg_drift);
+    let clover_w=if dry_w > 64 && clover_h > 236 && veg_drift > 96 { clamp((clover_h - 236) * 8, 0, 140) } else { 0 };
+    let clover_col=if (clover_h & 1) == 0 { rgb(148, 152, 88) } else { rgb(172, 168, 128) };
+    let with_clover=mix_rgb(turf_blend, clover_col, clover_w);
+    let ground_veg=mix_rgb(with_clover,heather_col,clamp((fbm_detail-132)*2,0,128));
     let forest_lit=mix_rgb(ground_veg,litter_col,clamp(((leaf_cov*3)>>2) + (s_litter>>2),0,172));
     // Committed pine-needle conifer duff ring displaces bright turf cleanly beneath conifers!
     let duff_w=(clamp((duff_b * 232) >> 8, 0, 224) * dry_w) >> 8;
@@ -1694,7 +1739,7 @@ world BrowserWalk {
     let forest_floor=mix_rgb(with_debris,rgb(76,56,38),root_rib);
     // Lush sweeping hillside grass/moss/heather tapestry (blends continuously to 0 under deep water!)
     let slope_soft=clamp(256 - ((steep*5)>>2), 28, 256);
-    let upland_cover=(clamp(max(cover, (slope_soft * clamp(148 + ((fbm_macro-112)), 96, 248)) >> 8), 0, 248) * dry_w) >> 8;
+    let upland_cover=(clamp(max(cover, (slope_soft * clamp(168 + ((fbm_macro-120)), 112, 248)) >> 8), 0, 248) * dry_w) >> 8;
     let base=mix_rgb(dry,forest_floor,upland_cover);
     // Terrain-consistent bilinear waterline, thin-film dielectric wetting & committed flood-history damp/wrack bands
     // (ZERO desynced meander shift and ZERO 4m rectangular cell snaps!).
@@ -1875,15 +1920,17 @@ world BrowserWalk {
         blend_energy((a>>16)&255,(b>>16)&255,t))
   }
 
-  // Free surface height for reflections & capillary meniscus (100% consistent with terrain (gx, gz)!).
+  // Free surface height for reflections & capillary meniscus (100% bed+water-consistent at (wx, wz)!).
   step @snapshot free_surface(anchor:idx<Valley__Cell>,gx:i32,gz:i32)->i32 {
-    let a=clamp(gx>>10,0,62)+clamp(gz>>10,0,62)*64;
+    let wx=shore_wx(gx, gz);
+    let wz=shore_wz(gx, gz);
+    let a=clamp(wx>>10,0,62)+clamp(wz>>10,0,62)*64;
     let b0=surface_height[index_at(anchor,a)];
     let b1=surface_height[index_at(anchor,a+1)];
     let b2=surface_height[index_at(anchor,a+64)];
     let b3=surface_height[index_at(anchor,a+65)];
-    let bed=bilerp(b0,b1,b2,b3,gx&1023,gz&1023);
-    bed+water_above(anchor,a,gx&1023,gz&1023,b0,b1,b2,b3,bed)
+    let bed=bilerp(b0,b1,b2,b3,wx&1023,wz&1023);
+    bed+water_above(anchor,a,wx&1023,wz&1023,b0,b1,b2,b3,bed)
   }
 
   // Anti-aliased flow-advected anisotropic capillary + gravity wave interference.
@@ -1981,14 +2028,16 @@ world BrowserWalk {
     let gx=x+28109;
     let gz=61952-z;
     let j=index_at(anchor,((gx+512)>>10)+(((gz+512)>>10)<<6));
-    // Bilinear cell corners for ALL water-quality columns (ZERO 4m rectangular seams!)
-    let wc=clamp(gx>>10,0,62)+clamp(gz>>10,0,62)*64;
+    // Bilinear cell corners at shared bed+water-consistent (wx, wz) (ZERO 4m rectangular seams!)
+    let w_wx=shore_wx(gx, gz);
+    let w_wz=shore_wz(gx, gz);
+    let wc=clamp(w_wx>>10,0,62)+clamp(w_wz>>10,0,62)*64;
     let w0=index_at(anchor,wc);
     let w1=index_at(anchor,wc+1);
     let w2=index_at(anchor,wc+64);
     let w3=index_at(anchor,wc+65);
-    let wtx=gx&1023;
-    let wtz=gz&1023;
+    let wtx=w_wx&1023;
+    let wtz=w_wz&1023;
     let film=bilerp(Valley__surface_film[w0],Valley__surface_film[w1],Valley__surface_film[w2],Valley__surface_film[w3],wtx,wtz);
     let f_speed=bilerp(Valley__flow_speed[w0],Valley__flow_speed[w1],Valley__flow_speed[w2],Valley__flow_speed[w3],wtx,wtz);
     let tannin_b=bilerp(Valley__dissolved_tannin[w0],Valley__dissolved_tannin[w1],Valley__dissolved_tannin[w2],Valley__dissolved_tannin[w3],wtx,wtz);
