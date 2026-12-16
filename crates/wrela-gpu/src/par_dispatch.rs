@@ -86,15 +86,6 @@ pub struct StencilBenchReport {
     pub gpu_poly_tiled_state_hash: u64,
 }
 
-/// Exact little-endian FNV-1a 64-bit hash over `u32` words.
-pub fn hash_u32_words(words: &[u32]) -> u64 {
-    let mut bytes = Vec::with_capacity(words.len() * 4);
-    for &w in words {
-        bytes.extend_from_slice(&w.to_le_bytes());
-    }
-    fnv1a_64(&bytes)
-}
-
 /// Exact little-endian FNV-1a 64-bit hash over `i32` grid cells.
 pub fn hash_i32_grid(grid: &[i32]) -> u64 {
     let mut bytes = Vec::with_capacity(grid.len() * 4);

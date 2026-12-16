@@ -404,7 +404,6 @@ pub struct WrelaGpuHost {
     audit_report: WgslAuditReport,
     seg_state: wgpu::Buffer,
     seg_input: wgpu::Buffer,
-    seg_table: wgpu::Buffer,
     seg_output: wgpu::Buffer,
     seg_eval: wgpu::Buffer,
     seg_scratch: wgpu::Buffer,
@@ -595,7 +594,6 @@ impl WrelaGpuHost {
             audit_report,
             seg_state,
             seg_input,
-            seg_table,
             seg_output,
             seg_eval,
             seg_scratch,
@@ -623,18 +621,6 @@ impl WrelaGpuHost {
 
     pub fn layout(&self) -> MemoryLayout {
         self.layout
-    }
-
-    pub fn state_buffer(&self) -> &wgpu::Buffer {
-        &self.seg_state
-    }
-
-    /// Write baked `table` bytes into GPU VRAM (pads to `layout.table_bytes`).
-    pub fn write_table(&self, bytes: &[u8]) {
-        let mut padded = vec![0u8; self.layout.table_bytes as usize];
-        let n = bytes.len().min(padded.len());
-        padded[..n].copy_from_slice(&bytes[..n]);
-        self.ctx.queue.write_buffer(&self.seg_table, 0, &padded);
     }
 
     /// Write initial `state` segment bytes into GPU VRAM (pads to `layout.state_bytes`).
@@ -790,11 +776,6 @@ impl WrelaGpuHost {
     /// Read back `output` segment bytes (for verification/parity tests).
     pub fn read_output_bytes(&self) -> Result<Vec<u8>, GpuError> {
         read_gpu_buffer(&self.ctx.device, &self.ctx.queue, &self.seg_output, self.layout.output_bytes as u64)
-    }
-
-    /// Read back `state` segment bytes (for verification/parity tests).
-    pub fn read_state_bytes(&self) -> Result<Vec<u8>, GpuError> {
-        read_gpu_buffer(&self.ctx.device, &self.ctx.queue, &self.seg_state, self.layout.state_bytes as u64)
     }
 
     /// Run a real multi-workgroup parallel `tier-l` column + 3D SDF `DefectM`

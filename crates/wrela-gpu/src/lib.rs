@@ -28,16 +28,16 @@ pub use host::{
     WrelaGpuHost,
 };
 pub use mind_gpu::{
-    dense_matvec_cpu_ref, moe_topk_matvec_cpu_ref, pack_all_experts_i8_row_major,
-    pack_expert_i8_row_major, AgentSlabSpec, AgentWeightSlab, MindGpuBenchReport, MindGpuEngine,
-    MoeTopKRoute, MIND_K_LANES, MIND_MAX_TOP_K, MIND_MOE_MATVEC_WGSL, MIND_ROWS_PER_WG,
+    dense_matvec_cpu_ref, eprop_outer_update_cpu_ref, moe_topk_matvec_cpu_ref,
+    pack_all_experts_i8_row_major, pack_expert_i8_row_major, AgentSlabSpec, AgentWeightSlab,
+    EpropUpdateConfig, MindGpuBenchReport, MindGpuEngine, MindGpuUpdateBenchReport, MoeTopKRoute,
+    MIND_EPROP_UPDATE_WGSL, MIND_K_LANES, MIND_MAX_TOP_K, MIND_MOE_MATVEC_WGSL, MIND_ROWS_PER_WG,
     MIND_TILE_K,
 };
 pub use par_dispatch::{
     benchmark_3d_stencil_gpu, emit_untiled_stencil_wgsl, eval_stencil_seq_cpu,
-    execute_par_schedule, hash_i32_grid, hash_u32_words, run_pingpong_stencil_wgsl,
-    run_pingpong_stencil_wgsl_3d, ParPassSpec, ParScheduleResult, StencilBenchReport,
-    StencilRunResult,
+    execute_par_schedule, hash_i32_grid, run_pingpong_stencil_wgsl, run_pingpong_stencil_wgsl_3d,
+    ParPassSpec, ParScheduleResult, StencilBenchReport, StencilRunResult,
 };
 pub use sdf_observe::{
     PerceptualSdfConfig, PerceptualSdfPipeline, PerceptualSdfReport, UPSCALER_MAX_WEIGHT_BYTES,

@@ -826,8 +826,8 @@ impl PerceptualSdfPipeline {
             ],
         });
 
-        let tiles_x = (self.cfg.base_width + 7) / 8;
-        let tiles_y = (self.cfg.base_height + 7) / 8;
+        let tiles_x = self.cfg.base_width.div_ceil(8);
+        let tiles_y = self.cfg.base_height.div_ceil(8);
         let total_tiles = tiles_x * tiles_y;
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -836,7 +836,7 @@ impl PerceptualSdfPipeline {
             });
             pass.set_pipeline(&self.dirty_pipeline);
             pass.set_bind_group(0, &bg, &[]);
-            pass.dispatch_workgroups((total_tiles + 63) / 64, 1, 1);
+            pass.dispatch_workgroups(total_tiles.div_ceil(64), 1, 1);
         }
 
         {
@@ -851,8 +851,8 @@ impl PerceptualSdfPipeline {
 
         let out_w = self.cfg.base_width * scale;
         let out_h = self.cfg.base_height * scale;
-        let wg_out_x = (out_w + 7) / 8;
-        let wg_out_y = (out_h + 7) / 8;
+        let wg_out_x = out_w.div_ceil(8);
+        let wg_out_y = out_h.div_ceil(8);
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("wrela-obs-upscale-4k-pass"),
@@ -909,8 +909,8 @@ impl PerceptualSdfPipeline {
 
     /// Test/inspection helper: read back live `tile_dirty_flags` from GPU.
     pub fn read_tile_dirty_flags(&self) -> Result<Vec<u32>, GpuError> {
-        let tiles_x = (self.cfg.base_width + 7) / 8;
-        let tiles_y = (self.cfg.base_height + 7) / 8;
+        let tiles_x = self.cfg.base_width.div_ceil(8);
+        let tiles_y = self.cfg.base_height.div_ceil(8);
         let n = (tiles_x * tiles_y) as usize;
         let byte_len = ((n * 4) as u64).max(16);
         let staging = self.ctx.device.create_buffer(&wgpu::BufferDescriptor {
