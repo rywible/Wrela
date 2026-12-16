@@ -38,6 +38,7 @@ pub mod poly_tile;
 pub mod rvsdg;
 pub mod sheaf_mera;
 pub mod speculative;
+pub mod ssm_jepa_miner;
 pub mod superopt;
 
 pub use bench::{

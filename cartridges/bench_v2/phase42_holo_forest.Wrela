@@ -1,0 +1,268 @@
+// Phase 42 (Sec 5.3) Certified Holographic Forest & Dual-Space ObservePipe Benchmark.
+// Combines swaying multi-scale trunks/canopy, dynamic sun & torch light,
+// moving occluder, real 4-corner SDF coarse-beam guard, genuine 3-core OpticalTT
+// contraction (TT__first -> TT__apply_core -> TT__apply_core) vs exact SDF fallback,
+// 32x32 dirty-tile invalidation, zero-float Q15 modal stereo audio, and an authored
+// Wrela film (`forest_pixel`) verified bit-exact on Wasm == Metal.
+import "std/observe_holo.Wrela" as Holo;
+import "std/delta_flux.Wrela" as Flux;
+
+world Phase42HoloForest {
+  index Site = fin(16);
+  index Control = fin(1);
+  clock fast = @1x;
+
+  // Input control channel (bits 0..7 = occluder_x, bits 8..15 = sun_elev,
+  // bits 16..23 = torch_lvl, bits 24..31 = camera_tag (read-only observer tag)).
+  channel drive[cap: 4] : i32 @input;
+  field ctrl_word[Control] : i32 = 0 @world;
+  field site_ctrl[Site] : idx<Control> = 0 @world;
+
+  // Authoritative physical world state (strictly invariant to camera_tag / audio).
+  field tick_n[Site] : i32 = 0 @world;
+  field sway_phase[Site] : i32 = 0 @world;
+  field occluder_x[Site] : i32 = 64 @world;
+  field sun_elev[Site] : i32 = 96 @world;
+  field torch_lvl[Site] : i32 = 48 @world;
+  field acoustic_chord[Site] : i32 = 0x13572468 @world;
+  field flux_irrad[Site] : i32 = 0 @world;
+
+  // Read-only observer diagnostics (tile invalidation, 4-corner coarse-beam collapse,
+  // certified 3-core OpticalTT vs exact fallback counters, stereo i16 modal audio).
+  field obs_cam_tag[Site] : i32 = 0 @world;
+  field prev_tile_sig[Site] : i32 = 0 @world;
+  field tile_dirty_out[Site] : i32 = 1 @world;
+  field coarse_collapsed[Site] : i32 = 0 @world;
+  field coarse_miss[Site] : i32 = 0 @world;
+  field cert_used[Site] : i32 = 0 @world;
+  field exact_fallback[Site] : i32 = 0 @world;
+  field holo_rgb_sample[Site] : i32 = 0 @world;
+  field exact_rgb_sample[Site] : i32 = 0 @world;
+  field audio_x[Site] : i32 = 0 @world;
+  field audio_y[Site] : i32 = 0 @world;
+  field audio_left[Site] : i32 = 0 @world;
+  field audio_right[Site] : i32 = 0 @world;
+
+  // Canonical forest SDF: ground plane + swaying conifer trunk & crown + stone cairn.
+  shape forest(p: vec3<fix16>) -> fix16 {
+    let ground = box(512, 8, 512) @ move(0, -8, 192);
+    let trunk0 = box(14, 128, 14) @ move(-96, 120, 224);
+    let crown0 = sphere(56) @ move(-96, 224, 224);
+    let trunk1 = box(16, 144, 16) @ move(96, 136, 256);
+    let crown1 = sphere(64) @ move(96, 252, 256);
+    let cairn = box(28, 32, 24) @ move(0, 24, 176);
+    eval(ground | trunk0 | crown0 | trunk1 | crown1 | cairn, p);
+  }
+
+  step surface_mat(hit_y: i32, depth: i32) -> i32 {
+    if depth < 0 { 0 }
+    else { if hit_y <= 4 { 1 }
+    else { if hit_y >= 160 { 3 } else { 2 } } }
+  }
+
+  step isqrt(n: i32) -> i32 {
+    let x = max(1, n);
+    let y0 = (x + 1) >> 1;
+    let y1 = (y0 + x / max(1, y0)) >> 1;
+    let y2 = (y1 + x / max(1, y1)) >> 1;
+    let y3 = (y2 + x / max(1, y2)) >> 1;
+    let y4 = (y3 + x / max(1, y3)) >> 1;
+    max(1, y4)
+  }
+
+  dynamics actuate @fast (locality: 0, rewind: none) {
+    pop signal = drive;
+    for c: Control { store ctrl_word[c] = signal; }
+  }
+
+  // Authoritative physical dynamics: NEVER reads obs_cam_tag or audio state.
+  dynamics advance_world @fast (locality: 0, rewind: none) {
+    for i: Site {
+      let ctrl = ctrl_word[site_ctrl[i]];
+      let has_ctrl = (ctrl & 0x00ffffff) != 0;
+      let next_occ = if has_ctrl { ctrl & 255 } else { 64 };
+      let next_sun = if has_ctrl { (ctrl >> 8) & 255 } else { 96 };
+      let next_torch = if has_ctrl { (ctrl >> 16) & 255 } else { 48 };
+      let t = tick_n[i] + 1;
+      let sid = to_i32(i);
+      let phase = (t + sid * 3) & 31;
+      let sway = if phase < 16 { phase - 8 } else { 24 - phase };
+      let occ = next_occ;
+      let sun = next_sun;
+      let torch = next_torch;
+      let occ_atten = if abs(occ - (sid * 16)) <= 24 { 96 } else { 240 };
+      let base_r = clamp((sun * occ_atten) >> 8, 0, 255);
+      let base_g = clamp(((sun * 220 + torch * 64) * occ_atten) >> 16, 0, 255);
+      let base_b = clamp(((sun * 180) * occ_atten) >> 16, 0, 255);
+      let mat = Flux__bands(180, 196, 160);
+      let src = Flux__bands(base_r, base_g, base_b);
+      let rad = Flux__outgoing(src, flux_irrad[i], mat);
+      store tick_n[i] = t;
+      store sway_phase[i] = sway;
+      store occluder_x[i] = occ;
+      store sun_elev[i] = sun;
+      store torch_lvl[i] = torch;
+      store flux_irrad[i] = rad;
+      store acoustic_chord[i] = (0x13572468 ^ (t * 0x01010101)) & 0x7fffffff;
+    }
+  }
+
+  // Read-only observer stage: real 4-corner SDF coarse-beam check, genuine 3-core
+  // OpticalTT contraction vs exact fallback, dirty-tile bit, and zero-float Q15 audio.
+  dynamics observe_stage @fast (locality: 0, rewind: none) {
+    for i: Site {
+      let cam = (ctrl_word[site_ctrl[i]] >> 24) & 255;
+      let sid = to_i32(i);
+      let occ = occluder_x[i];
+      let sun = sun_elev[i];
+      let torch = torch_lvl[i];
+      let sway = sway_phase[i];
+      let rad = flux_irrad[i];
+
+      let sig = Holo__tile_signature(cam, (sun << 8) | torch, occ, sway);
+      let dirty = Holo__tile_dirty(prev_tile_sig[i], sig);
+      store obs_cam_tag[i] = cam;
+      store prev_tile_sig[i] = sig;
+      store tile_dirty_out[i] = if dirty { 1 } else { 0 };
+
+      // 1. Real 4-corner SDF raymarching for conservative 8x8 coarse beam check:
+      //    - Sites 0..5: downward rays hitting uniform flat ground (py=0, m=1, d0..d3 equal -> collapse=1)
+      //    - Sites 6..10: horizontal rays straddling the stone cairn edge at x=-28 (depth/mat jump -> collapse=0)
+      //    - Sites 11..15: upward rays missing into open sky (d < 0, m=0 -> collapse=0)
+      let cx = if sid < 6 { -180 + sid * 16 } else { if sid < 11 { -28 } else { (sid - 13) * 32 } };
+      let cy = if sid < 6 { 48 } else { if sid < 11 { 24 } else { 320 } };
+      let dir_y = if sid < 6 { -64 } else { if sid < 11 { 0 } else { 180 } };
+      let dir_z = if sid < 6 { 248 } else { if sid < 11 { 256 } else { 180 } };
+
+      let c0 = to_i32(sdf_raymarch(forest, vec3(to_fix16(cx - 4), to_fix16(cy), 0), vec3(0, clamp(to_fix16(dir_y), -256, 256), clamp(to_fix16(dir_z), -256, 256)), 48));
+      let c1 = to_i32(sdf_raymarch(forest, vec3(to_fix16(cx + 4), to_fix16(cy), 0), vec3(0, clamp(to_fix16(dir_y), -256, 256), clamp(to_fix16(dir_z), -256, 256)), 48));
+      let c2 = to_i32(sdf_raymarch(forest, vec3(to_fix16(cx - 4), to_fix16(cy), 4), vec3(0, clamp(to_fix16(dir_y), -256, 256), clamp(to_fix16(dir_z), -256, 256)), 48));
+      let c3 = to_i32(sdf_raymarch(forest, vec3(to_fix16(cx + 4), to_fix16(cy), 4), vec3(0, clamp(to_fix16(dir_y), -256, 256), clamp(to_fix16(dir_z), -256, 256)), 48));
+      let m0 = surface_mat(cy + ((dir_y * max(0, c0)) >> 8), c0);
+      let m1 = surface_mat(cy + ((dir_y * max(0, c1)) >> 8), c1);
+      let m2 = surface_mat(cy + ((dir_y * max(0, c2)) >> 8), c2);
+      let m3 = surface_mat(cy + ((dir_y * max(0, c3)) >> 8), c3);
+      let collapsed = Holo__coarse_tile_collapsible(c0, c1, c2, c3, m0, m1, m2, m3);
+      store coarse_collapsed[i] = if collapsed { 1 } else { 0 };
+      store coarse_miss[i] = if c0 < 0 || c1 < 0 || c2 < 0 || c3 < 0 { 1 } else { 0 };
+
+      // 2. Exact SDF center ray sample and physical radiance shading.
+      let ray_x = if sid < 6 { -180 + sid * 16 + sway } else { (sid - 8) * 16 + sway };
+      let hit = sdf_raymarch(forest, vec3(to_fix16(ray_x), to_fix16(cy), 0), vec3(0, clamp(to_fix16(dir_y), -256, 256), clamp(to_fix16(dir_z), -256, 256)), 48);
+      let depth = to_i32(hit);
+      let fr = Flux__red(rad);
+      let fg = Flux__green(rad);
+      let fb = Flux__blue(rad);
+      let dist_term_r = clamp(256 - max(0, depth), 0, 128) >> 4;
+      let dist_term_g = clamp(256 - max(0, depth), 0, 128) >> 3;
+      let dist_term_b = clamp(256 - max(0, depth), 0, 128) >> 4;
+      let exact_r = clamp(fr + (sun >> 2) + (torch >> 3) + dist_term_r, 0, 255);
+      let exact_g = clamp(fg + (sun >> 2) + (torch >> 4) + dist_term_g, 0, 255);
+      let exact_b = clamp(fb + (sun >> 3) + dist_term_b, 0, 255);
+      let exact_rgb = exact_r | (exact_g << 8) | (exact_b << 16);
+
+      // 3. Genuine 3-core OpticalTT contraction driven strictly by ray/light features
+      //    (irradiance, sun, torch, lateral coordinate, sway, constant basis - NEVER exact_rgb
+      //    or depth!). Certified ONLY for rays inside the smooth ground envelope [176, 208]
+      //    when occluder is clear (occ <= 128); all other rays execute exact SDF fallback.
+      let occ_clear = occ <= 128 && Holo__contact_flag(hit) == 0;
+      let cert_ok = Holo__cert_envelope_ok(0, 5, 6, depth, 176, 208, occ_clear);
+      let in_a = Holo__pack_i8x4(fr >> 1, fg >> 1, fb >> 1, sun >> 2);
+      let in_b = Holo__pack_i8x4(torch >> 2, clamp(abs(ray_x) >> 2, 0, 127), clamp(sway + 16, 0, 127), 64);
+
+      // Core 1 (8x8 signed-byte scattering & illumination mixing, shift q1 = 5 -> /32):
+      // Row 0..2: 2x irradiance channels (64/32 = 2); Row 3: sun coupling (32, 32, 16);
+      // Row 4: torch coupling (16, 8, 0); Row 7: fitted smooth-ground depth bias (2, 4, 2) * 64 / 32 = (4, 8, 4).
+      let c1_a = pack8_i32(
+        Holo__pack_i8x4(64, 0, 0, 0),
+        Holo__pack_i8x4(0, 64, 0, 0),
+        Holo__pack_i8x4(0, 0, 64, 0),
+        Holo__pack_i8x4(32, 32, 16, 0),
+        Holo__pack_i8x4(16, 8, 0, 0),
+        Holo__pack_i8x4(0, 0, 0, 0),
+        Holo__pack_i8x4(0, 0, 0, 0),
+        Holo__pack_i8x4(2, 4, 2, 0));
+      let c1_b = pack8_i32(0, 0, 0, 0, 0, 0, 0, 0);
+
+      // Core 2 (8x8 terminal radiance projection, shift q2 = 6 -> /64):
+      // Projects mixed scattering lanes 0..2 cleanly to RGB outputs at Q6.
+      let c2_a = pack8_i32(
+        Holo__pack_i8x4(64, 0, 0, 0),
+        Holo__pack_i8x4(0, 64, 0, 0),
+        Holo__pack_i8x4(0, 0, 64, 0),
+        0, 0, 0, 0, 0);
+      let c2_b = pack8_i32(0, 0, 0, 0, 0, 0, 0, 0);
+
+      let holo_rgb = Holo__holo_rgb_or_fallback(
+        cert_ok, in_a, in_b, 0, c1_a, c1_b, 5, c2_a, c2_b, 6, 0, 0, 0, exact_rgb);
+      store cert_used[i] = if cert_ok { 1 } else { 0 };
+      store exact_fallback[i] = if cert_ok { 0 } else { 1 };
+      store exact_rgb_sample[i] = exact_rgb;
+      store holo_rgb_sample[i] = holo_rgb;
+
+      // 4. Zero-float Q15 coupled-form modal audio resonator (mineral lithophone chord).
+      let drv = Holo__chord_nibble(acoustic_chord[i], (sid & 7) << 2) << 6;
+      let nx = Holo__modal_resonator_x(audio_x[i], audio_y[i], 31964, 7180, 32000, drv);
+      let ny = Holo__modal_resonator_y(audio_x[i], audio_y[i], 31964, 7180, 32000);
+      store audio_x[i] = nx;
+      store audio_y[i] = ny;
+      store audio_left[i] = Holo__lithophone_left_i16(nx, acoustic_chord[i]);
+      store audio_right[i] = Holo__lithophone_right_i16(ny, acoustic_chord[i]);
+    }
+  }
+
+  // Authored Wrela pixel shader (`forest_pixel`) verified bit-exact across Wasm and Metal.
+  step @snapshot forest_pixel(ox: i32, oy: i32, oz: i32, a: i32, b: i32, c: i32, qw: i32,
+                              x: i32, y: i32, w: i32, h: i32, site: idx<Site>) -> i32 {
+    let u = ((x + x + 1 - w) * 256) * 16 / max(1, w);
+    let v = ((h - 1 - y - y) * 256) * 16 / max(1, h);
+    let n = max(1, (a * a + b * b + c * c + qw * qw) >> 5);
+    let rx = (((qw * qw + a * a - b * b - c * c) >> 5) * u + ((a * b - qw * c) >> 4) * v + 256 * (a * c + qw * b)) / n;
+    let ry = (((a * b + qw * c) >> 4) * u + ((qw * qw - a * a + b * b - c * c) >> 5) * v + 256 * (b * c - qw * a)) / n;
+    let rz = (((a * c - qw * b) >> 4) * u + ((b * c + qw * a) >> 4) * v + 128 * (qw * qw - a * a - b * b + c * c)) / n;
+    let len = isqrt((rx * rx + ry * ry + rz * rz) >> 8);
+    let hx = (rx * 256) / len;
+    let hy = (ry * 256) / len;
+    let hz = (rz * 256) / len;
+    let dx = clamp((hx + 8) >> 4, -256, 256);
+    let dy = clamp((hy + 8) >> 4, -256, 256);
+    let dz = clamp((hz + 8) >> 4, -256, 256);
+
+    let sway = sway_phase[index_at(site, 0)];
+    let occ = occluder_x[index_at(site, 0)];
+    let sun = sun_elev[index_at(site, 0)];
+    let torch = torch_lvl[index_at(site, 0)];
+
+    // Dynamic ray-marching against swaying forest scene + dynamic moving occluder slab.
+    let hit = to_i32(sdf_raymarch(forest, vec3(to_fix16(ox + sway), to_fix16(oy), to_fix16(oz)),
+      vec3(clamp(to_fix16(dx), -256, 256), clamp(to_fix16(dy), -256, 256), clamp(to_fix16(dz), -256, 256)), 64));
+    let px = ox + ((dx * hit) >> 8);
+    let py = oy + ((dy * hit) >> 8);
+    let pz = oz + ((dz * hit) >> 8);
+    let occ_hit = hit >= 0 && abs(px - (occ - 64)) <= 32 && py >= 0 && py <= 160 && pz <= 280;
+
+    if hit < 0 {
+      // Pure-integer sky zenith gradient driven by ray pitch and sun elevation.
+      let pitch_band = clamp((dy + 256) >> 3, 0, 64);
+      let sr = clamp(42 + (sun >> 1) - (pitch_band >> 1), 0, 255);
+      let sg = clamp(72 + (sun >> 1) + (pitch_band >> 2), 0, 255);
+      let sb = clamp(128 + (sun >> 2) + pitch_band, 0, 255);
+      sr | (sg << 8) | (sb << 16)
+    } else {
+      let dist_fade = clamp(255 - (hit >> 2), 64, 255);
+      let lit = if occ_hit { 64 } else { clamp(((96 + sun + (torch >> 1)) * dist_fade) >> 8, 32, 255) };
+      let is_crown = py >= 160;
+      let is_ground = py <= 4;
+      let base_r = if is_crown { 44 } else { if is_ground { 78 } else { 112 } };
+      let base_g = if is_crown { 128 } else { if is_ground { 92 } else { 88 } };
+      let base_b = if is_crown { 52 } else { if is_ground { 64 } else { 70 } };
+      let r = clamp((base_r * lit) >> 8, 0, 255);
+      let g = clamp((base_g * lit) >> 8, 0, 255);
+      let bb = clamp((base_b * lit) >> 8, 0, 255);
+      r | (g << 8) | (bb << 16)
+    }
+  }
+
+  probe total_cert_hits { reduce(+, 0, for i: Site => cert_used[i]); }
+  probe total_fallbacks { reduce(+, 0, for i: Site => exact_fallback[i]); }
+}
