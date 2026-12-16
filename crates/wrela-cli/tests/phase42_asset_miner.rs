@@ -703,7 +703,10 @@ fn distill_checked_holo_boulder() -> (
         mesh.triangle_count(),
         4201,
     );
-    cfg.cross_cycles = 2;
+    cfg.als_train_count = 16_384;
+    cfg.als_sweeps = 14;
+    cfg.als_restarts = 2;
+    cfg.ste_val_count = 256;
     cfg.ste_steps = 32;
     let asset = distill_optical_mera(
         &mut l0,
@@ -746,7 +749,10 @@ fn distill_checked_holo_alder() -> (
         base.leaf_count(),
         4202,
     );
-    cfg.cross_cycles = 2;
+    cfg.als_train_count = 16_384;
+    cfg.als_sweeps = 14;
+    cfg.als_restarts = 2;
+    cfg.ste_val_count = 256;
     cfg.ste_steps = 32;
     let asset = distill_optical_mera(
         &mut l0,
@@ -789,7 +795,10 @@ fn distill_checked_holo_spruce() -> (
         base.leaf_count(),
         4203,
     );
-    cfg.cross_cycles = 2;
+    cfg.als_train_count = 16_384;
+    cfg.als_sweeps = 14;
+    cfg.als_restarts = 2;
+    cfg.ste_val_count = 256;
     cfg.ste_steps = 32;
     let asset = distill_optical_mera(
         &mut l0,
@@ -808,9 +817,36 @@ fn distill_checked_holo_spruce() -> (
 #[ignore = "generator utility: writes cartridges/std/materials/holo_{alder,spruce,boulder}.Wrela"]
 fn generate_checked_holo_material_assets() {
     let mats = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../cartridges/std/materials");
-    let (_, boulder) = distill_checked_holo_boulder();
-    let (_, alder) = distill_checked_holo_alder();
-    let (_, spruce) = distill_checked_holo_spruce();
+    let (boulder_asset, boulder) = distill_checked_holo_boulder();
+    let (alder_asset, alder) = distill_checked_holo_alder();
+    let (spruce_asset, spruce) = distill_checked_holo_spruce();
+    for (name, asset) in [
+        ("holo_boulder", &boulder_asset),
+        ("holo_alder", &alder_asset),
+        ("holo_spruce", &spruce_asset),
+    ] {
+        for lv in &asset.levels {
+            println!(
+                "[Gen {name} L{}] unseen_raw_tt={:.2}dB ({}/{} = {:.1}% tt-only, max_lsb={}) | shifts={:?} | cert_domain: tt={} def={} fb={}/{} ({:.1}%) fast_psnr={:.2}dB sram={}B ste={}->{}",
+                lv.level,
+                lv.unseen_eval_raw_tt_psnr_db,
+                lv.unseen_eval_tt_only_pass_count,
+                lv.unseen_eval_samples.len(),
+                lv.unseen_eval_tt_only_rate * 100.0,
+                lv.unseen_eval_raw_tt_max_lsb,
+                lv.fit.shifts,
+                lv.tt_only_certified_count,
+                lv.defect_rescued_count,
+                lv.fallback_count,
+                lv.cert_domain_samples.len(),
+                lv.fallback_rate * 100.0,
+                lv.certified_fast_path_psnr_db,
+                lv.workgroup_sram_bytes,
+                lv.ste_before_val_l1,
+                lv.ste_after_val_l1,
+            );
+        }
+    }
     std::fs::write(mats.join("holo_boulder.Wrela"), &boulder.wrela_source).unwrap();
     std::fs::write(mats.join("holo_alder.Wrela"), &alder.wrela_source).unwrap();
     std::fs::write(mats.join("holo_spruce.Wrela"), &spruce.wrela_source).unwrap();
@@ -834,11 +870,12 @@ fn checked_holo_alder_spruce_boulder_wrela_assets_compile_and_match_zero_lsb() {
     let (alder_asset, alder_exp) = distill_checked_holo_alder();
     let (spruce_asset, spruce_exp) = distill_checked_holo_spruce();
 
-    // 1. Byte-for-byte deterministic reproducibility against checked-in `.Wrela` files!
-    for (filename, exp, asset) in [
-        ("holo_boulder.Wrela", &boulder_exp, &boulder_asset),
-        ("holo_alder.Wrela", &alder_exp, &alder_asset),
-        ("holo_spruce.Wrela", &spruce_exp, &spruce_asset),
+    // 1. Byte-for-byte deterministic reproducibility against checked-in `.Wrela` files,
+    //    plus honest M3 unseen-ray raw-TT PSNR & TT-only generalization floors!
+    for (filename, exp, asset, min_unseen_psnr_db, min_tt_only_rate) in [
+        ("holo_boulder.Wrela", &boulder_exp, &boulder_asset, 25.0f64, 0.35f64),
+        ("holo_alder.Wrela", &alder_exp, &alder_asset, 27.0f64, 0.70f64),
+        ("holo_spruce.Wrela", &spruce_exp, &spruce_asset, 27.0f64, 0.75f64),
     ] {
         let on_disk = std::fs::read_to_string(mats.join(filename))
             .unwrap_or_else(|e| panic!("missing checked asset {filename}: {e}"));
@@ -862,6 +899,32 @@ fn checked_holo_alder_spruce_boulder_wrela_assets_compile_and_match_zero_lsb() {
                 lv.fallback_rate * 100.0,
                 lv.certified_fast_path_psnr_db,
                 lv.workgroup_sram_bytes,
+            );
+            // Strictly untouched `unseen_eval_samples` must never leak into training/defects/cert.
+            for &(k, _) in &lv.unseen_eval_samples {
+                assert!(!lv.fit.training.contains_key(&k));
+                assert!(!lv.bundle.defects.contains_key(&k));
+                assert!(!lv.certified_keys.contains(&k));
+            }
+            assert!(
+                lv.unseen_eval_raw_tt_psnr_db >= min_unseen_psnr_db,
+                "{filename} L{} unseen raw-TT PSNR {:.2} dB below M3 floor {:.2} dB",
+                lv.level,
+                lv.unseen_eval_raw_tt_psnr_db,
+                min_unseen_psnr_db
+            );
+            assert!(
+                lv.unseen_eval_tt_only_rate >= min_tt_only_rate,
+                "{filename} L{} unseen TT-only rate {:.1}% below M3 floor {:.1}%",
+                lv.level,
+                lv.unseen_eval_tt_only_rate * 100.0,
+                min_tt_only_rate * 100.0
+            );
+            assert!(
+                lv.fallback_rate <= 0.15,
+                "{filename} L{} cert-domain fallback {:.1}% exceeded 15.0% M3 ceiling",
+                lv.level,
+                lv.fallback_rate * 100.0
             );
         }
     }

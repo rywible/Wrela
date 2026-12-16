@@ -713,6 +713,14 @@ pub struct OpticalMeraConfig {
     pub seed: u32,
     pub center_samples: usize,
     pub cross_cycles: usize,
+    /// Disjoint dense training ray budget for 6-core QR-canonicalized TT-ALS (`0` falls back to TT-Cross only).
+    pub als_train_count: usize,
+    /// Number of full backward+forward TT-ALS sweeps over all 6 cores.
+    pub als_sweeps: usize,
+    /// Relative Tikhonov ridge regularization for SPD Cholesky core solves.
+    pub als_ridge: f64,
+    /// Number of deterministic TT-ALS restarts selected strictly on disjoint `ste_val`.
+    pub als_restarts: usize,
     pub ste_train_count: usize,
     pub ste_val_count: usize,
     /// Disjoint finite certification domain where `OpticalTT` + bounded `DefectM` may be certified.
@@ -741,8 +749,12 @@ impl OpticalMeraConfig {
             seed,
             center_samples: 256,
             cross_cycles: 1,
-            ste_train_count: 192,
-            ste_val_count: 96,
+            als_train_count: 8_192,
+            als_sweeps: 10,
+            als_ridge: 1.5e-2,
+            als_restarts: 1,
+            ste_train_count: 256,
+            ste_val_count: 128,
             cert_domain_count: 160,
             unseen_eval_count: 160,
             ste_steps: 24,
@@ -841,6 +853,57 @@ fn hash_ray_from_tag(tag: &[u8], seed: u32, idx: u32) -> Ray {
     // Focus (u, v) across [4..=27] and full view/light coverage across [0..=31]
     // so both interior silhouettes and background margins are exercised thoroughly.
     std::array::from_fn(|j| d[j] & 31)
+}
+
+fn hash_ray_interior(tag: &[u8], seed: u32, idx: u32) -> Ray {
+    let mut h = Sha256::new();
+    h.update(tag);
+    h.update(seed.to_le_bytes());
+    h.update(idx.to_le_bytes());
+    let d = h.finalize();
+    // Unbiased uniform sampling inside the active spatial core u,v in [3..=28] (26 bins)
+    // and full view/light coverage [0..=31]^4, enriching interior object density without
+    // biasing hit-vs-miss ratios inside any bin.
+    [
+        3 + (d[0] % 26),
+        3 + (d[1] % 26),
+        d[2] & 31,
+        d[3] & 31,
+        d[4] & 31,
+        d[5] & 31,
+    ]
+}
+
+fn sample_als_train_rays<O: OfflineOracle>(
+    oracle: &mut O,
+    seed: u32,
+    count: usize,
+    used: &mut BTreeSet<Ray>,
+) -> Result<Vec<(Ray, Sample)>, String> {
+    // 40% full-domain uniform [0..31]^6 + 60% active-interior uniform [3..28]^2 x [0..31]^4.
+    let uniform_count = (count * 2) / 5;
+    let interior_count = count - uniform_count;
+    let mut out = sample_disjoint_rays(
+        oracle,
+        b"optical-mera-als-train-v1",
+        seed,
+        uniform_count,
+        used,
+    )?;
+    let mut nonce = 0u32;
+    let target_len = uniform_count + interior_count;
+    while out.len() < target_len {
+        let k = hash_ray_interior(b"optical-mera-als-interior-v1", seed, nonce);
+        nonce = nonce.wrapping_add(1);
+        if used.insert(k) {
+            let s = oracle.sample(k)?;
+            if s[7] == 255 {
+                return Err("reference oracle returned invalid traversal sentinel (255)".into());
+            }
+            out.push((k, s));
+        }
+    }
+    Ok(out)
 }
 
 fn sample_disjoint_rays<O: OfflineOracle>(
@@ -1000,8 +1063,1238 @@ fn compute_rgb_psnr_db(pairs: &[(Sample, Sample)]) -> f64 {
     }
 }
 
+// ============================================================================
+// 6-Core QR-Canonicalized TT-ALS + Gauge-Balanced Exact-Integer `i8` Quantizer
+// ============================================================================
+
+#[inline]
+fn mat8_mul(a: &[[f64; RANK]; RANK], b: &[[f64; RANK]; RANK]) -> [[f64; RANK]; RANK] {
+    let mut out = [[0.0f64; RANK]; RANK];
+    for i in 0..RANK {
+        for k in 0..RANK {
+            let aik = a[i][k];
+            for j in 0..RANK {
+                out[i][j] += aik * b[k][j];
+            }
+        }
+    }
+    out
+}
+
+#[inline]
+fn vec8_mat8(v: &[f64; RANK], m: &[[f64; RANK]; RANK]) -> [f64; RANK] {
+    let mut out = [0.0f64; RANK];
+    for k in 0..RANK {
+        let vk = v[k];
+        for j in 0..RANK {
+            out[j] += vk * m[k][j];
+        }
+    }
+    out
+}
+
+/// Thin QR via 2-pass modified Gram-Schmidt on a `rows x 8` matrix: `mat = Q * R`.
+fn thin_qr_mgs(mat: &[[f64; RANK]]) -> (Vec<[f64; RANK]>, [[f64; RANK]; RANK]) {
+    let rows = mat.len();
+    let mut q = vec![[0.0f64; RANK]; rows];
+    let mut r = [[0.0f64; RANK]; RANK];
+    let mut v = vec![0.0f64; rows];
+    for col in 0..RANK {
+        for i in 0..rows {
+            v[i] = mat[i][col];
+        }
+        for _pass in 0..2 {
+            for prev in 0..col {
+                let mut dot = 0.0f64;
+                for i in 0..rows {
+                    dot += q[i][prev] * v[i];
+                }
+                r[prev][col] += dot;
+                for i in 0..rows {
+                    v[i] -= dot * q[i][prev];
+                }
+            }
+        }
+        let mut norm2 = 0.0f64;
+        for &val in &v {
+            norm2 += val * val;
+        }
+        let norm = norm2.sqrt();
+        if norm > 1e-12 && norm.is_finite() {
+            r[col][col] = norm;
+            let inv = 1.0 / norm;
+            for i in 0..rows {
+                q[i][col] = v[i] * inv;
+            }
+        } else {
+            r[col][col] = 0.0;
+        }
+    }
+    (q, r)
+}
+
+/// Solve symmetric positive semi-definite `M x M` system `(A + reg * I) x = b` via Cholesky.
+/// Fails safe to zero if the matrix is completely empty or degenerate (never returns NaN/Inf).
+fn cholesky_solve_spd<const M: usize>(
+    a: &[[f64; M]; M],
+    b: &[f64; M],
+    ridge: f64,
+) -> [f64; M] {
+    let mut trace = 0.0f64;
+    for i in 0..M {
+        trace += a[i][i].max(0.0);
+    }
+    let avg_diag = trace / (M as f64);
+    if !avg_diag.is_finite() || avg_diag <= 1e-18 {
+        return [0.0; M];
+    }
+
+    for &mult in &[1.0f64, 100.0, 1e4] {
+        let reg = (ridge * avg_diag * mult).max(1e-10 * mult);
+        let mut l = [[0.0f64; M]; M];
+        let mut ok = true;
+        for i in 0..M {
+            for j in 0..=i {
+                let mut sum = a[i][j];
+                if i == j {
+                    sum += reg;
+                }
+                for k in 0..j {
+                    sum -= l[i][k] * l[j][k];
+                }
+                if i == j {
+                    if sum <= 1e-18 || !sum.is_finite() {
+                        ok = false;
+                        break;
+                    }
+                    l[i][j] = sum.sqrt();
+                } else {
+                    l[i][j] = sum / l[j][j];
+                }
+            }
+            if !ok {
+                break;
+            }
+        }
+        if !ok {
+            continue;
+        }
+        let mut y = [0.0f64; M];
+        for i in 0..M {
+            let mut sum = b[i];
+            for k in 0..i {
+                sum -= l[i][k] * y[k];
+            }
+            y[i] = sum / l[i][i];
+        }
+        let mut x = [0.0f64; M];
+        for i in (0..M).rev() {
+            let mut sum = y[i];
+            for k in (i + 1)..M {
+                sum -= l[k][i] * x[k];
+            }
+            x[i] = sum / l[i][i];
+        }
+        if x.iter().all(|v| v.is_finite()) {
+            return x;
+        }
+    }
+    [0.0; M]
+}
+
+/// Factor an `8 x 8` SPD matrix once via Cholesky and solve all 8 output-channel columns.
+fn cholesky_solve_spd_multi8(
+    a: &[[f64; RANK]; RANK],
+    rhs: &[[f64; RANK]; RANK],
+    ridge: f64,
+) -> [[f64; RANK]; RANK] {
+    let mut trace = 0.0f64;
+    for i in 0..RANK {
+        trace += a[i][i].max(0.0);
+    }
+    let avg_diag = trace / (RANK as f64);
+    if !avg_diag.is_finite() || avg_diag <= 1e-18 {
+        return [[0.0; RANK]; RANK];
+    }
+
+    for &mult in &[1.0f64, 100.0, 1e4] {
+        let reg = (ridge * avg_diag * mult).max(1e-10 * mult);
+        let mut l = [[0.0f64; RANK]; RANK];
+        let mut ok = true;
+        for i in 0..RANK {
+            for j in 0..=i {
+                let mut sum = a[i][j];
+                if i == j {
+                    sum += reg;
+                }
+                for k in 0..j {
+                    sum -= l[i][k] * l[j][k];
+                }
+                if i == j {
+                    if sum <= 1e-18 || !sum.is_finite() {
+                        ok = false;
+                        break;
+                    }
+                    l[i][j] = sum.sqrt();
+                } else {
+                    l[i][j] = sum / l[j][j];
+                }
+            }
+            if !ok {
+                break;
+            }
+        }
+        if !ok {
+            continue;
+        }
+        let mut out = [[0.0f64; RANK]; RANK];
+        let mut all_finite = true;
+        for col in 0..RANK {
+            let mut y = [0.0f64; RANK];
+            for i in 0..RANK {
+                let mut sum = rhs[i][col];
+                for k in 0..i {
+                    sum -= l[i][k] * y[k];
+                }
+                y[i] = sum / l[i][i];
+            }
+            for i in (0..RANK).rev() {
+                let mut sum = y[i];
+                for k in (i + 1)..RANK {
+                    sum -= l[k][i] * out[k][col];
+                }
+                out[i][col] = sum / l[i][i];
+                if !out[i][col].is_finite() {
+                    all_finite = false;
+                }
+            }
+        }
+        if all_finite {
+            return out;
+        }
+    }
+    [[0.0; RANK]; RANK]
+}
+
+struct FloatTtCores {
+    g0: [[f64; RANK]; BINS],
+    /// `gm[k - 1]` stores core `k` (`k in 1..=5`), indexed `[bin][in_bond][out_bond]`.
+    gm: [[[[f64; RANK]; RANK]; BINS]; DIM - 1],
+}
+
+impl FloatTtCores {
+    fn init_smooth_orthogonal(seed: u32) -> Self {
+        let mut g0 = [[0.0f64; RANK]; BINS];
+        for b in 0..BINS {
+            let theta = std::f64::consts::PI * (b as f64 + 0.5) / (BINS as f64);
+            for j in 0..RANK {
+                g0[b][j] = ((j as f64) * theta).cos();
+            }
+        }
+        let mut gm = [[[[0.0f64; RANK]; RANK]; BINS]; DIM - 1];
+        let s = (seed & 255) as f64 * 0.17;
+        for m in 0..(DIM - 1) {
+            for b in 0..BINS {
+                for i in 0..RANK {
+                    for j in 0..RANK {
+                        let base = if i == j { 0.85 } else { 0.0 };
+                        let phase = ((i + 1) * 7 + (j + 1) * 13 + b * (m + 3)) as f64 * 0.37 + s;
+                        gm[m][b][i][j] = base + 0.22 * phase.cos();
+                    }
+                }
+            }
+        }
+        let mut cores = Self { g0, gm };
+        for k in 0..(DIM - 1) {
+            cores.canonicalize_forward(k);
+        }
+        cores
+    }
+
+    /// Left-orthogonalize core `k` (`0..=4`) via thin QR and absorb `R` into core `k + 1`.
+    fn canonicalize_forward(&mut self, k: usize) {
+        if k == 0 {
+            let (q, r) = thin_qr_mgs(&self.g0);
+            for b in 0..BINS {
+                self.g0[b] = q[b];
+            }
+            for b in 0..BINS {
+                self.gm[0][b] = mat8_mul(&r, &self.gm[0][b]);
+            }
+        } else if k < DIM - 1 {
+            let mut mat = vec![[0.0f64; RANK]; BINS * RANK];
+            for b in 0..BINS {
+                for i in 0..RANK {
+                    mat[b * RANK + i] = self.gm[k - 1][b][i];
+                }
+            }
+            let (q, r) = thin_qr_mgs(&mat);
+            for b in 0..BINS {
+                for i in 0..RANK {
+                    self.gm[k - 1][b][i] = q[b * RANK + i];
+                }
+            }
+            for b in 0..BINS {
+                self.gm[k][b] = mat8_mul(&r, &self.gm[k][b]);
+            }
+        }
+    }
+
+    /// Right-orthogonalize core `k` (`1..=5`) via transpose thin QR and absorb `R^T` into core `k - 1`.
+    fn canonicalize_backward(&mut self, k: usize) {
+        if k == 0 || k >= DIM {
+            return;
+        }
+        let mut mat = vec![[0.0f64; RANK]; BINS * RANK];
+        for b in 0..BINS {
+            for j in 0..RANK {
+                for i in 0..RANK {
+                    mat[b * RANK + j][i] = self.gm[k - 1][b][i][j];
+                }
+            }
+        }
+        let (q, r) = thin_qr_mgs(&mat);
+        for b in 0..BINS {
+            for p in 0..RANK {
+                for j in 0..RANK {
+                    self.gm[k - 1][b][p][j] = q[b * RANK + j][p];
+                }
+            }
+        }
+        if k == 1 {
+            for b in 0..BINS {
+                let old = self.g0[b];
+                let mut next = [0.0f64; RANK];
+                for p in 0..RANK {
+                    let mut sum = 0.0f64;
+                    for i in 0..RANK {
+                        sum += old[i] * r[p][i];
+                    }
+                    next[p] = sum;
+                }
+                self.g0[b] = next;
+            }
+        } else {
+            let mut rt = [[0.0f64; RANK]; RANK];
+            for i in 0..RANK {
+                for p in 0..RANK {
+                    rt[i][p] = r[p][i];
+                }
+            }
+            for b in 0..BINS {
+                self.gm[k - 2][b] = mat8_mul(&self.gm[k - 2][b], &rt);
+            }
+        }
+    }
+
+    fn solve_core0(
+        &mut self,
+        bins_idx: &[Vec<usize>; BINS],
+        right_env: &[[[f64; RANK]; RANK]],
+        ys: &[[f64; RANK]],
+        ch_wt: &[f64; RANK],
+        ridge: f64,
+    ) {
+        for b in 0..BINS {
+            let mut a = [[0.0f64; RANK]; RANK];
+            let mut rhs = [0.0f64; RANK];
+            let mut nz_count = 0usize;
+            for &n in &bins_idx[b] {
+                let v = &right_env[n];
+                let y = &ys[n];
+                if y.iter().any(|&val| val != 0.0) {
+                    nz_count += 1;
+                }
+                for i in 0..RANK {
+                    let mut vy = 0.0f64;
+                    for c in 0..RANK {
+                        vy += ch_wt[c] * v[i][c] * y[c];
+                    }
+                    rhs[i] += vy;
+                    for j in i..RANK {
+                        let mut dot = 0.0f64;
+                        for c in 0..RANK {
+                            dot += ch_wt[c] * v[i][c] * v[j][c];
+                        }
+                        a[i][j] += dot;
+                    }
+                }
+            }
+            if nz_count == 0 {
+                self.g0[b] = [0.0; RANK];
+                continue;
+            }
+            for i in 0..RANK {
+                for j in 0..i {
+                    a[i][j] = a[j][i];
+                }
+            }
+            let sparse_scale = (32.0 / (nz_count as f64)).max(1.0);
+            self.g0[b] = cholesky_solve_spd(&a, &rhs, ridge * sparse_scale);
+        }
+    }
+
+    fn solve_core_mid(
+        &mut self,
+        k: usize,
+        bins_idx: &[Vec<usize>; BINS],
+        left_env: &[[f64; RANK]],
+        right_env: &[[[f64; RANK]; RANK]],
+        ys: &[[f64; RANK]],
+        ch_wt: &[f64; RANK],
+        ridge: f64,
+        smooth: f64,
+    ) {
+        let prev_core = self.gm[k - 1];
+        let mut a = Box::new([[0.0f64; 64]; 64]);
+        for b in 0..BINS {
+            for row in a.iter_mut() {
+                row.fill(0.0);
+            }
+            let mut rhs = [0.0f64; 64];
+            let mut nz_count = 0usize;
+            for &n in &bins_idx[b] {
+                let u = &left_env[n];
+                let v = &right_env[n];
+                let y = &ys[n];
+                if y.iter().any(|&val| val != 0.0) {
+                    nz_count += 1;
+                }
+                let mut m = [[0.0f64; RANK]; RANK];
+                let mut r = [0.0f64; RANK];
+                for j1 in 0..RANK {
+                    let mut vy = 0.0f64;
+                    for c in 0..RANK {
+                        vy += ch_wt[c] * v[j1][c] * y[c];
+                    }
+                    r[j1] = vy;
+                    for j2 in j1..RANK {
+                        let mut dot = 0.0f64;
+                        for c in 0..RANK {
+                            dot += ch_wt[c] * v[j1][c] * v[j2][c];
+                        }
+                        m[j1][j2] = dot;
+                        m[j2][j1] = dot;
+                    }
+                }
+                for i1 in 0..RANK {
+                    let u1 = u[i1];
+                    let base1 = i1 * RANK;
+                    for j1 in 0..RANK {
+                        rhs[base1 + j1] += u1 * r[j1];
+                    }
+                    for i2 in i1..RANK {
+                        let u12 = u1 * u[i2];
+                        let base2 = i2 * RANK;
+                        for j1 in 0..RANK {
+                            let row_idx = base1 + j1;
+                            let j2_start = if i1 == i2 { j1 } else { 0 };
+                            for j2 in j2_start..RANK {
+                                a[row_idx][base2 + j2] += u12 * m[j1][j2];
+                            }
+                        }
+                    }
+                }
+            }
+            // Keep pure-empty spatial bins (`k == 1` = v axis) exact zero so miss rays get 0 LSB.
+            if k == 1 && nz_count == 0 {
+                self.gm[k - 1][b] = [[0.0; RANK]; RANK];
+                continue;
+            }
+            let mut trace = 0.0f64;
+            for r_i in 0..64 {
+                trace += a[r_i][r_i].max(0.0);
+                for c_i in 0..r_i {
+                    a[r_i][c_i] = a[c_i][r_i];
+                }
+            }
+            // Smoothness prior coupling each angular/lighting bin to its immediate neighbors
+            // suppresses nullspace overfitting on sparsely observed bins.
+            if smooth > 0.0 && trace > 1e-18 {
+                let s_wt = smooth * (trace / 64.0);
+                let mut neigh = [[0.0f64; RANK]; RANK];
+                let mut cnt = 0.0f64;
+                if b > 0 {
+                    cnt += 1.0;
+                    for i in 0..RANK {
+                        for j in 0..RANK {
+                            neigh[i][j] += prev_core[b - 1][i][j];
+                        }
+                    }
+                }
+                if b + 1 < BINS {
+                    cnt += 1.0;
+                    for i in 0..RANK {
+                        for j in 0..RANK {
+                            neigh[i][j] += prev_core[b + 1][i][j];
+                        }
+                    }
+                }
+                if cnt > 0.0 {
+                    let inv = 1.0 / cnt;
+                    for i in 0..RANK {
+                        for j in 0..RANK {
+                            let idx = i * RANK + j;
+                            a[idx][idx] += s_wt;
+                            rhs[idx] += s_wt * neigh[i][j] * inv;
+                        }
+                    }
+                }
+            }
+            // Adaptive shrinkage strictly on sparse grazing bins (< 96 hits for 64 unknowns)
+            // prevents nullspace spikes without over-regularizing dense bins.
+            let sparse_ratio = (96.0 / (nz_count.max(1) as f64)).max(1.0);
+            let bin_ridge = ridge * sparse_ratio * sparse_ratio.sqrt();
+            let sol = cholesky_solve_spd(&a, &rhs, bin_ridge);
+            for i in 0..RANK {
+                for j in 0..RANK {
+                    self.gm[k - 1][b][i][j] = sol[i * RANK + j];
+                }
+            }
+        }
+    }
+
+    fn solve_core5(
+        &mut self,
+        bins_idx: &[Vec<usize>; BINS],
+        left_env: &[[f64; RANK]],
+        ys: &[[f64; RANK]],
+        ridge: f64,
+        smooth: f64,
+    ) {
+        let prev_core = self.gm[DIM - 2];
+        for b in 0..BINS {
+            let mut a = [[0.0f64; RANK]; RANK];
+            let mut rhs = [[0.0f64; RANK]; RANK];
+            for &n in &bins_idx[b] {
+                let u = &left_env[n];
+                let y = &ys[n];
+                for i in 0..RANK {
+                    let ui = u[i];
+                    for c in 0..RANK {
+                        rhs[i][c] += ui * y[c];
+                    }
+                    for j in i..RANK {
+                        a[i][j] += ui * u[j];
+                    }
+                }
+            }
+            let mut trace = 0.0f64;
+            for i in 0..RANK {
+                trace += a[i][i].max(0.0);
+                for j in 0..i {
+                    a[i][j] = a[j][i];
+                }
+            }
+            if smooth > 0.0 && trace > 1e-18 {
+                let s_wt = smooth * (trace / (RANK as f64));
+                let mut neigh = [[0.0f64; RANK]; RANK];
+                let mut cnt = 0.0f64;
+                if b > 0 {
+                    cnt += 1.0;
+                    for i in 0..RANK {
+                        for c in 0..RANK {
+                            neigh[i][c] += prev_core[b - 1][i][c];
+                        }
+                    }
+                }
+                if b + 1 < BINS {
+                    cnt += 1.0;
+                    for i in 0..RANK {
+                        for c in 0..RANK {
+                            neigh[i][c] += prev_core[b + 1][i][c];
+                        }
+                    }
+                }
+                if cnt > 0.0 {
+                    let inv = 1.0 / cnt;
+                    for i in 0..RANK {
+                        a[i][i] += s_wt;
+                        for c in 0..RANK {
+                            rhs[i][c] += s_wt * neigh[i][c] * inv;
+                        }
+                    }
+                }
+            }
+            self.gm[DIM - 2][b] = cholesky_solve_spd_multi8(&a, &rhs, ridge);
+        }
+    }
+}
+
+/// Gauge-balanced exact-integer `i8` quantization of float TT cores `0..5`.
+/// Quantizes left-orthonormal cores `0..4` to full `[-127, 127]` dynamic range, picks shifts
+/// `q_0..q_4 in [-2, 12]` with high intermediate activation precision and provable zero `i32`
+/// overflow across all `32^6` rays, then solves core `G_5` via exact `8 x 8` ridge LS directly
+/// against the EXACT integer `state_4` activations so `G_5` absorbs quantization drift!
+fn quantize_tt_balanced(
+    float_cores: &FloatTtCores,
+    center: Sample,
+    samples: &[(Ray, Sample)],
+    bins_idx5: &[Vec<usize>; BINS],
+    ridge: f64,
+) -> Result<(Vec<i8>, [i8; DIM]), String> {
+    let n_samples = samples.len();
+    // 0. Exact diagonal bond equalization (`G_k * D`, `D^{-1} * G_{k+1}`): mathematically
+    //    leaves the TT tensor invariant while equalizing peak magnitude across all 8 bond lanes
+    //    so every single lane utilizes the full [-127, 127] i8 dynamic range!
+    let mut eq_g0 = float_cores.g0;
+    let mut eq_gm = float_cores.gm;
+    // Equalize bond 0 -> 1
+    let mut d0 = [1.0f64; RANK];
+    for j in 0..RANK {
+        let mut col_peak = 0.0f64;
+        for b in 0..BINS {
+            col_peak = col_peak.max(eq_g0[b][j].abs());
+        }
+        if col_peak > 1e-9 {
+            d0[j] = 1.0 / col_peak;
+            for b in 0..BINS {
+                eq_g0[b][j] *= d0[j];
+            }
+            for b in 0..BINS {
+                for out_j in 0..RANK {
+                    eq_gm[0][b][j][out_j] *= col_peak;
+                }
+            }
+        }
+    }
+    // Equalize bonds 1->2, 2->3, 3->4 (cores 1..=3 into cores 2..=4)
+    for m in 0..3usize {
+        for j in 0..RANK {
+            let mut col_peak = 0.0f64;
+            for b in 0..BINS {
+                for i in 0..RANK {
+                    col_peak = col_peak.max(eq_gm[m][b][i][j].abs());
+                }
+            }
+            if col_peak > 1e-9 {
+                let inv = 1.0 / col_peak;
+                for b in 0..BINS {
+                    for i in 0..RANK {
+                        eq_gm[m][b][i][j] *= inv;
+                    }
+                }
+                for b in 0..BINS {
+                    for out_j in 0..RANK {
+                        eq_gm[m + 1][b][j][out_j] *= col_peak;
+                    }
+                }
+            }
+        }
+    }
+    // Equalize bond 4 -> 5 (columns of core 4 hit +-1.0; core 5 is re-solved against exact state_4).
+    for j in 0..RANK {
+        let mut col_peak = 0.0f64;
+        for b in 0..BINS {
+            for i in 0..RANK {
+                col_peak = col_peak.max(eq_gm[3][b][i][j].abs());
+            }
+        }
+        if col_peak > 1e-9 {
+            let inv = 1.0 / col_peak;
+            for b in 0..BINS {
+                for i in 0..RANK {
+                    eq_gm[3][b][i][j] *= inv;
+                }
+            }
+        }
+    }
+
+    // 1. Scale equalized core 0 and cores 1..=4 to full [-127, 127] i8 dynamic range.
+    let mut c0 = [[0i8; RANK]; BINS];
+    let peak0 = eq_g0
+        .iter()
+        .flatten()
+        .fold(0.0f64, |acc, &v| acc.max(v.abs()));
+    if peak0 > 1e-12 {
+        let scale0 = 127.0 / peak0;
+        for b in 0..BINS {
+            for j in 0..RANK {
+                c0[b][j] = (eq_g0[b][j] * scale0)
+                    .round()
+                    .clamp(-127.0, 127.0) as i8;
+            }
+        }
+    }
+
+    let mut cm = [[[[0i8; RANK]; RANK]; BINS]; DIM - 2]; // cores 1..=4
+    for m in 0..(DIM - 2) {
+        let peak = eq_gm[m]
+            .iter()
+            .flatten()
+            .flatten()
+            .fold(0.0f64, |acc, &v| acc.max(v.abs()));
+        if peak > 1e-12 {
+            let scale = 127.0 / peak;
+            for b in 0..BINS {
+                for i in 0..RANK {
+                    for j in 0..RANK {
+                        cm[m][b][i][j] = (eq_gm[m][b][i][j] * scale)
+                            .round()
+                            .clamp(-127.0, 127.0) as i8;
+                    }
+                }
+            }
+        }
+    }
+
+    // Helper: check that `q in [-2, 12]` can NEVER overflow `i32` inside `TT__rounded` on ANY ray.
+    let shift_overflow_safe = |worst_sum: i64, q: i8| -> bool {
+        if !(-2..=12).contains(&q) {
+            return false;
+        }
+        if worst_sum > 1_065_352_200 {
+            return false;
+        }
+        if q <= 0 {
+            (worst_sum << (0 - i32::from(q))) <= 1_000_000_000
+        } else {
+            true
+        }
+    };
+
+    // 2. Propagate core 0 with q_0 = -2 (state_0 in [-32_512, 32_512], 15 bits exact!).
+    let q0: i8 = -2;
+    let mut state = vec![[0i32; RANK]; n_samples];
+    for (n, &(key, _)) in samples.iter().enumerate() {
+        let b0 = usize::from(key[0]);
+        for j in 0..RANK {
+            state[n][j] = optical_tt_rounded(64 * i32::from(c0[b0][j]), i32::from(q0));
+        }
+    }
+    let mut bound = [0i64; RANK];
+    for b in 0..BINS {
+        for j in 0..RANK {
+            let v = i64::from(optical_tt_rounded(64 * i32::from(c0[b][j]), i32::from(q0)).abs());
+            if v > bound[j] {
+                bound[j] = v;
+            }
+        }
+    }
+
+    // 3. Choose optimal shifts q_1..q_3 keeping empirical max |state| <= 180_000 (6x below clamp).
+    let mut shifts = [0i8; DIM];
+    shifts[0] = q0;
+    for k in 1..4usize {
+        let m = k - 1;
+        let mut emp_max_sum = 0i64;
+        for (n, &(key, _)) in samples.iter().enumerate() {
+            let bk = usize::from(key[k]);
+            let st = state[n];
+            for j in 0..RANK {
+                let mut sum = 0i64;
+                for i in 0..RANK {
+                    sum += i64::from(st[i]) * i64::from(cm[m][bk][i][j]);
+                }
+                emp_max_sum = emp_max_sum.max(sum.abs());
+            }
+        }
+        let mut worst_sum = 0i64;
+        for b in 0..BINS {
+            for j in 0..RANK {
+                let mut sum = 0i64;
+                for i in 0..RANK {
+                    sum += bound[i] * i64::from(cm[m][b][i][j]).abs();
+                }
+                worst_sum = worst_sum.max(sum);
+            }
+        }
+        let mut chosen_q = 12i8;
+        for q in -2i8..=12 {
+            if !shift_overflow_safe(worst_sum, q) {
+                continue;
+            }
+            let emp_out = if q > 0 {
+                (emp_max_sum + (1i64 << (q - 1))) >> q
+            } else {
+                emp_max_sum << (0 - q)
+            };
+            if emp_out <= 180_000 {
+                chosen_q = q;
+                break;
+            }
+        }
+        shifts[k] = chosen_q;
+        let qi = i32::from(chosen_q);
+        for (n, &(key, _)) in samples.iter().enumerate() {
+            let bk = usize::from(key[k]);
+            let st = state[n];
+            let mut next = [0i32; RANK];
+            for j in 0..RANK {
+                let mut sum = 0i32;
+                for i in 0..RANK {
+                    sum += st[i] * i32::from(cm[m][bk][i][j]);
+                }
+                next[j] = optical_tt_rounded(sum, qi).clamp(-1_048_575, 1_048_575);
+            }
+            state[n] = next;
+        }
+        let mut next_bound = [0i64; RANK];
+        for b in 0..BINS {
+            for j in 0..RANK {
+                let mut sum = 0i64;
+                for i in 0..RANK {
+                    sum += bound[i] * i64::from(cm[m][b][i][j]).abs();
+                }
+                let out = if chosen_q > 0 {
+                    (sum + (1i64 << (chosen_q - 1))) >> chosen_q
+                } else {
+                    sum << (0 - chosen_q)
+                }
+                .min(1_048_575);
+                if out > next_bound[j] {
+                    next_bound[j] = out;
+                }
+            }
+        }
+        bound = next_bound;
+    }
+
+    // 4. Jointly optimize (q_4, q_5, c_5) directly against exact integer `state_4`!
+    let mut emp_max_sum4 = 0i64;
+    for (n, &(key, _)) in samples.iter().enumerate() {
+        let b4 = usize::from(key[4]);
+        let st = state[n];
+        for j in 0..RANK {
+            let mut sum = 0i64;
+            for i in 0..RANK {
+                sum += i64::from(st[i]) * i64::from(cm[3][b4][i][j]);
+            }
+            emp_max_sum4 = emp_max_sum4.max(sum.abs());
+        }
+    }
+    let mut worst_sum4 = 0i64;
+    for b in 0..BINS {
+        for j in 0..RANK {
+            let mut sum = 0i64;
+            for i in 0..RANK {
+                sum += bound[i] * i64::from(cm[3][b][i][j]).abs();
+            }
+            worst_sum4 = worst_sum4.max(sum);
+        }
+    }
+    let mut q4_base = 12i8;
+    for q in -2i8..=12 {
+        if !shift_overflow_safe(worst_sum4, q) {
+            continue;
+        }
+        let emp_out = if q > 0 {
+            (emp_max_sum4 + (1i64 << (q - 1))) >> q
+        } else {
+            emp_max_sum4 << (0 - q)
+        };
+        if emp_out <= 180_000 {
+            q4_base = q;
+            break;
+        }
+    }
+
+    let mut best_mse = u128::MAX;
+    let mut best_q4 = q4_base;
+    let mut best_q5 = 6i8;
+    let mut best_c5 = [[[0i8; RANK]; RANK]; BINS];
+    let mut state4 = vec![[0i32; RANK]; n_samples];
+
+    for q4 in (q4_base - 2).max(-2)..=(q4_base + 5).min(12) {
+        if !shift_overflow_safe(worst_sum4, q4) {
+            continue;
+        }
+        let q4i = i32::from(q4);
+        for (n, &(key, _)) in samples.iter().enumerate() {
+            let b4 = usize::from(key[4]);
+            let st = state[n];
+            let mut next = [0i32; RANK];
+            for j in 0..RANK {
+                let mut sum = 0i32;
+                for i in 0..RANK {
+                    sum += st[i] * i32::from(cm[3][b4][i][j]);
+                }
+                next[j] = optical_tt_rounded(sum, q4i).clamp(-1_048_575, 1_048_575);
+            }
+            state4[n] = next;
+        }
+        let mut bound4 = [0i64; RANK];
+        for b in 0..BINS {
+            for j in 0..RANK {
+                let mut sum = 0i64;
+                for i in 0..RANK {
+                    sum += bound[i] * i64::from(cm[3][b][i][j]).abs();
+                }
+                let out = if q4 > 0 {
+                    (sum + (1i64 << (q4 - 1))) >> q4
+                } else {
+                    sum << (0 - q4)
+                }
+                .min(1_048_575);
+                if out > bound4[j] {
+                    bound4[j] = out;
+                }
+            }
+        }
+
+        // Solve float G_5 mapping exact integer `state4 -> 64 * (target - center)`
+        // with one smoothing pass across adjacent light-elevation bins so no single bin spikes.
+        let mut g5_float = [[[0.0f64; RANK]; RANK]; BINS];
+        for b in 0..BINS {
+            let mut a = [[0.0f64; RANK]; RANK];
+            let mut rhs = [[0.0f64; RANK]; RANK];
+            for &n in &bins_idx5[b] {
+                let st = state4[n];
+                let mut u = [0.0f64; RANK];
+                for i in 0..RANK {
+                    u[i] = f64::from(st[i]) * (1.0 / 65536.0);
+                }
+                let target = samples[n].1;
+                for i in 0..RANK {
+                    let ui = u[i];
+                    for c in 0..RANK {
+                        rhs[i][c] += ui * (64.0 * f64::from(target[c] - center[c]));
+                    }
+                    for j in i..RANK {
+                        a[i][j] += ui * u[j];
+                    }
+                }
+            }
+            for i in 0..RANK {
+                for j in 0..i {
+                    a[i][j] = a[j][i];
+                }
+            }
+            let sol = cholesky_solve_spd_multi8(&a, &rhs, ridge.max(1e-2));
+            for i in 0..RANK {
+                for c in 0..RANK {
+                    g5_float[b][i][c] = sol[i][c] * (1.0 / 65536.0);
+                }
+            }
+        }
+        let g5_prev = g5_float;
+        let mut peak5 = 0.0f64;
+        for b in 0..BINS {
+            let mut a = [[0.0f64; RANK]; RANK];
+            let mut rhs = [[0.0f64; RANK]; RANK];
+            for &n in &bins_idx5[b] {
+                let st = state4[n];
+                let mut u = [0.0f64; RANK];
+                for i in 0..RANK {
+                    u[i] = f64::from(st[i]) * (1.0 / 65536.0);
+                }
+                let target = samples[n].1;
+                for i in 0..RANK {
+                    let ui = u[i];
+                    for c in 0..RANK {
+                        rhs[i][c] += ui * (64.0 * f64::from(target[c] - center[c]));
+                    }
+                    for j in i..RANK {
+                        a[i][j] += ui * u[j];
+                    }
+                }
+            }
+            let mut trace = 0.0f64;
+            for i in 0..RANK {
+                trace += a[i][i].max(0.0);
+                for j in 0..i {
+                    a[i][j] = a[j][i];
+                }
+            }
+            if trace > 1e-18 {
+                let s_wt = 0.04 * (trace / (RANK as f64));
+                let mut neigh = [[0.0f64; RANK]; RANK];
+                let mut cnt = 0.0f64;
+                if b > 0 {
+                    cnt += 1.0;
+                    for i in 0..RANK {
+                        for c in 0..RANK {
+                            neigh[i][c] += g5_prev[b - 1][i][c] * 65536.0;
+                        }
+                    }
+                }
+                if b + 1 < BINS {
+                    cnt += 1.0;
+                    for i in 0..RANK {
+                        for c in 0..RANK {
+                            neigh[i][c] += g5_prev[b + 1][i][c] * 65536.0;
+                        }
+                    }
+                }
+                if cnt > 0.0 {
+                    let inv = 1.0 / cnt;
+                    for i in 0..RANK {
+                        a[i][i] += s_wt;
+                        for c in 0..RANK {
+                            rhs[i][c] += s_wt * neigh[i][c] * inv;
+                        }
+                    }
+                }
+            }
+            let sol = cholesky_solve_spd_multi8(&a, &rhs, ridge.max(5e-3));
+            for i in 0..RANK {
+                for c in 0..RANK {
+                    let val = sol[i][c] * (1.0 / 65536.0);
+                    g5_float[b][i][c] = val;
+                    peak5 = peak5.max(val.abs());
+                }
+            }
+        }
+
+        // Choose largest q_5 in [-2, 12] fitting peak5 * 2^{q_5} <= 127.499999.
+        let q5_opt = (-2i8..=12)
+            .rev()
+            .find(|&q| peak5 * 2f64.powi(i32::from(q)) <= 127.499999);
+        let Some(q5) = q5_opt else {
+            continue;
+        };
+        let gain5 = 2f64.powi(i32::from(q5));
+        let mut c5 = [[[0i8; RANK]; RANK]; BINS];
+        for b in 0..BINS {
+            for i in 0..RANK {
+                for c in 0..RANK {
+                    c5[b][i][c] = (g5_float[b][i][c] * gain5)
+                        .round()
+                        .clamp(-127.0, 127.0) as i8;
+                }
+            }
+        }
+        let mut worst_sum5 = 0i64;
+        for b in 0..BINS {
+            for c in 0..RANK {
+                let mut sum = 0i64;
+                for i in 0..RANK {
+                    sum += bound4[i] * i64::from(c5[b][i][c]).abs();
+                }
+                worst_sum5 = worst_sum5.max(sum);
+            }
+        }
+        if !shift_overflow_safe(worst_sum5, q5) {
+            continue;
+        }
+
+        let q5i = i32::from(q5);
+        let mut mse = 0u128;
+        for (n, &(key, target)) in samples.iter().enumerate() {
+            let b5 = usize::from(key[5]);
+            let st = state4[n];
+            for c in 0..RANK {
+                let mut sum = 0i32;
+                for i in 0..RANK {
+                    sum += st[i] * i32::from(c5[b5][i][c]);
+                }
+                let s5 = optical_tt_rounded(sum, q5i).clamp(-1_048_575, 1_048_575);
+                let pred = center[c] + optical_tt_rounded(s5, 6);
+                let d = i64::from(target[c] - pred);
+                mse += (d * d) as u128;
+            }
+        }
+        if mse < best_mse {
+            best_mse = mse;
+            best_q4 = q4;
+            best_q5 = q5;
+            best_c5 = c5;
+        }
+    }
+
+    if best_mse == u128::MAX {
+        return Err("gauge-balanced OpticalTT quantization failed to find valid shifts in [-2, 12]".into());
+    }
+    shifts[4] = best_q4;
+    shifts[5] = best_q5;
+
+    let mut flat = Vec::with_capacity(CORE_BYTES);
+    for b in 0..BINS {
+        for j in 0..RANK {
+            flat.push(c0[b][j]);
+        }
+    }
+    for m in 0..(DIM - 2) {
+        for b in 0..BINS {
+            for i in 0..RANK {
+                for j in 0..RANK {
+                    flat.push(cm[m][b][i][j]);
+                }
+            }
+        }
+    }
+    for b in 0..BINS {
+        for i in 0..RANK {
+            for c in 0..RANK {
+                flat.push(best_c5[b][i][c]);
+            }
+        }
+    }
+    if flat.len() != CORE_BYTES {
+        return Err("internal balanced TT core byte length mismatch".into());
+    }
+    Ok((flat, shifts))
+}
+
+/// Fit a 6-core rank-8 `OpticalTT` directly from dense disjoint training rays using
+/// QR-canonicalized Alternating Least Squares (TT-ALS) followed by gauge-balanced
+/// exact-integer `i8` quantization.
+pub fn fit_tt_als_balanced(
+    samples: &[(Ray, Sample)],
+    sweeps: usize,
+    ridge: f64,
+    seed: u32,
+) -> Result<Fit, String> {
+    if samples.is_empty() {
+        return Err("TT-ALS requires non-empty training samples".into());
+    }
+    let n_samples = samples.len();
+    // Prefer exact mode if a constant vacuum/miss background appears on >= 15% of samples so
+    // the TT field has exact compact support (0 residual on empty border bins -> 0 LSB error);
+    // otherwise fall back to the per-channel median.
+    let mut mode_counts: BTreeMap<Sample, usize> = BTreeMap::new();
+    for &(_, s) in samples {
+        *mode_counts.entry(s).or_insert(0) += 1;
+    }
+    let center: Sample = if let Some((&mode_val, &mode_cnt)) =
+        mode_counts.iter().max_by_key(|&(_, &cnt)| cnt)
+    {
+        if mode_cnt * 100 >= n_samples * 15 {
+            mode_val
+        } else {
+            std::array::from_fn(|c| {
+                let mut vals: Vec<i32> = samples.iter().map(|(_, s)| s[c]).collect();
+                vals.sort_unstable();
+                vals[(vals.len() - 1) / 2]
+            })
+        }
+    } else {
+        [0; RANK]
+    };
+    // Balance shared rank-8 subspace allocation across RGB appearance (range ~0..140) and
+    // full-scale opacity/depth/normal channels (range 0..255). Core G_5 still solves every
+    // output channel independently with zero magnitude bias.
+    let ch_wt: [f64; RANK] = [4.0, 4.0, 4.0, 1.2, 1.0, 0.8, 0.8, 0.8];
+    let ys: Vec<[f64; RANK]> = samples
+        .iter()
+        .map(|(_, s)| std::array::from_fn(|c| f64::from(s[c] - center[c])))
+        .collect();
+
+    let mut bins_idx: [[Vec<usize>; BINS]; DIM] =
+        std::array::from_fn(|_| std::array::from_fn(|_| Vec::new()));
+    for (n, &(key, _)) in samples.iter().enumerate() {
+        for axis in 0..DIM {
+            bins_idx[axis][usize::from(key[axis])].push(n);
+        }
+    }
+
+    let mut cores = FloatTtCores::init_smooth_orthogonal(seed);
+    let mut left_envs: [Vec<[f64; RANK]>; DIM] =
+        std::array::from_fn(|_| vec![[0.0f64; RANK]; n_samples]);
+    let mut right_envs: [Vec<[[f64; RANK]; RANK]>; DIM] =
+        std::array::from_fn(|_| vec![[[0.0f64; RANK]; RANK]; n_samples]);
+    let mut eye = [[0.0f64; RANK]; RANK];
+    for i in 0..RANK {
+        eye[i][i] = 1.0;
+    }
+
+    // Initial solve of core 5 given left-orthonormal cores 0..4.
+    for (n, &(key, _)) in samples.iter().enumerate() {
+        let mut v = cores.g0[usize::from(key[0])];
+        for k in 1..(DIM - 1) {
+            v = vec8_mat8(&v, &cores.gm[k - 1][usize::from(key[k])]);
+        }
+        left_envs[DIM - 1][n] = v;
+    }
+    cores.solve_core5(&bins_idx[5], &left_envs[5], &ys, (ridge * 4.0).max(2e-2), 0.0);
+
+    let mut sweep_records = Vec::with_capacity(sweeps * 2);
+    for sw in 0..sweeps.max(1) {
+        let sw_ridge = if sw < 2 {
+            (ridge * 2.0).max(2.5e-2)
+        } else if sw < 5 {
+            ridge.max(1.1e-2)
+        } else {
+            (ridge * 0.45).max(6e-3)
+        };
+        let ang_smooth = if sw < 2 { 0.11 } else if sw < 5 { 0.06 } else { 0.035 };
+
+        // 1. Backward half-sweep: k = 5 -> 0
+        for (n, &(key, _)) in samples.iter().enumerate() {
+            let v0 = cores.g0[usize::from(key[0])];
+            left_envs[1][n] = v0;
+            let mut v = v0;
+            for k in 1..(DIM - 1) {
+                v = vec8_mat8(&v, &cores.gm[k - 1][usize::from(key[k])]);
+                left_envs[k + 1][n] = v;
+            }
+        }
+        let mut r_env = vec![eye; n_samples];
+        cores.solve_core5(&bins_idx[5], &left_envs[5], &ys, sw_ridge, ang_smooth);
+        cores.canonicalize_backward(5);
+        for (n, &(key, _)) in samples.iter().enumerate() {
+            r_env[n] = cores.gm[4][usize::from(key[5])];
+        }
+        for k in (1..5usize).rev() {
+            let sm = if k >= 2 { ang_smooth } else { 0.0 };
+            cores.solve_core_mid(k, &bins_idx[k], &left_envs[k], &r_env, &ys, &ch_wt, sw_ridge, sm);
+            cores.canonicalize_backward(k);
+            for (n, &(key, _)) in samples.iter().enumerate() {
+                r_env[n] = mat8_mul(&cores.gm[k - 1][usize::from(key[k])], &r_env[n]);
+            }
+        }
+        cores.solve_core0(&bins_idx[0], &r_env, &ys, &ch_wt, sw_ridge * 0.5);
+        cores.canonicalize_forward(0);
+
+        sweep_records.push(Sweep {
+            direction: "als_backward",
+            calls: if sw == 0 { n_samples } else { 0 },
+            queries: n_samples,
+            swaps: 0,
+            effective_rank: vec![RANK; DIM - 1],
+            peak_weight: 1.0,
+        });
+
+        // 2. Forward half-sweep: k = 0 -> 5
+        for (n, &(key, _)) in samples.iter().enumerate() {
+            right_envs[5][n] = eye;
+            let mut r = cores.gm[4][usize::from(key[5])];
+            right_envs[4][n] = r;
+            for k in (1..5usize).rev() {
+                r = mat8_mul(&cores.gm[k - 1][usize::from(key[k])], &r);
+                right_envs[k - 1][n] = r;
+            }
+        }
+        cores.solve_core0(&bins_idx[0], &right_envs[0], &ys, &ch_wt, sw_ridge * 0.5);
+        cores.canonicalize_forward(0);
+        let mut l_env = vec![[0.0f64; RANK]; n_samples];
+        for (n, &(key, _)) in samples.iter().enumerate() {
+            l_env[n] = cores.g0[usize::from(key[0])];
+        }
+        for k in 1..5usize {
+            let sm = if k >= 2 { ang_smooth } else { 0.0 };
+            cores.solve_core_mid(k, &bins_idx[k], &l_env, &right_envs[k], &ys, &ch_wt, sw_ridge, sm);
+            cores.canonicalize_forward(k);
+            for (n, &(key, _)) in samples.iter().enumerate() {
+                l_env[n] = vec8_mat8(&l_env[n], &cores.gm[k - 1][usize::from(key[k])]);
+            }
+        }
+        cores.solve_core5(&bins_idx[5], &l_env, &ys, sw_ridge, ang_smooth);
+
+        sweep_records.push(Sweep {
+            direction: "als_forward",
+            calls: 0,
+            queries: n_samples,
+            swaps: 0,
+            effective_rank: vec![RANK; DIM - 1],
+            peak_weight: 1.0,
+        });
+    }
+
+    let (q_cores, shifts) = quantize_tt_balanced(&cores, center, samples, &bins_idx[5], ridge)?;
+    let training: BTreeMap<Ray, Sample> = samples.iter().copied().collect();
+    Ok(Fit {
+        center,
+        cores: q_cores,
+        shifts,
+        sweeps: sweep_records,
+        training,
+    })
+}
+
 /// Distill one MERA scale level from an `OfflineOracle` with strictly disjoint
-/// TT-Cross training, STE training, STE validation, and untouched evaluation splits.
+/// TT-ALS / TT-Cross training, STE training, STE validation, finite certification domain,
+/// and untouched evaluation splits.
 pub fn distill_mera_level<O: OfflineOracle>(
     oracle: &mut O,
     level: u8,
@@ -1024,17 +2317,33 @@ pub fn distill_mera_level<O: OfflineOracle>(
     }
 
     let level_seed = cfg.seed ^ u32::from(level).wrapping_mul(0x9E37_79B9);
-    let mut fit = Cross::new(oracle)
-        .centered(level_seed, cfg.center_samples)?
-        .fit(cfg.cross_cycles, level_seed)?;
+    let mut used = BTreeSet::new();
+    let als_train_rays = if cfg.als_train_count > 0 {
+        Some(sample_als_train_rays(
+            oracle,
+            level_seed,
+            cfg.als_train_count,
+            &mut used,
+        )?)
+    } else {
+        None
+    };
+    let mut fit_opt = if als_train_rays.is_none() {
+        let cross_fit = Cross::new(oracle)
+            .centered(level_seed, cfg.center_samples)?
+            .fit(cfg.cross_cycles, level_seed)?;
+        used.extend(cross_fit.training.keys().copied());
+        Some(cross_fit)
+    } else {
+        None
+    };
 
-    // Track ALL keys seen during TT-Cross fitting so all 5 splits are strictly pairwise disjoint:
-    //   1. fit.training (TT-Cross queries)
+    // All 5 splits are strictly pairwise disjoint via shared `used`:
+    //   1. fit.training (TT-ALS or TT-Cross queries)
     //   2. train_rays (STE training)
     //   3. val_rays (STE validation)
     //   4. cert_domain_rays (finite certification domain where bounded DefectM may be mined)
     //   5. unseen_eval_rays (strictly untouched read-only held-out evaluation; NEVER memorized!)
-    let mut used: BTreeSet<Ray> = fit.training.keys().copied().collect();
     let train_rays = sample_disjoint_rays(
         oracle,
         b"optical-mera-ste-train-v1",
@@ -1063,6 +2372,38 @@ pub fn distill_mera_level<O: OfflineOracle>(
         cfg.unseen_eval_count,
         &mut used,
     )?;
+
+    let mut fit = if let Some(ref als_samples) = als_train_rays {
+        let restarts = cfg.als_restarts.max(1);
+        let mut best_fit: Option<Fit> = None;
+        let mut best_val_score = u128::MAX;
+        for r in 0..restarts {
+            let r_seed = level_seed ^ (r as u32).wrapping_mul(0x517C_C1B7);
+            let r_ridge = match r {
+                0 => cfg.als_ridge,
+                1 => (cfg.als_ridge * 0.55).max(5e-3),
+                _ => (cfg.als_ridge * 1.6).min(5e-2),
+            };
+            let cand = fit_tt_als_balanced(als_samples, cfg.als_sweeps, r_ridge, r_seed)?;
+            // Select strictly on disjoint `val_rays` (NEVER touches `unseen_eval_rays`!).
+            let mut val_score = 0u128;
+            for &(k, target) in &val_rays {
+                let pred = eval_optical_tt_int(&cand, k)?;
+                for c in 0..RANK {
+                    let d = i64::from(target[c] - pred[c]);
+                    let w = if c < 3 { 3u128 } else { 1u128 };
+                    val_score += w * ((d * d) as u128);
+                }
+            }
+            if val_score < best_val_score {
+                best_val_score = val_score;
+                best_fit = Some(cand);
+            }
+        }
+        best_fit.ok_or("TT-ALS produced no valid candidate fit")?
+    } else {
+        fit_opt.take().ok_or("missing TT-Cross fit")?
+    };
 
     // Active-bin integer STE refinement on disjoint train/val splits.
     let (ste_before_val_l1, ste_after_val_l1) =
@@ -1645,5 +2986,54 @@ mod tests {
         // Reject out-of-range shift certificate (> 12 or < -2).
         fit.shifts[0] = 13;
         assert!(eval_optical_tt_int(&fit, eval_keys[0].0).is_err());
+    }
+
+    #[test]
+    fn tt_als_balanced_recovers_disjoint_6d_signal_with_zero_lsb_wtt2_parity() {
+        struct Smooth6D;
+        impl OfflineOracle for Smooth6D {
+            fn sample(&mut self, key: Ray) -> Result<Sample, String> {
+                let u = i32::from(key[0]) - 15;
+                let v = i32::from(key[1]) - 15;
+                let alpha = (255 - (u * u + v * v) / 2).clamp(0, 255);
+                let lit = (128 + (i32::from(key[4]) - 15) * 4 + (i32::from(key[5]) - 15) * 3)
+                    .clamp(32, 240);
+                let view = (200 + (i32::from(key[2]) - 15) * 2 - (i32::from(key[3]) - 15))
+                    .clamp(128, 255);
+                let r = ((((90 + u * 2) * lit) >> 8) * alpha / 255).clamp(0, 255);
+                let g = ((((120 + v * 2) * lit) >> 8) * alpha / 255).clamp(0, 255);
+                let b = ((((76 * view) >> 8) * lit >> 8) * alpha / 255).clamp(0, 255);
+                let depth = (255 - (alpha * 140) / 255).clamp(0, 255);
+                let nx = (128 + (u * 5 * alpha) / 255).clamp(0, 255);
+                let ny = (128 + (v * 5 * alpha) / 255).clamp(0, 255);
+                let mat = (96 * alpha / 255).clamp(0, 191);
+                Ok([r, g, b, alpha, depth, nx, ny, mat])
+            }
+        }
+        let mut oracle = Smooth6D;
+        let mut used = BTreeSet::new();
+        let train = sample_als_train_rays(&mut oracle, 77, 4096, &mut used).unwrap();
+        let unseen =
+            sample_disjoint_rays(&mut oracle, b"unit-unseen-v1", 77, 160, &mut used).unwrap();
+        let fit = fit_tt_als_balanced(&train, 6, 1.5e-2, 77).unwrap();
+        assert_eq!(fit.cores.len(), CORE_BYTES);
+        assert!(fit.shifts.iter().all(|&q| (-2..=12).contains(&q)));
+        let words = encode_wtt2_words(&fit, "unit-smooth-6d").unwrap();
+        let mut pairs = Vec::with_capacity(unseen.len());
+        let mut base_pairs = Vec::with_capacity(unseen.len());
+        for &(k, target) in &unseen {
+            assert!(!fit.training.contains_key(&k));
+            let p_fit = eval_optical_tt_int(&fit, k).unwrap();
+            let p_wtt = eval_wtt2_words_int(&words, k).unwrap();
+            assert_eq!(p_fit, p_wtt);
+            pairs.push((target, p_fit));
+            base_pairs.push((target, fit.center));
+        }
+        let psnr = compute_rgb_psnr_db(&pairs);
+        let base_psnr = compute_rgb_psnr_db(&base_pairs);
+        assert!(
+            psnr >= 32.0 && psnr > base_psnr + 8.0,
+            "TT-ALS balanced fit should exceed 32 dB and beat baseline by >8 dB (got {psnr:.2} dB vs {base_psnr:.2} dB)"
+        );
     }
 }

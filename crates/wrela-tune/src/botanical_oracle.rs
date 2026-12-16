@@ -1500,10 +1500,10 @@ impl BotanicalRayOracle {
             };
             [r, g, b, 255, depth_q8, nx_u8, ny_u8, mat_sss]
         } else {
-            let sky_r = (176 - (sy >> 4)).clamp(0, 255) as i32;
-            let sky_g = (198 - (sy >> 5)).clamp(0, 255) as i32;
-            let sky_b = 218;
-            [sky_r, sky_g, sky_b, 0, 255, 128, 128, 0]
+            // Premultiplied transparent miss encoding (RGB=0, opacity=0, depth=255, neutral normal, mat=0).
+            // Eliminates blue-sky fringe halos under MERA foliage prefiltering so Northlight composites
+            // cleanly over sky/river/canopy backgrounds using fractional opacity.
+            [0, 0, 0, 0, 255, 128, 128, 0]
         }
     }
 }
@@ -1522,7 +1522,20 @@ impl OfflineOracle for BotanicalRayOracle {
 
         match self.mera_level {
             0 => {
-                // Level 0 (Coarse canopy shell / Far > 15 m): 3x3 SGGX canopy coverage filter.
+                // Level 0 (Coarse canopy shell / Far > 15 m): 4x4 SGGX canopy coverage beam filter.
+                let mut acc = [0i64; 8];
+                for dy in [-192i64, -64, 64, 192] {
+                    for dx in [-192i64, -64, 64, 192] {
+                        let s = self.shade_single_ray(u_q4 + dx, v_q4 + dy, sx, sy, lx, ly);
+                        for j in 0..8 {
+                            acc[j] += i64::from(s[j]);
+                        }
+                    }
+                }
+                Ok(std::array::from_fn(|j| ((acc[j] + 8) >> 4) as i32))
+            }
+            1 => {
+                // Level 1 (Mid bough clusters / 2..15 m): 3x3 bough-cluster beam filter.
                 let mut acc = [0i64; 8];
                 let step = 112i64;
                 for dy in [-step, 0, step] {
@@ -1533,23 +1546,19 @@ impl OfflineOracle for BotanicalRayOracle {
                         }
                     }
                 }
-                Ok(std::array::from_fn(|j| (acc[j] / 9) as i32))
+                Ok(std::array::from_fn(|j| ((acc[j] + 4) / 9) as i32))
             }
-            1 => {
-                // Level 1 (Mid bough clusters / 2..15 m): 2x2 cluster filter.
+            _ => {
+                // Level 2 (Fine twigs & leaves / Close < 2 m): 2x2 rotated-grid sub-cell RGSS filter.
                 let mut acc = [0i64; 8];
-                let step = 48i64;
-                for dy in [-step, step] {
-                    for dx in [-step, step] {
-                        let s = self.shade_single_ray(u_q4 + dx, v_q4 + dy, sx, sy, lx, ly);
-                        for j in 0..8 {
-                            acc[j] += i64::from(s[j]);
-                        }
+                for (dx, dy) in [(-36i64, -12i64), (12, -36), (36, 12), (-12, 36)] {
+                    let s = self.shade_single_ray(u_q4 + dx, v_q4 + dy, sx, sy, lx, ly);
+                    for j in 0..8 {
+                        acc[j] += i64::from(s[j]);
                     }
                 }
-                Ok(std::array::from_fn(|j| (acc[j] >> 2) as i32))
+                Ok(std::array::from_fn(|j| ((acc[j] + 2) >> 2) as i32))
             }
-            _ => Ok(self.shade_single_ray(u_q4, v_q4, sx, sy, lx, ly)),
         }
     }
 }
