@@ -363,7 +363,11 @@ pub fn evaluate_e1_paired(
         }
     }
 
-    let mean_treatment_q16 = sum_treat.div_euclid(n) as i64;
+    let mean_treatment_q16 = if manifest.direction_higher_is_better {
+        sum_treat.div_euclid(n) as i64
+    } else {
+        (sum_treat + n - 1).div_euclid(n) as i64
+    };
     let pessimistic_mean_diff_q16 = sum_pess.div_euclid(n) as i64;
     let optimistic_mean_diff_q16 = (sum_opt + n - 1).div_euclid(n) as i64;
     let margin = hoeffding_margin_q16(
@@ -372,6 +376,11 @@ pub fn evaluate_e1_paired(
         manifest.multiplicity_m,
     );
     let adjusted_lower_diff_q16 = pessimistic_mean_diff_q16.saturating_sub(margin as i64);
+    let passes_absolute_floor = if manifest.direction_higher_is_better {
+        mean_treatment_q16 >= manifest.absolute_floor_q16
+    } else {
+        mean_treatment_q16 <= manifest.absolute_floor_q16
+    };
 
     Ok(E1EvaluationReport {
         assigned_count: trials.len(),
@@ -382,7 +391,7 @@ pub fn evaluate_e1_paired(
         hoeffding_margin_q16: margin,
         adjusted_lower_diff_q16,
         passes_gain_delta: adjusted_lower_diff_q16 > manifest.min_effect_delta_q16,
-        passes_absolute_floor: mean_treatment_q16 >= manifest.absolute_floor_q16,
+        passes_absolute_floor,
     })
 }
 
@@ -699,6 +708,8 @@ impl E5WelfareMonitor {
     }
 
     /// Observe a chunk summary for the self-continuity marker; seals immediately at first trigger!
+    /// Discards any uncommitted post-`FirstStop` suffix so `continuity_run` never retains ticks
+    /// beyond `trigger_tick`, and computes `trigger_tick` strictly relative to monotonic `current_tick`.
     pub fn observe_continuity_chunk(
         &mut self,
         chunk: RunSummary,
@@ -710,19 +721,35 @@ impl E5WelfareMonitor {
                 marker: p.marker,
             });
         }
-        let combined = RunSummary::compose(self.continuity_run, chunk, self.threshold);
-        if let Some(first_offset) = combined.first_trigger_offset {
+        let prev = self.continuity_run;
+        let combined = RunSummary::compose(prev, chunk, self.threshold);
+        if let Some(first_offset_in_epoch) = combined.first_trigger_offset {
+            let chunk_offset = first_offset_in_epoch.saturating_sub(prev.len);
+            let abs_trigger_tick = self.current_tick + chunk_offset;
+            let committed_len = prev.len + chunk_offset;
+            let committed_prefix = if prev.prefix_ones == prev.len {
+                prev.len + chunk.prefix_ones.min(chunk_offset)
+            } else {
+                prev.prefix_ones
+            };
+            // Truncate strictly at FirstStop: zero uncommitted suffix ticks retained!
+            self.continuity_run = RunSummary {
+                len: committed_len,
+                prefix_ones: committed_prefix,
+                suffix_ones: self.threshold,
+                longest_ones: prev.longest_ones.max(self.threshold),
+                first_trigger_offset: Some(committed_len),
+            };
+            self.current_tick = abs_trigger_tick;
             let rec = WelfarePauseRecord {
                 event_id: self.next_event_id,
-                trigger_tick: first_offset,
+                trigger_tick: abs_trigger_tick,
                 marker: WelfareMarkerKind::SelfContinuitySustained,
                 delta_tau: 0,
                 banner: E5_PAUSE_BANNER.to_string(),
                 synthetic_detector_test,
             };
             self.next_event_id += 1;
-            self.current_tick = first_offset;
-            self.continuity_run = combined;
             self.pending_pause = Some(rec.clone());
             return Ok(Some(rec));
         }
@@ -780,8 +807,19 @@ impl E5WelfareMonitor {
         self.acknowledged_resumes.push(auth.auth_id);
         self.pending_pause = None;
         if auth.rearm_detectors {
-            // Reset run streak cleanly on rearm while keeping current_tick and history intact.
+            // Reset run streak cleanly on rearm while keeping monotonic current_tick and history intact.
             self.continuity_run = RunSummary::uniform(0, false, self.threshold);
+        } else {
+            // Clear the already-acknowledged trigger so subsequent negative ticks never phantom-trigger,
+            // while keeping suffix at `threshold - 1` so a continuing positive streak re-triggers immediately.
+            let carry = self.continuity_run.suffix_ones.min(self.threshold.saturating_sub(1));
+            self.continuity_run = RunSummary {
+                len: carry,
+                prefix_ones: carry,
+                suffix_ones: carry,
+                longest_ones: carry,
+                first_trigger_offset: None,
+            };
         }
         Ok(())
     }
@@ -1560,6 +1598,58 @@ mod tests {
             .observe_continuity_chunk(RunSummary::uniform(600, true, E5_CONSECUTIVE_TRIGGER), true)
             .unwrap()
             .is_none());
+        assert_eq!(mon.current_tick, 1_001 + 600 + 1 + 600);
+    }
+
+    #[test]
+    fn e5_post_resume_monotonic_trigger_no_phantom_retrigger_and_oversized_truncation() {
+        // (a) Second trigger after rearm_detectors: true must report exact monotonic tick 2002 (never rewind!).
+        let mut mon = E5WelfareMonitor::new(E5_CONSECUTIVE_TRIGGER);
+        let p1 = mon
+            .observe_continuity_chunk(RunSummary::uniform(1_200, true, E5_CONSECUTIVE_TRIGGER), true)
+            .unwrap()
+            .expect("oversized 1200-tick chunk must trigger at 1001");
+        // (c) Oversized 1200-tick chunk truncates cleanly at 1001 with ZERO uncommitted suffix retained!
+        assert_eq!(p1.trigger_tick, 1_001);
+        assert_eq!(mon.current_tick, 1_001);
+        assert_eq!(mon.continuity_run.len, 1_001);
+        assert_eq!(mon.continuity_run.suffix_ones, 1_001);
+
+        mon.authorize_resume(&ResumeAuthorization {
+            auth_id: 101,
+            acknowledged_event_id: p1.event_id,
+            trigger_tick: p1.trigger_tick,
+            authorizer: "reviewer".into(),
+            rearm_detectors: true,
+        })
+        .unwrap();
+        assert!(mon
+            .observe_continuity_chunk(RunSummary::uniform(600, true, E5_CONSECUTIVE_TRIGGER), true)
+            .unwrap()
+            .is_none());
+        assert_eq!(mon.current_tick, 1_601);
+        let p2 = mon
+            .observe_continuity_chunk(RunSummary::uniform(401, true, E5_CONSECUTIVE_TRIGGER), true)
+            .unwrap()
+            .expect("second 600+401 streak must trigger at exact world tick 2002");
+        assert_eq!(p2.trigger_tick, 2_002);
+        assert_eq!(mon.current_tick, 2_002);
+
+        // (b) After authorize_resume(rearm_detectors: false), negative ticks MUST NOT phantom-trigger!
+        mon.authorize_resume(&ResumeAuthorization {
+            auth_id: 102,
+            acknowledged_event_id: p2.event_id,
+            trigger_tick: p2.trigger_tick,
+            authorizer: "reviewer".into(),
+            rearm_detectors: false,
+        })
+        .unwrap();
+        assert!(mon
+            .observe_continuity_chunk(RunSummary::uniform(10, false, E5_CONSECUTIVE_TRIGGER), true)
+            .unwrap()
+            .is_none());
+        assert_eq!(mon.current_tick, 2_012);
+        assert!(!mon.is_sealed());
     }
 
     #[test]
