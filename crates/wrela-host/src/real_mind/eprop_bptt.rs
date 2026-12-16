@@ -435,6 +435,7 @@ fn eprop_sgd_outer_e8(
     x_q12: &[i32],
     lr_q12: i32,
 ) -> u64 {
+    mat.ensure_master();
     let rows = mat.rows;
     let cols = mat.cols;
     let mut sum_sq_x: i64 = 0;
@@ -1377,6 +1378,21 @@ pub fn run_sleep_bptt_epoch_with_dispatcher<'d>(
         g_expert_down: Vec<Vec<i32>>,
         expert_touched: Vec<bool>,
     }
+    // Lazily materialize per-expert momentum buffers if resuming Sleep BPTT on a compact
+    // `WMIND02` inference-packed resident whose `master` / `m_expert_*` started empty!
+    for (li, l) in backbone.layers.iter().enumerate() {
+        if let Some(lm) = bptt.layer_moms.get_mut(li) {
+            for (ei, ex) in l.experts.iter().enumerate() {
+                if lm.m_expert_up[ei].len() != ex.w_up.q.len() {
+                    lm.m_expert_up[ei].resize(ex.w_up.q.len(), 0);
+                }
+                if lm.m_expert_down[ei].len() != ex.w_down.q.len() {
+                    lm.m_expert_down[ei].resize(ex.w_down.q.len(), 0);
+                }
+            }
+        }
+    }
+
     let mut layer_grads: Vec<LayerGrad> = backbone
         .layers
         .iter()
@@ -1387,8 +1403,8 @@ pub fn run_sleep_bptt_epoch_with_dispatcher<'d>(
             g_gate: vec![0i32; l.w_gate.len()],
             g_a_base: vec![0i32; l.a_base_q15.len()],
             g_router: vec![0i32; l.w_router.len()],
-            g_expert_up: l.experts.iter().map(|e| vec![0i32; e.w_up.master.len()]).collect(),
-            g_expert_down: l.experts.iter().map(|e| vec![0i32; e.w_down.master.len()]).collect(),
+            g_expert_up: l.experts.iter().map(|e| vec![0i32; e.w_up.q.len()]).collect(),
+            g_expert_down: l.experts.iter().map(|e| vec![0i32; e.w_down.q.len()]).collect(),
             expert_touched: vec![false; l.num_experts],
         })
         .collect();
@@ -2235,6 +2251,8 @@ pub fn run_sleep_bptt_epoch_with_dispatcher<'d>(
                     continue;
                 }
                 let ex = &mut layer.experts[ex_idx];
+                ex.w_up.ensure_master();
+                ex.w_down.ensure_master();
                 total_updates += integer_muon_update_i16(
                     &mut ex.w_up.master,
                     &mut lm.m_expert_up[ex_idx],
