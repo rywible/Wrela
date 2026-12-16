@@ -2,14 +2,26 @@
 //! benchmarks bridging `wrela_host::real_mind::PureIntBackbone` (`DEFAULT_VERIFIED`
 //! 3.25M & `SCALE_16M` 22.57M `2*E8` Sparse Top-2 MoE) onto `wrela_gpu::mind_gpu`.
 
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::process::Command;
+use std::sync::Arc;
+use std::time::Instant;
+
 use wrela_cli::mind_gpu_bridge::{
-    benchmark_real_mind_moe_gpu, cpu_layer_moe_top2_ref, verify_layer_i8_eprop_roundtrip,
-    ExpertProjection, RealMindGpuResident,
+    benchmark_real_mind_moe_gpu, cpu_layer_moe_top2_ref,
+    default_real_mind_study_room_with_resident, verify_layer_i8_eprop_roundtrip, ExpertProjection,
+    GpuAcceleratedDialogueResident, LiveRealMindBackend, RealMindGpuResident,
 };
 use wrela_gpu::mind_gpu::{EpropUpdateConfig, MindGpuEngine, MoeTopKRoute};
 use wrela_gpu::GpuContext;
 use wrela_host::real_mind::backbone::{DetRng, MindConfig, PureIntBackbone, SENSORY_FLAT_DIM};
 use wrela_host::real_mind::eprop_bptt::{online_eprop_utterance_step, EPropEligibility};
+use wrela_host::real_mind::RealMindDialogueResident;
+use wrela_web::dialogue_server::{
+    DialogueSessionServer, MoveResponse, PointResponse, SessionStateDto, SleepResponse,
+    TalkResponse,
+};
 
 fn make_sensory(seed: u64) -> ([i32; SENSORY_FLAT_DIM], Vec<u16>) {
     let mut rng = DetRng::new(seed);
@@ -440,4 +452,329 @@ fn honest_m4_metal_vs_cpu_latency_3m_and_22m_single_tick_and_sleep_batch() {
             );
         }
     }
+}
+
+fn http_json(addr: SocketAddr, method: &str, path: &str, body: Option<&str>) -> (u16, String) {
+    let mut stream = TcpStream::connect(addr).expect("connect dialogue server");
+    let payload = body.unwrap_or("");
+    let req = if body.is_some() {
+        format!(
+            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+            payload.len()
+        )
+    } else {
+        format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n")
+    };
+    stream.write_all(req.as_bytes()).expect("write HTTP request");
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw).expect("read HTTP response");
+    let (head, resp_body) = raw.split_once("\r\n\r\n").expect("valid HTTP response");
+    let status: u16 = head
+        .lines()
+        .next()
+        .unwrap_or("")
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .expect("HTTP status code");
+    (status, resp_body.to_string())
+}
+
+#[test]
+fn wrela_dialogue_cli_check_cpu_vs_gpu_zero_lsb_parity() {
+    if GpuContext::acquire().is_err() {
+        eprintln!("[mind_gpu_real_parity] skipping live CLI --gpu check (no GPU adapter)");
+        return;
+    }
+
+    let bin = env!("CARGO_BIN_EXE_wrela");
+
+    // 1. CPU default: `wrela dialogue --check --seed 77`
+    let t_cpu = Instant::now();
+    let cpu_out = Command::new(bin)
+        .args(["dialogue", "--check", "--seed", "77"])
+        .output()
+        .expect("spawn wrela dialogue --check");
+    let cpu_cli_ms = t_cpu.elapsed().as_secs_f64() * 1000.0;
+    assert!(
+        cpu_out.status.success(),
+        "CPU wrela dialogue --check failed: stderr={}",
+        String::from_utf8_lossy(&cpu_out.stderr)
+    );
+    let cpu_json: serde_json::Value =
+        serde_json::from_slice(&cpu_out.stdout).expect("parse CPU --check JSON");
+    assert_eq!(cpu_json["ok"], true);
+    assert_eq!(cpu_json["check_passed"], true);
+    assert_eq!(cpu_json["gpu"], false);
+    assert_eq!(cpu_json["backend"], "cpu");
+    assert!(cpu_json["gpu_telemetry"].is_null());
+    assert_eq!(cpu_json["learned_params"], 3_252_500);
+
+    // 2. Apple M4 Metal GPU: `wrela dialogue --check --gpu --seed 77`
+    let t_gpu = Instant::now();
+    let gpu_out = Command::new(bin)
+        .args(["dialogue", "--check", "--gpu", "--seed", "77"])
+        .output()
+        .expect("spawn wrela dialogue --check --gpu");
+    let gpu_cli_ms = t_gpu.elapsed().as_secs_f64() * 1000.0;
+    assert!(
+        gpu_out.status.success(),
+        "GPU wrela dialogue --check --gpu failed: stderr={}",
+        String::from_utf8_lossy(&gpu_out.stderr)
+    );
+    let gpu_json: serde_json::Value =
+        serde_json::from_slice(&gpu_out.stdout).expect("parse GPU --check JSON");
+    assert_eq!(gpu_json["ok"], true);
+    assert_eq!(gpu_json["check_passed"], true);
+    assert_eq!(gpu_json["gpu"], true);
+    assert!(
+        gpu_json["backend"]
+            .as_str()
+            .map(|s| s.ends_with("-mind-gpu"))
+            .unwrap_or(false),
+        "unexpected GPU backend label: {}",
+        gpu_json["backend"]
+    );
+    assert_eq!(gpu_json["learned_params"], 3_252_500);
+
+    // 3. Strict 0-LSB bit-exact parity across ALL deterministic CLI check summary fields!
+    assert_eq!(
+        gpu_json["check_summary"], cpu_json["check_summary"],
+        "wrela dialogue --check --gpu must match CPU bit-for-bit"
+    );
+    assert_eq!(gpu_json["learned_params"], cpu_json["learned_params"]);
+    assert_eq!(gpu_json["resident_bytes"], cpu_json["resident_bytes"]);
+    assert_eq!(gpu_json["check_summary"]["human_energy_drift_mj"], 0);
+    assert_eq!(gpu_json["check_summary"]["resident_energy_drift_mj"], 0);
+
+    // 4. Positive controls on GPU telemetry: real hardware adapter, dispatches, sleep batches,
+    // expert syncs, zero-float shader audit, and zero-LSB verification!
+    let tel = &gpu_json["gpu_telemetry"];
+    assert_eq!(tel["zero_float_certified"], true);
+    assert_eq!(tel["zero_lsb_verified"], true);
+    assert!(tel["e8_gpu_bytes"].as_u64().unwrap_or(0) > 0);
+    assert!(tel["gpu_forward_dispatches"].as_u64().unwrap_or(0) > 0);
+    assert!(tel["gpu_sleep_batches"].as_u64().unwrap_or(0) >= 2);
+    assert!(tel["gpu_synced_experts"].as_u64().unwrap_or(0) > 0);
+    assert!(tel["zero_lsb_verified_layers"].as_u64().unwrap_or(0) > 0);
+
+    // 5. Negative control: unknown CLI flag fails closed with exit code 2.
+    let bad = Command::new(bin)
+        .args(["dialogue", "--bogus-gpu-flag"])
+        .output()
+        .expect("spawn invalid flag control");
+    assert_eq!(bad.status.code(), Some(2));
+
+    eprintln!(
+        "[cli dialogue --check] adapter={} ({}) cpu_cli={:.2}ms gpu_cli={:.2}ms dispatches={} sleep_batches={} synced_experts={} e8_gpu_bytes={} zero_lsb=true",
+        tel["adapter_name"].as_str().unwrap_or("?"),
+        tel["adapter_backend"].as_str().unwrap_or("?"),
+        cpu_cli_ms,
+        gpu_cli_ms,
+        tel["gpu_forward_dispatches"],
+        tel["gpu_sleep_batches"],
+        tel["gpu_synced_experts"],
+        tel["e8_gpu_bytes"],
+    );
+}
+
+#[test]
+fn live_http_dialogue_talk_and_sleep_cpu_vs_gpu_zero_lsb_parity_and_timings() {
+    let Ok(ctx) = GpuContext::acquire() else {
+        eprintln!("[mind_gpu_real_parity] skipping live HTTP GPU parity test (no adapter)");
+        return;
+    };
+    let engine = Arc::new(MindGpuEngine::new(ctx).expect("MindGpuEngine init"));
+    let seed: u64 = 0x2026_CAFE;
+
+    let cpu_resident = RealMindDialogueResident::new(1, seed);
+    let gpu_resident =
+        GpuAcceleratedDialogueResident::new(1, seed, Arc::clone(&engine)).expect("GPU resident");
+    let gpu_tel_handle = gpu_resident.telemetry_handle();
+
+    let cpu_server = DialogueSessionServer::start(
+        "127.0.0.1:0",
+        Box::new(LiveRealMindBackend::new(
+            default_real_mind_study_room_with_resident(cpu_resident),
+        )),
+    )
+    .expect("start CPU DialogueSessionServer");
+    let gpu_server = DialogueSessionServer::start(
+        "127.0.0.1:0",
+        Box::new(LiveRealMindBackend::new(
+            default_real_mind_study_room_with_resident(gpu_resident),
+        )),
+    )
+    .expect("start GPU DialogueSessionServer");
+
+    let cpu_addr = cpu_server.local_addr();
+    let gpu_addr = gpu_server.local_addr();
+
+    // 1. Initial GET /api/state parity + anti-telepathy surface check.
+    let (st_c, body_c) = http_json(cpu_addr, "GET", "/api/state", None);
+    let (st_g, body_g) = http_json(gpu_addr, "GET", "/api/state", None);
+    assert_eq!(st_c, 200);
+    assert_eq!(st_g, 200);
+    assert!(!body_c.contains("w_lm_head"));
+    assert!(!body_g.contains("w_lm_head"));
+    let state_c: SessionStateDto = serde_json::from_str(&body_c).expect("CPU state");
+    let state_g: SessionStateDto = serde_json::from_str(&body_g).expect("GPU state");
+    assert_eq!(state_g, state_c, "initial /api/state must match bit-for-bit");
+
+    // 2. POST /api/move parity.
+    let move_req = r#"{"delta_mm":[0,0,200]}"#;
+    let (st_c, body_c) = http_json(cpu_addr, "POST", "/api/move", Some(move_req));
+    let (st_g, body_g) = http_json(gpu_addr, "POST", "/api/move", Some(move_req));
+    assert_eq!(st_c, 200);
+    assert_eq!(st_g, 200);
+    let mv_c: MoveResponse = serde_json::from_str(&body_c).expect("CPU move");
+    let mv_g: MoveResponse = serde_json::from_str(&body_g).expect("GPU move");
+    assert_eq!(mv_g, mv_c);
+
+    // 3. POST /api/point parity.
+    let pt_req = r#"{"target_mm":[-1200,1200,2000]}"#;
+    let (st_c, body_c) = http_json(cpu_addr, "POST", "/api/point", Some(pt_req));
+    let (st_g, body_g) = http_json(gpu_addr, "POST", "/api/point", Some(pt_req));
+    assert_eq!(st_c, 200);
+    assert_eq!(st_g, 200);
+    let pt_c: PointResponse = serde_json::from_str(&body_c).expect("CPU point");
+    let pt_g: PointResponse = serde_json::from_str(&body_g).expect("GPU point");
+    assert_eq!(pt_g, pt_c);
+    assert_eq!(pt_g.hit.object_label.as_deref(), Some("basalt_stone"));
+
+    // 4. 9 live awake ostensive /api/talk turns (3 rounds x 3 objects) -> strict 0-LSB parity!
+    let teach_turns = [
+        r#"{"text":"dark stone","point_target_mm":[-1200,1200,2000]}"#,
+        r#"{"text":"warm amber","point_target_mm":[0,1200,2000]}"#,
+        r#"{"text":"blue prism","point_target_mm":[1200,1200,2000]}"#,
+    ];
+    let mut cpu_talk_us = 0u64;
+    let mut gpu_talk_us = 0u64;
+    for round in 0..3 {
+        for (idx, payload) in teach_turns.iter().enumerate() {
+            let tc = Instant::now();
+            let (st_c, body_c) = http_json(cpu_addr, "POST", "/api/talk", Some(payload));
+            cpu_talk_us += tc.elapsed().as_micros() as u64;
+
+            let tg = Instant::now();
+            let (st_g, body_g) = http_json(gpu_addr, "POST", "/api/talk", Some(payload));
+            gpu_talk_us += tg.elapsed().as_micros() as u64;
+
+            assert_eq!(st_c, 200);
+            assert_eq!(st_g, 200);
+            let resp_c: TalkResponse = serde_json::from_str(&body_c).expect("CPU talk");
+            let resp_g: TalkResponse = serde_json::from_str(&body_g).expect("GPU talk");
+            assert_eq!(
+                resp_g, resp_c,
+                "live HTTP /api/talk round {round} item {idx} diverged between CPU and GPU"
+            );
+            assert_eq!(resp_g.speaker_energy_ledger.drift_mj, 0);
+            assert_eq!(resp_g.resident_outcomes[0].resident_energy_ledger.drift_mj, 0);
+        }
+    }
+
+    let tel_before_sleep = gpu_tel_handle.lock().unwrap().clone();
+    assert!(tel_before_sleep.gpu_forward_dispatches >= 27); // 9 turns * 3 layers
+    assert!(tel_before_sleep.gpu_synced_experts > 0);
+    assert_eq!(tel_before_sleep.gpu_sleep_batches, 0);
+
+    // 5. Live POST /api/sleep (3 epochs across 9 replay episodes = 18 replay ticks batched on GPU).
+    let sleep_req = r#"{"ticks":3}"#;
+    let tc = Instant::now();
+    let (st_c, body_c) = http_json(cpu_addr, "POST", "/api/sleep", Some(sleep_req));
+    let cpu_sleep_us = tc.elapsed().as_micros() as u64;
+
+    let tg = Instant::now();
+    let (st_g, body_g) = http_json(gpu_addr, "POST", "/api/sleep", Some(sleep_req));
+    let gpu_sleep_us = tg.elapsed().as_micros() as u64;
+
+    assert_eq!(st_c, 200);
+    assert_eq!(st_g, 200);
+    let sleep_c: SleepResponse = serde_json::from_str(&body_c).expect("CPU sleep");
+    let sleep_g: SleepResponse = serde_json::from_str(&body_g).expect("GPU sleep");
+    assert_eq!(
+        sleep_g, sleep_c,
+        "live HTTP /api/sleep must match bit-for-bit between CPU and GPU"
+    );
+    assert!(sleep_g.reports[0].episodes_replayed > 0);
+
+    let tel_after_sleep = gpu_tel_handle.lock().unwrap().clone();
+    assert_eq!(
+        tel_after_sleep.gpu_sleep_batches, 2,
+        "sleep must run pre-sleep + post-sleep batched GPU verification passes"
+    );
+    assert_eq!(
+        tel_after_sleep.gpu_sleep_ticks_dispatched, 36,
+        "9 episodes * 2 ticks * 2 (pre + post) = 36 sleep ticks dispatched on GPU"
+    );
+    assert!(
+        tel_after_sleep.gpu_synced_experts >= tel_before_sleep.gpu_synced_experts,
+        "post-sleep sync must keep GPU slabs coherent"
+    );
+
+    // 6. 3 held-out silent pointing /api/talk eval queries (zero weight updates!).
+    let eval_queries = [
+        r#"{"text":"","point_target_mm":[-1200,1200,2000]}"#,
+        r#"{"text":"","point_target_mm":[0,1200,2000]}"#,
+        r#"{"text":"","point_target_mm":[1200,1200,2000]}"#,
+    ];
+    for (idx, payload) in eval_queries.iter().enumerate() {
+        let (st_c, body_c) = http_json(cpu_addr, "POST", "/api/talk", Some(payload));
+        let (st_g, body_g) = http_json(gpu_addr, "POST", "/api/talk", Some(payload));
+        assert_eq!(st_c, 200);
+        assert_eq!(st_g, 200);
+        let resp_c: TalkResponse = serde_json::from_str(&body_c).expect("CPU eval talk");
+        let resp_g: TalkResponse = serde_json::from_str(&body_g).expect("GPU eval talk");
+        assert_eq!(
+            resp_g, resp_c,
+            "silent pointing eval query {idx} diverged between CPU and GPU"
+        );
+        assert_eq!(resp_g.speaker_energy_ledger.drift_mj, 0);
+        assert_eq!(resp_g.resident_outcomes[0].resident_energy_ledger.drift_mj, 0);
+    }
+
+    // Negative control on eval: silent pointing queries must NOT sync any weights (`gpu_synced_experts`
+    // unchanged) while still dispatching live GPU forward verification passes (`gpu_forward_dispatches` +9)!
+    let tel_final = gpu_tel_handle.lock().unwrap().clone();
+    assert_eq!(
+        tel_final.gpu_synced_experts, tel_after_sleep.gpu_synced_experts,
+        "silent eval queries must perform zero weight mutations"
+    );
+    assert_eq!(
+        tel_final.gpu_forward_dispatches,
+        tel_after_sleep.gpu_forward_dispatches + 9,
+        "3 silent eval queries x 3 layers = +9 live GPU forward dispatches"
+    );
+    assert!(tel_final.zero_float_certified);
+    assert!(tel_final.zero_lsb_verified);
+
+    // 7. Final GET /api/state bit-exact parity across CPU & GPU servers!
+    let (st_c, body_c) = http_json(cpu_addr, "GET", "/api/state", None);
+    let (st_g, body_g) = http_json(gpu_addr, "GET", "/api/state", None);
+    assert_eq!(st_c, 200);
+    assert_eq!(st_g, 200);
+    let final_c: SessionStateDto = serde_json::from_str(&body_c).expect("CPU final state");
+    let final_g: SessionStateDto = serde_json::from_str(&body_g).expect("GPU final state");
+    assert_eq!(final_g, final_c, "final /api/state must match bit-for-bit");
+
+    cpu_server.shutdown();
+    gpu_server.shutdown();
+
+    eprintln!(
+        "[live HTTP dialogue CPU vs GPU on {} ({})] 9x/api/talk: cpu={:.2}ms ({:.2}ms/turn) gpu={:.2}ms ({:.2}ms/turn) | /api/sleep(3 epochs, 18 replay ticks): cpu={:.2}ms gpu={:.2}ms | gpu_fwd_compute={:.2}ms gpu_fwd_e2e={:.2}ms gpu_sleep_compute={:.2}ms gpu_sleep_e2e={:.2}ms | dispatches={} synced_experts={} zero_lsb=true",
+        tel_final.adapter_name,
+        tel_final.adapter_backend,
+        cpu_talk_us as f64 / 1000.0,
+        cpu_talk_us as f64 / 9000.0,
+        gpu_talk_us as f64 / 1000.0,
+        gpu_talk_us as f64 / 9000.0,
+        cpu_sleep_us as f64 / 1000.0,
+        gpu_sleep_us as f64 / 1000.0,
+        tel_final.gpu_forward_compute_us as f64 / 1000.0,
+        tel_final.gpu_forward_e2e_us as f64 / 1000.0,
+        tel_final.gpu_sleep_compute_us as f64 / 1000.0,
+        tel_final.gpu_sleep_e2e_us as f64 / 1000.0,
+        tel_final.gpu_forward_dispatches,
+        tel_final.gpu_synced_experts,
+    );
 }
