@@ -1,16 +1,25 @@
 // Phase 42 (Sec 5.3) Certified Runtime Holographic Dual-Space ObservePipe
 // and Zero-Float Q15 Coupled-Form Modal Audio Resonator.
-// Imports OpticalTT, DeltaFlux, and StdObserve. Every uncertified cell
-// falls back strictly to exact reference evaluation. Zero floats.
+// Imports OpticalTT, DeltaFlux, and StdObserve. Runs genuine multi-core
+// OpticalTT contractions (first -> apply_core -> apply_core) on ray/light
+// features and falls back strictly to exact reference on every uncertified cell.
 import "std/optical_tt.Wrela" as TT;
 import "std/delta_flux.Wrela" as Flux;
 import "std/observe.Wrela" as Obs;
 
 module ObserveHolo {
+  // Pack 4 signed bytes in [-127, 127] into one 32-bit OpticalTT core word.
+  step pack_i8x4(b0: i32, b1: i32, b2: i32, b3: i32) -> i32 {
+    (clamp(b0, -127, 127) & 255) |
+    ((clamp(b1, -127, 127) & 255) << 8) |
+    ((clamp(b2, -127, 127) & 255) << 16) |
+    ((clamp(b3, -127, 127) & 255) << 24)
+  }
+
   // 1. Conservative 8x8 coarse beam collapse check.
   // Collapses ONLY when all 4 tile corners have full hit coverage (depth >= 0),
   // identical material IDs, and depth span <= 1 unit. A constant RGB tile with
-  // differing depths or materials NEVER collapses.
+  // differing depths, differing materials, or any sky miss NEVER collapses.
   step coarse_tile_collapsible(d0: i32, d1: i32, d2: i32, d3: i32,
                                m0: i32, m1: i32, m2: i32, m3: i32) -> bool {
     let covered = d0 >= 0 && d1 >= 0 && d2 >= 0 && d3 >= 0;
@@ -20,25 +29,33 @@ module ObserveHolo {
     covered && same_mat && (hi - lo) <= 1
   }
 
-  // 2. Ray-envelope and OpticalTT shift-bound certificate check.
-  // Valid fits enforce shift in [-2, 12], ray depth inside certified sphere
+  // 2. Ray-envelope and multi-core OpticalTT shift-bound certificate check.
+  // Valid fits enforce all per-core shifts in [-2, 12], ray depth inside certified
   // envelope [min_d, max_d], and dynamic occluder clearance.
-  step cert_envelope_ok(shift_q: i32, depth: i32, min_d: i32, max_d: i32, occ_clear: bool) -> bool {
-    shift_q >= -2 && shift_q <= 12 && occ_clear && depth >= min_d && depth <= max_d
+  step cert_envelope_ok(q0: i32, q1: i32, q2: i32, depth: i32,
+                        min_d: i32, max_d: i32, occ_clear: bool) -> bool {
+    let shifts_ok = q0 >= -2 && q0 <= 12 && q1 >= -2 && q1 <= 12 && q2 >= -2 && q2 <= 12;
+    shifts_ok && occ_clear && depth >= min_d && depth <= max_d
   }
 
-  // 3. Certified OpticalTT contraction + bounded DefectM residual, or exact fallback.
-  // Any uncertified cell or excursion returns exact_rgb with zero approximation.
-  step holo_rgb_or_fallback(cert_ok: bool, tt_a: i32, tt_b: i32, shift_q: i32,
+  // 3. Genuine 3-core OpticalTT contraction (TT__first -> TT__apply_core -> TT__apply_core)
+  // plus bounded DefectM residual, or exact fallback on any uncertified cell.
+  // Input words (in_a, in_b) carry physical ray/light features, never exact_rgb.
+  step holo_rgb_or_fallback(cert_ok: bool,
+                            in_a: i32, in_b: i32, q0: i32,
+                            c1_a: fiber8<i32>, c1_b: fiber8<i32>, q1: i32,
+                            c2_a: fiber8<i32>, c2_b: fiber8<i32>, q2: i32,
                             defect_r: i32, defect_g: i32, defect_b: i32,
-                            flux_rgb: i32, exact_rgb: i32) -> i32 {
+                            exact_rgb: i32) -> i32 {
     if !cert_ok {
       exact_rgb
     } else {
-      let f = TT__first(tt_a, tt_b, shift_q);
-      let r0 = clamp(Flux__red(flux_rgb) + (lane8_i32(f, 0) >> 4) + defect_r, 0, 255);
-      let g0 = clamp(Flux__green(flux_rgb) + (lane8_i32(f, 1) >> 4) + defect_g, 0, 255);
-      let b0 = clamp(Flux__blue(flux_rgb) + (lane8_i32(f, 2) >> 4) + defect_b, 0, 255);
+      let x0 = TT__first(in_a, in_b, q0);
+      let x1 = TT__apply_core(x0, c1_a, c1_b, q1);
+      let x2 = TT__apply_core(x1, c2_a, c2_b, q2);
+      let r0 = clamp(TT__rounded(lane8_i32(x2, 0), 6) + clamp(defect_r, -2, 2), 0, 255);
+      let g0 = clamp(TT__rounded(lane8_i32(x2, 1), 6) + clamp(defect_g, -2, 2), 0, 255);
+      let b0 = clamp(TT__rounded(lane8_i32(x2, 2), 6) + clamp(defect_b, -2, 2), 0, 255);
       r0 | (g0 << 8) | (b0 << 16)
     }
   }
@@ -56,9 +73,6 @@ module ObserveHolo {
   }
 
   // 5. Pure-integer Q15 coupled-form modal audio resonator (Sec 5.3 item 5).
-  // Updates (x, y) oscillator state driven by an 8D AcousticWave nibble without floats:
-  //   x' = clamp(((r * (c*x - s*y)) >> 30) + drive, -32767, 32767)
-  //   y' = clamp(((r * (s*x + c*y)) >> 30), -32767, 32767)
   step modal_resonator_x(x: i32, y: i32, cos_q15: i32, sin_q15: i32, decay_q15: i32, drive: i32) -> i32 {
     let cx = (clamp(x, -32767, 32767) * clamp(cos_q15, -32767, 32767)) >> 15;
     let sy = (clamp(y, -32767, 32767) * clamp(sin_q15, -32767, 32767)) >> 15;

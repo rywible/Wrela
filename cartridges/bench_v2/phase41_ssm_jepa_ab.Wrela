@@ -2,10 +2,11 @@
 // Runs 4 isolated embodied agents under identical world physics, 21 raw
 // actuators, 24D sensorium inside strict BlanketScope, proved FloorSchedule
 // settlement & FloorPayment (0 mJ drift), and blind controls:
-//   - Agent 0: arm_ssm_jepa (unoccluded, certified zero-text prior A_q15=28672)
-//   - Agent 1: arm_tabula_rasa (unoccluded, identical pose/inputs, zero prior)
-//   - Agent 2: Stone-Wall Occluded control (arm_ssm_jepa behind stone divider)
-//   - Agent 3: Out-of-Range control (arm_tabula_rasa beyond acoustic radius)
+//   - Agent 0: speaker / spare control (Body__schema = 1)
+//   - Agent 1: arm_ssm_jepa (unoccluded, Body__schema = 0, certified Stage-0 prior)
+//   - Agent 2: arm_tabula_rasa (unoccluded, Body__schema = 0, identical sensorium
+//              & full online learning without pretrained Stage-0 prior)
+//   - Agent 3: Out-of-Range control in blind-control test harness
 import "std/body_21.Wrela" as Body<Agent>;
 import "std/sensorium_24d.Wrela" as Sense<Agent>;
 import "std/agent_mind_v2.Wrela" as Mind<Agent>;
@@ -20,11 +21,11 @@ world Phase41SsmJepaAB {
   field vel[Agent] : vec3<fix16> = 0 @world;
 
   // Private SSM-JEPA A/B state (strictly inside BlanketScope).
-  // Agent 1 = arm_ssm_jepa (certified zero-text prior A_q15=28672, Body__schema=0),
-  // Agent 2 = arm_tabula_rasa (zero prior, identical Body__schema=0 and pose ->
-  // bit-identical Sense__sensorium trajectory for apples-to-apples A/B comparison).
+  // Agent 1 = arm_ssm_jepa (certified Stage-0 zero-text prior A_q15=16384, unit-DC B=16384),
+  // Agent 2 = arm_tabula_rasa (identical online learning loop without Stage-0 prior;
+  // both share Body__schema=0 and identical initial pose -> bit-identical Sense__sensorium).
   field arm_mode[Agent] : i32 = at(1, 1) @mind;
-  field prior_a_q15[Agent] : i32 = at(1, 28672) @mind;
+  field prior_a_q15[Agent] : i32 = at(1, 16384) @mind;
   field prior_text_tokens[Agent] : i32 = 0 @mind;
   field cert_valid[Agent] : i32 = 0 @mind;
   field ema_xi[Agent] : i32 = 0 @mind;
@@ -156,28 +157,32 @@ world Phase41SsmJepaAB {
       let z_obs = lane8_i32(z_vec, 0);
 
       // 2. Check SsmJepaPrior certificate (bounds 0 <= A_q15 <= 32700, zero-text, non-collapse).
+      // Both arms run the EXACT SAME online SSM + EMA + residual adapter + multi-horizon
+      // predictor inside BlanketScope; arm_ssm_jepa initializes from the certified Stage-0
+      // unit-DC-gain prior while arm_tabula_rasa starts from uncalibrated neutral weights.
       let raw_a = prior_a_q15[a];
       let cert_ok = Jepa__prior_cert_ok(raw_a, prior_text_tokens[a], spread);
       let use_prior = arm_mode[a] == 1 && cert_ok;
-      let eff_a = if use_prior { raw_a } else { 0 };
-      let eff_b = if use_prior { 4096 } else { 0 };
+      let eff_a = if use_prior { raw_a } else { 16384 };
+      let eff_b = if use_prior { clamp(32768 - raw_a, 1, 32700) } else { 4096 };
 
       // 3. Measure prediction error against previous tick's 1-step latent forecast,
-      //    update EMA target encoder with exact remainder carry, and adapt rank-8 residual.
+      //    update EMA target encoder with exact remainder carry, and adapt rank-8 residual
+      //    online in BOTH arms.
       let err = z_obs - pred_z1[a];
       let hloss = if powered { Jepa__huber_doubled(err, 64) } else { 0 };
       let next_h = if powered { Jepa__ssm_lane_step(Mind__ssm_h[a], z_obs, eff_a, eff_b) } else { Mind__ssm_h[a] };
       let next_xi = if powered { Jepa__ema_step_xi(ema_xi[a], next_h, ema_rem[a]) } else { ema_xi[a] };
       let next_rem = if powered { Jepa__ema_step_rem(ema_xi[a], next_h, ema_rem[a]) } else { ema_rem[a] };
-      let next_res_w = if powered && use_prior {
+      let next_res_w = if powered {
         Jepa__adapt_residual_q12(res_w_q12[a], pred_z1[a], z_obs, Mind__ssm_h[a])
       } else { res_w_q12[a] };
 
-      // 4. Multi-horizon counterfactual latent predictions (k in {1, 4, 16}).
+      // 4. Multi-horizon counterfactual latent predictions (k in {1, 4, 16}) in BOTH arms.
       let next_cmd = Moral__layer_a_floor(if cur_energy > 12 { 8 } else { 0 }, cur_energy);
-      let p1 = if use_prior { Jepa__predict_latent_k(next_h, next_cmd, next_res_w, eff_a, 1) } else { next_xi };
-      let p4 = if use_prior { Jepa__predict_latent_k(next_h, next_cmd, next_res_w, eff_a, 4) } else { next_xi };
-      let p16 = if use_prior { Jepa__predict_latent_k(next_h, next_cmd, next_res_w, eff_a, 16) } else { next_xi };
+      let p1 = Jepa__predict_latent_k(next_h, next_cmd, next_res_w, eff_a, 1);
+      let p4 = Jepa__predict_latent_k(next_h, next_cmd, next_res_w, eff_a, 4);
+      let p16 = Jepa__predict_latent_k(next_h, next_cmd, next_res_w, eff_a, 16);
 
       store cert_valid[a] = if cert_ok { 1 } else { 0 };
       store spread_witness[a] = spread;

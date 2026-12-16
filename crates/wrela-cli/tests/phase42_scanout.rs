@@ -480,12 +480,23 @@ fn holo_forest_dual_space_scanout_audio_and_invariance_on_wasm_and_metal() {
 
     let mut cert_hits = 0usize;
     let mut nonzero_audio = false;
+    let mut cert_rgb_base = Vec::new();
     for i in 0..16 {
-        // Conservative coarse beam collapse: sites 0..7 smooth -> 1; sites 8..15 depth edge -> 0!
+        // Real 4-corner SDF coarse beam collapse:
+        //   0..6: flat ground hits -> collapse=1, miss=0
+        //   6..11: stone cairn silhouette edge -> collapse=0
+        //   11..16: open sky misses (d < 0) -> collapse=0, miss=1
         let collapsed: i32 = vm_cam_a.read_field("coarse_collapsed", i).unwrap();
-        assert_eq!(collapsed, if i < 8 { 1 } else { 0 }, "coarse beam guard failed site {i}");
+        let miss: i32 = vm_cam_a.read_field("coarse_miss", i).unwrap();
+        assert_eq!(collapsed, if i < 6 { 1 } else { 0 }, "coarse beam guard failed site {i}");
+        if i < 6 {
+            assert_eq!(miss, 0, "flat ground site {i} should not miss");
+        }
+        if i >= 11 {
+            assert_eq!(miss, 1, "sky site {i} should register d < 0 miss");
+        }
 
-        // Certified OpticalTT RGB matches exact SDF within L_inf <= 2 LSB.
+        // Genuine 3-core OpticalTT RGB matches exact SDF within L_inf <= 2 LSB.
         let holo: i32 = vm_cam_a.read_field("holo_rgb_sample", i).unwrap();
         let exact: i32 = vm_cam_a.read_field("exact_rgb_sample", i).unwrap();
         for shift in [0, 8, 16] {
@@ -494,6 +505,7 @@ fn holo_forest_dual_space_scanout_audio_and_invariance_on_wasm_and_metal() {
         }
         if vm_cam_a.read_field::<i32>("cert_used", i).unwrap() == 1 {
             cert_hits += 1;
+            cert_rgb_base.push((i, holo));
         }
 
         // Read-only camera trace invariance: changing cam 0x11 -> 0x77 MUST NOT affect
@@ -527,7 +539,7 @@ fn holo_forest_dual_space_scanout_audio_and_invariance_on_wasm_and_metal() {
             nonzero_audio = true;
         }
     }
-    assert!(cert_hits > 0, "expected certified OpticalTT hits inside envelope");
+    assert!(cert_hits >= 4, "expected certified 3-core OpticalTT hits on smooth ground: {cert_hits}");
     assert!(nonzero_audio, "modal lithophone audio resonator stayed silent");
 
     let snap_occ64 = vm_cam_a.state().to_vec();
@@ -535,6 +547,7 @@ fn holo_forest_dual_space_scanout_audio_and_invariance_on_wasm_and_metal() {
     // Tick 2: Dynamic occluder excursion occ=180 (> 128) -> MUST reject certification on
     // EVERY site, execute exact fallback (0 LSB error), and mark tiles dirty!
     step_drive(&mut vm_cam_a, 180, 96, 48, 0x11);
+    let mut fallback_rgb_base = Vec::new();
     for i in 0..16 {
         assert_eq!(
             vm_cam_a.read_field::<i32>("cert_used", i).unwrap(),
@@ -546,11 +559,10 @@ fn holo_forest_dual_space_scanout_audio_and_invariance_on_wasm_and_metal() {
             1,
             "excursion occ=180 failed to execute exact fallback at site {i}"
         );
-        assert_eq!(
-            vm_cam_a.read_field::<i32>("holo_rgb_sample", i).unwrap(),
-            vm_cam_a.read_field::<i32>("exact_rgb_sample", i).unwrap(),
-            "exact fallback diverged from exact SDF reference at site {i}"
-        );
+        let holo: i32 = vm_cam_a.read_field("holo_rgb_sample", i).unwrap();
+        let exact: i32 = vm_cam_a.read_field("exact_rgb_sample", i).unwrap();
+        assert_eq!(holo, exact, "exact fallback diverged from exact SDF reference at site {i}");
+        fallback_rgb_base.push(holo);
         assert_eq!(
             vm_cam_a.read_field::<i32>("tile_dirty_out", i).unwrap(),
             1,
@@ -559,11 +571,41 @@ fn holo_forest_dual_space_scanout_audio_and_invariance_on_wasm_and_metal() {
     }
     let snap_occ180 = vm_cam_a.state().to_vec();
 
-    // 3. Negative control: out-of-range OpticalTT shift_q = 13 (> 12) MUST reject
-    //    certification on ALL 16 sites and execute exact fallback!
+    // 3. Causal multi-core OpticalTT & negative controls:
+    //    (a) Mutate intermediate Core 1 (`c1_a` sun weight 32 -> 48): MUST change holo_rgb on
+    //        certified sites (occ=64), proving 3-core TT__apply_core is live (not identity/copy),
+    //        while leaving exact-fallback sites (occ=180) 100% invariant!
+    let mut_core1_src = HOLO_FOREST.replace(
+        "Holo__pack_i8x4(32, 32, 16, 0),",
+        "Holo__pack_i8x4(48, 32, 16, 0),",
+    );
+    assert_ne!(mut_core1_src, HOLO_FOREST);
+    let mut vm_core1 = load_forest(&mut w, &mut_core1_src);
+    step_drive(&mut vm_core1, 64, 96, 48, 0x11);
+    let mut core1_changed = 0usize;
+    for &(i, base_rgb) in &cert_rgb_base {
+        if vm_core1.read_field::<i32>("holo_rgb_sample", i).unwrap() != base_rgb {
+            core1_changed += 1;
+        }
+    }
+    assert_eq!(
+        core1_changed,
+        cert_rgb_base.len(),
+        "mutating Core 1 failed to affect certified 3-core OpticalTT output"
+    );
+    step_drive(&mut vm_core1, 180, 96, 48, 0x11);
+    for i in 0..16 {
+        assert_eq!(
+            vm_core1.read_field::<i32>("holo_rgb_sample", i).unwrap(),
+            fallback_rgb_base[i],
+            "mutated OpticalTT Core 1 leaked into exact-fallback site {i}"
+        );
+    }
+
+    //    (b) Out-of-range OpticalTT shift q1 = 13 (> 12) MUST reject certification on ALL 16 sites!
     let bad_shift_src = HOLO_FOREST.replace(
-        "Holo__cert_envelope_ok(2, depth, 64, 320, occ_clear)",
-        "Holo__cert_envelope_ok(13, depth, 64, 320, occ_clear)",
+        "Holo__cert_envelope_ok(0, 5, 6, depth, 176, 208, occ_clear)",
+        "Holo__cert_envelope_ok(0, 13, 6, depth, 176, 208, occ_clear)",
     );
     assert_ne!(bad_shift_src, HOLO_FOREST);
     let mut vm_bad = load_forest(&mut w, &bad_shift_src);
@@ -571,6 +613,22 @@ fn holo_forest_dual_space_scanout_audio_and_invariance_on_wasm_and_metal() {
     for i in 0..16 {
         assert_eq!(vm_bad.read_field::<i32>("cert_used", i).unwrap(), 0);
         assert_eq!(vm_bad.read_field::<i32>("exact_fallback", i).unwrap(), 1);
+    }
+
+    //    (c) Material mismatch at equal depth (`m1 + 1`) MUST block coarse beam collapse on ALL sites!
+    let bad_mat_src = HOLO_FOREST.replace(
+        "Holo__coarse_tile_collapsible(c0, c1, c2, c3, m0, m1, m2, m3)",
+        "Holo__coarse_tile_collapsible(c0, c1, c2, c3, m0, m1 + 1, m2, m3)",
+    );
+    assert_ne!(bad_mat_src, HOLO_FOREST);
+    let mut vm_mat = load_forest(&mut w, &bad_mat_src);
+    step_drive(&mut vm_mat, 64, 96, 48, 0x11);
+    for i in 0..16 {
+        assert_eq!(
+            vm_mat.read_field::<i32>("coarse_collapsed", i).unwrap(),
+            0,
+            "mismatched corner material collapsed coarse tile at site {i}"
+        );
     }
 
     // 4. Authored Wrela film `forest_pixel` bit-exact Wasm == Metal RGB parity
