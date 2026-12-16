@@ -25,10 +25,11 @@ use crate::real_mind::backbone::{
     SENSORY_POINT_DIM, SENSORY_PROPRIO_DIM, SENSORY_RAY_DIM,
 };
 use crate::real_mind::checkpoint::{
-    decode_wmind_bytes, encode_wmind_bytes, load_wmind_from_path, save_wmind_to_path,
+    decode_wmind_bytes, encode_wmind02_bytes, encode_wmind_bytes, load_wmind_from_path,
+    save_wmind02_to_path, save_wmind_to_path, Wmind02PackMode,
 };
 use crate::real_mind::grounding_world::{TOK_BOS, TOK_EOS};
-use crate::real_mind::kbank_mcts::{KBank, LOOP_A_TOK_BASE};
+use crate::real_mind::kbank_mcts::KBank;
 use crate::real_mind::{BlanketEnforcedResident, SensoryPacket};
 
 /// Fixed non-output control tokens (`< 16`, never mapped in `vocab_to_sym`):
@@ -149,12 +150,25 @@ impl RealMindDialogueResident {
         encode_wmind_bytes(self, name)
     }
 
+    pub fn save_wmind02_bytes(&self, name: &str, mode: Wmind02PackMode) -> Vec<u8> {
+        encode_wmind02_bytes(self, name, mode)
+    }
+
     pub fn load_wmind_bytes(bytes: &[u8]) -> Result<(Self, String), String> {
         decode_wmind_bytes(bytes)
     }
 
     pub fn save_wmind_file(&self, path: impl AsRef<Path>, name: &str) -> Result<(), String> {
         save_wmind_to_path(self, path, name)
+    }
+
+    pub fn save_wmind02_file(
+        &self,
+        path: impl AsRef<Path>,
+        name: &str,
+        mode: Wmind02PackMode,
+    ) -> Result<(), String> {
+        save_wmind02_to_path(self, path, name, mode)
     }
 
     pub fn load_wmind_file(path: impl AsRef<Path>) -> Result<(Self, String), String> {
@@ -235,13 +249,13 @@ impl RealMindDialogueResident {
         self.mind.has_moe_dispatcher()
     }
 
-    /// Intern a physically heard acoustic token into the resident's dynamic `16..216` vocab range
-    /// (leaving `216..256` strictly reserved for main-backbone Loop A policy/value tokens!).
+    /// Intern a physically heard acoustic token into the resident's dynamic `16..200` vocab range
+    /// (leaving `200..216` for learned chess outcomes and `216..256` for Loop A policy/value tokens!).
     fn intern_heard_token(&mut self, token: &PhonemeToken) -> Option<u16> {
         if let Some(&vid) = self.sym_to_vocab.get(&token.token_id) {
             return Some(vid);
         }
-        if self.next_vocab_id >= LOOP_A_TOK_BASE {
+        if self.next_vocab_id >= super::literacy_chess::TOK_CHESS_ILLEGAL {
             return None;
         }
         let vid = self.next_vocab_id;
