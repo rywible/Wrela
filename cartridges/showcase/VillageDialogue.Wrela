@@ -1,0 +1,553 @@
+// Phase 45 M16 Multi-Resident Physical 3D Dialogue Village (`VillageDialogue.Wrela`).
+// Pure integer arithmetic, zero floats, zero hardcoded words/labels, zero telepathy.
+// Preserves `DialogueFrontier.Wrela` untouched while scaling to 3 distinct embodied residents
+// (`index Agent = fin(3)`), 1 movable human visitor, 27 gallery objects, a physical Library
+// WaveScroll shelf (`std/library_3d.Wrela` + `std/knowledge.Wrela`), BOTH human->residents
+// and resident->residents physical inverse-square acoustics + SDF wall attenuation, and
+// physical 3D SDF dual-LOS pointing across an opaque partial stone alcove partition.
+//
+// Courtyard geometry (units = decimetres, 10 dm = 1 m):
+//   - Outer walls: north gallery wall at z=260, south wall at z=-180, west/east at x=+/-280.
+//   - Partial stone alcove partition (`alcove_wall_present=1`): x=-55 (+/-6 dm), z in [-80, 90].
+//   - Agent 0 (Open Study Hearth):   eye (  0, 80, 40) dm
+//   - Agent 1 (Mill/River Terrace):  eye ( 60, 80, 30) dm
+//   - Agent 2 (Library Alcove):      eye (-100, 80, 40) dm (behind partial stone partition)
+//   - 27-object 3x3x3 gallery shelf: z=220 dm (permuted x in [-20, 20], y in {90, 138, 186})
+import "std/knowledge.Wrela" as Know;
+import "std/library_3d.Wrela" as Lib3D;
+
+world VillageDialogue {
+  index Village = fin(1);
+  index Agent = fin(3);
+  clock fast = @1x;
+
+  // Input channels (pure integer, zero English strings):
+  //   village_cfg: bit 0       = wall_present (0=open courtyard, 1=partial stone alcove partition);
+  //                bit 1       = soundproof_wall (0=800 permille stone trans, 1=0 permille);
+  //                bits 2..13  = energy_override (0=20000 mJ default, k+1 => k mJ on tick 1);
+  //                bits 14..15 = scroll_cmd (0=idle, 1=read WaveScroll [2 mJ], 2=inscribe [5 mJ]).
+  //   speaker_pos: bit 24      = pos_valid (0 => default (0, 0) dm; 1 => decode signed coords);
+  //                bits 0..11  = human_x_dm + 2048;
+  //                bits 12..23 = human_z_dm + 2048.
+  //   speaker_cmd: bits 0..7   = token_count (0..3);
+  //                bits 8..15  = token_intensity_mj (0 => default 4 mJ/tok, clamped 1..64);
+  //                bits 16..23 = pointed_obj_id (0..26 => gallery object, 255 => none);
+  //                bits 24..25 = speaker_source (0=Human, 1=Agent 0, 2=Agent 1, 3=Agent 2).
+  //   speaker_tok0..2: opaque phoneme token IDs (speaker_tok0 also carries scroll word when scroll_cmd==2).
+  channel village_cfg[cap: 8] : i32 @input;
+  channel speaker_pos[cap: 8] : i32 @input;
+  channel speaker_cmd[cap: 8] : i32 @input;
+  channel speaker_tok0[cap: 8] : i32 @input;
+  channel speaker_tok1[cap: 8] : i32 @input;
+  channel speaker_tok2[cap: 8] : i32 @input;
+
+  // --- Shared Village & Human Visitor State (@world, hidden from blanket(a)) ---
+  field agent_village[Agent] : idx<Village> = 0 @world;
+  field world_tick[Village] : i32 = 0 @world;
+  field cfg_latched[Village] : i32 = 0 @world;
+  field pos_latched[Village] : i32 = 0 @world;
+  field cmd_latched[Village] : i32 = 0 @world;
+  field tok0_latched[Village] : i32 = 0 @world;
+  field tok1_latched[Village] : i32 = 0 @world;
+  field tok2_latched[Village] : i32 = 0 @world;
+
+  field wall_present[Village] : i32 = 0 @world;
+  field soundproof_wall[Village] : i32 = 0 @world;
+  field human_x_dm[Village] : i32 = 0 @world;
+  field human_z_dm[Village] : i32 = 0 @world;
+  field active_src[Village] : i32 = 0 @world;
+  field active_sx_dm[Village] : i32 = 0 @world;
+  field active_sz_dm[Village] : i32 = 0 @world;
+  field active_tok_cnt[Village] : i32 = 0 @world;
+  field active_tok_int[Village] : i32 = 4 @world;
+  field active_obj_id[Village] : i32 = 255 @world;
+  field active_can_speak[Village] : i32 = 0 @world;
+  field scroll_cmd_active[Village] : i32 = 0 @world;
+  field scroll_paid_ok[Village] : i32 = 0 @world;
+  field scroll_word[Village] : i32 = 0 @world;
+  field scroll_intact[Village] : i32 = 1 @world;
+
+  // Conserved Human Visitor Energy Ledger (statically proved == 20000 mJ).
+  field human_energy_mj[Village] : i32 = 20000 @world;
+  field human_reserve_mj[Village] : i32 = 0 @world;
+  field human_heat_mj[Village] : i32 = 0 @world;
+  field human_acoustic_mj[Village] : i32 = 0 @world;
+  field pending_h_hold[Village] : i32 = 0 @world;
+  field pending_h_spent[Village] : i32 = 0 @world;
+  field pending_h_rad[Village] : i32 = 0 @world;
+
+  // Conserved Multi-Resident Energy Ledger (statically proved sum across 3 agents == 60000 mJ).
+  field res_energy_mj[Agent] : i32 = 20000 @world;
+  field res_reserve_mj[Agent] : i32 = 0 @world;
+  field res_heat_mj[Agent] : i32 = 0 @world;
+  field res_acoustic_mj[Agent] : i32 = 0 @world;
+  field pending_r_hold[Agent] : i32 = 0 @world;
+  field pending_r_spent[Agent] : i32 = 0 @world;
+  field pending_r_rad[Agent] : i32 = 0 @world;
+  field res_can_speak[Agent] : i32 = 0 @world;
+
+  // Physical SDF optics & acoustic propagation state per resident (@world).
+  field res_eye[Agent] : vec3<fix16> = 0 @world;
+  field hit_speaker[Agent] : fix16 = 0 @world;
+  field hit_referent[Agent] : fix16 = 0 @world;
+  field luma_open[Agent] : fiber8<i16> = 0 @world;
+  field luma_walled[Agent] : fiber8<i16> = 0 @world;
+  field sees_speaker[Agent] : i32 = 0 @world;
+  field sees_referent[Agent] : i32 = 0 @world;
+  field dual_los_clear[Agent] : i32 = 0 @world;
+  field recv_energy_uj[Agent] : i32 = 0 @world;
+  field inv_sq_gain_q16[Agent] : i32 = 0 @world;
+  field eff_wall_trans[Agent] : i32 = 1000 @world;
+  field is_self_speaker[Agent] : i32 = 0 @world;
+
+  // --- Strictly Permitted BlanketScope Observation Boundary (@sensorium) ---
+  // obs_packet[a] lanes (matching DialogueFrontier.Wrela 1:1):
+  //   0..7   = dual-LOS verified physical object 8-band surface signature (0 if occluded/unpointed)
+  //   8..15  = physical SDF luma8 optical band from resident a's own eye
+  //   16..18 = relative pointed target coordinates (dm) from resident a's eye if dual_los_clear
+  //   19     = dual_los_clear (0/1)
+  //   20     = sees_speaker (0/1)
+  //   21     = sees_referent (0/1)
+  //   22     = heard_tok_count (0..3, strictly 0 if under-powered, out-of-range, soundproof, or self)
+  //   23     = received acoustic energy in uJ (clamped 0..32000)
+  field obs_packet[Agent] : leech24 = 0 @sensorium;
+  field obs_tok0[Agent] : i32 = 0 @sensorium;
+  field obs_tok1[Agent] : i32 = 0 @sensorium;
+  field obs_tok2[Agent] : i32 = 0 @sensorium;
+  field obs_heard_count[Agent] : i32 = 0 @sensorium;
+  field obs_dual_los[Agent] : i32 = 0 @sensorium;
+  field obs_sees_speaker[Agent] : i32 = 0 @sensorium;
+  field obs_sees_referent[Agent] : i32 = 0 @sensorium;
+  field obs_recv_uj[Agent] : i32 = 0 @sensorium;
+  field obs_inv_sq_q16[Agent] : i32 = 0 @sensorium;
+  field obs_wall_trans[Agent] : i32 = 1000 @sensorium;
+  field obs_scroll_out[Agent] : i32 = 0 @sensorium;
+  field obs_self_energy_mj[Agent] : i32 = 20000 @sensorium;
+  field obs_tick[Agent] : i32 = 0 @sensorium;
+
+  // --- Private Resident Cognitive State (@mind + @actuator, mutated strictly inside blanket(a)) ---
+  field mind_visual_digest[Agent] : i32 = 0 @mind;
+  field mind_heard_digest[Agent] : i32 = 0 @mind;
+  field mind_scroll_digest[Agent] : i32 = 0 @mind;
+  field mind_dual_los_seen[Agent] : i32 = 0 @mind;
+  field mind_ticks_seen[Agent] : i32 = 0 @mind;
+  field mind_reply_intent[Agent] : i32 = 0 @actuator;
+
+  // Physical SDF geometry (units = decimetres, 10 dm = 1 m):
+  shape courtyard_open(p: vec3<fix16>) -> fix16 {
+    let gallery_wall = box(300, 160, 16) @ move(0, 80, 260);
+    let south_wall = box(300, 160, 16) @ move(0, 80, -180);
+    let west_wall = box(16, 160, 260) @ move(-280, 80, 40);
+    let east_wall = box(16, 160, 260) @ move(280, 80, 40);
+    eval(gallery_wall | south_wall | west_wall | east_wall, p);
+  }
+
+  // Partial stone alcove partition at x=-55 (+/-6 dm), z in [-80, 90]:
+  // Blocks direct sightline between Library Alcove (Agent 2 at x=-100, z=40) and
+  // Open Study Hearth (Agent 0 at x=0, z=40) / Mill Terrace (Agent 1 at x=60, z=30) /
+  // open-courtyard visitor (x=0, z=0), while leaving the north doorway (z > 90) open
+  // so Agent 2 still views the gallery shelf (z=220) and an alcove visitor sees Agent 2!
+  shape courtyard_walled(p: vec3<fix16>) -> fix16 {
+    let gallery_wall = box(300, 160, 16) @ move(0, 80, 260);
+    let south_wall = box(300, 160, 16) @ move(0, 80, -180);
+    let west_wall = box(16, 160, 260) @ move(-280, 80, 40);
+    let east_wall = box(16, 160, 260) @ move(280, 80, 40);
+    let alcove_stone = box(6, 160, 85) @ move(-55, 80, 5);
+    eval(gallery_wall | south_wall | west_wall | east_wall | alcove_stone, p);
+  }
+
+  // Pure-integer Newton square root for exact 3D Euclidean distances (zero floats).
+  step isqrt_dm(n: i32) -> i32 {
+    if n <= 1 {
+      max(0, n)
+    } else {
+      let g0 = if n > 16384 { 180 } else { if n > 4096 { 96 } else { if n > 256 { 32 } else { 8 } } };
+      let g1 = (g0 + n / max(1, g0)) >> 1;
+      let g2 = (g1 + n / max(1, g1)) >> 1;
+      let g3 = (g2 + n / max(1, g2)) >> 1;
+      let g4 = (g3 + n / max(1, g3)) >> 1;
+      let g5 = (g4 + n / max(1, g4)) >> 1;
+      max(1, (g5 + n / max(1, g5)) >> 1)
+    }
+  }
+
+  // Fixed physical positions of the 3 village residents (decimetres):
+  //   0 = Open Study Hearth (0, 80, 40)
+  //   1 = Mill/Riverbank Terrace (60, 80, 30)
+  //   2 = Library Alcove (-100, 80, 40)
+  step resident_x_dm(id: i32) -> i32 {
+    if id == 0 { 0 } else { if id == 1 { 60 } else { -100 } }
+  }
+
+  step resident_z_dm(id: i32) -> i32 {
+    if id == 0 { 40 } else { if id == 1 { 30 } else { 40 } }
+  }
+
+  // Raw 8-band physical material signatures for the 27-object (3x3x3) gallery shelf
+  // (100% identical to DialogueFrontier.Wrela, zero English labels!).
+  step obj_sig_band(obj_id: i32, band: i32) -> i32 {
+    let c = (obj_id / 9) % 3;
+    let sh = (obj_id / 3) % 3;
+    let mat = obj_id % 3;
+    if band == 0 {
+      if c == 0 { 920 } else { if c == 1 { 140 } else { 150 } }
+    } else {
+      if band == 1 {
+        if c == 0 { 160 } else { if c == 1 { 180 } else { 900 } }
+      } else {
+        if band == 2 {
+          if c == 0 { 150 } else { if c == 1 { 910 } else { 170 } }
+        } else {
+          if band == 3 {
+            if sh == 0 { 910 } else { if sh == 1 { 160 } else { 160 } }
+          } else {
+            if band == 4 {
+              if sh == 0 { 160 } else { if sh == 1 { 900 } else { 170 } }
+            } else {
+              if band == 5 {
+                if sh == 0 { 170 } else { if sh == 1 { 160 } else { 920 } }
+              } else {
+                if band == 6 {
+                  if mat == 0 { 910 } else { if mat == 1 { 170 } else { 900 } }
+                } else {
+                  if mat == 0 { 180 } else { if mat == 1 { 910 } else { 900 } }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Permuted 3D gallery shelf coordinates (decimetres, matching DialogueFrontier.Wrela).
+  step obj_pos_x_dm(obj_id: i32) -> i32 {
+    let slot_i = (obj_id * 11 + 5) % 27;
+    let col = slot_i % 9;
+    ((col - 4) * 52) / 10
+  }
+
+  step obj_pos_y_dm(obj_id: i32) -> i32 {
+    let slot_i = (obj_id * 11 + 5) % 27;
+    let row = slot_i / 9;
+    90 + row * 48
+  }
+
+  step obj_pos_z_dm() -> i32 { 220 }
+
+  // 1a. Pure input consumer: latch all 6 channels into Village state.
+  dynamics ingest_inputs @fast (locality: 0, rewind: none) {
+    pop cfg = village_cfg;
+    pop pos = speaker_pos;
+    pop cmd = speaker_cmd;
+    pop t0 = speaker_tok0;
+    pop t1 = speaker_tok1;
+    pop t2 = speaker_tok2;
+    for v: Village {
+      store cfg_latched[v] = cfg;
+      store pos_latched[v] = pos;
+      store cmd_latched[v] = cmd;
+      store tok0_latched[v] = t0;
+      store tok1_latched[v] = t1;
+      store tok2_latched[v] = t2;
+    }
+  }
+
+  // 1b. Update courtyard config, movable human pose, active speaker tariff, and WaveScroll.
+  dynamics step_village @fast (locality: 0, rewind: none) {
+    for v: Village {
+      let tick = world_tick[v] + 1;
+      let start = tick == 1;
+      let cfg = cfg_latched[v];
+      let pos = pos_latched[v];
+      let cmd = cmd_latched[v];
+
+      let wp = cfg & 1;
+      let sp = (cfg >> 1) & 1;
+      let e_ovr = (cfg >> 2) & 4095;
+      let s_cmd = (cfg >> 14) & 3;
+
+      let pos_ok = ((pos >> 24) & 1) != 0;
+      let hx = if pos_ok { clamp((pos & 4095) - 2048, -240, 240) } else { 0 };
+      let hz = if pos_ok { clamp(((pos >> 12) & 4095) - 2048, -140, 200) } else { 0 };
+
+      let tok_cnt = clamp(cmd & 255, 0, 3);
+      let raw_int = (cmd >> 8) & 255;
+      let tok_int = if raw_int == 0 { 4 } else { clamp(raw_int, 1, 64) };
+      let obj_id = (cmd >> 16) & 255;
+      let src = (cmd >> 24) & 3;
+
+      let sx = if src == 0 { hx } else { resident_x_dm(src - 1) };
+      let sz = if src == 0 { hz } else { resident_z_dm(src - 1) };
+
+      // Human energy accounting when src == 0 (speech) or scroll_cmd != 0 (WaveScroll).
+      let h_held = if start && src == 0 && e_ovr > 0 {
+        clamp(human_energy_mj[v] - (e_ovr - 1), 0, human_energy_mj[v])
+      } else { 0 };
+      let h_cur = human_energy_mj[v] - h_held;
+      let spk_init = if src == 0 && tok_cnt > 0 { 2 } else { 0 };
+      let spk_art = if src == 0 { tok_cnt * 2 } else { 0 };
+      let spk_rad = if src == 0 { tok_cnt * tok_int } else { 0 };
+      let spk_cost = spk_init + spk_art + spk_rad;
+      let h_can_speak = src == 0 && tok_cnt > 0 && h_cur >= spk_cost;
+      let h_spk_spent = if h_can_speak { spk_cost } else { 0 };
+      let h_spk_rad = if h_can_speak { spk_rad } else { 0 };
+
+      let sc_req = if s_cmd == 1 { 2 } else { if s_cmd == 2 { 5 } else { 0 } };
+      let sc_ok = sc_req > 0 && (h_cur - h_spk_spent) >= sc_req;
+      let sc_spent = if sc_ok { sc_req } else { 0 };
+      let scroll_next = if s_cmd == 2 && sc_ok { tok0_latched[v] } else { scroll_word[v] };
+      let scroll_kept = Know__passive_persist_glyph(scroll_next, 0, scroll_intact[v]);
+
+      store wall_present[v] = wp;
+      store soundproof_wall[v] = sp;
+      store human_x_dm[v] = hx;
+      store human_z_dm[v] = hz;
+      store active_src[v] = src;
+      store active_sx_dm[v] = sx;
+      store active_sz_dm[v] = sz;
+      store active_tok_cnt[v] = tok_cnt;
+      store active_tok_int[v] = tok_int;
+      store active_obj_id[v] = obj_id;
+      store active_can_speak[v] = if h_can_speak { 1 } else { 0 };
+      store scroll_cmd_active[v] = s_cmd;
+      store scroll_paid_ok[v] = if sc_ok { 1 } else { 0 };
+      store scroll_word[v] = scroll_kept;
+      store pending_h_hold[v] = h_held;
+      store pending_h_spent[v] = h_spk_spent + sc_spent;
+      store pending_h_rad[v] = h_spk_rad;
+      store world_tick[v] = tick & 1073741823;
+    }
+  }
+
+  // 1c. Statically proved conserved Human Visitor Energy Ledger (`human_energy_closed == 20000`).
+  dynamics account_human_energy @fast (locality: 0, rewind: none) {
+    for v: Village {
+      let held = clamp(pending_h_hold[v], 0, human_energy_mj[v]);
+      store human_energy_mj[v] = human_energy_mj[v] - held;
+      store human_reserve_mj[v] = human_reserve_mj[v] + held;
+      let spent = clamp(pending_h_spent[v], 0, human_energy_mj[v]);
+      store human_energy_mj[v] = human_energy_mj[v] - spent;
+      store human_heat_mj[v] = human_heat_mj[v] + spent;
+      let rad = clamp(pending_h_rad[v], 0, human_heat_mj[v]);
+      store human_heat_mj[v] = human_heat_mj[v] - rad;
+      store human_acoustic_mj[v] = human_acoustic_mj[v] + rad;
+    }
+  }
+
+  // 2a. Stage per-resident speech energy tariff when a resident is the active speaker (`src in 1..3`).
+  dynamics stage_resident_speech @fast (locality: 0, rewind: none) {
+    for a: Agent {
+      let v = agent_village[a];
+      let id = to_i32(a);
+      let src = active_src[v];
+      let start = world_tick[v] == 1;
+      let is_spk = src == (id + 1);
+      let e_ovr = (cfg_latched[v] >> 2) & 4095;
+      let r_held = if start && is_spk && e_ovr > 0 {
+        clamp(res_energy_mj[a] - (e_ovr - 1), 0, res_energy_mj[a])
+      } else { 0 };
+      let r_cur = res_energy_mj[a] - r_held;
+      let tok_cnt = active_tok_cnt[v];
+      let tok_int = active_tok_int[v];
+      let total_cost = if is_spk && tok_cnt > 0 { 2 + tok_cnt * 2 + tok_cnt * tok_int } else { 0 };
+      let can_spk = is_spk && tok_cnt > 0 && r_cur >= total_cost;
+      store pending_r_hold[a] = r_held;
+      store pending_r_spent[a] = if can_spk { total_cost } else { 0 };
+      store pending_r_rad[a] = if can_spk { tok_cnt * tok_int } else { 0 };
+      store res_can_speak[a] = if can_spk { 1 } else { 0 };
+      store is_self_speaker[a] = if is_spk { 1 } else { 0 };
+    }
+  }
+
+  // 2b. Statically proved conserved Multi-Resident Energy Ledger (`residents_energy_closed == 60000`).
+  dynamics account_resident_energy @fast (locality: 0, rewind: none) {
+    for a: Agent {
+      let held = clamp(pending_r_hold[a], 0, res_energy_mj[a]);
+      store res_energy_mj[a] = res_energy_mj[a] - held;
+      store res_reserve_mj[a] = res_reserve_mj[a] + held;
+      let spent = clamp(pending_r_spent[a], 0, res_energy_mj[a]);
+      store res_energy_mj[a] = res_energy_mj[a] - spent;
+      store res_heat_mj[a] = res_heat_mj[a] + spent;
+      let rad = clamp(pending_r_rad[a], 0, res_heat_mj[a]);
+      store res_heat_mj[a] = res_heat_mj[a] - rad;
+      store res_acoustic_mj[a] = res_acoustic_mj[a] + rad;
+    }
+  }
+
+  // 2c. Per-resident 3D SDF dual-LOS raymarch + inverse-square acoustics + wall attenuation.
+  //     Supports BOTH human -> all 3 residents AND resident -> other residents!
+  dynamics step_physics @fast (locality: 1, rewind: none) {
+    for a: Agent {
+      let v = agent_village[a];
+      let id = to_i32(a);
+      let wp = wall_present[v];
+      let sp = soundproof_wall[v];
+      let src = active_src[v];
+      let sx = active_sx_dm[v];
+      let sz = active_sz_dm[v];
+      let obj_id = active_obj_id[v];
+      let tok_int = active_tok_int[v];
+
+      let ax = resident_x_dm(id);
+      let az = resident_z_dm(id);
+
+      // Determine whether the active speaker (human or peer resident) paid its utterance tariff.
+      let peer_paid = if src == 1 {
+        res_can_speak[index_at(a, 0)]
+      } else {
+        if src == 2 {
+          res_can_speak[index_at(a, 1)]
+        } else {
+          if src == 3 { res_can_speak[index_at(a, 2)] } else { active_can_speak[v] }
+        }
+      };
+      let spk_active = peer_paid == 1 && is_self_speaker[a] == 0;
+
+      // Ray 1: resident a -> active speaker (sx, 80, sz).
+      let dx_s = sx - ax;
+      let dz_s = sz - az;
+      let d2_raw = dx_s * dx_s + dz_s * dz_s;
+      let dist_s = isqrt_dm(max(1, d2_raw));
+      let ux_s = if d2_raw > 0 { (dx_s * 256) / dist_s } else { 0 };
+      let uz_s = if d2_raw > 0 { (dz_s * 256) / dist_s } else { -256 };
+      let hit_s_open = sdf_raymarch(courtyard_open, vec3(to_fix16(ax), to_fix16(80), to_fix16(az)), vec3(clamp(to_fix16(ux_s), -256, 256), 0, clamp(to_fix16(uz_s), -256, 256)), 32);
+      let hit_s_wall = sdf_raymarch(courtyard_walled, vec3(to_fix16(ax), to_fix16(80), to_fix16(az)), vec3(clamp(to_fix16(ux_s), -256, 256), 0, clamp(to_fix16(uz_s), -256, 256)), 32);
+      let h_spk = if wp == 0 { hit_s_open } else { hit_s_wall };
+      let ok_spk = if is_self_speaker[a] == 1 {
+        0
+      } else {
+        if d2_raw == 0 || to_i32(h_spk) >= max(1, dist_s - 6) { 1 } else { 0 }
+      };
+
+      // Ray 2: resident a -> gallery shelf referent at (0, 80, 220).
+      let dx_r = 0 - ax;
+      let dz_r = 220 - az;
+      let dist_r = isqrt_dm(max(1, dx_r * dx_r + dz_r * dz_r));
+      let ux_r = (dx_r * 256) / dist_r;
+      let uz_r = (dz_r * 256) / dist_r;
+      let hit_r_open = sdf_raymarch(courtyard_open, vec3(to_fix16(ax), to_fix16(80), to_fix16(az)), vec3(clamp(to_fix16(ux_r), -256, 256), 0, clamp(to_fix16(uz_r), -256, 256)), 32);
+      let hit_r_wall = sdf_raymarch(courtyard_walled, vec3(to_fix16(ax), to_fix16(80), to_fix16(az)), vec3(clamp(to_fix16(ux_r), -256, 256), 0, clamp(to_fix16(uz_r), -256, 256)), 32);
+      let h_ref = if wp == 0 { hit_r_open } else { hit_r_wall };
+      let ok_ref = if to_i32(h_ref) >= max(1, dist_r - 12) { 1 } else { 0 };
+      let dual_ok = if ok_spk == 1 && ok_ref == 1 && obj_id < 27 { 1 } else { 0 };
+
+      // Physical SDF-driven acoustic wall transmission + exact inverse-square attenuation:
+      // Unobstructed path (wp == 0 or ok_spk == 1) -> trans = 1000;
+      // Path blocked by stone partition -> trans = 800 (standard) or 0 (soundproof).
+      let trans = if wp == 0 || ok_spk == 1 { 1000 } else { if sp != 0 { 0 } else { 800 } };
+      let d2_eff = max(100, d2_raw);
+      let gain_q16 = 6553600 / d2_eff;
+      let open_uj = (tok_int * 100000) / d2_eff;
+      let recv_uj = if spk_active { (open_uj * trans) / 1000 } else { 0 };
+
+      store res_eye[a] = vec3(to_fix16(ax), to_fix16(80), to_fix16(az));
+      store hit_speaker[a] = h_spk;
+      store hit_referent[a] = h_ref;
+      store sees_speaker[a] = ok_spk;
+      store sees_referent[a] = ok_ref;
+      store dual_los_clear[a] = dual_ok;
+      store recv_energy_uj[a] = recv_uj;
+      store inv_sq_gain_q16[a] = gain_q16;
+      store eff_wall_trans[a] = trans;
+    }
+  }
+
+  // 2d. Dedicated SDF optical luma passes from each resident's own eye looking north (+z).
+  dynamics optics_open @fast (locality: 0, rewind: none) {
+    for a: Agent {
+      store luma_open[a] = sdf_luma8(courtyard_open, res_eye[a], vec3(0, 0, 256), 0);
+    }
+  }
+
+  dynamics optics_walled @fast (locality: 0, rewind: none) {
+    for a: Agent {
+      store luma_walled[a] = sdf_luma8(courtyard_walled, res_eye[a], vec3(0, 0, 256), 0);
+    }
+  }
+
+  // 3. Deliver strictly permitted BlanketScope sensory packet per resident (ZERO telepathy!).
+  dynamics deliver @fast (locality: 0, rewind: none) {
+    for a: Agent {
+      let v = agent_village[a];
+      let id = to_i32(a);
+      let wp = wall_present[v];
+      let dual_ok = dual_los_clear[a] == 1;
+      let obj_id = active_obj_id[v];
+      let heard_ok = recv_energy_uj[a] >= 40;
+      let h_cnt = if heard_ok { active_tok_cnt[v] } else { 0 };
+
+      let s0 = if dual_ok { obj_sig_band(obj_id, 0) } else { 0 };
+      let s1 = if dual_ok { obj_sig_band(obj_id, 1) } else { 0 };
+      let s2 = if dual_ok { obj_sig_band(obj_id, 2) } else { 0 };
+      let s3 = if dual_ok { obj_sig_band(obj_id, 3) } else { 0 };
+      let s4 = if dual_ok { obj_sig_band(obj_id, 4) } else { 0 };
+      let s5 = if dual_ok { obj_sig_band(obj_id, 5) } else { 0 };
+      let s6 = if dual_ok { obj_sig_band(obj_id, 6) } else { 0 };
+      let s7 = if dual_ok { obj_sig_band(obj_id, 7) } else { 0 };
+
+      let lu = if wp == 0 { luma_open[a] } else { luma_walled[a] };
+      let rx = if dual_ok { obj_pos_x_dm(obj_id) - resident_x_dm(id) } else { 0 };
+      let ry = if dual_ok { obj_pos_y_dm(obj_id) - 80 } else { 0 };
+      let rz = if dual_ok { obj_pos_z_dm() - resident_z_dm(id) } else { 0 };
+
+      // Physical Library WaveScroll shelf lives in Library Alcove (Agent 2 always beside shelf;
+      // Agents 0 & 1 can read across courtyard only when alcove partition is absent!).
+      let rd_ok = if scroll_cmd_active[v] == 1 && scroll_paid_ok[v] == 1 { 1 } else { 0 };
+      let shelf_occ = if id == 2 || wp == 0 { 0 } else { 1 };
+      let emitted_scroll = Lib3D__shelf_brick_read_8d(
+        scroll_word[v], 0, 1, 0, rd_ok, 0, 0, 0, shelf_occ);
+
+      store obs_packet[a] = pack24(
+        lo16(s0), lo16(s1), lo16(s2), lo16(s3),
+        lo16(s4), lo16(s5), lo16(s6), lo16(s7),
+        lo16(lane8(lu, 0)), lo16(lane8(lu, 1)), lo16(lane8(lu, 2)), lo16(lane8(lu, 3)),
+        lo16(lane8(lu, 4)), lo16(lane8(lu, 5)), lo16(lane8(lu, 6)), lo16(lane8(lu, 7)),
+        lo16(rx), lo16(ry), lo16(rz), lo16(dual_los_clear[a]),
+        lo16(sees_speaker[a]), lo16(sees_referent[a]), lo16(h_cnt),
+        lo16(clamp(recv_energy_uj[a], 0, 32000)));
+      store obs_tok0[a] = if h_cnt >= 1 { tok0_latched[v] } else { 0 };
+      store obs_tok1[a] = if h_cnt >= 2 { tok1_latched[v] } else { 0 };
+      store obs_tok2[a] = if h_cnt >= 3 { tok2_latched[v] } else { 0 };
+      store obs_heard_count[a] = h_cnt;
+      store obs_dual_los[a] = dual_los_clear[a];
+      store obs_sees_speaker[a] = sees_speaker[a];
+      store obs_sees_referent[a] = sees_referent[a];
+      store obs_recv_uj[a] = recv_energy_uj[a];
+      store obs_inv_sq_q16[a] = inv_sq_gain_q16[a];
+      store obs_wall_trans[a] = eff_wall_trans[a];
+      store obs_scroll_out[a] = emitted_scroll;
+      store obs_self_energy_mj[a] = res_energy_mj[a];
+      store obs_tick[a] = world_tick[v];
+    }
+  }
+
+  // 4. Strictly isolated BlanketScope policy across all 3 residents (reads ONLY @sensorium + @mind).
+  dynamics policy @fast blanket(a) (locality: 0, rewind: none) {
+    for a: Agent {
+      let pkt = obs_packet[a];
+      let v_mix = (lane24(pkt, 0) + (lane24(pkt, 3) << 4) + (lane24(pkt, 6) << 8)) & 2147483647;
+      let h_mix = ((obs_tok0[a] * 31) ^ (obs_tok1[a] * 17) ^ obs_tok2[a]) & 2147483647;
+      store mind_visual_digest[a] = ((mind_visual_digest[a] * 13) ^ v_mix) & 2147483647;
+      store mind_heard_digest[a] = ((mind_heard_digest[a] * 13) ^ h_mix) & 2147483647;
+      store mind_scroll_digest[a] = ((mind_scroll_digest[a] * 13) ^ obs_scroll_out[a]) & 2147483647;
+      store mind_dual_los_seen[a] = obs_dual_los[a];
+      store mind_ticks_seen[a] = mind_ticks_seen[a] + 1;
+      store mind_reply_intent[a] = if obs_dual_los[a] != 0 || obs_heard_count[a] > 0 || obs_scroll_out[a] != 0 { 1 } else { 0 };
+    }
+  }
+
+  // --- 2 Statically Proved Nonnegative Conservation Laws (`wrela prove --v2 --require-all`) ---
+  law human_energy_closed {
+    reduce(+, 0, for v: Village =>
+      human_energy_mj[v] + human_reserve_mj[v] + human_heat_mj[v] + human_acoustic_mj[v]) == 20000;
+  }
+
+  law residents_energy_closed {
+    reduce(+, 0, for a: Agent =>
+      res_energy_mj[a] + res_reserve_mj[a] + res_heat_mj[a] + res_acoustic_mj[a]) == 60000;
+  }
+
+  probe total_human_acoustic_mj @fast { reduce(+, 0, for v: Village => human_acoustic_mj[v]); }
+  probe total_resident_acoustic_mj @fast { reduce(+, 0, for a: Agent => res_acoustic_mj[a]); }
+}
