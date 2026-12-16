@@ -111,4 +111,123 @@ module ObserveHolo {
   step contact_flag(depth: fix16) -> i32 {
     Obs__contact_sample(depth)
   }
+
+  // -------------------------------------------------------------------------
+  // 6. Phase 42 Sec 5.2-5.3 Live 6D Plucker OpticalMera + DefectM + DeltaFluxGI
+  //    Shared runtime used by Northlight (browser_walk.Wrela) and holo worlds.
+  // -------------------------------------------------------------------------
+
+  // Encode a local ray (px, py, pz) in [-bound_r, +bound_r], Q12 view dir (dx, dy, dz),
+  // and Q8 sun dir (lx, ly, lz) into the canonical 30-bit 6D Plucker gnomonic chart key
+  // matching std/branch.Wrela and asset-miner WTT2 assets:
+  //   key30 = u | (v<<5) | (tv<<10) | (pv<<15) | (tl<<20) | (pl<<25), each 0..31.
+  // Ray intersection is projected onto the local z=0 plane along (dx, dy, dz).
+  step plucker_key30(px: i32, py: i32, pz: i32,
+                     dx: i32, dy: i32, dz: i32,
+                     lx: i32, ly: i32, lz: i32,
+                     bound_r: i32) -> i32 {
+    let r = max(16, bound_r);
+    // Align chart forward axis (+z_chart) with dominant horizontal ray direction
+    // so rays from any 360-degree azimuth map smoothly without rear-seam flips.
+    let abs_dx = abs(dx);
+    let abs_dz = abs(dz);
+    let flip_xz = abs_dx > abs_dz;
+    let cx = if flip_xz { if dx >= 0 { 0 - pz } else { pz } }
+             else { if dz >= 0 { px } else { 0 - px } };
+    let cz = if flip_xz { if dx >= 0 { px } else { 0 - px } }
+             else { if dz >= 0 { pz } else { 0 - pz } };
+    let vdx = if flip_xz { if dx >= 0 { 0 - dz } else { dz } }
+              else { if dz >= 0 { dx } else { 0 - dx } };
+    let vdz = max(256, if flip_xz { abs_dx } else { abs_dz });
+    // Intersect ray with local z=0 chart plane: (u0, v0) = (cx, py) - cz * (vdx, dy) / vdz.
+    let u0 = cx - (cz * vdx) / vdz;
+    let v0 = py - (cz * dy) / vdz;
+    let u_bin = clamp(((u0 + r) * 32) / (r + r), 0, 31);
+    let v_bin = clamp(((v0 + r) * 32) / (r + r), 0, 31);
+    // Gnomonic view slope in [-372, 372] matching branch_study.Wrela: (sx+383)/24.
+    let sx = clamp((vdx * 512) / vdz, -372, 372);
+    let sy = clamp((dy * 512) / vdz, -372, 372);
+    let tv_bin = clamp((sx + 383) / 24, 0, 31);
+    let pv_bin = clamp((sy + 383) / 24, 0, 31);
+    // Rotate sun direction into the same local chart frame.
+    let clx = if flip_xz { if dx >= 0 { 0 - lz } else { lz } }
+              else { if dz >= 0 { lx } else { 0 - lx } };
+    let clz = max(64, abs(if flip_xz { lx } else { lz }));
+    let slx = clamp((clx * 512) / clz, -620, 620);
+    let sly = clamp((ly * 512) / clz, -620, 620);
+    let tl_bin = clamp((slx + 640) / 40, 0, 31);
+    let pl_bin = clamp((sly + 640) / 40, 0, 31);
+    u_bin | (v_bin << 5) | (tv_bin << 10) | (pv_bin << 15) | (tl_bin << 20) | (pl_bin << 25)
+  }
+
+  // Select 3-scale OpticalMera level from ray distance (in 1/256 m Q8 units):
+  //   0 = Coarse/Far (> far_q8, default 3840 = 15m)
+  //   1 = Mid        (mid_q8..far_q8, default 512..3840 = 2..15m)
+  //   2 = Fine/Close (<= mid_q8, default 512 = 2m)
+  step mera_select_level(dist_q8: i32, far_q8: i32, mid_q8: i32) -> i32 {
+    if dist_q8 > far_q8 { 0 } else { if dist_q8 > mid_q8 { 1 } else { 2 } }
+  }
+
+  // Check WTT2 header certificate + dynamic occluder clearance + lane-7 invalid sentinel (255).
+  step mera_cert_ok(w0: i32, w1: i32, w2: i32, mat_sss: i32, occ_clear: bool) -> bool {
+    TT__wtt2_header_ok(w0, w1, w2) && occ_clear && mat_sss != 255
+  }
+
+  // Signed-i32 DefectM lookup key matching asset-miner export_wrela_holo_asset:
+  // level in 0..2, key30 in 0..2^30-1. level=2 sets bit 31 (negative signed i32),
+  // matching defect_keys sorted ascending in signed i32 order.
+  step defect_key(level: i32, key30: i32) -> i32 {
+    (clamp(level, 0, 2) << 30) | (key30 & 1073741823)
+  }
+
+  // Extract signed-byte DefectM delta for channel j (0..7) from (defect_lo, defect_hi).
+  step defect_delta(d_lo: i32, d_hi: i32, j: i32) -> i32 {
+    if j < 4 { TT__byte_at(d_lo, j) } else { TT__byte_at(d_hi, j - 4) }
+  }
+
+  // Finalize all 8 OpticalMera channels with separate terminal >>6 rounding + center + DefectM.
+  step mera_finalize8(x5: fiber8<i32>,
+                      c0: i32, c1: i32, c2: i32, c3: i32,
+                      c4: i32, c5: i32, c6: i32, c7: i32,
+                      d_lo: i32, d_hi: i32) -> fiber8<i32> {
+    pack8_i32(
+      TT__finalize_channel(lane8_i32(x5, 0), c0, TT__byte_at(d_lo, 0)),
+      TT__finalize_channel(lane8_i32(x5, 1), c1, TT__byte_at(d_lo, 1)),
+      TT__finalize_channel(lane8_i32(x5, 2), c2, TT__byte_at(d_lo, 2)),
+      TT__finalize_channel(lane8_i32(x5, 3), c3, TT__byte_at(d_lo, 3)),
+      TT__finalize_channel(lane8_i32(x5, 4), c4, TT__byte_at(d_hi, 0)),
+      TT__finalize_channel(lane8_i32(x5, 5), c5, TT__byte_at(d_hi, 1)),
+      TT__finalize_channel(lane8_i32(x5, 6), c6, TT__byte_at(d_hi, 2)),
+      TT__finalize_channel(lane8_i32(x5, 7), c7, TT__byte_at(d_hi, 3))
+    )
+  }
+
+  // Couple certified 8-channel OpticalMera output with live 3-level morton3d DeltaFluxGI,
+  // direct sun visibility (0..256), and chlorophyll backlit translucency (lanes 7 in 64..191).
+  // Returns packed 24-bit RGB (or linear-scale 0..255 per channel ready for HDR/CinemaFilm).
+  step couple_delta_flux_rgb(ch: fiber8<i32>, flux_gi: i32,
+                             sun_vis: i32, sky_fill: i32,
+                             backlit_q8: i32) -> i32 {
+    let r_base = lane8_i32(ch, 0);
+    let g_base = lane8_i32(ch, 1);
+    let b_base = lane8_i32(ch, 2);
+    let mat_sss = lane8_i32(ch, 7);
+    let is_foliage = mat_sss >= 64 && mat_sss <= 191;
+    let sss_amt = if is_foliage { clamp(mat_sss - 64, 0, 127) } else { 0 };
+    // DeltaFluxGI 10-bit RGB bands normalized into gentle ambient bounce (64..220 Q8).
+    let gi_r = clamp(56 + ((Flux__red(flux_gi) * 3) >> 3) + (sky_fill >> 3), 36, 256);
+    let gi_g = clamp(60 + ((Flux__green(flux_gi) * 3) >> 3) + (sky_fill >> 3), 38, 256);
+    let gi_b = clamp(68 + ((Flux__blue(flux_gi) * 3) >> 3) + ((sky_fill * 3) >> 4), 42, 256);
+    // Direct solar contribution + DeltaFluxGI indirect bounce (keeps deep shadow detail alive).
+    let vis = clamp(sun_vis, 0, 256);
+    let lit_r = clamp((r_base * (gi_r + ((vis * 210) >> 8))) >> 8, 0, 255);
+    let lit_g = clamp((g_base * (gi_g + ((vis * 204) >> 8))) >> 8, 0, 255);
+    let lit_b = clamp((b_base * (gi_b + ((vis * 188) >> 8))) >> 8, 0, 255);
+    // Backlit chlorophyll subsurface scattering for foliage clusters.
+    let trans = if is_foliage { (sss_amt * clamp(backlit_q8, 0, 256) * vis) >> 15 } else { 0 };
+    let out_r = clamp(lit_r + ((trans * 136) >> 8), 0, 255);
+    let out_g = clamp(lit_g + ((trans * 196) >> 8), 0, 255);
+    let out_b = clamp(lit_b + ((trans * 42) >> 8), 0, 255);
+    out_r | (out_g << 8) | (out_b << 16)
+  }
 }
