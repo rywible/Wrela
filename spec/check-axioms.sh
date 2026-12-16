@@ -106,20 +106,29 @@ print(f"  ok: TCB hygiene clean across all {len(paths)} Lean files in the Wrela 
 PY
 
 echo "[2/3] Running Lean axiom audit on WrelaSpec/Audit.lean..."
-AUDIT_OUT="$(lake env lean WrelaSpec/Audit.lean 2>&1)"
+AUDIT_TMP="$(mktemp)"
+trap 'rm -f "$AUDIT_TMP"' EXIT
+lake env lean WrelaSpec/Audit.lean >"$AUDIT_TMP" 2>&1
 
 echo "[3/3] Checking axiom footprints against {propext, Quot.sound, Classical.choice}..."
-python3 - "$AUDIT_OUT" <<'PY'
+python3 - "$AUDIT_TMP" <<'PY'
 import re, sys
 
-text = sys.argv[1]
+with open(sys.argv[1], "r", encoding="utf-8") as f:
+    text = f.read()
 allowed = {"propext", "Quot.sound", "Classical.choice"}
 seen_names = []
 bad = []
 unexpected = []
 
+joined = []
 for raw_line in text.splitlines():
-    line = raw_line.strip()
+    if raw_line.startswith(" ") and joined and joined[-1].endswith(","):
+        joined[-1] = joined[-1] + " " + raw_line.strip()
+    else:
+        joined.append(raw_line.strip())
+
+for line in joined:
     if not line:
         continue
     m_none = re.match(r"^'([^']+)' does not depend on any axioms$", line)
@@ -951,12 +960,34 @@ required = {
     "WrelaIR.WordRegion.clockPeriod_sound", "WrelaIR.WordRegion.paired_gather", "WrelaIR.WordRegion.packed_blend", "WrelaVerify.ExecutionPlan.emitted_artifacts",
     "WrelaIR.WordRegion.intern_resolves", "WrelaIR.WordRegion.intern_value", "WrelaBackends.wideRoot_trial",
     "WrelaVerify.wrela_v2_end_to_end_sound",
+    "WrelaIR.WordOpt.equivOp_sound",
+    "WrelaIR.OpticalMeraCert.holo_observePipe_readOnly_and_bounded",
+    "WrelaVerify.History.end_to_end_noninterference",
+    "WrelaVerify.OrderedMemory.unitStep_comp",
+    "WrelaVerify.TimeBridgeRollover.archive_split_refines_segment",
+    "WrelaVerify.ConductionStability.sum_netDelta_zero",
+    "WrelaVerify.LedgerLift.StoichSystem.stoich_first_law",
+    "WrelaVerify.HistoryJump.Jump.compose",
+    "WrelaVerify.RegionPartition.network_history_conserved",
+    "WrelaVerify.DynamicDeltaFlux.dynamic_prefix_exact",
+    "WrelaVerify.History.wordRegions_plan_cert",
+    "WrelaVerify.ReadEffectCone.incremental_pipeline_parity",
+    "WrelaVerify.VersionedPolicy.applyAuthorizedUpgrade_conserves",
+    "WrelaVerify.SparseCircuitCert.sparseCircuit_equiv_fullGrid",
+    "WrelaVerify.ResourceEnvelope.r9_obstructions_and_feasible_witness",
+    "WrelaVerify.BotanyPipeCert.prune_conserves_matter",
+    "WrelaVerify.MoralInvariants.clampCertainty_strictly_lt_95pct",
+    "WrelaVerify.SsmJepaCert.ssmJepa_blanket_isolation",
+    "WrelaVerify.TimeWarpCert.parareal_equiv_serial",
+    "WrelaVerify.ObserverRefinement.wordOpt_pure_pipeline_frame_parity",
+    "WrelaVerify.ObserverRefinement.observer_preserves_history_segment",
+    "WrelaVerify.ObserverRefinement.fovea_matches_full_pixel",
 }
 missing = required.difference(seen_names)
 if missing:
     sys.exit(f"FAIL: missing critical contracts {sorted(missing)}")
-if seen != 1369 or unique_seen != 1369:
-    print(f"FAIL: expected exactly 1369 unique audited theorems in Audit.lean, saw {seen} ({unique_seen} unique)", file=sys.stderr)
+if seen != 1729 or unique_seen != 1729:
+    print(f"FAIL: expected exactly 1729 unique audited theorems in Audit.lean, saw {seen} ({unique_seen} unique)", file=sys.stderr)
     sys.exit(1)
 
 if bad:
