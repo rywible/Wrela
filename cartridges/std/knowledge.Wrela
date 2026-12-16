@@ -1,0 +1,187 @@
+// Phase 40 sec 3.6: Physical Knowledge Artifacts, Unpowered WaveScroll and
+// ShelfBrick persistence (E_comp == 0 across power loss), authorized 8D WHT8+E8
+// harmonic glyph emission (optical_zoom in {1,2}, cheb <= 4, !is_occluded),
+// 37 pre-allocated conserved demo props at tick == 0 (0 mJ drift), conserved
+// physical study-wing lab instruments, and mJ-powered Proof-Checker / Circuit
+// Verifier Desk (VALID chime vs MISMATCH thud vs UNSUPPORTED click, zero hints).
+module Knowledge {
+  // Exact 3D Chebyshev distance.
+  step cheb3(dx: i32, dy: i32, dz: i32) -> i32 {
+    max(abs(dx), max(abs(dy), abs(dz)))
+  }
+
+  // Passive WaveScroll / ShelfBrick durability law: E_comp == 0 across power loss.
+  // An unpowered inscribed prop preserves its glyph word verbatim with zero energy debit.
+  step passive_persist_glyph(stored_glyph: i32, power_present: i32, intact: i32) -> i32 {
+    let _pwr = power_present;
+    if intact != 0 { stored_glyph } else { 0 }
+  }
+
+  step passive_power_cost_mj() -> i32 { 0 }
+
+  // Authorized 8D WHT8+E8 harmonic glyph emission:
+  // Emits glyph STRICTLY when optical_zoom in {1, 2}, cheb <= 4, and is_occluded == 0.
+  step glyph_authorized(optical_zoom: i32, dx: i32, dy: i32, dz: i32, is_occluded: i32) -> i32 {
+    let zoom_ok = optical_zoom == 1 || optical_zoom == 2;
+    let range_ok = cheb3(dx, dy, dz) <= 4;
+    if zoom_ok && range_ok && is_occluded == 0 { 1 } else { 0 }
+  }
+
+  step glyph_emit_8d(scroll_glyph: i32, optical_zoom: i32,
+                     dx: i32, dy: i32, dz: i32, is_occluded: i32) -> i32 {
+    if glyph_authorized(optical_zoom, dx, dy, dz, is_occluded) != 0 {
+      scroll_glyph
+    } else { 0 }
+  }
+
+  // ----------------------------------------------------------------------------
+  // 37 Pre-Allocated Conserved Material/Physics Demo Props (tick == 0 ONLY)
+  // Categories:
+  //   0..5   (6 props): Melting / latent heat (ice, wax, tin, lead, iron, slag)
+  //   6..11  (6 props): Buoyancy / Archimedes (cork, oak, stone, iron, hollow hull, brine)
+  //   12..18 (7 props): Optics (prism, plane mirror, concave mirror, quartz lens, slit, pinhole, darkroom)
+  //   19..24 (6 props): Magnetism (lodestone, iron needle, compass pivot, copper coil, relay bar, keeper)
+  //   25..30 (6 props): Acoustics (monochord, tuning bar, clay bell, brass gong, flute pipe, soundbox)
+  //   31..36 (6 props): Quenching / metallurgy (raw ore, charcoal, forged blade, hot steel, quench tub, annealed bar)
+  // Total = 6 + 6 + 7 + 6 + 6 + 6 = 37 conserved demo props.
+  // ----------------------------------------------------------------------------
+
+  step demo_prop_count() -> i32 { 37 }
+
+  // Strictly forbids inserting demo props after tick == 0 (0 mJ post-init drift).
+  step demo_insert_allowed(cur_tick: i32, demo_id: i32) -> i32 {
+    if cur_tick == 0 && demo_id >= 0 && demo_id < 37 { 1 } else { 0 }
+  }
+
+  step demo_prop_category(demo_id: i32) -> i32 {
+    if demo_id < 0 || demo_id >= 37 { -1 } else {
+      if demo_id < 6 { 0 } else {
+        if demo_id < 12 { 1 } else {
+          if demo_id < 19 { 2 } else {
+            if demo_id < 25 { 3 } else {
+              if demo_id < 31 { 4 } else { 5 }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Conserved integer mass (grams / 10) for each of the 37 demo props.
+  step demo_prop_mass(demo_id: i32) -> i32 {
+    let cat = demo_prop_category(demo_id);
+    if cat < 0 { 0 } else {
+      let rem = demo_id - (demo_id / 6) * 6;
+      20 + 8 * cat + 3 * rem
+    }
+  }
+
+  // Conserved formation + thermal baseline energy (mJ) for each of the 37 demo props.
+  step demo_prop_energy_mj(demo_id: i32) -> i32 {
+    let mass = demo_prop_mass(demo_id);
+    if mass <= 0 { 0 } else { mass * 300 }
+  }
+
+  // ----------------------------------------------------------------------------
+  // Conserved Physical Study-Wing Lab Instruments (zero hidden IDs)
+  // 0=abacus, 1=scale, 2=ruler, 3=compass, 4=pendulum, 5=thermoscope,
+  // 6=prism, 7=monochord, 8=inclined_plane
+  // ----------------------------------------------------------------------------
+
+  // Pendulum period proxy (ticks * 10) from length_cm and gravity_mps2 (T ~ sqrt(L/g)).
+  step pendulum_period_q10(length_cm: i32, gravity_mps2: i32) -> i32 {
+    if length_cm <= 0 || gravity_mps2 <= 0 { 0 } else {
+      let ratio = clamp((length_cm * 100) / gravity_mps2, 1, 1000000);
+      let x0 = if ratio >= 10000 { 200 } else { 32 };
+      let x1 = (x0 + ratio / x0) >> 1;
+      let x2 = (x1 + ratio / max(1, x1)) >> 1;
+      let x3 = (x2 + ratio / max(1, x2)) >> 1;
+      let x4 = (x3 + ratio / max(1, x3)) >> 1;
+      (x4 * 628) / 1000
+    }
+  }
+
+  // Prism spectral dispersion band shift (arcmin) strictly from refractive index Q8 and angle.
+  step prism_dispersion_arcmin(ior_q8: i32, incident_deg: i32, intact: i32) -> i32 {
+    if intact == 0 || ior_q8 <= 256 { 0 } else {
+      clamp(((ior_q8 - 256) * clamp(incident_deg, 5, 85)) / 64, 1, 600)
+    }
+  }
+
+  // Inclined plane mechanical advantage force (mN) from mass_g, gravity, rise, run.
+  step inclined_plane_force(mass_g: i32, gravity: i32, rise: i32, run_len: i32) -> i32 {
+    if mass_g <= 0 || gravity <= 0 || rise <= 0 || run_len <= 0 { 0 } else {
+      let hyp_sq = rise * rise + run_len * run_len;
+      let h0 = max(1, rise + run_len);
+      let h1 = (h0 + hyp_sq / h0) >> 1;
+      let h2 = (h1 + hyp_sq / max(1, h1)) >> 1;
+      let h3 = (h2 + hyp_sq / max(1, h2)) >> 1;
+      (mass_g * gravity * rise) / max(1, h3)
+    }
+  }
+
+  // ----------------------------------------------------------------------------
+  // mJ-Powered Mechanical Proof-Checker & Symbolic/Circuit Verifier Desk
+  // Outcomes:
+  //   0 = UNPAID (paid_mj < desk_cost_mj -> no actuation)
+  //   1 = VALID  (emits bright harmonic chime 8D AcousticWave, zero answer hints)
+  //   2 = MISMATCH (emits low damped thud 8D AcousticWave, zero answer hints)
+  //   3 = UNSUPPORTED (outside pinned checker fragment -> neutral click)
+  //
+  // Supported pinned checker fragments (claim_kind):
+  //   1 = Arithmetic identity: lhs_a + lhs_b == rhs_val
+  //   2 = Divisibility / modular congruence: lhs_a == rhs_val (witness = quotient, lhs_b = modulus > 0 -> lhs_a - rhs_val == witness * lhs_b)
+  //   3 = Circuit optimization check (Open Problems Shelf):
+  //       lhs_a = reference 8-bit truth table, rhs_val = candidate 8-bit truth table,
+  //       lhs_b = baseline gate count, witness = candidate gate count (VALID iff tables equal AND 0 < witness < lhs_b)
+  //   other = UNSUPPORTED (3)
+  // ----------------------------------------------------------------------------
+
+  step proof_desk_cost_mj() -> i32 { 12 }
+
+  step proof_desk_verify(paid_mj: i32, claim_kind: i32,
+                         lhs_a: i32, lhs_b: i32, rhs_val: i32, witness: i32) -> i32 {
+    if paid_mj < proof_desk_cost_mj() {
+      0
+    } else {
+      if claim_kind == 1 {
+        if lhs_a + lhs_b == rhs_val { 1 } else { 2 }
+      } else {
+        if claim_kind == 2 {
+          if lhs_b <= 0 { 2 } else {
+            if (lhs_a - rhs_val) == witness * lhs_b { 1 } else { 2 }
+          }
+        } else {
+          if claim_kind == 3 {
+            if lhs_a == rhs_val && witness > 0 && witness < lhs_b { 1 } else { 2 }
+          } else {
+            3
+          }
+        }
+      }
+    }
+  }
+
+  // Physical 8D AcousticWave emitted by Proof-Checker Desk (strictly chime vs thud vs click,
+  // ZERO answer hints or diagnostic leakage!). Paid desk energy splits into acoustic + heat.
+  step proof_desk_acoustic_8d(verdict: i32) -> i32 {
+    if verdict == 1 {
+      // VALID: bright harmonic chime (high bands +6/+4/+2)
+      (2 & 15) | ((4 & 15) << 12) | ((6 & 15) << 20) | ((3 & 15) << 28)
+    } else {
+      if verdict == 2 {
+        // MISMATCH: low damped thud (low band -5 / +2)
+        ((-5) & 15) | ((2 & 15) << 4)
+      } else {
+        if verdict == 3 {
+          // UNSUPPORTED: single short mechanical click (band 2 = +1)
+          (1 & 15) << 8
+        } else { 0 }
+      }
+    }
+  }
+
+  step proof_desk_acoustic_mj(verdict: i32) -> i32 {
+    if verdict == 1 { 4 } else { if verdict == 2 { 3 } else { if verdict == 3 { 1 } else { 0 } } }
+  }
+}

@@ -1,0 +1,141 @@
+// Phase 40 sec 3.6: Conserved Physical 3D Tabletop Games and Procedural
+// Zero-Instruction 2D Rule-Discovery WaveCanvas Puzzle Slates.
+//
+// Tabletop games (0=Chess, 1=Go, 2=Scrabble, 3=Mancala, 4=Dice, 5=PlayingCards):
+//   - ZERO hardcoded move-legality engines! Pieces/stones/tiles/cards are purely
+//     conserved physical tokens moved by paid raw grasp/place/contact impulses.
+//   - Card & Scrabble tile privacy emerges PURELY from 3D BlanketScope LOS occlusion
+//     and single-sided WaveCanvas facing orientation (front hemisphere vs opaque back).
+//
+// Procedural 2D WaveCanvas puzzle slates (zero overlap with sealed ARC-AGI-3 under E4):
+//   - 0: Sokoban (4x4 crate-push conservation)
+//   - 1: Lights Out (4x4 orthogonal cross-neighbor XOR toggle)
+//   - 2: Cellular Automaton (8-cell Rule 110 / parity transition)
+//   - 3: Peer-authored rule slate (custom local bitmask rule)
+import "std/knowledge.Wrela" as Know;
+
+module Games3D {
+  // Conserved initial piece/stone/tile/card counts per physical tabletop set.
+  step tabletop_piece_count(game_id: i32) -> i32 {
+    if game_id == 0 { 32 } else {
+      if game_id == 1 { 361 } else {
+        if game_id == 2 { 100 } else {
+          if game_id == 3 { 48 } else {
+            if game_id == 4 { 2 } else {
+              if game_id == 5 { 52 } else { 0 }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Raw physical token transfer between any two board squares/piles (src -> dst):
+  // ZERO move-legality god-code! Transfers 1 physical token iff src_count > 0 and paid_mj >= 1.
+  // Caller updates: src' = src - moved, dst' = dst + moved (strict piece conservation!).
+  step physical_token_transfer(src_count: i32, paid_mj: i32, touching: i32) -> i32 {
+    if src_count > 0 && paid_mj >= 1 && touching != 0 { 1 } else { 0 }
+  }
+
+  // Single-sided WaveCanvas Playing Card / Scrabble Tile LOS & Facing Privacy:
+  // Card face normal is (face_nx, face_nz); vector from card to viewer is (vx, vz).
+  // Face glyph is visible ONLY when:
+  //   1. Viewer is strictly on front hemisphere (dot = face_nx*vx + face_nz*vz > 0)
+  //   2. Within cheb <= 4 and optical_zoom in {1, 2}
+  //   3. Unoccluded (is_occluded == 0)
+  // Otherwise viewer observes ONLY opaque blank back (0) - zero telepathy!
+  step single_sided_face_8d(face_glyph: i32, face_nx: i32, face_nz: i32,
+                            vx: i32, vy: i32, vz: i32,
+                            optical_zoom: i32, is_occluded: i32) -> i32 {
+    let front_dot = face_nx * vx + face_nz * vz;
+    if front_dot <= 0 {
+      0
+    } else {
+      Know__glyph_emit_8d(face_glyph, optical_zoom, vx, vy, vz, is_occluded)
+    }
+  }
+
+  // Physical die roll conservation: deterministic angular impulse maps face in 1..6.
+  step die_roll_face(cur_face: i32, impulse: i32, paid_mj: i32) -> i32 {
+    if paid_mj < 1 || impulse <= 0 { cur_face } else {
+      let raw = cur_face + impulse * 5 + 1;
+      let rem = raw - (raw / 6) * 6;
+      1 + rem
+    }
+  }
+
+  // ----------------------------------------------------------------------------
+  // Procedural Zero-Instruction 2D WaveCanvas Puzzle Slates (E4 disjoint from ARC)
+  // ----------------------------------------------------------------------------
+
+  // 1) 4x4 Lights Out (16-bit mask): pressing cell (cx, cy) toggles self + 4 orthogonal neighbors.
+  step lights_out_toggle_mask(cx: i32, cy: i32) -> i32 {
+    if cx < 0 || cx >= 4 || cy < 0 || cy >= 4 { 0 } else {
+      let cell_pos = cy * 4 + cx;
+      let self_b = 1 << cell_pos;
+      let left_b = if cx > 0 { 1 << (cell_pos - 1) } else { 0 };
+      let right_b = if cx < 3 { 1 << (cell_pos + 1) } else { 0 };
+      let up_b = if cy > 0 { 1 << (cell_pos - 4) } else { 0 };
+      let down_b = if cy < 3 { 1 << (cell_pos + 4) } else { 0 };
+      self_b | left_b | right_b | up_b | down_b
+    }
+  }
+
+  step lights_out_step(grid_mask: i32, cx: i32, cy: i32, paid_mj: i32) -> i32 {
+    if paid_mj < 1 { grid_mask } else {
+      (grid_mask ^ lights_out_toggle_mask(cx, cy)) & 65535
+    }
+  }
+
+  // 2) 4x4 Sokoban crate-push (16-bit crate mask, walls_mask, player pos (px, py), push dir (dx, dy)):
+  // Strictly conserves crate bit-count (popcount) - never creates or deletes crates!
+  step sokoban_push_crates(crates_mask: i32, walls_mask: i32,
+                           px: i32, py: i32, dx: i32, dy: i32, paid_mj: i32) -> i32 {
+    let nx = px + dx;
+    let ny = py + dy;
+    let bx = nx + dx;
+    let by = ny + dy;
+    if paid_mj < 1 || nx < 0 || nx >= 4 || ny < 0 || ny >= 4 {
+      crates_mask
+    } else {
+      let nbit = 1 << (ny * 4 + nx);
+      if (crates_mask & nbit) == 0 {
+        crates_mask
+      } else {
+        if bx < 0 || bx >= 4 || by < 0 || by >= 4 {
+          crates_mask
+        } else {
+          let bbit = 1 << (by * 4 + bx);
+          if ((walls_mask | crates_mask) & bbit) != 0 {
+            crates_mask
+          } else {
+            (crates_mask ^ nbit) | bbit
+          }
+        }
+      }
+    }
+  }
+
+  // 3) 8-bit 1D Cellular Automaton (Rule 110 / peer-authored 8-bit rule table `rule_byte`):
+  // For each cell i in 0..7, neighborhood (left, center, right) indexes bit in rule_byte.
+  step ca_cell_next(row_bits: i32, rule_byte: i32, bit_pos: i32) -> i32 {
+    let l = if bit_pos > 0 { (row_bits >> (bit_pos - 1)) & 1 } else { 0 };
+    let c = (row_bits >> bit_pos) & 1;
+    let r = if bit_pos < 7 { (row_bits >> (bit_pos + 1)) & 1 } else { 0 };
+    let pat = (l << 2) | (c << 1) | r;
+    ((rule_byte >> pat) & 1) << bit_pos
+  }
+
+  step ca_row_step(row_bits: i32, rule_byte: i32, paid_mj: i32) -> i32 {
+    if paid_mj < 1 { row_bits } else {
+      ca_cell_next(row_bits, rule_byte, 0) |
+      ca_cell_next(row_bits, rule_byte, 1) |
+      ca_cell_next(row_bits, rule_byte, 2) |
+      ca_cell_next(row_bits, rule_byte, 3) |
+      ca_cell_next(row_bits, rule_byte, 4) |
+      ca_cell_next(row_bits, rule_byte, 5) |
+      ca_cell_next(row_bits, rule_byte, 6) |
+      ca_cell_next(row_bits, rule_byte, 7)
+    }
+  }
+}

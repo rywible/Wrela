@@ -1,0 +1,67 @@
+// Phase 40 sec 3.6: 2D Picture, Abstract Art, and Drawable WaveCanvas Gallery.
+// Passive sparse 2D WHT slabs (E_comp == 0, <= 4 KB in cold_bank):
+//   kind 0: CC0 photograph matched to a 3D Museum artifact
+//   kind 1: Distant-world photograph (polar bear, ocean, galaxy)
+//   kind 2: Abstract / impossible-geometry artwork (independent contradiction test)
+//   kind 3: Blank drawable slate (inscribable via paid contact/drawing energy)
+// Multi-modal sensorium cues ground Witnessed vs DepictedIn vs Contradiction
+// strictly from physical depth variance, flat contact, and optical richness.
+import "std/knowledge.Wrela" as Know;
+
+module Gallery2D {
+  step canvas_max_bytes() -> i32 { 4096 }
+  step canvas_idle_cost_mj() -> i32 { 0 }
+
+  // License admission: 1 = CC0Photo / SyntheticProcedural admitted, 0 = Restricted rejected.
+  step canvas_admitted(license_ok: i32, slab_bytes: i32) -> i32 {
+    if license_ok != 0 && slab_bytes > 0 && slab_bytes <= 4096 { 1 } else { 0 }
+  }
+
+  // Multi-modal physical modality classification strictly from observable sensorium cues
+  // (ZERO hidden object-kind labels!):
+  //   returns 1 = Witnessed (3D real object: depth_span > 4 and non-flat contact)
+  //   returns 2 = DepictedIn (2D flat canvas: depth_span <= 2, flat_contact != 0, optical_contrast > 16)
+  //   returns 3 = Contradiction / Impossible-geometry cue (flat 2D surface with inconsistent shading/closure)
+  //   returns 0 = Blank / uninformative surface (low optical contrast)
+  step modality_from_senses(depth_span_mm: i32, flat_contact: i32,
+                            optical_contrast: i32, geometry_conflict: i32) -> i32 {
+    if depth_span_mm > 4 && flat_contact == 0 {
+      1
+    } else {
+      if depth_span_mm <= 2 && flat_contact != 0 {
+        if optical_contrast <= 16 {
+          0
+        } else {
+          if geometry_conflict != 0 { 3 } else { 2 }
+        }
+      } else {
+        0
+      }
+    }
+  }
+
+  // Authorized optical read of a 2D WaveCanvas slab (strictly zoom + range + LOS gated).
+  step canvas_observe_8d(canvas_wht_word: i32, license_ok: i32, slab_bytes: i32,
+                         optical_zoom: i32, dx: i32, dy: i32, dz: i32, is_occluded: i32) -> i32 {
+    if canvas_admitted(license_ok, slab_bytes) == 0 {
+      0
+    } else {
+      Know__glyph_emit_8d(canvas_wht_word, optical_zoom, dx, dy, dz, is_occluded)
+    }
+  }
+
+  // Paid drawing onto a blank drawable slate (kind == 3):
+  // Costs draw_cost_mj (2 mJ -> dissipated as pigment/stylus friction heat), updating the
+  // passive 16-bit/32-bit mark bitmask. Once drawn, persists at E_comp == 0 across power loss!
+  step slate_draw_cost_mj() -> i32 { 2 }
+
+  step slate_apply_stroke(old_marks: i32, stroke_bit: i32, paid_mj: i32,
+                          is_drawable: i32, touching: i32) -> i32 {
+    if is_drawable == 0 || touching == 0 || paid_mj < slate_draw_cost_mj() {
+      old_marks
+    } else {
+      let bit = 1 << clamp(stroke_bit, 0, 29);
+      old_marks | bit
+    }
+  }
+}
