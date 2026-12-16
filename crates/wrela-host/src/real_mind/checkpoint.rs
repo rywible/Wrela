@@ -1040,6 +1040,7 @@ pub fn decode_wmind_bytes(bytes: &[u8]) -> Result<(RealMindDialogueResident, Str
         memory,
         elig,
         bptt,
+        KBank::new(),
         energy_budget_mj,
         total_energy_spent_mj,
         awake_ticks,
