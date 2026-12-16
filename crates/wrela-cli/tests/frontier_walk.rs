@@ -239,3 +239,156 @@ fn closed_open_obstructed_and_home_at_the_same_page() {
     wall.go(10, [0, 4096, 0, 0, 1]);
     assert_eq!(fixed, wall.pose(), "sprinting against the fixed glass");
 }
+
+#[test]
+fn reverse_walk_dynamic_occluder_and_rgb_parity_on_wasm_and_metal() {
+    use std::process::Command;
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let path = root.join("cartridges/bench_v2/browser_walk.Wrela");
+    let mut worker = OracleClient::discover(Some(&root.join("spec/.lake/build/bin/wrela-oracle")))
+        .unwrap()
+        .spawn_worker()
+        .unwrap();
+    let program = worker.link_file(&path, &fs::read(&path).unwrap()).unwrap();
+    assert!(program.accepted, "{}", program.metadata);
+    let wasm = worker
+        .request(Operation::Inspect, &program.artifact, "wasm")
+        .unwrap();
+    assert!(wasm.accepted, "{}", wasm.metadata);
+    let initial = World::load_checked(&mut worker, &program.artifact).unwrap();
+    let host = WrelaHost::with_layout(initial.manifest.layout().into()).unwrap();
+    let new_visitor = || {
+        let mut vm = host
+            .instantiate_cartridge(
+                &wasm.artifact,
+                &wasm.metadata,
+                wrela_host::CartridgeManifest::parse(
+                    &serde_json::from_slice(initial.manifest.canonical()).unwrap(),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        vm.state_mut().copy_from_slice(initial.state());
+        let mut world = Walk(vm);
+        world.go(1, REST);
+        world
+    };
+
+    // Walk from the desk -> open sliding door -> terrace -> 180-degree reverse turn
+    // looking back across the terrace and doorway toward the desk.
+    let mut open_walk = new_visitor();
+    open_walk.go(11, RIGHT);
+    open_walk.go(2, REST);
+    open_walk.go(32, AHEAD);
+    open_walk.go(2, REST);
+    open_walk.go(1, INTERACT); // open sliding door
+    open_walk.go(11, REST);
+    assert_eq!(open_walk.value("opening"), 352);
+    open_walk.go(14, AHEAD); // step onto terrace
+    open_walk.go(2, REST);
+    open_walk.go(1, [0, 0, 32768, 0, 0]); // 180-degree reverse turn facing desk
+    open_walk.go(4, REST); // let @med hall_light settle
+
+    // Parallel branch at the EXACT same outdoor reverse pose, but close the sliding door
+    // from outside (dynamic occluder intervention at identical pose & time).
+    let mut closed_walk = new_visitor();
+    closed_walk.0.state_mut().copy_from_slice(open_walk.0.state());
+    // Step back closer to door handle to latch it shut, then return to exact same pose,
+    // or close right from reach (z=1551 is within abs(z-1040)<=672 and abs(x-530)<=502!).
+    closed_walk.go(1, INTERACT); // toggle door closed from terrace!
+    closed_walk.go(16, REST);
+    open_walk.go(17, REST); // match exact same world tick!
+
+    assert_eq!(open_walk.pose(), closed_walk.pose(), "reverse pose must match");
+    assert_eq!(open_walk.value("opening"), 352);
+    assert_eq!(closed_walk.value("opening"), 0);
+    open_walk.check_transport();
+    closed_walk.check_transport();
+    assert_ne!(
+        open_walk.grid("hall_light"),
+        closed_walk.grid("hall_light"),
+        "closing sliding door must change DeltaFlux hall irradiance"
+    );
+
+    // Render BOTH reverse views (open vs closed door) and a north-ramp view through
+    // compiled Wasm AND Apple M4 Metal via `wrela inspect --stage observe --verify wasm-metal`.
+    let dir = std::env::temp_dir().join(format!("wrela-reverse-walk-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let cli = env!("CARGO_BIN_EXE_wrela");
+    let oracle = root.join("spec/.lake/build/bin/wrela-oracle");
+
+    let render = |label: &str, state: &[u8], pose: [i32; 7]| -> Vec<u8> {
+        let snap = dir.join(format!("{label}.state"));
+        let out = dir.join(format!("{label}.rgb"));
+        fs::write(&snap, state).unwrap();
+        let eye = format!(
+            "{},{},{},{},{},{},{}",
+            pose[0], pose[1], pose[2], pose[3], pose[4], pose[5], pose[6]
+        );
+        let run = Command::new(cli)
+            .arg("inspect")
+            .arg(&path)
+            .args([
+                "--oracle",
+                oracle.to_str().unwrap(),
+                "--stage",
+                "observe",
+                "--shape",
+                "gallery",
+                "--width",
+                "64",
+                "--height",
+                "36",
+                "--eye",
+                &eye,
+                "--snapshot",
+                snap.to_str().unwrap(),
+                "--verify",
+                "wasm-metal",
+                "--out",
+                out.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            run.status.success(),
+            "{label} failed: {}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        let meta: serde_json::Value = serde_json::from_slice(&run.stdout).unwrap();
+        assert_eq!(meta["deltaLsb"], 0, "{label}: {meta}");
+        assert_eq!(meta["authoredFilm"], true, "{label}: {meta}");
+        assert_eq!(meta["filmPlanChecked"], true, "{label}: {meta}");
+        assert_eq!(meta["adapter"]["backend"], "Metal", "{label}: {meta}");
+        assert_eq!(meta["wasmExecuted"], true, "{label}: {meta}");
+        let rgb = fs::read(&out).unwrap();
+        assert_eq!(rgb.len(), 64 * 36 * 3);
+        // Zero unfinished magenta sentinel pixels rgb(255, 0, 64).
+        let magenta = rgb
+            .chunks_exact(3)
+            .filter(|px| px[0] == 255 && px[1] == 0 && px[2] == 64)
+            .count();
+        assert_eq!(magenta, 0, "{label} had {magenta} unfinished traversal pixels");
+        rgb
+    };
+
+    let open_rgb = render("reverse_open", open_walk.0.state(), open_walk.pose());
+    let closed_rgb = render("reverse_closed", closed_walk.0.state(), closed_walk.pose());
+    assert_ne!(
+        open_rgb, closed_rgb,
+        "dynamic sliding door occluder failed to change reverse-walk RGB pixels"
+    );
+
+    // Also render looking straight down the north ramp toward the waterline to verify
+    // zero unfinished pixels and Wasm==Metal parity on the cleared ramp/decking view.
+    let mut ramp_walk = new_visitor();
+    ramp_walk.0.state_mut().copy_from_slice(open_walk.0.state());
+    ramp_walk.go(1, [0, 0, 32768, 0, 0]); // turn back north toward ramp & river
+    ramp_walk.go(6, AHEAD);
+    ramp_walk.go(2, REST);
+    let ramp_rgb = render("ramp_view", ramp_walk.0.state(), ramp_walk.pose());
+    assert_ne!(ramp_rgb, open_rgb);
+
+    fs::remove_dir_all(&dir).unwrap();
+}
