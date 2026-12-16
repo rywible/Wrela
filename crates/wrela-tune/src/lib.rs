@@ -37,6 +37,7 @@ pub mod northlight_v7_assets;
 pub mod northlight_v8_assets;
 pub mod northlight_v9_assets;
 pub mod northlight_v10_assets;
+pub mod northlight_v11_assets;
 pub mod optical_miner;
 pub mod photogrammetry_ingest;
 pub mod oracle;

@@ -193,19 +193,19 @@ pub fn build_offline_calibrated_v10_wpbr1_atlas(
 // ============================================================================
 
 #[derive(Debug, Clone, Copy)]
-struct ConiferStyleV10 {
-    height_q8: f64,
-    r_base: f64,
-    r_top: f64,
-    s_curve_x: f64,
-    s_curve_z: f64,
-    top_lean_x: f64,
-    top_lean_z: f64,
-    start_frac: f64,
-    max_reach: f64,
-    num_boughs: usize,
-    is_douglas_fir: bool,
-    prune_az: f64,
+pub(crate) struct ConiferStyleV10 {
+    pub(crate) height_q8: f64,
+    pub(crate) r_base: f64,
+    pub(crate) r_top: f64,
+    pub(crate) s_curve_x: f64,
+    pub(crate) s_curve_z: f64,
+    pub(crate) top_lean_x: f64,
+    pub(crate) top_lean_z: f64,
+    pub(crate) start_frac: f64,
+    pub(crate) max_reach: f64,
+    pub(crate) num_boughs: usize,
+    pub(crate) is_douglas_fir: bool,
+    pub(crate) prune_az: f64,
 }
 
 #[inline]
@@ -294,7 +294,7 @@ fn push_lush_conifer_spray(
 /// - Diverging secondary woody sub-boughs carrying **dense, overlapping 3D feathery needle-bough
 ///   fans + drooping weeping curtain shoots** (~1,500–2,000 layered shoots per BLAS -> lush dark
 ///   evergreen canopy volume with delicate feathery backlit edges, ZERO bare wire sticks!).
-fn build_v10_lush_conifer_blas(style: ConiferStyleV10, seed: u32) -> (Vec<Wbvh2Prim>, usize) {
+pub(crate) fn build_v10_lush_conifer_blas(style: ConiferStyleV10, seed: u32) -> (Vec<Wbvh2Prim>, usize) {
     let mut prims = Vec::with_capacity(4200);
     let mut rng = seed ^ if style.is_douglas_fir { 0xD006_FA10 } else { 0x517C_AA10 };
     let bark_flags = MAT_FLAG_POROUS_WETTABLE | MAT_FLAG_MOSS_CAPABLE;
@@ -518,7 +518,7 @@ fn build_v10_lush_conifer_blas(style: ConiferStyleV10, seed: u32) -> (Vec<Wbvh2P
 
 /// Build a **Lush Multi-Stem Leaning Riparian Alder BLAS** (`V8MaterialId::AlderBark` + `AlderLeaf`):
 /// Dense layered olive-sage canopy clusters (full volume, ZERO bare twig sticks!).
-fn build_v10_lush_alder_blas(seed: u32) -> (Vec<Wbvh2Prim>, usize) {
+pub(crate) fn build_v10_lush_alder_blas(seed: u32) -> (Vec<Wbvh2Prim>, usize) {
     let mut prims = Vec::with_capacity(1450);
     let mut rng = seed ^ 0xA1DE_0010;
     let bark_flags = MAT_FLAG_POROUS_WETTABLE | MAT_FLAG_MOSS_CAPABLE;
@@ -728,7 +728,7 @@ fn build_v10_lush_sword_fern_blas(seed: u32) -> (Vec<Wbvh2Prim>, usize) {
 
 /// Undergrowth 4: **Low Moss-Draped Deadfall Branch & Root Tangle** (breaks up smooth bare hillsides
 /// and replaces ugly rectangular cutbanks with authentic organic forest-floor debris!).
-fn build_v10_mossy_deadfall_blas(seed: u32) -> Vec<Wbvh2Prim> {
+pub(crate) fn build_v10_mossy_deadfall_blas(seed: u32) -> Vec<Wbvh2Prim> {
     let mut prims = Vec::with_capacity(96);
     let mut rng = seed ^ 0xDEAD_FA10;
     let flags = MAT_FLAG_POROUS_WETTABLE | MAT_FLAG_MOSS_CAPABLE;
@@ -753,7 +753,7 @@ fn build_v10_mossy_deadfall_blas(seed: u32) -> Vec<Wbvh2Prim> {
 
 /// Clean organic mossy nurse log (`v10` — uses `RiparianMoss` + `NurseLogWood` + `ExposedRootWrack`,
 /// ZERO `ErodedBankSoil` dirt blocks!).
-fn build_v10_natural_nurse_log_blas(seed: u32) -> (Vec<Wbvh2Prim>, usize) {
+pub(crate) fn build_v10_natural_nurse_log_blas(seed: u32) -> (Vec<Wbvh2Prim>, usize) {
     let mut prims = Vec::with_capacity(520);
     let mut rng = seed ^ 0x6085_0010;
     let wood_flags = MAT_FLAG_POROUS_WETTABLE | MAT_FLAG_MOSS_CAPABLE;
@@ -838,7 +838,7 @@ fn build_v10_natural_nurse_log_blas(seed: u32) -> (Vec<Wbvh2Prim>, usize) {
 //    Books + Sleek Aged-Bronze Corner Inlays + Dark Charcoal Split-Slate!)
 // ============================================================================
 
-fn build_museum_study_terrace_v10_bank1(
+pub(crate) fn build_museum_study_terrace_v10_bank1(
     builder: &mut Wbvh2Builder,
     blas_moss_rock: BlasHandle2,
     seed: u32,
@@ -1054,7 +1054,7 @@ struct V10SimTree {
 /// Wide foreground-to-midground river-bend & golden sunbeam corridor keeping EVERY trunk off the
 /// water edge in `waterline` and `terrace` (`river_sun_occ = 0`)!
 #[inline]
-fn inside_v10_river_bend_clearance(x: i32, z: i32) -> bool {
+pub(crate) fn inside_v10_river_bend_clearance(x: i32, z: i32) -> bool {
     if inside_v8b_sunlit_river_corridor(x, z) {
         return true;
     }
@@ -1065,7 +1065,7 @@ fn inside_v10_river_bend_clearance(x: i32, z: i32) -> bool {
 
 /// Returns true iff `(x, z)` and its `320 Q8` (`1.25 m`) root perimeter stay strictly on dry bank!
 #[inline]
-fn is_dry_bank_site(sampler: &ValleySampler64, x: i32, z: i32) -> bool {
+pub(crate) fn is_dry_bank_site(sampler: &ValleySampler64, x: i32, z: i32) -> bool {
     let (_, bw0, _) = sampler.sample(x, z);
     if bw0 > 4 {
         return false;
