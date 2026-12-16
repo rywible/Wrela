@@ -1,7 +1,8 @@
 //! Live `wrela dialogue [--bind ADDR] [--seed N] [--check] [--gpu]` CLI subcommand mounting
 //! `wrela_web::dialogue_server::DialogueSessionServer` directly on the genuine 3.25M-parameter
-//! pure-integer `RealMindDialogueResident` (`AgentMindV2`), optionally hardware-accelerated
-//! via `wrela_cli::mind_gpu_bridge::GpuAcceleratedDialogueResident` (`wrela_gpu::mind_gpu`).
+//! pure-integer `RealMindDialogueResident` (`AgentMindV2`), optionally paired with the
+//! shadow-verified hardware GPU `2*E8` MoE co-processor (`GpuCoprocessorDialogueResident` /
+//! `wrela_gpu::mind_gpu`) pending a direct MoE dispatch hook inside `wrela-host::real_mind::backbone`.
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -12,8 +13,8 @@ use std::thread;
 use std::time::Duration;
 
 use wrela_cli::mind_gpu_bridge::{
-    default_real_mind_study_room_with_resident, GpuAcceleratedDialogueResident,
-    GpuDialogueTelemetry, LiveRealMindBackend,
+    default_real_mind_study_room_with_resident, GpuCoprocessorDialogueResident,
+    GpuDialogueTelemetry, LiveRealMindBackend, GPU_DIALOGUE_EXECUTION_MODE,
 };
 use wrela_gpu::mind_gpu::MindGpuEngine;
 use wrela_gpu::GpuContext;
@@ -192,6 +193,11 @@ fn run_self_check(
             Some(ref tel) => format!("{}-mind-gpu", tel.adapter_backend.to_ascii_lowercase()),
             None => "cpu".to_string(),
         };
+        let execution_mode = if use_gpu {
+            GPU_DIALOGUE_EXECUTION_MODE
+        } else {
+            "cpu"
+        };
 
         let query_token_syms: Vec<&str> = query_out
             .response_tokens
@@ -205,6 +211,7 @@ fn run_self_check(
             "resident": "real-mind-v2",
             "gpu": use_gpu,
             "backend": backend_label,
+            "execution_mode": execution_mode,
             "learned_params": acc.total_learned_params,
             "resident_bytes": acc.total_resident_bytes,
             "check_passed": true,
@@ -255,8 +262,9 @@ pub fn run_dialogue_cli(args: &[String]) -> ExitCode {
                     "usage: wrela dialogue [--bind 127.0.0.1:8787] [--seed N] [--check] [--gpu]\n\
                      Launches the live HTTP/JSON + SSE DialogueSessionServer backed by the\n\
                      3.25M-parameter pure-integer RealMindDialogueResident (AgentMindV2).\n\
-                     Pass --gpu to accelerate live Top-2 2*E8 MoE forward & sleep-replay batches\n\
-                     via wrela_gpu::mind_gpu (Apple M4 Metal) with strict 0-LSB parity."
+                     Pass --gpu to attach the live shadow-verified hardware GPU 2*E8 MoE\n\
+                     co-processor (wrela_gpu::mind_gpu) with isolated VRAM expert sync and\n\
+                     fail-closed 0-LSB checking (pending a direct backbone dispatch hook)."
                 );
                 return ExitCode::SUCCESS;
             }
@@ -306,7 +314,7 @@ pub fn run_dialogue_cli(args: &[String]) -> ExitCode {
                 return ExitCode::from(1);
             }
         };
-        let resident = match GpuAcceleratedDialogueResident::new(1, seed, engine) {
+        let resident = match GpuCoprocessorDialogueResident::new(1, seed, engine) {
             Ok(r) => r,
             Err(e) => {
                 eprintln!(
@@ -361,6 +369,7 @@ pub fn run_dialogue_cli(args: &[String]) -> ExitCode {
             "resident": "real-mind-v2",
             "gpu": use_gpu,
             "backend": backend_label,
+            "execution_mode": if use_gpu { GPU_DIALOGUE_EXECUTION_MODE } else { "cpu" },
             "adapter": adapter_name,
             "learned_params": acc.total_learned_params,
             "resident_bytes": acc.total_resident_bytes,

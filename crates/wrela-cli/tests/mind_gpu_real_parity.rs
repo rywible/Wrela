@@ -4,6 +4,7 @@
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::process::Command;
 use std::sync::Arc;
 use std::time::Instant;
@@ -11,10 +12,15 @@ use std::time::Instant;
 use wrela_cli::mind_gpu_bridge::{
     benchmark_real_mind_moe_gpu, cpu_layer_moe_top2_ref,
     default_real_mind_study_room_with_resident, verify_layer_i8_eprop_roundtrip, ExpertProjection,
-    GpuAcceleratedDialogueResident, LiveRealMindBackend, RealMindGpuResident,
+    GpuCoprocessorDialogueResident, LiveRealMindBackend, RealMindGpuResident,
+    GPU_DIALOGUE_EXECUTION_MODE,
 };
 use wrela_gpu::mind_gpu::{EpropUpdateConfig, MindGpuEngine, MoeTopKRoute};
 use wrela_gpu::GpuContext;
+use wrela_host::dialogue_channel::{
+    AcousticArrival, DialogueResident, Dir3Q14, PerceivedPointing, PhonemeToken,
+    PhysicalSensoryTurn, ReceivedAcousticToken, SpeakerPose, Vec3Mm, DEFAULT_TOKEN_INTENSITY_MJ,
+};
 use wrela_host::real_mind::backbone::{DetRng, MindConfig, PureIntBackbone, SENSORY_FLAT_DIM};
 use wrela_host::real_mind::eprop_bptt::{online_eprop_utterance_step, EPropEligibility};
 use wrela_host::real_mind::RealMindDialogueResident;
@@ -488,45 +494,46 @@ fn wrela_dialogue_cli_check_cpu_vs_gpu_zero_lsb_parity() {
     }
 
     let bin = env!("CARGO_BIN_EXE_wrela");
+    let run_cli = |args: &[&str]| -> (serde_json::Value, f64) {
+        let t0 = Instant::now();
+        let out = Command::new(bin)
+            .args(args)
+            .output()
+            .expect("spawn wrela dialogue --check");
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert!(
+            out.status.success(),
+            "wrela {args:?} failed: stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&out.stdout).expect("parse --check JSON");
+        (parsed, ms)
+    };
 
-    // 1. CPU default: `wrela dialogue --check --seed 77`
-    let t_cpu = Instant::now();
-    let cpu_out = Command::new(bin)
-        .args(["dialogue", "--check", "--seed", "77"])
-        .output()
-        .expect("spawn wrela dialogue --check");
-    let cpu_cli_ms = t_cpu.elapsed().as_secs_f64() * 1000.0;
-    assert!(
-        cpu_out.status.success(),
-        "CPU wrela dialogue --check failed: stderr={}",
-        String::from_utf8_lossy(&cpu_out.stderr)
-    );
-    let cpu_json: serde_json::Value =
-        serde_json::from_slice(&cpu_out.stdout).expect("parse CPU --check JSON");
+    // Warm up BOTH CPU and GPU binaries first to eliminate cold macOS dyld / shader-cache artifacts.
+    let (_cpu_cold, _) = run_cli(&["dialogue", "--check", "--seed", "77"]);
+    let (_gpu_cold, _) = run_cli(&["dialogue", "--check", "--gpu", "--seed", "77"]);
+
+    // Interleaved warm measurements: GPU1 -> CPU1 -> CPU2 -> GPU2.
+    let (gpu_json, gpu_ms_1) = run_cli(&["dialogue", "--check", "--gpu", "--seed", "77"]);
+    let (cpu_json, cpu_ms_1) = run_cli(&["dialogue", "--check", "--seed", "77"]);
+    let (cpu_json_2, cpu_ms_2) = run_cli(&["dialogue", "--check", "--seed", "77"]);
+    let (gpu_json_2, gpu_ms_2) = run_cli(&["dialogue", "--check", "--gpu", "--seed", "77"]);
+
     assert_eq!(cpu_json["ok"], true);
     assert_eq!(cpu_json["check_passed"], true);
     assert_eq!(cpu_json["gpu"], false);
     assert_eq!(cpu_json["backend"], "cpu");
+    assert_eq!(cpu_json["execution_mode"], "cpu");
     assert!(cpu_json["gpu_telemetry"].is_null());
     assert_eq!(cpu_json["learned_params"], 3_252_500);
+    assert_eq!(cpu_json_2["check_summary"], cpu_json["check_summary"]);
 
-    // 2. Apple M4 Metal GPU: `wrela dialogue --check --gpu --seed 77`
-    let t_gpu = Instant::now();
-    let gpu_out = Command::new(bin)
-        .args(["dialogue", "--check", "--gpu", "--seed", "77"])
-        .output()
-        .expect("spawn wrela dialogue --check --gpu");
-    let gpu_cli_ms = t_gpu.elapsed().as_secs_f64() * 1000.0;
-    assert!(
-        gpu_out.status.success(),
-        "GPU wrela dialogue --check --gpu failed: stderr={}",
-        String::from_utf8_lossy(&gpu_out.stderr)
-    );
-    let gpu_json: serde_json::Value =
-        serde_json::from_slice(&gpu_out.stdout).expect("parse GPU --check JSON");
     assert_eq!(gpu_json["ok"], true);
     assert_eq!(gpu_json["check_passed"], true);
     assert_eq!(gpu_json["gpu"], true);
+    assert_eq!(gpu_json["execution_mode"], GPU_DIALOGUE_EXECUTION_MODE);
     assert!(
         gpu_json["backend"]
             .as_str()
@@ -536,8 +543,9 @@ fn wrela_dialogue_cli_check_cpu_vs_gpu_zero_lsb_parity() {
         gpu_json["backend"]
     );
     assert_eq!(gpu_json["learned_params"], 3_252_500);
+    assert_eq!(gpu_json_2["check_summary"], gpu_json["check_summary"]);
 
-    // 3. Strict 0-LSB bit-exact parity across ALL deterministic CLI check summary fields!
+    // Strict 0-LSB bit-exact parity across ALL deterministic CLI check summary fields!
     assert_eq!(
         gpu_json["check_summary"], cpu_json["check_summary"],
         "wrela dialogue --check --gpu must match CPU bit-for-bit"
@@ -547,9 +555,10 @@ fn wrela_dialogue_cli_check_cpu_vs_gpu_zero_lsb_parity() {
     assert_eq!(gpu_json["check_summary"]["human_energy_drift_mj"], 0);
     assert_eq!(gpu_json["check_summary"]["resident_energy_drift_mj"], 0);
 
-    // 4. Positive controls on GPU telemetry: real hardware adapter, dispatches, sleep batches,
-    // expert syncs, zero-float shader audit, and zero-LSB verification!
+    // Positive controls on GPU telemetry: honest execution_mode, real hardware adapter, dispatches,
+    // sleep batches, expert syncs, zero-float shader audit, and zero-LSB verification!
     let tel = &gpu_json["gpu_telemetry"];
+    assert_eq!(tel["execution_mode"], GPU_DIALOGUE_EXECUTION_MODE);
     assert_eq!(tel["zero_float_certified"], true);
     assert_eq!(tel["zero_lsb_verified"], true);
     assert!(tel["e8_gpu_bytes"].as_u64().unwrap_or(0) > 0);
@@ -558,19 +567,27 @@ fn wrela_dialogue_cli_check_cpu_vs_gpu_zero_lsb_parity() {
     assert!(tel["gpu_synced_experts"].as_u64().unwrap_or(0) > 0);
     assert!(tel["zero_lsb_verified_layers"].as_u64().unwrap_or(0) > 0);
 
-    // 5. Negative control: unknown CLI flag fails closed with exit code 2.
+    // Negative control: unknown CLI flag fails closed with exit code 2.
     let bad = Command::new(bin)
         .args(["dialogue", "--bogus-gpu-flag"])
         .output()
         .expect("spawn invalid flag control");
     assert_eq!(bad.status.code(), Some(2));
 
+    let cpu_warm_avg_ms = 0.5 * (cpu_ms_1 + cpu_ms_2);
+    let gpu_warm_avg_ms = 0.5 * (gpu_ms_1 + gpu_ms_2);
     eprintln!(
-        "[cli dialogue --check] adapter={} ({}) cpu_cli={:.2}ms gpu_cli={:.2}ms dispatches={} sleep_batches={} synced_experts={} e8_gpu_bytes={} zero_lsb=true",
+        "[cli dialogue --check (warm interleaved)] adapter={} ({}) mode={} cpu_warm={:.2}ms ({:.2}/{:.2}) gpu_warm={:.2}ms ({:.2}/{:.2}) ratio_gpu_over_cpu={:.2}x dispatches={} sleep_batches={} synced_experts={} e8_gpu_bytes={} zero_lsb=true",
         tel["adapter_name"].as_str().unwrap_or("?"),
         tel["adapter_backend"].as_str().unwrap_or("?"),
-        cpu_cli_ms,
-        gpu_cli_ms,
+        tel["execution_mode"].as_str().unwrap_or("?"),
+        cpu_warm_avg_ms,
+        cpu_ms_1,
+        cpu_ms_2,
+        gpu_warm_avg_ms,
+        gpu_ms_1,
+        gpu_ms_2,
+        gpu_warm_avg_ms / cpu_warm_avg_ms.max(0.001),
         tel["gpu_forward_dispatches"],
         tel["gpu_sleep_batches"],
         tel["gpu_synced_experts"],
@@ -589,8 +606,12 @@ fn live_http_dialogue_talk_and_sleep_cpu_vs_gpu_zero_lsb_parity_and_timings() {
 
     let cpu_resident = RealMindDialogueResident::new(1, seed);
     let gpu_resident =
-        GpuAcceleratedDialogueResident::new(1, seed, Arc::clone(&engine)).expect("GPU resident");
+        GpuCoprocessorDialogueResident::new(1, seed, Arc::clone(&engine)).expect("GPU resident");
     let gpu_tel_handle = gpu_resident.telemetry_handle();
+    assert_eq!(
+        gpu_tel_handle.lock().unwrap().execution_mode,
+        GPU_DIALOGUE_EXECUTION_MODE
+    );
 
     let cpu_server = DialogueSessionServer::start(
         "127.0.0.1:0",
@@ -761,9 +782,10 @@ fn live_http_dialogue_talk_and_sleep_cpu_vs_gpu_zero_lsb_parity_and_timings() {
     gpu_server.shutdown();
 
     eprintln!(
-        "[live HTTP dialogue CPU vs GPU on {} ({})] 9x/api/talk: cpu={:.2}ms ({:.2}ms/turn) gpu={:.2}ms ({:.2}ms/turn) | /api/sleep(3 epochs, 18 replay ticks): cpu={:.2}ms gpu={:.2}ms | gpu_fwd_compute={:.2}ms gpu_fwd_e2e={:.2}ms gpu_sleep_compute={:.2}ms gpu_sleep_e2e={:.2}ms | dispatches={} synced_experts={} zero_lsb=true",
+        "[live HTTP dialogue CPU vs GPU coprocessor on {} ({})] mode={} 9x/api/talk: cpu={:.2}ms ({:.2}ms/turn) gpu={:.2}ms ({:.2}ms/turn) | /api/sleep(3 epochs, 18 replay ticks): cpu={:.2}ms gpu={:.2}ms | gpu_fwd_compute={:.2}ms gpu_fwd_e2e={:.2}ms gpu_sleep_compute={:.2}ms gpu_sleep_e2e={:.2}ms | dispatches={} synced_experts={} zero_lsb=true",
         tel_final.adapter_name,
         tel_final.adapter_backend,
+        tel_final.execution_mode,
         cpu_talk_us as f64 / 1000.0,
         cpu_talk_us as f64 / 9000.0,
         gpu_talk_us as f64 / 1000.0,
@@ -776,5 +798,100 @@ fn live_http_dialogue_talk_and_sleep_cpu_vs_gpu_zero_lsb_parity_and_timings() {
         tel_final.gpu_sleep_e2e_us as f64 / 1000.0,
         tel_final.gpu_forward_dispatches,
         tel_final.gpu_synced_experts,
+    );
+}
+
+#[test]
+fn gpu_dialogue_resident_fail_closed_on_1lsb_unsynced_slab_mismatch() {
+    let Ok(ctx) = GpuContext::acquire() else {
+        eprintln!("[mind_gpu_real_parity] skipping fail-closed 1-LSB negative control (no adapter)");
+        return;
+    };
+    let engine = Arc::new(MindGpuEngine::new(ctx).expect("MindGpuEngine init"));
+
+    let self_pose = SpeakerPose {
+        position_mm: Vec3Mm::new(1800, 1600, 400),
+        look_dir: Dir3Q14::from_delta(-1, 0, 1).unwrap(),
+    };
+    let basalt_pointing = PerceivedPointing {
+        target_relative_mm: Vec3Mm::new(-3000, -400, 1600),
+        speaker_to_target_mm: 3400,
+        target_signature: [960, 140, 140, 950, 140, 160, 960, 120],
+    };
+    let make_turn = |heard: Vec<ReceivedAcousticToken>| PhysicalSensoryTurn {
+        tick: 1,
+        self_pose,
+        self_available_mj: 100_000,
+        acoustic_arrival: AcousticArrival {
+            distance_mm: 2400,
+            inv_square_gain_q16: 16384,
+            wall_transmission_permille: 1000,
+            occluded_by_wall: false,
+            out_of_range: false,
+            received_tokens: heard,
+        },
+        perceived_pointing: Some(basalt_pointing.clone()),
+        visible_objects: Vec::new(),
+    };
+    let teach_turn = make_turn(vec![
+        ReceivedAcousticToken {
+            token: PhonemeToken::from_symbol("dark", DEFAULT_TOKEN_INTENSITY_MJ, 0),
+            received_energy_uj: 5000,
+            snr_q12: 4096,
+        },
+        ReceivedAcousticToken {
+            token: PhonemeToken::from_symbol("stone", DEFAULT_TOKEN_INTENSITY_MJ, 0),
+            received_energy_uj: 5000,
+            snr_q12: 4096,
+        },
+    ]);
+    let silent_eval_turn = make_turn(Vec::new());
+
+    // 1. Negative control: tamper `b_down[0]` by an EXACT 1-LSB (`+1`) on all layer-0 experts
+    //    WITHOUT syncing GPU slabs, then invoke `observe_and_respond(&silent_eval_turn)`.
+    //    Must fail closed (panic) AND flip `telemetry.zero_lsb_verified == false`!
+    let mut bad_resident =
+        GpuCoprocessorDialogueResident::new(1, 0xBAD5_EED1, Arc::clone(&engine))
+            .expect("GPU resident");
+    let bad_tel = bad_resident.telemetry_handle();
+    let _ = bad_resident.observe_and_respond(&teach_turn);
+    assert!(bad_tel.lock().unwrap().zero_lsb_verified);
+
+    for ex in &mut bad_resident.inner_mut().mind.backbone.layers[0].experts {
+        ex.b_down[0] = ex.b_down[0].saturating_add(1);
+    }
+
+    let panic_res = catch_unwind(AssertUnwindSafe(|| {
+        let _ = bad_resident.observe_and_respond(&silent_eval_turn);
+    }));
+    assert!(
+        panic_res.is_err(),
+        "GpuCoprocessorDialogueResident MUST fail closed on an unsynced 1-LSB slab mismatch"
+    );
+    assert!(
+        !bad_tel.lock().unwrap().zero_lsb_verified,
+        "telemetry.zero_lsb_verified MUST flip to false upon 1-LSB mismatch"
+    );
+
+    // 2. Matched positive control: apply the EXACT same 1-LSB mutation on a twin resident,
+    //    sync modified experts into isolated GPU VRAM, and confirm `observe_and_respond` passes
+    //    with `zero_lsb_verified == true`!
+    let mut good_resident =
+        GpuCoprocessorDialogueResident::new(1, 0xBAD5_EED1, Arc::clone(&engine))
+            .expect("GPU twin resident");
+    let good_tel = good_resident.telemetry_handle();
+    let _ = good_resident.observe_and_respond(&teach_turn);
+    for ex in &mut good_resident.inner_mut().mind.backbone.layers[0].experts {
+        ex.b_down[0] = ex.b_down[0].saturating_add(1);
+    }
+    let synced = good_resident
+        .sync_modified_experts()
+        .expect("sync 1-LSB mutated experts");
+    assert_eq!(synced, 16, "all 16 mutated layer-0 experts must sync to GPU VRAM");
+
+    let _ = good_resident.observe_and_respond(&silent_eval_turn);
+    assert!(
+        good_tel.lock().unwrap().zero_lsb_verified,
+        "synced twin resident must pass 0-LSB verification"
     );
 }
