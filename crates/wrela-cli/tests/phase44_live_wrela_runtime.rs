@@ -11,9 +11,10 @@ use std::path::PathBuf;
 use std::process::Command;
 use wrela_cli::inspect::WatchPrograms;
 use wrela_cli::spatial_runtime::{
-    measure_wrela_page_hashlife_dedup, run_live_wrela_bitslice_breach_control,
-    run_live_wrela_bitslice_column_scan, run_live_wrela_bitslice_consensus3,
-    run_live_wrela_coupled_ac8_profile, run_live_wrela_lightcone,
+    measure_wrela_page_hashlife_dedup, run_cow_delta_wal_adversarial_every_page_dirty_control,
+    run_live_wrela_bitslice_breach_control, run_live_wrela_bitslice_column_scan,
+    run_live_wrela_bitslice_consensus3, run_live_wrela_coupled_ac8_profile,
+    run_live_wrela_cow_delta_wal_benchmark, run_live_wrela_lightcone,
     run_live_wrela_lightcone_violation_control, run_live_wrela_parareal,
     verify_live_wasm_parir_parity, CompiledWrelaWorld, CoupledAc8WorldKind, LiveWrelaArchipelago,
     LiveWrelaPararealSystem, LiveWrelaSpatialSession, SpatialRuntimeError, WrelaCanonicalState,
@@ -2113,5 +2114,127 @@ fn phase44_m12_village_and_valley_parareal_cow_pi5_and_live_spatial_cli() {
             j1["timing_telemetry"]["warm_speedup"],
             r["bitslice_exec"]["column"]
         );
+    }
+}
+
+#[test]
+fn phase44_m13_cow_delta_wal_r9_durability_tear_tamper_and_adversarial_controls() {
+    let mut worker = spawn_oracle_worker();
+    let total_ticks = 128usize;
+    let cadences = [4usize, 16, 64];
+
+    println!(
+        "\n[PHASE44-M13-COW-DELTA-WAL] R9_60s={:.2} B/t | ticks={total_ticks} | stripe=256 B XOR-run + IEEE-CRC32 + DualSuperblock",
+        AC8_R9_CEILING_BYTES_PER_TICK
+    );
+
+    // 1. Live compiled `.Wrela` worlds: ValleyFrontier, VillageDialogue, FoldValleyLiving
+    for &(rel_path, exp_world) in &[
+        ("cartridges/showcase/ValleyFrontier.Wrela", "ValleyFrontier"),
+        ("cartridges/showcase/VillageDialogue.Wrela", "VillageDialogue"),
+        ("cartridges/showcase/FoldValleyLiving.Wrela", "FoldValleyLiving"),
+    ] {
+        let path = repo_root().join(rel_path);
+        let compiled = CompiledWrelaWorld::compile_from_file(&mut worker, &path)
+            .unwrap_or_else(|e| panic!("compile {rel_path}: {e}"));
+        assert_eq!(compiled.world_name, exp_world);
+
+        for &cadence in &cadences {
+            let rep =
+                run_live_wrela_cow_delta_wal_benchmark(&compiled, total_ticks, cadence, 1_000_000_000)
+                    .unwrap_or_else(|e| panic!("CoW-Delta WAL {exp_world} P={cadence}: {e}"));
+
+            println!(
+                "  {:<32} P={:<2} | dirty={:>5.1}/{:<3} | FULL={:>8.1} B/t (R9={:<5}) | DELTA={:>7.1} B/t (amort={:>7.1} B/t, {:>6.1}x, R9={:<5}) | enc={}us rep={}us | tear_exact={} tamper=5/5 hash={:#x}",
+                rep.label,
+                rep.ckpt_cadence,
+                rep.avg_dirty_stripes,
+                rep.total_stripes,
+                rep.full_wal_bytes_per_tick,
+                rep.fits_r9_full_wal,
+                rep.steady_delta_wal_bytes_per_tick,
+                rep.amortized_total_wal_bytes_per_tick,
+                rep.delta_compression_vs_full,
+                rep.fits_r9_steady_delta_wal,
+                rep.encode_total_us,
+                rep.replay_cold_us,
+                rep.torn_tail_cold_restore_bit_exact,
+                rep.final_state_hash
+            );
+
+            assert!(
+                rep.torn_tail_cold_restore_bit_exact,
+                "{exp_world} P={cadence}: cold WrelaInstance restore across torn tail MUST be 100% bit-exact!"
+            );
+            assert!(rep.base_1bit_tamper_rejected, "{exp_world}: base 1-bit tamper must fail closed");
+            assert!(rep.delta_payload_1bit_tamper_rejected, "{exp_world}: delta payload 1-bit tamper must fail closed");
+            assert!(rep.delta_crc_1bit_tamper_rejected, "{exp_world}: delta CRC32 1-bit tamper must fail closed");
+            assert!(rep.delta_truncation_rejected, "{exp_world}: delta truncation must fail closed");
+            assert!(rep.broken_chain_rejected, "{exp_world}: broken delta chain must fail closed");
+
+            if cadence <= 16 {
+                assert!(
+                    !rep.fits_r9_full_wal,
+                    "{exp_world} P={cadence}: full 64 KiB WAL baseline must exceed R9 ceiling"
+                );
+            }
+            assert!(
+                rep.fits_r9_steady_delta_wal,
+                "{exp_world} P={cadence}: CoW-Delta WAL must drive durability cleanly below R9 ({:.1} > {:.2})",
+                rep.steady_delta_wal_bytes_per_tick,
+                AC8_R9_CEILING_BYTES_PER_TICK
+            );
+            assert!(
+                rep.delta_compression_vs_full > 10.0,
+                "{exp_world} P={cadence}: expected >10x WAL compression vs full state, got {:.1}x",
+                rep.delta_compression_vs_full
+            );
+        }
+    }
+
+    // 2. Honest adversarial stress control: 100% every-byte/every-stripe dirty (`256/256` stripes)
+    for &cadence in &cadences {
+        let rep = run_cow_delta_wal_adversarial_every_page_dirty_control(65_536, total_ticks, cadence)
+            .unwrap_or_else(|e| panic!("adversarial every-page-dirty P={cadence}: {e}"));
+
+        println!(
+            "  {:<32} P={:<2} | dirty={:>5.1}/{:<3} | FULL={:>8.1} B/t (R9={:<5}) | DELTA={:>7.1} B/t (amort={:>7.1} B/t, {:>6.2}x, R9={:<5}) | enc={}us rep={}us | tear_exact={} tamper=5/5 hash={:#x}",
+            rep.label,
+            rep.ckpt_cadence,
+            rep.avg_dirty_stripes,
+            rep.total_stripes,
+            rep.full_wal_bytes_per_tick,
+            rep.fits_r9_full_wal,
+            rep.steady_delta_wal_bytes_per_tick,
+            rep.amortized_total_wal_bytes_per_tick,
+            rep.delta_compression_vs_full,
+            rep.fits_r9_steady_delta_wal,
+            rep.encode_total_us,
+            rep.replay_cold_us,
+            rep.torn_tail_cold_restore_bit_exact,
+            rep.final_state_hash
+        );
+
+        assert!((rep.avg_dirty_stripes - 256.0).abs() < 1e-6);
+        assert!(rep.torn_tail_cold_restore_bit_exact);
+        assert!(rep.base_1bit_tamper_rejected);
+        assert!(rep.delta_payload_1bit_tamper_rejected);
+        assert!(rep.delta_crc_1bit_tamper_rejected);
+        assert!(rep.delta_truncation_rejected);
+        assert!(rep.broken_chain_rejected);
+
+        if cadence <= 16 {
+            // Honest worst-case degradation: 100% dirty 64 KiB state degrades back to dense WAL and FAILS R9!
+            assert!(
+                !rep.fits_r9_steady_delta_wal,
+                "adversarial every-page-dirty P={cadence} MUST honestly fail R9!"
+            );
+        } else {
+            // At P=64, even 100%-dirty 64 KiB (~1,040 B/t) fits inside 1,519.22 B/t R9!
+            assert!(
+                rep.fits_r9_steady_delta_wal,
+                "adversarial every-page-dirty P=64 (~1040 B/t) should fit R9"
+            );
+        }
     }
 }
