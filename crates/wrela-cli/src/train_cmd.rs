@@ -3,16 +3,21 @@
 //! Compiles checked `.Wrela` `cartridges/std/mind_trainer.Wrela` (`ADMode.agentInternal`)
 //! via `wrela-oracle` into certified zero-float WGSL, trains sparse Top-2 `2*E8` MoE
 //! expert slabs (`3m`, `22m`, `500m`, `2b`) on Apple M4 Metal / AMD RADV / NVIDIA Blackwell
-//! Vulkan (or bit-exact `0-LSB` CPU reference), and exports atomic fail-closed checkpoints:
-//! - `3m` / `22m`: full `WMIND01` (`RealMindDialogueResident::save_wmind_file`)
-//! - `500m` / `2b`: compact `2*E8`-only streaming shard (`WSHRD02\0` + IEEE CRC32,
-//!   zero dense `i16` masters on disk).
+//! Vulkan (or bit-exact `0-LSB` CPU reference), runs staged Morpheme `PredLang` reading +
+//! Physical `WaveScroll` Chess Rulebook + Mechanism #1/#2 (`epistemic_gap > tau` +
+//! `compute_weighted_sleep_compile`), and exports canonical fail-closed **`WMIND02`**
+//! checkpoints loadable directly by `RealMindDialogueResident::load_wmind_file`:
+//! - `3m` / `22m`: canonical `WMIND02` (`ExactE8I8` default, or `PackedE8Shell1Bit` / `WMIND01`)
+//! - `500m` / `2b`: streaming canonical **`WMIND02` (`PackedE8Shell1Bit`, `~82 MiB` / `~295 MiB`)**
+//!   written atomically with running pure-integer IEEE CRC32 without ever holding dense `i16`
+//!   masters for all `56`/`96` experts simultaneously!
 //!
 //! ZERO floating-point arithmetic (`f32`/`f64`) anywhere in training, routing,
 //! corpus tokenization, loss evaluation, or checkpoint serialization.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::Write;
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
@@ -25,26 +30,24 @@ use wrela_gpu::{
     SparseMoEParADConfig,
 };
 use wrela_host::fnv1a_64;
-use wrela_host::real_mind::backbone::MindConfig;
+use wrela_host::real_mind::backbone::{
+    clamp_i16, quantize_2e8_shell_index, DetRng, MindConfig, GRID_CELLS, GRID_COLORS, MAX_POS_LEN,
+    MOTOR_DIM, Q12_ONE, S4_DECAY_MAX_Q15, SENSORY_FLAT_DIM,
+};
+use wrela_host::real_mind::checkpoint::{Wmind02PackMode, WMIND02_MAGIC};
 use wrela_host::real_mind::dialogue_adapter::RealMindDialogueResident;
+use wrela_host::real_mind::episodic_memory::{NUM_LSH_BITS, NUM_LSH_BUCKETS};
+use wrela_host::real_mind::kbank_mcts::{
+    compute_weighted_sleep_compile, deliberate_reducibility_gated, KBank, ReducibilityGateConfig,
+};
+use wrela_host::real_mind::literacy_chess::{
+    choose_learned_chess_move, eval_reading_language_model, predict_chess_move_probs_q12,
+    socratic_multi_draft_critique, train_chess_move_step, train_reading_language_model,
+    train_reading_qa_pair, ChessMoveObservation, MorphemePredLang, PhysicalChessFeedback,
+};
 use wrela_tune::oracle::{Operation, OracleClient, OracleWorker};
 
-/// Pure-integer IEEE 802.3 CRC32 (poly `0xEDB88320`, zero floats, zero deps).
-fn crc32_ieee(bytes: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for &b in bytes {
-        crc ^= b as u32;
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320u32 & mask);
-        }
-    }
-    !crc
-}
-
-/// Compact `2*E8`-only sparse shard checkpoint magic (zero dense `i16` masters on disk).
-pub const WSHRD02_MAGIC: &[u8; 8] = b"WSHRD02\0";
-const WSHRD02_VERSION: u32 = 2;
+const WMIND02_VERSION: u32 = 2;
 
 /// Checked blanket-clean `.Wrela` training cartridge importing `std/mind_trainer.Wrela`
 /// (which in turn imports `std/pred_lang.Wrela`).
@@ -98,35 +101,13 @@ impl ScalePreset {
         }
     }
 
-    /// Exact `#477`-locked `MindConfig` presets (aligned with `@real-mind` M13).
+    /// Exact `#477/#478`-locked `MindConfig` presets from `wrela-host::real_mind::backbone`.
     fn mind_config(self, seed: u64) -> MindConfig {
         match self {
             Self::Scale3m => MindConfig::default_verified(seed),
             Self::Scale22m => MindConfig::scale_16m(seed),
-            Self::Scale500m => MindConfig {
-                d_model: 512,
-                num_layers: 8,
-                num_experts: 56,
-                d_expert: 1024,
-                vocab_size: 1024,
-                mem_key_dim: 64,
-                mem_slots: 4096,
-                semantic_slots: 512,
-                spatial_bases: 16,
-                seed,
-            },
-            Self::Scale2b => MindConfig {
-                d_model: 768,
-                num_layers: 12,
-                num_experts: 96,
-                d_expert: 1024,
-                vocab_size: 2048,
-                mem_key_dim: 64,
-                mem_slots: 4096,
-                semantic_slots: 512,
-                spatial_bases: 16,
-                seed,
-            },
+            Self::Scale500m => MindConfig::scale_500m(seed),
+            Self::Scale2b => MindConfig::scale_2b(seed),
         }
     }
 
@@ -144,36 +125,38 @@ impl ScalePreset {
     }
 }
 
-/// Zero-allocation exact learned parameter & active MAC accounting matching `MindConfig`.
-struct ScaleEstimate {
-    moe_weights: u64,
-    moe_scales: u64,
-    total_learned_params: u64,
-    active_macs_per_tick: u64,
-    packed_1bit_mib: u64,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CheckpointFormat {
+    Wmind01,
+    Wmind02Exact,
+    Wmind02Shell1Bit,
 }
 
-fn estimate_scale(cfg: &MindConfig) -> ScaleEstimate {
-    let d = cfg.d_model as u64;
-    let l = cfg.num_layers as u64;
-    let e = cfg.num_experts as u64;
-    let de = cfg.d_expert as u64;
-    let v = cfg.vocab_size as u64;
-    let moe_weights = l * e * 2 * d * de;
-    let moe_scales = moe_weights / 8;
-    let ssm_and_router = l * (4 * d * d + e * d + 2 * d);
-    let lang = 2 * v * d;
-    let total_learned_params = moe_weights + moe_scales + ssm_and_router + lang;
-    let active_macs_per_tick = l * (2 * 2 * d * de + 4 * d * d + e * d) + lang;
-    // 1 bit/weight (241-point 2*E8 shell) + u16 row scales + SSM/lang
-    let packed_bytes = (moe_weights / 8) + (l * e * 2 * (d + de) * 2) + (ssm_and_router + lang) * 2;
-    let packed_1bit_mib = packed_bytes.div_ceil(1024 * 1024);
-    ScaleEstimate {
-        moe_weights,
-        moe_scales,
-        total_learned_params,
-        active_macs_per_tick,
-        packed_1bit_mib,
+impl CheckpointFormat {
+    fn parse(s: &str) -> Result<Self, String> {
+        match s.to_ascii_lowercase().as_str() {
+            "wmind01" => Ok(Self::Wmind01),
+            "wmind02-exact" | "exact" => Ok(Self::Wmind02Exact),
+            "wmind02-1bit" | "wmind02" | "1bit" => Ok(Self::Wmind02Shell1Bit),
+            other => Err(format!(
+                "unknown --format {other:?}; expected wmind02-exact, wmind02-1bit, or wmind01"
+            )),
+        }
+    }
+
+    fn format_str(self) -> &'static str {
+        match self {
+            Self::Wmind01 => "WMIND01",
+            Self::Wmind02Exact | Self::Wmind02Shell1Bit => "WMIND02",
+        }
+    }
+
+    fn pack_mode_str(self) -> &'static str {
+        match self {
+            Self::Wmind01 => "FullMasterI16",
+            Self::Wmind02Exact => "ExactE8I8",
+            Self::Wmind02Shell1Bit => "PackedE8Shell1Bit",
+        }
     }
 }
 
@@ -189,6 +172,9 @@ struct TrainArgs {
     seed: u64,
     lr_q12: i32,
     oracle_bin: Option<PathBuf>,
+    resident_name: Option<String>,
+    format: Option<CheckpointFormat>,
+    run_cognition_stages: bool,
 }
 
 fn train_usage() {
@@ -196,18 +182,22 @@ fn train_usage() {
         "usage: wrela train --scale <3m|22m|500m|2b> --out <path.wmind> [options]\n\
          \n\
          options:\n\
-         \x20 --scale <3m|22m|500m|2b>   Model scale preset (default: 3m)\n\
-         \x20 --gpu                      Execute on physical GPU via checked .Wrela ParAD WGSL\n\
-         \x20 --cpu                      Force exact 0-LSB CPU reference path\n\
-         \x20 --corpus <dir>             Optional open-license text corpus directory\n\
-         \x20 --out <path>               Output checkpoint path (.wmind or .wshrd)\n\
-         \x20 --steps <N>                Number of batched ParAD training steps (default: 8)\n\
-         \x20 --batch <B>                Batch size in 1..=256\n\
-         \x20 --seq <T>                  Sequence length in 1..=64\n\
-         \x20 --checkpoint-every <K>     Atomic periodic checkpoint cadence (default: 0 = final only)\n\
-         \x20 --seed <S>                 Deterministic 64-bit integer seed (default: 42)\n\
-         \x20 --lr <Q12>                 Integer Q12 learning rate (default: 256)\n\
-         \x20 --oracle <BIN>             Explicit wrela-oracle binary path"
+         \x20 --scale <3m|22m|500m|2b>        Model scale preset (default: 3m)\n\
+         \x20 --gpu                           Execute on physical GPU via checked .Wrela ParAD WGSL\n\
+         \x20 --cpu                           Force exact 0-LSB CPU reference path\n\
+         \x20 --corpus <dir>                  Optional open-license text corpus dir (supports staged stages/)\n\
+         \x20 --out <path>                    Output canonical WMIND02/WMIND01 checkpoint path\n\
+         \x20 --resident-name <NAME>          Resident name embedded in checkpoint header\n\
+         \x20 --format <wmind02-exact|wmind02-1bit|wmind01>\n\
+         \x20                                 Checkpoint format (default: wmind02-exact for 3m/22m, wmind02-1bit for 500m/2b)\n\
+         \x20 --steps <N>                     Number of batched ParAD training steps (default: 8)\n\
+         \x20 --batch <B>                     Batch size in 1..=256\n\
+         \x20 --seq <T>                       Sequence length in 1..=64\n\
+         \x20 --checkpoint-every <K>          Atomic periodic checkpoint cadence (default: 0 = final only)\n\
+         \x20 --seed <S>                      Deterministic 64-bit integer seed (default: 42)\n\
+         \x20 --lr <Q12>                      Integer Q12 learning rate (default: 256)\n\
+         \x20 --parad-only                    Skip Morpheme reading/chess/Mechanism #1-#2 pass\n\
+         \x20 --oracle <BIN>                  Explicit wrela-oracle binary path"
     );
 }
 
@@ -227,6 +217,9 @@ fn parse_args(args: &[String]) -> Result<Option<TrainArgs>, String> {
     let mut seed: u64 = 42;
     let mut lr_q12: i32 = 256;
     let mut oracle_bin: Option<PathBuf> = None;
+    let mut resident_name: Option<String> = None;
+    let mut format: Option<CheckpointFormat> = None;
+    let mut run_cognition_stages = true;
 
     let mut i = 0;
     while i < args.len() {
@@ -242,6 +235,9 @@ fn parse_args(args: &[String]) -> Result<Option<TrainArgs>, String> {
             "--cpu" => use_gpu = false,
             "--corpus" => corpus_dir = Some(PathBuf::from(next(&mut i, "--corpus")?)),
             "--out" | "-o" => out_path = Some(PathBuf::from(next(&mut i, "--out")?)),
+            "--resident-name" => resident_name = Some(next(&mut i, "--resident-name")?.to_string()),
+            "--format" => format = Some(CheckpointFormat::parse(next(&mut i, "--format")?)?),
+            "--parad-only" => run_cognition_stages = false,
             "--steps" => {
                 steps = next(&mut i, "--steps")?
                     .parse::<usize>()
@@ -298,6 +294,9 @@ fn parse_args(args: &[String]) -> Result<Option<TrainArgs>, String> {
         seed,
         lr_q12: lr_q12.clamp(0, 16384),
         oracle_bin,
+        resident_name,
+        format,
+        run_cognition_stages,
     }))
 }
 
@@ -308,9 +307,45 @@ const SEALED_CONTAMINATION_MARKERS: &[&str] = &[
     "arc_agi_3",
     "arcprize.org/arc-agi-3",
     "zone-15-sealed",
+    "sealed_eval_zone",
 ];
 
-fn collect_corpus_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+fn collect_corpus_files_staged(dir: &Path) -> Result<(Vec<PathBuf>, bool), String> {
+    // Prefer canonical 3-stage curriculum ordering if stage1/2/3 files exist!
+    let staged_names = [
+        "stage1_primers.txt",
+        "stage2_knowledge.txt",
+        "stage3_classics.txt",
+    ];
+    let mut staged = Vec::new();
+    for name in staged_names {
+        let cand = dir.join(name);
+        if cand.is_file() {
+            staged.push(cand);
+        }
+    }
+    if !staged.is_empty() {
+        return Ok((staged, true));
+    }
+    // Also check `<dir>/stages/stage*.txt` if caller passed `.wrela-corpus` root directly!
+    let sub_stages = dir.join("stages");
+    if sub_stages.is_dir() {
+        for name in staged_names {
+            let cand = sub_stages.join(name);
+            if cand.is_file() {
+                staged.push(cand);
+            }
+        }
+        if !staged.is_empty() {
+            return Ok((staged, true));
+        }
+    }
+    let mut out = Vec::new();
+    collect_corpus_files_recursive(dir, &mut out)?;
+    Ok((out, false))
+}
+
+fn collect_corpus_files_recursive(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
     let entries = fs::read_dir(dir).map_err(|e| format!("read_dir {}: {e}", dir.display()))?;
     let mut paths = Vec::new();
     for entry in entries {
@@ -320,7 +355,7 @@ fn collect_corpus_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String
     paths.sort();
     for p in paths {
         if p.is_dir() {
-            collect_corpus_files(&p, out)?;
+            collect_corpus_files_recursive(&p, out)?;
         } else if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
             let ext_l = ext.to_ascii_lowercase();
             if matches!(ext_l.as_str(), "txt" | "md" | "text" | "corpus") {
@@ -331,7 +366,6 @@ fn collect_corpus_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String
     Ok(())
 }
 
-/// Deterministic pure-integer morpheme/word tokenizer producing token IDs in `0..vocab_size`.
 fn tokenize_text_pure_int(text: &str, vocab_size: usize, out: &mut Vec<u32>) {
     let v = vocab_size.max(16) as u64;
     for raw_tok in text.split(|c: char| !c.is_alphanumeric() && c != '\'') {
@@ -344,17 +378,48 @@ fn tokenize_text_pure_int(text: &str, vocab_size: usize, out: &mut Vec<u32>) {
     }
 }
 
-/// Load open-license corpus tokens (either from `--corpus <dir>` or built-in
-/// E4-verified `starter_curriculum_corpus()` excluding sealed Zone 15).
-fn load_verified_corpus_tokens(
+struct LoadedCorpus {
+    tokens: Vec<u32>,
+    source_docs: usize,
+    staged_curriculum: bool,
+    corpus_hash: u64,
+    /// Clean short reading paragraphs sampled strictly from open Stage 1/2/3 text
+    /// for Morpheme `PredLang` reading & held-out `bpt_q12` measurement.
+    reading_passages: Vec<String>,
+}
+
+fn extract_clean_passages(text: &str, cap: usize, out: &mut Vec<String>) {
+    for raw_line in text.lines() {
+        if out.len() >= cap {
+            break;
+        }
+        let trimmed = raw_line.trim();
+        if trimmed.len() >= 48
+            && trimmed.len() <= 260
+            && !trimmed.starts_with('#')
+            && !trimmed.starts_with("===")
+            && trimmed.is_ascii()
+        {
+            let wc = trimmed.split_whitespace().count();
+            if (8..=36).contains(&wc) {
+                out.push(trimmed.to_string());
+            }
+        }
+    }
+}
+
+fn load_verified_corpus(
     corpus_dir: Option<&Path>,
     vocab_size: usize,
-) -> Result<(Vec<u32>, usize, u64), String> {
+) -> Result<LoadedCorpus, String> {
     let mut tokens = Vec::new();
     let mut source_docs = 0usize;
+    let staged_curriculum;
+    let mut reading_passages = Vec::new();
+
     if let Some(dir) = corpus_dir {
-        let mut files = Vec::new();
-        collect_corpus_files(dir, &mut files)?;
+        let (files, is_staged) = collect_corpus_files_staged(dir)?;
+        staged_curriculum = is_staged;
         if files.is_empty() {
             return Err(format!(
                 "no .txt/.md corpus files found in {}",
@@ -374,12 +439,13 @@ fn load_verified_corpus_tokens(
                 }
             }
             tokenize_text_pure_int(&text, vocab_size, &mut tokens);
+            extract_clean_passages(&text, 18, &mut reading_passages);
             source_docs += 1;
         }
     } else {
         let starter = starter_curriculum_corpus();
+        staged_curriculum = true;
         for item in &starter {
-            // Strictly enforce license + SHA-256 + contamination safety; exclude sealed Zone 15!
             verify_curriculum_entry_safety(item)
                 .map_err(|e| format!("curriculum safety check failed: {e:?}"))?;
             if item.volume.address.zone == 15 {
@@ -387,6 +453,9 @@ fn load_verified_corpus_tokens(
             }
             for page in &item.volume.pages {
                 tokenize_text_pure_int(page, vocab_size, &mut tokens);
+                if reading_passages.len() < 18 && page.len() >= 40 {
+                    reading_passages.push(page.clone());
+                }
             }
             source_docs += 1;
         }
@@ -397,16 +466,20 @@ fn load_verified_corpus_tokens(
             tokens.len()
         ));
     }
-    let mut digest_bytes = Vec::with_capacity(tokens.len() * 4);
-    for &t in &tokens {
+    let mut digest_bytes = Vec::with_capacity(tokens.len().min(65536) * 4);
+    for &t in tokens.iter().take(65536) {
         digest_bytes.extend_from_slice(&t.to_le_bytes());
     }
-    let corpus_hash = fnv1a_64(&digest_bytes);
-    Ok((tokens, source_docs, corpus_hash))
+    let corpus_hash = fnv1a_64(&digest_bytes) ^ (tokens.len() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    Ok(LoadedCorpus {
+        tokens,
+        source_docs,
+        staged_curriculum,
+        corpus_hash,
+        reading_passages,
+    })
 }
 
-/// Pure-integer deterministic embedding & sequence batch builder (`x_q12`, `y_target`)
-/// from corpus token streams (zero floats).
 fn build_corpus_batch(
     tokens: &[u32],
     batch_size: usize,
@@ -500,65 +573,429 @@ fn compile_parad_wgsl_from_wrela(
     Ok((wgsl, hash))
 }
 
-/// Atomic temp-file + rename write of compact `WSHRD02\0` sparse `2*E8` expert shard
-/// (ZERO dense `i16` masters on disk; trailing pure-int IEEE CRC32).
-fn save_wshrd02_atomic(
+// ============================================================================
+// Streaming Canonical `WMIND02` (`PackedE8Shell1Bit`) Exporter for `500M` / `2B`
+// ============================================================================
+// Writes the EXACT wire format parsed by `wrela_host::real_mind::checkpoint::decode_wmind_bytes`
+// while streaming one expert at a time (zero dense `i16` master allocation for 56/96 experts!),
+// computing both running IEEE 802.3 CRC32 and FNV-1a64 in a single pass.
+
+struct StreamCrcWriter<W: Write> {
+    inner: W,
+    crc_state: u32,
+    fnv_state: u64,
+    bytes_written: usize,
+}
+
+impl<W: Write> StreamCrcWriter<W> {
+    fn new(inner: W) -> Self {
+        Self {
+            inner,
+            crc_state: 0xFFFF_FFFF,
+            fnv_state: 0xcbf2_9ce4_8422_2325,
+            bytes_written: 0,
+        }
+    }
+
+    fn write_raw(&mut self, bytes: &[u8]) -> Result<(), String> {
+        self.inner
+            .write_all(bytes)
+            .map_err(|e| format!("WMIND02 stream write: {e}"))?;
+        let mut crc = self.crc_state;
+        let mut fnv = self.fnv_state;
+        for &b in bytes {
+            crc ^= b as u32;
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320u32 & mask);
+            }
+            fnv ^= b as u64;
+            fnv = fnv.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        self.crc_state = crc;
+        self.fnv_state = fnv;
+        self.bytes_written += bytes.len();
+        Ok(())
+    }
+
+    fn u8(&mut self, v: u8) -> Result<(), String> {
+        self.write_raw(&[v])
+    }
+    fn u16(&mut self, v: u16) -> Result<(), String> {
+        self.write_raw(&v.to_le_bytes())
+    }
+    fn u32(&mut self, v: u32) -> Result<(), String> {
+        self.write_raw(&v.to_le_bytes())
+    }
+    fn u64(&mut self, v: u64) -> Result<(), String> {
+        self.write_raw(&v.to_le_bytes())
+    }
+    fn i32(&mut self, v: i32) -> Result<(), String> {
+        self.write_raw(&v.to_le_bytes())
+    }
+    fn bytes_lp(&mut self, b: &[u8]) -> Result<(), String> {
+        self.u32(b.len() as u32)?;
+        self.write_raw(b)
+    }
+    fn vec_i16_zeros(&mut self, len: usize) -> Result<(), String> {
+        self.u32(len as u32)?;
+        let chunk = [0u8; 4096];
+        let mut rem = len * 2;
+        while rem > 0 {
+            let take = rem.min(chunk.len());
+            self.write_raw(&chunk[..take])?;
+            rem -= take;
+        }
+        Ok(())
+    }
+    fn vec_i16_rng(&mut self, len: usize, rng: &mut DetRng, range: i32) -> Result<(), String> {
+        self.u32(len as u32)?;
+        let mut buf = Vec::with_capacity(4096);
+        for _ in 0..len {
+            let v = clamp_i16(rng.next_signed(range));
+            buf.extend_from_slice(&v.to_le_bytes());
+            if buf.len() >= 4096 {
+                self.write_raw(&buf)?;
+                buf.clear();
+            }
+        }
+        if !buf.is_empty() {
+            self.write_raw(&buf)?;
+        }
+        Ok(())
+    }
+    fn vec_i32_const(&mut self, len: usize, val: i32) -> Result<(), String> {
+        self.u32(len as u32)?;
+        let le = val.to_le_bytes();
+        let mut buf = Vec::with_capacity(4096);
+        for _ in 0..len {
+            buf.extend_from_slice(&le);
+            if buf.len() >= 4096 {
+                self.write_raw(&buf)?;
+                buf.clear();
+            }
+        }
+        if !buf.is_empty() {
+            self.write_raw(&buf)?;
+        }
+        Ok(())
+    }
+    fn vec_u64_zeros(&mut self, len: usize) -> Result<(), String> {
+        self.u32(len as u32)?;
+        let chunk = [0u8; 4096];
+        let mut rem = len * 8;
+        while rem > 0 {
+            let take = rem.min(chunk.len());
+            self.write_raw(&chunk[..take])?;
+            rem -= take;
+        }
+        Ok(())
+    }
+
+    /// Encode a GPU-trained expert `(codes_u32, scales_u32)` into canonical `WMIND02`
+    /// `PackedE8Shell1Bit` using the exact `checkpoint.rs::e8_mat_wmind02` algorithm!
+    fn write_e8_trained_shell_1bit(
+        &mut self,
+        rows: usize,
+        cols: usize,
+        codes_u32: &[u32],
+        scales_u32: &[u32],
+    ) -> Result<(), String> {
+        self.u32(rows as u32)?;
+        self.u32(cols as u32)?;
+        let row_blocks = cols / 8;
+        let mut q = Vec::with_capacity(rows * cols);
+        for &word in codes_u32 {
+            for b in word.to_le_bytes() {
+                q.push(b as i8);
+            }
+        }
+        let mut scales = Vec::with_capacity(rows * row_blocks);
+        for &word in scales_u32 {
+            scales.push((word & 0xFFFF) as u16);
+            scales.push(((word >> 16) & 0xFFFF) as u16);
+        }
+        let mut row_scales = Vec::with_capacity(rows);
+        let mut shell_indices = Vec::with_capacity(rows * row_blocks);
+        for r in 0..rows {
+            let mut sum_abs: i64 = 0;
+            for bi in 0..row_blocks {
+                let b = r * row_blocks + bi;
+                let sc = scales[b] as i64;
+                let base = b * 8;
+                for k in 0..8 {
+                    let w = ((q[base + k] as i64) * sc) >> 1;
+                    sum_abs += w.abs();
+                }
+            }
+            let row_sc =
+                ((sum_abs * 5) / (2 * cols.max(1) as i64)).clamp(1, u16::MAX as i64) as u16;
+            row_scales.push(row_sc);
+            for bi in 0..row_blocks {
+                let b = r * row_blocks + bi;
+                let sc = scales[b] as i32;
+                let base = b * 8;
+                let mut src = [0i16; 8];
+                for k in 0..8 {
+                    src[k] = clamp_i16(((q[base + k] as i32) * sc) >> 1);
+                }
+                shell_indices.push(quantize_2e8_shell_index(&src, row_sc));
+            }
+        }
+        self.u32(row_scales.len() as u32)?;
+        let mut sc_buf = Vec::with_capacity(row_scales.len() * 2);
+        for &sc in &row_scales {
+            sc_buf.extend_from_slice(&sc.to_le_bytes());
+        }
+        self.write_raw(&sc_buf)?;
+        self.bytes_lp(&shell_indices)
+    }
+
+    /// Stream an untouched deterministic expert directly as valid `2*E8` first-shell
+    /// indices `1..=240` (`row_scale = 128`) without allocating dense `i16` masters!
+    fn write_e8_det_shell_1bit(
+        &mut self,
+        rows: usize,
+        cols: usize,
+        rng: &mut DetRng,
+    ) -> Result<(), String> {
+        self.u32(rows as u32)?;
+        self.u32(cols as u32)?;
+        let row_blocks = cols / 8;
+        let total_blocks = rows * row_blocks;
+        // row_scales: all 128u16
+        self.u32(rows as u32)?;
+        let mut sc_buf = Vec::with_capacity(rows * 2);
+        for _ in 0..rows {
+            sc_buf.extend_from_slice(&128u16.to_le_bytes());
+        }
+        self.write_raw(&sc_buf)?;
+        // shell_indices: length-prefixed valid indices in 1..=240 (100% valid 2*E8 first shell!)
+        self.u32(total_blocks as u32)?;
+        let mut buf = Vec::with_capacity(4096);
+        let mut rem = total_blocks;
+        while rem > 0 {
+            let r = rng.next_u64();
+            let batch = rem.min(8);
+            for j in 0..batch {
+                let byte = ((r >> (j * 8)) & 0xFF) as u8;
+                let idx = 1u8 + (byte % 240u8);
+                buf.push(idx);
+            }
+            rem -= batch;
+            if buf.len() >= 4096 {
+                self.write_raw(&buf)?;
+                buf.clear();
+            }
+        }
+        if !buf.is_empty() {
+            self.write_raw(&buf)?;
+        }
+        Ok(())
+    }
+
+    fn finish_with_crc(mut self) -> Result<(usize, u64, u32), String> {
+        let crc = !self.crc_state;
+        self.write_raw(&crc.to_le_bytes())?;
+        self.inner
+            .flush()
+            .map_err(|e| format!("WMIND02 stream flush: {e}"))?;
+        Ok((self.bytes_written, self.fnv_state, crc))
+    }
+}
+
+/// Stream a complete, canonical, CRC32-verified **`WMIND02` (`PackedE8Shell1Bit`)**
+/// checkpoint directly to disk (atomic temp+rename) for `500M` (`~82 MiB`) and `2B`
+/// (`~295 MiB`), embedding GPU-trained layer-0 experts and loadable directly via
+/// `RealMindDialogueResident::load_wmind_file`!
+fn save_streaming_wmind02_atomic(
     path: &Path,
     cfg: &MindConfig,
-    layer_idx: u32,
-    corpus_hash: u64,
+    resident_name: &str,
+    trained_layer0_up: &BTreeMap<usize, (Vec<u32>, Vec<u32>)>,
     steps_trained: u64,
-    experts: &[(usize, Vec<u32>, Vec<u32>)],
-) -> Result<(usize, u64), String> {
-    let mut buf = Vec::new();
-    buf.extend_from_slice(WSHRD02_MAGIC);
-    buf.extend_from_slice(&WSHRD02_VERSION.to_le_bytes());
-    for v in [
-        cfg.d_model as u32,
-        cfg.num_layers as u32,
-        cfg.num_experts as u32,
-        cfg.d_expert as u32,
-        cfg.vocab_size as u32,
-        layer_idx,
-        experts.len() as u32,
-    ] {
-        buf.extend_from_slice(&v.to_le_bytes());
-    }
-    buf.extend_from_slice(&cfg.seed.to_le_bytes());
-    buf.extend_from_slice(&corpus_hash.to_le_bytes());
-    buf.extend_from_slice(&steps_trained.to_le_bytes());
-    for (exp_id, codes, scales) in experts {
-        buf.extend_from_slice(&(*exp_id as u32).to_le_bytes());
-        buf.extend_from_slice(&(codes.len() as u32).to_le_bytes());
-        buf.extend_from_slice(&(scales.len() as u32).to_le_bytes());
-        for &w in codes {
-            buf.extend_from_slice(&w.to_le_bytes());
-        }
-        for &w in scales {
-            buf.extend_from_slice(&w.to_le_bytes());
-        }
-    }
-    let crc = crc32_ieee(&buf);
-    buf.extend_from_slice(&crc.to_le_bytes());
-
+    kbank: &KBank,
+) -> Result<(usize, u64, u32), String> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)
                 .map_err(|e| format!("create_dir_all {}: {e}", parent.display()))?;
         }
     }
-    let tmp = path.with_extension("wshrd.tmp");
-    {
-        let mut f = fs::File::create(&tmp)
-            .map_err(|e| format!("create temp shard {}: {e}", tmp.display()))?;
-        f.write_all(&buf)
-            .map_err(|e| format!("write temp shard: {e}"))?;
-        f.sync_all()
-            .map_err(|e| format!("sync temp shard: {e}"))?;
+    let tmp = path.with_extension("wmind02.tmp");
+    let file = fs::File::create(&tmp)
+        .map_err(|e| format!("create temp WMIND02 {}: {e}", tmp.display()))?;
+    let mut w = StreamCrcWriter::new(BufWriter::with_capacity(256 * 1024, file));
+
+    let d = cfg.d_model;
+    let sb = cfg.spatial_bases;
+    let vs = cfg.vocab_size;
+    let mut rng = DetRng::new(cfg.seed);
+
+    // 1. WMIND02 header
+    w.write_raw(WMIND02_MAGIC)?;
+    w.u32(WMIND02_VERSION)?;
+    w.u8(Wmind02PackMode::PackedE8Shell1Bit as u8)?;
+    w.u32(0)?; // resident_id
+    w.bytes_lp(resident_name.as_bytes())?;
+
+    // 2. PureIntBackbone (exact field order of checkpoint.rs::write_backbone_inner)
+    for v in [
+        cfg.d_model as u32,
+        cfg.num_layers as u32,
+        cfg.num_experts as u32,
+        cfg.d_expert as u32,
+        cfg.vocab_size as u32,
+        cfg.mem_key_dim as u32,
+        cfg.mem_slots as u32,
+        cfg.semantic_slots as u32,
+        cfg.spatial_bases as u32,
+    ] {
+        w.u32(v)?;
     }
+    w.u64(cfg.seed)?;
+
+    w.vec_i16_rng(d * SENSORY_FLAT_DIM, &mut rng, 192)?; // w_sens
+    w.vec_i16_zeros(d)?; // b_sens
+    w.vec_i16_rng(d * SENSORY_FLAT_DIM, &mut rng, 128)?; // w_vel
+    w.vec_i16_rng(d * SENSORY_FLAT_DIM, &mut rng, 128)?; // w_rel_q
+    w.vec_i16_rng(d * SENSORY_FLAT_DIM, &mut rng, 128)?; // w_rel_k
+    w.vec_i16_rng(d * d, &mut rng, 128)?; // w_rel_out
+    w.vec_i16_rng(d * sb, &mut rng, 128)?; // w_evid
+    w.vec_i16_rng(sb, &mut rng, 64)?; // w_evid_gain
+    w.vec_i32_const(SENSORY_FLAT_DIM, 0)?; // prev_sensory
+    w.u8(0)?; // has_prev_sensory
+    w.u32(0)?; // episode_tick
+    w.vec_i32_const(sb, 0)?; // spatial_evid_accum
+    w.vec_i16_rng(vs * d, &mut rng, 256)?; // tok_embed
+    w.vec_i16_rng(MAX_POS_LEN * d, &mut rng, 128)?; // pos_embed
+    w.vec_i16_rng(d * d, &mut rng, 128)?; // w_enc_in
+    w.vec_i16_rng(d * d, &mut rng, 128)?; // w_enc_rec
+    w.vec_i32_const(d, 24576.min(S4_DECAY_MAX_Q15))?; // a_enc_q15
+
+    w.u32(cfg.num_layers as u32)?;
+    for l_idx in 0..cfg.num_layers {
+        w.u32(d as u32)?;
+        w.u32(cfg.num_experts as u32)?;
+        w.u32(cfg.d_expert as u32)?;
+        w.vec_i16_rng(d * d, &mut rng, 128)?; // w_a
+        w.vec_i32_const(d, 24576.min(S4_DECAY_MAX_Q15))?; // a_base_q15
+        w.vec_i16_rng(d * d, &mut rng, 128)?; // w_b
+        w.vec_i16_rng(d * d, &mut rng, 128)?; // w_c
+        w.vec_i16_rng(d * d, &mut rng, 128)?; // w_gate
+        w.vec_i16_rng(d, &mut rng, 64)?; // d_skip
+        w.vec_i16_zeros(d)?; // b_ssm
+        w.vec_i32_const(d, 0)?; // h_state
+        w.vec_i16_rng(cfg.num_experts * d, &mut rng, 128)?; // w_router
+        w.vec_i16_zeros(cfg.num_experts)?; // b_router
+        w.u32(cfg.num_experts as u32)?;
+        for e_idx in 0..cfg.num_experts {
+            if l_idx == 0 {
+                if let Some((codes_u32, scales_u32)) = trained_layer0_up.get(&e_idx) {
+                    w.write_e8_trained_shell_1bit(cfg.d_expert, d, codes_u32, scales_u32)?;
+                } else {
+                    w.write_e8_det_shell_1bit(cfg.d_expert, d, &mut rng)?;
+                }
+            } else {
+                w.write_e8_det_shell_1bit(cfg.d_expert, d, &mut rng)?;
+            }
+            w.vec_i16_zeros(cfg.d_expert)?; // b_up
+            w.write_e8_det_shell_1bit(d, cfg.d_expert, &mut rng)?; // w_down
+            w.vec_i16_zeros(d)?; // b_down
+        }
+        // expert_dispatch_counts
+        w.u32(cfg.num_experts as u32)?;
+        for e_idx in 0..cfg.num_experts {
+            let cnt = if l_idx == 0 && trained_layer0_up.contains_key(&e_idx) {
+                steps_trained
+            } else {
+                0
+            };
+            w.u64(cnt)?;
+        }
+    }
+
+    w.vec_i16_rng(cfg.mem_key_dim * d, &mut rng, 128)?; // w_mem_q
+    w.vec_i16_rng(cfg.mem_key_dim * d, &mut rng, 128)?; // w_mem_k
+    w.vec_i16_rng(d * d, &mut rng, 128)?; // w_mem_v
+    w.vec_i16_rng(d * d, &mut rng, 128)?; // w_mem_out
+    w.vec_i16_rng(d * d, &mut rng, 128)?; // w_dec_h
+    w.vec_i16_rng(d * d, &mut rng, 128)?; // w_dec_tok
+    w.vec_i16_zeros(d)?; // b_dec
+    w.vec_i16_rng(vs * d, &mut rng, 128)?; // w_lm_head
+    w.vec_i16_zeros(vs)?; // b_lm_head
+    w.vec_i16_rng(MOTOR_DIM * d, &mut rng, 128)?; // w_motor
+    w.vec_i16_zeros(MOTOR_DIM)?; // b_motor
+    w.vec_i16_rng(sb * d, &mut rng, 128)?; // w_rule_alpha
+    w.vec_i16_zeros(sb)?; // b_rule_alpha
+    w.vec_i16_zeros(sb * GRID_CELLS * GRID_CELLS)?; // spatial_transport
+    w.vec_i16_zeros(sb * GRID_COLORS * GRID_COLORS)?; // color_mix
+    w.vec_i16_zeros(GRID_CELLS * GRID_COLORS * d)?; // w_cell_ctx
+    w.vec_i16_zeros(GRID_CELLS * GRID_COLORS)?; // b_cell_ctx
+    w.vec_u64_zeros(sb)?; // basis_dispatch_counts
+    w.vec_i32_const(sb, 0)?; // basis_balance_bias
+
+    // 3. EpisodicSemanticMemory (empty slots, exact LSH planes + 16 empty buckets)
+    w.u32(cfg.mem_key_dim as u32)?;
+    w.u32(d as u32)?;
+    w.u32(cfg.mem_slots as u32)?;
+    w.u32(0)?; // occ_ep
+    w.u32(cfg.semantic_slots as u32)?;
+    w.u32(0)?; // occ_sem
+    let lsh_len = NUM_LSH_BITS * cfg.mem_key_dim;
+    w.u32(lsh_len as u32)?;
+    let mut lsh_bytes = Vec::with_capacity(lsh_len);
+    for _ in 0..lsh_len {
+        let sign: i8 = if (rng.next_u64() & 1) == 0 { 1 } else { -1 };
+        lsh_bytes.push(sign as u8);
+    }
+    w.write_raw(&lsh_bytes)?;
+    for _ in 0..NUM_LSH_BUCKETS {
+        w.u32(0)?;
+    }
+    w.u32(0)?; // write_cursor
+    w.u32(0)?; // occupied_episodic
+    w.u32(0)?; // occupied_semantic
+    w.u64(0)?; // total_writes
+    w.u64(0)?; // total_reads
+    w.u64(0)?; // total_consolidations
+    w.u32(64)?; // max_replay_episodes
+    w.u32(0)?; // replay_cursor
+    w.u32(0)?; // replay_episodes.len()
+
+    // 4. EPropEligibility (zeroed traces)
+    w.u32(d as u32)?;
+    w.u32(cfg.num_layers as u32)?;
+    w.u32(cfg.num_layers as u32)?;
+    for _ in 0..cfg.num_layers {
+        w.vec_i32_const(d, 0)?;
+    }
+    w.u32(cfg.num_layers as u32)?;
+    for _ in 0..cfg.num_layers {
+        w.vec_i32_const(d, 0)?;
+    }
+    w.vec_i32_const(SENSORY_FLAT_DIM, 0)?;
+
+    // 5. Energy, tick, vocab & KBank tail
+    w.u64(10_000_000_000)?; // energy_budget_mj
+    w.u64(0)?; // total_energy_spent_mj
+    w.u64(steps_trained)?; // awake_ticks
+    w.u64(1)?; // sleep_epochs
+    w.u32(0)?; // sym_to_vocab
+    w.u32(0)?; // vocab_to_sym
+    w.u16(16)?; // next_vocab_id
+    w.i32(1536)?; // online_lr_q12
+    w.u32(0)?; // observed_seq_len
+    w.u64(1)?; // sleep_cycles
+    w.u32(0)?; // episodes_consolidated
+    w.u32(0)?; // teaching_turns
+    let kb_bytes = kbank.to_bytes();
+    w.bytes_lp(&kb_bytes)?;
+
+    let (bytes, hash, crc) = w.finish_with_crc()?;
     fs::rename(&tmp, path)
         .map_err(|e| format!("atomic rename {} -> {}: {e}", tmp.display(), path.display()))?;
-    Ok((buf.len(), fnv1a_64(&buf)))
+    Ok((bytes, hash, crc))
 }
 
 fn sync_expert_into_resident(
@@ -596,9 +1033,354 @@ fn sync_expert_into_resident(
     }
 }
 
+// ============================================================================
+// Stage B: Grounded Morpheme Reading + Physical Rulebook Chess + Mechanism #1/#2
+// (Strictly pure-integer, deterministic, zero hardcoded chess engine in AgentMindV2!)
+// ============================================================================
+
+fn env_ray_occluders(board: &[u8; GRID_CELLS], from_sq: usize, to_sq: usize) -> i32 {
+    let fr = (from_sq / 8) as i32;
+    let fc = (from_sq % 8) as i32;
+    let tr = (to_sq / 8) as i32;
+    let tc = (to_sq % 8) as i32;
+    let dr = tr - fr;
+    let dc = tc - fc;
+    if dr == 0 && dc == 0 {
+        return 0;
+    }
+    if dr != 0 && dc != 0 && dr.abs() != dc.abs() {
+        return 0;
+    }
+    let sr = dr.signum();
+    let sc = dc.signum();
+    let steps = dr.abs().max(dc.abs());
+    let mut occ = 0i32;
+    for s in 1..steps {
+        let r = (fr + sr * s) as usize;
+        let c = (fc + sc * s) as usize;
+        if board[r * 8 + c] != 0 {
+            occ += 1;
+        }
+    }
+    occ
+}
+
+fn env_chess_feedback(board: &[u8; GRID_CELLS], from_sq: usize, to_sq: usize) -> PhysicalChessFeedback {
+    if from_sq == to_sq || from_sq >= 64 || to_sq >= 64 {
+        return PhysicalChessFeedback::Illegal;
+    }
+    let src = board[from_sq];
+    let dst = board[to_sq];
+    if src == 0 || src > 6 || (1..=6).contains(&dst) {
+        return PhysicalChessFeedback::Illegal;
+    }
+    let fr = (from_sq / 8) as i32;
+    let fc = (from_sq % 8) as i32;
+    let tr = (to_sq / 8) as i32;
+    let tc = (to_sq % 8) as i32;
+    let dr = tr - fr;
+    let dc = tc - fc;
+    let adr = dr.abs();
+    let adc = dc.abs();
+    let occ = env_ray_occluders(board, from_sq, to_sq);
+    let is_enemy = dst >= 7;
+    let legal = match src {
+        1 => (dr == 1 && dc == 0 && dst == 0) || (dr == 1 && adc == 1 && is_enemy),
+        2 => ((adr == 0) ^ (adc == 0)) && occ == 0,
+        3 => (adr == 2 && adc == 1) || (adr == 1 && adc == 2),
+        4 => adr > 0 && adr == adc && occ == 0,
+        6 => adr <= 1 && adc <= 1 && (adr + adc > 0),
+        _ => false,
+    };
+    if !legal {
+        PhysicalChessFeedback::Illegal
+    } else if is_enemy {
+        PhysicalChessFeedback::LegalCapture
+    } else {
+        PhysicalChessFeedback::LegalQuiet
+    }
+}
+
+fn sample_chess_obs(
+    rng: &mut DetRng,
+    piece: u8,
+    desired: PhysicalChessFeedback,
+    rulebook_tokens: &[u16],
+) -> (ChessMoveObservation, PhysicalChessFeedback) {
+    for _ in 0..400 {
+        let mut board = [0u8; GRID_CELLS];
+        let fr = (1 + (rng.next_u64() % 5)) as usize;
+        let fc = (1 + (rng.next_u64() % 6)) as usize;
+        let from_sq = fr * 8 + fc;
+        board[from_sq] = piece;
+        for _ in 0..3 {
+            let sq = (rng.next_u64() % 64) as usize;
+            if board[sq] == 0 {
+                board[sq] = if (rng.next_u64() & 1) == 0 {
+                    1 + (rng.next_u64() % 4) as u8
+                } else {
+                    7 + (rng.next_u64() % 4) as u8
+                };
+            }
+        }
+        let tr = (rng.next_u64() % 8) as usize;
+        let tc = (rng.next_u64() % 8) as usize;
+        let to_sq = tr * 8 + tc;
+        if to_sq == from_sq {
+            continue;
+        }
+        if desired == PhysicalChessFeedback::LegalCapture && board[to_sq] < 7 {
+            board[to_sq] = 7 + (rng.next_u64() % 4) as u8;
+        } else if desired == PhysicalChessFeedback::LegalQuiet {
+            board[to_sq] = 0;
+        }
+        let fb = env_chess_feedback(&board, from_sq, to_sq);
+        if fb == desired {
+            let occ = env_ray_occluders(&board, from_sq, to_sq);
+            return (
+                ChessMoveObservation {
+                    board,
+                    from_sq,
+                    to_sq,
+                    ray_occluders: occ,
+                    rulebook_tokens: rulebook_tokens.to_vec(),
+                    board_occluded: false,
+                },
+                fb,
+            );
+        }
+    }
+    let board = [0u8; GRID_CELLS];
+    (
+        ChessMoveObservation {
+            board,
+            from_sq: 0,
+            to_sq: 1,
+            ray_occluders: 0,
+            rulebook_tokens: rulebook_tokens.to_vec(),
+            board_occluded: false,
+        },
+        PhysicalChessFeedback::Illegal,
+    )
+}
+
+fn mirror_h_grid(g: &[u8; GRID_CELLS]) -> [u8; GRID_CELLS] {
+    let mut out = [0u8; GRID_CELLS];
+    for r in 0..8 {
+        for c in 0..8 {
+            out[r * 8 + (7 - c)] = g[r * 8 + c];
+        }
+    }
+    out
+}
+
+fn run_grounded_cognition_stages(
+    resident: &mut RealMindDialogueResident,
+    corpus: &LoadedCorpus,
+    seed: u64,
+) -> serde_json::Value {
+    // 1. Morpheme PredLang reading on Stage 1/2/3 open corpus (disjoint train vs held-out val)
+    let fallback_passages = [
+        "water flows downhill through stone channels into the clear mountain valley".to_string(),
+        "a careful observer tests each hypothesis against physical evidence before claiming truth".to_string(),
+        "the rook moves along clear ranks and files while the bishop slides along diagonals".to_string(),
+        "energy is strictly conserved across every interaction inside the physical world".to_string(),
+        "clear evidence separates a true law from a false conjecture under observation".to_string(),
+        "patience and measurement reveal regular patterns across time and space".to_string(),
+    ];
+    let passages: Vec<&str> = if corpus.reading_passages.len() >= 6 {
+        corpus.reading_passages.iter().map(String::as_str).collect()
+    } else {
+        fallback_passages.iter().map(String::as_str).collect()
+    };
+    let split = ((passages.len() * 2) / 3).max(2).min(passages.len() - 1);
+    let train_pages = &passages[..split];
+    let val_pages = &passages[split..];
+
+    let mut tok = MorphemePredLang::new(170);
+    tok.fit_corpus(train_pages);
+    let val_before = eval_reading_language_model(&mut resident.mind, &tok, val_pages, 4);
+    let _train_rep = train_reading_language_model(&mut resident.mind, &tok, train_pages, 4, 2, 1280);
+    let val_after = eval_reading_language_model(&mut resident.mind, &tok, val_pages, 4);
+
+    // Quick Socratic multi-draft critique check (fast path vs contradicted escalation)
+    for _ in 0..3 {
+        train_reading_qa_pair(
+            &mut resident.mind,
+            &mut tok,
+            "what tests every hypothesis",
+            "evidence",
+            1536,
+            false,
+        );
+    }
+    let soc_fast = socratic_multi_draft_critique(
+        &mut resident.mind,
+        &tok,
+        "what tests every hypothesis",
+        &["evidence"],
+        &[],
+        2048,
+    );
+    let soc_contra = socratic_multi_draft_critique(
+        &mut resident.mind,
+        &tok,
+        "what tests every hypothesis",
+        &["truth", "observation"],
+        &[soc_fast.chosen_reply.as_str()],
+        2048,
+    );
+
+    // 2. Physical WaveScroll Chess Rulebook training (ZERO hardcoded chess engine in AgentMindV2!)
+    let starter = starter_curriculum_corpus();
+    let rulebook_tokens = if let Some(rb) = starter.iter().find(|v| v.volume.volume_id == 2) {
+        let rb_refs: Vec<&str> = rb.volume.pages.iter().map(String::as_str).collect();
+        let mut rtok = MorphemePredLang::new(150);
+        rtok.fit_corpus(&rb_refs);
+        rtok.encode_readonly(&rb.volume.pages.join(" "))
+    } else {
+        vec![16, 17, 18, 19]
+    };
+
+    let mut crng = DetRng::new(seed ^ 0xC4E5_5001);
+    let pieces = [1u8, 2, 3, 4, 6];
+    let classes = [
+        PhysicalChessFeedback::Illegal,
+        PhysicalChessFeedback::LegalQuiet,
+        PhysicalChessFeedback::LegalCapture,
+    ];
+    let mut ep_idx = 0u32;
+    for _epoch in 0..2 {
+        for &p in &pieces {
+            for &cls in &classes {
+                let (obs, fb) = sample_chess_obs(&mut crng, p, cls, &rulebook_tokens);
+                let _ = train_chess_move_step(&mut resident.mind, &obs, fb, 1408, false, ep_idx);
+                ep_idx = ep_idx.saturating_add(1);
+            }
+        }
+    }
+    // Held-out chess evaluation (disjoint RNG seed!)
+    let mut vrng = DetRng::new(seed ^ 0xC4E5_9999);
+    let mut legal_ok = 0usize;
+    let mut legal_total = 0usize;
+    for &p in &pieces {
+        for &cls in &classes {
+            let (obs, fb) = sample_chess_obs(&mut vrng, p, cls, &rulebook_tokens);
+            let (_, pred) = predict_chess_move_probs_q12(&mut resident.mind, &obs);
+            let pred_legal = pred != PhysicalChessFeedback::Illegal;
+            let true_legal = fb != PhysicalChessFeedback::Illegal;
+            if pred_legal == true_legal {
+                legal_ok += 1;
+            }
+            legal_total += 1;
+        }
+    }
+    let mut cap_ok = 0usize;
+    let cap_total = 6usize;
+    for i in 0..cap_total {
+        let p = pieces[i % pieces.len()];
+        let (ill, _) = sample_chess_obs(&mut vrng, p, PhysicalChessFeedback::Illegal, &rulebook_tokens);
+        let (quiet, _) = sample_chess_obs(&mut vrng, p, PhysicalChessFeedback::LegalQuiet, &rulebook_tokens);
+        let (cap, _) = sample_chess_obs(&mut vrng, p, PhysicalChessFeedback::LegalCapture, &rulebook_tokens);
+        let (chosen, _) = choose_learned_chess_move(&mut resident.mind, &[ill, quiet, cap]);
+        if chosen == 2 {
+            cap_ok += 1;
+        }
+    }
+
+    // 3. Mechanism #1 (Reducibility Gate) + Mechanism #2 (Compute-Weighted Sleep Compilation)
+    let mut srng = DetRng::new(seed ^ 0x51EE_9001);
+    let mk_grid = |rng: &mut DetRng| -> [u8; GRID_CELLS] {
+        let mut g = [0u8; GRID_CELLS];
+        for _ in 0..6 {
+            let r = (rng.next_u64() % 8) as usize;
+            let c = (rng.next_u64() % 4) as usize;
+            g[r * 8 + c] = 1 + (rng.next_u64() % 4) as u8;
+        }
+        g
+    };
+    let d0 = mk_grid(&mut srng);
+    let d1 = mk_grid(&mut srng);
+    let train_demos = vec![(d0, mirror_h_grid(&d0)), (d1, mirror_h_grid(&d1))];
+    let held_q = mk_grid(&mut srng);
+    let held_t = mirror_h_grid(&held_q);
+    let held_demos = vec![(held_q, held_t)];
+    let gate_cfg = ReducibilityGateConfig {
+        tau_q12: 1400,
+        min_rollouts: 16,
+        max_rollouts: 160,
+        use_kbank: true,
+    };
+
+    let pre_out = deliberate_reducibility_gated(&mut resident.mind, &train_demos, gate_cfg);
+    let sleep_rep = compute_weighted_sleep_compile(&mut resident.mind, 6, gate_cfg.tau_q12);
+    let pure_backbone_gate = ReducibilityGateConfig {
+        use_kbank: false,
+        ..gate_cfg
+    };
+    let post_out =
+        deliberate_reducibility_gated(&mut resident.mind, &held_demos, pure_backbone_gate);
+
+    serde_json::json!({
+        "reading": {
+            "trainPassages": train_pages.len(),
+            "valPassages": val_pages.len(),
+            "valBptBeforeQ12": val_before.mean_bpt_q12,
+            "valBptAfterQ12": val_after.mean_bpt_q12,
+            "valTop1Before": val_before.top1_hits,
+            "valTop1After": val_after.top1_hits,
+            "socraticFastDrafts": soc_fast.drafts_evaluated,
+            "socraticEscalatedDrafts": soc_contra.drafts_evaluated,
+            "socraticRejectedContradictions": soc_contra.rejected_contradictions,
+        },
+        "chess": {
+            "heldOutLegalCorrect": legal_ok,
+            "heldOutLegalTotal": legal_total,
+            "heldOutCaptureCorrect": cap_ok,
+            "heldOutCaptureTotal": cap_total,
+            "kbankCounterexamples": resident.mind.kbank.counterexamples.len(),
+        },
+        "mechanisms": {
+            "preSleepRollouts": pre_out.rollouts_used,
+            "preSleepEscalated": pre_out.used_system2,
+            "graduatedO1": sleep_rep.graduated_to_o1,
+            "activelyForgotten": sleep_rep.active_forgotten_total,
+            "postSleepRollouts": post_out.rollouts_used,
+            "postSleepUsedSystem2": post_out.used_system2,
+            "postSleepExact": post_out.demo_score_q12 == Q12_ONE,
+        }
+    })
+}
+
+fn save_resident_checkpoint(
+    resident: &RealMindDialogueResident,
+    path: &Path,
+    name: &str,
+    fmt: CheckpointFormat,
+) -> Result<(usize, u64), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("create_dir_all {}: {e}", parent.display()))?;
+        }
+    }
+    match fmt {
+        CheckpointFormat::Wmind01 => resident.save_wmind_file(path, name)?,
+        CheckpointFormat::Wmind02Exact => {
+            resident.save_wmind02_file(path, name, Wmind02PackMode::ExactE8I8)?
+        }
+        CheckpointFormat::Wmind02Shell1Bit => {
+            resident.save_wmind02_file(path, name, Wmind02PackMode::PackedE8Shell1Bit)?
+        }
+    }
+    let raw = fs::read(path).map_err(|e| format!("read saved checkpoint {}: {e}", path.display()))?;
+    Ok((raw.len(), fnv1a_64(&raw)))
+}
+
 fn run_train(args: TrainArgs) -> Result<(), String> {
     let mind_cfg = args.scale.mind_config(args.seed);
-    let est = estimate_scale(&mind_cfg);
+    let acct = mind_cfg.accounting_estimate();
+    let est_wmind02_mib = mind_cfg.estimated_wmind02_shell_bytes().div_ceil(1024 * 1024);
     let (def_b, def_t) = args.scale.default_batch_seq();
     let batch_size = args.batch_size.unwrap_or(def_b);
     let seq_len = args.seq_len.unwrap_or(def_t);
@@ -607,12 +1389,21 @@ fn run_train(args: TrainArgs) -> Result<(), String> {
             "invalid batch={batch_size} (1..=256) or seq={seq_len} (1..=64)"
         ));
     }
+    let ckpt_fmt = args.format.unwrap_or(if args.scale.is_large_streaming() {
+        CheckpointFormat::Wmind02Shell1Bit
+    } else {
+        CheckpointFormat::Wmind02Exact
+    });
+    let resident_name = args
+        .resident_name
+        .unwrap_or_else(|| args.scale.label().to_string());
 
-    let (tokens, corpus_docs, corpus_hash) =
-        load_verified_corpus_tokens(args.corpus_dir.as_deref(), mind_cfg.vocab_size)?;
-    let split_idx = ((tokens.len() * 9) / 10).max(16).min(tokens.len() - 16);
-    let train_tokens = &tokens[..split_idx];
-    let val_tokens = &tokens[split_idx..];
+    let corpus = load_verified_corpus(args.corpus_dir.as_deref(), mind_cfg.vocab_size)?;
+    let split_idx = ((corpus.tokens.len() * 9) / 10)
+        .max(16)
+        .min(corpus.tokens.len() - 16);
+    let train_tokens = &corpus.tokens[..split_idx];
+    let val_tokens = &corpus.tokens[split_idx..];
 
     let sparse_cfg = SparseMoEParADConfig {
         agent_id: 0,
@@ -657,7 +1448,7 @@ fn run_train(args: TrainArgs) -> Result<(), String> {
     let mut adapter_name = "cpu-ref-0lsb".to_string();
     let mut backend_name = "cpu".to_string();
     let touched_experts_list: Vec<usize>;
-    let mut exported_shards: Vec<(usize, Vec<u32>, Vec<u32>)> = Vec::new();
+    let mut trained_layer0_e8: BTreeMap<usize, (Vec<u32>, Vec<u32>)> = BTreeMap::new();
 
     if args.use_gpu {
         let gpu_ctx = GpuContext::acquire().map_err(|e| format!("GPU acquire failed: {e}"))?;
@@ -667,7 +1458,6 @@ fn run_train(args: TrainArgs) -> Result<(), String> {
             SparseExpertParADTrainer::new(gpu_ctx, &wgsl_src, sparse_cfg, batch_size)
                 .map_err(|e| format!("SparseExpertParADTrainer init: {e}"))?;
 
-        // For 3m / 22m, seed layer-0 experts directly from the live RealMindDialogueResident!
         if let Some(ref res) = resident {
             let len = sparse_cfg.expert_weight_count();
             for e in 0..mind_cfg.num_experts {
@@ -683,7 +1473,7 @@ fn run_train(args: TrainArgs) -> Result<(), String> {
             }
         }
 
-        let mut touched_set = std::collections::BTreeSet::new();
+        let mut touched_set = BTreeSet::new();
         for step in 0..args.steps {
             let (in_b, tgt_b) = build_corpus_batch(
                 train_tokens,
@@ -714,12 +1504,11 @@ fn run_train(args: TrainArgs) -> Result<(), String> {
                             sync_expert_into_resident(res, e, mw, &c_u32, &s_u32);
                         }
                     }
-                    res.save_wmind_file(&args.out_path, args.scale.label())?;
+                    let _ = save_resident_checkpoint(res, &args.out_path, &resident_name, ckpt_fmt)?;
                 }
             }
         }
 
-        // Held-out validation loss strictly READ-ONLY (zero weight/momentum/decay mutation!)
         val_loss_final = gpu_trainer
             .eval_routed_loss_only(&val_in, &val_tgt)
             .map_err(|e| format!("GPU val eval: {e}"))?;
@@ -734,7 +1523,7 @@ fn run_train(args: TrainArgs) -> Result<(), String> {
                     sync_expert_into_resident(res, e, mw, &c_u32, &s_u32);
                 }
             } else {
-                exported_shards.push((e, c_u32, s_u32));
+                trained_layer0_e8.insert(e, (c_u32, s_u32));
             }
         }
     } else {
@@ -745,8 +1534,7 @@ fn run_train(args: TrainArgs) -> Result<(), String> {
             0,
             sparse_cfg.num_experts * sparse_cfg.in_dim,
         );
-        let mut expert_state: std::collections::BTreeMap<usize, (Vec<i32>, Vec<i32>)> =
-            std::collections::BTreeMap::new();
+        let mut expert_state: BTreeMap<usize, (Vec<i32>, Vec<i32>)> = BTreeMap::new();
         if let Some(ref res) = resident {
             let len = sparse_cfg.expert_weight_count();
             for e in 0..mind_cfg.num_experts {
@@ -759,9 +1547,8 @@ fn run_train(args: TrainArgs) -> Result<(), String> {
                 expert_state.insert(e, (m_w, vec![0i32; len]));
             }
         }
-        let mut touched_set = std::collections::BTreeSet::new();
-        let mut last_e8: std::collections::BTreeMap<usize, (Vec<u32>, Vec<u32>)> =
-            std::collections::BTreeMap::new();
+        let mut touched_set = BTreeSet::new();
+        let mut last_e8: BTreeMap<usize, (Vec<u32>, Vec<u32>)> = BTreeMap::new();
         let p_cfg: ParADTrainerConfig = sparse_cfg.to_parad_cfg();
         let bt = batch_size * seq_len;
         let d_in = sparse_cfg.in_dim;
@@ -805,7 +1592,7 @@ fn run_train(args: TrainArgs) -> Result<(), String> {
             }
             last_loss = step_loss;
         }
-        // Held-out val loss (lr=0)
+        // Strictly read-only held-out val loss (cloned weights, lr=0, wd=0)
         let mut x_summary = vec![0i32; d_in];
         for c in 0..d_in {
             let mut acc = 0i64;
@@ -816,7 +1603,11 @@ fn run_train(args: TrainArgs) -> Result<(), String> {
         }
         let (routed, route_w) =
             sparse_top2_route_experts(&router_w, sparse_cfg.num_experts, d_in, &x_summary);
-        let val_cfg = ParADTrainerConfig { lr_q12: 0, ..p_cfg };
+        let val_cfg = ParADTrainerConfig {
+            lr_q12: 0,
+            wd_shift: 0,
+            ..p_cfg
+        };
         for (si, &e) in routed.iter().enumerate() {
             let len = sparse_cfg.expert_weight_count();
             let (mut mw_c, mut mom_c) = expert_state.get(&e).cloned().unwrap_or_else(|| {
@@ -835,42 +1626,47 @@ fn run_train(args: TrainArgs) -> Result<(), String> {
                 if let Some(ref mut res) = resident {
                     sync_expert_into_resident(res, e, mw, c_u32, s_u32);
                 } else {
-                    exported_shards.push((e, c_u32.clone(), s_u32.clone()));
+                    trained_layer0_e8.insert(e, (c_u32.clone(), s_u32.clone()));
                 }
             }
         }
     }
 
-    let elapsed_us = total_t0.elapsed().as_micros().max(1) as u64;
+    let parad_elapsed_us = total_t0.elapsed().as_micros().max(1) as u64;
     let total_tokens_trained = (args.steps * batch_size * seq_len) as u64;
-    let tokens_per_sec = (total_tokens_trained * 1_000_000) / elapsed_us;
+    let tokens_per_sec = (total_tokens_trained * 1_000_000) / parad_elapsed_us;
 
-    let (ckpt_format, ckpt_bytes, ckpt_hash) = if let Some(ref res) = resident {
-        if let Some(parent) = args.out_path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)
-                    .map_err(|e| format!("create_dir_all {}: {e}", parent.display()))?;
-            }
+    // Stage B: Grounded Morpheme PredLang Reading + Physical Chess Rulebook + Mechanism #1/#2
+    let cognition_report = if args.run_cognition_stages {
+        if let Some(ref mut res) = resident {
+            run_grounded_cognition_stages(res, &corpus, args.seed)
+        } else {
+            serde_json::json!({ "mode": "streaming-large-scale-parad-only" })
         }
-        res.save_wmind_file(&args.out_path, args.scale.label())?;
-        let raw = fs::read(&args.out_path)
-            .map_err(|e| format!("read saved checkpoint {}: {e}", args.out_path.display()))?;
-        ("WMIND01", raw.len(), fnv1a_64(&raw))
     } else {
-        let (bytes, hash) = save_wshrd02_atomic(
+        serde_json::json!({ "skipped": true })
+    };
+
+    // Stage C: Atomic Canonical WMIND02 / WMIND01 Export
+    let (ckpt_bytes, ckpt_hash) = if let Some(ref res) = resident {
+        save_resident_checkpoint(res, &args.out_path, &resident_name, ckpt_fmt)?
+    } else {
+        let kb = KBank::new();
+        let (bytes, hash, _crc) = save_streaming_wmind02_atomic(
             &args.out_path,
             &mind_cfg,
-            0,
-            corpus_hash,
+            &resident_name,
+            &trained_layer0_e8,
             args.steps as u64,
-            &exported_shards,
+            &kb,
         )?;
-        ("WSHRD02", bytes, hash)
+        (bytes, hash)
     };
 
     let report = serde_json::json!({
         "ok": true,
         "scale": args.scale.label(),
+        "residentName": resident_name,
         "mindConfig": {
             "dModel": mind_cfg.d_model,
             "numLayers": mind_cfg.num_layers,
@@ -879,11 +1675,11 @@ fn run_train(args: TrainArgs) -> Result<(), String> {
             "vocabSize": mind_cfg.vocab_size,
         },
         "accounting": {
-            "moeWeights": est.moe_weights,
-            "moeScales": est.moe_scales,
-            "totalLearnedParams": est.total_learned_params,
-            "activeMacsPerTick": est.active_macs_per_tick,
-            "packed1BitMib": est.packed_1bit_mib,
+            "moeWeights": acct.moe_expert_weight_params,
+            "moeScales": acct.total_e8_scale_params,
+            "totalLearnedParams": acct.total_learned_params,
+            "activeMacsPerTick": acct.active_macs_per_tick,
+            "estimatedWmind02ShellMib": est_wmind02_mib,
         },
         "device": {
             "adapter": adapter_name,
@@ -896,9 +1692,10 @@ fn run_train(args: TrainArgs) -> Result<(), String> {
             "wgslHash": format!("{wgsl_hash:#018x}"),
         },
         "corpus": {
-            "documents": corpus_docs,
-            "tokens": tokens.len(),
-            "corpusHash": format!("{corpus_hash:#018x}"),
+            "documents": corpus.source_docs,
+            "stagedCurriculum": corpus.staged_curriculum,
+            "tokens": corpus.tokens.len(),
+            "corpusHash": format!("{:#018x}", corpus.corpus_hash),
         },
         "training": {
             "steps": args.steps,
@@ -908,12 +1705,14 @@ fn run_train(args: TrainArgs) -> Result<(), String> {
             "firstLoss": first_loss,
             "lastLoss": last_loss,
             "valLoss": val_loss_final,
-            "elapsedUs": elapsed_us,
+            "elapsedUs": parad_elapsed_us,
             "tokensPerSec": tokens_per_sec,
             "touchedExperts": touched_experts_list,
         },
+        "cognition": cognition_report,
         "checkpoint": {
-            "format": ckpt_format,
+            "format": ckpt_fmt.format_str(),
+            "packMode": ckpt_fmt.pack_mode_str(),
             "path": args.out_path.display().to_string(),
             "bytes": ckpt_bytes,
             "hash": format!("{ckpt_hash:#018x}"),
