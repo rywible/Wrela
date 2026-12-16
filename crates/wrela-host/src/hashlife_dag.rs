@@ -599,6 +599,50 @@ impl JumpMiner {
         }
     }
 
+    /// S6-guarded Round-2 macro jump over `repeat_k` alternating `(q1, q2)` pairs.
+    /// Rejects fail-closed if `(q1, q2)` was not S6-verified, if source/capacity is
+    /// insufficient, or if `stop_threshold` would be crossed inside the jump!
+    pub fn apply_verified_macro_jump(
+        &mut self,
+        st: ReservoirState,
+        q1: u64,
+        q2: u64,
+        repeat_k: u64,
+        stop_threshold: Option<u64>,
+    ) -> Result<(ReservoirState, u64), &'static str> {
+        if !self.round1_ops.contains(&(q1, q2)) {
+            self.metrics.s6_verifications_rejected += 1;
+            return Err("unverified pair operator");
+        }
+        let pair_sum = q1.checked_add(q2).ok_or("pair_sum overflow")?;
+        let delta = repeat_k.checked_mul(pair_sum).ok_or("delta overflow")?;
+        let ticks = repeat_k.checked_mul(2).ok_or("ticks overflow")?;
+        if st.source < delta {
+            self.metrics.s6_verifications_rejected += 1;
+            return Err("insufficient source for macro jump");
+        }
+        let next_level = st.level.checked_add(delta).ok_or("level overflow")?;
+        if next_level > st.capacity {
+            self.metrics.s6_verifications_rejected += 1;
+            return Err("capacity exceeded in macro jump");
+        }
+        if let Some(limit) = stop_threshold {
+            if next_level >= limit {
+                self.metrics.first_stop_splits += 1;
+                return Err("macro jump crosses FirstStop threshold; must split");
+            }
+        }
+        let next = ReservoirState {
+            source: st.source - delta,
+            level: next_level,
+            capacity: st.capacity,
+        };
+        debug_assert_eq!(next.source + next.level, st.source + st.level);
+        self.metrics.round2_uses += 1;
+        self.metrics.jumped_ticks += ticks;
+        Ok((next, ticks))
+    }
+
     /// Execute `requests` using verified Round-2 / Round-1 `EventSkip` jumps with
     /// exact `FirstStop` splitting and serial fallback on rate changes or capacity limits.
     pub fn run_event_skip(
