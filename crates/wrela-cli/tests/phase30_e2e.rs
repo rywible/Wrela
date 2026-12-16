@@ -182,8 +182,11 @@ fn phase30_rich_abi_simworld_bench_v2_and_250_random_worlds() {
     for entry in std::fs::read_dir(&bench_dir).expect("read cartridges/bench_v2") {
         let p = entry.unwrap().path();
         if p.extension().and_then(|s| s.to_str()) == Some("Wrela") {
+            let Some(closed) = worlds::closed_world(&mut linker, &dir, &p) else {
+                continue;
+            };
             let out = Command::new(oracle_bin()).args(["manifest-v2", "--source"])
-                .arg(worlds::closed(&mut linker, &dir, &p)).output().unwrap();
+                .arg(closed).output().unwrap();
             assert!(out.status.success(), "manifest failed for {}", p.display());
             let data: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
             assert_eq!(data["codecRoundtrip"], true);

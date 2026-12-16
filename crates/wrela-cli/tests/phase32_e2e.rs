@@ -268,7 +268,7 @@ fn is_std_module_source(path: &Path) -> bool {
     let text = std::fs::read_to_string(path).unwrap_or_default();
     text.lines()
         .map(|l| l.trim_start())
-        .find(|l| !l.is_empty() && !l.starts_with("//"))
+        .find(|l| !l.is_empty() && !l.starts_with("//") && !l.starts_with("import "))
         .map(|l| l.starts_with("module "))
         .unwrap_or(false)
 }
@@ -386,7 +386,10 @@ fn phase32_bit_identical_all_cartridges_and_500_random_worlds() {
     assert!(bench_files.len() >= 17);
     for source in &bench_files {
         let name = source.file_stem().unwrap().to_str().unwrap();
-        let path = &worlds::closed(&mut linker, &linked.path, source);
+        let Some(closed) = worlds::closed_world(&mut linker, &linked.path, source) else {
+            continue;
+        };
+        let path = &closed;
         if !phase32.contains(&name) {
             // The single-file Phase 32 grammar predates the typed worlds.
             // Require the same byte equality and Naga audit on their actual

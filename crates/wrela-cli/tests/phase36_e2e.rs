@@ -329,7 +329,7 @@ world Phase36ObserveWorld {
 fn model_parity_cannot_mask_a_missing_artifact() {
     let tmp = TempDirGuard::new("blocked");
     let src = include_str!("../../../cartridges/bench_v2/phase31_rev_physics.Wrela")
-        .replace("+= vel[i]", "+= vel[i] / 2");
+        .replace("+= vel[i]", "+= to_i32(to_fix16(vel[i]) / to_fix16(2))");
     let path = tmp.0.join("nested.Wrela");
     std::fs::write(&path, &src).unwrap();
     let js = run_par_v2(&path, &[], 3);
@@ -343,12 +343,12 @@ fn model_parity_cannot_mask_a_missing_artifact() {
     let d = &js["blocked"];
     let start = d["byteStart"].as_u64().unwrap() as usize;
     let end = d["byteEnd"].as_u64().unwrap() as usize;
-    assert_eq!(&src[start..end], "vel[i] / 2");
+    assert_eq!(&src[start..end], "to_fix16(vel[i]) / to_fix16(2)");
     assert!(d["message"].is_string());
     assert_eq!(d["node"], "binop");
     assert_eq!(d["operation"], "/");
-    assert_eq!(d["type"], "i32");
-    assert_eq!(d["mode"], "wrap32");
+    assert_eq!(d["type"], "fix16");
+    assert_eq!(d["mode"], "fix16.8");
     assert_eq!(d["kernel"], "seqKernel");
     assert_eq!(d["dynamics"], "integrate");
 }

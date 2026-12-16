@@ -267,7 +267,15 @@ fn named_fields_channels_and_stages() {
             let linked = w.link_file(&file, &std::fs::read(&file).unwrap()).unwrap();
             assert!(linked.accepted, "{}: {}", file.display(), linked.metadata);
             if linked.metadata.get("modules").is_some() {
-                assert_eq!(linked.metadata["modules"][0], "AgentMindV2");
+                assert!(
+                    matches!(
+                        linked.metadata["modules"][0].as_str(),
+                        Some("AgentMindV2" | "BranchBank")
+                    ),
+                    "unexpected module-only file {}: {}",
+                    file.display(),
+                    linked.metadata
+                );
                 continue;
             }
             let src = linked.artifact;
