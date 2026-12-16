@@ -932,14 +932,21 @@ private def observerRefinementSmoke : IO Unit := do
      .binary .shr true 0 7]
   let some optRes := WrelaIR.WordOpt.checked shiftGraph [8]
     | throw (IO.userError "WordOpt.checked rejected valid shiftGraph")
+  let some simpPlan := WrelaIR.WordOpt.proposeSimplify shiftGraph
+    | throw (IO.userError "WordOpt.proposeSimplify failed")
+  let some midRoot := simpPlan.rename[8]? | throw (IO.userError "missing midRoot")
+  let some prunePlan := WrelaIR.WordOpt.proposePrune simpPlan.ops [midRoot]
+    | throw (IO.userError "WordOpt.proposePrune failed")
   let some optRoot := optRes.roots.head? | throw (IO.userError "missing optRoot")
-  demand (optRes.ops.size == 3 &&
+  demand (pureSimpCert shiftGraph simpPlan && purePruneCert simpPlan.ops prunePlan &&
+          optRes.ops.size == 3 &&
           evalFrameWordOp shiftGraph.toArray 8 emptyMem 8 4 ==
             evalFrameWordOp optRes.ops optRoot emptyMem 8 4)
-    "WordOpt multi-pixel frame parity failed"
+    "WordOpt pureSimpCert/purePruneCert or multi-pixel frame parity failed"
   let badOrig : List WrelaIR.WordOp := [.axis 0, .literal 1, .binary .add false 0 1]
   let badPlan : WrelaIR.WordSharing.Plan := ⟨#[.axis 0, .literal 1], #[0, 1, 0]⟩
   demand (!WrelaIR.WordOpt.checkSimplify badOrig badPlan &&
+          !pureSimpCert badOrig badPlan &&
           evalPixelWordOp badOrig.toArray 2 emptyMem 0 0 !=
             evalPixelWordOp badPlan.ops 0 emptyMem 0 0)
     "WordOpt wrong-fold negative control failed"
@@ -960,6 +967,9 @@ private def observerRefinementSmoke : IO Unit := do
   demand (ReadEffects.stepsReadOnly p && ReadEffects.readOnly 256 st.body)
     "ObsCheck film step not certified read-only"
   let m0 := initDeclMem p l
+  -- Actually execute live evalFilmFrameMem across a 6x4 frame and confirm zero Mem perturbation
+  let mAfterObs := evalFilmFrameMem p l st .identity 6 4 512 m0
+  demand (decide (mAfterObs = m0)) "evalFilmFrameMem perturbed Mem"
   let mAltScratch : Mem := { m0 with input := ByteArray.mk #[1, 2, 3], scratch := ByteArray.mk #[9, 9] }
   let f0 := renderFrame (WrelaIR.prepareFilm p l m0 st .identity 6 4).read 6 4
   let f1 := renderFrame (WrelaIR.filmWord p l mAltScratch st .identity 6 4) 6 4
@@ -980,13 +990,15 @@ private def observerRefinementSmoke : IO Unit := do
           shadeRayExactRGB occOnly 0 0 0 0 0 256 16 8 !=
             shadeRayExactRGB hiddenOnly 0 0 0 0 0 256 16 8)
     "C1 16384 range cutoff or occlusion RGB invariance failed"
-  -- Fovea window matches full frame pixel-for-pixel
+  -- Fovea window matches full rendered frame at exact row-major indices
+  let fullFrame := renderFrame (shadePixelExactRGB occOnly .identity 0 0 0 16 16) 16 16
   let fovea := renderFoveaRGB occOnly .identity 0 0 0 16 16 4 6 4 4
   for ly in [:4] do
     for lx in [:4] do
-      let idx := ly * 4 + lx
-      demand (fovea[idx]? == some (shadePixelExactRGB occOnly .identity 0 0 0 16 16 (4 + lx) (6 + ly)))
-        "C1 fovea window pixel mismatch"
+      let fIdx := ly * 4 + lx
+      let fullIdx := (6 + ly) * 16 + (4 + lx)
+      demand (fovea[fIdx]? == fullFrame[fullIdx]?)
+        "C1 fovea window full-frame index mismatch"
   -- Held cross-clock observation: ticks 0..3 hold tick 0; tick 4 advances to tick 4
   let m4 := evalDeclSteps p l m0 4
   let trace := fun t => evalDeclSteps p l m0 t
