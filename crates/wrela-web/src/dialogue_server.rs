@@ -300,6 +300,25 @@ pub struct KBankConceptSummaryDto {
     pub reuse_count: u32,
 }
 
+/// Strictly non-privileged Wave 3 Byte-Latent cortical telemetry (zero weights or private journal text).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ByteLatentTelemetryDto {
+    #[serde(default)]
+    pub has_byte_latent: bool,
+    #[serde(default)]
+    pub byte_params: usize,
+    #[serde(default)]
+    pub journal_episodes: usize,
+    #[serde(default)]
+    pub library_citations: usize,
+    #[serde(default)]
+    pub chunk_compression_q8: u32,
+    #[serde(default)]
+    pub last_epistemic_gap_q12: i32,
+    #[serde(default)]
+    pub last_drafts_used: usize,
+}
+
 /// Strictly non-privileged checkpoint persistence & KBank summary (zero weights or private beliefs).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResidentCheckpointSummaryDto {
@@ -317,6 +336,8 @@ pub struct ResidentCheckpointSummaryDto {
     #[serde(default)]
     pub kbank_concepts: Vec<KBankConceptSummaryDto>,
     pub checkpoint_bytes: usize,
+    #[serde(default)]
+    pub byte_latent: ByteLatentTelemetryDto,
 }
 
 /// Observable physical resident-to-resident acoustic exchange record.
