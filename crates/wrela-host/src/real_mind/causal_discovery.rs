@@ -431,7 +431,8 @@ pub fn encode_valley_sensory_packet(obs: &PermittedSensorTick, cmd: i32) -> Sens
 
 /// Train the existing 3,252,500-param `BlanketEnforcedResident` (`AgentMindV2`) strictly on
 /// recorded compiled `ValleyFrontier.Wrela` training episodes via Awake Online E-Prop +
-/// Sleep Integer-Muon BPTT — feeding the FULL episode prefix (no artificial 6-tick cutoff!).
+/// Sleep Integer-Muon BPTT — feeding a symmetric 10-tick sliding window (identical across
+/// raw `AgentMindV2` and `AgentMindV2 + DiscoveredLatent`!).
 pub fn train_existing_agent_mind_v2_on_valley(
     mind: &mut BlanketEnforcedResident,
     episodes: &[SensorEpisode],
@@ -471,8 +472,8 @@ pub fn train_existing_agent_mind_v2_on_valley(
 }
 
 /// Query the trained 3.25M-param `AgentMindV2` strictly at ZERO learning (`online_lr == 0`) for
-/// its calibrated prospective probabilities `[p0, p1, p2]` in Q12 given the FULL episode prefix
-/// + candidate action `cmd`!
+/// its calibrated prospective probabilities `[p0, p1, p2]` in Q12 given the symmetric 10-tick
+/// rolling prefix (9 prior ticks + query tick) + candidate action `cmd`!
 pub fn predict_existing_agent_mind_v2_probs_q12(
     mind: &mut BlanketEnforcedResident,
     prefix_pkts: &[SensoryPacket],
@@ -527,6 +528,9 @@ pub enum LatentOp {
         action_drop: i32,
         rest_bias: i32,
     },
+    /// Generic cumulative running maximum over ANY unnamed channel `ch`:
+    /// `z_{t+1} = max(z_t, clamp((next_ch >> shift) * 16, 0, 255))`
+    RunningMax { ch: usize },
 }
 
 impl LatentOp {
@@ -537,6 +541,7 @@ impl LatentOp {
             LatentOp::Lag { .. } => 6 * Q12_ONE,
             LatentOp::Difference { .. } => 6 * Q12_ONE,
             LatentOp::AccumDiff { .. } => 6 * Q12_ONE,
+            LatentOp::RunningMax { .. } => 6 * Q12_ONE,
             LatentOp::AccumAction { .. } => 7 * Q12_ONE,
             LatentOp::AccumActionMinusChannel { .. } => 11 * Q12_ONE,
             LatentOp::AccumChannelMinusAction { .. } => 11 * Q12_ONE,
@@ -593,6 +598,10 @@ impl LatentOp {
                 let ch_norm = next_obs.channels[ch] >> ch_shifts[ch];
                 z + ch_scale * ch_norm - drop
             }
+            LatentOp::RunningMax { ch } => {
+                let cur = (next_obs.channels[ch] >> ch_shifts[ch]) * 16;
+                z.max(cur)
+            }
         };
         next.clamp(0, 255)
     }
@@ -606,13 +615,13 @@ impl LatentOp {
 
     /// Clean 1-bit binary discretization (`0` vs `1`) symmetric across ALL operator families
     /// (zero-initialized accumulators split at `16`; centered `Lag`/`Difference`/`AccumDiff` ops
-    /// split at `48`) — yields a compact `48`-cell 2-variable joint table (equal to `Reactive`'s
-    /// `48` cells and **9x smaller** than `FixedHistory`'s `432` cells, eliminating empty-cell
-    /// fragmentation!).
+    /// split at `48`; `RunningMax` splits strictly above midpoint `128`, i.e. `>= 129`) — yields
+    /// compact joint tables eliminating empty-cell fragmentation.
     #[inline]
     pub fn bin_z2(&self, z: i32) -> usize {
         let thr = match *self {
             LatentOp::Lag { .. } | LatentOp::Difference { .. } | LatentOp::AccumDiff { .. } => 48,
+            LatentOp::RunningMax { .. } => 129,
             _ => 16,
         };
         if z >= thr { 1 } else { 0 }
@@ -1590,4 +1599,548 @@ impl ValleyColdCheckpoint {
             ctrl,
         })
     }
+}
+
+// ============================================================================
+// M7: 3-Variable Sequential MDL Discovery (Reversible Rain-Refillable Depletion
+//     vs. Irreversible Physical Blockage) + 3.25M Neural Loop + #281 Scroll Re-Hydration
+// ============================================================================
+
+/// Legal paid cultural/library/game commands in `ValleyFrontier.Wrela` used for `#281`
+/// physical scroll inscription, re-reading, and unrelated working-state flush tasks.
+pub const CMD_READ_SCROLL: i32 = 1; // 2 mJ -> emits `scroll_word` into `obs_scroll_out`
+pub const CMD_INSCRIBE_SCROLL: i32 = 2; // 5 mJ -> persists `agent_arg` into `scroll_word`
+pub const CMD_DRAW_SLATE: i32 = 4; // 2 mJ -> unrelated gallery task
+pub const CMD_MOVE_TOKEN: i32 = 5; // 2 mJ -> unrelated board game task
+pub const CMD_LIGHTS_OUT: i32 = 6; // 2 mJ -> unrelated puzzle task
+
+/// Runtime state of a 3-variable MDL discovered model `(z1, z2, z3)` plus equal-width orthogonal
+/// `sham_reg` for causal negative controls.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TripleLatentState {
+    pub z1: i32,
+    pub z2: i32,
+    pub z3: i32,
+    pub prev_obs: Option<PermittedSensorTick>,
+    pub sham_reg: i32,
+}
+
+impl TripleLatentState {
+    pub fn new(op1: LatentOp, op2: LatentOp, op3: LatentOp) -> Self {
+        Self {
+            z1: op1.init_value(),
+            z2: op2.init_value(),
+            z3: op3.init_value(),
+            prev_obs: None,
+            sham_reg: 0,
+        }
+    }
+}
+
+/// Compact 32-bit CRC6-protected physical `ValleyFrontier` scroll word encoding the resident's
+/// own private discovered state `(z1, z2, z3)` (`6` bits each quantized by `>> 2`, magic `0xA`
+/// in bits `28..32`, 6-bit CRC in bits `0..6`, bits `6..24` payload, bits `24..28` tag `0x5`).
+/// Stored inside `ValleyFrontier.Wrela`'s conserved `Library3D` (`cmd = 2`, `5 mJ`) and read back
+/// strictly through `@sensorium obs_scroll_out` (`cmd = 1`, `2 mJ`)!
+pub fn encode_latent_valley_scroll(z1: i32, z2: i32, z3: i32) -> i32 {
+    let q1 = ((z1.clamp(0, 255) >> 2) & 0x3F) as u32;
+    let q2 = ((z2.clamp(0, 255) >> 2) & 0x3F) as u32;
+    let q3 = ((z3.clamp(0, 255) >> 2) & 0x3F) as u32;
+    // Upper 26 bits: [magic=0xA (4b) | tag=0x5 (4b) | q1 (6b) | q2 (6b) | q3 (6b)]
+    let body26: u32 = (0xAu32 << 22) | (0x5u32 << 18) | (q1 << 12) | (q2 << 6) | q3;
+    let crc6 = crc32_pure_int(&body26.to_le_bytes()) & 0x3F;
+    ((body26 << 6) | crc6) as i32
+}
+
+/// Fail-closed decoding of a physical `ValleyFrontier` scroll word read from `obs_scroll_out`.
+/// Rejects `0` (unread/unwritten), bad magic/tag, or ANY 1-bit tamper!
+pub fn decode_latent_valley_scroll(word: i32) -> Option<(i32, i32, i32)> {
+    let u = word as u32;
+    let body26 = u >> 6;
+    let crc6 = u & 0x3F;
+    let magic = (body26 >> 22) & 0xF;
+    let tag = (body26 >> 18) & 0xF;
+    if magic != 0xA || tag != 0x5 {
+        return None;
+    }
+    let expected_crc6 = crc32_pure_int(&body26.to_le_bytes()) & 0x3F;
+    if crc6 != expected_crc6 {
+        return None;
+    }
+    let q1 = ((body26 >> 12) & 0x3F) as i32;
+    let q2 = ((body26 >> 6) & 0x3F) as i32;
+    let q3 = (body26 & 0x3F) as i32;
+    Some((q1 << 2, q2 << 2, q3 << 2))
+}
+
+/// Complete report for 3-variable MDL discovery (`z1` + `z2` + `z3`).
+#[derive(Clone, Debug)]
+pub struct TripleDiscoveryReport {
+    pub stage2: SequentialDiscoveryReport,
+    pub stage3_candidates_evaluated: usize,
+    pub stage2_val_bits_q12: i64,
+    pub stage3_val_bits_q12: i64,
+    pub stage3_total_mdl_penalty_q12: i64,
+    pub stage3_net_mdl_gain_bits_q12: i64,
+    pub total_3var_mdl_gain_bits_q12: i64,
+    pub retained_z3: bool,
+    pub selected_op3: LatentOp,
+}
+
+/// 3-variable sequential MDL discovered predictor (`192` cells when `use_banner == false` —
+/// STILL **2.25x smaller** than `FixedHistoryPredictor`'s `432` cells!).
+/// Stages 1–2 run `SequentialLatentDiscoveryModel::discover` (`58,320` pairs); Stage 3 freezes
+/// `(op1, op2)` and exhaustively searches ALL `372` symmetric-sign `{Lag, Difference, AccumDiff,
+/// AccumAction, AccumActionMinusChannel, AccumChannelMinusAction}` candidates across ALL 8 unnamed
+/// channels `0..8`, retaining `z3` ONLY if `MDL_3var < MDL_2var` beyond the FULL 3-variable joint
+/// AST + search MDL bit cost (`~58 bits` total!)!
+#[derive(Clone, Debug)]
+pub struct TripleLatentDiscoveryModel {
+    pub op1: LatentOp,
+    pub op2: LatentOp,
+    pub op3: LatentOp,
+    pub use_banner: bool,
+    pub ch_shifts: [u8; SENSOR_CHANNELS],
+    pub retained_z1: bool,
+    pub retained_z2: bool,
+    pub retained_z3: bool,
+    /// Joint 3-var table: `rpm_c(3) * rain_b(2) * prev_cmd(2) * cmd(2) * b1(2) * b2(2) * b3(2)` = `192` cells
+    /// (or `384` if `use_banner == true`).
+    counts_3var: Vec<[u32; OUTCOME_CLASSES]>,
+    /// Stage-2 backoff table: `96` cells (or `192`).
+    counts_2var: Vec<[u32; OUTCOME_CLASSES]>,
+    /// Stage-1 backoff table: `48` cells (or `96`).
+    counts_1var: Vec<[u32; OUTCOME_CLASSES]>,
+    /// Coarse marginal backoff table: `12` cells.
+    marginal: Vec<[u32; OUTCOME_CLASSES]>,
+    pub report: TripleDiscoveryReport,
+}
+
+impl TripleLatentDiscoveryModel {
+    /// Complete symmetric-sign Stage-3 candidate grammar over ALL 8 unnamed channels `0..8`
+    /// (`324` Stage-2 ops + `8` generic `RunningMax { ch }` extrema ops = `332` ops, ZERO channel
+    /// or domain bias!).
+    pub fn enumerate_stage3_candidates() -> Vec<LatentOp> {
+        let mut cands = SequentialLatentDiscoveryModel::enumerate_stage2_candidates();
+        for ch in 0..SENSOR_CHANNELS {
+            cands.push(LatentOp::RunningMax { ch });
+        }
+        cands
+    }
+
+    #[inline]
+    fn key_1var(
+        op1: LatentOp,
+        obs: &PermittedSensorTick,
+        z1: i32,
+        cmd: i32,
+        use_banner: bool,
+    ) -> usize {
+        let rpm_c = outcome_class_from_rpm(obs.channels[0]);
+        let rain_b = if obs.channels[2] >= 3 { 1 } else { 0 };
+        let prev_c = if obs.last_cmd == CMD_GATE_PULSE { 1 } else { 0 };
+        let cmd_b = if cmd == CMD_GATE_PULSE { 1 } else { 0 };
+        let b1 = op1.bin_z2(z1);
+        if use_banner {
+            let banner_b = if obs.channels[4] != 0 { 1 } else { 0 };
+            (((((rpm_c * 2 + rain_b) * 2 + banner_b) * 2 + prev_c) * 2 + cmd_b) * 2) + b1
+        } else {
+            ((((rpm_c * 2 + rain_b) * 2 + prev_c) * 2 + cmd_b) * 2) + b1
+        }
+    }
+
+    #[inline]
+    fn advance_state_inner(
+        op1: LatentOp,
+        op2: LatentOp,
+        op3: LatentOp,
+        ch_shifts: &[u8; SENSOR_CHANNELS],
+        st: &mut TripleLatentState,
+        obs: &PermittedSensorTick,
+        next_obs: &PermittedSensorTick,
+        cmd: i32,
+    ) {
+        let nz1 = op1.step(st.z1, obs, next_obs, cmd, ch_shifts);
+        let nz2 = op2.step(st.z2, obs, next_obs, cmd, ch_shifts);
+        let nz3 = op3.step(st.z3, obs, next_obs, cmd, ch_shifts);
+        st.prev_obs = Some(*obs);
+        st.z1 = nz1;
+        st.z2 = nz2;
+        st.z3 = nz3;
+    }
+
+    pub fn advance_state(
+        &self,
+        st: &mut TripleLatentState,
+        obs: &PermittedSensorTick,
+        next_obs: &PermittedSensorTick,
+        cmd: i32,
+    ) {
+        Self::advance_state_inner(
+            self.op1,
+            self.op2,
+            self.op3,
+            &self.ch_shifts,
+            st,
+            obs,
+            next_obs,
+            cmd,
+        );
+    }
+
+    fn eval_triple_val_bits_fast(
+        op1: LatentOp,
+        op2: LatentOp,
+        op3: LatentOp,
+        use_banner: bool,
+        ch_shifts: &[u8; SENSOR_CHANNELS],
+        train_eps: &[SensorEpisode],
+        val_eps: &[SensorEpisode],
+    ) -> i64 {
+        let mut c3 = [[0u32; OUTCOME_CLASSES]; 384];
+        let mut c2 = [[0u32; OUTCOME_CLASSES]; 192];
+        let mut c1 = [[0u32; OUTCOME_CLASSES]; 96];
+        let mut marg = [[0u32; OUTCOME_CLASSES]; 12];
+        for ep in train_eps {
+            let mut st = TripleLatentState::new(op1, op2, op3);
+            for tr in &ep.transitions {
+                let y = tr.outcome_class.min(OUTCOME_CLASSES - 1);
+                let k1 = Self::key_1var(op1, &tr.obs, st.z1, tr.cmd, use_banner);
+                let k2 = k1 * 2 + op2.bin_z2(st.z2);
+                let k3 = k2 * 2 + op3.bin_z2(st.z3);
+                c3[k3][y] += 1;
+                c2[k2][y] += 1;
+                c1[k1][y] += 1;
+                marg[marginal_key(&tr.obs, tr.cmd)][y] += 1;
+                Self::advance_state_inner(
+                    op1, op2, op3, ch_shifts, &mut st, &tr.obs, &tr.next_obs, tr.cmd,
+                );
+            }
+        }
+        let mut total_bits: i64 = 0;
+        for ep in val_eps {
+            let mut st = TripleLatentState::new(op1, op2, op3);
+            for tr in &ep.transitions {
+                let m = marg[marginal_key(&tr.obs, tr.cmd)];
+                let k1 = Self::key_1var(op1, &tr.obs, st.z1, tr.cmd, use_banner);
+                let k2 = k1 * 2 + op2.bin_z2(st.z2);
+                let k3 = k2 * 2 + op3.bin_z2(st.z3);
+                let f3 = c3[k3];
+                let p = if f3[0] + f3[1] + f3[2] > 0 {
+                    counts_to_probs_q12(f3)
+                } else {
+                    let f2 = c2[k2];
+                    if f2[0] + f2[1] + f2[2] > 0 {
+                        counts_to_probs_q12(f2)
+                    } else {
+                        counts_with_backoff_q12(c1[k1], m)
+                    }
+                };
+                total_bits += nll_bits_q12(p, tr.outcome_class) as i64;
+                Self::advance_state_inner(
+                    op1, op2, op3, ch_shifts, &mut st, &tr.obs, &tr.next_obs, tr.cmd,
+                );
+            }
+        }
+        total_bits
+    }
+
+    fn fit_3var(
+        op1: LatentOp,
+        op2: LatentOp,
+        op3: LatentOp,
+        use_banner: bool,
+        ch_shifts: &[u8; SENSOR_CHANNELS],
+        episodes: &[SensorEpisode],
+    ) -> (
+        Vec<[u32; OUTCOME_CLASSES]>,
+        Vec<[u32; OUTCOME_CLASSES]>,
+        Vec<[u32; OUTCOME_CLASSES]>,
+        Vec<[u32; OUTCOME_CLASSES]>,
+    ) {
+        let n1 = if use_banner { 96 } else { 48 };
+        let n2 = n1 * 2;
+        let n3 = n2 * 2;
+        let mut c3 = vec![[0u32; OUTCOME_CLASSES]; n3];
+        let mut c2 = vec![[0u32; OUTCOME_CLASSES]; n2];
+        let mut c1 = vec![[0u32; OUTCOME_CLASSES]; n1];
+        let mut marg = vec![[0u32; OUTCOME_CLASSES]; 12];
+        for ep in episodes {
+            let mut st = TripleLatentState::new(op1, op2, op3);
+            for tr in &ep.transitions {
+                let y = tr.outcome_class.min(OUTCOME_CLASSES - 1);
+                let k1 = Self::key_1var(op1, &tr.obs, st.z1, tr.cmd, use_banner);
+                let k2 = k1 * 2 + op2.bin_z2(st.z2);
+                let k3 = k2 * 2 + op3.bin_z2(st.z3);
+                c3[k3][y] += 1;
+                c2[k2][y] += 1;
+                c1[k1][y] += 1;
+                marg[marginal_key(&tr.obs, tr.cmd)][y] += 1;
+                Self::advance_state_inner(
+                    op1, op2, op3, ch_shifts, &mut st, &tr.obs, &tr.next_obs, tr.cmd,
+                );
+            }
+        }
+        (c3, c2, c1, marg)
+    }
+
+    /// Run pure greedy 3-stage sequential MDL discovery strictly on `(train_eps, val_eps)`:
+    /// 1. Run `SequentialLatentDiscoveryModel::discover` (`58,320` pairs) for Stage-1/Stage-2
+    ///    baseline.
+    /// 2. Run Stage-2 over `stage1_ops (180) × stage3_ops (332 = 324 + 8 RunningMax)` (`59,760`
+    ///    pairs, `ceil(log2(59760)) = 16` search bits — ZERO channel or domain bias!), taking the
+    ///    single greedy Stage-2 winner `(s2_op1, s2_op2)`.
+    /// 3. Freeze `(s2_op1, s2_op2)` and exhaustively search ALL `332` Stage-3 `op3` candidates
+    ///    across ALL 8 unnamed channels `0..8` (`ceil(log2(332)) = 9` extra search bits), charging
+    ///    the FULL exact joint 3-variable MDL penalty:
+    ///    `|op1| + |op2| + |op3| + ceil(log2(59760)) + ceil(log2(332))` (`~53 bits`!).
+    /// 4. Retain `z3` ONLY if `MDL_3var` strictly beats the STRONGER (lower) of BOTH Stage-2
+    ///    models (`stage2_base_mdl` AND `stage2_ext_mdl`) AND beats `best_reactive_val_bits`!
+    pub fn discover(train_eps: &[SensorEpisode], val_eps: &[SensorEpisode]) -> Self {
+        let stage2 = SequentialLatentDiscoveryModel::discover(train_eps, val_eps);
+        let use_banner = stage2.use_banner;
+        let ch_shifts = stage2.ch_shifts;
+        let stage2_base_mdl =
+            stage2.report.stage2_val_bits_q12 + stage2.report.stage2_mdl_penalty_q12;
+
+        // Expanded Stage-2 search over `180 x 332 = 59,760` pairs (adding generic `RunningMax{ch}`
+        // uniformly across all 8 unnamed channels `0..8`), paying FULL exact `ceil(log2(59760))=16`
+        // search bits!
+        let stage1_ops = LatentDiscoveryModel::enumerate_candidates();
+        let stage3_cands = Self::enumerate_stage3_candidates();
+        let s2_ext_pairs = stage1_ops.len() * stage3_cands.len();
+        let mut s2_search_bits = 0i64;
+        while (1usize << s2_search_bits) < s2_ext_pairs {
+            s2_search_bits += 1;
+        }
+        let s2_search_pen_q12 = s2_search_bits * Q12_ONE as i64;
+        let banner_pen = if use_banner { Q12_ONE as i64 } else { 0 };
+
+        let mut s2_best_op1 = stage2.op1;
+        let mut s2_best_op2 = stage2.op2;
+        let mut s2_best_val_bits = i64::MAX;
+        let mut s2_best_mdl = i64::MAX;
+        for &op1 in &stage1_ops {
+            let c1 = op1.description_cost_bits_q12() as i64;
+            for &op2 in &stage3_cands {
+                let vb = SequentialLatentDiscoveryModel::eval_pair_val_bits_fast(
+                    op1, op2, use_banner, &ch_shifts, train_eps, val_eps,
+                );
+                let pen = c1 + op2.description_cost_bits_q12() as i64 + banner_pen + s2_search_pen_q12;
+                let mdl = vb + pen;
+                if mdl < s2_best_mdl {
+                    s2_best_mdl = mdl;
+                    s2_best_val_bits = vb;
+                    s2_best_op1 = op1;
+                    s2_best_op2 = op2;
+                }
+            }
+        }
+        let best_stage2_mdl = stage2_base_mdl.min(s2_best_mdl);
+
+        // Stage 3: freeze single greedy Stage-2 winner `(s2_best_op1, s2_best_op2)` and search ALL
+        // `332` `op3` candidates across all 8 unnamed channels `0..8`!
+        let total_s3_evals = stage3_cands.len();
+        let mut s3_search_bits = 0i64;
+        while (1usize << s3_search_bits) < total_s3_evals {
+            s3_search_bits += 1;
+        }
+        let joint_search_pen_q12 = (s2_search_bits + s3_search_bits) * Q12_ONE as i64;
+
+        let mut best_op3 = stage3_cands[0];
+        let mut best_val_bits = i64::MAX;
+        let mut best_mdl_total = i64::MAX;
+        let mut best_total_pen = 0i64;
+
+        for &op3 in &stage3_cands {
+            let val_bits = Self::eval_triple_val_bits_fast(
+                s2_best_op1, s2_best_op2, op3, use_banner, &ch_shifts, train_eps, val_eps,
+            );
+            let total_pen = s2_best_op1.description_cost_bits_q12() as i64
+                + s2_best_op2.description_cost_bits_q12() as i64
+                + op3.description_cost_bits_q12() as i64
+                + banner_pen
+                + joint_search_pen_q12;
+            let mdl_total = val_bits + total_pen;
+            if mdl_total < best_mdl_total {
+                best_mdl_total = mdl_total;
+                best_val_bits = val_bits;
+                best_total_pen = total_pen;
+                best_op3 = op3;
+            }
+        }
+
+        let stage3_net_mdl_gain = best_stage2_mdl - best_mdl_total;
+        let total_3var_mdl_gain = stage2.report.stage1.best_reactive_val_bits_q12 - best_mdl_total;
+        let retained_z3 = stage3_net_mdl_gain > 0 && total_3var_mdl_gain > 0;
+        let (final_op1, final_op2) = if retained_z3 {
+            (s2_best_op1, s2_best_op2)
+        } else {
+            (stage2.op1, stage2.op2)
+        };
+
+        let mut combined = Vec::with_capacity(train_eps.len() + val_eps.len());
+        combined.extend_from_slice(train_eps);
+        combined.extend_from_slice(val_eps);
+        let (counts_3var, counts_2var, counts_1var, marginal) =
+            Self::fit_3var(final_op1, final_op2, best_op3, use_banner, &ch_shifts, &combined);
+
+        let report = TripleDiscoveryReport {
+            stage2: stage2.report,
+            stage3_candidates_evaluated: total_s3_evals,
+            stage2_val_bits_q12: s2_best_val_bits.min(stage2_base_mdl),
+            stage3_val_bits_q12: best_val_bits,
+            stage3_total_mdl_penalty_q12: best_total_pen,
+            stage3_net_mdl_gain_bits_q12: stage3_net_mdl_gain,
+            total_3var_mdl_gain_bits_q12: total_3var_mdl_gain,
+            retained_z3,
+            selected_op3: best_op3,
+        };
+
+        Self {
+            op1: final_op1,
+            op2: final_op2,
+            op3: best_op3,
+            use_banner,
+            ch_shifts,
+            retained_z1: stage2.retained_z1,
+            retained_z2: stage2.retained_z2,
+            retained_z3,
+            counts_3var,
+            counts_2var,
+            counts_1var,
+            marginal,
+            report,
+        }
+    }
+
+    pub fn predict_probs_q12(
+        &self,
+        obs: &PermittedSensorTick,
+        st: &TripleLatentState,
+        cmd: i32,
+    ) -> [i32; OUTCOME_CLASSES] {
+        let m = self.marginal[marginal_key(obs, cmd)];
+        let k1 = Self::key_1var(self.op1, obs, st.z1, cmd, self.use_banner);
+        let k2 = k1 * 2 + self.op2.bin_z2(st.z2);
+        if !self.retained_z3 {
+            let f2 = self.counts_2var[k2];
+            if self.retained_z2 && f2[0] + f2[1] + f2[2] > 0 {
+                return counts_to_probs_q12(f2);
+            }
+            return counts_with_backoff_q12(self.counts_1var[k1], m);
+        }
+        let k3 = k2 * 2 + self.op3.bin_z2(st.z3);
+        let f3 = self.counts_3var[k3];
+        if f3[0] + f3[1] + f3[2] > 0 {
+            counts_to_probs_q12(f3)
+        } else {
+            let f2 = self.counts_2var[k2];
+            if f2[0] + f2[1] + f2[2] > 0 {
+                counts_to_probs_q12(f2)
+            } else {
+                counts_with_backoff_q12(self.counts_1var[k1], m)
+            }
+        }
+    }
+}
+
+/// Encode one permitted `@sensorium` tick + candidate paid action `cmd` PLUS the resident's own
+/// autonomously discovered 3-variable private latent state `(z1, z2, z3)` strictly inside
+/// `BlanketScope` (ZERO privileged `@world` state, ZERO domain labels!) for 3.25M `AgentMindV2`!
+pub fn encode_valley_sensory_packet_with_triple_latent(
+    obs: &PermittedSensorTick,
+    cmd: i32,
+    op1: LatentOp,
+    op2: LatentOp,
+    op3: LatentOp,
+    z1: i32,
+    z2: i32,
+    z3: i32,
+) -> SensoryPacket {
+    let mut pkt = encode_valley_sensory_packet_with_latent(obs, cmd, op1, op2, z1, z2);
+    let b3 = op3.bin_z2(z3) as i32;
+    pkt.acoustic_tokens[6] = 106 + (b3 as u16);
+    pkt.acoustic_len = 7;
+    for k in 0..8usize {
+        pkt.grid_patch[16 + k] = if b3 > 0 { 2800 } else { -2800 };
+    }
+    pkt.grid_len = 24;
+    pkt
+}
+
+/// Train the genuine 3,252,500-param `BlanketEnforcedResident` (`AgentMindV2`) with the
+/// autonomously discovered 3-variable private latent state `(z1, z2, z3)` strictly inside
+/// `BlanketScope` — identical 10-tick sliding window, Online E-Prop + Sleep Integer-Muon BPTT!
+pub fn train_agent_mind_v2_with_triple_latent_on_valley(
+    mind: &mut BlanketEnforcedResident,
+    model: &TripleLatentDiscoveryModel,
+    episodes: &[SensorEpisode],
+    awake_passes: usize,
+    sleep_epochs: usize,
+) -> Vec<i32> {
+    for pass in 0..awake_passes {
+        let lr = if pass == 0 { 1536 } else { 1024 };
+        let record_sleep = pass + 1 == awake_passes;
+        for ep in episodes {
+            let mut st = TripleLatentState::new(model.op1, model.op2, model.op3);
+            let mut pkts = Vec::with_capacity(ep.transitions.len());
+            for (idx, tr) in ep.transitions.iter().enumerate() {
+                pkts.push(encode_valley_sensory_packet_with_triple_latent(
+                    &tr.obs, tr.cmd, model.op1, model.op2, model.op3, st.z1, st.z2, st.z3,
+                ));
+                let start = pkts.len().saturating_sub(10);
+                let tgt = [VALLEY_OUTCOME_TOKENS[tr.outcome_class], TOK_EOS];
+                let should_record = record_sleep && (idx % 2 == 1 || tr.cmd == CMD_GATE_PULSE);
+                mind.run_utterance_episode(
+                    &pkts[start..],
+                    BOS_VALLEY_FORECAST,
+                    &tgt,
+                    lr,
+                    should_record,
+                );
+                model.advance_state(&mut st, &tr.obs, &tr.next_obs, tr.cmd);
+            }
+        }
+    }
+    let n_ep = mind.memory.replay_episodes.len();
+    let batch = n_ep.clamp(1, 32);
+    let max_ep = n_ep.clamp(1, 256);
+    let mut losses = Vec::with_capacity(sleep_epochs);
+    for ep in 0..sleep_epochs {
+        let lr = if ep < 2 { 4 } else { 2 };
+        let rep = mind.sleep_bptt_epoch(lr, batch, max_ep);
+        losses.push(rep.mean_loss_q12);
+    }
+    losses
+}
+
+/// Query the trained 3.25M-param `AgentMindV2 + Discovered3Var` strictly at ZERO learning
+/// (`online_lr == 0`) using the current `(z1, z2, z3)` private latent state!
+#[allow(clippy::too_many_arguments)]
+pub fn predict_agent_mind_v2_with_triple_latent_probs_q12(
+    mind: &mut BlanketEnforcedResident,
+    prefix_pkts: &[SensoryPacket],
+    obs: &PermittedSensorTick,
+    cmd: i32,
+    op1: LatentOp,
+    op2: LatentOp,
+    op3: LatentOp,
+    z1: i32,
+    z2: i32,
+    z3: i32,
+) -> [i32; OUTCOME_CLASSES] {
+    mind.begin_episode();
+    let start = prefix_pkts.len().saturating_sub(9);
+    for pkt in &prefix_pkts[start..] {
+        let _ = mind.observe_tick(pkt);
+    }
+    let query_pkt =
+        encode_valley_sensory_packet_with_triple_latent(obs, cmd, op1, op2, op3, z1, z2, z3);
+    let (_, tr) = mind.observe_tick(&query_pkt);
+    let dec = mind
+        .backbone
+        .decode_utterance(&tr.latent_h, BOS_VALLEY_FORECAST, 1, None, None);
+    let (probs, _) = subset_softmax_and_entropy_q12(&dec.logits_per_step[0], &VALLEY_OUTCOME_TOKENS);
+    [probs[0], probs[1], probs[2]]
 }
