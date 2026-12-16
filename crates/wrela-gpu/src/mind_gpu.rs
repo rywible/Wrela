@@ -15,7 +15,11 @@
 //!   loads 1,024 packed `i16` inputs once into 2 KiB workgroup SRAM and reuses
 //!   them across 8 rows × `top_k` active experts, with 32 consecutive lanes
 //!   reading contiguous 128-byte row-major bursts of packed `4× i8` weights
-//!   (total `var<workgroup>` = 4,096 B `<= 16 KiB` AuditWGSL cap).
+//!   (total `var<workgroup>` = 6,144 B `<= 16 KiB` AuditWGSL cap).
+//! - **In-place GPU E-Prop / BPTT `i8` weight updates**: `MIND_EPROP_UPDATE_WGSL`
+//!   applies exact 64-bit outer-product updates (`post_err ⊗ pre_trace`) with
+//!   saturating `i8` clamping (`[-128, 127]`) and optional bias updates directly
+//!   inside an agent's GPU slab — zero host-to-GPU weight re-upload required.
 //! - **Strict per-agent slab isolation**: each `AgentWeightSlab` owns its own
 //!   private `wgpu::Buffer` pair `(weights, biases)` and dedicated bind group;
 //!   dispatching Agent A physically cannot address a byte of Agent B's slab.
@@ -317,6 +321,195 @@ fn moe_topk_matvec(
 }
 "#;
 
+/// Certified pure-integer in-place outer-product / E-Prop / BPTT `i8` weight-slab
+/// update shader (ZERO FLOATS, zero workgroup SRAM, 4 storage buffers + 1 uniform).
+///
+/// Updates one selected expert inside the bound agent slab in-place:
+/// - `scaled_post[r] = sat_i32((i64(post_err[r]) * i64(lr_scale)) >> pre_shift)`
+/// - `delta[r, c]    = sat_i32((i64(scaled_post[r]) * i64(pre_trace[c])) >> update_shift)`
+/// - `w[r, c]        = clamp(i32(w[r, c]) + delta[r, c], -128, 127)`
+/// - Trailing padding bytes (`c >= in_dim`) inside the final `vec4<u32>` are forced to `0`.
+/// - When `update_biases != 0`, updates `biases[expert * out_dim + r]` by `scaled_post[r] >> bias_shift`.
+pub const MIND_EPROP_UPDATE_WGSL: &str = r#"
+// Pure-integer in-place outer-product / E-Prop / BPTT i8 weight update (ZERO FLOATS)
+
+struct I64 {
+    lo: u32,
+    hi: i32,
+};
+
+struct UpdateUniform {
+    dims0: vec4<u32>, // x=out_dim, y=in_dim, z=in_vec4, w=expert_id
+    dims1: vec4<u32>, // x=bitcast<u32>(lr_scale), y=pre_shift, z=update_shift, w=bias_shift
+    flags: vec4<u32>, // x=update_biases (0 or 1), y=0, z=0, w=0
+};
+
+@group(0) @binding(0) var<storage, read_write> weights_packed : array<vec4<u32>>;
+@group(0) @binding(1) var<storage, read_write> biases : array<i32>;
+@group(0) @binding(2) var<storage, read> post_err : array<i32>;
+@group(0) @binding(3) var<storage, read> pre_trace : array<i32>;
+@group(0) @binding(4) var<uniform> upd_cfg : UpdateUniform;
+
+fn i64_from_i32(v: i32) -> I64 {
+    return I64(bitcast<u32>(v), v >> 31u);
+}
+
+fn i64_add(a: I64, b: I64) -> I64 {
+    let lo = a.lo + b.lo;
+    let carry = select(0i, 1i, lo < a.lo);
+    return I64(lo, a.hi + b.hi + carry);
+}
+
+fn i64_neg(a: I64) -> I64 {
+    let nlo = (~a.lo) + 1u;
+    let carry = select(0i, 1i, nlo == 0u);
+    return I64(nlo, (~a.hi) + carry);
+}
+
+fn u64_mul_u32(a: u32, b: u32) -> I64 {
+    let a0 = a & 0xFFFFu;
+    let a1 = a >> 16u;
+    let b0 = b & 0xFFFFu;
+    let b1 = b >> 16u;
+    let p00 = a0 * b0;
+    let p01 = a0 * b1;
+    let p10 = a1 * b0;
+    let p11 = a1 * b1;
+    let mid = (p00 >> 16u) + (p01 & 0xFFFFu) + (p10 & 0xFFFFu);
+    let lo = (p00 & 0xFFFFu) | ((mid & 0xFFFFu) << 16u);
+    let hi_u = p11 + (p01 >> 16u) + (p10 >> 16u) + (mid >> 16u);
+    return I64(lo, bitcast<i32>(hi_u));
+}
+
+fn i64_mul_i32(a: i32, b: i32) -> I64 {
+    let neg_a = a < 0i;
+    let neg_b = b < 0i;
+    let ua = select(bitcast<u32>(a), (~bitcast<u32>(a)) + 1u, neg_a);
+    let ub = select(bitcast<u32>(b), (~bitcast<u32>(b)) + 1u, neg_b);
+    let prod = u64_mul_u32(ua, ub);
+    if (neg_a != neg_b) {
+        return i64_neg(prod);
+    }
+    return prod;
+}
+
+fn i64_shr_sat_i32(a: I64, shift_raw: u32) -> i32 {
+    let s = shift_raw & 31u;
+    var slo: u32 = a.lo;
+    var shi: i32 = a.hi;
+    if (s > 0u) {
+        slo = (a.lo >> s) | (bitcast<u32>(a.hi) << (32u - s));
+        shi = a.hi >> s;
+    }
+    let sign_ext = bitcast<i32>(slo) >> 31u;
+    if (shi == sign_ext) {
+        return bitcast<i32>(slo);
+    }
+    if (shi >= 0i) {
+        return 2147483647i;
+    }
+    return bitcast<i32>(0x80000000u);
+}
+
+fn update_lane_i8(w_old: i32, scaled_post: i32, col: u32, in_dim: u32, update_shift: u32) -> i32 {
+    if (col >= in_dim) {
+        return 0i;
+    }
+    let pre = pre_trace[col];
+    let delta = i64_shr_sat_i32(i64_mul_i32(scaled_post, pre), update_shift);
+    let sum = i64_add(i64_from_i32(w_old), i64_from_i32(delta));
+    let sat = i64_shr_sat_i32(sum, 0u);
+    return clamp(sat, -128i, 127i);
+}
+
+fn update_word_4xi8(word_old: u32, scaled_post: i32, c0: u32, in_dim: u32, update_shift: u32) -> u32 {
+    let wv = unpack4xI8(word_old);
+    let n0 = update_lane_i8(wv.x, scaled_post, c0 + 0u, in_dim, update_shift);
+    let n1 = update_lane_i8(wv.y, scaled_post, c0 + 1u, in_dim, update_shift);
+    let n2 = update_lane_i8(wv.z, scaled_post, c0 + 2u, in_dim, update_shift);
+    let n3 = update_lane_i8(wv.w, scaled_post, c0 + 3u, in_dim, update_shift);
+    return pack4xI8(vec4<i32>(n0, n1, n2, n3));
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn eprop_outer_update(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+) {
+    let kv = gid.x;
+    let row = gid.y;
+    let out_dim = upd_cfg.dims0.x;
+    let in_dim = upd_cfg.dims0.y;
+    let in_vec4 = upd_cfg.dims0.z;
+    let expert_id = upd_cfg.dims0.w;
+
+    if (kv >= in_vec4 || row >= out_dim) {
+        return;
+    }
+
+    let lr_scale = bitcast<i32>(upd_cfg.dims1.x);
+    let pre_shift = upd_cfg.dims1.y;
+    let update_shift = upd_cfg.dims1.z;
+    let bias_shift = upd_cfg.dims1.w;
+    let update_biases = upd_cfg.flags.x;
+
+    let scaled_post = i64_shr_sat_i32(i64_mul_i32(post_err[row], lr_scale), pre_shift);
+
+    let expert_stride = out_dim * in_vec4;
+    let idx = expert_id * expert_stride + row * in_vec4 + kv;
+    let old_v = weights_packed[idx];
+    let col_base = kv * 16u;
+
+    let nx = update_word_4xi8(old_v.x, scaled_post, col_base + 0u, in_dim, update_shift);
+    let ny = update_word_4xi8(old_v.y, scaled_post, col_base + 4u, in_dim, update_shift);
+    let nz = update_word_4xi8(old_v.z, scaled_post, col_base + 8u, in_dim, update_shift);
+    let nw = update_word_4xi8(old_v.w, scaled_post, col_base + 12u, in_dim, update_shift);
+    weights_packed[idx] = vec4<u32>(nx, ny, nz, nw);
+
+    if (kv == 0u && update_biases != 0u) {
+        let b_idx = expert_id * out_dim + row;
+        let b_delta = i64_shr_sat_i32(i64_from_i32(scaled_post), bias_shift);
+        let b_sum = i64_add(i64_from_i32(biases[b_idx]), i64_from_i32(b_delta));
+        biases[b_idx] = i64_shr_sat_i32(b_sum, 0u);
+    }
+}
+"#;
+
+/// Configuration for one pure-integer in-place E-Prop / BPTT outer-product
+/// `i8` weight-slab update pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EpropUpdateConfig {
+    /// Target expert inside the agent's isolated weight slab (`< num_experts`).
+    pub expert_id: u32,
+    /// Signed integer learning-rate / third-factor scalar (e.g. negative for descent, `0` = no-op).
+    pub lr_scale: i32,
+    /// Arithmetic right shift on `post_err[r] * lr_scale` (`0..=31`).
+    pub pre_shift: u32,
+    /// Arithmetic right shift on `scaled_post[r] * pre_trace[c]` (`0..=31`).
+    pub update_shift: u32,
+    /// Arithmetic right shift on `scaled_post[r]` when updating biases (`0..=31`).
+    pub bias_shift: u32,
+    /// Whether to also update `biases[expert_id, r]` in-place.
+    pub update_biases: bool,
+}
+
+impl EpropUpdateConfig {
+    fn validate(&self, num_experts: usize) -> Result<(), GpuError> {
+        if (self.expert_id as usize) >= num_experts {
+            return Err(GpuError::InvalidLayout(format!(
+                "update expert_id {} out of bounds for slab with {num_experts} experts",
+                self.expert_id
+            )));
+        }
+        if self.pre_shift > 31 || self.update_shift > 31 || self.bias_shift > 31 {
+            return Err(GpuError::InvalidLayout(format!(
+                "update shifts must be in 0..=31 (got pre={}, update={}, bias={})",
+                self.pre_shift, self.update_shift, self.bias_shift
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// Descriptor for a single Sparse Top-K MoE MatVec dispatch.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MoeTopKRoute {
@@ -545,6 +738,58 @@ pub fn dense_matvec_cpu_ref(
     )
 }
 
+/// Exact pure-integer CPU reference for in-place outer-product / E-Prop / BPTT
+/// `i8` weight-slab update (`MIND_EPROP_UPDATE_WGSL`).
+///
+/// Matches the GPU WGSL shader bit-for-bit across all extremal `i32`/`i8` saturation
+/// boundaries, shifts, negative learning rates, and optional bias updates.
+pub fn eprop_outer_update_cpu_ref(
+    weights_row_major: &mut [i8],
+    biases: &mut [i32],
+    num_experts: usize,
+    out_dim: usize,
+    in_dim: usize,
+    post_err: &[i32],
+    pre_trace: &[i32],
+    cfg: &EpropUpdateConfig,
+) {
+    let expert_elems = out_dim * in_dim;
+    assert_eq!(weights_row_major.len(), num_experts * expert_elems);
+    assert_eq!(biases.len(), num_experts * out_dim);
+    assert_eq!(post_err.len(), out_dim);
+    assert_eq!(pre_trace.len(), in_dim);
+    cfg.validate(num_experts)
+        .expect("invalid EpropUpdateConfig");
+
+    let e = cfg.expert_id as usize;
+    let pre_shift = cfg.pre_shift & 31;
+    let update_shift = cfg.update_shift & 31;
+    let bias_shift = cfg.bias_shift & 31;
+    let exp_w_base = e * expert_elems;
+    let exp_b_base = e * out_dim;
+
+    for (r, &err) in post_err.iter().enumerate() {
+        let scaled_post = ((i64::from(err) * i64::from(cfg.lr_scale)) >> pre_shift)
+            .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+        let row_off = exp_w_base + r * in_dim;
+        let w_row = &mut weights_row_major[row_off..row_off + in_dim];
+        for (w, &pre) in w_row.iter_mut().zip(pre_trace.iter()) {
+            let delta = ((i64::from(scaled_post) * i64::from(pre)) >> update_shift)
+                .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+            let sum = (i64::from(*w) + i64::from(delta))
+                .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+            *w = sum.clamp(-128, 127) as i8;
+        }
+        if cfg.update_biases {
+            let b_delta = (i64::from(scaled_post) >> bias_shift)
+                .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+            let b_idx = exp_b_base + r;
+            biases[b_idx] = (i64::from(biases[b_idx]) + i64::from(b_delta))
+                .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+        }
+    }
+}
+
 /// Private per-agent GPU weight/bias slab with dedicated buffers and bind group.
 ///
 /// Strict hardware isolation: each `AgentWeightSlab` owns distinct GPU buffers
@@ -560,7 +805,11 @@ pub struct AgentWeightSlab {
     route_buf: wgpu::Buffer,
     output_buf: wgpu::Buffer,
     staging_buf: wgpu::Buffer,
+    post_err_buf: wgpu::Buffer,
+    pre_trace_buf: wgpu::Buffer,
+    update_cfg_buf: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
+    update_bind_group: wgpu::BindGroup,
 }
 
 impl AgentWeightSlab {
@@ -613,19 +862,45 @@ pub struct MindGpuBenchReport {
     pub parity_bit_exact: bool,
 }
 
+/// Measured throughput & parity report for `MindGpuEngine::benchmark_eprop_update`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MindGpuUpdateBenchReport {
+    pub adapter_name: String,
+    pub adapter_backend: String,
+    pub expert_id: u32,
+    pub out_dim: usize,
+    pub in_dim: usize,
+    pub expert_params: usize,
+    pub steps_per_repeat: u32,
+    pub repeats: u32,
+    pub cpu_median_us: u64,
+    pub gpu_compute_median_us: u64,
+    pub cpu_us_per_step: f64,
+    pub gpu_compute_us_per_step: f64,
+    pub speedup_compute: f64,
+    pub effective_bandwidth_gb_s: f64,
+    pub parity_bit_exact: bool,
+}
+
 /// Reusable pure-integer GPU compute engine for multi-million-parameter
-/// `AgentMindV2` packed-`i8` Dense and Sparse Top-K MoE projections.
+/// `AgentMindV2` packed-`i8` Dense / Sparse Top-K MoE projections and
+/// in-place E-Prop / BPTT outer-product weight updates.
 pub struct MindGpuEngine {
     ctx: GpuContext,
     audit: WgslAuditReport,
+    update_audit: WgslAuditReport,
     bind_group_layout: wgpu::BindGroupLayout,
     pipeline: wgpu::ComputePipeline,
+    update_bind_group_layout: wgpu::BindGroupLayout,
+    update_pipeline: wgpu::ComputePipeline,
 }
 
 impl MindGpuEngine {
-    /// Compile and validate `MIND_MOE_MATVEC_WGSL` on the active hardware adapter.
+    /// Compile and validate both `MIND_MOE_MATVEC_WGSL` and `MIND_EPROP_UPDATE_WGSL`
+    /// on the active hardware adapter.
     pub fn new(ctx: GpuContext) -> Result<Self, GpuError> {
         let audit = validate_wgsl_zero_float(MIND_MOE_MATVEC_WGSL)?;
+        let update_audit = validate_wgsl_zero_float(MIND_EPROP_UPDATE_WGSL)?;
         let module = ctx
             .device
             .create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -642,30 +917,32 @@ impl MindGpuEngine {
             },
             count: None,
         };
+        let storage_rw = |binding: u32| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only: false },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        };
+        let uniform_entry = |binding: u32| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        };
         let entries = [
             storage_ro(0),
             storage_ro(1),
             storage_ro(2),
-            wgpu::BindGroupLayoutEntry {
-                binding: 3,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 4,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Storage { read_only: false },
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            },
+            uniform_entry(3),
+            storage_rw(4),
         ];
         let bind_group_layout =
             ctx.device
@@ -690,11 +967,51 @@ impl MindGpuEngine {
                 compilation_options: Default::default(),
                 cache: None,
             });
+
+        let update_module = ctx
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("wrela-mind-eprop-update-wgsl"),
+                source: wgpu::ShaderSource::Wgsl(MIND_EPROP_UPDATE_WGSL.into()),
+            });
+        let update_entries = [
+            storage_rw(0),
+            storage_rw(1),
+            storage_ro(2),
+            storage_ro(3),
+            uniform_entry(4),
+        ];
+        let update_bind_group_layout =
+            ctx.device
+                .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some("wrela-mind-eprop-bgl"),
+                    entries: &update_entries,
+                });
+        let update_pipeline_layout =
+            ctx.device
+                .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("wrela-mind-eprop-pl"),
+                    bind_group_layouts: &[&update_bind_group_layout],
+                    push_constant_ranges: &[],
+                });
+        let update_pipeline =
+            ctx.device
+                .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some("wrela-mind-eprop-pipeline"),
+                    layout: Some(&update_pipeline_layout),
+                    module: &update_module,
+                    entry_point: Some("eprop_outer_update"),
+                    compilation_options: Default::default(),
+                    cache: None,
+                });
         Ok(Self {
             ctx,
             audit,
+            update_audit,
             bind_group_layout,
             pipeline,
+            update_bind_group_layout,
+            update_pipeline,
         })
     }
 
@@ -704,6 +1021,10 @@ impl MindGpuEngine {
 
     pub fn audit_report(&self) -> &WgslAuditReport {
         &self.audit
+    }
+
+    pub fn update_audit_report(&self) -> &WgslAuditReport {
+        &self.update_audit
     }
 
     /// Create an isolated per-agent GPU weight slab from row-major `i8` experts
@@ -810,13 +1131,17 @@ impl MindGpuEngine {
             label: Some(&format!("wrela-agent-{}-weights", spec.agent_id)),
             size: weights_bytes,
             mapped_at_creation: false,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
         });
         let biases_buf = self.ctx.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some(&format!("wrela-agent-{}-biases", spec.agent_id)),
             size: (biases.len() as u64 * 4).max(4),
             mapped_at_creation: false,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
         });
         let input_buf = self.ctx.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some(&format!("wrela-agent-{}-input", spec.agent_id)),
@@ -842,6 +1167,24 @@ impl MindGpuEngine {
             size: output_bytes,
             mapped_at_creation: false,
             usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        });
+        let post_err_buf = self.ctx.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(&format!("wrela-agent-{}-post-err", spec.agent_id)),
+            size: (spec.out_dim as u64 * 4).max(4),
+            mapped_at_creation: false,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        });
+        let pre_trace_buf = self.ctx.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(&format!("wrela-agent-{}-pre-trace", spec.agent_id)),
+            size: (spec.in_dim as u64 * 4).max(4),
+            mapped_at_creation: false,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        });
+        let update_cfg_buf = self.ctx.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(&format!("wrela-agent-{}-upd-cfg", spec.agent_id)),
+            size: 48,
+            mapped_at_creation: false,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
 
         self.ctx.queue.write_buffer(&weights_buf, 0, &weights_raw);
@@ -876,6 +1219,35 @@ impl MindGpuEngine {
                     },
                 ],
             });
+        let update_bind_group =
+            self.ctx
+                .device
+                .create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some(&format!("wrela-agent-{}-upd-bg", spec.agent_id)),
+                    layout: &self.update_bind_group_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: weights_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: biases_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: post_err_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: pre_trace_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 4,
+                            resource: update_cfg_buf.as_entire_binding(),
+                        },
+                    ],
+                });
 
         Ok(AgentWeightSlab {
             spec,
@@ -887,7 +1259,11 @@ impl MindGpuEngine {
             route_buf,
             output_buf,
             staging_buf,
+            post_err_buf,
+            pre_trace_buf,
+            update_cfg_buf,
             bind_group,
+            update_bind_group,
         })
     }
 
@@ -1182,6 +1558,311 @@ impl MindGpuEngine {
             parity_bit_exact: true,
         })
     }
+
+    fn upload_eprop_update(
+        &self,
+        slab: &AgentWeightSlab,
+        post_err: &[i32],
+        pre_trace: &[i32],
+        cfg: &EpropUpdateConfig,
+    ) -> Result<(), GpuError> {
+        cfg.validate(slab.spec.num_experts)?;
+        if post_err.len() != slab.spec.out_dim {
+            return Err(GpuError::InvalidLayout(format!(
+                "post_err len {} != slab out_dim {}",
+                post_err.len(),
+                slab.spec.out_dim
+            )));
+        }
+        if pre_trace.len() != slab.spec.in_dim {
+            return Err(GpuError::InvalidLayout(format!(
+                "pre_trace len {} != slab in_dim {}",
+                pre_trace.len(),
+                slab.spec.in_dim
+            )));
+        }
+        let lim = self.ctx.limits();
+        let wg_x = slab.spec.in_vec4().div_ceil(64) as u32;
+        let wg_y = slab.spec.out_dim as u32;
+        if wg_x > lim.max_compute_workgroups_per_dimension
+            || wg_y > lim.max_compute_workgroups_per_dimension
+        {
+            return Err(GpuError::InvalidLayout(format!(
+                "update dispatch ({wg_x}, {wg_y}) exceeds max_compute_workgroups_per_dimension {}",
+                lim.max_compute_workgroups_per_dimension
+            )));
+        }
+
+        let post_bytes = i32_slice_to_le_bytes(post_err);
+        let pre_bytes = i32_slice_to_le_bytes(pre_trace);
+        self.ctx
+            .queue
+            .write_buffer(&slab.post_err_buf, 0, &post_bytes);
+        self.ctx
+            .queue
+            .write_buffer(&slab.pre_trace_buf, 0, &pre_bytes);
+
+        let u = [
+            slab.spec.out_dim as u32,
+            slab.spec.in_dim as u32,
+            slab.spec.in_vec4() as u32,
+            cfg.expert_id,
+            cfg.lr_scale as u32,
+            cfg.pre_shift & 31,
+            cfg.update_shift & 31,
+            cfg.bias_shift & 31,
+            u32::from(cfg.update_biases),
+            0,
+            0,
+            0,
+        ];
+        let cfg_bytes = u32_slice_to_le_bytes(&u);
+        self.ctx
+            .queue
+            .write_buffer(&slab.update_cfg_buf, 0, &cfg_bytes);
+        Ok(())
+    }
+
+    fn dispatch_eprop_steps(&self, slab: &AgentWeightSlab, steps: u32) {
+        const MAX_DISPATCHES_PER_SUBMIT: u32 = 64;
+        let wg_x = slab.spec.in_vec4().div_ceil(64) as u32;
+        let wg_y = slab.spec.out_dim as u32;
+        let mut rem = steps;
+        while rem > 0 {
+            let batch = rem.min(MAX_DISPATCHES_PER_SUBMIT);
+            let mut enc = self
+                .ctx
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("wrela-mind-eprop-enc"),
+                });
+            for _ in 0..batch {
+                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("wrela-mind-eprop-pass"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&self.update_pipeline);
+                pass.set_bind_group(0, &slab.update_bind_group, &[]);
+                pass.dispatch_workgroups(wg_x, wg_y, 1);
+            }
+            self.ctx.queue.submit(Some(enc.finish()));
+            rem -= batch;
+        }
+    }
+
+    /// Execute one pure-integer in-place E-Prop / BPTT outer-product `i8` update
+    /// directly inside `slab`'s private GPU weight/bias buffers (zero host-to-GPU
+    /// weight re-upload; strict per-agent hardware isolation).
+    pub fn eprop_outer_update(
+        &self,
+        slab: &mut AgentWeightSlab,
+        post_err: &[i32],
+        pre_trace: &[i32],
+        cfg: &EpropUpdateConfig,
+    ) -> Result<(), GpuError> {
+        self.upload_eprop_update(slab, post_err, pre_trace, cfg)?;
+        self.dispatch_eprop_steps(slab, 1);
+        let _ = self.ctx.device.poll(wgpu::Maintain::Wait);
+        if cfg.lr_scale != 0 {
+            let mut tag = [0u8; 32];
+            tag[0..8].copy_from_slice(&slab.slab_hash.to_le_bytes());
+            tag[8..12].copy_from_slice(&cfg.expert_id.to_le_bytes());
+            tag[12..16].copy_from_slice(&cfg.lr_scale.to_le_bytes());
+            tag[16..24].copy_from_slice(&fnv1a_64(&i32_slice_to_le_bytes(post_err)).to_le_bytes());
+            tag[24..32].copy_from_slice(&fnv1a_64(&i32_slice_to_le_bytes(pre_trace)).to_le_bytes());
+            slab.slab_hash = fnv1a_64(&tag);
+        }
+        Ok(())
+    }
+
+    /// Read back an agent slab's packed `u32` weight words (for checkpointing or parity audit).
+    pub fn read_slab_weights_packed(&self, slab: &AgentWeightSlab) -> Result<Vec<u32>, GpuError> {
+        let size = slab.weights_bytes;
+        let staging = self.ctx.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("wrela-mind-weights-readback"),
+            size,
+            mapped_at_creation: false,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        });
+        let mut enc = self
+            .ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("wrela-mind-weights-copy"),
+            });
+        enc.copy_buffer_to_buffer(&slab.weights_buf, 0, &staging, 0, size);
+        self.ctx.queue.submit(Some(enc.finish()));
+        let raw = map_and_read_buffer(&self.ctx.device, &staging, size)?;
+        let mut words = Vec::with_capacity((size / 4) as usize);
+        for chunk in raw.chunks_exact(4) {
+            words.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+        }
+        Ok(words)
+    }
+
+    /// Read back an agent slab's `i32` bias vector (for checkpointing or parity audit).
+    pub fn read_slab_biases(&self, slab: &AgentWeightSlab) -> Result<Vec<i32>, GpuError> {
+        let count = slab.spec.num_experts * slab.spec.out_dim;
+        let size = (count as u64 * 4).max(4);
+        let staging = self.ctx.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("wrela-mind-biases-readback"),
+            size,
+            mapped_at_creation: false,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        });
+        let mut enc = self
+            .ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("wrela-mind-biases-copy"),
+            });
+        enc.copy_buffer_to_buffer(&slab.biases_buf, 0, &staging, 0, size);
+        self.ctx.queue.submit(Some(enc.finish()));
+        let raw = map_and_read_buffer(&self.ctx.device, &staging, size)?;
+        let mut out = Vec::with_capacity(count);
+        for chunk in raw.chunks_exact(4) {
+            out.push(i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+        }
+        Ok(out)
+    }
+
+    /// Honest steady-state GPU vs pure-integer CPU benchmark for in-place
+    /// `eprop_outer_update`, verifying exact packed-weight parity after `steps_per_repeat` updates.
+    pub fn benchmark_eprop_update(
+        &self,
+        spec: AgentSlabSpec,
+        init_weights: &[i8],
+        init_biases: &[i32],
+        post_err: &[i32],
+        pre_trace: &[i32],
+        cfg: &EpropUpdateConfig,
+        steps_per_repeat: u32,
+        repeats: u32,
+    ) -> Result<MindGpuUpdateBenchReport, GpuError> {
+        if steps_per_repeat == 0 || repeats == 0 {
+            return Err(GpuError::InvalidLayout(
+                "steps_per_repeat and repeats must be >= 1".into(),
+            ));
+        }
+        let init_packed = pack_all_experts_i8_row_major(
+            init_weights,
+            spec.num_experts,
+            spec.out_dim,
+            spec.in_dim,
+        );
+        let slab = self.create_agent_slab_from_packed(spec, &init_packed, init_biases)?;
+        self.upload_eprop_update(&slab, post_err, pre_trace, cfg)?;
+        self.ctx.queue.submit(std::iter::empty());
+        let _ = self.ctx.device.poll(wgpu::Maintain::Wait);
+
+        // Warmup GPU.
+        self.dispatch_eprop_steps(&slab, 2);
+        let _ = self.ctx.device.poll(wgpu::Maintain::Wait);
+
+        let mut cpu_samples = Vec::with_capacity(repeats as usize);
+        let mut cpu_final_w = Vec::new();
+        let mut cpu_final_b = Vec::new();
+        for _ in 0..repeats {
+            let mut w = init_weights.to_vec();
+            let mut b = init_biases.to_vec();
+            let t0 = Instant::now();
+            for _ in 0..steps_per_repeat {
+                eprop_outer_update_cpu_ref(
+                    &mut w,
+                    &mut b,
+                    spec.num_experts,
+                    spec.out_dim,
+                    spec.in_dim,
+                    post_err,
+                    pre_trace,
+                    cfg,
+                );
+            }
+            cpu_samples.push(t0.elapsed().as_micros() as u64);
+            cpu_final_w = w;
+            cpu_final_b = b;
+        }
+
+        let init_w_bytes = u32_slice_to_le_bytes(&init_packed);
+        let init_b_bytes = i32_slice_to_le_bytes(init_biases);
+        let mut gpu_samples = Vec::with_capacity(repeats as usize);
+        for _ in 0..repeats {
+            self.ctx
+                .queue
+                .write_buffer(&slab.weights_buf, 0, &init_w_bytes);
+            self.ctx
+                .queue
+                .write_buffer(&slab.biases_buf, 0, &init_b_bytes);
+            self.ctx.queue.submit(std::iter::empty());
+            let _ = self.ctx.device.poll(wgpu::Maintain::Wait);
+            let t0 = Instant::now();
+            self.dispatch_eprop_steps(&slab, steps_per_repeat);
+            let _ = self.ctx.device.poll(wgpu::Maintain::Wait);
+            gpu_samples.push(t0.elapsed().as_micros() as u64);
+        }
+
+        let expected_packed = pack_all_experts_i8_row_major(
+            &cpu_final_w,
+            spec.num_experts,
+            spec.out_dim,
+            spec.in_dim,
+        );
+        let gpu_packed = self.read_slab_weights_packed(&slab)?;
+        let gpu_biases = self.read_slab_biases(&slab)?;
+        if gpu_packed != expected_packed {
+            let idx = gpu_packed
+                .iter()
+                .zip(&expected_packed)
+                .position(|(a, b)| a != b)
+                .unwrap_or(0);
+            return Err(GpuError::InvalidLayout(format!(
+                "eprop update weight parity mismatch at word {idx}: gpu={:#010x} cpu={:#010x}",
+                gpu_packed[idx], expected_packed[idx]
+            )));
+        }
+        if gpu_biases != cpu_final_b {
+            let idx = gpu_biases
+                .iter()
+                .zip(&cpu_final_b)
+                .position(|(a, b)| a != b)
+                .unwrap_or(0);
+            return Err(GpuError::InvalidLayout(format!(
+                "eprop update bias parity mismatch at idx {idx}: gpu={} cpu={}",
+                gpu_biases[idx], cpu_final_b[idx]
+            )));
+        }
+
+        let cpu_med = median_u64(&cpu_samples);
+        let gpu_med = median_u64(&gpu_samples);
+        let steps_f = f64::from(steps_per_repeat);
+        let cpu_pt = (cpu_med as f64) / steps_f;
+        let gpu_pt = (gpu_med as f64) / steps_f;
+        let expert_params = spec.out_dim * spec.in_dim;
+        // Read + write of packed i8 expert weights = 2 bytes per param per step.
+        let effective_gb_s = if gpu_pt > 0.0 {
+            ((expert_params as f64) * 2.0) / (gpu_pt * 1_000.0)
+        } else {
+            0.0
+        };
+
+        Ok(MindGpuUpdateBenchReport {
+            adapter_name: self.ctx.info.name.clone(),
+            adapter_backend: self.ctx.info.backend.clone(),
+            expert_id: cfg.expert_id,
+            out_dim: spec.out_dim,
+            in_dim: spec.in_dim,
+            expert_params,
+            steps_per_repeat,
+            repeats,
+            cpu_median_us: cpu_med,
+            gpu_compute_median_us: gpu_med,
+            cpu_us_per_step: cpu_pt,
+            gpu_compute_us_per_step: gpu_pt,
+            speedup_compute: if gpu_pt > 0.0 { cpu_pt / gpu_pt } else { 0.0 },
+            effective_bandwidth_gb_s: effective_gb_s,
+            parity_bit_exact: true,
+        })
+    }
 }
 
 fn median_u64(vals: &[u64]) -> u64 {
@@ -1262,6 +1943,13 @@ mod tests {
         assert_eq!(rep.workgroup_shared_bytes, 6144);
         assert!(rep.workgroup_shared_bytes <= 16384);
         assert_eq!(rep.entry_points, vec!["moe_topk_matvec".to_string()]);
+
+        let upd_rep = validate_wgsl_zero_float(MIND_EPROP_UPDATE_WGSL)
+            .expect("MIND_EPROP_UPDATE_WGSL must pass naga zero-float & uniformity audit");
+        assert!(upd_rep.zero_float_certified);
+        assert!(upd_rep.storage_buffers <= 8);
+        assert_eq!(upd_rep.workgroup_shared_bytes, 0);
+        assert_eq!(upd_rep.entry_points, vec!["eprop_outer_update".to_string()]);
     }
 
     #[test]
@@ -1580,6 +2268,227 @@ mod tests {
             rep.speedup_e2e,
             rep.effective_bandwidth_gb_s,
             rep.output_hash,
+        );
+    }
+
+    #[test]
+    fn eprop_bptt_inplace_update_parity_saturation_isolation_and_controls() {
+        let Ok(ctx) = GpuContext::acquire() else {
+            eprintln!("[mind_gpu] skipping live GPU e-prop update test (no adapter)");
+            return;
+        };
+        let engine = MindGpuEngine::new(ctx).expect("MindGpuEngine init");
+
+        // Non-multiple-of-16 in_dim (515) & non-multiple-of-8 out_dim (71) so trailing
+        // padding bytes inside the final vec4<u32> of every row are explicitly tested.
+        let spec_a = AgentSlabSpec {
+            agent_id: 301,
+            num_experts: 4,
+            out_dim: 71,
+            in_dim: 515,
+        };
+        let spec_b = AgentSlabSpec {
+            agent_id: 302,
+            num_experts: 4,
+            out_dim: 71,
+            in_dim: 515,
+        };
+        let weights_a = deterministic_weights(spec_a.total_params(), 0x3010);
+        let mut weights_b = deterministic_weights(spec_b.total_params(), 0x3020);
+        let biases_a = deterministic_biases(spec_a.num_experts * spec_a.out_dim, 0x4010);
+        let mut biases_b = deterministic_biases(spec_b.num_experts * spec_b.out_dim, 0x4020);
+        let input_x = deterministic_inputs(spec_a.in_dim, 0x5010);
+
+        let slab_a = engine
+            .create_agent_slab(spec_a, &weights_a, &biases_a)
+            .expect("slab A");
+        let mut slab_b = engine
+            .create_agent_slab(spec_b, &weights_b, &biases_b)
+            .expect("slab B");
+
+        let route = MoeTopKRoute::top2(1, 192, 3, 64, 6, 8);
+        let out_a_before = engine.moe_topk_matvec(&slab_a, &input_x, &route).unwrap();
+        let out_b_before = engine.moe_topk_matvec(&slab_b, &input_x, &route).unwrap();
+
+        // 1. Zero-LR negative control: lr_scale=0 must leave weights, biases, hash, and forward output unchanged.
+        let mut post_err: Vec<i32> = deterministic_biases(spec_b.out_dim, 0x6010);
+        let mut pre_trace: Vec<i32> = deterministic_biases(spec_b.in_dim, 0x6020);
+        // Stress extremal i8 clamp boundaries (+127 and -128) on rows 0 and 1.
+        post_err[0] = 1_000_000;
+        post_err[1] = -1_000_000;
+        pre_trace[0] = 500_000;
+        pre_trace[1] = -500_000;
+        let hash_b_init = slab_b.slab_hash();
+        let noop_cfg = EpropUpdateConfig {
+            expert_id: 1,
+            lr_scale: 0,
+            pre_shift: 4,
+            update_shift: 12,
+            bias_shift: 8,
+            update_biases: true,
+        };
+        engine
+            .eprop_outer_update(&mut slab_b, &post_err, &pre_trace, &noop_cfg)
+            .expect("zero-lr update");
+        assert_eq!(slab_b.slab_hash(), hash_b_init);
+        assert_eq!(
+            engine.moe_topk_matvec(&slab_b, &input_x, &route).unwrap(),
+            out_b_before
+        );
+
+        // 2. Live negative-LR gradient-descent E-Prop update on Agent B's expert 1 (with biases).
+        let upd_cfg = EpropUpdateConfig {
+            expert_id: 1,
+            lr_scale: -37,
+            pre_shift: 3,
+            update_shift: 16,
+            bias_shift: 6,
+            update_biases: true,
+        };
+        engine
+            .eprop_outer_update(&mut slab_b, &post_err, &pre_trace, &upd_cfg)
+            .expect("gpu eprop_outer_update");
+        assert_ne!(slab_b.slab_hash(), hash_b_init);
+
+        eprop_outer_update_cpu_ref(
+            &mut weights_b,
+            &mut biases_b,
+            spec_b.num_experts,
+            spec_b.out_dim,
+            spec_b.in_dim,
+            &post_err,
+            &pre_trace,
+            &upd_cfg,
+        );
+
+        // Verify bit-exact packed weight words (including trailing padding = 0) AND biases!
+        let expected_packed_b = pack_all_experts_i8_row_major(
+            &weights_b,
+            spec_b.num_experts,
+            spec_b.out_dim,
+            spec_b.in_dim,
+        );
+        let gpu_packed_b = engine.read_slab_weights_packed(&slab_b).unwrap();
+        let gpu_biases_b = engine.read_slab_biases(&slab_b).unwrap();
+        assert_eq!(gpu_packed_b, expected_packed_b);
+        assert_eq!(gpu_biases_b, biases_b);
+
+        // Verify chained GPU forward pass directly consumes the in-place GPU-updated weights!
+        let out_b_after = engine.moe_topk_matvec(&slab_b, &input_x, &route).unwrap();
+        let cpu_b_after = moe_topk_matvec_cpu_ref(
+            &weights_b,
+            &biases_b,
+            spec_b.num_experts,
+            spec_b.out_dim,
+            spec_b.in_dim,
+            &input_x,
+            &route,
+        );
+        assert_eq!(out_b_after, cpu_b_after);
+        assert_ne!(out_b_after, out_b_before);
+
+        // Strict per-agent isolation: Agent A's slab and forward output are 100% untouched!
+        let out_a_after = engine.moe_topk_matvec(&slab_a, &input_x, &route).unwrap();
+        assert_eq!(out_a_after, out_a_before);
+
+        // 3. Sparse 1-row update negative control: only row 5 has nonzero post_err -> ONLY row 5 changes!
+        let mut sparse_post = vec![0i32; spec_b.out_dim];
+        sparse_post[5] = 4096;
+        let sparse_cfg = EpropUpdateConfig {
+            expert_id: 3,
+            lr_scale: 128,
+            pre_shift: 2,
+            update_shift: 12,
+            bias_shift: 4,
+            update_biases: false,
+        };
+        engine
+            .eprop_outer_update(&mut slab_b, &sparse_post, &pre_trace, &sparse_cfg)
+            .expect("sparse 1-row eprop update");
+        eprop_outer_update_cpu_ref(
+            &mut weights_b,
+            &mut biases_b,
+            spec_b.num_experts,
+            spec_b.out_dim,
+            spec_b.in_dim,
+            &sparse_post,
+            &pre_trace,
+            &sparse_cfg,
+        );
+        let out_b_sparse = engine.moe_topk_matvec(&slab_b, &input_x, &route).unwrap();
+        let cpu_b_sparse = moe_topk_matvec_cpu_ref(
+            &weights_b,
+            &biases_b,
+            spec_b.num_experts,
+            spec_b.out_dim,
+            spec_b.in_dim,
+            &input_x,
+            &route,
+        );
+        assert_eq!(out_b_sparse, cpu_b_sparse);
+        assert_ne!(out_b_sparse[5], out_b_after[5]);
+        for r in 0..spec_b.out_dim {
+            if r != 5 {
+                assert_eq!(out_b_sparse[r], out_b_after[r]);
+            }
+        }
+
+        // 4. Fail-closed OOB expert & dimension mismatch controls.
+        let oob_cfg = EpropUpdateConfig {
+            expert_id: 4,
+            ..upd_cfg
+        };
+        assert!(engine
+            .eprop_outer_update(&mut slab_b, &post_err, &pre_trace, &oob_cfg)
+            .is_err());
+        assert!(engine
+            .eprop_outer_update(&mut slab_b, &post_err[..10], &pre_trace, &upd_cfg)
+            .is_err());
+        assert!(engine
+            .eprop_outer_update(&mut slab_b, &post_err, &pre_trace[..10], &upd_cfg)
+            .is_err());
+    }
+
+    #[test]
+    fn sixteen_million_param_eprop_update_benchmarked() {
+        let Ok(ctx) = GpuContext::acquire() else {
+            eprintln!("[mind_gpu] skipping live 16M-param e-prop update benchmark (no adapter)");
+            return;
+        };
+        let engine = MindGpuEngine::new(ctx).expect("MindGpuEngine init");
+
+        // 16M expert (4096 x 4096 = 16,777,216 packed i8 weights = 16 MiB) updated in-place!
+        let spec = AgentSlabSpec {
+            agent_id: 401,
+            num_experts: 1,
+            out_dim: 4096,
+            in_dim: 4096,
+        };
+        let weights = deterministic_weights(spec.total_params(), 0x8888_4444);
+        let biases = deterministic_biases(spec.out_dim, 0x2222_1111);
+        let post_err = deterministic_biases(spec.out_dim, 0x3333_5555);
+        let pre_trace = deterministic_biases(spec.in_dim, 0x7777_9999);
+        let cfg = EpropUpdateConfig {
+            expert_id: 0,
+            lr_scale: -17,
+            pre_shift: 4,
+            update_shift: 18,
+            bias_shift: 6,
+            update_biases: true,
+        };
+        let rep = engine
+            .benchmark_eprop_update(spec, &weights, &biases, &post_err, &pre_trace, &cfg, 4, 3)
+            .expect("16M eprop update benchmark");
+        assert!(rep.parity_bit_exact);
+        assert_eq!(rep.expert_params, 16_777_216);
+        eprintln!(
+            "[mind_gpu 16M E-Prop Update (4096x4096) on {} ({})] cpu={:.1}us/step gpu_compute={:.1}us/step speedup_compute={:.2}x bw={:.2}GB/s",
+            rep.adapter_name,
+            rep.adapter_backend,
+            rep.cpu_us_per_step,
+            rep.gpu_compute_us_per_step,
+            rep.speedup_compute,
+            rep.effective_bandwidth_gb_s,
         );
     }
 }

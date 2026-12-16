@@ -1528,27 +1528,6 @@ pub struct BenchReport {
     pub final_state_hash: String,
 }
 
-pub fn run_bench(
-    wasm_bytes: &[u8],
-    compile_mode: &str,
-    explicit_fn: Option<&str>,
-    iters: u32,
-    warmup: u32,
-    clone_iters: u32,
-    fuel_limit: u64,
-) -> Result<BenchReport, CliError> {
-    run_bench_with_layout(
-        wasm_bytes,
-        compile_mode,
-        MemoryLayout::default_micro(),
-        explicit_fn,
-        iters,
-        warmup,
-        clone_iters,
-        fuel_limit,
-    )
-}
-
 pub fn run_bench_with_layout(
     wasm_bytes: &[u8],
     compile_mode: &str,
