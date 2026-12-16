@@ -1000,12 +1000,18 @@ required = {
     "WrelaVerify.NecessaryDistinction.trickle_fixed_gate_cache_invalid_under_widening",
     "WrelaVerify.NecessaryDistinction.answer_only_fails_flipped_mechanism",
     "WrelaVerify.NecessaryDistinction.procedure_requires_separating_probe",
+    "WrelaVerify.OpticalMeraRefinement.sixCore_pipeline_i32_safe",
+    "WrelaVerify.OpticalMeraRefinement.meraSelectLevel_partition",
+    "WrelaVerify.OpticalMeraRefinement.mera_fail_closed_fallback_exact",
+    "WrelaVerify.OpticalMeraRefinement.mera_corrupt_shift_eq_corrupt_magic_fallback",
+    "WrelaVerify.OpticalMeraRefinement.mera_refines_opticalMeraCert",
+    "WrelaVerify.OpticalMeraRefinement.neg_uncharged_fallback_budget_violation",
 }
 missing = required.difference(seen_names)
 if missing:
     sys.exit(f"FAIL: missing critical contracts {sorted(missing)}")
-if seen != 1801 or unique_seen != 1801:
-    print(f"FAIL: expected exactly 1801 unique audited theorems in Audit.lean, saw {seen} ({unique_seen} unique)", file=sys.stderr)
+if seen != 1821 or unique_seen != 1821:
+    print(f"FAIL: expected exactly 1821 unique audited theorems in Audit.lean, saw {seen} ({unique_seen} unique)", file=sys.stderr)
     sys.exit(1)
 
 if bad:

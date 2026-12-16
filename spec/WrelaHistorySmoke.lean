@@ -17,6 +17,7 @@ import WrelaVerify.ObserverRefinement
 import WrelaVerify.FrontierClosure
 import WrelaVerify.HydrologyEnergyClosure
 import WrelaVerify.NecessaryDistinction
+import WrelaVerify.OpticalMeraRefinement
 import WrelaLang.DeclModule
 import WrelaIR.FilmPlan
 
@@ -1396,6 +1397,120 @@ private def necessaryDistinctionSmoke : IO Unit := do
     "NecessaryDistinction procedure vs answer-only separation failed"
   IO.println "NecessaryDistinction certified (ObsEquiv/fail-closed cache, shuttered-toggle widening, all 257 trickle credits separated under variable gate, procedure vs answer-only)."
 
+/-- Live Phase 42 OpticalMera / WTT2 fail-closed refinement + live `MillFrontier.Wrela`
+    S4 noninterference & `hidden_cause` leak-rejection smoke:
+    1. Live `certifyFrontierWorld` on unmodified `cartridges/showcase/MillFrontier.Wrela`
+       + live `optics` producer certification + live `hidden_cause` leak-injection
+       rejections (both inside `policy` blanket and inside `optics`) + live 4-tick
+       conservation law verification (`mill_water_closed`, `mill_grain_closed`, `mill_energy_closed`).
+    2. Live parse verification of `std/optical_tt.Wrela`, `std/observe_holo.Wrela`, and
+       checked 3-scale WTT2 assets `holo_{alder,spruce,boulder}.Wrela`, plus runtime
+       `OpticalMeraRefinement` fail-closed equivalence (`q0=13 == q0=-3 == w0=0 == lane7=255 == exactRgb`),
+       3-scale distance partition, and uncharged-fallback budget rejection. -/
+private def opticalMeraRefinementSmoke : IO Unit := do
+  -- 1. Live unmodified `MillFrontier.Wrela` S4 certification & conservation laws
+  let millSrc ← IO.FS.readFile "../cartridges/showcase/MillFrontier.Wrela"
+  let millDeps : List (String × String) := [
+    ("std/mill_hydraulics.Wrela", "std/mill_hydraulics.Wrela"),
+    ("std/knowledge.Wrela", "std/knowledge.Wrela"),
+    ("std/library_3d.Wrela", "std/library_3d.Wrela")
+  ]
+  let (pm, lm) ← linkedPairs millSrc millDeps
+  let millCone : List String := [
+    "obs_packet", "obs_tick", "obs_pos_x", "obs_pos_z", "obs_nearest", "obs_at_station",
+    "obs_energy_mj", "obs_mill_rpm_q8", "obs_flour_g", "obs_scroll_word", "obs_scroll_valid",
+    "obs_action_executed", "obs_energy_spent_mj"
+  ]
+  let km := Projection.policySlot pm
+  demand (Projection.ownerCount pm lm == 1 &&
+          WrelaVerify.FrontierClosure.certifyFrontierWorld pm lm km millCone)
+    "live MillFrontier S4 certifyFrontierWorld failed"
+  -- Negative control 1A: omit `obs_packet` from permitted cone -> rejected
+  demand (!WrelaVerify.FrontierClosure.certifyFrontierWorld pm lm km (millCone.filter (· != "obs_packet")))
+    "MillFrontier omitted obs_packet cone must be rejected"
+  -- Negative control 1B: live `hidden_cause[agent_site[a]]` leak injected into `policy` blanket(a)
+  let millPolicyLeak := millSrc.replace
+    "let rpm = obs_mill_rpm_q8[a];"
+    "let rpm = obs_mill_rpm_q8[a] + hidden_cause[agent_site[a]];"
+  demand (millPolicyLeak != millSrc) "MillFrontier policy hidden_cause mutation did not match"
+  let policyLeakRejected : Bool ← do
+    try
+      let (pmL, lmL) ← linkedPairs millPolicyLeak millDeps
+      pure (!WrelaVerify.FrontierClosure.certifyFrontierWorld pmL lmL (Projection.policySlot pmL) millCone)
+    catch _ =>
+      -- Rejected even earlier by BlanketScope during elaboration!
+      pure true
+  demand policyLeakRejected "MillFrontier policy hidden_cause leak must be rejected"
+  -- Positive & negative control 1C: `optics` pass producer noninterference vs `hidden_cause` leak
+  let opticsCone : List String := ["ridge_eye", "ridge_luma"]
+  let some opticsPass := pm.dynamics.find? (·.name == "optics")
+    | throw (IO.userError "MillFrontier missing optics pass")
+  demand (WrelaVerify.FrontierClosure.checkFrontierProdPass
+            (WrelaVerify.FrontierClosure.ownerFieldSpans lm opticsCone 0)
+            (WrelaVerify.FrontierClosure.ownerFieldSpans lm opticsCone) pm lm 0 opticsPass)
+    "MillFrontier clean optics pass failed S4 producer check"
+  let millOpticsLeak := millSrc.replace
+    "store ridge_luma[a] = sdf_luma8(mill_terrain, ridge_eye[a], vec3(0, 0, 256), 0);"
+    "let leak = hidden_cause[agent_site[a]]; store ridge_luma[a] = sdf_luma8(mill_terrain, ridge_eye[a], vec3(0, 0, 256), leak);"
+  demand (millOpticsLeak != millSrc) "MillFrontier optics hidden_cause mutation did not match"
+  let (pmOL, lmOL) ← linkedPairs millOpticsLeak millDeps
+  let some opticsLeakPass := pmOL.dynamics.find? (·.name == "optics")
+    | throw (IO.userError "MillFrontier leaked missing optics pass")
+  demand (!WrelaVerify.FrontierClosure.checkFrontierProdPass
+            (WrelaVerify.FrontierClosure.ownerFieldSpans lmOL opticsCone 0)
+            (WrelaVerify.FrontierClosure.ownerFieldSpans lmOL opticsCone) pmOL lmOL 0 opticsLeakPass)
+    "MillFrontier optics hidden_cause leak must be rejected"
+  -- Live 4-tick execution & exact conservation law verification on unmodified `MillFrontier.Wrela`
+  let mut mm := initDeclMem pm lm
+  for t in List.range 4 do
+    mm := (evalDeclStep pm lm mm).1
+    let laws := evalLaws pm lm mm
+    demand (laws.length == 3 && laws.all Prod.snd)
+      s!"MillFrontier conservation law failed at tick {t + 1}"
+
+  -- 2. Live parse verification of optical_tt, observe_holo, and 3 checked WTT2 holo assets
+  for rel in ["std/optical_tt.Wrela", "std/observe_holo.Wrela",
+              "std/materials/holo_alder.Wrela", "std/materials/holo_spruce.Wrela",
+              "std/materials/holo_boulder.Wrela"] do
+    let bytes ← IO.FS.readBinFile ("../cartridges/" ++ rel)
+    match declSpanParseUnit rel bytes 0 with
+    | .ok _ => pure ()
+    | .error _ => throw (IO.userError s!"parse failed for {rel}")
+
+  -- 3. Live OpticalMeraRefinement fail-closed fallback, 3-scale partition, and budget controls
+  let w0 := WrelaVerify.OpticalMeraRefinement.WTT2_MAGIC
+  let w1 := WrelaVerify.OpticalMeraRefinement.validW1
+  let w2 := WrelaVerify.OpticalMeraRefinement.validW2
+  let w1Bad := WrelaVerify.OpticalMeraRefinement.corruptShiftW1
+  let w1Neg := WrelaVerify.OpticalMeraRefinement.corruptNegShiftW1
+  let chO := WrelaVerify.OpticalMeraRefinement.sampleChOpaque
+  let chF := WrelaVerify.OpticalMeraRefinement.sampleChFoliage
+  let chS := WrelaVerify.OpticalMeraRefinement.sampleChSentinel
+  let exactRef : Int := 0x336699
+  let fbShift13 := WrelaVerify.OpticalMeraRefinement.meraRgbOrFallback w0 w1Bad w2 chO true 0 256 128 0 exactRef
+  let fbShiftNeg := WrelaVerify.OpticalMeraRefinement.meraRgbOrFallback w0 w1Neg w2 chO true 0 256 128 0 exactRef
+  let fbMagic0 := WrelaVerify.OpticalMeraRefinement.meraRgbOrFallback 0 w1 w2 chO true 0 256 128 0 exactRef
+  let fbSent255 := WrelaVerify.OpticalMeraRefinement.meraRgbOrFallback w0 w1 w2 chS true 0 256 128 0 exactRef
+  let fbOcc := WrelaVerify.OpticalMeraRefinement.meraRgbOrFallback w0 w1 w2 chO false 0 256 128 0 exactRef
+  let okFoliage := WrelaVerify.OpticalMeraRefinement.meraRgbOrFallback w0 w1 w2 chF true 0 256 128 256 exactRef
+  demand (WrelaVerify.OpticalMeraRefinement.wtt2HeaderOk w0 w1 w2 &&
+          !WrelaVerify.OpticalMeraRefinement.wtt2HeaderOk w0 w1Bad w2 &&
+          !WrelaVerify.OpticalMeraRefinement.wtt2HeaderOk 0 w1 w2 &&
+          fbShift13 == exactRef && fbShiftNeg == exactRef &&
+          fbMagic0 == exactRef && fbSent255 == exactRef && fbOcc == exactRef &&
+          okFoliage != exactRef && okFoliage < 2 ^ 24 &&
+          WrelaVerify.OpticalMeraRefinement.meraSelectLevel 4000 3840 512 == 0 &&
+          WrelaVerify.OpticalMeraRefinement.meraSelectLevel 1024 3840 512 == 1 &&
+          WrelaVerify.OpticalMeraRefinement.meraSelectLevel 256 3840 512 == 2)
+    "OpticalMeraRefinement fail-closed fallback or 3-scale partition check failed"
+  let tightL := { WrelaIR.OpticalMeraCert.witnessResourceLedger with workBudget := 500 }
+  let burst : List WrelaIR.OpticalMeraCert.CellWorkCharge := [⟨true, 80, 320⟩, ⟨true, 80, 320⟩]
+  demand (!WrelaIR.OpticalMeraCert.checkOpticalResourceBudget tightL burst &&
+          WrelaIR.OpticalMeraCert.totalFrameWork (WrelaIR.OpticalMeraCert.buggyUnchargedFallback tightL burst) ≤ 500 &&
+          WrelaIR.OpticalMeraCert.totalFrameWork (WrelaIR.OpticalMeraCert.chargeCells tightL burst) == 800)
+    "OpticalMeraRefinement uncharged-fallback budget negative control failed"
+  IO.println "Phase 42 OpticalMeraRefinement & MillFrontier S4 certified (WTT2 q0=13==w0=0==lane7=255 fail-closed fallback, 3-scale partition, live MillFrontier S4 + hidden_cause leak rejections + 3/3 conservation laws)."
+
 def main (args : List String) : IO Unit := do
   if args.head? == some "--evidence" then
     demand (args.contains "transfer" || args.contains "influence") "empty witness request"
@@ -1428,5 +1543,6 @@ def main (args : List String) : IO Unit := do
   frontierClosureSmoke
   hydrologyEnergyClosureSmoke
   necessaryDistinctionSmoke
+  opticalMeraRefinementSmoke
   transfer
   subfaces (args != ["quick"])
