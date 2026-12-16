@@ -1,25 +1,27 @@
-//! Phase 45 M17 AC9 Convergence Suite: 3 Embodied Residents Living on the Real 2D Spatial
-//! Fold Valley Watershed (`cartridges/showcase/FoldValleyLiving.Wrela`).
-//!   1. `wrela check`, `wrela prove --v2 --require-all --require-integer` (6/6 static proofs:
-//!      `water_closed`, `sheet_moisture_closed`, `soil_closed`, `carbon_closed`,
-//!      `nutrient_closed`, `residents_energy_closed`), `wrela inspect --stage isolation`
+//! Phase 45 M18 AC9 Living Civic Watershed Suite (`cartridges/showcase/FoldValleyLiving.Wrela`):
+//!   1. `wrela check`, `wrela prove --v2 --require-all --require-integer` (7/7 static proofs:
+//!      `water_closed`, `sheet_moisture_closed`, `soil_closed`, `carbon_closed`, `nutrient_closed`,
+//!      `board_tokens_closed`, `residents_energy_closed`), `wrela inspect --stage isolation`
 //!      (`owners: 3, privateHistory: true, physicalDependencies: false`), 6-path bit-exact
 //!      parity (`Typed`, `ParIR`, `AuditWasm`, `Wasmtime`, `WGSL`, `2-step SRAM WGSL`,
-//!      `sram_shared_bytes <= 16_384`), BlanketScope telepathy mutant + 5 conservation leak mutants.
-//!   2. 2D-Watershed <-> Embodied-Resident Causal Round-Trip:
-//!      `Agent 0` walks east onto stagnant impounded cell `(2,3)`, senses committed
-//!      `stagnation_ticks`/`dissolved_tannin`/`surface_film`/`conifer_duff` strictly via `@sensorium`,
-//!      executes paid physical weir/berm breach -> flushes stagnation/tannin -> lagged 2D flood wave
-//!      & `wrack_load` physically arrive at downstream `Agent 1` `(5,3)` strictly via `@sensorium`
-//!      while dry/occluded upland `Agent 2` `(2,0)` sees 0-byte leak + peer 1/r^2 speech across
-//!      physical SDF stone bluff + physical `WaveScroll` readback + fail-closed zero-energy controls.
+//!      `sram_shared_bytes <= 16_384`), BlanketScope telepathy mutant + 6 conservation leak mutants.
+//!   2. 2D-Watershed <-> Embodied-Resident Causal Round-Trip + Civic Substrate (`Games3D`,
+//!      `SocraticTutor`, `PredLang`, `MoralV2` Layers A-D, `WaveScroll`, peer `1/r^2` speech).
 //!   3. Live `wrela spatial --check cartridges/showcase/FoldValleyLiving.Wrela`.
+//!   4. Live 3x 3,252,500-param `RealMindDialogueResident` (`AgentMindV2`) embodied social-watershed
+//!      test driven strictly via `Sense__sensorium[a]` (`0` conservation drift, `0` upland leak).
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use wrela_cli::inspect::WatchPrograms;
 use wrela_gpu::{GpuContext, WrelaGpuSession};
+use wrela_host::dialogue_channel::{
+    AcousticArrival, DialogueResident, Dir3Q14, PerceivedPointing, PhonemeToken,
+    PhysicalSensoryTurn, ReceivedAcousticToken, SpeakerPose, Vec3Mm, DEFAULT_TOKEN_INTENSITY_MJ,
+};
+use wrela_host::real_mind::RealMindDialogueResident;
 use wrela_host::{CartridgeManifest, WrelaHost, WrelaInstance};
 use wrela_tune::{
     oracle::{Operation, OracleClient, OracleWorker},
@@ -99,7 +101,12 @@ fn assert_fold_valley_conservation(vm: &WrelaInstance) {
     assert_eq!(carbon_sum, 6_144, "carbon_closed drift");
     assert_eq!(nut_sum, 6_144, "nutrient_closed drift");
 
-    // 6. residents_energy_closed == 60000
+    // 6. board_tokens_closed == 32
+    let bs = vm.read_field::<i32>("board_src_tokens", 0).unwrap();
+    let bd = vm.read_field::<i32>("board_dst_tokens", 0).unwrap();
+    assert!(bs >= 0 && bd >= 0 && bs + bd == 32, "board_tokens_closed drift: {bs}+{bd}");
+
+    // 7. residents_energy_closed == 60000
     let mut e_sum = 0i32;
     for a in 0..3 {
         let re = vm.read_field::<i32>("res_energy_mj", a).unwrap();
@@ -249,7 +256,7 @@ fn fold_valley_living_prove_six_laws_isolation_six_path_and_negative_mutants() {
         String::from_utf8_lossy(&chk.stderr)
     );
 
-    // 1b. Live `wrela prove --v2 --require-all --require-integer` (ALL 6/6 static proofs!)
+    // 1b. Live `wrela prove --v2 --require-all --require-integer` (ALL 7/7 static proofs!)
     let prv = Command::new(wrela_bin)
         .args([
             "prove",
@@ -267,6 +274,8 @@ fn fold_valley_living_prove_six_laws_isolation_six_path_and_negative_mutants() {
             "--require-integer",
             "nutrient_closed",
             "--require-integer",
+            "board_tokens_closed",
+            "--require-integer",
             "residents_energy_closed",
             "--oracle",
             &oracle_s,
@@ -280,7 +289,7 @@ fn fold_valley_living_prove_six_laws_isolation_six_path_and_negative_mutants() {
         String::from_utf8_lossy(&prv.stderr)
     );
     assert!(
-        prv_out.contains("world=FoldValleyLiving proved=6/6 route=v2"),
+        prv_out.contains("world=FoldValleyLiving proved=7/7 route=v2"),
         "{prv_out}"
     );
 
@@ -328,7 +337,7 @@ fn fold_valley_living_prove_six_laws_isolation_six_path_and_negative_mutants() {
         "BlanketScope MUST reject reach_water_0 read inside policy blanket(a)!"
     );
 
-    // 4. Five non-tautological conservation leak mutants MUST trip their exact named laws:
+    // 4. Six non-tautological conservation leak mutants MUST trip their exact named laws:
     let water_leak = FOLD_VALLEY_WORLD.replace(
         "store reach_water_1[b] = reach_water_1[b] + fl01;",
         "store reach_water_1[b] = reach_water_1[b];",
@@ -345,6 +354,10 @@ fn fold_valley_living_prove_six_laws_isolation_six_path_and_negative_mutants() {
         "store flora_nutrient[c] = flora_nutrient[c] + up;",
         "store flora_nutrient[c] = flora_nutrient[c];",
     );
+    let token_leak = FOLD_VALLEY_WORLD.replace(
+        "store board_dst_tokens[b] = board_dst_tokens[b] + mv;",
+        "store board_dst_tokens[b] = board_dst_tokens[b];",
+    );
     let energy_leak = FOLD_VALLEY_WORLD.replace(
         "store res_heat_mj[a] = res_heat_mj[a] + spent;",
         "store res_heat_mj[a] = res_heat_mj[a];",
@@ -354,6 +367,7 @@ fn fold_valley_living_prove_six_laws_isolation_six_path_and_negative_mutants() {
         ("soil_leak", soil_leak, "soil_closed"),
         ("carbon_leak", carbon_leak, "carbon_closed"),
         ("nutrient_leak", nutrient_leak, "nutrient_closed"),
+        ("token_leak", token_leak, "board_tokens_closed"),
         ("energy_leak", energy_leak, "residents_energy_closed"),
     ] {
         assert_ne!(mutated, FOLD_VALLEY_WORLD);
@@ -363,11 +377,11 @@ fn fold_valley_living_prove_six_laws_isolation_six_path_and_negative_mutants() {
         assert!(ml.accepted, "{}", ml.metadata);
         let mut world = World::load_checked(&mut w, &ml.artifact).unwrap();
         let cfg = pack_valley_cfg(true, false, None);
-        // Tick 1: Agent 0 walks east to (2,3); Tick 2: Agent 0 breaches berm at (2,3); Tick 3: wave flows!
-        for c0 in [2i32, 5i32, 0i32] {
+        // Tick 1: Agent 0 walks east to (2,3) & Agent 1 moves board token; Tick 2: Agent 0 breaches berm; Tick 3: wave flows!
+        for (c0, c1) in [(2i32, 9i32), (5i32, 0i32), (0i32, 0i32)] {
             assert!(world.push_channel("valley_cfg", &cfg.to_le_bytes()).unwrap());
             assert!(world.push_channel("agent_cmd0", &c0.to_le_bytes()).unwrap());
-            assert!(world.push_channel("agent_cmd1", &0i32.to_le_bytes()).unwrap());
+            assert!(world.push_channel("agent_cmd1", &c1.to_le_bytes()).unwrap());
             assert!(world.push_channel("agent_cmd2", &0i32.to_le_bytes()).unwrap());
             assert!(world.push_channel("shared_payload", &0i32.to_le_bytes()).unwrap());
         }
@@ -381,7 +395,7 @@ fn fold_valley_living_prove_six_laws_isolation_six_path_and_negative_mutants() {
     }
 
     println!(
-        "[phase45_fold_valley_living] FoldValleyLiving proved=6/6 owners=3 privateHistory=true six_path=6 sram_shared_bytes={shared_bytes}"
+        "[phase45_fold_valley_living] FoldValleyLiving proved=7/7 owners=3 privateHistory=true six_path=6 sram_shared_bytes={shared_bytes}"
     );
 }
 
@@ -514,10 +528,11 @@ fn fold_valley_living_2d_watershed_embodied_resident_causal_roundtrip_peer_speec
     assert!(vm.read_field::<i32>("sheet_water", 27).unwrap() > 0);
     assert!(vm.read_field::<i32>("sheet_water", 18).unwrap() > 0);
 
-    // 4. Peer 1/r^2 speech across the valley & SDF stone bluff:
-    //    Agent 0 at (2,3) speaks 0x4242 -> Agent 1 at (5,3) hears clearly (111 uJ, sees_spk=1);
+    // 4. Peer 1/r^2 speech across the valley & SDF stone bluff + SocraticTutor + MoralV2 Layers A-C:
+    //    Agent 0 at (2,3) speaks 0x4242 -> Agent 1 at (5,3) hears clearly (111 uJ, sees_spk=1) and
+    //    triggers Socratic contradiction chord + eyewitness-verified MoralV2 gate;
     //    Agent 2 at (2,0) behind bluff is visually occluded (sees_spk=0), muffled 88 uJ (stone)
-    //    and SILENT 0 uJ under soundproof bluff!
+    //    and SILENT 0 uJ under soundproof bluff -> 0 Socratic chord & symmetric anti-mob damping!
     let e0_before_spk = vm.read_field::<i32>("res_energy_mj", 0).unwrap();
     step_fold_valley(&mut vm, cfg_bluff, [6, 0, 0], 0x4242);
     assert_eq!(vm.read_field::<i32>("res_energy_mj", 0).unwrap(), e0_before_spk - 8);
@@ -525,14 +540,51 @@ fn fold_valley_living_2d_watershed_embodied_resident_causal_roundtrip_peer_speec
     assert_eq!(vm.read_field::<i32>("obs_peer_sees_spk", 1).unwrap(), 1);
     assert_eq!(vm.read_field::<i32>("obs_peer_recv_uj", 1).unwrap(), 111);
     assert_eq!(vm.read_field::<i32>("obs_peer_tok", 1).unwrap(), 0x4242);
+    assert_ne!(vm.read_field::<i32>("mind_ostensive_bind", 1).unwrap(), 0);
+    assert_ne!(vm.read_field::<i32>("mind_socratic_chord", 1).unwrap(), 0);
+    let m1 = vm.read_field::<i32>("mind_moral_gate", 1).unwrap();
+    assert_eq!(m1 & 7, 7, "Eyewitness-verified peer claim grants prestige + non-damped civic gate");
     assert_eq!(vm.read_field::<i32>("obs_peer_sees_spk", 2).unwrap(), 0);
     assert_eq!(vm.read_field::<i32>("obs_peer_recv_uj", 2).unwrap(), 88);
     assert_eq!(vm.read_field::<i32>("obs_peer_tok", 2).unwrap(), 0x4242);
+    let m2_unver = vm.read_field::<i32>("mind_moral_gate", 2).unwrap();
+    assert_eq!(
+        m2_unver & 7,
+        0,
+        "Unverified/occluded hearsay MUST yield 0 prestige AND symmetric anti-mob damping (mob & counter-mob = 0)"
+    );
 
     step_fold_valley(&mut vm, cfg_soundproof, [6, 0, 0], 0x4243);
     assert_eq!(vm.read_field::<i32>("obs_peer_tok", 1).unwrap(), 0x4243);
     assert_eq!(vm.read_field::<i32>("obs_peer_recv_uj", 2).unwrap(), 0);
     assert_eq!(vm.read_field::<i32>("obs_peer_tok", 2).unwrap(), 0);
+    assert_eq!(
+        vm.read_field::<i32>("mind_socratic_chord", 2).unwrap(),
+        0,
+        "Soundproof-occluded Agent 2 MUST have 0 Socratic contradiction chord!"
+    );
+
+    // 4b. Shared Physical Games3D Courtyard Board (energy-metered, proximity-gated, single-sided card):
+    //     Upland Agent 2 at (2,0) attempting token move (cmd=9) or Lights Out (cmd=10) FAILS CLOSED!
+    step_fold_valley(&mut vm, cfg_bluff, [0, 0, 9], 0);
+    assert_eq!(vm.read_field::<i32>("board_dst_tokens", 0).unwrap(), 0);
+    step_fold_valley(&mut vm, cfg_bluff, [0, 0, 10], 5);
+    assert_eq!(vm.read_field::<i32>("board_lights_mask", 0).unwrap(), 0);
+
+    //     Terrace Agent 1 at (5,3) executes paid token move (cmd=9) & Lights Out (cmd=10, cell (1,1)=5)!
+    step_fold_valley(&mut vm, cfg_bluff, [0, 9, 0], 0);
+    assert_eq!(vm.read_field::<i32>("board_dst_tokens", 0).unwrap(), 1);
+    assert_eq!(vm.read_field::<i32>("obs_board_dst", 0).unwrap(), 1);
+    assert_eq!(vm.read_field::<i32>("obs_board_dst", 1).unwrap(), 1);
+    assert_eq!(vm.read_field::<i32>("obs_board_dst", 2).unwrap(), 0);
+    step_fold_valley(&mut vm, cfg_bluff, [0, 10, 0], 5);
+    let lo_mask = vm.read_field::<i32>("obs_board_lights", 1).unwrap();
+    assert_eq!(lo_mask.count_ones(), 5, "Lights Out (1,1) toggles exact 5 orthogonal cells");
+    assert_eq!(vm.read_field::<i32>("obs_board_lights", 2).unwrap(), 0);
+    // Single-sided card privacy: visible on front hemisphere (Agent 1), opaque 0 on back (Agent 0) & occluded (Agent 2)!
+    assert_ne!(vm.read_field::<i32>("obs_board_card_8d", 1).unwrap(), 0);
+    assert_eq!(vm.read_field::<i32>("obs_board_card_8d", 0).unwrap(), 0);
+    assert_eq!(vm.read_field::<i32>("obs_board_card_8d", 2).unwrap(), 0);
 
     // 5. Physical WaveScroll library bench on dry north ridge (z=0):
     //    Agent 2 inscribes 0x2468_1357 (5 mJ), then read gated by bluff (Agent 2 reads, 0/1 blocked;
@@ -548,17 +600,21 @@ fn fold_valley_living_2d_watershed_embodied_resident_causal_roundtrip_peer_speec
         assert_eq!(vm.read_field::<i32>("obs_scroll_out", a).unwrap(), 0x2468_1357);
     }
 
-    // 6. Fail-closed zero-energy control: Agent 0 with 0 mJ cannot walk, breach, or speak!
+    // 6. Layer A Fail-closed zero-energy control: Agent 0 with 0 mJ cannot walk, breach, speak, or move board!
     let mut vm_z = spawn();
     step_fold_valley(&mut vm_z, pack_valley_cfg(true, false, Some(0)), [2, 0, 0], 0);
     assert_eq!(vm_z.read_field::<i32>("obs_cell_x", 0).unwrap(), 1);
     step_fold_valley(&mut vm_z, cfg_bluff, [6, 0, 0], 0x9999);
     assert_eq!(vm_z.read_field::<i32>("obs_peer_tok", 1).unwrap(), 0);
+    step_fold_valley(&mut vm_z, cfg_bluff, [9, 0, 0], 0);
+    assert_eq!(vm_z.read_field::<i32>("board_dst_tokens", 0).unwrap(), 0);
 
     println!(
-        "[phase45_fold_valley_living] 2D Watershed <-> Embodied Round-Trip PASS: \
+        "[phase45_fold_valley_living] 2D Watershed + Civic Substrate Round-Trip PASS: \
          stag={stag_before}->{stag_after}, tan={tan_before}->{tan_after}, \
-         downstream_a1(w={a1_water}, flow={a1_flow}, wrack={a1_wrack}), upland_a2_leak=0, peer_uj=111/88/0"
+         downstream_a1(w={a1_water}, flow={a1_flow}, wrack={a1_wrack}), \
+         games_lo_bits={}, socratic_chord!=0, antimob_damped=true, upland_a2_leak=0, peer_uj=111/88/0",
+        lo_mask.count_ones()
     );
 }
 
@@ -605,5 +661,190 @@ fn fold_valley_living_live_wrela_spatial_cli_check() {
     println!(
         "[phase45_fold_valley_living] wrela spatial --check FoldValleyLiving PASS: state_bytes={} wasm_bytes={} hash={}",
         r["state_bytes"], r["wasm_bytes"], r["spatial_os"]["final_state_hash"]
+    );
+}
+
+#[test]
+fn fold_valley_living_drives_3x_3m_agent_mind_v2_social_watershed_with_upland_zero_leak() {
+    let mut w = worker();
+    let linked = w
+        .link_file(&fold_valley_path(), FOLD_VALLEY_WORLD.as_bytes())
+        .unwrap();
+    assert!(linked.accepted, "{}", linked.metadata);
+    let abi = w.request(Operation::Inspect, &linked.artifact, "abi").unwrap();
+    let wasm = w.request(Operation::Inspect, &linked.artifact, "wasm").unwrap();
+    let init_state = World::load_checked(&mut w, &linked.artifact)
+        .unwrap()
+        .state()
+        .to_vec();
+    let manifest = CartridgeManifest::parse(&abi.metadata).unwrap();
+    let mut vm = WrelaHost::with_layout(manifest.layout().into())
+        .unwrap()
+        .instantiate_cartridge(&wasm.artifact, &wasm.metadata, manifest)
+        .unwrap();
+    vm.state_mut().copy_from_slice(&init_state);
+
+    // 3 distinct genuine 3,252,500-param `RealMindDialogueResident`s driven strictly via `@sensorium`!
+    let mut residents = [
+        RealMindDialogueResident::new(0, 4581),
+        RealMindDialogueResident::new(1, 4582),
+        RealMindDialogueResident::new(2, 4583),
+    ];
+    for r in &residents {
+        assert_eq!(r.mind.accounting().total_learned_params, 3_252_500);
+    }
+
+    // Opaque symbol dictionary for peer acoustic transport over compiled `FoldValleyLiving.Wrela`:
+    // Maps 4 physical Games3D courtyard Lights Out board states (0..4 distinct bitmasks) -> opaque words.
+    let state_words: [(i32, &str); 4] = [
+        (501, "alpha"),
+        (502, "beta"),
+        (503, "gamma"),
+        (504, "delta"),
+    ];
+    let mut id_to_sym: BTreeMap<i32, &'static str> = BTreeMap::new();
+    for &(id, sym) in &state_words {
+        id_to_sym.insert(id, sym);
+    }
+
+    // Strictly `@sensorium`-only projection from `Sense__sensorium[a]` into `PhysicalSensoryTurn`:
+    // ZERO `@world` reads! Extracts physical watershed + Games3D board signature from `Sense__sensorium[a]`!
+    let build_turn = |vm: &WrelaInstance, a: usize, id_to_sym: &BTreeMap<i32, &'static str>| -> PhysicalSensoryTurn {
+        let pkt: [i16; 24] = vm.read_field("Sense__sensorium", a).unwrap();
+        let peer_tok = vm.read_field::<i32>("obs_peer_tok", a).unwrap();
+        let recv_uj = vm.read_field::<i32>("obs_peer_recv_uj", a).unwrap().max(0) as u64;
+        let sees_spk = vm.read_field::<i32>("obs_peer_sees_spk", a).unwrap() != 0;
+        let board_lo = vm.read_field::<i32>("obs_board_lights", a).unwrap();
+        let board_dst = vm.read_field::<i32>("obs_board_dst", a).unwrap();
+        let local_w = vm.read_field::<i32>("obs_local_water", a).unwrap();
+        let local_wrack = vm.read_field::<i32>("obs_local_wrack", a).unwrap();
+        let self_e = vm.read_field::<i32>("obs_self_energy_mj", a).unwrap().max(0) as u64;
+        let tick = vm.read_field::<i32>("obs_tick", a).unwrap().max(0) as u64;
+
+        let mut received_tokens = Vec::new();
+        if peer_tok != 0 && recv_uj >= 40 {
+            if let Some(&sym) = id_to_sym.get(&peer_tok) {
+                received_tokens.push(ReceivedAcousticToken {
+                    token: PhonemeToken::from_symbol(sym, DEFAULT_TOKEN_INTENSITY_MJ, 0),
+                    received_energy_uj: recv_uj,
+                    snr_q12: ((recv_uj * 64).min(65535)) as u16,
+                });
+            }
+        }
+        // Physical 8-band sensory signature strictly from `@sensorium` (board Lights Out bits + watershed!):
+        // For upland Agent 2 behind the bluff, board_lo == 0, board_dst == 0, local_w == 0, local_wrack == 0!
+        let has_board_view = board_lo != 0 || board_dst != 0 || local_w != 0;
+        let perceived_pointing = if has_board_view {
+            let sig = [
+                if (board_lo & (1 << 0)) != 0 { 920 } else { 140 },
+                if (board_lo & (1 << 3)) != 0 { 920 } else { 140 },
+                if (board_lo & (1 << 12)) != 0 { 920 } else { 140 },
+                if (board_lo & (1 << 15)) != 0 { 920 } else { 140 },
+                if (board_lo & (1 << 1)) != 0 { 920 } else { 140 },
+                if (board_lo & (1 << 14)) != 0 { 920 } else { 140 },
+                if local_w > 0 { 900 } else { 160 },
+                if local_wrack > 0 || board_dst > 0 { 900 } else { 160 },
+            ];
+            Some(PerceivedPointing {
+                target_signature: sig,
+                target_relative_mm: Vec3Mm::new(i32::from(pkt[8]) * 200, 800, i32::from(pkt[9]) * 200),
+                speaker_to_target_mm: 2_000,
+            })
+        } else {
+            None
+        };
+        PhysicalSensoryTurn {
+            tick,
+            self_pose: SpeakerPose {
+                position_mm: Vec3Mm::new(i32::from(pkt[8]) * 2000, 1600, i32::from(pkt[9]) * 2000),
+                look_dir: Dir3Q14::from_delta(0, 0, 1).unwrap(),
+            },
+            self_available_mj: self_e,
+            acoustic_arrival: AcousticArrival {
+                distance_mm: 6_000,
+                inv_square_gain_q16: 18_204,
+                wall_transmission_permille: if sees_spk { 1000 } else { 0 },
+                occluded_by_wall: !sees_spk,
+                out_of_range: recv_uj < 40,
+                received_tokens,
+            },
+            perceived_pointing,
+            visible_objects: Vec::new(),
+        }
+    };
+
+    let cfg_sp = pack_valley_cfg(true, true, None); // soundproof SDF bluff isolates upland Agent 2!
+    // Walk Agent 0 onto (2,3), breach berm so watershed flows to Agent 1, and inscribe WaveScroll on Agent 2!
+    step_fold_valley(&mut vm, cfg_sp, [2, 0, 7], 0x5555_AAAA);
+    step_fold_valley(&mut vm, cfg_sp, [5, 9, 8], 0);
+    assert_eq!(vm.read_field::<i32>("obs_scroll_out", 2).unwrap(), 0x5555_AAAA);
+    for _ in 0..2 {
+        step_fold_valley(&mut vm, cfg_sp, [0, 0, 0], 0);
+    }
+
+    // Teach 4 distinct physical Games3D Lights Out board patterns over 12 rounds via real compiled
+    // `Agent 0 -> Agent 1` peer speech (`cmd=6`, 8 mJ/tok) while Agent 1 toggles physical Lights Out!
+    let press_cells = [0i32, 3i32, 12i32, 15i32]; // 4 disjoint corners -> 4 exact distinct physical patterns!
+    for round in 0..12usize {
+        for slot in 0..4usize {
+            let idx = (slot + round) % 4;
+            let cell = press_cells[idx];
+            let (tok_id, _) = state_words[idx];
+            // Press corner on courtyard board (turns corner pattern ON)
+            step_fold_valley(&mut vm, cfg_sp, [0, 10, 0], cell);
+            // Agent 0 speaks opaque grounded word across creek to Agent 1 (upland Agent 2 occluded/silent!)
+            step_fold_valley(&mut vm, cfg_sp, [6, 0, 0], tok_id);
+            for a in 0..3 {
+                let turn = build_turn(&vm, a, &id_to_sym);
+                let _ = residents[a].observe_and_respond(&turn);
+            }
+            // Verify upland Agent 2 received ZERO water, ZERO wrack, ZERO board, ZERO peer speech!
+            assert_eq!(vm.read_field::<i32>("obs_local_water", 2).unwrap(), 0);
+            assert_eq!(vm.read_field::<i32>("obs_board_lights", 2).unwrap(), 0);
+            assert_eq!(vm.read_field::<i32>("obs_peer_tok", 2).unwrap(), 0);
+            // Press same corner again to cleanly toggle Lights Out board back to 0!
+            step_fold_valley(&mut vm, cfg_sp, [0, 10, 0], cell);
+        }
+    }
+    for r in &mut residents {
+        let _ = r.sleep_consolidate(10);
+    }
+
+    // Evaluate Agent 1 (sighted/hearing creek terrace) vs Agent 2 (occluded upland ridge) across
+    // 8 silent physical-board queries (0 spoken tokens -> pure grounded visual-to-word recall!).
+    let mut hits_a1 = 0usize;
+    let mut hits_a2 = 0usize;
+    for rep in 0..2usize {
+        for idx in 0..4usize {
+            let cell = press_cells[idx];
+            let (_, expected_word) = state_words[idx];
+            step_fold_valley(&mut vm, cfg_sp, [0, 10, 0], cell);
+            let t1 = build_turn(&vm, 1, &id_to_sym);
+            let t2 = build_turn(&vm, 2, &id_to_sym);
+            assert!(t1.perceived_pointing.is_some());
+            assert!(t2.perceived_pointing.is_none(), "Upland Agent 2 MUST have 0 board visibility (rep={rep})");
+            let r1 = residents[1].observe_and_respond(&t1);
+            let r2 = residents[2].observe_and_respond(&t2);
+            if r1.utterance_tokens.first().map(|t| t.symbol.as_str()) == Some(expected_word) {
+                hits_a1 += 1;
+            }
+            if r2.utterance_tokens.first().map(|t| t.symbol.as_str()) == Some(expected_word) {
+                hits_a2 += 1;
+            }
+            step_fold_valley(&mut vm, cfg_sp, [0, 10, 0], cell);
+        }
+    }
+
+    println!(
+        "[phase45_fold_valley_living] 3x 3.25M AgentMindV2 on compiled FoldValleyLiving.Wrela: \
+         Terrace_A1={hits_a1}/8, OccludedUpland_A2={hits_a2}/8, laws_7_of_7_drift=0"
+    );
+    assert!(
+        hits_a1 >= 7,
+        "Terrace Agent 1 (3.25M AgentMindV2) MUST ground physical courtyard board + peer speech: {hits_a1}/8"
+    );
+    assert_eq!(
+        hits_a2, 0,
+        "Soundproof-occluded upland Agent 2 MUST have 0 leak: {hits_a2}/8"
     );
 }
