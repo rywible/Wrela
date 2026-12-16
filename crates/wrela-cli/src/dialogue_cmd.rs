@@ -917,15 +917,34 @@ fn run_village_self_check(
     }
 }
 
+fn format_byte_latent_summary(
+    bl: &wrela_web::dialogue_server::ByteLatentTelemetryDto,
+) -> String {
+    if !bl.has_byte_latent {
+        return String::new();
+    }
+    let comp_x100 = (u64::from(bl.chunk_compression_q8) * 100) / 256;
+    format!(
+        " | byte_latent(params={}, eps={}, cites={}, comp={}.{:02}x, gap={}, drafts={})",
+        bl.byte_params,
+        bl.journal_episodes,
+        bl.library_citations,
+        comp_x100 / 100,
+        comp_x100 % 100,
+        bl.last_epistemic_gap_q12,
+        bl.last_drafts_used
+    )
+}
+
 fn print_repl_help() {
     println!(
         "=== Wrela Village Dialogue REPL (3 Embodied AgentMindV2 Residents, Zero Templates) ===\n\
          Commands:\n\
-           <words>                    Non-echo conversational query (ZERO weight/vocab mutation)\n\
-           /talk <1..3 words>         Non-echo conversational query using last /point if active\n\
-           /ask [0..26] <1..3 words>  Non-echo grounded Q&A (e.g. /ask 0 ask_attr | /ask ask_zone)\n\
+           <words>                    Non-echo conversational query (multi-word raw bytes on WMIND03; ZERO weight/vocab/journal mutation)\n\
+           /talk <words>              Non-echo conversational query using last /point if active\n\
+           /ask [0..26] <words>       Non-echo grounded Q&A (e.g. /ask 0 ask_attr | /ask what do you see)\n\
            /query <0..26> [words]     Silent or spoken non-echo pointing query (zero weight update)\n\
-           /teach <0..26> <words>     Explicit ostensive teaching (Online E-Prop weight update)\n\
+           /teach <0..26> <words>     Explicit ostensive teaching (Online E-Prop / sensorium update)\n\
            /point <0..26>             Point at gallery artifact <id> and inspect dual-LOS\n\
            /zone <name>               Walk to: courtyard | hearth | terrace | alcove | doorway\n\
            /move <x_dm> <z_dm>        Walk to exact decimetre coordinates (e.g. /move -90 10)\n\
@@ -939,9 +958,9 @@ fn print_repl_help() {
            /rulebook [page]           Shortcut to Physical 3D Chess Rulebook WaveScroll (vol 2)\n\
            /sleep [ticks] [res_id]    Run Sleep Integer-Muon / ParAD BPTT consolidation\n\
            /scroll read | write <n>   Read or inscribe physical WaveScroll shelf in Library Alcove\n\
-           /save [dir]                Save CRC32-verified .wmind checkpoints for all 3 residents\n\
+           /save [dir]                Save CRC32-verified .wmind (WMIND01/02/03) checkpoints\n\
            /load [dir]                Reload .wmind checkpoints from disk\n\
-           /state                     Show positions, energy ledgers (0 drift), and resident info\n\
+           /state                     Show positions, energy ledgers (0 drift), KBank & ByteLatent telemetry\n\
            /help                      Show this help\n\
            /quit                      Exit cleanly (use /save [dir] or --autosave to persist)"
     );
@@ -1012,8 +1031,9 @@ fn run_interactive_repl(addr: SocketAddr, auto_save_dir: Option<&Path>) {
             );
             for c in &v.checkpoints {
                 let kb_labels: Vec<&str> = c.kbank_concepts.iter().map(|k| k.label.as_str()).collect();
+                let bl_str = format_byte_latent_summary(&c.byte_latent);
                 println!(
-                    "  Resident {} ({}) | loaded={} | vocab={} | turns={} | sleep={} | kbank={}(tensions={}, {:?}) | hash={}",
+                    "  Resident {} ({}) | loaded={} | vocab={} | turns={} | sleep={} | kbank={}(tensions={}, {:?}){} | hash={}",
                     c.resident_id,
                     c.resident_name,
                     c.loaded_from_disk,
@@ -1023,6 +1043,7 @@ fn run_interactive_repl(addr: SocketAddr, auto_save_dir: Option<&Path>) {
                     c.kbank_active_concepts,
                     c.kbank_unresolved_tensions,
                     kb_labels,
+                    bl_str,
                     c.state_hash_hex
                 );
             }
@@ -1084,8 +1105,11 @@ fn run_interactive_repl(addr: SocketAddr, auto_save_dir: Option<&Path>) {
                             } else {
                                 "kbank=0".to_string()
                             };
+                            let bl_str = ckpt
+                                .map(|c| format_byte_latent_summary(&c.byte_latent))
+                                .unwrap_or_default();
                             println!(
-                                "  [{}] {} @ {:?} mm | energy={} mJ (drift={}) | sleep={} | assoc={} | {} | last=\"{}\"",
+                                "  [{}] {} @ {:?} mm | energy={} mJ (drift={}) | sleep={} | assoc={} | {}{} | last=\"{}\"",
                                 r.resident_id,
                                 r.name,
                                 r.position_mm,
@@ -1094,6 +1118,7 @@ fn run_interactive_repl(addr: SocketAddr, auto_save_dir: Option<&Path>) {
                                 r.sleep_cycles,
                                 r.learned_associations_count,
                                 kb_str,
+                                bl_str,
                                 r.last_utterance_transcript
                             );
                         }
@@ -1648,8 +1673,9 @@ fn run_interactive_repl(addr: SocketAddr, auto_save_dir: Option<&Path>) {
                     if let Ok(cp) = serde_json::from_str::<CheckpointResponse>(&body) {
                         println!("Loaded {} checkpoints from {}:", cp.checkpoints.len(), cp.dir);
                         for c in &cp.checkpoints {
+                            let bl_str = format_byte_latent_summary(&c.byte_latent);
                             println!(
-                                "  [{}] {} (vocab={}, turns={}, sleep={}, kbank={}, tensions={}, hash={})",
+                                "  [{}] {} (vocab={}, turns={}, sleep={}, kbank={}, tensions={}{}, hash={})",
                                 c.resident_id,
                                 c.resident_name,
                                 c.heard_vocab_size,
@@ -1657,6 +1683,7 @@ fn run_interactive_repl(addr: SocketAddr, auto_save_dir: Option<&Path>) {
                                 c.sleep_cycles,
                                 c.kbank_active_concepts,
                                 c.kbank_unresolved_tensions,
+                                bl_str,
                                 c.state_hash_hex
                             );
                         }
