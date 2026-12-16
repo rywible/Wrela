@@ -1,3 +1,11 @@
+//! **QUARANTINED AC8 ANALYTICAL MICRO-SIMULATOR (Rule #214 / #220)**:
+//! This module is a quarantined 64-tile Rust analytical micro-simulator built strictly to
+//! measure R9 causal-horizon lookahead and low-cadence plasticity DRAM bounds pending
+//! graduation onto real compiled `.Wrela` tile-horizon execution + `wrela-gpu::mind_gpu`.
+//! Do NOT treat this standalone loop as a production `.Wrela` world or an AC8 completion claim;
+//! for production Phase 44 execution on real compiled `.Wrela` cartridges see
+//! `wrela_cli::spatial_runtime`.
+//!
 //! Phase 44 / AC8 Next Decisive Experiment (#196):
 //! 1. **Sufficient Cross-Tile Event-Horizon Bounds (`AsyncHorizonExecutor`)**:
 //!    Eliminates lockstep global window barriers and speculative cross-tile rollbacks by
