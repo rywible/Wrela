@@ -1,10 +1,16 @@
-// Phase 43 M14 AC9 Unified Living Valley World (`ValleyFrontier.Wrela`).
-// Unifies astronomy (Planet + Sky), M9 hydrology/ecology/Palubicki (WorldRegions + Botany),
-// conserved watermill hydraulics (MillHydraulics), and all 5 physical cultural/knowledge wings
-// (Knowledge + Library3D + Museum3D + Gallery2D + Games3D) inside ONE checked, statically-proved
-// `.Wrela` world with BlanketScope isolation (`privateHistory: true`) and 6-path bit-exact parity.
+// Phase 43 M15 AC9 Unified Living Valley World (`ValleyFrontier.Wrela`).
+// Unifies all 13 Frontier std modules in ONE checked, statically-proved `.Wrela` world:
+//   - Astronomy & Planetary Physics: Planet, Sky, Atmosphere, Ocean, Geodynamics
+//   - M9 Watershed Hydrology, Water Quality & Palubicki Botany: WorldRegions, Botany
+//   - Conserved Watermill Hydraulics & Lagged Dye Tracer: MillHydraulics
+//   - All 5 Physical Cultural & Knowledge Wings: Knowledge, Library3D, Museum3D, Gallery2D, Games3D
+// Certifies 6/6 static conservation laws (`wrela prove --v2 --require-all --require-integer`),
+// BlanketScope isolation (`privateHistory: true`), and 6-path bit-exact parity (`sram <= 16384 B`).
 import "std/planet.Wrela" as Planet;
 import "std/sky.Wrela" as Sky;
+import "std/atmosphere.Wrela" as Atmosphere;
+import "std/ocean.Wrela" as Ocean;
+import "std/geodynamics.Wrela" as Geodynamics;
 import "std/world_regions.Wrela" as Regions;
 import "std/botany.Wrela" as Botany;
 import "std/mill_hydraulics.Wrela" as Mill;
@@ -22,12 +28,19 @@ world ValleyFrontier {
   // Input channels:
   //   env_ctrl: bit 0 = lunar_eclipse_on;
   //             bits 1..6 = solar_phase_offset (0..63);
-  //             bit 7 = mill_gate_open (0=low 8/tick, 1=open 32/tick);
+  //             bit 7 = mill_gate_open (gate aperture ONLY: 0=low 8/tick, 1=wide 32/tick);
   //             bit 8 = card_front_facing (1=front hemisphere, 0=opaque back);
-  //             bit 9 = museum_license_cc0 (1=CC0 admitted, 0=unlicensed rejected).
-  //   agent_cmd: 0=rest, 1=read_scroll, 2=inscribe_scroll, 3=tap_museum,
-  //              4=draw_slate, 5=move_game_token, 6=lights_out_press, 7=sokoban_push.
-  //   agent_arg: integer payload (scroll word / museum art_id / stroke bit / puzzle coords).
+  //             bit 9 = museum_license_cc0 (1=CC0 admitted, 0=unlicensed rejected);
+  //             bit 10 = volcanic_erupt_on (1=active vent, 0=sealed chamber);
+  //             bits 11..12 = spring_feed_mode (0=steady 32, 1=drought 0, 2=baseflow 8, 3=surge 48);
+  //             bits 13..14 = storage_cap_mode (0=480, 1=96, 2=240, 3=640 headpond cap);
+  //             bits 15..16 = restriction_mode (0=open, 1=shut/impounded 0, 2=half-orifice, 3=head-weir);
+  //             bit 17 = cosmetic_banner_flip (irrelevant visual correlate flippable at eval).
+  //   agent_cmd: -1=autonomous policy (`mind_intent_cmd`),
+  //              0=rest, 1=read_scroll, 2=inscribe_scroll, 3=tap_museum,
+  //              4=draw_slate, 5=move_game_token, 6=lights_out_press, 7=sokoban_push,
+  //              8=inject_dye_tracer (paid 2 mJ), 9=gate_pulse_test (paid 2 mJ).
+  //   agent_arg: integer payload (scroll word / museum art_id / stroke bit / puzzle coords / dye qty).
   channel env_ctrl[cap: 8] : i32 @input;
   channel agent_cmd[cap: 8] : i32 @input;
   channel agent_arg[cap: 8] : i32 @input;
@@ -38,25 +51,33 @@ world ValleyFrontier {
   field world_tick[Patch] : i32 = 0 @world;
   field ctrl_latched[Agent] : i32 = 0 @world;
   field cmd_latched[Agent] : i32 = 0 @world;
+  field effective_cmd[Agent] : i32 = 0 @world;
   field arg_latched[Agent] : i32 = 0 @world;
 
-  // --- Astronomy (Planet + Sky) ---
+  // --- Planetary Astronomy, Ocean Tides & Atmosphere Telemetry ---
   field gravity_mm_s2[Patch] : i32 = 9820 @world;
   field horizon_m[Patch] : i32 = 4500 @world;
   field insolation_q8[Patch] : i32 = 256 @world;
   field eclipse_trans_q8[Patch] : i32 = 256 @world;
+  field ocean_tidal_head[Patch] : i32 = 0 @world;
+  field ocean_coastal_flux[Patch] : i32 = 0 @world;
+  field last_orographic_rain[Patch] : i32 = 0 @world;
+  field last_surface_evap[Patch] : i32 = 0 @world;
 
-  // --- Conserved Valley Hydrology & Mill Water Ledger (statically proved == 12000) ---
-  field spring_water[Patch] : i32 = 11496 @world;
+  // --- Conserved Planetary Water + Atmosphere Vapour Ledger (statically proved == 12000) ---
+  field spring_water[Patch] : i32 = 11456 @world;
+  field atmos_vapour[Patch] : i32 = 40 @world;
   field headpond_water[Patch] : i32 = 480 @world;
   field channel_water[Patch] : i32 = 8 @world;
   field race_water[Patch] : i32 = 16 @world;
   field tailrace_water[Patch] : i32 = 0 @world;
   field spillway_water[Patch] : i32 = 0 @world;
+  field pending_rain[Patch] : i32 = 0 @world;
   field pending_inflow[Patch] : i32 = 0 @world;
   field pending_spill[Patch] : i32 = 0 @world;
   field pending_q_gate[Patch] : i32 = 0 @world;
   field pending_to_race[Patch] : i32 = 0 @world;
+  field pending_evap[Patch] : i32 = 0 @world;
   field pending_drain[Patch] : i32 = 0 @world;
   field last_gate_flow[Patch] : i32 = 8 @world;
   field wheel_rpm_q8[Patch] : i32 = 256 @world;
@@ -64,6 +85,31 @@ world ValleyFrontier {
   // --- Conserved Mill Grain -> Flour Ledger (statically proved == 4000) ---
   field grain_hopper_g[Patch] : i32 = 4000 @world;
   field flour_milled_g[Patch] : i32 = 0 @world;
+
+  // --- Conserved Geodynamics Volcanic Tephra Stratigraphy Ledger (statically proved == 200) ---
+  field magma_tag[Patch] : i32 = 200 @world;
+  field airborne_tag[Patch] : i32 = 0 @world;
+  field landed_tag[Patch] : i32 = 0 @world;
+  field buried_tag[Patch] : i32 = 0 @world;
+  field pending_erupt[Patch] : i32 = 0 @world;
+  field pending_settle[Patch] : i32 = 0 @world;
+  field pending_bury[Patch] : i32 = 0 @world;
+
+  // --- Conserved Lagged Hydrodynamic Dye Tracer Ledger (statically proved == 100) ---
+  field dye_bottle[Patch] : i32 = 100 @world;
+  field headpond_dye[Patch] : i32 = 0 @world;
+  field channel_dye[Patch] : i32 = 0 @world;
+  field race_dye[Patch] : i32 = 0 @world;
+  field tailrace_dye[Patch] : i32 = 0 @world;
+  field pending_dye_inj[Patch] : i32 = 0 @world;
+  field pending_dye_hp_ch[Patch] : i32 = 0 @world;
+  field pending_dye_ch_rc[Patch] : i32 = 0 @world;
+  field pending_dye_rc_tr[Patch] : i32 = 0 @world;
+  field hp_dye_credit[Patch] : i32 = 0 @world;
+  field ch_dye_credit[Patch] : i32 = 0 @world;
+  field rc_dye_credit[Patch] : i32 = 0 @world;
+  field gate_handle_state[Patch] : i32 = 0 @world;
+  field banner_color_state[Patch] : i32 = 0 @world;
 
   // --- M9 Committed Water Quality, Shore Grade & Palubicki Botany ---
   field creek_flow_speed[Patch] : i32 = 0 @world;
@@ -107,11 +153,22 @@ world ValleyFrontier {
   // --- Strictly Permitted BlanketScope Observation Packet (@sensorium) ---
   field obs_packet[Agent] : leech24 = 0 @sensorium;
   field obs_insolation[Agent] : i32 = 256 @sensorium;
+  field obs_ocean_tide[Agent] : i32 = 0 @sensorium;
+  field obs_coastal_flux[Agent] : i32 = 0 @sensorium;
+  field obs_orographic_rain[Agent] : i32 = 0 @sensorium;
+  field obs_buried_tephra[Agent] : i32 = 0 @sensorium;
   field obs_rpm_q8[Agent] : i32 = 256 @sensorium;
   field obs_flour_g[Agent] : i32 = 0 @sensorium;
+  field obs_flow_speed[Agent] : i32 = 0 @sensorium;
+  field obs_stagnation[Agent] : i32 = 0 @sensorium;
   field obs_tannin[Agent] : i32 = 0 @sensorium;
+  field obs_surface_film[Agent] : i32 = 0 @sensorium;
   field obs_duff[Agent] : i32 = 12 @sensorium;
   field obs_crown_dna[Agent] : i32 = 0 @sensorium;
+  field obs_gate_handle[Agent] : i32 = 0 @sensorium;
+  field obs_banner_color[Agent] : i32 = 0 @sensorium;
+  field obs_race_dye[Agent] : i32 = 0 @sensorium;
+  field obs_tailrace_dye[Agent] : i32 = 0 @sensorium;
   field obs_scroll_out[Agent] : i32 = 0 @sensorium;
   field obs_museum_wave[Agent] : i32 = 0 @sensorium;
   field obs_gallery_marks[Agent] : i32 = 0 @sensorium;
@@ -122,6 +179,7 @@ world ValleyFrontier {
   field obs_sokoban_mask[Agent] : i32 = 32 @sensorium;
   field obs_board_dst[Agent] : i32 = 0 @sensorium;
   field obs_energy_mj[Agent] : i32 = 4000 @sensorium;
+  field obs_last_cmd[Agent] : i32 = 0 @sensorium;
   field obs_tick[Agent] : i32 = 0 @sensorium;
 
   // --- Private Resident Cognitive State (@mind + @actuator, mutated strictly inside blanket(a)) ---
@@ -151,15 +209,17 @@ world ValleyFrontier {
   }
 
   // 2. Stage embodied resident action tariff & SDF raymarch.
+  //    When `agent_cmd < 0`, executes the resident's own autonomous `@actuator mind_intent_cmd[a]`
+  //    (making paid `cmd=9` / `cmd=8` legally reachable via `policy -> paid action -> observation`).
   dynamics step_body @fast (locality: 0, rewind: none) {
     for a: Agent {
-      let cmd = cmd_latched[a];
+      let cmd = if cmd_latched[a] < 0 { mind_intent_cmd[a] } else { cmd_latched[a] };
       let req = if cmd == 0 { 1 } else {
         if cmd == 1 { 2 } else {
           if cmd == 2 { 5 } else {
             if cmd == 3 { 4 } else {
               if cmd == 4 { 2 } else {
-                if cmd >= 5 && cmd <= 7 { 2 } else { 0 }
+                if cmd >= 5 && cmd <= 9 { 2 } else { 0 }
               }
             }
           }
@@ -168,6 +228,7 @@ world ValleyFrontier {
       let can_pay = req > 0 && energy_mj[a] >= req;
       let spent = if can_pay { req } else { 0 };
       let ac = if can_pay && cmd == 3 { 2 } else { 0 };
+      store effective_cmd[a] = cmd;
       store pending_spent_mj[a] = spent;
       store pending_ac_mj[a] = ac;
       store action_paid_mj[a] = spent;
@@ -195,12 +256,12 @@ world ValleyFrontier {
     }
   }
 
-  // 3a. Step astronomy, M9 ecology/hydrology, mill flow staging, and cultural wings.
+  // 3a. Step planetary astronomy/ocean/atmosphere/geodynamics, M9 ecology/hydrology, mill, and culture.
   dynamics step_valley @fast (locality: 0, rewind: none) {
     for pt: Patch {
       let a = patch_agent[pt];
       let ctrl = ctrl_latched[a];
-      let cmd = cmd_latched[a];
+      let cmd = effective_cmd[a];
       let arg = arg_latched[a];
       let paid = action_paid_mj[a];
       let tick = world_tick[pt];
@@ -220,29 +281,99 @@ world ValleyFrontier {
       let grav = Planet__gravity_mm_s2(120);
       let hor = Planet__horizon_m(170);
 
+      // Ocean Tides (Ocean): lunar + solar tidal head & coastal exchange flux.
+      let tide = Ocean__tidal_head(200, 0, 160, mx, my, mz, if lunar_on != 0 { 24 } else { 0 }, sx, sy, sz, 11);
+      let c_flux = Ocean__face_exchange(100, 500, tide, 100, 500, 0);
+
+      // Atmosphere (Atmosphere): orographic condensation rain & solar surface evaporation.
+      let rain = Atmosphere__orographic_rain(atmos_vapour[pt], 180, 100, insol);
+      let vap_after_rain = atmos_vapour[pt] - rain;
+
       // Mill & Valley Hydrology staging (transfers execute strictly in account_water & account_grain).
+      // Independent physical controls: spring_feed_mode (bits 11..12), storage_cap_mode (bits 13..14),
+      // restriction_mode (bits 15..16), mill_gate_open (bit 7), cosmetic_banner_flip (bit 17).
       let gate_open = ((ctrl >> 7) & 1) != 0;
-      let inflow = clamp(if gate_open { 32 } else { 8 }, 0, spring_water[pt]);
-      let hp1 = headpond_water[pt] + inflow;
-      let hp_cap = Mill__headpond_high_cap();
+      let feed_mode = (ctrl >> 11) & 3;
+      let cap_mode = (ctrl >> 13) & 3;
+      let restr_mode = (ctrl >> 15) & 3;
+      let banner_col = (ctrl >> 17) & 1;
+
+      let feed_req = if feed_mode == 0 { 32 } else {
+        if feed_mode == 1 { 0 } else {
+          if feed_mode == 2 { 8 } else { 48 }
+        }
+      };
+      let inflow = clamp(feed_req, 0, spring_water[pt]);
+      let hp1 = headpond_water[pt] + rain + inflow;
+      let hp_cap = if cap_mode == 0 { Mill__headpond_high_cap() } else {
+        if cap_mode == 1 { 96 } else {
+          if cap_mode == 2 { 240 } else { 640 }
+        }
+      };
       let spill = clamp(hp1 - hp_cap, 0, hp1);
       let hp2 = hp1 - spill;
-      let q_gate = clamp(Mill__step_gate_flow(gate_open, hp2), 0, hp2);
+
+      let base_gate = Mill__step_gate_flow(gate_open, hp2);
+      let pulse_bonus = if cmd == 9 && paid >= 2 && restr_mode != 1 { 16 } else { 0 };
+      let q_gate_raw = if restr_mode == 1 {
+        0
+      } else {
+        if restr_mode == 2 {
+          min(base_gate + pulse_bonus, if gate_open { 16 } else { 4 })
+        } else {
+          if restr_mode == 3 {
+            if hp2 > 0 { clamp((hp2 >> 4) + pulse_bonus, 1, if gate_open { 32 } else { 8 }) } else { 0 }
+          } else {
+            base_gate + pulse_bonus
+          }
+        }
+      };
+      let q_gate = clamp(q_gate_raw, 0, hp2);
       let ch1 = channel_water[pt] + q_gate;
-      let to_race = clamp(q_gate, 0, ch1);
-      let rc1 = race_water[pt] + to_race;
+      let flume_cap = (if gate_open { 32 } else { 8 }) + pulse_bonus;
+      let to_race = if restr_mode == 1 { 0 } else { clamp(ch1, 0, flume_cap) };
+      let rc_before = race_water[pt];
+      let rc1 = rc_before + to_race;
+      let evap = Atmosphere__surface_evap(rc1, vap_after_rain, insol);
+      let rc_after_evap = rc1 - evap;
       let target_rc = min(to_race * 2, Mill__race_target_cap());
-      let drain = clamp(rc1 - target_rc, 0, rc1);
+      let drain = if restr_mode == 1 {
+        0
+      } else {
+        clamp(rc_after_evap - target_rc, 0, rc_after_evap)
+      };
+      let rc_after = rc_after_evap - drain;
 
-      // M9 Committed Water Quality & Palubicki/Pipe-Model Botany coupled to gate flow & insolation.
-      let c_word = if gate_open { Regions__velocity_word(12, 0) } else { Regions__velocity_word(0, 0) };
-      let spd = Regions__flow_speed(c_word, if gate_open { q_gate } else { 1 }, if gate_open { drain } else { 1 });
-      let stag = Regions__next_stagnation(creek_stagnation[pt], race_water[pt], spd);
-      let tan = Regions__next_tannin(creek_tannin[pt], race_water[pt], spd, stag, 4, bank_conifer_duff[pt], 1);
-      let film = Regions__next_surface_film(creek_surface_film[pt], race_water[pt], spd, stag, tan);
-      let shore = Regions__pack_shore_grade(race_water[pt], 48, spd, 120, 64, 3, bank_conifer_duff[pt]);
+      // Lagged conserved dye tracer advection strictly coupled to committed water flux.
+      let dye_inj = if cmd == 8 && paid >= 2 { clamp(arg, 1, min(20, dye_bottle[pt])) } else { 0 };
+      let dye_hp_ch = Regions__sediment_carry_units(headpond_dye[pt], q_gate, max(1, hp2), hp_dye_credit[pt]);
+      let next_hp_dc = Regions__sediment_carry_next_credit(headpond_dye[pt], q_gate, max(1, hp2), hp_dye_credit[pt]);
+      let dye_ch_rc = Regions__sediment_carry_units(channel_dye[pt], to_race, max(1, ch1), ch_dye_credit[pt]);
+      let next_ch_dc = Regions__sediment_carry_next_credit(channel_dye[pt], to_race, max(1, ch1), ch_dye_credit[pt]);
+      let dye_rc_tr = Regions__sediment_carry_units(race_dye[pt], drain, max(1, rc_after_evap), rc_dye_credit[pt]);
+      let next_rc_dc = Regions__sediment_carry_next_credit(race_dye[pt], drain, max(1, rc_after_evap), rc_dye_credit[pt]);
 
-      let inund = Botany__next_inundation(bank_inundation[pt], race_water[pt], spd);
+      // Geodynamics (Geodynamics): volcanic tephra eruption, gravitational settling, and rain burial.
+      let erupt_on = (ctrl >> 10) & 1;
+      let erupt = Geodynamics__erupt_inject(magma_tag[pt], erupt_on, tick);
+      let settle = Geodynamics__ash_settle(airborne_tag[pt] + erupt);
+      let bury = Geodynamics__ash_bury(landed_tag[pt] + settle, rain);
+
+      // M9 Committed Water Quality & Palubicki/Pipe-Model Botany strictly from committed flux & volume:
+      // ZERO phantom velocity when dry or shut; stagnation strictly from exchange/volume!
+      let east_disp = Regions__displacement(drain, 0, to_race, 0, rc_before, rc_after);
+      let c_word = Regions__velocity_word(east_disp, 0);
+      let spd = if rc_before == 0 && rc_after == 0 {
+        0
+      } else {
+        Regions__flow_speed(c_word, to_race, drain)
+      };
+      let stag = Regions__next_stagnation_exchange(creek_stagnation[pt], rc_after, to_race, drain);
+      let tan = Regions__next_tannin(creek_tannin[pt], rc_after, spd, stag, 4, bank_conifer_duff[pt], 1);
+      let film = Regions__next_surface_film(creek_surface_film[pt], rc_after, spd, stag, tan);
+      let shore = Regions__pack_shore_grade(rc_after, 48, spd, 120, 64, 3, bank_conifer_duff[pt]);
+
+      let inund = Botany__next_inundation(bank_inundation[pt], rc_after, spd);
       let duff = Botany__next_conifer_duff(bank_conifer_duff[pt], 3, 2, 2, spd, 4);
       let roots = Botany__exposed_root_index(8, duff, 2, 32);
       let dna = Botany__pack_watershed_crown_dna(12, 36, insol, inund, 2, -1, 5, true);
@@ -282,13 +413,31 @@ world ValleyFrontier {
       store horizon_m[pt] = hor;
       store insolation_q8[pt] = insol;
       store eclipse_trans_q8[pt] = etrans;
+      store ocean_tidal_head[pt] = tide;
+      store ocean_coastal_flux[pt] = c_flux;
+      store last_orographic_rain[pt] = rain;
+      store last_surface_evap[pt] = evap;
+      store pending_rain[pt] = rain;
       store pending_inflow[pt] = inflow;
       store pending_spill[pt] = spill;
       store pending_q_gate[pt] = q_gate;
       store pending_to_race[pt] = to_race;
+      store pending_evap[pt] = evap;
       store pending_drain[pt] = drain;
+      store pending_erupt[pt] = erupt;
+      store pending_settle[pt] = settle;
+      store pending_bury[pt] = bury;
+      store pending_dye_inj[pt] = dye_inj;
+      store pending_dye_hp_ch[pt] = dye_hp_ch;
+      store pending_dye_ch_rc[pt] = dye_ch_rc;
+      store pending_dye_rc_tr[pt] = dye_rc_tr;
+      store hp_dye_credit[pt] = next_hp_dc;
+      store ch_dye_credit[pt] = next_ch_dc;
+      store rc_dye_credit[pt] = next_rc_dc;
+      store gate_handle_state[pt] = if gate_open { 1 } else { 0 };
+      store banner_color_state[pt] = banner_col;
       store last_gate_flow[pt] = q_gate;
-      store wheel_rpm_q8[pt] = Mill__wheel_rpm_q8(q_gate);
+      store wheel_rpm_q8[pt] = Mill__wheel_rpm_q8(to_race);
       store creek_flow_speed[pt] = spd;
       store creek_stagnation[pt] = stag;
       store creek_tannin[pt] = tan;
@@ -312,9 +461,12 @@ world ValleyFrontier {
     }
   }
 
-  // 3b. Statically proved conserved water ledger (`valley_water_closed == 12000`).
+  // 3b. Statically proved conserved water + atmospheric vapour ledger (`valley_water_closed == 12000`).
   dynamics account_water @fast (locality: 0, rewind: none) {
     for pt: Patch {
+      let rain = clamp(pending_rain[pt], 0, atmos_vapour[pt]);
+      store atmos_vapour[pt] = atmos_vapour[pt] - rain;
+      store headpond_water[pt] = headpond_water[pt] + rain;
       let inflow = clamp(pending_inflow[pt], 0, spring_water[pt]);
       store spring_water[pt] = spring_water[pt] - inflow;
       store headpond_water[pt] = headpond_water[pt] + inflow;
@@ -327,6 +479,9 @@ world ValleyFrontier {
       let to_race = clamp(pending_to_race[pt], 0, channel_water[pt]);
       store channel_water[pt] = channel_water[pt] - to_race;
       store race_water[pt] = race_water[pt] + to_race;
+      let evap = clamp(pending_evap[pt], 0, race_water[pt]);
+      store race_water[pt] = race_water[pt] - evap;
+      store atmos_vapour[pt] = atmos_vapour[pt] + evap;
       let drain = clamp(pending_drain[pt], 0, race_water[pt]);
       store race_water[pt] = race_water[pt] - drain;
       store tailrace_water[pt] = tailrace_water[pt] + drain;
@@ -336,13 +491,46 @@ world ValleyFrontier {
   // 3c. Statically proved conserved grain -> flour ledger (`valley_grain_closed == 4000`).
   dynamics account_grain @fast (locality: 0, rewind: none) {
     for pt: Patch {
-      let milled = clamp(pending_q_gate[pt] >> 1, 0, grain_hopper_g[pt]);
+      let milled = clamp(pending_to_race[pt] >> 1, 0, grain_hopper_g[pt]);
       store grain_hopper_g[pt] = grain_hopper_g[pt] - milled;
       store flour_milled_g[pt] = flour_milled_g[pt] + milled;
     }
   }
 
-  // 3d. Statically proved conserved physical tabletop game token ledger (`valley_tokens_closed == 32`).
+  // 3d. Statically proved conserved volcanic tephra stratigraphy ledger (`valley_tephra_closed == 200`).
+  dynamics account_tephra @fast (locality: 0, rewind: none) {
+    for pt: Patch {
+      let er = clamp(pending_erupt[pt], 0, magma_tag[pt]);
+      store magma_tag[pt] = magma_tag[pt] - er;
+      store airborne_tag[pt] = airborne_tag[pt] + er;
+      let st_ash = clamp(pending_settle[pt], 0, airborne_tag[pt]);
+      store airborne_tag[pt] = airborne_tag[pt] - st_ash;
+      store landed_tag[pt] = landed_tag[pt] + st_ash;
+      let bu = clamp(pending_bury[pt], 0, landed_tag[pt]);
+      store landed_tag[pt] = landed_tag[pt] - bu;
+      store buried_tag[pt] = buried_tag[pt] + bu;
+    }
+  }
+
+  // 3e. Statically proved conserved hydrodynamic dye tracer ledger (`valley_dye_closed == 100`).
+  dynamics account_dye @fast (locality: 0, rewind: none) {
+    for pt: Patch {
+      let d_rc_tr = clamp(pending_dye_rc_tr[pt], 0, race_dye[pt]);
+      store race_dye[pt] = race_dye[pt] - d_rc_tr;
+      store tailrace_dye[pt] = tailrace_dye[pt] + d_rc_tr;
+      let d_ch_rc = clamp(pending_dye_ch_rc[pt], 0, channel_dye[pt]);
+      store channel_dye[pt] = channel_dye[pt] - d_ch_rc;
+      store race_dye[pt] = race_dye[pt] + d_ch_rc;
+      let d_hp_ch = clamp(pending_dye_hp_ch[pt], 0, headpond_dye[pt]);
+      store headpond_dye[pt] = headpond_dye[pt] - d_hp_ch;
+      store channel_dye[pt] = channel_dye[pt] + d_hp_ch;
+      let d_inj = clamp(pending_dye_inj[pt], 0, dye_bottle[pt]);
+      store dye_bottle[pt] = dye_bottle[pt] - d_inj;
+      store headpond_dye[pt] = headpond_dye[pt] + d_inj;
+    }
+  }
+
+  // 3f. Statically proved conserved physical tabletop game token ledger (`valley_tokens_closed == 32`).
   dynamics account_tokens @fast (locality: 0, rewind: none) {
     for pt: Patch {
       let mv = clamp(pending_tok_move[pt], 0, board_src_tokens[pt]);
@@ -356,23 +544,34 @@ world ValleyFrontier {
     for a: Agent {
       let pt = agent_patch[a];
       let lu = hall_luma[a];
-      let rd_ok = if cmd_latched[a] == 1 && action_paid_mj[a] >= 2 { 1 } else { 0 };
+      let rd_ok = if effective_cmd[a] == 1 && action_paid_mj[a] >= 2 { 1 } else { 0 };
       let emitted_scroll = Lib3D__shelf_brick_read_8d(
         scroll_word[pt], 0, 1, 0, rd_ok, 0, 0, 0, 0);
 
       store obs_packet[a] = pack24(
         lo16(lane8(lu, 0)), lo16(lane8(lu, 1)), lo16(lane8(lu, 2)), lo16(lane8(lu, 3)),
         lo16(lane8(lu, 4)), lo16(lane8(lu, 5)), lo16(lane8(lu, 6)), lo16(lane8(lu, 7)),
-        lo16(insolation_q8[pt]), lo16(eclipse_trans_q8[pt]), lo16(wheel_rpm_q8[pt]), lo16(creek_tannin[pt]),
-        lo16(creek_surface_film[pt]), lo16(bank_conifer_duff[pt]), lo16(bank_exposed_roots[pt]), lo16(creek_flow_speed[pt]),
+        lo16(insolation_q8[pt]), lo16(ocean_tidal_head[pt]), lo16(wheel_rpm_q8[pt]), lo16(creek_tannin[pt]),
+        lo16(creek_surface_film[pt]), lo16(last_orographic_rain[pt]), lo16(buried_tag[pt]), lo16(creek_flow_speed[pt]),
         lo16(museum_wave_8d[pt] & 32767), lo16(gallery_modality[pt]), lo16(gallery_slate_marks[pt] & 32767), lo16(games_card_8d[pt] & 32767),
         lo16(games_lights_mask[pt]), lo16(games_sokoban_mask[pt]), lo16(board_dst_tokens[pt]), lo16(energy_mj[a]));
       store obs_insolation[a] = insolation_q8[pt];
+      store obs_ocean_tide[a] = ocean_tidal_head[pt];
+      store obs_coastal_flux[a] = ocean_coastal_flux[pt];
+      store obs_orographic_rain[a] = last_orographic_rain[pt];
+      store obs_buried_tephra[a] = buried_tag[pt];
       store obs_rpm_q8[a] = wheel_rpm_q8[pt];
       store obs_flour_g[a] = flour_milled_g[pt];
+      store obs_flow_speed[a] = creek_flow_speed[pt];
+      store obs_stagnation[a] = creek_stagnation[pt];
       store obs_tannin[a] = creek_tannin[pt];
+      store obs_surface_film[a] = creek_surface_film[pt];
       store obs_duff[a] = bank_conifer_duff[pt];
       store obs_crown_dna[a] = bank_crown_dna[pt];
+      store obs_gate_handle[a] = gate_handle_state[pt];
+      store obs_banner_color[a] = banner_color_state[pt];
+      store obs_race_dye[a] = race_dye[pt];
+      store obs_tailrace_dye[a] = tailrace_dye[pt];
       store obs_scroll_out[a] = emitted_scroll;
       store obs_museum_wave[a] = museum_wave_8d[pt];
       store obs_gallery_marks[a] = gallery_slate_marks[pt];
@@ -383,32 +582,58 @@ world ValleyFrontier {
       store obs_sokoban_mask[a] = games_sokoban_mask[pt];
       store obs_board_dst[a] = board_dst_tokens[pt];
       store obs_energy_mj[a] = energy_mj[a];
+      store obs_last_cmd[a] = effective_cmd[a];
       store obs_tick[a] = world_tick[pt];
     }
   }
 
   // 5. Strictly isolated BlanketScope resident policy (reads ONLY @sensorium + @mind).
+  //    Autonomously selects paid `cmd=9` (`gate_pulse_test`, 2 mJ) when low/ambiguous flow is
+  //    observed and energy permits, closing `policy -> paid action -> observation` with zero scripting!
   dynamics policy @fast blanket(a) (locality: 0, rewind: none) {
     for a: Agent {
       let pkt = obs_packet[a];
-      let w_mix = ((mind_world_digest[a] * 31) ^ (lane24(pkt, 8) + lane24(pkt, 10) + obs_tannin[a] + obs_duff[a])) & 2147483647;
+      let w_mix = ((mind_world_digest[a] * 31) ^ (lane24(pkt, 8) + lane24(pkt, 9) + lane24(pkt, 10) + obs_tannin[a] + obs_buried_tephra[a])) & 2147483647;
       let c_mix = ((mind_culture_digest[a] * 31) ^ (obs_scroll_out[a] + obs_museum_wave[a] + obs_gallery_marks[a] + obs_card_8d[a])) & 2147483647;
+      let next_cmd = if obs_energy_mj[a] < 2 {
+        0
+      } else {
+        if obs_rpm_q8[a] > 0 && obs_rpm_q8[a] <= 768 && mind_ticks_seen[a] < 16 {
+          9
+        } else {
+          if obs_insolation[a] < 64 {
+            1
+          } else {
+            if obs_rpm_q8[a] < 512 { 3 } else { 5 }
+          }
+        }
+      };
       store mind_world_digest[a] = w_mix;
       store mind_culture_digest[a] = c_mix;
       store mind_ticks_seen[a] = mind_ticks_seen[a] + 1;
-      store mind_intent_cmd[a] = if obs_insolation[a] < 64 { 1 } else { if obs_rpm_q8[a] < 512 { 3 } else { 5 } };
+      store mind_intent_cmd[a] = next_cmd;
     }
   }
 
-  // --- 4 Statically Proved Nonnegative Conservation Laws (`wrela prove --v2 --require-all`) ---
+  // --- 6 Statically Proved Nonnegative Conservation Laws (`wrela prove --v2 --require-all`) ---
   law valley_water_closed {
     reduce(+, 0, for pt: Patch =>
-      spring_water[pt] + headpond_water[pt] + channel_water[pt] +
+      spring_water[pt] + atmos_vapour[pt] + headpond_water[pt] + channel_water[pt] +
       race_water[pt] + tailrace_water[pt] + spillway_water[pt]) == 12000;
   }
 
   law valley_grain_closed {
     reduce(+, 0, for pt: Patch => grain_hopper_g[pt] + flour_milled_g[pt]) == 4000;
+  }
+
+  law valley_tephra_closed {
+    reduce(+, 0, for pt: Patch =>
+      magma_tag[pt] + airborne_tag[pt] + landed_tag[pt] + buried_tag[pt]) == 200;
+  }
+
+  law valley_dye_closed {
+    reduce(+, 0, for pt: Patch =>
+      dye_bottle[pt] + headpond_dye[pt] + channel_dye[pt] + race_dye[pt] + tailrace_dye[pt]) == 100;
   }
 
   law valley_tokens_closed {
