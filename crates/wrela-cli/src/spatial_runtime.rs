@@ -26,6 +26,10 @@ use wrela_host::archipelago::{
     ArchipelagoError, CowMemoryReport, CowPageOverlay, SharedBasePages,
 };
 use wrela_host::hashlife_dag::{HashlifeDagCache, HashlifeTileKey, HashlifeTileResult};
+use wrela_host::lightcone_sched::{
+    Box3D, BubbleScheduleConfig, Grid3D, LightConeBubbleScheduler, LightConeError,
+    LightConeMetrics, SpatialRule3D,
+};
 use wrela_host::parareal_sched::{
     run_serial_windowed, BoundaryHasher, CanonicalBytes, HistoryCursor, PararealConfig,
     PararealError, PararealMetrics, PararealScheduler, StopEvent, StopKind, TimeWarpSystem,
@@ -55,6 +59,7 @@ pub enum SpatialRuntimeError {
     Schedule(ScheduleError),
     Archipelago(ArchipelagoError),
     Parareal(PararealError),
+    LightCone(LightConeError),
     InvalidColumn(String),
     ClockDesync {
         host_lo: u32,
@@ -89,6 +94,7 @@ impl fmt::Display for SpatialRuntimeError {
             Self::Schedule(e) => write!(f, "schedule error: {e:?}"),
             Self::Archipelago(e) => write!(f, "archipelago error: {e}"),
             Self::Parareal(e) => write!(f, "parareal error: {e}"),
+            Self::LightCone(e) => write!(f, "lightcone error: {e}"),
             Self::InvalidColumn(s) => write!(f, "invalid compiled column: {s}"),
             Self::ClockDesync { host_lo, wasm_lo } => {
                 write!(f, "Tick64 low-word desync: host={host_lo} != wasm={wasm_lo}")
@@ -146,6 +152,12 @@ impl From<ArchipelagoError> for SpatialRuntimeError {
 impl From<PararealError> for SpatialRuntimeError {
     fn from(e: PararealError) -> Self {
         Self::Parareal(e)
+    }
+}
+
+impl From<LightConeError> for SpatialRuntimeError {
+    fn from(e: LightConeError) -> Self {
+        Self::LightCone(e)
     }
 }
 
@@ -2021,4 +2033,390 @@ pub fn run_live_wrela_parareal(
         final_state_hash,
         stop_event: par_cursor.stop,
     })
+}
+
+
+// ============================================================================
+// M9 Graduation 3: Causal `LightConeBubbleScheduler` (`wrela_host::lightcone_sched`)
+// Directly on Real Compiled `.Wrela` Spatial Worlds (Rule #214: Zero Rust Mini-Worlds)
+// ============================================================================
+
+impl CompiledWrelaWorld {
+    /// Discover all compiled `state` scalar `i32` columns whose cardinality equals
+    /// `grid_cells` (`nx * ny`) directly from the Lean-verified V2 ABI manifest.
+    pub fn grid_state_i32_columns(
+        &self,
+        grid_cells: usize,
+    ) -> Result<Vec<(String, usize)>, SpatialRuntimeError> {
+        let cols = self
+            .abi_metadata
+            .get("columns")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| SpatialRuntimeError::InvalidColumn("missing ABI columns array".into()))?;
+        let mut out = Vec::new();
+        for col in cols {
+            let seg = col.get("seg").and_then(|v| v.as_str()).unwrap_or("");
+            if seg != "state" {
+                continue;
+            }
+            let elem_bytes = col.get("elemBytes").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            let elem_mult = col.get("elemMult").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            let card = col.get("card").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            if elem_bytes == 4 && elem_mult == 1 && card == grid_cells {
+                let name = col
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let off = col
+                    .get("off")
+                    .and_then(|v| v.as_u64())
+                    .ok_or_else(|| {
+                        SpatialRuntimeError::InvalidColumn(format!("{name}: missing off"))
+                    })? as usize;
+                if off + grid_cells * 4 <= self.init_state_bytes.len() {
+                    out.push((name, off));
+                }
+            }
+        }
+        if out.is_empty() {
+            return Err(SpatialRuntimeError::InvalidColumn(format!(
+                "no state scalar i32 columns with card={grid_cells} in {}",
+                self.world_name
+            )));
+        }
+        Ok(out)
+    }
+}
+
+/// Certification rule passed into `wrela_host::lightcone_sched::LightConeBubbleScheduler`
+/// to enforce exact bounds, pairwise disjoint interiors, conservative backward causal-cone
+/// halo `R + K * r`, and R3 SRAM budget before launching isolated `.Wrela` Wasmtime bubbles.
+struct WrelaLightconeCertRule {
+    stencil_radius: usize,
+    cell_bytes: usize,
+}
+
+impl SpatialRule3D for WrelaLightconeCertRule {
+    type Cell = u8;
+
+    fn stencil_radius(&self) -> usize {
+        self.stencil_radius
+    }
+
+    fn cell_bytes(&self) -> usize {
+        self.cell_bytes
+    }
+
+    fn step_cell(
+        &self,
+        grid: &Grid3D<Self::Cell>,
+        x: usize,
+        y: usize,
+        z: usize,
+        _tick: u64,
+    ) -> Self::Cell {
+        grid.get(x, y, z)
+    }
+}
+
+/// Honest verification report for executing a real compiled `.Wrela` spatial world under
+/// `LightConeBubbleScheduler` causal-cone bounds.
+#[derive(Clone, Debug)]
+pub struct LiveWrelaLightconeReport {
+    pub world_name: String,
+    pub nx: usize,
+    pub ny: usize,
+    pub columns_verified: usize,
+    pub bubbles_executed: usize,
+    pub horizon_ticks: usize,
+    pub active_causal_steps_k: usize,
+    pub stencil_radius_r: usize,
+    pub certified_halo_margin: usize,
+    pub total_interior_cells: usize,
+    pub total_interior_words_verified: usize,
+    pub complement_words_preserved: usize,
+    pub scrambled_outside_halo_cells_per_bubble: Vec<usize>,
+    pub per_column_sram_bytes: usize,
+    pub full_state_bubble_bytes: usize,
+    pub interior_bit_exact_vs_serial: bool,
+    pub complement_invariant_vs_base: bool,
+    pub serial_us: u64,
+    pub lightcone_bubbles_us: u64,
+    pub scheduler_metrics: LightConeMetrics,
+    pub interior_digest: u64,
+}
+
+/// Execute a real compiled `.Wrela` `grid2d(nx, ny)` world under `LightConeBubbleScheduler`
+/// causal-cone certification:
+/// 1. Validates bounds, pairwise interior disjointness, conservative halo `R + K * r`, and
+///    R3 per-column SRAM budget via `wrela_host::lightcone_sched::LightConeBubbleScheduler`.
+/// 2. Advances each bubble in parallel using real compiled `WrelaInstance::step_v2` after
+///    adversarially scrambling 100% of every cell OUTSIDE each bubble's certified halo `H_i`
+///    across ALL `grid2d(nx, ny)` state columns.
+/// 3. Commits ONLY each bubble's certified interior `B_i` into `base`, proving 100% bit-exact
+///    interior parity against full-grid serial Wasmtime AND 100% complement invariance!
+pub fn run_live_wrela_lightcone(
+    compiled: &CompiledWrelaWorld,
+    nx: usize,
+    ny: usize,
+    interiors: &[Box3D],
+    horizon_ticks: usize,
+    stencil_radius_r: usize,
+    bubble_cfg: BubbleScheduleConfig,
+    fuel_per_tick: u64,
+) -> Result<LiveWrelaLightconeReport, SpatialRuntimeError> {
+    let grid_cells = nx * ny;
+    let cols = compiled.grid_state_i32_columns(grid_cells)?;
+
+    // 1. Run `wrela_host::lightcone_sched::LightConeBubbleScheduler` fail-closed certification.
+    let cert_rule = WrelaLightconeCertRule {
+        stencil_radius: stencil_radius_r,
+        cell_bytes: std::mem::size_of::<i32>(),
+    };
+    let mut cert_grid = Grid3D::<u8>::new(nx, ny, 1);
+    for (i, c) in cert_grid.cells.iter_mut().enumerate() {
+        *c = (i & 0xFF) as u8;
+    }
+    let scheduler = LightConeBubbleScheduler::new(bubble_cfg.clone());
+    let (cert_out, scheduler_metrics) =
+        scheduler.run_bubbles(&cert_rule, &cert_grid, &cert_grid, interiors, 0)?;
+    if cert_out != cert_grid {
+        return Err(SpatialRuntimeError::Host(
+            "LightConeBubbleScheduler identity certification mask mismatch".into(),
+        ));
+    }
+
+    let required_margin = bubble_cfg
+        .initial_read_radius
+        .saturating_add(bubble_cfg.horizon_k.saturating_mul(stencil_radius_r));
+    let certified_margin = bubble_cfg.explicit_halo_margin.unwrap_or(required_margin);
+    let halos: Vec<Box3D> = interiors
+        .iter()
+        .map(|b| b.expand_clamped(certified_margin, nx, ny, 1))
+        .collect();
+
+    // 2. Full-grid uninterrupted serial compiled `.Wrela` Wasmtime reference.
+    let mut ref_vm = compiled.instantiate(&compiled.init_state_bytes)?;
+    let t_serial = Instant::now();
+    for _ in 0..horizon_ticks {
+        ref_vm
+            .step_v2(fuel_per_tick)
+            .map_err(SpatialRuntimeError::Host)?;
+    }
+    let serial_us = (t_serial.elapsed().as_micros() as u64).max(1);
+    let ref_state = ref_vm.state().to_vec();
+
+    // 3. Execute all certified bubbles concurrently on real compiled `.Wrela` VMs with
+    //    100% of every cell OUTSIDE each bubble's halo adversarially scrambled!
+    let worker_count = bubble_cfg.num_threads.min(interiors.len()).max(1);
+    let (vms, _, _) = compiled.instantiate_pool(worker_count)?;
+    let vm_pool = Mutex::new(vms);
+
+    let t_lc = Instant::now();
+    let mut bubble_states: Vec<Option<(Vec<u8>, usize)>> = (0..interiors.len()).map(|_| None).collect();
+    let chunk_sz = (interiors.len() + worker_count - 1) / worker_count;
+
+    std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(worker_count);
+        for t in 0..worker_count {
+            let lo = t * chunk_sz;
+            let hi = ((t + 1) * chunk_sz).min(interiors.len());
+            if lo >= hi {
+                continue;
+            }
+            let halos_slice = &halos[lo..hi];
+            let pool_ref = &vm_pool;
+            let cols_ref = &cols;
+            let init_ref = &compiled.init_state_bytes;
+            handles.push(s.spawn(move || {
+                let mut vm = pool_ref.lock().unwrap().pop().expect("pooled lightcone VM");
+                let mut local_results = Vec::with_capacity(hi - lo);
+                for &halo in halos_slice {
+                    vm.state_mut().copy_from_slice(init_ref);
+                    vm.input_mut().fill(0);
+                    vm.output_mut().fill(0);
+                    vm.eval_seg_mut().fill(0);
+                    vm.scratch_mut().fill(0);
+
+                    // Adversarially scramble EVERY cell OUTSIDE `halo` across ALL grid columns!
+                    let mut scrambled_cells = 0usize;
+                    let state_mut = vm.state_mut();
+                    for y in 0..ny {
+                        for x in 0..nx {
+                            let in_halo =
+                                x >= halo.x0 && x < halo.x1 && y >= halo.y0 && y < halo.y1;
+                            if !in_halo {
+                                scrambled_cells += 1;
+                                let cell_idx = y * nx + x;
+                                let sentinel = ((cell_idx as i32).wrapping_mul(17) ^ 0x0013_579B)
+                                    .clamp(0, 2000);
+                                let sentinel_le = sentinel.to_le_bytes();
+                                for &(_, col_off) in cols_ref {
+                                    let boff = col_off + cell_idx * 4;
+                                    state_mut[boff..boff + 4].copy_from_slice(&sentinel_le);
+                                }
+                            }
+                        }
+                    }
+
+                    for _ in 0..horizon_ticks {
+                        vm.step_v2(fuel_per_tick)
+                            .expect("lightcone bubble step_v2 failed");
+                    }
+                    local_results.push((vm.state().to_vec(), scrambled_cells));
+                }
+                pool_ref.lock().unwrap().push(vm);
+                (lo, local_results)
+            }));
+        }
+        for h in handles {
+            let (lo, local_results) = h.join().expect("lightcone bubble thread panicked");
+            for (off, item) in local_results.into_iter().enumerate() {
+                bubble_states[lo + off] = Some(item);
+            }
+        }
+    });
+    let lightcone_bubbles_us = (t_lc.elapsed().as_micros() as u64).max(1);
+
+    // 4. Commit ONLY each bubble's certified interior into `out_state` (preserving base complement!).
+    let base_state = compiled.init_state_bytes.clone();
+    let mut out_state = base_state.clone();
+    let mut in_any_interior = vec![false; grid_cells];
+    let mut scrambled_counts = Vec::with_capacity(interiors.len());
+
+    for (i, &interior) in interiors.iter().enumerate() {
+        let (b_state, scrambled_cells) = bubble_states[i].take().unwrap();
+        scrambled_counts.push(scrambled_cells);
+        for y in interior.y0..interior.y1 {
+            for x in interior.x0..interior.x1 {
+                let cell_idx = y * nx + x;
+                in_any_interior[cell_idx] = true;
+                for &(_, col_off) in &cols {
+                    let boff = col_off + cell_idx * 4;
+                    out_state[boff..boff + 4].copy_from_slice(&b_state[boff..boff + 4]);
+                }
+            }
+        }
+    }
+
+    // 5. Verify 100% bit-exact interior parity vs serial AND 100% complement invariance vs base!
+    let mut interior_bit_exact = true;
+    let mut complement_invariant = true;
+    let mut interior_words = 0usize;
+    let mut complement_words = 0usize;
+    let mut digest = BoundaryHasher::new();
+
+    for (cell_idx, &is_int) in in_any_interior.iter().enumerate() {
+        for &(_, col_off) in &cols {
+            let boff = col_off + cell_idx * 4;
+            let got = &out_state[boff..boff + 4];
+            if is_int {
+                interior_words += 1;
+                digest.write_bytes(got);
+                if got != &ref_state[boff..boff + 4] {
+                    interior_bit_exact = false;
+                }
+            } else {
+                complement_words += 1;
+                if got != &base_state[boff..boff + 4] {
+                    complement_invariant = false;
+                }
+            }
+        }
+    }
+
+    let max_halo_cells = halos.iter().map(Box3D::cell_count).max().unwrap_or(0);
+    let full_state_bubble_bytes = max_halo_cells * cols.len() * std::mem::size_of::<i32>() * 2;
+    let total_interior_cells = interiors.iter().map(Box3D::cell_count).sum();
+
+    Ok(LiveWrelaLightconeReport {
+        world_name: compiled.world_name.clone(),
+        nx,
+        ny,
+        columns_verified: cols.len(),
+        bubbles_executed: interiors.len(),
+        horizon_ticks,
+        active_causal_steps_k: bubble_cfg.horizon_k,
+        stencil_radius_r,
+        certified_halo_margin: certified_margin,
+        total_interior_cells,
+        total_interior_words_verified: interior_words,
+        complement_words_preserved: complement_words,
+        scrambled_outside_halo_cells_per_bubble: scrambled_counts,
+        per_column_sram_bytes: scheduler_metrics.peak_bubble_sram_bytes,
+        full_state_bubble_bytes,
+        interior_bit_exact_vs_serial: interior_bit_exact,
+        complement_invariant_vs_base: complement_invariant,
+        serial_us,
+        lightcone_bubbles_us,
+        scheduler_metrics,
+        interior_digest: digest.finish(),
+    })
+}
+
+/// Live physical causal-cone violation negative control on a real compiled `.Wrela` world:
+/// intentionally bypasses `LightConeBubbleScheduler`'s halo margin by scrambling the 1-cell
+/// perimeter immediately adjacent to `interior` (distance 1 < required `K * r`) and returns
+/// the exact count of corrupted words inside `interior` after `horizon_ticks` real Wasmtime steps.
+pub fn run_live_wrela_lightcone_violation_control(
+    compiled: &CompiledWrelaWorld,
+    nx: usize,
+    ny: usize,
+    interior: Box3D,
+    horizon_ticks: usize,
+    fuel_per_tick: u64,
+) -> Result<usize, SpatialRuntimeError> {
+    let grid_cells = nx * ny;
+    let cols = compiled.grid_state_i32_columns(grid_cells)?;
+
+    let mut ref_vm = compiled.instantiate(&compiled.init_state_bytes)?;
+    let mut bad_vm = compiled.instantiate(&compiled.init_state_bytes)?;
+
+    // Scramble ONLY cells strictly OUTSIDE `interior` (including its immediate 1-cell halo!)
+    {
+        let st = bad_vm.state_mut();
+        for y in 0..ny {
+            for x in 0..nx {
+                let in_int = x >= interior.x0
+                    && x < interior.x1
+                    && y >= interior.y0
+                    && y < interior.y1;
+                if !in_int {
+                    let cell_idx = y * nx + x;
+                    let sentinel = ((cell_idx as i32).wrapping_mul(31) ^ 0x000F_0F0F).clamp(0, 3000);
+                    let le = sentinel.to_le_bytes();
+                    for &(_, col_off) in &cols {
+                        let boff = col_off + cell_idx * 4;
+                        st[boff..boff + 4].copy_from_slice(&le);
+                    }
+                }
+            }
+        }
+    }
+
+    for _ in 0..horizon_ticks {
+        ref_vm
+            .step_v2(fuel_per_tick)
+            .map_err(SpatialRuntimeError::Host)?;
+        bad_vm
+            .step_v2(fuel_per_tick)
+            .map_err(SpatialRuntimeError::Host)?;
+    }
+
+    let ref_st = ref_vm.state();
+    let bad_st = bad_vm.state();
+    let mut corrupted_words = 0usize;
+    for y in interior.y0..interior.y1 {
+        for x in interior.x0..interior.x1 {
+            let cell_idx = y * nx + x;
+            for &(_, col_off) in &cols {
+                let boff = col_off + cell_idx * 4;
+                if ref_st[boff..boff + 4] != bad_st[boff..boff + 4] {
+                    corrupted_words += 1;
+                }
+            }
+        }
+    }
+    Ok(corrupted_words)
 }

@@ -1,8 +1,10 @@
-//! Live `wrela spatial` CLI subcommand (Phase 44 M7):
+//! Live `wrela spatial` CLI subcommand (Phase 44 M7/M9):
 //! Runs real compiled `.Wrela` worlds through `wrela-oracle` -> `ParIR` -> `Wasmtime`
 //! exercising `HomeWorldSession` + ACID `DualSuperblock` power-loss tear/restore,
 //! `Archipelago` CoW page sharing, persistent-pool multi-core `Parareal`,
-//! `Pi5ResourceEnvelope` validation, and `wrela-flash::experiment_ledger`
+//! `Pi5ResourceEnvelope` validation, `wrela-flash::chunk_pager` (6-mineral paged crust
+//! + S6 cold slab), `wrela-flash::gutenberg_pack` (`WaveScroll`/`ShelfBrick` + bounded-RAM
+//! `LibraryPager` + E4 Zone 15 isolation), and `wrela-flash::experiment_ledger`
 //! (`DurableAuditCheckpoint`) atomic verification + tamper rejection.
 
 use std::path::{Path, PathBuf};
@@ -11,15 +13,53 @@ use wrela_cli::spatial_runtime::{
     run_live_wrela_parareal, CompiledWrelaWorld, LiveWrelaArchipelago, LiveWrelaPararealSystem,
     LiveWrelaSpatialSession, SpatialRuntimeError, WrelaCoarsePredictor, WrelaTickInput,
 };
+use wrela_flash::chunk_pager::{
+    morton3d_decode, ChunkCoord, ChunkPager, ChunkPagerError, CrustChunk, Mineral,
+};
 use wrela_flash::experiment_ledger::{
     CustodyPartition, DurableAuditCheckpoint, ExperimentManifest, LedgerError, ResourceCostLedger,
     E5_CONSECUTIVE_TRIGGER,
 };
+use wrela_flash::gutenberg_pack::{
+    content_hash_to_glyph8d, pack_library_to_cold_bank, CopyrightLicense, GutenbergCatalog,
+    GutenbergError, LibraryAccessPolicy, LibraryPager, ShelfAddress, SourceVolume,
+    SEALED_EVAL_ZONE,
+};
+use wrela_flash::{NvmeSlabStore, FLASH_SLAB_MIN_BYTES};
 use wrela_host::fnv1a_64;
 use wrela_host::parareal_sched::PararealConfig;
 use wrela_host::spatial_os::SpatialOsError;
 use wrela_host::time_schedule::Tick64;
 use wrela_tune::oracle::OracleClient;
+
+struct TempDirGuard(PathBuf);
+
+impl TempDirGuard {
+    fn new(tag: &str) -> Result<Self, String> {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "wrela_spatial_{tag}_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| format!("create temp dir {}: {e}", dir.display()))?;
+        Ok(Self(dir))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
 
 const FUEL_PER_TICK: u64 = 1_000_000_000;
 
@@ -387,22 +427,212 @@ fn run_spatial_check(cfg: &SpatialCliArgs) -> Result<serde_json::Value, String> 
         );
     }
 
-    // 7. Seal real `wrela-flash::experiment_ledger::DurableAuditCheckpoint` + tamper check.
+    // 7. Live `wrela-flash::chunk_pager`: 6-mineral paged crust extraction + S6 cold slab
+    //    round-trip + 1-bit tamper rejection anchored to compiled world fingerprint.
+    let crust_seed = compiled.world_fingerprint().max(1);
+    let crust_tick = cfg.ticks as u64;
+    let crust_coord = ChunkCoord::new(0, 0, 0, 0);
+    let mut chunk_pager = ChunkPager::new(crust_seed, 64);
+    chunk_pager.current_tick = crust_tick;
+    let (
+        crust_mined_mineral,
+        crust_digest,
+        crust_summary,
+        crust_slab_bytes,
+        crust_roundtrip_ok,
+        crust_tamper_rejected,
+    ) = {
+        let chunk = chunk_pager
+            .ensure_resident(crust_coord)
+            .map_err(|e| format!("chunk_pager ensure_resident: {e}"))?;
+        let mut target = None;
+        for m in 0..4096u16 {
+            let v = chunk.get_morton(m);
+            if v.mineral.is_solid() && v.mineral != Mineral::Bedrock {
+                let (lx, ly, lz) = morton3d_decode(m);
+                target = Some((lx, ly, lz, v.mineral));
+                break;
+            }
+        }
+        let (mx, my, mz, mined_mineral) = target
+            .ok_or_else(|| "chunk_pager crust contained no extractable solid voxel".to_string())?;
+        let mine_out = chunk
+            .mine_voxel(mx, my, mz, crust_tick)
+            .map_err(|e| format!("chunk_pager mine_voxel: {e}"))?;
+        if mine_out.mined_mineral != mined_mineral || chunk.fragments.is_empty() {
+            return Err("chunk_pager mine_voxel did not conserve extracted mineral mass".into());
+        }
+        let water_q = ((ref_state_hash & 0x1F) as u16).max(4);
+        let bio_q = (((ref_state_hash >> 8) & 0x1F) as u16).max(4);
+        chunk
+            .add_water(0, 15, 0, water_q, crust_tick)
+            .map_err(|e| format!("chunk_pager add_water: {e}"))?;
+        chunk
+            .add_biomass(0, 15, 0, bio_q, crust_tick)
+            .map_err(|e| format!("chunk_pager add_biomass: {e}"))?;
+        let _ = chunk.run_support_passes(16, crust_tick);
+        chunk.next_active_tick = crust_tick + 64;
+        let summary = chunk.restrict();
+        let digest = chunk.canonical_digest();
+
+        let sleep_cert = chunk_pager
+            .sleep_chunk(crust_coord)
+            .map_err(|e| format!("chunk_pager sleep_chunk: {e}"))?;
+        if chunk_pager.is_resident(crust_coord) || !chunk_pager.is_sleeping(crust_coord) {
+            return Err("chunk_pager sleep_chunk did not transition chunk to cold slab".into());
+        }
+        let slab = chunk_pager
+            .cold_bank
+            .get(&crust_coord)
+            .ok_or_else(|| "chunk_pager missing cold slab after sleep_chunk".to_string())?
+            .slab
+            .clone();
+        let (reloaded_chunk, reloaded_cert) = CrustChunk::decode_cold_slab(&slab)
+            .map_err(|e| format!("CrustChunk::decode_cold_slab: {e}"))?;
+        let roundtrip_ok = reloaded_cert.state_digest == sleep_cert.state_digest
+            && reloaded_chunk.canonical_digest() == digest
+            && reloaded_chunk.restrict() == summary;
+        if !roundtrip_ok {
+            return Err("chunk_pager cold slab roundtrip digest/mass mismatch".into());
+        }
+        let mut bad_slab = slab.clone();
+        bad_slab[16] ^= 0x80;
+        let tamper_rejected = matches!(
+            CrustChunk::decode_cold_slab(&bad_slab),
+            Err(ChunkPagerError::ChecksumMismatch { .. }) | Err(ChunkPagerError::CorruptSlab(_))
+        );
+        if !tamper_rejected {
+            return Err("chunk_pager failed to reject 1-bit cold slab tamper".into());
+        }
+        (
+            format!("{mined_mineral:?}"),
+            digest,
+            summary,
+            slab.len(),
+            roundtrip_ok,
+            tamper_rejected,
+        )
+    };
+
+    // 8. Live `wrela-flash::gutenberg_pack`: physical `WaveScroll`/`ShelfBrick` inscription
+    //    + bounded-RAM `LibraryPager` + E4 Zone 15 isolation + 1-bit tamper rejection.
+    let lib_dir = TempDirGuard::new("gutenberg")?;
+    let scroll_text = format!(
+        "wrela spatial archive {} ticks{} hash{:016x} mineral{} water{} bio{}",
+        compiled.world_name,
+        cfg.ticks,
+        ref_state_hash,
+        crust_mined_mineral,
+        crust_summary.water_mass,
+        crust_summary.biomass
+    );
+    let volumes = vec![
+        SourceVolume {
+            volume_id: 0,
+            title: format!("{} Spatial Archive WaveScroll", compiled.world_name),
+            license: CopyrightLicense::PublicDomainGutenberg,
+            address: ShelfAddress {
+                zone: 0,
+                aisle: 0,
+                shelf: 0,
+                slot: 0,
+            },
+            representative_full_work: true,
+            pages: vec![
+                scroll_text.clone(),
+                "euclid conservation hydrology spatial os checkpoint ledger".into(),
+            ],
+        },
+        SourceVolume {
+            volume_id: 9600,
+            title: "Sealed Zone 15 Evaluation Fixture".into(),
+            license: CopyrightLicense::PublicDomainGutenberg,
+            address: ShelfAddress {
+                zone: SEALED_EVAL_ZONE,
+                aisle: 0,
+                shelf: 0,
+                slot: 0,
+            },
+            representative_full_work: false,
+            pages: vec!["sealedzonefifteen isolatedconfirm tokenalpha tokenbeta tokengamma".into()],
+        },
+    ];
+    let mut slab_store = NvmeSlabStore::open(lib_dir.path())
+        .map_err(|e| format!("NvmeSlabStore::open: {e}"))?;
+    let catalog = pack_library_to_cold_bank(&volumes, &mut slab_store, FLASH_SLAB_MIN_BYTES)
+        .map_err(|e| format!("pack_library_to_cold_bank: {e}"))?;
+    if catalog.e4_receipt.intersecting_windows != 0 {
+        return Err("gutenberg_pack E4 contamination detected between Zone 0 and Zone 15".into());
+    }
+    let vol0 = catalog
+        .find(0)
+        .ok_or_else(|| "gutenberg_pack missing volume 0".to_string())?;
+    if vol0.glyph_word != content_hash_to_glyph8d(vol0.content_hash) {
+        return Err("gutenberg_pack ShelfBrick glyph_word diverged from content_hash".into());
+    }
+    let vol0_glyph_word = vol0.glyph_word;
+    let vol0_content_hash = vol0.content_hash;
+    let cat_bytes = catalog
+        .to_bytes()
+        .map_err(|e| format!("GutenbergCatalog::to_bytes: {e}"))?;
+    let reloaded_cat = GutenbergCatalog::from_bytes(&cat_bytes)
+        .map_err(|e| format!("GutenbergCatalog::from_bytes: {e}"))?;
+    let cat_roundtrip_ok = reloaded_cat.find(0).map(|e| e.content_hash) == Some(vol0_content_hash)
+        && reloaded_cat.e4_receipt.intersecting_windows == 0;
+    if !cat_roundtrip_ok {
+        return Err("gutenberg_pack catalog binary roundtrip mismatch".into());
+    }
+    let mut bad_cat = cat_bytes.clone();
+    let cat_flip = bad_cat.len() / 2;
+    bad_cat[cat_flip] ^= 0x01;
+    let cat_tamper_rejected = GutenbergCatalog::from_bytes(&bad_cat).is_err();
+    if !cat_tamper_rejected {
+        return Err("gutenberg_pack failed to reject 1-bit catalog tamper".into());
+    }
+
+    let ram_cap = 128 * 1024usize;
+    let mut lib_pager = LibraryPager::new(
+        reloaded_cat,
+        LibraryAccessPolicy {
+            allow_sealed_zone15: false,
+            max_open_volumes: 4,
+            ram_cap_bytes: ram_cap,
+        },
+    )
+    .map_err(|e| format!("LibraryPager::new: {e}"))?;
+    let read_open = lib_pager
+        .read_page(0, 0, &slab_store)
+        .map_err(|e| format!("LibraryPager::read_page(0, 0): {e}"))?;
+    let open_read_verified = read_open == scroll_text;
+    let resident_ram_bytes = lib_pager.resident_bytes();
+    let ram_bounded = resident_ram_bytes <= ram_cap;
+    let zone15_isolated = matches!(
+        lib_pager.read_page(9600, 0, &slab_store),
+        Err(GutenbergError::SealedZoneDenied {
+            volume_id: 9600,
+            zone: 15
+        })
+    );
+    if !open_read_verified || !ram_bounded || !zone15_isolated {
+        return Err("gutenberg_pack LibraryPager read/RAM-cap/Zone-15 check failed".into());
+    }
+
+    // 9. Seal real `wrela-flash::experiment_ledger::DurableAuditCheckpoint` + tamper check.
     let manifest = ExperimentManifest {
         manifest_id: format!("spatial-cli-{}-t{}-i{}-w{}", compiled.world_name, cfg.ticks, cfg.islands, cfg.workers),
-        claim: "Real compiled .Wrela Spatial OS, Archipelago CoW, and Parareal bit-exactness check".into(),
-        phase: "Phase44-M7".into(),
+        claim: "Real compiled .Wrela Spatial OS, Archipelago CoW, Parareal, ChunkPager, and GutenbergPack bit-exactness check".into(),
+        phase: "Phase44-M9".into(),
         arm: "wrela_spatial_cli".into(),
-        prior_tag: "a67223e".into(),
+        prior_tag: "e2978b9".into(),
         source_commit_digest: compiled.world_fingerprint().max(1),
-        config_digest: ref_state_hash ^ cow_rep.host_report.compression_ratio_x100,
+        config_digest: ref_state_hash ^ cow_rep.host_report.compression_ratio_x100 ^ crust_digest ^ vol0_content_hash,
         world_family: compiled.world_name.clone(),
         lineage_ids: vec![1, cfg.islands as u64, cfg.workers as u64],
         intervention_tick: half as u64,
         partition: CustodyPartition::DevelopmentPilot,
         scorer_version: 1,
         hidden_task_digest: par_rep.final_state_hash.max(1),
-        primary_outcome: "spatial_cow_parareal_bit_exact".into(),
+        primary_outcome: "spatial_cow_parareal_flash_bit_exact".into(),
         direction_higher_is_better: true,
         min_effect_delta_q16: 65_536,
         absolute_floor_q16: 65_536,
@@ -493,6 +723,28 @@ fn run_spatial_check(cfg: &SpatialCliArgs) -> Result<serde_json::Value, String> 
                 "bit_exact": parareal_bit_exact,
                 "final_state_hash": format!("{:#018x}", par_rep.final_state_hash),
                 "forced_hash_collisions_caught": coll_rep.metrics.hash_collisions_caught
+            },
+            "chunk_pager": {
+                "mined_mineral": crust_mined_mineral,
+                "fragment_mass": crust_summary.fragment_mass,
+                "water_mass": crust_summary.water_mass,
+                "biomass": crust_summary.biomass,
+                "cold_slab_bytes": crust_slab_bytes,
+                "canonical_digest": format!("{crust_digest:#018x}"),
+                "sleep_roundtrip_verified": crust_roundtrip_ok,
+                "tamper_rejected": crust_tamper_rejected
+            },
+            "gutenberg_pack": {
+                "volume0_glyph_word": format!("{vol0_glyph_word:#010x}"),
+                "volume0_content_hash": format!("{vol0_content_hash:#018x}"),
+                "catalog_bytes": cat_bytes.len(),
+                "e4_intersecting_windows": catalog.e4_receipt.intersecting_windows,
+                "resident_ram_bytes": resident_ram_bytes,
+                "ram_bounded": ram_bounded,
+                "open_read_verified": open_read_verified,
+                "zone15_isolated": zone15_isolated,
+                "catalog_roundtrip_verified": cat_roundtrip_ok,
+                "tamper_rejected": cat_tamper_rejected
             },
             "experiment_ledger": {
                 "manifest_commitment_hash": format!("{:#018x}", audit_ckpt.manifest_commitment),
