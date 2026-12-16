@@ -14,3 +14,5 @@ import WrelaIR.ParToScalar
 import WrelaIR.ParSchedules
 import WrelaIR.ScalarIR
 import WrelaIR.ScalarRewrites
+import WrelaIR.WordOpt
+import WrelaIR.OpticalMeraCert
