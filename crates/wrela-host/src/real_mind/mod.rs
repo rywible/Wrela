@@ -13,6 +13,7 @@
 //! - Strict `BlanketScope`: every resident owns private state and interacts ONLY through
 //!   `SensoryPacket` -> `ActuatorPacket`, paying physical energy (`mJ`) per forward/update step.
 
+pub mod autonomous_experiment;
 pub mod backbone;
 pub mod causal_discovery;
 pub mod dialogue_adapter;
@@ -23,6 +24,12 @@ pub mod grounding_world;
 pub mod neural_mill;
 pub mod spatial_reasoning;
 
+pub use autonomous_experiment::{
+    prefix_child, AutonomousLearnerReport, CommitmentPlan, ExpEpisode, ExpTickObs,
+    GenericBellmanEvoiPlanner, LearnedObsChannelModel, PlannerBeliefState, PlannerDecision,
+    VisiblePriceSpec, EXP_MAX_EXPLORE_DEPTH, EXP_MAX_OBS_BINS, EXP_MAX_USAGE, EXP_NUM_ACTIONS,
+    EXP_NUM_CLUSTERS, EXP_PREFIX_NODES, EXP_SENSOR_CHANNELS,
+};
 pub use backbone::{
     is_valid_2e8_point, quantize_e8_block, s4_decay_q15, sigmoid_q15, softmax_ce_q12,
     BackboneTickTrace, DecodeSeqTrace, DetRng, E8Expert, E8QuantizedMatrix, MindAccounting,

@@ -1689,11 +1689,12 @@ pub struct TripleDiscoveryReport {
 
 /// 3-variable sequential MDL discovered predictor (`192` cells when `use_banner == false` —
 /// STILL **2.25x smaller** than `FixedHistoryPredictor`'s `432` cells!).
-/// Stages 1–2 run `SequentialLatentDiscoveryModel::discover` (`58,320` pairs); Stage 3 freezes
-/// `(op1, op2)` and exhaustively searches ALL `372` symmetric-sign `{Lag, Difference, AccumDiff,
-/// AccumAction, AccumActionMinusChannel, AccumChannelMinusAction}` candidates across ALL 8 unnamed
-/// channels `0..8`, retaining `z3` ONLY if `MDL_3var < MDL_2var` beyond the FULL 3-variable joint
-/// AST + search MDL bit cost (`~58 bits` total!)!
+/// Stages 1–2 search `180 x 332 = 59,760` pairs (extending Stage 2 with generic `RunningMax{ch}`
+/// across all 8 unnamed channels `0..8`); Stage 3 freezes `(op1, op2)` and exhaustively searches
+/// ALL `332` symmetric-sign `{Lag, Difference, AccumDiff, AccumAction, AccumActionMinusChannel,
+/// AccumChannelMinusAction, RunningMax}` candidates across ALL 8 unnamed channels `0..8`,
+/// retaining `z3` ONLY if `MDL_3var` beats the stronger Stage-2 model beyond the FULL 3-variable
+/// joint AST + search MDL bit cost (`53.00` bits for `(deficit, RunningMax, rain)`)!
 #[derive(Clone, Debug)]
 pub struct TripleLatentDiscoveryModel {
     pub op1: LatentOp,
