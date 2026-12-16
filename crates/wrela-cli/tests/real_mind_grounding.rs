@@ -373,13 +373,13 @@ fn gate_a_compositional_ostensive_grounding_heldout_vs_controls() {
 
     let acc = sighted.accounting();
 
-    // Baseline (tick 0, untrained) evaluation on the 20 strictly held-out unseen compositions
+    // Baseline (tick 0, untrained) evaluation on the 16 strictly held-out unseen compositions
     let m_untrained_heldout = eval_gate_a(&mut untrained, &world, &world.heldout_set, 5, false, 7001);
 
-    // Phase 1: Awake embodied interaction with Online E-Prop (ONLY on the 44 training compositions!)
+    // Phase 1: Awake embodied interaction with Online E-Prop (ONLY on the 48 training compositions!)
     let mut train_rng_s = DetRng::new(0x1111_2222);
     let mut train_rng_b = DetRng::new(0x1111_2222);
-    let awake_rounds = 8usize; // 8 x 44 = 352 embodied episodes (1,408 awake sensory ticks!)
+    let awake_rounds = 8usize; // 8 x 48 = 384 embodied episodes (1,536 awake sensory ticks!)
     let t_awake = Instant::now();
     for round in 0..awake_rounds {
         let lr = if round < 4 { 1536 } else { 1024 };

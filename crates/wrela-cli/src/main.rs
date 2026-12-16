@@ -8,6 +8,7 @@
 //! - `wrela test`  : Discover `test_*` exports, spray seeds across all physical CPU cores, verify `@eval` non-interference, and support `--replay <seed> --dump-tick <T>`
 //! - `wrela bench` : Report deterministic fuel, throughput, and `state` clone latency
 
+mod dialogue_cmd;
 use wrela_cli::inspect;
 
 use std::path::PathBuf;
@@ -49,7 +50,8 @@ fn usage() {
          \x20 bench <file.Wrela> [--fn F] [--iters N] [--warmup W] [--clone-iters C] [--scaling] [--gpu] [--strict-prod] [--trace T | --target T --kernel K] [--internal-core-ir] [--oracle BIN]\n\
          \x20 mine  [--target wasm|wgsl|both] [--budget-secs N] [--out catalog.json] [--resume catalog.json] [--rounds N] [--batch N] [--bootstrap-wrelac] [--bootstrap-progs N] [--require-gpu] [--oracle BIN]\n\
          \x20 prove <file.Wrela> [--require-all] [--require-integer LAW] [--require-settlement] [--require-payment] [--v2 | --cert-law L --cert-file P] [--oracle BIN]\n\
-         \x20 grad  <file.Wrela> --ticks T [--loss <probe>] [--gpu] [--oracle BIN]"
+         \x20 grad  <file.Wrela> --ticks T [--loss <probe>] [--gpu] [--oracle BIN]\n\
+         \x20 dialogue [--bind 127.0.0.1:8787] [--seed N] [--check]"
     );
 }
 
@@ -1766,6 +1768,7 @@ fn main() -> ExitCode {
         "mine" => cmd_mine(&args[1..]),
         "prove" => cmd_prove(&args[1..]),
         "grad" => cmd_grad(&args[1..]),
+        "dialogue" => dialogue_cmd::run_dialogue_cli(&args[1..]),
         other => {
             eprintln!("error: unknown subcommand {other:?}");
             usage();
