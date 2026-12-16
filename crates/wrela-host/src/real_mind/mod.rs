@@ -44,9 +44,10 @@ pub use checkpoint::{
 };
 pub use dialogue_adapter::RealMindDialogueResident;
 pub use kbank_mcts::{
-    apply_grid_program, deliberate_spatial_puct_mcts, demo_structural_signature,
-    eval_program_on_demos, sig_similarity_q12, DeliberationOutcome, GridExecState, GridMicroOp,
-    KBank, KBankConcept, UnresolvedTension, KBANK_MAX_CONCEPTS, KBANK_MAX_TENSIONS, MCTS_MAX_DEPTH,
+    apply_grid_program, deliberate_spatial_puct_mcts, deliberate_spatial_puct_mcts_with_policy,
+    demo_structural_signature, eval_program_on_demos, sig_similarity_q12, DeliberationOutcome,
+    GridExecState, GridMicroOp, KBank, KBankConcept, LearnedMctsPolicy, UnresolvedTension,
+    KBANK_MAX_CONCEPTS, KBANK_MAX_TENSIONS, MCTS_MAX_DEPTH, NUM_PRIMITIVE_OPS, POLICY_FEAT_DIM,
 };
 pub use episodic_memory::{
     EpisodicSemanticMemory, MemorySlot, ReplayEpisode, ReplayTarget, ReplayTick,

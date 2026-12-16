@@ -10,11 +10,13 @@
 //! ZERO `f32`/`f64`, ZERO external dependencies, strictly fail-closed on magic/version/bounds/CRC!
 
 use std::collections::BTreeMap;
+use std::io::Write;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::real_mind::backbone::{
-    E8Expert, E8QuantizedMatrix, MindConfig, PureIntBackbone, SsmMoeLayer, GRID_CELLS,
-    SENSORY_FLAT_DIM,
+    E8Expert, E8QuantizedMatrix, MindConfig, PureIntBackbone, SsmMoeLayer, GRID_CELLS, GRID_COLORS,
+    MAX_POS_LEN, MOTOR_DIM, S4_DECAY_MAX_Q15, SENSORY_FLAT_DIM,
 };
 use crate::real_mind::causal_discovery::crc32_pure_int;
 use crate::real_mind::dialogue_adapter::RealMindDialogueResident;
@@ -392,54 +394,106 @@ fn write_backbone(w: &mut Writer, b: &PureIntBackbone) {
     w.vec_i32(&b.basis_balance_bias);
 }
 
+fn expect_len(name: &str, got: usize, expected: usize) -> Result<(), String> {
+    if got != expected {
+        return Err(format!(
+            "WMIND01 dense tensor length mismatch for {name}: got {got}, expected {expected}"
+        ));
+    }
+    Ok(())
+}
+
 fn read_backbone(r: &mut Reader<'_>) -> Result<PureIntBackbone, String> {
     let cfg = read_mind_config(r)?;
+    let d = cfg.d_model;
+    let sb = cfg.spatial_bases;
+    let vs = cfg.vocab_size;
+
     let w_sens = r.vec_i16()?;
+    expect_len("w_sens", w_sens.len(), d * SENSORY_FLAT_DIM)?;
     let b_sens = r.vec_i16()?;
+    expect_len("b_sens", b_sens.len(), d)?;
     let w_vel = r.vec_i16()?;
+    expect_len("w_vel", w_vel.len(), d * SENSORY_FLAT_DIM)?;
     let w_rel_q = r.vec_i16()?;
+    expect_len("w_rel_q", w_rel_q.len(), d * SENSORY_FLAT_DIM)?;
     let w_rel_k = r.vec_i16()?;
+    expect_len("w_rel_k", w_rel_k.len(), d * SENSORY_FLAT_DIM)?;
     let w_rel_out = r.vec_i16()?;
+    expect_len("w_rel_out", w_rel_out.len(), d * d)?;
     let w_evid = r.vec_i16()?;
+    expect_len("w_evid", w_evid.len(), d * sb)?;
     let w_evid_gain = r.vec_i16()?;
+    expect_len("w_evid_gain", w_evid_gain.len(), sb)?;
     let ps = r.vec_i32()?;
-    if ps.len() != SENSORY_FLAT_DIM {
-        return Err("WMIND01 prev_sensory dim mismatch".into());
-    }
+    expect_len("prev_sensory", ps.len(), SENSORY_FLAT_DIM)?;
     let mut prev_sensory = [0i32; SENSORY_FLAT_DIM];
     prev_sensory.copy_from_slice(&ps);
     let has_prev_sensory = r.u8()? != 0;
     let episode_tick = r.u32()?;
     let spatial_evid_accum = r.vec_i32()?;
+    expect_len("spatial_evid_accum", spatial_evid_accum.len(), sb)?;
     let tok_embed = r.vec_i16()?;
+    expect_len("tok_embed", tok_embed.len(), vs * d)?;
     let pos_embed = r.vec_i16()?;
+    expect_len("pos_embed", pos_embed.len(), MAX_POS_LEN * d)?;
     let w_enc_in = r.vec_i16()?;
+    expect_len("w_enc_in", w_enc_in.len(), d * d)?;
     let w_enc_rec = r.vec_i16()?;
+    expect_len("w_enc_rec", w_enc_rec.len(), d * d)?;
     let a_enc_q15 = r.vec_i32()?;
+    expect_len("a_enc_q15", a_enc_q15.len(), d)?;
+    if a_enc_q15.iter().any(|&a| !(0..=S4_DECAY_MAX_Q15).contains(&a)) {
+        return Err("WMIND01 a_enc_q15 S4 decay out of [0, 32700] bounds".into());
+    }
 
     let n_layers = r.u32()? as usize;
+    expect_len("layers", n_layers, cfg.num_layers)?;
     let mut layers = Vec::with_capacity(n_layers);
     for _ in 0..n_layers {
         let d_model = r.u32()? as usize;
         let num_experts = r.u32()? as usize;
         let d_expert = r.u32()? as usize;
+        expect_len("layer.d_model", d_model, cfg.d_model)?;
+        expect_len("layer.num_experts", num_experts, cfg.num_experts)?;
+        expect_len("layer.d_expert", d_expert, cfg.d_expert)?;
         let w_a = r.vec_i16()?;
+        expect_len("layer.w_a", w_a.len(), d_model * d_model)?;
         let a_base_q15 = r.vec_i32()?;
+        expect_len("layer.a_base_q15", a_base_q15.len(), d_model)?;
+        if a_base_q15.iter().any(|&a| !(0..=S4_DECAY_MAX_Q15).contains(&a)) {
+            return Err("WMIND01 layer.a_base_q15 S4 decay out of [0, 32700] bounds".into());
+        }
         let w_b = r.vec_i16()?;
+        expect_len("layer.w_b", w_b.len(), d_model * d_model)?;
         let w_c = r.vec_i16()?;
+        expect_len("layer.w_c", w_c.len(), d_model * d_model)?;
         let w_gate = r.vec_i16()?;
+        expect_len("layer.w_gate", w_gate.len(), d_model * d_model)?;
         let d_skip = r.vec_i16()?;
+        expect_len("layer.d_skip", d_skip.len(), d_model)?;
         let b_ssm = r.vec_i16()?;
+        expect_len("layer.b_ssm", b_ssm.len(), d_model)?;
         let h_state = r.vec_i32()?;
+        expect_len("layer.h_state", h_state.len(), d_model)?;
         let w_router = r.vec_i16()?;
+        expect_len("layer.w_router", w_router.len(), num_experts * d_model)?;
         let b_router = r.vec_i16()?;
+        expect_len("layer.b_router", b_router.len(), num_experts)?;
         let n_exp = r.u32()? as usize;
+        expect_len("layer.experts", n_exp, num_experts)?;
         let mut experts = Vec::with_capacity(n_exp);
         for _ in 0..n_exp {
             let w_up = r.e8_mat()?;
+            expect_len("expert.w_up.rows", w_up.rows, d_expert)?;
+            expect_len("expert.w_up.cols", w_up.cols, d_model)?;
             let b_up = r.vec_i16()?;
+            expect_len("expert.b_up", b_up.len(), d_expert)?;
             let w_down = r.e8_mat()?;
+            expect_len("expert.w_down.rows", w_down.rows, d_model)?;
+            expect_len("expert.w_down.cols", w_down.cols, d_expert)?;
             let b_down = r.vec_i16()?;
+            expect_len("expert.b_down", b_down.len(), d_model)?;
             experts.push(E8Expert {
                 w_up,
                 b_up,
@@ -448,6 +502,7 @@ fn read_backbone(r: &mut Reader<'_>) -> Result<PureIntBackbone, String> {
             });
         }
         let expert_dispatch_counts = r.vec_u64()?;
+        expect_len("layer.expert_dispatch_counts", expert_dispatch_counts.len(), num_experts)?;
         layers.push(SsmMoeLayer {
             d_model,
             num_experts,
@@ -467,24 +522,43 @@ fn read_backbone(r: &mut Reader<'_>) -> Result<PureIntBackbone, String> {
         });
     }
     let w_mem_q = r.vec_i16()?;
+    expect_len("w_mem_q", w_mem_q.len(), cfg.mem_key_dim * d)?;
     let w_mem_k = r.vec_i16()?;
+    expect_len("w_mem_k", w_mem_k.len(), cfg.mem_key_dim * d)?;
     let w_mem_v = r.vec_i16()?;
+    expect_len("w_mem_v", w_mem_v.len(), d * d)?;
     let w_mem_out = r.vec_i16()?;
+    expect_len("w_mem_out", w_mem_out.len(), d * d)?;
     let w_dec_h = r.vec_i16()?;
+    expect_len("w_dec_h", w_dec_h.len(), d * d)?;
     let w_dec_tok = r.vec_i16()?;
+    expect_len("w_dec_tok", w_dec_tok.len(), d * d)?;
     let b_dec = r.vec_i16()?;
+    expect_len("b_dec", b_dec.len(), d)?;
     let w_lm_head = r.vec_i16()?;
+    expect_len("w_lm_head", w_lm_head.len(), vs * d)?;
     let b_lm_head = r.vec_i16()?;
+    expect_len("b_lm_head", b_lm_head.len(), vs)?;
     let w_motor = r.vec_i16()?;
+    expect_len("w_motor", w_motor.len(), MOTOR_DIM * d)?;
     let b_motor = r.vec_i16()?;
+    expect_len("b_motor", b_motor.len(), MOTOR_DIM)?;
     let w_rule_alpha = r.vec_i16()?;
+    expect_len("w_rule_alpha", w_rule_alpha.len(), sb * d)?;
     let b_rule_alpha = r.vec_i16()?;
+    expect_len("b_rule_alpha", b_rule_alpha.len(), sb)?;
     let spatial_transport = r.vec_i16()?;
+    expect_len("spatial_transport", spatial_transport.len(), sb * GRID_CELLS * GRID_CELLS)?;
     let color_mix = r.vec_i16()?;
+    expect_len("color_mix", color_mix.len(), sb * GRID_COLORS * GRID_COLORS)?;
     let w_cell_ctx = r.vec_i16()?;
+    expect_len("w_cell_ctx", w_cell_ctx.len(), GRID_CELLS * GRID_COLORS * d)?;
     let b_cell_ctx = r.vec_i16()?;
+    expect_len("b_cell_ctx", b_cell_ctx.len(), GRID_CELLS * GRID_COLORS)?;
     let basis_dispatch_counts = r.vec_u64()?;
+    expect_len("basis_dispatch_counts", basis_dispatch_counts.len(), sb)?;
     let basis_balance_bias = r.vec_i32()?;
+    expect_len("basis_balance_bias", basis_balance_bias.len(), sb)?;
 
     Ok(PureIntBackbone {
         cfg,
@@ -1019,20 +1093,53 @@ pub fn decode_wmind_bytes(bytes: &[u8]) -> Result<(RealMindDialogueResident, Str
     Ok((resident, name))
 }
 
+static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Atomic temp-file + `sync_all()` + `std::fs::rename` persistence for `WMIND01` checkpoints.
 pub fn save_wmind_to_path(
     resident: &RealMindDialogueResident,
     path: impl AsRef<Path>,
     name: &str,
 ) -> Result<(), String> {
     let path = path.as_ref();
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("create_dir_all {}: {e}", parent.display()))?;
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => {
+            std::fs::create_dir_all(p)
+                .map_err(|e| format!("create_dir_all {}: {e}", p.display()))?;
+            p
         }
-    }
+        _ => Path::new("."),
+    };
     let bytes = encode_wmind_bytes(resident, name);
-    std::fs::write(path, &bytes).map_err(|e| format!("write {}: {e}", path.display()))
+    let base = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("resident.wmind");
+    let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".{base}.tmp.{}.{seq}", std::process::id()));
+
+    let write_res = (|| -> Result<(), String> {
+        let mut f = std::fs::File::create(&tmp_path)
+            .map_err(|e| format!("create {}: {e}", tmp_path.display()))?;
+        f.write_all(&bytes)
+            .map_err(|e| format!("write {}: {e}", tmp_path.display()))?;
+        f.sync_all()
+            .map_err(|e| format!("sync {}: {e}", tmp_path.display()))?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Err(e) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!(
+            "atomic rename {} -> {}: {e}",
+            tmp_path.display(),
+            path.display()
+        ));
+    }
+    Ok(())
 }
 
 pub fn load_wmind_from_path(
