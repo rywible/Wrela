@@ -134,13 +134,38 @@ def observations(abi, data, ticks, case):
     return {k: data[k] for k in ("laws", "lawMonitor", "probes")}
 
 
+PHYSICAL_GPU_BACKENDS = ("Metal", "Vulkan", "Dx12")
+SOFTWARE_ADAPTER_MARKERS = (
+    "llvmpipe",
+    "swiftshader",
+    "lavapipe",
+    "software",
+    "microsoft basic render",
+)
+
+
+def is_physical_gpu_adapter(adapter):
+    """Accept physical hardware GPU backends while failing closed on CPU/software adapters."""
+    if not isinstance(adapter, dict):
+        return False
+    name = adapter.get("name")
+    backend = adapter.get("backend")
+    device_type = adapter.get("deviceType")
+    if not isinstance(name, str) or not name.strip():
+        return False
+    low = name.lower()
+    if any(marker in low for marker in SOFTWARE_ADAPTER_MARKERS):
+        return False
+    return (backend in PHYSICAL_GPU_BACKENDS
+            and device_type in ("IntegratedGpu", "DiscreteGpu"))
+
+
 def execution_evidence(data, expected, adapter, route, mode, ticks):
     paths = ["TypedDecl", "ParIR", "AuditWasm", "Wasmtime", adapter["name"]]
     if mode == "tiled":
         paths.append("WGSL SRAM pairs")
     if (data["artifacts"] != expected or adapter != data["adapter"]
-            or not adapter["name"] or adapter["backend"] != "Metal"
-            or adapter["deviceType"] not in ("IntegratedGpu", "DiscreteGpu")
+            or not is_physical_gpu_adapter(adapter)
             or data["verified"] != paths or data["route"] != route
             or data["checkedSteps"] != ticks or data["scheduledParSteps"] != ticks
             or data["referenceKernels"] != [] or ticks <= 0

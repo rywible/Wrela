@@ -71,6 +71,35 @@ class MatrixEvidence(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.validate(self.run_data)
 
+    def test_accepts_physical_gpu_backends_and_rejects_software_adapters(self):
+        for adapter in [
+            {"name": "Apple M4", "deviceType": "IntegratedGpu", "backend": "Metal"},
+            {"name": "AMD Radeon Graphics (RADV RENOIR)", "deviceType": "IntegratedGpu", "backend": "Vulkan"},
+            {"name": "NVIDIA GeForce RTX 4090", "deviceType": "DiscreteGpu", "backend": "Vulkan"},
+            {"name": "AMD Radeon RX 7900 XTX", "deviceType": "DiscreteGpu", "backend": "Dx12"},
+        ]:
+            d = deepcopy(self.run_data)
+            d["adapter"] = adapter
+            d["verified"] = ["TypedDecl", "ParIR", "AuditWasm", "Wasmtime", adapter["name"], "WGSL SRAM pairs"]
+            with self.subTest(valid_adapter=adapter):
+                execution_evidence(d, self.artifacts, adapter, "wordRegions", "tiled", 18)
+
+        for bad_adapter in [
+            {"name": "llvmpipe (LLVM 15.0.7, 256 bits)", "deviceType": "Cpu", "backend": "Vulkan"},
+            {"name": "llvmpipe (LLVM 15.0.7, 256 bits)", "deviceType": "IntegratedGpu", "backend": "Vulkan"},
+            {"name": "SwiftShader Device (Subzero)", "deviceType": "IntegratedGpu", "backend": "Vulkan"},
+            {"name": "Lavapipe Software Vulkan", "deviceType": "DiscreteGpu", "backend": "Vulkan"},
+            {"name": "Microsoft Basic Render Driver", "deviceType": "IntegratedGpu", "backend": "Dx12"},
+            {"name": "AMD Radeon Graphics", "deviceType": "VirtualGpu", "backend": "Vulkan"},
+            {"name": "Apple M4", "deviceType": "IntegratedGpu", "backend": "Gl"},
+            {"name": "", "deviceType": "IntegratedGpu", "backend": "Vulkan"},
+        ]:
+            d = deepcopy(self.run_data)
+            d["adapter"] = bad_adapter
+            d["verified"] = ["TypedDecl", "ParIR", "AuditWasm", "Wasmtime", bad_adapter["name"], "WGSL SRAM pairs"]
+            with self.subTest(rejected_adapter=bad_adapter), self.assertRaises(RuntimeError):
+                execution_evidence(d, self.artifacts, bad_adapter, "wordRegions", "tiled", 18)
+
     def test_no_skipped_midpoints_or_shared_shader(self):
         for key, value in [("pairs", 8), ("stepsPerDispatch", 1), ("boundariesCompared", 9),
                            ("sharedBytes", 0), ("workgroups", 0), ("artifactHash", 72)]:
