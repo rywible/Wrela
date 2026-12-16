@@ -1368,4 +1368,98 @@ module CinemaFilm {
     let fro = sro + (((216 - sro) * m_fac) >> 8);
     fr | (fg << 8) | (fb << 16) | (fro << 24)
   }
+
+  // --- 13. Phase 42 v10: Crisp Directional River Ripples, Clean Ashlar Charcoal Split-Slate & Organic Woodland Floor ---
+
+  // Crisp high-frequency directional downstream mountain-river riffles + fine capillary breeze ripples
+  // (ELIMINATES low-frequency marbled oil-slick swirls AND calm-eddy dead-flat sky-mirror triangles!).
+  // Exact flat mirror (0, 4096, 0) & lap=0 strictly when flow==0 && wind==0 (exact Control 5 invariance!).
+  step water_wave_field_v10_q12(gx: i32, gz: i32,
+                                vx: i32, vz: i32,
+                                wx: i32, wz: i32,
+                                tick: i32) -> fiber8<i32> {
+    let flow_mag = min(256, abs(vx) + abs(vz));
+    let wind_mag = min(256, abs(wx) + abs(wz));
+    if flow_mag == 0 && wind_mag == 0 {
+      pack8_i32(0, 4096, 0, 0, 0, 0, 0, 0)
+    } else {
+      // Maintain lively fine breeze capillary ripples even in calm shore eddies (flow==0, wind>0)
+      let amp = clamp(42 + ((flow_mag * 160) >> 8) + ((wind_mag * 112) >> 8), 42, 240);
+      let t = (tick & 1023) * 19;
+      let f_w = clamp(48 + ((flow_mag * 180) >> 8), 48, 224);
+      let w_w = clamp(56 + ((wind_mag * 172) >> 8), 56, 224);
+      // 3x-4x tighter directional riffle packets aligned with downstream current (ZERO psychedelic marbled rings!)
+      let p0 = (gx * 163 + gz *  89 - t * 17) & 65535;
+      let p1 = (gx * 131 - gz * 197 + t * 19) & 65535;
+      let p2 = (gx * 277 + gz * 223 - t * 29) & 65535;
+      let p3 = (gx * 353 - gz * 311 + t * 37) & 65535;
+      let c0 = cos_q12(p0);
+      let s0 = sin_q12(p0);
+      let c1 = cos_q12(p1);
+      let s1 = sin_q12(p1);
+      let c2 = cos_q12(p2);
+      let s2 = sin_q12(p2);
+      let c3 = cos_q12(p3);
+      let s3 = sin_q12(p3);
+      let gx_f = ((c0 * 44 + c1 * 34) >> 5) * f_w >> 8;
+      let gz_f = ((c0 * 24 - c1 * 52) >> 5) * f_w >> 8;
+      let gx_w = ((c2 * 38 + c3 * 34) >> 5) * w_w >> 8;
+      let gz_w = ((c2 * 30 - c3 * 32) >> 5) * w_w >> 8;
+      let dh_dx = ((gx_f + gx_w) * amp) >> 13;
+      let dh_dz = ((gz_f + gz_w) * amp) >> 13;
+      let lap_f = ((s0 * 26 + s1 * 34) >> 6) * f_w >> 8;
+      let lap_w = ((s2 * 32 + s3 * 38) >> 6) * w_w >> 8;
+      let lap = ((lap_f + lap_w) * amp) >> 12;
+      let ny_raw = 4096;
+      let nlen = max(1, norm_len_q12(0 - dh_dx, ny_raw, 0 - dh_dz));
+      let nx = ((0 - dh_dx) << 12) / nlen;
+      let ny = (ny_raw << 12) / nlen;
+      let nz = ((0 - dh_dz) << 12) / nlen;
+      pack8_i32(nx, ny, nz, lap, amp, 0, 0, 0)
+    }
+  }
+
+  // Restrained physical mountain-stream caustic focusing [184..368] (natural dancing light, ZERO oil-slick streaks!).
+  step water_caustic_v10_q8(laplacian_q8: i32, depth_q8: i32) -> i32 {
+    let d_scale = clamp(depth_q8, 0, 144);
+    let delta = clamp((laplacian_q8 * d_scale) >> 9, -72, 112);
+    clamp(256 + delta, 184, 368)
+  }
+
+  // Authentic dark matte wet charcoal split-slate ashlar flagstones with subtle thin damp recessed mortar joints
+  // (ELIMINATES bright silver marble + comic-book black Voronoi lightning veins + conflicting 90-deg grid!).
+  step study_slate_mortar_v10(pbr_r: i32, pbr_g: i32, pbr_b: i32, pbr_ro: i32,
+                              pbr_ao: i32, px: i32, pz: i32) -> i32 {
+    // Clean staggered running-bond ashlar rectangular courses (144 x 88 Q8m ~ 56cm x 34cm natural split-slate slabs!)
+    let z_shift = pz + 2048;
+    let row = z_shift / 88;
+    let rz = z_shift - row * 88;
+    let x_shift = px + 2048 + ((row & 1) * 72);
+    let col = x_shift / 144;
+    let rx = x_shift - col * 144;
+    let dz = min(rz, 88 - rz);
+    let dx = min(rx, 144 - rx);
+    let edge_d = min(dx, dz);
+    // Subtle 2-unit thin damp recessed joint (NO thick comic-book black cracks!)
+    let joint_m = if edge_d <= 0 { 224 } else { if edge_d == 1 { 128 } else { if edge_d == 2 { 48 } else { 0 } } };
+    // Subtle per-slab natural quarry slate tonal variation + fine layered mineral cleft grain
+    let slab_h = (hash2(col * 31 + 17, row * 47 + 23) - 128) >> 4;
+    let cleft_fine = (fbm2_q8(px << 2, pz << 1) - 128) >> 4;
+    let lum_pbr = (pbr_r * 77 + pbr_g * 150 + pbr_b * 29) >> 8;
+    // Compress PBR luminance cleanly into dark charcoal split-slate [30..56] (immune to legacy Voronoi white/black swings!)
+    let pbr_subtle = clamp((lum_pbr - 110) >> 3, -8, 10);
+    let sr = clamp(34 + slab_h + cleft_fine + pbr_subtle, 22, 54);
+    let sg = clamp(37 + slab_h + cleft_fine + pbr_subtle, 24, 58);
+    let sb = clamp(42 + slab_h + cleft_fine + pbr_subtle, 28, 64);
+    let sro = clamp(138 + ((pbr_ro - 140) >> 2) - (cleft_fine * 2), 118, 184);
+    // Subtle dark damp recessed charcoal mortar (rgb ~ [18, 20, 23], rough ~ 214)
+    let mr = 18;
+    let mg = 20;
+    let mb = 23;
+    let fr = sr + (((mr - sr) * joint_m) >> 8);
+    let fg = sg + (((mg - sg) * joint_m) >> 8);
+    let fb = sb + (((mb - sb) * joint_m) >> 8);
+    let fro = sro + (((214 - sro) * joint_m) >> 8);
+    fr | (fg << 8) | (fb << 16) | (fro << 24)
+  }
 }
