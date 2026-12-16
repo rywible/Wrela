@@ -7,6 +7,11 @@
 //!   2. Mature `liveStartTick = 5056` Fold Valley ecosystem + causal desk-lamp lighting
 //!      intervention (`lamp_light == 0` vs `> 0`) through 8-band spectral `CinemaFilm`
 //!      + adaptive edge-aware 2-tap RGSS with bit-exact Wasm == Metal parity (`deltaLsb == 0`, 0 magenta pixels).
+//!   3. M6c "Show Where the Water Was" controlled twin-bank flood-history proof:
+//!      committed `@world` `high_water`, `bank_damp`, `wrack_load`, and `reed_bend` updated
+//!      strictly from live `@Valley__deep` watershed flow; proves identical current waterline
+//!      with distinct flood history is visibly distinct at boot height (`deltaLsb == 0`) and
+//!      converges cleanly back to bit-identical state & RGB after bounded physical drying.
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -294,5 +299,252 @@ fn northlight_mature_watershed_lamp_and_door_parity() {
     let (rgb_on, _) =
         render_wasm_metal(&path, "gallery", &dir, "lamp_on", &desk_state, desk_eye);
     assert_ne!(rgb_off, rgb_on, "toggling desk lamp failed to change mature desk film");
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+fn column_span(vm: &WrelaInstance, name: &str) -> (usize, usize, usize) {
+    let v: serde_json::Value =
+        serde_json::from_slice(vm.manifest().unwrap().canonical()).unwrap();
+    let f_key = format!("field.{name}");
+    let e_key = format!("entity.{name}");
+    let col = v["columns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| {
+            let n = c["name"].as_str().unwrap_or("");
+            n == name || n == f_key || n == e_key
+        })
+        .unwrap_or_else(|| panic!("unknown column {name}"));
+    let off = col["off"].as_u64().unwrap() as usize;
+    let bytes = col["bytes"].as_u64().unwrap() as usize;
+    let width =
+        (col["elemBytes"].as_u64().unwrap() * col["elemMult"].as_u64().unwrap()) as usize;
+    (off, bytes, width)
+}
+
+fn write_i32_field(vm: &mut WrelaInstance, name: &str, index: usize, value: i32) {
+    let (off, _bytes, width) = column_span(vm, name);
+    let start = off + index * width;
+    vm.state_mut()[start..start + 4].copy_from_slice(&value.to_le_bytes());
+}
+
+fn copy_i32_column(dst: &mut WrelaInstance, src: &WrelaInstance, name: &str, _count: usize) {
+    let (off, bytes, _width) = column_span(dst, name);
+    let src_slice = src.state()[off..off + bytes].to_vec();
+    dst.state_mut()[off..off + bytes].copy_from_slice(&src_slice);
+}
+
+#[test]
+fn northlight_twin_bank_flood_history_evidence_and_convergence() {
+    let mut w = worker();
+    let path = root().join("cartridges/bench_v2/browser_walk.Wrela");
+    let src = fs::read(&path).unwrap();
+    let mut vm_base = load_wasm_vm(&mut w, &path, &src);
+
+    let step = |vm: &mut WrelaInstance, n: usize, keys: [i32; 5]| {
+        for _ in 0..n {
+            for (name, val) in ["strafe", "forward", "turn", "tilt", "buttons"]
+                .into_iter()
+                .zip(keys)
+            {
+                if val != 0 {
+                    assert!(vm.push_channel(name, &val.to_le_bytes()).unwrap());
+                }
+            }
+            vm.step_v2(1_000_000_000).unwrap();
+        }
+    };
+
+    // Develop mature Fold Valley (`liveStartTick = 5056`), turn desk lamp ON, open sliding door,
+    // and align cleanly on a `@Valley__deep` boundary (5120 = 80 * 64).
+    step(&mut vm_base, 5056, REST);
+    step(&mut vm_base, 1, [0, 0, 0, 0, 8]); // lamp ON
+    step(&mut vm_base, 11, RIGHT);
+    step(&mut vm_base, 2, REST);
+    step(&mut vm_base, 32, AHEAD);
+    step(&mut vm_base, 2, REST);
+    step(&mut vm_base, 1, INTERACT); // open sliding door
+    step(&mut vm_base, 15, REST); // total = 5120 ticks (exact multiple of 64!)
+    assert_eq!(vm_base.read_field::<i32>("opening", 0).unwrap(), 352);
+    let return_desk_state = vm_base.state().to_vec();
+
+    // Clone two identical mature steady-state worlds: Bank A (steady dry) vs Bank B (recent surge).
+    let mut vm_dry = load_wasm_vm(&mut w, &path, &src);
+    let mut vm_flood = load_wasm_vm(&mut w, &path, &src);
+    vm_dry.state_mut().copy_from_slice(vm_base.state());
+    vm_flood.state_mut().copy_from_slice(vm_base.state());
+
+    // Foreground riverbank cells visible from boot-height waterline camera (449,145,3109):
+    // gx in [27109..29609] -> u in 26..=30; gz in [55452..59452] -> v in 54..=59.
+    let mut bank_cells = Vec::new();
+    for v in 54..=59usize {
+        for u in 26..=30usize {
+            bank_cells.push(u + v * 64);
+        }
+    }
+
+    // Trigger a genuine physical watershed flood surge ONLY on Bank B's foreground bank cells
+    // (real elevated water depth, flow flux, downstream current, suspended load & botanical litter).
+    let downstream_current = (1024 + 420) | ((1024 - 280) << 12);
+    for &c in &bank_cells {
+        let w0 = vm_flood.read_field::<i32>("Valley__water", c).unwrap();
+        let fl0 = vm_flood.read_field::<i32>("Valley__flow", c).unwrap();
+        let ld0 = vm_flood.read_field::<i32>("Valley__load", c).unwrap();
+        let lt0 = vm_flood.read_field::<i32>("Valley__litter", c).unwrap();
+        write_i32_field(&mut vm_flood, "Valley__water", c, (w0 + 58).min(220));
+        write_i32_field(&mut vm_flood, "Valley__flow", c, fl0 + 48);
+        write_i32_field(&mut vm_flood, "Valley__current", c, downstream_current);
+        write_i32_field(&mut vm_flood, "Valley__load", c, ld0 + 160);
+        write_i32_field(&mut vm_flood, "Valley__litter", c, lt0 + 140);
+    }
+
+    // Step BOTH worlds by 1 full `@Valley__deep` interval (64 ticks) so committed
+    // `dynamics terrain_contact` writes `high_water`, `bank_damp`, `wrack_load`, and `reed_bend`
+    // directly from real watershed flow on Bank B while Bank A advances at steady low water!
+    step(&mut vm_dry, 64, REST);
+    step(&mut vm_flood, 64, REST);
+
+    // Recede the flood on Bank B back to Bank A's EXACT current waterline & world state while
+    // preserving ONLY the 4 live-computed committed flood-history columns (`high_water`,
+    // `bank_damp`, `wrack_load`, `reed_bend`), isolating flood history as the sole variable!
+    let mut vm_flood_receded = load_wasm_vm(&mut w, &path, &src);
+    vm_flood_receded.state_mut().copy_from_slice(vm_dry.state());
+    for col in ["high_water", "bank_damp", "wrack_load", "reed_bend"] {
+        copy_i32_column(&mut vm_flood_receded, &vm_flood, col, 4096);
+    }
+    // Advance 1 more `@Valley__deep` step (64 ticks) at the EXACT SAME receded waterline so
+    // `bank_damp` saturates from the exposed `high_water - Valley__water` band naturally!
+    step(&mut vm_dry, 64, REST);
+    step(&mut vm_flood_receded, 64, REST);
+
+    // 1. Verify 100% BIT-IDENTICAL current waterline across ALL 4,096 cells!
+    for c in 0..4096usize {
+        assert_eq!(
+            vm_dry.read_field::<i32>("Valley__water", c).unwrap(),
+            vm_flood_receded.read_field::<i32>("Valley__water", c).unwrap(),
+            "twin banks diverged in current waterline at cell {c}"
+        );
+    }
+
+    // 2. Verify committed sensor-readable physical evidence on Bank B vs Bank A:
+    let mut max_damp_diff = 0i32;
+    let mut max_wrack_diff = 0i32;
+    let mut bent_cells = 0usize;
+    let mut high_water_excess_cells = 0usize;
+    for &c in &bank_cells {
+        let w_cur = vm_flood_receded.read_field::<i32>("Valley__water", c).unwrap();
+        let hw_b = vm_flood_receded.read_field::<i32>("high_water", c).unwrap();
+        let damp_a = vm_dry.read_field::<i32>("bank_damp", c).unwrap();
+        let damp_b = vm_flood_receded.read_field::<i32>("bank_damp", c).unwrap();
+        let wrack_a = vm_dry.read_field::<i32>("wrack_load", c).unwrap();
+        let wrack_b = vm_flood_receded.read_field::<i32>("wrack_load", c).unwrap();
+        let bend_a = vm_dry.read_field::<i32>("reed_bend", c).unwrap();
+        let bend_b = vm_flood_receded.read_field::<i32>("reed_bend", c).unwrap();
+        if hw_b > w_cur {
+            high_water_excess_cells += 1;
+        }
+        max_damp_diff = max_damp_diff.max(damp_b - damp_a);
+        max_wrack_diff = max_wrack_diff.max(wrack_b - wrack_a);
+        if bend_b != bend_a {
+            bent_cells += 1;
+        }
+    }
+    assert!(
+        high_water_excess_cells >= 20,
+        "expected exposed high_water mark on >=20 bank cells, got {high_water_excess_cells}"
+    );
+    assert!(
+        max_damp_diff >= 120,
+        "expected strong committed bank_damp contrast >=120, got {max_damp_diff}"
+    );
+    assert!(
+        max_wrack_diff >= 60,
+        "expected strong committed wrack_load strandline contrast >=60, got {max_wrack_diff}"
+    );
+    assert!(
+        bent_cells >= 12,
+        "expected directional flow-bent reed_bend on >=12 bank cells, got {bent_cells}"
+    );
+    println!(
+        "[M6c twin-bank committed sensors] high_water_excess_cells={high_water_excess_cells} max_damp_diff={max_damp_diff} max_wrack_diff={max_wrack_diff} bent_cells={bent_cells}"
+    );
+
+    let dry_state = vm_dry.state().to_vec();
+    let flooded_state = vm_flood_receded.state().to_vec();
+
+    // 3. Render BOTH twin banks at boot height (`wasm-metal`, `deltaLsb == 0`, `magenta == 0`)
+    // and assert unmistakable visual distinction despite identical current waterline!
+    let dir = std::env::temp_dir().join(format!("wrela-m6c-twin-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let boot_eye = "449,145,3109,90,-180,16,1004";
+    let (rgb_dry, _) = render_wasm_metal(&path, "gallery", &dir, "twin_dry", &dry_state, boot_eye);
+    let (rgb_flooded, _) =
+        render_wasm_metal(&path, "gallery", &dir, "twin_flooded", &flooded_state, boot_eye);
+    let mut changed_px = 0usize;
+    let mut sum_abs = 0u64;
+    for (a, b) in rgb_dry.chunks_exact(3).zip(rgb_flooded.chunks_exact(3)) {
+        let d = (a[0] as i32 - b[0] as i32).abs()
+            + (a[1] as i32 - b[1] as i32).abs()
+            + (a[2] as i32 - b[2] as i32).abs();
+        sum_abs += d as u64;
+        if d >= 12 {
+            changed_px += 1;
+        }
+    }
+    println!(
+        "[M6c twin-bank boot-height wasm-metal] changed_px={changed_px}/{} sum_abs={sum_abs} (identical current Valley__water)",
+        rgb_dry.len() / 3
+    );
+    assert!(
+        changed_px >= 250 && sum_abs >= 12_000,
+        "twin banks with identical waterline must be visibly distinct at boot height: changed_px={changed_px}, sum_abs={sum_abs}"
+    );
+
+    // 4. Advance BOTH twins through bounded natural drying (36 * 64 = 2,304 fast ticks, ZERO hand-clearing)
+    // and prove committed physical evidence decays cleanly & converges 100% bit-identically!
+    step(&mut vm_dry, 36 * 64, REST);
+    step(&mut vm_flood_receded, 36 * 64, REST);
+    for &c in &bank_cells {
+        for col in ["high_water", "bank_damp", "wrack_load", "reed_bend"] {
+            assert_eq!(
+                vm_dry.read_field::<i32>(col, c).unwrap(),
+                vm_flood_receded.read_field::<i32>(col, c).unwrap(),
+                "flood-history column `{col}` failed bounded drying convergence at cell {c}"
+            );
+        }
+    }
+    let dry_recovered_state = vm_dry.state().to_vec();
+    let flood_recovered_state = vm_flood_receded.state().to_vec();
+    let (rgb_dry_rec, _) = render_wasm_metal(
+        &path,
+        "gallery",
+        &dir,
+        "twin_dry_rec",
+        &dry_recovered_state,
+        boot_eye,
+    );
+    let (rgb_flood_rec, _) = render_wasm_metal(
+        &path,
+        "gallery",
+        &dir,
+        "twin_flood_rec",
+        &flood_recovered_state,
+        boot_eye,
+    );
+    assert_eq!(
+        rgb_dry_rec, rgb_flood_rec,
+        "twin banks failed to converge to bit-identical boot-height RGB after bounded drying!"
+    );
+
+    if let Ok(hero_dir) = std::env::var("WRELA_M6C_HERO_DIR") {
+        let p = Path::new(&hero_dir);
+        fs::create_dir_all(p).unwrap();
+        fs::write(p.join("m6c_dry.state"), &dry_state).unwrap();
+        fs::write(p.join("m6c_flooded.state"), &flooded_state).unwrap();
+        fs::write(p.join("m6c_recovered.state"), &flood_recovered_state).unwrap();
+        fs::write(p.join("m6c_return_desk.state"), &return_desk_state).unwrap();
+    }
+
     fs::remove_dir_all(&dir).unwrap();
 }
