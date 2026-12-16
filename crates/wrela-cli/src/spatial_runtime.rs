@@ -16,10 +16,11 @@
 //! worker threads, and every `HashlifeDag` deduplication measurement runs on real committed
 //! `.Wrela` state pages.
 
-use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::time::Instant;
 use wrela_host::archipelago::{
     ArchipelagoError, CowMemoryReport, CowPageOverlay, SharedBasePages,
@@ -34,7 +35,9 @@ use wrela_host::spatial_os::{
     SpatialOsError, SuperblockSlot,
 };
 use wrela_host::time_schedule::{QueuedWork, RolloverQueue, ScheduleError, Tick64};
-use wrela_host::{fnv1a_64, CartridgeManifest, MemoryLayout, WrelaHost, WrelaInstance};
+use wrela_host::{
+    fnv1a_64, CartridgeManifest, MemoryLayout, ModuleCache, WrelaHost, WrelaInstance,
+};
 use wrela_tune::oracle::{Operation, OracleWorker};
 use wrela_tune::world::World;
 
@@ -258,6 +261,47 @@ impl CompiledWrelaWorld {
         }
         vm.state_mut().copy_from_slice(state_bytes);
         Ok(vm)
+    }
+
+    /// Pre-compile the Wasm module once per 4-slot `ModuleCache` batch and return `count`
+    /// isolated `WrelaInstance`s ready for zero-JIT multi-core parallel execution, alongside
+    /// `(compile_and_bind_us, jit_compiles)`.
+    pub fn instantiate_pool(
+        &self,
+        count: usize,
+    ) -> Result<(Vec<WrelaInstance>, u64, u64), SpatialRuntimeError> {
+        let n = count.max(1);
+        let t0 = Instant::now();
+        let mut out = Vec::with_capacity(n);
+        let mut jit_compiles = 0u64;
+        let mut remaining = n;
+        // `WrelaHost::with_layout` reserves 4 concurrent pooled slots per engine.
+        while remaining > 0 {
+            let batch = remaining.min(4);
+            let mut cache = ModuleCache::default();
+            for _ in 0..batch {
+                let manifest = CartridgeManifest::parse(&self.abi_metadata)
+                    .map_err(|e| SpatialRuntimeError::Host(e.to_string()))?;
+                let (mut vm, hit) = cache
+                    .instantiate(&self.wasm_bytes, &self.wasm_metadata, manifest)
+                    .map_err(SpatialRuntimeError::Host)?;
+                if !hit {
+                    jit_compiles += 1;
+                }
+                if self.init_state_bytes.len() != vm.state().len() {
+                    return Err(SpatialRuntimeError::Host(format!(
+                        "state length mismatch: provided {} != vm state {}",
+                        self.init_state_bytes.len(),
+                        vm.state().len()
+                    )));
+                }
+                vm.state_mut().copy_from_slice(&self.init_state_bytes);
+                out.push(vm);
+            }
+            remaining -= batch;
+        }
+        let elapsed_us = (t0.elapsed().as_micros() as u64).max(1);
+        Ok((out, elapsed_us, jit_compiles))
     }
 
     /// Build the real `Pi5ResourceEnvelope` populated with this compiled `.Wrela` world's
@@ -1307,15 +1351,43 @@ impl LiveWrelaArchipelago {
 }
 
 // ============================================================================
-// M6 Graduation 2: Speculative Parallel-in-Time `PararealScheduler`
-// Directly on Real Compiled `.Wrela` Worlds (Rule #214: Zero Rust Mini-Worlds)
+// M6/M7 Graduation 2: Speculative Parallel-in-Time `PararealScheduler`
+// Directly on Real Compiled `.Wrela` Worlds with Persistent Pre-Compiled
+// Wasmtime Worker Pool (Zero Per-Call JIT Recompile, Zero Rust Mini-Worlds)
 // ============================================================================
 
-thread_local! {
-    /// Per-worker-thread cached `WrelaInstance` keyed by `CompiledWrelaWorld::world_fingerprint()`.
-    /// Zero mutable state is shared across worker threads; every `fine_step` overwrites `state`
-    /// and zeroes `input`/`output`/`eval`/`scratch` before invoking `step_v2`.
-    static TL_PARAREAL_VM: RefCell<Option<(u64, WrelaInstance)>> = const { RefCell::new(None) };
+/// Deterministic full-state 64-bit word-strided digest covering every byte of `bytes`
+/// (~8x faster than byte-wise FNV-1a on 1.83 MB watershed states while remaining sensitive
+/// to every single bit; window boundaries still use canonical byte-wise `fnv1a_64` + exact `Eq`).
+#[inline]
+fn fast_state_digest_64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 14_695_981_039_346_656_037u64;
+    let mut chunks = bytes.chunks_exact(8);
+    for c in &mut chunks {
+        let w = u64::from_le_bytes(c.try_into().unwrap());
+        h ^= w;
+        h = h.wrapping_mul(1_099_511_628_211);
+    }
+    for &b in chunks.remainder() {
+        h ^= b as u64;
+        h = h.wrapping_mul(1_099_511_628_211);
+    }
+    h
+}
+
+struct PooledVmGuard<'a> {
+    pool: &'a Mutex<Vec<WrelaInstance>>,
+    vm: Option<WrelaInstance>,
+}
+
+impl<'a> Drop for PooledVmGuard<'a> {
+    fn drop(&mut self) {
+        if let Some(vm) = self.vm.take() {
+            if let Ok(mut guard) = self.pool.lock() {
+                guard.push(vm);
+            }
+        }
+    }
 }
 
 /// Canonical full linear-memory state of a real compiled `.Wrela` world for S6 `Parareal`
@@ -1440,28 +1512,76 @@ pub enum WrelaCoarsePredictor {
     },
 }
 
-/// `TimeWarpSystem` implementation wrapping a REAL compiled `.Wrela` cartridge (`WrelaInstance`).
+/// `TimeWarpSystem` implementation wrapping a REAL compiled `.Wrela` cartridge (`WrelaInstance`)
+/// backed by a persistent pre-compiled worker pool (zero per-thread JIT recompile inside
+/// `PararealScheduler::run`, zero shared mutable linear memory across threads).
 pub struct LiveWrelaPararealSystem {
     pub compiled: CompiledWrelaWorld,
     pub world_fingerprint: u64,
     pub fuel_per_tick: u64,
     pub predictor: WrelaCoarsePredictor,
     pub first_stop_rule: Option<WrelaFirstStopRule>,
+    vm_pool: Mutex<Vec<WrelaInstance>>,
+    pub pool_capacity: usize,
+    pub cold_pool_init_us: u64,
+    pub cold_jit_compiles: u64,
+    pub runtime_jit_compiles: AtomicU64,
+    pub pool_checkouts: AtomicU64,
 }
 
 impl LiveWrelaPararealSystem {
+    /// Construct a `LiveWrelaPararealSystem` with a default 4-worker pre-compiled pool
+    /// (1 single Cranelift JIT compile shared across all 4 workers via `ModuleCache`).
     pub fn new(
         compiled: CompiledWrelaWorld,
         fuel_per_tick: u64,
         predictor: WrelaCoarsePredictor,
     ) -> Self {
+        Self::new_with_workers(compiled, 4, fuel_per_tick, predictor)
+            .expect("instantiate default 4-worker compiled WrelaInstance pool")
+    }
+
+    /// Construct a `LiveWrelaPararealSystem` pre-populated with `num_workers` isolated
+    /// `WrelaInstance`s compiled via `ModuleCache` so `PararealScheduler::run` pays zero JIT cost.
+    pub fn new_with_workers(
+        compiled: CompiledWrelaWorld,
+        num_workers: usize,
+        fuel_per_tick: u64,
+        predictor: WrelaCoarsePredictor,
+    ) -> Result<Self, SpatialRuntimeError> {
+        let workers = num_workers.max(1);
         let world_fingerprint = compiled.world_fingerprint();
-        Self {
+        let (instances, cold_pool_init_us, cold_jit_compiles) = compiled.instantiate_pool(workers)?;
+        Ok(Self {
             compiled,
             world_fingerprint,
             fuel_per_tick,
             predictor,
             first_stop_rule: None,
+            vm_pool: Mutex::new(instances),
+            pool_capacity: workers,
+            cold_pool_init_us,
+            cold_jit_compiles,
+            runtime_jit_compiles: AtomicU64::new(0),
+            pool_checkouts: AtomicU64::new(0),
+        })
+    }
+
+    fn checkout_vm(&self) -> PooledVmGuard<'_> {
+        self.pool_checkouts.fetch_add(1, Ordering::Relaxed);
+        let existing = self.vm_pool.lock().unwrap().pop();
+        let vm = match existing {
+            Some(vm) => vm,
+            None => {
+                self.runtime_jit_compiles.fetch_add(1, Ordering::Relaxed);
+                self.compiled
+                    .instantiate(&self.compiled.init_state_bytes)
+                    .expect("fallback instantiate compiled WrelaInstance")
+            }
+        };
+        PooledVmGuard {
+            pool: &self.vm_pool,
+            vm: Some(vm),
         }
     }
 
@@ -1505,8 +1625,8 @@ impl LiveWrelaPararealSystem {
             let post = vm.state().to_vec();
             let ev = WrelaTickEvent {
                 tick_lo: u32::from_le_bytes(post[..4].try_into().unwrap()),
-                state_hash: fnv1a_64(&post),
-                output_hash: fnv1a_64(vm.output()),
+                state_hash: fast_state_digest_64(&post),
+                output_hash: fast_state_digest_64(vm.output()),
             };
             det = det.fold_event(&ev);
             states.push(post);
@@ -1524,48 +1644,35 @@ impl TimeWarpSystem for LiveWrelaPararealSystem {
     type Event = WrelaTickEvent;
 
     fn fine_step(&self, state: &Self::State, input: &Self::Input) -> (Self::State, Self::Event) {
-        TL_PARAREAL_VM.with(|cell| {
-            let mut slot = cell.borrow_mut();
-            let needs_init = match slot.as_ref() {
-                Some((fp, _)) => *fp != self.world_fingerprint,
-                None => true,
-            };
-            if needs_init {
-                let vm = self
-                    .compiled
-                    .instantiate(&self.compiled.init_state_bytes)
-                    .expect("instantiate thread-local compiled WrelaInstance");
-                *slot = Some((self.world_fingerprint, vm));
-            }
-            let (_, vm) = slot.as_mut().unwrap();
-            vm.state_mut().copy_from_slice(&state.state_bytes);
-            vm.input_mut().fill(0);
-            vm.output_mut().fill(0);
-            vm.eval_seg_mut().fill(0);
-            vm.scratch_mut().fill(0);
-            if let Some((ch, payload)) = &input.channel_push {
-                let ok = vm
-                    .push_channel(ch, payload)
-                    .expect("push_channel on compiled WrelaInstance");
-                assert!(ok, "input channel `{ch}` full at tick {}", input.tick_index);
-            }
-            vm.step_v2(self.fuel_per_tick)
-                .expect("step_v2 on compiled WrelaInstance");
-            let post_bytes = vm.state().to_vec();
-            let tick_lo = u32::from_le_bytes(post_bytes[..4].try_into().unwrap());
-            let state_hash = fnv1a_64(&post_bytes);
-            let output_hash = fnv1a_64(vm.output());
-            (
-                WrelaCanonicalState {
-                    state_bytes: post_bytes,
-                },
-                WrelaTickEvent {
-                    tick_lo,
-                    state_hash,
-                    output_hash,
-                },
-            )
-        })
+        let mut guard = self.checkout_vm();
+        let vm = guard.vm.as_mut().unwrap();
+        vm.state_mut().copy_from_slice(&state.state_bytes);
+        vm.input_mut().fill(0);
+        vm.output_mut().fill(0);
+        vm.eval_seg_mut().fill(0);
+        vm.scratch_mut().fill(0);
+        if let Some((ch, payload)) = &input.channel_push {
+            let ok = vm
+                .push_channel(ch, payload)
+                .expect("push_channel on compiled WrelaInstance");
+            assert!(ok, "input channel `{ch}` full at tick {}", input.tick_index);
+        }
+        vm.step_v2(self.fuel_per_tick)
+            .expect("step_v2 on compiled WrelaInstance");
+        let post_bytes = vm.state().to_vec();
+        let tick_lo = u32::from_le_bytes(post_bytes[..4].try_into().unwrap());
+        let state_hash = fast_state_digest_64(&post_bytes);
+        let output_hash = fast_state_digest_64(vm.output());
+        (
+            WrelaCanonicalState {
+                state_bytes: post_bytes,
+            },
+            WrelaTickEvent {
+                tick_lo,
+                state_hash,
+                output_hash,
+            },
+        )
     }
 
     fn observe_monitor(
@@ -1657,16 +1764,30 @@ impl TimeWarpSystem for LiveWrelaPararealSystem {
 }
 
 /// Honest empirical comparison of `PararealScheduler` vs uninterrupted serial `WrelaInstance`
-/// execution on a real compiled `.Wrela` world.
+/// execution on a real compiled `.Wrela` world (reporting both cold-compile-included AND warm
+/// steady-state speedups against both S6 `run_serial` and raw uninstrumented Wasmtime).
 #[derive(Clone, Debug)]
 pub struct LivePararealReport {
     pub world_name: String,
     pub total_ticks: usize,
     pub window_size: usize,
     pub num_threads: usize,
+    pub cold_pool_init_us: u64,
+    pub cold_serial_compile_us: u64,
+    pub cold_jit_compiles: u64,
+    pub runtime_jit_compiles: u64,
+    pub pool_checkouts: u64,
     pub serial_us: u64,
+    pub raw_wasm_serial_us: u64,
     pub parareal_us: u64,
+    /// Warm steady-state speedup vs S6 `run_serial` (`serial_us / parareal_us`).
     pub speedup: f64,
+    /// Warm steady-state speedup vs raw uninstrumented `WrelaInstance::step_v2` loop.
+    pub speedup_vs_raw_wasm: f64,
+    /// Cold wall speedup including JIT compile (`(cold_serial_compile_us + serial_us) / (cold_pool_init_us + parareal_us)`).
+    pub cold_speedup: f64,
+    /// Cold wall speedup vs cold raw Wasmtime (`(cold_serial_compile_us + raw_wasm_serial_us) / (cold_pool_init_us + parareal_us)`).
+    pub cold_speedup_vs_raw_wasm: f64,
     pub metrics: PararealMetrics,
     pub bit_exact_state: bool,
     pub bit_exact_events: bool,
@@ -1675,9 +1796,10 @@ pub struct LivePararealReport {
     pub stop_event: Option<StopEvent>,
 }
 
-/// Execute both exact serial reference (`run_serial`) and speculative `PararealScheduler` on a
-/// real compiled `.Wrela` world, verifying bit-exact state, ordered events, detector digest,
-/// and `FirstStop` seal while honestly reporting wall-clock timing and rollback overhead.
+/// Execute raw uninterrupted Wasmtime `step_v2`, exact S6 `run_serial`, and speculative
+/// `PararealScheduler` on a real compiled `.Wrela` world, verifying bit-exact state, ordered
+/// events, detector digest, and `FirstStop` seal while honestly reporting BOTH cold and warm
+/// speedups and verifying zero runtime JIT recompilations.
 pub fn run_live_wrela_parareal(
     sys: &LiveWrelaPararealSystem,
     inputs: &[WrelaTickInput],
@@ -1690,16 +1812,59 @@ pub fn run_live_wrela_parareal(
         WrelaDetectorState::default(),
     );
 
+    // 1. Measure single-instance cold compile time + raw uninstrumented serial Wasmtime loop.
+    let t_cold_serial = Instant::now();
+    let mut raw_vm = sys.compiled.instantiate(&sys.compiled.init_state_bytes)?;
+    let cold_serial_compile_us = (t_cold_serial.elapsed().as_micros() as u64).max(1);
+
+    let t_raw = Instant::now();
+    for inp in inputs {
+        raw_vm.input_mut().fill(0);
+        if let Some((ch, payload)) = &inp.channel_push {
+            let ok = raw_vm
+                .push_channel(ch, payload)
+                .map_err(SpatialRuntimeError::Host)?;
+            if !ok {
+                return Err(SpatialRuntimeError::Host(format!(
+                    "raw serial channel `{ch}` full at tick {}",
+                    inp.tick_index
+                )));
+            }
+        }
+        raw_vm
+            .step_v2(sys.fuel_per_tick)
+            .map_err(SpatialRuntimeError::Host)?;
+    }
+    let raw_wasm_serial_us = (t_raw.elapsed().as_micros() as u64).max(1);
+
+    // 2. Measure warm exact S6 `run_serial` (with per-tick event & monitor trace).
     let t_serial = Instant::now();
     let serial_cursor = run_serial(sys, init_cursor.clone(), inputs);
     let serial_us = (t_serial.elapsed().as_micros() as u64).max(1);
 
+    // 3. Measure warm speculative multi-core `PararealScheduler::run` using the pre-compiled pool.
+    let jit_before = sys.runtime_jit_compiles.load(Ordering::Relaxed);
+    let checkouts_before = sys.pool_checkouts.load(Ordering::Relaxed);
     let scheduler = PararealScheduler::new(config.clone())?;
     let t_par = Instant::now();
     let (par_cursor, metrics) = scheduler.run(sys, init_cursor, inputs)?;
     let parareal_us = (t_par.elapsed().as_micros() as u64).max(1);
+    let runtime_jit_compiles = sys
+        .runtime_jit_compiles
+        .load(Ordering::Relaxed)
+        .saturating_sub(jit_before);
+    let pool_checkouts = sys
+        .pool_checkouts
+        .load(Ordering::Relaxed)
+        .saturating_sub(checkouts_before);
 
-    let bit_exact_state = par_cursor.world == serial_cursor.world
+    let raw_matches = if serial_cursor.stop.is_none() {
+        par_cursor.world.state_bytes.as_slice() == raw_vm.state()
+    } else {
+        true
+    };
+    let bit_exact_state = raw_matches
+        && par_cursor.world == serial_cursor.world
         && par_cursor.detector == serial_cursor.detector
         && par_cursor.committed_ticks == serial_cursor.committed_ticks
         && par_cursor.attempted_ticks == serial_cursor.attempted_ticks;
@@ -1707,14 +1872,27 @@ pub fn run_live_wrela_parareal(
     let bit_exact_stop = par_cursor.stop == serial_cursor.stop;
     let final_state_hash = par_cursor.world.state_hash();
 
+    let cold_serial_total = (cold_serial_compile_us + serial_us) as f64;
+    let cold_raw_total = (cold_serial_compile_us + raw_wasm_serial_us) as f64;
+    let cold_parareal_total = (sys.cold_pool_init_us + parareal_us) as f64;
+
     Ok(LivePararealReport {
         world_name: sys.compiled.world_name.clone(),
         total_ticks: inputs.len(),
         window_size: config.window_size,
         num_threads: config.num_threads,
+        cold_pool_init_us: sys.cold_pool_init_us,
+        cold_serial_compile_us,
+        cold_jit_compiles: sys.cold_jit_compiles,
+        runtime_jit_compiles,
+        pool_checkouts,
         serial_us,
+        raw_wasm_serial_us,
         parareal_us,
         speedup: (serial_us as f64) / (parareal_us as f64),
+        speedup_vs_raw_wasm: (raw_wasm_serial_us as f64) / (parareal_us as f64),
+        cold_speedup: cold_serial_total / cold_parareal_total,
+        cold_speedup_vs_raw_wasm: cold_raw_total / cold_parareal_total,
         metrics,
         bit_exact_state,
         bit_exact_events,

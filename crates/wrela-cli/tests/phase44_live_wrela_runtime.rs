@@ -880,7 +880,8 @@ fn phase44_parareal_live_wrela_convergence_mid_horizon_shock_and_collision_contr
     let day_256 = make_inputs(256, None);
     let warm_256 =
         LiveWrelaPararealSystem::record_warm_baseline(&fw, &day_256, 1_000_000_000).unwrap();
-    let sys_warm_256 = LiveWrelaPararealSystem::new(fw.clone(), 1_000_000_000, warm_256);
+    let sys_warm_256 =
+        LiveWrelaPararealSystem::new_with_workers(fw.clone(), 4, 1_000_000_000, warm_256).unwrap();
     let cfg_256 = PararealConfig {
         window_size: 32,
         max_windows: 8,
@@ -895,17 +896,109 @@ fn phase44_parareal_live_wrela_convergence_mid_horizon_shock_and_collision_contr
     assert_eq!(rep_warm_256.metrics.iterations, 1);
     assert_eq!(rep_warm_256.metrics.speculative_windows_accepted, 7);
     assert_eq!(rep_warm_256.metrics.speculative_windows_rolled_back, 0);
+    assert_eq!(rep_warm_256.cold_jit_compiles, 1);
+    assert_eq!(rep_warm_256.runtime_jit_compiles, 0);
+
+    // 6b. Longer horizon warm steady-state sweep (1,024 ticks = 8 x 128-tick windows across 4 threads)
+    //     to measure multi-core scaling past thread-dispatch overhead on real FrontierWorld.Wrela!
+    let day_1024 = make_inputs(1024, None);
+    let warm_1024 =
+        LiveWrelaPararealSystem::record_warm_baseline(&fw, &day_1024, 1_000_000_000).unwrap();
+    let sys_warm_1024 =
+        LiveWrelaPararealSystem::new_with_workers(fw.clone(), 4, 1_000_000_000, warm_1024).unwrap();
+    let cfg_1024 = PararealConfig {
+        window_size: 128,
+        max_windows: 8,
+        max_iterations: 8,
+        num_threads: 4,
+        adaptive_backoff: false,
+        disable_serial_fallback: true,
+        force_hash_collision: false,
+    };
+    let rep_warm_1024 = run_live_wrela_parareal(&sys_warm_1024, &day_1024, cfg_1024).unwrap();
+    assert!(rep_warm_1024.bit_exact_state && rep_warm_1024.bit_exact_events && rep_warm_1024.bit_exact_stop);
+    assert_eq!(rep_warm_1024.metrics.iterations, 1);
+    assert_eq!(rep_warm_1024.metrics.speculative_windows_accepted, 7);
+    assert_eq!(rep_warm_1024.metrics.speculative_windows_rolled_back, 0);
+    assert_eq!(rep_warm_1024.cold_jit_compiles, 1);
+    assert_eq!(rep_warm_1024.runtime_jit_compiles, 0);
+
+    // 7. Real compiled 64x64 `phase40_watershed.Wrela` (1,835,008 B state!):
+    //    Persistent 4-worker pre-compiled pool (1 single Cranelift compile total, 0 runtime JIT),
+    //    64 ticks = 8 x 8-tick windows across 4 threads (warm steady-state + forced hash-collision
+    //    structural-Eq control on 1.83 MB watershed states!).
+    let ws_path = repo_root().join("cartridges/bench_v2/phase40_watershed.Wrela");
+    let ws = CompiledWrelaWorld::compile_from_file(&mut worker, &ws_path)
+        .expect("compile phase40_watershed.Wrela");
+    let ws_inputs: Vec<WrelaTickInput> = (0..64)
+        .map(|t| WrelaTickInput {
+            tick_index: t,
+            channel_push: None,
+        })
+        .collect();
+    let ws_warm =
+        LiveWrelaPararealSystem::record_warm_baseline(&ws, &ws_inputs, 1_000_000_000).unwrap();
+    let sys_ws_warm =
+        LiveWrelaPararealSystem::new_with_workers(ws.clone(), 4, 1_000_000_000, ws_warm).unwrap();
+    let cfg_ws = PararealConfig {
+        window_size: 8,
+        max_windows: 8,
+        max_iterations: 8,
+        num_threads: 4,
+        adaptive_backoff: false,
+        disable_serial_fallback: true,
+        force_hash_collision: false,
+    };
+    let rep_ws_warm = run_live_wrela_parareal(&sys_ws_warm, &ws_inputs, cfg_ws).unwrap();
+    assert!(rep_ws_warm.bit_exact_state && rep_ws_warm.bit_exact_events && rep_ws_warm.bit_exact_stop);
+    assert_eq!(rep_ws_warm.metrics.iterations, 1);
+    assert_eq!(rep_ws_warm.metrics.speculative_windows_accepted, 7);
+    assert_eq!(rep_ws_warm.metrics.speculative_windows_rolled_back, 0);
+    assert_eq!(rep_ws_warm.cold_jit_compiles, 1);
+    assert_eq!(rep_ws_warm.runtime_jit_compiles, 0);
+
+    // Forced hash-collision negative control on 8 ticks of 1.83 MB `phase40_watershed.Wrela`:
+    let sys_ws_coll = LiveWrelaPararealSystem::new_with_workers(
+        ws.clone(),
+        2,
+        1_000_000_000,
+        WrelaCoarsePredictor::ClockAdvanceOnly,
+    )
+    .unwrap();
+    let cfg_ws_coll = PararealConfig {
+        window_size: 4,
+        max_windows: 2,
+        max_iterations: 4,
+        num_threads: 2,
+        adaptive_backoff: false,
+        disable_serial_fallback: true,
+        force_hash_collision: true,
+    };
+    let rep_ws_coll = run_live_wrela_parareal(&sys_ws_coll, &ws_inputs[..8], cfg_ws_coll).unwrap();
+    assert!(rep_ws_coll.bit_exact_state && rep_ws_coll.bit_exact_events && rep_ws_coll.bit_exact_stop);
+    assert_eq!(rep_ws_coll.runtime_jit_compiles, 0);
+    assert!(
+        rep_ws_coll.metrics.hash_collisions_caught > 0,
+        "forced hash collision control must catch real structural mismatches on 1.83 MB watershed"
+    );
 
     for (label, rep) in [
-        ("ClockAdvanceOnly(64t,W=8,4T)", &rep_naive),
-        ("AdversarialCorrupt(64t,W=8,4T)", &rep_corrupt),
-        ("WarmBaseline+Shock@20(64t,W=8,4T)", &rep_shock),
-        ("ForcedHashCollision(64t,W=8,4T)", &rep_coll),
-        ("FirstStop_wood>=8(64t,W=8,4T)", &rep_stop),
-        ("WarmSteadyState(256t,W=32,4T)", &rep_warm_256),
+        ("Frontier/ClockAdvanceOnly(64t,W=8,4T)", &rep_naive),
+        ("Frontier/AdversarialCorrupt(64t,W=8,4T)", &rep_corrupt),
+        ("Frontier/WarmBaseline+Shock@20(64t,W=8,4T)", &rep_shock),
+        ("Frontier/ForcedHashCollision(64t,W=8,4T)", &rep_coll),
+        ("Frontier/FirstStop_wood>=8(64t,W=8,4T)", &rep_stop),
+        ("Frontier/WarmSteadyState(256t,W=32,4T)", &rep_warm_256),
+        ("Frontier/WarmSteadyState(1024t,W=128,4T)", &rep_warm_1024),
+        ("Watershed/WarmSteadyState(64t,W=8,4T)", &rep_ws_warm),
+        ("Watershed/ForcedHashCollision(8t,W=4,2T)", &rep_ws_coll),
     ] {
+        assert_eq!(
+            rep.runtime_jit_compiles, 0,
+            "{label}: persistent pre-compiled pool must perform 0 runtime JIT compiles!"
+        );
         println!(
-            "[PHASE44-LIVE-PARAREAL] {} iters={} fine_steps={} accepted={} rolled_back={} coll_caught={} early_stops={} | serial_us={} parareal_us={} speedup={:.2}x | bit_exact={} hash={:#x}",
+            "[PHASE44-LIVE-PARAREAL] {} iters={} fine={} acc={} rb={} coll={} stop={} jit={}/{} | cold_pool_us={} cold_ser_us={} | raw_us={} ser_us={} par_us={} | warm={:.2}x warm_vs_raw={:.2}x cold={:.2}x cold_vs_raw={:.2}x | bit_exact={} hash={:#x}",
             label,
             rep.metrics.iterations,
             rep.metrics.fine_steps_executed,
@@ -913,11 +1006,144 @@ fn phase44_parareal_live_wrela_convergence_mid_horizon_shock_and_collision_contr
             rep.metrics.speculative_windows_rolled_back,
             rep.metrics.hash_collisions_caught,
             rep.metrics.early_stop_rollbacks,
+            rep.cold_jit_compiles,
+            rep.runtime_jit_compiles,
+            rep.cold_pool_init_us,
+            rep.cold_serial_compile_us,
+            rep.raw_wasm_serial_us,
             rep.serial_us,
             rep.parareal_us,
             rep.speedup,
+            rep.speedup_vs_raw_wasm,
+            rep.cold_speedup,
+            rep.cold_speedup_vs_raw_wasm,
             rep.bit_exact_state && rep.bit_exact_events && rep.bit_exact_stop,
             rep.final_state_hash
         );
     }
+}
+
+#[test]
+fn phase44_wrela_spatial_cli_check_and_negative_controls() {
+    use std::process::Command;
+
+    let bin = PathBuf::from(env!("CARGO_BIN_EXE_wrela"));
+    let root = repo_root();
+    let oracle_bin = std::env::var_os("WRELA_ORACLE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| root.join("spec/.lake/build/bin/wrela-oracle"));
+    let fw_path = root.join("cartridges/showcase/FrontierWorld.Wrela");
+
+    // 1. Positive CLI test: run `wrela spatial --check` TWICE and verify exact deterministic JSON receipt!
+    let run_cli = |extra_args: &[&str]| {
+        Command::new(&bin)
+            .current_dir(&root)
+            .arg("spatial")
+            .args(extra_args)
+            .output()
+            .expect("spawn wrela spatial")
+    };
+
+    let oracle_str = oracle_bin.to_string_lossy().to_string();
+    let fw_str = fw_path.to_string_lossy().to_string();
+    let args = [
+        "--check",
+        fw_str.as_str(),
+        "--ticks",
+        "24",
+        "--islands",
+        "16",
+        "--workers",
+        "4",
+        "--oracle",
+        oracle_str.as_str(),
+    ];
+
+    let out1 = run_cli(&args);
+    assert!(
+        out1.status.success(),
+        "wrela spatial --check failed (exit {:?}):\nstderr:\n{}",
+        out1.status.code(),
+        String::from_utf8_lossy(&out1.stderr)
+    );
+    let json1: serde_json::Value =
+        serde_json::from_slice(&out1.stdout).expect("wrela spatial stdout must be valid JSON");
+
+    let out2 = run_cli(&args);
+    assert!(
+        out2.status.success(),
+        "second wrela spatial --check failed:\nstderr:\n{}",
+        String::from_utf8_lossy(&out2.stderr)
+    );
+    let json2: serde_json::Value =
+        serde_json::from_slice(&out2.stdout).expect("second wrela spatial stdout must be valid JSON");
+
+    assert_eq!(json1["status"], "ok");
+    assert_eq!(
+        json1["deterministic_receipt"], json2["deterministic_receipt"],
+        "deterministic_receipt must be 100% identical across repeated CLI runs"
+    );
+
+    let r = &json1["deterministic_receipt"];
+    assert_eq!(r["world"], "FrontierWorld");
+    assert_eq!(r["parir_verified"], true);
+    assert_eq!(r["pi5_envelope"]["valid"], true);
+    assert_eq!(r["spatial_os"]["torn_cold_restore_bit_exact"], true);
+    assert_eq!(r["spatial_os"]["restored_branch"], "home");
+    assert_eq!(r["spatial_os"]["stale_epoch_rejected"], true);
+    assert_eq!(r["spatial_os"]["double_corrupt_rejected"], true);
+    assert_eq!(r["archipelago_cow"]["zero_bleed_verified"], true);
+    assert_eq!(r["archipelago_cow"]["standalone_parity_bit_exact"], true);
+    assert!(r["archipelago_cow"]["compression_ratio_x100"].as_u64().unwrap() > 100);
+    assert_eq!(r["parareal"]["bit_exact"], true);
+    assert_eq!(r["parareal"]["runtime_jit_compiles"], 0);
+    assert!(r["parareal"]["forced_hash_collisions_caught"].as_u64().unwrap() > 0);
+    assert_eq!(r["experiment_ledger"]["roundtrip_verified"], true);
+    assert_eq!(r["experiment_ledger"]["tamper_rejected"], true);
+
+    println!(
+        "[PHASE44-CLI-SPATIAL] world={} final_hash={} cow_x100={} parareal_warm={}x parareal_cold={}x ledger_commit={} bytes={}",
+        r["world"],
+        r["spatial_os"]["final_state_hash"],
+        r["archipelago_cow"]["compression_ratio_x100"],
+        json1["timing_telemetry"]["warm_speedup"],
+        json1["timing_telemetry"]["cold_speedup"],
+        r["experiment_ledger"]["manifest_commitment_hash"],
+        r["experiment_ledger"]["checkpoint_bytes"]
+    );
+
+    // 2. Fail-closed CLI negative controls (all MUST exit non-zero!):
+    let bad_missing = run_cli(&[]);
+    assert!(!bad_missing.status.success(), "missing --check must fail closed");
+
+    let bad_flag = run_cli(&["--check", fw_str.as_str(), "--unknown-flag"]);
+    assert!(!bad_flag.status.success(), "unknown flag must fail closed");
+
+    let bad_ticks = run_cli(&["--check", fw_str.as_str(), "--ticks", "0"]);
+    assert!(!bad_ticks.status.success(), "--ticks 0 must fail closed");
+
+    let bad_islands = run_cli(&["--check", fw_str.as_str(), "--islands", "0"]);
+    assert!(!bad_islands.status.success(), "--islands 0 must fail closed");
+
+    let bad_workers = run_cli(&["--check", fw_str.as_str(), "--workers", "0"]);
+    assert!(!bad_workers.status.success(), "--workers 0 must fail closed");
+
+    let bad_missing_file = run_cli(&["--check", "cartridges/does_not_exist_spatial.Wrela"]);
+    assert!(
+        !bad_missing_file.status.success(),
+        "nonexistent cartridge path must fail closed"
+    );
+
+    let corrupt_path = std::env::temp_dir().join(format!(
+        "wrela_spatial_corrupt_{}.Wrela",
+        std::process::id()
+    ));
+    std::fs::write(&corrupt_path, b"world Broken { invalid syntax @@@").unwrap();
+    let corrupt_str = corrupt_path.to_string_lossy().to_string();
+    let bad_corrupt = run_cli(&["--check", corrupt_str.as_str(), "--oracle", oracle_str.as_str()]);
+    let _ = std::fs::remove_file(&corrupt_path);
+    assert!(
+        !bad_corrupt.status.success(),
+        "corrupted .Wrela source must fail closed with non-zero exit"
+    );
 }
