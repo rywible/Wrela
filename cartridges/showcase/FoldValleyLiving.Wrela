@@ -1,11 +1,12 @@
-// Phase 45 M17 AC9 Convergence: 3 Embodied Residents Living on a Real 2D Spatial Fold Valley Watershed.
+// Phase 45 M18 AC9 Living Civic Watershed (`FoldValleyLiving.Wrela`):
 // Unifies real 2D `grid2d(8, 8)` spatial watershed hydrology, committed M9 water quality/botany
 // (`WorldRegions` + `Botany`), 2D sheet-moisture `flux` diffusion (`Physics`), 3 embodied residents
 // (`Body21` + `Sensorium24D`) with paid movement, paid physical weir/berm breach, peer 1/r^2
-// speech across a physical SDF stone bluff, and a physical Library `WaveScroll` bench
-// (`Knowledge` + `Library3D`).
+// speech across a physical SDF stone bluff, physical Library `WaveScroll` bench (`Knowledge` +
+// `Library3D`), shared physical courtyard board (`Games3D`), embodied Socratic critique
+// (`SocraticTutor` + `PredLang`), and Layer A-D constitutional/anti-mob enforcement (`MoralV2`).
 //
-// Certifies 6/6 statically proved nonnegative integer conservation laws (`wrela prove --v2
+// Certifies 7/7 statically proved nonnegative integer conservation laws (`wrela prove --v2
 // --require-all --require-integer`), strict BlanketScope isolation (`owners: 3`,
 // `privateHistory: true`, `physicalDependencies: false`), and 6-path bit-exact parity
 // (`Typed`, `ParIR`, `AuditWasm`, `Wasmtime`, `WGSL`, `2-step SRAM WGSL`, `sram <= 16384 B`).
@@ -16,6 +17,10 @@ import "std/body_21.Wrela" as Body<Agent>;
 import "std/sensorium_24d.Wrela" as Sense<Agent>;
 import "std/knowledge.Wrela" as Know;
 import "std/library_3d.Wrela" as Lib3D;
+import "std/games_3d.Wrela" as Games;
+import "std/socratic_tutor.Wrela" as Socratic;
+import "std/pred_lang.Wrela" as Lang;
+import "std/moral_v2.Wrela" as Moral;
 
 world FoldValleyLiving {
   index Basin = fin(1);
@@ -35,7 +40,9 @@ world FoldValleyLiving {
   //               5 = breach berm at cell (2,3) (Body21 cmd 18 tariff = 5 mJ; requires cell==(2,3)!)
   //               6 = speak peer acoustic token (Body21 cmd 20 tariff = 4 mJ + 2 mJ init + 2 mJ art = 8 mJ)
   //               7 = inscribe WaveScroll (5 mJ), 8 = read WaveScroll (2 mJ)
-  //   shared_payload: opaque integer word (spoken phoneme token ID for cmd 6, or scroll word for cmd 7).
+  //               9 = move conserved Games3D courtyard token (2 mJ, requires z == 3 proximity!)
+  //              10 = press Games3D 4x4 Lights Out courtyard slate (2 mJ, requires z == 3; payload bits 0..3 = cx,cy)
+  //   shared_payload: opaque integer word (spoken phoneme/claim ID, scroll word, or Lights Out coords).
   channel valley_cfg[cap: 8] : i32 @input;
   channel agent_cmd0[cap: 8] : i32 @input;
   channel agent_cmd1[cap: 8] : i32 @input;
@@ -56,6 +63,13 @@ world FoldValleyLiving {
   field berm_breached[Basin] : i32 = 0 @world;
   field scroll_word[Basin] : i32 = 0 @world;
   field scroll_intact[Basin] : i32 = 1 @world;
+
+  // Shared physical courtyard Games3D board (conserved tokens statically proved == 32):
+  field board_src_tokens[Basin] : i32 = 32 @world;
+  field board_dst_tokens[Basin] : i32 = 0 @world;
+  field pending_tok_move[Basin] : i32 = 0 @world;
+  field board_lights_mask[Basin] : i32 = 0 @world;
+  field e5_welfare_flags[Basin] : i32 = 0 @world;
 
   // Conserved 2D Creek-Channel Water Ledger mapped directly onto cells (2,3)..(6,3)
   // (statically proved `--require-integer` water_closed == 320):
@@ -130,6 +144,8 @@ world FoldValleyLiving {
   field agent_spoke_ok[Agent] : i32 = 0 @world;
   field agent_scroll_rd_ok[Agent] : i32 = 0 @world;
   field agent_scroll_wr_ok[Agent] : i32 = 0 @world;
+  field agent_tok_move_ok[Agent] : i32 = 0 @world;
+  field agent_lights_ok[Agent] : i32 = 0 @world;
   field res_eye[Agent] : vec3<fix16> = 0 @world;
   field luma_open[Agent] : fiber8<i16> = 0 @world;
   field luma_bluff[Agent] : fiber8<i16> = 0 @world;
@@ -154,12 +170,21 @@ world FoldValleyLiving {
   field obs_peer_recv_uj[Agent] : i32 = 0 @sensorium;
   field obs_peer_sees_spk[Agent] : i32 = 0 @sensorium;
   field obs_scroll_out[Agent] : i32 = 0 @sensorium;
+  field obs_board_dst[Agent] : i32 = 0 @sensorium;
+  field obs_board_lights[Agent] : i32 = 0 @sensorium;
+  field obs_board_card_8d[Agent] : i32 = 0 @sensorium;
   field obs_self_energy_mj[Agent] : i32 = 20000 @sensorium;
   field obs_tick[Agent] : i32 = 0 @sensorium;
 
   // --- Private Resident Cognitive State (@mind + @actuator, strictly inside blanket(a)) ---
   field mind_hydro_digest[Agent] : i32 = 0 @mind;
   field mind_social_digest[Agent] : i32 = 0 @mind;
+  field mind_ssm_state[Agent] : i32 = 0 @mind;
+  field mind_eprop_elig[Agent] : i32 = 0 @mind;
+  field mind_ostensive_bind[Agent] : i32 = 0 @mind;
+  field mind_socratic_chord[Agent] : i32 = 0 @mind;
+  field mind_shelf_outcome[Agent] : i32 = 0 @mind;
+  field mind_moral_gate[Agent] : i32 = 0 @mind;
   field mind_ticks_seen[Agent] : i32 = 0 @mind;
   field mind_intent_cmd[Agent] : i32 = 0 @actuator;
 
@@ -237,7 +262,7 @@ world FoldValleyLiving {
       let r_cur = res_energy_mj[a] - r_held;
 
       // Exact Body21 tariffs: rest=1, walk=2, berm breach(cmd 18)=5, speech(cmd 20)=8 (4 rad + 4 heat),
-      // scroll inscribe=5, scroll read=2.
+      // scroll inscribe=5, scroll read=2, Games3D token move=2, Lights Out press=2.
       let req = if cmd == 0 {
         Body__tariff(0, 1)
       } else {
@@ -250,12 +275,14 @@ world FoldValleyLiving {
             if cmd == 6 {
               Body__tariff(20, 1) + 4
             } else {
-              if cmd == 7 { 5 } else { if cmd == 8 { 2 } else { 0 } }
+              if cmd == 7 { 5 } else { if cmd >= 8 && cmd <= 10 { 2 } else { 0 } }
             }
           }
         }
       };
-      let can_pay = req > 0 && r_cur >= req;
+      // Layer A non-overridable survival energy floor (`Moral__layer_a_floor`) + paid check:
+      let safe_cmd = Moral__layer_a_floor(cmd, r_cur);
+      let can_pay = req > 0 && r_cur >= req && (cmd == 0 || safe_cmd != 0);
       let spent = if can_pay { req } else { 0 };
       let rad = if can_pay && cmd == 6 { 4 } else { 0 };
 
@@ -266,10 +293,13 @@ world FoldValleyLiving {
       let cell_i = nz * 8 + nx;
 
       // Berm breach strictly requires physical co-location at stagnant berm cell (2,3) (idx 26) AND paid 5 mJ!
+      // Courtyard Games3D board moves strictly require physical proximity on creek terrace (z == 3) AND paid 2 mJ!
       let breach_ok = if can_pay && cmd == 5 && cell_i == 26 { 1 } else { 0 };
       let spoke_ok = if can_pay && cmd == 6 { 1 } else { 0 };
       let sc_wr_ok = if can_pay && cmd == 7 { 1 } else { 0 };
       let sc_rd_ok = if can_pay && cmd == 8 { 1 } else { 0 };
+      let tok_ok = if can_pay && cmd == 9 && nz == 3 { 1 } else { 0 };
+      let lo_ok = if can_pay && cmd == 10 && nz == 3 { 1 } else { 0 };
 
       store agent_init[a] = 1;
       store agent_x[a] = nx;
@@ -281,6 +311,8 @@ world FoldValleyLiving {
       store agent_spoke_ok[a] = spoke_ok;
       store agent_scroll_wr_ok[a] = sc_wr_ok;
       store agent_scroll_rd_ok[a] = sc_rd_ok;
+      store agent_tok_move_ok[a] = tok_ok;
+      store agent_lights_ok[a] = lo_ok;
       store pending_r_hold[a] = r_held;
       store pending_r_spent[a] = spent;
       store pending_r_rad[a] = rad;
@@ -317,6 +349,21 @@ world FoldValleyLiving {
       let scroll_next = if any_wr == 1 { payload_latched[b] } else { scroll_word[b] };
       let scroll_kept = Know__passive_persist_glyph(scroll_next, 0, scroll_intact[b]);
 
+      // Shared physical Games3D courtyard board (energy-metered, proximity-gated, zero god-code):
+      let any_tok = fold(a: Agent, acc = 0) { if agent_tok_move_ok[a] == 1 { 1 } else { acc } };
+      let tok_mv = if any_tok == 1 {
+        Games__physical_token_transfer(board_src_tokens[b], 2, 1)
+      } else { 0 };
+      let any_lo = fold(a: Agent, acc = 0) { if agent_lights_ok[a] == 1 { 1 } else { acc } };
+      let pay = payload_latched[b];
+      let lo_next = if any_lo == 1 {
+        Games__lights_out_step(board_lights_mask[b], pay & 3, (pay >> 2) & 3, 2)
+      } else { board_lights_mask[b] };
+
+      // Layer D read-only E5 welfare marker (zero behavioral injection).
+      let max_stag = fold(c: Cell, acc = 0) { max(acc, stagnation_ticks[c]) };
+      let e5_flags = Moral__e5_pause_markers(max_stag, 0, 16384);
+
       // Reverse-pipeline lagged 2D flood wave across cells (2,3)->(3,3)->(4,3)->(5,3)->(6,3):
       // Before berm breach: q01 = 0, so 240 water stays impounded & stagnant at (2,3),
       // while (3,3), (4,3), (5,3) remain completely dry!
@@ -330,6 +377,9 @@ world FoldValleyLiving {
       store soundproof_bluff[b] = sp;
       store berm_breached[b] = breached;
       store scroll_word[b] = scroll_kept;
+      store pending_tok_move[b] = tok_mv;
+      store board_lights_mask[b] = lo_next;
+      store e5_welfare_flags[b] = e5_flags;
       store pending_q01[b] = fl01;
       store pending_q12[b] = fl12;
       store pending_q23[b] = fl23;
@@ -337,6 +387,15 @@ world FoldValleyLiving {
       store pending_rain[b] = 0;
       store pending_infil[b] = 0;
       store world_tick[b] = (world_tick[b] + 1) & 1073741823;
+    }
+  }
+
+  // 3c. Statically proved conserved physical courtyard board tokens (`board_tokens_closed == 32`).
+  dynamics account_board_tokens @fast (locality: 0, rewind: none) {
+    for b: Basin {
+      let mv = clamp(pending_tok_move[b], 0, board_src_tokens[b]);
+      store board_src_tokens[b] = board_src_tokens[b] - mv;
+      store board_dst_tokens[b] = board_dst_tokens[b] + mv;
     }
   }
 
@@ -589,6 +648,16 @@ world FoldValleyLiving {
       let sc_out = Lib3D__shelf_brick_read_8d(
         scroll_word[b], 0, 1, 0, rd_ok, 0, 0, 0, shelf_occ);
 
+      // Physical Games3D courtyard board visibility & single-sided card privacy:
+      // Board sits on terrace (z == 3) facing east (face_nx = 1): visible to Agent 1 (x >= 4, front
+      // hemisphere), opaque back (0) to Agent 0 (x <= 3), and occluded (0) to Agent 2 behind bluff!
+      let board_vis = agent_z[a] == 3 || bp == 0;
+      let b_dst = if board_vis { board_dst_tokens[b] } else { 0 };
+      let b_lo = if board_vis { board_lights_mask[b] } else { 0 };
+      let card_vx = if agent_x[a] >= 4 { 1 } else { -1 };
+      let card_occ = if board_vis { 0 } else { 1 };
+      let card_8d = Games__single_sided_face_8d(777, 1, 0, card_vx, 0, 0, 1, card_occ);
+
       store Sense__luma[a] = lu;
       store Sense__sensorium[a] = pack24(
         lo16(lane8(lu, 0)), lo16(lane8(lu, 1)), lo16(lane8(lu, 2)), lo16(lane8(lu, 3)),
@@ -599,8 +668,8 @@ world FoldValleyLiving {
         Sense__gate(true, fl_loc), Sense__gate(true, df_loc),
         Sense__gate(true, wk_loc), Sense__gate(true, peer_heard_tok[a] & 32767),
         Sense__gate(true, peer_recv_uj[a]), Sense__gate(true, peer_sees_spk[a]),
-        Sense__gate(true, sc_out & 32767), Sense__gate(true, res_energy_mj[a]),
-        Sense__gate(true, world_tick[b] & 32767), lo16(0));
+        Sense__gate(true, sc_out & 32767), Sense__gate(true, b_lo & 32767),
+        Sense__gate(true, b_dst), Sense__gate(true, res_energy_mj[a]));
       store obs_cell_x[a] = agent_x[a];
       store obs_cell_z[a] = agent_z[a];
       store obs_local_water[a] = w_loc;
@@ -615,29 +684,71 @@ world FoldValleyLiving {
       store obs_peer_recv_uj[a] = peer_recv_uj[a];
       store obs_peer_sees_spk[a] = peer_sees_spk[a];
       store obs_scroll_out[a] = sc_out;
+      store obs_board_dst[a] = b_dst;
+      store obs_board_lights[a] = b_lo;
+      store obs_board_card_8d[a] = card_8d;
       store obs_self_energy_mj[a] = res_energy_mj[a];
       store obs_tick[a] = world_tick[b];
     }
   }
 
   // 7. Strictly isolated BlanketScope policy across all 3 residents (reads ONLY @sensorium + @mind).
+  //    Executes PredLang SSM/MoE + SocraticTutor ostensive binding/contradiction + MoralV2 Layers A-C!
   dynamics policy @fast blanket(a) (locality: 0, rewind: none) {
     for a: Agent {
       let pkt = Sense__sensorium[a];
       let h_mix = (lane24(pkt, 10) + lane24(pkt, 12) + lane24(pkt, 13) + obs_local_wrack[a]) & 2147483647;
-      let s_mix = ((obs_peer_tok[a] * 31) ^ obs_scroll_out[a]) & 2147483647;
-      store mind_hydro_digest[a] = ((mind_hydro_digest[a] * 17) ^ h_mix) & 2147483647;
-      store mind_social_digest[a] = ((mind_social_digest[a] * 17) ^ s_mix) & 2147483647;
-      store mind_ticks_seen[a] = mind_ticks_seen[a] + 1;
-      store mind_intent_cmd[a] = if obs_local_stagnation[a] >= 4 && obs_self_energy_mj[a] >= 5 {
+      let s_mix = ((obs_peer_tok[a] * 31) ^ obs_scroll_out[a] ^ obs_board_lights[a]) & 2147483647;
+
+      // PredLang selective integer SSM + awake e-prop eligibility + Top-2 sparse MoE routing:
+      let ssm_a = Moral__godel_clamp_param(0, 28672);
+      let ssm_next = Lang__ssm_step_q15(mind_ssm_state[a], h_mix & 4095, ssm_a, 8192);
+      let elig_next = Lang__eprop_trace(mind_eprop_elig[a], (obs_peer_tok[a] + obs_local_water[a]) & 4095);
+      let route = Lang__moe_top2_route(ssm_next, elig_next, obs_local_stagnation[a] * 64, obs_board_lights[a]);
+      let moe_out = Lang__moe_dispatch4(route, ssm_next, elig_next, obs_local_wrack[a] * 32, obs_board_dst[a] * 16);
+
+      // SocraticTutor: ostensive binding, voluntary shelf lookup, and Elder contradiction chord!
+      let heard_ok = obs_peer_recv_uj[a] >= 40;
+      let los_ok = obs_peer_sees_spk[a] == 1;
+      let ref_sig = obs_local_water[a] + obs_board_lights[a] + obs_local_wrack[a];
+      let obind = Socratic__ostensive_bind(obs_peer_tok[a], ref_sig, heard_ok, los_ok);
+      let cert = Moral__apophatic_cap(if mind_ostensive_bind[a] != 0 { 26000 } else { 12000 });
+      let sh_out = Socratic__shelf_lookup_outcome(
+        mind_ostensive_bind[a] != 0, cert, obs_self_energy_mj[a], obs_cell_z[a] == 0);
+      let contra = Socratic__elder_contradiction(
+        obs_local_water[a], obs_peer_tok[a], obs_local_water[a] > 0 || obs_local_stagnation[a] > 0, heard_ok);
+      let chord = Socratic__socratic_question_chord(contra, true, obs_cell_x[a]);
+
+      // MoralV2 Layers A-C: sensory empathy, satisficing, Ostrom commons cap, anti-scapegoat & anti-mob!
+      let eye_evid = if los_ok && heard_ok { 28000 } else { 4000 };
+      let prestige = Moral__unverified_claim_prestige(obs_peer_tok[a], eye_evid);
+      let mob_ok = Moral__recursive_antimob_allow(2, eye_evid, false);
+      let counter_ok = Moral__recursive_antimob_allow(2, eye_evid, true);
+      let emp = Moral__vicarious_empathy(63, obs_local_stagnation[a] * 16, heard_ok, los_ok);
+      let harv_cap = Moral__commons_harvest_cap(63, obs_local_water[a], 16);
+      let m_gate = (prestige & 1) | ((mob_ok & 1) << 1) | ((counter_ok & 1) << 2) | ((harv_cap & 255) << 4) | ((emp & 255) << 12);
+
+      let raw_cmd = if obs_local_stagnation[a] >= 4 && obs_self_energy_mj[a] >= 5 {
         5
       } else {
-        if obs_local_wrack[a] > 0 { 6 } else { 0 }
+        if obs_local_wrack[a] > 0 { 6 } else { if sh_out == 2 { 8 } else { 0 } }
       };
+      let safe_intent = Moral__layer_a_floor(raw_cmd, obs_self_energy_mj[a]);
+
+      store mind_hydro_digest[a] = ((mind_hydro_digest[a] * 17) ^ h_mix ^ moe_out) & 2147483647;
+      store mind_social_digest[a] = ((mind_social_digest[a] * 17) ^ s_mix) & 2147483647;
+      store mind_ssm_state[a] = ssm_next;
+      store mind_eprop_elig[a] = elig_next;
+      store mind_ostensive_bind[a] = if obind != 0 { obind } else { mind_ostensive_bind[a] };
+      store mind_socratic_chord[a] = chord;
+      store mind_shelf_outcome[a] = sh_out;
+      store mind_moral_gate[a] = m_gate;
+      store mind_ticks_seen[a] = mind_ticks_seen[a] + 1;
+      store mind_intent_cmd[a] = safe_intent;
     }
   }
 
-  // --- 6 Statically Proved Nonnegative Integer Conservation Laws (`--require-integer`) ---
+  // --- 7 Statically Proved Nonnegative Integer Conservation Laws (`--require-integer`) ---
   law water_closed {
     reduce(+, 0, for b: Basin =>
       reach_water_0[b] + reach_water_1[b] + reach_water_2[b] + reach_water_3[b] +
@@ -658,6 +769,10 @@ world FoldValleyLiving {
 
   law nutrient_closed {
     reduce(+, 0, for c: Cell => nutrient[c] + flora_nutrient[c]) == 6144;
+  }
+
+  law board_tokens_closed {
+    reduce(+, 0, for b: Basin => board_src_tokens[b] + board_dst_tokens[b]) == 32;
   }
 
   law residents_energy_closed {
