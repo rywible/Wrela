@@ -25,8 +25,9 @@ use crate::real_mind::backbone::{
     SENSORY_POINT_DIM, SENSORY_PROPRIO_DIM, SENSORY_RAY_DIM,
 };
 use crate::real_mind::checkpoint::{
-    decode_wmind_bytes, encode_wmind02_bytes, encode_wmind_bytes, load_wmind_from_path,
-    save_wmind02_to_path, save_wmind_to_path, Wmind02PackMode,
+    decode_wmind_bytes, encode_wmind02_bytes, encode_wmind03_bytes, encode_wmind_bytes,
+    load_wmind_from_path, save_wmind02_to_path, save_wmind03_to_path, save_wmind_to_path,
+    Wmind02PackMode,
 };
 use crate::real_mind::grounding_world::{TOK_BOS, TOK_EOS};
 use crate::real_mind::kbank_mcts::KBank;
@@ -154,6 +155,10 @@ impl RealMindDialogueResident {
         encode_wmind02_bytes(self, name, mode)
     }
 
+    pub fn save_wmind03_bytes(&self, name: &str, mode: Wmind02PackMode) -> Vec<u8> {
+        encode_wmind03_bytes(self, name, mode)
+    }
+
     pub fn load_wmind_bytes(bytes: &[u8]) -> Result<(Self, String), String> {
         decode_wmind_bytes(bytes)
     }
@@ -169,6 +174,15 @@ impl RealMindDialogueResident {
         mode: Wmind02PackMode,
     ) -> Result<(), String> {
         save_wmind02_to_path(self, path, name, mode)
+    }
+
+    pub fn save_wmind03_file(
+        &self,
+        path: impl AsRef<Path>,
+        name: &str,
+        mode: Wmind02PackMode,
+    ) -> Result<(), String> {
+        save_wmind03_to_path(self, path, name, mode)
     }
 
     pub fn load_wmind_file(path: impl AsRef<Path>) -> Result<(Self, String), String> {

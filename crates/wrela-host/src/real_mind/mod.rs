@@ -15,9 +15,11 @@
 
 pub mod autonomous_experiment;
 pub mod backbone;
+pub mod byte_latent;
 pub mod causal_discovery;
 pub mod checkpoint;
 pub mod dialogue_adapter;
+pub mod embodied_life;
 pub mod episodic_memory;
 pub mod eprop_bptt;
 pub mod evoi_mill;
@@ -41,11 +43,24 @@ pub use backbone::{
     MAX_UTT_LEN, MOTOR_DIM, Q12_ONE, Q15_ONE, S4_DECAY_MAX_Q15, SENSORY_FLAT_DIM,
     SENSORY_GRID_DIM, SENSORY_POINT_DIM, SENSORY_PROPRIO_DIM, SENSORY_RAY_DIM,
 };
+pub use byte_latent::{
+    autoregressive_byte_ce_q12, byte_probs_and_entropy_q12, ByteGenerationOutcome,
+    ByteLatentAccounting, ByteLatentBackbone, ByteLatentConfig, ByteSequenceReport, BYTE_ETX,
+    BYTE_STX, BYTE_US, BYTE_VOCAB, DEFAULT_BYTE_CONTEXT, DEFAULT_THETA_CHUNK_Q12, MAX_BYTE_CONTEXT,
+};
 pub use checkpoint::{
-    decode_wmind_bytes, encode_wmind02_bytes, encode_wmind_bytes, load_wmind_from_path,
-    save_wmind02_to_path, save_wmind_to_path, Wmind02PackMode, WMIND02_MAGIC, WMIND_MAGIC,
+    decode_wmind_bytes, encode_wmind02_bytes, encode_wmind03_bytes, encode_wmind_bytes,
+    load_wmind_from_path, save_wmind02_to_path, save_wmind03_to_path, save_wmind_to_path,
+    Wmind02PackMode, WMIND02_MAGIC, WMIND03_MAGIC, WMIND_MAGIC,
 };
 pub use dialogue_adapter::{DialogueTurnMode, RealMindDialogueResident};
+pub use embodied_life::{
+    encode_ostensive_sensory_flat, encode_visual_grid_sensory_flat, frame_embodied_dialogue_bytes,
+    frame_embodied_prompt_bytes, ingest_sensorium_event, query_embodied_byte_reply,
+    run_circadian_sleep_day, CircadianSleepReport, EmbodiedLifeJournal, EmbodiedSensoriumError,
+    EmbodiedSensoriumEvent, JournalEpisode, SensoriumIngestReceipt, SensoriumSourceTag,
+    MAX_JOURNAL_EPISODES, SEALED_EVAL_ZONE_ID,
+};
 pub use kbank_mcts::{
     apply_grid_program, backbone_loop_a_prior_and_value, compute_weighted_sleep_compile,
     deliberate_reducibility_gated, deliberate_spatial_puct_mcts, deliberate_unified_puct_mcts,
@@ -238,6 +253,10 @@ pub struct BlanketEnforcedResident {
     /// Unified private Loop A <-> Loop B `KBank` concept library, competing hypotheses,
     /// counterexamples, and `#281` Zeigarnik tension queue owned directly by `AgentMindV2`!
     pub kbank: KBank,
+    /// Optional Wave 3 Tokenizer-Free 4-Rate Byte-Latent Cortical Backbone (`@fast/@med/@slow/@deep`).
+    pub byte_latent: Option<ByteLatentBackbone>,
+    /// Resident's private embodied autobiographical journal (SOLE input to circadian sleep!).
+    pub life_journal: EmbodiedLifeJournal,
     pub energy_budget_mj: u64,
     pub total_energy_spent_mj: u64,
     pub awake_ticks: u64,
@@ -254,6 +273,8 @@ impl Clone for BlanketEnforcedResident {
             elig: self.elig.clone(),
             bptt: self.bptt.clone(),
             kbank: self.kbank.clone(),
+            byte_latent: self.byte_latent.clone(),
+            life_journal: self.life_journal.clone(),
             energy_budget_mj: self.energy_budget_mj,
             total_energy_spent_mj: self.total_energy_spent_mj,
             awake_ticks: self.awake_ticks,
@@ -297,6 +318,8 @@ impl BlanketEnforcedResident {
             elig,
             bptt,
             kbank: KBank::new(),
+            byte_latent: None,
+            life_journal: EmbodiedLifeJournal::default(),
             energy_budget_mj,
             total_energy_spent_mj: 0,
             awake_ticks: 0,
@@ -326,12 +349,19 @@ impl BlanketEnforcedResident {
             elig,
             bptt,
             kbank,
+            byte_latent: None,
+            life_journal: EmbodiedLifeJournal::default(),
             energy_budget_mj,
             total_energy_spent_mj,
             awake_ticks,
             sleep_epochs,
             moe_dispatcher: None,
         }
+    }
+
+    /// Attach or initialize the Wave 3 tokenizer-free 4-rate `ByteLatentBackbone` on this resident.
+    pub fn enable_byte_latent(&mut self, cfg: ByteLatentConfig) {
+        self.byte_latent = Some(ByteLatentBackbone::new(cfg));
     }
 
     /// Attach or detach a direct pure-integer `MoeLayerDispatcher` (e.g., `wrela-gpu::mind_gpu`)
