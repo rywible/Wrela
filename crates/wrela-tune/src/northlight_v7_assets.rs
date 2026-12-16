@@ -255,6 +255,171 @@ impl Wbvh2Prim {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub fn smooth_triangle_raw(
+        v0: [i32; 3],
+        mut v1: [i32; 3],
+        mut v2: [i32; 3],
+        n0_q9: [i32; 3],
+        mut n1_q9: [i32; 3],
+        mut n2_q9: [i32; 3],
+        uv0_q12: [i32; 2],
+        mut uv1_q12: [i32; 2],
+        mut uv2_q12: [i32; 2],
+        mat_id: u16,
+        flags: u16,
+        albedo_rgb: [u8; 3],
+        roughness: u8,
+        enforce_outward_winding: bool,
+    ) -> Option<Self> {
+        let mut e1 = [v1[0] - v0[0], v1[1] - v0[1], v1[2] - v0[2]];
+        let mut e2 = [v2[0] - v0[0], v2[1] - v0[1], v2[2] - v0[2]];
+        let cx = i64::from(e1[1]) * i64::from(e2[2]) - i64::from(e1[2]) * i64::from(e2[1]);
+        let cy = i64::from(e1[2]) * i64::from(e2[0]) - i64::from(e1[0]) * i64::from(e2[2]);
+        let cz = i64::from(e1[0]) * i64::from(e2[1]) - i64::from(e1[1]) * i64::from(e2[0]);
+        if cx == 0 && cy == 0 && cz == 0 {
+            return None;
+        }
+        if enforce_outward_winding {
+            let nax = i64::from(n0_q9[0]) + i64::from(n1_q9[0]) + i64::from(n2_q9[0]);
+            let nay = i64::from(n0_q9[1]) + i64::from(n1_q9[1]) + i64::from(n2_q9[1]);
+            let naz = i64::from(n0_q9[2]) + i64::from(n1_q9[2]) + i64::from(n2_q9[2]);
+            // `BvhCode.lean:261` treats `det = dot(e1, d × e2) = -dot(d, e1 × e2) > 0` as front-facing.
+            // Ensure geometric normal `e1 × e2` agrees with the outward smooth vertex normals!
+            let dot = i128::from(cx) * i128::from(nax)
+                + i128::from(cy) * i128::from(nay)
+                + i128::from(cz) * i128::from(naz);
+            if dot < 0 {
+                std::mem::swap(&mut v1, &mut v2);
+                std::mem::swap(&mut n1_q9, &mut n2_q9);
+                std::mem::swap(&mut uv1_q12, &mut uv2_q12);
+                e1 = [v1[0] - v0[0], v1[1] - v0[1], v1[2] - v0[2]];
+                e2 = [v2[0] - v0[0], v2[1] - v0[1], v2[2] - v0[2]];
+            }
+        }
+        let w0 = PRIM_TRI_SMOOTH
+            | ((i32::from(mat_id) & 0x3FFF) << 2)
+            | ((i32::from(flags) & 0xFFFF) << 16);
+        let mut aabb = AabbI32::from_point(v0);
+        aabb.expand_point(v1);
+        aabb.expand_point(v2);
+        let aux = SmoothTriAux {
+            words: [
+                pack_n_q9(n0_q9[0], n0_q9[1], n0_q9[2]),
+                pack_n_q9(n1_q9[0], n1_q9[1], n1_q9[2]),
+                pack_n_q9(n2_q9[0], n2_q9[1], n2_q9[2]),
+                pack_uv_q12(uv0_q12[0], uv0_q12[1]),
+                pack_uv_q12(uv1_q12[0], uv1_q12[1]),
+                pack_uv_q12(uv2_q12[0], uv2_q12[1]),
+            ],
+        };
+        Some(Self {
+            words: [
+                w0,
+                v0[0],
+                v0[1],
+                v0[2],
+                e1[0],
+                e1[1],
+                e1[2],
+                e2[0],
+                e2[1],
+                e2[2],
+                0,
+                pack_alb_rough(albedo_rgb[0], albedo_rgb[1], albedo_rgb[2], roughness),
+            ],
+            aabb: aabb.pad(1),
+            smooth: Some(aux),
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn flat_triangle_raw(
+        v0: [i32; 3],
+        v1: [i32; 3],
+        v2: [i32; 3],
+        mat_id: u16,
+        flags: u16,
+        albedo_rgb: [u8; 3],
+        roughness: u8,
+        normal_override_q9: Option<[i32; 3]>,
+    ) -> Option<Self> {
+        let e1 = [v1[0] - v0[0], v1[1] - v0[1], v1[2] - v0[2]];
+        let e2 = [v2[0] - v0[0], v2[1] - v0[1], v2[2] - v0[2]];
+        let cx = i64::from(e1[1]) * i64::from(e2[2]) - i64::from(e1[2]) * i64::from(e2[1]);
+        let cy = i64::from(e1[2]) * i64::from(e2[0]) - i64::from(e1[0]) * i64::from(e2[2]);
+        let cz = i64::from(e1[0]) * i64::from(e2[1]) - i64::from(e1[1]) * i64::from(e2[0]);
+        if cx == 0 && cy == 0 && cz == 0 {
+            return None;
+        }
+        let n_q9 = normal_override_q9.unwrap_or_else(|| normalize_q9_int(cx, cy, cz));
+        let w0 = PRIM_TRI
+            | ((i32::from(mat_id) & 0x3FFF) << 2)
+            | ((i32::from(flags) & 0xFFFF) << 16);
+        let mut aabb = AabbI32::from_point(v0);
+        aabb.expand_point(v1);
+        aabb.expand_point(v2);
+        Some(Self {
+            words: [
+                w0,
+                v0[0],
+                v0[1],
+                v0[2],
+                e1[0],
+                e1[1],
+                e1[2],
+                e2[0],
+                e2[1],
+                e2[2],
+                pack_n_q9(n_q9[0], n_q9[1], n_q9[2]),
+                pack_alb_rough(albedo_rgb[0], albedo_rgb[1], albedo_rgb[2], roughness),
+            ],
+            aabb: aabb.pad(1),
+            smooth: None,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn capsule_raw(
+        p0: [i32; 3],
+        p1: [i32; 3],
+        r0: i32,
+        r1: i32,
+        mat_id: u16,
+        flags: u16,
+        bark_seed: i32,
+        parent_aux: i32,
+        albedo_rgb: [u8; 3],
+        roughness: u8,
+    ) -> Self {
+        let r0 = r0.max(1);
+        let r1 = r1.max(1);
+        let r_max = r0.max(r1);
+        let w0 = PRIM_CAPSULE
+            | ((i32::from(mat_id) & 0x3FFF) << 2)
+            | ((i32::from(flags) & 0xFFFF) << 16);
+        let mut aabb = AabbI32::from_point(p0);
+        aabb.expand_point(p1);
+        Self {
+            words: [
+                w0,
+                p0[0],
+                p0[1],
+                p0[2],
+                p1[0],
+                p1[1],
+                p1[2],
+                r0,
+                r1,
+                bark_seed,
+                parent_aux,
+                pack_alb_rough(albedo_rgb[0], albedo_rgb[1], albedo_rgb[2], roughness),
+            ],
+            aabb: aabb.pad(r_max + 1),
+            smooth: None,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn capsule(
         p0: [i32; 3],
         p1: [i32; 3],
@@ -939,6 +1104,7 @@ fn ray_aabb_hit_q12_v2(
 }
 
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn intersect_tri_or_smooth_q12(
     words: &[i32],
     smooth_off: usize,
@@ -948,6 +1114,7 @@ fn intersect_tri_or_smooth_q12(
     prim: &[i32],
     t_min_q8: i32,
     t_best_q8: i32,
+    enforce_backface_cull: bool,
 ) -> Option<(i32, [i32; 3], i32, i32)> {
     let is_smooth = (prim[0] & 3) == PRIM_TRI_SMOOTH;
     let double_sided = ((prim[0] >> 16) & 1) != 0;
@@ -972,6 +1139,9 @@ fn intersect_tri_or_smooth_q12(
     let v_num = i128::from(d[0]) * qx + i128::from(d[1]) * qy + i128::from(d[2]) * qz;
     let t_num = i128::from(e2[0]) * qx + i128::from(e2[1]) * qy + i128::from(e2[2]) * qz;
 
+    if enforce_backface_cull && !double_sided && det < 0 {
+        return None;
+    }
     let (det_pos, u_p, v_p, t_p) = if det > 0 {
         (det, u_num, v_num, t_num)
     } else {
@@ -1183,6 +1353,7 @@ fn intersect_brick_q12_v2(
 }
 
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn test_prim_v2(
     words: &[i32],
     smooth_off: usize,
@@ -1192,9 +1363,20 @@ fn test_prim_v2(
     prim: &[i32],
     t_min_q8: i32,
     t_best_q8: i32,
+    enforce_backface_cull: bool,
 ) -> Option<(i32, [i32; 3], i32, i32)> {
     match prim[0] & 3 {
-        PRIM_TRI | PRIM_TRI_SMOOTH => intersect_tri_or_smooth_q12(words, smooth_off, smooth_count, o, d, prim, t_min_q8, t_best_q8),
+        PRIM_TRI | PRIM_TRI_SMOOTH => intersect_tri_or_smooth_q12(
+            words,
+            smooth_off,
+            smooth_count,
+            o,
+            d,
+            prim,
+            t_min_q8,
+            t_best_q8,
+            enforce_backface_cull,
+        ),
         PRIM_CAPSULE => intersect_capsule_q12_v2(o, d, prim, t_min_q8, t_best_q8),
         PRIM_BRICK_4X4X4 => intersect_brick_q12_v2(o, d, prim, t_min_q8, t_best_q8),
         _ => None,
@@ -1213,6 +1395,38 @@ pub fn wbvh2_trace_with_steps(
     dy: i32,
     dz: i32,
     t_max: i32,
+) -> ([i32; 8], usize, usize) {
+    wbvh2_trace_with_steps_impl(words, bank, ox, oy, oz, dx, dy, dz, t_max, false)
+}
+
+/// Strict `BvhCode.lean:261` parity tracer enforcing single-sided backface culling (`!dbl && det < 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn wbvh2_trace_with_steps_bvhcode_parity(
+    words: &[i32],
+    bank: i32,
+    ox: i32,
+    oy: i32,
+    oz: i32,
+    dx: i32,
+    dy: i32,
+    dz: i32,
+    t_max: i32,
+) -> ([i32; 8], usize, usize) {
+    wbvh2_trace_with_steps_impl(words, bank, ox, oy, oz, dx, dy, dz, t_max, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn wbvh2_trace_with_steps_impl(
+    words: &[i32],
+    bank: i32,
+    ox: i32,
+    oy: i32,
+    oz: i32,
+    dx: i32,
+    dy: i32,
+    dz: i32,
+    t_max: i32,
+    enforce_backface_cull: bool,
 ) -> ([i32; 8], usize, usize) {
     let miss = [-1, -1, -1, 0, pack_n_q9(0, 511, 0), 0, 0, 0];
     if words.len() < WBVH2_HEADER_WORDS || words[0] != WBVH2_MAGIC || words[1] != WBVH2_VERSION || t_max <= 0 {
@@ -1267,7 +1481,7 @@ pub fn wbvh2_trace_with_steps(
             for p_idx in start..(start + count).min(prim_count) {
                 let pb = prim_off + p_idx * WBVH1_PRIM_WORDS;
                 let prim = &words[pb..pb + WBVH1_PRIM_WORDS];
-                if let Some((t_hit, n_q9, u, v)) = test_prim_v2(words, smooth_off, smooth_count, o_w, d_w, prim, t_min, best_t) {
+                if let Some((t_hit, n_q9, u, v)) = test_prim_v2(words, smooth_off, smooth_count, o_w, d_w, prim, t_min, best_t, enforce_backface_cull) {
                     best_t = t_hit;
                     let mat_id = (prim[0] >> 2) & 0x3FFF;
                     let flags = (prim[0] >> 16) & 0xFFFF;
@@ -1317,7 +1531,7 @@ pub fn wbvh2_trace_with_steps(
                     for p_idx in bstart..(bstart + bcount).min(prim_count) {
                         let pb = prim_off + p_idx * WBVH1_PRIM_WORDS;
                         let prim = &words[pb..pb + WBVH1_PRIM_WORDS];
-                        if let Some((t_hit, n_loc, u, v)) = test_prim_v2(words, smooth_off, smooth_count, o_loc, d_loc, prim, t_min, best_t) {
+                        if let Some((t_hit, n_loc, u, v)) = test_prim_v2(words, smooth_off, smooth_count, o_loc, d_loc, prim, t_min, best_t, enforce_backface_cull) {
                             best_t = t_hit;
                             let nwx = i64::from(m[0]) * i64::from(n_loc[0]) + i64::from(m[3]) * i64::from(n_loc[1]) + i64::from(m[6]) * i64::from(n_loc[2]);
                             let nwy = i64::from(m[1]) * i64::from(n_loc[0]) + i64::from(m[4]) * i64::from(n_loc[1]) + i64::from(m[7]) * i64::from(n_loc[2]);
@@ -1691,6 +1905,94 @@ pub fn mesh_to_smooth_wbvh2_prims(
     }
     if prims.is_empty() {
         return Err("smooth mesh produced zero WBVH2 triangles".into());
+    }
+    Ok(prims)
+}
+
+/// Convert a 3D photogrammetry scan into outward-wound `PRIM_TRI_SMOOTH` primitives with raw `u16` `mat_id`
+/// and optional PNW albedo tint modulation (guaranteed `dot(e1 × e2, n_avg) >= 0` for `BvhCode.lean:261`!).
+#[allow(clippy::too_many_arguments)]
+pub fn mesh_to_smooth_wbvh2_prims_v8(
+    mesh: &TriMesh3D,
+    local_scale: f64,
+    uv_tile_scale: f64,
+    mat_id: u16,
+    flags: u16,
+    albedo_scale_q8: [u16; 3],
+    roughness_bias: i16,
+) -> Result<Vec<Wbvh2Prim>, String> {
+    let mut prims = Vec::with_capacity(mesh.indices.len());
+    let to_n = |n: [f64; 3]| -> [i32; 3] {
+        normalize_q9_int(
+            (n[0] * 4096.0).round() as i64,
+            (n[1] * 4096.0).round() as i64,
+            (n[2] * 4096.0).round() as i64,
+        )
+    };
+    for &[i0, i1, i2] in &mesh.indices {
+        let a = i0 as usize;
+        let b = i1 as usize;
+        let c = i2 as usize;
+        let p0 = mesh.positions[a];
+        let p1 = mesh.positions[b];
+        let p2 = mesh.positions[c];
+        let v0 = [(p0[0] * local_scale).round() as i32, (p0[1] * local_scale).round() as i32, (p0[2] * local_scale).round() as i32];
+        let v1 = [(p1[0] * local_scale).round() as i32, (p1[1] * local_scale).round() as i32, (p1[2] * local_scale).round() as i32];
+        let v2 = [(p2[0] * local_scale).round() as i32, (p2[1] * local_scale).round() as i32, (p2[2] * local_scale).round() as i32];
+        let n0 = to_n(mesh.normals[a]);
+        let n1 = to_n(mesh.normals[b]);
+        let n2 = to_n(mesh.normals[c]);
+
+        let ua = mesh.uvs[a];
+        let ub = mesh.uvs[b];
+        let uc = mesh.uvs[c];
+        let seam_jump = (ua[0] - ub[0]).abs() > 0.42
+            || (ub[0] - uc[0]).abs() > 0.42
+            || (uc[0] - ua[0]).abs() > 0.42
+            || (ua[1] - ub[1]).abs() > 0.42
+            || (ub[1] - uc[1]).abs() > 0.42
+            || (uc[1] - ua[1]).abs() > 0.42;
+        let (uv0, uv1, uv2) = if !seam_jump {
+            (
+                [(ua[0] * uv_tile_scale * 4096.0).round() as i32, (ua[1] * uv_tile_scale * 4096.0).round() as i32],
+                [(ub[0] * uv_tile_scale * 4096.0).round() as i32, (ub[1] * uv_tile_scale * 4096.0).round() as i32],
+                [(uc[0] * uv_tile_scale * 4096.0).round() as i32, (uc[1] * uv_tile_scale * 4096.0).round() as i32],
+            )
+        } else {
+            let nx = (mesh.normals[a][0] + mesh.normals[b][0] + mesh.normals[c][0]).abs();
+            let ny = (mesh.normals[a][1] + mesh.normals[b][1] + mesh.normals[c][1]).abs();
+            let nz = (mesh.normals[a][2] + mesh.normals[b][2] + mesh.normals[c][2]).abs();
+            let proj = |p: [f64; 3]| -> [i32; 2] {
+                let (u, v) = if ny >= nx && ny >= nz {
+                    (p[0], p[2])
+                } else if nx >= nz {
+                    (p[2], p[1])
+                } else {
+                    (p[0], p[1])
+                };
+                [(u * 0.65 * uv_tile_scale * 4096.0).round() as i32, (v * 0.65 * uv_tile_scale * 4096.0).round() as i32]
+            };
+            (proj(p0), proj(p1), proj(p2))
+        };
+
+        let raw_r = (u16::from(mesh.colors[a][0]) + u16::from(mesh.colors[b][0]) + u16::from(mesh.colors[c][0])) / 3;
+        let raw_g = (u16::from(mesh.colors[a][1]) + u16::from(mesh.colors[b][1]) + u16::from(mesh.colors[c][1])) / 3;
+        let raw_b = (u16::from(mesh.colors[a][2]) + u16::from(mesh.colors[b][2]) + u16::from(mesh.colors[c][2])) / 3;
+        let col = [
+            ((u32::from(raw_r) * u32::from(albedo_scale_q8[0])) >> 8).min(248) as u8,
+            ((u32::from(raw_g) * u32::from(albedo_scale_q8[1])) >> 8).min(248) as u8,
+            ((u32::from(raw_b) * u32::from(albedo_scale_q8[2])) >> 8).min(248) as u8,
+        ];
+        let raw_ro = ((u16::from(mesh.roughness[a]) + u16::from(mesh.roughness[b]) + u16::from(mesh.roughness[c])) / 3) as i16;
+        let rough = (raw_ro + roughness_bias).clamp(24, 248) as u8;
+        if let Some(tri) = Wbvh2Prim::smooth_triangle_raw(
+            v0, v1, v2, n0, n1, n2, uv0, uv1, uv2, mat_id, flags, col, rough, true,
+        ) {
+            prims.push(tri);
+        }
+    }
+    if prims.is_empty() {
+        return Err("smooth v8 mesh produced zero WBVH2 triangles".into());
     }
     Ok(prims)
 }
