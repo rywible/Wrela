@@ -36,6 +36,30 @@ world NorthlightPtSlice {
   field lamp_power[Frame] : i32 = 256 @world;
   field exposure_tick[Frame] : i32 = 64 @world;
   field use_ext_assets[Frame] : i32 = 1 @world;
+  // Read-only NorthlightLiving.Wrela committed @snapshot bridge (0 = v10b studio baseline; 1 = live embodied Fold Valley)
+  field live_mode[Frame] : i32 = 0 @world;
+  field live_a0_x[Frame] : i32 = 0 @world;
+  field live_a0_z[Frame] : i32 = 0 @world;
+  field live_a0_pose[Frame] : i32 = 0 @world;
+  field live_a1_x[Frame] : i32 = 0 @world;
+  field live_a1_z[Frame] : i32 = 0 @world;
+  field live_a1_pose[Frame] : i32 = 0 @world;
+  field live_a2_x[Frame] : i32 = 0 @world;
+  field live_a2_z[Frame] : i32 = 0 @world;
+  field live_a2_pose[Frame] : i32 = 0 @world;
+  field live_kiln_x[Frame] : i32 = 0 @world;
+  field live_kiln_z[Frame] : i32 = 0 @world;
+  field live_kiln_temp_k[Frame] : i32 = 300 @world;
+  field live_weir_x[Frame] : i32 = 0 @world;
+  field live_weir_z[Frame] : i32 = 0 @world;
+  field live_weir_height[Frame] : i32 = 0 @world;
+  field live_weir_water_rise[Frame] : i32 = 0 @world;
+  field live_felled_bits[Frame] : i32 = 0 @world;
+  field live_stump_x[Frame] : i32 = 0 @world;
+  field live_stump_z[Frame] : i32 = 0 @world;
+  field live_mine_x[Frame] : i32 = 0 @world;
+  field live_mine_z[Frame] : i32 = 0 @world;
+  field live_mine_depth[Frame] : i32 = 0 @world;
   field gi_flux[GiCell] : i32 = 0 @world;
 
   // Northlight architectural study shell (complementary to Study WBVH1 bank 1, which owns
@@ -221,6 +245,115 @@ world NorthlightPtSlice {
     let dgx = ((g1 - g0) * (1024 - v) + (g3 - g2) * v) >> 10;
     let dgz = ((g2 - g0) * (1024 - u) + (g3 - g1) * u) >> 10;
     pack8_i32(ground, wd, w_max, a, gx, gz, dgx, dgz)
+  }
+
+  // Fast terrain ground elevation query (Q8m) for live entity grounding & kiln fire NEE.
+  step @snapshot ground_y_held(origin: idx<Valley__Cell>, x: i32, z: i32) -> i32 {
+    let gx = clamp(x + 28109, 512, 64511);
+    let gz = clamp(61952 - z, 512, 64511);
+    let wx = shore_wx(gx, gz);
+    let wz = shore_wz(gx, gz);
+    let a = clamp(wx >> 10, 0, 62) + clamp(wz >> 10, 0, 62) * 64;
+    let u = wx & 1023;
+    let v = wz & 1023;
+    bilerp(
+      surface_height[index_at(origin, a)],
+      surface_height[index_at(origin, a + 1)],
+      surface_height[index_at(origin, a + 64)],
+      surface_height[index_at(origin, a + 65)],
+      u, v)
+  }
+
+  step @snapshot eval_kiln_fire_nee(origin: idx<Valley__Cell>, fr0: idx<Frame>,
+                                    hx: i32, hy: i32, hz: i32,
+                                    nx: i32, ny: i32, nz: i32, tick: i32) -> fiber8<i32> {
+    if live_mode[fr0] == 0 || live_kiln_temp_k[fr0] <= 700 {
+      pack8_i32(0, 0, 0, 0, 4096, 0, 8192, 0)
+    } else {
+      let kx = live_kiln_x[fr0];
+      let kz = live_kiln_z[fr0];
+      let ky = ground_y_held(origin, kx, kz);
+      Cinema__kiln_fire_nee_q12(hx, hy, hz, nx, ny, nz, kx, ky, kz, live_kiln_temp_k[fr0], tick)
+    }
+  }
+
+  step @snapshot eval_water_kiln_spec(origin: idx<Valley__Cell>, fr0: idx<Frame>,
+                                      px: i32, py: i32, pz: i32,
+                                      dx: i32, dy: i32, dz: i32,
+                                      nx: i32, ny: i32, nz: i32,
+                                      men_a: i32, tick: i32) -> fiber8<i32> {
+    if live_mode[fr0] == 0 || live_kiln_temp_k[fr0] <= 700 {
+      pack8_i32(0, 0, 0, 0, 0, 0, 0, 0)
+    } else {
+      let kn = eval_kiln_fire_nee(origin, fr0, px, py, pz, nx, ny, nz, tick);
+      let kspec = min(2400, Cinema__ggx_brdf_spec_q12(nx, ny, nz, 0 - dx, 0 - dy, 0 - dz, lane8_i32(kn, 3), lane8_i32(kn, 4), lane8_i32(kn, 5), 68, 128));
+      let k_mul = (kspec * men_a) >> 8;
+      pack8_i32(Cinema__mul_hdr_q12(lane8_i32(kn, 0), k_mul) * 4,
+                Cinema__mul_hdr_q12(lane8_i32(kn, 1), k_mul) * 4,
+                Cinema__mul_hdr_q12(lane8_i32(kn, 2), k_mul) * 4, 0, 0, 0, 0, 0)
+    }
+  }
+
+  step @snapshot eval_water_spill_foam(fr0: idx<Frame>, px: i32, pz: i32, tick: i32) -> i32 {
+    if live_mode[fr0] == 0 || live_weir_height[fr0] <= 0 {
+      0
+    } else {
+      let dwz = abs(pz - (live_weir_z[fr0] - 26));
+      let dwx = abs(px - live_weir_x[fr0]);
+      if dwz < 88 && dwx < 168 {
+        let fn_v = Cinema__fbm2_q8((px << 2) + tick * 5, (pz << 2) - tick * 9);
+        let mask = ((clamp((88 - dwz) * 3, 0, 256) * clamp((168 - dwx) * 2, 0, 256)) >> 8);
+        clamp((((fn_v - 48) * mask) >> 8), 0, 212)
+      } else { 0 }
+    }
+  }
+
+  step @snapshot eval_kiln_smoke_opt(origin: idx<Valley__Cell>, fr0: idx<Frame>,
+                                     ox: i32, oy: i32, oz: i32,
+                                     dx: i32, dy: i32, dz: i32,
+                                     near_t: i32, tick: i32,
+                                     g_base: fiber8<i32>) -> fiber8<i32> {
+    if live_mode[fr0] == 0 || live_kiln_temp_k[fr0] <= 700 {
+      g_base
+    } else {
+      let g_cid = lane8_i32(g_base, 6);
+      let is_direct = (g_cid & 1) != 0;
+      let g_ar = lane8_i32(g_base, 3);
+      let br = if is_direct { lane8_i32(g_base, 0) } else { Cinema__mul_hdr_q12(lane8_i32(g_base, 0), Cinema__srgb8_to_lin_q12(g_ar & 255)) };
+      let bg = if is_direct { lane8_i32(g_base, 1) } else { Cinema__mul_hdr_q12(lane8_i32(g_base, 1), Cinema__srgb8_to_lin_q12((g_ar >> 8) & 255)) };
+      let bb = if is_direct { lane8_i32(g_base, 2) } else { Cinema__mul_hdr_q12(lane8_i32(g_base, 2), Cinema__srgb8_to_lin_q12((g_ar >> 16) & 255)) };
+      let kx = live_kiln_x[fr0];
+      let kz = live_kiln_z[fr0];
+      let ky = ground_y_held(origin, kx, kz);
+      let sm = Cinema__kiln_smoke_blend_q12(ox, oy, oz, dx, dy, dz, near_t, kx, ky, kz, live_kiln_temp_k[fr0], tick, br, bg, bb);
+      if lane8_i32(sm, 3) > 0 {
+        pack8_i32(lane8_i32(sm, 0), lane8_i32(sm, 1), lane8_i32(sm, 2), 0, lane8_i32(g_base, 4), near_t, 109, 0)
+      } else { g_base }
+    }
+  }
+
+  // Weir-coupled committed bed+water query: zero extra sample_bed_water calls (adds 8 ops when weir active, 0 when off!).
+  step @snapshot sample_bed_water_live(origin: idx<Valley__Cell>, fr0: idx<Frame>, x: i32, z: i32) -> fiber8<i32> {
+    let bw = sample_bed_water(origin, x, z);
+    if live_mode[fr0] == 0 || live_weir_height[fr0] <= 0 || live_weir_water_rise[fr0] <= 0 {
+      bw
+    } else {
+      let wx = live_weir_x[fr0];
+      let wz = live_weir_z[fr0];
+      let dz_up = z - (wz - 24);
+      let dx_c = abs(x - wx);
+      let wd0 = lane8_i32(bw, 1);
+      let w_max = lane8_i32(bw, 2);
+      if dz_up <= 0 || dz_up > 1800 || dx_c > 860 || (w_max <= 0 && wd0 <= 0) {
+        bw
+      } else {
+        let rise = clamp(live_weir_water_rise[fr0], 0, 96);
+        let ramp_z = min(clamp(dz_up << 1, 0, 256), clamp((1800 - dz_up) >> 2, 0, 256));
+        let ramp_x = clamp((860 - dx_c) >> 1, 0, 256);
+        let wd_new = wd0 + (((rise * ((ramp_z * ramp_x) >> 8)) >> 8));
+        pack8_i32(lane8_i32(bw, 0), wd_new, max(w_max, wd_new), lane8_i32(bw, 3), lane8_i32(bw, 4), lane8_i32(bw, 5), lane8_i32(bw, 6), lane8_i32(bw, 7))
+      }
+    }
   }
 
   // Exact local waterline surface elevation (Q8m) from wet neighbor Valley columns (even on adjacent dry banks!).
@@ -523,10 +656,337 @@ world NorthlightPtSlice {
     }
   }
 
+  // =========================================================================
+  // 1b. Live NorthlightLiving.Wrela Committed @snapshot Raytraced Entities
+  //     (3 Articulated Body21 Residents, Glowing 2200K Kiln, Stone/Timber Weir,
+  //      Felled Tree Stump+Log, Timber-Framed Mine Adit -- 0-LSB Pure Integer!)
+  // =========================================================================
+
+  step pick_live(cur: fiber8<i32>, cand: fiber8<i32>, kind: i32, sub_id: i32, local_y: i32, t_max: i32) -> fiber8<i32> {
+    let ct = lane8_i32(cur, 0);
+    let nt = lane8_i32(cand, 0);
+    if nt >= 2 && nt < t_max && (ct < 0 || nt < ct) {
+      pack8_i32(nt, kind, lane8_i32(cand, 1), lane8_i32(cand, 2), lane8_i32(cand, 3), sub_id, local_y, lane8_i32(cand, 4))
+    } else {
+      cur
+    }
+  }
+
+  // Fast ray-AABB overlap check (returns 1 if ray enters box before t_max, else 0).
+  step ray_hits_box(ox: i32, oy: i32, oz: i32, dx: i32, dy: i32, dz: i32,
+                    x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32, t_max: i32) -> i32 {
+    let tx0 = slab_t0(ox, dx, x0, x1);
+    let tx1 = slab_t1(ox, dx, x0, x1);
+    let ty0 = slab_t0(oy, dy, y0, y1);
+    let ty1 = slab_t1(oy, dy, y0, y1);
+    let tz0 = slab_t0(oz, dz, z0, z1);
+    let tz1 = slab_t1(oz, dz, z0, z1);
+    let t_en = max(max(tx0, ty0), tz0);
+    let t_ex = min(min(tx1, ty1), tz1);
+    if t_en <= t_ex && t_ex >= 2 && t_en < t_max { 1 } else { 0 }
+  }
+
+  // Compact local sphere ray intersection (origin shifted close to center, zero overflow, tiny AST!).
+  step ray_sphere_world_q12(ox: i32, oy: i32, oz: i32, dx: i32, dy: i32, dz: i32,
+                            cx: i32, cy: i32, cz: i32, r: i32) -> fiber8<i32> {
+    let t_mid = ((cx - ox) * dx + (cy - oy) * dy + (cz - oz) * dz) >> 12;
+    if t_mid < 0 - r {
+      pack8_i32(-1, 0, 4096, 0, 0, 0, 0, 0)
+    } else {
+      let t_sh = max(0, t_mid - r - 16);
+      let sp = Cinema__ray_sphere_local_q12(ox + ((dx * t_sh) >> 12), oy + ((dy * t_sh) >> 12), oz + ((dz * t_sh) >> 12), dx, dy, dz, cx, cy, cz, r);
+      let st = lane8_i32(sp, 0);
+      if st < 0 { sp } else { pack8_i32(st + t_sh, lane8_i32(sp, 1), lane8_i32(sp, 2), lane8_i32(sp, 3), 128, 0, 0, 0) }
+    }
+  }
+
+  // Sculpted articulated Body21 alien resident grounded on exact Fold Valley terrain bed `gy`.
+  // Pose packing: bits 0..8 = yaw angle (0..511 -> 0..65535), bits 9..11 = stride phase, bits 12..14 = tool kind.
+  step @snapshot trace_live_resident(origin: idx<Valley__Cell>,
+                                     ox: i32, oy: i32, oz: i32,
+                                     dx: i32, dy: i32, dz: i32,
+                                     rx: i32, rz: i32, pose: i32, agent_id: i32,
+                                     t_max: i32, cur: fiber8<i32>) -> fiber8<i32> {
+    if rz < 1100 || ray_hits_box(ox, oy, oz, dx, dy, dz, rx - 140, -340, rz - 140, rx + 140, 460, rz + 140, t_max) == 0 {
+      cur
+    } else {
+      let gy = ground_y_held(origin, rx, rz);
+      if ray_hits_box(ox, oy, oz, dx, dy, dz, rx - 130, gy - 8, rz - 130, rx + 130, gy + 450, rz + 130, t_max) == 0 {
+        cur
+      } else {
+        let ang = ((pose & 511) << 7) & 65535;
+        let cy = Cinema__cos_q12(ang);
+        let sy = Cinema__sin_q12(ang);
+        let stride = (((pose >> 9) & 7) - 3) * 9;
+        let tool_k = (pose >> 12) & 7;
+        let l_hx = rx + ((-18 * cy) >> 12);
+        let l_hz = rz + ((18 * sy) >> 12);
+        let r_hx = rx + ((18 * cy) >> 12);
+        let r_hz = rz + ((-18 * sy) >> 12);
+        let l_fx = l_hx + ((stride * sy) >> 12);
+        let l_fz = l_hz + ((stride * cy) >> 12);
+        let r_fx = r_hx - ((stride * sy) >> 12);
+        let r_fz = r_hz - ((stride * cy) >> 12);
+
+        // Articulated slender striding legs (2 capsules), tapered waist + athletic chest cloak (2 capsules), shoulder mantle
+        let h0 = pick_live(cur, Cinema__ray_capsule_q12(ox, oy, oz, dx, dy, dz, l_fx, gy + 10, l_fz, l_hx, gy + 186, l_hz, 15), 12, 0, 96, t_max);
+        let h1 = pick_live(h0,  Cinema__ray_capsule_q12(ox, oy, oz, dx, dy, dz, r_fx, gy + 10, r_fz, r_hx, gy + 186, r_hz, 15), 12, 0, 96, t_max);
+        let h2a = pick_live(h1, Cinema__ray_capsule_q12(ox, oy, oz, dx, dy, dz, rx, gy + 178, rz, rx, gy + 244, rz, 28), 11, agent_id, 210, t_max);
+        let h2 = pick_live(h2a, Cinema__ray_capsule_q12(ox, oy, oz, dx, dy, dz, rx, gy + 246, rz, rx, gy + 318, rz, 34), 11, agent_id, 282, t_max);
+        let l_sx = rx + ((-40 * cy) >> 12);
+        let l_sz = rz + ((40 * sy) >> 12);
+        let r_sx = rx + ((40 * cy) >> 12);
+        let r_sz = rz + ((-40 * sy) >> 12);
+        let h3 = pick_live(h2,  Cinema__ray_capsule_q12(ox, oy, oz, dx, dy, dz, l_sx, gy + 322, l_sz, r_sx, gy + 322, r_sz, 17), 12, 1, 322, t_max);
+
+        // Articulated natural gesturing arms (slender sleeves)
+        let l_ex = l_sx + ((-12 * cy + 40 * sy) >> 12);
+        let l_ez = l_sz + ((12 * sy + 40 * cy) >> 12);
+        let r_ex = r_sx + ((12 * cy + 48 * sy) >> 12);
+        let r_ez = r_sz + ((-12 * sy + 48 * cy) >> 12);
+        let h4 = pick_live(h3,  Cinema__ray_capsule_q12(ox, oy, oz, dx, dy, dz, l_sx, gy + 314, l_sz, l_ex, gy + 236, l_ez, 12), 11, agent_id, 276, t_max);
+        let h5 = pick_live(h4,  Cinema__ray_capsule_q12(ox, oy, oz, dx, dy, dz, r_sx, gy + 314, r_sz, r_ex, gy + 244, r_ez, 12), 11, agent_id, 276, t_max);
+
+        // Slender neck, sculpted oval alien cranium & jaw, sleek backward-swept occipital crest, dark obsidian-amber eyes
+        let h5n = pick_live(h5, Cinema__ray_capsule_q12(ox, oy, oz, dx, dy, dz, rx, gy + 330, rz, rx, gy + 362, rz, 11), 10, 100, 346, t_max);
+        let h6 = pick_live(h5n, ray_sphere_world_q12(ox, oy, oz, dx, dy, dz, rx, gy + 386, rz, 25), 10, 100, 386, t_max);
+        let c_bx = rx + ((-24 * sy) >> 12);
+        let c_bz = rz + ((-24 * cy) >> 12);
+        let h7 = pick_live(h6,  ray_sphere_world_q12(ox, oy, oz, dx, dy, dz, c_bx, gy + 390, c_bz, 16), 10, 102, 390, t_max);
+        let e1_x = rx + ((-7 * cy + 20 * sy) >> 12);
+        let e1_z = rz + ((7 * sy + 20 * cy) >> 12);
+        let e2_x = rx + ((7 * cy + 20 * sy) >> 12);
+        let e2_z = rz + ((-7 * sy + 20 * cy) >> 12);
+        let h8 = pick_live(h7,  ray_sphere_world_q12(ox, oy, oz, dx, dy, dz, e1_x, gy + 388, e1_z, 3), 10, 101, 388, t_max);
+        let h9 = pick_live(h8,  ray_sphere_world_q12(ox, oy, oz, dx, dy, dz, e2_x, gy + 388, e2_z, 3), 10, 101, 388, t_max);
+
+        // Slender hand-carved hardwood walking/craft staff
+        if tool_k > 0 {
+          let st_x = r_ex + ((8 * sy) >> 12);
+          let st_z = r_ez + ((8 * cy) >> 12);
+          pick_live(h9, Cinema__ray_capsule_q12(ox, oy, oz, dx, dy, dz, st_x, gy + 8, st_z, st_x, gy + 348, st_z, 5), 12, 2, 180, t_max)
+        } else { h9 }
+      }
+    }
+  }
+
+  // Dry-stacked river-stone beehive charcoal kiln / bloomery furnace with recessed firebox facing -Z toward Northlight.
+  step @snapshot trace_live_kiln(origin: idx<Valley__Cell>,
+                                 ox: i32, oy: i32, oz: i32,
+                                 dx: i32, dy: i32, dz: i32,
+                                 kx: i32, kz: i32, temp_k: i32,
+                                 t_max: i32, cur: fiber8<i32>) -> fiber8<i32> {
+    if kz < 1100 || ray_hits_box(ox, oy, oz, dx, dy, dz, kx - 200, -340, kz - 200, kx + 200, 380, kz + 200, t_max) == 0 {
+      cur
+    } else {
+      let gy = ground_y_held(origin, kx, kz);
+      if ray_hits_box(ox, oy, oz, dx, dy, dz, kx - 180, gy - 20, kz - 180, kx + 180, gy + 290, kz + 180, t_max) == 0 {
+        cur
+      } else {
+        let is_lit = if temp_k > 700 { 1 } else { 0 };
+        // Stepped dry-stacked stone beehive dome + stone chimney flue (spheres + arch boxes = ultra-fast!)
+        let h0 = pick_live(cur, ray_sphere_world_q12(ox, oy, oz, dx, dy, dz, kx, gy + 44, kz, 150), 13, 0, 44, t_max);
+        let h1 = pick_live(h0,  ray_sphere_world_q12(ox, oy, oz, dx, dy, dz, kx, gy + 124, kz, 114), 13, 0, 124, t_max);
+        let h2 = pick_live(h1,  ray_box_q12(ox, oy, oz, dx, dy, dz, kx - 48, gy + 170, kz - 48, kx + 48, gy + 252, kz + 48), 13, 1, 224, t_max);
+        // Stone hearth arch cheeks framing the -Z firebox mouth
+        let h3 = pick_live(h2,  ray_box_q12(ox, oy, oz, dx, dy, dz, kx - 66, gy - 8, kz - 168, kx - 34, gy + 98, kz - 104), 13, 0, 48, t_max);
+        let h4 = pick_live(h3,  ray_box_q12(ox, oy, oz, dx, dy, dz, kx + 34, gy - 8, kz - 168, kx + 66, gy + 98, kz - 104), 13, 0, 48, t_max);
+        let h5 = pick_live(h4,  ray_box_q12(ox, oy, oz, dx, dy, dz, kx - 70, gy + 90, kz - 170, kx + 70, gy + 116, kz - 100), 13, 1, 100, t_max);
+        // Glowing 2200K molten charcoal ember hearth recessed cleanly inside the stone arch (NO white ball on chimney!)
+        pick_live(h5, ray_sphere_world_q12(ox, oy, oz, dx, dy, dz, kx, gy + 44, kz - 134, 38), 14, is_lit, 44, t_max)
+      }
+    }
+  }
+
+  // Built stone & notched-cedar river weir spanning the creek bed (weir_height > 0).
+  step @snapshot trace_live_weir(origin: idx<Valley__Cell>,
+                                 ox: i32, oy: i32, oz: i32,
+                                 dx: i32, dy: i32, dz: i32,
+                                 wx: i32, wz: i32, wh: i32,
+                                 t_max: i32, cur: fiber8<i32>) -> fiber8<i32> {
+    if wh <= 0 || ray_hits_box(ox, oy, oz, dx, dy, dz, wx - 440, -360, wz - 130, wx + 440, 120, wz + 130, t_max) == 0 {
+      cur
+    } else {
+      let bw = sample_bed_water(origin, wx, wz);
+      let gy = lane8_i32(bw, 0);
+      let crest = gy + max(lane8_i32(bw, 1) + 28, 66 + min(wh, 4) * 14);
+      if ray_hits_box(ox, oy, oz, dx, dy, dz, wx - 460, gy - 40, wz - 120, wx + 460, crest + 72, wz + 120, t_max) == 0 {
+        cur
+      } else {
+        // Horizontal stacked notched cedar weir logs spanning creek channel (kind=16)
+        let h0 = pick_live(cur, Cinema__ray_capsule_q12(ox, oy, oz, dx, dy, dz, wx - 390, crest - 28, wz, wx + 390, crest - 28, wz, 22), 16, 0, 24, t_max);
+        let h1 = pick_live(h0,  Cinema__ray_capsule_q12(ox, oy, oz, dx, dy, dz, wx - 400, crest + 4, wz - 12, wx - 84, crest + 4, wz - 10, 21), 16, 0, 52, t_max);
+        let h2 = pick_live(h1,  Cinema__ray_capsule_q12(ox, oy, oz, dx, dy, dz, wx + 84, crest + 4, wz - 10, wx + 400, crest + 4, wz - 12, 21), 16, 0, 52, t_max);
+        // Driven vertical timber bracing stakes rising visibly above the weir crest
+        let h3 = pick_live(h2,  ray_box_q12(ox, oy, oz, dx, dy, dz, wx - 246, gy - 20, wz - 42, wx - 224, crest + 44, wz - 18), 16, 0, 68, t_max);
+        let h4 = pick_live(h3,  ray_box_q12(ox, oy, oz, dx, dy, dz, wx - 94,  gy - 20, wz - 40, wx - 72,  crest + 48, wz - 16), 16, 0, 68, t_max);
+        let h5 = pick_live(h4,  ray_box_q12(ox, oy, oz, dx, dy, dz, wx + 72,  gy - 20, wz - 40, wx + 94,  crest + 48, wz - 16), 16, 0, 68, t_max);
+        let h6 = pick_live(h5,  ray_box_q12(ox, oy, oz, dx, dy, dz, wx + 224, gy - 20, wz - 42, wx + 246, crest + 44, wz - 18), 16, 0, 68, t_max);
+        // Wet mossy river-stone bank abutments visibly anchoring left & right banks (kind=15)
+        let h7 = pick_live(h6,  ray_sphere_world_q12(ox, oy, oz, dx, dy, dz, wx - 385, crest - 14, wz, 76), 15, 0, 32, t_max);
+        pick_live(h7, ray_sphere_world_q12(ox, oy, oz, dx, dy, dz, wx + 385, crest - 14, wz, 76), 15, 0, 32, t_max)
+      }
+    }
+  }
+
+  // Freshly felled conifer stump (with pale honey-golden growth-ring cut face) + lying timber log.
+  step @snapshot trace_live_stump_log(origin: idx<Valley__Cell>,
+                                      ox: i32, oy: i32, oz: i32,
+                                      dx: i32, dy: i32, dz: i32,
+                                      sx: i32, sz: i32, felled_bits: i32,
+                                      t_max: i32, cur: fiber8<i32>) -> fiber8<i32> {
+    if felled_bits == 0 || ray_hits_box(ox, oy, oz, dx, dy, dz, sx - 260, -340, sz - 240, sx + 420, 260, sz + 380, t_max) == 0 {
+      cur
+    } else {
+      let gy = ground_y_held(origin, sx, sz);
+      if ray_hits_box(ox, oy, oz, dx, dy, dz, sx - 220, gy - 32, sz - 200, sx + 380, gy + 160, sz + 340, t_max) == 0 {
+        cur
+      } else {
+        let h0 = pick_live(cur, Cinema__ray_capsule_q12(ox, oy, oz, dx, dy, dz, sx, gy - 12, sz, sx, gy + 66, sz, 48), 17, 0, 40, t_max);
+        let h1 = pick_live(h0,  ray_box_q12(ox, oy, oz, dx, dy, dz, sx - 42, gy + 72, sz - 42, sx + 42, gy + 82, sz + 42), 17, 1, 80, t_max);
+        let gy2 = ground_y_held(origin, sx - 160, sz + 220);
+        pick_live(h1, Cinema__ray_capsule_q12(ox, oy, oz, dx, dy, dz, sx + 74, gy + 30, sz + 24, sx - 170, gy2 + 28, sz + 240, 34), 17, 0, 32, t_max)
+      }
+    }
+  }
+
+  // Timber-framed subterranean mine adit (ChunkPager mine_depth > 0) cut into the rising hillside bank.
+  step @snapshot trace_live_mine(origin: idx<Valley__Cell>,
+                                 ox: i32, oy: i32, oz: i32,
+                                 dx: i32, dy: i32, dz: i32,
+                                 mx: i32, mz: i32, mdepth: i32,
+                                 t_max: i32, cur: fiber8<i32>) -> fiber8<i32> {
+    if mdepth <= 0 || ray_hits_box(ox, oy, oz, dx, dy, dz, mx - 240, -320, mz - 200, mx + 240, 420, mz + 240, t_max) == 0 {
+      cur
+    } else {
+      let gy = ground_y_held(origin, mx, mz);
+      if ray_hits_box(ox, oy, oz, dx, dy, dz, mx - 220, gy - 32, mz - 180, mx + 220, gy + 320, mz + 220, t_max) == 0 {
+        cur
+      } else {
+        // Rock headwall berm tucked cleanly BEHIND the dark tunnel portal (NEVER blocking the mine doorway!)
+        let h0 = pick_live(cur, ray_sphere_world_q12(ox, oy, oz, dx, dy, dz, mx, gy + 118, mz + 132, 160), 15, 0, 120, t_max);
+        let h1 = pick_live(h0,  ray_box_q12(ox, oy, oz, dx, dy, dz, mx - 96, gy - 8, mz - 46, mx + 96, gy + 210, mz + 26), 18, 1, 96, t_max);
+        let h2 = pick_live(h1,  ray_box_q12(ox, oy, oz, dx, dy, dz, mx - 122, gy - 12, mz - 72, mx - 90, gy + 228, mz - 32), 18, 0, 110, t_max);
+        let h3 = pick_live(h2,  ray_box_q12(ox, oy, oz, dx, dy, dz, mx + 90,  gy - 12, mz - 72, mx + 122, gy + 228, mz - 32), 18, 0, 110, t_max);
+        let h4 = pick_live(h3,  ray_box_q12(ox, oy, oz, dx, dy, dz, mx - 144, gy + 210, mz - 78, mx + 144, gy + 248, mz - 24), 18, 0, 228, t_max);
+        pick_live(h4, ray_sphere_world_q12(ox, oy, oz, dx, dy, dz, mx - 148, gy + 22, mz - 88, 38), 18, 2, 24, t_max)
+      }
+    }
+  }
+
+  // Master primary-ray dispatcher for live NorthlightLiving.Wrela entities (zero cost when live_mode == 0!).
+  // Uses compact 3-iteration loop over the 3 Body21 residents so AST stays tiny & compiles in milliseconds!
+  step @snapshot trace_live_entities(origin: idx<Valley__Cell>, fr0: idx<Frame>,
+                                     ox: i32, oy: i32, oz: i32,
+                                     dx: i32, dy: i32, dz: i32, t_max: i32) -> fiber8<i32> {
+    if live_mode[fr0] == 0 {
+      pack8_i32(-1, 0, 0, 4096, 0, 0, 0, 0)
+    } else {
+      let c_res = repeat(max: 3, st = pack8_i32(-1, 0, 0, 4096, 0, 0, 0, 0)) {
+        let idx_a = lane8_i32(st, 7);
+        let rx = if idx_a == 0 { live_a0_x[fr0] } else { if idx_a == 1 { live_a1_x[fr0] } else { live_a2_x[fr0] } };
+        let rz = if idx_a == 0 { live_a0_z[fr0] } else { if idx_a == 1 { live_a1_z[fr0] } else { live_a2_z[fr0] } };
+        let rp = if idx_a == 0 { live_a0_pose[fr0] } else { if idx_a == 1 { live_a1_pose[fr0] } else { live_a2_pose[fr0] } };
+        let nxt = trace_live_resident(origin, ox, oy, oz, dx, dy, dz, rx, rz, rp, idx_a, t_max, st);
+        pack8_i32(lane8_i32(nxt, 0), lane8_i32(nxt, 1), lane8_i32(nxt, 2), lane8_i32(nxt, 3),
+                  lane8_i32(nxt, 4), lane8_i32(nxt, 5), lane8_i32(nxt, 6), idx_a + 1)
+      };
+      let c4 = trace_live_kiln(origin, ox, oy, oz, dx, dy, dz, live_kiln_x[fr0], live_kiln_z[fr0], live_kiln_temp_k[fr0], t_max, c_res);
+      let c5 = trace_live_weir(origin, ox, oy, oz, dx, dy, dz, live_weir_x[fr0], live_weir_z[fr0], live_weir_height[fr0], t_max, c4);
+      let c6 = trace_live_stump_log(origin, ox, oy, oz, dx, dy, dz, live_stump_x[fr0], live_stump_z[fr0], live_felled_bits[fr0], t_max, c5);
+      trace_live_mine(origin, ox, oy, oz, dx, dy, dz, live_mine_x[fr0], live_mine_z[fr0], live_mine_depth[fr0], t_max, c6)
+    }
+  }
+
+  // Ultra-fast shadow occlusion check for live entities (single sphere-column check per entity -> tiny AST!).
+  step ray_hits_col(ox: i32, oy: i32, oz: i32, dx: i32, dy: i32, dz: i32,
+                    cx: i32, cy0: i32, cy1: i32, cz: i32, r: i32) -> i32 {
+    let t = ((cx - ox) * dx + (((cy0 + cy1) >> 1) - oy) * dy + (cz - oz) * dz) >> 12;
+    if t < 8 || t > 4096 {
+      0
+    } else {
+      let px = ox + ((dx * t) >> 12) - cx;
+      let py = oy + ((dy * t) >> 12);
+      let pz = oz + ((dz * t) >> 12) - cz;
+      if py >= cy0 && py <= cy1 && abs(px) <= r && abs(pz) <= r && (px * px + pz * pz) <= r * r { 1 } else { 0 }
+    }
+  }
+
+  step @snapshot occ_live_entities(origin: idx<Valley__Cell>, fr0: idx<Frame>,
+                                   ox: i32, oy: i32, oz: i32,
+                                   dx: i32, dy: i32, dz: i32, t_max: i32) -> i32 {
+    if live_mode[fr0] == 0 || oz <= 1056 {
+      0
+    } else {
+      let o_res = repeat(max: 3, acc = 0) {
+        let i = acc & 3;
+        let hit = acc >> 2;
+        if hit != 0 {
+          (hit << 2) | (i + 1)
+        } else {
+          let rx = if i == 0 { live_a0_x[fr0] } else { if i == 1 { live_a1_x[fr0] } else { live_a2_x[fr0] } };
+          let rz = if i == 0 { live_a0_z[fr0] } else { if i == 1 { live_a1_z[fr0] } else { live_a2_z[fr0] } };
+          let h = if rz > 1100 {
+            let gy = ground_y_held(origin, rx, rz);
+            ray_hits_col(ox, oy, oz, dx, dy, dz, rx, gy, gy + 420, rz, 52)
+          } else { 0 };
+          (h << 2) | (i + 1)
+        }
+      };
+      if (o_res >> 2) != 0 {
+        1
+      } else {
+        let kx = live_kiln_x[fr0]; let kz = live_kiln_z[fr0];
+        let ok = if kz > 1100 {
+          let gy = ground_y_held(origin, kx, kz);
+          ray_hits_col(ox, oy, oz, dx, dy, dz, kx, gy, gy + 240, kz, 145)
+        } else { 0 };
+        if ok != 0 {
+          1
+        } else {
+          let mx = live_mine_x[fr0]; let mz = live_mine_z[fr0];
+          if live_mine_depth[fr0] > 0 {
+            let gy = ground_y_held(origin, mx, mz);
+            ray_hits_col(ox, oy, oz, dx, dy, dz, mx, gy, gy + 240, mz, 130)
+          } else { 0 }
+        }
+      }
+    }
+  }
+
+  // Ultra-fast reflection proxy for emerald river reflections (reflects residents & glowing 2200K kiln cleanly!).
+  step @snapshot trace_live_reflection(origin: idx<Valley__Cell>, fr0: idx<Frame>,
+                                       ox: i32, oy: i32, oz: i32,
+                                       dx: i32, dy: i32, dz: i32, t_max: i32) -> fiber8<i32> {
+    if live_mode[fr0] == 0 {
+      pack8_i32(-1, 0, 0, 4096, 0, 0, 0, 0)
+    } else {
+      let c_res = repeat(max: 3, st = pack8_i32(-1, 0, 0, 4096, 0, 0, 0, 0)) {
+        let i = lane8_i32(st, 7);
+        let rx = if i == 0 { live_a0_x[fr0] } else { if i == 1 { live_a1_x[fr0] } else { live_a2_x[fr0] } };
+        let rz = if i == 0 { live_a0_z[fr0] } else { if i == 1 { live_a1_z[fr0] } else { live_a2_z[fr0] } };
+        let nxt = if rz > 1100 {
+          let gy = ground_y_held(origin, rx, rz);
+          let a = pick_live(st, ray_sphere_world_q12(ox, oy, oz, dx, dy, dz, rx, gy + 240, rz, 64), 11, i, 240, t_max);
+          pick_live(a, ray_sphere_world_q12(ox, oy, oz, dx, dy, dz, rx, gy + 388, rz, 34), 10, 100, 388, t_max)
+        } else { st };
+        pack8_i32(lane8_i32(nxt, 0), lane8_i32(nxt, 1), lane8_i32(nxt, 2), lane8_i32(nxt, 3),
+                  lane8_i32(nxt, 4), lane8_i32(nxt, 5), lane8_i32(nxt, 6), i + 1)
+      };
+      let kx = live_kiln_x[fr0]; let kz = live_kiln_z[fr0];
+      if kz > 1100 {
+        let gk = ground_y_held(origin, kx, kz);
+        let is_lit = if live_kiln_temp_k[fr0] > 700 { 1 } else { 0 };
+        let k0 = pick_live(c_res, ray_sphere_world_q12(ox, oy, oz, dx, dy, dz, kx, gk + 80, kz, 140), 13, 0, 80, t_max);
+        pick_live(k0, ray_sphere_world_q12(ox, oy, oz, dx, dy, dz, kx, gk + 52, kz - 132, 46), 14, is_lit, 52, t_max)
+      } else { c_res }
+    }
+  }
+
   // Fast heightfield march against committed Valley bed, water surface, & far-field OpticalMera conifer canopy.
   // When use_ext != 0 (v7 WBVH2 has 120-250+ 3D trees out to 150m!), far-field canopy begins smoothly past 96m (24576 Q8m).
   // Returns fiber8 [hit_t (-1 miss), kind (1=bed, 2=water, 3=far_forest), bed_y, water_depth, 0, 0, 0, 0].
-  step @snapshot march_terrain(origin: idx<Valley__Cell>,
+  step @snapshot march_terrain(origin: idx<Valley__Cell>, fr0: idx<Frame>,
                                ox: i32, oy: i32, oz: i32,
                                dx: i32, dy: i32, dz: i32,
                                t_max: i32, include_water: bool, use_ext: i32) -> fiber8<i32> {
@@ -545,7 +1005,7 @@ world NorthlightPtSlice {
           if px < -27000 || px > 35000 || pz < -2400 || pz > 60000 || py > 12000 {
             -1
           } else {
-            let bw = sample_bed_water(origin, px, pz);
+            let bw = sample_bed_water_live(origin, fr0, px, pz);
             let bed = lane8_i32(bw, 0);
             let wd = if include_water { lane8_i32(bw, 1) } else { 0 };
             let surf = bed + wd;
@@ -607,14 +1067,14 @@ world NorthlightPtSlice {
           let lo_i = lane8_i32(st_b, 0);
           let hi_i = lane8_i32(st_b, 1);
           let mid = (lo_i + hi_i) >> 1;
-          let pm = sample_bed_water(origin, ox + ((dx * mid) >> 12), oz + ((dz * mid) >> 12));
+          let pm = sample_bed_water_live(origin, fr0, ox + ((dx * mid) >> 12), oz + ((dz * mid) >> 12));
           let gm = (oy + ((dy * mid) >> 12)) - (lane8_i32(pm, 0) + (if include_water { lane8_i32(pm, 1) } else { 0 }));
           if gm > 0 { pack8_i32(mid, hi_i, lane8_i32(pm, 0), lane8_i32(pm, 1), 0, 0, 0, 0) }
           else { pack8_i32(lo_i, mid, lane8_i32(pm, 0), lane8_i32(pm, 1), 0, 0, 0, 0) }
         };
         lane8_i32(br, 1)
       };
-      let pf = sample_bed_water(origin, ox + ((dx * refined) >> 12), oz + ((dz * refined) >> 12));
+      let pf = sample_bed_water_live(origin, fr0, ox + ((dx * refined) >> 12), oz + ((dz * refined) >> 12));
       let f_wd = if include_water { lane8_i32(pf, 1) } else { 0 };
       let f_kind = if kind == 3 { 3 } else { if f_wd >= 1 { 2 } else { 1 } };
       pack8_i32(refined, f_kind, lane8_i32(pf, 0), f_wd, 0, 0, 0, 0)
@@ -1102,16 +1562,139 @@ world NorthlightPtSlice {
     }
   }
 
+  // Evaluate authentic PBR surface materials for live NorthlightLiving.Wrela raytraced entities (kinds 10..18).
+  // Returns fiber8 [alb_rough_packed, nx_q12, ny_q12, nz_q12, sflags, mat_id, wet, ao8].
+  step @snapshot eval_live_entity_surface(origin: idx<Valley__Cell>, pbr_a: idx<Pbr__Texel>,
+                                          use_ext: i32, fr0: idx<Frame>, hit_live: fiber8<i32>,
+                                          px: i32, py: i32, pz: i32) -> fiber8<i32> {
+    let kind = lane8_i32(hit_live, 1);
+    let nx0 = lane8_i32(hit_live, 2);
+    let ny0 = lane8_i32(hit_live, 3);
+    let nz0 = lane8_i32(hit_live, 4);
+    let sub = lane8_i32(hit_live, 5);
+    let loc_y = lane8_i32(hit_live, 6);
+    let u_q12 = (px * 12 + py * 4) & 4095;
+    let v_q12 = (pz * 12 + py * 8) & 4095;
+    if kind == 10 {
+      // Sculpted alien resident natural warm olive-slate skin, swept occipital crest, and subtle dark amber eyes!
+      if sub == 101 {
+        pack8_i32(48 | (34 << 8) | (24 << 16) | (32 << 24), nx0, ny0, nz0, 1, 31, 0, 255)
+      } else {
+        let grain = (Cinema__vnoise2_q8(px << 1, py << 1) - 128) >> 4;
+        let crest_shift = if sub == 102 { -14 } else { 0 };
+        let r = clamp(104 + grain + crest_shift, 72, 144);
+        let g = clamp(108 + grain + (crest_shift >> 1), 76, 148);
+        let b = clamp(98 + grain, 68, 138);
+        pack8_i32(r | (g << 8) | (b << 16) | (124 << 24), nx0, ny0, nz0, 0, 30, 0, 240)
+      }
+    } else {
+      if kind == 11 {
+        // Desaturated Pacific Northwest natural dyed woven wool/linen cloak (0=storm-indigo, 1=cedar-ochre, 2=moss-sage)
+        let weave = ((Cinema__vnoise2_q8(px << 2, py << 2) - 128) >> 4) + (((px ^ py) & 3) - 1);
+        let r = clamp((if sub == 0 { 44 } else { if sub == 1 { 98 } else { 48 } }) + weave, 22, 148);
+        let g = clamp((if sub == 0 { 56 } else { if sub == 1 { 58 } else { 66 } }) + weave, 22, 124);
+        let b = clamp((if sub == 0 { 68 } else { if sub == 1 { 38 } else { 50 } }) + weave, 20, 116);
+        pack8_i32(r | (g << 8) | (b << 16) | (212 << 24), nx0, ny0, nz0, 0, 32, 0, 232)
+      } else {
+        if kind == 12 {
+          // Resident dark leather boots/wraps (sub=0), muted wool shoulder mantle (sub=1), carved weathered wood staff (sub=2)
+          let n = (Cinema__vnoise2_q8(px << 1, py << 1) - 128) >> 4;
+          let r = clamp((if sub == 1 { 108 } else { if sub == 2 { 86 } else { 38 } }) + n, 18, 148);
+          let g = clamp((if sub == 1 { 82 } else { if sub == 2 { 64 } else { 40 } }) + n, 18, 120);
+          let b = clamp((if sub == 1 { 54 } else { if sub == 2 { 44 } else { 38 } }) + n, 16, 88);
+          let ro = if sub == 2 { 156 } else { 208 };
+          pack8_i32(r | (g << 8) | (b << 16) | (ro << 24), nx0, ny0, nz0, 0, 33, 0, 224)
+        } else {
+          if kind == 14 {
+            // Kiln firebox hearth: glowing 2200K incandescent embers (sub=1 -> emissive bit 3!) or cold charcoal ash (sub=0)
+            if sub != 0 {
+              pack8_i32(255 | (148 << 8) | (42 << 16) | (48 << 24), nx0, ny0, nz0, 8, 34, 0, 255)
+            } else {
+              let n = (Cinema__vnoise2_q8(px << 2, pz << 2) - 128) >> 4;
+              let c = clamp(32 + n, 18, 52);
+              pack8_i32(c | (c << 8) | ((c + 2) << 16) | (232 << 24), nx0, ny0, nz0, 0, 34, 0, 180)
+            }
+          } else {
+            if kind == 13 || kind == 15 {
+              // Dry-stacked river stone kiln (13, soot-darkened near flue) or wet mossy weir abutment boulders (15)
+              let pbr = sample_pbr_v7(pbr_a, use_ext, 5, u_q12, v_q12);
+              let soot = if kind == 13 { clamp((loc_y - 90) + (if sub != 0 { 64 } else { 0 }), 0, 140) } else { 0 };
+              let inv_s = 256 - soot;
+              let r0 = ((lane8_i32(pbr, 0) * 184) >> 8) * inv_s >> 8;
+              let g0 = ((lane8_i32(pbr, 1) * 180) >> 8) * inv_s >> 8;
+              let b0 = ((lane8_i32(pbr, 2) * 176) >> 8) * inv_s >> 8;
+              let wet = if kind == 15 { clamp(180 - loc_y * 2, 48, 224) } else { 0 };
+              let fr = if wet > 0 { Cinema__wet_capillary_albedo_q8(clamp(r0, 24, 168), wet) } else { clamp(r0, 20, 168) };
+              let fg = if wet > 0 { Cinema__wet_capillary_albedo_q8(clamp(g0, 24, 168), wet) } else { clamp(g0, 20, 168) };
+              let fb = if wet > 0 { Cinema__wet_capillary_albedo_q8(clamp(b0, 24, 168), wet) } else { clamp(b0, 20, 168) };
+              let fro = if wet > 0 { Cinema__wet_capillary_rough_q8(lane8_i32(pbr, 3), wet) } else { clamp(lane8_i32(pbr, 3), 120, 236) };
+              let np = perturb_normal_pbr_q12(nx0, ny0, nz0, lane8_i32(pbr, 4), lane8_i32(pbr, 5), 88);
+              pack8_i32(fr | (fg << 8) | (fb << 16) | (fro << 24),
+                        lane8_i32(np, 0), lane8_i32(np, 1), lane8_i32(np, 2),
+                        if wet > 96 { 4 } else { 0 }, 35, wet, lane8_i32(pbr, 6))
+            } else {
+              if kind == 17 && (sub == 1 || ny0 > 3700) {
+                // Freshly sawn honey-golden conifer stump heartwood with concentric annual growth rings!
+                let dx_s = px - live_stump_x[fr0];
+                let dz_s = pz - live_stump_z[fr0];
+                let rad = Cinema__norm_len_q12(dx_s, 0, dz_s);
+                let ring = (Cinema__sin_q12((rad * 1400) & 65535) * 18) >> 12;
+                let r = clamp(184 + ring, 132, 224);
+                let g = clamp(142 + ring, 96, 184);
+                let b = clamp(88 + (ring >> 1), 54, 128);
+                pack8_i32(r | (g << 8) | (b << 16) | (168 << 24), nx0, ny0, nz0, 0, 36, 0, 244)
+              } else {
+                if kind == 18 && sub == 1 {
+                  // Deep shadowed rocky subterranean mine adit tunnel recess with subtle iron-oxide flecks
+                  let vein = if (Cinema__vnoise2_q8(px << 2, py << 2)) > 218 { 22 } else { 0 };
+                  let r = 18 + vein;
+                  let g = 15 + (vein >> 1);
+                  let b = 14 + (vein >> 2);
+                  pack8_i32(r | (g << 8) | (b << 16) | (232 << 24), nx0, ny0, nz0, 0, 37, 0, 96)
+                } else {
+                  if kind == 18 && sub == 2 {
+                    // Stacked reddish-brown extracted hematite/iron-oxide ore rocks beside mine portal
+                    let n = (Cinema__vnoise2_q8(px << 2, pz << 2) - 128) >> 3;
+                    let r = clamp(96 + n, 52, 136);
+                    let g = clamp(54 + (n >> 1), 32, 84);
+                    let b = clamp(42 + (n >> 1), 24, 68);
+                    pack8_i32(r | (g << 8) | (b << 16) | (148 << 24), nx0, ny0, nz0, 0, 38, 0, 212)
+                  } else {
+                    // Weathered cedar weir logs (16), furrowed conifer bark (17 sub=0), hand-hewn mine timber beams (18 sub=0)
+                    let pbr = sample_pbr_v7(pbr_a, use_ext, 7, u_q12, v_q12);
+                    let scale = if kind == 17 { 148 } else { if kind == 16 { 164 } else { 172 } };
+                    let r0 = clamp((lane8_i32(pbr, 0) * scale) >> 8, 28, 164);
+                    let g0 = clamp((lane8_i32(pbr, 1) * scale) >> 8, 22, 128);
+                    let b0 = clamp((lane8_i32(pbr, 2) * scale) >> 8, 16, 92);
+                    let wet = if kind == 16 { clamp(176 - loc_y * 2, 32, 208) } else { 0 };
+                    let fr = if wet > 0 { Cinema__wet_capillary_albedo_q8(r0, wet) } else { r0 };
+                    let fg = if wet > 0 { Cinema__wet_capillary_albedo_q8(g0, wet) } else { g0 };
+                    let fb = if wet > 0 { Cinema__wet_capillary_albedo_q8(b0, wet) } else { b0 };
+                    let fro = if wet > 0 { Cinema__wet_capillary_rough_q8(184, wet) } else { 192 };
+                    let np = perturb_normal_pbr_q12(nx0, ny0, nz0, lane8_i32(pbr, 4), lane8_i32(pbr, 5), 76);
+                    pack8_i32(fr | (fg << 8) | (fb << 16) | (fro << 24),
+                              lane8_i32(np, 0), lane8_i32(np, 1), lane8_i32(np, 2),
+                              if wet > 96 { 4 } else { 0 }, 39, wet, lane8_i32(pbr, 6))
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
   // =========================================================================
   // 4. Layer 2: Secondary Bounce / Reflection Radiance Evaluator (Full 24-Stop Q12 HDR)
   // =========================================================================
 
-  // Trace one bounce/reflection ray through Valley (0) + Study (1) + ground bounce + golden-hour sky!
+  // Trace one bounce/reflection ray through Valley (0) + Study (1) + Live Entities + ground bounce + golden-hour sky!
   step @snapshot trace_radiance_hdr24(origin: idx<Valley__Cell>, pbr_a: idx<Pbr__Texel>,
-                                      gi0: idx<GiCell>,
+                                      gi0: idx<GiCell>, fr0: idx<Frame>,
                                       ox: i32, oy: i32, oz: i32,
                                       dx: i32, dy: i32, dz: i32,
-                                      t_max: i32, lamp_p: i32, do_shadow: i32, use_ext: i32) -> fiber8<i32> {
+                                      t_max: i32, lamp_p: i32, tick: i32, do_shadow: i32, use_ext: i32) -> fiber8<i32> {
     let h0 = trace_bvh(use_ext, 0, ox, oy, oz, dx, dy, dz, t_max);
     let t0 = lane8_i32(h0, 0);
     let lim1 = if t0 >= 0 { t0 } else { t_max };
@@ -1119,9 +1702,40 @@ world NorthlightPtSlice {
     let t1 = lane8_i32(h1, 0);
     let use1 = t1 >= 0 && (t0 < 0 || t1 < t0);
     let best_bvh = if use1 { t1 } else { t0 };
-    let bvh_bank = if use1 { 1 } else { 0 };
-    let bvh_hit = if use1 { h1 } else { h0 };
-    if best_bvh >= 0 {
+    let lim_live = if best_bvh >= 0 { best_bvh } else { t_max };
+    let h_live = trace_live_reflection(origin, fr0, ox, oy, oz, dx, dy, dz, lim_live);
+    let t_live = lane8_i32(h_live, 0);
+    let use_live = t_live >= 0 && (best_bvh < 0 || t_live < best_bvh);
+    if use_live {
+      let hx = ox + ((dx * t_live) >> 12);
+      let hy = oy + ((dy * t_live) >> 12);
+      let hz = oz + ((dz * t_live) >> 12);
+      let lsurf = eval_live_entity_surface(origin, pbr_a, use_ext, fr0, h_live, hx, hy, hz);
+      let sflags = lane8_i32(lsurf, 4);
+      if (sflags & 8) != 0 {
+        // Glowing 2200K kiln firebox reflected brightly in the emerald river!
+        pack8_i32(115000, 38000, 6800, 1, t_live, 0, 0, 0)
+      } else {
+        let alb = lane8_i32(lsurf, 0);
+        let nx = lane8_i32(lsurf, 1);
+        let ny = lane8_i32(lsurf, 2);
+        let nz = lane8_i32(lsurf, 3);
+        let ar = Cinema__srgb8_to_lin_q12(alb & 255);
+        let ag = Cinema__srgb8_to_lin_q12((alb >> 8) & 255);
+        let ab = Cinema__srgb8_to_lin_q12((alb >> 16) & 255);
+        let ndotl = max(0, (nx * sun_x() + ny * sun_y() + nz * sun_z()) >> 12);
+        let gi_p = sample_gi_flux(gi0, hx, hy, hz);
+        let sky_w = clamp(96 + ((ny + 4096) >> 5), 48, 240);
+        let kfire = eval_kiln_fire_nee(origin, fr0, hx, hy, hz, nx, ny, nz, tick);
+        let ir_r = Cinema__mul_hdr_q12(sun_rad_r(), ndotl) + Holo__delta_flux_gi_r_q12(gi_p, sky_w) + lane8_i32(kfire, 0);
+        let ir_g = Cinema__mul_hdr_q12(sun_rad_g(), ndotl) + Holo__delta_flux_gi_g_q12(gi_p, sky_w) + lane8_i32(kfire, 1);
+        let ir_b = Cinema__mul_hdr_q12(sun_rad_b(), ndotl) + Holo__delta_flux_gi_b_q12(gi_p, sky_w) + lane8_i32(kfire, 2);
+        pack8_i32(Cinema__mul_hdr_q12(ir_r, ar), Cinema__mul_hdr_q12(ir_g, ag), Cinema__mul_hdr_q12(ir_b, ab), 1, t_live, 0, 0, 0)
+      }
+    } else {
+      let bvh_bank = if use1 { 1 } else { 0 };
+      let bvh_hit = if use1 { h1 } else { h0 };
+      if best_bvh >= 0 {
       let hx = ox + ((dx * best_bvh) >> 12);
       let hy = oy + ((dy * best_bvh) >> 12);
       let hz = oz + ((dz * best_bvh) >> 12);
@@ -1171,6 +1785,7 @@ world NorthlightPtSlice {
         Cinema__spectral_sky_golden_hdr24(dx, dy, dz, sun_x(), sun_y(), sun_z(), 88, 0)
       }
     }
+    }
   }
 
   // =========================================================================
@@ -1178,7 +1793,7 @@ world NorthlightPtSlice {
   // =========================================================================
 
   step @snapshot shade_water_hdr24(origin: idx<Valley__Cell>, pbr_a: idx<Pbr__Texel>,
-                                   gi0: idx<GiCell>, tick: i32, lamp_p: i32, use_ext: i32,
+                                   gi0: idx<GiCell>, fr0: idx<Frame>, tick: i32, lamp_p: i32, use_ext: i32,
                                    spx: i32, spy: i32,
                                    px: i32, py: i32, pz: i32,
                                    dx: i32, dy: i32, dz: i32, water_d: i32) -> fiber8<i32> {
@@ -1232,13 +1847,14 @@ world NorthlightPtSlice {
     let rdx = lane8_i32(rv, 0);
     let rdy = max(16, lane8_i32(rv, 1));
     let rdz = lane8_i32(rv, 2);
-    let refl = trace_radiance_hdr24(origin, pbr_a, gi0, px, py + 4, pz, rdx, rdy, rdz, 24576, lamp_p, 1, use_ext);
-    // Energy-conserving rough-water GGX solar ripple sparkle (warm golden crest glint, NEVER a clipped white sheet!)
+    let refl = trace_radiance_hdr24(origin, pbr_a, gi0, fr0, px, py + 4, pz, rdx, rdy, rdz, 24576, lamp_p, tick, 1, use_ext);
+    // Energy-conserving rough-water GGX solar ripple sparkle + active 2200K kiln fire reflection shimmer!
     let sun_spec_raw = min(1400, Cinema__ggx_brdf_spec_q12(nx, ny, nz, 0 - dx, 0 - dy, 0 - dz, sun_x(), sun_y(), sun_z(), 56, 92));
     let sun_spec = (sun_spec_raw * men_a) >> 8;
-    let rr = lane8_i32(refl, 0) + Cinema__mul_hdr_q12(sun_rad_r(), sun_spec);
-    let rg = lane8_i32(refl, 1) + Cinema__mul_hdr_q12(sun_rad_g(), sun_spec);
-    let rb = lane8_i32(refl, 2) + Cinema__mul_hdr_q12(sun_rad_b(), sun_spec);
+    let kf_w = eval_water_kiln_spec(origin, fr0, px, py, pz, dx, dy, dz, nx, ny, nz, men_a, tick);
+    let rr = lane8_i32(refl, 0) + Cinema__mul_hdr_q12(sun_rad_r(), sun_spec) + lane8_i32(kf_w, 0);
+    let rg = lane8_i32(refl, 1) + Cinema__mul_hdr_q12(sun_rad_g(), sun_spec) + lane8_i32(kf_w, 1);
+    let rb = lane8_i32(refl, 2) + Cinema__mul_hdr_q12(sun_rad_b(), sun_spec) + lane8_i32(kf_w, 2);
 
     // 2. TRUE Underwater Snell-Refracted Ray -> hits REAL submerged smooth Poly Haven stone_01 cobbles & recessed bed!
     let tdx = lane8_i32(sn, 0);
@@ -1310,9 +1926,15 @@ world NorthlightPtSlice {
     let refr_g = lane8_i32(bl, 1) + Cinema__mul_hdr_q12(vol_g, 4096 - tr_g);
     let refr_b = lane8_i32(bl, 2) + Cinema__mul_hdr_q12(vol_b, 4096 - tr_b);
 
-    let out_r = Cinema__mul_hdr_q12(refr_r, inv_f) + Cinema__mul_hdr_q12(rr, fres);
-    let out_g = Cinema__mul_hdr_q12(refr_g, inv_f) + Cinema__mul_hdr_q12(rg, fres);
-    let out_b = Cinema__mul_hdr_q12(refr_b, inv_f) + Cinema__mul_hdr_q12(rb, fres);
+    let out_r0 = Cinema__mul_hdr_q12(refr_r, inv_f) + Cinema__mul_hdr_q12(rr, fres);
+    let out_g0 = Cinema__mul_hdr_q12(refr_g, inv_f) + Cinema__mul_hdr_q12(rg, fres);
+    let out_b0 = Cinema__mul_hdr_q12(refr_b, inv_f) + Cinema__mul_hdr_q12(rb, fres);
+    // Frothy aerated white-water spillway crest pouring over the built river weir notch (only when live_weir_height > 0!)
+    let spill_foam = eval_water_spill_foam(fr0, px, pz, tick);
+    let inv_fm = 256 - spill_foam;
+    let out_r = ((out_r0 * inv_fm) >> 8) + ((3200 * spill_foam) >> 8);
+    let out_g = ((out_g0 * inv_fm) >> 8) + ((3500 * spill_foam) >> 8);
+    let out_b = ((out_b0 * inv_fm) >> 8) + ((3700 * spill_foam) >> 8);
     pack8_i32(out_r, out_g, out_b, Cinema__pack_norm_q9(nx, ny, nz), 0, 0, 0, 0)
   }
 
@@ -1402,11 +2024,11 @@ world NorthlightPtSlice {
   // Layer 2: Solid surface path-tracing shading (soft solar NEE + foliage SSS + warm lamp NEE
   // + 2-bounce Sobol/Owen cosine GI + Study window-portal GI + sharp GGX/mirror specular in e7 RGB9E4).
   step @snapshot shade_solid_gbuf(
-      origin: idx<Valley__Cell>, pbr_a: idx<Pbr__Texel>, gi0: idx<GiCell>,
+      origin: idx<Valley__Cell>, pbr_a: idx<Pbr__Texel>, gi0: idx<GiCell>, fr0: idx<Frame>,
       px: i32, py: i32,
       hx: i32, hy: i32, hz: i32,
       dx: i32, dy: i32, dz: i32,
-      near_t: i32, hit_src: i32, lamp_p: i32, use_ext: i32,
+      near_t: i32, hit_src: i32, lamp_p: i32, tick: i32, use_ext: i32,
       surf: fiber8<i32>) -> fiber8<i32> {
     let alb_rough = lane8_i32(surf, 0);
     let nx = lane8_i32(surf, 1);
@@ -1422,11 +2044,19 @@ world NorthlightPtSlice {
     let is_emerald_glass = (sflags & 16) != 0;
     let is_conductor = mat_id == 13 || mat_id == 14;
 
-    if is_emissive && lamp_p > 0 {
-      // Smooth warm frosted 3100K bulb radiance with gentle view-Fresnel rim roll-off (no harsh aliased cutout!)
+    if is_emissive && (lamp_p > 0 || mat_id == 34) {
       let ndv = clamp(0 - ((dx * nx + dy * ny + dz * nz) >> 12), 256, 4096);
-      let glow = 48000 + ((ndv * 68000) >> 12);
-      pack8_i32(glow, (glow * 184) >> 8, (glow * 88) >> 8, alb_rough, Cinema__pack_norm_q9(nx, ny, nz), near_t, 105, 0)
+      if mat_id == 34 {
+        // Rich molten 2200K incandescent charcoal ember hearth (deep fiery orange-amber through AgX, ZERO white blowout!)
+        let heat_q8 = clamp(((live_kiln_temp_k[fr0] - 700) * 256) / 700, 32, 240);
+        let flame = 128 + ((Cinema__fbm2_q8((hx << 2) + tick * 7, (hy << 2) - tick * 13)) >> 1);
+        let glow = ((((6400 + ((ndv * 9600) >> 12)) * heat_q8) >> 8) * flame) >> 8;
+        pack8_i32(glow, (glow * 52) >> 8, (glow * 6) >> 8, alb_rough, Cinema__pack_norm_q9(nx, ny, nz), near_t, 105, 0)
+      } else {
+        // Smooth warm frosted 3100K bulb radiance with gentle view-Fresnel rim roll-off (no harsh aliased cutout!)
+        let glow = 48000 + ((ndv * 68000) >> 12);
+        pack8_i32(glow, (glow * 184) >> 8, (glow * 88) >> 8, alb_rough, Cinema__pack_norm_q9(nx, ny, nz), near_t, 105, 0)
+      }
     } else {
       let u0 = Cinema__lds_sobol_u16(px, py, 0, 0);
       let u1 = Cinema__lds_sobol_u16(px, py, 0, 1);
@@ -1458,7 +2088,8 @@ world NorthlightPtSlice {
         (ndotl * (4 - o0 - o1 - o2 - o3)) >> 2
       } else {
         let s_occ_1 = if ndotl > 32 || (is_sss && ndotl_s < -32) {
-          shadow_occluded(origin, b_ox, b_oy, b_oz, slx, sly, slz, use_ext)
+          let ob = shadow_occluded(origin, b_ox, b_oy, b_oz, slx, sly, slz, use_ext);
+          if ob != 0 { 1 } else { occ_live_entities(origin, fr0, b_ox, b_oy, b_oz, slx, sly, slz, 4096) }
         } else { 1 };
         if s_occ_1 != 0 { 0 } else { ndotl }
       };
@@ -1496,6 +2127,14 @@ world NorthlightPtSlice {
       let l_g = (lane8_i32(lamp, 1) * l_vis_q2) >> 2;
       let l_b = (lane8_i32(lamp, 2) * l_vis_q2) >> 2;
 
+      // 2b. Physical 2200K Charcoal Kiln / Bloomery Firelight NEE (illuminates outdoor bank, boulders, trees & residents!)
+      let kfire = if hz > 1056 {
+        eval_kiln_fire_nee(origin, fr0, hx, hy, hz, nx, ny, nz, tick)
+      } else { pack8_i32(0, 0, 0, 0, 4096, 0, 8192, 0) };
+      let kf_r = lane8_i32(kfire, 0);
+      let kf_g = lane8_i32(kfire, 1);
+      let kf_b = lane8_i32(kfire, 2);
+
       // 3. Physical 2-Bounce Indirect GI + Sharp Metallic/Wet Glossy Reflection
       // Only mirror-reflect low-roughness metals (brass/glass < 72), glossy emerald shade, and wet 3D rocks/logs
       // (NEVER mirror-reflect broad flat terrain gravel banks hit_src==4 -> keeps dark wet Lekner-Dorf banks crisp!).
@@ -1505,7 +2144,7 @@ world NorthlightPtSlice {
       let bdx = if do_refl { lane8_i32(rv_dir, 0) } else { lane8_i32(hs_dir, 0) };
       let bdy = if do_refl { lane8_i32(rv_dir, 1) } else { lane8_i32(hs_dir, 1) };
       let bdz = if do_refl { lane8_i32(rv_dir, 2) } else { lane8_i32(hs_dir, 2) };
-      let bounce_hit = trace_radiance_hdr24(origin, pbr_a, gi0, b_ox, b_oy, b_oz, bdx, bdy, bdz, 12288, lamp_p, 1, use_ext);
+      let bounce_hit = trace_radiance_hdr24(origin, pbr_a, gi0, fr0, b_ox, b_oy, b_oz, bdx, bdy, bdz, 12288, lamp_p, tick, 1, use_ext);
       // Clamp diffuse indirect bounce radiance to eliminate 1-spp solar-disc fireflies while preserving full 24-stop speculars!
       let b_ir_r = min(24000, lane8_i32(bounce_hit, 0));
       let b_ir_g = min(24000, lane8_i32(bounce_hit, 1));
@@ -1547,9 +2186,9 @@ world NorthlightPtSlice {
       let diff_w = if mat_id == 13 { 56 } else { if mat_id == 14 { 128 } else { 256 } };
       // Translucent emerald banker glass shade glows warmly from the 3100K bulb inside when lamp_p > 0!
       let shade_glow = if is_emerald_glass && lamp_p > 0 { (lamp_p * 14) } else { 0 };
-      let ir_r = Cinema__mul_hdr_q8(dir_r + sss_r + l_r + ind_r, diff_w) + ((shade_glow * 56) >> 8);
-      let ir_g = Cinema__mul_hdr_q8(dir_g + sss_g + l_g + ind_g, diff_w) + ((shade_glow * 240) >> 8);
-      let ir_b = Cinema__mul_hdr_q8(dir_b + sss_b + l_b + ind_b, diff_w) + ((shade_glow * 96) >> 8);
+      let ir_r = Cinema__mul_hdr_q8(dir_r + sss_r + l_r + kf_r + ind_r, diff_w) + ((shade_glow * 56) >> 8);
+      let ir_g = Cinema__mul_hdr_q8(dir_g + sss_g + l_g + kf_g + ind_g, diff_w) + ((shade_glow * 240) >> 8);
+      let ir_b = Cinema__mul_hdr_q8(dir_b + sss_b + l_b + kf_b + ind_b, diff_w) + ((shade_glow * 96) >> 8);
 
       // 4. Sharp Direct GGX Specular (sun + study lamp NEE + waxy leaf cuticle + antique brass + wet sheen)
       let f0 = if mat_id == 13 { 3200 }
@@ -1663,16 +2302,22 @@ world NorthlightPtSlice {
     let hit_b0 = trace_bvh(use_ext, 0, ox, oy, oz, dx, dy, dz, lim_b0);
     let t_b0 = lane8_i32(hit_b0, 0);
     let lim_ter = if t_b0 >= 0 { t_b0 } else { lim_b0 };
-    let hit_ter = march_terrain(origin, ox, oy, oz, dx, dy, dz, lim_ter, true, use_ext);
+    let hit_ter = march_terrain(origin, fr0, ox, oy, oz, dx, dy, dz, lim_ter, true, use_ext);
     let t_ter = lane8_i32(hit_ter, 0);
 
-    let near_t = if t_ter >= 0 { t_ter } else { if t_b0 >= 0 { t_b0 } else { best_s } };
-    let hit_src = if t_ter >= 0 { 4 }
+    let base_t = if t_ter >= 0 { t_ter } else { if t_b0 >= 0 { t_b0 } else { best_s } };
+    let lim_live = if base_t >= 0 { base_t } else { max_dist };
+    let hit_live = trace_live_entities(origin, fr0, ox, oy, oz, dx, dy, dz, lim_live);
+    let t_live = lane8_i32(hit_live, 0);
+    let live_wins = t_live >= 0 && (base_t < 0 || t_live < base_t);
+    let near_t = if live_wins { t_live } else { base_t };
+    let hit_src = if live_wins { 6 }
+                  else { if t_ter >= 0 { 4 }
                   else { if t_b0 >= 0 { 1 }
                   else { if best_s >= 0 { if arch_wins { 5 } else { if s_is_b1 { 2 } else { 3 } } }
-                  else { 0 } } };
+                  else { 0 } } } };
 
-    if hit_src == 0 {
+    let g_base = if hit_src == 0 {
       let sky = Cinema__spectral_sky_golden_hdr24(dx, dy, dz, sun_x(), sun_y(), sun_z(), 88, 1);
       pack8_i32(lane8_i32(sky, 0), lane8_i32(sky, 1), lane8_i32(sky, 2),
                 0, Cinema__pack_norm_q9(0, 4096, 0), -1, 1, 0)
@@ -1683,7 +2328,7 @@ world NorthlightPtSlice {
       let ter_kind = lane8_i32(hit_ter, 1);
 
       if hit_src == 4 && ter_kind == 2 {
-        let wat = shade_water_hdr24(origin, pbr_a, gi0, tick, lamp_p, use_ext, px, py, hx, hy, hz, dx, dy, dz, lane8_i32(hit_ter, 3));
+        let wat = shade_water_hdr24(origin, pbr_a, gi0, fr0, tick, lamp_p, use_ext, px, py, hx, hy, hz, dx, dy, dz, lane8_i32(hit_ter, 3));
         pack8_i32(lane8_i32(wat, 0), lane8_i32(wat, 1), lane8_i32(wat, 2),
                   0, lane8_i32(wat, 3), near_t, 101, 0)
       } else {
@@ -1695,14 +2340,17 @@ world NorthlightPtSlice {
           let is_wbvh = hit_src == 1 || hit_src == 2;
           let wbvh_bank = if hit_src == 2 { 1 } else { 0 };
           let wbvh_hit = if hit_src == 2 { hit_b1 } else { hit_b0 };
-          let surf = if is_wbvh { eval_wbvh_surface(origin, pbr_a, use_ext, wbvh_bank, wbvh_hit, hx, hy, hz) }
+          let surf = if hit_src == 6 { eval_live_entity_surface(origin, pbr_a, use_ext, fr0, hit_live, hx, hy, hz) }
+                     else { if is_wbvh { eval_wbvh_surface(origin, pbr_a, use_ext, wbvh_bank, wbvh_hit, hx, hy, hz) }
                      else { if hit_src == 5 { eval_analytic_arch_surface(pbr_a, use_ext, arch_kind, lane8_i32(hit_arch, 2), lane8_i32(hit_arch, 3), lane8_i32(hit_arch, 4), hy, hz) }
                      else { if hit_src == 3 { eval_study_sdf_surface(pbr_a, use_ext, hx, hy, hz) }
-                     else { eval_terrain_surface(origin, pbr_a, use_ext, hx, hy, hz) } } };
-          shade_solid_gbuf(origin, pbr_a, gi0, px, py, hx, hy, hz, dx, dy, dz, near_t, hit_src, lamp_p, use_ext, surf)
+                     else { eval_terrain_surface(origin, pbr_a, use_ext, hx, hy, hz) } } } };
+          shade_solid_gbuf(origin, pbr_a, gi0, fr0, px, py, hx, hy, hz, dx, dy, dz, near_t, hit_src, lamp_p, tick, use_ext, surf)
         }
       }
-    }
+    };
+    // Soft volumetric rising woodsmoke plume above active charcoal kiln (zero cost when live_mode == 0 or temp_k <= 700!)
+    eval_kiln_smoke_opt(origin, fr0, ox, oy, oz, dx, dy, dz, near_t, tick, g_base)
   }
 
   // =========================================================================
