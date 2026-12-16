@@ -15,7 +15,8 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::real_mind::backbone::{
-    E8Expert, E8QuantizedMatrix, MindConfig, PureIntBackbone, SsmMoeLayer, GRID_CELLS, GRID_COLORS,
+    clamp_i16, decode_2e8_shell_index, quantize_2e8_shell_index, E8Expert, E8QuantizedMatrix,
+    MindConfig, PureIntBackbone, SsmMoeLayer, E8_SHELL_CODEBOOK_MAX, GRID_CELLS, GRID_COLORS,
     MAX_POS_LEN, MOTOR_DIM, S4_DECAY_MAX_Q15, SENSORY_FLAT_DIM,
 };
 use crate::real_mind::causal_discovery::crc32_pure_int;
@@ -27,9 +28,36 @@ use crate::real_mind::eprop_bptt::{EPropEligibility, LayerMomentum, SleepBpttSta
 use crate::real_mind::kbank_mcts::KBank;
 use crate::real_mind::BlanketEnforcedResident;
 
-/// Canonical 8-byte magic header for `.wmind` checkpoint files (`WMIND01\0`).
+/// Canonical 8-byte magic header for full training `.wmind` checkpoint files (`WMIND01\0`).
 pub const WMIND_MAGIC: &[u8; 8] = b"WMIND01\0";
 const WMIND_VERSION: u32 = 1;
+
+/// Canonical 8-byte magic header for compact packed `2*E8` inference `.wmind` checkpoint files
+/// (`WMIND02\0` — omits dense `i16` master weights & BPTT momenta so `500M` fits in `~88 MiB` and
+/// `2B` fits in `~316 MiB` on Apple M4 16 GB!). Locked `#477`/`#478`.
+pub const WMIND02_MAGIC: &[u8; 8] = b"WMIND02\0";
+const WMIND02_VERSION: u32 = 2;
+
+/// Compact `2*E8` packing mode for `WMIND02` checkpoints.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Wmind02PackMode {
+    /// Lossless `0-LSB` exact `(q: i8, scales: u16)` `2*E8` weights (`1.25 B/weight`, omits `master` & BPTT momenta).
+    ExactE8I8 = 0,
+    /// Ultra-compact `1.01 bits/weight` 241-point Conway-Sloane `2*E8` first-shell codebook + per-row `u16` scale
+    /// (`~88 MiB` at `500M`, `~316 MiB` at `2B`; 100% valid `2*E8` points!).
+    PackedE8Shell1Bit = 1,
+}
+
+impl Wmind02PackMode {
+    pub fn from_u8(v: u8) -> Result<Self, String> {
+        match v {
+            0 => Ok(Wmind02PackMode::ExactE8I8),
+            1 => Ok(Wmind02PackMode::PackedE8Shell1Bit),
+            _ => Err(format!("WMIND02 unsupported pack_mode {v}")),
+        }
+    }
+}
 
 struct Writer {
     buf: Vec<u8>,
@@ -132,7 +160,67 @@ impl Writer {
         self.u32(m.cols as u32);
         self.vec_i8(&m.q);
         self.vec_u16(&m.scales);
-        self.vec_i16(&m.master);
+        if m.master.len() == m.q.len() {
+            self.vec_i16(&m.master);
+        } else {
+            // Reconstruct master on the fly if saving an inference-packed matrix as WMIND01
+            let mut reconstructed = vec![0i16; m.q.len()];
+            for b in 0..(m.q.len() / 8) {
+                let sc = m.scales[b] as i32;
+                let base = b * 8;
+                for k in 0..8 {
+                    reconstructed[base + k] = clamp_i16(((m.q[base + k] as i32) * sc) >> 1);
+                }
+            }
+            self.vec_i16(&reconstructed);
+        }
+    }
+
+    fn e8_mat_wmind02(&mut self, m: &E8QuantizedMatrix, mode: Wmind02PackMode) {
+        self.u32(m.rows as u32);
+        self.u32(m.cols as u32);
+        match mode {
+            Wmind02PackMode::ExactE8I8 => {
+                self.vec_i8(&m.q);
+                self.vec_u16(&m.scales);
+            }
+            Wmind02PackMode::PackedE8Shell1Bit => {
+                let row_blocks = m.cols / 8;
+                let mut row_scales = Vec::with_capacity(m.rows);
+                let mut shell_indices = Vec::with_capacity(m.rows * row_blocks);
+                for r in 0..m.rows {
+                    // Compute exact per-row Q10 scale strictly from dequantized `2*E8` weights
+                    let mut sum_abs: i64 = 0;
+                    for bi in 0..row_blocks {
+                        let b = r * row_blocks + bi;
+                        let sc = m.scales[b] as i64;
+                        let base = b * 8;
+                        for k in 0..8 {
+                            let w = ((m.q[base + k] as i64) * sc) >> 1;
+                            sum_abs += w.abs();
+                        }
+                    }
+                    // L2-optimal per-row Q10 scale for unit-RMS `2*E8` first-shell (`||q/2||^2 = 2`,
+                    // per-coord RMS = 0.5 -> optimal scale ≈ 2.5 * mean(|w|))!
+                    let row_sc =
+                        ((sum_abs * 5) / (2 * m.cols.max(1) as i64)).clamp(1, u16::MAX as i64)
+                            as u16;
+                    row_scales.push(row_sc);
+                    for bi in 0..row_blocks {
+                        let b = r * row_blocks + bi;
+                        let sc = m.scales[b] as i32;
+                        let base = b * 8;
+                        let mut src = [0i16; 8];
+                        for k in 0..8 {
+                            src[k] = clamp_i16(((m.q[base + k] as i32) * sc) >> 1);
+                        }
+                        shell_indices.push(quantize_2e8_shell_index(&src, row_sc));
+                    }
+                }
+                self.vec_u16(&row_scales);
+                self.bytes_lp(&shell_indices);
+            }
+        }
     }
 
     fn memory_slot(&mut self, s: &MemorySlot) {
@@ -282,6 +370,53 @@ impl<'a> Reader<'a> {
         })
     }
 
+    fn e8_mat_wmind02(&mut self, mode: Wmind02PackMode) -> Result<E8QuantizedMatrix, String> {
+        let rows = self.u32()? as usize;
+        let cols = self.u32()? as usize;
+        if cols % 8 != 0 {
+            return Err("WMIND02 e8 cols must be multiple of 8".into());
+        }
+        let expected = rows.checked_mul(cols).ok_or("WMIND02 e8 dim overflow")?;
+        let blocks = expected / 8;
+        match mode {
+            Wmind02PackMode::ExactE8I8 => {
+                let q = self.vec_i8()?;
+                let scales = self.vec_u16()?;
+                if q.len() != expected || scales.len() != blocks {
+                    return Err("WMIND02 exact e8 matrix size mismatch".into());
+                }
+                Ok(E8QuantizedMatrix::new_inference_packed(rows, cols, q, scales))
+            }
+            Wmind02PackMode::PackedE8Shell1Bit => {
+                let row_scales = self.vec_u16()?;
+                if row_scales.len() != rows {
+                    return Err("WMIND02 row_scales length mismatch".into());
+                }
+                let shell_bytes = self.bytes_lp()?;
+                if shell_bytes.len() != blocks {
+                    return Err("WMIND02 shell_indices length mismatch".into());
+                }
+                let row_blocks = cols / 8;
+                let mut q = vec![0i8; expected];
+                let mut scales = vec![0u16; blocks];
+                for r in 0..rows {
+                    let rsc = row_scales[r];
+                    for bi in 0..row_blocks {
+                        let b = r * row_blocks + bi;
+                        let idx = shell_bytes[b];
+                        if idx > E8_SHELL_CODEBOOK_MAX {
+                            return Err(format!("WMIND02 invalid 2*E8 shell index {idx} > {E8_SHELL_CODEBOOK_MAX}"));
+                        }
+                        let pt = decode_2e8_shell_index(idx);
+                        q[b * 8..b * 8 + 8].copy_from_slice(&pt);
+                        scales[b] = if idx == 0 { 0 } else { rsc };
+                    }
+                }
+                Ok(E8QuantizedMatrix::new_inference_packed(rows, cols, q, scales))
+            }
+        }
+    }
+
     fn memory_slot(&mut self) -> Result<MemorySlot, String> {
         let occupied = self.u8()? != 0;
         let key = self.vec_i16()?;
@@ -331,6 +466,10 @@ fn read_mind_config(r: &mut Reader<'_>) -> Result<MindConfig, String> {
 }
 
 fn write_backbone(w: &mut Writer, b: &PureIntBackbone) {
+    write_backbone_inner(w, b, None);
+}
+
+fn write_backbone_inner(w: &mut Writer, b: &PureIntBackbone, wmind02_mode: Option<Wmind02PackMode>) {
     write_mind_config(w, &b.cfg);
     w.vec_i16(&b.w_sens);
     w.vec_i16(&b.b_sens);
@@ -366,10 +505,17 @@ fn write_backbone(w: &mut Writer, b: &PureIntBackbone) {
         w.vec_i16(&l.b_router);
         w.u32(l.experts.len() as u32);
         for ex in &l.experts {
-            w.e8_mat(&ex.w_up);
-            w.vec_i16(&ex.b_up);
-            w.e8_mat(&ex.w_down);
-            w.vec_i16(&ex.b_down);
+            if let Some(mode) = wmind02_mode {
+                w.e8_mat_wmind02(&ex.w_up, mode);
+                w.vec_i16(&ex.b_up);
+                w.e8_mat_wmind02(&ex.w_down, mode);
+                w.vec_i16(&ex.b_down);
+            } else {
+                w.e8_mat(&ex.w_up);
+                w.vec_i16(&ex.b_up);
+                w.e8_mat(&ex.w_down);
+                w.vec_i16(&ex.b_down);
+            }
         }
         w.vec_u64(&l.expert_dispatch_counts);
     }
@@ -403,7 +549,10 @@ fn expect_len(name: &str, got: usize, expected: usize) -> Result<(), String> {
     Ok(())
 }
 
-fn read_backbone(r: &mut Reader<'_>) -> Result<PureIntBackbone, String> {
+fn read_backbone_inner(
+    r: &mut Reader<'_>,
+    wmind02_mode: Option<Wmind02PackMode>,
+) -> Result<PureIntBackbone, String> {
     let cfg = read_mind_config(r)?;
     let d = cfg.d_model;
     let sb = cfg.spatial_bases;
@@ -484,12 +633,20 @@ fn read_backbone(r: &mut Reader<'_>) -> Result<PureIntBackbone, String> {
         expect_len("layer.experts", n_exp, num_experts)?;
         let mut experts = Vec::with_capacity(n_exp);
         for _ in 0..n_exp {
-            let w_up = r.e8_mat()?;
+            let w_up = if let Some(mode) = wmind02_mode {
+                r.e8_mat_wmind02(mode)?
+            } else {
+                r.e8_mat()?
+            };
             expect_len("expert.w_up.rows", w_up.rows, d_expert)?;
             expect_len("expert.w_up.cols", w_up.cols, d_model)?;
             let b_up = r.vec_i16()?;
             expect_len("expert.b_up", b_up.len(), d_expert)?;
-            let w_down = r.e8_mat()?;
+            let w_down = if let Some(mode) = wmind02_mode {
+                r.e8_mat_wmind02(mode)?
+            } else {
+                r.e8_mat()?
+            };
             expect_len("expert.w_down.rows", w_down.rows, d_model)?;
             expect_len("expert.w_down.cols", w_down.cols, d_expert)?;
             let b_down = r.vec_i16()?;
@@ -1001,34 +1158,104 @@ pub fn encode_wmind_bytes(resident: &RealMindDialogueResident, name: &str) -> Ve
     w.buf
 }
 
-/// Fail-closed deserialization of a `WMIND01` binary record (verifies magic, version, IEEE CRC32,
-/// and exact byte consumption!).
+/// Serialize a `RealMindDialogueResident` into a compact packed `2*E8` **`WMIND02`** binary
+/// record (omits dense `i16` `master` weights & BPTT momenta, reducing checkpoint size by
+/// `3×–20×` so `500M` fits in `~88 MiB` and `2B` fits in `~316 MiB` on Apple M4 16 GB!).
+pub fn encode_wmind02_bytes(
+    resident: &RealMindDialogueResident,
+    name: &str,
+    mode: Wmind02PackMode,
+) -> Vec<u8> {
+    let est = resident.mind.backbone.cfg.estimated_wmind02_shell_bytes() + 65_536;
+    let mut w = Writer::new(est);
+    w.buf.extend_from_slice(WMIND02_MAGIC);
+    w.u32(WMIND02_VERSION);
+    w.u8(mode as u8);
+    w.u32(resident.resident_id_raw());
+    w.bytes_lp(name.as_bytes());
+
+    write_backbone_inner(&mut w, &resident.mind.backbone, Some(mode));
+    write_memory(&mut w, &resident.mind.memory);
+    write_elig(&mut w, &resident.mind.elig);
+    w.u64(resident.mind.energy_budget_mj);
+    w.u64(resident.mind.total_energy_spent_mj);
+    w.u64(resident.mind.awake_ticks);
+    w.u64(resident.mind.sleep_epochs);
+
+    let sym_map = resident.sym_to_vocab_ref();
+    w.u32(sym_map.len() as u32);
+    for (&tid, &vid) in sym_map {
+        w.u32(tid);
+        w.u16(vid);
+    }
+    let vocab_map = resident.vocab_to_sym_ref();
+    w.u32(vocab_map.len() as u32);
+    for (&vid, sym) in vocab_map {
+        w.u16(vid);
+        w.bytes_lp(sym.as_bytes());
+    }
+    w.u16(resident.next_vocab_id_raw());
+    w.i32(resident.online_lr_q12_raw());
+    w.u32(resident.observed_seq_len() as u32);
+    w.u64(resident.sleep_cycles());
+    w.u32(resident.episodes_consolidated() as u32);
+    w.u32(resident.teaching_turns() as u32);
+
+    let kb_bytes = resident.kbank().to_bytes();
+    w.bytes_lp(&kb_bytes);
+
+    let crc = crc32_pure_int(&w.buf);
+    w.u32(crc);
+    w.buf
+}
+
+/// Fail-closed deserialization supporting BOTH **`WMIND01\0`** (full training checkpoint) AND
+/// **`WMIND02\0`** (compact packed `2*E8` inference checkpoint), verifying magic, version,
+/// IEEE CRC32, S4 decay bounds, `2*E8` shell indices, and exact byte consumption!
 pub fn decode_wmind_bytes(bytes: &[u8]) -> Result<(RealMindDialogueResident, String), String> {
-    if bytes.len() < 16 || &bytes[0..8] != WMIND_MAGIC {
-        return Err("WMIND01 bad magic or truncated header".into());
+    if bytes.len() < 16 {
+        return Err("WMIND truncated header".into());
+    }
+    let is_v1 = &bytes[0..8] == WMIND_MAGIC;
+    let is_v2 = &bytes[0..8] == WMIND02_MAGIC;
+    if !is_v1 && !is_v2 {
+        return Err("WMIND bad magic (expected WMIND01 or WMIND02)".into());
     }
     let body_len = bytes.len() - 4;
     let expected_crc = u32::from_le_bytes(bytes[body_len..].try_into().unwrap());
     let actual_crc = crc32_pure_int(&bytes[..body_len]);
     if actual_crc != expected_crc {
         return Err(format!(
-            "WMIND01 CRC32 mismatch: expected {expected_crc:#010x}, got {actual_crc:#010x}"
+            "WMIND CRC32 mismatch: expected {expected_crc:#010x}, got {actual_crc:#010x}"
         ));
     }
 
     let mut r = Reader::new(&bytes[..body_len]);
     let _ = r.take(8)?; // magic
     let ver = r.u32()?;
-    if ver != WMIND_VERSION {
-        return Err(format!("WMIND01 unsupported version {ver}"));
-    }
+    let wmind02_mode = if is_v1 {
+        if ver != WMIND_VERSION {
+            return Err(format!("WMIND01 unsupported version {ver}"));
+        }
+        None
+    } else {
+        if ver != WMIND02_VERSION {
+            return Err(format!("WMIND02 unsupported version {ver}"));
+        }
+        Some(Wmind02PackMode::from_u8(r.u8()?)?)
+    };
     let resident_id = r.u32()?;
     let name = r.string_lp()?;
 
-    let backbone = read_backbone(&mut r)?;
+    let backbone = read_backbone_inner(&mut r, wmind02_mode)?;
     let memory = read_memory(&mut r)?;
     let elig = read_elig(&mut r)?;
-    let bptt = read_bptt(&mut r)?;
+    let bptt = if is_v1 {
+        read_bptt(&mut r)?
+    } else {
+        // WMIND02 keeps optimizer momenta transient; reconstruct clean zero momenta on demand!
+        SleepBpttState::new(&backbone)
+    };
     let energy_budget_mj = r.u64()?;
     let total_energy_spent_mj = r.u64()?;
     let awake_ticks = r.u64()?;
@@ -1112,6 +1339,53 @@ pub fn save_wmind_to_path(
         _ => Path::new("."),
     };
     let bytes = encode_wmind_bytes(resident, name);
+    let base = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("resident.wmind");
+    let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".{base}.tmp.{}.{seq}", std::process::id()));
+
+    let write_res = (|| -> Result<(), String> {
+        let mut f = std::fs::File::create(&tmp_path)
+            .map_err(|e| format!("create {}: {e}", tmp_path.display()))?;
+        f.write_all(&bytes)
+            .map_err(|e| format!("write {}: {e}", tmp_path.display()))?;
+        f.sync_all()
+            .map_err(|e| format!("sync {}: {e}", tmp_path.display()))?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Err(e) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!(
+            "atomic rename {} -> {}: {e}",
+            tmp_path.display(),
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+pub fn save_wmind02_to_path(
+    resident: &RealMindDialogueResident,
+    path: impl AsRef<Path>,
+    name: &str,
+    mode: Wmind02PackMode,
+) -> Result<(), String> {
+    let path = path.as_ref();
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => {
+            std::fs::create_dir_all(p)
+                .map_err(|e| format!("create_dir_all {}: {e}", p.display()))?;
+            p
+        }
+        _ => Path::new("."),
+    };
+    let bytes = encode_wmind02_bytes(resident, name, mode);
     let base = path
         .file_name()
         .and_then(|s| s.to_str())

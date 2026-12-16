@@ -23,6 +23,7 @@ pub mod eprop_bptt;
 pub mod evoi_mill;
 pub mod grounding_world;
 pub mod kbank_mcts;
+pub mod literacy_chess;
 pub mod neural_mill;
 pub mod spatial_reasoning;
 
@@ -33,26 +34,40 @@ pub use autonomous_experiment::{
     EXP_NUM_CLUSTERS, EXP_PREFIX_NODES, EXP_SENSOR_CHANNELS,
 };
 pub use backbone::{
-    is_valid_2e8_point, quantize_e8_block, s4_decay_q15, sigmoid_q15, softmax_ce_q12,
-    BackboneTickTrace, DecodeSeqTrace, DetRng, E8Expert, E8QuantizedMatrix, MindAccounting,
-    MindConfig, MoeLayerDispatcher, MoeTop2Result, PureIntBackbone, SpatialGridTrace, GRID_CELLS,
-    GRID_COLORS, GRID_SIDE, MAX_UTT_LEN, MOTOR_DIM, Q12_ONE, Q15_ONE, S4_DECAY_MAX_Q15,
-    SENSORY_FLAT_DIM, SENSORY_GRID_DIM, SENSORY_POINT_DIM, SENSORY_PROPRIO_DIM, SENSORY_RAY_DIM,
+    decode_2e8_shell_index, is_valid_2e8_point, quantize_2e8_shell_index, quantize_e8_block,
+    s4_decay_q15, sigmoid_q15, softmax_ce_q12, BackboneTickTrace, DecodeSeqTrace, DetRng,
+    E8Expert, E8QuantizedMatrix, MindAccounting, MindConfig, MoeLayerDispatcher, MoeTop2Result,
+    PureIntBackbone, SpatialGridTrace, E8_SHELL_CODEBOOK_MAX, GRID_CELLS, GRID_COLORS, GRID_SIDE,
+    MAX_UTT_LEN, MOTOR_DIM, Q12_ONE, Q15_ONE, S4_DECAY_MAX_Q15, SENSORY_FLAT_DIM,
+    SENSORY_GRID_DIM, SENSORY_POINT_DIM, SENSORY_PROPRIO_DIM, SENSORY_RAY_DIM,
 };
 pub use checkpoint::{
-    decode_wmind_bytes, encode_wmind_bytes, load_wmind_from_path, save_wmind_to_path, WMIND_MAGIC,
+    decode_wmind_bytes, encode_wmind02_bytes, encode_wmind_bytes, load_wmind_from_path,
+    save_wmind02_to_path, save_wmind_to_path, Wmind02PackMode, WMIND02_MAGIC, WMIND_MAGIC,
 };
 pub use dialogue_adapter::{DialogueTurnMode, RealMindDialogueResident};
 pub use kbank_mcts::{
-    apply_grid_program, backbone_loop_a_prior_and_value, deliberate_spatial_puct_mcts,
-    deliberate_unified_puct_mcts, demo_structural_signature, discover_valley_conjectures_into_kbank,
-    distill_conjecture_awake_and_queue_sleep, encode_loop_a_packets, eval_program_on_demos,
-    extract_demo_symbols, record_spatial_distillation_episodes, sig_similarity_q12,
-    CompetingHypothesis, ConjectureDomain, ConjectureState, CoreOp, CounterexampleRecord,
-    DeliberationOutcome, KBank, KBankConcept, UnifiedValleyConjectureEngine, UnresolvedTension,
-    BOS_LOOP_A_POLICY, BOS_LOOP_A_VALUE, DEFAULT_CONJECTURE_FUEL, KBANK_MAX_CONCEPTS,
-    KBANK_MAX_COUNTEREXAMPLES, KBANK_MAX_HYPOTHESES, KBANK_MAX_TENSIONS, LOOP_A_TOK_BASE,
-    LOOP_A_VAL_BASE, MCTS_MAX_DEPTH, NUM_POLICY_SLOTS,
+    apply_grid_program, backbone_loop_a_prior_and_value, compute_weighted_sleep_compile,
+    deliberate_reducibility_gated, deliberate_spatial_puct_mcts, deliberate_unified_puct_mcts,
+    demo_structural_signature, discover_valley_conjectures_into_kbank,
+    distill_conjecture_awake_and_queue_sleep, encode_loop_a_packets,
+    estimate_epistemic_gap_and_sys1, eval_program_on_demos, extract_demo_symbols,
+    record_spatial_distillation_episodes, sig_similarity_q12, CompetingHypothesis,
+    ComputeWeightedSleepEntry, ComputeWeightedSleepReport, ConjectureDomain, ConjectureState,
+    CoreOp, CounterexampleRecord, DeliberationOutcome, EpistemicGapEstimate,
+    GatedDeliberationOutcome, KBank, KBankConcept, ReducibilityGateConfig,
+    UnifiedValleyConjectureEngine, UnresolvedTension, BOS_LOOP_A_POLICY, BOS_LOOP_A_VALUE,
+    DEFAULT_CONJECTURE_FUEL, KBANK_MAX_CONCEPTS, KBANK_MAX_COUNTEREXAMPLES,
+    KBANK_MAX_HYPOTHESES, KBANK_MAX_TENSIONS, LOOP_A_TOK_BASE, LOOP_A_VAL_BASE, MCTS_MAX_DEPTH,
+    NUM_POLICY_SLOTS,
+};
+pub use literacy_chess::{
+    choose_learned_chess_move, encode_chess_move_packets, encode_reading_context_packet,
+    eval_reading_language_model, predict_chess_move_probs_q12, query_reading_non_echo,
+    socratic_multi_draft_critique, train_chess_move_step, train_reading_language_model,
+    train_reading_qa_pair, ChessMoveObservation, MorphemePredLang, PhysicalChessFeedback,
+    ReadingEvalReport, SocraticCritiqueOutcome, BOS_CHESS_LEGALITY, BOS_READING_LM, BOS_READING_QA,
+    TOK_CHESS_ILLEGAL, TOK_CHESS_LEGAL_CAPTURE, TOK_CHESS_LEGAL_QUIET,
 };
 pub use episodic_memory::{
     EpisodicSemanticMemory, MemorySlot, ReplayEpisode, ReplayTarget, ReplayTick,

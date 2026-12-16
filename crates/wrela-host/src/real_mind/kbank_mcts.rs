@@ -32,8 +32,8 @@ use crate::real_mind::autonomous_experiment::{
     VisiblePriceSpec, EXP_NUM_ACTIONS, EXP_SENSOR_CHANNELS,
 };
 use crate::real_mind::backbone::{
-    isqrt_u64, softmax_ce_q12, GRID_CELLS, GRID_COLORS, GRID_SIDE, MAX_UTT_LEN, Q12_ONE, Q15_ONE,
-    SENSORY_PROPRIO_DIM, SENSORY_RAY_DIM,
+    isqrt_u64, neg_log2_q12, softmax_ce_q12, GRID_CELLS, GRID_COLORS, GRID_SIDE, MAX_UTT_LEN,
+    Q12_ONE, Q15_ONE, SENSORY_PROPRIO_DIM, SENSORY_RAY_DIM,
 };
 use crate::real_mind::episodic_memory::{ReplayEpisode, ReplayTarget, ReplayTick};
 use crate::real_mind::grounding_world::{grid_to_sensory_packet, TOK_EOS};
@@ -814,14 +814,28 @@ pub struct CounterexampleRecord {
     pub recorded_tick: u64,
 }
 
+/// Pending memoized Loop A solution queued for Mechanism #2 Compute-Weighted Sleep Compilation
+/// (`Memoize -> Refactor -> Forget`), prioritized strictly by `rollouts_spent * mdl_gain_q8`!
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ComputeWeightedSleepEntry {
+    pub id: u32,
+    pub demos: Vec<([u8; GRID_CELLS], [u8; GRID_CELLS])>,
+    pub ops: Vec<CoreOp>,
+    pub rollouts_spent: u32,
+    pub mdl_gain_q8: u32,
+    pub priority_weight: u64,
+    pub concept_id: u32,
+}
+
 /// Persistent pure-integer unified `KBank` concept library + competing hypotheses + counterexamples
-/// + `#281` Zeigarnik tension queue + active forgetting + idle micro-incubation.
+/// + `#281` Zeigarnik tension queue + Mechanism #2 compute-weighted sleep compilation queue!
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KBank {
     pub concepts: Vec<KBankConcept>,
     pub tensions: Vec<UnresolvedTension>,
     pub competing_hypotheses: Vec<CompetingHypothesis>,
     pub counterexamples: Vec<CounterexampleRecord>,
+    pub sleep_compile_queue: Vec<ComputeWeightedSleepEntry>,
     pub next_concept_id: u32,
     pub next_tension_id: u32,
     pub next_hypothesis_id: u32,
@@ -830,6 +844,7 @@ pub struct KBank {
     pub forgotten_count: u64,
     pub incubation_solves: u64,
     pub distilled_count: u64,
+    pub o1_graduated_count: u64,
     pub tick: u64,
 }
 
@@ -846,6 +861,7 @@ impl KBank {
             tensions: Vec::new(),
             competing_hypotheses: Vec::new(),
             counterexamples: Vec::new(),
+            sleep_compile_queue: Vec::new(),
             next_concept_id: 1,
             next_tension_id: 1,
             next_hypothesis_id: 1,
@@ -854,6 +870,7 @@ impl KBank {
             forgotten_count: 0,
             incubation_solves: 0,
             distilled_count: 0,
+            o1_graduated_count: 0,
             tick: 0,
         }
     }
@@ -1436,6 +1453,7 @@ impl KBank {
             tensions,
             competing_hypotheses,
             counterexamples,
+            sleep_compile_queue: Vec::new(),
             next_concept_id,
             next_tension_id,
             next_hypothesis_id,
@@ -1444,6 +1462,7 @@ impl KBank {
             forgotten_count,
             incubation_solves,
             distilled_count,
+            o1_graduated_count: 0,
             tick,
         })
     }
@@ -2637,5 +2656,549 @@ impl UnifiedValleyConjectureEngine {
         let mut next = *belief;
         self.planner.observe_and_update(&mut next, action, obs);
         next
+    }
+}
+
+// ============================================================================
+// Mechanism #1: Reducibility-Gated Deliberation (`epistemic_gap > tau`)
+// Mechanism #2: Compute-Weighted Sleep Compilation (`Memoize -> Refactor -> Forget`)
+// ============================================================================
+
+/// Configuration for Mechanism #1 Reducibility-Gated Deliberation (`#474` / `#457`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReducibilityGateConfig {
+    /// Calibrated epistemic-gap threshold `tau` in Q12 (`4096 == 1.0`, default `1280`).
+    /// When `epistemic_gap_q12 <= tau_q12` and System 1 verifies `100%` on demos, `AgentMindV2`
+    /// answers in `O(1)` (`0` MCTS rollouts); otherwise escalates to paid Loop A deliberation!
+    pub tau_q12: i32,
+    /// Minimum paid Loop A rollout budget when `epistemic_gap_q12 > tau_q12` (default `16`).
+    pub min_rollouts: usize,
+    /// Maximum paid Loop A rollout budget at maximal epistemic gap (default `200`).
+    pub max_rollouts: usize,
+    /// Whether compiled `KBank` macros may participate in System 1 / Loop A search.
+    pub use_kbank: bool,
+}
+
+impl Default for ReducibilityGateConfig {
+    fn default() -> Self {
+        Self {
+            tau_q12: 1280,
+            min_rollouts: 16,
+            max_rollouts: 200,
+            use_kbank: true,
+        }
+    }
+}
+
+/// Calibrated pure-integer epistemic-gap assessment from ONE `O(1)` pass through `AgentMindV2`'s
+/// main SSM + Sparse `2*E8` MoE backbone (ZERO MCTS rollouts!).
+#[derive(Clone, Debug)]
+pub struct EpistemicGapEstimate {
+    /// Combined calibrated epistemic gap in Q12 (`0..=4096`).
+    pub epistemic_gap_q12: i32,
+    /// Normalized Shannon entropy of main-backbone policy priors in Q12 (`0..=4096`).
+    pub policy_entropy_q12: i32,
+    /// Top-1 vs Top-2 probability margin deficit in Q12 (`0..=4096`).
+    pub margin_deficit_q12: i32,
+    /// `KBank` counterexample pressure in Q12.
+    pub counterexample_pressure_q12: i32,
+    /// `O(1)` System-1 direct greedy program produced with ZERO MCTS branching.
+    pub sys1_ops: Vec<CoreOp>,
+    /// Verified in-episode demo match score of `sys1_ops` in Q12 (`4096 == 100%`).
+    pub sys1_demo_score_q12: i32,
+}
+
+/// Outcome of Mechanism #1 Reducibility-Gated Deliberation (`O(1)` System 1 vs paid Loop A).
+#[derive(Clone, Debug)]
+pub struct GatedDeliberationOutcome {
+    pub best_ops: Vec<CoreOp>,
+    pub demo_score_q12: i32,
+    pub epistemic_gap_q12: i32,
+    pub policy_entropy_q12: i32,
+    /// `false` = solved in `O(1)` fast System 1 (`0` rollouts); `true` = escalated to paid Loop A!
+    pub used_system2: bool,
+    pub allocated_budget: usize,
+    pub rollouts_used: usize,
+    pub memoized_priority: Option<u64>,
+}
+
+/// Report from Mechanism #2 Compute-Weighted Sleep Compilation (`Memoize -> Refactor -> Forget`).
+#[derive(Clone, Debug)]
+pub struct ComputeWeightedSleepReport {
+    pub entries_processed: usize,
+    pub total_replay_episodes_queued: usize,
+    pub sleep_episodes_replayed: usize,
+    /// Entries prioritized strictly in descending `rollouts_spent * mdl_gain_q8` order:
+    /// `(entry_id, rollouts_spent, mdl_gain_q8, priority_weight, replay_repeats, graduated_to_o1)`.
+    pub entry_summaries: Vec<(u32, u32, u32, u64, usize, bool)>,
+    pub graduated_to_o1: usize,
+    pub remaining_in_queue: usize,
+    pub active_forgotten_total: u64,
+}
+
+/// Compute exact pure-integer normalized Shannon entropy in Q12 (`0..=4096`) over a slice of Q12
+/// probabilities summing to `~4096`.
+fn normalized_entropy_q12(probs_q12: &[i32]) -> i32 {
+    let n = probs_q12.len();
+    if n <= 1 {
+        return 0;
+    }
+    let sum: i64 = probs_q12.iter().map(|&p| p.max(0) as i64).sum::<i64>().max(1);
+    let mut h_q12: i64 = 0;
+    for &p in probs_q12 {
+        if p <= 0 {
+            continue;
+        }
+        let p_q15 = (((p as i64) * Q15_ONE as i64) / sum).clamp(1, Q15_ONE as i64) as u32;
+        let nl = neg_log2_q12(p_q15) as i64;
+        h_q12 += (p_q15 as i64 * nl) >> 15;
+    }
+    // Max entropy log2(n) in Q12 = neg_log2_q12(Q15_ONE / n)
+    let max_h = neg_log2_q12((Q15_ONE as u32 / (n as u32)).max(1)).max(1) as i64;
+    ((h_q12 * Q12_ONE as i64) / max_h).clamp(0, Q12_ONE as i64) as i32
+}
+
+/// Mechanism #1 (`O(1)` System 1 + Calibrated Epistemic Gap):
+/// Queries `AgentMindV2`'s main SSM + Sparse `2*E8` MoE backbone greedily with ZERO MCTS branching
+/// (up to `MCTS_MAX_DEPTH` well-typed steps, stopping the instant `eval_program_on_demos == 4096`),
+/// computing calibrated `epistemic_gap_q12` from backbone policy entropy, top-1/top-2 margin,
+/// System-1 demo verification deficit, and `KBank` counterexample pressure!
+pub fn estimate_epistemic_gap_and_sys1(
+    mind: &mut BlanketEnforcedResident,
+    demos: &[([u8; GRID_CELLS], [u8; GRID_CELLS])],
+    use_kbank: bool,
+) -> EpistemicGapEstimate {
+    if demos.is_empty() {
+        return EpistemicGapEstimate {
+            epistemic_gap_q12: 0,
+            policy_entropy_q12: 0,
+            margin_deficit_q12: 0,
+            counterexample_pressure_q12: 0,
+            sys1_ops: Vec::new(),
+            sys1_demo_score_q12: Q12_ONE,
+        };
+    }
+
+    let (prims, obs_syms) = build_demo_candidate_primitives(demos);
+    let mut actions: Vec<MctsAction> = Vec::new();
+    if use_kbank {
+        for c in &mind.kbank.concepts {
+            if c.source_domain == ConjectureDomain::SpatialProgram.to_u8() && !c.ops.is_empty() {
+                actions.push(MctsAction::KBankMacro {
+                    concept_id: c.id,
+                    ops: c.ops.clone(),
+                });
+            }
+        }
+    }
+    for p in prims {
+        actions.push(MctsAction::Primitive(p));
+    }
+
+    // 1. O(1) Greedy System-1 rollout directly from main AgentMindV2 backbone (0 MCTS rollouts!)
+    let mut sys1_ops: Vec<CoreOp> = Vec::new();
+    let mut live = TypeLiveness::root();
+    let mut sys1_score = eval_program_on_demos(&[], demos);
+    let mut ent_sum: i64 = 0;
+    let mut margin_def_sum: i64 = 0;
+    let mut step_cnt: i64 = 0;
+
+    for _depth in 0..MCTS_MAX_DEPTH {
+        if sys1_score == Q12_ONE {
+            break;
+        }
+        let legal = filter_legal_actions(&actions, live, &sys1_ops);
+        if legal.is_empty() {
+            break;
+        }
+        let residual: Vec<([u8; GRID_CELLS], [u8; GRID_CELLS])> = if sys1_ops.is_empty() {
+            demos.to_vec()
+        } else {
+            demos
+                .iter()
+                .map(|&(inp, tgt)| (apply_grid_program(&sys1_ops, &inp), tgt))
+                .collect()
+        };
+        let (bb_probs, _) = backbone_loop_a_prior_and_value(mind, &residual, &sys1_ops, &obs_syms);
+        let sig = demo_structural_signature(&residual);
+
+        // Score every legal action strictly from main-backbone probs (+ KBank similarity if enabled)
+        let mut legal_probs = Vec::with_capacity(legal.len());
+        for &ai in &legal {
+            let p = match &actions[ai] {
+                MctsAction::Primitive(op) => bb_probs[op.policy_slot(&obs_syms)],
+                MctsAction::KBankMacro { concept_id, .. } => {
+                    if let Some(c) = mind.kbank.concepts.iter().find(|c| c.id == *concept_id) {
+                        let sim = sig_similarity_q12(&sig, &c.demo_signature);
+                        if sim >= 3600 {
+                            sim
+                        } else {
+                            (sim.max(0) / 2).max(16)
+                        }
+                    } else {
+                        16
+                    }
+                }
+            };
+            legal_probs.push(p.max(1));
+        }
+
+        let sum_p: i64 = legal_probs.iter().map(|&v| v as i64).sum::<i64>().max(1);
+        let norm_probs: Vec<i32> = legal_probs
+            .iter()
+            .map(|&v| ((v as i64 * Q12_ONE as i64) / sum_p) as i32)
+            .collect();
+        ent_sum += normalized_entropy_q12(&norm_probs) as i64;
+        let mut sorted_p = norm_probs.clone();
+        sorted_p.sort_unstable_by(|a, b| b.cmp(a));
+        let top1 = sorted_p.first().copied().unwrap_or(0);
+        let top2 = sorted_p.get(1).copied().unwrap_or(0);
+        margin_def_sum += (Q12_ONE - (top1 - top2).max(0)).clamp(0, Q12_ONE) as i64;
+        step_cnt += 1;
+
+        let best_li = norm_probs
+            .iter()
+            .enumerate()
+            .max_by_key(|&(_, &p)| p)
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+        let chosen = &actions[legal[best_li]];
+        chosen.append_ops(&mut sys1_ops);
+        live = match chosen {
+            MctsAction::Primitive(op) => live.advance(*op),
+            MctsAction::KBankMacro { .. } => TypeLiveness::root(),
+        };
+        let sc = eval_program_on_demos(&sys1_ops, demos);
+        if sc > sys1_score {
+            sys1_score = sc;
+        }
+    }
+
+    let policy_entropy_q12 = if step_cnt > 0 {
+        (ent_sum / step_cnt) as i32
+    } else {
+        0
+    };
+    let margin_deficit_q12 = if step_cnt > 0 {
+        (margin_def_sum / step_cnt) as i32
+    } else {
+        0
+    };
+    let ce_pressure_q12 = if sys1_score < Q12_ONE {
+        let n_ce = mind
+            .kbank
+            .counterexamples
+            .iter()
+            .filter(|ce| ce.domain == ConjectureDomain::SpatialProgram.to_u8())
+            .count()
+            .min(8) as i32;
+        n_ce * 64
+    } else {
+        0
+    };
+
+    let demo_deficit_q12 = (Q12_ONE - sys1_score).clamp(0, Q12_ONE);
+    // Calibrated pure-integer epistemic gap:
+    // - When System 1 solves 100% on demos (`demo_deficit == 0`), gap is purely residual policy
+    //   uncertainty `(entropy + margin_deficit) / 8` (well below `tau = 1280` once distilled!).
+    // - When System 1 fails (`demo_deficit > 0`), gap surges proportionally to failure + uncertainty!
+    let epistemic_gap_q12 = if sys1_score == Q12_ONE {
+        ((policy_entropy_q12 + margin_deficit_q12) / 8).clamp(0, Q12_ONE)
+    } else {
+        (((demo_deficit_q12 * 2 + policy_entropy_q12 + margin_deficit_q12) / 4)
+            + 1280
+            + ce_pressure_q12)
+            .clamp(0, Q12_ONE)
+    };
+
+    EpistemicGapEstimate {
+        epistemic_gap_q12,
+        policy_entropy_q12,
+        margin_deficit_q12,
+        counterexample_pressure_q12: ce_pressure_q12,
+        sys1_ops,
+        sys1_demo_score_q12: sys1_score,
+    }
+}
+
+/// Mechanism #1 + Mechanism #2 (Memoize): Reducibility-Gated Deliberation!
+/// - Evaluates `epistemic_gap_q12` in `O(1)` (0 MCTS rollouts).
+/// - If `epistemic_gap_q12 <= cfg.tau_q12 && sys1_demo_score_q12 == Q12_ONE`: returns immediately
+///   via **System 1 `O(1)` fast path (`0` rollouts, `used_system2 = false`)**!
+/// - Otherwise escalates to paid System-2 Loop A PUCT-MCTS with variable rollout budget proportional
+///   to `epistemic_gap_q12` (`cfg.min_rollouts..=cfg.max_rollouts`).
+/// - Whenever paid System-2 discovers a verified solution (`rollouts_used > 0 && score == 4096`),
+///   automatically memoizes it into `mind.kbank` AND `mind.kbank.sleep_compile_queue` with exact
+///   compute weight **`priority_weight = rollouts_spent * mdl_gain_q8`**!
+pub fn deliberate_reducibility_gated(
+    mind: &mut BlanketEnforcedResident,
+    demos: &[([u8; GRID_CELLS], [u8; GRID_CELLS])],
+    cfg: ReducibilityGateConfig,
+) -> GatedDeliberationOutcome {
+    let gap = estimate_epistemic_gap_and_sys1(mind, demos, cfg.use_kbank);
+    if gap.epistemic_gap_q12 <= cfg.tau_q12 && gap.sys1_demo_score_q12 == Q12_ONE {
+        return GatedDeliberationOutcome {
+            best_ops: gap.sys1_ops,
+            demo_score_q12: gap.sys1_demo_score_q12,
+            epistemic_gap_q12: gap.epistemic_gap_q12,
+            policy_entropy_q12: gap.policy_entropy_q12,
+            used_system2: false,
+            allocated_budget: 0,
+            rollouts_used: 0,
+            memoized_priority: None,
+        };
+    }
+
+    // Variable-depth rollout budget strictly proportional to excess `epistemic_gap_q12 - tau_q12`!
+    let excess = (gap.epistemic_gap_q12 - cfg.tau_q12).max(1) as usize;
+    let span = (Q12_ONE - cfg.tau_q12).max(1) as usize;
+    let allocated_budget = (cfg.min_rollouts
+        + ((cfg.max_rollouts.saturating_sub(cfg.min_rollouts)) * excess) / span)
+        .clamp(cfg.min_rollouts, cfg.max_rollouts);
+
+    let use_backbone = mind.sleep_epochs > 0 && mind.kbank.distilled_count > 0;
+    let out = if use_backbone {
+        let half = (allocated_budget / 2).max(16);
+        let guided = mind.deliberate_spatial(demos, half, cfg.use_kbank, true);
+        if guided.demo_score_q12 == Q12_ONE {
+            guided
+        } else {
+            let rem = allocated_budget.saturating_sub(half).max(1);
+            let unif = mind.deliberate_spatial(demos, rem, cfg.use_kbank, false);
+            if unif.demo_score_q12 >= guided.demo_score_q12 {
+                DeliberationOutcome {
+                    rollouts_used: guided.rollouts_used + unif.rollouts_used,
+                    ..unif
+                }
+            } else {
+                DeliberationOutcome {
+                    rollouts_used: guided.rollouts_used + unif.rollouts_used,
+                    ..guided
+                }
+            }
+        }
+    } else {
+        mind.deliberate_spatial(demos, allocated_budget, cfg.use_kbank, false)
+    };
+
+    // Mechanism #2 Memoize: record expensive Loop A solution with `priority = rollouts_spent * mdl_gain_q8`!
+    let mut memoized_priority = None;
+    if out.demo_score_q12 == Q12_ONE && !out.best_ops.is_empty() {
+        let sig = demo_structural_signature(demos);
+        let cid = mind.kbank.compile_concept(
+            None,
+            ConjectureDomain::SpatialProgram.to_u8(),
+            out.best_ops.clone(),
+            sig,
+        );
+        let baseline_q12 = eval_program_on_demos(&[], demos);
+        let gain_q12 = (Q12_ONE - baseline_q12).max(256) as u32;
+        let ops_len = out.best_ops.len().max(1) as u32;
+        let mdl_gain_q8 = ((gain_q12 * 256) / (ops_len * 16)).clamp(64, 4096);
+        let r_spent = out.rollouts_used.max(1) as u32;
+        let priority_weight = (r_spent as u64) * (mdl_gain_q8 as u64);
+        let eid = mind.kbank.next_tension_id;
+        mind.kbank.next_tension_id += 1;
+        mind.kbank.sleep_compile_queue.push(ComputeWeightedSleepEntry {
+            id: eid,
+            demos: demos.to_vec(),
+            ops: out.best_ops.clone(),
+            rollouts_spent: r_spent,
+            mdl_gain_q8,
+            priority_weight,
+            concept_id: cid,
+        });
+        memoized_priority = Some(priority_weight);
+    }
+
+    GatedDeliberationOutcome {
+        best_ops: out.best_ops,
+        demo_score_q12: out.demo_score_q12,
+        epistemic_gap_q12: gap.epistemic_gap_q12,
+        policy_entropy_q12: gap.policy_entropy_q12,
+        used_system2: true,
+        allocated_budget,
+        rollouts_used: out.rollouts_used,
+        memoized_priority,
+    }
+}
+
+/// Mechanism #2 (`Refactor -> Forget`): Compute-Weighted Sleep Compilation!
+/// 1. Prioritizes pending memoized Loop A solutions strictly by **`rollouts_spent * mdl_gain_q8`** descending.
+/// 2. Allocates proportionally higher `ParAD` BPTT replay weight (`1..=5` repeats) to expensive
+///    irreducible discoveries and distills them directly into `AgentMindV2`'s main SSM+`2*E8` MoE weights!
+/// 3. Re-evaluates each compiled entry in pure `O(1)` (`use_kbank = false`, `0` MCTS rollouts!):
+///    once `AgentMindV2` reproduces the solution in `O(1)` with `epistemic_gap_q12 <= tau_q12`,
+///    **actively forgets (`#281`)** the raw working-memory trace from `sleep_compile_queue`!
+pub fn compute_weighted_sleep_compile(
+    mind: &mut BlanketEnforcedResident,
+    sleep_epochs: u32,
+    tau_q12: i32,
+) -> ComputeWeightedSleepReport {
+    let mut queue = std::mem::take(&mut mind.kbank.sleep_compile_queue);
+    if queue.is_empty() {
+        return ComputeWeightedSleepReport {
+            entries_processed: 0,
+            total_replay_episodes_queued: 0,
+            sleep_episodes_replayed: 0,
+            entry_summaries: Vec::new(),
+            graduated_to_o1: 0,
+            remaining_in_queue: 0,
+            active_forgotten_total: mind.kbank.forgotten_count,
+        };
+    }
+
+    // 1. Sort strictly by `rollouts_spent * mdl_gain_q8` descending!
+    queue.sort_by(|a, b| b.priority_weight.cmp(&a.priority_weight).then_with(|| a.id.cmp(&b.id)));
+    let max_prio = queue[0].priority_weight.max(1);
+
+    // 1b. Mechanism #2 **Refactor** (`Memoize -> Refactor -> Forget`):
+    // Prune any redundant/no-op `CoreOp`s (e.g. a KBank macro prefix that had zero effect on a
+    // simpler input) whenever removing an op preserves exact `Q12_ONE` (4096) score on `demos`,
+    // strictly minimizing MDL before distilling into `AgentMindV2`'s backbone!
+    for entry in &mut queue {
+        let mut refactored = entry.ops.clone();
+        let mut improved = true;
+        while improved && refactored.len() > 1 {
+            improved = false;
+            for drop_i in 0..refactored.len() {
+                let mut cand = Vec::with_capacity(refactored.len() - 1);
+                for (j, &op) in refactored.iter().enumerate() {
+                    if j != drop_i {
+                        cand.push(op);
+                    }
+                }
+                if eval_program_on_demos(&cand, &entry.demos) == Q12_ONE {
+                    refactored = cand;
+                    improved = true;
+                    break;
+                }
+            }
+        }
+        if refactored.len() < entry.ops.len() {
+            entry.ops = refactored;
+            if let Some(c) = mind.kbank.concepts.iter_mut().find(|c| c.id == entry.concept_id) {
+                c.ops = entry.ops.clone();
+            }
+        }
+    }
+
+    // 2. Compute-weighted awake-bridge + sleep `ParAD` BPTT distillation into main backbone weights!
+    // Distribute each entry's `repeats + 2` passes evenly across `0..max_passes` so expensive
+    // high-priority discoveries get strictly more replay weight (`2..=6`) without starving cheaper
+    // discoveries at the tail of the pass schedule.
+    let mut total_queued = 0usize;
+    let mut repeats_per_entry = Vec::with_capacity(queue.len());
+    for entry in &queue {
+        // Compute-weighted replay allocation (`2..=6` repeats proportional to `rollouts_spent * mdl_gain_q8`)
+        let repeats = (2 + ((entry.priority_weight * 4) / max_prio) as usize).clamp(2, 6);
+        repeats_per_entry.push(repeats);
+    }
+    let max_passes = repeats_per_entry.iter().copied().max().unwrap_or(2) + 2;
+    let mut queued_once = vec![false; queue.len()];
+    for pass in 0..max_passes {
+        for (idx, entry) in queue.iter().enumerate() {
+            let target_passes = repeats_per_entry[idx] + 2;
+            // Bresenham spread of `target_passes` evenly over `0..max_passes`
+            let cur_slot = ((pass + 1) * target_passes) / max_passes;
+            let prev_slot = (pass * target_passes) / max_passes;
+            if cur_slot > prev_slot {
+                let q_rep = if !queued_once[idx] {
+                    queued_once[idx] = true;
+                    repeats_per_entry[idx]
+                } else {
+                    0
+                };
+                let (_, rec) = distill_conjecture_awake_and_queue_sleep(
+                    mind,
+                    &entry.demos,
+                    &entry.ops,
+                    1024,
+                    q_rep,
+                );
+                total_queued += rec;
+            }
+        }
+    }
+
+    let epochs = sleep_epochs.clamp(1, 16);
+    let mut sleep_replayed = 0usize;
+    for ep in 0..epochs {
+        let lr = if ep < 3 { 4 } else { 2 };
+        let rep = mind.sleep_bptt_epoch(lr, 32, 320);
+        sleep_replayed += rep.episodes_replayed;
+    }
+
+    // Targeted second-chance hippocampal rehearsal for any entry that hasn't yet crossed the O(1)
+    // epistemic-gap threshold (prevents a long multi-step entry from crowding out shorter entries
+    // in the shared replay buffer without inflating its compute-weighted priority).
+    let mut needs_rehearsal = Vec::new();
+    for (idx, entry) in queue.iter().enumerate() {
+        let chk = estimate_epistemic_gap_and_sys1(mind, &entry.demos, false);
+        if !(chk.sys1_demo_score_q12 == Q12_ONE && chk.epistemic_gap_q12 <= tau_q12) {
+            needs_rehearsal.push(idx);
+        }
+    }
+    if !needs_rehearsal.is_empty() {
+        for _ in 0..4 {
+            for &idx in &needs_rehearsal {
+                let entry = &queue[idx];
+                let (_, rec) =
+                    distill_conjecture_awake_and_queue_sleep(mind, &entry.demos, &entry.ops, 1024, 1);
+                total_queued += rec;
+            }
+            for (idx, entry) in queue.iter().enumerate() {
+                if !needs_rehearsal.contains(&idx) {
+                    let _ = distill_conjecture_awake_and_queue_sleep(
+                        mind,
+                        &entry.demos,
+                        &entry.ops,
+                        512,
+                        0,
+                    );
+                }
+            }
+        }
+        for _ in 0..2 {
+            let rep = mind.sleep_bptt_epoch(2, 32, 320);
+            sleep_replayed += rep.episodes_replayed;
+        }
+    }
+
+    // 3. Verify O(1) pure-backbone reproduction (`use_kbank = false`, 0 rollouts!) & actively forget!
+    let mut remaining = Vec::new();
+    let mut entry_summaries = Vec::with_capacity(queue.len());
+    let mut graduated = 0usize;
+    for (entry, repeats) in queue.into_iter().zip(repeats_per_entry.into_iter()) {
+        let check = estimate_epistemic_gap_and_sys1(mind, &entry.demos, false);
+        let grad_ok = check.sys1_demo_score_q12 == Q12_ONE && check.epistemic_gap_q12 <= tau_q12;
+        entry_summaries.push((
+            entry.id,
+            entry.rollouts_spent,
+            entry.mdl_gain_q8,
+            entry.priority_weight,
+            repeats,
+            grad_ok,
+        ));
+        if grad_ok {
+            graduated += 1;
+            mind.kbank.o1_graduated_count += 1;
+            mind.kbank.forgotten_count += 1;
+            mind.kbank.actively_forget_resolved(&entry.ops);
+        } else {
+            remaining.push(entry);
+        }
+    }
+    let remaining_len = remaining.len();
+    mind.kbank.sleep_compile_queue = remaining;
+
+    ComputeWeightedSleepReport {
+        entries_processed: entry_summaries.len(),
+        total_replay_episodes_queued: total_queued,
+        sleep_episodes_replayed: sleep_replayed,
+        entry_summaries,
+        graduated_to_o1: graduated,
+        remaining_in_queue: remaining_len,
+        active_forgotten_total: mind.kbank.forgotten_count,
     }
 }
