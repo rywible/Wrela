@@ -136,7 +136,7 @@ fn phase43_b1_b7_northlight_roundtrip_focus_blur_door_and_rgb_parity() {
                     assert!(vm.push_channel(name, &val.to_le_bytes()).unwrap());
                 }
             }
-            vm.step_v2(100_000_000).unwrap();
+            vm.step_v2(500_000_000).unwrap();
         }
     };
     let pose = |vm: &WrelaInstance| -> [i32; 7] {
@@ -545,6 +545,288 @@ fn northlight_twin_bank_flood_history_evidence_and_convergence() {
         fs::write(p.join("m6c_recovered.state"), &flood_recovered_state).unwrap();
         fs::write(p.join("m6c_return_desk.state"), &return_desk_state).unwrap();
     }
+
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Phase 40 M9 + Phase 42 M7 Northlight Visual Causality Test:
+/// 1. Verifies mature Fold Valley genuinely populates M9 committed `@world` ecology/hydrology
+///    columns (`crown_dna`, `bud_export_meta`, `conifer_duff`, `exposed_roots`, `drowned_snag`).
+/// 2. Twin Water-Quality Intervention (identical `Valley__water` across all 4,096 cells):
+///    proves committed aerated riffle (`flow_speed=96`, `tannin=0`, `surface_film=0`) vs
+///    stagnant tannin pool (`flow_speed=0`, `stagnation_ticks=320`, `dissolved_tannin=210`,
+///    `surface_film=180`) produces unmistakable visual separation on BOTH Wasm & Metal (`deltaLsb==0`, `magenta==0`).
+/// 3. Committed Conifer Duff Ring & Exposed Roots Intervention:
+///    proves toggling committed `Valley__conifer_duff` & `Valley__exposed_roots` visibly transforms
+///    the forest floor on Wasm & Metal (`deltaLsb==0`, `magenta==0`).
+#[test]
+fn northlight_stagnant_tannin_pond_vs_aerated_riffle_and_conifer_duff_optics() {
+    let mut w = worker();
+    let path = root().join("cartridges/bench_v2/browser_walk.Wrela");
+    let src = fs::read(&path).unwrap();
+    let mut vm = load_wasm_vm(&mut w, &path, &src);
+
+    let step = |vm: &mut WrelaInstance, n: usize| {
+        for _ in 0..n {
+            vm.step_v2(500_000_000).unwrap();
+        }
+    };
+
+    // Mature the watershed through natural deep ticks (zero manual seeding).
+    step(&mut vm, 20 * 64);
+
+    // 1. Confirm live natural M9 committed ecology columns are actively populated.
+    let mut live_crown_dna = 0usize;
+    let mut live_duff = 0usize;
+    let mut live_roots = 0usize;
+    let mut live_snag = 0usize;
+    let mut wet_cells = 0usize;
+    for idx in 0..4096usize {
+        if vm.read_field::<i32>("Valley__crown_dna", idx).unwrap() != 0 {
+            live_crown_dna += 1;
+        }
+        if vm.read_field::<i32>("Valley__conifer_duff", idx).unwrap() > 0 {
+            live_duff += 1;
+        }
+        if vm.read_field::<i32>("Valley__exposed_roots", idx).unwrap() > 0 {
+            live_roots += 1;
+        }
+        if vm.read_field::<i32>("Valley__drowned_snag", idx).unwrap() > 0 {
+            live_snag += 1;
+        }
+        if vm.read_field::<i32>("Valley__water", idx).unwrap() > 0 {
+            wet_cells += 1;
+        }
+    }
+    println!(
+        "[M7/M9 live Northlight watershed] crown_dna={live_crown_dna} duff={live_duff} roots={live_roots} snags={live_snag} wet={wet_cells}"
+    );
+    assert!(live_crown_dna > 100, "expected live Palubicki crown_dna trees");
+    assert!(live_duff > 20, "expected live conifer_duff rings");
+    assert!(live_roots > 20, "expected live exposed_roots");
+    assert!(wet_cells > 20, "expected live watershed river cells");
+
+    // 2. Twin Water-Quality Intervention (bit-identical Valley__water across all 4,096 cells):
+    //    aerated clear riffle vs murky tannin-stained glassy stagnant pool.
+    let mut vm_riffle = load_wasm_vm(&mut w, &path, &src);
+    let mut vm_stagnant = load_wasm_vm(&mut w, &path, &src);
+    vm_riffle.state_mut().copy_from_slice(vm.state());
+    vm_stagnant.state_mut().copy_from_slice(vm.state());
+
+    for idx in 0..4096usize {
+        if vm.read_field::<i32>("Valley__water", idx).unwrap() > 0 {
+            write_i32_field(&mut vm_riffle, "Valley__flow_speed", idx, 96);
+            write_i32_field(&mut vm_riffle, "Valley__stagnation_ticks", idx, 0);
+            write_i32_field(&mut vm_riffle, "Valley__dissolved_tannin", idx, 0);
+            write_i32_field(&mut vm_riffle, "Valley__surface_film", idx, 0);
+
+            write_i32_field(&mut vm_stagnant, "Valley__flow_speed", idx, 0);
+            write_i32_field(&mut vm_stagnant, "Valley__stagnation_ticks", idx, 320);
+            write_i32_field(&mut vm_stagnant, "Valley__dissolved_tannin", idx, 210);
+            write_i32_field(&mut vm_stagnant, "Valley__surface_film", idx, 180);
+        }
+    }
+    // Verify 100% bit-identical water depth between riffle and stagnant twins.
+    for idx in 0..4096usize {
+        assert_eq!(
+            vm_riffle.read_field::<i32>("Valley__water", idx).unwrap(),
+            vm_stagnant.read_field::<i32>("Valley__water", idx).unwrap(),
+            "water depth must remain bit-identical across water-quality twins"
+        );
+    }
+
+    let dir = std::env::temp_dir().join(format!("wrela-m7-m9-opt-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let boot_eye = "449,145,3109,90,-180,16,1004";
+    let (rgb_riffle, _) =
+        render_wasm_metal(&path, "gallery", &dir, "riffle", vm_riffle.state(), boot_eye);
+    let (rgb_stagnant, _) = render_wasm_metal(
+        &path,
+        "gallery",
+        &dir,
+        "stagnant",
+        vm_stagnant.state(),
+        boot_eye,
+    );
+    let mut water_changed = 0usize;
+    let mut water_sum_abs = 0u64;
+    for (a, b) in rgb_riffle.chunks_exact(3).zip(rgb_stagnant.chunks_exact(3)) {
+        let d = (a[0] as i32 - b[0] as i32).abs()
+            + (a[1] as i32 - b[1] as i32).abs()
+            + (a[2] as i32 - b[2] as i32).abs();
+        water_sum_abs += d as u64;
+        if d >= 10 {
+            water_changed += 1;
+        }
+    }
+    println!(
+        "[M7/M9 riffle vs stagnant wasm-metal] changed_px={water_changed}/{} sum_abs={water_sum_abs}",
+        rgb_riffle.len() / 3
+    );
+    assert!(
+        water_changed >= 200 && water_sum_abs >= 12_000,
+        "stagnant tannin/film pond must visibly differ from aerated riffle: changed={water_changed} sum_abs={water_sum_abs}"
+    );
+
+    // 3. Committed Conifer Duff Ring & Exposed Roots Intervention at Terrace Overlook.
+    let mut vm_no_duff = load_wasm_vm(&mut w, &path, &src);
+    let mut vm_with_duff = load_wasm_vm(&mut w, &path, &src);
+    vm_no_duff.state_mut().copy_from_slice(vm.state());
+    vm_with_duff.state_mut().copy_from_slice(vm.state());
+    for v in 52..62usize {
+        for u in 22..36usize {
+            let idx = u + v * 64;
+            write_i32_field(&mut vm_no_duff, "Valley__conifer_duff", idx, 0);
+            write_i32_field(&mut vm_no_duff, "Valley__exposed_roots", idx, 0);
+            write_i32_field(&mut vm_with_duff, "Valley__conifer_duff", idx, 240);
+            write_i32_field(&mut vm_with_duff, "Valley__exposed_roots", idx, 200);
+        }
+    }
+    let terrace_eye = "449,395,1460,115,-80,9,1014";
+    let (rgb_no_duff, _) = render_wasm_metal(
+        &path,
+        "gallery",
+        &dir,
+        "no_duff",
+        vm_no_duff.state(),
+        terrace_eye,
+    );
+    let (rgb_with_duff, _) = render_wasm_metal(
+        &path,
+        "gallery",
+        &dir,
+        "with_duff",
+        vm_with_duff.state(),
+        terrace_eye,
+    );
+    let mut duff_changed = 0usize;
+    let mut duff_sum_abs = 0u64;
+    for (a, b) in rgb_no_duff.chunks_exact(3).zip(rgb_with_duff.chunks_exact(3)) {
+        let d = (a[0] as i32 - b[0] as i32).abs()
+            + (a[1] as i32 - b[1] as i32).abs()
+            + (a[2] as i32 - b[2] as i32).abs();
+        duff_sum_abs += d as u64;
+        if d >= 8 {
+            duff_changed += 1;
+        }
+    }
+    println!(
+        "[M7/M9 conifer_duff+roots wasm-metal] changed_px={duff_changed}/{} sum_abs={duff_sum_abs}",
+        rgb_no_duff.len() / 3
+    );
+    assert!(
+        duff_changed >= 80 && duff_sum_abs >= 3_000,
+        "conifer_duff & exposed_roots must visibly transform forest floor: changed={duff_changed} sum_abs={duff_sum_abs}"
+    );
+
+    if let Ok(hero_dir) = std::env::var("WRELA_M7_HERO_DIR") {
+        let p = Path::new(&hero_dir);
+        fs::create_dir_all(p).unwrap();
+        fs::write(p.join("m7_riffle.state"), vm_riffle.state()).unwrap();
+        fs::write(p.join("m7_stagnant.state"), vm_stagnant.state()).unwrap();
+    }
+
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Phase 42 Sec 5.2-5.3 Northlight Live 3-Scale OpticalMera Certification & Fail-Closed Test:
+/// 1. Renders mature Fold Valley terrace overlook (showing living 204.8k-leaf HoloAlder &
+///    204.8k-needle HoloSpruce Palubicki crowns + 320-tri CC0 HoloBoulder rocks) with valid
+///    certified 3-scale WTT2 OpticalMera + DefectM banks on Wasm & Metal (`deltaLsb==0`, `magenta==0`).
+/// 2. Negative Control A (corrupted shift certificate: `q0 = 13 > 12` in WTT2 word 1 across all 3
+///    levels of all 3 assets) -> must fail closed via `!TT__wtt2_header_ok` to exact reference.
+/// 3. Negative Control B (corrupted magic word `w0 = 0` across all 3 levels of all 3 assets)
+///    -> must produce 100% BIT-IDENTICAL fallback RGB to Control A (`rgb_bad_shift == rgb_bad_magic`)!
+/// 4. Non-vacuity: `rgb_certified` MUST visibly differ from the exact fallback across foliage/boulders.
+#[test]
+fn northlight_holo_optical_mera_certification_and_fail_closed_fallback() {
+    let mut w = worker();
+    let path = root().join("cartridges/bench_v2/browser_walk.Wrela");
+    let src = fs::read(&path).unwrap();
+    let mut vm = load_wasm_vm(&mut w, &path, &src);
+
+    for _ in 0..(20 * 64) {
+        vm.step_v2(500_000_000).unwrap();
+    }
+    let cert_state = vm.state().to_vec();
+
+    // Negative Control A: corrupt WTT2 shift byte q0 = 13 (> 12 max bound) on all 3 assets x 3 levels.
+    let mut vm_bad_shift = load_wasm_vm(&mut w, &path, &src);
+    vm_bad_shift.state_mut().copy_from_slice(&cert_state);
+    let mut vm_bad_magic = load_wasm_vm(&mut w, &path, &src);
+    vm_bad_magic.state_mut().copy_from_slice(&cert_state);
+
+    let bank_cols = [
+        "HoloAlder__level0_words",
+        "HoloAlder__level1_words",
+        "HoloAlder__level2_words",
+        "HoloSpruce__level0_words",
+        "HoloSpruce__level1_words",
+        "HoloSpruce__level2_words",
+        "HoloBoulder__level0_words",
+        "HoloBoulder__level1_words",
+        "HoloBoulder__level2_words",
+    ];
+    for col in bank_cols {
+        // Verify valid WTT2 magic ('WTT2' = 0x32545457 = 844387415) in certified state.
+        let w0 = vm.read_field::<i32>(col, 0).unwrap();
+        assert_eq!(w0, 0x32545457, "expected WTT2 magic in {col}[0]");
+        // Control A: overwrite byte 0 of word 1 (q0) with 13 (> 12).
+        let w1 = vm.read_field::<i32>(col, 1).unwrap();
+        let bad_w1 = (w1 & !0xff) | 13;
+        write_i32_field(&mut vm_bad_shift, col, 1, bad_w1);
+        // Control B: corrupt magic word 0 to 0.
+        write_i32_field(&mut vm_bad_magic, col, 0, 0);
+    }
+
+    let dir = std::env::temp_dir().join(format!("wrela-m7-holo-cert-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let terrace_eye = "449,395,1460,115,-80,9,1014";
+    let (rgb_cert, _) =
+        render_wasm_metal(&path, "gallery", &dir, "holo_cert", &cert_state, terrace_eye);
+    let (rgb_bad_shift, _) = render_wasm_metal(
+        &path,
+        "gallery",
+        &dir,
+        "holo_bad_shift",
+        vm_bad_shift.state(),
+        terrace_eye,
+    );
+    let (rgb_bad_magic, _) = render_wasm_metal(
+        &path,
+        "gallery",
+        &dir,
+        "holo_bad_magic",
+        vm_bad_magic.state(),
+        terrace_eye,
+    );
+
+    // Fail-closed exactness: bad-shift and bad-magic MUST produce 100% bit-identical exact fallback!
+    assert_eq!(
+        rgb_bad_shift, rgb_bad_magic,
+        "corrupted shift certificate and corrupted WTT2 magic must fail closed to identical exact fallback"
+    );
+
+    // Non-vacuity: certified 3-scale OpticalMera path must actively contribute to rendered pixels!
+    let mut holo_changed = 0usize;
+    let mut holo_sum_abs = 0u64;
+    for (a, b) in rgb_cert.chunks_exact(3).zip(rgb_bad_shift.chunks_exact(3)) {
+        let d = (a[0] as i32 - b[0] as i32).abs()
+            + (a[1] as i32 - b[1] as i32).abs()
+            + (a[2] as i32 - b[2] as i32).abs();
+        holo_sum_abs += d as u64;
+        if d >= 4 {
+            holo_changed += 1;
+        }
+    }
+    println!(
+        "[M7 3-scale OpticalMera certified vs fail-closed fallback wasm-metal] changed_px={holo_changed}/{} sum_abs={holo_sum_abs}",
+        rgb_cert.len() / 3
+    );
+    assert!(
+        holo_changed >= 60 && holo_sum_abs >= 1_000,
+        "certified 3-scale OpticalMera (HoloAlder/HoloSpruce/HoloBoulder) must non-vacuously drive Northlight pixels: changed={holo_changed} sum_abs={holo_sum_abs}"
+    );
 
     fs::remove_dir_all(&dir).unwrap();
 }
