@@ -1,0 +1,381 @@
+import "std/botany.Wrela" as Botany;
+
+// Phase 40 sec 3.4: 2,048-branch Self-Organizing Tree & Pipe Model
+// (Palubicki et al. 2009; Shinozaki et al. 1964).
+//
+// Embedded binary tree in Branch = fin(2048):
+//   root = 0, left(p) = 2*p + 1 (apical leader), right(p) = 2*p + 2 (lateral bud),
+//   parent(c) = (c - 1) >> 1 for c > 0.
+// Every pass separates cross-lane gathers from target writes (common-snapshot
+// GPU parallelism). Every water, carbon, sugar, and wood unit is strictly
+// conserved across root uptake, acropetal transport, photosynthesis, Pipe Model
+// thickening, phototropic spawn, and unmet-demand self-pruning.
+world BotanyTree {
+  index Branch = fin(2048);
+  clock fast = @1x;
+  clock deep = @64x;
+
+  field initialized[Branch] : i32 = 0 @world;
+  field epoch[Branch] : i32 = 0 @world;
+  field bud_state[Branch] : i32 = 0 @world;
+  field pos_x[Branch] : i32 = 0 @world;
+  field pos_y[Branch] : i32 = 0 @world;
+  field pos_z[Branch] : i32 = 0 @world;
+  field dir_x[Branch] : i32 = 0 @world;
+  field dir_y[Branch] : i32 = 4096 @world;
+  field dir_z[Branch] : i32 = 0 @world;
+
+  field area[Branch] : i32 = 0 @world;
+  field area_prev[Branch] : i32 = 0 @world;
+  field local_area[Branch] : i32 = 0 @world;
+  field auxin[Branch] : i32 = 0 @world;
+  field light_in[Branch] : i32 = 0 @world;
+  field water[Branch] : i32 = 0 @world;
+  field sugar[Branch] : i32 = 0 @world;
+  field unmet[Branch] : i32 = 0 @world;
+  field birth_lo[Branch] : i32 = 0 @world;
+  field birth_hi[Branch] : i32 = 0 @world;
+
+  field soil_water[Branch] : i32 = 0 @world;
+  field carbon_res[Branch] : i32 = 128 @world;
+  field fallen_water[Branch] : i32 = 0 @world;
+  field fallen_sugar[Branch] : i32 = 0 @world;
+  field fallen_wood[Branch] : i32 = 0 @world;
+
+  // Common-snapshot staging columns (strictly disjoint from gathered targets).
+  field auxin_next[Branch] : i32 = 0 @world;
+  field uptake_w[Branch] : i32 = 0 @world;
+  field offer_l[Branch] : i32 = 0 @world;
+  field offer_r[Branch] : i32 = 0 @world;
+  field thicken_d[Branch] : i32 = 0 @world;
+  field spawn_l[Branch] : i32 = 0 @world;
+  field spawn_r[Branch] : i32 = 0 @world;
+  field next_px[Branch] : i32 = 0 @world;
+  field next_py[Branch] : i32 = 0 @world;
+  field next_pz[Branch] : i32 = 0 @world;
+  field next_dx[Branch] : i32 = 0 @world;
+  field next_dy[Branch] : i32 = 0 @world;
+  field next_dz[Branch] : i32 = 0 @world;
+  field can_prune[Branch] : i32 = 0 @world;
+  field pruned_flag[Branch] : i32 = 0 @world;
+  field pipe_viol[Branch] : i32 = 0 @world;
+
+  // Fast-clock (20 Hz) read-only terminal bud export for wind sway / OpticalTT.
+  field export_pos_x[Branch] : i32 = 0 @world;
+  field export_pos_y[Branch] : i32 = 0 @world;
+  field export_dir_x[Branch] : i32 = 0 @world;
+  field export_meta[Branch] : i32 = 0 @world;
+
+  field initial_water[Branch] : i32 = 0 @world;
+  field initial_carbon[Branch] : i32 = 0 @world;
+
+  // Controllable environmental parameters for causal intervention tests.
+  step pool_lim() -> i32 { 2048 }
+  step sky_sun() -> i32 { 220 }
+  step external_shade() -> i32 { 0 }
+  step light_grad_x() -> i32 { 1024 }
+  step light_grad_z() -> i32 { 0 }
+  step apical_limit() -> i32 { Botany__apical_thresh() }
+
+  step is_active(state: i32) -> bool { state == 1 || state == 2 }
+
+  // Pass 1: Initialize root stem at b==0 and record exact initial ledger totals.
+  dynamics setup @deep (locality: 0, rewind: none) {
+    for b: Branch {
+      let i = to_i32(b);
+      let start = initialized[b] == 0;
+      let root = i == 0;
+      let st = if start { if root { 2 } else { 0 } } else { bud_state[b] };
+      let ar = if start { if root { 2 } else { 0 } } else { area[b] };
+      let la = if start { if root { 1 } else { 0 } } else { local_area[b] };
+      let wt = if start { if root { 40 } else { 0 } } else { water[b] };
+      let sg = if start { if root { 20 } else { 0 } } else { sugar[b] };
+      let sw = if start { if root { 500 } else { 0 } } else { soil_water[b] };
+      let cr = if start { 128 } else { carbon_res[b] };
+      store bud_state[b] = st;
+      store area[b] = ar;
+      store area_prev[b] = ar;
+      store local_area[b] = la;
+      store water[b] = wt;
+      store sugar[b] = sg;
+      store soil_water[b] = sw;
+      store carbon_res[b] = cr;
+      store initial_water[b] = if start { sw + wt + sg + ar } else { initial_water[b] };
+      store initial_carbon[b] = if start { cr + sg + ar } else { initial_carbon[b] };
+      store initialized[b] = 1;
+    }
+  }
+
+  // Pass 2a: Light harvesting (with canopy shadow attenuation from children above),
+  // photosynthesis (binding local water + carbon into sugar), and basipetal auxin stage.
+  dynamics harvest_stage @deep (locality: 4, rewind: none) {
+    for b: Branch {
+      let i = to_i32(b);
+      let lim = pool_lim();
+      let li = 2 * i + 1;
+      let ri = 2 * i + 2;
+      let has_l = li < lim && is_active(bud_state[index_at(b, if li < lim { li } else { 0 })]);
+      let has_r = ri < lim && is_active(bud_state[index_at(b, if ri < lim { ri } else { 0 })]);
+      let occluders = (if has_l { 1 } else { 0 }) + (if has_r { 1 } else { 0 });
+      let live = is_active(bud_state[b]);
+      let light = if live { Botany__canopy_light(sky_sun(), occluders, external_shade()) } else { 0 };
+      let dw = if live {
+        clamp(Botany__photo_water_use(light, water[b], local_area[b]), 0, carbon_res[b])
+      } else { 0 };
+      let aux_l = if has_l { auxin[index_at(b, if li < lim { li } else { 0 })] } else { 0 };
+      let aux_r = if has_r { auxin[index_at(b, if ri < lim { ri } else { 0 })] } else { 0 };
+      let own_aux = Botany__bud_auxin(bud_state[b], light);
+      let new_aux = if live { Botany__transport_auxin(own_aux, aux_l, aux_r) } else { 0 };
+      let new_unmet = if live {
+        Botany__next_unmet(bud_state[b], light, water[b] - dw, unmet[b])
+      } else { 0 };
+      store light_in[b] = light;
+      store water[b] = water[b] - dw;
+      store carbon_res[b] = carbon_res[b] - dw;
+      store sugar[b] = sugar[b] + dw;
+      store auxin_next[b] = new_aux;
+      store unmet[b] = new_unmet;
+    }
+  }
+
+  // Pass 2b: Commit basipetal auxin.
+  dynamics auxin_commit @deep (locality: 0, rewind: none) {
+    for b: Branch {
+      store auxin[b] = auxin_next[b];
+    }
+  }
+
+  // Pass 3a: Stage root uptake from soil_water + acropetal water offers (water read-only).
+  dynamics water_propose @deep (locality: 4, rewind: none) {
+    for b: Branch {
+      let i = to_i32(b);
+      let lim = pool_lim();
+      let li = 2 * i + 1;
+      let ri = 2 * i + 2;
+      let l_idx = index_at(b, if li < lim { li } else { 0 });
+      let r_idx = index_at(b, if ri < lim { ri } else { 0 });
+      let l_act = li < lim && is_active(bud_state[l_idx]);
+      let r_act = ri < lim && is_active(bud_state[r_idx]);
+      let l_dem = if l_act { clamp(24 - water[l_idx], 0, 8) } else { 0 };
+      let r_dem = if r_act { clamp(24 - water[r_idx], 0, 8) } else { 0 };
+      let uptake = if i == 0 && is_active(bud_state[b]) { clamp(soil_water[b], 0, 16) } else { 0 };
+      let avail = water[b] + uptake;
+      let ol = if l_act { Botany__child_water_offer(avail, l_dem, r_dem) } else { 0 };
+      let or_ = if r_act { Botany__child_water_offer(avail, r_dem, l_dem) } else { 0 };
+      store uptake_w[b] = uptake;
+      store offer_l[b] = ol;
+      store offer_r[b] = or_;
+    }
+  }
+
+  // Pass 3b: Commit root uptake + paired opposite acropetal water debit/credit.
+  dynamics water_commit @deep (locality: 4, rewind: none) {
+    for b: Branch {
+      let i = to_i32(b);
+      let pi = if i > 0 { (i - 1) >> 1 } else { 0 };
+      let p_idx = index_at(b, pi);
+      let is_left = (i & 1) == 1;
+      let incoming = if i > 0 && is_active(bud_state[b]) {
+        if is_left { offer_l[p_idx] } else { offer_r[p_idx] }
+      } else { 0 };
+      store soil_water[b] = soil_water[b] - uptake_w[b];
+      store water[b] = water[b] + uptake_w[b] - offer_l[b] - offer_r[b] + incoming;
+    }
+  }
+
+  // Pass 4a: Stage Pipe Model thickening (area read-only here; strictly preserves
+  // surviving-area monotonicity AND parent coverage simultaneously).
+  dynamics pipe_propose @deep (locality: 4, rewind: none) {
+    for b: Branch {
+      let i = to_i32(b);
+      let lim = pool_lim();
+      let live = is_active(bud_state[b]);
+      let li = 2 * i + 1;
+      let ri = 2 * i + 2;
+      let l_area = if li < lim { area[index_at(b, if li < lim { li } else { 0 })] } else { 0 };
+      let r_area = if ri < lim { area[index_at(b, if ri < lim { ri } else { 0 })] } else { 0 };
+      let cur_req = Botany__pipe_required(local_area[b], l_area, r_area);
+      let want_headroom = cur_req + 2;
+      let pi = if i > 0 { (i - 1) >> 1 } else { 0 };
+      let p_idx = index_at(b, pi);
+      let pli = 2 * pi + 1;
+      let pri = 2 * pi + 2;
+      let p_l_area = if pli < lim { area[index_at(b, if pli < lim { pli } else { 0 })] } else { 0 };
+      let p_r_area = if pri < lim { area[index_at(b, if pri < lim { pri } else { 0 })] } else { 0 };
+      let p_headroom = area[p_idx] - local_area[p_idx] - p_l_area - p_r_area;
+      let is_left = (i & 1) == 1;
+      let parent_ok = i == 0 || (if is_left { p_headroom >= 1 } else { p_headroom >= 2 });
+      let funded = Botany__pipe_fund_area(area[b], area[b] + 1, sugar[b]);
+      let grow_one = live && area[b] < want_headroom && funded > area[b] && parent_ok;
+      store thicken_d[b] = if grow_one { 1 } else { 0 };
+    }
+  }
+
+  // Pass 4b: Commit Pipe Model thickening (1 sugar -> +1 wood area).
+  dynamics pipe_commit @deep (locality: 0, rewind: none) {
+    for b: Branch {
+      store area[b] = area[b] + thicken_d[b];
+      store sugar[b] = sugar[b] - thicken_d[b];
+    }
+  }
+
+  // Pass 5a: Phototropic spawn reservation & steered child geometry staging.
+  dynamics spawn_propose @deep (locality: 4, rewind: none) {
+    for b: Branch {
+      let i = to_i32(b);
+      let lim = pool_lim();
+      let live = is_active(bud_state[b]);
+      let li = 2 * i + 1;
+      let ri = 2 * i + 2;
+      let l_free = li < lim && bud_state[index_at(b, if li < lim { li } else { 0 })] == 0;
+      let r_free = ri < lim && bud_state[index_at(b, if ri < lim { ri } else { 0 })] == 0;
+      let l_area = if li < lim { area[index_at(b, if li < lim { li } else { 0 })] } else { 0 };
+      let r_area = if ri < lim { area[index_at(b, if ri < lim { ri } else { 0 })] } else { 0 };
+      let headroom = area[b] - local_area[b] - l_area - r_area;
+      let sw = Botany__spawn_water();
+      let ss = Botany__spawn_sugar();
+      let can_l = live && l_free && headroom >= 1 && sugar[b] >= ss + 2 && water[b] >= sw + 2;
+      let rem_head = headroom - (if can_l { 1 } else { 0 });
+      let rem_sugar = sugar[b] - (if can_l { ss } else { 0 });
+      let rem_water = water[b] - (if can_l { sw } else { 0 });
+      let unsuppressed = auxin[b] <= apical_limit();
+      let can_r = live && r_free && unsuppressed && rem_head >= 1 && rem_sugar >= ss + 2 && rem_water >= sw + 2;
+      store spawn_l[b] = if can_l { 1 } else { 0 };
+      store spawn_r[b] = if can_r { 1 } else { 0 };
+      // Precompute child geometry from parent snapshot so spawn_commit has zero
+      // cross-lane gathers on pos/dir columns.
+      let pi = if i > 0 { (i - 1) >> 1 } else { 0 };
+      let p_idx = index_at(b, pi);
+      let is_left = (i & 1) == 1;
+      let bias_x = if is_left { 0 } else { 640 };
+      let ndx = Botany__steer_axis_q12(dir_x[p_idx], light_grad_x(), bias_x);
+      let ndy = Botany__steer_axis_q12(dir_y[p_idx], 256, 0);
+      let ndz = Botany__steer_axis_q12(dir_z[p_idx], light_grad_z(), 0);
+      let seg = Botany__seg_len_q8();
+      store next_dx[b] = ndx;
+      store next_dy[b] = ndy;
+      store next_dz[b] = ndz;
+      store next_px[b] = pos_x[p_idx] + ((ndx * seg) >> 12);
+      store next_py[b] = pos_y[p_idx] + ((ndy * seg) >> 12);
+      store next_pz[b] = pos_z[p_idx] + ((ndz * seg) >> 12);
+    }
+  }
+
+  // Pass 5b: Atomic spawn commit (parent debits exact reserves; child activates).
+  dynamics spawn_commit @deep (locality: 4, rewind: none) {
+    for b: Branch {
+      let i = to_i32(b);
+      let pi = if i > 0 { (i - 1) >> 1 } else { 0 };
+      let p_idx = index_at(b, pi);
+      let is_left = (i & 1) == 1;
+      let born = i > 0 && bud_state[b] == 0 &&
+        (if is_left { spawn_l[p_idx] == 1 } else { spawn_r[p_idx] == 1 });
+      let spent_count = spawn_l[b] + spawn_r[b];
+      let became_interior = bud_state[b] == 2 && spent_count > 0;
+      store bud_state[b] = if born { 2 } else { if became_interior { 1 } else { bud_state[b] } };
+      store pos_x[b] = if born { next_px[b] } else { pos_x[b] };
+      store pos_y[b] = if born { next_py[b] } else { pos_y[b] };
+      store pos_z[b] = if born { next_pz[b] } else { pos_z[b] };
+      store dir_x[b] = if born { next_dx[b] } else { dir_x[b] };
+      store dir_y[b] = if born { next_dy[b] } else { dir_y[b] };
+      store dir_z[b] = if born { next_dz[b] } else { dir_z[b] };
+      let sw = Botany__spawn_water();
+      let ss = Botany__spawn_sugar();
+      store area[b] = if born { 1 } else { area[b] };
+      store local_area[b] = if born { 1 } else { local_area[b] };
+      store water[b] = if born { sw } else { water[b] - spent_count * sw };
+      store sugar[b] = if born { ss - 1 } else { sugar[b] - spent_count * ss };
+      store auxin[b] = if born { Botany__bud_auxin(2, light_in[p_idx]) } else { auxin[b] };
+      store birth_lo[b] = if born { epoch[b] + 1 } else { birth_lo[b] };
+      store birth_hi[b] = if born { 0 } else { birth_hi[b] };
+    }
+  }
+
+  // Pass 6a: Stage self-pruning on starved leaf buds (bud_state read-only here).
+  dynamics prune_propose @deep (locality: 4, rewind: none) {
+    for b: Branch {
+      let i = to_i32(b);
+      let lim = pool_lim();
+      let li = 2 * i + 1;
+      let ri = 2 * i + 2;
+      let has_l = li < lim && is_active(bud_state[index_at(b, if li < lim { li } else { 0 })]);
+      let has_r = ri < lim && is_active(bud_state[index_at(b, if ri < lim { ri } else { 0 })]);
+      let leaf_only = !has_l && !has_r;
+      let do_prune = i > 0 && bud_state[b] == 2 && leaf_only && unmet[b] >= Botany__prune_ticks();
+      store can_prune[b] = if do_prune { 1 } else { 0 };
+    }
+  }
+
+  // Pass 6b: Commit self-pruning (100% water, sugar, wood returned to fallen_* before retirement).
+  dynamics prune_commit @deep (locality: 0, rewind: none) {
+    for b: Branch {
+      let do_prune = can_prune[b] == 1;
+      store fallen_water[b] = fallen_water[b] + (if do_prune { water[b] } else { 0 });
+      store fallen_sugar[b] = fallen_sugar[b] + (if do_prune { sugar[b] } else { 0 });
+      store fallen_wood[b] = fallen_wood[b] + (if do_prune { area[b] } else { 0 });
+      store water[b] = if do_prune { 0 } else { water[b] };
+      store sugar[b] = if do_prune { 0 } else { sugar[b] };
+      store area[b] = if do_prune { 0 } else { area[b] };
+      store local_area[b] = if do_prune { 0 } else { local_area[b] };
+      store bud_state[b] = if do_prune { 4 } else { bud_state[b] };
+      store pruned_flag[b] = pruned_flag[b] + (if do_prune { 1 } else { 0 });
+      store epoch[b] = epoch[b] + 1;
+    }
+  }
+
+  // Pass 7: Audit Pipe Model parent coverage after every deep transition.
+  dynamics audit_pipe @deep (locality: 4, rewind: none) {
+    for b: Branch {
+      let i = to_i32(b);
+      let lim = pool_lim();
+      let li = 2 * i + 1;
+      let ri = 2 * i + 2;
+      let la = if li < lim { area[index_at(b, if li < lim { li } else { 0 })] } else { 0 };
+      let ra = if ri < lim { area[index_at(b, if ri < lim { ri } else { 0 })] } else { 0 };
+      store pipe_viol[b] = if is_active(bud_state[b]) && area[b] < local_area[b] + la + ra { 1 } else { 0 };
+    }
+  }
+
+  // Fast-clock (20 Hz) read-only export of terminal bud clusters for wind sway / OpticalTT.
+  dynamics export_fast @fast (locality: 0, rewind: none) {
+    for b: Branch {
+      let st = hold(bud_state[b]);
+      let term = st == 2;
+      let age = clamp(hold(epoch[b]) - hold(birth_lo[b]), 0, 255);
+      let dens = if term { clamp(hold(area[b]) * 32, 0, 255) } else { 0 };
+      let hyd = if term { clamp(hold(water[b]) * 8, 0, 255) } else { 0 };
+      let season = (hold(epoch[b]) >> 4) & 3;
+      store export_pos_x[b] = if term { hold(pos_x[b]) } else { 0 };
+      store export_pos_y[b] = if term { hold(pos_y[b]) } else { 0 };
+      store export_dir_x[b] = if term { hold(dir_x[b]) } else { 0 };
+      store export_meta[b] = if term { Botany__pack_export_meta(age, dens, hyd, season) } else { 0 };
+    }
+  }
+
+  law water_closed @deep {
+    reduce(+, 0, for b: Branch =>
+      soil_water[b] + water[b] + sugar[b] + area[b] +
+      fallen_water[b] + fallen_sugar[b] + fallen_wood[b] - initial_water[b]) == 0;
+  }
+
+  law carbon_closed @deep {
+    reduce(+, 0, for b: Branch =>
+      carbon_res[b] + sugar[b] + area[b] +
+      fallen_sugar[b] + fallen_wood[b] - initial_carbon[b]) == 0;
+  }
+
+  law pipe_coverage @deep {
+    reduce(+, 0, for b: Branch => pipe_viol[b]) == 0;
+  }
+
+  law area_monotone @deep {
+    reduce(+, 0, for b: Branch =>
+      if is_active(bud_state[b]) && area[b] < area_prev[b] { 1 } else { 0 }) == 0;
+  }
+
+  law nonneg @deep {
+    reduce(+, 0, for b: Branch =>
+      if soil_water[b] < 0 || water[b] < 0 || sugar[b] < 0 || area[b] < 0 ||
+         unmet[b] < 0 || carbon_res[b] < 0 { 1 } else { 0 }) == 0;
+  }
+}
