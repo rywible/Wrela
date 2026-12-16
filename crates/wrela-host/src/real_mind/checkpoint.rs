@@ -1,0 +1,1044 @@
+//! Pure-Integer Fail-Closed `WMIND01` Binary Checkpoint Persistence (`#378`).
+//!
+//! Serializes and restores a complete `RealMindDialogueResident` (including `MindConfig` across
+//! `default_verified` 3.25M / `scale_4m` / `scale_16m` 22.57M, full `PureIntBackbone` weights +
+//! `2*E8` codes/scales/master + recurrent SSM state, occupied `EpisodicSemanticMemory` slots +
+//! LSH planes + `ReplayEpisode` buffer, `EPropEligibility`, sparse bit-exact `SleepBpttState`
+//! momentum, learned acoustic vocabulary `sym_to_vocab`/`vocab_to_sym`/`observed_seq_len`, and
+//! the resident's private `KBank` concept library) with a trailing pure-integer IEEE CRC32.
+//!
+//! ZERO `f32`/`f64`, ZERO external dependencies, strictly fail-closed on magic/version/bounds/CRC!
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use crate::real_mind::backbone::{
+    E8Expert, E8QuantizedMatrix, MindConfig, PureIntBackbone, SsmMoeLayer, GRID_CELLS,
+    SENSORY_FLAT_DIM,
+};
+use crate::real_mind::causal_discovery::crc32_pure_int;
+use crate::real_mind::dialogue_adapter::RealMindDialogueResident;
+use crate::real_mind::episodic_memory::{
+    EpisodicSemanticMemory, MemorySlot, ReplayEpisode, ReplayTarget, ReplayTick, NUM_LSH_BUCKETS,
+};
+use crate::real_mind::eprop_bptt::{EPropEligibility, LayerMomentum, SleepBpttState};
+use crate::real_mind::kbank_mcts::KBank;
+use crate::real_mind::BlanketEnforcedResident;
+
+/// Canonical 8-byte magic header for `.wmind` checkpoint files (`WMIND01\0`).
+pub const WMIND_MAGIC: &[u8; 8] = b"WMIND01\0";
+const WMIND_VERSION: u32 = 1;
+
+struct Writer {
+    buf: Vec<u8>,
+}
+
+impl Writer {
+    fn new(cap: usize) -> Self {
+        Self {
+            buf: Vec::with_capacity(cap),
+        }
+    }
+
+    #[inline]
+    fn u8(&mut self, v: u8) {
+        self.buf.push(v);
+    }
+
+    #[inline]
+    fn u16(&mut self, v: u16) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    #[inline]
+    fn u32(&mut self, v: u32) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    #[inline]
+    fn u64(&mut self, v: u64) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    #[inline]
+    fn i32(&mut self, v: i32) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn bytes_lp(&mut self, b: &[u8]) {
+        self.u32(b.len() as u32);
+        self.buf.extend_from_slice(b);
+    }
+
+    fn vec_i8(&mut self, v: &[i8]) {
+        self.u32(v.len() as u32);
+        self.buf.reserve(v.len());
+        for &x in v {
+            self.buf.push(x as u8);
+        }
+    }
+
+    fn vec_u16(&mut self, v: &[u16]) {
+        self.u32(v.len() as u32);
+        self.buf.reserve(v.len() * 2);
+        for &x in v {
+            self.buf.extend_from_slice(&x.to_le_bytes());
+        }
+    }
+
+    fn vec_i16(&mut self, v: &[i16]) {
+        self.u32(v.len() as u32);
+        self.buf.reserve(v.len() * 2);
+        for &x in v {
+            self.buf.extend_from_slice(&x.to_le_bytes());
+        }
+    }
+
+    fn vec_i32(&mut self, v: &[i32]) {
+        self.u32(v.len() as u32);
+        self.buf.reserve(v.len() * 4);
+        for &x in v {
+            self.buf.extend_from_slice(&x.to_le_bytes());
+        }
+    }
+
+    fn vec_u64(&mut self, v: &[u64]) {
+        self.u32(v.len() as u32);
+        self.buf.reserve(v.len() * 8);
+        for &x in v {
+            self.buf.extend_from_slice(&x.to_le_bytes());
+        }
+    }
+
+    /// Compact sparse encoding for `Vec<i32>` momentum buffers (zero overhead when zero, 100%
+    /// bit-exact when non-zero!).
+    fn sparse_vec_i32(&mut self, v: &[i32]) {
+        self.u32(v.len() as u32);
+        let nnz = v.iter().filter(|&&x| x != 0).count();
+        self.u32(nnz as u32);
+        self.buf.reserve(nnz * 8);
+        for (idx, &x) in v.iter().enumerate() {
+            if x != 0 {
+                self.u32(idx as u32);
+                self.i32(x);
+            }
+        }
+    }
+
+    fn e8_mat(&mut self, m: &E8QuantizedMatrix) {
+        self.u32(m.rows as u32);
+        self.u32(m.cols as u32);
+        self.vec_i8(&m.q);
+        self.vec_u16(&m.scales);
+        self.vec_i16(&m.master);
+    }
+
+    fn memory_slot(&mut self, s: &MemorySlot) {
+        self.u8(s.occupied as u8);
+        self.vec_i16(&s.key);
+        self.vec_i16(&s.value);
+        self.i32(s.salience_q12);
+        self.u64(s.tick);
+        self.u8(s.bucket);
+        self.u32(s.hit_count);
+    }
+}
+
+struct Reader<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, pos: 0 }
+    }
+
+    fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
+        if self.pos + n > self.data.len() {
+            return Err("WMIND01 unexpected EOF".into());
+        }
+        let s = &self.data[self.pos..self.pos + n];
+        self.pos += n;
+        Ok(s)
+    }
+
+    fn u8(&mut self) -> Result<u8, String> {
+        Ok(self.take(1)?[0])
+    }
+
+    fn u16(&mut self) -> Result<u16, String> {
+        Ok(u16::from_le_bytes(self.take(2)?.try_into().unwrap()))
+    }
+
+    fn u32(&mut self) -> Result<u32, String> {
+        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+    }
+
+    fn u64(&mut self) -> Result<u64, String> {
+        Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
+    }
+
+    fn i32(&mut self) -> Result<i32, String> {
+        Ok(i32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+    }
+
+    fn bytes_lp(&mut self) -> Result<&'a [u8], String> {
+        let len = self.u32()? as usize;
+        self.take(len)
+    }
+
+    fn string_lp(&mut self) -> Result<String, String> {
+        let b = self.bytes_lp()?;
+        String::from_utf8(b.to_vec()).map_err(|_| "WMIND01 invalid UTF-8".to_string())
+    }
+
+    fn vec_i8(&mut self) -> Result<Vec<i8>, String> {
+        let len = self.u32()? as usize;
+        let b = self.take(len)?;
+        let mut out = Vec::with_capacity(len);
+        for &x in b {
+            out.push(x as i8);
+        }
+        Ok(out)
+    }
+
+    fn vec_u16(&mut self) -> Result<Vec<u16>, String> {
+        let len = self.u32()? as usize;
+        let b = self.take(len.checked_mul(2).ok_or("WMIND01 len overflow")?)?;
+        let mut out = Vec::with_capacity(len);
+        for chunk in b.chunks_exact(2) {
+            out.push(u16::from_le_bytes([chunk[0], chunk[1]]));
+        }
+        Ok(out)
+    }
+
+    fn vec_i16(&mut self) -> Result<Vec<i16>, String> {
+        let len = self.u32()? as usize;
+        let b = self.take(len.checked_mul(2).ok_or("WMIND01 len overflow")?)?;
+        let mut out = Vec::with_capacity(len);
+        for chunk in b.chunks_exact(2) {
+            out.push(i16::from_le_bytes([chunk[0], chunk[1]]));
+        }
+        Ok(out)
+    }
+
+    fn vec_i32(&mut self) -> Result<Vec<i32>, String> {
+        let len = self.u32()? as usize;
+        let b = self.take(len.checked_mul(4).ok_or("WMIND01 len overflow")?)?;
+        let mut out = Vec::with_capacity(len);
+        for chunk in b.chunks_exact(4) {
+            out.push(i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+        }
+        Ok(out)
+    }
+
+    fn vec_u64(&mut self) -> Result<Vec<u64>, String> {
+        let len = self.u32()? as usize;
+        let b = self.take(len.checked_mul(8).ok_or("WMIND01 len overflow")?)?;
+        let mut out = Vec::with_capacity(len);
+        for chunk in b.chunks_exact(8) {
+            out.push(u64::from_le_bytes(chunk.try_into().unwrap()));
+        }
+        Ok(out)
+    }
+
+    fn sparse_vec_i32(&mut self) -> Result<Vec<i32>, String> {
+        let len = self.u32()? as usize;
+        let nnz = self.u32()? as usize;
+        if nnz > len {
+            return Err("WMIND01 sparse nnz > len".into());
+        }
+        let mut out = vec![0i32; len];
+        for _ in 0..nnz {
+            let idx = self.u32()? as usize;
+            let val = self.i32()?;
+            if idx >= len {
+                return Err("WMIND01 sparse idx out of bounds".into());
+            }
+            out[idx] = val;
+        }
+        Ok(out)
+    }
+
+    fn e8_mat(&mut self) -> Result<E8QuantizedMatrix, String> {
+        let rows = self.u32()? as usize;
+        let cols = self.u32()? as usize;
+        let q = self.vec_i8()?;
+        let scales = self.vec_u16()?;
+        let master = self.vec_i16()?;
+        let expected = rows.checked_mul(cols).ok_or("WMIND01 e8 dim overflow")?;
+        if q.len() != expected || master.len() != expected || scales.len() * 8 != expected {
+            return Err("WMIND01 e8 matrix size mismatch".into());
+        }
+        Ok(E8QuantizedMatrix {
+            rows,
+            cols,
+            q,
+            scales,
+            master,
+        })
+    }
+
+    fn memory_slot(&mut self) -> Result<MemorySlot, String> {
+        let occupied = self.u8()? != 0;
+        let key = self.vec_i16()?;
+        let value = self.vec_i16()?;
+        let salience_q12 = self.i32()?;
+        let tick = self.u64()?;
+        let bucket = self.u8()?;
+        let hit_count = self.u32()?;
+        Ok(MemorySlot {
+            occupied,
+            key,
+            value,
+            salience_q12,
+            tick,
+            bucket,
+            hit_count,
+        })
+    }
+}
+
+fn write_mind_config(w: &mut Writer, cfg: &MindConfig) {
+    w.u32(cfg.d_model as u32);
+    w.u32(cfg.num_layers as u32);
+    w.u32(cfg.num_experts as u32);
+    w.u32(cfg.d_expert as u32);
+    w.u32(cfg.vocab_size as u32);
+    w.u32(cfg.mem_key_dim as u32);
+    w.u32(cfg.mem_slots as u32);
+    w.u32(cfg.semantic_slots as u32);
+    w.u32(cfg.spatial_bases as u32);
+    w.u64(cfg.seed);
+}
+
+fn read_mind_config(r: &mut Reader<'_>) -> Result<MindConfig, String> {
+    Ok(MindConfig {
+        d_model: r.u32()? as usize,
+        num_layers: r.u32()? as usize,
+        num_experts: r.u32()? as usize,
+        d_expert: r.u32()? as usize,
+        vocab_size: r.u32()? as usize,
+        mem_key_dim: r.u32()? as usize,
+        mem_slots: r.u32()? as usize,
+        semantic_slots: r.u32()? as usize,
+        spatial_bases: r.u32()? as usize,
+        seed: r.u64()?,
+    })
+}
+
+fn write_backbone(w: &mut Writer, b: &PureIntBackbone) {
+    write_mind_config(w, &b.cfg);
+    w.vec_i16(&b.w_sens);
+    w.vec_i16(&b.b_sens);
+    w.vec_i16(&b.w_vel);
+    w.vec_i16(&b.w_rel_q);
+    w.vec_i16(&b.w_rel_k);
+    w.vec_i16(&b.w_rel_out);
+    w.vec_i16(&b.w_evid);
+    w.vec_i16(&b.w_evid_gain);
+    w.vec_i32(&b.prev_sensory);
+    w.u8(b.has_prev_sensory as u8);
+    w.u32(b.episode_tick);
+    w.vec_i32(&b.spatial_evid_accum);
+    w.vec_i16(&b.tok_embed);
+    w.vec_i16(&b.pos_embed);
+    w.vec_i16(&b.w_enc_in);
+    w.vec_i16(&b.w_enc_rec);
+    w.vec_i32(&b.a_enc_q15);
+    w.u32(b.layers.len() as u32);
+    for l in &b.layers {
+        w.u32(l.d_model as u32);
+        w.u32(l.num_experts as u32);
+        w.u32(l.d_expert as u32);
+        w.vec_i16(&l.w_a);
+        w.vec_i32(&l.a_base_q15);
+        w.vec_i16(&l.w_b);
+        w.vec_i16(&l.w_c);
+        w.vec_i16(&l.w_gate);
+        w.vec_i16(&l.d_skip);
+        w.vec_i16(&l.b_ssm);
+        w.vec_i32(&l.h_state);
+        w.vec_i16(&l.w_router);
+        w.vec_i16(&l.b_router);
+        w.u32(l.experts.len() as u32);
+        for ex in &l.experts {
+            w.e8_mat(&ex.w_up);
+            w.vec_i16(&ex.b_up);
+            w.e8_mat(&ex.w_down);
+            w.vec_i16(&ex.b_down);
+        }
+        w.vec_u64(&l.expert_dispatch_counts);
+    }
+    w.vec_i16(&b.w_mem_q);
+    w.vec_i16(&b.w_mem_k);
+    w.vec_i16(&b.w_mem_v);
+    w.vec_i16(&b.w_mem_out);
+    w.vec_i16(&b.w_dec_h);
+    w.vec_i16(&b.w_dec_tok);
+    w.vec_i16(&b.b_dec);
+    w.vec_i16(&b.w_lm_head);
+    w.vec_i16(&b.b_lm_head);
+    w.vec_i16(&b.w_motor);
+    w.vec_i16(&b.b_motor);
+    w.vec_i16(&b.w_rule_alpha);
+    w.vec_i16(&b.b_rule_alpha);
+    w.vec_i16(&b.spatial_transport);
+    w.vec_i16(&b.color_mix);
+    w.vec_i16(&b.w_cell_ctx);
+    w.vec_i16(&b.b_cell_ctx);
+    w.vec_u64(&b.basis_dispatch_counts);
+    w.vec_i32(&b.basis_balance_bias);
+}
+
+fn read_backbone(r: &mut Reader<'_>) -> Result<PureIntBackbone, String> {
+    let cfg = read_mind_config(r)?;
+    let w_sens = r.vec_i16()?;
+    let b_sens = r.vec_i16()?;
+    let w_vel = r.vec_i16()?;
+    let w_rel_q = r.vec_i16()?;
+    let w_rel_k = r.vec_i16()?;
+    let w_rel_out = r.vec_i16()?;
+    let w_evid = r.vec_i16()?;
+    let w_evid_gain = r.vec_i16()?;
+    let ps = r.vec_i32()?;
+    if ps.len() != SENSORY_FLAT_DIM {
+        return Err("WMIND01 prev_sensory dim mismatch".into());
+    }
+    let mut prev_sensory = [0i32; SENSORY_FLAT_DIM];
+    prev_sensory.copy_from_slice(&ps);
+    let has_prev_sensory = r.u8()? != 0;
+    let episode_tick = r.u32()?;
+    let spatial_evid_accum = r.vec_i32()?;
+    let tok_embed = r.vec_i16()?;
+    let pos_embed = r.vec_i16()?;
+    let w_enc_in = r.vec_i16()?;
+    let w_enc_rec = r.vec_i16()?;
+    let a_enc_q15 = r.vec_i32()?;
+
+    let n_layers = r.u32()? as usize;
+    let mut layers = Vec::with_capacity(n_layers);
+    for _ in 0..n_layers {
+        let d_model = r.u32()? as usize;
+        let num_experts = r.u32()? as usize;
+        let d_expert = r.u32()? as usize;
+        let w_a = r.vec_i16()?;
+        let a_base_q15 = r.vec_i32()?;
+        let w_b = r.vec_i16()?;
+        let w_c = r.vec_i16()?;
+        let w_gate = r.vec_i16()?;
+        let d_skip = r.vec_i16()?;
+        let b_ssm = r.vec_i16()?;
+        let h_state = r.vec_i32()?;
+        let w_router = r.vec_i16()?;
+        let b_router = r.vec_i16()?;
+        let n_exp = r.u32()? as usize;
+        let mut experts = Vec::with_capacity(n_exp);
+        for _ in 0..n_exp {
+            let w_up = r.e8_mat()?;
+            let b_up = r.vec_i16()?;
+            let w_down = r.e8_mat()?;
+            let b_down = r.vec_i16()?;
+            experts.push(E8Expert {
+                w_up,
+                b_up,
+                w_down,
+                b_down,
+            });
+        }
+        let expert_dispatch_counts = r.vec_u64()?;
+        layers.push(SsmMoeLayer {
+            d_model,
+            num_experts,
+            d_expert,
+            w_a,
+            a_base_q15,
+            w_b,
+            w_c,
+            w_gate,
+            d_skip,
+            b_ssm,
+            h_state,
+            w_router,
+            b_router,
+            experts,
+            expert_dispatch_counts,
+        });
+    }
+    let w_mem_q = r.vec_i16()?;
+    let w_mem_k = r.vec_i16()?;
+    let w_mem_v = r.vec_i16()?;
+    let w_mem_out = r.vec_i16()?;
+    let w_dec_h = r.vec_i16()?;
+    let w_dec_tok = r.vec_i16()?;
+    let b_dec = r.vec_i16()?;
+    let w_lm_head = r.vec_i16()?;
+    let b_lm_head = r.vec_i16()?;
+    let w_motor = r.vec_i16()?;
+    let b_motor = r.vec_i16()?;
+    let w_rule_alpha = r.vec_i16()?;
+    let b_rule_alpha = r.vec_i16()?;
+    let spatial_transport = r.vec_i16()?;
+    let color_mix = r.vec_i16()?;
+    let w_cell_ctx = r.vec_i16()?;
+    let b_cell_ctx = r.vec_i16()?;
+    let basis_dispatch_counts = r.vec_u64()?;
+    let basis_balance_bias = r.vec_i32()?;
+
+    Ok(PureIntBackbone {
+        cfg,
+        w_sens,
+        b_sens,
+        w_vel,
+        w_rel_q,
+        w_rel_k,
+        w_rel_out,
+        w_evid,
+        w_evid_gain,
+        prev_sensory,
+        has_prev_sensory,
+        episode_tick,
+        spatial_evid_accum,
+        tok_embed,
+        pos_embed,
+        w_enc_in,
+        w_enc_rec,
+        a_enc_q15,
+        layers,
+        w_mem_q,
+        w_mem_k,
+        w_mem_v,
+        w_mem_out,
+        w_dec_h,
+        w_dec_tok,
+        b_dec,
+        w_lm_head,
+        b_lm_head,
+        w_motor,
+        b_motor,
+        w_rule_alpha,
+        b_rule_alpha,
+        spatial_transport,
+        color_mix,
+        w_cell_ctx,
+        b_cell_ctx,
+        basis_dispatch_counts,
+        basis_balance_bias,
+    })
+}
+
+fn write_memory(w: &mut Writer, mem: &EpisodicSemanticMemory) {
+    w.u32(mem.key_dim as u32);
+    w.u32(mem.val_dim as u32);
+    w.u32(mem.episodic_slots.len() as u32);
+    let occ_ep: Vec<(usize, &MemorySlot)> = mem
+        .episodic_slots
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.occupied)
+        .collect();
+    w.u32(occ_ep.len() as u32);
+    for (idx, s) in occ_ep {
+        w.u32(idx as u32);
+        w.memory_slot(s);
+    }
+
+    w.u32(mem.semantic_slots.len() as u32);
+    let occ_sem: Vec<(usize, &MemorySlot)> = mem
+        .semantic_slots
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.occupied)
+        .collect();
+    w.u32(occ_sem.len() as u32);
+    for (idx, s) in occ_sem {
+        w.u32(idx as u32);
+        w.memory_slot(s);
+    }
+
+    w.vec_i8(&mem.lsh_planes);
+    for b in &mem.buckets {
+        w.u32(b.len() as u32);
+        for &si in b {
+            w.u32(si as u32);
+        }
+    }
+    w.u32(mem.write_cursor as u32);
+    w.u32(mem.occupied_episodic as u32);
+    w.u32(mem.occupied_semantic as u32);
+    w.u64(mem.total_writes);
+    w.u64(mem.total_reads);
+    w.u64(mem.total_consolidations);
+    w.u32(mem.max_replay_episodes as u32);
+    w.u32(mem.replay_cursor as u32);
+    w.u32(mem.replay_episodes.len() as u32);
+    for ep in &mem.replay_episodes {
+        w.u32(ep.ticks.len() as u32);
+        for tk in &ep.ticks {
+            w.vec_i32(&tk.flat_sensory);
+            w.vec_u16(&tk.acoustic_tokens);
+        }
+        match &ep.target {
+            ReplayTarget::Utterance {
+                bos_token,
+                target_tokens,
+            } => {
+                w.u8(0);
+                w.u16(*bos_token);
+                w.vec_u16(target_tokens);
+            }
+            ReplayTarget::SpatialGrid {
+                query_grid,
+                target_grid,
+            } => {
+                w.u8(1);
+                w.buf.extend_from_slice(query_grid);
+                w.buf.extend_from_slice(target_grid);
+            }
+        }
+        w.i32(ep.salience_q12);
+        w.u64(ep.stored_tick);
+    }
+}
+
+fn read_memory(r: &mut Reader<'_>) -> Result<EpisodicSemanticMemory, String> {
+    let key_dim = r.u32()? as usize;
+    let val_dim = r.u32()? as usize;
+    let n_ep = r.u32()? as usize;
+    let mut episodic_slots: Vec<MemorySlot> = (0..n_ep)
+        .map(|_| MemorySlot::empty(key_dim, val_dim))
+        .collect();
+    let occ_ep = r.u32()? as usize;
+    for _ in 0..occ_ep {
+        let idx = r.u32()? as usize;
+        if idx >= n_ep {
+            return Err("WMIND01 episodic slot idx out of bounds".into());
+        }
+        episodic_slots[idx] = r.memory_slot()?;
+    }
+
+    let n_sem = r.u32()? as usize;
+    let mut semantic_slots: Vec<MemorySlot> = (0..n_sem)
+        .map(|_| MemorySlot::empty(key_dim, val_dim))
+        .collect();
+    let occ_sem = r.u32()? as usize;
+    for _ in 0..occ_sem {
+        let idx = r.u32()? as usize;
+        if idx >= n_sem {
+            return Err("WMIND01 semantic slot idx out of bounds".into());
+        }
+        semantic_slots[idx] = r.memory_slot()?;
+    }
+
+    let lsh_planes = r.vec_i8()?;
+    let mut buckets: [Vec<usize>; NUM_LSH_BUCKETS] = Default::default();
+    for b in &mut buckets {
+        let blen = r.u32()? as usize;
+        b.reserve(blen);
+        for _ in 0..blen {
+            b.push(r.u32()? as usize);
+        }
+    }
+    let write_cursor = r.u32()? as usize;
+    let occupied_episodic = r.u32()? as usize;
+    let occupied_semantic = r.u32()? as usize;
+    let total_writes = r.u64()?;
+    let total_reads = r.u64()?;
+    let total_consolidations = r.u64()?;
+    let max_replay_episodes = r.u32()? as usize;
+    let replay_cursor = r.u32()? as usize;
+    let n_rep = r.u32()? as usize;
+    let mut replay_episodes = Vec::with_capacity(n_rep);
+    for _ in 0..n_rep {
+        let n_ticks = r.u32()? as usize;
+        let mut ticks = Vec::with_capacity(n_ticks);
+        for _ in 0..n_ticks {
+            let fs = r.vec_i32()?;
+            if fs.len() != SENSORY_FLAT_DIM {
+                return Err("WMIND01 replay flat_sensory dim mismatch".into());
+            }
+            let mut flat_sensory = [0i32; SENSORY_FLAT_DIM];
+            flat_sensory.copy_from_slice(&fs);
+            let acoustic_tokens = r.vec_u16()?;
+            ticks.push(ReplayTick {
+                flat_sensory,
+                acoustic_tokens,
+            });
+        }
+        let tag = r.u8()?;
+        let target = match tag {
+            0 => {
+                let bos_token = r.u16()?;
+                let target_tokens = r.vec_u16()?;
+                ReplayTarget::Utterance {
+                    bos_token,
+                    target_tokens,
+                }
+            }
+            1 => {
+                let mut query_grid = [0u8; GRID_CELLS];
+                let mut target_grid = [0u8; GRID_CELLS];
+                query_grid.copy_from_slice(r.take(GRID_CELLS)?);
+                target_grid.copy_from_slice(r.take(GRID_CELLS)?);
+                ReplayTarget::SpatialGrid {
+                    query_grid,
+                    target_grid,
+                }
+            }
+            _ => return Err(format!("WMIND01 bad replay target tag {tag}")),
+        };
+        let salience_q12 = r.i32()?;
+        let stored_tick = r.u64()?;
+        replay_episodes.push(ReplayEpisode {
+            ticks,
+            target,
+            salience_q12,
+            stored_tick,
+        });
+    }
+
+    Ok(EpisodicSemanticMemory {
+        key_dim,
+        val_dim,
+        episodic_slots,
+        semantic_slots,
+        lsh_planes,
+        buckets,
+        write_cursor,
+        occupied_episodic,
+        occupied_semantic,
+        total_writes,
+        total_reads,
+        total_consolidations,
+        replay_episodes,
+        max_replay_episodes,
+        replay_cursor,
+    })
+}
+
+fn write_elig(w: &mut Writer, e: &EPropEligibility) {
+    w.u32(e.d_model as u32);
+    w.u32(e.num_layers as u32);
+    w.u32(e.ssm_in_trace.len() as u32);
+    for v in &e.ssm_in_trace {
+        w.vec_i32(v);
+    }
+    w.u32(e.ssm_h_trace.len() as u32);
+    for v in &e.ssm_h_trace {
+        w.vec_i32(v);
+    }
+    w.vec_i32(&e.sensory_trace);
+}
+
+fn read_elig(r: &mut Reader<'_>) -> Result<EPropEligibility, String> {
+    let d_model = r.u32()? as usize;
+    let num_layers = r.u32()? as usize;
+    let ni = r.u32()? as usize;
+    let mut ssm_in_trace = Vec::with_capacity(ni);
+    for _ in 0..ni {
+        ssm_in_trace.push(r.vec_i32()?);
+    }
+    let nh = r.u32()? as usize;
+    let mut ssm_h_trace = Vec::with_capacity(nh);
+    for _ in 0..nh {
+        ssm_h_trace.push(r.vec_i32()?);
+    }
+    let st = r.vec_i32()?;
+    if st.len() != SENSORY_FLAT_DIM {
+        return Err("WMIND01 sensory_trace dim mismatch".into());
+    }
+    let mut sensory_trace = [0i32; SENSORY_FLAT_DIM];
+    sensory_trace.copy_from_slice(&st);
+    Ok(EPropEligibility {
+        d_model,
+        num_layers,
+        ssm_in_trace,
+        ssm_h_trace,
+        sensory_trace,
+    })
+}
+
+fn write_bptt(w: &mut Writer, b: &SleepBpttState) {
+    w.sparse_vec_i32(&b.m_sens);
+    w.sparse_vec_i32(&b.m_b_sens);
+    w.sparse_vec_i32(&b.m_vel);
+    w.sparse_vec_i32(&b.m_rel_q);
+    w.sparse_vec_i32(&b.m_rel_k);
+    w.sparse_vec_i32(&b.m_rel_out);
+    w.sparse_vec_i32(&b.m_evid);
+    w.sparse_vec_i32(&b.m_evid_gain);
+    w.sparse_vec_i32(&b.m_tok_embed);
+    w.sparse_vec_i32(&b.m_pos_embed);
+    w.sparse_vec_i32(&b.m_mem_out);
+    w.sparse_vec_i32(&b.m_dec_h);
+    w.sparse_vec_i32(&b.m_dec_tok);
+    w.sparse_vec_i32(&b.m_b_dec);
+    w.sparse_vec_i32(&b.m_lm_head);
+    w.sparse_vec_i32(&b.m_b_lm_head);
+    w.sparse_vec_i32(&b.m_rule_alpha);
+    w.sparse_vec_i32(&b.m_b_rule_alpha);
+    w.sparse_vec_i32(&b.m_spatial_transport);
+    w.sparse_vec_i32(&b.m_color_mix);
+    w.sparse_vec_i32(&b.m_cell_ctx);
+    w.sparse_vec_i32(&b.m_b_cell_ctx);
+    w.u32(b.layer_moms.len() as u32);
+    for lm in &b.layer_moms {
+        w.sparse_vec_i32(&lm.m_a);
+        w.sparse_vec_i32(&lm.m_b);
+        w.sparse_vec_i32(&lm.m_c);
+        w.sparse_vec_i32(&lm.m_gate);
+        w.sparse_vec_i32(&lm.m_router);
+        w.u32(lm.m_expert_up.len() as u32);
+        for v in &lm.m_expert_up {
+            w.sparse_vec_i32(v);
+        }
+        w.u32(lm.m_expert_down.len() as u32);
+        for v in &lm.m_expert_down {
+            w.sparse_vec_i32(v);
+        }
+    }
+}
+
+fn read_bptt(r: &mut Reader<'_>) -> Result<SleepBpttState, String> {
+    let m_sens = r.sparse_vec_i32()?;
+    let m_b_sens = r.sparse_vec_i32()?;
+    let m_vel = r.sparse_vec_i32()?;
+    let m_rel_q = r.sparse_vec_i32()?;
+    let m_rel_k = r.sparse_vec_i32()?;
+    let m_rel_out = r.sparse_vec_i32()?;
+    let m_evid = r.sparse_vec_i32()?;
+    let m_evid_gain = r.sparse_vec_i32()?;
+    let m_tok_embed = r.sparse_vec_i32()?;
+    let m_pos_embed = r.sparse_vec_i32()?;
+    let m_mem_out = r.sparse_vec_i32()?;
+    let m_dec_h = r.sparse_vec_i32()?;
+    let m_dec_tok = r.sparse_vec_i32()?;
+    let m_b_dec = r.sparse_vec_i32()?;
+    let m_lm_head = r.sparse_vec_i32()?;
+    let m_b_lm_head = r.sparse_vec_i32()?;
+    let m_rule_alpha = r.sparse_vec_i32()?;
+    let m_b_rule_alpha = r.sparse_vec_i32()?;
+    let m_spatial_transport = r.sparse_vec_i32()?;
+    let m_color_mix = r.sparse_vec_i32()?;
+    let m_cell_ctx = r.sparse_vec_i32()?;
+    let m_b_cell_ctx = r.sparse_vec_i32()?;
+    let nl = r.u32()? as usize;
+    let mut layer_moms = Vec::with_capacity(nl);
+    for _ in 0..nl {
+        let m_a = r.sparse_vec_i32()?;
+        let m_b = r.sparse_vec_i32()?;
+        let m_c = r.sparse_vec_i32()?;
+        let m_gate = r.sparse_vec_i32()?;
+        let m_router = r.sparse_vec_i32()?;
+        let nu = r.u32()? as usize;
+        let mut m_expert_up = Vec::with_capacity(nu);
+        for _ in 0..nu {
+            m_expert_up.push(r.sparse_vec_i32()?);
+        }
+        let nd = r.u32()? as usize;
+        let mut m_expert_down = Vec::with_capacity(nd);
+        for _ in 0..nd {
+            m_expert_down.push(r.sparse_vec_i32()?);
+        }
+        layer_moms.push(LayerMomentum {
+            m_a,
+            m_b,
+            m_c,
+            m_gate,
+            m_router,
+            m_expert_up,
+            m_expert_down,
+        });
+    }
+    Ok(SleepBpttState {
+        m_sens,
+        m_b_sens,
+        m_vel,
+        m_rel_q,
+        m_rel_k,
+        m_rel_out,
+        m_evid,
+        m_evid_gain,
+        m_tok_embed,
+        m_pos_embed,
+        m_mem_out,
+        m_dec_h,
+        m_dec_tok,
+        m_b_dec,
+        m_lm_head,
+        m_b_lm_head,
+        m_rule_alpha,
+        m_b_rule_alpha,
+        m_spatial_transport,
+        m_color_mix,
+        m_cell_ctx,
+        m_b_cell_ctx,
+        layer_moms,
+    })
+}
+
+/// Serialize a `RealMindDialogueResident` (including full `BlanketEnforcedResident`, learned
+/// vocabulary, and `KBank`) into a CRC32-verified `WMIND01` binary record.
+pub fn encode_wmind_bytes(resident: &RealMindDialogueResident, name: &str) -> Vec<u8> {
+    let est = resident.mind.accounting().weight_total_bytes + 65_536;
+    let mut w = Writer::new(est);
+    w.buf.extend_from_slice(WMIND_MAGIC);
+    w.u32(WMIND_VERSION);
+    w.u32(resident.resident_id_raw());
+    w.bytes_lp(name.as_bytes());
+
+    // BlanketEnforcedResident core
+    write_backbone(&mut w, &resident.mind.backbone);
+    write_memory(&mut w, &resident.mind.memory);
+    write_elig(&mut w, &resident.mind.elig);
+    write_bptt(&mut w, &resident.mind.bptt);
+    w.u64(resident.mind.energy_budget_mj);
+    w.u64(resident.mind.total_energy_spent_mj);
+    w.u64(resident.mind.awake_ticks);
+    w.u64(resident.mind.sleep_epochs);
+
+    // Learned acoustic dialogue vocabulary & counters
+    let sym_map = resident.sym_to_vocab_ref();
+    w.u32(sym_map.len() as u32);
+    for (&tid, &vid) in sym_map {
+        w.u32(tid);
+        w.u16(vid);
+    }
+    let vocab_map = resident.vocab_to_sym_ref();
+    w.u32(vocab_map.len() as u32);
+    for (&vid, sym) in vocab_map {
+        w.u16(vid);
+        w.bytes_lp(sym.as_bytes());
+    }
+    w.u16(resident.next_vocab_id_raw());
+    w.i32(resident.online_lr_q12_raw());
+    w.u32(resident.observed_seq_len() as u32);
+    w.u64(resident.sleep_cycles());
+    w.u32(resident.episodes_consolidated() as u32);
+    w.u32(resident.teaching_turns() as u32);
+
+    // Tagged KBank extension section (`b"KBNK"`)
+    let kb_bytes = resident.kbank().to_bytes();
+    w.bytes_lp(&kb_bytes);
+
+    let crc = crc32_pure_int(&w.buf);
+    w.u32(crc);
+    w.buf
+}
+
+/// Fail-closed deserialization of a `WMIND01` binary record (verifies magic, version, IEEE CRC32,
+/// and exact byte consumption!).
+pub fn decode_wmind_bytes(bytes: &[u8]) -> Result<(RealMindDialogueResident, String), String> {
+    if bytes.len() < 16 || &bytes[0..8] != WMIND_MAGIC {
+        return Err("WMIND01 bad magic or truncated header".into());
+    }
+    let body_len = bytes.len() - 4;
+    let expected_crc = u32::from_le_bytes(bytes[body_len..].try_into().unwrap());
+    let actual_crc = crc32_pure_int(&bytes[..body_len]);
+    if actual_crc != expected_crc {
+        return Err(format!(
+            "WMIND01 CRC32 mismatch: expected {expected_crc:#010x}, got {actual_crc:#010x}"
+        ));
+    }
+
+    let mut r = Reader::new(&bytes[..body_len]);
+    let _ = r.take(8)?; // magic
+    let ver = r.u32()?;
+    if ver != WMIND_VERSION {
+        return Err(format!("WMIND01 unsupported version {ver}"));
+    }
+    let resident_id = r.u32()?;
+    let name = r.string_lp()?;
+
+    let backbone = read_backbone(&mut r)?;
+    let memory = read_memory(&mut r)?;
+    let elig = read_elig(&mut r)?;
+    let bptt = read_bptt(&mut r)?;
+    let energy_budget_mj = r.u64()?;
+    let total_energy_spent_mj = r.u64()?;
+    let awake_ticks = r.u64()?;
+    let sleep_epochs = r.u64()?;
+
+    let mind = BlanketEnforcedResident::from_parts(
+        resident_id,
+        backbone,
+        memory,
+        elig,
+        bptt,
+        energy_budget_mj,
+        total_energy_spent_mj,
+        awake_ticks,
+        sleep_epochs,
+    );
+
+    let n_sym = r.u32()? as usize;
+    let mut sym_to_vocab = BTreeMap::new();
+    for _ in 0..n_sym {
+        let tid = r.u32()?;
+        let vid = r.u16()?;
+        sym_to_vocab.insert(tid, vid);
+    }
+    let n_voc = r.u32()? as usize;
+    let mut vocab_to_sym = BTreeMap::new();
+    for _ in 0..n_voc {
+        let vid = r.u16()?;
+        let sym = r.string_lp()?;
+        vocab_to_sym.insert(vid, sym);
+    }
+    let next_vocab_id = r.u16()?;
+    let online_lr_q12 = r.i32()?;
+    let observed_seq_len = r.u32()? as usize;
+    let sleep_cycles = r.u64()?;
+    let episodes_consolidated = r.u32()? as usize;
+    let teaching_turns = r.u32()? as usize;
+
+    let kb_slice = r.bytes_lp()?;
+    let kbank = KBank::from_bytes(kb_slice)?;
+
+    if r.pos != body_len {
+        return Err(format!(
+            "WMIND01 trailing bytes: parsed {} of {}",
+            r.pos, body_len
+        ));
+    }
+
+    let resident = RealMindDialogueResident::from_checkpoint_parts(
+        resident_id,
+        mind,
+        sym_to_vocab,
+        vocab_to_sym,
+        next_vocab_id,
+        online_lr_q12,
+        observed_seq_len,
+        sleep_cycles,
+        episodes_consolidated,
+        teaching_turns,
+        kbank,
+    );
+    Ok((resident, name))
+}
+
+pub fn save_wmind_to_path(
+    resident: &RealMindDialogueResident,
+    path: impl AsRef<Path>,
+    name: &str,
+) -> Result<(), String> {
+    let path = path.as_ref();
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("create_dir_all {}: {e}", parent.display()))?;
+        }
+    }
+    let bytes = encode_wmind_bytes(resident, name);
+    std::fs::write(path, &bytes).map_err(|e| format!("write {}: {e}", path.display()))
+}
+
+pub fn load_wmind_from_path(
+    path: impl AsRef<Path>,
+) -> Result<(RealMindDialogueResident, String), String> {
+    let path = path.as_ref();
+    let bytes = std::fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    decode_wmind_bytes(&bytes)
+}

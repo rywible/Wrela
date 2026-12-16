@@ -13,6 +13,7 @@
 //!   run strictly zero-update free-running autoregressive decoding!
 
 use std::collections::BTreeMap;
+use std::path::Path;
 
 use crate::dialogue_channel::{
     DialogueResident, Dir3Q14, PhonemeToken, PhysicalSensoryTurn, ResidentObservableTelemetry,
@@ -23,7 +24,11 @@ use crate::real_mind::backbone::{
     clamp_i16, MindAccounting, MindConfig, MoeLayerDispatcher, MAX_UTT_LEN, SENSORY_GRID_DIM,
     SENSORY_POINT_DIM, SENSORY_PROPRIO_DIM, SENSORY_RAY_DIM,
 };
+use crate::real_mind::checkpoint::{
+    decode_wmind_bytes, encode_wmind_bytes, load_wmind_from_path, save_wmind_to_path,
+};
 use crate::real_mind::grounding_world::{TOK_BOS, TOK_EOS};
+use crate::real_mind::kbank_mcts::KBank;
 use crate::real_mind::{BlanketEnforcedResident, SensoryPacket};
 
 /// Pluggable 3.25M+ parameter pure-integer `AgentMindV2` resident implementing `DialogueResident`.
@@ -44,6 +49,8 @@ pub struct RealMindDialogueResident {
     sleep_cycles: u64,
     episodes_consolidated: usize,
     teaching_turns: usize,
+    /// Persistent pure-integer `KBank` concept library + `#281` Zeigarnik tension queue.
+    kbank: KBank,
 }
 
 impl RealMindDialogueResident {
@@ -66,7 +73,101 @@ impl RealMindDialogueResident {
             sleep_cycles: 0,
             episodes_consolidated: 0,
             teaching_turns: 0,
+            kbank: KBank::new(),
         }
+    }
+
+    /// Reconstruct from verified `WMIND01` checkpoint parts.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_checkpoint_parts(
+        resident_id: u32,
+        mind: BlanketEnforcedResident,
+        sym_to_vocab: BTreeMap<u32, u16>,
+        vocab_to_sym: BTreeMap<u16, String>,
+        next_vocab_id: u16,
+        online_lr_q12: i32,
+        observed_seq_len: usize,
+        sleep_cycles: u64,
+        episodes_consolidated: usize,
+        teaching_turns: usize,
+        kbank: KBank,
+    ) -> Self {
+        Self {
+            resident_id,
+            mind,
+            sym_to_vocab,
+            vocab_to_sym,
+            next_vocab_id,
+            online_lr_q12,
+            observed_seq_len,
+            sleep_cycles,
+            episodes_consolidated,
+            teaching_turns,
+            kbank,
+        }
+    }
+
+    pub fn save_wmind_bytes(&self, name: &str) -> Vec<u8> {
+        encode_wmind_bytes(self, name)
+    }
+
+    pub fn load_wmind_bytes(bytes: &[u8]) -> Result<(Self, String), String> {
+        decode_wmind_bytes(bytes)
+    }
+
+    pub fn save_wmind_file(&self, path: impl AsRef<Path>, name: &str) -> Result<(), String> {
+        save_wmind_to_path(self, path, name)
+    }
+
+    pub fn load_wmind_file(path: impl AsRef<Path>) -> Result<(Self, String), String> {
+        load_wmind_from_path(path)
+    }
+
+    pub fn kbank(&self) -> &KBank {
+        &self.kbank
+    }
+
+    pub fn kbank_mut(&mut self) -> &mut KBank {
+        &mut self.kbank
+    }
+
+    pub fn observed_seq_len(&self) -> usize {
+        self.observed_seq_len
+    }
+
+    pub fn vocab_symbols(&self) -> Vec<(u16, String)> {
+        self.vocab_to_sym
+            .iter()
+            .map(|(&k, v)| (k, v.clone()))
+            .collect()
+    }
+
+    pub fn sleep_cycles(&self) -> u64 {
+        self.sleep_cycles
+    }
+
+    pub fn episodes_consolidated(&self) -> usize {
+        self.episodes_consolidated
+    }
+
+    pub(crate) fn resident_id_raw(&self) -> u32 {
+        self.resident_id
+    }
+
+    pub(crate) fn sym_to_vocab_ref(&self) -> &BTreeMap<u32, u16> {
+        &self.sym_to_vocab
+    }
+
+    pub(crate) fn vocab_to_sym_ref(&self) -> &BTreeMap<u16, String> {
+        &self.vocab_to_sym
+    }
+
+    pub(crate) fn next_vocab_id_raw(&self) -> u16 {
+        self.next_vocab_id
+    }
+
+    pub(crate) fn online_lr_q12_raw(&self) -> i32 {
+        self.online_lr_q12
     }
 
     pub fn accounting(&self) -> MindAccounting {
@@ -323,6 +424,9 @@ impl DialogueResident for RealMindDialogueResident {
             };
             let rep = self.mind.sleep_bptt_epoch(lr, batch, max_ep);
             total_replayed += rep.episodes_replayed;
+        }
+        if !self.kbank.tensions.is_empty() {
+            let _ = self.kbank.idle_micro_incubate(Some(&mut self.mind), 64);
         }
         self.sleep_cycles += 1;
         self.episodes_consolidated += total_replayed;
