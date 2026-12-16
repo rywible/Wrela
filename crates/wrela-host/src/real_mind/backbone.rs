@@ -792,6 +792,67 @@ pub struct LayerTickCache {
     pub y_out_inv_rms: i32,
 }
 
+/// Result of executing one Top-2 Sparse `2*E8` MoE layer forward pass via an external
+/// pure-integer hardware dispatcher (e.g., `wrela-gpu::mind_gpu` on Apple M4 Metal or Vulkan).
+/// Contains both post-ReLU `w_up` activations (`expert_hidden`, needed by `LayerTickCache` for
+/// Online E-Prop / Sleep BPTT) and `w_down` outputs (`expert_out`, needed for residual combine).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MoeTop2Result {
+    pub expert_hidden: [Vec<i32>; 2],
+    pub expert_out: [Vec<i32>; 2],
+}
+
+/// Zero-dependency pure-integer hardware dispatch hook for `SsmMoeLayer`'s Top-2 Sparse `2*E8`
+/// MoE sub-block (unblocking zero-duplicate-CPU GPU execution in `wrela-cli::mind_gpu_bridge`!).
+/// Requires `Send + Sync` so `BlanketEnforcedResident` / `RealMindDialogueResident` stay `Send + Sync`.
+pub trait MoeLayerDispatcher: Send + Sync {
+    /// Single-tick Top-2 `2*E8` MoE dispatch replacing the CPU `for slot in 0..2 { w_up; relu; w_down; }`
+    /// loop in `SsmMoeLayer::forward_with_dispatcher`.
+    fn dispatch_moe_top2(
+        &mut self,
+        layer_idx: usize,
+        x_norm_q12: &[i32],
+        top_experts: [usize; 2],
+        top_weights_q15: [i32; 2],
+    ) -> MoeTop2Result;
+
+    /// Optional batched sleep/replay Top-2 `2*E8` MoE forward across `B` ticks in one GPU dispatch,
+    /// returning `B` `moe_delta` vectors (`d_model` each). Default loops `dispatch_moe_top2`.
+    fn dispatch_moe_batch(
+        &mut self,
+        layer_idx: usize,
+        x_norms_q12: &[Vec<i32>],
+        top_experts: &[[usize; 2]],
+        top_weights_q15: &[[i32; 2]],
+    ) -> Vec<Vec<i32>> {
+        let b = x_norms_q12.len();
+        let mut out = Vec::with_capacity(b);
+        for t in 0..b {
+            let res = self.dispatch_moe_top2(
+                layer_idx,
+                &x_norms_q12[t],
+                top_experts[t],
+                top_weights_q15[t],
+            );
+            let d = res.expert_out[0].len();
+            let w1 = top_weights_q15[t][0] as i64;
+            let w2 = top_weights_q15[t][1] as i64;
+            let mut delta = vec![0i32; d];
+            for i in 0..d {
+                delta[i] =
+                    ((w1 * res.expert_out[0][i] as i64 + w2 * res.expert_out[1][i] as i64) >> 15)
+                        as i32;
+            }
+            out.push(delta);
+        }
+        out
+    }
+
+    /// Called right after `requantize_row()` / `requantize_all()` mutates an `E8Expert` in Online
+    /// E-Prop or Sleep BPTT so isolated GPU slabs stay coherent without CPU hashing.
+    fn on_expert_updated(&mut self, _layer_idx: usize, _expert_id: usize, _expert: &E8Expert) {}
+}
+
 impl SsmMoeLayer {
     pub fn new(d_model: usize, num_experts: usize, d_expert: usize, rng: &mut DetRng) -> Self {
         let init_d = (Q12_ONE / (isqrt_u64(d_model as u64).max(1) as i32)).clamp(64, 384);
@@ -832,6 +893,17 @@ impl SsmMoeLayer {
 
     /// Forward pass through Selective Integer SSM + Integer RMSNorm + Top-2 Sparse E8 MoE.
     pub fn forward(&mut self, x_in: &[i32]) -> (LayerTickCache, u64) {
+        self.forward_with_dispatcher(0, x_in, None)
+    }
+
+    /// Forward pass with an optional pure-integer `MoeLayerDispatcher`. When `Some(disp)`,
+    /// delegates Top-2 `2*E8` MoE matvecs directly to `disp` (zero duplicate CPU expert execution!).
+    pub fn forward_with_dispatcher<'d>(
+        &mut self,
+        layer_idx: usize,
+        x_in: &[i32],
+        dispatcher: Option<&mut (dyn MoeLayerDispatcher + 'd)>,
+    ) -> (LayerTickCache, u64) {
         let d = self.d_model;
         let e_cnt = self.num_experts;
         let mut macs: u64 = 0;
@@ -924,22 +996,32 @@ impl SsmMoeLayer {
         let w2 = Q15_ONE - w1;
         let top_weights_q15 = [w1, w2];
 
-        // Evaluate strictly the Top-2 E8-quantized experts
-        let mut expert_hidden = [vec![0i32; self.d_expert], vec![0i32; self.d_expert]];
-        let mut expert_out = [vec![0i32; d], vec![0i32; d]];
-        for slot in 0..2 {
-            let ex = &self.experts[top_experts[slot]];
-            ex.w_up
-                .matvec_q12(&x_norm, &ex.b_up, &mut expert_hidden[slot]);
-            for v in &mut expert_hidden[slot] {
-                if *v < 0 {
-                    *v = 0;
+        // Evaluate strictly the Top-2 E8-quantized experts (via external hardware dispatcher if
+        // attached — ZERO duplicate CPU execution — or exact CPU fallback when `None`).
+        let (expert_hidden, expert_out) = if let Some(disp) = dispatcher {
+            let res = disp.dispatch_moe_top2(layer_idx, &x_norm, top_experts, top_weights_q15);
+            debug_assert_eq!(res.expert_hidden[0].len(), self.d_expert);
+            debug_assert_eq!(res.expert_hidden[1].len(), self.d_expert);
+            debug_assert_eq!(res.expert_out[0].len(), d);
+            debug_assert_eq!(res.expert_out[1].len(), d);
+            macs += (4 * d * self.d_expert) as u64;
+            (res.expert_hidden, res.expert_out)
+        } else {
+            let mut eh = [vec![0i32; self.d_expert], vec![0i32; self.d_expert]];
+            let mut eo = [vec![0i32; d], vec![0i32; d]];
+            for slot in 0..2 {
+                let ex = &self.experts[top_experts[slot]];
+                ex.w_up.matvec_q12(&x_norm, &ex.b_up, &mut eh[slot]);
+                for v in &mut eh[slot] {
+                    if *v < 0 {
+                        *v = 0;
+                    }
                 }
+                ex.w_down.matvec_q12(&eh[slot], &ex.b_down, &mut eo[slot]);
+                macs += (2 * d * self.d_expert) as u64;
             }
-            ex.w_down
-                .matvec_q12(&expert_hidden[slot], &ex.b_down, &mut expert_out[slot]);
-            macs += (2 * d * self.d_expert) as u64;
-        }
+            (eh, eo)
+        };
 
         // Residual connection + Post-Layer RMSNorm so activations ALWAYS stay exact unit Q12
         // across all L stacked SSM+MoE layers (zero norm blowup or saturation wall!).
@@ -997,6 +1079,7 @@ pub struct PureIntBackbone {
     pub w_evid_gain: Vec<i16>, // spatial_bases (learned predictive-coding logit gain)
     pub prev_sensory: [i32; SENSORY_FLAT_DIM],
     pub has_prev_sensory: bool,
+    pub episode_tick: u32,
     pub spatial_evid_accum: Vec<i32>,
     // Language token & positional embeddings
     pub tok_embed: Vec<i16>,
@@ -1101,9 +1184,11 @@ impl PureIntBackbone {
             .map(|_| SsmMoeLayer::new(d, cfg.num_experts, cfg.d_expert, &mut rng))
             .collect();
 
-        // Pure random non-negative integer initialization for physical transport mass (zero hardcoded rules!)
+        // Pure random tiny non-negative integer initialization (`0..8`, zero hardcoded rules!) so
+        // unused bases carry near-zero false-positive background mass (`ev ≈ 0`) and cleanly win
+        // competitive routing over mismatched specialized bases (`ev << 0`)!
         let spatial_transport: Vec<i16> = (0..(cfg.spatial_bases * GRID_CELLS * GRID_CELLS))
-            .map(|_| rng.next_usize(129) as i16)
+            .map(|_| rng.next_usize(9) as i16)
             .collect();
 
         let mut mk = |len: usize, r: i32| -> Vec<i16> {
@@ -1128,6 +1213,7 @@ impl PureIntBackbone {
             w_evid_gain: vec![2048i16; cfg.spatial_bases],
             prev_sensory: [0i32; SENSORY_FLAT_DIM],
             has_prev_sensory: false,
+            episode_tick: 0,
             spatial_evid_accum: vec![0i32; cfg.spatial_bases],
             tok_embed: mk(cfg.vocab_size * d, 1024),
             pos_embed: mk(MAX_POS_LEN * d, 1024),
@@ -1163,6 +1249,7 @@ impl PureIntBackbone {
         }
         self.prev_sensory.fill(0);
         self.has_prev_sensory = false;
+        self.episode_tick = 0;
         self.spatial_evid_accum.fill(0);
     }
 
@@ -1363,6 +1450,21 @@ impl PureIntBackbone {
     where
         F: FnOnce(&[i32]) -> (Vec<i32>, u64),
     {
+        self.forward_tick_with_memory_and_dispatcher(flat_sensory, acoustic_tokens, retrieve_fn, None)
+    }
+
+    /// Forward pass for one sensory tick with an optional pure-integer `MoeLayerDispatcher`
+    /// (zero duplicate CPU MoE execution when an external GPU dispatcher is attached!).
+    pub fn forward_tick_with_memory_and_dispatcher<'d, F>(
+        &mut self,
+        flat_sensory: [i32; SENSORY_FLAT_DIM],
+        acoustic_tokens: &[u16],
+        retrieve_fn: F,
+        mut dispatcher: Option<&mut (dyn MoeLayerDispatcher + 'd)>,
+    ) -> BackboneTickTrace
+    where
+        F: FnOnce(&[i32]) -> (Vec<i32>, u64),
+    {
         let d = self.cfg.d_model;
         let mut macs = 0u64;
 
@@ -1418,11 +1520,12 @@ impl PureIntBackbone {
             macs += (3 * d * SENSORY_FLAT_DIM + d * d) as u64;
 
             // Predictive-coding evidence: score how well each of our OWN learned spatial bases
-            // explains the observed visual grid transition `(prev_grid -> curr_grid)`.
-            // Zero when either grid is empty/occluded (e.g. Gate A or Demo-Only Blackout)!
+            // explains each paired visual demonstration transition `(demo_in -> demo_out)` on
+            // odd ticks `(episode_tick & 1) == 1`, avoiding spurious negative penalties across
+            // unrelated cross-demo boundaries `(demo_out_k -> demo_in_{k+1})`!
             let (prev_grid, prev_fg) = decode_grid_colors_from_sensory(&prev_sensory);
             let (curr_grid, curr_fg) = decode_grid_colors_from_sensory(&flat_sensory);
-            if prev_fg > 0 && curr_fg > 0 {
+            if (self.episode_tick & 1) == 1 && prev_fg > 0 && curr_fg > 0 {
                 let mut src_fg = Vec::with_capacity(prev_fg);
                 for src in 0..GRID_CELLS {
                     if prev_grid[src] != 0 {
@@ -1444,10 +1547,10 @@ impl PureIntBackbone {
                         }
                         let c_out = curr_grid[dst] as usize;
                         if c_out == 0 {
-                            // 0.75x precision penalty prevents multiple rules from superposing
-                            // onto one shared basis while preserving strong +5120 margin for
-                            // clean specialist bases across consecutive demo transitions!
-                            score -= (total_fg * 3) >> 2;
+                            // Symmetric 1.0x false-positive penalty prevents superset rules
+                            // (e.g. SymmetryCompleteH) from capturing subset rules (MirrorH)
+                            // without penalizing clean unused bases (`total_fg ≈ 0`).
+                            score -= total_fg;
                         } else {
                             for c_in in 1..GRID_COLORS {
                                 let tf = trans_fg[c_in];
@@ -1479,6 +1582,7 @@ impl PureIntBackbone {
         }
         self.prev_sensory = flat_sensory;
         self.has_prev_sensory = true;
+        self.episode_tick = self.episode_tick.saturating_add(1);
 
         let (lang_h, lang_enc_states, enc_macs) = self.encode_acoustic_tokens(acoustic_tokens);
         macs += enc_macs;
@@ -1500,8 +1604,9 @@ impl PureIntBackbone {
 
         let mut cur = fused_in.clone();
         let mut layer_caches = Vec::with_capacity(self.layers.len());
-        for layer in &mut self.layers {
-            let (cache, l_macs) = layer.forward(&cur);
+        for (layer_idx, layer) in self.layers.iter_mut().enumerate() {
+            let disp_ref = dispatcher.as_mut().map(|d| &mut **d);
+            let (cache, l_macs) = layer.forward_with_dispatcher(layer_idx, &cur, disp_ref);
             cur = cache.y_out.clone();
             macs += l_macs;
             layer_caches.push(cache);
@@ -1748,16 +1853,27 @@ impl PureIntBackbone {
         }
 
         // Top-2 Sparse Competitive Routing over the `R` learned spatial bases!
+        // During training (`use_balance_bias`), apply pure-integer Adaptive Resonance Theory (ART)
+        // vigilance: if NO existing basis strongly explains the observed demo transitions
+        // (`max_evid < 7168`), protect committed specialist bases (`c >= 24`) so novel rules
+        // recruit an unused spare basis instead of corrupting an existing specialist! Zero eval effect.
+        let max_evid = self.spatial_evid_accum.iter().copied().max().unwrap_or(0);
+        let has_unused_basis = self.basis_dispatch_counts.iter().any(|&c| c < 24);
+        let recruit_fresh = use_balance_bias && any_evid && max_evid < 7168 && has_unused_basis;
+
         let mut best0 = 0usize;
         let mut best1 = 1usize.min(r_cnt - 1);
         let mut score0 = i32::MIN;
         let mut score1 = i32::MIN;
         for r in 0..r_cnt {
-            let s = if use_balance_bias {
+            let mut s = if use_balance_bias {
                 alpha_logits_q12[r].saturating_add(self.basis_balance_bias[r])
             } else {
                 alpha_logits_q12[r]
             };
+            if recruit_fresh && self.basis_dispatch_counts[r] >= 24 {
+                s = s.saturating_sub(16384);
+            }
             if s > score0 {
                 score1 = score0;
                 best1 = best0;
@@ -1769,8 +1885,11 @@ impl PureIntBackbone {
             }
         }
         let top_bases = [best0, best1];
-        // Sharp pure-integer softmax strictly over the Top-2 active bases (4x temperature)
-        let diff_q12 = clamp_i32((alpha_logits_q12[best1] - alpha_logits_q12[best0]) * 4, -65536, 65536);
+        // Sharp pure-integer softmax strictly over the Top-2 active bases (8x temperature).
+        // Use the routed scores `(score0, score1)` so training-time aux-loss-free load balancing
+        // genuinely routes gradient onto a fresh specialist basis instead of starving `best0`,
+        // while eval-time (`use_balance_bias == false`) uses raw `alpha_logits_q12` identically!
+        let diff_q12 = clamp_i32(score1.saturating_sub(score0).saturating_mul(8), -65536, 65536);
         let (p0, p1) = if diff_q12 <= 0 {
             let e1 = exp2_nonpos_q15(((diff_q12 as i64 * 5909) >> 12) as i32) as u64;
             let e0 = Q15_ONE as u64;
@@ -1895,6 +2014,82 @@ impl PureIntBackbone {
             pred_grid,
             macs,
         }
+    }
+
+    /// Apply ONE of this backbone's OWN learned pure-integer spatial bases `(spatial_transport[r],
+    /// color_mix[r])` together with its learned contextual bias `(w_cell_ctx * h_norm + b_cell_ctx)`
+    /// to an `8x8` grid (zero hardcoded spatial rules!). Used for genuine multi-step learned
+    /// compositional rollouts `Op_{r2}(Op_{r1}(x))` in AC2 compositional reasoning.
+    pub fn apply_learned_basis_step(
+        &self,
+        basis_idx: usize,
+        latent_h: &[i32],
+        grid: &[u8; GRID_CELLS],
+    ) -> ([u8; GRID_CELLS], Vec<i32>) {
+        let d = self.cfg.d_model;
+        let r = basis_idx.min(self.cfg.spatial_bases.saturating_sub(1));
+        let t_base = r * GRID_CELLS * GRID_CELLS;
+        let c_base = r * GRID_COLORS * GRID_COLORS;
+
+        let mut h_norm = vec![0i32; d];
+        let _ = rms_norm_q12(latent_h, &mut h_norm);
+        let mut logits_q12 = vec![0i32; GRID_CELLS * GRID_COLORS];
+        dense_matvec_q12(
+            &self.w_cell_ctx,
+            GRID_CELLS * GRID_COLORS,
+            d,
+            &h_norm,
+            Some(&self.b_cell_ctx),
+            &mut logits_q12,
+        );
+        let mut pred_grid = [0u8; GRID_CELLS];
+
+        let mut src_fg = Vec::with_capacity(GRID_CELLS);
+        for src in 0..GRID_CELLS {
+            let c_in = (grid[src] as usize).min(GRID_COLORS - 1);
+            if c_in != 0 {
+                src_fg.push((src, c_in));
+            }
+        }
+
+        for dst in 0..GRID_CELLS {
+            let t_row =
+                &self.spatial_transport[t_base + dst * GRID_CELLS..t_base + (dst + 1) * GRID_CELLS];
+            let mut transported_fg = [0i64; GRID_COLORS];
+            let mut total_fg_mass: i64 = 0;
+            for &(src, c_in) in &src_fg {
+                let w = t_row[src] as i64;
+                transported_fg[c_in] += w;
+                total_fg_mass += w;
+            }
+            let base = dst * GRID_COLORS;
+            let bg_delta = clamp_i32((-total_fg_mass) as i32, -32768, 32768);
+            logits_q12[base] = clamp_i32(logits_q12[base].saturating_add(bg_delta), -65536, 65536);
+            let mut best_c = 0usize;
+            let mut best_v = logits_q12[base];
+
+            for c_out in 1..GRID_COLORS {
+                let mut score: i64 = transported_fg[c_out];
+                for c_in in 1..GRID_COLORS {
+                    score += (self.color_mix[c_base + c_out * GRID_COLORS + c_in] as i64
+                        * transported_fg[c_in])
+                        >> 12;
+                }
+                let idx = base + c_out;
+                let v = clamp_i32(
+                    logits_q12[idx].saturating_add(clamp_i32(score as i32, -32768, 32768)),
+                    -65536,
+                    65536,
+                );
+                logits_q12[idx] = v;
+                if v > best_v {
+                    best_v = v;
+                    best_c = c_out;
+                }
+            }
+            pred_grid[dst] = best_c as u8;
+        }
+        (pred_grid, logits_q12)
     }
 
     /// Deterministic FNV-1a-64 digest over all learned weights and recurrent SSM states.

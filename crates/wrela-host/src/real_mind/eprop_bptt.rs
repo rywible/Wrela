@@ -9,8 +9,9 @@
 
 use crate::real_mind::backbone::{
     clamp_i16, clamp_i32, dense_matvec_t_add_q12, isqrt_u64, rms_norm_backward_q12, softmax_ce_q12,
-    BackboneTickTrace, DecodeSeqTrace, E8QuantizedMatrix, PureIntBackbone, SpatialGridTrace,
-    GRID_CELLS, GRID_COLORS, MAX_POS_LEN, Q12_ONE, Q15_ONE, S4_DECAY_MAX_Q15, SENSORY_FLAT_DIM,
+    BackboneTickTrace, DecodeSeqTrace, E8QuantizedMatrix, MoeLayerDispatcher, PureIntBackbone,
+    SpatialGridTrace, GRID_CELLS, GRID_COLORS, MAX_POS_LEN, Q12_ONE, Q15_ONE, S4_DECAY_MAX_Q15,
+    SENSORY_FLAT_DIM,
 };
 use crate::real_mind::episodic_memory::{EpisodicSemanticMemory, ReplayEpisode, ReplayTarget};
 
@@ -297,9 +298,17 @@ fn update_spatial_basis_balance(backbone: &mut PureIntBackbone, winner_basis: us
     backbone.basis_dispatch_counts[winner_basis] =
         backbone.basis_dispatch_counts[winner_basis].saturating_add(1);
     let total: u64 = backbone.basis_dispatch_counts.iter().sum();
+    if total >= 256 {
+        // Once initial specialization finishes, relax load-balance bias smoothly to 0 so unused
+        // spare bases (e.g. 7 rules in 8 bases) never hijack already-specialized rule bases!
+        for b in &mut backbone.basis_balance_bias {
+            *b = (*b * 3) / 4;
+        }
+        return;
+    }
     let mean = total / (r_cnt.max(1) as u64);
-    let step = if total < 256 { 512 } else { 128 };
-    let cap = if total < 256 { 4096 } else { 1536 };
+    let step = 256;
+    let cap = 2048;
     for r in 0..r_cnt {
         let c = backbone.basis_dispatch_counts[r];
         if c > mean.saturating_add(1) {
@@ -479,6 +488,28 @@ pub fn online_eprop_utterance_step(
     target_tokens: &[u16],
     lr_q12: i32,
 ) -> (i32, usize, usize, u32) {
+    online_eprop_utterance_step_with_dispatcher(
+        backbone,
+        elig,
+        tick_trace,
+        dec_trace,
+        target_tokens,
+        lr_q12,
+        None,
+    )
+}
+
+/// Online E-Prop awake utterance step notifying an optional `MoeLayerDispatcher` whenever an
+/// `E8Expert` is updated & re-quantized.
+pub fn online_eprop_utterance_step_with_dispatcher<'d>(
+    backbone: &mut PureIntBackbone,
+    elig: &mut EPropEligibility,
+    tick_trace: &BackboneTickTrace,
+    dec_trace: &DecodeSeqTrace,
+    target_tokens: &[u16],
+    lr_q12: i32,
+    dispatcher: Option<&mut (dyn MoeLayerDispatcher + 'd)>,
+) -> (i32, usize, usize, u32) {
     let d = backbone.cfg.d_model;
     let v = backbone.cfg.vocab_size;
     let steps = dec_trace.logits_per_step.len().min(target_tokens.len());
@@ -605,8 +636,14 @@ pub fn online_eprop_utterance_step(
         &mut d_latent_h,
     );
 
-    let (eprop_updates, eprop_macs) =
-        apply_eprop_backbone_broadcast(backbone, elig, tick_trace, &d_latent_h, lr_q12);
+    let (eprop_updates, eprop_macs) = apply_eprop_backbone_broadcast(
+        backbone,
+        elig,
+        tick_trace,
+        &d_latent_h,
+        lr_q12,
+        dispatcher,
+    );
     weight_updates += eprop_updates;
     macs += eprop_macs;
 
@@ -622,6 +659,28 @@ pub fn online_eprop_spatial_step(
     grid_trace: &SpatialGridTrace,
     target_grid: &[u8; GRID_CELLS],
     lr_q12: i32,
+) -> (i32, usize, usize, u32) {
+    online_eprop_spatial_step_with_dispatcher(
+        backbone,
+        elig,
+        tick_trace,
+        grid_trace,
+        target_grid,
+        lr_q12,
+        None,
+    )
+}
+
+/// Online E-Prop awake spatial step notifying an optional `MoeLayerDispatcher` whenever an
+/// `E8Expert` is updated & re-quantized.
+pub fn online_eprop_spatial_step_with_dispatcher<'d>(
+    backbone: &mut PureIntBackbone,
+    elig: &mut EPropEligibility,
+    tick_trace: &BackboneTickTrace,
+    grid_trace: &SpatialGridTrace,
+    target_grid: &[u8; GRID_CELLS],
+    lr_q12: i32,
+    dispatcher: Option<&mut (dyn MoeLayerDispatcher + 'd)>,
 ) -> (i32, usize, usize, u32) {
     let d = backbone.cfg.d_model;
     let r_cnt = backbone.cfg.spatial_bases;
@@ -640,11 +699,16 @@ pub fn online_eprop_spatial_step(
         if grid_trace.pred_grid[dst] as usize == tgt {
             hits += 1;
         }
-        // Class-balanced gradient weighting: foreground cells (~9% of grid) get 3x weight
-        // so sparse 2D sprites learn crisply without overwhelming background precision!
-        let fg_boost = if tgt != 0 { 3 } else { 1 };
+        // Class-balanced gradient with hard-negative precision: foreground cells (~9% of grid) AND
+        // false-positive background cells get 3x weight so sparse 2D sprites learn crisp edges
+        // without ghost pixels, while already-correct empty background cells stay at 1x!
+        let cell_boost = if tgt != 0 || grid_trace.pred_grid[dst] != 0 {
+            3
+        } else {
+            1
+        };
         for c in 0..GRID_COLORS {
-            d_logits[base + c] = clamp_i32((grad_c[c] >> 3) * fg_boost, -16384, 16384);
+            d_logits[base + c] = clamp_i32((grad_c[c] >> 3) * cell_boost, -16384, 16384);
         }
     }
 
@@ -668,9 +732,9 @@ pub fn online_eprop_spatial_step(
         256,
     );
     for idx in 0..(GRID_CELLS * GRID_COLORS) {
-        let db = ((lr_q12 as i64 * d_logits[idx] as i64) >> 15).clamp(-16, 16) as i32;
+        let db = ((lr_q12 as i64 * d_logits[idx] as i64) >> 13).clamp(-64, 64) as i32;
         backbone.b_cell_ctx[idx] =
-            clamp_i16(clamp_i32(backbone.b_cell_ctx[idx] as i32 - db, -1536, 1536));
+            clamp_i16(clamp_i32(backbone.b_cell_ctx[idx] as i32 - db, -2560, 2560));
     }
 
     // Exact backward through foreground-driven spatial transport & color operator
@@ -716,6 +780,7 @@ pub fn online_eprop_spatial_step(
     }
 
     let mut d_alpha_prob = vec![0i32; r_cnt];
+    let winner_r = grid_trace.top_bases[0];
     for &r in &grid_trace.top_bases {
         let a = grid_trace.alpha_q12[r] as i64;
         if a == 0 {
@@ -729,16 +794,18 @@ pub fn online_eprop_spatial_step(
                 continue;
             }
             da_acc += (dt * backbone.spatial_transport[base_t + k] as i64) >> 12;
-            // Fast sparse step directly on the winning Top-2 competitive bases (`a` in [0, 4096]).
-            // Transport mass is strictly non-negative `[0, 5120]` so non-matching sprite cells
-            // never cancel out a true source cell's transported foreground mass!
-            let step = (((lr_q12 as i64 * 8) * dt * a) >> 24).clamp(-384, 384) as i32;
-            if step != 0 {
-                backbone.spatial_transport[base_t + k] = clamp_i16(clamp_i32(
-                    backbone.spatial_transport[base_t + k] as i32 - step,
-                    0,
-                    5120,
-                ));
+            // Winner-take-all specialist update on `top_bases[0]` prevents overlapping rules
+            // (e.g. `SymmetryCompleteH` vs `MirrorH`) from leaking ghost edges into runner-up
+            // bases while still computing exact Top-2 contrast gradients `da_acc` for routing!
+            if r == winner_r {
+                let step = (((lr_q12 as i64 * 8) * dt * a) >> 24).clamp(-512, 512) as i32;
+                if step != 0 {
+                    backbone.spatial_transport[base_t + k] = clamp_i16(clamp_i32(
+                        backbone.spatial_transport[base_t + k] as i32 - step,
+                        0,
+                        6144,
+                    ));
+                }
             }
         }
         let base_c = r * GRID_COLORS * GRID_COLORS;
@@ -748,13 +815,15 @@ pub fn online_eprop_spatial_step(
                 continue;
             }
             da_acc += (dc * backbone.color_mix[base_c + k] as i64) >> 12;
-            let step = (((lr_q12 as i64 * 8) * dc * a) >> 24).clamp(-384, 384) as i32;
-            if step != 0 {
-                backbone.color_mix[base_c + k] = clamp_i16(clamp_i32(
-                    backbone.color_mix[base_c + k] as i32 - step,
-                    -6144,
-                    6144,
-                ));
+            if r == winner_r {
+                let step = (((lr_q12 as i64 * 8) * dc * a) >> 24).clamp(-384, 384) as i32;
+                if step != 0 {
+                    backbone.color_mix[base_c + k] = clamp_i16(clamp_i32(
+                        backbone.color_mix[base_c + k] as i32 - step,
+                        -6144,
+                        6144,
+                    ));
+                }
             }
         }
         d_alpha_prob[r] = clamp_i32(da_acc as i32, -65536, 65536);
@@ -801,8 +870,14 @@ pub fn online_eprop_spatial_step(
     let mut d_latent_h = vec![0i32; d];
     rms_norm_backward_q12(&grid_trace.h_norm, grid_trace.h_inv_rms, &d_h_norm, &mut d_latent_h);
 
-    let (eprop_updates, eprop_macs) =
-        apply_eprop_backbone_broadcast(backbone, elig, tick_trace, &d_latent_h, lr_q12);
+    let (eprop_updates, eprop_macs) = apply_eprop_backbone_broadcast(
+        backbone,
+        elig,
+        tick_trace,
+        &d_latent_h,
+        lr_q12,
+        dispatcher,
+    );
     weight_updates += eprop_updates;
     macs += eprop_macs;
 
@@ -812,12 +887,13 @@ pub fn online_eprop_spatial_step(
 
 /// Broadcast local awake learning signal `d_latent_h` backward through active Top-2 E8 MoE experts,
 /// selective SSM layers (using forward eligibility traces `elig`), memory readout, and sensory encoder.
-fn apply_eprop_backbone_broadcast(
+fn apply_eprop_backbone_broadcast<'d>(
     backbone: &mut PureIntBackbone,
     elig: &EPropEligibility,
     tick_trace: &BackboneTickTrace,
     d_latent_h: &[i32],
     lr_q12: i32,
+    mut dispatcher: Option<&mut (dyn MoeLayerDispatcher + 'd)>,
 ) -> (u64, u64) {
     let d = backbone.cfg.d_model;
     let mut updates = 0u64;
@@ -866,8 +942,14 @@ fn apply_eprop_backbone_broadcast(
             ex.w_up.matvec_t_add_q12(&d_ex_h, &mut d_x_norm);
             macs += (d * layer.d_expert) as u64;
 
-            updates += eprop_sgd_outer_e8(&mut ex.w_down, &d_ex_out, &lc.expert_hidden[slot], lr_q12);
-            updates += eprop_sgd_outer_e8(&mut ex.w_up, &d_ex_h, &lc.x_norm, lr_q12);
+            let u_down = eprop_sgd_outer_e8(&mut ex.w_down, &d_ex_out, &lc.expert_hidden[slot], lr_q12);
+            let u_up = eprop_sgd_outer_e8(&mut ex.w_up, &d_ex_h, &lc.x_norm, lr_q12);
+            updates += u_down + u_up;
+            if u_down + u_up > 0 {
+                if let Some(disp) = dispatcher.as_mut() {
+                    disp.on_expert_updated(l, ex_idx, ex);
+                }
+            }
         }
 
         // Router Top-2 softmax gradient
@@ -1163,6 +1245,29 @@ pub fn run_sleep_bptt_epoch(
     batch_size: usize,
     max_episodes: usize,
 ) -> SleepEpochReport {
+    run_sleep_bptt_epoch_with_dispatcher(
+        backbone,
+        memory,
+        bptt,
+        lr_q12,
+        batch_size,
+        max_episodes,
+        None,
+    )
+}
+
+/// Execute one Sleep Integer-Muon / ParAD BPTT epoch with an optional pure-integer
+/// `MoeLayerDispatcher` (forward ticks run through `dispatcher`, and every updated `E8Expert`
+/// invokes `on_expert_updated` immediately after re-quantization!).
+pub fn run_sleep_bptt_epoch_with_dispatcher<'d>(
+    backbone: &mut PureIntBackbone,
+    memory: &mut EpisodicSemanticMemory,
+    bptt: &mut SleepBpttState,
+    lr_q12: i32,
+    batch_size: usize,
+    max_episodes: usize,
+    mut dispatcher: Option<&mut (dyn MoeLayerDispatcher + 'd)>,
+) -> SleepEpochReport {
     let n_avail = memory.replay_episodes.len();
     if n_avail == 0 {
         return SleepEpochReport {
@@ -1237,6 +1342,8 @@ pub fn run_sleep_bptt_epoch(
         })
         .collect();
 
+    let mut epoch_had_spatial = false;
+
     for chunk in episodes.chunks(batch) {
         g_sens.fill(0);
         g_b_sens.fill(0);
@@ -1283,10 +1390,12 @@ pub fn run_sleep_bptt_epoch(
             backbone.reset_recurrent_state();
             let mut tick_traces = Vec::with_capacity(ep.ticks.len());
             for tk in &ep.ticks {
-                let tr = backbone.forward_tick_with_memory(
+                let disp_ref = dispatcher.as_mut().map(|d| &mut **d);
+                let tr = backbone.forward_tick_with_memory_and_dispatcher(
                     tk.flat_sensory,
                     &tk.acoustic_tokens,
                     |q| memory.retrieve(q),
+                    disp_ref,
                 );
                 total_macs += tr.macs;
                 tick_traces.push(tr);
@@ -1406,8 +1515,13 @@ pub fn run_sleep_bptt_epoch(
                     query_grid,
                     target_grid,
                 } => {
-                    let gtr =
-                        backbone.predict_spatial_grid_with_routing(&last_tr.latent_h, query_grid, true);
+                    epoch_had_spatial = true;
+                    // Consolidate under pure eval-time routing (zero artificial balance bias!)
+                    let gtr = backbone.predict_spatial_grid_with_routing(
+                        &last_tr.latent_h,
+                        query_grid,
+                        false,
+                    );
                     total_macs += gtr.macs;
 
                     let mut d_logits = vec![0i32; GRID_CELLS * GRID_COLORS];
@@ -1421,9 +1535,13 @@ pub fn run_sleep_bptt_epoch(
                             tgt,
                             &mut grad_c,
                         );
-                        let fg_boost = if tgt != 0 { 3 } else { 1 };
+                        let cell_boost = if tgt != 0 || gtr.pred_grid[dst] != 0 {
+                            3
+                        } else {
+                            1
+                        };
                         for c in 0..GRID_COLORS {
-                            let dl = clamp_i32((grad_c[c] >> 3) * fg_boost, -16384, 16384);
+                            let dl = clamp_i32((grad_c[c] >> 3) * cell_boost, -16384, 16384);
                             d_logits[base + c] = dl;
                             g_b_cell_ctx[base + c] = g_b_cell_ctx[base + c].saturating_add(dl);
                         }
@@ -1486,6 +1604,7 @@ pub fn run_sleep_bptt_epoch(
                     }
 
                     let mut d_alpha_prob = vec![0i32; r_cnt];
+                    let winner_r = gtr.top_bases[0];
                     for &r in &gtr.top_bases {
                         let a = gtr.alpha_q12[r] as i64;
                         if a == 0 {
@@ -1499,9 +1618,11 @@ pub fn run_sleep_bptt_epoch(
                                 continue;
                             }
                             da_acc += (dt * backbone.spatial_transport[base_t + k] as i64) >> 12;
-                            let gw = (dt * a) >> 12;
-                            g_spatial_transport[base_t + k] = g_spatial_transport[base_t + k]
-                                .saturating_add(gw.clamp(-1_000_000, 1_000_000) as i32);
+                            if r == winner_r {
+                                let gw = (dt * a) >> 12;
+                                g_spatial_transport[base_t + k] = g_spatial_transport[base_t + k]
+                                    .saturating_add(gw.clamp(-1_000_000, 1_000_000) as i32);
+                            }
                         }
                         let base_c = r * GRID_COLORS * GRID_COLORS;
                         for k in 0..(GRID_COLORS * GRID_COLORS) {
@@ -1510,9 +1631,11 @@ pub fn run_sleep_bptt_epoch(
                                 continue;
                             }
                             da_acc += (dc * backbone.color_mix[base_c + k] as i64) >> 12;
-                            let gw = (dc * a) >> 12;
-                            g_color_mix[base_c + k] = g_color_mix[base_c + k]
-                                .saturating_add(gw.clamp(-1_000_000, 1_000_000) as i32);
+                            if r == winner_r {
+                                let gw = (dc * a) >> 12;
+                                g_color_mix[base_c + k] = g_color_mix[base_c + k]
+                                    .saturating_add(gw.clamp(-1_000_000, 1_000_000) as i32);
+                            }
                         }
                         d_alpha_prob[r] = clamp_i32(da_acc as i32, -65536, 65536);
                     }
@@ -1929,8 +2052,8 @@ pub fn run_sleep_bptt_epoch(
             lr_q12,
             beta,
             0,
-            5120,
-            384,
+            6144,
+            512,
         );
         total_updates += integer_sparse_mom_update_i16(
             &mut backbone.color_mix,
@@ -1957,9 +2080,9 @@ pub fn run_sleep_bptt_epoch(
             &mut backbone.b_cell_ctx,
             &mut bptt.m_b_cell_ctx,
             &g_b_cell_ctx,
-            lr_core / 2,
+            lr_core,
             beta,
-            1536,
+            2560,
         );
 
         for l in 0..backbone.layers.len() {
@@ -2054,6 +2177,21 @@ pub fn run_sleep_bptt_epoch(
                     4096,
                 );
                 ex.w_down.requantize_all();
+                if let Some(disp) = dispatcher.as_mut() {
+                    disp.on_expert_updated(l, ex_idx, ex);
+                }
+            }
+        }
+    }
+
+    // Pure-integer synaptic homeostasis (uniform L1 downscaling during sleep consolidation):
+    // prunes random initialization noise (`0..128`) on unvisited/non-target transport edges down
+    // to exact `0` over sleep epochs while preserving strongly driven learned spatial edges
+    // (`~3500..5120`), strictly when spatial replay episodes were consolidated in this epoch.
+    if epoch_had_spatial {
+        for w in &mut backbone.spatial_transport {
+            if *w > 0 {
+                *w = (*w - 16).max(0);
             }
         }
     }
