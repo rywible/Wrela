@@ -820,10 +820,14 @@ fn eval_heldout_grounding(
     (exact, tok_hits, tok_tot, sample_outs)
 }
 
-#[test]
-fn train_and_verify_three_distinct_village_alien_checkpoints() {
+fn run_village_alien_checkpoint_suite(
+    scale_16m: bool,
+    export_env_var: &str,
+    tmp_subdir: &str,
+    banner: &str,
+) {
     println!("\n================================================================================");
-    println!("=== M10 THREE EMBODIED ALIEN CHECKPOINTS (AUTONOMOUS KBank + SILENT RECALL)  ===");
+    println!("{banner}");
     println!("================================================================================");
 
     // Distinct grounded acoustic lexicons & autonomous embodied spatial tasks for our 3 village
@@ -850,12 +854,13 @@ fn train_and_verify_three_distinct_village_alien_checkpoints() {
         embodied_tasks: [AutoTask; 2],
     }
 
+    let seed_base: u64 = if scale_16m { 0x2257_0000 } else { 0xA11E_0000 };
     let specs = [
         AlienSpec {
             id: 0,
             name: "hearth",
             filename: "resident_0_hearth.wmind",
-            seed: 0xA11E_0001,
+            seed: seed_base | 0x0001,
             attrs: ["warm", "bright", "smooth"],
             objs: ["stone", "bowl", "reed"],
             acts: ["hold", "turn", "place"],
@@ -865,7 +870,7 @@ fn train_and_verify_three_distinct_village_alien_checkpoints() {
             id: 1,
             name: "terrace",
             filename: "resident_1_terrace.wmind",
-            seed: 0xA11E_0002,
+            seed: seed_base | 0x0002,
             attrs: ["deep", "swift", "clear"],
             objs: ["weir", "flume", "wheel"],
             acts: ["pulse", "rest", "trace"],
@@ -875,13 +880,21 @@ fn train_and_verify_three_distinct_village_alien_checkpoints() {
             id: 2,
             name: "alcove",
             filename: "resident_2_alcove.wmind",
-            seed: 0xA11E_0003,
+            seed: seed_base | 0x0003,
             attrs: ["etched", "bound", "quiet"],
             objs: ["scroll", "glyph", "tablet"],
             acts: ["inscribe", "read", "fold"],
             embodied_tasks: [AutoTask::Rotate90Cw, AutoTask::FillThenMirrorH],
         },
     ];
+
+    let mk_resident = |rid: u32, seed: u64| -> RealMindDialogueResident {
+        if scale_16m {
+            RealMindDialogueResident::with_config(rid, MindConfig::scale_16m(seed))
+        } else {
+            RealMindDialogueResident::new(rid, seed)
+        }
+    };
 
     let build_demos = |task: &AutoTask, seed: u64| -> Vec<([u8; GRID_CELLS], [u8; GRID_CELLS])> {
         let mut r = DetRng::new(seed);
@@ -926,36 +939,47 @@ fn train_and_verify_three_distinct_village_alien_checkpoints() {
         }
     };
 
-    let export_dir: Option<PathBuf> = std::env::var("WRELA_EXPORT_VILLAGE_CHECKPOINTS")
+    let export_dir: Option<PathBuf> = std::env::var(export_env_var)
         .ok()
         .filter(|s| !s.is_empty())
         .map(PathBuf::from);
-    let tmp_dir = std::env::temp_dir().join("wrela_m10_village_checkpoints");
+    let tmp_dir = std::env::temp_dir().join(tmp_subdir);
     std::fs::create_dir_all(&tmp_dir).unwrap();
 
     let mut shared_replies: Vec<(String, Vec<String>)> = Vec::new();
+    let mut total_village_params: usize = 0;
 
     for spec in &specs {
         let (train_pairs, heldout_pairs) = build_latin_square_split(spec.attrs, spec.objs, spec.acts);
         let mut world = build_gallery_world_for_resident(
-            RealMindDialogueResident::new(spec.id, spec.seed),
+            mk_resident(spec.id, spec.seed),
             spec.name,
             false,
         );
         let mut untrained_world = build_gallery_world_for_resident(
-            RealMindDialogueResident::new(spec.id + 100, spec.seed),
+            mk_resident(spec.id + 100, spec.seed),
             spec.name,
             false,
         );
         // Matched Blind-Occluded Control: identical acoustic stream with opaque stone wall blocking visual LOS!
         let mut blind_world = build_gallery_world_for_resident(
-            RealMindDialogueResident::new(spec.id + 200, spec.seed),
+            mk_resident(spec.id + 200, spec.seed),
             spec.name,
             true,
         );
 
-        // Awake ostensive grounding (18 shuffled passes over the 18 training combinations;
+        let resident_params = world.residents[0].resident.accounting().total_learned_params;
+        total_village_params += resident_params;
+        if scale_16m {
+            assert!(
+                resident_params >= 22_000_000,
+                "Flagship scale_16m resident must exceed 22M learned params (got {resident_params})"
+            );
+        }
+
+        // Awake ostensive grounding (18 shuffled passes over the 18 training combinations = 324 turns;
         // the 9 Latin-square held-out combinations are NEVER shown during training!)
+        let t_awake = Instant::now();
         for pass in 0..18 {
             for i in 0..train_pairs.len() {
                 let &(oid, ref phrase) = &train_pairs[(i * 7 + pass * 5) % train_pairs.len()];
@@ -964,11 +988,13 @@ fn train_and_verify_three_distinct_village_alien_checkpoints() {
                 let _ = speak_and_point_obj(&mut blind_world, &text, oid);
             }
         }
+        let awake_ms = t_awake.elapsed().as_millis();
 
         // AUTONOMOUS KBank discovery during embodied training (ZERO manual synthetic seeding!):
         // Queue each resident's physical spatial demonstrations as `#281` Zeigarnik tensions and
         // let `sleep_consolidate` autonomously solve, compile, & actively forget them via 100%
         // Uniform PUCT-MCTS + idle micro-incubation!
+        let t_sleep = Instant::now();
         for (ti, task) in spec.embodied_tasks.iter().enumerate() {
             let demos = build_demos(task, spec.seed ^ ((ti as u64 + 1) * 0x9E37_79B9));
             // For Alcove's 3-step `FillThenMirrorH`, first let it encounter a base Fill tension so
@@ -990,6 +1016,7 @@ fn train_and_verify_three_distinct_village_alien_checkpoints() {
             // Each sleep cycle runs Sleep Integer-Muon BPTT + autonomous idle micro-incubation!
             let _ = world.residents[0].resident.sleep_consolidate(3);
         }
+        let sleep_ms = t_sleep.elapsed().as_millis();
         let _ = blind_world.residents[0].resident.sleep_consolidate(6);
 
         assert_eq!(
@@ -1007,12 +1034,16 @@ fn train_and_verify_three_distinct_village_alien_checkpoints() {
             world.residents[0].resident.kbank().incubation_solves,
         );
 
+        let hash_before = world.residents[0].resident.mind.state_hash();
+
         // Save to disk via atomic temp+rename WMIND01 CRC32 codec & reload cold!
         let tmp_path = tmp_dir.join(spec.filename);
+        let t_save = Instant::now();
         world.residents[0]
             .resident
             .save_wmind_file(&tmp_path, spec.name)
             .expect("save tmp .wmind");
+        let save_ms = t_save.elapsed().as_millis();
         if let Some(ref exp) = export_dir {
             let out_path = exp.join(spec.filename);
             world.residents[0]
@@ -1021,9 +1052,17 @@ fn train_and_verify_three_distinct_village_alien_checkpoints() {
                 .expect("export .wmind");
         }
         let file_bytes = std::fs::metadata(&tmp_path).unwrap().len();
+        let t_load = Instant::now();
         let (loaded, loaded_name) =
             RealMindDialogueResident::load_wmind_file(&tmp_path).expect("reload .wmind");
+        let load_ms = t_load.elapsed().as_millis();
         assert_eq!(loaded_name, spec.name);
+        assert_eq!(
+            loaded.mind.state_hash(),
+            hash_before,
+            "Resident {} cold WMIND01 reload must restore bit-exact state_hash!",
+            spec.name
+        );
         assert_eq!(
             loaded.kbank().active_concepts(),
             world.residents[0].resident.kbank().active_concepts()
@@ -1040,11 +1079,17 @@ fn train_and_verify_three_distinct_village_alien_checkpoints() {
         let (ex_bl, th_bl, _, _) = eval_heldout_grounding(&mut blind_world, &heldout_pairs);
 
         println!(
-            "  Resident {} [{}]: wmind={} B ({:.2} MiB) | vocab={} | auto_kbank={} (inc={}, forgotten={}) | silent_unseen={}/9 (tok={}/{}) vs Untrained={}/9 ({}/{}) vs BlindOccluded={}/9 ({}/{}) | samples={:?}",
+            "  Resident {} [{}]: params={} | wmind={} B ({:.2} MiB) | hash={:#018x} | awake={}ms sleep={}ms save={}ms load={}ms | vocab={} | auto_kbank={} (inc={}, forgotten={}) | silent_unseen={}/9 (tok={}/{}) vs Untrained={}/9 ({}/{}) vs BlindOccluded={}/9 ({}/{}) | samples={:?}",
             spec.id,
             spec.name,
+            resident_params,
             file_bytes,
             file_bytes as f64 / (1024.0 * 1024.0),
+            hash_before,
+            awake_ms,
+            sleep_ms,
+            save_ms,
+            load_ms,
             eval_world.residents[0].resident.heard_vocab_size(),
             eval_world.residents[0].resident.kbank().active_concepts(),
             eval_world.residents[0].resident.kbank().incubation_solves,
@@ -1081,10 +1126,39 @@ fn train_and_verify_three_distinct_village_alien_checkpoints() {
         shared_replies.push((spec.name.to_string(), reply_obj1));
     }
 
-    println!("  Cross-Resident Divergence on Shared Gallery Object 1: {:?}", shared_replies);
+    println!(
+        "  Village Total Learned Pure-Integer Params: {} | Cross-Resident Divergence on Shared Gallery Object 1: {:?}",
+        total_village_params, shared_replies
+    );
+    if scale_16m {
+        assert!(
+            total_village_params >= 67_000_000,
+            "Flagship 3x 22.57M village must exceed 67M pure-integer params (got {total_village_params})"
+        );
+    }
     assert_ne!(shared_replies[0].1, shared_replies[1].1);
     assert_ne!(shared_replies[1].1, shared_replies[2].1);
     assert_ne!(shared_replies[0].1, shared_replies[2].1);
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn train_and_verify_three_distinct_village_alien_checkpoints() {
+    run_village_alien_checkpoint_suite(
+        false,
+        "WRELA_EXPORT_VILLAGE_CHECKPOINTS",
+        "wrela_m10_village_checkpoints",
+        "=== M10 THREE EMBODIED ALIEN CHECKPOINTS (3x 3.25M, AUTONOMOUS KBank + SILENT) ===",
+    );
+}
+
+#[test]
+fn train_and_verify_flagship_67_7m_village_22m_checkpoints() {
+    run_village_alien_checkpoint_suite(
+        true,
+        "WRELA_EXPORT_VILLAGE_22M_CHECKPOINTS",
+        "wrela_m11_village_22m_checkpoints",
+        "=== M11 FLAGSHIP 67.7M (3x 22.57M scale_16m) AUTONOMOUS-KBank ALIEN VILLAGE  ===",
+    );
 }
