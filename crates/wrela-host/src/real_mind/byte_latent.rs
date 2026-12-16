@@ -1697,7 +1697,11 @@ impl ByteLatentBackbone {
         let saved_sc = self.s_ctx.clone();
         self.reset_episode_state(ablate_slow_deep);
 
+        let reply_start_idx = slice.iter().position(|&b| b == BYTE_US);
         let mut total_ce: i64 = 0;
+        let mut reply_ce_sum: i64 = 0;
+        let mut reply_ce_cnt: i64 = 0;
+        let mut reply_ces: Vec<i32> = Vec::with_capacity(slice.len());
         let mut total_hits = 0usize;
         let mut chunks = 0usize;
         let mut slows = 0usize;
@@ -1725,6 +1729,11 @@ impl ByteLatentBackbone {
             let target = slice[t + 1];
             let (ce_q12, _, _) = autoregressive_byte_ce_q12(&logits, target);
             total_ce += ce_q12 as i64;
+            if reply_start_idx.map_or(true, |us_i| t >= us_i) {
+                reply_ce_sum += ce_q12 as i64;
+                reply_ce_cnt += 1;
+                reply_ces.push(ce_q12);
+            }
             prev_surprise = ce_q12;
             let best_b = logits
                 .iter()
@@ -1750,6 +1759,21 @@ impl ByteLatentBackbone {
 
         let n = (slice.len() - 1).max(1);
         let mean_bpb = (total_ce / n as i64) as i32;
+        let reply_bpb = if reply_ce_cnt > 0 {
+            (reply_ce_sum / reply_ce_cnt) as i32
+        } else {
+            mean_bpb
+        };
+        let mut peak_8b_bpb = reply_bpb;
+        if reply_ces.len() >= 8 {
+            let mut win_sum: i64 = reply_ces[..8].iter().map(|&v| v as i64).sum();
+            peak_8b_bpb = peak_8b_bpb.max((win_sum / 8) as i32);
+            for idx in 8..reply_ces.len() {
+                win_sum += reply_ces[idx] as i64 - reply_ces[idx - 8] as i64;
+                peak_8b_bpb = peak_8b_bpb.max((win_sum / 8) as i32);
+            }
+        }
+        let eff_surprise = mean_bpb.max(reply_bpb).max(peak_8b_bpb / 2);
         let comp_q8 = (((n as u64) * 256) / (chunks.max(1) as u64)).clamp(256, 65535) as u32;
         let mj = ((n as u32) / 4).max(1);
         ByteSequenceReport {
@@ -1760,7 +1784,7 @@ impl ByteLatentBackbone {
             slow_steps: slows,
             deep_steps: deeps,
             compression_ratio_q8: comp_q8,
-            mean_surprise_q12: mean_bpb,
+            mean_surprise_q12: eff_surprise,
             energy_mj: mj,
         }
     }
@@ -1814,6 +1838,9 @@ impl ByteLatentBackbone {
 
         let reply_start_idx = slice.iter().position(|&b| b == BYTE_US);
         let mut total_ce: i64 = 0;
+        let mut reply_ce_sum: i64 = 0;
+        let mut reply_ce_cnt: i64 = 0;
+        let mut reply_ces: Vec<i32> = Vec::with_capacity(n_total);
         let mut total_hits = 0usize;
         let mut chunks = 0usize;
         let mut slows = 0usize;
@@ -1883,6 +1910,11 @@ impl ByteLatentBackbone {
                     d_logits_q14[i] = d_logits_q15[i] >> 1;
                 }
                 total_ce += ce_q12 as i64;
+                if reply_start_idx.map_or(true, |us_i| t >= us_i) {
+                    reply_ce_sum += ce_q12 as i64;
+                    reply_ce_cnt += 1;
+                    reply_ces.push(ce_q12);
+                }
                 win_ce_sum += ce_q12 as i64;
                 prev_surprise = ce_q12;
                 let best_b = logits
@@ -2238,9 +2270,13 @@ impl ByteLatentBackbone {
             //    lets unfamiliar episodes learn rapidly while already-mastered episodes settle
             //    smoothly interior to `clamp_abs = 4,096` forever across arbitrarily many days!
             // Guard against tiny tail mini-windows (< 16 B) overweighting the final bytes of a page!
+            // Interior fixed-point balance (`m_lr_hid <= 24` vs `wd_shift = 9`, effective `w / 256`
+            // under `surprise_homeostatic_gain_q12`): hidden weights settle smoothly around
+            // `|w| ~ 2,000` (strictly interior to `clamp_abs = 4,096`) even across 10,000+ windows
+            // of diverse high-surprise open-shelf prose — ZERO Day-9 clamp-rail crash ever!
             let denom = (win_n as i64).max(16);
             let surprise_rad_q12 = (win_mean_surprise_q12 - 768).clamp(256, 12_288) as i64;
-            let raw_m_lr = (((muon_lr_q12 as i64) * surprise_rad_q12) / 12_288).clamp(1, 36);
+            let raw_m_lr = (((muon_lr_q12 as i64) * surprise_rad_q12) / 12_288).clamp(1, 28);
             let m_lr_head = if win_n < 16 {
                 ((raw_m_lr * win_n as i64) / 16).max(1) as i32
             } else {
@@ -2249,7 +2285,7 @@ impl ByteLatentBackbone {
             let m_lr_hid = m_lr_head;
             let m_lr_slow = ((m_lr_hid * 3) / 4).max(1);
             let beta_q12 = 3276;
-            let wd_shift = 10;
+            let wd_shift = 9;
 
             self.cas_byte_head.apply_momentum_step(
                 &mut self.w_byte_head,
@@ -2339,18 +2375,23 @@ impl ByteLatentBackbone {
                 wd_shift,
                 win_mean_surprise_q12,
             );
-            if sensory_q12.is_some() {
-                self.cas_sens_fast.apply_muon_proposal(
-                    &mut self.w_sens_fast,
-                    &mut self.mom_sens_fast,
-                    &g_sens_fast,
-                    df,
-                    SENSORY_FLAT_DIM,
-                    m_lr_head,
-                    beta_q12,
-                    wd_shift,
-                    win_mean_surprise_q12,
-                );
+            if let Some(sens) = sensory_q12 {
+                // Only update/decay visual-sensory weights when ray features are active (`!= 0`),
+                // so reading library pages (`ray_features == 0`) NEVER decays visual-grounding
+                // synapses or memorizes library volume IDs via proprioception!
+                if sens[..32].iter().any(|&v| v != 0) {
+                    self.cas_sens_fast.apply_muon_proposal(
+                        &mut self.w_sens_fast,
+                        &mut self.mom_sens_fast,
+                        &g_sens_fast,
+                        df,
+                        SENSORY_FLAT_DIM,
+                        (m_lr_head * 2).min(96),
+                        beta_q12,
+                        10,
+                        win_mean_surprise_q12,
+                    );
+                }
             }
 
             // Surprise-scaled homeostatic SGD + gentle interior L2 for biases, byte_embed,
@@ -2632,6 +2673,21 @@ impl ByteLatentBackbone {
         }
 
         let mean_bpb = (total_ce / n_total as i64) as i32;
+        let reply_bpb = if reply_ce_cnt > 0 {
+            (reply_ce_sum / reply_ce_cnt) as i32
+        } else {
+            mean_bpb
+        };
+        let mut peak_8b_bpb = reply_bpb;
+        if reply_ces.len() >= 8 {
+            let mut win_sum: i64 = reply_ces[..8].iter().map(|&v| v as i64).sum();
+            peak_8b_bpb = peak_8b_bpb.max((win_sum / 8) as i32);
+            for idx in 8..reply_ces.len() {
+                win_sum += reply_ces[idx] as i64 - reply_ces[idx - 8] as i64;
+                peak_8b_bpb = peak_8b_bpb.max((win_sum / 8) as i32);
+            }
+        }
+        let eff_surprise = mean_bpb.max(reply_bpb).max(peak_8b_bpb / 2);
         let comp_q8 = (((n_total as u64) * 256) / (chunks.max(1) as u64)).clamp(256, 65535) as u32;
         let mj = ((n_total as u32) / 2).max(2);
         ByteSequenceReport {
@@ -2642,7 +2698,7 @@ impl ByteLatentBackbone {
             slow_steps: slows,
             deep_steps: deeps,
             compression_ratio_q8: comp_q8,
-            mean_surprise_q12: mean_bpb,
+            mean_surprise_q12: eff_surprise,
             energy_mj: mj,
         }
     }
@@ -2701,10 +2757,16 @@ impl ByteLatentBackbone {
 
         let df = self.cfg.d_fast;
         let mut readouts: Vec<Vec<i32>> = Vec::with_capacity(draft_bytes.len());
+        let mut listener_ce_sum: i64 = 0;
+        let mut listener_ce_cnt: i64 = 0;
         let (mut last_lg, _, _, _, _) =
             self.step_byte_detailed(BYTE_STX, 0, sensory_q12, law_id, false, false);
-        for &b in draft_bytes {
+        for (idx, &b) in draft_bytes.iter().enumerate() {
             let (ce, _, _) = autoregressive_byte_ce_q12(&last_lg, b);
+            if idx > 0 {
+                listener_ce_sum += ce as i64;
+                listener_ce_cnt += 1;
+            }
             let (lg, _, _, _, tr) =
                 self.step_byte_detailed(b, ce, sensory_q12, law_id, false, false);
             last_lg = lg;
@@ -2793,8 +2855,21 @@ impl ByteLatentBackbone {
         let non_collapsed_q12 =
             (((eval_steps - collapsed_steps as i64) * Q12_ONE as i64) / eval_steps)
                 .clamp(0, Q12_ONE as i64);
-        let listener_info_q12 = ((worst_win_q12 * non_collapsed_q12) >> 12).clamp(0, Q12_ONE as i64) as i32;
-        let clarity_q12 = (listener_info_q12 + (align_q12 >> 2)).clamp(-Q12_ONE, Q12_ONE + 1024);
+        let listener_info_q12 =
+            ((worst_win_q12 * non_collapsed_q12) >> 12).clamp(0, Q12_ONE as i64) as i32;
+        // (b) Listener predictive intelligibility under the resident's own read-only listener model:
+        // low listener CE (~1..2.5 bpb) -> high intelligibility (~4096 Q12); noisy blended gibberish
+        // (~5..7 bpb) collapses intelligibility natively so fluent English always outranks gibberish!
+        let mean_listener_ce_q12 = if listener_ce_cnt > 0 {
+            (listener_ce_sum / listener_ce_cnt) as i32
+        } else {
+            Q12_ONE * 4
+        };
+        let intel_q12 =
+            (Q12_ONE - ((mean_listener_ce_q12 - 2048).max(0) / 5)).clamp(256, Q12_ONE);
+        let joint_clarity_q12 = (((listener_info_q12 as i64) * (intel_q12 as i64)) >> 12) as i32;
+        let clarity_q12 =
+            (joint_clarity_q12 + (align_q12 >> 2)).clamp(-Q12_ONE, Q12_ONE + 1024);
         (clarity_q12, listener_info_q12)
     }
 
@@ -2874,78 +2949,103 @@ impl ByteLatentBackbone {
         let margin_def_q12 = (Q12_ONE - (top1_p_q12 - top2_p_q12).max(0)).clamp(0, Q12_ONE);
         let base_gap_q12 = ((norm_ent_q12 + margin_def_q12) / 2).clamp(0, Q12_ONE);
 
-        // Helper closure to roll out ONE pure learned-probability draft (ZERO ad-hoc n-gram ban!).
-        // Takes `bl: &mut Self` explicitly so we can also score Role-Swap Listener Clarity between drafts!
-        let rollout_draft =
-            |bl: &mut Self, first_byte: u8, branch_at_step: Option<usize>| -> (Vec<u8>, i32) {
-                bl.h_fast.clone_from(&snap_hf);
-                bl.h_med.clone_from(&snap_hm);
-                bl.h_slow.clone_from(&snap_hs);
-                bl.h_deep.clone_from(&snap_hd);
-                bl.chunk_acc.clone_from(&snap_ca);
-                bl.chunk_span_len = snap_cs;
-                bl.med_ticks_since_slow = snap_ms;
-                bl.slow_ticks_since_deep = snap_sd;
-                bl.recent_bytes = snap_rb;
-                bl.recent_len = snap_rl;
-                bl.s_ctx.clone_from(&snap_sc);
+        // Helper closure to roll out ONE pure learned-probability draft (ZERO ad-hoc n-gram ban!)
+        // and return `(bytes, mean_logp_q12, step_margins)` so high-entropy byte positions drive
+        // targeted multi-draft branching (supporting 2nd and 3rd rank choices at uncertain forks)!
+        let rollout_draft = |bl: &mut Self,
+                             first_byte: u8,
+                             branch_at_step: Option<(usize, u8)>|
+         -> (Vec<u8>, i32, Vec<(usize, i32)>) {
+            bl.h_fast.clone_from(&snap_hf);
+            bl.h_med.clone_from(&snap_hm);
+            bl.h_slow.clone_from(&snap_hs);
+            bl.h_deep.clone_from(&snap_hd);
+            bl.chunk_acc.clone_from(&snap_ca);
+            bl.chunk_span_len = snap_cs;
+            bl.med_ticks_since_slow = snap_ms;
+            bl.slow_ticks_since_deep = snap_sd;
+            bl.recent_bytes = snap_rb;
+            bl.recent_len = snap_rl;
+            bl.s_ctx.clone_from(&snap_sc);
 
-                let mut out = Vec::with_capacity(max_gen);
-                if first_byte == BYTE_ETX
-                    || first_byte == BYTE_US
-                    || first_byte == BYTE_STX
-                    || first_byte == 0
-                {
-                    return (out, 0);
-                }
-                out.push(first_byte);
-                let mut cur_b = first_byte;
-                let (ce0, _, _) = autoregressive_byte_ce_q12(&last_logits, first_byte);
-                let mut logp_sum: i64 = -(ce0 as i64);
-                let mut prev_s = ce0;
-                for step in 1..max_gen {
-                    let (lg, _, _, _) = bl.step_byte(cur_b, prev_s, sensory_q12, law_id, false);
-                    // Pick top-1 (or top-2 at deterministic branch step if exploring beam tree!)
-                    let mut best1_i = 0usize;
-                    let mut best1_v = i32::MIN;
-                    let mut best2_i = 1usize;
-                    let mut best2_v = i32::MIN;
-                    for (i, &v) in lg.iter().enumerate() {
-                        if v > best1_v {
-                            best2_i = best1_i;
-                            best2_v = best1_v;
-                            best1_i = i;
-                            best1_v = v;
-                        } else if v > best2_v {
-                            best2_i = i;
-                            best2_v = v;
-                        }
+            let mut out = Vec::with_capacity(max_gen);
+            let mut margins: Vec<(usize, i32)> = Vec::with_capacity(max_gen);
+            if first_byte == BYTE_ETX
+                || first_byte == BYTE_US
+                || first_byte == BYTE_STX
+                || first_byte == 0
+            {
+                return (out, 0, margins);
+            }
+            out.push(first_byte);
+            let mut cur_b = first_byte;
+            let (ce0, _, _) = autoregressive_byte_ce_q12(&last_logits, first_byte);
+            let mut logp_sum: i64 = -(ce0 as i64);
+            let mut prev_s = ce0;
+            for step in 1..max_gen {
+                let (lg, _, _, _) = bl.step_byte(cur_b, prev_s, sensory_q12, law_id, false);
+                let mut best1_i = 0usize;
+                let mut best1_v = i32::MIN;
+                let mut best2_i = 1usize;
+                let mut best2_v = i32::MIN;
+                let mut best3_i = 2usize;
+                let mut best3_v = i32::MIN;
+                for (i, &v) in lg.iter().enumerate() {
+                    if v > best1_v {
+                        best3_i = best2_i;
+                        best3_v = best2_v;
+                        best2_i = best1_i;
+                        best2_v = best1_v;
+                        best1_i = i;
+                        best1_v = v;
+                    } else if v > best2_v {
+                        best3_i = best2_i;
+                        best3_v = best2_v;
+                        best2_i = i;
+                        best2_v = v;
+                    } else if v > best3_v {
+                        best3_i = i;
+                        best3_v = v;
                     }
-                    let pick = if branch_at_step == Some(step) && (best1_v - best2_v) <= 16_384 {
-                        best2_i as u8
-                    } else {
-                        best1_i as u8
-                    };
-                    if pick == BYTE_ETX
-                        || pick == BYTE_US
-                        || pick == BYTE_STX
-                        || pick == 0
-                        || pick == b'\n'
+                }
+                let margin = best1_v.saturating_sub(best2_v);
+                margins.push((step, margin));
+                let pick = match branch_at_step {
+                    Some((b_step, 1)) if b_step == step && margin <= 24_576 => best2_i as u8,
+                    Some((b_step, 2))
+                        if b_step == step && best1_v.saturating_sub(best3_v) <= 28_672 =>
                     {
-                        break;
+                        best3_i as u8
                     }
-                    let (ce, _, _) = autoregressive_byte_ce_q12(&lg, pick);
-                    logp_sum -= ce as i64;
-                    prev_s = ce;
-                    out.push(pick);
-                    cur_b = pick;
+                    _ => best1_i as u8,
+                };
+                if pick == BYTE_ETX
+                    || pick == BYTE_US
+                    || pick == BYTE_STX
+                    || pick == 0
+                    || pick == b'\n'
+                {
+                    break;
                 }
-                let mean_score = (logp_sum / (out.len().max(1) as i64)) as i32;
-                (out, mean_score)
-            };
+                let (ce, _, _) = autoregressive_byte_ce_q12(&lg, pick);
+                logp_sum -= ce as i64;
+                prev_s = ce;
+                out.push(pick);
+                cur_b = pick;
+            }
+            let mean_score = (logp_sum / (out.len().max(1) as i64)) as i32 - (ce0 / 4);
+            (out, mean_score, margins)
+        };
 
-        // Draft 0 (primary learned rollout) scored by Local Role-Swap Listener Clarity!
-        let (draft0_bytes, draft0_lp) = rollout_draft(self, sorted_first[0].0, None);
+        // Draft 0 (primary learned rollout) scored by True Role-Swap Listener Clarity!
+        let (draft0_bytes, draft0_lp, mut draft0_margins) =
+            rollout_draft(self, sorted_first[0].0, None);
+        draft0_margins.sort_by_key(|&(s, m)| m.saturating_add((s as i32) * 256));
+        let high_ent_steps: Vec<usize> = draft0_margins
+            .iter()
+            .take(n_drafts)
+            .map(|&(s, _)| s)
+            .collect();
         let draft0_text = String::from_utf8_lossy(&draft0_bytes).into_owned();
         let draft0_lower = draft0_text.to_ascii_lowercase();
         let draft0_contradicted = contradicted_terms
@@ -2954,12 +3054,20 @@ impl ByteLatentBackbone {
         let (draft0_clarity, draft0_info) =
             self.score_listener_role_swap_clarity_q12(&draft0_bytes, &snap_hf, sensory_q12, law_id);
 
-        // Low listener information clarity (e.g. collapsed loop) raises epistemic gap natively!
+        // Low listener clarity (collapsed loop OR low listener predictive intelligibility) OR
+        // internal rollout uncertainty (`-draft0_lp`) raises `epistemic_gap_q12` natively so
+        // Mechanism #1 escalates to multi-draft high-entropy branching whenever draft 0 is uncertain
+        // anywhere inside the reply (not just at byte 0)!
         let info_deficit_q12 = (Q12_ONE - draft0_info).clamp(0, Q12_ONE);
+        let clarity_deficit_q12 = (Q12_ONE - draft0_clarity.clamp(0, Q12_ONE)).clamp(0, Q12_ONE);
+        let rollout_ce_gap_q12 = (-draft0_lp).clamp(0, Q12_ONE);
         let epistemic_gap_q12 = if draft0_contradicted {
             Q12_ONE
         } else {
-            base_gap_q12.max(info_deficit_q12)
+            base_gap_q12
+                .max(info_deficit_q12)
+                .max(clarity_deficit_q12)
+                .max(rollout_ce_gap_q12)
         };
 
         // Mechanism #1 Fast Path: low uncertainty, uncontradicted, AND high listener clarity -> O(1) draft!
@@ -2985,33 +3093,48 @@ impl ByteLatentBackbone {
                 escalated_multi_draft: false,
                 drafts_evaluated: 1,
                 rejected_contradictions: 0,
-                candidate_drafts: vec![(draft0_text, draft0_lp + draft0_clarity)],
+                candidate_drafts: vec![(draft0_text, draft0_lp * 2 + draft0_clarity)],
                 chunks_emitted,
                 energy_mj: ((prompt_slice.len() + max_gen) as u32 / 4).max(1),
             };
         }
 
         // Pure-Wrela Multi-Draft Role-Swap Critique (`4..=16` paid drafts)!
-        // Half explore distinct opening bytes (`sorted_first[k]`), half explore beam branches along
-        // the top opening trajectory, ALL scored by Role-Swap Listener Clarity + Private Evidence!
+        // Half explore top opening bytes (`sorted_first[k]`), half branch directly at the
+        // highest-entropy (smallest logit-margin) decision points of `draft0`, ALL ranked with
+        // learned byte log-probability primary (`lp * 2`) + joint Role-Swap Clarity!
         let mut candidates: Vec<(Vec<u8>, String, i32)> = Vec::with_capacity(n_drafts);
         let mut rejected = 0usize;
         let mut best_idx = 0usize;
         let mut best_score = i32::MIN;
-        let half_drafts = (n_drafts / 2).max(2);
+        let half_drafts = (n_drafts / 3).max(2);
 
+        let mut next_branch_idx = 0usize;
         for k in 0..n_drafts {
             let (bvec, lp, seed_b) = if k == 0 {
                 (draft0_bytes.clone(), draft0_lp, sorted_first[0].0)
-            } else if k < half_drafts {
+            } else if k < half_drafts
+                && (sorted_first[k].1 as u64) * 4 >= (sorted_first[0].1 as u64)
+            {
                 let sb = sorted_first[k].0;
-                let (bv, sc) = rollout_draft(self, sb, None);
+                let (bv, sc, _) = rollout_draft(self, sb, None);
                 (bv, sc, sb)
             } else {
-                let branch_idx = k - half_drafts;
-                let sb = sorted_first[branch_idx % 2].0;
-                let b_step = 2 + (branch_idx * 3).min(max_gen.saturating_sub(2));
-                let (bv, sc) = rollout_draft(self, sb, Some(b_step));
+                let branch_idx = next_branch_idx;
+                next_branch_idx += 1;
+                let sb = sorted_first[0].0;
+                let (b_step, b_rank) = if branch_idx == 0 {
+                    (high_ent_steps.first().copied().unwrap_or(2), 1u8)
+                } else if branch_idx == 1 {
+                    (high_ent_steps.first().copied().unwrap_or(2), 2u8)
+                } else {
+                    let s = high_ent_steps
+                        .get(branch_idx - 1)
+                        .copied()
+                        .unwrap_or(2 + (branch_idx * 3).min(max_gen.saturating_sub(2)));
+                    (s, 1u8)
+                };
+                let (bv, sc, _) = rollout_draft(self, sb, Some((b_step, b_rank)));
                 (bv, sc, sb)
             };
             let txt = String::from_utf8_lossy(&bvec).into_owned();
@@ -3028,9 +3151,11 @@ impl ByteLatentBackbone {
             } else {
                 self.score_listener_role_swap_clarity_q12(&bvec, &snap_hf, sensory_q12, law_id)
             };
-            // Native listener information penalty: degenerate zero-information loops (`listener_info -> 0`)
-            // collapse naturally without any ad-hoc n-gram ban!
-            let info_pen = (Q12_ONE - listener_info_q12).max(0) * 4;
+            // Native listener information hinge penalty: degenerate collapsed loops
+            // (`listener_info < LISTENER_CLARITY_TAU_Q12`) are crushed natively without any
+            // ad-hoc n-gram ban, while learned log-probability (`lp * 2`) + joint intelligibility
+            // clarity ensures clean grounded English always outranks high-jitter gibberish!
+            let info_pen = (LISTENER_CLARITY_TAU_Q12 - listener_info_q12).max(0) * 6;
             let score = if is_contra {
                 rejected += 1;
                 let mut dig = [0i16; 8];
@@ -3045,9 +3170,9 @@ impl ByteLatentBackbone {
                     0,
                     dig,
                 );
-                lp + clarity_q12 - info_pen - 8 * Q12_ONE
+                lp * 2 + clarity_q12 - info_pen - 8 * Q12_ONE
             } else {
-                lp + clarity_q12 - info_pen + ev_hits * 2 * Q12_ONE
+                lp * 2 + clarity_q12 - info_pen + ev_hits * 2 * Q12_ONE
             };
             if score > best_score {
                 best_score = score;

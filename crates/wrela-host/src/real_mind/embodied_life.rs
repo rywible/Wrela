@@ -591,10 +591,12 @@ pub fn run_circadian_sleep_day(
         return Err(EmbodiedSensoriumError::ByteLatentDisabled);
     }
 
-    // Clone resident's own private journal episodes (ZERO external text!)
-    let mut private_eps = mind.life_journal.episodes.clone();
-    // Prioritize highest-salience lived episodes first (compute-weighted circadian consolidation!)
-    private_eps.sort_by(|a, b| {
+    // Build index order over the resident's OWN private journal episodes (ZERO external text!)
+    // prioritized by live surprise/salience (compute-weighted circadian consolidation!).
+    let mut ep_order: Vec<usize> = (0..mind.life_journal.episodes.len()).collect();
+    ep_order.sort_by(|&ia, &ib| {
+        let a = &mind.life_journal.episodes[ia];
+        let b = &mind.life_journal.episodes[ib];
         b.salience_q12
             .cmp(&a.salience_q12)
             .then_with(|| b.recorded_tick.cmp(&a.recorded_tick))
@@ -607,25 +609,39 @@ pub fn run_circadian_sleep_day(
     let mut comp_sum: u64 = 0;
     let mut total_mj = 0u32;
 
-    // Continual lifelong Pure-Wrela sleep consolidation (ZERO cosine end-of-life schedule!):
-    // Stability across arbitrarily many days is provided natively by `BennaFusiCascade4`
-    // 4-tier synapses (§4.4.1) and surprise-scaled homeostatic plasticity!
-    for _pass in 0..passes {
-        for ep in &private_eps {
+    // Continual lifelong Pure-Wrela Surprise-Gated Circadian Sleep Consolidation (ZERO cosine LR!):
+    // - Stability across arbitrarily many days is provided natively by `BennaFusiCascade4` (§4.4.1)
+    //   and surprise-scaled homeostatic plasticity.
+    // - Surprise-gated replay cools down already-consolidated episodes (`salience_q12 < 1,536` on
+    //   primary pass, `< 4,608` on secondary passes) so Benna-Fusi focuses plasticity on
+    //   high-surprise unconsolidated memories instead of over-drilling memorized pages, while
+    //   automatically re-awakening any episode whose read-only refresh surprise rises back up!
+    for pass in 0..passes {
+        let surprise_gate_q12 = if pass == 0 { 1_536 } else { 4_608 };
+        for &ep_idx in &ep_order {
+            let ep = mind.life_journal.episodes[ep_idx].clone();
             // Double-check E4 fail-closed invariant even inside sleep replay!
             if ep.zone_id >= SEALED_EVAL_ZONE_ID {
                 continue;
             }
             let rep: ByteSequenceReport = {
                 let bl = mind.byte_latent.as_mut().unwrap();
-                bl.train_byte_sequence_ce_bptt(
-                    &ep.lived_bytes,
-                    Some(&ep.sensory_flat_q12),
-                    ep.law_id,
-                    lr_q12,
-                    muon_lr_q12,
-                )
+                if ep.salience_q12 < surprise_gate_q12 && mind.life_journal.circadian_sleep_days > 0
+                {
+                    // Already consolidated below surprise gate -> read-only memory refresh check (ZERO over-drilling!)
+                    bl.eval_byte_sequence_ce(&ep.lived_bytes, Some(&ep.sensory_flat_q12), ep.law_id)
+                } else {
+                    bl.train_byte_sequence_ce_bptt(
+                        &ep.lived_bytes,
+                        Some(&ep.sensory_flat_q12),
+                        ep.law_id,
+                        lr_q12,
+                        muon_lr_q12,
+                    )
+                }
             };
+            // Update live episode salience from measured reply & peak local 8-byte surprise!
+            mind.life_journal.episodes[ep_idx].salience_q12 = rep.mean_surprise_q12.max(1);
             replayed += 1;
             total_bytes += ep.lived_bytes.len();
             bpb_sum += rep.mean_bpb_q12 as i64;
