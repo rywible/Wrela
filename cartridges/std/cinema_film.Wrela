@@ -1190,11 +1190,20 @@ module CinemaFilm {
   }
 
   // Soft multi-bounce contact AO: blends measured WPBR1 AO (0..255) with hemisphere sky fill
-  // so crevices stay grounded while grass/sedge bases never crush to harsh pure black!
+  // so crevices stay grounded while shaded forest floors never crush to pitch-black trenches!
   step soft_contact_ao_q8(ao_tex_q8: i32, ny_q12: i32) -> i32 {
-    let sky_h = clamp(168 + ((ny_q12 * 88) >> 12), 112, 256);
-    let ao_c = clamp(96 + ((clamp(ao_tex_q8, 0, 255) * 160) >> 8), 96, 256);
-    clamp((ao_c * sky_h) >> 8, 92, 256)
+    let sky_h = clamp(188 + ((ny_q12 * 68) >> 12), 136, 256);
+    let ao_c = clamp(120 + ((clamp(ao_tex_q8, 0, 255) * 136) >> 8), 120, 256);
+    clamp((ao_c * sky_h) >> 8, 124, 256)
+  }
+
+  // Wider canopy-penumbra solar disc jitter (2.5x solar radius ~1.4 deg) for soft natural tree shadows on water & riverbed!
+  step jitter_sun_penumbra_q12(sx: i32, sy: i32, sz: i32, u1_u16: i32, u2_u16: i32) -> fiber8<i32> {
+    let r = (isqrt16(clamp(u1_u16, 0, 65535) << 8) * 108) >> 12;
+    let lx = (r * cos_q12(u2_u16)) >> 12;
+    let ly = (r * sin_q12(u2_u16)) >> 12;
+    let lz = isqrt16(max(0, 16777216 - r * r));
+    onb_to_world_q12(sx, sy, sz, lx, ly, lz)
   }
 
   // --- 12. Phase 42 v8: PNW Color Science, 15-35 cm Wet Capillary Waterlines & Calibrated Study PBR ---
