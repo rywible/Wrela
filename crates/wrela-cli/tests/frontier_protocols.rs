@@ -141,6 +141,30 @@ fn e1_preregistration_custody_disjoint_partitions_and_hoeffding_bounds() {
     assert!(rep.pessimistic_mean_diff_q16 < rep.optimistic_mean_diff_q16);
     assert!(rep.passes_gain_delta, "powered paired contrast with stopped-branch bounds passes");
     assert!(rep.passes_absolute_floor, "62/64 = 96.8% >= 85% floor");
+
+    // Lower-is-better direction check (error/loss ceiling): treatment <= floor passes, > floor fails!
+    let mut lower_manifest = manifest.clone();
+    lower_manifest.direction_higher_is_better = false;
+    lower_manifest.absolute_floor_q16 = 13_107; // 0.20 error ceiling
+    let low_err_trials: Vec<PairedTrialRecord> = (0..64)
+        .map(|i| PairedTrialRecord {
+            lineage_id: i,
+            seed: 3000 + i,
+            treatment_q16: 6_554,  // 0.10 <= 0.20 ceiling
+            control_q16: 52_429,   // 0.80
+            stopped_feasible_bounds_q16: None,
+            timed_out: false,
+            spent_mj: 50,
+        })
+        .collect();
+    let low_rep = evaluate_e1_paired(&lower_manifest, &low_err_trials).unwrap();
+    assert!(low_rep.passes_absolute_floor && low_rep.passes_gain_delta);
+    let high_err_trials: Vec<PairedTrialRecord> = low_err_trials
+        .iter()
+        .map(|t| PairedTrialRecord { treatment_q16: 26_214, ..t.clone() }) // 0.40 > 0.20 ceiling!
+        .collect();
+    let high_rep = evaluate_e1_paired(&lower_manifest, &high_err_trials).unwrap();
+    assert!(!high_rep.passes_absolute_floor, "lower-is-better treatment 0.40 > 0.20 ceiling must fail");
 }
 
 #[test]
