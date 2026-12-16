@@ -7,6 +7,8 @@ import "std/world_regions.Wrela" as Hydro;
 import "std/materials/holo_alder.Wrela" as HoloAlder;
 import "std/materials/holo_spruce.Wrela" as HoloSpruce;
 import "std/materials/holo_boulder.Wrela" as HoloBoulder;
+import "std/materials/holo_fern.Wrela" as HoloFern;
+import "std/materials/holo_cobble.Wrela" as HoloCobble;
 import "std/materials/bark_128.Wrela" as Bark;
 import "std/materials/soil_128.Wrela" as Soil;
 import "std/materials/rock_64.Wrela" as Rock;
@@ -924,41 +926,68 @@ world BrowserWalk {
     clamp(gz + ((w * ramp_fade) >> 8), 512, 64511)
   }
 
-  // Interpolate wet surface elevations over domain-warped meandering coordinates
-  // so 4m cell corners dissolve completely into organic winding riverbanks.
+  // Pure first-principles lake-at-rest + perched-cliff + thin-film water depth:
+  // 1. Interpolates free-surface head H_wet = g + w strictly over wet corners (w_k > 0);
+  //    dry uphill corners NEVER supply water elevation (lake-at-rest exact:
+  //    g=(0,512,0,512), w=(64,0,64,0), u=512 -> H_wet=64, bed=256 -> depth == 0!).
+  // 2. Clips d_head = max(0, H_wet - bed) against the EXACT SAME bed (zero meander desync!).
+  // 3. Guards perched wet terrace over lower dry cliff (g_dry < g_wet): whenever d_head > stock,
+  //    subtracts overhang so water NEVER extrapolates into a floating sheet over a lower dry cliff!
+  // 4. Thin-film vs free-surface: thin hillside rain runoff (raw_depth <= thin_cap on steep slopes > 240)
+  //    stays below surface micro-relief (rendered as wet dark soil in bank()), while deep lakes retain exact H_wet!
+  step water_above_exact(g0:i32, g1:i32, g2:i32, g3:i32,
+                         w0:i32, w1:i32, w2:i32, w3:i32,
+                         u:i32, v:i32, ground:i32) -> i32 {
+    let stock = bilerp(w0, w1, w2, w3, u, v);
+    if stock <= 0 { 0 } else {
+      let a0 = ((1024 - u) * (1024 - v)) >> 6;
+      let a1 = (u * (1024 - v)) >> 6;
+      let a2 = ((1024 - u) * v) >> 6;
+      let a3 = (u * v) >> 6;
+      let wa = if w0 > 0 { a0 } else { 0 };
+      let wb = if w1 > 0 { a1 } else { 0 };
+      let wc = if w2 > 0 { a2 } else { 0 };
+      let wd = if w3 > 0 { a3 } else { 0 };
+      let w_sum = wa + wb + wc + wd;
+      if w_sum <= 0 { 0 } else {
+        let dh_sum = wa * (g0 + w0 - ground) + wb * (g1 + w1 - ground) +
+                     wc * (g2 + w2 - ground) + wd * (g3 + w3 - ground);
+        let d_head = max(0, dh_sum / w_sum);
+        // Smooth perched-cliff guard: gentle lake-floor undulations (<=24 units) taper cleanly via min(d_head, stock)
+        // with ZERO vertical cliff wall, while true perched wet terraces over lower dry cliffs (d_head >> stock)
+        // collapse smoothly to 0 with ZERO mid-air floating sheet!
+        let cliff = max(0, d_head - stock - 24);
+        let raw_depth = max(0, min(d_head, stock) - (cliff >> 1));
+        if raw_depth <= 0 { 0 } else {
+          let dgx = ((g1 - g0) * (1024 - v) + (g3 - g2) * v) >> 10;
+          let dgz = ((g2 - g0) * (1024 - u) + (g3 - g1) * u) >> 10;
+          let slope_s = abs(dgx) + abs(dgz);
+          if slope_s <= 240 { raw_depth }
+          else {
+            let thin_cap = clamp((slope_s - 240) >> 4, 1, 10);
+            max(0, raw_depth - thin_cap)
+          }
+        }
+      }
+    }
+  }
   step @snapshot water_above(anchor:idx<Valley__Cell>, a:i32,u:i32,v:i32,
                          g0:i32,g1:i32,g2:i32,g3:i32,ground:i32)->i32 {
-    let p = Valley__water[index_at(anchor,a)];
-    let q = Valley__water[index_at(anchor,a+1)];
-    let r = Valley__water[index_at(anchor,a+64)];
-    let diagonal = Valley__water[index_at(anchor,a+65)];
-    let stock=bilerp(p,q,r,diagonal,u,v);
-    let margin=repeat(max: 1, gate=if stock>0 { 0 } else { -1 }) {
-      if gate>=0 {
-        let wa=if p>0 { ((1024-u)*(1024-v))>>4 } else { 0 };
-        let wb=if q>0 { (u*(1024-v))>>4 } else { 0 };
-        let wc=if r>0 { ((1024-u)*v)>>4 } else { 0 };
-        let wd=if diagonal>0 { (u*v)>>4 } else { 0 };
-        let denom=max(1,wa+wb+wc+wd);
-        let volume=wa*(g0+p-ground)+wb*(g1+q-ground)+wc*(g2+r-ground)+wd*(g3+diagonal-ground);
-        let gx_s=((a&63)<<10)+u;
-        let gz_s=((a>>6)<<10)+v;
-        let shore_n=(View__sine(gx_s*19 + gz_s*11) + View__sine(gx_s*7 - gz_s*23)) >> 9;
-        min(stock, (volume/denom) + (if stock<48 { shore_n } else { 0 }))
-      } else { gate }
-    };
-    max(0,margin)
+    let w0 = Valley__water[index_at(anchor, a)];
+    let w1 = Valley__water[index_at(anchor, a + 1)];
+    let w2 = Valley__water[index_at(anchor, a + 64)];
+    let w3 = Valley__water[index_at(anchor, a + 65)];
+    if max(max(w0, w1), max(w2, w3)) <= 0 { 0 }
+    else { water_above_exact(g0, g1, g2, g3, w0, w1, w2, w3, u, v, ground) }
   }
   step @snapshot depth(anchor:idx<Valley__Cell>, gx:i32, gz:i32) -> i32 {
-    let mgx=meander_gx(gx, gz);
-    let mgz=meander_gz(gx, gz);
-    let a=clamp(mgx>>10,0,62)+clamp(mgz>>10,0,62)*64;
+    let a=clamp(gx>>10,0,62)+clamp(gz>>10,0,62)*64;
     let g0=surface_height[index_at(anchor,a)];
     let g1=surface_height[index_at(anchor,a+1)];
     let g2=surface_height[index_at(anchor,a+64)];
     let g3=surface_height[index_at(anchor,a+65)];
-    let ground=bilerp(g0,g1,g2,g3,mgx&1023,mgz&1023);
-    water_above(anchor,a,mgx&1023,mgz&1023,g0,g1,g2,g3,ground)
+    let ground=bilerp(g0,g1,g2,g3,gx&1023,gz&1023);
+    water_above(anchor,a,gx&1023,gz&1023,g0,g1,g2,g3,ground)
   }
   // Graceful arching riparian reeds, woodland ferns & heather tufts clustered organically
   // with open sunlit mossy bank & shingle gaps (ZERO picket-fence walls!).
@@ -997,67 +1026,85 @@ world BrowserWalk {
     let midrib=max(abs(axis)-1,plane-3);
     min(max(rim,leaflets),max(r-34,midrib))
   }
+  // Organic multi-lobe wild woodland shrub / bilberry scrub tucked cleanly inside the cell
+  // (ZERO flat rectangular boxwood-hedge faces or cell-wall clipping!).
   step bush(a:i32,b:i32,h:i32,top:i32,lamina:i32,seed:i32)->i32 {
-    let level=(h+(seed&31))>>5;
-    let ring=(h+(seed&31))&31;
-    let facing=(level*113+seed)&3;
-    let across=if facing==0 { a } else { if facing==1 { b } else {
-      if facing==2 { (b-a)*181>>8 } else { (a+b)*181>>8 } } };
-    let along=if facing==0 { b } else { if facing==1 { -a } else {
-      if facing==2 { (a+b)*181>>8 } else { (a-b)*181>>8 } } };
-    let length=clamp(top-h+8,8,26);
-    let twig=max(abs(across),abs(ring-((abs(along)*5)>>3)-4))-1;
-    let vein=abs(abs(along)-((length*3)>>2));
-    let thickness=abs(ring-16-(along>>3)+(abs(across)>>1));
-    let leaf=max(thickness-3,((vein*3+abs(across)*2)>>2)-lamina-3);
-    let height=abs(h-((top*5)>>3))-((top*3)>>3);
-    max(max(abs(along)-length,height),min(leaf,twig))
+    let cap_top = min(top, 78);
+    let mid_h = (cap_top * 5) >> 3;
+    let ox1 = ((seed & 7) - 3) * 2;
+    let oz1 = (((seed >> 3) & 7) - 3) * 2;
+    let rad = clamp(12 + (lamina >> 1) + (cap_top >> 4), 11, 20);
+    let ruff = (mottling((a + seed) >> 2, h >> 2, (b - seed) >> 2) - 128) >> 4;
+    let l1 = norm2(norm2(a - ox1, b - oz1), (h - mid_h) * 3 >> 2) - rad;
+    let l2 = norm2(norm2(a + ox1 + 5, b - oz1 - 4), (h - (mid_h >> 1) - 6) * 3 >> 2) - (rad - 2);
+    let l3 = norm2(norm2(a - ox1 - 4, b + oz1 + 5), (h - mid_h - 8) * 3 >> 2) - (rad - 3);
+    let stems = max(norm2(a, b) - 3, h - mid_h);
+    let cell_bound = norm2(a, b) - 24;
+    max(max(cell_bound, h - cap_top), min(stems, min(l1, min(l2, l3)) + ruff))
   }
 
-  step @snapshot herbs(j:idx<Valley__Cell>, x:i32,h:i32,z:i32,water_q8:i32) -> i32 {
-    let duff_supp = Plants__grass_suppressed_by_duff(Valley__conifer_duff[j], Valley__underlight[j]);
-    let grass = if duff_supp { 0 } else { Valley__grass[j] };
-    let fern = Valley__fern[j];
-    let sedge = Valley__sedge[j];
-    let shrub = Valley__shrub[j];
-    // Strong organic sine domain warp + patch-tuft clustering (ZERO picket-fence walls!)
-    let warp_x = (View__sine(x * 13 + z * 7) + View__sine(x * 5 - z * 11)) >> 7;
-    let warp_z = (View__sine(x * 9 - z * 15) + View__sine(x * 11 + z * 3)) >> 7;
+  step @snapshot herbs(anchor:idx<Valley__Cell>, j:idx<Valley__Cell>, x:i32,h:i32,z:i32,gx:i32,gz:i32,water_q8:i32) -> i32 {
+    // Bilinearly interpolate ALL understory flora densities across 4 cell corners
+    // so shrubs, ferns, sedges & grass blend organically across the meadow (ZERO 4m square hedge blocks!).
+    let hc = clamp(gx >> 10, 0, 62) + clamp(gz >> 10, 0, 62) * 64;
+    let h0 = index_at(anchor, hc);
+    let h1 = index_at(anchor, hc + 1);
+    let h2 = index_at(anchor, hc + 64);
+    let h3 = index_at(anchor, hc + 65);
+    let htx = gx & 1023;
+    let htz = gz & 1023;
+    let duff_b = bilerp(Valley__conifer_duff[h0], Valley__conifer_duff[h1], Valley__conifer_duff[h2], Valley__conifer_duff[h3], htx, htz);
+    let duff_supp = Plants__grass_suppressed_by_duff(duff_b, Valley__underlight[j]);
+    let w_here = bilerp(Valley__water[h0], Valley__water[h1], Valley__water[h2], Valley__water[h3], htx, htz);
+    let in_pool = water_q8 > 0 || w_here >= 6;
+    let grass_b = bilerp(Valley__grass[h0], Valley__grass[h1], Valley__grass[h2], Valley__grass[h3], htx, htz);
+    let fern_b = bilerp(Valley__fern[h0], Valley__fern[h1], Valley__fern[h2], Valley__fern[h3], htx, htz);
+    let sedge_b = bilerp(Valley__sedge[h0], Valley__sedge[h1], Valley__sedge[h2], Valley__sedge[h3], htx, htz);
+    let shrub_b = bilerp(Valley__shrub[h0], Valley__shrub[h1], Valley__shrub[h2], Valley__shrub[h3], htx, htz);
+    let grass = if duff_supp || in_pool { 0 } else { grass_b };
+    let fern_raw = if in_pool { 0 } else { fern_b };
+    let fern = if !in_pool && Valley__leaf_area[j] > 16 { max(fern_raw, 4) } else { fern_raw };
+    let sedge = sedge_b;
+    let shrub = if in_pool { 0 } else { shrub_b };
+    // Non-periodic multi-scale fBm domain warp + organic meadow drift clustering
+    // (ZERO lattice-aligned rows or repeating diagonal sine stripes!).
+    let warp_x = ((Cinema__vnoise2_q8(x >> 2, z >> 2) - 128) * 3 >> 1) + ((Cinema__vnoise2_q8(x, z) - 128) >> 1);
+    let warp_z = ((Cinema__vnoise2_q8((x >> 2) + 73, (z >> 2) + 41) - 128) * 3 >> 1) + ((Cinema__vnoise2_q8(x + 29, z + 53) - 128) >> 1);
     let wx = x + warp_x;
     let wz = z + warp_z;
     let cx = wx >> 6;
     let cz = wz >> 6;
-    // High-contrast organic tuft islands with open mossy/shingle gaps between reed clusters!
-    let macro_clump = 128 + ((View__sine(x * 11 + z * 15) + View__sine(x * 19 - z * 13)) >> 6);
-    let micro_gap = 128 + (View__sine(x * 31 + z * 23) >> 6);
-    let tuft_ok = macro_clump > 132 && micro_gap > 92;
-    let roll = mottling(cx, Valley__genotype[j], cz);
-    let total = fern * 6 + sedge * 6 + shrub * 4 + grass * 5;
-    // Keep open flowing river channel (> 10) completely clear; irregular reed clumps hug shallow spits!
-    let wet_gate = if water_q8 > 10 { 0 } else { if water_q8 > 0 { 196 } else { 256 } };
+    let macro_clump = (Cinema__vnoise2_q8(x >> 3, z >> 3) * 168 + Cinema__vnoise2_q8((x >> 1) + 19, (z >> 1) + 37) * 88) >> 8;
+    let micro_gap = Cinema__vnoise2_q8(wx + 11, wz - 23);
+    let tuft_ok = macro_clump > 108 && micro_gap > 80;
+    let cell_h = Cinema__hash2(cx * 17 + 31, cz * 29 + 13);
+    let roll = (cell_h + (mottling(cx, Valley__genotype[j], cz) >> 1)) & 255;
+    let total = fern * 7 + sedge * 6 + shrub * 4 + grass * 5;
+    // Keep open flowing river & deep pond completely clear; riparian sedge/reeds hug damp banks & shallow spits ONLY!
+    let wet_gate = if water_q8 > 8 { 0 } else { if water_q8 > 0 { 192 } else { 256 } };
     let cluster_mod = clamp((macro_clump * 3) >> 1, 36, 300);
     let density = clamp((((total * cluster_mod) >> 8) * wet_gate) >> 8, 0, 256);
-    let pick = (mottling(cx, 47, cz) * total) >> 8;
-    let fronds = pick < fern * 6 && water_q8 == 0;
-    let rush = water_q8 > 0 || pick >= total - sedge * 6;
-    let woody = !fronds && !rush && pick < fern * 6 + shrub * 4;
+    let pick = (Cinema__hash2(cx * 43 + 7, cz * 59 + 19) * max(1, total)) >> 8;
+    let fronds = !in_pool && pick < fern * 7;
+    let rush = water_q8 > 0 || (sedge > 0 && pick >= total - sedge * 6);
+    let woody = !in_pool && !fronds && !rush && pick < fern * 7 + shrub * 4;
     let weight = if fronds { fern } else { if rush { max(sedge, grass) } else { if woody { shrub }
                else { grass } } };
-    let height = if fronds { 44 + min(86, fern * 5) } else {
-      if woody { 54 + min(168, shrub * 6) } else { if rush { 34 + min(92, sedge * 3) }
-      else { 26 + min(64, grass * 2) } } };
+    let height = if fronds { 48 + min(92, fern * 5) } else {
+      if woody { 54 + min(156, shrub * 6) } else { if rush { 34 + min(88, sedge * 3) }
+      else { 24 + min(58, grass * 2) } } };
     let cohort_a = if fronds { Valley__fern_a[j] } else { if rush { Valley__sedge_a[j] }
                  else { if woody { Valley__shrub_a[j] } else { Valley__grass_a[j] } } };
     let cohort_b = if fronds { Valley__fern_b[j] } else { if rush { Valley__sedge_b[j] }
                  else { if woody { Valley__shrub_b[j] } else { Valley__grass_b[j] } } };
-    let seed = mottling(cx, 71, cz);
-    let phenotype = if (seed * weight) >> 8 < (cohort_a >> 24) { cohort_a } else { cohort_b };
+    let seed = Cinema__hash2(cx * 71 + 11, cz * 37 + 23);
+    let phenotype = if (seed * max(1, weight)) >> 8 < (cohort_a >> 24) { cohort_a } else { cohort_b };
     let lamina = (phenotype >> 12) & 7;
     let habit = phenotype & 7;
-    let phase = mottling(cx, 29, cz) * 256;
-    let top = max(6, (height * (64 + habit * 16 + (mottling(cx, 5, cz) >> 1) + (macro_clump >> 3))) >> 8);
-    let aa = (wx & 63) - 10 - ((mottling(cx, 139, cz) * 44) >> 8);
-    let bb = (wz & 63) - 10 - ((mottling(cx, 113, cz) * 44) >> 8);
+    let phase = Cinema__hash2(cx * 29 + 5, cz * 83 + 17) * 256;
+    let top = max(6, (height * (64 + habit * 16 + (seed >> 1) + (macro_clump >> 3))) >> 8);
+    let aa = (wx & 63) - 6 - ((Cinema__hash2(cx * 139 + 13, cz * 67 + 29) * 52) >> 8);
+    let bb = (wz & 63) - 6 - ((Cinema__hash2(cx * 113 + 41, cz * 97 + 7) * 52) >> 8);
     // Committed physical flow-bent reed lean from recent watershed current (springs back over bounded time!)
     let rb = reed_bend[j];
     let bend_x = (rb & 255) - 128;
@@ -1104,17 +1151,24 @@ world BrowserWalk {
     let s_tuft = (abs(((x * 9 - z * 7 + h * 6) & 255) - 128) - 64) >> 1;
     let clump_macro = (mottling((x + seed * 5) >> 5, (h + seed * 3) >> 5, (z - seed * 3) >> 5) - 128);
     let clump_fine = (mottling(x >> 2, h >> 2, z >> 2) - 128);
-    let ruff = ((s_billow * 5) >> 3) + s_tuft + (clump_macro >> 2) + (clump_fine >> 3);
-    let hole = (s_tuft + (clump_fine >> 1) - 16) >> 1;
+    let ruff = ((s_billow * 5) >> 3) + (s_tuft >> 1) + (clump_macro >> 2) + (clump_fine >> 4);
+    let hole = (s_tuft + (clump_macro >> 2) - 42) >> 1;
     // Lower-crown octant self-pruning strictly from committed Valley__crown_dna pruned_mask!
     let oct = (if x >= 0 { 1 } else { 0 }) | (if z >= 0 { 2 } else { 0 }) | (if abs(x) > abs(z) { 4 } else { 0 });
     let oct_pruned = ((pruned_mask >> oct) & 1) != 0;
-    let lower = if fir { (canopy * 3) >> 4 } else { (canopy * (28 + (genome & 15))) >> 8 };
+    let rad_c = norm2(x, z);
+    let lower_jit = ((oct * 19 + seed * 11) & 47) - 24;
+    let lower = if fir { max(24, ((canopy * 3) >> 4) + lower_jit - (rad_c >> 3)) }
+                else { (canopy * (28 + (genome & 15))) >> 8 };
     if h < lower || h >= canopy - 10 || leaf_dens <= 0 { 8192 } else {
       if fir {
-        let level = (h + (seed & 127)) >> 7;
-        let y = (h + (seed & 127)) & 127;
-        let phase = seed * 1083 + level * 25131;
+        // Organic phyllotactic spiral-staggered drooping Nordic spruce silhouette
+        // (eliminates BOTH stacked horizontal plates AND flat horizontal lampshade bottom cutoff!).
+        let h_stagger = ((oct * 23 + (seed * 7)) & 63) + (clump_macro >> 2);
+        let h_eff = h + h_stagger;
+        let level = h_eff >> 6;
+        let y = h_eff & 63;
+        let phase = seed * 1083 + level * 25131 + oct * 3571;
         let sine = View__sine(phase);
         let cosine = View__sine(phase + 16384);
         let angle = ((x * sine + z * cosine) >> 12);
@@ -1124,35 +1178,43 @@ world BrowserWalk {
         let use_b = along2 > along;
         let r_along = if use_b { along2 } else { along };
         let r_across = if use_b { angle } else { across };
-        let ordinal = (level * 139 + seed + (if angle < 0 { 101 } else { 0 }) + (if use_b { 53 } else { 0 })) & 255;
-        let base_span = clamp(extent + (ordinal >> 2) - 44, 54, 390);
-        // Self-pruned shaded lower octant leaves short bare dead stub (zero needles!).
-        let pruned = oct_pruned && h < (canopy * 6) >> 4;
-        let span = if pruned { min(base_span, 56) } else { base_span };
-        let droop = ((r_along * r_along) >> 10) - (r_along >> 2);
-        let twig_y = y - 68 + droop + ((r_across * ((ordinal & 15) - 7)) >> 5);
+        let ordinal = (level * 139 + seed * 3 + oct * 37 + (if angle < 0 { 101 } else { 0 }) + (if use_b { 53 } else { 0 })) & 255;
+        // Asymmetric irregular sweeping bough reach + natural spire taper toward leader tip
+        let spire_w = clamp(((canopy - h) * 288) / max(1, canopy), 18, 256);
+        let skirt_taper = clamp(((h - lower) * 4) + 128, 128, 256);
+        let base_span = clamp(((((extent * spire_w) >> 8) * skirt_taper) >> 8) + ((ordinal & 127) - 44), 34, 420);
+        let pruned = oct_pruned && h < (canopy * 5) >> 4;
+        let span = if pruned { min(base_span, 52) } else { base_span };
+        // Graceful drooping outer spruce skirts with upward upturned outer tips
+        let droop = ((r_along * r_along) >> 10) - ((r_along * 3) >> 4);
+        let twig_y = y - 32 + droop + ((r_across * ((ordinal & 15) - 7)) >> 5);
         let branch = max(r_along - span, max(abs(r_across), abs(twig_y)) - clamp((span - r_along) >> 4, 2, 10));
         if pruned {
           (branch << 2) + 2
         } else {
-          let taper = clamp(((span - r_along) * 44) / max(1, span) + 10, 6, 54);
-          let crown = max(max(abs(twig_y - 4) * 2 + (ruff >> 2) - 24, abs(r_across) - taper + (ruff >> 2)),
-                          r_along - span + (ruff >> 2));
+          // Organic scalloped conical needle-cluster envelope feathered cleanly to trunk at lower skirt
+          // so ONLY irregular staggered drooping boughs hang at the bottom edge (ZERO flat lampshade cut!).
+          let base_open = clamp((92 - (h - lower)) * 3, 0, 260);
+          let cone_env = rad_c - clamp(((extent * spire_w) >> 8) + (ruff >> 1) - 18 - base_open, 0, 340);
+          let taper = clamp(((span - r_along) * 64) / max(1, span) + 22, 14, 76);
+          let bough_pad = max(max(abs(twig_y - 2) + (ruff >> 2) - 24, abs(r_across) - taper + (ruff >> 2)),
+                              r_along - span + (ruff >> 2));
+          let crown = min(bough_pad, max(cone_env, (s_billow >> 2) - 14));
           min((branch << 2) + 2, (max(crown, hole) << 2) + 3)
         }
       } else {
         if oct_pruned && h < (canopy * 5) >> 4 { 8192 } else {
-          let width = 46 + ((genome >> 10) & 20) + (clamp(extent - 12, 64, 240) >> 3);
+          let width = 56 + ((genome >> 10) & 22) + (clamp(extent - 12, 64, 250) >> 3);
           let c_mid = (canopy * 17) >> 5;
           let ch = h - c_mid;
-          let ox1 = 122 + ((seed & 31) - 16);
-          let oz1 = 92 + (((seed >> 3) & 31) - 16);
-          let d1 = norm2(norm2(x - ox1, z - oz1), (ch + 38) * 5 >> 2) - (width + 18);
-          let d2 = norm2(norm2(x + ox1 + 20, z + oz1 - 24), (ch - 34) * 5 >> 2) - (width + 14);
-          let d3 = norm2(norm2(x - 40, z + 128), (ch - 90) * 5 >> 2) - (width + 8);
-          let d4 = norm2(norm2(x + 74, z - 114), (ch + 16) * 5 >> 2) - (width + 14);
-          let d5 = norm2(norm2(x - 20, z + 18), (ch - 134) * 5 >> 2) - (width + 6);
-          let d6 = norm2(norm2(x + 30, z - 34), (ch + 88) * 5 >> 2) - (width + 10);
+          let ox1 = 114 + ((seed & 31) - 16);
+          let oz1 = 86 + (((seed >> 3) & 31) - 16);
+          let d1 = norm2(norm2(x - ox1, z - oz1), (ch + 36) * 5 >> 2) - (width + 22);
+          let d2 = norm2(norm2(x + ox1 + 16, z + oz1 - 20), (ch - 32) * 5 >> 2) - (width + 18);
+          let d3 = norm2(norm2(x - 36, z + 118), (ch - 84) * 5 >> 2) - (width + 14);
+          let d4 = norm2(norm2(x + 68, z - 106), (ch + 16) * 5 >> 2) - (width + 18);
+          let d5 = norm2(norm2(x - 18, z + 16), (ch - 124) * 5 >> 2) - (width + 12);
+          let d6 = norm2(norm2(x + 28, z - 30), (ch + 82) * 5 >> 2) - (width + 16);
           let crown = min(min(min(d1, d2), min(d3, d4)), min(d5, d6)) + ruff;
           (max(crown, hole) << 2) + 3
         }
@@ -1218,10 +1280,10 @@ world BrowserWalk {
     let bark = min(min(main_limb, side_limb), sub_limb);
 
     if snag {
-      max(((0 - h) << 2) | 2, (bark << 2) + 2)
+      max(((0 - h - 16) << 2) | 2, (bark << 2) + 2)
     } else {
-      let broad = min(400, canopy * (62 + ((genome >> 11) & 15)) >> 8);
-      let extent = if fir { min(370, (canopy - h) * 7 >> 4) } else { broad - (abs(h - (canopy * 5 >> 3)) >> 3) };
+      let broad = min(400, canopy * (64 + ((genome >> 11) & 15)) >> 8);
+      let extent = if fir { min(420, (canopy - h) * 9 >> 4) } else { broad - (abs(h - (canopy * 5 >> 3)) >> 3) };
       let near = max(max(norm2(u, v) - extent - 140, (canopy >> 3) - h), h - canopy);
       let bough = repeat(max: 1, gate = if near < 18 && h <= canopy { 0 } else { -1 }) {
         if gate >= 0 { whorl(u, h, v, canopy, seed, genome, fir, extent, pruned_mask, leaf_dens) }
@@ -1233,7 +1295,7 @@ world BrowserWalk {
       let skip = if h > canopy { max(above, 4) } else {
         if h < (canopy >> 3) { max(4, canopy_gap) } else { max(12, near) } };
       let distance = min((bark << 2) + 2, min(cluster, (skip << 2) + 3));
-      max(((0 - h) << 2) | 2, distance)
+      max(((0 - h - 16) << 2) | 2, distance)
     }
   }
 
@@ -1307,11 +1369,16 @@ world BrowserWalk {
     let g3=surface_height[index_at(anchor,a+65)];
     let ground=bilerp(g0,g1,g2,g3,gx&1023,gz&1023);
     let base_gap = y - ground;
-    // Domain-warped organic meandering water depth (ONLY evaluated within 96 units of ground -> 3x faster raymarch!)
-    let water_raw = repeat(max: 1, gate = if base_gap < 96 { 0 } else { -1 }) {
-      if gate >= 0 { depth(anchor, gx, gz) } else { gate }
+    // Conservative free-surface bound from 4 cell corners (never clips deep lakes > 96, skips dry cells at 0 cost!)
+    let w0 = Valley__water[index_at(anchor, a)];
+    let w1 = Valley__water[index_at(anchor, a + 1)];
+    let w2 = Valley__water[index_at(anchor, a + 64)];
+    let w3 = Valley__water[index_at(anchor, a + 65)];
+    let w_max = max(max(w0, w1), max(w2, w3));
+    let water_raw = repeat(max: 1, gate = if w_max > 0 && base_gap < w_max + 24 { 0 } else { -1 }) {
+      if gate >= 0 { water_above_exact(g0, g1, g2, g3, w0, w1, w2, w3, gx & 1023, gz & 1023, ground) } else { gate }
     };
-    let water_q8 = if base_gap < 96 { water_raw } else { 0 };
+    let water_q8 = if w_max > 0 && base_gap < w_max + 24 { water_raw } else { 0 };
     let bed = Valley__rock[j]+Valley__soil[j]-Valley__datum();
     let floor_gap = base_gap - water_q8;
     let h = y-bed;
@@ -1325,8 +1392,9 @@ world BrowserWalk {
     let bud_meta = Valley__bud_export_meta[j];
     let health = (bud_meta >> 24) & 15;
     // Committed submerged-channel drowning exclusion: living crowns NEVER grow out of
-    // drowned/anoxic river channels; drowned woody stock renders strictly as leafless snags!
-    let is_snag = health == 3 || (live_canopy == 0 && snag_stock > 0);
+    // drowned/anoxic river channels or deep standing floods; submerged woody stock renders strictly as leafless snags!
+    let deep_flood = Valley__water[j] >= 10 || water_q8 >= 10;
+    let is_snag = health == 3 || deep_flood || (live_canopy == 0 && snag_stock > 0);
     let canopy = if live_canopy > 0 { live_canopy }
                  else { if snag_stock > 0 { clamp(160 + snag_stock * 36, 160, 520) } else { 0 } };
     let jx = tree_jx(u, v);
@@ -1345,19 +1413,18 @@ world BrowserWalk {
       } else { live }
     };
     let woody=if in_tree_h { tree>>2 } else { if canopy > 0 { max(16, max(h - canopy, norm2(ax - jx, az - jz) - 420)) } else { 2048 } };
-    let max_herb = if built { 0 } else { if Valley__shrub[j]>0 { 330 } else { if Valley__sedge[j] > 0 { 180 }
-                   else { if Valley__fern[j]>0 { 180 } else { if Valley__grass[j]>0 { 118 } else { 0 } } } } };
+    let max_herb = if built { 0 } else { 112 };
     let bound = base_gap-max_herb;
-    let detail = repeat(max: 1, sprout = if bound<8 && max_herb>0  { 0 } else { -1 }) {
-      if sprout>=0 { herbs(j, x, base_gap, z, water_q8) } else { sprout }
+    let detail = repeat(max: 1, sprout = if bound<8 && max_herb>0 && t < 5600 { 0 } else { -1 }) {
+      if sprout>=0 { herbs(anchor, j, x, base_gap, z, gx, gz, water_q8) } else { sprout }
     };
-    let tuft = if max_herb == 0 { 65536 } else { if bound>=8 { bound } else { min(27,detail>>4) } };
+    let tuft = if max_herb == 0 || t >= 5600 { 65536 } else { if bound>=8 { bound } else { min(27,detail>>4) } };
     // Large stratified granite outcrops & wet shoreline cobbles (tested within 104 units of ground!)
     let boulder_gap = repeat(max: 1, gate = if !built && base_gap < 104 && base_gap > -24 && t < 6400 { 0 } else { -1 }) {
       if gate>=0 { boulder_sdf(gx, base_gap, gz, water_q8, Valley__soil[j], Valley__mineral[j]) } else { gate }
     };
     let rock_d = if !built && base_gap < 104 && base_gap > -24 && t < 6400 { boulder_gap } else { max(16, base_gap - 96) };
-    let rock_vis = if water_q8 >= 3 && floor_gap < rock_d { 65536 } else { rock_d };
+    let rock_vis = if water_q8 >= 1 && floor_gap < rock_d { 65536 } else { rock_d };
     let gap = min(min(min(floor_gap, tuft), woody), rock_vis);
     let ex = if sx == 0 { 65536 } else { (abs(sx)*512-sx*ax+255)>>8 };
     let ez = if sz == 0 { 65536 } else { (abs(sz)*512-sz*az+255)>>8 };
@@ -1368,7 +1435,7 @@ world BrowserWalk {
     let part = if woody <= 2 { tree&3 }
       else { if rock_vis <= 2 && rock_vis < floor_gap { 8 }
       else { if tuft<=2 && tuft<floor_gap { detail&15 }
-      else { if water_q8 >= 3 { 1 } else { 0 } } } };
+      else { if water_q8 >= 1 { 1 } else { 0 } } } };
     if gx < 512 || gx >= 64512 || gz < 512 || gz >= 64512 || y > 14200 { -1 }
     else { if gap <= 2 { -2-t-(part<<18) } else { t + spacing } }
   }
@@ -1441,7 +1508,7 @@ world BrowserWalk {
     let groove=clamp((h+24)>>3,0,26);
     let lum=clamp(172+groove+((facing*3)>>3)-wet_ring,118,216);
     let base_b=multiply_albedo(bark,lum+10,lum+6,lum-4);
-    let is_snag = Valley__tree_cm[j] == 0 && Valley__drowned_snag[j] > 0;
+    let is_snag = ((Valley__bud_export_meta[j] >> 24) & 15) == 3 || Valley__water[j] >= 10 || (Valley__tree_cm[j] == 0 && Valley__drowned_snag[j] > 0);
     // Bleached silver-grey water-logged wood on committed drowned snags vs mossy living trunks!
     if is_snag {
       let snag_col = rgb(clamp(124 + (facing >> 3) - wet_ring, 56, 168),
@@ -1453,18 +1520,21 @@ world BrowserWalk {
     }
   }
 
-  // Real 3D terrain normal from 4-tap finite-difference relief() gradient.
+  // Smooth C1 3D terrain normal from wide 512-unit finite-difference relief() gradient + subtle fBm micro-relief
+  // (eliminates 1-unit integer quantization contour banding & checkerboard meadow shadows completely!).
   step @snapshot terrain_normal_pack(anchor:idx<Valley__Cell>,gx:i32,gz:i32)->i32 {
-    let h_w=relief(anchor,max(0,gx-24),gz);
-    let h_e=relief(anchor,min(64511,gx+24),gz);
-    let h_s=relief(anchor,gx,min(64511,gz+24));
-    let h_n=relief(anchor,gx,max(0,gz-24));
-    let sx=(h_w-h_e)*5;
-    let sz=(h_s-h_n)*5;
-    let len=max(1,length_q8((sx*sx+sz*sz+57600)>>8));
-    let nx=clamp((sx<<4)/len,-256,256);
-    let ny=clamp((240<<4)/len,16,256);
-    let nz=clamp((sz<<4)/len,-256,256);
+    let h_w=relief(anchor,max(0,gx-256),gz);
+    let h_e=relief(anchor,min(64511,gx+256),gz);
+    let h_s=relief(anchor,gx,min(64511,gz+256));
+    let h_n=relief(anchor,gx,max(0,gz-256));
+    let mx=(Cinema__vnoise2_q8(gx<<1,gz<<1)-128)>>4;
+    let mz=(Cinema__vnoise2_q8((gx<<1)+97,(gz<<1)+53)-128)>>4;
+    let sx=((h_w-h_e)>>1) + mx;
+    let sz=((h_s-h_n)>>1) + mz;
+    let len=max(1,Cinema__isqrt16(sx*sx+sz*sz+65536));
+    let nx=clamp((sx<<8)/len,-256,256);
+    let ny=clamp(65536/len,16,256);
+    let nz=clamp((sz<<8)/len,-256,256);
     Flux__bands(nx+256,ny+256,nz+256)
   }
 
@@ -1495,10 +1565,14 @@ world BrowserWalk {
     let lich_w=if dry_top && moss_n>152 && speck<128 { clamp((moss_n-152)*3,0,128) } else { 0 };
     let lich_col=if (Cinema__hash2(gx>>5,gz>>5)&1)==0 { rgb(112,132,96) } else { rgb(138,120,76) };
     let with_lichen=mix_rgb(with_moss,lich_col,lich_w);
-    // Grounded natural slate crevices + mossy wet-collar transition synced to committed flood history!
+    // Grounded natural slate crevices + bilinearly smooth mossy wet-collar transition synced to committed flood history!
     let base_ao=clamp(34-(above_g*2),0,34);
-    let hw_r=high_water[j];
-    let damp_r=bank_damp[j];
+    let rc=clamp(gx>>10,0,62)+clamp(gz>>10,0,62)*64;
+    let r0=index_at(anchor,rc); let r1=index_at(anchor,rc+1);
+    let r2=index_at(anchor,rc+64); let r3=index_at(anchor,rc+65);
+    let rtx=gx&1023; let rtz=gz&1023;
+    let hw_r=bilerp(high_water[r0],high_water[r1],high_water[r2],high_water[r3],rtx,rtz);
+    let damp_r=bilerp(bank_damp[r0],bank_damp[r1],bank_damp[r2],bank_damp[r3],rtx,rtz);
     let wet_meniscus=if wet_h>0 || above_w<34 { clamp(44-((max(0,above_w)*5)>>2),0,44) } else { 0 };
     let collar_reach=max(36, hw_r + 28);
     let flood_collar=if damp_r>8 && above_w<collar_reach {
@@ -1527,8 +1601,10 @@ world BrowserWalk {
   }
   // Slope-, moisture-, and canopy-driven organic Nordic riverbank, mossy forest loam,
   // heather hillslope, pebble shingle, exposed granite scree, wet meniscus & frost!
+  // sub_w in [0..256]: 0 = dry/damp exposed bank, 256 = deep submerged riverbed (C0 continuous across wet->0!).
   step @snapshot bank(anchor:idx<Valley__Cell>,j:idx<Valley__Cell>,earth:idx<Soil__Texel>,stone:idx<Rock__Texel>,
-                      gx:i32,gz:i32,under:bool,dir:i32)->i32 {
+                      gx:i32,gz:i32,sub_w:i32,dir:i32)->i32 {
+    let dry_w=256 - clamp(sub_w, 0, 256);
     let cell=clamp(gx>>10,0,62)+clamp(gz>>10,0,62)*64;
     let i0=index_at(j,cell);
     let i1=index_at(j,cell+1);
@@ -1536,19 +1612,21 @@ world BrowserWalk {
     let i3=index_at(j,cell+65);
     let tx=gx&1023;
     let tz=gz&1023;
-    let cover=if under { 0 } else {
-      bilerp(turf_area(i0),turf_area(i1),turf_area(i2),turf_area(i3),tx,tz)
-    };
+    let cover=(bilerp(turf_area(i0),turf_area(i1),turf_area(i2),turf_area(i3),tx,tz) * dry_w) >> 8;
     let deposit=bilerp(layer(i0),layer(i1),layer(i2),layer(i3),tx,tz);
     let porous=bilerp(clay(i0),clay(i1),clay(i2),clay(i3),tx,tz);
     let loam=bilerp(Valley__soil[i0],Valley__soil[i1],Valley__soil[i2],Valley__soil[i3],tx,tz);
     let leaf_cov=bilerp(Valley__leaf_area[i0],Valley__leaf_area[i1],Valley__leaf_area[i2],Valley__leaf_area[i3],tx,tz);
     let duff_b=bilerp(Valley__conifer_duff[i0],Valley__conifer_duff[i1],Valley__conifer_duff[i2],Valley__conifer_duff[i3],tx,tz);
     let roots_b=bilerp(Valley__exposed_roots[i0],Valley__exposed_roots[i1],Valley__exposed_roots[i2],Valley__exposed_roots[i3],tx,tz);
-    let shore_w=Valley__shore_grade[j];
-    let s_pebble=Hydro__shore_pebble(shore_w);
-    let s_mud=Hydro__shore_mud(shore_w);
-    let s_litter=Hydro__shore_litter(shore_w);
+    // Smooth bilinear interpolation of ALL shore_grade channels (ZERO 4m nearest-neighbor grid snaps!)
+    let sg0=Valley__shore_grade[i0];
+    let sg1=Valley__shore_grade[i1];
+    let sg2=Valley__shore_grade[i2];
+    let sg3=Valley__shore_grade[i3];
+    let s_pebble=bilerp(Hydro__shore_pebble(sg0),Hydro__shore_pebble(sg1),Hydro__shore_pebble(sg2),Hydro__shore_pebble(sg3),tx,tz);
+    let s_mud=bilerp(Hydro__shore_mud(sg0),Hydro__shore_mud(sg1),Hydro__shore_mud(sg2),Hydro__shore_mud(sg3),tx,tz);
+    let s_litter=bilerp(Hydro__shore_litter(sg0),Hydro__shore_litter(sg1),Hydro__shore_litter(sg2),Hydro__shore_litter(sg3),tx,tz);
     let mineral=bilerp(Valley__mineral[i0]*48,Valley__mineral[i1]*48,
                        Valley__mineral[i2]*48,Valley__mineral[i3]*48,tx,tz);
     let ice=bilerp(Valley__ice[i0],Valley__ice[i1],Valley__ice[i2],Valley__ice[i3],tx,tz);
@@ -1564,19 +1642,31 @@ world BrowserWalk {
     let fbm_detail=Cinema__vnoise2_q8(gx<<1,gz<<1);
     let fbm_mid=(Cinema__vnoise2_q8(gx,gz)*170 + fbm_detail*86)>>8;
     let tile=fbm_mid-128+((fbm_macro-128)>>1);
-    // Rounded wet river pebbles & dark mineral shingle on submerged riverbed & shoreline margins
-    let peb_d=(abs(((gx*5 + (fbm_detail>>1)) & 63) - 32) + abs(((gz*5 - (fbm_mid>>1)) & 63) - 32)) << 2;
-    let peb_tone=Cinema__hash2((gx>>4)*7+3,(gz>>4)*11+5);
-    let peb_shade=clamp(204-(peb_d>>1)+((peb_tone&63)-32),96,236);
-    let shingle_col=rgb((92*peb_shade)>>8,(96*peb_shade)>>8,(84*peb_shade)>>8);
+    // 2-scale organic jittered riverbed cobbles & fine mineral gravel (rich natural stones under clear water!)
+    let p_wx = gx + ((fbm_mid - 128) >> 1);
+    let p_wz = gz + ((fbm_detail - 128) >> 1);
+    let pcx = p_wx >> 5;
+    let pcz = p_wz >> 5;
+    let p_jx = (p_wx & 31) - 8 - ((Cinema__hash2(pcx * 13 + 7, pcz * 29 + 11) * 16) >> 8);
+    let p_jz = (p_wz & 31) - 8 - ((Cinema__hash2(pcx * 31 + 19, pcz * 17 + 5) * 16) >> 8);
+    let cobble_r = norm2(p_jx, p_jz);
+    let cobble_hue = Cinema__hash2(pcx * 43 + 3, pcz * 61 + 17);
+    let fine_gravel = (Cinema__hash2(gx >> 2, gz >> 2) - 128) >> 2;
+    let peb_shade = clamp(216 - cobble_r * 7 + ((cobble_hue & 63) - 32) + fine_gravel, 78, 236);
+    let warm_stone = (cobble_hue >> 6) & 3;
+    let stone_r = if warm_stone == 0 { 104 } else { if warm_stone == 1 { 88 } else { 78 } };
+    let stone_g = if warm_stone == 0 { 96 } else { if warm_stone == 1 { 92 } else { 84 } };
+    let stone_b = if warm_stone == 0 { 76 } else { if warm_stone == 1 { 88 } else { 86 } };
+    let shingle_col=rgb((stone_r*peb_shade)>>8,(stone_g*peb_shade)>>8,(stone_b*peb_shade)>>8);
     let wash=clamp(deposit+(((256-abs(128-deposit)*2)*tile)>>9),0,256);
     let ochre=mix_rgb(rgb(138,118,86),rgb(122,114,98),clamp(mineral-48,0,256));
     let sand=multiply_albedo(ochre,236+(tile>>2),236+(tile>>2),236+(tile>>2));
     let dirt=mix_rgb(a,sand,wash);
     let mud_col=rgb(52+(fbm_mid>>4),44+(fbm_mid>>4),34+(fbm_macro>>4));
     let dirt_graded=mix_rgb(dirt,mud_col,clamp(s_mud,0,192));
-    let peb_mix=if under { clamp(160 + (s_pebble >> 1) - (s_mud >> 1), 84, 232) }
-                else { clamp((deposit>>1)+(porous>>1)+(s_pebble>>2),0,176) };
+    let peb_dry=clamp((deposit>>1)+(porous>>1)+(s_pebble>>2),0,176);
+    let peb_sub=clamp(160 + (s_pebble >> 1) - (s_mud >> 1), 84, 232);
+    let peb_mix=(peb_dry * dry_w + peb_sub * (256 - dry_w)) >> 8;
     let bed_shingle=mix_rgb(dirt_graded,shingle_col,peb_mix);
     // Expose stratified dark granite scree ONLY on genuinely steep faces!
     let rock_mix=clamp(max(220-loam*7, (steep*5)>>2)+((tile)>>2)-24,0,240);
@@ -1592,46 +1682,42 @@ world BrowserWalk {
     let ground_veg=mix_rgb(turf_blend,heather_col,clamp((fbm_detail-132)*2,0,136));
     let forest_lit=mix_rgb(ground_veg,litter_col,clamp(((leaf_cov*3)>>2) + (s_litter>>2),0,172));
     // Committed pine-needle conifer duff ring displaces bright turf cleanly beneath conifers!
-    let duff_w=if under { 0 } else { clamp((duff_b * 232) >> 8, 0, 224) };
+    let duff_w=(clamp((duff_b * 232) >> 8, 0, 224) * dry_w) >> 8;
     let forest_duff=mix_rgb(forest_lit,duff_col,duff_w);
-    // Subtle gnarly exposed surface root ridges on duff rings & eroded slopes (Valley__exposed_roots)!
-    let root_rib=if !under && roots_b > 48 && fbm_detail > 144 {
-      clamp(((roots_b - 48) * (fbm_detail - 144)) >> 8, 0, 128)
+    // Subtle gnarly exposed surface root ridges + fallen forest-floor woody debris & mossy hummocks!
+    let root_rib=if dry_w > 32 && roots_b > 48 && fbm_detail > 144 {
+      (clamp(((roots_b - 48) * (fbm_detail - 144)) >> 8, 0, 128) * dry_w) >> 8
     } else { 0 };
-    let forest_floor=mix_rgb(forest_duff,rgb(76,56,38),root_rib);
-    // Lush sweeping hillside grass/moss/heather tapestry (suppressed where conifer duff dominates!)
+    let twig_n = Cinema__ridged2_q8((gx << 1) + (fbm_mid >> 1), (gz << 1) - (fbm_macro >> 1));
+    let debris_w = if dry_w > 32 && leaf_cov > 18 && twig_n > 188 { (clamp((twig_n - 188) * 3, 0, 128) * dry_w) >> 8 } else { 0 };
+    let with_debris = mix_rgb(forest_duff, rgb(68, 48, 32), debris_w);
+    let forest_floor=mix_rgb(with_debris,rgb(76,56,38),root_rib);
+    // Lush sweeping hillside grass/moss/heather tapestry (blends continuously to 0 under deep water!)
     let slope_soft=clamp(256 - ((steep*5)>>2), 28, 256);
-    let upland_cover=if under { 0 } else { clamp(max(cover, (slope_soft * clamp(148 + ((fbm_macro-112)), 96, 248)) >> 8), 0, 248) };
+    let upland_cover=(clamp(max(cover, (slope_soft * clamp(148 + ((fbm_macro-112)), 96, 248)) >> 8), 0, 248) * dry_w) >> 8;
     let base=mix_rgb(dry,forest_floor,upland_cover);
-    // Smooth continuous meander-aligned waterline + committed physical flood-history damp band & wrack strandline!
-    let mgx=meander_gx(gx,gz);
-    let mgz=meander_gz(gx,gz);
-    let mcell=clamp(mgx>>10,0,62)+clamp(mgz>>10,0,62)*64;
-    let m0=index_at(j,mcell);
-    let m1=index_at(j,mcell+1);
-    let m2=index_at(j,mcell+64);
-    let m3=index_at(j,mcell+65);
-    let mtx=mgx&1023;
-    let mtz=mgz&1023;
-    let w_b=bilerp(Valley__water[m0],Valley__water[m1],Valley__water[m2],Valley__water[m3],mtx,mtz);
-    let damp_hist=bilerp(bank_damp[m0],bank_damp[m1],bank_damp[m2],bank_damp[m3],mtx,mtz);
-    let wrack_b=bilerp(wrack_load[m0],wrack_load[m1],wrack_load[m2],wrack_load[m3],mtx,mtz);
+    // Terrain-consistent bilinear waterline, thin-film dielectric wetting & committed flood-history damp/wrack bands
+    // (ZERO desynced meander shift and ZERO 4m rectangular cell snaps!).
+    let w_b=bilerp(Valley__water[i0],Valley__water[i1],Valley__water[i2],Valley__water[i3],tx,tz);
+    let damp_hist=bilerp(bank_damp[i0],bank_damp[i1],bank_damp[i2],bank_damp[i3],tx,tz);
+    let wrack_b=bilerp(wrack_load[i0],wrack_load[i1],wrack_load[i2],wrack_load[i3],tx,tz);
     // Tangled dark russet-ochre twig & leaf wrack mats lodged along the receding high-water strandline!
     let strand_fib=clamp((fbm_detail * 3 + fbm_mid) >> 2, 0, 255);
-    let wrack_w=if under || wrack_b < 10 { 0 } else {
-      clamp(((wrack_b - 8) * clamp(strand_fib - 52, 0, 224)) >> 8, 0, 212)
+    let wrack_w=if dry_w <= 16 || wrack_b < 4 { 0 } else {
+      (clamp(((wrack_b - 3) * clamp(strand_fib - 24, 0, 240)) >> 8, 0, 232) * dry_w) >> 8
     };
     let drift_twig=if strand_fib > 168 { 176 } else { 44 };
     let wrack_col=mix_rgb(rgb(64, 46, 26), rgb(146, 126, 92), drift_twig);
     let with_wrack=mix_rgb(base, wrack_col, wrack_w);
-    // Continuous index-matched darkening across BOTH current waterline AND receding committed flood damp band!
-    let w_edge=clamp(w_b*6 + (fbm_mid>>2) - 24, 0, 256);
-    let hist_damp=(damp_hist * 96) >> 8;
-    let meniscus=if under { 112 } else { max((w_edge * 84) >> 8, hist_damp) };
-    let damp_k=clamp(256-meniscus-(porous>>3),134,256);
-    let earth_final=multiply_albedo(with_wrack,damp_k,damp_k+6,clamp(damp_k+12,134,256));
+    // Continuous index-matched thin-film dielectric darkening across thin rain runoff, shoreline meniscus & flood damp band!
+    let w_edge=if w_b > 0 { clamp(w_b*10 + (fbm_mid>>3) - 8, 0, 256) } else { 0 };
+    let hist_damp=(damp_hist * 144) >> 8;
+    let dry_men=max((w_edge * 84) >> 8, hist_damp);
+    let meniscus=(dry_men * dry_w + 104 * (256 - dry_w)) >> 8;
+    let damp_k=clamp(256-meniscus-(porous>>3),124,256);
+    let earth_final=multiply_albedo(with_wrack,damp_k,damp_k+6,clamp(damp_k+12,124,256));
     // Delicate translucent crystalline morning hoarfrost on grass tips (ZERO solid opaque white-cream blobs!)
-    let frost=if under || fbm_detail<132 { 0 } else { clamp((ice*((fbm_detail-132)>>2))>>4,0,56) };
+    let frost=if dry_w <= 16 || fbm_detail<132 { 0 } else { (clamp((ice*((fbm_detail-132)>>2))>>4,0,56) * dry_w) >> 8 };
     mix_rgb(earth_final,rgb(206,222,232),frost)
   }
 
@@ -1650,7 +1736,7 @@ world BrowserWalk {
       rock_surface(anchor,j,stone,gx,y,gz,dir)
     } else {
       if part < 2 {
-        let floor_color = bank(anchor,j,earth,stone,gx,gz,part==1,dir);
+        let floor_color = bank(anchor,j,earth,stone,gx,gz,if part==1 { 256 } else { 0 },dir);
         if part==1 {
           let wet = depth(anchor,gx,gz);
           let sediment = clamp((Valley__load[j]<<8)/max(Valley__water[j],1),0,256);
@@ -1710,7 +1796,7 @@ world BrowserWalk {
       gx & 1023, gz & 1023);
     let base_gap = y - ground;
     let live_canopy = (Valley__tree_cm[j] * 655) >> 8;
-    let is_snag = Valley__tree_cm[j] == 0 && Valley__drowned_snag[j] > 0;
+    let is_snag = ((Valley__bud_export_meta[j] >> 24) & 15) == 3 || Valley__water[j] >= 10 || (Valley__tree_cm[j] == 0 && Valley__drowned_snag[j] > 0);
     let canopy = if live_canopy > 0 { live_canopy } else { if is_snag { clamp(160 + Valley__drowned_snag[j] * 36, 160, 520) } else { 0 } };
     let has_tree = canopy > 0;
     let jx = tree_jx(u, v);
@@ -1789,91 +1875,96 @@ world BrowserWalk {
         blend_energy((a>>16)&255,(b>>16)&255,t))
   }
 
-  // Free surface height for reflections & capillary meniscus (aligned with meander warp!).
+  // Free surface height for reflections & capillary meniscus (100% consistent with terrain (gx, gz)!).
   step @snapshot free_surface(anchor:idx<Valley__Cell>,gx:i32,gz:i32)->i32 {
-    let mgx=meander_gx(gx,gz);
-    let mgz=meander_gz(gx,gz);
-    let a=clamp(mgx>>10,0,62)+clamp(mgz>>10,0,62)*64;
+    let a=clamp(gx>>10,0,62)+clamp(gz>>10,0,62)*64;
     let b0=surface_height[index_at(anchor,a)];
     let b1=surface_height[index_at(anchor,a+1)];
     let b2=surface_height[index_at(anchor,a+64)];
     let b3=surface_height[index_at(anchor,a+65)];
-    let bed=bilerp(b0,b1,b2,b3,mgx&1023,mgz&1023);
-    bed+water_above(anchor,a,mgx&1023,mgz&1023,b0,b1,b2,b3,bed)
+    let bed=bilerp(b0,b1,b2,b3,gx&1023,gz&1023);
+    bed+water_above(anchor,a,gx&1023,gz&1023,b0,b1,b2,b3,bed)
   }
 
   // Anti-aliased flow-advected anisotropic capillary + gravity wave interference.
-  // Smooth distance filtering eliminates far-field horizontal scanline aliasing!
-  step @snapshot ripple(j:idx<Valley__Cell>,x:i32,z:i32,stamp:i32,wet:i32,dist:i32)->i32 {
+  // Bilinearly interpolated flow current, film_b & speed_b + 6 incommensurate diagonally-rotated
+  // wave trains eliminate BOTH 4m per-cell parcel seams AND horizontal Venetian-blind water slats!
+  step @snapshot ripple(j:idx<Valley__Cell>,x:i32,z:i32,stamp:i32,wet:i32,dist:i32,
+                        film_b:i32,speed_b:i32,cur_u:i32,cur_v:i32)->i32 {
     let substep=stamp&63;
-    let flow=Valley__current[j];
-    let u=(flow&4095)-1024;
-    let v=(flow>>12)-1024;
-    let path=Valley__parcel[j];
-    let px=x-(path&4095)-((u*substep)>>6);
-    let pz=z-(path>>12)-((v*substep)>>6);
+    let px=x-((cur_u*substep)>>6);
+    let pz=z-((cur_v*substep)>>6);
     let wx=Valley__wind_x[j];
     let wz=0-Valley__wind_z[j];
-    let east=wx*4-u*5;
-    let north=wz*4-v*5;
+    let east=wx*4-cur_u*5;
+    let north=wz*4-cur_v*5;
     let scale=max(1,abs(east)+abs(north));
     let ex=(east*256)/scale;
     let nz=(north*256)/scale;
-    let drive=clamp(52+(scale>>4),44,176);
-    let impact=min(180,(Valley__rain[j]<<4)+(Valley__flow[j]));
-    let exposed=min(256,176+(wet<<4));
-    // Committed surface_film damps capillary ripples on glassy stagnant pools; fast riffles stay lively!
-    let film_damp=clamp(256 - ((Valley__surface_film[j] * 3) >> 2), 64, 256);
-    let speed_boost=clamp(224 + (Valley__flow_speed[j] >> 2), 224, 340);
+    let drive=clamp(38+(scale>>5),36,124);
+    let impact=min(140,(Valley__rain[j]<<4)+(Valley__flow[j]));
+    // Smooth shoreline capillary meniscus: wave amplitude ramps smoothly from 0 as depth -> 0!
+    let exposed=clamp(wet*12,0,256);
+    // Committed bilinear surface_film damps capillary ripples on glassy stagnant pools; fast riffles stay lively!
+    let film_damp=clamp(256 - ((film_b * 3) >> 2), 48, 256);
+    let speed_boost=clamp(216 + (speed_b >> 2), 216, 332);
     let wave_gain=(film_damp * speed_boost) >> 8;
-    // Smooth distance low-pass filter kills high-frequency horizontal scanline stripes!
-    let fine_aa=clamp(256-(dist>>4),24,256);
-    let mid_aa=clamp(256-(dist>>5),64,256);
-    // 4 rotated non-axis-aligned wave trains (no horizontal Z alignment!)
-    let w1=View__sine((px*23+pz*17)*14 - stamp*4211);
-    let w2=View__sine((px*19-pz*29)*14 - stamp*5437 + (w1>>1));
-    let w3=View__sine((px*43+pz*37)*12 - stamp*7817 - (w2>>1));
-    let w4=View__sine((px*67-pz*59)*10 - stamp*10253 + (w1>>2));
-    let gx_s=((((w1*ex)>>8)+((w2*160)>>8))*mid_aa + (((w3*140+w4*96)>>8)*fine_aa))>>8;
-    let gz_s=((((w1*nz)>>8)-((w2*180)>>8))*mid_aa + (((w3*110-w4*130)>>8)*fine_aa))>>8;
+    // Smooth distance low-pass filter kills foreshortened horizontal scanline stripes!
+    let fine_aa=clamp(256-(dist>>3),12,256);
+    let mid_aa=clamp(256-(dist>>4),36,256);
+    let micro_aa=clamp(256-(dist>>2),0,200);
+    // 6 incommensurate diagonally-rotated non-axis-aligned gravity + capillary wave trains
+    let w1=View__sine((px*23+pz*19)*11 - stamp*4211);
+    let w2=View__sine((px*27-pz*21)*11 - stamp*5437 + (w1>>1));
+    let w3=View__sine((px*41+pz*37)*9 - stamp*7817 - (w2>>1));
+    let w4=View__sine((px*53-pz*39)*9 - stamp*10253 + (w1>>2));
+    let w5=View__sine((px*89+pz*67)*8 - stamp*13619 + (w3>>2));
+    let w6=View__sine((px*73-pz*97)*8 - stamp*16273 - (w4>>2));
+    let gx_s=((((w1*ex)>>8)+((w2*148)>>8))*mid_aa + (((w3*124+w4*96)>>8)*fine_aa) + (((w5*84+w6*68)>>8)*micro_aa))>>8;
+    let gz_s=((((w1*nz)>>8)-((w2*156)>>8))*mid_aa + (((w3*108-w4*116)>>8)*fine_aa) + (((w5*72-w6*84)>>8)*micro_aa))>>8;
     let ax=gx_s*drive + ((w3*impact*fine_aa)>>10);
     let az=gz_s*drive + ((w4*impact*fine_aa)>>10);
-    let sx=clamp((((ax>>11)*exposed)>>8) * wave_gain >> 8,-920,920);
-    let sz=clamp((((az>>11)*exposed)>>8) * wave_gain >> 8,-920,920);
+    let sx=clamp((((ax>>11)*exposed)>>8) * wave_gain >> 8,-440,440);
+    let sz=clamp((((az>>11)*exposed)>>8) * wave_gain >> 8,-440,440);
     (sx+2048)|((sz+2048)<<12)
   }
 
   // 8-band physical Beer-Lambert river column with Cauchy chromatic dispersion caustics!
-  // Driven strictly by committed Valley__suspended_sediment, Valley__dissolved_tannin & Valley__stagnation_ticks:
-  // fast aerated riffles stay crystal-clear alpine emerald with vivid caustics; calm stagnant pools
-  // turn murky tea/amber-olive with organic tannin absorption obscuring the submerged bed!
+  // Bilinearly interpolated tannin_b, stag_b, silt_b, water_b -> ZERO 4m grid seams!
+  // True continuous depth->0 shoreline: as wet->0, path->0 and exp(-sigma*path)->1.0 cleanly revealing dark wet bed!
   step @snapshot submerged_hdr(anchor:idx<Valley__Cell>,earth:idx<Soil__Texel>,stone:idx<Rock__Texel>,
-                  j:idx<Valley__Cell>,gx:i32,y:i32,gz:i32,wet:i32,tx:i32,ty:i32,tz:i32,stamp:i32,dir:i32)->i32 {
+                  gx:i32,y:i32,gz:i32,wet:i32,tx:i32,ty:i32,tz:i32,stamp:i32,dir:i32,
+                  tannin_b:i32,stag_b:i32,silt_b:i32,water_b:i32)->i32 {
     let vertical=max(1024,0-ty);
     let trial=(wet<<12)/vertical;
     let contact=relief(anchor,gx+((tx*trial)>>12),gz-((tz*trial)>>12));
-    // Anchor optical path length to meander-warped depth `wet` (never collapses to 0 on meander curves!)
-    let geo_len=((y-contact)<<12)/vertical;
-    let length=clamp(max(wet*3 + 18, geo_len), 28, max(72, trial*2 + 32));
+    // Exact continuous physical path length: goes cleanly to 0 as wet -> 0 (ZERO binary shoreline cutout!)
+    let geo_len=max(0,((y-contact)<<12)/vertical);
+    let length=clamp(min(max(wet*3, geo_len), wet*5 + 2), 0, max(4, trial*2 + 12));
     let a=clamp(gx+((tx*length)>>12),0,64511);
     let b=clamp(gz-((tz*length)>>12),0,64511);
     let floor=index_at(anchor,((a+512)>>10)+(((b+512)>>10)<<6));
-    let returning=bank(anchor,floor,earth,stone,a,b,true,dir);
+    let sub_w=clamp(wet * 28, 0, 256);
+    let returning=bank(anchor,floor,earth,stone,a,b,sub_w,dir);
     let sun_vis=clamp(altitude(dir)*3,64,256);
-    // Rich dark wet alpine riverbed cobble radiance (grounded & cool, never blown-out beige sand!)
-    let day_r=52 + ((sun_vis * 124) >> 8);
-    let day_g=68 + ((sun_vis * 134) >> 8);
-    let day_b=76 + ((sun_vis * 132) >> 8);
+    // Exact C0 daylight radiance match with illuminate_hdr() dry wet-bank at wet->0 (ZERO black shoreline ring!)
+    let day_r=122 + ((sun_vis * 256) >> 8);
+    let day_g=128 + ((sun_vis * 244) >> 8);
+    let day_b=132 + ((sun_vis * 204) >> 8);
     let bed_hdr=Cinema__hdr_scale(Cinema__rgb_to_hdr(returning), day_r, day_g, day_b);
-    let tannin=Valley__dissolved_tannin[j];
-    let stag=clamp(Valley__stagnation_ticks[j] >> 2, 0, 128);
-    let silt_q=clamp((Valley__suspended_sediment[j]<<4)/max(16,Valley__water[j]),0,64);
-    let sediment=clamp(silt_q + (tannin >> 2) + (stag >> 3), 0, 128);
-    let clarity=clamp(256 - ((tannin * 3) >> 2) - (stag >> 1), 32, 256);
-    let caust_vis=((sun_vis * clamp(wet * 14, 24, 256)) >> 8) * clarity >> 8;
-    let col_hdr=Cinema__spectral_water_column_hdr(bed_hdr, length + 20 + (tannin >> 2), sediment, a, b, stamp, caust_vis);
-    if tannin > 4 || stag > 8 {
-      let murk_w=clamp(((tannin * 3) >> 2) + (stag >> 1), 0, 188);
+    let stag=clamp(stag_b >> 2, 0, 128);
+    let silt_q=clamp((silt_b<<4)/max(16,water_b),0,64);
+    let sediment=clamp(silt_q + (tannin_b >> 2) + (stag >> 3), 0, 128);
+    let clarity=clamp(256 - ((tannin_b * 3) >> 2) - (stag >> 1), 32, 256);
+    // Depth-attenuated irregular refracted sun-dapple caustics (vanishes continuously at wet->0 and deep water!)
+    let depth_c=(clamp(wet * 10, 0, 144) * Cinema__exp_neg_q8((wet * 3) >> 1)) >> 8;
+    let break_c=clamp(58 + ((Cinema__fbm2_q8((a * 3) >> 1, (b * 3) >> 1) - 88) * 2), 28, 224);
+    let caust_vis=((((sun_vis * depth_c) >> 8) * break_c) >> 8) * clarity >> 8;
+    let opt_len=length + ((tannin_b * min(wet, 32)) >> 6);
+    let col_hdr=Cinema__spectral_water_column_hdr(bed_hdr, opt_len, sediment, a, b, stamp, caust_vis);
+    if tannin_b > 4 || stag > 8 {
+      let raw_murk=clamp(((tannin_b * 3) >> 2) + (stag >> 1), 0, 196);
+      let murk_w=(raw_murk * clamp(wet * 24, 0, 256)) >> 8;
       let tea_hdr=Cinema__hdr_pack(
         (28 * sun_vis) >> 8,
         (36 * sun_vis) >> 8,
@@ -1883,28 +1974,53 @@ world BrowserWalk {
   }
 
   // Linear HDR physical river surface: 8-band Beer-Lambert + Cauchy caustics below,
-  // crisp reflected valley/8-band spectral sky above, GGX sun sparkle (triggers film halation!),
-  // and delicate wet shoreline contact meniscus shimmer!
+  // crisp reflected valley/8-band spectral sky above, Q12 GGX sun sparkle,
+  // smooth bilinear hydrology/water-quality interpolation, and continuous depth->0 shoreline meniscus!
   step @snapshot water_return_hdr(anchor:idx<Valley__Cell>,rind:idx<Bark__Texel>,earth:idx<Soil__Texel>,stone:idx<Rock__Texel>,
                       x:i32,y:i32,z:i32,dx:i32,dy:i32,dz:i32,dist:i32,stamp:i32)->i32 {
     let gx=x+28109;
     let gz=61952-z;
     let j=index_at(anchor,((gx+512)>>10)+(((gz+512)>>10)<<6));
+    // Bilinear cell corners for ALL water-quality columns (ZERO 4m rectangular seams!)
+    let wc=clamp(gx>>10,0,62)+clamp(gz>>10,0,62)*64;
+    let w0=index_at(anchor,wc);
+    let w1=index_at(anchor,wc+1);
+    let w2=index_at(anchor,wc+64);
+    let w3=index_at(anchor,wc+65);
+    let wtx=gx&1023;
+    let wtz=gz&1023;
+    let film=bilerp(Valley__surface_film[w0],Valley__surface_film[w1],Valley__surface_film[w2],Valley__surface_film[w3],wtx,wtz);
+    let f_speed=bilerp(Valley__flow_speed[w0],Valley__flow_speed[w1],Valley__flow_speed[w2],Valley__flow_speed[w3],wtx,wtz);
+    let tannin_b=bilerp(Valley__dissolved_tannin[w0],Valley__dissolved_tannin[w1],Valley__dissolved_tannin[w2],Valley__dissolved_tannin[w3],wtx,wtz);
+    let stag_b=bilerp(Valley__stagnation_ticks[w0],Valley__stagnation_ticks[w1],Valley__stagnation_ticks[w2],Valley__stagnation_ticks[w3],wtx,wtz);
+    let silt_b=bilerp(Valley__suspended_sediment[w0],Valley__suspended_sediment[w1],Valley__suspended_sediment[w2],Valley__suspended_sediment[w3],wtx,wtz);
+    let water_b=bilerp(Valley__water[w0],Valley__water[w1],Valley__water[w2],Valley__water[w3],wtx,wtz);
+    let c0=Valley__current[w0]; let c1=Valley__current[w1];
+    let c2=Valley__current[w2]; let c3=Valley__current[w3];
+    let cur_u=bilerp((c0&4095)-1024,(c1&4095)-1024,(c2&4095)-1024,(c3&4095)-1024,wtx,wtz);
+    let cur_v=bilerp((c0>>12)-1024,(c1>>12)-1024,(c2>>12)-1024,(c3>>12)-1024,wtx,wtz);
     let wet=depth(anchor,gx,gz);
-    let waves=ripple(j,x,z,stamp,wet,dist);
+    let shore_alpha=clamp(wet * 24, 0, 256);
+    let waves=ripple(j,x,z,stamp,wet,dist,film,f_speed,cur_u,cur_v);
     let west=free_surface(anchor,gx-32,gz);
     let east=free_surface(anchor,gx+32,gz);
     let south=free_surface(anchor,gx,gz+32);
     let north=free_surface(anchor,gx,gz-32);
-    let sx=clamp(((west-east)<<5)+(waves&4095)-2048,-1280,1280);
-    let sz=clamp(((south-north)<<5)+(waves>>12)-2048,-1280,1280);
+    // Gate geometric free-surface slope cleanly by shore_alpha and gentle physical bound [-160..160]
+    // so shoreline rays NEVER pick up the adjacent rising dry bank slope and tilt into dark ground!
+    let geo_sx=(clamp((west-east)<<3,-160,160) * shore_alpha) >> 8;
+    let geo_sz=(clamp((south-north)<<3,-160,160) * shore_alpha) >> 8;
+    let sx=clamp(geo_sx+(waves&4095)-2048,-520,520);
+    let sz=clamp(geo_sz+(waves>>12)-2048,-520,520);
     let magnitude=length_q8(65536+((sx*sx+sz*sz)>>8));
     let nx=(sx<<8)/magnitude;
     let ny=1048576/magnitude;
     let nz=(sz<<8)/magnitude;
     let cosine=clamp((0-dx*nx-dy*ny-dz*nz)>>12,0,4096);
     let rx=dx+((cosine*nx)>>11);
-    let ry=dy+((cosine*ny)>>11);
+    let ry_raw=dy+((cosine*ny)>>11);
+    // Microfacet reflection masking: never allow reflected rays to dive below the water plane into dark mud!
+    let ry=max(48, ry_raw);
     let rz=dz+((cosine*nz)>>11);
 
     // Snell refraction (eta = 3/4) into 8-band Beer-Lambert river column + Cauchy caustics
@@ -1914,7 +2030,7 @@ world BrowserWalk {
     let ty=((3*dy)>>2)+((bend*ny)>>12);
     let tz=((3*dz)>>2)+((bend*nz)>>12);
     let dir=daylight_direction(anchor);
-    let below_hdr=submerged_hdr(anchor,earth,stone,j,gx,y,gz,wet,tx,ty,tz,stamp,dir);
+    let below_hdr=submerged_hdr(anchor,earth,stone,gx,y,gz,wet,tx,ty,tz,stamp,dir,tannin_b,stag_b,silt_b,water_b);
 
     // Reflected ray hitting trees, banks, or 8-band spectral sky!
     let bx=x+(rx>>9);
@@ -1939,21 +2055,17 @@ world BrowserWalk {
       Cinema__hdr_mix(sunlit_refl, refl_sky, dist_sky)
     };
 
-    // True physical water Schlick Fresnel (F0 = 6/256) + committed organic surface_film
-    // boosting glassy grazing reflectance & subtle iridescent sheen on stagnant pools
-    // while keeping deep peat/tannin water absorption clearly visible!
-    let film=Valley__surface_film[j];
-    let f_speed=Valley__flow_speed[j];
-    let raw_fres=clamp(Cinema__schlick_fresnel_q8(cosine>>4, 6 + (film >> 5)), 18, 168);
-    let fresnel=(raw_fres * clamp(64 + wet * 12 + (film >> 3), 64, 212)) >> 8;
+    // True physical water Schlick Fresnel (F0 = 5/256) smoothly vanishing through capillary shoreline meniscus (shore_alpha -> 0)!
+    let raw_fres=clamp(Cinema__schlick_fresnel_q8(cosine>>4, 5 + (film >> 5)), 8, 192);
+    let fresnel=((raw_fres * clamp(48 + wet * 10 + (film >> 2), 48, 224)) >> 8) * shore_alpha >> 8;
     let boundary_base=Cinema__hdr_mix(below_hdr, above_hdr, fresnel);
     let boundary=if film > 8 {
-      let sheen_n=(Cinema__vnoise2_q8(gx, gz) * film) >> 12;
+      let sheen_n=(((Cinema__vnoise2_q8(gx, gz) * film) >> 12) * shore_alpha) >> 8;
       Cinema__hdr_add(boundary_base, Cinema__hdr_pack(sheen_n, (sheen_n * 204) >> 8, (sheen_n * 118) >> 8))
     } else { boundary_base };
 
-    // Smooth cubic pinpoint sun-on-water specular sparkle (ZERO flat-top clamp plateau or binary cutoff!
-    // Smoothly rises from 0 at ndoth=240 to bright golden HDR sparkle at ndoth=256).
+    // Full Q12-precision micro-facet GGX water specular roll-off + delicate capillary sparkle
+    // (4096-step angular resolution -> ZERO posterized cream-white islands or binary clamps!).
     let lx=east_component(dir);
     let ly=altitude(dir);
     let lz=north_component(dir);
@@ -1964,11 +2076,25 @@ world BrowserWalk {
     let h_y=ly+vy;
     let h_z=lz+vz;
     let h_len=max(1,Cinema__isqrt16(h_x*h_x+h_y*h_y+h_z*h_z));
-    let ndoth=clamp(((nx>>4)*h_x+(ny>>4)*h_y+(nz>>4)*h_z)/h_len,0,256);
-    let sp=if reflected == -1 && ly > 0 { max(0, ndoth - 252) } else { 0 };
-    let sp3=sp * sp * sp;
-    let glint=clamp((sp3 * clamp(ly*2, 0, 256)) >> 4, 0, 360);
-    let sun_glint=Cinema__hdr_pack(glint, (glint*224)>>8, (glint*152)>>8);
+    let ndoth_q12=clamp((nx*h_x+ny*h_y+nz*h_z)/h_len,0,4096);
+    let cos2=(ndoth_q12*ndoth_q12)>>12;
+    let sin2=max(0,4096-cos2);
+    let rough_w=clamp(76 + (dist>>6) - (film>>3), 48, 136);
+    let a2_b=max(18, (rough_w*rough_w)>>7);
+    let d_b=max(18, ((cos2*a2_b)>>12) + sin2);
+    let inv_b=4096/d_b;
+    let ggx_b=min(84, (a2_b*inv_b*inv_b)>>13);
+    let a2_p=7;
+    let d_p=max(7, ((cos2*a2_p)>>12) + sin2);
+    let inv_p=4096/d_p;
+    let cap_n=Cinema__vnoise2_q8((gx*3)+(stamp*5), (gz*3)-(stamp*3));
+    let cap_w=clamp((cap_n - 80)*2, 24, 248);
+    let ggx_p=min(185, (((a2_p*inv_p*inv_p)>>13) * cap_w)>>8);
+    let glint_f=(clamp(96 + fresnel, 96, 240) * shore_alpha) >> 8;
+    let glint=if reflected == -1 && ly > 0 {
+      clamp((((ggx_b + ggx_p) * clamp(ly*2, 0, 256)) >> 8) * glint_f >> 8, 0, 248)
+    } else { 0 };
+    let sun_glint=Cinema__hdr_pack(glint, (glint*230)>>8, (glint*178)>>8);
 
     // Subtle delicate shoreline capillary & fast-riffle aeration shimmer (zero foam on stagnant pools!)
     let foam_n=Cinema__fbm2_q8(gx<<1,gz<<1);
@@ -2011,16 +2137,16 @@ world BrowserWalk {
       let sun2=if p2y > surface_height[j2] + ((Valley__tree_cm[j2]*5)>>1) { 256 } else { 68 };
       let avg_dens=(d1+d2)>>1;
       let lit_dens=(d1*sun1+d2*sun2)>>9;
-      // Gentle luminous near-field air (starts at 1.5m) building into dreamy golden-azure valley depth!
+      // Gentle luminous near-field air (starts at 1.5m) building into dreamy golden-azure valley depth planes!
       let eff_d=max(0, dist - 384);
-      let tau=clamp((eff_d * (14 + ((avg_dens*3)>>2))) >> 14, 0, 280);
+      let tau=clamp((eff_d * (18 + ((avg_dens*7)>>3))) >> 14, 0, 310);
       let trans=Cinema__exp_neg_q8(tau);
       let in_scat=256-trans;
       // Golden sunlit crepuscular shaft gated by optical depth in_scat (zero foreground washout!)
-      let god_ray=clamp((((lit_dens * mie * clamp(sun_alt*3,40,256)) >> 16) * in_scat) >> 8, 0, 140);
-      let fog_r=clamp(((152 + (sunset>>1))*in_scat + (god_ray*(268+(sunset>>1)))) >> 8, 0, 280);
-      let fog_g=clamp(((174 + (sunset>>3))*in_scat + (god_ray*(224-(sunset>>2)))) >> 8, 0, 270);
-      let fog_b=clamp(((214 - (sunset>>3))*in_scat + (god_ray*(152-(sunset>>1)))) >> 8, 0, 285);
+      let god_ray=clamp((((lit_dens * mie * clamp(sun_alt*3,40,256)) >> 16) * in_scat) >> 8, 0, 160);
+      let fog_r=clamp(((154 + (sunset>>1))*in_scat + (god_ray*(276+(sunset>>1)))) >> 8, 0, 290);
+      let fog_g=clamp(((176 + (sunset>>3))*in_scat + (god_ray*(226-(sunset>>2)))) >> 8, 0, 276);
+      let fog_b=clamp(((218 - (sunset>>3))*in_scat + (god_ray*(152-(sunset>>1)))) >> 8, 0, 292);
       let atten=Cinema__hdr_scale(scene_hdr, trans, trans, trans);
       Cinema__hdr_add(atten, Cinema__hdr_pack(fog_r, fog_g, fog_b))
     }
@@ -2389,7 +2515,7 @@ world BrowserWalk {
       } else { gate }
     };
     let occluder=repeat(max: 1, gate=if q<0 { 0 } else { -1 }) {
-      if gate>=0 { refl_landscape(anchor,x+((ax*12)>>8),y+((ay*12)>>8),z+((az*12)>>8),ax<<4,ay<<4,az<<4,-1) } else { gate }
+      if gate>=0 { refl_landscape(anchor,x+((ax*20)>>8),y+14+((ay*20)>>8),z+((az*20)>>8),ax<<4,ay<<4,az<<4,-1) } else { gate }
     };
     if q>=0 { 0 } else { if occluder== -1 { 256 } else { if occluder< -1 { 0 } else { -1 } } }
   }
@@ -2485,11 +2611,13 @@ world BrowserWalk {
   // -------------------------------------------------------------------------
   // Phase 42 Sec 5.2-5.3 Live 6D Plucker 3-Scale OpticalMera + DefectM + DeltaFluxGI
   // Unified single-instance 6-core WTT2 contraction + signed-i32 DefectM binary search
-  // shared across ALL 3 distilled assets (HoloAlder 204.8k leaves, HoloSpruce 204.8k
-  // needles, HoloBoulder 320-tri CC0 .glb) x ALL 3 MERA scales (L0 Far, L1 Mid, L2 Close).
+  // shared across ALL 5 distilled assets (HoloAlder 204.8k leaves, HoloSpruce 204.8k
+  // needles, HoloBoulder 320-tri CC0 .glb, HoloFern 204.8k pinnae, HoloCobble 9-stone
+  // CC0 cobble cluster) x ALL 3 MERA scales (L0 Far, L1 Mid, L2 Close).
   // -------------------------------------------------------------------------
   step @snapshot holo_word(kind:i32, lvl:i32, addr:i32,
-                           ha:idx<HoloAlder__Slot>, hs:idx<HoloSpruce__Slot>, hb:idx<HoloBoulder__Slot>) -> i32 {
+                           ha:idx<HoloAlder__Slot>, hs:idx<HoloSpruce__Slot>, hb:idx<HoloBoulder__Slot>,
+                           hf:idx<HoloFern__Slot>, hc:idx<HoloCobble__Slot>) -> i32 {
     if kind == 0 {
       let p = index_at(ha, addr);
       if lvl <= 0 { HoloAlder__level0_words[p] } else { if lvl == 1 { HoloAlder__level1_words[p] } else { HoloAlder__level2_words[p] } }
@@ -2498,30 +2626,45 @@ world BrowserWalk {
         let p = index_at(hs, addr);
         if lvl <= 0 { HoloSpruce__level0_words[p] } else { if lvl == 1 { HoloSpruce__level1_words[p] } else { HoloSpruce__level2_words[p] } }
       } else {
-        let p = index_at(hb, addr);
-        if lvl <= 0 { HoloBoulder__level0_words[p] } else { if lvl == 1 { HoloBoulder__level1_words[p] } else { HoloBoulder__level2_words[p] } }
+        if kind == 2 {
+          let p = index_at(hb, addr);
+          if lvl <= 0 { HoloBoulder__level0_words[p] } else { if lvl == 1 { HoloBoulder__level1_words[p] } else { HoloBoulder__level2_words[p] } }
+        } else {
+          if kind == 3 {
+            let p = index_at(hf, addr);
+            if lvl <= 0 { HoloFern__level0_words[p] } else { if lvl == 1 { HoloFern__level1_words[p] } else { HoloFern__level2_words[p] } }
+          } else {
+            let p = index_at(hc, addr);
+            if lvl <= 0 { HoloCobble__level0_words[p] } else { if lvl == 1 { HoloCobble__level1_words[p] } else { HoloCobble__level2_words[p] } }
+          }
+        }
       }
     }
   }
   step @snapshot holo_core_step(kind:i32, lvl:i32, a:i32, x:fiber8<i32>, q:i32,
-                                ha:idx<HoloAlder__Slot>, hs:idx<HoloSpruce__Slot>, hb:idx<HoloBoulder__Slot>) -> fiber8<i32> {
+                                ha:idx<HoloAlder__Slot>, hs:idx<HoloSpruce__Slot>, hb:idx<HoloBoulder__Slot>,
+                                hf:idx<HoloFern__Slot>, hc:idx<HoloCobble__Slot>) -> fiber8<i32> {
     let low = pack8_i32(
-      holo_word(kind, lvl, a + 0, ha, hs, hb), holo_word(kind, lvl, a + 2, ha, hs, hb),
-      holo_word(kind, lvl, a + 4, ha, hs, hb), holo_word(kind, lvl, a + 6, ha, hs, hb),
-      holo_word(kind, lvl, a + 8, ha, hs, hb), holo_word(kind, lvl, a + 10, ha, hs, hb),
-      holo_word(kind, lvl, a + 12, ha, hs, hb), holo_word(kind, lvl, a + 14, ha, hs, hb));
+      holo_word(kind, lvl, a + 0, ha, hs, hb, hf, hc), holo_word(kind, lvl, a + 2, ha, hs, hb, hf, hc),
+      holo_word(kind, lvl, a + 4, ha, hs, hb, hf, hc), holo_word(kind, lvl, a + 6, ha, hs, hb, hf, hc),
+      holo_word(kind, lvl, a + 8, ha, hs, hb, hf, hc), holo_word(kind, lvl, a + 10, ha, hs, hb, hf, hc),
+      holo_word(kind, lvl, a + 12, ha, hs, hb, hf, hc), holo_word(kind, lvl, a + 14, ha, hs, hb, hf, hc));
     let high = pack8_i32(
-      holo_word(kind, lvl, a + 1, ha, hs, hb), holo_word(kind, lvl, a + 3, ha, hs, hb),
-      holo_word(kind, lvl, a + 5, ha, hs, hb), holo_word(kind, lvl, a + 7, ha, hs, hb),
-      holo_word(kind, lvl, a + 9, ha, hs, hb), holo_word(kind, lvl, a + 11, ha, hs, hb),
-      holo_word(kind, lvl, a + 13, ha, hs, hb), holo_word(kind, lvl, a + 15, ha, hs, hb));
+      holo_word(kind, lvl, a + 1, ha, hs, hb, hf, hc), holo_word(kind, lvl, a + 3, ha, hs, hb, hf, hc),
+      holo_word(kind, lvl, a + 5, ha, hs, hb, hf, hc), holo_word(kind, lvl, a + 7, ha, hs, hb, hf, hc),
+      holo_word(kind, lvl, a + 9, ha, hs, hb, hf, hc), holo_word(kind, lvl, a + 11, ha, hs, hb, hf, hc),
+      holo_word(kind, lvl, a + 13, ha, hs, hb, hf, hc), holo_word(kind, lvl, a + 15, ha, hs, hb, hf, hc));
     TT__apply_core(x, low, high, q)
   }
   // Signed-i32 binary search over sorted asset DefectM keys[0..defect_count()).
   // Returns index >= 0 if hit, or -1 if miss.
   step @snapshot holo_defect_index(kind:i32, target:i32,
-                                   da:idx<HoloAlder__DefectSlot>, ds:idx<HoloSpruce__DefectSlot>, db:idx<HoloBoulder__DefectSlot>) -> i32 {
-    let n_def = if kind == 0 { HoloAlder__defect_count() } else { if kind == 1 { HoloSpruce__defect_count() } else { HoloBoulder__defect_count() } };
+                                   da:idx<HoloAlder__DefectSlot>, ds:idx<HoloSpruce__DefectSlot>, db:idx<HoloBoulder__DefectSlot>,
+                                   df:idx<HoloFern__DefectSlot>, dc:idx<HoloCobble__DefectSlot>) -> i32 {
+    let n_def = if kind == 0 { HoloAlder__defect_count() }
+                else { if kind == 1 { HoloSpruce__defect_count() }
+                else { if kind == 2 { HoloBoulder__defect_count() }
+                else { if kind == 3 { HoloFern__defect_count() } else { HoloCobble__defect_count() } } } };
     let span_end = max(0, n_def - 1);
     let bounds = repeat(max: 10, st = span_end << 16) {
       let lo_i = st & 65535;
@@ -2529,14 +2672,18 @@ world BrowserWalk {
       let mid_i = (lo_i + hi_i) >> 1;
       let mk = if kind == 0 { HoloAlder__defect_keys[index_at(da, mid_i)] }
                else { if kind == 1 { HoloSpruce__defect_keys[index_at(ds, mid_i)] }
-               else { HoloBoulder__defect_keys[index_at(db, mid_i)] } };
+               else { if kind == 2 { HoloBoulder__defect_keys[index_at(db, mid_i)] }
+               else { if kind == 3 { HoloFern__defect_keys[index_at(df, mid_i)] }
+               else { HoloCobble__defect_keys[index_at(dc, mid_i)] } } } };
       if lo_i >= hi_i { st }
       else { if mk < target { (hi_i << 16) | (mid_i + 1) } else { (mid_i << 16) | lo_i } }
     };
     let hit_i = bounds & 65535;
     let hk = if kind == 0 { HoloAlder__defect_keys[index_at(da, hit_i)] }
              else { if kind == 1 { HoloSpruce__defect_keys[index_at(ds, hit_i)] }
-             else { HoloBoulder__defect_keys[index_at(db, hit_i)] } };
+             else { if kind == 2 { HoloBoulder__defect_keys[index_at(db, hit_i)] }
+             else { if kind == 3 { HoloFern__defect_keys[index_at(df, hit_i)] }
+             else { HoloCobble__defect_keys[index_at(dc, hit_i)] } } } };
     if n_def > 0 && hk == target { hit_i } else { -1 }
   }
   // Full 3-scale OpticalMera + 6-core OpticalTT + DefectM contraction.
@@ -2544,37 +2691,43 @@ world BrowserWalk {
   step @snapshot eval_holo_mera(kind:i32, lvl:i32, key30:i32,
                                 ha:idx<HoloAlder__Slot>, da:idx<HoloAlder__DefectSlot>,
                                 hs:idx<HoloSpruce__Slot>, ds:idx<HoloSpruce__DefectSlot>,
-                                hb:idx<HoloBoulder__Slot>, db:idx<HoloBoulder__DefectSlot>) -> fiber8<i32> {
-    let w0 = holo_word(kind, lvl, 0, ha, hs, hb);
-    let w1 = holo_word(kind, lvl, 1, ha, hs, hb);
-    let w2 = holo_word(kind, lvl, 2, ha, hs, hb);
+                                hb:idx<HoloBoulder__Slot>, db:idx<HoloBoulder__DefectSlot>,
+                                hf:idx<HoloFern__Slot>, df:idx<HoloFern__DefectSlot>,
+                                hc:idx<HoloCobble__Slot>, dc:idx<HoloCobble__DefectSlot>) -> fiber8<i32> {
+    let w0 = holo_word(kind, lvl, 0, ha, hs, hb, hf, hc);
+    let w1 = holo_word(kind, lvl, 1, ha, hs, hb, hf, hc);
+    let w2 = holo_word(kind, lvl, 2, ha, hs, hb, hf, hc);
     if !TT__wtt2_header_ok(w0, w1, w2) {
       pack8_i32(0, 0, 0, 0, 255, 128, 128, 255)
     } else {
       let a0 = 11 + 2 * (key30 & 31);
-      let x0 = TT__first(holo_word(kind, lvl, a0, ha, hs, hb), holo_word(kind, lvl, a0 + 1, ha, hs, hb), TT__byte_at(w1, 0));
-      let x1 = holo_core_step(kind, lvl, 75 + 16 * ((key30 >> 5) & 31), x0, TT__byte_at(w1, 1), ha, hs, hb);
-      let x2 = holo_core_step(kind, lvl, 587 + 16 * ((key30 >> 10) & 31), x1, TT__byte_at(w1, 2), ha, hs, hb);
-      let x3 = holo_core_step(kind, lvl, 1099 + 16 * ((key30 >> 15) & 31), x2, TT__byte_at(w1, 3), ha, hs, hb);
-      let x4 = holo_core_step(kind, lvl, 1611 + 16 * ((key30 >> 20) & 31), x3, TT__byte_at(w2, 0), ha, hs, hb);
-      let x5 = holo_core_step(kind, lvl, 2123 + 16 * ((key30 >> 25) & 31), x4, TT__byte_at(w2, 1), ha, hs, hb);
-      let d_idx = holo_defect_index(kind, Holo__defect_key(lvl, key30), da, ds, db);
+      let x0 = TT__first(holo_word(kind, lvl, a0, ha, hs, hb, hf, hc), holo_word(kind, lvl, a0 + 1, ha, hs, hb, hf, hc), TT__byte_at(w1, 0));
+      let x1 = holo_core_step(kind, lvl, 75 + 16 * ((key30 >> 5) & 31), x0, TT__byte_at(w1, 1), ha, hs, hb, hf, hc);
+      let x2 = holo_core_step(kind, lvl, 587 + 16 * ((key30 >> 10) & 31), x1, TT__byte_at(w1, 2), ha, hs, hb, hf, hc);
+      let x3 = holo_core_step(kind, lvl, 1099 + 16 * ((key30 >> 15) & 31), x2, TT__byte_at(w1, 3), ha, hs, hb, hf, hc);
+      let x4 = holo_core_step(kind, lvl, 1611 + 16 * ((key30 >> 20) & 31), x3, TT__byte_at(w2, 0), ha, hs, hb, hf, hc);
+      let x5 = holo_core_step(kind, lvl, 2123 + 16 * ((key30 >> 25) & 31), x4, TT__byte_at(w2, 1), ha, hs, hb, hf, hc);
+      let d_idx = holo_defect_index(kind, Holo__defect_key(lvl, key30), da, ds, db, df, dc);
       let d_lo = if d_idx < 0 { 0 } else {
         if kind == 0 { HoloAlder__defect_lo[index_at(da, d_idx)] }
         else { if kind == 1 { HoloSpruce__defect_lo[index_at(ds, d_idx)] }
-        else { HoloBoulder__defect_lo[index_at(db, d_idx)] } }
+        else { if kind == 2 { HoloBoulder__defect_lo[index_at(db, d_idx)] }
+        else { if kind == 3 { HoloFern__defect_lo[index_at(df, d_idx)] }
+        else { HoloCobble__defect_lo[index_at(dc, d_idx)] } } } }
       };
       let d_hi = if d_idx < 0 { 0 } else {
         if kind == 0 { HoloAlder__defect_hi[index_at(da, d_idx)] }
         else { if kind == 1 { HoloSpruce__defect_hi[index_at(ds, d_idx)] }
-        else { HoloBoulder__defect_hi[index_at(db, d_idx)] } }
+        else { if kind == 2 { HoloBoulder__defect_hi[index_at(db, d_idx)] }
+        else { if kind == 3 { HoloFern__defect_hi[index_at(df, d_idx)] }
+        else { HoloCobble__defect_hi[index_at(dc, d_idx)] } } } }
       };
       Holo__mera_finalize8(
         x5,
-        holo_word(kind, lvl, 2635, ha, hs, hb), holo_word(kind, lvl, 2636, ha, hs, hb),
-        holo_word(kind, lvl, 2637, ha, hs, hb), holo_word(kind, lvl, 2638, ha, hs, hb),
-        holo_word(kind, lvl, 2639, ha, hs, hb), holo_word(kind, lvl, 2640, ha, hs, hb),
-        holo_word(kind, lvl, 2641, ha, hs, hb), holo_word(kind, lvl, 2642, ha, hs, hb),
+        holo_word(kind, lvl, 2635, ha, hs, hb, hf, hc), holo_word(kind, lvl, 2636, ha, hs, hb, hf, hc),
+        holo_word(kind, lvl, 2637, ha, hs, hb, hf, hc), holo_word(kind, lvl, 2638, ha, hs, hb, hf, hc),
+        holo_word(kind, lvl, 2639, ha, hs, hb, hf, hc), holo_word(kind, lvl, 2640, ha, hs, hb, hf, hc),
+        holo_word(kind, lvl, 2641, ha, hs, hb, hf, hc), holo_word(kind, lvl, 2642, ha, hs, hb, hf, hc),
         d_lo, d_hi)
     }
   }
@@ -2583,6 +2736,8 @@ world BrowserWalk {
                     ha:idx<HoloAlder__Slot>, da:idx<HoloAlder__DefectSlot>,
                     hs:idx<HoloSpruce__Slot>, ds:idx<HoloSpruce__DefectSlot>,
                     hb:idx<HoloBoulder__Slot>, db:idx<HoloBoulder__DefectSlot>,
+                    hf:idx<HoloFern__Slot>, df:idx<HoloFern__DefectSlot>,
+                    hc:idx<HoloCobble__Slot>, dc:idx<HoloCobble__DefectSlot>,
                     x:i32,y:i32,z:i32,dx:i32,dy:i32,dz:i32,
                     surface:i32,valley:bool,part:i32,shade:i32,dir:i32,power:i32,range:i32)->i32 {
     if shade < 0 { -1 } else {
@@ -2602,10 +2757,17 @@ world BrowserWalk {
       let sunset=clamp(124-alt,0,124);
 
       // Single unified Phase 42 Sec 5.2-5.3 3-Scale OpticalMera + 6-Core OpticalTT + DefectM
-      // evaluation shared across BOTH 204.8k-leaf Palubicki canopies (part==3 -> HoloAlder/HoloSpruce)
-      // AND 3D CC0 photogrammetry boulders (part==8 -> HoloBoulder), failing closed strictly on invalid cert!
-      let want_holo = valley && (part == 3 || part == 8);
-      let holo_kind = if part == 8 { 2 } else { if Valley__fir[j] > Valley__alder[j] { 1 } else { 0 } };
+      // evaluation shared across ALL 5 distilled assets:
+      // - part==3 -> HoloAlder (204.8k leaves) / HoloSpruce (204.8k needles)
+      // - part==5 || part==7 -> HoloFern (204.8k fern pinnae / woodland understory)
+      // - part==8 -> HoloCobble (9-stone CC0 cobble cluster on wet/shoreline banks) / HoloBoulder (dry granite outcrops)
+      // Fails closed strictly on invalid WTT2 header/shift certificate!
+      let is_wet_rock = valley && part == 8 && (Valley__water[j] > 0 || (y - free_surface(anchor, gx, gz)) < 44);
+      let is_fern_holo = valley && (part == 5 || part == 7);
+      let want_holo = valley && (part == 3 || part == 5 || part == 7 || part == 8);
+      let holo_kind = if part == 8 { if is_wet_rock { 4 } else { 2 } }
+                      else { if is_fern_holo { 3 }
+                      else { if Valley__fir[j] > Valley__alder[j] { 1 } else { 0 } } };
       let mera_lvl = Holo__mera_select_level(range, 3840, 512);
       let h_u = (gx + 512) >> 10;
       let h_v = (gz + 512) >> 10;
@@ -2615,14 +2777,19 @@ world BrowserWalk {
       let b_z = gz >> 9;
       let b_cx = (b_x << 9) + 96 + ((mottling(b_x, 73, b_z) * 320) >> 8);
       let b_cz = (b_z << 9) + 96 + ((mottling(b_x, 131, b_z) * 320) >> 8);
-      let loc_x = if part == 8 { gx - b_cx } else { gx - (h_u << 10) - tree_jx(h_u, h_v) };
-      let loc_y = if part == 8 { y - surface_height[j] } else { y - c_mid };
-      let loc_z = if part == 8 { gz - b_cz } else { gz - (h_v << 10) - tree_jz(h_u, h_v) };
-      let bound_r = if part == 8 { max(64, HoloBoulder__hull_radius()) }
-                    else { if holo_kind == 1 { max(64, HoloSpruce__hull_radius()) } else { max(64, HoloAlder__hull_radius()) } };
+      let loc_x = if part == 8 { gx - b_cx }
+                  else { if is_fern_holo { ((gx & 63) - 32) * 5 } else { gx - (h_u << 10) - tree_jx(h_u, h_v) } };
+      let loc_y = if part == 8 { y - surface_height[j] }
+                  else { if is_fern_holo { (y - surface_height[j] - 28) * 5 } else { y - c_mid } };
+      let loc_z = if part == 8 { gz - b_cz }
+                  else { if is_fern_holo { ((gz & 63) - 32) * 5 } else { gz - (h_v << 10) - tree_jz(h_u, h_v) } };
+      let bound_r = if holo_kind == 4 { max(64, HoloCobble__hull_radius()) }
+                    else { if holo_kind == 2 { max(64, HoloBoulder__hull_radius()) }
+                    else { if holo_kind == 3 { max(64, HoloFern__hull_radius()) }
+                    else { if holo_kind == 1 { max(64, HoloSpruce__hull_radius()) } else { max(64, HoloAlder__hull_radius()) } } } };
       let h_key30 = Holo__plucker_key30(loc_x, loc_y, loc_z, dx << 4, dy << 4, dz << 4, lx, ly, lz, bound_r);
       let holo_ch = if want_holo {
-        eval_holo_mera(holo_kind, mera_lvl, h_key30, ha, da, hs, ds, hb, db)
+        eval_holo_mera(holo_kind, mera_lvl, h_key30, ha, da, hs, ds, hb, db, hf, df, hc, dc)
       } else { pack8_i32(0, 0, 0, 0, 255, 128, 128, 255) };
       let holo_mat = lane8_i32(holo_ch, 7);
       let holo_op = lane8_i32(holo_ch, 3);
@@ -2655,7 +2822,11 @@ world BrowserWalk {
               let cnz=clamp(-c_rz + ln2 + (h_ny >> 1), -240, 240);
               let cny=clamp(88 + ((y - surface_height[j])>>3) + ((ln1+ln2)>>1), -128, 256);
               Flux__bands(256+cnx, 256+cny, 256+cnz)
-            } else { Flux__bands(256 - (dx>>2), 256 + 196, 256 - (dz>>2)) }
+            } else {
+              let h_nx = if is_fern_holo && holo_valid { (lane8_i32(holo_ch, 5) - 128) >> 1 } else { 0 };
+              let h_ny = if is_fern_holo && holo_valid { (lane8_i32(holo_ch, 6) - 128) >> 1 } else { 0 };
+              Flux__bands(clamp(256 - (dx>>2) + h_nx, 32, 480), 256 + 196, clamp(256 - (dz>>2) + h_ny, 32, 480))
+            }
           }
         }
       } else { gallery_normal_pack(x,y,z,dx,dy,dz) };
@@ -2672,12 +2843,19 @@ world BrowserWalk {
         let f_kind=if part==3 { if Valley__fir[j]>Valley__alder[j] { 1 } else { 0 } }
                    else { if part==6 { 2 } else { if part==5 { 3 } else { 4 } } };
         let leaf_var=(Cinema__vnoise2_q8(gx<<1, gz<<1) + mottling(gx>>3, y>>3, gz>>3)) >> 1;
-        let sky_ao=clamp(62 + ((ny+256)>>2) + ((leaf_var-128)>>1) - (Valley__leaf_area[j]>>3), 24, 212);
-        let s_hdr=Cinema__spectral_foliage_hdr(f_kind, ndotl, back_dot, sun_vis, leaf_var, sky_ao);
-        // Couple certified 3-scale OpticalMera (HoloAlder / HoloSpruce) + live 3-level DeltaFluxGI!
-        let surf_eff = if part == 3 && holo_valid {
-          let h_coupled = Holo__couple_delta_flux_rgb(holo_ch, transported, sun_vis, fill, back_dot);
-          let mix_w = if mera_lvl == 2 { 156 } else { if mera_lvl == 1 { 128 } else { 96 } };
+        // True internal canopy self-shadowing: deep inner/lower boughs sit in rich dark pine shadow,
+        // while outer sun-facing tips catch warm golden-hour rim light & chlorophyll translucency!
+        let crown_r = if part == 3 { norm2(loc_x, loc_z) } else { 180 };
+        let crown_ao = if part == 3 {
+          clamp(112 + (crown_r >> 1) + clamp(loc_y >> 2, -64, 64), 76, 256)
+        } else { 236 };
+        let sun_eff = (sun_vis * crown_ao) >> 8;
+        let sky_ao=clamp(((54 + ((ny+256)>>2) + ((leaf_var-128)>>1) - (Valley__leaf_area[j]>>3)) * crown_ao) >> 8, 18, 212);
+        let s_hdr=Cinema__spectral_foliage_hdr(f_kind, ndotl, back_dot, sun_eff, leaf_var, sky_ao);
+        // Couple certified 3-scale OpticalMera (HoloAlder/HoloSpruce/HoloFern) + live 3-level DeltaFluxGI!
+        let surf_eff = if (part == 3 || is_fern_holo) && holo_valid {
+          let h_coupled = Holo__couple_delta_flux_rgb(holo_ch, transported, sun_eff, fill, back_dot);
+          let mix_w = if mera_lvl == 2 { 172 } else { if mera_lvl == 1 { 144 } else { 112 } };
           mix_rgb(surface, h_coupled, (mix_w * holo_op) >> 8)
         } else { surface };
         let base_lin=Cinema__rgb_to_hdr(surf_eff);
@@ -2685,9 +2863,9 @@ world BrowserWalk {
         let gi_g = (Flux__green(transported) * Cinema__hdr_g(base_lin)) >> 9;
         let gi_b = (Flux__blue(transported) * Cinema__hdr_b(base_lin)) >> 9;
         Cinema__hdr_pack(
-          ((Cinema__hdr_r(s_hdr)*192 + ((Cinema__hdr_r(base_lin)*(72 + sun_vis))>>8)*88)>>8) + gi_r,
-          ((Cinema__hdr_g(s_hdr)*192 + ((Cinema__hdr_g(base_lin)*(72 + sun_vis))>>8)*88)>>8) + gi_g,
-          ((Cinema__hdr_b(s_hdr)*192 + ((Cinema__hdr_b(base_lin)*(72 + sun_vis))>>8)*88)>>8) + gi_b
+          ((Cinema__hdr_r(s_hdr)*196 + ((Cinema__hdr_r(base_lin)*(56 + sun_eff))>>8)*84)>>8) + gi_r,
+          ((Cinema__hdr_g(s_hdr)*196 + ((Cinema__hdr_g(base_lin)*(56 + sun_eff))>>8)*84)>>8) + gi_g,
+          ((Cinema__hdr_b(s_hdr)*196 + ((Cinema__hdr_b(base_lin)*(56 + sun_eff))>>8)*84)>>8) + gi_b
         )
       } else {
         // Hemisphere sky vault ambient (cool sapphire zenith, warm mossy/earth ground bounce!)
@@ -2707,11 +2885,11 @@ world BrowserWalk {
         let amb_g=((sky_exp * 238)>>8) + (((256-hemi)*bounce_k*exposure)>>16) + room_lift + (room_lift>>2);
         let amb_b=((sky_exp * 274)>>8) + (((256-hemi)*(bounce_k-4)*exposure)>>16) + room_lift + (room_lift>>1);
 
-        // Directional golden Nordic sunlight modulated by true N.L!
+        // Directional golden Nordic sunlight modulated by true N.L (deeper golden-hour directional contrast!)
         let direct_nl=(sun_vis * (if part==2 { clamp(ndotl+56,0,256) } else { ndotl })) >> 8;
-        let sun_r=(direct_nl * (296 + sunset)) >> 8;
-        let sun_g=(direct_nl * (264 + (sunset>>3))) >> 8;
-        let sun_b=(direct_nl * (196 - (sunset>>1))) >> 8;
+        let sun_r=(direct_nl * (312 + sunset)) >> 8;
+        let sun_g=(direct_nl * (272 + (sunset>>3))) >> 8;
+        let sun_b=(direct_nl * (190 - (sunset>>1))) >> 8;
 
         // Coupled warm creamy tungsten desk lamp + DeltaFlux multi-bounce radiance
         let target=power>0 && !valley && y<316 && abs(x+138)<900 && abs(z-229)<900;
@@ -2727,10 +2905,10 @@ world BrowserWalk {
         let ind_g=Flux__green(transported) + ((lamp*212)>>8) + riv_b;
         let ind_b=Flux__blue(transported) + ((lamp*128)>>8) + riv_b;
 
-        // Couple certified 3D CC0 photogrammetry HoloBoulder albedo when part == 8!
+        // Couple certified 3D CC0 photogrammetry HoloBoulder / HoloCobble albedo when part == 8!
         let surf_solid = if part == 8 && holo_valid {
           let h_b_rgb = rgb(lane8_i32(holo_ch, 0), lane8_i32(holo_ch, 1), lane8_i32(holo_ch, 2));
-          let b_mix_w = if mera_lvl == 2 { 148 } else { if mera_lvl == 1 { 116 } else { 84 } };
+          let b_mix_w = if mera_lvl == 2 { 164 } else { if mera_lvl == 1 { 132 } else { 96 } };
           mix_rgb(surface, h_b_rgb, (b_mix_w * holo_op) >> 8)
         } else { surface };
         let alb=Cinema__rgb_to_hdr(surf_solid);
@@ -2738,17 +2916,33 @@ world BrowserWalk {
         let tot_g=(Cinema__hdr_g(alb) * (amb_g + sun_g + ind_g)) >> 8;
         let tot_b=(Cinema__hdr_b(alb) * (amb_b + sun_b + ind_b)) >> 8;
 
-        // Microfacet GGX specular highlight on glistening wet bank/boulders, desk, lamp enamel & stone
+        // Microfacet GGX specular + smooth bilinear thin-film dielectric wetting sheen on damp banks,
+        // hillside rain films, wet boulders, desk, lamp enamel & stone (ZERO 4m nearest-neighbor seams!).
         let vx=0-dx; let vy=0-dy; let vz=0-dz;
         let hx_s=lx+vx; let hy_s=ly+vy; let hz_s=lz+vz;
         let hl_s=max(1,Cinema__isqrt16(hx_s*hx_s+hy_s*hy_s+hz_s*hz_s));
         let ndoth=clamp((nx*hx_s+ny*hy_s+nz*hz_s)/hl_s,0,256);
-        let is_wet_rock=valley && part==8 && (Valley__water[j]>0 || (y-free_surface(anchor,gx,gz))<44);
-        let rough=if is_wet_rock { 84 } else { if part==8 { 148 } else { if !valley && y>=189 && y<=192 { 78 } else { 196 } } };
-        let spec_s=if sun_vis>0 && ndotl>0 && rough<160 {
-          (Cinema__ggx_spec_q8(ndoth, rough) * sun_vis * (if is_wet_rock { 64 } else { 42 })) >> 16
+        let wet_film=if valley && part==0 {
+          let dc=clamp(gx>>10,0,62)+clamp(gz>>10,0,62)*64;
+          let d0=index_at(anchor,dc); let d1=index_at(anchor,dc+1);
+          let d2=index_at(anchor,dc+64); let d3=index_at(anchor,dc+65);
+          let dtx=gx&1023; let dtz=gz&1023;
+          let damp_b=bilerp(bank_damp[d0],bank_damp[d1],bank_damp[d2],bank_damp[d3],dtx,dtz);
+          let w_thin=bilerp(Valley__water[d0],Valley__water[d1],Valley__water[d2],Valley__water[d3],dtx,dtz);
+          max(damp_b, clamp(w_thin * 24, 0, 192))
         } else { 0 };
-        // Glistening cool sky reflection on wet river cobbles so submerged/shoreline stones sparkle naturally!
+        let rough=if is_wet_rock { 84 }
+                  else { if part==8 { 148 }
+                  else { if !valley && y>=189 && y<=192 { 78 }
+                  else { clamp(192 - ((wet_film * 48) >> 8), 144, 192) } } };
+        let spec_s=if sun_vis>0 && ndotl>0 {
+          let s_gain = if is_wet_rock { 64 }
+                       else { if part==8 { 28 }
+                       else { if !valley && y>=189 && y<=192 { 42 }
+                       else { (wet_film * 14) >> 8 } } };
+          if s_gain > 0 { (Cinema__ggx_spec_q8(ndoth, rough) * sun_vis * s_gain) >> 16 } else { 0 }
+        } else { 0 };
+        // Glistening cool sky reflection on wet river cobbles (wet soil stays rich dark index-matched!)
         let wet_sky=if is_wet_rock {
           let ndv=clamp((nx*vx+ny*vy+nz*vz)>>8,0,256);
           (Cinema__schlick_fresnel_q8(ndv, 16) * 44) >> 8
@@ -2778,7 +2972,9 @@ world BrowserWalk {
                      grove:idx<Grove>, hall:idx<Hall>, study:idx<Study>, stamp:idx<Exposure>,
                      ha:idx<HoloAlder__Slot>, da:idx<HoloAlder__DefectSlot>,
                      hs:idx<HoloSpruce__Slot>, ds:idx<HoloSpruce__DefectSlot>,
-                     hb:idx<HoloBoulder__Slot>, db:idx<HoloBoulder__DefectSlot>) -> i32 {
+                     hb:idx<HoloBoulder__Slot>, db:idx<HoloBoulder__DefectSlot>,
+                     hf:idx<HoloFern__Slot>, df:idx<HoloFern__DefectSlot>,
+                     hc:idx<HoloCobble__Slot>, dc:idx<HoloCobble__DefectSlot>) -> i32 {
     let n = (a*a + b*b + c*c + qw*qw) >> 5;
     let rx = (((qw*qw+a*a-b*b-c*c)>>5)*u + ((a*b-qw*c)>>4)*v + 256*(a*c+qw*b)) / n;
     let ry = (((a*b+qw*c)>>4)*u + ((qw*qw-a*a+b*b-c*c)>>5)*v + 256*(b*c-qw*a)) / n;
@@ -2843,7 +3039,7 @@ world BrowserWalk {
     let power = lamp_light[actor];
     let lit_hdr = repeat(max: 1, gate = if shaded { 0 } else { -1 }) {
       if gate>=0 {
-        illuminate_hdr(origin,grove,hall,study,ha,da,hs,ds,hb,db,tx,ty,tz,dx,dy,dz,object_color,terrain,part,
+        illuminate_hdr(origin,grove,hall,study,ha,da,hs,ds,hb,db,hf,df,hc,dc,tx,ty,tz,dx,dy,dz,object_color,terrain,part,
                        if height>0 { shadow } else { 0 },direction,power,range)
       } else { gate }
     };
@@ -2867,16 +3063,48 @@ world BrowserWalk {
       else { gate }
     };
     let final_raw = if behind_hdr < 0 { -1 } else { if through || ball { glazed_c } else { behind_hdr } };
-    // Flag bit 30 on high-contrast geometric silhouettes (lamp, brass sphere, books/plinth,
-    // desk bevel, window mullions, and foreground trunks/reeds/boulders; folio already has 2-tap analytical AA!).
+    // Flag bit 30 on high-contrast geometric silhouettes on BOTH sides of every interior edge
+    // (lamp stem/shade/rim, brass sphere, books/plinth, desk bevel & front lip, window mullions
+    // including exterior glass pixels right beside mullions, and foreground trunks/reeds/boulders).
     let m_mod = (px + 2109) % 411;
-    let on_mullion = abs(pz - 1052) <= 20 && (m_mod <= 14 || m_mod >= 397 || py <= 14 || py >= 786);
-    let need_aa = if !terrain {
-      on_lamp(px,py,pz) || ball || on_mullion ||
-      (!on_top && !on_page && py>=172 && py<=232 && abs(px)<=296 && pz>=112 && pz<=376) ||
-      (abs(pz-117)<=6 && py>=172 && py<=194)
+    let on_mullion = !terrain && (
+      (abs(pz - 1052) <= 24 && (m_mod <= 28 || m_mod >= 383 || py <= 24 || py >= 776)) ||
+      abs(px + 880) <= 24
+    );
+    let near_sheet_mullion = if oz < 1040 && sheet >= 0 {
+      let s_t = sheet >> 2;
+      let s_x = ox + ((hx * s_t) >> 12);
+      let s_y = oy + ((hy * s_t) >> 12);
+      let sm_mod = (s_x + 2109) % 411;
+      sm_mod <= 28 || sm_mod >= 383 || s_y <= 24 || s_y >= 776 || abs(s_x + 880) <= 28 || abs(s_x - 880) <= 28
+    } else { false };
+    let near_interior_prop = if oz < 1040 && hz > 32 {
+      let lz_t = ((229 - oz) << 12) / hz;
+      let lx_p = ox + ((hx * lz_t) >> 12);
+      let ly_p = oy + ((hy * lz_t) >> 12);
+      let near_lamp = lz_t > 0 && lx_p >= -248 && lx_p <= -32 && ly_p >= 180 && ly_p <= 424;
+      let sz_t = ((287 - oz) << 12) / hz;
+      let sx_p = ox + ((hx * sz_t) >> 12);
+      let sy_p = oy + ((hy * sz_t) >> 12);
+      let near_sphere = sz_t > 0 && abs(sx_p - 128) <= 56 && sy_p >= 186 && sy_p <= 304;
+      let dz_t = ((117 - oz) << 12) / hz;
+      let dx_p = ox + ((hx * dz_t) >> 12);
+      let dy_p = oy + ((hy * dz_t) >> 12);
+      let near_lip = dz_t > 0 && abs(dx_p) <= 304 && dy_p >= 164 && dy_p <= 202;
+      near_lamp || near_sphere || near_lip
+    } else { false };
+    let near_desk_edge = !terrain && (
+      on_lamp(px,py,pz) || ball ||
+      (!on_top && !on_page && py>=168 && py<=236 && abs(px)<=304 && pz>=108 && pz<=380) ||
+      (on_top && (abs(px)>=272 || pz<=128 || pz>=360)) ||
+      (py >= 96 && py <= 136 && pz > 1050)
+    );
+    let need_aa = if oz < 1040 {
+      on_mullion || near_sheet_mullion || near_interior_prop || near_desk_edge
     } else {
-      !sky_miss && range < 2400 && (part == 2 || part == 6 || part == 8)
+      (!terrain && py >= 96 && py <= 136) ||
+      (!sky_miss && range < 2400 && (part == 2 || part == 6 || part == 8)) ||
+      (liquid && range < 1800)
     };
     let aa_bit = if need_aa { 1073741824 } else { 0 };
     // Smooth cubic radial volumetric dust & 35mm film halation glow around active desk lamp bulb (ZERO box edge!)
@@ -2902,17 +3130,17 @@ world BrowserWalk {
   }
 
   // Full 8-band physical spectral + volumetric mist + Cauchy caustics + AgX/Kodak-2383 cinema film
-  // with adaptive edge-aware Rotated Grid Super-Sampling (2-tap RGSS + stratified solar penumbra)!
-  // Smooth sky/wall/floor/meadow pixels complete in 1 ray; lamp, brass sphere, books, desk bevel,
-  // mullions, and foreground trunks/reeds/boulders take 2 rotated RGSS taps (with 2-tap analytical
-  // folio AA) for silky edges + fast interactive browser WebGPU & <22s ParIR hardware verification!
+  // with adaptive edge-aware Rotated Grid Super-Sampling (4-tap RGSS on interior desk/lamp/mullion
+  // silhouettes, 2-tap RGSS on outdoor foreground trunks/reeds/boulders, 1-tap on smooth pixels)!
   step @snapshot gallery_pixel(ox: i32, oy: i32, oz: i32, a: i32, b: i32, c: i32, qw: i32,
                      x: i32, y: i32, w: i32, h: i32, origin: idx<Valley__Cell>, tile:idx<Wood__Texel>, actor:idx<Visitor>,
                      rind:idx<Bark__Texel>, earth:idx<Soil__Texel>, stone:idx<Rock__Texel>,
                      grove:idx<Grove>, hall:idx<Hall>, study:idx<Study>, stamp:idx<Exposure>,
                      ha:idx<HoloAlder__Slot>, da:idx<HoloAlder__DefectSlot>,
                      hs:idx<HoloSpruce__Slot>, ds:idx<HoloSpruce__DefectSlot>,
-                     hb:idx<HoloBoulder__Slot>, db:idx<HoloBoulder__DefectSlot>) -> i32 {
+                     hb:idx<HoloBoulder__Slot>, db:idx<HoloBoulder__DefectSlot>,
+                     hf:idx<HoloFern__Slot>, df:idx<HoloFern__DefectSlot>,
+                     hc:idx<HoloCobble__Slot>, dc:idx<HoloCobble__DefectSlot>) -> i32 {
     let direction=daylight_direction(origin);
     let u_ndc = ((x+x+1-w)*256) / w;
     let v_ndc = ((h-1-y-y)*256) / h;
@@ -2920,27 +3148,38 @@ world BrowserWalk {
     let v = ((h-1-y-y)*256) * 16 / h;
     let du = 8192 / max(1, w);
     let dv = 8192 / max(1, h);
-    let aa_pack = repeat(max: 2, acc = 0) {
+    let aa_pack = repeat(max: 4, acc = 0) {
       if acc < 0 { acc } else {
         let phase = acc >> 27;
-        if phase >= 2 { acc } else {
-          let su = u + (if phase == 0 { (0 - (du * 3)) >> 3 } else { (du * 3) >> 3 });
-          let sv = v + (if phase == 0 { (0 - dv) >> 3 } else { dv >> 3 });
-          let ray_h = sample_ray_hdr(ox,oy,oz,a,b,c,qw,su,sv,direction,phase,origin,tile,actor,rind,earth,stone,grove,hall,study,stamp,ha,da,hs,ds,hb,db);
+        if phase >= 4 { acc } else {
+          let su = u + (if phase == 0 { (0 - (du * 3)) >> 3 } else { if phase == 1 { du >> 3 }
+                        else { if phase == 2 { (du * 3) >> 3 } else { (0 - du) >> 3 } } });
+          let sv = v + (if phase == 0 { (0 - dv) >> 3 } else { if phase == 1 { (0 - (dv * 3)) >> 3 }
+                        else { if phase == 2 { dv >> 3 } else { (dv * 3) >> 3 } } });
+          let ray_h = sample_ray_hdr(ox,oy,oz,a,b,c,qw,su,sv,direction,phase,origin,tile,actor,rind,earth,stone,grove,hall,study,stamp,ha,da,hs,ds,hb,db,hf,df,hc,dc);
           if ray_h < 0 { -1 } else {
             let need_more = (ray_h & 1073741824) != 0;
             let raw_c = ray_h & 1073741823;
-            let sr = Cinema__hdr_r(raw_c) >> 1;
-            let sg = Cinema__hdr_g(raw_c) >> 1;
-            let sb = Cinema__hdr_b(raw_c) >> 1;
+            let sr = min(511, (Cinema__hdr_r(raw_c) + 1) >> 1);
+            let sg = min(511, (Cinema__hdr_g(raw_c) + 1) >> 1);
+            let sb = min(511, (Cinema__hdr_b(raw_c) + 1) >> 1);
             if phase == 0 {
-              let next_p = if need_more { 1 } else { 2 };
+              let next_p = if !need_more { 4 } else { if oz < 1040 { 1 } else { 2 } };
               sr | (sg << 9) | (sb << 18) | (next_p << 27)
             } else {
               let ar = acc & 511;
               let ag = (acc >> 9) & 511;
               let ab = (acc >> 18) & 511;
-              ((ar + sr) >> 1) | (((ag + sg) >> 1) << 9) | (((ab + sb) >> 1) << 18) | (2 << 27)
+              if oz >= 1040 {
+                ((ar + sr) >> 1) | (((ag + sg) >> 1) << 9) | (((ab + sb) >> 1) << 18) | (4 << 27)
+              } else {
+                let d = phase + 1;
+                let half = d >> 1;
+                let nr = (ar * phase + sr + half) / d;
+                let ng = (ag * phase + sg + half) / d;
+                let nb = (ab * phase + sb + half) / d;
+                nr | (ng << 9) | (nb << 18) | (d << 27)
+              }
             }
           }
         }
