@@ -61,6 +61,10 @@ structure TrainerSteps where
   muonMomentum : TypedStepDecl
   muonNsCombine : TypedStepDecl
   muonWeightUpdate : TypedStepDecl
+  exp2Nonpos : TypedStepDecl
+  negLog2 : TypedStepDecl
+  ceLogitGrad : TypedStepDecl
+  byteChunkTrigger : TypedStepDecl
 
 def findTrainerStep (prog : TypedDeclProg) (base : String) : Option TypedStepDecl :=
   (prog.steps.find? fun st => st.name == "MindTrainer__" ++ base) <|>
@@ -89,6 +93,10 @@ def resolveTrainerSteps (p : ParProg) : Except Diag TrainerSteps := do
     muonMomentum := ← requireStep p.prog sp "muon_momentum_step" 3 .i32
     muonNsCombine := ← requireStep p.prog sp "muon_ns_combine_q15" 2 .i32
     muonWeightUpdate := ← requireStep p.prog sp "muon_weight_update" 5 .i32
+    exp2Nonpos := ← requireStep p.prog sp "exp2_nonpos_q15" 1 .i32
+    negLog2 := ← requireStep p.prog sp "neg_log2_q12" 1 .i32
+    ceLogitGrad := ← requireStep p.prog sp "ce_logit_grad_q11" 2 .i32
+    byteChunkTrigger := ← requireStep p.prog sp "byte_chunk_trigger" 6 .i32
   }
 
 /-! ## 2. Zero-Float Multi-Entry WGSL Emitter -/
@@ -351,7 +359,7 @@ struct TrainerCfg {
   beta_q12: i32,
   wd_shift: i32,
   max_abs_w: i32,
-  _pad: u32,
+  loss_mode: u32,
 }
 
 @group(0) @binding(0) var<uniform> cfg: TrainerCfg;
@@ -483,6 +491,17 @@ fn norm_q15_entry(m:i32,norm:u32)->i32{
   let sq=select(bitcast<i32>(q),0i-bitcast<i32>(q),neg);
   return clamp(sq,-32768i,32767i);
 }
+fn u64_prob_q15(e_val:u32,sum_exp:u32)->u32{
+  if(sum_exp==0u){return 1u;}
+  let num=u64_mul_u32(e_val,32768u);
+  var q:u32=0u;
+  for(var k:u32=0u;k<16u;k=k+1u){
+    let bit=1u<<(15u-k);
+    let cand=q|bit;
+    if(u64_le(u64_mul_u32(cand,sum_exp),num)){q=cand;}
+  }
+  return max(1u,min(q,32768u));
+}
 fn nearest_shifted_d8(t0:i32,t1:i32,t2:i32,t3:i32,t4:i32,t5:i32,t6:i32,t7:i32,odd:i32)->E8Cand{
   var tv:array<i32,8>=array<i32,8>(t0,t1,t2,t3,t4,t5,t6,t7);
   var qv:array<i32,8>;
@@ -554,7 +573,7 @@ fn quantize_e8_block_at(base_idx:u32)->E8Packed{
 }
 "#
 
-private def wgslEntries (idFwd idMask idLoss idLossGrad idAdj idMom idNs idUpd : Nat) : String :=
+private def wgslEntries (idFwd idMask idLoss idLossGrad idAdj idMom idNs idUpd idExp2 idNegLog2 idCeGrad : Nat) : String :=
   s!"@compute @workgroup_size(64, 1, 1)\n" ++
   s!"fn bptt_fwd_bwd_main(@builtin(global_invocation_id) gid: vec3<u32>) \{\n" ++
   s!"  let total = cfg.batch_size * cfg.out_dim;\n" ++
@@ -701,11 +720,157 @@ private def wgslEntries (idFwd idMask idLoss idLossGrad idAdj idMom idNs idUpd :
   s!"  e8_codes[blk1 * 2u] = p1.w0;\n" ++
   s!"  e8_codes[blk1 * 2u + 1u] = p1.w1;\n" ++
   s!"  e8_scales[pair_idx] = p0.sc | (p1.sc << 16u);\n" ++
+  s!"}\n\n" ++
+  s!"@compute @workgroup_size(64, 1, 1)\n" ++
+  s!"fn bptt_ce_fwd_main(@builtin(global_invocation_id) gid: vec3<u32>) \{\n" ++
+  s!"  let total = cfg.batch_size * cfg.out_dim;\n" ++
+  s!"  let idx = gid.x;\n" ++
+  s!"  if (idx >= total) \{ return; }\n" ++
+  s!"  let b = idx / cfg.out_dim;\n" ++
+  s!"  let r = idx - b * cfg.out_dim;\n" ++
+  s!"  let t_len = cfg.seq_len;\n" ++
+  s!"  let d_out = cfg.out_dim;\n" ++
+  s!"  let d_in = cfg.in_dim;\n" ++
+  s!"  let bt = cfg.batch_size * t_len;\n" ++
+  s!"  let bt_out = bt * d_out;\n" ++
+  s!"  let tape_base = bt_out * 2u + bt * 2u;\n" ++
+  s!"  var h_prev: i32 = 0i;\n" ++
+  s!"  var tape_lo: u32 = 0u;\n" ++
+  s!"  var tape_hi: u32 = 0u;\n" ++
+  s!"  let row_base = r * d_in;\n" ++
+  s!"  for (var t: u32 = 0u; t < t_len; t = t + 1u) \{\n" ++
+  s!"    let x_base = (b * t_len + t) * d_in;\n" ++
+  s!"    var dot: I64 = i64_zero();\n" ++
+  s!"    for (var c: u32 = 0u; c < d_in; c = c + 1u) \{\n" ++
+  s!"      dot = i64_add(dot, i64_mul_i32(weights_opt[row_base + c], seq_inputs[x_base + c]));\n" ++
+  s!"    }\n" ++
+  s!"    let drv_q12 = i64_shr_clamp(dot, 10u, -32768i, 32767i);\n" ++
+  s!"    let h_new = bitcast<i32>(w_step_{idFwd}(bitcast<u32>(h_prev), bitcast<u32>(drv_q12), bitcast<u32>(cfg.a_q15), bitcast<u32>(cfg.b_q15)));\n" ++
+  s!"    let act = w_step_{idMask}(bitcast<u32>(h_prev), bitcast<u32>(drv_q12), bitcast<u32>(cfg.a_q15), bitcast<u32>(cfg.b_q15));\n" ++
+  s!"    if (act != 0u) \{\n" ++
+  s!"      if (t < 32u) \{ tape_lo = tape_lo | (1u << t); }\n" ++
+  s!"      else if (t < 64u) \{ tape_hi = tape_hi | (1u << (t - 32u)); }\n" ++
+  s!"    }\n" ++
+  s!"    let h_idx = (b * t_len + t) * d_out + r;\n" ++
+  s!"    bptt_scratch[h_idx] = h_new;\n" ++
+  s!"    h_prev = h_new;\n" ++
+  s!"  }\n" ++
+  s!"  bptt_scratch[tape_base + idx * 2u] = bitcast<i32>(tape_lo);\n" ++
+  s!"  bptt_scratch[tape_base + idx * 2u + 1u] = bitcast<i32>(tape_hi);\n" ++
+  s!"}\n\n" ++
+  s!"@compute @workgroup_size(64, 1, 1)\n" ++
+  s!"fn softmax_ce_256_main(\n" ++
+  s!"  @builtin(workgroup_id) wgid: vec3<u32>,\n" ++
+  s!"  @builtin(local_invocation_id) lid: vec3<u32>\n" ++
+  s!") \{\n" ++
+  s!"  let bt = cfg.batch_size * cfg.seq_len;\n" ++
+  s!"  let bt_idx = wgid.x;\n" ++
+  s!"  let lane = lid.x;\n" ++
+  s!"  let d_out = cfg.out_dim;\n" ++
+  s!"  let bt_out = bt * d_out;\n" ++
+  s!"  let dh_base = bt_out;\n" ++
+  s!"  let loss_base = bt_out * 2u;\n" ++
+  s!"  let valid_wg = bt_idx < bt;\n" ++
+  s!"  var local_max: i32 = -2147483647i;\n" ++
+  s!"  var local_z: array<i32, 4> = array<i32, 4>(0i, 0i, 0i, 0i);\n" ++
+  s!"  if (valid_wg) \{\n" ++
+  s!"    for (var k: u32 = 0u; k < 4u; k = k + 1u) \{\n" ++
+  s!"      let r = lane + k * 64u;\n" ++
+  s!"      if (r < d_out) \{\n" ++
+  s!"        let z = bptt_scratch[bt_idx * d_out + r];\n" ++
+  s!"        local_z[k] = z;\n" ++
+  s!"        if (z > local_max) \{ local_max = z; }\n" ++
+  s!"      }\n" ++
+  s!"    }\n" ++
+  s!"  }\n" ++
+  s!"  tile_x[lane] = local_max;\n" ++
+  s!"  workgroupBarrier();\n" ++
+  s!"  for (var s: u32 = 32u; s > 0u; s = s >> 1u) \{\n" ++
+  s!"    if (lane < s) \{\n" ++
+  s!"      let o = tile_x[lane + s];\n" ++
+  s!"      if (o > tile_x[lane]) \{ tile_x[lane] = o; }\n" ++
+  s!"    }\n" ++
+  s!"    workgroupBarrier();\n" ++
+  s!"  }\n" ++
+  s!"  let max_z = tile_x[0];\n" ++
+  s!"  var local_e: array<u32, 4> = array<u32, 4>(0u, 0u, 0u, 0u);\n" ++
+  s!"  var sum_lane: u32 = 0u;\n" ++
+  s!"  if (valid_wg) \{\n" ++
+  s!"    for (var k: u32 = 0u; k < 4u; k = k + 1u) \{\n" ++
+  s!"      let r = lane + k * 64u;\n" ++
+  s!"      if (r < d_out) \{\n" ++
+  s!"        let dz = clamp(local_z[k] - max_z, -65536i, 0i);\n" ++
+  s!"        let dz_log2 = (dz * 5909i) >> 12u;\n" ++
+  s!"        let ev = w_step_{idExp2}(bitcast<u32>(dz_log2));\n" ++
+  s!"        local_e[k] = ev;\n" ++
+  s!"        sum_lane = sum_lane + ev;\n" ++
+  s!"      }\n" ++
+  s!"    }\n" ++
+  s!"  }\n" ++
+  s!"  tile_g[lane] = bitcast<i32>(sum_lane);\n" ++
+  s!"  workgroupBarrier();\n" ++
+  s!"  for (var s: u32 = 32u; s > 0u; s = s >> 1u) \{\n" ++
+  s!"    if (lane < s) \{\n" ++
+  s!"      tile_g[lane] = bitcast<i32>(bitcast<u32>(tile_g[lane]) + bitcast<u32>(tile_g[lane + s]));\n" ++
+  s!"    }\n" ++
+  s!"    workgroupBarrier();\n" ++
+  s!"  }\n" ++
+  s!"  let sum_exp = max(1u, bitcast<u32>(tile_g[0]));\n" ++
+  s!"  if (valid_wg) \{\n" ++
+  s!"    let tgt_raw = seq_targets[bt_idx];\n" ++
+  s!"    let tgt = u32(clamp(tgt_raw, 0i, i32(d_out) - 1i));\n" ++
+  s!"    for (var k: u32 = 0u; k < 4u; k = k + 1u) \{\n" ++
+  s!"      let r = lane + k * 64u;\n" ++
+  s!"      if (r < d_out) \{\n" ++
+  s!"        let p_q15 = u64_prob_q15(local_e[k], sum_exp);\n" ++
+  s!"        let is_tgt = select(0u, 1u, r == tgt);\n" ++
+  s!"        let d_logit = bitcast<i32>(w_step_{idCeGrad}(p_q15, is_tgt));\n" ++
+  s!"        bptt_scratch[dh_base + bt_idx * d_out + r] = d_logit;\n" ++
+  s!"        if (r == tgt) \{\n" ++
+  s!"          let ce_q12 = bitcast<i32>(w_step_{idNegLog2}(p_q15));\n" ++
+  s!"          bptt_scratch[loss_base + bt_idx] = ce_q12;\n" ++
+  s!"          bptt_scratch[loss_base + bt + bt_idx] = select(0i, 1i, ce_q12 >= cfg.huber_delta);\n" ++
+  s!"        }\n" ++
+  s!"      }\n" ++
+  s!"    }\n" ++
+  s!"  }\n" ++
+  s!"}\n\n" ++
+  s!"@compute @workgroup_size(64, 1, 1)\n" ++
+  s!"fn bptt_ce_bwd_main(@builtin(global_invocation_id) gid: vec3<u32>) \{\n" ++
+  s!"  let total = cfg.batch_size * cfg.out_dim;\n" ++
+  s!"  let idx = gid.x;\n" ++
+  s!"  if (idx >= total) \{ return; }\n" ++
+  s!"  let b = idx / cfg.out_dim;\n" ++
+  s!"  let r = idx - b * cfg.out_dim;\n" ++
+  s!"  let t_len = cfg.seq_len;\n" ++
+  s!"  let d_out = cfg.out_dim;\n" ++
+  s!"  let bt = cfg.batch_size * t_len;\n" ++
+  s!"  let bt_out = bt * d_out;\n" ++
+  s!"  let dh_base = bt_out;\n" ++
+  s!"  let tape_base = bt_out * 2u + bt * 2u;\n" ++
+  s!"  let tape_lo = bitcast<u32>(bptt_scratch[tape_base + idx * 2u]);\n" ++
+  s!"  let tape_hi = bitcast<u32>(bptt_scratch[tape_base + idx * 2u + 1u]);\n" ++
+  s!"  var dh_next: i32 = 0i;\n" ++
+  s!"  for (var rev: u32 = 0u; rev < t_len; rev = rev + 1u) \{\n" ++
+  s!"    let t = (t_len - 1u) - rev;\n" ++
+  s!"    let h_idx = (b * t_len + t) * d_out + r;\n" ++
+  s!"    let h_cur = bptt_scratch[h_idx];\n" ++
+  s!"    var hp: i32 = 0i;\n" ++
+  s!"    if (t > 0u) \{ hp = bptt_scratch[(b * t_len + (t - 1u)) * d_out + r]; }\n" ++
+  s!"    let d_loss = bptt_scratch[dh_base + h_idx];\n" ++
+  s!"    let dh_tot = clamp(dh_next + d_loss, -32768i, 32767i);\n" ++
+  s!"    var act_bit: u32 = 0u;\n" ++
+  s!"    if (t < 32u) \{ act_bit = (tape_lo >> t) & 1u; }\n" ++
+  s!"    else if (t < 64u) \{ act_bit = (tape_hi >> (t - 32u)) & 1u; }\n" ++
+  s!"    let adj = w_step_{idAdj}(bitcast<u32>(dh_tot), bitcast<u32>(hp), bitcast<u32>(h_cur), bitcast<u32>(cfg.a_q15), bitcast<u32>(cfg.b_q15), act_bit);\n" ++
+  s!"    bptt_scratch[dh_base + h_idx] = bitcast<i32>(adj.e1);\n" ++
+  s!"    dh_next = bitcast<i32>(adj.e0);\n" ++
+  s!"  }\n" ++
   s!"}\n"
 
 def compileParADWgsl (p : ParProg) : Except Diag String := do
   let ts ← resolveTrainerSteps p
-  let action : WgslM (Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat) := do
+  let action : WgslM (Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat) := do
     let idFwd ← ensureWgslStep p ts.bpttForward 128
     let idMask ← ensureWgslStep p ts.bpttActiveMask 128
     let idLoss ← ensureWgslStep p ts.huberLossVal 128
@@ -714,11 +879,15 @@ def compileParADWgsl (p : ParProg) : Except Diag String := do
     let idMom ← ensureWgslStep p ts.muonMomentum 128
     let idNs ← ensureWgslStep p ts.muonNsCombine 128
     let idUpd ← ensureWgslStep p ts.muonWeightUpdate 128
-    return (idFwd, idMask, idLoss, idLossGrad, idAdj, idMom, idNs, idUpd)
-  let ((idFwd, idMask, idLoss, idLossGrad, idAdj, idMom, idNs, idUpd), st) ← action.run {}
+    let idExp2 ← ensureWgslStep p ts.exp2Nonpos 128
+    let idNegLog2 ← ensureWgslStep p ts.negLog2 128
+    let idCeGrad ← ensureWgslStep p ts.ceLogitGrad 128
+    let _ ← ensureWgslStep p ts.byteChunkTrigger 128
+    return (idFwd, idMask, idLoss, idLossGrad, idAdj, idMom, idNs, idUpd, idExp2, idNegLog2, idCeGrad)
+  let ((idFwd, idMask, idLoss, idLossGrad, idAdj, idMom, idNs, idUpd, idExp2, idNegLog2, idCeGrad), st) ← action.run {}
   let stepsCode := String.join st.funcsRev.reverse
   return wgslHeaderAndHelpers ++ "\n" ++ stepsCode ++ "\n" ++
-    wgslEntries idFwd idMask idLoss idLossGrad idAdj idMom idNs idUpd
+    wgslEntries idFwd idMask idLoss idLossGrad idAdj idMom idNs idUpd idExp2 idNegLog2 idCeGrad
 
 /-! ## 3. Zero-Float Modular Multi-Function WebAssembly Compiler -/
 
@@ -743,6 +912,7 @@ private def offE8Wv : Nat := 2048
 private def offE8Tv : Nat := 2080
 private def offE8Qe : Nat := 2112
 private def offE8Qo : Nat := 2144
+private def offCeExp : Nat := 2176
 private def f8ArenaStart : Int := 4096
 
 private def fnDivS : Nat := 0
@@ -1568,9 +1738,202 @@ private def mkWasmEntryGrow : FuncDef :=
     locals := []
     body := [.localGet 0, .memoryGrow] }
 
+private def mkWasmEntryBpttCeFwd (idFwd idMask : Nat) : FuncDef :=
+  -- locals (i32 0..21, i64 22..23):
+  -- 0:d_out, 1:d_in, 2:b_sz, 3:t_len, 4:a_q15, 5:b_q15,
+  -- 6:p_in, 7:p_w, 8:p_scr, 9:tape_base,
+  -- 10:b, 11:r, 12:t, 13:c, 14:h_prev, 15:h_new, 16:drv_q12,
+  -- 17:tape_lo, 18:tape_hi, 19:h_idx, 20:idx, 21:bt,
+  -- 22:dot(i64), 23:tmp64(i64)
+  { sig := { params := [], results := [.i32] }
+    locals := List.replicate 22 .i32 ++ [.i64, .i64]
+    body := [
+      .i32Const 0, .i32Load 2 0, .localSet 0,
+      .i32Const 4, .i32Load 2 0, .localSet 1,
+      .i32Const 8, .i32Load 2 0, .localSet 2,
+      .i32Const 12, .i32Load 2 0, .localSet 3,
+      .i32Const 16, .i32Load 2 0, .localSet 4,
+      .i32Const 20, .i32Load 2 0, .localSet 5,
+      .i32Const 64, .i32Load 2 0, .localSet 6,
+      .i32Const 72, .i32Load 2 0, .localSet 7,
+      .i32Const 76, .i32Load 2 0, .localSet 8,
+      .localGet 2, .localGet 3, .i32Mul, .localTee 21,
+      .localGet 0, .i32Mul, .i32Const 2, .i32Mul,
+      .localGet 21, .i32Const 2, .i32Mul, .i32Add, .localSet 9,
+      .i32Const 0, .localSet 10,
+      .block .empty [.loop .empty [
+        .localGet 10, .localGet 2, .i32GeU, .brIf 1,
+        .i32Const 0, .localSet 11,
+        .block .empty [.loop .empty ([
+          .localGet 11, .localGet 0, .i32GeU, .brIf 1,
+          .i32Const 0, .localSet 14,
+          .i32Const 0, .localSet 17,
+          .i32Const 0, .localSet 18,
+          .i32Const 0, .localSet 12,
+          .block .empty [.loop .empty ([
+            .localGet 12, .localGet 3, .i32GeU, .brIf 1,
+            .i64Const 0, .localSet 22,
+            .i32Const 0, .localSet 13,
+            .block .empty [.loop .empty [
+              .localGet 13, .localGet 1, .i32GeU, .brIf 1,
+              .localGet 7, .localGet 11, .localGet 1, .i32Mul, .localGet 13, .i32Add, .i32Const 2, .i32Shl, .i32Add, .i32Load 2 0, .i64ExtendI32S,
+              .localGet 6, .localGet 10, .localGet 3, .i32Mul, .localGet 12, .i32Add, .localGet 1, .i32Mul, .localGet 13, .i32Add, .i32Const 2, .i32Shl, .i32Add, .i32Load 2 0, .i64ExtendI32S,
+              .i64Mul, .localGet 22, .i64Add, .localSet 22,
+              .localGet 13, .i32Const 1, .i32Add, .localSet 13, .br 0]],
+            .localGet 22] ++ opI64ShrClamp 23 10 (-32768) 32767 ++ [
+            .localSet 16,
+            .localGet 14, .localGet 16, .localGet 4, .localGet 5, .call idFwd, .localSet 15,
+            .localGet 14, .localGet 16, .localGet 4, .localGet 5, .call idMask, .i32Const 0, .i32Ne,
+            .ifElse .empty [
+              .localGet 12, .i32Const 32, .i32LtU,
+              .ifElse .empty [
+                .localGet 17, .i32Const 1, .localGet 12, .i32Shl, .i32Or, .localSet 17
+              ] [
+                .localGet 12, .i32Const 64, .i32LtU,
+                .ifElse .empty [
+                  .localGet 18, .i32Const 1, .localGet 12, .i32Const 32, .i32Sub, .i32Shl, .i32Or, .localSet 18
+                ] [] ] ] [],
+            .localGet 10, .localGet 3, .i32Mul, .localGet 12, .i32Add, .localGet 0, .i32Mul, .localGet 11, .i32Add, .localTee 19,
+            .i32Const 2, .i32Shl, .localGet 8, .i32Add, .localGet 15, .i32Store 2 0,
+            .localGet 15, .localSet 14,
+            .localGet 12, .i32Const 1, .i32Add, .localSet 12, .br 0])],
+          .localGet 10, .localGet 0, .i32Mul, .localGet 11, .i32Add, .localSet 20,
+          .localGet 8, .localGet 9, .localGet 20, .i32Const 2, .i32Mul, .i32Add, .i32Const 2, .i32Shl, .i32Add, .localGet 17, .i32Store 2 0,
+          .localGet 8, .localGet 9, .localGet 20, .i32Const 2, .i32Mul, .i32Add, .i32Const 1, .i32Add, .i32Const 2, .i32Shl, .i32Add, .localGet 18, .i32Store 2 0,
+          .localGet 11, .i32Const 1, .i32Add, .localSet 11, .br 0])],
+        .localGet 10, .i32Const 1, .i32Add, .localSet 10, .br 0]],
+      .i32Const 0 ] }
+
+private def mkWasmEntrySoftmaxCe256 (idExp2 idNegLog2 idCeGrad : Nat) : FuncDef :=
+  -- locals (i32 0..17, i64 18):
+  -- 0:d_out, 1:bt, 2:dh_base, 3:loss_base, 4:theta,
+  -- 5:p_tgt, 6:p_scr, 7:bt_idx, 8:r, 9:max_z, 10:z,
+  -- 11:dz, 12:ev, 13:sum_exp, 14:tgt, 15:p_q15, 16:ce_q12, 17:d_logit,
+  -- 18:tmp64(i64)
+  { sig := { params := [], results := [.i32] }
+    locals := List.replicate 18 .i32 ++ [.i64]
+    body := [
+      .i32Const 0, .i32Load 2 0, .localSet 0,
+      .i32Const 8, .i32Load 2 0, .i32Const 12, .i32Load 2 0, .i32Mul, .localTee 1,
+      .localGet 0, .i32Mul, .localTee 2,
+      .i32Const 2, .i32Mul, .localSet 3,
+      .i32Const 24, .i32Load 2 0, .localSet 4,
+      .i32Const 68, .i32Load 2 0, .localSet 5,
+      .i32Const 76, .i32Load 2 0, .localSet 6,
+      .i32Const 0, .localSet 7,
+      .block .empty [.loop .empty [
+        .localGet 7, .localGet 1, .i32GeU, .brIf 1,
+        -- 1. max_z
+        .i32Const (-2147483647), .localSet 9,
+        .i32Const 0, .localSet 8,
+        .block .empty [.loop .empty [
+          .localGet 8, .localGet 0, .i32GeU, .brIf 1,
+          .localGet 6, .localGet 7, .localGet 0, .i32Mul, .localGet 8, .i32Add, .i32Const 2, .i32Shl, .i32Add, .i32Load 2 0, .localTee 10,
+          .localGet 9, .i32GtS,
+          .ifElse .empty [.localGet 10, .localSet 9] [],
+          .localGet 8, .i32Const 1, .i32Add, .localSet 8, .br 0]],
+        -- 2. exp2 & sum_exp
+        .i32Const 0, .localSet 13,
+        .i32Const 0, .localSet 8,
+        .block .empty [.loop .empty [
+          .localGet 8, .localGet 0, .i32GeU, .brIf 1,
+          .localGet 6, .localGet 7, .localGet 0, .i32Mul, .localGet 8, .i32Add, .i32Const 2, .i32Shl, .i32Add, .i32Load 2 0,
+          .localGet 9, .i32Sub, .localTee 11,
+          .i32Const (-65536), .i32LtS, .ifElse .empty [.i32Const (-65536), .localSet 11] [],
+          .localGet 11, .i32Const 0, .i32GtS, .ifElse .empty [.i32Const 0, .localSet 11] [],
+          .localGet 11, .i32Const 5909, .i32Mul, .i32Const 12, .i32ShrS,
+          .call idExp2, .localTee 12,
+          .localGet 13, .i32Add, .localSet 13,
+          .i32Const offCeExp, .localGet 8, .i32Const 2, .i32Shl, .i32Add, .localGet 12, .i32Store 2 0,
+          .localGet 8, .i32Const 1, .i32Add, .localSet 8, .br 0]],
+        .localGet 13, .i32Const 1, .i32LtU, .ifElse .empty [.i32Const 1, .localSet 13] [],
+        -- 3. target clamp
+        .localGet 5, .localGet 7, .i32Const 2, .i32Shl, .i32Add, .i32Load 2 0, .localSet 14,
+        .localGet 14, .i32Const 0, .i32LtS, .ifElse .empty [.i32Const 0, .localSet 14] [],
+        .localGet 14, .localGet 0, .i32Const 1, .i32Sub, .i32GtS, .ifElse .empty [.localGet 0, .i32Const 1, .i32Sub, .localSet 14] [],
+        -- 4. p_q15, d_logit, ce_q12, surprise_flag
+        .i32Const 0, .localSet 8,
+        .block .empty [.loop .empty [
+          .localGet 8, .localGet 0, .i32GeU, .brIf 1,
+          .i32Const offCeExp, .localGet 8, .i32Const 2, .i32Shl, .i32Add, .i32Load 2 0,
+          .i64ExtendI32U, .i64Const 32768, .i64Mul,
+          .localGet 13, .i64ExtendI32U, .i64DivU, .i32WrapI64, .localSet 15,
+          .localGet 15, .i32Const 1, .i32LtU, .ifElse .empty [.i32Const 1, .localSet 15] [],
+          .localGet 15, .i32Const 32768, .i32GtU, .ifElse .empty [.i32Const 32768, .localSet 15] [],
+          .localGet 15, .localGet 8, .localGet 14, .i32Eq, .call idCeGrad, .localSet 17,
+          .localGet 6, .localGet 2, .localGet 7, .localGet 0, .i32Mul, .i32Add, .localGet 8, .i32Add, .i32Const 2, .i32Shl, .i32Add,
+          .localGet 17, .i32Store 2 0,
+          .localGet 8, .localGet 14, .i32Eq,
+          .ifElse .empty [
+            .localGet 15, .call idNegLog2, .localSet 16,
+            .localGet 6, .localGet 3, .localGet 7, .i32Add, .i32Const 2, .i32Shl, .i32Add, .localGet 16, .i32Store 2 0,
+            .localGet 6, .localGet 3, .localGet 1, .i32Add, .localGet 7, .i32Add, .i32Const 2, .i32Shl, .i32Add,
+            .localGet 16, .localGet 4, .i32GeS, .i32Store 2 0
+          ] [],
+          .localGet 8, .i32Const 1, .i32Add, .localSet 8, .br 0]],
+        .localGet 7, .i32Const 1, .i32Add, .localSet 7, .br 0]],
+      .i32Const 0 ] }
+
+private def mkWasmEntryBpttCeBwd (idAdj : Nat) : FuncDef :=
+  -- locals (i32 0..22):
+  -- 0:d_out, 1:b_sz, 2:t_len, 3:a_q15, 4:b_q15, 5:p_scr,
+  -- 6:bt, 7:dh_base, 8:tape_base,
+  -- 9:b, 10:r, 11:t, 12:idx, 13:tape_lo, 14:tape_hi,
+  -- 15:dh_next, 16:h_idx, 17:h_cur, 18:hp, 19:d_loss, 20:dh_tot, 21:adj_ptr, 22:act_bit
+  { sig := { params := [], results := [.i32] }
+    locals := List.replicate 23 .i32
+    body := [
+      .i32Const 0, .i32Load 2 0, .localSet 0,
+      .i32Const 8, .i32Load 2 0, .localSet 1,
+      .i32Const 12, .i32Load 2 0, .localSet 2,
+      .i32Const 16, .i32Load 2 0, .localSet 3,
+      .i32Const 20, .i32Load 2 0, .localSet 4,
+      .i32Const 76, .i32Load 2 0, .localSet 5,
+      .localGet 1, .localGet 2, .i32Mul, .localTee 6,
+      .localGet 0, .i32Mul, .localTee 7,
+      .i32Const 2, .i32Mul, .localGet 6, .i32Const 2, .i32Mul, .i32Add, .localSet 8,
+      .i32Const 0, .localSet 9,
+      .block .empty [.loop .empty [
+        .localGet 9, .localGet 1, .i32GeU, .brIf 1,
+        .i32Const 0, .localSet 10,
+        .block .empty [.loop .empty [
+          .localGet 10, .localGet 0, .i32GeU, .brIf 1,
+          .localGet 9, .localGet 0, .i32Mul, .localGet 10, .i32Add, .localSet 12,
+          .localGet 5, .localGet 8, .localGet 12, .i32Const 2, .i32Mul, .i32Add, .i32Const 2, .i32Shl, .i32Add, .i32Load 2 0, .localSet 13,
+          .localGet 5, .localGet 8, .localGet 12, .i32Const 2, .i32Mul, .i32Add, .i32Const 1, .i32Add, .i32Const 2, .i32Shl, .i32Add, .i32Load 2 0, .localSet 14,
+          .i32Const 0, .localSet 15,
+          .localGet 2, .localSet 11,
+          .block .empty [.loop .empty [
+            .localGet 11, .i32Eqz, .brIf 1,
+            .localGet 11, .i32Const 1, .i32Sub, .localSet 11,
+            .localGet 9, .localGet 2, .i32Mul, .localGet 11, .i32Add, .localGet 0, .i32Mul, .localGet 10, .i32Add, .localTee 16,
+            .i32Const 2, .i32Shl, .localGet 5, .i32Add, .i32Load 2 0, .localSet 17,
+            .localGet 11, .i32Const 0, .i32GtU,
+            .ifElse (.val .i32) [
+              .localGet 5, .localGet 9, .localGet 2, .i32Mul, .localGet 11, .i32Const 1, .i32Sub, .i32Add,
+              .localGet 0, .i32Mul, .localGet 10, .i32Add, .i32Const 2, .i32Shl, .i32Add, .i32Load 2 0
+            ] [.i32Const 0], .localSet 18,
+            .localGet 5, .localGet 7, .localGet 16, .i32Add, .i32Const 2, .i32Shl, .i32Add, .i32Load 2 0, .localSet 19,
+            .localGet 15, .localGet 19, .i32Add, .call fnSat16, .localSet 20,
+            .localGet 11, .i32Const 32, .i32LtU,
+            .ifElse (.val .i32) [.localGet 13, .localGet 11, .i32ShrU, .i32Const 1, .i32And] [
+              .localGet 11, .i32Const 64, .i32LtU,
+              .ifElse (.val .i32) [.localGet 14, .localGet 11, .i32Const 32, .i32Sub, .i32ShrU, .i32Const 1, .i32And] [.i32Const 0]],
+            .localSet 22,
+            .i32Const f8ArenaStart, .globalSet 0,
+            .localGet 20, .localGet 18, .localGet 17, .localGet 3, .localGet 4, .localGet 22,
+            .call idAdj, .localSet 21,
+            .localGet 5, .localGet 7, .localGet 16, .i32Add, .i32Const 2, .i32Shl, .i32Add,
+            .localGet 21, .i32Load 2 4, .i32Store 2 0,
+            .localGet 21, .i32Load 2 0, .localSet 15,
+            .br 0]],
+          .localGet 10, .i32Const 1, .i32Add, .localSet 10, .br 0]],
+        .localGet 9, .i32Const 1, .i32Add, .localSet 9, .br 0]],
+      .i32Const 0 ] }
+
 def compileParADWasm (p : ParProg) : Except Diag ByteArray := do
   let ts ← resolveTrainerSteps p
-  let action : WasmM (Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat) := do
+  let action : WasmM (Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat) := do
     let idFwd ← ensureWasmStep p ts.bpttForward 128
     let idMask ← ensureWasmStep p ts.bpttActiveMask 128
     let idLoss ← ensureWasmStep p ts.huberLossVal 128
@@ -1579,8 +1942,12 @@ def compileParADWasm (p : ParProg) : Except Diag ByteArray := do
     let idMom ← ensureWasmStep p ts.muonMomentum 128
     let idNs ← ensureWasmStep p ts.muonNsCombine 128
     let idUpd ← ensureWasmStep p ts.muonWeightUpdate 128
-    return (idFwd, idMask, idLoss, idLossGrad, idAdj, idMom, idNs, idUpd)
-  let (((idFwd, idMask, idLoss, idLossGrad, idAdj, idMom, idNs, idUpd), st), _) ←
+    let idExp2 ← ensureWasmStep p ts.exp2Nonpos 128
+    let idNegLog2 ← ensureWasmStep p ts.negLog2 128
+    let idCeGrad ← ensureWasmStep p ts.ceLogitGrad 128
+    let _ ← ensureWasmStep p ts.byteChunkTrigger 128
+    return (idFwd, idMask, idLoss, idLossGrad, idAdj, idMom, idNs, idUpd, idExp2, idNegLog2, idCeGrad)
+  let (((idFwd, idMask, idLoss, idLossGrad, idAdj, idMom, idNs, idUpd, idExp2, idNegLog2, idCeGrad), st), _) ←
     (action.run {}).run {}
   let userFns := st.funcs.toList
   let baseEntry := fnUserBase + userFns.length
@@ -1589,7 +1956,10 @@ def compileParADWasm (p : ParProg) : Except Diag ByteArray := do
     mkWasmEntryGradReduce,
     mkWasmEntryMuon idMom idNs idUpd,
     mkWasmEntryE8Requant,
-    mkWasmEntryGrow ]
+    mkWasmEntryGrow,
+    mkWasmEntryBpttCeFwd idFwd idMask,
+    mkWasmEntrySoftmaxCe256 idExp2 idNegLog2 idCeGrad,
+    mkWasmEntryBpttCeBwd idAdj ]
   let mod : ModuleDef := {
     memPages := 64
     globals := [{ ty := .i32, mutable := true, init := f8ArenaStart }]
@@ -1599,7 +1969,10 @@ def compileParADWasm (p : ParProg) : Except Diag ByteArray := do
       ("parad_grad_reduce", baseEntry + 1),
       ("parad_muon_ortho_update", baseEntry + 2),
       ("parad_e8_requant", baseEntry + 3),
-      ("parad_grow_pages", baseEntry + 4) ]
+      ("parad_grow_pages", baseEntry + 4),
+      ("parad_bptt_ce_fwd", baseEntry + 5),
+      ("parad_softmax_ce_256", baseEntry + 6),
+      ("parad_bptt_ce_bwd", baseEntry + 7) ]
   }
   return encodeModule mod
 

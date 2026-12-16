@@ -1,0 +1,682 @@
+//! Wave 3 Track 2 `@foundation` M14 — GPU-Batched TRUE Autoregressive 256-Byte Cross-Entropy
+//! `ParAD` BPTT + 3-Step Q15 Newton-Schulz Integer-Muon + Dynamic Surprise Boundary Chunking
+//! + First-Principles `wrela life-raise` Embodied GPU Life Loop (ZERO Offline Text Injection!).
+//!
+//! STRICT INVARIANTS:
+//! - ZERO floating-point arithmetic (`i8`/`i16`/`i32`/`i64`/`u32`/`u64` only).
+//! - 3-way `0-LSB` bit-exact parity: Wasmtime == Apple M4 Metal (or Vulkan) == Pure-Int CPU ref
+//!   compiled directly from checked `.Wrela` `cartridges/std/mind_trainer.Wrela`.
+//! - ZERO offline disembodied text injection in `wrela life-raise`: 100% of trained bytes traverse
+//!   `@sensorium` -> private episodic journal (`zone < 15`, E4 ARC-AGI-3 contamination rejected).
+
+use std::fs;
+use std::path::PathBuf;
+use std::process::Command;
+use wrela_gpu::mind_gpu::{
+    compute_dynamic_byte_chunks, parad_byte_ce_step_cpu_ref, parad_exp2_nonpos_q15,
+    parad_neg_log2_q12,
+};
+use wrela_gpu::{
+    deterministic_expert_master_w, validate_wgsl_zero_float, GpuContext, ParADGpuTrainer,
+    ParADTrainerConfig,
+};
+use wrela_host::real_mind::dialogue_adapter::RealMindDialogueResident;
+use wrela_host::{HostConfig, ReturnVal, WrelaHost, WrelaInstance};
+use wrela_tune::oracle::{Operation, OracleClient};
+
+const PARAD_CARTRIDGE_WRELA: &str = r#"
+import "std/mind_trainer.Wrela" as MindTrainer;
+
+world ParADByteCeWorld {
+  clock fast = @1x;
+  index Agent = fin(8);
+
+  field h[Agent] : i32 = 0 @mind;
+  field u[Agent] : i32 = 16 @mind;
+
+  dynamics policy @fast blanket(a) (locality: 0, rewind: none) {
+    for a: Agent {
+      shear h[a] += clamp(u[a], 0, 32767);
+    }
+  }
+
+  probe loss_probe { reduce(+, 0, for a: Agent => h[a]); }
+}
+"#;
+
+fn repo_anchor() -> PathBuf {
+    let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../cartridges/showcase/EmbodiedFrontier.Wrela");
+    assert!(p.exists(), "missing anchor {}", p.display());
+    p
+}
+
+fn compile_parad_wgsl_and_wasm() -> (String, Vec<u8>) {
+    let client = OracleClient::discover(None).expect("discover wrela-oracle");
+    let mut worker = client.spawn_worker().expect("spawn oracle worker");
+    let anchor = repo_anchor();
+    let linked = worker
+        .link_file(&anchor, PARAD_CARTRIDGE_WRELA.as_bytes())
+        .expect("link mind_trainer.Wrela");
+    assert!(linked.accepted, "link rejected: {}", linked.metadata);
+
+    let wgsl_rep = worker
+        .request(Operation::Inspect, &linked.artifact, "parad:wgsl:Agent:loss_probe:4")
+        .expect("parad:wgsl");
+    assert!(wgsl_rep.accepted, "parad:wgsl rejected: {}", wgsl_rep.metadata);
+    assert_eq!(wgsl_rep.metadata["adMode"], "agentInternal");
+    assert_eq!(wgsl_rep.metadata["zeroFloat"], true);
+    let wgsl = String::from_utf8(wgsl_rep.artifact).expect("wgsl utf8");
+
+    let wasm_rep = worker
+        .request(Operation::Inspect, &linked.artifact, "parad:wasm:Agent:loss_probe:4")
+        .expect("parad:wasm");
+    assert!(wasm_rep.accepted, "parad:wasm rejected: {}", wasm_rep.metadata);
+    (wgsl, wasm_rep.artifact)
+}
+
+fn encode_byte_feat_64(stream: &[u8], pos: usize, out: &mut [i32]) {
+    out.fill(0);
+    let b0 = stream[pos] as usize;
+    let b1 = if pos >= 1 { stream[pos - 1] as usize } else { 0 };
+    let b2 = if pos >= 2 { stream[pos - 2] as usize } else { 0 };
+    let b3 = if pos >= 3 { stream[pos - 3] as usize } else { 0 };
+    out[b0 & 15] += 1024;
+    out[16 + ((b0 >> 4) & 7)] += 1024;
+    let h1 = (b0 as u32).wrapping_mul(2654435761u32);
+    let h2 = ((b1 as u32) << 8 | (b0 as u32)).wrapping_mul(2246822519u32);
+    let h3 = ((b2 as u32) << 16 | (b1 as u32) << 8 | (b0 as u32)).wrapping_mul(3266489917u32);
+    let h4 = ((b3 as u32) << 24 | (b2 as u32) << 16 | (b1 as u32) << 8 | (b0 as u32))
+        .wrapping_mul(668265263u32);
+    for slot in 0..8usize {
+        let s1 = ((h1.rotate_left((slot as u32) * 4)) & 31) as usize;
+        let s2 = ((h2.rotate_left((slot as u32) * 5)) & 31) as usize;
+        let s3 = ((h3.rotate_left((slot as u32) * 3)) & 31) as usize;
+        let s4 = ((h4.rotate_left((slot as u32) * 7)) & 31) as usize;
+        out[24 + s1] = (out[24 + s1] + if ((h1 >> (slot + 16)) & 1) == 0 { 512 } else { -512 })
+            .clamp(-2048, 2048);
+        out[24 + s2] = (out[24 + s2] + if ((h2 >> (slot + 16)) & 1) == 0 { 640 } else { -640 })
+            .clamp(-2048, 2048);
+        out[24 + s3] = (out[24 + s3] + if ((h3 >> (slot + 16)) & 1) == 0 { 512 } else { -512 })
+            .clamp(-2048, 2048);
+        out[24 + s4] = (out[24 + s4] + if ((h4 >> (slot + 16)) & 1) == 0 { 384 } else { -384 })
+            .clamp(-2048, 2048);
+    }
+    out[56] = 1024;
+    out[57] = if b0 == b' ' as usize { 1024 } else { -256 };
+    out[58] = if (b0 as u8).is_ascii_alphabetic() { 1024 } else { -256 };
+    out[59] = if matches!(b0 as u8, b'a' | b'e' | b'i' | b'o' | b'u') { 1024 } else { -256 };
+    out[60] = if b0 == 2 || b0 == 31 { 1024 } else { -128 };
+    out[61] = if b0 == 3 || b0 == b'.' as usize { 1024 } else { -128 };
+    out[62] = if b1 == b' ' as usize { 768 } else { -128 };
+    out[63] = (((pos as i32) & 15) - 8) * 96;
+}
+
+fn make_byte_batch(stream: &[u8], batch_size: usize, seq_len: usize, offset: usize) -> (Vec<i32>, Vec<u8>) {
+    let n = stream.len();
+    let bt = batch_size * seq_len;
+    let mut seq_in = vec![0i32; bt * 64];
+    let mut tgts = vec![0u8; bt];
+    let stride = (n.saturating_sub(seq_len + 1) / batch_size.max(1)).max(1);
+    for b in 0..batch_size {
+        let base = (offset + b * stride) % n;
+        for t in 0..seq_len {
+            let p_cur = (base + t) % n;
+            let p_nxt = (base + t + 1) % n;
+            let off = (b * seq_len + t) * 64;
+            encode_byte_feat_64(stream, p_cur, &mut seq_in[off..off + 64]);
+            tgts[b * seq_len + t] = stream[p_nxt];
+        }
+    }
+    (seq_in, tgts)
+}
+
+struct WasmCeHarness {
+    vm: WrelaInstance,
+    off_in: usize,
+    off_tgt: usize,
+    off_w: usize,
+    off_scr: usize,
+    off_codes: usize,
+    off_scales: usize,
+}
+
+impl WasmCeHarness {
+    fn new(wasm_bytes: &[u8], cfg: &ParADTrainerConfig, init_w: &[i32]) -> Self {
+        let bt = cfg.batch_size * cfg.seq_len;
+        let bt_out = bt * cfg.out_dim;
+        let n_w = cfg.weight_count();
+
+        let align64 = |x: usize| (x + 63) & !63;
+        let off_in = 65536usize;
+        let off_tgt = align64(off_in + bt * cfg.in_dim * 4);
+        let off_w = align64(off_tgt + bt_out * 4);
+        let off_scr = align64(off_w + 3 * n_w * 4);
+        let scr_elems = 2 * bt_out + 2 * bt + 2 * cfg.batch_size * cfg.out_dim;
+        let off_codes = align64(off_scr + scr_elems * 4);
+        let off_scales = align64(off_codes + (n_w / 4) * 4);
+        let total_bytes = align64(off_scales + (n_w / 16) * 4 + 4096);
+        let max_mem_bytes = total_bytes.max(64 * 65536).next_multiple_of(65536);
+
+        let host = WrelaHost::new(HostConfig {
+            max_instances: 1,
+            max_memory_bytes: max_mem_bytes,
+            ..HostConfig::default()
+        })
+        .expect("WrelaHost::new");
+        let program = host.compile(wasm_bytes).expect("audited parad-wasm compile");
+        let mut vm = program.instantiate().expect("instantiate parad-wasm");
+        let cur_bytes = vm.memory_bytes();
+        if total_bytes > cur_bytes {
+            let grow_pages = (total_bytes - cur_bytes).div_ceil(65536);
+            let res = vm
+                .call_args(
+                    "parad_grow_pages",
+                    &[ReturnVal::I32(grow_pages as u32)],
+                    1_000_000,
+                )
+                .expect("parad_grow_pages");
+            assert_ne!(res.return_val, Some(ReturnVal::I32(u32::MAX)));
+        }
+
+        let mut h = Self {
+            vm,
+            off_in,
+            off_tgt,
+            off_w,
+            off_scr,
+            off_codes,
+            off_scales,
+        };
+        h.write_u32_slice(
+            64,
+            &[
+                off_in as u32,
+                off_tgt as u32,
+                off_w as u32,
+                off_scr as u32,
+                off_codes as u32,
+                off_scales as u32,
+            ],
+        );
+        let mut w_opt = vec![0i32; 3 * n_w];
+        w_opt[..n_w].copy_from_slice(init_w);
+        h.write_i32_slice(off_w, &w_opt);
+        h
+    }
+
+    fn write_u32_slice(&mut self, byte_off: usize, vals: &[u32]) {
+        let data = self.vm.linear_memory_mut();
+        for (i, &v) in vals.iter().enumerate() {
+            data[byte_off + i * 4..byte_off + i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+    }
+
+    fn write_i32_slice(&mut self, byte_off: usize, vals: &[i32]) {
+        let data = self.vm.linear_memory_mut();
+        for (i, &v) in vals.iter().enumerate() {
+            data[byte_off + i * 4..byte_off + i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+    }
+
+    fn read_i32_slice(&mut self, byte_off: usize, len: usize) -> Vec<i32> {
+        let data = self.vm.linear_memory();
+        (0..len)
+            .map(|i| {
+                let b = &data[byte_off + i * 4..byte_off + i * 4 + 4];
+                i32::from_le_bytes([b[0], b[1], b[2], b[3]])
+            })
+            .collect()
+    }
+
+    fn read_u32_slice(&mut self, byte_off: usize, len: usize) -> Vec<u32> {
+        let data = self.vm.linear_memory();
+        (0..len)
+            .map(|i| {
+                let b = &data[byte_off + i * 4..byte_off + i * 4 + 4];
+                u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+            })
+            .collect()
+    }
+
+    fn step_byte_ce(
+        &mut self,
+        cfg: &ParADTrainerConfig,
+        seq_in: &[i32],
+        target_bytes: &[u8],
+        theta_q12: i32,
+    ) -> (Vec<i32>, Vec<i32>, Vec<u32>, Vec<u32>, Vec<i32>) {
+        let mut c = *cfg;
+        c.huber_delta = theta_q12;
+        let mut words = c.to_uniform_words();
+        words[11] = 1;
+        self.write_u32_slice(0, &words);
+        self.write_i32_slice(self.off_in, seq_in);
+        let tgt_i32: Vec<i32> = target_bytes.iter().map(|&b| b as i32).collect();
+        self.write_i32_slice(self.off_tgt, &tgt_i32);
+
+        for name in [
+            "parad_bptt_ce_fwd",
+            "parad_softmax_ce_256",
+            "parad_bptt_ce_bwd",
+            "parad_grad_reduce",
+            "parad_muon_ortho_update",
+            "parad_e8_requant",
+        ] {
+            let res = self
+                .vm
+                .call_args(name, &[], 500_000_000)
+                .unwrap_or_else(|e| panic!("wasm call {name} failed: {e}"));
+            assert_eq!(res.return_val, Some(ReturnVal::I32(0)));
+        }
+
+        let n_w = cfg.weight_count();
+        let bt = cfg.batch_size * cfg.seq_len;
+        let bt_out = bt * cfg.out_dim;
+        let w = self.read_i32_slice(self.off_w, n_w);
+        let mom = self.read_i32_slice(self.off_w + n_w * 4, n_w);
+        let codes = self.read_u32_slice(self.off_codes, n_w / 4);
+        let scales = self.read_u32_slice(self.off_scales, n_w / 16);
+        let ce = self.read_i32_slice(self.off_scr + 2 * bt_out * 4, bt);
+        (w, mom, codes, scales, ce)
+    }
+}
+
+// ============================================================================
+// TEST 1: 3-Way `0-LSB` Bit-Exact Parity (Wasmtime == Apple M4 Metal == CPU)
+//         for Checked-`.Wrela` Autoregressive 256-Byte Cross-Entropy `ParAD`
+// ============================================================================
+
+#[test]
+fn phase45_byte_ce_three_way_zero_lsb_parity_and_blanket_scope() {
+    let (wgsl, wasm) = compile_parad_wgsl_and_wasm();
+    let audit = validate_wgsl_zero_float(&wgsl).expect("zero-float WGSL audit");
+    assert!(audit.zero_float_certified);
+    assert!(audit.workgroup_shared_bytes <= 16_384);
+    assert_eq!(audit.workgroup_shared_bytes, 772);
+    for ep in [
+        "bptt_fwd_bwd_main",
+        "grad_reduce_main",
+        "muon_ortho_update_main",
+        "e8_requant_main",
+        "bptt_ce_fwd_main",
+        "softmax_ce_256_main",
+        "bptt_ce_bwd_main",
+    ] {
+        assert!(
+            audit.entry_points.iter().any(|p| p == ep),
+            "missing WGSL entry point {ep}"
+        );
+    }
+
+    // Verify exact 0-LSB match of LUT helpers against wrela_host::real_mind::backbone!
+    for x in [-65000, -16384, -4096, -1024, -255, -1, 0, 100] {
+        assert_eq!(
+            parad_exp2_nonpos_q15(x),
+            wrela_host::real_mind::backbone::exp2_nonpos_q15(x),
+            "exp2_nonpos_q15 mismatch at x={x}"
+        );
+    }
+    for p in [1u32, 2, 7, 128, 1024, 4096, 16384, 32767, 32768] {
+        assert_eq!(
+            parad_neg_log2_q12(p),
+            wrela_host::real_mind::backbone::neg_log2_q12(p),
+            "neg_log2_q12 mismatch at p={p}"
+        );
+    }
+
+    let cfg = ParADTrainerConfig {
+        agent_id: 1,
+        out_dim: 256,
+        in_dim: 64,
+        batch_size: 4,
+        seq_len: 16,
+        a_q15: 24576,
+        b_q15: 16384,
+        huber_delta: 10240,
+        lr_q12: 1536,
+        beta_q12: 3072,
+        wd_shift: 10,
+        max_abs_w: 8192,
+    };
+    let init_w = deterministic_expert_master_w(2026, 0, 0, cfg.weight_count());
+    let sample_text = b"\x02water flows downhill through stone channels into the clear mountain valley and evidence tests every hypothesis\x03";
+
+    let ctx = GpuContext::acquire().expect("Apple M4 Metal / Vulkan GPU required");
+    let gpu = ParADGpuTrainer::new(ctx, &wgsl).expect("ParADGpuTrainer::new");
+    assert!(gpu.supports_byte_ce());
+    let mut slab = gpu.create_slab(cfg, &init_w).expect("create_slab");
+    let mut wasm_h = WasmCeHarness::new(&wasm, &cfg, &init_w);
+    let mut cpu_w = init_w.clone();
+    let mut cpu_mom = vec![0i32; cfg.weight_count()];
+
+    for step in 0..8usize {
+        let (seq_in, tgts) = make_byte_batch(sample_text, cfg.batch_size, cfg.seq_len, step * 5);
+        let gpu_ev = gpu
+            .train_step_byte_ce(&mut slab, &seq_in, &tgts, 10240, None)
+            .expect("gpu byte ce step");
+        let gpu_rb = gpu.readback(&slab).expect("gpu readback");
+        let (wasm_w, wasm_mom, wasm_codes, wasm_scales, wasm_ce) =
+            wasm_h.step_byte_ce(&cfg, &seq_in, &tgts, 10240);
+        let (cpu_rb, cpu_ev) = parad_byte_ce_step_cpu_ref(
+            &cfg,
+            &mut cpu_w,
+            &mut cpu_mom,
+            &seq_in,
+            &tgts,
+            10240,
+            true,
+        );
+
+        assert_eq!(gpu_ev.per_pos_ce_q12, cpu_ev.per_pos_ce_q12, "step {step}: GPU != CPU ce_q12");
+        assert_eq!(wasm_ce, cpu_ev.per_pos_ce_q12, "step {step}: Wasm != CPU ce_q12");
+        assert_eq!(gpu_rb.master_w, cpu_rb.master_w, "step {step}: GPU != CPU master_w");
+        assert_eq!(wasm_w, cpu_rb.master_w, "step {step}: Wasm != CPU master_w");
+        assert_eq!(gpu_rb.momentum, cpu_rb.momentum, "step {step}: GPU != CPU momentum");
+        assert_eq!(wasm_mom, cpu_rb.momentum, "step {step}: Wasm != CPU momentum");
+        assert_eq!(gpu_rb.e8_codes, cpu_rb.e8_codes, "step {step}: GPU != CPU e8_codes");
+        assert_eq!(wasm_codes, cpu_rb.e8_codes, "step {step}: Wasm != CPU e8_codes");
+        assert_eq!(gpu_rb.e8_scales, cpu_rb.e8_scales, "step {step}: GPU != CPU e8_scales");
+        assert_eq!(wasm_scales, cpu_rb.e8_scales, "step {step}: Wasm != CPU e8_scales");
+    }
+
+    println!(
+        "[phase45_m14 256-byte Autoregressive CE] 8-step 3-way 0-LSB PASS (Wasmtime == {} ({}) == CPU ref, SRAM={}B <= 16KiB)",
+        gpu.adapter_info().name,
+        gpu.adapter_info().backend,
+        audit.workgroup_shared_bytes,
+    );
+}
+
+// ============================================================================
+// TEST 2: Held-Out `bits/byte` Drop + `>= 3.0x` Emergent Dynamic Chunking
+//         Compression + High-Entropy Negative Control on Apple M4 Metal
+// ============================================================================
+
+#[test]
+fn phase45_byte_ce_held_out_bpb_drop_and_dynamic_chunking_compression() {
+    let (wgsl, _) = compile_parad_wgsl_and_wasm();
+    let cfg = ParADTrainerConfig {
+        agent_id: 2,
+        out_dim: 256,
+        in_dim: 64,
+        batch_size: 8,
+        seq_len: 32,
+        a_q15: 24576,
+        b_q15: 16384,
+        huber_delta: 10240,
+        lr_q12: 2048,
+        beta_q12: 3072,
+        wd_shift: 10,
+        max_abs_w: 8192,
+    };
+    let init_w = deterministic_expert_master_w(777, 0, 0, cfg.weight_count());
+    let ctx = GpuContext::acquire().expect("GPU required");
+    let gpu = ParADGpuTrainer::new(ctx, &wgsl).expect("ParADGpuTrainer::new");
+    let mut slab = gpu.create_slab(cfg, &init_w).expect("create_slab");
+
+    // Disjoint training prose vs held-out validation prose sharing English grammar & morphology!
+    let train_prose = b"\x02water flows downhill through stone channels into the clear mountain valley. \
+        the careful observer tests every hypothesis against physical evidence before claiming truth. \
+        the rook slides along clear ranks and files while the bishop slides along clear diagonals. \
+        energy is strictly conserved across every physical interaction in the world. \
+        clear evidence separates a true physical law from a false conjecture under observation. \
+        the river carries silt and cobbles toward the broad valley below the cedar ridge.\x03";
+    let held_out_prose = b"\x02the careful observer watches clear water flow through stone channels into the valley. \
+        physical evidence separates a true law from a false conjecture across every interaction. \
+        the bishop slides along clear diagonals while the rook slides along clear ranks and files.\x03";
+
+    // High-entropy random negative control byte stream (incompressible!)
+    let mut rand_bytes = vec![0u8; 512];
+    let mut s = 0xDEAD_BEEF_1234_5678u64;
+    for b in &mut rand_bytes {
+        s = s.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = s;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z ^= z >> 31;
+        *b = (z & 0xFF) as u8;
+    }
+
+    let (val_in, val_tgt) = make_byte_batch(held_out_prose, cfg.batch_size, cfg.seq_len, 0);
+    let (rnd_in, rnd_tgt) = make_byte_batch(&rand_bytes, cfg.batch_size, cfg.seq_len, 0);
+
+    let val_before = gpu
+        .eval_byte_ce_only(&slab, &val_in, &val_tgt, 10240)
+        .expect("eval before");
+
+    for step in 0..40usize {
+        let (tr_in, tr_tgt) = make_byte_batch(train_prose, cfg.batch_size, cfg.seq_len, step * 7);
+        let _ = gpu
+            .train_step_byte_ce(&mut slab, &tr_in, &tr_tgt, 10240, None)
+            .expect("train step");
+    }
+
+    let val_after = gpu
+        .eval_byte_ce_only(&slab, &val_in, &val_tgt, 10240)
+        .expect("eval after");
+    let rnd_after = gpu
+        .eval_byte_ce_only(&slab, &rnd_in, &rnd_tgt, 10240)
+        .expect("eval random negative control");
+
+    assert!(
+        val_after.mean_ce_bits_q12 + 4096 < val_before.mean_ce_bits_q12,
+        "held-out bits/byte must drop >1.0 bpb: before={} after={}",
+        val_before.mean_ce_bits_q12,
+        val_after.mean_ce_bits_q12
+    );
+    assert!(
+        val_after.mean_ce_bits_q12 < 24_576, // strictly < 6.0 bpb (uniform = 8.0 bpb = 32768)
+        "held-out bits/byte ({}) must beat 6.0 bpb (24576 Q12)",
+        val_after.mean_ce_bits_q12
+    );
+    assert!(
+        val_after.compression_ratio_q8 >= 768, // >= 3.00x emergent byte->chunk compression!
+        "dynamic surprise chunking compression must be >= 3.00x (768 Q8), got {} Q8",
+        val_after.compression_ratio_q8
+    );
+    assert!(
+        rnd_after.mean_ce_bits_q12 > val_after.mean_ce_bits_q12 + 4096,
+        "negative control: high-entropy random bytes ({}) must have strictly higher surprise than held-out English ({})",
+        rnd_after.mean_ce_bits_q12,
+        val_after.mean_ce_bits_q12
+    );
+    assert!(
+        val_after.compression_ratio_q8 > rnd_after.compression_ratio_q8,
+        "negative control: learned English ({} Q8) must achieve higher dynamic chunk compression than random bytes ({} Q8)!",
+        val_after.compression_ratio_q8,
+        rnd_after.compression_ratio_q8
+    );
+
+    // Sanity check chunker boundaries directly:
+    let demo_chunks = compute_dynamic_byte_chunks(
+        &val_tgt[..32],
+        &val_after.per_pos_ce_q12[..32],
+        10240,
+        3,
+        8,
+    );
+    assert!(demo_chunks.len() <= 11);
+
+    println!(
+        "[phase45_m14 held-out bpb & chunking on {}] PASS | held-out bpb_q12: {} -> {} (uniform=32768, random_ctrl={}) | dynamic_chunk_compression_q8: english={} (>=768=3.0x) vs random_ctrl={}",
+        gpu.adapter_info().name,
+        val_before.mean_ce_bits_q12,
+        val_after.mean_ce_bits_q12,
+        rnd_after.mean_ce_bits_q12,
+        val_after.compression_ratio_q8,
+        rnd_after.compression_ratio_q8,
+    );
+}
+
+// ============================================================================
+// TEST 3: `wrela life-raise` CLI End-to-End `--gpu == --cpu` `0-LSB` Parity,
+//         Zero Offline Text Injection, Voluntary Library Citation & E4 Rejection
+// ============================================================================
+
+#[test]
+fn phase45_embodied_life_raise_cli_gpu_equals_cpu_zero_lsb_and_zero_offline_injection() {
+    let wrela_bin = PathBuf::from(env!("CARGO_BIN_EXE_wrela"));
+    let tmp_root = std::env::temp_dir().join(format!("wrela_m14_life_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp_root);
+    let gpu_dir = tmp_root.join("gpu_out");
+    let cpu_dir = tmp_root.join("cpu_out");
+    let tainted_lib = tmp_root.join("tainted_lib");
+    fs::create_dir_all(&tainted_lib).unwrap();
+    fs::write(
+        tainted_lib.join("bad_arc.txt"),
+        "This file illegally contains arc-agi-3 private evaluation tasks.",
+    )
+    .unwrap();
+
+    // 1. Run `wrela life-raise --gpu` (Apple M4 Metal / Vulkan)
+    let gpu_out = Command::new(&wrela_bin)
+        .args([
+            "life-raise",
+            "--gpu",
+            "--scale",
+            "3m",
+            "--days",
+            "4",
+            "--batch",
+            "8",
+            "--seq",
+            "32",
+            "--seed",
+            "2026",
+            "--resident-name",
+            "M14Embodied",
+            "--out-dir",
+            gpu_dir.to_str().unwrap(),
+        ])
+        .output()
+        .expect("spawn wrela life-raise --gpu");
+    assert!(
+        gpu_out.status.success(),
+        "life-raise --gpu failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&gpu_out.stdout),
+        String::from_utf8_lossy(&gpu_out.stderr)
+    );
+    let gpu_json: serde_json::Value =
+        serde_json::from_slice(&gpu_out.stdout).expect("parse gpu json");
+
+    // 2. Run `wrela life-raise --cpu` (Pure-Int CPU reference)
+    let cpu_out = Command::new(&wrela_bin)
+        .args([
+            "life-raise",
+            "--cpu",
+            "--scale",
+            "3m",
+            "--days",
+            "4",
+            "--batch",
+            "8",
+            "--seq",
+            "32",
+            "--seed",
+            "2026",
+            "--resident-name",
+            "M14Embodied",
+            "--out-dir",
+            cpu_dir.to_str().unwrap(),
+        ])
+        .output()
+        .expect("spawn wrela life-raise --cpu");
+    assert!(
+        cpu_out.status.success(),
+        "life-raise --cpu failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&cpu_out.stdout),
+        String::from_utf8_lossy(&cpu_out.stderr)
+    );
+    let cpu_json: serde_json::Value =
+        serde_json::from_slice(&cpu_out.stdout).expect("parse cpu json");
+
+    // STRICT 0-LSB PARITY: GPU == CPU on fast weights, held-out bpb, compression, replies, AND WMIND02 bytes!
+    assert_eq!(gpu_json["byteLatent"]["fastWeightsHash"], cpu_json["byteLatent"]["fastWeightsHash"]);
+    assert_eq!(gpu_json["byteLatent"]["valBpbBeforeQ12"], cpu_json["byteLatent"]["valBpbBeforeQ12"]);
+    assert_eq!(gpu_json["byteLatent"]["valBpbAfterQ12"], cpu_json["byteLatent"]["valBpbAfterQ12"]);
+    assert_eq!(
+        gpu_json["byteLatent"]["learnedChunkCompressionQ8"],
+        cpu_json["byteLatent"]["learnedChunkCompressionQ8"]
+    );
+    assert_eq!(gpu_json["generation"], cpu_json["generation"]);
+    assert_eq!(gpu_json["checkpoint"]["hash"], cpu_json["checkpoint"]["hash"]);
+
+    let gpu_bytes = fs::read(gpu_dir.join("M14Embodied.wmind")).unwrap();
+    let cpu_bytes = fs::read(cpu_dir.join("M14Embodied.wmind")).unwrap();
+    assert_eq!(
+        gpu_bytes, cpu_bytes,
+        "wrela life-raise --gpu and --cpu MUST emit byte-identical (0-LSB) WMIND02 checkpoints!"
+    );
+
+    // LIVE RELOAD through canonical RealMindDialogueResident::load_wmind_file!
+    let (_reloaded, reloaded_name) =
+        RealMindDialogueResident::load_wmind_file(&gpu_dir.join("M14Embodied.wmind"))
+            .expect("live reload of embodied WMIND02 checkpoint");
+    assert_eq!(reloaded_name, "M14Embodied");
+
+    // STRICT FIRST-PRINCIPLES EMBODIED LIFE INVARIANTS:
+    assert_eq!(gpu_json["embodiedJournal"]["zeroOfflineTextInjection"], true);
+    assert_eq!(gpu_json["embodiedJournal"]["offlineInjectedBytes"], 0);
+    assert_eq!(gpu_json["embodiedJournal"]["allZonesBelow15"], true);
+    assert!(gpu_json["embodiedJournal"]["zone15Denials"].as_u64().unwrap() >= 1);
+    assert!(gpu_json["embodiedJournal"]["ostensiveTutorEpisodes"].as_u64().unwrap() >= 4);
+    assert!(gpu_json["embodiedJournal"]["libraryShelfEpisodes"].as_u64().unwrap() >= 4);
+    assert!(gpu_json["embodiedJournal"]["physicalChessEpisodes"].as_u64().unwrap() >= 4);
+    assert!(gpu_json["embodiedJournal"]["peerDebateEpisodes"].as_u64().unwrap() >= 4);
+    assert!(!gpu_json["embodiedJournal"]["libraryCitations"].as_array().unwrap().is_empty());
+
+    // REAL LEARNING & COMPRESSION & NON-ECHO GENERATION:
+    let bpb_before = gpu_json["byteLatent"]["valBpbBeforeQ12"].as_i64().unwrap();
+    let bpb_after = gpu_json["byteLatent"]["valBpbAfterQ12"].as_i64().unwrap();
+    let comp_q8 = gpu_json["byteLatent"]["learnedChunkCompressionQ8"].as_u64().unwrap();
+    assert!(
+        bpb_after < bpb_before,
+        "held-out bits/byte must improve: {bpb_before} -> {bpb_after}"
+    );
+    assert!(
+        comp_q8 >= 768,
+        "emergent byte->chunk compression must be >= 3.00x (768 Q8), got {comp_q8}"
+    );
+    assert_eq!(gpu_json["generation"]["nonEchoVerified"], true);
+    assert_eq!(gpu_json["chess"]["chessPiecesClosed"], 32);
+    assert_eq!(gpu_json["chess"]["zeroHardcodedEngine"], true);
+
+    // 3. Negative Control: E4 ARC-AGI-3 contamination in `--library` MUST fail closed!
+    let bad_out = Command::new(&wrela_bin)
+        .args([
+            "life-raise",
+            "--cpu",
+            "--library",
+            tainted_lib.to_str().unwrap(),
+            "--out-dir",
+            tmp_root.join("bad_out").to_str().unwrap(),
+        ])
+        .output()
+        .expect("spawn contaminated life-raise");
+    assert!(
+        !bad_out.status.success(),
+        "contaminated library MUST fail closed!"
+    );
+    let bad_err = String::from_utf8_lossy(&bad_out.stderr);
+    assert!(
+        bad_err.contains("E4 contamination violation"),
+        "expected E4 contamination error, got: {bad_err}"
+    );
+
+    println!(
+        "[phase45_m14 life-raise CLI] GPU == CPU 0-LSB PASS | WMIND02={}B (hash={}) | \
+         zero_offline=true | sensorium_bytes={} | citations={} | val_bpb_q12={}->{} | \
+         chunk_comp_q8={} (>=768=3.0x) | non_echo=true | chess_legal={}/{} | E4_rejected=true",
+        gpu_bytes.len(),
+        gpu_json["checkpoint"]["hash"],
+        gpu_json["embodiedJournal"]["totalSensoriumBytes"],
+        gpu_json["embodiedJournal"]["libraryCitations"].as_array().unwrap().len(),
+        bpb_before,
+        bpb_after,
+        comp_q8,
+        gpu_json["chess"]["heldOutLegalCorrect"],
+        gpu_json["chess"]["heldOutLegalTotal"],
+    );
+
+    let _ = fs::remove_dir_all(&tmp_root);
+}
