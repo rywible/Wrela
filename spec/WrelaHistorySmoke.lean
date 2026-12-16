@@ -18,6 +18,7 @@ import WrelaVerify.FrontierClosure
 import WrelaVerify.HydrologyEnergyClosure
 import WrelaVerify.NecessaryDistinction
 import WrelaVerify.OpticalMeraRefinement
+import WrelaVerify.HydrologySurfaceClosure
 import WrelaLang.DeclModule
 import WrelaIR.FilmPlan
 
@@ -1511,6 +1512,101 @@ private def opticalMeraRefinementSmoke : IO Unit := do
     "OpticalMeraRefinement uncharged-fallback budget negative control failed"
   IO.println "Phase 42 OpticalMeraRefinement & MillFrontier S4 certified (WTT2 q0=13==w0=0==lane7=255 fail-closed fallback, 3-scale partition, live MillFrontier S4 + hidden_cause leak rejections + 3/3 conservation laws)."
 
+/-- Live Phase 40/42 P0 HydrologySurfaceClosure + live `DialogueFrontier.Wrela`
+    S4 noninterference & `wall_present` leak-rejection smoke:
+    1. Live `certifyFrontierWorld` on unmodified `cartridges/showcase/DialogueFrontier.Wrela`
+       + omitted-`obs_packet` cone rejection + live `wall_present` leak-injection rejections
+       (both inside `policy` blanket and inside `optics_open`) + live 4-tick conservation law
+       verification (`dialogue_energy_closed`).
+    2. Live runtime verification of `HydrologySurfaceClosure`: lake-at-rest static ramp
+       (`g=(0,512,0,512), w=(64,0,64,0), u=512 -> 0` vs separate `32/288` & tapered/warped `21/277`),
+       perched-cliff guard (`320 -> 2`), 8-tick dilute-sediment carry (`1/16` at `q=2` vs infinite
+       truncated pinning), and 4-edge zero-double-spend vs naive double-spend (`2 > 1`). -/
+private def hydrologySurfaceDialogueSmoke : IO Unit := do
+  -- 1. Live unmodified `DialogueFrontier.Wrela` S4 certification & conservation law
+  let dlgSrc ← IO.FS.readFile "../cartridges/showcase/DialogueFrontier.Wrela"
+  let (pd, ld) ← linkedPairs dlgSrc []
+  let dlgCone : List String := [
+    "obs_packet", "obs_tok0", "obs_tok1", "obs_tok2", "obs_heard_count", "obs_dual_los",
+    "obs_sees_speaker", "obs_sees_referent", "obs_recv_uj", "obs_inv_sq_q16",
+    "obs_wall_trans", "obs_speaker_energy_mj", "obs_tick"
+  ]
+  let kd := Projection.policySlot pd
+  demand (Projection.ownerCount pd ld == 1 &&
+          WrelaVerify.FrontierClosure.certifyFrontierWorld pd ld kd dlgCone)
+    "live DialogueFrontier S4 certifyFrontierWorld failed"
+  -- Negative control 1A: omit `obs_packet` from permitted cone -> rejected
+  demand (!WrelaVerify.FrontierClosure.certifyFrontierWorld pd ld kd (dlgCone.filter (· != "obs_packet")))
+    "DialogueFrontier omitted obs_packet cone must be rejected"
+  -- Negative control 1B: live `wall_present[agent_room[a]]` leak injected into `policy` blanket(a)
+  let dlgPolicyLeak := dlgSrc.replace
+    "store mind_dual_los_seen[a] = obs_dual_los[a];"
+    "store mind_dual_los_seen[a] = obs_dual_los[a] + wall_present[agent_room[a]];"
+  demand (dlgPolicyLeak != dlgSrc) "DialogueFrontier policy wall_present mutation did not match"
+  let dlgPolicyLeakRejected : Bool ← do
+    try
+      let (pdL, ldL) ← linkedPairs dlgPolicyLeak []
+      pure (!WrelaVerify.FrontierClosure.certifyFrontierWorld pdL ldL (Projection.policySlot pdL) dlgCone)
+    catch _ =>
+      -- Rejected even earlier by BlanketScope during elaboration!
+      pure true
+  demand dlgPolicyLeakRejected "DialogueFrontier policy wall_present leak must be rejected"
+  -- Positive & negative control 1C: `optics_open` producer noninterference vs `wall_present` leak
+  let opticsOpenCone : List String := ["res_eye", "luma_open"]
+  let some opticsOpenPass := pd.dynamics.find? (·.name == "optics_open")
+    | throw (IO.userError "DialogueFrontier missing optics_open pass")
+  demand (WrelaVerify.FrontierClosure.checkFrontierProdPass
+            (WrelaVerify.FrontierClosure.ownerFieldSpans ld opticsOpenCone 0)
+            (WrelaVerify.FrontierClosure.ownerFieldSpans ld opticsOpenCone) pd ld 0 opticsOpenPass)
+    "DialogueFrontier clean optics_open pass failed S4 producer check"
+  let dlgOpticsLeak := dlgSrc.replace
+    "store luma_open[a] = sdf_luma8(study_room_open, res_eye[a], vec3(-196, 0, 164), 0);"
+    "let leak = wall_present[agent_room[a]]; store luma_open[a] = sdf_luma8(study_room_open, res_eye[a], vec3(-196, 0, 164), leak);"
+  demand (dlgOpticsLeak != dlgSrc) "DialogueFrontier optics_open wall_present mutation did not match"
+  let (pdOL, ldOL) ← linkedPairs dlgOpticsLeak []
+  let some opticsLeakPass := pdOL.dynamics.find? (·.name == "optics_open")
+    | throw (IO.userError "DialogueFrontier leaked missing optics_open pass")
+  demand (!WrelaVerify.FrontierClosure.checkFrontierProdPass
+            (WrelaVerify.FrontierClosure.ownerFieldSpans ldOL opticsOpenCone 0)
+            (WrelaVerify.FrontierClosure.ownerFieldSpans ldOL opticsOpenCone) pdOL ldOL 0 opticsLeakPass)
+    "DialogueFrontier optics_open wall_present leak must be rejected"
+  -- Live 4-tick execution & exact conservation law verification on unmodified `DialogueFrontier.Wrela`
+  let mut dm := initDeclMem pd ld
+  for t in List.range 4 do
+    dm := (evalDeclStep pd ld dm).1
+    let laws := evalLaws pd ld dm
+    demand (laws.length == 1 && laws.all Prod.snd)
+      s!"DialogueFrontier conservation law failed at tick {t + 1}"
+
+  -- 2. Live runtime verification of HydrologySurfaceClosure lake-at-rest, perched cliff, & dilute carry
+  let ramp := WrelaVerify.HydrologySurfaceClosure.staticRampCell
+  let cliff := WrelaVerify.HydrologySurfaceClosure.perchedCliffCell
+  for v in [0, 256, 512, 768, 1024] do
+    let bed := WrelaVerify.HydrologySurfaceClosure.bilerpQ10 ramp.g0 ramp.g1 ramp.g2 ramp.g3 512 v
+    demand (bed == 256 &&
+            WrelaVerify.HydrologySurfaceClosure.waterAboveClipped ramp true false true false 512 v == 0 &&
+            WrelaVerify.HydrologySurfaceClosure.waterAboveGuarded ramp true false true false 512 v 2 == 0 &&
+            WrelaVerify.HydrologySurfaceClosure.buggySeparateStockDepth ramp 512 v == 32 &&
+            WrelaVerify.HydrologySurfaceClosure.buggyTaperedStockDepth ramp 512 v == 21 &&
+            bed + WrelaVerify.HydrologySurfaceClosure.buggyTaperedStockDepth ramp 512 v == 277)
+      s!"HydrologySurfaceClosure static ramp check failed at v={v}"
+  demand (WrelaVerify.HydrologySurfaceClosure.buggyWarpedMismatchSurface ramp true false true false 512 512 86 512 == 277 &&
+          WrelaVerify.HydrologySurfaceClosure.hasLowerDryCliff cliff true false true false &&
+          WrelaVerify.HydrologySurfaceClosure.waterAboveClipped cliff true false true false 512 512 == 320 &&
+          WrelaVerify.HydrologySurfaceClosure.waterAboveGuarded cliff true false true false 512 512 2 == 2 &&
+          !WrelaVerify.HydrologySurfaceClosure.hasLowerDryCliff cliff true true true true)
+    "HydrologySurfaceClosure perched-cliff or warped-mismatch control failed"
+  let tr7 := WrelaVerify.HydrologySurfaceClosure.steadyCarryTrace 1 2 16 7 0
+  let tr8 := WrelaVerify.HydrologySurfaceClosure.steadyCarryTrace 1 2 16 8 0
+  let pinned := WrelaVerify.HydrologySurfaceClosure.buggyTruncatedRun 2 16 64 1
+  let bad2 := WrelaVerify.HydrologySurfaceClosure.buggyNaiveIndependentTwoEdge 1 14 14 2 2 16
+  let goodN := WrelaVerify.HydrologySurfaceClosure.multiEdgeDiluteCarry 1 14 1 1 0 0 16 ⟨0, by decide⟩
+  let goodE := WrelaVerify.HydrologySurfaceClosure.multiEdgeDiluteCarry 1 14 1 1 0 0 16 ⟨1, by decide⟩
+  demand (tr7 == (14, false) && tr8 == (0, true) && pinned == (1, 0) &&
+          bad2.1 + bad2.2 == 2 && goodN.1 == (1, 0, 0, 0) && goodE.1 == (0, 1, 0, 0))
+    "HydrologySurfaceClosure dilute-sediment carry or double-spend control failed"
+  IO.println "Phase 40/42 HydrologySurfaceClosure & DialogueFrontier S4 certified (static ramp lake-at-rest 0 vs 21/277 uphill climb, perched-cliff 320->2 guard, 8-tick dilute carry vs infinite pinning, live DialogueFrontier S4 + wall_present leak rejections + dialogue_energy_closed)."
+
 def main (args : List String) : IO Unit := do
   if args.head? == some "--evidence" then
     demand (args.contains "transfer" || args.contains "influence") "empty witness request"
@@ -1544,5 +1640,6 @@ def main (args : List String) : IO Unit := do
   hydrologyEnergyClosureSmoke
   necessaryDistinctionSmoke
   opticalMeraRefinementSmoke
+  hydrologySurfaceDialogueSmoke
   transfer
   subfaces (args != ["quick"])
