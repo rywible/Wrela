@@ -19,10 +19,19 @@
 //!        Curiosity with `0` water/grain/energy conservation drift on every tick!
 
 use std::collections::BTreeMap;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use wrela_cli::inspect::WatchPrograms;
+use wrela_cli::wrela_dialogue_world::{
+    gallery_object_center_mm, CompiledDialogueFrontier, WrelaDialogueConfig,
+    WrelaDialogueSessionBackend,
+};
+use wrela_web::dialogue_server::{
+    DialogueSessionServer, LookResponse, MoveResponse, PointResponse, SleepResponse, TalkResponse,
+};
 use wrela_gpu::{GpuContext, WrelaGpuSession};
 use wrela_host::dialogue_channel::{
     AcousticArrival, DialogueResident, Dir3Q14, PerceivedPointing, PhonemeToken,
@@ -1267,4 +1276,252 @@ fn mill_frontier_wasm_drives_3m_neural_agent_mind_v2_evoi_vs_curiosity_and_untra
         unt_rep <= 4 && evoi_rep > unt_rep + 10,
         "Untrained 3.25M AgentMindV2 should fail without learning: got {unt_rep}/16"
     );
+}
+
+// ============================================================================
+// TEST 4: Live HTTP/JSON + SSE `DialogueSessionServer` Backed Directly by REAL
+//         Compiled `DialogueFrontier.Wrela` (Wasmtime) x 3.25M `RealMindDialogueResident`
+// ============================================================================
+
+fn http_call(addr: SocketAddr, method: &str, path: &str, body: Option<&str>) -> (u16, String) {
+    let mut stream = TcpStream::connect(addr).expect("connect DialogueSessionServer");
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(30)))
+        .unwrap();
+    let payload = body.unwrap_or("");
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+        payload.len()
+    );
+    stream.write_all(req.as_bytes()).unwrap();
+    stream.flush().unwrap();
+    let mut raw = String::new();
+    let _ = stream.read_to_string(&mut raw);
+    let mut parts = raw.splitn(2, "\r\n\r\n");
+    let head = parts.next().unwrap_or("");
+    let body_out = parts.next().unwrap_or("").to_string();
+    let status = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    (status, body_out)
+}
+
+#[test]
+fn live_http_dialogue_frontier_wasm_drives_3m_real_mind_vs_wall_untrained_and_422_depletion() {
+    let mut w = worker();
+    let compiled = CompiledDialogueFrontier::compile(&mut w, &dialogue_path()).unwrap();
+
+    let start_srv = |cfg: WrelaDialogueConfig, rid: u32, seed: u64| {
+        let resident = RealMindDialogueResident::new(rid, seed);
+        let backend = WrelaDialogueSessionBackend::new(&compiled, cfg, "real-mind-v2", resident)
+            .expect("WrelaDialogueSessionBackend::new");
+        DialogueSessionServer::start("127.0.0.1:0", Box::new(backend))
+            .expect("start DialogueSessionServer")
+    };
+
+    let srv_sighted = start_srv(WrelaDialogueConfig::default(), 1, 0xD1A1_0601);
+    let srv_walled = start_srv(
+        WrelaDialogueConfig {
+            wall_present: true,
+            soundproof_wall: false,
+            energy_override_mj: None,
+        },
+        2,
+        0xD1A1_0601,
+    );
+    let srv_untrained = start_srv(WrelaDialogueConfig::default(), 3, 0xD1A1_0601);
+    let srv_depleted = start_srv(
+        WrelaDialogueConfig {
+            wall_present: false,
+            soundproof_wall: false,
+            energy_override_mj: Some(5),
+        },
+        4,
+        0xD1A1_0601,
+    );
+
+    let addr_s = srv_sighted.local_addr();
+    let addr_w = srv_walled.local_addr();
+    let addr_u = srv_untrained.local_addr();
+    let addr_d = srv_depleted.local_addr();
+
+    // 1. GET /api/state anti-telepathy check (zero private weights or secret internals leaked!):
+    let (st_state, raw_state) = http_call(addr_s, "GET", "/api/state", None);
+    assert_eq!(st_state, 200);
+    assert!(!raw_state.contains("w_lm_head"));
+    assert!(!raw_state.contains("episodic_slots"));
+    assert!(!raw_state.contains("spatial_transport"));
+
+    // 2. Exercise live /api/move, /api/look, and /api/point on compiled DialogueFrontier.Wrela:
+    let mv_body = serde_json::json!({ "position_mm": [0, 1600, -400] }).to_string();
+    let lk_body = serde_json::json!({ "target_mm": gallery_object_center_mm(0) }).to_string();
+    for addr in [addr_s, addr_w, addr_u] {
+        let (stm, rawm) = http_call(addr, "POST", "/api/move", Some(&mv_body));
+        assert_eq!(stm, 200, "move failed: {rawm}");
+        let mr: MoveResponse = serde_json::from_str(&rawm).unwrap();
+        assert!(mr.ok && mr.position_mm == [0, 1600, -400]);
+
+        let (stl, rawl) = http_call(addr, "POST", "/api/look", Some(&lk_body));
+        assert_eq!(stl, 200, "look failed: {rawl}");
+        let lr: LookResponse = serde_json::from_str(&rawl).unwrap();
+        assert!(lr.ok);
+    }
+
+    let pt_body = serde_json::json!({ "target_mm": gallery_object_center_mm(1) }).to_string();
+    let (stp_s, rawp_s) = http_call(addr_s, "POST", "/api/point", Some(&pt_body));
+    assert_eq!(stp_s, 200, "point sighted failed: {rawp_s}");
+    let pr_s: PointResponse = serde_json::from_str(&rawp_s).unwrap();
+    assert!(pr_s.resident_los[0].dual_los_clear);
+
+    let (stp_w, rawp_w) = http_call(addr_w, "POST", "/api/point", Some(&pt_body));
+    assert_eq!(stp_w, 200, "point walled failed: {rawp_w}");
+    let pr_w: PointResponse = serde_json::from_str(&rawp_w).unwrap();
+    assert!(
+        !pr_w.resident_los[0].dual_los_clear,
+        "SDF stone wall in DialogueFrontier.Wrela must block dual-LOS over HTTP /api/point!"
+    );
+
+    // 3. Fail-closed HTTP 422 energy depletion control on compiled DialogueFrontier.Wrela!
+    let deplete_talk = serde_json::json!({
+        "text": "red cube wood",
+        "point_target_mm": gallery_object_center_mm(0),
+    })
+    .to_string();
+    let (st_422, raw_422) = http_call(addr_d, "POST", "/api/talk", Some(&deplete_talk));
+    assert_eq!(
+        st_422, 422,
+        "Under-powered speaker (5 mJ < 20 mJ) MUST return HTTP 422 fail-closed: {raw_422}"
+    );
+    let err_resp: TalkResponse = serde_json::from_str(&raw_422).unwrap();
+    assert!(!err_resp.ok);
+    assert!(err_resp
+        .error
+        .as_deref()
+        .unwrap_or("")
+        .contains("required 20 mJ, available 5 mJ"));
+    assert!(err_resp.emitted_tokens.is_empty());
+    assert_eq!(err_resp.speaker_energy_ledger.available_mj, 5);
+    assert_eq!(err_resp.speaker_energy_ledger.drift_mj, 0);
+
+    // 4. Ostensive 3-word teaching over live HTTP `/api/talk` (18 train objects x 20 shuffled rounds):
+    let mut train_objs = Vec::with_capacity(18);
+    for c in 0..3usize {
+        for s in 0..3usize {
+            for m in 0..3usize {
+                if (c + s + m) % 3 != 0 {
+                    train_objs.push((c, s, m));
+                }
+            }
+        }
+    }
+    for round in 0..20usize {
+        for i in 0..train_objs.len() {
+            let (c, s, m) = train_objs[(i * 7 + round * 5) % train_objs.len()];
+            let obj_id = (c * 9 + s * 3 + m) as u8;
+            let body = serde_json::json!({
+                "text": format!("{} {} {}", COLORS[c], SHAPES[s], MATERIALS[m]),
+                "point_target_mm": gallery_object_center_mm(obj_id),
+            })
+            .to_string();
+
+            let (st1, raw1) = http_call(addr_s, "POST", "/api/talk", Some(&body));
+            assert_eq!(st1, 200, "sighted talk failed: {raw1}");
+            let r1: TalkResponse = serde_json::from_str(&raw1).unwrap();
+            assert_eq!(r1.speaker_energy_ledger.drift_mj, 0);
+            assert_eq!(r1.resident_outcomes[0].resident_energy_ledger.drift_mj, 0);
+            assert!(r1.resident_outcomes[0].pointing_los.as_ref().unwrap().dual_los_clear);
+
+            let (st2, raw2) = http_call(addr_w, "POST", "/api/talk", Some(&body));
+            assert_eq!(st2, 200, "walled talk failed: {raw2}");
+            let r2: TalkResponse = serde_json::from_str(&raw2).unwrap();
+            assert_eq!(r2.speaker_energy_ledger.drift_mj, 0);
+            assert!(!r2.resident_outcomes[0].pointing_los.as_ref().unwrap().dual_los_clear);
+            assert_eq!(r2.resident_outcomes[0].acoustic_arrival.received_tokens.len(), 3);
+        }
+    }
+
+    // 5. Genuine Sleep Integer-Muon BPTT over live HTTP `/api/sleep`:
+    let slp_body = serde_json::json!({ "ticks": 10 }).to_string();
+    for addr in [addr_s, addr_w] {
+        let (sts, raws) = http_call(addr, "POST", "/api/sleep", Some(&slp_body));
+        assert_eq!(sts, 200, "sleep failed: {raws}");
+        let sr: SleepResponse = serde_json::from_str(&raws).unwrap();
+        assert!(sr.ok && sr.reports[0].episodes_replayed > 0);
+    }
+
+    // 6. Silent pointing HTTP `/api/talk` evaluation on all 9 STRICTLY HELD-OUT unseen 3-word objects!
+    let eval_http = |addr: SocketAddr| -> (usize, usize, usize, usize) {
+        let mut exact = 0usize;
+        let mut total = 0usize;
+        let mut attr_hits = 0usize;
+        let mut attr_total = 0usize;
+        for c in 0..3usize {
+            for s in 0..3usize {
+                for m in 0..3usize {
+                    if (c + s + m) % 3 != 0 {
+                        continue;
+                    }
+                    let obj_id = (c * 9 + s * 3 + m) as u8;
+                    let body = serde_json::json!({
+                        "text": "",
+                        "point_target_mm": gallery_object_center_mm(obj_id),
+                    })
+                    .to_string();
+                    let (st, raw) = http_call(addr, "POST", "/api/talk", Some(&body));
+                    assert_eq!(st, 200, "eval talk failed: {raw}");
+                    let tr: TalkResponse = serde_json::from_str(&raw).unwrap();
+                    assert_eq!(tr.speaker_energy_ledger.drift_mj, 0);
+                    assert_eq!(tr.resident_outcomes[0].resident_energy_ledger.drift_mj, 0);
+                    let got = tr.resident_outcomes[0].response_transcript.trim().to_string();
+                    let parts: Vec<&str> = got.split_whitespace().collect();
+                    let exp = [COLORS[c], SHAPES[s], MATERIALS[m]];
+                    for k in 0..3 {
+                        if parts.get(k).copied() == Some(exp[k]) {
+                            attr_hits += 1;
+                        }
+                        attr_total += 1;
+                    }
+                    if parts == exp {
+                        exact += 1;
+                    }
+                    total += 1;
+                }
+            }
+        }
+        (exact, total, attr_hits, attr_total)
+    };
+
+    let (s_ex, s_tot, s_attr, s_atot) = eval_http(addr_s);
+    let (w_ex, w_tot, w_attr, w_atot) = eval_http(addr_w);
+    let (u_ex, u_tot, u_attr, u_atot) = eval_http(addr_u);
+
+    // 7. Verify SSE `/api/events` streams real `text/event-stream` events from compiled DialogueFrontier:
+    let mut sse = TcpStream::connect(addr_s).unwrap();
+    sse.set_read_timeout(Some(std::time::Duration::from_secs(2)))
+        .unwrap();
+    sse.write_all(b"GET /api/events HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    let mut sse_raw = String::new();
+    let _ = sse.read_to_string(&mut sse_raw);
+    assert!(
+        sse_raw.contains("text/event-stream") && sse_raw.contains("event: talk") && sse_raw.contains("event: sleep"),
+        "SSE /api/events did not stream expected events: {}",
+        &sse_raw[..sse_raw.len().min(512)]
+    );
+
+    println!(
+        "[phase43_wrela_live_mind] LIVE HTTP DialogueSessionServer on compiled DialogueFrontier.Wrela: sighted={s_ex}/{s_tot} ({s_attr}/{s_atot} attrs) | sdf_wall={w_ex}/{w_tot} ({w_attr}/{w_atot} attrs) | untrained={u_ex}/{u_tot} ({u_attr}/{u_atot} attrs) | http_422_depletion=OK | sse=OK"
+    );
+
+    assert_eq!(s_tot, 9);
+    assert!(
+        s_ex >= 7 && s_attr >= 24,
+        "Live HTTP sighted 3.25M AgentMindV2 on DialogueFrontier.Wrela failed: {s_ex}/9, {s_attr}/27"
+    );
+    assert_eq!(w_ex, 0, "Live HTTP SDF wall control must score 0/9: got {w_ex}/9");
+    assert_eq!(u_ex, 0, "Live HTTP untrained control must score 0/9: got {u_ex}/9");
+    assert_eq!(u_attr, 0);
 }
