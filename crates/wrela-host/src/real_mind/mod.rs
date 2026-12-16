@@ -16,11 +16,13 @@
 pub mod autonomous_experiment;
 pub mod backbone;
 pub mod causal_discovery;
+pub mod checkpoint;
 pub mod dialogue_adapter;
 pub mod episodic_memory;
 pub mod eprop_bptt;
 pub mod evoi_mill;
 pub mod grounding_world;
+pub mod kbank_mcts;
 pub mod neural_mill;
 pub mod spatial_reasoning;
 
@@ -37,7 +39,15 @@ pub use backbone::{
     GRID_COLORS, GRID_SIDE, MAX_UTT_LEN, MOTOR_DIM, Q12_ONE, Q15_ONE, S4_DECAY_MAX_Q15,
     SENSORY_FLAT_DIM, SENSORY_GRID_DIM, SENSORY_POINT_DIM, SENSORY_PROPRIO_DIM, SENSORY_RAY_DIM,
 };
+pub use checkpoint::{
+    decode_wmind_bytes, encode_wmind_bytes, load_wmind_from_path, save_wmind_to_path, WMIND_MAGIC,
+};
 pub use dialogue_adapter::RealMindDialogueResident;
+pub use kbank_mcts::{
+    apply_grid_program, deliberate_spatial_puct_mcts, demo_structural_signature,
+    eval_program_on_demos, sig_similarity_q12, DeliberationOutcome, GridExecState, GridMicroOp,
+    KBank, KBankConcept, UnresolvedTension, KBANK_MAX_CONCEPTS, KBANK_MAX_TENSIONS, MCTS_MAX_DEPTH,
+};
 pub use episodic_memory::{
     EpisodicSemanticMemory, MemorySlot, ReplayEpisode, ReplayTarget, ReplayTick,
 };
@@ -265,6 +275,33 @@ impl BlanketEnforcedResident {
             total_energy_spent_mj: 0,
             awake_ticks: 0,
             sleep_epochs: 0,
+            moe_dispatcher: None,
+        }
+    }
+
+    /// Reconstruct a `BlanketEnforcedResident` bit-exact from verified `WMIND01` checkpoint parts.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_parts(
+        resident_id: u32,
+        backbone: PureIntBackbone,
+        memory: EpisodicSemanticMemory,
+        elig: EPropEligibility,
+        bptt: SleepBpttState,
+        energy_budget_mj: u64,
+        total_energy_spent_mj: u64,
+        awake_ticks: u64,
+        sleep_epochs: u64,
+    ) -> Self {
+        Self {
+            resident_id,
+            backbone,
+            memory,
+            elig,
+            bptt,
+            energy_budget_mj,
+            total_energy_spent_mj,
+            awake_ticks,
+            sleep_epochs,
             moe_dispatcher: None,
         }
     }

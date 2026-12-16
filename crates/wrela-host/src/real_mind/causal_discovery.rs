@@ -944,7 +944,7 @@ pub struct CausalInterventionReport {
 /// Pure-integer IEEE CRC32 (zero floats, zero external dependencies) for fail-closed cold-restore
 /// verification of serialized resident private latent state & world checkpoints.
 #[inline]
-fn crc32_pure_int(bytes: &[u8]) -> u32 {
+pub(crate) fn crc32_pure_int(bytes: &[u8]) -> u32 {
     let mut crc: u32 = 0xFFFF_FFFF;
     for &b in bytes {
         crc ^= b as u32;
