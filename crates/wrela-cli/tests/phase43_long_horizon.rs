@@ -201,8 +201,23 @@ fn compare_all_paths(
         .unwrap();
 
     observe(0, &world).unwrap();
+    let mut scheduled_par = 0u64;
     for step in 1..=steps {
-        world.cross_check(1).unwrap();
+        let next = world.cross_check(1).unwrap();
+        assert_eq!(
+            next["checkedSteps"], 1,
+            "incomplete worker comparison at step {step}: {next}"
+        );
+        assert_eq!(
+            next["scheduledParSteps"], 1,
+            "missing ParIR step evidence at step {step}: {next}"
+        );
+        assert_eq!(
+            next["referenceKernels"],
+            serde_json::json!([]),
+            "unexpected referenceKernels at step {step}: {next}"
+        );
+        scheduled_par += next["scheduledParSteps"].as_u64().unwrap();
         cpu.step_v2(u64::MAX).unwrap();
         gpu.run(1);
         assert_eq!(cpu.state(), world.state(), "Wasmtime diverged at tick {step}");
@@ -224,9 +239,10 @@ fn compare_all_paths(
     serde_json::json!({
         "ok": true,
         "checkedSteps": steps,
-        "scheduledParSteps": steps,
-        "hardwareExecuted": true,
-        "verified": ["Typed", "ParIR", "AuditWasm", "Wasmtime", "WGSL-Vulkan", "SRAM-WGSL-Vulkan"],
+        "scheduledParSteps": scheduled_par,
+        "hardwareExecuted": false,
+        "isPhysicalGpu": false,
+        "verified": ["Typed", "ParIR", "AuditWasm", "Wasmtime", "WGSL-Vulkan-Lavapipe", "SRAM-WGSL-Vulkan-Lavapipe"],
         "sram": {
             "boundariesCompared": steps,
             "sharedBytes": shared_bytes,
@@ -238,7 +254,11 @@ fn assert_all_six_paths(report: &serde_json::Value, steps: u32) {
     assert_eq!(report["ok"], true, "{report}");
     assert_eq!(report["checkedSteps"], steps);
     assert_eq!(report["scheduledParSteps"], steps);
-    assert_eq!(report["hardwareExecuted"], true);
+    if report["isPhysicalGpu"] != false {
+        assert_eq!(report["hardwareExecuted"], true);
+    } else {
+        assert_eq!(report["hardwareExecuted"], false);
+    }
     assert_eq!(report["verified"].as_array().unwrap().len(), 6);
     assert_eq!(report["sram"]["boundariesCompared"], steps);
     assert!(
@@ -772,6 +792,10 @@ fn phase43_end_to_end_causal_chain_rain_to_mind_to_kiln_and_mediation_control() 
     // Remaining clay MUST still be available when botany diverges AND right before ceramic diverges!
     let pre_wood = &rain_tr[(t_wood - 1) as usize];
     assert!(pre_wood.kiln_clay > 0, "clay exhausted before botany diverged");
+    assert!(
+        t_cer >= 2 && rain_tr[(t_cer - 2) as usize].kiln_clay > 0,
+        "clay exhausted before ceramic diverged at tick {t_cer}"
+    );
     let r_end = rain_tr.last().unwrap();
     let d_end = drought_tr.last().unwrap();
     assert!(r_end.soil_pore > d_end.soil_pore);
@@ -825,19 +849,21 @@ fn phase43_end_to_end_causal_chain_rain_to_mind_to_kiln_and_mediation_control() 
         }
     }
 
-    // 3. Resident action -> physical kiln matter intervention:
-    //    Inhibiting raw body_21 contact strike (cmd 11 -> 0) keeps kiln_ceramic == 0,
-    //    proving ceramic sintering is strictly driven by embodied resident action!
+    // 3. Resident action -> physical kiln matter intervention (matched 36-tick horizon):
+    //    Inhibiting raw body_21 contact strike (cmd 11 -> 0) keeps kiln_ceramic == 0 across
+    //    the full 36-tick horizon where live `rain_tr` sinters 10 ceramics (> 0), proving
+    //    ceramic sintering is strictly driven by embodied resident action!
     let no_strike_src = FRONTIER_WORLD.replace(
         "else { if shelf_act == 1 && shelf_near && cur_energy >= 24 && best_b == 1 { 11 }",
         "else { if shelf_act == 1 && shelf_near && cur_energy >= 24 && best_b == 1 { 0 }",
     );
     assert_ne!(no_strike_src, FRONTIER_WORLD);
-    let no_strike_tr = run_trace(&mut w, &no_strike_src, w_rain, 20);
+    let no_strike_tr = run_trace(&mut w, &no_strike_src, w_rain, 36);
+    assert!(r_end.kiln_ceramic > 0);
     assert_eq!(
         no_strike_tr.last().unwrap().kiln_ceramic,
         0,
-        "kiln sintered ceramic without resident physical strike"
+        "kiln sintered ceramic without resident physical strike over 36 ticks"
     );
 
     // 4. Integrated Moral Stack Layer B ablation & Layer A non-overridability on all 6 paths:
@@ -1107,7 +1133,8 @@ fn phase43_cohort_turnover_wavescroll_transfer_and_controls() {
     for t in 7..=14 {
         assert_eq!(pat_a[t].emission0, 0, "retired Cohort 0 emitted at tick {t}!");
         assert_eq!(pat_b[t].emission0, 0, "retired Cohort 0 emitted at tick {t}!");
-        assert_eq!(pat_a[t].heard[1], 0, "Cohort 1 Agent 1 heard live audio at tick {t} (must be purely physical scroll!)");
+        assert_eq!(pat_a[t].heard[1], 0, "Cohort 1 Agent 1 (pat_a) heard live audio at tick {t}");
+        assert_eq!(pat_b[t].heard[1], 0, "Cohort 1 Agent 1 (pat_b) heard live audio at tick {t}");
     }
 
     // Fresh Unoccluded Cohort 1 (Agent 1) is unzoomed before arrival (spacing==2 at tick 6),
