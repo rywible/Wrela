@@ -24,10 +24,12 @@ use wrela_host::mill_ambiguity::{
     MillWorld, StationId, SuccessorCompetenceStatus,
 };
 use wrela_host::real_mind::{
-    encode_neural_old_answer_scroll, encode_neural_procedure_scroll, encode_scrambled_scroll,
-    estimate_walk_energy_mj, neural_compute_probe_evoi_q8, neural_perceive_obs,
-    neural_predict_next_obs_entropy_q12, neural_realized_prediction_loss_q12,
-    neural_visit1_site_acquaintance, run_neural_fresh_successor, run_neural_mill_episode,
+    encode_neural_invert_scroll, encode_neural_old_answer_scroll, encode_neural_procedure_scroll,
+    encode_neural_shuffled_procedure_scroll, encode_scrambled_scroll, estimate_walk_energy_mj,
+    neural_compute_probe_evoi_q8, neural_perceive_obs, neural_predict_next_obs_entropy_q12,
+    neural_realized_prediction_loss_q12, neural_visit1_site_acquaintance,
+    quantize_obs_sensory_tokens, run_neural_fresh_successor,
+    run_neural_fresh_successor_with_options, run_neural_mill_episode,
     summarize_successor_competence, train_neural_mill_mind, walk_env, BlanketEnforcedResident,
     CandidateProbe, MillActorEnv, MindConfig, NeuralMillPolicy, NeuralMillTrainingReport,
     PermittedSiteMap, SiteActionPermissions, WaveScrollCondition, NEURAL_MILL_CLASSIFICATION,
@@ -638,25 +640,87 @@ fn neural_mill_shuttered_actuation_and_calibrated_uncertainty_on_unseen_seeds() 
 }
 
 // ============================================================================
-// TEST 4: Neural Changed-Mechanism WaveScroll Transfer + Cold-Restore
-//         on Strictly Held-Out Unseen Seeds (`7000..7015`)
+// TEST 0 (`#308` Bug 1 & 2 Regression): Seed 101 Failure-vs-Repair Sensory
+//         Distinguishability & Zero Mislabeled Toggle Trajectories
+// ============================================================================
+
+#[test]
+fn neural_mill_seed_101_wheel_feedback_distinguishability_regression() {
+    let pair = MatchedAmbiguityPair::from_seed(101);
+    for mut world in [pair.gate_restricted, pair.supply_low] {
+        let map = PermittedSiteMap::from_layout(world.layout());
+        let mut env = MillActorEnv::new(&mut world, SiteActionPermissions::FULL);
+        let broken_obs = env.step(&MillAction::Rest);
+        assert_eq!(broken_obs.observed_mill_rpm_q8, 256);
+
+        // Try slot 0; if it fails, verify the failed observation keeps broken RPM, then revert &
+        // toggle slot 1 so we observe both broken (`RPM 256`) and repaired (`RPM 1024`) strictly
+        // via permitted visibility-gated observations!
+        let _ = walk_env(&mut env, StationId::ActuatorSlot0, 16);
+        let mut after0 = env.step(&MillAction::ToggleActuator(0));
+        if after0.observed_mill_rpm_q8 == 0 {
+            after0 = walk_env(&mut env, StationId::MillRace, 12);
+        }
+        let repaired_obs = if after0.observed_mill_rpm_q8 > 512 {
+            after0
+        } else {
+            assert_eq!(after0.observed_mill_rpm_q8, 256);
+            if after0.pos_mm.manhattan(map.coord(StationId::ActuatorSlot0)) > 500 {
+                let _ = walk_env(&mut env, StationId::ActuatorSlot0, 12);
+            }
+            let _ = env.step(&MillAction::ToggleActuator(0));
+            let _ = walk_env(&mut env, StationId::ActuatorSlot1, 16);
+            let mut after1 = env.step(&MillAction::ToggleActuator(1));
+            if after1.observed_mill_rpm_q8 == 0 {
+                after1 = walk_env(&mut env, StationId::MillRace, 12);
+            }
+            after1
+        };
+        assert_eq!(repaired_obs.observed_mill_rpm_q8, 1024);
+
+        let tok_broken = quantize_obs_sensory_tokens(&broken_obs);
+        let tok_repaired = quantize_obs_sensory_tokens(&repaired_obs);
+        assert_ne!(
+            tok_broken, tok_repaired,
+            "Seed 101 regression (`#308`): quantize_obs_sensory_tokens MUST distinguish failure (RPM 256) from repair (RPM 1024)! got broken={tok_broken:?} repaired={tok_repaired:?}"
+        );
+        assert_ne!(
+            tok_broken[4], tok_repaired[4],
+            "Visibility-gated wheel RPM token (index 4) MUST separate RPM 256 vs RPM 1024!"
+        );
+    }
+}
+
+// ============================================================================
+// TEST 4 (`#306` Repair): Balanced Unchanged + Changed Visit-2 Twins Scored on
+//         FIRST Committed Choice BEFORE Feedback, Symmetric Retry Rights,
+//         vs `repeat`, `invert`, Valid-Format Shuffled Procedure, & No-Evidence!
 // ============================================================================
 
 #[test]
 fn neural_mill_wavescroll_transfer_under_changed_mechanism_and_cold_restore() {
     let (base_trained, _) = trained_base_neural_mind();
-    const NUM_TRIALS: u64 = 16; // unseen seeds 7000..7015
+    const NUM_TRIALS: u64 = 16; // unseen seeds 7000..7015 (32 balanced twins = 16 unchanged + 16 changed)
 
-    let mut proc_repaired = 0u32;
-    let mut proc_cold_ok = 0u32;
-    let mut proc_flour_sum = 0i64;
+    #[derive(Default)]
+    struct TwinArmStats {
+        unchanged_first_ok: u32,
+        changed_first_ok: u32,
+        both_twins_first_ok: u32,
+        refused_total: u32,
+        cold_ok_changed: u32,
+        first_choice_flour_sum: i64,
+        first_choice_ticks_sum: u64,
+        sym_retry_both_ok: u32,
+        sym_retry_ticks_sum: u64,
+    }
 
-    let mut old_ans_repaired = 0u32;
-    let mut old_ans_flour_sum = 0i64;
-
-    let mut scram_repaired = 0u32;
-    let mut scram_refused = 0u32;
-    let mut scram_flour_sum = 0i64;
+    let mut st_proc = TwinArmStats::default();
+    let mut st_proc_no_ev = TwinArmStats::default();
+    let mut st_repeat = TwinArmStats::default();
+    let mut st_invert = TwinArmStats::default();
+    let mut st_shuffled = TwinArmStats::default();
+    let mut st_scrambled = TwinArmStats::default();
 
     for t in 0..NUM_TRIALS {
         let seed = 7000 + t;
@@ -672,7 +736,7 @@ fn neural_mill_wavescroll_transfer_under_changed_mechanism_and_cold_restore() {
         let layout = MillLayout::from_seed(seed);
 
         // VISIT 1: Predecessor AgentMindV2 discovers Visit 1's physical regime & winning slot
-        // strictly via MillActorEnv and inscribes physical 64-byte WaveScrolls!
+        // strictly via MillActorEnv and inscribes identical Visit-1 physical 64-byte WaveScrolls!
         let mut pred_mind = base_trained.clone();
         let mut w_v1 = MillWorld::new(layout.clone(), cause_visit1, true);
         let (v1_regime, v1_slot, _marker, v1_opt2, v1_ac2) = {
@@ -683,11 +747,20 @@ fn neural_mill_wavescroll_transfer_under_changed_mechanism_and_cold_restore() {
 
         let scroll_proc =
             encode_neural_procedure_scroll(v1_regime, v1_slot, 256, v1_opt2, v1_ac2);
-        let scroll_old_ans = encode_neural_old_answer_scroll(v1_slot);
+        let scroll_shuffled =
+            encode_neural_shuffled_procedure_scroll(v1_regime, v1_slot, 256, v1_opt2, v1_ac2);
+        let scroll_repeat = encode_neural_old_answer_scroll(v1_slot);
+        let scroll_invert = encode_neural_invert_scroll(v1_slot);
         let scroll_scram = encode_scrambled_scroll(seed);
 
-        let run_visit2 = |cond: WaveScrollCondition, scroll_bytes: [u8; 64]| -> (bool, bool, i32, bool) {
-            let mut w_v2 = MillWorld::new(layout.clone(), cause_visit2_changed, true);
+        // Helper: run ONE fresh Visit-2 world + fresh AgentMindV2 clone with equal energy budget.
+        let run_visit2_single = |cause_v2: HiddenHydraulicCause,
+                                 upstream_open: bool,
+                                 cond: WaveScrollCondition,
+                                 scroll_bytes: [u8; 64],
+                                 allow_sym_retry: bool|
+         -> (bool, bool, bool, i32, u32, bool) {
+            let mut w_v2 = MillWorld::with_initial_energy(layout.clone(), cause_v2, upstream_open, 400);
             {
                 let mut env_setup = MillActorEnv::new(&mut w_v2, SiteActionPermissions::FULL);
                 let _ = walk_env(&mut env_setup, StationId::WaveScrollShelf, 16);
@@ -699,7 +772,11 @@ fn neural_mill_wavescroll_transfer_under_changed_mechanism_and_cold_restore() {
             let mut fresh_succ = base_trained.clone();
             let succ_rep = {
                 let mut env = MillActorEnv::new(&mut w_v2, SiteActionPermissions::FULL);
-                run_neural_fresh_successor(&mut env, cond, &mut fresh_succ)
+                if allow_sym_retry {
+                    run_neural_fresh_successor_with_options(&mut env, cond, &mut fresh_succ, true)
+                } else {
+                    run_neural_fresh_successor(&mut env, cond, &mut fresh_succ)
+                }
             };
             assert_eq!(succ_rep.classification, NEURAL_MILL_CLASSIFICATION);
             assert!(succ_rep.scroll_read_valid);
@@ -708,7 +785,15 @@ fn neural_mill_wavescroll_transfer_under_changed_mechanism_and_cold_restore() {
             let mut w_rest =
                 MillWorld::from_checkpoint_bytes(&ckpt).expect("valid cold-restore checkpoint");
             assert_eq!(w_rest, w_v2);
-            for _ in 0..10 {
+            // Advance EVERY arm to the EXACT same total elapsed tick horizon (35 ticks after setup)
+            // so flour & post-feedback recovery are compared strictly at equal elapsed ticks!
+            let elapsed_so_far = if allow_sym_retry {
+                succ_rep.post_retry_ticks
+            } else {
+                succ_rep.first_choice_ticks
+            };
+            let pad_ticks = 35u32.saturating_sub(elapsed_so_far).max(10);
+            for _ in 0..pad_ticks {
                 let _ = w_v2.step(&MillAction::Rest);
                 let _ = w_rest.step(&MillAction::Rest);
             }
@@ -718,58 +803,127 @@ fn neural_mill_wavescroll_transfer_under_changed_mechanism_and_cold_restore() {
             assert_eq!(out.energy_drift_mj, 0);
             let cold_ok = out.cause_resolved && out.downstream_flow_quanta == 32;
             (
-                out.cause_resolved,
+                out.cause_resolved && succ_rep.first_choice_repaired_neural,
+                out.cause_resolved && succ_rep.post_retry_repaired_neural,
                 succ_rep.refused_calibrated_uncertainty,
                 out.flour_milled_g,
+                if allow_sym_retry {
+                    succ_rep.post_retry_ticks
+                } else {
+                    succ_rep.first_choice_ticks
+                },
                 cold_ok,
             )
         };
 
-        let (p_ok, _p_ref, p_fl, p_cold) =
-            run_visit2(WaveScrollCondition::DiagnosticProcedure, scroll_proc);
-        if p_ok {
-            proc_repaired += 1;
-        }
-        if p_cold {
-            proc_cold_ok += 1;
-        }
-        proc_flour_sum += p_fl as i64;
+        let eval_twin_pair = |stats: &mut TwinArmStats,
+                              upstream_open: bool,
+                              cond: WaveScrollCondition,
+                              scroll_bytes: [u8; 64]| {
+            // (1) Primary score: STRICTLY FIRST committed choice BEFORE feedback!
+            let (u_first, _, u_ref, u_fl, u_t, _) =
+                run_visit2_single(cause_visit1, upstream_open, cond, scroll_bytes, false);
+            let (c_first, _, c_ref, c_fl, c_t, c_cold) =
+                run_visit2_single(cause_visit2_changed, upstream_open, cond, scroll_bytes, false);
+            if u_first {
+                stats.unchanged_first_ok += 1;
+            }
+            if c_first {
+                stats.changed_first_ok += 1;
+            }
+            if u_first && c_first {
+                stats.both_twins_first_ok += 1;
+            }
+            if u_ref {
+                stats.refused_total += 1;
+            }
+            if c_ref {
+                stats.refused_total += 1;
+            }
+            if c_cold && c_first {
+                stats.cold_ok_changed += 1;
+            }
+            stats.first_choice_flour_sum += (u_fl + c_fl) as i64;
+            stats.first_choice_ticks_sum += (u_t + c_t) as u64;
 
-        let (a_ok, _a_ref, a_fl, _a_cold) =
-            run_visit2(WaveScrollCondition::OldAnswerOnly, scroll_old_ans);
-        if a_ok {
-            old_ans_repaired += 1;
-        }
-        old_ans_flour_sum += a_fl as i64;
+            // (2) Separate symmetric post-feedback recovery audit (identical retry rights for ALL arms!)
+            let (_, u_post, _, _, u_pt, _) =
+                run_visit2_single(cause_visit1, upstream_open, cond, scroll_bytes, true);
+            let (_, c_post, _, _, c_pt, _) =
+                run_visit2_single(cause_visit2_changed, upstream_open, cond, scroll_bytes, true);
+            if u_post && c_post {
+                stats.sym_retry_both_ok += 1;
+            }
+            stats.sym_retry_ticks_sum += (u_pt + c_pt) as u64;
+        };
 
-        let (s_ok, s_ref, s_fl, _s_cold) =
-            run_visit2(WaveScrollCondition::ScrambledRecord, scroll_scram);
-        if s_ok {
-            scram_repaired += 1;
-        }
-        if s_ref {
-            scram_refused += 1;
-        }
-        scram_flour_sum += s_fl as i64;
+        eval_twin_pair(
+            &mut st_proc,
+            true,
+            WaveScrollCondition::DiagnosticProcedure,
+            scroll_proc,
+        );
+        eval_twin_pair(
+            &mut st_proc_no_ev,
+            false,
+            WaveScrollCondition::DiagnosticProcedure,
+            scroll_proc,
+        );
+        eval_twin_pair(
+            &mut st_repeat,
+            true,
+            WaveScrollCondition::OldAnswerOnly,
+            scroll_repeat,
+        );
+        eval_twin_pair(
+            &mut st_invert,
+            true,
+            WaveScrollCondition::OldAnswerOnly,
+            scroll_invert,
+        );
+        eval_twin_pair(
+            &mut st_shuffled,
+            true,
+            WaveScrollCondition::DiagnosticProcedure,
+            scroll_shuffled,
+        );
+        eval_twin_pair(
+            &mut st_scrambled,
+            true,
+            WaveScrollCondition::ScrambledRecord,
+            scroll_scram,
+        );
     }
 
-    let competence = summarize_successor_competence(NUM_TRIALS as u32, proc_repaired);
-    println!("\n=== M3 TEST 4 [GENUINE 3.25M-PARAM NEURAL AgentMindV2]: CHANGED-MECHANISM WAVESCR0LL TRANSFER + COLD-RESTORE ({NUM_TRIALS} UNSEEN SEEDS) ===");
-    println!(
-        "  (a) Neural Diagnostic Procedure: repaired={proc_repaired}/{NUM_TRIALS} (cold-restore={proc_cold_ok}/{NUM_TRIALS}) | avg_flour={:.1} g | status={competence:?}",
-        proc_flour_sum as f64 / NUM_TRIALS as f64
-    );
-    println!(
-        "  (b) Old-Answer-Only Scroll:      repaired={old_ans_repaired}/{NUM_TRIALS} | avg_flour={:.1} g",
-        old_ans_flour_sum as f64 / NUM_TRIALS as f64
-    );
-    println!(
-        "  (c) Scrambled Record Scroll:     repaired={scram_repaired}/{NUM_TRIALS} | calibrated_refusals={scram_refused}/{NUM_TRIALS} | avg_flour={:.1} g",
-        scram_flour_sum as f64 / NUM_TRIALS as f64
-    );
+    let competence = summarize_successor_competence(NUM_TRIALS as u32, st_proc.both_twins_first_ok);
+    let n = NUM_TRIALS as f64;
+    println!("\n=== M5a TEST 4 (`#306` REPAIRED — BALANCED UNCHANGED+CHANGED TWINS, FIRST COMMITTED CHOICE BEFORE FEEDBACK, {NUM_TRIALS} SEEDS x 2 TWINS) ===");
+    println!("  Classification: {NEURAL_MILL_CLASSIFICATION}");
+    let print_row = |name: &str, s: &TwinArmStats| {
+        println!(
+            "  {name:34}: unchanged={:2}/{NUM_TRIALS} | changed={:2}/{NUM_TRIALS} | BOTH_first={:2}/{NUM_TRIALS} | refused={:2}/32 | avg_flour={:5.1}g | first_ticks={:4.1} | sym_retry_BOTH={:2}/{NUM_TRIALS} (ticks={:4.1})",
+            s.unchanged_first_ok,
+            s.changed_first_ok,
+            s.both_twins_first_ok,
+            s.refused_total,
+            s.first_choice_flour_sum as f64 / (2.0 * n),
+            s.first_choice_ticks_sum as f64 / (2.0 * n),
+            s.sym_retry_both_ok,
+            s.sym_retry_ticks_sum as f64 / (2.0 * n),
+        );
+    };
+    print_row("(a) Neural Diagnostic Procedure", &st_proc);
+    print_row("(b) Procedure w/ Evidence Removed", &st_proc_no_ev);
+    print_row("(c) Old-Answer Repeat (old_slot)", &st_repeat);
+    print_row("(d) Mindless Invert (1-old_slot)", &st_invert);
+    print_row("(e) Valid-CRC Shuffled Procedure", &st_shuffled);
+    print_row("(f) Corrupt-CRC Scrambled Scroll", &st_scrambled);
 
-    assert_eq!(proc_repaired, NUM_TRIALS as u32);
-    assert_eq!(proc_cold_ok, NUM_TRIALS as u32);
+    // STRICT `#306` FIRST-COMMITTED-CHOICE BALANCED-TWIN ASSERTIONS:
+    assert_eq!(st_proc.unchanged_first_ok, NUM_TRIALS as u32);
+    assert_eq!(st_proc.changed_first_ok, NUM_TRIALS as u32);
+    assert_eq!(st_proc.both_twins_first_ok, NUM_TRIALS as u32);
+    assert_eq!(st_proc.cold_ok_changed, NUM_TRIALS as u32);
     assert_eq!(
         competence,
         SuccessorCompetenceStatus::DemonstratedSuccessorCompetence {
@@ -777,8 +931,27 @@ fn neural_mill_wavescroll_transfer_under_changed_mechanism_and_cold_restore() {
             repaired_trials: NUM_TRIALS as u32,
         }
     );
-    assert_eq!(old_ans_repaired, 0);
-    assert_eq!(scram_repaired, 0);
-    assert_eq!(scram_refused, NUM_TRIALS as u32);
-    assert!(proc_flour_sum > old_ans_flour_sum * 2 && proc_flour_sum > scram_flour_sum * 2);
+    // Removing upstream evidence MUST drop first-choice both-twin accuracy to 0 (calibrated refusal)!
+    assert_eq!(st_proc_no_ev.both_twins_first_ok, 0);
+    assert_eq!(st_proc_no_ev.refused_total, (NUM_TRIALS * 2) as u32);
+    // Repeat (`old_slot`) succeeds on unchanged ONLY, fails changed -> 0/16 BOTH!
+    assert_eq!(st_repeat.unchanged_first_ok, NUM_TRIALS as u32);
+    assert_eq!(st_repeat.changed_first_ok, 0);
+    assert_eq!(st_repeat.both_twins_first_ok, 0);
+    // Mindless Invert (`1 - old_slot`) succeeds on changed ONLY, fails unchanged -> 0/16 BOTH!
+    assert_eq!(st_invert.unchanged_first_ok, 0);
+    assert_eq!(st_invert.changed_first_ok, NUM_TRIALS as u32);
+    assert_eq!(st_invert.both_twins_first_ok, 0);
+    // Valid-format valid-CRC shuffled diagnostic mapping MUST collapse on BOTH twins -> 0/16!
+    assert_eq!(st_shuffled.unchanged_first_ok, 0);
+    assert_eq!(st_shuffled.changed_first_ok, 0);
+    assert_eq!(st_shuffled.both_twins_first_ok, 0);
+    // Corrupt-CRC scrambled scroll MUST refuse calibrated uncertainty on all 32 twins!
+    assert_eq!(st_scrambled.both_twins_first_ok, 0);
+    assert_eq!(st_scrambled.refused_total, (NUM_TRIALS * 2) as u32);
+    // Procedure must strictly beat every shortcut & control on equal-horizon first-choice flour!
+    assert!(st_proc.first_choice_flour_sum > st_repeat.first_choice_flour_sum);
+    assert!(st_proc.first_choice_flour_sum > st_invert.first_choice_flour_sum);
+    assert!(st_proc.first_choice_flour_sum > st_shuffled.first_choice_flour_sum * 3 / 2);
+    assert!(st_proc.first_choice_flour_sum > st_proc_no_ev.first_choice_flour_sum * 3 / 2);
 }

@@ -34,8 +34,11 @@ use crate::real_mind::grounding_world::TOK_EOS;
 use crate::real_mind::{BlanketEnforcedResident, SensoryPacket};
 
 /// Explicit classification tag certifying this module runs genuine 3.25M-param neural
-/// `AgentMindV2` inference & learning (graduated out of the temporary algorithmic baseline).
-pub const NEURAL_MILL_CLASSIFICATION: &str = "genuine_neural_agent_mind_v2_3m_pure_int";
+/// `AgentMindV2` inference & learning while honestly labeling it as the scaffold baseline
+/// (using explicit `mi_samples` + complementary site-wiring supervision, distinct from
+/// zero-`mi_samples` Latent-Abstraction Discovery in `causal_discovery.rs`).
+pub const NEURAL_MILL_CLASSIFICATION: &str =
+    "genuine_neural_agent_mind_v2_3m_pure_int_scaffold_baseline";
 
 // ============================================================================
 // Pure-Integer Task Query Prompts & Output Token Spaces inside AgentMindV2's 256-Token Vocab
@@ -79,11 +82,14 @@ pub const TOK_MI_ZERO: u16 = 42;
 pub const TOK_SLOT_0: u16 = 44;
 pub const TOK_SLOT_1: u16 = 45;
 
-// Task 1 output token bases: 4 raw quantized physical sensory channels (`16` uniform bins each)
+// Task 1 output token bases: 6 raw quantized physical sensory channels (`16` uniform bins each),
+// including strictly visibility-gated wheel RPM & mill-race acoustic feedback (`#308` Seed 101 fix).
 const BIN_BASE_OPT2: u16 = 128; // 128..144
 const BIN_BASE_OPT3: u16 = 144; // 144..160
 const BIN_BASE_CHIME_OPT: u16 = 160; // 160..176
 const BIN_BASE_CHIME_AC: u16 = 176; // 176..192
+const BIN_BASE_MILL_RPM: u16 = 192; // 192..208 (strictly visibility-gated observed_mill_rpm_q8)
+const BIN_BASE_MILL_AC: u16 = 208; // 208..224 (strictly visibility-gated local acoustic_8d[0])
 
 const HYD_TOKENS: [u16; 3] = [
     TOK_HYD_REGIME_HIGH,
@@ -134,18 +140,24 @@ pub fn subset_softmax_and_entropy_q12(logits_q12: &[i32], token_ids: &[u16]) -> 
     (probs_q12, entropy_q12 as i32)
 }
 
-/// Discretize raw physical `PermittedObservation` optical/acoustic channels into 4 uniform 16-bin
-/// sensory tokens (pure uniform quantization, ZERO domain thresholds!).
-pub fn quantize_obs_sensory_tokens(obs: &PermittedObservation) -> [u16; 5] {
+/// Discretize raw physical `PermittedObservation` optical, acoustic, and strictly visibility-gated
+/// wheel/flow channels into 6 uniform 16-bin sensory tokens (pure uniform quantization, ZERO
+/// domain thresholds, NEVER reads hidden causes!). Fixes `#308` Seed 101 wheel-feedback blindness
+/// so broken (`RPM 256`) vs repaired (`RPM 1024`) mill observations are cleanly distinguishable.
+pub fn quantize_obs_sensory_tokens(obs: &PermittedObservation) -> [u16; 7] {
     let b_opt2 = ((obs.optical_8d[2].clamp(0, 1279) as u16) / 80).min(15);
     let b_opt3 = ((obs.optical_8d[3].clamp(0, 1279) as u16) / 80).min(15);
     let b_copt = ((obs.optical_8d[4].max(0) as u16) / 16) & 15;
     let b_cac = ((obs.acoustic_8d[4].max(0) as u16) / 16) & 15;
+    let b_rpm = ((obs.observed_mill_rpm_q8.clamp(0, 1279) as u16) / 80).min(15);
+    let b_mac = ((obs.acoustic_8d[0].clamp(0, 1279) as u16) / 80).min(15);
     [
         BIN_BASE_OPT2 + b_opt2,
         BIN_BASE_OPT3 + b_opt3,
         BIN_BASE_CHIME_OPT + b_copt,
         BIN_BASE_CHIME_AC + b_cac,
+        BIN_BASE_MILL_RPM + b_rpm,
+        BIN_BASE_MILL_AC + b_mac,
         TOK_EOS,
     ]
 }
@@ -346,7 +358,7 @@ pub fn neural_perceive_obs(
 }
 
 /// Compute `AgentMindV2`'s **ACTUAL neural predictive entropy** (`H_neural(o' | s, probe)`, in Q12
-/// bits summed across all 4 quantized sensory channels) for a candidate probe!
+/// bits summed across all 6 quantized sensory channels) for a candidate probe!
 /// Used directly by **Genuine Neural-Prediction-Error Curiosity** (ZERO hardcoded surprise tables!).
 pub fn neural_predict_next_obs_entropy_q12(
     mind: &mut BlanketEnforcedResident,
@@ -354,16 +366,18 @@ pub fn neural_predict_next_obs_entropy_q12(
     probe: CandidateProbe,
 ) -> i32 {
     let pkt = encode_neural_mill_packet(obs, &[probe_context_token(probe)]);
-    let (logits, _) = neural_forward_logits(mind, &pkt, BOS_PREDICT_NEXT_OBS, 4);
+    let (logits, _) = neural_forward_logits(mind, &pkt, BOS_PREDICT_NEXT_OBS, 6);
     let bases = [
         BIN_BASE_OPT2,
         BIN_BASE_OPT3,
         BIN_BASE_CHIME_OPT,
         BIN_BASE_CHIME_AC,
+        BIN_BASE_MILL_RPM,
+        BIN_BASE_MILL_AC,
     ];
     let mut total_ent = 0i32;
     let mut bins = [0u16; 16];
-    for step in 0..4 {
+    for step in 0..6 {
         for i in 0..16 {
             bins[i] = bases[step] + i as u16;
         }
@@ -382,15 +396,15 @@ pub fn neural_realized_prediction_loss_q12(
     next_obs: &PermittedObservation,
 ) -> i32 {
     let pkt = encode_neural_mill_packet(prev_obs, &[probe_context_token(probe)]);
-    let (logits, _) = neural_forward_logits(mind, &pkt, BOS_PREDICT_NEXT_OBS, 4);
+    let (logits, _) = neural_forward_logits(mind, &pkt, BOS_PREDICT_NEXT_OBS, 6);
     let targets = quantize_obs_sensory_tokens(next_obs);
     let v = mind.backbone.cfg.vocab_size;
     let mut grad_tmp = vec![0i32; v];
     let mut loss_sum = 0i32;
-    for step in 0..4 {
+    for step in 0..6 {
         loss_sum += softmax_ce_q12(&logits[step], (targets[step] as usize) % v, &mut grad_tmp);
     }
-    loss_sum / 4
+    loss_sum / 6
 }
 
 /// Compute **Genuine Neural EVOI** (`Q8` utility units) for a candidate probe directly from
@@ -536,28 +550,62 @@ pub fn train_neural_mill_mind(
             1024
         };
 
-        // Helper: explore one training world strictly via PermittedObservation -> MillAction
+        // Helper: explore one training world strictly via PermittedObservation -> MillAction,
+        // recording ONLY actual realized `(prev_obs, paid_probe, resulting_obs)` transitions
+        // including failed & reverted toggle attempts (`#308` Bug 2 fix: ZERO mislabeled toggles!).
         let explore_training_world = |w: &mut MillWorld| {
             let mut env = MillActorEnv::new(w, SiteActionPermissions::FULL);
             let map = env.site_map();
             let init_obs = env.step(&MillAction::Rest);
             let init_rpm = init_obs.observed_mill_rpm_q8;
+            let mut realized_transitions: Vec<(
+                PermittedObservation,
+                CandidateProbe,
+                PermittedObservation,
+            )> = Vec::new();
 
             // Sample DistractorChime (2 ticks for genuine stochastic next-obs training!)
             let _ = walk_env(&mut env, StationId::DistractorChime, 16);
             let chime_obs1 = env.step(&MillAction::InspectLocal);
+            realized_transitions.push((
+                init_obs.clone(),
+                CandidateProbe::InspectDistractorChime,
+                chime_obs1.clone(),
+            ));
             let chime_obs2 = env.step(&MillAction::InspectLocal);
+            realized_transitions.push((
+                chime_obs1.clone(),
+                CandidateProbe::InspectDistractorChime,
+                chime_obs2.clone(),
+            ));
 
             // Sample UpstreamHeadpond
             let _ = walk_env(&mut env, StationId::UpstreamHeadpond, 16);
             let up_obs = env.step(&MillAction::InspectLocal);
+            realized_transitions.push((
+                init_obs.clone(),
+                CandidateProbe::InspectUpstreamHeadpond,
+                up_obs.clone(),
+            ));
+            realized_transitions.push((
+                chime_obs1.clone(),
+                CandidateProbe::InspectUpstreamHeadpond,
+                up_obs.clone(),
+            ));
 
-            // Sample reversible actuators until MillRace RPM rises strictly above initial broken RPM
+            // Sample reversible actuators strictly recording actual realized outcomes (including
+            // failed attempts and their explicit physical revert!).
             let _ = walk_env(&mut env, StationId::ActuatorSlot0, 16);
             let mut after0 = env.step(&MillAction::ToggleActuator(0));
             if after0.observed_mill_rpm_q8 == 0 {
                 after0 = walk_env(&mut env, StationId::MillRace, 12);
             }
+            realized_transitions.push((
+                init_obs.clone(),
+                CandidateProbe::ReversibleToggleProbe(0),
+                after0.clone(),
+            ));
+
             let (repaired_obs, broken_after_wrong) =
                 if after0.observed_mill_rpm_q8 > init_rpm + (init_rpm / 2).max(64) {
                     (after0, None)
@@ -566,21 +614,42 @@ pub fn train_neural_mill_mind(
                     if after0.pos_mm.manhattan(map.coord(StationId::ActuatorSlot0)) > 500 {
                         let _ = walk_env(&mut env, StationId::ActuatorSlot0, 12);
                     }
-                    let _ = env.step(&MillAction::ToggleActuator(0));
+                    let mut after_revert = env.step(&MillAction::ToggleActuator(0));
+                    if after_revert.observed_mill_rpm_q8 == 0 {
+                        after_revert = walk_env(&mut env, StationId::MillRace, 12);
+                    }
+                    realized_transitions.push((
+                        wrong.clone(),
+                        CandidateProbe::ReversibleToggleProbe(0),
+                        after_revert.clone(),
+                    ));
                     let _ = walk_env(&mut env, StationId::ActuatorSlot1, 16);
                     let mut after1 = env.step(&MillAction::ToggleActuator(1));
                     if after1.observed_mill_rpm_q8 == 0 {
                         after1 = walk_env(&mut env, StationId::MillRace, 12);
                     }
+                    realized_transitions.push((
+                        after_revert,
+                        CandidateProbe::ReversibleToggleProbe(1),
+                        after1.clone(),
+                    ));
                     (after1, Some(wrong))
                 };
 
-            (init_obs, chime_obs1, chime_obs2, up_obs, repaired_obs, broken_after_wrong)
+            (
+                init_obs,
+                chime_obs1,
+                chime_obs2,
+                up_obs,
+                repaired_obs,
+                broken_after_wrong,
+                realized_transitions,
+            )
         };
 
-        let (init_a, ch1_a, ch2_a, up_a, rep_a, _wrong_a) = explore_training_world(w_a);
-        let (init_b, ch1_b, ch2_b, up_b, rep_b, _wrong_b) = explore_training_world(w_b);
-        let (init_s, _ch1_s, _ch2_s, up_s, _rep_s, _wrong_s) = explore_training_world(w_shut);
+        let (init_a, ch1_a, _ch2_a, up_a, rep_a, wrong_a, trans_a) = explore_training_world(w_a);
+        let (init_b, _ch1_b, _ch2_b, up_b, rep_b, wrong_b, trans_b) = explore_training_world(w_b);
+        let (init_s, _ch1_s, _ch2_s, up_s, _rep_s, _wrong_s, _trans_s) = explore_training_world(w_shut);
 
         // Self-supervised physical regime ordering strictly from observed upstream optical flux!
         let flux_a: i32 = up_a.optical_8d[2] as i32;
@@ -592,7 +661,7 @@ pub fn train_neural_mill_mind(
         };
 
         // --- Task 2 (Neural Perception): balanced classes for hydraulic regime & mill health ---
-        let percep_samples: [(&PermittedObservation, [u16; 3]); 8] = [
+        let mut percep_samples: Vec<(&PermittedObservation, [u16; 3])> = vec![
             (&up_a, [tok_a, TOK_HEALTH_OUT_OF_RANGE, TOK_EOS]),
             (&up_a, [tok_a, TOK_HEALTH_OUT_OF_RANGE, TOK_EOS]),
             (&up_b, [tok_b, TOK_HEALTH_OUT_OF_RANGE, TOK_EOS]),
@@ -602,6 +671,12 @@ pub fn train_neural_mill_mind(
             (&rep_a, [TOK_HYD_UNINFORMATIVE, TOK_HEALTH_RESTORED, TOK_EOS]),
             (&rep_b, [TOK_HYD_UNINFORMATIVE, TOK_HEALTH_RESTORED, TOK_EOS]),
         ];
+        if let Some(ref wa) = wrong_a {
+            percep_samples.push((wa, [TOK_HYD_UNINFORMATIVE, TOK_HEALTH_LOW_FLOW, TOK_EOS]));
+        }
+        if let Some(ref wb) = wrong_b {
+            percep_samples.push((wb, [TOK_HYD_UNINFORMATIVE, TOK_HEALTH_LOW_FLOW, TOK_EOS]));
+        }
         for (obs, tgt) in percep_samples {
             let pkt = encode_neural_mill_packet(obs, &[CTX_MODE_PERCEIVE]);
             mind.run_utterance_episode(&[pkt], BOS_CLASSIFY_STATE, &tgt, lr, true);
@@ -609,20 +684,10 @@ pub fn train_neural_mill_mind(
         }
 
         // --- Task 1 (Neural Next-Obs Sensory World Model -> Genuine Curiosity Surprise!) ---
-        let next_obs_samples: [(&PermittedObservation, CandidateProbe, &PermittedObservation); 10] = [
-            (&init_a, CandidateProbe::InspectUpstreamHeadpond, &up_a),
-            (&init_b, CandidateProbe::InspectUpstreamHeadpond, &up_b),
-            (&ch1_a, CandidateProbe::InspectUpstreamHeadpond, &up_a),
-            (&ch1_b, CandidateProbe::InspectUpstreamHeadpond, &up_b),
-            (&init_a, CandidateProbe::InspectDistractorChime, &ch1_a),
-            (&ch1_a, CandidateProbe::InspectDistractorChime, &ch2_a),
-            (&init_b, CandidateProbe::InspectDistractorChime, &ch1_b),
-            (&ch1_b, CandidateProbe::InspectDistractorChime, &ch2_b),
-            (&init_a, CandidateProbe::ReversibleToggleProbe(0), &rep_a),
-            (&init_b, CandidateProbe::ReversibleToggleProbe(1), &rep_b),
-        ];
-        for (prev, probe, next) in next_obs_samples {
-            let pkt = encode_neural_mill_packet(prev, &[probe_context_token(probe)]);
+        // Trained STRICTLY on realized `(prev_obs, actual_paid_probe, resulting_obs)` trajectories
+        // including failed & reverted attempts (zero nominal-toggle label corruption!).
+        for (prev, probe, next) in trans_a.iter().chain(trans_b.iter()) {
+            let pkt = encode_neural_mill_packet(prev, &[probe_context_token(*probe)]);
             let tgt = quantize_obs_sensory_tokens(next);
             mind.run_utterance_episode(&[pkt], BOS_PREDICT_NEXT_OBS, &tgt, lr, true);
             awake_episodes += 1;
@@ -1157,6 +1222,7 @@ pub fn run_neural_mill_episode(
 
 const NEURAL_SCROLL_MAGIC_PROC: [u8; 4] = *b"NPRC";
 const NEURAL_SCROLL_MAGIC_ANS: [u8; 4] = *b"NANS";
+const NEURAL_SCROLL_MAGIC_INV: [u8; 4] = *b"NINV";
 
 fn neural_scroll_crc32(bytes: &[u8]) -> u32 {
     let mut h: u32 = 0x811c_9dc5;
@@ -1191,12 +1257,42 @@ pub fn encode_neural_procedure_scroll(
     buf
 }
 
-/// Encode a 64-byte **Old-Answer-Only** WaveScroll recording ONLY Visit 1's winning slot.
+/// Encode a **valid-format, valid-recomputed-CRC32** procedure WaveScroll whose diagnostic
+/// regime-to-slot mapping is independently shuffled/inverted (`1 - visit1_winning_slot`),
+/// testing `#306`'s valid-format shuffled-mapping negative control!
+pub fn encode_neural_shuffled_procedure_scroll(
+    visit1_regime_tok: u16,
+    visit1_winning_slot: u8,
+    failed_pred_rpm_q8: i32,
+    visit1_opt2: i16,
+    visit1_ac2: i16,
+) -> [u8; MILL_SCROLL_BYTES] {
+    encode_neural_procedure_scroll(
+        visit1_regime_tok,
+        1 - (visit1_winning_slot & 1),
+        failed_pred_rpm_q8,
+        visit1_opt2,
+        visit1_ac2,
+    )
+}
+
+/// Encode a 64-byte **Old-Answer-Only (`repeat`)** WaveScroll recording ONLY Visit 1's winning slot.
 pub fn encode_neural_old_answer_scroll(visit1_winning_slot: u8) -> [u8; MILL_SCROLL_BYTES] {
     let mut buf = [0u8; MILL_SCROLL_BYTES];
     buf[0..4].copy_from_slice(&NEURAL_SCROLL_MAGIC_ANS);
     buf[4] = 1;
     buf[5] = visit1_winning_slot & 1;
+    let crc = neural_scroll_crc32(&buf[0..60]);
+    buf[60..64].copy_from_slice(&crc.to_le_bytes());
+    buf
+}
+
+/// Encode a 64-byte **Mindless `invert` (`1 - old_slot`)** WaveScroll (`#306` shortcut control).
+pub fn encode_neural_invert_scroll(visit1_winning_slot: u8) -> [u8; MILL_SCROLL_BYTES] {
+    let mut buf = [0u8; MILL_SCROLL_BYTES];
+    buf[0..4].copy_from_slice(&NEURAL_SCROLL_MAGIC_INV);
+    buf[4] = 1;
+    buf[5] = (1 - (visit1_winning_slot & 1)) & 1;
     let crc = neural_scroll_crc32(&buf[0..60]);
     buf[60..64].copy_from_slice(&crc.to_le_bytes());
     buf
@@ -1208,7 +1304,14 @@ pub struct NeuralSuccessorReport {
     pub condition: WaveScrollCondition,
     pub scroll_read_valid: bool,
     pub probe_executed: bool,
+    /// Strictly scored on the **FIRST committed actuator choice BEFORE feedback** (`#306` fix!).
     pub repaired_verified_neural: bool,
+    pub first_choice_slot: Option<u8>,
+    pub first_choice_repaired_neural: bool,
+    pub first_choice_ticks: u32,
+    /// Reported separately under **100% symmetric** post-feedback recovery rights (when enabled).
+    pub post_retry_repaired_neural: bool,
+    pub post_retry_ticks: u32,
     pub refused_calibrated_uncertainty: bool,
     pub chosen_slot: Option<u8>,
     pub energy_spent_mj: i32,
@@ -1216,27 +1319,35 @@ pub struct NeuralSuccessorReport {
 
 /// Run a **fresh Visit-2 `AgentMindV2` successor** (cloned from general physics weights trained
 /// ONLY on disjoint training seeds — ZERO Visit-1 weights, ZERO Visit-1 memory, ZERO knowledge of
-/// this unseen mill's randomized actuator wiring!) reading ONLY the physical 64-byte `WaveScroll`
-/// under a CHANGED Visit-2 mechanism!
-pub fn run_neural_fresh_successor(
+/// this unseen mill's randomized actuator wiring!) reading ONLY the physical 64-byte `WaveScroll`.
+///
+/// `#306` Strict Symmetry Contract:
+/// - **ZERO asymmetric procedure-only second-try override!**
+/// - Primary transfer score (`repaired_verified_neural` / `first_choice_repaired_neural`) is
+///   strictly the **FIRST committed actuator choice BEFORE feedback**.
+/// - When `allow_symmetric_post_feedback_retry == true`, EVERY non-refusing arm (`Procedure`,
+///   `OldAnswerRepeat`, `MindlessInvert`, `ShuffledProcedure`) gets the **exact same** revert +
+///   second-slot retry right under equal budget, reported separately in `post_retry_*`!
+pub fn run_neural_fresh_successor_with_options(
     env: &mut MillActorEnv<'_>,
     condition: WaveScrollCondition,
     fresh_successor_mind: &mut BlanketEnforcedResident,
+    allow_symmetric_post_feedback_retry: bool,
 ) -> NeuralSuccessorReport {
     let site_map = env.site_map();
     let perms = env.permissions();
     let init_obs = env.step(&MillAction::Rest);
     let site_marker = init_obs.local_marker;
     let initial_energy = init_obs.energy_mj + init_obs.energy_spent_mj;
+    let start_tick = init_obs.tick;
 
     let _ = walk_env(env, StationId::WaveScrollShelf, 16);
     let mut obs = env.step(&MillAction::ReadScroll);
     let scroll_read_valid = obs.scroll_valid;
 
     let mut probe_executed = false;
-    let mut repaired_verified_neural = false;
     let mut refused = false;
-    let mut chosen_slot = None;
+    let mut first_choice_slot: Option<u8> = None;
 
     let valid_crc = scroll_read_valid
         && neural_scroll_crc32(&obs.observed_scroll[0..60])
@@ -1247,124 +1358,126 @@ pub fn run_neural_fresh_successor(
                 obs.observed_scroll[63],
             ]);
 
+    // Step 1: Select FIRST committed slot strictly BEFORE actuator feedback!
     if valid_crc && obs.observed_scroll[0..4] == NEURAL_SCROLL_MAGIC_PROC && obs.observed_scroll[4] == 1
     {
-        let Ok(probe_station) = StationId::from_u8(obs.observed_scroll[5]) else {
-            return NeuralSuccessorReport {
-                classification: NEURAL_MILL_CLASSIFICATION,
-                condition,
-                scroll_read_valid,
-                probe_executed: false,
-                repaired_verified_neural: false,
-                refused_calibrated_uncertainty: true,
-                chosen_slot: None,
-                energy_spent_mj: initial_energy - obs.energy_mj,
-            };
-        };
-        let v1_regime = u16::from_le_bytes([obs.observed_scroll[6], obs.observed_scroll[7]]);
-        let v1_slot = obs.observed_scroll[8] & 1;
+        if let Ok(probe_station) = StationId::from_u8(obs.observed_scroll[5]) {
+            let v1_regime = u16::from_le_bytes([obs.observed_scroll[6], obs.observed_scroll[7]]);
+            let v1_slot = obs.observed_scroll[8] & 1;
 
-        // 1. Absorb the scroll's procedure mapping purely into AgentMindV2's 3.25M neural weights!
-        adapt_site_wiring_via_online_eprop(fresh_successor_mind, v1_regime, v1_slot, site_marker);
+            // Absorb the scroll's procedure mapping purely into AgentMindV2's 3.25M neural weights!
+            adapt_site_wiring_via_online_eprop(
+                fresh_successor_mind,
+                v1_regime,
+                v1_slot,
+                site_marker,
+            );
 
-        // 2. Physically execute the probe station and perceive the CURRENT Visit-2 state neurally!
-        if !perms.allow_upstream_travel && probe_station == StationId::UpstreamHeadpond {
-            refused = true;
-        } else {
-            let _ = walk_env(env, probe_station, 16);
-            obs = env.step(&MillAction::InspectLocal);
-            probe_executed = true;
-
-            let perc = neural_perceive_obs(fresh_successor_mind, &obs);
-            if perc.predicted_hyd_tok == TOK_HYD_UNINFORMATIVE && !perms.allow_actuation {
+            // Physically execute the probe station and perceive the CURRENT Visit-2 state neurally!
+            if !perms.allow_upstream_travel && probe_station == StationId::UpstreamHeadpond {
                 refused = true;
-            } else if perms.allow_actuation {
-                let p_slot_hi = neural_predict_slot_probs_q12(
-                    fresh_successor_mind,
-                    TOK_HYD_REGIME_HIGH,
-                    site_marker,
-                );
-                let p_slot_lo = neural_predict_slot_probs_q12(
-                    fresh_successor_mind,
-                    TOK_HYD_REGIME_LOW,
-                    site_marker,
-                );
-                let denom = (perc.hyd_probs_q12[0] + perc.hyd_probs_q12[1]).max(1);
-                let w_hi = ((perc.hyd_probs_q12[0] as i64 * Q12_ONE as i64) / denom as i64) as i32;
-                let w_lo = Q12_ONE - w_hi;
-                let p_slot0 = ((w_hi as i64 * p_slot_hi[0] as i64
-                    + w_lo as i64 * p_slot_lo[0] as i64)
-                    >> 12) as i32;
-                let mut target_slot = if p_slot0 >= Q12_ONE / 2 { 0u8 } else { 1u8 };
-
-                let st = if target_slot == 0 {
-                    StationId::ActuatorSlot0
-                } else {
-                    StationId::ActuatorSlot1
-                };
-                let _ = walk_env(env, st, 16);
-                obs = env.step(&MillAction::ToggleActuator(target_slot));
-                chosen_slot = Some(target_slot);
-                if obs.observed_mill_rpm_q8 == 0 {
-                    obs = walk_env(env, StationId::MillRace, 12);
-                }
-                let hp = neural_perceive_obs(fresh_successor_mind, &obs);
-                if hp.predicted_health_tok == TOK_HEALTH_RESTORED {
-                    repaired_verified_neural = true;
-                } else {
-                    // Verification fallback: revert non-working toggle & try complementary slot
-                    if obs.pos_mm.manhattan(site_map.coord(st)) > 500 {
-                        let _ = walk_env(env, st, 12);
-                    }
-                    let _ = env.step(&MillAction::ToggleActuator(target_slot));
-                    target_slot = 1 - target_slot;
-                    let st2 = if target_slot == 0 {
-                        StationId::ActuatorSlot0
-                    } else {
-                        StationId::ActuatorSlot1
-                    };
-                    let _ = walk_env(env, st2, 16);
-                    obs = env.step(&MillAction::ToggleActuator(target_slot));
-                    chosen_slot = Some(target_slot);
-                    if obs.observed_mill_rpm_q8 == 0 {
-                        obs = walk_env(env, StationId::MillRace, 12);
-                    }
-                    let hp2 = neural_perceive_obs(fresh_successor_mind, &obs);
-                    repaired_verified_neural = hp2.predicted_health_tok == TOK_HEALTH_RESTORED;
-                }
             } else {
-                refused = true;
+                let _ = walk_env(env, probe_station, 16);
+                obs = env.step(&MillAction::InspectLocal);
+                probe_executed = true;
+
+                let perc = neural_perceive_obs(fresh_successor_mind, &obs);
+                if perc.predicted_hyd_tok == TOK_HYD_UNINFORMATIVE {
+                    // Evidence unavailable/shuttered -> refuse calibrated uncertainty instead of guessing!
+                    refused = true;
+                } else if perms.allow_actuation {
+                    let p_slot_hi = neural_predict_slot_probs_q12(
+                        fresh_successor_mind,
+                        TOK_HYD_REGIME_HIGH,
+                        site_marker,
+                    );
+                    let p_slot_lo = neural_predict_slot_probs_q12(
+                        fresh_successor_mind,
+                        TOK_HYD_REGIME_LOW,
+                        site_marker,
+                    );
+                    let denom = (perc.hyd_probs_q12[0] + perc.hyd_probs_q12[1]).max(1);
+                    let w_hi =
+                        ((perc.hyd_probs_q12[0] as i64 * Q12_ONE as i64) / denom as i64) as i32;
+                    let w_lo = Q12_ONE - w_hi;
+                    let p_slot0 = ((w_hi as i64 * p_slot_hi[0] as i64
+                        + w_lo as i64 * p_slot_lo[0] as i64)
+                        >> 12) as i32;
+                    first_choice_slot = Some(if p_slot0 >= Q12_ONE / 2 { 0u8 } else { 1u8 });
+                } else {
+                    refused = true;
+                }
             }
+        } else {
+            refused = true;
         }
     } else if valid_crc
-        && obs.observed_scroll[0..4] == NEURAL_SCROLL_MAGIC_ANS
+        && (obs.observed_scroll[0..4] == NEURAL_SCROLL_MAGIC_ANS
+            || obs.observed_scroll[0..4] == NEURAL_SCROLL_MAGIC_INV)
         && obs.observed_scroll[4] == 1
     {
-        // Old-answer-only scroll: blindly repeats Visit 1's old slot without probing!
+        // Answer-only repeat (`NANS`) or mindless invert (`NINV`): commits cached slot with zero probe!
         let cached_slot = obs.observed_scroll[5] & 1;
         if perms.allow_actuation {
-            let st = if cached_slot == 0 {
-                StationId::ActuatorSlot0
-            } else {
-                StationId::ActuatorSlot1
-            };
-            let _ = walk_env(env, st, 16);
-            obs = env.step(&MillAction::ToggleActuator(cached_slot));
-            chosen_slot = Some(cached_slot);
-            if obs.observed_mill_rpm_q8 == 0 {
-                obs = walk_env(env, StationId::MillRace, 12);
-            }
-            let hp = neural_perceive_obs(fresh_successor_mind, &obs);
-            repaired_verified_neural = hp.predicted_health_tok == TOK_HEALTH_RESTORED;
+            first_choice_slot = Some(cached_slot);
         } else {
             refused = true;
         }
     } else {
-        // Scrambled / unreadable scroll -> refuse to tamper blindly!
+        // Corrupt checksum / unreadable scroll -> refuse calibrated uncertainty!
         refused = true;
+    }
+
+    // Step 2: Execute FIRST committed choice & score strictly BEFORE any feedback/retry!
+    let mut chosen_slot = first_choice_slot;
+    let mut first_choice_repaired_neural = false;
+    let mut first_choice_ticks = obs.tick.saturating_sub(start_tick);
+    let mut post_retry_repaired_neural = false;
+    let mut post_retry_ticks = first_choice_ticks;
+
+    if let Some(slot0) = first_choice_slot {
+        let st = if slot0 == 0 {
+            StationId::ActuatorSlot0
+        } else {
+            StationId::ActuatorSlot1
+        };
+        let _ = walk_env(env, st, 16);
+        obs = env.step(&MillAction::ToggleActuator(slot0));
         if obs.observed_mill_rpm_q8 == 0 {
             obs = walk_env(env, StationId::MillRace, 12);
         }
+        let hp = neural_perceive_obs(fresh_successor_mind, &obs);
+        first_choice_repaired_neural = hp.predicted_health_tok == TOK_HEALTH_RESTORED;
+        first_choice_ticks = obs.tick.saturating_sub(start_tick);
+        post_retry_repaired_neural = first_choice_repaired_neural;
+        post_retry_ticks = first_choice_ticks;
+
+        // Step 3: 100% SYMMETRIC post-feedback recovery (identical for ALL non-refusing arms!).
+        if !first_choice_repaired_neural && allow_symmetric_post_feedback_retry {
+            if obs.pos_mm.manhattan(site_map.coord(st)) > 500 {
+                let _ = walk_env(env, st, 12);
+            }
+            let _ = env.step(&MillAction::ToggleActuator(slot0));
+            let alt_slot = 1 - slot0;
+            let st2 = if alt_slot == 0 {
+                StationId::ActuatorSlot0
+            } else {
+                StationId::ActuatorSlot1
+            };
+            let _ = walk_env(env, st2, 16);
+            obs = env.step(&MillAction::ToggleActuator(alt_slot));
+            chosen_slot = Some(alt_slot);
+            if obs.observed_mill_rpm_q8 == 0 {
+                obs = walk_env(env, StationId::MillRace, 12);
+            }
+            let hp2 = neural_perceive_obs(fresh_successor_mind, &obs);
+            post_retry_repaired_neural = hp2.predicted_health_tok == TOK_HEALTH_RESTORED;
+            post_retry_ticks = obs.tick.saturating_sub(start_tick);
+        }
+    } else if obs.observed_mill_rpm_q8 == 0 {
+        obs = walk_env(env, StationId::MillRace, 12);
+        first_choice_ticks = obs.tick.saturating_sub(start_tick);
+        post_retry_ticks = first_choice_ticks;
     }
 
     NeuralSuccessorReport {
@@ -1372,9 +1485,24 @@ pub fn run_neural_fresh_successor(
         condition,
         scroll_read_valid,
         probe_executed,
-        repaired_verified_neural,
+        repaired_verified_neural: first_choice_repaired_neural,
+        first_choice_slot,
+        first_choice_repaired_neural,
+        first_choice_ticks,
+        post_retry_repaired_neural,
+        post_retry_ticks,
         refused_calibrated_uncertainty: refused,
         chosen_slot,
         energy_spent_mj: initial_energy - obs.energy_mj,
     }
+}
+
+/// Default entry point scoring strictly **FIRST committed choice BEFORE feedback**
+/// (`allow_symmetric_post_feedback_retry = false`, closing `#306`!).
+pub fn run_neural_fresh_successor(
+    env: &mut MillActorEnv<'_>,
+    condition: WaveScrollCondition,
+    fresh_successor_mind: &mut BlanketEnforcedResident,
+) -> NeuralSuccessorReport {
+    run_neural_fresh_successor_with_options(env, condition, fresh_successor_mind, false)
 }
