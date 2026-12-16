@@ -841,7 +841,7 @@ impl HomeWorldSession {
     }
 
     /// Side-by-side diff of two alternate histories pinpointing exact LCA divergence tick
-    /// and every differing world word, resident memory, and desk document.
+    /// and every differing world word, resident memory, and desk note.
     pub fn diff_branches(&self, branch_a: &str, branch_b: &str) -> Result<BranchDiff, SpatialOsError> {
         let tl_a = self
             .branch_timeline
