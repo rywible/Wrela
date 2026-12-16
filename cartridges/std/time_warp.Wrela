@@ -1,0 +1,99 @@
+// Phase 44 (S6 / Sec 7.2-7.4): Pure integer primitives for 3D canonical HashlifeDag
+// Morton indexing, causal LightCone halo margins, EventSkip closed-form reservoir
+// operators, and FirstStop consecutive-run seam composition.
+// Zero floats; exact integer arithmetic.
+module TimeWarp {
+  // Spread low 4 bits of a 3D tile coordinate (0..15) into every 3rd bit
+  // for 12-bit 3D Morton Z-order indexing (up to 16x16x16 canonical tiles).
+  step spread3(v: i32) -> i32 {
+    let x = v & 15;
+    let a = (x | (x << 4)) & 195;
+    let b = (a | (a << 2)) & 585;
+    b
+  }
+
+  step compact3(v: i32) -> i32 {
+    let x = v & 585;
+    let a = (x | (x >> 2)) & 195;
+    let b = (a | (a >> 4)) & 15;
+    b
+  }
+
+  step morton3(x: i32, y: i32, z: i32) -> i32 {
+    spread3(x) | (spread3(y) << 1) | (spread3(z) << 2)
+  }
+
+  step morton3_x(code: i32) -> i32 { compact3(code) }
+  step morton3_y(code: i32) -> i32 { compact3(code >> 1) }
+  step morton3_z(code: i32) -> i32 { compact3(code >> 2) }
+
+  // Conservative LightCone backward halo margin: R + K * r (Sec 7.3).
+  step cone_margin(read_radius: i32, horizon_k: i32, stencil_radius: i32) -> i32 {
+    read_radius + horizon_k * stencil_radius
+  }
+
+  // Two isotropic cones of equal margin are strictly disjoint when Chebyshev
+  // center separation exceeds 2 * margin.
+  step cones_disjoint(dx: i32, dy: i32, dz: i32, margin: i32) -> i32 {
+    let dist = max(abs(dx), max(abs(dy), abs(dz)));
+    if dist > 2 * margin { 1 } else { 0 }
+  }
+
+  // S6 / S10 conserved reservoir transfer step (single tick):
+  // returns exact accepted transfer amount clamped by request, source, and free capacity.
+  step reservoir_transfer(req: i32, source: i32, level: i32, capacity: i32) -> i32 {
+    let room = max(0, capacity - level);
+    clamp(req, 0, min(max(0, source), room))
+  }
+
+  // S10 / Sec 7.4.1 Round-2 recursive macro jump eligibility:
+  // returns 1 iff `k` alternating `(q1, q2)` pairs fit in source, capacity, and
+  // stay strictly below `stop_limit` (so no FirstStop occurs inside the jump).
+  step macro_pair_admissible(k: i32, q1: i32, q2: i32, source: i32, level: i32,
+                             capacity: i32, stop_limit: i32) -> i32 {
+    let total = k * (q1 + q2);
+    if k >= 0 && q1 >= 0 && q2 >= 0 && total <= source &&
+       level + total <= capacity && level + total < stop_limit {
+      1
+    } else {
+      0
+    }
+  }
+
+  // S10 / Sec 7.4.1 closed-form level after `k` admissible alternating `(q1, q2)` pairs.
+  step macro_pair_level(k: i32, q1: i32, q2: i32, level: i32) -> i32 {
+    level + k * (q1 + q2)
+  }
+
+  // S10 / Sec 7.4.1 closed-form source after `k` admissible alternating `(q1, q2)` pairs.
+  step macro_pair_source(k: i32, q1: i32, q2: i32, source: i32) -> i32 {
+    source - k * (q1 + q2)
+  }
+
+  // S6 FirstStop consecutive-run seam combiner (S6):
+  // Given left block `(len_l, pre_l, suf_l, max_l)` and right block `(len_r, pre_r, suf_r, max_r)`,
+  // compute combined maximum consecutive positive run across the seam `suf_l + pre_r`.
+  step run_combine_max(max_l: i32, suf_l: i32, pre_r: i32, max_r: i32) -> i32 {
+    max(max(max_l, max_r), suf_l + pre_r)
+  }
+
+  step run_combine_prefix(len_l: i32, pre_l: i32, pre_r: i32) -> i32 {
+    if pre_l == len_l { len_l + pre_r } else { pre_l }
+  }
+
+  step run_combine_suffix(len_r: i32, suf_l: i32, suf_r: i32) -> i32 {
+    if suf_r == len_r { suf_l + len_r } else { suf_r }
+  }
+
+  // Returns 1 iff a consecutive-tick detector threshold `limit` is crossed
+  // across the seam of two locally clean blocks (`suf_l + pre_r >= limit`).
+  step run_seam_crosses(suf_l: i32, pre_r: i32, limit: i32) -> i32 {
+    if suf_l + pre_r >= limit { 1 } else { 0 }
+  }
+
+  // Exact 1-based offset inside the right block where a seam crossing completes
+  // (`limit - suf_l`), assuming `suf_l < limit` and `suf_l + pre_r >= limit`.
+  step run_seam_offset(suf_l: i32, limit: i32) -> i32 {
+    max(1, limit - suf_l)
+  }
+}
