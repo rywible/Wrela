@@ -21,6 +21,7 @@ pub use wrela_abi as abi;
 pub use wrela_abi::{CartridgeManifest, Field, ProbeEvaluator, Vec3Fix16};
 mod cartridge;
 pub use cartridge::ModuleCache;
+pub mod archipelago;
 pub mod hashlife_dag;
 pub mod landauer_godel;
 pub mod lightcone_sched;

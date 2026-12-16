@@ -1,0 +1,56 @@
+// Phase 44 (Sec 7.5 / S4 / G4): Pure integer zero-telepathy HubConvergence
+// archipelago transit accounting, strictly-once receipt admission, authorized
+// boundary payload filtering, and public-only H0/H1 sheaf curation.
+// Zero floats; zero private-mind access; pure ASCII.
+module HubConvergence {
+  // Deterministic physical transit energy cost for distance and payload mass.
+  step transit_cost(distance: i32, payload_units: i32) -> i32 {
+    max(1, distance) + ((max(0, payload_units) * max(1, distance)) >> 4)
+  }
+
+  // Returns 1 iff sender inventory covers both physical cargo and transit cost.
+  step can_dispatch(inventory: i32, cargo: i32, cost: i32) -> i32 {
+    if cargo >= 0 && cost >= 0 && inventory >= cargo + cost { 1 } else { 0 }
+  }
+
+  // Atomic departure debit preserving nonnegativity.
+  step debit_departure(inventory: i32, cargo: i32, cost: i32) -> i32 {
+    if can_dispatch(inventory, cargo, cost) == 1 { inventory - cargo - cost } else { inventory }
+  }
+
+  // Exact arrival credit once receipt is admitted.
+  step credit_arrival(inventory: i32, cargo: i32, admitted: i32) -> i32 {
+    if admitted == 1 && cargo >= 0 { inventory + cargo } else { inventory }
+  }
+
+  // Strictly-once monotonic sequence ticket admission (G4 / W3):
+  // admits iff seq == consumed + 1 and arrival tick due == now.
+  step receipt_admit(seq: i32, consumed: i32, due_tick: i32, now_tick: i32) -> i32 {
+    if seq == consumed + 1 && due_tick == now_tick { 1 } else { 0 }
+  }
+
+  step next_consumed(seq: i32, consumed: i32, due_tick: i32, now_tick: i32) -> i32 {
+    if receipt_admit(seq, consumed, due_tick, now_tick) == 1 { seq } else { consumed }
+  }
+
+  // Zero-telepathy boundary filter: exports ONLY an explicitly authorized public
+  // claim value; never accepts private mind state as an input.
+  step boundary_export_payload(public_claim: i32, authorized: i32) -> i32 {
+    if authorized == 1 { public_claim } else { 0 }
+  }
+
+  // Public H0/H1 sheaf diagnostic over three public WaveScroll claims:
+  // returns 0 iff all three agree (global H0 section), 1 iff an H1 obstruction exists.
+  step claim_agrees(a: i32, b: i32) -> i32 {
+    if a == b { 1 } else { 0 }
+  }
+
+  step sheaf_h1_obstruction(a: i32, b: i32, c: i32) -> i32 {
+    if a == b && b == c { 0 } else { 1 }
+  }
+
+  // Count independently verified public scrolls among four slots (0 or 1 flags).
+  step curate_verified_count(v0: i32, v1: i32, v2: i32, v3: i32) -> i32 {
+    clamp(v0, 0, 1) + clamp(v1, 0, 1) + clamp(v2, 0, 1) + clamp(v3, 0, 1)
+  }
+}
