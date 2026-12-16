@@ -6,6 +6,9 @@ import WrelaVerify.HistoryCommit
 import WrelaVerify.HistoryExchange
 import WrelaVerify.ProducerNoninterference
 import WrelaVerify.OrderedMemory
+import WrelaVerify.RegionPartition
+import WrelaVerify.DynamicDeltaFlux
+import WrelaVerify.WordRegionHistory
 import WrelaLang.DeclModule
 import WrelaIR.FilmPlan
 
@@ -470,6 +473,205 @@ private def orderedMemorySmoke : IO Unit := do
     "causal cost separation control"
   IO.println s!"S4 ordered memory certified (width={mShort.width} <= 481); 4 malformed EF frames and 3 S4 counterexamples verified."
 
+-- W1-W3 multi-region unique ownership, negative boundary adjacency, quadtree
+-- subface partition, global once-only exchange conservation, and subface round-trip.
+open RegionPartition in
+private def regionPartitionSmoke : IO Unit := do
+  -- 1. Negative-coordinate 3D unique ownership & +x/-x face adjacency at stride 16
+  let c : CellCoord := ⟨-1, -16, -17⟩
+  demand (ownerOf 16 c == ⟨-1, -1, -2⟩ && localOffset 16 c == (15, 0, 15))
+    "negative 3D page ownership mismatch"
+  let cNext : CellCoord := ⟨c.x + 1, c.y, c.z⟩
+  demand (ownerOf 16 cNext == ⟨0, -1, -2⟩ && localOffset 16 cNext == (0, 0, 15))
+    "3D +x boundary face neighbor mismatch"
+  -- 2. 2D quadtree coarse-to-fine partition at stride k = 8 on coarse page (-1, -1)
+  let mut hits := 0
+  for xi in [:16] do
+    for yi in [:16] do
+      let x : Int := -16 + xi
+      let y : Int := -16 + yi
+      let matching := [(0, 0), (0, 1), (1, 0), (1, 1)].filter fun (bx, by_) =>
+        8 * (-2 + bx) ≤ x && x < 8 * (-2 + bx + 1) &&
+        8 * (-2 + by_) ≤ y && y < 8 * (-2 + by_ + 1)
+      demand (matching.length == 1) s!"quadtree partition non-unique at ({x},{y})"
+      hits := hits + 1
+  demand (hits == 256) "quadtree coverage count mismatch"
+  -- 3. Multi-region network conservation, cross-lane isolation, stale & duplicate rejection
+  let net0 : RegionNetwork := ⟨[⟨3, 7, 12, 21, 4, 2⟩, ⟨5, 10, 8, 5, 0, 20⟩, ⟨2, 4, 6, 10, 3, 1⟩]⟩
+  let total0 := netTotal net0
+  let acts : List NetAction := [
+    ⟨0, .offer 100⟩,
+    ⟨0, .receive 2 7⟩,     -- stale key on lane 0
+    ⟨0, .receive 3 7⟩,     -- valid receipt on lane 0
+    ⟨0, .receive 3 7⟩,     -- duplicate receipt on lane 0 (must be no-op)
+    ⟨2, .receive 2 4⟩,     -- valid receipt on lane 2
+    ⟨99, .offer 50⟩        -- out-of-range lane index (no-op)
+  ]
+  let cur0 : Cursor RegionNetwork Nat String String := ⟨⟨net0, 0, []⟩, [], []⟩
+  let pol : Policy RegionNetwork Nat String String := ⟨fun _ _ => none, fun n _ _ => (n + 1, [])⟩
+  let out := advance pol stepNet cur0 acts
+  demand (check ⟨pol, stepNet, cur0, acts, out⟩ &&
+          netTotal out.state.world == total0 &&
+          out.state.world.lanes[1]? == net0.lanes[1]?)
+    "multi-region network conservation or cross-lane isolation failed"
+  let afterOnce := stepNet (stepNet net0 ⟨0, .offer 100⟩) ⟨0, .receive 3 7⟩
+  let afterDup := stepNet afterOnce ⟨0, .receive 3 7⟩
+  demand (afterDup == afterOnce) "duplicate multi-region receipt was not idempotent"
+  -- Negative control: forged network total must fail History.check
+  let forgedNet : RegionNetwork := ⟨[⟨3, 7, 12, 22, 4, 2⟩, ⟨5, 10, 8, 5, 0, 20⟩, ⟨2, 4, 6, 10, 3, 1⟩]⟩
+  let forgedOut := { out with state := { out.state with world := forgedNet } }
+  demand (!check ⟨pol, stepNet, cur0, acts, forgedOut⟩) "accepted forged network state"
+  -- 4. Parent-to-subface encoding round-trip & coarse restriction separation
+  let q1 : RegionExchange.Quad := ⟨2, 0, 7, 1⟩
+  let q2 : RegionExchange.Quad := ⟨10, 0, 0, 0⟩
+  demand (decodeQuad true (encodeQuad true q1) == q1 &&
+          decodeQuad false (encodeQuad false q1) == q1 &&
+          RegionExchange.restrict q1 == RegionExchange.restrict q2 && q1.c != q2.c)
+    "subface refinement round-trip or separation failed"
+  IO.println s!"W1-W3 region partition & once-only network certified (netTotal={total0}, 256/256 quadtree cells unique)."
+
+-- W4 dynamic-occluder DeltaFlux exactness over multi-tick changing doors + fixed-face failure control.
+open DynamicDeltaFlux in
+private def dynamicDeltaFluxSmoke : IO Unit := do
+  -- 4-cell hall (0=lamp, 1=corridor, 2=study, 3=vault) with dynamic doors
+  let hallFaces (d01 d12 d23 : Bool) : DeltaFlux.Faces (Fin 4) := fun c dir =>
+    match c.val, dir.val with
+    | 1, 0 => if d01 then some 0 else none
+    | 0, 1 => if d01 then some 1 else none
+    | 2, 0 => if d12 then some 1 else none
+    | 1, 1 => if d12 then some 2 else none
+    | 3, 0 => if d23 then some 2 else none
+    | 2, 1 => if d23 then some 3 else none
+    | _, _ => none
+  let schedule : Nat → DeltaFlux.Faces (Fin 4)
+    | 0 => hallFaces false false false
+    | 1 => hallFaces true false false
+    | 2 => hallFaces true true false
+    | 3 => hallFaces false true false
+    | 4 => hallFaces true true false
+    | _ => hallFaces true true true
+  let emit : Nat → DeltaFlux.Field (Fin 4) → DeltaFlux.Field (Fin 4) := fun t light c =>
+    if c.val == 0 then 100 + Int.ofNat (t * 25) else (light c) / 2
+  let mut dyn := dynamicComplete (schedule 0) (fun c => if c.val == 0 then 100 else 0)
+  let mut refPkt : DeltaFlux.Field (Fin 4) := fun c => if c.val == 0 then 100 else 0
+  for t in [:5] do
+    let gNext := schedule (t + 1)
+    -- Untouched cell 3 must have zero topoDelta when d23 did not change (t < 4)
+    if t < 4 then
+      demand (topoDelta dyn.faces gNext dyn.packet 3 == 0) s!"nonzero topoDelta on untouched cell at t={t}"
+    dyn := dynamicAdvance emit t gNext dyn
+    refPkt := emit t (DeltaFlux.gather (schedule t) refPkt)
+    let refLight := DeltaFlux.gather gNext refPkt
+    for ci in ([0, 1, 2, 3] : List (Fin 4)) do
+      demand (dyn.packet ci == refPkt ci && dyn.light ci == refLight ci)
+        s!"dynamic DeltaFlux mismatch at t={t+1} cell={ci.val}"
+  -- Sliding-door positive witness + fixed-face failure negative control
+  let init := dynamicComplete (doorFaces false) (lampEmit 0 (fun _ => 0))
+  let dyn1 := dynamicAdvance lampEmit 0 (doorFaces true) init
+  let naive1 := DeltaFlux.advance (doorFaces true) lampEmit 0 ⟨init.packet, init.light⟩
+  let exact1 := DeltaFlux.gather (doorFaces true) (lampEmit 0 init.light)
+  demand (init.light true == 0 && dyn1.light true == 100 && dyn1.light true == exact1 true &&
+          naive1.light true == 0 && naive1.light true != exact1 true)
+    "sliding-door dynamic vs fixed-face control failed"
+  IO.println "W4 dynamic-occluder DeltaFlux certified across 5 changing-door ticks; fixed-face failure confirmed."
+
+-- S1 / C3.3-4 live `.wordRegions` cartridge refinement across paced TimeBridge.play,
+-- changing input channel frames, ScheduledPar + decoded AuditWasm parity, FirstStop,
+-- and fail-closed divergence negative control.
+private def wordRegionsSource : String := "world RegionPulse {
+  index Host = fin(1);
+  index Cell = fin(8);
+  clock fast = @1x;
+  channel pulse[cap: 4] : i32 @input;
+  field inbox[Host] : i32 = 0;
+  field src[Cell] : idx<Host> = 0;
+  field energy[Cell] : i32 = 10;
+  field ceiling[Cell] : i32 = 25;
+  dynamics ingest @fast (locality: 0, rewind: none) {
+    pop incoming = pulse;
+    for h: Host { store inbox[h] = incoming; }
+  }
+  dynamics step_cells @fast (locality: 0, rewind: none) {
+    for i: Cell {
+      let next = energy[i] + inbox[src[i]];
+      store energy[i] = if next > ceiling[i] { ceiling[i] } else { next };
+    }
+  }
+}"
+
+open TimeBridge in
+private def wordRegionsHistorySmoke : IO Unit := do
+  let srcBytes := wordRegionsSource.toUTF8
+  let .ok tp := ExecutionPlan.checkSource srcBytes
+    | throw (IO.userError "wordRegions checkSource")
+  let some lay := buildSoaLayout tp | throw (IO.userError "wordRegions layout")
+  let .ok plan := ExecutionPlan.build tp lay | throw (IO.userError "wordRegions build")
+  demand (plan.route == .wordRegions && !plan.regions.isEmpty)
+    s!"expected .wordRegions route with nonempty regions (got {plan.regions.length} regions)"
+  let some sched := plan.executable? | throw (IO.userError "wordRegions missing schedule")
+  let some code := WrelaBackends.decodeAuditWasmV2 (WrelaBackends.encodeWasmV2 plan.wasm)
+    | throw (IO.userError "wordRegions decode wasm")
+  let some wgsl := WrelaBackends.decodeWgslText (WrelaBackends.emitWgslText plan.shader)
+    | throw (IO.userError "wordRegions decode wgsl")
+  demand (sched.references.isEmpty && code == plan.wasm && wgsl == plan.shader &&
+          WrelaBackends.WordCode.Interval.verified plan.wasm plan.shader plan.regions &&
+          plan.regions.all (fun r => r.blocks.all (fun b => WrelaIR.LaneCheck.check r.ops.toArray b)))
+    "wordRegions artifact, lane-check, interval, or zero-delegation certificate failed"
+  let m0 := initDeclMem tp lay
+  let pulseCh ← ch lay "pulse"
+  let frameOf := fun (v : Int) => (channelPush [] lay m0 pulseCh (.intV v)).input
+  let law : Law := ⟨0, 1000000, 1, 50000, 50000, 0, 0, 0, 1, ⟨0, 1⟩⟩
+  let s0 := initial law one
+  let f1 : TimeFrame := ⟨50000, 50000, 65536, 0, .realtime, 0⟩
+  let g1 : TimeFrame := ⟨51000, 0, 65536, 0, .pausedResume, 1000⟩
+  let f2 : TimeFrame := ⟨101000, 50000, 65536, 0, .realtime, 0⟩
+  let f3 : TimeFrame := ⟨151000, 50000, 65536, 0, .realtime, 0⟩
+  let f4 : TimeFrame := ⟨201000, 50000, 65536, 0, .realtime, 0⟩
+  let s1 := advance law s0 f1
+  let some sr := resume law s1 50000 g1 | throw (IO.userError "wordRegions pause")
+  let s2 := advance law sr f2
+  let s3 := advance law s2 f3
+  let s4 := advance law s3 f4
+  -- Changing input tape: +5 (energy=15), +9 (energy=24), +4 (clamped to 25 -> STOP), +12 (sealed!)
+  let events : List Event := [
+    .step ⟨f1, s1, false⟩ (frameOf 5),
+    .gap 50000 g1,
+    .step ⟨f2, s2, false⟩ (frameOf 9),
+    .step ⟨f3, s3, false⟩ (frameOf 4),
+    .step ⟨f4, s4, false⟩ (frameOf 12)
+  ]
+  let frames := tape events
+  let some (playedMs, lastClk) := play (fun x => (evalDeclStep tp lay x).1) law s0 m0 events
+    | throw (IO.userError "wordRegions TimeBridge.play failed")
+  demand (lastClk.ticks == 4 && lastClk.gaps == 1000) "wordRegions clock mismatch"
+  let .ok checkedMs := checkCommitTrace tp lay sched code plan.loopBudget m0 frames
+    | throw (IO.userError "wordRegions checkCommitTrace failed")
+  demand (checkedMs == playedMs && checkedMs.length == 4) "wordRegions trace mismatch"
+  let energies := checkedMs.map (fun w => readColU32 lay w "field.energy" 0)
+  demand (energies == [15, 24, 25, 25]) s!"unexpected wordRegions energies {energies}"
+  -- Earliest mandatory stop monitor over FrameObs: stop as soon as energy[0] hits cap 25
+  let readEnergyObs := fun (obs : FrameObs) =>
+    let tmp : Mem := { m0 with state := obs.1, input := obs.2.1, output := obs.2.2 }
+    readColU32 lay tmp "field.energy" 0
+  let obsPol : Policy FrameObs Nat String String := {
+    check := fun _ _ => none
+    observe := fun n _ obs => (n + 1, if readEnergyObs obs >= 25 then ["cap-hit"] else [])
+  }
+  let cur0 : Cursor Mem Nat String String := ⟨⟨m0, 0, []⟩, [], []⟩
+  let specPol := pull ExecutionPlan.observation obsPol
+  let res := advance specPol (load (fun x => (evalDeclStep tp lay x).1)) cur0 frames
+  let projRes := FirstStop.inspect (accept obsPol) (project ExecutionPlan.observation cur0)
+    (checkedMs.map ExecutionPlan.observation)
+  demand (res.seenRev.length == 3 && res.reasons == [.inr "cap-hit"] &&
+          projRes.seenRev.length == 3 && projRes.reasons == [.inr "cap-hit"])
+    "wordRegions FirstStop earliest stop or projection mismatch"
+  -- Negative control: corrupted AuditWasm binary must be rejected by checkCommitTrace
+  let badCode : WrelaBackends.WasmModV2 := { code with body := [] }
+  match checkCommitTrace tp lay sched badCode plan.loopBudget m0 frames with
+  | .error (.divergence "AuditWasm" _ _) => pure ()
+  | _ => throw (IO.userError "wordRegions checkCommitTrace failed to reject corrupted AuditWasm")
+  IO.println s!"S1/C3.3-4 live .wordRegions certified ({plan.regions.length} regions, 4 paced changing-input ticks, earliest stop at tick 3, corrupted Wasm rejected)."
+
 def main (args : List String) : IO Unit := do
   if args.head? == some "--evidence" then
     demand (args.contains "transfer" || args.contains "influence") "empty witness request"
@@ -491,5 +693,8 @@ def main (args : List String) : IO Unit := do
   rejected src
   producerNoninterference
   orderedMemorySmoke
+  regionPartitionSmoke
+  dynamicDeltaFluxSmoke
+  wordRegionsHistorySmoke
   transfer
   subfaces (args != ["quick"])
