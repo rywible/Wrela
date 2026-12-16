@@ -1,0 +1,498 @@
+// Rule #214 Graduation Showcase: MillFrontier.Wrela ("The Second Visit to the Mill").
+// Graduated from temporary Rust prototype into a checked Wrela cartridge compiled through
+// ParIR -> AuditWasm -> Wasmtime -> WGSL -> 2-step SRAM WGSL with strict BlanketScope
+// isolation (`privateHistory: true`), SDF ridge/shutter geometry, exact water/grain/energy
+// conservation laws, reversible actuator valves, zero-MI DistractorChime, and unpowered
+// WaveScroll persistence (`Know__passive_persist_glyph`). Zero floats, zero telepathy.
+import "std/mill_hydraulics.Wrela" as Mill;
+import "std/knowledge.Wrela" as Know;
+import "std/library_3d.Wrela" as Lib3D;
+
+world MillFrontier {
+  index Agent = fin(1);
+  index Site = fin(1);
+  clock fast = @1x;
+
+  // External configuration & raw embodied action channels (zero cause-named actions!).
+  // env_config (latched once at tick 0 initialization):
+  //   bits  0..15 = pair_seed
+  //   bit      16 = hidden_cause (0=RestrictedInletGate, 1=LowUpstreamSupply)
+  //   bit      17 = shuttered_upstream (0=informative open gauge, 1=stone-shuttered control)
+  //   bits 18..29 = initial_energy_override (0 => default 2000 mJ; else val - 1 mJ)
+  channel env_config[cap: 4] : i32 @input;
+  // actor_cmd:
+  //   0     = Rest (1 mJ)
+  //   1..6  = StepToward(Station 0..5)
+  //   7     = InspectLocal (3 mJ)
+  //   8     = ToggleActuator(0) (6 mJ iff d <= 500)
+  //   9     = ToggleActuator(1) (6 mJ iff d <= 500)
+  //   10    = ReadScroll (2 mJ iff at WaveScrollShelf, d <= 500)
+  //   11    = InscribeScroll (5 mJ iff at WaveScrollShelf, d <= 500)
+  channel actor_cmd[cap: 4] : i32 @input;
+  channel actor_payload[cap: 4] : i32 @input;
+
+  // Latched command & world configuration (evaluator/world side, NEVER read inside blanket!).
+  field initialized[Site] : i32 = 0 @world;
+  field world_tick[Site] : i32 = 0 @world;
+  field pair_seed[Site] : i32 = 0 @world;
+  field hidden_cause[Site] : i32 = 0 @world;
+  field upstream_info_enabled[Site] : i32 = 1 @world;
+  field slot0_is_bypass[Site] : i32 = 0 @world;
+  field cfg_latched[Agent] : i32 = 0 @world;
+  field cmd_latched[Agent] : i32 = 0 @world;
+  field payload_latched[Agent] : i32 = 0 @world;
+  field agent_site[Agent] : idx<Site> = 0 @world;
+  field site_agent[Site] : idx<Agent> = 0 @world;
+
+  // --- Conserved Physical Water Pools (exact sum == 12,000 quanta) ---
+  field main_spring_stock[Site] : i32 = 7496 @world;
+  field aux_spring_stock[Site] : i32 = 4000 @world;
+  field headpond_water[Site] : i32 = 480 @world;
+  field channel_water[Site] : i32 = 8 @world;
+  field race_water[Site] : i32 = 16 @world;
+  field tailrace_water[Site] : i32 = 0 @world;
+  field spillway_water[Site] : i32 = 0 @world;
+
+  // --- Reversible Physical Actuators & Downstream Workshop Material State ---
+  field actuator_tog0[Site] : i32 = 0 @world;
+  field actuator_tog1[Site] : i32 = 0 @world;
+  field last_gate_flow[Site] : i32 = 8 @world;
+  field wheel_rpm_q8[Site] : i32 = 256 @world;
+  field grain_hopper_g[Site] : i32 = 4000 @world;
+  field flour_milled_g[Site] : i32 = 0 @world;
+  field scroll_word[Site] : i32 = 0 @world;
+  field scroll_intact[Site] : i32 = 1 @world;
+  field pending_shift_hp[Site] : i32 = 0 @world;
+  field pending_main_in[Site] : i32 = 0 @world;
+  field pending_aux_in[Site] : i32 = 0 @world;
+  field pending_spill[Site] : i32 = 0 @world;
+  field pending_q_gate[Site] : i32 = 0 @world;
+  field pending_to_race[Site] : i32 = 0 @world;
+  field pending_drain[Site] : i32 = 0 @world;
+
+  // --- Embodied Resident Physical Pose & Conserved Energy Ledger ---
+  field pos_x[Agent] : i32 = 0 @world;
+  field pos_z[Agent] : i32 = 0 @world;
+  field energy_reserve_mj[Agent] : i32 = 0 @world;
+  field energy_mj[Agent] : i32 = 2000 @world;
+  field heat_mj[Agent] : i32 = 0 @world;
+  field acoustic_mj[Agent] : i32 = 0 @world;
+  field pending_hold_e[Agent] : i32 = 0 @world;
+  field pending_spent_mj[Agent] : i32 = 0 @world;
+  field pending_ac_mj[Agent] : i32 = 0 @world;
+  field last_inspect_req[Agent] : i32 = 0 @world;
+  field last_read_req[Agent] : i32 = 0 @world;
+  field last_executed[Agent] : i32 = 0 @world;
+  field last_spent_mj[Agent] : i32 = 0 @world;
+  field ridge_eye[Agent] : vec3<fix16> = 0 @world;
+  field ridge_los_hit[Agent] : fix16 = 0 @world;
+  field ridge_luma[Agent] : fiber8<i16> = 0 @world;
+  field ridge_clear[Agent] : i32 = 0 @world;
+
+  // --- Strictly Permitted BlanketScope Observation Packet (@sensorium) ---
+  // Lanes 0..7   = optical_8d[0..7]
+  // Lanes 8..15  = acoustic_8d[0..7]
+  // Lanes 16..19 = tactile_4d[0..3]
+  // Lanes 20..23 = local_marker[0..3]
+  field obs_packet[Agent] : leech24 = 0 @sensorium;
+  field obs_tick[Agent] : i32 = 0 @sensorium;
+  field obs_pos_x[Agent] : i32 = 0 @sensorium;
+  field obs_pos_z[Agent] : i32 = 0 @sensorium;
+  field obs_nearest[Agent] : i32 = 0 @sensorium;
+  field obs_at_station[Agent] : i32 = 0 @sensorium;
+  field obs_energy_mj[Agent] : i32 = 2000 @sensorium;
+  field obs_mill_rpm_q8[Agent] : i32 = 256 @sensorium;
+  field obs_flour_g[Agent] : i32 = 0 @sensorium;
+  field obs_scroll_word[Agent] : i32 = 0 @sensorium;
+  field obs_scroll_valid[Agent] : i32 = 0 @sensorium;
+  field obs_action_executed[Agent] : i32 = 0 @sensorium;
+  field obs_energy_spent_mj[Agent] : i32 = 0 @sensorium;
+
+  // --- Private Resident Cognitive State (@mind + @actuator, mutated strictly inside blanket(a)) ---
+  field mind_obs_digest[Agent] : i32 = 0 @mind;
+  field mind_rpm_ema[Agent] : i32 = 256 @mind;
+  field mind_upstream_cue[Agent] : i32 = 0 @mind;
+  field mind_scroll_seen[Agent] : i32 = 0 @mind;
+  field mind_ticks_seen[Agent] : i32 = 0 @mind;
+  field mind_intent_cmd[Agent] : i32 = 0 @actuator;
+
+  // Physical SDF geometry: opaque stone ridge occluding UpstreamHeadpond + workshop WaveScroll shelf.
+  shape mill_terrain(p: vec3<fix16>) -> fix16 {
+    let ridge = box(2048, 256, 32) @ move(0, 0, 224);
+    let shelf = box(48, 96, 16) @ move(0, 0, -96);
+    let backstop = box(2048, 256, 32) @ move(0, 0, 512);
+    eval(ridge | shelf | backstop, p);
+  }
+
+  // 1a. Sample raw input channels into same-lane Agent latches (pure input consumer).
+  dynamics ingest_inputs @fast (locality: 0, rewind: none) {
+    pop cfg = env_config;
+    pop cmd = actor_cmd;
+    pop pay = actor_payload;
+    for a: Agent {
+      store cfg_latched[a] = cfg;
+      store cmd_latched[a] = cmd;
+      store payload_latched[a] = pay;
+    }
+  }
+
+  // 1b. Latch tick-0 site hydraulic configuration (water balances move strictly in account_water).
+  dynamics init_site @fast (locality: 0, rewind: none) {
+    for st: Site {
+      let a = site_agent[st];
+      let cfg = cfg_latched[a];
+      let start = world_tick[st] == 0;
+      let seed = if start { cfg & 65535 } else { pair_seed[st] };
+      let cause = if start { (cfg >> 16) & 1 } else { hidden_cause[st] };
+      let info_on = if start { if ((cfg >> 17) & 1) == 0 { 1 } else { 0 } } else { upstream_info_enabled[st] };
+      let shift_hp = if start && cause == 1 {
+        clamp(Mill__headpond_high_cap() - Mill__headpond_low_init(), 0, headpond_water[st])
+      } else { 0 };
+      store pair_seed[st] = seed;
+      store hidden_cause[st] = cause;
+      store upstream_info_enabled[st] = info_on;
+      store slot0_is_bypass[st] = if start { Mill__slot0_is_bypass(seed) } else { slot0_is_bypass[st] };
+      store pending_shift_hp[st] = shift_hp;
+      store initialized[st] = 1;
+    }
+  }
+
+  // 2. Execute raw embodied action, reach checks, and stage exact energy transfers.
+  dynamics step_body @fast (locality: 0, rewind: none) {
+    for a: Agent {
+      let st = agent_site[a];
+      let start = world_tick[st] == 0;
+      let cfg = cfg_latched[a];
+      let seed = pair_seed[st];
+      let cmd = cmd_latched[a];
+      let cx = if start { Mill__mill_x(seed) } else { pos_x[a] };
+      let cz = if start { Mill__mill_z(seed) } else { pos_z[a] };
+      let e_ovr = (cfg >> 18) & 4095;
+      let held_e = if start && e_ovr > 0 {
+        clamp(energy_mj[a] - (e_ovr - 1), 0, energy_mj[a])
+      } else { 0 };
+      let cur_e = energy_mj[a] - held_e;
+
+      let is_rest = cmd == 0;
+      let is_move = cmd >= 1 && cmd <= 6;
+      let is_inspect = cmd == 7;
+      let is_tog0 = cmd == 8;
+      let is_tog1 = cmd == 9;
+      let is_read = cmd == 10;
+      let is_write = cmd == 11;
+
+      let tgt_st = clamp(cmd - 1, 0, 5);
+      let tx = Mill__station_x(seed, tgt_st);
+      let tz = Mill__station_z(seed, tgt_st);
+      let dx = if is_move { Mill__step_dx(cx, tx) } else { 0 };
+      let dz = if is_move { Mill__step_dz(cx, cz, tx, tz) } else { 0 };
+      let m_cost = if is_move { Mill__move_cost_mj(dx, dz) } else { 0 };
+
+      let d_act0 = Mill__manhattan2(cx, cz, Mill__act0_x(seed), Mill__act0_z(seed));
+      let d_act1 = Mill__manhattan2(cx, cz, Mill__act1_x(seed), Mill__act1_z(seed));
+      let d_shelf = Mill__manhattan2(cx, cz, Mill__shelf_x(seed), Mill__shelf_z(seed));
+
+      let req_cost = if is_rest { 1 } else {
+        if is_move { m_cost } else {
+          if is_inspect { 3 } else {
+            if is_tog0 && d_act0 <= 500 { 6 } else {
+              if is_tog1 && d_act1 <= 500 { 6 } else {
+                if is_read && d_shelf <= 500 { 2 } else {
+                  if is_write && d_shelf <= 500 { 5 } else { 0 }
+                }
+              }
+            }
+          }
+        }
+      };
+      let valid_op = is_rest || is_move || is_inspect ||
+                     (is_tog0 && d_act0 <= 500) || (is_tog1 && d_act1 <= 500) ||
+                     (is_read && d_shelf <= 500) || (is_write && d_shelf <= 500);
+      let can_pay = valid_op && req_cost > 0 && cur_e >= req_cost;
+      let spent = clamp(if can_pay { req_cost } else { 0 }, 0, cur_e);
+      let ac_share = if can_pay && (is_tog0 || is_tog1) { 1 } else { 0 };
+      let next_x = if can_pay && is_move { cx + dx } else { cx };
+      let next_z = if can_pay && is_move { cz + dz } else { cz };
+      store pos_x[a] = next_x;
+      store pos_z[a] = next_z;
+      store pending_hold_e[a] = held_e;
+      store pending_spent_mj[a] = spent;
+      store pending_ac_mj[a] = ac_share;
+      store last_inspect_req[a] = if can_pay && is_inspect { 1 } else { 0 };
+      store last_read_req[a] = if can_pay && is_read { 1 } else { 0 };
+      store last_executed[a] = if can_pay { 1 } else { 0 };
+      store last_spent_mj[a] = spent;
+
+      // SDF raymarch against physical stone ridge geometry (inline vec3, ParIR/SRAM-safe).
+      let rz_ridge = Mill__ridge_z(seed);
+      let rx = clamp((next_x - Mill__mill_x(seed)) >> 4, -512, 512);
+      let rz = if next_z > rz_ridge {
+        clamp(272 + ((next_z - rz_ridge) >> 5), 272, 430)
+      } else {
+        clamp(160 - ((rz_ridge - next_z) >> 5), -64, 160)
+      };
+      let hit = sdf_raymarch(mill_terrain, vec3(to_fix16(rx), 0, to_fix16(rz)), vec3(0, 0, 256), 32);
+      store ridge_eye[a] = vec3(to_fix16(rx), 0, to_fix16(rz));
+      store ridge_los_hit[a] = hit;
+      store ridge_clear[a] = if rz + to_i32(hit) >= 440 { 1 } else { 0 };
+    }
+  }
+
+  // 2a. Statically proved conserved energy debit/credit ledger (wrela prove --v2).
+  dynamics account_energy @fast (locality: 0, rewind: none) {
+    for a: Agent {
+      let held_e = clamp(pending_hold_e[a], 0, energy_mj[a]);
+      store energy_mj[a] = energy_mj[a] - held_e;
+      store energy_reserve_mj[a] = energy_reserve_mj[a] + held_e;
+      let spent = clamp(pending_spent_mj[a], 0, energy_mj[a]);
+      store energy_mj[a] = energy_mj[a] - spent;
+      store heat_mj[a] = heat_mj[a] + spent;
+      let ac = clamp(pending_ac_mj[a], 0, heat_mj[a]);
+      store heat_mj[a] = heat_mj[a] - ac;
+      store acoustic_mj[a] = acoustic_mj[a] + ac;
+    }
+  }
+
+  // 2b. Dedicated SDF optical luma pass over physical stone ridge geometry.
+  dynamics optics @fast (locality: 0, rewind: none) {
+    for a: Agent {
+      store ridge_luma[a] = sdf_luma8(mill_terrain, ridge_eye[a], vec3(0, 0, 256), 0);
+    }
+  }
+
+  // 3a. Apply physical actuator toggles, passive WaveScroll persistence, and stage hydraulic flows.
+  dynamics prep_hydraulics @fast (locality: 0, rewind: none) {
+    for st: Site {
+      let a = site_agent[st];
+      let exec_ok = last_executed[a] == 1;
+      let cmd = cmd_latched[a];
+      let tog0_next = if exec_ok && cmd == 8 { 1 - actuator_tog0[st] } else { actuator_tog0[st] };
+      let tog1_next = if exec_ok && cmd == 9 { 1 - actuator_tog1[st] } else { actuator_tog1[st] };
+      let scroll_next = if exec_ok && cmd == 11 { payload_latched[a] } else { scroll_word[st] };
+      let scroll_persisted = Know__passive_persist_glyph(scroll_next, 0, scroll_intact[st]);
+
+      let gate_open = Mill__effective_gate_open(hidden_cause[st], slot0_is_bypass[st], tog0_next, tog1_next);
+      let bypass_open = Mill__effective_bypass_open(slot0_is_bypass[st], tog0_next, tog1_next);
+
+      let shift_hp = clamp(pending_shift_hp[st], 0, headpond_water[st]);
+      let hp0 = headpond_water[st] - shift_hp;
+      let main0 = main_spring_stock[st] + shift_hp;
+
+      let main_rate = if hidden_cause[st] == 0 { Mill__restored_flow_quanta() } else { Mill__low_flow_quanta() };
+      let main_in = clamp(main_rate, 0, main0);
+      let hp1 = hp0 + main_in;
+
+      let aux_in = clamp(if bypass_open { Mill__aux_weir_rate_quanta() } else { 0 }, 0, aux_spring_stock[st]);
+      let hp2 = hp1 + aux_in;
+
+      let hp_cap = Mill__headpond_high_cap();
+      let spill = clamp(hp2 - hp_cap, 0, hp2);
+      let hp3 = hp2 - spill;
+
+      let q_gate = clamp(Mill__step_gate_flow(gate_open, hp3), 0, hp3);
+      let ch1 = channel_water[st] + q_gate;
+      let to_race = clamp(q_gate, 0, ch1);
+      let rc1 = race_water[st] + to_race;
+      let target_rc = min(to_race * 2, Mill__race_target_cap());
+      let drain = clamp(rc1 - target_rc, 0, rc1);
+
+      store actuator_tog0[st] = tog0_next;
+      store actuator_tog1[st] = tog1_next;
+      store scroll_word[st] = scroll_persisted;
+      store pending_main_in[st] = main_in;
+      store pending_aux_in[st] = aux_in;
+      store pending_spill[st] = spill;
+      store pending_q_gate[st] = q_gate;
+      store pending_to_race[st] = to_race;
+      store pending_drain[st] = drain;
+      store last_gate_flow[st] = q_gate;
+      store wheel_rpm_q8[st] = Mill__wheel_rpm_q8(q_gate);
+      store world_tick[st] = (world_tick[st] + 1) & 1073741823;
+    }
+  }
+
+  // 3b. Statically proved conserved water debit/credit ledger (wrela prove --v2).
+  dynamics account_water @fast (locality: 0, rewind: none) {
+    for st: Site {
+      let shift_hp = clamp(pending_shift_hp[st], 0, headpond_water[st]);
+      store headpond_water[st] = headpond_water[st] - shift_hp;
+      store main_spring_stock[st] = main_spring_stock[st] + shift_hp;
+      let main_in = clamp(pending_main_in[st], 0, main_spring_stock[st]);
+      store main_spring_stock[st] = main_spring_stock[st] - main_in;
+      store headpond_water[st] = headpond_water[st] + main_in;
+      let aux_in = clamp(pending_aux_in[st], 0, aux_spring_stock[st]);
+      store aux_spring_stock[st] = aux_spring_stock[st] - aux_in;
+      store headpond_water[st] = headpond_water[st] + aux_in;
+      let spill = clamp(pending_spill[st], 0, headpond_water[st]);
+      store headpond_water[st] = headpond_water[st] - spill;
+      store spillway_water[st] = spillway_water[st] + spill;
+      let q_gate = clamp(pending_q_gate[st], 0, headpond_water[st]);
+      store headpond_water[st] = headpond_water[st] - q_gate;
+      store channel_water[st] = channel_water[st] + q_gate;
+      let to_race = clamp(pending_to_race[st], 0, channel_water[st]);
+      store channel_water[st] = channel_water[st] - to_race;
+      store race_water[st] = race_water[st] + to_race;
+      let drain = clamp(pending_drain[st], 0, race_water[st]);
+      store race_water[st] = race_water[st] - drain;
+      store tailrace_water[st] = tailrace_water[st] + drain;
+    }
+  }
+
+  // 3c. Statically proved conserved grain -> flour debit/credit ledger (wrela prove --v2).
+  dynamics account_grain @fast (locality: 0, rewind: none) {
+    for st: Site {
+      let milled = clamp(pending_q_gate[st] >> 1, 0, grain_hopper_g[st]);
+      store grain_hopper_g[st] = grain_hopper_g[st] - milled;
+      store flour_milled_g[st] = flour_milled_g[st] + milled;
+    }
+  }
+
+  // 4. Deliver strictly permitted BlanketScope observations (ZERO cause/mechanism leakage!).
+  dynamics deliver @fast (locality: 0, rewind: none) {
+    for a: Agent {
+      let st = agent_site[a];
+      let seed = pair_seed[st];
+      let tick = world_tick[st];
+      let px = pos_x[a];
+      let pz = pos_z[a];
+      let n_st = Mill__nearest_station_id(seed, px, pz);
+      let n_dist = Mill__nearest_station_dist(seed, px, pz);
+      let at_st = n_dist <= 500;
+      let near_m = Mill__near_mill(seed, px, pz);
+      let near_d = Mill__near_distractor(seed, px, pz);
+      let up_los = Mill__has_upstream_los(seed, px, pz) && ridge_clear[a] == 1;
+      let info_on = upstream_info_enabled[st] != 0;
+      let ins_req = last_inspect_req[a] == 1;
+      let rd_req = last_read_req[a] == 1;
+      let exec_ok = last_executed[a] == 1;
+
+      let rpm = wheel_rpm_q8[st];
+      let q_flow = last_gate_flow[st];
+      let rpm_band = rpm >> 2;
+      let d_word = Mill__distractor_word(seed, tick);
+      let d0 = d_word & 255;
+      let d1 = (d_word >> 8) & 255;
+      let d2 = (d_word >> 16) & 255;
+      let d3 = (d_word >> 23) & 255;
+
+      // Optical channels 0..7
+      let opt0 = if near_m { 200 + rpm_band } else { 120 };
+      let opt1 = if near_m { 160 + q_flow * 4 } else { 120 };
+      let gate_open = Mill__effective_gate_open(hidden_cause[st], slot0_is_bypass[st], actuator_tog0[st], actuator_tog1[st]);
+      let depth_mm = clamp(headpond_water[st] * 2, 0, 1200);
+      let turb = if !gate_open && headpond_water[st] >= 300 { 420 } else { 90 };
+      let opt2 = if up_los {
+        if info_on { if ins_req { depth_mm } else { depth_mm >> 1 } }
+        else { if ins_req { 150 } else { 120 } }
+      } else { 120 };
+      let opt3 = if up_los {
+        if info_on { if ins_req { if gate_open { 640 } else { 180 } } else { 120 } }
+        else { if ins_req { 150 } else { 120 } }
+      } else { 120 };
+      let opt4 = if near_d { 300 + d0 } else { 120 };
+      let opt5 = if near_d { 300 + d1 } else { 120 };
+      let opt6 = if near_d { 300 + d2 } else { 120 };
+      let opt7 = if near_d { 300 + d3 } else { 120 };
+
+      // Acoustic channels 0..7
+      let ac0 = if near_m { 40 + rpm_band } else { 20 };
+      let ac1 = if near_m { 30 + q_flow * 3 } else { 20 };
+      let ac2 = if up_los {
+        if info_on { if ins_req { turb } else { turb >> 1 } }
+        else { if ins_req { 60 } else { 20 } }
+      } else { 20 };
+      let ac3 = if up_los {
+        if info_on { if ins_req { depth_mm / 3 } else { 20 } }
+        else { if ins_req { 60 } else { 20 } }
+      } else { 20 };
+      let ac4 = if near_d { 200 + ((d0 * 3) & 255) } else { 20 };
+      let ac5 = if near_d { 200 + ((d1 * 3) & 255) } else { 20 };
+      let ac6 = if near_d { 200 + ((d2 * 3) & 255) } else { 20 };
+      let ac7 = if near_d { 200 + ((d3 * 3) & 255) } else { 20 };
+
+      // Tactile channels 0..3 (reflects ONLY observable handle latch position & wheel vibration!)
+      let tac0 = if at_st { 1 } else { 0 };
+      let tac1 = if up_los && ins_req {
+        if info_on { turb >> 1 } else { 30 }
+      } else {
+        if at_st && n_st == 0 { rpm >> 3 } else { 0 }
+      };
+      let tac2 = if at_st {
+        if n_st == 1 { actuator_tog0[st] } else { if n_st == 2 { actuator_tog1[st] } else { 0 } }
+      } else { 0 };
+      let tac3 = if at_st && (n_st == 1 || n_st == 2) { 128 } else { 0 };
+
+      // Local station surface marker (cause-independent).
+      let mk0 = if at_st { Mill__station_marker(seed, n_st, 0) } else { 0 };
+      let mk1 = if at_st { Mill__station_marker(seed, n_st, 1) } else { 0 };
+      let mk2 = if at_st { Mill__station_marker(seed, n_st, 2) } else { 0 };
+      let mk3 = if at_st { Mill__station_marker(seed, n_st, 3) } else { 0 };
+
+      // Physical WaveScroll / ShelfBrick read strictly gated by Lib3D__shelf_brick_read_8d
+      // (open Zone 0 volume 0, license_ok=1, eval_unlocked=0, optical_zoom=1 on ReadScroll, cheb <= 4).
+      let s_valid = rd_req && exec_ok && at_st && n_st == 3;
+      let emitted_scroll = Lib3D__shelf_brick_read_8d(
+        scroll_word[st], 0, 1, 0, if s_valid { 1 } else { 0 }, 0, 0, 0, 0);
+
+      store obs_packet[a] = pack24(
+        lo16(opt0), lo16(opt1), lo16(opt2), lo16(opt3),
+        lo16(opt4), lo16(opt5), lo16(opt6), lo16(opt7),
+        lo16(ac0), lo16(ac1), lo16(ac2), lo16(ac3),
+        lo16(ac4), lo16(ac5), lo16(ac6), lo16(ac7),
+        lo16(tac0), lo16(tac1), lo16(tac2), lo16(tac3),
+        lo16(mk0), lo16(mk1), lo16(mk2), lo16(mk3));
+      store obs_tick[a] = tick;
+      store obs_pos_x[a] = px;
+      store obs_pos_z[a] = pz;
+      store obs_nearest[a] = n_st;
+      store obs_at_station[a] = if at_st { 1 } else { 0 };
+      store obs_energy_mj[a] = energy_mj[a];
+      store obs_mill_rpm_q8[a] = if near_m { rpm } else { 0 };
+      store obs_flour_g[a] = if near_m { flour_milled_g[st] } else { 0 };
+      store obs_scroll_word[a] = emitted_scroll;
+      store obs_scroll_valid[a] = if s_valid { 1 } else { 0 };
+      store obs_action_executed[a] = if exec_ok { 1 } else { 0 };
+      store obs_energy_spent_mj[a] = last_spent_mj[a];
+    }
+  }
+
+  // 5. Private resident cognition strictly inside BlanketScope (reads ONLY @sensorium + @mind).
+  dynamics policy @fast blanket(a) (locality: 0, rewind: none) {
+    for a: Agent {
+      let pkt = obs_packet[a];
+      let o2 = lane24(pkt, 2);
+      let o3 = lane24(pkt, 3);
+      let a2 = lane24(pkt, 10);
+      let o4 = lane24(pkt, 4);
+      let rpm = obs_mill_rpm_q8[a];
+      let scr = obs_scroll_word[a];
+      let mix = ((mind_obs_digest[a] * 31) ^ (o2 + (o3 << 4) + (a2 << 8) + o4 + rpm + scr)) & 2147483647;
+      let next_cue = if o2 != 120 || a2 != 20 { (o2 << 10) | clamp(a2, 0, 1023) } else { mind_upstream_cue[a] };
+      store mind_obs_digest[a] = mix;
+      store mind_rpm_ema[a] = if rpm > 0 { (mind_rpm_ema[a] + rpm) >> 1 } else { mind_rpm_ema[a] };
+      store mind_upstream_cue[a] = next_cue;
+      store mind_scroll_seen[a] = if obs_scroll_valid[a] != 0 { scr } else { mind_scroll_seen[a] };
+      store mind_ticks_seen[a] = mind_ticks_seen[a] + 1;
+      store mind_intent_cmd[a] = if next_cue == 0 { 6 } else { if rpm < 512 { 8 } else { 0 } };
+    }
+  }
+
+  // --- Exact Nonnegative Conservation Laws (statically proved via wrela prove --v2) ---
+  law mill_water_closed {
+    reduce(+, 0, for st: Site =>
+      main_spring_stock[st] + aux_spring_stock[st] + headpond_water[st] +
+      channel_water[st] + race_water[st] + tailrace_water[st] + spillway_water[st]) == 12000;
+  }
+
+  law mill_grain_closed {
+    reduce(+, 0, for st: Site => grain_hopper_g[st] + flour_milled_g[st]) == 4000;
+  }
+
+  law mill_energy_closed {
+    reduce(+, 0, for a: Agent =>
+      energy_mj[a] + energy_reserve_mj[a] + heat_mj[a] + acoustic_mj[a]) == 2000;
+  }
+
+  probe downstream_flow @fast { reduce(+, 0, for st: Site => last_gate_flow[st]); }
+  probe total_flour @fast { reduce(+, 0, for st: Site => flour_milled_g[st]); }
+}
