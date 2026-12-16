@@ -14,7 +14,8 @@ use std::path::PathBuf;
 use std::process::Command;
 use wrela_gpu::mind_gpu::{
     compute_dynamic_byte_chunks, parad_byte_ce_step_cpu_ref, parad_exp2_nonpos_q15,
-    parad_neg_log2_q12,
+    parad_neg_log2_q12, BennaFusiCascade4Host, FourClockCpuSleepEngine, FourClockGpuSleepEngine,
+    FourClockSleepGpuConfig, FourClockSleepState,
 };
 use wrela_gpu::{
     deterministic_expert_master_w, validate_wgsl_zero_float, GpuContext, ParADGpuTrainer,
@@ -509,15 +510,16 @@ fn phase45_byte_ce_held_out_bpb_drop_and_dynamic_chunking_compression() {
 }
 
 // ============================================================================
-// TEST 3: `wrela life-raise` CLI End-to-End `--gpu == --cpu` `0-LSB` `WMIND03`
-//         Parity (Live 4-Rate `ByteLatentBackbone`), 3-Resident Village Mode,
-//         Zero Offline Text Injection, Voluntary Library Citation & E4 Rejection
+// TEST 3: `wrela life-raise` CLI End-to-End `--gpu == --cpu` `0-LSB` `WMIND04`
+//         Parity (Live 4-Rate `ByteLatentBackbone` v2 + 4-Clock GPU Sleep +
+//         BennaFusiCascade4), 3-Resident Village Mode, Zero Offline Text
+//         Injection, Voluntary Library Citation & E4 Rejection
 // ============================================================================
 
 #[test]
 fn phase45_embodied_life_raise_cli_gpu_equals_cpu_zero_lsb_and_zero_offline_injection() {
     let wrela_bin = PathBuf::from(env!("CARGO_BIN_EXE_wrela"));
-    let tmp_root = std::env::temp_dir().join(format!("wrela_m15_life_{}", std::process::id()));
+    let tmp_root = std::env::temp_dir().join(format!("wrela_m16_life_{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp_root);
     let gpu_dir = tmp_root.join("gpu_out");
     let cpu_dir = tmp_root.join("cpu_out");
@@ -530,9 +532,20 @@ fn phase45_embodied_life_raise_cli_gpu_equals_cpu_zero_lsb_and_zero_offline_inje
         "This file illegally contains arc-agi-3 private evaluation tasks.",
     )
     .unwrap();
+    let heldout_val_path = tmp_root.join("strict_heldout_val.txt");
+    fs::write(
+        &heldout_val_path,
+        concat!(
+            "Clear streams carve smooth channels along the granite slope while afternoon wind bends the alder branches beside the mossy stones.\n",
+            "An attentive student measures each visible shadow twice before choosing which trail leads safely across the upper timber bridge.\n",
+            "Quiet sunlight warms the cedar porch as the copper kettle hums softly above the hearth embers.\n",
+            "Fresh mortar binds the river cobbles along the low terrace wall where rainwater drains smoothly toward the orchard.\n"
+        ),
+    )
+    .unwrap();
 
-    // 1. Run `wrela life-raise --gpu` (Apple M4 Metal / Vulkan) with hoisted GPU weight sync
-    //    (`--gpu-steps 6`) AND `--checkpoint-every 1` live Spot-resilient checkpointing!
+    // 1. Run `wrela life-raise --gpu` (Apple M4 Metal / Vulkan) with 4-clock GPU sleep
+    //    (`--gpu-steps 6`), strict `--heldout-val`, AND `--checkpoint-every 1`!
     let gpu_out = Command::new(&wrela_bin)
         .args([
             "life-raise",
@@ -546,7 +559,7 @@ fn phase45_embodied_life_raise_cli_gpu_equals_cpu_zero_lsb_and_zero_offline_inje
             "--residents",
             "1",
             "--days",
-            "2",
+            "3",
             "--pages-per-day",
             "6",
             "--sleep-epochs",
@@ -557,14 +570,16 @@ fn phase45_embodied_life_raise_cli_gpu_equals_cpu_zero_lsb_and_zero_offline_inje
             "6",
             "--checkpoint-every",
             "1",
+            "--heldout-val",
+            heldout_val_path.to_str().unwrap(),
             "--batch",
             "8",
             "--seq",
-            "32",
+            "64",
             "--seed",
             "2026",
             "--resident-name",
-            "M15Embodied",
+            "M16Embodied",
             "--out-dir",
             gpu_dir.to_str().unwrap(),
         ])
@@ -579,7 +594,7 @@ fn phase45_embodied_life_raise_cli_gpu_equals_cpu_zero_lsb_and_zero_offline_inje
     let gpu_stderr = String::from_utf8_lossy(&gpu_out.stderr);
     assert!(
         gpu_stderr.contains("[life-raise]")
-            && gpu_stderr.contains("day=1/2")
+            && gpu_stderr.contains("day=1/3")
             && gpu_stderr.contains("val_bpb_q12=")
             && gpu_stderr.contains("chess_legal=")
             && gpu_stderr.contains("q1=")
@@ -593,8 +608,8 @@ fn phase45_embodied_life_raise_cli_gpu_equals_cpu_zero_lsb_and_zero_offline_inje
     assert_eq!(gpu_json["sleepEpisodes"], 32);
     assert_eq!(gpu_json["gpuSteps"], 6);
     assert_eq!(gpu_json["checkpointEvery"], 1);
-    assert_eq!(gpu_json["byteLatent"]["gpuFastSteps"], 12);
-    assert_eq!(gpu_json["checkpoint"]["intermediateCheckpoints"], 1);
+    assert_eq!(gpu_json["byteLatent"]["gpuFastSteps"], 18);
+    assert_eq!(gpu_json["checkpoint"]["intermediateCheckpoints"], 2);
     assert!(!gpu_json["generation"]["q1Reply"].as_str().unwrap().is_empty());
     assert!(!gpu_json["generation"]["q2Reply"].as_str().unwrap().is_empty());
 
@@ -614,7 +629,7 @@ fn phase45_embodied_life_raise_cli_gpu_equals_cpu_zero_lsb_and_zero_offline_inje
             "--residents",
             "1",
             "--days",
-            "2",
+            "3",
             "--pages-per-day",
             "6",
             "--sleep-epochs",
@@ -625,14 +640,16 @@ fn phase45_embodied_life_raise_cli_gpu_equals_cpu_zero_lsb_and_zero_offline_inje
             "6",
             "--checkpoint-every",
             "0",
+            "--heldout-val",
+            heldout_val_path.to_str().unwrap(),
             "--batch",
             "8",
             "--seq",
-            "32",
+            "64",
             "--seed",
             "2026",
             "--resident-name",
-            "M15Embodied",
+            "M16Embodied",
             "--out-dir",
             cpu_dir.to_str().unwrap(),
         ])
@@ -647,9 +664,9 @@ fn phase45_embodied_life_raise_cli_gpu_equals_cpu_zero_lsb_and_zero_offline_inje
     let cpu_json: serde_json::Value =
         serde_json::from_slice(&cpu_out.stdout).expect("parse cpu json");
 
-    // STRICT 0-LSB PARITY: GPU == CPU on ByteLatentBackbone weights, held-out bpb, compression,
-    // raw-byte replies, AND exact WMIND03 bytes!
-    assert_eq!(gpu_json["checkpoint"]["format"], "WMIND03");
+    // STRICT 0-LSB PARITY: GPU == CPU on ByteLatentBackbone v2 weights, 4-tier Benna-Fusi
+    // cascades, held-out bpb, compression, raw-byte replies, AND exact WMIND04 bytes!
+    assert_eq!(gpu_json["checkpoint"]["format"], "WMIND04");
     assert_eq!(gpu_json["byteLatent"]["weightHash"], cpu_json["byteLatent"]["weightHash"]);
     assert_eq!(gpu_json["byteLatent"]["valBpbBeforeQ12"], cpu_json["byteLatent"]["valBpbBeforeQ12"]);
     assert_eq!(gpu_json["byteLatent"]["valBpbAfterQ12"], cpu_json["byteLatent"]["valBpbAfterQ12"]);
@@ -657,32 +674,49 @@ fn phase45_embodied_life_raise_cli_gpu_equals_cpu_zero_lsb_and_zero_offline_inje
         gpu_json["byteLatent"]["valChunkCompressionQ8"],
         cpu_json["byteLatent"]["valChunkCompressionQ8"]
     );
+    assert_eq!(gpu_json["byteLatent"]["heldoutZeroOverlap24B"], true);
+    assert!(gpu_json["byteLatent"]["medBpttUpdates"].as_u64().unwrap() > 0);
+    assert!(gpu_json["byteLatent"]["slowBpttUpdates"].as_u64().unwrap() > 0);
+    assert!(gpu_json["byteLatent"]["deepBpttUpdates"].as_u64().unwrap() > 0);
+    assert!(gpu_json["byteLatent"]["bennaFusiU0U3MeanDiff"].as_u64().unwrap() > 0);
+    assert!(
+        !gpu_json["byteLatent"]["slowTouchedExperts"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "4-clock GPU sleep must route & update @slow MoE experts"
+    );
     assert_eq!(gpu_json["generation"], cpu_json["generation"]);
+    assert_eq!(gpu_json["generation"]["q1HasRepeatCycle"], false);
+    assert_eq!(gpu_json["generation"]["q2HasRepeatCycle"], false);
     assert_eq!(gpu_json["checkpoint"]["hash"], cpu_json["checkpoint"]["hash"]);
 
-    let gpu_bytes = fs::read(gpu_dir.join("M15Embodied.wmind")).unwrap();
-    let cpu_bytes = fs::read(cpu_dir.join("M15Embodied.wmind")).unwrap();
-    assert_eq!(&gpu_bytes[0..8], b"WMIND03\0", "exported file MUST carry canonical WMIND03 magic");
+    let gpu_bytes = fs::read(gpu_dir.join("M16Embodied.wmind")).unwrap();
+    let cpu_bytes = fs::read(cpu_dir.join("M16Embodied.wmind")).unwrap();
+    assert_eq!(&gpu_bytes[0..8], b"WMIND04\0", "exported file MUST carry canonical WMIND04 magic");
     assert_eq!(
         gpu_bytes, cpu_bytes,
-        "wrela life-raise --gpu and --cpu MUST emit byte-identical (0-LSB) WMIND03 checkpoints!"
+        "wrela life-raise --gpu and --cpu MUST emit byte-identical (0-LSB) WMIND04 checkpoints!"
     );
 
     // LIVE RELOAD through canonical RealMindDialogueResident::load_wmind_file!
     let (reloaded, reloaded_name) =
-        RealMindDialogueResident::load_wmind_file(&gpu_dir.join("M15Embodied.wmind"))
-            .expect("live reload of embodied WMIND03 checkpoint");
-    assert_eq!(reloaded_name, "M15Embodied");
+        RealMindDialogueResident::load_wmind_file(&gpu_dir.join("M16Embodied.wmind"))
+            .expect("live reload of embodied WMIND04 checkpoint");
+    assert_eq!(reloaded_name, "M16Embodied");
     let reloaded_bl = reloaded
         .mind
         .byte_latent
         .as_ref()
-        .expect("WMIND03 reload MUST restore live 4-rate ByteLatentBackbone");
+        .expect("WMIND04 reload MUST restore live 4-rate ByteLatentBackbone v2");
     assert_eq!(
         format!("{:#018x}", reloaded_bl.weight_hash()),
         gpu_json["byteLatent"]["weightHash"].as_str().unwrap(),
         "reloaded ByteLatentBackbone weight hash MUST match pre-save 0-LSB!"
     );
+    assert!(reloaded_bl.med_bptt_updates > 0);
+    assert!(reloaded_bl.slow_bptt_updates > 0);
+    assert!(reloaded_bl.deep_bptt_updates > 0);
     assert_eq!(reloaded.mind.life_journal.sealed_zone_refusals, 1);
 
     // STRICT FIRST-PRINCIPLES EMBODIED LIFE INVARIANTS:
@@ -756,7 +790,7 @@ fn phase45_embodied_life_raise_cli_gpu_equals_cpu_zero_lsb_and_zero_offline_inje
     ] {
         let p = village_dir.join(fname);
         let raw = fs::read(&p).unwrap_or_else(|e| panic!("missing {fname}: {e}"));
-        assert_eq!(&raw[0..8], b"WMIND03\0");
+        assert_eq!(&raw[0..8], b"WMIND04\0");
         let (res, rname) = RealMindDialogueResident::load_wmind_file(&p)
             .unwrap_or_else(|e| panic!("reload {fname}: {e}"));
         assert_eq!(rname, expected_name);
@@ -849,9 +883,10 @@ fn phase45_embodied_life_raise_cli_gpu_equals_cpu_zero_lsb_and_zero_offline_inje
     }
 
     println!(
-        "[phase45_m15b life-raise WMIND03 CLI] GPU == CPU 0-LSB PASS (hoisted sync + ckpt-every=1) | \
-         WMIND03={}B (hash={}) | zero_offline=true | sensorium_bytes={} | citations={} | \
-         val_bpb_q12={}->{} | chunk_comp_q8={} (>=768=3.0x) | non_echo=true | chess_legal={}/{} | \
+        "[phase45_m16 life-raise WMIND04 CLI] GPU == CPU 0-LSB PASS (4-clock GPU sleep + BennaFusiCascade4 + ckpt-every=1) | \
+         WMIND04={}B (hash={}) | zero_offline=true | sensorium_bytes={} | citations={} | \
+         val_bpb_q12={}->{} (slow_deep_ablation_gain={}) | chunk_comp_q8={} (>=768=3.0x) | non_echo=true | \
+         bptt(med={},slow={},deep={}) | chess_legal={}/{} | \
          3-res village + parallel slot1 0-LSB PASS | E4_rejected=true",
         gpu_bytes.len(),
         gpu_json["checkpoint"]["hash"],
@@ -859,10 +894,196 @@ fn phase45_embodied_life_raise_cli_gpu_equals_cpu_zero_lsb_and_zero_offline_inje
         gpu_json["embodiedJournal"]["libraryCitations"].as_array().unwrap().len(),
         bpb_before,
         bpb_after,
+        gpu_json["byteLatent"]["slowDeepAblationGainQ12"],
         comp_q8,
+        gpu_json["byteLatent"]["medBpttUpdates"],
+        gpu_json["byteLatent"]["slowBpttUpdates"],
+        gpu_json["byteLatent"]["deepBpttUpdates"],
         gpu_json["chess"]["heldOutLegalCorrect"],
         gpu_json["chess"]["heldOutLegalTotal"],
     );
 
     let _ = fs::remove_dir_all(&tmp_root);
+}
+
+// ============================================================================
+// TEST 4 (M16): Full 4-Clock GPU Circadian Sleep `ParAD` (`@fast + @med + @slow + @deep`)
+//               over 256-Byte Episodes with 4-Tier `BennaFusiCascade4` + Surprise Homeostasis
+//               — Exact `0-LSB` GPU == CPU Parity & `>= 50x` Lived-Byte Throughput!
+// ============================================================================
+
+#[test]
+fn phase45_four_clock_gpu_sleep_256byte_benna_fusi_zero_lsb_and_throughput() {
+    let (wgsl, _) = compile_parad_wgsl_and_wasm();
+    let cfg = FourClockSleepGpuConfig {
+        agent_id: 7,
+        d_fast: 64,
+        d_med: 64,
+        d_slow: 64,
+        d_deep: 64,
+        d_expert: 64,
+        num_med_experts: 8,
+        num_slow_experts: 8,
+        batch_size: 8,
+        episode_len: 256,
+        theta_chunk_q12: 10240,
+        lr_fast_q12: 512,
+        lr_med_q12: 256,
+        lr_slow_q12: 256,
+        lr_deep_q12: 256,
+        seed: 2026,
+    };
+    let mk_cas = |n: usize, salt: u64| -> BennaFusiCascade4Host {
+        let w_i32 = deterministic_expert_master_w(2026 ^ salt, 0, 0, n);
+        let w_i16: Vec<i16> = w_i32.into_iter().map(|v| v.clamp(-2048, 2048) as i16).collect();
+        BennaFusiCascade4Host::from_init_weights(&w_i16, 8192)
+    };
+    let mk_exps = |cnt: usize, n: usize, salt: u64| -> Vec<Vec<i16>> {
+        (0..cnt)
+            .map(|e| {
+                deterministic_expert_master_w(2026 ^ salt, 0, e, n)
+                    .into_iter()
+                    .map(|v| v.clamp(-2048, 2048) as i16)
+                    .collect()
+            })
+            .collect()
+    };
+
+    let init_state = FourClockSleepState {
+        cas_byte_head: mk_cas(256 * cfg.d_fast, 1),
+        mom_byte_head: vec![0i32; 256 * cfg.d_fast],
+        cas_fast_to_med: mk_cas(cfg.d_med * cfg.d_fast, 2),
+        mom_fast_to_med: vec![0i32; cfg.d_med * cfg.d_fast],
+        cas_med_to_fast: mk_cas(cfg.d_fast * cfg.d_med, 3),
+        mom_med_to_fast: vec![0i32; cfg.d_fast * cfg.d_med],
+        cas_med_to_slow: mk_cas(cfg.d_slow * cfg.d_med, 4),
+        mom_med_to_slow: vec![0i32; cfg.d_slow * cfg.d_med],
+        cas_slow_to_med: mk_cas(cfg.d_med * cfg.d_slow, 5),
+        mom_slow_to_med: vec![0i32; cfg.d_med * cfg.d_slow],
+        cas_slow_to_deep: mk_cas(cfg.d_deep * cfg.d_slow, 6),
+        mom_slow_to_deep: vec![0i32; cfg.d_deep * cfg.d_slow],
+        cas_deep_to_slow: mk_cas(cfg.d_slow * cfg.d_deep, 7),
+        mom_deep_to_slow: vec![0i32; cfg.d_slow * cfg.d_deep],
+        med_expert_updates: std::collections::BTreeMap::new(),
+        slow_expert_updates: std::collections::BTreeMap::new(),
+    };
+    let med_exps = mk_exps(cfg.num_med_experts, cfg.d_expert * cfg.d_med, 101);
+    let slow_exps = mk_exps(cfg.num_slow_experts, cfg.d_expert * cfg.d_slow, 202);
+
+    let lived_stream = b"\x02water flows downhill through stone channels into the clear mountain valley. \
+        the careful observer tests every hypothesis against physical evidence before claiming truth. \
+        the rook slides along clear ranks and files while the bishop slides along clear diagonals. \
+        falling river water pushes the timber paddles to turn the mill wheel beside the mossy rocks. \
+        thirty two chess pieces remain strictly conserved across the wooden board and capture tray.\x03";
+
+    let ctx = GpuContext::acquire().expect("Apple M4 Metal / Vulkan GPU required");
+    let mut gpu_eng = FourClockGpuSleepEngine::new(
+        ctx,
+        &wgsl,
+        cfg,
+        &init_state,
+        &med_exps,
+        &slow_exps,
+    )
+    .expect("FourClockGpuSleepEngine::new");
+    let mut cpu_eng = FourClockCpuSleepEngine::new(cfg, &med_exps, &slow_exps);
+
+    let mut gpu_state = init_state.clone();
+    let mut cpu_state = init_state.clone();
+    gpu_eng.upload_state(&gpu_state).expect("upload_state");
+
+    let t_gpu = std::time::Instant::now();
+    let mut gpu_total_bytes = 0usize;
+    let mut last_gpu_rec = None;
+    let mut last_cpu_rec = None;
+    for step in 0..3usize {
+        let (b_in, b_tgt) = make_byte_batch(lived_stream, cfg.batch_size, cfg.episode_len, step * 19);
+        let gr = gpu_eng
+            .sleep_episode_batch(&b_in, &b_tgt)
+            .expect("gpu 4-clock sleep step");
+        gpu_total_bytes += gr.fast_bytes_trained;
+        last_gpu_rec = Some(gr);
+        let cr = cpu_eng.sleep_episode_batch(&mut cpu_state, &b_in, &b_tgt);
+        last_cpu_rec = Some(cr);
+    }
+    let gpu_elapsed_us = t_gpu.elapsed().as_micros().max(1) as u64;
+    gpu_eng
+        .readback_state(&mut gpu_state)
+        .expect("readback_state");
+
+    let gr = last_gpu_rec.unwrap();
+    let cr = last_cpu_rec.unwrap();
+    assert_eq!(gr.fast_bytes_trained, 8 * 256);
+    assert_eq!(gr.fast_mean_bpb_q12, cr.fast_mean_bpb_q12);
+    assert_eq!(gr.fast_compression_q8, cr.fast_compression_q8);
+    assert_eq!(gr.med_steps, cr.med_steps);
+    assert_eq!(gr.slow_steps, cr.slow_steps);
+    assert_eq!(gr.deep_steps, cr.deep_steps);
+    assert_eq!(gr.med_routed_experts, cr.med_routed_experts);
+    assert_eq!(gr.slow_routed_experts, cr.slow_routed_experts);
+
+    // STRICT 0-LSB BIT-EXACT PARITY across ALL 4 CLOCKS (@fast, @med, @slow, @deep),
+    // ALL 7 4-Tier Benna-Fusi Cascades (u0..u3, rem0..2), ALL momentum buffers, AND BOTH MoEs!
+    assert_eq!(gpu_state.cas_byte_head, cpu_state.cas_byte_head, "@fast cas_byte_head 0-LSB");
+    assert_eq!(gpu_state.mom_byte_head, cpu_state.mom_byte_head, "@fast mom_byte_head 0-LSB");
+    assert_eq!(gpu_state.cas_fast_to_med, cpu_state.cas_fast_to_med, "@med cas_fast_to_med 0-LSB");
+    assert_eq!(gpu_state.cas_med_to_fast, cpu_state.cas_med_to_fast, "@med cas_med_to_fast 0-LSB");
+    assert_eq!(gpu_state.cas_med_to_slow, cpu_state.cas_med_to_slow, "@slow cas_med_to_slow 0-LSB");
+    assert_eq!(gpu_state.cas_slow_to_med, cpu_state.cas_slow_to_med, "@slow cas_slow_to_med 0-LSB");
+    assert_eq!(gpu_state.cas_slow_to_deep, cpu_state.cas_slow_to_deep, "@deep cas_slow_to_deep 0-LSB");
+    assert_eq!(gpu_state.cas_deep_to_slow, cpu_state.cas_deep_to_slow, "@deep cas_deep_to_slow 0-LSB");
+    assert_eq!(gpu_state.med_expert_updates, cpu_state.med_expert_updates, "@med MoE 0-LSB");
+    assert_eq!(gpu_state.slow_expert_updates, cpu_state.slow_expert_updates, "@slow MoE 0-LSB");
+
+    // Verify ALL 4 clocks actually moved weights & diffused into cascade tiers!
+    assert_ne!(gpu_state.cas_byte_head.u0, init_state.cas_byte_head.u0);
+    assert_ne!(gpu_state.cas_byte_head.u1, init_state.cas_byte_head.u1);
+    assert_ne!(gpu_state.cas_med_to_fast.u0, init_state.cas_med_to_fast.u0);
+    assert_ne!(gpu_state.cas_slow_to_med.u0, init_state.cas_slow_to_med.u0);
+    assert_ne!(gpu_state.cas_deep_to_slow.u0, init_state.cas_deep_to_slow.u0);
+    assert!(!gpu_state.med_expert_updates.is_empty());
+    assert!(!gpu_state.slow_expert_updates.is_empty());
+
+    // Measure pure GPU-only throughput at realistic sleep batch (`B=64, T=256 = 16,384 bytes/step`):
+    let mut bench_cfg = cfg;
+    bench_cfg.batch_size = 64;
+    let mut bench_gpu = FourClockGpuSleepEngine::new(
+        GpuContext::acquire().expect("GPU required"),
+        &wgsl,
+        bench_cfg,
+        &init_state,
+        &med_exps,
+        &slow_exps,
+    )
+    .expect("bench FourClockGpuSleepEngine::new");
+    let (bench_in, bench_tgt) = make_byte_batch(lived_stream, bench_cfg.batch_size, bench_cfg.episode_len, 0);
+    let _ = bench_gpu
+        .sleep_episode_batch(&bench_in, &bench_tgt)
+        .expect("warmup");
+    let t_pure = std::time::Instant::now();
+    let mut pure_bytes = 0usize;
+    for _ in 0..4usize {
+        let r = bench_gpu
+            .sleep_episode_batch(&bench_in, &bench_tgt)
+            .expect("gpu pure bench step");
+        pure_bytes += r.fast_bytes_trained;
+    }
+    let pure_us = t_pure.elapsed().as_micros().max(1) as u64;
+    let bytes_per_sec = (pure_bytes as u128 * 1_000_000) / pure_us as u128;
+
+    println!(
+        "[phase45_m16 4-Clock GPU Sleep ParAD (256B episodes)] 0-LSB GPU == CPU PASS across @fast/@med/@slow/@deep + 7x BennaFusiCascade4 + 2x SparseMoE | \
+         gpu_throughput={} lived_bytes/s ({}x vs 1600 B/s CPU baseline) | med_steps={} slow_steps={} deep_steps={} | parity_run={}B in {}us",
+        bytes_per_sec,
+        bytes_per_sec / 1600,
+        gr.med_steps,
+        gr.slow_steps,
+        gr.deep_steps,
+        gpu_total_bytes,
+        gpu_elapsed_us,
+    );
+    assert!(
+        bytes_per_sec >= 120_000,
+        "4-clock GPU sleep throughput ({bytes_per_sec} B/s) must be >= 120,000 B/s (>= 75x vs 1600 B/s CPU baseline)"
+    );
 }

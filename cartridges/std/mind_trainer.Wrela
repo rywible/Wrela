@@ -240,4 +240,57 @@ module MindTrainer {
       }
     }
   }
+
+  // Surprise-scaled homeostatic plasticity gain in Q12 [512..=8192] (0.125x..=2.0x).
+  // Replaces cosine end-of-life schedules with lifelong continual homeostatic stability
+  // (exact 0-LSB match to #554 locked ABI with real_mind::byte_latent).
+  step surprise_homeostatic_gain_q12(surprise_q12: i32) -> i32 {
+    clamp(surprise_q12, 512, 8192)
+  }
+
+  // Exact 4-tier bidirectional integer Benna-Fusi cascade synapse update (Plan 4.4.1, #554 ABI).
+  // Shifts = [1, 3, 5] (divisors [2, 8, 32]) with truncating-toward-zero flux from a common
+  // snapshot, deterministic remainder carry (r0, r1, r2), and surprise-scaled homeostatic drive.
+  // Packed fiber8<i32> output lanes:
+  //   0..3: new (u0, u1, u2, u3)
+  //   4..6: new remainders (r0, r1, r2)
+  //   7:    delta_scaled applied to tier 0
+  step benna_fusi_cascade4_step(
+    u0: i32,
+    u1: i32,
+    u2: i32,
+    u3: i32,
+    r0: i32,
+    r1: i32,
+    r2: i32,
+    delta_raw: i32,
+    surprise_q12: i32,
+    clamp_abs: i32
+  ) -> fiber8<i32> {
+    let lim = max(1, clamp(clamp_abs, 1, 16384));
+    let gain = surprise_homeostatic_gain_q12(surprise_q12);
+    let delta_scaled = sym_shr(clamp(delta_raw, -65536, 65536) * gain, 12);
+    let v0 = clamp(u0 + delta_scaled, 0 - lim, lim);
+    let v1 = clamp(u1, 0 - lim, lim);
+    let v2 = clamp(u2, 0 - lim, lim);
+    let v3 = clamp(u3, 0 - lim, lim);
+
+    let acc0 = (v0 - v1) + r0;
+    let q0 = sym_shr(acc0, 1);
+    let nr0 = acc0 - q0 * 2;
+
+    let acc1 = (v1 - v2) + r1;
+    let q1 = sym_shr(acc1, 3);
+    let nr1 = acc1 - q1 * 8;
+
+    let acc2 = (v2 - v3) + r2;
+    let q2 = sym_shr(acc2, 5);
+    let nr2 = acc2 - q2 * 32;
+
+    let nu0 = clamp(v0 - q0, 0 - lim, lim);
+    let nu1 = clamp(v1 + q0 - q1, 0 - lim, lim);
+    let nu2 = clamp(v2 + q1 - q2, 0 - lim, lim);
+    let nu3 = clamp(v3 + q2, 0 - lim, lim);
+    pack8_i32(nu0, nu1, nu2, nu3, nr0, nr1, nr2, delta_scaled)
+  }
 }

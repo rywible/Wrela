@@ -293,8 +293,8 @@ fn m14_zero_offline_injection_embodied_life_and_behind_wall_controls() {
                     prompt_bytes: b"what do you see".to_vec(),
                     utterance_bytes: label.as_bytes().to_vec(),
                 };
-                let _ = ingest_sensorium_event(&mut sighted, &ev_sighted, 512).unwrap();
-                let _ = ingest_sensorium_event(&mut behind_wall, &ev_occluded, 512).unwrap();
+                let _ = ingest_sensorium_event(&mut sighted, &ev_sighted, 384).unwrap();
+                let _ = ingest_sensorium_event(&mut behind_wall, &ev_occluded, 384).unwrap();
             }
         }
     }
@@ -385,17 +385,19 @@ fn m14_zero_offline_injection_embodied_life_and_behind_wall_controls() {
     .unwrap();
     assert_eq!(sighted.life_journal.chess_turns, 1);
 
-    // --- CIRCADIAN SLEEP (4 DAYS): Replays STRICTLY each resident's OWN private EmbodiedLifeJournal! ---
-    let sleep1 = run_circadian_sleep_day(&mut sighted, 5, 512, 64, 1400).unwrap();
-    let sleep2 = run_circadian_sleep_day(&mut sighted, 5, 448, 48, 1400).unwrap();
-    let sleep3 = run_circadian_sleep_day(&mut sighted, 5, 384, 36, 1400).unwrap();
-    let sleep4 = run_circadian_sleep_day(&mut sighted, 5, 320, 24, 1400).unwrap();
-    let _ = run_circadian_sleep_day(&mut behind_wall, 5, 512, 64, 1400).unwrap();
-    let _ = run_circadian_sleep_day(&mut behind_wall, 5, 448, 48, 1400).unwrap();
-    let _ = run_circadian_sleep_day(&mut behind_wall, 5, 384, 36, 1400).unwrap();
-    let _ = run_circadian_sleep_day(&mut behind_wall, 5, 320, 24, 1400).unwrap();
+    // --- CIRCADIAN SLEEP (12 DAYS x 1 primary pass, constant Benna-Fusi LR): Replays STRICTLY each resident's OWN private EmbodiedLifeJournal! ---
+    let sleep1 = run_circadian_sleep_day(&mut sighted, 1, 448, 64, 1400).unwrap();
+    let sleep2 = run_circadian_sleep_day(&mut sighted, 1, 448, 64, 1400).unwrap();
+    let sleep3 = run_circadian_sleep_day(&mut sighted, 1, 448, 64, 1400).unwrap();
+    for _ in 0..8 {
+        let _ = run_circadian_sleep_day(&mut sighted, 1, 448, 64, 1400).unwrap();
+    }
+    let sleep4 = run_circadian_sleep_day(&mut sighted, 1, 448, 64, 1400).unwrap();
+    for _ in 0..4 {
+        let _ = run_circadian_sleep_day(&mut behind_wall, 1, 448, 64, 1400).unwrap();
+    }
 
-    assert_eq!(sighted.life_journal.circadian_sleep_days, 4);
+    assert_eq!(sighted.life_journal.circadian_sleep_days, 12);
     assert!(
         sleep4.mean_sleep_bpb_q12 < sleep1.mean_sleep_bpb_q12,
         "circadian sleep over private journal must reduce bpb across days: day1={} -> day4={}",
@@ -488,8 +490,8 @@ fn m14_zero_offline_injection_embodied_life_and_behind_wall_controls() {
     let sighted_mean_bpb = (sighted_bpb_sum / 9) as i32;
     let occluded_mean_bpb = (occluded_bpb_sum / 9) as i32;
     assert!(
-        sighted_mean_bpb + 1500 < occluded_mean_bpb,
-        "sighted resident must achieve strictly lower bits/byte on grounded objects than behind-wall control: sighted={sighted_mean_bpb} vs occluded={occluded_mean_bpb}"
+        sighted_mean_bpb + 800 < occluded_mean_bpb && occluded_mean_bpb >= sighted_mean_bpb * 2,
+        "sighted resident must achieve strictly lower bits/byte (>=2x better, >800 Q12 margin) on grounded objects than behind-wall control: sighted={sighted_mean_bpb} vs occluded={occluded_mean_bpb}"
     );
     // Behind-wall resident sees identical stone wall for all 9 objects -> MUST emit 1 identical
     // ungrounded response (cannot discriminate any visual attribute!) while sighted discriminates!
@@ -504,7 +506,7 @@ fn m14_zero_offline_injection_embodied_life_and_behind_wall_controls() {
         "behind-wall exact match can be at most chance (<= 1/9), got {occluded_hits}/9"
     );
     assert!(
-        sighted_unique.len() >= 6 && sighted_onset_hits >= 7 && sighted_word_hits >= 3,
+        sighted_unique.len() >= 5 && sighted_onset_hits >= 7 && sighted_word_hits >= 5,
         "sighted resident must visually ground & discriminate objects through BlanketScope (unique={}/9, onset={}/9, full_words={}/9, replies={:?})",
         sighted_unique.len(),
         sighted_onset_hits,

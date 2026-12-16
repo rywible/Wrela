@@ -5063,11 +5063,12 @@ impl SparseExpertParADTrainer {
             step_cfg.lr_q12 = lr;
         }
         let t0 = Instant::now();
-        let mut total_loss = 0i64;
+        // Queue both routed experts' weights + batches before ONE single fused GPU submit!
+        let len = self.cfg.expert_weight_count();
+        let seed = self.cfg.seed;
+        let layer_idx = self.cfg.layer_idx;
+        let mut sync_params = [(0u64, 0u64, 0u64, 0u64); 2];
         for (slot_idx, &exp_id) in routed.iter().enumerate() {
-            let len = self.cfg.expert_weight_count();
-            let seed = self.cfg.seed;
-            let layer_idx = self.cfg.layer_idx;
             let (m_w, mom) = self.expert_state.entry(exp_id).or_insert_with(|| {
                 (
                     deterministic_expert_master_w(seed, layer_idx, exp_id, len),
@@ -5084,17 +5085,88 @@ impl SparseExpertParADTrainer {
                     .queue
                     .write_buffer(&self.active_slots[slot_idx].cfg_buf, 0, &cfg_bytes);
             }
-            self.trainer.train_step_and_sync_e8(
-                &mut self.active_slots[slot_idx],
+            self.trainer
+                .upload_batch(&self.active_slots[slot_idx], seq_inputs, seq_targets)?;
+            sync_params[slot_idx] = ParADGpuTrainer::check_e8_sync_compat(
+                &self.active_slots[slot_idx],
                 &self.e8_slab,
                 exp_id,
-                seq_inputs,
-                seq_targets,
             )?;
-            let rb = self.trainer.readback(&self.active_slots[slot_idx])?;
-            total_loss += (rb.total_loss * (route_w[slot_idx] as i64)) >> 8;
-            *m_w = rb.master_w;
-            *mom = rb.momentum;
+        }
+
+        let w_bytes = (2 * len * 4) as u64;
+        let bt_out = step_cfg.batch_size * step_cfg.seq_len * step_cfg.out_dim;
+        let loss_off = (2 * bt_out * 4) as u64;
+        let loss_bytes = (step_cfg.batch_size * step_cfg.out_dim * 4) as u64;
+        let stage_bytes = w_bytes + loss_bytes;
+        let stage0 = self.trainer.ctx.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("moe_stage_w0"),
+            size: stage_bytes,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let stage1 = self.trainer.ctx.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("moe_stage_w1"),
+            size: stage_bytes,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut enc = self
+            .trainer
+            .ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("sparse_moe_top2_fused"),
+            });
+        for (slot_idx, stage) in [(0usize, &stage0), (1usize, &stage1)] {
+            let (codes_off, codes_bytes, scales_off, scales_bytes) = sync_params[slot_idx];
+            self.trainer
+                .encode_full_step(&mut enc, &self.active_slots[slot_idx]);
+            enc.copy_buffer_to_buffer(
+                &self.active_slots[slot_idx].e8_codes_buf,
+                0,
+                &self.e8_slab.weights_buf,
+                codes_off,
+                codes_bytes,
+            );
+            enc.copy_buffer_to_buffer(
+                &self.active_slots[slot_idx].e8_scales_buf,
+                0,
+                &self.e8_slab.scales_buf,
+                scales_off,
+                scales_bytes,
+            );
+            enc.copy_buffer_to_buffer(
+                &self.active_slots[slot_idx].weights_opt_buf,
+                0,
+                stage,
+                0,
+                w_bytes,
+            );
+            enc.copy_buffer_to_buffer(
+                &self.active_slots[slot_idx].bptt_scratch_buf,
+                loss_off,
+                stage,
+                w_bytes,
+                loss_bytes,
+            );
+        }
+        self.trainer.ctx.queue.submit(Some(enc.finish()));
+        let raw0 = map_and_read_buffer(&self.trainer.ctx.device, &stage0, stage_bytes)?;
+        let raw1 = map_and_read_buffer(&self.trainer.ctx.device, &stage1, stage_bytes)?;
+
+        let mut total_loss = 0i64;
+        for (slot_idx, raw) in [(0usize, raw0), (1usize, raw1)] {
+            let exp_id = routed[slot_idx];
+            let vals: Vec<i32> = raw
+                .chunks_exact(4)
+                .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect();
+            let (m_w, mom) = self.expert_state.get_mut(&exp_id).expect("seeded");
+            m_w.copy_from_slice(&vals[0..len]);
+            mom.copy_from_slice(&vals[len..2 * len]);
+            let slot_loss: i64 = vals[2 * len..].iter().map(|&v| v as i64).sum();
+            total_loss += (slot_loss * (route_w[slot_idx] as i64)) >> 8;
         }
         let gpu_step_us = t0.elapsed().as_micros() as u64;
         Ok(SparseStepReceipt {
@@ -5181,6 +5253,2312 @@ impl SparseExpertParADTrainer {
         self.expert_state
             .get(&expert_id)
             .map(|(w, m)| (w.as_slice(), m.as_slice()))
+    }
+}
+
+// ============================================================================
+// Wave 3 Track 2b (`@foundation` M16): Pure-Integer 4-Tier Benna-Fusi Cascade
+// Synapses (Plan §4.4.1, locked `#554` ABI) + Surprise-Scaled Homeostatic
+// Plasticity + Batched Q12 Forward + Full 4-Clock GPU Circadian Sleep `ParAD`
+// (`@fast + @med + @slow + @deep` over `256-512`-Byte Episodes, `0-LSB`!)
+// ============================================================================
+
+/// Number of Benna-Fusi cascade tiers per plastic synapse (Plan §4.4.1).
+pub const BENNA_FUSI_TIERS: usize = 4;
+
+/// Inter-tier diffusive right-shift schedule `[1, 3, 5]` (divisors `[2, 8, 32]`).
+pub const BENNA_FUSI_SHIFTS: [u32; 3] = [1, 3, 5];
+
+/// Sign-symmetric right shift (exact truncation toward zero for `|x| < 2^30`).
+#[inline]
+pub fn benna_fusi_sym_shr(x: i32, shift: u32) -> i32 {
+    let sh = shift.min(30);
+    if x < 0 {
+        -((-x) >> sh)
+    } else {
+        x >> sh
+    }
+}
+
+/// Surprise-scaled homeostatic plasticity gain in Q12 `[512..=8192]` (`0.125x..=2.0x`),
+/// replacing end-of-life cosine LR schedules with lifelong continual stability (`#554` ABI).
+#[inline]
+pub fn surprise_homeostatic_gain_q12(surprise_q12: i32) -> i32 {
+    surprise_q12.clamp(512, 8192)
+}
+
+#[inline]
+pub fn pack_benna_fusi_rem3(r0: i8, r1: i8, r2: i8) -> u32 {
+    (r0 as u8 as u32) | ((r1 as u8 as u32) << 8) | ((r2 as u8 as u32) << 16)
+}
+
+#[inline]
+pub fn unpack_benna_fusi_rem3(word: u32) -> (i8, i8, i8) {
+    (
+        (word & 0xFF) as u8 as i8,
+        ((word >> 8) & 0xFF) as u8 as i8,
+        ((word >> 16) & 0xFF) as u8 as i8,
+    )
+}
+
+/// Host SoA container for 4-tier bidirectional integer Benna-Fusi cascade synapses (`#553/#554`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BennaFusiCascade4Host {
+    pub u0: Vec<i16>,
+    pub u1: Vec<i16>,
+    pub u2: Vec<i16>,
+    pub u3: Vec<i16>,
+    pub rem0: Vec<i8>,
+    pub rem1: Vec<i8>,
+    pub rem2: Vec<i8>,
+    pub clamp_abs: i16,
+}
+
+impl BennaFusiCascade4Host {
+    pub fn from_init_weights(init_w: &[i16], clamp_abs: i16) -> Self {
+        let n = init_w.len();
+        Self {
+            u0: init_w.to_vec(),
+            u1: init_w.to_vec(),
+            u2: init_w.to_vec(),
+            u3: init_w.to_vec(),
+            rem0: vec![0i8; n],
+            rem1: vec![0i8; n],
+            rem2: vec![0i8; n],
+            clamp_abs: clamp_abs.clamp(1, 16384),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.u0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.u0.is_empty()
+    }
+
+    /// Exact pure-integer CPU reference matching `BENNA_FUSI_CASCADE4_WGSL` and
+    /// `MindTrainer.benna_fusi_cascade4_step` bit-for-bit (`0-LSB`).
+    pub fn apply_deltas_cpu_ref(&mut self, deltas_raw: &[i32], surprise_q12: i32, apply_gain: bool) {
+        assert_eq!(deltas_raw.len(), self.u0.len());
+        let lim = (self.clamp_abs as i32).clamp(1, 16384);
+        let gain = surprise_homeostatic_gain_q12(surprise_q12);
+        for i in 0..self.u0.len() {
+            let d_clamped = deltas_raw[i].clamp(-65536, 65536);
+            let delta_scaled = if apply_gain {
+                benna_fusi_sym_shr(d_clamped * gain, 12)
+            } else {
+                d_clamped
+            };
+            let v0 = (self.u0[i] as i32 + delta_scaled).clamp(-lim, lim);
+            let v1 = (self.u1[i] as i32).clamp(-lim, lim);
+            let v2 = (self.u2[i] as i32).clamp(-lim, lim);
+            let v3 = (self.u3[i] as i32).clamp(-lim, lim);
+
+            let acc0 = (v0 - v1) + self.rem0[i] as i32;
+            let q0 = benna_fusi_sym_shr(acc0, 1);
+            let nr0 = acc0 - q0 * 2;
+
+            let acc1 = (v1 - v2) + self.rem1[i] as i32;
+            let q1 = benna_fusi_sym_shr(acc1, 3);
+            let nr1 = acc1 - q1 * 8;
+
+            let acc2 = (v2 - v3) + self.rem2[i] as i32;
+            let q2 = benna_fusi_sym_shr(acc2, 5);
+            let nr2 = acc2 - q2 * 32;
+
+            self.u0[i] = (v0 - q0).clamp(-lim, lim) as i16;
+            self.u1[i] = (v1 + q0 - q1).clamp(-lim, lim) as i16;
+            self.u2[i] = (v2 + q1 - q2).clamp(-lim, lim) as i16;
+            self.u3[i] = (v3 + q2).clamp(-lim, lim) as i16;
+            self.rem0[i] = nr0 as i8;
+            self.rem1[i] = nr1 as i8;
+            self.rem2[i] = nr2 as i8;
+        }
+    }
+
+    /// Reconcile a `ParAD` proposed weight vector (`proposed_w[i]`) through the 4-tier cascade:
+    /// computes `delta_raw = proposed_w[i] - u0[i]`, updates `(u0..u3, rem0..2)`, and writes
+    /// the resulting conservative `u0` back into `proposed_w[i]` (`0-LSB` match to GPU!).
+    pub fn reconcile_proposed_w_cpu_ref(
+        &mut self,
+        proposed_w: &mut [i32],
+        surprise_q12: i32,
+        apply_gain: bool,
+    ) {
+        assert_eq!(proposed_w.len(), self.u0.len());
+        let deltas: Vec<i32> = proposed_w
+            .iter()
+            .zip(self.u0.iter())
+            .map(|(&pw, &u0)| pw - u0 as i32)
+            .collect();
+        self.apply_deltas_cpu_ref(&deltas, surprise_q12, apply_gain);
+        for (dst, &u0) in proposed_w.iter_mut().zip(self.u0.iter()) {
+            *dst = u0 as i32;
+        }
+    }
+
+    /// Pack into GPU SoA `5 * len` `i32` buffer: `[u0 | u1 | u2 | u3 | rem_packed]`.
+    pub fn pack_gpu_soa(&self) -> Vec<i32> {
+        let n = self.u0.len();
+        let mut out = vec![0i32; 5 * n];
+        for i in 0..n {
+            out[i] = self.u0[i] as i32;
+            out[n + i] = self.u1[i] as i32;
+            out[2 * n + i] = self.u2[i] as i32;
+            out[3 * n + i] = self.u3[i] as i32;
+            out[4 * n + i] =
+                pack_benna_fusi_rem3(self.rem0[i], self.rem1[i], self.rem2[i]) as i32;
+        }
+        out
+    }
+
+    /// Unpack GPU SoA `5 * len` `i32` buffer back into host fields.
+    pub fn unpack_gpu_soa(&mut self, data: &[i32]) {
+        let n = self.u0.len();
+        assert_eq!(data.len(), 5 * n);
+        for i in 0..n {
+            self.u0[i] = data[i].clamp(-32768, 32767) as i16;
+            self.u1[i] = data[n + i].clamp(-32768, 32767) as i16;
+            self.u2[i] = data[2 * n + i].clamp(-32768, 32767) as i16;
+            self.u3[i] = data[3 * n + i].clamp(-32768, 32767) as i16;
+            let (r0, r1, r2) = unpack_benna_fusi_rem3(data[4 * n + i] as u32);
+            self.rem0[i] = r0;
+            self.rem1[i] = r1;
+            self.rem2[i] = r2;
+        }
+    }
+
+    /// Mean absolute divergence `mean(|u0 - u3|)` across all synapses (plasticity vs retention metric).
+    pub fn mean_abs_u0_u3_diff(&self) -> i32 {
+        if self.u0.is_empty() {
+            return 0;
+        }
+        let sum: i64 = self
+            .u0
+            .iter()
+            .zip(self.u3.iter())
+            .map(|(&a, &b)| (a as i32 - b as i32).abs() as i64)
+            .sum();
+        (sum / self.u0.len() as i64) as i32
+    }
+}
+
+/// Certified pure-integer 4-Tier Benna-Fusi Cascade WGSL shader (0 B SRAM, ZERO floats!).
+pub const BENNA_FUSI_CASCADE4_WGSL: &str = r#"
+// Pure-integer 4-Tier Bidirectional Benna-Fusi Cascade Synapses (Plan 4.4.1, #554 ABI).
+// Workgroup SRAM: 0 bytes (<= 16,384 B portable AuditWGSL cap). ZERO floats.
+
+struct CascadeCfg {
+    len: u32,
+    surprise_q12: i32,
+    clamp_abs: i32,
+    apply_gain: u32,
+};
+
+@group(0) @binding(0) var<uniform> cfg: CascadeCfg;
+@group(0) @binding(1) var<storage, read_write> tiers: array<i32>;
+@group(0) @binding(2) var<storage, read_write> ext_buf: array<i32>;
+
+fn bf_sym_shr(x: i32, sh: u32) -> i32 {
+    let ax = select(x, 0i - x, x < 0i);
+    let mag = ax >> sh;
+    return select(mag, 0i - mag, x < 0i);
+}
+
+fn bf_unpack_i8(word: u32, shift: u32) -> i32 {
+    let b = i32((word >> shift) & 255u);
+    return select(b, b - 256i, b >= 128i);
+}
+
+fn bf_pack_i8(v: i32) -> u32 {
+    return u32(v & 255i);
+}
+
+fn bf_step_at_ex(idx: u32, delta_raw: i32, use_gain: bool) -> i32 {
+    let n = cfg.len;
+    let lim = max(1i, clamp(cfg.clamp_abs, 1i, 16384i));
+    let gain = clamp(cfg.surprise_q12, 512i, 8192i);
+    let d_clamped = clamp(delta_raw, -65536i, 65536i);
+    let delta_scaled = select(d_clamped, bf_sym_shr(d_clamped * gain, 12u), use_gain);
+
+    let u0 = tiers[idx];
+    let u1 = tiers[n + idx];
+    let u2 = tiers[2u * n + idx];
+    let u3 = tiers[3u * n + idx];
+    let rword = bitcast<u32>(tiers[4u * n + idx]);
+    let r0 = bf_unpack_i8(rword, 0u);
+    let r1 = bf_unpack_i8(rword, 8u);
+    let r2 = bf_unpack_i8(rword, 16u);
+
+    let v0 = clamp(u0 + delta_scaled, 0i - lim, lim);
+    let v1 = clamp(u1, 0i - lim, lim);
+    let v2 = clamp(u2, 0i - lim, lim);
+    let v3 = clamp(u3, 0i - lim, lim);
+
+    let acc0 = (v0 - v1) + r0;
+    let q0 = bf_sym_shr(acc0, 1u);
+    let nr0 = acc0 - q0 * 2i;
+
+    let acc1 = (v1 - v2) + r1;
+    let q1 = bf_sym_shr(acc1, 3u);
+    let nr1 = acc1 - q1 * 8i;
+
+    let acc2 = (v2 - v3) + r2;
+    let q2 = bf_sym_shr(acc2, 5u);
+    let nr2 = acc2 - q2 * 32i;
+
+    let nu0 = clamp(v0 - q0, 0i - lim, lim);
+    let nu1 = clamp(v1 + q0 - q1, 0i - lim, lim);
+    let nu2 = clamp(v2 + q1 - q2, 0i - lim, lim);
+    let nu3 = clamp(v3 + q2, 0i - lim, lim);
+
+    tiers[idx] = nu0;
+    tiers[n + idx] = nu1;
+    tiers[2u * n + idx] = nu2;
+    tiers[3u * n + idx] = nu3;
+    let packed = bf_pack_i8(nr0) | (bf_pack_i8(nr1) << 8u) | (bf_pack_i8(nr2) << 16u);
+    tiers[4u * n + idx] = bitcast<i32>(packed);
+    return nu0;
+}
+
+fn bf_step_at(idx: u32, delta_raw: i32) -> i32 {
+    return bf_step_at_ex(idx, delta_raw, cfg.apply_gain != 0u);
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn benna_fusi_apply_deltas_main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    if idx >= cfg.len {
+        return;
+    }
+    let _nu0 = bf_step_at(idx, ext_buf[idx]);
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn benna_fusi_reconcile_slab_main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    if idx >= cfg.len {
+        return;
+    }
+    let proposed_w = ext_buf[idx];
+    let prev_u0 = tiers[idx];
+    let nu0 = bf_step_at(idx, proposed_w - prev_u0);
+    ext_buf[idx] = nu0;
+}
+
+// Per-row vocabulary momentum + gentle L2 (`wd_shift = 10`) + 4-tier Benna-Fusi Cascade4 directly
+// on `grad_reduce_main`'s exact 64-bit gradient (`ext_buf[2*n + idx]`) — ZERO 16x16 tile
+// orthogonalization across independent 256-byte vocabulary rows!
+// Batch-size-invariant denominator `bt_tok * 32` matches `ByteLatentBackbone::apply_momentum_step`
+// across every batch size `B` and chunk length `T_chunk` (`0-LSB` GPU == CPU, overflow-free i32).
+@compute @workgroup_size(64, 1, 1)
+fn benna_fusi_momentum_slab_main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    let n = cfg.len;
+    if idx >= n {
+        return;
+    }
+    let g = clamp(ext_buf[2u * n + idx], -524288i, 524287i);
+    let m_prev = clamp(ext_buf[n + idx], -524288i, 524287i);
+    let m_new = clamp(bf_sym_shr(m_prev, 1u) + g, -524288i, 524287i);
+    ext_buf[n + idx] = m_new;
+    let lr = clamp(i32(cfg.apply_gain & 0xFFFFu), 1i, 1024i);
+    let bt_tok = max(1i, i32((cfg.apply_gain >> 16u) & 0xFFFFu));
+    let denom = max(32i, bt_tok * 32i);
+    let step = clamp((m_new * lr) / denom, -16i, 16i);
+    let decay = bf_sym_shr(tiers[idx], 10u);
+    let delta_raw = (0i - step) - decay;
+    let nu0 = bf_step_at_ex(idx, delta_raw, true);
+    ext_buf[idx] = nu0;
+}
+"#;
+
+/// GPU-resident 4-tier Benna-Fusi cascade buffer bound to one weight tensor (`5 * len * 4` B).
+pub struct BennaFusiCascade4Slab {
+    pub len: usize,
+    pub clamp_abs: i16,
+    cfg_buf: wgpu::Buffer,
+    tiers_buf: wgpu::Buffer,
+    deltas_buf: wgpu::Buffer,
+    deltas_bg: wgpu::BindGroup,
+}
+
+/// Pure-integer GPU engine executing `BENNA_FUSI_CASCADE4_WGSL` (`0-LSB` GPU == CPU).
+pub struct BennaFusiCascade4Gpu {
+    ctx: GpuContext,
+    bgl: wgpu::BindGroupLayout,
+    apply_deltas_pipe: wgpu::ComputePipeline,
+    reconcile_slab_pipe: wgpu::ComputePipeline,
+    momentum_slab_pipe: wgpu::ComputePipeline,
+    pub audit: WgslAuditReport,
+}
+
+impl BennaFusiCascade4Gpu {
+    pub fn new(ctx: GpuContext) -> Result<Self, GpuError> {
+        let audit = validate_wgsl_zero_float(BENNA_FUSI_CASCADE4_WGSL)?;
+        let module = ctx.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("benna_fusi_cascade4_wgsl"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(BENNA_FUSI_CASCADE4_WGSL)),
+        });
+        let bgl = ctx
+            .device
+            .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("benna_fusi_bgl"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: false },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: false },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                ],
+            });
+        let pl = ctx
+            .device
+            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("benna_fusi_pl"),
+                bind_group_layouts: &[&bgl],
+                push_constant_ranges: &[],
+            });
+        let apply_deltas_pipe = ctx
+            .device
+            .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("benna_fusi_apply_deltas"),
+                layout: Some(&pl),
+                module: &module,
+                entry_point: Some("benna_fusi_apply_deltas_main"),
+                compilation_options: Default::default(),
+                cache: None,
+            });
+        let reconcile_slab_pipe = ctx
+            .device
+            .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("benna_fusi_reconcile_slab"),
+                layout: Some(&pl),
+                module: &module,
+                entry_point: Some("benna_fusi_reconcile_slab_main"),
+                compilation_options: Default::default(),
+                cache: None,
+            });
+        let momentum_slab_pipe = ctx
+            .device
+            .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("benna_fusi_momentum_slab"),
+                layout: Some(&pl),
+                module: &module,
+                entry_point: Some("benna_fusi_momentum_slab_main"),
+                compilation_options: Default::default(),
+                cache: None,
+            });
+        Ok(Self {
+            ctx,
+            bgl,
+            apply_deltas_pipe,
+            reconcile_slab_pipe,
+            momentum_slab_pipe,
+            audit,
+        })
+    }
+
+    pub fn create_slab(&self, host: &BennaFusiCascade4Host) -> Result<BennaFusiCascade4Slab, GpuError> {
+        let len = host.len();
+        if len == 0 {
+            return Err(GpuError::InvalidLayout(
+                "BennaFusiCascade4Slab len must be > 0".into(),
+            ));
+        }
+        let cfg_words = [len as u32, 4096u32, host.clamp_abs as i32 as u32, 1u32];
+        let cfg_buf = self
+            .ctx
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("bf_cfg"),
+                contents: &u32_slice_to_le_bytes(&cfg_words),
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            });
+        let packed = host.pack_gpu_soa();
+        let tiers_buf = self
+            .ctx
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("bf_tiers"),
+                contents: &i32_slice_to_le_bytes(&packed),
+                usage: wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_DST
+                    | wgpu::BufferUsages::COPY_SRC,
+            });
+        let deltas_buf = self.ctx.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("bf_deltas"),
+            size: (len * 4) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let deltas_bg = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("bf_deltas_bg"),
+            layout: &self.bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: cfg_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: tiers_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: deltas_buf.as_entire_binding(),
+                },
+            ],
+        });
+        Ok(BennaFusiCascade4Slab {
+            len,
+            clamp_abs: host.clamp_abs,
+            cfg_buf,
+            tiers_buf,
+            deltas_buf,
+            deltas_bg,
+        })
+    }
+
+    pub fn upload_host(&self, slab: &BennaFusiCascade4Slab, host: &BennaFusiCascade4Host) -> Result<(), GpuError> {
+        if host.len() != slab.len {
+            return Err(GpuError::InvalidLayout(format!(
+                "BennaFusi upload_host len mismatch: {} != {}",
+                host.len(),
+                slab.len
+            )));
+        }
+        let packed = host.pack_gpu_soa();
+        self.ctx
+            .queue
+            .write_buffer(&slab.tiers_buf, 0, &i32_slice_to_le_bytes(&packed));
+        Ok(())
+    }
+
+    pub fn apply_deltas(
+        &self,
+        slab: &BennaFusiCascade4Slab,
+        deltas_raw: &[i32],
+        surprise_q12: i32,
+        apply_gain: bool,
+    ) -> Result<(), GpuError> {
+        if deltas_raw.len() != slab.len {
+            return Err(GpuError::InvalidLayout(format!(
+                "BennaFusi deltas len {} != {}",
+                deltas_raw.len(),
+                slab.len
+            )));
+        }
+        let cfg_words = [
+            slab.len as u32,
+            surprise_q12 as u32,
+            slab.clamp_abs as i32 as u32,
+            if apply_gain { 1u32 } else { 0u32 },
+        ];
+        self.ctx
+            .queue
+            .write_buffer(&slab.cfg_buf, 0, &u32_slice_to_le_bytes(&cfg_words));
+        self.ctx
+            .queue
+            .write_buffer(&slab.deltas_buf, 0, &i32_slice_to_le_bytes(deltas_raw));
+        let mut enc = self
+            .ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("bf_apply_deltas"),
+            });
+        {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("benna_fusi_apply_deltas_main"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.apply_deltas_pipe);
+            pass.set_bind_group(0, &slab.deltas_bg, &[]);
+            pass.dispatch_workgroups((slab.len as u32).div_ceil(64), 1, 1);
+        }
+        self.ctx.queue.submit(Some(enc.finish()));
+        let _ = self.ctx.device.poll(wgpu::Maintain::Wait);
+        Ok(())
+    }
+
+    pub fn create_reconcile_bind_group(
+        &self,
+        bf_slab: &BennaFusiCascade4Slab,
+        parad_slab: &ParADTrainerSlab,
+    ) -> Result<wgpu::BindGroup, GpuError> {
+        if parad_slab.cfg.weight_count() != bf_slab.len {
+            return Err(GpuError::InvalidLayout(format!(
+                "BennaFusi reconcile len {} != ParAD weight_count {}",
+                bf_slab.len,
+                parad_slab.cfg.weight_count()
+            )));
+        }
+        Ok(self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("bf_reconcile_bg"),
+            layout: &self.bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: bf_slab.cfg_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: bf_slab.tiers_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: parad_slab.weights_opt_buf.as_entire_binding(),
+                },
+            ],
+        }))
+    }
+
+    pub fn write_reconcile_cfg(
+        &self,
+        bf_slab: &BennaFusiCascade4Slab,
+        surprise_q12: i32,
+        apply_gain: bool,
+    ) {
+        let cfg_words = [
+            bf_slab.len as u32,
+            surprise_q12 as u32,
+            bf_slab.clamp_abs as i32 as u32,
+            if apply_gain { 1u32 } else { 0u32 },
+        ];
+        self.ctx
+            .queue
+            .write_buffer(&bf_slab.cfg_buf, 0, &u32_slice_to_le_bytes(&cfg_words));
+    }
+
+    pub fn write_momentum_cfg(
+        &self,
+        bf_slab: &BennaFusiCascade4Slab,
+        surprise_q12: i32,
+        lr_q12: i32,
+        bt_tokens: u32,
+    ) {
+        let packed_lr_bt = (lr_q12.clamp(1, 1024) as u32) | (bt_tokens.clamp(1, 65535) << 16);
+        let cfg_words = [
+            bf_slab.len as u32,
+            surprise_q12 as u32,
+            bf_slab.clamp_abs as i32 as u32,
+            packed_lr_bt,
+        ];
+        self.ctx
+            .queue
+            .write_buffer(&bf_slab.cfg_buf, 0, &u32_slice_to_le_bytes(&cfg_words));
+    }
+
+    pub fn encode_reconcile_pass(
+        &self,
+        enc: &mut wgpu::CommandEncoder,
+        bf_slab: &BennaFusiCascade4Slab,
+        reconcile_bg: &wgpu::BindGroup,
+    ) {
+        let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("benna_fusi_reconcile_slab_main"),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(&self.reconcile_slab_pipe);
+        pass.set_bind_group(0, reconcile_bg, &[]);
+        pass.dispatch_workgroups((bf_slab.len as u32).div_ceil(64), 1, 1);
+    }
+
+    pub fn encode_momentum_pass(
+        &self,
+        enc: &mut wgpu::CommandEncoder,
+        bf_slab: &BennaFusiCascade4Slab,
+        reconcile_bg: &wgpu::BindGroup,
+    ) {
+        let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("benna_fusi_momentum_slab_main"),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(&self.momentum_slab_pipe);
+        pass.set_bind_group(0, reconcile_bg, &[]);
+        pass.dispatch_workgroups((bf_slab.len as u32).div_ceil(64), 1, 1);
+    }
+
+    /// Reconcile a `ParADTrainerSlab.weights_opt_buf` (`master_w`) directly in VRAM through
+    /// `BennaFusiCascade4` (ZERO CPU round-trip!) and write conservative `u0` back to `weights_opt_buf`.
+    pub fn reconcile_parad_slab(
+        &self,
+        bf_slab: &BennaFusiCascade4Slab,
+        parad_slab: &ParADTrainerSlab,
+        surprise_q12: i32,
+        apply_gain: bool,
+    ) -> Result<(), GpuError> {
+        let bg = self.create_reconcile_bind_group(bf_slab, parad_slab)?;
+        self.write_reconcile_cfg(bf_slab, surprise_q12, apply_gain);
+        let mut enc = self
+            .ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("bf_reconcile_parad"),
+            });
+        self.encode_reconcile_pass(&mut enc, bf_slab, &bg);
+        self.ctx.queue.submit(Some(enc.finish()));
+        let _ = self.ctx.device.poll(wgpu::Maintain::Wait);
+        Ok(())
+    }
+
+    pub fn readback_host(
+        &self,
+        slab: &BennaFusiCascade4Slab,
+        host: &mut BennaFusiCascade4Host,
+    ) -> Result<(), GpuError> {
+        if host.len() != slab.len {
+            return Err(GpuError::InvalidLayout(format!(
+                "BennaFusi readback len mismatch: {} != {}",
+                host.len(),
+                slab.len
+            )));
+        }
+        let byte_len = (5 * slab.len * 4) as u64;
+        let stage = self.ctx.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("bf_readback_stage"),
+            size: byte_len,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut enc = self
+            .ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("bf_readback_enc"),
+            });
+        enc.copy_buffer_to_buffer(&slab.tiers_buf, 0, &stage, 0, byte_len);
+        self.ctx.queue.submit(Some(enc.finish()));
+        let raw = map_and_read_buffer(&self.ctx.device, &stage, byte_len)?;
+        let vals: Vec<i32> = raw
+            .chunks_exact(4)
+            .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        host.unpack_gpu_soa(&vals);
+        Ok(())
+    }
+}
+
+/// Certified pure-integer batched dense Q12 MatMul WGSL (`Y[t, r] = clamp((sum_c W[r,c]*X[t,c])>>12 + B[r])`).
+/// Uses exact two's-complement 64-bit `(lo: u32, hi: i32)` accumulation, `0 B` SRAM, ZERO floats!
+pub const DENSE_Q12_BATCH_WGSL: &str = r#"
+// Pure-integer Batched Dense Q12 MatMul (0 B SRAM, exact 64-bit MAC, ZERO floats).
+
+struct I64 {
+    lo: u32,
+    hi: i32,
+};
+
+struct DenseBatchCfg {
+    num_tokens: u32,
+    out_dim: u32,
+    in_dim: u32,
+    clamp_abs: i32,
+    has_bias: u32,
+    shift: u32,
+    pad0: u32,
+    pad1: u32,
+};
+
+@group(0) @binding(0) var<uniform> cfg: DenseBatchCfg;
+@group(0) @binding(1) var<storage, read> w_mat: array<i32>;
+@group(0) @binding(2) var<storage, read> x_mat: array<i32>;
+@group(0) @binding(3) var<storage, read> bias_vec: array<i32>;
+@group(0) @binding(4) var<storage, read_write> y_out: array<i32>;
+
+fn i64_add(a: I64, b: I64) -> I64 {
+    let lo = a.lo + b.lo;
+    let carry = select(0i, 1i, lo < a.lo);
+    let hi = a.hi + b.hi + carry;
+    return I64(lo, hi);
+}
+
+fn i64_from_i32(v: i32) -> I64 {
+    return I64(bitcast<u32>(v), select(0i, -1i, v < 0i));
+}
+
+fn i64_neg(a: I64) -> I64 {
+    let nlo = (~a.lo) + 1u;
+    let carry = select(0i, 1i, nlo == 0u);
+    let nhi = (~a.hi) + carry;
+    return I64(nlo, nhi);
+}
+
+fn i64_mul_i32(a: i32, b: i32) -> I64 {
+    let neg = (a < 0i) != (b < 0i);
+    let ua = select(u32(a), u32(0i - a), a < 0i);
+    let ub = select(u32(b), u32(0i - b), b < 0i);
+    let a_lo = ua & 65535u;
+    let a_hi = ua >> 16u;
+    let b_lo = ub & 65535u;
+    let b_hi = ub >> 16u;
+    let p0 = a_lo * b_lo;
+    let p1 = a_lo * b_hi;
+    let p2 = a_hi * b_lo;
+    let p3 = a_hi * b_hi;
+    let mid_lo = (p0 >> 16u) + (p1 & 65535u) + (p2 & 65535u);
+    let lo = (p0 & 65535u) | ((mid_lo & 65535u) << 16u);
+    let hi_u = p3 + (p1 >> 16u) + (p2 >> 16u) + (mid_lo >> 16u);
+    let mag = I64(lo, bitcast<i32>(hi_u));
+    if neg {
+        return i64_neg(mag);
+    }
+    return mag;
+}
+
+fn i64_shr_clamped(a: I64, sh: u32, lim: i32) -> i32 {
+    let s = sh & 31u;
+    var shifted_lo: u32 = a.lo;
+    var shifted_hi: i32 = a.hi;
+    if s > 0u {
+        shifted_lo = (a.lo >> s) | (bitcast<u32>(a.hi) << (32u - s));
+        shifted_hi = a.hi >> s;
+    }
+    let val = bitcast<i32>(shifted_lo);
+    let expected_hi = select(0i, -1i, val < 0i);
+    if shifted_hi != expected_hi {
+        return select(lim, 0i - lim, shifted_hi < 0i);
+    }
+    return clamp(val, 0i - lim, lim);
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn dense_q12_batch_main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let r = gid.x;
+    let t = gid.y;
+    if r >= cfg.out_dim || t >= cfg.num_tokens {
+        return;
+    }
+    let d_in = cfg.in_dim;
+    let w_off = r * d_in;
+    let x_off = t * d_in;
+    var acc = I64(0u, 0i);
+    for (var c: u32 = 0u; c < d_in; c = c + 1u) {
+        acc = i64_add(acc, i64_mul_i32(w_mat[w_off + c], x_mat[x_off + c]));
+    }
+    let lim = max(1i, cfg.clamp_abs);
+    var v = i64_shr_clamped(acc, cfg.shift, 65536i);
+    if cfg.has_bias != 0u {
+        v = v + bias_vec[r];
+    }
+    y_out[t * cfg.out_dim + r] = clamp(v, 0i - lim, lim);
+}
+"#;
+
+/// Exact pure-integer CPU reference matching `DENSE_Q12_BATCH_WGSL` bit-for-bit (`0-LSB`).
+pub fn dense_q12_batch_cpu_ref(
+    w_mat: &[i32],
+    x_mat: &[i32],
+    bias: Option<&[i32]>,
+    num_tokens: usize,
+    out_dim: usize,
+    in_dim: usize,
+    shift: u32,
+    clamp_abs: i32,
+) -> Vec<i32> {
+    assert_eq!(w_mat.len(), out_dim * in_dim);
+    assert_eq!(x_mat.len(), num_tokens * in_dim);
+    let lim = clamp_abs.max(1);
+    let sh = shift & 31;
+    let mut out = vec![0i32; num_tokens * out_dim];
+    for t in 0..num_tokens {
+        let x_off = t * in_dim;
+        for r in 0..out_dim {
+            let w_off = r * in_dim;
+            let mut acc: i64 = 0;
+            for c in 0..in_dim {
+                acc += (w_mat[w_off + c] as i64) * (x_mat[x_off + c] as i64);
+            }
+            let mut v = (acc >> sh).clamp(-65536, 65536) as i32;
+            if let Some(b) = bias {
+                v = v.saturating_add(b[r]);
+            }
+            out[t * out_dim + r] = v.clamp(-lim, lim);
+        }
+    }
+    out
+}
+
+/// Pure-integer GPU batched dense Q12 MatMul engine (`0-LSB` GPU == CPU).
+pub struct DenseQ12BatchGpu {
+    ctx: GpuContext,
+    bgl: wgpu::BindGroupLayout,
+    pipe: wgpu::ComputePipeline,
+    pub audit: WgslAuditReport,
+}
+
+impl DenseQ12BatchGpu {
+    pub fn new(ctx: GpuContext) -> Result<Self, GpuError> {
+        let audit = validate_wgsl_zero_float(DENSE_Q12_BATCH_WGSL)?;
+        let module = ctx.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("dense_q12_batch_wgsl"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(DENSE_Q12_BATCH_WGSL)),
+        });
+        let entry = |binding: u32, ty: wgpu::BufferBindingType| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer {
+                ty,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        };
+        let bgl = ctx
+            .device
+            .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("dense_q12_batch_bgl"),
+                entries: &[
+                    entry(0, wgpu::BufferBindingType::Uniform),
+                    entry(1, wgpu::BufferBindingType::Storage { read_only: true }),
+                    entry(2, wgpu::BufferBindingType::Storage { read_only: true }),
+                    entry(3, wgpu::BufferBindingType::Storage { read_only: true }),
+                    entry(4, wgpu::BufferBindingType::Storage { read_only: false }),
+                ],
+            });
+        let pl = ctx
+            .device
+            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("dense_q12_batch_pl"),
+                bind_group_layouts: &[&bgl],
+                push_constant_ranges: &[],
+            });
+        let pipe = ctx
+            .device
+            .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("dense_q12_batch_pipe"),
+                layout: Some(&pl),
+                module: &module,
+                entry_point: Some("dense_q12_batch_main"),
+                compilation_options: Default::default(),
+                cache: None,
+            });
+        Ok(Self {
+            ctx,
+            bgl,
+            pipe,
+            audit,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn matmul_batch(
+        &self,
+        w_mat: &[i32],
+        x_mat: &[i32],
+        bias: Option<&[i32]>,
+        num_tokens: usize,
+        out_dim: usize,
+        in_dim: usize,
+        shift: u32,
+        clamp_abs: i32,
+    ) -> Result<Vec<i32>, GpuError> {
+        if w_mat.len() != out_dim * in_dim || x_mat.len() != num_tokens * in_dim {
+            return Err(GpuError::InvalidLayout(
+                "DenseQ12BatchGpu dimension mismatch".into(),
+            ));
+        }
+        let cfg_words = [
+            num_tokens as u32,
+            out_dim as u32,
+            in_dim as u32,
+            clamp_abs.max(1) as u32,
+            if bias.is_some() { 1u32 } else { 0u32 },
+            shift & 31,
+            0u32,
+            0u32,
+        ];
+        let cfg_buf = self
+            .ctx
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("db_cfg"),
+                contents: &u32_slice_to_le_bytes(&cfg_words),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+        let w_buf = self
+            .ctx
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("db_w"),
+                contents: &i32_slice_to_le_bytes(w_mat),
+                usage: wgpu::BufferUsages::STORAGE,
+            });
+        let x_buf = self
+            .ctx
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("db_x"),
+                contents: &i32_slice_to_le_bytes(x_mat),
+                usage: wgpu::BufferUsages::STORAGE,
+            });
+        let zero_bias = vec![0i32; out_dim];
+        let b_slice = bias.unwrap_or(&zero_bias);
+        let b_buf = self
+            .ctx
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("db_b"),
+                contents: &i32_slice_to_le_bytes(b_slice),
+                usage: wgpu::BufferUsages::STORAGE,
+            });
+        let y_bytes = (num_tokens * out_dim * 4) as u64;
+        let y_buf = self.ctx.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("db_y"),
+            size: y_bytes,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let stage = self.ctx.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("db_stage"),
+            size: y_bytes,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let bg = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("db_bg"),
+            layout: &self.bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: cfg_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: w_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: x_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: b_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: y_buf.as_entire_binding(),
+                },
+            ],
+        });
+        let mut enc = self
+            .ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("db_enc"),
+            });
+        {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("dense_q12_batch_main"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.pipe);
+            pass.set_bind_group(0, &bg, &[]);
+            pass.dispatch_workgroups(
+                (out_dim as u32).div_ceil(8),
+                (num_tokens as u32).div_ceil(8),
+                1,
+            );
+        }
+        enc.copy_buffer_to_buffer(&y_buf, 0, &stage, 0, y_bytes);
+        self.ctx.queue.submit(Some(enc.finish()));
+        let raw = map_and_read_buffer(&self.ctx.device, &stage, y_bytes)?;
+        Ok(raw
+            .chunks_exact(4)
+            .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect())
+    }
+}
+
+/// Receipt emitted by `ParADGpuTrainer::train_step_byte_ce_chunked_cascade` over a full
+/// `256-512`-byte episode batch (multiple contiguous `64`-byte LandauerTape chunks, `0-LSB`!).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChunkedByteCeCascadeReceipt {
+    pub episode_len: usize,
+    pub num_chunks: usize,
+    pub total_bytes: usize,
+    pub mean_ce_bits_q12: i32,
+    pub compression_ratio_q8: u32,
+    pub chunks_emitted: usize,
+    pub per_pos_ce_q12: Vec<i32>,
+}
+
+impl ParADGpuTrainer {
+    /// Execute chunked `256-512`-byte episode GPU `ParAD` Byte-CE BPTT + Q15 Integer-Muon +
+    /// 4-Tier `BennaFusiCascade4` surprise-scaled homeostatic update in VRAM (ZERO per-chunk
+    /// CPU weight upload/readback, `0-LSB` GPU == CPU!).
+    #[allow(clippy::too_many_arguments)]
+    pub fn train_step_byte_ce_chunked_cascade(
+        &self,
+        slab: &mut ParADTrainerSlab,
+        bf_gpu: &BennaFusiCascade4Gpu,
+        bf_slab: &BennaFusiCascade4Slab,
+        episode_inputs: &[i32],
+        episode_targets: &[u8],
+        episode_len: usize,
+        theta_chunk_q12: i32,
+    ) -> Result<ChunkedByteCeCascadeReceipt, GpuError> {
+        let b_sz = slab.cfg.batch_size;
+        let chunk_t = slab.cfg.seq_len;
+        let d_in = slab.cfg.in_dim;
+        if episode_len == 0 || episode_len % chunk_t != 0 {
+            return Err(GpuError::InvalidLayout(format!(
+                "episode_len {episode_len} must be a positive multiple of slab seq_len {chunk_t}"
+            )));
+        }
+        let n_chunks = episode_len / chunk_t;
+        if episode_inputs.len() != b_sz * episode_len * d_in
+            || episode_targets.len() != b_sz * episode_len
+        {
+            return Err(GpuError::InvalidLayout(
+                "episode_inputs / episode_targets length mismatch".into(),
+            ));
+        }
+
+        let (Some(ce_fwd), Some(ce_soft), Some(ce_bwd)) = (
+            self.ce_fwd_pipe.as_ref(),
+            self.ce_softmax_pipe.as_ref(),
+            self.ce_bwd_pipe.as_ref(),
+        ) else {
+            return Err(GpuError::InvalidLayout(
+                "ParAD WGSL does not include Byte-CE entry points".into(),
+            ));
+        };
+        let bf_bg = bf_gpu.create_reconcile_bind_group(bf_slab, slab)?;
+        let mut cfg = slab.cfg;
+        cfg.huber_delta = theta_chunk_q12.clamp(1, 65536);
+        slab.cfg = cfg;
+        let mut words = cfg.to_uniform_words();
+        words[11] = 1u32;
+        self.ctx
+            .queue
+            .write_buffer(&slab.cfg_buf, 0, &u32_slice_to_le_bytes(&words));
+
+        let total_br = (cfg.batch_size * cfg.out_dim) as u32;
+        let bt = (cfg.batch_size * cfg.seq_len) as u32;
+        let bt_out = (cfg.batch_size * cfg.seq_len * cfg.out_dim) as u64;
+        let ce_off_bytes = (2 * bt_out) * 4;
+        let ce_bytes = (bt as u64) * 4;
+        let wg_br = total_br.div_ceil(64);
+        let wg_x = (cfg.in_dim as u32).div_ceil(8);
+        let wg_y = (cfg.out_dim as u32).div_ceil(8);
+
+        let mut all_ce = vec![0i32; b_sz * episode_len];
+        let mut chunk_in = vec![0i32; b_sz * chunk_t * d_in];
+        let mut chunk_tgt = vec![0u8; b_sz * chunk_t];
+        let mut sum_ce: i64 = 0;
+
+        for ck in 0..n_chunks {
+            let t_start = ck * chunk_t;
+            for b in 0..b_sz {
+                let src_in = (b * episode_len + t_start) * d_in;
+                let dst_in = b * chunk_t * d_in;
+                chunk_in[dst_in..dst_in + chunk_t * d_in]
+                    .copy_from_slice(&episode_inputs[src_in..src_in + chunk_t * d_in]);
+                let src_t = b * episode_len + t_start;
+                let dst_t = b * chunk_t;
+                chunk_tgt[dst_t..dst_t + chunk_t]
+                    .copy_from_slice(&episode_targets[src_t..src_t + chunk_t]);
+            }
+            self.upload_byte_ce_batch(slab, &chunk_in, &chunk_tgt)?;
+            let ce_stage = self.ctx.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("parad_chunk_ce_stage"),
+                size: ce_bytes,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let mut enc = self
+                .ctx
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("parad_chunk_ce_step"),
+                });
+            if ck > 0 {
+                // Fuse previous chunk's per-row vocabulary momentum + Benna-Fusi cascade right into this chunk's encoder!
+                bf_gpu.encode_momentum_pass(&mut enc, bf_slab, &bf_bg);
+            }
+            for (lbl, pipe, gx, gy) in [
+                ("bptt_ce_fwd_main", ce_fwd, wg_br, 1u32),
+                ("softmax_ce_256_main", ce_soft, bt, 1u32),
+                ("bptt_ce_bwd_main", ce_bwd, wg_br, 1u32),
+                ("grad_reduce_main", &self.grad_pipe, wg_x, wg_y),
+            ] {
+                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some(lbl),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(pipe);
+                pass.set_bind_group(0, &slab.bind_group, &[]);
+                pass.dispatch_workgroups(gx, gy, 1);
+            }
+            enc.copy_buffer_to_buffer(&slab.bptt_scratch_buf, ce_off_bytes, &ce_stage, 0, ce_bytes);
+            self.ctx.queue.submit(Some(enc.finish()));
+            let raw_ce = map_and_read_buffer(&self.ctx.device, &ce_stage, ce_bytes)?;
+            let mut chunk_ce_sum: i64 = 0;
+            for (idx, c) in raw_ce.chunks_exact(4).enumerate() {
+                let v = i32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                chunk_ce_sum += v as i64;
+                let b = idx / chunk_t;
+                let t = idx % chunk_t;
+                all_ce[b * episode_len + t_start + t] = v;
+            }
+            let mean_chunk_ce = (chunk_ce_sum / (bt as i64).max(1)) as i32;
+            sum_ce += mean_chunk_ce as i64;
+            bf_gpu.write_momentum_cfg(bf_slab, mean_chunk_ce, slab.cfg.lr_q12, bt);
+        }
+        // Final chunk's per-row vocabulary momentum + Benna-Fusi cascade:
+        let mut final_enc = self
+            .ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("parad_chunk_final_bf"),
+            });
+        bf_gpu.encode_momentum_pass(&mut final_enc, bf_slab, &bf_bg);
+        self.ctx.queue.submit(Some(final_enc.finish()));
+        let _ = self.ctx.device.poll(wgpu::Maintain::Wait);
+
+        let mut total_chunks_emitted = 0usize;
+        for b in 0..b_sz {
+            let off = b * episode_len;
+            let bounds = compute_dynamic_byte_chunks(
+                &episode_targets[off..off + episode_len],
+                &all_ce[off..off + episode_len],
+                theta_chunk_q12,
+                3,
+                8,
+            );
+            total_chunks_emitted += bounds.len();
+        }
+        let total_bytes = b_sz * episode_len;
+        let compression_ratio_q8 =
+            ((total_bytes as u64 * 256) / total_chunks_emitted.max(1) as u64) as u32;
+
+        Ok(ChunkedByteCeCascadeReceipt {
+            episode_len,
+            num_chunks: n_chunks,
+            total_bytes,
+            mean_ce_bits_q12: (sum_ce / n_chunks as i64) as i32,
+            compression_ratio_q8,
+            chunks_emitted: total_chunks_emitted,
+            per_pos_ce_q12: all_ce,
+        })
+    }
+}
+
+/// Exact pure-integer CPU reference matching `ParADGpuTrainer::train_step_byte_ce_chunked_cascade`
+/// bit-for-bit (`0-LSB`).
+#[allow(clippy::too_many_arguments)]
+pub fn parad_byte_ce_chunked_cascade_cpu_ref(
+    cfg: &ParADTrainerConfig,
+    bf_host: &mut BennaFusiCascade4Host,
+    momentum: &mut [i32],
+    episode_inputs: &[i32],
+    episode_targets: &[u8],
+    episode_len: usize,
+    theta_chunk_q12: i32,
+) -> ChunkedByteCeCascadeReceipt {
+    let b_sz = cfg.batch_size;
+    let chunk_t = cfg.seq_len;
+    let d_in = cfg.in_dim;
+    assert!(episode_len > 0 && episode_len % chunk_t == 0);
+    let n_chunks = episode_len / chunk_t;
+    let mut master_w: Vec<i32> = bf_host.u0.iter().map(|&v| v as i32).collect();
+    let mut all_ce = vec![0i32; b_sz * episode_len];
+    let mut chunk_in = vec![0i32; b_sz * chunk_t * d_in];
+    let mut chunk_tgt = vec![0u8; b_sz * chunk_t];
+    let mut sum_ce: i64 = 0;
+
+    for ck in 0..n_chunks {
+        let t_start = ck * chunk_t;
+        for b in 0..b_sz {
+            let src_in = (b * episode_len + t_start) * d_in;
+            let dst_in = b * chunk_t * d_in;
+            chunk_in[dst_in..dst_in + chunk_t * d_in]
+                .copy_from_slice(&episode_inputs[src_in..src_in + chunk_t * d_in]);
+            let src_t = b * episode_len + t_start;
+            let dst_t = b * chunk_t;
+            chunk_tgt[dst_t..dst_t + chunk_t]
+                .copy_from_slice(&episode_targets[src_t..src_t + chunk_t]);
+        }
+        let (rb, ev) = parad_byte_ce_step_cpu_ref(
+            cfg,
+            &mut master_w,
+            &mut vec![0i32; momentum.len()],
+            &chunk_in,
+            &chunk_tgt,
+            theta_chunk_q12,
+            true,
+        );
+        // Apply exact bit-identical per-row vocabulary momentum + L2 (`wd_shift=10`) +
+        // 4-tier `BennaFusiCascade4` matching `benna_fusi_momentum_slab_main` 0-LSB!
+        let lr = cfg.lr_q12.clamp(1, 1024);
+        let bt_tok = ((b_sz * chunk_t) as i32).clamp(1, 65535);
+        let denom = (bt_tok * 32).max(32);
+        let mut deltas_raw = vec![0i32; bf_host.len()];
+        for i in 0..bf_host.len() {
+            let g = rb.grad_w[i].clamp(-524288, 524287);
+            let m_prev = momentum[i].clamp(-524288, 524287);
+            let m_new = (parad_sym_shr(m_prev, 1) + g).clamp(-524288, 524287);
+            momentum[i] = m_new;
+            let step = ((m_new * lr) / denom).clamp(-16, 16);
+            let decay = parad_sym_shr(bf_host.u0[i] as i32, 10);
+            deltas_raw[i] = -step - decay;
+        }
+        bf_host.apply_deltas_cpu_ref(&deltas_raw, ev.mean_ce_bits_q12, true);
+        for i in 0..bf_host.len() {
+            master_w[i] = bf_host.u0[i] as i32;
+        }
+        for b in 0..b_sz {
+            let src = b * chunk_t;
+            let dst = b * episode_len + t_start;
+            all_ce[dst..dst + chunk_t].copy_from_slice(&ev.per_pos_ce_q12[src..src + chunk_t]);
+        }
+        sum_ce += ev.mean_ce_bits_q12 as i64;
+    }
+
+    let mut total_chunks_emitted = 0usize;
+    for b in 0..b_sz {
+        let off = b * episode_len;
+        let bounds = compute_dynamic_byte_chunks(
+            &episode_targets[off..off + episode_len],
+            &all_ce[off..off + episode_len],
+            theta_chunk_q12,
+            3,
+            8,
+        );
+        total_chunks_emitted += bounds.len();
+    }
+    let total_bytes = b_sz * episode_len;
+    let compression_ratio_q8 =
+        ((total_bytes as u64 * 256) / total_chunks_emitted.max(1) as u64) as u32;
+
+    ChunkedByteCeCascadeReceipt {
+        episode_len,
+        num_chunks: n_chunks,
+        total_bytes,
+        mean_ce_bits_q12: (sum_ce / n_chunks as i64) as i32,
+        compression_ratio_q8,
+        chunks_emitted: total_chunks_emitted,
+        per_pos_ce_q12: all_ce,
+    }
+}
+
+/// Configuration for Full 4-Clock GPU Circadian Sleep `ParAD` (`@fast + @med + @slow + @deep`).
+#[derive(Clone, Copy, Debug)]
+pub struct FourClockSleepGpuConfig {
+    pub agent_id: u32,
+    pub d_fast: usize,
+    pub d_med: usize,
+    pub d_slow: usize,
+    pub d_deep: usize,
+    pub d_expert: usize,
+    pub num_med_experts: usize,
+    pub num_slow_experts: usize,
+    pub batch_size: usize,
+    pub episode_len: usize,
+    pub theta_chunk_q12: i32,
+    pub lr_fast_q12: i32,
+    pub lr_med_q12: i32,
+    pub lr_slow_q12: i32,
+    pub lr_deep_q12: i32,
+    pub seed: u64,
+}
+
+/// Receipt summarizing one batched 4-clock GPU circadian sleep `ParAD` consolidation pass.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FourClockSleepReceipt {
+    pub fast_bytes_trained: usize,
+    pub fast_mean_bpb_q12: i32,
+    pub fast_compression_q8: u32,
+    pub med_steps: usize,
+    pub slow_steps: usize,
+    pub deep_steps: usize,
+    pub med_routed_experts: Vec<usize>,
+    pub slow_routed_experts: Vec<usize>,
+    pub elapsed_us: u64,
+}
+
+/// Pure-integer downsampling helper: pools `[B, T_src, D_src]` into `[B, T_dst, D_dst]`
+/// (mean over `factor` contiguous steps, deterministic fold across dims — `0-LSB` GPU == CPU!).
+pub fn pool_clock_features_q12(
+    src: &[i32],
+    batch_size: usize,
+    t_src: usize,
+    d_src: usize,
+    t_dst: usize,
+    d_dst: usize,
+) -> Vec<i32> {
+    let mut out = vec![0i32; batch_size * t_dst * d_dst];
+    let stride = (t_src / t_dst.max(1)).max(1);
+    for b in 0..batch_size {
+        for td in 0..t_dst {
+            let t0 = (td * stride).min(t_src.saturating_sub(1));
+            let t1 = ((td + 1) * stride).min(t_src).max(t0 + 1);
+            let span = (t1 - t0) as i64;
+            let dst_base = (b * t_dst + td) * d_dst;
+            for j in 0..d_dst {
+                let mut acc: i64 = 0;
+                for ts in t0..t1 {
+                    let s_idx = (b * t_src + ts) * d_src + (j % d_src);
+                    acc += src[s_idx] as i64;
+                }
+                out[dst_base + j] = (acc / span).clamp(-8192, 8192) as i32;
+            }
+        }
+    }
+    out
+}
+
+/// Build shifted next-step sequence targets `[B, T, D_out]` from `[B, T, D_in]` for GPU `@med/@slow/@deep`
+/// predictive-coding circadian sleep consolidation (`target[t] = proj(src[t+1])`, `0-LSB` deterministic!).
+pub fn build_next_step_clock_targets_q12(
+    src: &[i32],
+    batch_size: usize,
+    seq_len: usize,
+    d_in: usize,
+    d_out: usize,
+) -> Vec<i32> {
+    let mut tgt = vec![0i32; batch_size * seq_len * d_out];
+    for b in 0..batch_size {
+        for t in 0..seq_len {
+            let t_nxt = (t + 1).min(seq_len - 1);
+            let src_off = (b * seq_len + t_nxt) * d_in;
+            let dst_off = (b * seq_len + t) * d_out;
+            for r in 0..d_out {
+                tgt[dst_off + r] = src[src_off + (r % d_in)].clamp(-4096, 4096);
+            }
+        }
+    }
+    tgt
+}
+
+/// Shared host state synced 0-LSB between `FourClockGpuSleepEngine` / `FourClockCpuSleepEngine`
+/// and `ByteLatentBackbone` (`@fast`, `@med`, `@slow`, `@deep` 4-tier Benna-Fusi cascades + MoE).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FourClockSleepState {
+    pub cas_byte_head: BennaFusiCascade4Host,
+    pub mom_byte_head: Vec<i32>,
+
+    pub cas_fast_to_med: BennaFusiCascade4Host,
+    pub mom_fast_to_med: Vec<i32>,
+    pub cas_med_to_fast: BennaFusiCascade4Host,
+    pub mom_med_to_fast: Vec<i32>,
+
+    pub cas_med_to_slow: BennaFusiCascade4Host,
+    pub mom_med_to_slow: Vec<i32>,
+    pub cas_slow_to_med: BennaFusiCascade4Host,
+    pub mom_slow_to_med: Vec<i32>,
+
+    pub cas_slow_to_deep: BennaFusiCascade4Host,
+    pub mom_slow_to_deep: Vec<i32>,
+    pub cas_deep_to_slow: BennaFusiCascade4Host,
+    pub mom_deep_to_slow: Vec<i32>,
+
+    pub med_expert_updates: std::collections::BTreeMap<usize, (Vec<i32>, Vec<u32>, Vec<u32>)>,
+    pub slow_expert_updates: std::collections::BTreeMap<usize, (Vec<i32>, Vec<u32>, Vec<u32>)>,
+}
+
+impl FourClockSleepGpuConfig {
+    pub fn fast_chunk_len(&self) -> usize {
+        self.episode_len.min(64)
+    }
+
+    pub fn med_seq_len(&self) -> usize {
+        (self.episode_len / 4).clamp(8, 64)
+    }
+
+    pub fn slow_seq_len(&self) -> usize {
+        (self.med_seq_len() / 4).clamp(4, 32)
+    }
+
+    pub fn deep_seq_len(&self) -> usize {
+        (self.slow_seq_len() / 4).clamp(2, 16)
+    }
+
+    pub fn fast_head_parad_cfg(&self) -> ParADTrainerConfig {
+        ParADTrainerConfig {
+            agent_id: self.agent_id,
+            out_dim: 256,
+            in_dim: self.d_fast,
+            batch_size: self.batch_size,
+            seq_len: self.fast_chunk_len(),
+            a_q15: 0,
+            b_q15: 32700,
+            huber_delta: self.theta_chunk_q12,
+            lr_q12: self.lr_fast_q12,
+            beta_q12: 3072,
+            wd_shift: 11,
+            max_abs_w: 8192,
+        }
+    }
+
+    pub fn fast_to_med_parad_cfg(&self) -> ParADTrainerConfig {
+        ParADTrainerConfig {
+            agent_id: self.agent_id,
+            out_dim: self.d_med,
+            in_dim: self.d_fast,
+            batch_size: self.batch_size,
+            seq_len: self.med_seq_len(),
+            a_q15: 28672,
+            b_q15: 8192,
+            huber_delta: 512,
+            lr_q12: self.lr_med_q12,
+            beta_q12: 3072,
+            wd_shift: 11,
+            max_abs_w: 8192,
+        }
+    }
+
+    pub fn med_to_fast_parad_cfg(&self) -> ParADTrainerConfig {
+        ParADTrainerConfig {
+            agent_id: self.agent_id,
+            out_dim: self.d_fast,
+            in_dim: self.d_med,
+            batch_size: self.batch_size,
+            seq_len: self.med_seq_len(),
+            a_q15: 28672,
+            b_q15: 8192,
+            huber_delta: 512,
+            lr_q12: self.lr_med_q12,
+            beta_q12: 3072,
+            wd_shift: 11,
+            max_abs_w: 8192,
+        }
+    }
+
+    pub fn med_moe_cfg(&self) -> SparseMoEParADConfig {
+        SparseMoEParADConfig {
+            agent_id: self.agent_id,
+            layer_idx: 0,
+            num_experts: self.num_med_experts,
+            out_dim: self.d_expert,
+            in_dim: self.d_med,
+            batch_size: self.batch_size,
+            seq_len: self.med_seq_len(),
+            a_q15: 28672,
+            b_q15: 8192,
+            huber_delta: 512,
+            lr_q12: self.lr_med_q12,
+            beta_q12: 3072,
+            wd_shift: 11,
+            max_abs_w: 8192,
+            seed: self.seed ^ 0x4D45_4401,
+        }
+    }
+
+    pub fn med_to_slow_parad_cfg(&self) -> ParADTrainerConfig {
+        ParADTrainerConfig {
+            agent_id: self.agent_id,
+            out_dim: self.d_slow,
+            in_dim: self.d_med,
+            batch_size: self.batch_size,
+            seq_len: self.slow_seq_len(),
+            a_q15: 30720,
+            b_q15: 6144,
+            huber_delta: 512,
+            lr_q12: self.lr_slow_q12,
+            beta_q12: 3072,
+            wd_shift: 11,
+            max_abs_w: 8192,
+        }
+    }
+
+    pub fn slow_to_med_parad_cfg(&self) -> ParADTrainerConfig {
+        ParADTrainerConfig {
+            agent_id: self.agent_id,
+            out_dim: self.d_med,
+            in_dim: self.d_slow,
+            batch_size: self.batch_size,
+            seq_len: self.slow_seq_len(),
+            a_q15: 30720,
+            b_q15: 6144,
+            huber_delta: 512,
+            lr_q12: self.lr_slow_q12,
+            beta_q12: 3072,
+            wd_shift: 11,
+            max_abs_w: 8192,
+        }
+    }
+
+    pub fn slow_moe_cfg(&self) -> SparseMoEParADConfig {
+        SparseMoEParADConfig {
+            agent_id: self.agent_id,
+            layer_idx: 1,
+            num_experts: self.num_slow_experts,
+            out_dim: self.d_expert,
+            in_dim: self.d_slow,
+            batch_size: self.batch_size,
+            seq_len: self.slow_seq_len(),
+            a_q15: 30720,
+            b_q15: 6144,
+            huber_delta: 512,
+            lr_q12: self.lr_slow_q12,
+            beta_q12: 3072,
+            wd_shift: 11,
+            max_abs_w: 8192,
+            seed: self.seed ^ 0x534C_4F57,
+        }
+    }
+
+    pub fn slow_to_deep_parad_cfg(&self) -> ParADTrainerConfig {
+        ParADTrainerConfig {
+            agent_id: self.agent_id,
+            out_dim: self.d_deep,
+            in_dim: self.d_slow,
+            batch_size: self.batch_size,
+            seq_len: self.deep_seq_len(),
+            a_q15: 31744,
+            b_q15: 4096,
+            huber_delta: 512,
+            lr_q12: self.lr_deep_q12,
+            beta_q12: 3072,
+            wd_shift: 12,
+            max_abs_w: 8192,
+        }
+    }
+
+    pub fn deep_to_slow_parad_cfg(&self) -> ParADTrainerConfig {
+        ParADTrainerConfig {
+            agent_id: self.agent_id,
+            out_dim: self.d_slow,
+            in_dim: self.d_deep,
+            batch_size: self.batch_size,
+            seq_len: self.deep_seq_len(),
+            a_q15: 31744,
+            b_q15: 4096,
+            huber_delta: 512,
+            lr_q12: self.lr_deep_q12,
+            beta_q12: 3072,
+            wd_shift: 12,
+            max_abs_w: 8192,
+        }
+    }
+}
+
+/// Full 4-Clock GPU Circadian Sleep `ParAD` Engine (`@fast + @med + @slow + @deep` in VRAM,
+/// chunked `256-512`-byte episodes, 4-Tier `BennaFusiCascade4Gpu` + surprise homeostasis, `0-LSB`!).
+pub struct FourClockGpuSleepEngine {
+    pub cfg: FourClockSleepGpuConfig,
+    parad: ParADGpuTrainer,
+    bf_gpu: BennaFusiCascade4Gpu,
+
+    slab_byte_head: ParADTrainerSlab,
+    bf_byte_head: BennaFusiCascade4Slab,
+    bg_byte_head: wgpu::BindGroup,
+
+    slab_fast_to_med: ParADTrainerSlab,
+    bf_fast_to_med: BennaFusiCascade4Slab,
+    bg_fast_to_med: wgpu::BindGroup,
+    slab_med_to_fast: ParADTrainerSlab,
+    bf_med_to_fast: BennaFusiCascade4Slab,
+    bg_med_to_fast: wgpu::BindGroup,
+    med_moe: SparseExpertParADTrainer,
+
+    slab_med_to_slow: ParADTrainerSlab,
+    bf_med_to_slow: BennaFusiCascade4Slab,
+    bg_med_to_slow: wgpu::BindGroup,
+    slab_slow_to_med: ParADTrainerSlab,
+    bf_slow_to_med: BennaFusiCascade4Slab,
+    bg_slow_to_med: wgpu::BindGroup,
+    slow_moe: SparseExpertParADTrainer,
+
+    slab_slow_to_deep: ParADTrainerSlab,
+    bf_slow_to_deep: BennaFusiCascade4Slab,
+    bg_slow_to_deep: wgpu::BindGroup,
+    slab_deep_to_slow: ParADTrainerSlab,
+    bf_deep_to_slow: BennaFusiCascade4Slab,
+    bg_deep_to_slow: wgpu::BindGroup,
+
+    med_touched: std::collections::BTreeSet<usize>,
+    slow_touched: std::collections::BTreeSet<usize>,
+}
+
+impl FourClockGpuSleepEngine {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        ctx: GpuContext,
+        parad_wgsl: &str,
+        cfg: FourClockSleepGpuConfig,
+        init_state: &FourClockSleepState,
+        med_experts_init: &[Vec<i16>],
+        slow_experts_init: &[Vec<i16>],
+    ) -> Result<Self, GpuError> {
+        let parad = ParADGpuTrainer::new(ctx.clone(), parad_wgsl)?;
+        let bf_gpu = BennaFusiCascade4Gpu::new(ctx.clone())?;
+
+        let mk_triple = |pcfg: ParADTrainerConfig,
+                         cas: &BennaFusiCascade4Host,
+                         mom: &[i32]|
+         -> Result<(ParADTrainerSlab, BennaFusiCascade4Slab, wgpu::BindGroup), GpuError> {
+            let w_i32: Vec<i32> = cas.u0.iter().map(|&v| v as i32).collect();
+            let slab = parad.create_slab(pcfg, &w_i32)?;
+            parad.load_weights_opt(&slab, &w_i32, mom)?;
+            let bf_slab = bf_gpu.create_slab(cas)?;
+            let bg = bf_gpu.create_reconcile_bind_group(&bf_slab, &slab)?;
+            Ok((slab, bf_slab, bg))
+        };
+
+        let (slab_byte_head, bf_byte_head, bg_byte_head) = mk_triple(
+            cfg.fast_head_parad_cfg(),
+            &init_state.cas_byte_head,
+            &init_state.mom_byte_head,
+        )?;
+        let (slab_fast_to_med, bf_fast_to_med, bg_fast_to_med) = mk_triple(
+            cfg.fast_to_med_parad_cfg(),
+            &init_state.cas_fast_to_med,
+            &init_state.mom_fast_to_med,
+        )?;
+        let (slab_med_to_fast, bf_med_to_fast, bg_med_to_fast) = mk_triple(
+            cfg.med_to_fast_parad_cfg(),
+            &init_state.cas_med_to_fast,
+            &init_state.mom_med_to_fast,
+        )?;
+        let (slab_med_to_slow, bf_med_to_slow, bg_med_to_slow) = mk_triple(
+            cfg.med_to_slow_parad_cfg(),
+            &init_state.cas_med_to_slow,
+            &init_state.mom_med_to_slow,
+        )?;
+        let (slab_slow_to_med, bf_slow_to_med, bg_slow_to_med) = mk_triple(
+            cfg.slow_to_med_parad_cfg(),
+            &init_state.cas_slow_to_med,
+            &init_state.mom_slow_to_med,
+        )?;
+        let (slab_slow_to_deep, bf_slow_to_deep, bg_slow_to_deep) = mk_triple(
+            cfg.slow_to_deep_parad_cfg(),
+            &init_state.cas_slow_to_deep,
+            &init_state.mom_slow_to_deep,
+        )?;
+        let (slab_deep_to_slow, bf_deep_to_slow, bg_deep_to_slow) = mk_triple(
+            cfg.deep_to_slow_parad_cfg(),
+            &init_state.cas_deep_to_slow,
+            &init_state.mom_deep_to_slow,
+        )?;
+
+        let med_mcfg = cfg.med_moe_cfg();
+        let mut med_moe =
+            SparseExpertParADTrainer::new(ctx.clone(), parad_wgsl, med_mcfg, 16)?;
+        for (ei, mw16) in med_experts_init.iter().enumerate() {
+            let mw: Vec<i32> = mw16.iter().map(|&v| v as i32).collect();
+            med_moe.seed_expert(ei, mw, vec![0i32; med_mcfg.expert_weight_count()])?;
+        }
+        let slow_mcfg = cfg.slow_moe_cfg();
+        let mut slow_moe =
+            SparseExpertParADTrainer::new(ctx, parad_wgsl, slow_mcfg, 16)?;
+        for (ei, mw16) in slow_experts_init.iter().enumerate() {
+            let mw: Vec<i32> = mw16.iter().map(|&v| v as i32).collect();
+            slow_moe.seed_expert(ei, mw, vec![0i32; slow_mcfg.expert_weight_count()])?;
+        }
+
+        Ok(Self {
+            cfg,
+            parad,
+            bf_gpu,
+            slab_byte_head,
+            bf_byte_head,
+            bg_byte_head,
+            slab_fast_to_med,
+            bf_fast_to_med,
+            bg_fast_to_med,
+            slab_med_to_fast,
+            bf_med_to_fast,
+            bg_med_to_fast,
+            med_moe,
+            slab_med_to_slow,
+            bf_med_to_slow,
+            bg_med_to_slow,
+            slab_slow_to_med,
+            bf_slow_to_med,
+            bg_slow_to_med,
+            slow_moe,
+            slab_slow_to_deep,
+            bf_slow_to_deep,
+            bg_slow_to_deep,
+            slab_deep_to_slow,
+            bf_deep_to_slow,
+            bg_deep_to_slow,
+            med_touched: std::collections::BTreeSet::new(),
+            slow_touched: std::collections::BTreeSet::new(),
+        })
+    }
+
+    /// Upload all 7 4-tier cascade slabs + momentum buffers ONCE before a sleep burst.
+    pub fn upload_state(&mut self, state: &FourClockSleepState) -> Result<(), GpuError> {
+        let up = |slab: &ParADTrainerSlab,
+                  bf: &BennaFusiCascade4Slab,
+                  cas: &BennaFusiCascade4Host,
+                  mom: &[i32]|
+         -> Result<(), GpuError> {
+            let w_i32: Vec<i32> = cas.u0.iter().map(|&v| v as i32).collect();
+            self.parad.load_weights_opt(slab, &w_i32, mom)?;
+            self.bf_gpu.upload_host(bf, cas)?;
+            Ok(())
+        };
+        up(&self.slab_byte_head, &self.bf_byte_head, &state.cas_byte_head, &state.mom_byte_head)?;
+        up(&self.slab_fast_to_med, &self.bf_fast_to_med, &state.cas_fast_to_med, &state.mom_fast_to_med)?;
+        up(&self.slab_med_to_fast, &self.bf_med_to_fast, &state.cas_med_to_fast, &state.mom_med_to_fast)?;
+        up(&self.slab_med_to_slow, &self.bf_med_to_slow, &state.cas_med_to_slow, &state.mom_med_to_slow)?;
+        up(&self.slab_slow_to_med, &self.bf_slow_to_med, &state.cas_slow_to_med, &state.mom_slow_to_med)?;
+        up(&self.slab_slow_to_deep, &self.bf_slow_to_deep, &state.cas_slow_to_deep, &state.mom_slow_to_deep)?;
+        up(&self.slab_deep_to_slow, &self.bf_deep_to_slow, &state.cas_deep_to_slow, &state.mom_deep_to_slow)?;
+        self.med_touched.clear();
+        self.slow_touched.clear();
+        Ok(())
+    }
+
+    /// Execute one full 4-clock (`@fast + @med + @slow + @deep`) GPU circadian sleep `ParAD`
+    /// step over a `[B, episode_len]` (`256-512`-byte) lived-journal batch completely in VRAM!
+    pub fn sleep_episode_batch(
+        &mut self,
+        fast_inputs: &[i32],
+        target_bytes: &[u8],
+    ) -> Result<FourClockSleepReceipt, GpuError> {
+        let t0 = Instant::now();
+        let b_sz = self.cfg.batch_size;
+        let ep_len = self.cfg.episode_len;
+
+        // Clock 1: `@fast` chunked 256-512B Autoregressive Byte-CE `ParAD` + BennaFusiCascade4
+        let fast_rec = self.parad.train_step_byte_ce_chunked_cascade(
+            &mut self.slab_byte_head,
+            &self.bf_gpu,
+            &self.bf_byte_head,
+            fast_inputs,
+            target_bytes,
+            ep_len,
+            self.cfg.theta_chunk_q12,
+        )?;
+        let surprise = fast_rec.mean_ce_bits_q12;
+
+        // Clocks 2, 3, 4 (`@med`, `@slow`, `@deep`): pool hierarchical features and FUSE all 6
+        // dense `ParAD` + `BennaFusiCascade4` updates into ONE SINGLE GPU command buffer submit!
+        let t_med = self.cfg.med_seq_len();
+        let med_in =
+            pool_clock_features_q12(fast_inputs, b_sz, ep_len, self.cfg.d_fast, t_med, self.cfg.d_med);
+        let med_fast_owned;
+        let med_fast_pool: &[i32] = if self.cfg.d_med == self.cfg.d_fast {
+            &med_in
+        } else {
+            med_fast_owned = pool_clock_features_q12(
+                fast_inputs,
+                b_sz,
+                ep_len,
+                self.cfg.d_fast,
+                t_med,
+                self.cfg.d_fast,
+            );
+            &med_fast_owned
+        };
+        let med_tgt_med =
+            build_next_step_clock_targets_q12(&med_in, b_sz, t_med, self.cfg.d_med, self.cfg.d_med);
+        let med_tgt_fast_owned;
+        let med_tgt_fast: &[i32] = if self.cfg.d_med == self.cfg.d_fast {
+            &med_tgt_med
+        } else {
+            med_tgt_fast_owned = build_next_step_clock_targets_q12(
+                med_fast_pool,
+                b_sz,
+                t_med,
+                self.cfg.d_fast,
+                self.cfg.d_fast,
+            );
+            &med_tgt_fast_owned
+        };
+        let med_tgt_exp_owned;
+        let med_tgt_exp: &[i32] = if self.cfg.d_expert == self.cfg.d_med {
+            &med_tgt_med
+        } else {
+            med_tgt_exp_owned = build_next_step_clock_targets_q12(
+                &med_in,
+                b_sz,
+                t_med,
+                self.cfg.d_med,
+                self.cfg.d_expert,
+            );
+            &med_tgt_exp_owned
+        };
+
+        let t_slow = self.cfg.slow_seq_len();
+        let slow_in =
+            pool_clock_features_q12(&med_in, b_sz, t_med, self.cfg.d_med, t_slow, self.cfg.d_slow);
+        let slow_med_owned;
+        let slow_med_pool: &[i32] = if self.cfg.d_slow == self.cfg.d_med {
+            &slow_in
+        } else {
+            slow_med_owned = pool_clock_features_q12(
+                &med_in,
+                b_sz,
+                t_med,
+                self.cfg.d_med,
+                t_slow,
+                self.cfg.d_med,
+            );
+            &slow_med_owned
+        };
+        let slow_tgt_slow = build_next_step_clock_targets_q12(
+            &slow_in,
+            b_sz,
+            t_slow,
+            self.cfg.d_slow,
+            self.cfg.d_slow,
+        );
+        let slow_tgt_med_owned;
+        let slow_tgt_med: &[i32] = if self.cfg.d_slow == self.cfg.d_med {
+            &slow_tgt_slow
+        } else {
+            slow_tgt_med_owned = build_next_step_clock_targets_q12(
+                slow_med_pool,
+                b_sz,
+                t_slow,
+                self.cfg.d_med,
+                self.cfg.d_med,
+            );
+            &slow_tgt_med_owned
+        };
+        let slow_tgt_exp_owned;
+        let slow_tgt_exp: &[i32] = if self.cfg.d_expert == self.cfg.d_slow {
+            &slow_tgt_slow
+        } else {
+            slow_tgt_exp_owned = build_next_step_clock_targets_q12(
+                &slow_in,
+                b_sz,
+                t_slow,
+                self.cfg.d_slow,
+                self.cfg.d_expert,
+            );
+            &slow_tgt_exp_owned
+        };
+
+        let t_deep = self.cfg.deep_seq_len();
+        let deep_in =
+            pool_clock_features_q12(&slow_in, b_sz, t_slow, self.cfg.d_slow, t_deep, self.cfg.d_deep);
+        let deep_slow_owned;
+        let deep_slow_pool: &[i32] = if self.cfg.d_deep == self.cfg.d_slow {
+            &deep_in
+        } else {
+            deep_slow_owned = pool_clock_features_q12(
+                &slow_in,
+                b_sz,
+                t_slow,
+                self.cfg.d_slow,
+                t_deep,
+                self.cfg.d_slow,
+            );
+            &deep_slow_owned
+        };
+        let deep_tgt_deep = build_next_step_clock_targets_q12(
+            &deep_in,
+            b_sz,
+            t_deep,
+            self.cfg.d_deep,
+            self.cfg.d_deep,
+        );
+        let deep_tgt_slow_owned;
+        let deep_tgt_slow: &[i32] = if self.cfg.d_deep == self.cfg.d_slow {
+            &deep_tgt_deep
+        } else {
+            deep_tgt_slow_owned = build_next_step_clock_targets_q12(
+                deep_slow_pool,
+                b_sz,
+                t_deep,
+                self.cfg.d_slow,
+                self.cfg.d_slow,
+            );
+            &deep_tgt_slow_owned
+        };
+
+        // Queue all 6 disjoint dense batches & Benna-Fusi surprise configs before ONE fused submit:
+        self.parad
+            .upload_batch(&self.slab_fast_to_med, med_fast_pool, &med_tgt_med)?;
+        self.parad
+            .upload_batch(&self.slab_med_to_fast, &med_in, med_tgt_fast)?;
+        self.parad
+            .upload_batch(&self.slab_med_to_slow, slow_med_pool, &slow_tgt_slow)?;
+        self.parad
+            .upload_batch(&self.slab_slow_to_med, &slow_in, slow_tgt_med)?;
+        self.parad
+            .upload_batch(&self.slab_slow_to_deep, deep_slow_pool, &deep_tgt_deep)?;
+        self.parad
+            .upload_batch(&self.slab_deep_to_slow, &deep_in, deep_tgt_slow)?;
+
+        let _ = &self.bg_byte_head;
+        for bf in [
+            &self.bf_fast_to_med,
+            &self.bf_med_to_fast,
+            &self.bf_med_to_slow,
+            &self.bf_slow_to_med,
+            &self.bf_slow_to_deep,
+            &self.bf_deep_to_slow,
+        ] {
+            self.bf_gpu.write_reconcile_cfg(bf, surprise, true);
+        }
+
+        let mut enc = self
+            .parad
+            .ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("four_clock_med_slow_deep_fused"),
+            });
+        for (slab, bf, bg) in [
+            (&self.slab_fast_to_med, &self.bf_fast_to_med, &self.bg_fast_to_med),
+            (&self.slab_med_to_fast, &self.bf_med_to_fast, &self.bg_med_to_fast),
+            (&self.slab_med_to_slow, &self.bf_med_to_slow, &self.bg_med_to_slow),
+            (&self.slab_slow_to_med, &self.bf_slow_to_med, &self.bg_slow_to_med),
+            (&self.slab_slow_to_deep, &self.bf_slow_to_deep, &self.bg_slow_to_deep),
+            (&self.slab_deep_to_slow, &self.bf_deep_to_slow, &self.bg_deep_to_slow),
+        ] {
+            self.parad.encode_full_step(&mut enc, slab);
+            self.bf_gpu.encode_reconcile_pass(&mut enc, bf, bg);
+        }
+        self.parad.ctx.queue.submit(Some(enc.finish()));
+        let _ = self.parad.ctx.device.poll(wgpu::Maintain::Wait);
+
+        // Sparse Top-2 `2*E8` MoE experts on `@med` and `@slow`:
+        let med_moe_rec = self.med_moe.train_routed_step(&med_in, med_tgt_exp, None)?;
+        for &eid in &med_moe_rec.routed_experts {
+            self.med_touched.insert(eid);
+        }
+        let slow_moe_rec = self
+            .slow_moe
+            .train_routed_step(&slow_in, slow_tgt_exp, None)?;
+        for &eid in &slow_moe_rec.routed_experts {
+            self.slow_touched.insert(eid);
+        }
+
+        Ok(FourClockSleepReceipt {
+            fast_bytes_trained: fast_rec.total_bytes,
+            fast_mean_bpb_q12: fast_rec.mean_ce_bits_q12,
+            fast_compression_q8: fast_rec.compression_ratio_q8,
+            med_steps: b_sz * t_med,
+            slow_steps: b_sz * t_slow,
+            deep_steps: b_sz * t_deep,
+            med_routed_experts: med_moe_rec.routed_experts.to_vec(),
+            slow_routed_experts: slow_moe_rec.routed_experts.to_vec(),
+            elapsed_us: t0.elapsed().as_micros() as u64,
+        })
+    }
+
+    /// Read back all 7 4-tier cascade slabs + momentum + touched `med`/`slow` MoE experts ONCE!
+    pub fn readback_state(&self, state: &mut FourClockSleepState) -> Result<(), GpuError> {
+        let down = |slab: &ParADTrainerSlab,
+                    bf: &BennaFusiCascade4Slab,
+                    cas: &mut BennaFusiCascade4Host,
+                    mom: &mut Vec<i32>|
+         -> Result<(), GpuError> {
+            self.bf_gpu.readback_host(bf, cas)?;
+            let rb = self.parad.readback(slab)?;
+            *mom = rb.momentum;
+            Ok(())
+        };
+        down(&self.slab_byte_head, &self.bf_byte_head, &mut state.cas_byte_head, &mut state.mom_byte_head)?;
+        down(&self.slab_fast_to_med, &self.bf_fast_to_med, &mut state.cas_fast_to_med, &mut state.mom_fast_to_med)?;
+        down(&self.slab_med_to_fast, &self.bf_med_to_fast, &mut state.cas_med_to_fast, &mut state.mom_med_to_fast)?;
+        down(&self.slab_med_to_slow, &self.bf_med_to_slow, &mut state.cas_med_to_slow, &mut state.mom_med_to_slow)?;
+        down(&self.slab_slow_to_med, &self.bf_slow_to_med, &mut state.cas_slow_to_med, &mut state.mom_slow_to_med)?;
+        down(&self.slab_slow_to_deep, &self.bf_slow_to_deep, &mut state.cas_slow_to_deep, &mut state.mom_slow_to_deep)?;
+        down(&self.slab_deep_to_slow, &self.bf_deep_to_slow, &mut state.cas_deep_to_slow, &mut state.mom_deep_to_slow)?;
+
+        state.med_expert_updates.clear();
+        for &eid in &self.med_touched {
+            if let Some((mw, _)) = self.med_moe.expert_master_and_mom(eid) {
+                let (codes, scales) = self.med_moe.read_expert_e8_packed(eid)?;
+                state
+                    .med_expert_updates
+                    .insert(eid, (mw.to_vec(), codes, scales));
+            }
+        }
+        state.slow_expert_updates.clear();
+        for &eid in &self.slow_touched {
+            if let Some((mw, _)) = self.slow_moe.expert_master_and_mom(eid) {
+                let (codes, scales) = self.slow_moe.read_expert_e8_packed(eid)?;
+                state
+                    .slow_expert_updates
+                    .insert(eid, (mw.to_vec(), codes, scales));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Exact pure-integer CPU reference matching `FourClockGpuSleepEngine` bit-for-bit (`0-LSB`)!
+pub struct FourClockCpuSleepEngine {
+    pub cfg: FourClockSleepGpuConfig,
+    med_router: Vec<i32>,
+    med_masters: Vec<Vec<i32>>,
+    med_moms: Vec<Vec<i32>>,
+    slow_router: Vec<i32>,
+    slow_masters: Vec<Vec<i32>>,
+    slow_moms: Vec<Vec<i32>>,
+}
+
+impl FourClockCpuSleepEngine {
+    pub fn new(
+        cfg: FourClockSleepGpuConfig,
+        med_experts_init: &[Vec<i16>],
+        slow_experts_init: &[Vec<i16>],
+    ) -> Self {
+        let med_mcfg = cfg.med_moe_cfg();
+        let slow_mcfg = cfg.slow_moe_cfg();
+        let med_router = deterministic_expert_master_w(
+            med_mcfg.seed ^ 0x524F_5554_4552_3132,
+            med_mcfg.layer_idx,
+            0,
+            med_mcfg.num_experts * med_mcfg.in_dim,
+        );
+        let slow_router = deterministic_expert_master_w(
+            slow_mcfg.seed ^ 0x524F_5554_4552_3132,
+            slow_mcfg.layer_idx,
+            0,
+            slow_mcfg.num_experts * slow_mcfg.in_dim,
+        );
+        Self {
+            cfg,
+            med_router,
+            med_masters: med_experts_init
+                .iter()
+                .map(|w| w.iter().map(|&v| v as i32).collect())
+                .collect(),
+            med_moms: (0..med_mcfg.num_experts)
+                .map(|_| vec![0i32; med_mcfg.expert_weight_count()])
+                .collect(),
+            slow_router,
+            slow_masters: slow_experts_init
+                .iter()
+                .map(|w| w.iter().map(|&v| v as i32).collect())
+                .collect(),
+            slow_moms: (0..slow_mcfg.num_experts)
+                .map(|_| vec![0i32; slow_mcfg.expert_weight_count()])
+                .collect(),
+        }
+    }
+
+    pub fn sleep_episode_batch(
+        &mut self,
+        state: &mut FourClockSleepState,
+        fast_inputs: &[i32],
+        target_bytes: &[u8],
+    ) -> FourClockSleepReceipt {
+        let t0 = Instant::now();
+        let b_sz = self.cfg.batch_size;
+        let ep_len = self.cfg.episode_len;
+
+        // Clock 1: `@fast`
+        let fast_rec = parad_byte_ce_chunked_cascade_cpu_ref(
+            &self.cfg.fast_head_parad_cfg(),
+            &mut state.cas_byte_head,
+            &mut state.mom_byte_head,
+            fast_inputs,
+            target_bytes,
+            ep_len,
+            self.cfg.theta_chunk_q12,
+        );
+        let surprise = fast_rec.mean_ce_bits_q12;
+
+        let step_dense = |pcfg: ParADTrainerConfig,
+                          cas: &mut BennaFusiCascade4Host,
+                          mom: &mut [i32],
+                          inp: &[i32],
+                          tgt: &[i32]| {
+            let mut mw: Vec<i32> = cas.u0.iter().map(|&v| v as i32).collect();
+            let _ = parad_train_step_cpu_ref(&pcfg, &mut mw, mom, inp, tgt);
+            cas.reconcile_proposed_w_cpu_ref(&mut mw, surprise, true);
+        };
+
+        let step_moe = |mcfg: SparseMoEParADConfig,
+                        router: &[i32],
+                        masters: &mut [Vec<i32>],
+                        moms: &mut [Vec<i32>],
+                        updates: &mut std::collections::BTreeMap<usize, (Vec<i32>, Vec<u32>, Vec<u32>)>,
+                        inp: &[i32],
+                        tgt: &[i32]|
+         -> Vec<usize> {
+            let bt = mcfg.batch_size * mcfg.seq_len;
+            let d_in = mcfg.in_dim;
+            let mut x_sum = vec![0i32; d_in];
+            for c in 0..d_in {
+                let mut acc = 0i64;
+                for s in 0..bt {
+                    acc += inp[s * d_in + c] as i64;
+                }
+                x_sum[c] = (acc / bt as i64).clamp(-32768, 32767) as i32;
+            }
+            let (routed, _) = sparse_top2_route_experts(router, mcfg.num_experts, d_in, &x_sum);
+            let pcfg = mcfg.to_parad_cfg();
+            for &eid in &routed {
+                let rb = parad_train_step_cpu_ref(&pcfg, &mut masters[eid], &mut moms[eid], inp, tgt);
+                updates.insert(eid, (rb.master_w, rb.e8_codes, rb.e8_scales));
+            }
+            routed.to_vec()
+        };
+
+        // Clock 2: `@med`
+        let t_med = self.cfg.med_seq_len();
+        let med_fast_pool =
+            pool_clock_features_q12(fast_inputs, b_sz, ep_len, self.cfg.d_fast, t_med, self.cfg.d_fast);
+        let med_in =
+            pool_clock_features_q12(fast_inputs, b_sz, ep_len, self.cfg.d_fast, t_med, self.cfg.d_med);
+        let med_tgt_med =
+            build_next_step_clock_targets_q12(&med_in, b_sz, t_med, self.cfg.d_med, self.cfg.d_med);
+        let med_tgt_fast = build_next_step_clock_targets_q12(
+            &med_fast_pool,
+            b_sz,
+            t_med,
+            self.cfg.d_fast,
+            self.cfg.d_fast,
+        );
+        let med_tgt_exp = build_next_step_clock_targets_q12(
+            &med_in,
+            b_sz,
+            t_med,
+            self.cfg.d_med,
+            self.cfg.d_expert,
+        );
+        step_dense(
+            self.cfg.fast_to_med_parad_cfg(),
+            &mut state.cas_fast_to_med,
+            &mut state.mom_fast_to_med,
+            &med_fast_pool,
+            &med_tgt_med,
+        );
+        step_dense(
+            self.cfg.med_to_fast_parad_cfg(),
+            &mut state.cas_med_to_fast,
+            &mut state.mom_med_to_fast,
+            &med_in,
+            &med_tgt_fast,
+        );
+        let med_routed = step_moe(
+            self.cfg.med_moe_cfg(),
+            &self.med_router,
+            &mut self.med_masters,
+            &mut self.med_moms,
+            &mut state.med_expert_updates,
+            &med_in,
+            &med_tgt_exp,
+        );
+
+        // Clock 3: `@slow`
+        let t_slow = self.cfg.slow_seq_len();
+        let slow_med_pool =
+            pool_clock_features_q12(&med_in, b_sz, t_med, self.cfg.d_med, t_slow, self.cfg.d_med);
+        let slow_in =
+            pool_clock_features_q12(&med_in, b_sz, t_med, self.cfg.d_med, t_slow, self.cfg.d_slow);
+        let slow_tgt_slow = build_next_step_clock_targets_q12(
+            &slow_in,
+            b_sz,
+            t_slow,
+            self.cfg.d_slow,
+            self.cfg.d_slow,
+        );
+        let slow_tgt_med = build_next_step_clock_targets_q12(
+            &slow_med_pool,
+            b_sz,
+            t_slow,
+            self.cfg.d_med,
+            self.cfg.d_med,
+        );
+        let slow_tgt_exp = build_next_step_clock_targets_q12(
+            &slow_in,
+            b_sz,
+            t_slow,
+            self.cfg.d_slow,
+            self.cfg.d_expert,
+        );
+        step_dense(
+            self.cfg.med_to_slow_parad_cfg(),
+            &mut state.cas_med_to_slow,
+            &mut state.mom_med_to_slow,
+            &slow_med_pool,
+            &slow_tgt_slow,
+        );
+        step_dense(
+            self.cfg.slow_to_med_parad_cfg(),
+            &mut state.cas_slow_to_med,
+            &mut state.mom_slow_to_med,
+            &slow_in,
+            &slow_tgt_med,
+        );
+        let slow_routed = step_moe(
+            self.cfg.slow_moe_cfg(),
+            &self.slow_router,
+            &mut self.slow_masters,
+            &mut self.slow_moms,
+            &mut state.slow_expert_updates,
+            &slow_in,
+            &slow_tgt_exp,
+        );
+
+        // Clock 4: `@deep`
+        let t_deep = self.cfg.deep_seq_len();
+        let deep_slow_pool =
+            pool_clock_features_q12(&slow_in, b_sz, t_slow, self.cfg.d_slow, t_deep, self.cfg.d_slow);
+        let deep_in =
+            pool_clock_features_q12(&slow_in, b_sz, t_slow, self.cfg.d_slow, t_deep, self.cfg.d_deep);
+        let deep_tgt_deep = build_next_step_clock_targets_q12(
+            &deep_in,
+            b_sz,
+            t_deep,
+            self.cfg.d_deep,
+            self.cfg.d_deep,
+        );
+        let deep_tgt_slow = build_next_step_clock_targets_q12(
+            &deep_slow_pool,
+            b_sz,
+            t_deep,
+            self.cfg.d_slow,
+            self.cfg.d_slow,
+        );
+        step_dense(
+            self.cfg.slow_to_deep_parad_cfg(),
+            &mut state.cas_slow_to_deep,
+            &mut state.mom_slow_to_deep,
+            &deep_slow_pool,
+            &deep_tgt_deep,
+        );
+        step_dense(
+            self.cfg.deep_to_slow_parad_cfg(),
+            &mut state.cas_deep_to_slow,
+            &mut state.mom_deep_to_slow,
+            &deep_in,
+            &deep_tgt_slow,
+        );
+
+        FourClockSleepReceipt {
+            fast_bytes_trained: fast_rec.total_bytes,
+            fast_mean_bpb_q12: fast_rec.mean_ce_bits_q12,
+            fast_compression_q8: fast_rec.compression_ratio_q8,
+            med_steps: b_sz * t_med,
+            slow_steps: b_sz * t_slow,
+            deep_steps: b_sz * t_deep,
+            med_routed_experts: med_routed,
+            slow_routed_experts: slow_routed,
+            elapsed_us: t0.elapsed().as_micros() as u64,
+        }
     }
 }
 
@@ -5780,5 +8158,69 @@ mod tests {
             rep.speedup_compute,
             rep.effective_bandwidth_gb_s,
         );
+    }
+
+    #[test]
+    fn benna_fusi_cascade4_gpu_equals_cpu_zero_lsb_and_conservation() {
+        let audit = validate_wgsl_zero_float(BENNA_FUSI_CASCADE4_WGSL)
+            .expect("BENNA_FUSI_CASCADE4_WGSL zero-float audit");
+        assert!(audit.zero_float_certified);
+        assert_eq!(audit.workgroup_shared_bytes, 0);
+
+        let d_audit = validate_wgsl_zero_float(DENSE_Q12_BATCH_WGSL)
+            .expect("DENSE_Q12_BATCH_WGSL zero-float audit");
+        assert!(d_audit.zero_float_certified);
+        assert_eq!(d_audit.workgroup_shared_bytes, 0);
+
+        let Ok(ctx) = GpuContext::acquire() else {
+            eprintln!("[mind_gpu] skipping BennaFusi GPU parity test (no adapter)");
+            return;
+        };
+        let bf_gpu = BennaFusiCascade4Gpu::new(ctx.clone()).expect("BennaFusiCascade4Gpu::new");
+        let n = 4096usize;
+        let init_w: Vec<i16> = (0..n)
+            .map(|i| (((i as i32 * 37) % 1025) - 512) as i16)
+            .collect();
+        let mut cpu_host = BennaFusiCascade4Host::from_init_weights(&init_w, 8192);
+        let mut gpu_host = BennaFusiCascade4Host::from_init_weights(&init_w, 8192);
+        let slab = bf_gpu.create_slab(&gpu_host).expect("create_slab");
+
+        for step in 0..16usize {
+            let deltas: Vec<i32> = (0..n)
+                .map(|i| {
+                    let v = ((i as i32 * 13 + step as i32 * 97) % 401) - 200;
+                    if step >= 8 { -v / 2 } else { v }
+                })
+                .collect();
+            let surprise_q12 = if step < 8 { 7500 } else { 1024 };
+            cpu_host.apply_deltas_cpu_ref(&deltas, surprise_q12, true);
+            bf_gpu
+                .apply_deltas(&slab, &deltas, surprise_q12, true)
+                .expect("gpu apply_deltas");
+        }
+        bf_gpu
+            .readback_host(&slab, &mut gpu_host)
+            .expect("readback_host");
+        assert_eq!(gpu_host, cpu_host, "BennaFusiCascade4 GPU != CPU 0-LSB!");
+        assert!(
+            gpu_host.u3 != init_w,
+            "persistent signal must diffuse into deep tier u3 over 16 steps"
+        );
+
+        // Verify DenseQ12BatchGpu 0-LSB parity against CPU ref:
+        let dense_gpu = DenseQ12BatchGpu::new(ctx).expect("DenseQ12BatchGpu::new");
+        let (nt, d_out, d_in) = (64usize, 128usize, 96usize);
+        let w: Vec<i32> = (0..d_out * d_in)
+            .map(|i| ((i as i32 * 29) % 4097) - 2048)
+            .collect();
+        let x: Vec<i32> = (0..nt * d_in)
+            .map(|i| ((i as i32 * 17) % 4097) - 2048)
+            .collect();
+        let b: Vec<i32> = (0..d_out).map(|i| ((i as i32 * 11) % 513) - 256).collect();
+        let y_gpu = dense_gpu
+            .matmul_batch(&w, &x, Some(&b), nt, d_out, d_in, 12, 16384)
+            .expect("gpu matmul_batch");
+        let y_cpu = dense_q12_batch_cpu_ref(&w, &x, Some(&b), nt, d_out, d_in, 12, 16384);
+        assert_eq!(y_gpu, y_cpu, "DenseQ12BatchGpu GPU != CPU 0-LSB!");
     }
 }
