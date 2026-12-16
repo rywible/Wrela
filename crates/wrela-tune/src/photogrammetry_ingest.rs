@@ -230,6 +230,174 @@ impl Reducer {
     }
 }
 
+/// Compact pure-integer SDF collision hull fitted from offline `.obj`/`.ply` photogrammetry
+/// geometry (Phase 42 §5.2.0). Quantizes coordinates to integer `fix16` units (`scale_units_per_m`)
+/// and records an explicit SHA-256 receipt of the source mesh bytes and fitted primitive bounds.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct IntegerSdfHull {
+    pub center_fix16: [i32; 3],
+    pub half_extents_fix16: [i32; 3],
+    pub bounding_radius_fix16: i32,
+    pub vertex_count: usize,
+    pub max_radial_error_fix16: i32,
+    pub source_sha256: String,
+    pub hull_wrela_expr: String,
+}
+
+/// Parse finite 3D vertex coordinates (`v x y z`) from an ASCII `.obj` photogrammetry scan.
+pub fn parse_obj_vertices(obj_bytes: &[u8]) -> Result<Vec<[f64; 3]>> {
+    let text = std::str::from_utf8(obj_bytes).map_err(|e| format!("invalid UTF-8 .obj: {e}"))?;
+    let mut verts = Vec::new();
+    for (lineno, line) in text.lines().enumerate() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("v ") {
+            let parts: Vec<&str> = rest.split_whitespace().collect();
+            if parts.len() < 3 {
+                return Err(format!(".obj line {}: expected 3 vertex coordinates", lineno + 1));
+            }
+            let mut v = [0.0f64; 3];
+            for i in 0..3 {
+                let n: f64 = parts[i]
+                    .parse()
+                    .map_err(|_| format!(".obj line {}: invalid float '{}'", lineno + 1, parts[i]))?;
+                if !n.is_finite() {
+                    return Err(format!(".obj line {}: non-finite vertex coordinate", lineno + 1));
+                }
+                v[i] = n;
+            }
+            verts.push(v);
+        }
+    }
+    if verts.is_empty() {
+        return Err(".obj contains zero vertices".into());
+    }
+    Ok(verts)
+}
+
+/// Parse finite 3D vertex coordinates from an ASCII `.ply` photogrammetry scan.
+pub fn parse_ply_vertices(ply_bytes: &[u8]) -> Result<Vec<[f64; 3]>> {
+    let text = std::str::from_utf8(ply_bytes).map_err(|e| format!("invalid UTF-8 .ply: {e}"))?;
+    let mut lines = text.lines();
+    if lines.next().map(str::trim) != Some("ply") {
+        return Err("missing 'ply' magic header".into());
+    }
+    let mut ascii_ok = false;
+    let mut expected_verts: Option<usize> = None;
+    let mut header_done = false;
+    for line in &mut lines {
+        let trimmed = line.trim();
+        if trimmed == "format ascii 1.0" {
+            ascii_ok = true;
+        } else if let Some(rest) = trimmed.strip_prefix("element vertex ") {
+            expected_verts = Some(
+                rest.trim()
+                    .parse::<usize>()
+                    .map_err(|_| "invalid .ply vertex count".to_string())?,
+            );
+        } else if trimmed == "end_header" {
+            header_done = true;
+            break;
+        }
+    }
+    if !ascii_ok || !header_done {
+        return Err("only ASCII 1.0 .ply with end_header is supported".into());
+    }
+    let count = expected_verts.ok_or("missing .ply element vertex declaration")?;
+    if count == 0 {
+        return Err(".ply declares zero vertices".into());
+    }
+    let mut verts = Vec::with_capacity(count);
+    for idx in 0..count {
+        let line = lines
+            .next()
+            .ok_or_else(|| format!(".ply truncated at vertex {idx}/{count}"))?;
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() < 3 {
+            return Err(format!(".ply vertex {idx}: expected x y z"));
+        }
+        let mut v = [0.0f64; 3];
+        for i in 0..3 {
+            let n: f64 = parts[i]
+                .parse()
+                .map_err(|_| format!(".ply vertex {idx}: invalid float '{}'", parts[i]))?;
+            if !n.is_finite() {
+                return Err(format!(".ply vertex {idx}: non-finite coordinate"));
+            }
+            v[i] = n;
+        }
+        verts.push(v);
+    }
+    Ok(verts)
+}
+
+/// Fit a conservative pure-integer `box(...) @ move(...)` SDF collision hull enclosing all
+/// parsed scan vertices, returning quantized `fix16` bounds and a checked SHA-256 receipt.
+pub fn fit_integer_sdf_hull(
+    raw_bytes: &[u8],
+    verts: &[[f64; 3]],
+    scale_units_per_m: f64,
+) -> Result<IntegerSdfHull> {
+    if verts.is_empty() || !scale_units_per_m.is_finite() || scale_units_per_m <= 0.0 {
+        return Err("invalid vertices or scale for SDF hull fit".into());
+    }
+    let mut lo = [f64::INFINITY; 3];
+    let mut hi = [f64::NEG_INFINITY; 3];
+    for v in verts {
+        for i in 0..3 {
+            if !v[i].is_finite() {
+                return Err("non-finite vertex in hull fit".into());
+            }
+            lo[i] = lo[i].min(v[i]);
+            hi[i] = hi[i].max(v[i]);
+        }
+    }
+    let mut center_fix16 = [0i32; 3];
+    let mut half_extents_fix16 = [0i32; 3];
+    for i in 0..3 {
+        let lo_q = (lo[i] * scale_units_per_m).floor();
+        let hi_q = (hi[i] * scale_units_per_m).ceil();
+        if lo_q < -32768.0 || hi_q > 32767.0 {
+            return Err("quantized hull exceeds fix16 range [-32768, 32767]".into());
+        }
+        let c = ((lo_q + hi_q) * 0.5).round() as i32;
+        let he = ((hi_q - lo_q) * 0.5).ceil().max(1.0) as i32;
+        center_fix16[i] = c;
+        half_extents_fix16[i] = he;
+    }
+    let mut max_r2 = 0i64;
+    let mut max_radial_err = 0i32;
+    for v in verts {
+        let mut dx_arr = [0i64; 3];
+        for i in 0..3 {
+            let q = (v[i] * scale_units_per_m).round() as i64;
+            dx_arr[i] = (q - i64::from(center_fix16[i])).abs();
+            // Signed box SDF excess outside the fitted hull (conservative => <= 0).
+            let excess = (dx_arr[i] - i64::from(half_extents_fix16[i])).max(0) as i32;
+            max_radial_err = max_radial_err.max(excess);
+        }
+        max_r2 = max_r2.max(dx_arr[0] * dx_arr[0] + dx_arr[1] * dx_arr[1] + dx_arr[2] * dx_arr[2]);
+    }
+    let bounding_radius_fix16 = (max_r2 as f64).sqrt().ceil() as i32;
+    let hull_wrela_expr = format!(
+        "box({}, {}, {}) @ move({}, {}, {})",
+        half_extents_fix16[0],
+        half_extents_fix16[1],
+        half_extents_fix16[2],
+        center_fix16[0],
+        center_fix16[1],
+        center_fix16[2]
+    );
+    Ok(IntegerSdfHull {
+        center_fix16,
+        half_extents_fix16,
+        bounding_radius_fix16,
+        vertex_count: verts.len(),
+        max_radial_error_fix16: max_radial_err,
+        source_sha256: hash(raw_bytes),
+        hull_wrela_expr,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -255,5 +423,27 @@ mod tests {
             "model bounds, atlas UV"
         );
         assert!(lookup("unverified").is_err());
+    }
+
+    #[test]
+    fn fits_conservative_integer_sdf_hull_from_obj_and_ply_and_rejects_malformed() {
+        let obj = b"# CC0 basalt boulder\nv -0.5 0.0 -0.25\nv 0.5 1.0 0.25\nv 0.0 0.5 0.0\n";
+        let obj_verts = parse_obj_vertices(obj).unwrap();
+        let obj_hull = fit_integer_sdf_hull(obj, &obj_verts, 256.0).unwrap();
+        assert_eq!(obj_hull.center_fix16, [0, 128, 0]);
+        assert_eq!(obj_hull.half_extents_fix16, [128, 128, 64]);
+        assert_eq!(obj_hull.max_radial_error_fix16, 0);
+        assert_eq!(obj_hull.hull_wrela_expr, "box(128, 128, 64) @ move(0, 128, 0)");
+
+        let ply = b"ply\nformat ascii 1.0\nelement vertex 2\nend_header\n-0.5 0.0 -0.25\n0.5 1.0 0.25\n";
+        let ply_verts = parse_ply_vertices(ply).unwrap();
+        let ply_hull = fit_integer_sdf_hull(ply, &ply_verts, 256.0).unwrap();
+        assert_eq!(ply_hull.half_extents_fix16, [128, 128, 64]);
+        assert_eq!(ply_hull.max_radial_error_fix16, 0);
+
+        // Negative controls: NaN vertex, truncated PLY, and out-of-fix16 scale rejected.
+        assert!(parse_obj_vertices(b"v NaN 0.0 0.0\n").is_err());
+        assert!(parse_ply_vertices(b"ply\nformat ascii 1.0\nelement vertex 3\nend_header\n0 0 0\n").is_err());
+        assert!(fit_integer_sdf_hull(obj, &obj_verts, 100_000.0).is_err());
     }
 }
