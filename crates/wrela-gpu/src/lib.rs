@@ -14,6 +14,7 @@ pub use session::{GpuFrame, PipelineCache, WrelaGpuSession};
 pub mod audit;
 pub mod formula_wgsl;
 pub mod host;
+pub mod k_hypernet;
 pub mod mind_gpu;
 pub mod par_dispatch;
 pub mod sdf_observe;
@@ -26,6 +27,16 @@ pub use formula_wgsl::{
 pub use host::{
     GpuBurstReport, GpuContext, GpuDeviceInfo, GpuError, GpuStepResult, ParallelBurstConfig,
     WrelaGpuHost,
+};
+pub use k_hypernet::{
+    compute_g_ctx_cpu, expand_2e8_block_cpu, k_hypernet_matvec_cpu_ref,
+    multi_agent_cow_accounting, regime_hash_i8_cpu, squared_error_u64, BennaFusiBlockEntry,
+    BennaFusiCowOverlay, KHyperNetConfig, KHyperNetDispatchReceipt, KHyperNetGpuEngine,
+    KHyperNetResourceReceipt, KHyperNetScale, KHyperNetState, LawConditionedKey,
+    LawGeneratorSeed, LayerTtCores, MultiAgentCowReport, PendingCounterexample,
+    SleepRefactorReceipt, K_HYPERNET_MATVEC_WGSL, K_HYPERNET_MAX_FACTOR_LEN, K_HYPERNET_RANK,
+    K_HYPERNET_ROWS_PER_WG, K_HYPERNET_SEED_BYTES, K_HYPERNET_WORKGROUP_SRAM_BYTES,
+    K_HYPERNET_WORKGROUP_SRAM_CAP_BYTES,
 };
 pub use mind_gpu::{
     dense_matvec_cpu_ref, deterministic_expert_master_w, eprop_outer_update_cpu_ref,
