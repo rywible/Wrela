@@ -1,0 +1,100 @@
+// Phase 42 (Sec 5.3) Certified Runtime Holographic Dual-Space ObservePipe
+// and Zero-Float Q15 Coupled-Form Modal Audio Resonator.
+// Imports OpticalTT, DeltaFlux, and StdObserve. Every uncertified cell
+// falls back strictly to exact reference evaluation. Zero floats.
+import "std/optical_tt.Wrela" as TT;
+import "std/delta_flux.Wrela" as Flux;
+import "std/observe.Wrela" as Obs;
+
+module ObserveHolo {
+  // 1. Conservative 8x8 coarse beam collapse check.
+  // Collapses ONLY when all 4 tile corners have full hit coverage (depth >= 0),
+  // identical material IDs, and depth span <= 1 unit. A constant RGB tile with
+  // differing depths or materials NEVER collapses.
+  step coarse_tile_collapsible(d0: i32, d1: i32, d2: i32, d3: i32,
+                               m0: i32, m1: i32, m2: i32, m3: i32) -> bool {
+    let covered = d0 >= 0 && d1 >= 0 && d2 >= 0 && d3 >= 0;
+    let same_mat = m0 == m1 && m1 == m2 && m2 == m3;
+    let lo = min(min(d0, d1), min(d2, d3));
+    let hi = max(max(d0, d1), max(d2, d3));
+    covered && same_mat && (hi - lo) <= 1
+  }
+
+  // 2. Ray-envelope and OpticalTT shift-bound certificate check.
+  // Valid fits enforce shift in [-2, 12], ray depth inside certified sphere
+  // envelope [min_d, max_d], and dynamic occluder clearance.
+  step cert_envelope_ok(shift_q: i32, depth: i32, min_d: i32, max_d: i32, occ_clear: bool) -> bool {
+    shift_q >= -2 && shift_q <= 12 && occ_clear && depth >= min_d && depth <= max_d
+  }
+
+  // 3. Certified OpticalTT contraction + bounded DefectM residual, or exact fallback.
+  // Any uncertified cell or excursion returns exact_rgb with zero approximation.
+  step holo_rgb_or_fallback(cert_ok: bool, tt_a: i32, tt_b: i32, shift_q: i32,
+                            defect_r: i32, defect_g: i32, defect_b: i32,
+                            flux_rgb: i32, exact_rgb: i32) -> i32 {
+    if !cert_ok {
+      exact_rgb
+    } else {
+      let f = TT__first(tt_a, tt_b, shift_q);
+      let r0 = clamp(Flux__red(flux_rgb) + (lane8_i32(f, 0) >> 4) + defect_r, 0, 255);
+      let g0 = clamp(Flux__green(flux_rgb) + (lane8_i32(f, 1) >> 4) + defect_g, 0, 255);
+      let b0 = clamp(Flux__blue(flux_rgb) + (lane8_i32(f, 2) >> 4) + defect_b, 0, 255);
+      r0 | (g0 << 8) | (b0 << 16)
+    }
+  }
+
+  // 4. 32x32 dirty-tile dependency signature and invalidation test.
+  // Any change in camera, dynamic occluder, light, or foliage sway marks tile dirty.
+  step tile_signature(cam_hash: i32, light_hash: i32, occ_hash: i32, sway_phase: i32) -> i32 {
+    let h0 = (cam_hash * 73856093) ^ (light_hash * 19349663);
+    let h1 = (occ_hash * 83492791) ^ (sway_phase * 26544357);
+    h0 ^ h1
+  }
+
+  step tile_dirty(prev_sig: i32, cur_sig: i32) -> bool {
+    prev_sig != cur_sig
+  }
+
+  // 5. Pure-integer Q15 coupled-form modal audio resonator (Sec 5.3 item 5).
+  // Updates (x, y) oscillator state driven by an 8D AcousticWave nibble without floats:
+  //   x' = clamp(((r * (c*x - s*y)) >> 30) + drive, -32767, 32767)
+  //   y' = clamp(((r * (s*x + c*y)) >> 30), -32767, 32767)
+  step modal_resonator_x(x: i32, y: i32, cos_q15: i32, sin_q15: i32, decay_q15: i32, drive: i32) -> i32 {
+    let cx = (clamp(x, -32767, 32767) * clamp(cos_q15, -32767, 32767)) >> 15;
+    let sy = (clamp(y, -32767, 32767) * clamp(sin_q15, -32767, 32767)) >> 15;
+    let rot = clamp(cx - sy, -32767, 32767);
+    let damp = (rot * clamp(decay_q15, 0, 32700)) >> 15;
+    clamp(damp + clamp(drive, -8192, 8192), -32767, 32767)
+  }
+
+  step modal_resonator_y(x: i32, y: i32, cos_q15: i32, sin_q15: i32, decay_q15: i32) -> i32 {
+    let sx = (clamp(x, -32767, 32767) * clamp(sin_q15, -32767, 32767)) >> 15;
+    let cy = (clamp(y, -32767, 32767) * clamp(cos_q15, -32767, 32767)) >> 15;
+    let rot = clamp(sx + cy, -32767, 32767);
+    clamp((rot * clamp(decay_q15, 0, 32700)) >> 15, -32767, 32767)
+  }
+
+  // Decode signed 4-bit nibble [-8, 7] from 8D AcousticWave chord and mix into
+  // stereo i16 lithophone sample (left: basalt even shards, right: quartz odd shards).
+  step chord_nibble(chord: i32, shift: i32) -> i32 {
+    let u = (chord >> shift) & 15;
+    if u >= 8 { u - 16 } else { u }
+  }
+
+  step lithophone_left_i16(res_x: i32, chord: i32) -> i32 {
+    let basalt = (chord_nibble(chord, 0) + chord_nibble(chord, 8) +
+                  chord_nibble(chord, 16) + chord_nibble(chord, 24)) << 7;
+    clamp((res_x >> 1) + basalt, -32767, 32767)
+  }
+
+  step lithophone_right_i16(res_y: i32, chord: i32) -> i32 {
+    let quartz = (chord_nibble(chord, 4) + chord_nibble(chord, 12) +
+                  chord_nibble(chord, 20) + chord_nibble(chord, 28)) << 7;
+    clamp((res_y >> 1) + quartz, -32767, 32767)
+  }
+
+  // Exact contact witness helper delegating to StdObserve.
+  step contact_flag(depth: fix16) -> i32 {
+    Obs__contact_sample(depth)
+  }
+}

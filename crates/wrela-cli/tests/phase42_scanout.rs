@@ -398,3 +398,254 @@ fn optical_surface_split_page_cache_and_excursion_fallback() {
         "twig excursion from 74 to 82 failed to trigger geometry divergence / exact fallback"
     );
 }
+
+#[test]
+fn holo_forest_dual_space_scanout_audio_and_invariance_on_wasm_and_metal() {
+    use std::fs;
+    use std::process::Command;
+
+    const HOLO_FOREST: &str = include_str!("../../../cartridges/bench_v2/phase42_holo_forest.Wrela");
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let path = root.join("cartridges/bench_v2/phase42_holo_forest.Wrela");
+    let oracle = root.join("spec/.lake/build/bin/wrela-oracle");
+    let cli = env!("CARGO_BIN_EXE_wrela");
+
+    let mut w = OracleClient::discover(Some(&oracle))
+        .unwrap()
+        .spawn_worker()
+        .unwrap();
+
+    let load_forest = |worker: &mut OracleWorker, src: &str| -> WrelaInstance {
+        let prog = worker.link_file(&path, src.as_bytes()).unwrap();
+        assert!(prog.accepted, "{}", prog.metadata);
+        let wasm = worker
+            .request(Operation::Inspect, &prog.artifact, "wasm")
+            .unwrap();
+        assert!(wasm.accepted, "{}", wasm.metadata);
+        let init = World::load_checked(worker, &prog.artifact).unwrap();
+        let bytes = init.state().to_vec();
+        let mut vm = WrelaHost::with_layout(init.manifest.layout().into())
+            .unwrap()
+            .instantiate_cartridge(&wasm.artifact, &wasm.metadata, init.manifest)
+            .unwrap();
+        vm.state_mut().copy_from_slice(&bytes);
+        vm
+    };
+
+    // 1. 6-path hardware + WGSL SRAM tiled parity (sharedBytes <= 16,384 B).
+    let hw = Command::new(cli)
+        .args([
+            "run",
+            path.to_str().unwrap(),
+            "--oracle",
+            oracle.to_str().unwrap(),
+            "--verify",
+            "tiled",
+            "--ticks",
+            "6",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        hw.status.success(),
+        "phase42_holo_forest tiled failed: {}",
+        String::from_utf8_lossy(&hw.stderr)
+    );
+    let hw_json: serde_json::Value = serde_json::from_slice(&hw.stdout).unwrap();
+    assert_eq!(hw_json["ok"], true);
+    assert_eq!(hw_json["hardwareExecuted"], true);
+    assert_eq!(hw_json["verified"].as_array().unwrap().len(), 6);
+    assert!(
+        hw_json["sram"]["sharedBytes"].as_u64().unwrap() <= 16_384,
+        "SRAM budget exceeded 16,384 B: {}",
+        hw_json["sram"]
+    );
+
+    // 2. Conservative 8x8 coarse collapse, OpticalTT <= 2 LSB vs dynamic occluder exact
+    //    fallback (occ=64 certified vs occ=180 forced exact fallback), dirty-tile invalidation,
+    //    and read-only camera invariance of physical world state & stereo modal audio!
+    let mut vm_cam_a = load_forest(&mut w, HOLO_FOREST);
+    let mut vm_cam_b = load_forest(&mut w, HOLO_FOREST);
+
+    let step_drive = |vm: &mut WrelaInstance, occ: i32, sun: i32, torch: i32, cam: i32| {
+        let word = (occ & 255) | ((sun & 255) << 8) | ((torch & 255) << 16) | ((cam & 255) << 24);
+        assert!(vm.push_channel("drive", &word.to_le_bytes()).unwrap());
+        vm.step_v2(100_000_000).unwrap();
+    };
+
+    // Tick 1: occ=64 (inside certified envelope), sun=96, torch=48; cam_a=0x11 vs cam_b=0x77.
+    step_drive(&mut vm_cam_a, 64, 96, 48, 0x11);
+    step_drive(&mut vm_cam_b, 64, 96, 48, 0x77);
+
+    let mut cert_hits = 0usize;
+    let mut nonzero_audio = false;
+    for i in 0..16 {
+        // Conservative coarse beam collapse: sites 0..7 smooth -> 1; sites 8..15 depth edge -> 0!
+        let collapsed: i32 = vm_cam_a.read_field("coarse_collapsed", i).unwrap();
+        assert_eq!(collapsed, if i < 8 { 1 } else { 0 }, "coarse beam guard failed site {i}");
+
+        // Certified OpticalTT RGB matches exact SDF within L_inf <= 2 LSB.
+        let holo: i32 = vm_cam_a.read_field("holo_rgb_sample", i).unwrap();
+        let exact: i32 = vm_cam_a.read_field("exact_rgb_sample", i).unwrap();
+        for shift in [0, 8, 16] {
+            let err = (((holo >> shift) & 255) - ((exact >> shift) & 255)).abs();
+            assert!(err <= 2, "site {i} channel shift {shift} exceeded 2 LSB: {err}");
+        }
+        if vm_cam_a.read_field::<i32>("cert_used", i).unwrap() == 1 {
+            cert_hits += 1;
+        }
+
+        // Read-only camera trace invariance: changing cam 0x11 -> 0x77 MUST NOT affect
+        // ANY physical world field OR deterministic stereo i16 modal audio!
+        for phys in [
+            "tick_n",
+            "sway_phase",
+            "occluder_x",
+            "sun_elev",
+            "torch_lvl",
+            "flux_irrad",
+            "acoustic_chord",
+            "audio_left",
+            "audio_right",
+        ] {
+            assert_eq!(
+                vm_cam_a.read_field::<i32>(phys, i).unwrap(),
+                vm_cam_b.read_field::<i32>(phys, i).unwrap(),
+                "read-only camera tag mutated {phys}[{i}]"
+            );
+        }
+        assert_ne!(
+            vm_cam_a.read_field::<i32>("prev_tile_sig", i).unwrap(),
+            vm_cam_b.read_field::<i32>("prev_tile_sig", i).unwrap(),
+            "camera motion failed to change dirty-tile signature at site {i}"
+        );
+        let al: i32 = vm_cam_a.read_field("audio_left", i).unwrap();
+        let ar: i32 = vm_cam_a.read_field("audio_right", i).unwrap();
+        assert!((-32767..=32767).contains(&al) && (-32767..=32767).contains(&ar));
+        if al != 0 || ar != 0 {
+            nonzero_audio = true;
+        }
+    }
+    assert!(cert_hits > 0, "expected certified OpticalTT hits inside envelope");
+    assert!(nonzero_audio, "modal lithophone audio resonator stayed silent");
+
+    let snap_occ64 = vm_cam_a.state().to_vec();
+
+    // Tick 2: Dynamic occluder excursion occ=180 (> 128) -> MUST reject certification on
+    // EVERY site, execute exact fallback (0 LSB error), and mark tiles dirty!
+    step_drive(&mut vm_cam_a, 180, 96, 48, 0x11);
+    for i in 0..16 {
+        assert_eq!(
+            vm_cam_a.read_field::<i32>("cert_used", i).unwrap(),
+            0,
+            "excursion occ=180 failed to invalidate OpticalTT cert at site {i}"
+        );
+        assert_eq!(
+            vm_cam_a.read_field::<i32>("exact_fallback", i).unwrap(),
+            1,
+            "excursion occ=180 failed to execute exact fallback at site {i}"
+        );
+        assert_eq!(
+            vm_cam_a.read_field::<i32>("holo_rgb_sample", i).unwrap(),
+            vm_cam_a.read_field::<i32>("exact_rgb_sample", i).unwrap(),
+            "exact fallback diverged from exact SDF reference at site {i}"
+        );
+        assert_eq!(
+            vm_cam_a.read_field::<i32>("tile_dirty_out", i).unwrap(),
+            1,
+            "moving occluder failed to dirty tile {i}"
+        );
+    }
+    let snap_occ180 = vm_cam_a.state().to_vec();
+
+    // 3. Negative control: out-of-range OpticalTT shift_q = 13 (> 12) MUST reject
+    //    certification on ALL 16 sites and execute exact fallback!
+    let bad_shift_src = HOLO_FOREST.replace(
+        "Holo__cert_envelope_ok(2, depth, 64, 320, occ_clear)",
+        "Holo__cert_envelope_ok(13, depth, 64, 320, occ_clear)",
+    );
+    assert_ne!(bad_shift_src, HOLO_FOREST);
+    let mut vm_bad = load_forest(&mut w, &bad_shift_src);
+    step_drive(&mut vm_bad, 64, 96, 48, 0x11);
+    for i in 0..16 {
+        assert_eq!(vm_bad.read_field::<i32>("cert_used", i).unwrap(), 0);
+        assert_eq!(vm_bad.read_field::<i32>("exact_fallback", i).unwrap(), 1);
+    }
+
+    // 4. Authored Wrela film `forest_pixel` bit-exact Wasm == Metal RGB parity
+    //    across TWO dynamic occluder snapshots (occ=64 vs occ=180).
+    let dir = std::env::temp_dir().join(format!("wrela-holo-forest-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let render = |label: &str, state: &[u8]| -> Vec<u8> {
+        let snap = dir.join(format!("{label}.state"));
+        let out = dir.join(format!("{label}.rgb"));
+        fs::write(&snap, state).unwrap();
+        let run = Command::new(cli)
+            .arg("inspect")
+            .arg(&path)
+            .args([
+                "--oracle",
+                oracle.to_str().unwrap(),
+                "--stage",
+                "observe",
+                "--shape",
+                "forest",
+                "--width",
+                "64",
+                "--height",
+                "36",
+                "--eye",
+                "0,64,0,0,0,0,1024",
+                "--snapshot",
+                snap.to_str().unwrap(),
+                "--verify",
+                "wasm-metal",
+                "--out",
+                out.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            run.status.success(),
+            "{label} scanout failed: {}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        let meta: serde_json::Value = serde_json::from_slice(&run.stdout).unwrap();
+        assert_eq!(meta["deltaLsb"], 0, "{label}: {meta}");
+        assert_eq!(meta["authoredFilm"], true, "{label}: {meta}");
+        assert_eq!(meta["filmPlanChecked"], true, "{label}: {meta}");
+        assert_eq!(meta["scanoutCert"], true, "{label}: {meta}");
+        assert_eq!(meta["adapter"]["backend"], "Metal", "{label}: {meta}");
+        assert_eq!(meta["wasmExecuted"], true, "{label}: {meta}");
+        assert!(meta["sramBudget"].as_u64().unwrap() <= 16_384);
+        fs::read(&out).unwrap()
+    };
+
+    let rgb_occ64 = render("holo_occ64", &snap_occ64);
+    let rgb_occ180 = render("holo_occ180", &snap_occ180);
+    assert_eq!(rgb_occ64.len(), 64 * 36 * 3);
+    assert_eq!(
+        rgb_occ64
+            .chunks_exact(3)
+            .filter(|px| px[0] == 255 && px[1] == 0 && px[2] == 64)
+            .count(),
+        0,
+        "unfinished magenta sentinel pixel in forest_pixel"
+    );
+    let unique_colors: std::collections::BTreeSet<[u8; 3]> = rgb_occ64
+        .chunks_exact(3)
+        .map(|px| [px[0], px[1], px[2]])
+        .collect();
+    assert!(
+        unique_colors.len() >= 3,
+        "forest_pixel rendered degenerate uniform image ({} unique colors)",
+        unique_colors.len()
+    );
+    assert_ne!(
+        rgb_occ64, rgb_occ180,
+        "moving dynamic occluder from 64 to 180 failed to change forest_pixel RGB"
+    );
+
+    fs::remove_dir_all(&dir).unwrap();
+}
