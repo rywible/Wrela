@@ -93,4 +93,181 @@ module Botany {
     (clamp(hydration, 0, 255) << 16) |
     ((season & 15) << 24)
   }
+
+  // ============================================================================
+  // M9 Watershed Ecology & Unified Palubicki / Pipe-Model Bridge
+  // Shared identically by Watershed, AssetMiner botanical oracle, and Northlight.
+  // ============================================================================
+
+  // Maximum standing surface water (1/256 m quanta) tolerated for woody germination.
+  // Conifers (fir) exclude even shallow puddles; riparian alder tolerates damp banks
+  // but NEVER active submerged river channels.
+  step inundation_limit(is_conifer: bool) -> i32 {
+    if is_conifer { 4 } else { 8 }
+  }
+
+  // Committed inundation / root-anoxia duration counter (0..1024).
+  // Accumulates faster in deeper standing water or active submerged channels;
+  // recovers gradually once the cell drains.
+  step next_inundation(cur: i32, water: i32, flow_speed: i32) -> i32 {
+    if water > 4 || (water > 2 && flow_speed > 8) {
+      clamp(cur + 1 + (water >> 4), 0, 1024)
+    } else {
+      clamp(cur - 2, 0, 1024)
+    }
+  }
+
+  // Strict germination exclusion gate for woody species (alder=6, fir=7).
+  step can_germinate_woody(water: i32, flow_speed: i32, inundation_ticks: i32,
+                           is_conifer: bool) -> bool {
+    let lim = inundation_limit(is_conifer);
+    water <= lim && !(water > 2 && flow_speed > 8) && inundation_ticks < 4
+  }
+
+  // Root-anoxia acute drowning mortality (returns 7=fir, 6=alder, 0=none).
+  // Drowned woody tissue transfers 100% into conserved litter + drowned_snag.
+  step anoxia_mortality(alder: i32, fir: i32, water: i32, flow_speed: i32,
+                        inundation_ticks: i32) -> i32 {
+    let drown_fir = fir > 0 && (water > 12 || (water > 4 && inundation_ticks >= 6));
+    let drown_alder = alder > 0 &&
+      (water > 20 || (water > 8 && inundation_ticks >= 10) ||
+       (water > 4 && flow_speed > 16 && inundation_ticks >= 6));
+    if drown_fir { 7 } else { if drown_alder { 6 } else { 0 } }
+  }
+
+  // Evergreen conifer crown shade (0..220) cast directly under own fir and into
+  // neighboring ring cells, sharply lowering underlight beneath conifer canopies.
+  step conifer_crown_shade(own_fir: i32, adj_fir_sum: i32) -> i32 {
+    clamp(own_fir * 28 + adj_fir_sum * 8, 0, 220)
+  }
+
+  // Acidic pine-needle duff accumulation (0..255) beneath and ringing conifers.
+  // Washes away under active channel scour or decays once nearby conifers vanish.
+  step next_conifer_duff(cur: i32, own_fir: i32, adj_fir_sum: i32, litter: i32,
+                         flow_speed: i32, water: i32) -> i32 {
+    let drop = clamp(own_fir * 3 + (adj_fir_sum >> 1), 0, 24);
+    let litter_feed = if own_fir > 0 || adj_fir_sum > 0 { clamp(litter * 2, 0, 12) } else { 0 };
+    let wash = if flow_speed > 16 || water > 16 {
+      clamp(4 + (flow_speed >> 3) + (water >> 4), 4, 32)
+    } else {
+      if own_fir == 0 && adj_fir_sum == 0 { 2 } else { 0 }
+    };
+    clamp(cur + drop + litter_feed - wash, 0, 255)
+  }
+
+  // Acidic duff + deep evergreen shade suppress grass beneath conifer crowns.
+  step grass_suppressed_by_duff(conifer_duff: i32, underlight: i32) -> bool {
+    conifer_duff >= 24 || underlight < 48
+  }
+
+  // Exposed tree root flare index (0..255) on duff rings, eroded banks, and slopes.
+  step exposed_root_index(wood: i32, conifer_duff: i32, eroded: i32,
+                          slope_grad: i32) -> i32 {
+    if wood < 2 {
+      0
+    } else {
+      clamp(wood * 6 + (conifer_duff >> 2) + eroded * 4 + (slope_grad >> 3), 0, 255)
+    }
+  }
+
+  // Shinozaki Pipe-Model trunk cross-sectional area (0..255) coupled to committed
+  // watershed woody biomass, soil pore moisture, and root anoxia stress.
+  step pipe_trunk_area(wood: i32, pore: i32, inundation_ticks: i32) -> i32 {
+    if wood <= 0 {
+      0
+    } else {
+      clamp(wood * 2 + (pore >> 4) - (inundation_ticks >> 2), 1, 255)
+    }
+  }
+
+  // Pipe-Model child limb cross-section satisfying local + left + right <= parent_area.
+  // Conifers allocate strongly to apical leader (spire); broadleaf forks codominantly.
+  step pipe_child_area(parent_area: i32, is_leader: bool, is_conifer: bool,
+                       local_light: i32) -> i32 {
+    if parent_area <= 1 || local_light < 24 {
+      0
+    } else {
+      let usable = parent_area - 1;
+      if is_conifer {
+        if is_leader { (usable * 10) >> 4 } else { (usable * 5) >> 4 }
+      } else {
+        if is_leader { (usable * 9) >> 4 } else { (usable * 6) >> 4 }
+      }
+    }
+  }
+
+  // Apical dominance lateral bud release matching Botany__apical_thresh() (64).
+  step branch_auxin_release(parent_auxin: i32, is_conifer: bool, depth: i32) -> bool {
+    let lim = if is_conifer { 48 + depth * 8 } else { 72 + depth * 6 };
+    parent_auxin <= lim
+  }
+
+  // Unified Q12 phototropic + wind-flagging branch steering.
+  step branch_steer_q12(parent_dir: i32, light_grad: i32, wind_push: i32,
+                        lateral_bias: i32) -> i32 {
+    steer_axis_q12(parent_dir, light_grad + (wind_push >> 2), lateral_bias)
+  }
+
+  // Self-pruned lower/shaded/anoxic limb bitmask (8 bits for lower crown octants).
+  step compute_pruned_mask(wood: i32, underlight: i32, pore: i32,
+                           inundation_ticks: i32, genotype: i32) -> i32 {
+    if wood <= 0 {
+      0
+    } else {
+      let shade_bits = if underlight < 24 { 15 } else { if underlight < 64 { 3 } else { 0 } };
+      let dry_bits = if pore < 6 { 48 } else { 0 };
+      let flood_bits = if inundation_ticks >= 4 { 192 } else { 0 };
+      let rot = genotype & 3;
+      let raw = shade_bits | dry_bits | flood_bits;
+      ((raw << rot) | (raw >> (8 - rot))) & 255
+    }
+  }
+
+  // Pack committed watershed Palubicki / Pipe-Model biological skeleton DNA:
+  //   bits  0..7  = trunk_area (0..255)
+  //   bits  8..11 = crown_depth (0..15, funded branching order)
+  //   bits 12..16 = phototropism_x (-16..+15 biased by +16)
+  //   bits 17..21 = phototropism_z (-16..+15 biased by +16)
+  //   bits 22..29 = pruned_mask (8-bit self-pruned lower/stressed limb mask)
+  //   bit  30     = is_conifer (1 = fir excurrent, 0 = alder decurrent)
+  step pack_watershed_crown_dna(wood: i32, pore: i32, underlight: i32,
+                                inundation_ticks: i32, photo_x: i32, photo_z: i32,
+                                genotype: i32, is_conifer: bool) -> i32 {
+    let trunk = pipe_trunk_area(wood, pore, inundation_ticks);
+    let depth = if wood <= 0 { 0 } else { clamp(1 + (wood >> 2) + (if pore >= 20 { 1 } else { 0 }), 1, 7) };
+    let px = clamp(photo_x, -16, 15) + 16;
+    let pz = clamp(photo_z, -16, 15) + 16;
+    let pruned = compute_pruned_mask(wood, underlight, pore, inundation_ticks, genotype);
+    let con = if is_conifer { 1 } else { 0 };
+    trunk | (depth << 8) | (px << 12) | (pz << 17) | (pruned << 22) | (con << 30)
+  }
+
+  step crown_trunk_area(dna: i32) -> i32 { dna & 255 }
+  step crown_depth(dna: i32) -> i32 { (dna >> 8) & 15 }
+  step crown_photo_x(dna: i32) -> i32 { ((dna >> 12) & 31) - 16 }
+  step crown_photo_z(dna: i32) -> i32 { ((dna >> 17) & 31) - 16 }
+  step crown_pruned_mask(dna: i32) -> i32 { (dna >> 22) & 255 }
+  step crown_is_conifer(dna: i32) -> i32 { (dna >> 30) & 1 }
+
+  // Terminal bud cluster export word matching pack_export_meta bit layout:
+  //   bits  0..7  = age_proxy (clamped wood * 4)
+  //   bits  8..15 = leaf_density (0..255)
+  //   bits 16..23 = hydration (clamped pore * 3)
+  //   bits 24..27 = health_state (0=healthy, 1=drought, 2=anoxic_drowning, 3=drowned_snag)
+  step pack_watershed_bud_meta(wood: i32, leaf_area: i32, pore: i32,
+                               inundation_ticks: i32, drowned_snag: i32) -> i32 {
+    if wood <= 0 && drowned_snag <= 0 {
+      0
+    } else {
+      let state = if wood <= 0 && drowned_snag > 0 { 3 } else {
+        if inundation_ticks >= 4 { 2 } else {
+          if pore < 8 { 1 } else { 0 }
+        }
+      };
+      let age = clamp(if wood > 0 { wood * 4 } else { drowned_snag * 8 }, 1, 255);
+      let dens = clamp(leaf_area, 0, 255);
+      let hyd = clamp(pore * 3, 0, 255);
+      pack_export_meta(age, dens, hyd, state)
+    }
+  }
 }
