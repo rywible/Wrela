@@ -44,3 +44,13 @@ Every displayed pixel must come from a checked, read-only, non-perturbing Wrela 
 
 ### 5. Adversarial Scientific Honesty & Disciplined Compute
 Never celebrate a metric until you have tried to break it. Always run blind/occluded controls (`Stone-Wall`, `Empty-Room`, `Untrained`, `0%` echo), simpler rival baselines, and strict Shannon/R2 accounting (never conflate virtual generated positions with independently learned degrees of freedom). Inspect actual rendered images and actual unscripted alien outputs honestly: if a still looks wrong or an alien babbles, say so bluntly and fix the root cause. Keep all official held-out evaluations (`Zone 15`, `ARC-AGI-3`, blind `W6`) hermetically sealed. Protect local RAM with build gates, verify `0-LSB` parity and monotonic learning locally *before* provisioning cloud GPUs, checkpoint continuously on Spot hardware, and delete cloud VMs immediately when bursts end so zero budget burns idle.
+
+---
+
+## Canonical References & Acceptance Bar
+
+Read and reference these Frontier documents as your primary learning tool, architectural specification, and acceptance bar:
+
+- [`docs/WRELA_FRONTIER_WORLD_IMPLEMENTATION_PLAN.md`](docs/WRELA_FRONTIER_WORLD_IMPLEMENTATION_PLAN.md) — full AC1–AC10 specification, phase architecture, and first-principles engineering bar.
+- [`docs/WRELA_FRONTIER_RESOURCE_MODEL.md`](docs/WRELA_FRONTIER_RESOURCE_MODEL.md) — strict Shannon/R2 accounting, compute/memory budgets, and R9 century-in-a-minute targets.
+- [`docs/WRELA_FRONTIER_WORLD_REPORT.md`](docs/WRELA_FRONTIER_WORLD_REPORT.md) & [`docs/WRELA_FRONTIER_VERIFICATION_BACKLOG.md`](docs/WRELA_FRONTIER_VERIFICATION_BACKLOG.md) — live verified state, honest open boundaries, and quarantine/graduation ledger.
