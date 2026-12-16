@@ -724,3 +724,145 @@ fn holo_forest_dual_space_scanout_audio_and_invariance_on_wasm_and_metal() {
 
     fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn browser_walk_film_modular_compact_wasm_locals_and_1080p_zero_lsb_parity() {
+    use std::process::Command;
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let oracle = root.join("spec/.lake/build/bin/wrela-oracle");
+    let cli = env!("CARGO_BIN_EXE_wrela");
+    let walk = root.join("cartridges/bench_v2/browser_walk.Wrela");
+
+    // 1. 768x432 Northlight (`browser_walk.Wrela`) with live 3-scale WTT2 `fiber8<i32>` OpticalMera:
+    //    must compile via `FilmModular` (`filmModular == true`, `filmFunctions >= 100`, `filmRegisters == 0`),
+    //    compact Wasm locals via `wasmRowCodeCompact` (`wasmLocals < 1000` vs 43,112 flat registers),
+    //    and achieve 0-LSB bit-exact physical-GPU == Wasmtime parity!
+    let run_768 = Command::new(cli)
+        .arg("inspect")
+        .arg(&walk)
+        .args([
+            "--oracle",
+            oracle.to_str().unwrap(),
+            "--stage",
+            "observe",
+            "--shape",
+            "gallery",
+            "--width",
+            "768",
+            "--height",
+            "432",
+            "--format",
+            "rgb",
+            "--verify",
+            "wasm-metal",
+            "--warm-readbacks",
+            "3",
+        ])
+        .output()
+        .expect("run 768x432 browser_walk observe");
+    assert!(
+        run_768.status.success(),
+        "768x432 browser_walk failed: {}",
+        String::from_utf8_lossy(&run_768.stderr)
+    );
+    let m768: serde_json::Value = serde_json::from_slice(&run_768.stdout).expect("parse 768 JSON");
+    assert_eq!(m768["deltaLsb"], 0, "768x432: {m768}");
+    assert_eq!(m768["scanoutCert"], true, "768x432: {m768}");
+    assert_eq!(m768["authoredFilm"], true, "768x432: {m768}");
+    assert_eq!(m768["filmModular"], true, "browser_walk must stay modular with fiber8<i32>: {m768}");
+    assert!(
+        m768["filmFunctions"].as_u64().unwrap_or(0) >= 100,
+        "expected >= 100 modular WGSL functions: {m768}"
+    );
+    assert_eq!(m768["filmRegisters"], 0, "modular film must not fall back to flat FilmCode: {m768}");
+    assert_eq!(m768["bytesCompared"], 768 * 432 * 3);
+    assert_physical_gpu_adapter(&m768["adapter"], "browser_walk_768x432");
+    let wasm_locals = m768["wasmtime"]["wasmLocals"].as_u64().unwrap_or(u64::MAX);
+    assert!(
+        wasm_locals > 0 && wasm_locals < 1000,
+        "wasmRowCodeCompact must compact 43,112 flat registers to < 1,000 Wasm locals (got {wasm_locals})"
+    );
+
+    // 2. Full native 1920x1080 (1080p, 6,220,800 RGB bytes) physical-GPU == Wasmtime 0-LSB parity!
+    let run_1080 = Command::new(cli)
+        .arg("inspect")
+        .arg(&walk)
+        .args([
+            "--oracle",
+            oracle.to_str().unwrap(),
+            "--stage",
+            "observe",
+            "--shape",
+            "gallery",
+            "--width",
+            "1920",
+            "--height",
+            "1080",
+            "--format",
+            "rgb",
+            "--verify",
+            "wasm-metal",
+            "--warm-readbacks",
+            "1",
+        ])
+        .output()
+        .expect("run 1920x1080 browser_walk observe");
+    assert!(
+        run_1080.status.success(),
+        "1920x1080 browser_walk failed: {}",
+        String::from_utf8_lossy(&run_1080.stderr)
+    );
+    let m1080: serde_json::Value =
+        serde_json::from_slice(&run_1080.stdout).expect("parse 1080p JSON");
+    assert_eq!(m1080["deltaLsb"], 0, "1920x1080: {m1080}");
+    assert_eq!(m1080["scanoutCert"], true, "1920x1080: {m1080}");
+    assert_eq!(m1080["filmModular"], true, "1920x1080: {m1080}");
+    assert_eq!(m1080["bytesCompared"], 1920 * 1080 * 3);
+    let wasm_locals_1080 = m1080["wasmtime"]["wasmLocals"].as_u64().unwrap_or(u64::MAX);
+    assert!(
+        wasm_locals_1080 > 0 && wasm_locals_1080 < 1000,
+        "1080p wasmRowCodeCompact must stay < 1,000 Wasm locals (got {wasm_locals_1080})"
+    );
+    assert_physical_gpu_adapter(&m1080["adapter"], "browser_walk_1920x1080");
+
+    // 3. Negative control: out-of-range resolution (> 8192) must fail closed.
+    let bad_dim = Command::new(cli)
+        .arg("inspect")
+        .arg(&walk)
+        .args([
+            "--oracle",
+            oracle.to_str().unwrap(),
+            "--stage",
+            "observe",
+            "--shape",
+            "gallery",
+            "--width",
+            "9000",
+            "--height",
+            "432",
+            "--format",
+            "rgb",
+        ])
+        .output()
+        .expect("run out-of-range dimension control");
+    assert!(
+        !bad_dim.status.success(),
+        "width=9000 (> 8192 limit) must fail closed"
+    );
+
+    eprintln!(
+        "[northlight modular+compact] adapter={} ({}) filmFunctions={} wasmLocals={} | 768x432: setup={:.1}ms warm_p50={:.1}ms frameHash={} | 1920x1080: setup={:.1}ms warm_p50={:.1}ms bytes={} frameHash={} deltaLsb=0",
+        m768["adapter"]["name"].as_str().unwrap_or("?"),
+        m768["adapter"]["backend"].as_str().unwrap_or("?"),
+        m768["filmFunctions"],
+        wasm_locals,
+        m768["gpuSetupUs"].as_f64().unwrap_or(0.0) / 1000.0,
+        m768["warmReadbacks"]["samples"][0][0].as_f64().unwrap_or(0.0) / 1000.0,
+        m768["frameHash"],
+        m1080["gpuSetupUs"].as_f64().unwrap_or(0.0) / 1000.0,
+        m1080["warmReadbacks"]["samples"][0][0].as_f64().unwrap_or(0.0) / 1000.0,
+        m1080["bytesCompared"],
+        m1080["frameHash"],
+    );
+}

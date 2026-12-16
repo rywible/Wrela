@@ -116,9 +116,9 @@ def rowModule (p : ParProg) (target : ObserveTarget) (cert : ScanoutCert)
     | .gather off i => WordOp.gather (offset + off) i
     | op => op}
   let walsh ← region sp "optical spectrum" (pitch/8) 0 (transform pitch sensor)
-  let a ← WordCode.wasmRowCode rays
-  let b ← WordCode.wasmRowCode walsh
-  let count := max rays.ops.length walsh.ops.length
+  let (a, raysSlots) ← WordCode.wasmRowCodeCompact rays
+  let (b, walshSlots) ← WordCode.wasmRowCodeCompact walsh
+  let count := max raysSlots walshSlots
   return rowsModule rows count (AuthoredFilm.rowPages target + state / 65536) (a ++ b)
 
 def checked (p : ParProg) (t : ObserveTarget) (c : ScanoutCert)
