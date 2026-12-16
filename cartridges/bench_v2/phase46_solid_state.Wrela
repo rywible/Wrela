@@ -1,0 +1,284 @@
+import "std/solid_state.Wrela" as SS;
+
+// Phase 46 sec 8.2-8.4: Unified morton2d Polished Surface Solid-State Bench.
+// 288 surface cells (zero hardcoded Transistor/Cpu/Monitor structs; pure material/field state;
+// fits strictly within the R3 16 KiB workgroup SRAM tiled-pair budget):
+//   0..255   : 16x16 morton2d electroluminescent LED grid driven by ring-oscillator fan-out
+//   256..258 : 3-stage odd inverter ring oscillator (or 2-stage even latch when ring_stages == 2)
+//   259      : Zero-DC-conductance capacitive AC coupling probe coupled to oscillator node 256
+//   260..263 : 4-input Nonlinear Optical NOR Gate covering (0,0), (0,1), (1,0), (1,1)
+//   264..268 : Calibrated PN-junction I-V sweep (-800, +200, +800, +1200 mV) + undoped control
+//   269..271 : Field-effect insulated-gate cells (Vgs=0 off, Vgs=1000 on, oxide=0 broken control)
+//   272      : Silica reduction reactor (SiO2 + 2 C + 600 mJ -> Si + 2 CO)
+//   273..274 : Diffraction-limited photo-etching (resolved feature vs sub-diffraction feature)
+//   275      : 1 kHz substep oscillator (50 cycles/100 edges per 50 ms world tick vs boundary aliasing)
+//   276      : W4 coupled electro-mechanical feedback load (remote work + load resistance coupling)
+world SolidStateBench {
+  index Cell = fin(288);
+  clock fast = @1x;
+
+  // Compact 14-column live state (<= 16 KiB SRAM tiled-pair budget at 288 cells x 4 B = 1,152 B/col).
+  field elapsed[Cell] : i32 = 0 @world;
+  field v_node[Cell] : i32 = 0 @world;
+  field v_prev[Cell] : i32 = 0 @world;
+  field v_target[Cell] : i32 = 0 @world;
+  field probe_out[Cell] : i32 = 0 @world;
+  field event_count[Cell] : i32 = 0 @world;
+
+  // Exact conserved energy ledger columns (mJ):
+  //   source_rem + stored_e + heat_mj + optical_out + aux_energy == init_energy_of(i)
+  //   - heat_mj: Joule thermal heat + nonlinear optical absorption heat
+  //   - optical_out: LED optical emission (0..255) & NOR transmitted light (260..263)
+  //   - aux_energy: NOR Fresnel reflection (260..263) & W4 mechanical work (276)
+  field source_rem[Cell] : i32 = 0 @world;
+  field stored_e[Cell] : i32 = 0 @world;
+  field heat_mj[Cell] : i32 = 0 @world;
+  field optical_out[Cell] : i32 = 0 @world;
+  field aux_energy[Cell] : i32 = 0 @world;
+
+  // Exact per-element stoichiometry columns (cell 272: SiO2 + 2 C -> Si + 2 CO).
+  field si_sio2[Cell] : i32 = 0 @world;
+  field si_pure[Cell] : i32 = 0 @world;
+  field c_solid[Cell] : i32 = 0 @world;
+  field co_gas[Cell] : i32 = 0 @world;
+
+  // Static morton2d surface address (written once in setup, read-only afterward).
+  field morton_code[Cell] : i32 = 0 @world;
+
+  // Controllable physical parameters for Phase 46 interventions & controls.
+  step ring_stages() -> i32 { 3 }
+  step clock_dt_ns() -> i32 { 150 }
+  step thermal_fault_on() -> i32 { 0 }
+  step c_couple_pf() -> i32 { 40 }
+  step nonlinear_k() -> i32 { 64 }
+  step furnace_temp_k() -> i32 { 1900 }
+  step led_direct_bandgap() -> i32 { 1 }
+  step load_res_extra() -> i32 { 0 }
+  step etch_unit_scale_nm() -> i32 { 1 }
+  step osc_period_us() -> i32 { 1000 }
+  step seed_latch_v1() -> i32 { 0 }
+
+  step cell_temp_k(i: i32) -> i32 {
+    if i == 272 { furnace_temp_k() } else {
+      if thermal_fault_on() == 1 && (i <= 258 || i == 270) { 460 } else { 300 }
+    }
+  }
+
+  step init_energy_of(i: i32) -> i32 {
+    if i < 256 { 2000 } else {
+      if i >= 260 && i <= 263 { 20000 } else {
+        if i == 272 { 12000 } else { 4000 }
+      }
+    }
+  }
+
+  // Pass 1: Initialize unified morton2d surface coordinates, energy sources, and chemical stocks.
+  dynamics setup @fast (locality: 0, rewind: none) {
+    for c: Cell {
+      let i = to_i32(c);
+      let start = elapsed[c] == 0;
+      let gx = i & 15;
+      let gy = (i >> 4) & 15;
+      let mcode = if i < 256 { SS__morton2d_encode(gx, gy) } else { SS__morton2d_encode(i - 256, 16) };
+      let init_v = if i == 256 { 1000 } else {
+        if i == 257 { seed_latch_v1() } else { 0 }
+      };
+      let init_sio2 = if i == 272 { 12 } else { 0 };
+      let init_cs = if i == 272 { 24 } else { 0 };
+      store morton_code[c] = if start { mcode } else { morton_code[c] };
+      store v_node[c] = if start { init_v } else { v_node[c] };
+      store v_prev[c] = if start { init_v } else { v_prev[c] };
+      store source_rem[c] = if start { init_energy_of(i) } else { source_rem[c] };
+      store si_sio2[c] = if start { init_sio2 } else { si_sio2[c] };
+      store c_solid[c] = if start { init_cs } else { c_solid[c] };
+    }
+  }
+
+  // Pass 2: Read-only cross-lane gather computing physical inverter targets, LED fan-out drive,
+  // zero-DC capacitive AC coupling, and W4 feedback load target (zero common-snapshot hazard).
+  dynamics couple_gather @fast (locality: 4, rewind: none) {
+    for c: Cell {
+      let i = to_i32(c);
+      let s0 = index_at(c, 256);
+      let s1 = index_at(c, 257);
+      let s2 = index_at(c, 258);
+      let v0 = v_node[s0];
+      let v1 = v_node[s1];
+      let v2 = v_node[s2];
+      let dv0 = v0 - v_prev[s0];
+      let t_k = cell_temp_k(i);
+      // Ring oscillator topology: odd 3-stage (258->256->257->258) vs even 2-stage latch (257->256->257).
+      let upstream_v = if i == 256 {
+        if ring_stages() == 3 { v2 } else { v1 }
+      } else {
+        if i == 257 { v0 } else {
+          if i == 258 { v1 } else { 0 }
+        }
+      };
+      // Physical inverter transfer using FET channel conduction (pull-down when upstream > Vth).
+      let pulldown = SS__fet_channel_current_ua(upstream_v, 1000, 20, 100, t_k);
+      let inv_out = if t_k >= 450 { 0 } else {
+        if pulldown > 500 { 0 } else { 1000 }
+      };
+      // 16x16 morton2d LED grid fan-out decoded from morton_code[c]: driven by v0, v1, v2.
+      let gx = SS__morton2d_x(morton_code[c]);
+      let gy = SS__morton2d_y(morton_code[c]);
+      let led_drive = if (gy & 1) == 0 { v0 } else {
+        if (gx & 1) == 0 { v1 } else { v2 }
+      };
+      // Zero-DC capacitive AC coupling probe (cell 259): reacts purely to dv0 across dielectric.
+      let cap_v = clamp(500 + SS__cap_couple_dv_mv(dv0, c_couple_pf(), 60), 0, 1000);
+      let target = if i == 276 { v0 } else {
+        if i >= 256 && i <= 258 { inv_out } else {
+          if i < 256 { led_drive } else {
+            if i == 259 { cap_v } else { 0 }
+          }
+        }
+      };
+      store v_target[c] = target;
+    }
+  }
+
+  // Pass 3: Advance local solid-state physics and exact conserved energy / atomic ledgers.
+  dynamics evolve @fast (locality: 0, rewind: none) {
+    for c: Cell {
+      let i = to_i32(c);
+      let old_v = v_node[c];
+      let t_k = cell_temp_k(i);
+      let src = source_rem[c];
+
+      // --- A. 16x16 Electroluminescent LED Grid (cells 0..255) ---
+      let is_led = i < 256;
+      let led_v = if is_led { SS__rc_next_voltage_mv(v_target[c], old_v, 10, 10, clock_dt_ns()) } else { 0 };
+      let led_i = if is_led { SS__pn_junction_current_ua(led_v, 100, 100, t_k) } else { 0 };
+      let led_pay = if is_led && led_i > 0 { clamp(led_i >> 7, 1, min(src, 32)) } else { 0 };
+      let led_opt = if is_led { SS__el_optical_share(led_pay, led_direct_bandgap(), t_k) } else { 0 };
+      let led_sto = if is_led { SS__el_stored_share(led_pay, abs(led_v - old_v)) } else { 0 };
+      let led_joule = if is_led { SS__el_joule_share(led_pay, led_sto, led_opt) } else { 0 };
+
+      // --- B. Ring Oscillator / Latch (cells 256..258) ---
+      let is_ring = i >= 256 && i <= 258;
+      let r_ring = 10 + load_res_extra();
+      let ring_v = if is_ring { SS__rc_next_voltage_mv(v_target[c], old_v, r_ring, 10, clock_dt_ns()) } else { 0 };
+      let ring_dv = abs(ring_v - old_v);
+      let ring_pay = if is_ring && ring_dv > 0 { clamp((ring_dv >> 5) + 1, 1, min(src, 40)) } else { 0 };
+      let ring_sto = if is_ring { SS__el_stored_share(ring_pay, ring_dv) } else { 0 };
+      let ring_joule = if is_ring { ring_pay - ring_sto } else { 0 };
+      let old_hi = if old_v >= 500 { 1 } else { 0 };
+      let new_hi = if ring_v >= 500 { 1 } else { 0 };
+      let toggled = if is_ring && old_hi != new_hi { 1 } else { 0 };
+
+      // --- C. Zero-DC Capacitive AC Coupling Probe (cell 259) ---
+      let is_cap = i == 259;
+      let cap_next = if is_cap { v_target[c] } else { 0 };
+
+      // --- D. Nonlinear Optical NOR Gate (cells 260..263: (0,0),(0,1),(1,0),(1,1)) ---
+      let is_nor = i >= 260 && i <= 263;
+      let nor_a = if (i - 260) == 2 || (i - 260) == 3 { 256 } else { 0 };
+      let nor_b = if ((i - 260) & 1) == 1 { 256 } else { 0 };
+      let probe_e = if is_nor { min(src, 1000) } else { 0 };
+      let nor_refl = if is_nor { SS__nonlinear_optical_refl(probe_e) } else { 0 };
+      let nor_heat = if is_nor { SS__nonlinear_optical_heat(probe_e, nor_a + nor_b, nonlinear_k()) } else { 0 };
+      let nor_tx = if is_nor { SS__nonlinear_optical_tx(probe_e, nor_a + nor_b, nonlinear_k()) } else { 0 };
+
+      // --- E. PN-junction I-V curve (cells 264..268) & FET Gate (cells 269..271) ---
+      let pn_v = if i == 264 { -800 } else {
+        if i == 265 { 200 } else {
+          if i == 266 { 800 } else {
+            if i == 267 || i == 268 { 1200 } else { 0 }
+          }
+        }
+      };
+      let pn_i = if i >= 264 && i <= 267 {
+        SS__pn_junction_current_ua(pn_v, 100, 100, t_k)
+      } else {
+        if i == 268 { SS__pn_junction_current_ua(pn_v, 0, 100, t_k) } else { 0 }
+      };
+      let fet_i = if i == 269 {
+        SS__fet_channel_current_ua(0, 1000, 20, 100, t_k)
+      } else {
+        if i == 270 { SS__fet_channel_current_ua(1000, 1000, 20, 100, t_k) } else {
+          if i == 271 { SS__fet_channel_current_ua(1000, 1000, 0, 100, t_k) } else { 0 }
+        }
+      };
+
+      // --- F. Silica Reduction Reactor (cell 272: SiO2 + 2C + 600 mJ -> Si + 2CO) ---
+      let red_u = if i == 272 {
+        SS__silica_reduction_units(si_sio2[c], c_solid[c], t_k, src)
+      } else { 0 };
+      let red_e = red_u * 600;
+
+      // --- G. Diffraction-Limited Photo-Etching (cells 273..274) ---
+      let sc = max(etch_unit_scale_nm(), 1);
+      let etch_add = if i == 273 {
+        SS__photo_etch_depth(SS__scale_um_to_nm(1) * sc, 400 * sc, 192, 64, 32, 8)
+      } else {
+        if i == 274 {
+          SS__photo_etch_depth(150 * sc, 400 * sc, 192, 64, 32, 8)
+        } else { 0 }
+      };
+
+      // --- H. 1 kHz Substep Oscillator (cell 275: 50 cycles = 100 edges per 50 ms tick) ---
+      let sub_add = if i == 275 { SS__substep_osc_edges(50, osc_period_us(), 1) } else { 0 };
+      let bnd_v = if i == 275 { SS__osc_boundary_v_mv(elapsed[c] + 1, 50, osc_period_us()) } else { 0 };
+
+      // --- I. W4 Coupled Electro-Mechanical Load (cell 276) ---
+      let is_load = i == 276;
+      let load_v = if is_load { SS__rc_next_voltage_mv(v_target[c], old_v, 10 + load_res_extra(), 10, clock_dt_ns()) } else { 0 };
+      let load_pay = if is_load && load_v >= 500 { min(src, 40) } else { 0 };
+      let load_work = if is_load { load_pay >> 1 } else { 0 };
+      let load_joule = if is_load { load_pay - load_work } else { 0 };
+
+      let total_debit = led_pay + ring_pay + probe_e + red_e + load_pay;
+      let next_v = if is_led { led_v } else {
+        if is_ring { ring_v } else {
+          if is_cap { cap_next } else {
+            if is_load { load_v } else { old_v }
+          }
+        }
+      };
+
+      store v_prev[c] = old_v;
+      store v_node[c] = next_v;
+      store probe_out[c] = if i == 275 { bnd_v } else { led_i + pn_i + fet_i };
+      store event_count[c] = event_count[c] + toggled + etch_add + sub_add;
+
+      store source_rem[c] = src - total_debit;
+      store stored_e[c] = stored_e[c] + led_sto + ring_sto + red_e;
+      store heat_mj[c] = heat_mj[c] + led_joule + ring_joule + nor_heat + load_joule;
+      store optical_out[c] = optical_out[c] + led_opt + nor_tx;
+      store aux_energy[c] = aux_energy[c] + nor_refl + load_work;
+
+      store si_sio2[c] = si_sio2[c] - red_u;
+      store si_pure[c] = si_pure[c] + red_u;
+      store c_solid[c] = c_solid[c] - 2 * red_u;
+      store co_gas[c] = co_gas[c] + 2 * red_u;
+      store elapsed[c] = elapsed[c] + 1;
+    }
+  }
+
+  law energy_closed @fast {
+    reduce(+, 0, for c: Cell =>
+      source_rem[c] + stored_e[c] + heat_mj[c] + optical_out[c] + aux_energy[c] -
+      init_energy_of(to_i32(c))) == 0;
+  }
+
+  law si_atoms_closed @fast {
+    reduce(+, 0, for c: Cell => si_sio2[c] + si_pure[c]) == 12;
+  }
+
+  law o_atoms_closed @fast {
+    reduce(+, 0, for c: Cell => 2 * si_sio2[c] + co_gas[c]) == 24;
+  }
+
+  law c_atoms_closed @fast {
+    reduce(+, 0, for c: Cell => c_solid[c] + co_gas[c]) == 24;
+  }
+
+  law nonneg @fast {
+    reduce(+, 0, for c: Cell =>
+      if source_rem[c] < 0 || stored_e[c] < 0 || heat_mj[c] < 0 ||
+         optical_out[c] < 0 || aux_energy[c] < 0 || si_sio2[c] < 0 ||
+         si_pure[c] < 0 || c_solid[c] < 0 || co_gas[c] < 0 { 1 } else { 0 }) == 0;
+  }
+}

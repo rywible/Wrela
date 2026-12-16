@@ -1,0 +1,167 @@
+// Phase 46 sec 8.2: Unified morton2d polished surface layers and five physical
+// solid-state mechanisms (zero hardcoded Transistor/Cpu/Monitor structs, zero floats):
+//   1. General 1024x1024 morton2d polished surface indexing & scale-consistent coordinates
+//   2. Balanced silica reduction (SiO2 + 2C -> Si + 2CO), PN-junction rectification,
+//      and field-effect insulated-gate channel conduction from dopant/oxide state
+//   3. Diffraction-limited optical photo-etching (Rayleigh limit)
+//   4. Physical RC timing, zero-DC capacitive AC coupling, Joule thermal & electroluminescence
+//   5. Conserved nonlinear optical absorption (physical optical NOR gate)
+module SolidState {
+  // 1. Unified 1024x1024 morton2d polished surface indexing (10 bits per axis).
+  step spread2(v: i32) -> i32 {
+    let x0 = v & 1023;
+    let x1 = (x0 | (x0 << 8)) & 16711935;
+    let x2 = (x1 | (x1 << 4)) & 252645135;
+    let x3 = (x2 | (x2 << 2)) & 858993459;
+    (x3 | (x3 << 1)) & 1431655765
+  }
+
+  step compact2(code: i32) -> i32 {
+    let x0 = code & 1431655765;
+    let x1 = (x0 | (x0 >> 1)) & 858993459;
+    let x2 = (x1 | (x1 >> 2)) & 252645135;
+    let x3 = (x2 | (x2 >> 4)) & 16711935;
+    (x3 | (x3 >> 8)) & 1023
+  }
+
+  step morton2d_encode(x: i32, y: i32) -> i32 {
+    spread2(x) | (spread2(y) << 1)
+  }
+  step morton2d_x(code: i32) -> i32 { compact2(code) }
+  step morton2d_y(code: i32) -> i32 { compact2(code >> 1) }
+
+  // Exact metric unit conversion (micrometres -> nanometres).
+  step scale_um_to_nm(um: i32) -> i32 { clamp(um, 0, 2000000) * 1000 }
+
+  // 2. Balanced silica reduction: SiO2 + 2 C + 600 mJ -> Si + 2 CO (requires T >= 1800 K).
+  step silica_reduction_units(sio2: i32, c_solid: i32, temp_k: i32, avail_heat_mj: i32) -> i32 {
+    if temp_k >= 1800 && sio2 > 0 && c_solid >= 2 && avail_heat_mj >= 600 {
+      let by_c = c_solid >> 1;
+      let by_e = avail_heat_mj / 600;
+      clamp(min(sio2, min(by_c, by_e)), 0, 4)
+    } else { 0 }
+  }
+
+  // Calibrated PN-junction current in uA from local donor/acceptor density & temperature.
+  // Undoped material (donor == 0 || acceptor == 0) returns 0 (no rectification).
+  step pn_junction_current_ua(v_mv: i32, donor_d: i32, acceptor_a: i32, temp_k: i32) -> i32 {
+    if donor_d <= 0 || acceptor_a <= 0 || v_mv == 0 { 0 } else {
+      let v_bi = clamp(650 - ((temp_k - 300) >> 1), 350, 750);
+      if v_mv < 0 {
+        if v_mv < -1500 { -200 } else { -1 }
+      } else {
+        let sub = v_mv >> 6;
+        if v_mv <= v_bi { sub } else {
+          let ex = clamp(v_mv - v_bi, 0, 1000);
+          clamp(sub + ((ex * ex) >> 6) + (ex >> 1), 0, 8000)
+        }
+      }
+    }
+  }
+
+  // Field-effect insulated-gate channel current in uA from local oxide thickness & doping.
+  // Fails closed if oxide is absent/shorted (oxide_nm < 4), undoped, or overheated (temp_k >= 450 K).
+  step fet_channel_current_ua(
+      v_gs_mv: i32, v_ds_mv: i32, oxide_nm: i32, dopant: i32, temp_k: i32) -> i32 {
+    if oxide_nm < 4 || oxide_nm > 200 || dopant <= 0 || temp_k >= 450 || v_ds_mv <= 0 { 0 } else {
+      let v_th = clamp(300 + (oxide_nm << 1), 300, 700);
+      if v_gs_mv <= v_th { 0 } else {
+        let v_ov = clamp(v_gs_mv - v_th, 0, 1200);
+        let v_eff = min(clamp(v_ds_mv, 0, 1200), v_ov);
+        clamp((v_ov * v_eff) / max(oxide_nm * 4, 16), 0, 6000)
+      }
+    }
+  }
+
+  // 3. Optical patterning & Rayleigh diffraction limit (0.61 * lambda / NA).
+  step rayleigh_min_nm(wavelength_nm: i32, na_q8: i32) -> i32 {
+    (clamp(wavelength_nm, 1, 1000000) * 156) / max(na_q8, 1)
+  }
+
+  step feature_resolved(feature_nm: i32, wavelength_nm: i32, na_q8: i32) -> i32 {
+    if feature_nm > 0 && feature_nm >= rayleigh_min_nm(wavelength_nm, na_q8) { 1 } else { 0 }
+  }
+
+  step photo_etch_depth(
+      feature_nm: i32, wavelength_nm: i32, na_q8: i32,
+      dose: i32, resist_thresh: i32, etchant: i32) -> i32 {
+    if feature_resolved(feature_nm, wavelength_nm, na_q8) == 1 &&
+       dose >= resist_thresh && etchant > 0 {
+      clamp(((dose - resist_thresh) >> 2) + 1, 1, min(etchant, 16))
+    } else { 0 }
+  }
+
+  // 4. Physical RC timing, zero-DC capacitive AC coupling, and electroluminescence partition.
+  // First-order implicit RC step: unconditionally stable, monotone, crosses midpoint
+  // threshold (v_in / 2) from 0 in one step iff dt_ns >= r_ohm * c_pf (tau = R * C).
+  step rc_next_voltage_mv(
+      v_in_mv: i32, v_node_mv: i32, r_ohm: i32, c_pf: i32, dt_ns: i32) -> i32 {
+    let tau = max(r_ohm * c_pf, 1);
+    let dt = clamp(dt_ns, 0, 10000);
+    let dv = ((v_in_mv - v_node_mv) * dt) / (tau + dt);
+    clamp(v_node_mv + dv, 0, 1200)
+  }
+
+  // Pure capacitive AC displacement coupling across a zero-DC-conductance dielectric gap.
+  step cap_couple_dv_mv(dv_src_mv: i32, c_couple_pf: i32, c_load_pf: i32) -> i32 {
+    if c_couple_pf <= 0 { 0 } else {
+      (dv_src_mv * c_couple_pf) / max(c_couple_pf + c_load_pf, 1)
+    }
+  }
+
+  // Electroluminescence energy partition: source_debit == stored + optical + joule (exact).
+  step el_optical_share(paid_mj: i32, direct_bandgap: i32, temp_k: i32) -> i32 {
+    if direct_bandgap == 1 && temp_k < 450 && paid_mj > 0 {
+      let eta_q8 = clamp(96 - (max(temp_k - 300, 0) >> 2), 16, 96);
+      (paid_mj * eta_q8) >> 8
+    } else { 0 }
+  }
+
+  step el_stored_share(paid_mj: i32, dv_abs_mv: i32) -> i32 {
+    if paid_mj > 0 {
+      clamp((paid_mj * clamp(dv_abs_mv, 0, 1000)) >> 12, 0, paid_mj >> 2)
+    } else { 0 }
+  }
+
+  step el_joule_share(paid_mj: i32, stored_share: i32, opt_share: i32) -> i32 {
+    max(paid_mj - stored_share - opt_share, 0)
+  }
+
+  // Exact internal edge count for high-frequency substep signals (e.g. 1 kHz over 50 ms tick
+  // spans 50 cycles = 100 edges even though tick-boundary sampling sees constant phase).
+  step substep_osc_edges(dt_world_ms: i32, period_us: i32, enabled: i32) -> i32 {
+    if enabled == 1 && dt_world_ms > 0 && period_us > 0 {
+      (clamp(dt_world_ms, 0, 1000) * 2000) / period_us
+    } else { 0 }
+  }
+
+  // Exact tick-boundary square-wave sample from modular phase (t_us mod period_us).
+  // At 1 kHz (period_us = 1000) on a 50 ms clock, phase == 0 at every boundary (aliased
+  // constant 1000 mV); at an incommensurate period (e.g. 1333 us), boundary samples alternate.
+  step osc_boundary_v_mv(tick_no: i32, dt_world_ms: i32, period_us: i32) -> i32 {
+    let p = max(period_us, 1);
+    let t_us = clamp(tick_no, 0, 40000) * clamp(dt_world_ms, 0, 1000) * 1000;
+    let phase = t_us - (t_us / p) * p;
+    if phase < (p >> 1) { 1000 } else { 0 }
+  }
+
+  // 5. Conserved nonlinear optical absorption: i_probe == refl + heat + tx (exact).
+  step nonlinear_optical_refl(i_probe: i32) -> i32 {
+    if i_probe > 0 { i_probe >> 3 } else { 0 }
+  }
+
+  step nonlinear_optical_heat(i_probe: i32, i_ctrl_sum: i32, nonlinear_k: i32) -> i32 {
+    if i_probe <= 0 || nonlinear_k <= 0 || i_ctrl_sum <= 0 { 0 } else {
+      let avail = i_probe - nonlinear_optical_refl(i_probe);
+      let abs_q8 = clamp((i_ctrl_sum * nonlinear_k) >> 6, 0, 240);
+      (avail * abs_q8) >> 8
+    }
+  }
+
+  step nonlinear_optical_tx(i_probe: i32, i_ctrl_sum: i32, nonlinear_k: i32) -> i32 {
+    if i_probe <= 0 { 0 } else {
+      i_probe - nonlinear_optical_refl(i_probe) -
+      nonlinear_optical_heat(i_probe, i_ctrl_sum, nonlinear_k)
+    }
+  }
+}
