@@ -10,6 +10,10 @@ import "std/geology.Wrela" as Geo;
 import "std/world_regions.Wrela" as Hydro;
 import "std/botany.Wrela" as Flora;
 import "std/matter.Wrela" as Matter;
+import "std/planet.Wrela" as Planet;
+import "std/sky.Wrela" as Sky;
+import "std/knowledge.Wrela" as Know;
+import "std/library_3d.Wrela" as Lib3D;
 import "std/delta_flux.Wrela" as Flux;
 import "std/observe_holo.Wrela" as Holo;
 import "std/body_21.Wrela" as Body<Agent>;
@@ -29,7 +33,9 @@ world FrontierWorld {
   // External physical forcing channel:
   //   bits 0..7   = rain quanta per tick (default 4 when 0)
   //   bits 8..15  = world seed key (default 43 when 0)
-  //   bits 16..23 = sky light level (default 180 when 0)
+  //   bits 16..23 = sky light base level (default 180 when 0)
+  //   bits 24..29 = planetary solar phase offset (0..63; 0=day, 32=night)
+  //   bit  30     = lunar eclipse alignment flag (0=unobstructed, 1=eclipse)
   channel env_drive[cap: 4] : i32 @input;
   field ctrl_word[Control] : i32 = 0 @world;
   field patch_ctrl[Patch] : idx<Control> = 0 @world;
@@ -50,6 +56,14 @@ world FrontierWorld {
   field kiln_heat[Patch] : i32 = 12000 @world;
   field chem_energy[Patch] : i32 = 0 @world;
   field scroll_ink[Patch] : i32 = 0 @world;
+  field shelf_vol_id[Patch] : i32 = 0 @world;
+  field shelf_addr[Patch] : i32 = 0 @world;
+  field scroll_durability[Patch] : i32 = 1 @world;
+  field solar_tick[Patch] : i32 = 0 @world;
+  field planet_cell[Patch] : i32 = 0 @world;
+  field planet_gravity[Patch] : i32 = 9820 @world;
+  field planet_horizon_m[Patch] : i32 = 4585 @world;
+  field astro_insolation[Patch] : i32 = 256 @world;
   field patch_rad[Patch] : i32 = 0 @world;
   field seep_delta[Patch] : i32 = 0 @world;
 
@@ -116,12 +130,43 @@ world FrontierWorld {
       let ctrl = ctrl_word[patch_ctrl[p]];
       let rain_req = if (ctrl & 255) == 0 { 4 } else { (ctrl & 255) - 1 };
       let seed_key = if ((ctrl >> 8) & 255) == 0 { 43 } else { (ctrl >> 8) & 255 };
-      let sky_lvl = if ((ctrl >> 16) & 255) == 0 { 180 } else { (ctrl >> 16) & 255 };
+      let sky_base = if ((ctrl >> 16) & 255) == 0 { 180 } else { (ctrl >> 16) & 255 };
+      let phase_off = (ctrl >> 24) & 63;
+      let lunar_on = (ctrl >> 30) & 1;
+
+      // Phase 40 sec 3.8 Planetary geometry & astronomical solar/eclipse forcing (Planet + Sky).
+      let cid = Planet__cell_id(0, (2 + pid) & 3, 2);
+      let cx = Planet__cube_x(cid);
+      let cy = Planet__cube_y(cid);
+      let cz = Planet__cube_z(cid);
+      let s_phase = ((solar_tick[p] >> 3) + phase_off) & 63;
+      let sx = Sky__sun_x(s_phase);
+      let sy = Sky__sun_y(24);
+      let sz = Sky__sun_z(s_phase);
+      let mx = Sky__moon_x(s_phase, 0);
+      let my = Sky__moon_y(24);
+      let mz = Sky__moon_z(s_phase, 0);
+      let astro_insol = Sky__surface_insolation(cx, cy, cz, sx, sy, sz, mx, my, mz, lunar_on);
+      let sky_lvl = (sky_base * astro_insol) >> 8;
 
       let h = Geo__floor_height(pid * 4 + 8, 16, seed_key);
       let strat = Geo__stratum(pid * 4 + 8, 16, h, seed_key);
       store terrain_h[p] = h;
       store bed_stratum[p] = strat;
+      store planet_cell[p] = cid;
+      store planet_gravity[p] = Planet__gravity_mm_s2(max(0, h >> 8));
+      store planet_horizon_m[p] = Planet__horizon_m(165);
+      store astro_insolation[p] = astro_insol;
+      store solar_tick[p] = (solar_tick[p] + 1) & 1073741823;
+
+      // Phase 40 sec 3.6 Physical 3D Gutenberg Library ShelfBrick address (Zone 0 open alcove).
+      let vol_id = pid;
+      let s_zone = Lib3D__volume_zone(vol_id);
+      let s_aisle = Lib3D__volume_aisle(vol_id);
+      let s_shelf = Lib3D__volume_shelf(vol_id);
+      let s_slot = Lib3D__volume_slot(vol_id);
+      store shelf_vol_id[p] = vol_id;
+      store shelf_addr[p] = (s_zone << 16) | (s_aisle << 8) | (s_shelf << 4) | s_slot;
 
       // Rain transfer: sky_vapor -> surface_water (exact H2O conservation).
       let rain = clamp(rain_req, 0, sky_vapor[p]);
@@ -205,11 +250,15 @@ world FrontierWorld {
       store env_luma_bias[a] = if unoccluded_site {
         (Flux__green(patch_rad[p]) << 1) + (canopy_cm[p] >> 1) + (kiln_ceramic[p] << 4)
       } else { 0 };
-      // Physical WaveScroll ink visible ONLY when agent has unobstructed proximity to shelf
-      // AND has physically focused its optical zoom (Body__spacing[a] == 1 via cmd 14).
-      store scroll_sight[a] = if d >= 0 && d <= 128 && unoccluded_site && Body__spacing[a] == 1 {
-        scroll_ink[p]
-      } else { 0 };
+      // Physical WaveScroll / ShelfBrick glyph visible ONLY through Library3D__shelf_brick_read_8d
+      // (open Zone 0 license + optical zoom Body__spacing==1 via cmd 14 + Chebyshev <= 4 + !occluded).
+      let zoom_arg = if Body__spacing[a] == 1 { 1 } else { 0 };
+      let dx_cell = abs(to_i32((pos[a]).x)) >> 4;
+      let dy_cell = abs(to_i32((pos[a]).y)) >> 6;
+      let dz_cell = if d >= 0 && d <= 128 { d >> 5 } else { 8 };
+      let occ_flag = if d >= 0 && d <= 128 && unoccluded_site { 0 } else { 1 };
+      store scroll_sight[a] = Lib3D__shelf_brick_read_8d(
+        scroll_ink[p], to_i32(p), 1, 0, zoom_arg, dx_cell, dy_cell, dz_cell, occ_flag);
     }
   }
 
@@ -493,7 +542,8 @@ world FrontierWorld {
         } else { sig }
       };
       store agent_work_pulse[p] = work;
-      store scroll_ink[p] = if mark != 0 { mark } else { scroll_ink[p] };
+      let next_ink = if mark != 0 { mark } else { scroll_ink[p] };
+      store scroll_ink[p] = Know__passive_persist_glyph(next_ink, 0, scroll_durability[p]);
     }
   }
 
