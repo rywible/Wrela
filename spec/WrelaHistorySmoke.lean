@@ -16,6 +16,7 @@ import WrelaVerify.ResourceEnvelope
 import WrelaVerify.ObserverRefinement
 import WrelaVerify.FrontierClosure
 import WrelaVerify.HydrologyEnergyClosure
+import WrelaVerify.NecessaryDistinction
 import WrelaLang.DeclModule
 import WrelaIR.FilmPlan
 
@@ -1343,6 +1344,58 @@ private def hydrologyEnergyClosureSmoke : IO Unit := do
     "2D 4x4 face-exchange conservation or negative controls failed"
   IO.println "Phase 40 §§3.3.1/3.3.3 HydrologyEnergyClosure certified (live phase40_basin & phase40_watershed, 64-reach PE+KE+Heat ledger, M9 water-quality/snag bounds, 4x4 face exchange + 7 negative controls)."
 
+/-- Live NecessaryDistinction smoke (Mathematics of Necessary Distinctions):
+    1. Shuttered-toggle widening & incomplete-search fail-closed cache control:
+       passive traces match on shuttered mill pair, widened `[toggleActuator]`
+       separates `[100, 900] != [100, 100]`, and `.unknown` fails closed.
+    2. Exhaustive 257-credit `1/257` variable-gate trickle verification:
+       all 257 initial credits collapse to endpoint `1` under open gate, while
+       closing at `t = 257 - c` uniquely zeros credit `c` (preserving mass `1`)
+       and separates `c` from peer credits.
+    3. Procedure vs answer-only artifact separation on flipped mechanisms. -/
+private def necessaryDistinctionSmoke : IO Unit := do
+  -- 1. Shuttered-toggle non-monotone widening & fail-closed cache control
+  let passiveTape : List WrelaVerify.NecessaryDistinction.MillAct :=
+    [.inspectLocal, .inspectUpstream, .inspectLocal]
+  let obsPassA := WrelaVerify.NecessaryDistinction.runObs
+    WrelaVerify.NecessaryDistinction.millSys WrelaVerify.NecessaryDistinction.shutteredInlet passiveTape
+  let obsPassB := WrelaVerify.NecessaryDistinction.runObs
+    WrelaVerify.NecessaryDistinction.millSys WrelaVerify.NecessaryDistinction.shutteredHeadpond passiveTape
+  let obsActA := WrelaVerify.NecessaryDistinction.runObs
+    WrelaVerify.NecessaryDistinction.millSys WrelaVerify.NecessaryDistinction.shutteredInlet [.toggleActuator]
+  let obsActB := WrelaVerify.NecessaryDistinction.runObs
+    WrelaVerify.NecessaryDistinction.millSys WrelaVerify.NecessaryDistinction.shutteredHeadpond [.toggleActuator]
+  let unkVerdict : WrelaVerify.NecessaryDistinction.EquivVerdict
+      WrelaVerify.NecessaryDistinction.millSys WrelaVerify.NecessaryDistinction.ActiveMillA 4 30
+      WrelaVerify.NecessaryDistinction.shutteredInlet WrelaVerify.NecessaryDistinction.shutteredHeadpond :=
+    .unknown 16 4
+  demand (obsPassA == obsPassB && obsPassA == [100, 100, 150, 100] &&
+          obsActA == [100, 900] && obsActB == [100, 100] && obsActA != obsActB &&
+          !WrelaVerify.NecessaryDistinction.cacheAdmit unkVerdict)
+    "NecessaryDistinction shuttered-toggle / fail-closed check failed"
+
+  -- 2. Exhaustive 257-credit variable-gate trickle check (all 257 credits)
+  for c in List.range 257 do
+    let stOpen := WrelaVerify.NecessaryDistinction.trickleRun 257 none c 257
+    demand (stOpen.massSrc == 0 && stOpen.massDst == 1 && stOpen.massSrc + stOpen.massDst == 1)
+      s!"257-trickle open-gate collapse failed at c={c}"
+    let tClose := 257 - c
+    let stClosed := WrelaVerify.NecessaryDistinction.trickleRun 257 (some tClose) c 257
+    let peer := (c + 1) % 257
+    let stPeer := WrelaVerify.NecessaryDistinction.trickleRun 257 (some tClose) peer 257
+    demand (stClosed.massDst == 0 && stClosed.massSrc + stClosed.massDst == 1 &&
+            stPeer.massDst == 1 && stPeer.massSrc + stPeer.massDst == 1)
+      s!"257-trickle variable-gate separation failed at c={c}, peer={peer}"
+
+  -- 3. Procedure vs answer-only separation on flipped mechanisms
+  let procAction (o : List Nat) : Bool := o == [100, 900]
+  demand (WrelaVerify.NecessaryDistinction.repairOutcome true (procAction obsActA) &&
+          WrelaVerify.NecessaryDistinction.repairOutcome false (procAction obsActB) &&
+          WrelaVerify.NecessaryDistinction.repairOutcome false false &&
+          !WrelaVerify.NecessaryDistinction.repairOutcome true false)
+    "NecessaryDistinction procedure vs answer-only separation failed"
+  IO.println "NecessaryDistinction certified (ObsEquiv/fail-closed cache, shuttered-toggle widening, all 257 trickle credits separated under variable gate, procedure vs answer-only)."
+
 def main (args : List String) : IO Unit := do
   if args.head? == some "--evidence" then
     demand (args.contains "transfer" || args.contains "influence") "empty witness request"
@@ -1374,5 +1427,6 @@ def main (args : List String) : IO Unit := do
   observerRefinementSmoke
   frontierClosureSmoke
   hydrologyEnergyClosureSmoke
+  necessaryDistinctionSmoke
   transfer
   subfaces (args != ["quick"])
