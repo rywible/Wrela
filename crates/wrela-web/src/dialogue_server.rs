@@ -415,10 +415,181 @@ pub struct ScrollResponse {
     pub shelf: ScrollShelfSummaryDto,
 }
 
+/// Strictly non-privileged physical optical/reach view of the 3D chessboard per resident.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChessResidentViewDto {
+    pub resident_id: u32,
+    pub resident_name: String,
+    pub sees_board: bool,
+    pub in_reach: bool,
+    pub board_digest: i32,
+    pub last_move_pack: i32,
+    pub tray_count: i32,
+}
+
+/// One physical carved chess piece currently resting in the capture tray.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChessCapturedPieceDto {
+    pub piece_id: u32,
+    pub kind: i32,
+    pub symbol: String,
+    pub color: String,
+}
+
+/// Observable physical 64-square 3D chessboard + capture tray state (`chess_pieces_closed == 32`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChessStateDto {
+    pub ok: bool,
+    pub tick: u64,
+    pub squares: Vec<i32>,
+    pub ascii_board: String,
+    pub board_digest: i32,
+    pub on_board_count: u32,
+    pub in_tray_count: u32,
+    pub pieces_closed_total: u32,
+    pub pieces_conservation_drift: i32,
+    pub moves_applied: i32,
+    pub last_move_pack: i32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_move_notation: Option<String>,
+    pub human_in_reach: bool,
+    pub captured_tray: Vec<ChessCapturedPieceDto>,
+    pub resident_views: Vec<ChessResidentViewDto>,
+    pub human_energy_ledger: EnergyLedgerDto,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChessRequest {
+    /// `"state"`, `"move"`, `"turn"`, `"reset"`, or `"place_from_tray"`.
+    pub action: String,
+    #[serde(default)]
+    pub from: Option<String>,
+    #[serde(default)]
+    pub to: Option<String>,
+    #[serde(default)]
+    pub piece_id: Option<u32>,
+    #[serde(default)]
+    pub resident_id: Option<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChessActionResponse {
+    pub ok: bool,
+    pub executed: bool,
+    pub action: String,
+    pub actor: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from_square: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub to_square: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub captured_piece: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resident_mind_energy_mj: Option<u64>,
+    pub state: ChessStateDto,
+}
+
+/// One volume entry in the 3-stage open-license 3D Library catalog (Zone 15 sealed).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LibraryVolumeDto {
+    pub volume_id: u32,
+    pub vm_shelf_vol_id: u32,
+    pub title: String,
+    pub stage: u8,
+    pub stage_label: String,
+    pub zone: u8,
+    pub sealed: bool,
+    pub license_spdx: String,
+    pub source_collection: String,
+    pub page_count: u16,
+    pub glyph_word: i32,
+    pub content_sha256: String,
+}
+
+/// E4 8-token window isolation receipt between open library wings (0..14) and sealed Zone 15.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LibraryE4ReceiptDto {
+    pub open_volume_count: usize,
+    pub zone15_volume_count: usize,
+    pub open_windows_indexed: usize,
+    pub zone15_windows_checked: usize,
+    pub intersecting_windows: usize,
+    pub manifest_sha256: String,
+}
+
+/// Non-privileged overview of the mounted 3-stage 3D Library returned by `GET /api/library`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LibraryCatalogDto {
+    pub ok: bool,
+    pub tick: u64,
+    pub rulebook_volume_id: u32,
+    pub zone15_sealed: bool,
+    pub e4_receipt: LibraryE4ReceiptDto,
+    pub stage1_count: usize,
+    pub stage2_count: usize,
+    pub stage3_count: usize,
+    pub sealed_count: usize,
+    pub pager_resident_bytes: usize,
+    pub pager_slab_reads: u64,
+    pub pager_cache_hits: u64,
+    pub volumes: Vec<LibraryVolumeDto>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LibraryReadRequest {
+    #[serde(default)]
+    pub volume_id: u32,
+    #[serde(default)]
+    pub page: Option<u16>,
+    /// When `true`, reads the Physical 3D Chess Rulebook `WaveScroll` (`volume_id = 2`, `lib_op = 2`).
+    #[serde(default)]
+    pub rulebook: Option<bool>,
+    /// When `true` (default), speaks page keywords aloud through physical inverse-square acoustics.
+    #[serde(default)]
+    pub read_aloud: Option<bool>,
+}
+
+/// Per-resident observable shelf-brick optical + acoustic outcome from a physical library read.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LibraryResidentReadDto {
+    pub resident_id: u32,
+    pub resident_name: String,
+    pub obs_library_glyph: i32,
+    pub obs_library_zone: i32,
+    pub shelf_visible: bool,
+    pub mind_draft_grounded: bool,
+    pub mind_socratic_chord: i32,
+    pub heard_words: Vec<String>,
+    pub response_transcript: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LibraryReadResponse {
+    pub ok: bool,
+    pub tick: u64,
+    pub volume_id: u32,
+    pub vm_shelf_vol_id: u32,
+    pub title: String,
+    pub stage: u8,
+    pub zone: u8,
+    pub license_spdx: String,
+    pub page: u16,
+    pub page_count: u16,
+    pub glyph_word: i32,
+    pub content_sha256: String,
+    pub text: String,
+    pub tokens_read_aloud: Vec<String>,
+    pub resident_reads: Vec<LibraryResidentReadDto>,
+    pub human_energy_ledger: EnergyLedgerDto,
+}
+
 /// Structured HTTP API errors returned by a [`DialogueSessionBackend`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ApiError {
     BadRequest(String),
+    Forbidden(String),
     Collision(String),
     InsufficientEnergy {
         tick: u64,
@@ -474,6 +645,30 @@ pub trait DialogueSessionBackend: Send {
     fn scroll_shelf(&mut self, _req: ScrollRequest) -> Result<ScrollResponse, ApiError> {
         Err(ApiError::BadRequest(
             "WaveScroll shelf requires multi-resident village mode".to_string(),
+        ))
+    }
+
+    fn get_chess_state(&self) -> Result<ChessStateDto, ApiError> {
+        Err(ApiError::BadRequest(
+            "3D Chess table requires multi-resident village mode".to_string(),
+        ))
+    }
+
+    fn chess_action(&mut self, _req: ChessRequest) -> Result<ChessActionResponse, ApiError> {
+        Err(ApiError::BadRequest(
+            "3D Chess table requires multi-resident village mode".to_string(),
+        ))
+    }
+
+    fn get_library_catalog(&self) -> Result<LibraryCatalogDto, ApiError> {
+        Err(ApiError::BadRequest(
+            "3D Library requires multi-resident village mode".to_string(),
+        ))
+    }
+
+    fn read_library(&mut self, _req: LibraryReadRequest) -> Result<LibraryReadResponse, ApiError> {
+        Err(ApiError::BadRequest(
+            "3D Library requires multi-resident village mode".to_string(),
         ))
     }
 }
@@ -618,6 +813,8 @@ fn handle_connection(mut stream: TcpStream, shared: &Arc<Mutex<ServerShared>>) {
                         "GET /api/health",
                         "GET /api/state",
                         "GET /api/village",
+                        "GET /api/chess",
+                        "GET /api/library",
                         "GET /api/events?since=0",
                         "POST /api/move",
                         "POST /api/look",
@@ -626,6 +823,8 @@ fn handle_connection(mut stream: TcpStream, shared: &Arc<Mutex<ServerShared>>) {
                         "POST /api/chatter",
                         "POST /api/sleep",
                         "POST /api/scroll",
+                        "POST /api/chess",
+                        "POST /api/library/read",
                         "POST /api/checkpoint/save",
                         "POST /api/checkpoint/load"
                     ]
@@ -639,6 +838,28 @@ fn handle_connection(mut stream: TcpStream, shared: &Arc<Mutex<ServerShared>>) {
         ("GET", "/api/village") => {
             let info = shared.lock().unwrap().backend.get_village_info();
             let _ = write_json_response(&mut stream, 200, "OK", &info);
+        }
+        ("GET", "/api/chess") => {
+            let res = shared.lock().unwrap().backend.get_chess_state();
+            match res {
+                Ok(state) => {
+                    let _ = write_json_response(&mut stream, 200, "OK", &state);
+                }
+                Err(err) => {
+                    let _ = write_api_error(&mut stream, err);
+                }
+            }
+        }
+        ("GET", "/api/library") => {
+            let res = shared.lock().unwrap().backend.get_library_catalog();
+            match res {
+                Ok(cat) => {
+                    let _ = write_json_response(&mut stream, 200, "OK", &cat);
+                }
+                Err(err) => {
+                    let _ = write_api_error(&mut stream, err);
+                }
+            }
         }
         ("GET", "/api/events") => {
             let since = parse_since_query(query);
@@ -870,6 +1091,50 @@ fn handle_connection(mut stream: TcpStream, shared: &Arc<Mutex<ServerShared>>) {
                 let _ = write_api_error(&mut stream, ApiError::BadRequest(e.to_string()));
             }
         },
+        ("POST", "/api/chess") => match serde_json::from_slice::<ChessRequest>(&body) {
+            Ok(req) => {
+                let mut guard = shared.lock().unwrap();
+                match guard.backend.chess_action(req) {
+                    Ok(resp) => {
+                        guard.push_event(
+                            resp.state.tick,
+                            "chess",
+                            serde_json::to_value(&resp).unwrap_or(serde_json::Value::Null),
+                        );
+                        let _ = write_json_response(&mut stream, 200, "OK", &resp);
+                    }
+                    Err(err) => {
+                        let _ = write_api_error(&mut stream, err);
+                    }
+                }
+            }
+            Err(e) => {
+                let _ = write_api_error(&mut stream, ApiError::BadRequest(e.to_string()));
+            }
+        },
+        ("POST", "/api/library/read") => {
+            match serde_json::from_slice::<LibraryReadRequest>(&body) {
+                Ok(req) => {
+                    let mut guard = shared.lock().unwrap();
+                    match guard.backend.read_library(req) {
+                        Ok(resp) => {
+                            guard.push_event(
+                                resp.tick,
+                                "library_read",
+                                serde_json::to_value(&resp).unwrap_or(serde_json::Value::Null),
+                            );
+                            let _ = write_json_response(&mut stream, 200, "OK", &resp);
+                        }
+                        Err(err) => {
+                            let _ = write_api_error(&mut stream, err);
+                        }
+                    }
+                }
+                Err(e) => {
+                    let _ = write_api_error(&mut stream, ApiError::BadRequest(e.to_string()));
+                }
+            }
+        }
         _ => {
             let _ = write_json_response(
                 &mut stream,
@@ -982,6 +1247,12 @@ fn write_api_error(stream: &mut TcpStream, err: ApiError) -> std::io::Result<()>
             400,
             "Bad Request",
             &serde_json::json!({ "ok": false, "error": "bad_request", "detail": msg }),
+        ),
+        ApiError::Forbidden(msg) => write_json_response(
+            stream,
+            403,
+            "Forbidden",
+            &serde_json::json!({ "ok": false, "error": "forbidden", "detail": msg }),
         ),
         ApiError::Collision(msg) => write_json_response(
             stream,

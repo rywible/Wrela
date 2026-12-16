@@ -1039,3 +1039,279 @@ fn village_canonical_wmind01_kbank_and_cold_reload_continuation_e2e() {
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn village_live_3d_chess_and_three_stage_open_library_e2e() {
+    use std::path::Path;
+    use wrela_cli::wrela_dialogue_world::{
+        default_village_resident_specs, CompiledVillageDialogue, VillageMindResident,
+        WrelaDialogueConfig, WrelaVillageSessionBackend,
+    };
+    use wrela_host::real_mind::backbone::MindConfig;
+    use wrela_tune::oracle::OracleClient;
+    use wrela_web::dialogue_server::{
+        ChessActionResponse, ChessStateDto, LibraryCatalogDto, LibraryReadResponse,
+    };
+
+    let oracle_path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../spec/.lake/build/bin/wrela-oracle");
+    let client = OracleClient::discover(None)
+        .or_else(|_| OracleClient::discover(Some(&oracle_path)))
+        .expect("discover wrela-oracle");
+    let mut worker = client.spawn_worker().expect("spawn oracle worker");
+    let village_path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../cartridges/showcase/VillageDialogue.Wrela");
+    let compiled =
+        CompiledVillageDialogue::compile_path(&mut worker, &village_path).expect("compile village");
+
+    let specs = default_village_resident_specs();
+    let residents: Vec<VillageMindResident> = specs
+        .iter()
+        .map(|spec| {
+            VillageMindResident::new(
+                spec.resident_id,
+                &spec.name,
+                MindConfig::default_verified(0xC4E5_0000 + u64::from(spec.resident_id)),
+            )
+        })
+        .collect();
+
+    let cfg = WrelaDialogueConfig {
+        wall_present: true,
+        soundproof_wall: false,
+        energy_override_mj: None,
+    };
+    let backend =
+        WrelaVillageSessionBackend::new(&compiled, cfg, residents, None).expect("village backend");
+    let server =
+        DialogueSessionServer::start("127.0.0.1:0", Box::new(backend)).expect("village server");
+    let addr = server.local_addr();
+
+    // 1. Initial GET /api/chess: 32 conserved pieces on board, 0 in tray, Hearth & Terrace see+reach,
+    //    Alcove occluded behind partial stone partition & out of arm's reach!
+    let (st, raw_c0) = http_call(addr, "GET", "/api/chess", None);
+    assert_eq!(st, 200);
+    let c0: ChessStateDto = serde_json::from_str(&raw_c0).unwrap();
+    assert!(c0.ok);
+    assert_eq!(c0.squares.len(), 64);
+    assert_eq!(c0.on_board_count, 32);
+    assert_eq!(c0.in_tray_count, 0);
+    assert_eq!(c0.pieces_closed_total, 32);
+    assert_eq!(c0.pieces_conservation_drift, 0);
+    assert!(c0.human_in_reach);
+    assert!(c0.ascii_board.contains("a b c d e f g h"));
+    assert!(c0.resident_views[0].sees_board && c0.resident_views[0].in_reach);
+    assert!(c0.resident_views[1].sees_board && c0.resident_views[1].in_reach);
+    assert!(!c0.resident_views[2].sees_board && !c0.resident_views[2].in_reach);
+    assert_eq!(c0.squares[12], 1); // e2 = White Pawn
+    assert_eq!(c0.squares[28], 0); // e4 = empty
+
+    // 2. Human move e2 -> e4 in courtyard: pays 2 mJ from conserved human ledger, 0 drift.
+    let e_before = c0.human_energy_ledger.available_mj;
+    let (st, raw_m1) = http_call(
+        addr,
+        "POST",
+        "/api/chess",
+        Some(r#"{"action":"move","from":"e2","to":"e4"}"#),
+    );
+    assert_eq!(st, 200);
+    let m1: ChessActionResponse = serde_json::from_str(&raw_m1).unwrap();
+    assert!(m1.executed);
+    assert_eq!(m1.state.squares[12], 0);
+    assert_eq!(m1.state.squares[28], 1);
+    assert_eq!(m1.state.human_energy_ledger.available_mj, e_before - 2);
+    assert_eq!(m1.state.human_energy_ledger.drift_mj, 0);
+    assert_eq!(m1.state.pieces_closed_total, 32);
+
+    // 3. ZERO hardcoded chess legality engine proof: physically lift White Rook a1 -> d8 over
+    //    intervening pieces, displacing Black Queen (pid=27) into capture tray (31 + 1 == 32)!
+    let (st, raw_cap) = http_call(
+        addr,
+        "POST",
+        "/api/chess",
+        Some(r#"{"action":"move","from":"a1","to":"d8"}"#),
+    );
+    assert_eq!(st, 200);
+    let cap: ChessActionResponse = serde_json::from_str(&raw_cap).unwrap();
+    assert!(cap.executed);
+    assert_eq!(cap.captured_piece.as_deref(), Some("q"));
+    assert_eq!(cap.state.squares[0], 0);
+    assert_eq!(cap.state.squares[59], 2); // White Rook now on d8
+    assert_eq!(cap.state.on_board_count, 31);
+    assert_eq!(cap.state.in_tray_count, 1);
+    assert_eq!(cap.state.pieces_closed_total, 32);
+    assert_eq!(cap.state.captured_tray.len(), 1);
+    assert_eq!(cap.state.captured_tray[0].piece_id, 27);
+    assert_eq!(cap.state.captured_tray[0].symbol, "q");
+
+    // 4. Physical place_from_tray restores Black Queen pid=27 onto empty e5 -> 32 on board, 0 tray!
+    let (st, raw_pl) = http_call(
+        addr,
+        "POST",
+        "/api/chess",
+        Some(r#"{"action":"place_from_tray","piece_id":27,"to":"e5"}"#),
+    );
+    assert_eq!(st, 200);
+    let pl: ChessActionResponse = serde_json::from_str(&raw_pl).unwrap();
+    assert!(pl.executed);
+    assert_eq!(pl.state.squares[36], 11); // Black Queen on e5
+    assert_eq!(pl.state.on_board_count, 32);
+    assert_eq!(pl.state.in_tray_count, 0);
+
+    // 5. Resident turn: Hearth (resident 0) observes board strictly via @sensorium & moves via live
+    //    AgentMindV2 backbone; Alcove (resident 2) behind stone wall MUST fail closed!
+    let (st, raw_t0) = http_call(
+        addr,
+        "POST",
+        "/api/chess",
+        Some(r#"{"action":"turn","resident_id":0}"#),
+    );
+    assert_eq!(st, 200);
+    let t0: ChessActionResponse = serde_json::from_str(&raw_t0).unwrap();
+    assert!(t0.executed, "Hearth turn failed: {:?}", t0.reason);
+    assert_eq!(t0.actor, "hearth_keeper");
+    assert!(t0.resident_mind_energy_mj.unwrap_or(0) > 0);
+    assert_eq!(t0.state.pieces_closed_total, 32);
+
+    let (st, raw_t2) = http_call(
+        addr,
+        "POST",
+        "/api/chess",
+        Some(r#"{"action":"turn","resident_id":2}"#),
+    );
+    assert_eq!(st, 200);
+    let t2: ChessActionResponse = serde_json::from_str(&raw_t2).unwrap();
+    assert!(!t2.executed, "Alcove resident MUST fail closed behind stone partition");
+    assert_eq!(t2.reason.as_deref(), Some("resident_occluded_or_out_of_reach"));
+    assert_eq!(t2.state.moves_applied, t0.state.moves_applied);
+
+    // 6. Negative control: Human walks into Library Alcove (-90, 10) -> CANNOT reach courtyard chess table!
+    let (st, _) = http_call(
+        addr,
+        "POST",
+        "/api/move",
+        Some(r#"{"position_mm":[-9000,8000,1000]}"#),
+    );
+    assert_eq!(st, 200);
+    let (st, raw_blocked) = http_call(
+        addr,
+        "POST",
+        "/api/chess",
+        Some(r#"{"action":"move","from":"e4","to":"e5"}"#),
+    );
+    assert_eq!(st, 200);
+    let blocked: ChessActionResponse = serde_json::from_str(&raw_blocked).unwrap();
+    assert!(!blocked.executed);
+    assert!(!blocked.state.human_in_reach);
+    assert_eq!(
+        blocked.reason.as_deref(),
+        Some("human_out_of_reach_or_blocked_by_wall")
+    );
+
+    // 7. Live 3-Stage Open-License 3D Library (`GET /api/library`) + E4 Zone 15 audit!
+    let (st, raw_lib) = http_call(addr, "GET", "/api/library", None);
+    assert_eq!(st, 200);
+    let lib: LibraryCatalogDto = serde_json::from_str(&raw_lib).unwrap();
+    assert!(lib.ok);
+    assert!(lib.zone15_sealed);
+    assert_eq!(lib.rulebook_volume_id, 2);
+    assert_eq!(lib.stage1_count, 4);
+    assert_eq!(lib.stage2_count, 4);
+    assert_eq!(lib.stage3_count, 6);
+    assert_eq!(lib.sealed_count, 1);
+    assert_eq!(lib.e4_receipt.intersecting_windows, 0);
+    assert_eq!(lib.volumes.len(), 15);
+    assert!(lib.volumes.iter().any(|v| v.license_spdx == "MIT-WordNet"));
+    assert!(lib.volumes.iter().any(|v| v.license_spdx == "CC-BY-4.0"));
+    assert!(lib.volumes.iter().any(|v| v.license_spdx == "CC-BY-SA-4.0"));
+    assert!(lib.volumes.iter().any(|v| v.license_spdx == "CC0-1.0"));
+    assert!(lib.volumes.iter().any(|v| v.license_spdx == "Public-Domain-Gutenberg"));
+
+    // 8. Read Physical 3D Chess Rulebook WaveScroll (`rulebook: true`, page 0 & 1), Stage 2 OpenStax
+    //    (vol 5), and Stage 3 Euclid (vol 10): Alcove sees shelf glyph, Hearth/Terrace occluded by stone wall!
+    let (st, raw_rb0) = http_call(
+        addr,
+        "POST",
+        "/api/library/read",
+        Some(r#"{"rulebook":true,"page":0}"#),
+    );
+    assert_eq!(st, 200);
+    let rb0: LibraryReadResponse = serde_json::from_str(&raw_rb0).unwrap();
+    assert_eq!(rb0.volume_id, 2);
+    assert_eq!(rb0.stage, 1);
+    assert!(rb0.text.contains("sixty four alternating squares"));
+    assert!(!rb0.tokens_read_aloud.is_empty());
+    assert!(rb0.resident_reads[2].shelf_visible);
+    assert_ne!(rb0.resident_reads[2].obs_library_glyph, 0);
+    assert!(!rb0.resident_reads[0].shelf_visible);
+    assert!(!rb0.resident_reads[1].shelf_visible);
+    // Human is inside Alcove, so Alcove hears read-aloud tokens while Hearth/Terrace are muffled/silent!
+    assert_eq!(rb0.resident_reads[2].heard_words, rb0.tokens_read_aloud);
+    assert_eq!(rb0.human_energy_ledger.drift_mj, 0);
+
+    let (st, raw_v5) = http_call(
+        addr,
+        "POST",
+        "/api/library/read",
+        Some(r#"{"volume_id":5,"page":0,"read_aloud":false}"#),
+    );
+    assert_eq!(st, 200);
+    let v5: LibraryReadResponse = serde_json::from_str(&raw_v5).unwrap();
+    assert_eq!(v5.stage, 2);
+    assert_eq!(v5.license_spdx, "CC-BY-4.0");
+    assert!(v5.text.contains("exact integer ledger"));
+    assert!(v5.resident_reads[2].shelf_visible);
+
+    let (st, raw_v10) = http_call(
+        addr,
+        "POST",
+        "/api/library/read",
+        Some(r#"{"volume_id":10,"page":0,"read_aloud":false}"#),
+    );
+    assert_eq!(st, 200);
+    let v10: LibraryReadResponse = serde_json::from_str(&raw_v10).unwrap();
+    assert_eq!(v10.stage, 3);
+    assert_eq!(v10.license_spdx, "Public-Domain-Gutenberg");
+    assert!(v10.text.contains("A point is that which has no part"));
+
+    // 9. Fail-closed Zone 15 negative controls: BOTH catalog Zone 15 volume (1500) AND raw
+    //    Zone 15 shelf coordinate (9600) MUST return HTTP 403 Forbidden with zero leaked text!
+    for z15_vol in [1500u32, 9600u32] {
+        let req = serde_json::json!({ "volume_id": z15_vol, "page": 0 }).to_string();
+        let (st_z, body_z) = http_call(addr, "POST", "/api/library/read", Some(&req));
+        assert_eq!(
+            st_z, 403,
+            "Zone 15 vol_id={z15_vol} MUST fail closed with 403 Forbidden, got {st_z}: {body_z}"
+        );
+        assert!(
+            !body_z.contains("Quartzite pendulum"),
+            "Zone 15 text must never leak in error response"
+        );
+    }
+
+    // 10. Walk back to Courtyard & reset chessboard cleanly; verify SSE stream captured events!
+    let (st, _) = http_call(
+        addr,
+        "POST",
+        "/api/move",
+        Some(r#"{"position_mm":[0,8000,0]}"#),
+    );
+    assert_eq!(st, 200);
+    let (st, raw_rst) = http_call(addr, "POST", "/api/chess", Some(r#"{"action":"reset"}"#));
+    assert_eq!(st, 200);
+    let rst: ChessActionResponse = serde_json::from_str(&raw_rst).unwrap();
+    assert!(rst.executed);
+    assert_eq!(rst.state.on_board_count, 32);
+    assert_eq!(rst.state.in_tray_count, 0);
+    assert_eq!(rst.state.board_digest, c0.board_digest);
+
+    let (st, sse_raw) = http_call(addr, "GET", "/api/events?since=0", None);
+    assert_eq!(st, 200);
+    assert!(sse_raw.contains("event: chess"), "missing chess SSE event");
+    assert!(
+        sse_raw.contains("event: library_read"),
+        "missing library_read SSE event"
+    );
+
+    server.shutdown();
+}

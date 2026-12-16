@@ -36,8 +36,9 @@ use wrela_host::real_mind::backbone::{MindAccounting, MindConfig};
 use wrela_host::real_mind::RealMindDialogueResident;
 use wrela_tune::oracle::OracleClient;
 use wrela_web::dialogue_server::{
-    ChatterResponse, CheckpointResponse, DialogueSessionServer, MoveResponse, PointResponse,
-    ScrollResponse, SessionStateDto, SleepResponse, TalkResponse, VillageInfoDto,
+    ChatterResponse, CheckpointResponse, ChessActionResponse, ChessStateDto, DialogueSessionServer,
+    LibraryCatalogDto, LibraryReadResponse, MoveResponse, PointResponse, ScrollResponse,
+    SessionStateDto, SleepResponse, TalkResponse, VillageInfoDto,
 };
 
 const PHYSICS_BACKEND_LABEL: &str = "compiled_wrela_dialogue_frontier";
@@ -455,6 +456,74 @@ fn run_village_self_check(
             return Err("energy conservation drift on courtyard /api/talk".into());
         }
 
+        // 3b. Live Physical 3D Chess in Courtyard (`GET /api/chess` & `POST /api/chess`):
+        //     human move e2->e4, Hearth resident live-mind turn, Alcove out-of-reach negative control!
+        let (st, ch0_body) = http_json_request(addr, "GET", "/api/chess", None)?;
+        if st != 200 {
+            return Err(format!("GET /api/chess failed (status={st})"));
+        }
+        let chess0: ChessStateDto =
+            serde_json::from_str(&ch0_body).map_err(|e| format!("parse /api/chess: {e}"))?;
+        if chess0.pieces_closed_total != 32
+            || chess0.pieces_conservation_drift != 0
+            || !chess0.human_in_reach
+        {
+            return Err(format!(
+                "initial chess invariant failed: total={} drift={} reach={}",
+                chess0.pieces_closed_total,
+                chess0.pieces_conservation_drift,
+                chess0.human_in_reach
+            ));
+        }
+        let (st, hm_body) = http_json_request(
+            addr,
+            "POST",
+            "/api/chess",
+            Some(r#"{"action":"move","from":"e2","to":"e4"}"#),
+        )?;
+        if st != 200 {
+            return Err(format!("POST /api/chess move e2->e4 failed (status={st})"));
+        }
+        let chess_hm: ChessActionResponse =
+            serde_json::from_str(&hm_body).map_err(|e| format!("parse chess move: {e}"))?;
+        if !chess_hm.executed || chess_hm.state.pieces_closed_total != 32 {
+            return Err(format!(
+                "human chess move e2->e4 rejected: reason={:?}",
+                chess_hm.reason
+            ));
+        }
+        let (st, rt_body) = http_json_request(
+            addr,
+            "POST",
+            "/api/chess",
+            Some(r#"{"action":"turn","resident_id":0}"#),
+        )?;
+        if st != 200 {
+            return Err(format!("POST /api/chess turn resident 0 failed (status={st})"));
+        }
+        let chess_rt: ChessActionResponse =
+            serde_json::from_str(&rt_body).map_err(|e| format!("parse chess turn 0: {e}"))?;
+        if !chess_rt.executed || chess_rt.state.pieces_closed_total != 32 {
+            return Err(format!(
+                "Hearth resident chess turn failed: reason={:?}",
+                chess_rt.reason
+            ));
+        }
+        let (st, alc_turn_body) = http_json_request(
+            addr,
+            "POST",
+            "/api/chess",
+            Some(r#"{"action":"turn","resident_id":2}"#),
+        )?;
+        if st != 200 {
+            return Err(format!("POST /api/chess turn resident 2 failed (status={st})"));
+        }
+        let chess_alc_turn: ChessActionResponse = serde_json::from_str(&alc_turn_body)
+            .map_err(|e| format!("parse chess turn 2: {e}"))?;
+        if chess_alc_turn.executed {
+            return Err("Alcove resident behind stone partition MUST NOT execute chess move".into());
+        }
+
         // 4a. Negative control: attempting to walk INSIDE the solid stone alcove partition
         //     (`x in [-6100, -4900], z in [-8000, 9000]`) MUST fail closed with HTTP 409 Conflict!
         let (st_wall, _) = http_json_request(
@@ -496,6 +565,104 @@ fn run_village_self_check(
             serde_json::from_str(&talk2_body).map_err(|e| format!("parse /api/talk #2: {e}"))?;
         if talk2.speaker_energy_ledger.drift_mj != 0 {
             return Err("energy conservation drift on alcove /api/talk".into());
+        }
+
+        // 4c. Negative control: human in Library Alcove behind stone partition CANNOT reach chess table!
+        let (st, alc_hm_body) = http_json_request(
+            addr,
+            "POST",
+            "/api/chess",
+            Some(r#"{"action":"move","from":"e4","to":"e5"}"#),
+        )?;
+        if st != 200 {
+            return Err(format!("POST /api/chess from alcove failed (status={st})"));
+        }
+        let chess_alc_hm: ChessActionResponse =
+            serde_json::from_str(&alc_hm_body).map_err(|e| format!("parse alcove chess: {e}"))?;
+        if chess_alc_hm.executed {
+            return Err("human in Alcove behind stone partition MUST NOT reach chess table".into());
+        }
+
+        // 4d. Live 3-Stage Open 3D Library (`GET /api/library`, `POST /api/library/read`) +
+        //     Physical 3D Chess Rulebook WaveScroll + Zone 15 Fail-Closed Negative Controls!
+        let (st, lib_cat_body) = http_json_request(addr, "GET", "/api/library", None)?;
+        if st != 200 {
+            return Err(format!("GET /api/library failed (status={st})"));
+        }
+        let lib_cat: LibraryCatalogDto =
+            serde_json::from_str(&lib_cat_body).map_err(|e| format!("parse /api/library: {e}"))?;
+        if !lib_cat.zone15_sealed
+            || lib_cat.e4_receipt.intersecting_windows != 0
+            || lib_cat.stage1_count == 0
+            || lib_cat.stage2_count == 0
+            || lib_cat.stage3_count == 0
+        {
+            return Err(format!(
+                "library catalog invariant failed: sealed={} e4_overlap={} stages=({},{},{})",
+                lib_cat.zone15_sealed,
+                lib_cat.e4_receipt.intersecting_windows,
+                lib_cat.stage1_count,
+                lib_cat.stage2_count,
+                lib_cat.stage3_count
+            ));
+        }
+        let (st, rb_body) = http_json_request(
+            addr,
+            "POST",
+            "/api/library/read",
+            Some(r#"{"rulebook":true,"page":0}"#),
+        )?;
+        if st != 200 {
+            return Err(format!("POST /api/library/read rulebook failed (status={st})"));
+        }
+        let rb_read: LibraryReadResponse =
+            serde_json::from_str(&rb_body).map_err(|e| format!("parse rulebook read: {e}"))?;
+        if !rb_read.text.contains("sixty four alternating squares")
+            || rb_read.human_energy_ledger.drift_mj != 0
+            || !rb_read.resident_reads.get(2).is_some_and(|r| r.shelf_visible)
+        {
+            return Err("Physical 3D Chess Rulebook read verification failed".into());
+        }
+        let (st_z15_cat, _) = http_json_request(
+            addr,
+            "POST",
+            "/api/library/read",
+            Some(r#"{"volume_id":1500,"page":0}"#),
+        )?;
+        let (st_z15_raw, _) = http_json_request(
+            addr,
+            "POST",
+            "/api/library/read",
+            Some(r#"{"volume_id":9600,"page":0}"#),
+        )?;
+        if st_z15_cat != 403 || st_z15_raw != 403 {
+            return Err(format!(
+                "Zone 15 sealed wing MUST fail closed with 403 Forbidden (got vol=1500 -> {st_z15_cat}, vol=9600 -> {st_z15_raw})"
+            ));
+        }
+
+        // Walk back to courtyard and reset physical 3D chessboard cleanly (32/32 on board, 0 in tray).
+        let (st, _) = http_json_request(
+            addr,
+            "POST",
+            "/api/move",
+            Some(r#"{"position_mm":[0,8000,0]}"#),
+        )?;
+        if st != 200 {
+            return Err(format!("POST /api/move back to courtyard failed (status={st})"));
+        }
+        let (st, rst_body) =
+            http_json_request(addr, "POST", "/api/chess", Some(r#"{"action":"reset"}"#))?;
+        if st != 200 {
+            return Err(format!("POST /api/chess reset failed (status={st})"));
+        }
+        let chess_rst: ChessActionResponse =
+            serde_json::from_str(&rst_body).map_err(|e| format!("parse chess reset: {e}"))?;
+        if !chess_rst.executed
+            || chess_rst.state.on_board_count != 32
+            || chess_rst.state.in_tray_count != 0
+        {
+            return Err("physical chessboard reset failed to restore 32/32 pieces".into());
         }
 
         // 5. Trigger physical resident-to-resident chatter round (`POST /api/chatter`).
@@ -646,6 +813,19 @@ fn run_village_self_check(
                 "checkpoint_roundtrip_bit_exact": hashes_match,
                 "resident_hashes": loaded.checkpoints.iter().map(|c| c.state_hash_hex.as_str()).collect::<Vec<_>>(),
                 "human_energy_drift_mj": talk2.speaker_energy_ledger.drift_mj,
+                "chess_pieces_closed": chess_rst.state.pieces_closed_total,
+                "chess_human_move_ok": chess_hm.executed,
+                "chess_hearth_turn_ok": chess_rt.executed,
+                "chess_hearth_turn_move": format!(
+                    "{}->{}",
+                    chess_rt.from_square.as_deref().unwrap_or("?"),
+                    chess_rt.to_square.as_deref().unwrap_or("?")
+                ),
+                "chess_alcove_blocked": !chess_alc_turn.executed && !chess_alc_hm.executed,
+                "library_stage_counts": [lib_cat.stage1_count, lib_cat.stage2_count, lib_cat.stage3_count],
+                "library_e4_overlap": lib_cat.e4_receipt.intersecting_windows,
+                "library_rulebook_glyph": rb_read.resident_reads.get(2).map(|r| r.obs_library_glyph).unwrap_or(0),
+                "library_zone15_denied_403": st_z15_cat == 403 && st_z15_raw == 403,
             },
             "gpu_telemetry": if use_gpu { Some(gpu_snapshots) } else { None }
         }))
@@ -679,6 +859,13 @@ fn print_repl_help() {
            /zone <name>               Walk to: courtyard | hearth | terrace | alcove | doorway\n\
            /move <x_dm> <z_dm>        Walk to exact decimetre coordinates (e.g. /move -90 10)\n\
            /chatter [rounds]          Let residents speak to each other across physical acoustics\n\
+           /chess                     Show 3D chessboard, capture tray, 32-piece conservation & reach\n\
+           /chess move <from> <to>    Physically grasp & place a chess piece (e.g. /chess move e2 e4)\n\
+           /chess turn [res_id]       Let resident <0|1|2> perceive board & move via its live mind\n\
+           /chess reset               Reset all 32 physical pieces from capture tray onto board\n\
+           /library                   List 3-stage open-license 3D Library & Zone-15 E4 audit\n\
+           /read <vol_id> [page]      Read a physical ShelfBrick volume (Zone 15 >=9600 fails closed)\n\
+           /rulebook [page]           Shortcut to Physical 3D Chess Rulebook WaveScroll (vol 2)\n\
            /sleep [ticks] [res_id]    Run Sleep Integer-Muon / ParAD BPTT consolidation\n\
            /scroll read | write <n>   Read or inscribe physical WaveScroll shelf in Library Alcove\n\
            /save [dir]                Save CRC32-verified .wmind checkpoints for all 3 residents\n\
@@ -1008,6 +1195,244 @@ fn run_interactive_repl(addr: SocketAddr, auto_save_dir: Option<&Path>) {
                 }
                 Ok((st, body)) => println!("chatter failed ({st}): {body}"),
                 Err(e) => println!("chatter error: {e}"),
+            }
+        } else if line == "/chess" || line.starts_with("/chess ") {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if parts.len() == 1 || parts[1].eq_ignore_ascii_case("state") || parts[1].eq_ignore_ascii_case("show") {
+                match http_json_request(addr, "GET", "/api/chess", None) {
+                    Ok((200, body)) => {
+                        if let Ok(st) = serde_json::from_str::<ChessStateDto>(&body) {
+                            println!(
+                                "[tick {}] Physical 3D Chessboard (digest={:#x}, moves={}, last={})",
+                                st.tick,
+                                st.board_digest,
+                                st.moves_applied,
+                                st.last_move_notation.as_deref().unwrap_or("none")
+                            );
+                            println!("{}", st.ascii_board);
+                            for rv in &st.resident_views {
+                                println!(
+                                    "  [{}] {} | sees_board={} | in_reach={} | digest={:#x} | tray={}",
+                                    rv.resident_id,
+                                    rv.resident_name,
+                                    rv.sees_board,
+                                    rv.in_reach,
+                                    rv.board_digest,
+                                    rv.tray_count
+                                );
+                            }
+                        }
+                    }
+                    Ok((st, body)) => println!("chess failed ({st}): {body}"),
+                    Err(e) => println!("chess error: {e}"),
+                }
+            } else if parts[1].eq_ignore_ascii_case("move") && parts.len() >= 4 {
+                let req = serde_json::json!({
+                    "action": "move",
+                    "from": parts[2],
+                    "to": parts[3]
+                })
+                .to_string();
+                match http_json_request(addr, "POST", "/api/chess", Some(&req)) {
+                    Ok((200, body)) => {
+                        if let Ok(resp) = serde_json::from_str::<ChessActionResponse>(&body) {
+                            if resp.executed {
+                                println!(
+                                    "[tick {}] {} moved {} -> {}{} (avail={} mJ, drift={} mJ)",
+                                    resp.state.tick,
+                                    resp.actor,
+                                    resp.from_square.as_deref().unwrap_or("?"),
+                                    resp.to_square.as_deref().unwrap_or("?"),
+                                    resp.captured_piece
+                                        .as_deref()
+                                        .map(|c| format!(" [captured {c} -> tray]"))
+                                        .unwrap_or_default(),
+                                    resp.state.human_energy_ledger.available_mj,
+                                    resp.state.human_energy_ledger.drift_mj
+                                );
+                            } else {
+                                println!(
+                                    "[tick {}] Move {} -> {} blocked: {}",
+                                    resp.state.tick,
+                                    resp.from_square.as_deref().unwrap_or("?"),
+                                    resp.to_square.as_deref().unwrap_or("?"),
+                                    resp.reason.as_deref().unwrap_or("rejected")
+                                );
+                            }
+                            println!("{}", resp.state.ascii_board);
+                        }
+                    }
+                    Ok((st, body)) => println!("chess move failed ({st}): {body}"),
+                    Err(e) => println!("chess move error: {e}"),
+                }
+            } else if parts[1].eq_ignore_ascii_case("turn") {
+                let res_id = parts.get(2).and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+                let req = serde_json::json!({
+                    "action": "turn",
+                    "resident_id": res_id
+                })
+                .to_string();
+                match http_json_request(addr, "POST", "/api/chess", Some(&req)) {
+                    Ok((200, body)) => {
+                        if let Ok(resp) = serde_json::from_str::<ChessActionResponse>(&body) {
+                            if resp.executed {
+                                println!(
+                                    "[tick {}] Resident {} played {} -> {}{} (mind_work={} mJ, ZERO legality engine)",
+                                    resp.state.tick,
+                                    resp.actor,
+                                    resp.from_square.as_deref().unwrap_or("?"),
+                                    resp.to_square.as_deref().unwrap_or("?"),
+                                    resp.captured_piece
+                                        .as_deref()
+                                        .map(|c| format!(" [captured {c} -> tray]"))
+                                        .unwrap_or_default(),
+                                    resp.resident_mind_energy_mj.unwrap_or(0)
+                                );
+                            } else {
+                                println!(
+                                    "[tick {}] Resident {} could not move: {}",
+                                    resp.state.tick,
+                                    resp.actor,
+                                    resp.reason.as_deref().unwrap_or("rejected")
+                                );
+                            }
+                            println!("{}", resp.state.ascii_board);
+                        }
+                    }
+                    Ok((st, body)) => println!("chess turn failed ({st}): {body}"),
+                    Err(e) => println!("chess turn error: {e}"),
+                }
+            } else if parts[1].eq_ignore_ascii_case("reset") {
+                match http_json_request(addr, "POST", "/api/chess", Some(r#"{"action":"reset"}"#)) {
+                    Ok((200, body)) => {
+                        if let Ok(resp) = serde_json::from_str::<ChessActionResponse>(&body) {
+                            if resp.executed {
+                                println!("[tick {}] Physical 3D chessboard reset (32/32 on board).", resp.state.tick);
+                            } else {
+                                println!(
+                                    "[tick {}] Chess reset blocked: {}",
+                                    resp.state.tick,
+                                    resp.reason.as_deref().unwrap_or("rejected")
+                                );
+                            }
+                            println!("{}", resp.state.ascii_board);
+                        }
+                    }
+                    Ok((st, body)) => println!("chess reset failed ({st}): {body}"),
+                    Err(e) => println!("chess reset error: {e}"),
+                }
+            } else if parts[1].eq_ignore_ascii_case("place") && parts.len() >= 4 {
+                if let Ok(pid) = parts[2].parse::<u32>() {
+                    let req = serde_json::json!({
+                        "action": "place_from_tray",
+                        "piece_id": pid,
+                        "to": parts[3]
+                    })
+                    .to_string();
+                    match http_json_request(addr, "POST", "/api/chess", Some(&req)) {
+                        Ok((200, body)) => {
+                            if let Ok(resp) = serde_json::from_str::<ChessActionResponse>(&body) {
+                                println!(
+                                    "[tick {}] place_from_tray executed={} reason={:?}",
+                                    resp.state.tick, resp.executed, resp.reason
+                                );
+                                println!("{}", resp.state.ascii_board);
+                            }
+                        }
+                        Ok((st, body)) => println!("chess place failed ({st}): {body}"),
+                        Err(e) => println!("chess place error: {e}"),
+                    }
+                } else {
+                    println!("usage: /chess place <piece_id 0..31> <square>");
+                }
+            } else {
+                println!("usage: /chess | /chess move <from> <to> | /chess turn [0|1|2] | /chess reset | /chess place <pid> <to>");
+            }
+        } else if line == "/library" || line == "/books" {
+            match http_json_request(addr, "GET", "/api/library", None) {
+                Ok((200, body)) => {
+                    if let Ok(cat) = serde_json::from_str::<LibraryCatalogDto>(&body) {
+                        println!(
+                            "[tick {}] 3-Stage Open-License 3D Library | Stage1={} Stage2={} Stage3={} SealedZ15={} | E4 overlap={} (open_win={}, z15_win={}) | pager_ram={} B",
+                            cat.tick,
+                            cat.stage1_count,
+                            cat.stage2_count,
+                            cat.stage3_count,
+                            cat.sealed_count,
+                            cat.e4_receipt.intersecting_windows,
+                            cat.e4_receipt.open_windows_indexed,
+                            cat.e4_receipt.zone15_windows_checked,
+                            cat.pager_resident_bytes
+                        );
+                        for v in &cat.volumes {
+                            let tag = if v.sealed { "SEALED-Z15" } else { "OPEN" };
+                            println!(
+                                "  vol {:>4} | stage {:>2} | zone {:>2} [{:<10}] | {:<23} | {} pages | {}",
+                                v.volume_id,
+                                v.stage,
+                                v.zone,
+                                tag,
+                                v.license_spdx,
+                                v.page_count,
+                                v.title
+                            );
+                        }
+                    }
+                }
+                Ok((st, body)) => println!("library failed ({st}): {body}"),
+                Err(e) => println!("library error: {e}"),
+            }
+        } else if line == "/rulebook" || line.starts_with("/rulebook ") || line.starts_with("/read ") {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            let req_opt = if line.starts_with("/rulebook") {
+                let page = parts.get(1).and_then(|s| s.parse::<u16>().ok()).unwrap_or(0);
+                Some(serde_json::json!({ "rulebook": true, "page": page }).to_string())
+            } else if let Some(vid) = parts.get(1).and_then(|s| s.parse::<u32>().ok()) {
+                let page = parts.get(2).and_then(|s| s.parse::<u16>().ok()).unwrap_or(0);
+                Some(serde_json::json!({ "volume_id": vid, "page": page }).to_string())
+            } else {
+                println!("usage: /read <vol_id> [page] | /rulebook [page]");
+                None
+            };
+            if let Some(req) = req_opt {
+                match http_json_request(addr, "POST", "/api/library/read", Some(&req)) {
+                    Ok((200, body)) => {
+                        if let Ok(rd) = serde_json::from_str::<LibraryReadResponse>(&body) {
+                            println!(
+                                "[tick {}] Vol {} (stage {}, zone {}, {}, page {}/{}, glyph={:#x}): {}",
+                                rd.tick,
+                                rd.volume_id,
+                                rd.stage,
+                                rd.zone,
+                                rd.license_spdx,
+                                rd.page + 1,
+                                rd.page_count,
+                                rd.glyph_word,
+                                rd.title
+                            );
+                            println!("  \"{}\"", rd.text);
+                            if !rd.tokens_read_aloud.is_empty() {
+                                println!("  Read aloud: {:?}", rd.tokens_read_aloud);
+                            }
+                            for rr in &rd.resident_reads {
+                                println!(
+                                    "  [{}] {} | shelf_visible={} (glyph={:#x}, zone={}) | grounded={} | heard={:?} | reply=\"{}\"",
+                                    rr.resident_id,
+                                    rr.resident_name,
+                                    rr.shelf_visible,
+                                    rr.obs_library_glyph,
+                                    rr.obs_library_zone,
+                                    rr.mind_draft_grounded,
+                                    rr.heard_words,
+                                    rr.response_transcript
+                                );
+                            }
+                        }
+                    }
+                    Ok((403, body)) => println!("SEALED ZONE 15 DENIED (403): {body}"),
+                    Ok((st, body)) => println!("read failed ({st}): {body}"),
+                    Err(e) => println!("read error: {e}"),
+                }
             }
         } else if line == "/sleep" || line.starts_with("/sleep ") {
             let parts: Vec<&str> = line.split_whitespace().collect();
@@ -1523,6 +1948,8 @@ fn run_village_dialogue_cli(
                 "GET /api/health",
                 "GET /api/state",
                 "GET /api/village",
+                "GET /api/chess",
+                "GET /api/library",
                 "GET /api/events?since=0",
                 "POST /api/move",
                 "POST /api/look",
@@ -1531,6 +1958,8 @@ fn run_village_dialogue_cli(
                 "POST /api/chatter",
                 "POST /api/sleep",
                 "POST /api/scroll",
+                "POST /api/chess",
+                "POST /api/library/read",
                 "POST /api/checkpoint/save",
                 "POST /api/checkpoint/load"
             ]
