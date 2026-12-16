@@ -30,6 +30,7 @@ pub mod landauer_godel;
 pub mod lightcone_sched;
 pub mod mill_ambiguity;
 pub mod parareal_sched;
+pub mod real_mind;
 pub mod spatial_os;
 pub mod time_bridge;
 pub mod time_schedule;
