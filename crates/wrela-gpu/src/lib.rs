@@ -14,6 +14,7 @@ pub use session::{GpuFrame, PipelineCache, WrelaGpuSession};
 pub mod audit;
 pub mod formula_wgsl;
 pub mod host;
+pub mod mind_gpu;
 pub mod par_dispatch;
 pub mod sdf_observe;
 
@@ -25,6 +26,12 @@ pub use formula_wgsl::{
 pub use host::{
     GpuBurstReport, GpuContext, GpuDeviceInfo, GpuError, GpuStepResult, ParallelBurstConfig,
     WrelaGpuHost,
+};
+pub use mind_gpu::{
+    dense_matvec_cpu_ref, moe_topk_matvec_cpu_ref, pack_all_experts_i8_row_major,
+    pack_expert_i8_row_major, AgentSlabSpec, AgentWeightSlab, MindGpuBenchReport, MindGpuEngine,
+    MoeTopKRoute, MIND_K_LANES, MIND_MAX_TOP_K, MIND_MOE_MATVEC_WGSL, MIND_ROWS_PER_WG,
+    MIND_TILE_K,
 };
 pub use par_dispatch::{
     benchmark_3d_stencil_gpu, emit_untiled_stencil_wgsl, eval_stencil_seq_cpu,
