@@ -117,6 +117,7 @@ module world Watershed {
   field sandE[Cell] : i32 = 0 @world;
   field sandS[Cell] : i32 = 0 @world;
   field sandW[Cell] : i32 = 0 @world;
+  field sand_credit[Cell] : i32 = 0 @world;
   // Committed water-quality optics, submerged-channel root anoxia, conifer duff,
   // exposed roots, graded shoreline substrate, and unified Palubicki/Pipe-Model DNA (M9).
   field flow_speed[Cell] : i32 = 0 @world;
@@ -306,15 +307,19 @@ module world Watershed {
       let swept = qN + qE + qS + qW;
       let mobile = clamp(load[c], 0, water[c]);
       let liquid = if water[c] > 0 { water[c] } else { 1 };
+      let sand_due = Hydro__sediment_carry_units(mobile, swept, liquid, sand_credit[c]);
+      let next_sc = Hydro__sediment_carry_next_credit(mobile, swept, liquid, sand_credit[c]);
+      let turn = epoch[c] & 3;
       store flow[c] = swept;
       store pipeN[c] = qN;
-      store sandN[c] = (mobile * qN) / liquid;
+      store sandN[c] = Hydro__share(qN, qE, qS, qW, sand_due, 0 - turn);
       store pipeE[c] = qE;
-      store sandE[c] = (mobile * qE) / liquid;
+      store sandE[c] = Hydro__share(qE, qS, qW, qN, sand_due, 1 - turn);
       store pipeS[c] = qS;
-      store sandS[c] = (mobile * qS) / liquid;
+      store sandS[c] = Hydro__share(qS, qW, qN, qE, sand_due, 2 - turn);
       store pipeW[c] = qW;
-      store sandW[c] = (mobile * qW) / liquid;
+      store sandW[c] = Hydro__share(qW, qN, qE, qS, sand_due, 3 - turn);
+      store sand_credit[c] = next_sc;
     }
   }
 
@@ -673,6 +678,7 @@ module world Watershed {
          drowned_snag[c] < 0 || drowned_snag[c] > litter[c] ||
          conifer_duff[c] < 0 || conifer_duff[c] > 255 ||
          exposed_roots[c] < 0 || exposed_roots[c] > 255 ||
+         sand_credit[c] < 0 || sand_credit[c] > 255 ||
          (water[c] == 0 && (stagnation_ticks[c] != 0 || dissolved_tannin[c] != 0 || surface_film[c] != 0)) { 1 } else { 0 }) == 0;
   }
 
