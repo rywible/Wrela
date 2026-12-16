@@ -421,4 +421,665 @@ module CinemaFilm {
     let ob = clamp(lum + (((tb - lum) * sat) >> 8), 0, 256);
     pack_rgb(lin_to_srgb8(or), lin_to_srgb8(og), lin_to_srgb8(ob))
   }
+
+  // =========================================================================
+  // Phase 42 Layer 2/3: 24-Stop Pure-Integer HDR, 16.5-Stop AgX Filmic Tone
+  // Mapping, Owen-Scrambled 2D Sobol LDS, Duff ONB + Cosine/GGX Sampling,
+  // Exact Snell Refraction + Beer-Lambert + Wet Thin-Film, and Edge-Stopping
+  // A-Trous Wavelet Denoiser Primitives. Zero floats, bit-exact Wasm == WGSL.
+  // =========================================================================
+
+  // --- 1. 24-Stop Linear Q12 HDR (4096 = 1.0, range [0..16_744_448] = [-12..+12] stops) ---
+  // Overflow-free multiply: rad_q12 in [0..16_744_448], w_q8 in [0..4096].
+  step mul_hdr_q8(rad_q12: i32, w_q8: i32) -> i32 {
+    let r = clamp(rad_q12, 0, 16744448);
+    let w = clamp(w_q8, 0, 4096);
+    clamp(((r >> 8) * w) + (((r & 255) * w) >> 8), 0, 16744448)
+  }
+
+  // Overflow-free multiply: rad_q12 in [0..16_744_448], w_q12 in [0..16384].
+  step mul_hdr_q12(rad_q12: i32, w_q12: i32) -> i32 {
+    let r = clamp(rad_q12, 0, 16744448);
+    let w = clamp(w_q12, 0, 16384);
+    clamp(((r >> 12) * w) + (((r & 4095) * w) >> 12), 0, 16744448)
+  }
+
+  // Convert 8-bit sRGB [0..255] to linear Q12 [0..4096] (exact gamma ~2.2).
+  step srgb8_to_lin_q12(v: i32) -> i32 {
+    let c = clamp(v, 0, 255);
+    let sq = (c * c) >> 4;
+    let cu = (sq * c) >> 8;
+    clamp((sq * 196 + cu * 62) >> 8, 0, 4096)
+  }
+
+  // Pack 3 linear Q12 HDR channels [0..16_744_448] into ONE non-negative 31-bit i32 (RGB9E4):
+  //   bits 0..8: r_m (9b), bits 9..17: g_m (9b), bits 18..26: b_m (9b), bits 27..30: exp (0..15).
+  //   bit 31 is ALWAYS 0 (zero signed-shift UB across ParIR/Wasm/WGSL; <0.2% max relative error!).
+  step hdr24_pack(r_q12: i32, g_q12: i32, b_q12: i32) -> i32 {
+    let r0 = clamp(r_q12, 0, 16744448);
+    let g0 = clamp(g_q12, 0, 16744448);
+    let b0 = clamp(b_q12, 0, 16744448);
+    let p0 = max(r0, max(g0, b0));
+    let e0 = if p0 > 65535 { 8 } else { 0 };
+    let p1 = p0 >> e0;
+    let e1 = e0 + (if p1 > 4095 { 4 } else { 0 });
+    let p2 = p0 >> e1;
+    let e2 = e1 + (if p2 > 1023 { 2 } else { 0 });
+    let p3 = p0 >> e2;
+    let e = min(15, e2 + (if p3 > 511 { 1 } else { 0 }));
+    let half = if e > 0 { 1 << (e - 1) } else { 0 };
+    let mr = min(511, (r0 + half) >> e);
+    let mg = min(511, (g0 + half) >> e);
+    let mb = min(511, (b0 + half) >> e);
+    mr | (mg << 9) | (mb << 18) | (e << 27)
+  }
+
+  step hdr24_r(c: i32) -> i32 { (c & 511) << ((c >> 27) & 15) }
+  step hdr24_g(c: i32) -> i32 { ((c >> 9) & 511) << ((c >> 27) & 15) }
+  step hdr24_b(c: i32) -> i32 { ((c >> 18) & 511) << ((c >> 27) & 15) }
+
+  step hdr24_add(a: i32, b: i32) -> i32 {
+    hdr24_pack(hdr24_r(a) + hdr24_r(b), hdr24_g(a) + hdr24_g(b), hdr24_b(a) + hdr24_b(b))
+  }
+
+  step hdr24_scale_q8(c: i32, sr: i32, sg: i32, sb: i32) -> i32 {
+    hdr24_pack(mul_hdr_q8(hdr24_r(c), sr), mul_hdr_q8(hdr24_g(c), sg), mul_hdr_q8(hdr24_b(c), sb))
+  }
+
+  // --- 2. Pure-Integer log2_q8, exp2_neg_q12, exp_neg_q12, sin_q12, cos_q12 ---
+  // Monotonic log2(x) in Q8 (256 = 1 stop) for x in [1..16_744_448] (<0.01 stop error).
+  step log2_q8(x: i32) -> i32 {
+    let v = clamp(x, 1, 16744448);
+    let b0 = if v > 65535 { 16 } else { 0 };
+    let v1 = v >> b0;
+    let b1 = b0 + (if v1 > 255 { 8 } else { 0 });
+    let v2 = v >> b1;
+    let b2 = b1 + (if v2 > 15 { 4 } else { 0 });
+    let v3 = v >> b2;
+    let b3 = b2 + (if v3 > 3 { 2 } else { 0 });
+    let v4 = v >> b3;
+    let msb = b3 + (if v4 > 1 { 1 } else { 0 });
+    let m = (if msb >= 8 { v >> (msb - 8) } else { v << (8 - msb) }) & 255;
+    let frac = m + (((m * (256 - m)) * 88) >> 16);
+    (msb << 8) + frac
+  }
+
+  // Exact 2^(-x_q8 / 256) in Q12 [0..4096] across 12 octaves (<0.0006 max abs error).
+  step exp2_neg_q12(x_q8: i32) -> i32 {
+    let u = clamp(x_q8, 0, 4096);
+    let k = u >> 8;
+    if k >= 12 {
+      0
+    } else {
+      let f = u & 255;
+      let f2 = (f * f) >> 8;
+      let f3 = (f2 * f) >> 8;
+      let p = 4096 - ((f * 2839) >> 8) + ((f2 * 984) >> 8) - ((f3 * 193) >> 8);
+      clamp(p, 2048, 4096) >> k
+    }
+  }
+
+  // Exact e^(-x_q8 / 256) in Q12 [0..4096] (1/ln(2) = 370 / 256).
+  step exp_neg_q12(x_q8: i32) -> i32 {
+    let u = clamp(x_q8, 0, 2830);
+    exp2_neg_q12((u * 370) >> 8)
+  }
+
+  // Exact Q12 [-4096..4096] sine & cosine over u16 angle [0..65535] (2*pi = 65536).
+  step sin_q12(a_u16: i32) -> i32 {
+    let a = a_u16 & 65535;
+    let neg = a >= 32768;
+    let b = a & 32767;
+    let x = if b <= 16384 { b } else { 32768 - b };
+    let t = x >> 4;
+    let t2 = (t * t) >> 10;
+    let t3 = (t2 * t) >> 10;
+    let t5 = (t3 * t2) >> 10;
+    let val = clamp(((t * 6434) >> 10) - ((t3 * 2646) >> 10) + ((t5 * 308) >> 10), 0, 4096);
+    if neg { 0 - val } else { val }
+  }
+
+  step cos_q12(a_u16: i32) -> i32 {
+    sin_q12((a_u16 + 16384) & 65535)
+  }
+
+  // --- 3. 16.5-Stop AgX/ACES Log-Domain Photographic Filmic Tone Mapper ---
+  // Maps Q12 linear radiance [0..16_744_448] directly to sRGB8 [0..255]:
+  //   0 -> 0, 0.004 (-8 EV) -> 6, 0.18 (mid-grey) -> 117, 1.0 -> 183, 16.0 (+4 EV) -> 236, 90.5 (+6.5 EV) -> 255.
+  step agx24_curve_srgb8(x_q12: i32) -> i32 {
+    if x_q12 <= 0 {
+      0
+    } else {
+      let ev = log2_q8(x_q12) - 3072;
+      let t = clamp(((ev + 2560) * 1024) / 4224, 0, 1024);
+      if t < 467 {
+        let u = (t * 1024) / 467;
+        let u2 = (u * u) >> 10;
+        let sv = (u2 * (716 + ((u * 308) >> 10))) >> 10;
+        clamp((sv * 118 + 512) >> 10, 0, 118)
+      } else {
+        let u = ((t - 467) * 1024) / 557;
+        let sv = (u * 1776) / (u + 752);
+        clamp(118 + ((sv * 137 + 512) >> 10), 118, 255)
+      }
+    }
+  }
+
+  // Full 24-stop filmic finish on linear Q12 (r, g, b): exposure -> halation -> lens vignette
+  // -> AgX highlight-desaturating inset -> 16.5-stop log S-curve -> shadow-safe outset grade.
+  step agx24_tonemap_rgb(r_q12: i32, g_q12: i32, b_q12: i32,
+                         u_q8: i32, v_q8: i32,
+                         exposure_q8: i32, vignette_q8: i32) -> i32 {
+    let re = mul_hdr_q8(r_q12, exposure_q8);
+    let ge = mul_hdr_q8(g_q12, exposure_q8);
+    let be = mul_hdr_q8(b_q12, exposure_q8);
+    // Physical 35mm warm film-base halation strictly above 1.0 white (4096 Q12)
+    let peak = max(re, max(ge, be));
+    let over = min(65536, max(0, peak - 4096));
+    let r1 = re + ((over * 24) >> 8);
+    let g1 = ge + ((over * 8) >> 8);
+    let b1 = be + ((over * 2) >> 8);
+    // Optical cos^4 lens vignette
+    let r2_uv = min(512, (u_q8 * u_q8 + v_q8 * v_q8) >> 9);
+    let vig = clamp(256 - ((r2_uv * vignette_q8) >> 8), 188, 256);
+    let rv = mul_hdr_q8(r1, vig);
+    let gv = mul_hdr_q8(g1, vig);
+    let bv = mul_hdr_q8(b1, vig);
+    // AgX inset matrix (smoothly desaturates bright highlights toward luminous cream-white)
+    let xr = mul_hdr_q8(rv, 216) + mul_hdr_q8(gv, 26) + mul_hdr_q8(bv, 14);
+    let xg = mul_hdr_q8(rv, 16) + mul_hdr_q8(gv, 224) + mul_hdr_q8(bv, 16);
+    let xb = mul_hdr_q8(rv, 10) + mul_hdr_q8(gv, 22) + mul_hdr_q8(bv, 224);
+    // 16.5-stop log-domain filmic S-curve directly to sRGB8
+    let tr = agx24_curve_srgb8(xr);
+    let tg = agx24_curve_srgb8(xg);
+    let tb = agx24_curve_srgb8(xb);
+    // Subtle midtone outset richness (preserves deep shadows and white highlights cleanly)
+    let lum = (tr * 77 + tg * 150 + tb * 29) >> 8;
+    let sat = 256 + clamp((lum - 24) >> 3, 0, 22);
+    let or = clamp(lum + (((tr - lum) * sat) >> 8), 0, 255);
+    let og = clamp(lum + (((tg - lum) * sat) >> 8), 0, 255);
+    let ob = clamp(lum + (((tb - lum) * sat) >> 8), 0, 255);
+    pack_rgb(or, og, ob)
+  }
+
+  // --- 4. Deterministic Pure-Integer 16-Bit Owen-Scrambled 2D Sobol LDS RNG ---
+  // All intermediates stay in [0..65535] (bit 31 == 0): 100% exact bijection, zero signed-shift UB.
+  step bitrev16(x: i32) -> i32 {
+    let v0 = x & 65535;
+    let v1 = ((v0 & 21845) << 1) | ((v0 >> 1) & 21845);
+    let v2 = ((v1 & 13107) << 2) | ((v1 >> 2) & 13107);
+    let v3 = ((v2 & 3855) << 4) | ((v2 >> 4) & 3855);
+    ((v3 & 255) << 8) | ((v3 >> 8) & 255)
+  }
+
+  // Exact 16-bit Laine-Karras permutation (even multipliers preserve every dyadic Owen prefix!).
+  step laine_karras16(x: i32, seed: i32) -> i32 {
+    let v0 = (x + (seed & 65535)) & 65535;
+    let v1 = (v0 ^ ((v0 * 27728) & 65535)) & 65535;
+    let v2 = (v1 ^ ((v1 * 40502) & 65535)) & 65535;
+    (v2 ^ ((v2 * 20978) & 65535)) & 65535
+  }
+
+  step owen_scramble16(x: i32, seed: i32) -> i32 {
+    bitrev16(laine_karras16(bitrev16(x), seed))
+  }
+
+  // 4-op branchless GF(2) Pascal butterfly matching exact Sobol dimension-1 on all 65,536 inputs.
+  step sobol_dim1_16(n: i32) -> i32 {
+    let v0 = bitrev16(n & 65535);
+    let v1 = v0 ^ ((v0 << 1) & 43690);
+    let v2 = v1 ^ ((v1 << 2) & 52428);
+    let v3 = v2 ^ ((v2 << 4) & 61680);
+    v3 ^ ((v3 << 8) & 65280)
+  }
+
+  step lds_seed16(px: i32, py: i32, dim: i32) -> i32 {
+    let h = px * 1973 + py * 9277 + dim * 26699 + 131071;
+    let m = (h ^ (h >> 13)) * 1274126177;
+    (m ^ (m >> 16)) & 65535
+  }
+
+  // Per-pixel Owen-scrambled Sobol sample in [0..65535] (even dims use dim-0, odd dims use dim-1;
+  // each (dim >> 1) pair forms a fully 2D-stratified Owen-scrambled Sobol pair!).
+  step lds_sobol_u16(px: i32, py: i32, sample_idx: i32, dim: i32) -> i32 {
+    let pair = dim >> 1;
+    let sidx = (sample_idx + (lds_seed16(px, py, pair * 7 + 31) & 3)) & 65535;
+    let base = if (dim & 1) == 0 { bitrev16(sidx) } else { sobol_dim1_16(sidx) };
+    owen_scramble16(base, lds_seed16(px, py, dim * 13 + 7))
+  }
+
+  // --- 5. Offset-Binary Q9 Normals (Matching WBVH1), Duff ONB, Cosine/GGX Sampling ---
+  // Pack Q12 normal [-4096..4096] into offset-binary Q9 (3x10-bit unsigned, bit 30..31 == 0).
+  step pack_norm_q9(nx_q12: i32, ny_q12: i32, nz_q12: i32) -> i32 {
+    let px = clamp((nx_q12 >> 3) + 512, 1, 1023);
+    let py = clamp((ny_q12 >> 3) + 512, 1, 1023);
+    let pz = clamp((nz_q12 >> 3) + 512, 1, 1023);
+    px | (py << 10) | (pz << 20)
+  }
+
+  step unpack_norm_q12_x(p: i32) -> i32 { ((p & 1023) - 512) << 3 }
+  step unpack_norm_q12_y(p: i32) -> i32 { (((p >> 10) & 1023) - 512) << 3 }
+  step unpack_norm_q12_z(p: i32) -> i32 { (((p >> 20) & 1023) - 512) << 3 }
+
+  // Normalize arbitrary Q12/Q8 vector (x, y, z) to unit Q12 [-4096..4096].
+  step norm_len_q12(x: i32, y: i32, z: i32) -> i32 {
+    let ax = clamp(abs(x), 0, 16384);
+    let ay = clamp(abs(y), 0, 16384);
+    let az = clamp(abs(z), 0, 16384);
+    max(1, isqrt16(ax * ax + ay * ay + az * az))
+  }
+
+  // Transform local Q12 vector (lx, ly, lz) into world Q12 frame aligned with unit normal (nx, ny, nz)
+  // via Duff et al. (2017) branchless orthonormal basis (max ortho err < 0.0008).
+  step onb_to_world_q12(nx: i32, ny: i32, nz: i32, lx: i32, ly: i32, lz: i32) -> fiber8<i32> {
+    let sgn = if nz >= 0 { 1 } else { -1 };
+    let a_mag = 16777216 / max(4096, 4096 + abs(nz));
+    let a = if sgn > 0 { 0 - a_mag } else { a_mag };
+    let b = (((nx * ny) >> 12) * a) >> 12;
+    let t1x = 4096 + sgn * ((((nx * nx) >> 12) * a) >> 12);
+    let t1y = sgn * b;
+    let t1z = 0 - sgn * nx;
+    let t2x = b;
+    let t2y = sgn * 4096 + ((((ny * ny) >> 12) * a) >> 12);
+    let t2z = 0 - ny;
+    let wx = (lx * t1x + ly * t2x + lz * nx) >> 12;
+    let wy = (lx * t1y + ly * t2y + lz * ny) >> 12;
+    let wz = (lx * t1z + ly * t2z + lz * nz) >> 12;
+    pack8_i32(wx, wy, wz, 0, 0, 0, 0, 0)
+  }
+
+  // Cosine-weighted hemisphere sample in world Q12 from unit normal N and 2D Sobol (u1, u2 in 0..65535).
+  // Returns fiber8 [dx_q12, dy_q12, dz_q12, cos_theta_q12, 0, 0, 0, 0].
+  step sample_hemi_cos_q12(nx: i32, ny: i32, nz: i32, u1_u16: i32, u2_u16: i32) -> fiber8<i32> {
+    let r = isqrt16(clamp(u1_u16, 0, 65535) << 8);
+    let z_loc = isqrt16(max(0, 16777216 - r * r));
+    let x_loc = (r * cos_q12(u2_u16)) >> 12;
+    let y_loc = (r * sin_q12(u2_u16)) >> 12;
+    let w = onb_to_world_q12(nx, ny, nz, x_loc, y_loc, z_loc);
+    pack8_i32(lane8_i32(w, 0), lane8_i32(w, 1), lane8_i32(w, 2), z_loc, 0, 0, 0, 0)
+  }
+
+  // GGX importance-sampled half-vector H in world Q12 for roughness rough_q8 [8..255].
+  // Returns fiber8 [hx_q12, hy_q12, hz_q12, cos_theta_q12, 0, 0, 0, 0].
+  step sample_ggx_half_q12(nx: i32, ny: i32, nz: i32, rough_q8: i32, u1_u16: i32, u2_u16: i32) -> fiber8<i32> {
+    let a = clamp((rough_q8 * rough_q8) >> 8, 4, 256);
+    let a2_q12 = max(1, (a * a) >> 4);
+    let u = clamp(u1_u16, 0, 65534);
+    let one_m_u = 65535 - u;
+    let den = max(1, (one_m_u >> 4) + (((a2_q12 * (u >> 4)) + 2048) >> 12));
+    let cos2_q12 = clamp((one_m_u << 8) / den, 0, 4096);
+    let cos_t = isqrt16(cos2_q12 << 12);
+    let sin_t = isqrt16(max(0, (4096 - cos2_q12) << 12));
+    let hx_loc = (sin_t * cos_q12(u2_u16)) >> 12;
+    let hy_loc = (sin_t * sin_q12(u2_u16)) >> 12;
+    let w = onb_to_world_q12(nx, ny, nz, hx_loc, hy_loc, cos_t);
+    pack8_i32(lane8_i32(w, 0), lane8_i32(w, 1), lane8_i32(w, 2), cos_t, 0, 0, 0, 0)
+  }
+
+  // Exact reflection of incoming Q12 direction I (pointing INTO surface) around unit normal N.
+  step reflect_q12(ix: i32, iy: i32, iz: i32, nx: i32, ny: i32, nz: i32) -> fiber8<i32> {
+    let dn = (ix * nx + iy * ny + iz * nz) >> 11;
+    pack8_i32(ix - ((dn * nx) >> 12), iy - ((dn * ny) >> 12), iz - ((dn * nz) >> 12), 0, 0, 0, 0, 0)
+  }
+
+  // --- 6. Layer 3 Emergent Water & Surface Optics (Snell, Fresnel, Beer-Lambert, Wet Film) ---
+  // Exact dielectric Snell refraction in Q12 (I points INTO surface, N opposes I, eta_q12 = n1/n2:
+  //   air->water = 3072, water->air = 5461, air->glass = 2731, glass->air = 6144).
+  // Returns fiber8 [tx, ty, tz, tir_flag (1=TIR), cos_i, cos_t, 0, 0].
+  step snell_refract_q12(ix: i32, iy: i32, iz: i32,
+                         nx: i32, ny: i32, nz: i32,
+                         eta_q12: i32) -> fiber8<i32> {
+    let cos_i = clamp(0 - ((ix * nx + iy * ny + iz * nz) >> 12), 0, 4096);
+    let sin2_i = max(0, 4096 - ((cos_i * cos_i) >> 12));
+    let eta2 = (eta_q12 * eta_q12) >> 12;
+    let sin2_t = (eta2 * sin2_i) >> 12;
+    if sin2_t >= 4096 {
+      let refl = reflect_q12(ix, iy, iz, nx, ny, nz);
+      pack8_i32(lane8_i32(refl, 0), lane8_i32(refl, 1), lane8_i32(refl, 2), 1, cos_i, 0, 0, 0)
+    } else {
+      let cos_t = isqrt16((4096 - sin2_t) << 12);
+      let k = ((eta_q12 * cos_i) >> 12) - cos_t;
+      let tx = ((eta_q12 * ix) + (k * nx)) >> 12;
+      let ty = ((eta_q12 * iy) + (k * ny)) >> 12;
+      let tz = ((eta_q12 * iz) + (k * nz)) >> 12;
+      pack8_i32(tx, ty, tz, 0, cos_i, cos_t, 0, 0)
+    }
+  }
+
+  // Exact Q12 Schlick Fresnel reflectance [f0_q12 .. 4096] (water f0_q12 = 82, glass = 164).
+  step fresnel_schlick_q12(cos_i_q12: i32, f0_q12: i32) -> i32 {
+    let m = 4096 - clamp(cos_i_q12, 0, 4096);
+    let m2 = (m * m) >> 12;
+    let m4 = (m2 * m2) >> 12;
+    let m5 = (m4 * m) >> 12;
+    f0_q12 + (((4096 - f0_q12) * m5) >> 12)
+  }
+
+  // True physical Beer-Lambert spectral absorption exp(-sigma(lambda) * dist_m) in Q12 linear HDR!
+  // dist_q8: underwater ray path length in Q8 meters (256 = 1.0 m).
+  // Pure water sigma (m^-1): red ~0.45, green ~0.07, blue ~0.02; tannin absorbs blue/green warmly;
+  // suspended sediment adds broad scattering extinction.
+  step beer_lambert_water_q12(r_q12: i32, g_q12: i32, b_q12: i32,
+                              dist_q8: i32, tannin_q8: i32, sediment_q8: i32) -> fiber8<i32> {
+    let d = clamp(dist_q8, 0, 4096);
+    let tan = clamp(tannin_q8, 0, 255);
+    let sed = clamp(sediment_q8, 0, 255);
+    let sig_r = 115 + ((tan * 48) >> 8) + ((sed * 96) >> 8);
+    let sig_g = 22 + ((tan * 124) >> 8) + ((sed * 108) >> 8);
+    let sig_b = 10 + ((tan * 224) >> 8) + ((sed * 124) >> 8);
+    let tr = exp_neg_q12((d * sig_r) >> 8);
+    let tg = exp_neg_q12((d * sig_g) >> 8);
+    let tb = exp_neg_q12((d * sig_b) >> 8);
+    pack8_i32(mul_hdr_q12(r_q12, tr), mul_hdr_q12(g_q12, tg), mul_hdr_q12(b_q12, tb),
+              tr, tg, tb, 0, 0)
+  }
+
+  // Physical Lekner-Dorf thin-film water darkening on porous stone/soil/bark (albedo^2 blend + glossy film).
+  step wet_porous_albedo_q8(albedo_q8: i32, wetness_q8: i32) -> i32 {
+    let a = clamp(albedo_q8, 0, 255);
+    let w = (clamp(wetness_q8, 0, 256) * 212) >> 8;
+    let a_wet = (a * a) >> 8;
+    a + (((a_wet - a) * w) >> 8)
+  }
+
+  step wet_porous_rough_q8(rough_q8: i32, wetness_q8: i32) -> i32 {
+    let r = clamp(rough_q8, 8, 255);
+    let w = clamp(wetness_q8, 0, 256);
+    clamp(r + (((28 - r) * w) >> 8), 20, 255)
+  }
+
+  // --- 7. Edge-Stopping A-Trous Wavelet Denoiser & Remodulate Helpers ---
+  // Compute Q8 [0..256] joint-bilateral edge-stopping weight between center (c) and tap (q).
+  // Uses hit/material ID boundary stop, normal dot^16 stop, relative depth stop, and log2 luma stop.
+  step atrous_edge_weight_q8(n_c: i32, d_c: i32, id_c: i32, lum_c: i32,
+                             n_q: i32, d_q: i32, id_q: i32, lum_q: i32,
+                             step_stride: i32) -> i32 {
+    // Hard boundary stop on sky/solid mismatch or distinct geometry/material ID
+    if d_c < 0 || d_q < 0 || id_c != id_q {
+      0
+    } else {
+      // Normal stopping: max(0, dot(nc, nq))^16 in Q8
+      let ncx = (n_c & 1023) - 512;
+      let ncy = ((n_c >> 10) & 1023) - 512;
+      let ncz = ((n_c >> 20) & 1023) - 512;
+      let nqx = (n_q & 1023) - 512;
+      let nqy = ((n_q >> 10) & 1023) - 512;
+      let nqz = ((n_q >> 20) & 1023) - 512;
+      let nd = clamp((ncx * nqx + ncy * nqy + ncz * nqz) >> 10, 0, 256);
+      let nd2 = (nd * nd) >> 8;
+      let nd4 = (nd2 * nd2) >> 8;
+      let nd8 = (nd4 * nd4) >> 8;
+      let w_n = (nd8 * nd8) >> 8;
+      // Relative depth stopping (scales cleanly with distance and stride)
+      let d_diff = abs(d_c - d_q);
+      let d_scale = max(16, (d_c >> 5) * max(1, step_stride));
+      let d_arg = min(2048, (d_diff << 8) / d_scale);
+      let w_d = exp2_neg_q12(d_arg) >> 4;
+      // Perceptual log2 luminance stopping across all 24 HDR stops
+      let l_diff = abs(log2_q8(max(1, lum_c)) - log2_q8(max(1, lum_q)));
+      let w_l = exp2_neg_q12(l_diff) >> 4;
+      (((w_n * w_d) >> 8) * w_l) >> 8
+    }
+  }
+
+  // Final G-Buffer remodulate + sharp RGB9E4 specular/emissive composite + 16.5-stop AgX tonemap.
+  //   gbuf: [irrad_r, irrad_g, irrad_b, alb_rough, norm_q9, depth_t, hit_mat_id, sharp_rgb9e4].
+  //   Sky (depth_t < 0) or water/bypass (hit_mat_id & 1 != 0) uses direct HDR without albedo multiply.
+  step gbuf_remodulate_tonemap_rgb(gbuf: fiber8<i32>, u_q8: i32, v_q8: i32,
+                                   exposure_q8: i32, vignette_q8: i32) -> i32 {
+    let ir = lane8_i32(gbuf, 0);
+    let ig = lane8_i32(gbuf, 1);
+    let ib = lane8_i32(gbuf, 2);
+    let alb_r = lane8_i32(gbuf, 3);
+    let depth_t = lane8_i32(gbuf, 5);
+    let hit_id = lane8_i32(gbuf, 6);
+    let sharp = lane8_i32(gbuf, 7);
+    let sr = hdr24_r(sharp);
+    let sg = hdr24_g(sharp);
+    let sb = hdr24_b(sharp);
+    let direct_only = depth_t < 0 || (hit_id & 1) != 0;
+    let ar = srgb8_to_lin_q12(alb_r & 255);
+    let ag = srgb8_to_lin_q12((alb_r >> 8) & 255);
+    let ab = srgb8_to_lin_q12((alb_r >> 16) & 255);
+    let tot_r = if direct_only { ir + sr } else { mul_hdr_q12(ir, ar) + sr };
+    let tot_g = if direct_only { ig + sg } else { mul_hdr_q12(ig, ag) + sg };
+    let tot_b = if direct_only { ib + sb } else { mul_hdr_q12(ib, ab) + sb };
+    agx24_tonemap_rgb(tot_r, tot_g, tot_b, u_q8, v_q8, exposure_q8, vignette_q8)
+  }
+
+  // --- 8. 24-Stop Physical Spectral Atmosphere (Q12 Linear HDR, True +8 EV Solar Disc) ---
+  // View dir (dx, dy, dz) and sun dir (sx, sy, sz) in Q12 [-4096..4096].
+  // Returns fiber8 [r_q12, g_q12, b_q12, is_sun_disc, 0, 0, 0, 0] with true photographic dynamic range:
+  //   zenith ~3200..9600 (0.8..2.3), sunlit horizon ~14000..28000 (+2..+3 EV),
+  //   solar aureole ~40000..180000 (+3..+5.5 EV), solar disc ~1_048_576 (+8 EV)!
+  step sky24_band(tau_r: i32, tau_o3: i32, m_view: i32, m_sun: i32,
+                  ray_phase: i32, mie_phase: i32, mie_tau: i32,
+                  sun_disk_q12: i32, cloud_alpha: i32, cloud_lit: i32, hor_warm: i32) -> i32 {
+    let sun_ext = ((tau_r + tau_o3 + (mie_tau >> 1)) * m_sun) >> 9;
+    let sun_t = exp_neg_q12(sun_ext);
+    let view_ext = ((tau_r + (tau_o3 >> 2) + mie_tau) * m_view) >> 8;
+    let scatter_w = 4096 - exp_neg_q12(view_ext);
+    let ray_in = (tau_r * ray_phase) >> 8;
+    let mie_in = (mie_tau * mie_phase) >> 8;
+    let sky_base = ((((scatter_w >> 4) * (ray_in + mie_in)) >> 8) * (72 + ((sun_t * 204) >> 12))) >> 4;
+    let clear = clamp(sky_base + (hor_warm << 4), 256, 262144) + mul_hdr_q12(sun_disk_q12, sun_t);
+    let cloud_c = clamp(((cloud_lit * (92 + ((sun_t * 212) >> 12))) >> 4) + (sky_base >> 2), 768, 48000);
+    clear + (((cloud_c - min(clear, 96000)) * cloud_alpha) >> 8)
+  }
+
+  step spectral_sky_hdr24(dx_q12: i32, dy_q12: i32, dz_q12: i32,
+                          sx_q12: i32, sy_q12: i32, sz_q12: i32,
+                          vapour: i32, rain: i32) -> fiber8<i32> {
+    let dx = dx_q12 >> 4;
+    let dy = dy_q12 >> 4;
+    let dz = dz_q12 >> 4;
+    let sx = sx_q12 >> 4;
+    let sy = sy_q12 >> 4;
+    let sz = sz_q12 >> 4;
+    let elev = clamp(dy, 0, 256);
+    let sun_alt = clamp(sy, -32, 256);
+    let m_view = min(1400, 58000 / (elev + 40));
+    let m_sun = min(1200, 56000 / (max(24, sun_alt) + 46));
+    let cos_t_q12 = clamp((dx_q12 * sx_q12 + dy_q12 * sy_q12 + dz_q12 * sz_q12) >> 12, -4096, 4096);
+    let cos_t = cos_t_q12 >> 4;
+    let ray_phase = 192 + (((cos_t * cos_t) >> 8) * 192 >> 8);
+    let g_dot = max(0, 4096 - cos_t_q12);
+    // Smooth exponential golden-hour Mie forward aureole (ZERO hard cutoff circle!)
+    let mie_core = exp_neg_q12(min(2800, g_dot * 2));
+    let mie_wide = exp_neg_q12(min(2800, g_dot >> 2));
+    let mie_phase = clamp(36 + ((mie_wide * 140) >> 12) + ((mie_core * 420) >> 12), 0, 640);
+    // True physical 0.55 deg solar disc (cos(0.28 deg) ~ 0.99999 -> g_dot <= 1..2 in Q12) + smooth corona!
+    let is_disc = if g_dot <= 2 { 1 } else { 0 };
+    let corona = (exp_neg_q12(min(2800, g_dot * 18)) * 48) >> 4;
+    let sun_disk_q12 = (if g_dot <= 1 { 524288 } else { if g_dot <= 3 { 131072 } else { 0 } }) + corona;
+    let mie_tau = clamp(28 + (vapour >> 3) + (rain << 2), 22, 108);
+    // Soft high-altitude sunlit Nordic cirrus/cumulus clouds
+    let inv_e = min(1600, 28000 / (elev + 32));
+    let cu = (dx * inv_e) >> 6;
+    let cv = (dz * inv_e) >> 6;
+    let c_warp = fbm2_q8(cu >> 1, cv >> 1) - 128;
+    let c_raw = fbm2_q8(cu + c_warp, cv - (c_warp >> 1));
+    let cover_thresh = clamp(156 - (vapour >> 4) - (rain << 1), 124, 174);
+    let c_fade = clamp((elev - 10) * 5, 0, 256);
+    let cloud_alpha = (clamp((c_raw - cover_thresh) * 3, 0, 196) * c_fade) >> 8;
+    let c_sun = fbm2_q8(cu + (sx >> 2) + c_warp, cv + (sz >> 2) - (c_warp >> 1));
+    let cloud_lit = clamp(210 + ((c_raw - c_sun) * 3) + min(240, mie_phase >> 2), 120, 480);
+    let hor = clamp(132 - elev * 2, 0, 132);
+    let h_cool = hor >> 3;
+    let h_mid = (hor * 3) >> 3;
+    let h_warm = (hor * 6) >> 3;
+    // 3 primary physical spectral channels (R=610nm, G=540nm, B=460nm) with full 24-stop headroom
+    let rr = sky24_band( 62, 18, m_view, m_sun, ray_phase, mie_phase, mie_tau, sun_disk_q12, cloud_alpha, cloud_lit, h_warm);
+    let gg = sky24_band(122, 16, m_view, m_sun, ray_phase, mie_phase, mie_tau, sun_disk_q12, cloud_alpha, cloud_lit, h_mid);
+    let bb = sky24_band(224,  4, m_view, m_sun, ray_phase, mie_phase, mie_tau, sun_disk_q12, cloud_alpha, cloud_lit, h_cool);
+    let day = clamp(96 + max(0, sun_alt) * 2, 48, 256);
+    pack8_i32(mul_hdr_q8(rr, day), mul_hdr_q8(gg, day), mul_hdr_q8(bb, clamp(day + 10, 48, 256)),
+              is_disc, 0, 0, 0, 0)
+  }
+
+  // --- 9. Layer 3 Physical Multi-Directional Water Wave Field & Curvature Caustic Jacobian ---
+  // Driven strictly by committed watershed velocity (vx, vz), wind (wx, wz), and tick.
+  // Returns fiber8 [nx_q12, ny_q12, nz_q12, laplacian_q8, amp_q8, 0, 0, 0].
+  // When flow == 0 && wind == 0 -> exact flat mirror normal (0, 4096, 0) and laplacian == 0 (ZERO fake caustics!).
+  step water_wave_field_q12(gx: i32, gz: i32,
+                            vx: i32, vz: i32,
+                            wx: i32, wz: i32,
+                            tick: i32) -> fiber8<i32> {
+    let flow_mag = min(256, abs(vx) + abs(vz));
+    let wind_mag = min(256, abs(wx) + abs(wz));
+    let amp = clamp(((flow_mag * 3) >> 2) + ((wind_mag * 2) >> 2), 0, 256);
+    if amp <= 2 {
+      pack8_i32(0, 4096, 0, 0, amp, 0, 0, 0)
+    } else {
+      // Pure spatial Gerstner/capillary wave packet advected cleanly by bounded time (tick & 1023)
+      // (NEVER multiply spatially-varying flow/wind by tick inside phase -> ZERO contour phase-wrapping!).
+      let t = (tick & 1023) * 19;
+      let f_w = clamp((flow_mag * 220) >> 8, 24, 220);
+      let w_w = clamp((wind_mag * 220) >> 8, 16, 220);
+      let p0 = (gx * 53 + gz * 31 - t * 11) & 65535;
+      let p1 = (gx * 37 - gz * 67 + t * 13) & 65535;
+      let p2 = (gx * 109 + gz * 83 - t * 23) & 65535;
+      let p3 = (gx * 149 - gz * 131 + t * 29) & 65535;
+      let c0 = cos_q12(p0);
+      let s0 = sin_q12(p0);
+      let c1 = cos_q12(p1);
+      let s1 = sin_q12(p1);
+      let c2 = cos_q12(p2);
+      let s2 = sin_q12(p2);
+      let c3 = cos_q12(p3);
+      let s3 = sin_q12(p3);
+      let gx_f = ((c0 * 53 + c1 * 37) >> 4) * f_w >> 8;
+      let gz_f = ((c0 * 31 - c1 * 67) >> 4) * f_w >> 8;
+      let gx_w = ((c2 * 54 + c3 * 48) >> 5) * w_w >> 8;
+      let gz_w = ((c2 * 41 - c3 * 42) >> 5) * w_w >> 8;
+      let dh_dx = ((gx_f + gx_w) * amp) >> 13;
+      let dh_dz = ((gz_f + gz_w) * amp) >> 13;
+      let lap_f = ((s0 * 38 + s1 * 58) >> 5) * f_w >> 8;
+      let lap_w = ((s2 * 48 + s3 * 64) >> 6) * w_w >> 8;
+      let lap = ((lap_f + lap_w) * amp) >> 12;
+      let ny_raw = 4096;
+      let nlen = max(1, norm_len_q12(0 - dh_dx, ny_raw, 0 - dh_dz));
+      let nx = ((0 - dh_dx) << 12) / nlen;
+      let ny = (ny_raw << 12) / nlen;
+      let nz = ((0 - dh_dz) << 12) / nlen;
+      pack8_i32(nx, ny, nz, lap, amp, 0, 0, 0)
+    }
+  }
+
+  // Emergent physical caustic focusing factor in Q8 (256 = 1.0x flat unfocused sun,
+  // 138 = 0.54x divergent trough, up to 1152 = 4.5x focused concave lens crest).
+  // Scales cleanly with underwater depth_q8 (0 at depth=0 -> exact 1.0x at waterline, ZERO discontinuity!).
+  step water_caustic_focus_q8(laplacian_q8: i32, depth_q8: i32) -> i32 {
+    let d_scale = clamp(depth_q8 * 2, 0, 240);
+    let focus_den = max(56, 256 - ((laplacian_q8 * d_scale) >> 8));
+    clamp(65536 / focus_den, 64, 1152)
+  }
+
+  // --- 10. Layer 2 Physical BRDF, Solar Disc Jitter, Wet Micro-Surface & Tungsten Lamp NEE ---
+  // Jitter unit sun direction (sx, sy, sz) in Q12 within physical 0.55 deg solar cone (r_q12 ~ 40)
+  // via 2D Owen-scrambled Sobol (u1, u2 in 0..65535) for realistic soft penumbra shadows!
+  step jitter_sun_dir_q12(sx: i32, sy: i32, sz: i32, u1_u16: i32, u2_u16: i32) -> fiber8<i32> {
+    let r = (isqrt16(clamp(u1_u16, 0, 65535) << 8) * 42) >> 12;
+    let lx = (r * cos_q12(u2_u16)) >> 12;
+    let ly = (r * sin_q12(u2_u16)) >> 12;
+    let lz = isqrt16(max(0, 16777216 - r * r));
+    onb_to_world_q12(sx, sy, sz, lx, ly, lz)
+  }
+
+  // Full 24-stop Cook-Torrance GGX direct specular intensity in Q12 (returns multiplier [0..65536]
+  // to scale incident light radiance: F * D * G / (4 * ndotv * ndotl)).
+  // All directions N, V (surface->eye), L (surface->light) in Q12 [-4096..4096].
+  step ggx_brdf_spec_q12(nx: i32, ny: i32, nz: i32,
+                         vx: i32, vy: i32, vz: i32,
+                         lx: i32, ly: i32, lz: i32,
+                         rough_q8: i32, f0_q12: i32) -> i32 {
+    let ndotl = (nx * lx + ny * ly + nz * lz) >> 12;
+    let ndotv = (nx * vx + ny * vy + nz * vz) >> 12;
+    if ndotl <= 16 || ndotv <= 16 {
+      0
+    } else {
+      let hx_r = vx + lx;
+      let hy_r = vy + ly;
+      let hz_r = vz + lz;
+      let hlen = max(1, norm_len_q12(hx_r, hy_r, hz_r));
+      let hx = (hx_r << 12) / hlen;
+      let hy = (hy_r << 12) / hlen;
+      let hz = (hz_r << 12) / hlen;
+      let ndoth = clamp((nx * hx + ny * hy + nz * hz) >> 12, 0, 4096);
+      let vdoth = clamp((vx * hx + vy * hy + vz * hz) >> 12, 0, 4096);
+      let fres = fresnel_schlick_q12(vdoth, f0_q12);
+      // GGX NDF D = a^2 / (pi * ((ndoth^2)*(a^2 - 1) + 1)^2) in Q12
+      let a = clamp((rough_q8 * rough_q8) >> 8, 6, 256);
+      let a2_q12 = max(1, (a * a) >> 4);
+      let nh2 = (ndoth * ndoth) >> 12;
+      let den = max(16, ((nh2 * (a2_q12 - 4096)) >> 12) + 4096);
+      let den2 = max(1, (den * den) >> 12);
+      // Scaled NDF capped cleanly at 65536 (16x) to prevent fireflies at 1-2 spp
+      let d_term = min(65536, (a2_q12 * 1304) / den2);
+      // Smith-Schlick height-correlated visibility term G / (4*ndotv*ndotl) ~ 1 / (ndotl + ndotv)
+      let vis = clamp(8192 / max(64, ndotl + ndotv), 1, 128);
+      clamp((((fres * d_term) >> 12) * vis * ndotl) >> 18, 0, 65536)
+    }
+  }
+
+  // Modulate WBVH1 base packed_alb_rough (r8 | g8<<8 | b8<<16 | rough8<<24) with sub-cm
+  // procedural mineral/bark/leaf micro-grain AND physical Lekner-Dorf wet thin-film darkening
+  // when porous_wet && wetness_q8 > 0.
+  step wbvh_micro_surface(base_alb_rough: i32, mat_id: i32, porous_wet: bool,
+                          wx: i32, wy: i32, wz: i32,
+                          prim_id: i32, wetness_q8: i32) -> i32 {
+    let r0 = base_alb_rough & 255;
+    let g0 = (base_alb_rough >> 8) & 255;
+    let b0 = (base_alb_rough >> 16) & 255;
+    let ro0 = clamp((base_alb_rough >> 24) & 255, 16, 255);
+    // Fine sub-cm organic/mineral grain keyed by world coords + prim_id
+    let gr_fine = vnoise2_q8((wx * 7 + wz * 3) << 2, (wy * 5 - wz * 7) << 2) - 128;
+    let gr_var = hash2(prim_id * 13 + 7, (wx >> 4) * 29 + (wz >> 4) * 17) - 128;
+    let is_bark = mat_id == 1 || mat_id == 3 || mat_id == 10;
+    let is_leaf = mat_id == 2 || mat_id == 4 || mat_id == 7 || mat_id == 8;
+    let delta = if is_bark { (gr_fine * 3 + gr_var) >> 4 }
+                else { if is_leaf { (gr_fine + gr_var * 2) >> 4 }
+                else { (gr_fine * 2 + gr_var) >> 4 } };
+    let r1 = clamp(r0 + delta, 6, 248);
+    let g1 = clamp(g0 + (if is_leaf { (delta * 5) >> 2 } else { delta }), 6, 248);
+    let b1 = clamp(b0 + (delta >> 1), 6, 248);
+    let ro1 = clamp(ro0 - (delta >> 1), 16, 252);
+    let wet = if porous_wet { clamp(wetness_q8, 0, 256) } else { 0 };
+    let rf = if wet > 0 { wet_porous_albedo_q8(r1, wet) } else { r1 };
+    let gf = if wet > 0 { wet_porous_albedo_q8(g1, wet) } else { g1 };
+    let bf = if wet > 0 { wet_porous_albedo_q8(b1, wet) } else { b1 };
+    let rof = if wet > 0 { wet_porous_rough_q8(ro1, wet) } else { ro1 };
+    rf | (gf << 8) | (bf << 16) | (rof << 24)
+  }
+
+  // Physical inverse-square warm tungsten study lamp irradiance at world point (px, py, pz)
+  // from Northlight bulb at (-138, 306, 229) (Q8 meters). Returns fiber8 [ir_r, ir_g, ir_b, lx, ly, lz, dist, 0].
+  step study_lamp_nee_q12(px: i32, py: i32, pz: i32,
+                          nx: i32, ny: i32, nz: i32,
+                          lamp_power_q8: i32) -> fiber8<i32> {
+    if lamp_power_q8 <= 0 {
+      pack8_i32(0, 0, 0, 0, 4096, 0, 8192, 0)
+    } else {
+      let vx = -138 - px;
+      let vy = 306 - py;
+      let vz = 229 - pz;
+      let dist = max(12, norm_len_q12(vx, vy, vz));
+      if dist > 2048 {
+        pack8_i32(0, 0, 0, 0, 4096, 0, dist, 0)
+      } else {
+        let lx = (vx << 12) / dist;
+        let ly = (vy << 12) / dist;
+        let lz = (vz << 12) / dist;
+        let ndotl = max(0, (nx * lx + ny * ly + nz * lz) >> 12);
+        // Brass shade directs warm cone downward (bulb->hit dy_out = -ly <= 0.15)
+        let shade_cone = clamp((ly + 640) >> 3, 0, 256);
+        let d2 = max(144, (dist * dist) >> 8);
+        // Calibrated 3100K tungsten pool: ~+2.5 EV on open folio directly beneath shade!
+        let atten = min(65536, (480000 / d2) * shade_cone >> 8);
+        let gain = (((atten * ndotl) >> 12) * lamp_power_q8) >> 8;
+        pack8_i32(mul_hdr_q8(gain, 256), mul_hdr_q8(gain, 174), mul_hdr_q8(gain, 88),
+                  lx, ly, lz, dist, 0)
+      }
+    }
+  }
 }

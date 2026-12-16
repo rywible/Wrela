@@ -230,4 +230,61 @@ module ObserveHolo {
     let out_b = clamp(lit_b + ((trans * 42) >> 8), 0, 255);
     out_r | (out_g << 8) | (out_b << 16)
   }
+
+  // -------------------------------------------------------------------------
+  // 7. Phase 42 3-Layer Pure-Integer Photorealism: WBVH1 Material/Flag ABI,
+  //    DeltaFluxGI -> 24-Stop Linear Q12 Bridge, and >30m OpticalTT HDR Bridge.
+  // -------------------------------------------------------------------------
+
+  // Decode canonical WBVH1 mat_flags (bvh_trace[3]):
+  //   mat_id: 0=Stone, 1=AlderBark, 2=AlderLeaf, 3=SpruceBark, 4=SpruceNeedle,
+  //           5=RiverCobble, 6=GraniteBoulder, 7=SwordFern, 8=RiparianSedge,
+  //           9=ConiferDuff, 10=ExposedRootWrack, 11=RiparianMoss.
+  step wbvh_mat_id(mat_flags: i32) -> i32 { mat_flags & 16383 }
+  step wbvh_flags(mat_flags: i32) -> i32 { (mat_flags >> 16) & 65535 }
+  step wbvh_is_double_sided(mat_flags: i32) -> bool { ((mat_flags >> 16) & 1) != 0 }
+  step wbvh_is_translucent(mat_flags: i32) -> bool { ((mat_flags >> 17) & 1) != 0 }
+  step wbvh_is_porous_wet(mat_flags: i32) -> bool { ((mat_flags >> 18) & 1) != 0 }
+  step wbvh_is_wind_sway(mat_flags: i32) -> bool { ((mat_flags >> 19) & 1) != 0 }
+  step wbvh_is_moss_capable(mat_flags: i32) -> bool { ((mat_flags >> 20) & 1) != 0 }
+
+  // Decode DeltaFluxGI 10-bit radiance packet (0..1023 per band) into 24-stop Q12 diffuse GI irradiance
+  // (calibrated so sunlit meadow bounce ~1800..4800 Q12, deep shadow bounce ~280..900 Q12).
+  step delta_flux_gi_r_q12(flux_gi: i32, sky_fill_q8: i32) -> i32 {
+    clamp((Flux__red(flux_gi) * 6) + (sky_fill_q8 * 5), 180, 16384)
+  }
+  step delta_flux_gi_g_q12(flux_gi: i32, sky_fill_q8: i32) -> i32 {
+    clamp((Flux__green(flux_gi) * 6) + (sky_fill_q8 * 5), 192, 16384)
+  }
+  step delta_flux_gi_b_q12(flux_gi: i32, sky_fill_q8: i32) -> i32 {
+    clamp((Flux__blue(flux_gi) * 6) + (sky_fill_q8 * 7), 220, 18432)
+  }
+
+  // Far-field (> 30 m) OpticalMera certified radiance bridge into linear Q12 HDR (4096 = 1.0).
+  // Keeps OpticalTT strictly in its exact far-field role (> 30 m forests / distant hillsides)
+  // while matching the Layer 2/3 24-stop physical radiance scale seamlessly!
+  step far_field_mera_hdr_q12(ch: fiber8<i32>, flux_gi: i32,
+                              sun_vis_q8: i32, sky_fill_q8: i32,
+                              backlit_q8: i32) -> fiber8<i32> {
+    let r_base = lane8_i32(ch, 0);
+    let g_base = lane8_i32(ch, 1);
+    let b_base = lane8_i32(ch, 2);
+    let mat_sss = lane8_i32(ch, 7);
+    let is_foliage = mat_sss >= 64 && mat_sss <= 191;
+    let sss_amt = if is_foliage { clamp(mat_sss - 64, 0, 127) } else { 0 };
+    let vis = clamp(sun_vis_q8, 0, 256);
+    // Linearize approximate albedo (sRGB^2) in Q12
+    let ar = (r_base * r_base) >> 4;
+    let ag = (g_base * g_base) >> 4;
+    let ab = (b_base * b_base) >> 4;
+    // Direct sunlit irradiance (~20,000 Q12 warm sun) + DeltaFluxGI indirect sky/ground bounce
+    let ir_r = delta_flux_gi_r_q12(flux_gi, sky_fill_q8) + (vis * 84);
+    let ir_g = delta_flux_gi_g_q12(flux_gi, sky_fill_q8) + (vis * 76);
+    let ir_b = delta_flux_gi_b_q12(flux_gi, sky_fill_q8) + (vis * 62);
+    let trans = if is_foliage { (sss_amt * clamp(backlit_q8, 0, 256) * vis) >> 12 } else { 0 };
+    let out_r = (((ar >> 4) * (ir_r >> 4)) >> 4) + ((trans * 42) >> 4);
+    let out_g = (((ag >> 4) * (ir_g >> 4)) >> 4) + ((trans * 64) >> 4);
+    let out_b = (((ab >> 4) * (ir_b >> 4)) >> 4) + ((trans * 14) >> 4);
+    pack8_i32(out_r, out_g, out_b, 0, 0, 0, 0, 0)
+  }
 }
