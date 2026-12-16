@@ -2,8 +2,9 @@
 //! subcommand mounting `wrela_web::dialogue_server::DialogueSessionServer` directly on
 //! **REAL COMPILED `cartridges/showcase/DialogueFrontier.Wrela` (Wasmtime)** (`WrelaDialogueSessionBackend`,
 //! Rule #214) paired with the genuine 3.25M-parameter pure-integer `RealMindDialogueResident`
-//! (`AgentMindV2`), optionally paired with the shadow-verified hardware GPU `2*E8` MoE co-processor
-//! (`GpuCoprocessorDialogueResident` / `wrela_gpu::mind_gpu`).
+//! (`AgentMindV2`), optionally backed by direct native hardware GPU `2*E8` MoE dispatch
+//! (`DirectGpuDialogueResident` / `RealMindGpuResident` via `MoeLayerDispatcher` /
+//! `wrela_gpu::mind_gpu`) skipping the CPU `2*E8` expert loop completely.
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -15,7 +16,7 @@ use std::thread;
 use std::time::Duration;
 
 use wrela_cli::mind_gpu_bridge::{
-    GpuCoprocessorDialogueResident, GpuDialogueTelemetry, GPU_DIALOGUE_EXECUTION_MODE,
+    DirectGpuDialogueResident, GpuDialogueTelemetry, GPU_DIALOGUE_EXECUTION_MODE,
 };
 use wrela_cli::wrela_dialogue_world::{
     gallery_object_center_mm, CompiledDialogueFrontier, WrelaDialogueConfig,
@@ -165,7 +166,7 @@ fn run_self_check(
             return Err("energy conservation drift on /api/talk #2".into());
         }
 
-        // 5. POST /api/sleep — Sleep Integer-Muon / ParAD BPTT + batched GPU sleep replay.
+        // 5. POST /api/sleep — Sleep Integer-Muon / ParAD BPTT (direct GPU MoE dispatch if --gpu).
         let (st, sleep_body) =
             http_json_request(addr, "POST", "/api/sleep", Some(r#"{"ticks":2}"#))?;
         if st != 200 {
@@ -211,16 +212,20 @@ fn run_self_check(
         if let Some(ref tel) = gpu_tel_snapshot {
             if !tel.zero_float_certified
                 || !tel.zero_lsb_verified
+                || !tel.cpu_moe_skipped
                 || tel.gpu_forward_dispatches == 0
-                || tel.gpu_sleep_batches == 0
+                || tel.gpu_sleep_dispatches == 0
+                || tel.gpu_sleep_cycles == 0
                 || tel.gpu_synced_experts == 0
             {
                 return Err(format!(
-                    "GPU self-check telemetry invariant failed: zero_float={} zero_lsb={} forward_dispatches={} sleep_batches={} synced_experts={}",
+                    "GPU self-check telemetry invariant failed: zero_float={} zero_lsb={} cpu_moe_skipped={} forward_dispatches={} sleep_dispatches={} sleep_cycles={} synced_experts={}",
                     tel.zero_float_certified,
                     tel.zero_lsb_verified,
+                    tel.cpu_moe_skipped,
                     tel.gpu_forward_dispatches,
-                    tel.gpu_sleep_batches,
+                    tel.gpu_sleep_dispatches,
+                    tel.gpu_sleep_cycles,
                     tel.gpu_synced_experts
                 ));
             }
@@ -302,9 +307,10 @@ pub fn run_dialogue_cli(args: &[String]) -> ExitCode {
                      Launches the live HTTP/JSON + SSE DialogueSessionServer backed by REAL COMPILED\n\
                      cartridges/showcase/DialogueFrontier.Wrela (Wasmtime) and the 3.25M-parameter\n\
                      pure-integer RealMindDialogueResident (AgentMindV2).\n\
-                     Pass --gpu to attach the live shadow-verified hardware GPU 2*E8 MoE\n\
-                     co-processor (wrela_gpu::mind_gpu) with isolated VRAM expert sync and\n\
-                     fail-closed 0-LSB checking (pending a direct backbone dispatch hook)."
+                     Pass --gpu to attach RealMindGpuResident directly via MoeLayerDispatcher\n\
+                     (wrela_gpu::mind_gpu) so Top-2 2*E8 MoE matvecs run natively on GPU\n\
+                     with zero duplicate CPU execution, live on_expert_updated VRAM sync,\n\
+                     and fail-closed startup 0-LSB hardware certification."
                 );
                 return ExitCode::SUCCESS;
             }
@@ -370,7 +376,7 @@ pub fn run_dialogue_cli(args: &[String]) -> ExitCode {
                 return ExitCode::from(1);
             }
         };
-        let resident = match GpuCoprocessorDialogueResident::new(1, seed, engine) {
+        let resident = match DirectGpuDialogueResident::new(1, seed, engine) {
             Ok(r) => r,
             Err(e) => {
                 eprintln!(
