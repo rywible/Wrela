@@ -478,14 +478,7 @@ fn benna_fusi_cascade_conservation_astrocyte_throttle_and_retention() {
     );
 
     // 2. Exact zero-drive conservation across all 4 tiers (q_i opposite-sign symmetry).
-    // Stop external synaptic drive after tick 3 (let internal cascade diffuse freely).
-    let conserve_src = EMBODIED.replace(
-        "Mind__cascade_next_u0(u0, u1, response, baselines, first, second, Mind__energy[a])",
-        "Mind__cascade_next_u0(u0, u1, if Mind__contact[a] >= 0 && Mind__subgoal_timer[a] >= 2 { baselines } else { response }, baselines, first, second, Mind__energy[a])",
-    );
-    // Even simpler deterministic conservation test: inject zero drive via response = baselines << 3
-    // after u0 is populated at tick 1 (i.e., when lane8_i32(u0, 0) != 0).
-    let _ = conserve_src;
+    // Stop external synaptic drive after tick 1 (let internal cascade diffuse freely).
     let zero_drive_src = EMBODIED.replace(
         "Mind__cascade_next_u0(u0, u1, response, baselines, first, second, Mind__energy[a])",
         "Mind__cascade_next_u0(u0, u1, response, baselines, if lane8_i32(u0, 0) != 0 { -1 } else { first }, if lane8_i32(u0, 0) != 0 { -1 } else { second }, Mind__energy[a])",
@@ -856,17 +849,10 @@ fn moral_stack_layers_a_b_c_interventions_and_zero_unverified_prestige() {
     }
 
     // 3. Layer B Metacognitive Discernment Pause on sharp surprise spike:
-    //    inject a sudden close obstacle at depth 16 on tick 2 (after tick 1 formed baseline surprise).
-    //    Positive control: discernment pause fires (moral_pause == 1), forcing Mind__command = 0 and Mind__force = 1.
+    //    At tick 1: depth=360, forecast=0, residual=360 -> forecast=180, surprise=90.
+    //    At tick 2 with measured=520: residual=340 > 90+192=282 -> discernment pause fires
+    //    (moral_pause == 1), forcing Mind__command = 0 and Mind__force = 1.
     //    Negative control: disabling discernment_pause fails to pause and emits a non-rest action.
-    let shock_src = EMBODIED.replace(
-        "let measured = if (flags & 2) == 2 { lane24(sample, 8) } else { -1 };",
-        "let measured = if (flags & 2) == 2 { if Mind__surprise[a] > 0 { 16 } else { lane24(sample, 8) } } else { -1 };",
-    );
-    // At tick 1: depth=360, forecast=0, residual=360 -> forecast=180, surprise=90.
-    // Wait: at tick 2 with measured=16: residual=16-180=-164, magnitude=164 <= 90+192.
-    // So use a larger surprise spike (measured=520 -> residual=340 > 90+192=282)!
-    let _ = shock_src;
     let spike_src = EMBODIED.replace(
         "let measured = if (flags & 2) == 2 { lane24(sample, 8) } else { -1 };",
         "let measured = if (flags & 2) == 2 { if Mind__surprise[a] > 0 { 520 } else { lane24(sample, 8) } } else { -1 };",
