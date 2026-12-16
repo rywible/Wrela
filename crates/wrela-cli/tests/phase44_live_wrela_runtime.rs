@@ -9,11 +9,14 @@
 
 use std::path::PathBuf;
 use wrela_cli::spatial_runtime::{
-    measure_wrela_page_hashlife_dedup, verify_live_wasm_parir_parity, CompiledWrelaWorld,
-    LiveWrelaSpatialSession, SpatialRuntimeError,
+    measure_wrela_page_hashlife_dedup, run_live_wrela_parareal, verify_live_wasm_parir_parity,
+    CompiledWrelaWorld, LiveWrelaArchipelago, LiveWrelaPararealSystem, LiveWrelaSpatialSession,
+    SpatialRuntimeError, WrelaCoarsePredictor, WrelaFirstStopRule, WrelaTickInput,
 };
+use wrela_host::archipelago::ArchipelagoError;
 use wrela_host::fnv1a_64;
 use wrela_host::hashlife_dag::DEFAULT_DAG_MAX_BYTES;
+use wrela_host::parareal_sched::PararealConfig;
 use wrela_host::spatial_os::SpatialOsError;
 use wrela_host::time_schedule::Tick64;
 use wrela_tune::oracle::{OracleClient, OracleWorker};
@@ -79,6 +82,7 @@ fn phase44_frontier_world_spatial_os_power_loss_tear_cold_restore_and_branching(
     assert_eq!(live.tick64, Tick64::new(0, 24));
     assert_ne!(live.active_state_hash(), tick18_hash);
 
+    let branch_gen = live.active_superblock_gen().unwrap();
     let receipt = live.return_home_live().unwrap();
     assert_eq!(
         receipt.paused_child_branch.as_deref(),
@@ -88,10 +92,12 @@ fn phase44_frontier_world_spatial_os_power_loss_tear_cold_restore_and_branching(
     assert_eq!(live.tick64, Tick64::new(0, 18));
     assert_eq!(live.active_vm.state(), tick18_state.as_slice());
 
-    // Re-anchor durable checkpoint on Home at tick 18 before simulating power cut mid-write
-    let home_gen = live.set_rollover_clock_position(Tick64::new(0, 18)).unwrap();
+    // Closing #239: `return_home_live()` commits a fresh monotonic DualSuperblock checkpoint
+    // anchored directly on Home so an immediate power-loss tear recovers Home with zero extra step!
+    let home_gen = live.active_superblock_gen().unwrap();
+    assert_eq!(home_gen, branch_gen + 1);
 
-    // 4b. Simulate sudden power loss mid-write while committing tick 19
+    // 4b. Simulate sudden power loss mid-write while committing tick 19 immediately after return_home
     let tear = live.simulate_power_loss_tear_mid_write().unwrap();
     assert_eq!(tear.last_committed_gen, home_gen);
     assert_eq!(tear.last_committed_tick64, Tick64::new(0, 18));
@@ -108,6 +114,7 @@ fn phase44_frontier_world_spatial_os_power_loss_tear_cold_restore_and_branching(
         1_000_000_000,
     )
     .expect("cold restore from torn DualSuperblock must succeed on surviving valid slot");
+    assert_eq!(report.restored_branch, "home");
     assert_eq!(report.restored_tick64, Tick64::new(0, 18));
     assert_eq!(report.restored_state_hash, tick18_hash);
 
@@ -487,4 +494,430 @@ fn phase44_hashlife_dag_real_wrela_state_page_dedup_and_collision_control() {
         fw_8_coll.transition_hits == fw_8_ref.transition_hits
             && fw_8_coll.content_dedup_hits == fw_8_ref.content_dedup_hits
     );
+}
+
+
+#[test]
+fn phase44_archipelago_cow_64_live_wrela_islands_isolation_and_compression() {
+    let mut worker = spawn_oracle_worker();
+
+    // =========================================================================
+    // A. Real compiled `FrontierWorld.Wrela`: 64 live CoW islands across 4
+    //    distinct physical astronomical/hydrological regimes (daylight,
+    //    planetary night, disk-overlap solar eclipse, heavy rain storm).
+    // =========================================================================
+    let fw_path = repo_root().join("cartridges/showcase/FrontierWorld.Wrela");
+    let fw = CompiledWrelaWorld::compile_from_file(&mut worker, &fw_path)
+        .expect("compile FrontierWorld.Wrela");
+    let mut fw_arch = LiveWrelaArchipelago::new(fw.clone(), 64, 64, 1_000_000_000).unwrap();
+
+    // Initial CoW state: 0 private pages across all 64 islands.
+    let fw_init_rep = fw_arch.memory_report();
+    assert_eq!(fw_init_rep.total_private_pages, 0);
+    assert!(fw_init_rep.compression_ratio() > 20.0);
+
+    // Localized intervention on islands 48..64 (adjusting initial sky_vapor[0] / surface_water[0]
+    // while preserving exact water conservation +0 net); island 0 MUST have 0-byte bleed!
+    for id in 48..64 {
+        let sv0 = fw_arch.read_island_field_i32(id, "sky_vapor", 0).unwrap();
+        let sw0 = fw_arch.read_island_field_i32(id, "surface_water", 0).unwrap();
+        fw_arch
+            .write_island_field_i32(id, "sky_vapor", 0, sv0 - 10)
+            .unwrap();
+        fw_arch
+            .write_island_field_i32(id, "surface_water", 0, sw0 + 10)
+            .unwrap();
+    }
+    assert_eq!(
+        fw_arch.islands[0].overlay.private_page_count(),
+        0,
+        "intervening on islands 48..64 must not fault any private CoW page on island 0"
+    );
+    assert_eq!(
+        fw_arch.materialize_island_state(0).unwrap(),
+        fw.init_state_bytes,
+        "zero-telepathy violation: island 0 bytes mutated by interventions on other islands!"
+    );
+
+    // Step ALL 64 live FrontierWorld islands 12 ticks each across 4 real physical regimes:
+    let drive_day: i32 = 4 | (43 << 8) | (180 << 16);
+    let drive_night: i32 = drive_day | (32 << 24);
+    let drive_eclipse: i32 = drive_day | (1 << 30);
+    let drive_storm: i32 = 16 | (43 << 8) | (180 << 16);
+    let regimes = [
+        (0..16usize, drive_day),
+        (16..32usize, drive_night),
+        (32..48usize, drive_eclipse),
+        (48..64usize, drive_storm),
+    ];
+    for (range, drive) in &regimes {
+        let payload = drive.to_le_bytes();
+        for id in range.clone() {
+            fw_arch
+                .step_island(id, 12, Some(("env_drive", &payload)))
+                .unwrap();
+        }
+    }
+
+    // Verify deterministic within-regime parity and cross-regime physical divergence:
+    let h_day = fw_arch.islands[0].state_hash;
+    let h_night = fw_arch.islands[16].state_hash;
+    let h_eclipse = fw_arch.islands[32].state_hash;
+    let h_storm = fw_arch.islands[48].state_hash;
+    for id in 0..16 {
+        assert_eq!(fw_arch.islands[id].state_hash, h_day);
+    }
+    for id in 16..32 {
+        assert_eq!(fw_arch.islands[id].state_hash, h_night);
+    }
+    for id in 32..48 {
+        assert_eq!(fw_arch.islands[id].state_hash, h_eclipse);
+    }
+    for id in 48..64 {
+        assert_eq!(fw_arch.islands[id].state_hash, h_storm);
+    }
+    assert_ne!(h_day, h_night);
+    assert_ne!(h_day, h_eclipse);
+    assert_ne!(h_day, h_storm);
+    assert_ne!(h_night, h_eclipse);
+
+    // Verify physical astronomical causality on live CoW island fields:
+    let ins_day = fw_arch
+        .read_island_field_i32(0, "astro_insolation", 0)
+        .unwrap();
+    let ins_night = fw_arch
+        .read_island_field_i32(16, "astro_insolation", 0)
+        .unwrap();
+    let wood_day = fw_arch.read_island_field_i32(0, "plant_wood", 0).unwrap();
+    let wood_night = fw_arch.read_island_field_i32(16, "plant_wood", 0).unwrap();
+    let wood_eclipse = fw_arch.read_island_field_i32(32, "plant_wood", 0).unwrap();
+    assert_eq!(ins_day, 256);
+    assert_eq!(ins_night, 0);
+    assert!(wood_day > wood_night, "daylight wood ({wood_day}) must exceed night ({wood_night})");
+    assert!(
+        wood_day > wood_eclipse,
+        "daylight wood ({wood_day}) must exceed eclipse ({wood_eclipse})"
+    );
+
+    // Verify 100% bit-exact parity of sampled islands from ALL 4 regimes against brand-new
+    // independent standalone `WrelaInstance`s!
+    let samples = [
+        (0usize, drive_day, false),
+        (16usize, drive_night, false),
+        (32usize, drive_eclipse, false),
+        (48usize, drive_storm, true),
+    ];
+    for (id, drive, intervened) in samples {
+        let mut ref_vm = fw.instantiate(&fw.init_state_bytes).unwrap();
+        if intervened {
+            let sv_off = fw.state_column_i32_offset("sky_vapor", 0).unwrap();
+            let sw_off = fw.state_column_i32_offset("surface_water", 0).unwrap();
+            let sv0 = i32::from_le_bytes(ref_vm.state()[sv_off..sv_off + 4].try_into().unwrap());
+            let sw0 = i32::from_le_bytes(ref_vm.state()[sw_off..sw_off + 4].try_into().unwrap());
+            ref_vm.state_mut()[sv_off..sv_off + 4].copy_from_slice(&(sv0 - 10).to_le_bytes());
+            ref_vm.state_mut()[sw_off..sw_off + 4].copy_from_slice(&(sw0 + 10).to_le_bytes());
+        }
+        let payload = drive.to_le_bytes();
+        for _ in 0..12 {
+            assert!(ref_vm.push_channel("env_drive", &payload).unwrap());
+            ref_vm.step_v2(1_000_000_000).unwrap();
+        }
+        let isl_state = fw_arch.materialize_island_state(id).unwrap();
+        assert_eq!(
+            isl_state.as_slice(),
+            ref_vm.state(),
+            "FrontierWorld CoW island {id} diverged from independent standalone WrelaInstance!"
+        );
+    }
+
+    // Fail-closed unknown island negative control:
+    assert!(matches!(
+        fw_arch.step_island(999, 1, None),
+        Err(SpatialRuntimeError::Archipelago(
+            ArchipelagoError::UnknownIsland(999)
+        ))
+    ));
+
+    let fw_rep = fw_arch.memory_report();
+    assert!(
+        fw_rep.compression_ratio() > 1.5,
+        "expected real CoW compression even with all 64 FrontierWorld islands active, got {:.2}x",
+        fw_rep.compression_ratio()
+    );
+
+    // =========================================================================
+    // B. Real compiled 64x64 `phase40_watershed.Wrela`: 64 live CoW islands
+    //    (112.0 MiB unshared dense state!), localized perturbations across
+    //    islands 1..63, 8 active islands stepped 4 live Wasmtime ticks each,
+    //    0-byte cross-island bleed on untouched island 0, bit-exact parity.
+    // =========================================================================
+    let ws_path = repo_root().join("cartridges/bench_v2/phase40_watershed.Wrela");
+    let ws = CompiledWrelaWorld::compile_from_file(&mut worker, &ws_path)
+        .expect("compile phase40_watershed.Wrela");
+    let mut ws_arch = LiveWrelaArchipelago::new(ws.clone(), 64, 256, 1_000_000_000).unwrap();
+
+    // Perturb islands 1..63 on distinct cells (leaving island 0 completely untouched!)
+    for id in 1..64usize {
+        let cell = (id * 37) % 4096;
+        let w0 = ws_arch.read_island_field_i32(id, "water", cell).unwrap();
+        let h0 = ws_arch.read_island_field_i32(id, "heat", cell).unwrap();
+        ws_arch
+            .write_island_field_i32(id, "water", cell, w0 + (id as i32))
+            .unwrap();
+        ws_arch
+            .write_island_field_i32(id, "heat", cell, h0 + 50)
+            .unwrap();
+    }
+    assert_eq!(ws_arch.islands[0].overlay.private_page_count(), 0);
+    assert_eq!(
+        ws_arch.materialize_island_state(0).unwrap(),
+        ws.init_state_bytes
+    );
+
+    // Step 8 distinct active islands across 4 live Wasmtime ticks each:
+    let active_ws_islands = [1usize, 8, 16, 24, 32, 40, 48, 56];
+    for &id in &active_ws_islands {
+        ws_arch.step_island(id, 4, None).unwrap();
+    }
+
+    // Island 0 MUST remain bit-for-bit untouched with 0 private CoW pages!
+    assert_eq!(ws_arch.islands[0].overlay.private_page_count(), 0);
+    assert_eq!(
+        ws_arch.materialize_island_state(0).unwrap(),
+        ws.init_state_bytes,
+        "zero-telepathy violation on 64x64 watershed island 0!"
+    );
+
+    // Verify 100% bit-exact parity of active islands 1 and 32 against independent standalone VMs:
+    for &id in &[1usize, 32usize] {
+        let cell = (id * 37) % 4096;
+        let mut ref_vm = ws.instantiate(&ws.init_state_bytes).unwrap();
+        let w_off = ws.state_column_i32_offset("water", cell).unwrap();
+        let h_off = ws.state_column_i32_offset("heat", cell).unwrap();
+        let w0 = i32::from_le_bytes(ref_vm.state()[w_off..w_off + 4].try_into().unwrap());
+        let h0 = i32::from_le_bytes(ref_vm.state()[h_off..h_off + 4].try_into().unwrap());
+        ref_vm.state_mut()[w_off..w_off + 4].copy_from_slice(&(w0 + (id as i32)).to_le_bytes());
+        ref_vm.state_mut()[h_off..h_off + 4].copy_from_slice(&(h0 + 50).to_le_bytes());
+        for _ in 0..4 {
+            ref_vm.step_v2(1_000_000_000).unwrap();
+        }
+        let isl_state = ws_arch.materialize_island_state(id).unwrap();
+        assert_eq!(
+            isl_state.as_slice(),
+            ref_vm.state(),
+            "phase40_watershed CoW island {id} diverged from independent standalone WrelaInstance!"
+        );
+    }
+    assert_ne!(
+        ws_arch.islands[1].state_hash,
+        ws_arch.islands[32].state_hash
+    );
+
+    let ws_rep = ws_arch.memory_report();
+    assert!(
+        ws_rep.compression_ratio() > 5.0,
+        "expected >5x CoW compression on 64-island 112 MiB watershed, got {:.2}x",
+        ws_rep.compression_ratio()
+    );
+
+    for (tag, rep) in [
+        ("FrontierWorld(64/64_active_12t)", &fw_rep),
+        ("phase40_watershed(64_isl_8_active_4t)", &ws_rep),
+    ] {
+        println!(
+            "[PHASE44-LIVE-ARCHIPELAGO-COW] {} islands={} state_B={} | dense_mb={:.2} actual_mb={:.2} (base_mb={:.2} priv_mb={:.2} idx_kb={:.1}) | compression={:.2}x | shared_pages={} priv_pages={}",
+            tag,
+            rep.host_report.num_islands,
+            rep.state_bytes_per_island,
+            rep.host_report.unshared_dense_bytes as f64 / (1024.0 * 1024.0),
+            rep.host_report.total_actual_bytes as f64 / (1024.0 * 1024.0),
+            rep.host_report.shared_base_bytes as f64 / (1024.0 * 1024.0),
+            rep.host_report.total_private_cow_bytes as f64 / (1024.0 * 1024.0),
+            rep.host_report.total_index_overhead_bytes as f64 / 1024.0,
+            rep.compression_ratio(),
+            rep.total_shared_pages,
+            rep.total_private_pages
+        );
+    }
+}
+
+#[test]
+fn phase44_parareal_live_wrela_convergence_mid_horizon_shock_and_collision_control() {
+    let mut worker = spawn_oracle_worker();
+    let fw_path = repo_root().join("cartridges/showcase/FrontierWorld.Wrela");
+    let fw = CompiledWrelaWorld::compile_from_file(&mut worker, &fw_path)
+        .expect("compile FrontierWorld.Wrela");
+
+    let drive_day: i32 = 4 | (43 << 8) | (180 << 16);
+    let drive_night_shock: i32 = 12 | (43 << 8) | (180 << 16) | (32 << 24);
+    let make_inputs = |n: usize, shock_from: Option<usize>| -> Vec<WrelaTickInput> {
+        (0..n)
+            .map(|t| {
+                let drv = match shock_from {
+                    Some(s) if t >= s => drive_night_shock,
+                    _ => drive_day,
+                };
+                WrelaTickInput {
+                    tick_index: t,
+                    channel_push: Some(("env_drive".to_string(), drv.to_le_bytes().to_vec())),
+                }
+            })
+            .collect()
+    };
+
+    let day_64 = make_inputs(64, None);
+    let shock_64 = make_inputs(64, Some(20));
+    let warm_baseline_64 =
+        LiveWrelaPararealSystem::record_warm_baseline(&fw, &day_64, 1_000_000_000).unwrap();
+
+    // Independent uninterrupted standalone Wasmtime references (unshocked vs shocked at tick 20):
+    let run_standalone_ref = |inputs: &[WrelaTickInput]| -> Vec<u8> {
+        let mut vm = fw.instantiate(&fw.init_state_bytes).unwrap();
+        for inp in inputs {
+            if let Some((ch, bytes)) = &inp.channel_push {
+                assert!(vm.push_channel(ch, bytes).unwrap());
+            }
+            vm.step_v2(1_000_000_000).unwrap();
+        }
+        vm.state().to_vec()
+    };
+    let standalone_day_64 = run_standalone_ref(&day_64);
+    let standalone_shock_64 = run_standalone_ref(&shock_64);
+    assert_ne!(
+        standalone_day_64, standalone_shock_64,
+        "mid-horizon night+storm shock at tick 20 must physically alter FrontierWorld state"
+    );
+
+    let cfg_64 = PararealConfig {
+        window_size: 8,
+        max_windows: 8,
+        max_iterations: 16,
+        num_threads: 4,
+        adaptive_backoff: false,
+        disable_serial_fallback: true,
+        force_hash_collision: false,
+    };
+
+    // 1. Naive `ClockAdvanceOnly` coarse predictor (64 ticks, W=8, 4 threads) -> BIT-EXACT!
+    let sys_naive =
+        LiveWrelaPararealSystem::new(fw.clone(), 1_000_000_000, WrelaCoarsePredictor::ClockAdvanceOnly);
+    let rep_naive = run_live_wrela_parareal(&sys_naive, &day_64, cfg_64.clone()).unwrap();
+    assert!(rep_naive.bit_exact_state && rep_naive.bit_exact_events && rep_naive.bit_exact_stop);
+    assert_eq!(rep_naive.metrics.serial_fallback_ticks, 0);
+    assert_eq!(rep_naive.final_state_hash, fnv1a_64(&standalone_day_64));
+
+    // 2. Corrupted `AdversarialCorruptByte` coarse predictor -> STILL 100% BIT-EXACT!
+    let water_off = fw.state_column_i32_offset("surface_water", 0).unwrap();
+    let sys_corrupt = LiveWrelaPararealSystem::new(
+        fw.clone(),
+        1_000_000_000,
+        WrelaCoarsePredictor::AdversarialCorruptByte {
+            byte_offset: water_off,
+            xor_mask: 0x5A,
+        },
+    );
+    let rep_corrupt = run_live_wrela_parareal(&sys_corrupt, &day_64, cfg_64.clone()).unwrap();
+    assert!(rep_corrupt.bit_exact_state && rep_corrupt.bit_exact_events && rep_corrupt.bit_exact_stop);
+    assert_eq!(rep_corrupt.metrics.serial_fallback_ticks, 0);
+    assert_eq!(rep_corrupt.final_state_hash, fnv1a_64(&standalone_day_64));
+
+    // 3. `WarmBaselineTrajectory` + Mid-Horizon Shock at tick 20:
+    //    Pre-shock windows 1 & 2 accept speculatively; boundary 24 rejects unshocked baseline,
+    //    rolls back suffix windows 3..7, and re-converges 100% BIT-EXACT to shocked serial!
+    let sys_shock =
+        LiveWrelaPararealSystem::new(fw.clone(), 1_000_000_000, warm_baseline_64.clone());
+    let rep_shock = run_live_wrela_parareal(&sys_shock, &shock_64, cfg_64.clone()).unwrap();
+    assert!(rep_shock.bit_exact_state && rep_shock.bit_exact_events && rep_shock.bit_exact_stop);
+    assert_eq!(rep_shock.metrics.serial_fallback_ticks, 0);
+    assert!(
+        rep_shock.metrics.speculative_windows_accepted >= 2,
+        "pre-shock windows 1 & 2 should accept speculatively, got {}",
+        rep_shock.metrics.speculative_windows_accepted
+    );
+    assert!(
+        rep_shock.metrics.speculative_windows_rolled_back >= 5,
+        "mid-horizon shock at tick 20 must roll back post-shock windows 3..7, got {}",
+        rep_shock.metrics.speculative_windows_rolled_back
+    );
+    assert_eq!(rep_shock.final_state_hash, fnv1a_64(&standalone_shock_64));
+    assert_ne!(rep_shock.final_state_hash, fnv1a_64(&standalone_day_64));
+
+    // 4. Forced hash-collision negative control (`force_hash_collision = true`):
+    //    Proves exact 65,536-byte structural `Eq` catches EVERY forced boundary hash collision!
+    let mut cfg_coll = cfg_64.clone();
+    cfg_coll.force_hash_collision = true;
+    let rep_coll = run_live_wrela_parareal(&sys_shock, &shock_64, cfg_coll).unwrap();
+    assert!(rep_coll.bit_exact_state && rep_coll.bit_exact_events && rep_coll.bit_exact_stop);
+    assert!(
+        rep_coll.metrics.hash_collisions_caught > 0,
+        "forced hash collision control must catch real structural mismatches on 65 KB FrontierWorld state"
+    );
+    assert_eq!(rep_coll.final_state_hash, fnv1a_64(&standalone_shock_64));
+
+    // 5. Real `.Wrela` S6 `FirstStop` early-stop rollback control (stop as soon as plant_wood[0] >= 8):
+    let wood_off = fw.state_column_i32_offset("plant_wood", 0).unwrap();
+    let sys_stop = LiveWrelaPararealSystem::new(fw.clone(), 1_000_000_000, warm_baseline_64)
+        .with_first_stop_rule(WrelaFirstStopRule {
+            byte_offset: wood_off,
+            threshold_ge: 8,
+            reason: "wood_threshold_reached".to_string(),
+        });
+    let rep_stop = run_live_wrela_parareal(&sys_stop, &day_64, cfg_64).unwrap();
+    assert!(rep_stop.bit_exact_state && rep_stop.bit_exact_events && rep_stop.bit_exact_stop);
+    assert!(
+        rep_stop.stop_event.is_some(),
+        "plant_wood[0] >= 8 FirstStop must fire within 64 daylight ticks"
+    );
+    assert!(
+        rep_stop.metrics.early_stop_rollbacks > 0
+            && rep_stop.metrics.speculative_windows_rolled_back > 0,
+        "FirstStop inside an early window must roll back speculative suffix windows"
+    );
+
+    // 6. Steady-state warm parallel sweep (256 ticks = 8 x 32-tick windows across 4 threads):
+    //    Verifies 1-iteration parallel convergence on real compiled FrontierWorld.Wrela and
+    //    reports honest measured wall-clock speedup (no inflation!).
+    let day_256 = make_inputs(256, None);
+    let warm_256 =
+        LiveWrelaPararealSystem::record_warm_baseline(&fw, &day_256, 1_000_000_000).unwrap();
+    let sys_warm_256 = LiveWrelaPararealSystem::new(fw.clone(), 1_000_000_000, warm_256);
+    let cfg_256 = PararealConfig {
+        window_size: 32,
+        max_windows: 8,
+        max_iterations: 8,
+        num_threads: 4,
+        adaptive_backoff: false,
+        disable_serial_fallback: true,
+        force_hash_collision: false,
+    };
+    let rep_warm_256 = run_live_wrela_parareal(&sys_warm_256, &day_256, cfg_256).unwrap();
+    assert!(rep_warm_256.bit_exact_state && rep_warm_256.bit_exact_events && rep_warm_256.bit_exact_stop);
+    assert_eq!(rep_warm_256.metrics.iterations, 1);
+    assert_eq!(rep_warm_256.metrics.speculative_windows_accepted, 7);
+    assert_eq!(rep_warm_256.metrics.speculative_windows_rolled_back, 0);
+
+    for (label, rep) in [
+        ("ClockAdvanceOnly(64t,W=8,4T)", &rep_naive),
+        ("AdversarialCorrupt(64t,W=8,4T)", &rep_corrupt),
+        ("WarmBaseline+Shock@20(64t,W=8,4T)", &rep_shock),
+        ("ForcedHashCollision(64t,W=8,4T)", &rep_coll),
+        ("FirstStop_wood>=8(64t,W=8,4T)", &rep_stop),
+        ("WarmSteadyState(256t,W=32,4T)", &rep_warm_256),
+    ] {
+        println!(
+            "[PHASE44-LIVE-PARAREAL] {} iters={} fine_steps={} accepted={} rolled_back={} coll_caught={} early_stops={} | serial_us={} parareal_us={} speedup={:.2}x | bit_exact={} hash={:#x}",
+            label,
+            rep.metrics.iterations,
+            rep.metrics.fine_steps_executed,
+            rep.metrics.speculative_windows_accepted,
+            rep.metrics.speculative_windows_rolled_back,
+            rep.metrics.hash_collisions_caught,
+            rep.metrics.early_stop_rollbacks,
+            rep.serial_us,
+            rep.parareal_us,
+            rep.speedup,
+            rep.bit_exact_state && rep.bit_exact_events && rep.bit_exact_stop,
+            rep.final_state_hash
+        );
+    }
 }
