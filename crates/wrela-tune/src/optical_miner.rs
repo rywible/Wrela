@@ -720,7 +720,8 @@ mod tests {
     #[test]
     fn integer_optical_tt_ste_refinement_and_honest_fallback_certification() {
         let mut fit = Cross::new(&mut Product).fit(1, 29).unwrap();
-        let eval_keys: Vec<(Ray, Sample)> = (0..32)
+        // Cover all 6 axes across {28, 29} (64 rays total, toggling key[5] in {28, 29}).
+        let eval_keys: Vec<(Ray, Sample)> = (0..64)
             .map(|n| {
                 let k = std::array::from_fn(|d| 28 + ((n >> d) & 1) as u8);
                 (k, Product.sample(k).unwrap())
@@ -732,20 +733,36 @@ mod tests {
             let err = (0..RANK).map(|j| (target[j] - pred[j]).abs()).max().unwrap();
             assert!(err <= 2, "integer OpticalTT error {err} exceeded 2 LSB");
         }
-        // Corrupt one terminal-core weight slightly, refine via integer STE, and verify
-        // validation error improves or stays bounded.
+        // Corrupt ACTIVE terminal-core weights actually read by eval_keys (bins 28 & 29 of core 5).
         let last_start = BINS * RANK + (DIM - 2) * BINS * RANK * RANK;
-        let orig = fit.cores[last_start];
-        fit.cores[last_start] = orig.saturating_sub(2);
-        let (before_val, after_val) = fit
-            .refine_integer_ste(&eval_keys[..16], &eval_keys[16..], 8)
-            .unwrap();
-        assert!(after_val <= before_val);
+        let mut corrupted = 0usize;
+        for bin in [28usize, 29usize] {
+            for i in 0..RANK {
+                for j in 0..RANK {
+                    let idx = last_start + (bin * RANK + i) * RANK + j;
+                    if fit.cores[idx] != 0 {
+                        fit.cores[idx] = fit.cores[idx].saturating_sub(6);
+                        corrupted += 1;
+                    }
+                }
+            }
+        }
+        assert!(corrupted > 0, "expected non-zero active weights in bins 28..=29");
+
+        // Split into disjoint train (even indices) and validation (odd indices), both reading bins 28 & 29.
+        let train: Vec<_> = eval_keys.iter().step_by(2).copied().collect();
+        let val: Vec<_> = eval_keys.iter().skip(1).step_by(2).copied().collect();
+        let (before_val, after_val) = fit.refine_integer_ste(&train, &val, 16).unwrap();
+        assert!(before_val > 0, "active corruption must produce non-zero validation error");
+        assert!(
+            after_val < before_val,
+            "integer STE refinement must strictly reduce disjoint validation error ({after_val} !< {before_val})"
+        );
 
         // Certify with an injected extreme outlier (+500) -> MUST be counted as exact fallback!
-        let mut eval_with_outlier = eval_keys[16..].to_vec();
+        let mut eval_with_outlier = val.clone();
         eval_with_outlier[0].1[0] += 500;
-        let bundle = fit.certify_bundle(&eval_with_outlier, 2, 8).unwrap();
+        let bundle = fit.certify_bundle(&eval_with_outlier, 2, 16).unwrap();
         assert_eq!(bundle.core_bytes, CORE_BYTES);
         assert_eq!(bundle.fallback_count, 1, "uncertified outlier must fall back to exact");
         assert_eq!(bundle.certified_count + bundle.fallback_count, eval_with_outlier.len());

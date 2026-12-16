@@ -539,15 +539,22 @@ fn phase41_ssm_jepa_prior_ab_certification_and_blind_controls_cpu_gpu() {
     assert_eq!(iso.metadata["settlement"]["paid"], true);
 
     // 2. Paired A/B run on all 6 execution paths (CPU + GPU):
-    //    Agent 1 = arm_ssm_jepa (A_q15 = 28672), Agent 2 = arm_tabula_rasa (A_q15 = 0).
+    //    Agent 1 = arm_ssm_jepa (A_q15 = 16384, unit-DC B = 16384),
+    //    Agent 2 = arm_tabula_rasa (same online SSM + EMA + residual adapter + predictor,
+    //              uncalibrated neutral init without Stage-0 prior).
     //    Both share identical Body__schema == 0, initial pose (0,0,0), and world laws;
-    //    assert their 24D Sense__sensorium packets are BIT-IDENTICAL at every tick!
+    //    assert their 24D Sense__sensorium packets are BIT-IDENTICAL at every tick, AND
+    //    assert arm_tabula_rasa actively adapts online (non-zero SSM, residual, EMA, pred)!
     let mut huber_jepa = 0i32;
     let mut huber_tabula = 0i32;
     let mut cert1 = 0i32;
     let mut spread1 = 0i32;
     let mut p1_1 = 0i32;
     let mut p16_1 = 0i32;
+    let mut tabula_h = 0i32;
+    let mut tabula_res = 0i32;
+    let mut tabula_p1 = 0i32;
+    let mut tabula_xi = 0i32;
     let rep = programs
         .compare(&mut w, &live, 8, &mut gpu, |tick, world| {
             assert_zero_mj_drift(world, 4)?;
@@ -563,6 +570,10 @@ fn phase41_ssm_jepa_prior_ab_certification_and_blind_controls_cpu_gpu() {
                 spread1 = world.read_field("spread_witness", 1)?;
                 p1_1 = world.read_field("pred_z1", 1)?;
                 p16_1 = world.read_field("pred_z16", 1)?;
+                tabula_h = world.read_field("Mind__ssm_h", 2)?;
+                tabula_res = world.read_field("res_w_q12", 2)?;
+                tabula_p1 = world.read_field("pred_z1", 2)?;
+                tabula_xi = world.read_field("ema_xi", 2)?;
             }
             Ok(())
         })
@@ -571,18 +582,22 @@ fn phase41_ssm_jepa_prior_ab_certification_and_blind_controls_cpu_gpu() {
     assert_eq!(cert1, 1, "certified zero-text prior must validate");
     assert!(spread1 > 0, "encoder must not collapse to constant latent");
     assert_ne!(p1_1, p16_1, "multi-horizon latent predictions (k=1 vs k=16) must diverge");
+    assert_ne!(tabula_h, 0, "arm_tabula_rasa must actively update SSM state online");
+    assert_ne!(tabula_res, 0, "arm_tabula_rasa must actively adapt residual weight online");
+    assert_ne!(tabula_p1, 0, "arm_tabula_rasa must actively produce online latent predictions");
+    assert_ne!(tabula_xi, 0, "arm_tabula_rasa must actively update EMA target encoder");
     assert!(
         huber_jepa < huber_tabula,
-        "arm_ssm_jepa ({huber_jepa}) must beat arm_tabula_rasa ({huber_tabula}) on identical sensorium stream"
+        "arm_ssm_jepa ({huber_jepa}) must beat live online arm_tabula_rasa ({huber_tabula}) on identical sensorium stream"
     );
 
     // 3. Runtime negative controls inside BlanketScope:
-    //    (a) out-of-range A_q15 = 32701 rejected (cert_valid == 0 -> falls back to eff_a=0),
-    //    (b) text-contaminated prior (prior_text_tokens = 1) rejected (cert_valid == 0).
+    //    (a) out-of-range A_q15 = 32701 rejected (cert_valid == 0 -> exact fallback to tabula rasa),
+    //    (b) text-contaminated prior (prior_text_tokens = 1) rejected (cert_valid == 0 -> fallback).
     for (label, needle, repl) in [
         (
             "out_of_range_a_q15",
-            "field prior_a_q15[Agent] : i32 = at(1, 28672) @mind;",
+            "field prior_a_q15[Agent] : i32 = at(1, 16384) @mind;",
             "field prior_a_q15[Agent] : i32 = at(1, 32701) @mind;",
         ),
         (
@@ -595,7 +610,7 @@ fn phase41_ssm_jepa_prior_ab_certification_and_blind_controls_cpu_gpu() {
         assert_ne!(mut_src, JEPA_AB);
         let linked = link_jepa(&mut w, &mut_src);
         let mut world = World::load(&mut w, &linked).unwrap();
-        world.cross_check(2).unwrap();
+        world.cross_check(4).unwrap();
         assert_eq!(
             world.read_field::<i32>("cert_valid", 1).unwrap(),
             0,
@@ -603,8 +618,13 @@ fn phase41_ssm_jepa_prior_ab_certification_and_blind_controls_cpu_gpu() {
         );
         assert_eq!(
             world.read_field::<i32>("Mind__ssm_h", 1).unwrap(),
-            0,
-            "{label}: rejected prior leaked into SSM state"
+            world.read_field::<i32>("Mind__ssm_h", 2).unwrap(),
+            "{label}: rejected prior leaked instead of falling back cleanly to tabula rasa"
+        );
+        assert_eq!(
+            world.read_field::<i32>("cum_huber", 1).unwrap(),
+            world.read_field::<i32>("cum_huber", 2).unwrap(),
+            "{label}: rejected prior altered loss vs tabula rasa fallback"
         );
     }
 
@@ -659,8 +679,8 @@ fn phase41_ssm_jepa_prior_ab_certification_and_blind_controls_cpu_gpu() {
                 "field arm_mode[Agent] : i32 = at(2, 1) @mind;",
             )
             .replace(
-                "field prior_a_q15[Agent] : i32 = at(1, 28672) @mind;",
-                "field prior_a_q15[Agent] : i32 = at(2, 28672) @mind;",
+                "field prior_a_q15[Agent] : i32 = at(1, 16384) @mind;",
+                "field prior_a_q15[Agent] : i32 = at(2, 16384) @mind;",
             )
             .replace(
                 "dynamics sense",
