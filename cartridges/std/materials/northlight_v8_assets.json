@@ -1,0 +1,290 @@
+{
+  "externalScans": [
+    {
+      "asset": "boulder_01",
+      "bin_sha256": "7f5b06503d62bd95bfe9c6b8a354a5cc8ff04a4d271a8cf87a3e3125db4232d7",
+      "diffuse_sha256": "c38f0e918f6dc16b8d386ba3cdd89805c78320c119a1ceec85856f82b09a65b8",
+      "gltf_sha256": "51487934db898b4c24072780a451e34eca5c02e3ada24a62bbc600bbc4019e92",
+      "license": "CC0-1.0",
+      "roughness_sha256": "c57187c5746b6be913fa53846cb44ff78743e7ca5000f131c9627b99563c2b87",
+      "source_triangles": 66122,
+      "source_url": "https://polyhaven.com/a/boulder_01",
+      "source_vertices": 67042
+    },
+    {
+      "asset": "stone_01",
+      "bin_sha256": "ad037d15be3619be6aa3ddb144d450aea43b5efb66b670ba756272bf839418e3",
+      "diffuse_sha256": "c3171a6108bf1b3656b4a3576b329065d7acf6e337506a9e1a15511300c8fc88",
+      "gltf_sha256": "e06d59972ef910acde1cc64f9450ddb9c12dcd052031bc9982a7c46e108f6111",
+      "license": "CC0-1.0",
+      "roughness_sha256": "1cb342823b2883e9885bf7bfe0ed12cd897d2f99a49d3c25b5e2c8f30f38263e",
+      "source_triangles": 53520,
+      "source_url": "https://polyhaven.com/a/stone_01",
+      "source_vertices": 27888
+    },
+    {
+      "asset": "rock_moss_set_01",
+      "bin_sha256": "de8360e6175879aaf02c171911069cf5f1852547f9ca7f10e440085dbcc3315e",
+      "diffuse_sha256": "40cea65d8aa4ee73a93b04af19963834d061eee9779c3fc2c1cba76eef812ccc",
+      "gltf_sha256": "c36675aca9c6b2be7785c2534cf413b03ec82a5a2a5407a2b1c0cdb0346c9727",
+      "license": "CC0-1.0",
+      "roughness_sha256": "4d6ec46623abd8e2cdb855f59c7ce31873ad61b36b60e4de579e9e776a497c6b",
+      "source_triangles": 11000,
+      "source_url": "https://polyhaven.com/a/rock_moss_set_01",
+      "source_vertices": 6078
+    },
+    {
+      "asset": "fern_02",
+      "bin_sha256": "fe1abb762bcbbc7ad9e86925c8080437a62add257d9280e9142fdc85c226e64c",
+      "diffuse_sha256": "a828a6e7b4c01c826911e2eac4b3afc7457dab7b3b392a31c681ed88b7d50029",
+      "gltf_sha256": "33974295ee19670af4877705fc7d91f33f42d6302f0d44a625e072271223031f",
+      "license": "CC0-1.0",
+      "roughness_sha256": "ebfb5d76ce9cbdaec20bcd22dce9b755f0b1b8650ef29ca13555e3e6961025d7",
+      "source_triangles": 2384,
+      "source_url": "https://polyhaven.com/a/fern_02",
+      "source_vertices": 1660
+    },
+    {
+      "asset": "root_cluster_01",
+      "bin_sha256": "8f91654c0b72edf978082e8edf97bf3f0cde72027a8a4d8d5e6c1b84231b5f93",
+      "diffuse_sha256": "3f4dbb0864982d228d37ee283125b8f8eb442b019fa5469249b332cb7b9d6d62",
+      "gltf_sha256": "b9060cfe2c1db4326428a0bf834e8409a99988082c8e5465cb09738d72117463",
+      "license": "CC0-1.0",
+      "roughness_sha256": "493dde9d58cd89366af63277148bcdfef50e3df9167ce965742eecd111cbd798",
+      "source_triangles": 225261,
+      "source_url": "https://polyhaven.com/a/root_cluster_01",
+      "source_vertices": 117551
+    },
+    {
+      "asset": "dry_branches_medium_01",
+      "bin_sha256": "969da1e8cbb2d8201e7fa0fc0dac5b19ef354b32c3d8c62dd9faa7cb3833d8ca",
+      "diffuse_sha256": "1fbaf810a9ca29d2faf0a179834e8dce10cf4854bafe13f63af111030b3ec660",
+      "gltf_sha256": "23f328ded9be1e151ccd7994b303c70221551544c4857a71474c1c01a14b8a22",
+      "license": "CC0-1.0",
+      "roughness_sha256": "6d1ba6f4763d2815301a15bf62eaf68c345cecafb107e2681d12f26fbc657f5a",
+      "source_triangles": 5616,
+      "source_url": "https://polyhaven.com/a/dry_branches_medium_01",
+      "source_vertices": 3641
+    }
+  ],
+  "license": "CC0-1.0",
+  "liveValleyTick": 5140,
+  "schema": "wrela.northlight.v8.assets.v1",
+  "wbvh2": {
+    "bank0Root": 0,
+    "bank1Root": 819,
+    "bricks": 0,
+    "bytes": 1853496,
+    "capsules": 112,
+    "ecologyStats": {
+      "conifer_duff_mats": 95,
+      "current_sorted_cobbles": 310,
+      "effective_leaves_fronds": 113806,
+      "effective_triangles": 815958,
+      "eroded_cutbanks": 5,
+      "fallen_nurse_logs": 7,
+      "granite_boulders_outcrops": 72,
+      "grass_blocked_by_canopy_duff": 276,
+      "nurse_log_and_gap_saplings": 29,
+      "old_growth_firs": 68,
+      "old_growth_spruces": 77,
+      "open_meadow_sedge_carpets": 241,
+      "riparian_alders": 41,
+      "river_logjams": 6,
+      "second_growth_spruces": 40,
+      "simulated_years": 300,
+      "simulation_epochs": 60,
+      "standing_snags": 19,
+      "sword_ferns": 112,
+      "total_standing_trees": 245,
+      "understory_shrubs": 108
+    },
+    "flatTris": 3740,
+    "insts": 1214,
+    "magic": "WBV2",
+    "nodes": 13208,
+    "outwardWindingEnforced": true,
+    "path": ".wrela-assets/northlight_v8.wbvh2",
+    "prims": 20077,
+    "sha256": "54dc206a5b767a6509e63f9c57935aa7239be763b6f3529c84ad79238daa6b95",
+    "smoothAux": 16225,
+    "smoothTris": 16225,
+    "stepCap": 1024,
+    "studyStats": {
+      "desk_planks": 8,
+      "lamp_gooseneck_rings": 28,
+      "lamp_shade_segs": 48,
+      "patio_slabs": 18,
+      "smooth_study_prims": 9140,
+      "study_prims": 9141,
+      "terrace_boulders": 4
+    },
+    "version": 2,
+    "words": 463374
+  },
+  "wpbr1": {
+    "bytes": 16777248,
+    "calibratedV8": true,
+    "magic": "WPB1",
+    "path": ".wrela-assets/northlight_v8.wpbr1",
+    "planesPerSlot": 2,
+    "sha256": "c55278f5181f9c64c0c4ae22b6bcafc3176be5a9333edf91f177f12f39b9cf19",
+    "slotCount": 8,
+    "surfaces": [
+      {
+        "aoSha256": "ac8bd46cc731cb9e7d1eda9d39a1fbc5b48a08c5c0f5dd114adaf5a6dad2f6b1",
+        "asset": "slab_tiles",
+        "diffuseSha256": "e92e60c242e6de1c758419ff04eae005524a09ca0ea4e574fd911586a35e796c",
+        "dispSha256": "6feeeaf5861810297b551e300a305e0df73513cf917623f83fd289398c5709cd",
+        "license": "CC0-1.0",
+        "meanAo": 208,
+        "meanRgb": [
+          46,
+          48,
+          52
+        ],
+        "meanRoughness": 107,
+        "normalSha256": "5b22a5800d9ecf607c9287cb2b7cb2fc845d76101b407829dbfe72f0a6307705",
+        "roughSha256": "e0d0d17112b36d233a7ba5e72171638f840e0abc5a25fdfd0d9eedcab961dcf0",
+        "slot": 0,
+        "slotName": "slab_tiles",
+        "sourceUrl": "https://polyhaven.com/a/slab_tiles"
+      },
+      {
+        "aoSha256": "caa0a5fe3213863b2fd350a868d953c22da3de91f7252b6d0b2fb65b524b5e0c",
+        "asset": "oak_wood_planks",
+        "diffuseSha256": "f715ed3e4346e94f971ef8dd61221ff6cc774886c20f65381e01e1dc0bb0a634",
+        "dispSha256": "ddcf07081436d60c855bd21b530e7e7a3b7e4a84d77a748325149cc2df05ef39",
+        "license": "CC0-1.0",
+        "meanAo": 237,
+        "meanRgb": [
+          131,
+          89,
+          54
+        ],
+        "meanRoughness": 97,
+        "normalSha256": "b4272cb2818f8f33f2620a2dc093c962f34920e9d485a4e132eb6d69de1ba950",
+        "roughSha256": "10ced559145df3c537bf1ccef6dc767ef6c47e134c21a9650bab261fa95ecacf",
+        "slot": 1,
+        "slotName": "oak_wood_planks",
+        "sourceUrl": "https://polyhaven.com/a/oak_wood_planks"
+      },
+      {
+        "aoSha256": "cc1b712e48a36ca0fb4fea614bb14d1adec7db241ed0e95c89259129a090d7ff",
+        "asset": "river_small_rocks",
+        "diffuseSha256": "adbcaae1f1445d5b49797c71ea2c3f43ccaf7b109f933a427f0d0993d1dbbc51",
+        "dispSha256": "6752a6beff2d59fdeb9a62aeb443f01d1c7549e8f3a7196980695b183402713c",
+        "license": "CC0-1.0",
+        "meanAo": 184,
+        "meanRgb": [
+          119,
+          108,
+          98
+        ],
+        "meanRoughness": 213,
+        "normalSha256": "983f99bd61cdcdeb3d2ebe0cbba851fd58f249d38f9e76a25084a558ee56e8e6",
+        "roughSha256": "c5cd1953e559339c588f01d21509eff8894cd49f03da193b1dbb3161483a8113",
+        "slot": 2,
+        "slotName": "river_small_rocks",
+        "sourceUrl": "https://polyhaven.com/a/river_small_rocks"
+      },
+      {
+        "aoSha256": "69ba65c91ff79830bc4f382cbae53194ddf690e4814bb227a12a756a3ee00194",
+        "asset": "moss_wood",
+        "diffuseSha256": "758a9720d29ca030d505fac0f8fdd90db172882ff149d8ea730c11d57c98924c",
+        "dispSha256": "707e5967aa35859ad4ebad807ff4492a98d01315e4712c572a110dadaf3b184f",
+        "license": "CC0-1.0",
+        "meanAo": 217,
+        "meanRgb": [
+          70,
+          82,
+          38
+        ],
+        "meanRoughness": 138,
+        "normalSha256": "008a7f7c7b76f9200bf623418b8d350cd81c42e107e9afed01d1102f176d8797",
+        "roughSha256": "5f42eec5345db9efa7b10c7c5915f008cb2f0464edba481e4fa62e9bb10f6371",
+        "slot": 3,
+        "slotName": "moss_wood",
+        "sourceUrl": "https://polyhaven.com/a/moss_wood"
+      },
+      {
+        "aoSha256": "f3572613f143ca84885f4b4e03332d9a8723420c740a12750ab538fad7f39552",
+        "asset": "bark_brown_02",
+        "diffuseSha256": "920fa0bed0c9d78c1d530e99795113afd532d7db746de440f4a85d7c83ed0f1a",
+        "dispSha256": "03a771fd43038257bffc2ebdd12e5599ebba8a30ffae2ed4774c05e4bbab4e45",
+        "license": "CC0-1.0",
+        "meanAo": 149,
+        "meanRgb": [
+          74,
+          66,
+          48
+        ],
+        "meanRoughness": 229,
+        "normalSha256": "0d5e691e8ad8bcd093a3587887fda2a6b4a948b5708a4f256f7919584c6eb857",
+        "roughSha256": "68125592de36e15bae7aa6db85c4d135aeb7e5653199ba226483a70f6d69837d",
+        "slot": 4,
+        "slotName": "conifer_bark",
+        "sourceUrl": "https://polyhaven.com/a/bark_brown_02"
+      },
+      {
+        "aoSha256": "35049236b288d4b7be8b4132255c1b293043ff59d25e88737177ab3eabcb98fe",
+        "asset": "lichen_rock",
+        "diffuseSha256": "780128a5757920a7e30c50042e8975e8333ef4ae5809b30bb5be6a2f9fec3ec5",
+        "dispSha256": "4f92597a03fc305931e58bcb362744efc0e54cda0a45fad6f4eeab3483b4d814",
+        "license": "CC0-1.0",
+        "meanAo": 229,
+        "meanRgb": [
+          69,
+          57,
+          47
+        ],
+        "meanRoughness": 203,
+        "normalSha256": "a3510a296030a1e312ef589a872ae416f2d23203a7b7c0c9e3646e8109c6a61c",
+        "roughSha256": "13a12b95d951f6fa4407d210fc97244274ff73583b60208eff651f3779c01a2e",
+        "slot": 5,
+        "slotName": "granite_rock",
+        "sourceUrl": "https://polyhaven.com/a/lichen_rock"
+      },
+      {
+        "aoSha256": "d948c7578a122fdb592d9fda5de01746a9f567e0f2981bc7f89d3358422d0ad1",
+        "asset": "forest_ground_04",
+        "diffuseSha256": "50a4dda30875020c64385261aa7e00e2155b592302fa6794165f58fae73cbd2c",
+        "dispSha256": "fe78a817ebc14f3b8fc58afa165661fcaa831a5141b85205cae797d955359979",
+        "license": "CC0-1.0",
+        "meanAo": 219,
+        "meanRgb": [
+          82,
+          61,
+          37
+        ],
+        "meanRoughness": 216,
+        "normalSha256": "9c3a0200e02ce40edffbbf9f5f623ef08ea9b1b7812b556182ec978f88887151",
+        "roughSha256": "89d4d50395eb92824a64132c4bc8a5a09009071e0b325ab66dc3104c7a3090ed",
+        "slot": 6,
+        "slotName": "meadow_grass_soil",
+        "sourceUrl": "https://polyhaven.com/a/forest_ground_04"
+      },
+      {
+        "aoSha256": "f4fc614d45f7413f3ea8d4c35c08f3fe573a882dfea6e13b5425023305cc1d02",
+        "asset": "dark_wood",
+        "diffuseSha256": "d68da31655bf47024af893156a6a01a6c95bb60f55d97e2dc9bdd47be320e5b5",
+        "dispSha256": "c8f29c28468c4b7bfc6b9347d8a91e61dace39364271971dff18989bf18245b7",
+        "license": "CC0-1.0",
+        "meanAo": 245,
+        "meanRgb": [
+          93,
+          42,
+          24
+        ],
+        "meanRoughness": 159,
+        "normalSha256": "c42541f1bda0a14b39f120c24407eeba699af8ac85b371c7cef98ffd7d7b13bf",
+        "roughSha256": "47ea12dbf649109b02eaa164dde9732a74e839957f29ad0ec7f5266b575d1835",
+        "slot": 7,
+        "slotName": "cedar_slats",
+        "sourceUrl": "https://polyhaven.com/a/dark_wood"
+      }
+    ],
+    "tileSide": 512,
+    "version": 1
+  }
+}

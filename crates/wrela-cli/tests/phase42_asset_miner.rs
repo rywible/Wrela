@@ -2070,3 +2070,181 @@ fn phase42_m9_northlight_v7_wbvh2_smooth_normals_and_wpbr1_atlas_verify() {
     assert!(validate_wpbr1(&bad_wp).is_err());
     assert!(validate_wpbr1(&wp_off[..wp_off.len() - 1]).is_err());
 }
+
+#[test]
+fn phase42_m10_northlight_v8_300yr_forest_history_and_calibrated_pbr_verify() {
+    use wrela_tune::micro_geo_exporter::{normalize_q12_int, unpack_n_q9};
+    use wrela_tune::northlight_v7_assets::{
+        sample_offline_full_valley_cells, validate_wbvh2, validate_wpbr1, wbvh2_occluded,
+        wbvh2_trace_with_steps_bvhcode_parity, wpbr1_tex_bilerp_rgba, WBVH2_STEP_CAP,
+        WBVH2_VERSION, WPBR1_SLOT_NAMES, WPBR1_VERSION,
+    };
+    use wrela_tune::northlight_v8_assets::{
+        build_northlight_v8_wbvh2, build_offline_calibrated_v8_wpbr1_atlas, V8MaterialId,
+    };
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let manifest_path = root.join("cartridges/std/materials/northlight_v8_assets.json");
+    let manifest_txt = std::fs::read_to_string(&manifest_path)
+        .unwrap_or_else(|e| panic!("missing checked M10 receipt {}: {e}", manifest_path.display()));
+    let manifest: serde_json::Value =
+        serde_json::from_str(&manifest_txt).expect("parse northlight_v8_assets.json");
+
+    // 1. Audit checked CC0-1.0 M10 provenance receipt (`northlight_v8_assets.json`)
+    assert_eq!(manifest["schema"], "wrela.northlight.v8.assets.v1");
+    assert_eq!(manifest["license"], "CC0-1.0");
+    assert_eq!(manifest["liveValleyTick"], 5140);
+
+    let wb = &manifest["wbvh2"];
+    assert_eq!(wb["magic"], "WBV2");
+    assert_eq!(wb["version"], WBVH2_VERSION);
+    assert_eq!(wb["stepCap"], WBVH2_STEP_CAP);
+    assert_eq!(wb["outwardWindingEnforced"], true);
+    assert_eq!(wb["sha256"].as_str().unwrap().len(), 64);
+    assert!(wb["smoothTris"].as_u64().unwrap() >= 12_000);
+    assert!(wb["bank0Root"].as_i64().unwrap() >= 0);
+    assert!(wb["bank1Root"].as_i64().unwrap() >= 0);
+
+    let eco = &wb["ecologyStats"];
+    assert_eq!(eco["simulated_years"], 300);
+    assert_eq!(eco["simulation_epochs"], 60);
+    assert!(eco["total_standing_trees"].as_u64().unwrap() >= 180);
+    assert!(eco["old_growth_spruces"].as_u64().unwrap() >= 20);
+    assert!(eco["old_growth_firs"].as_u64().unwrap() >= 20);
+    assert!(eco["standing_snags"].as_u64().unwrap() >= 5);
+    assert!(eco["fallen_nurse_logs"].as_u64().unwrap() >= 6);
+    assert!(eco["nurse_log_and_gap_saplings"].as_u64().unwrap() >= 18);
+    assert!(eco["understory_shrubs"].as_u64().unwrap() >= 40);
+    assert!(eco["conifer_duff_mats"].as_u64().unwrap() >= 40);
+    assert!(eco["grass_blocked_by_canopy_duff"].as_u64().unwrap() >= 10);
+
+    let st = &wb["studyStats"];
+    assert_eq!(st["patio_slabs"], 18);
+    assert_eq!(st["desk_planks"], 8);
+    assert!(st["lamp_gooseneck_rings"].as_u64().unwrap() >= 24);
+    assert!(st["lamp_shade_segs"].as_u64().unwrap() >= 48);
+    assert_eq!(st["terrace_boulders"], 4);
+
+    let ext_scans = manifest["externalScans"].as_array().unwrap();
+    assert_eq!(ext_scans.len(), 6);
+    for sc in ext_scans {
+        assert_eq!(sc["license"], "CC0-1.0");
+        assert!(sc["source_url"].as_str().unwrap().starts_with("https://polyhaven.com/a/"));
+        assert_eq!(sc["gltf_sha256"].as_str().unwrap().len(), 64);
+        assert_eq!(sc["bin_sha256"].as_str().unwrap().len(), 64);
+    }
+
+    let wp = &manifest["wpbr1"];
+    assert_eq!(wp["magic"], "WPB1");
+    assert_eq!(wp["version"], WPBR1_VERSION);
+    assert_eq!(wp["calibratedV8"], true);
+    assert_eq!(wp["slotCount"], WPBR1_SLOT_NAMES.len());
+    assert_eq!(wp["tileSide"], 512);
+    assert_eq!(wp["bytes"], 32 + 8 * 512 * 512 * 2 * 4);
+    let pbr_surfs = wp["surfaces"].as_array().unwrap();
+    assert_eq!(pbr_surfs.len(), 8);
+    // Slot 0 calibrated wet charcoal slate must NOT have warm orange mean RGB!
+    let s0_rgb = pbr_surfs[0]["meanRgb"].as_array().unwrap();
+    let s0_r = s0_rgb[0].as_i64().unwrap();
+    let s0_b = s0_rgb[2].as_i64().unwrap();
+    assert!(s0_r <= s0_b + 4 && s0_r <= 72, "slot 0 slate mean RGB too warm/bright: {s0_rgb:?}");
+
+    // 2. When exported `.wrela-assets/northlight_v8.{wbvh2,wpbr1}` exist on disk, verify exact SHA-256
+    //    AND strict `BvhCode.lean:261` single-sided backface-culling parity across Bank 0 & Bank 1!
+    let wbvh2_bin = root.join(".wrela-assets/northlight_v8.wbvh2");
+    let wpbr1_bin = root.join(".wrela-assets/northlight_v8.wpbr1");
+    if wbvh2_bin.exists() && wpbr1_bin.exists() {
+        let wb_bytes = std::fs::read(&wbvh2_bin).expect("read northlight_v8.wbvh2");
+        assert_eq!(sha256_hex(&wb_bytes), wb["sha256"].as_str().unwrap());
+        let wb_words: Vec<i32> = wb_bytes
+            .chunks_exact(4)
+            .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        let wb_audit = validate_wbvh2(&wb_words).expect("on-disk northlight_v8.wbvh2 invalid");
+        assert_eq!(wb_audit.smooth_tri_prims, wb_audit.smooth_count);
+
+        let mut b0_hits = 0usize;
+        let mut b0_max_tlas = 0usize;
+        let mut b0_max_blas = 0usize;
+        for gy in -8..=8 {
+            for gx in -14..=14 {
+                let d = normalize_q12_int(gx * 160, gy * 110 - 160, 4096);
+                let (h, ts, bs) = wbvh2_trace_with_steps_bvhcode_parity(
+                    &wb_words, 0, 0, 380, 1200, d[0], d[1], d[2], 38_400,
+                );
+                b0_max_tlas = b0_max_tlas.max(ts);
+                b0_max_blas = b0_max_blas.max(bs);
+                if h[0] >= 0 {
+                    b0_hits += 1;
+                    assert_eq!(
+                        wbvh2_occluded(&wb_words, 0, 0, 380, 1200, d[0], d[1], d[2], h[0] + 4),
+                        1
+                    );
+                }
+            }
+        }
+        assert!(b0_hits >= 140, "expected dense 300-yr valley hits on Bank 0, got {b0_hits}");
+        assert!(b0_max_tlas < WBVH2_STEP_CAP && b0_max_blas < WBVH2_STEP_CAP);
+
+        for &(label, target, expected_mat) in &[
+            ("lamp_turned_base", [-172, 198, 178], V8MaterialId::StudyBrass as i32),
+            ("lamp_curved_gooseneck", [-178, 290, 184], V8MaterialId::StudyBrass as i32),
+            ("lamp_emerald_shade", [-138, 318, 196], V8MaterialId::StudyLampShade as i32),
+            ("lamp_diffuser", [-138, 294, 229], V8MaterialId::StudyLampDiffuser as i32),
+            ("astrolabe_pedestal", [128, 209, 287], V8MaterialId::StudyBrass as i32),
+            ("astrolabe_amber_core", [128, 252, 287], V8MaterialId::StudyAstrolabeGlass as i32),
+            ("oak_desk_plank", [180, 191, 160], V8MaterialId::StudyOakDesk as i32),
+        ] {
+            let d = normalize_q12_int(
+                i64::from(target[0]),
+                i64::from(target[1] - 305),
+                i64::from(target[2] + 140),
+            );
+            let (h, ts, bs) = wbvh2_trace_with_steps_bvhcode_parity(
+                &wb_words, 1, 0, 305, -140, d[0], d[1], d[2], 2048,
+            );
+            assert!(h[0] >= 0, "BvhCode backface parity MISS on {label}");
+            assert!(ts < WBVH2_STEP_CAP && bs < WBVH2_STEP_CAP);
+            assert_eq!(h[3] & 0x3FFF, expected_mat);
+            let n = unpack_n_q9(h[4]);
+            let n2 = n[0] * n[0] + n[1] * n[1] + n[2] * n[2];
+            assert!(n2 > 180_000 && n2 <= 270_000);
+        }
+
+        let wp_bytes = std::fs::read(&wpbr1_bin).expect("read northlight_v8.wpbr1");
+        assert_eq!(sha256_hex(&wp_bytes), wp["sha256"].as_str().unwrap());
+        let wp_words: Vec<u32> = wp_bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        let wp_audit = validate_wpbr1(&wp_words).expect("on-disk northlight_v8.wpbr1 invalid");
+        assert_eq!(wp_audit.slot_count, 8);
+        assert_eq!(wp_audit.tex_dim, 512);
+        // Zero orange grout check directly on on-disk 512x512 slot 0!
+        for ty in (0..512usize).step_by(8) {
+            for tx in (0..512usize).step_by(8) {
+                let w = wp_words[8 + (ty * 512 + tx) * 2];
+                let r = (w & 255) as i32;
+                let b = ((w >> 16) & 255) as i32;
+                assert!(r - b <= 8, "orange grout pixel in on-disk slot 0 at ({tx},{ty}): r={r} b={b}");
+            }
+        }
+        let mut seen = std::collections::HashSet::new();
+        for slot in 0..8i32 {
+            let p0 = wpbr1_tex_bilerp_rgba(&wp_words, slot, 0, 1317, 2941);
+            let p1 = wpbr1_tex_bilerp_rgba(&wp_words, slot, 1, 1317, 2941);
+            assert!(p0 != 0 && p1 != 0 && seen.insert(p0));
+        }
+    }
+
+    // 3. Deterministic offline zero-network CI fallback verification!
+    let offline_cells = sample_offline_full_valley_cells();
+    let offline_v8 = build_northlight_v8_wbvh2(&offline_cells, None, 0x42A1_0008).expect("offline v8");
+    assert_eq!(offline_v8.ecology_stats.simulated_years, 300);
+    assert!(offline_v8.ecology_stats.total_standing_trees >= 180);
+    assert!(offline_v8.ecology_stats.fallen_nurse_logs >= 6);
+    assert!(offline_v8.ecology_stats.grass_blocked_by_canopy_duff >= 10);
+    let (_s, wp_off, wp_off_audit) = build_offline_calibrated_v8_wpbr1_atlas(64).expect("offline v8 WPBR1");
+    assert_eq!(wp_off_audit.slot_count, 8);
+    assert!(validate_wpbr1(&wp_off).is_ok());
+}

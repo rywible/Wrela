@@ -34,6 +34,7 @@ pub mod lightcone;
 pub mod micro_geo_exporter;
 pub mod net_cert;
 pub mod northlight_v7_assets;
+pub mod northlight_v8_assets;
 pub mod optical_miner;
 pub mod photogrammetry_ingest;
 pub mod oracle;
