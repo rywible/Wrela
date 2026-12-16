@@ -1,0 +1,143 @@
+import "std/sensorium_24d.Wrela" as Sense<Agent>;
+import "std/residual_law.Wrela" as Mind<Agent>;
+import "std/games_3d.Wrela" as Games;
+import "std/knowledge.Wrela" as Know;
+
+// Phase 41 sec 4.4.3 & E8: Procedural 2D WaveCanvas Rule-Discovery Booth.
+// Four embodied residents inside isolated booths strictly separated by BlanketScope:
+//   - Agent 0: unoccluded 4x4 Lights-Out + Rule-90 linear/quadratic WaveCanvas rule
+//              (exact discovery in stage 0, 0 counterexamples, 0/256 held-out misses)
+//   - Agent 1: unoccluded degree-3 nonlinear WaveCanvas rule
+//              (refuted on stage 1 triples, refined in stage 2, 0/256 held-out misses)
+//   - Agent 2: unoccluded Rule-110 high-degree CA WaveCanvas rule
+//              (honestly overflows 8-term sparse bank and reports nonzero misses)
+//   - Agent 3: blind stone-wall occluded control (Know__glyph_emit_8d emits 0 regardless
+//              of hidden generator rule mutation; zero telepathy into BlanketScope!)
+//
+// Every physical booth probe pays 2 mJ (1 mJ optical scan + 1 mJ slate press) from
+// conserved energy_reserve into heat_mj (0 mJ drift; 0 energy stalls free search).
+world ArcWaveCanvasBooth {
+  index Agent = fin(4);
+  clock fast = @1x;
+
+  field canvas_frame[Agent] : i32 = 0 @world;
+  field energy_reserve[Agent] : i32 = 1024 @world;
+  field heat_mj[Agent] : i32 = 0 @world;
+  field paid_probes[Agent] : i32 = 0 @world;
+  field initialized[Agent] : i32 = 0 @world;
+  field init_energy[Agent] : i32 = 0 @world;
+
+  // Test-overridable world-side knobs (NEVER visible inside BlanketScope policy!).
+  step secret_rule_mut() -> i32 { 0 }
+  step occlude_agent3() -> i32 { 1 }
+  step initial_energy() -> i32 { 1024 }
+
+  // World-side hidden 2D WaveCanvas rule generator (8-bit input probe x -> 8-bit frame byte).
+  step booth_generator(id: i32, x: i32) -> i32 {
+    let u = x & 1;
+    let v = (x >> 2) & 1;
+    let w = (x >> 7) & 1;
+    // Lights-Out 4x4 response on top-left corner from input bits + Rule 90 linear CA step
+    let lo_mask = Games__lights_out_step(x & 15, u, v, 1);
+    let ca90 = Games__ca_row_step(x & 15, 90, 1);
+    let linear_canvas = (ca90 ^ ((lo_mask & 15) << 2) ^ 37) & 255;
+    if id == 0 {
+      linear_canvas
+    } else {
+      if id == 1 {
+        // Degree-3 nonlinear composition (cubic interaction term u*v*w*77 triggers stage 1 refutation)
+        let deg2 = 53 ^ (u * 99) ^ (v * 17) ^ (w * 201) ^ (u * v * 42) ^ (v * w * 151);
+        (deg2 ^ (u * v * w * 77)) & 255
+      } else {
+        if id == 2 {
+          // Rule 110 high-degree cellular automaton (exceeds 8 sparse Boolean terms)
+          Games__ca_row_step(x & 255, 110, 1) & 255
+        } else {
+          // Agent 3 hidden booth: flips completely when secret_rule_mut() != 0!
+          if secret_rule_mut() == 0 {
+            linear_canvas
+          } else {
+            (linear_canvas ^ 170 ^ (u * v * 93)) & 255
+          }
+        }
+      }
+    }
+  }
+
+  // World-side physical booth rendering, energy payment, and LOS-gated sensorium delivery.
+  dynamics booth_observe @fast (locality: 0, rewind: none) {
+    for a: Agent {
+      let id = to_i32(a);
+      let start = initialized[a] == 0;
+      let res_in = if start { initial_energy() } else { energy_reserve[a] };
+      let ht_in = if start { 0 } else { heat_mj[a] };
+      let can_pay = res_in >= 2;
+      let cost = if can_pay { 2 } else { 0 };
+      let probe_in = Mind__switches[a] & 255;
+      let frame = if can_pay { booth_generator(id, probe_in) } else { 0 };
+      let occ = if id == 3 { occlude_agent3() } else { 0 };
+      // Optical WaveCanvas observation strictly gated by zoom=1, cheb=2 <= 4, !is_occluded!
+      let visible_frame = if can_pay {
+        Know__glyph_emit_8d(frame, 1, 2, 0, 0, occ)
+      } else { 0 };
+      let valid_bit = if can_pay { 1 } else { 0 };
+
+      store energy_reserve[a] = res_in - cost;
+      store heat_mj[a] = ht_in + cost;
+      store paid_probes[a] = paid_probes[a] + valid_bit;
+      store init_energy[a] = if start { res_in } else { init_energy[a] };
+      store initialized[a] = 1;
+      store canvas_frame[a] = frame;
+      store Sense__sensorium[a] = pack24(
+        lo16(visible_frame), 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, lo16(valid_bit), 0,
+        0, 0, 0, 0, 0, 0, 0, 0
+      );
+    }
+  }
+
+  // Strictly isolated BlanketScope learner: reads ONLY Sense__sensorium[a] and private @mind state.
+  // Never observes agent ID, hidden generator, booth_occluded, or canvas_frame!
+  dynamics policy @fast blanket(a) (locality: 0, rewind: none) {
+    for a: Agent {
+      let pkt = Sense__sensorium[a];
+      let valid = lane24(pkt, 14) != 0;
+      let observed = lane24(pkt, 0) & 255;
+      let x = Mind__pending[a];
+      let cur_stage = Mind__stage[a];
+      let bank = Mind__terms[a];
+      let residual = observed ^ Mind__forecast[a];
+      let fit = valid && (cur_stage == 0 || (cur_stage == 2 && Mind__refuted[a] != 0));
+      let add = fit && residual != 0;
+      let full = lane8_i32(bank, 7) != 0;
+      let updated = if add && !full { Mind__extend(bank, x, residual) } else { bank };
+      let advance = valid && (
+        (cur_stage == 0 && x == 192) ||
+        ((cur_stage == 1 || cur_stage == 2) && x == 224) ||
+        (cur_stage == 3 && x == 255)
+      );
+      let next = if valid { Mind__next_probe(cur_stage, x) } else { x };
+
+      store Mind__terms[a] = updated;
+      store Mind__overflow[a] = if add && full { 1 } else { Mind__overflow[a] };
+      store Mind__refuted[a] = Mind__refuted[a] + (if valid && cur_stage == 1 && residual != 0 { 1 } else { 0 });
+      store Mind__misses[a] = Mind__misses[a] + (if valid && cur_stage == 3 && residual != 0 { 1 } else { 0 });
+      store Mind__stage[a] = if advance { cur_stage + 1 } else { cur_stage };
+      store Mind__pending[a] = next;
+      store Mind__forecast[a] = Mind__evaluate(updated, next);
+      store Mind__switches[a] = next;
+    }
+  }
+
+  law booth_energy_closed @fast {
+    reduce(+, 0, for a: Agent => (energy_reserve[a] + heat_mj[a]) - init_energy[a]) == 0;
+  }
+
+  law booth_nonneg @fast {
+    reduce(+, 0, for a: Agent => if energy_reserve[a] < 0 || heat_mj[a] < 0 { 1 } else { 0 }) == 0;
+  }
+
+  probe booth_refuted { reduce(+, 0, for a: Agent => Mind__refuted[a]); }
+  probe booth_misses { reduce(+, 0, for a: Agent => Mind__misses[a]); }
+  probe booth_overflow { reduce(+, 0, for a: Agent => Mind__overflow[a]); }
+}
