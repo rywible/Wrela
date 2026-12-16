@@ -4,3 +4,5 @@
 *.ilean
 *.DS_Store
 __pycache__/
+.wrela-checkpoints/
+*.wmind

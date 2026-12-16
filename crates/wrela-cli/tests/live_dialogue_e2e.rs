@@ -846,3 +846,196 @@ fn pluggable_dialogue_resident_trait_anti_telepathy_contract() {
     let debug_dump = format!("{turn:?}");
     assert!(!debug_dump.contains("secret_evaluator_only_name"));
 }
+
+#[test]
+fn village_canonical_wmind01_kbank_and_cold_reload_continuation_e2e() {
+    use std::path::{Path, PathBuf};
+    use wrela_cli::wrela_dialogue_world::{
+        default_village_resident_specs, gallery_object_center_mm, CompiledVillageDialogue,
+        VillageMindResident, WrelaDialogueConfig, WrelaVillageSessionBackend,
+    };
+    use wrela_host::real_mind::backbone::MindConfig;
+    use wrela_host::real_mind::RealMindDialogueResident;
+    use wrela_tune::oracle::OracleClient;
+    use wrela_web::dialogue_server::{CheckpointResponse, VillageInfoDto};
+
+    let oracle_path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../spec/.lake/build/bin/wrela-oracle");
+    let client = OracleClient::discover(None)
+        .or_else(|_| OracleClient::discover(Some(&oracle_path)))
+        .expect("discover wrela-oracle");
+    let mut worker = client.spawn_worker().expect("spawn oracle worker");
+    let village_path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../cartridges/showcase/VillageDialogue.Wrela");
+    let compiled =
+        CompiledVillageDialogue::compile_path(&mut worker, &village_path).expect("compile village");
+
+    let specs = default_village_resident_specs();
+    let mut residents_a = Vec::with_capacity(3);
+    for (idx, spec) in specs.iter().enumerate() {
+        let mut r = VillageMindResident::new(
+            spec.resident_id,
+            &spec.name,
+            MindConfig::default_verified(0xBEEF_0000 + idx as u64),
+        );
+        let _ = r.inner.kbank_mut().compile_concept(
+            Some(format!("concept_{}", spec.zone_id)),
+            1,
+            vec![],
+            [idx as i16 * 128; 16],
+        );
+        residents_a.push(r);
+    }
+
+    let tmp_dir: PathBuf = std::env::temp_dir().join(format!(
+        "wrela_live_village_cold_reload_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    let cfg = WrelaDialogueConfig {
+        wall_present: true,
+        soundproof_wall: false,
+        energy_override_mj: None,
+    };
+    let backend_a = WrelaVillageSessionBackend::new(&compiled, cfg, residents_a, None)
+        .expect("backend_a");
+    let server_a =
+        DialogueSessionServer::start("127.0.0.1:0", Box::new(backend_a)).expect("server_a");
+    let addr_a = server_a.local_addr();
+
+    // 1. Teach in courtyard (Hearth & Terrace hear, Alcove behind stone partition does NOT).
+    let obj0 = gallery_object_center_mm(0);
+    let teach0 = serde_json::json!({ "text": "dark stone", "point_target_mm": obj0 }).to_string();
+    let (st, raw_t0) = http_call(addr_a, "POST", "/api/talk", Some(&teach0));
+    assert_eq!(st, 200);
+    let t0: TalkResponse = serde_json::from_str(&raw_t0).unwrap();
+    assert_eq!(t0.speaker_energy_ledger.drift_mj, 0);
+    assert_eq!(t0.resident_outcomes[0].acoustic_arrival.received_tokens.len(), 2);
+    assert_eq!(t0.resident_outcomes[1].acoustic_arrival.received_tokens.len(), 2);
+    assert_eq!(t0.resident_outcomes[2].acoustic_arrival.received_tokens.len(), 0);
+
+    // 2. Walk to Library Alcove & teach Agent 2; sleep all 3 residents.
+    let (st, _) = http_call(
+        addr_a,
+        "POST",
+        "/api/move",
+        Some(r#"{"position_mm":[-9000,8000,1000]}"#),
+    );
+    assert_eq!(st, 200);
+    let obj1 = gallery_object_center_mm(1);
+    let teach1 = serde_json::json!({ "text": "warm amber", "point_target_mm": obj1 }).to_string();
+    let (st, raw_t1) = http_call(addr_a, "POST", "/api/talk", Some(&teach1));
+    assert_eq!(st, 200);
+    let t1: TalkResponse = serde_json::from_str(&raw_t1).unwrap();
+    assert_eq!(t1.resident_outcomes[2].acoustic_arrival.received_tokens.len(), 2);
+
+    let (st, _) = http_call(addr_a, "POST", "/api/sleep", Some(r#"{"ticks":1}"#));
+    assert_eq!(st, 200);
+
+    // 3. Verify GET /api/village surfaces KBank concepts without leaking private weights.
+    let (st, raw_v) = http_call(addr_a, "GET", "/api/village", None);
+    assert_eq!(st, 200);
+    assert!(!raw_v.contains("w_lm_head"));
+    let v_a: VillageInfoDto = serde_json::from_str(&raw_v).unwrap();
+    assert_eq!(v_a.checkpoints.len(), 3);
+    for (idx, c) in v_a.checkpoints.iter().enumerate() {
+        assert_eq!(c.kbank_active_concepts, 1);
+        assert_eq!(c.kbank_concepts.len(), 1);
+        assert_eq!(c.kbank_concepts[0].label, format!("concept_{}", specs[idx].zone_id));
+    }
+
+    // 4. Save all 3 canonical WMIND01 checkpoints to tmp_dir, verify direct real_mind load,
+    //    capture a silent query from server_a, then SHUT DOWN server_a completely!
+    let save_req = serde_json::json!({ "dir": tmp_dir.display().to_string() }).to_string();
+    let (st, raw_save) = http_call(addr_a, "POST", "/api/checkpoint/save", Some(&save_req));
+    assert_eq!(st, 200, "save failed: {raw_save}");
+    let saved: CheckpointResponse = serde_json::from_str(&raw_save).unwrap();
+    for spec in &specs {
+        let p = tmp_dir.join(&spec.checkpoint_filename);
+        let (direct_loaded, direct_name) =
+            RealMindDialogueResident::load_wmind_file(&p).expect("direct real_mind WMIND01 load");
+        assert_eq!(direct_loaded.resident_id(), spec.resident_id);
+        assert_eq!(direct_name, spec.name);
+        assert_eq!(direct_loaded.kbank().active_concepts(), 1);
+    }
+
+    // Move back to courtyard on server_a and capture silent pointing query (zero weight updates).
+    let (st, _) = http_call(
+        addr_a,
+        "POST",
+        "/api/move",
+        Some(r#"{"position_mm":[0,8000,0]}"#),
+    );
+    assert_eq!(st, 200);
+    let q0_req = serde_json::json!({ "text": "", "point_target_mm": obj0 }).to_string();
+    let (st, raw_qa) = http_call(addr_a, "POST", "/api/talk", Some(&q0_req));
+    assert_eq!(st, 200);
+    let qa: TalkResponse = serde_json::from_str(&raw_qa).unwrap();
+    server_a.shutdown();
+
+    // 5. Cold-start a brand-new server_b from tmp_dir ONLY (zero teaching!) and verify
+    //    bit-exact hashes, KBank telemetry, and identical silent pointing continuation!
+    let fresh_residents_b: Vec<VillageMindResident> = specs
+        .iter()
+        .map(|spec| {
+            VillageMindResident::new(
+                spec.resident_id,
+                &spec.name,
+                MindConfig::default_verified(0xDEAD_0000 + u64::from(spec.resident_id)),
+            )
+        })
+        .collect();
+    let backend_b =
+        WrelaVillageSessionBackend::new(&compiled, cfg, fresh_residents_b, Some(tmp_dir.clone()))
+            .expect("cold reload backend_b");
+    let server_b =
+        DialogueSessionServer::start("127.0.0.1:0", Box::new(backend_b)).expect("server_b");
+    let addr_b = server_b.local_addr();
+
+    let (st, raw_vb) = http_call(addr_b, "GET", "/api/village", None);
+    assert_eq!(st, 200);
+    let v_b: VillageInfoDto = serde_json::from_str(&raw_vb).unwrap();
+    for idx in 0..3 {
+        assert!(v_b.checkpoints[idx].loaded_from_disk);
+        assert_eq!(
+            v_b.checkpoints[idx].state_hash_hex,
+            saved.checkpoints[idx].state_hash_hex
+        );
+        assert_eq!(
+            v_b.checkpoints[idx].kbank_concepts,
+            saved.checkpoints[idx].kbank_concepts
+        );
+    }
+
+    let (st, raw_qb) = http_call(addr_b, "POST", "/api/talk", Some(&q0_req));
+    assert_eq!(st, 200);
+    let qb: TalkResponse = serde_json::from_str(&raw_qb).unwrap();
+    for idx in 0..3 {
+        assert_eq!(
+            qb.resident_outcomes[idx].response_transcript,
+            qa.resident_outcomes[idx].response_transcript,
+            "cold-reloaded resident {idx} must continue bit-identically"
+        );
+    }
+    // Occluded Alcove behind stone partition gets zero silent pointing recall from courtyard!
+    assert_eq!(qb.resident_outcomes[2].response_transcript, "");
+    server_b.shutdown();
+
+    // 6. Negative control: 1-bit tamper on saved WMIND01 file MUST fail closed on reload!
+    let p0 = tmp_dir.join(&specs[0].checkpoint_filename);
+    let mut raw_bytes = std::fs::read(&p0).expect("read p0");
+    let mid = raw_bytes.len() / 2;
+    raw_bytes[mid] ^= 0x01;
+    std::fs::write(&p0, &raw_bytes).expect("write tampered p0");
+    let mut r0 = VillageMindResident::new(0, "hearth_keeper", MindConfig::default_verified(1));
+    let err = r0
+        .load_from_file(&p0)
+        .expect_err("1-bit tampered WMIND01 file must fail closed");
+    assert!(
+        err.to_ascii_lowercase().contains("crc"),
+        "expected CRC32 failure, got: {err}"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

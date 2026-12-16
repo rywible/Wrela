@@ -31,29 +31,18 @@ use wrela_host::dialogue_channel::{
     PerceivedPointing, PhonemeToken, PhysicalSensoryTurn, ReceivedAcousticToken,
     ResidentObservableTelemetry, ResidentResponse, SleepConsolidationReport, SpeakerPose,
     UtteranceEnergyCost, Vec3Mm, DEFAULT_TOKEN_INTENSITY_MJ, MAX_POINTING_RANGE_MM,
-    MAX_UTTERANCE_TOKENS, TOKEN_ARTICULATION_HEAT_MJ, UTTERANCE_INIT_HEAT_MJ,
+    TOKEN_ARTICULATION_HEAT_MJ, UTTERANCE_INIT_HEAT_MJ,
 };
-use wrela_host::real_mind::backbone::{
-    clamp_i16, is_valid_2e8_point, E8Expert, E8QuantizedMatrix, MindAccounting, MindConfig,
-    PureIntBackbone, SsmMoeLayer, GRID_CELLS, GRID_COLORS, MAX_POS_LEN, MAX_UTT_LEN,
-    S4_DECAY_MAX_Q15, SENSORY_FLAT_DIM, SENSORY_GRID_DIM, SENSORY_POINT_DIM, SENSORY_PROPRIO_DIM,
-    SENSORY_RAY_DIM,
-};
-use wrela_host::real_mind::episodic_memory::{
-    EpisodicSemanticMemory, MemorySlot, ReplayEpisode, ReplayTarget, ReplayTick, NUM_LSH_BITS,
-    NUM_LSH_BUCKETS,
-};
-use wrela_host::real_mind::eprop_bptt::{EPropEligibility, LayerMomentum, SleepBpttState};
-use wrela_host::real_mind::grounding_world::{TOK_BOS, TOK_EOS};
-use wrela_host::real_mind::{BlanketEnforcedResident, SensoryPacket};
+use wrela_host::real_mind::backbone::{MindAccounting, MindConfig};
+use wrela_host::real_mind::RealMindDialogueResident;
 use wrela_host::{CartridgeManifest, WrelaHost, WrelaInstance};
 use wrela_tune::oracle::{Operation, OracleWorker};
 use wrela_tune::world::World;
 use wrela_web::dialogue_server::{
     AcousticArrivalDto, ApiError, ChatterRequest, ChatterResponse, CheckpointRequest,
-    CheckpointResponse, DialogueSessionBackend, EnergyLedgerDto, ListenerPointingLosDto,
-    LookRequest, LookResponse, MoveRequest, MoveResponse, OpaqueWallDto, PointRequest,
-    PointResponse, PointingHitDto, ReceivedTokenDto, ResidentCheckpointSummaryDto,
+    CheckpointResponse, DialogueSessionBackend, EnergyLedgerDto, KBankConceptSummaryDto,
+    ListenerPointingLosDto, LookRequest, LookResponse, MoveRequest, MoveResponse, OpaqueWallDto,
+    PointRequest, PointResponse, PointingHitDto, ReceivedTokenDto, ResidentCheckpointSummaryDto,
     ResidentExchangeDto, ResidentPublicStateDto, ResidentTalkOutcomeDto, ScrollRequest,
     ScrollResponse, ScrollShelfSummaryDto, SessionStateDto, SleepReportDto, SleepRequest,
     SleepResponse, TalkRequest, TalkResponse, TokenDto, VillageInfoDto, VillageZoneDto,
@@ -864,361 +853,8 @@ impl<R: DialogueResident> DialogueSessionBackend for WrelaDialogueSessionBackend
 }
 
 // ============================================================================
-// Deterministic CRC32-Verified Binary `.wmind` Checkpoint Codec (`WMIND01\0`)
+// Single-Source-of-Truth `WMIND01` + `KBank` + GPU Wrapper (`VillageMindResident`)
 // ============================================================================
-
-/// Magic header for deterministic pure-integer `AgentMindV2` resident checkpoints.
-pub const WMIND_MAGIC: [u8; 8] = *b"WMIND01\0";
-/// Current `.wmind` binary format version.
-pub const WMIND_VERSION: u32 = 1;
-/// Extension tag reserved for `@real-mind` `KBank` concept-library payloads.
-pub const WMIND_EXT_KBANK: [u8; 4] = *b"KBNK";
-
-fn crc32_ieee_int(bytes: &[u8]) -> u32 {
-    let mut crc: u32 = 0xFFFF_FFFF;
-    for &b in bytes {
-        crc ^= u32::from(b);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-        }
-    }
-    !crc
-}
-
-struct BinWriter {
-    buf: Vec<u8>,
-}
-
-impl BinWriter {
-    fn new() -> Self {
-        Self {
-            buf: Vec::with_capacity(64 * 1024),
-        }
-    }
-
-    fn u8(&mut self, v: u8) {
-        self.buf.push(v);
-    }
-
-    fn u16(&mut self, v: u16) {
-        self.buf.extend_from_slice(&v.to_le_bytes());
-    }
-
-    fn u32(&mut self, v: u32) {
-        self.buf.extend_from_slice(&v.to_le_bytes());
-    }
-
-    fn u64(&mut self, v: u64) {
-        self.buf.extend_from_slice(&v.to_le_bytes());
-    }
-
-    fn i32(&mut self, v: i32) {
-        self.buf.extend_from_slice(&v.to_le_bytes());
-    }
-
-    fn bytes_raw(&mut self, data: &[u8]) {
-        self.buf.extend_from_slice(data);
-    }
-
-    fn bytes_len_prefixed(&mut self, data: &[u8]) {
-        self.u32(data.len() as u32);
-        self.buf.extend_from_slice(data);
-    }
-
-    fn string(&mut self, s: &str) {
-        self.bytes_len_prefixed(s.as_bytes());
-    }
-
-    fn slice_i8(&mut self, s: &[i8]) {
-        self.u32(s.len() as u32);
-        self.buf.reserve(s.len());
-        for &v in s {
-            self.buf.push(v as u8);
-        }
-    }
-
-    fn slice_u16(&mut self, s: &[u16]) {
-        self.u32(s.len() as u32);
-        self.buf.reserve(s.len() * 2);
-        for &v in s {
-            self.buf.extend_from_slice(&v.to_le_bytes());
-        }
-    }
-
-    fn slice_i16(&mut self, s: &[i16]) {
-        self.u32(s.len() as u32);
-        self.buf.reserve(s.len() * 2);
-        for &v in s {
-            self.buf.extend_from_slice(&v.to_le_bytes());
-        }
-    }
-
-    fn slice_i32(&mut self, s: &[i32]) {
-        self.u32(s.len() as u32);
-        self.buf.reserve(s.len() * 4);
-        for &v in s {
-            self.buf.extend_from_slice(&v.to_le_bytes());
-        }
-    }
-
-    fn slice_u64(&mut self, s: &[u64]) {
-        self.u32(s.len() as u32);
-        self.buf.reserve(s.len() * 8);
-        for &v in s {
-            self.buf.extend_from_slice(&v.to_le_bytes());
-        }
-    }
-
-    fn e8_matrix(&mut self, m: &E8QuantizedMatrix) {
-        self.u32(m.rows as u32);
-        self.u32(m.cols as u32);
-        self.slice_i8(&m.q);
-        self.slice_u16(&m.scales);
-        self.slice_i16(&m.master);
-    }
-
-    fn memory_slot(&mut self, slot: &MemorySlot) {
-        self.slice_i16(&slot.key);
-        self.slice_i16(&slot.value);
-        self.i32(slot.salience_q12);
-        self.u64(slot.tick);
-        self.u8(slot.bucket);
-        self.u32(slot.hit_count);
-    }
-
-    fn finish_with_crc32(mut self) -> Vec<u8> {
-        let crc = crc32_ieee_int(&self.buf);
-        self.u32(crc);
-        self.buf
-    }
-}
-
-struct BinReader<'a> {
-    data: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> BinReader<'a> {
-    fn new(data: &'a [u8]) -> Self {
-        Self { data, pos: 0 }
-    }
-
-    fn remaining(&self) -> usize {
-        self.data.len().saturating_sub(self.pos)
-    }
-
-    fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
-        if self.remaining() < n {
-            return Err(format!(
-                "wmind truncated: need {n} bytes at offset {}, remaining {}",
-                self.pos,
-                self.remaining()
-            ));
-        }
-        let s = &self.data[self.pos..self.pos + n];
-        self.pos += n;
-        Ok(s)
-    }
-
-    fn u8(&mut self) -> Result<u8, String> {
-        Ok(self.take(1)?[0])
-    }
-
-    fn u16(&mut self) -> Result<u16, String> {
-        let b = self.take(2)?;
-        Ok(u16::from_le_bytes([b[0], b[1]]))
-    }
-
-    fn u32(&mut self) -> Result<u32, String> {
-        let b = self.take(4)?;
-        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-    }
-
-    fn u64(&mut self) -> Result<u64, String> {
-        let b = self.take(8)?;
-        Ok(u64::from_le_bytes([
-            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
-        ]))
-    }
-
-    fn i32(&mut self) -> Result<i32, String> {
-        let b = self.take(4)?;
-        Ok(i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-    }
-
-    fn bytes_len_prefixed(&mut self, max_len: usize) -> Result<Vec<u8>, String> {
-        let n = self.u32()? as usize;
-        if n > max_len {
-            return Err(format!("wmind byte slice len {n} exceeds limit {max_len}"));
-        }
-        Ok(self.take(n)?.to_vec())
-    }
-
-    fn string(&mut self, max_len: usize) -> Result<String, String> {
-        let b = self.bytes_len_prefixed(max_len)?;
-        String::from_utf8(b).map_err(|e| format!("wmind invalid UTF-8 string: {e}"))
-    }
-
-    fn vec_i8(&mut self, expected: Option<usize>) -> Result<Vec<i8>, String> {
-        let n = self.u32()? as usize;
-        if let Some(exp) = expected {
-            if n != exp {
-                return Err(format!("wmind i8 len mismatch: got {n}, expected {exp}"));
-            }
-        }
-        let raw = self.take(n)?;
-        Ok(raw.iter().map(|&b| b as i8).collect())
-    }
-
-    fn vec_u16(&mut self, expected: Option<usize>) -> Result<Vec<u16>, String> {
-        let n = self.u32()? as usize;
-        if let Some(exp) = expected {
-            if n != exp {
-                return Err(format!("wmind u16 len mismatch: got {n}, expected {exp}"));
-            }
-        }
-        let raw = self.take(n.checked_mul(2).ok_or("u16 size overflow")?)?;
-        let mut out = Vec::with_capacity(n);
-        for ch in raw.chunks_exact(2) {
-            out.push(u16::from_le_bytes([ch[0], ch[1]]));
-        }
-        Ok(out)
-    }
-
-    fn vec_i16(&mut self, expected: Option<usize>) -> Result<Vec<i16>, String> {
-        let n = self.u32()? as usize;
-        if let Some(exp) = expected {
-            if n != exp {
-                return Err(format!("wmind i16 len mismatch: got {n}, expected {exp}"));
-            }
-        }
-        let raw = self.take(n.checked_mul(2).ok_or("i16 size overflow")?)?;
-        let mut out = Vec::with_capacity(n);
-        for ch in raw.chunks_exact(2) {
-            out.push(i16::from_le_bytes([ch[0], ch[1]]));
-        }
-        Ok(out)
-    }
-
-    fn vec_i32(&mut self, expected: Option<usize>) -> Result<Vec<i32>, String> {
-        let n = self.u32()? as usize;
-        if let Some(exp) = expected {
-            if n != exp {
-                return Err(format!("wmind i32 len mismatch: got {n}, expected {exp}"));
-            }
-        }
-        let raw = self.take(n.checked_mul(4).ok_or("i32 size overflow")?)?;
-        let mut out = Vec::with_capacity(n);
-        for ch in raw.chunks_exact(4) {
-            out.push(i32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]));
-        }
-        Ok(out)
-    }
-
-    fn vec_u64(&mut self, expected: Option<usize>) -> Result<Vec<u64>, String> {
-        let n = self.u32()? as usize;
-        if let Some(exp) = expected {
-            if n != exp {
-                return Err(format!("wmind u64 len mismatch: got {n}, expected {exp}"));
-            }
-        }
-        let raw = self.take(n.checked_mul(8).ok_or("u64 size overflow")?)?;
-        let mut out = Vec::with_capacity(n);
-        for ch in raw.chunks_exact(8) {
-            out.push(u64::from_le_bytes([
-                ch[0], ch[1], ch[2], ch[3], ch[4], ch[5], ch[6], ch[7],
-            ]));
-        }
-        Ok(out)
-    }
-
-    fn e8_matrix(&mut self, exp_rows: usize, exp_cols: usize) -> Result<E8QuantizedMatrix, String> {
-        let rows = self.u32()? as usize;
-        let cols = self.u32()? as usize;
-        if rows != exp_rows || cols != exp_cols || cols % 8 != 0 {
-            return Err(format!(
-                "wmind E8 matrix dim mismatch: got {rows}x{cols}, expected {exp_rows}x{exp_cols}"
-            ));
-        }
-        let len = rows * cols;
-        let q = self.vec_i8(Some(len))?;
-        let scales = self.vec_u16(Some(len / 8))?;
-        let master = self.vec_i16(Some(len))?;
-        // Spot-check first & last 2*E8 blocks (plus full validity on small slabs) for corruption.
-        for blk in q.chunks_exact(8) {
-            let arr: [i8; 8] = [
-                blk[0], blk[1], blk[2], blk[3], blk[4], blk[5], blk[6], blk[7],
-            ];
-            if !is_valid_2e8_point(&arr) {
-                return Err("wmind invalid 2*E8 lattice point in quantized matrix".to_string());
-            }
-        }
-        Ok(E8QuantizedMatrix {
-            rows,
-            cols,
-            q,
-            scales,
-            master,
-        })
-    }
-
-    fn memory_slot(&mut self, key_dim: usize, val_dim: usize) -> Result<MemorySlot, String> {
-        let key = self.vec_i16(Some(key_dim))?;
-        let value = self.vec_i16(Some(val_dim))?;
-        let salience_q12 = self.i32()?;
-        let tick = self.u64()?;
-        let bucket = self.u8()?;
-        let hit_count = self.u32()?;
-        if usize::from(bucket) >= NUM_LSH_BUCKETS {
-            return Err(format!("wmind invalid LSH bucket {bucket}"));
-        }
-        Ok(MemorySlot {
-            occupied: true,
-            key,
-            value,
-            salience_q12,
-            tick,
-            bucket,
-            hit_count,
-        })
-    }
-}
-
-fn sleep_bptt_has_nonzero(s: &SleepBpttState) -> bool {
-    let any_nz = |v: &[i32]| v.iter().any(|&x| x != 0);
-    any_nz(&s.m_sens)
-        || any_nz(&s.m_b_sens)
-        || any_nz(&s.m_vel)
-        || any_nz(&s.m_rel_q)
-        || any_nz(&s.m_rel_k)
-        || any_nz(&s.m_rel_out)
-        || any_nz(&s.m_evid)
-        || any_nz(&s.m_evid_gain)
-        || any_nz(&s.m_tok_embed)
-        || any_nz(&s.m_pos_embed)
-        || any_nz(&s.m_mem_out)
-        || any_nz(&s.m_dec_h)
-        || any_nz(&s.m_dec_tok)
-        || any_nz(&s.m_b_dec)
-        || any_nz(&s.m_lm_head)
-        || any_nz(&s.m_b_lm_head)
-        || any_nz(&s.m_rule_alpha)
-        || any_nz(&s.m_b_rule_alpha)
-        || any_nz(&s.m_spatial_transport)
-        || any_nz(&s.m_color_mix)
-        || any_nz(&s.m_cell_ctx)
-        || any_nz(&s.m_b_cell_ctx)
-        || s.layer_moms.iter().any(|lm| {
-            any_nz(&lm.m_a)
-                || any_nz(&lm.m_b)
-                || any_nz(&lm.m_c)
-                || any_nz(&lm.m_gate)
-                || any_nz(&lm.m_router)
-                || lm.m_expert_up.iter().any(|v| any_nz(v))
-                || lm.m_expert_down.iter().any(|v| any_nz(v))
-        })
-}
 
 /// Deterministic probe vector for 0-LSB GPU VRAM startup / reload certification.
 fn village_probe_x_norm(layer_idx: usize, pair_idx: usize, d_model: usize) -> Vec<i32> {
@@ -1244,34 +880,14 @@ impl Drop for VillageSleepGuard<'_> {
     }
 }
 
-/// Checkpoint-capable, GPU-ready embodied `AgentMindV2` resident for multi-resident live
-/// village dialogue (`wrela dialogue --village`).
-///
-/// Strict scientific invariants:
-/// - Wraps the genuine pure-integer `BlanketEnforcedResident` (`default_verified` 3.25M,
-///   `scale_4m` 4.4M, or `scale_16m` 22.5M) — ZERO hardcoded dialogue templates, ZERO floats,
-///   ZERO English word priors, ZERO `@world` reads!
-/// - Dynamic vocabulary (`16..240`) is learned strictly from physically heard acoustic tokens;
-///   an untrained or acoustically isolated resident emits zero words.
-/// - Supports CRC32-verified deterministic `.wmind` checkpoint save/load (preserving full
-///   backbone weights, recurrent state, episodic+semantic memory, replay buffer, learned
-///   vocabulary, Integer-Muon momentum, and optional `KBank` extension payloads).
-/// - When attached to a hardware `MindGpuEngine` (`--gpu`), executes Top-2 `2*E8` MoE natively
-///   on isolated per-resident VRAM slabs with fail-closed 0-LSB certification on both startup
-///   and checkpoint reload.
+/// Live embodied `AgentMindV2` village resident wrapping the canonical
+/// `wrela_host::real_mind::RealMindDialogueResident` (single-source-of-truth `WMIND01`
+/// persistence + `KBank` concept library) with optional isolated per-resident hardware GPU
+/// `RealMindGpuResident` dispatch and fail-closed 0-LSB certification on startup & reload.
 pub struct VillageMindResident {
     resident_id: u32,
     name: String,
-    pub mind: BlanketEnforcedResident,
-    sym_to_vocab: BTreeMap<u32, u16>,
-    vocab_to_sym: BTreeMap<u16, String>,
-    next_vocab_id: u16,
-    online_lr_q12: i32,
-    observed_seq_len: usize,
-    sleep_cycles: u64,
-    episodes_consolidated: usize,
-    teaching_turns: usize,
-    kbank_blob: Vec<u8>,
+    pub inner: RealMindDialogueResident,
     loaded_from_disk: bool,
     last_checkpoint_path: Option<PathBuf>,
     last_checkpoint_bytes: usize,
@@ -1285,29 +901,20 @@ impl std::fmt::Debug for VillageMindResident {
         f.debug_struct("VillageMindResident")
             .field("resident_id", &self.resident_id)
             .field("name", &self.name)
-            .field("heard_vocab_size", &self.vocab_to_sym.len())
-            .field("teaching_turns", &self.teaching_turns)
-            .field("sleep_cycles", &self.sleep_cycles)
+            .field("heard_vocab_size", &self.inner.heard_vocab_size())
+            .field("teaching_turns", &self.inner.teaching_turns())
+            .field("sleep_cycles", &self.inner.sleep_cycles())
+            .field("kbank_concepts", &self.inner.kbank().active_concepts())
             .finish()
     }
 }
 
 impl VillageMindResident {
     pub fn new(resident_id: u32, name: impl Into<String>, cfg: MindConfig) -> Self {
-        let mind = BlanketEnforcedResident::new(resident_id, cfg, 10_000_000_000);
         Self {
             resident_id,
             name: name.into(),
-            mind,
-            sym_to_vocab: BTreeMap::new(),
-            vocab_to_sym: BTreeMap::new(),
-            next_vocab_id: 16,
-            online_lr_q12: 1536,
-            observed_seq_len: 0,
-            sleep_cycles: 0,
-            episodes_consolidated: 0,
-            teaching_turns: 0,
-            kbank_blob: Vec::new(),
+            inner: RealMindDialogueResident::with_config(resident_id, cfg),
             loaded_from_disk: false,
             last_checkpoint_path: None,
             last_checkpoint_bytes: 0,
@@ -1322,27 +929,19 @@ impl VillageMindResident {
     }
 
     pub fn accounting(&self) -> MindAccounting {
-        self.mind.accounting()
+        self.inner.accounting()
     }
 
     pub fn heard_vocab_size(&self) -> usize {
-        self.vocab_to_sym.len()
+        self.inner.heard_vocab_size()
     }
 
     pub fn teaching_turns(&self) -> usize {
-        self.teaching_turns
+        self.inner.teaching_turns()
     }
 
     pub fn state_hash(&self) -> u64 {
-        self.mind.backbone.state_hash()
-    }
-
-    pub fn kbank_blob(&self) -> &[u8] {
-        &self.kbank_blob
-    }
-
-    pub fn set_kbank_blob(&mut self, blob: Vec<u8>) {
-        self.kbank_blob = blob;
+        self.inner.mind.backbone.state_hash()
     }
 
     pub fn gpu_telemetry(&self) -> Option<GpuDialogueTelemetry> {
@@ -1362,17 +961,30 @@ impl VillageMindResident {
             .unwrap_or(default_path)
             .display()
             .to_string();
+        let kb = self.inner.kbank();
+        let concepts = kb
+            .concept_summaries()
+            .into_iter()
+            .map(|(id, label, strength_q12, reuse_count)| KBankConceptSummaryDto {
+                id,
+                label,
+                strength_q12,
+                reuse_count,
+            })
+            .collect();
         ResidentCheckpointSummaryDto {
             resident_id: self.resident_id,
             resident_name: self.name.clone(),
             path,
             loaded_from_disk: self.loaded_from_disk,
             learned_params: self.accounting().total_learned_params,
-            heard_vocab_size: self.vocab_to_sym.len(),
-            teaching_turns: self.teaching_turns,
-            sleep_cycles: self.sleep_cycles,
+            heard_vocab_size: self.inner.heard_vocab_size(),
+            teaching_turns: self.inner.teaching_turns(),
+            sleep_cycles: self.inner.sleep_cycles(),
             state_hash_hex: format!("{:016x}", self.state_hash()),
-            kbank_bytes: self.kbank_blob.len(),
+            kbank_active_concepts: kb.active_concepts(),
+            kbank_unresolved_tensions: kb.unresolved_tension_count(),
+            kbank_concepts: concepts,
             checkpoint_bytes: self.last_checkpoint_bytes,
         }
     }
@@ -1392,13 +1004,13 @@ impl VillageMindResident {
         let gpu_resident = RealMindGpuResident::from_backbone_shared(
             Arc::clone(&engine),
             self.resident_id,
-            &self.mind.backbone,
+            &self.inner.mind.backbone,
             DEFAULT_GPU_DIALOGUE_MAX_BATCH_TICKS,
         )?;
 
-        let num_layers = self.mind.backbone.layers.len();
+        let num_layers = self.inner.mind.backbone.layers.len();
         for l in 0..num_layers {
-            let b_layer = &self.mind.backbone.layers[l];
+            let b_layer = &self.inner.mind.backbone.layers[l];
             let probe = village_probe_x_norm(l, 0, b_layer.d_model);
             let e0 = l % b_layer.num_experts;
             let e1 = (l + 3) % b_layer.num_experts;
@@ -1455,747 +1067,26 @@ impl VillageMindResident {
 
         let gpu_resident =
             gpu_resident.with_telemetry(Arc::clone(&telemetry), Arc::clone(&in_sleep));
-        self.mind.set_moe_dispatcher(Some(Box::new(gpu_resident)));
+        self.inner.set_moe_dispatcher(Some(Box::new(gpu_resident)));
         self.gpu_engine = Some(engine);
         self.gpu_telemetry = Some(telemetry);
         self.gpu_in_sleep = Some(in_sleep);
         Ok(())
     }
 
-    /// Encode this resident's complete private state into a CRC32-verified `.wmind` v1 binary blob.
+    /// Encode via canonical single-source-of-truth `RealMindDialogueResident::save_wmind_bytes`.
     pub fn encode_checkpoint(&self) -> Vec<u8> {
-        let mut w = BinWriter::new();
-        w.bytes_raw(&WMIND_MAGIC);
-        w.u32(WMIND_VERSION);
-        w.u32(self.resident_id);
-        w.string(&self.name);
-
-        let cfg = self.mind.backbone.cfg;
-        w.u32(cfg.d_model as u32);
-        w.u32(cfg.num_layers as u32);
-        w.u32(cfg.num_experts as u32);
-        w.u32(cfg.d_expert as u32);
-        w.u32(cfg.vocab_size as u32);
-        w.u32(cfg.mem_key_dim as u32);
-        w.u32(cfg.mem_slots as u32);
-        w.u32(cfg.semantic_slots as u32);
-        w.u32(cfg.spatial_bases as u32);
-        w.u64(cfg.seed);
-
-        w.u64(self.mind.energy_budget_mj);
-        w.u64(self.mind.total_energy_spent_mj);
-        w.u64(self.mind.awake_ticks);
-        w.u64(self.mind.sleep_epochs);
-
-        w.i32(self.online_lr_q12);
-        w.u32(self.observed_seq_len as u32);
-        w.u16(self.next_vocab_id);
-        w.u64(self.sleep_cycles);
-        w.u64(self.episodes_consolidated as u64);
-        w.u64(self.teaching_turns as u64);
-
-        // Learned dynamic acoustic vocabulary (strictly physically heard words!).
-        w.u32(self.sym_to_vocab.len() as u32);
-        for (&tok_id, &vid) in &self.sym_to_vocab {
-            let sym = self
-                .vocab_to_sym
-                .get(&vid)
-                .map(|s| s.as_str())
-                .unwrap_or("");
-            w.u32(tok_id);
-            w.u16(vid);
-            w.string(sym);
-        }
-
-        // Full PureIntBackbone weights, E8 quantized slabs + master accumulators, and recurrent state.
-        let bb = &self.mind.backbone;
-        w.slice_i16(&bb.w_sens);
-        w.slice_i16(&bb.b_sens);
-        w.slice_i16(&bb.w_vel);
-        w.slice_i16(&bb.w_rel_q);
-        w.slice_i16(&bb.w_rel_k);
-        w.slice_i16(&bb.w_rel_out);
-        w.slice_i16(&bb.w_evid);
-        w.slice_i16(&bb.w_evid_gain);
-        w.slice_i32(&bb.prev_sensory);
-        w.u8(u8::from(bb.has_prev_sensory));
-        w.u32(bb.episode_tick);
-        w.slice_i32(&bb.spatial_evid_accum);
-
-        w.slice_i16(&bb.tok_embed);
-        w.slice_i16(&bb.pos_embed);
-        w.slice_i16(&bb.w_enc_in);
-        w.slice_i16(&bb.w_enc_rec);
-        w.slice_i32(&bb.a_enc_q15);
-
-        w.u32(bb.layers.len() as u32);
-        for layer in &bb.layers {
-            w.u32(layer.d_model as u32);
-            w.u32(layer.num_experts as u32);
-            w.u32(layer.d_expert as u32);
-            w.slice_i16(&layer.w_a);
-            w.slice_i32(&layer.a_base_q15);
-            w.slice_i16(&layer.w_b);
-            w.slice_i16(&layer.w_c);
-            w.slice_i16(&layer.w_gate);
-            w.slice_i16(&layer.d_skip);
-            w.slice_i16(&layer.b_ssm);
-            w.slice_i32(&layer.h_state);
-            w.slice_i16(&layer.w_router);
-            w.slice_i16(&layer.b_router);
-            w.slice_u64(&layer.expert_dispatch_counts);
-            w.u32(layer.experts.len() as u32);
-            for ex in &layer.experts {
-                w.e8_matrix(&ex.w_up);
-                w.slice_i16(&ex.b_up);
-                w.e8_matrix(&ex.w_down);
-                w.slice_i16(&ex.b_down);
-            }
-        }
-
-        w.slice_i16(&bb.w_mem_q);
-        w.slice_i16(&bb.w_mem_k);
-        w.slice_i16(&bb.w_mem_v);
-        w.slice_i16(&bb.w_mem_out);
-        w.slice_i16(&bb.w_dec_h);
-        w.slice_i16(&bb.w_dec_tok);
-        w.slice_i16(&bb.b_dec);
-        w.slice_i16(&bb.w_lm_head);
-        w.slice_i16(&bb.b_lm_head);
-        w.slice_i16(&bb.w_motor);
-        w.slice_i16(&bb.b_motor);
-        w.slice_i16(&bb.w_rule_alpha);
-        w.slice_i16(&bb.b_rule_alpha);
-        w.slice_i16(&bb.spatial_transport);
-        w.slice_i16(&bb.color_mix);
-        w.slice_i16(&bb.w_cell_ctx);
-        w.slice_i16(&bb.b_cell_ctx);
-        w.slice_u64(&bb.basis_dispatch_counts);
-        w.slice_i32(&bb.basis_balance_bias);
-
-        // Episodic & Semantic Memory (sparse occupied slots + LSH planes + replay episodes).
-        let mem = &self.mind.memory;
-        w.u32(mem.key_dim as u32);
-        w.u32(mem.val_dim as u32);
-        w.u32(mem.episodic_slots.len() as u32);
-        w.u32(mem.semantic_slots.len() as u32);
-        w.u32(mem.max_replay_episodes as u32);
-        w.u64(mem.write_cursor as u64);
-        w.u32(mem.occupied_episodic as u32);
-        w.u32(mem.occupied_semantic as u32);
-        w.u64(mem.total_writes);
-        w.u64(mem.total_reads);
-        w.u64(mem.total_consolidations);
-        w.u64(mem.replay_cursor as u64);
-        w.slice_i8(&mem.lsh_planes);
-
-        let ep_occ: Vec<(usize, &MemorySlot)> = mem
-            .episodic_slots
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| s.occupied)
-            .collect();
-        w.u32(ep_occ.len() as u32);
-        for (idx, slot) in ep_occ {
-            w.u32(idx as u32);
-            w.memory_slot(slot);
-        }
-
-        let sem_occ: Vec<(usize, &MemorySlot)> = mem
-            .semantic_slots
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| s.occupied)
-            .collect();
-        w.u32(sem_occ.len() as u32);
-        for (idx, slot) in sem_occ {
-            w.u32(idx as u32);
-            w.memory_slot(slot);
-        }
-
-        w.u32(mem.replay_episodes.len() as u32);
-        for ep in &mem.replay_episodes {
-            w.u32(ep.ticks.len() as u32);
-            for t in &ep.ticks {
-                w.slice_i32(&t.flat_sensory);
-                w.slice_u16(&t.acoustic_tokens);
-            }
-            match &ep.target {
-                ReplayTarget::Utterance {
-                    bos_token,
-                    target_tokens,
-                } => {
-                    w.u8(0);
-                    w.u16(*bos_token);
-                    w.slice_u16(target_tokens);
-                }
-                ReplayTarget::SpatialGrid {
-                    query_grid,
-                    target_grid,
-                } => {
-                    w.u8(1);
-                    w.bytes_raw(query_grid);
-                    w.bytes_raw(target_grid);
-                }
-            }
-            w.i32(ep.salience_q12);
-            w.u64(ep.stored_tick);
-        }
-
-        // E-Prop Eligibility traces.
-        let el = &self.mind.elig;
-        w.u32(el.d_model as u32);
-        w.u32(el.num_layers as u32);
-        for l in 0..el.num_layers {
-            w.slice_i32(&el.ssm_in_trace[l]);
-            w.slice_i32(&el.ssm_h_trace[l]);
-        }
-        w.slice_i32(&el.sensory_trace);
-
-        // Sleep Integer-Muon momentum (compact 1-byte skip when all zeros).
-        let bp = &self.mind.bptt;
-        let has_mom = sleep_bptt_has_nonzero(bp);
-        w.u8(u8::from(has_mom));
-        if has_mom {
-            w.slice_i32(&bp.m_sens);
-            w.slice_i32(&bp.m_b_sens);
-            w.slice_i32(&bp.m_vel);
-            w.slice_i32(&bp.m_rel_q);
-            w.slice_i32(&bp.m_rel_k);
-            w.slice_i32(&bp.m_rel_out);
-            w.slice_i32(&bp.m_evid);
-            w.slice_i32(&bp.m_evid_gain);
-            w.slice_i32(&bp.m_tok_embed);
-            w.slice_i32(&bp.m_pos_embed);
-            w.slice_i32(&bp.m_mem_out);
-            w.slice_i32(&bp.m_dec_h);
-            w.slice_i32(&bp.m_dec_tok);
-            w.slice_i32(&bp.m_b_dec);
-            w.slice_i32(&bp.m_lm_head);
-            w.slice_i32(&bp.m_b_lm_head);
-            w.slice_i32(&bp.m_rule_alpha);
-            w.slice_i32(&bp.m_b_rule_alpha);
-            w.slice_i32(&bp.m_spatial_transport);
-            w.slice_i32(&bp.m_color_mix);
-            w.slice_i32(&bp.m_cell_ctx);
-            w.slice_i32(&bp.m_b_cell_ctx);
-            w.u32(bp.layer_moms.len() as u32);
-            for lm in &bp.layer_moms {
-                w.slice_i32(&lm.m_a);
-                w.slice_i32(&lm.m_b);
-                w.slice_i32(&lm.m_c);
-                w.slice_i32(&lm.m_gate);
-                w.slice_i32(&lm.m_router);
-                w.u32(lm.m_expert_up.len() as u32);
-                for v in &lm.m_expert_up {
-                    w.slice_i32(v);
-                }
-                w.u32(lm.m_expert_down.len() as u32);
-                for v in &lm.m_expert_down {
-                    w.slice_i32(v);
-                }
-            }
-        }
-
-        // Tagged extension blocks (e.g., KBank concepts from `@real-mind` M9).
-        if self.kbank_blob.is_empty() {
-            w.u32(0);
-        } else {
-            w.u32(1);
-            w.bytes_raw(&WMIND_EXT_KBANK);
-            w.bytes_len_prefixed(&self.kbank_blob);
-        }
-
-        w.finish_with_crc32()
+        self.inner.save_wmind_bytes(&self.name)
     }
 
-    /// Decode a CRC32-verified `.wmind` v1 binary checkpoint (fail-closed on any corruption).
+    /// Decode via canonical single-source-of-truth `RealMindDialogueResident::load_wmind_bytes`.
     pub fn decode_checkpoint(bytes: &[u8]) -> Result<Self, String> {
-        if bytes.len() < 16 {
-            return Err(format!("wmind file too small ({} bytes)", bytes.len()));
-        }
-        let body_len = bytes.len() - 4;
-        let expected_crc = u32::from_le_bytes([
-            bytes[body_len],
-            bytes[body_len + 1],
-            bytes[body_len + 2],
-            bytes[body_len + 3],
-        ]);
-        let actual_crc = crc32_ieee_int(&bytes[..body_len]);
-        if actual_crc != expected_crc {
-            return Err(format!(
-                "wmind CRC32 mismatch: expected 0x{expected_crc:08x}, computed 0x{actual_crc:08x}"
-            ));
-        }
-
-        let mut r = BinReader::new(&bytes[..body_len]);
-        let magic = r.take(8)?;
-        if magic != WMIND_MAGIC {
-            return Err("wmind invalid magic header".to_string());
-        }
-        let version = r.u32()?;
-        if version != WMIND_VERSION {
-            return Err(format!("wmind unsupported version {version}"));
-        }
-        let resident_id = r.u32()?;
-        let name = r.string(128)?;
-
-        let cfg = MindConfig {
-            d_model: r.u32()? as usize,
-            num_layers: r.u32()? as usize,
-            num_experts: r.u32()? as usize,
-            d_expert: r.u32()? as usize,
-            vocab_size: r.u32()? as usize,
-            mem_key_dim: r.u32()? as usize,
-            mem_slots: r.u32()? as usize,
-            semantic_slots: r.u32()? as usize,
-            spatial_bases: r.u32()? as usize,
-            seed: r.u64()?,
-        };
-        if cfg.d_model == 0
-            || cfg.d_model % 8 != 0
-            || cfg.d_expert == 0
-            || cfg.d_expert % 8 != 0
-            || cfg.num_layers == 0
-            || cfg.num_experts < 2
-            || cfg.vocab_size < 32
-        {
-            return Err(format!("wmind invalid MindConfig: {cfg:?}"));
-        }
-
-        let energy_budget_mj = r.u64()?;
-        let total_energy_spent_mj = r.u64()?;
-        let awake_ticks = r.u64()?;
-        let sleep_epochs = r.u64()?;
-
-        let online_lr_q12 = r.i32()?;
-        let observed_seq_len = r.u32()? as usize;
-        let next_vocab_id = r.u16()?;
-        let sleep_cycles = r.u64()?;
-        let episodes_consolidated = r.u64()? as usize;
-        let teaching_turns = r.u64()? as usize;
-
-        let vocab_len = r.u32()? as usize;
-        if vocab_len > 256 {
-            return Err(format!("wmind vocab_len {vocab_len} exceeds 256"));
-        }
-        let mut sym_to_vocab = BTreeMap::new();
-        let mut vocab_to_sym = BTreeMap::new();
-        for _ in 0..vocab_len {
-            let tok_id = r.u32()?;
-            let vid = r.u16()?;
-            let sym = r.string(128)?;
-            sym_to_vocab.insert(tok_id, vid);
-            vocab_to_sym.insert(vid, sym);
-        }
-
-        let d = cfg.d_model;
-        let v = cfg.vocab_size;
-        let sb = cfg.spatial_bases;
-        let w_sens = r.vec_i16(Some(d * SENSORY_FLAT_DIM))?;
-        let b_sens = r.vec_i16(Some(d))?;
-        let w_vel = r.vec_i16(Some(d * SENSORY_FLAT_DIM))?;
-        let w_rel_q = r.vec_i16(Some(d * SENSORY_FLAT_DIM))?;
-        let w_rel_k = r.vec_i16(Some(d * SENSORY_FLAT_DIM))?;
-        let w_rel_out = r.vec_i16(Some(d * d))?;
-        let w_evid = r.vec_i16(Some(d * sb))?;
-        let w_evid_gain = r.vec_i16(Some(sb))?;
-        let prev_sens_v = r.vec_i32(Some(SENSORY_FLAT_DIM))?;
-        let mut prev_sensory = [0i32; SENSORY_FLAT_DIM];
-        prev_sensory.copy_from_slice(&prev_sens_v);
-        let has_prev_sensory = r.u8()? != 0;
-        let episode_tick = r.u32()?;
-        let spatial_evid_accum = r.vec_i32(Some(sb))?;
-
-        let tok_embed = r.vec_i16(Some(v * d))?;
-        let pos_embed = r.vec_i16(Some(MAX_POS_LEN * d))?;
-        let w_enc_in = r.vec_i16(Some(d * d))?;
-        let w_enc_rec = r.vec_i16(Some(d * d))?;
-        let a_enc_q15 = r.vec_i32(Some(d))?;
-
-        let num_layers = r.u32()? as usize;
-        if num_layers != cfg.num_layers {
-            return Err(format!(
-                "wmind layer count {num_layers} != cfg.num_layers {}",
-                cfg.num_layers
-            ));
-        }
-        let mut layers = Vec::with_capacity(num_layers);
-        for _ in 0..num_layers {
-            let ld = r.u32()? as usize;
-            let le = r.u32()? as usize;
-            let lde = r.u32()? as usize;
-            if ld != d || le != cfg.num_experts || lde != cfg.d_expert {
-                return Err("wmind layer dims mismatch MindConfig".to_string());
-            }
-            let w_a = r.vec_i16(Some(d * d))?;
-            let a_base_q15 = r.vec_i32(Some(d))?;
-            if a_base_q15.iter().any(|&a| a < 0 || a > S4_DECAY_MAX_Q15) {
-                return Err("wmind S4 decay bound violated".to_string());
-            }
-            let w_b = r.vec_i16(Some(d * d))?;
-            let w_c = r.vec_i16(Some(d * d))?;
-            let w_gate = r.vec_i16(Some(d * d))?;
-            let d_skip = r.vec_i16(Some(d))?;
-            let b_ssm = r.vec_i16(Some(d))?;
-            let h_state = r.vec_i32(Some(d))?;
-            let w_router = r.vec_i16(Some(le * d))?;
-            let b_router = r.vec_i16(Some(le))?;
-            let expert_dispatch_counts = r.vec_u64(Some(le))?;
-            let ex_cnt = r.u32()? as usize;
-            if ex_cnt != le {
-                return Err("wmind expert count mismatch".to_string());
-            }
-            let mut experts = Vec::with_capacity(le);
-            for _ in 0..le {
-                let w_up = r.e8_matrix(lde, d)?;
-                let b_up = r.vec_i16(Some(lde))?;
-                let w_down = r.e8_matrix(d, lde)?;
-                let b_down = r.vec_i16(Some(d))?;
-                experts.push(E8Expert {
-                    w_up,
-                    b_up,
-                    w_down,
-                    b_down,
-                });
-            }
-            layers.push(SsmMoeLayer {
-                d_model: ld,
-                num_experts: le,
-                d_expert: lde,
-                w_a,
-                a_base_q15,
-                w_b,
-                w_c,
-                w_gate,
-                d_skip,
-                b_ssm,
-                h_state,
-                w_router,
-                b_router,
-                experts,
-                expert_dispatch_counts,
-            });
-        }
-
-        let w_mem_q = r.vec_i16(Some(cfg.mem_key_dim * d))?;
-        let w_mem_k = r.vec_i16(Some(cfg.mem_key_dim * d))?;
-        let w_mem_v = r.vec_i16(Some(d * d))?;
-        let w_mem_out = r.vec_i16(Some(d * d))?;
-        let w_dec_h = r.vec_i16(Some(d * d))?;
-        let w_dec_tok = r.vec_i16(Some(d * d))?;
-        let b_dec = r.vec_i16(Some(d))?;
-        let w_lm_head = r.vec_i16(Some(v * d))?;
-        let b_lm_head = r.vec_i16(Some(v))?;
-        let w_motor = r.vec_i16(Some(wrela_host::real_mind::MOTOR_DIM * d))?;
-        let b_motor = r.vec_i16(Some(wrela_host::real_mind::MOTOR_DIM))?;
-        let w_rule_alpha = r.vec_i16(Some(sb * d))?;
-        let b_rule_alpha = r.vec_i16(Some(sb))?;
-        let spatial_transport = r.vec_i16(Some(sb * GRID_CELLS * GRID_CELLS))?;
-        let color_mix = r.vec_i16(Some(sb * GRID_COLORS * GRID_COLORS))?;
-        let w_cell_ctx = r.vec_i16(Some(GRID_CELLS * GRID_COLORS * d))?;
-        let b_cell_ctx = r.vec_i16(Some(GRID_CELLS * GRID_COLORS))?;
-        let basis_dispatch_counts = r.vec_u64(Some(sb))?;
-        let basis_balance_bias = r.vec_i32(Some(sb))?;
-
-        let backbone = PureIntBackbone {
-            cfg,
-            w_sens,
-            b_sens,
-            w_vel,
-            w_rel_q,
-            w_rel_k,
-            w_rel_out,
-            w_evid,
-            w_evid_gain,
-            prev_sensory,
-            has_prev_sensory,
-            episode_tick,
-            spatial_evid_accum,
-            tok_embed,
-            pos_embed,
-            w_enc_in,
-            w_enc_rec,
-            a_enc_q15,
-            layers,
-            w_mem_q,
-            w_mem_k,
-            w_mem_v,
-            w_mem_out,
-            w_dec_h,
-            w_dec_tok,
-            b_dec,
-            w_lm_head,
-            b_lm_head,
-            w_motor,
-            b_motor,
-            w_rule_alpha,
-            b_rule_alpha,
-            spatial_transport,
-            color_mix,
-            w_cell_ctx,
-            b_cell_ctx,
-            basis_dispatch_counts,
-            basis_balance_bias,
-        };
-
-        // Episodic & Semantic Memory restore.
-        let key_dim = r.u32()? as usize;
-        let val_dim = r.u32()? as usize;
-        let num_ep = r.u32()? as usize;
-        let num_sem = r.u32()? as usize;
-        let max_replay = r.u32()? as usize;
-        let write_cursor = r.u64()? as usize;
-        let occupied_episodic = r.u32()? as usize;
-        let occupied_semantic = r.u32()? as usize;
-        let total_writes = r.u64()?;
-        let total_reads = r.u64()?;
-        let total_consolidations = r.u64()?;
-        let replay_cursor = r.u64()? as usize;
-        let lsh_planes = r.vec_i8(Some(NUM_LSH_BITS * key_dim))?;
-
-        let mut episodic_slots: Vec<MemorySlot> = (0..num_ep)
-            .map(|_| MemorySlot::empty(key_dim, val_dim))
-            .collect();
-        let mut buckets: [Vec<usize>; NUM_LSH_BUCKETS] = std::array::from_fn(|_| Vec::new());
-        let ep_occ_cnt = r.u32()? as usize;
-        for _ in 0..ep_occ_cnt {
-            let idx = r.u32()? as usize;
-            if idx >= num_ep {
-                return Err(format!("wmind episodic slot index {idx} out of bounds"));
-            }
-            let slot = r.memory_slot(key_dim, val_dim)?;
-            buckets[usize::from(slot.bucket)].push(idx);
-            episodic_slots[idx] = slot;
-        }
-
-        let mut semantic_slots: Vec<MemorySlot> = (0..num_sem)
-            .map(|_| MemorySlot::empty(key_dim, val_dim))
-            .collect();
-        let sem_occ_cnt = r.u32()? as usize;
-        for _ in 0..sem_occ_cnt {
-            let idx = r.u32()? as usize;
-            if idx >= num_sem {
-                return Err(format!("wmind semantic slot index {idx} out of bounds"));
-            }
-            semantic_slots[idx] = r.memory_slot(key_dim, val_dim)?;
-        }
-
-        let rep_cnt = r.u32()? as usize;
-        let mut replay_episodes = Vec::with_capacity(rep_cnt.min(4096));
-        for _ in 0..rep_cnt {
-            let tick_cnt = r.u32()? as usize;
-            let mut ticks = Vec::with_capacity(tick_cnt.min(64));
-            for _ in 0..tick_cnt {
-                let fs_vec = r.vec_i32(Some(SENSORY_FLAT_DIM))?;
-                let mut flat_sensory = [0i32; SENSORY_FLAT_DIM];
-                flat_sensory.copy_from_slice(&fs_vec);
-                let acoustic_tokens = r.vec_u16(None)?;
-                ticks.push(ReplayTick {
-                    flat_sensory,
-                    acoustic_tokens,
-                });
-            }
-            let target_kind = r.u8()?;
-            let target = match target_kind {
-                0 => {
-                    let bos_token = r.u16()?;
-                    let target_tokens = r.vec_u16(None)?;
-                    ReplayTarget::Utterance {
-                        bos_token,
-                        target_tokens,
-                    }
-                }
-                1 => {
-                    let q_raw = r.take(GRID_CELLS)?;
-                    let t_raw = r.take(GRID_CELLS)?;
-                    let mut query_grid = [0u8; GRID_CELLS];
-                    let mut target_grid = [0u8; GRID_CELLS];
-                    query_grid.copy_from_slice(q_raw);
-                    target_grid.copy_from_slice(t_raw);
-                    ReplayTarget::SpatialGrid {
-                        query_grid,
-                        target_grid,
-                    }
-                }
-                other => return Err(format!("wmind unknown ReplayTarget tag {other}")),
-            };
-            let salience_q12 = r.i32()?;
-            let stored_tick = r.u64()?;
-            replay_episodes.push(ReplayEpisode {
-                ticks,
-                target,
-                salience_q12,
-                stored_tick,
-            });
-        }
-
-        let memory = EpisodicSemanticMemory {
-            key_dim,
-            val_dim,
-            episodic_slots,
-            semantic_slots,
-            lsh_planes,
-            buckets,
-            write_cursor,
-            occupied_episodic,
-            occupied_semantic,
-            total_writes,
-            total_reads,
-            total_consolidations,
-            replay_episodes,
-            max_replay_episodes: max_replay.max(16),
-            replay_cursor,
-        };
-
-        // E-Prop Eligibility restore.
-        let el_d = r.u32()? as usize;
-        let el_l = r.u32()? as usize;
-        if el_d != d || el_l != cfg.num_layers {
-            return Err("wmind EPropEligibility dims mismatch".to_string());
-        }
-        let mut ssm_in_trace = Vec::with_capacity(el_l);
-        let mut ssm_h_trace = Vec::with_capacity(el_l);
-        for _ in 0..el_l {
-            ssm_in_trace.push(r.vec_i32(Some(d))?);
-            ssm_h_trace.push(r.vec_i32(Some(d))?);
-        }
-        let st_vec = r.vec_i32(Some(SENSORY_FLAT_DIM))?;
-        let mut sensory_trace = [0i32; SENSORY_FLAT_DIM];
-        sensory_trace.copy_from_slice(&st_vec);
-        let elig = EPropEligibility {
-            d_model: el_d,
-            num_layers: el_l,
-            ssm_in_trace,
-            ssm_h_trace,
-            sensory_trace,
-        };
-
-        // Sleep BPTT momentum restore.
-        let has_mom = r.u8()? != 0;
-        let bptt = if !has_mom {
-            SleepBpttState::new(&backbone)
-        } else {
-            let m_sens = r.vec_i32(Some(d * SENSORY_FLAT_DIM))?;
-            let m_b_sens = r.vec_i32(Some(d))?;
-            let m_vel = r.vec_i32(Some(d * SENSORY_FLAT_DIM))?;
-            let m_rel_q = r.vec_i32(Some(d * SENSORY_FLAT_DIM))?;
-            let m_rel_k = r.vec_i32(Some(d * SENSORY_FLAT_DIM))?;
-            let m_rel_out = r.vec_i32(Some(d * d))?;
-            let m_evid = r.vec_i32(Some(d * sb))?;
-            let m_evid_gain = r.vec_i32(Some(sb))?;
-            let m_tok_embed = r.vec_i32(Some(v * d))?;
-            let m_pos_embed = r.vec_i32(Some(MAX_POS_LEN * d))?;
-            let m_mem_out = r.vec_i32(Some(d * d))?;
-            let m_dec_h = r.vec_i32(Some(d * d))?;
-            let m_dec_tok = r.vec_i32(Some(d * d))?;
-            let m_b_dec = r.vec_i32(Some(d))?;
-            let m_lm_head = r.vec_i32(Some(v * d))?;
-            let m_b_lm_head = r.vec_i32(Some(v))?;
-            let m_rule_alpha = r.vec_i32(Some(sb * d))?;
-            let m_b_rule_alpha = r.vec_i32(Some(sb))?;
-            let m_spatial_transport = r.vec_i32(Some(sb * GRID_CELLS * GRID_CELLS))?;
-            let m_color_mix = r.vec_i32(Some(sb * GRID_COLORS * GRID_COLORS))?;
-            let m_cell_ctx = r.vec_i32(Some(GRID_CELLS * GRID_COLORS * d))?;
-            let m_b_cell_ctx = r.vec_i32(Some(GRID_CELLS * GRID_COLORS))?;
-            let lm_cnt = r.u32()? as usize;
-            if lm_cnt != cfg.num_layers {
-                return Err("wmind layer_moms count mismatch".to_string());
-            }
-            let mut layer_moms = Vec::with_capacity(lm_cnt);
-            for _ in 0..lm_cnt {
-                let m_a = r.vec_i32(Some(d * d))?;
-                let m_b = r.vec_i32(Some(d * d))?;
-                let m_c = r.vec_i32(Some(d * d))?;
-                let m_gate = r.vec_i32(Some(d * d))?;
-                let m_router = r.vec_i32(Some(cfg.num_experts * d))?;
-                let up_cnt = r.u32()? as usize;
-                let mut m_expert_up = Vec::with_capacity(up_cnt);
-                for _ in 0..up_cnt {
-                    m_expert_up.push(r.vec_i32(Some(cfg.d_expert * d))?);
-                }
-                let dn_cnt = r.u32()? as usize;
-                let mut m_expert_down = Vec::with_capacity(dn_cnt);
-                for _ in 0..dn_cnt {
-                    m_expert_down.push(r.vec_i32(Some(d * cfg.d_expert))?);
-                }
-                layer_moms.push(LayerMomentum {
-                    m_a,
-                    m_b,
-                    m_c,
-                    m_gate,
-                    m_router,
-                    m_expert_up,
-                    m_expert_down,
-                });
-            }
-            SleepBpttState {
-                m_sens,
-                m_b_sens,
-                m_vel,
-                m_rel_q,
-                m_rel_k,
-                m_rel_out,
-                m_evid,
-                m_evid_gain,
-                m_tok_embed,
-                m_pos_embed,
-                m_mem_out,
-                m_dec_h,
-                m_dec_tok,
-                m_b_dec,
-                m_lm_head,
-                m_b_lm_head,
-                m_rule_alpha,
-                m_b_rule_alpha,
-                m_spatial_transport,
-                m_color_mix,
-                m_cell_ctx,
-                m_b_cell_ctx,
-                layer_moms,
-            }
-        };
-
-        // Tagged extensions (preserve `KBNK` cleanly, ignore unknown future tags safely).
-        let ext_cnt = r.u32()? as usize;
-        let mut kbank_blob = Vec::new();
-        for _ in 0..ext_cnt {
-            let tag = r.take(4)?;
-            let payload = r.bytes_len_prefixed(64 * 1024 * 1024)?;
-            if tag == WMIND_EXT_KBANK {
-                kbank_blob = payload;
-            }
-        }
-        if r.remaining() != 0 {
-            return Err(format!(
-                "wmind trailing unexpected bytes: {}",
-                r.remaining()
-            ));
-        }
-
-        let mut mind = BlanketEnforcedResident::new(resident_id, cfg, energy_budget_mj);
-        mind.backbone = backbone;
-        mind.memory = memory;
-        mind.elig = elig;
-        mind.bptt = bptt;
-        mind.energy_budget_mj = energy_budget_mj;
-        mind.total_energy_spent_mj = total_energy_spent_mj;
-        mind.awake_ticks = awake_ticks;
-        mind.sleep_epochs = sleep_epochs;
-
+        let (inner, name) = RealMindDialogueResident::load_wmind_bytes(bytes)?;
+        let resident_id = inner.resident_id();
         Ok(Self {
             resident_id,
             name,
-            mind,
-            sym_to_vocab,
-            vocab_to_sym,
-            next_vocab_id,
-            online_lr_q12,
-            observed_seq_len,
-            sleep_cycles,
-            episodes_consolidated,
-            teaching_turns,
-            kbank_blob,
+            inner,
             loaded_from_disk: true,
             last_checkpoint_path: None,
             last_checkpoint_bytes: bytes.len(),
@@ -2205,7 +1096,7 @@ impl VillageMindResident {
         })
     }
 
-    /// Atomically persist this resident's `.wmind` checkpoint to `path` (temp file + rename).
+    /// Atomically persist canonical `WMIND01` bytes to `path` (temp file + rename).
     pub fn save_to_file(&mut self, path: &Path) -> Result<usize, String> {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -2226,17 +1117,37 @@ impl VillageMindResident {
         Ok(encoded.len())
     }
 
-    /// Load a `.wmind` checkpoint from disk, preserving any currently attached GPU engine by
-    /// re-uploading isolated VRAM slabs and re-running fail-closed 0-LSB certification!
+    /// Load a canonical `WMIND01` checkpoint via `RealMindDialogueResident::load_wmind_file`,
+    /// failing closed on any corruption, format mismatch, or mismatched `resident_id`, and
+    /// re-uploading + 0-LSB certifying isolated GPU VRAM slabs if GPU is attached!
     pub fn load_from_file(&mut self, path: &Path) -> Result<usize, String> {
-        let bytes =
-            fs::read(path).map_err(|e| format!("read checkpoint {}: {e}", path.display()))?;
-        let mut loaded = Self::decode_checkpoint(&bytes)?;
-        loaded.resident_id = self.resident_id;
-        loaded.mind.resident_id = self.resident_id;
-        loaded.last_checkpoint_path = Some(path.to_path_buf());
-        loaded.last_checkpoint_bytes = bytes.len();
-        loaded.loaded_from_disk = true;
+        let file_bytes = fs::metadata(path)
+            .map(|m| m.len() as usize)
+            .unwrap_or(0);
+        let (inner, loaded_name) = RealMindDialogueResident::load_wmind_file(path)?;
+        if inner.resident_id() != self.resident_id {
+            return Err(format!(
+                "checkpoint {} resident_id {} does not match expected slot {}",
+                path.display(),
+                inner.resident_id(),
+                self.resident_id
+            ));
+        }
+        let mut loaded = Self {
+            resident_id: self.resident_id,
+            name: if loaded_name.trim().is_empty() {
+                self.name.clone()
+            } else {
+                loaded_name
+            },
+            inner,
+            loaded_from_disk: true,
+            last_checkpoint_path: Some(path.to_path_buf()),
+            last_checkpoint_bytes: file_bytes,
+            gpu_engine: None,
+            gpu_telemetry: None,
+            gpu_in_sleep: None,
+        };
         if let Some(engine) = self.gpu_engine.clone() {
             loaded.gpu_telemetry = self.gpu_telemetry.clone();
             loaded.gpu_in_sleep = self.gpu_in_sleep.clone();
@@ -2245,139 +1156,7 @@ impl VillageMindResident {
                 .map_err(|e| format!("re-attach GPU slabs after checkpoint load: {e}"))?;
         }
         *self = loaded;
-        Ok(bytes.len())
-    }
-
-    fn intern_heard_token(&mut self, token: &PhonemeToken) -> Option<u16> {
-        if let Some(&vid) = self.sym_to_vocab.get(&token.token_id) {
-            return Some(vid);
-        }
-        if self.next_vocab_id >= 240 {
-            return None;
-        }
-        let vid = self.next_vocab_id;
-        self.next_vocab_id += 1;
-        self.sym_to_vocab.insert(token.token_id, vid);
-        self.vocab_to_sym.insert(vid, token.symbol.clone());
-        Some(vid)
-    }
-
-    fn encode_sensory_turn(&self, turn: &PhysicalSensoryTurn) -> [SensoryPacket; 2] {
-        let mut ray_features = [0i16; SENSORY_RAY_DIM];
-        let mut pointing_coords = [0i16; SENSORY_POINT_DIM];
-
-        if let Some(ref p) = turn.perceived_pointing {
-            for band in 0..8 {
-                let centered = (p.target_signature[band] as i32 - 512) * 4;
-                let base_val = clamp_i16(centered.clamp(-3600, 3600));
-                for sub in 0..4 {
-                    ray_features[band * 4 + sub] = base_val;
-                }
-            }
-            pointing_coords[0] = clamp_i16((p.target_relative_mm.x / 32).clamp(-512, 512));
-            pointing_coords[1] = clamp_i16((p.target_relative_mm.y / 32).clamp(-512, 512));
-            pointing_coords[2] = clamp_i16((p.target_relative_mm.z / 32).clamp(-512, 512));
-            pointing_coords[3] = clamp_i16(((p.speaker_to_target_mm / 32) as i32).clamp(-512, 512));
-        } else if !turn.visible_objects.is_empty() {
-            let n = turn.visible_objects.len() as i32;
-            for band in 0..8 {
-                let mut acc = 0i32;
-                for obj in &turn.visible_objects {
-                    acc += obj.signature[band] as i32 - 512;
-                }
-                let avg = clamp_i16(((acc / n) * 2).clamp(-2400, 2400));
-                for sub in 0..4 {
-                    ray_features[band * 4 + sub] = avg;
-                }
-            }
-        } else {
-            for v in &mut ray_features {
-                *v = -1200;
-            }
-        }
-
-        let mut proprio0 = [0i16; SENSORY_PROPRIO_DIM];
-        proprio0[0] = -256;
-        proprio0[1] = if turn.perceived_pointing.is_some() {
-            256
-        } else {
-            -256
-        };
-        proprio0[2] = if turn.acoustic_arrival.received_tokens.is_empty() {
-            -256
-        } else {
-            256
-        };
-        proprio0[3] = clamp_i16((turn.self_pose.position_mm.x / 8).clamp(-2048, 2048));
-        proprio0[4] = clamp_i16((turn.self_pose.position_mm.y / 8).clamp(-2048, 2048));
-        proprio0[5] = clamp_i16((turn.self_pose.position_mm.z / 8).clamp(-2048, 2048));
-
-        let mut proprio1 = proprio0;
-        proprio1[0] = 256;
-
-        let pkt0 = SensoryPacket {
-            ray_features,
-            pointing_coords,
-            acoustic_tokens: [0u16; MAX_UTT_LEN],
-            acoustic_len: 0,
-            proprioception: proprio0,
-            grid_patch: [0i16; SENSORY_GRID_DIM],
-            grid_len: 0,
-        };
-        let pkt1 = SensoryPacket {
-            ray_features,
-            pointing_coords,
-            acoustic_tokens: [0u16; MAX_UTT_LEN],
-            acoustic_len: 0,
-            proprioception: proprio1,
-            grid_patch: [0i16; SENSORY_GRID_DIM],
-            grid_len: 0,
-        };
-        [pkt0, pkt1]
-    }
-
-    fn max_affordable_tokens(available_mj: u64) -> usize {
-        if available_mj <= UTTERANCE_INIT_HEAT_MJ {
-            return 0;
-        }
-        let per_tok = TOKEN_ARTICULATION_HEAT_MJ + u64::from(DEFAULT_TOKEN_INTENSITY_MJ);
-        ((available_mj - UTTERANCE_INIT_HEAT_MJ) / per_tok).min(MAX_UTTERANCE_TOKENS as u64)
-            as usize
-    }
-
-    fn decode_learned_tokens(
-        &mut self,
-        packets: &[SensoryPacket],
-        max_tokens: usize,
-    ) -> Vec<PhonemeToken> {
-        if self.vocab_to_sym.is_empty() || max_tokens == 0 || self.observed_seq_len == 0 {
-            return Vec::new();
-        }
-        let decode_steps = (self.observed_seq_len + 1)
-            .min(MAX_UTT_LEN)
-            .min(max_tokens + 1);
-        let dummy_targets = vec![TOK_EOS; decode_steps];
-        let out = self
-            .mind
-            .run_utterance_episode(packets, TOK_BOS, &dummy_targets, 0, false);
-
-        let mut emitted = Vec::new();
-        for &vid in &out.predicted_tokens {
-            if vid == TOK_EOS {
-                break;
-            }
-            if let Some(sym) = self.vocab_to_sym.get(&vid) {
-                emitted.push(PhonemeToken::from_symbol(
-                    sym.clone(),
-                    DEFAULT_TOKEN_INTENSITY_MJ,
-                    0,
-                ));
-                if emitted.len() >= max_tokens {
-                    break;
-                }
-            }
-        }
-        emitted
+        Ok(file_bytes)
     }
 }
 
@@ -2387,113 +1166,24 @@ impl DialogueResident for VillageMindResident {
     }
 
     fn observe_and_respond(&mut self, sensory_turn: &PhysicalSensoryTurn) -> ResidentResponse {
-        let heard = &sensory_turn.acoustic_arrival.received_tokens;
-        let pointing = sensory_turn.perceived_pointing.as_ref();
-
-        // Physically silent & unpointed -> stay silent (zero telepathy).
-        if heard.is_empty() && pointing.is_none() {
-            return ResidentResponse::default();
-        }
-
-        let packets = self.encode_sensory_turn(sensory_turn);
-        let budget_tokens = Self::max_affordable_tokens(sensory_turn.self_available_mj).min(8);
-
-        let mut point_dir = None;
-        let mut look_dir = None;
-        if let Some(p) = pointing {
-            let dir = Dir3Q14::from_delta(
-                i64::from(p.target_relative_mm.x),
-                i64::from(p.target_relative_mm.y),
-                i64::from(p.target_relative_mm.z),
-            );
-            point_dir = dir;
-            look_dir = dir;
-        }
-
-        if !heard.is_empty() {
-            let mut target_vids = Vec::with_capacity(heard.len().min(MAX_UTT_LEN - 1) + 1);
-            for recv in heard.iter().take(MAX_UTT_LEN - 1) {
-                if let Some(vid) = self.intern_heard_token(&recv.token) {
-                    target_vids.push(vid);
-                }
-            }
-            if !target_vids.is_empty() {
-                if target_vids.len() > self.observed_seq_len {
-                    self.observed_seq_len = target_vids.len();
-                }
-                target_vids.push(TOK_EOS);
-                let lr = if self.teaching_turns < 64 {
-                    self.online_lr_q12
-                } else {
-                    (self.online_lr_q12 * 2) / 3
-                };
-                let _ = self
-                    .mind
-                    .run_utterance_episode(&packets, TOK_BOS, &target_vids, lr, true);
-                self.teaching_turns += 1;
-            }
-        }
-
-        let utterance_tokens = if budget_tokens > 0 && (pointing.is_some() || !heard.is_empty()) {
-            self.decode_learned_tokens(&packets, budget_tokens)
-        } else {
-            Vec::new()
-        };
-
-        ResidentResponse {
-            utterance_tokens,
-            point_dir,
-            move_delta_mm: Vec3Mm::default(),
-            look_dir,
-        }
+        self.inner.observe_and_respond(sensory_turn)
     }
 
     fn sleep_consolidate(&mut self, ticks: u32) -> SleepConsolidationReport {
-        let epochs = ticks.clamp(1, 16);
-        let n_ep = self.mind.memory.replay_episodes.len();
-        let batch = n_ep.clamp(1, 48);
-        let max_ep = n_ep.clamp(1, 288);
-        let mut total_replayed = 0usize;
-
         let _sleep_guard = self.gpu_in_sleep.as_ref().map(|flag| {
             flag.store(true, Ordering::Release);
             VillageSleepGuard(flag)
         });
-
-        for ep in 0..epochs {
-            let lr = if ep < 2 {
-                4
-            } else if ep < 4 {
-                3
-            } else {
-                2
-            };
-            let rep = self.mind.sleep_bptt_epoch(lr, batch, max_ep);
-            total_replayed += rep.episodes_replayed;
-        }
-        self.sleep_cycles += 1;
-        self.episodes_consolidated += total_replayed;
+        let report = self.inner.sleep_consolidate(ticks);
         if let Some(ref tel_arc) = self.gpu_telemetry {
             let mut tel = tel_arc.lock().expect("village gpu telemetry lock");
             tel.gpu_sleep_cycles = tel.gpu_sleep_cycles.saturating_add(1);
         }
-        SleepConsolidationReport {
-            resident_id: self.resident_id,
-            sleep_ticks: epochs,
-            episodes_replayed: total_replayed,
-            associations_consolidated: self.mind.memory.occupied_episodic
-                + self.mind.memory.occupied_semantic,
-            prototype_clusters: self.mind.memory.occupied_semantic,
-        }
+        report
     }
 
     fn observable_telemetry(&self) -> ResidentObservableTelemetry {
-        ResidentObservableTelemetry {
-            sleep_cycles: self.sleep_cycles,
-            episodes_consolidated: self.episodes_consolidated,
-            learned_associations_count: self.mind.memory.occupied_episodic
-                + self.mind.memory.occupied_semantic,
-        }
+        self.inner.observable_telemetry()
     }
 }
 
@@ -2754,12 +1444,15 @@ impl WrelaVillageSessionBackend {
             DIALOGUE_FRONTIER_INITIAL_ENERGY_MJ
         };
 
-        // Load persisted `.wmind` checkpoints from `checkpoint_dir` if already present on disk!
+        // Load persisted `.wmind` checkpoints from `checkpoint_dir` if already present on disk
+        // and not yet loaded by the caller.
         if let Some(ref dir) = checkpoint_dir {
             for (slot_i, spec) in specs.iter().enumerate() {
-                let path = dir.join(&spec.checkpoint_filename);
-                if path.exists() {
-                    residents[slot_i].load_from_file(&path)?;
+                if !residents[slot_i].loaded_from_disk {
+                    let path = dir.join(&spec.checkpoint_filename);
+                    if path.exists() {
+                        residents[slot_i].load_from_file(&path)?;
+                    }
                 }
             }
         }
@@ -4298,28 +2991,33 @@ mod village_checkpoint_tests {
         let silent_query = make_sensory_turn(1, &[], Some(gallery_obj_physical_sig(0)), Vec3Mm::new(0, 1600, 0));
         assert!(r.observe_and_respond(&silent_query).utterance_tokens.is_empty());
 
-        // Teach 2 distinct ostensive turns, sleep-consolidate, and attach a KBank extension blob.
+        // Teach 2 distinct ostensive turns, sleep-consolidate, and verify canonical WMIND01 + KBank.
         let t1 = make_sensory_turn(2, &["dark", "stone"], Some(gallery_obj_physical_sig(0)), Vec3Mm::new(0, 1600, 0));
         let _ = r.observe_and_respond(&t1);
         let t2 = make_sensory_turn(3, &["warm", "amber"], Some(gallery_obj_physical_sig(1)), Vec3Mm::new(0, 1600, 0));
         let _ = r.observe_and_respond(&t2);
         let sleep_rep = r.sleep_consolidate(2);
         assert!(sleep_rep.episodes_replayed > 0);
-        r.set_kbank_blob(vec![0x4B, 0x42, 0x01, 0x02, 0x99]);
+        let _ = r.inner.kbank_mut().compile_concept(
+            Some("test_concept".to_string()),
+            1,
+            vec![],
+            [0i16; 16],
+        );
 
         let hash_before = r.state_hash();
         let vocab_before = r.heard_vocab_size();
-        let lm_before = r.mind.backbone.w_lm_head.clone();
+        let lm_before = r.inner.mind.backbone.w_lm_head.clone();
         let bytes = r.encode_checkpoint();
         let mut restored = VillageMindResident::decode_checkpoint(&bytes).expect("decode wmind");
         assert_eq!(restored.state_hash(), hash_before);
         assert_eq!(restored.heard_vocab_size(), vocab_before);
         assert_eq!(restored.name(), "hearth_keeper");
-        assert_eq!(restored.kbank_blob(), &[0x4B, 0x42, 0x01, 0x02, 0x99]);
+        assert_eq!(restored.inner.kbank().active_concepts(), 1);
         assert_eq!(restored.observable_telemetry().sleep_cycles, 1);
 
         let query_before = r.observe_and_respond(&silent_query);
-        assert_eq!(r.mind.backbone.w_lm_head, lm_before, "silent eval query must not mutate weights");
+        assert_eq!(r.inner.mind.backbone.w_lm_head, lm_before, "silent eval query must not mutate weights");
         let query_after = restored.observe_and_respond(&silent_query);
         assert_eq!(
             query_after.utterance_tokens.iter().map(|t| &t.symbol).collect::<Vec<_>>(),
@@ -4334,6 +3032,6 @@ mod village_checkpoint_tests {
         corrupted[mid] ^= 0x01;
         let err = VillageMindResident::decode_checkpoint(&corrupted)
             .expect_err("corrupted checkpoint must fail closed");
-        assert!(err.contains("CRC32"), "unexpected error: {err}");
+        assert!(err.to_ascii_lowercase().contains("crc"), "unexpected error: {err}");
     }
 }
