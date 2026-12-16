@@ -1466,3 +1466,403 @@ import WrelaBackends.Scanout
 #print axioms WrelaVerify.declaredSumLaw_sound
 #print axioms WrelaVerify.certifiedLaw_observed
 #print axioms WrelaVerify.decodedWasm_commitTrace
+
+-- WrelaIR.WordOpt
+#print axioms WrelaIR.WordOpt.equivOp_sound
+#print axioms WrelaIR.WordOpt.checked_accepts
+
+-- WrelaIR.OpticalMeraCert
+#print axioms WrelaIR.OpticalMeraCert.optical_sram_and_core_bounds_sound
+#print axioms WrelaIR.OpticalMeraCert.holo_final_channel_error_bound
+#print axioms WrelaIR.OpticalMeraCert.holo_certified_2lsb_bound
+#print axioms WrelaIR.OpticalMeraCert.holo_dynamic_excursion_exact_fallback
+#print axioms WrelaIR.OpticalMeraCert.holo_sensor_path_always_exact
+#print axioms WrelaIR.OpticalMeraCert.s5_enclosure_midpoint_bound
+#print axioms WrelaIR.OpticalMeraCert.holo_observePipe_readOnly_and_bounded
+#print axioms WrelaIR.OpticalMeraCert.optical_resource_accounting_conserved
+#print axioms WrelaIR.OpticalMeraCert.checkOpticalResourceBudget_sound
+#print axioms WrelaIR.OpticalMeraCert.witness_optical_mera_positive
+#print axioms WrelaIR.OpticalMeraCert.neg_optical_mera_controls
+
+-- WrelaVerify.ProducerNoninterference
+#print axioms WrelaVerify.History.producerLoop_sound
+#print axioms WrelaVerify.History.producerPass_sound
+#print axioms WrelaVerify.History.producerSeq_sound
+#print axioms WrelaVerify.History.take_split
+#print axioms WrelaVerify.History.agreesSub
+#print axioms WrelaVerify.History.producer_packets_agree
+#print axioms WrelaVerify.History.producer_sufficient
+#print axioms WrelaVerify.History.end_to_end_noninterference
+#print axioms WrelaVerify.History.end_to_end_commits
+
+-- WrelaVerify.OrderedMemory
+#print axioms WrelaVerify.OrderedMemory.clamp16_inDom
+#print axioms WrelaVerify.OrderedMemory.clamp16_unit
+#print axioms WrelaVerify.OrderedMemory.ediv_unit
+#print axioms WrelaVerify.OrderedMemory.laneStep_unitStep
+#print axioms WrelaVerify.OrderedMemory.unitStep_id
+#print axioms WrelaVerify.OrderedMemory.unitStep_const
+#print axioms WrelaVerify.OrderedMemory.unitStep_comp
+#print axioms WrelaVerify.OrderedMemory.unitStep_mono
+#print axioms WrelaVerify.OrderedMemory.unitStep_ivt
+#print axioms WrelaVerify.OrderedMemory.endpoint_coalesce
+#print axioms WrelaVerify.OrderedMemory.rank_zero
+#print axioms WrelaVerify.OrderedMemory.rank_succ
+#print axioms WrelaVerify.OrderedMemory.rank_mono
+#print axioms WrelaVerify.OrderedMemory.dense_unitStep
+#print axioms WrelaVerify.OrderedMemory.denseOfFn_eval
+#print axioms WrelaVerify.OrderedMemory.dense_compose_exact
+#print axioms WrelaVerify.OrderedMemory.dense_injective
+#print axioms WrelaVerify.OrderedMemory.dense_compose_assoc
+#print axioms WrelaVerify.OrderedMemory.strictlyInc_head_lt
+#print axioms WrelaVerify.OrderedMemory.strictlyInc_tail
+#print axioms WrelaVerify.OrderedMemory.strictlyInc_index_mono
+#print axioms WrelaVerify.OrderedMemory.upperBound_le_length
+#print axioms WrelaVerify.OrderedMemory.upperBound_step
+#print axioms WrelaVerify.OrderedMemory.upperBound_iff
+#print axioms WrelaVerify.OrderedMemory.sparse_unitStep
+#print axioms WrelaVerify.OrderedMemory.sparse_eval_min
+#print axioms WrelaVerify.OrderedMemory.sparse_eval_max
+#print axioms WrelaVerify.OrderedMemory.ceil_div_iff
+#print axioms WrelaVerify.OrderedMemory.tauStep_iff
+#print axioms WrelaVerify.OrderedMemory.strictlyInc_filter
+#print axioms WrelaVerify.OrderedMemory.strictlyInc_map
+#print axioms WrelaVerify.OrderedMemory.sparse_compose_exact
+#print axioms WrelaVerify.OrderedMemory.sparse_dense_equiv
+#print axioms WrelaVerify.OrderedMemory.laneStep_width_bound
+#print axioms WrelaVerify.OrderedMemory.width_contraction_2642
+#print axioms WrelaVerify.OrderedMemory.width_sharp_witness
+#print axioms WrelaVerify.OrderedMemory.ef_bit_layout
+#print axioms WrelaVerify.OrderedMemory.efPos_strict_mono
+#print axioms WrelaVerify.OrderedMemory.ef_roundtrip
+#print axioms WrelaVerify.OrderedMemory.ef_injective
+#print axioms WrelaVerify.OrderedMemory.sparseId_exact
+#print axioms WrelaVerify.OrderedMemory.sparseReset_exact
+#print axioms WrelaVerify.OrderedMemory.sparseStep_exact
+#print axioms WrelaVerify.OrderedMemory.event_trace_exact
+#print axioms WrelaVerify.OrderedMemory.endpoint_insufficient_for_cost
+#print axioms WrelaVerify.OrderedMemory.summary_with_cost_sufficient
+#print axioms WrelaVerify.OrderedMemory.affine_scan_counterexample
+#print axioms WrelaVerify.OrderedMemory.discrete_nonforgetting_counterexample
+#print axioms WrelaVerify.OrderedMemory.saturation_regroup_counterexample
+
+-- WrelaVerify.TimeBridgeRollover
+#print axioms WrelaVerify.TimeBridgeRollover.SplitTick.value_lt
+#print axioms WrelaVerify.TimeBridgeRollover.SplitTick.ofNat_value
+#print axioms WrelaVerify.TimeBridgeRollover.SplitTick.value_inj
+#print axioms WrelaVerify.TimeBridgeRollover.SplitTick.succ?_sound
+#print axioms WrelaVerify.TimeBridgeRollover.SplitTick.succ?_none_iff
+#print axioms WrelaVerify.TimeBridgeRollover.SplitTick.addDelay?_sound
+#print axioms WrelaVerify.TimeBridgeRollover.rollover_boundary_witness
+#print axioms WrelaVerify.TimeBridgeRollover.century_witness
+#print axioms WrelaVerify.TimeBridgeRollover.overflow_stop_witness
+#print axioms WrelaVerify.TimeBridgeRollover.header_slots_disjoint
+#print axioms WrelaVerify.TimeBridgeRollover.readSplitTick_writeSplitTick
+#print axioms WrelaVerify.TimeBridgeRollover.writeSplitTick_preserves_WFLayout
+#print axioms WrelaVerify.TimeBridgeRollover.header_slot_rollover_witness
+#print axioms WrelaVerify.TimeBridgeRollover.periodic_divides_two32
+#print axioms WrelaVerify.TimeBridgeRollover.periodic_low_word_invariant
+#print axioms WrelaVerify.TimeBridgeRollover.periodic_fires_low_word
+#print axioms WrelaVerify.TimeBridgeRollover.SplitTick.le_iff
+#print axioms WrelaVerify.TimeBridgeRollover.SplitTick.lt_iff
+#print axioms WrelaVerify.TimeBridgeRollover.drainQueue_exact
+#print axioms WrelaVerify.TimeBridgeRollover.delay_across_rollover_witness
+#print axioms WrelaVerify.TimeBridgeRollover.low_word_early_fire_bug_witness
+#print axioms WrelaVerify.TimeBridgeRollover.low_word_missed_due_bug_witness
+#print axioms WrelaVerify.TimeBridgeRollover.convertCredit_exact
+#print axioms WrelaVerify.TimeBridgeRollover.palette_switch_integral
+#print axioms WrelaVerify.TimeBridgeRollover.palette_switch_witness
+#print axioms WrelaVerify.TimeBridgeRollover.six_tick_regression_witness
+#print axioms WrelaVerify.TimeBridgeRollover.abrupt_accel_overflow_witness
+#print axioms WrelaVerify.TimeBridgeRollover.tape_append
+#print axioms WrelaVerify.TimeBridgeRollover.tape_gap
+#print axioms WrelaVerify.TimeBridgeRollover.play_append
+#print axioms WrelaVerify.TimeBridgeRollover.ArchiveCheckpoint.suspend_preserves
+#print axioms WrelaVerify.TimeBridgeRollover.archive_split_refines_segment
+#print axioms WrelaVerify.TimeBridgeRollover.rollover_archive_segment_witness
+
+-- WrelaVerify.ConductionStability
+#print axioms WrelaVerify.ConductionStability.plateauTemp_monotone
+#print axioms WrelaVerify.ConductionStability.plateauTemp_lipschitz
+#print axioms WrelaVerify.ConductionStability.twiceIntegralPos_add
+#print axioms WrelaVerify.ConductionStability.twiceIntegralPos_eq_down
+#print axioms WrelaVerify.ConductionStability.twiceIntegral_antisymm
+#print axioms WrelaVerify.ConductionStability.twiceIntegral_add
+#print axioms WrelaVerify.ConductionStability.twiceIntegralPos_upper
+#print axioms WrelaVerify.ConductionStability.twiceIntegralDown_lower
+#print axioms WrelaVerify.ConductionStability.twiceIntegral_step_bound
+#print axioms WrelaVerify.ConductionStability.sum_edgeDelta_zero
+#print axioms WrelaVerify.ConductionStability.sum_netDelta_zero
+#print axioms WrelaVerify.ConductionStability.total_heat_conserved
+#print axioms WrelaVerify.ConductionStability.sum_temp_netDelta
+#print axioms WrelaVerify.ConductionStability.sum_incident_dissipation
+#print axioms WrelaVerify.ConductionStability.local_minmax_bound
+#print axioms WrelaVerify.ConductionStability.weighted_cauchy_bound
+#print axioms WrelaVerify.ConductionStability.lyapunov_diff_eq_deltaV
+#print axioms WrelaVerify.ConductionStability.lyapunov_general_bound
+#print axioms WrelaVerify.ConductionStability.lyapunov_strict_descent
+#print axioms WrelaVerify.ConductionStability.swap_oscillation_counterexample
+#print axioms WrelaVerify.ConductionStability.unstable_overshoot_counterexample
+#print axioms WrelaVerify.ConductionStability.star_junction_counterexample
+#print axioms WrelaVerify.ConductionStability.star_junction_safe_witness
+#print axioms WrelaVerify.ConductionStability.latent_plateau_descent_witness
+#print axioms WrelaVerify.ConductionStability.subquantum_trap_witness
+
+-- WrelaVerify.LedgerLift
+#print axioms WrelaVerify.LedgerLift.StoichSystem.netChange_eq_produced_sub_consumed
+#print axioms WrelaVerify.LedgerLift.StoichSystem.grossConsumed_nonneg
+#print axioms WrelaVerify.LedgerLift.StoichSystem.grossProduced_nonneg
+#print axioms WrelaVerify.LedgerLift.StoichSystem.stoich_nonneg_and_bounded
+#print axioms WrelaVerify.LedgerLift.StoichSystem.stoich_element_conserved
+#print axioms WrelaVerify.LedgerLift.StoichSystem.stoich_mass_conserved
+#print axioms WrelaVerify.LedgerLift.StoichSystem.stoich_first_law
+#print axioms WrelaVerify.LedgerLift.StoichSystem.stoich_cycle_zero_heat
+#print axioms WrelaVerify.LedgerLift.s3Fixture_balanced
+#print axioms WrelaVerify.LedgerLift.s3Fixture_path_equivalence
+#print axioms WrelaVerify.LedgerLift.EnergyStores.spendMetabolic_total
+#print axioms WrelaVerify.LedgerLift.ofS3Inventory_total
+#print axioms WrelaVerify.LedgerLift.transferDelta_eq_in_sub_out
+#print axioms WrelaVerify.LedgerLift.sum_transferDelta_zero
+#print axioms WrelaVerify.LedgerLift.applyAction_conserves
+#print axioms WrelaVerify.LedgerLift.spatial_reaction_segment_lift
+#print axioms WrelaVerify.LedgerLift.s3_sequence_refines_segment
+#print axioms WrelaVerify.LedgerLift.wrap_counterexample
+#print axioms WrelaVerify.LedgerLift.unfunded_heat_counterexample
+#print axioms WrelaVerify.LedgerLift.empty_reverse_pair_counterexample
+#print axioms WrelaVerify.LedgerLift.missing_catalyst_counterexample
+#print axioms WrelaVerify.LedgerLift.overfull_receiver_counterexample
+#print axioms WrelaVerify.LedgerLift.multicell_ledger_segment_witness
+
+-- WrelaVerify.HistoryJump
+#print axioms WrelaVerify.HistoryJump.Jump.valid_implies_S6
+#print axioms WrelaVerify.HistoryJump.Jump.nonempty_requires_unsealed
+#print axioms WrelaVerify.HistoryJump.Jump.identity
+#print axioms WrelaVerify.HistoryJump.Jump.single
+#print axioms WrelaVerify.HistoryJump.Jump.compose
+#print axioms WrelaVerify.HistoryJump.Jump.cut
+#print axioms WrelaVerify.HistoryJump.Jump.unique
+#print axioms WrelaVerify.HistoryJump.checkSpeculativeChain_sound
+#print axioms WrelaVerify.HistoryJump.speculative_sound
+#print axioms WrelaVerify.HistoryJump.speculative_rejects_post_stop_overrun
+#print axioms WrelaVerify.HistoryJump.WorldReceipt.idReceipt_valid
+#print axioms WrelaVerify.HistoryJump.WorldReceipt.singleReceipt_valid
+#print axioms WrelaVerify.HistoryJump.WorldReceipt.concat?_sound
+#print axioms WrelaVerify.HistoryJump.WorldReceipt.concatChain?_sound
+#print axioms WrelaVerify.HistoryJump.memoJump_sound
+#print axioms WrelaVerify.HistoryJump.endpoint_only_cache_insufficient
+#print axioms WrelaVerify.HistoryJump.no_endpoint_only_jump_key
+#print axioms WrelaVerify.HistoryJump.halo_jump_refines_firstStop
+#print axioms WrelaVerify.HistoryJump.halo_jump_refines_segment
+#print axioms WrelaVerify.HistoryJump.RunSummary.bounds
+#print axioms WrelaVerify.HistoryJump.RunSummary.combine_empty_left
+#print axioms WrelaVerify.HistoryJump.RunSummary.combine_empty_right
+#print axioms WrelaVerify.HistoryJump.RunSummary.combine_assoc
+#print axioms WrelaVerify.HistoryJump.RunSummary.ofList_append
+#print axioms WrelaVerify.HistoryJump.RunSummary.clean_sound
+#print axioms WrelaVerify.HistoryJump.RunSummary.cross_seam_600_401_witness
+#print axioms WrelaVerify.HistoryJump.digest_collision_rejection_and_receipt_concat_witness
+
+-- WrelaVerify.RegionPartition
+#print axioms WrelaVerify.RegionPartition.unique_ownership
+#print axioms WrelaVerify.RegionPartition.coord_reconstruct
+#print axioms WrelaVerify.RegionPartition.pages_disjoint
+#print axioms WrelaVerify.RegionPartition.boundary_step_pos
+#print axioms WrelaVerify.RegionPartition.boundary_step_neg
+#print axioms WrelaVerify.RegionPartition.boundary_cell_neighbor_x
+#print axioms WrelaVerify.RegionPartition.quadtree_subface_partition
+#print axioms WrelaVerify.RegionPartition.quadtree_subface_unique
+#print axioms WrelaVerify.RegionPartition.applyAt_total_and_fits
+#print axioms WrelaVerify.RegionPartition.stepNet_safe
+#print axioms WrelaVerify.RegionPartition.network_history_conserved
+#print axioms WrelaVerify.RegionPartition.network_once_only
+#print axioms WrelaVerify.RegionPartition.network_cross_lane_isolation
+#print axioms WrelaVerify.RegionPartition.face_refinement_roundtrip
+#print axioms WrelaVerify.RegionPartition.unequal_restriction_impossible
+
+-- WrelaVerify.DynamicDeltaFlux
+#print axioms WrelaVerify.DynamicDeltaFlux.topoDelta_zero_of_unchanged
+#print axioms WrelaVerify.DynamicDeltaFlux.dynamic_gather_exact
+#print axioms WrelaVerify.DynamicDeltaFlux.dynamic_gather_exact_alt
+#print axioms WrelaVerify.DynamicDeltaFlux.dynamic_signed_room
+#print axioms WrelaVerify.DynamicDeltaFlux.dynamic_prefix_exact
+#print axioms WrelaVerify.DynamicDeltaFlux.fixed_faces_corollary
+#print axioms WrelaVerify.DynamicDeltaFlux.sliding_door_witness_and_counterexample
+
+-- WrelaVerify.WordRegionHistory
+#print axioms WrelaVerify.History.checkCommit_step_parity
+#print axioms WrelaVerify.History.checkCommitTrace_sound
+#print axioms WrelaVerify.History.wordRegions_history
+#print axioms WrelaVerify.History.wordRegions_earliest_stop
+#print axioms WrelaVerify.History.wordRegions_plan_cert
+#print axioms WrelaVerify.History.wordRegions_segment
+
+-- WrelaVerify.ReadEffectCone
+#print axioms WrelaVerify.ReadEffectCone.progEffects_append
+#print axioms WrelaVerify.ReadEffectCone.stmtEffects_covers_all_14_ctors
+#print axioms WrelaVerify.ReadEffectCone.applyPatch_complement
+#print axioms WrelaVerify.ReadEffectCone.cone_patch_exact
+#print axioms WrelaVerify.ReadEffectCone.ordered_alias_order_matters
+#print axioms WrelaVerify.ReadEffectCone.absent_key_invalidation
+#print axioms WrelaVerify.ReadEffectCone.incrementalOne_exact
+#print axioms WrelaVerify.ReadEffectCone.incremental_pipeline_parity
+#print axioms WrelaVerify.ReadEffectCone.incremental_history_firstStop
+#print axioms WrelaVerify.ReadEffectCone.stale_cone_impossible
+#print axioms WrelaVerify.ReadEffectCone.affine_compose_exact
+#print axioms WrelaVerify.ReadEffectCone.affinePow_exact
+#print axioms WrelaVerify.ReadEffectCone.reservoir_jump_exact
+#print axioms WrelaVerify.ReadEffectCone.reservoir_first_hit
+#print axioms WrelaVerify.ReadEffectCone.delayLine_equiv_ticketQueue
+#print axioms WrelaVerify.ReadEffectCone.delay_wrong_horizon_counterexample
+
+-- WrelaVerify.VersionedPolicy
+#print axioms WrelaVerify.VersionedPolicy.authorize_rejects_wrong_owner
+#print axioms WrelaVerify.VersionedPolicy.authorize_rejects_stale_version
+#print axioms WrelaVerify.VersionedPolicy.authorize_rejects_wrong_epoch
+#print axioms WrelaVerify.VersionedPolicy.authorize_rejects_awake_mutation
+#print axioms WrelaVerify.VersionedPolicy.authorize_rejects_unfunded_synthesis
+#print axioms WrelaVerify.VersionedPolicy.authorize_sound
+#print axioms WrelaVerify.VersionedPolicy.clampGrad_bounded
+#print axioms WrelaVerify.VersionedPolicy.stepPrivateTick_conserves
+#print axioms WrelaVerify.VersionedPolicy.applyAuthorizedUpgrade_conserves
+#print axioms WrelaVerify.VersionedPolicy.rollback_preserves_history
+#print axioms WrelaVerify.VersionedPolicy.versioned_private_commits
+
+-- WrelaVerify.SparseCircuitCert
+#print axioms WrelaVerify.SparseCircuitCert.CellPhys.add_zero
+#print axioms WrelaVerify.SparseCircuitCert.sumFlux_zero
+#print axioms WrelaVerify.SparseCircuitCert.inactive_node_invariant
+#print axioms WrelaVerify.SparseCircuitCert.sparseCircuitStep_eq_fullGridStep
+#print axioms WrelaVerify.SparseCircuitCert.sparseCircuit_equiv_fullGrid
+#print axioms WrelaVerify.SparseCircuitCert.capacitive_coupling_elision_unsound
+#print axioms WrelaVerify.SparseCircuitCert.rcStep_energy_conserved
+#print axioms WrelaVerify.SparseCircuitCert.rcStep_bounded_monotone
+#print axioms WrelaVerify.SparseCircuitCert.rc_min_clock_period_bound
+#print axioms WrelaVerify.SparseCircuitCert.rc_full_rail_requires_Tclk_ge_RC
+#print axioms WrelaVerify.SparseCircuitCert.rc_clock_too_fast_counterexample
+#print axioms WrelaVerify.SparseCircuitCert.rc_crossing_and_overshoot_control
+#print axioms WrelaVerify.SparseCircuitCert.substep_aliasing_impossible
+#print axioms WrelaVerify.SparseCircuitCert.odd_ring_oscillator_no_fixed_point
+#print axioms WrelaVerify.SparseCircuitCert.even_ring_has_fixed_point
+
+-- WrelaVerify.ResourceEnvelope
+#print axioms WrelaVerify.ResourceEnvelope.r1_r8_horizon_ticks
+#print axioms WrelaVerify.ResourceEnvelope.r9_century_rate_boundaries
+#print axioms WrelaVerify.ResourceEnvelope.r8_thought_budget_lower_bound
+#print axioms WrelaVerify.ResourceEnvelope.r2_replica_sharing_ceiling
+#print axioms WrelaVerify.ResourceEnvelope.r2_16_replicas_cannot_reach_36x
+#print axioms WrelaVerify.ResourceEnvelope.r2_dense_chunk_exceeds_sram
+#print axioms WrelaVerify.ResourceEnvelope.r3_workgroup_and_optical_bounds
+#print axioms WrelaVerify.ResourceEnvelope.r3_reuse_breakeven
+#print axioms WrelaVerify.ResourceEnvelope.r4_amdahl_ceiling
+#print axioms WrelaVerify.ResourceEnvelope.r4_amdahl_concrete_ceilings
+#print axioms WrelaVerify.ResourceEnvelope.r4_speculative_breakeven
+#print axioms WrelaVerify.ResourceEnvelope.r7_halo_and_extensive_width
+#print axioms WrelaVerify.ResourceEnvelope.firstObstruction_iff_feasible
+#print axioms WrelaVerify.ResourceEnvelope.firstObstruction_refutes
+#print axioms WrelaVerify.ResourceEnvelope.r9_obstructions_and_feasible_witness
+
+-- WrelaVerify.BotanyPipeCert
+#print axioms WrelaVerify.BotanyPipeCert.checkParentCoverage_iff
+#print axioms WrelaVerify.BotanyPipeCert.checkSurvivingMonotone_iff
+#print axioms WrelaVerify.BotanyPipeCert.pipe_parent_coverage
+#print axioms WrelaVerify.BotanyPipeCert.pipe_surviving_area_monotone
+#print axioms WrelaVerify.BotanyPipeCert.pipe_exhausted_pool_defers
+#print axioms WrelaVerify.BotanyPipeCert.pipe_pool_capacity_invariant
+#print axioms WrelaVerify.BotanyPipeCert.water_split_two_conserved
+#print axioms WrelaVerify.BotanyPipeCert.water_split_list_conserved
+#print axioms WrelaVerify.BotanyPipeCert.lockfree_headroom_simultaneous
+#print axioms WrelaVerify.BotanyPipeCert.lockfree_headroom_weighted
+#print axioms WrelaVerify.BotanyPipeCert.prune_conserves_matter
+#print axioms WrelaVerify.BotanyPipeCert.prune_preserves_parent_coverage
+#print axioms WrelaVerify.BotanyPipeCert.witness_botany_positive
+#print axioms WrelaVerify.BotanyPipeCert.neg_botany_controls
+
+-- WrelaVerify.MoralInvariants
+#print axioms WrelaVerify.MoralInvariants.checkValidLayerA_iff
+#print axioms WrelaVerify.MoralInvariants.apophatic_cap_lt_95pct
+#print axioms WrelaVerify.MoralInvariants.clampCertainty_strictly_lt_95pct
+#print axioms WrelaVerify.MoralInvariants.layerA_non_overridable
+#print axioms WrelaVerify.MoralInvariants.godelSwitch_preserves_invariants
+#print axioms WrelaVerify.MoralInvariants.godelSwitch_whitelist_closure
+#print axioms WrelaVerify.MoralInvariants.unverified_claim_zero_prestige
+#print axioms WrelaVerify.MoralInvariants.restoration_clears_grievance
+#print axioms WrelaVerify.MoralInvariants.swapAgentId_injective
+#print axioms WrelaVerify.MoralInvariants.recursive_antimob_symmetric
+#print axioms WrelaVerify.MoralInvariants.recursive_antimob_swap_symmetric
+#print axioms WrelaVerify.MoralInvariants.layerD_noninterference_sufficient
+#print axioms WrelaVerify.MoralInvariants.layerD_mutating_eval_invariant
+#print axioms WrelaVerify.MoralInvariants.witness_moral_positive
+#print axioms WrelaVerify.MoralInvariants.neg_layerD_leak_impossible
+#print axioms WrelaVerify.MoralInvariants.neg_moral_controls
+
+-- WrelaVerify.SsmJepaCert
+#print axioms WrelaVerify.SsmJepaCert.ssmLaneStep_in_i16
+#print axioms WrelaVerify.SsmJepaCert.ssmLaneStep_monotone_unit_step
+#print axioms WrelaVerify.SsmJepaCert.ssm_unclipped_contraction_invariant
+#print axioms WrelaVerify.SsmJepaCert.ssmRunUnclipped_bounded
+#print axioms WrelaVerify.SsmJepaCert.ssm_width_contraction_step
+#print axioms WrelaVerify.SsmJepaCert.ssm_reassociation_counterexample
+#print axioms WrelaVerify.SsmJepaCert.ssmJepa_blanket_isolation
+#print axioms WrelaVerify.SsmJepaCert.ssmJepa_hidden_world_invariant
+#print axioms WrelaVerify.SsmJepaCert.checkSsmJepaCert_sound
+#print axioms WrelaVerify.SsmJepaCert.jepa_energy_step_conserved
+#print axioms WrelaVerify.SsmJepaCert.jepa_energy_trace_conserved
+#print axioms WrelaVerify.SsmJepaCert.witness_ssmjepa_positive
+#print axioms WrelaVerify.SsmJepaCert.neg_ssmJepa_world_leak_impossible
+#print axioms WrelaVerify.SsmJepaCert.neg_ssmjepa_controls
+
+-- WrelaVerify.TimeWarpCert
+#print axioms WrelaVerify.TimeWarpCert.pararealCommit_sound
+#print axioms WrelaVerify.TimeWarpCert.parareal_equiv_serial
+#print axioms WrelaVerify.TimeWarpCert.parareal_segment_preserved
+#print axioms WrelaVerify.TimeWarpCert.checkPararealChain_sound
+#print axioms WrelaVerify.TimeWarpCert.pararealCert_sound
+#print axioms WrelaVerify.TimeWarpCert.mgrit_equiv_serial
+#print axioms WrelaVerify.TimeWarpCert.mgrit_segment_preserved
+#print axioms WrelaVerify.TimeWarpCert.lightcone_cone_agreement
+#print axioms WrelaVerify.TimeWarpCert.lightcone_complement_invariance
+#print axioms WrelaVerify.TimeWarpCert.lightcone_bubble_equiv_lockstep
+#print axioms WrelaVerify.TimeWarpCert.sleepSound_of_localDep
+#print axioms WrelaVerify.TimeWarpCert.lazy_cone_equiv_eager
+#print axioms WrelaVerify.TimeWarpCert.hashlife_dag_equiv_serial
+#print axioms WrelaVerify.TimeWarpCert.hashlife_compose_steps
+#print axioms WrelaVerify.TimeWarpCert.hashlife_history_equiv
+#print axioms WrelaVerify.TimeWarpCert.event_skip_equiv_serial
+#print axioms WrelaVerify.TimeWarpCert.event_skip_first_stop_split
+#print axioms WrelaVerify.TimeWarpCert.reservoir_conserves
+#print axioms WrelaVerify.TimeWarpCert.reservoir_pair_jump
+#print axioms WrelaVerify.TimeWarpCert.reservoir_recursive_macro_jump
+#print axioms WrelaVerify.TimeWarpCert.reservoir_first_stop_tick5
+#print axioms WrelaVerify.TimeWarpCert.archipelago_zero_telepathy
+#print axioms WrelaVerify.TimeWarpCert.archipelago_telepathy_impossible
+#print axioms WrelaVerify.TimeWarpCert.hash_only_unsound
+#print axioms WrelaVerify.TimeWarpCert.endpoint_only_unsound
+#print axioms WrelaVerify.TimeWarpCert.undersized_halo_unsound
+#print axioms WrelaVerify.TimeWarpCert.no_rollback_unsound
+#print axioms WrelaVerify.TimeWarpCert.witness_mgrit_early_stop
+#print axioms WrelaVerify.TimeWarpCert.witness_lightcone_bubble
+
+-- WrelaVerify.ObserverRefinement
+#print axioms WrelaVerify.ObserverRefinement.renderFrame_eq_of_pixel_eq
+#print axioms WrelaVerify.ObserverRefinement.renderFrame_length
+#print axioms WrelaVerify.ObserverRefinement.renderFrame_getElem?
+#print axioms WrelaVerify.ObserverRefinement.readOnly_film_nonperturbation
+#print axioms WrelaVerify.ObserverRefinement.evalFilmFrameMem_eq
+#print axioms WrelaVerify.ObserverRefinement.observer_preserves_history_segment
+#print axioms WrelaVerify.ObserverRefinement.filmWord_state_only_sufficient
+#print axioms WrelaVerify.ObserverRefinement.prepareFilm_frame_parity
+#print axioms WrelaVerify.ObserverRefinement.prepareFilm_frame_state_sufficient
+#print axioms WrelaVerify.ObserverRefinement.illicit_write_observer_breaks_invariance
+#print axioms WrelaVerify.ObserverRefinement.evalPureArray_respects
+#print axioms WrelaVerify.ObserverRefinement.pureSimpCert_sound
+#print axioms WrelaVerify.ObserverRefinement.purePruneCert_sound
+#print axioms WrelaVerify.ObserverRefinement.wordOpt_pure_pipeline_frame_parity
+#print axioms WrelaVerify.ObserverRefinement.wordOpt_wrong_fold_rejected
+#print axioms WrelaVerify.ObserverRefinement.sdfRaymarch3D_range_cutoff_invariance
+#print axioms WrelaVerify.ObserverRefinement.sdfRaymarch3D_occlusion_invariance
+#print axioms WrelaVerify.ObserverRefinement.shadeRayExactRGB_occlusion_invariance
+#print axioms WrelaVerify.ObserverRefinement.shadeRayExactRGB_far_cutoff_invariance
+#print axioms WrelaVerify.ObserverRefinement.fovea_matches_full_pixel
+#print axioms WrelaVerify.ObserverRefinement.held_cross_clock_observation_exact
+#print axioms WrelaVerify.ObserverRefinement.stale_held_observation_impossible
+#print axioms WrelaVerify.ObserverRefinement.c1_range_and_occlusion_witness

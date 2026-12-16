@@ -11,3 +11,4 @@ import WrelaBackends.PassRegression
 import WrelaBackends.ObserveWasm
 import WrelaBackends.LineTile
 import WrelaBackends.TileArgs
+import WrelaBackends.FilmModular
