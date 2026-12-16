@@ -42,12 +42,17 @@ pub use backbone::{
 pub use checkpoint::{
     decode_wmind_bytes, encode_wmind_bytes, load_wmind_from_path, save_wmind_to_path, WMIND_MAGIC,
 };
-pub use dialogue_adapter::RealMindDialogueResident;
+pub use dialogue_adapter::{DialogueTurnMode, RealMindDialogueResident};
 pub use kbank_mcts::{
-    apply_grid_program, deliberate_spatial_puct_mcts, deliberate_spatial_puct_mcts_with_policy,
-    demo_structural_signature, eval_program_on_demos, sig_similarity_q12, DeliberationOutcome,
-    GridExecState, GridMicroOp, KBank, KBankConcept, LearnedMctsPolicy, UnresolvedTension,
-    KBANK_MAX_CONCEPTS, KBANK_MAX_TENSIONS, MCTS_MAX_DEPTH, NUM_PRIMITIVE_OPS, POLICY_FEAT_DIM,
+    apply_grid_program, backbone_loop_a_prior_and_value, deliberate_spatial_puct_mcts,
+    deliberate_unified_puct_mcts, demo_structural_signature, discover_valley_conjectures_into_kbank,
+    distill_conjecture_awake_and_queue_sleep, encode_loop_a_packets, eval_program_on_demos,
+    extract_demo_symbols, record_spatial_distillation_episodes, sig_similarity_q12,
+    CompetingHypothesis, ConjectureDomain, ConjectureState, CoreOp, CounterexampleRecord,
+    DeliberationOutcome, KBank, KBankConcept, UnifiedValleyConjectureEngine, UnresolvedTension,
+    BOS_LOOP_A_POLICY, BOS_LOOP_A_VALUE, DEFAULT_CONJECTURE_FUEL, KBANK_MAX_CONCEPTS,
+    KBANK_MAX_COUNTEREXAMPLES, KBANK_MAX_HYPOTHESES, KBANK_MAX_TENSIONS, LOOP_A_TOK_BASE,
+    LOOP_A_VAL_BASE, MCTS_MAX_DEPTH, NUM_POLICY_SLOTS,
 };
 pub use episodic_memory::{
     EpisodicSemanticMemory, MemorySlot, ReplayEpisode, ReplayTarget, ReplayTick,
@@ -215,6 +220,9 @@ pub struct BlanketEnforcedResident {
     pub memory: EpisodicSemanticMemory,
     pub elig: EPropEligibility,
     pub bptt: SleepBpttState,
+    /// Unified private Loop A <-> Loop B `KBank` concept library, competing hypotheses,
+    /// counterexamples, and `#281` Zeigarnik tension queue owned directly by `AgentMindV2`!
+    pub kbank: KBank,
     pub energy_budget_mj: u64,
     pub total_energy_spent_mj: u64,
     pub awake_ticks: u64,
@@ -230,6 +238,7 @@ impl Clone for BlanketEnforcedResident {
             memory: self.memory.clone(),
             elig: self.elig.clone(),
             bptt: self.bptt.clone(),
+            kbank: self.kbank.clone(),
             energy_budget_mj: self.energy_budget_mj,
             total_energy_spent_mj: self.total_energy_spent_mj,
             awake_ticks: self.awake_ticks,
@@ -272,6 +281,7 @@ impl BlanketEnforcedResident {
             memory,
             elig,
             bptt,
+            kbank: KBank::new(),
             energy_budget_mj,
             total_energy_spent_mj: 0,
             awake_ticks: 0,
@@ -288,6 +298,7 @@ impl BlanketEnforcedResident {
         memory: EpisodicSemanticMemory,
         elig: EPropEligibility,
         bptt: SleepBpttState,
+        kbank: KBank,
         energy_budget_mj: u64,
         total_energy_spent_mj: u64,
         awake_ticks: u64,
@@ -299,6 +310,7 @@ impl BlanketEnforcedResident {
             memory,
             elig,
             bptt,
+            kbank,
             energy_budget_mj,
             total_energy_spent_mj,
             awake_ticks,
@@ -638,5 +650,37 @@ impl BlanketEnforcedResident {
 
     pub fn state_hash(&self) -> u64 {
         self.backbone.state_hash()
+    }
+
+    /// Run one `#281` Zeigarnik idle micro-incubation step directly on this `AgentMindV2`'s
+    /// unified `KBank`, compiling verified abstractions, queuing sleep distillation episodes
+    /// into `self.memory`, and actively forgetting resolved working-memory tensions!
+    pub fn idle_micro_incubate(&mut self, budget_rollouts: usize) -> bool {
+        let mut kb = std::mem::take(&mut self.kbank);
+        let solved = kb.idle_micro_incubate(Some(self), budget_rollouts);
+        self.kbank = kb;
+        solved
+    }
+
+    /// Run unified Loop A PUCT-MCTS deliberation using this `AgentMindV2`'s own `KBank` and
+    /// optionally its main SSM + Sparse `2*E8` MoE backbone for policy/value guidance!
+    pub fn deliberate_spatial(
+        &mut self,
+        demos: &[([u8; GRID_CELLS], [u8; GRID_CELLS])],
+        budget_rollouts: usize,
+        use_kbank: bool,
+        use_backbone_prior: bool,
+    ) -> DeliberationOutcome {
+        let kb = std::mem::take(&mut self.kbank);
+        let out = deliberate_unified_puct_mcts(
+            demos,
+            &kb,
+            Some(self),
+            budget_rollouts,
+            use_kbank,
+            use_backbone_prior,
+        );
+        self.kbank = kb;
+        out
     }
 }

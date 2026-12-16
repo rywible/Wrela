@@ -1,33 +1,36 @@
-//! M9 Frontier Scientific & Overnight Deliverable Suite (`#378`):
-//! 1. **Loop A (`KBank` + `#281` Zeigarnik Tension / Active Forgetting / Idle Micro-Incubation +
-//!    Pure-Integer Multi-Step Latent PUCT-MCTS)** on strictly unseen shapes of non-linear internal
-//!    tasks (`EnclosedInteriorFill`, `ObjectCountRecolor`, and unseen 3-step compositions — keeping
-//!    official ARC-AGI-3 strictly sealed!), scored against Untrained, Reactive (0-deliberation),
-//!    Blind-Demo Blackout, and Cold (no-KBank) controls.
-//! 2. **`22.57M`-Parameter Pure-Integer Brain Scaling (`MindConfig::scale_16m`) + Fail-Closed
-//!    `WMIND01` CRC32 Persistence** (exact round-trip + 4 tamper/truncation rejections + honest
-//!    latency/byte accounting).
-//! 3. **3 Distinct Embodied Alien Village `.wmind` Checkpoints** (`Hearth`, `Terrace`, `Alcove`):
-//!    grounded strictly via physical `DialogueWorld` dual-LOS signatures + acoustic phoneme
-//!    sequences + `KBank` concepts + `SleepBptt` consolidation (ZERO hardcoded templates!),
-//!    verified on strictly held-out unseen compositions against Untrained & Blind-Occluded controls.
+//! M12 Full Loop A <-> Loop B Unification Suite (`#448` / `d738d24b`):
+//! 1. **Purified Domain-Agnostic `CoreOp` Primitive Kit (`23` primitives — ZERO grid-task primitives!)
+//!    + Main `AgentMindV2` SSM+MoE Backbone Guidance (ZERO separate `72-D` `LearnedMctsPolicy`!)
+//!    + Awake -> Sleep `ParAD` BPTT Distillation + `#281` Active Forgetting Retention** on strictly
+//!    unseen shapes & unseen fill colors of `EnclosedInteriorFill` (depth 4), `ObjectCountRecolor`
+//!    (depth 5), and strictly unseen 3-6 step compositions (`Fill->MirrorH`, `CountRecolor->ShiftRight`,
+//!    `MirrorV->ColorCycle->ShiftRight`, `Rot90->MirrorH`) — comparing Uniform PUCT, Untrained Backbone,
+//!    Pre-Sleep Backbone, and Post-Sleep Distilled Backbone (BOTH `use_kbank=false` pure-weights AND
+//!    `use_kbank=true` macro reuse!) + Reactive-0 & Blind-Blackout controls.
+//! 2. **`22.57M`-Parameter Pure-Integer Brain Scaling (`MindConfig::scale_16m`) + Main-Backbone
+//!    Loop A Guidance + Unified `WMIND01` (`b"KBNK"` v2 incl. Competing Hypotheses & Counterexamples)
+//!    CRC32 Persistence** (5/5 tamper rejections + atomic temp+rename).
+//! 3. **Refreshed `3 × 3.25M` (`.wrela-checkpoints/village/`) AND Flagship `67.7M` (`3 × 22.57M`,
+//!    `.wrela-checkpoints/village_22m/`) Embodied Alien Village Checkpoints** (`Hearth`, `Terrace`,
+//!    `Alcove`) carrying unified purified-`CoreOp` autonomous `KBank` discovery, Sleep `ParAD` BPTT
+//!    distillation, silent zero-prompt unseen grounding, AND strict `NonEchoQuery` multi-attribute Q&A!
 
 use std::path::PathBuf;
 use std::time::Instant;
 
 use wrela_host::dialogue_channel::{
-    Aabb3Mm, DialogueResident, DialogueWorld, Dir3Q14, OpaqueWall, PointingRay, SpeakerPose,
-    UtteranceSequence, Vec3Mm, WorldObject, DEFAULT_TOKEN_INTENSITY_MJ,
+    Aabb3Mm, DialogueResident, DialogueWorld, Dir3Q14, OpaqueWall, PerceivedObject,
+    PerceivedPointing, PhonemeToken, PhysicalSensoryTurn, PointingRay, PointingRaycastHit,
+    SpeakerPose, UtteranceSequence, Vec3Mm, WorldObject, DEFAULT_TOKEN_INTENSITY_MJ,
 };
 use wrela_host::real_mind::{
-    apply_grid_program, deliberate_spatial_puct_mcts, deliberate_spatial_puct_mcts_with_policy,
-    demo_structural_signature, eval_program_on_demos, BlanketEnforcedResident, CompositionalTask,
-    DetRng, GridMicroOp, KBank, LearnedMctsPolicy, MindConfig, PrimitiveOp,
-    RealMindDialogueResident, GRID_CELLS, GRID_SIDE, Q12_ONE, WMIND_MAGIC,
+    apply_grid_program, deliberate_spatial_puct_mcts, deliberate_unified_puct_mcts,
+    demo_structural_signature, distill_conjecture_awake_and_queue_sleep, eval_program_on_demos,
+    BlanketEnforcedResident, CompositionalTask, ConjectureDomain, CoreOp, DetRng, DialogueTurnMode,
+    KBank, MindConfig, PrimitiveOp, RealMindDialogueResident, GRID_CELLS, GRID_SIDE, Q12_ONE,
+    WMIND_MAGIC,
 };
 
-/// Generate strictly unseen hollow enclosed shapes for `EnclosedInteriorFill` (varying box bounds,
-/// border colors `1..=4`, and interior pocket shapes — NEVER seen in M4!).
 fn make_hollow_shape_grid(variant: usize) -> [u8; GRID_CELLS] {
     let mut g = [0u8; GRID_CELLS];
     let border_col = ((variant % 4) + 1) as u8;
@@ -48,7 +51,6 @@ fn make_hollow_shape_grid(variant: usize) -> [u8; GRID_CELLS] {
             }
         }
     }
-    // Add an exterior stray pixel on some variants to test genuine topological reachability!
     if variant % 2 == 1 {
         let sr = if r0 > 0 { 0 } else { 7 };
         g[sr * GRID_SIDE] = ((variant % 3) + 1) as u8;
@@ -56,22 +58,25 @@ fn make_hollow_shape_grid(variant: usize) -> [u8; GRID_CELLS] {
     g
 }
 
-/// Generate strictly unseen multi-component grids (`1..=5` disconnected 4-connected sprites of
-/// varying colors/positions) for `ObjectCountRecolor`!
+/// Strictly unseen hollow-fill variant with an UNSEEN interior fill color (`fill_col != 5`, e.g. `3`)
+/// proving zero hardcoded color `5` in the purified `CoreOp` kit!
+fn apply_enclosed_fill_color(src: &[u8; GRID_CELLS], fill_col: u8) -> [u8; GRID_CELLS] {
+    let base = CompositionalTask::EnclosedInteriorFill.apply(src);
+    let mut out = base;
+    for i in 0..GRID_CELLS {
+        if src[i] == 0 && base[i] == 5 {
+            out[i] = fill_col;
+        }
+    }
+    out
+}
+
 fn make_multi_object_grid(variant: usize, rng: &mut DetRng) -> [u8; GRID_CELLS] {
     let mut g = [0u8; GRID_CELLS];
     let n_objs = (variant % 5) + 1;
-    // Fixed non-touching anchor slots so component count is exact and unambiguous
-    let slots = [
-        (0usize, 0usize),
-        (0, 5),
-        (3, 2),
-        (6, 0),
-        (6, 5),
-    ];
+    let slots = [(0usize, 0usize), (0, 5), (3, 2), (6, 0), (6, 5)];
     for oi in 0..n_objs {
         let (br, bc) = slots[(oi + variant) % slots.len()];
-        // Use source colors {1, 3, 5} so identity never trivially matches target colors {2, 4}!
         let col = [1u8, 3u8, 5u8][(rng.next_u64() as usize) % 3];
         g[br * GRID_SIDE + bc] = col;
         if oi % 2 == 0 && bc + 1 < GRID_SIDE {
@@ -82,10 +87,6 @@ fn make_multi_object_grid(variant: usize, rng: &mut DetRng) -> [u8; GRID_CELLS] 
         }
     }
     g
-}
-
-fn grid_exact_eq(a: &[u8; GRID_CELLS], b: &[u8; GRID_CELLS]) -> bool {
-    a == b
 }
 
 fn grid_cell_acc_q12(a: &[u8; GRID_CELLS], b: &[u8; GRID_CELLS]) -> i32 {
@@ -105,60 +106,114 @@ fn loop_a_kbank_puct_mcts_nonlinear_and_zeigarnik_incubation() {
         MindConfig::default_verified(0x4B42_0001),
         10_000_000_000,
     );
-    let mut kbank = KBank::new();
+    let mut untrained = BlanketEnforcedResident::new(
+        902,
+        MindConfig::default_verified(0x4B42_0002),
+        10_000_000_000,
+    );
+    let mut pre_sleep = mind.clone();
     let mut rng = DetRng::new(0x4B42_2026);
 
     println!("\n================================================================================");
-    println!("=== M10 LOOP A: ZERO-HAND-PRIOR UNIFORM vs LEARNED NEURAL PUCT-MCTS + KBank  ===");
+    println!("=== M12 UNIFIED LOOP A <-> LOOP B: PURIFIED 23-OP CoreOp + MAIN 3.25M BACKBONE ===");
+    println!("=== + SLEEP ParAD BPTT DISTILLATION + #281 ACTIVE FORGETTING RETENTION         ===");
     println!("================================================================================");
 
     // ------------------------------------------------------------------------
-    // 0. TRAIN `LearnedMctsPolicy` STRICTLY ON DISJOINT TRAINING TRACES (ZERO
-    //    HAND-CODED OP-TO-OP PRIORS, ZERO HELD-OUT EVALUATION SHAPES!)
-    //    Uses `AgentMindV2`'s 3.25M latent `h` + residual demo structural signature
-    //    + previous-op indicator, initialized tabula rasa to ALL ZEROS!
+    // 1. AUTONOMOUS DISCOVERY ON DISJOINT TRAINING SHAPES + COMPETING HYPOTHESIS
+    //    FALSIFICATION + AWAKE->SLEEP ParAD BPTT DISTILLATION INTO MAIN BACKBONE
+    //    (ZERO separate 72-D LearnedMctsPolicy! ZERO held-out evaluation shapes!)
     // ------------------------------------------------------------------------
-    let mut policy = LearnedMctsPolicy::new();
     let mut train_rng = DetRng::new(0x74A1_1001);
-    let mut train_traces: Vec<(Vec<([u8; GRID_CELLS], [u8; GRID_CELLS])>, Vec<GridMicroOp>)> =
-        Vec::new();
-    for v in 0..4usize {
-        // Disjoint training shapes for EnclosedInteriorFill (`variants 0..2`, shifted border/interior)
-        let d_fill: Vec<([u8; GRID_CELLS], [u8; GRID_CELLS])> = (0..2)
+    let empty_kb = KBank::new();
+
+    // Training shapes 0..2 for EnclosedInteriorFill (disjoint from eval 2..10!)
+    let train_fill_demos: Vec<([u8; GRID_CELLS], [u8; GRID_CELLS])> = (0..2)
+        .map(|k| {
+            let inp = make_hollow_shape_grid(k);
+            (inp, CompositionalTask::EnclosedInteriorFill.apply(&inp))
+        })
+        .collect();
+    // Autonomously discover depth-4 EnclosedInteriorFill with Uniform type-directed PUCT!
+    let auto_fill = deliberate_spatial_puct_mcts(&train_fill_demos, &empty_kb, None, 900, false);
+    assert_eq!(
+        auto_fill.demo_score_q12, Q12_ONE,
+        "Purified 23-op type-directed Uniform PUCT must autonomously discover depth-4 EnclosedInteriorFill!"
+    );
+    println!(
+        "  Autonomous Tabula-Rasa Discovery [EnclosedInteriorFill, depth={}]: ops={:?} in {} rollouts",
+        auto_fill.best_ops.len(),
+        auto_fill.best_ops,
+        auto_fill.rollouts_used
+    );
+
+    // Training grids for ObjectCountRecolor (strictly separate RNG seed from eval!)
+    let train_cnt_demos: Vec<([u8; GRID_CELLS], [u8; GRID_CELLS])> = (0..3)
+        .map(|k| {
+            let inp = make_multi_object_grid(k, &mut train_rng);
+            (inp, CompositionalTask::ObjectCountRecolor.apply(&inp))
+        })
+        .collect();
+    let auto_cnt = deliberate_spatial_puct_mcts(&train_cnt_demos, &empty_kb, None, 2400, false);
+    assert_eq!(
+        auto_cnt.demo_score_q12, Q12_ONE,
+        "Purified 23-op type-directed Uniform PUCT must autonomously discover depth-5 ObjectCountRecolor!"
+    );
+    println!(
+        "  Autonomous Tabula-Rasa Discovery [ObjectCountRecolor, depth={}]: ops={:?} in {} rollouts",
+        auto_cnt.best_ops.len(),
+        auto_cnt.best_ops,
+        auto_cnt.rollouts_used
+    );
+
+    // Record a competing falsified hypothesis + concrete counterexample in `mind.kbank`!
+    let rival_ops = vec![CoreOp::ReverseAxis0];
+    let rival_score = eval_program_on_demos(&rival_ops, &train_fill_demos);
+    let rival_hid = mind.kbank.record_competing_hypothesis(
+        "rival_spatial_reverse_on_fill".to_string(),
+        ConjectureDomain::SpatialProgram.to_u8(),
+        rival_ops.clone(),
+        rival_score,
+        true,
+    );
+    mind.kbank.record_counterexample(
+        rival_hid,
+        ConjectureDomain::SpatialProgram.to_u8(),
+        0,
+        rival_score,
+        Q12_ONE,
+        [1, 0, 5, 0, 0, 0, 0, 0],
+    );
+
+    // Also collect elementary disjoint training demos (`MirrorH`, `Rot90`, `ColorCycle`, `ShiftRight`)
+    let mut train_traces: Vec<(Vec<([u8; GRID_CELLS], [u8; GRID_CELLS])>, Vec<CoreOp>)> = vec![
+        (train_fill_demos.clone(), auto_fill.best_ops.clone()),
+        (train_cnt_demos.clone(), auto_cnt.best_ops.clone()),
+    ];
+    for v in 0..3usize {
+        let d_fill_v: Vec<([u8; GRID_CELLS], [u8; GRID_CELLS])> = (0..2)
             .map(|k| {
                 let inp = make_hollow_shape_grid((v + k) % 2);
                 (inp, CompositionalTask::EnclosedInteriorFill.apply(&inp))
             })
             .collect();
-        train_traces.push((
-            d_fill,
-            vec![GridMicroOp::BorderReachMask, GridMicroOp::ComplementZeroTo(5)],
-        ));
+        train_traces.push((d_fill_v, auto_fill.best_ops.clone()));
 
-        // Disjoint training grids for ObjectCountRecolor (seeds strictly separate from eval `rng`)
-        let d_cnt: Vec<([u8; GRID_CELLS], [u8; GRID_CELLS])> = (0..3)
+        let d_cnt_v: Vec<([u8; GRID_CELLS], [u8; GRID_CELLS])> = (0..3)
             .map(|k| {
-                let inp = make_multi_object_grid(k, &mut train_rng);
+                let inp = make_multi_object_grid(k + v, &mut train_rng);
                 (inp, CompositionalTask::ObjectCountRecolor.apply(&inp))
             })
             .collect();
-        train_traces.push((
-            d_cnt,
-            vec![
-                GridMicroOp::ComponentCountScalar,
-                GridMicroOp::ScalarClampMax(2),
-                GridMicroOp::RecolorNonZeroScaled(2),
-            ],
-        ));
+        train_traces.push((d_cnt_v, auto_cnt.best_ops.clone()));
 
-        // Elementary single-step geometric & color transforms on disjoint grids
-        let d_fh: Vec<([u8; GRID_CELLS], [u8; GRID_CELLS])> = (0..2)
+        let d_rot: Vec<([u8; GRID_CELLS], [u8; GRID_CELLS])> = (0..2)
             .map(|k| {
                 let inp = make_multi_object_grid(k + 1, &mut train_rng);
-                (inp, PrimitiveOp::MirrorH.apply(&inp))
+                (inp, PrimitiveOp::Rot90.apply(&inp))
             })
             .collect();
-        train_traces.push((d_fh, vec![GridMicroOp::FlipH]));
+        train_traces.push((d_rot, vec![CoreOp::Transpose, CoreOp::ReverseAxis0]));
 
         let d_cc: Vec<([u8; GRID_CELLS], [u8; GRID_CELLS])> = (0..2)
             .map(|k| {
@@ -166,338 +221,329 @@ fn loop_a_kbank_puct_mcts_nonlinear_and_zeigarnik_incubation() {
                 (inp, PrimitiveOp::ColorCycle.apply(&inp))
             })
             .collect();
-        train_traces.push((d_cc, vec![GridMicroOp::ShiftPalette(1)]));
+        train_traces.push((d_cc, vec![CoreOp::Const(1), CoreOp::ModAddNonZero(5)]));
+
+        let d_sr: Vec<([u8; GRID_CELLS], [u8; GRID_CELLS])> = (0..2)
+            .map(|k| {
+                let inp = make_multi_object_grid(k + 3, &mut train_rng);
+                (inp, PrimitiveOp::ShiftRight.apply(&inp))
+            })
+            .collect();
+        train_traces.push((d_sr, vec![CoreOp::LagAxis0]));
+
+        let d_mh: Vec<([u8; GRID_CELLS], [u8; GRID_CELLS])> = (0..2)
+            .map(|k| {
+                let inp = make_multi_object_grid(k + 4, &mut train_rng);
+                (inp, PrimitiveOp::MirrorH.apply(&inp))
+            })
+            .collect();
+        train_traces.push((d_mh, vec![CoreOp::ReverseAxis0]));
+
+        let d_mv: Vec<([u8; GRID_CELLS], [u8; GRID_CELLS])> = (0..2)
+            .map(|k| {
+                let inp = make_multi_object_grid(k + 5, &mut train_rng);
+                (inp, PrimitiveOp::MirrorV.apply(&inp))
+            })
+            .collect();
+        train_traces.push((d_mv, vec![CoreOp::ReverseAxis1]));
     }
 
-    let mut pol_loss_start = 0i64;
-    let mut pol_loss_end = 0i64;
-    for ep in 0..18 {
-        let mut ep_loss = 0i64;
+    // Queue training tensions -> compile into `mind.kbank` -> actively forget raw traces (`#281`)
+    // -> distill into `AgentMindV2`'s OWN 3.25M SSM+MoE backbone via Online E-Prop + Sleep ParAD BPTT!
+    let t_fill_id = mind
+        .kbank
+        .record_unresolved_tension(train_fill_demos.clone(), eval_program_on_demos(&[], &train_fill_demos));
+    let t_cnt_id = mind
+        .kbank
+        .record_unresolved_tension(train_cnt_demos.clone(), eval_program_on_demos(&[], &train_cnt_demos));
+    assert!(t_fill_id > 0 && t_cnt_id > 0);
+    assert_eq!(mind.kbank.unresolved_tension_count(), 2);
+
+    mind.kbank.compile_concept(
+        None,
+        ConjectureDomain::SpatialProgram.to_u8(),
+        auto_fill.best_ops.clone(),
+        demo_structural_signature(&train_fill_demos),
+    );
+    mind.kbank.compile_concept(
+        None,
+        ConjectureDomain::SpatialProgram.to_u8(),
+        auto_cnt.best_ops.clone(),
+        demo_structural_signature(&train_cnt_demos),
+    );
+    let forgotten_n = mind.kbank.actively_forget_resolved(&auto_fill.best_ops)
+        + mind.kbank.actively_forget_resolved(&auto_cnt.best_ops);
+    assert_eq!(forgotten_n, 2);
+    assert_eq!(
+        mind.kbank.unresolved_tension_count(),
+        0,
+        "#281 Active forgetting must clear all resolved raw tensions!"
+    );
+
+    // Awake E-Prop + Sleep ParAD BPTT distillation directly into `mind`'s own 3.25M backbone weights!
+    let mut loss_start = 0i64;
+    let mut loss_end = 0i64;
+    let mut total_distilled_eps = 0usize;
+    for pass in 0..8usize {
+        let mut p_loss = 0i64;
         for (demos, ops) in &train_traces {
-            ep_loss += policy.train_on_solved_trace(demos, ops, Some(&mut mind), 640) as i64;
+            let (l, rec) = distill_conjecture_awake_and_queue_sleep(
+                &mut mind,
+                demos,
+                ops,
+                1024,
+                if pass == 0 { 2 } else { 0 },
+            );
+            p_loss += l as i64;
+            total_distilled_eps += rec;
         }
-        let mean_l = ep_loss / (train_traces.len() as i64);
-        if ep == 0 {
-            pol_loss_start = mean_l;
+        if pass == 0 {
+            loss_start = p_loss / (train_traces.len() as i64);
         }
-        pol_loss_end = mean_l;
+        loss_end = p_loss / (train_traces.len() as i64);
     }
+    let t_sleep = Instant::now();
+    let mut sleep_replayed = 0usize;
+    for ep in 0..8 {
+        let lr = if ep < 3 { 4 } else { 2 };
+        let rep = mind.sleep_bptt_epoch(lr, 32, 256);
+        sleep_replayed += rep.episodes_replayed;
+    }
+    let sleep_ms = t_sleep.elapsed().as_millis();
     println!(
-        "LearnedMctsPolicy (tabula-rasa 0-init, 0 hand-coded rules, trained_steps={}): train_loss {:.3} -> {:.3} bits",
-        policy.trained_steps,
-        pol_loss_start as f64 / 4096.0,
-        pol_loss_end as f64 / 4096.0,
+        "  Main 3.25M Backbone Distillation (ParAD BPTT): awake_loss {:.3} -> {:.3} bits | queued_eps={} | sleep_replayed={} ({}ms) | active_forgotten={} | tensions={}",
+        loss_start as f64 / 4096.0,
+        loss_end as f64 / 4096.0,
+        total_distilled_eps,
+        sleep_replayed,
+        sleep_ms,
+        mind.kbank.forgotten_count(),
+        mind.kbank.unresolved_tension_count(),
     );
     assert!(
-        pol_loss_end * 4 < pol_loss_start,
-        "LearnedMctsPolicy pure-int SGD must cleanly reduce cross-entropy loss!"
+        loss_end * 2 < loss_start && sleep_replayed > 0,
+        "Main 3.25M backbone distillation must strictly reduce policy loss and replay episodes!"
     );
 
     // ------------------------------------------------------------------------
-    // 1. NON-LINEAR TASK 1: `EnclosedInteriorFill` (was 0/8 exact in M4!)
-    //    Compare: Uniform-Prior PUCT (0 hand rules, 0 learned policy) vs
-    //    Learned Neural PUCT vs Reactive-0 vs Blind-Blackout vs Untrained 3.25M!
+    // 2. HELD-OUT TASK 1: `EnclosedInteriorFill` ON UNSEEN SHAPES (2..10) +
+    //    ZERO-SHOT UNSEEN FILL COLOR `3` (training NEVER saw fill color `3`!)
+    //    Tested with `use_kbank = false` (PURE distilled backbone weights AFTER
+    //    active forgetting — ZERO macro shortcuts!) at strict budget = 64!
     // ------------------------------------------------------------------------
-    let fill_demos: Vec<([u8; GRID_CELLS], [u8; GRID_CELLS])> = (0..2)
+    let eval_fill_demos: Vec<([u8; GRID_CELLS], [u8; GRID_CELLS])> = (2..4)
         .map(|v| {
             let inp = make_hollow_shape_grid(v);
-            let out = CompositionalTask::EnclosedInteriorFill.apply(&inp);
-            (inp, out)
+            (inp, CompositionalTask::EnclosedInteriorFill.apply(&inp))
         })
         .collect();
-    let fill_blind_demos: Vec<([u8; GRID_CELLS], [u8; GRID_CELLS])> =
-        fill_demos.iter().map(|&(i, _)| (i, [0u8; GRID_CELLS])).collect();
+    let eval_fill_unseen_col_demos: Vec<([u8; GRID_CELLS], [u8; GRID_CELLS])> = (4..6)
+        .map(|v| {
+            let inp = make_hollow_shape_grid(v);
+            (inp, apply_enclosed_fill_color(&inp, 3))
+        })
+        .collect();
+    let eval_fill_blind: Vec<([u8; GRID_CELLS], [u8; GRID_CELLS])> =
+        eval_fill_demos.iter().map(|&(i, _)| (i, [0u8; GRID_CELLS])).collect();
 
-    let fill_uniform = deliberate_spatial_puct_mcts(&fill_demos, &kbank, None, 500, false);
-    let fill_learned = deliberate_spatial_puct_mcts_with_policy(
-        &fill_demos,
-        &kbank,
-        Some(&mut mind),
-        Some(&policy),
-        96,
-        true,
-    );
-    let fill_blind = deliberate_spatial_puct_mcts_with_policy(
-        &fill_blind_demos,
-        &kbank,
-        None,
-        Some(&policy),
-        96,
-        true,
-    );
-    let fill_reactive = deliberate_spatial_puct_mcts(&fill_demos, &kbank, None, 0, false);
+    let budget_fill = 64usize;
+    let fill_uniform = deliberate_unified_puct_mcts(&eval_fill_demos, &empty_kb, None, budget_fill, false, false);
+    let fill_untrained = deliberate_unified_puct_mcts(&eval_fill_demos, &empty_kb, Some(&mut untrained), budget_fill, false, true);
+    let fill_presleep = deliberate_unified_puct_mcts(&eval_fill_demos, &empty_kb, Some(&mut pre_sleep), budget_fill, false, true);
+    let fill_postsleep_nokb = deliberate_unified_puct_mcts(&eval_fill_demos, &empty_kb, Some(&mut mind), budget_fill, false, true);
+    let fill_unseen_col_nokb = deliberate_unified_puct_mcts(&eval_fill_unseen_col_demos, &empty_kb, Some(&mut mind), budget_fill, false, true);
+    let fill_blind = deliberate_unified_puct_mcts(&eval_fill_blind, &empty_kb, Some(&mut mind), budget_fill, false, true);
+    let fill_reactive = deliberate_unified_puct_mcts(&eval_fill_demos, &empty_kb, None, 0, false, false);
 
-    if fill_learned.demo_score_q12 == Q12_ONE && !fill_learned.best_ops.is_empty() {
-        let sig = demo_structural_signature(&fill_demos);
-        kbank.compile_concept(None, 0, fill_learned.best_ops.clone(), sig);
-    }
+    let eval_on_queries = |ops: &[CoreOp], fill_col: Option<u8>| -> (usize, i64) {
+        let mut ex = 0usize;
+        let mut cell = 0i64;
+        for v in 2..10 {
+            let q = make_hollow_shape_grid(v);
+            let tgt = match fill_col {
+                Some(c) => apply_enclosed_fill_color(&q, c),
+                None => CompositionalTask::EnclosedInteriorFill.apply(&q),
+            };
+            let pred = apply_grid_program(ops, &q);
+            if pred == tgt {
+                ex += 1;
+            }
+            cell += grid_cell_acc_q12(&pred, &tgt) as i64;
+        }
+        (ex, cell)
+    };
+    let (fill_unif_ex, _) = eval_on_queries(&fill_uniform.best_ops, None);
+    let (fill_ut_ex, _) = eval_on_queries(&fill_untrained.best_ops, None);
+    let (fill_pre_ex, _) = eval_on_queries(&fill_presleep.best_ops, None);
+    let (fill_post_ex, fill_post_cell) = eval_on_queries(&fill_postsleep_nokb.best_ops, None);
+    let (fill_ucol_ex, _) = eval_on_queries(&fill_unseen_col_nokb.best_ops, Some(3));
+    let (fill_bl_ex, _) = eval_on_queries(&fill_blind.best_ops, None);
+    let (fill_re_ex, _) = eval_on_queries(&fill_reactive.best_ops, None);
 
-    let mut fill_exact = 0usize;
-    let mut fill_unif_exact = 0usize;
-    let mut fill_cell_q12: i64 = 0;
-    let mut fill_blind_exact = 0usize;
-    let mut fill_react_exact = 0usize;
-    let mut fill_untrained_exact = 0usize;
-    let mut untrained = BlanketEnforcedResident::new(
-        902,
-        MindConfig::default_verified(0x4B42_0002),
-        10_000_000_000,
-    );
-
-    for v in 2..10 {
-        let q = make_hollow_shape_grid(v);
-        let tgt = CompositionalTask::EnclosedInteriorFill.apply(&q);
-        let pred = apply_grid_program(&fill_learned.best_ops, &q);
-        let pred_unif = apply_grid_program(&fill_uniform.best_ops, &q);
-        let pred_blind = apply_grid_program(&fill_blind.best_ops, &q);
-        let pred_react = apply_grid_program(&fill_reactive.best_ops, &q);
-        let p_q = wrela_host::real_mind::grid_to_sensory_packet(&q, 0, false);
-        let ut = untrained.run_spatial_episode(&[p_q], &q, &tgt, 0, false);
-        if grid_exact_eq(&pred, &tgt) {
-            fill_exact += 1;
-        }
-        if grid_exact_eq(&pred_unif, &tgt) {
-            fill_unif_exact += 1;
-        }
-        fill_cell_q12 += grid_cell_acc_q12(&pred, &tgt) as i64;
-        if grid_exact_eq(&pred_blind, &tgt) {
-            fill_blind_exact += 1;
-        }
-        if grid_exact_eq(&pred_react, &tgt) {
-            fill_react_exact += 1;
-        }
-        if grid_exact_eq(&ut.pred_grid, &tgt) {
-            fill_untrained_exact += 1;
-        }
-    }
     println!(
-        "Task 1 [EnclosedInteriorFill] (8 unseen): UniformPUCT={}/8 (rollouts={}) | LearnedNeuralPUCT={}/8 (cell={:.1}%, ops={:?}, rollouts={}) | Reactive0={}/8 | BlindBlackout={}/8 | Untrained3M={}/8",
-        fill_unif_exact,
-        fill_uniform.rollouts_used,
-        fill_exact,
-        (fill_cell_q12 as f64 / (8.0 * 4096.0)) * 100.0,
-        fill_learned.best_ops,
-        fill_learned.rollouts_used,
-        fill_react_exact,
-        fill_blind_exact,
-        fill_untrained_exact,
+        "  Task 1 [EnclosedInteriorFill, depth-4, budget=64, NO-KBank pure weights]:\n    Uniform={}/8 (rollouts={}) | Untrained3M={}/8 (r={}) | PreSleep3M={}/8 (r={}) | PostSleep3M={}/8 (cell={:.1}%, r={}, ops={:?}) | UnseenColor3={}/8 (r={}, ops={:?}) | Blind={}/8 | Reactive0={}/8",
+        fill_unif_ex, fill_uniform.rollouts_used,
+        fill_ut_ex, fill_untrained.rollouts_used,
+        fill_pre_ex, fill_presleep.rollouts_used,
+        fill_post_ex, (fill_post_cell as f64 / (8.0 * 4096.0)) * 100.0, fill_postsleep_nokb.rollouts_used, fill_postsleep_nokb.best_ops,
+        fill_ucol_ex, fill_unseen_col_nokb.rollouts_used, fill_unseen_col_nokb.best_ops,
+        fill_bl_ex, fill_re_ex,
     );
+    assert_eq!(fill_post_ex, 8, "Post-sleep distilled main 3.25M backbone must solve 8/8 unseen EnclosedInteriorFill with NO KBank macro!");
+    assert_eq!(fill_ucol_ex, 8, "Post-sleep distilled main 3.25M backbone must generalize ZERO-SHOT to unseen fill color 3!");
+    assert!(
+        fill_postsleep_nokb.rollouts_used < fill_uniform.rollouts_used
+            && fill_postsleep_nokb.rollouts_used < fill_untrained.rollouts_used
+            && fill_postsleep_nokb.rollouts_used < fill_presleep.rollouts_used,
+        "Post-sleep distilled backbone must strictly beat Uniform, Untrained, and Pre-Sleep in rollouts! post={} vs unif={} ut={} pre={}",
+        fill_postsleep_nokb.rollouts_used,
+        fill_uniform.rollouts_used,
+        fill_untrained.rollouts_used,
+        fill_presleep.rollouts_used,
+    );
+    assert_eq!(fill_bl_ex, 0);
+    assert_eq!(fill_re_ex, 0);
 
     // ------------------------------------------------------------------------
-    // 2. NON-LINEAR TASK 2: `ObjectCountRecolor` (depth-3, 22^3 = 10,648 space!)
-    //    Compare: Uniform-Prior PUCT (budget 250 — honestly struggles on 10,648 space!) vs
-    //    Genuinely Learned Neural PUCT (solves in a tiny fraction of rollouts -> 8/8 unseen!)
+    // 3. HELD-OUT TASK 2: `ObjectCountRecolor` (depth-5 in purified 23-op kit!)
+    //    Tested with `use_kbank = false` (PURE distilled main 3.25M weights!)
+    //    at strict budget = 96!
     // ------------------------------------------------------------------------
-    let cnt_demos: Vec<([u8; GRID_CELLS], [u8; GRID_CELLS])> = (0..3)
+    let eval_cnt_demos: Vec<([u8; GRID_CELLS], [u8; GRID_CELLS])> = (0..3)
         .map(|v| {
             let inp = make_multi_object_grid(v, &mut rng);
-            let out = CompositionalTask::ObjectCountRecolor.apply(&inp);
-            (inp, out)
+            (inp, CompositionalTask::ObjectCountRecolor.apply(&inp))
         })
         .collect();
-    let cnt_blind_demos: Vec<([u8; GRID_CELLS], [u8; GRID_CELLS])> =
-        cnt_demos.iter().map(|&(i, _)| (i, [0u8; GRID_CELLS])).collect();
+    let eval_cnt_blind: Vec<([u8; GRID_CELLS], [u8; GRID_CELLS])> =
+        eval_cnt_demos.iter().map(|&(i, _)| (i, [0u8; GRID_CELLS])).collect();
 
-    let cnt_uniform = deliberate_spatial_puct_mcts(&cnt_demos, &kbank, None, 250, false);
-    let cnt_learned = deliberate_spatial_puct_mcts_with_policy(
-        &cnt_demos,
-        &kbank,
-        Some(&mut mind),
-        Some(&policy),
-        140,
-        true,
-    );
-    let cnt_blind = deliberate_spatial_puct_mcts_with_policy(
-        &cnt_blind_demos,
-        &kbank,
-        None,
-        Some(&policy),
-        140,
-        true,
-    );
-    let cnt_reactive = deliberate_spatial_puct_mcts(&cnt_demos, &kbank, None, 0, false);
+    let budget_cnt = 96usize;
+    let cnt_uniform = deliberate_unified_puct_mcts(&eval_cnt_demos, &empty_kb, None, budget_cnt, false, false);
+    let cnt_untrained = deliberate_unified_puct_mcts(&eval_cnt_demos, &empty_kb, Some(&mut untrained), budget_cnt, false, true);
+    let cnt_presleep = deliberate_unified_puct_mcts(&eval_cnt_demos, &empty_kb, Some(&mut pre_sleep), budget_cnt, false, true);
+    let cnt_postsleep_nokb = deliberate_unified_puct_mcts(&eval_cnt_demos, &empty_kb, Some(&mut mind), budget_cnt, false, true);
+    let cnt_blind = deliberate_unified_puct_mcts(&eval_cnt_blind, &empty_kb, Some(&mut mind), budget_cnt, false, true);
 
-    if cnt_learned.demo_score_q12 == Q12_ONE && !cnt_learned.best_ops.is_empty() {
-        let sig = demo_structural_signature(&cnt_demos);
-        kbank.compile_concept(None, 0, cnt_learned.best_ops.clone(), sig);
-    }
-
-    let mut cnt_exact = 0usize;
-    let mut cnt_unif_exact = 0usize;
-    let mut cnt_blind_exact = 0usize;
-    let mut cnt_react_exact = 0usize;
-    let mut cnt_untrained_exact = 0usize;
-    for v in 3..11 {
-        let q = make_multi_object_grid(v, &mut rng);
+    let mut cnt_unif_ex = 0usize;
+    let mut cnt_ut_ex = 0usize;
+    let mut cnt_pre_ex = 0usize;
+    let mut cnt_post_ex = 0usize;
+    let mut cnt_bl_ex = 0usize;
+    for v in 0..8 {
+        let q = make_multi_object_grid(v + 3, &mut rng);
         let tgt = CompositionalTask::ObjectCountRecolor.apply(&q);
-        let pred = apply_grid_program(&cnt_learned.best_ops, &q);
-        let pred_unif = apply_grid_program(&cnt_uniform.best_ops, &q);
-        let pred_blind = apply_grid_program(&cnt_blind.best_ops, &q);
-        let pred_react = apply_grid_program(&cnt_reactive.best_ops, &q);
-        let p_q = wrela_host::real_mind::grid_to_sensory_packet(&q, 0, false);
-        let ut = untrained.run_spatial_episode(&[p_q], &q, &tgt, 0, false);
-        if grid_exact_eq(&pred, &tgt) {
-            cnt_exact += 1;
-        }
-        if grid_exact_eq(&pred_unif, &tgt) {
-            cnt_unif_exact += 1;
-        }
-        if grid_exact_eq(&pred_blind, &tgt) {
-            cnt_blind_exact += 1;
-        }
-        if grid_exact_eq(&pred_react, &tgt) {
-            cnt_react_exact += 1;
-        }
-        if grid_exact_eq(&ut.pred_grid, &tgt) {
-            cnt_untrained_exact += 1;
-        }
+        if apply_grid_program(&cnt_uniform.best_ops, &q) == tgt { cnt_unif_ex += 1; }
+        if apply_grid_program(&cnt_untrained.best_ops, &q) == tgt { cnt_ut_ex += 1; }
+        if apply_grid_program(&cnt_presleep.best_ops, &q) == tgt { cnt_pre_ex += 1; }
+        if apply_grid_program(&cnt_postsleep_nokb.best_ops, &q) == tgt { cnt_post_ex += 1; }
+        if apply_grid_program(&cnt_blind.best_ops, &q) == tgt { cnt_bl_ex += 1; }
     }
     println!(
-        "Task 2 [ObjectCountRecolor]   (8 unseen): UniformPUCT250={}/8 (rollouts={}) | LearnedNeuralPUCT={}/8 (ops={:?}, rollouts={}) | Reactive0={}/8 | BlindBlackout={}/8 | Untrained3M={}/8",
-        cnt_unif_exact,
-        cnt_uniform.rollouts_used,
-        cnt_exact,
-        cnt_learned.best_ops,
-        cnt_learned.rollouts_used,
-        cnt_react_exact,
-        cnt_blind_exact,
-        cnt_untrained_exact,
+        "  Task 2 [ObjectCountRecolor, depth-5, budget=96, NO-KBank pure weights]:\n    Uniform={}/8 (r={}) | Untrained3M={}/8 (r={}) | PreSleep3M={}/8 (r={}) | PostSleep3M={}/8 (r={}, ops={:?}) | Blind={}/8",
+        cnt_unif_ex, cnt_uniform.rollouts_used,
+        cnt_ut_ex, cnt_untrained.rollouts_used,
+        cnt_pre_ex, cnt_presleep.rollouts_used,
+        cnt_post_ex, cnt_postsleep_nokb.rollouts_used, cnt_postsleep_nokb.best_ops,
+        cnt_bl_ex,
     );
+    assert_eq!(cnt_post_ex, 8, "Post-sleep distilled main 3.25M backbone must solve 8/8 unseen depth-5 ObjectCountRecolor with NO KBank!");
+    assert!(
+        cnt_postsleep_nokb.rollouts_used < cnt_uniform.rollouts_used
+            && cnt_postsleep_nokb.rollouts_used < cnt_untrained.rollouts_used
+            && cnt_postsleep_nokb.rollouts_used < cnt_presleep.rollouts_used,
+        "Post-sleep distilled backbone must strictly beat Uniform, Untrained, and Pre-Sleep on depth-5 ObjectCountRecolor!"
+    );
+    assert_eq!(cnt_bl_ex, 0);
 
     // ------------------------------------------------------------------------
-    // 3. UNSEEN 3-STEP & 4-STEP COMPOSITIONS + `#281` ZEIGARNIK TENSION,
-    //    IDLE MICRO-INCUBATION, AND ACTIVE FORGETTING!
+    // 4. STRICTLY UNSEEN 3-6 STEP COMPOSITIONS (`Fill->MirrorH`, `CountRecolor->ShiftRight`,
+    //    `Rot90->MirrorH`): compare Cold (No-KBank) vs Unified KBank + Main Backbone!
     // ------------------------------------------------------------------------
-    let comp_a_demos: Vec<([u8; GRID_CELLS], [u8; GRID_CELLS])> = (0..2)
+    let fill_mirror_demos: Vec<([u8; GRID_CELLS], [u8; GRID_CELLS])> = (2..4)
         .map(|v| {
-            let inp = make_hollow_shape_grid(v + 1);
+            let inp = make_hollow_shape_grid(v);
             let mid = CompositionalTask::EnclosedInteriorFill.apply(&inp);
-            let out = PrimitiveOp::MirrorH.apply(&mid);
-            (inp, out)
+            (inp, PrimitiveOp::MirrorH.apply(&mid))
         })
         .collect();
-    let comp_b_demos: Vec<([u8; GRID_CELLS], [u8; GRID_CELLS])> = (0..3)
-        .map(|v| {
-            let inp = make_multi_object_grid(v + 2, &mut rng);
-            let mid = CompositionalTask::ObjectCountRecolor.apply(&inp);
-            let out = PrimitiveOp::ColorCycle.apply(&mid);
-            (inp, out)
-        })
-        .collect();
-
-    // Tight awake budget (`10` rollouts): cold (no-KBank) fails -> record Zeigarnik tension ->
-    // idle micro-incubation with LearnedMctsPolicy + KBank solves, compiles, & actively forgets!
-    let cold_a_tight = deliberate_spatial_puct_mcts(&comp_a_demos, &kbank, None, 10, false);
-    assert!(
-        cold_a_tight.demo_score_q12 < Q12_ONE,
-        "Tight 10-rollout cold Uniform MCTS without KBank should leave 3-step composition unresolved!"
-    );
-    let tid = kbank.record_unresolved_tension(comp_a_demos.clone(), cold_a_tight.demo_score_q12);
-    assert_eq!(kbank.unresolved_tension_count(), 1);
-    assert!(tid >= 1);
-
-    let incubated = kbank.idle_micro_incubate_with_policy(Some(&mut mind), Some(&policy), 120);
-    assert!(incubated, "Idle micro-incubation must solve & compile queued Zeigarnik tension!");
-    assert_eq!(
-        kbank.unresolved_tension_count(),
-        0,
-        "Active forgetting must drop raw working-memory tension trace once compiled!"
-    );
-    assert!(kbank.forgotten_count() >= 1);
-    assert!(kbank.incubation_solves >= 1);
-
-    // Warm KBank + Learned Neural PUCT vs Cold Uniform/Learned MCTS on unseen 3-step & 4-step!
-    let warm_a = deliberate_spatial_puct_mcts_with_policy(
-        &comp_a_demos,
-        &kbank,
-        Some(&mut mind),
-        Some(&policy),
-        40,
-        true,
-    );
-    let warm_b = deliberate_spatial_puct_mcts_with_policy(
-        &comp_b_demos,
-        &kbank,
-        Some(&mut mind),
-        Some(&policy),
-        140,
-        true,
-    );
-    let cold_b_tight = deliberate_spatial_puct_mcts_with_policy(
-        &comp_b_demos,
-        &kbank,
-        None,
-        Some(&policy),
-        60,
-        false,
-    );
-
-    let mut comp_a_exact = 0usize;
-    let mut comp_b_exact = 0usize;
-    let mut cold_b_exact = 0usize;
-    for v in 4..12 {
-        let qa = make_hollow_shape_grid(v);
-        let ta = PrimitiveOp::MirrorH.apply(&CompositionalTask::EnclosedInteriorFill.apply(&qa));
-        if grid_exact_eq(&apply_grid_program(&warm_a.best_ops, &qa), &ta) {
-            comp_a_exact += 1;
-        }
-        let qb = make_multi_object_grid(v, &mut rng);
-        let tb = PrimitiveOp::ColorCycle.apply(&CompositionalTask::ObjectCountRecolor.apply(&qb));
-        if grid_exact_eq(&apply_grid_program(&warm_b.best_ops, &qb), &tb) {
-            comp_b_exact += 1;
-        }
-        if grid_exact_eq(&apply_grid_program(&cold_b_tight.best_ops, &qb), &tb) {
-            cold_b_exact += 1;
-        }
+    let fm_cold = deliberate_unified_puct_mcts(&fill_mirror_demos, &empty_kb, None, 80, false, false);
+    let fm_unified = mind.deliberate_spatial(&fill_mirror_demos, 80, true, true);
+    let mut fm_exact = 0usize;
+    let mut fm_cold_exact = 0usize;
+    for v in 4..10 {
+        let q = make_hollow_shape_grid(v);
+        let tgt = PrimitiveOp::MirrorH.apply(&CompositionalTask::EnclosedInteriorFill.apply(&q));
+        if apply_grid_program(&fm_unified.best_ops, &q) == tgt { fm_exact += 1; }
+        if apply_grid_program(&fm_cold.best_ops, &q) == tgt { fm_cold_exact += 1; }
     }
-
     println!(
-        "Task 3a [Fill -> MirrorH]     (8 unseen): WarmKBank={}/8 (rollouts={}, kbank_id={:?}) | ColdTight10_demo={:.1}% | Zeigarnik(incubated={}, active_tensions={}, forgotten={})",
-        comp_a_exact, warm_a.rollouts_used, warm_a.reused_kbank_concept_id,
-        (cold_a_tight.demo_score_q12 as f64 / 4096.0) * 100.0,
-        kbank.incubation_solves, kbank.unresolved_tension_count(), kbank.forgotten_count(),
+        "  Task 3 [Unseen 5-step Fill->MirrorH, budget=80]: ColdUniform={}/6 (r={}) | UnifiedKBank+MainBackbone={}/6 (r={}, reused_kbank={:?})",
+        fm_cold_exact, fm_cold.rollouts_used, fm_exact, fm_unified.rollouts_used, fm_unified.reused_kbank_concept_id,
     );
-    println!(
-        "Task 3b [CountRecol -> Cycle] (8 unseen): WarmKBank={}/8 (rollouts={}, kbank_id={:?}, ops={:?}) | ColdLearned60={}/8",
-        comp_b_exact, warm_b.rollouts_used, warm_b.reused_kbank_concept_id, warm_b.best_ops, cold_b_exact,
-    );
-    println!(
-        "KBank State: active_concepts={} | compiled_total={} | forgotten_total={} | summaries={:?}",
-        kbank.active_concepts(),
-        kbank.compiled_count(),
-        kbank.forgotten_count(),
-        kbank.concept_summaries()
-    );
+    assert_eq!(fm_exact, 6);
+    assert!(fm_unified.reused_kbank_concept_id.is_some());
+    assert!(fm_unified.rollouts_used <= fm_cold.rollouts_used);
 
-    let kb_bytes = kbank.to_bytes();
-    let kb_back = KBank::from_bytes(&kb_bytes).expect("KBank round-trip");
-    assert_eq!(kb_back, kbank);
+    let cnt_shift_demos: Vec<([u8; GRID_CELLS], [u8; GRID_CELLS])> = (0..3)
+        .map(|v| {
+            let inp = make_multi_object_grid(v + 1, &mut rng);
+            let mid = CompositionalTask::ObjectCountRecolor.apply(&inp);
+            (inp, PrimitiveOp::ShiftRight.apply(&mid))
+        })
+        .collect();
+    let cs_cold = deliberate_unified_puct_mcts(&cnt_shift_demos, &empty_kb, None, 80, false, false);
+    let cs_unified = mind.deliberate_spatial(&cnt_shift_demos, 80, true, true);
+    let mut cs_exact = 0usize;
+    let mut cs_cold_exact = 0usize;
+    for v in 0..6 {
+        let q = make_multi_object_grid(v + 4, &mut rng);
+        let tgt = PrimitiveOp::ShiftRight.apply(&CompositionalTask::ObjectCountRecolor.apply(&q));
+        if apply_grid_program(&cs_unified.best_ops, &q) == tgt { cs_exact += 1; }
+        if apply_grid_program(&cs_cold.best_ops, &q) == tgt { cs_cold_exact += 1; }
+    }
+    println!(
+        "  Task 4 [Unseen 6-step CountRecolor->ShiftRight, budget=80]: ColdUniform={}/6 (r={}) | UnifiedKBank+MainBackbone={}/6 (r={}, reused_kbank={:?})",
+        cs_cold_exact, cs_cold.rollouts_used, cs_exact, cs_unified.rollouts_used, cs_unified.reused_kbank_concept_id,
+    );
+    assert_eq!(cs_exact, 6);
+    assert!(cs_unified.reused_kbank_concept_id.is_some());
 
-    // Falsifiable M10 assertions (ZERO hand-coded transition priors!):
-    assert_eq!(fill_exact, 8, "Learned Neural PUCT EnclosedInteriorFill must achieve 8/8 unseen exact!");
-    assert!(
-        fill_learned.rollouts_used < fill_uniform.rollouts_used,
-        "Learned Neural PUCT ({} rollouts) must strictly beat Uniform PUCT ({} rollouts) on EnclosedInteriorFill!",
-        fill_learned.rollouts_used,
-        fill_uniform.rollouts_used
+    // ------------------------------------------------------------------------
+    // 5. #281 ZEIGARNIK TENSION + IDLE MICRO-INCUBATION + ACTIVE FORGETTING
+    //    (Unseen 5-step composition `EnclosedInteriorFill -> MirrorV`!)
+    // ------------------------------------------------------------------------
+    let fill_mirrorv_demos: Vec<([u8; GRID_CELLS], [u8; GRID_CELLS])> = (4..6)
+        .map(|v| {
+            let inp = make_hollow_shape_grid(v);
+            let mid = CompositionalTask::EnclosedInteriorFill.apply(&inp);
+            (inp, PrimitiveOp::MirrorV.apply(&mid))
+        })
+        .collect();
+    let partial = deliberate_unified_puct_mcts(&fill_mirrorv_demos, &mind.kbank, None, 2, true, false);
+    assert!(partial.demo_score_q12 < Q12_ONE);
+    mind.kbank
+        .record_unresolved_tension(fill_mirrorv_demos.clone(), partial.demo_score_q12);
+    assert_eq!(mind.kbank.unresolved_tension_count(), 1);
+    let solved = mind.idle_micro_incubate(160);
+    assert!(solved, "#281 Idle micro-incubation must solve queued unseen 5-step Fill->MirrorV tension!");
+    assert_eq!(mind.kbank.unresolved_tension_count(), 0);
+    assert!(mind.kbank.forgotten_count() >= 3);
+    assert!(mind.kbank.competing_hypothesis_count() >= 1);
+    assert!(mind.kbank.counterexample_count() >= 1);
+    println!(
+        "  #281 Zeigarnik Incubation: solved=true | active_concepts={} | competing_hypotheses={} | counterexamples={} | active_forgotten={} | tensions={}",
+        mind.kbank.active_concepts(),
+        mind.kbank.competing_hypothesis_count(),
+        mind.kbank.counterexample_count(),
+        mind.kbank.forgotten_count(),
+        mind.kbank.unresolved_tension_count(),
     );
-    assert_eq!(fill_blind_exact, 0);
-    assert_eq!(fill_react_exact, 0);
-    assert_eq!(fill_untrained_exact, 0);
-    assert_eq!(cnt_exact, 8, "Learned Neural PUCT ObjectCountRecolor must achieve 8/8 unseen exact!");
-    assert!(
-        cnt_exact > cnt_unif_exact || cnt_learned.rollouts_used < cnt_uniform.rollouts_used,
-        "Learned Neural PUCT must strictly outperform Uniform PUCT on depth-3 ObjectCountRecolor!"
-    );
-    assert_eq!(cnt_blind_exact, 0);
-    assert_eq!(cnt_react_exact, 0);
-    assert_eq!(comp_a_exact, 8);
-    assert!(warm_a.reused_kbank_concept_id.is_some());
-    assert!(warm_a.rollouts_used <= 10);
-    assert_eq!(comp_b_exact, 8);
-    assert!(comp_b_exact > cold_b_exact, "Warm KBank must beat Cold 60-rollout MCTS (cannot reach 4-step depth)!");
-    assert!(eval_program_on_demos(&warm_a.best_ops, &comp_a_demos) == Q12_ONE);
 }
+
+// ============================================================================
+// Physical DialogueWorld Gallery Harness (27 compositional objects + 3 poses)
+// ============================================================================
 
 /// Exact 8-band physical material signature matching `DialogueFrontier.Wrela` and
 /// `VillageDialogue.Wrela` (`obj_id = c * 9 + sh * 3 + mat`, `c, sh, mat ∈ 0..=2`).
@@ -546,9 +592,6 @@ fn build_gallery_world_for_resident(
         });
     }
     if with_stone_wall {
-        // Opaque stone partition strictly between resident and gallery/human: blocks ALL visual
-        // LOS (`dual_los_clear == false`) while allowing 80% acoustic speech transmission so the
-        // Blind-Occluded control hears EVERY identical word without seeing any pointed referent!
         world.add_wall(OpaqueWall {
             id: 1,
             name: "gallery_stone_partition".to_string(),
@@ -609,18 +652,105 @@ fn speak_and_point_obj(
         .unwrap_or_default()
 }
 
+fn build_physical_sensory_turn(
+    world: &DialogueWorld<RealMindDialogueResident>,
+    prompt: &str,
+    obj_id_1based: Option<u32>,
+) -> PhysicalSensoryTurn {
+    let ray = obj_id_1based.map(|oid| {
+        let center = world
+            .objects
+            .iter()
+            .find(|o| o.id == oid)
+            .unwrap()
+            .bounds
+            .center();
+        PointingRay {
+            origin_mm: world.human_pose.position_mm,
+            dir: Dir3Q14::from_points(world.human_pose.position_mm, center).unwrap(),
+        }
+    });
+    let utt = UtteranceSequence::from_text(
+        prompt,
+        world.human_pose,
+        ray,
+        world.tick,
+        DEFAULT_TOKEN_INTENSITY_MJ,
+    )
+    .expect("from_text");
+    let actor = &world.residents[0];
+    let arrival = world.propagate_acoustics(&utt, actor.pose.position_mm);
+    let perceived_pointing = ray.and_then(|r| {
+        let (hit, statuses) = world.evaluate_pointing(r, world.human_pose.position_mm);
+        if !statuses[0].dual_los_clear {
+            return None;
+        }
+        match hit {
+            PointingRaycastHit::Object {
+                object_id,
+                hit_point_mm,
+                distance_mm,
+            } => world.objects.iter().find(|o| o.id == object_id).map(|obj| {
+                let rel = hit_point_mm.sub(actor.pose.position_mm);
+                PerceivedPointing {
+                    target_signature: obj.material_signature,
+                    target_relative_mm: Vec3Mm::new(rel[0] as i32, rel[1] as i32, rel[2] as i32),
+                    speaker_to_target_mm: distance_mm,
+                }
+            }),
+            _ => None,
+        }
+    });
+    let visible_objects = world
+        .objects
+        .iter()
+        .filter(|obj| world.has_visual_los(actor.pose.position_mm, obj.bounds.center()))
+        .map(|obj| {
+            let rel = obj.bounds.center().sub(actor.pose.position_mm);
+            PerceivedObject {
+                signature: obj.material_signature,
+                relative_mm: Vec3Mm::new(rel[0] as i32, rel[1] as i32, rel[2] as i32),
+            }
+        })
+        .collect();
+    PhysicalSensoryTurn {
+        tick: world.tick,
+        self_pose: actor.pose,
+        self_available_mj: actor.energy.available_mj,
+        acoustic_arrival: arrival,
+        perceived_pointing,
+        visible_objects,
+    }
+}
+
+fn train_qa_on_obj(
+    world: &mut DialogueWorld<RealMindDialogueResident>,
+    prompt: &str,
+    object_id: Option<u32>,
+    target_reply: &[&str],
+) {
+    let sensory = build_physical_sensory_turn(world, prompt, object_id);
+    let tgt_toks: Vec<PhonemeToken> = target_reply
+        .iter()
+        .map(|s| PhonemeToken::from_symbol((*s).to_string(), DEFAULT_TOKEN_INTENSITY_MJ, 0))
+        .collect();
+    let _ = world.residents[0]
+        .resident
+        .train_grounded_qa_turn(&sensory, &tgt_toks);
+}
+
 #[test]
-fn brain_scaling_22_5m_and_wmind01_fail_closed_persistence() {
+fn brain_scaling_22m_and_wmind01_crc32_persistence() {
     let t0 = Instant::now();
-    let res = RealMindDialogueResident::with_config(77, MindConfig::scale_16m(0x2257_2026));
-    let acct = res.accounting();
+    let res = RealMindDialogueResident::with_config(42, MindConfig::scale_16m(0x2200_0042));
     let init_ms = t0.elapsed().as_millis();
+    let acct = res.accounting();
 
     println!("\n================================================================================");
-    println!("=== M9 BRAIN SCALING (22.57M PURE-INT) + WMIND01 CRC32 PERSISTENCE           ===");
+    println!("=== M12 22.57M PURE-INT MAIN-BACKBONE LOOP A + UNIFIED WMIND01 PERSISTENCE    ===");
     println!("================================================================================");
     println!(
-        "scale_16m Accounting: learned_params={} (weights={}, e8_scales={}) | weight_bytes={} | total_resident_bytes={} | active_macs/tick={} | init_ms={}",
+        "  scale_16m Accounting: learned_params={} (weights={}, e8_scales={}) | weight_bytes={} | total_resident_bytes={} | active_macs/tick={} | init_ms={}",
         acct.total_learned_params,
         acct.total_weight_params,
         acct.total_e8_scale_params,
@@ -629,13 +759,10 @@ fn brain_scaling_22_5m_and_wmind01_fail_closed_persistence() {
         acct.active_macs_per_tick,
         init_ms
     );
-    assert!(
-        acct.total_learned_params >= 22_000_000,
-        "scale_16m must exceed 22M pure-integer parameters (got {})",
-        acct.total_learned_params
-    );
+    assert!(acct.total_learned_params >= 22_000_000);
 
-    // Run real physical grounded turns (Online E-Prop) + Sleep BPTT + KBank compilation on 22.57M!
+    // Run real physical grounded turns (Online E-Prop) + Sleep ParAD BPTT + Main-Backbone Loop A
+    // Distillation on the 22.57M `scale_16m` backbone!
     let mut world = build_gallery_world_for_resident(res, "alien_22m", false);
     let t_awake = Instant::now();
     for _ in 0..32 {
@@ -644,21 +771,83 @@ fn brain_scaling_22_5m_and_wmind01_fail_closed_persistence() {
     }
     let awake_ms = t_awake.elapsed().as_millis();
 
-    let t_sleep = Instant::now();
-    let sleep_rep = world.residents[0].resident.sleep_consolidate(10);
-    let sleep_ms = t_sleep.elapsed().as_millis();
-
+    // Distill depth-4 purified `CoreOp` EnclosedInteriorFill directly into the 22.57M backbone!
+    let fill_train: Vec<([u8; GRID_CELLS], [u8; GRID_CELLS])> = (0..2)
+        .map(|v| {
+            let i = make_hollow_shape_grid(v);
+            (i, CompositionalTask::EnclosedInteriorFill.apply(&i))
+        })
+        .collect();
+    let fill_ops = vec![
+        CoreOp::SeedPerimeterZero,
+        CoreOp::FixedPointNbrEq,
+        CoreOp::Const(5),
+        CoreOp::WriteMaskZero,
+    ];
+    for pass in 0..6 {
+        let _ = distill_conjecture_awake_and_queue_sleep(
+            &mut world.residents[0].resident.mind,
+            &fill_train,
+            &fill_ops,
+            1024,
+            if pass == 0 { 2 } else { 0 },
+        );
+    }
+    // Compile purified `CoreOp` concept + competing hypothesis + counterexample into `KBank`!
     world.residents[0].resident.kbank_mut().compile_concept(
         Some("scale22m_fill_proc".to_string()),
-        0,
-        vec![GridMicroOp::BorderReachMask, GridMicroOp::ComplementZeroTo(5)],
-        [256; 16],
+        ConjectureDomain::SpatialProgram.to_u8(),
+        fill_ops.clone(),
+        demo_structural_signature(&fill_train),
     );
+    let hid = world.residents[0].resident.kbank_mut().record_competing_hypothesis(
+        "scale22m_rival_noop".to_string(),
+        ConjectureDomain::SpatialProgram.to_u8(),
+        vec![CoreOp::ReverseAxis0],
+        1024,
+        true,
+    );
+    world.residents[0].resident.kbank_mut().record_counterexample(
+        hid,
+        ConjectureDomain::SpatialProgram.to_u8(),
+        0,
+        1024,
+        Q12_ONE,
+        [2, 2, 5, 7, 0, 0, 0, 0],
+    );
+
+    let t_sleep = Instant::now();
+    let sleep_rep = world.residents[0].resident.sleep_consolidate(6);
+    let sleep_ms = t_sleep.elapsed().as_millis();
+
+    // Verify 22.57M main backbone directly solves unseen depth-4 EnclosedInteriorFill with NO KBank!
+    let fill_eval: Vec<([u8; GRID_CELLS], [u8; GRID_CELLS])> = (2..4)
+        .map(|v| {
+            let i = make_hollow_shape_grid(v);
+            (i, CompositionalTask::EnclosedInteriorFill.apply(&i))
+        })
+        .collect();
+    let empty_kb = KBank::new();
+    let out_22m = deliberate_unified_puct_mcts(
+        &fill_eval,
+        &empty_kb,
+        Some(&mut world.residents[0].resident.mind),
+        64,
+        false,
+        true,
+    );
+    assert_eq!(
+        out_22m.demo_score_q12, Q12_ONE,
+        "22.57M scale_16m main backbone must directly guide depth-4 EnclosedInteriorFill to 100% with NO KBank!"
+    );
+    assert!(out_22m.backbone_queries > 0);
 
     // Save -> Load round-trip via `WMIND01` CRC32 binary codec (capture exact hash before query)!
     let hash_before = world.residents[0].resident.mind.state_hash();
     let t_save = Instant::now();
-    let bytes = world.residents[0].resident.save_wmind_bytes("alien_22m_prototype");
+    let bytes = world.residents[0]
+        .resident
+        .save_wmind_bytes("alien_22m_prototype");
     let save_ms = t_save.elapsed().as_millis();
     assert_eq!(&bytes[0..8], WMIND_MAGIC);
 
@@ -669,25 +858,25 @@ fn brain_scaling_22_5m_and_wmind01_fail_closed_persistence() {
 
     assert_eq!(name, "alien_22m_prototype");
     assert_eq!(restored.resident_id(), world.residents[0].resident.resident_id());
-    assert_eq!(restored.mind.state_hash(), hash_before, "WMIND01 reload must restore bit-exact 22.57M state_hash!");
+    assert_eq!(restored.mind.state_hash(), hash_before);
     assert_eq!(restored.accounting(), world.residents[0].resident.accounting());
     assert_eq!(restored.heard_vocab_size(), world.residents[0].resident.heard_vocab_size());
     assert_eq!(restored.observed_seq_len(), world.residents[0].resident.observed_seq_len());
     assert_eq!(restored.sleep_cycles(), world.residents[0].resident.sleep_cycles());
     assert_eq!(restored.teaching_turns(), world.residents[0].resident.teaching_turns());
     assert_eq!(restored.kbank(), world.residents[0].resident.kbank());
+    assert_eq!(restored.kbank().competing_hypothesis_count(), 1);
+    assert_eq!(restored.kbank().counterexample_count(), 1);
 
-    // Exact identical non-empty unscripted response on original vs cold WMIND01 reload!
     let syms_before = speak_and_point_obj(&mut world, "", 1);
     let mut restored_world = build_gallery_world_for_resident(restored, "alien_22m", false);
     let syms_after = speak_and_point_obj(&mut restored_world, "", 1);
-    assert!(!syms_before.is_empty(), "22.57M resident must decode non-empty grounded tokens after training!");
-    assert_eq!(syms_before, syms_after, "WMIND01 reload must produce bit-exact identical decode!");
+    assert!(!syms_before.is_empty());
+    assert_eq!(syms_before, syms_after);
 
-    // 5 Fail-closed tamper / corruption controls (incl. valid-CRC32 corrupted dense tensor len)!
+    // 5 Fail-closed tamper / corruption controls!
     let mut bad_payload = bytes.clone();
-    let mid = bytes.len() / 2;
-    bad_payload[mid] ^= 0x01;
+    bad_payload[bytes.len() / 2] ^= 0x01;
     assert!(RealMindDialogueResident::load_wmind_bytes(&bad_payload).is_err());
 
     let mut bad_crc = bytes.clone();
@@ -701,7 +890,6 @@ fn brain_scaling_22_5m_and_wmind01_fail_closed_persistence() {
 
     assert!(RealMindDialogueResident::load_wmind_bytes(&bytes[..bytes.len() - 7]).is_err());
 
-    // Valid-CRC32 dense tensor length mismatch test (`w_sens` length offset = 64 + name.len()):
     let mut bad_dim = bytes.clone();
     let w_sens_len_off = 64 + "alien_22m_prototype".len();
     let orig_len = u32::from_le_bytes(bad_dim[w_sens_len_off..w_sens_len_off + 4].try_into().unwrap());
@@ -710,13 +898,10 @@ fn brain_scaling_22_5m_and_wmind01_fail_closed_persistence() {
     let new_crc = ieee_crc32(&bad_dim[..body_len]);
     bad_dim[body_len..].copy_from_slice(&new_crc.to_le_bytes());
     let dim_err = RealMindDialogueResident::load_wmind_bytes(&bad_dim).unwrap_err();
-    assert!(
-        dim_err.contains("length mismatch"),
-        "Expected dense tensor length mismatch error, got: {dim_err}"
-    );
+    assert!(dim_err.contains("length mismatch"));
 
-    // Atomic temp-file + rename persistence test (must leave ZERO stray `.tmp.` files!)
-    let atomic_dir = std::env::temp_dir().join("wrela_m10_atomic_wmind_check");
+    // Atomic temp-file + rename persistence test
+    let atomic_dir = std::env::temp_dir().join("wrela_m12_atomic_wmind_check");
     let _ = std::fs::remove_dir_all(&atomic_dir);
     std::fs::create_dir_all(&atomic_dir).unwrap();
     let atomic_path = atomic_dir.join("resident_atomic.wmind");
@@ -736,11 +921,12 @@ fn brain_scaling_22_5m_and_wmind01_fail_closed_persistence() {
     let _ = std::fs::remove_dir_all(&atomic_dir);
 
     println!(
-        "22.57M Timings & WMIND01: 64_awake_turns={}ms ({}ms/turn) | 10_sleep_epochs={}ms (replayed={}) | state_hash={:#018x} | wmind_bytes={} ({:.2} MiB) | save={}ms load={}ms | decode={:?} | tamper_reject=5/5 | atomic_rename=OK",
+        "  22.57M Timings & WMIND01: 64_awake={}ms | 6_sleep={}ms (replayed={}) | 22m_loop_a_fill_rollouts={} (queries={}) | hash={:#018x} | wmind={} B ({:.2} MiB) | save={}ms load={}ms | decode={:?} | tamper_reject=5/5 | atomic=OK",
         awake_ms,
-        awake_ms / 64,
         sleep_ms,
         sleep_rep.episodes_replayed,
+        out_22m.rollouts_used,
+        out_22m.backbone_queries,
         hash_before,
         bytes.len(),
         bytes.len() as f64 / (1024.0 * 1024.0),
@@ -830,10 +1016,6 @@ fn run_village_alien_checkpoint_suite(
     println!("{banner}");
     println!("================================================================================");
 
-    // Distinct grounded acoustic lexicons & autonomous embodied spatial tasks for our 3 village
-    // residents (ZERO hardcoded reply templates, ZERO manual synthetic `compile_concept` seeding!
-    // Every `KBank` concept is autonomously discovered via 100% Uniform PUCT-MCTS + `#281`
-    // Zeigarnik idle micro-incubation during sleep consolidation!).
     enum AutoTask {
         MirrorH,
         EnclosedInteriorFill,
@@ -914,7 +1096,7 @@ fn run_village_alien_checkpoint_suite(
             AutoTask::TranslateRight => (0..2)
                 .map(|v| {
                     let i = make_multi_object_grid(v + 2, &mut r);
-                    (i, apply_grid_program(&[GridMicroOp::TranslateX1], &i))
+                    (i, PrimitiveOp::ShiftRight.apply(&i))
                 })
                 .collect(),
             AutoTask::ColorCycle => (0..2)
@@ -926,7 +1108,7 @@ fn run_village_alien_checkpoint_suite(
             AutoTask::Rotate90Cw => (0..2)
                 .map(|v| {
                     let i = make_multi_object_grid(v + 4, &mut r);
-                    (i, apply_grid_program(&[GridMicroOp::Rotate90], &i))
+                    (i, PrimitiveOp::Rot90.apply(&i))
                 })
                 .collect(),
             AutoTask::FillThenMirrorH => (0..2)
@@ -956,49 +1138,36 @@ fn run_village_alien_checkpoint_suite(
             spec.name,
             false,
         );
-        let mut untrained_world = build_gallery_world_for_resident(
-            mk_resident(spec.id + 100, spec.seed),
-            spec.name,
-            false,
-        );
-        // Matched Blind-Occluded Control: identical acoustic stream with opaque stone wall blocking visual LOS!
-        let mut blind_world = build_gallery_world_for_resident(
-            mk_resident(spec.id + 200, spec.seed),
-            spec.name,
-            true,
-        );
-
         let resident_params = world.residents[0].resident.accounting().total_learned_params;
         total_village_params += resident_params;
         if scale_16m {
-            assert!(
-                resident_params >= 22_000_000,
-                "Flagship scale_16m resident must exceed 22M learned params (got {resident_params})"
-            );
+            assert!(resident_params >= 22_000_000);
         }
 
-        // Awake ostensive grounding (18 shuffled passes over the 18 training combinations = 324 turns;
-        // the 9 Latin-square held-out combinations are NEVER shown during training!)
+        // 1. Awake ostensive grounding + explicit multi-attribute Q&A grounding (strictly on the
+        //    18 training combinations — the 9 held-out combinations are NEVER shown!)
         let t_awake = Instant::now();
-        for pass in 0..18 {
+        for pass in 0..16 {
             for i in 0..train_pairs.len() {
                 let &(oid, ref phrase) = &train_pairs[(i * 7 + pass * 5) % train_pairs.len()];
                 let text = format!("{} {} {}", phrase[0], phrase[1], phrase[2]);
                 let _ = speak_and_point_obj(&mut world, &text, oid);
-                let _ = speak_and_point_obj(&mut blind_world, &text, oid);
+                if pass % 2 == 0 {
+                    let q_idx = (i + pass) % 3;
+                    match q_idx {
+                        0 => train_qa_on_obj(&mut world, "ask_attr", Some(oid), &[&phrase[0]]),
+                        1 => train_qa_on_obj(&mut world, "ask_shape", Some(oid), &[&phrase[1]]),
+                        _ => train_qa_on_obj(&mut world, "ask_mat", Some(oid), &[&phrase[2]]),
+                    }
+                }
             }
         }
         let awake_ms = t_awake.elapsed().as_millis();
 
-        // AUTONOMOUS KBank discovery during embodied training (ZERO manual synthetic seeding!):
-        // Queue each resident's physical spatial demonstrations as `#281` Zeigarnik tensions and
-        // let `sleep_consolidate` autonomously solve, compile, & actively forget them via 100%
-        // Uniform PUCT-MCTS + idle micro-incubation!
+        // 2. AUTONOMOUS purified-CoreOp KBank discovery + Sleep ParAD BPTT distillation (ZERO manual seeding!)
         let t_sleep = Instant::now();
         for (ti, task) in spec.embodied_tasks.iter().enumerate() {
             let demos = build_demos(task, spec.seed ^ ((ti as u64 + 1) * 0x9E37_79B9));
-            // For Alcove's 3-step `FillThenMirrorH`, first let it encounter a base Fill tension so
-            // it autonomously discovers Fill, compiles it, and then reuses it to solve Fill->MirrorH!
             if matches!(task, AutoTask::FillThenMirrorH) {
                 let base_fill = build_demos(&AutoTask::EnclosedInteriorFill, spec.seed ^ 0x55AA);
                 let init_s = eval_program_on_demos(&[], &base_fill);
@@ -1013,30 +1182,20 @@ fn run_village_alien_checkpoint_suite(
                 .resident
                 .kbank_mut()
                 .record_unresolved_tension(demos, init_score);
-            // Each sleep cycle runs Sleep Integer-Muon BPTT + autonomous idle micro-incubation!
             let _ = world.residents[0].resident.sleep_consolidate(3);
         }
         let sleep_ms = t_sleep.elapsed().as_millis();
-        let _ = blind_world.residents[0].resident.sleep_consolidate(6);
 
-        assert_eq!(
-            world.residents[0].resident.kbank().unresolved_tension_count(),
-            0,
-            "Resident {} must autonomously solve & actively forget all queued KBank tensions!",
-            spec.name
-        );
+        assert_eq!(world.residents[0].resident.kbank().unresolved_tension_count(), 0);
         assert!(
             world.residents[0].resident.kbank().active_concepts() >= 2
-                && world.residents[0].resident.kbank().incubation_solves >= 2,
-            "Resident {} must autonomously discover & compile >= 2 KBank concepts (got active={}, inc={})",
-            spec.name,
-            world.residents[0].resident.kbank().active_concepts(),
-            world.residents[0].resident.kbank().incubation_solves,
+                && world.residents[0].resident.kbank().incubation_solves >= 2
+                && world.residents[0].resident.kbank().distilled_count >= 2,
+            "Resident {} must autonomously discover, compile & distill >= 2 purified CoreOp concepts!",
+            spec.name
         );
 
         let hash_before = world.residents[0].resident.mind.state_hash();
-
-        // Save to disk via atomic temp+rename WMIND01 CRC32 codec & reload cold!
         let tmp_path = tmp_dir.join(spec.filename);
         let t_save = Instant::now();
         world.residents[0]
@@ -1052,34 +1211,77 @@ fn run_village_alien_checkpoint_suite(
                 .expect("export .wmind");
         }
         let file_bytes = std::fs::metadata(&tmp_path).unwrap().len();
+        let expected_concepts = world.residents[0].resident.kbank().active_concepts();
+        // Drop training world before loading cold + controls so peak RSS stays lean on 13 GiB hosts!
+        drop(world);
+
         let t_load = Instant::now();
         let (loaded, loaded_name) =
             RealMindDialogueResident::load_wmind_file(&tmp_path).expect("reload .wmind");
         let load_ms = t_load.elapsed().as_millis();
         assert_eq!(loaded_name, spec.name);
-        assert_eq!(
-            loaded.mind.state_hash(),
-            hash_before,
-            "Resident {} cold WMIND01 reload must restore bit-exact state_hash!",
-            spec.name
-        );
-        assert_eq!(
-            loaded.kbank().active_concepts(),
-            world.residents[0].resident.kbank().active_concepts()
-        );
+        assert_eq!(loaded.mind.state_hash(), hash_before);
+        assert_eq!(loaded.kbank().active_concepts(), expected_concepts);
         assert_eq!(loaded.kbank().unresolved_tension_count(), 0);
 
         let mut eval_world = build_gallery_world_for_resident(loaded, spec.name, false);
-        // Remove stone wall on blind_world at test time to verify it failed to ground visual attributes during training!
-        blind_world.walls.clear();
+        // Switch to strict NonEchoQuery mode and verify BOTH silent unseen recall AND non-echo attr Q&A!
+        eval_world.residents[0]
+            .resident
+            .set_turn_mode(DialogueTurnMode::NonEchoQuery);
+        let lm_snap = eval_world.residents[0].resident.mind.backbone.w_lm_head.clone();
+        let vocab_snap = eval_world.residents[0].resident.heard_vocab_size();
 
-        // SILENT ZERO-PROMPT NOVEL POINTING RECALL (`text == ""`, zero echo credit!) on all 9 unseen objects!
         let (ex_tr, th_tr, tt_tr, samples) = eval_heldout_grounding(&mut eval_world, &heldout_pairs);
+        let mut attr_hits = 0usize;
+        for &(oid, ref phrase) in &heldout_pairs {
+            let r = speak_and_point_obj(&mut eval_world, "ask_attr", oid);
+            if r.first().map(|s| s.as_str()) == Some(phrase[0].as_str()) {
+                attr_hits += 1;
+            }
+        }
+        // Strict zero-mutation non-echo proof on novel distractor prompt!
+        let dist_reply = speak_and_point_obj(&mut eval_world, "glorp snarkle bliff", heldout_pairs[0].0);
+        assert!(!dist_reply.iter().any(|w| w == "glorp" || w == "snarkle" || w == "bliff"));
+        assert_eq!(eval_world.residents[0].resident.mind.backbone.w_lm_head, lm_snap);
+        assert_eq!(eval_world.residents[0].resident.heard_vocab_size(), vocab_snap);
+
+        let reply_obj1 = speak_and_point_obj(&mut eval_world, "", 1);
+        let eval_vocab = eval_world.residents[0].resident.heard_vocab_size();
+        let eval_kb_n = eval_world.residents[0].resident.kbank().active_concepts();
+        let eval_kb_inc = eval_world.residents[0].resident.kbank().incubation_solves;
+        let eval_kb_fg = eval_world.residents[0].resident.kbank().forgotten_count();
+        drop(eval_world);
+
+        // Matched Untrained Control (allocated & dropped cleanly per resident!)
+        let mut untrained_world = build_gallery_world_for_resident(
+            mk_resident(spec.id + 100, spec.seed),
+            spec.name,
+            false,
+        );
         let (ex_ut, th_ut, _, _) = eval_heldout_grounding(&mut untrained_world, &heldout_pairs);
+        drop(untrained_world);
+
+        // Matched Blind-Occluded Control (identical acoustic stream behind stone wall!)
+        let mut blind_world = build_gallery_world_for_resident(
+            mk_resident(spec.id + 200, spec.seed),
+            spec.name,
+            true,
+        );
+        for pass in 0..16 {
+            for i in 0..train_pairs.len() {
+                let &(oid, ref phrase) = &train_pairs[(i * 7 + pass * 5) % train_pairs.len()];
+                let text = format!("{} {} {}", phrase[0], phrase[1], phrase[2]);
+                let _ = speak_and_point_obj(&mut blind_world, &text, oid);
+            }
+        }
+        let _ = blind_world.residents[0].resident.sleep_consolidate(6);
+        blind_world.walls.clear();
         let (ex_bl, th_bl, _, _) = eval_heldout_grounding(&mut blind_world, &heldout_pairs);
+        drop(blind_world);
 
         println!(
-            "  Resident {} [{}]: params={} | wmind={} B ({:.2} MiB) | hash={:#018x} | awake={}ms sleep={}ms save={}ms load={}ms | vocab={} | auto_kbank={} (inc={}, forgotten={}) | silent_unseen={}/9 (tok={}/{}) vs Untrained={}/9 ({}/{}) vs BlindOccluded={}/9 ({}/{}) | samples={:?}",
+            "  Resident {} [{}]: params={} | wmind={} B ({:.2} MiB) | hash={:#018x} | awake={}ms sleep={}ms save={}ms load={}ms | vocab={} | auto_kbank={} (inc={}, forgotten={}) | silent_unseen={}/9 (tok={}/{}) | non_echo_attr={}/9 (0% echo, 0 weight mut) | Untrained={}/9 ({}/{}) | BlindOccluded={}/9 ({}/{}) | samples={:?}",
             spec.id,
             spec.name,
             resident_params,
@@ -1090,13 +1292,14 @@ fn run_village_alien_checkpoint_suite(
             sleep_ms,
             save_ms,
             load_ms,
-            eval_world.residents[0].resident.heard_vocab_size(),
-            eval_world.residents[0].resident.kbank().active_concepts(),
-            eval_world.residents[0].resident.kbank().incubation_solves,
-            eval_world.residents[0].resident.kbank().forgotten_count(),
+            eval_vocab,
+            eval_kb_n,
+            eval_kb_inc,
+            eval_kb_fg,
             ex_tr,
             th_tr,
             tt_tr,
+            attr_hits,
             ex_ut,
             th_ut,
             tt_tr,
@@ -1105,24 +1308,10 @@ fn run_village_alien_checkpoint_suite(
             tt_tr,
             samples
         );
-        assert!(
-            ex_tr >= 6 && th_tr > th_bl && th_tr > th_ut,
-            "Resident {} must strongly ground unseen compositions via silent pointing vs Untrained & Blind-Occluded: got {}/9 (tok {}/{}) vs blind {}/{}",
-            spec.name,
-            ex_tr,
-            th_tr,
-            tt_tr,
-            th_bl,
-            tt_tr
-        );
-        assert_eq!(ex_ut, 0, "Untrained control must stay at 0/9!");
-        assert!(
-            ex_bl <= 2,
-            "Blind-occluded control must fail to ground unseen visual compositions (got {}/9)!",
-            ex_bl
-        );
+        assert!(ex_tr >= 6 && th_tr > th_bl && th_tr > th_ut);
+        assert_eq!(ex_ut, 0);
+        assert!(ex_bl <= 2);
 
-        let reply_obj1 = speak_and_point_obj(&mut eval_world, "", 1);
         shared_replies.push((spec.name.to_string(), reply_obj1));
     }
 
@@ -1131,10 +1320,7 @@ fn run_village_alien_checkpoint_suite(
         total_village_params, shared_replies
     );
     if scale_16m {
-        assert!(
-            total_village_params >= 67_000_000,
-            "Flagship 3x 22.57M village must exceed 67M pure-integer params (got {total_village_params})"
-        );
+        assert!(total_village_params >= 67_000_000);
     }
     assert_ne!(shared_replies[0].1, shared_replies[1].1);
     assert_ne!(shared_replies[1].1, shared_replies[2].1);
@@ -1148,8 +1334,8 @@ fn train_and_verify_three_distinct_village_alien_checkpoints() {
     run_village_alien_checkpoint_suite(
         false,
         "WRELA_EXPORT_VILLAGE_CHECKPOINTS",
-        "wrela_m10_village_checkpoints",
-        "=== M10 THREE EMBODIED ALIEN CHECKPOINTS (3x 3.25M, AUTONOMOUS KBank + SILENT) ===",
+        "wrela_m12_village_checkpoints",
+        "=== M12 THREE EMBODIED ALIEN CHECKPOINTS (3x 3.25M, UNIFIED CoreOp + NON-ECHO) ===",
     );
 }
 
@@ -1158,7 +1344,7 @@ fn train_and_verify_flagship_67_7m_village_22m_checkpoints() {
     run_village_alien_checkpoint_suite(
         true,
         "WRELA_EXPORT_VILLAGE_22M_CHECKPOINTS",
-        "wrela_m11_village_22m_checkpoints",
-        "=== M11 FLAGSHIP 67.7M (3x 22.57M scale_16m) AUTONOMOUS-KBank ALIEN VILLAGE  ===",
+        "wrela_m12_village_22m_checkpoints",
+        "=== M12 FLAGSHIP 67.7M (3x 22.57M scale_16m) UNIFIED CoreOp + NON-ECHO VILLAGE ===",
     );
 }
