@@ -28,13 +28,14 @@ pub use host::{
     WrelaGpuHost,
 };
 pub use mind_gpu::{
-    dense_matvec_cpu_ref, eprop_outer_update_cpu_ref, moe_topk_matvec_cpu_ref,
-    pack_all_experts_i8_row_major, pack_e8_codes_i8, pack_e8_scales_u16, pack_expert_i8_row_major,
-    parad_train_step_cpu_ref, AgentSlabSpec, AgentWeightSlab, E8BlockSlab, EpropUpdateConfig,
-    MindGpuBenchReport, MindGpuEngine, MindGpuUpdateBenchReport, MoeTopKRoute, ParADGpuTrainer,
-    ParADTrainerConfig, ParADTrainerReadback, ParADTrainerSlab, MIND_E8_MATVEC_WGSL,
-    MIND_EPROP_UPDATE_WGSL, MIND_K_LANES, MIND_MAX_TOP_K, MIND_MOE_MATVEC_WGSL, MIND_ROWS_PER_WG,
-    MIND_TILE_K,
+    dense_matvec_cpu_ref, deterministic_expert_master_w, eprop_outer_update_cpu_ref,
+    moe_topk_matvec_cpu_ref, pack_all_experts_i8_row_major, pack_e8_codes_i8, pack_e8_scales_u16,
+    pack_expert_i8_row_major, parad_train_step_cpu_ref, sparse_top2_route_experts, AgentSlabSpec,
+    AgentWeightSlab, E8BlockSlab, EpropUpdateConfig, MindGpuBenchReport, MindGpuEngine,
+    MindGpuUpdateBenchReport, MoeTopKRoute, ParADGpuTrainer, ParADTrainerConfig,
+    ParADTrainerReadback, ParADTrainerSlab, SparseExpertParADTrainer, SparseMoEParADConfig,
+    SparseStepReceipt, MIND_E8_MATVEC_WGSL, MIND_EPROP_UPDATE_WGSL, MIND_K_LANES, MIND_MAX_TOP_K,
+    MIND_MOE_MATVEC_WGSL, MIND_ROWS_PER_WG, MIND_TILE_K,
 };
 pub use par_dispatch::{
     benchmark_3d_stencil_gpu, emit_untiled_stencil_wgsl, eval_stencil_seq_cpu,
