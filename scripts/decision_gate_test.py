@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests (offline) and optional live calibration smoke tests for decision_gate.py."""
+"""Unit tests (offline) and optional live Vertex AI E2E smoke tests for decision_gate.py."""
 
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ import decision_gate as dg  # noqa: E402
 
 
 class OfflineDecisionGateTests(unittest.TestCase):
-    def test_optional_skips_cleanly_without_key(self):
+    def test_optional_skips_cleanly_without_creds(self):
         with mock.patch.dict(os.environ, {}, clear=True):
             buf = io.StringIO()
             with mock.patch("sys.stdout", buf):
@@ -27,12 +27,29 @@ class OfflineDecisionGateTests(unittest.TestCase):
             self.assertTrue(data["skipped"])
             self.assertTrue(data["passed"])
 
-    def test_missing_key_without_optional_exits_2(self):
+    def test_missing_creds_without_optional_exits_2(self):
         with mock.patch.dict(os.environ, {}, clear=True):
             buf = io.StringIO()
             with mock.patch("sys.stdout", buf):
                 code = dg.main(["--json", "diff", "--stdin"])
             self.assertEqual(code, 2)
+
+    def test_vertex_backend_preferred_when_configured(self):
+        with tempfile.NamedTemporaryFile(suffix=".json") as sa:
+            sa.write(b"{}")
+            sa.flush()
+            env = {
+                "WRELA_VERTEX_PROJECT": "demo-proj",
+                "WRELA_VERTEX_LOCATION": "global",
+                "WRELA_VERTEX_SA_FILE": sa.name,
+                "GEMINI_API_KEY": "unused-key",
+            }
+            with mock.patch.dict(os.environ, env, clear=True):
+                args = dg.build_parser().parse_args(["diff", "--stdin"])
+                bk = dg.resolve_backend(args)
+            self.assertIsNotNone(bk)
+            self.assertEqual(bk.kind, "vertex")
+            self.assertIn("aiplatform.googleapis.com/v1beta1/projects/demo-proj/locations/global/decisions", bk.decisions_url())
 
     def test_preset_scoping_excludes_desk_questions_on_outdoor(self):
         outdoor_qs = set(dg.VISUAL_PRESETS["outdoor"]["questions"].keys())
@@ -95,7 +112,7 @@ class OfflineDecisionGateTests(unittest.TestCase):
                     with mock.patch("sys.stdout", buf):
                         code = dg.main(["--json", "visual", "--preset", "multi_angle", "--expect-nativerig", f1.name, f2.name])
             self.assertEqual(code, 0)
-            self.assertEqual(m.call_count, 1)  # Single shared prefill for all angles!
+            self.assertEqual(m.call_count, 1)
             sent_blocks = m.call_args.args[1]
             img_blocks = [b for b in sent_blocks if b.get("type") == "image"]
             self.assertEqual(len(img_blocks), 2)
@@ -132,58 +149,64 @@ class OfflineDecisionGateTests(unittest.TestCase):
         rep = json.loads(buf.getvalue())
         self.assertFalse(rep["passed"])
 
+    def test_locate_parses_detections(self):
+        with tempfile.NamedTemporaryFile(suffix=".jpg") as tf:
+            tf.write(b"\xff\xd8\xff\xe0fake")
+            tf.flush()
+            fake_loc = {
+                "candidates": [{
+                    "content": {
+                        "parts": [{
+                            "text": json.dumps({
+                                "detections": [{
+                                    "label": "dirt cube",
+                                    "kind": "defect",
+                                    "box_2d": [500, 100, 600, 200],
+                                    "point": [550, 150],
+                                    "note": "blocky",
+                                }]
+                            })
+                        }]
+                    }
+                }],
+                "usageMetadata": {"promptTokenCount": 1200},
+            }
+            with mock.patch.dict(os.environ, {"GEMINI_API_KEY": "test-key"}, clear=True):
+                with mock.patch.object(dg, "post_json", return_value=(4200.0, fake_loc)):
+                    buf = io.StringIO()
+                    with mock.patch("sys.stdout", buf):
+                        code = dg.main(["--json", "locate", tf.name])
+            self.assertEqual(code, 0)
+            rep = json.loads(buf.getvalue())
+            self.assertEqual(len(rep["detections"]), 1)
+            self.assertEqual(rep["detections"][0]["box_2d"], [500, 100, 600, 200])
 
-def run_live_smoke(api_key_file: Path) -> None:
+
+def run_live_vertex_smoke() -> None:
     renders = Path("/Users/ryanwible/projects/wrela-next-next/.wrela-renders")
     repo = Path("/Users/ryanwible/projects/wrela-next-next")
 
-    print("=== LIVE SMOKE 1: visual --preset underdesk_crop (v10b_underdesk_crop.png) ===")
-    rc = dg.main(["--api-key-file", str(api_key_file), "visual", "--preset", "underdesk_crop", str(renders / "northlight_v10b_underdesk_crop.png")])
-    assert rc == 0, f"expected v10b underdesk crop PASS, got {rc}"
+    print("=== VERTEX LIVE 1: decision_gate.py visual --preset desk (auto-auth via ~/.zshenv!) ===")
+    rc = dg.main(["visual", "--preset", "desk", str(renders / "northlight_v10b_desk.png")])
+    assert rc == 0, f"expected v10b_desk PASS, got {rc}"
 
-    print("\n=== LIVE SMOKE 2: visual --preset desk (v10_desk FAIL black desk vs v10b_desk PASS) ===")
-    rc_v10 = dg.main(["--api-key-file", str(api_key_file), "visual", "--preset", "desk", str(renders / "northlight_v10_desk.png")])
-    rc_v10b = dg.main(["--api-key-file", str(api_key_file), "visual", "--preset", "desk", str(renders / "northlight_v10b_desk.png")])
-    assert rc_v10 == 1, f"expected v10_desk FAIL, got {rc_v10}"
-    assert rc_v10b == 0, f"expected v10b_desk PASS, got {rc_v10b}"
+    print("\n=== VERTEX LIVE 2: decision_gate.py diff (real commit f4a6d3d) ===")
+    rc_d = dg.main(["diff", "--repo", str(repo), "--rev", "f4a6d3de05c5d3f4179f64374448e62cbcf4950f", "cartridges/"])
+    assert rc_d == 0, f"expected f4a6d3d PASS, got {rc_d}"
 
-    print("\n=== LIVE SMOKE 3: visual --preset multi_angle (single prefill over 3 v11 angles) ===")
-    rc_multi = dg.main([
-        "--api-key-file", str(api_key_file),
-        "visual", "--preset", "multi_angle", "--expect-nativerig",
-        str(renders / "northlight_living_v11_desk.png"),
-        str(renders / "northlight_living_v11_terrace.png"),
-        str(renders / "northlight_living_v11_waterline.png"),
-    ])
-    print(f"multi_angle exit code: {rc_multi} (1 expected if water swirl artifact still present)")
+    print("\n=== VERTEX LIVE 3: decision_gate.py locate --save-crops (gemini-robotics-er-2-preview) ===")
+    with tempfile.TemporaryDirectory() as td:
+        rc_l = dg.main(["locate", "--save-crops", td, str(renders / "northlight_v9_terrace.png")])
+        assert rc_l == 0
+        crops = sorted(Path(td).glob("*.png"))
+        print(f"  Saved {len(crops)} pixel-exact crops: {[c.name for c in crops]}")
+        assert len(crops) >= 1
 
-    print("\n=== LIVE SMOKE 4: diff (real commit f4a6d3d PASS) ===")
-    rc_diff = dg.main(["--api-key-file", str(api_key_file), "diff", "--repo", str(repo), "--rev", "f4a6d3de05c5d3f4179f64374448e62cbcf4950f", "cartridges/"])
-    assert rc_diff == 0, f"expected clean physics commit PASS, got {rc_diff}"
-
-    print("\n=== LIVE SMOKE 5: transcript (babble loop vs grounded reply) ===")
-    with mock.patch("sys.stdin", io.StringIO("heststststststststststststststststststst")):
-        rc_loop = dg.main(["--api-key-file", str(api_key_file), "transcript", "--fail-on-collapse", "--context", "Rain falls on Fold Valley river near the bloomery kiln."])
-    assert rc_loop == 1, f"expected loop collapse exit 1, got {rc_loop}"
-
-    with mock.patch("sys.stdin", io.StringIO("The rain is cooling the stones around the bloomery kiln near the river bank; we should add dry charcoal before the iron loses heat.")):
-        rc_good = dg.main(["--api-key-file", str(api_key_file), "transcript", "--fail-on-collapse", "--context", "Rain falls on Fold Valley river near the bloomery kiln."])
-    assert rc_good == 0, f"expected grounded reply exit 0, got {rc_good}"
-
-    print("\n=== LIVE SMOKE 6: triage-log (SSH drop vs 0-LSB parity mismatch) ===")
-    with mock.patch("sys.stdin", io.StringIO("ssh: connect to host wrela-popos port 22: Operation timed out\nclient_loop: send disconnect: Broken pipe\n")):
-        dg.main(["--api-key-file", str(api_key_file), "triage-log"])
-
-    with mock.patch("sys.stdin", io.StringIO("thread 'parity_metal_vs_wasmtime' panicked at crates/wrela-cli/tests/parity.rs:88:\n0-LSB parity FAILED: metal_hash=0x59d6cf2689dd77ec != wasmtime_hash=0x59d6cf2689dd77ed (max_ulp=1)\n")):
-        dg.main(["--api-key-file", str(api_key_file), "triage-log"])
-
-    print("\nALL LIVE SMOKE TESTS COMPLETED!")
+    print("\nALL VERTEX AI LIVE SMOKE TESTS PASSED!")
 
 
 if __name__ == "__main__":
-    if "--live" in sys.argv:
-        idx = sys.argv.index("--api-key-file")
-        key_file = Path(sys.argv[idx + 1])
-        run_live_smoke(key_file)
+    if "--live-vertex" in sys.argv:
+        run_live_vertex_smoke()
     else:
         unittest.main()

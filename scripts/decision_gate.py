@@ -1,15 +1,27 @@
 #!/usr/bin/env python3
-"""Optional external dev/CI pre-gate powered by Gemini Decision 2 (gemini-decision-2).
+"""Optional external dev/CI pre-gate & visual/research helper for Wrela.
+
+Supports BOTH:
+  1. Vertex AI (preferred when WRELA_VERTEX_SA_FILE + WRELA_VERTEX_PROJECT are set):
+     uses least-privilege service-account RS256 JWT -> OAuth2 Bearer token via stdlib
+     + /usr/bin/openssl (zero pip dependencies, 50-minute local token cache).
+  2. Google AI Studio (fallback when GEMINI_API_KEY / GEMINI_API_KEY_FILE is set).
+
+Subcommands:
+  - visual      : gemini-decision-2 camera-preset-scoped defect & anti-diorama pre-gate
+  - locate      : gemini-robotics-er-2-preview pixel-exact [ymin,xmin,ymax,xmax] defect
+                  bounding boxes, optional auto-cropping, and optional Decision 2 re-check
+  - diff        : gemini-decision-2 semantic AGENTS.md compliance pre-audit
+  - transcript  : gemini-decision-2 read-only alien fluency & collapse telemetry
+  - triage-log  : gemini-decision-2 failure-log classifier (auto-retry vs escalate)
+  - concept-ref : gemini-nano-banana-3 2K off-axis visual/material concept target sheets
 
 STRICT WRELA BOUNDARY:
-- External developer/CI/swarm triage tool ONLY.
+- External developer/CI/swarm tooling ONLY.
 - NEVER imported by the Wrela compiler, runtime, world simulation, or embodied minds.
 - NEVER used as an online reward signal, loss term, or draft-selection judge.
-- NEVER replaces deterministic checks (Lean proofs, 0-LSB parity, zero-float grep,
-  luminance/geometry metrics) or direct human visual/scientific sign-off.
-
-Zero external Python dependencies (stdlib only; uses macOS `sips` if available for
-fast JPEG transcoding, otherwise sends raw PNG/JPEG bytes directly).
+- NEVER replaces deterministic checks (Lean proofs, 0-LSB parity, zero-float grep)
+  or direct human visual/scientific sign-off.
 """
 
 from __future__ import annotations
@@ -24,13 +36,16 @@ import sys
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any
 
-DEFAULT_API_URL = "https://generativelanguage.googleapis.com/v1beta/decisions"
-DEFAULT_MODEL = "gemini-decision-2"
-COST_PER_MILLION_INPUT_USD = 0.10
+AISTUDIO_BASE = "https://generativelanguage.googleapis.com/v1beta"
+DEFAULT_DECISION_MODEL = "gemini-decision-2"
+DEFAULT_ROBOTICS_MODEL = "gemini-robotics-er-2-preview"
+DEFAULT_IMAGE_MODEL = "gemini-nano-banana-3"
+COST_PER_MILLION_DECISION_INPUT_USD = 0.10
 
 
 # ---------------------------------------------------------------------------
@@ -403,70 +418,196 @@ LOG_TRIAGE_QUESTIONS: dict[str, Any] = {
 
 
 # ---------------------------------------------------------------------------
-# API & Encoding Helpers
+# Backend Auth (Vertex AI Service Account JWT -> OAuth2 OR AI Studio API Key)
 # ---------------------------------------------------------------------------
 
-def resolve_api_key(api_key_file: Path | None) -> str | None:
-    if api_key_file is not None:
-        if not api_key_file.exists():
-            raise FileNotFoundError(f"API key file not found: {api_key_file}")
-        key = api_key_file.read_text(encoding="utf-8").strip()
-        return key or None
-    env_file = os.environ.get("GEMINI_API_KEY_FILE")
-    if env_file:
-        p = Path(env_file)
-        if p.exists():
-            key = p.read_text(encoding="utf-8").strip()
-            if key:
-                return key
-    key = os.environ.get("GEMINI_API_KEY", "").strip()
-    return key or None
+def _b64url(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
 
 
-def call_decisions_api(
-    api_key: str,
-    inp: Any,
-    questions: dict[str, Any],
-    *,
-    model: str = DEFAULT_MODEL,
-    api_url: str = DEFAULT_API_URL,
-    timeout_s: float = 60.0,
-) -> tuple[float, dict[str, Any]]:
-    payload = {"model": model, "input": inp, "questions": questions}
+def mint_vertex_token_from_sa(sa_path: Path) -> str:
+    """Mint a Google OAuth2 access token from a service account JSON using stdlib + openssl."""
+    cache_path = Path(tempfile.gettempdir()) / f"wrela_vertex_token_{os.getuid()}.json"
+    now = int(time.time())
+    if cache_path.exists():
+        try:
+            cached = json.loads(cache_path.read_text(encoding="utf-8"))
+            if cached.get("sa_path") == str(sa_path) and cached.get("expires_at", 0) > now + 120:
+                return str(cached["access_token"])
+        except (OSError, ValueError, KeyError):
+            pass
+
+    sa = json.loads(sa_path.read_text(encoding="utf-8"))
+    token_uri = sa.get("token_uri", "https://oauth2.googleapis.com/token")
+    header = _b64url(json.dumps({"alg": "RS256", "typ": "JWT"}, separators=(",", ":")).encode())
+    claims = _b64url(json.dumps({
+        "iss": sa["client_email"],
+        "scope": "https://www.googleapis.com/auth/cloud-platform",
+        "aud": token_uri,
+        "iat": now,
+        "exp": now + 3600,
+    }, separators=(",", ":")).encode())
+    signing_input = f"{header}.{claims}".encode("ascii")
+
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".pem", delete=False) as kf:
+        kf.write(sa["private_key"])
+        key_tmp = Path(kf.name)
+    try:
+        os.chmod(key_tmp, 0o600)
+        sig = subprocess.check_output(
+            ["openssl", "dgst", "-sha256", "-sign", str(key_tmp)],
+            input=signing_input,
+        )
+    finally:
+        if key_tmp.exists():
+            key_tmp.unlink()
+
+    jwt_assertion = f"{header}.{claims}.{_b64url(sig)}"
+    form = urllib.parse.urlencode({
+        "grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer",
+        "assertion": jwt_assertion,
+    }).encode("ascii")
     req = urllib.request.Request(
-        api_url,
+        token_uri,
+        data=form,
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        tok_resp = json.loads(resp.read().decode("utf-8"))
+    access_token = tok_resp["access_token"]
+    expires_in = int(tok_resp.get("expires_in", 3600))
+
+    try:
+        fd = os.open(cache_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as cf:
+            json.dump({"sa_path": str(sa_path), "access_token": access_token, "expires_at": now + expires_in}, cf)
+    except OSError:
+        pass
+    return access_token
+
+
+class Backend:
+    def __init__(
+        self,
+        *,
+        kind: str,
+        api_key: str | None = None,
+        vertex_project: str | None = None,
+        vertex_location: str = "global",
+        vertex_sa_file: Path | None = None,
+        api_url_override: str | None = None,
+    ) -> None:
+        self.kind = kind  # "vertex" or "aistudio"
+        self.api_key = api_key
+        self.vertex_project = vertex_project
+        self.vertex_location = vertex_location
+        self.vertex_sa_file = vertex_sa_file
+        self.api_url_override = api_url_override
+
+    def headers(self) -> dict[str, str]:
+        if self.kind == "vertex":
+            assert self.vertex_sa_file is not None
+            token = mint_vertex_token_from_sa(self.vertex_sa_file)
+            return {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+        assert self.api_key is not None
+        return {"x-goog-api-key": self.api_key, "Content-Type": "application/json"}
+
+    def decisions_url(self) -> str:
+        if self.api_url_override:
+            return self.api_url_override
+        if self.kind == "vertex":
+            host = "aiplatform.googleapis.com" if self.vertex_location == "global" else f"{self.vertex_location}-aiplatform.googleapis.com"
+            return f"https://{host}/v1beta1/projects/{self.vertex_project}/locations/{self.vertex_location}/decisions"
+        return f"{AISTUDIO_BASE}/decisions"
+
+    def generate_url(self, model: str) -> str:
+        if self.kind == "vertex":
+            host = "aiplatform.googleapis.com" if self.vertex_location == "global" else f"{self.vertex_location}-aiplatform.googleapis.com"
+            return f"https://{host}/v1beta1/projects/{self.vertex_project}/locations/{self.vertex_location}/publishers/google/models/{model}:generateContent"
+        return f"{AISTUDIO_BASE}/models/{model}:generateContent"
+
+
+def resolve_backend(args: argparse.Namespace) -> Backend | None:
+    backend_pref = getattr(args, "backend", "auto")
+
+    # 1. Explicit AI Studio key file
+    if args.api_key_file is not None:
+        if not args.api_key_file.exists():
+            raise FileNotFoundError(f"API key file not found: {args.api_key_file}")
+        key = args.api_key_file.read_text(encoding="utf-8").strip()
+        if key:
+            return Backend(kind="aistudio", api_key=key, api_url_override=args.api_url)
+        return None
+
+    # 2. Vertex AI (preferred when configured and backend is auto/vertex)
+    sa_path_str = str(args.vertex_sa_file) if args.vertex_sa_file else os.environ.get("WRELA_VERTEX_SA_FILE", "").strip()
+    proj = args.vertex_project or os.environ.get("WRELA_VERTEX_PROJECT", "").strip()
+    loc = args.vertex_location or os.environ.get("WRELA_VERTEX_LOCATION", "global").strip() or "global"
+    if backend_pref in ("auto", "vertex") and sa_path_str and proj:
+        sa_path = Path(sa_path_str)
+        if sa_path.exists():
+            return Backend(
+                kind="vertex",
+                vertex_project=proj,
+                vertex_location=loc,
+                vertex_sa_file=sa_path,
+                api_url_override=args.api_url,
+            )
+
+    if backend_pref == "vertex":
+        return None
+
+    # 3. AI Studio env fallback
+    env_file = os.environ.get("GEMINI_API_KEY_FILE", "").strip()
+    if env_file and Path(env_file).exists():
+        key = Path(env_file).read_text(encoding="utf-8").strip()
+        if key:
+            return Backend(kind="aistudio", api_key=key, api_url_override=args.api_url)
+    key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if key:
+        return Backend(kind="aistudio", api_key=key, api_url_override=args.api_url)
+    return None
+
+
+def post_json(backend: Backend, url: str, payload: dict[str, Any], timeout_s: float = 90.0) -> tuple[float, dict[str, Any]]:
+    req = urllib.request.Request(
+        url,
         data=json.dumps(payload).encode("utf-8"),
-        headers={
-            "x-goog-api-key": api_key,
-            "Content-Type": "application/json",
-        },
+        headers=backend.headers(),
         method="POST",
     )
     t0 = time.perf_counter()
     try:
         with urllib.request.urlopen(req, timeout=timeout_s) as resp:
             dt_ms = (time.perf_counter() - t0) * 1000.0
-            body = json.loads(resp.read().decode("utf-8"))
-            return dt_ms, body
+            return dt_ms, json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as e:
         dt_ms = (time.perf_counter() - t0) * 1000.0
         detail = e.read().decode("utf-8", errors="replace")
-        raise RuntimeError(f"Decisions API HTTP {e.code} after {dt_ms:.0f}ms: {detail[:600]}") from e
+        raise RuntimeError(f"HTTP {e.code} after {dt_ms:.0f}ms ({url}): {detail[:600]}") from e
     except urllib.error.URLError as e:
         dt_ms = (time.perf_counter() - t0) * 1000.0
-        raise RuntimeError(f"Decisions API network error after {dt_ms:.0f}ms: {e.reason}") from e
+        raise RuntimeError(f"Network error after {dt_ms:.0f}ms ({url}): {e.reason}") from e
 
 
-def encode_image_block(path: Path, *, jpeg_quality: int = 90) -> dict[str, Any]:
+def call_decisions_api(
+    backend: Backend,
+    inp: Any,
+    questions: dict[str, Any],
+    *,
+    model: str = DEFAULT_DECISION_MODEL,
+    timeout_s: float = 60.0,
+) -> tuple[float, dict[str, Any]]:
+    return post_json(backend, backend.decisions_url(), {"model": model, "input": inp, "questions": questions}, timeout_s=timeout_s)
+
+
+def encode_image_bytes(path: Path, *, jpeg_quality: int = 90) -> tuple[str, str]:
     if not path.exists():
         raise FileNotFoundError(f"Image not found: {path}")
     suffix = path.suffix.lower()
     if suffix in (".jpg", ".jpeg"):
-        return {
-            "type": "image",
-            "data": base64.b64encode(path.read_bytes()).decode("ascii"),
-            "mime_type": "image/jpeg",
-        }
+        return base64.b64encode(path.read_bytes()).decode("ascii"), "image/jpeg"
     if suffix == ".png" and shutil.which("sips") is not None:
         with tempfile.NamedTemporaryFile(suffix=".jpg", delete=False) as tf:
             tmp = Path(tf.name)
@@ -477,20 +618,57 @@ def encode_image_block(path: Path, *, jpeg_quality: int = 90) -> dict[str, Any]:
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
-            return {
-                "type": "image",
-                "data": base64.b64encode(tmp.read_bytes()).decode("ascii"),
-                "mime_type": "image/jpeg",
-            }
+            return base64.b64encode(tmp.read_bytes()).decode("ascii"), "image/jpeg"
         finally:
             if tmp.exists():
                 tmp.unlink()
     mime = "image/png" if suffix == ".png" else "image/webp" if suffix == ".webp" else "application/octet-stream"
-    return {
-        "type": "image",
-        "data": base64.b64encode(path.read_bytes()).decode("ascii"),
-        "mime_type": mime,
-    }
+    return base64.b64encode(path.read_bytes()).decode("ascii"), mime
+
+
+def encode_decision_image_block(path: Path) -> dict[str, Any]:
+    b64, mime = encode_image_bytes(path)
+    return {"type": "image", "data": b64, "mime_type": mime}
+
+
+def image_dimensions(path: Path) -> tuple[int, int]:
+    """Return (width, height) using sips on macOS or PNG IHDR fallback."""
+    if shutil.which("sips") is not None:
+        out = subprocess.check_output(["sips", "-g", "pixelWidth", "-g", "pixelHeight", str(path)], text=True)
+        w = h = 0
+        for line in out.splitlines():
+            if "pixelWidth:" in line:
+                w = int(line.split(":")[1].strip())
+            elif "pixelHeight:" in line:
+                h = int(line.split(":")[1].strip())
+        if w > 0 and h > 0:
+            return w, h
+    raw = path.read_bytes()
+    if raw[:8] == b"\x89PNG\r\n\x1a\n":
+        w = int.from_bytes(raw[16:20], "big")
+        h = int.from_bytes(raw[20:24], "big")
+        return w, h
+    raise RuntimeError(f"Could not read dimensions for {path}")
+
+
+def crop_box_norm(src: Path, box_2d: list[int], out_path: Path) -> Path:
+    """Crop normalized [ymin, xmin, ymax, xmax] (0..1000) via sips."""
+    if shutil.which("sips") is None:
+        raise RuntimeError("--save-crops requires macOS `sips` (or install Pillow).")
+    w, h = image_dimensions(src)
+    ymin, xmin, ymax, xmax = [max(0, min(1000, int(v))) for v in box_2d]
+    x0 = int(xmin * w / 1000)
+    y0 = int(ymin * h / 1000)
+    cw = max(16, int((xmax - xmin) * w / 1000))
+    ch = max(16, int((ymax - ymin) * h / 1000))
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(
+        ["sips", "-c", str(ch), str(cw), "--cropOffset", str(y0), str(x0), str(src), "--out", str(out_path)],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    return out_path
 
 
 def usage_summary(body: dict[str, Any], latency_ms: float) -> dict[str, Any]:
@@ -501,7 +679,7 @@ def usage_summary(body: dict[str, Any], latency_ms: float) -> dict[str, Any]:
         "latency_ms": round(latency_ms, 1),
         "input_tokens": in_tok,
         "output_tokens": out_tok,
-        "est_cost_usd": round((in_tok / 1_000_000.0) * COST_PER_MILLION_INPUT_USD, 7),
+        "est_cost_usd": round((in_tok / 1_000_000.0) * COST_PER_MILLION_DECISION_INPUT_USD, 7),
     }
 
 
@@ -509,7 +687,7 @@ def usage_summary(body: dict[str, Any], latency_ms: float) -> dict[str, Any]:
 # Subcommand Evaluators
 # ---------------------------------------------------------------------------
 
-def evaluate_visual(args: argparse.Namespace, api_key: str) -> tuple[int, dict[str, Any]]:
+def evaluate_visual(args: argparse.Namespace, backend: Backend) -> tuple[int, dict[str, Any]]:
     preset = VISUAL_PRESETS[args.preset]
     images: list[Path] = [Path(p) for p in args.images]
     if args.preset == "multi_angle" and len(images) < 2:
@@ -528,7 +706,7 @@ def evaluate_visual(args: argparse.Namespace, api_key: str) -> tuple[int, dict[s
         ]
         for idx, img in enumerate(images, 1):
             blocks.append({"type": "text", "text": f"View {idx}: {img.name}"})
-            blocks.append(encode_image_block(img))
+            blocks.append(encode_decision_image_block(img))
         batches = [("multi_angle", [str(p) for p in images], blocks)]
     else:
         batches = []
@@ -541,7 +719,7 @@ def evaluate_visual(args: argparse.Namespace, api_key: str) -> tuple[int, dict[s
                         "strictly for CG visual defects, canonical entity morphology, and photorealism."
                     ),
                 },
-                encode_image_block(img),
+                encode_decision_image_block(img),
             ]
             batches.append((img.name, [str(img)], blocks))
 
@@ -551,7 +729,7 @@ def evaluate_visual(args: argparse.Namespace, api_key: str) -> tuple[int, dict[s
     total_ms = 0.0
 
     for label, paths, blocks in batches:
-        dt_ms, body = call_decisions_api(api_key, blocks, preset["questions"], model=args.model, api_url=args.api_url)
+        dt_ms, body = call_decisions_api(backend, blocks, preset["questions"], model=args.model)
         ans = body["answers"]
         meta = usage_summary(body, dt_ms)
         total_in += meta["input_tokens"]
@@ -588,16 +766,109 @@ def evaluate_visual(args: argparse.Namespace, api_key: str) -> tuple[int, dict[s
 
     report = {
         "mode": "visual",
+        "backend": backend.kind,
         "model": args.model,
         "preset": args.preset,
         "passed": not any_failed,
         "total_input_tokens": total_in,
         "total_output_tokens": 0,
         "total_latency_ms": round(total_ms, 1),
-        "est_cost_usd": round((total_in / 1_000_000.0) * COST_PER_MILLION_INPUT_USD, 7),
+        "est_cost_usd": round((total_in / 1_000_000.0) * COST_PER_MILLION_DECISION_INPUT_USD, 7),
         "items": items,
     }
     return (0 if not any_failed else 1), report
+
+
+def evaluate_locate(args: argparse.Namespace, backend: Backend) -> tuple[int, dict[str, Any]]:
+    img = Path(args.image)
+    b64, mime = encode_image_bytes(img)
+    default_query = (
+        "Locate all visual CG defects and key scene entities in this Wrela 3D render: "
+        "(1) any bipedal humanoid figure or floating 8-shard NativeRig constellation, "
+        "(2) any blocky 90-degree dirt/grass cube, (3) any marbled water swirls or sharp pale reflection/puddle cutouts, "
+        "(4) any Voronoi/grid slate floor or under-desk geometric shadow wedges, and "
+        "(5) key craft structures (bloomery kiln, anvil, scroll shelf). "
+        'Return strict JSON only: {"detections": [{"label": str, "kind": "defect"|"entity", '
+        '"box_2d": [ymin, xmin, ymax, xmax], "point": [y, x], "note": str}]} with coordinates normalized 0..1000.'
+    )
+    prompt = args.query or default_query
+    payload = {
+        "contents": [
+            {
+                "role": "user",
+                "parts": [
+                    {"inlineData": {"mimeType": mime, "data": b64}},
+                    {"text": prompt},
+                ],
+            }
+        ],
+        "generationConfig": {"responseMimeType": "application/json", "temperature": 0.1},
+    }
+    dt_ms, body = post_json(backend, backend.generate_url(args.robotics_model), payload, timeout_s=90.0)
+    raw_text = body["candidates"][0]["content"]["parts"][0]["text"]
+    parsed = json.loads(raw_text)
+    detections = parsed.get("detections", [])
+
+    if args.save_crops:
+        crop_dir = Path(args.save_crops)
+        crop_dir.mkdir(parents=True, exist_ok=True)
+        for idx, det in enumerate(detections, 1):
+            box = det.get("box_2d")
+            if isinstance(box, list) and len(box) == 4:
+                safe = "".join(c if c.isalnum() else "_" for c in det.get("label", "det").lower())[:32].strip("_")
+                crop_path = crop_dir / f"{img.stem}_det{idx}_{safe}.png"
+                crop_box_norm(img, box, crop_path)
+                det["crop_path"] = str(crop_path)
+
+    report = {
+        "mode": "locate",
+        "backend": backend.kind,
+        "model": args.robotics_model,
+        "image": str(img),
+        "latency_ms": round(dt_ms, 1),
+        "usage": body.get("usageMetadata", {}),
+        "detections": detections,
+    }
+    return 0, report
+
+
+def evaluate_concept_ref(args: argparse.Namespace, backend: Backend) -> tuple[int, dict[str, Any]]:
+    parts: list[dict[str, Any]] = []
+    for ref in args.ref_image or []:
+        b64, mime = encode_image_bytes(Path(ref))
+        parts.append({"inlineData": {"mimeType": mime, "data": b64}})
+    parts.append({"text": args.prompt})
+
+    payload = {
+        "contents": [{"role": "user", "parts": parts}],
+        "generationConfig": {
+            "responseModalities": ["TEXT", "IMAGE"],
+            "imageConfig": {"aspectRatio": args.aspect_ratio, "imageSize": args.size},
+        },
+    }
+    dt_ms, body = post_json(backend, backend.generate_url(args.image_model), payload, timeout_s=150.0)
+    out_path = Path(args.out_image)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    saved = []
+    notes = []
+    for idx, part in enumerate(body["candidates"][0]["content"]["parts"]):
+        inline = part.get("inlineData") or part.get("inline_data")
+        if inline:
+            target = out_path if idx == 0 else out_path.with_stem(f"{out_path.stem}_{idx}")
+            target.write_bytes(base64.b64decode(inline["data"]))
+            saved.append(str(target))
+        elif "text" in part:
+            notes.append(part["text"])
+    report = {
+        "mode": "concept-ref",
+        "backend": backend.kind,
+        "model": args.image_model,
+        "latency_ms": round(dt_ms, 1),
+        "saved": saved,
+        "notes": notes,
+        "usage": body.get("usageMetadata", {}),
+    }
+    return (0 if saved else 2), report
 
 
 def load_diff_text(args: argparse.Namespace) -> tuple[str, str]:
@@ -622,11 +893,12 @@ def load_diff_text(args: argparse.Namespace) -> tuple[str, str]:
     return src, out
 
 
-def evaluate_diff(args: argparse.Namespace, api_key: str) -> tuple[int, dict[str, Any]]:
+def evaluate_diff(args: argparse.Namespace, backend: Backend) -> tuple[int, dict[str, Any]]:
     source, raw_diff = load_diff_text(args)
     if not raw_diff.strip():
         return 0, {
             "mode": "diff",
+            "backend": backend.kind,
             "source": source,
             "passed": True,
             "skipped_empty_diff": True,
@@ -644,7 +916,7 @@ def evaluate_diff(args: argparse.Namespace, api_key: str) -> tuple[int, dict[str
         "(4) zero weakened tests, fixture recognition, train/val overlap, or overstated claims.\n\n"
         + diff_chunk
     )
-    dt_ms, body = call_decisions_api(api_key, prompt, DIFF_QUESTIONS, model=args.model, api_url=args.api_url)
+    dt_ms, body = call_decisions_api(backend, prompt, DIFF_QUESTIONS, model=args.model)
     ans = body["answers"]
     meta = usage_summary(body, dt_ms)
 
@@ -665,6 +937,7 @@ def evaluate_diff(args: argparse.Namespace, api_key: str) -> tuple[int, dict[str
     passed = len(failures) == 0
     report = {
         "mode": "diff",
+        "backend": backend.kind,
         "model": args.model,
         "source": source,
         "diff_chars": len(raw_diff),
@@ -677,7 +950,7 @@ def evaluate_diff(args: argparse.Namespace, api_key: str) -> tuple[int, dict[str
     return (0 if passed else 1), report
 
 
-def evaluate_transcript(args: argparse.Namespace, api_key: str) -> tuple[int, dict[str, Any]]:
+def evaluate_transcript(args: argparse.Namespace, backend: Backend) -> tuple[int, dict[str, Any]]:
     if args.file:
         text = Path(args.file).read_text(encoding="utf-8", errors="replace")
         source = f"file:{args.file}"
@@ -693,7 +966,7 @@ def evaluate_transcript(args: argparse.Namespace, api_key: str) -> tuple[int, di
         + "Resident output:\n"
         + text[: args.max_chars]
     )
-    dt_ms, body = call_decisions_api(api_key, prompt, TRANSCRIPT_QUESTIONS, model=args.model, api_url=args.api_url)
+    dt_ms, body = call_decisions_api(backend, prompt, TRANSCRIPT_QUESTIONS, model=args.model)
     ans = body["answers"]
     meta = usage_summary(body, dt_ms)
 
@@ -706,6 +979,7 @@ def evaluate_transcript(args: argparse.Namespace, api_key: str) -> tuple[int, di
     passed = (len(collapse_flags) == 0) if args.fail_on_collapse else True
     report = {
         "mode": "transcript",
+        "backend": backend.kind,
         "model": args.model,
         "source": source,
         "diagnostic_only": True,
@@ -717,7 +991,7 @@ def evaluate_transcript(args: argparse.Namespace, api_key: str) -> tuple[int, di
     return (0 if passed else 1), report
 
 
-def evaluate_triage_log(args: argparse.Namespace, api_key: str) -> tuple[int, dict[str, Any]]:
+def evaluate_triage_log(args: argparse.Namespace, backend: Backend) -> tuple[int, dict[str, Any]]:
     if args.file:
         raw = Path(args.file).read_text(encoding="utf-8", errors="replace")
         source = f"file:{args.file}"
@@ -726,15 +1000,13 @@ def evaluate_triage_log(args: argparse.Namespace, api_key: str) -> tuple[int, di
         source = "stdin"
 
     tail = raw[-args.max_chars :]
-    prompt = (
-        "Classify this failed build, test, or remote-execution log from the Wrela engineering swarm.\n\n"
-        + tail
-    )
-    dt_ms, body = call_decisions_api(api_key, prompt, LOG_TRIAGE_QUESTIONS, model=args.model, api_url=args.api_url)
+    prompt = "Classify this failed build, test, or remote-execution log from the Wrela engineering swarm.\n\n" + tail
+    dt_ms, body = call_decisions_api(backend, prompt, LOG_TRIAGE_QUESTIONS, model=args.model)
     ans = body["answers"]
     meta = usage_summary(body, dt_ms)
     report = {
         "mode": "triage-log",
+        "backend": backend.kind,
         "model": args.model,
         "source": source,
         "log_chars": len(raw),
@@ -754,6 +1026,7 @@ def print_human_summary(report: dict[str, Any]) -> None:
     if report.get("skipped"):
         print(f"[decision_gate:{mode}] SKIPPED ({report.get('reason')})")
         return
+    bk = report.get("backend", "?")
     if mode == "visual":
         for item in report["items"]:
             ans = item["answers"]
@@ -766,7 +1039,7 @@ def print_human_summary(report: dict[str, Any]) -> None:
                     bits.append(f"{k}={v['score']:.2f}")
                 elif v["type"] == "choice":
                     bits.append(f"{k}={v['choice']}({v['confidence']:.2f})")
-            print(f"[{status}] {item['label']} ({item['usage']['latency_ms']:.0f}ms, {item['usage']['input_tokens']} tok): " + ", ".join(bits))
+            print(f"[{status}:{bk}] {item['label']} ({item['usage']['latency_ms']:.0f}ms, {item['usage']['input_tokens']} tok): " + ", ".join(bits))
             if item["failures"]:
                 print("  -> REJECTED: " + "; ".join(item["failures"]))
         print(
@@ -774,14 +1047,21 @@ def print_human_summary(report: dict[str, Any]) -> None:
             f"tokens={report['total_input_tokens']} in / 0 out | "
             f"est_cost=${report['est_cost_usd']:.6f}"
         )
+    elif mode == "locate":
+        print(f"[LOCATE:{bk}] {report['image']} ({report['latency_ms']:.0f}ms, {len(report['detections'])} detections):")
+        for d in report["detections"]:
+            extra = f" crop={d['crop_path']}" if d.get("crop_path") else ""
+            print(f"  [{d.get('kind')}] {d.get('label')} box={d.get('box_2d')} pt={d.get('point')}{extra}")
+    elif mode == "concept-ref":
+        print(f"[CONCEPT-REF:{bk}] saved={report['saved']} ({report['latency_ms']:.0f}ms)")
     elif mode == "diff":
         if report.get("skipped_empty_diff"):
-            print(f"[PASS] diff ({report['source']}): empty diff")
+            print(f"[PASS:{bk}] diff ({report['source']}): empty diff")
             return
         ans = report["answers"]
         status = "PASS" if report["passed"] else "FAIL"
         print(
-            f"[{status}] diff ({report['source']}, {report['usage']['latency_ms']:.0f}ms, {report['usage']['input_tokens']} tok): "
+            f"[{status}:{bk}] diff ({report['source']}, {report['usage']['latency_ms']:.0f}ms, {report['usage']['input_tokens']} tok): "
             f"diorama={ans['introduces_diorama_or_camera_hack']['noul']:.2f}, "
             f"crutch={ans['adds_floats_or_ml_crutch']['noul']:.2f}, "
             f"cheat={ans['weakens_test_or_eval_integrity']['noul']:.2f}, "
@@ -794,7 +1074,7 @@ def print_human_summary(report: dict[str, Any]) -> None:
         ans = report["answers"]
         status = "PASS" if report["passed"] else "COLLAPSE"
         print(
-            f"[{status}] transcript ({report['source']}, {report['usage']['latency_ms']:.0f}ms): "
+            f"[{status}:{bk}] transcript ({report['source']}, {report['usage']['latency_ms']:.0f}ms): "
             f"loop={ans['has_repetition_loop']['noul']:.2f}, "
             f"echo={ans['verbatim_prompt_echo']['noul']:.2f}, "
             f"grounded={ans['grounded_in_physical_context']['noul']:.2f}, "
@@ -804,7 +1084,7 @@ def print_human_summary(report: dict[str, Any]) -> None:
     elif mode == "triage-log":
         ans = report["answers"]
         print(
-            f"[TRIAGE] {report['source']} ({report['usage']['latency_ms']:.0f}ms): "
+            f"[TRIAGE:{bk}] {report['source']} ({report['usage']['latency_ms']:.0f}ms): "
             f"class={ans['failure_class']['choice']}({ans['failure_class']['confidence']:.2f}), "
             f"auto_retry={ans['safe_to_auto_retry']['noul']:.2f}, "
             f"escalate={ans['needs_coordinator_escalation']['noul']:.2f}"
@@ -813,12 +1093,16 @@ def print_human_summary(report: dict[str, Any]) -> None:
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        description="Optional Wrela external dev/CI pre-gate using Gemini Decision 2 (zero output tokens)."
+        description="Optional Wrela external dev/CI pre-gate & visual/research helper (Vertex AI or AI Studio)."
     )
-    p.add_argument("--model", default=DEFAULT_MODEL, help=f"Decisions model (default: {DEFAULT_MODEL})")
-    p.add_argument("--api-url", default=DEFAULT_API_URL, help=argparse.SUPPRESS)
-    p.add_argument("--api-key-file", type=Path, default=None, help="Read Gemini API key from file (else GEMINI_API_KEY_FILE / GEMINI_API_KEY).")
-    p.add_argument("--optional", action="store_true", help="Exit 0 with skipped=true if no Gemini API key is configured.")
+    p.add_argument("--backend", choices=["auto", "vertex", "aistudio"], default="auto", help="API backend (default: auto; prefers Vertex AI when configured).")
+    p.add_argument("--vertex-project", default=None, help="GCP project for Vertex AI (else WRELA_VERTEX_PROJECT).")
+    p.add_argument("--vertex-location", default=None, help="Vertex AI location (else WRELA_VERTEX_LOCATION or global).")
+    p.add_argument("--vertex-sa-file", type=Path, default=None, help="Vertex AI service account JSON (else WRELA_VERTEX_SA_FILE).")
+    p.add_argument("--api-key-file", type=Path, default=None, help="AI Studio API key file (else GEMINI_API_KEY_FILE / GEMINI_API_KEY).")
+    p.add_argument("--model", default=DEFAULT_DECISION_MODEL, help=f"Decisions model (default: {DEFAULT_DECISION_MODEL})")
+    p.add_argument("--api-url", default=None, help=argparse.SUPPRESS)
+    p.add_argument("--optional", action="store_true", help="Exit 0 with skipped=true if no credentials are configured.")
     p.add_argument("--json", action="store_true", help="Emit machine-readable JSON to stdout.")
     p.add_argument("--out", type=Path, default=None, help="Optionally write JSON report to a file.")
 
@@ -831,6 +1115,20 @@ def build_parser() -> argparse.ArgumentParser:
     pv.add_argument("--nativerig-min", type=float, default=0.50, help="Min probability for --expect-nativerig (default: 0.50).")
     pv.add_argument("--min-photo", type=float, default=None, help="Optional minimum photorealism score (0-4).")
     pv.add_argument("images", nargs="+", help="Image file paths (PNG/JPEG/WebP).")
+
+    ploc = sub.add_parser("locate", help="Pinpoint visual defects & entities with gemini-robotics-er-2-preview.")
+    ploc.add_argument("--robotics-model", default=DEFAULT_ROBOTICS_MODEL)
+    ploc.add_argument("--query", default=None, help="Custom localization prompt.")
+    ploc.add_argument("--save-crops", type=Path, default=None, help="Directory to save pixel-exact defect/entity crops.")
+    ploc.add_argument("image", help="Image file path.")
+
+    pcr = sub.add_parser("concept-ref", help="Generate off-axis visual/material concept targets via gemini-nano-banana-3.")
+    pcr.add_argument("--image-model", default=DEFAULT_IMAGE_MODEL)
+    pcr.add_argument("--ref-image", action="append", help="Optional reference image(s) for morphology/style consistency.")
+    pcr.add_argument("--aspect-ratio", default="16:9")
+    pcr.add_argument("--size", default="2K", choices=["1K", "2K", "4K"])
+    pcr.add_argument("--out-image", required=True, help="Output image path (.jpg or .png).")
+    pcr.add_argument("prompt", help="Concept art prompt.")
 
     pd = sub.add_parser("diff", help="Semantic AGENTS.md & anti-shortcut pre-audit over a git diff.")
     pd.add_argument("--repo", type=Path, default=Path("."), help="Git repository path (default: .).")
@@ -861,17 +1159,17 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     try:
-        api_key = resolve_api_key(args.api_key_file)
+        backend = resolve_backend(args)
     except OSError as err:
         print(f"decision_gate error: {err}", file=sys.stderr)
         return 2
 
-    if not api_key:
+    if backend is None:
         report = {
             "mode": args.command,
             "skipped": True,
             "passed": True,
-            "reason": "GEMINI_API_KEY not configured",
+            "reason": "Neither Vertex AI (WRELA_VERTEX_SA_FILE + WRELA_VERTEX_PROJECT) nor GEMINI_API_KEY is configured",
         }
         if args.out:
             args.out.write_text(json.dumps(report, indent=2), encoding="utf-8")
@@ -883,17 +1181,21 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         if args.command == "visual":
-            code, report = evaluate_visual(args, api_key)
+            code, report = evaluate_visual(args, backend)
+        elif args.command == "locate":
+            code, report = evaluate_locate(args, backend)
+        elif args.command == "concept-ref":
+            code, report = evaluate_concept_ref(args, backend)
         elif args.command == "diff":
-            code, report = evaluate_diff(args, api_key)
+            code, report = evaluate_diff(args, backend)
         elif args.command == "transcript":
-            code, report = evaluate_transcript(args, api_key)
+            code, report = evaluate_transcript(args, backend)
         elif args.command == "triage-log":
-            code, report = evaluate_triage_log(args, api_key)
+            code, report = evaluate_triage_log(args, backend)
         else:
             parser.error(f"Unknown command: {args.command}")
             return 2
-    except (ValueError, OSError, subprocess.SubprocessError, RuntimeError, KeyError) as err:
+    except (ValueError, OSError, subprocess.SubprocessError, RuntimeError, KeyError, json.JSONDecodeError) as err:
         print(f"decision_gate error: {err}", file=sys.stderr)
         return 2
 
