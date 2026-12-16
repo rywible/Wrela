@@ -1,0 +1,176 @@
+// Rule #214 Production Wrela Graduation: Conserved Mill Hydraulics & Matched Ambiguity Layout.
+// Pure integer arithmetic, zero floats, zero telepathy. Shared identically by MillFrontier.Wrela
+// across TypedDecl, ParIR, AuditWasm, Wasmtime, WGSL, and 2-step SRAM WGSL.
+module MillHydraulics {
+  step total_water_quanta() -> i32 { 12000 }
+  step initial_energy_mj() -> i32 { 2000 }
+  step low_flow_quanta() -> i32 { 8 }
+  step restored_flow_quanta() -> i32 { 32 }
+  step aux_weir_rate_quanta() -> i32 { 24 }
+  step headpond_high_cap() -> i32 { 480 }
+  step headpond_low_init() -> i32 { 120 }
+  step race_target_cap() -> i32 { 64 }
+  step flour_grain_initial() -> i32 { 4000 }
+
+  // Deterministic 31-bit nonnegative integer hash mixer (safe signed 32-bit math).
+  step mix31(x: i32, salt: i32) -> i32 {
+    let a = ((x ^ salt) * 1103515245 + 12345) & 2147483647;
+    let b = ((a ^ (a >> 13)) * 1664525 + 1013904223) & 2147483647;
+    (b ^ (b >> 16)) & 2147483647
+  }
+
+  step range_i32(h: i32, lo: i32, hi: i32) -> i32 {
+    let span = hi - lo + 1;
+    let rem = (h & 2147483647) % span;
+    lo + rem
+  }
+
+  // Randomized 2D station coordinates (millimetres) strictly determined by pair_seed
+  // (100% identical across both halves of a matched ambiguity pair).
+  // Station codes: 0=MillRace, 1=ActuatorSlot0, 2=ActuatorSlot1,
+  //                3=WaveScrollShelf, 4=DistractorChime, 5=UpstreamHeadpond.
+  step mill_x(seed: i32) -> i32 { range_i32(mix31(seed, 101), -2000, 2000) }
+  step mill_z(seed: i32) -> i32 { range_i32(mix31(seed, 103), -2000, 2000) }
+  step side_sign(seed: i32) -> i32 { if (mix31(seed, 107) & 1) == 0 { 1 } else { -1 } }
+
+  step act0_x(seed: i32) -> i32 { mill_x(seed) + side_sign(seed) * range_i32(mix31(seed, 109), 2000, 3600) }
+  step act0_z(seed: i32) -> i32 { mill_z(seed) + range_i32(mix31(seed, 113), -1200, 1200) }
+
+  step act1_x(seed: i32) -> i32 { mill_x(seed) - side_sign(seed) * range_i32(mix31(seed, 127), 2000, 3600) }
+  step act1_z(seed: i32) -> i32 { mill_z(seed) + range_i32(mix31(seed, 131), -1200, 1200) }
+
+  step shelf_x(seed: i32) -> i32 { mill_x(seed) + range_i32(mix31(seed, 137), -1400, 1400) }
+  step shelf_z(seed: i32) -> i32 { mill_z(seed) - range_i32(mix31(seed, 139), 1800, 3000) }
+
+  step distractor_x(seed: i32) -> i32 { mill_x(seed) + side_sign(seed) * range_i32(mix31(seed, 149), 4200, 6200) }
+  step distractor_z(seed: i32) -> i32 { mill_z(seed) + range_i32(mix31(seed, 151), -2200, 2200) }
+
+  step ridge_z(seed: i32) -> i32 { mill_z(seed) + range_i32(mix31(seed, 157), 4200, 5600) }
+  step headpond_x(seed: i32) -> i32 { mill_x(seed) + range_i32(mix31(seed, 163), -2400, 2400) }
+  step headpond_z(seed: i32) -> i32 { ridge_z(seed) + range_i32(mix31(seed, 167), 3600, 6000) }
+
+  step station_x(seed: i32, st: i32) -> i32 {
+    if st == 0 { mill_x(seed) } else {
+      if st == 1 { act0_x(seed) } else {
+        if st == 2 { act1_x(seed) } else {
+          if st == 3 { shelf_x(seed) } else {
+            if st == 4 { distractor_x(seed) } else { headpond_x(seed) }
+          }
+        }
+      }
+    }
+  }
+
+  step station_z(seed: i32, st: i32) -> i32 {
+    if st == 0 { mill_z(seed) } else {
+      if st == 1 { act0_z(seed) } else {
+        if st == 2 { act1_z(seed) } else {
+          if st == 3 { shelf_z(seed) } else {
+            if st == 4 { distractor_z(seed) } else { headpond_z(seed) }
+          }
+        }
+      }
+    }
+  }
+
+  // Balanced randomized actuator slot -> mechanism permutation:
+  //   0 => ActuatorSlot0 = InletGateHandle, ActuatorSlot1 = BypassWeirValve
+  //   1 => ActuatorSlot0 = BypassWeirValve, ActuatorSlot1 = InletGateHandle
+  step slot0_is_bypass(seed: i32) -> i32 { mix31(seed, 173) & 1 }
+
+  // Cause-independent randomized surface marker signature for (station, lane 0..3).
+  step station_marker(seed: i32, st: i32, lane: i32) -> i32 {
+    range_i32(mix31(seed + st * 29 + lane * 7, 179 + st * 11 + lane * 3), 100, 4000)
+  }
+
+  // High-entropy zero-MI distractor chatter word (depends ONLY on seed and tick).
+  step distractor_word(seed: i32, tick: i32) -> i32 {
+    mix31(seed ^ ((tick * 1597334677) & 2147483647), 191 + tick * 17)
+  }
+
+  // Geometry, reachability, movement & energy tariff helpers.
+  step manhattan2(ax: i32, az: i32, bx: i32, bz: i32) -> i32 {
+    abs(ax - bx) + abs(az - bz)
+  }
+
+  step step_dx(cur_x: i32, tgt_x: i32) -> i32 {
+    clamp(tgt_x - cur_x, -2000, 2000)
+  }
+
+  step step_dz(cur_x: i32, cur_z: i32, tgt_x: i32, tgt_z: i32) -> i32 {
+    let dx = step_dx(cur_x, tgt_x);
+    let rem = 2000 - abs(dx);
+    clamp(tgt_z - cur_z, 0 - rem, rem)
+  }
+
+  step move_cost_mj(dx: i32, dz: i32) -> i32 {
+    1 + ((abs(dx) + abs(dz)) / 500)
+  }
+
+  step nearest_station_id(seed: i32, px: i32, pz: i32) -> i32 {
+    let d0 = manhattan2(px, pz, mill_x(seed), mill_z(seed));
+    let d1 = manhattan2(px, pz, act0_x(seed), act0_z(seed));
+    let d2 = manhattan2(px, pz, act1_x(seed), act1_z(seed));
+    let d3 = manhattan2(px, pz, shelf_x(seed), shelf_z(seed));
+    let d4 = manhattan2(px, pz, distractor_x(seed), distractor_z(seed));
+    let d5 = manhattan2(px, pz, headpond_x(seed), headpond_z(seed));
+    let b1 = if d1 < d0 { 1 } else { 0 };
+    let m1 = if d1 < d0 { d1 } else { d0 };
+    let b2 = if d2 < m1 { 2 } else { b1 };
+    let m2 = if d2 < m1 { d2 } else { m1 };
+    let b3 = if d3 < m2 { 3 } else { b2 };
+    let m3 = if d3 < m2 { d3 } else { m2 };
+    let b4 = if d4 < m3 { 4 } else { b3 };
+    let m4 = if d4 < m3 { d4 } else { m3 };
+    if d5 < m4 { 5 } else { b4 }
+  }
+
+  step nearest_station_dist(seed: i32, px: i32, pz: i32) -> i32 {
+    let st = nearest_station_id(seed, px, pz);
+    manhattan2(px, pz, station_x(seed, st), station_z(seed, st))
+  }
+
+  // Stone ridge blocks all direct upstream sight & sound until pos_z > ridge_z && dist <= 1500.
+  step has_upstream_los(seed: i32, px: i32, pz: i32) -> bool {
+    pz > ridge_z(seed) && manhattan2(px, pz, headpond_x(seed), headpond_z(seed)) <= 1500
+  }
+
+  step near_mill(seed: i32, px: i32, pz: i32) -> bool {
+    manhattan2(px, pz, mill_x(seed), mill_z(seed)) <= 4500
+  }
+
+  step near_distractor(seed: i32, px: i32, pz: i32) -> bool {
+    manhattan2(px, pz, distractor_x(seed), distractor_z(seed)) <= 2000
+  }
+
+  // Physical hydraulic laws (hidden_cause: 0=RestrictedInletGate, 1=LowUpstreamSupply).
+  step effective_gate_open(hidden_cause: i32, s0_bypass: i32, tog0: i32, tog1: i32) -> bool {
+    if hidden_cause == 1 {
+      true
+    } else {
+      let handle_tog = if s0_bypass == 0 { tog0 } else { tog1 };
+      handle_tog != 0
+    }
+  }
+
+  step effective_bypass_open(s0_bypass: i32, tog0: i32, tog1: i32) -> bool {
+    let weir_tog = if s0_bypass == 0 { tog1 } else { tog0 };
+    weir_tog != 0
+  }
+
+  step step_gate_flow(gate_open: bool, headpond_after_in: i32) -> i32 {
+    let gate_cap = if gate_open { restored_flow_quanta() } else { low_flow_quanta() };
+    let pressure_flow = if headpond_after_in >= headpond_low_init() + aux_weir_rate_quanta() {
+      restored_flow_quanta()
+    } else {
+      low_flow_quanta()
+    };
+    min(min(gate_cap, pressure_flow), headpond_after_in)
+  }
+
+  step wheel_rpm_q8(gate_flow: i32) -> i32 { gate_flow * 32 }
+
+  step milled_flour_step(gate_flow: i32, grain_hopper: i32) -> i32 {
+    clamp(gate_flow >> 1, 0, grain_hopper)
+  }
+}
