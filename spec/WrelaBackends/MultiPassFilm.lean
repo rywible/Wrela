@@ -641,14 +641,14 @@ def compileWgsl (p : ParProg) (shape : String) (pose : Pga16Motor) (w h rows : N
     "fn w_fold(v:u32,d:u32)->u32{if(d==0u){return v;}return v-w_div_s(v+(d>>1u),d)*d;}\n" else ""
   let bvhFn := if st.usedBvh && hasState then wgslBvhHelpers banks else ""
   let gParams := String.intercalate "," ((List.range 11).map fun i => s!"a{i}:u32")
-  let gCall := String.intercalate "," (camArgs ++ ["gid.x", s!"(gid.y+{crop}u)", s!"{w}u", s!"{h}u"])
+  let gCall := String.intercalate "," (camArgs ++ ["gid.x", s!"(py+{crop}u)", s!"{w}u", s!"{h}u"])
   let entries :=
     s!"fn w_entry_gbuf({gParams})->WrelaF8\{\n{gCode}}\n" ++
     s!"fn w_entry_denoise(d0:u32,d1:u32,d2:u32,d3:u32,d4:u32,d5:u32)->WrelaF8\{\n{dCode}}\n" ++
     s!"fn w_entry_tonemap(tp0:u32,tp1:u32,tp2:u32,tp3:u32)->u32\{\n{tCode}}\n" ++
     s!"@compute @workgroup_size(8,8,1)\nfn gbuf_main(@builtin(global_invocation_id) gid:vec3u)\{\n" ++
-    s!"if(gid.x>={w}u||gid.y>={rows}u)\{return;}\n" ++
-    s!"let v=w_entry_gbuf({gCall});\nlet b=(gid.y*{w}u+gid.x)*8u;\n" ++
+    s!"let py=gid.y+pass_cfg.x;\nif(gid.x>={w}u||py>=pass_cfg.y||py>={rows}u)\{return;}\n" ++
+    s!"let v=w_entry_gbuf({gCall});\nlet b=(py*{w}u+gid.x)*8u;\n" ++
     "gbuf_out[b]=v.e0;gbuf_out[b+1u]=v.e1;gbuf_out[b+2u]=v.e2;gbuf_out[b+3u]=v.e3;\n" ++
     "gbuf_out[b+4u]=v.e4;gbuf_out[b+5u]=v.e5;gbuf_out[b+6u]=v.e6;gbuf_out[b+7u]=v.e7;\n}\n" ++
     "@compute @workgroup_size(8,8,1)\nfn denoise_main(@builtin(global_invocation_id) gid:vec3u){\n" ++
