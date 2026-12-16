@@ -121,32 +121,39 @@ def operands : WordOp → List Nat
 /-- Lexical dominance matters as well as register order. The value
     yielded by a fold is the only local that escapes its body. -/
 def wellScoped (r : WordRegion) : Bool := Id.run do
-  let mut live : List Nat := []
-  let mut stack : List (Nat × List Nat) := []
+  let ops := r.ops.toArray
+  let n := ops.size
+  let mut live : Array Bool := Array.replicate n false
+  let mut stack : List (Nat × Array Nat) := []
   let mut published := r.effect.stream.isNone
-  for (op,i) in r.ops.zipIdx do
-    unless (operands op).all live.contains do return false
+  let isLive (arr : Array Bool) (k : Nat) : Bool := k < n && arr[k]!
+  for i in [:n] do
+    let some op := ops[i]? | return false
+    unless (operands op).all (isLive live) do return false
     match op with
     | .carry _ count _ =>
-      unless count > 0 && count ≤ 4096 && r.ops[i+1]? == some .ordinal do return false
-      stack := (i,live) :: stack
+      unless count > 0 && count ≤ 4096 && ops[i+1]? == some .ordinal do return false
+      stack := (i, #[]) :: stack
     | .ordinal =>
       let some (j,_) := stack.head? | return false
       if j+1 != i then return false
     | .finish acc _ =>
-      let (j,outer) :: rest := stack | return false
+      let (j, inner) :: rest := stack | return false
       if j != acc then return false
       if let some (owner,_,k,v) := r.effect.stream then
-        if owner == acc then published := live.contains k && live.contains v
-      live := outer
+        if owner == acc then published := isLive live k && isLive live v
+      for k in inner do
+        live := live.set! k false
       stack := rest
     | .axis d => if d ≥ r.axes then return false
     | _ => pure ()
-    live := i :: live
-  return stack.isEmpty && published && r.writes.all (fun (_,i) => live.contains i) &&
-    r.effect.ports.all (fun (_,i,v) => live.contains i && live.contains v) &&
-    r.effect.stores.all (fun (_,i,v) => live.contains i && live.contains v) &&
-    r.effect.guardReg.all live.contains
+    live := live.set! i true
+    if let (j, inner) :: rest := stack then
+      stack := (j, inner.push i) :: rest
+  return stack.isEmpty && published && r.writes.all (fun (_,i) => isLive live i) &&
+    r.effect.ports.all (fun (_,i,v) => isLive live i && isLive live v) &&
+    r.effect.stores.all (fun (_,i,v) => isLive live i && isLive live v) &&
+    r.effect.guardReg.all (isLive live)
 
 structure Graph where
   blocksRev : List LaneBlock := []

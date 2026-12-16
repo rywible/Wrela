@@ -1,6 +1,7 @@
 import WrelaIR.ParObserve
 import WrelaIR.ShapeRange
 import WrelaBackends.FilmCode
+import WrelaBackends.FilmModular
 
 namespace WrelaBackends
 open WrelaIR WrelaLang
@@ -330,6 +331,51 @@ def emitScanout (pipe : ParProg) (target : ObserveTarget) (cert : ScanoutCert)
     | some st => do
       guard (AuthoredFilm.accepted pipe target cert)
       FilmCode.shader pipe st target viewHeight
+  scanoutFor sh code target cert viewHeight
+
+/-- Same checked preconditions and emitter as `emitScanout`, accepting either
+    modular WGSL output or an already-lowered flat film graph so callers never
+    lower twice. -/
+def emitScanoutWithFilm (pipe : ParProg) (target : ObserveTarget) (cert : ScanoutCert)
+    (viewHeight : Option Nat := none)
+    (lowered : Option ((Nat × Nat × Nat) × WordRegion.Graph) := none)
+    (modular : Option String := none)
+    (needText : Bool := true) : Option String := do
+  guard (checkScanoutCert pipe target cert && cert.defectEps == 0 && cert.losMaxSteps == 32 &&
+    cert.width ≤ 8192 && cert.height ≤ 8192 &&
+    cameraFits target.pose (eyeRadius target.pose viewHeight))
+  let sh ← opticalShape pipe target
+  let _ ← WordRegion.distanceBound (observationRadius target.pose viewHeight + 4)
+    (resolveShapeDecl sh)
+  let code ← match filmStep pipe.prog target.shapeName with
+    | none => pure shadeExact
+    | some st => do
+      guard (AuthoredFilm.accepted pipe target cert)
+      match modular with
+      | some modCode => pure (if needText then modCode else "")
+      | none =>
+        if needText then
+          match lowered with
+          | some ((r,g,b), graph) => FilmCode.shaderFrom st target viewHeight r g b graph
+          | none => FilmCode.shader pipe st target viewHeight
+        else
+          let ((r,g,b), graph) ← match lowered with
+            | some x => some x
+            | none => (FilmCode.lowerFilm pipe st).toOption
+          let ops := graph.ops
+          guard (ops.length < 65534 && graph.holds.isEmpty && graph.writes.isEmpty &&
+            graph.effect.ports.isEmpty && graph.effect.stores.isEmpty &&
+            graph.effect.stream.isNone && graph.effect.guardReg.isNone &&
+            ops.all (fun
+              | .axis d => d < 11
+              | .gather .. => st.snapshot
+              | .literal .. | .carry .. | .ordinal | .finish .. | .binary .. | .choose .. => true
+              | _ => false))
+          let region : WordRegion := {
+            name := st.name, span := st.span, card := 1, period := 1,
+            ops, requested := graph.requested, axes := 11, writes := [(0,r),(4,g),(8,b)]}
+          guard region.wellScoped
+          pure ""
   scanoutFor sh code target cert viewHeight
 
 theorem emitScanout_camera {pipe : ParProg} {target : ObserveTarget} {cert : ScanoutCert}
