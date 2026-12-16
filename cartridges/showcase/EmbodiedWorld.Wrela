@@ -264,6 +264,33 @@ world EmbodiedWorld {
         Mind__integrate_column(6, lane8_i32(response, 6), lane8_i32(baselines, 6), first, second),
         Mind__integrate_column(7, lane8_i32(response, 7), lane8_i32(baselines, 7), first, second));
       store Mind__columns[a] = if powered { adjusted } else { baselines };
+      // Advance 4-tier Benna-Fusi cascade from the common snapshot,
+      // compute DirectColReadout + internal AD weight update.
+      let u0 = Mind__cascade_u0[a];
+      let u1 = Mind__cascade_u1[a];
+      let u2 = Mind__cascade_u2[a];
+      let u3 = Mind__cascade_u3[a];
+      let rw = Mind__readout_w[a];
+      let col_readout = if powered { Mind__direct_readout(rw, u0, u1, u2, u3) } else { 0 };
+      let next_u0 = if powered {
+        Mind__cascade_next_u0(u0, u1, response, baselines, first, second, Mind__energy[a])
+      } else { u0 };
+      let next_u1 = if powered { Mind__cascade_next_mid(u0, u1, u2, 1, 3) } else { u1 };
+      let next_u2 = if powered { Mind__cascade_next_mid(u1, u2, u3, 3, 5) } else { u2 };
+      let next_u3 = if powered { Mind__cascade_next_u3(u2, u3) } else { u3 };
+      let resume_ad = (lane24(prediction, 14) & 1) == 1;
+      let next_rw = if powered {
+        Mind__adapt_readout(rw, u0, u1, u2, u3, image, Mind__readout_pred[a], resume_ad)
+      } else { rw };
+      let next_rpred = if powered {
+        Mind__direct_readout(next_rw, next_u0, next_u1, next_u2, next_u3)
+      } else { 0 };
+      store Mind__cascade_u0[a] = next_u0;
+      store Mind__cascade_u1[a] = next_u1;
+      store Mind__cascade_u2[a] = next_u2;
+      store Mind__cascade_u3[a] = next_u3;
+      store Mind__readout_w[a] = next_rw;
+      store Mind__readout_pred[a] = next_rpred;
       let motion = lane24(sample, 9) ^ lane24(sample, 10) ^ lane24(sample, 11) ^
         lane24(sample, 12) ^ lane24(sample, 13);
       let page = if audio {
@@ -288,6 +315,45 @@ world EmbodiedWorld {
       let mismatch = hamming(Mind__belief[a], cue);
       // A distance from an empty history carries no sensory evidence.
       let novelty = if seen { to_i32(mismatch) - 2048 } else { 0 };
+      // Symbolic subgoal tracking with strict 128-tick timeout and replanning.
+      let sg = Mind__subgoal[a];
+      let sg_t = Mind__subgoal_timer[a];
+      let sg_tgt = Mind__subgoal_target[a];
+      let replan = Mind__subgoal_replan(sg, sg_t, sg_tgt, change, seen);
+      let subgoal_drive = if powered && sg != 0 { (sg << 3) ^ (sg_tgt & 63) } else { 0 };
+      store Mind__subgoal[a] = if powered && replan {
+        Mind__next_subgoal_id(sg, key, novelty)
+      } else { sg };
+      store Mind__subgoal_timer[a] = if powered {
+        if replan { 1 } else { if sg != 0 { sg_t + 1 } else { 0 } }
+      } else { sg_t };
+      store Mind__subgoal_target[a] = if powered && replan {
+        clamp(recalled + (novelty >> 4), -2040, 2040)
+      } else { sg_tgt };
+      // Private Layers A-C moral state strictly inside BlanketScope.
+      let certainty = if powered {
+        Mind__apophatic_cap(32768 - clamp(loss >> 4, 0, 32768))
+      } else { 0 };
+      let sufficiency = if powered {
+        Mind__sufficiency_utility(Mind__energy[a], magnitude)
+      } else { 0 };
+      let pause = if powered {
+        Mind__discernment_pause(magnitude, Mind__surprise[a], Mind__energy[a])
+      } else { 0 };
+      let impact_obs = if audio { 0 } else { lane24(sample, 21) };
+      let restoration = if powered {
+        Mind__update_restoration(Mind__moral_restoration[a], audio, impact_obs, (flags & 4) == 4)
+      } else { Mind__moral_restoration[a] };
+      let conf_readout = Mind__trunc_pow2(col_readout * certainty, 15);
+      let suff_subgoal = if sufficiency > 0 { subgoal_drive } else { 0 };
+      let moral_drive = if powered {
+        (if restoration > 0 { restoration << 2 } else { 0 }) ^
+        (if sg != 0 { sufficiency >> 2 } else { 0 })
+      } else { 0 };
+      store Mind__moral_certainty[a] = certainty;
+      store Mind__moral_sufficiency[a] = sufficiency;
+      store Mind__moral_pause[a] = pause;
+      store Mind__moral_restoration[a] = restoration;
       let x = Mind__phase_x[a];
       let y = Mind__phase_y[a];
       let turn = q15_raw(23170);
@@ -304,8 +370,9 @@ world EmbodiedWorld {
       // in the sign and high Walsh planes.
       let signal = (previous ^ (previous >> 8)) & 255;
       let candidate = 1 + ((signal * 20) >> 8);
-      store Mind__command[a] = Mind__floor_guard(candidate, Mind__energy[a]);
-      store Mind__force[a] = 1 + ((previous >> 8) & 3);
+      store Mind__command[a] = Mind__moral_command_gate(candidate, Mind__energy[a], pause);
+      let raw_force = 1 + ((previous >> 8) & 3);
+      store Mind__force[a] = if pause == 1 || restoration > 0 { 1 } else { raw_force };
       store Mind__aperture[a] = 1 + (Mind__contact[a] & 7);
       store Mind__tilt[a] = (previous >> 10) & 1;
       store Mind__distance[a] = clamp(measured - 1, 0, 1024);
@@ -313,7 +380,7 @@ world EmbodiedWorld {
       shear Mind__prediction[a] += Mind__depth[a] >> 1;
       store Mind__forecast[a] = Mind__forecast[a] + (residual >> 1);
       store Mind__surprise[a] = Mind__surprise[a] + ((magnitude - Mind__surprise[a]) >> 2);
-      store Mind__activation[a] = ((previous << 1) ^ residual ^ modalities ^ Mind__surprise[a] ^ readout) & 65535;
+      store Mind__activation[a] = ((previous << 1) ^ residual ^ modalities ^ Mind__surprise[a] ^ readout ^ conf_readout ^ suff_subgoal ^ moral_drive) & 65535;
       shear Mind__belief[a] ^= if powered { cue } else { xor_bind(cue, cue) };
     }
   }
