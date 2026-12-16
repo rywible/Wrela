@@ -10,7 +10,7 @@ python3 -B scripts/check_native_visuals.py
 python3 -B scripts/native_visuals_test.py
 python3 -B scripts/v2_matrix_test.py
 (cd spec && lake build && lake env lean --run WrelaFrontierSmoke.lean && lake env lean --run WrelaDirectSmoke.lean && lake env lean --run WrelaOrderedSmoke.lean && lake env lean --run WrelaOrderedWasmSmoke.lean && lake env lean --run WrelaAdjointSmoke.lean && lake env lean --run WrelaLineSmoke.lean && lake env lean --run WrelaLaneSmoke.lean && lake env lean --run WrelaTileArgsSmoke.lean && lake env lean --run WrelaClockSmoke.lean && ./check-axioms.sh && ./test-cli.sh)
-(cd spec && lake env lean --run WrelaHistorySmoke.lean "${1:-quick}")
+(cd spec && lake env lean --run WrelaHistorySmoke.lean "${1:-quick}" && lake env lean --run WrelaRolloverSmoke.lean && lake env lean --run WrelaLedgerSmoke.lean && lake env lean --run WrelaTimeWarpSmoke.lean && lake env lean --run WrelaCertsSmoke.lean)
 export WRELA_ORACLE="$PWD/spec/.lake/build/bin/wrela-oracle"
 cargo build --offline --locked -p wrela-cli -p wrela-exec
 export WRELA_EXEC="$PWD/target/debug/wrela-exec"
