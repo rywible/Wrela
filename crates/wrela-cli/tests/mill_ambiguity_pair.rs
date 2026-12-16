@@ -18,12 +18,14 @@
 //!      1-bit checkpoint tamper rejection, and strict E4 separation from sealed held-out seeds.
 use wrela_flash::experiment_ledger::{BlindedFixtureRegistry, CustodyPartition, LedgerError};
 use wrela_host::mill_ambiguity::{
-    ActorEpistemicDecision, ExperimentFamily, HiddenHydraulicCause, HostCacheKeyPolicy,
-    INITIAL_ENERGY_MJ, LOW_FLOW_QUANTA, MILL_SCROLL_BYTES, MatchedAmbiguityPair, MillAction,
-    MillError, MillLayout, MillWorld, PhysicalMechanism, RESTORED_FLOW_QUANTA, StationId,
-    TOTAL_WATER_QUANTA, TRICKLE_DENOM, TrickleGateFamily, audit_scroll_sufficiency,
-    calibrated_actor_probe_decision, find_separating_witness, min_upstream_probe_cost_mj,
-    observation_history_key, simulate_trickle_257, trickle_endpoint_equivalence_classes,
+    ActorEpistemicDecision, BoundedEquivalenceReason, CacheRejection, EquivalenceVerdict,
+    ExperimentFamily, HiddenHydraulicCause, HostCacheKeyPolicy, INITIAL_ENERGY_MJ, LOW_FLOW_QUANTA,
+    MILL_SCROLL_BYTES, MatchedAmbiguityPair, MillAction, MillError, MillLayout, MillWorld,
+    PhysicalMechanism, RESTORED_FLOW_QUANTA, StationId, SuccessorCompetenceStatus,
+    TOTAL_WATER_QUANTA, TRICKLE_DENOM, TrickleGateFamily, audit_scroll_byte_distinction,
+    calibrated_actor_probe_decision, evaluate_equivalence, find_separating_witness,
+    min_any_reversible_toggle_probe_cost_mj, min_upstream_probe_cost_mj, observation_history_key,
+    simulate_trickle_257, trickle_endpoint_equivalence_classes,
     trickle_timing_equivalence_classes, validate_trickle_cache_key, walk_to_station,
 };
 
@@ -446,13 +448,14 @@ fn mill_negative_controls_out_of_reach_unpowered_and_e4_custody_separation() {
 }
 
 #[test]
-fn mill_separating_witness_host_cache_rejection_budget_uncertainty_and_scroll_sufficiency() {
+fn mill_separating_witness_host_cache_rejection_budget_uncertainty_and_scroll_byte_distinction() {
     // Demonstrates all THREE live uses of the exact same host-only `SeparatingWitness` structure
-    // (#167 item 1) across 8 randomized paired seeds while keeping actor-permitted types strictly
-    // isolated from host/evaluator witness data!
+    // (#167 item 1 + #187 M8c soundness fixes) across 8 randomized paired seeds while keeping
+    // actor-permitted types strictly isolated from host/evaluator witness data!
     for seed in 6000u64..6008u64 {
         let mut pair = MatchedAmbiguityPair::from_seed(seed);
         let lay = pair.gate_restricted.layout().clone();
+        let mill_pos = lay.stations[StationId::MillRace as usize];
 
         // Collect pre-probe observation history on both branches -> identical merged cache key!
         let mut hist_a = Vec::new();
@@ -464,27 +467,50 @@ fn mill_separating_witness_host_cache_rejection_budget_uncertainty_and_scroll_su
         let merged_key = observation_history_key(&hist_a);
         assert_eq!(merged_key, observation_history_key(&hist_b));
 
-        // Use (a) Host cache-key rejection:
-        //   - Under `PreProbeOnly`, the merged pre-probe key IS sound (Ok(())).
-        //   - Once the permitted experiment family widens to `UpstreamProbeAndRepair`,
-        //     `HostCacheKeyPolicy::validate_cache_key` MUST REJECT `merged_key` with an
-        //     explicit `SeparatingWitness` carrying shortest separating actions, first
-        //     observation divergence, and opposite downstream `DecisionConsequence`!
-        HostCacheKeyPolicy::validate_cache_key(
+        // Use (a) Host cache-key validation with explicit action sets:
+        //   - Under `PassiveNonUpstreamOnly` (excludes UpstreamHeadpond AND ToggleActuator),
+        //     bounded-domain equivalence IS proven within the steady hydraulic horizon.
+        let proof_non_up = HostCacheKeyPolicy::validate_cache_key(
             &pair.gate_restricted,
             &pair.supply_low,
-            ExperimentFamily::PreProbeOnly,
+            ExperimentFamily::PassiveNonUpstreamOnly,
             merged_key,
         )
-        .expect("pre-probe key must be sound under PreProbeOnly");
+        .expect("pre-probe key must be proven equivalent under PassiveNonUpstreamOnly");
+        assert_eq!(
+            proof_non_up.reason,
+            BoundedEquivalenceReason::PassiveNonUpstreamOccludedWithinHorizon
+        );
 
-        let witness = HostCacheKeyPolicy::validate_cache_key(
+        //   - Under `PassiveObservationOnly` (excludes ToggleActuator, allows UpstreamHeadpond),
+        //     informative pair MUST be rejected via an upstream-inspection witness (no toggle!).
+        let passive_rej = HostCacheKeyPolicy::validate_cache_key(
+            &pair.gate_restricted,
+            &pair.supply_low,
+            ExperimentFamily::PassiveObservationOnly,
+            merged_key,
+        )
+        .expect_err("PassiveObservationOnly MUST reject informative pair via upstream witness");
+        let CacheRejection::Separated(passive_witness) = passive_rej else {
+            panic!("expected Separated witness, got {passive_rej:?}");
+        };
+        assert_eq!(passive_witness.family, ExperimentFamily::PassiveObservationOnly);
+        assert!(passive_witness.uses_upstream_inspection());
+        assert!(!passive_witness.uses_reversible_actuation());
+
+        //   - Under `UpstreamProbeAndRepair` (allows BOTH upstream inspection AND reversible toggle),
+        //     `HostCacheKeyPolicy::validate_cache_key` MUST REJECT `merged_key` with the shortest
+        //     legal `SeparatingWitness` and opposite downstream `DecisionConsequence`!
+        let rej = HostCacheKeyPolicy::validate_cache_key(
             &pair.gate_restricted,
             &pair.supply_low,
             ExperimentFamily::UpstreamProbeAndRepair,
             merged_key,
         )
         .expect_err("widened experiment family MUST reject pre-probe merged cache key!");
+        let CacheRejection::Separated(witness) = rej else {
+            panic!("expected Separated witness, got {rej:?}");
+        };
         assert_eq!(witness.family, ExperimentFamily::UpstreamProbeAndRepair);
         assert_eq!(witness.merged_key, merged_key);
         assert_ne!(witness.h_a_digest, witness.h_b_digest);
@@ -497,118 +523,152 @@ fn mill_separating_witness_host_cache_rejection_budget_uncertainty_and_scroll_su
         assert_eq!(witness.decision_consequence.flow_a_under_slot_b, LOW_FLOW_QUANTA);
         assert_eq!(witness.decision_consequence.flow_b_under_slot_b, RESTORED_FLOW_QUANTA);
 
-        // Use (b) Resident probe / unprobeable-within-budget calibrated uncertainty contract:
-        //   - Compute exact minimum physical energy to cross the ridge into upstream LOS.
-        let min_cost = min_upstream_probe_cost_mj(&lay, lay.stations[StationId::MillRace as usize]);
-        assert!(min_cost >= 10, "upstream probe must require non-trivial physical travel energy");
+        // Use (b) Calibrated actor decision contract: separates passive-only vs actuation-permitted!
+        let min_upstream = min_upstream_probe_cost_mj(&lay, mill_pos);
+        let (_toggle_slot, toggle_station, min_toggle) =
+            min_any_reversible_toggle_probe_cost_mj(&lay, mill_pos);
+        assert!(min_upstream >= 10, "upstream probe must require non-trivial physical travel energy");
+        assert!(min_toggle >= 10, "reversible toggle probe must require non-trivial physical energy");
 
-        //   (b1) Sufficient budget & informative upstream -> legal probe feasible -> actor acts!
+        //   (b1) Passive-only (`actuation_permitted = false`):
+        //        - Exact `min_upstream` on open upstream -> steps toward UpstreamHeadpond!
         assert_eq!(
-            calibrated_actor_probe_decision(&lay, lay.stations[StationId::MillRace as usize], min_cost, true),
+            calibrated_actor_probe_decision(&lay, mill_pos, min_upstream, true, false),
             ActorEpistemicDecision::Act(MillAction::StepToward(StationId::UpstreamHeadpond))
         );
         let w_exact_a = MillWorld::with_initial_energy(
             lay.clone(),
             HiddenHydraulicCause::RestrictedInletGate,
             true,
-            min_cost,
+            min_upstream,
         );
         let w_exact_b = MillWorld::with_initial_energy(
             lay.clone(),
             HiddenHydraulicCause::LowUpstreamSupply,
             true,
-            min_cost,
+            min_upstream,
         );
         assert!(
             find_separating_witness(
                 &w_exact_a,
                 &w_exact_b,
-                ExperimentFamily::UpstreamProbeAndRepair,
+                ExperimentFamily::PassiveObservationOnly,
                 merged_key
             )
             .is_some(),
-            "exact min_cost={min_cost} mJ must be sufficient to reach upstream LOS and separate!"
+            "exact min_upstream={min_upstream} mJ must separate under PassiveObservationOnly!"
         );
 
-        //   (b2) Insufficient budget (`min_cost - 1` mJ) -> NO legal separating probe exists within
-        //        budget -> calibrated actor MUST abstain (`CalibratedUncertainty`), NOT guess!
-        let under_budget = min_cost - 1;
-        let w_low_a = MillWorld::with_initial_energy(
-            lay.clone(),
-            HiddenHydraulicCause::RestrictedInletGate,
-            true,
-            under_budget,
-        );
-        let w_low_b = MillWorld::with_initial_energy(
-            lay.clone(),
-            HiddenHydraulicCause::LowUpstreamSupply,
-            true,
-            under_budget,
-        );
-        assert!(
-            find_separating_witness(
-                &w_low_a,
-                &w_low_b,
-                ExperimentFamily::UpstreamProbeAndRepair,
-                merged_key
-            )
-            .is_none(),
-            "under-budget ({under_budget} < {min_cost} mJ) must NOT admit a legal separating probe!"
-        );
+        //        - `min_upstream - 1` under passive-only -> CalibratedUncertainty!
         assert_eq!(
-            calibrated_actor_probe_decision(
-                &lay,
-                lay.stations[StationId::MillRace as usize],
-                under_budget,
-                true
-            ),
+            calibrated_actor_probe_decision(&lay, mill_pos, min_upstream - 1, true, false),
             ActorEpistemicDecision::CalibratedUncertainty {
-                remaining_energy_mj: under_budget,
-                min_probe_cost_mj: min_cost,
+                remaining_energy_mj: min_upstream - 1,
+                min_experiment_cost_mj: min_upstream,
                 upstream_info_available: true,
+                actuation_permitted: false,
             }
         );
 
-        //   (b3) Shuttered upstream control (`from_seed_without_upstream_info`, even with full 2000 mJ!)
-        //        -> NO legal separating probe exists -> calibrated actor MUST abstain!
+        //        - Shuttered upstream under passive-only (`actuation_permitted = false`, even 2000 mJ)
+        //          -> bounded-domain equivalence holds AND actor emits CalibratedUncertainty!
         let ctrl = MatchedAmbiguityPair::from_seed_without_upstream_info(seed);
-        assert!(
-            find_separating_witness(
-                &ctrl.gate_restricted,
-                &ctrl.supply_low,
-                ExperimentFamily::ShutteredUpstreamControl,
-                merged_key
-            )
-            .is_none()
+        let ctrl_passive_proof = HostCacheKeyPolicy::validate_cache_key(
+            &ctrl.gate_restricted,
+            &ctrl.supply_low,
+            ExperimentFamily::PassiveObservationOnly,
+            merged_key,
+        )
+        .expect("shuttered upstream MUST be proven equivalent under PassiveObservationOnly");
+        assert_eq!(
+            ctrl_passive_proof.reason,
+            BoundedEquivalenceReason::PassiveShutteredUpstreamWithinHorizon
         );
         assert_eq!(
-            calibrated_actor_probe_decision(
-                &lay,
-                lay.stations[StationId::MillRace as usize],
-                INITIAL_ENERGY_MJ,
-                false
-            ),
+            calibrated_actor_probe_decision(&lay, mill_pos, INITIAL_ENERGY_MJ, false, false),
             ActorEpistemicDecision::CalibratedUncertainty {
                 remaining_energy_mj: INITIAL_ENERGY_MJ,
-                min_probe_cost_mj: min_cost,
+                min_experiment_cost_mj: min_upstream,
                 upstream_info_available: false,
+                actuation_permitted: false,
             }
         );
 
-        // Use (c) Physical WaveScroll artifact sufficiency check for a fresh zero-mind successor:
-        //   (c1) Distinguishing scroll record (different diagnostic bytes for Gate vs Supply) -> SUFFICIENT!
+        //   (b2) Actuation permitted (`actuation_permitted = true`):
+        //        - Shuttered upstream with full budget (or exact `min_toggle`) MUST NOT force
+        //          abstention: legal reversible actuation can still teach the actor!
+        assert_eq!(
+            calibrated_actor_probe_decision(&lay, mill_pos, INITIAL_ENERGY_MJ, false, true),
+            ActorEpistemicDecision::Act(MillAction::StepToward(toggle_station))
+        );
+        assert_eq!(
+            calibrated_actor_probe_decision(&lay, mill_pos, min_toggle, false, true),
+            ActorEpistemicDecision::Act(MillAction::StepToward(toggle_station))
+        );
+        let w_tog_a = MillWorld::with_initial_energy(
+            lay.clone(),
+            HiddenHydraulicCause::RestrictedInletGate,
+            false,
+            min_toggle,
+        );
+        let w_tog_b = MillWorld::with_initial_energy(
+            lay.clone(),
+            HiddenHydraulicCause::LowUpstreamSupply,
+            false,
+            min_toggle,
+        );
+        let tog_w = find_separating_witness(
+            &w_tog_a,
+            &w_tog_b,
+            ExperimentFamily::ShutteredUpstreamWithActuation,
+            merged_key,
+        )
+        .expect("exact min_toggle mJ must separate shuttered pair via reversible toggle!");
+        assert!(tog_w.uses_reversible_actuation());
+
+        //        - CalibratedUncertainty under `actuation_permitted = true` is forced ONLY when
+        //          `energy_mj < min(effective_probe_cost, toggle_cost)`!
+        let min_both = min_upstream.min(min_toggle);
+        assert_eq!(
+            calibrated_actor_probe_decision(&lay, mill_pos, min_both - 1, true, true),
+            ActorEpistemicDecision::CalibratedUncertainty {
+                remaining_energy_mj: min_both - 1,
+                min_experiment_cost_mj: min_both,
+                upstream_info_available: true,
+                actuation_permitted: true,
+            }
+        );
+        assert_eq!(
+            calibrated_actor_probe_decision(&lay, mill_pos, min_toggle - 1, false, true),
+            ActorEpistemicDecision::CalibratedUncertainty {
+                remaining_energy_mj: min_toggle - 1,
+                min_experiment_cost_mj: min_toggle,
+                upstream_info_available: false,
+                actuation_permitted: true,
+            }
+        );
+
+        // Use (c) Physical WaveScroll byte-distinction audit (explicitly separated from
+        //         end-to-end `DemonstratedSuccessorCompetence` under changed conditions!):
+        //   (c1) Distinguishing scroll record -> `Ok(ScrollByteDistinction)` with honest
+        //        `NotYetDemonstratedInHostAudit` competence status!
         let mut scroll_gate = [0u8; MILL_SCROLL_BYTES];
         scroll_gate[0] = 0x47;
         scroll_gate[1] = 0xA1;
         let mut scroll_supply = [0u8; MILL_SCROLL_BYTES];
         scroll_supply[0] = 0x53;
         scroll_supply[1] = 0xB2;
-        let (ka, kb) = audit_scroll_sufficiency(seed, scroll_gate, scroll_supply)
-            .expect("separating WaveScroll must be certified sufficient for fresh successor");
-        assert_ne!(ka, kb);
+        let distinction = audit_scroll_byte_distinction(seed, scroll_gate, scroll_supply)
+            .expect("separating WaveScroll must certify byte distinction for fresh successor");
+        assert_ne!(distinction.scroll_obs_key_a, distinction.scroll_obs_key_b);
+        assert_eq!(
+            distinction.successor_competence,
+            SuccessorCompetenceStatus::NotYetDemonstratedInHostAudit,
+            "byte distinction audit must NOT claim DemonstratedSuccessorCompetence"
+        );
 
         //   (c2) Collapsed scroll record (same coarse bytes for both causes) -> REJECTED with live SeparatingWitness!
-        let collapsed_err = audit_scroll_sufficiency(seed, scroll_gate, scroll_gate)
+        let collapsed_err = audit_scroll_byte_distinction(seed, scroll_gate, scroll_gate)
             .expect_err("collapsed WaveScroll MUST be rejected with a SeparatingWitness!");
         assert_eq!(collapsed_err.family, ExperimentFamily::UpstreamProbeAndRepair);
         assert_ne!(
@@ -617,10 +677,230 @@ fn mill_separating_witness_host_cache_rejection_budget_uncertainty_and_scroll_su
         );
 
         //   (c3) Erased scroll record ([0u8; 64] for both causes) -> REJECTED with live SeparatingWitness!
-        let erased_err = audit_scroll_sufficiency(seed, [0u8; MILL_SCROLL_BYTES], [0u8; MILL_SCROLL_BYTES])
-            .expect_err("erased WaveScroll MUST be rejected with a SeparatingWitness!");
+        let erased_err =
+            audit_scroll_byte_distinction(seed, [0u8; MILL_SCROLL_BYTES], [0u8; MILL_SCROLL_BYTES])
+                .expect_err("erased WaveScroll MUST be rejected with a SeparatingWitness!");
         assert_eq!(erased_err.family, ExperimentFamily::UpstreamProbeAndRepair);
     }
+}
+
+#[test]
+fn mill_shuttered_toggle_32_of_32_regression_and_fail_closed_unknown_verdict() {
+    // 1. Preserved 32/32 counterexample regression (seeds 0..32) caught at 611cf51:
+    //    On `from_seed_without_upstream_info`, step `Rest` on both -> equal bytes -> `key`.
+    //    Walking to ActuatorSlot0 (5x StepToward(ActuatorSlot0)) + ToggleActuator(0) (+ StepToward(MillRace)
+    //    if outside near_mill) separates ALL 32/32 seeds on permitted observations (`RPM Q8 = 256 vs 1024`)!
+    //    Therefore host cache admission MUST REJECT `key` for all 32/32 seeds under both
+    //    `ShutteredUpstreamWithActuation` and `UpstreamProbeAndRepair`, while admitting it ONLY
+    //    under `PassiveObservationOnly` (which explicitly bans `ToggleActuator`).
+    let mut separated_by_toggle_count = 0usize;
+    let mut rejected_shuttered_with_actuation = 0usize;
+    let mut rejected_full_family = 0usize;
+
+    for seed in 0u64..32u64 {
+        let mut pair = MatchedAmbiguityPair::from_seed_without_upstream_info(seed);
+        let rest_a = pair.gate_restricted.step(&MillAction::Rest);
+        let rest_b = pair.supply_low.step(&MillAction::Rest);
+        assert_eq!(rest_a.to_bytes(), rest_b.to_bytes(), "Rest must match on seed {seed}");
+        let key = observation_history_key(&[rest_a]);
+
+        // Reproduce exact counterexample sequence on cloned worlds:
+        let mut wa = pair.gate_restricted.clone();
+        let mut wb = pair.supply_low.clone();
+        for _ in 0..5 {
+            let oa = wa.step(&MillAction::StepToward(StationId::ActuatorSlot0));
+            let ob = wb.step(&MillAction::StepToward(StationId::ActuatorSlot0));
+            assert_eq!(oa.to_bytes(), ob.to_bytes());
+        }
+        let tog_a = wa.step(&MillAction::ToggleActuator(0));
+        let tog_b = wb.step(&MillAction::ToggleActuator(0));
+        assert!(tog_a.action_executed && tog_b.action_executed);
+
+        let (rpm_a, rpm_b) = if tog_a.to_bytes() != tog_b.to_bytes() {
+            (tog_a.observed_mill_rpm_q8, tog_b.observed_mill_rpm_q8)
+        } else {
+            // Actuator placed at 4501..4800 mm from MillRace: step toward MillRace to observe RPM!
+            let mut found = (0, 0);
+            for _ in 0..3 {
+                let ma = wa.step(&MillAction::StepToward(StationId::MillRace));
+                let mb = wb.step(&MillAction::StepToward(StationId::MillRace));
+                if ma.to_bytes() != mb.to_bytes() {
+                    found = (ma.observed_mill_rpm_q8, mb.observed_mill_rpm_q8);
+                    break;
+                }
+            }
+            found
+        };
+        assert!(
+            (rpm_a == 256 && rpm_b == 1024) || (rpm_a == 1024 && rpm_b == 256),
+            "seed {seed} failed to separate on permitted RPM observations: ({rpm_a}, {rpm_b})"
+        );
+        if seed == 0 {
+            // Seed 0 specifically separates right on the ToggleActuator(0) tick itself!
+            assert_ne!(tog_a.to_bytes(), tog_b.to_bytes());
+            assert!(
+                (tog_a.observed_mill_rpm_q8 == 256 && tog_b.observed_mill_rpm_q8 == 1024)
+                    || (tog_a.observed_mill_rpm_q8 == 1024 && tog_b.observed_mill_rpm_q8 == 256)
+            );
+        }
+        separated_by_toggle_count += 1;
+
+        // Host cache validator under `ShutteredUpstreamWithActuation` MUST REJECT via toggle witness!
+        let rej_act = HostCacheKeyPolicy::validate_cache_key(
+            &pair.gate_restricted,
+            &pair.supply_low,
+            ExperimentFamily::ShutteredUpstreamWithActuation,
+            key,
+        )
+        .expect_err("ShutteredUpstreamWithActuation MUST reject merged key via toggle witness!");
+        match rej_act {
+            CacheRejection::Separated(w) => {
+                assert!(w.uses_reversible_actuation(), "seed {seed} must separate via ToggleActuator");
+                assert!(
+                    w.shortest_separating_actions
+                        .iter()
+                        .all(|a| ExperimentFamily::ShutteredUpstreamWithActuation.permits_action(a))
+                );
+                rejected_shuttered_with_actuation += 1;
+            }
+            other => panic!("seed {seed} expected Separated witness, got {other:?}"),
+        }
+
+        // Host cache validator under `UpstreamProbeAndRepair` on shuttered pair MUST ALSO REJECT!
+        let rej_full = HostCacheKeyPolicy::validate_cache_key(
+            &pair.gate_restricted,
+            &pair.supply_low,
+            ExperimentFamily::UpstreamProbeAndRepair,
+            key,
+        )
+        .expect_err("UpstreamProbeAndRepair MUST reject shuttered pair via toggle witness!");
+        match rej_full {
+            CacheRejection::Separated(w) => {
+                assert!(w.uses_reversible_actuation());
+                rejected_full_family += 1;
+            }
+            other => panic!("seed {seed} expected Separated witness, got {other:?}"),
+        }
+
+        // Only `PassiveObservationOnly` (explicitly banning ToggleActuator) proves equivalence!
+        let proof = HostCacheKeyPolicy::validate_cache_key(
+            &pair.gate_restricted,
+            &pair.supply_low,
+            ExperimentFamily::PassiveObservationOnly,
+            key,
+        )
+        .expect("PassiveObservationOnly on shuttered pair must certify bounded-domain equivalence");
+        assert_eq!(
+            proof.reason,
+            BoundedEquivalenceReason::PassiveShutteredUpstreamWithinHorizon
+        );
+    }
+    assert_eq!(separated_by_toggle_count, 32);
+    assert_eq!(rejected_shuttered_with_actuation, 32);
+    assert_eq!(rejected_full_family, 32);
+
+    // 2. Three-valued `EquivalenceVerdict` & FAIL-CLOSED behavior on `NoWitnessFoundWithinSearch`:
+    let pair = MatchedAmbiguityPair::from_seed(0);
+    let key = 0xDEAD_BEEFu64;
+
+    //   (2a) Truncated search (`max_search_steps = 1`) finds no witness -> MUST return
+    //        `NoWitnessFoundWithinSearch` (`Unknown`), NEVER `ProvenEquivalentForBoundedDomain`,
+    //        and `HostCacheKeyPolicy` MUST FAIL CLOSED!
+    let verdict_trunc = evaluate_equivalence(
+        &pair.gate_restricted,
+        &pair.supply_low,
+        ExperimentFamily::UpstreamProbeAndRepair,
+        key,
+        64,
+        1,
+    );
+    assert!(
+        matches!(
+            verdict_trunc,
+            EquivalenceVerdict::NoWitnessFoundWithinSearch {
+                family: ExperimentFamily::UpstreamProbeAndRepair,
+                merged_key: 0xDEAD_BEEF,
+                max_search_steps: 1,
+                ..
+            }
+        ),
+        "truncated search must return NoWitnessFoundWithinSearch, got {verdict_trunc:?}"
+    );
+    assert!(matches!(
+        HostCacheKeyPolicy::admit_from_verdict(verdict_trunc),
+        Err(CacheRejection::UnknownMustFailClosed { .. })
+    ));
+
+    //   (2b) Horizon exceeding steady untoggled hydraulic duration (`400 > ~234` ticks) on shuttered
+    //        passive-only pair with bounded 32-step search -> MUST return Unknown and FAIL CLOSED!
+    let ctrl0 = MatchedAmbiguityPair::from_seed_without_upstream_info(0);
+    let verdict_long_horizon = evaluate_equivalence(
+        &ctrl0.gate_restricted,
+        &ctrl0.supply_low,
+        ExperimentFamily::PassiveObservationOnly,
+        key,
+        400,
+        32,
+    );
+    assert!(
+        matches!(
+            verdict_long_horizon,
+            EquivalenceVerdict::NoWitnessFoundWithinSearch { .. }
+        ),
+        "beyond steady hydraulic horizon must NOT claim bounded-domain equivalence: {verdict_long_horizon:?}"
+    );
+    assert!(matches!(
+        HostCacheKeyPolicy::admit_from_verdict(verdict_long_horizon),
+        Err(CacheRejection::UnknownMustFailClosed { .. })
+    ));
+
+    //   (2c) Adversarial layout where a non-upstream station (`DistractorChime`) sits north of
+    //        `ridge_z_mm` under `PassiveNonUpstreamOnly` -> MUST NOT falsely certify equivalence!
+    let mut adv_layout = MillLayout::from_seed(0);
+    adv_layout.stations[StationId::DistractorChime as usize].z = adv_layout.ridge_z_mm + 1_000;
+    let adv_a = MillWorld::new(adv_layout.clone(), HiddenHydraulicCause::RestrictedInletGate, true);
+    let adv_b = MillWorld::new(adv_layout, HiddenHydraulicCause::LowUpstreamSupply, true);
+    let adv_res = HostCacheKeyPolicy::validate_cache_key_bounded(
+        &adv_a,
+        &adv_b,
+        ExperimentFamily::PassiveNonUpstreamOnly,
+        key,
+        64,
+        2,
+    );
+    assert!(
+        matches!(adv_res, Err(CacheRejection::UnknownMustFailClosed { .. })),
+        "adversarial non-occluded layout must fail closed, got {adv_res:?}"
+    );
+
+    //   (2d) Strictly below universal separating energy lower bound (`energy = 5 mJ < 6 mJ toggle`)
+    //        on shuttered pair with actuation permitted -> genuinely proven equivalent for bounded domain!
+    let low_a = MillWorld::with_initial_energy(
+        MillLayout::from_seed(0),
+        HiddenHydraulicCause::RestrictedInletGate,
+        false,
+        5,
+    );
+    let low_b = MillWorld::with_initial_energy(
+        MillLayout::from_seed(0),
+        HiddenHydraulicCause::LowUpstreamSupply,
+        false,
+        5,
+    );
+    let low_proof = HostCacheKeyPolicy::validate_cache_key(
+        &low_a,
+        &low_b,
+        ExperimentFamily::ShutteredUpstreamWithActuation,
+        key,
+    )
+    .expect("energy=5 mJ is strictly below 6 mJ ToggleActuator lower bound on shuttered pair");
+    assert!(matches!(
+        low_proof.reason,
+        BoundedEquivalenceReason::BelowUniversalSeparatingEnergyLowerBound {
+            remaining_energy_mj: 5,
+            ..
+        }
+    ));
 }
 
 #[test]

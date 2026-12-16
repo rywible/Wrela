@@ -71,6 +71,8 @@ Whenever a smaller sufficient representation exists, investigate whether it impr
 
 Whenever two materially different histories are indistinguishable to a required observer, preserve the counterexample and repair the information boundary.
 
+**The Mathematics of Necessary Distinctions.** Wrela's central research thesis is to discover, preserve, transform, and transmit causally necessary information — unifying [History](WRELA_HISTORY.md) and [Discrimination](WRELA_DISCRIMINATION.md) while retaining AC1–AC10, E5, resource, and review constraints. For every mechanism, establish which reachable histories can safely merge for which permitted future experiment family, horizon, cost, and effects, what cheapest witness breaks an unsound merge, and what must remain reconstructible (failing closed whenever bounded search finds no witness without a bounded-domain equivalence proof). Test the same mechanism across verified host optimization, independent resident discovery, and fresh-successor diagnostic transfer under changed conditions, while keeping separate standards of evidence (for example, separating artifact byte distinction from demonstrated successor competence) and never leaking privileged host traces, keys, or solutions to actors.
+
 ## 4. Zero tolerance for vacuous progress
 
 Never award yourself credit for:
