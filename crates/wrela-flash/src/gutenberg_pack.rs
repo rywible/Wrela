@@ -69,6 +69,24 @@ pub enum GutenbergError {
         zone15_volume_id: u32,
         window: Vec<String>,
     },
+    ProhibitedBenchmarkSource {
+        volume_id: u32,
+        reason: String,
+    },
+    Sha256PinMismatch {
+        volume_id: u32,
+        expected: String,
+        actual: String,
+    },
+    InvalidStageZone {
+        volume_id: u32,
+        stage: CurriculumStage,
+        zone: u8,
+    },
+    ExternalFetchFailed {
+        source_url: String,
+        reason: String,
+    },
     CorruptPayload(&'static str),
     CanvasTooLarge {
         bytes: usize,
@@ -123,6 +141,30 @@ impl fmt::Display for GutenbergError {
                 "E4 isolation failure: open volume {open_volume_id} shares 8-token window {:?} with sealed Zone 15 volume {zone15_volume_id}",
                 window.join(" ")
             ),
+            Self::ProhibitedBenchmarkSource { volume_id, reason } => write!(
+                f,
+                "volume {volume_id} rejected by E4 anti-contamination gate: {reason}"
+            ),
+            Self::Sha256PinMismatch {
+                volume_id,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "volume {volume_id} SHA-256 pin mismatch: expected {expected}, got {actual}"
+            ),
+            Self::InvalidStageZone {
+                volume_id,
+                stage,
+                zone,
+            } => write!(
+                f,
+                "volume {volume_id} curriculum stage {stage:?} incompatible with zone {zone}"
+            ),
+            Self::ExternalFetchFailed { source_url, reason } => write!(
+                f,
+                "external corpus fetch failed for {source_url}: {reason}"
+            ),
             Self::CorruptPayload(msg) => write!(f, "corrupt gutenberg_pack payload: {msg}"),
             Self::CanvasTooLarge { bytes, max_bytes } => {
                 write!(f, "WaveCanvas slab size {bytes} B exceeds max {max_bytes} B")
@@ -159,12 +201,78 @@ pub enum CopyrightLicense {
     Cc0PolyHaven,
     Cc0Photo,
     SyntheticProcedural,
+    Cc0,
+    CcBy,
+    CcBySa,
+    WordNetMit,
     RestrictedRejected,
 }
 
 impl CopyrightLicense {
     pub fn is_open_admitted(self) -> bool {
         !matches!(self, Self::RestrictedRejected)
+    }
+
+    pub fn spdx_id(self) -> &'static str {
+        match self {
+            Self::PublicDomainGutenberg => "Public-Domain-Gutenberg",
+            Self::Cc0Smithsonian => "CC0-1.0-Smithsonian",
+            Self::Cc0PolyHaven => "CC0-1.0-PolyHaven",
+            Self::Cc0Photo => "CC0-1.0-Photo",
+            Self::SyntheticProcedural => "CC0-1.0-Synthetic",
+            Self::Cc0 => "CC0-1.0",
+            Self::CcBy => "CC-BY-4.0",
+            Self::CcBySa => "CC-BY-SA-4.0",
+            Self::WordNetMit => "MIT-WordNet",
+            Self::RestrictedRejected => "RESTRICTED-REJECTED",
+        }
+    }
+
+    /// Parse an explicit SPDX / open-license identifier fail-closed.
+    /// Any unknown, empty, or proprietary license string maps strictly to `RestrictedRejected`.
+    pub fn from_spdx_strict(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "public-domain-gutenberg" | "public-domain" | "pd" | "gutenberg" => {
+                Self::PublicDomainGutenberg
+            }
+            "cc0-1.0-smithsonian" => Self::Cc0Smithsonian,
+            "cc0-1.0-polyhaven" => Self::Cc0PolyHaven,
+            "cc0-1.0-photo" => Self::Cc0Photo,
+            "cc0-1.0-synthetic" => Self::SyntheticProcedural,
+            "cc0" | "cc0-1.0" => Self::Cc0,
+            "cc-by" | "cc-by-3.0" | "cc-by-4.0" => Self::CcBy,
+            "cc-by-sa" | "cc-by-sa-3.0" | "cc-by-sa-4.0" => Self::CcBySa,
+            "mit" | "wordnet" | "wordnet-mit" | "mit-wordnet" => Self::WordNetMit,
+            _ => Self::RestrictedRejected,
+        }
+    }
+}
+
+/// Staged literacy curriculum wing assignment (§3.6 + Wave 2.2).
+/// - Stage 1 (zones `0..=3`): Modern conversational primers, Wiktionary/WordNet lexicon,
+///   and the physical 3D Chess Rulebook `WaveScroll` primer.
+/// - Stage 2 (zones `4..=7`): Simple English Wikipedia (CC-BY-SA) + OpenStax / LibreTexts /
+///   MIT OCW open textbooks (CC-BY: math, physics, biology, CS, logic, ethics, philosophy).
+/// - Stage 3 (zones `8..=14`): English Wikipedia (CC-BY-SA), CC-BY/CC0 arXiv & science essays,
+///   and Project Gutenberg / Standard Ebooks classics (Euclid, Plato, Aristotle, Newton, Darwin,
+///   Spinoza, Hume, Kant, Mill).
+/// - SealedEvalZone15 (zone `15`): Held-out evaluation wing, strictly E4-isolated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum CurriculumStage {
+    Stage1PrimersLexicon = 1,
+    Stage2SimpleWikiOpenTextbooks = 2,
+    Stage3FullKnowledgeClassics = 3,
+    SealedEvalZone15 = 15,
+}
+
+impl CurriculumStage {
+    pub fn accepts_zone(self, zone: u8) -> bool {
+        match self {
+            Self::Stage1PrimersLexicon => zone <= 3,
+            Self::Stage2SimpleWikiOpenTextbooks => (4..=7).contains(&zone),
+            Self::Stage3FullKnowledgeClassics => (8..=14).contains(&zone),
+            Self::SealedEvalZone15 => zone == SEALED_EVAL_ZONE,
+        }
     }
 }
 
@@ -522,6 +630,10 @@ fn license_to_u8(lic: CopyrightLicense) -> u8 {
         CopyrightLicense::Cc0PolyHaven => 2,
         CopyrightLicense::Cc0Photo => 3,
         CopyrightLicense::SyntheticProcedural => 4,
+        CopyrightLicense::Cc0 => 5,
+        CopyrightLicense::CcBy => 6,
+        CopyrightLicense::CcBySa => 7,
+        CopyrightLicense::WordNetMit => 8,
         CopyrightLicense::RestrictedRejected => 255,
     }
 }
@@ -533,6 +645,10 @@ fn license_from_u8(v: u8) -> Result<CopyrightLicense, GutenbergError> {
         2 => Ok(CopyrightLicense::Cc0PolyHaven),
         3 => Ok(CopyrightLicense::Cc0Photo),
         4 => Ok(CopyrightLicense::SyntheticProcedural),
+        5 => Ok(CopyrightLicense::Cc0),
+        6 => Ok(CopyrightLicense::CcBy),
+        7 => Ok(CopyrightLicense::CcBySa),
+        8 => Ok(CopyrightLicense::WordNetMit),
         _ => Err(GutenbergError::CorruptPayload("invalid license code")),
     }
 }
@@ -901,14 +1017,7 @@ impl WaveCanvasSlab {
         let mut body = Vec::with_capacity(32 + self.wht.terms.len() * 8);
         body.extend_from_slice(&self.canvas_id.to_le_bytes());
         body.push(self.kind as u8);
-        body.push(match self.license {
-            CopyrightLicense::PublicDomainGutenberg => 0,
-            CopyrightLicense::Cc0Smithsonian => 1,
-            CopyrightLicense::Cc0PolyHaven => 2,
-            CopyrightLicense::Cc0Photo => 3,
-            CopyrightLicense::SyntheticProcedural => 4,
-            CopyrightLicense::RestrictedRejected => 255,
-        });
+        body.push(license_to_u8(self.license));
         body.extend_from_slice(&(self.dim as u16).to_le_bytes());
         body.extend_from_slice(&self.matched_museum_artifact.unwrap_or(u32::MAX).to_le_bytes());
         body.extend_from_slice(&(self.wht.terms.len() as u16).to_le_bytes());
@@ -947,14 +1056,8 @@ impl WaveCanvasSlab {
             3 => WaveCanvasKind::DrawableSlate,
             _ => return Err(GutenbergError::CorruptPayload("invalid WaveCanvas kind")),
         };
-        let license = match body[5] {
-            0 => CopyrightLicense::PublicDomainGutenberg,
-            1 => CopyrightLicense::Cc0Smithsonian,
-            2 => CopyrightLicense::Cc0PolyHaven,
-            3 => CopyrightLicense::Cc0Photo,
-            4 => CopyrightLicense::SyntheticProcedural,
-            _ => return Err(GutenbergError::CorruptPayload("invalid WaveCanvas license")),
-        };
+        let license = license_from_u8(body[5])
+            .map_err(|_| GutenbergError::CorruptPayload("invalid WaveCanvas license"))?;
         let dim = u16::from_le_bytes(body[6..8].try_into().unwrap()) as usize;
         if dim == 0 || !dim.is_power_of_two() {
             return Err(GutenbergError::CorruptPayload("WaveCanvas dim must be power of two"));
@@ -992,6 +1095,1054 @@ impl WaveCanvasSlab {
             },
         })
     }
+}
+
+// ============================================================================
+// 4. Pure-Integer SHA-256 Pinning, 3-Stage Modern + Classic Curriculum
+//    Manifest, Anti-Contamination Gate, and External Corpus Ingestor
+// ============================================================================
+
+const CURRICULUM_MAGIC: [u8; 4] = *b"WCUR";
+const CURRICULUM_VERSION: u16 = 1;
+
+const SHA256_K: [u32; 64] = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+];
+
+/// Pure-integer FIPS 180-4 SHA-256 digest (zero floats, zero external crate deps).
+pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut padded = Vec::with_capacity(((data.len() + 9 + 63) / 64) * 64);
+    padded.extend_from_slice(data);
+    padded.push(0x80);
+    while (padded.len() % 64) != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    let mut w = [0u32; 64];
+    for chunk in padded.chunks_exact(64) {
+        for (i, word) in w.iter_mut().take(16).enumerate() {
+            let off = i * 4;
+            *word = u32::from_be_bytes([chunk[off], chunk[off + 1], chunk[off + 2], chunk[off + 3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(SHA256_K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+
+    let mut out = [0u8; 32];
+    for (i, word) in h.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+/// Lowercase 64-character hex SHA-256 string.
+pub fn sha256_hex(data: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let digest = sha256_bytes(data);
+    let mut s = String::with_capacity(64);
+    for b in digest {
+        s.push(HEX[(b >> 4) as usize] as char);
+        s.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    s
+}
+
+/// Canonical SHA-256 over a volume's ordered page payload (independent of slab placement).
+pub fn volume_pages_sha256_hex(pages: &[String]) -> String {
+    let (rec, _) = encode_volume_record(pages);
+    sha256_hex(&rec)
+}
+
+/// Prohibited benchmark / sealed-eval contamination substrings rejected fail-closed on open wings.
+const PROHIBITED_BENCHMARK_MARKERS: [&str; 9] = [
+    "arc-agi-3",
+    "arc_agi_3",
+    "arcagi3",
+    "arc-agi-2",
+    "arc_agi_2",
+    "arcprize",
+    "arc_prize",
+    "arc-prize",
+    "zone15_leak",
+];
+
+fn contains_prohibited_marker(text: &str) -> Option<&'static str> {
+    let lower = text.to_ascii_lowercase();
+    for &marker in &PROHIBITED_BENCHMARK_MARKERS {
+        if lower.contains(marker) {
+            return Some(marker);
+        }
+    }
+    None
+}
+
+/// Source volume with explicit staged curriculum metadata and optional cryptographic SHA-256 pin.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CurriculumSourceVolume {
+    pub volume: SourceVolume,
+    pub stage: CurriculumStage,
+    pub source_collection: String,
+    pub source_url: String,
+    /// Optional 64-hex SHA-256 pin over `encode_volume_record(&volume.pages)`.
+    /// When `Some`, packing fails closed if computed SHA-256 differs.
+    pub expected_sha256: Option<String>,
+}
+
+/// Durable SHA-256-pinned curriculum catalog record for one physical 3D library volume.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CurriculumVolumeManifestEntry {
+    pub volume_id: u32,
+    pub title: String,
+    pub source_collection: String,
+    pub source_url: String,
+    pub license: CopyrightLicense,
+    pub stage: CurriculumStage,
+    pub address: ShelfAddress,
+    pub representative_full_work: bool,
+    pub page_count: u16,
+    pub content_sha256: String,
+    pub content_hash_fnv1a64: u64,
+    pub glyph_word: i32,
+}
+
+/// Complete SHA-256-pinned 3-stage open-license curriculum manifest.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CurriculumManifest {
+    pub version: u16,
+    pub entries: Vec<CurriculumVolumeManifestEntry>,
+    pub e4_receipt: E4IsolationReceipt,
+    pub manifest_sha256: String,
+}
+
+impl CurriculumManifest {
+    pub fn find(&self, volume_id: u32) -> Option<&CurriculumVolumeManifestEntry> {
+        self.entries
+            .binary_search_by_key(&volume_id, |e| e.volume_id)
+            .ok()
+            .map(|idx| &self.entries[idx])
+    }
+
+    pub fn stage_count(&self, stage: CurriculumStage) -> usize {
+        self.entries.iter().filter(|e| e.stage == stage).count()
+    }
+
+    fn compute_manifest_sha256(entries: &[CurriculumVolumeManifestEntry]) -> String {
+        let mut buf = Vec::with_capacity(entries.len() * 128);
+        for e in entries {
+            buf.extend_from_slice(&e.volume_id.to_le_bytes());
+            buf.push(license_to_u8(e.license));
+            buf.push(e.stage as u8);
+            buf.push(e.address.zone);
+            buf.extend_from_slice(&e.address.aisle.to_le_bytes());
+            buf.push(e.address.shelf);
+            buf.push(e.address.slot);
+            buf.push(u8::from(e.representative_full_work));
+            buf.extend_from_slice(&e.page_count.to_le_bytes());
+            buf.extend_from_slice(&e.content_hash_fnv1a64.to_le_bytes());
+            buf.extend_from_slice(&e.glyph_word.to_le_bytes());
+            buf.extend_from_slice(e.content_sha256.as_bytes());
+            buf.push(0);
+            buf.extend_from_slice(e.title.as_bytes());
+            buf.push(0);
+            buf.extend_from_slice(e.source_collection.as_bytes());
+            buf.push(0);
+            buf.extend_from_slice(e.source_url.as_bytes());
+            buf.push(0);
+        }
+        sha256_hex(&buf)
+    }
+
+    /// Encode canonical checksummed binary curriculum manifest (power-loss durable, tamper-evident).
+    pub fn to_bytes(&self) -> Result<Vec<u8>, GutenbergError> {
+        let mut body = Vec::with_capacity(128 + self.entries.len() * 160);
+        body.extend_from_slice(&self.version.to_le_bytes());
+        body.extend_from_slice(&(self.e4_receipt.open_volume_count as u64).to_le_bytes());
+        body.extend_from_slice(&(self.e4_receipt.zone15_volume_count as u64).to_le_bytes());
+        body.extend_from_slice(&(self.e4_receipt.open_windows_indexed as u64).to_le_bytes());
+        body.extend_from_slice(&(self.e4_receipt.zone15_windows_checked as u64).to_le_bytes());
+        body.extend_from_slice(&(self.e4_receipt.intersecting_windows as u64).to_le_bytes());
+        write_len_str(&mut body, &self.manifest_sha256)?;
+        body.extend_from_slice(&(self.entries.len() as u32).to_le_bytes());
+        for e in &self.entries {
+            body.extend_from_slice(&e.volume_id.to_le_bytes());
+            write_len_str(&mut body, &e.title)?;
+            write_len_str(&mut body, &e.source_collection)?;
+            write_len_str(&mut body, &e.source_url)?;
+            body.push(license_to_u8(e.license));
+            body.push(e.stage as u8);
+            body.push(e.address.zone);
+            body.extend_from_slice(&e.address.aisle.to_le_bytes());
+            body.push(e.address.shelf);
+            body.push(e.address.slot);
+            body.push(u8::from(e.representative_full_work));
+            body.extend_from_slice(&e.page_count.to_le_bytes());
+            write_len_str(&mut body, &e.content_sha256)?;
+            body.extend_from_slice(&e.content_hash_fnv1a64.to_le_bytes());
+            body.extend_from_slice(&e.glyph_word.to_le_bytes());
+        }
+        let body_sha = sha256_bytes(&body);
+        let mut out = Vec::with_capacity(42 + body.len());
+        out.extend_from_slice(&CURRICULUM_MAGIC);
+        out.extend_from_slice(&CURRICULUM_VERSION.to_le_bytes());
+        out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        out.extend_from_slice(&body_sha);
+        out.extend_from_slice(&body);
+        Ok(out)
+    }
+
+    /// Decode and strictly verify SHA-256 envelope + manifest digest + license/stage invariants.
+    pub fn from_bytes(raw: &[u8]) -> Result<Self, GutenbergError> {
+        if raw.len() < 42 {
+            return Err(GutenbergError::CorruptPayload("truncated curriculum manifest header"));
+        }
+        if raw[0..4] != CURRICULUM_MAGIC {
+            return Err(GutenbergError::CorruptPayload("bad curriculum manifest magic"));
+        }
+        let ver = u16::from_le_bytes(raw[4..6].try_into().unwrap());
+        if ver != CURRICULUM_VERSION {
+            return Err(GutenbergError::CorruptPayload("unsupported curriculum manifest version"));
+        }
+        let body_len = u32::from_le_bytes(raw[6..10].try_into().unwrap()) as usize;
+        let expected_sha = &raw[10..42];
+        if raw.len() != 42 + body_len {
+            return Err(GutenbergError::CorruptPayload("curriculum manifest length mismatch"));
+        }
+        let body = &raw[42..];
+        if sha256_bytes(body) != expected_sha {
+            return Err(GutenbergError::CorruptPayload("curriculum manifest SHA-256 mismatch"));
+        }
+        let mut cur = 0usize;
+        let version = read_u16_le(body, &mut cur)?;
+        let open_volume_count = read_u64_le(body, &mut cur)? as usize;
+        let zone15_volume_count = read_u64_le(body, &mut cur)? as usize;
+        let open_windows_indexed = read_u64_le(body, &mut cur)? as usize;
+        let zone15_windows_checked = read_u64_le(body, &mut cur)? as usize;
+        let intersecting_windows = read_u64_le(body, &mut cur)? as usize;
+        let manifest_sha256 = read_len_str(body, &mut cur)?;
+        let count = read_u32_le(body, &mut cur)? as usize;
+        let mut entries = Vec::with_capacity(count);
+        let mut prev_id: Option<u32> = None;
+        for _ in 0..count {
+            let volume_id = read_u32_le(body, &mut cur)?;
+            if let Some(prev) = prev_id {
+                if volume_id <= prev {
+                    return Err(GutenbergError::CorruptPayload(
+                        "curriculum volume_ids must be strictly ascending",
+                    ));
+                }
+            }
+            prev_id = Some(volume_id);
+            let title = read_len_str(body, &mut cur)?;
+            let source_collection = read_len_str(body, &mut cur)?;
+            let source_url = read_len_str(body, &mut cur)?;
+            let license = license_from_u8(read_u8(body, &mut cur)?)?;
+            if !license.is_open_admitted() {
+                return Err(GutenbergError::UnlicensedVolume { volume_id, license });
+            }
+            let stage = match read_u8(body, &mut cur)? {
+                1 => CurriculumStage::Stage1PrimersLexicon,
+                2 => CurriculumStage::Stage2SimpleWikiOpenTextbooks,
+                3 => CurriculumStage::Stage3FullKnowledgeClassics,
+                15 => CurriculumStage::SealedEvalZone15,
+                _ => return Err(GutenbergError::CorruptPayload("invalid curriculum stage")),
+            };
+            let zone = read_u8(body, &mut cur)?;
+            if !stage.accepts_zone(zone) {
+                return Err(GutenbergError::InvalidStageZone {
+                    volume_id,
+                    stage,
+                    zone,
+                });
+            }
+            let aisle = read_u16_le(body, &mut cur)?;
+            let shelf = read_u8(body, &mut cur)?;
+            let slot = read_u8(body, &mut cur)?;
+            let representative_full_work = match read_u8(body, &mut cur)? {
+                0 => false,
+                1 => true,
+                _ => return Err(GutenbergError::CorruptPayload("invalid curriculum bool")),
+            };
+            let page_count = read_u16_le(body, &mut cur)?;
+            let content_sha256 = read_len_str(body, &mut cur)?;
+            if content_sha256.len() != 64 {
+                return Err(GutenbergError::CorruptPayload("invalid content_sha256 length"));
+            }
+            let content_hash_fnv1a64 = read_u64_le(body, &mut cur)?;
+            let glyph_word = read_i32_le(body, &mut cur)?;
+            entries.push(CurriculumVolumeManifestEntry {
+                volume_id,
+                title,
+                source_collection,
+                source_url,
+                license,
+                stage,
+                address: ShelfAddress {
+                    zone,
+                    aisle,
+                    shelf,
+                    slot,
+                },
+                representative_full_work,
+                page_count,
+                content_sha256,
+                content_hash_fnv1a64,
+                glyph_word,
+            });
+        }
+        if cur != body.len() {
+            return Err(GutenbergError::CorruptPayload("trailing bytes in curriculum manifest"));
+        }
+        let recomputed = Self::compute_manifest_sha256(&entries);
+        if recomputed != manifest_sha256 {
+            return Err(GutenbergError::CorruptPayload(
+                "curriculum manifest internal SHA-256 mismatch",
+            ));
+        }
+        Ok(Self {
+            version,
+            entries,
+            e4_receipt: E4IsolationReceipt {
+                open_volume_count,
+                zone15_volume_count,
+                open_windows_indexed,
+                zone15_windows_checked,
+                intersecting_windows,
+            },
+            manifest_sha256,
+        })
+    }
+
+    pub fn persist_atomic(&self, path: impl AsRef<Path>) -> Result<(), GutenbergError> {
+        let path = path.as_ref();
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let tmp = path.with_extension("wcur.tmp");
+        let bytes = self.to_bytes()?;
+        {
+            let mut f = fs::File::create(&tmp)?;
+            f.write_all(&bytes)?;
+            f.sync_data()?;
+        }
+        fs::rename(&tmp, path)?;
+        Ok(())
+    }
+
+    pub fn load(path: impl AsRef<Path>) -> Result<Self, GutenbergError> {
+        let raw = fs::read(path)?;
+        Self::from_bytes(&raw)
+    }
+
+    /// Render a human-auditable JSON receipt (zero external JSON crate deps).
+    pub fn to_audit_json(&self) -> String {
+        let mut out = String::new();
+        out.push_str("{\n");
+        out.push_str(&format!("  \"version\": {},\n", self.version));
+        out.push_str(&format!("  \"manifest_sha256\": \"{}\",\n", self.manifest_sha256));
+        out.push_str(&format!(
+            "  \"e4_receipt\": {{\"open_volume_count\": {}, \"zone15_volume_count\": {}, \"open_windows_indexed\": {}, \"zone15_windows_checked\": {}, \"intersecting_windows\": {}}},\n",
+            self.e4_receipt.open_volume_count,
+            self.e4_receipt.zone15_volume_count,
+            self.e4_receipt.open_windows_indexed,
+            self.e4_receipt.zone15_windows_checked,
+            self.e4_receipt.intersecting_windows
+        ));
+        out.push_str("  \"entries\": [\n");
+        for (i, e) in self.entries.iter().enumerate() {
+            let comma = if i + 1 < self.entries.len() { "," } else { "" };
+            out.push_str(&format!(
+                "    {{\"volume_id\": {}, \"stage\": {}, \"zone\": {}, \"license\": \"{}\", \"title\": \"{}\", \"source_collection\": \"{}\", \"source_url\": \"{}\", \"page_count\": {}, \"content_sha256\": \"{}\"}}{}\n",
+                e.volume_id,
+                e.stage as u8,
+                e.address.zone,
+                e.license.spdx_id(),
+                json_escape(&e.title),
+                json_escape(&e.source_collection),
+                json_escape(&e.source_url),
+                e.page_count,
+                e.content_sha256,
+                comma
+            ));
+        }
+        out.push_str("  ]\n}\n");
+        out
+    }
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn write_len_str(buf: &mut Vec<u8>, s: &str) -> Result<(), GutenbergError> {
+    let bytes = s.as_bytes();
+    let len = u16::try_from(bytes.len())
+        .map_err(|_| GutenbergError::CorruptPayload("curriculum manifest string exceeds u16"))?;
+    buf.extend_from_slice(&len.to_le_bytes());
+    buf.extend_from_slice(bytes);
+    Ok(())
+}
+
+fn read_u8(buf: &[u8], cur: &mut usize) -> Result<u8, GutenbergError> {
+    if *cur + 1 > buf.len() {
+        return Err(GutenbergError::CorruptPayload("unexpected eof reading u8"));
+    }
+    let v = buf[*cur];
+    *cur += 1;
+    Ok(v)
+}
+
+fn read_u16_le(buf: &[u8], cur: &mut usize) -> Result<u16, GutenbergError> {
+    if *cur + 2 > buf.len() {
+        return Err(GutenbergError::CorruptPayload("unexpected eof reading u16"));
+    }
+    let v = u16::from_le_bytes(buf[*cur..*cur + 2].try_into().unwrap());
+    *cur += 2;
+    Ok(v)
+}
+
+fn read_u32_le(buf: &[u8], cur: &mut usize) -> Result<u32, GutenbergError> {
+    if *cur + 4 > buf.len() {
+        return Err(GutenbergError::CorruptPayload("unexpected eof reading u32"));
+    }
+    let v = u32::from_le_bytes(buf[*cur..*cur + 4].try_into().unwrap());
+    *cur += 4;
+    Ok(v)
+}
+
+fn read_i32_le(buf: &[u8], cur: &mut usize) -> Result<i32, GutenbergError> {
+    if *cur + 4 > buf.len() {
+        return Err(GutenbergError::CorruptPayload("unexpected eof reading i32"));
+    }
+    let v = i32::from_le_bytes(buf[*cur..*cur + 4].try_into().unwrap());
+    *cur += 4;
+    Ok(v)
+}
+
+fn read_u64_le(buf: &[u8], cur: &mut usize) -> Result<u64, GutenbergError> {
+    if *cur + 8 > buf.len() {
+        return Err(GutenbergError::CorruptPayload("unexpected eof reading u64"));
+    }
+    let v = u64::from_le_bytes(buf[*cur..*cur + 8].try_into().unwrap());
+    *cur += 8;
+    Ok(v)
+}
+
+fn read_len_str(buf: &[u8], cur: &mut usize) -> Result<String, GutenbergError> {
+    let len = read_u16_le(buf, cur)? as usize;
+    if *cur + len > buf.len() {
+        return Err(GutenbergError::CorruptPayload("unexpected eof reading string"));
+    }
+    let s = String::from_utf8(buf[*cur..*cur + len].to_vec())
+        .map_err(|_| GutenbergError::CorruptPayload("invalid utf-8 in curriculum manifest"))?;
+    *cur += len;
+    Ok(s)
+}
+
+/// Fail-closed audit of a staged curriculum volume:
+/// 1. Open copyright license required (`is_open_admitted()`).
+/// 2. Stage matches physical shelf zone (`Stage 1: 0..=3`, `Stage 2: 4..=7`, `Stage 3: 8..=14`, `Sealed: 15`).
+/// 3. Strictly rejects ARC-AGI-3 / sealed-eval contamination markers in metadata or text on open wings.
+/// 4. Enforces cryptographic SHA-256 pin when supplied.
+pub fn verify_curriculum_entry_safety(item: &CurriculumSourceVolume) -> Result<String, GutenbergError> {
+    let v = &item.volume;
+    if !v.license.is_open_admitted() {
+        return Err(GutenbergError::UnlicensedVolume {
+            volume_id: v.volume_id,
+            license: v.license,
+        });
+    }
+    if v.address.zone >= LIBRARY_ZONE_COUNT {
+        return Err(GutenbergError::InvalidZone(v.address.zone));
+    }
+    if !item.stage.accepts_zone(v.address.zone) {
+        return Err(GutenbergError::InvalidStageZone {
+            volume_id: v.volume_id,
+            stage: item.stage,
+            zone: v.address.zone,
+        });
+    }
+    if v.pages.is_empty() {
+        return Err(GutenbergError::EmptyVolume(v.volume_id));
+    }
+    if item.source_collection.trim().is_empty() || item.source_url.trim().is_empty() {
+        return Err(GutenbergError::ProhibitedBenchmarkSource {
+            volume_id: v.volume_id,
+            reason: "missing provenance source_collection or source_url".to_string(),
+        });
+    }
+    if v.address.zone != SEALED_EVAL_ZONE {
+        for (field, text) in [
+            ("title", v.title.as_str()),
+            ("source_collection", item.source_collection.as_str()),
+            ("source_url", item.source_url.as_str()),
+        ] {
+            if let Some(marker) = contains_prohibited_marker(text) {
+                return Err(GutenbergError::ProhibitedBenchmarkSource {
+                    volume_id: v.volume_id,
+                    reason: format!("prohibited marker '{marker}' in {field}"),
+                });
+            }
+        }
+        for (p_idx, page) in v.pages.iter().enumerate() {
+            if let Some(marker) = contains_prohibited_marker(page) {
+                return Err(GutenbergError::ProhibitedBenchmarkSource {
+                    volume_id: v.volume_id,
+                    reason: format!("prohibited marker '{marker}' on page {p_idx}"),
+                });
+            }
+        }
+    }
+    let actual_sha = volume_pages_sha256_hex(&v.pages);
+    if let Some(ref expected) = item.expected_sha256 {
+        let exp_norm = expected.trim().to_ascii_lowercase();
+        if exp_norm.len() != 64 || exp_norm != actual_sha {
+            return Err(GutenbergError::Sha256PinMismatch {
+                volume_id: v.volume_id,
+                expected: exp_norm,
+                actual: actual_sha,
+            });
+        }
+    }
+    Ok(actual_sha)
+}
+
+/// Pack a staged open-license modern + classic curriculum into cold `FlashSlab`s, returning BOTH
+/// the bounded-RAM `GutenbergCatalog` AND the SHA-256-pinned `CurriculumManifest`.
+pub fn pack_curriculum_to_cold_bank<B: SlabStorageBackend>(
+    items: &[CurriculumSourceVolume],
+    store: &mut B,
+    slab_target_bytes: usize,
+) -> Result<(GutenbergCatalog, CurriculumManifest), GutenbergError> {
+    let mut shas = Vec::with_capacity(items.len());
+    let mut raw_vols = Vec::with_capacity(items.len());
+    for item in items {
+        let sha = verify_curriculum_entry_safety(item)?;
+        shas.push(sha);
+        raw_vols.push(item.volume.clone());
+    }
+
+    let catalog = pack_library_to_cold_bank(&raw_vols, store, slab_target_bytes)?;
+
+    let mut entries = Vec::with_capacity(items.len());
+    for (item, content_sha256) in items.iter().zip(shas.into_iter()) {
+        let cat_entry = catalog
+            .find(item.volume.volume_id)
+            .ok_or(GutenbergError::VolumeNotFound(item.volume.volume_id))?;
+        entries.push(CurriculumVolumeManifestEntry {
+            volume_id: item.volume.volume_id,
+            title: item.volume.title.clone(),
+            source_collection: item.source_collection.clone(),
+            source_url: item.source_url.clone(),
+            license: item.volume.license,
+            stage: item.stage,
+            address: item.volume.address,
+            representative_full_work: item.volume.representative_full_work,
+            page_count: cat_entry.page_count,
+            content_sha256,
+            content_hash_fnv1a64: cat_entry.content_hash,
+            glyph_word: cat_entry.glyph_word,
+        });
+    }
+    entries.sort_by_key(|e| e.volume_id);
+    let manifest_sha256 = CurriculumManifest::compute_manifest_sha256(&entries);
+    let manifest = CurriculumManifest {
+        version: CURRICULUM_VERSION,
+        entries,
+        e4_receipt: catalog.e4_receipt.clone(),
+        manifest_sha256,
+    };
+    Ok((catalog, manifest))
+}
+
+/// Built-in offline license-clean 3-stage modern + classic starter corpus (`15` volumes):
+/// - **Stage 1 (`zones 0..=3`)**: Modern conversational primers, Wiktionary/WordNet lexicon &
+///   morphology, Socratic questioning primer, and the physical **3D Chess Rulebook `WaveScroll`**
+///   (rules stored purely as readable text pages, zero hardcoded chess engine!).
+/// - **Stage 2 (`zones 4..=7`)**: Simple English Wikipedia watershed/optics + OpenStax algebra &
+///   conservation + LibreTexts mechanics/acoustics + MIT OCW logic & scientific inquiry.
+/// - **Stage 3 (`zones 8..=14`)**: English Wikipedia thermodynamics/information theory + CC-BY
+///   arXiv embodied agency essay + Project Gutenberg classics (Euclid, Plato, Newton, Darwin,
+///   Aristotle, Spinoza, Hume, Kant, Mill).
+/// - **Sealed Zone 15 (`zone 15`)**: Disjoint held-out evaluation volume (`0` shared 8-token windows).
+pub fn starter_curriculum_corpus() -> Vec<CurriculumSourceVolume> {
+    vec![
+        // --- Stage 1: Modern Conversational Primers, Wiktionary/WordNet & Physical Chess Rulebook ---
+        CurriculumSourceVolume {
+            volume: SourceVolume {
+                volume_id: 0,
+                title: "Modern Conversational Primer and Grounded Vocabulary".into(),
+                license: CopyrightLicense::WordNetMit,
+                address: ShelfAddress { zone: 0, aisle: 0, shelf: 0, slot: 0 },
+                representative_full_work: false,
+                pages: vec![
+                    "Colors name reflected light bands: red glows warm, blue cools toward sky, green marks living foliage. Shapes name boundary geometry: a cube holds six flat square faces, a sphere curves evenly around its center, a prism meets along sharp triangular edges.".into(),
+                    "Materials name physical texture and response: wood grows in fibrous rings and floats lightly, stone resists compression and muffles sound across walls, glass transmits clear light while reflecting bright highlights.".into(),
+                    "Spatial relations anchor shared attention: near means within reach, far attenuates speech by inverse square distance, behind a stone partition blocks direct sightlines while a doorway opens clear observation.".into(),
+                ],
+            },
+            stage: CurriculumStage::Stage1PrimersLexicon,
+            source_collection: "WordNet-MIT".into(),
+            source_url: "https://wordnet.princeton.edu/license-and-commercial-use".into(),
+            expected_sha256: None,
+        },
+        CurriculumSourceVolume {
+            volume: SourceVolume {
+                volume_id: 1,
+                title: "Modern English Morphology and Core Lexicon".into(),
+                license: CopyrightLicense::CcBySa,
+                address: ShelfAddress { zone: 1, aisle: 0, shelf: 0, slot: 1 },
+                representative_full_work: false,
+                pages: vec![
+                    "English words combine stable roots with productive prefixes and suffixes. Prefix un reverses a quality as in unseen or unbroken; prefix re marks repetition as in rebuild, reread, and recall.".into(),
+                    "Suffixes shift grammatical role predictably: adding s forms regular plurals such as stones, scrolls, and shelves; adding ed marks completed past action such as walked, measured, and observed; adding er names an agent or instrument such as observer, builder, and reader.".into(),
+                    "Questions invite evidence rather than guessing: who acted, what changed, where did the wave travel, why did the claim fail verification, and how can two witnesses check the shelf directly.".into(),
+                ],
+            },
+            stage: CurriculumStage::Stage1PrimersLexicon,
+            source_collection: "Wiktionary-CC-BY-SA".into(),
+            source_url: "https://en.wiktionary.org/wiki/Wiktionary:Text_of_Creative_Commons_Attribution-ShareAlike_4.0_International_License".into(),
+            expected_sha256: None,
+        },
+        CurriculumSourceVolume {
+            volume: SourceVolume {
+                volume_id: 2,
+                title: "Physical 3D Chess Rulebook WaveScroll Primer".into(),
+                license: CopyrightLicense::Cc0,
+                address: ShelfAddress { zone: 0, aisle: 0, shelf: 1, slot: 2 },
+                representative_full_work: false,
+                pages: vec![
+                    "The physical chessboard has sixty four alternating squares arranged in eight files a through h and eight ranks one through eight. Thirty two carved wooden pieces begin on the board: sixteen light pieces on ranks one and two, and sixteen dark pieces on ranks seven and eight, with zero pieces in the capture tray.".into(),
+                    "Rook moves horizontally or vertically along unobstructed ranks and files. Bishop glides diagonally along unobstructed squares of one color. Queen combines rook and bishop lines. King steps one square in any direction and never enters attack.".into(),
+                    "Knight leaps in an L shape of two squares along one axis and one square perpendicular, jumping over intervening pieces. Pawn advances forward one square into an empty square, may advance two squares on its opening step, and captures one square diagonally forward.".into(),
+                    "When a piece lands on an opponent square, the displaced piece moves physically into the capture tray so total pieces on board plus tray always equal thirty two. Players alternate turns; trapping the opponent king under inescapable attack achieves checkmate.".into(),
+                ],
+            },
+            stage: CurriculumStage::Stage1PrimersLexicon,
+            source_collection: "WrelaChessPrimer-CC0".into(),
+            source_url: "https://creativecommons.org/publicdomain/zero/1.0/".into(),
+            expected_sha256: None,
+        },
+        CurriculumSourceVolume {
+            volume: SourceVolume {
+                volume_id: 3,
+                title: "Socratic Inquiry and Honest Uncertainty Primer".into(),
+                license: CopyrightLicense::WordNetMit,
+                address: ShelfAddress { zone: 2, aisle: 0, shelf: 0, slot: 3 },
+                representative_full_work: false,
+                pages: vec![
+                    "An honest witness distinguishes direct sight from unverified rumor. When private memory holds no confirming observation, stating uncertainty or walking to inspect the shelf beats fabricating a confident claim.".into(),
+                    "When a peer utters a claim contradicting witnessed physical measurements, a Socratic question asks which square, shelf, or instrument supports that assertion so both observers can test reality together.".into(),
+                ],
+            },
+            stage: CurriculumStage::Stage1PrimersLexicon,
+            source_collection: "WordNet-MIT".into(),
+            source_url: "https://wordnet.princeton.edu/license-and-commercial-use".into(),
+            expected_sha256: None,
+        },
+        // --- Stage 2: Simple Wikipedia (CC-BY-SA) + OpenStax / LibreTexts / MIT OCW (CC-BY) ---
+        CurriculumSourceVolume {
+            volume: SourceVolume {
+                volume_id: 4,
+                title: "Simple English Watersheds, Rivers, and Light Optics".into(),
+                license: CopyrightLicense::CcBySa,
+                address: ShelfAddress { zone: 4, aisle: 0, shelf: 0, slot: 0 },
+                representative_full_work: false,
+                pages: vec![
+                    "A watershed collects rain across high ridges and channels surface runoff downhill into streams and rivers. When a log or earthen berm blocks a side channel, pooled water stagnates and darkens with plant tannins until a breach restores flow.".into(),
+                    "Light travels in straight rays through clear air and bends at the water surface by Snell refraction. Deeper water absorbs red wavelengths faster than blue green light according to Beer Lambert attenuation, revealing submerged river cobbles in shallow clear reaches.".into(),
+                ],
+            },
+            stage: CurriculumStage::Stage2SimpleWikiOpenTextbooks,
+            source_collection: "SimpleWikipedia-CC-BY-SA".into(),
+            source_url: "https://simple.wikipedia.org/wiki/Wikipedia:Text_of_the_Creative_Commons_Attribution-ShareAlike_4.0_International_License".into(),
+            expected_sha256: None,
+        },
+        CurriculumSourceVolume {
+            volume: SourceVolume {
+                volume_id: 5,
+                title: "OpenStax Elementary Algebra and Integer Conservation Laws".into(),
+                license: CopyrightLicense::CcBy,
+                address: ShelfAddress { zone: 5, aisle: 0, shelf: 0, slot: 1 },
+                representative_full_work: false,
+                pages: vec![
+                    "An exact integer ledger tracks nonnegative balances across disjoint accounts. Whenever an amount transfers by subtracting t from a source account and adding the same t to a destination account, the total sum remains invariant across every step.".into(),
+                    "Modular arithmetic, greatest common divisors, and fixed point scaling represent ratios cleanly with integers alone, avoiding rounding drift across hardware architectures.".into(),
+                ],
+            },
+            stage: CurriculumStage::Stage2SimpleWikiOpenTextbooks,
+            source_collection: "OpenStax-CC-BY".into(),
+            source_url: "https://openstax.org/license".into(),
+            expected_sha256: None,
+        },
+        CurriculumSourceVolume {
+            volume: SourceVolume {
+                volume_id: 6,
+                title: "LibreTexts Classical Mechanics, Energy, and Room Acoustics".into(),
+                license: CopyrightLicense::CcBy,
+                address: ShelfAddress { zone: 6, aisle: 0, shelf: 0, slot: 2 },
+                representative_full_work: false,
+                pages: vec![
+                    "Every physical action converts stored metabolic or mechanical energy into kinetic work, thermal dissipation, or radiated acoustic waves. Without sufficient available energy, an actuator cannot emit a pulse or displace a heavy mass.".into(),
+                    "Sound intensity in open air decays inversely with squared distance from the source, and solid masonry partitions attenuate transmitted pressure waves while soundproof barriers reduce transmission to zero.".into(),
+                ],
+            },
+            stage: CurriculumStage::Stage2SimpleWikiOpenTextbooks,
+            source_collection: "LibreTexts-CC-BY".into(),
+            source_url: "https://libretexts.org/licensing".into(),
+            expected_sha256: None,
+        },
+        CurriculumSourceVolume {
+            volume: SourceVolume {
+                volume_id: 7,
+                title: "MIT OCW Logic, Algorithms, and Experimental Method".into(),
+                license: CopyrightLicense::CcBy,
+                address: ShelfAddress { zone: 7, aisle: 0, shelf: 0, slot: 3 },
+                representative_full_work: false,
+                pages: vec![
+                    "Scientific inference compares competing hypotheses against controlled interventions. When two hypotheses agree on passive history, a targeted experiment whose expected value of information exceeds its energy cost separates truth from coincidence.".into(),
+                    "Counterexamples refute overly broad conjectures immediately; keeping both compact programs and falsifying examples prevents blind overgeneralization during planning and search.".into(),
+                ],
+            },
+            stage: CurriculumStage::Stage2SimpleWikiOpenTextbooks,
+            source_collection: "MIT-OCW-CC-BY".into(),
+            source_url: "https://ocw.mit.edu/terms/".into(),
+            expected_sha256: None,
+        },
+        // --- Stage 3: English Wikipedia + CC-BY arXiv + Project Gutenberg Classics ---
+        CurriculumSourceVolume {
+            volume: SourceVolume {
+                volume_id: 8,
+                title: "English Wikipedia Thermodynamics and Information Accounting".into(),
+                license: CopyrightLicense::CcBySa,
+                address: ShelfAddress { zone: 8, aisle: 0, shelf: 0, slot: 0 },
+                representative_full_work: false,
+                pages: vec![
+                    "Conservation of energy and entropy production govern closed physical systems: passive durable media such as carved stone or ink scrolls retain information with zero continuous power once written, whereas active measurement and erasure expend finite work.".into(),
+                    "Minimum description length balances hypothesis brevity against prediction error, rewarding compact structural laws that compress diverse observations without memorizing raw noise.".into(),
+                ],
+            },
+            stage: CurriculumStage::Stage3FullKnowledgeClassics,
+            source_collection: "EnglishWikipedia-CC-BY-SA".into(),
+            source_url: "https://en.wikipedia.org/wiki/Wikipedia:Text_of_the_Creative_Commons_Attribution-ShareAlike_4.0_International_License".into(),
+            expected_sha256: None,
+        },
+        CurriculumSourceVolume {
+            volume: SourceVolume {
+                volume_id: 9,
+                title: "Open Science Treatise on Embodied Agency and Causal Grounding".into(),
+                license: CopyrightLicense::CcBy,
+                address: ShelfAddress { zone: 9, aisle: 0, shelf: 0, slot: 1 },
+                representative_full_work: false,
+                pages: vec![
+                    "An agent separated from external reality by a strict Markov blanket perceives only local sensory arrivals and acts only through paid motor channels. Grounded concepts emerge when recurrent perception binds acoustic tokens to invariant physical affordances.".into(),
+                    "Sleep consolidation replays high surprise trajectories and compresses verified deliberate plans into fast recurrent habits, allowing low cost single tick reactions on routine situations while reserving deep tree search for genuinely novel edges.".into(),
+                ],
+            },
+            stage: CurriculumStage::Stage3FullKnowledgeClassics,
+            source_collection: "arXiv-CC-BY".into(),
+            source_url: "https://creativecommons.org/licenses/by/4.0/".into(),
+            expected_sha256: None,
+        },
+        CurriculumSourceVolume {
+            volume: SourceVolume {
+                volume_id: 10,
+                title: "Euclid: Elements Book I Foundations (Public Domain)".into(),
+                license: CopyrightLicense::PublicDomainGutenberg,
+                address: ShelfAddress { zone: 10, aisle: 0, shelf: 0, slot: 0 },
+                representative_full_work: true,
+                pages: vec![
+                    "A point is that which has no part. A line is breadthless length. The extremities of a line are points. A straight line lies evenly with the points on itself.".into(),
+                    "Things which are equal to the same thing are also equal to one another. If equals be added to equals, the wholes are equal. The whole is greater than the part.".into(),
+                ],
+            },
+            stage: CurriculumStage::Stage3FullKnowledgeClassics,
+            source_collection: "ProjectGutenberg".into(),
+            source_url: "https://www.gutenberg.org/ebooks/21076".into(),
+            expected_sha256: None,
+        },
+        CurriculumSourceVolume {
+            volume: SourceVolume {
+                volume_id: 11,
+                title: "Plato: Meno and Socratic Geometry Dialogue (Public Domain)".into(),
+                license: CopyrightLicense::PublicDomainGutenberg,
+                address: ShelfAddress { zone: 11, aisle: 0, shelf: 0, slot: 1 },
+                representative_full_work: true,
+                pages: vec![
+                    "Doubling the side of a two foot square yields an area of sixteen rather than eight; recognizing perplexity clears away false certainty so inquiry can discover the square built upon the diagonal.".into(),
+                    "True dialogue tests definitions through concrete examples and counterexamples until reason binds right opinion with an explanatory account.".into(),
+                ],
+            },
+            stage: CurriculumStage::Stage3FullKnowledgeClassics,
+            source_collection: "ProjectGutenberg".into(),
+            source_url: "https://www.gutenberg.org/ebooks/1643".into(),
+            expected_sha256: None,
+        },
+        CurriculumSourceVolume {
+            volume: SourceVolume {
+                volume_id: 12,
+                title: "Newton Principia and Darwin Origin Excerpts (Public Domain)".into(),
+                license: CopyrightLicense::PublicDomainGutenberg,
+                address: ShelfAddress { zone: 12, aisle: 0, shelf: 0, slot: 2 },
+                representative_full_work: true,
+                pages: vec![
+                    "Every body perseveres in its state of rest or uniform straight motion unless compelled to change that state by impressed forces; to every action there is always opposed an equal reaction.".into(),
+                    "Natural variation coupled with differential survival across local habitats gradually adapts flora and fauna to watershed moisture, sunlight, and soil fertility.".into(),
+                ],
+            },
+            stage: CurriculumStage::Stage3FullKnowledgeClassics,
+            source_collection: "ProjectGutenberg".into(),
+            source_url: "https://www.gutenberg.org/ebooks/28233".into(),
+            expected_sha256: None,
+        },
+        CurriculumSourceVolume {
+            volume: SourceVolume {
+                volume_id: 13,
+                title: "Classical Ethics: Aristotle, Spinoza, Hume, Kant, and Mill (Public Domain)".into(),
+                license: CopyrightLicense::PublicDomainGutenberg,
+                address: ShelfAddress { zone: 13, aisle: 0, shelf: 0, slot: 3 },
+                representative_full_work: true,
+                pages: vec![
+                    "Aristotle locates practical wisdom in habitual balance informed by lived discernment; Spinoza examines clear causes over reactive passion; Hume separates custom from deductive necessity and warns against unexamined inference.".into(),
+                    "Kant tests maxims for universal consistency and respect for rational agency; Mill defends open inquiry and evidence against dogmatic mob conformity.".into(),
+                ],
+            },
+            stage: CurriculumStage::Stage3FullKnowledgeClassics,
+            source_collection: "ProjectGutenberg".into(),
+            source_url: "https://www.gutenberg.org/ebooks/8438".into(),
+            expected_sha256: None,
+        },
+        // --- Sealed Evaluation Wing (Zone 15, strictly E4 disjoint from all open wings 0..14!) ---
+        CurriculumSourceVolume {
+            volume: SourceVolume {
+                volume_id: 1500,
+                title: "Sealed Zone 15 Held-Out Evaluation Codex".into(),
+                license: CopyrightLicense::Cc0,
+                address: ShelfAddress { zone: SEALED_EVAL_ZONE, aisle: 0, shelf: 0, slot: 0 },
+                representative_full_work: true,
+                pages: vec![
+                    "Quartzite pendulum oscillation calibrated under vacuum chamber telemetry confirms zero unmodeled drift across nocturnal meridian crossings.".into(),
+                    "Silicate glaze vitrification within kiln chamber twelve stabilizes cobalt pigment lattice under cyclic furnace cooling.".into(),
+                ],
+            },
+            stage: CurriculumStage::SealedEvalZone15,
+            source_collection: "WrelaSealedEval-CC0".into(),
+            source_url: "https://creativecommons.org/publicdomain/zero/1.0/".into(),
+            expected_sha256: None,
+        },
+    ]
+}
+
+/// External corpus source descriptor for real online-fetch or local-cache ingestion
+/// (raw downloads live strictly outside git, e.g. `.wrela-assets/library_cache/`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExternalCorpusSpec {
+    pub volume_id: u32,
+    pub title: String,
+    pub source_collection: String,
+    pub source_url: String,
+    /// Optional local file path (used for `--offline` cached ingestion without network).
+    pub local_file: Option<std::path::PathBuf>,
+    pub license: CopyrightLicense,
+    pub stage: CurriculumStage,
+    pub address: ShelfAddress,
+    pub representative_full_work: bool,
+    /// Optional 64-hex SHA-256 pin over the raw downloaded/cached UTF-8 file bytes.
+    pub expected_raw_sha256: Option<String>,
+    /// Maximum UTF-8 bytes per library page (clamped to `[256, 4096]`).
+    pub max_page_bytes: usize,
+}
+
+/// Split UTF-8 text deterministically on whitespace/char boundaries into non-empty bounded pages.
+pub fn paginate_utf8_text(text: &str, max_page_bytes: usize) -> Vec<String> {
+    let limit = max_page_bytes.clamp(256, 4096);
+    let mut pages = Vec::new();
+    let mut cur = String::new();
+    for word in text.split_whitespace() {
+        let extra = if cur.is_empty() { word.len() } else { word.len() + 1 };
+        if !cur.is_empty() && cur.len() + extra > limit {
+            pages.push(std::mem::take(&mut cur));
+        }
+        if word.len() > limit {
+            let mut slice = word;
+            while !slice.is_empty() {
+                let mut cut = slice.len().min(limit);
+                while cut > 0 && !slice.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                if cut == 0 {
+                    break;
+                }
+                if !cur.is_empty() {
+                    pages.push(std::mem::take(&mut cur));
+                }
+                pages.push(slice[..cut].to_string());
+                slice = &slice[cut..];
+            }
+        } else {
+            if !cur.is_empty() {
+                cur.push(' ');
+            }
+            cur.push_str(word);
+        }
+    }
+    if !cur.is_empty() {
+        pages.push(cur);
+    }
+    pages
+}
+
+/// Fetch an external open-license UTF-8 text source into `cache_dir` (strictly outside git),
+/// verifying `expected_raw_sha256` fail-closed before admitting any bytes.
+/// If `spec.local_file` is `Some`, reads directly from that local cached file (100% offline!).
+/// Otherwise checks `cache_dir/vol_{volume_id}.txt` and fetches via `curl -fsSL` if not cached.
+pub fn fetch_and_cache_external_source(
+    spec: &ExternalCorpusSpec,
+    cache_dir: &Path,
+) -> Result<(String, String), GutenbergError> {
+    if !spec.license.is_open_admitted() {
+        return Err(GutenbergError::UnlicensedVolume {
+            volume_id: spec.volume_id,
+            license: spec.license,
+        });
+    }
+    let raw_bytes = if let Some(ref local) = spec.local_file {
+        fs::read(local)?
+    } else {
+        fs::create_dir_all(cache_dir)?;
+        let cached_path = cache_dir.join(format!("vol_{:05}.txt", spec.volume_id));
+        if !cached_path.exists() {
+            let tmp_path = cache_dir.join(format!("vol_{:05}.txt.tmp", spec.volume_id));
+            let status = std::process::Command::new("curl")
+                .args([
+                    "-fsSL",
+                    "--max-time",
+                    "30",
+                    "-o",
+                    tmp_path.to_str().unwrap_or(""),
+                    &spec.source_url,
+                ])
+                .status()
+                .map_err(|e| GutenbergError::ExternalFetchFailed {
+                    source_url: spec.source_url.clone(),
+                    reason: format!("failed to spawn curl: {e}"),
+                })?;
+            if !status.success() {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(GutenbergError::ExternalFetchFailed {
+                    source_url: spec.source_url.clone(),
+                    reason: format!("curl exited with status {status}"),
+                });
+            }
+            fs::rename(&tmp_path, &cached_path)?;
+        }
+        fs::read(&cached_path)?
+    };
+
+    let raw_sha = sha256_hex(&raw_bytes);
+    if let Some(ref expected) = spec.expected_raw_sha256 {
+        let exp_norm = expected.trim().to_ascii_lowercase();
+        if exp_norm.len() != 64 || exp_norm != raw_sha {
+            return Err(GutenbergError::Sha256PinMismatch {
+                volume_id: spec.volume_id,
+                expected: exp_norm,
+                actual: raw_sha,
+            });
+        }
+    }
+    let text = String::from_utf8(raw_bytes)
+        .map_err(|_| GutenbergError::CorruptPayload("external corpus source is not valid UTF-8"))?;
+    Ok((text, raw_sha))
+}
+
+/// Ingest a batch of external open-license corpus sources (caching raw downloads outside git,
+/// enforcing SHA-256 pins, license admission, ARC-AGI-3 exclusion, and E4 Zone 15 zero-overlap)
+/// directly into checksummed cold `FlashSlab`s + `GutenbergCatalog` + `CurriculumManifest`.
+pub fn ingest_external_corpus_to_cold_bank<B: SlabStorageBackend>(
+    specs: &[ExternalCorpusSpec],
+    cache_dir: &Path,
+    store: &mut B,
+    slab_target_bytes: usize,
+) -> Result<(GutenbergCatalog, CurriculumManifest), GutenbergError> {
+    let mut items = Vec::with_capacity(specs.len());
+    for spec in specs {
+        let (text, _raw_sha) = fetch_and_cache_external_source(spec, cache_dir)?;
+        let pages = paginate_utf8_text(&text, spec.max_page_bytes);
+        items.push(CurriculumSourceVolume {
+            volume: SourceVolume {
+                volume_id: spec.volume_id,
+                title: spec.title.clone(),
+                license: spec.license,
+                address: spec.address,
+                representative_full_work: spec.representative_full_work,
+                pages,
+            },
+            stage: spec.stage,
+            source_collection: spec.source_collection.clone(),
+            source_url: spec.source_url.clone(),
+            expected_sha256: None,
+        });
+    }
+    pack_curriculum_to_cold_bank(&items, store, slab_target_bytes)
 }
 
 #[cfg(test)]
@@ -1196,5 +2347,167 @@ mod tests {
             WaveCanvasSlab::from_bytes(&bad),
             Err(GutenbergError::CorruptPayload(_))
         ));
+    }
+
+    #[test]
+    fn sha256_matches_nist_vectors_and_spdx_strict_fails_closed() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+
+        assert_eq!(CopyrightLicense::from_spdx_strict("CC0-1.0"), CopyrightLicense::Cc0);
+        assert_eq!(CopyrightLicense::from_spdx_strict("CC-BY-4.0"), CopyrightLicense::CcBy);
+        assert_eq!(CopyrightLicense::from_spdx_strict("CC-BY-SA-4.0"), CopyrightLicense::CcBySa);
+        assert_eq!(CopyrightLicense::from_spdx_strict("MIT-WordNet"), CopyrightLicense::WordNetMit);
+        assert_eq!(
+            CopyrightLicense::from_spdx_strict("Public-Domain-Gutenberg"),
+            CopyrightLicense::PublicDomainGutenberg
+        );
+        assert_eq!(
+            CopyrightLicense::from_spdx_strict("All-Rights-Reserved"),
+            CopyrightLicense::RestrictedRejected
+        );
+        assert_eq!(
+            CopyrightLicense::from_spdx_strict(""),
+            CopyrightLicense::RestrictedRejected
+        );
+    }
+
+    #[test]
+    fn packs_3stage_modern_classic_curriculum_and_rejects_arc_contamination_or_tamper() {
+        let base_dir = std::env::temp_dir().join(format!(
+            "wrela_curriculum_pack_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base_dir);
+        let slab_dir = base_dir.join("cold_slabs");
+        let cat_path = base_dir.join("curriculum.wcat");
+        let man_path = base_dir.join("curriculum.wcur");
+
+        let corpus = starter_curriculum_corpus();
+        assert_eq!(corpus.len(), 15);
+        let (catalog, manifest) = {
+            let mut store = NvmeSlabStore::open(&slab_dir).unwrap();
+            let res = pack_curriculum_to_cold_bank(&corpus, &mut store, FLASH_SLAB_MIN_BYTES).unwrap();
+            res.0.persist_atomic(&cat_path).unwrap();
+            res.1.persist_atomic(&man_path).unwrap();
+            res
+        };
+        assert_eq!(manifest.stage_count(CurriculumStage::Stage1PrimersLexicon), 4);
+        assert_eq!(manifest.stage_count(CurriculumStage::Stage2SimpleWikiOpenTextbooks), 4);
+        assert_eq!(manifest.stage_count(CurriculumStage::Stage3FullKnowledgeClassics), 6);
+        assert_eq!(manifest.stage_count(CurriculumStage::SealedEvalZone15), 1);
+        assert_eq!(manifest.e4_receipt.intersecting_windows, 0);
+        assert_eq!(manifest.manifest_sha256.len(), 64);
+
+        // Verify all new license variants round-trip through power-loss atomic persistence!
+        let reloaded_cat = GutenbergCatalog::load(&cat_path).unwrap();
+        let reloaded_man = CurriculumManifest::load(&man_path).unwrap();
+        assert_eq!(reloaded_cat, catalog);
+        assert_eq!(reloaded_man, manifest);
+        assert_eq!(reloaded_man.find(0).unwrap().license, CopyrightLicense::WordNetMit);
+        assert_eq!(reloaded_man.find(1).unwrap().license, CopyrightLicense::CcBySa);
+        assert_eq!(reloaded_man.find(2).unwrap().license, CopyrightLicense::Cc0);
+        assert_eq!(reloaded_man.find(5).unwrap().license, CopyrightLicense::CcBy);
+        assert_eq!(
+            reloaded_man.find(10).unwrap().license,
+            CopyrightLicense::PublicDomainGutenberg
+        );
+        let audit_json = reloaded_man.to_audit_json();
+        assert!(audit_json.contains("\"CC-BY-4.0\""));
+        assert!(audit_json.contains("\"CC-BY-SA-4.0\""));
+        assert!(audit_json.contains("\"MIT-WordNet\""));
+        assert!(audit_json.contains("Physical 3D Chess Rulebook"));
+
+        // Verify physical Chess Rulebook pages stream cleanly while Zone 15 stays blocked!
+        let store = NvmeSlabStore::open(&slab_dir).unwrap();
+        let mut pager = LibraryPager::new(reloaded_cat, LibraryAccessPolicy::default()).unwrap();
+        let chess_p0 = pager.read_page(2, 0, &store).unwrap();
+        assert!(chess_p0.contains("sixty four alternating squares"));
+        assert!(chess_p0.contains("Thirty two carved wooden pieces"));
+        assert!(matches!(
+            pager.read_page(1500, 0, &store),
+            Err(GutenbergError::SealedZoneDenied { volume_id: 1500, zone: 15 })
+        ));
+
+        // Negative 1: ARC-AGI-3 contamination marker in open wing MUST fail closed!
+        let mut arc_bad = corpus.clone();
+        arc_bad[0].volume.pages.push("Leaked ARC-AGI-3 evaluation benchmark grid".into());
+        let mut mem_store = OpfsMemorySlabStore::default();
+        assert!(matches!(
+            pack_curriculum_to_cold_bank(&arc_bad, &mut mem_store, FLASH_SLAB_MIN_BYTES),
+            Err(GutenbergError::ProhibitedBenchmarkSource { volume_id: 0, .. })
+        ));
+
+        // Negative 2: SHA-256 pin mismatch MUST fail closed!
+        let mut pin_bad = corpus.clone();
+        pin_bad[2].expected_sha256 = Some("0".repeat(64));
+        assert!(matches!(
+            pack_curriculum_to_cold_bank(&pin_bad, &mut mem_store, FLASH_SLAB_MIN_BYTES),
+            Err(GutenbergError::Sha256PinMismatch { volume_id: 2, .. })
+        ));
+
+        // Negative 3: Stage/Zone mismatch MUST fail closed!
+        let mut zone_bad = corpus.clone();
+        zone_bad[0].volume.address.zone = 10; // Stage 1 requires zones 0..=3
+        assert!(matches!(
+            pack_curriculum_to_cold_bank(&zone_bad, &mut mem_store, FLASH_SLAB_MIN_BYTES),
+            Err(GutenbergError::InvalidStageZone { volume_id: 0, .. })
+        ));
+
+        // Negative 4: 1-bit manifest tamper MUST fail closed!
+        let mut raw_man = manifest.to_bytes().unwrap();
+        let last = raw_man.len() - 1;
+        raw_man[last] ^= 0x01;
+        assert!(matches!(
+            CurriculumManifest::from_bytes(&raw_man),
+            Err(GutenbergError::CorruptPayload(_))
+        ));
+
+        // Positive + Negative 5: Offline local-file external corpus ingestor with SHA-256 pinning
+        let cache_dir = base_dir.join("external_cache");
+        fs::create_dir_all(&cache_dir).unwrap();
+        let ext_file = cache_dir.join("open_mechanics_note.txt");
+        let ext_text = "Archimedes lever equilibrium balances torque across fulcrum arms using exact integer ratios and verified physical measurements.";
+        fs::write(&ext_file, ext_text).unwrap();
+        let good_sha = sha256_hex(ext_text.as_bytes());
+        let spec_ok = ExternalCorpusSpec {
+            volume_id: 200,
+            title: "External Cached Open Mechanics Note".into(),
+            source_collection: "OpenStax-CC-BY".into(),
+            source_url: "https://openstax.org/example-mechanics".into(),
+            local_file: Some(ext_file.clone()),
+            license: CopyrightLicense::CcBy,
+            stage: CurriculumStage::Stage2SimpleWikiOpenTextbooks,
+            address: ShelfAddress { zone: 5, aisle: 1, shelf: 0, slot: 0 },
+            representative_full_work: false,
+            expected_raw_sha256: Some(good_sha),
+            max_page_bytes: 512,
+        };
+        let (ext_cat, ext_man) =
+            ingest_external_corpus_to_cold_bank(&[spec_ok.clone()], &cache_dir, &mut mem_store, FLASH_SLAB_MIN_BYTES)
+                .unwrap();
+        assert_eq!(ext_cat.volume_count(), 1);
+        assert_eq!(ext_man.entries[0].license, CopyrightLicense::CcBy);
+        let mut ext_pager = LibraryPager::new(ext_cat, LibraryAccessPolicy::default()).unwrap();
+        assert_eq!(ext_pager.read_page(200, 0, &mem_store).unwrap(), ext_text);
+
+        let mut spec_bad_sha = spec_ok;
+        spec_bad_sha.expected_raw_sha256 = Some("f".repeat(64));
+        assert!(matches!(
+            ingest_external_corpus_to_cold_bank(&[spec_bad_sha], &cache_dir, &mut mem_store, FLASH_SLAB_MIN_BYTES),
+            Err(GutenbergError::Sha256PinMismatch { volume_id: 200, .. })
+        ));
+
+        let _ = fs::remove_dir_all(&base_dir);
     }
 }

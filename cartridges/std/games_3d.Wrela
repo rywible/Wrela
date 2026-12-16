@@ -65,6 +65,108 @@ module Games3D {
   }
 
   // ----------------------------------------------------------------------------
+  // Physical 64-Square 3D Chessboard & 32 Conserved Carved Pieces (Wave 2.2)
+  // ZERO hardcoded chess move-legality engine! Rules live ONLY as physical
+  // WaveScroll / 3D Library rulebook pages learned via embodied Loop A.
+  // Piece identity codes (physical carved geometry, not rule engine):
+  //   0 = empty square
+  //   1..6  = Light pieces: 1=Pawn, 2=Rook, 3=Knight, 4=Bishop, 5=Queen, 6=King
+  //   7..12 = Dark pieces:  7=Pawn, 8=Rook, 9=Knight, 10=Bishop, 11=Queen, 12=King
+  // ----------------------------------------------------------------------------
+
+  // Canonical starting board square (0..63, rank*8 + file) for physical piece_id (0..31).
+  step chess_initial_square(piece_id: i32) -> i32 {
+    if piece_id < 0 || piece_id >= 32 {
+      0
+    } else {
+      if piece_id < 16 { piece_id } else { 32 + piece_id }
+    }
+  }
+
+  // Canonical carved physical piece kind (1..12) for physical piece_id (0..31).
+  step chess_back_rank_base(file_i: i32) -> i32 {
+    if file_i == 0 || file_i == 7 { 2 } else {
+      if file_i == 1 || file_i == 6 { 3 } else {
+        if file_i == 2 || file_i == 5 { 4 } else {
+          if file_i == 3 { 5 } else { 6 }
+        }
+      }
+    }
+  }
+
+  step chess_initial_kind(piece_id: i32) -> i32 {
+    if piece_id < 0 || piece_id >= 32 {
+      0
+    } else {
+      if piece_id < 8 {
+        chess_back_rank_base(piece_id)
+      } else {
+        if piece_id < 16 {
+          1
+        } else {
+          if piece_id < 24 {
+            7
+          } else {
+            6 + chess_back_rank_base(piece_id - 24)
+          }
+        }
+      }
+    }
+  }
+
+  step chess_square_rank(sq: i32) -> i32 {
+    clamp(sq, 0, 63) >> 3
+  }
+
+  step chess_square_file(sq: i32) -> i32 {
+    clamp(sq, 0, 63) & 7
+  }
+
+  // Physical courtyard table square coordinates in decimetres (table centered near x=30, z=35).
+  step chess_square_x_dm(sq: i32) -> i32 {
+    26 + (clamp(sq, 0, 63) & 7)
+  }
+
+  step chess_square_z_dm(sq: i32) -> i32 {
+    31 + (clamp(sq, 0, 63) >> 3)
+  }
+
+  // Pure physical grasp-and-place contact gate:
+  // Checks ONLY that a physical piece occupies src_sq, src_sq != dst_sq are in 0..63,
+  // actor paid >= 2 mJ mechanical work, and actor is within physical arm's reach of table.
+  // ZERO chess move-legality rules! Any physical piece can be lifted to any square.
+  step chess_can_grasp_place(has_src_piece: i32, src_sq: i32, dst_sq: i32,
+                             paid_mj: i32, in_reach: i32) -> i32 {
+    if has_src_piece != 0 && src_sq >= 0 && src_sq < 64 && dst_sq >= 0 && dst_sq < 64
+        && src_sq != dst_sq && paid_mj >= 2 && in_reach != 0 {
+      1
+    } else {
+      0
+    }
+  }
+
+  // Physical WaveScroll Chess Rulebook 8D optical page glyphs (pages 0..3 in Stage 1 Volume 2).
+  // Residents read these physical scroll glyphs via Library3D optical LOS and learn rules via Loop A.
+  step chess_rulebook_glyph(page_idx: i32) -> i32 {
+    if page_idx == 0 { 0x13572461 } else {
+      if page_idx == 1 { 0x24613572 } else {
+        if page_idx == 2 { 0x35724613 } else {
+          if page_idx == 3 { 0x46135724 } else { 0 }
+        }
+      }
+    }
+  }
+
+  // Deterministic pure-integer optical digest accumulator over physical 64-square board.
+  step chess_board_optical_mix(acc: i32, sq: i32, piece_kind: i32) -> i32 {
+    if piece_kind == 0 {
+      acc
+    } else {
+      ((acc * 31) ^ ((sq + 1) * 17 + piece_kind * 131)) & 2147483647
+    }
+  }
+
+  // ----------------------------------------------------------------------------
   // Procedural Zero-Instruction 2D WaveCanvas Puzzle Slates (E4 disjoint from ARC)
   // ----------------------------------------------------------------------------
 
