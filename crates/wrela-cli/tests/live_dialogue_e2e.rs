@@ -1686,7 +1686,7 @@ fn village_wmind03_byte_latent_http_metal_0lsb_and_cold_reload_e2e() {
                 vec![],
                 [64i16; 16],
             );
-            for _ in 0..3 {
+            for _ in 0..9 {
                 ingest_sensorium_event(
                     &mut r.inner.mind,
                     &EmbodiedSensoriumEvent::OstensiveTutorPointing {
@@ -1989,6 +1989,32 @@ fn village_wmind03_byte_latent_http_metal_0lsb_and_cold_reload_e2e() {
             "cold-reloaded WMIND03 resident {idx} must reply bit-identically"
         );
     }
+
+    // 7b. Interactive `/api/sleep` on 10-episode WMIND03 resident MUST bound circadian replay to
+    //     top-8 salient episodes (1 epoch) AND preserve all 10 episodes in `life_journal`!
+    let eps_before_sleep = vcold.checkpoints[0].byte_latent.journal_episodes;
+    assert_eq!(eps_before_sleep, 10);
+    let (st_slp, raw_slp) = http_call(
+        srv_cold.local_addr(),
+        "POST",
+        "/api/sleep",
+        Some(r#"{"resident_id":0,"ticks":4}"#),
+    );
+    assert_eq!(st_slp, 200, "bounded WMIND03 /api/sleep failed: {raw_slp}");
+    let slp_resp: SleepResponse = serde_json::from_str(&raw_slp).unwrap();
+    assert_eq!(slp_resp.reports.len(), 1);
+    assert!(
+        slp_resp.reports[0].episodes_replayed <= 8,
+        "interactive /api/sleep must cap WMIND03 circadian replay to <= 8 salient episodes, got {}",
+        slp_resp.reports[0].episodes_replayed
+    );
+    let (st_vslp, raw_vslp) = http_call(srv_cold.local_addr(), "GET", "/api/village", None);
+    assert_eq!(st_vslp, 200);
+    let vslp: VillageInfoDto = serde_json::from_str(&raw_vslp).unwrap();
+    assert_eq!(
+        vslp.checkpoints[0].byte_latent.journal_episodes, eps_before_sleep,
+        "bounded /api/sleep must preserve 100% of resident life_journal episodes"
+    );
     srv_cold.shutdown();
 
     // 8. Negative control: 1-bit flip on WMIND03 file MUST fail closed on CRC32!
